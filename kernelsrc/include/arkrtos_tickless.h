@@ -20,6 +20,9 @@
 #ifndef __ARKRTOS_TICKLESS_H__
 #define __ARKRTOS_TICKLESS_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_def.h"
 #include "arkrtos_config.h"
 
@@ -89,5 +92,9 @@ uint32 arkrtos_tickless_wake_ticks(void);
 void arkrtos_tickless_stats(uint32 *isrs, uint32 *sleeps);
 
 #endif /* ARKRTOS_USE_TICKLESS */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_TICKLESS_H__ */

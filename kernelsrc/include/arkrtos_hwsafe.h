@@ -25,6 +25,9 @@
 #ifndef __ARKRTOS_HWSAFE_H__
 #define __ARKRTOS_HWSAFE_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_def.h"
 #include "arkrtos_dev.h"
 
@@ -147,5 +150,9 @@ int32  arkrtos_hwsafe_last_owner(void);                   /* 最近被中和的�
  */
 void   arkrtos_hwsafe_path_counts(uint32 *will_out, uint32 *fail_out, uint32 *cb_out,
                                   uint32 *none_out, uint32 *handover_out);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_HWSAFE_H__ */

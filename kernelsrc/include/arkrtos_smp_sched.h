@@ -37,6 +37,9 @@
 #ifndef __ARKRTOS_SMP_SCHED_H__
 #define __ARKRTOS_SMP_SCHED_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_types.h"
 #include "arkrtos_config.h"
 
@@ -196,5 +199,9 @@ uint32 arkrtos_smp_sched_auto_count(void);
 int32 arkrtos_smp_sched_balance_stat(uint32 *out);
 #endif /* ARKRTOS_USE_SMP_BALANCE == 1 */
 #endif /* ARKRTOS_USE_SMP_SCHED == 1 */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_SMP_SCHED_H__ */

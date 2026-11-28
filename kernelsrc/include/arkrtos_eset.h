@@ -31,6 +31,9 @@
 #ifndef __ARKRTOS_ESET_H__
 #define __ARKRTOS_ESET_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_features.h"
 #include "arkrtos_def.h"
 #include "arkrtos_task.h"
@@ -93,5 +96,9 @@ int32 arkrtos_eset_delete_internal(int32 handle);
 void  arkrtos_eset_release_task(int32 task_id);
 
 #endif /* ARKRTOS_USE_ESET == 1 */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_ESET_H__ */

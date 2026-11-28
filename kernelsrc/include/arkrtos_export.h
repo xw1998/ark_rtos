@@ -20,6 +20,9 @@
 #ifndef __ARKRTOS_EXPORT_H__
 #define __ARKRTOS_EXPORT_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_types.h"
 
 #if (ARKRTOS_USE_MODLOAD == 1)
@@ -53,5 +56,9 @@ const arkrtos_export_t *arkrtos_export_table(uint32 *p_count);
 #define arkrtos_export_table(p_count)           ((const arkrtos_export_t *)0)
 
 #endif /* ARKRTOS_USE_MODLOAD */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_EXPORT_H__ */

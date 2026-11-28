@@ -29,6 +29,9 @@
 #ifndef __ARKRTOS_SPIN_H__
 #define __ARKRTOS_SPIN_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_types.h"
 #include "arkrtos_config.h"
 #include "arkrtos_hal.h"
@@ -267,5 +270,9 @@ static inline int32 arkrtos_spin_is_locked(arkrtos_spinlock_t *p_lock)
 }
 
 #endif /* ARKRTOS_USE_SPINLOCK */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_SPIN_H__ */

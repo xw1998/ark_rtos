@@ -30,6 +30,9 @@
 #ifndef __ARKRTOS_SOFTBUS_LINE_H__
 #define __ARKRTOS_SOFTBUS_LINE_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_types.h"
 #include "arkrtos_features.h"
 
@@ -152,5 +155,9 @@ uint32 arkrtos_softbus_line_node_id(void);
 int32 arkrtos_softbus_line_stats(arkrtos_softbus_line_stats_t *out);
 
 #endif /* ARKRTOS_USE_SOFTBUS && ARKRTOS_USE_BUS_UART */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_SOFTBUS_LINE_H__ */

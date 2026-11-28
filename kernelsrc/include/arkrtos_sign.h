@@ -38,6 +38,9 @@
 #ifndef __ARKRTOS_SIGN_H__
 #define __ARKRTOS_SIGN_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_types.h"
 #include "arkrtos_app_image.h"
 
@@ -151,5 +154,9 @@ int32 arkrtos_sign_payload_end(const uint8 tag[ARKRTOS_SIGN_LEN]);
 #endif /* ARKRTOS_USE_EXEC_SIGN */
 
 #endif /* ARKRTOS_USE_IMAGE_SIGN */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_SIGN_H__ */

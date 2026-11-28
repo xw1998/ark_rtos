@@ -37,6 +37,12 @@
 #ifndef ARKRTOS_COND_NUM
 #define ARKRTOS_COND_NUM (8)
 #endif
+#ifndef ARKRTOS_CPP_ATEXIT_MAX
+#define ARKRTOS_CPP_ATEXIT_MAX (16)
+#endif
+#ifndef ARKRTOS_CPP_HEAP_BYTES
+#define ARKRTOS_CPP_HEAP_BYTES (0)
+#endif
 #ifndef ARKRTOS_CPU_NUM
 #define ARKRTOS_CPU_NUM (1)
 #endif
@@ -234,6 +240,9 @@
 #endif
 #ifndef ARKRTOS_USE_CM_BACKTRACE
 #define ARKRTOS_USE_CM_BACKTRACE 1
+#endif
+#ifndef ARKRTOS_USE_CPP
+#define ARKRTOS_USE_CPP 0
 #endif
 #ifndef ARKRTOS_USE_CPU_LOAD
 #define ARKRTOS_USE_CPU_LOAD 1

@@ -24,6 +24,15 @@ QEMU      ?= D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-loongarch64.exe
 # u8 字段合并成一条 st.w，落在 offset 2 上就是一条非对齐 32 位写，QEMU 会
 # 以 ADEF(ecode=8, EsubCode=1) 停机。加了这条 GCC 只生成对齐访问 + 逐字节
 # 拼接（必要时用 ldx/stx 非对齐指令），与硬件对得上。
+CXX       := $(TOOLCHAIN)/$(CROSS)g++$(EXT)
+
+# C++ 档（U-51）：默认关，关档时下面这些变量全为空、cpp_demo.cpp 不进 OBJS，
+# 默认 make 的编译命令行与产物与改动前逐字节一致。
+# 用法：make -f example/qemu_loongarch64/Makefile USE_CPP=1
+USE_CPP       ?= 0
+CPP_HEAP      ?= 4096
+CPP_ATEXITMAX ?= 8
+
 ARCH_FLAGS := -march=loongarch64 -mabi=lp64d -mstrict-align
 
 BUILD := build/qemu_loongarch64
@@ -115,6 +124,15 @@ WIN_VA_DEF   :=
 WIN_ELF_BASE := 0x02000000
 endif
 
+# 必须放在 CFLAGS 之前只是为了读得顺；make 的递归展开不在乎先后。
+# 空值时是空串，CFLAGS 那一行只是少了一个词，不引入多余空格。
+CPP_FLAGS :=
+ifeq ($(USE_CPP),1)
+CPP_FLAGS := -DARKRTOS_USE_CPP=1 \
+             -DARKRTOS_CPP_HEAP_BYTES=$(CPP_HEAP) \
+             -DARKRTOS_CPP_ATEXIT_MAX=$(CPP_ATEXITMAX)
+endif
+
 CFLAGS := $(ARCH_FLAGS) -g -O2 -ffreestanding -fno-common -nostdlib -nostartfiles \
           -fno-builtin -ffunction-sections -fdata-sections -Wall -MMD -MP \
           -DARKRTOS_BOARD_CONFIG='"arkrtos_board_config.h"' \
@@ -122,7 +140,7 @@ CFLAGS := $(ARCH_FLAGS) -g -O2 -ffreestanding -fno-common -nostdlib -nostartfile
           -DLFS_NO_MALLOC -DLFS_NO_ASSERT -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR \
           -DMDK_TRACE_ENABLE=1 -DMDK_TRACE_BACKEND_BUFF=1 -DMDK_TRACE_CPU_HZ=100000000u \
           $(ARK_BUS_FLAGS) -DARKRTOS_SIGN_KEY_LOCAL=1 $(ARK_AUTH_FLAGS) \
-          $(WIN_VA_DEF) $(EXTRA_CFLAGS)
+          $(WIN_VA_DEF) $(EXTRA_CFLAGS)$(CPP_FLAGS)
 # 汇编走预处理器（.S 的大写后缀已经打开了 cpp），所以板级宏在 .S 里也可见 ——
 # 按需缺页要按开关决定「refill 入口是否保存通用寄存器」，只能这样做。
 # 「默认关时体积与行为零变化」已经实测过：把构建时间戳固定（SOURCE_DATE_EPOCH），
@@ -236,7 +254,12 @@ SRCS_S := \
 	kernelsrc/port/loongarch/la64/arkrtos_context.S \
 	example/qemu_loongarch64/start.S
 
-OBJS := $(addprefix $(BUILD)/,$(addsuffix .o,$(basename $(SRCS_C) $(SRCS_S))))
+SRCS_CXX :=
+ifeq ($(USE_CPP),1)
+SRCS_CXX := example/qemu_loongarch64/cpp_demo.cpp
+endif
+
+OBJS := $(addprefix $(BUILD)/,$(addsuffix .o,$(basename $(SRCS_C) $(SRCS_S) $(SRCS_CXX))))
 
 # 密钥头变了就重编：它被 arkrtos_features.h 间接包含。
 # ---- 编译参数指纹：换了开关就必须重编，不准复用上一套开关的 .o ----------
@@ -873,6 +896,21 @@ $(BUILD)/%.o: %.c
 $(BUILD)/%.o: %.S
 	@mkdir -p $(dir $@)
 	$(CC) $(ASFLAGS) $(INCLUDES) -c $< -o $@
+
+# C++ 档单独一条规则：只要 USE_CPP=0，这条规则不会被任何目标命中（OBJS 里
+# 没有 .cpp），g++ 也就不会被调用 —— 工具链里没有 g++ 的场合照样能构建。
+# -fno-exceptions / -fno-rtti：目标上没有 libstdc++，异常与 RTTI 的支撑代码
+# 一个都不存在；这两条让编译器别去要。
+# -fno-asynchronous-unwind-tables / -fno-unwind-tables：不生成 .eh_frame，
+# 链接脚本里没有为它留位置（多出来的孤儿段会被塞到数据后面，白占空间）。
+# **不**加 -fno-threadsafe-statics：本档就是要让函数内静态对象走
+# __cxa_guard_acquire/release，把 guard 符号也验一遍。
+CXXFLAGS := $(CFLAGS) -fno-exceptions -fno-rtti \
+            -fno-asynchronous-unwind-tables -fno-unwind-tables
+
+$(BUILD)/%.o: %.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $< -o $@
 
 LDCONST := $(BUILD)/ldconsts.h
 

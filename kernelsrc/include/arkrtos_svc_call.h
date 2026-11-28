@@ -26,6 +26,9 @@
 #ifndef __ARKRTOS_SVC_CALL_H__
 #define __ARKRTOS_SVC_CALL_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #if defined(__CC_ARM)
 
 /* ---------------------------------------------------------------------------
@@ -259,5 +262,9 @@
     }
 
 #endif /* __CC_ARM */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_SVC_CALL_H__ */

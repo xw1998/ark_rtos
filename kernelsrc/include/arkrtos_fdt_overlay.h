@@ -38,6 +38,9 @@
 #ifndef __ARKRTOS_FDT_OVERLAY_H__
 #define __ARKRTOS_FDT_OVERLAY_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_types.h"
 
 /* Overlay 的错误码都落在 -11..-15：不与解析器的 -1..-10 混用，
@@ -84,5 +87,9 @@ const char *arkrtos_fdt_overlay_reason(int rc);
 *          实现见 board/qemu_loongarch64/arkrtos_fdt_overlay_blob.c。
 */
 const void *arkrtos_board_fdt_overlay_demo(uint32 *size);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_FDT_OVERLAY_H__ */

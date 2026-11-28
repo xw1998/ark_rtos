@@ -22,6 +22,9 @@
 #ifndef __ARKRTOS_SBUF_H__
 #define __ARKRTOS_SBUF_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_def.h"
 #include "arkrtos_task.h"
 #include "arkrtos_config.h"
@@ -91,5 +94,9 @@ int32 arkrtos_mbuf_peek_len_internal(int32 handle);
 void  arkrtos_sbuf_release_task(int32 task_id);
 
 #endif /* ARKRTOS_USE_SBUF */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

@@ -13,6 +13,10 @@
 #ifndef __ARKRTOS_H__
 #define __ARKRTOS_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #include "arkrtos_types.h"
 #include "arkrtos_features.h"   /* 特性开关：下面带门控的声明据此裁剪 */
 #include "arkrtos_ulog.h"
@@ -1080,4 +1084,7 @@ int32  arkrtos_path_ftruncate(int32 handle, uint32 size);
 
 /** @} */
 
+#ifdef __cplusplus
+}
+#endif
 #endif

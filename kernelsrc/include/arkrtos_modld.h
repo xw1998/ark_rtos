@@ -44,6 +44,9 @@
 #ifndef __ARKRTOS_MODLD_H__
 #define __ARKRTOS_MODLD_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_types.h"
 
 #if (ARKRTOS_USE_MODLOAD == 1)
@@ -122,5 +125,9 @@ uint32 arkrtos_mod_bad_reloc(void);
 #define arkrtos_mod_bad_reloc()                ((uint32)0)
 
 #endif /* ARKRTOS_USE_MODLOAD */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_MODLD_H__ */

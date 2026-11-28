@@ -21,6 +21,9 @@
 #ifndef __ARKRTOS_APPRUN_H__
 #define __ARKRTOS_APPRUN_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_def.h"
 
 /* 返回码：值不得单独修改。 */
@@ -75,5 +78,9 @@ int32 arkrtos_apprun_info(uint32 *p_entry, uint32 *p_code_base, uint32 *p_ram_ba
 
 /** @brief 错误码的可读名字（只覆盖本路径独有的三个，其余交给调用方） */
 const char *arkrtos_apprun_error_name(int32 rc);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_APPRUN_H__ */

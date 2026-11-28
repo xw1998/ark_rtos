@@ -26,6 +26,9 @@
 #ifndef __ARKRTOS_SEC_H__
 #define __ARKRTOS_SEC_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_types.h"
 
 /* 与 arkrtos_features.h 保持一致，这里只给独立包含时的兜底 */
@@ -90,5 +93,9 @@ const char *arkrtos_sec_state_name(uint32 state);
 #define arkrtos_sec_state_name(state)   "disabled"
 
 #endif /* ARKRTOS_USE_SECCHECK */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_SEC_H__ */

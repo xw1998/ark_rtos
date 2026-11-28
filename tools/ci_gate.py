@@ -2390,6 +2390,29 @@ def check_stack_guard():
         fail("stack-guard", txt[-260:])
 
 
+def check_cpp():
+    """C++ 支持（ARKRTOS_USE_CPP）必须两头都在。
+
+    「C++ 能用」的假绿有四层，任何一层没验都只能算声明：关档还有符号（顶掉
+    别人链的 libstdc++）、开档 ABI 名字不齐（链接期才炸）、公共头缺
+    extern "C"（C++ 侧看到修饰名）、镜像里跑不起来（构造器没接 / new 返回空）。
+    tools/cpp_gate.py 把四层都变成读数：关档 nm 零符号、开档 13 个 ABI 名字、
+    89 个公共头 g++/gcc 双向 fsyntax-only、宿主两档用例、QEMU 默认档零
+    `[cpp]` 与开档十组读数。本项会 clean 重编两次（默认档 + USE_CPP=1 档），
+    是慢检查，因此排在检查表末尾。
+    """
+    r = _run_check([sys.executable, os.path.join("tools", "cpp_gate.py")])
+    txt = ((r.stdout or "") + (r.stderr or "")).strip()
+    if r.returncode == 0 and "CPP-GATE OK" in txt:
+        m = re.search(r"(\d+) passed", txt)
+        n = m.group(1) if m else "?"
+        ok("cpp", "switch default off / OFF zero symbols / ON %d ABI names / "
+                  "headers C+C++ / host 89+18 checks / QEMU 0-vs-10 readings "
+                  "(%s criteria)" % (13, n))
+    else:
+        fail("cpp", txt[-260:])
+
+
 def check_icount_stack():
     """lwIP tcpip 线程的栈预算（LA64 十档低频 INE 停机）必须两头都在。
 
@@ -6435,6 +6458,7 @@ LOCAL_TOOLCHAIN = {
     "payload-sign": "LA64 cross gcc",
     "stack-guard": "LA64 / RV32 cross gcc",
     "icount-stack": "LA64 cross gcc + qemu-system-loongarch64",
+    "cpp": "LA64 cross gcc + g++ + make + qemu-system-loongarch64",
     "svc-wide": "pure python (source assertions)",
     "dynlink": "LA64 cross gcc + qemu-system-loongarch64",
     "net-virtio": "LA64 cross gcc + qemu-system-loongarch64",
@@ -6566,6 +6590,7 @@ CHECK_TABLE = (
     ("realbin", check_realbin),
     ("sec-crc", check_sec_crc),
     ("icount-stack", check_icount_stack),
+    ("cpp", check_cpp),
 )
 
 def _workflow_self_consistent(txt):

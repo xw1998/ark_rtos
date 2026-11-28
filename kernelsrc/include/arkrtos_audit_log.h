@@ -39,6 +39,9 @@
 #ifndef __ARKRTOS_AUDIT_LOG_H__
 #define __ARKRTOS_AUDIT_LOG_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_types.h"
 
 /* ------------------------------------------------------------------
@@ -156,5 +159,9 @@ const char *arkrtos_audit_log_path(void);
 
 /** @brief Stable name of a kind, or "unknown" for a value this build has no name for. */
 const char *arkrtos_audit_kind_name(uint32 kind);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_AUDIT_LOG_H__ */

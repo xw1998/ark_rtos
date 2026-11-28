@@ -11,6 +11,9 @@
 #ifndef __ARKRTOS_SYNC_H__
 #define __ARKRTOS_SYNC_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_def.h"
 #include "arkrtos_task.h"
 #include "arkrtos_config.h"
@@ -149,5 +152,9 @@ int32 arkrtos_sem_ready_internal(int32 handle);
 int32 arkrtos_mtx_ready_internal(int32 handle);
 #endif /* ARKRTOS_USE_WAITMULTI == 1 */
 
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

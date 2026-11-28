@@ -7,6 +7,9 @@
 #ifndef __ARKRTOS_CFG_H__
 #define __ARKRTOS_CFG_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_def.h"
 #include "arkrtos_task.h"
 #include "arkrtos_config.h"
@@ -34,5 +37,9 @@ int32 arkrtos_task_register(void (*entry)(void), uint32 *stack_bottom, uint32 st
                           uint8 priority, uint32 period_ms);
 void arkrtos_task_stack_init(arkrtos_task_t *p_task, void (*entry)(void),
                            uint32 *stack_bottom, uint32 stack_size);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

@@ -708,6 +708,25 @@ CASES = [
      ["-DARKRTOS_USE_SELFTEST=1", "-DARKRTOS_SELFTEST_HOST_TEST=1",
       "-DSELFTEST_NO_HOOK=1", "-fno-asynchronous-unwind-tables"],
      "SELFTEST-NOHOOK HOST OK"),
+    # --- 2026-11-28 新增：C++ 运行期（arkrtos_cpp.c，默认关） ---
+    # 开档跑堆（分配/合并/耗尽/不切尾）、delete 的魔数校验、operator new 的
+    # 停机语义、析构登记与 __cxa_* 符号、纯虚与 guard 的每条分支。
+    # -DARKRTOS_CPP_HOST_TEST=1：模块的停机钩子（用例用 longjmp 接出来），
+    # 生产构建没有这个指针也没有这条用例。
+    ("cpp", "kernelsrc/tests/test_cpp_host.c",
+     ["kernelsrc/src/arkrtos_cpp.c"],
+     ["-DARKRTOS_USE_CPP=1", "-DARKRTOS_CPP_HEAP_BYTES=512",
+      "-DARKRTOS_CPP_ATEXIT_MAX=4", "-DARKRTOS_CPP_HOST_TEST=1",
+      "-fno-asynchronous-unwind-tables"],
+     "CPP HOST OK"),
+    # 堆 0 / 表 0 那一档：三个堆入口必须报 OFF，__cxa_atexit 必须报 OFF 而不是
+    # 「登记成功但永远不跑」。这一档补的是 #else 里的桩。
+    ("cppoff", "kernelsrc/tests/test_cpp_host.c",
+     ["kernelsrc/src/arkrtos_cpp.c"],
+     ["-DARKRTOS_USE_CPP=1", "-DARKRTOS_CPP_HEAP_BYTES=0",
+      "-DARKRTOS_CPP_ATEXIT_MAX=0", "-DARKRTOS_CPP_HOST_TEST=1",
+      "-fno-asynchronous-unwind-tables"],
+     "CPP HOST OK"),
     ("rollback", "kernelsrc/tests/test_rollback_host.c",
      ["kernelsrc/src/arkrtos_rollback.c"],
      ["-DARKRTOS_USE_ROLLBACK=1", "-fno-asynchronous-unwind-tables"],

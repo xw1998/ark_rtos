@@ -33,6 +33,9 @@
 #ifndef __ARKRTOS_SMP_SHOOTDOWN_H__
 #define __ARKRTOS_SMP_SHOOTDOWN_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_types.h"
 #include "arkrtos_config.h"
 
@@ -112,5 +115,9 @@ void arkrtos_smp_sd_target_poll(void);
 #define arkrtos_smp_sd_target_poll()                do { } while(0)
 
 #endif /* ARKRTOS_USE_SMP && ARKRTOS_USE_SMP_TLB_SD */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_SMP_SHOOTDOWN_H__ */

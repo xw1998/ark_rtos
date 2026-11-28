@@ -20,6 +20,9 @@
 #ifndef __ARKRTOS_NET_H__
 #define __ARKRTOS_NET_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_types.h"
 #include "arkrtos_net_abi.h"
 
@@ -101,5 +104,9 @@ int32  arkrtos_net_host_req_result(void);
 /** @brief 宿主用例专用：把请求槽强制恢复成空闲，用例之间互不继承。 */
 void   arkrtos_net_host_reset(void);
 #endif /* ARKRTOS_NET_HOST_TEST */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_NET_H__ */

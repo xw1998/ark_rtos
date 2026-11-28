@@ -46,6 +46,9 @@
 #ifndef __ARKRTOS_SOFTBUS_H__
 #define __ARKRTOS_SOFTBUS_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_features.h"
 #include "arkrtos_types.h"
 
@@ -150,5 +153,9 @@ uint32 arkrtos_softbus_crypto_state(void);
 #endif /* ARK_BUS_CRYPTO_ENABLED == 1 */
 
 #endif /* ARKRTOS_USE_SOFTBUS */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_SOFTBUS_H__ */

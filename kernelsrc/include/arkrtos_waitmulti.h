@@ -21,6 +21,9 @@
 #ifndef __ARKRTOS_WAITMULTI_H__
 #define __ARKRTOS_WAITMULTI_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_def.h"
 #include "arkrtos_config.h"
 
@@ -37,5 +40,9 @@ int32 arkrtos_wm_probe_internal(const uint32 *handles, uint32 n,
                                 uint32 opt, uint32 *ready_mask);
 
 #endif /* ARKRTOS_USE_WAITMULTI == 1 */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_WAITMULTI_H__ */

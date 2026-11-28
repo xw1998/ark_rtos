@@ -7,6 +7,9 @@
 #ifndef __ARKRTOS_FIFO_H__
 #define __ARKRTOS_FIFO_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_def.h"
 
 #define ARKRTOS_FIFO_MAGIC    (0xf1f0)
@@ -36,5 +39,9 @@ uint32 arkrtos_fifo_write_refused(void);
  *         cannot show. */
 uint32 arkrtos_fifo_bad_magic(void);
 uint32 arkrtos_fifo_bad_magic_bytes(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

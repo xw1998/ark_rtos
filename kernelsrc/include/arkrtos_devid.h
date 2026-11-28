@@ -49,6 +49,9 @@
 #ifndef __ARKRTOS_DEVID_H__
 #define __ARKRTOS_DEVID_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_types.h"
 
 #ifndef ARKRTOS_DEVICE_ID_LEN
@@ -174,5 +177,9 @@ int32 arkrtos_port_devid_uid(uint8 *p_out, uint32 cap, uint32 *p_len);
 *       everyone can compute is not a secret).
 */
 int32 arkrtos_port_devid_secret(uint8 *p_out, uint32 cap);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_DEVID_H__ */

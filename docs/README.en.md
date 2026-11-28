@@ -41,6 +41,7 @@ page. Each row below links both.
 | VFS路径命名空间 | Mount points, path resolution, root conventions, where /dev and /mnt come from. | [VFS路径命名空间.en.md](VFS路径命名空间.en.md) | [VFS路径命名空间.md](VFS路径命名空间.md) |
 | 设备树 | The DTS subset and dtc_lite, the arkrtos_dt query API, generation and checking, the dt command, runtime parsing of the dtb in the image, fdt load tree swap, overlay (target-path / target=<&label> / property and node deletion), verification status. | [设备树.en.md](设备树.en.md) | [设备树.md](设备树.md) |
 | 功能开关 | The three layers of compile-time switches, per-item semantics when switched off, dependency constraints, and how to prove a switch really turns the code off. | [功能开关.en.md](功能开关.en.md) | [功能开关.md](功能开关.md) |
+| C++ 支持 | Running C++ on the kernel and knowing exactly where the boundary is: the three separate boundaries (headers, runtime symbols, global constructors), the runtime symbol table with failure semantics, the static arena heap, the per-port constructor contract, the asm-label limitation under armcc5/IAR, what is deliberately not provided, and the ten-line QEMU reading plus 89/18 host checks and the eight gate criteria. | [C++支持.en.md](C++支持.en.md) | [C++支持.md](C++支持.md) |
 | 低功耗与tickless | How the idle sleep length is computed, why phase settlement does not lose ticks, catching up in the tick body, limits and acceptance criteria. | [低功耗与tickless.en.md](低功耗与tickless.en.md) | [低功耗与tickless.md](低功耗与tickless.md) |
 | 实时性与最坏延迟 | The DWT cycle counter, the four latency metrics, on-board readings, three boundaries, and the debugger-clears-TRCENA pitfall. | [实时性与最坏延迟.en.md](实时性与最坏延迟.en.md) | [实时性与最坏延迟.md](实时性与最坏延迟.md) |
 | Kconfig配置系统 | Kconfig menus and the pure-Python toolchain, symbol name equals macro name, injection points, dependency constraints. | [Kconfig配置系统.en.md](Kconfig配置系统.en.md) | [Kconfig配置系统.md](Kconfig配置系统.md) |
@@ -117,8 +118,8 @@ record and its readouts are single-sourced in the Chinese page. |
 ```
 docs/
 ├── README.md                             # the index of record (Chinese)
-├── README.en.md                          # this file (English index of the same 57 topics)
-├── <topic>.md  /  <topic>.en.md          # 57 topics in both editions; 欠账盘点.md is Chinese only
+├── README.en.md                          # this file (English index of the same 58 topics)
+├── <topic>.md  /  <topic>.en.md          # 58 topics in both editions; 欠账盘点.md is Chinese only
 ├── 欠账盘点.md                            # debt ledger (Chinese only)
 ├── img/                                  # measured figures referenced by the root README
 └── api/

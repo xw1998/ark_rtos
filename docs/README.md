@@ -6,7 +6,7 @@
 |---|---|
 | 把 App/驱动调试起来、装到板子上、处理崩溃 | **[Ark RTOS应用安装与调试指南.md](Ark RTOS应用安装与调试指南.md)**（操作手册，先读这份） |
 | Read the same page in English | [Ark RTOS应用安装与调试指南.en.md](Ark RTOS应用安装与调试指南.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
-| 用英文读这份文档索引（按主题找页） | [README.en.md](README.en.md)（同一组 57 个主题的英文索引；描述是浓缩版，中文页 normative，不新增主张与读数） |
+| 用英文读这份文档索引（按主题找页） | [README.en.md](README.en.md)（同一组 58 个主题的英文索引；描述是浓缩版，中文页 normative，不新增主张与读数） |
 | 搞懂安装策略、设备端配置区、槽位与 RAM 窗口 | [配置区与安装策略.md](配置区与安装策略.md)（配置记录格式 + 两种安装策略） |
 | 用英文读同一份配置区与安装策略 | [配置区与安装策略.en.md](配置区与安装策略.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
 | 把为 Linux/Windows 写的 C 程序搬到 Ark RTOS 上跑 | [POSIX与Windows兼容层说明.md](POSIX与Windows兼容层说明.md)（能力表 + 不支持项及原因） |
@@ -84,6 +84,8 @@
 | Read the same page in English | [Shell命令拆分方案.en.md](Shell命令拆分方案.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
 | 查有哪些编译期开关、关掉后调用方看到什么 | [功能开关.md](功能开关.md)（三层开关、逐项"关掉后"语义、真能关的验证方法） |
 | 用英文读同一份开关清单 | [功能开关.en.md](功能开关.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
+| 想用 C++ 写应用，但要知道能用到哪一步 | [C++支持.md](C++支持.md)（三类边界、运行期符号表与失败语义、静态 arena 堆、各 port 构造器契约、asm 标签与 armcc/IAR 限制、明确取舍、QEMU 十行读数） |
+| Read the C++ support page in English | [C++支持.en.md](C++支持.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
 | 用字节流缓冲或定界消息缓冲传数据 | [流缓冲与消息缓冲.md](流缓冲与消息缓冲.md)（两种语义不可混用、返回码为什么避开 -4、开档体积实测） |
 | Read the stream/message buffer page in English | [流缓冲与消息缓冲.en.md](流缓冲与消息缓冲.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
 | 要在固定块上分配（零碎片、O(1)、不依赖堆） | [固定块内存池.md](固定块内存池.md)（存储区由调用者提供、拒绝口径、SVC 0x20 子命令） |
@@ -132,7 +134,7 @@
 ```
 docs/
 ├── README.md                              # 本文件（文档索引 + API 文档生成说明）
-├── README.en.md                           # 【English】本索引的英文版（同一组 57 个主题；描述浓缩，页面集合由 doc-index 门禁逐名核对）
+├── README.en.md                           # 【English】本索引的英文版（同一组 58 个主题；描述浓缩，页面集合由 doc-index 门禁逐名核对）
 ├── Ark RTOS应用安装与调试指南.md             # 【操作手册】开发调试/串口安装/启动流程/故障处理/排错
 ├── Ark RTOS应用安装与调试指南.en.md         # 【English】Ark RTOS应用安装与调试指南页的浓缩英文版（中文页 normative；不新增主张与读数）
 ├── 配置区与安装策略.md                      # 【设计说明】分区/池粒度/槽位与 RAM 窗口/配置记录格式/安装策略
@@ -195,6 +197,8 @@ docs/
 ├── stm32h743-external-memory.en.md          # 【English】stm32h743-external-memory页的浓缩英文版（中文页 normative；不新增主张与读数）
 ├── 功能开关.md                              # 【设计说明】三层开关、逐项"关掉后"语义、依赖约束、真能关的验证方法
 ├── 功能开关.en.md                           # 【English】功能开关页的浓缩英文版（中文页 normative；不新增主张与读数）
+├── C++支持.md                               # 【设计说明+证据】三类边界、运行期符号表与失败语义、静态 arena 堆、各 port 构造器契约、asm 标签与 armcc/IAR 限制、明确取舍、QEMU 十行读数、宿主 89/18 checks、cpp_gate 八条判据
+├── C++支持.en.md                            # 【English】浓缩英文版：同上，中文页 normative；不新增主张与读数
 ├── 流缓冲与消息缓冲.md                      # 【用法+证据】sbuf/mbuf 两种语义、返回码、配置与 H743/F427 开档体积
 ├── 流缓冲与消息缓冲.en.md                   # 【English】浓缩英文版：两种语义不可混用、返回码为何避开 -4、环形区与先挂表后睡、宿主 15 组 169 条断言与 F427/H743 体积账、上板三个用例与真 ISR 探针、SVC 0x1F 33 条；中文页 normative
 ├── 固定块内存池.md                          # 【用法+证据】固定块池、SVC 0x20、拒绝口径与默认档链接实测

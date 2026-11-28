@@ -7,6 +7,9 @@
 #ifndef __ARKRTOS_DEV_H__
 #define __ARKRTOS_DEV_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_def.h"
 #include "arkrtos_config.h"
 /* 返回值约定：0 成功，负值失败。原先失败处一律写裸 -1/-2，读代码看不出
@@ -71,5 +74,9 @@ int32  arkrtos_dev_ctrl_obj(arkrtos_dev_hdr_t *obj, uint32 code, uint32 value);
 #endif
 
 void   arkrtos_dev_board_init(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

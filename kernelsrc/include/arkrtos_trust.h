@@ -44,6 +44,9 @@
 #ifndef __ARKRTOS_TRUST_H__
 #define __ARKRTOS_TRUST_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_types.h"
 
 /* ------------------------------------------------------------------
@@ -135,5 +138,9 @@ int32 arkrtos_port_trust_pubkey(const uint8 **pp_key, uint32 *p_len);
 * @note A blank slot is all-0x00 or all-0xFF; the caller writes it once.
 */
 int32 arkrtos_port_trust_pin(uint8 *p_digest, uint32 write);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_TRUST_H__ */

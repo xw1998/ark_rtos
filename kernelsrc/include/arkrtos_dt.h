@@ -18,6 +18,9 @@
 #ifndef __ARKRTOS_DT_H__
 #define __ARKRTOS_DT_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_types.h"
 
 /* Property kinds.  A property is one of these, never a mix: dtc_lite refuses
@@ -81,5 +84,9 @@ const char *arkrtos_dt_prop_str(const arkrtos_dt_node_t *node,
 
 /** @brief NULL-safe string equality; 1 when equal and both non-NULL. */
 int arkrtos_dt_str_eq(const char *a, const char *b);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_DT_H__ */

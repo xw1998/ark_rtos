@@ -31,6 +31,9 @@
 #ifndef __ARKRTOS_AUDIT_H__
 #define __ARKRTOS_AUDIT_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_types.h"
 
 /* One bit per structure group. A set bit means "this group contradicted one of
@@ -83,5 +86,9 @@ uint32 arkrtos_audit_boot(void);
 * @return Static string, or NULL when @p bit is not a defined audit bit.
 */
 const char *arkrtos_audit_name(uint32 bit);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_AUDIT_H__ */

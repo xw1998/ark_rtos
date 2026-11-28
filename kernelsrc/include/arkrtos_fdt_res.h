@@ -26,6 +26,9 @@
 #ifndef __ARKRTOS_FDT_RES_H__
 #define __ARKRTOS_FDT_RES_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_types.h"
 #include "arkrtos_fdt.h"
 
@@ -80,5 +83,9 @@ int arkrtos_fdt_res_check(const arkrtos_fdt_res_expect_t *expect,
 
 /** @brief 原因码的稳定短名（用于日志），未知码返回 "?"。 */
 const char *arkrtos_fdt_res_reason(int rc);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_FDT_RES_H__ */

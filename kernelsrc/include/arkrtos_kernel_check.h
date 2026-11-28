@@ -22,6 +22,9 @@
 #ifndef __ARKRTOS_KERNEL_CHECK_H__
 #define __ARKRTOS_KERNEL_CHECK_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_types.h"
 
 /* The p[] block of a multi argument SVC: sub command plus its arguments. */
@@ -68,6 +71,10 @@ void arkrtos_kernel_svc_wide_reject(void);
 #else
 /* 窄档没有字宽可判：块本来就是 32 位字，这一句展开成空语句。 */
 #define SVC_WIDE_GUARD(p_svc_ctx, p)   do { } while(0)
+#endif
+
+#ifdef __cplusplus
+}
 #endif
 
 #endif /* __ARKRTOS_KERNEL_CHECK_H__ */

@@ -39,6 +39,9 @@
 #ifndef __ARKRTOS_GDBSTUB_H__
 #define __ARKRTOS_GDBSTUB_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_types.h"
 
 #if (ARKRTOS_USE_GDBSTUB == 1)
@@ -119,5 +122,9 @@ int32 arkrtos_gdbstub_poll(uint32 max_bytes);
 const arkrtos_gdbstub_stat_t *arkrtos_gdbstub_stat(void);
 
 #endif /* ARKRTOS_USE_GDBSTUB */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_GDBSTUB_H__ */

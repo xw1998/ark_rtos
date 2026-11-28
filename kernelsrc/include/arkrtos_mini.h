@@ -30,6 +30,9 @@
 #ifndef __ARKRTOS_MINI_H__
 #define __ARKRTOS_MINI_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_def.h"
 
 /* 返回 -1 的名字。与 ARKRTOS_MINI_ERR_*(值 -18/-19/-20) 区分：
@@ -272,5 +275,9 @@ int32 arkrtos_mini_swap_at(uint32 index, const char *path);
 */
 int32 arkrtos_mini_swap_take(void *p_exc_ctx, int32 task_id);
 
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_MINI_H__ */

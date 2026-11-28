@@ -83,6 +83,12 @@ extern int32 arkrtos_elf_demo_register(void);
 #if (ARKRTOS_USE_MODLOAD == 1)
 extern int32 arkrtos_mod_demo_register(void);
 #endif
+/* C++ 运行期演示（见 cpp_demo.cpp）：全局构造 / 虚调用 / new-delete /
+ * 函数内静态对象 / atexit 表，一串 [cpp] 读数。只在 USE_CPP=1 的构建里
+ * 存在 —— 关档时那份 .cpp 根本不进编译，这里也不能去引用它。 */
+#if (ARKRTOS_USE_CPP == 1)
+extern int32 arkrtos_cpp_demo_run(void);
+#endif
 /* 真实以太网演示（见 net_demo.c）：对 10.0.2.2 发三次 ICMP echo，判据是
  * 串口上的回包读数 + QEMU 抓包。只在 ARKRTOS_NET_DEMO=1 时存在。 */
 #if defined(ARKRTOS_NET_DEMO) && (ARKRTOS_NET_DEMO == 1)
@@ -2597,6 +2603,13 @@ int main(void)
     arkrtos_port_irq_init();
 
     arkrtos_kernel_module_init();
+
+#if (ARKRTOS_USE_CPP == 1)
+    /* 位置有讲究：放在内核模块初始化之后（临界区、日志都已经能用），
+     * 又在 shell 起来之前（读数按启动顺序读得通）。全局构造器不在这里跑 ——
+     * 它在 start.S 遍历 .init_array 时就跑完了，本函数只读它的结果。 */
+    (void)arkrtos_cpp_demo_run();
+#endif
 
 #if (ARKRTOS_USE_FDT == 1)
     /* 设备树：MMU 档按正常项目的做法，镜像里带一块标准 .dtb，启动时解析。

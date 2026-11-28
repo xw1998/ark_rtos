@@ -31,6 +31,9 @@
 #ifndef __ARKRTOS_FDT_H__
 #define __ARKRTOS_FDT_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_types.h"
 
 /* Return codes.  Anything below zero is a refusal, and every refusal names
@@ -168,5 +171,9 @@ typedef struct
 *         ERR_PATH（选项写法不认识——不猜一个默认波特率）
 */
 int arkrtos_fdt_stdout_resolve(arkrtos_fdt_console_t *out);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_FDT_H__ */

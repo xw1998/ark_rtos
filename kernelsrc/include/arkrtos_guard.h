@@ -39,6 +39,9 @@
 #ifndef __ARKRTOS_GUARD_H__
 #define __ARKRTOS_GUARD_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_types.h"
 
 /** @brief Verdict bits (ARKRTOS_GUARD_OK means "nothing known to be wrong") */
@@ -157,5 +160,9 @@ void arkrtos_guard_rebase(int32 task_id);
 
 /** @brief Number of entries the walk in arkrtos_guard_task_at() covers. */
 uint32 arkrtos_guard_task_slots(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_GUARD_H__ */

@@ -29,6 +29,9 @@
 #ifndef __ARKRTOS_ELF_H__
 #define __ARKRTOS_ELF_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_types.h"
 
 #if (ARKRTOS_USE_ELF == 1)
@@ -199,5 +202,9 @@ const char *arkrtos_elf_error_name(int32 rc);
 #define arkrtos_elf_error_name(rc)              ("elf support not compiled in")
 
 #endif /* ARKRTOS_USE_ELF */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_ELF_H__ */

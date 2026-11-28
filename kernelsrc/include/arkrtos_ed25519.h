@@ -36,6 +36,9 @@
 #ifndef __ARKRTOS_ED25519_H__
 #define __ARKRTOS_ED25519_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_types.h"
 
 /* Feature switch.  Until the Kconfig entry exists this is the only place a
@@ -63,5 +66,9 @@ int32 arkrtos_ed25519_verify(const uint8 sig[ARKRTOS_ED25519_SIG_LEN],
                              const uint8 pub[ARKRTOS_ED25519_PUB_LEN]);
 
 #endif /* ARKRTOS_USE_ED25519 == 1 */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_ED25519_H__ */

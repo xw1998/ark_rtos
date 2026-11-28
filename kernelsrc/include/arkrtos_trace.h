@@ -30,6 +30,9 @@
 #ifndef ARKRTOS_TRACE_H
 #define ARKRTOS_TRACE_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_types.h"
 #include "arkrtos_config.h"    /* feature gates: ARKRTOS_USE_MDK_TRACE */
 #include "mdk_trace.h"
@@ -123,5 +126,9 @@ uint16 arkrtos_trace_take_wait_obj(void);
 
 /* ---------------- console command ---------------- */
 int    arkrtos_trace_shell_cmd(int argc, char *argv[]);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* ARKRTOS_TRACE_H */

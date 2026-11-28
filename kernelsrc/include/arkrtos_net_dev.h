@@ -29,6 +29,9 @@
 #ifndef ARKRTOS_NET_DEV_H
 #define ARKRTOS_NET_DEV_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_types.h"
 
 /* 一帧的最大长度：以太网 MTU 1500 + 14 字节头 = 1514。给到 1536 是为了
@@ -88,5 +91,9 @@ int32 arkrtos_net_dev_link_up(void);
 * @return 指向常量字符串；未初始化时返回 "none"
 */
 const char *arkrtos_net_dev_name(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* ARKRTOS_NET_DEV_H */

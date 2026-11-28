@@ -32,6 +32,9 @@
 #ifndef __ARKRTOS_MEMPOOL_H__
 #define __ARKRTOS_MEMPOOL_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_def.h"
 #include "arkrtos_config.h"
 /* 快照结构与池名长度直接复用应用侧公开头文件，避免"两份定义悄悄跑偏"
@@ -126,5 +129,9 @@ int32 arkrtos_mempool_quota_slot(int32 handle, uint32 index,
 #endif /* ARKRTOS_USE_APP_QUOTA && ARKRTOS_APP_MAX_POOL_BLOCKS */
 
 #endif /* ARKRTOS_USE_MEMPOOL */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_MEMPOOL_H__ */

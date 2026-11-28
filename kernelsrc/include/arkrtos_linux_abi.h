@@ -34,6 +34,9 @@
 #ifndef __ARKRTOS_LINUX_ABI_H__
 #define __ARKRTOS_LINUX_ABI_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_config.h"
 
 #if (ARKRTOS_USE_LINUX_ABI == 1)
@@ -132,5 +135,9 @@ uint32 arkrtos_linux_abi_rseq_preempt(void *p_frame);
 #define arkrtos_linux_abi_rseq_preempt(f)  (0u)
 
 #endif /* ARKRTOS_USE_LINUX_ABI */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_LINUX_ABI_H__ */

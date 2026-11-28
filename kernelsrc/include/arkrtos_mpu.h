@@ -23,6 +23,9 @@
 #ifndef __ARKRTOS_MPU_H__
 #define __ARKRTOS_MPU_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_def.h"
 #include "arkrtos_hal.h"
 #include "arkrtos_task.h"
@@ -305,6 +308,10 @@ uint32 arkrtos_paging_swap_stat(uint32 which);
 #define arkrtos_paging_pair_pa(space, idx)                   (0u)
 #define arkrtos_paging_swap_stat(which)                      (0u)
 
+#endif
+
+#ifdef __cplusplus
+}
 #endif
 
 #endif

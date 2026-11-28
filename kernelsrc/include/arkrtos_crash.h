@@ -43,6 +43,9 @@
 #ifndef __ARKRTOS_CRASH_H__
 #define __ARKRTOS_CRASH_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_types.h"
 #include "arkrtos_share.h"      /* ARKRTOS_SLOT_ARRAY_MAX - the slot array length is ABI */
 
@@ -239,5 +242,9 @@ uint32 arkrtos_crash_mini_at(uint32 idx, uint32 *hash, uint32 *cnt,
 
 /** @brief Forget this path's crash history and clear its disabled state. */
 void arkrtos_crash_mini_forget(uint32 hash);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_CRASH_H__ */

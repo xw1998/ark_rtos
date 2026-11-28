@@ -8,6 +8,9 @@
 #ifndef __ARKRTOS_FAULT_H__
 #define __ARKRTOS_FAULT_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_def.h"
 #include "arkrtos_task.h"
 #include "arkrtos_config.h"
@@ -25,7 +28,8 @@ typedef enum {
     ARKRTOS_FAULT_USGFAULT   = 10      /* UsageFault：未定义指令 / 非法状态 */,
     ARKRTOS_FAULT_INSTALLFAIL = 11,     /* 安装写入失败（镜像已收全但落盘失败） */
     ARKRTOS_FAULT_AUDITFAIL = 12,      /* structure self-audit found an inconsistency */
-    ARKRTOS_FAULT_GUARDHB = 13         /* a declared heartbeat window lapsed */
+    ARKRTOS_FAULT_GUARDHB = 13,        /* a declared heartbeat window lapsed */
+    ARKRTOS_FAULT_CPPFAIL = 14         /* C++ runtime: pure virtual call, new out of heap, bad delete */
 } arkrtos_fault_type_t;
 
 /* 单条故障记录（3 个字，与 arkrtos_fault_record_read 的 out3 对应） */
@@ -39,5 +43,9 @@ void  arkrtos_fault_module_init(void);
 void  arkrtos_fault_record(uint32 type, int32 task_id);
 const arkrtos_fault_record_t *arkrtos_fault_record_get(int32 index);   /* index 从 0 开始，越界返回 0 */
 int32 arkrtos_fault_record_count_internal(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

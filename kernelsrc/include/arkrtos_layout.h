@@ -20,6 +20,9 @@
 #ifndef __ARKRTOS_LAYOUT_H__
 #define __ARKRTOS_LAYOUT_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_types.h"
 #include "arkrtos_layout_def.h"
 
@@ -143,5 +146,9 @@ uint32 arkrtos_layout_crc(const arkrtos_cfg_record_t *rec);
 #define ARKRTOS_LAYOUT_ERR_ERASE    (-5)
 #define ARKRTOS_LAYOUT_ERR_WRITE    (-6)
 #define ARKRTOS_LAYOUT_ERR_VERIFY   (-7)   /* read-back did not match what was written */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_LAYOUT_H__ */

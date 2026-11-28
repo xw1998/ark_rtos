@@ -35,6 +35,9 @@
 #ifndef __ARKRTOS_APPPACK_H__
 #define __ARKRTOS_APPPACK_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_def.h"
 #include "arkrtos_app_image.h"
 
@@ -116,5 +119,9 @@ int32 arkrtos_apppack_build(const uint8 *a, const uint8 *b, const uint8 *c,
 * @brief 错误码的可读名（给 shell 用；未知码如实回 "unknown"，不猜）
 */
 const char *arkrtos_apppack_error_name(int32 code);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_APPPACK_H__ */

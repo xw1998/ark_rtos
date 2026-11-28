@@ -7,6 +7,9 @@
 #ifndef __ARKRTOS_EVENT_H__
 #define __ARKRTOS_EVENT_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_def.h"
 #include "arkrtos_task.h"
 #include "arkrtos_config.h"
@@ -49,5 +52,9 @@ void arkrtos_event_release_task(int32 task_id);
  * -1=句柄不可用。不消费置位标记、不登记等待者。 */
 int32 arkrtos_event_ready_internal(int32 handle);
 #endif /* ARKRTOS_USE_WAITMULTI == 1 */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

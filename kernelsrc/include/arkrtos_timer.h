@@ -9,6 +9,9 @@
 #ifndef __ARKRTOS_TIMER_H__
 #define __ARKRTOS_TIMER_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_def.h"
 #include "arkrtos_task.h"
 #include "arkrtos_config.h"
@@ -62,5 +65,9 @@ int32 arkrtos_timer_start_internal(int32 handle, uint32 period_ms, uint8 mode,
                                  void (*cb)(void *), void *arg);
 int32 arkrtos_timer_stop_internal(int32 handle);
 int32 arkrtos_timer_delete_internal(int32 handle);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

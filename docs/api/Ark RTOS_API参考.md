@@ -13,6 +13,7 @@
 - [kernelsrc/include/arkrtos_audit_log.h](#kernelsrcincludearkrtos_audit_logh)（8 项）
 - [kernelsrc/include/arkrtos_blk.h](#kernelsrcincludearkrtos_blkh)（13 项）
 - [kernelsrc/include/arkrtos_cfg.h](#kernelsrcincludearkrtos_cfgh)（1 项）
+- [kernelsrc/include/arkrtos_cpp.h](#kernelsrcincludearkrtos_cpph)（7 项）
 - [kernelsrc/include/arkrtos_crash.h](#kernelsrcincludearkrtos_crashh)（22 项）
 - [kernelsrc/include/arkrtos_devid.h](#kernelsrcincludearkrtos_devidh)（9 项）
 - [kernelsrc/include/arkrtos_dt.h](#kernelsrcincludearkrtos_dth)（11 项）
@@ -98,6 +99,7 @@
 - [kernelsrc/sdk/posix/unistd.h](#kernelsrcsdkposixunistdh)（13 项）
 - [kernelsrc/src/arkrtos_apppack.c](#kernelsrcsrcarkrtos_apppackc)（1 项）
 - [kernelsrc/src/arkrtos_cfg.c](#kernelsrcsrcarkrtos_cfgc)（1 项）
+- [kernelsrc/src/arkrtos_cpp.c](#kernelsrcsrcarkrtos_cppc)（1 项）
 - [kernelsrc/src/arkrtos_dev.c](#kernelsrcsrcarkrtos_devc)（1 项）
 - [kernelsrc/src/arkrtos_elf.c](#kernelsrcsrcarkrtos_elfc)（21 项）
 - [kernelsrc/src/arkrtos_eset.c](#kernelsrcsrcarkrtos_esetc)（1 项）
@@ -2199,6 +2201,92 @@ void arkrtos_task_stack_fill(uint32 *stack_bottom, uint32 stack_size);
 - `stack_bottom`：栈底地址
 - `stack_size`：栈大小（字节）
 > 说明：仅在任务创建/重建时调用，用于后续统计峰值栈用量。
+
+## kernelsrc/include/arkrtos_cpp.h
+
+**C++ 运行期支撑：让「用 C++ 写应用」在 -fno-exceptions -fno-rtti**
+的前提下真的能跑起来。
+「C++ 不能用」在很长一段时间里由两件互不相干的事组成，这里把边界
+说清楚，免得下次又有人以为开了这个开关就什么都有了：
+
+### `int32  arkrtos_cpp_atexit(void (*fn)(void *), void *arg);`
+
+```c
+int32  arkrtos_cpp_atexit(void (*fn)(void *), void *arg);
+```
+
+**登记一个退出时要跑的析构函数。**
+- `fn`：函数指针（不得为空）
+- `arg`：传给 fn 的参数（通常是对象地址）
+**返回**：OK / ERR_PARAM / ERR_OFF / ERR_FULL
+`__cxa_atexit` 走的就是这里。登记顺序即构造顺序，
+arkrtos_cpp_run_atexit() 逆序执行（C++ 语义）。
+> 说明：这个表不清空、不覆盖：满了就是 ERR_FULL，不会悄悄丢掉一条析构。
+
+### `int32  arkrtos_cpp_run_atexit(void);`
+
+```c
+int32  arkrtos_cpp_run_atexit(void);
+```
+
+**逆序跑完所有已登记的析构（每次登记只跑一次）。幂等。**
+**返回**：实际执行的条数（关档返回 ERR_OFF）
+> 说明：目标机通常不退出，这是给「受控关机 / 换镜像前」留的入口；
+析构函数里再登记新条目是允许的，会在同一轮里继续跑。
+
+### `uint32 arkrtos_cpp_atexit_pending(void);`
+
+```c
+uint32 arkrtos_cpp_atexit_pending(void);
+```
+
+**还挂着的析构条数。**
+
+### `void  *arkrtos_cpp_malloc(uint32 bytes);`
+
+```c
+void  *arkrtos_cpp_malloc(uint32 bytes);
+```
+
+**从 C++ 静态 arena 里分配一块。**
+- `bytes`：字节数（0 视为 1，POSIX new 语义）
+**返回**：8 字节对齐的指针；失败返回 0（**不**停机 —— 这是可判路径）
+> 说明：与 operator new 的区别是失败行为：new 失败停机，这里返回 0。
+两者的存储是同一块 arena，free 可以混用。
+
+### `void   arkrtos_cpp_free(void *ptr);`
+
+```c
+void   arkrtos_cpp_free(void *ptr);
+```
+
+**归还 arkrtos_cpp_malloc / operator new 拿到的块。**
+相邻空闲块在归还时就地合并；指针为空是合法的空操作。
+传入不是本 arena 的指针是**未定义行为**，本模块不扫描指针范围
+来「猜错」——那会把一个编程错误变成慢速的内存踩踏。
+
+### `int32  arkrtos_cpp_heap_info(uint32 *total, uint32 *used, uint32 *max_`
+
+```c
+int32  arkrtos_cpp_heap_info(uint32 *total, uint32 *used, uint32 *max_free);
+```
+
+**堆读数（任一输出可为空）。**
+- `total`：[out] arena 总字节
+- `used`：[out] 已分配（含块头）字节
+- `max_free`：[out] 当前最大空闲块（字节）——「最大的还能放多大」，
+不是空闲总和
+**返回**：OK / ERR_OFF（堆大小为 0）
+> 说明：这是给诊断与自检用的读数，不是分配保证：读完之后别的任务仍可能
+把它分配掉。
+
+### `uint32 arkrtos_cpp_heap_used(void);`
+
+```c
+uint32 arkrtos_cpp_heap_used(void);
+```
+
+**已分配字节数（含块头）。关档或堆为 0 返回 0。**
 
 ## kernelsrc/include/arkrtos_crash.h
 
@@ -13668,6 +13756,22 @@ void arkrtos_task_stack_fill(uint32 *stack_bottom, uint32 stack_size) {
 - `stack_size`：栈大小（字节）
 任务运行过程中会不断覆盖该图案，查询栈用量时扫描仍保持图案的
 连续区域即可得到“从未使用过”的栈空间，换算后即为峰值用量。
+
+## kernelsrc/src/arkrtos_cpp.c
+
+**C++ 运行期支撑：__cxa_* 符号、静态析构登记、静态 arena 堆与**
+operator new/delete。
+头文件把「为什么需要这些符号」写清了（arkrtos_cpp.h）。这里只记
+实现上的五条硬约定：
+
+### `static void cpp_fatal(const char *why) {`
+
+```c
+static void cpp_fatal(const char *why) {
+```
+
+**记一条 CPPFAIL 故障并停机（关中断，不返回）。**
+- `why`：停机原因（静态字符串，不打格式化：停机路径越短越好）
 
 ## kernelsrc/src/arkrtos_dev.c
 

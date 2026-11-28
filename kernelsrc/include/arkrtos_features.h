@@ -1433,6 +1433,34 @@
 #define ARKRTOS_USE_FAULT_INJECT        0
 #endif
 
+/* C++ 运行期（arkrtos_cpp.c）：让「用 C++ 写应用」在不开异常、不开 RTTI 的
+ * 前提下能真跑起来，补齐编译器要而内核一直没有的那几个符号。默认关：关档
+ * 编成空 TU（nm 查不到已定义全局符号），链接与行为逐字节不变。
+ *
+ * 关的是「运行时符号」，不是「头文件」：公共头的 extern "C" 包裹是无条件的
+ * （C 编译器看不到 __cplusplus，那几行对 C 构建零影响），所以任何工程都能
+ * 用 C++ 编它的 TU；要真正 new / 全局对象构造，才需要打开这个开关。
+ */
+#ifndef ARKRTOS_USE_CPP
+#define ARKRTOS_USE_CPP                 0
+#endif
+
+/* C++ 堆（字节）。0 = 不提供 operator new/delete（只给 __cxa_* 与 atexit），
+ * >0 时在 .bss 里开一块静态 arena，首次适配 + 相邻空闲块合并。
+ * 这是**静态**堆：不向内核内存池要内存，大小在链接期定死 —— 航空级要求
+ * 「内存用多少在构建时就说得清」，运行期按需增长的内存是故障源。
+ */
+#ifndef ARKRTOS_CPP_HEAP_BYTES
+#define ARKRTOS_CPP_HEAP_BYTES          0
+#endif
+
+/* __cxa_atexit 登记表容量（条）。0 = 不提供 __cxa_atexit（静态对象析构不登记）。
+ * 每条 8 字节（函数指针 + 参数）。
+ */
+#ifndef ARKRTOS_CPP_ATEXIT_MAX
+#define ARKRTOS_CPP_ATEXIT_MAX          16
+#endif
+
 /* 板端单元测试框架（arkrtos_utest.c）：用例自动注册 + 断言记账 + 汇总，
  * 对齐 RT-Thread utest / Zephyr ztest 的形态。关掉后框架与 shell 的 utest 命令都不参与编译，
  * 体积与行为零变化。自动注册需要构造函数支持（armclang/GCC）。 */

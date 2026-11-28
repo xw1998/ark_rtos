@@ -23,6 +23,9 @@
 #ifndef __ARKRTOS_FLASHAPP_H__
 #define __ARKRTOS_FLASHAPP_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_def.h"
 
 /* 本路径独有的错误码。-40.. 这段故意与 apprun（-20..-23）和 apppack（-30..-34）
@@ -86,5 +89,9 @@ int32 arkrtos_flashapp_on_task_exit(uint32 task_id);
 
 /** @brief 错误码的可读名字（只覆盖本路径独有的，其余交调用方） */
 const char *arkrtos_flashapp_error_name(int32 rc);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_FLASHAPP_H__ */

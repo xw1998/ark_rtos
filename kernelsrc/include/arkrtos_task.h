@@ -8,6 +8,9 @@
 #ifndef __ARKRTOS_TASK_H__
 #define __ARKRTOS_TASK_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_def.h"
 #include "arkrtos_hal.h"
 #include "arkrtos_config.h"
@@ -171,8 +174,6 @@ int32  arkrtos_task_stack_info_internal(int32 task_id, uint32 *out3);
  * out4[3]=最低 PSP 已用。合成值取两路较大者，分开报才能判断是哪一路触顶 */
 int32  arkrtos_task_stack_info_raw(int32 task_id, uint32 *out4);
 #endif
-
-
 int32  arkrtos_sched_next(void);
 
 /* ============================================================
@@ -301,8 +302,6 @@ void arkrtos_sched_activate_higher(uint8 ck_pri);
  * 内核原地让出，不经过 ABI 层自己拼栈帧。 */
 void   arkrtos_task_yield_internal(void);
 #endif
-
-
 /* ============================================================
  * U-28 deadline 类（EDF + CBS 节流）
  *
@@ -339,8 +338,6 @@ int32  arkrtos_task_dl_get(int32 task_id, uint32 *p_runtime_ns,
  *  uint64：内核里没有这个 typedef，32 位端口也要能算 64 位乘积。 */
 unsigned long long arkrtos_task_dl_bw_ns(void);
 #endif
-
-
 /* ============================================================
  * 任务热切换（A/B 双缓冲无缝升级的内核一侧）
  *
@@ -422,6 +419,10 @@ unsigned long arkrtos_hardfault_handler(void);
 *       ARKRTOS_USE_PAGING_MPROTECT=1 时才存在这个符号。
 */
 unsigned long arkrtos_cpu_fault_kill(uint32 fault_type);
+#endif
+
+#ifdef __cplusplus
+}
 #endif
 
 #endif

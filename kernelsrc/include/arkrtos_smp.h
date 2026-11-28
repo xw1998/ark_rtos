@@ -30,6 +30,9 @@
 #ifndef __ARKRTOS_SMP_H__
 #define __ARKRTOS_SMP_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_types.h"
 #include "arkrtos_config.h"
 
@@ -151,5 +154,9 @@ void arkrtos_smp_ipi_handler(void);
 void arkrtos_smp_idle_loop(void);
 
 #endif /* ARKRTOS_USE_SMP == 1 */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_SMP_H__ */

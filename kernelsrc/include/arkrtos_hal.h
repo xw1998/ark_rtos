@@ -16,6 +16,9 @@
 #ifndef __ARKRTOS_HAL_H__
 #define __ARKRTOS_HAL_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_types.h"
 #include "arkrtos_config.h"
 
@@ -198,8 +201,6 @@ int32  arkrtos_port_svc_exec_frame(void *p_exc_ctx, unsigned long entry,
 */
 int32  arkrtos_port_svc_restart(void *p_exc_ctx);
 #endif
-
-
 /* 系统调用上下文统一访问宏：内核代码只使用这三个宏 */
 #define ARKRTOS_SVC_ARG(p_ctx, idx)    arkrtos_port_svc_get_arg((void *)(p_ctx), (uint32)(idx))
 #define ARKRTOS_SVC_RET(p_ctx, val)    arkrtos_port_svc_set_ret((void *)(p_ctx), (uint32)(val))
@@ -1064,8 +1065,6 @@ void arkrtos_port_paging_inval_va(unsigned long va);
 #define arkrtos_port_paging_window_way(space)           (0u)
 
 #endif
-
-
 /* ============================================================
  * 自旋锁 API（内核/驱动侧）
  * @brief arkrtos_spin.h 基于本文件的原子接口实现，此处统一引入，
@@ -1146,5 +1145,9 @@ int32  arkrtos_port_trust_pubkey(const uint8 **pp_key, uint32 *p_len);
 int32  arkrtos_port_trust_pin(uint8 *p_digest, uint32 write);
 
 #include "arkrtos_spin.h"
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

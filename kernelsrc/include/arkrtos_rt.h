@@ -32,6 +32,9 @@
 #ifndef __ARKRTOS_RT_H__
 #define __ARKRTOS_RT_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_def.h"
 #include "arkrtos_config.h"
 
@@ -132,5 +135,9 @@ uint32 arkrtos_rt_to_us(uint32 c);
 int32  arkrtos_rt_last_error(void);
 
 #endif /* ARKRTOS_USE_RTSTAT */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_RT_H__ */

@@ -20,6 +20,9 @@
 #ifndef __ARKRTOS_FDT_CONSOLE_H__
 #define __ARKRTOS_FDT_CONSOLE_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_types.h"
 #include "arkrtos_fdt.h"
 
@@ -68,5 +71,9 @@ int arkrtos_console_from_fdt(const arkrtos_console_expect_t *expect,
 
 /** @brief 原因码的稳定短名（用于日志），未知码返回 "?"。 */
 const char *arkrtos_console_reason(int rc);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_FDT_CONSOLE_H__ */

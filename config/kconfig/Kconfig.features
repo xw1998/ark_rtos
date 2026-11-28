@@ -1808,6 +1808,62 @@ config ARKRTOS_USE_FAULT_INJECT
 	  cannot detect a value that was already forged when registered -
 	  that needs the signature chain.
 
+config ARKRTOS_USE_CPP
+	bool "C++ runtime symbols (pure virtual, atexit, guards, new/delete)"
+	default n
+	help
+	  C++ code needs a handful of symbols that normally come from the
+	  C++ standard library: __cxa_pure_virtual, __cxa_atexit and
+	  __cxa_finalize, the __cxa_guard_* pair behind function-local
+	  statics, and the operator new / delete family. Without them every
+	  C++ translation unit that uses those features fails at link time,
+	  which is what "C++ is basically unusable" meant until now.
+
+	  This switch adds exactly those symbols, and nothing else: no
+	  exceptions (-fno-exceptions), no RTTI (-fno-rtti), no iostream, no
+	  libstdc++. The public kernel headers carry extern "C" guards
+	  unconditionally, so a C++ TU can include them; this switch is the
+	  half that needs a running target.
+
+	  A pure virtual call is a programming error, not a recoverable
+	  condition: it records an ARKRTOS_FAULT_CPPFAIL entry and stops the
+	  system with interrupts off. Default off: at 0 the source compiles
+	  to an empty translation unit.
+
+	  Global constructors: this switch does NOT call them - the startup
+	  code owns that. The LoongArch64 example already walks .init_array;
+	  ARM Compiler __main does it through its C library; see
+	  docs/C++支持.md for the per-port contract.
+
+config ARKRTOS_CPP_HEAP_BYTES
+	int "C++ heap arena size in bytes (0 = no operator new/delete)"
+	range 0 1048576
+	depends on ARKRTOS_USE_CPP
+	default 0
+	help
+	  Bytes reserved in .bss for operator new. It is a static arena:
+	  fixed at link time, first fit, adjacent free blocks merged on
+	  free. 0 disables operator new/delete entirely (the rest of the
+	  runtime is still provided) so a build that never allocates does
+	  not reserve memory for a heap it does not use.
+
+	  Deliberately not tied to the kernel memory pool: a C++ object's
+	  lifetime is the program's business, and mixing the two allocators
+	  would make "who owns this block" unanswerable.
+
+config ARKRTOS_CPP_ATEXIT_MAX
+	int "__cxa_atexit table capacity (entries)"
+	range 0 256
+	depends on ARKRTOS_USE_CPP
+	default 16
+	help
+	  Entries for __cxa_atexit. Each static object with a destructor
+	  registers one at construction. 0 removes __cxa_atexit entirely:
+	  static destructors are then never registered, which is fine on a
+	  target that never exits, but it must be a stated choice, not an
+	  accident.
+
+config ARKRTOS_USE_UTEST
 config ARKRTOS_USE_UTEST
 	bool "On-board unit test framework"
 	default y

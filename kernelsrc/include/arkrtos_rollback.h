@@ -41,6 +41,9 @@
 #ifndef __ARKRTOS_ROLLBACK_H__
 #define __ARKRTOS_ROLLBACK_H__
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "arkrtos_types.h"
 #include "arkrtos_app_image.h"   /* arkrtos_app_header_t (allow() takes one) */
 
@@ -112,5 +115,9 @@ uint32 arkrtos_rollback_list(arkrtos_rollback_entry_t *p_out, uint32 max);
 
 /** @brief Admissions granted since the last reset (each one was a rollback). */
 uint32 arkrtos_rollback_permits(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* __ARKRTOS_ROLLBACK_H__ */
