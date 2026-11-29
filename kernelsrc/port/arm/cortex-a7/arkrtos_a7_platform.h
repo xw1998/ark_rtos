@@ -44,6 +44,12 @@ void a7_gic_enable_irq(uint32_t irq, uint8_t priority);
 uint32_t a7_gic_ack(void);
 void a7_gic_eoi(uint32_t iar);
 
+/* ---- port 侧诊断读数（只读，不参与调度决策） ----
+ * `arkrtos_port_svc_user_count()`：trap 帧 CPSR 模式位 == 0x10 的 SVC 次数。
+ * 它是「非特权任务真的在发系统调用」的硬读数（见
+ * docs/QEMU模拟器移植与验证.md §17），示例与门禁都读它。 */
+uint32_t arkrtos_port_svc_user_count(void);
+
 /* ---- i.MX GPT 周期定时器 ---- */
 #define A7_GPT1_BASE        0x02098000u
 #define A7_GPT1_IRQ         55u

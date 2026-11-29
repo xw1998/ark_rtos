@@ -3,13 +3,10 @@
 * @brief Ark RTOS Cortex-A7（ARMv7-A，A32 状态）异常入口与上下文切换
 * @details 与 Cortex-M / RISC-V / LoongArch 三份 port 的 arkrtos_context.S
 *          承担同样的三件事：异常/系统调用入口、任务切换、恢复一个已保存
-*          的上下文。A-profile 与 M-profile 的差别只有下面四条，全部落在
-*          本文件里，内核看不到：
+*          的上下文。A-profile 与 M-profile 的差别全部落在本文件里：
 *
 *          1) **没有 PendSV**。A-profile 的异常入口是 8 条固定向量（VBAR），
-*             没有「置挂起位、异常返回后再进一次异常」的机制，也没有
-*             可编程优先级的软件中断（GIC 的 SGI 是给其他核/其他优先级用
-*             的，单核上用它切换会把「谁打断谁」变得不可判定）。所以：
+*             没有「置挂起位、异常返回后再进一次异常」的机制。所以：
 *               - 任务上下文里的切换请求由 arkrtos_port_switch_task_inline
 *                 **就地完成**：在调用者栈上构造一份与异常帧同格式的帧，
 *                 调 C 半段决定切给谁，再按返回帧 rfeia；
@@ -19,49 +16,63 @@
 *
 *          2) **进入异常会切模式**。SVC / IRQ / FIQ / 中断向量各自有自己的
 *             栈指针 bank，所以入口第一件事是用 SRSDB 把「返回地址 + 被
-*             打断现场的 CPSR」压到 **SVC 模式**的栈上（SRS 的第二个操作数
-*             指定目标 bank），再用 `cps #0x13` 切到 SVC 模式。之后所有
-*             压栈都落在 SVC 栈上，退出时 rfeia 一次回到被打断的模式与
-*             地址。
+*             打断现场的 CPSR」压到 **SVC 模式**的栈上，再用 `cps #0x13`
+*             切到 SVC 模式。之后所有压栈都落在 SVC 栈上，退出时 rfeia
+*             一次回到被打断的模式与地址。
 *
 *          3) **r8-r12 只在 FIQ 模式里是银行寄存器**（A-profile 的
 *             FIQ bank）。本文件在 `cps #0x13` 之后才 push r0-r12，所以
-*             无论从 SVC / IRQ / 未定义 / 中止哪一种模式进来，压下的都是
-*             **被打断上下文**的 r8-r12；被 FIQ 银行藏起来的那一份没人
-*             看得见，也就不需要保存。这一条让 IRQ 与 FIQ 可以共用同一段
-*             入口代码（真硅上 GIC group0 走 nFIQ，QEMU 的 A7MPCore 模型
-*             把 group0 当 nIRQ 送 —— 两种载体行为必须一致）。
+*             从 SVC / IRQ / 未定义 / 中止进来的都是**被打断上下文**的
+*             r8-r12。**已知边界**：从 FIQ 进来时，被打断现场的 r8-r12 在
+*             FIQ bank 里，本文件保存的是 SVC bank 的那一份 —— 也就是说
+*             「FIQ 打断用户代码且该代码正用 r8-r12」这一情形不被支持
+*             （本 port 不用 FIQ：GIC group0 在 QEMU 上按 nIRQ 送）。
 *
 *          4) **返回地址的修正只对中止类异常成立**（ARM 状态：取指/数据
 *             中止的 LR 指向「出错指令 + 8」，减 4 才是出错指令 + 4）。
 *             IRQ / FIQ / SVC 的 LR 已经指向下一条指令，一个字都不许减。
 *
-*          栈帧（64 字节 = 16 个字，8 字节对齐；与
+*          5) **User 模式需要两个栈**。A-profile 的 r13 按模式分 bank：
+*             User 的 r13_usr 与 SVC 的 r13_svc 是两个物理寄存器。任务
+*             跑在 User 模式时，异常帧落在 r13_svc 上；返回 User 之前必须
+*             把该任务的用户 sp 装回 r13_usr。r13_usr 是**一个** bank，
+*             不随任务走，所以用户 sp 必须逐任务保存在帧里 —— 这就是下方
+*             帧布局里的「用户 sp 槽」（字 13）。
+*
+*          栈帧（72 字节 = 18 个字，8 字节对齐；与
 *          arkrtos_port_stack_init() 造的帧逐字段相同）：
 *
 *              字偏移  内容                         字偏移  内容
-*              0       r0                           8       r8
-*              1       r1                           9       r9
-*              2       r2                           10      r10
-*              3       r3                           11      r11
-*              4       r4                           12      r12
-*              5       r5                           13      lr（返回地址的备份）
-*              6       r6                           14      PC（异常返回地址）
-*              7       r7                           15      CPSR（被恢复的 PSR）
+*              0       r0                           9       r9
+*              1       r1                           10      r10
+*              2       r2                           11      r11
+*              3       r3                           12      r12
+*              4       r4                           13      用户 sp（仅当被打断
+*              5       r5                                   现场是 User/System，
+*              6       r6                                   否则为 0）
+*              7       r7                           14      被打断上下文的 lr
+*              8       r8                           15      保留 / 首入魔数
+*                                                         16      PC（返回地址）
+*                                                         17      CPSR
 *
-*          **入口的压栈顺序被拆成两段，是为了让 SRSDB 的 8 个字节正好落在
-*          帧的最高两个字上**：SRSDB 先递减 8 并写入 [PC][CPSR]，随后
-*          `sub sp, sp, #56` + `stmia` 把 14 个通用寄存器填进低 14 个字。
-*          两段之间没有空隙，所以「C 半段拿到的指针」就是帧基址，rfeia
-*          在出口处直接从基址 +56 取 PC。
+*          为什么 PC/CPSR 放在**最高**两个字：SRSDB 把 LR 与 SPSR 写在
+*          「目标模式 sp - 8 / - 4」，正好落在 16/17 两个槽上；随后
+*          `sub sp, sp, #64` + `stmia` 填低 13 个字，再补 13/14/15。
+*          两段之间没有空隙，所以 C 半段拿到的指针就是帧基址，出口在
+*          「基址 + 64」处取 PC/CPSR，正是旧版 `add sp, sp, #56; rfeia`
+*          的同一口径（64 = 72 - 8，rfeia 自身再回写 +8）。
 *
 *          **已知识别不了的边界**（不得当成「已经支持」）：
-*            - 任务跑在 **SVC 模式**（特权态）。User 模式的 r13 是另一个
-*              bank，本文件没有保存/切换它 —— 打开 ARKRTOS_USE_PRIV 之前
-*              必须先补「每任务 SVC 栈 + 用户 sp 槽」这两件事；
-*            - 没有 VFP/NEON 现场保存（板级把 ARKRTOS_USE_FPU 压成 0）；
-*            - 没有故障恢复：未定义/中止一律进 a7_trap_c 的致命分支，
-*              打印现场后 wfi，不假装能恢复。
+*            - 无 VFP/NEON 现场保存（板级把 ARKRTOS_USE_FPU 压成 0）；
+*            - 无 MMU 按任务分页：用户任务与内核共享同一张恒等映射，
+*              隔离只有「特权级」这一层，没有地址空间隔离；
+*            - 无故障恢复：未定义/中止一律进 a7_trap_c 的致命分支，
+*              打印现场后 wfi，不假装能恢复；
+*            - 用户栈与内核帧**共用一个生长区**：内核帧压在任务栈顶，
+*              用户 sp 从帧基址往下长。用户代码向上越界（写自己 sp 之上）
+*              就能压到内核帧 —— 这条要靠 MMU 页权限才堵得住，登记为欠账。
+*              内核一侧不会踩进用户栈：异常入口进 C 之前把 sp 换到
+*              a7_trap_stack_top 那块专用栈（见文件末尾）。
 *
 * @note 本文件由 GCC 预处理（.S 大写后缀），板级宏在汇编里也可见。
 * @author xw
@@ -80,6 +91,14 @@
 #define A7_TRAP_FIQ         6
 #define A7_TRAP_RESERVED    7
 #define A7_TRAP_RESET       8
+
+/* 帧内字节偏移（与 arkrtos_port.c 的 A7_FR_* 同一套，改一处必须改两处） */
+#define A7_OFF_USP          52      /* 字 13 */
+#define A7_OFF_LR           56      /* 字 14 */
+#define A7_OFF_PAD          60      /* 字 15 */
+#define A7_OFF_PC           64      /* 字 16 */
+#define A7_OFF_CPSR         68      /* 字 17 */
+#define A7_FRAME_BYTES      72
 
 /* ============================================================
  * 向量表（VBAR 指向这里；8 条，每条 4 字节的 b）
@@ -100,37 +119,57 @@ a7_vectors:
     .size   a7_vectors, . - a7_vectors
 
 /* ============================================================
- * 异常入口（两种，区别只在「怎么拿到 SVC 栈与被打断的 PC」）
- *
- * **为什么要分两种**：SRSDB 的目标模式若与当前模式相同，ARM 架构规定
- * 行为不可判定。本 port 的任务恒跑在 SVC 模式，所以 SVC / 未定义 / 中止
- * 这三类同步异常**都是从 SVC 模式进 SVC 模式**——用 SRSDB 会踩到那条
- * 不可判定路径。QEMU 9.2 的实测行为是：把 LR/SPSR 写进了 sp-8、sp-4，
- * 但**不回写 sp**，于是帧基址比预期高 8 字节，PC/CPSR 落进了 r12/lr 槽，
- * 出口 rfeia 从「基址 + 56/60」取到的是任务栈上的活动数据 → 返回垃圾
- * 地址（实测 pc=0x80202BD4、lr=&s_sem）。
- *
- * 所以按「进入时的模式是否就是 SVC」分两类：
- *   - **跨模式入口**（UNDEF 进 UND 模式、PABT/DABT 进 ABT 模式、IRQ 进
- *     IRQ 模式、FIQ 进 FIQ 模式）：用 SRSDB 把 lr/spsr 压进 SVC 栈，再
- *     `cps #0x13` 取任务的 sp。这正是 SRS 被设计出来的用法。
- *   - **同模式入口**（SVC、复位：本来就是 SVC 模式）：显式构造同样的
- *     64 字节帧，不碰 SRS。
- *
- * **这条分类是踩出来的**：最初把 UNDEF/PABT/DABT 也划进「同模式」，结果
- * 中止入口在自己的 ABT 模式里 `sub sp, sp, #64` —— 用的是**从未初始化过的
- * sp_abt**（QEMU 上是个垃圾地址），第一条 stm 就再次数据中止，形成
- * 「中止处理程序自己中止」的死循环（GDB 实测 sp=0xf7b8a8c0、PSR 模式 0x17）。
- *
- * 两种入口产出的帧**逐字节同构**（16 字：r0..r12 / lr / PC / CPSR），
- * 出口与 arkrtos_port_stack_init、arkrtos_port_resume_task 共用一套。
+ * 公共出口：按帧里的 CPSR 决定「回 User 还是回 SVC」
+ * @details 进入时 sp = 帧基址，r0-r12 已由调用方 ldmia 还原。
+ *          1) CPSR 模式位 == User(0x10) → 先把字 13 的用户 sp 装回
+ *             r13_usr（System 模式与 User 共用 r13，所以借道 System 写）：
+ *             `cps #0x1F; mov sp, rX; cps #0x13`。r13_svc 在借道期间
+ *             不受影响（bank 各自独立）。
+ *          2) 两种情形都从「基址 + 64」rfeia：那里是 PC / CPSR，rfeia
+ *             自身把 sp 再抬 8 字节。
+ *          返回 SVC 时 sp 落在基址 + 72；返回 User 时 r13_svc 也落在
+ *          基址 + 72，于是下一次异常在同一位置重建帧，栈不漂移。
  * ============================================================ */
+    .macro A7_EXIT
+    /* **r0 只能当临时寄存器用到 ldmia 之前**（踩出来的）：早期版本由调用方
+     * 先 `ldmia sp, {r0-r12}` 再进本宏，宏里用 r3 判模式位，结果把刚恢复
+     * 的 r3 覆盖成 0x13 —— 任务换回来时 r3 里是「SVC 模式号」而不是它自己
+     * 的值，下一处把 r3 当地址用的指令就跳到数据区（实测 UNDEF pc 落在
+     * arkrtos_ready_head，被打断现场的 r3=0x00000013）。
+     * 现在把恢复 r0-r12 这一步收进本宏、放在模式判定与 r13_usr 安装之后：
+     * 前面所有临时寄存器用法都会被 ldmia 覆盖掉，恢复出来的现场是干净的。 */
+    ldr     r0, [sp, #A7_OFF_CPSR]
+    and     r0, r0, #0x1F
+    cmp     r0, #0x10
+    bne     9f
+    ldr     r0, [sp, #A7_OFF_USP]
+    cps     #0x1F
+    mov     sp, r0
+    cps     #0x13
+9:
+    ldr     lr, [sp, #A7_OFF_LR]
+    ldmia   sp, {r0-r12}
+    add     sp, sp, #64
+    rfeia   sp!
+    .endm
 
-/* ------------------------------------------------------------
- * 跨模式入口：IRQ / FIQ
+/* ============================================================
+ * 入口 1：跨模式入口（IRQ / FIQ / UNDEF / ABT / RESERVED）
  * @param name   入口符号
  * @param kind   异常种类
- * ------------------------------------------------------------ */
+ * @param fixlr  1 = 中止类，需要 sub lr, lr, #4
+ *
+ * **为什么要分两种**：SRSDB 的目标模式若与当前模式相同，ARM 架构规定
+ * 行为不可判定。跨模式（IRQ/FIQ/UND/ABT）用 SRSDB 是它被设计出来的
+ * 用法；SVC 与复位本来就是 SVC 模式，必须显式构造（见入口 2）。
+ * QEMU 9.2 实测：同模式 SRSDB 会把 LR/SPSR 写进 sp-8/sp-4 但**不回写
+ * sp**，帧基址整体高 8 字节，PC/CPSR 落进 r12/lr 槽 → 返回垃圾地址。
+ *
+ * **用户现场的捕获**：被打断的 CPSR 若显示 User/System（0x10/0x1F），
+ * 说明被打断的是用户代码，它的 sp/lr 在 User bank 里；借道 System 模式
+ * （与 User 共用 r13/r14）读出来存进字 13/14。此时 r0-r12 已经落栈，
+ * 可以安全地当临时寄存器用。
+ * ============================================================ */
     .macro A7_TRAP_XMODE name, kind, fixlr
     .section .text.a7_trap, "ax", %progbits
     .align  2
@@ -138,40 +177,58 @@ a7_vectors:
     .type   \name, %function
 \name:
     .if \fixlr
-    /* 中止类异常：LR = 出错指令 + 8（ARM 状态），减 4 得到「出错指令 + 4」，
-     * 与 IRQ/SVC 的「下一条指令」同口径。必须在 SRSDB 之前做：SRSDB 存的
-     * 是 lr_abt 的当前值。 */
     sub     lr, lr, #4
     .endif
-    /* 把「返回地址 + 被打断现场的 CPSR」压进 **SVC 模式**的栈（跨模式，可判定）。 */
+    /* LR + SPSR 压进 **SVC 模式**的栈（跨模式可判定），sp_svc -= 8。 */
     srsdb   sp!, #0x13
-    /* 切到 SVC 模式：此后 r13 是任务/内核的栈。 */
+    /* 切到 SVC：此后 r13 是任务的栈。 */
     cps     #0x13
-    /* 关中断必须在切到 SVC 模式**之后**做：CPSID 改的是当前模式 CPSR 的
-     * I/F 位，在 IRQ 模式里关掉不影响 SVC 模式的 CPSR。 */
+    /* 关中断必须在切到 SVC 之后：CPSID 改的是当前模式 CPSR 的 I/F 位。 */
     cpsid   if
-    /* 帧的低 14 个字：r0-r12 + lr（SVC 银行里就是被打断任务的 lr）。 */
-    sub     sp, sp, #56
-    stmia   sp, {r0-r12, lr}
+    /* 帧的低 13 个字：r0-r12（r0/r1 此后可当临时用）。 */
+    sub     sp, sp, #64
+    stmia   sp, {r0-r12}
+    /* 字 15 = 保留，必须显式清零：它与 LOCAL 入口、切换路径共用同一个
+     * 「帧形状」判定（port 侧用 A7_BOOT_MAGIC 区分首入帧），留着上一轮的
+     * 脏值会让判定串档。 */
+    mov     r0, #0
+    str     r0, [sp, #A7_OFF_PAD]
+
+    ldr     r2, [sp, #A7_OFF_CPSR]      /* 被打断的 CPSR（SRS 已写好） */
+    and     r3, r2, #0x1F
+    cmp     r3, #0x10
+    cmpne   r3, #0x1F
+    beq     1f
+    /* 内核现场：字 13 = 0，字 14 = lr（SVC bank 的 lr 就是被打断的 lr）。 */
+    mov     r3, #0
+    str     r3, [sp, #A7_OFF_USP]
+    str     lr, [sp, #A7_OFF_LR]
+    b       2f
+1:
+    /* 用户现场：借道 System 读 r13/r14（= User 的 sp/lr）。 */
+    cps     #0x1F
+    mov     r0, sp
+    mov     r1, lr
+    cps     #0x13
+    str     r0, [sp, #A7_OFF_USP]
+    str     r1, [sp, #A7_OFF_LR]
+2:
     mov     r0, sp
     mov     r1, #\kind
+    ldr     sp, =a7_trap_stack_top
     bl      a7_trap_c
     mov     sp, r0
-    ldmia   sp, {r0-r12, lr}
-    add     sp, sp, #56
-    rfeia   sp!
+    A7_EXIT
     .size   \name, . - \name
     .endm
 
-/* ------------------------------------------------------------
- * 同模式入口：SVC / UNDEF / PABT / DABT / RESERVED / RESET
- * @param name   入口符号
- * @param kind   异常种类
- * @param fixlr  1 = 中止类，需要 sub lr, lr, #4
- * @details 显式压 64 字节帧。先关中断（CPSID 改的是当前 CPSR，此时仍在
- *          SVC 模式，改的就是任务回填用的那个 CPSR），框架建好之前不被
- *          抢占；被打断的 CPSR 从 SPSR 取，不受 CPSID 影响。
- * ------------------------------------------------------------ */
+/* ============================================================
+ * 入口 2：同模式入口（SVC / 复位）
+ * @details SVC 可能从 User 模式来（用户任务发系统调用），也可能从 SVC
+ *          来（内核自己发 SVC）。两种情况都已在 SVC 模式，帧基址 = 进入
+ *          时的 sp - 72；被打断的 sp/lr 仍按 CPSR 的模式位决定要不要
+ *          从 System bank 取。
+ * ============================================================ */
     .macro A7_TRAP_LOCAL name, kind, fixlr
     .section .text.a7_trap, "ax", %progbits
     .align  2
@@ -180,28 +237,41 @@ a7_vectors:
 \name:
     cpsid   if
     .if \fixlr
-    /* 中止类异常：LR = 出错指令 + 8（ARM 状态），减 4 得到「出错指令 + 4」，
-     * 与 IRQ/SVC 的「下一条指令」同口径。 */
     sub     lr, lr, #4
     .endif
-    /* 帧基址 = 进入时的 sp - 64。字 0..12 是 r0-r12（r2/r3 后面当临时用，
-     * 此时已经存进帧里，出口 ldmia 会还原它们）。 */
-    sub     sp, sp, #64
+    sub     sp, sp, #A7_FRAME_BYTES
     stmia   sp, {r0-r12}
-    add     r2, sp, #52
-    str     lr, [r2]              /* 字 13 = 被打断上下文的 lr */
-    add     r2, sp, #56
-    str     lr, [r2]              /* 字 14 = PC（同步异常返回点就是 lr） */
+    add     r2, sp, #A7_OFF_PC
+    str     lr, [r2]                    /* 字 16 = PC（同步异常返回点） */
     mrs     r3, spsr
-    add     r2, sp, #60
-    str     r3, [r2]              /* 字 15 = 被打断的 CPSR */
+    add     r2, sp, #A7_OFF_CPSR
+    str     r3, [r2]                    /* 字 17 = 被打断的 CPSR */
+    mov     r2, #0
+    add     r1, sp, #A7_OFF_PAD
+    str     r2, [r1]                    /* 字 15 = 保留 */
+
+    and     r3, r3, #0x1F
+    cmp     r3, #0x10
+    cmpne   r3, #0x1F
+    beq     1f
+    mov     r3, #0
+    str     r3, [sp, #A7_OFF_USP]
+    str     lr, [sp, #A7_OFF_LR]
+    b       2f
+1:
+    cps     #0x1F
+    mov     r0, sp
+    mov     r1, lr
+    cps     #0x13
+    str     r0, [sp, #A7_OFF_USP]
+    str     r1, [sp, #A7_OFF_LR]
+2:
     mov     r0, sp
     mov     r1, #\kind
+    ldr     sp, =a7_trap_stack_top
     bl      a7_trap_c
     mov     sp, r0
-    ldmia   sp, {r0-r12, lr}
-    add     sp, sp, #56
-    rfeia   sp!
+    A7_EXIT
     .size   \name, . - \name
     .endm
 
@@ -219,28 +289,51 @@ a7_vectors:
     A7_TRAP_LOCAL a7_reset_trap,    A7_TRAP_RESET,    0
 
 /* ============================================================
+ * 首次进入用户态
+ * @details 只被「初始帧被改写成用户任务」的那条路调用（见
+ *          arkrtos_port.c 的 a7_switch_inline）。约定进入时长这样：
+ *            - sp   = 帧基址 + 72（内核出口把 sp 抬到了帧顶）
+ *            - lr   = 任务入口
+ *            - r0-r12 = 0（初始帧本来就全零，所以这里可以自由使用）
+ *          动作：r13_usr = 帧基址（用户栈从这个位置往下长，内核帧压在
+ *          它上面，互不重叠）；SPSR_svc = User/ARM；`movs pc, lr` 回填
+ *          CPSR 并跳到入口。
+ * ============================================================ */
+    .section .text.a7_user, "ax", %progbits
+    .align  2
+    .global a7_user_bootstrap
+    .type   a7_user_bootstrap, %function
+a7_user_bootstrap:
+    sub     r12, sp, #A7_FRAME_BYTES
+    cps     #0x1F                       /* System：与 User 共用 r13 */
+    mov     sp, r12
+    cps     #0x13
+    mov     r0, #0x10                   /* User、ARM 状态、I/F 开 */
+    msr     spsr_cxsf, r0
+    movs    pc, lr
+    .size   a7_user_bootstrap, . - a7_user_bootstrap
+
+/* ============================================================
  * 任务上下文里的「就地切换」
  * @details 调用者是 arkrtos_port_switch_task()（C）。这里构造一份与异常
- *          入口同格式的帧：14 个通用寄存器 + 返回地址 + 当前 CPSR，然后
- *          调 C 半段 a7_switch_inline() 决定切给谁，最后按返回的帧 rfeia。
- *          **注意**：本路径进入时不在异常里，CPSR 里的 I 位可能是「关」，
- *          恢复时按帧里的值走 —— 与 Cortex-M 的 PendSV 语义一致：切回来
- *          的代码紧接着会执行 arkrtos_port_exit_critical() 重新开中断。
+ *          入口同格式的帧：13 个通用寄存器 + 用户 sp 槽 + 返回地址 +
+ *          当前 CPSR，然后调 C 半段 a7_switch_inline() 决定切给谁，最后
+ *          按返回的帧 rfeia。
+ *          本路径只在 SVC 上下文里被调用（s_in_trap != 0 时改为挂起），
+ *          所以「被打断的现场」一定是内核现场：字 13 = 0。
  * ============================================================ */
     .section .text.a7_switch, "ax", %progbits
     .align  2
     .global arkrtos_port_switch_task_inline
-    .type   arkrtos_port_switch_task_inline, %function
+    .type arkrtos_port_switch_task_inline, %function
 arkrtos_port_switch_task_inline:
     /* **CPSID 必须是第一条指令**（踩出来的，见 docs/QEMU模拟器验证 §16.3）：
      * 只要建帧窗口里放进哪怕一条 IRQ，就可能出现下面这条必然损坏的序列——
-     *   sub sp,#64（帧只预留、还没填）→ IRQ 到来 → 异常入口在**同一地址**
+     *   sub sp,#N（帧只预留、还没填）→ IRQ 到来 → 异常入口在**同一地址**
      *   建了自己的帧 → 异常出口里调度器决定切走 → 被保存的「idle 上下文」
-     *   其实是「就地切换的半成品」：PC 停在 stmia、sp 已被内核恢复成
-     *   「帧基址 + 64」= 原 sp（任务栈顶之上）。等 idle 再被调度回来，
-     *   入口会从这条 PC 继续执行 stmia，把 52 字节写到栈顶**外面**，
-     *   压穿到相邻任务的栈底（实测把 s_stack_a 的栈底写花，随后任务 A
-     *   在 putu 里 pop 出 0x18000 之类的野地址）。
+     *   其实是「就地切换的半成品」。等 idle 再被调度回来，入口会从这条
+     *   PC 继续执行 stmia，把寄存器写到栈顶**外面**，压穿到相邻任务的
+     *   栈底。
      * 关中断后再建帧，整段（含 bl a7_switch_inline）不会被任何异常插进来。
      *
      * 原 CPSR 不能在这里用 `mrs` 现取：`mrs rX, cpsr` 会破坏一个还在帧外
@@ -248,24 +341,22 @@ arkrtos_port_switch_task_inline:
      * （arkrtos_port_switch_task）在调用前把原 CPSR 存进
      * arkrtos_a7_switch_cpsr，这里直接读内存 —— 关中断之后读是安全的。 */
     cpsid   if
-    sub     sp, sp, #64
+    sub     sp, sp, #A7_FRAME_BYTES
     stmia   sp, {r0-r12}          /* 原 r0-r12；r2/r3 此后可当临时用 */
     ldr     r2, =arkrtos_a7_switch_cpsr
     ldr     r2, [r2]              /* 原 CPSR：含 I/F，必须原样交回 rfeia */
-    add     r3, sp, #52
-    str     lr, [r3]              /* 字 13 = 被打断上下文的 lr */
-    add     r3, sp, #56
-    str     lr, [r3]              /* 字 14 = PC（返回地址） */
-    add     r3, sp, #60
-    str     r2, [r3]              /* 字 15 = CPSR */
+    mov     r3, #0
+    str     r3, [sp, #A7_OFF_USP] /* 字 13 = 0（内核现场） */
+    str     lr, [sp, #A7_OFF_LR]  /* 字 14 = 被打断上下文的 lr */
+    str     r3, [sp, #A7_OFF_PAD] /* 字 15 = 保留 */
+    str     lr, [sp, #A7_OFF_PC]  /* 字 16 = PC（返回地址） */
+    str     r2, [sp, #A7_OFF_CPSR]/* 字 17 = CPSR */
 
     mov     r0, sp
     bl      a7_switch_inline
     mov     sp, r0
 
-    ldmia   sp, {r0-r12, lr}
-    add     sp, sp, #56
-    rfeia   sp!
+    A7_EXIT
     .size   arkrtos_port_switch_task_inline, . - arkrtos_port_switch_task_inline
 
 /* ============================================================
@@ -278,9 +369,33 @@ arkrtos_port_switch_task_inline:
     .type   arkrtos_port_resume_task, %function
 arkrtos_port_resume_task:
     mov     sp, r0
-    ldmia   sp, {r0-r12, lr}
-    add     sp, sp, #56
-    rfeia   sp!
+    A7_EXIT
     .size   arkrtos_port_resume_task, . - arkrtos_port_resume_task
+
+/* ============================================================
+ * 异常处理用的内核栈（单核、非可重入）
+ * @details **为什么必须有这一块**（踩出来的）：异常帧建在任务栈顶，
+ *          帧基址以下的空间在 User 任务里正是**用户栈**的生长区。若
+ *          a7_trap_c() 直接接着帧基址往下压自己的 C 帧（SVC 服务、
+ *          中断分发、调度都是几百字节），就会把用户任务已经压栈的
+ *          局部变量与返回地址逐个覆盖掉，异常返回后用户代码跳到垃圾
+ *          地址（实测 UNDEF，pc 落在别的栈区里）。
+ *
+ *          所以异常入口在建好帧之后把 sp 换到这块专用栈再进 C，C 返回
+ *          帧指针后再换回来（A7_EXIT 需要 sp = 帧基址）。非可重入是
+ *          安全的：入口第一件事是 `cpsid if`，整个 C 段不可能再被
+ *          IRQ/FIQ 打断；处理段里再抛故障（fatal）也走同一块栈，属
+ *          一次性停机，不涉及重入。
+ *
+ *          4 KB 够不够：实测 SVC 服务 + 调度 + 栈守卫扫描的最深路径
+ *          约 1 KB，留 4 倍余量；栈守卫（ARKRTOS_USE_STACK_GUARD）扫的
+ *          是任务栈与 idle 栈，不碰这块。
+ * ============================================================ */
+    .section .bss, "aw", %nobits
+    .align  3
+a7_trap_stack:
+    .space  4096
+    .global a7_trap_stack_top
+a7_trap_stack_top:
 
     .end

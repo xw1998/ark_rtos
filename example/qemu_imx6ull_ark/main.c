@@ -32,6 +32,7 @@
 #include "arkrtos_config.h"
 #include "arkrtos.h"
 #include "arkrtos_board.h"
+#include "arkrtos_a7_platform.h" /* arkrtos_port_svc_user_count() 的声明 */
 
 /* A-profile 的软件帧是 64 字节整帧（16 字），一个任务 2 KB 与其它 QEMU 目标
  * 同档，避免"换个目标就换一套余量"的口径漂移。 */
@@ -40,6 +41,11 @@
 
 static uint32 s_stack_a[TASK_STACK_WORDS];
 static uint32 s_stack_b[TASK_STACK_WORDS];
+#if (ARKRTOS_USE_PRIV == 1)
+static uint32 s_stack_u[TASK_STACK_WORDS];
+/* 用户态计数由 port 层统计：trap 帧里的 CPSR 模式位 == 0x10 就加一。
+ * 内核不认识帧布局，这个读数只能从 port 取（见 arkrtos_port.c）。 */
+#endif
 static uint32 s_idle_stack[IDLE_STACK_WORDS];
 
 static int32 s_sem = -1;
@@ -122,6 +128,43 @@ static void task_b(void)
     }
 }
 
+#if (ARKRTOS_USE_PRIV == 1)
+/**
+* @brief 任务 U：User(0x10) 模式下的任务，每轮打一次读数并发一次 SVC
+* @details 它是这一档唯一跑在非特权态的上下文，用来把三条链路一起压住：
+*          1) 首入：内核帧里的 PC 被 port 换成 `a7_user_bootstrap`，由它把
+*             sp 换到用户栈、用 `msr spsr_cxsf` + `movs pc,lr` 落到 User；
+*          2) 每轮切换：r13_usr 是 CPU bank、不随任务走，所以 port 必须在
+*             进/出时把它从/向帧的第 13 字搬一次（见 arkrtos_context.S 的
+*             A7_EXIT）；
+*          3) SVC：`arkrtos_get_time_ms()` 从 User 发起，trap 帧的 CPSR 模式
+*             位必须是 0x10 —— svc_from_user 递增就是这条的硬证据，比
+*             「看起来能跑」可靠（UNDEF/ABT 仍是 fatal，不能靠它取证）。
+*/
+static void task_u(void)
+{
+    uint32 round = 0u;
+
+    for(;;)
+    {
+        arkrtos_board_puts("[U] round=");
+        arkrtos_board_putu(round);
+        arkrtos_board_puts(" mode=user svc_from_user=");
+        arkrtos_board_putu(arkrtos_port_svc_user_count());
+        arkrtos_board_puts(" ms=");
+        arkrtos_board_putu(arkrtos_get_time_ms());
+        arkrtos_board_puts("\n");
+
+        round++;
+        /* 用户态只能走 SVC 版阻塞：`_internal` 是内核侧的直调实现，里面会
+         * 直接做特权指令（cps / rfeia）与关中断，在 User 模式下必然 UNDEF。
+         * 这一行是「非特权任务必须经系统调用进入内核」的实证约束，不是风格
+         * 选择。 */
+        arkrtos_task_wait(500u);
+    }
+}
+#endif /* ARKRTOS_USE_PRIV == 1 */
+
 /**
 * @brief 进入空闲上下文并启动调度
 * @details 顺序不可换：
@@ -162,6 +205,9 @@ int main(void)
 {
     int32 id_a;
     int32 id_b;
+#if (ARKRTOS_USE_PRIV == 1)
+    int32 id_u;
+#endif
 
     arkrtos_port_board_init();
 
@@ -171,6 +217,16 @@ int main(void)
      * 那时任务表必须已经就位（顺序见 arkrtos_init.h 文件头 1~8 步）。 */
     id_a = arkrtos_task_register(task_a, s_stack_a, sizeof(s_stack_a), 10u, 0u);
     id_b = arkrtos_task_register(task_b, s_stack_b, sizeof(s_stack_b), 11u, 0u);
+#if (ARKRTOS_USE_PRIV == 1)
+    /* 只把这一个任务降成用户态：A / B 仍是特权任务，同一份镜像里两种
+     * 帧并存 —— 切换若把 CPSR 恢复错，特权任务下一轮就会取指异常，
+     * 不需要额外的判据。 */
+    id_u = arkrtos_task_register(task_u, s_stack_u, sizeof(s_stack_u), 12u, 0u);
+    if(id_u > 0)
+    {
+        arkrtos_task_table[id_u - 1].is_priv = 0u;
+    }
+#endif
 
     arkrtos_port_irq_init();
 
@@ -183,6 +239,10 @@ int main(void)
     arkrtos_board_putu((uint32)id_a);
     arkrtos_board_puts(" task_b=");
     arkrtos_board_putu((uint32)id_b);
+#if (ARKRTOS_USE_PRIV == 1)
+    arkrtos_board_puts(" task_u=");
+    arkrtos_board_putu((uint32)id_u);
+#endif
     arkrtos_board_puts(" sem=");
     arkrtos_board_putu((uint32)s_sem);
     arkrtos_board_puts(" sysclk=");

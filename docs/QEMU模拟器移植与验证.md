@@ -10077,8 +10077,9 @@ GPT 两次读数不同、末行 `IMX6ULL-BOOT OK`；判定函数自带合成日�
 
 1. **L2 载体**，不是真硅（[验证载体分级](验证载体分级.md)）。`-icount` 给的是确定性，
    不是硅片时序。
-2. 任务跑在 **SVC 特权模式**：User 模式的 r13 是另一个 bank，本档没有保存/切换它，
-   也没有每任务 SVC 栈。打开 `ARKRTOS_USE_PRIV` 之前必须补这两件事。
+2. 任务跑在 **SVC 特权模式**：User 模式的 r13 是另一个 bank，本档（`ARKRTOS_USE_PRIV=0`）
+   没有保存/切换它。这两件事在 §17 的 `PRIV=1` 档里补上了（18 字帧 + 逐任务 r13_usr），
+   但那一档仍是全局 trap 栈、没有按任务页表。
 3. **无 VFP/NEON 现场保存**（板级 `ARKRTOS_USE_FPU=0`）；无 MMU 按任务分页；
    无故障恢复（UND/ABT 一律打印现场后 `wfi`，不假装能恢复）。
 4. 单核。SMP、GIC 的 SGI 路由、缓存维护（D/I-cache 全关）都不在这一档。
@@ -10087,8 +10088,96 @@ GPT 两次读数不同、末行 `IMX6ULL-BOOT OK`；判定函数自带合成日�
 
 ### 16.6 下一步
 
-1. User 模式 + 每任务 SVC 栈（`ARKRTOS_USE_PRIV` 的前置）；
+1. ~~User 模式 + 每任务 SVC 栈~~：User 模式与逐任务 r13_usr 已在 §17 打通；
+   每任务独立 SVC/trap 栈**仍未做**（现在是全局 4 KB），留在 §17.7 继续跟；
 2. VFP/NEON 现场保存（懒保存 + FPEXC/FPSCR）；
 3. MMU 按任务页表（M2，与 §15.5 的 cache 维护合并做）；
 4. 故障恢复接线（`arkrtos_fault_record` 在 A-profile 上的入口）；
 5. ARM EABI 号段 + musl 动态装载（`PT_INTERP` / `PT_DYNAMIC`）。
+
+## 17. Cortex-A7 User 模式：r13_usr 逐任务搬家 + 18 字帧 + 用户态 SVC
+
+§16 的三任务全跑在 SVC(0x13)。这一节把 `task_u` 排到 **User(0x10)**，让「非特权任务
+能发系统调用、能被打断、能被切走再切回」这条链路第一次真的跑起来。开关是
+`ARKRTOS_USE_PRIV`（默认 0，`PRIV=0/1` 两档共存，见 17.5）。
+
+### 17.1 为什么 A-profile 的 User 任务比 M-profile 难一个量级
+
+Cortex-M 的用户线程模式与特权线程模式**共用 r13**（主栈/进程栈靠 `CONTROL.SPSEL`
+选），所以「用户任务的栈指针」天然随任务走。Cortex-A 不是这样：
+
+- `r13_usr` / `r14_usr` 是 **CPU bank**，任何模式下都不能由 C 直接读写，也不能
+  `stmia` 到它；`cps #0x1F`（System，与 User 共用 bank）可以间接读，但 `CPS` 指令
+  在 User 模式本身是 UNDEF。
+- 于是「用户 sp」必须**逐任务存在帧里**（字 13），进/出 User 时由汇编搬进/搬出。
+- 帧因此从 16 字变成 **18 字 / 72 字节**：多出「用户 sp」和「保留」两字。
+
+### 17.2 18 字帧
+
+| 字 | 内容 | 字节偏移 |
+|---|---|---|
+| 0..12 | r0–r12 | 0 / 48 |
+| 13 | **用户 sp（usp）**；内核帧填 0 | 52 |
+| 14 | 被打断的 lr | 56 |
+| 15 | 保留（`A7_BOOT_MAGIC 0x00A7B007` 表示「首入帧」） | 60 |
+| 16 | PC（异常返回地址） | 64 |
+| 17 | CPSR | 68 |
+
+两种入口（跨模式 SRSDB / 同模式显式构造）都仍逐字同构；改动只有三处：`sub sp,#72`、
+出口 `add sp,#64` 后 `rfeia sp!`（PC/CPSR 在 64/68），以及**字 15 必须显式写**
+——它是「首入 vs 恢复」的判别位，留脏值会让判定串档（§17.4 第 3 条）。
+
+### 17.3 首入与逐次切换
+
+- **首入**：`arkrtos_port_stack_init()` 造帧时把 `PC = a7_user_bootstrap`、
+  `字15 = A7_BOOT_MAGIC`。`a7_user_bootstrap` 在 SVC 里把 `sp` 换成帧里的 usp、
+  `msr spsr_cxsf` 装 0x10、`movs pc, lr` 落到 User。
+- **逐次切换**：`A7_EXIT` 读帧字 17 的模式位；是 0x10 就把字 13 装进 `r13_usr`
+  （借道 System 模式），再把字 14 装 `lr`，最后 `ldmia sp,{r0-r12}` 与 `rfeia`。
+- **被打断的现场**：IRQ/UND/ABT 从 User 进来时，r13/r14 在 User bank 里，入口宏用
+  `cps #0x1F` 借道 System 读出来存字 13/14（此时 r0–r12 已落栈，可当 scratch）。
+
+### 17.4 四个根因
+
+| 现象 | 根因 | 处置 |
+|---|---|---|
+| 崩溃现场 `r3=0x00000013`（帧里恢复出来的 r3 被人改成了 SVC 模式号） | 旧 `A7_EXIT` 在调用方 `ldmia sp,{r0-r12}` **之后**用 `r3` 判模式位。**恢复现场之后不能再用被恢复的寄存器当 scratch** | 把 `ldmia sp,{r0-r12}` 收进宏，放在模式判定与 r13_usr 安装之后；判定改用 r0 |
+| `[U] round=0` 之后立刻 `UNDEF pc=0x8000BFD4 psr=0x20000010`（模式位 0x10 = User） | 用户任务直接调了内核侧 `arkrtos_task_wait_internal()`：里面会执行 `cps`/`rfeia`/关中断，**这些指令在 User 模式一律 UNDEF** | 用户任务只能走 SVC 版 `arkrtos_task_wait()`；这不是风格选择，是非特权态的实现约束 |
+| 开了取证打印就「1 条指令 1 次中断」 | **在中断里打串口**：每字符 2000 次忙等循环，在 `-icount shift=3` 下把虚拟时间推进数毫秒 ≫ 500 µs 节拍周期 ⇒ 刚重装比较器又到点。表现成风暴，并把执行流推到一个与真实缺陷无关的路径上 | 调试打印必须能关（`A7_DBG`，默认 0）；**不能靠打印跑回归** |
+| 首入判定偶发串档 | `A7_TRAP_XMODE` 入口没写字 15（PAD），一直是脏值，与 `A7_BOOT_MAGIC` 撞车 | XMODE 入口补 `mov r0,#0 / str r0,[sp,#A7_OFF_PAD]`，两个入口口径一致 |
+
+### 17.5 实测读数（2026-11-29，20 s，`-icount shift=3`）
+
+`PRIV=0`（内核档）13 轮 A/B、全 `svc_ok`；`PRIV=1`（用户态档）追加 14 行 `[U]`：
+
+```
+[ark] task_a=1 task_b=2 task_u=3 sem=19922944 sysclk=62500000 tick_us=500
+[A] round=0 tick=0 d_tick=0 ms=0 d_ms=0 ms_svc=3 svc_ok
+[B] woke, round=1 tick=16
+[U] round=0 mode=user svc_from_user=0 ms=12
+[A] round=1 tick=1011 d_tick=1011 ms=505 d_ms=505 ms_svc=510 svc_ok
+[U] round=1 mode=user svc_from_user=2 ms=519
+...
+[U] round=13 mode=user svc_from_user=26 ms=6603
+```
+
+判据三条同时成立才算过：`mode=user`（帧 CPSR 模式位确实是 0x10）、
+`svc_from_user` **每轮 +2**（`arkrtos_get_time_ms` + `arkrtos_task_wait` 各一次，
+只从 User 发起）、`ms` 单调且与 A 档同源。
+
+### 17.6 门禁
+
+`tools/qemu_a7_kernel_gate.py` 现在编两档、跑两档：档 1（PRIV=0）判 §16 的四类读数；
+档 2（PRIV=1）复跑同样判据，再判 `[U]` 轮数 ≥ 5、`svc_from_user` 增量恒为 2、
+末值 ≥ 2×(轮数-1)、`ms` 单调。判定函数自检扩展到九类退化（新增：用户态档没有 `[U]`、
+增量不是 2、`ms` 不单调、用户态档 FATAL）。
+
+### 17.7 边界（不许读成什么）
+
+1. 用户态只证明到「能跑、能 SVC、能切回」：**没有每任务独立 SVC/trap 栈**（trap 栈
+   仍是全局 4 KB，`a7_trap_stack`），也没有用户态内存隔离（MMU 按任务页表未做）。
+2. 用户态故障**仍一律 fatal**（UNDEF/ABT 打印现场后 `wfi`），还没有「杀任务而不是
+   停整机」的回收路径。
+3. trap 栈只有 4 KB 且是全局的：用户态任务里发生嵌套陷阱会共用它，深度上限尚未建模。
+4. 无 VFP/NEON 现场保存（板级 `ARKRTOS_USE_FPU=0`），User 任务不能用浮点。
+5. 不构成 Linux ABI 结论：这一档只证明「非特权态 + 系统调用」这条机制可用。

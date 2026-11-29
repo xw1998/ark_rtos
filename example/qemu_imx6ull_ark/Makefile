@@ -3,6 +3,8 @@
 # 用法（在仓库根目录执行）：
 #   make -f example/qemu_imx6ull_ark/Makefile          # 构建 build/qemu_imx6ull_ark/ark_imx6ull.elf
 #   make -f example/qemu_imx6ull_ark/Makefile run      # 构建并在 QEMU 上跑（串口落 build/.../out.txt）
+#   make -f example/qemu_imx6ull_ark/Makefile PRIV=1 BUILD=build/qemu_imx6ull_ark_priv
+#                                                     # 同上，但任务跑 User 模式（ARKRTOS_USE_PRIV=1）
 #
 # 约束：工具链没有 libc，全程 -nostdlib；只链接 -lgcc（整数除法等助手）。
 # 浮点：-mfloat-abi=soft，与板级 ARKRTOS_USE_FPU = 0 一致。
@@ -24,7 +26,12 @@ QEMU      ?= D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-arm.exe
 # cortex-a7 + ARM 状态（A-profile；不是 thumb 不是 mthumb）
 ARCH_FLAGS := -mcpu=cortex-a7 -marm -mfloat-abi=soft
 
-BUILD := build/qemu_imx6ull_ark
+# BUILD / PRIV 都可从命令行覆盖：
+#   make -f example/qemu_imx6ull_ark/Makefile PRIV=1 BUILD=build/qemu_imx6ull_ark_priv
+# PRIV=1 打开 ARKRTOS_USE_PRIV（任务跑 User 模式），默认 0 = 任务跑 SVC，
+# 两档产物必须分目录，否则 .cflags.stamp 之外的中间物会互相覆盖。
+BUILD ?= build/qemu_imx6ull_ark
+PRIV  ?= 0
 ELF   := $(BUILD)/ark_imx6ull_kernel.elf
 LDSCR := $(BUILD)/link.ld
 
@@ -51,11 +58,13 @@ INCLUDES := -Ikernelsrc/include \
 CFLAGS := $(ARCH_FLAGS) -g -O2 -ffreestanding -fno-common -nostdlib -nostartfiles \
           -fno-builtin -ffunction-sections -fdata-sections -Wall -MMD -MP \
           -DARKRTOS_BOARD_CONFIG='"arkrtos_board_config.h"' \
+          -DARKRTOS_USE_PRIV=$(PRIV) \
           -include arkrtos_board_config.h \
           -DLFS_NO_MALLOC -DLFS_NO_ASSERT -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR
 
 ASFLAGS := $(ARCH_FLAGS) -g -x assembler-with-cpp \
            -DARKRTOS_BOARD_CONFIG='"arkrtos_board_config.h"' \
+           -DARKRTOS_USE_PRIV=$(PRIV) \
            -include arkrtos_board_config.h \
           -DMDK_TRACE_ENABLE=1 -DMDK_TRACE_BACKEND_BUFF=1 \
           -DMDK_TRACE_USE_RDTIME=1 -DMDK_TRACE_CPU_HZ=62500000u

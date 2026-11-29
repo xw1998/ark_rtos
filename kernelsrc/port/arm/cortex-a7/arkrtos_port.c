@@ -12,7 +12,7 @@
 *          | SVC 异常（8 位立即数）| SVC 异常（A32 立即数低 8 位同一口径）|
 *          | PendSV 切换           | **就地切换**（无 PendSV 可用）      |
 *          | SysTick 节拍          | ARMv7 通用定时器 CNTP（PPI 29/30）  |
-*          | 硬件自动压栈异常帧    | SRSDB + stmia 手写 64 字节帧        |
+*          | 硬件自动压栈异常帧    | SRSDB + stmia 手写 72 字节帧        |
 *          | PRIMASK               | CPSR.I（cpsid i / cpsie i）         |
 *          | IPSR != 0 判在中断里  | 软件计数 s_in_trap                  |
 *
@@ -22,7 +22,7 @@
 *          软件异常（GIC 的 SGI 是核间/等级中断，拿它做单核切换会让「谁
 *          打断谁」不可判定）。于是与 LoongArch64 同一套拆分：任务上下文里
 *          就地构造帧并 rfeia；异常里只置 s_switch_pending，由 a7_trap_c()
-*          出口结算。两条路径共用同一种 64 字节帧。
+*          出口结算。两条路径共用同一种 72 字节帧。
 *
 *          ## GIC 只用 group0（实测结论，不是偏好）
 *
@@ -43,9 +43,14 @@
 *
 *          ## 已知识别不了的边界
 *
-*          1) **任务跑在 SVC 模式**（特权态）。User 模式需要「每任务 SVC 栈
-*             + 用户 sp 槽」，本 port 还没做 —— 所以板级把
-*             ARKRTOS_USE_PRIV 压成 0，隔离能力登记为欠账；
+*          1) **User 模式已支持，但只有「特权级」这一层隔离**：
+*             - 帧里有用户 sp 槽（字 13），每次恢复前装上 r13_usr；
+*             - 首入走 a7_user_bootstrap（r13_usr 只能借道 System 模式写）；
+*             - 内核帧压在任务栈顶，用户 sp 从帧基址往下长；两者**共用
+*               同一个生长区** —— 用户代码向上越界就能压到内核帧，
+*               这条要靠 MMU 页权限才堵得住，登记为欠账；
+*             - 默认关（板级 ARKRTOS_USE_PRIV=0）：打开它是为了让 ELF/App
+*               能以用户身份起跑，不是默认行为；
 *          2) 没有 VFP/NEON 现场保存（板级 ARKRTOS_USE_FPU=0）；
 *          3) MMU 只做恒等映射的准备工作，运行期不打开（SCTLR.M=0）：
 *             没有按任务隔离的页表之前打开它只会多一层出错面；
@@ -378,14 +383,25 @@ uint8 arkrtos_port_in_isr(void)
 /* ============================================================
  * 系统调用上下文
  * @details 帧布局见 arkrtos_context.S 文件头：r0-r12 在 [0..12]，
- *          lr 在 [13]，PC 在 [14]，CPSR 在 [15]。
+ *          用户 sp 在 [13]，被打断的 lr 在 [14]，[15] 保留（初始帧里放
+ *          魔数，用来认出「这个任务还没跑过」），PC 在 [16]，CPSR 在 [17]。
+ *          为什么要用户 sp 槽：r13_usr 是一个 CPU bank，不随任务走，
+ *          用户任务被切走时必须把它的用户 sp 存进自己的帧，切回来再装回
+ *          去 —— 详见 arkrtos_context.S 文件头第 5 条。
  * ============================================================ */
 #define A7_FR_R0        0u
-#define A7_FR_LR        13u
-#define A7_FR_PC        14u
-#define A7_FR_CPSR      15u
-#define A7_FRAME_WORDS  16u
+#define A7_FR_USP       13u
+#define A7_FR_LR        14u
+#define A7_FR_PAD       15u
+#define A7_FR_PC        16u
+#define A7_FR_CPSR      17u
+#define A7_FRAME_WORDS  18u
 #define A7_FRAME_BYTES  (A7_FRAME_WORDS * 4u)
+
+/* 初始帧在保留字里的魔数：a7_switch_inline() 靠它区分「还没跑过的任务」
+ * 与「跑到一半的任务」。0xA7B007 只是“A7 boot”的记号，任何值都行，
+ * 只要不与真实使用中的保留字冲突 —— 保留字在运行期恒为 0。 */
+#define A7_BOOT_MAGIC   0x00A7B007u
 
 uint32 arkrtos_port_syscall_num(void *p_exc_ctx)
 {
@@ -444,6 +460,19 @@ void arkrtos_port_svc_set_ret(void *p_exc_ctx, unsigned long value)
  * ============================================================ */
 uint32 *a7_switch_inline(uint32 *frame);
 
+/* 首次进入用户态的引导符号（arkrtos_context.S）：把 r13_usr 装成帧基址、
+ * 把 SPSR 写成 User/ARM，再用 movs pc, lr 跳到任务入口。 */
+extern void a7_user_bootstrap(void);
+
+/* 「即将恢复的那个任务该不该跑用户态」：由 arkrtos_port_set_thread_priv()
+ * 在每次激活时写入（内核在 arkrtos_sched_activate() 里按 TCB 的 is_priv
+ * 调它）。默认 1 = 内核态：任何没走激活路径的恢复都不能被误降权。 */
+static uint32 s_next_is_priv = 1u;
+
+/* 从 User 模式进来的 SVC 次数。这是「用户任务真的在用户态跑过」的硬证据：
+ * 内核侧看的是 trap 帧里保存的 CPSR 模式位，不是任务属性。 */
+static volatile uint32 s_svc_from_user = 0u;
+
 /**
 * @brief 就地切换的 C 半段（由 arkrtos_context.S 调用）
 * @param frame 刚构造好的当前帧
@@ -467,6 +496,30 @@ uint32 *a7_switch_inline(uint32 *frame)
     if(next_sp == 0ul)
     {
         return frame;
+    }
+
+    /* 首入改写：stack_init() 造的帧在保留字里带着 A7_BOOT_MAGIC，表示
+     * 「这个任务一次都没跑过」。此刻若它应当跑用户态，就把这份帧改成
+     * 「先进 a7_user_bootstrap」：bootstrap 会把 r13_usr 装好再跳真正
+     * 入口，这样做是因为 r13_usr 是 CPU bank，不能由 C 直接写。
+     * 魔数一律清掉（内核任务也清），否则任务被切走再切回来会被再改一次。 */
+    {
+        uint32 *p_next = (uint32 *)next_sp;
+
+        if(p_next[A7_FR_PAD] == A7_BOOT_MAGIC)
+        {
+            if(s_next_is_priv == 0u)
+            {
+                /* 入口地址要从 PC 搬到 LR：bootstrap 用 `movs pc, lr` 才落
+                 * 得到任务函数，而 LR 原本装的是 arkrtos_task_entry_return
+                 * （特权态收尸路径，用户态跳进去只会取指异常）。 */
+                p_next[A7_FR_LR]   = p_next[A7_FR_PC];
+                p_next[A7_FR_PC]   = (uint32)(unsigned long)a7_user_bootstrap;
+                p_next[A7_FR_CPSR] = 0x00000013u;   /* 先以 SVC 进 bootstrap */
+                p_next[A7_FR_USP]  = 0u;
+            }
+            p_next[A7_FR_PAD] = 0u;
+        }
     }
 
     return (uint32 *)next_sp;
@@ -532,8 +585,31 @@ void arkrtos_port_set_control(uint32 val)
 
 void arkrtos_port_set_thread_priv(uint32 is_priv)
 {
-    (void)is_priv;
+    /* A-profile 上没有 CONTROL.nPRIV：特权级是 CPSR 的模式位，而且是
+     * 帧的一部分，随帧一起被恢复。所以这里只记「下一个要恢复的任务该
+     * 跑哪个级」，由 a7_switch_inline() 在首入时改写帧、由出口的
+     * A7_EXIT 宏在每次恢复前装好 r13_usr。
+     * 不在这里改当前 CPSR：调用者是内核（SVC），改了自己就回不去了。 */
+    s_next_is_priv = (is_priv != 0u) ? 1u : 0u;
 }
+
+uint32 arkrtos_port_svc_user_count(void)
+{
+    return s_svc_from_user;
+}
+
+/* 异常路径取证开关，默认关。
+ *
+ * 打开后会在 IRQ / trap 入口与出口打帧内容（PC / CPSR / sp），用于定位
+ * 「帧在哪一步被写坏」。**默认必须为 0，且不能靠它跑回归**：
+ * 串口忙等（每字符 2000 次循环）在 `-icount shift=3` 下会把虚拟时间推进
+ * 好几毫秒，远大于 500 us 节拍周期，于是「刚重装完比较器就又到点」，
+ * 表现成一条指令一次中断的假风暴，并把执行流推进到与真实缺陷无关的路径上。
+ * 2026-11-29 在 mcimx6ul-evk 上就被这个假风暴误导过一整轮。
+ * 需要取证时改为 1 重编、只跑短时程，判定完立刻改回 0。 */
+#ifndef A7_DBG
+#define A7_DBG  0
+#endif
 
 /* ============================================================
  * 任务热切换（A/B 双缓冲），只在 ARKRTOS_USE_TASK_SWAP == 1 时存在
@@ -550,8 +626,10 @@ uint32 arkrtos_port_swap_frame_bytes(const void *p_exc_ctx, uint32 avail)
         return 0u;
     }
 
-    /* 形状复核：CPSR 的模式位必须是合法模式、且不是 User（本 port 的任务
-     * 跑在 SVC）。内容只用来复核，绝不据此猜形状。 */
+    /* 形状复核：CPSR 的模式位必须是 SVC(0x13)。AB 双缓冲换帧只服务内核
+     * 任务：用户任务(0x10)的帧里 r13/r14 语义是 User bank 的副本，swap
+     * 路径不会重装它们，换过去就会带着错误栈返回，所以这里必须拒收，
+     * 让它走普通保存/恢复路径。内容只用来复核，绝不据此猜形状。 */
     psr = p_words[A7_FR_CPSR];
     if((psr & 0x1Fu) != 0x13u)
     {
@@ -575,7 +653,9 @@ void arkrtos_port_swap_rewrite(void *p_exc_ctx, uint32 entry)
     {
         p_frame[i] = 0u;
     }
-    p_frame[A7_FR_LR] = 0u;
+    p_frame[A7_FR_USP]  = 0u;
+    p_frame[A7_FR_LR]   = 0u;
+    p_frame[A7_FR_PAD]  = 0u;
     p_frame[A7_FR_PC] = entry & ~1u;
     p_frame[A7_FR_CPSR] = 0x13u;
 }
@@ -612,7 +692,9 @@ unsigned long arkrtos_port_stack_init(unsigned long stack_top, void (*entry)(voi
     {
         p_frame[i] = 0u;                        /* r0-r12 */
     }
-    p_frame[A7_FR_LR] = (uint32)(unsigned long)arkrtos_task_entry_return;
+    p_frame[A7_FR_USP]  = 0u;                   /* 用户 sp：首入时由 bootstrap 决定 */
+    p_frame[A7_FR_LR]   = (uint32)(unsigned long)arkrtos_task_entry_return;
+    p_frame[A7_FR_PAD]  = A7_BOOT_MAGIC;        /* 魔数：这个任务还没跑过 */
     p_frame[A7_FR_PC] = (uint32)(unsigned long)entry & ~1u;
     p_frame[A7_FR_CPSR] = 0x00000013u;          /* SVC、ARM、IRQ/FIQ 开 */
 
@@ -879,9 +961,21 @@ static void a7_fatal(uint32 kind, uint32 *frame)
         a7_puthex(frame[A7_FR_LR]);
         a7_puts(" r0=");
         a7_puthex(frame[A7_FR_R0]);
+        a7_puts(" usp=");
+        a7_puthex(frame[A7_FR_USP]);
+        a7_puts(" fp=");
+        a7_puthex((uint32)(unsigned long)frame);
     }
     a7_puts(" depth=");
     a7_putu(s_in_trap);
+    a7_puts(" irq=");
+    a7_putu((uint32)a7_port_irq_count);
+    a7_puts(" spur=");
+    a7_putu((uint32)a7_port_spurious);
+    a7_puts(" tick=");
+    a7_putu(arkrtos_kernel_get_tick());
+    a7_puts(" ctl=");
+    a7_puthex(a7_cntp_ctl_read());
     a7_puts("\n");
 
     for(;;)
@@ -902,6 +996,26 @@ static void a7_irq_dispatch(void)
 
     iar = A7_GICC_IAR;
     a7_port_last_iar = iar;
+    /* 取证用中断计数（见 A7_DBG 注释），默认关。 */
+    if(A7_DBG != 0)
+    {
+        static uint32 s_dbg_n = 0u;
+        s_dbg_n++;
+        if((s_dbg_n < 12u) || ((s_dbg_n % 200u) == 0u))
+        {
+            a7_puts("[irq n=");
+            a7_putu(s_dbg_n);
+            a7_puts(" iar=");
+            a7_puthex(iar);
+            a7_puts(" ctl=");
+            a7_puthex(a7_cntp_ctl_read());
+            a7_puts(" spur=");
+            a7_putu((uint32)a7_port_spurious);
+            a7_puts(" tick=");
+            a7_putu(arkrtos_kernel_get_tick());
+            a7_puts("]\n");
+        }
+    }
 
     if(iar == A7_GIC_INT_SPURIOUS)
     {
@@ -941,11 +1055,37 @@ static void a7_irq_dispatch(void)
  */
 uint32 *a7_trap_c(uint32 *frame, uint32 kind)
 {
+    /* 取证件：入口帧（见 A7_DBG 注释），默认关。 */
+    if(A7_DBG != 0)
+    {
+        static uint32 s_dbg_t = 0u;
+        if(s_dbg_t < 40u)
+        {
+            s_dbg_t++;
+            a7_puts("[trap kind=");
+            a7_putu(kind);
+            a7_puts(" psr=");
+            a7_puthex(frame[A7_FR_CPSR]);
+            a7_puts(" pc=");
+            a7_puthex(frame[A7_FR_PC]);
+            a7_puts(" usp=");
+            a7_puthex(frame[A7_FR_USP]);
+            a7_puts("]\n");
+        }
+    }
     s_in_trap++;
     a7_port_trap_depth = s_in_trap;
 
     if(kind == A7_TRAP_SVC)
     {
+        /* 用户态证据：帧里的 CPSR 模式位就是「这次 SVC 从哪个模式发出」。
+         * 用帧而不是任务属性 —— 一个内核任务也能发 SVC，那时这条计数
+         * 不应增加。 */
+        if((frame[A7_FR_CPSR] & 0x1Fu) == 0x10u)
+        {
+            s_svc_from_user++;
+        }
+
         SVC_Server((void *)frame);
 
 #if (ARKRTOS_USE_TASK_SWAP == 1)
@@ -977,6 +1117,24 @@ uint32 *a7_trap_c(uint32 *frame, uint32 kind)
         {
             unsigned long next_sp = arkrtos_sched_activate(next, (unsigned long)frame);
 
+            /* 取证件：切换落地后的新帧（见 A7_DBG 注释），默认关。 */
+            if(A7_DBG != 0)
+            {
+                static uint32 s_dbg_s = 0u;
+                if(s_dbg_s < 24u)
+                {
+                    s_dbg_s++;
+                    a7_puts("[sw next=");
+                    a7_putu((uint32)next);
+                    a7_puts(" nsp=");
+                    a7_puthex((uint32)next_sp);
+                    a7_puts(" npc=");
+                    a7_puthex((next_sp != 0ul) ? ((uint32 *)next_sp)[A7_FR_PC] : 0u);
+                    a7_puts("]")        ;
+                    a7_puts("\n");
+                }
+            }
+
             if(next_sp != 0ul)
             {
                 frame = (uint32 *)next_sp;
@@ -986,6 +1144,40 @@ uint32 *a7_trap_c(uint32 *frame, uint32 kind)
 
     s_in_trap--;
     a7_port_trap_depth = s_in_trap;
+
+    /* 取证件：出口帧（见 A7_DBG 注释），默认关。 */
+    if(A7_DBG != 0)
+    {
+        static uint32 s_dbg_x = 0u;
+        if(s_dbg_x < 40u)
+        {
+            s_dbg_x++;
+            a7_puts("[out kind=");
+            a7_putu(kind);
+            a7_puts(" fp=");
+            a7_puthex((uint32)(unsigned long)frame);
+            a7_puts(" pc=");
+            a7_puthex(frame[A7_FR_PC]);
+            a7_puts("]\n");
+        }
+    }
+    /* 取证件：正要回 User 态的帧（r13_usr 由 A7_EXIT 装，这里打的是帧里的
+     * 副本），默认关。 */
+    if((A7_DBG != 0) && (frame != 0) && ((frame[A7_FR_CPSR] & 0x1Fu) == 0x10u))
+    {
+        static uint32 s_dbg_e = 0u;
+        if(s_dbg_e < 12u)
+        {
+            s_dbg_e++;
+            a7_puts("[exit->usr pc=");
+            a7_puthex(frame[A7_FR_PC]);
+            a7_puts(" usp=");
+            a7_puthex(frame[A7_FR_USP]);
+            a7_puts(" lr=");
+            a7_puthex(frame[A7_FR_LR]);
+            a7_puts("]\n");
+        }
+    }
 
     return frame;
 }

@@ -21,6 +21,16 @@
      同一时刻取值，容差 ±1 ms；只要出现 `SVC_MISMATCH` 就判红（帧解析歪了）；
   4. **无致命异常**：串口里不许出现 `[A7 FATAL]`；栈守卫不许报 `[STK]`。
 
+同一份源码编两档，两档都要跑（`PRIV=` 切档，见 `example/qemu_imx6ull_ark/Makefile`）：
+
+  - **PRIV=0（内核档）**：A/B/idle 全在 SVC 模式，判上面四条；
+  - **PRIV=1（用户态档）**：多一个 `task_u` 排在 User(0x10) 模式，每轮两次
+    SVC（`arkrtos_get_time_ms` + `arkrtos_task_wait`）都从用户态发起。判据是
+    `[U] round=… mode=user svc_from_user=` 里 **svc_from_user 每轮 +2、末值
+    ≥ 2×(轮数-1)**：这是「r13_usr 逐任务搬家 + trap 帧 CPSR 模式位确实是 0x10」
+    的硬证据，比「看起来没崩」可靠。A/B 的判据同样适用（两个内核任务仍在同一
+    节拍下跑），所以用户态档复用到内核档的判定。
+
 为什么用 `-icount shift=3` 而不是 `shift=auto`
 ---------------------------------------------
 `shift=auto` 会按实测「每秒执行多少条指令」反推 shift，而本 guest 的空闲循环是
@@ -40,10 +50,10 @@ d_tick 越界、B 唤醒次数不够，四种坏法都必须判 FAIL。
 边界
 ----
 - QEMU 是 L2 载体，不是真硅（`docs/验证载体分级.md`）。
-- 本档 MPU（A-profile 本来没有）/ MMU 按任务分页 / 特权分离 / FPU / 文件系统
-  全关（见 `board/imx6ull_100ask/arkrtos_board_config.h`）——「这一档不测」不是
-  「跑过了」。
-- 任务暂跑 SVC 特权模式；User 模式 + 每任务 SVC 栈是后续档，不在这里判。
+- MPU（A-profile 本来没有）/ MMU 按任务分页 / FPU / 文件系统全关（见
+  `board/imx6ull_100ask/arkrtos_board_config.h`）——「这一档不测」不是「跑过了」。
+- 特权分离只到「有 User 任务、能发 SVC、帧能回」这一步：每任务独立 SVC 栈、
+  用户态故障回收（UNDEF/ABT 杀任务而不是 wfi）仍是后续档，不在这里判。
 
 用法
 ----
@@ -69,6 +79,8 @@ ROOT = os.path.dirname(HERE)
 MAKEFILE = "example/qemu_imx6ull_ark/Makefile"
 BUILD_REL = os.path.join("build", "qemu_imx6ull_ark")
 ELF_REL = os.path.join(BUILD_REL, "ark_imx6ull_kernel.elf")
+PRIV_BUILD_REL = os.path.join("build", "qemu_imx6ull_ark_priv")
+PRIV_ELF_REL = os.path.join(PRIV_BUILD_REL, "ark_imx6ull_kernel.elf")
 
 DEFAULT_ARMGCC = "D:/env/tools/gnu_gcc/arm_gcc/bin"
 QEMU_CANDIDATES = (
@@ -92,17 +104,18 @@ DT_TOL = 100            # d_tick 允许 1000 ± 100（±10%）
 DMS_TOL = 30            # d_ms 允许 500 ± 30（±6%）
 MIN_A_ROUNDS = 6        # 至少 6 轮 A 打印
 MIN_B_WAKES = 5         # 至少 5 次真实切换
+MIN_U_ROUNDS = 5        # 用户态档至少 5 轮 [U] 打印
 
 FAILURES = []
 
 
-def ok(detail):
-    print("ok   imx6ul-kernel  %s" % detail)
+def ok(detail, tag="imx6ul-kernel"):
+    print("ok   %-18s %s" % (tag, detail))
 
 
-def bad(detail):
-    FAILURES.append(detail)
-    print("FAIL imx6ul-kernel  %s" % detail)
+def bad(detail, tag="imx6ul-kernel"):
+    FAILURES.append("%s: %s" % (tag, detail))
+    print("FAIL %-18s %s" % (tag, detail))
 
 
 def find_qemu(explicit):
@@ -207,6 +220,61 @@ def _synthetic(a_rounds=8, b_wakes=7, d_tick=1014, d_ms=507,
     return "\n".join(lines) + "\n"
 
 
+def judge_priv(text):
+    """判用户态档（PRIV=1）串口文本。返回问题列表（空 = 全中）。
+
+    先复跑内核档的全部判据（A/B/节拍/SVC/无致命），再加用户态专属三条：
+    `[U]` 轮数、svc_from_user 每轮 +2、ms 单调递增。
+    """
+    problems = judge(text)
+    tag = "user-task: "
+
+    rows = re.findall(r"\[U\] round=(\d+) mode=user svc_from_user=(\d+) ms=(\d+)",
+                      text)
+    if len(rows) < MIN_U_ROUNDS:
+        problems.append(tag + "[U] 打印只有 %d 轮 < %d（User 任务没跑够窗口）"
+                        % (len(rows), MIN_U_ROUNDS))
+        return problems
+
+    rounds = [int(r) for r, _, _ in rows]
+    svcs = [int(v) for _, v, _ in rows]
+    mss = [int(v) for _, _, v in rows]
+
+    if rounds != list(range(len(rows))):
+        problems.append(tag + "轮次不连续：%s" % rounds[:8])
+
+    # 每轮两次 SVC（get_time_ms + task_wait），打印发生在两次之前；所以相邻
+    # 两行必然差 2。差不是 2 就说明「有 SVC 从内核态进来」或「某轮漏发」。
+    steps = sorted(set(b - a for a, b in zip(svcs, svcs[1:])))
+    if steps != [2]:
+        problems.append(tag + "svc_from_user 增量不是恒为 2：%s（User 态 SVC "
+                              "没按轮发生）" % steps[:8])
+    need = 2 * (len(rows) - 1)
+    if svcs[-1] < need:
+        problems.append(tag + "svc_from_user 末值 %d < %d（用户态 SVC 次数不够）"
+                        % (svcs[-1], need))
+
+    if mss != sorted(mss):
+        problems.append(tag + "ms 读数不单调：%s" % mss[:8])
+    if mss[-1] <= 0:
+        problems.append(tag + "ms 读数全为 0（SVC 时间没取到）")
+
+    return problems
+
+
+def _synthetic_priv(u_rounds=8, svc_step=2, ms_base=12, drop_u=False,
+                    ms_desc=False, fatal=False):
+    text = _synthetic(a_rounds=u_rounds, b_wakes=u_rounds - 1, fatal=fatal)
+    if drop_u:
+        return text
+    lines = text.splitlines()
+    for r in range(u_rounds):
+        ms = (u_rounds - r) * 507 if ms_desc else r * 507
+        lines.append("[U] round=%d mode=user svc_from_user=%d ms=%d"
+                     % (r, r * svc_step, ms + ms_base))
+    return "\n".join(lines) + "\n"
+
+
 def self_check():
     """判定函数必须能抓住每一类退化；写松了这里先红。"""
     if judge(_synthetic()):
@@ -227,34 +295,54 @@ def self_check():
     if caught != len(cases):
         bad("self-check: 只抓住 %d/%d 类退化" % (caught, len(cases)))
         return False
+
+    # 用户态档：好日志必须过，四类退化必须各自判红。
+    if judge_priv(_synthetic_priv()):
+        bad("self-check(priv): 好日志被判 FAIL（%s）"
+            % "; ".join(judge_priv(_synthetic_priv())))
+        return False
+    priv_cases = [
+        ("用户态档没有 [U]", _synthetic_priv(drop_u=True)),
+        ("svc_from_user 不按轮 +2", _synthetic_priv(svc_step=1)),
+        ("用户态档出现致命异常", _synthetic_priv(fatal=True)),
+        ("ms 不单调", _synthetic_priv(ms_desc=True)),
+    ]
+    caught = sum(1 for _, text in priv_cases if judge_priv(text))
+    if caught != len(priv_cases):
+        bad("self-check(priv): 只抓住 %d/%d 类退化" % (caught, len(priv_cases)))
+        return False
     return True
 
 
-def build(toolchain, outdir):
+def build(toolchain, outdir, priv=0):
     env = dict(os.environ)
     env["TOOLCHAIN"] = toolchain
-    r = subprocess.run(["make", "-f", MAKEFILE], cwd=ROOT, env=env,
+    args = ["make", "-f", MAKEFILE]
+    if priv:
+        args += ["PRIV=1", "BUILD=" + PRIV_BUILD_REL]
+    r = subprocess.run(args, cwd=ROOT, env=env,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                        timeout=1800)
     if r.returncode != 0:
         bad("build failed: %s" % r.stdout.decode("utf-8", "replace")[-500:])
         return None
-    elf = os.path.join(ROOT, ELF_REL)
+    elf_rel = PRIV_ELF_REL if priv else ELF_REL
+    elf = os.path.join(ROOT, elf_rel)
     if not os.path.isfile(elf):
-        bad("build 没产出 %s" % ELF_REL)
+        bad("build 没产出 %s" % elf_rel)
         return None
     # -kernel 只吃裸文件名：含中文的绝对路径 QEMU 打不开，所以拷进临时目录跑。
-    dst = os.path.join(outdir, "ark_imx6ull_kernel.elf")
+    name = "ark_imx6ull_kernel_priv.elf" if priv else "ark_imx6ull_kernel.elf"
+    dst = os.path.join(outdir, name)
     shutil.copyfile(elf, dst)
     return dst
 
 
-def run_qemu(qemu, outdir):
+def run_qemu(qemu, outdir, elfname="ark_imx6ull_kernel.elf"):
     try:
         r = subprocess.run([qemu, "-M", MACHINE, "-m", "512M",
                             "-display", "none", "-icount", ICOUNT,
-                            "-serial", "stdio", "-kernel",
-                            "ark_imx6ull_kernel.elf"],
+                            "-serial", "stdio", "-kernel", elfname],
                            cwd=outdir, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, timeout=RUN_SECONDS)
         return r.stdout.decode("utf-8", "replace")
@@ -287,6 +375,7 @@ def main(argv):
 
     outdir = tempfile.mkdtemp(prefix="imx6ul_a7_kernel_")
     try:
+        # 档 1：PRIV=0，A/B/idle 全在内核态。
         elf = build(toolchain, outdir)
         if not elf:
             print("\nQEMU-A7-KERNEL-GATE FAIL (build)")
@@ -298,16 +387,31 @@ def main(argv):
                 % ("; ".join(problems), txt[-600:]))
             print("\nQEMU-A7-KERNEL-GATE FAIL (reading)")
             return 1
+        ok("tick d_tick=%d±%d / d_ms=%d±%d, [B] woke>=%d, SVC ok (no "
+           "mismatch), no FATAL/STK on %s"
+           % (EXPECT_D_TICK, DT_TOL, ROUND_MS, DMS_TOL, MIN_B_WAKES, MACHINE))
+
+        # 档 2：PRIV=1，多一个 User(0x10) 任务，SVC 从用户态发起。
+        elf = build(toolchain, outdir, priv=1)
+        if not elf:
+            print("\nQEMU-A7-KERNEL-GATE FAIL (build priv)")
+            return 1
+        txt = run_qemu(qemu, outdir, "ark_imx6ull_kernel_priv.elf")
+        problems = judge_priv(txt)
+        if problems:
+            bad("serial reading: %s | got: %r"
+                % ("; ".join(problems), txt[-600:]), tag="imx6ul-user")
+            print("\nQEMU-A7-KERNEL-GATE FAIL (reading priv)")
+            return 1
+        ok("[U] round>=%d all mode=user, svc_from_user +2/round, "
+           "no FATAL/STK on %s" % (MIN_U_ROUNDS, MACHINE), tag="imx6ul-user")
     finally:
         if args.keep:
             print("run dir kept: %s" % outdir)
         else:
             shutil.rmtree(outdir, ignore_errors=True)
 
-    ok("tick d_tick=%d±%d / d_ms=%d±%d, [B] woke>=%d, SVC ok (no mismatch), "
-       "no FATAL/STK on %s" % (EXPECT_D_TICK, DT_TOL, ROUND_MS, DMS_TOL,
-                                MIN_B_WAKES, MACHINE))
-    print("QEMU-A7-KERNEL-GATE OK (kernel bring-up on %s)" % MACHINE)
+    print("QEMU-A7-KERNEL-GATE OK (kernel bring-up + user mode on %s)" % MACHINE)
     return 0
 
 

@@ -5870,9 +5870,10 @@ hard FAIL — skipping would turn "not verified" into "passed".
 
 1. **L2 carrier, not silicon** ([carrier levels](验证载体分级.en.md)). `-icount` gives
    determinism, not device timing.
-2. Tasks run in **SVC privileged mode**: r13 for User mode is a different bank, and
-   this tier neither saves nor switches it, nor does it have per-task SVC stacks.
-   Both must be added before `ARKRTOS_USE_PRIV` can be turned on.
+2. Tasks run in **SVC privileged mode**: r13 for User mode is a different bank and
+   this tier (`ARKRTOS_USE_PRIV=0`) neither saves nor switches it. §17's `PRIV=1` tier
+   fills both in (18-word frames + per-task r13_usr), but that tier still has a global
+   trap stack and no per-task page tables.
 3. **No VFP/NEON context** (`ARKRTOS_USE_FPU=0`), no per-task MMU page tables, no
    fault recovery (UND/ABT dump the site and `wfi`; nothing pretends to recover).
 4. Single core. SMP, GIC SGI routing and cache maintenance (D/I-cache stay off) are
@@ -5883,8 +5884,113 @@ hard FAIL — skipping would turn "not verified" into "passed".
 
 ### 16.6 Next
 
-1. User mode + per-task SVC stacks (prerequisite for `ARKRTOS_USE_PRIV`);
+1. ~~User mode + per-task SVC stacks~~: user mode and per-task r13_usr landed in §17;
+   per-task SVC/trap stacks are **still missing** (global 4 KB today) and stay tracked
+   under §17.7;
 2. VFP/NEON context save (lazy save + FPEXC/FPSCR);
 3. per-task MMU page tables (M2, together with the cache maintenance noted in §15.5);
 4. hooking up fault recovery (`arkrtos_fault_record` on A-profile);
 5. ARM EABI numbering + musl dynamic loading (`PT_INTERP` / `PT_DYNAMIC`).
+
+## 17. Cortex-A7 User mode: per-task r13_usr + 18-word frames + SVC from user
+
+§16 ran all three tasks in SVC(0x13). This section puts `task_u` in **User(0x10)**, so
+"an unprivileged task can issue a syscall, be interrupted, be switched away and come
+back" runs for the first time. The switch is `ARKRTOS_USE_PRIV` (default 0; both
+`PRIV=0` and `PRIV=1` tiers coexist — see 17.5).
+
+### 17.1 Why User mode is a magnitude harder on A-profile than on M-profile
+
+Cortex-M user/privileged thread mode **share r13** (main vs process stack selected by
+`CONTROL.SPSEL`), so "the user task's stack pointer" follows the task for free.
+Cortex-A is not like that:
+
+- `r13_usr` / `r14_usr` are **CPU banks**: no C code can read or write them, and
+  `stmia` cannot target them. `cps #0x1F` (System, which shares the bank) reads them
+  indirectly — but the `CPS` instruction itself is UNDEF *in* User mode.
+- Therefore the user sp must be stored **per task, inside the frame** (word 13), and
+  moved in/out of `r13_usr` by assembly on every entry/exit.
+- The frame grows from 16 to **18 words / 72 bytes**: one extra word for the user sp
+  plus one reserved.
+
+### 17.2 The 18-word frame
+
+| Word | Content | Byte offset |
+|---|---|---|
+| 0..12 | r0–r12 | 0 / 48 |
+| 13 | **user sp (usp)**; 0 for kernel frames | 52 |
+| 14 | interrupted lr | 56 |
+| 15 | reserved (`A7_BOOT_MAGIC 0x00A7B007` marks a first-entry frame) | 60 |
+| 16 | PC (exception return address) | 64 |
+| 17 | CPSR | 68 |
+
+Both entries (cross-mode SRSDB / same-mode explicit build) stay byte-for-byte
+isomorphic; only three things changed: `sub sp,#72`, the exit's `add sp,#64` followed
+by `rfeia sp!` (PC/CPSR sit at 64/68), and **word 15 must be written explicitly** — it
+distinguishes "first entry" from "resume", and a stale value cross-talks the check
+(root cause 3 in 17.4).
+
+### 17.3 First entry and per-switch handover
+
+- **First entry**: `arkrtos_port_stack_init()` builds the frame with
+  `PC = a7_user_bootstrap` and `word15 = A7_BOOT_MAGIC`. `a7_user_bootstrap` runs in
+  SVC, swaps `sp` to the frame's usp, loads `spsr_cxsf` with 0x10 and does
+  `movs pc, lr` into User mode.
+- **Per switch**: `A7_EXIT` inspects the mode bits of word 17; for 0x10 it moves word
+  13 into `r13_usr` (via System mode), loads word 14 into `lr`, then
+  `ldmia sp,{r0-r12}` and `rfeia`.
+- **Interrupted context**: when IRQ/UND/ABT arrive from User, r13/r14 live in the User
+  bank; the entry macro borrows System mode (`cps #0x1F`) to read them into words
+  13/14 (r0–r12 are already stacked at that point, so they are free as scratch).
+
+### 17.4 Four root causes
+
+| Symptom | Root cause | Fix |
+|---|---|---|
+| Crash site shows `r3=0x00000013` (the restored r3 was overwritten with the SVC mode number) | The old `A7_EXIT` tested the mode bits with `r3` **after** the caller's `ldmia sp,{r0-r12}`. **Never use a restored register as scratch after restoring the context** | Move `ldmia sp,{r0-r12}` into the macro, after the mode test and r13_usr install; test with r0 |
+| Right after `[U] round=0`: `UNDEF pc=0x8000BFD4 psr=0x20000010` (mode bits 0x10 = User) | The user task called the kernel-side `arkrtos_task_wait_internal()`, which executes `cps`/`rfeia`/interrupt masking — **all UNDEF in User mode** | User tasks must use the SVC flavour `arkrtos_task_wait()`; that is an implementation constraint of unprivileged code, not a style choice |
+| With forensic prints on: "one interrupt per instruction" | **Printing over UART inside the interrupt**: ~2000 busy-wait loops per character, which under `-icount shift=3` advances virtual time by milliseconds ≫ the 500 µs tick period ⇒ the comparator is already due again. It looks like a storm and pushes execution onto a path unrelated to the real defect | Debug prints must be switchable (`A7_DBG`, default 0); **never run regressions with them on** |
+| First-entry detection occasionally cross-talked | `A7_TRAP_XMODE` never wrote word 15 (PAD), so it held a stale value that collided with `A7_BOOT_MAGIC` | XMODE entry now does `mov r0,#0 / str r0,[sp,#A7_OFF_PAD]`, matching the other entry |
+
+### 17.5 Measured readings (2026-11-29, 20 s, `-icount shift=3`)
+
+`PRIV=0` (kernel tier): 13 A/B rounds, all `svc_ok`; `PRIV=1` (user tier) adds 14
+`[U]` lines:
+
+```
+[ark] task_a=1 task_b=2 task_u=3 sem=19922944 sysclk=62500000 tick_us=500
+[A] round=0 tick=0 d_tick=0 ms=0 d_ms=0 ms_svc=3 svc_ok
+[B] woke, round=1 tick=16
+[U] round=0 mode=user svc_from_user=0 ms=12
+[A] round=1 tick=1011 d_tick=1011 ms=505 d_ms=505 ms_svc=510 svc_ok
+[U] round=1 mode=user svc_from_user=2 ms=519
+...
+[U] round=13 mode=user svc_from_user=26 ms=6603
+```
+
+Three criteria must hold together: `mode=user` (the frame's CPSR mode bits really are
+0x10), `svc_from_user` **+2 per round** (`arkrtos_get_time_ms` plus
+`arkrtos_task_wait`, both issued from User), and `ms` monotonic and consistent with
+the A tier.
+
+### 17.6 Gate
+
+`tools/qemu_a7_kernel_gate.py` now builds and runs both tiers: tier 1 (PRIV=0) checks
+the four §16 readings; tier 2 (PRIV=1) re-runs the same criteria and additionally
+requires `[U]` rounds ≥ 5, a constant `svc_from_user` step of 2, a final value ≥
+2×(rounds-1) and monotonic `ms`. The judge's self-check grew to nine degradations
+(added: no `[U]` in the user tier, step ≠ 2, non-monotonic `ms`, FATAL in the user
+tier).
+
+### 17.7 Boundaries (what this must not be read as)
+
+1. User mode is proven only up to "runs, issues SVC, gets switched back": there are
+   **no per-task SVC/trap stacks** (the trap stack is still the global 4 KB
+   `a7_trap_stack`) and no user memory isolation (per-task MMU tables are not done).
+2. A user-mode fault is **still fatal** (UNDEF/ABT dump the site and `wfi`); there is
+   no "kill the task instead of the machine" path yet.
+3. The trap stack is 4 KB and global: nested traps inside a user task share it, and
+   the depth bound is not modelled.
+4. No VFP/NEON context save (`ARKRTOS_USE_FPU=0`), so user tasks may not use floats.
+5. No Linux-ABI conclusion: this tier only proves the "unprivileged + syscall"
+   mechanism works.

@@ -78,15 +78,23 @@
  *            S16-S31 的存取（VFP 现场保存尚未实现，开关与编译选项必须
  *            一致，否则切出来的帧对不上）；
  *          - MPU 关：A-profile 的内存保护是 MMU + 特权级，不是 MPU 窗口；
- *          - PRIV 关：任务跑 SVC 特权模式（User 模式需要每任务 SVC 栈 +
- *            用户 sp 槽，尚未实现，见 arkrtos_context.S 文件头）。
+ *          - PRIV 默认关：任务跑 SVC 特权模式。打开后任务首入走
+ *            `a7_user_bootstrap` 落到 User(0x10)，用户 sp 逐任务存在 trap
+ *            帧的第 13 字（r13_usr 是 CPU bank，不随任务走）。这是可选档，
+ *            只提供「特权级」一层隔离，用户栈与内核帧共用生长区，越界要
+ *            MMU 页权限才堵得住，见 arkrtos_context.S 文件头与
+ *            docs/QEMU模拟器移植与验证.md §17。用命令行 -D 覆盖时写法见
+ *            Makefile 的 PRIV 变量。
  * ============================================================ */
 #undef  ARKRTOS_USE_FPU
 #define ARKRTOS_USE_FPU              0
 #undef  ARKRTOS_USE_MPU
 #define ARKRTOS_USE_MPU              0
-#undef  ARKRTOS_USE_PRIV
+/* 用 #ifndef 而不是 #undef+#define：这一档要允许 `-DARKRTOS_USE_PRIV=1`
+ * 从命令行打开（Makefile 的 PRIV 变量），写死会让 -D 撞「宏重定义」。 */
+#ifndef ARKRTOS_USE_PRIV
 #define ARKRTOS_USE_PRIV             0
+#endif
 
 /* 心跳合同：QEMU 上没有看门狗，守卫真咬人的前提不存在，关掉。 */
 #undef  ARKRTOS_USE_KERNEL_GUARD
