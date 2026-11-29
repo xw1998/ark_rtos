@@ -180,6 +180,17 @@ config ARKRTOS_USE_FAULT_RECOVER
 	help
 	  Reclaim a task slot and its resources when its exception handler runs.
 
+config ARKRTOS_USE_A7_USER_FAULT
+	bool "Cortex-A7 user-mode fault recovery"
+	depends on ARKRTOS_USE_PRIV && ARKRTOS_USE_FAULT_RECOVER
+	default n
+	help
+	  When an undefined-instruction or abort exception is taken from a task
+	  running in User mode on an A-profile core, record the fault, rebuild
+	  that task's stack frame and reschedule instead of halting the machine.
+	  Exceptions taken from kernel context stay fatal. Needs
+	  ARKRTOS_USE_PRIV and ARKRTOS_USE_FAULT_RECOVER; off by default.
+
 config ARKRTOS_USE_MPU_APPLY_CACHE
 	bool "MPU context apply cache"
 	default y

@@ -44,17 +44,26 @@
 *          ## 已知识别不了的边界
 *
 *          1) **User 模式已支持，但只有「特权级」这一层隔离**：
-*             - 帧里有用户 sp 槽（字 13），每次恢复前装上 r13_usr；
-*             - 首入走 a7_user_bootstrap（r13_usr 只能借道 System 模式写）；
+*             - 帧里有用户 sp 槽（字 13），每次恢复前由 A7_EXIT 装上 r13_usr；
+*             - 首入只改帧（字 13 = 帧基址、CPSR 模式位 = User），
+*               降权动作完全走 A7_EXIT 的同一条分支（见 a7_first_entry_fixup）；
 *             - 内核帧压在任务栈顶，用户 sp 从帧基址往下长；两者**共用
 *               同一个生长区** —— 用户代码向上越界就能压到内核帧，
 *               这条要靠 MMU 页权限才堵得住，登记为欠账；
 *             - 默认关（板级 ARKRTOS_USE_PRIV=0）：打开它是为了让 ELF/App
 *               能以用户身份起跑，不是默认行为；
 *          2) 没有 VFP/NEON 现场保存（板级 ARKRTOS_USE_FPU=0）；
-*          3) MMU 只做恒等映射的准备工作，运行期不打开（SCTLR.M=0）：
-*             没有按任务隔离的页表之前打开它只会多一层出错面；
-*          4) 未定义/中止一律致命：打印现场后 wfi，不假装能恢复。
+*          3) MMU **已打开**（SCTLR.M=1，4096 条 1 MiB 恒等映射段），但段表
+*             是唯一一张：所有段 AP = 0x0C00（PL1 与 PL0 都可读写）⇒ 用户任务
+*             能访问全部物理内存。按任务页表未做，这一条与上面「共用生长区」
+*             是同一个缺口的两面；
+*          4) 未定义/中止默认致命：打印现场后 wfi，不假装能恢复。
+*             唯一的例外是 ARKRTOS_USE_A7_USER_FAULT == 1：当故障帧的 CPSR
+*             模式位是 User、且当前任务在任务表里标注为 is_priv == 0 时，
+*             判为「用户任务自己踩雷」，打印现场后**复用**内核既有的
+*             arkrtos_cpu_fault_handler() 重启该任务（重建初始帧、任务号不变）；
+*             内核上下文的故障仍一律致命（内核 bug 被悄悄重启比停机更危险）。
+*             详见 a7_user_fault_recover()。
 *
 * @author xw
 */
@@ -62,6 +71,10 @@
 #include "arkrtos_hal.h"
 #include "arkrtos_task.h"
 #include "arkrtos_config.h"
+#include "arkrtos_cfg.h"        /* arkrtos_task_table：用户态故障回收要读 is_priv */
+#if (ARKRTOS_USE_A7_USER_FAULT == 1)
+#include "arkrtos_fault.h"     /* arkrtos_fault_record() + USGFAULT/BUSFAULT */
+#endif
 
 #ifdef ARKRTOS_BOARD_CONFIG
 #include ARKRTOS_BOARD_CONFIG
@@ -460,18 +473,73 @@ void arkrtos_port_svc_set_ret(void *p_exc_ctx, unsigned long value)
  * ============================================================ */
 uint32 *a7_switch_inline(uint32 *frame);
 
-/* 首次进入用户态的引导符号（arkrtos_context.S）：把 r13_usr 装成帧基址、
- * 把 SPSR 写成 User/ARM，再用 movs pc, lr 跳到任务入口。 */
-extern void a7_user_bootstrap(void);
-
 /* 「即将恢复的那个任务该不该跑用户态」：由 arkrtos_port_set_thread_priv()
  * 在每次激活时写入（内核在 arkrtos_sched_activate() 里按 TCB 的 is_priv
  * 调它）。默认 1 = 内核态：任何没走激活路径的恢复都不能被误降权。 */
 static uint32 s_next_is_priv = 1u;
 
+/**
+* @brief 首入改写：把一个「还没跑过」的任务帧改成该跑的样子
+* @param p_next 即将恢复的帧
+* @return 同一个帧指针（就地改写）
+* @details stack_init() 造的帧在保留字里带着 A7_BOOT_MAGIC，表示「这个任务
+*          一次都没跑过」。此刻若它应当跑用户态，就**只改帧本身**：把字 13
+*          写成用户栈顶、CPSR 模式位写成 User。r13_usr 是 CPU bank，C 写不了；
+*          但不需要写 —— A7_EXIT 的 User 分支本来就会用字 13 去装 r13_usr，
+*          与「用户任务从 SVC 返回」走的是同一条宏。
+*          魔数一律清掉（内核任务也清），否则任务被切走再切回来会被再改一次。
+*
+*          **两条出口路径必须共用本函数**：任务上下文就地切换（a7_switch_inline）
+*          与异常出口结算（a7_trap_c）都可能「第一次」把某个任务切上 CPU。
+*          只在前者改写、后者漏掉的话，一个经 trap 出口首调的 User 任务会以
+*          SVC 特权身份从 entry 起跑 —— 特权级形同虚设（2026-11-29 修）。
+*
+*          为什么早期版本用 a7_user_bootstrap（SVC 帧 + `movs pc, lr` 降权），
+*          现在改成帧内直接描述（2026-11-29 修）：bootstrap 隐含一个约定
+*          ——「进入时 sp 必须正好是帧基址 + 72」。故障回收路径里帧由
+*          stack_init() 就地重建，这条约定一旦不成立，bootstrap 的
+*          `sub ip, sp, #72` 就把 r13_usr 装成垃圾（实测 0），任务以 user 态
+*          从 entry 起跑、第一次 push 就写 0xFFFFFFF8 数据中止，然后无限重启。
+*          改成「帧里写死用户栈顶」后，恢复路径不再依赖任何寄存器约定。
+*/
+static uint32 *a7_first_entry_fixup(uint32 *p_next)
+{
+    if(p_next == 0)
+    {
+        return p_next;
+    }
+
+    if(p_next[A7_FR_PAD] != A7_BOOT_MAGIC)
+    {
+        return p_next;
+    }
+
+    if(s_next_is_priv == 0u)
+    {
+        /* 用户栈顶 = 帧基址：用户栈从下往上长（低地址），内核帧固定在
+         * [帧基址, 帧基址+72) 这一段重建，两者不重叠。
+         *
+         * LR 也换成入口：初始帧的 LR 是 arkrtos_task_entry_return（特权态
+         * 收尸路径），用户态跳进去只会取指异常；换成 entry 后，即使任务
+         * 从入口正常 return，也只是回到自己入口（用户态下 entry 不可返回，
+         * 但回溯链干净）。 */
+        p_next[A7_FR_USP]  = (uint32)(unsigned long)p_next;
+        p_next[A7_FR_LR]   = p_next[A7_FR_PC];
+        p_next[A7_FR_CPSR] = 0x00000010u;   /* User、ARM、I/F 开 */
+    }
+    p_next[A7_FR_PAD] = 0u;
+
+    return p_next;
+}
+
 /* 从 User 模式进来的 SVC 次数。这是「用户任务真的在用户态跑过」的硬证据：
- * 内核侧看的是 trap 帧里保存的 CPSR 模式位，不是任务属性。 */
+ * 内核侧看的是 trap 帧里保存的 CPSR 模式位，不是任务属性。
+ *
+ * 除总数外还按任务分桶：同一镜像里可能有多个用户任务（比如 task_u 量时序、
+ * task_f 故意踩雷），全局总数会被别的任务搅动，无法证明「某个任务的每一轮
+ * 都发了该发的 SVC」。分桶让每个任务的读数可归因，门禁据此判「每轮 +2」。 */
 static volatile uint32 s_svc_from_user = 0u;
+static volatile uint32 s_svc_user_by_task[ARKRTOS_TASK_MAX_NUM];
 
 /**
 * @brief 就地切换的 C 半段（由 arkrtos_context.S 调用）
@@ -498,31 +566,9 @@ uint32 *a7_switch_inline(uint32 *frame)
         return frame;
     }
 
-    /* 首入改写：stack_init() 造的帧在保留字里带着 A7_BOOT_MAGIC，表示
-     * 「这个任务一次都没跑过」。此刻若它应当跑用户态，就把这份帧改成
-     * 「先进 a7_user_bootstrap」：bootstrap 会把 r13_usr 装好再跳真正
-     * 入口，这样做是因为 r13_usr 是 CPU bank，不能由 C 直接写。
-     * 魔数一律清掉（内核任务也清），否则任务被切走再切回来会被再改一次。 */
-    {
-        uint32 *p_next = (uint32 *)next_sp;
-
-        if(p_next[A7_FR_PAD] == A7_BOOT_MAGIC)
-        {
-            if(s_next_is_priv == 0u)
-            {
-                /* 入口地址要从 PC 搬到 LR：bootstrap 用 `movs pc, lr` 才落
-                 * 得到任务函数，而 LR 原本装的是 arkrtos_task_entry_return
-                 * （特权态收尸路径，用户态跳进去只会取指异常）。 */
-                p_next[A7_FR_LR]   = p_next[A7_FR_PC];
-                p_next[A7_FR_PC]   = (uint32)(unsigned long)a7_user_bootstrap;
-                p_next[A7_FR_CPSR] = 0x00000013u;   /* 先以 SVC 进 bootstrap */
-                p_next[A7_FR_USP]  = 0u;
-            }
-            p_next[A7_FR_PAD] = 0u;
-        }
-    }
-
-    return (uint32 *)next_sp;
+    /* 首入改写共用 a7_first_entry_fixup()：trap 出口结算也调它，两条路径
+     * 才不会一条改一条不改（见函数注释）。 */
+    return a7_first_entry_fixup((uint32 *)next_sp);
 }
 
 /**
@@ -597,6 +643,169 @@ uint32 arkrtos_port_svc_user_count(void)
 {
     return s_svc_from_user;
 }
+
+uint32 arkrtos_port_svc_user_count_task(int32 tid)
+{
+    if((tid <= 0) || ((uint32)tid > (uint32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return 0u;
+    }
+    return s_svc_user_by_task[tid - 1];
+}
+
+/* ============================================================
+ * 用户态故障回收（ARKRTOS_USE_A7_USER_FAULT，默认 0）
+ * @details 判据只有一条：**故障帧的 CPSR 模式位是 User，且当前任务在任务表
+ *          里标注 is_priv == 0**。两个条件都成立才认为「是用户任务自己踩
+ *          了雷」，否则一律走 a7_fatal() 停机 —— 内核上下文的 UNDEF/ABT
+ *          说明内核有 bug，悄悄重启成「没事」比停机更危险（航空级取向）。
+ *
+ *          为什么重启任务而不是杀掉：Ark 现有的 arkrtos_task_recover() 就是
+ *          「重建栈帧、重新入就绪、保留任务号」的语义（与 Cortex-M 上的
+ *          故障恢复同一套），复用它可以避免多写一条杀任务路径，也免得
+ *          用户任务因为一次越界就永久消失。
+ *
+ *          边界（写在这里免得下一轮当成 bug 查）：
+ *          1) 没有 MMU 按任务页表 ⇒ 「故障」只有非法指令/非法地址两类能被
+ *             捕获，用户任务仍可读整个物理空间；隔离性靠后续 MMU 工作；
+ *          2) 没有限流 ⇒ 一个每轮必崩的任务会按节拍反复重启，日志会刷；
+ *          3) 单核、Cortex-A7 无 VFP 现场保存 ⇒ 故障点若在浮点指令上，
+ *             重启后浮点状态按复位初值处理，不做现场续跑；
+ *          4) 只覆盖 UNDEF/PABT/DABT；SVC 里的非法系统调用号由 SVC_Server
+ *             自行处理，不属于本函数职责。
+ * ============================================================ */
+#if (ARKRTOS_USE_A7_USER_FAULT == 1)
+
+static volatile uint32 s_user_faults = 0u;
+
+uint32 arkrtos_port_user_fault_count(void)
+{
+    return s_user_faults;
+}
+
+/**
+* @brief 用户任务故障判定与回收
+* @param kind   A7_TRAP_UNDEF / A7_TRAP_PABT / A7_TRAP_DABT
+* @param frame  故障帧
+* @param pp_new 输出：要恢复的新帧（成功时写；调用方据此替换返回值）
+* @return 1 = 已回收（不要停机，用 *pp_new 返回）；0 = 不是用户任务故障
+*         （调用方走致命路径）
+*
+* @details 回收动作**复用内核既有的 arkrtos_cpu_fault_handler()**，不自己拼
+*          一套「摘就绪 + 重建帧 + 选下一个」：那条链已经带了 App 连续故障
+*          上限（arkrtos_loader_on_fault）、资源回收、优先级复位，并且它是
+*          **唯一**会在故障路径里调 arkrtos_sched_activate() 的地方 —— 一并
+*          复用它才不会出现「port 自己切一次、退出结算又切一次」的双切。
+*
+*          踩过的坑（2026-11-29）：早先这里直接调 arkrtos_task_recover()，
+*          它只把切换请求挂起（s_switch_pending=1），指望 a7_trap_c 的出口
+*          结算去落地。但故障任务往往是**当时唯一就绪的任务**，调度器算出来
+*          「下一个还是它自己」→ arkrtos_sched_is_switching() 返回
+*          ARKRTOS_TASK_NONE(-1) → 结算整段被跳过 → 返回的仍是那块被
+*          stack_init() 就地重建过的内存 → 任务以 SVC 特权从 entry 起跑，
+*          用户态形同虚设（实测 psr=0x13 二次 UNDEF 停机）。
+*/
+static uint32 a7_user_fault_recover(uint32 kind, uint32 *frame, uint32 **pp_new)
+{
+    int32 tid;
+    unsigned long sp;
+    uint32 ft;
+
+    if(frame == 0)
+    {
+        return 0u;
+    }
+    if((frame[A7_FR_CPSR] & 0x1Fu) != 0x10u)
+    {
+        return 0u;
+    }
+    if((kind != A7_TRAP_UNDEF) && (kind != A7_TRAP_PABT) && (kind != A7_TRAP_DABT))
+    {
+        return 0u;
+    }
+
+    tid = arkrtos_current_task_id;
+    if((tid <= 0) || ((uint32)tid > (uint32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return 0u;
+    }
+    if(arkrtos_task_table[tid - 1].is_priv != 0u)
+    {
+        return 0u;
+    }
+
+    switch(kind)
+    {
+    case A7_TRAP_UNDEF:
+        ft = ARKRTOS_FAULT_USGFAULT;
+        break;
+    case A7_TRAP_PABT:
+        ft = ARKRTOS_FAULT_BUSFAULT;
+        break;
+    default:
+        ft = ARKRTOS_FAULT_BUSFAULT;
+        break;
+    }
+
+    a7_puts("\n[A7 FAULT] task=");
+    a7_putu((uint32)tid);
+    a7_puts(" kind=");
+    a7_putu(kind);
+    a7_puts(" pc=");
+    a7_puthex(frame[A7_FR_PC]);
+    a7_puts(" psr=");
+    a7_puthex(frame[A7_FR_CPSR]);
+    a7_puts(" lr=");
+    a7_puthex(frame[A7_FR_LR]);
+    a7_puts(" usp=");
+    a7_puthex(frame[A7_FR_USP]);
+    if(kind != A7_TRAP_UNDEF)
+    {
+        unsigned long fsr;
+        unsigned long far;
+
+        /* 精确中止时 CP15 的 FSR/FAR 就是「哪一类、哪个地址」，比帧里的
+         * 寄存器更能定根因（帧里 r3 可能只是撞巧对上）。 */
+        if(kind == A7_TRAP_DABT)
+        {
+            __asm__ volatile("mrc p15, 0, %0, c5, c0, 0" : "=r"(fsr));
+            __asm__ volatile("mrc p15, 0, %0, c6, c0, 0" : "=r"(far));
+        }
+        else
+        {
+            __asm__ volatile("mrc p15, 0, %0, c5, c0, 1" : "=r"(fsr));
+            __asm__ volatile("mrc p15, 0, %0, c6, c0, 2" : "=r"(far));
+        }
+        a7_puts(" fsr=");
+        a7_puthex((uint32)fsr);
+        a7_puts(" far=");
+        a7_puthex((uint32)far);
+    }
+    a7_puts("\n");
+
+    /* 复核一次：上面的打印与 arkrtos_fault_record 都可能让 tick 在中间推进，
+     * 但任务属性不会变，这里只是把「判据在动作之前成立」写死成读得到的顺序。 */
+    s_user_faults++;
+
+    sp = arkrtos_cpu_fault_handler(ft);
+    if(sp == 0ul)
+    {
+        a7_puts("[A7 FAULT] recover failed\n");
+        return 0u;
+    }
+
+    *pp_new = (uint32 *)sp;
+    return 1u;
+}
+
+#else
+
+uint32 arkrtos_port_user_fault_count(void)
+{
+    return 0u;
+}
+
+#endif
 
 /* 异常路径取证开关，默认关。
  *
@@ -692,7 +901,7 @@ unsigned long arkrtos_port_stack_init(unsigned long stack_top, void (*entry)(voi
     {
         p_frame[i] = 0u;                        /* r0-r12 */
     }
-    p_frame[A7_FR_USP]  = 0u;                   /* 用户 sp：首入时由 bootstrap 决定 */
+    p_frame[A7_FR_USP]  = 0u;                   /* 用户 sp：首入时由 a7_first_entry_fixup 写 */
     p_frame[A7_FR_LR]   = (uint32)(unsigned long)arkrtos_task_entry_return;
     p_frame[A7_FR_PAD]  = A7_BOOT_MAGIC;        /* 魔数：这个任务还没跑过 */
     p_frame[A7_FR_PC] = (uint32)(unsigned long)entry & ~1u;
@@ -1083,7 +1292,13 @@ uint32 *a7_trap_c(uint32 *frame, uint32 kind)
          * 不应增加。 */
         if((frame[A7_FR_CPSR] & 0x1Fu) == 0x10u)
         {
+            int32 tid_now = arkrtos_current_task_id;
+
             s_svc_from_user++;
+            if((tid_now > 0) && ((uint32)tid_now <= (uint32)ARKRTOS_TASK_MAX_NUM))
+            {
+                s_svc_user_by_task[tid_now - 1]++;
+            }
         }
 
         SVC_Server((void *)frame);
@@ -1102,7 +1317,19 @@ uint32 *a7_trap_c(uint32 *frame, uint32 kind)
     }
     else
     {
+#if (ARKRTOS_USE_A7_USER_FAULT == 1)
+        /* 用户任务自己踩雷：记一条故障后重启它，而不是停机。判据与边界
+         * 见 a7_user_fault_recover() 的注释。内核上下文仍走 a7_fatal()。 */
+        uint32 *p_new = 0;
+
+        if(a7_user_fault_recover(kind, frame, &p_new) == 0u)
+        {
+            a7_fatal(kind, frame);
+        }
+        frame = p_new;
+#else
         a7_fatal(kind, frame);
+#endif
     }
 
     /* 出口结算：异常内部请求的切换在这里落地（与 LoongArch64 同一判定：
@@ -1116,6 +1343,7 @@ uint32 *a7_trap_c(uint32 *frame, uint32 kind)
         if(next >= 0)
         {
             unsigned long next_sp = arkrtos_sched_activate(next, (unsigned long)frame);
+
 
             /* 取证件：切换落地后的新帧（见 A7_DBG 注释），默认关。 */
             if(A7_DBG != 0)
@@ -1179,6 +1407,13 @@ uint32 *a7_trap_c(uint32 *frame, uint32 kind)
         }
     }
 
+    /* 首入改写统一放在这里，两条出口都覆盖：
+     *   1) 切换落地 → 新任务的帧（可能是刚恢复、保留字重新带上
+     *      A7_BOOT_MAGIC 的初始帧）；
+     *   2) 不需要切换（调度器认为「下一个还是它自己」）→ 原样返回的帧 ——
+     *      故障回收就地重建的正是这种情况。
+     * 对普通陷阱帧是空操作（保留字为 0），所以放在唯一出口最省心。 */
+    frame = a7_first_entry_fixup(frame);
     return frame;
 }
 

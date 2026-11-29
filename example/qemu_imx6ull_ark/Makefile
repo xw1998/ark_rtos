@@ -32,6 +32,10 @@ ARCH_FLAGS := -mcpu=cortex-a7 -marm -mfloat-abi=soft
 # 两档产物必须分目录，否则 .cflags.stamp 之外的中间物会互相覆盖。
 BUILD ?= build/qemu_imx6ull_ark
 PRIV  ?= 0
+# PRIV=1 的档位同时打开「用户态故障回收」（User 上下文里的 UNDEF/ABT 重启任务
+# 而不是停机）。它默认是 0（features.h），这里只做「用户态档 = 全开」的成对
+# 口径，这样门禁第二档测的就是完整的用户态语义。
+UFAULT ?= $(PRIV)
 ELF   := $(BUILD)/ark_imx6ull_kernel.elf
 LDSCR := $(BUILD)/link.ld
 
@@ -59,12 +63,14 @@ CFLAGS := $(ARCH_FLAGS) -g -O2 -ffreestanding -fno-common -nostdlib -nostartfile
           -fno-builtin -ffunction-sections -fdata-sections -Wall -MMD -MP \
           -DARKRTOS_BOARD_CONFIG='"arkrtos_board_config.h"' \
           -DARKRTOS_USE_PRIV=$(PRIV) \
+          -DARKRTOS_USE_A7_USER_FAULT=$(UFAULT) \
           -include arkrtos_board_config.h \
           -DLFS_NO_MALLOC -DLFS_NO_ASSERT -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR
 
 ASFLAGS := $(ARCH_FLAGS) -g -x assembler-with-cpp \
            -DARKRTOS_BOARD_CONFIG='"arkrtos_board_config.h"' \
            -DARKRTOS_USE_PRIV=$(PRIV) \
+           -DARKRTOS_USE_A7_USER_FAULT=$(UFAULT) \
            -include arkrtos_board_config.h \
           -DMDK_TRACE_ENABLE=1 -DMDK_TRACE_BACKEND_BUFF=1 \
           -DMDK_TRACE_USE_RDTIME=1 -DMDK_TRACE_CPU_HZ=62500000u

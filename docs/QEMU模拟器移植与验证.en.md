@@ -5933,9 +5933,12 @@ distinguishes "first entry" from "resume", and a stale value cross-talks the che
 ### 17.3 First entry and per-switch handover
 
 - **First entry**: `arkrtos_port_stack_init()` builds the frame with
-  `PC = a7_user_bootstrap` and `word15 = A7_BOOT_MAGIC`. `a7_user_bootstrap` runs in
-  SVC, swaps `sp` to the frame's usp, loads `spsr_cxsf` with 0x10 and does
-  `movs pc, lr` into User mode.
+  `PC = task entry` and `word15 = A7_BOOT_MAGIC`; the first time the task is switched
+  in, `a7_first_entry_fixup()` rewrites the frame (word 13 = frame base, i.e. the user
+  stack top; word 17 = `0x00000010`, User). From there the `A7_EXIT` User branch
+  installs `r13_usr` and `rfeia`s down to User — the very same path as "returning to a
+  user task from SVC", with no dedicated trampoline (the old `a7_user_bootstrap` is
+  deleted; see §18.3 item 1 for why).
 - **Per switch**: `A7_EXIT` inspects the mode bits of word 17; for 0x10 it moves word
   13 into `r13_usr` (via System mode), loads word 14 into `lr`, then
   `ldmia sp,{r0-r12}` and `rfeia`.
@@ -5973,6 +5976,12 @@ Three criteria must hold together: `mode=user` (the frame's CPSR mode bits reall
 `arkrtos_task_wait`, both issued from User), and `ms` monotonic and consistent with
 the A tier.
 
+> With the §18 fault task `task_f` in the same image there are two user tasks, and the
+> global `svc_from_user` is stirred into a +2/+3 alternation by `task_f`'s once-a-second
+> `task_wait`. The gate therefore judges the **per-task bucket** `svc_self` (each `[U]`
+> line prints both `svc_from_user=` and `svc_self=`); see §18.5. The reading above was
+> taken with a single user task, so it only has the global column.
+
 ### 17.6 Gate
 
 `tools/qemu_a7_kernel_gate.py` now builds and runs both tiers: tier 1 (PRIV=0) checks
@@ -5987,10 +5996,142 @@ tier).
 1. User mode is proven only up to "runs, issues SVC, gets switched back": there are
    **no per-task SVC/trap stacks** (the trap stack is still the global 4 KB
    `a7_trap_stack`) and no user memory isolation (per-task MMU tables are not done).
-2. A user-mode fault is **still fatal** (UNDEF/ABT dump the site and `wfi`); there is
-   no "kill the task instead of the machine" path yet.
+2. In **this tier** a user-mode fault is still fatal (UNDEF/ABT dump the site and
+   `wfi`): the §18 recovery path is behind its own switch `ARKRTOS_USE_A7_USER_FAULT`,
+   default 0.
 3. The trap stack is 4 KB and global: nested traps inside a user task share it, and
    the depth bound is not modelled.
 4. No VFP/NEON context save (`ARKRTOS_USE_FPU=0`), so user tasks may not use floats.
 5. No Linux-ABI conclusion: this tier only proves the "unprivileged + syscall"
    mechanism works.
+
+## 18. Cortex-A7 user-mode fault recovery: restart the task on UNDEF/ABT instead of halting
+
+§17 stopped at "runs and can SVC"; a user task shooting itself in the foot (illegal
+instruction, illegal address) still parked the whole machine in `wfi`. This section
+closes that gap: switch `ARKRTOS_USE_A7_USER_FAULT` (default 0, wired as
+`UFAULT ?= $(PRIV)` in `example/qemu_imx6ull_ark/Makefile`, so the user tier has it on),
+whose semantics are **restart the task** — not kill it, not resume at the faulting
+instruction.
+
+### 18.1 Stance: relax only for "the user task tripped on its own"
+
+Four criteria must hold together (`a7_user_fault_recover()`):
+
+1. the frame is non-null and its CPSR mode bits == 0x10 (the trap **came from User**);
+2. `kind` ∈ {UNDEF, PABT, DABT};
+3. `0 < arkrtos_current_task_id <= ARKRTOS_TASK_MAX_NUM`;
+4. the task table marks that task `is_priv == 0` (a real user task, not a "user-mode
+   frame paired with a kernel task" mismatch).
+
+Any criterion failing → return 0 → the caller follows the original `a7_fatal()` halt.
+**Kernel-context UNDEF/ABT stay fatal**: they mean the kernel has a bug, and quietly
+restarting into "looks fine" is more dangerous than halting (the aviation-grade stance
+needed to compete with VxWorks; the switch does not relax it).
+
+Mapping: UNDEF → `ARKRTOS_FAULT_USGFAULT`, PABT/DABT → `ARKRTOS_FAULT_BUSFAULT`.
+
+### 18.2 Mechanism: reuse the kernel fault chain, do not switch by hand
+
+```
+a7_trap_c(frame, kind)
+  └─ else branch (not SVC / IRQ / FIQ)
+       └─ a7_user_fault_recover(frame, kind, &p_new)
+            ├─ four criteria ── any failure → return 0 (fatal path)
+            ├─ print [A7 FAULT] task= kind= pc= psr= lr= usp= [fsr= far=]
+            ├─ s_user_faults++
+            └─ arkrtos_cpu_fault_handler(ft)        ← reuses the existing kernel chain
+                 └─ returns the new frame sp; 0 = unrecoverable → `recover failed`, 0
+```
+
+Why reuse `arkrtos_cpu_fault_handler()` (`arkrtos_task.c`) instead of calling
+`arkrtos_task_recover()` directly: the latter only raises a switch request
+(`s_switch_pending = 1`) and expects the trap exit to settle it. But the faulting task
+is often **the only ready task**, the scheduler concludes "next is itself",
+`arkrtos_sched_is_switching()` returns `ARKRTOS_TASK_NONE(-1)`, and the whole settle
+step is skipped — the task never comes back while the log looks like a successful
+recovery. `arkrtos_cpu_fault_handler()` is the only place on the fault path that calls
+`arkrtos_sched_activate()` directly, and it carries the App repeated-fault limit
+(`arkrtos_loader_on_fault`), resource reclamation and priority reset; reusing it also
+avoids a double switch ("port switches once, exit settle switches again").
+
+### 18.3 Three root causes (including the important one of this round)
+
+| Symptom | Root cause | Fix |
+|---|---|---|
+| After recovery the task repeats once a second: `kind=4 pc=… psr=00000010 usp=00000000 fsr=00000808 far=FFFFFFF8`, `[F] alive` never appears | The old `a7_user_bootstrap` drop-privilege path implied the contract "on entry `sp == frame base + 72`"; frames on the recovery path are **rebuilt in place** by `arkrtos_task_stack_init()`, the contract does not hold ⇒ `sub ip, sp, #72` yields 0 ⇒ `r13_usr = 0` ⇒ the user task's first `push` writes `0xFFFFFFF8` ⇒ DABT ⇒ recovered again ⇒ endless restart | **Delete the bootstrap**: `a7_first_entry_fixup()` writes "word 13 = frame base, word 17 = 0x10" straight into the frame, and dep privilege + `r13_usr` install are entirely the `A7_EXIT` User branch (the same path as "returning to a user task from SVC", with no register contract at all) |
+| `[A7 FAULT]` reports the pc of the instruction **after** the faulting one | `fixlr` only did `sub lr, lr, #4`; on ARMv7 A32 only **data abort** uses "faulting instruction + 8", the rest are "+4", and SVC/IRQ/FIQ/RESET are "+0" | The macro parameter is now a byte count: UNDEF/PABT/RESERVED pass 4, DABT passes 8, the rest 0 |
+| Gate judged "`svc_from_user` increment is not always 2: [2, 3]" | The fault case `task_f` is also a user task, and its once-a-second `task_wait` is also a user-mode SVC, stirring the global count into a +2/+3 alternation | Counting became **per-task buckets** (`arkrtos_port_svc_user_count_task(tid)`); `[U]` lines also print `svc_self=`; the gate judges the task's own bucket at +2 and the global only for "never goes backwards, never below the task bucket" |
+
+> How it was found (reproducible without leaving code behind): `-d exec,cpu -D ec.log`
+> prints R00–R15 and PSR between translation blocks. After `cps #0x1F` the printed R13
+> is the **System/User bank** value — that is what pinned the bug to `r13_usr = 0`
+> rather than a wrong `sp_svc`. `-d in_asm` misleads: each TB is recorded only on its
+> first translation, so repeated executions never appear and it cannot tell you whether
+> something executed.
+
+### 18.4 Measured readings (2026-11-29, 25 s, PRIV=1, `-icount shift=3`)
+
+```
+[ark] task_a=1 task_b=2 task_u=3 task_f=4 sem=19922944 sysclk=62500000 tick_us=500
+[A] round=0 tick=0 d_tick=0 ms=0 d_ms=0 ms_svc=3 svc_ok
+[B] woke, round=1 tick=15
+[U] round=0 mode=user svc_from_user=0 svc_self=0 ms=13
+[F] enter faults=0
+
+[A7 FAULT] task=4 kind=1 pc=8000B5F4 psr=60000010 lr=8000B428 usp=80206950
+[F] alive faults=1
+[A] round=1 tick=1011 d_tick=1011 ms=505 d_ms=505 ms_svc=510 svc_ok
+[B] woke, round=2 tick=1029
+[U] round=1 mode=user svc_from_user=3 svc_self=2 ms=520
+...
+[U] round=5 mode=user svc_from_user=13 svc_self=10 ms=2548
+```
+
+Key points: `psr=60000010` has the **User** mode bits (not the kernel's 0x13) and
+`usp=80206950` is non-zero (first-entry frame rewrite took effect); there is **exactly
+one** `[A7 FAULT]`, after which `[F] alive faults=1` appears once a second; the A/B/U
+chains are unaffected (`d_ms=507`); the 3/5/8/10/13 +2/+3 alternation of
+`svc_from_user` is exactly the `task_f` contamination, while `svc_self` is strictly +2.
+
+### 18.5 Gate
+
+Tier 2 (PRIV=1) of `tools/qemu_a7_kernel_gate.py` adds a "user-mode fault recovery"
+group on top of the existing criteria. It fails on:
+
+- `[A7 FAULT]` line count != 1 (0 = treated as fatal; >1 = endless restart);
+- `kind != 1` (not UNDEF) or `psr & 0x1F != 0x10` (not raised from User);
+- any `[A7 FAULT] recover failed`;
+- `[F] enter faults=0` appearing != 1 time;
+- `[F] alive` lines < 2, or `faults` not constantly 1 (counter reset / task not alive);
+- `svc_self` step != 2, final value < 2×(rounds-1), or a global count that goes
+  backwards or drops below the task bucket.
+
+The judge's `self_check()` gained 9 degradations for this group plus 1 regression guard
+("failing when the global count is stirred = the criterion is wrong"); all pass, and
+both tiers report `QEMU-A7-KERNEL-GATE OK`.
+
+### 18.6 Boundaries (what this must not be read as)
+
+1. The semantics are **restart the task** (rebuild the initial frame via
+   `arkrtos_task_stack_init()`, make it ready again, keep the task id) — not kill, and
+   not resume at the faulting instruction: post-fault state is gone.
+2. **No per-task memory isolation**: every segment in the `a7_mmu_init()` table has AP
+   `0x0C00` (both PL1 and PL0 may read/write), so user tasks can read the whole
+   physical space. `task_f` distinguishes "before / after restart" with the static
+   `s_f_faulted` only because of this; that case must change once per-task page tables
+   land.
+3. Each restart rebuilds the stack frame (one stack reuse); the fault site is not kept,
+   so there is no core dump.
+4. No throttling: a task that crashes every round restarts on every tick and floods the
+   UART; the gate turns precisely that into a failure ("`[A7 FAULT]` lines > 1").
+5. Coverage is UNDEF/PABT/DABT only; an illegal syscall number inside SVC is handled by
+   `SVC_Server`; there is no VFP context save (`ARKRTOS_USE_FPU=0`), so a fault inside a
+   floating-point instruction restarts with reset-value FP state.
+
+### 18.7 Next
+
+- Per-task SVC/trap stacks (still the global 4 KB `a7_trap_stack`);
+- Per-task MMU tables (the gap in §18.6 item 2);
+- VFP/NEON context save;
+- ARM EABI sections + musl dynamic loading (the next step toward the Linux ABI).

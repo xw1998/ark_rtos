@@ -46,6 +46,9 @@ static uint32 s_stack_u[TASK_STACK_WORDS];
 /* 用户态计数由 port 层统计：trap 帧里的 CPSR 模式位 == 0x10 就加一。
  * 内核不认识帧布局，这个读数只能从 port 取（见 arkrtos_port.c）。 */
 #endif
+#if (ARKRTOS_USE_PRIV == 1) && (ARKRTOS_USE_A7_USER_FAULT == 1)
+static uint32 s_stack_f[TASK_STACK_WORDS];
+#endif
 static uint32 s_idle_stack[IDLE_STACK_WORDS];
 
 static int32 s_sem = -1;
@@ -129,11 +132,16 @@ static void task_b(void)
 }
 
 #if (ARKRTOS_USE_PRIV == 1)
+/* task_u 的任务号：注册后写入，任务体据此读自己的 SVC 分桶。任务只可能在
+ * 调度器启动后被切上 CPU，而启动在注册之后，所以这里没有可见性竞争。 */
+static volatile int32 s_u_tid = -1;
+
 /**
 * @brief 任务 U：User(0x10) 模式下的任务，每轮打一次读数并发一次 SVC
 * @details 它是这一档唯一跑在非特权态的上下文，用来把三条链路一起压住：
-*          1) 首入：内核帧里的 PC 被 port 换成 `a7_user_bootstrap`，由它把
-*             sp 换到用户栈、用 `msr spsr_cxsf` + `movs pc,lr` 落到 User；
+*          1) 首入：port 改初始帧（第 13 字 = 用户栈顶、CPSR 模式位 = User），
+*             出口宏 A7_EXIT 装好 r13_usr 后 rfeia 到入口 —— 与普通
+*             「从 SVC 返回用户任务」同一条路径，没有专用 trampoline；
 *          2) 每轮切换：r13_usr 是 CPU bank、不随任务走，所以 port 必须在
 *             进/出时把它从/向帧的第 13 字搬一次（见 arkrtos_context.S 的
 *             A7_EXIT）；
@@ -151,6 +159,11 @@ static void task_u(void)
         arkrtos_board_putu(round);
         arkrtos_board_puts(" mode=user svc_from_user=");
         arkrtos_board_putu(arkrtos_port_svc_user_count());
+        /* 分桶读数：全局数会被同一镜像里其它用户任务（故障用例 task_f 每秒
+         * 一次 task_wait）搅动，只有本任务的桶能证明「每轮恰好两次 SVC」
+         * （get_time_ms + task_wait）。门禁判的就是这一列。 */
+        arkrtos_board_puts(" svc_self=");
+        arkrtos_board_putu(arkrtos_port_svc_user_count_task(s_u_tid));
         arkrtos_board_puts(" ms=");
         arkrtos_board_putu(arkrtos_get_time_ms());
         arkrtos_board_puts("\n");
@@ -164,6 +177,55 @@ static void task_u(void)
     }
 }
 #endif /* ARKRTOS_USE_PRIV == 1 */
+
+#if (ARKRTOS_USE_PRIV == 1) && (ARKRTOS_USE_A7_USER_FAULT == 1)
+/* 第一趟置 1，用来区分「重启前的第一趟」与「恢复后的第二趟」。
+ * 必须是静态量：任务重启会由 arkrtos_task_stack_init() 重建栈帧，
+ * 任务里的局部变量会回到初值，只有静态区不受影响。 */
+static volatile uint32 s_f_faulted = 0u;
+
+/**
+* @brief 任务 F：用户态故意执行一条未定义指令，验证「故障回收而非停机」
+* @details 期望序列（门禁 tools/qemu_a7_kernel_gate.py 按此判红）：
+*          1) 第一趟打印 `[F] enter faults=0`，然后 `udf #0` 触发 UNDEF；
+*          2) port 的 a7_user_fault_recover() 判为「用户任务自己踩雷」，
+*             打恰好一条 `[A7 FAULT] task=.. kind=1 pc=.. psr=0x..10`，
+*             调 arkrtos_task_recover() 重启本任务；
+*          3) 第二趟从 entry 重跑，s_f_faulted 已是 1，打印
+*             `[F] alive faults=1` 并每秒打一次 —— 证明任务真的活过来了，
+*             而不是整机 wfi。
+*
+*          若 port 没把首入改写成用户态，本任务会以 SVC 特权跑在 udf 上，
+*          故障帧 psr 模式位就是 0x13，回收条件不成立 -> 走 `[A7 FATAL]`
+*          undef -> 整机停机。所以这一条用例同时验证了首入改写与回收两条。 */
+static void task_f(void)
+{
+    if(s_f_faulted == 0u)
+    {
+        s_f_faulted = 1u;
+
+        arkrtos_board_puts("[F] enter faults=");
+        arkrtos_board_putu(arkrtos_port_user_fault_count());
+        arkrtos_board_puts("\n");
+
+        /* A32 未定义指令（UDiv 之类没有，udf 是架构里保证 UNDEF 的那条）。 */
+        __asm__ volatile("udf #0" ::: "memory");
+
+        /* 走到这里说明 udf 没触发异常 —— 只可能是回收被关掉后 port 把 UNDEF
+         * 当致命停机、根本回不来；所以这一行正常时永远打印不到。 */
+        arkrtos_board_puts("[F] udf did not trap?!\n");
+    }
+
+    for(;;)
+    {
+        arkrtos_board_puts("[F] alive faults=");
+        arkrtos_board_putu(arkrtos_port_user_fault_count());
+        arkrtos_board_puts("\n");
+
+        arkrtos_task_wait(1000u);
+    }
+}
+#endif /* PRIV && A7_USER_FAULT */
 
 /**
 * @brief 进入空闲上下文并启动调度
@@ -208,6 +270,9 @@ int main(void)
 #if (ARKRTOS_USE_PRIV == 1)
     int32 id_u;
 #endif
+#if (ARKRTOS_USE_PRIV == 1) && (ARKRTOS_USE_A7_USER_FAULT == 1)
+    int32 id_f;
+#endif
 
     arkrtos_port_board_init();
 
@@ -225,6 +290,15 @@ int main(void)
     if(id_u > 0)
     {
         arkrtos_task_table[id_u - 1].is_priv = 0u;
+        s_u_tid = id_u;
+    }
+#endif
+#if (ARKRTOS_USE_PRIV == 1) && (ARKRTOS_USE_A7_USER_FAULT == 1)
+    /* 故障回收用例：同样是用户任务（is_priv = 0），优先级排在 U 之后。 */
+    id_f = arkrtos_task_register(task_f, s_stack_f, sizeof(s_stack_f), 13u, 0u);
+    if(id_f > 0)
+    {
+        arkrtos_task_table[id_f - 1].is_priv = 0u;
     }
 #endif
 
@@ -242,6 +316,10 @@ int main(void)
 #if (ARKRTOS_USE_PRIV == 1)
     arkrtos_board_puts(" task_u=");
     arkrtos_board_putu((uint32)id_u);
+#endif
+#if (ARKRTOS_USE_PRIV == 1) && (ARKRTOS_USE_A7_USER_FAULT == 1)
+    arkrtos_board_puts(" task_f=");
+    arkrtos_board_putu((uint32)id_f);
 #endif
     arkrtos_board_puts(" sem=");
     arkrtos_board_putu((uint32)s_sem);

@@ -72,7 +72,7 @@
 - [kernelsrc/include/arkrtos_utest.h](#kernelsrcincludearkrtos_utesth)（22 项）
 - [kernelsrc/include/arkrtos_version.h](#kernelsrcincludearkrtos_versionh)（2 项）
 - [kernelsrc/include/arkrtos_vfs.h](#kernelsrcincludearkrtos_vfsh)（44 项）
-- [kernelsrc/port/arm/cortex-a7/arkrtos_port.c](#kernelsrcportarmcortex-a7arkrtos_portc)（9 项）
+- [kernelsrc/port/arm/cortex-a7/arkrtos_port.c](#kernelsrcportarmcortex-a7arkrtos_portc)（12 项）
 - [kernelsrc/port/arm/cortex-m3/arkrtos_port.c](#kernelsrcportarmcortex-m3arkrtos_portc)（9 项）
 - [kernelsrc/port/arm/cortex-m4/arkrtos_port.c](#kernelsrcportarmcortex-m4arkrtos_portc)（9 项）
 - [kernelsrc/port/arm/cortex-m7/arkrtos_port.c](#kernelsrcportarmcortex-m7arkrtos_portc)（9 项）
@@ -10621,10 +10621,94 @@ void arkrtos_vfs_app_task_exit(uint32 task_id);
 
 ## kernelsrc/port/arm/cortex-a7/arkrtos_port.c
 
+### `#include "arkrtos_hal.h" #include "arkrtos_task.h" #include "arkrtos_c`
+
+```c
+#include "arkrtos_hal.h" #include "arkrtos_task.h" #include "arkrtos_config.h" #include "arkrtos_cfg.h"        /* arkrtos_task_table：用户态故障回收要读 is_priv */ #if (ARKRTOS_USE_A7_USER_FAULT == 1) #include "arkrtos_fault.h"     /* arkrtos_fault_record() + USGFAULT/BUSFAULT */
+```
+
 **Ark RTOS Cortex-A7（ARMv7-A，A32 状态）移植层实现**
 实现 arkrtos_hal.h 声明的全部硬件抽象接口。目标载体是 QEMU 的
 `mcimx6ul-evk`（i.MX6ULL）与真硅 i.MX6ULL，两者只有 GIC/UART/定时器
 的基址不同，这些常量全部来自板级配置头，本文件只出现架构约定。
+## 与 Cortex-M 移植的对应关系（内核侧零改动）
+| Cortex-M              | 本移植（A-profile）                |
+|-----------------------|------------------------------------|
+| SVC 异常（8 位立即数）| SVC 异常（A32 立即数低 8 位同一口径）|
+| PendSV 切换           | **就地切换**（无 PendSV 可用）      |
+| SysTick 节拍          | ARMv7 通用定时器 CNTP（PPI 29/30）  |
+| 硬件自动压栈异常帧    | SRSDB + stmia 手写 72 字节帧        |
+| PRIMASK               | CPSR.I（cpsid i / cpsie i）         |
+| IPSR != 0 判在中断里  | 软件计数 s_in_trap                  |
+## 为什么没有「挂起切换」
+ARMv7-A 没有 PendSV：异常向量是固定的 8 条，没有可编程优先级的
+软件异常（GIC 的 SGI 是核间/等级中断，拿它做单核切换会让「谁
+打断谁」不可判定）。于是与 LoongArch64 同一套拆分：任务上下文里
+就地构造帧并 rfeia；异常里只置 s_switch_pending，由 a7_trap_c()
+出口结算。两条路径共用同一种 72 字节帧。
+## GIC 只用 group0（实测结论，不是偏好）
+QEMU 的 A7MPCore 模型 `GICD_TYPER.bit10 = 1`（有安全扩展），但
+**group1 中断不投递**：pending 位竖着、GICC_IAR/HPPIR 回 1022
+（GICv2 里 1022 = 该中断所属组在本接口上不投递）。同一根线改成
+group0 之后立刻正常（实测 IAR=0x1d、spurious=0）。真硅上 group0
+走 nFIQ，所以 `_fiq` 与 `_irq` 接的是同一段入口；两种载体对上层
+完全一致。这条实测记录同步写在
+docs/QEMU模拟器移植与验证.md §15.3。
+## 定时器用 CNTP（PPI 29/30）
+ARMv7 的 CP15 `CNTP_*` 按 SCR.NS 分组：复位后 SCR.NS=0，CP15
+操作的是「安全态物理定时器」，中断号是 **PPI 29**；非安全态
+（Linux 在 NS 世界）看到的是 **PPI 30**。本 port 两条都使能、
+分发器两条都认，并在 irq_init 里打印实际投递号（可证伪）。
+## 已知识别不了的边界
+1) **User 模式已支持，但只有「特权级」这一层隔离**：
+- 帧里有用户 sp 槽（字 13），每次恢复前由 A7_EXIT 装上 r13_usr；
+- 首入只改帧（字 13 = 帧基址、CPSR 模式位 = User），
+降权动作完全走 A7_EXIT 的同一条分支（见 a7_first_entry_fixup）；
+- 内核帧压在任务栈顶，用户 sp 从帧基址往下长；两者**共用
+同一个生长区** —— 用户代码向上越界就能压到内核帧，
+这条要靠 MMU 页权限才堵得住，登记为欠账；
+- 默认关（板级 ARKRTOS_USE_PRIV=0）：打开它是为了让 ELF/App
+能以用户身份起跑，不是默认行为；
+2) 没有 VFP/NEON 现场保存（板级 ARKRTOS_USE_FPU=0）；
+3) MMU **已打开**（SCTLR.M=1，4096 条 1 MiB 恒等映射段），但段表
+是唯一一张：所有段 AP = 0x0C00（PL1 与 PL0 都可读写）⇒ 用户任务
+能访问全部物理内存。按任务页表未做，这一条与上面「共用生长区」
+是同一个缺口的两面；
+4) 未定义/中止默认致命：打印现场后 wfi，不假装能恢复。
+唯一的例外是 ARKRTOS_USE_A7_USER_FAULT == 1：当故障帧的 CPSR
+模式位是 User、且当前任务在任务表里标注为 is_priv == 0 时，
+判为「用户任务自己踩雷」，打印现场后**复用**内核既有的
+arkrtos_cpu_fault_handler() 重启该任务（重建初始帧、任务号不变）；
+内核上下文的故障仍一律致命（内核 bug 被悄悄重启比停机更危险）。
+详见 a7_user_fault_recover()。
+`@author xw`
+
+### `static uint32 *a7_first_entry_fixup(uint32 *p_next) {`
+
+```c
+static uint32 *a7_first_entry_fixup(uint32 *p_next) {
+```
+
+**首入改写：把一个「还没跑过」的任务帧改成该跑的样子**
+- `p_next`：即将恢复的帧
+**返回**：同一个帧指针（就地改写）
+stack_init() 造的帧在保留字里带着 A7_BOOT_MAGIC，表示「这个任务
+一次都没跑过」。此刻若它应当跑用户态，就**只改帧本身**：把字 13
+写成用户栈顶、CPSR 模式位写成 User。r13_usr 是 CPU bank，C 写不了；
+但不需要写 —— A7_EXIT 的 User 分支本来就会用字 13 去装 r13_usr，
+与「用户任务从 SVC 返回」走的是同一条宏。
+魔数一律清掉（内核任务也清），否则任务被切走再切回来会被再改一次。
+**两条出口路径必须共用本函数**：任务上下文就地切换（a7_switch_inline）
+与异常出口结算（a7_trap_c）都可能「第一次」把某个任务切上 CPU。
+只在前者改写、后者漏掉的话，一个经 trap 出口首调的 User 任务会以
+SVC 特权身份从 entry 起跑 —— 特权级形同虚设（2026-11-29 修）。
+为什么早期版本用 a7_user_bootstrap（SVC 帧 + `movs pc, lr` 降权），
+现在改成帧内直接描述（2026-11-29 修）：bootstrap 隐含一个约定
+——「进入时 sp 必须正好是帧基址 + 72」。故障回收路径里帧由
+stack_init() 就地重建，这条约定一旦不成立，bootstrap 的
+`sub ip, sp, #72` 就把 r13_usr 装成垃圾（实测 0），任务以 user 态
+从 entry 起跑、第一次 push 就写 0xFFFFFFF8 数据中止，然后无限重启。
+改成「帧里写死用户栈顶」后，恢复路径不再依赖任何寄存器约定。
 
 ### `uint32 *a7_switch_inline(uint32 *frame) {`
 
@@ -10648,6 +10732,31 @@ void arkrtos_port_switch_task(void) {
 **请求一次任务切换**
 两种落点与 LoongArch64 相同：异常里只置挂起，由 a7_trap_c()
 出口结算；任务上下文里直接走汇编的就地切换路径。
+
+### `static uint32 a7_user_fault_recover(uint32 kind, uint32 *frame, uint32`
+
+```c
+static uint32 a7_user_fault_recover(uint32 kind, uint32 *frame, uint32 **pp_new) {
+```
+
+**用户任务故障判定与回收**
+- `kind`：A7_TRAP_UNDEF / A7_TRAP_PABT / A7_TRAP_DABT
+- `frame`：故障帧
+- `pp_new`：输出：要恢复的新帧（成功时写；调用方据此替换返回值）
+**返回**：1 = 已回收（不要停机，用 *pp_new 返回）；0 = 不是用户任务故障
+（调用方走致命路径）
+回收动作**复用内核既有的 arkrtos_cpu_fault_handler()**，不自己拼
+一套「摘就绪 + 重建帧 + 选下一个」：那条链已经带了 App 连续故障
+上限（arkrtos_loader_on_fault）、资源回收、优先级复位，并且它是
+**唯一**会在故障路径里调 arkrtos_sched_activate() 的地方 —— 一并
+复用它才不会出现「port 自己切一次、退出结算又切一次」的双切。
+踩过的坑（2026-11-29）：早先这里直接调 arkrtos_task_recover()，
+它只把切换请求挂起（s_switch_pending=1），指望 a7_trap_c 的出口
+结算去落地。但故障任务往往是**当时唯一就绪的任务**，调度器算出来
+「下一个还是它自己」→ arkrtos_sched_is_switching() 返回
+ARKRTOS_TASK_NONE(-1) → 结算整段被跳过 → 返回的仍是那块被
+stack_init() 就地重建过的内存 → 任务以 SVC 特权从 entry 起跑，
+用户态形同虚设（实测 psr=0x13 二次 UNDEF 停机）。
 
 ### `unsigned long arkrtos_port_stack_init(unsigned long stack_top, void (*`
 

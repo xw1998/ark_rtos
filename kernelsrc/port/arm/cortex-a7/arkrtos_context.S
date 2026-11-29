@@ -157,7 +157,12 @@ a7_vectors:
  * 入口 1：跨模式入口（IRQ / FIQ / UNDEF / ABT / RESERVED）
  * @param name   入口符号
  * @param kind   异常种类
- * @param fixlr  1 = 中止类，需要 sub lr, lr, #4
+ * @param fixlr  要把 LR 回退多少字节才是「出错的那条指令」：ARMv7 A32 的
+ *               同步异常在进入时把 LR 记成「首选返回地址 + 4」，唯一的例外是
+ *               数据中止记的是 +8。所以：
+ *                 UNDEF/PABT/RESERVED → 4，DABT → 8，IRQ/FIQ/SVC/RESET → 0
+ *               （帧里的 PC 只用于取证与重启，不从它续跑，但取证的地址必须
+ *               是真正出错那条，否则会把人引到 +4 的下一条指令上去）。
  *
  * **为什么要分两种**：SRSDB 的目标模式若与当前模式相同，ARM 架构规定
  * 行为不可判定。跨模式（IRQ/FIQ/UND/ABT）用 SRSDB 是它被设计出来的
@@ -177,7 +182,7 @@ a7_vectors:
     .type   \name, %function
 \name:
     .if \fixlr
-    sub     lr, lr, #4
+    sub     lr, lr, #\fixlr
     .endif
     /* LR + SPSR 压进 **SVC 模式**的栈（跨模式可判定），sp_svc -= 8。 */
     srsdb   sp!, #0x13
@@ -237,7 +242,7 @@ a7_vectors:
 \name:
     cpsid   if
     .if \fixlr
-    sub     lr, lr, #4
+    sub     lr, lr, #\fixlr
     .endif
     sub     sp, sp, #A7_FRAME_BYTES
     stmia   sp, {r0-r12}
@@ -279,40 +284,28 @@ a7_vectors:
      *   - 未定义指令 → UND 模式；预取/数据中止 → ABT 模式；IRQ → IRQ 模式；
      *     FIQ → FIQ 模式：**都不是 SVC**，SRSDB 跨模式可判定；
      *   - SVC / 复位 → 本来就是 SVC 模式，SRSDB 同模式不可判定，显式构造。 */
-    A7_TRAP_XMODE a7_undef_trap,    A7_TRAP_UNDEF,    0
+    A7_TRAP_XMODE a7_undef_trap,    A7_TRAP_UNDEF,    4
     A7_TRAP_LOCAL a7_svc_trap,      A7_TRAP_SVC,      0
-    A7_TRAP_XMODE a7_pabt_trap,     A7_TRAP_PABT,     1
-    A7_TRAP_XMODE a7_dabt_trap,     A7_TRAP_DABT,     1
-    A7_TRAP_XMODE a7_reserved_trap, A7_TRAP_RESERVED, 0
+    A7_TRAP_XMODE a7_pabt_trap,     A7_TRAP_PABT,     4
+    A7_TRAP_XMODE a7_dabt_trap,     A7_TRAP_DABT,     8
+    A7_TRAP_XMODE a7_reserved_trap, A7_TRAP_RESERVED, 4
     A7_TRAP_XMODE a7_irq_trap,      A7_TRAP_IRQ,      0
     A7_TRAP_XMODE a7_fiq_trap,      A7_TRAP_FIQ,      0
     A7_TRAP_LOCAL a7_reset_trap,    A7_TRAP_RESET,    0
 
-/* ============================================================
- * 首次进入用户态
- * @details 只被「初始帧被改写成用户任务」的那条路调用（见
- *          arkrtos_port.c 的 a7_switch_inline）。约定进入时长这样：
- *            - sp   = 帧基址 + 72（内核出口把 sp 抬到了帧顶）
- *            - lr   = 任务入口
- *            - r0-r12 = 0（初始帧本来就全零，所以这里可以自由使用）
- *          动作：r13_usr = 帧基址（用户栈从这个位置往下长，内核帧压在
- *          它上面，互不重叠）；SPSR_svc = User/ARM；`movs pc, lr` 回填
- *          CPSR 并跳到入口。
- * ============================================================ */
-    .section .text.a7_user, "ax", %progbits
-    .align  2
-    .global a7_user_bootstrap
-    .type   a7_user_bootstrap, %function
-a7_user_bootstrap:
-    sub     r12, sp, #A7_FRAME_BYTES
-    cps     #0x1F                       /* System：与 User 共用 r13 */
-    mov     sp, r12
-    cps     #0x13
-    mov     r0, #0x10                   /* User、ARM 状态、I/F 开 */
-    msr     spsr_cxsf, r0
-    movs    pc, lr
-    .size   a7_user_bootstrap, . - a7_user_bootstrap
-
+/* 首次进入用户态不再需要专用 trampoline（2026-11-29 删）：
+ *
+ * 早先这里有一个 a7_user_bootstrap，靠「进入时 sp == 帧基址 + 72」这个
+ * 隐含约定算出 r13_usr。故障回收路径的帧是 stack_init() 就地重建的，
+ * 该约定并不总成立，`sub ip, sp, #72` 于是把 r13_usr 装成垃圾（实测 0），
+ * 任务以 User 态从 entry 起跑、第一条 push 就写 0xFFFFFFF8 数据中止，
+ * 再被回收、再崩，无限重启。
+ *
+ * 现在首入只改帧（字 13 = 用户栈顶、CPSR 模式位 = User，见
+ * arkrtos_port.c 的 a7_first_entry_fixup），降权与装 r13_usr 全部交给
+ * A7_EXIT 里那条「回 User」的分支 —— 与普通的「从 SVC 返回用户任务」
+ * 用同一段代码，不额外依赖任何寄存器约定。
+ */
 /* ============================================================
  * 任务上下文里的「就地切换」
  * @details 调用者是 arkrtos_port_switch_task()（C）。这里构造一份与异常

@@ -153,6 +153,18 @@
 #define ARKRTOS_USE_FAULT_RECOVER       1
 #endif
 
+/* Cortex-A7（A-profile）用户态故障回收：User(0x10) 上下文里发生
+ * 未定义/取指中止/数据中止时，记录故障 + 重建该任务的栈帧 + 重新调度，
+ * 而不是整机 `wfi` 停机。内核上下文里的同类异常仍然一律致命 ——
+ * 把内核 bug 悄悄重启成「没事」比停机更危险。
+ *
+ * 默认 **0**：这是新增行为，且只在 ARKRTOS_USE_PRIV == 1 的档位有意义。
+ * 打开的前提是同时具备 ARKRTOS_USE_PRIV == 1 与 ARKRTOS_USE_FAULT_RECOVER == 1，
+ * 缺任一条在 arkrtos_config.h 里以 #error 拦下（不做静默降级）。 */
+#ifndef ARKRTOS_USE_A7_USER_FAULT
+#define ARKRTOS_USE_A7_USER_FAULT       0
+#endif
+
 /* 隔离后端：0 = 窗口（ARM MPU / RISC-V PMP），1 = 页表（MMU）。
  * 由 Kconfig 选择（config ARKRTOS_USE_PAGING）。打开后 arkrtos_paging.c
  * 接管 arkrtos_mpu_* 这一套契约；它要求芯片真有页表部件

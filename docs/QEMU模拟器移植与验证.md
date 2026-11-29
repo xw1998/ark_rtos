@@ -10129,9 +10129,12 @@ Cortex-M 的用户线程模式与特权线程模式**共用 r13**（主栈/进�
 
 ### 17.3 首入与逐次切换
 
-- **首入**：`arkrtos_port_stack_init()` 造帧时把 `PC = a7_user_bootstrap`、
-  `字15 = A7_BOOT_MAGIC`。`a7_user_bootstrap` 在 SVC 里把 `sp` 换成帧里的 usp、
-  `msr spsr_cxsf` 装 0x10、`movs pc, lr` 落到 User。
+- **首入**：`arkrtos_port_stack_init()` 造帧时把 `PC = 任务入口`、
+  `字15 = A7_BOOT_MAGIC`；第一次把该任务切上 CPU 时由 `a7_first_entry_fixup()`
+  改帧：字 13 = 帧基址（用户栈顶）、字 17 = `0x00000010`（User）。之后完全复用
+  `A7_EXIT` 的 User 分支装 `r13_usr` 并 `rfeia` 降权 —— 与「用户任务从 SVC 返回」
+  是同一条路径、没有任何专用 trampoline（早期版本的 `a7_user_bootstrap` 已删除，
+  原因见 §18.3 第 1 条）。
 - **逐次切换**：`A7_EXIT` 读帧字 17 的模式位；是 0x10 就把字 13 装进 `r13_usr`
   （借道 System 模式），再把字 14 装 `lr`，最后 `ldmia sp,{r0-r12}` 与 `rfeia`。
 - **被打断的现场**：IRQ/UND/ABT 从 User 进来时，r13/r14 在 User bank 里，入口宏用
@@ -10165,6 +10168,11 @@ Cortex-M 的用户线程模式与特权线程模式**共用 r13**（主栈/进�
 `svc_from_user` **每轮 +2**（`arkrtos_get_time_ms` + `arkrtos_task_wait` 各一次，
 只从 User 发起）、`ms` 单调且与 A 档同源。
 
+> 加了 §18 的故障用例 `task_f` 之后，同一镜像里有两个用户任务，`svc_from_user`
+> 全局数被 `task_f` 每秒一次 `task_wait` 搅成 +2/+3 交替 —— 门禁因此改判
+> **按任务分桶**的 `svc_self`（`[U]` 行同时打印 `svc_from_user=` 与 `svc_self=`），
+> 见 §18.5。上面这份读数取自只有一个用户任务时，故仍只有全局列。
+
 ### 17.6 门禁
 
 `tools/qemu_a7_kernel_gate.py` 现在编两档、跑两档：档 1（PRIV=0）判 §16 的四类读数；
@@ -10176,8 +10184,124 @@ Cortex-M 的用户线程模式与特权线程模式**共用 r13**（主栈/进�
 
 1. 用户态只证明到「能跑、能 SVC、能切回」：**没有每任务独立 SVC/trap 栈**（trap 栈
    仍是全局 4 KB，`a7_trap_stack`），也没有用户态内存隔离（MMU 按任务页表未做）。
-2. 用户态故障**仍一律 fatal**（UNDEF/ABT 打印现场后 `wfi`），还没有「杀任务而不是
-   停整机」的回收路径。
+2. 用户态故障在**本档仍一律 fatal**（UNDEF/ABT 打印现场后 `wfi`）：§18 的回收路径
+   由独立开关 `ARKRTOS_USE_A7_USER_FAULT` 控制，默认 0。
 3. trap 栈只有 4 KB 且是全局的：用户态任务里发生嵌套陷阱会共用它，深度上限尚未建模。
 4. 无 VFP/NEON 现场保存（板级 `ARKRTOS_USE_FPU=0`），User 任务不能用浮点。
 5. 不构成 Linux ABI 结论：这一档只证明「非特权态 + 系统调用」这条机制可用。
+
+## 18. Cortex-A7 用户态故障回收：UNDEF/ABT 重启任务而不是停整机
+
+§17 的用户态只做到「能跑、能 SVC」；用户任务自己踩雷（非法指令、非法地址）仍然是
+整机 `wfi`。这一节把最后这一条补上：开关 `ARKRTOS_USE_A7_USER_FAULT`（默认 0，
+`example/qemu_imx6ull_ark/Makefile` 里 `UFAULT ?= $(PRIV)`，即用户态档默认带上），
+语义是**重启该任务**，不是杀任务、也不是从故障点继续执行。
+
+### 18.1 取向：只对「用户任务自己踩雷」放宽
+
+判据四条同时成立才回收（`a7_user_fault_recover()`）：
+
+1. 帧非空，且帧里 CPSR 的模式位 == 0x10（这次陷阱**是从 User 进来的**）；
+2. `kind` ∈ {UNDEF, PABT, DABT}；
+3. `0 < arkrtos_current_task_id <= ARKRTOS_TASK_MAX_NUM`；
+4. 任务表里该任务 `is_priv == 0`（确实是用户任务，不是「用户态帧配内核任务」的错配）。
+
+任何一条不成立 → 返回 0 → 调用方走原来的 `a7_fatal()` 停机。**内核上下文的
+UNDEF/ABT 一律致命**：那说明内核有 bug，悄悄重启成「没事」比停机更危险（要与
+VxWorks 竞争的航空级取向，不因开关而放宽）。
+
+映射：UNDEF → `ARKRTOS_FAULT_USGFAULT`，PABT/DABT → `ARKRTOS_FAULT_BUSFAULT`。
+
+### 18.2 机制：复用内核故障链，不自己切
+
+```
+a7_trap_c(frame, kind)
+  └─ else 分支（非 SVC / IRQ / FIQ）
+       └─ a7_user_fault_recover(frame, kind, &p_new)
+            ├─ 四条判据 ── 任一条不成立 → 返回 0（走致命路径）
+            ├─ 打印 [A7 FAULT] task= kind= pc= psr= lr= usp= [fsr= far=]
+            ├─ s_user_faults++
+            └─ arkrtos_cpu_fault_handler(ft)        ← 复用内核既有链
+                 └─ 返回新帧 sp；0 = 不可恢复 → 打 `recover failed`、返回 0
+```
+
+为什么复用 `arkrtos_cpu_fault_handler()`（`arkrtos_task.c`）而不是直接调
+`arkrtos_task_recover()`：后者只挂起切换请求（`s_switch_pending = 1`），指望 trap
+出口结算去落地。但故障任务往往是**当时唯一就绪的任务**，调度器算出来「下一个还是
+它自己」，`arkrtos_sched_is_switching()` 返回 `ARKRTOS_TASK_NONE(-1)`、整段结算被
+跳过 —— 任务永远回不来，而日志看起来像「回收成功」。`arkrtos_cpu_fault_handler()`
+是唯一在故障路径里直接调 `arkrtos_sched_activate()` 的地方，并且带 App 连续故障上限
+（`arkrtos_loader_on_fault`）、资源回收与优先级复位；复用它才不会出现「port 自己切
+一次、出口结算又切一次」的双切。
+
+### 18.3 三个根因（含本轮最重要的那一个）
+
+| 现象 | 根因 | 处置 |
+|---|---|---|
+| 回收后任务每秒重复一次 `kind=4 pc=… psr=00000010 usp=00000000 fsr=00000808 far=FFFFFFF8`，`[F] alive` 永不出现 | 早先靠 `a7_user_bootstrap` 降权，它隐含「进入时 `sp == 帧基址 + 72`」这一契约；而故障回收路径的帧是 `arkrtos_task_stack_init()` **就地重建**的，契约不成立 ⇒ `sub ip, sp, #72` 算出 0 ⇒ `r13_usr = 0` ⇒ 用户态第一条 `push` 写 `0xFFFFFFF8` ⇒ DABT ⇒ 又回收 ⇒ 无限重启 | **删掉 bootstrap**：`a7_first_entry_fixup()` 直接在帧里写「字 13 = 帧基址、字 17 = 0x10」，降权与装 `r13_usr` 全部交给 `A7_EXIT` 的 User 分支（与「用户任务从 SVC 返回」同一条路径，没有任何寄存器契约） |
+| `[A7 FAULT]` 报的 pc 指向出错指令的**下一条** | `fixlr` 只做 `sub lr, lr, #4`；ARMv7 A32 的异常 LR 只有**数据中止**是「出错指令 + 8」，其余是「+4」，SVC/IRQ/FIQ/RESET 是「+0」 | 宏参数改成字节数：UNDEF/PABT/RESERVED 传 4、DABT 传 8、其余传 0 |
+| 门禁判「`svc_from_user` 增量不是恒为 2：[2, 3]」 | 故障用例 `task_f` 也是用户任务，每秒一次 `task_wait` 也是一次用户态 SVC，把全局计数搅成 +2/+3 交替 | 计数改为**按任务分桶**（`arkrtos_port_svc_user_count_task(tid)`），`[U]` 行加打 `svc_self=`，门禁判本任务桶 +2；全局数只判「不倒退、不小于本任务桶」 |
+
+> 定位手段（不留代码也能复现）：`-d exec,cpu -D ec.log` 在 TB 之间逐个打印
+> R00–R15 与 PSR。`cps #0x1F` 之后看到的 R13 是 **System/User bank** 的值，正是
+> 这一点把「错在 `r13_usr = 0`、而不是 `sp_svc` 错」钉死。`-d in_asm` 会误导：
+> 每个 TB 只在首次翻译时记录，重复执行不出现，不能据此判断「执行过没有」。
+
+### 18.4 实测读数（2026-11-29，25 s，PRIV=1，`-icount shift=3`）
+
+```
+[ark] task_a=1 task_b=2 task_u=3 task_f=4 sem=19922944 sysclk=62500000 tick_us=500
+[A] round=0 tick=0 d_tick=0 ms=0 d_ms=0 ms_svc=3 svc_ok
+[B] woke, round=1 tick=15
+[U] round=0 mode=user svc_from_user=0 svc_self=0 ms=13
+[F] enter faults=0
+
+[A7 FAULT] task=4 kind=1 pc=8000B5F4 psr=60000010 lr=8000B428 usp=80206950
+[F] alive faults=1
+[A] round=1 tick=1011 d_tick=1011 ms=505 d_ms=505 ms_svc=510 svc_ok
+[B] woke, round=2 tick=1029
+[U] round=1 mode=user svc_from_user=3 svc_self=2 ms=520
+...
+[U] round=5 mode=user svc_from_user=13 svc_self=10 ms=2548
+```
+
+要点：`psr=60000010` 的模式位是 **User**（不是内核的 0x13）、`usp=80206950` 非 0
+（首入写帧生效）；`[A7 FAULT]` **恰好一条**，之后 `[F] alive faults=1` 每秒一条；
+A/B/U 三条链读数不受影响（`d_ms=507`）；`svc_from_user` 的 3/5/8/10/13 这种 +2/+3
+交替正是被 `task_f` 搅动的实证，而 `svc_self` 严格 +2。
+
+### 18.5 门禁
+
+`tools/qemu_a7_kernel_gate.py` 的档 2（PRIV=1）在原有判据之外新增一组「用户态故障
+回收」，判红条件：
+
+- `[A7 FAULT]` 行数 != 1（0 = 被当致命停机；>1 = 任务在无限重启）；
+- `kind != 1`（不是 UNDEF）或 `psr & 0x1F != 0x10`（不是从用户态来的）；
+- 出现 `[A7 FAULT] recover failed`；
+- `[F] enter faults=0` 出现次数 != 1；
+- `[F] alive` 行数 < 2，或 `faults` 取值不恒为 1（重启后计数被重置 / 任务没活）；
+- `svc_self` 增量 != 2、末值 < 2×(轮数-1)、全局计数倒退或小于本任务桶。
+
+判定函数自检（`self_check()`）为这一组补了 9 类退化用例 + 1 条回归保护（「全局数
+被搅动就判红 = 判据写错」），全部通过；两档实测 `QEMU-A7-KERNEL-GATE OK`。
+
+### 18.6 边界（不许读成什么）
+
+1. 语义是**重启任务**（`arkrtos_task_stack_init()` 重建初始帧、重新入就绪、任务号
+   不变），不是杀任务，也不是从故障点续跑：故障点之后的状态丢了。
+2. **没有按任务内存隔离**：`a7_mmu_init()` 的段表所有段 AP 都是 `0x0C00`
+   （PL1 与 PL0 都可读写），用户任务能读整个物理空间。§18.4 里 `task_f` 用静态变量
+   `s_f_faulted` 区分「重启前 / 重启后」，正是靠这条才跑得通；换成按任务页表后这条
+   用例本身要改。
+3. 每次重启都重建栈帧（栈被复用一次），但故障现场不保留，没有 core dump。
+4. 无限流：一个每轮必崩的任务会按节拍反复重启、串口会刷；门禁正是用「`[A7 FAULT]`
+   行数 > 1」把这种情况判红。
+5. 只覆盖 UNDEF/PABT/DABT；SVC 里的非法系统调用号由 `SVC_Server` 自己处理；无 VFP
+   现场保存（`ARKRTOS_USE_FPU=0`），故障点若在浮点指令上，重启后按复位初值处理。
+
+### 18.7 下一步
+
+- 每任务独立 SVC/trap 栈（现在仍是全局 4 KB `a7_trap_stack`）；
+- MMU 按任务页表（§18.6 第 2 条的缺口）；
+- VFP/NEON 现场保存；
+- ARM EABI 号段 + musl 动态装载（Linux ABI 方向的下一步）。

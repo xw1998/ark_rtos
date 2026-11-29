@@ -47,8 +47,19 @@ void a7_gic_eoi(uint32_t iar);
 /* ---- port 侧诊断读数（只读，不参与调度决策） ----
  * `arkrtos_port_svc_user_count()`：trap 帧 CPSR 模式位 == 0x10 的 SVC 次数。
  * 它是「非特权任务真的在发系统调用」的硬读数（见
- * docs/QEMU模拟器移植与验证.md §17），示例与门禁都读它。 */
+ * docs/QEMU模拟器移植与验证.md §17），示例与门禁都读它。
+ *
+ * `arkrtos_port_svc_user_count_task(tid)`：同一读数的按任务分桶版本。
+ * 镜像里有多个用户任务时，总数会被别的任务搅动（例如故障用例 task_f 每秒
+ * 一次 task_wait 也是一次用户态 SVC），只有分桶值能证明「某一个任务的每一轮
+ * 都发了该发的 SVC」。tid 越界返回 0。 */
 uint32_t arkrtos_port_svc_user_count(void);
+uint32_t arkrtos_port_svc_user_count_task(int32_t tid);
+
+/* `arkrtos_port_user_fault_count()`：用户任务 UNDEF/ABT 被判为「自身踩雷」
+ * 并被 arkrtos_task_recover() 重启的次数。开关 ARKRTOS_USE_A7_USER_FAULT
+ * 关闭时恒返回 0。语义与边界见 docs/QEMU模拟器移植与验证.md §18。 */
+uint32_t arkrtos_port_user_fault_count(void);
 
 /* ---- i.MX GPT 周期定时器 ---- */
 #define A7_GPT1_BASE        0x02098000u

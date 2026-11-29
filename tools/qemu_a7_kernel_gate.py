@@ -26,10 +26,12 @@
   - **PRIV=0（内核档）**：A/B/idle 全在 SVC 模式，判上面四条；
   - **PRIV=1（用户态档）**：多一个 `task_u` 排在 User(0x10) 模式，每轮两次
     SVC（`arkrtos_get_time_ms` + `arkrtos_task_wait`）都从用户态发起。判据是
-    `[U] round=… mode=user svc_from_user=` 里 **svc_from_user 每轮 +2、末值
-    ≥ 2×(轮数-1)**：这是「r13_usr 逐任务搬家 + trap 帧 CPSR 模式位确实是 0x10」
-    的硬证据，比「看起来没崩」可靠。A/B 的判据同样适用（两个内核任务仍在同一
-    节拍下跑），所以用户态档复用到内核档的判定。
+    `[U] round=… svc_self=` 里 **本任务分桶计数每轮 +2、末值 ≥ 2×(轮数-1)**：
+    这是「r13_usr 逐任务搬家 + trap 帧 CPSR 模式位确实是 0x10」的硬证据，比
+    「看起来没崩」可靠。判分桶而不是全局 `svc_from_user`，是因为同一镜像里
+    `task_f`（故障回收用例）每秒一次 `task_wait` 也是一次用户态 SVC，全局数会
+    被搅成 +2/+3 交替；全局数只判「不倒退、不小于本任务分桶」。A/B 的判据同样
+    适用（两个内核任务仍在同一节拍下跑），所以用户态档复用到内核档的判定。
 
 为什么用 `-icount shift=3` 而不是 `shift=auto`
 ---------------------------------------------
@@ -105,6 +107,7 @@ DMS_TOL = 30            # d_ms 允许 500 ± 30（±6%）
 MIN_A_ROUNDS = 6        # 至少 6 轮 A 打印
 MIN_B_WAKES = 5         # 至少 5 次真实切换
 MIN_U_ROUNDS = 5        # 用户态档至少 5 轮 [U] 打印
+MIN_F_ALIVE = 2         # 故障回收档至少要看到 2 次 [F] alive（任务真活过来了）
 
 FAILURES = []
 
@@ -223,55 +226,118 @@ def _synthetic(a_rounds=8, b_wakes=7, d_tick=1014, d_ms=507,
 def judge_priv(text):
     """判用户态档（PRIV=1）串口文本。返回问题列表（空 = 全中）。
 
-    先复跑内核档的全部判据（A/B/节拍/SVC/无致命），再加用户态专属三条：
-    `[U]` 轮数、svc_from_user 每轮 +2、ms 单调递增。
+    先复跑内核档的全部判据（A/B/节拍/SVC/无致命），再加用户态专属两组：
+
+    1) 用户态本身：[U] 轮数、**本任务** SVC 计数 svc_self 每轮 +2、ms 单调递增；
+    2) 用户态故障回收（ARKRTOS_USE_A7_USER_FAULT，Makefile 里 UFAULT ?= PRIV）：
+       任务 F 用一条 `udf #0` 故意踩雷，期望「恰好一条 `[A7 FAULT]`（kind=1、
+       模式位 User）→ 任务在 User 态被重启 → `[F] alive faults=1` 持续打印」。
+       判据写死三件事，任何一条不成立都说明回收链断了：
+         - 故障行数 = 1（0 = 没判成用户故障直接停机；>1 = 无限重启）；
+         - faults 恒为 1（restart 计数器没被重置，重启是真的）；
+         - 没有 `recover failed`。
     """
     problems = judge(text)
     tag = "user-task: "
 
-    rows = re.findall(r"\[U\] round=(\d+) mode=user svc_from_user=(\d+) ms=(\d+)",
-                      text)
+    rows = re.findall(r"\[U\] round=(\d+) mode=user svc_from_user=(\d+) "
+                      r"svc_self=(\d+) ms=(\d+)", text)
     if len(rows) < MIN_U_ROUNDS:
         problems.append(tag + "[U] 打印只有 %d 轮 < %d（User 任务没跑够窗口）"
                         % (len(rows), MIN_U_ROUNDS))
         return problems
 
-    rounds = [int(r) for r, _, _ in rows]
-    svcs = [int(v) for _, v, _ in rows]
-    mss = [int(v) for _, _, v in rows]
+    rounds = [int(r) for r, _, _, _ in rows]
+    svcs = [int(v) for _, v, _, _ in rows]
+    selfs = [int(v) for _, _, v, _ in rows]
+    mss = [int(v) for _, _, _, v in rows]
 
     if rounds != list(range(len(rows))):
         problems.append(tag + "轮次不连续：%s" % rounds[:8])
 
-    # 每轮两次 SVC（get_time_ms + task_wait），打印发生在两次之前；所以相邻
-    # 两行必然差 2。差不是 2 就说明「有 SVC 从内核态进来」或「某轮漏发」。
-    steps = sorted(set(b - a for a, b in zip(svcs, svcs[1:])))
+    # 每轮两次 SVC（get_time_ms + task_wait），打印发生在两次之前；所以同一
+    # 个任务的相邻两行必然差 2。判的是**本任务分桶**而不是全局总数：镜像里
+    # 还有故障用例 task_f，它每秒一次 task_wait 也是一次用户态 SVC，会把
+    # 全局数搅成 +2/+3 交替（曾经因此误判）。
+    steps = sorted(set(b - a for a, b in zip(selfs, selfs[1:])))
     if steps != [2]:
-        problems.append(tag + "svc_from_user 增量不是恒为 2：%s（User 态 SVC "
-                              "没按轮发生）" % steps[:8])
+        problems.append(tag + "svc_self 增量不是恒为 2：%s（本任务的 User 态 "
+                              "SVC 没按轮发生）" % steps[:8])
     need = 2 * (len(rows) - 1)
-    if svcs[-1] < need:
-        problems.append(tag + "svc_from_user 末值 %d < %d（用户态 SVC 次数不够）"
-                        % (svcs[-1], need))
+    if selfs[-1] < need:
+        problems.append(tag + "svc_self 末值 %d < %d（本任务的用户态 SVC 次数不够）"
+                        % (selfs[-1], need))
+
+    # 全局总数只需「不倒退、不小于本任务分桶」：它被别的用户任务搅动是正常的，
+    # 但倒退说明计数被清零，小于分桶说明分桶在别的路径上被写错。
+    if svcs != sorted(svcs):
+        problems.append(tag + "svc_from_user 全局计数不单调：%s" % svcs[:8])
+    elif svcs[-1] < selfs[-1]:
+        problems.append(tag + "svc_from_user 全局 %d < 本任务 %d（分桶统计写错）"
+                        % (svcs[-1], selfs[-1]))
 
     if mss != sorted(mss):
         problems.append(tag + "ms 读数不单调：%s" % mss[:8])
     if mss[-1] <= 0:
         problems.append(tag + "ms 读数全为 0（SVC 时间没取到）")
 
+    # ---- 用户态故障回收 ----
+    faults = re.findall(r"\[A7 FAULT\] task=(\d+) kind=(\d+) pc=([0-9A-Fa-f]+) "
+                        r"psr=([0-9A-Fa-f]+)", text)
+    if len(faults) != 1:
+        problems.append(tag + "[A7 FAULT] 行数为 %d != 1（0 = 故障被当致命停机；"
+                              ">1 = 任务在无限重启）" % len(faults))
+    else:
+        if faults[0][1] != "1":
+            problems.append(tag + "[A7 FAULT] kind=%s 不是 1(UNDEF)"
+                            % faults[0][1])
+        if int(faults[0][3], 16) & 0x1F != 0x10:
+            problems.append(tag + "[A7 FAULT] psr=%s 的模式位不是 User"
+                                  "（故障不是从用户态来的）" % faults[0][3])
+
+    if "[A7 FAULT] recover failed" in text:
+        problems.append(tag + "出现 recover failed（内核没接住这次故障）")
+
+    if text.count("[F] enter faults=0") != 1:
+        problems.append(tag + "`[F] enter faults=0` 出现 %d 次 != 1"
+                        % text.count("[F] enter faults=0"))
+
+    alive = [int(v) for v in re.findall(r"\[F\] alive faults=(\d+)", text)]
+    if len(alive) < MIN_F_ALIVE:
+        problems.append(tag + "[F] alive 只有 %d 行 < %d（回收后任务没在跑）"
+                        % (len(alive), MIN_F_ALIVE))
+    elif set(alive) != {1}:
+        problems.append(tag + "[F] alive faults 取值不是恒为 1：%s"
+                        % sorted(set(alive))[:6])
+
     return problems
 
 
 def _synthetic_priv(u_rounds=8, svc_step=2, ms_base=12, drop_u=False,
-                    ms_desc=False, fatal=False):
+                    svc_global_step=3, svc_global_reset=False,
+                    ms_desc=False, fatal=False, fault_count=1,
+                    fault_psr="60000010", fault_kind=1, alive_lines=8,
+                    alive_val=1, enter_lines=1, recover_failed=False):
     text = _synthetic(a_rounds=u_rounds, b_wakes=u_rounds - 1, fatal=fatal)
     if drop_u:
         return text
     lines = text.splitlines()
+    if enter_lines:
+        lines.append("[F] enter faults=0")
+    for _ in range(fault_count):
+        lines.append("[A7 FAULT] task=4 kind=%d pc=8000B5AC psr=%s lr=8000B3E0 "
+                     "usp=802068D0" % (fault_kind, fault_psr))
+    if recover_failed:
+        lines.append("[A7 FAULT] recover failed")
+    for _ in range(alive_lines):
+        lines.append("[F] alive faults=%d" % alive_val)
     for r in range(u_rounds):
         ms = (u_rounds - r) * 507 if ms_desc else r * 507
-        lines.append("[U] round=%d mode=user svc_from_user=%d ms=%d"
-                     % (r, r * svc_step, ms + ms_base))
+        # svc_from_user 用与 svc_self 不同的步长：真实镜像里全局数被故障用例
+        # task_f 的 task_wait 搅动，判据不能因此判红（这条就是回归保护）。
+        gsvc = 0 if (svc_global_reset and r == u_rounds - 1) else r * svc_global_step
+        lines.append("[U] round=%d mode=user svc_from_user=%d svc_self=%d ms=%d"
+                     % (r, gsvc, r * svc_step, ms + ms_base))
     return "\n".join(lines) + "\n"
 
 
@@ -296,16 +362,29 @@ def self_check():
         bad("self-check: 只抓住 %d/%d 类退化" % (caught, len(cases)))
         return False
 
-    # 用户态档：好日志必须过，四类退化必须各自判红。
+    # 用户态档：好日志必须过，各类退化必须各自判红。
     if judge_priv(_synthetic_priv()):
         bad("self-check(priv): 好日志被判 FAIL（%s）"
             % "; ".join(judge_priv(_synthetic_priv())))
         return False
+    # 回归保护：全局数被「同一镜像里其它用户任务」搅动（步长 != 本任务步长）
+    # 是正常现象，判据若退化成看全局数，这里先红。
+    if judge_priv(_synthetic_priv(svc_global_step=3)):
+        bad("self-check(priv): 全局 svc_from_user 被搅动就判红（判据写错）")
+        return False
     priv_cases = [
         ("用户态档没有 [U]", _synthetic_priv(drop_u=True)),
-        ("svc_from_user 不按轮 +2", _synthetic_priv(svc_step=1)),
+        ("本任务 svc_self 不按轮 +2", _synthetic_priv(svc_step=1)),
+        ("全局 svc_from_user 计数被清零", _synthetic_priv(svc_global_reset=True)),
         ("用户态档出现致命异常", _synthetic_priv(fatal=True)),
         ("ms 不单调", _synthetic_priv(ms_desc=True)),
+        ("用户故障没被回收（没有 FAULT 行）", _synthetic_priv(fault_count=0)),
+        ("用户故障后无限重启（FAULT 行两条）", _synthetic_priv(fault_count=2)),
+        ("故障 psr 不是 User", _synthetic_priv(fault_psr="60000013")),
+        ("故障 kind 不是 UNDEF", _synthetic_priv(fault_kind=4)),
+        ("回收后任务没活", _synthetic_priv(alive_lines=0)),
+        ("faults 计数被重置", _synthetic_priv(alive_val=2)),
+        ("recover failed", _synthetic_priv(recover_failed=True)),
     ]
     caught = sum(1 for _, text in priv_cases if judge_priv(text))
     if caught != len(priv_cases):
@@ -403,7 +482,7 @@ def main(argv):
                 % ("; ".join(problems), txt[-600:]), tag="imx6ul-user")
             print("\nQEMU-A7-KERNEL-GATE FAIL (reading priv)")
             return 1
-        ok("[U] round>=%d all mode=user, svc_from_user +2/round, "
+        ok("[U] round>=%d all mode=user, svc_self +2/round, "
            "no FATAL/STK on %s" % (MIN_U_ROUNDS, MACHINE), tag="imx6ul-user")
     finally:
         if args.keep:
