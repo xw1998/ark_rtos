@@ -246,8 +246,11 @@
  * 一律 -ENOSYS 并计数，**不做近似映射**。ARM 私有号段（`0x0f0000`）另走一条
  * 路：`set_tls` 有实现、`cacheflush` 有实现、其余如实 -ENOSYS。
  *
- * 默认值：`__arm__` 且 Linux ABI 档打开时为 1，其余为 0。宿主上可以显式
- * 定义成 1 来跑翻译表的单测（表是纯数据，与寄存器无关）。 */
+ * 默认值：`__arm__` 且 Linux ABI 档打开时为 1，其余为 0（Kconfig 的
+ * `ARKRTOS_LINUX_ABI_ARM_EABI` 走 autoconf 时会先定义，所以 defconfig 驱动的
+ * 构建必须显式打开它 —— 忘了开时下面那条 `#error` 会当场报错，而不是让每个
+ * 调用静默落到另一个号上）。宿主上可以显式定义成 1 来跑翻译表的单测
+ * （表是纯数据，与寄存器无关）。 */
 #ifndef ARKRTOS_LINUX_ABI_ARM_EABI
 #if defined(__arm__) && (ARKRTOS_USE_LINUX_ABI == 1)
 #define ARKRTOS_LINUX_ABI_ARM_EABI      1
@@ -257,6 +260,9 @@
 #endif
 #if (ARKRTOS_LINUX_ABI_ARM_EABI == 1) && (ARKRTOS_USE_LINUX_ABI != 1)
 #error "ARKRTOS_LINUX_ABI_ARM_EABI=1 requires ARKRTOS_USE_LINUX_ABI=1"
+#endif
+#if defined(__arm__) && (ARKRTOS_USE_LINUX_ABI == 1) && (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#error "ARM Linux ABI builds must use the 32-bit EABI numbering: set ARKRTOS_LINUX_ABI_ARM_EABI=1 (Kconfig: ARM 32-bit EABI system call numbering). With it 0 every call would land on a different syscall."
 #endif
 
 

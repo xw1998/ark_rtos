@@ -118,6 +118,14 @@ int main(void)
 #define T_NR_READ           (63u)
 #define T_NR_WRITE          (64u)
 #define T_NR_PREAD64        (67u)
+#define T_NR_LSEEK          (62u)
+#define T_NR_IOCTL          (29u)
+#define T_NR_MADVISE        (233u)
+#define T_NR_GETRANDOM      (278u)
+/* 两个内部伪号（ARM 表专用，asm-generic 上不存在）。非 ARM 档拿它们
+ * 直接进来，验的是「实现本身」；ARM 档用硬件号验的是「号→语义」。 */
+#define T_NR_DUP2           (4004u)
+#define T_NR_LLSEEK         (4005u)
 #define T_NR_PSELECT6       (72u)
 #define T_NR_EXIT           (93u)
 #define T_NR_EXIT_GROUP     (94u)
@@ -194,6 +202,9 @@ int main(void)
 #define T_EPIPE             (32)
 #define T_ENAMETOOLONG      (36)
 #define T_ENOSYS            (38)
+#define T_ENOTTY            (25)
+#define T_ESPIPE            (29)
+#define T_EOVERFLOW         (75)
 #define T_ETIMEDOUT         (110)
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
 #define T_EMFILE            (24)
@@ -248,6 +259,13 @@ int main(void)
 #define T_F_GETOWN          (9u)
 #define T_F_DUPFD_CLOEXEC   (1030u)
 #define T_FD_CLOEXEC        (1u)
+/* ioctl 的四条 cmd（另写一份）。 */
+#define T_FIOCLEX           (0x5451u)
+#define T_FIONCLEX          (0x5450u)
+#define T_FIONBIO           (0x5421u)
+#define T_FIONREAD          (0x541Bu)
+#define T_TIOCGWINSZ        (0x5413u)
+#define T_TCGETS            (0x5401u)
 #define T_MAP_SHARED        (0x01u)
 #define T_MAP_PRIVATE       (0x02u)
 #define T_MAP_FIXED         (0x10u)
@@ -7711,6 +7729,267 @@ static void t_siginfo(t_ctx *c)
 #endif
 }
 
+/* ---------------- 分组 19：lseek / _llseek / dup2 / ioctl / getrandom / madvise
+ *
+ * 2026-11-30 补的号面。这一组的判据都落在「参数写错时回哪个 errno」以及
+ * 「同一个状态被两条路（fcntl 与 ioctl、dup3 与 dup2）看到时是否一致」上：
+ * 只要映射错一位、或者把失败当成功，读数立刻变。
+ */
+static int calln5(t_ctx *c, uint32 nr, unsigned long a0, unsigned long a1,
+                  unsigned long a2, unsigned long a3, unsigned long a4)
+{
+    c->nr = nr;
+    c->is_linux = 1;
+    c->arg[0] = a0;
+    c->arg[1] = a1;
+    c->arg[2] = a2;
+    c->arg[3] = a3;
+    c->arg[4] = a4;
+    c->arg[5] = 0UL;
+    c->ret = 0xDEADBEEFUL;
+    c->ret_written = 0;
+    return (int)arkrtos_linux_abi_try(c);
+}
+
+static void t_seek_ioctl_rand(t_ctx *c)
+{
+    uint32 fds[2];
+    uint32 i;
+    uint32 nz;
+    uint16 ws[4];
+    uint8  buf[32];
+
+    /* ------------------------------------------------ lseek (62) */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 300u;
+    g_stat_mode = 0u;
+    g_read_rc = 0;
+    g_synth_any = 0;
+    g_file_len = 300u;
+    for(i = 0u; i < g_file_len; i++)
+    {
+        g_file[i] = (uint8)(i & 0xFFu);
+    }
+    u_put_str(T_PATH_OFF, "/a.txt");
+
+    (void)call(c, T_NR_LSEEK, 99UL, 0UL, (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, -T_EBADF, "lseek 坏 fd -EBADF");
+    (void)call(c, T_NR_LSEEK, 0UL, 0UL, (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, -T_ESPIPE, "lseek(fd 0 无别名) -ESPIPE（控制台不是可定位的流）");
+
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "lseek 用例打开文件 fd 3");
+
+    (void)call(c, T_NR_LSEEK, 3UL, 10UL, (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, 10, "lseek SET 10");
+    (void)call(c, T_NR_READ, 3UL, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, 4, "lseek 之后读 4 字节");
+    u_get(T_DATA_OFF, buf, 4u);
+    ck(buf[0] == 10u && buf[3] == 13u, "读到的正是第 10..13 字节（游标真的动了）");
+
+    (void)call(c, T_NR_LSEEK, 3UL, 5UL, (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, 19, "lseek CUR 5（游标已在 14）");
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, (unsigned long)T_SEEK_END, 0UL);
+    ck_ret(c, 300, "lseek END 0 回文件大小");
+    (void)call(c, T_NR_LSEEK, 3UL, (unsigned long)(uint32)-1u,
+               (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, 299, "lseek CUR -1：偏移按 32 位符号扩展");
+    (void)call(c, T_NR_LSEEK, 3UL, (unsigned long)(uint32)-400u,
+               (unsigned long)T_SEEK_END, 0UL);
+    ck_ret(c, -T_EINVAL, "lseek 越到负位置 -EINVAL");
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, 7UL, 0UL);
+    ck_ret(c, -T_EINVAL, "lseek 认不出的 whence -EINVAL");
+    (void)call(c, T_NR_LSEEK, 3UL, 0x7FFFFFFFUL, (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, 0x7FFFFFFF, "lseek 到 0x7FFFFFFF（32 位返回值上限，仍成功）");
+    (void)call(c, T_NR_LSEEK, 3UL, 0x7FFFFFFFUL, (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, -T_EOVERFLOW, "lseek 结果超出 32 位返回通道 -EOVERFLOW（不截断）");
+
+    /* 管道不可定位 */
+    fresh(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    u_get(T_DATA_OFF, fds, 8u);
+    (void)call(c, T_NR_LSEEK, (unsigned long)fds[0], 0UL,
+               (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, -T_ESPIPE, "lseek 管道读端 -ESPIPE");
+
+    /* ---------------------------------------------- _llseek（伪号 4005） */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 300u;
+    g_stat_mode = 0u;
+    g_read_rc = 0;
+    g_synth_any = 0;
+    g_file_len = 300u;
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "_llseek 用例打开文件");
+
+    (void)calln5(c, T_NR_LLSEEK, 3UL, 0UL, 100UL, 0UL,
+                 (unsigned long)T_SEEK_SET);
+    ck_ret(c, -T_EFAULT, "_llseek 结果指针为空 -EFAULT");
+    (void)calln5(c, T_NR_LLSEEK, 3UL, 0UL, 100UL, u_ptr(T_DATA_OFF),
+                 (unsigned long)T_SEEK_SET);
+    ck_ret(c, 0, "_llseek SET 100 回 0（位置走用户内存）");
+    ck_u(u_get32(T_DATA_OFF), 100u, "_llseek 写回低 32 位");
+    ck_u(u_get32(T_DATA_OFF + 4u), 0u, "_llseek 写回高 32 位为 0");
+    (void)call(c, T_NR_READ, 3UL, u_ptr(T_DATA_OFF + 8u), 2UL, 0UL);
+    ck_ret(c, 2, "_llseek 之后 read 从第 100 字节起");
+    u_get(T_DATA_OFF + 8u, buf, 2u);
+    ck(buf[0] == 100u && buf[1] == 101u, "_llseek 定位到的字节正确");
+    (void)calln5(c, T_NR_LLSEEK, 99UL, 0UL, 0UL, u_ptr(T_DATA_OFF),
+                 (unsigned long)T_SEEK_SET);
+    ck_ret(c, -T_EBADF, "_llseek 坏 fd -EBADF");
+    (void)calln5(c, T_NR_LLSEEK, 3UL, 0UL, 0UL, u_ptr(T_DATA_OFF), 9UL);
+    ck_ret(c, -T_EINVAL, "_llseek 认不出的 whence -EINVAL");
+
+    /* ------------------------------------------------ dup2（伪号 4004） */
+    fresh(c);
+    g_putc_len = 0u;
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    u_get(T_DATA_OFF, fds, 8u);
+    (void)call(c, T_NR_DUP2, (unsigned long)fds[1], (unsigned long)fds[1], 0UL, 0UL);
+    ck_ret(c, (int32)fds[1], "dup2(old == new) 原样返回（不是 dup3 的 -EINVAL）");
+    (void)call(c, T_NR_DUP2, (unsigned long)fds[1], 5UL, 0UL, 0UL);
+    ck_ret(c, 5, "dup2 复制到 5");
+
+    u_put_str(T_STR_OFF, "d2");
+    (void)call(c, T_NR_WRITE, 5UL, u_ptr(T_STR_OFF), 2UL, 0UL);
+    ck_ret(c, 2, "经 dup2 副本写 2 字节");
+    (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T_DATA_OFF), 2UL, 0UL);
+    ck_ret(c, 2, "原读端读到 dup2 副本写的数据");
+    u_get(T_DATA_OFF, buf, 2u);
+    ck(buf[0] == 'd' && buf[1] == '2', "dup2 副本与源是同一份管道写端");
+
+    (void)call(c, T_NR_DUP2, (unsigned long)fds[1], 1UL, 0UL, 0UL);
+    ck_ret(c, 1, "dup2(old, 1) 把标准输出指向管道");
+    u_put_str(T_STR_OFF, "x");
+    (void)call(c, T_NR_WRITE, 1UL, u_ptr(T_STR_OFF), 1UL, 0UL);
+    ck_ret(c, 1, "write(1) 走重定向后的管道");
+    ck(g_putc_len == 0u, "write(1) 没有落到控制台（重定向真的生效）");
+    (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T_DATA_OFF), 1UL, 0UL);
+    ck_ret(c, 1, "读端收到那 1 字节");
+
+    (void)call(c, T_NR_DUP2, 99UL, 5UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "dup2 坏 oldfd -EBADF");
+    (void)call(c, T_NR_DUP2, (unsigned long)fds[1], 99UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "dup2 newfd 越过表上限 -EBADF");
+    (void)call(c, T_NR_DUP2, (unsigned long)(uint32)-3, (unsigned long)(uint32)-3,
+               0UL, 0UL);
+    ck_ret(c, -T_EBADF, "dup2(old == new == 坏 fd) -EBADF");
+
+    /* ---------------------------------------------------------- ioctl (29) */
+    fresh(c);
+    g_putc_len = 0u;
+    g_stat_rc = 0;
+    g_stat_size = 100u;
+    g_stat_mode = 0u;
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "ioctl 用例打开文件");
+
+    (void)call(c, T_NR_IOCTL, 3UL, (unsigned long)T_FIOCLEX, 0UL, 0UL);
+    ck_ret(c, 0, "ioctl FIOCLEX 成功");
+    (void)fcntl_call(c, 3UL, T_F_GETFD, 0UL);
+    ck_ret(c, (int32)T_FD_CLOEXEC, "FIOCLEX 与 fcntl(F_GETFD) 是同一件事");
+    (void)call(c, T_NR_IOCTL, 3UL, (unsigned long)T_FIONCLEX, 0UL, 0UL);
+    ck_ret(c, 0, "ioctl FIONCLEX 成功");
+    (void)fcntl_call(c, 3UL, T_F_GETFD, 0UL);
+    ck_ret(c, 0, "FIONCLEX 真的清掉了标志");
+
+    u_put32(T_DATA_OFF, 1u);
+    (void)call(c, T_NR_IOCTL, 3UL, (unsigned long)T_FIONBIO, u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, 0, "ioctl FIONBIO 置位成功");
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck(((uint32)c->ret & (uint32)T_O_NONBLOCK) != 0u,
+       "FIONBIO 置位后 F_GETFL 读得回 O_NONBLOCK");
+    u_put32(T_DATA_OFF, 0u);
+    (void)call(c, T_NR_IOCTL, 3UL, (unsigned long)T_FIONBIO, u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, 0, "ioctl FIONBIO 清位成功");
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck(((uint32)c->ret & (uint32)T_O_NONBLOCK) == 0u,
+       "FIONBIO 清位后 O_NONBLOCK 消失");
+    (void)call(c, T_NR_IOCTL, 3UL, (unsigned long)T_FIONBIO, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "FIONBIO 参数为空 -EFAULT");
+    (void)call(c, T_NR_IOCTL, 3UL, (unsigned long)T_FIONBIO, 1UL, 0UL);
+    ck_ret(c, -T_EFAULT, "FIONBIO 读不到用户内存 -EFAULT");
+
+    (void)call(c, T_NR_IOCTL, 1UL, (unsigned long)T_TIOCGWINSZ, u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, 0, "TIOCGWINSZ 成功");
+    u_get(T_DATA_OFF, ws, 8u);
+    ck(ws[0] == 24u && ws[1] == 80u && ws[2] == 0u && ws[3] == 0u,
+       "winsize = 24x80，像素两格为 0");
+    (void)call(c, T_NR_IOCTL, 1UL, (unsigned long)T_TIOCGWINSZ, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "TIOCGWINSZ 空指针 -EFAULT");
+    (void)call(c, T_NR_IOCTL, 1UL, (unsigned long)T_FIONBIO, u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, 0, "控制台上的 FIONBIO 是空操作而不是错误");
+    (void)call(c, T_NR_IOCTL, 1UL, (unsigned long)T_FIOCLEX, 0UL, 0UL);
+    ck_ret(c, 0, "控制台（无槽）上的 FIOCLEX 回 0");
+
+    (void)call(c, T_NR_IOCTL, 3UL, (unsigned long)T_TCGETS, u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, -T_ENOTTY, "TCGETS 明确 -ENOTTY（不伪造 termios）");
+    (void)call(c, T_NR_IOCTL, 99UL, (unsigned long)T_FIONREAD, u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, -T_EBADF, "ioctl 坏 fd -EBADF");
+
+    /* 管道读端的剩余字节数 */
+    fresh(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    u_get(T_DATA_OFF, fds, 8u);
+    u_put_str(T_STR_OFF, "abc");
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T_STR_OFF), 3UL, 0UL);
+    ck_ret(c, 3, "管道里放 3 字节");
+    (void)call(c, T_NR_IOCTL, (unsigned long)fds[0], (unsigned long)T_FIONREAD,
+               u_ptr(T_DATA_OFF + 0x100u), 0UL);
+    ck_ret(c, 0, "管道 FIONREAD 成功");
+    ck_u(u_get32(T_DATA_OFF + 0x100u), 3u, "FIONREAD 回报 3 字节可读");
+    (void)call(c, T_NR_IOCTL, (unsigned long)fds[0], (unsigned long)T_FIONREAD,
+               0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "FIONREAD 空指针 -EFAULT");
+
+    /* ------------------------------------------------------ getrandom (278) */
+    fresh(c);
+    for(i = 0u; i < 32u; i++)
+    {
+        g_user[T_DATA_OFF + i] = 0u;
+    }
+    (void)call(c, T_NR_GETRANDOM, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "getrandom 长度 0 回 0");
+    (void)call(c, T_NR_GETRANDOM, u_ptr(T_DATA_OFF), 16UL, 8UL, 0UL);
+    ck_ret(c, -T_EINVAL, "getrandom 认不出的 flags 位 -EINVAL");
+    (void)call(c, T_NR_GETRANDOM, 0UL, 16UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "getrandom 空缓冲 -EFAULT");
+    (void)call(c, T_NR_GETRANDOM, u_ptr(T_DATA_OFF), 16UL, 1UL, 0UL);
+    ck_ret(c, 16, "getrandom GRND_NONBLOCK 填 16 字节");
+    u_get(T_DATA_OFF, buf, 16u);
+    for(i = 0u, nz = 0u; i < 16u; i++)
+    {
+        if(buf[i] != 0u)
+        {
+            nz++;
+        }
+    }
+    ck(nz > 0u, "getrandom 真的写了非零字节（不是空实现）");
+    (void)call(c, T_NR_GETRANDOM, u_ptr(T_DATA_OFF + 16u), 16UL, 0UL, 0UL);
+    ck_ret(c, 16, "getrandom GRND_RANDOM 位也接受");
+    u_get(T_DATA_OFF + 16u, buf, 16u);
+    ck(memcmp(&g_user[T_DATA_OFF], buf, 16u) != 0, "两次调用结果不同（状态在自推进）");
+
+    /* ------------------------------------------------------- madvise (233) */
+    fresh(c);
+    (void)call(c, T_NR_MADVISE, u_ptr(T_DATA_OFF), 0x1000UL, 0UL, 0UL);
+    ck_ret(c, 0, "madvise(MADV_NORMAL) 页对齐回 0");
+    (void)call(c, T_NR_MADVISE, u_ptr(T_DATA_OFF), 0x1000UL, 20UL, 0UL);
+    ck_ret(c, 0, "madvise(MADV_COLD=20) 回 0");
+    (void)call(c, T_NR_MADVISE, u_ptr(T_DATA_OFF), 0x1000UL, 21UL, 0UL);
+    ck_ret(c, 0, "madvise(MADV_PAGEOUT=21) 回 0");
+    (void)call(c, T_NR_MADVISE, (unsigned long)(U_BASE + 1UL), 0x1000UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "madvise 地址非页对齐 -EINVAL");
+    (void)call(c, T_NR_MADVISE, u_ptr(T_DATA_OFF), 0x1000UL, 16UL, 0UL);
+    ck_ret(c, -T_EINVAL, "madvise 不认的 advice -EINVAL");
+    (void)call(c, T_NR_MADVISE, u_ptr(T_DATA_OFF), 0x1000UL, 99UL, 0UL);
+    ck_ret(c, -T_EINVAL, "madvise(MADV_HWPOISON=99 类外的值) -EINVAL");
+}
+
 /* ---------------- 分组 20：ARM 32 位 EABI 号表 ---------------- */
 
 /* ARM EABI 的号段与 asm-generic **完全不同**：write 在 ARM 是 4、在
@@ -7736,6 +8015,12 @@ static void t_siginfo(t_ctx *c)
 #define A_NR_DUP            (41u)
 #define A_NR_FCNTL          (55u)
 #define A_NR_PREAD64        (180u)
+#define A_NR_LSEEK          (19u)
+#define A_NR_IOCTL          (54u)
+#define A_NR_DUP2           (63u)
+#define A_NR_LLSEEK         (140u)
+#define A_NR_MADVISE        (220u)
+#define A_NR_GETRANDOM      (384u)
 #define A_NR_FCNTL64        (221u)
 #define A_NR_RT_SIGACTION   (174u)
 #define A_NR_TKILL          (238u)
@@ -7852,6 +8137,24 @@ static void t_arm_nr(t_ctx *c)
     ck_ret(c, -T_ESRCH, "ARM tkill(238) 不是自己回 -ESRCH");
     (void)call(c, A_NR_TGKILL, 1UL, 2UL, 10UL, 0UL);
     ck_ret(c, -T_ESRCH, "ARM tgkill(268) tgid != tid 回 -ESRCH");
+
+    /* 2026-11-30 补的六个号：lseek(19) / ioctl(54) / dup2(63) /
+     * _llseek(140) / madvise(220) / getrandom(384)。这六个在 ARM 上都**不是**
+     * asm-generic 的号（62/29/24+伪/无/233/278），所以每条只咬一个能分辨
+     * 「映射到哪个调用」的读数：参数非法时的回答各不相同。 */
+    (void)call(c, A_NR_LSEEK, 99UL, 0UL, (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, -T_EBADF, "ARM lseek(19) 坏 fd -EBADF");
+    (void)call(c, A_NR_IOCTL, 99UL, (unsigned long)T_TCGETS, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "ARM ioctl(54) 坏 fd -EBADF");
+    (void)call(c, A_NR_DUP2, 99UL, 5UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "ARM dup2(63) 坏 oldfd -EBADF");
+    (void)a_call6(c, A_NR_LLSEEK, 99UL, 0UL, 0UL, u_ptr(T_DATA_OFF),
+                  (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, -T_EBADF, "ARM _llseek(140) 坏 fd -EBADF");
+    (void)call(c, A_NR_MADVISE, (unsigned long)(U_BASE + 1UL), 0x1000UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "ARM madvise(220) 非页对齐 -EINVAL");
+    (void)call(c, A_NR_GETRANDOM, u_ptr(T_DATA_OFF), 8UL, 8UL, 0UL);
+    ck_ret(c, -T_EINVAL, "ARM getrandom(384) 坏 flags -EINVAL");
 
     /* 内存：ARM 的 brk 是 45、munmap 是 91、mprotect 是 125。 */
     (void)call(c, A_NR_BRK, 0UL, 0UL, 0UL, 0UL);
@@ -7994,6 +8297,7 @@ int main(void)
     t_read(&c);
     t_write(&c);
     t_pread(&c);
+    t_seek_ioctl_rand(&c);
     t_pipe(&c);
     t_pipe_block(&c);
     t_dup(&c);

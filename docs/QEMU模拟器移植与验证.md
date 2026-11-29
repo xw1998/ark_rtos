@@ -10807,3 +10807,91 @@ kernelsrc/port/arm` 为空）。A7 打开 `ARKRTOS_USE_LINUX_ABI` 需要先有�
 - 覆盖率：`linuxabiarm` / `linuxabiarmfilemap` 两档并入并集后
   `linux_abi` 97.35%（基线 97.00%）⇒ `COVERAGE-GATE OK`；
 - QEMU：`QEMU-A7-KERNEL-GATE OK`（`imx6ul-kernel` + `imx6ul-user` 两档全绿）。
+
+## 23. syscall 面：`lseek` / `_llseek` / `dup2` / `ioctl` / `getrandom` / `madvise`（2026-11-30）
+
+### 23.1 这一批的选取原则：不重构既有读写路径
+
+这一批的六个号都满足同一个前提：**只碰 fd 表的游标或标志位，不碰数据搬运**。
+`readv`/`writev` 之所以不在这一批，是因为它们要把 `lx_read`/`lx_write` 拆成
+`core + 包装`（socket 分支还要读 `p_ctx` 的参数），那是重构而不是补号，单独
+一批做，风险与改动面都可控。
+
+### 23.2 `lseek` 与 `_llseek`：一份游标算术，两种返回通道
+
+`lx_seek_core(fd, off, whence, &pos)` 里只有一处游标算术：
+
+| whence | 基准 |
+|---:|---|
+| 0 `SET` | 0 |
+| 1 `CUR` | `s_fd[idx].off` |
+| 2 `END` | `s_fd[idx].size`（open 时记下的文件大小） |
+
+`lx_lseek` 与 `lx_llseek` 的差别全在**通道**上：
+
+- `lseek` 的 `off_t` 是 32 位**有符号**，所以参数从 32 位符号扩展
+  （`(long long)(int32)ARG`）；不这么做，`lseek(-1, SEEK_CUR)` 会变成往前跳 4 GiB。
+- `_llseek` 是 ARM 140，参数 `(fd, hi, lo, uresult, whence)`，结果拆两个 u32 写
+  用户内存；`hi/lo` 按**无符号**拼（Linux 就是 `((loff_t)hi << 32) | lo`），
+  所以负数位置在这条路上表示不出来 —— 不自己发明符号规则。
+
+### 23.3 返回值与分派器哨兵段撞车：`lseek` 到 `0x7FFFFFFF` 时那个字没写回去
+
+分派层用 `0x7FFFFFxx` 当内部哨兵（`LX_RET_PTR_DONE` /
+`LX_RET_EXEC_DONE` / `LX_RET_RETRY`）。32 位 `lseek` 的合法结果能到
+`0x7FFFFFFF` 顶格 —— 正好落在哨兵里。第一次实现时 `lx_finish()` 看见
+`rc == LX_RET_PTR_DONE` 就以「处理函数已经自己写好了」为由直接返回，
+**用户态的 `a0` 一个字都没改**；用例 `ck_ret()` 报 `ret not written` 当场红。
+
+修法不是「让 `lseek` 别返回那么大」，而是在 `pos >= 0x7FFFFE00` 时由
+`lx_lseek` 自己 `lx_ret()` 写回、再返回 `LX_RET_PTR_DONE`。哨兵段是分派层的
+内部约定，不该由任何一个系统调用的取值范围去迁就它 —— 否则下一个落进这一段
+的返回值（`pread64` 的字节数、`write` 的字节数在 32 位卷上到不了，但换一块
+更大的卷就会到）会以同样的方式静默吞掉。
+
+### 23.4 `ioctl`：只认四件事，其余如实 `-ENOTTY`
+
+| cmd | 语义 | 落到哪 |
+|---|---|---|
+| `FIOCLEX` 0x5451 | 置 `FD_CLOEXEC` | `lx_fd_set_cloexec(idx, 1)` |
+| `FIONCLEX` 0x5450 | 清 `FD_CLOEXEC` | `lx_fd_set_cloexec(idx, 0)` |
+| `FIONBIO` 0x5421 | 置/清 `O_NONBLOCK` | 只改这一位，其余标志原样保留，走 `lx_fd_set_fl()` |
+| `TIOCGWINSZ` 0x5413 | 回 24x80 | 固定值：本板没有真终端尺寸，给固定值比 `-ENOTTY` 好（大量程序把失败当作「不是终端」而改行为） |
+| `FIONREAD` 0x541B | 管道读端剩余字节 | `s_pipe[pi].count`，其余 fd 回 0 |
+| `TCGETS`/`TCSETS` 一族 | **`-ENOTTY`** | 本层没有 termios 状态机；伪造一个全 0 的 `termios`（或假装接受 `cfmakeraw`）会让程序以为自己改掉了回显与行缓冲，实际什么都没发生 |
+
+`FCNTL(F_SETFD)` 与 `ioctl(FIOCLEX)` 表达的是同一件事，所以把落点抽成
+`lx_fd_set_cloexec()` 一处（socket 档还要同步 `sflags` 里那一份，exec 换帧时还槽
+靠它）。
+
+### 23.5 `getrandom`：伪随机，说清楚是伪随机
+
+xorshift64* 自推进，首次用「内核毫秒计数 + 静态量地址」混合播种（全零状态是
+不动点，必须兜一个非零常量）。**不抗预测**，用途定位是哈希种子 / 临时名 /
+哨兵值。本内核没有熵池、没有 `/dev/urandom`、也没有接硬件随机数外设，所以
+接口就按这个定位写，而不是包装成「安全的随机数」—— 那种包装在需要取证的
+系统里是一条查不出来的隐患。
+
+flags 判据与 Linux 的 `GRND_VALID_FLAGS` 一致（`NONBLOCK|RANDOM|INSECURE`），
+**先判 flags 再判长度**（同为 Linux 的顺序）。
+
+### 23.6 `madvise`：参数照 Linux 校验，动作如实为空
+
+地址必须 4 KiB 对齐、`advice` 必须落在 `0..15` / `18..21`，否则 `-EINVAL`；
+通过则回 0。`len` 不参与判定：本层没有页缓存、预读、换出，按长度「做点什么」
+才是错的。
+
+### 23.7 两处细节值得单独记
+
+- **`_llseek` 的 `ures == NULL` 在动游标之前判**：Linux 也是先 copy 再动
+  `f_pos`，否则失败之后游标已经被改掉，调用方重试会读到错位的数据。
+- **`FIONBIO` 在控制台上是空操作而不是错误**：程序常把 `0/1/2` 一起设成非阻塞，
+  不该因为其中一个是控制台就整体失败。
+
+### 23.8 读数
+
+- 宿主：`LINUX-ABI HOST OK 614 checks, 0 failed`（基线档，§22 时是 544）；
+  `LINUX-ABI ARM-HOST OK 52 checks, 0 failed`（ARM 档，§22 时是 46，新增六条号映射）；
+- 覆盖率：`arkrtos_linux_abi` 并集 97.24%（基线 97.00%）⇒ `COVERAGE-GATE OK`；
+- QEMU：本批**没有新增夹具**（六个号的语义不依赖页表与端口，宿主档跑的是同一份
+  `lx_dispatch` 分支），已列进 [Linux可执行文件兼容-系统调用ABI](Linux可执行文件兼容-系统调用ABI.md) §1.1。

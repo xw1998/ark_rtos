@@ -630,6 +630,26 @@ config ARKRTOS_USE_LINUX_ABI
 	  the two port entry points are not compiled, so the image is
 	  byte-for-byte what it was before this option existed.
 
+config ARKRTOS_LINUX_ABI_ARM_EABI
+	bool "ARM 32-bit EABI system call numbering (Cortex-A7 / i.MX6ULL)"
+	depends on ARKRTOS_USE_LINUX_ABI
+	default n
+	help
+	  Translate the ARM 32-bit EABI system call numbers (arch/arm/tools/
+	  syscall.tbl: openat 322, read 3, write 4, exit 1, mmap2 192,
+	  clock_gettime 263, ...) to the asm-generic numbers the dispatcher uses,
+	  so an ARM Linux binary does not silently land on a different syscall.
+	  Ark's own numbers (0x10..0x22) are checked first; the ARM private range
+	  0x0f0000 is handled separately (set_tls and cacheflush are implemented,
+	  everything else answers -ENOSYS).
+
+	  This is the gate that decides whether the EABI table exists at all: with
+	  it off an ARM build keeps using the asm-generic numbers, which is wrong
+	  for every ARM binary and fails only by producing nonsense rather than an
+	  error. On a plain (non-Kconfig) ARM build features.h turns it on
+	  automatically; when a defconfig is in play this symbol is what sets it,
+	  and features.h reports an #error if an ARM Linux-ABI build leaves it 0.
+
 config ARKRTOS_USE_SCHED_DEADLINE
 	bool "Deadline scheduling class (U-28)"
 	help

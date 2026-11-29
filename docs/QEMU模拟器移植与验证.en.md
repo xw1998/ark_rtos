@@ -6696,3 +6696,104 @@ layer's signal frame is 64-bit today, so `rt_sigaction` answers `-ENOSYS` on ARM
 - Coverage: with `linuxabiarm` / `linuxabiarmfilemap` merged into the union,
   `linux_abi` = 97.35% (baseline 97.00%) ⇒ `COVERAGE-GATE OK`;
 - QEMU: `QEMU-A7-KERNEL-GATE OK` (both `imx6ul-kernel` and `imx6ul-user` green).
+
+## 23. Syscall surface: `lseek` / `_llseek` / `dup2` / `ioctl` / `getrandom` / `madvise` (2026-11-30)
+
+### 23.1 Why this batch: no refactor of the existing read/write path
+
+All six numbers share one precondition: **they touch only the fd table's cursor or
+flags, never the data movement**. `readv`/`writev` are not in this batch because
+they would require splitting `lx_read`/`lx_write` into `core + wrapper` (the socket
+branch also has to read the `p_ctx` arguments); that is a refactor rather than a
+missing number, so it gets its own batch where both the risk and the diff stay
+bounded.
+
+### 23.2 `lseek` and `_llseek`: one cursor arithmetic, two return channels
+
+`lx_seek_core(fd, off, whence, &pos)` holds the only cursor arithmetic:
+
+| whence | base |
+|---:|---|
+| 0 `SET` | 0 |
+| 1 `CUR` | `s_fd[idx].off` |
+| 2 `END` | `s_fd[idx].size` (the size recorded at open) |
+
+`lx_lseek` and `lx_llseek` differ only in the **channel**:
+
+- `lseek`'s `off_t` is 32-bit **signed**, so the argument is sign-extended from
+  32 bits (`(long long)(int32)ARG`); without that, `lseek(-1, SEEK_CUR)` would jump
+  forward by 4 GiB.
+- `_llseek` is ARM 140 with `(fd, hi, lo, uresult, whence)`; the result is split
+  into two u32s written to user memory and `hi/lo` are combined **unsigned** (Linux
+  does `((loff_t)hi << 32) | lo`), so negative positions cannot be expressed on that
+  path -- no invented sign rule.
+
+### 23.3 The return value collides with the dispatcher's sentinel range
+
+The dispatcher uses `0x7FFFFFxx` as an internal sentinel (`LX_RET_PTR_DONE` /
+`LX_RET_EXEC_DONE` / `LX_RET_RETRY`). A 32-bit `lseek` legitimately returns up to
+`0x7FFFFFFF`, right inside that range. In the first implementation `lx_finish()` saw
+`rc == LX_RET_PTR_DONE` and returned on the assumption that the handler had already
+written the value, so **user-mode `a0` was left untouched**; `ck_ret()` reported
+`ret not written` and the test went red immediately.
+
+The fix is not "make `lseek` return something smaller": when `pos >= 0x7FFFFE00`,
+`lx_lseek` writes the result itself with `lx_ret()` and returns `LX_RET_PTR_DONE`.
+The sentinel range is an internal dispatcher convention and no syscall's value range
+should have to bend around it -- otherwise the next return value that lands in that
+range (`pread64`'s byte count, `write`'s byte count on a larger volume) would be
+swallowed silently in exactly the same way.
+
+### 23.4 `ioctl`: four commands only, honest `-ENOTTY` for the rest
+
+| cmd | meaning | where it lands |
+|---|---|---|
+| `FIOCLEX` 0x5451 | set `FD_CLOEXEC` | `lx_fd_set_cloexec(idx, 1)` |
+| `FIONCLEX` 0x5450 | clear `FD_CLOEXEC` | `lx_fd_set_cloexec(idx, 0)` |
+| `FIONBIO` 0x5421 | set/clear `O_NONBLOCK` | flips that one bit, all other flags preserved, via `lx_fd_set_fl()` |
+| `TIOCGWINSZ` 0x5413 | answer 24x80 | a fixed value: this board has no real terminal size, and a fixed value beats `-ENOTTY` (many programs treat failure as "not a terminal" and change behaviour) |
+| `FIONREAD` 0x541B | bytes left in a pipe read end | `s_pipe[pi].count`, 0 for other fds |
+| `TCGETS`/`TCSETS` family | **`-ENOTTY`** | this layer has no termios state machine; faking an all-zero `termios` (or pretending to accept `cfmakeraw`) would make a program believe it changed echo and line buffering when nothing happened |
+
+`FCNTL(F_SETFD)` and `ioctl(FIOCLEX)` express the same thing, so the landing point
+is factored into one `lx_fd_set_cloexec()` (on the socket tier it also keeps the
+`sflags` copy in sync, which `exec` relies on when handing the fd back).
+
+### 23.5 `getrandom`: a PRNG, said out loud
+
+A self-driven xorshift64* seeded once from "kernel millisecond count + static
+address" (the all-zero state is a fixed point, so it is folded with a non-zero
+constant). **Not unpredictable**; the intended uses are hash seeds, temporary names
+and sentinel values. This kernel has no entropy pool, no `/dev/urandom` and no
+hardware RNG peripheral, so the interface is documented at that level instead of
+being wrapped as "secure random" -- such a wrapper is an unverifiable hazard in a
+system that expects audit trails.
+
+The flags test matches Linux's `GRND_VALID_FLAGS` (`NONBLOCK|RANDOM|INSECURE`) and
+**flags are checked before the length** (again the Linux order).
+
+### 23.6 `madvise`: arguments validated as Linux does, the action is honestly empty
+
+The address must be 4 KiB aligned and `advice` must be in `0..15` / `18..21`,
+otherwise `-EINVAL`; otherwise 0. `len` plays no part: this layer has no page cache,
+readahead or reclaim, so "doing something" keyed on the length would be wrong.
+
+### 23.7 Two details worth recording
+
+- **`_llseek` checks `ures == NULL` before touching the cursor**: Linux also copies
+  first and only then moves `f_pos`, otherwise a failure would leave the cursor
+  already moved and a retry would read misaligned data.
+- **`FIONBIO` on the console is a no-op, not an error**: programs routinely set
+  `0/1/2` non-blocking together and should not fail wholesale just because one of
+  them is the console.
+
+### 23.8 Readings
+
+- Host: `LINUX-ABI HOST OK 614 checks, 0 failed` (baseline tier; 544 in section 22);
+  `LINUX-ABI ARM-HOST OK 52 checks, 0 failed` (ARM tier; 46 in section 22, plus six
+  numbering assertions);
+- Coverage: `arkrtos_linux_abi` union 97.24% (baseline 97.00%) ⇒ `COVERAGE-GATE OK`;
+- QEMU: **no new fixture** in this batch (the six numbers' semantics depend neither on
+  page tables nor on the port, and the host tier runs the same `lx_dispatch`
+  branches); listed in
+  [Linux ABI](Linux可执行文件兼容-系统调用ABI.en.md) section 1.1.

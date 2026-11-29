@@ -40,7 +40,7 @@ a purely Linux-ABI static binary with its own `_start`):
 **"A static program runs" is not "Linux is supported".** Section 3 lists what is
 explicitly unsupported.
 
-## 1 Supported syscalls (61; 60 measured on QEMU, 1 table-and-argument only)
+## 1 Supported syscalls (65; 60 measured on QEMU, 5 table-and-host-assertion only: `pread64`, `lseek`, `ioctl`, `madvise`, `getrandom`)
 
 Numbers follow `asm-generic` (shared by LoongArch / RISC-V / ARM64):
 
@@ -49,9 +49,11 @@ Numbers follow `asm-generic` (shared by LoongArch / RISC-V / ARM64):
 | 23 | `dup` | copy one fd slot (pipe/file/standard stream/socket) into the lowest free number (8.12) | `dup(writer) is a new fd -> 1 ok` / `read through the copy -> 3 ok` / `dup(999) -> -EBADF = -9` / `exit code 56` |
 | 24 | `dup3` | copy to a chosen number (a socket source copies the handle too; a socket target slot, or a `0..2` alias pointing at one, is still refused); `fd 0..2` becomes an alias instead of a shared slot; `O_CLOEXEC` is **accepted and recorded**, `old==new` is refused (8.12) | `dup3(writer, 1) returns 1 -> 1 ok` / `dup3(1, 6, O_CLOEXEC) returns 6 -> 6 ok` / `dup3(reader, writer) overwrites -> 4 ok` |
 | 25 | `fcntl` | six commands: `F_DUPFD` / `F_GETFD` / `F_SETFD` / `F_GETFL` / `F_SETFL` / `F_DUPFD_CLOEXEC` (the last is `F_DUPFD` plus `FD_CLOEXEC`); every other command returns `-EINVAL` (8.13) | `F_GETFD reads FD_CLOEXEC back -> 1 ok` / `F_GETFL(reader) = O_RDONLY\|O_NONBLOCK = 2048 ok` / `F_DUPFD_CLOEXEC(9) -> 9 = 9 ok` |
+| 29 | `ioctl` | four commands only: `FIOCLEX`/`FIONCLEX` (the same cell as `fcntl(F_SETFD)`), `FIONBIO` (the same cell as `F_SETFL(O_NONBLOCK)`), `TIOCGWINSZ` (a fixed 24x80), `FIONREAD` (bytes left in a pipe read end, 0 otherwise); `TCGETS`/`TCSETS` and everything else return `-ENOTTY` (**no faked termios**) | host: `FIOCLEX` equals `fcntl(F_GETFD)`, `winsize = 24x80`, `TCGETS -> -ENOTTY` |
 | 56 | `openat` | `arkrtos_vfs_app_stat()` on the VFS namespace; directories return `-EISDIR` | `openat>0 -> 1 ok` |
 | 57 | `close` | release the fd slot, return 0 (a pipe end drops its reference count) | `close -> 0 ok` |
 | 59 | `pipe2` | ring-buffer pipe with per-end reference counts; **blocking by default**, `O_NONBLOCK` mode alongside (section 6) | `read empty -> -EAGAIN = -11` (non-blocking mode) / `blocking pipe read waited >= 40 ms -> 1 ok` (fork tier, section 8.15) / `exit code 55` |
+| 62 | `lseek` | a signed 32-bit offset with `SET`/`CUR`/`END` (`END` uses the size recorded at open); `0..2` without an alias, pipes and sockets return `-ESPIPE`; a negative position returns `-EINVAL`; a result beyond the 32-bit return channel returns `-EOVERFLOW` (**never truncated**, section 1.2) | host: `SET 10 -> 10`, `CUR -1` (sign-extended from 32 bits), `0x7FFFFFFF` succeeds, one more step `-EOVERFLOW` |
 | 63 | `read` | `arkrtos_vfs_read_at()` at the fd offset | `read 4 bytes -> 4 ok` |
 | 64 | `write` | 128-byte chunks through `arkrtos_board_putc` | the program's own text |
 | 67 | `pread64` | read at `pos` **without moving the fd cursor** (what `ld.so` needs to walk a segment table) | no fixture readout (1.1) |
@@ -93,7 +95,19 @@ Numbers follow `asm-generic` (shared by LoongArch / RISC-V / ARM64):
 | 275 | `sched_getattr` | writes back the same layout; with `size >= 56` both util fields are written as 0 (no utilisation tracking, but the fields need a defined value) (section 8.17) | `getattr policy is DEADLINE -> 6 ok` / `getattr DEADLINE deadline round-trips -> 2000000 ok` |
 | 226 | `mprotect` | **real page-level write protection** (`ARKRTOS_USE_PAGING_MPROTECT`, section 8.6): flips the `WE` bit at 4 KB granularity, a violating store kills the task with SIGSEGV; `PROT_EXEC` / `PROT_NONE` are recorded but not enforced; with the switch off it falls back to "validate, return 0" | `mprotect RO == 0 -> 0 ok` / `sibling 4 KB half of the same pair stays writable -> 13107 ok` / `mprotect violation reports SIGSEGV status -> 11 ok` (section 8.6, 11 checks) |
 | 227 | `msync` | writes back only this process's "writable shared file mapping" bookkeeping; a hit inside the heap window syncs, a miss inside it returns 0, outside it `-ENOMEM` (`ARKRTOS_USE_PAGING_FILEMAP`, section 8.5) | `filemap msync rc -> 0 ok` / `filemap private msync rc (no writeback) -> 0 ok` / `filemap shared write persisted, private write not (bits=31) -> 31 ok` |
+| 233 | `madvise` | arguments validated as Linux does (4 KiB aligned address, `advice` in `0..15`/`18..21`), then 0: this layer has no page cache, readahead or reclaim to tune, so it is an **honest no-op** and never pretends the length did something | host: `MADV_NORMAL`/`COLD(20)`/`PAGEOUT(21) -> 0`; misaligned or unknown advice `-EINVAL` |
+| 278 | `getrandom` | an xorshift64* fill of the user buffer; `GRND_NONBLOCK`/`RANDOM`/`INSECURE` accepted, anything else `-EINVAL` (flags checked before the length, same order as Linux). **It is a PRNG, not a CSPRNG**: no entropy pool, no `/dev/urandom`, no hardware source | host: 16 non-zero bytes, two calls differ, bad flags `-EINVAL` |
 | 293 | `rseq` | registration contract (`len` must be 32, `flags` must be 0, 32-byte aligned address, `NULL` deregisters) plus `cpu_id_start`/`cpu_id` written as 0; the two abort points of `rseq_cs` (before signal delivery, before a tick preemption, section 8.14) | `rseq register rc = 0 ok` / `cpu_id readback 0 = 0 ok` / `signal aborted the critical section = 1 ok` / `rseq_cs cleared by the abort = 0 ok` / `tick preemption aborted the critical section = 1 ok` (thread tier) / `exit code 57` |
+
+The ARM 32-bit profile carries six more numbers (`19 lseek` / `54 ioctl` / `63 dup2` /
+`140 _llseek` / `220 madvise` / `384 getrandom`). `dup2` and `_llseek` have a
+**different argument layout** from their `asm-generic` counterparts (`dup2` has no
+flags cell but also does **not** turn `old==new` into `-EINVAL` the way `dup3`
+does; `_llseek` takes hi/lo separately and writes a 64-bit result into user
+memory), so each has its own implementation, reached through two internal pseudo
+numbers (4004 `DUP2` / 4005 `LLSEEK`) in the number-table translation layer. The
+pseudo numbers are only produced on ARM and never leak into the `asm-generic`
+range.
 
 The socket family (`198-210`, `242`, 13 numbers) is described in section 8.9: it is
 implemented in the translation layer, covered by **964 host assertions** and by the
@@ -102,19 +116,38 @@ so all 13 numbers **do** count among those with QEMU readouts.
 
 Unknown numbers return `-ENOSYS` (38) and are counted. Nothing is guessed.
 
-### 1.1 The one that is table-and-argument only
+### 1.1 Those that are table-and-argument only
 
 `pread64`(67) exists for `ld.so`, and this round has **no runtime fixture** for
 it: only "the number matches `asm-generic` plus it compiles under the LA64 board
 profile".
+
+`lseek`(62) / `ioctl`(29) / `madvise`(233) / `getrandom`(278) are the four numbers
+added on 2026-11-30; today their readout is the **614 host assertions**
+(`LINUX-ABI HOST OK`) with **no QEMU serial fixture** yet: their semantics depend
+neither on page tables nor on the port, so the host tier exercises the same
+`lx_dispatch` branches. Fixtures follow with the A7 board bring-up (see
+[backlog](欠账盘点.md) section 6, "five-th continuation").
 
 `mprotect`(226) used to be on that list too (validate the arguments, return 0,
 **change no page permission**). Batch C-2 turned it into real TLB edits
 (section 8.6), so it now has 11 serial readouts and is no longer a table-only
 number.
 
-The other 47 numbers all have serial readouts from the `[linux]` / `[pipe]` /
-`sig` / `[dup]` / `[fork]` / `[rseq]` / `[sched]` fixtures.
+All the remaining numbers with fixtures have serial readouts from the `[linux]` /
+`[pipe]` / `sig` / `[dup]` / `[fork]` / `[rseq]` / `[sched]` fixtures.
+
+### 1.2 `lseek`'s return value collides with the dispatcher's sentinel range
+
+`lx_finish()` uses `0x7FFFFFxx` as an internal sentinel (`LX_RET_PTR_DONE` /
+`LX_RET_EXEC_DONE` / `LX_RET_RETRY`). A 32-bit `lseek` legitimately returns up to
+`0x7FFFFFFF`, which lands inside that range: in the first implementation
+`lseek(fd, 0x7FFFFFFF, SEEK_SET)` wrote **nothing** back to user mode
+(`ret not written`, the test went red immediately). `lx_lseek` now writes the
+result itself with `lx_ret()` and returns `LX_RET_PTR_DONE` when
+`pos >= 0x7FFFFE00`, so the dispatcher does not overwrite it -- the sentinel range
+is an internal dispatcher convention and no syscall's value range should have to
+bend around it.
 
 The twelve scheduling numbers (118-127, 274/275) report under the `[sched]` prefix:
 they are the translation-layer evidence of section 8.17, which is a different job

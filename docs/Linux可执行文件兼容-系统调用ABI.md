@@ -37,7 +37,7 @@ PLV3 空间并跳 `e_entry`（见 [MMU进程模型与ELF装载.md](MMU进程模�
 
 **「静态程序能跑」≠「支持 Linux」。** 第 3 节列的是明确不支持项，一条不含糊。
 
-## 1 支持的系统调用（61 个；60 个有 QEMU 实跑读数，1 个（`pread64`）只有号表与参数校验）
+## 1 支持的系统调用（65 个；60 个有 QEMU 实跑读数，5 个只有号表与宿主断言（`pread64`、`lseek`、`ioctl`、`madvise`、`getrandom`））
 
 编号取 `asm-generic`（LoongArch / RISC-V / ARM64 共用这一套）：
 
@@ -46,9 +46,11 @@ PLV3 空间并跳 `e_entry`（见 [MMU进程模型与ELF装载.md](MMU进程模�
 | 23 | `dup` | 复制一个 fd 槽（管道/文件/标准流/socket），返最小空号（§8.12） | `dup(writer) is a new fd -> 1 ok` / `read through the copy -> 3 ok` / `dup(999) -> -EBADF = -9` / `exit code 56` |
 | 24 | `dup3` | 复制到指定号（源是 socket 也照抄句柄；目标槽或 `0..2` 别名指向 socket 仍拒）；`fd 0..2` 走别名（不共享槽）；`O_CLOEXEC` **接受并记账**，`old==new` 明确拒（§8.12） | `dup3(writer, 1) returns 1 -> 1 ok` / `dup3(1, 6, O_CLOEXEC) returns 6 -> 6 ok` / `dup3(reader, writer) overwrites -> 4 ok` |
 | 25 | `fcntl` | 六条 cmd：`F_DUPFD` / `F_GETFD` / `F_SETFD` / `F_GETFL` / `F_SETFL` / `F_DUPFD_CLOEXEC`（最后一条就是 `F_DUPFD` 顺带置 `FD_CLOEXEC`）；其余 cmd 一律 `-EINVAL`（§8.13） | `F_GETFD reads FD_CLOEXEC back -> 1 ok` / `F_GETFL(reader) = O_RDONLY\|O_NONBLOCK = 2048 ok` / `F_DUPFD_CLOEXEC(9) -> 9 = 9 ok` |
+| 29 | `ioctl` | 只认四件事：`FIOCLEX`/`FIONCLEX`（与 `fcntl(F_SETFD)` 落同一格）、`FIONBIO`（与 `F_SETFL(O_NONBLOCK)` 落同一格）、`TIOCGWINSZ`（固定 24x80）、`FIONREAD`（管道读端剩余字节，其余回 0）；`TCGETS`/`TCSETS` 一族与其余一律 `-ENOTTY`（**不伪造 termios**） | 宿主：`FIOCLEX` 与 `fcntl(F_GETFD)` 同值、`winsize = 24x80`、`TCGETS -> -ENOTTY` |
 | 56 | `openat` | `arkrtos_vfs_app_stat()` 查命名空间；目录返 `-EISDIR` | `openat>0 -> 1 ok` |
 | 57 | `close` | 释放 fd 槽，返 0；管道端会减引用计数 | `close -> 0 ok` |
 | 59 | `pipe2` | 环形缓冲管道 + 两端引用计数；**默认阻塞**、`O_NONBLOCK` 档并存（见 §6） | `read empty -> -EAGAIN = -11`（非阻塞档）/ `blocking pipe read waited >= 40 ms -> 1 ok`（fork 档，见 §8.15）/ `exit code 55` |
+| 62 | `lseek` | 32 位有符号偏移按 `SET`/`CUR`/`END` 定位（`END` 用 open 时记下的文件大小）；`0..2` 无别名、管道、socket 一律 `-ESPIPE`；落到负位置 `-EINVAL`；结果超出 32 位返回值通道 `-EOVERFLOW`（**不截断**，见 §1.2） | 宿主：`SET 10 -> 10`、`CUR -1`（按 32 位符号扩展）、`0x7FFFFFFF` 顶格成功、再往前 `-EOVERFLOW` |
 | 63 | `read` | `arkrtos_vfs_read_at()` 按 fd 的偏移读 | `read 4 bytes -> 4 ok`（读到 ELF magic） |
 | 64 | `write` | 逐 128 字节 `arkrtos_board_putc` | `hello from the Linux syscall ABI` 正文 |
 | 67 | `pread64` | 按 `pos` 直读、**不改 fd 读游标**（`ld.so` 按段表随机访问同一个文件要用） | 无夹具读数（§1.1） |
@@ -90,7 +92,16 @@ PLV3 空间并跳 `e_entry`（见 [MMU进程模型与ELF装载.md](MMU进程模�
 | 275 | `sched_getattr` | 回写同一布局；`size >= 56` 时两个 util 字段写 0（不做利用率跟踪，但字段必须给定值）（§8.17） | `getattr policy is DEADLINE -> 6 ok` / `getattr DEADLINE deadline round-trips -> 2000000 ok` |
 | 226 | `mprotect` | **有页级写保护**（`ARKRTOS_USE_PAGING_MPROTECT`，§8.6）：4 KB 粒度改 `WE` 位、违规写按 SIGSEGV 杀任务；`PROT_EXEC` / `PROT_NONE` 只记账不强制；关档回「只校验参数、返 0」 | `mprotect RO == 0 -> 0 ok` / `sibling 4 KB half of the same pair stays writable -> 13107 ok` / `mprotect violation reports SIGSEGV status -> 11 ok`（§8.6，11 条） |
 | 227 | `msync` | 只写回本进程记账里的「可写共享文件映射」；窗口内未命中回 0、窗口外 `-ENOMEM`（`ARKRTOS_USE_PAGING_FILEMAP`，§8.5） | `filemap msync rc -> 0 ok` / `filemap private msync rc (no writeback) -> 0 ok` / `filemap shared write persisted, private write not (bits=31) -> 31 ok` |
+| 233 | `madvise` | 参数照 Linux 校验（地址 4 KiB 对齐、`advice` 落在 `0..15`/`18..21`），通过就回 0：本层没有页缓存、预读、换出可调，**如实空操作**，不假装按长度做了什么 | 宿主：`MADV_NORMAL`/`COLD(20)`/`PAGEOUT(21) -> 0`；非对齐与未认取值 `-EINVAL` |
+| 278 | `getrandom` | xorshift64* 填充用户缓冲；`GRND_NONBLOCK`/`RANDOM`/`INSECURE` 三位接受、其余 `-EINVAL`（先判 flags 再判长度，与 Linux 同序）。**是伪随机，不是 CSPRNG**：无熵池、无 `/dev/urandom`、无硬件随机源 | 宿主：16 字节非零、两次调用结果不同、坏 flags `-EINVAL` |
 | 293 | `rseq` | 注册契约（`len` 必须 32、`flags` 必须 0、地址 32 字节对齐、`NULL` 注销）+ `cpu_id_start`/`cpu_id` 写回 0；`rseq_cs` 的两处中止点（信号投递前、tick 抢占前，§8.14） | `rseq register rc = 0 ok` / `cpu_id readback 0 = 0 ok` / `signal aborted the critical section = 1 ok` / `rseq_cs cleared by the abort = 0 ok` / `tick preemption aborted the critical section = 1 ok`（线程档）/ `exit code 57` |
+
+ARM 32 位档另有六个号（`19 lseek` / `54 ioctl` / `63 dup2` / `140 _llseek` /
+`220 madvise` / `384 getrandom`）。其中 `dup2` 与 `_llseek` 的**参数格**与
+`asm-generic` 那两条不同（`dup2` 没有 flags 格但也**不**像 `dup3` 那样把
+`old==new` 判成 `-EINVAL`；`_llseek` 是 hi/lo 分开传入、64 位结果写进用户内存），
+所以各有独立实现，靠两个内部伪号（4004 `DUP2` / 4005 `LLSEEK`）在号表翻译层
+接进来 —— 伪号只在 ARM 档产生，不会污染 `asm-generic` 号段。
 
 socket 家族（`198-210`、`242`，共 13 个）见 §8.9：它们在翻译层里落地，宿主 socket 档
 **964 条断言**、QEMU 第八档 **242 条 check**（2026-11-27 复测；U-23 时是 768 / 232），
@@ -98,15 +109,31 @@ socket 家族（`198-210`、`242`，共 13 个）见 §8.9：它们在翻译层�
 
 未知号一律 `-ENOSYS`（38），并计数；**不猜**。
 
-### 1.1 只有号表、没有夹具读数的那个（诚实标注）
+### 1.1 只有号表、没有夹具读数的那些（诚实标注）
 
 `pread64`(67) 是给 `ld.so` 铺段用的，本轮**没有实跑夹具**：只有「号表与
 `asm-generic` 相等 + LA64 板级编译通过」。
 
+`lseek`(62) / `ioctl`(29) / `madvise`(233) / `getrandom`(278) 是 2026-11-30
+补的四个号，目前读数是**宿主 614 条断言**（`LINUX-ABI HOST OK`），**还没有 QEMU
+串口夹具**：它们的语义不依赖页表与端口，宿主档跑到的是同一份 `lx_dispatch`
+分支。等 A7 板级翻档时一并补夹具（见 [欠账盘点](欠账盘点.md) §六「五续」）。
+
 `mprotect`(226) 原先也在这张名单里（只校验参数、返 0、**不改任何页权限**）。批C-2
 把它改成了真改硬件条目（§8.6），于是它有了 11 条串口读数，不再是「只有号表」的号。
 
-表格里其余 47 个号都有 `[linux]` / `[pipe]` / `[sig]` / `[dup]` / `[fork]` / `[rseq]` / `[sched]` 夹具的串口读数。
+表格里其余有夹具的号都有 `[linux]` / `[pipe]` / `[sig]` / `[dup]` / `[fork]` / `[rseq]` / `[sched]` 夹具的串口读数。
+
+### 1.2 `lseek` 的返回值与分派器哨兵段撞车（本轮真撞到）
+
+`lx_finish()` 用 `0x7FFFFFxx` 当内部哨兵（`LX_RET_PTR_DONE` /
+`LX_RET_EXEC_DONE` / `LX_RET_RETRY`）。32 位 `lseek` 的合法结果**能到
+`0x7FFFFFFF` 顶格**，正好落在哨兵里：第一次实现时 `lseek(fd, 0x7FFFFFFF,
+SEEK_SET)` 的返回值一个字都没写回用户态（`ret not written`，用例当场红）。
+现在 `lx_lseek` 在 `pos >= 0x7FFFFE00` 时自己 `lx_ret()` 写回并返回
+`LX_RET_PTR_DONE`，让分派器不要覆盖 —— 哨兵段是分派层的内部约定，不该
+由任何一个系统调用的取值范围去迁就它。
+
 
 调度策略那十二个号（118-127、274/275）读数在 `[sched]` 前缀下：它们是 §8.17 的翻译层证据，
 与内核 deadline 类的「选择次序/预算」证据（宿主 `test_deadline_class` 52 条）分工不同，不能互相替代。

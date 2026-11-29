@@ -104,6 +104,14 @@
 #define LX_SYS_CLONE                (220u)  /* U-19：只在 ARKRTOS_USE_LINUX_FORK */
 #define LX_SYS_WAIT4                (260u)  /* U-19：同上 */
 
+/* 2026-11-30 补的号面：都不需要重构既有的读写路径，各自只碰 fd 表的
+ * 游标或标志位。asm-generic 号表（RISC-V / LoongArch 共用）。 */
+#define LX_SYS_IOCTL                (29u)   /* 设备控制：只认 FIOCLEX/FIONBIO/
+                                             * TIOCGWINSZ/FIONREAD 四件事 */
+#define LX_SYS_LSEEK                (62u)   /* 32 位游标定位 */
+#define LX_SYS_MADVISE              (233u)  /* 内存 advice：本层全是空操作 */
+#define LX_SYS_GETRANDOM            (278u)  /* 伪随机填充（非 CSPRNG） */
+
 /* 信号相关的号：rt_sigaction / rt_sigprocmask / kill / tkill / tgkill /
  * rt_sigreturn。asm-generic 编号，LoongArch 与 RISC-V 共用。 */
 #define LX_SYS_KILL                 (129u)
@@ -163,6 +171,10 @@
 #define LX_SYS_MMAP2_PG             (4001u)  /* ARM 192：offset 以 4 KB 页为单位 */
 #define LX_SYS_ARM_SET_TLS          (4002u)  /* ARM 私有 0x0f0005 */
 #define LX_SYS_ARM_CACHEFLUSH       (4003u)  /* ARM 私有 0x0f0002 */
+#define LX_SYS_DUP2                 (4004u)  /* ARM 63：dup2（oldfd,newfd），
+                                             * 与 dup3 的参数格不同 */
+#define LX_SYS_LLSEEK               (4005u)  /* ARM 140：_llseek（fd,hi,lo,ures,
+                                             * whence），64 位出参走用户内存 */
 
 #if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
 /* ARM 私有号段：`__ARM_NR_*` 都在 0x0f0000 之上。 */
@@ -221,18 +233,24 @@ static const lx_arm_nr_t s_arm_nr[] =
     { 3u,   LX_SYS_READ },
     { 4u,   LX_SYS_WRITE },
     { 6u,   LX_SYS_CLOSE },
+    { 19u,  LX_SYS_LSEEK },         /* lseek：off_t 32 位有符号 */
     { 41u,  LX_SYS_DUP },
     { 45u,  LX_SYS_BRK },
+    { 54u,  LX_SYS_IOCTL },
     { 55u,  LX_SYS_FCNTL },
+    { 63u,  LX_SYS_DUP2 },          /* dup2(oldfd,newfd)：没有 flags 格 */
     { 91u,  LX_SYS_MUNMAP },
     { 125u, LX_SYS_MPROTECT },
+    { 140u, LX_SYS_LLSEEK },        /* _llseek(fd,hi,lo,ures,whence) */
     { 144u, LX_SYS_MSYNC },
     { 180u, LX_SYS_PREAD64 },
     { 192u, LX_SYS_MMAP2_PG },
+    { 220u, LX_SYS_MADVISE },
     { 221u, LX_SYS_FCNTL },         /* fcntl64：cmd 语义同 fcntl */
     { 322u, LX_SYS_OPENAT },
     { 358u, LX_SYS_DUP3 },
     { 359u, LX_SYS_PIPE2 },
+    { 384u, LX_SYS_GETRANDOM },
 
     /* 信号 */
     { 37u,  LX_SYS_KILL },
@@ -358,6 +376,10 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_ENOSYS                   (38)
 #define LX_ETIMEDOUT                (110)
 #define LX_EDEADLK                  (35)
+#define LX_ENOTTY                   (25)
+#define LX_ESPIPE                   (29)
+#define LX_ERANGE                   (34)
+#define LX_EOVERFLOW                (75)
 /* socket 族专有的几个 errno（asm-generic 编号）。 */
 #define LX_EMFILE                   (24)
 #define LX_ENOTSOCK                 (88)
@@ -2343,6 +2365,32 @@ static void lx_fd_set_fl(int32 idx, uint32 arg)
 #endif
 }
 
+/* FD_CLOEXEC 的落点。fcntl(F_SETFD) 与 ioctl(FIOCLEX/FIONCLEX) 表达的是
+ * 同一件事，落到同一格；socket 档还要同步 sflags 里那一份（socket 层读的
+ * 是它，exec 时还槽也靠它）。idx < 0 = 没有槽的标准流（控制台本体），
+ * 那里没有状态可记，exec 之后控制台照旧在。 */
+static void lx_fd_set_cloexec(int32 idx, uint32 on)
+{
+    if(idx < 0)
+    {
+        return;
+    }
+    s_fd[idx].cloexec = (on != 0u) ? 1u : 0u;
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    if(s_fd[idx].kind == LX_FD_SOCKET)
+    {
+        if(on != 0u)
+        {
+            s_fd[idx].sflags |= (uint8)LX_SOCKF_CLOEXEC;
+        }
+        else
+        {
+            s_fd[idx].sflags = (uint8)((uint32)s_fd[idx].sflags & ~(uint32)LX_SOCKF_CLOEXEC);
+        }
+    }
+#endif
+}
+
 /* ------------------------------------------------------------ 记录锁（fcntl 5/6/7）
  *
  * POSIX 记录锁：按「文件 + 字节区间」加锁，所有者是**进程**，不是 fd，
@@ -3121,23 +3169,7 @@ static int32 lx_fcntl(void *p_ctx)
     case LX_F_GETFD:
         return ((idx >= 0) && (s_fd[idx].cloexec != 0u)) ? (int32)LX_FD_CLOEXEC : 0;
     case LX_F_SETFD:
-        if(idx >= 0)
-        {
-            s_fd[idx].cloexec = ((arg & (unsigned long)LX_FD_CLOEXEC) != 0ul) ? 1u : 0u;
-#if (ARKRTOS_USE_LINUX_SOCKET == 1)
-            if(s_fd[idx].kind == LX_FD_SOCKET)
-            {
-                if(s_fd[idx].cloexec != 0u)
-                {
-                    s_fd[idx].sflags |= (uint8)LX_SOCKF_CLOEXEC;
-                }
-                else
-                {
-                    s_fd[idx].sflags = (uint8)((uint32)s_fd[idx].sflags & ~(uint32)LX_SOCKF_CLOEXEC);
-                }
-            }
-#endif
-        }
+        lx_fd_set_cloexec(idx, ((arg & (unsigned long)LX_FD_CLOEXEC) != 0ul) ? 1u : 0u);
         return 0;
     case LX_F_GETFL:
         if(idx < 0)
@@ -5524,6 +5556,431 @@ static int32 lx_close(void *p_ctx)
 
     (void)lx_fd_release(lx_proc_cur(), (uint32)idx);
     return 0;
+}
+
+/* ------------------------------------- lseek / dup2 / ioctl / 随机数 / advice
+ *
+ * 2026-11-30 补的号面。共同点是它们**不需要重构既有的读写路径**：
+ * 各自只碰 fd 表的游标、标志位或用户缓冲，不重复实现数据搬运。凡是需要
+ * 把 read/write 拆成 core + 包装的（readv/writev）不在这里，单独一批做。
+ */
+
+/* lseek(62) / _llseek(ARM 140) 的实体。fd 解析口径与 read/write 一致：
+ *   * 0..2 没有别名 = 控制台对象：不是可定位的流 -> -ESPIPE（Linux 对 tty
+ *     也是 ESPIPE，程序就是靠这个判断「能不能 seek」）；
+ *   * 管道 / socket / 控制台引用 -> -ESPIPE；
+ *   * 只有普通文件有游标。
+ * whence：0=SET 1=CUR 2=END，其余 -EINVAL（Linux 同样 EINVAL）。
+ *
+ * 位置范围有两条线，刻意分开：
+ *   * 游标本身是 uint32（本层卷最大 4 MiB），超过它 -> -EOVERFLOW；
+ *   * 32 位 lseek 的**返回值通道**只有一个寄存器，超过 0x7FFFFFFF 的位置
+ *     表示不出来，这一条在 lx_lseek 里单独判 —— _llseek 的 64 位出参走用户
+ *     内存，不受返回值通道限制，所以不能把两条判据合并到这里。
+ * 都不截断成「合法但不对」的位置：那种错只能靠数据比对才发现。 */
+static int32 lx_seek_core(int32 fd, long long off, uint32 whence,
+                          long long *p_out)
+{
+    int32     idx;
+    long long base;
+
+    if((fd >= 0) && (fd <= 2))
+    {
+        idx = lx_std_slot(fd);
+        if(idx < 0)
+        {
+            return -LX_ESPIPE;
+        }
+    }
+    else
+    {
+        idx = lx_fd_find(fd);
+        if(idx < 0)
+        {
+            return -LX_EBADF;
+        }
+    }
+    if(s_fd[idx].kind != LX_FD_FILE)
+    {
+        return -LX_ESPIPE;
+    }
+    switch(whence)
+    {
+    case LX_SEEK_SET:
+        base = 0;
+        break;
+    case LX_SEEK_CUR:
+        base = (long long)s_fd[idx].off;
+        break;
+    case LX_SEEK_END:
+        base = (long long)s_fd[idx].size;
+        break;
+    default:
+        return -LX_EINVAL;
+    }
+    base += off;
+    if(base < 0)
+    {
+        return -LX_EINVAL;
+    }
+    if(base > 0xFFFFFFFFLL)
+    {
+        return -LX_EOVERFLOW;
+    }
+    s_fd[idx].off = (uint32)base;
+    if(p_out != 0)
+    {
+        *p_out = base;
+    }
+    return 0;
+}
+
+/* lseek(62)：32 位 off_t。从 32 位**符号扩展**，不要把寄存器里的无符号值
+ * 直接当位置 —— 那样 lseek(-1, SEEK_CUR) 会变成往前跳 4G。 */
+static int32 lx_lseek(void *p_ctx)
+{
+    int32     fd     = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    long long off    = (long long)(int32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32    whence = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    long long pos    = 0;
+    int32     rc;
+
+    rc = lx_seek_core(fd, off, whence, &pos);
+    if(rc < 0)
+    {
+        return rc;
+    }
+    if(pos > 0x7FFFFFFFLL)
+    {
+        return -LX_EOVERFLOW;
+    }
+    if(pos >= 0x7FFFFE00LL)
+    {
+        /* 0x7FFFFE00..0x7FFFFFFF 是分派器的**哨兵段**（LX_RET_PTR_DONE /
+         * LX_RET_EXEC_DONE / LX_RET_RETRY）：直接把这一段当返回值交回去，
+         * lx_finish 会以为"处理函数已经自己写好了"，于是返回值根本到不了
+         * 用户态（实测：lseek 到 0x7FFFFFFF 时 a0 一个字都没被写）。
+         * 32 位 lseek 的合法结果能到 0x7FFFFFFF 顶格，所以这一段必须自己
+         * 写回、再回 LX_RET_PTR_DONE 让分发器不要覆盖。 */
+        lx_ret(p_ctx, (int32)pos);
+        return LX_RET_PTR_DONE;
+    }
+    return (int32)pos;
+}
+
+/* _llseek（ARM 140）：参数 (fd, hi, lo, uresult, whence)，结果按 64 位拆成
+ * 两个 u32 写到用户内存。Linux 内核把 hi/lo 当**无符号**拼成 loff_t
+ * (`((loff_t)hi << 32) | lo`)，所以负数位置在这里表示不出来 —— 与 Linux
+ * 一致，不自己发明符号规则。
+ * uresult 为空指针是 -EFAULT 且在**做任何事之前**就判：Linux 也是先
+ * copy 再动游标，否则失败之后游标已经被改掉了。 */
+static int32 lx_llseek(void *p_ctx)
+{
+    int32         fd     = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32        hi     = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32        lo     = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    unsigned long ures   = ARKRTOS_SVC_ARG(p_ctx, 3u);
+    uint32        whence = ARKRTOS_SVC_ARG(p_ctx, 4u);
+    long long     off;
+    long long     pos = 0;
+    uint32        out[2];
+    int32         rc;
+
+    if(ures == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    off = (long long)(((unsigned long long)hi << 32) | (unsigned long long)lo);
+    rc  = lx_seek_core(fd, off, whence, &pos);
+    if(rc < 0)
+    {
+        return rc;
+    }
+    out[0] = (uint32)((unsigned long long)pos & 0xFFFFFFFFull);
+    out[1] = (uint32)(((unsigned long long)pos >> 32) & 0xFFFFFFFFull);
+    if(arkrtos_copy_to_user((void *)(unsigned long)ures, out, 8u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    return 0;
+}
+
+/* dup2（ARM 63）：与 dup3 只差两处，都按 Linux 的定义写：
+ *   * oldfd == newfd 时**原样返回**（dup3 在这里回 -EINVAL）；
+ *   * 没有 flags 参数（不能带 O_CLOEXEC）。
+ * 其它语义（newfd < 0 -> -EBADF、表满 -> -ENFILE、newfd 是已用的 socket 槽
+ * -> -EINVAL）与 dup3 完全一致，所以直接落到同一个 lx_fd_dup_to。 */
+static int32 lx_dup2(void *p_ctx)
+{
+    int32 oldfd = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    int32 newfd = (int32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+
+    if(newfd < 0)
+    {
+        return -LX_EBADF;
+    }
+    if(oldfd == newfd)
+    {
+        uint8 ok = 0u;
+
+        if((oldfd >= 0) && (oldfd <= 2))
+        {
+            ok = 1u;        /* 0..2 总是存在（控制台本体或别名） */
+        }
+        else if(lx_fd_find(oldfd) >= 0)
+        {
+            ok = 1u;
+        }
+        return (ok != 0u) ? oldfd : -LX_EBADF;
+    }
+    return lx_fd_dup_to(oldfd, newfd);
+}
+
+/* ioctl(29)。只认四件「程序真的靠它活着」的事，其余一律 -ENOTTY：
+ *   FIOCLEX / FIONCLEX —— 与 fcntl(F_SETFD, FD_CLOEXEC) 是同一件事；
+ *   FIONBIO            —— 与 fcntl(F_SETFL, O_NONBLOCK) 是同一件事；
+ *   TIOCGWINSZ         —— 回固定的 24x80：本板没有真正的终端尺寸，给一个
+ *                         固定值比回 -ENOTTY 好，因为大量程序把
+ *                         TIOCGWINSZ 失败当作「输出不是终端」而去改行为；
+ *   FIONREAD           —— 管道读端回还剩多少字节，其余回 0。
+ * TCGETS / TCSETS 一族 **明确 -ENOTTY**：本层没有 termios 状态机。伪造一个
+ * 全 0 的 termios（或假装接受 cfmakeraw）会让程序以为自己改掉了回显与行
+ * 缓冲，实际什么都没发生 —— 「假装成功」是这一层最要避免的错。 */
+#define LX_FIOCLEX                  (0x5451u)
+#define LX_FIONCLEX                 (0x5450u)
+#define LX_FIONBIO                  (0x5421u)
+#define LX_FIONREAD                 (0x541Bu)
+#define LX_TIOCGWINSZ               (0x5413u)
+#define LX_WINSZ_ROWS               (24u)
+#define LX_WINSZ_COLS               (80u)
+
+static int32 lx_ioctl(void *p_ctx)
+{
+    int32         fd      = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32        cmd     = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    unsigned long arg     = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    int32         idx     = -1;
+    uint8         console = 0u;
+
+    if((fd >= 0) && (fd <= 2))
+    {
+        idx = lx_std_slot(fd);
+        if(idx < 0)
+        {
+            console = 1u;
+        }
+    }
+    else
+    {
+        idx = lx_fd_find(fd);
+        if(idx < 0)
+        {
+            return -LX_EBADF;
+        }
+        if(s_fd[idx].kind == LX_FD_CONSOLE)
+        {
+            console = 1u;
+        }
+    }
+
+    switch(cmd)
+    {
+    case LX_FIOCLEX:
+        lx_fd_set_cloexec(idx, 1u);
+        return 0;
+    case LX_FIONCLEX:
+        lx_fd_set_cloexec(idx, 0u);
+        return 0;
+    case LX_FIONBIO:
+        {
+            int32 nb = 0;
+
+            if(arg == 0ul)
+            {
+                return -LX_EFAULT;
+            }
+            if(arkrtos_copy_from_user(&nb, (const void *)arg, 4u) != 0)
+            {
+                return -LX_EFAULT;
+            }
+            if(console != 0u)
+            {
+                /* 控制台本来就不阻塞：要求置位是空操作，要求清位也没有东西
+                 * 可清。不在这里回 -EINVAL —— 程序只是想把 0/1/2 统一设成
+                 * 非阻塞，不该因为其中一个是控制台就整体失败。 */
+                return 0;
+            }
+            {
+                /* 只改 NONBLOCK 那一位，其余（O_APPEND / O_ASYNC / ACCMODE）
+                 * 原样保留：ioctl 不是 fcntl(F_SETFL)，它只表达阻塞性。 */
+                uint32 want = (uint32)s_fd[idx].fl;
+
+                if(nb != 0)
+                {
+                    want |= (uint32)LX_O_NONBLOCK;
+                }
+                else
+                {
+                    want = (uint32)(want & ~(uint32)LX_O_NONBLOCK);
+                }
+                lx_fd_set_fl(idx, want);
+            }
+            return 0;
+        }
+    case LX_TIOCGWINSZ:
+        {
+            uint16 ws[4];
+
+            if(arg == 0ul)
+            {
+                return -LX_EFAULT;
+            }
+            ws[0] = (uint16)LX_WINSZ_ROWS;      /* ws_row */
+            ws[1] = (uint16)LX_WINSZ_COLS;      /* ws_col */
+            ws[2] = 0u;                         /* ws_xpixel */
+            ws[3] = 0u;                         /* ws_ypixel */
+            if(arkrtos_copy_to_user((void *)arg, ws, 8u) != 0)
+            {
+                return -LX_EFAULT;
+            }
+            return 0;
+        }
+    case LX_FIONREAD:
+        {
+            int32 avail = 0;
+
+            if(arg == 0ul)
+            {
+                return -LX_EFAULT;
+            }
+            if((idx >= 0) && (s_fd[idx].kind == LX_FD_PIPE_R))
+            {
+                avail = (int32)s_pipe[s_fd[idx].pipe].count;
+            }
+            if(arkrtos_copy_to_user((void *)arg, &avail, 4u) != 0)
+            {
+                return -LX_EFAULT;
+            }
+            return 0;
+        }
+    default:
+        return -LX_ENOTTY;
+    }
+}
+
+/* getrandom(278)。**是伪随机，不是 CSPRNG**：本内核没有熵池、没有
+ * /dev/urandom，也没有接硬件随机数外设。这里用 xorshift64* 自推进，
+ * 抗预测性没有保证；用途定位是「哈希种子 / 临时名 / 哨兵值」这类不要求
+ * 密码学强度的地方。把这句话写进注释、而不是把接口包装成「安全的随机数」，
+ * 是因为那种包装在需要取证的系统里就是一条查不出来的隐患。
+ *
+ * flags：只接受 GRND_NONBLOCK(1) / GRND_RANDOM(2) / GRND_INSECURE(4) 三位
+ * （本实现一直「就绪」，NONBLOCK 无意义；也没有第二路熵源可供 RANDOM 选择），
+ * 其余位 -EINVAL —— 与 Linux 的 GRND_VALID_FLAGS 判据一致；判 flags 在
+ * 判长度之前，也是 Linux 的顺序。 */
+#define LX_GRND_VALID_MASK          (7u)
+#define LX_GETRANDOM_CHUNK          (256u)
+
+static unsigned long long s_rng_state;
+
+static unsigned long long lx_rng_next(void)
+{
+    unsigned long long x = s_rng_state;
+
+    if(x == 0ull)
+    {
+        /* 首次使用：毫秒计数与静态量地址混合。两者都可能为 0（极早期、地址
+         * 未定），所以兜一个非零常量 —— xorshift 的全零状态是不动点，会一直
+         * 吐 0。 */
+        x = ((unsigned long long)arkrtos_kernel_get_time() << 32) ^
+            (unsigned long long)(unsigned long)(&s_rng_state) ^
+            0x9E3779B97F4A7C15ull;
+        if(x == 0ull)
+        {
+            x = 0x2545F4914F6CDD1Dull;
+        }
+    }
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    s_rng_state = x;
+    return x * 2685821657736338717ull;
+}
+
+static int32 lx_getrandom(void *p_ctx)
+{
+    unsigned long ubuf  = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32        len   = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32        flags = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    uint8         buf[LX_GETRANDOM_CHUNK];
+    uint32        done  = 0u;
+
+    if((flags & ~(uint32)LX_GRND_VALID_MASK) != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    if(len == 0u)
+    {
+        return 0;
+    }
+    if(ubuf == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    while(done < len)
+    {
+        uint32 n = len - done;
+        uint32 i = 0u;
+
+        if(n > LX_GETRANDOM_CHUNK)
+        {
+            n = LX_GETRANDOM_CHUNK;
+        }
+        /* 一次取 8 字节摊到 8 个输出字节上：逐步调用发生器在这里白花乘法。 */
+        while(i < n)
+        {
+            unsigned long long r = lx_rng_next();
+            uint32 k;
+
+            for(k = 0u; (k < 8u) && (i < n); k++)
+            {
+                buf[i] = (uint8)(r & 0xFFull);
+                r >>= 8;
+                i++;
+            }
+        }
+        if(arkrtos_copy_to_user((void *)(unsigned long)(ubuf + done), buf, n) != 0)
+        {
+            /* 已经交付的字节数如实回报（Linux 的 getrandom 也是这么做的：
+             * 部分成功就回部分长度，不吞掉已写的那一段）。 */
+            return (done > 0u) ? (int32)done : -LX_EFAULT;
+        }
+        done += n;
+    }
+    return (int32)done;
+}
+
+/* madvise(233)。本层没有页缓存、没有预读、也没有换出策略，所以所有 advice
+ * 都是「知道了」级别的空操作。但**参数照 Linux 校验**：地址必须 4 KiB 对齐、
+ * advice 必须是认得的取值（0..15 与 18..21），否则 -EINVAL —— 静默接受写错
+ * 的参数会把调用方的 bug 变成内核的静默行为。
+ * len 不参与判定：没有按长度生效的动作，假装按长度做什么才是错的。 */
+static int32 lx_madvise(void *p_ctx)
+{
+    unsigned long addr   = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long len    = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32        advice = ARKRTOS_SVC_ARG(p_ctx, 2u);
+
+    (void)len;
+    if((addr & 0xFFFul) != 0ul)
+    {
+        return -LX_EINVAL;
+    }
+    if((advice <= 15u) || ((advice >= 18u) && (advice <= 21u)))
+    {
+        return 0;
+    }
+    return -LX_EINVAL;
 }
 
 static int32 lx_read(void *p_ctx)
@@ -9739,6 +10196,21 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
     case LX_SYS_PREAD64:
         rc = lx_pread64(p_svc_ctx);
         break;
+    case LX_SYS_LSEEK:
+        rc = lx_lseek(p_svc_ctx);
+        break;
+    case LX_SYS_DUP2:
+        rc = lx_dup2(p_svc_ctx);
+        break;
+    case LX_SYS_IOCTL:
+        rc = lx_ioctl(p_svc_ctx);
+        break;
+    case LX_SYS_GETRANDOM:
+        rc = lx_getrandom(p_svc_ctx);
+        break;
+    case LX_SYS_MADVISE:
+        rc = lx_madvise(p_svc_ctx);
+        break;
     case LX_SYS_PIPE2:
         rc = lx_pipe2(p_svc_ctx);
         break;
@@ -9777,6 +10249,14 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         break;
     case LX_SYS_MMAP:
         rc = lx_mmap(p_svc_ctx);
+        break;
+    case LX_SYS_LLSEEK:
+        /* ARM 140：参数格与 lseek 不同（hi/lo 分开、结果走用户内存），
+         * 所以是独立实现，只共用 lx_seek_core 这一份游标算术。
+         * 这一条**放在 ARM 档的 #if 之外**：不带 ARM 号表时没人会产生这个
+         * 伪号，但用例可以直接拿伪号进来验证实现，而且 lx_llseek 也因此不会
+         * 在非 ARM 档变成「定义了没人调」的函数。 */
+        rc = lx_llseek(p_svc_ctx);
         break;
 #if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
     case LX_SYS_MMAP2_PG:
