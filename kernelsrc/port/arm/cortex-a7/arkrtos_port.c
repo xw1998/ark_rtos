@@ -1,0 +1,1093 @@
+/**
+* @file arkrtos_port.c
+* @brief Ark RTOS Cortex-A7（ARMv7-A，A32 状态）移植层实现
+* @details 实现 arkrtos_hal.h 声明的全部硬件抽象接口。目标载体是 QEMU 的
+*          `mcimx6ul-evk`（i.MX6ULL）与真硅 i.MX6ULL，两者只有 GIC/UART/定时器
+*          的基址不同，这些常量全部来自板级配置头，本文件只出现架构约定。
+*
+*          ## 与 Cortex-M 移植的对应关系（内核侧零改动）
+*
+*          | Cortex-M              | 本移植（A-profile）                |
+*          |-----------------------|------------------------------------|
+*          | SVC 异常（8 位立即数）| SVC 异常（A32 立即数低 8 位同一口径）|
+*          | PendSV 切换           | **就地切换**（无 PendSV 可用）      |
+*          | SysTick 节拍          | ARMv7 通用定时器 CNTP（PPI 29/30）  |
+*          | 硬件自动压栈异常帧    | SRSDB + stmia 手写 64 字节帧        |
+*          | PRIMASK               | CPSR.I（cpsid i / cpsie i）         |
+*          | IPSR != 0 判在中断里  | 软件计数 s_in_trap                  |
+*
+*          ## 为什么没有「挂起切换」
+*
+*          ARMv7-A 没有 PendSV：异常向量是固定的 8 条，没有可编程优先级的
+*          软件异常（GIC 的 SGI 是核间/等级中断，拿它做单核切换会让「谁
+*          打断谁」不可判定）。于是与 LoongArch64 同一套拆分：任务上下文里
+*          就地构造帧并 rfeia；异常里只置 s_switch_pending，由 a7_trap_c()
+*          出口结算。两条路径共用同一种 64 字节帧。
+*
+*          ## GIC 只用 group0（实测结论，不是偏好）
+*
+*          QEMU 的 A7MPCore 模型 `GICD_TYPER.bit10 = 1`（有安全扩展），但
+*          **group1 中断不投递**：pending 位竖着、GICC_IAR/HPPIR 回 1022
+*          （GICv2 里 1022 = 该中断所属组在本接口上不投递）。同一根线改成
+*          group0 之后立刻正常（实测 IAR=0x1d、spurious=0）。真硅上 group0
+*          走 nFIQ，所以 `_fiq` 与 `_irq` 接的是同一段入口；两种载体对上层
+*          完全一致。这条实测记录同步写在
+*          docs/QEMU模拟器移植与验证.md §15.3。
+*
+*          ## 定时器用 CNTP（PPI 29/30）
+*
+*          ARMv7 的 CP15 `CNTP_*` 按 SCR.NS 分组：复位后 SCR.NS=0，CP15
+*          操作的是「安全态物理定时器」，中断号是 **PPI 29**；非安全态
+*          （Linux 在 NS 世界）看到的是 **PPI 30**。本 port 两条都使能、
+*          分发器两条都认，并在 irq_init 里打印实际投递号（可证伪）。
+*
+*          ## 已知识别不了的边界
+*
+*          1) **任务跑在 SVC 模式**（特权态）。User 模式需要「每任务 SVC 栈
+*             + 用户 sp 槽」，本 port 还没做 —— 所以板级把
+*             ARKRTOS_USE_PRIV 压成 0，隔离能力登记为欠账；
+*          2) 没有 VFP/NEON 现场保存（板级 ARKRTOS_USE_FPU=0）；
+*          3) MMU 只做恒等映射的准备工作，运行期不打开（SCTLR.M=0）：
+*             没有按任务隔离的页表之前打开它只会多一层出错面；
+*          4) 未定义/中止一律致命：打印现场后 wfi，不假装能恢复。
+*
+* @author xw
+*/
+
+#include "arkrtos_hal.h"
+#include "arkrtos_task.h"
+#include "arkrtos_config.h"
+
+#ifdef ARKRTOS_BOARD_CONFIG
+#include ARKRTOS_BOARD_CONFIG
+#endif
+
+#if (ARKRTOS_USE_RTSTAT == 1)
+#include "arkrtos_rt.h"
+#endif
+
+/* ============================================================
+ * 板级符号（弱引用）
+ * @details port 层不包含 board/<板>/arkrtos_board.h（换板时那个头会换）。
+ *          控制台与故障输出都是板级的事，这里弱引用；没有板上实现时
+ *          致命路径只 wfi，不假装打印过。
+* ============================================================ */
+extern void arkrtos_board_puts(const char *s) __attribute__((weak));
+extern void arkrtos_board_putu(uint32 value) __attribute__((weak));
+extern void arkrtos_board_puthex(uint32 value) __attribute__((weak));
+
+/* ============================================================
+ * CP15 / 协处理器访问
+ * ============================================================ */
+static inline uint32 a7_cpsr_read(void)
+{
+    uint32 v;
+
+    __asm__ volatile("mrs %0, cpsr" : "=r"(v) :: "memory");
+    return v;
+}
+
+static inline void a7_cpsid_i(void)
+{
+    __asm__ volatile("cpsid i" ::: "memory");
+}
+
+static inline void a7_cpsie_i(void)
+{
+    __asm__ volatile("cpsie i" ::: "memory");
+}
+
+static inline void a7_cpsid_if(void)
+{
+    __asm__ volatile("cpsid if" ::: "memory");
+}
+
+static inline void a7_cpsie_if(void)
+{
+    __asm__ volatile("cpsie if" ::: "memory");
+}
+
+/* CP15 c14：通用定时器（ARMv7 架构定时器）。
+ * CNTFRQ / CNTPCT / CNTP_TVAL / CNTP_CTL 的编码是架构固定的。 */
+static inline uint32 a7_cntfrq_read(void)
+{
+    uint32 v;
+
+    __asm__ volatile("mrc p15, 0, %0, c14, c0, 0" : "=r"(v) :: "memory");
+    return v;
+}
+
+static inline void a7_cntpct_read(uint32 *p_lo, uint32 *p_hi)
+{
+    uint32 lo;
+    uint32 hi;
+
+    __asm__ volatile("mrrc p15, 0, %0, %1, c14" : "=r"(lo), "=r"(hi) :: "memory");
+    *p_lo = lo;
+    *p_hi = hi;
+}
+
+static inline void a7_cntp_tval_write(uint32 v)
+{
+    __asm__ volatile("mcr p15, 0, %0, c14, c2, 0" :: "r"(v) : "memory");
+}
+
+static inline uint32 a7_cntp_ctl_read(void)
+{
+    uint32 v;
+
+    __asm__ volatile("mrc p15, 0, %0, c14, c2, 1" : "=r"(v) :: "memory");
+    return v;
+}
+
+static inline void a7_cntp_ctl_write(uint32 v)
+{
+    __asm__ volatile("mcr p15, 0, %0, c14, c2, 1" :: "r"(v) : "memory");
+}
+
+/* VBAR：VBAR 的低 5 位是保留位，写入前必须清零。 */
+static inline void a7_vbar_write(uint32 v)
+{
+    __asm__ volatile("mcr p15, 0, %0, c12, c0, 0" :: "r"(v & ~0x1Fu) : "memory");
+}
+
+/* MPIDR：多核身份；单核上恒为 0，但仍然如实读，不写死。 */
+static inline uint32 a7_mpidr_read(void)
+{
+    uint32 v;
+
+    __asm__ volatile("mrc p15, 0, %0, c0, c0, 5" : "=r"(v) :: "memory");
+    return v;
+}
+
+/* ============================================================
+ * GIC（GICv2：Distributor + CPU Interface）
+ * @details 基址来自板级配置；偏移量是 GICv2 架构固定值。
+ * ============================================================ */
+#ifndef A7_GIC_DIST_BASE
+#define A7_GIC_DIST_BASE    0x00A01000u
+#endif
+#ifndef A7_GIC_CPU_BASE
+#define A7_GIC_CPU_BASE     0x00A02000u
+#endif
+
+#define A7_GICD_CTLR        (*(volatile uint32 *)(A7_GIC_DIST_BASE + 0x000u))
+#define A7_GICD_TYPER       (*(volatile uint32 *)(A7_GIC_DIST_BASE + 0x004u))
+#define A7_GICD_IGROUPR     (*(volatile uint32 *)(A7_GIC_DIST_BASE + 0x080u))
+#define A7_GICD_ISENABLER   (*(volatile uint32 *)(A7_GIC_DIST_BASE + 0x100u))
+#define A7_GICD_ICFGR       (*(volatile uint32 *)(A7_GIC_DIST_BASE + 0xC00u))
+#define A7_GICD_IPRIORITYR  (*(volatile uint32 *)(A7_GIC_DIST_BASE + 0x400u))
+#define A7_GICD_ITARGETSR   (*(volatile uint32 *)(A7_GIC_DIST_BASE + 0x800u))
+
+#define A7_GICC_CTLR        (*(volatile uint32 *)(A7_GIC_CPU_BASE + 0x000u))
+#define A7_GICC_PMR         (*(volatile uint32 *)(A7_GIC_CPU_BASE + 0x004u))
+#define A7_GICC_IAR         (*(volatile uint32 *)(A7_GIC_CPU_BASE + 0x00Cu))
+#define A7_GICC_EOIR        (*(volatile uint32 *)(A7_GIC_CPU_BASE + 0x010u))
+
+#define A7_GIC_INT_SPURIOUS 1023u
+#define A7_GIC_INT_GROUP1   1022u   /* 组1不吃：QEMU 模型上实测的返回值 */
+
+/* 通用定时器的两条 PPI（见文件头「定时器用 CNTP」）。 */
+#ifndef A7_TIMER_PPI
+#define A7_TIMER_PPI        29u
+#endif
+#ifndef A7_TIMER_PPI_NS
+#define A7_TIMER_PPI_NS     30u
+#endif
+
+/* 可观测读数：门禁与故障转储都读这几个，不许只靠串口文字。 */
+volatile uint32 a7_port_irq_count = 0u;
+volatile uint32 a7_port_last_iar = 0u;
+volatile uint32 a7_port_spurious = 0u;
+volatile uint32 a7_port_tick_reload = 0u;
+volatile uint32 a7_port_tick_irqn = 0u;
+volatile uint32 a7_port_trap_depth = 0u;
+
+static volatile uint32 s_in_trap = 0u;
+static volatile uint32 s_switch_ready = 0u;
+static volatile uint32 s_switch_pending = 0u;
+/* 就地切换前的原 CPSR 快照（arkrtos_context.S 在关中断后读它）。
+ * 为什么不在汇编里现取：`mrs rX, cpsr` 会毁掉一个尚未入帧的活动寄存器，
+ * 而 CPSID 之后读到的 I/F 已经不是原来那一份。C 侧在调用前读一次代价为零。 */
+volatile uint32 arkrtos_a7_switch_cpsr = 0x13u;
+static uint32 s_tick_reload = 0u;
+#if (ARKRTOS_USE_TICKLESS == 1)
+static uint32 s_sleep_time = 0u;
+#endif
+#if (ARKRTOS_USE_TASK_SWAP == 1)
+static volatile uint32 *s_swap_frame = 0;
+#endif
+
+/* 板级控制台的三层包装（弱引用，未实现时静默）。前向声明放在这里，
+ * 因为切换路径与 trap 入口都要打印调试/致命输出。 */
+static void a7_puts(const char *s);
+static void a7_putu(uint32 v);
+static void a7_puthex(uint32 v);
+
+/* 异常种类：与 arkrtos_context.S 的 A7_TRAP_* 一字不差。 */
+#define A7_TRAP_UNDEF       1u
+#define A7_TRAP_SVC         2u
+#define A7_TRAP_PABT        3u
+#define A7_TRAP_DABT        4u
+#define A7_TRAP_IRQ         5u
+#define A7_TRAP_FIQ         6u
+#define A7_TRAP_RESERVED    7u
+#define A7_TRAP_RESET       8u
+
+/* ============================================================
+ * CPU 控制
+ * ============================================================ */
+void arkrtos_port_wfi(void)
+{
+    __asm__ volatile("wfi" ::: "memory");
+}
+
+void arkrtos_port_wfe(void)
+{
+    __asm__ volatile("wfe" ::: "memory");
+}
+
+void arkrtos_port_nop(void)
+{
+    __asm__ volatile("nop" ::: "memory");
+}
+
+void arkrtos_port_isb(void)
+{
+    __asm__ volatile("isb" ::: "memory");
+}
+
+void arkrtos_port_dsb(void)
+{
+    __asm__ volatile("dsb" ::: "memory");
+}
+
+void arkrtos_port_dmb(void)
+{
+    __asm__ volatile("dmb" ::: "memory");
+}
+
+/* ============================================================
+ * 原子操作与多核
+ * @details LDREX/STREX 是 ARMv7 的独占访问原语，语义与 ARMv6K 之后的
+ *          所有 A/R profile 一致。单核上 CPU ID 取 MPIDR[7:0]（真硅上
+ *          恒 0），多核时如实返回硬件号。
+ * ============================================================ */
+uint32 arkrtos_port_atomic_cas(volatile uint32 *p_addr, uint32 expect, uint32 new_value)
+{
+    uint32 old;
+    uint32 status;
+
+    do
+    {
+        __asm__ volatile("ldrex %0, [%1]" : "=r"(old) : "r"(p_addr) : "memory");
+        if(old != expect)
+        {
+            __asm__ volatile("clrex" ::: "memory");
+            return 0u;
+        }
+        __asm__ volatile("strex %0, %2, [%1]"
+                         : "=&r"(status) : "r"(p_addr), "r"(new_value) : "memory");
+    } while(status != 0u);
+
+    return 1u;
+}
+
+uint32 arkrtos_port_cpu_id(void)
+{
+    return a7_mpidr_read() & 0xFFu;
+}
+
+void arkrtos_port_spin_hint(void)
+{
+    /* ARMv7 有 YIELD 提示；单核上退化为一条提示指令，无副作用。 */
+    __asm__ volatile("yield" ::: "memory");
+}
+
+/* ============================================================
+ * 中断开关与临界区
+ * @details 返回值是**整份 CPSR**（与 Cortex-M 返回 PRIMASK 不同），
+ *          exit_critical 只看 I 位：A-profile 的 I 位是 bit7。
+ *          返回整份 CPSR 而不是一个布尔值，是为了让「进临界区之前
+ *          已经关中断」这种嵌套情形不被重新打开。
+ * ============================================================ */
+#define A7_CPSR_I_BIT   0x00000080u
+
+void arkrtos_port_disable_irq(void)
+{
+    a7_cpsid_i();
+}
+
+void arkrtos_port_enable_irq(void)
+{
+    /* **异常内部不允许开中断。** A-profile 的 CPSR 是每模式一份的 bank，异常
+     * 入口已经把它置成 I=1；在异常处理程序里再 `cpsie i` 打开，节拍连接进来
+     * 就成了嵌套异常 —— 而嵌套异常的出口一旦发生任务切换，外层处理程序的 C
+     * 栈帧就再也回不去了（它那句 `s_in_trap--` 永远执行不到）。更糟的是
+     * 嵌套帧压在**同一块栈**上，与外层 a7_trap_c 的 push 块重叠：外层的
+     * `pop {...pc}` 会拿到被覆盖的垃圾，实测跳到 setUp 图案 0xcdcdcdd0 上
+     * 取指、随后按中止停机。
+     *
+     * 异常返回时 rfeia 会按被打断时的 CPSR 恢复 I/F，所以这里不做事才是对的：
+     * 该开的中断由 rfeia 负责开。这一条与 LoongArch64 port 的
+     * arkrtos_port_enable_irq() 完全同构（同一类坑，同一个判据）。 */
+    if(s_in_trap != 0u)
+    {
+        return;
+    }
+
+    a7_cpsie_i();
+}
+
+uint32 arkrtos_port_enter_critical(void)
+{
+    uint32 old = a7_cpsr_read();
+
+    a7_cpsid_i();
+    /* 关中断之后再插一道 DSB：保证之前发出的内存访问在任何后续
+     * 中断/异常看到新状态之前完成（与其它 port 的 enter_critical 同序）。 */
+    __asm__ volatile("dsb" ::: "memory");
+
+#if (ARKRTOS_USE_RTSTAT == 1)
+    arkrtos_rt_crit_enter();
+#endif
+
+    return old;
+}
+
+void arkrtos_port_exit_critical(uint32 state)
+{
+#if (ARKRTOS_USE_RTSTAT == 1)
+    arkrtos_rt_crit_exit();
+#endif
+
+    if((state & A7_CPSR_I_BIT) != 0u)
+    {
+        /* 走统一入口：异常内部由它压住不开（原因见 arkrtos_port_enable_irq） */
+        arkrtos_port_enable_irq();
+    }
+}
+
+uint8 arkrtos_port_in_isr(void)
+{
+    /* 任务也跑在 SVC 模式，所以「模式位」分不出中断里与任务里 ——
+     * 用 trap 深度计数（与 LoongArch64 的 s_in_trap 同一手法）。 */
+    return (s_in_trap != 0u) ? 1u : 0u;
+}
+
+/* ============================================================
+ * 系统调用上下文
+ * @details 帧布局见 arkrtos_context.S 文件头：r0-r12 在 [0..12]，
+ *          lr 在 [13]，PC 在 [14]，CPSR 在 [15]。
+ * ============================================================ */
+#define A7_FR_R0        0u
+#define A7_FR_LR        13u
+#define A7_FR_PC        14u
+#define A7_FR_CPSR      15u
+#define A7_FRAME_WORDS  16u
+#define A7_FRAME_BYTES  (A7_FRAME_WORDS * 4u)
+
+uint32 arkrtos_port_syscall_num(void *p_exc_ctx)
+{
+    uint32 *p_frame = (uint32 *)p_exc_ctx;
+    uint32 pc;
+    uint32 insn;
+
+    if(p_frame == 0)
+    {
+        return 0u;
+    }
+
+    /* PC 已经指向「SVC 的下一条指令」，所以 SVC 在 PC-4。
+     * A32 的 SVC 编码是 0xEF000000 | imm24；内核现行两级分发只用低 8 位
+     * （与 ARM Cortex-M 家族同一口径），高 16 位保留给将来扩号段。 */
+    pc = p_frame[A7_FR_PC];
+    if((pc < 4u) || ((pc & 3u) != 0u))
+    {
+        return 0u;
+    }
+    insn = *(volatile uint32 *)(pc - 4u);
+    if((insn & 0xFF000000u) != 0xEF000000u)
+    {
+        /* 不是 SVC 指令：返回一个不可能被分发的号，让 SVC_Server 报错，
+         * 而不是把任意数据当系统调用号执行。 */
+        return 0xFFFFFFFFu;
+    }
+
+    return insn & 0xFFu;
+}
+
+unsigned long arkrtos_port_svc_get_arg(void *p_exc_ctx, uint32 idx)
+{
+    uint32 *p_frame = (uint32 *)p_exc_ctx;
+
+    if((p_frame == 0) || (idx >= ARKRTOS_ARCH_SVC_ARG_MAX))
+    {
+        return 0ul;
+    }
+
+    return (unsigned long)p_frame[A7_FR_R0 + idx];
+}
+
+void arkrtos_port_svc_set_ret(void *p_exc_ctx, unsigned long value)
+{
+    uint32 *p_frame = (uint32 *)p_exc_ctx;
+
+    if(p_frame != 0)
+    {
+        p_frame[A7_FR_R0] = (uint32)value;
+    }
+}
+
+/* ============================================================
+ * 任务切换
+ * ============================================================ */
+uint32 *a7_switch_inline(uint32 *frame);
+
+/**
+* @brief 就地切换的 C 半段（由 arkrtos_context.S 调用）
+* @param frame 刚构造好的当前帧
+* @return 要恢复的帧；不需要切换时原样返回
+* @details 与 LoongArch64 的 la_switch_inline 同一职责：问调度器「下一个
+*          是谁」，拿到目标帧。0 = 切到 idle（内核用 0 表示空闲上下文），
+*          这时返回原帧（idle 上下文由 enter_idle 那套栈，不在这里换）。
+*/
+uint32 *a7_switch_inline(uint32 *frame)
+{
+    int32 next;
+    unsigned long next_sp;
+
+    next = arkrtos_sched_is_switching();
+    if(next < 0)
+    {
+        return frame;
+    }
+
+    next_sp = arkrtos_sched_activate(next, (unsigned long)frame);
+    if(next_sp == 0ul)
+    {
+        return frame;
+    }
+
+    return (uint32 *)next_sp;
+}
+
+/**
+* @brief 请求一次任务切换
+* @details 两种落点与 LoongArch64 相同：异常里只置挂起，由 a7_trap_c()
+*          出口结算；任务上下文里直接走汇编的就地切换路径。
+*/
+void arkrtos_port_switch_task(void)
+{
+    if(s_switch_ready == 0u)
+    {
+        return;
+    }
+
+    if(s_in_trap != 0u)
+    {
+        s_switch_pending = 1u;
+        return;
+    }
+
+    {
+        extern void arkrtos_port_switch_task_inline(void);
+
+        /* 先抓原 CPSR 再进汇编：汇编第一条就是 cpsid，之后读到的 I/F 已变。 */
+        arkrtos_a7_switch_cpsr = a7_cpsr_read();
+        arkrtos_port_switch_task_inline();
+    }
+}
+
+void arkrtos_port_switch_enable(void)
+{
+    s_switch_ready = 1u;
+
+    /* 立刻请求一次切换：第一个任务在这一步之后才开始运行。
+     * 此刻仍在任务上下文（idle 栈上），走就地切换路径。 */
+    arkrtos_port_switch_task();
+}
+
+/* ============================================================
+ * A-profile 上没有 PSP / CONTROL 这组寄存器
+ * @details 三个接口保留是为了满足 HAL 的完整声明。线程级特权在 A-profile
+ *          上是 CPSR 的模式位（User vs SVC/FIQ/...），需要「每任务 SVC 栈」
+ *          才能安全落地 —— 那是打开 ARKRTOS_USE_PRIV 的前置条件，本 port
+ *          还没做，所以 set_thread_priv 只记账、不改模式（任务恒在 SVC）。
+ * ============================================================ */
+void arkrtos_port_set_psp(uint32 val)
+{
+    (void)val;
+}
+
+uint32 arkrtos_port_get_control(void)
+{
+    return 0u;
+}
+
+void arkrtos_port_set_control(uint32 val)
+{
+    (void)val;
+}
+
+void arkrtos_port_set_thread_priv(uint32 is_priv)
+{
+    (void)is_priv;
+}
+
+/* ============================================================
+ * 任务热切换（A/B 双缓冲），只在 ARKRTOS_USE_TASK_SWAP == 1 时存在
+ * ============================================================ */
+#if (ARKRTOS_USE_TASK_SWAP == 1)
+
+uint32 arkrtos_port_swap_frame_bytes(const void *p_exc_ctx, uint32 avail)
+{
+    const uint32 *p_words = (const uint32 *)p_exc_ctx;
+    uint32 psr;
+
+    if((p_words == 0) || (avail < A7_FRAME_BYTES))
+    {
+        return 0u;
+    }
+
+    /* 形状复核：CPSR 的模式位必须是合法模式、且不是 User（本 port 的任务
+     * 跑在 SVC）。内容只用来复核，绝不据此猜形状。 */
+    psr = p_words[A7_FR_CPSR];
+    if((psr & 0x1Fu) != 0x13u)
+    {
+        return 0u;
+    }
+
+    return A7_FRAME_BYTES;
+}
+
+void arkrtos_port_swap_rewrite(void *p_exc_ctx, uint32 entry)
+{
+    uint32 *p_frame = (uint32 *)p_exc_ctx;
+    uint32 i;
+
+    if(p_frame == 0)
+    {
+        return;
+    }
+
+    for(i = 0u; i < 13u; i++)
+    {
+        p_frame[i] = 0u;
+    }
+    p_frame[A7_FR_LR] = 0u;
+    p_frame[A7_FR_PC] = entry & ~1u;
+    p_frame[A7_FR_CPSR] = 0x13u;
+}
+
+void arkrtos_port_swap_activate(void *p_old_ctx, void *p_new_ctx)
+{
+    (void)p_old_ctx;
+
+    s_swap_frame = (volatile uint32 *)p_new_ctx;
+}
+
+#endif /* ARKRTOS_USE_TASK_SWAP == 1 */
+
+/* ============================================================
+ * 上下文层
+ * ============================================================ */
+extern void arkrtos_task_entry_return(void);
+
+/**
+* @brief 构造初始栈帧（与异常入口同格式的 64 字节帧）
+* @details 第一个任务从这里开始：rfeia 把 PC 装成 entry、CPSR 装成 0x13
+*          （SVC 模式、ARM 态、IRQ/FIQ 开）。lr 装成
+*          arkrtos_task_entry_return，任务函数真的返回时按自我结束收尸，
+*          而不是跳到地址 0 报一条和野指针同形的取指中止。
+*/
+unsigned long arkrtos_port_stack_init(unsigned long stack_top, void (*entry)(void))
+{
+    uint32 *p_frame;
+    uint32 i;
+
+    p_frame = (uint32 *)(stack_top & ~7ul) - A7_FRAME_WORDS;
+
+    for(i = 0u; i < 13u; i++)
+    {
+        p_frame[i] = 0u;                        /* r0-r12 */
+    }
+    p_frame[A7_FR_LR] = (uint32)(unsigned long)arkrtos_task_entry_return;
+    p_frame[A7_FR_PC] = (uint32)(unsigned long)entry & ~1u;
+    p_frame[A7_FR_CPSR] = 0x00000013u;          /* SVC、ARM、IRQ/FIQ 开 */
+
+    return (unsigned long)p_frame;
+}
+
+/**
+* @brief 把 CPU 切到空闲上下文（栈换成 idle 栈、开中断）
+* @details A-profile 上就是「改 sp + 开中断」：之后 switch_enable() 会在
+*          这块栈上构造第一份帧并就地切换。use_priv 参数在 A-profile 上
+*          没有对应动作（任务恒在 SVC 模式，见文件头边界 1）。
+*/
+__attribute__((naked)) void arkrtos_port_enter_idle(unsigned long stack_ptr, uint32 use_priv)
+{
+    (void)use_priv;
+
+    __asm__ volatile("mov sp, r0\n"
+                     "cpsie if\n"
+                     "bx  lr\n");
+}
+
+/* ============================================================
+ * 定时器层（ARMv7 通用定时器 CNTP）
+ * ============================================================ */
+uint32 arkrtos_port_get_system_clock(void)
+{
+    uint32 frq = a7_cntfrq_read();
+
+    /* CNTFRQ 由固件写；QEMU mcimx6ul-evk 上是 62.5 MHz。读回 0 说明固件没
+     * 写（真硅上会有），此时退回板级常量，而不是让所有换算除零。 */
+    if(frq == 0u)
+    {
+        frq = ARKRTOS_MACHINE_TIMER_HZ;
+    }
+
+    return frq;
+}
+
+uint32 arkrtos_port_get_timer_counter(void)
+{
+    uint32 lo;
+    uint32 hi;
+
+    a7_cntpct_read(&lo, &hi);
+    return lo;
+}
+
+uint32 arkrtos_port_get_timer_reload(void)
+{
+    return s_tick_reload;
+}
+
+#if (ARKRTOS_USE_RTSTAT == 1)
+/* 周期计数器：CNTPCT（与节拍同源，频率 = CNTFRQ）。同源就没有「两条不同
+ * 频率的计数」可校准，所以 cycle_clock_measured() 报 0（板级常量口径）。 */
+static uint32 s_cycle_hz = 0u;
+
+int32 arkrtos_port_cyccnt_init(void)
+{
+    s_cycle_hz = arkrtos_port_get_system_clock();
+    return (s_cycle_hz == 0u) ? -1 : 0;
+}
+
+uint32 arkrtos_port_get_cyccnt(void)
+{
+    return arkrtos_port_get_timer_counter();
+}
+
+uint32 arkrtos_port_get_cycle_clock(void)
+{
+    return s_cycle_hz;
+}
+
+int32 arkrtos_port_cycle_clock_measured(void)
+{
+    return 0;
+}
+#else
+int32 arkrtos_port_cyccnt_init(void)
+{
+    return -1;
+}
+
+uint32 arkrtos_port_get_cyccnt(void)
+{
+    return 0u;
+}
+#endif
+
+#if (ARKRTOS_USE_TICKLESS == 1)
+uint32 arkrtos_port_timer_sleep_max(void)
+{
+    /* CNTP_TVAL 是 32 位有符号倒数计数器，留一半余量：
+     * 62.5 MHz 下 0x7FFFFFFF 约 34 秒，足够覆盖一次最长睡眠。 */
+    return 0x7FFFFFFFu;
+}
+
+uint32 arkrtos_port_timer_elapsed_counts(uint32 programmed)
+{
+    uint32 lo;
+    uint32 hi;
+    uint32 now;
+
+    a7_cntpct_read(&lo, &hi);
+    now = lo;
+
+    (void)programmed;
+
+    {
+        uint32 d = now - s_sleep_time;
+
+        return (d == 0u) ? 1u : d;
+    }
+}
+#endif /* ARKRTOS_USE_TICKLESS */
+
+/**
+* @brief 启动节拍定时器
+* @param tick_period_us 节拍周期（微秒）
+* @details CNTP 是「写 TVAL 就倒数、到 0 触发中断」的定时器（不是自动重装），
+*          所以重装在中断里做（a7_trap_c 里先写 TVAL 再进节拍体）。
+*          64 位乘除法在这里是必需的：62.5 MHz * 1000 us = 6.25e10 超过 32 位。
+*/
+void arkrtos_port_start_timer(uint32 tick_period_us)
+{
+    unsigned long long counts;
+
+    if(tick_period_us == 0u)
+    {
+        tick_period_us = 1u;
+    }
+
+    counts = ((unsigned long long)arkrtos_port_get_system_clock() * (unsigned long long)tick_period_us) / 1000000ull;
+    if(counts == 0ull)
+    {
+        counts = 1ull;
+    }
+    if(counts > 0x7FFFFFFFull)
+    {
+        counts = 0x7FFFFFFFull;
+    }
+
+    s_tick_reload = (uint32)counts;
+    a7_port_tick_reload = s_tick_reload;
+
+    a7_cntp_tval_write((uint32)counts);
+    a7_cntp_ctl_write(0x1u);        /* ENABLE=1, IMASK=0 */
+    __asm__ volatile("isb" ::: "memory");
+}
+
+void arkrtos_port_start_timer_counts(uint32 counts)
+{
+    if(counts == 0u)
+    {
+        counts = 1u;
+    }
+
+#if (ARKRTOS_USE_TICKLESS == 1)
+    {
+        uint32 lo;
+        uint32 hi;
+
+        a7_cntpct_read(&lo, &hi);
+        s_sleep_time = lo;
+    }
+#endif
+
+    s_tick_reload = counts;
+    a7_port_tick_reload = counts;
+    a7_cntp_tval_write(counts);
+    a7_cntp_ctl_write(0x1u);
+    __asm__ volatile("isb" ::: "memory");
+}
+
+uint32 arkrtos_port_timer_countflag_take(void)
+{
+    /* CNTP 没有「计到过 0」的粘滞标志（CTL.ISTATUS 只看当前是否到点，
+     * 重装即清）。返回 0 让上层按「提前唤醒」处理：结果仍正确，只是少省
+     * 一次睡。 */
+    return 0u;
+}
+
+void arkrtos_port_delay_us(uint32 us)
+{
+    uint32 lo;
+    uint32 hi;
+    uint32 start;
+    unsigned long long wait;
+
+    a7_cntpct_read(&lo, &hi);
+    start = lo;
+
+    wait = ((unsigned long long)arkrtos_port_get_system_clock() * (unsigned long long)us) / 1000000ull;
+    if(wait == 0ull)
+    {
+        wait = 1ull;
+    }
+
+    for(;;)
+    {
+        uint32 now_lo;
+        uint32 now_hi;
+
+        a7_cntpct_read(&now_lo, &now_hi);
+        /* 32 位截断后再比较，与 get_timer_counter 同一口径；最长一次
+         * 延时被上游按 tick 长度夹住，不会超过回绕周期（68 秒 @62.5 MHz）。 */
+        if((uint32)(now_lo - start) >= (uint32)wait)
+        {
+            break;
+        }
+    }
+}
+
+/* ============================================================
+ * 异常分发
+ * ============================================================ */
+
+static void a7_puts(const char *s)
+{
+    if(arkrtos_board_puts != 0)
+    {
+        arkrtos_board_puts(s);
+    }
+}
+
+static void a7_putu(uint32 v)
+{
+    if(arkrtos_board_putu != 0)
+    {
+        arkrtos_board_putu(v);
+    }
+}
+
+static void a7_puthex(uint32 v)
+{
+    if(arkrtos_board_puthex != 0)
+    {
+        arkrtos_board_puthex(v);
+    }
+}
+
+
+/**
+* @brief 致命异常：打印现场后停机（不做假恢复）
+* @param kind   异常种类
+* @param frame  帧指针
+*/
+static void a7_fatal(uint32 kind, uint32 *frame)
+{
+    static const char *const k_name[] = {
+        "?", "undef", "svc", "pabt", "dabt", "irq", "fiq", "reserved", "reset"
+    };
+    const char *name = (kind <= 8u) ? k_name[kind] : "?";
+
+    a7_puts("\n[A7 FATAL] ");
+    a7_puts(name);
+    if(frame != 0)
+    {
+        a7_puts(" pc=");
+        a7_puthex(frame[A7_FR_PC]);
+        a7_puts(" psr=");
+        a7_puthex(frame[A7_FR_CPSR]);
+        a7_puts(" lr=");
+        a7_puthex(frame[A7_FR_LR]);
+        a7_puts(" r0=");
+        a7_puthex(frame[A7_FR_R0]);
+    }
+    a7_puts(" depth=");
+    a7_putu(s_in_trap);
+    a7_puts("\n");
+
+    for(;;)
+    {
+        __asm__ volatile("wfi" ::: "memory");
+    }
+}
+
+/**
+* @brief 中断分发（IRQ 与 FIQ 共用）
+* @details 顺序是硬的：**先重装 TVAL 再进节拍体**。定时器是电平型中断
+*          （ICFGR 两位清 0），不重装的话 EOI 之后立刻重新挂起，形成
+*          「进了中断出不去」的活锁。
+*/
+static void a7_irq_dispatch(void)
+{
+    uint32 iar;
+
+    iar = A7_GICC_IAR;
+    a7_port_last_iar = iar;
+
+    if(iar == A7_GIC_INT_SPURIOUS)
+    {
+        a7_port_spurious++;
+    }
+    else if(iar == A7_GIC_INT_GROUP1)
+    {
+        /* 组1不吃：QEMU 模型上 group1 不投递，走到这里说明配置错了。
+         * 计数报警，不 EOI（1022 不是有效中断号）。 */
+        a7_port_spurious++;
+        return;
+    }
+    else
+    {
+        if((iar == A7_TIMER_PPI) || (iar == A7_TIMER_PPI_NS))
+        {
+            a7_port_tick_irqn = iar;
+            a7_cntp_tval_write(s_tick_reload);   /* 重装（清 ISTATUS） */
+            arkrtos_kernel_tick_handler();
+        }
+        else
+        {
+            /* 本 port 还没有别的中断源。来了就是配置错误：计数，不吞。 */
+            a7_port_spurious++;
+        }
+
+        A7_GICC_EOIR = iar;
+        a7_port_irq_count++;
+    }
+}
+
+/**
+* @brief 统一的异常 C 入口（由 arkrtos_context.S 调用）
+* @param frame 帧指针（可能被换成另一个任务的帧）
+* @param kind  异常种类（A7_TRAP_*）
+* @return 要 rfeia 恢复的帧
+ */
+uint32 *a7_trap_c(uint32 *frame, uint32 kind)
+{
+    s_in_trap++;
+    a7_port_trap_depth = s_in_trap;
+
+    if(kind == A7_TRAP_SVC)
+    {
+        SVC_Server((void *)frame);
+
+#if (ARKRTOS_USE_TASK_SWAP == 1)
+        if(s_swap_frame != 0)
+        {
+            frame = (uint32 *)s_swap_frame;
+            s_swap_frame = 0;
+        }
+#endif
+    }
+    else if((kind == A7_TRAP_IRQ) || (kind == A7_TRAP_FIQ))
+    {
+        a7_irq_dispatch();
+    }
+    else
+    {
+        a7_fatal(kind, frame);
+    }
+
+    /* 出口结算：异常内部请求的切换在这里落地（与 LoongArch64 同一判定：
+     * arkrtos_sched_is_switching() >= 0 才切，0 = 切到 idle）。 */
+    if((s_switch_ready != 0u) && (s_switch_pending != 0u))
+    {
+        int32 next;
+
+        s_switch_pending = 0u;
+        next = arkrtos_sched_is_switching();
+        if(next >= 0)
+        {
+            unsigned long next_sp = arkrtos_sched_activate(next, (unsigned long)frame);
+
+            if(next_sp != 0ul)
+            {
+                frame = (uint32 *)next_sp;
+            }
+        }
+    }
+
+    s_in_trap--;
+    a7_port_trap_depth = s_in_trap;
+
+    return frame;
+}
+
+/* ============================================================
+ * GIC 初始化与板级默认实现
+ * ============================================================ */
+static void a7_gic_init(void)
+{
+    /* 先关分发与 CPU 接口，避免配置过程中的半成品状态被投递。 */
+    A7_GICD_CTLR = 0u;
+    A7_GICC_CTLR = 0u;
+    __asm__ volatile("dsb" ::: "memory");
+
+    /* 优先级掩码全开：本 port 没有优先级分组策略，全部按 0xA0。 */
+    A7_GICC_PMR = 0xFFu;
+
+    /* 打开分发与 CPU 接口（bit0 = enable；安全扩展下的 group0 使能）。 */
+    A7_GICD_CTLR = 0x3u;
+    A7_GICC_CTLR = 0x3u;
+    __asm__ volatile("dsb" ::: "memory");
+}
+
+static void a7_gic_enable_irq(uint32 irq)
+{
+    uint32 bit = 1u << (irq & 31u);
+    uint32 word = irq >> 5;
+    uint32 sh = (irq & 31u) * 2u;
+
+    /* 显式 group0：QEMU 模型不投递 group1（实测 IAR 回 1022）。 */
+    A7_GICD_IGROUPR &= ~bit;
+
+    /* ICFGR 每中断两位：0b00 = 电平触发。QEMU 复位值是 0xAAAAAAAA
+     * （全边沿），不显式清掉的话电平型定时器只在第一次下降沿被看见。 */
+    {
+        volatile uint32 *p_cfg = &A7_GICD_ICFGR + (irq >> 4);
+        uint32 cfg = *p_cfg;
+
+        cfg &= ~(0x3u << sh);
+        *p_cfg = cfg;
+    }
+
+    /* 优先级 0xA0（数值越大优先级越低，0xA0 让内核节拍不与任何东西抢最高）。 */
+    {
+        volatile uint8 *p_prio = (volatile uint8 *)&A7_GICD_IPRIORITYR;
+
+        p_prio[irq] = 0xA0u;
+    }
+
+    /* 目标 CPU：CPU0（ITARGETSR 每中断一个字节）。 */
+    {
+        volatile uint8 *p_tgt = (volatile uint8 *)&A7_GICD_ITARGETSR;
+
+        p_tgt[irq] = 0x01u;
+    }
+
+    (void)word;
+    A7_GICD_ISENABLER = bit;    /* ISENABLER[n] = 1 即使能 */
+    __asm__ volatile("dsb" ::: "memory");
+}
+
+/**
+* @brief 中断控制器初始化（内核在任务注册之后调用）
+* @details 顺序：装向量表 → 初始化 GIC → 使能通用定时器的两条 PPI。
+*          向量表必须在任何中断使能之前装好，否则第一条中断会落到 VBAR=0
+*          （NOR 地址 0 上是向量表还是别的，真硅上不一定）。
+*/
+void arkrtos_port_irq_init(void)
+{
+    extern char a7_vectors[];
+
+    a7_vbar_write((uint32)(unsigned long)a7_vectors);
+    __asm__ volatile("isb" ::: "memory");
+
+    a7_gic_init();
+    a7_gic_enable_irq(A7_TIMER_PPI);
+    if(A7_TIMER_PPI_NS != A7_TIMER_PPI)
+    {
+        a7_gic_enable_irq(A7_TIMER_PPI_NS);
+    }
+
+    a7_puts("[a7] gic enabled, typer=");
+    a7_puthex(A7_GICD_TYPER);
+    a7_puts(" timer ppi=");
+    a7_putu(A7_TIMER_PPI);
+    a7_puts("/");
+    a7_putu(A7_TIMER_PPI_NS);
+    a7_puts(" vbar=");
+    a7_puthex((uint32)(unsigned long)a7_vectors);
+    a7_puts("\n");
+}
+
+__attribute__((weak)) void arkrtos_port_board_init(void)
+{
+    /* 板级会覆盖它（控制台/时钟树/MMU 表）。缺省什么都不做：
+     * QEMU 起来时 UART 与定时器频率已经是可用的。 */
+}
+
+__attribute__((weak)) void arkrtos_port_set_idle_mpu(uint32 task_func, uint32 stack_addr,
+                                                     uint32 stack_size)
+{
+    (void)task_func;
+    (void)stack_addr;
+    (void)stack_size;
+}

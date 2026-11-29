@@ -5791,3 +5791,100 @@ the other.
    different numbering from the asm-generic set** (`write`=4, `read`=3, `exit`=1,
    `mmap2`=192, …), so the existing `LX_SYS_*` table cannot be reused.
 
+
+## 16. Cortex-A7 kernel bring-up: tick / task switch / SVC running on `mcimx6ul-evk`
+
+§15 stopped at "the platform layer prints readings". This section goes one step up:
+`example/qemu_imx6ull_ark/` links **`kernelsrc` itself** — scheduler, semaphores,
+tick consumers and the SVC dispatcher all run; only the console and board constants
+are swapped for QEMU. This is the first time the A7 runs as an *Ark kernel*.
+
+### 16.1 Files
+
+| File | Contents |
+|---|---|
+| `kernelsrc/port/arm/cortex-a7/arkrtos_context.S` | 8 vectors; **cross-mode entry** (IRQ/FIQ, SRSDB into the SVC stack) and **same-mode entry** (SVC/reset, explicit frame); `arkrtos_port_switch_task_inline` (build frame in place + rfeia); `arkrtos_port_resume_task` |
+| `kernelsrc/port/arm/cortex-a7/arkrtos_port.c` | HAL contract: trap dispatch, tick interface, critical sections, GIC/CP15 helpers, stack-frame init |
+| `board/imx6ull_100ask/arkrtos_board_config.h` | board constants: DDR `0x80000000`, `ttymxc0`, `ARKRTOS_MACHINE_TIMER_HZ 62500000`, stack guard on, MPU/FPU/SMP off |
+| `example/qemu_imx6ull_ark/{main.c,start.S,link.ld,libc_shim.c,kernel_stubs.c}` | boot, the three-task A/B/idle reading program, linker script |
+| `example/qemu_imx6ull_ark/Makefile` | `make -f example/qemu_imx6ull_ark/Makefile [run]`, `QEMU_ICOUNT ?= shift=3` |
+| `tools/qemu_a7_kernel_gate.py` | gate: build + 60 s run + four reading classes, with a judge self-check |
+
+### 16.2 Measured readings (2026-11-29, `-icount shift=3`, 512-word task stacks)
+
+```
+[a7] gic enabled, typer=00000404 timer ppi=29/30 vbar=80000080
+
+[ark] mcimx6ul-evk cortex-a7 bring-up
+[ark] task_a=1 task_b=2 sem=19922944 sysclk=62500000 tick_us=500
+[A] round=0 tick=0 d_tick=0 ms=0 d_ms=0 ms_svc=3 svc_ok
+[B] woke, round=1 tick=16
+[A] round=1 tick=1011 d_tick=1011 ms=505 d_ms=505 ms_svc=510 svc_ok
+[B] woke, round=2 tick=1029
+...
+[A] round=25 tick=25351 d_tick=1015 ms=12675 d_ms=507 ms_svc=12680 svc_ok
+[B] woke, round=26 tick=25370
+```
+
+40 s of wall-clock run: 26 `[A]` rounds, 26 `[B] woke`, all `svc_ok`, no
+`[A7 FATAL]`, no `[STK]`. The accounting: `d_tick` is ticks per round (500 ms),
+expected `500 ms / 500 µs = 1000`, measured 1011–1015 (+1.1 %–1.5 %, from the print
+itself straddling ticks); `d_ms` expected 500, measured 505–508; `ms_svc` (time read
+through SVC) tracks `ms` (user-side reading) within 5 ms every round. **All three
+must hold together**: any one alone can be produced by a different bug.
+
+### 16.3 Five root causes (each looks like something else)
+
+| Symptom | Root cause | Fix |
+|---|---|---|
+| after a synchronous exception taken from SVC, return goes to garbage (`pc=0x80202BD4`, `lr=&s_sem`) | **SRSDB has architecturally UNPREDICTABLE behaviour when the target mode equals the current mode.** Tasks here run in SVC, so SVC/UNDEF/PABT are all "SVC into SVC" and SRSDB hits exactly that path. QEMU 9.2 measurably writes LR/SPSR at `sp-8`/`sp-4` but **does not write back sp**, so the frame base sits 8 bytes too high and PC/CPSR land in the r12/lr slots | split entries by the mode at entry: cross-mode (IRQ/FIQ/UND/ABT) uses SRSDB, same-mode (SVC/reset) builds the same 16-word frame explicitly with `sub sp,#64` + `stmia` |
+| the abort handler aborts on itself, endless loop (GDB: `sp=0xf7b8a8c0`, mode 0x17) | UND/PABT/DABT were initially classified as "same mode", so the entry did `sub sp,#64` in its own ABT mode — using **`sp_abt`, which was never initialised** | classify UND/ABT as **cross-mode** (they have their own bank); the frame still lands on the SVC stack |
+| in-place switch gets interrupted by the tick on its very first instruction and the frame is corrupted | `cpsid if` came after switching stacks / building the frame. CPSID modifies the CPSR of the **current mode**, and that is exactly the CPSR restored on return | `arkrtos_port_switch_task_inline` starts with `cpsid if` |
+| occasional re-entry / stack wobble while in a trap | the critical-section exit called `cpsie i`, but we are still inside the trap; re-enabling IRQs there lets an IRQ land on an unsettled frame | `arkrtos_port_enable_irq()` returns immediately when `s_in_trap != 0` (same shape as the LoongArch64 port) and `exit_critical` calls it |
+| with `-icount shift=auto`, a "1 instruction = 1 tick" storm ends in `[A7 FATAL] dabt` | `shift=auto` back-computes the shift from measured instruction throughput, but idle is a **WFI loop** and icount's `sleep=on` counts WFI stalls as virtual time ⇒ auto estimates an enormous shift ⇒ every instruction straddles a 500 µs tick. **This is a measurement-setup issue, not a kernel defect** | pin `-icount shift=3` (1 insn = 8 ns ≈ 125 MIPS, same order as the real A7 rate under QEMU); control experiment: 512- and 2048-word stacks both crash with auto, 512 words with shift=3 is stable for 40 s — so it depends on shift, not on stack size |
+
+Frame layout (16 words / 64 B, byte-identical from both entries, and identical to
+`arkrtos_port_stack_init()`):
+
+```
+words 0..7  r0..r7        words 8..12  r8..r12
+word 13     lr (interrupted)   word 14  PC (exception return address)   word 15  CPSR
+```
+
+In `A7_TRAP_XMODE` both `stmia sp,{r0-r12,lr}` and the exit `ldmia sp,{r0-r12,lr}`
+**have no `!`** (measured encoding `e89d5fff`, W=0), so `add sp,#56` lands sp exactly
+on the PC slot for `rfeia sp!` to read [56]/[60]. For IRQs frame[14] means `LR_irq`
+(interrupted instruction + 4); do not read it as an exact PC while debugging.
+
+### 16.4 Gate
+
+`tools/qemu_a7_kernel_gate.py` → the `imx6ul-kernel` entry in `ci_gate.py`. Criteria:
+`[A] round` ≥ 6, `[B] woke` ≥ 5, `svc_ok` ≥ 5 with no `SVC_MISMATCH`,
+`d_tick ∈ 1000±100`, `d_ms ∈ 500±30`, no `[A7 FATAL]` / `[STK]`, and the last line
+`QEMU-A7-KERNEL-GATE OK`; the judge runs a synthetic-log self-check (fatal, SVC
+mismatch, d_tick out of range, d_ms out of range, too few A rounds, too few B wakes,
+STK alarm — seven degradations must all be caught). Missing toolchain or QEMU is a
+hard FAIL — skipping would turn "not verified" into "passed".
+
+### 16.5 Boundaries (what this must not be read as)
+
+1. **L2 carrier, not silicon** ([carrier levels](验证载体分级.en.md)). `-icount` gives
+   determinism, not device timing.
+2. Tasks run in **SVC privileged mode**: r13 for User mode is a different bank, and
+   this tier neither saves nor switches it, nor does it have per-task SVC stacks.
+   Both must be added before `ARKRTOS_USE_PRIV` can be turned on.
+3. **No VFP/NEON context** (`ARKRTOS_USE_FPU=0`), no per-task MMU page tables, no
+   fault recovery (UND/ABT dump the site and `wfi`; nothing pretends to recover).
+4. Single core. SMP, GIC SGI routing and cache maintenance (D/I-cache stay off) are
+   not covered.
+5. **No Linux-ABI conclusion whatsoever**: the ARM32 syscall numbering (`write`=4,
+   `read`=3, `exit`=1, `mmap2`=192, …) is completely different from the existing
+   `LX_SYS_*` table; user mode and the ABI are later tiers.
+
+### 16.6 Next
+
+1. User mode + per-task SVC stacks (prerequisite for `ARKRTOS_USE_PRIV`);
+2. VFP/NEON context save (lazy save + FPEXC/FPSCR);
+3. per-task MMU page tables (M2, together with the cache maintenance noted in §15.5);
+4. hooking up fault recovery (`arkrtos_fault_record` on A-profile);
+5. ARM EABI numbering + musl dynamic loading (`PT_INTERP` / `PT_DYNAMIC`).

@@ -35,6 +35,7 @@
 #define ARKRTOS_CPU_CORE_CORTEX_M3     (0x0101)
 #define ARKRTOS_CPU_CORE_CORTEX_M4     (0x0102)
 #define ARKRTOS_CPU_CORE_CORTEX_M7     (0x0103)
+#define ARKRTOS_CPU_CORE_CORTEX_A7     (0x0104)   /* ARMv7-A（A-profile：SVC/MMU/FIQ）*/
 
 #define ARKRTOS_CPU_CORE_RV32IMAC      (0x0201)   /* 32 位 RISC-V，机器/用户模式 */
 #define ARKRTOS_CPU_CORE_RV64GC        (0x0202)   /* 64 位 RISC-V                 */
@@ -123,6 +124,22 @@
 #define ARKRTOS_ARCH_HAS_PRIV          (1)
 #define ARKRTOS_ARCH_HAS_PAGING        (0)     /* ARMv7-M 无页表，隔离由 MPU 提供 */
 #define ARKRTOS_ARCH_HAS_PAGING_HW     (0)     /* 硬件能力：ARMv7-M 无 TLB/页表 */
+#define ARKRTOS_ARCH_SVC_NUM_BITS      (8)
+#elif (ARKRTOS_ARCH_CORE == ARKRTOS_CPU_CORE_CORTEX_A7)
+/* A-profile 与 M-profile 的差别必须在这里说清，否则内核会按 M 的模型派生
+ * 出「有 MPU、没有页表」的错误能力组合：
+ *   - 内存保护是 MMU 页表 + 特权级，不是 MPU 窗口（HAS_MPU=0）；
+ *   - 硬件有 TLB/页表（HAS_PAGING_HW=1），但本 port 的静态恒等映射还不是
+ *     按任务隔离的分页后端（HAS_PAGING=0，登记为欠账）；
+ *   - SVC 指令的立即数在 A32 编码里是 24 位，但内核现行的两级分发
+ *     （模块号 + 参数 0 里放子命令）只用得到低 8 位，且与 M 家族保持同一
+ *     口径（arkrtos_def.h 的模块号 <= 0xFF），所以这里报 8；
+ *   - VFP/NEON 的上下文保存尚未实现，板级把 ARKRTOS_USE_FPU 显式压成 0。 */
+#define ARKRTOS_ARCH_HAS_FPU           (1)
+#define ARKRTOS_ARCH_HAS_MPU           (0)
+#define ARKRTOS_ARCH_HAS_PRIV          (1)
+#define ARKRTOS_ARCH_HAS_PAGING        (0)
+#define ARKRTOS_ARCH_HAS_PAGING_HW     (1)
 #define ARKRTOS_ARCH_SVC_NUM_BITS      (8)
 #elif (ARKRTOS_ARCH_CORE == ARKRTOS_CPU_CORE_RV32IMAC)
 #define ARKRTOS_ARCH_HAS_FPU           (0)

@@ -72,6 +72,7 @@
 - [kernelsrc/include/arkrtos_utest.h](#kernelsrcincludearkrtos_utesth)（22 项）
 - [kernelsrc/include/arkrtos_version.h](#kernelsrcincludearkrtos_versionh)（2 项）
 - [kernelsrc/include/arkrtos_vfs.h](#kernelsrcincludearkrtos_vfsh)（44 项）
+- [kernelsrc/port/arm/cortex-a7/arkrtos_port.c](#kernelsrcportarmcortex-a7arkrtos_portc)（9 项）
 - [kernelsrc/port/arm/cortex-m3/arkrtos_port.c](#kernelsrcportarmcortex-m3arkrtos_portc)（9 项）
 - [kernelsrc/port/arm/cortex-m4/arkrtos_port.c](#kernelsrcportarmcortex-m4arkrtos_portc)（9 项）
 - [kernelsrc/port/arm/cortex-m7/arkrtos_port.c](#kernelsrcportarmcortex-m7arkrtos_portc)（9 项）
@@ -9340,7 +9341,7 @@ Declare an SVC service that takes two arguments and returns nothing.
 ### `#define ARKRTOS_SVC_DECL_1(ret, num, name, t0)                        `
 
 ```c
-#define ARKRTOS_SVC_DECL_1(ret, num, name, t0)                          \ ARKRTOS_INLINE ret name(t0 a0)                                     \ {                                                                 \ register unsigned int r0 __asm("r0") = (unsigned int)a0;      \ __asm volatile ("svc #" ARKRTOS_STR(num) : "+r"(r0) : : "memory"); \ return (ret)r0;                                               \
+#define ARKRTOS_SVC_DECL_1(ret, num, name, t0)                          \ ARKRTOS_INLINE ret name(t0 a0)                                     \ {                                                                 \ register unsigned int r0 __asm("r0") = (unsigned int)a0;      \ __asm volatile (ARKRTOS_SVC_ASM_BEGIN "svc #" ARKRTOS_STR(num) \ ARKRTOS_SVC_ASM_END : "+r"(r0) : : "memory"); \
 ```
 
 Declare an SVC service that takes one argument and returns a value.
@@ -9348,7 +9349,7 @@ Declare an SVC service that takes one argument and returns a value.
 ### `#define ARKRTOS_SVC_DECL_2(ret, num, name, t0, t1)                    `
 
 ```c
-#define ARKRTOS_SVC_DECL_2(ret, num, name, t0, t1)                      \ ARKRTOS_INLINE ret name(t0 a0, t1 a1)                              \ {                                                                 \ register unsigned int r0 __asm("r0") = (unsigned int)a0;      \ register unsigned int r1 __asm("r1") = (unsigned int)a1;      \ __asm volatile ("svc #" ARKRTOS_STR(num)                        \
+#define ARKRTOS_SVC_DECL_2(ret, num, name, t0, t1)                      \ ARKRTOS_INLINE ret name(t0 a0, t1 a1)                              \ {                                                                 \ register unsigned int r0 __asm("r0") = (unsigned int)a0;      \ register unsigned int r1 __asm("r1") = (unsigned int)a1;      \ __asm volatile (ARKRTOS_SVC_ASM_BEGIN "svc #" ARKRTOS_STR(num) \
 ```
 
 Declare an SVC service that takes two arguments and returns a value.
@@ -9364,7 +9365,7 @@ Declare an SVC service that takes three arguments and returns a value.
 ### `#define ARKRTOS_SVC_DECL_V1(num, name, t0)                            `
 
 ```c
-#define ARKRTOS_SVC_DECL_V1(num, name, t0)                              \ ARKRTOS_INLINE void name(t0 a0)                                    \ {                                                                 \ register unsigned int r0 __asm("r0") = (unsigned int)a0;      \ __asm volatile ("svc #" ARKRTOS_STR(num) : "+r"(r0) : : "memory"); \ }
+#define ARKRTOS_SVC_DECL_V1(num, name, t0)                              \ ARKRTOS_INLINE void name(t0 a0)                                    \ {                                                                 \ register unsigned int r0 __asm("r0") = (unsigned int)a0;      \ __asm volatile (ARKRTOS_SVC_ASM_BEGIN "svc #" ARKRTOS_STR(num) \ ARKRTOS_SVC_ASM_END : "+r"(r0) : : "memory"); \
 ```
 
 Declare an SVC service that takes one argument and returns nothing.
@@ -9372,7 +9373,7 @@ Declare an SVC service that takes one argument and returns nothing.
 ### `#define ARKRTOS_SVC_DECL_V2(num, name, t0, t1)                        `
 
 ```c
-#define ARKRTOS_SVC_DECL_V2(num, name, t0, t1)                          \ ARKRTOS_INLINE void name(t0 a0, t1 a1)                             \ {                                                                 \ register unsigned int r0 __asm("r0") = (unsigned int)a0;      \ register unsigned int r1 __asm("r1") = (unsigned int)a1;      \ __asm volatile ("svc #" ARKRTOS_STR(num)                        \
+#define ARKRTOS_SVC_DECL_V2(num, name, t0, t1)                          \ ARKRTOS_INLINE void name(t0 a0, t1 a1)                             \ {                                                                 \ register unsigned int r0 __asm("r0") = (unsigned int)a0;      \ register unsigned int r1 __asm("r1") = (unsigned int)a1;      \ __asm volatile (ARKRTOS_SVC_ASM_BEGIN "svc #" ARKRTOS_STR(num) \
 ```
 
 Declare an SVC service that takes two arguments and returns nothing.
@@ -10617,6 +10618,114 @@ void arkrtos_vfs_app_task_exit(uint32 task_id);
 **关掉 task_id 名下全部句柄。任务退出/崩溃路径调用。**
 > 说明：必须在任务还被标记为有效时调用（表里靠任务号比对），且对没有
 句柄的任务是无副作用的空操作。
+
+## kernelsrc/port/arm/cortex-a7/arkrtos_port.c
+
+**Ark RTOS Cortex-A7（ARMv7-A，A32 状态）移植层实现**
+实现 arkrtos_hal.h 声明的全部硬件抽象接口。目标载体是 QEMU 的
+`mcimx6ul-evk`（i.MX6ULL）与真硅 i.MX6ULL，两者只有 GIC/UART/定时器
+的基址不同，这些常量全部来自板级配置头，本文件只出现架构约定。
+
+### `uint32 *a7_switch_inline(uint32 *frame) {`
+
+```c
+uint32 *a7_switch_inline(uint32 *frame) {
+```
+
+**就地切换的 C 半段（由 arkrtos_context.S 调用）**
+- `frame`：刚构造好的当前帧
+**返回**：要恢复的帧；不需要切换时原样返回
+与 LoongArch64 的 la_switch_inline 同一职责：问调度器「下一个
+是谁」，拿到目标帧。0 = 切到 idle（内核用 0 表示空闲上下文），
+这时返回原帧（idle 上下文由 enter_idle 那套栈，不在这里换）。
+
+### `void arkrtos_port_switch_task(void) {`
+
+```c
+void arkrtos_port_switch_task(void) {
+```
+
+**请求一次任务切换**
+两种落点与 LoongArch64 相同：异常里只置挂起，由 a7_trap_c()
+出口结算；任务上下文里直接走汇编的就地切换路径。
+
+### `unsigned long arkrtos_port_stack_init(unsigned long stack_top, void (*`
+
+```c
+unsigned long arkrtos_port_stack_init(unsigned long stack_top, void (*entry)(void)) {
+```
+
+**构造初始栈帧（与异常入口同格式的 64 字节帧）**
+第一个任务从这里开始：rfeia 把 PC 装成 entry、CPSR 装成 0x13
+（SVC 模式、ARM 态、IRQ/FIQ 开）。lr 装成
+arkrtos_task_entry_return，任务函数真的返回时按自我结束收尸，
+而不是跳到地址 0 报一条和野指针同形的取指中止。
+
+### `__attribute__((naked)) void arkrtos_port_enter_idle(unsigned long stac`
+
+```c
+__attribute__((naked)) void arkrtos_port_enter_idle(unsigned long stack_ptr, uint32 use_priv) {
+```
+
+**把 CPU 切到空闲上下文（栈换成 idle 栈、开中断）**
+A-profile 上就是「改 sp + 开中断」：之后 switch_enable() 会在
+这块栈上构造第一份帧并就地切换。use_priv 参数在 A-profile 上
+没有对应动作（任务恒在 SVC 模式，见文件头边界 1）。
+
+### `void arkrtos_port_start_timer(uint32 tick_period_us) {`
+
+```c
+void arkrtos_port_start_timer(uint32 tick_period_us) {
+```
+
+**启动节拍定时器**
+- `tick_period_us`：节拍周期（微秒）
+CNTP 是「写 TVAL 就倒数、到 0 触发中断」的定时器（不是自动重装），
+所以重装在中断里做（a7_trap_c 里先写 TVAL 再进节拍体）。
+64 位乘除法在这里是必需的：62.5 MHz * 1000 us = 6.25e10 超过 32 位。
+
+### `static void a7_fatal(uint32 kind, uint32 *frame) {`
+
+```c
+static void a7_fatal(uint32 kind, uint32 *frame) {
+```
+
+**致命异常：打印现场后停机（不做假恢复）**
+- `kind`：异常种类
+- `frame`：帧指针
+
+### `static void a7_irq_dispatch(void) {`
+
+```c
+static void a7_irq_dispatch(void) {
+```
+
+**中断分发（IRQ 与 FIQ 共用）**
+顺序是硬的：**先重装 TVAL 再进节拍体**。定时器是电平型中断
+（ICFGR 两位清 0），不重装的话 EOI 之后立刻重新挂起，形成
+「进了中断出不去」的活锁。
+
+### `uint32 *a7_trap_c(uint32 *frame, uint32 kind) {`
+
+```c
+uint32 *a7_trap_c(uint32 *frame, uint32 kind) {
+```
+
+**统一的异常 C 入口（由 arkrtos_context.S 调用）**
+- `frame`：帧指针（可能被换成另一个任务的帧）
+- `kind`：异常种类（A7_TRAP_*）
+**返回**：要 rfeia 恢复的帧
+
+### `void arkrtos_port_irq_init(void) {`
+
+```c
+void arkrtos_port_irq_init(void) {
+```
+
+**中断控制器初始化（内核在任务注册之后调用）**
+顺序：装向量表 → 初始化 GIC → 使能通用定时器的两条 PPI。
+向量表必须在任何中断使能之前装好，否则第一条中断会落到 VBAR=0
+（NOR 地址 0 上是向量表还是别的，真硅上不一定）。
 
 ## kernelsrc/port/arm/cortex-m3/arkrtos_port.c
 

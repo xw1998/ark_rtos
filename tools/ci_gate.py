@@ -1604,6 +1604,36 @@ def check_arm_a7_boot():
     else:
         fail("imx6ul-boot", txt[-320:])
 
+def check_arm_a7_kernel():
+    """i.MX6ULL 上的 **Ark 内核本体**：节拍 / 任务切换 / SVC 要真在 QEMU 里跑。
+
+    前两档（`imx6ul-a7` / `imx6ul-boot`）里没有内核：没有任务、没有切换、没有
+    SVC 语义。`example/qemu_imx6ull_ark/` 才把 `kernelsrc` 跑起来，A-profile 没有
+    PendSV，切换走「就地构造 64 字节帧 + rfeia」（`arkrtos_context.S`）。这条路
+    写歪的表现是三方轮转里某一方再也回不来、或者节拍读数漂 —— 而平台层四件读数
+    照样全绿，所以必须有一道门禁真把内核跑起来逐项对账：
+
+      1. 任务 A 每 500 ms 打印一行，`d_tick` 落在 1000±100、`d_ms` 落在 500±30；
+      2. `[B] woke` 至少 5 次（每一行都是一次真实 A→B→idle→A 切换）；
+      3. A 每轮走一次 SVC 取时间，出现 `SVC_MISMATCH` 即判红（帧解析歪了）；
+      4. 串口不许有 `[A7 FATAL]`、`[STK]`。
+
+    为什么固定 `-icount shift=3` 而不是 `shift=auto`：`auto` 按实测指令速率反推
+    shift，而空闲循环是 WFI，icount 的 `sleep=on` 把 WFI 停顿也算虚拟时间，auto
+    于是估得极大 ⇒ 「执行 1 条指令进 1 次节拍中断」活锁。这是观测口径，不是内核
+    缺陷 —— 详见 `docs/QEMU模拟器移植与验证.md`。
+
+    边界：QEMU 是 L2 载体；本档 MPU/MMU 分页/特权分离/FPU 全关，任务暂跑 SVC
+    特权模式，User 模式 + 每任务 SVC 栈不在这一档判。
+    """
+    r = _run_check([sys.executable, os.path.join("tools", "qemu_a7_kernel_gate.py")])
+    txt = ((r.stdout or "") + (r.stderr or "")).strip()
+    if r.returncode == 0 and "QEMU-A7-KERNEL-GATE OK" in txt:
+        ok("imx6ul-kernel",
+           "tick 500ms +/-10% + [B] switch + SVC round-trip on mcimx6ul-evk")
+    else:
+        fail("imx6ul-kernel", txt[-320:])
+
 def check_seccheck_syntax():
     """SECCHECK (security baseline self-check) must compile with the switch ON.
 
@@ -6502,6 +6532,7 @@ LOCAL_TOOLCHAIN = {
     "mps2-m4": "arm-none-eabi-gcc + qemu-system-arm + make",
     "imx6ul-a7": "arm-none-eabi-gcc + qemu-system-arm",
     "imx6ul-boot": "arm-none-eabi-gcc + qemu-system-arm",
+    "imx6ul-kernel": "arm-none-eabi-gcc + qemu-system-arm + make",
 
     "paging": "LA64 / RV32 cross gcc",
     "la64-build": "LA64 cross gcc + make",
@@ -6600,6 +6631,7 @@ CHECK_TABLE = (
     ("mps2-m4", check_mps2_m4),
     ("imx6ul-a7", check_arm_a7_probe),
     ("imx6ul-boot", check_arm_a7_boot),
+    ("imx6ul-kernel", check_arm_a7_kernel),
     ("seccheck", check_seccheck_syntax),
     ("sign-host", check_sign_host),
     ("sign-ed25519", check_sign_ed25519),

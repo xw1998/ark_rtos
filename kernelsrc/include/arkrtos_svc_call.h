@@ -211,12 +211,36 @@ extern "C" {
  * marking the wrappers unused keeps -Wall quiet without changing the code. */
 #define ARKRTOS_INLINE  static inline __attribute__((unused))
 
+/* ---------------------------------------------------------------------------
+ * A-profile 上 SVC 会吃掉被打断上下文的 LR
+ *
+ * ARMv7-A 的异常入口无条件把 LR_<当前模式> 写成「返回地址」。User 模式下 LR
+ * 是独立的 bank，所以不影响被中断的用户代码；但本内核现阶段把**任务跑在
+ * SVC 模式**（User 模式需要每任务 SVC 栈 + 用户 sp 槽，见
+ * kernelsrc/port/arm/cortex-a7/arkrtos_context.S 文件头的边界说明），任务与
+ * 内核共用同一个 LR_svc —— 一条 SVC 就把调用者压在 LR 里的返回地址抹掉了，
+ * 内核返回后 `bx lr` 会跳回 SVC 之后那条指令自身，形成活锁。
+ *
+ * 因此在 A-profile 上由包装函数自己把 LR 存到栈上（push/pop 各一条指令），
+ * 让异常帧里的 LR 槽无论被写成什么都无所谓 —— 复制的 LR 在 rfeia 回到
+ * `pop {lr}` 时立刻被还原。M-profile 不需要：硬件异常帧里压的是**异常
+ * 发生前**的 LR，所以按 __ARM_ARCH_PROFILE 分档，M 侧生成的代码与原来相同。
+ * ------------------------------------------------------------------------- */
+#if defined(__ARM_ARCH_PROFILE) && (__ARM_ARCH_PROFILE == 'A')
+#define ARKRTOS_SVC_ASM_BEGIN   "sub sp, sp, #8\n\tstr lr, [sp]\n\t"
+#define ARKRTOS_SVC_ASM_END     "\n\tldr lr, [sp]\n\tadd sp, sp, #8"
+#else
+#define ARKRTOS_SVC_ASM_BEGIN   ""
+#define ARKRTOS_SVC_ASM_END     ""
+#endif
+
 /** Declare an SVC service that takes one argument and returns a value. */
 #define ARKRTOS_SVC_DECL_1(ret, num, name, t0)                          \
     ARKRTOS_INLINE ret name(t0 a0)                                     \
     {                                                                 \
         register unsigned int r0 __asm("r0") = (unsigned int)a0;      \
-        __asm volatile ("svc #" ARKRTOS_STR(num) : "+r"(r0) : : "memory"); \
+        __asm volatile (ARKRTOS_SVC_ASM_BEGIN "svc #" ARKRTOS_STR(num) \
+                        ARKRTOS_SVC_ASM_END : "+r"(r0) : : "memory"); \
         return (ret)r0;                                               \
     }
 
@@ -226,7 +250,8 @@ extern "C" {
     {                                                                 \
         register unsigned int r0 __asm("r0") = (unsigned int)a0;      \
         register unsigned int r1 __asm("r1") = (unsigned int)a1;      \
-        __asm volatile ("svc #" ARKRTOS_STR(num)                        \
+        __asm volatile (ARKRTOS_SVC_ASM_BEGIN "svc #" ARKRTOS_STR(num) \
+                        ARKRTOS_SVC_ASM_END                             \
                         : "+r"(r0) : "r"(r1) : "memory");             \
         return (ret)r0;                                               \
     }
@@ -238,7 +263,8 @@ extern "C" {
         register unsigned int r0 __asm("r0") = (unsigned int)a0;      \
         register unsigned int r1 __asm("r1") = (unsigned int)a1;      \
         register unsigned int r2 __asm("r2") = (unsigned int)a2;      \
-        __asm volatile ("svc #" ARKRTOS_STR(num)                        \
+        __asm volatile (ARKRTOS_SVC_ASM_BEGIN "svc #" ARKRTOS_STR(num) \
+                        ARKRTOS_SVC_ASM_END                             \
                         : "+r"(r0) : "r"(r1), "r"(r2) : "memory");    \
         return (ret)r0;                                               \
     }
@@ -248,7 +274,8 @@ extern "C" {
     ARKRTOS_INLINE void name(t0 a0)                                    \
     {                                                                 \
         register unsigned int r0 __asm("r0") = (unsigned int)a0;      \
-        __asm volatile ("svc #" ARKRTOS_STR(num) : "+r"(r0) : : "memory"); \
+        __asm volatile (ARKRTOS_SVC_ASM_BEGIN "svc #" ARKRTOS_STR(num) \
+                        ARKRTOS_SVC_ASM_END : "+r"(r0) : : "memory"); \
     }
 
 /** Declare an SVC service that takes two arguments and returns nothing. */
@@ -257,7 +284,8 @@ extern "C" {
     {                                                                 \
         register unsigned int r0 __asm("r0") = (unsigned int)a0;      \
         register unsigned int r1 __asm("r1") = (unsigned int)a1;      \
-        __asm volatile ("svc #" ARKRTOS_STR(num)                        \
+        __asm volatile (ARKRTOS_SVC_ASM_BEGIN "svc #" ARKRTOS_STR(num) \
+                        ARKRTOS_SVC_ASM_END                             \
                         : "+r"(r0) : "r"(r1) : "memory");             \
     }
 

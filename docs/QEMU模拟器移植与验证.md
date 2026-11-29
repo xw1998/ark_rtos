@@ -10002,3 +10002,93 @@ GPT 两次读数不同、末行 `IMX6ULL-BOOT OK`；判定函数自带合成日�
 3. 之后才是用户态与 Linux ABI：**ARM32 的 syscall 号段与 asm-generic 完全不同**
    （`write`=4、`read`=3、`exit`=1、`mmap2`=192…），现有 `LX_SYS_*` 表不能复用。
 
+
+## 16. Cortex-A7 内核 bring-up：节拍 / 任务切换 / SVC 在 `mcimx6ul-evk` 上跑通
+
+§15 只到「平台层出读数」。这一节往上一档：`example/qemu_imx6ull_ark/` 里链接的是
+**`kernelsrc` 本体**——调度器、信号量、节拍消费者、SVC 分派全在跑，只在 QEMU 里换掉
+了控制台与板级常量。这是 A7 第一次以「Ark 内核」的身份跑起来。
+
+### 16.1 文件与分工
+
+| 文件 | 内容 |
+|---|---|
+| `kernelsrc/port/arm/cortex-a7/arkrtos_context.S` | 8 条向量；**跨模式入口**（IRQ/FIQ，SRSDB 进 SVC 栈）与**同模式入口**（SVC/复位，显式构造帧）；`arkrtos_port_switch_task_inline`（就地建帧 + rfeia）；`arkrtos_port_resume_task` |
+| `kernelsrc/port/arm/cortex-a7/arkrtos_port.c` | HAL 契约：陷阱分派、tick 接口、临界区、GIC/CP15 助手、栈帧初始化 |
+| `board/imx6ull_100ask/arkrtos_board_config.h` | 板级常量：DDR `0x80000000`、`ttymxc0`、`ARKRTOS_MACHINE_TIMER_HZ 62500000`、栈守卫开、MPU/FPU/SMP 关 |
+| `example/qemu_imx6ull_ark/{main.c,start.S,link.ld,libc_shim.c,kernel_stubs.c}` | 启动、三任务 A/B/idle 的读数程序、链接脚本 |
+| `example/qemu_imx6ull_ark/Makefile` | `make -f example/qemu_imx6ull_ark/Makefile [run]`，`QEMU_ICOUNT ?= shift=3` |
+| `tools/qemu_a7_kernel_gate.py` | 门禁：编译 + 跑 60 s + 判四类读数，带判定函数自检 |
+
+### 16.2 实测读数（2026-11-29，`-icount shift=3`，512 字任务栈）
+
+```
+[a7] gic enabled, typer=00000404 timer ppi=29/30 vbar=80000080
+
+[ark] mcimx6ul-evk cortex-a7 bring-up
+[ark] task_a=1 task_b=2 sem=19922944 sysclk=62500000 tick_us=500
+[A] round=0 tick=0 d_tick=0 ms=0 d_ms=0 ms_svc=3 svc_ok
+[B] woke, round=1 tick=16
+[A] round=1 tick=1011 d_tick=1011 ms=505 d_ms=505 ms_svc=510 svc_ok
+[B] woke, round=2 tick=1029
+...
+[A] round=25 tick=25351 d_tick=1015 ms=12675 d_ms=507 ms_svc=12680 svc_ok
+[B] woke, round=26 tick=25370
+```
+
+40 秒实跑：26 轮 `[A]`、26 次 `[B] woke`、全 `svc_ok`、无 `[A7 FATAL]`、无 `[STK]`。
+对账口径：`d_tick` = 每轮（500 ms）走掉的节拍数，期望 `500 ms / 500 µs = 1000`，
+实测 1011–1015（+1.1%–1.5%，来自 A 打印本身耗时跨过的节拍）；`d_ms` 期望 500，
+实测 505–508；`ms_svc`（走 SVC 进内核取的时间）与 `ms`（用户侧读数）逐轮相差 ≤5 ms。
+**这三条同时成立才叫「节拍、切换、SVC 都对」**：任何一条单看都能被别的错误凑出来。
+
+### 16.3 五个根因（每一个都表现为「别的问题」）
+
+| 现象 | 根因 | 处置 |
+|---|---|---|
+| 从 SVC 里进同步异常后返回垃圾地址（`pc=0x80202BD4`、`lr=&s_sem`） | **SRSDB 的目标模式与当前模式相同时，架构规定行为不可判定**。本 port 的任务恒跑 SVC 模式，SVC/UNDEF/PABT 都是「SVC 进 SVC」，SRSDB 踩的就是这条路径。QEMU 9.2 的实测行为：LR/SPSR 写进了 `sp-8`/`sp-4` 但**不回写 sp**，帧基址整体高 8 字节，PC/CPSR 落进 r12/lr 槽 | 按进入时模式分两类：跨模式（IRQ/FIQ/UND/ABT）用 SRSDB，同模式（SVC/复位）显式 `sub sp,#64` + `stmia` 构造同构帧 |
+| 中止处理程序自己触发中止，死循环（GDB：`sp=0xf7b8a8c0`、模式 0x17） | 最初把 UND/PABT/DABT 也划进「同模式」，于是入口在自己的 ABT 模式里 `sub sp,#64` —— 用的是**从未初始化过的 `sp_abt`** | UND/ABT 归类到**跨模式**入口（它们有独立 bank），帧仍落在 SVC 栈上 |
+| 就地切换后第 1 条指令就被节拍打断，帧被写坏 | `cpsid if` 排在切栈/建帧之后。CPSID 改的是**当前模式**的 CPSR，而恢复时回填的正是这份 CPSR | `arkrtos_port_switch_task_inline` 第一条就是 `cpsid if` |
+| 陷阱处理期间偶发重入/栈抖 | 临界区出口调 `cpsie i`，但此时还在陷阱里，重开中断会让 IRQ 压在未结算的帧上 | `arkrtos_port_enable_irq()` 开头判 `s_in_trap != 0` 直接返回（与 LoongArch64 port 同构），`exit_critical` 转调它 |
+| 换 `-icount shift=auto` 后出现「1 条指令 1 次节拍」的风暴，最终 `[A7 FATAL] dabt` | `shift=auto` 按实测指令速率反推 shift，而 idle 是 **WFI 循环**，icount 的 `sleep=on` 把 WFI 停顿也算虚拟时间 ⇒ auto 把 shift 估到极大 ⇒ 每条指令都跨过一个 500 µs 节拍。**这是观测口径，不是内核缺陷** | 固定 `-icount shift=3`（1 条 = 8 ns ≈ 125 MIPS，与 QEMU 上 A7 的实际速率同量级）；判别实验：512/2048 字栈 + auto 都崩、512 字 + shift=3 稳 40 s，证明与栈无关、只与 shift 有关 |
+
+帧格式（16 字 / 64 B，两种入口逐字节同构，与 `arkrtos_port_stack_init()` 一致）：
+
+```
+字 0..7   r0..r7          字 8..12  r8..r12
+字 13     lr（被打断的）   字 14     PC（异常返回地址）   字 15  CPSR（恢复用）
+```
+
+`A7_TRAP_XMODE` 里 `stmia sp,{r0-r12,lr}` 与出口的 `ldmia sp,{r0-r12,lr}` **都不带
+`!`**（实测编码 `e89d5fff`，W=0），所以 `add sp,#56` 正好把 sp 移到 PC 槽供
+`rfeia sp!` 取 [56]/[60]。IRQ 的 frame[14] 语义是 `LR_irq`（被打断指令 + 4），
+排查时不要当精确 PC 用。
+
+### 16.4 门禁
+
+`tools/qemu_a7_kernel_gate.py` → `ci_gate.py` 的 `imx6ul-kernel` 项。判据：
+`[A] round` ≥ 6 轮、`[B] woke` ≥ 5 次、`svc_ok` ≥ 5 且无 `SVC_MISMATCH`、
+`d_tick ∈ 1000±100`、`d_ms ∈ 500±30`、无 `[A7 FATAL]` / `[STK]`、末行
+`QEMU-A7-KERNEL-GATE OK`；判定函数自带合成日志自检（FATAL / SVC 失配 / d_tick
+越界 / d_ms 越界 / A 轮次不足 / B 唤醒不足 / STK 报警，七类退化必须都抓住）。
+缺工具链或 QEMU 一律 FAIL —— 跳过会把「没验」写成「通过」。
+
+### 16.5 边界（不许读成什么）
+
+1. **L2 载体**，不是真硅（[验证载体分级](验证载体分级.md)）。`-icount` 给的是确定性，
+   不是硅片时序。
+2. 任务跑在 **SVC 特权模式**：User 模式的 r13 是另一个 bank，本档没有保存/切换它，
+   也没有每任务 SVC 栈。打开 `ARKRTOS_USE_PRIV` 之前必须补这两件事。
+3. **无 VFP/NEON 现场保存**（板级 `ARKRTOS_USE_FPU=0`）；无 MMU 按任务分页；
+   无故障恢复（UND/ABT 一律打印现场后 `wfi`，不假装能恢复）。
+4. 单核。SMP、GIC 的 SGI 路由、缓存维护（D/I-cache 全关）都不在这一档。
+5. **不构成任何 Linux ABI 结论**：ARM32 syscall 号段（`write`=4、`read`=3、
+   `exit`=1、`mmap2`=192…）与现有 `LX_SYS_*` 表完全不同，用户态与 ABI 是后面的档。
+
+### 16.6 下一步
+
+1. User 模式 + 每任务 SVC 栈（`ARKRTOS_USE_PRIV` 的前置）；
+2. VFP/NEON 现场保存（懒保存 + FPEXC/FPSCR）；
+3. MMU 按任务页表（M2，与 §15.5 的 cache 维护合并做）；
+4. 故障恢复接线（`arkrtos_fault_record` 在 A-profile 上的入口）；
+5. ARM EABI 号段 + musl 动态装载（`PT_INTERP` / `PT_DYNAMIC`）。
