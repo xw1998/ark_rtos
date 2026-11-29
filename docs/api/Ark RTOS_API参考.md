@@ -72,7 +72,7 @@
 - [kernelsrc/include/arkrtos_utest.h](#kernelsrcincludearkrtos_utesth)（22 项）
 - [kernelsrc/include/arkrtos_version.h](#kernelsrcincludearkrtos_versionh)（2 项）
 - [kernelsrc/include/arkrtos_vfs.h](#kernelsrcincludearkrtos_vfsh)（44 项）
-- [kernelsrc/port/arm/cortex-a7/arkrtos_port.c](#kernelsrcportarmcortex-a7arkrtos_portc)（12 项）
+- [kernelsrc/port/arm/cortex-a7/arkrtos_port.c](#kernelsrcportarmcortex-a7arkrtos_portc)（16 项）
 - [kernelsrc/port/arm/cortex-m3/arkrtos_port.c](#kernelsrcportarmcortex-m3arkrtos_portc)（9 项）
 - [kernelsrc/port/arm/cortex-m4/arkrtos_port.c](#kernelsrcportarmcortex-m4arkrtos_portc)（9 项）
 - [kernelsrc/port/arm/cortex-m7/arkrtos_port.c](#kernelsrcportarmcortex-m7arkrtos_portc)（9 项）
@@ -10682,6 +10682,45 @@ arkrtos_cpu_fault_handler() 重启该任务（重建初始帧、任务号不变�
 内核上下文的故障仍一律致命（内核 bug 被悄悄重启比停机更危险）。
 详见 a7_user_fault_recover()。
 `@author xw`
+
+### `static void a7_trap_stack_pool_init(void) {`
+
+```c
+static void a7_trap_stack_pool_init(void) {
+```
+
+**池子整体填图案（水位线基线）**
+只在初始化调用一次；之后任何写入都会破坏图案，从而留下水位线。
+
+### `static void a7_trap_stack_select(int32 tid) {`
+
+```c
+static void a7_trap_stack_select(int32 tid) {
+```
+
+**把异常 C 段栈切到 tid 对应的那一块（0 / 越界 = idle 块）**
+- `tid`：即将恢复的任务号（arkrtos_current_task_id 的口径，0 = idle）
+只在两条出口调用，且调用时**已经不在**目标任务的异常栈上：
+正要返回它，或被切到它。因此不需要任何重入保护。
+
+### `uint32 arkrtos_port_trap_stack_base(int32 tid) {`
+
+```c
+uint32 arkrtos_port_trap_stack_base(int32 tid) {
+```
+
+**该任务的异常栈顶地址（0 / 越界 = idle 块的栈顶）**
+用于门禁证明「每个任务用的是不同的物理栈」，不参与调度。
+
+### `uint32 arkrtos_port_trap_stack_watermark(int32 tid) {`
+
+```c
+uint32 arkrtos_port_trap_stack_watermark(int32 tid) {
+```
+
+**该任务异常栈的历史最深用量（字节；0 = 从没用过）**
+从池底往上找第一处非图案字：它以下的字数就是最深用量。容量不足
+时返回值会顶到 A7_TRAP_STACK_WORDS*4，门禁据此判红。
 
 ### `static uint32 *a7_first_entry_fixup(uint32 *p_next) {`
 

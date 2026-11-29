@@ -54,8 +54,10 @@ d_tick 越界、B 唤醒次数不够，四种坏法都必须判 FAIL。
 - QEMU 是 L2 载体，不是真硅（`docs/验证载体分级.md`）。
 - MPU（A-profile 本来没有）/ MMU 按任务分页 / FPU / 文件系统全关（见
   `board/imx6ull_100ask/arkrtos_board_config.h`）——「这一档不测」不是「跑过了」。
-- 特权分离只到「有 User 任务、能发 SVC、帧能回」这一步：每任务独立 SVC 栈、
-  用户态故障回收（UNDEF/ABT 杀任务而不是 wfi）仍是后续档，不在这里判。
+- 每任务独立异常栈已在这一档判：横幅 `[ark] tstack` 报出每任务栈顶地址，门禁
+  判「互不重复、8 字节对齐、区间不重叠」；`[U]/[F]` 行报各自的水位线，判
+  「0 < 水位线 < 4096」。MMU 按任务页表（用户态内存隔离）与 VFP 现场保存
+  仍是后续档，不在这里判。
 
 用法
 ----
@@ -108,6 +110,7 @@ MIN_A_ROUNDS = 6        # 至少 6 轮 A 打印
 MIN_B_WAKES = 5         # 至少 5 次真实切换
 MIN_U_ROUNDS = 5        # 用户态档至少 5 轮 [U] 打印
 MIN_F_ALIVE = 2         # 故障回收档至少要看到 2 次 [F] alive（任务真活过来了）
+TRAP_STACK_BYTES = 4096 # 每任务异常栈容量（arkrtos_port.c 的 A7_TRAP_STACK_WORDS*4）
 
 FAILURES = []
 
@@ -140,6 +143,46 @@ def find_gcc(toolchain):
 
 def _ints(text, pattern):
     return [int(v) for v in re.findall(pattern, text)]
+
+def _trap_stack_bases(text):
+    """解析 `[ark] tstack a=.. b=.. u=.. f=.. idle=..`，返回 {key: 栈顶地址}；
+    行不存在返回 None（= 没有证据，判红用）。"""
+    m = re.search(r"\[ark\] tstack((?: [a-z]+=[0-9A-Fa-f]+)+)", text)
+    if not m:
+        return None
+    return {k: int(v, 16) for k, v in re.findall(r"([a-z]+)=([0-9A-Fa-f]+)", m.group(1))}
+
+def _trap_stack_problems(text):
+    """每任务异常栈的结构判据（内核档/用户态档共用）。
+
+    三类坏法都要判红：
+      - 没有 `[ark] tstack` 行：等于没有证据，不能靠「看起来没崩」；
+      - 地址重复：又退回「全局一块栈」，跨任务的 C 段仍会互相覆盖；
+      - 地址未对齐 / 区间重叠：两块栈在物理上咬在一起，等于没有分开。
+    """
+    problems = []
+    bases = _trap_stack_bases(text)
+    if bases is None:
+        problems.append("缺 [ark] tstack 行（每任务异常栈地址没有证据）")
+        return problems
+    if len(bases) < 3:
+        problems.append("tstack 只报了 %d 块（至少 a/b/idle）" % len(bases))
+    vals = [v for _, v in sorted(bases.items())]
+    if len(set(vals)) != len(vals):
+        problems.append("tstack 地址有重复（退回全局一块栈）：%s"
+                        % ", ".join("%s=%08X" % kv for kv in sorted(bases.items())))
+    for k, v in sorted(bases.items()):
+        if v == 0:
+            problems.append("tstack %s 地址为 0（没分配）" % k)
+        elif v % 8 != 0:
+            problems.append("tstack %s=%08X 不是 8 字节对齐（AAPCS 栈对齐被破坏）"
+                            % (k, v))
+    tops = sorted(vals)
+    for lo, hi in zip(tops, tops[1:]):
+        if hi - lo < TRAP_STACK_BYTES:
+            problems.append("tstack 区间重叠：%08X 与 %08X 间距 %d < %d"
+                            % (lo, hi, hi - lo, TRAP_STACK_BYTES))
+    return problems
 
 
 def judge(text):
@@ -195,6 +238,8 @@ def judge(text):
             problems.append("d_ms 越界 %s，应在 [%d, %d]（毫秒换算不准）"
                             % (off[:6], ROUND_MS - DMS_TOL, ROUND_MS + DMS_TOL))
 
+    problems.extend(_trap_stack_problems(text))
+
     return problems
 
 
@@ -205,6 +250,7 @@ def _synthetic(a_rounds=8, b_wakes=7, d_tick=1014, d_ms=507,
         "",
         "[ark] mcimx6ul-evk cortex-a7 bring-up",
         "[ark] task_a=1 task_b=2 sem=19922944 sysclk=62500000 tick_us=500",
+        "[ark] tstack a=8020A000 b=8020B000 idle=80209000",
     ]
     for r in range(a_rounds):
         dt = 0 if r == 0 else d_tick
@@ -241,16 +287,17 @@ def judge_priv(text):
     tag = "user-task: "
 
     rows = re.findall(r"\[U\] round=(\d+) mode=user svc_from_user=(\d+) "
-                      r"svc_self=(\d+) ms=(\d+)", text)
+                      r"svc_self=(\d+) tstack=(\d+) ms=(\d+)", text)
     if len(rows) < MIN_U_ROUNDS:
         problems.append(tag + "[U] 打印只有 %d 轮 < %d（User 任务没跑够窗口）"
                         % (len(rows), MIN_U_ROUNDS))
         return problems
 
-    rounds = [int(r) for r, _, _, _ in rows]
-    svcs = [int(v) for _, v, _, _ in rows]
-    selfs = [int(v) for _, _, v, _ in rows]
-    mss = [int(v) for _, _, _, v in rows]
+    rounds = [int(r) for r, _, _, _, _ in rows]
+    svcs = [int(v) for _, v, _, _, _ in rows]
+    selfs = [int(v) for _, _, v, _, _ in rows]
+    tstk = [int(v) for _, _, _, v, _ in rows]
+    mss = [int(v) for _, _, _, _, v in rows]
 
     if rounds != list(range(len(rows))):
         problems.append(tag + "轮次不连续：%s" % rounds[:8])
@@ -280,6 +327,27 @@ def judge_priv(text):
         problems.append(tag + "ms 读数不单调：%s" % mss[:8])
     if mss[-1] <= 0:
         problems.append(tag + "ms 读数全为 0（SVC 时间没取到）")
+
+    # ---- 每任务异常栈的水位线（运行期证据，与横幅里的地址互补）----
+    # tstack = 本任务那块 4 KB 异常栈的历史最深用量（字节）。0 = 从没用过
+    # （trap C 段没跑在本任务自己的栈上），顶到 4096 = 可能已经溢出。
+    if any(v <= 0 for v in tstk):
+        problems.append(tag + "[U] tstack 出现非正值 %s（本任务的异常栈没被用过）"
+                        % tstk[:8])
+    elif any(v >= TRAP_STACK_BYTES for v in tstk):
+        problems.append(tag + "[U] tstack 顶到 %d（>= %d，异常栈可能已溢出）"
+                        % (max(tstk), TRAP_STACK_BYTES))
+    if tstk != sorted(tstk):
+        problems.append(tag + "[U] tstack 水位线不单调：%s" % tstk[:8])
+
+    # task_f 的异常栈同理：故障回收的 C 段（含打印）必须跑在它自己那块上。
+    ftstk = [int(v) for v in re.findall(
+        r"\[F\] (?:enter faults=0|alive faults=\d+) tstack=(\d+)", text)]
+    if not ftstk:
+        problems.append(tag + "缺少 [F] 的 tstack 读数（故障路径的异常栈没证据）")
+    elif any(v <= 0 or v >= TRAP_STACK_BYTES for v in ftstk):
+        problems.append(tag + "[F] tstack 读数越界：%s（应在 0 < t < %d）"
+                        % (ftstk[:8], TRAP_STACK_BYTES))
 
     # ---- 用户态故障回收 ----
     faults = re.findall(r"\[A7 FAULT\] task=(\d+) kind=(\d+) pc=([0-9A-Fa-f]+) "
@@ -317,27 +385,42 @@ def _synthetic_priv(u_rounds=8, svc_step=2, ms_base=12, drop_u=False,
                     svc_global_step=3, svc_global_reset=False,
                     ms_desc=False, fatal=False, fault_count=1,
                     fault_psr="60000010", fault_kind=1, alive_lines=8,
-                    alive_val=1, enter_lines=1, recover_failed=False):
+                    alive_val=1, enter_lines=1, recover_failed=False,
+                    tstack_dup=False, tstack_zero=False, tstack_full=False,
+                    drop_tstack=False):
     text = _synthetic(a_rounds=u_rounds, b_wakes=u_rounds - 1, fatal=fatal)
     if drop_u:
         return text
     lines = text.splitlines()
+    # 用户态档的横幅多两行读数：5 块异常栈地址（a/b/u/f/idle）。
+    lines = [ln for ln in lines if not ln.startswith("[ark] tstack")]
+    if not drop_tstack:
+        a_addr, b_addr = 0x8020A000, 0x8020B000
+        if tstack_dup:
+            a_addr = b_addr
+        lines.append("[ark] tstack a=%08X b=%08X u=%08X f=%08X idle=%08X"
+                     % (a_addr, b_addr, 0x8020C000, 0x8020D000, 0x80209000))
     if enter_lines:
-        lines.append("[F] enter faults=0")
+        lines.append("[F] enter faults=0 tstack=%d" % (0 if tstack_zero else 96))
     for _ in range(fault_count):
         lines.append("[A7 FAULT] task=4 kind=%d pc=8000B5AC psr=%s lr=8000B3E0 "
                      "usp=802068D0" % (fault_kind, fault_psr))
     if recover_failed:
         lines.append("[A7 FAULT] recover failed")
     for _ in range(alive_lines):
-        lines.append("[F] alive faults=%d" % alive_val)
+        lines.append("[F] alive faults=%d tstack=%d" % (alive_val,
+                                                        0 if tstack_zero else 132))
     for r in range(u_rounds):
         ms = (u_rounds - r) * 507 if ms_desc else r * 507
         # svc_from_user 用与 svc_self 不同的步长：真实镜像里全局数被故障用例
         # task_f 的 task_wait 搅动，判据不能因此判红（这条就是回归保护）。
         gsvc = 0 if (svc_global_reset and r == u_rounds - 1) else r * svc_global_step
-        lines.append("[U] round=%d mode=user svc_from_user=%d svc_self=%d ms=%d"
-                     % (r, gsvc, r * svc_step, ms + ms_base))
+        # 水位线随轮次单调涨到 320 字节，封顶 4096（tstack_full 用来越界）。
+        tw = 4096 if tstack_full else (88 + min(r, 4) * 58)
+        if tstack_zero:
+            tw = 0
+        lines.append("[U] round=%d mode=user svc_from_user=%d svc_self=%d "
+                     "tstack=%d ms=%d" % (r, gsvc, r * svc_step, tw, ms + ms_base))
     return "\n".join(lines) + "\n"
 
 
@@ -385,6 +468,10 @@ def self_check():
         ("回收后任务没活", _synthetic_priv(alive_lines=0)),
         ("faults 计数被重置", _synthetic_priv(alive_val=2)),
         ("recover failed", _synthetic_priv(recover_failed=True)),
+        ("缺 tstack 横幅", _synthetic_priv(drop_tstack=True)),
+        ("tstack 地址重复（退回全局一块）", _synthetic_priv(tstack_dup=True)),
+        ("tstack 水位线为 0（栈没被用）", _synthetic_priv(tstack_zero=True)),
+        ("tstack 水位线顶满", _synthetic_priv(tstack_full=True)),
     ]
     caught = sum(1 for _, text in priv_cases if judge_priv(text))
     if caught != len(priv_cases):

@@ -164,6 +164,10 @@ static void task_u(void)
          * （get_time_ms + task_wait）。门禁判的就是这一列。 */
         arkrtos_board_puts(" svc_self=");
         arkrtos_board_putu(arkrtos_port_svc_user_count_task(s_u_tid));
+        /* 异常栈水位线（历史最深字节数）：证明「每次 SVC 的 C 段跑在本任务
+         * 自己那块 4 KB 上」，并且离顶满还有多远。门禁判 0 < tstack < 4096。 */
+        arkrtos_board_puts(" tstack=");
+        arkrtos_board_putu(arkrtos_port_trap_stack_watermark(s_u_tid));
         arkrtos_board_puts(" ms=");
         arkrtos_board_putu(arkrtos_get_time_ms());
         arkrtos_board_puts("\n");
@@ -183,6 +187,9 @@ static void task_u(void)
  * 必须是静态量：任务重启会由 arkrtos_task_stack_init() 重建栈帧，
  * 任务里的局部变量会回到初值，只有静态区不受影响。 */
 static volatile uint32 s_f_faulted = 0u;
+
+/* task_f 的任务号：与 s_u_tid 同理，注册后写入，任务体读自己的异常栈水位线。 */
+static volatile int32 s_f_tid = -1;
 
 /**
 * @brief 任务 F：用户态故意执行一条未定义指令，验证「故障回收而非停机」
@@ -206,6 +213,8 @@ static void task_f(void)
 
         arkrtos_board_puts("[F] enter faults=");
         arkrtos_board_putu(arkrtos_port_user_fault_count());
+        arkrtos_board_puts(" tstack=");
+        arkrtos_board_putu(arkrtos_port_trap_stack_watermark(s_f_tid));
         arkrtos_board_puts("\n");
 
         /* A32 未定义指令（UDiv 之类没有，udf 是架构里保证 UNDEF 的那条）。 */
@@ -220,6 +229,8 @@ static void task_f(void)
     {
         arkrtos_board_puts("[F] alive faults=");
         arkrtos_board_putu(arkrtos_port_user_fault_count());
+        arkrtos_board_puts(" tstack=");
+        arkrtos_board_putu(arkrtos_port_trap_stack_watermark(s_f_tid));
         arkrtos_board_puts("\n");
 
         arkrtos_task_wait(1000u);
@@ -299,6 +310,7 @@ int main(void)
     if(id_f > 0)
     {
         arkrtos_task_table[id_f - 1].is_priv = 0u;
+        s_f_tid = id_f;
     }
 #endif
 
@@ -327,6 +339,25 @@ int main(void)
     arkrtos_board_putu(arkrtos_port_get_system_clock());
     arkrtos_board_puts(" tick_us=");
     arkrtos_board_putu(ARKRTOS_TICK_PERIOD_US);
+    arkrtos_board_puts("\n");
+
+    /* 每任务异常栈的栈顶地址：门禁判「四个任务四块不同的物理栈」。
+     * 这是结构证据，与运行期水位线互补：水位线证明「在用」，地址证明
+     * 「不是同一块」。 */
+    arkrtos_board_puts("[ark] tstack a=");
+    arkrtos_board_puthex(arkrtos_port_trap_stack_base(id_a));
+    arkrtos_board_puts(" b=");
+    arkrtos_board_puthex(arkrtos_port_trap_stack_base(id_b));
+#if (ARKRTOS_USE_PRIV == 1)
+    arkrtos_board_puts(" u=");
+    arkrtos_board_puthex(arkrtos_port_trap_stack_base(id_u));
+#endif
+#if (ARKRTOS_USE_PRIV == 1) && (ARKRTOS_USE_A7_USER_FAULT == 1)
+    arkrtos_board_puts(" f=");
+    arkrtos_board_puthex(arkrtos_port_trap_stack_base(id_f));
+#endif
+    arkrtos_board_puts(" idle=");
+    arkrtos_board_puthex(arkrtos_port_trap_stack_base(0));
     arkrtos_board_puts("\n");
 
     arkrtos_start_idle();

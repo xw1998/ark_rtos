@@ -416,6 +416,130 @@ uint8 arkrtos_port_in_isr(void)
  * 只要不与真实使用中的保留字冲突 —— 保留字在运行期恒为 0。 */
 #define A7_BOOT_MAGIC   0x00A7B007u
 
+/* ============================================================
+ * 每任务异常栈（SVC / IRQ / ABT / UNDEF 的 C 段运行栈）
+ * @details **为什么需要专用栈**（踩出来的）：异常帧建在任务栈顶，帧基址
+ *          以下的空间在 User 任务里正是用户栈的生长区。若 a7_trap_c()
+ *          直接接着帧基址往下压自己的 C 帧（SVC 服务、中断分发、调度都是
+ *          几百字节），就会覆盖用户任务已压栈的局部变量与返回地址，异常
+ *          返回后用户代码跳到垃圾地址（实测 UNDEF）。所以入口把 sp 换到
+ *          这块栈再进 C，C 返回帧指针后再换回来（A7_EXIT 需要 sp = 帧基址）。
+ *
+ *          **为什么逐任务**：全局单块会把「不可重入」升级成一条跨任务的
+ *          隐含约束 —— 只要某条路径允许「任务 A 的异常 C 段被切到任务 B」
+ *          （故障回收里 arkrtos_sched_activate() 就是这种），B 的异常帧就会
+ *          压在 A 还在用的那块 C 栈上，冲掉 A 的返回地址。逐任务后约束退化
+ *          为「同一任务不重入」，而入口第一件事是 cpsid if，单核下天然成立。
+ *
+ *          **选择时机**：入口宏只做 `ldr r2,=a7_trap_stack_cur; ldr sp,[r2]`
+ *          —— 此刻还没有可用的 C 栈，读不了任务表。指针由两条**出口**按
+ *          「即将恢复的那个任务」同步：a7_switch_inline()（任务上下文切换）
+ *          与 a7_trap_c()（异常出口结算）。复位后到第一次切换之间指针默认
+ *          指向 idle 块，那时只有 main 上下文会异常，用哪块都正确。
+ *
+ *          **水位线**：池子在 arkrtos_port_irq_init() 里整体填图案，之后
+ *          按「从池底往上第一处非图案」反推历史最深用量，见
+ *          arkrtos_port_trap_stack_watermark()。填充放在初始化而不是异常路径：
+ *          4 KB 一次写进千条 store，在 62.5 MHz 上是几十微秒，不能放进
+ *          中断延迟里。图案只在真正被写到的位置被破坏，因此反推得到的是
+ *          **历史最坏**用量，不是「此刻」用量。
+ *
+ *          **容量**：实测 SVC 服务 + 调度 + 栈守护扫描最深约 1 KB，4 KB 留
+ *          4 倍余量。池子 32 × 4 KB = 128 KB .bss（ker 链接断言 __bss_end <=
+ *          KERNEL_RAM 覆盖它，KERNEL_RAM 约 7.9 MB）。
+ *
+ *          **已知边界**：tid 复用时水位线不清零，读数是上一任任务与本任的
+ *          最大值（上界，不会低估）；栈守护（ARKRTOS_USE_STACK_GUARD）只扫
+ *          任务栈与 idle 栈，不扫这块。
+ * ============================================================ */
+#define A7_TRAP_STACK_WORDS   1024u                 /* 4 KB / 任务 */
+#define A7_TRAP_STACK_PATTERN 0xA7C0DE01u           /* 水位线图案（非 0、非指针形状） */
+
+static uint32 s_trap_stack_pool[ARKRTOS_TASK_MAX_NUM][A7_TRAP_STACK_WORDS]
+    __attribute__((aligned(8)));
+static uint32 s_trap_stack_idle[A7_TRAP_STACK_WORDS] __attribute__((aligned(8)));
+
+/* 入口宏直接读这个指针（见 arkrtos_context.S）。默认 idle 块。 */
+uint32 *a7_trap_stack_cur = &s_trap_stack_idle[A7_TRAP_STACK_WORDS];
+
+/**
+* @brief 池子整体填图案（水位线基线）
+* @details 只在初始化调用一次；之后任何写入都会破坏图案，从而留下水位线。
+*/
+static void a7_trap_stack_pool_init(void)
+{
+    uint32 i;
+    uint32 j;
+
+    for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        for(j = 0u; j < A7_TRAP_STACK_WORDS; j++)
+        {
+            s_trap_stack_pool[i][j] = A7_TRAP_STACK_PATTERN;
+        }
+    }
+    for(j = 0u; j < A7_TRAP_STACK_WORDS; j++)
+    {
+        s_trap_stack_idle[j] = A7_TRAP_STACK_PATTERN;
+    }
+}
+
+/**
+* @brief 把异常 C 段栈切到 tid 对应的那一块（0 / 越界 = idle 块）
+* @param tid 即将恢复的任务号（arkrtos_current_task_id 的口径，0 = idle）
+* @details 只在两条出口调用，且调用时**已经不在**目标任务的异常栈上：
+*          正要返回它，或被切到它。因此不需要任何重入保护。
+*/
+static void a7_trap_stack_select(int32 tid)
+{
+    if((tid > 0) && ((uint32)tid <= (uint32)ARKRTOS_TASK_MAX_NUM))
+    {
+        a7_trap_stack_cur = &s_trap_stack_pool[tid - 1][A7_TRAP_STACK_WORDS];
+    }
+    else
+    {
+        a7_trap_stack_cur = &s_trap_stack_idle[A7_TRAP_STACK_WORDS];
+    }
+}
+
+/**
+* @brief 该任务的异常栈顶地址（0 / 越界 = idle 块的栈顶）
+* @details 用于门禁证明「每个任务用的是不同的物理栈」，不参与调度。
+*/
+uint32 arkrtos_port_trap_stack_base(int32 tid)
+{
+    if((tid > 0) && ((uint32)tid <= (uint32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return (uint32)(unsigned long)&s_trap_stack_pool[tid - 1][A7_TRAP_STACK_WORDS];
+    }
+
+    return (uint32)(unsigned long)&s_trap_stack_idle[A7_TRAP_STACK_WORDS];
+}
+
+/**
+* @brief 该任务异常栈的历史最深用量（字节；0 = 从没用过）
+* @details 从池底往上找第一处非图案字：它以下的字数就是最深用量。容量不足
+*          时返回值会顶到 A7_TRAP_STACK_WORDS*4，门禁据此判红。
+*/
+uint32 arkrtos_port_trap_stack_watermark(int32 tid)
+{
+    uint32 *p_base;
+    uint32 k = 0u;
+
+    if((tid <= 0) || ((uint32)tid > (uint32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return 0u;
+    }
+
+    p_base = &s_trap_stack_pool[tid - 1][0];
+    while((k < A7_TRAP_STACK_WORDS) && (p_base[k] == A7_TRAP_STACK_PATTERN))
+    {
+        k++;
+    }
+
+    return (uint32)((A7_TRAP_STACK_WORDS - k) * 4u);
+}
+
 uint32 arkrtos_port_syscall_num(void *p_exc_ctx)
 {
     uint32 *p_frame = (uint32 *)p_exc_ctx;
@@ -563,8 +687,14 @@ uint32 *a7_switch_inline(uint32 *frame)
     next_sp = arkrtos_sched_activate(next, (unsigned long)frame);
     if(next_sp == 0ul)
     {
+        /* activate 拒绝（任务号越界）或 idle 栈尚未捕获：不换帧，留在原
+         * 上下文，异常栈指针也**不动** —— 它仍指向当前正在跑的这块。 */
         return frame;
     }
+
+    /* 已经决定换到 next 上跑：异常栈同步到 next（切过去之后来的第一个异常
+     * 用它）。必须在返回前做，入口宏没有 C 栈可用、读不了任务表。 */
+    a7_trap_stack_select(arkrtos_current_task_id);
 
     /* 首入改写共用 a7_first_entry_fixup()：trap 出口结算也调它，两条路径
      * 才不会一条改一条不改（见函数注释）。 */
@@ -1413,6 +1543,11 @@ uint32 *a7_trap_c(uint32 *frame, uint32 kind)
      *   2) 不需要切换（调度器认为「下一个还是它自己」）→ 原样返回的帧 ——
      *      故障回收就地重建的正是这种情况。
      * 对普通陷阱帧是空操作（保留字为 0），所以放在唯一出口最省心。 */
+    /* 异常栈同步到最后决定恢复的那个任务：切换落地时是 next，没切换时就是
+     * 自己（同值重设，无副作用）。放在首入改写旁边，保证「返回哪块帧」与
+     * 「下次从哪块 C 栈起跑」永远成对更新。 */
+    a7_trap_stack_select(arkrtos_current_task_id);
+
     frame = a7_first_entry_fixup(frame);
     return frame;
 }
@@ -1483,6 +1618,12 @@ static void a7_gic_enable_irq(uint32 irq)
 void arkrtos_port_irq_init(void)
 {
     extern char a7_vectors[];
+
+    /* 异常栈池先建基线：图案填好之后，任何一次异常 C 段都会在池子里留下
+     * 水位线（见 arkrtos_port_trap_stack_watermark 的注释）。放在这一层而
+     * 不是异常路径：4 KB × 33 块一次性填充，几十毫秒级的初始化开销，
+     * 绝不能进中断延迟。 */
+    a7_trap_stack_pool_init();
 
     a7_vbar_write((uint32)(unsigned long)a7_vectors);
     __asm__ volatile("isb" ::: "memory");

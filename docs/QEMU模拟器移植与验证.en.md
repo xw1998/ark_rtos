@@ -6131,7 +6131,146 @@ both tiers report `QEMU-A7-KERNEL-GATE OK`.
 
 ### 18.7 Next
 
-- Per-task SVC/trap stacks (still the global 4 KB `a7_trap_stack`);
+- Per-task SVC/trap stacks — **done on 2026-11-30, see §19**;
 - Per-task MMU tables (the gap in §18.6 item 2);
 - VFP/NEON context save;
 - ARM EABI sections + musl dynamic loading (the next step toward the Linux ABI).
+
+## 19. Cortex-A7 per-task trap stacks: turning "non-reentrant" from a cross-task constraint back into a per-task one
+
+### 19.1 Why one global block is not enough
+
+The exception entry switches sp to a **dedicated** C stack before calling
+`a7_trap_c()` (reason at the end of `arkrtos_context.S`: the exception frame sits on
+top of the task stack and, for a User task, the space below the frame base is exactly
+where the *user* stack grows; pushing a C frame there overwrites the user locals and
+return addresses — observed as `UNDEF` after the exception return, with pc landing in
+another stack region). Until §18 that block was **one global 4 KB buffer**
+(`a7_trap_stack`), safe only under "there is never more than one exception C session
+in flight".
+
+That assumption stopped holding after §18: fault recovery goes through
+`arkrtos_cpu_fault_handler()`, which calls `arkrtos_sched_activate()` and therefore
+**switches to another task while task A's trap C session has not returned yet**. When
+B traps, its C frame lands on top of the block A is still using and destroys A's
+return address; when A is resumed, `rfeia` restores garbage. This is not theoretical:
+one global block upgraded "non-reentrant" into a **cross-task** constraint, and this
+port provides no mechanism that guarantees cross-task safety.
+
+### 19.2 Mechanism: one pointer plus two exits
+
+- **The entry does no decision making**. In `A7_TRAP_XMODE` / `A7_TRAP_LOCAL`
+
+  ```asm
+  ldr sp, =a7_trap_stack_top
+  ```
+
+  becomes
+
+  ```asm
+  ldr r2, =a7_trap_stack_cur
+  ldr sp, [r2]
+  ```
+
+  The reason is hard: at that instant the frame has just been built on the task stack,
+  no C stack is available yet, the task table cannot be read and no function can be
+  called (any call would immediately use sp). So "which block" must be computed
+  **ahead of time**.
+- **The pointer is synchronised at two exits** (`arkrtos_port.c`):
+  - `a7_switch_inline()`: after `arkrtos_sched_activate()` has decided to switch to
+    `next` and before returning the new frame, it calls
+    `a7_trap_stack_select(arkrtos_current_task_id)`;
+  - `a7_trap_c()`: after the exit settlement (which may land a pending switch, or may
+    already have switched tasks through fault recovery) and before
+    `a7_first_entry_fixup()`, the same call runs.
+  Both run at a moment when the CPU is no longer on the target task's trap stack, so
+  no reentrancy protection is needed (the entry's first instruction is `cpsid if`; on a
+  single core the trap C session is naturally non-reentrant).
+- **Default after reset**: `a7_trap_stack_cur` is initialised to the idle block at its
+  definition; only the main context can trap between reset and the first switch, and
+  any block is correct there.
+- **Pool**: `s_trap_stack_pool[ARKRTOS_TASK_MAX_NUM][1024]` (4 KB per task, 8-byte
+  aligned) plus one idle block. 32 tasks × 4 KB = 128 KB of `.bss`, covered by the
+  link assertion `__bss_end <= KERNEL_RAM_BASE + KERNEL_RAM_SIZE` (~7.9 MB).
+- **Watermark**: the pool is filled with the pattern `0xA7C0DE01` in
+  `arkrtos_port_irq_init()`; any trap C session destroys the pattern exactly where it
+  writes, and `arkrtos_port_trap_stack_watermark(tid)` scans upwards from the pool
+  bottom for the first non-pattern word to derive the **historical worst-case** usage.
+  The fill lives in init, not on the trap path: 4 KB × 33 blocks of stores is tens of
+  milliseconds at 62.5 MHz and must never enter interrupt latency.
+- **Compared with Linux**: Linux on ARM does not use per-task exception stacks either —
+  it uses **per-CPU** IRQ/abort/SVC-mode stacks, because Linux never switches tasks
+  inside the exception; the switch happens only at the very end of the return path.
+  Ark's fault recovery **does** switch tasks inside the exception (A-profile has no
+  PendSV, so "which frame to restore" must be computed on the spot), which is why
+  per-task is the correct minimum cost here. Moving the switch out of the fault path
+  would require inventing a PendSV equivalent on A-profile and belongs to a later
+  redesign.
+
+### 19.3 Measured readings (2026-11-30, 15 s, PRIV=1, `-icount shift=3`)
+
+```
+[ark] tstack a=802069A0 b=802079A0 u=802089A0 f=802099A0 idle=802059A0
+[U] round=0 mode=user svc_from_user=0 svc_self=0 tstack=188 ms=14
+[F] enter faults=0 tstack=188
+[A7 FAULT] task=4 kind=1 pc=8000B70C psr=60000010 lr=8000B4FC usp=80227960
+[F] alive faults=1 tstack=248
+[U] round=1 mode=user svc_from_user=3 svc_self=2 tstack=188 ms=521
+...
+[U] round=10 mode=user svc_from_user=25 svc_self=20 tstack=188 ms=5085
+```
+
+- Every pair of stack tops differs by 0x1000 = 4096 bytes, exactly the block size, so
+  the blocks **do not overlap**; all addresses are 8-byte aligned (the AAPCS stack
+  alignment requirement).
+- Watermarks: `task_u`'s SVC C session reaches **188 bytes**, `task_f`'s fault C
+  session (including one full line of context printing) reaches **248 bytes**; capacity
+  is 4096, i.e. more than 16× headroom. This is far below the earlier comment's "about
+  1 KB" estimate, because that estimate also counted the stack-guard scan, which is not
+  on this chain (it scans task stacks and the idle stack).
+- `tstack` stays constant (it is not "current usage"), confirming the reading really is
+  the historical worst case.
+
+### 19.4 Gate (`tools/qemu_a7_kernel_gate.py`)
+
+Structural evidence and runtime evidence are checked separately; neither is optional:
+
+| Check | Meaning | Degradation |
+| --- | --- | --- |
+| banner `[ark] tstack` present | without it there is no evidence | fail |
+| addresses all distinct | a repeat means "back to one global block" | fail |
+| addresses 8-byte aligned | broken alignment breaks the AAPCS stack check | fail |
+| adjacent addresses ≥ 4096 apart | closer means overlapping ranges | fail |
+| `[U]` watermark `0 < t < 4096` | 0 = that task's stack was never used | fail |
+| `[U]` watermark non-decreasing | a drop means the pattern was refilled | fail |
+| `[F]` watermark `0 < t < 4096` | the fault path must also use the task's own block | fail |
+
+`self_check()` gained 4 degenerations — missing banner, duplicate addresses, zero
+watermark, full watermark — each of which must fail; the good log and the
+"global `svc_from_user` was disturbed" regression guard must pass.
+
+### 19.5 Boundaries (what this must not be read as)
+
+1. **It is not stack-overflow protection**: the watermark is diagnostics; hitting the
+   cap can only be detected after the fact. There is no guard page (the A7 MMU currently
+   maps every segment read/write; adding an inaccessible guard page requires per-task
+   page tables). "4 KB per task and silently trample the neighbour on overflow" is
+   memory corruption on real silicon: the gate can catch the reading but not the
+   corruption.
+2. **Watermarks are not reset when a tid is reused**: the reading is the max over the
+   previous and current occupant — an upper bound, never an underestimate.
+3. **Still one address space**: per-task only means "physically different stacks", not
+   isolation. A user task that can write arbitrary memory (which it still can, see
+   §18.6 item 2) can still trample another task's trap stack.
+4. **"The trap C session cannot reenter" is unchanged**: it is still protected by
+   `cpsid if` per task; that did not change and does not need to.
+5. The 4 KB capacity is 16× the measured 188/248 bytes. Adding VFP context save does not
+   change call depth, but if `a7_fatal()` printing is later extended to a full stack
+   backtrace, the number must be re-measured.
+
+### 19.6 Next
+
+- Per-task MMU tables (§18.6 item 2): also add an inaccessible guard page under every
+  trap stack, upgrading "watermark diagnostics" to "overflow faults immediately";
+- VFP/NEON context save;
+- ARM EABI sections + musl dynamic loading.

@@ -61,6 +61,17 @@ uint32_t arkrtos_port_svc_user_count_task(int32_t tid);
  * 关闭时恒返回 0。语义与边界见 docs/QEMU模拟器移植与验证.md §18。 */
 uint32_t arkrtos_port_user_fault_count(void);
 
+/* ---- 每任务异常栈（SVC/IRQ/ABT/UNDEF 的 C 段运行栈）----
+ * `arkrtos_port_trap_stack_base(tid)`：该任务的异常栈顶地址（tid 0/越界
+ * = idle 块）。门禁用它证明「每个任务用的是不同的物理栈」，不参与调度。
+ *
+ * `arkrtos_port_trap_stack_watermark(tid)`：该异常栈的历史最深用量（字节，
+ * 0 = 从没用过）。池子在初始化时填图案、异常 C 段写到哪里就破坏到哪里，
+ * 所以这是**历史最坏**用量而不是此刻用量；返回 A7_TRAP_STACK_WORDS*4
+ * 表示可能已经顶满（门禁据此判红）。见 arkrtos_port.c 的池子注释。 */
+uint32_t arkrtos_port_trap_stack_base(int32_t tid);
+uint32_t arkrtos_port_trap_stack_watermark(int32_t tid);
+
 /* ---- i.MX GPT 周期定时器 ---- */
 #define A7_GPT1_BASE        0x02098000u
 #define A7_GPT1_IRQ         55u
