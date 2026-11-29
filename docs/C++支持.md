@@ -107,10 +107,10 @@ ERR_NOMEM / ERR_FULL`），**不会停机**——停机语义只属于编译器�
 |---|---|---|
 | LoongArch64（`example/qemu_loongarch64/start.S`） | **已接** | 清 `.bss` 之后、`main` 之前遍历 `__init_array_start..__init_array_end`；空槽（0）与老式 `.ctors` 的 `-1` 结束标记都收；游标用 `$s0/$s1`（被调用者保存寄存器） |
 | ARM（armcc / armclang） | **已接** | C 库初始化 `__main` 做同一件事，走 `.init_array` |
-| RISC-V 32（`example/qemu_riscv32`） | 未接 | 链接脚本里没有 `__init_array_*` 符号。要接：链接脚本加 `KEEP(*(.init_array*))` 并给符号，`start.S` 里照 LA64 那段循环抄一遍（**顺序必须在清 `.bss` 之后**，构造器可能写静态变量） |
+| RISC-V 32（`example/qemu_riscv32`） | **已接** | `example/qemu_riscv32/link.ld.in` 第 34-40 行已给 `__init_array_start/end` 并 `KEEP(*(.ctors))` / `KEEP(*(.init_array))`；`example/qemu_riscv32/start.S` 第 52-68 行在清 `.bss` 之后遍历这段区间（跳过 0 与 `-1` 终止符）。U-52 用 RV32 的 `[cpp] ctor-runs=1` 读数实测确认 |
 
-验收判据不看"文档说接了"，看读数：QEMU 演示 `[cpp] ctor-runs=1 tag=0x55aa0001`
-——非 1 就说明构造器没跑或跑了两次。
+验收判据不看"文档说接了"，看读数：两个 QEMU 目标上的演示都是
+`[cpp] ctor-runs=1 tag=0x55aa0001` ——非 1 就说明构造器没跑或跑了两次。
 
 ## 六、`operator new` 的 asm 标签与 armcc / IAR 的限制
 
@@ -128,8 +128,15 @@ C++ 编译器调用的是**修饰名**：LP64 下 `operator new(size_t)` = `_Znw
   编译器下是明确缺席**，而不是留一份编不过的文件。那边用 C++ 就调
   `arkrtos_cpp_malloc()` / `arkrtos_cpp_free()`，或者自己实现 `operator new`
   转调它们（注意别与 libstdc++ 重复定义）。
-* 修饰名与指针宽度绑定：LP64 是 `_Znwm`，ILP32（RV32）是 `_Znwj`。实现里两组
-  都写了，用 `sizeof` 选，不假设"一定是 LP64"。
+* 修饰名与指针宽度绑定：LP64 是 `_Znwm` / `_ZdlPvm`，ILP32 是 `_Znwj` /
+  `_ZdlPvj`（`j` = `unsigned int` 的 `size_t`，**带尺寸的 delete 结尾也是 `j`
+  不是 `m`**）。实现里两组都写了，用 `sizeof` 选，不假设"一定是 LP64"。
+  这条不是推的：U-52 第一次为 RV32 构建时，链接器报
+  `undefined reference to 'operator delete(void*, unsigned int)'`，
+  查出来是本模块与宿主用例都把 ILP32 的带尺寸 delete 写成了 `_ZdlPvm`；
+  两边错得一样，所以在 32 位宿主上一路自洽、只有真编 ILP32 交叉目标才暴露。
+  现在 `cpp_gate.py` 的 `symbols-rv32` 判据把"ILP32 名字齐、LP64 名字一个都
+  不许有"钉住了。
 
 ## 七、不提供的东西（明确取舍，不是遗漏）
 
@@ -165,6 +172,27 @@ C++ 编译器调用的是**修饰名**：LP64 下 `operator new(size_t)` = `_Znw
 ⑦ `new[]`/`delete[]`；⑧ 构造期登记了两条析构（全局对象 + 函数内静态对象）；
 ⑨ 逆序跑掉两条、表清空、全局析构执行一次；⑩ 走到结尾（没中途停机）。
 
+### QEMU RISC-V 32（`make -f example/qemu_riscv32/Makefile USE_CPP=1`）
+
+同一份 `example/cpp_demo/cpp_demo.cpp`（U-52 起由两个架构共用），十行读数与
+上面 LA64 **逐字节相同**：
+
+```
+[cpp] ctor-runs=1 tag=0x55aa0001
+[cpp] vcall area=42 kind=7
+[cpp] guarded area=2 calls=2
+[cpp] heap rc=1 total=4096 used=0 maxfree=4088
+[cpp] new ok=1 area=42 used=24
+[cpp] delete used=0 maxfree=4088
+[cpp] newarr sum=46
+[cpp] atexit pending=2
+[cpp] atexit ran=2 pending=0 dtor-runs=1
+[cpp] done
+```
+
+这一档的价值不在"多跑一个目标"，而在把 ILP32 的修饰名真编出来过一遍：`nm`
+能看到 `_Znwj` / `_Znaj` / `_ZdlPvj`，且 `_Znwm` / `_ZdlPvm` 一个都没有。
+
 ### 宿主用例（两档）
 
 `kernelsrc/tests/test_cpp_host.c`：堆 512 / atexit 4 档 **89 checks**，堆 0 /
@@ -185,7 +213,9 @@ atexit 0 档 **18 checks**，`-Wall -Wextra -Werror` 零告警。失败路径（
 | `headers-cxx` | 89 个公共头合成一个 TU，g++（`-std=c++14`）与 gcc（`-std=gnu11`）各编一遍 |
 | `host-cases` | 宿主两档用例 |
 | `abi-guard` | `operator new` 一组只在 GNU/clang 下用 asm 标签；new 失败与纯虚调用走 `cpp_fatal` |
-| `default-build` / `cpp-build` | QEMU 实跑：默认档 0 条 `[cpp]`；开档十行读数**逐项等于预期值** |
+| `symbols-rv32` | ILP32 档编译，`nm` 里 `_Znwj` / `_ZdlPvj` 等齐全，LP64 名（`_Znwm` / `_ZdlPvm`）一个都没有 |
+| `default-build` / `cpp-build` | QEMU(la64) 实跑：默认档 0 条 `[cpp]`；开档十行读数**逐项等于预期值** |
+| `rv32-default` / `rv32-cpp` | QEMU(rv32) 同上：默认档 0 条 `[cpp]`，开档十行读数与 LA64 逐字节相同 |
 | `parser-selfcheck` | 好日志判绿；缺行 / 读数错 / atexit 表没清 / 关档混进 `[cpp]` 四种坏法全判红 |
 
 ## 九、已知限制（摘要）

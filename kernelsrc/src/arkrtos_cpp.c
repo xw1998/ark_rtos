@@ -543,8 +543,11 @@ typedef unsigned int cpp_size_t;
 #define CPP_MANGLE_NEWA     "_Znaj"
 #define CPP_MANGLE_DEL      "_ZdlPv"
 #define CPP_MANGLE_DELA     "_ZdaPv"
-#define CPP_MANGLE_DELSZ    "_ZdlPvm"
-#define CPP_MANGLE_DELASZ   "_ZdaPvm"
+/* 带尺寸的 delete 在 ILP32 上是 (void*, unsigned int) —— 尺寸形参同样是
+ * size_t，所以结尾是 j 不是 m。写错的名字链接期才会暴露（RV32 首次构建
+ * 就是这样抓到的：`undefined reference to operator delete(void*, unsigned int)`）。 */
+#define CPP_MANGLE_DELSZ    "_ZdlPvj"
+#define CPP_MANGLE_DELASZ   "_ZdaPvj"
 #endif
 
 #define CPP_ABI_NAME(name)  __asm__(name)

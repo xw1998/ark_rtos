@@ -94,6 +94,55 @@ LA64_ARCH = ["-march=loongarch64", "-mabi=lp64d", "-mstrict-align"]
 CPP_HEAP = 4096
 CPP_ATEXIT = 8
 
+# ---- RV32（U-52）：同一份 cpp_demo.cpp 的第二个架构 ----------------------
+# 这一档存在的意义不是"多跑一个目标"，而是把 ILP32 也就是 size_t 为 32 位
+# 时的 Itanium ABI 名字真编出来过一遍：`operator new` 在这里是 _Znwj 而不是
+# _Znwm，带尺寸 delete 是 _ZdlPvj 而不是 _ZdlPvm。写错了 LP64 构建永远发现
+# 不了，只有 ILP32 链接期才报 undefined reference —— 本轮就是这样抓到的。
+RV32_MK = "example/qemu_riscv32/Makefile"
+RV32_BUILD_DIR = os.path.join(ROOT, "build", "qemu_riscv32")
+RV32_ELF_NAME = "ark_qemu_rv32.elf"
+RV32_FALLBACKS = [
+    "D:/Artchip/luban-lite-master/toolchain/bin/riscv64-unknown-elf-gcc.exe",
+]
+RV32_QEMU_CANDIDATES = (
+    "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-riscv32.exe",
+)
+RV32_ARCH = ["-march=rv32imac", "-mabi=ilp32", "-mcmodel=medany", "-mno-relax"]
+# 与 example/qemu_riscv32/Makefile 的 INCLUDES 同源（本条只编 arkrtos_cpp.c，
+# 所以只要公共头 + 板级头 + 生成目录这几条）。
+RV32_INCLUDES = [
+    "-Ikernelsrc/include",
+    "-Iconfig",
+    "-Iboard/qemu_riscv32",
+    "-Ikernelsrc/port/riscv/rv32imac",
+    "-Ikernelsrc/components/mdk_trace",
+    "-Ikernelsrc/shell",
+    "-Ikernelsrc/shell/ark_shell",
+    "-Ikernelsrc/components/ark_vfs/include",
+    "-Ikernelsrc/components/ark_vfs/port",
+    "-Ikernelsrc/components/ark_vfs/src",
+    "-Ikernelsrc/fs",
+    "-Ikernelsrc/fs/littlefs",
+    "-Ikernelsrc/components/ark_softbus/include",
+    "-Ikernelsrc/components/ark_softbus/src",
+    "-Ikernelsrc/components/ark_softbus/port",
+]
+# ILP32 上必须存在的 ABI 名字（j = unsigned int 的 size_t）。
+RV32_ABI_SYMBOLS = [
+    "__cxa_pure_virtual",
+    "__cxa_atexit",
+    "__cxa_guard_acquire",
+    "__cxa_guard_release",
+    "_Znwj",
+    "_Znaj",
+    "_ZdlPv",
+    "_ZdaPv",
+    "_ZdlPvj",
+]
+# 64 位名字在这里必须**不**出现：出现了说明有人把 ILP32 档按 LP64 写了。
+RV32_ABI_FORBIDDEN = ["_Znwm", "_Znam", "_ZdlPvm", "_ZdaPvm"]
+
 # 与 example/qemu_loongarch64/Makefile 的 INCLUDES 同源（少了 lwIP 那一档：
 # 头文件探针不需要它，而公共头里没有一个引 lwIP）。
 INCLUDES = [
@@ -292,10 +341,13 @@ def check_switch_default():
 
 # ------------------------------------------------------- B/C 交叉编译 + nm
 
-def compile_object(gcc, defs, out_obj, src, extra=()):
-    cmd = ([gcc] + LA64_ARCH + ["-O2", "-ffreestanding", "-nostdlib",
-                                "-fno-builtin", "-c", "-o", out_obj]
-           + INCLUDES + BUS_DEFS + BOARD_DEFS + list(extra) + defs + [src])
+def compile_object(gcc, defs, out_obj, src, extra=(),
+                   arch=None, includes=None):
+    cmd = ([gcc] + (arch if arch is not None else LA64_ARCH)
+           + ["-O2", "-ffreestanding", "-nostdlib",
+              "-fno-builtin", "-c", "-o", out_obj]
+           + (includes if includes is not None else INCLUDES)
+           + BUS_DEFS + BOARD_DEFS + list(extra) + defs + [src])
     return run(cmd)
 
 
@@ -460,6 +512,45 @@ def check_abi_guard():
            "new/delete 只在 GNU/clang 下用 asm 标签；new 失败与纯虚调用都记 CPPFAIL 停机")
 
 
+# ------------------------------------------------- C2 RV32 ILP32 ABI 名字
+
+def check_symbols_rv32(gcc, nm):
+    src = "kernelsrc/src/arkrtos_cpp.c"
+    with TempDir() as td:
+        with open(os.path.join(td, "arkrtos_sign_key_local.h"), "w",
+                  encoding="utf-8") as f:
+            f.write(SIGN_KEY_HEADER)
+        extra = ["-I" + td.replace("\\", "/")]
+        # 板级宏里的 MDK_TRACE_CPU_HZ 在 RV32 工程里是 10 MHz，与 LA64 的
+        # 100 MHz 不同；这里只编 arkrtos_cpp.c，不引时钟，但保持与工程同源
+        # 以免哪天公共头开始读它。
+        obj = os.path.join(td, "cpp_rv32.o")
+        defs = ["-DARKRTOS_USE_CPP=1",
+                "-DARKRTOS_CPP_HEAP_BYTES=%d" % CPP_HEAP,
+                "-DARKRTOS_CPP_ATEXIT_MAX=%d" % CPP_ATEXIT]
+        rc, out = compile_object(gcc, defs, obj, src, extra,
+                                 arch=RV32_ARCH, includes=RV32_INCLUDES)
+        if rc != 0:
+            bad("symbols-rv32", "ILP32 档编译失败：%s" % out.strip()[-300:])
+            return
+        names = nm_symbols(nm, obj)
+        if names is None:
+            bad("symbols-rv32", "nm 读不出 %s" % obj)
+            return
+        have = set(names)
+        miss = [x for x in RV32_ABI_SYMBOLS if x not in have]
+        bad64 = [x for x in RV32_ABI_FORBIDDEN if x in have]
+        if miss:
+            bad("symbols-rv32", "ILP32 缺 ABI 符号 %d 个：%s"
+                % (len(miss), ", ".join(miss)))
+        elif bad64:
+            bad("symbols-rv32", "ILP32 档出现了 LP64 的符号名：%s"
+                % ", ".join(bad64))
+        else:
+            ok("symbols-rv32",
+               "ILP32 名字齐：%s；LP64 名（_Znwm 等）一个都没有"
+               % ", ".join(RV32_ABI_SYMBOLS[4:]))
+
 # ------------------------------------------------------------- F 构建与实跑
 
 def find_qemu(given):
@@ -612,6 +703,104 @@ def check_builds(qemu, seconds, no_build):
     ok("cpp-build", "开档 QEMU 实跑：构造/虚调用/guard/new/atexit 十组读数全对")
 
 
+# ------------------------------------------------- F2 RV32 构建与实跑（U-52）
+
+def find_qemu_rv32(given):
+    if given:
+        return given if os.path.isfile(given) else None
+    for c in RV32_QEMU_CANDIDATES:
+        if os.path.isfile(c):
+            return c
+    return None
+
+def build_rv32(use_cpp):
+    rc, out = run(["make", "-f", RV32_MK, "clean"])
+    if rc != 0:
+        return rc, out
+    env = {}
+    if use_cpp:
+        env = {"USE_CPP": "1", "CPP_HEAP": str(CPP_HEAP),
+               "CPP_ATEXITMAX": str(CPP_ATEXIT)}
+    return run(["make", "-f", RV32_MK, "-j8"], env=env)
+
+def run_qemu_rv32(qemu, seconds, want_cpp):
+    cmd = [qemu, "-machine", "virt", "-cpu", "rv32", "-bios", "none",
+           "-kernel", RV32_ELF_NAME, "-nographic", "-monitor", "none"]
+    p = subprocess.Popen(cmd, cwd=RV32_BUILD_DIR, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    chunks = []
+
+    def drain():
+        while True:
+            b = p.stdout.read(1024)
+            if not b:
+                break
+            chunks.append(b)
+
+    th = threading.Thread(target=drain)
+    th.daemon = True
+    th.start()
+
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        joined = b"".join(chunks)
+        if want_cpp:
+            if joined.count(b"[cpp]") >= 3 and b"[cpp] done" in joined:
+                break
+        else:
+            # RV32 默认档没有 [fdt] 那行，用启动行当停点，再多等一点让
+            # 后续 [boot] 输出落下来。
+            if b"[Ark RTOS] board:" in joined:
+                time.sleep(1.0)
+                break
+        time.sleep(0.05)
+    time.sleep(0.5)
+    p.kill()
+    p.wait()
+    th.join(timeout=5)
+    data = b"".join(chunks)
+    if not data:
+        return None
+    return decode(data)
+
+def check_builds_rv32(qemu, seconds, no_build):
+    if not no_build:
+        rc, out = build_rv32(False)
+        if rc != 0:
+            bad("rv32-default", "RV32 默认档重建失败：\n%s" % out[-400:])
+            return
+    if not os.path.isfile(os.path.join(RV32_BUILD_DIR, RV32_ELF_NAME)):
+        bad("rv32-default", "构建目录里没有 %s" % RV32_ELF_NAME)
+        return
+    if not no_build:
+        text = run_qemu_rv32(qemu, seconds, want_cpp=False)
+        if text is None:
+            bad("rv32-default", "QEMU(rv32) 没写出串口（%d 秒内）" % seconds)
+            return
+        problems = judge_default(text)
+        if problems:
+            bad("rv32-default", problems[0])
+        else:
+            ok("rv32-default", "RV32 默认档 QEMU 实跑：0 条 [cpp]，板级启动行仍在")
+
+    if not no_build:
+        rc, out = build_rv32(True)
+        if rc != 0:
+            bad("rv32-cpp", "RV32 开档重建失败：\n%s" % out[-400:])
+            return
+    text = run_qemu_rv32(qemu, seconds, want_cpp=True)
+    if text is None:
+        bad("rv32-cpp", "QEMU(rv32) 没写出串口（%d 秒内）" % seconds)
+        return
+    problems = judge_cpp(text)
+    for ln in text.splitlines():
+        if ln.startswith("[cpp]"):
+            print("      | %s" % ln)
+    if problems:
+        bad("rv32-cpp", problems[0])
+        return
+    ok("rv32-cpp", "RV32 开档 QEMU 实跑：与 LA64 逐字节相同的十组读数")
+
 # --------------------------------------------------------- H 解析器自检
 
 GOOD_LOG = "\n".join([
@@ -662,6 +851,10 @@ def main():
     ap.add_argument("--host-cc", default=os.environ.get("ARKRTOS_HOST_CC", ""),
                     help="宿主 C 编译器（默认 PATH 上的 gcc）")
     ap.add_argument("--qemu", default=None)
+    ap.add_argument("--rv32", default=None,
+                    help="RISC-V gcc（默认 D:/Artchip/.../riscv64-unknown-elf-gcc）")
+    ap.add_argument("--qemu-rv32", default=None,
+                    help="qemu-system-riscv32（默认 D:/env/tools/qemu/...）")
     ap.add_argument("--no-build", action="store_true",
                     help="跳过重建，直接用 build/qemu_loongarch64 里现成的镜像")
     ap.add_argument("--no-qemu", action="store_true",
@@ -698,6 +891,18 @@ def main():
     else:
         check_host_cases(host)
 
+    rv = pick(RV32_FALLBACKS, a.rv32, "RV32 gcc")
+    if rv is None:
+        bad("toolchain-rv32", "找不到 RISC-V gcc（用 --rv32 指定）")
+        rv_nm = None
+    else:
+        rv_nm = rv.replace("gcc", "nm")
+        if not os.path.isfile(rv_nm):
+            bad("toolchain-rv32", "找不到 %s" % rv_nm)
+            rv_nm = None
+    if rv is not None and rv_nm is not None:
+        check_symbols_rv32(rv, rv_nm)
+
     check_abi_guard()
     check_parser_selfcheck()
 
@@ -707,6 +912,14 @@ def main():
             bad("toolchain", "找不到 qemu-system-loongarch64（用 --qemu 指定）")
         else:
             check_builds(qemu, a.seconds, a.no_build)
+
+    if not a.no_qemu:
+        qemu_rv = find_qemu_rv32(a.qemu_rv32)
+        if qemu_rv is None:
+            bad("toolchain-rv32",
+                "找不到 qemu-system-riscv32（用 --qemu-rv32 指定）")
+        else:
+            check_builds_rv32(qemu_rv, a.seconds, a.no_build)
 
     print("-" * 60)
     print("%d passed, %d failed" % (len(PASSES), len(FAILS)))

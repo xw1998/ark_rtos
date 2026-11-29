@@ -3,6 +3,7 @@
 # 用法（在仓库根目录执行）：
 #   make -f example/qemu_riscv32/Makefile            # 构建 build/qemu_riscv32/ark_qemu_rv32.elf
 #   make -f example/qemu_riscv32/Makefile run        # 构建并在 QEMU 上跑（串口落 build/qemu_riscv32/out.txt）
+#   make -f example/qemu_riscv32/Makefile USE_CPP=1  # 追加编译 C++ 运行期演示（U-52）
 #
 # 约束：工具链没有 rv32imac/ilp32 的 libgcc 多库，因此全程 -nostdlib，且禁止 64 位乘除。
 
@@ -10,6 +11,7 @@ TOOLCHAIN ?= D:/Artchip/luban-lite-master/toolchain/bin
 CROSS     ?= riscv64-unknown-elf-
 EXT       ?= .exe
 CC        := $(TOOLCHAIN)/$(CROSS)gcc$(EXT)
+CXX       := $(TOOLCHAIN)/$(CROSS)g++$(EXT)
 OBJCOPY   := $(TOOLCHAIN)/$(CROSS)objcopy$(EXT)
 OBJDUMP   := $(TOOLCHAIN)/$(CROSS)objdump$(EXT)
 SIZE      := $(TOOLCHAIN)/$(CROSS)size$(EXT)
@@ -81,6 +83,22 @@ $(SIGNKEY):
 #        EXTRA_CFLAGS=-DARKRTOS_USE_ELF=1 -j8
 EXTRA_CFLAGS ?=
 
+# C++ 运行期档（U-52）。默认 0 = 不编 C++，产物与改动前逐字节相同。
+# 与 example/qemu_loongarch64/Makefile 的 USE_CPP 同名同义，默认值也相同，
+# 目的就是让同一份 example/cpp_demo/cpp_demo.cpp 在两个架构上印出同一串读数。
+USE_CPP       ?= 0
+CPP_HEAP      ?= 4096
+CPP_ATEXITMAX ?= 8
+
+# 必须放在 CFLAGS 之前只是为了读得顺；make 的递归展开不在乎先后。
+# 空值时是空串，CFLAGS 那一行只是少了一个词，不引入多余空格。
+CPP_FLAGS :=
+ifeq ($(USE_CPP),1)
+CPP_FLAGS := -DARKRTOS_USE_CPP=1 \
+             -DARKRTOS_CPP_HEAP_BYTES=$(CPP_HEAP) \
+             -DARKRTOS_CPP_ATEXIT_MAX=$(CPP_ATEXITMAX)
+endif
+
 CFLAGS := $(ARCH_FLAGS) -g -O2 -ffreestanding -fno-common -nostdlib -nostartfiles \
           -fno-builtin -ffunction-sections -fdata-sections -Wall -MMD -MP \
           -DARKRTOS_BOARD_CONFIG='"arkrtos_board_config.h"' \
@@ -89,7 +107,7 @@ CFLAGS := $(ARCH_FLAGS) -g -O2 -ffreestanding -fno-common -nostdlib -nostartfile
           $(ARK_BUS_FLAGS) -DARKRTOS_SIGN_KEY_LOCAL=1 \
           -DMDK_TRACE_ENABLE=1 -DMDK_TRACE_BACKEND_BUFF=1 \
           -DMDK_TRACE_USE_RDTIME=1 -DMDK_TRACE_CPU_HZ=10000000u \
-          $(EXTRA_CFLAGS)
+          $(EXTRA_CFLAGS)$(CPP_FLAGS)
 # 汇编侧同样收 EXTRA_CFLAGS：.S 里也有按开关分叉的段（SMP 档的次核停靠），
 # 只给 CFLAGS 会让"镜像编出来了但 .S 那一半没变"。
 # .S 也要吃板级配置头：SMP 档的次核停靠段用 #if (ARKRTOS_USE_SMP == 1)
@@ -158,6 +176,12 @@ SRCS_S := \
 	kernelsrc/port/riscv/rv32imac/arkrtos_context.S \
 	example/qemu_riscv32/start.S
 
+# C++ 演示与 LA64 用的是同一份源码（example/cpp_demo/cpp_demo.cpp）。
+SRCS_CXX :=
+ifeq ($(USE_CPP),1)
+SRCS_CXX := example/cpp_demo/cpp_demo.cpp
+endif
+
 # ELF32 示例程序（hello32.elf）：按可执行窗口基址链接的静态 ELF32。
 # ELF_WIN 必须与 board/qemu_riscv32/arkrtos_board_config.h 里的
 # ARKRTOS_ELF_WINDOW_BASE 一致；tools/elf_gate.py 会把这两处对账 ——
@@ -187,7 +211,7 @@ $(HELLO32_H): $(HELLO32_ELF) example/qemu_loongarch64/elf_blob.py
 # 与改动前完全一致（零变化）。
 $(BUILD)/example/qemu_riscv32/main.o: $(if $(findstring ARKRTOS_USE_ELF=1,$(EXTRA_CFLAGS)),$(HELLO32_H),)
 
-OBJS := $(addprefix $(BUILD)/,$(addsuffix .o,$(basename $(SRCS_C) $(SRCS_S))))
+OBJS := $(addprefix $(BUILD)/,$(addsuffix .o,$(basename $(SRCS_C) $(SRCS_S) $(SRCS_CXX))))
 
 # ---- 编译参数指纹：换了开关就必须重编，不准复用上一套开关的 .o ----------
 # 依赖图救不了这件事：.d 只记头文件、不记命令行，所以改了 ARCH_FLAGS 或
@@ -221,6 +245,17 @@ $(BUILD)/%.o: %.c
 $(BUILD)/%.o: %.S
 	@mkdir -p $(dir $@)
 	$(CC) $(ASFLAGS) $(INCLUDES) -c $< -o $@
+
+# C++ 档单独一条规则：只要 USE_CPP=0，这条规则不会被任何目标命中（OBJS 里
+# 没有 .cpp），g++ 也就不会被调用 —— 工具链里没有 g++ 的场合照样能构建。
+# 选项与 example/qemu_loongarch64/Makefile 完全一致，理由见那边的注释；
+# **不**加 -fno-threadsafe-statics，故意让函数内静态对象走 __cxa_guard_*。
+CXXFLAGS := $(CFLAGS) -fno-exceptions -fno-rtti \
+            -fno-asynchronous-unwind-tables -fno-unwind-tables
+
+$(BUILD)/%.o: %.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $< -o $@
 
 LDCONST := $(BUILD)/ldconsts.h
 

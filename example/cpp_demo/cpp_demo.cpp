@@ -1,10 +1,12 @@
 /**
 * @file cpp_demo.cpp
-* @brief QEMU LoongArch64 上的 C++ 运行期演示（U-51 的板上证据）
+* @brief QEMU 上两个架构共用的 C++ 运行期演示（U-51 / U-52 的板上证据）
 * @details 这个文件存在的唯一目的是：把「C++ 到底能不能在这个内核上跑」从
-*          文档里的一句话，变成串口上的一串读数。它**只**在
-*          ARKRTOS_USE_CPP=1 的构建里参与编译（见 example/qemu_loongarch64/
-*          Makefile 的 USE_CPP 门控），默认档完全不进构建。
+*          文档里的一句话，变成串口上的一串读数。它**只**在 ARKRTOS_USE_CPP=1
+*          的构建里参与编译（见 example/qemu_loongarch64/Makefile 与
+*          example/qemu_riscv32/Makefile 的 USE_CPP 门控），默认档完全不进构建。
+*          两个架构共用同一份源码：板级差异只在 arkrtos_board.h 的 puts/putu
+*          两个出口上，读数模板逐字节相同，因此两边的串口输出可以直接 diff。
 *
 *          验证的五件事，每件都有对应的读数：
 *

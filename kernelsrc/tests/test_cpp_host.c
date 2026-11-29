@@ -315,9 +315,13 @@ void *t_op_new(unsigned long n) __asm__("_Znwm");
 void  t_op_delete(void *p) __asm__("_ZdlPv");
 void  t_op_delete_sz(void *p, unsigned long n) __asm__("_ZdlPvm");
 #else
+/* ILP32 上尺寸形参同样是 size_t = unsigned int，所以带尺寸 delete 的
+ * 修饰名结尾是 j 不是 m（_ZdlPvj）。这里一度写成 _ZdlPvm，与
+ * arkrtos_cpp.c 同一个错法，两边自洽所以 32 位宿主上一直没暴露 ——
+ * RV32 首次构建才把它逼出来（见 docs/C++支持.md §5）。 */
 void *t_op_new(unsigned int n) __asm__("_Znwj");
 void  t_op_delete(void *p) __asm__("_ZdlPv");
-void  t_op_delete_sz(void *p, unsigned int n) __asm__("_ZdlPvm");
+void  t_op_delete_sz(void *p, unsigned int n) __asm__("_ZdlPvj");
 #endif
 
 static void case_operator_new(void)

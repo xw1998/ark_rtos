@@ -2397,9 +2397,10 @@ def check_cpp():
     别人链的 libstdc++）、开档 ABI 名字不齐（链接期才炸）、公共头缺
     extern "C"（C++ 侧看到修饰名）、镜像里跑不起来（构造器没接 / new 返回空）。
     tools/cpp_gate.py 把四层都变成读数：关档 nm 零符号、开档 13 个 ABI 名字、
-    89 个公共头 g++/gcc 双向 fsyntax-only、宿主两档用例、QEMU 默认档零
-    `[cpp]` 与开档十组读数。本项会 clean 重编两次（默认档 + USE_CPP=1 档），
-    是慢检查，因此排在检查表末尾。
+    89 个公共头 g++/gcc 双向 fsyntax-only、宿主两档用例、QEMU(la64) 默认档零
+    `[cpp]` 与开档十组读数、ILP32 的 ABI 名字（`_Znwj`/`_ZdlPvj`，且不带 LP64
+    名）、QEMU(rv32) 同样的 0-vs-10 读数。本项会 clean 重编四次（LA64 与 RV32
+    各「默认档 + USE_CPP=1 档」），是慢检查，因此排在检查表末尾。
     """
     r = _run_check([sys.executable, os.path.join("tools", "cpp_gate.py")])
     txt = ((r.stdout or "") + (r.stderr or "")).strip()
@@ -2407,8 +2408,8 @@ def check_cpp():
         m = re.search(r"(\d+) passed", txt)
         n = m.group(1) if m else "?"
         ok("cpp", "switch default off / OFF zero symbols / ON %d ABI names / "
-                  "headers C+C++ / host 89+18 checks / QEMU 0-vs-10 readings "
-                  "(%s criteria)" % (13, n))
+                  "ILP32 names / headers C+C++ / host 89+18 checks / "
+                  "QEMU la64+rv32 0-vs-10 readings (%s criteria)" % (13, n))
     else:
         fail("cpp", txt[-260:])
 
@@ -6458,7 +6459,8 @@ LOCAL_TOOLCHAIN = {
     "payload-sign": "LA64 cross gcc",
     "stack-guard": "LA64 / RV32 cross gcc",
     "icount-stack": "LA64 cross gcc + qemu-system-loongarch64",
-    "cpp": "LA64 cross gcc + g++ + make + qemu-system-loongarch64",
+    "cpp": "LA64 cross gcc/g++ + RV32 cross gcc + make + "
+           "qemu-system-loongarch64 + qemu-system-riscv32",
     "svc-wide": "pure python (source assertions)",
     "dynlink": "LA64 cross gcc + qemu-system-loongarch64",
     "net-virtio": "LA64 cross gcc + qemu-system-loongarch64",

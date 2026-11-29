@@ -104,9 +104,9 @@ symptom ("all globals are zero") never names itself in any log.
 |---|---|---|
 | LoongArch64 (`example/qemu_loongarch64/start.S`) | **Wired** | After `.bss` clear, before `main`, walks `__init_array_start..__init_array_end`; treats zero slots and the old `.ctors` `-1` terminator; cursor in `$s0/$s1` (callee-saved) |
 | ARM (armcc / armclang) | **Wired** | C library init `__main` does the same via `.init_array` |
-| RISC-V 32 (`example/qemu_riscv32`) | Not wired | No `__init_array_*` symbols in the linker script. To wire: add `KEEP(*(.init_array*))` plus symbols, and copy the LA64 loop into `start.S` (must run **after** `.bss` clear) |
+| RISC-V 32 (`example/qemu_riscv32`) | **Wired** | `example/qemu_riscv32/link.ld.in` lines 34-40 already define `__init_array_start/end` and `KEEP(*(.ctors))` / `KEEP(*(.init_array))`; `example/qemu_riscv32/start.S` lines 52-68 walk that range after the `.bss` clear (skipping the zero slots and the `-1` terminator). Confirmed by the RV32 `[cpp] ctor-runs=1` reading in U-52 |
 
-The acceptance criterion is a reading, not a document claim: QEMU prints
+The acceptance criterion is a reading, not a document claim: both QEMU targets print
 `[cpp] ctor-runs=1 tag=0x55aa0001`; anything but 1 means the constructor did not run or ran twice.
 
 ## 6. ASM labels for `operator new`, and the armcc / IAR limit
@@ -124,8 +124,13 @@ The price is that naming depends on the compiler:
   absent** there, rather than shipping a file that cannot compile. Use `arkrtos_cpp_malloc()` /
   `arkrtos_cpp_free()`, or implement `operator new` yourself forwarding to them (mind duplicate
   definitions against libstdc++).
-* Mangled names are tied to pointer width: LP64 is `_Znwm`, ILP32 (RV32) is `_Znwj`. Both are
-  implemented and selected with `sizeof`; nothing assumes LP64.
+* Mangled names are tied to pointer width: LP64 is `_Znwm` / `_ZdlPvm`, ILP32 is `_Znwj` /
+  `_ZdlPvj` (`j` for an `unsigned int` `size_t`; the **sized** delete also ends in `j`, not `m`).
+  Both are implemented and selected with `sizeof`; nothing assumes LP64. This is not guesswork:
+  the first RV32 build in U-52 reported `undefined reference to 'operator delete(void*, unsigned int)'`,
+  tracing back to this module and the host case both writing `_ZdlPvm` for ILP32 — they were wrong
+  identically, so a 32-bit host stayed self-consistent and only a real ILP32 cross target exposed
+  it. `cpp_gate.py`'s `symbols-rv32` criterion now pins "ILP32 names all present, no LP64 names".
 
 ## 7. What is not provided (trade-offs, not omissions)
 
@@ -162,6 +167,27 @@ The ten lines are: 1 global constructor ran before `main`; 2 virtual call throug
 plus function-local static); 9 both ran in reverse order, table empty, global destructor ran once;
 10 reached the end without stopping.
 
+### QEMU RISC-V 32 (`make -f example/qemu_riscv32/Makefile USE_CPP=1`)
+
+The same `example/cpp_demo/cpp_demo.cpp` (shared by both architectures since U-52); the ten
+readings are **byte-for-byte identical** to the LA64 block above:
+
+```
+[cpp] ctor-runs=1 tag=0x55aa0001
+[cpp] vcall area=42 kind=7
+[cpp] guarded area=2 calls=2
+[cpp] heap rc=1 total=4096 used=0 maxfree=4088
+[cpp] new ok=1 area=42 used=24
+[cpp] delete used=0 maxfree=4088
+[cpp] newarr sum=46
+[cpp] atexit pending=2
+[cpp] atexit ran=2 pending=0 dtor-runs=1
+[cpp] done
+```
+
+Its value is not "one more target" but actually compiling the ILP32 mangled names: `nm` shows
+`_Znwj` / `_Znaj` / `_ZdlPvj` and no `_Znwm` / `_ZdlPvm` at all.
+
 ### Host cases (two configurations)
 
 `kernelsrc/tests/test_cpp_host.c`: heap 512 / atexit 4 gives **89 checks**, heap 0 / atexit 0
@@ -183,7 +209,9 @@ only stop the machine on real hardware, where no assertion can run.
 | `headers-cxx` | 89 public headers in one TU, compiled by g++ (`-std=c++14`) and gcc (`-std=gnu11`) |
 | `host-cases` | Both host configurations |
 | `abi-guard` | `operator new` group uses asm labels only under GNU/clang; new failure and pure-virtual call go through `cpp_fatal` |
-| `default-build` / `cpp-build` | Real QEMU runs: default build has zero `[cpp]` lines; the enabled build's ten readings **equal the expected values item by item** |
+| `symbols-rv32` | ILP32 build; `nm` shows `_Znwj` / `_ZdlPvj` etc. and no LP64 names (`_Znwm` / `_ZdlPvm`) |
+| `default-build` / `cpp-build` | Real QEMU(la64) runs: default build has zero `[cpp]` lines; the enabled build's ten readings **equal the expected values item by item** |
+| `rv32-default` / `rv32-cpp` | Same for QEMU(rv32): zero `[cpp]` when off; ten readings byte-identical to LA64 when on |
 | `parser-selfcheck` | A good log passes; missing line / wrong reading / atexit table not emptied / `[cpp]` leaking into the default build all fail |
 
 ## 9. Known limitations (summary)

@@ -256,7 +256,7 @@ SRCS_S := \
 
 SRCS_CXX :=
 ifeq ($(USE_CPP),1)
-SRCS_CXX := example/qemu_loongarch64/cpp_demo.cpp
+SRCS_CXX := example/cpp_demo/cpp_demo.cpp
 endif
 
 OBJS := $(addprefix $(BUILD)/,$(addsuffix .o,$(basename $(SRCS_C) $(SRCS_S) $(SRCS_CXX))))

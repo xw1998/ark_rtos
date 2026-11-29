@@ -826,6 +826,14 @@ static void arkrtos_start_idle(void)
     }
 }
 
+/* C++ 运行期演示（见 example/cpp_demo/cpp_demo.cpp，与 LA64 同一份源码）：
+ * 全局构造 / 虚调用 / new-delete / 函数内静态对象 / atexit 表，一串 [cpp]
+ * 读数。只在 USE_CPP=1 的构建里存在 —— 关档时那份 .cpp 根本不进编译，
+ * 这里也不能去引用它。 */
+#if (ARKRTOS_USE_CPP == 1)
+extern int32 arkrtos_cpp_demo_run(void);
+#endif
+
 int main(void)
 {
     int32 id_a;
@@ -860,6 +868,13 @@ int main(void)
     arkrtos_port_irq_init();
 
     arkrtos_kernel_module_init();
+
+#if (ARKRTOS_USE_CPP == 1)
+    /* 位置与 LA64 同义：内核模块初始化之后（临界区、日志都已经能用），
+     * 又在 shell 起来之前（读数按启动顺序读得通）。全局构造器不在这里跑 ——
+     * start.S 遍历 .init_array 时就跑完了，本函数只读它的结果。 */
+    (void)arkrtos_cpp_demo_run();
+#endif
 
 #if (ARKRTOS_USE_SMP == 1)
     /* 次核是在 kernel_module_init() 里拉起来的。放在任务注册/启动之前：
