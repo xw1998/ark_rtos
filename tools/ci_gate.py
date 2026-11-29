@@ -1634,6 +1634,63 @@ def check_arm_a7_kernel():
     else:
         fail("imx6ul-kernel", txt[-320:])
 
+ARMGCC_DIR_DEFAULT = "D:/env/tools/gnu_gcc/arm_gcc/bin"
+
+def _find_armgcc():
+    """arm-none-eabi-gcc 的绝对路径；找不到回 None（由调用方 skip）。"""
+    import shutil as _shutil
+
+    exe = "arm-none-eabi-gcc" + (".exe" if os.name == "nt" else "")
+    p = os.path.join(ARMGCC_DIR_DEFAULT, exe)
+    if os.path.isfile(p):
+        return p
+    return _shutil.which("arm-none-eabi-gcc")
+
+def check_arm_a7_lxabi():
+    """A7 的 Linux ABI 端口面必须能在 ABI 档下单独编过（编译级门禁）。
+
+    `arkrtos_port.c` 里那一整块（`linux_syscall_num` / 72 字节帧导出导入 /
+    `frame_reserve` / `exec_frame` / `restart` / `set_user_tls` /
+    `user_cache_flush`）包在 `#if (ARKRTOS_USE_LINUX_ABI == 1)` 内，默认档
+    一个字节都不编 —— 好处是默认镜像逐字节不变，代价是**没有默认档会去编译
+    它**，写错了要等真的翻板级开关那天才发现。这里用 ABI 档编一次，把
+    「编译得过的语法/类型/宏依赖」变成每次门禁都验的事。
+
+    边界：只编 `arkrtos_port.c` 一个 TU，不链接。链接 + 运行要等 A7 分页后端
+    （`arkrtos_port_paging_*` 目前只有 LA64 实现，见 docs/欠账盘点.md §六）。
+    """
+    gcc = _find_armgcc()
+    if gcc is None:
+        skip("imx6ul-lxabi", "arm-none-eabi-gcc not found")
+        return
+
+    outdir = os.path.join(ROOT, "build", "a7_lxabi_gate")
+    os.makedirs(outdir, exist_ok=True)
+    out = os.path.join(outdir, "arkrtos_port.o")
+    args = [
+        gcc, "-mcpu=cortex-a7", "-marm", "-mfloat-abi=soft", "-mfpu=vfpv4",
+        "-g", "-O2", "-ffreestanding", "-fno-common", "-nostdlib",
+        "-nostartfiles", "-fno-builtin", "-Wall", "-Werror",
+        "-DARKRTOS_BOARD_CONFIG=\"arkrtos_board_config.h\"",
+        "-DARKRTOS_USE_PRIV=1", "-DARKRTOS_USE_A7_USER_FAULT=1",
+        "-DARKRTOS_USE_MMU_PER_TASK=1", "-DARKRTOS_USE_A7_FPU=1",
+        "-DARKRTOS_USE_LINUX_ABI=1", "-DARKRTOS_USE_ELF=1",
+        "-DARKRTOS_ELF_WINDOW_BASE=0x80100000u",
+        "-DARKRTOS_ELF_WINDOW_SIZE=0x00100000u",
+        "-include", "arkrtos_board_config.h",
+        "-Ikernelsrc/include", "-Iconfig", "-Iboard/imx6ull_100ask",
+        "-Ikernelsrc/port/arm/cortex-a7", "-Iexample/qemu_imx6ull_ark",
+        "-c", "kernelsrc/port/arm/cortex-a7/arkrtos_port.c", "-o", out,
+    ]
+    r = subprocess.run(args, cwd=ROOT, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT)
+    txt = (r.stdout or b"").decode("utf-8", "replace").strip()
+    if r.returncode != 0:
+        fail("imx6ul-lxabi", "ABI tier compile failed: %s" % txt[-400:])
+        return
+    ok("imx6ul-lxabi",
+       "arkrtos_port.c compiles with ARKRTOS_USE_LINUX_ABI=1 (-Werror)")
+
 def check_seccheck_syntax():
     """SECCHECK (security baseline self-check) must compile with the switch ON.
 
@@ -6536,6 +6593,7 @@ LOCAL_TOOLCHAIN = {
     "imx6ul-a7": "arm-none-eabi-gcc + qemu-system-arm",
     "imx6ul-boot": "arm-none-eabi-gcc + qemu-system-arm",
     "imx6ul-kernel": "arm-none-eabi-gcc + qemu-system-arm + make",
+    "imx6ul-lxabi": "arm-none-eabi-gcc",
 
     "paging": "LA64 / RV32 cross gcc",
     "la64-build": "LA64 cross gcc + make",
@@ -6635,6 +6693,7 @@ CHECK_TABLE = (
     ("imx6ul-a7", check_arm_a7_probe),
     ("imx6ul-boot", check_arm_a7_boot),
     ("imx6ul-kernel", check_arm_a7_kernel),
+    ("imx6ul-lxabi", check_arm_a7_lxabi),
     ("seccheck", check_seccheck_syntax),
     ("sign-host", check_sign_host),
     ("sign-ed25519", check_sign_ed25519),

@@ -29,7 +29,7 @@
 - [kernelsrc/include/arkrtos_fs.h](#kernelsrcincludearkrtos_fsh)（30 项）
 - [kernelsrc/include/arkrtos_gdbstub.h](#kernelsrcincludearkrtos_gdbstubh)（15 项）
 - [kernelsrc/include/arkrtos_guard.h](#kernelsrcincludearkrtos_guardh)（13 项）
-- [kernelsrc/include/arkrtos_hal.h](#kernelsrcincludearkrtos_halh)（93 项）
+- [kernelsrc/include/arkrtos_hal.h](#kernelsrcincludearkrtos_halh)（95 项）
 - [kernelsrc/include/arkrtos_hwsafe.h](#kernelsrcincludearkrtos_hwsafeh)（4 项）
 - [kernelsrc/include/arkrtos_init.h](#kernelsrcincludearkrtos_inith)（1 项）
 - [kernelsrc/include/arkrtos_installer.h](#kernelsrcincludearkrtos_installerh)（3 项）
@@ -73,7 +73,7 @@
 - [kernelsrc/include/arkrtos_version.h](#kernelsrcincludearkrtos_versionh)（2 项）
 - [kernelsrc/include/arkrtos_vfs.h](#kernelsrcincludearkrtos_vfsh)（44 项）
 - [kernelsrc/port/arm/cortex-a7/arkrtos_a7_platform.c](#kernelsrcportarmcortex-a7arkrtos_a7_platformc)（7 项）
-- [kernelsrc/port/arm/cortex-a7/arkrtos_port.c](#kernelsrcportarmcortex-a7arkrtos_portc)（17 项）
+- [kernelsrc/port/arm/cortex-a7/arkrtos_port.c](#kernelsrcportarmcortex-a7arkrtos_portc)（20 项）
 - [kernelsrc/port/arm/cortex-m3/arkrtos_port.c](#kernelsrcportarmcortex-m3arkrtos_portc)（9 项）
 - [kernelsrc/port/arm/cortex-m4/arkrtos_port.c](#kernelsrcportarmcortex-m4arkrtos_portc)（9 项）
 - [kernelsrc/port/arm/cortex-m7/arkrtos_port.c](#kernelsrcportarmcortex-m7arkrtos_portc)（9 项）
@@ -109,7 +109,7 @@
 - [kernelsrc/src/arkrtos_fs.c](#kernelsrcsrcarkrtos_fsc)（1 项）
 - [kernelsrc/src/arkrtos_guard.c](#kernelsrcsrcarkrtos_guardc)（1 项）
 - [kernelsrc/src/arkrtos_installer.c](#kernelsrcsrcarkrtos_installerc)（1 项）
-- [kernelsrc/src/arkrtos_linux_abi.c](#kernelsrcsrcarkrtos_linux_abic)（8 项）
+- [kernelsrc/src/arkrtos_linux_abi.c](#kernelsrcsrcarkrtos_linux_abic)（10 项）
 - [kernelsrc/src/arkrtos_loader.c](#kernelsrcsrcarkrtos_loaderc)（6 项）
 - [kernelsrc/src/arkrtos_log.c](#kernelsrcsrcarkrtos_logc)（1 项）
 - [kernelsrc/src/arkrtos_mempool.c](#kernelsrcsrcarkrtos_mempoolc)（1 项）
@@ -4326,6 +4326,34 @@ int32  arkrtos_port_svc_restart(void *p_exc_ctx);
 所以「等子进程退出」只能做成「睡下 -> 被唤醒 -> 重放这条系统调用
 -> 重新扫一遍」。这与 Linux 的可重启系统调用（ERESTARTSYS）是
 同一手法：参数寄存器在帧里本来就没被改写，重放读到的就是同一组值。
+
+### `int32  arkrtos_port_set_user_tls(unsigned long tls);`
+
+```c
+int32  arkrtos_port_set_user_tls(unsigned long tls);
+```
+
+**写用户态 TLS 指针（ARM 私有号 `__ARM_NR_set_tls`，0x0f0005）**
+- `tls`：新的线程指针（写进 TPIDRURO / c13,c0,3）
+**返回**：0 = 已写入；-1 = 本 port 不支持（调用方回 -ENOSYS）
+ARM 没有 `arch_prctl`，TLS 指针只靠这一条私有调用建立。musl 的
+`__init_tls` 与 pthread 的每线程 TCB 全指着它；没有实现就不能
+把「支持 musl 动态二进制」这件事说出口。写入对当前任务生效，
+任务切换时不保存 —— 与 Linux 的 TPIDRURO 语义一致（它是**线程**
+状态，由用户态在切换后自己重建）。
+
+### `void   arkrtos_port_user_cache_flush(unsigned long start, unsigned lon`
+
+```c
+void   arkrtos_port_user_cache_flush(unsigned long start, unsigned long end, unsigned long flags);
+```
+
+**刷用户态指令/数据 cache（ARM 私有号 `__ARM_NR_cacheflush`，0x0f0002）**
+- `start`：起始地址（含）
+- `end`：结束地址（不含）
+- `flags`：0 = 只刷数据（clean+invalidate），其它值如实 -EINVAL
+JIT 与「写了代码再执行」的程序靠它。ARMv7 的 I-cache 与 D-cache
+不保证一致，不刷就会执行到旧指令。
 
 ### `uint32 arkrtos_port_enter_critical(void);`
 
@@ -10797,6 +10825,47 @@ uint32 arkrtos_port_trap_stack_watermark(int32 tid) {
 从池底往上找第一处非图案字：它以下的字数就是最深用量。容量不足
 时返回值会顶到 A7_TRAP_STACK_WORDS*4，门禁据此判红。
 
+### `uint32 arkrtos_port_linux_syscall_num(void *p_exc_ctx) {`
+
+```c
+uint32 arkrtos_port_linux_syscall_num(void *p_exc_ctx) {
+```
+
+**本次异常是否是 Linux ABI 系统调用，是则返回 Linux 系统调用号**
+分界与 LoongArch64 同一口径：Ark 自己的服务号写在 SVC 的立即数
+低 8 位（非 0），Linux 用 `svc 0` 并把号放进 r7。所以「立即数为 0」
+就是 Linux 侧，两边不会撞号。
+
+### `unsigned long arkrtos_port_svc_frame_reserve(void *p_exc_ctx, uint32 b`
+
+```c
+unsigned long arkrtos_port_svc_frame_reserve(void *p_exc_ctx, uint32 bytes) {
+```
+
+**在**用户栈**上给信号帧找一块地方**
+基准是帧里保存的用户 sp，不是内核 sp，也不是 trap 帧基址：
+A7 的异常 C 段在独立 trap 栈上跑，trap 帧留在任务栈（PL1 独占）；
+User 任务在 MMU 按任务页表档下更有一页自己的栈。信号帧是铺给
+**用户态处理函数**用的，必须落在用户能读写的那一页里。
+下界：登记了用户页就取该页页首（用户越不出去）；没有页（本档未开
+按任务 MMU）时退回任务栈底 —— 那种情况下用户栈与内核帧共用一个
+生长区（见文件头边界 1），页边界不存在。
+
+### `int32 arkrtos_port_svc_exec_frame(void *p_exc_ctx, unsigned long entry`
+
+```c
+int32 arkrtos_port_svc_exec_frame(void *p_exc_ctx, unsigned long entry, unsigned long sp, unsigned long tp) {
+```
+
+**把当前任务的 trap 帧改写成「新镜像的第一条指令」（execve 落地）**
+改完之后 A7_EXIT 直接按帧恢复：PC = entry、CPSR = User|ARM、
+用户 sp = sp，中间不再回到旧镜像。通用寄存器一律清零（Linux 在
+execve 之后不保留任何寄存器），r7 也清零 —— 它现在是系统调用号
+槽，不清的话新镜像的第一条系统调用之前读到的是旧号。
+写代码之后必须 DSB + ICIALLU + ISB：execve 是**就地覆盖**，
+那些地址的旧指令可能还在 I-cache 里（当前 a7_mmu_init 没开
+I-cache，但这条路径不能依赖「碰巧没开」）。
+
 ### `static uint32 *a7_first_entry_fixup(uint32 *p_next) {`
 
 ```c
@@ -14524,6 +14593,30 @@ static int32 arkrtos_installer_pump(int32 dev) {
 目标只有一个：让按 Linux 约定写成的**静态链接**程序在 Ark 的
 PLV3 / U 模式任务里跑起来，而不是让 Ark 变成 Linux。
 实现原则（与全仓其它模块一致）：
+
+### `static uint32 lx_nr_arm_to_canon(uint32 nr) {`
+
+```c
+static uint32 lx_nr_arm_to_canon(uint32 nr) {
+```
+
+**硬件号 → 内部规范号（asm-generic 值）**
+- `nr`：port 层从寄存器取到的号
+**返回**：规范号；0xFFFFFFFF = 不认识（调用方回 -ENOSYS 并计数）
+私有号段（`__ARM_NR_*`）先按偏移分派，其余查 `s_arm_nr` 表。
+表里没有的号**必须**回 0xFFFFFFFF，不能退回 asm-generic 直通：
+那会把 ARM 的 getppid(64) 当成 asm-generic 的 write(64) 去执行。
+
+### `static uint32 lx_nr_norm(uint32 nr) {`
+
+```c
+static uint32 lx_nr_norm(uint32 nr) {
+```
+
+**把 port 层给出的号翻成内部规范号**
+ARM EABI 档以外的架构原样返回（asm-generic 就是规范号）。
+**只在 Linux ABI 入口调用一次**：之后 switch 用的全是规范号，
+所以 dispatch 表不需要第二份，也不会出现「同一动作两处实现」。
 
 ### `static int32 lx_copy_user_str(unsigned long uaddr, char *out, uint32 c`
 

@@ -10723,3 +10723,87 @@ SVC 打印路径 + 特权任务 `task_w`/`task_v` 的直写）并发时，后者
 > 旧镜像里没有该行），与当时源码不一致；当前源码重建后 6×70 s + 官方两档门禁全绿，
 > 未再出现第三条异常。**教训**：门禁跑的是仓库里的 `build/` 产物时，先确认产物
 > 时间戳不早于源码，否则「复现」和「不复现」都可能是假的。
+
+## 22. Cortex-A7 Linux ABI 端口面 + ARM 32 位 EABI 号表（2026-11-30）
+
+### 22.1 为什么先做号表，而不是直接打开板级开关
+
+「A7 支持 Linux ABI」这句话由两件独立的事组成，混在一起做只能得到一句
+无法证伪的话：
+
+1. **号表**：ARM 32 位的 EABI 号段与 asm-generic **完全不同**（`write`=4、
+   `read`=3、`exit`=1、`openat`=322、`mmap2`=192…）。把 `LX_SYS_*` 直接搬过来，
+   每一次调用都会落到**另一个**系统调用上 —— 「看起来在跑、实际全错」，
+   比拒绝加载更糟。这一条与寄存器布局无关，可以在宿主上用纯数据单测钉死。
+2. **端口面**：帧长、寄存器语义号、信号帧位置、`execve` 落地、`fork` 重放、
+   TLS 与 cache 维护。这一条离不开 A7 的真实帧布局。
+
+于是分两批：号表（`ARKRTOS_LINUX_ABI_ARM_EABI`）+ 宿主 ARM 档用例先落地，
+再补端口面。板级 `ARKRTOS_USE_LINUX_ABI` **仍然关着** —— 理由见 22.5。
+
+### 22.2 号表：静态数据表 + 一次翻译
+
+- 表是 `static const lx_arm_nr_t s_arm_nr[]`，每行 `{硬件号, 规范号}`，与
+  `arch/arm/tools/syscall.tbl` 逐行可对照；
+- `lx_nr_arm_to_canon()` 先处理私有号段（`0x0f0000 + n`：2 = `cacheflush`、
+  5 = `set_tls`），再线性查表，未命中回 `0xFFFFFFFF`；
+- `lx_nr_norm()` 只在入口做一次翻译，内部规范号仍是 asm-generic 值 ⇒
+  dispatch 表不需要第二份，不会「同一动作两处实现」；
+- 入口用 `lx_note_nr()` 记**硬件号**（直方图要对得上用户实际发的号），
+  翻译失败计入 `LX_STAT_OTHER` 并回 `-ENOSYS`；
+- `mmap2` 的 `offset` 是**页号**：换算放在分派层，并且**先判溢出**
+  （`offset > 0xFFFFFFFF/4096` 直接 `-EINVAL`）。放在 `lx_mmap_file()` 里不行：
+  匿名映射根本走不到那里，而「页号表示不了」是请求本身的错，不该因带了
+  `MAP_ANONYMOUS` 就放过 —— 截断成「合法但不对」的偏移只能靠数据比对才发现。
+
+### 22.3 为什么用数据表而不是 `switch`
+
+第一版是 60 条 `case N: return X;`。跑覆盖率时并集从 97.00% 掉到 96.66%：
+每条 `case` 各占一行可执行行，而宿主 ARM 档只跑 19 条代表性映射 ——
+**加号反而要让门禁让路**。改成静态表后表行不产生可执行代码，并集回到
+97.35%。顺带的好处：整表能打印、能 diff、能对着 Linux 的表审计；
+以后换「排序 + 二分」只动查找函数。代价是每次系统调用最多几十次比较 ——
+系统调用不在中断路径上，相对一次 fd 查找或用户内存拷贝可以忽略。
+
+### 22.4 端口面十一项（`#if (ARKRTOS_USE_LINUX_ABI == 1)` 包住）
+
+| 符号 | A7 的答案 | 与 LA64 的差异 |
+|---|---|---|
+| `linux_syscall_num` | `svc 0`（imm24 == 0）⇒ 读帧字 `A7_FR_R0+7` = **r7** | 号寄存器不同：LA64 是 `$a7` |
+| `svc_set_ret_signed` | 直接写 `r0` | ARM 是 32 位，负 errno 不需要符号扩展 |
+| `svc_frame_bytes` | 72（18 字） | LA64 是 256/528/1040 |
+| `svc_frame_reserve` | 按**用户 sp** 往下铺、16 字节对齐、下界 = 用户页页首 | A7 的 C 段在独立 trap 栈，不需要像 LA64 那样让开内核调用链 |
+| `svc_frame_export/import` | 整 72 字 memcpy；import 只保留模式位、清 T 位、`PAD=0` | 语义相同 |
+| `svc_user_reg/set_user_reg` | 0=pc 1=sp 2=lr 3=**TPIDRURO** 4=r1 5=r2 | tp 不在帧里，走 `mrc/mcr p15,0,Rt,c13,c0,3` |
+| `svc_exec_frame` | 清 18 字 → 写 `USP/PC/CPSR(User|ARM)`，入口必须落在 `ARKRTOS_ELF_WINDOW_BASE/SIZE` 内，末尾 `dsb`+`ICIALLU`+`isb` | 同职责 |
+| `svc_restart` | `PC -= 4` | 同职责 |
+| `set_user_tls` | 写 TPIDRURO + `isb`，回 0 | ARM 没有 `arch_prctl`，TLS 只靠 `__ARM_NR_set_tls` |
+| `user_cache_flush` | 32 字节行 `DCCIMVAC` + `ICIALLU` + `DSB/ISB` | 当前 I/D-cache 全关（`a7_mmu_init` 只置 `SCTLR.M`），这条路径事实上退化；仍无条件维护，将来开 cache 不必回头改 |
+
+另外 `arkrtos_port_svc_get_arg()` 在 Linux ABI 档放宽到 6 参（`mmap` 是六参；
+不放宽时 fd 会读成 0 ⇒ 一个「合法但不属于调用方」的 fd，回 `-EBADF` 看着像
+调用方写错）。
+
+### 22.5 仍然关着板级开关的理由（不是没做，是不能现在翻）
+
+`arkrtos_port_paging_*` 全族**只有 LA64 实现**（`grep -rn "arkrtos_port_paging_"
+kernelsrc/port/arm` 为空）。A7 打开 `ARKRTOS_USE_LINUX_ABI` 需要先有整套 A7
+分页后端（`mmap`/按需分页/页权限），现在翻板级配置只会产出「链接得过、起来
+就死」的镜像，并让现有的两档 A7 门禁从绿变红。所以：
+
+- 端口面代码全部在 `#if (ARKRTOS_USE_LINUX_ABI == 1)` 内，**默认档一个字节
+  不编**，`imx6ul-kernel` / `imx6ul-user` 两档读数与改动前一致（已复跑）；
+- 单编验证用 `-DARKRTOS_USE_LINUX_ABI=1 -DARKRTOS_USE_ELF=1
+  -DARKRTOS_ELF_WINDOW_BASE=... -DARKRTOS_ELF_WINDOW_SIZE=...` 编 `arkrtos_port.c`，
+  通过；
+- 剩余欠账逐条写在 [欠账盘点](欠账盘点.md) §六「四续」与 [已知限制](已知限制.md)：
+  A7 分页后端、板级翻档、ARM 32 位 `sigcontext` 布局（ABI 层信号帧目前是
+  64 位布局，ARM 档 `rt_sigaction` 只能 -ENOSYS）。
+
+### 22.6 读数
+
+- 宿主：`LINUX-ABI ARM-HOST OK 46 checks, 0 failed`（另加 FILEMAP 档 46），
+  基线档仍是 `LINUX-ABI HOST OK 544 checks, 0 failed`；
+- 覆盖率：`linuxabiarm` / `linuxabiarmfilemap` 两档并入并集后
+  `linux_abi` 97.35%（基线 97.00%）⇒ `COVERAGE-GATE OK`；
+- QEMU：`QEMU-A7-KERNEL-GATE OK`（`imx6ul-kernel` + `imx6ul-user` 两档全绿）。

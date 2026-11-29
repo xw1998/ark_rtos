@@ -590,7 +590,17 @@ unsigned long arkrtos_port_svc_get_arg(void *p_exc_ctx, uint32 idx)
 {
     uint32 *p_frame = (uint32 *)p_exc_ctx;
 
+    /* Linux ABI 的 mmap 是**六参**（addr/len/prot/flags/fd/offset），而原生
+     * SVC 的参数块只有 4 个槽（ARKRTOS_ARCH_SVC_ARG_MAX）。这里在 Linux ABI
+     * 档里放宽到 6：A7 的帧里 r0..r12 本来就在（A7_FR_R0 + 0..12），取第 5/6
+     * 个参数不需要改帧布局；原生 SVC 一侧仍然只用 0..3，两侧互不影响。
+     * 不放宽的话，开文件映射档时 fd 会读成 0 —— 读成一个"合法但不属于调用方"
+     * 的 fd，回 -EBADF 看着像调用方写错，其实是取参被截断（只有上板才看得见）。 */
+#if (ARKRTOS_USE_LINUX_ABI == 1)
+    if((p_frame == 0) || (idx >= 6u))
+#else
     if((p_frame == 0) || (idx >= ARKRTOS_ARCH_SVC_ARG_MAX))
+#endif
     {
         return 0ul;
     }
@@ -607,6 +617,353 @@ void arkrtos_port_svc_set_ret(void *p_exc_ctx, unsigned long value)
         p_frame[A7_FR_R0] = (uint32)value;
     }
 }
+
+/* ============================================================
+ * Linux ABI 端口能力（ARM 32 位 EABI 档，ARKRTOS_USE_LINUX_ABI == 1）
+ * @details 内核侧的 Linux 兼容层（arkrtos_linux_abi.c）只认语义，不认寄存器；
+ *          寄存器布局、帧长、用户栈位置全部由端口给。这一块是 A7 的答案。
+ *
+ *          与 LoongArch64 的三处**本质差异**（照抄会错）：
+ *          1) 号的位置：ARM 的 Linux 系统调用号在 **r7**（帧字 A7_FR_R0+7），
+ *             不是 r0；返回值和错误号仍在 r0。
+ *          2) C 段栈：LA64 的异常处理链就跑在用户栈下、trap 帧之上，信号帧
+ *             必须让开那一段；A7 的 C 段跑在**独立每任务 trap 栈**上，用户
+ *             栈与内核帧已经在物理上分开（ARKRTOS_USE_MMU_PER_TASK=1 时更是
+ *             不同页），所以信号帧按**用户 sp** 往下铺，而不是按内核 sp。
+ *          3) TP：ARM 的线程指针是 CP15 的 TPIDRURO（c13,c0,3），不在帧里，
+ *             读写都走协处理器指令；任务切换不保存它（见 HAL 注释）。
+ *
+ *          A7 的用户帧就是那张 72 字节的异常帧（r0-r12 / usp / lr / pad /
+ *          pc / cpsr），所以「整帧快照」= 72 字节整块拷贝，语义编号与
+ *          LA64 的六个对齐（0 = pc、1 = sp、2 = lr、3 = tp、4 = r1、5 = r2）。
+ * ============================================================ */
+#if (ARKRTOS_USE_LINUX_ABI == 1)
+
+#define A7_CPSR_MODE_MASK   0x1Fu
+#define A7_MODE_USER        0x10u
+/* 用户页大小：与 arkrtos_a7_platform.c 的 A7_PAGE_BYTES 同值。那边是文件
+ * 私有的，不为了一个常数把平台头整份拉进来；门禁里「信号帧不越用户页」
+ * 的用例就是这条约束的证明。 */
+#define A7_USER_PAGE_BYTES  4096u
+
+/**
+* @brief 本次异常是否是 Linux ABI 系统调用，是则返回 Linux 系统调用号
+* @details 分界与 LoongArch64 同一口径：Ark 自己的服务号写在 SVC 的立即数
+*          低 8 位（非 0），Linux 用 `svc 0` 并把号放进 r7。所以「立即数为 0」
+*          就是 Linux 侧，两边不会撞号。
+*/
+uint32 arkrtos_port_linux_syscall_num(void *p_exc_ctx)
+{
+    uint32 *p_frame = (uint32 *)p_exc_ctx;
+    uint32 pc;
+    uint32 insn;
+
+    if(p_frame == 0)
+    {
+        return 0xFFFFFFFFu;
+    }
+
+    pc = p_frame[A7_FR_PC];
+    if((pc < 4u) || ((pc & 3u) != 0u))
+    {
+        return 0xFFFFFFFFu;
+    }
+    insn = *(volatile uint32 *)(pc - 4u);
+    if(((insn & 0xFF000000u) != 0xEF000000u) || ((insn & 0x00FFFFFFu) != 0u))
+    {
+        return 0xFFFFFFFFu;
+    }
+
+    return p_frame[A7_FR_R0 + 7u];      /* Linux ARM EABI：号在 r7 */
+}
+
+void arkrtos_port_svc_set_ret_signed(void *p_exc_ctx, int32 value)
+{
+    uint32 *p_frame = (uint32 *)p_exc_ctx;
+
+    if(p_frame != 0)
+    {
+        /* ARM 是 32 位寄存器，负 errno 直接按位写回就是 Linux 的约定
+         * （与 LA64 必须符号扩展到 64 位的情形不同）。 */
+        p_frame[A7_FR_R0] = (uint32)value;
+    }
+}
+
+uint32 arkrtos_port_svc_frame_bytes(void)
+{
+    return A7_FRAME_BYTES;              /* 72：18 字 */
+}
+
+/**
+* @brief 在**用户栈**上给信号帧找一块地方
+* @details 基准是帧里保存的用户 sp，不是内核 sp，也不是 trap 帧基址：
+*          A7 的异常 C 段在独立 trap 栈上跑，trap 帧留在任务栈（PL1 独占）；
+*          User 任务在 MMU 按任务页表档下更有一页自己的栈。信号帧是铺给
+*          **用户态处理函数**用的，必须落在用户能读写的那一页里。
+*
+*          下界：登记了用户页就取该页页首（用户越不出去）；没有页（本档未开
+*          按任务 MMU）时退回任务栈底 —— 那种情况下用户栈与内核帧共用一个
+*          生长区（见文件头边界 1），页边界不存在。
+*/
+unsigned long arkrtos_port_svc_frame_reserve(void *p_exc_ctx, uint32 bytes)
+{
+    uint32 *p_frame = (uint32 *)p_exc_ctx;
+    unsigned long usp;
+    unsigned long fsp;
+    unsigned long floor = 0UL;
+    int32 tid;
+
+    if((p_frame == 0) || (bytes == 0u))
+    {
+        return 0UL;
+    }
+    /* 内核上下文不发信号：CPSR 模式位不是 User 时直接拒，绝不把一帧铺到
+     * 内核栈上再让用户态去读。 */
+    if((p_frame[A7_FR_CPSR] & A7_CPSR_MODE_MASK) != A7_MODE_USER)
+    {
+        return 0UL;
+    }
+
+    usp = (unsigned long)p_frame[A7_FR_USP];
+    if(usp <= ((unsigned long)bytes + 64UL))
+    {
+        return 0UL;
+    }
+    /* 留 64 字节余量给处理函数的序言（它会在帧以下继续压栈），与 LA64 的
+     * 128 字节同类，只是 A7 不需要给内核调用链留 —— 那条链在 trap 栈上。 */
+    fsp = (usp - (unsigned long)bytes - 64UL) & ~15UL;
+
+    tid = arkrtos_current_task_id;
+    if((tid > 0) && ((uint32)tid <= (uint32)ARKRTOS_TASK_MAX_NUM))
+    {
+#if (ARKRTOS_USE_MMU_PER_TASK == 1)
+        uint32 uptop = a7_mmu_user_stack_top(tid);
+
+        if(uptop != 0u)
+        {
+            floor = (unsigned long)uptop - (unsigned long)A7_USER_PAGE_BYTES;
+        }
+#endif
+        if(floor == 0UL)
+        {
+            floor = (unsigned long)arkrtos_task_table[tid - 1].stack_bottom + 64UL;
+        }
+    }
+
+    if((floor != 0UL) && (fsp < floor))
+    {
+        return 0UL;                     /* 栈不够：调用方把 pending 位留着，下次再试 */
+    }
+
+    return fsp;
+}
+
+void arkrtos_port_svc_frame_export(void *p_exc_ctx, void *p_dst)
+{
+    uint32 *p_src = (uint32 *)p_exc_ctx;
+    uint32 *p_out = (uint32 *)p_dst;
+    uint32 i;
+
+    if((p_src == 0) || (p_out == 0))
+    {
+        return;
+    }
+    for(i = 0u; i < A7_FRAME_WORDS; i++)
+    {
+        p_out[i] = p_src[i];
+    }
+}
+
+int32 arkrtos_port_svc_frame_import(void *p_exc_ctx, const void *p_src)
+{
+    uint32 *p_dst = (uint32 *)p_exc_ctx;
+    const uint32 *p_in = (const uint32 *)p_src;
+    uint32 keep_mode;
+    uint32 i;
+
+    if((p_dst == 0) || (p_in == 0))
+    {
+        return -1;
+    }
+
+    /* 唯一不认的是模式位：特权级由当前上下文决定，用户铺在栈上的快照不许
+     * 把自己的 CPSR 写成 SVC（否则一条 rt_sigreturn 就是提权通道）。T 位
+     * 也一并清掉 —— 本 port 只在 ARM 态执行（stack_init 已经清过 bit0）。 */
+    keep_mode = p_dst[A7_FR_CPSR] & A7_CPSR_MODE_MASK;
+    for(i = 0u; i < A7_FRAME_WORDS; i++)
+    {
+        p_dst[i] = p_in[i];
+    }
+    p_dst[A7_FR_CPSR] = (p_dst[A7_FR_CPSR] & ~0x2FFu) | keep_mode;
+    p_dst[A7_FR_PAD]  = 0u;
+    return 0;
+}
+
+/* TPIDRURO（c13,c0,3）：ARM 的线程指针。读给信号帧、写给 set_tls。 */
+static inline uint32 a7_tpidruro_read(void)
+{
+    uint32 v;
+
+    __asm__ volatile("mrc p15, 0, %0, c13, c0, 3" : "=r"(v) :: "memory");
+    return v;
+}
+
+static inline void a7_tpidruro_write(uint32 v)
+{
+    __asm__ volatile("mcr p15, 0, %0, c13, c0, 3" :: "r"(v) : "memory");
+    __asm__ volatile("isb" ::: "memory");
+}
+
+/* 语义编号与 LA64 对齐：0 = pc、1 = sp、2 = lr、3 = tp、4 = r1、5 = r2 */
+#define A7_UREG_PC          0u
+#define A7_UREG_SP          1u
+#define A7_UREG_LR          2u
+#define A7_UREG_TP          3u
+#define A7_UREG_R1          4u
+#define A7_UREG_R2          5u
+
+unsigned long arkrtos_port_svc_user_reg(void *p_exc_ctx, uint32 id)
+{
+    uint32 *p_frame = (uint32 *)p_exc_ctx;
+
+    if(p_frame == 0)
+    {
+        return 0UL;
+    }
+    switch(id)
+    {
+    case A7_UREG_PC: return (unsigned long)p_frame[A7_FR_PC];
+    case A7_UREG_SP: return (unsigned long)p_frame[A7_FR_USP];
+    case A7_UREG_LR: return (unsigned long)p_frame[A7_FR_LR];
+    case A7_UREG_TP: return (unsigned long)a7_tpidruro_read();
+    case A7_UREG_R1: return (unsigned long)p_frame[A7_FR_R0 + 1u];
+    case A7_UREG_R2: return (unsigned long)p_frame[A7_FR_R0 + 2u];
+    default:         return 0UL;
+    }
+}
+
+int32 arkrtos_port_svc_set_user_reg(void *p_exc_ctx, uint32 id,
+                                    unsigned long value)
+{
+    uint32 *p_frame = (uint32 *)p_exc_ctx;
+
+    if(p_frame == 0)
+    {
+        return -1;
+    }
+    switch(id)
+    {
+    case A7_UREG_PC: p_frame[A7_FR_PC]  = (uint32)value; return 0;
+    case A7_UREG_SP: p_frame[A7_FR_USP] = (uint32)value; return 0;
+    case A7_UREG_LR: p_frame[A7_FR_LR]  = (uint32)value; return 0;
+    case A7_UREG_TP: a7_tpidruro_write((uint32)value); return 0;
+    case A7_UREG_R1: p_frame[A7_FR_R0 + 1u] = (uint32)value; return 0;
+    case A7_UREG_R2: p_frame[A7_FR_R0 + 2u] = (uint32)value; return 0;
+    default:         return -1;
+    }
+}
+
+/**
+* @brief 把当前任务的 trap 帧改写成「新镜像的第一条指令」（execve 落地）
+* @details 改完之后 A7_EXIT 直接按帧恢复：PC = entry、CPSR = User|ARM、
+*          用户 sp = sp，中间不再回到旧镜像。通用寄存器一律清零（Linux 在
+*          execve 之后不保留任何寄存器），r7 也清零 —— 它现在是系统调用号
+*          槽，不清的话新镜像的第一条系统调用之前读到的是旧号。
+*
+*          写代码之后必须 DSB + ICIALLU + ISB：execve 是**就地覆盖**，
+*          那些地址的旧指令可能还在 I-cache 里（当前 a7_mmu_init 没开
+*          I-cache，但这条路径不能依赖「碰巧没开」）。
+*/
+int32 arkrtos_port_svc_exec_frame(void *p_exc_ctx, unsigned long entry,
+                                  unsigned long sp, unsigned long tp)
+{
+    uint32 *p_frame = (uint32 *)p_exc_ctx;
+    uint32 i;
+
+    if((p_frame == 0) || (entry == 0UL) || ((entry & 3UL) != 0UL) ||
+       (sp == 0UL) || ((sp & 7UL) != 0UL))
+    {
+        return -1;
+    }
+    /* 入口必须落在可执行窗口内：窗口外的地址一恢复就从别处取指，
+     * 那是「跑起来了但跑的不是这个文件」——宁可拒绝。 */
+    if((entry < (unsigned long)ARKRTOS_ELF_WINDOW_BASE) ||
+       (entry >= ((unsigned long)ARKRTOS_ELF_WINDOW_BASE +
+                  (unsigned long)ARKRTOS_ELF_WINDOW_SIZE)))
+    {
+        return -1;
+    }
+
+    for(i = 0u; i < A7_FRAME_WORDS; i++)
+    {
+        p_frame[i] = 0u;
+    }
+    p_frame[A7_FR_USP]  = (uint32)sp;
+    p_frame[A7_FR_LR]   = 0u;
+    p_frame[A7_FR_PAD]  = 0u;
+    p_frame[A7_FR_PC]   = (uint32)entry;
+    p_frame[A7_FR_CPSR] = A7_MODE_USER;     /* User、ARM、I/F 在用户态本就被忽略 */
+
+    if(tp != 0UL)
+    {
+        a7_tpidruro_write((uint32)tp);
+    }
+
+    __asm__ volatile("dsb" ::: "memory");
+    __asm__ volatile("mcr p15, 0, %0, c7, c5, 0" :: "r"(0u) : "memory");
+    __asm__ volatile("isb" ::: "memory");
+    return 0;
+}
+
+int32 arkrtos_port_svc_restart(void *p_exc_ctx)
+{
+    uint32 *p_frame = (uint32 *)p_exc_ctx;
+
+    if(p_frame == 0)
+    {
+        return -1;
+    }
+    p_frame[A7_FR_PC] -= 4u;        /* SVC 指令占 4 字节；进异常前已经 +4 */
+    return 0;
+}
+
+int32 arkrtos_port_set_user_tls(unsigned long tls)
+{
+    a7_tpidruro_write((uint32)tls);
+    return 0;
+}
+
+void arkrtos_port_user_cache_flush(unsigned long start, unsigned long end,
+                                   unsigned long flags)
+{
+    unsigned long addr;
+
+    if((flags != 0UL) || (end < start))
+    {
+        /* 参数不合法：调用方（ABI 层）据此回 -EINVAL。本函数没有返回值
+         * 通道，所以只做「什么都不刷」。 */
+        return;
+    }
+    if(end == start)
+    {
+        return;
+    }
+
+    /* 当前 a7_mmu_init() 只置 SCTLR.M，I/D-cache 全关，这条路径事实上是
+     * 空操作；但仍然按真缓存维护写：将来开 cache 时不必回头改这里。
+     * 按 32 字节行 DCCIMVAC（clean+invalidate）逐行刷，再整刷 I-cache。 */
+    addr = start & ~31UL;
+    while(addr < end)
+    {
+        __asm__ volatile("mcr p15, 0, %0, c7, c14, 1" :: "r"((uint32)addr) : "memory");
+        addr += 32UL;
+    }
+    __asm__ volatile("dsb" ::: "memory");
+    __asm__ volatile("mcr p15, 0, %0, c7, c5, 0" :: "r"(0u) : "memory");
+    __asm__ volatile("isb" ::: "memory");
+}
+
+#endif /* ARKRTOS_USE_LINUX_ABI == 1 */
 
 /* ============================================================
  * 任务切换

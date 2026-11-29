@@ -6610,3 +6610,89 @@ traps), and zero occurrences of the `[U] ... ms=<digits>[` missing-newline patte
 > and the third exception never reappeared. **Lesson**: when a gate runs the `build/`
 > artifacts in the repo, check that the artifact timestamps are not older than the source —
 > otherwise both "reproduces" and "does not reproduce" can be false.
+
+## 22. Cortex-A7 Linux ABI port surface + ARM 32-bit EABI numbering (2026-11-30)
+
+### 22.1 Why the numbering table comes before the board switch
+
+"A7 supports the Linux ABI" is two independent facts; doing them together only
+produces a sentence nobody can falsify:
+
+1. **Numbering**: ARM 32-bit EABI numbers are **not** asm-generic (`write`=4,
+   `read`=3, `exit`=1, `openat`=322, `mmap2`=192). Reusing `LX_SYS_*` maps every
+   call onto a *different* syscall — "it runs, but everything is wrong", worse
+   than refusing to load. This part is register-agnostic and can be pinned by a
+   pure-data host test.
+2. **Port surface**: frame size, semantic register ids, signal-frame placement,
+   `execve` landing, `fork` replay, TLS and cache maintenance. This one needs the
+   real A7 frame layout.
+
+So: numbering first (`ARKRTOS_LINUX_ABI_ARM_EABI` + host ARM tier), then the port
+surface. The board-level `ARKRTOS_USE_LINUX_ABI` stays **off** (see 22.5).
+
+### 22.2 Table: static data + one translation at entry
+
+- `static const lx_arm_nr_t s_arm_nr[]`, one `{hw, canonical}` per row, comparable
+  line by line with `arch/arm/tools/syscall.tbl`;
+- `lx_nr_arm_to_canon()` handles the private range (`0x0f0000 + n`: 2 =
+  `cacheflush`, 5 = `set_tls`) first, then a linear scan; miss returns
+  `0xFFFFFFFF`;
+- `lx_nr_norm()` translates exactly once at entry; internal numbers stay
+  asm-generic, so the dispatch table needs no second copy;
+- `lx_note_nr()` records the **hardware** number (the histogram must match what
+  the program actually sent); misses count into `LX_STAT_OTHER` and return
+  `-ENOSYS`;
+- `mmap2`'s `offset` is a **page number**: the conversion lives in the dispatch
+  layer and checks overflow first. Doing it inside `lx_mmap_file()` is wrong —
+  anonymous mappings never reach there, and "the page number does not fit" is the
+  request's own fault, not something `MAP_ANONYMOUS` should excuse.
+
+### 22.3 Why a table and not a `switch`
+
+The first version was 60 `case N: return X;` lines. The union coverage dropped
+from 97.00% to 96.66%: each `case` is one executable line and the host ARM tier
+only exercises 19 representative mappings, i.e. **adding numbers forced the gate
+to move**. As a static table the rows produce no code and the union went back to
+97.35%. Bonus: the whole table prints, diffs and can be audited against Linux;
+switching to "sorted + binary search" later only touches the lookup function.
+
+### 22.4 The eleven port entries (`#if (ARKRTOS_USE_LINUX_ABI == 1)`)
+
+| symbol | A7 answer | difference from LA64 |
+|---|---|---|
+| `linux_syscall_num` | `svc 0` (imm24 == 0) ⇒ frame word `A7_FR_R0+7` = **r7** | number register differs (`$a7` on LA64) |
+| `svc_set_ret_signed` | writes `r0` directly | 32-bit registers: no sign extension needed |
+| `svc_frame_bytes` | 72 (18 words) | LA64: 256/528/1040 |
+| `svc_frame_reserve` | below the **user sp**, 16-byte aligned, floor = user page base | A7's C section runs on the trap stack, so it need not dodge a kernel call chain |
+| `svc_frame_export/import` | whole 72-word copy; import keeps mode bits only, clears T, `PAD=0` | same semantics |
+| `svc_user_reg/set_user_reg` | 0=pc 1=sp 2=lr 3=**TPIDRURO** 4=r1 5=r2 | tp is not in the frame: `mrc/mcr p15,0,Rt,c13,c0,3` |
+| `svc_exec_frame` | zero 18 words, write `USP/PC/CPSR(User\|ARM)`, entry must fall inside `ARKRTOS_ELF_WINDOW_BASE/SIZE`, then `dsb`+`ICIALLU`+`isb` | same job |
+| `svc_restart` | `PC -= 4` | same job |
+| `set_user_tls` | write TPIDRURO + `isb`, return 0 | ARM has no `arch_prctl`; `__ARM_NR_set_tls` is the only path |
+| `user_cache_flush` | 32-byte-line `DCCIMVAC` + `ICIALLU` + `DSB/ISB` | I/D caches are currently off (`a7_mmu_init` only sets `SCTLR.M`), so this is a no-op today; still maintained unconditionally |
+
+`arkrtos_port_svc_get_arg()` widens to six arguments in the Linux ABI tier
+(`mmap` takes six; not widening reads the fd as 0 ⇒ "a valid but foreign fd" and
+`-EBADF` that looks like the caller's bug).
+
+### 22.5 Why the board switch stays off
+
+`arkrtos_port_paging_*` exists **only** for LA64 (`grep -rn "arkrtos_port_paging_"
+kernelsrc/port/arm` is empty). Turning on `ARKRTOS_USE_LINUX_ABI` for A7 needs a
+whole A7 paging backend (`mmap` / demand paging / page permissions); flipping the
+board config now only yields an image that links and dies at boot, and turns the
+two green A7 gates red. Therefore the port code is entirely inside
+`#if (ARKRTOS_USE_LINUX_ABI == 1)` (zero bytes in default builds; both QEMU tiers
+re-run unchanged), and it is compile-verified standalone with
+`-DARKRTOS_USE_LINUX_ABI=1 -DARKRTOS_USE_ELF=1 -DARKRTOS_ELF_WINDOW_BASE=...`.
+The remaining work is listed in [欠账盘点](欠账盘点.md) §6 and [已知限制](已知限制.md):
+A7 paging backend, board enablement, and the 32-bit `sigcontext` layout (the ABI
+layer's signal frame is 64-bit today, so `rt_sigaction` answers `-ENOSYS` on ARM).
+
+### 22.6 Readings
+
+- Host: `LINUX-ABI ARM-HOST OK 46 checks, 0 failed` (plus a FILEMAP tier, 46);
+  baseline tier still `LINUX-ABI HOST OK 544 checks, 0 failed`;
+- Coverage: with `linuxabiarm` / `linuxabiarmfilemap` merged into the union,
+  `linux_abi` = 97.35% (baseline 97.00%) ⇒ `COVERAGE-GATE OK`;
+- QEMU: `QEMU-A7-KERNEL-GATE OK` (both `imx6ul-kernel` and `imx6ul-user` green).
