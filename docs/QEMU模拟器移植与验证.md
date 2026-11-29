@@ -9835,3 +9835,82 @@ pcap 四类帧 / 无网卡档必须失败 / 十种坏日志坏 pcap 变异自检
 3. 不许把「ping 通了」读成「TCP 可用」——socket 层另有 `net-host` 宿主用例，
    但它对的是 fake lwIP；这一节只证明链路与帧收发。
 4. QEMU 的 virtio-net 模型不模拟时序与真实 PHY 的错帧/丢帧行为。
+## 14. i.MX6ULL（Cortex-A7）验证载体：`mcimx6ul-evk` 已可用（2026-11-29，QEMU 实跑）
+
+### 14.1 为什么开这一节
+
+此前三条 QEMU 线（RV32、LA64、LA32 编译档）与 §12 的 MPS2-AN386 都不覆盖
+**ARM32 + MMU + 512 MiB DDR + 板级外设**这一组合。要把验证推进到 i.MX6ULL，
+第一件事不是写 port，而是先证明「这台机器上的 QEMU 能起 Cortex-A7 并让串口出字」——
+否则后面所有失败都分不清是 port 错还是载体错。
+
+### 14.2 事实核查：不需要装 Ubuntu 虚拟机，也不需要韦东山那份 QEMU 二进制
+
+| 问题 | 事实 | 依据 |
+|---|---|---|
+| 100ask 下载包里有没有 QEMU 可执行文件 | **没有** | `D:/BaiduNetdiskDownload/04_100ask_imx6ull-qemu/` 内容只有：使用手册 docx、`100ask-vmware_ubuntu18.04.7z`（2.9 GB）、`01_Tools/01_Tools.zip`（VMware / MobaXterm / FileZilla / SD Formatter / win32diskimager / Qt Creator，解压密码 `100ask.org`） |
+| 他们的 QEMU 从哪来 | Ubuntu 18.04 里现编的 **Linux 版** | 手册：`git clone https://e.coding.net/weidongshan/ubuntu-18.04_imx6ul_qemu_system.git`，启动脚本 `qemu-imx6ull-gui.sh` / `-nogui.sh` |
+| 板级机器名是谁定的 | **上游 QEMU**，不是韦东山加的 | `-M mcimx6ul-evk` 在 QEMU 9.2.3 的 `-M help` 里原样存在：`Freescale i.MX6UL Evaluation Kit (Cortex-A7)` |
+| 本机能不能用 | **能**，同一机型 + `cortex-a7` CPU 都有 | `qemu-system-arm -M help \| grep mcimx6ul-evk`、`-cpu help \| grep cortex-a7` 均命中 |
+
+于是本轮不引入 Ubuntu 虚拟机，也**不复制任何 QEMU 二进制**：直接在本机已有的
+QEMU 9.2.3（`D:/env/tools/qemu/qemu9/mingw64/bin`）上起 `mcimx6ul-evk`。
+
+本机 QEMU 目录的统一布局与入口脚本（`bin/ark-qemu-selfcheck.sh`、
+`bin/ark-qemu-arm-imx6ull.sh`、`bin/ark-qemu-loongarch64.sh`）记在该目录的
+`README.md` 里；那是**本机工具链事实**，不是本仓内容，不入库。
+
+**代价（明写）**：韦东山那份相对上游改的是 LCD / 触摸 / LED / 按键 / at24cxx(EEPROM) /
+网卡 等**可视化外设模型**，本机上游 9.2.3 没有这些。做内核、ABI、装载链验证不需要；
+将来若需要「屏幕上看得见」，才值得装他们的虚拟机。
+
+### 14.3 实测读数（2026-11-29，本机 QEMU 9.2.3 win64）
+
+工具链：`arm-none-eabi-gcc 8.2.1`（GNU MCU Eclipse ARM Embedded），`-mcpu=cortex-a7 -marm`。
+程序：`tools/imx6ul_probe/`（3 个文件，`-nostdlib -nostartfiles -ffreestanding`，不开 MMU）。
+
+```
+$ bash tools/imx6ul_probe/probe.sh
+gcc  : 8.2.1  (/d/env/tools/gnu_gcc/arm_gcc/bin/arm-none-eabi-gcc.exe)
+qemu : QEMU emulator version 9.2.3
+--- serial output ---
+hello from mcimx6ul-evk cortex-a7
+probe: uart1=0x02020000 sp=0x9ff00000
+1611469364
+--------------------
+IMX6UL-PROBE OK
+```
+
+三行各证一件事：机器名与 CPU 档（`mcimx6ul-evk` / A7）、UART1 基址 `0x02020000` 与
+栈顶 `0x9FF00000` 生效、`putu_` 的十进制输出正确（`0x600D1234` = 1611469364）。
+QEMU 是被 `timeout 8` 杀掉的（探针是死循环），`rc=124` 属正常路径。
+
+### 14.4 这一轮踩到的坑（按代价排）
+
+| 坑 | 形态 | 修法 |
+|---|---|---|
+| **QEMU 起 A7 时 SP = 0** | C 函数一 `push {r4,lr}` 就写 `0xFFFFFFF8` → Data Abort（`ESR 0x9600007f`、`DFSR 0x808`）；而 `0x0` 处异常向量表全零，最后落到 `IFAR 0x18000` 死循环，串口一个字都没有 | `start.S` 第一步 `ldr sp, =0x9FF00000`（RAM 顶 `0xA0000000` 往下留 1 MiB），且 `_reset` 必须排在 `.text.start` 段最前 |
+| **不能轮询串口状态位** | 读 `USR1`(+0x94)/`USR2`(+0x98) 等 TX 就绪位永远不置位 ⇒ 死等，看起来像「UART 配错了」 | 写 `UTXD`(+0x40) 之后给 2000 次空循环；低速打印足够 |
+| **QEMU 的窄字符路径 API** | `-kernel` 传含中文的绝对路径（本仓路径 `D:\工作\git_project\ark rtos`）会失败 | 先 `cd` 到构建目录，传相对文件名 |
+| QEMU monitor 喂 stdin 读不到 | 管道输入的 `info mtree` 被 readline 吃成 `nfo` ⇒ `unknown command` | 要用内存映射就换 `-qmp stdio`，别用 `-monitor` 管道 |
+
+### 14.5 边界（不许读成什么）
+
+1. **这是 L2 载体，不是真机。** QEMU 算上板不算真机，按
+   [验证载体分级](验证载体分级.md) 的规矩，它不能升 L3、不能替代板级读数。
+2. **只证明了「载体可用」**，没有证明 i.MX6ULL 上能跑 Ark，也没有证明能起
+   Linux 的 `zImage` + `rootfs.img`（手头没有这两个件，也未做 dtb 校验）。
+3. **没有 LCD / 触摸 / LED / EEPROM / 网卡模型**（见 §14.2 代价）。
+4. 探针不开 MMU、不配时钟树、不装异常向量——这些是 port 的工作，不是载体的。
+
+### 14.6 下一步（尚未开始，需先定范围）
+
+按「先载体、再 port、再 ABI」的顺序，下一段是：
+
+1. `kernelsrc/port/arm/cortex-a7`：异常向量（`VBAR`）、MMU 页表与 `pmap` 后端、
+   GIC-400 中断控制器、i.MX GPT/EPIT 定时器、UART1 作为控制台；
+2. `board/imx6ull_100ask`：链接脚本（DDR `0x80000000`）、`-kernel` 启动约定、
+   `ttymxc0` 控制台口径、`arkrtos_board_config.h`；
+3. 再往上才是用户态与 Linux ABI 的 ARM EABI 号段问题——
+   **ARM32 的 syscall 号与 asm-generic 号段完全不同**（`write`=4、`read`=3、
+   `exit`=1、`mmap2`=192…），现有 `LX_SYS_*` 表不能直接复用。

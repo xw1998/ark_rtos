@@ -1553,6 +1553,33 @@ def check_mps2_m4():
         fail("mps2-m4", txt[-320:])
 
 
+def check_arm_a7_probe():
+    """i.MX6ULL（Cortex-A7，`mcimx6ul-evk`）载体自检要真在 QEMU 里出串口。
+
+    这一档不是 Ark 的 port：它只回答「本机 QEMU 能不能起 A7、i.MX6UL 的 UART1
+    能不能吐字」。问题在于没有任何东西会替它盯着——QEMU 升级后机器名可能没了、
+    工具链换路径、探针里的栈顶常量写错、UART 基址按别的 i.MX 型号抄，这些都能在
+    「别的门禁全绿」时静默退化，直到有人真去起 A7 才发现一个字都没有。
+
+    判据三段（缺任一段都 FAIL，不跳过）：
+      1. `-M help` 里有 `mcimx6ul-evk`、`-cpu help` 里有 `cortex-a7`（机器名来自
+         上游 QEMU，不是我们编的）；
+      2. `tools/imx6ul_probe/` 能编出 `-mcpu=cortex-a7 -marm -nostdlib` 的 ELF；
+      3. QEMU 跑起来后串口打出三行判据（机器/栈顶/十进制），且判定函数的自检
+         能抓住每一种缺行。
+
+    边界：QEMU 是 L2 载体，不是真机读数（`docs/验证载体分级.md`）；它证明的是
+    「载体会出字」，不是「Ark 能跑在 i.MX6ULL 上」。上游 9.2.3 也没有 LCD/触摸/
+    LED/EEPROM/网卡模型，这一档不覆盖任何可视化外设。
+    """
+    r = _run_check([sys.executable, os.path.join("tools", "qemu_a7_gate.py")])
+    txt = ((r.stdout or "") + (r.stderr or "")).strip()
+    if r.returncode == 0 and "QEMU-A7-GATE OK" in txt:
+        ok("imx6ul-a7",
+           "mcimx6ul-evk + cortex-a7 offered; bare-metal probe prints 3 UART lines")
+    else:
+        fail("imx6ul-a7", txt[-320:])
+
 def check_seccheck_syntax():
     """SECCHECK (security baseline self-check) must compile with the switch ON.
 
@@ -6449,6 +6476,8 @@ LOCAL_TOOLCHAIN = {
     "seccheck": "armclang (Keil MDK)",
     "swap": "armclang (Keil MDK)",
     "mps2-m4": "arm-none-eabi-gcc + qemu-system-arm + make",
+    "imx6ul-a7": "arm-none-eabi-gcc + qemu-system-arm",
+
     "paging": "LA64 / RV32 cross gcc",
     "la64-build": "LA64 cross gcc + make",
     "shell-auth": "LA64 cross gcc",
@@ -6544,6 +6573,7 @@ CHECK_TABLE = (
     ("waitq", check_waitq),
     ("smp", check_smp),
     ("mps2-m4", check_mps2_m4),
+    ("imx6ul-a7", check_arm_a7_probe),
     ("seccheck", check_seccheck_syntax),
     ("sign-host", check_sign_host),
     ("sign-ed25519", check_sign_ed25519),

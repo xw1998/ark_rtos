@@ -5616,3 +5616,82 @@ Forbidden readings:
 | `arkrtos_dev_board_init` missing | `arkrtos_kernel_module_init()` calls it unconditionally | explicit empty stub in the board C file, with a comment saying "no registerable device in this tier" |
 | `-kernel` rejects absolute paths | the repo path has Chinese characters and QEMU uses the narrow API | `cd` into the build dir and pass the file name only |
 | the fs facade was `filter-out`ed | the Makefile copied RV32's exclusion of `arkrtos_fs.c`, which is exactly the symbol source when FS=0 | add it back to `SRCS_C` explicitly, plus the `-DLFS_NO_*` switches the littlefs config header asserts |
+## 14. i.MX6ULL (Cortex-A7) carrier: `mcimx6ul-evk` works (2026-11-29, executed on QEMU)
+
+### 14.1 Why this section exists
+
+None of the existing lines (RV32, LA64, LA32 compile-only, and the MPS2-AN386
+Cortex-M4 of §12) covers **ARM32 + MMU + 512 MiB DDR + board peripherals**. Before
+writing any port for i.MX6ULL, the first gate is: *can this machine's QEMU bring up
+a Cortex-A7 and get characters out of the UART?* Otherwise every later failure is
+ambiguous between "port is wrong" and "carrier is wrong".
+
+### 14.2 Facts: no Ubuntu VM and no 100ask QEMU binary needed
+
+| Question | Fact | Evidence |
+|---|---|---|
+| Does the 100ask download contain a QEMU binary? | **No** | `D:/BaiduNetdiskDownload/04_100ask_imx6ull-qemu/` holds only: the manual (docx), `100ask-vmware_ubuntu18.04.7z` (2.9 GB), and `01_Tools/01_Tools.zip` (VMware / MobaXterm / FileZilla / SD Formatter / win32diskimager / Qt Creator; password `100ask.org`) |
+| Where does their QEMU come from? | Built inside Ubuntu 18.04, i.e. a **Linux build** | manual: `git clone https://e.coding.net/weidongshan/ubuntu-18.04_imx6ul_qemu_system.git`, launchers `qemu-imx6ull-gui.sh` / `-nogui.sh` |
+| Who defines the machine name? | **Upstream QEMU**, not 100ask | `mcimx6ul-evk` is listed verbatim by QEMU 9.2.3: `Freescale i.MX6UL Evaluation Kit (Cortex-A7)` |
+| Does it work here? | **Yes** — same machine, `cortex-a7` CPU present | `qemu-system-arm -M help` and `-cpu help` both match |
+
+So this round introduces no Ubuntu VM and copies no QEMU binary: it uses the
+QEMU 9.2.3 already on this machine (`D:/env/tools/qemu/qemu9/mingw64/bin`).
+The unified local layout and launchers (`bin/ark-qemu-selfcheck.sh`,
+`bin/ark-qemu-arm-imx6ull.sh`, `bin/ark-qemu-loongarch64.sh`) are documented in
+that directory's `README.md`; that is a **host toolchain fact**, not repo content.
+
+**Cost (stated, not glossed)**: what 100ask changed relative to upstream is
+**visual peripherals** — LCD, touch, LED, keys, at24cxx (EEPROM), NIC. Upstream
+9.2.3 has none of those models. Kernel / ABI / load-chain work does not need them.
+
+### 14.3 Measured reading (2026-11-29, QEMU 9.2.3 win64)
+
+Toolchain `arm-none-eabi-gcc 8.2.1`, flags `-mcpu=cortex-a7 -marm`. Program:
+`tools/imx6ul_probe/` (three files, `-nostdlib -nostartfiles -ffreestanding`, MMU off).
+
+```
+$ bash tools/imx6ul_probe/probe.sh
+gcc  : 8.2.1  (/d/env/tools/gnu_gcc/arm_gcc/bin/arm-none-eabi-gcc.exe)
+qemu : QEMU emulator version 9.2.3
+--- serial output ---
+hello from mcimx6ul-evk cortex-a7
+probe: uart1=0x02020000 sp=0x9ff00000
+1611469364
+--------------------
+IMX6UL-PROBE OK
+```
+
+The three lines prove, in order: machine name and CPU class; that UART1 base
+`0x02020000` and stack top `0x9FF00000` took effect; that the decimal printer is
+correct (`0x600D1234` = 1611469364). `rc=124` from `timeout 8` is the normal path
+(the probe ends in an infinite loop).
+
+### 14.4 Traps hit this round (ordered by cost)
+
+| Trap | Shape | Fix |
+|---|---|---|
+| **QEMU leaves SP = 0 when starting the A7** | the first `push {r4,lr}` writes `0xFFFFFFF8` → Data Abort (`ESR 0x9600007f`, `DFSR 0x808`); the vector table at `0x0` is all zeros, so it lands in a loop at `IFAR 0x18000` with no UART output at all | first instruction of `start.S` is `ldr sp, =0x9FF00000` (RAM top `0xA0000000` minus 1 MiB); `_reset` must sit first in `.text.start` |
+| **Never poll the UART status bits** | `USR1`(+0x94) / `USR2`(+0x98) TX-ready bits never get set ⇒ spins forever, looking like "UART misconfigured" | write `UTXD`(+0x40) then a 2000-iteration spin; enough for slow prints |
+| **QEMU's narrow-character path API** | `-kernel` with an absolute path containing Chinese characters (`D:\工作\git_project\ark rtos`) fails | `cd` into the build dir and pass the bare file name |
+| QEMU monitor over a pipe | piped `info mtree` is eaten by readline into `nfo` ⇒ `unknown command` | use `-qmp stdio` if you need the memory map |
+
+### 14.5 Boundaries (what this must not be read as)
+
+1. **This is an L2 carrier, not real hardware.** Per
+   [verification carrier levels](验证载体分级.en.md), it cannot be promoted to L3
+   and cannot replace board-level readings.
+2. It proves **the carrier works**, not that Ark runs on i.MX6ULL, and not that a
+   Linux `zImage` + `rootfs.img` boots (neither artifact is at hand; no dtb check).
+3. No LCD / touch / LED / EEPROM / NIC models exist (§14.2 cost).
+4. The probe does not enable the MMU, the clock tree, or exception vectors — that
+   is port work, not carrier work.
+
+### 14.6 Next (not started; scope must be fixed first)
+
+`kernelsrc/port/arm/cortex-a7` (VBAR vectors, MMU page tables and `pmap` backend,
+GIC-400, i.MX GPT/EPIT timer, UART1 console) → `board/imx6ull_100ask` (DDR
+`0x80000000` linker script, `-kernel` boot convention, `ttymxc0` console) → and only
+then user mode and the ABI question: **ARM32 syscall numbers are a completely
+different numbering from the asm-generic set** (`write`=4, `read`=3, `exit`=1,
+`mmap2`=192, …), so the existing `LX_SYS_*` table cannot be reused as-is.
