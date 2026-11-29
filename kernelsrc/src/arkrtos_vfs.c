@@ -198,6 +198,38 @@ int32 arkrtos_vfs_app_stat(const char *path, uint32 *size, uint32 *mode)
     return ARKRTOS_VFS_ENOSYS;
 }
 
+int32 arkrtos_vfs_app_stat_meta(const char *path, arkrtos_vfs_app_meta_t *out)
+{
+    (void)path;
+    if (out != NULL)
+    {
+        out->mode = 0u;
+        out->size = 0u;
+        out->uid = 0u;
+        out->gid = 0u;
+        out->mtime = 0u;
+    }
+    return ARKRTOS_VFS_ENOSYS;
+}
+
+int32 arkrtos_vfs_app_chmod(const char *path, uint32 mode)
+{
+    (void)path; (void)mode;
+    return ARKRTOS_VFS_ENOSYS;
+}
+
+int32 arkrtos_vfs_app_chown(const char *path, uint32 uid, uint32 gid)
+{
+    (void)path; (void)uid; (void)gid;
+    return ARKRTOS_VFS_ENOSYS;
+}
+
+int32 arkrtos_vfs_app_utimes(const char *path, uint32 mtime_sec)
+{
+    (void)path; (void)mtime_sec;
+    return ARKRTOS_VFS_ENOSYS;
+}
+
 int32 arkrtos_vfs_app_unlink(const char *path)
 {
     (void)path;
@@ -1089,8 +1121,62 @@ int32 arkrtos_vfs_app_stat(const char *path, uint32 *size, uint32 *mode)
     rc = ark_vfs_stat(path, &st);
     if (rc != ARK_VFS_OK) { return rc; }
     if (size != NULL) { *size = (st.size > 0) ? (uint32)st.size : 0u; }
-    if (mode != NULL) { *mode = (uint32)st.mode & ARKRTOS_VFS_S_IFMT; }
+    /* 类型位与权限位一起回：少了权限位，chmod 之后 stat 读不出变化，
+     * `ls -l` 会把每个文件都印成 `----------`。 */
+    if (mode != NULL) { *mode = (uint32)st.mode & (ARKRTOS_VFS_S_IFMT | ARKRTOS_VFS_S_PERM); }
     return ARK_VFS_OK;
+}
+
+int32 arkrtos_vfs_app_stat_meta(const char *path, arkrtos_vfs_app_meta_t *out)
+{
+    struct ark_vfs_stat st;
+    int32 rc;
+
+    if (out == NULL) { return ARK_E_INVAL; }
+    out->mode = 0u;
+    out->size = 0u;
+    out->uid = 0u;
+    out->gid = 0u;
+    out->mtime = 0u;
+    if ((g_vfs_ready == 0u) || (path == NULL) || (path[0] == '\0'))
+    {
+        return ARK_E_INVAL;
+    }
+    rc = ark_vfs_stat(path, &st);
+    if (rc != ARK_VFS_OK) { return rc; }
+    out->mode = (uint32)st.mode & (ARKRTOS_VFS_S_IFMT | ARKRTOS_VFS_S_PERM);
+    out->size = (st.size > 0) ? (uint32)st.size : 0u;
+    out->uid = st.uid;
+    out->gid = st.gid;
+    out->mtime = st.mtime;
+    return ARK_VFS_OK;
+}
+
+int32 arkrtos_vfs_app_chmod(const char *path, uint32 mode)
+{
+    if ((g_vfs_ready == 0u) || (path == NULL) || (path[0] == '\0'))
+    {
+        return ARK_E_INVAL;
+    }
+    return ark_vfs_chmod(path, mode);
+}
+
+int32 arkrtos_vfs_app_chown(const char *path, uint32 uid, uint32 gid)
+{
+    if ((g_vfs_ready == 0u) || (path == NULL) || (path[0] == '\0'))
+    {
+        return ARK_E_INVAL;
+    }
+    return ark_vfs_chown(path, uid, gid);
+}
+
+int32 arkrtos_vfs_app_utimes(const char *path, uint32 mtime_sec)
+{
+    if ((g_vfs_ready == 0u) || (path == NULL) || (path[0] == '\0'))
+    {
+        return ARK_E_INVAL;
+    }
+    return ark_vfs_utimes(path, mtime_sec);
 }
 
 int32 arkrtos_vfs_app_unlink(const char *path)

@@ -71,7 +71,7 @@
 - [kernelsrc/include/arkrtos_ushell_upcall.h](#kernelsrcincludearkrtos_ushell_upcallh)（4 项）
 - [kernelsrc/include/arkrtos_utest.h](#kernelsrcincludearkrtos_utesth)（22 项）
 - [kernelsrc/include/arkrtos_version.h](#kernelsrcincludearkrtos_versionh)（2 项）
-- [kernelsrc/include/arkrtos_vfs.h](#kernelsrcincludearkrtos_vfsh)（44 项）
+- [kernelsrc/include/arkrtos_vfs.h](#kernelsrcincludearkrtos_vfsh)（49 项）
 - [kernelsrc/port/arm/cortex-a7/arkrtos_a7_platform.c](#kernelsrcportarmcortex-a7arkrtos_a7_platformc)（7 项）
 - [kernelsrc/port/arm/cortex-a7/arkrtos_port.c](#kernelsrcportarmcortex-a7arkrtos_portc)（20 项）
 - [kernelsrc/port/arm/cortex-m3/arkrtos_port.c](#kernelsrcportarmcortex-m3arkrtos_portc)（9 项）
@@ -10575,7 +10575,68 @@ int32 arkrtos_vfs_app_close(int32 handle);
 int32 arkrtos_vfs_app_stat(const char *path, uint32 *size, uint32 *mode);
 ```
 
-**按路径取类型与大小（不打开）。mode 收 ARKRTOS_VFS_S_IF***
+**按路径取类型与大小（不打开）。mode 收 ARKRTOS_VFS_S_IF* 类型位**
+**加上** S_I* 权限位——chmod 之后 stat 必须看得见，只回类型位
+会让 `ls -l` 把每个文件都印成 `----------`。
+> 说明：只要大小和类型的老调用方可以继续用它，按位与 S_IFMT 即可。
+
+### `typedef struct {`
+
+```c
+typedef struct {
+```
+
+**一个路径的完整元数据，字段与 POSIX stat 对齐（缺 inode 与 atime）。**
+> 说明：mtime 的口径是「开机以来的秒数」，不是墙钟：本机没有 RTC 也没有
+epoch，能排序两次改动，说不出它们发生在什么时候。0 表示「这个
+文件系统不存时间」，不是「1970-01-01」。
+
+### `int32 arkrtos_vfs_app_stat_meta(const char *path, arkrtos_vfs_app_meta`
+
+```c
+int32 arkrtos_vfs_app_stat_meta(const char *path, arkrtos_vfs_app_meta_t *out);
+```
+
+**按路径取完整元数据（不打开）。**
+**返回**：0=成功；ARK_E_INVAL 参数非法或 VFS 未初始化；ARK_E_NOENT 不存在；
+其余为下层错误码
+> 说明：与 app_stat 是同一份数据的两种宽度：那个只要大小/类型，这个连
+权限位、属主、时间一起给。实现上 app_stat 就是它的薄封装。
+
+### `int32 arkrtos_vfs_app_chmod(const char *path, uint32 mode);`
+
+```c
+int32 arkrtos_vfs_app_chmod(const char *path, uint32 mode);
+```
+
+**改一个路径的访问权限位（POSIX chmod 的内核侧）。**
+- `mode`：只用 ARKRTOS_VFS_S_PERM 那 12 位，类型位由文件系统自己给
+**返回**：0=成功；ARK_E_NOENT 不存在；ARK_E_ROFS 只读挂载；
+ARK_E_NOSYS 该文件系统不存权限位（littlefs、devfs、procfs）
+> 说明：不做权限检查：VFS 没有「当前用户」，所以谁调谁就是 root。
+这一点写在已知限制里，不假装有属主语义。
+
+### `int32 arkrtos_vfs_app_chown(const char *path, uint32 uid, uint32 gid);`
+
+```c
+int32 arkrtos_vfs_app_chown(const char *path, uint32 uid, uint32 gid);
+```
+
+**改一个路径的属主（数字 uid/gid）。**
+**返回**：0=成功；ARK_E_NOENT；ARK_E_ROFS；ARK_E_NOSYS 该文件系统不存属主；
+ARK_E_INVAL 数值超出该文件系统能存的宽度（ramfs 只存 1 字节）
+
+### `int32 arkrtos_vfs_app_utimes(const char *path, uint32 mtime_sec);`
+
+```c
+int32 arkrtos_vfs_app_utimes(const char *path, uint32 mtime_sec);
+```
+
+**改一个路径的修改时间（POSIX utimensat 的内核侧）。**
+- `mtime_sec`：秒；调用方给的时钟域原样存下（ABI 层用开机秒数）
+**返回**：0=成功；ARK_E_NOENT；ARK_E_ROFS；ARK_E_NOSYS 该文件系统不存时间
+> 说明：只有 mtime：VFS 没有 atime/ctime，硬造两个永远同步变化的列只会让
+stat 看起来更丰富而不更可信。
 
 ### `int32 arkrtos_vfs_app_unlink(const char *path);`
 

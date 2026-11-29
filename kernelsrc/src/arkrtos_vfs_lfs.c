@@ -505,7 +505,8 @@ const ark_vfs_fsdrv_t arkrtos_vfs_lfs_fsdrv = {
     lfs_closedir,
     NULL,               /* chmod: littlefs 没有访问位可改           */
     NULL,               /* chown: 也没有属主可改                    */
-    lfs_truncate        /* 改长度：见上面的理由                      */
+    lfs_truncate,       /* 改长度：见上面的理由                      */
+    NULL                /* utimes: littlefs 不存时间戳              */
 };
 
 #else   /* VFS / VFS_LFS / FS 三者不全开 */

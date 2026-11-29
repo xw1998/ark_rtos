@@ -566,14 +566,14 @@ board has no interactive input — an unprinted table is an unverified function)
 [lxstat] slots=11 overflow=0
 [lxstat] nr 64 x102   (write)      [lxstat] nr 160 x1  (uname)
 [lxstat] nr 113 x2    (clock_gettime)
-[lxstat] nr 278 x1    (getrandom: unknown number, returns -38)
+[lxstat] nr 132 x1    (sigaltstack: unknown number, returns -38)
 [lxstat] nr 172 x1    (getpid)     [lxstat] nr 214 x2  (brk)
 [lxstat] nr 222 x1    (mmap)       [lxstat] nr 56 x2   (openat)
 [lxstat] nr 63 x1     (read)       [lxstat] nr 57 x1   (close)
 [lxstat] nr 93 x1     (exit)
 ```
 
-`getrandom(unknown nr) -> -38 ok`, `PASS: every syscall answered as specified`
+`sigaltstack(unknown nr) -> -38 ok`, `PASS: every syscall answered as specified`
 and `exit code 7` all stay in the same boot, and the `[ELF]`/`[FS]` readouts are
 untouched.
 
@@ -582,7 +582,9 @@ of `example/qemu_loongarch64/elf/linux_hello.c`, not from a real distribution
 binary. The real profile needs gate 1 solved first. The `lxstat` shell command
 itself has compile-and-register evidence only (no interactive stdin under QEMU);
 the serial evidence is the demo printout above. `linux_hello.c` also gained a
-negative case this round — `getrandom(278) -> -ENOSYS` — because none of the
+negative case — `<unimplemented number> -> -ENOSYS`, `sigaltstack`(132) since
+B5b; the earlier `getrandom`(278) sample became a real syscall in B4 and now
+answers `-EFAULT` for a null buffer — because none of the
 previous 13 checks ever hit an unimplemented number, so "unknown numbers get
 counted" was unproven.
 
@@ -643,7 +645,7 @@ off — **a stub is still size**.
 **(b) Image: the extra 56 B is the demo program, not the kernel.** A clean
 rebuild gives `.text / .data / .bss = 413808 / 448 / 786964` against a
 `413752 / 448 / 786964` baseline. All 56 B come from the **`linux_hello` blob
-compiled into the image**: the same source without this round's `getrandom`
+compiled into the image**: the same source without the unknown-number
 check compiles to 2736 B of text instead of 2792 B. Kernel side 0 B,
 `.data/.bss` 0 B.
 

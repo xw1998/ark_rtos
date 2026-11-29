@@ -1302,25 +1302,20 @@ static void   *s_sio_uc;
 static int     s_pipe_hits;
 static void   *s_pipe_si;
 
+/* POSIX/Linux 口径：SA_SIGINFO 递给 handler 的 siginfo_t 与 ucontext_t
+ * 就铺在内核为信号搭的那层用户栈上，**只在 handler 内部有效**；handler
+ * 一返回，这块用户栈马上会被后续调用链重新使用（这是 Linux 上写明、
+ * 也在本夹具 qemu 实测里直接观测到的行为）。所以要在 handler **里面**
+ * 把要校的字段拷进静态副本，返回后只读副本，不再顺着那个已悬空的指针
+ * 读——那样读到什么全凭覆盖时序，是夹具自身的读法脆弱。 */
+static lx_long s_sio_snap[7];   /* signo, errno, code, pid/band, uid, band64, fd */
+static lx_long s_sio_uc_pc;
+static lx_long s_pipe_snap[3];  /* signo, code, pid */
+
 /* U-31：SA_SIGINFO 的 handler 是三参的。siginfo_t / ucontext_t 的字段偏移
  * 按 Linux loongarch64 UAPI 的布局读（si_signo 0、si_errno 4、si_code 8、
  * si_pid 16、si_uid 20、si_band 16、si_fd 24；uc_sigmask 40、
  * uc_mcontext.pc 168）。这里只读，不改。 */
-static void on_sigio(unsigned long signo, void *si, void *uc)
-{
-    s_sio_hits++;
-    s_sio_signo = (lx_long)signo;
-    s_sio_si = si;
-    s_sio_uc = uc;
-}
-
-static void on_sigpipe(unsigned long signo, void *si, void *uc)
-{
-    (void)uc;
-    s_pipe_hits++;
-    s_pipe_si = si;
-}
-
 static lx_long si_i32(const void *si, int off)
 {
     return (lx_long)(*(const int *)((const char *)si + off));
@@ -1329,6 +1324,33 @@ static lx_long si_i32(const void *si, int off)
 static lx_long si_i64(const void *si, int off)
 {
     return (lx_long)(*(const lx_long *)((const char *)si + off));
+}
+
+/* 两个 handler 都只在**进场时**取值：siginfo/ucontext 出 handler 即失效。 */
+static void on_sigio(unsigned long signo, void *si, void *uc)
+{
+    s_sio_hits++;
+    s_sio_signo = (lx_long)signo;
+    s_sio_si = si;
+    s_sio_uc = uc;
+    s_sio_snap[0] = (lx_long)signo;
+    s_sio_snap[1] = si_i32(si, 4);
+    s_sio_snap[2] = si_i32(si, 8);
+    s_sio_snap[3] = si_i32(si, 16);
+    s_sio_snap[4] = si_i32(si, 20);
+    s_sio_snap[5] = si_i64(si, 16);
+    s_sio_snap[6] = si_i32(si, 24);
+    s_sio_uc_pc = si_i64(uc, 168);
+}
+
+static void on_sigpipe(unsigned long signo, void *si, void *uc)
+{
+    (void)uc;
+    s_pipe_hits++;
+    s_pipe_si = si;
+    s_pipe_snap[0] = (lx_long)signo;
+    s_pipe_snap[1] = si_i32(si, 8);
+    s_pipe_snap[2] = si_i32(si, 16);
 }
 
 static void sio_check(const char *what, lx_long got, lx_long want)
@@ -1419,13 +1441,14 @@ static void sio_probe(void)
     sio_check("SIGIO signo is 29", s_sio_signo, LX_SIGIO);
     sio_check("SIGIO siginfo pointer is set",
               (s_sio_si != (void *)0) ? 1 : 0, 1);
-    sio_check("SIGIO si_signo", si_i32(s_sio_si, 0), LX_SIGIO);
-    sio_check("SIGIO si_code is POLL_IN", si_i32(s_sio_si, 8), 1);
-    sio_check("SIGIO si_band", si_i64(s_sio_si, 16), 0x41);
-    sio_check("SIGIO si_fd", si_i32(s_sio_si, 24), (lx_long)fds[0]);
+    /* 下面这些读的是 handler 内取的快照（见 on_sigio 的注释）。 */
+    sio_check("SIGIO si_signo", s_sio_snap[0], LX_SIGIO);
+    sio_check("SIGIO si_code is POLL_IN", s_sio_snap[2], 1);
+    sio_check("SIGIO si_band", s_sio_snap[5], 0x41);
+    sio_check("SIGIO si_fd", s_sio_snap[6], (lx_long)fds[0]);
     sio_check("SIGIO ucontext pc is non-zero",
               ((s_sio_uc != (void *)0) &&
-               (si_i64(s_sio_uc, 168) != 0)) ? 1 : 0, 1);
+               (s_sio_uc_pc != 0)) ? 1 : 0, 1);
     b[0] = 0;
     b[1] = 0;
     sio_check("read still returns the byte",
@@ -1486,13 +1509,9 @@ static void sio_probe(void)
         wrc = lx3(LX_WRITE, pfds[1], (lx_long)(unsigned long)"p", 1);
         sio_check("write with no reader returns -EPIPE", wrc, -LX_EPIPE);
         sio_check("SIGPIPE handler ran", s_pipe_hits - phits0, 1);
-        sio_check("SIGPIPE si_signo",
-                  (s_pipe_si != (void *)0) ? si_i32(s_pipe_si, 0) : -1,
-                  LX_SIGPIPE);
-        sio_check("SIGPIPE si_code is SI_USER",
-                  (s_pipe_si != (void *)0) ? si_i32(s_pipe_si, 8) : -1, 0);
-        sio_check("SIGPIPE si_pid is self",
-                  (s_pipe_si != (void *)0) ? si_i32(s_pipe_si, 16) : -1,
+        sio_check("SIGPIPE si_signo", s_pipe_snap[0], LX_SIGPIPE);
+        sio_check("SIGPIPE si_code is SI_USER", s_pipe_snap[1], 0);
+        sio_check("SIGPIPE si_pid is self", s_pipe_snap[2],
                   lx1(LX_GETPID, 0));
         (void)lx1(LX_CLOSE, pfds[1]);
     }

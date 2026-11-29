@@ -1186,6 +1186,15 @@ int32_t ark_vfs_chmod(const char *path, uint32_t mode)
     return r;
 }
 
+uint32_t ark_vfs_now_sec(void)
+{
+    if (g_hooks.now_ms == NULL)
+    {
+        return 0u;          /* no clock: 0 keeps meaning "no time known" */
+    }
+    return (uint32_t)(g_hooks.now_ms(g_hooks.user) / 1000u);
+}
+
 int32_t ark_vfs_chown(const char *path, uint32_t uid, uint32_t gid)
 {
     char rel[ARK_VFS_PATH_MAX];
@@ -1216,6 +1225,40 @@ int32_t ark_vfs_chown(const char *path, uint32_t uid, uint32_t gid)
         return ARK_E_NOSYS;
     }
     r = mnt->fs->chown(mnt, rel, uid, gid);
+    ark_p_exit(token);
+    return r;
+}
+
+int32_t ark_vfs_utimes(const char *path, uint32_t mtime)
+{
+    char rel[ARK_VFS_PATH_MAX];
+    struct ark_vfs_mnt *mnt = NULL;
+    int32_t r;
+    void *token;
+
+    token = ark_p_enter();
+    r = ark_vfs_resolve(path, &mnt, rel);
+    if (r != ARK_VFS_OK)
+    {
+        ark_p_exit(token);
+        return r;
+    }
+    if ((mnt->flags & ARK_MNT_RO) != 0u)
+    {
+        ark_p_exit(token);
+        return ARK_E_ROFS;
+    }
+    if (rel[0] == '\0')
+    {
+        ark_p_exit(token);
+        return ARK_E_INVAL;     /* the mount root is not a changeable node */
+    }
+    if (mnt->fs->utimes == NULL)
+    {
+        ark_p_exit(token);
+        return ARK_E_NOSYS;
+    }
+    r = mnt->fs->utimes(mnt, rel, mtime);
     ark_p_exit(token);
     return r;
 }

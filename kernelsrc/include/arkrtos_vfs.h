@@ -329,8 +329,61 @@ int32 arkrtos_vfs_app_readdir(int32 handle, char *name, uint32 cap,
 /** @brief 归还句柄。目录句柄与文件句柄走同一个入口 */
 int32 arkrtos_vfs_app_close(int32 handle);
 
-/** @brief 按路径取类型与大小（不打开）。mode 收 ARKRTOS_VFS_S_IF* */
+/** @brief 按路径取类型与大小（不打开）。mode 收 ARKRTOS_VFS_S_IF* 类型位
+ *         **加上** S_I* 权限位——chmod 之后 stat 必须看得见，只回类型位
+ *         会让 `ls -l` 把每个文件都印成 `----------`。
+ * @note  只要大小和类型的老调用方可以继续用它，按位与 S_IFMT 即可。 */
 int32 arkrtos_vfs_app_stat(const char *path, uint32 *size, uint32 *mode);
+
+/**
+* @brief 一个路径的完整元数据，字段与 POSIX stat 对齐（缺 inode 与 atime）。
+* @note  mtime 的口径是「开机以来的秒数」，不是墙钟：本机没有 RTC 也没有
+*        epoch，能排序两次改动，说不出它们发生在什么时候。0 表示「这个
+*        文件系统不存时间」，不是「1970-01-01」。
+*/
+typedef struct
+{
+    uint32 mode;    /**< ARKRTOS_VFS_S_IF* 类型位 | S_I* 权限位 */
+    uint32 size;    /**< 字节数；目录为 0                        */
+    uint32 uid;     /**< 数字属主                               */
+    uint32 gid;     /**< 数字属组                               */
+    uint32 mtime;   /**< 秒；0 = 不存时间                        */
+} arkrtos_vfs_app_meta_t;
+
+/**
+* @brief 按路径取完整元数据（不打开）。
+* @return 0=成功；ARK_E_INVAL 参数非法或 VFS 未初始化；ARK_E_NOENT 不存在；
+*         其余为下层错误码
+* @note  与 app_stat 是同一份数据的两种宽度：那个只要大小/类型，这个连
+*        权限位、属主、时间一起给。实现上 app_stat 就是它的薄封装。
+*/
+int32 arkrtos_vfs_app_stat_meta(const char *path, arkrtos_vfs_app_meta_t *out);
+
+/**
+* @brief 改一个路径的访问权限位（POSIX chmod 的内核侧）。
+* @param mode 只用 ARKRTOS_VFS_S_PERM 那 12 位，类型位由文件系统自己给
+* @return 0=成功；ARK_E_NOENT 不存在；ARK_E_ROFS 只读挂载；
+*         ARK_E_NOSYS 该文件系统不存权限位（littlefs、devfs、procfs）
+* @note  不做权限检查：VFS 没有「当前用户」，所以谁调谁就是 root。
+*        这一点写在已知限制里，不假装有属主语义。
+*/
+int32 arkrtos_vfs_app_chmod(const char *path, uint32 mode);
+
+/**
+* @brief 改一个路径的属主（数字 uid/gid）。
+* @return 0=成功；ARK_E_NOENT；ARK_E_ROFS；ARK_E_NOSYS 该文件系统不存属主；
+*         ARK_E_INVAL 数值超出该文件系统能存的宽度（ramfs 只存 1 字节）
+*/
+int32 arkrtos_vfs_app_chown(const char *path, uint32 uid, uint32 gid);
+
+/**
+* @brief 改一个路径的修改时间（POSIX utimensat 的内核侧）。
+* @param mtime_sec 秒；调用方给的时钟域原样存下（ABI 层用开机秒数）
+* @return 0=成功；ARK_E_NOENT；ARK_E_ROFS；ARK_E_NOSYS 该文件系统不存时间
+* @note  只有 mtime：VFS 没有 atime/ctime，硬造两个永远同步变化的列只会让
+*        stat 看起来更丰富而不更可信。
+*/
+int32 arkrtos_vfs_app_utimes(const char *path, uint32 mtime_sec);
 
 /** @brief 删除一个文件（目录不可用这个入口删） */
 int32 arkrtos_vfs_app_unlink(const char *path);

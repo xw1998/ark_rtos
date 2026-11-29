@@ -69,6 +69,7 @@ struct ark_ramfs_node {
     uint8_t  data[ARK_RAMFS_FILE_CAP];
     uint8_t  uid;
     uint8_t  gid;
+    uint32_t mtime;                    /* seconds since boot; 0 = never stamped */
 };
 
 struct ark_ramfs_dir {
@@ -76,6 +77,7 @@ struct ark_ramfs_dir {
     uint16_t perm;                     /* ARK_S_I* access bits only */
     uint8_t  uid;
     uint8_t  gid;
+    uint32_t mtime;                    /* seconds since boot; 0 = never stamped */
     char     name[ARK_VFS_PATH_MAX];
 };
 
@@ -222,6 +224,7 @@ static int32_t p_ensure_parents(const char *rel)
                         g_dirs[j].perm = (uint16_t)ARK_RAMFS_PERM_DIR;
                         g_dirs[j].uid = 0u;
                         g_dirs[j].gid = 0u;
+                        g_dirs[j].mtime = ark_vfs_now_sec();
                         g_dirs[j].used = 1u;
                         break;
                     }
@@ -332,6 +335,7 @@ static int32_t ramfs_open(struct ark_vfs_mnt *mnt, const char *rel, int flags,
         node->perm = (uint16_t)ARK_RAMFS_PERM_FILE;
         node->uid = 0u;
         node->gid = 0u;
+        node->mtime = ark_vfs_now_sec();
         if (ark_p_strcpy(node->name, ARK_VFS_PATH_MAX, rel) < 0)
         {
             node->used = 0u;
@@ -425,6 +429,7 @@ static ark_ssize_t ramfs_write(struct ark_vfs_file *f, const void *buf, ark_size
     {
         node->size = f->pos;
     }
+    node->mtime = ark_vfs_now_sec();
     return (ark_ssize_t)take;
 }
 
@@ -488,7 +493,7 @@ static int32_t ramfs_stat(struct ark_vfs_mnt *mnt, const char *rel,
     {
         st->mode = (uint32_t)(ARK_S_IFREG | node->perm);
         st->size = (ark_off_t)node->size;
-        st->mtime = 0u;
+        st->mtime = node->mtime;
         st->uid = (uint32_t)node->uid;
         st->gid = (uint32_t)node->gid;
         return ARK_VFS_OK;
@@ -498,7 +503,7 @@ static int32_t ramfs_stat(struct ark_vfs_mnt *mnt, const char *rel,
     {
         st->mode = (uint32_t)(ARK_S_IFDIR | dir->perm);
         st->size = 0;
-        st->mtime = 0u;
+        st->mtime = dir->mtime;
         st->uid = (uint32_t)dir->uid;
         st->gid = (uint32_t)dir->gid;
         return ARK_VFS_OK;
@@ -562,6 +567,7 @@ static int32_t ramfs_mkdir(struct ark_vfs_mnt *mnt, const char *rel)
             g_dirs[i].perm = (uint16_t)ARK_RAMFS_PERM_DIR;
             g_dirs[i].uid = 0u;
             g_dirs[i].gid = 0u;
+            g_dirs[i].mtime = ark_vfs_now_sec();
             g_dirs[i].used = 1u;
             return ARK_VFS_OK;
         }
@@ -833,7 +839,31 @@ static int32_t ramfs_truncate(struct ark_vfs_mnt *mnt, struct ark_vfs_file *f,
         ark_p_memset(&node->data[old], 0, (ark_size_t)(size - (ark_off_t)old));
     }
     node->size = (uint16_t)size;
+    node->mtime = ark_vfs_now_sec();
     return ARK_VFS_OK;
+}
+
+static int32_t ramfs_utimes(struct ark_vfs_mnt *mnt, const char *rel,
+                           uint32_t mtime)
+{
+    struct ark_ramfs_node *node;
+    struct ark_ramfs_dir *dir;
+
+    (void)mnt;
+
+    node = p_find_file(rel);
+    if (node != NULL)
+    {
+        node->mtime = mtime;
+        return ARK_VFS_OK;
+    }
+    dir = p_find_dir(rel);
+    if (dir != NULL)
+    {
+        dir->mtime = mtime;
+        return ARK_VFS_OK;
+    }
+    return ARK_E_NOENT;
 }
 
 static const ark_vfs_fsdrv_t g_ramfs = {
@@ -857,7 +887,8 @@ static const ark_vfs_fsdrv_t g_ramfs = {
     ramfs_closedir,
     ramfs_chmod,
     ramfs_chown,
-    ramfs_truncate
+    ramfs_truncate,
+    ramfs_utimes
 };
 
 const ark_vfs_fsdrv_t *ark_ramfs_fs(void)
@@ -876,6 +907,7 @@ void ark_ramfs_reset(void)
         g_nodes[i].perm = 0u;
         g_nodes[i].uid = 0u;
         g_nodes[i].gid = 0u;
+        g_nodes[i].mtime = 0u;
         g_nodes[i].name[0] = '\0';
     }
     for (i = 0; i < ARK_RAMFS_MAX_DIRS; i++)
@@ -884,6 +916,7 @@ void ark_ramfs_reset(void)
         g_dirs[i].perm = 0u;
         g_dirs[i].uid = 0u;
         g_dirs[i].gid = 0u;
+        g_dirs[i].mtime = 0u;
         g_dirs[i].name[0] = '\0';
     }
     for (i = 0; i < ARK_RAMFS_MAX_OPEN; i++)

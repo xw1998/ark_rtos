@@ -265,7 +265,7 @@ static const ark_vfs_fsdrv_t g_devfs = {
     devfs_mount, NULL,
     devfs_open, devfs_close, NULL, NULL, NULL,
     devfs_stat, NULL, NULL, NULL, NULL, devfs_readdir, NULL,
-    NULL, NULL, NULL
+    NULL, NULL, NULL, NULL
 };
 
 /* ---- lfs 替身 ---- */
@@ -382,7 +382,7 @@ const ark_vfs_fsdrv_t arkrtos_vfs_lfs_fsdrv = {
     lfs_open, lfs_close, lfs_read, lfs_write, lfs_seek,
     lfs_stat, lfs_unlink, lfs_mkdir, lfs_rename,
     lfs_opendir, lfs_readdir, lfs_closedir,
-    NULL, NULL, lfs_truncate
+    NULL, NULL, lfs_truncate, NULL
 };
 
 /* ============================================================
@@ -836,6 +836,49 @@ static void test_facade_io(void)
     CK_I(arkrtos_vfs_chown(NULL, 1u, 1u), ARK_E_INVAL);
     CK_I(arkrtos_vfs_chown("/tmp/a.txt", 1u, 2u), 0);
     CK_I(arkrtos_vfs_chown("/nope", 1u, 2u), ARK_E_NOENT);
+
+    /* B5b：元数据门面（stat_meta / chmod / chown / utimes）——ABI 层的唯一事实源 */
+    {
+        arkrtos_vfs_app_meta_t meta;
+
+        memset(&meta, 0, sizeof(meta));
+        CK_I(arkrtos_vfs_app_stat_meta(NULL, &meta), ARK_E_INVAL);
+        CK_I(arkrtos_vfs_app_stat_meta("", &meta), ARK_E_INVAL);
+        CK_I(arkrtos_vfs_app_stat_meta("/tmp/a.txt", NULL), ARK_E_INVAL);
+        CK_I(arkrtos_vfs_app_stat_meta("/nope", &meta), ARK_E_NOENT);
+        CK_I(arkrtos_vfs_app_stat_meta("/tmp/a.txt", &meta), 0);
+        CK_I(meta.size, 5u);
+        CK(((meta.mode & ARKRTOS_VFS_S_IFMT) == ARKRTOS_VFS_S_IFREG) != 0u);
+
+        CK_I(arkrtos_vfs_app_chmod(NULL, 0600u), ARK_E_INVAL);
+        CK_I(arkrtos_vfs_app_chmod("", 0600u), ARK_E_INVAL);
+        CK_I(arkrtos_vfs_app_chmod("/nope", 0600u), ARK_E_NOENT);
+        CK_I(arkrtos_vfs_app_chmod("/tmp/a.txt", 0640u), 0);
+        memset(&meta, 0, sizeof(meta));
+        CK_I(arkrtos_vfs_app_stat_meta("/tmp/a.txt", &meta), 0);
+        CK(((meta.mode & 0777u) == 0640u) != 0u);
+
+        CK_I(arkrtos_vfs_app_chown(NULL, 1u, 1u), ARK_E_INVAL);
+        CK_I(arkrtos_vfs_app_chown("", 1u, 1u), ARK_E_INVAL);
+        CK_I(arkrtos_vfs_app_chown("/nope", 1u, 1u), ARK_E_NOENT);
+        CK_I(arkrtos_vfs_app_chown("/tmp/a.txt", 7u, 8u), 0);
+        memset(&meta, 0, sizeof(meta));
+        CK_I(arkrtos_vfs_app_stat_meta("/tmp/a.txt", &meta), 0);
+        CK_I(meta.uid, 7u);
+        CK_I(meta.gid, 8u);
+
+        CK_I(arkrtos_vfs_app_utimes(NULL, 5u), ARK_E_INVAL);
+        CK_I(arkrtos_vfs_app_utimes("", 5u), ARK_E_INVAL);
+        CK_I(arkrtos_vfs_app_utimes("/nope", 5u), ARK_E_NOENT);
+        CK_I(arkrtos_vfs_app_utimes("/tmp/a.txt", 1234u), 0);
+        memset(&meta, 0, sizeof(meta));
+        CK_I(arkrtos_vfs_app_stat_meta("/tmp/a.txt", &meta), 0);
+        CK_I(meta.mtime, 1234u);
+
+        /* 目录节点同样带 perm/uid/gid/mtime */
+        CK_I(arkrtos_vfs_app_chmod("/tmp", 0750u), 0);
+        CK_I(arkrtos_vfs_app_utimes("/tmp", 4321u), 0);
+    }
 }
 
 /* ============================================================
@@ -1101,6 +1144,8 @@ static void test_app_dirs(void)
     CK_I(arkrtos_vfs_app_stat("/tmp/a.txt", &size, &mode), 0);
     CK_I(size, 5u);
     CK(((mode & ARKRTOS_VFS_S_IFMT) == ARKRTOS_VFS_S_IFREG) != 0u);
+    /* B5 缺陷修复：mode 必须带权限位，不能只剩类型位（否则 ls -l 印成 ----------） */
+    CK(((mode & 0777u) != 0u) != 0u);
     CK_I(arkrtos_vfs_app_stat("/tmp", NULL, &mode), 0);
     CK(((mode & ARKRTOS_VFS_S_IFMT) == ARKRTOS_VFS_S_IFDIR) != 0u);
     CK_I(arkrtos_vfs_app_stat("/nope", &size, &mode), ARK_E_NOENT);

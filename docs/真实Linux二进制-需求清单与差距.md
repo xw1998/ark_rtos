@@ -555,7 +555,7 @@ QEMU 实测（`elf_demo.c` 在 linux demo 之后直接打印，因为这块板�
 [lxstat] nr 64 x102    (write)
 [lxstat] nr 160 x1     (uname)
 [lxstat] nr 113 x2     (clock_gettime)
-[lxstat] nr 278 x1     (getrandom：未实现号，回 -38)
+[lxstat] nr 132 x1     (sigaltstack：未实现号，回 -38)
 [lxstat] nr 172 x1     (getpid)
 [lxstat] nr 214 x2     (brk)
 [lxstat] nr 222 x1     (mmap)
@@ -565,7 +565,7 @@ QEMU 实测（`elf_demo.c` 在 linux demo 之后直接打印，因为这块板�
 [lxstat] nr 93 x1      (exit)
 ```
 
-同一次启动里 `[linux] getrandom(unknown nr) -> -38 ok`、`PASS: every syscall
+同一次启动里 `[linux] sigaltstack(unknown nr) -> -38 ok`、`PASS: every syscall
 answered as specified`、`finished after 0 ms, exit code 7` 都在，
 `[ELF]`/`[FS]` 旁路读数也在——**兼容层不许把别人的演示搞坏**。
 
@@ -583,10 +583,11 @@ nr  64 write           x102
 放开、二进制真能跑到 `main` 之后才采得到。`lxstat` 的 shell 命令本身只有
 「编译 + 注册」级证据（QEMU 没有交互式输入），串口证据来自上面的直方图打印。
 
-另外，`linux_hello.c` 本轮新增了一条负例 `getrandom(278) -> -ENOSYS`：
-原来的 13 条 check **没有一条**打到「未实现的号」，没有它就证明不了「未知号
-被计数」。这也是直方图存在的理由——总数会算 `-ENOSYS`，直方图才回答
-「是哪个号」。
+另外，`linux_hello.c` 有一条负例 `<未实现的号> -> -ENOSYS`（B5b 起用
+`sigaltstack`(132)；早前用的 `getrandom`(278) 自 B4 已实现，传空缓冲回的是
+`-EFAULT`，不能再当「未知号」）：原来的 13 条 check **没有一条**打到
+「未实现的号」，没有它就证明不了「未知号被计数」。这也是直方图存在的理由
+——总数会算 `-ENOSYS`，直方图才回答「是哪个号」。
 
 ---
 
@@ -641,7 +642,7 @@ py -3 tools/realbin_gate.py        # 7 项，全过打印 REALBIN-GATE OK
 **(b) 镜像：多出来的 56 B 是演示程序，不是内核。** 干净重建后
 `.text / .data / .bss = 413808 / 448 / 786964`；改前基线是
 `413752 / 448 / 786964`。差的 56 B 全部来自**编进镜像的 `linux_hello` blob**：
-同一个 `.c` 去掉本轮新加的那条 `getrandom` check 后单独编，text 从 2792 B
+同一个 `.c` 去掉那条「未知号」check 后单独编，text 从 2792 B
 降到 2736 B，正好 56 B。也就是说内核侧 0 B、`.data/.bss` 0 B。
 
 **(c) 默认档没有新符号**：`nm` 里 `lxstat` / `nr_slot` / `nr_overflow`

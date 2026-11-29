@@ -135,6 +135,20 @@ int main(void)
 #define T_NR_NEWFSTATAT     (79u)
 #define T_NR_FSTAT          (80u)
 #define T_NR_UMASK          (166u)
+#define T_NR_FCHMOD         (52u)
+#define T_NR_FCHMODAT       (53u)
+#define T_NR_FCHOWNAT       (54u)
+#define T_NR_FCHOWN         (55u)
+#define T_NR_UTIMENSAT      (88u)
+#define T_NR_FCHMODAT2      (452u)
+#define T_PSEUDO_ARM_UTIMENSAT32  (4024u)
+#define T_PSEUDO_ARM_UTIMENSAT64  (4025u)
+#define T_PSEUDO_ARM_CHMOD        (4026u)
+#define T_PSEUDO_ARM_CHOWN16      (4027u)
+#define T_PSEUDO_ARM_CHOWN32      (4028u)
+#define T_PSEUDO_ARM_FCHOWN16     (4029u)
+#define T_UTIME_NOW         (0x3FFFFFFFu)
+#define T_UTIME_OMIT        (0x3FFFFFFEu)
 /* B6：睡眠与 time64 布局（asm-generic 101/115；ARM 的 162/265/407 走伪号）。 */
 #define T_NR_NANOSLEEP          (101u)
 #define T_NR_CLOCK_NANOSLEEP    (115u)
@@ -345,6 +359,7 @@ int main(void)
 #define T_IOV_OFF           (0x00E00u)   /* iovec 数组（8/16 字节一格） */
 #define T_DIRENT_OFF        (0x01500u)   /* linux_dirent64 缓冲（256 字节） */
 #define T_STAT_OFF          (0x01800u)   /* struct stat 缓冲（128 字节 + 哨兵） */
+#define T_TIME_OFF          (0x01A00u)   /* utimensat 的 struct timespec[2] */
 /* *at 族与 access 的标志（asm-generic 值）。 */
 #define T_AT_FDCWD          (-100L)
 #define T_AT_REMOVEDIR      (0x200L)
@@ -399,10 +414,14 @@ static unsigned long u_ptr(uint32 off)
     return U_BASE + (unsigned long)off;
 }
 
+/* ARM 档只用 u_put32 / u_put_str 铺字节（号表探针不搬整块结构），
+ * 所以这一条在 ARM 档编进来就是未使用函数。 */
+#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
 static void u_put(uint32 off, const void *src, uint32 len)
 {
     memcpy(&g_user[off], src, (size_t)len);
 }
+#endif
 
 static void u_get(uint32 off, void *dst, uint32 len)
 {
@@ -955,9 +974,12 @@ void arkrtos_console_unlock(void)
 static int32  g_stat_rc;
 static uint32 g_stat_size;
 static uint32 g_stat_mode;
+static uint32 g_stat_uid;
+static uint32 g_stat_gid;
+static uint32 g_stat_mtime;
 static char   g_stat_path[64];
 
-int32 arkrtos_vfs_app_stat(const char *path, uint32 *size, uint32 *mode)
+static void stub_stat_record(const char *path)
 {
     size_t n = strlen(path);
 
@@ -967,13 +989,111 @@ int32 arkrtos_vfs_app_stat(const char *path, uint32 *size, uint32 *mode)
     }
     memcpy(g_stat_path, path, n);
     g_stat_path[n] = 0;
+}
 
+int32 arkrtos_vfs_app_stat_meta(const char *path, arkrtos_vfs_app_meta_t *out)
+{
+    stub_stat_record(path);
+    if(out == NULL)
+    {
+        return -1;
+    }
+    out->mode = 0u;
+    out->size = 0u;
+    out->uid = 0u;
+    out->gid = 0u;
+    out->mtime = 0u;
     if(g_stat_rc != 0)
     {
         return g_stat_rc;
     }
-    *size = g_stat_size;
-    *mode = g_stat_mode;
+    out->mode = g_stat_mode;
+    out->size = g_stat_size;
+    out->uid = g_stat_uid;
+    out->gid = g_stat_gid;
+    out->mtime = g_stat_mtime;
+    return 0;
+}
+
+int32 arkrtos_vfs_app_stat(const char *path, uint32 *size, uint32 *mode)
+{
+    arkrtos_vfs_app_meta_t meta;
+    int32 rc = arkrtos_vfs_app_stat_meta(path, &meta);
+
+    if(mode != NULL) { *mode = 0u; }
+    if(size != NULL) { *size = 0u; }
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(size != NULL) { *size = meta.size; }
+    if(mode != NULL) { *mode = meta.mode; }
+    return 0;
+}
+
+/* 元数据修改：记下最后一次调用，并把新的值立刻生效到 stat 桩上——用例要
+ * 「改了之后 stat 读得出」，所以桩不能只记账。 */
+static int32  g_meta_rc;              /* 非 0：元数据门面回这个错误码 */
+static int32  g_chmod_calls;
+static int32  g_chown_calls;
+static int32  g_utimes_calls;
+static char   g_meta_path[64];
+static uint32 g_meta_mode;
+static uint32 g_meta_uid;
+static uint32 g_meta_gid;
+static uint32 g_meta_mtime;
+
+static void stub_meta_record(const char *path)
+{
+    size_t n = strlen(path);
+
+    if(n >= sizeof(g_meta_path))
+    {
+        n = sizeof(g_meta_path) - 1u;
+    }
+    memcpy(g_meta_path, path, n);
+    g_meta_path[n] = 0;
+}
+
+int32 arkrtos_vfs_app_chmod(const char *path, uint32 mode)
+{
+    stub_meta_record(path);
+    g_chmod_calls++;
+    g_meta_mode = mode;
+    if(g_meta_rc != 0)
+    {
+        return g_meta_rc;
+    }
+    g_stat_mode = (g_stat_mode & ~(uint32)ARKRTOS_VFS_S_PERM) |
+                  (mode & (uint32)ARKRTOS_VFS_S_PERM);
+    return 0;
+}
+
+int32 arkrtos_vfs_app_chown(const char *path, uint32 uid, uint32 gid)
+{
+    stub_meta_record(path);
+    g_chown_calls++;
+    g_meta_uid = uid;
+    g_meta_gid = gid;
+    if(g_meta_rc != 0)
+    {
+        return g_meta_rc;
+    }
+    g_stat_uid = uid;
+    g_stat_gid = gid;
+    return 0;
+}
+
+int32 arkrtos_vfs_app_utimes(const char *path, uint32 mtime_sec)
+{
+    stub_meta_record(path);
+    g_utimes_calls++;
+    g_meta_mtime = mtime_sec;
+    if(g_meta_rc != 0)
+    {
+        return g_meta_rc;
+    }
+    g_stat_mtime = mtime_sec;
     return 0;
 }
 
@@ -1294,8 +1414,9 @@ static int call(t_ctx *c, uint32 nr, unsigned long a0, unsigned long a1,
  * 单独一个入口而不是把 call() 扩成变参：变参在 -Wformat 之外什么都检查不到，
  * 而这里写错的后果是「参数错位但照样返回一个数」。
  * 只有文件映射档用得到（mmap 带 fd），其它档编进来就是一条未使用函数告警。 */
-#if (ARKRTOS_USE_PAGING_FILEMAP == 1) || (ARKRTOS_USE_LINUX_FUTEX == 1) || \
-    (ARKRTOS_USE_LINUX_SELECT == 1) || (ARKRTOS_USE_LINUX_SOCKET == 1)
+#if ((ARKRTOS_USE_PAGING_FILEMAP == 1) || (ARKRTOS_USE_LINUX_FUTEX == 1) || \
+     (ARKRTOS_USE_LINUX_SELECT == 1) || (ARKRTOS_USE_LINUX_SOCKET == 1)) && \
+    (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
 static int call6(t_ctx *c, uint32 nr, unsigned long a0, unsigned long a1,
                  unsigned long a2, unsigned long a3, unsigned long a4,
                  unsigned long a5)
@@ -1312,7 +1433,7 @@ static int call6(t_ctx *c, uint32 nr, unsigned long a0, unsigned long a1,
     c->ret_written = 0;
     return (int)arkrtos_linux_abi_try(c);
 }
-#endif /* ARKRTOS_USE_PAGING_FILEMAP == 1 */
+#endif /* 文件映射 / futex / select / socket 档，且非 ARM 档 */
 
 static void ck_ret(t_ctx *c, int32 want, const char *what)
 {
@@ -1355,6 +1476,8 @@ static void fresh(t_ctx *c)
     ctx_init(c);
 }
 
+#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+
 /* 往用户内存里放一个 rt_sigaction 结构并按需安装。返回该次调用的返回码。
  * flags 走单独入口：SA_SIGINFO 会改变 handler 的调用约定（三参），
  * 老入口固定 flags = 0，避免把每个既有用例都改一遍。 */
@@ -1377,7 +1500,18 @@ static int32 sig_install_act(t_ctx *c, uint32 sig, unsigned long handler,
     return sig_install_flags(c, sig, handler, restorer, mask, 0UL);
 }
 
+#endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
+
 /* ------------------------------------------------------------------ */
+
+/* 两档共用的小常量：ARM 档的 lseek/_llseek 探针也要用它，所以放在
+ * 「非 ARM 用例」那道 #if 之外。 */
+#define T_SEEK_SET          (0u)
+
+/* 非 ARM 档才编这些用例：它们喂的是 asm-generic 号。ARM 档由下面的分组 20
+ * 整组替换（t_arm_nr），把这一大片全编进来只会得到「定义了没人调」的
+ * -Wunused-function —— 而这些用例在 ARM 档本来就不该运行。 */
+#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
 
 /* 分组 1：入口判定 / 号表分发 / 直方图 */
 static void t_entry(t_ctx *c)
@@ -2584,7 +2718,6 @@ static void t_fdflags(t_ctx *c)
 #define T_WRLCK             (1u)
 #define T_UNLCK             (2u)
 #define T_ENOLCK            (37)
-#define T_SEEK_SET          (0u)
 #define T_SEEK_CUR          (1u)
 #define T_SEEK_END          (2u)
 #define T_FLK_OFF           (T_DATA_OFF + 0x800u)
@@ -8379,7 +8512,6 @@ static void t_readv_writev(t_ctx *c)
 static void t_meta_dir(t_ctx *c)
 {
     char  name[64];
-    uint32 i;
 
     /* ------------------------------------------- LP64 newfstatat（128 字节） */
     fresh(c);
@@ -8481,9 +8613,15 @@ static void t_meta_dir(t_ctx *c)
          "ARM32 st_mode@8 低字节");
     ck_u(u_get8(T_STAT_OFF + 9u), 0x81u, "ARM32 st_mode@9 高字节 = S_IFREG|0644 的高位");
     ck_u(u_get32(T_STAT_OFF + 10u) & 0xFFFFu, 1u, "ARM32 st_nlink@10 是 16 位");
-    ck_u(u_get32(T_STAT_OFF + 20u), 300u, "ARM32 st_size@20（32 位）");
-    ck_u(u_get32(T_STAT_OFF + 24u), 4096u, "ARM32 st_blksize@24");
-    ck_u(u_get32(T_STAT_OFF + 28u), 1u, "ARM32 st_blocks@28");
+    /* 偏移照 arch/arm/include/uapi/asm/stat.h 逐格摆：st_ino 在 4，size 在
+     * 24，blksize 28，blocks 32，时间戳从 36 起 6 个 32 位。 */
+    ck_u(u_get32(T_STAT_OFF + 4u), 0u, "ARM32 st_ino@4 如实 0");
+    ck_u(u_get32(T_STAT_OFF + 20u), 0u, "ARM32 __pad1@20 为 0");
+    ck_u(u_get32(T_STAT_OFF + 24u), 300u, "ARM32 st_size@24（32 位）");
+    ck_u(u_get32(T_STAT_OFF + 28u), 4096u, "ARM32 st_blksize@28");
+    ck_u(u_get32(T_STAT_OFF + 32u), 1u, "ARM32 st_blocks@32");
+    ck_u(u_get32(T_STAT_OFF + 36u), 0u, "ARM32 st_atime@36 如实 0");
+    ck_u(u_get32(T_STAT_OFF + 44u), 0u, "ARM32 st_mtime@44（VFS 没有时间源时 0）");
     ck_u(u_get8(T_STAT_OFF + 64u), 0xAAu, "ARM32 只写 64 字节，哨兵没被踩");
     (void)call(c, T_NR_ARM_LSTAT, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
     ck_ret(c, 0, "ARM lstat(伪号 4011) 与 stat 同义");
@@ -8519,7 +8657,7 @@ static void t_meta_dir(t_ctx *c)
     ck_ret(c, 3, "ARM fstat 用例打开文件 fd 3");
     (void)call(c, T_NR_ARM_FSTAT32, 3UL, u_ptr(T_STAT_OFF), 0UL, 0UL);
     ck_ret(c, 0, "ARM fstat(伪号 4012) 回 0");
-    ck_u(u_get32(T_STAT_OFF + 20u), 300u, "ARM fstat 用旧布局：st_size@20");
+    ck_u(u_get32(T_STAT_OFF + 24u), 300u, "ARM fstat 用旧布局：st_size@24");
     (void)call(c, T_NR_ARM_FSTAT64, 3UL, u_ptr(T_STAT_OFF), 0UL, 0UL);
     ck_ret(c, 0, "ARM fstat64(伪号 4015) 回 0");
     ck_u((unsigned long)u_get64(T_STAT_OFF + 44u), 300u,
@@ -9055,6 +9193,310 @@ static void t_meta_edges(t_ctx *c)
 #endif
 }
 
+
+/* ---------------- 分组 19c：元数据修改（chmod / chown / utimensat） ----------------
+ *
+ * 这一组要咬死四件事：
+ *   1) 改完必须**读得回来**：chmod 之后 stat 的 st_mode 要带新权限位，chown
+ *      之后 st_uid/st_gid 要变，utimensat 之后 st_mtime 要变。只断言「门面被
+ *      调到」而不看 stat，等于允许「接受了但没生效」这种最坏的实现；
+ *   2) mode 只交权限位：类型位由文件系统自己给，调用方给的类型位是噪声；
+ *   3) flags 与 16 位 uid 的边界如实报错（-EINVAL），不悄悄截断；
+ *   4) VFS 的「这个文件系统不存这个字段」翻成 -ENOSYS，不翻成成功。
+ */
+static void t_meta_edit(t_ctx *c)
+{
+    uint32 saved_ms = g_ms;
+    int32  base_utimes;
+
+    /* ---------------------------------------------- fchmodat(53) */
+    fresh(c);
+    g_meta_rc = 0;
+    g_meta_mode = 0u;
+    g_stat_rc = 0;
+    g_stat_size = 10u;
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_FCHMODAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               (unsigned long)T_ST_0755, 0UL);
+    ck_ret(c, 0, "fchmodat(53) 绝对路径回 0");
+    ck(strcmp(g_meta_path, "/a.txt") == 0, "fchmodat 把命名空间路径交给 VFS");
+    ck_u(g_meta_mode, (unsigned long)T_ST_0755, "fchmodat 只交权限位");
+
+    /* 读回来：stat 的 st_mode 必须带新权限位 */
+    (void)call(c, T_NR_NEWFSTATAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               u_ptr(T_STAT_OFF), 0UL);
+    ck_ret(c, 0, "chmod 之后 stat 仍回 0");
+    ck_u(u_get32(T_STAT_OFF + 16u),
+         (unsigned long)(T_ST_IFREG | T_ST_0755),
+         "chmod 之后 stat 的 st_mode 带新权限位");
+
+    u_put_str(T_PATH_OFF, "rel");
+    (void)call(c, T_NR_FCHMODAT, 99UL, u_ptr(T_PATH_OFF),
+               (unsigned long)T_ST_0755, 0UL);
+    ck_ret(c, -T_EBADF, "fchmodat 相对路径 + 坏 dirfd -EBADF");
+    (void)call(c, T_NR_FCHMODAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               (unsigned long)T_ST_0755, 0UL);
+    ck_ret(c, -T_ENOSYS, "fchmodat 相对路径 + AT_FDCWD -ENOSYS（没有 cwd）");
+    u_put_str(T_PATH_OFF, "");
+    (void)call(c, T_NR_FCHMODAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               (unsigned long)T_ST_0755, 0UL);
+    ck_ret(c, -T_ENOENT, "fchmodat 空路径 -ENOENT");
+
+    /* ---------------------------------------------- fchmodat2(452) */
+    u_put_str(T_PATH_OFF, "/a.txt");
+    g_meta_rc = 0;
+    (void)call(c, T_NR_FCHMODAT2, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               0640UL, 0UL);
+    ck_ret(c, 0, "fchmodat2(452) flags=0 回 0");
+    ck_u(g_meta_mode, 0640u, "fchmodat2 的 mode 落到 VFS");
+    (void)call(c, T_NR_FCHMODAT2, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               0640UL, 0x200UL);
+    ck_ret(c, -T_EINVAL, "fchmodat2 未知 flags -EINVAL");
+    (void)call(c, T_NR_FCHMODAT2, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               0640UL, 0x100UL);
+    ck_ret(c, 0, "fchmodat2 AT_SYMLINK_NOFOLLOW 接受（本层无 symlink）");
+
+    /* ---------------------------------------------- fchmod(52) 走 fd 的路径 */
+    fresh(c);
+    g_meta_rc = 0;
+    g_stat_rc = 0;
+    g_stat_size = 0u;
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    g_meta_path[0] = 0;
+    u_put_str(T_PATH_OFF, "/b.bin");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "打开文件拿到 fd 3");
+    (void)call(c, T_NR_FCHMOD, 3UL, 0600UL, 0UL, 0UL);
+    ck_ret(c, 0, "fchmod(52) 按 fd 的路径回 0");
+    ck(strcmp(g_meta_path, "/b.bin") == 0, "fchmod 用的是 fd 打开时的路径");
+    (void)call(c, T_NR_FCHMOD, 99UL, 0600UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "fchmod 坏 fd -EBADF");
+    (void)call(c, T_NR_FCHMOD, 0UL, 0600UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "fchmod fd 0 没有别名 -EBADF");
+
+    /* ---------------------------------------------- fchownat(54) / fchown(55) */
+    fresh(c);
+    g_meta_rc = 0;
+    g_stat_rc = 0;
+    g_stat_size = 0u;
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    g_stat_uid = 0u;
+    g_stat_gid = 0u;
+    u_put_str(T_PATH_OFF, "/c.txt");
+    (void)calln5(c, T_NR_FCHOWNAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+                 7UL, 8UL, 0UL);
+    ck_ret(c, 0, "fchownat(54) 回 0");
+    ck_u(g_meta_uid, 7u, "fchownat 的 uid 落到 VFS");
+    ck_u(g_meta_gid, 8u, "fchownat 的 gid 落到 VFS");
+
+    (void)call(c, T_NR_NEWFSTATAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               u_ptr(T_STAT_OFF), 0UL);
+    ck_ret(c, 0, "chown 之后 stat 回 0");
+    ck_u(u_get32(T_STAT_OFF + 24u), 7u, "LP64 st_uid@24 读回新属主");
+    ck_u(u_get32(T_STAT_OFF + 28u), 8u, "LP64 st_gid@28 读回新属组");
+
+    (void)calln5(c, T_NR_FCHOWNAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+                 1UL, 2UL, 0x200UL);
+    ck_ret(c, -T_EINVAL, "fchownat 未知 flags -EINVAL");
+    u_put_str(T_PATH_OFF, "");
+    (void)calln5(c, T_NR_FCHOWNAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+                 1UL, 2UL, 0UL);
+    ck_ret(c, -T_ENOENT, "fchownat 空路径且无 AT_EMPTY_PATH -ENOENT");
+
+    /* AT_EMPTY_PATH：按 dirfd 本身改属主 */
+    u_put_str(T_PATH_OFF, "/d.bin");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "打开 /d.bin 拿到 fd 3");
+    g_meta_path[0] = 0;
+    u_put_str(T_PATH_OFF, "");
+    (void)calln5(c, T_NR_FCHOWNAT, 3UL, u_ptr(T_PATH_OFF), 11UL, 12UL,
+                 (unsigned long)0x1000L);
+    ck_ret(c, 0, "fchownat(AT_EMPTY_PATH) 按 fd 本身改属主");
+    ck(strcmp(g_meta_path, "/d.bin") == 0, "AT_EMPTY_PATH 用的是 fd 的路径");
+    ck_u(g_meta_uid, 11u, "AT_EMPTY_PATH 的 uid 落到 VFS");
+
+    (void)call(c, T_NR_FCHOWN, 3UL, 13UL, 14UL, 0UL);
+    ck_ret(c, 0, "fchown(55) 回 0");
+    ck_u(g_meta_gid, 14u, "fchown 的 gid 落到 VFS");
+
+    /* ---------------------------------------------- ARM 私有号 */
+    g_meta_rc = 0;
+    g_meta_mode = 0u;
+    u_put_str(T_PATH_OFF, "/arm.txt");
+    (void)call(c, T_PSEUDO_ARM_CHMOD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_ST_0755, 0UL, 0UL);
+    ck_ret(c, 0, "ARM chmod(伪号 4026) 回 0");
+    ck_u(g_meta_mode, (unsigned long)T_ST_0755, "ARM chmod 只交权限位");
+    (void)call(c, T_PSEUDO_ARM_CHOWN16, u_ptr(T_PATH_OFF), 65535UL, 1UL, 0UL);
+    ck_ret(c, 0, "ARM chown(182，16 位) 回 0");
+    ck_u(g_meta_uid, 65535u, "16 位 uid 原样交给 VFS");
+    (void)call(c, T_PSEUDO_ARM_CHOWN16, u_ptr(T_PATH_OFF), 65536UL, 1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "16 位 ABI 下 uid > 0xFFFF -EINVAL（不截断）");
+    (void)call(c, T_PSEUDO_ARM_CHOWN32, u_ptr(T_PATH_OFF), 100000UL, 2UL, 0UL);
+    ck_ret(c, 0, "ARM chown32(212) 回 0");
+    ck_u(g_meta_uid, 100000u, "chown32 的 32 位 uid 原样交给 VFS");
+    (void)call(c, T_PSEUDO_ARM_FCHOWN16, 3UL, 7UL, 8UL, 0UL);
+    ck_ret(c, 0, "ARM fchown(95，16 位) 按 fd 路径回 0");
+    (void)call(c, T_PSEUDO_ARM_FCHOWN16, 3UL, 0x10000UL, 8UL, 0UL);
+    ck_ret(c, -T_EINVAL, "ARM fchown 16 位 ABI 下 uid > 0xFFFF -EINVAL");
+
+    /* ---------------------------------------------- utimensat(88) */
+    fresh(c);
+    g_meta_rc = 0;
+    g_stat_rc = 0;
+    g_stat_size = 0u;
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    g_stat_mtime = 0u;
+    g_ms = 5000u;
+    u_put_str(T_PATH_OFF, "/t.txt");
+    base_utimes = g_utimes_calls;
+    (void)call(c, T_NR_UTIMENSAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               0UL, 0UL);
+    ck_ret(c, 0, "utimensat times=NULL 回 0");
+    ck_u(g_meta_mtime, 5u, "times=NULL 用开机秒数（5000 ms → 5 s）");
+
+    /* 明确的时刻：atime=100 s、mtime=200 s（本目标自然宽度 = 两个 32 位） */
+    u_put32(T_TIME_OFF + 0u, 100u);
+    u_put32(T_TIME_OFF + 4u, 0u);
+    u_put32(T_TIME_OFF + 8u, 200u);
+    u_put32(T_TIME_OFF + 12u, 0u);
+    (void)call(c, T_NR_UTIMENSAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, 0, "utimensat 明确时刻回 0");
+    ck_u(g_meta_mtime, 200u, "utimensat 把 mtime 的秒数交给 VFS");
+
+    /* stat 读回 mtime */
+    g_stat_mtime = 200u;
+    (void)call(c, T_NR_NEWFSTATAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               u_ptr(T_STAT_OFF), 0UL);
+    ck_ret(c, 0, "utimensat 之后 stat 回 0");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 88u), 200u,
+         "LP64 st_mtime@88 读回 VFS 的 mtime");
+
+    /* mtime = UTIME_OMIT：不改，但仍要确认路径存在 */
+    u_put32(T_TIME_OFF + 0u, 100u);
+    u_put32(T_TIME_OFF + 4u, 0u);
+    u_put32(T_TIME_OFF + 8u, 0u);
+    u_put32(T_TIME_OFF + 12u, T_UTIME_OMIT);
+    base_utimes = g_utimes_calls;
+    (void)call(c, T_NR_UTIMENSAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, 0, "mtime=UTIME_OMIT 回 0");
+    ck(strcmp(g_meta_path, "/t.txt") == 0,
+       "mtime=UTIME_OMIT 仍然查了一次路径（不存在就要 -ENOENT）");
+    ck(g_utimes_calls == base_utimes, "mtime=UTIME_OMIT 不调用 utimes 门面");
+
+    /* mtime = UTIME_NOW */
+    u_put32(T_TIME_OFF + 8u, 0u);
+    u_put32(T_TIME_OFF + 12u, T_UTIME_NOW);
+    g_ms = 9000u;
+    (void)call(c, T_NR_UTIMENSAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, 0, "mtime=UTIME_NOW 回 0");
+    ck_u(g_meta_mtime, 9u, "UTIME_NOW 用开机秒数（9000 ms → 9 s）");
+
+    /* 参数边界：Linux 先校验两份 timespec，再谈落点 */
+    u_put32(T_TIME_OFF + 0u, 0u);
+    u_put32(T_TIME_OFF + 4u, 1000000000u);
+    u_put32(T_TIME_OFF + 8u, 200u);
+    u_put32(T_TIME_OFF + 12u, 0u);
+    (void)call(c, T_NR_UTIMENSAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "atime 的 tv_nsec = 1e9 -EINVAL");
+    u_put32(T_TIME_OFF + 0u, 0u);
+    u_put32(T_TIME_OFF + 4u, 0u);
+    u_put32(T_TIME_OFF + 8u, 0xFFFFFFFFu);
+    u_put32(T_TIME_OFF + 12u, 0u);
+    (void)call(c, T_NR_UTIMENSAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "mtime 的 tv_sec 为负（-1）-EINVAL");
+    (void)call(c, T_NR_UTIMENSAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               u_ptr(T_TIME_OFF), 0x200UL);
+    ck_ret(c, -T_EINVAL, "utimensat 未知 flags -EINVAL");
+    (void)call(c, T_NR_UTIMENSAT, (unsigned long)-100L, 0UL, u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, -T_EFAULT, "utimensat 路径拷贝失败 -EFAULT");
+
+    /* 空名字 ≡ futimens(fd)：先开一个文件拿到 fd 3 */
+    u_put_str(T_PATH_OFF, "/f.bin");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "空名字段先开 /f.bin 拿到 fd 3");
+    u_put32(T_TIME_OFF + 8u, 321u);
+    u_put32(T_TIME_OFF + 12u, 0u);
+    u_put_str(T_PATH_OFF, "");
+    (void)call(c, T_NR_UTIMENSAT, 3UL, u_ptr(T_PATH_OFF), u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, 0, "utimensat 空名字按 fd 回 0（futimens）");
+    ck_u(g_meta_mtime, 321u, "空名字用的是 fd 的路径");
+
+    /* 不存在的路径：UTIME_OMIT 那一半也要 -ENOENT */
+    g_stat_rc = -1;
+    u_put_str(T_PATH_OFF, "/gone.txt");
+    u_put32(T_TIME_OFF + 12u, T_UTIME_OMIT);
+    (void)call(c, T_NR_UTIMENSAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, -T_ENOENT, "mtime=UTIME_OMIT 但路径不存在 -ENOENT");
+    g_stat_rc = 0;
+
+    /* VFS 的「不存这个字段」如实翻成 -ENOSYS；只读挂载 -EROFS */
+    g_meta_rc = -12;
+    u_put_str(T_PATH_OFF, "/t.txt");
+    (void)call(c, T_NR_UTIMENSAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "VFS -12 翻成 -ENOSYS（文件系统不存时间）");
+    (void)call(c, T_NR_FCHMODAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               0644UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "chmod 在无权限位的文件系统上 -ENOSYS");
+    g_meta_rc = -9;
+    (void)call(c, T_NR_FCHMODAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               0644UL, 0UL);
+    ck_ret(c, -T_EROFS, "VFS -9 翻成 -EROFS");
+
+    /* ---------------------------------------------- ARM 348 / 412 的布局 */
+    g_meta_rc = 0;
+    u_put32(T_TIME_OFF + 0u, 0u);
+    u_put32(T_TIME_OFF + 4u, 0u);
+    u_put32(T_TIME_OFF + 8u, 77u);
+    u_put32(T_TIME_OFF + 12u, 0u);
+    u_put32(T_TIME_OFF + 16u, 0xFFFFFFFFu);
+    (void)call(c, T_PSEUDO_ARM_UTIMENSAT32, (unsigned long)-100L,
+               u_ptr(T_PATH_OFF), u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, 0, "ARM utimensat(348，time32) 只读 16 字节");
+    ck_u(g_meta_mtime, 77u, "ARM time32 的 mtime 读出来了");
+
+    u_put64(T_TIME_OFF + 0u, 0ull);
+    u_put64(T_TIME_OFF + 8u, 0ull);
+    u_put64(T_TIME_OFF + 16u, 1000000ull);
+    u_put64(T_TIME_OFF + 24u, 0ull);
+    (void)call(c, T_PSEUDO_ARM_UTIMENSAT64, (unsigned long)-100L,
+               u_ptr(T_PATH_OFF), u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, 0, "ARM utimensat_time64(412) 读 32 字节");
+    ck_u(g_meta_mtime, 1000000u, "time64 的 mtime 高半部分真被读到");
+    u_put64(T_TIME_OFF + 16u, 0x100000000ull);
+    (void)call(c, T_PSEUDO_ARM_UTIMENSAT64, (unsigned long)-100L,
+               u_ptr(T_PATH_OFF), u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, 0, "time64 的超大秒数接受（32 位上按上限夹）");
+    ck_u(g_meta_mtime, 0xFFFFFFFFu, "超过 32 位秒按 0xFFFFFFFF 夹住");
+
+    /* ARM stat64 的 st_mtime@72 / ARM 旧 stat 的 st_mtime@44 */
+    g_stat_rc = 0;
+    g_stat_size = 0u;
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    g_stat_mtime = 4321u;
+    memset(&g_user[T_STAT_OFF], 0xAA, 136u);
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_ARM_STAT64, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "ARM stat64 回 0");
+    ck_u(u_get32(T_STAT_OFF + 72u), 4321u, "ARM64 st_mtime@72 读回 VFS 的 mtime");
+    (void)call(c, T_NR_ARM_STAT, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "ARM 旧 stat 回 0");
+    ck_u(u_get32(T_STAT_OFF + 44u), 4321u, "ARM32 st_mtime@44 读回 VFS 的 mtime");
+    g_stat_mtime = 0u;
+    g_stat_uid = 0u;
+    g_stat_gid = 0u;
+    g_meta_rc = 0;
+    g_ms = saved_ms;
+}
+
 /* ---------------- 分组 19b：睡眠（nanosleep / clock_nanosleep） ---------------- */
 
 /* 睡眠的三条判据：参数在**进入时**就判、0 ns 立刻成功、到期判据用有符号
@@ -9304,6 +9746,8 @@ static void t_nanosleep(t_ctx *c)
 
     g_ms = saved_ms;
 }
+
+#endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 /* ---------------- 分组 20：ARM 32 位 EABI 号表 ---------------- */
 
@@ -9652,7 +10096,7 @@ static void t_arm_nr(t_ctx *c)
     (void)call(c, A_NR_STAT, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
     ck_ret(c, 0, "ARM stat(106) 回 0");
     ck_u(u_get8(T_STAT_OFF + 8u), 0xA4u, "ARM stat(106) 用 64 字节旧布局：st_mode@8");
-    ck_u(u_get32(T_STAT_OFF + 20u), 300u, "ARM stat(106) st_size@20");
+    ck_u(u_get32(T_STAT_OFF + 24u), 300u, "ARM stat(106) st_size@24");
     (void)call(c, A_NR_STAT64, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
     ck_ret(c, 0, "ARM stat64(195) 回 0");
     ck_u(u_get8(T_STAT_OFF + 16u), 0xA4u, "ARM stat64(195) 用 96 字节布局：st_mode@16");
@@ -9764,6 +10208,7 @@ int main(void)
     t_readv_writev(&c);
     t_meta_dir(&c);
     t_meta_edges(&c);
+    t_meta_edit(&c);
     t_nanosleep(&c);
     t_pipe(&c);
     t_pipe_block(&c);

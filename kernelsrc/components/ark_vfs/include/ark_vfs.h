@@ -248,6 +248,19 @@ typedef struct ark_vfs_fsdrv {
      */
     int32_t  (*truncate)(struct ark_vfs_mnt *mnt, struct ark_vfs_file *f,
                          ark_off_t size);
+
+    /** @brief Set the modification time of @p rel.  NULL -> ARK_E_NOSYS.
+     *
+     *  The value is opaque to the core: it is copied out to stat and compared
+     *  against other mtimes, never interpreted.  Its clock domain is whatever
+     *  produced it (ark_vfs_now_sec() stamps new nodes from the port clock),
+     *  so a value that arrived from outside is stored as given.
+     *
+     *  A filesystem that keeps no time must leave this NULL rather than accept
+     *  the value and drop it: "stored" and "ignored" are different answers and
+     *  the caller can only tell them apart if we say so.
+     */
+    int32_t  (*utimes)(struct ark_vfs_mnt *mnt, const char *rel, uint32_t mtime);
 } ark_vfs_fsdrv_t;
 
 /** @brief A mount point (also the handle a filesystem gets back). */
@@ -357,6 +370,19 @@ int32_t ark_vfs_chmod(const char *path, uint32_t mode);
 /** @brief Change owner (numeric ids; there is no user database here).
  *  ARK_E_NOSYS if the filesystem has no chown. */
 int32_t ark_vfs_chown(const char *path, uint32_t uid, uint32_t gid);
+/** @brief Set the modification time of @p path (seconds, caller's clock).
+ *  ARK_E_NOSYS when the filesystem keeps no time.
+ *
+ *  Only mtime exists here: this layer has no atime and no ctime, and inventing
+ *  two more columns that would always move with the one we do keep would make
+ *  stat look more informative without being so. */
+int32_t ark_vfs_utimes(const char *path, uint32_t mtime);
+/** @brief Seconds since boot from the port clock; 0 when the port has none.
+ *
+ *  Filesystems call it to stamp a node they just created.  It is *not* a wall
+ *  clock: it restarts at 0 on every boot, so it can order two events on this
+ *  machine and cannot say when they happened. */
+uint32_t ark_vfs_now_sec(void);
 int32_t ark_vfs_mkdir(const char *path);
 int32_t ark_vfs_unlink(const char *path);
 /** @brief Remove an empty directory.  ARK_E_NOTDIR if the path is not a

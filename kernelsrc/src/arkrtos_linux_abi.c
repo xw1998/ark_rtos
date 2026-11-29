@@ -127,6 +127,16 @@
 #define LX_SYS_FSTAT                (80u)   /* fstat(fd, buf) */
 #define LX_SYS_UMASK                (166u)  /* umask(mask) */
 
+/* 元数据修改（B5b，2026-11-30）。asm-generic 号表里 **没有** chmod/chown：
+ * 64 位通用表只给 *at 族和 fd 版，ARM 才有 15/182/212 那几条（见 s_arm_nr）。
+ * 这几个号都只改 VFS 里已经存在的字段，不复制文件内容、不重开任何句柄。 */
+#define LX_SYS_FCHMOD               (52u)   /* fchmod(fd, mode) */
+#define LX_SYS_FCHMODAT             (53u)   /* fchmodat(dirfd, path, mode) */
+#define LX_SYS_FCHOWNAT             (54u)   /* fchownat(dirfd, path, uid, gid, flags) */
+#define LX_SYS_FCHOWN               (55u)   /* fchown(fd, uid, gid) */
+#define LX_SYS_UTIMENSAT            (88u)   /* utimensat(dirfd, path, times, flags) */
+#define LX_SYS_FCHMODAT2            (452u)  /* fchmodat2(dirfd, path, mode, flags) */
+
 /* 时间与睡眠（B6，2026-11-30）。asm-generic 号；ARM EABI 的三个号在
  * s_arm_nr[] 里映射到 40xx 私有伪号——不是因为参数格不同，而是因为
  * timespec 的**布局**不同（162/265 是 time32，407 是 time64），布局必须
@@ -211,6 +221,12 @@
 #define LX_SYS_ARM_NANOSLEEP32      (4021u)  /* ARM 162：nanosleep，time32 布局 */
 #define LX_SYS_ARM_CLOCK_NANOSLEEP32 (4022u) /* ARM 265：clock_nanosleep，time32 */
 #define LX_SYS_ARM_CLOCK_NANOSLEEP64 (4023u) /* ARM 407：clock_nanosleep_time64 */
+#define LX_SYS_ARM_UTIMENSAT32      (4024u)  /* ARM 348：utimensat，time32 布局 */
+#define LX_SYS_ARM_UTIMENSAT64      (4025u)  /* ARM 412：utimensat_time64 */
+#define LX_SYS_ARM_CHMOD            (4026u)  /* ARM 15：chmod(path,mode)，无 dirfd 格 */
+#define LX_SYS_ARM_CHOWN16          (4027u)  /* ARM 182：chown，uid/gid 是 16 位 */
+#define LX_SYS_ARM_CHOWN32          (4028u)  /* ARM 212：chown32，无 dirfd 格 */
+#define LX_SYS_ARM_FCHOWN16         (4029u)  /* ARM 95：fchown，uid/gid 是 16 位 */
 
 #if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
 /* ARM 私有号段：`__ARM_NR_*` 都在 0x0f0000 之上。 */
@@ -316,6 +332,22 @@ static const lx_arm_nr_t s_arm_nr[] =
     { 162u, LX_SYS_ARM_NANOSLEEP32 },
     { 265u, LX_SYS_ARM_CLOCK_NANOSLEEP32 },
     { 407u, LX_SYS_ARM_CLOCK_NANOSLEEP64 },
+
+    /* 元数据修改（B5b）。ARM 的 chown 有两条：182 是 16 位 uid/gid 的老接口，
+     * 212 是 chown32；fchown 同理（95 / 207）。16 位那条超出 0xFFFF 回
+     * -EINVAL，不悄悄截断成别的用户。utimensat 348 是 time32、412 是 time64，
+     * 布局跟着调用号走。futimesat(326) 与 utimes(269) 用的是 timeval，不做。 */
+    { 15u,  LX_SYS_ARM_CHMOD },
+    { 94u,  LX_SYS_FCHMOD },
+    { 95u,  LX_SYS_ARM_FCHOWN16 },
+    { 182u, LX_SYS_ARM_CHOWN16 },
+    { 207u, LX_SYS_FCHOWN },
+    { 212u, LX_SYS_ARM_CHOWN32 },
+    { 325u, LX_SYS_FCHOWNAT },
+    { 333u, LX_SYS_FCHMODAT },
+    { 348u, LX_SYS_ARM_UTIMENSAT32 },
+    { 412u, LX_SYS_ARM_UTIMENSAT64 },
+    { 452u, LX_SYS_FCHMODAT2 },
 
     /* 信号 */
     { 37u,  LX_SYS_KILL },
@@ -1308,7 +1340,9 @@ static unsigned long s_heap_cur;
  * 传的是 struct，本层不认）。这个标志只在 MMAP2_PG 那个分支里短暂置位，
  * 用来在文件映射那条路上把 offset 乘回字节；匿名映射不看 offset，置位也
  * 不影响。别的架构上恒为 0，编译器会把乘法折掉。 */
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
 static uint8 s_mmap_off_pages;
+#endif
 
 /* ---------------------------------------------------------------- 小工具 */
 
@@ -6079,6 +6113,9 @@ static int32 lx_madvise(void *p_ctx)
 static int32 lx_read_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
                           uint32 allow_sock)
 {
+    /* 无 socket 档时这个形参只用于两档接口同源，显式吃掉。
+     * 有 socket 档时下面那个 #if 块会用到它，这条语句仍是无害的。 */
+    (void)allow_sock;
     uint8  buf[LX_IO_CHUNK];
     uint32 done = 0u;
     int32  idx;
@@ -6241,6 +6278,9 @@ static int32 lx_console_out(unsigned long ua, uint32 want)
 static int32 lx_write_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
                            uint32 allow_sock)
 {
+    /* 无 socket 档时这个形参只用于两档接口同源，显式吃掉。
+     * 有 socket 档时下面那个 #if 块会用到它，这条语句仍是无害的。 */
+    (void)allow_sock;
     int32  idx;
 
     if((fd >= 0) && (fd <= 2))
@@ -6987,10 +7027,12 @@ static void lx_st_zero(uint8 *p, uint32 n)
     }
 }
 
-/* 一份 stat 写进内核缓冲，返回字节数（= 布局长度）。st_ino 与三个时间戳没有
- * VFS 来源，**如实写 0** —— 见 docs/已知限制.md，不拿伪值冒充（一个编出来的
- * mtime 会让 make 一类工具做出错误的新旧判断，比 0 更糟）。 */
-static uint32 lx_stat_fill(uint8 *p, uint8 layout, uint32 mode, uint32 size)
+/* 一份 stat 写进内核缓冲，返回字节数（= 布局长度）。uid/gid/mtime 来自 VFS
+ * （chmod/chown/utimensat 之后必须能在这里读出来）；st_ino 没有来源，atime 与
+ * ctime 没有来源，**如实写 0** —— 见 docs/已知限制.md，不拿伪值冒充（一个编
+ * 出来的时间戳会让 make 一类工具做出错误的新旧判断，比 0 更糟）。 */
+static uint32 lx_stat_fill(uint8 *p, uint8 layout, uint32 mode, uint32 size,
+                           uint32 uid, uint32 gid, uint32 mtime)
 {
     uint32 blocks = ((size + 511u) / 512u);
     uint32 nlink  = ((mode & (uint32)ARKRTOS_VFS_S_IFDIR) != 0u) ? 2u : 1u;
@@ -7002,13 +7044,15 @@ static uint32 lx_stat_fill(uint8 *p, uint8 layout, uint32 mode, uint32 size)
         lx_st_put64(p, 8u,  0ull);                          /* st_ino */
         lx_st_put32(p, 16u, mode);                          /* st_mode */
         lx_st_put32(p, 20u, nlink);                         /* st_nlink */
-        lx_st_put32(p, 24u, 0u);                            /* st_uid */
-        lx_st_put32(p, 28u, 0u);                            /* st_gid */
+        lx_st_put32(p, 24u, uid);                           /* st_uid */
+        lx_st_put32(p, 28u, gid);                           /* st_gid */
         lx_st_put64(p, 32u, 0ull);                          /* st_rdev */
         lx_st_put64(p, 48u, (unsigned long long)size);       /* st_size */
         lx_st_put32(p, 56u, 4096u);                         /* st_blksize */
         lx_st_put64(p, 64u, (unsigned long long)blocks);     /* st_blocks */
-        /* 72..119：atime/mtime/ctime 三对，如实 0 */
+        /* 72..119：atime/mtime/ctime 三对。只有 mtime 有来源（VFS 存它），
+         * atime/ctime 如实 0 —— 见已知限制。 */
+        lx_st_put64(p, 88u, (unsigned long long)mtime);      /* st_mtime */
         return 128u;
     }
     if(layout == (uint8)LX_ST_ARM64)
@@ -7017,32 +7061,44 @@ static uint32 lx_stat_fill(uint8 *p, uint8 layout, uint32 mode, uint32 size)
         lx_st_put64(p, 0u,  1ull);                          /* st_dev */
         lx_st_put32(p, 16u, mode);                          /* st_mode */
         lx_st_put32(p, 20u, nlink);                         /* st_nlink */
-        lx_st_put32(p, 24u, 0u);                            /* st_uid */
-        lx_st_put32(p, 28u, 0u);                            /* st_gid */
+        lx_st_put32(p, 24u, uid);                           /* st_uid */
+        lx_st_put32(p, 28u, gid);                           /* st_gid */
         lx_st_put64(p, 32u, 0ull);                          /* st_rdev */
         lx_st_put64(p, 44u, (unsigned long long)size);       /* st_size */
         lx_st_put32(p, 52u, 4096u);                         /* st_blksize */
         lx_st_put64(p, 56u, (unsigned long long)blocks);     /* st_blocks */
-        /* 64..87：三个 32 位时间戳 + nsec；88：st_ino。如实 0 */
+        /* 64..87：atime/nsec/mtime/nsec/ctime/nsec 各 32 位，88：st_ino */
+        lx_st_put32(p, 72u, mtime);                         /* st_mtime */
         return 96u;
     }
-    /* LX_ST_ARM32：ARM 旧 struct stat（mode/nlink/uid/gid 都是 16 位，
-     * size/blocks 是 32 位 —— 这也是它与 stat64 的实质差别）。 */
+    /* LX_ST_ARM32：ARM 旧 struct stat（64 字节）。mode/nlink/uid/gid 是
+     * 16 位，size/blksize/blocks 与三个时间戳都是 32 位，而且 **st_ino 在
+     * 偏移 4、size 在 24** —— 这里照 arch/arm/include/uapi/asm/stat.h 逐格
+     * 摆，不按「32 位版本就是 64 位版减一半」猜。 */
     lx_st_zero(p, 64u);
     lx_st_put32(p, 0u,  1u);                                /* st_dev */
+    lx_st_put32(p, 4u,  0u);                                /* st_ino（无来源，如实 0）*/
     lx_st_put16(p, 8u,  mode & 0xFFFFu);                    /* st_mode */
     lx_st_put16(p, 10u, nlink & 0xFFFFu);                   /* st_nlink */
-    lx_st_put16(p, 12u, 0u);                                /* st_uid */
-    lx_st_put16(p, 14u, 0u);                                /* st_gid */
+    lx_st_put16(p, 12u, uid & 0xFFFFu);                     /* st_uid */
+    lx_st_put16(p, 14u, gid & 0xFFFFu);                     /* st_gid */
     lx_st_put32(p, 16u, 0u);                                /* st_rdev */
-    lx_st_put32(p, 20u, size);                              /* st_size */
-    lx_st_put32(p, 24u, 4096u);                             /* st_blksize */
-    lx_st_put32(p, 28u, blocks);                            /* st_blocks */
+    lx_st_put32(p, 20u, 0u);                                /* __pad1 */
+    lx_st_put32(p, 24u, size);                              /* st_size */
+    lx_st_put32(p, 28u, 4096u);                             /* st_blksize */
+    lx_st_put32(p, 32u, blocks);                            /* st_blocks */
+    lx_st_put32(p, 36u, 0u);                                /* st_atime */
+    lx_st_put32(p, 40u, 0u);                                /* st_atime_nsec */
+    lx_st_put32(p, 44u, mtime);                             /* st_mtime */
+    lx_st_put32(p, 48u, 0u);                                /* st_mtime_nsec */
+    lx_st_put32(p, 52u, 0u);                                /* st_ctime */
+    lx_st_put32(p, 56u, 0u);                                /* st_ctime_nsec */
+    lx_st_put32(p, 60u, 0u);                                /* __unused4 */
     return 64u;
 }
 
 static int32 lx_stat_emit(unsigned long ubuf, uint8 layout, uint32 mode,
-                          uint32 size)
+                          uint32 size, uint32 uid, uint32 gid, uint32 mtime)
 {
     uint8  buf[LX_ST_MAX_BYTES];
     uint32 n;
@@ -7051,7 +7107,7 @@ static int32 lx_stat_emit(unsigned long ubuf, uint8 layout, uint32 mode,
     {
         return -LX_EFAULT;
     }
-    n = lx_stat_fill(buf, layout, mode, size);
+    n = lx_stat_fill(buf, layout, mode, size, uid, gid, mtime);
     if(arkrtos_copy_to_user((void *)ubuf, buf, n) != 0)
     {
         return -LX_EFAULT;
@@ -7106,18 +7162,18 @@ static int32 lx_dirfd_check(int32 dirfd, const char *path)
 static int32 lx_stat_path_buf(const char *path, unsigned long ubuf,
                               uint8 layout)
 {
-    uint32 size = 0u;
-    uint32 mode = 0u;
+    arkrtos_vfs_app_meta_t meta;
 
     if(path[0] == 0)
     {
         return -LX_ENOENT;
     }
-    if(arkrtos_vfs_app_stat(path, &size, &mode) < 0)
+    if(arkrtos_vfs_app_stat_meta(path, &meta) < 0)
     {
         return -LX_ENOENT;
     }
-    return lx_stat_emit(ubuf, layout, mode, size);
+    return lx_stat_emit(ubuf, layout, meta.mode, meta.size,
+                        meta.uid, meta.gid, meta.mtime);
 }
 
 /* stat/lstat(path, buf)：路径在第 idx 个参数，缓冲在第 idx+1 个。
@@ -7139,8 +7195,7 @@ static int32 lx_stat_path_of(void *p_ctx, uint32 idx, uint8 layout)
  * 同样按字符设备报 —— 它们是流，不是 VFS 文件，编一个 st_size 出来才是假的。 */
 static int32 lx_stat_fd(int32 fd, unsigned long ubuf, uint8 layout)
 {
-    uint32 size = 0u;
-    uint32 mode = 0u;
+    arkrtos_vfs_app_meta_t meta;
     int32  idx;
 
     if(fd < 0)
@@ -7153,7 +7208,8 @@ static int32 lx_stat_fd(int32 fd, unsigned long ubuf, uint8 layout)
         if(idx < 0)
         {
             return lx_stat_emit(ubuf, layout,
-                                (uint32)(ARKRTOS_VFS_S_IFCHR | 0x1B6u), 0u);
+                                (uint32)(ARKRTOS_VFS_S_IFCHR | 0x1B6u),
+                                0u, 0u, 0u, 0u);
         }
     }
     else
@@ -7167,15 +7223,18 @@ static int32 lx_stat_fd(int32 fd, unsigned long ubuf, uint8 layout)
 
     if((s_fd[idx].kind == LX_FD_FILE) || (s_fd[idx].kind == LX_FD_DIR))
     {
-        /* 现场问一次：打开之后文件可能被改过长度，fd 里那份是打开时的快照。 */
-        if(arkrtos_vfs_app_stat(s_fd[idx].path, &size, &mode) < 0)
+        /* 现场问一次：打开之后文件可能被改过长度/权限/时间，fd 里那份只是
+         * 打开时的快照。 */
+        if(arkrtos_vfs_app_stat_meta(s_fd[idx].path, &meta) < 0)
         {
             return -LX_ENOENT;
         }
-        return lx_stat_emit(ubuf, layout, mode, size);
+        return lx_stat_emit(ubuf, layout, meta.mode, meta.size,
+                            meta.uid, meta.gid, meta.mtime);
     }
     return lx_stat_emit(ubuf, layout,
-                        (uint32)(ARKRTOS_VFS_S_IFCHR | 0x1B6u), 0u);
+                        (uint32)(ARKRTOS_VFS_S_IFCHR | 0x1B6u),
+                        0u, 0u, 0u, 0u);
 }
 
 /* fstat(80)：fd → 本机原生 64 位布局。 */
@@ -7658,6 +7717,442 @@ static int32 lx_umask(void *p_ctx)
     return (int32)old;
 }
 
+
+/* ============================================================
+ * 元数据修改：chmod / chown / utimensat（B5b，2026-11-30）
+ *
+ * 三件事都只改 VFS 里已有的字段，不碰文件内容、不重开句柄。共同的取舍：
+ *   1) 本层没有「当前用户」，所以**不做权限检查**：谁调用谁就是 root。
+ *      不假装有属主语义（错误地回 -EPERM 比回 0 更糟：工具会以为自己做错了）；
+ *   2) 相对路径 + 目录 fd 解析不了（命名空间只有绝对路径），先验顺序照抄
+ *      Linux —— 坏 dirfd 先 -EBADF，再谈名字；
+ *   3) 文件系统不存这个字段时如实回 -ENOSYS（littlefs 没有权限位，devfs 与
+ *      procfs 是生成的节点），绝不「接受并丢弃」。
+ * ============================================================ */
+
+/* uid/gid 的 16 位 ABI 变体（ARM 的 chown 182 / fchown 95）：Linux 用 old_uid_t
+ * 时把 16 位值放在 32 位寄存器里传进来，超出 0xFFFF 就是调用方拿错了接口，
+ * 回 -EINVAL 而不是悄悄截断成另一个用户。 */
+#define LX_UID16_MAX                (0xFFFFu)
+
+/* fd → 路径。fchmod/fchown 要按路径落到 VFS，所以先把 fd 换成它打开时的
+ * 那个名字；管道/socket/控制台这类 fd 没有路径，如实 -EBADF（本层不建模
+ * 它们的权限位）。 */
+static int32 lx_fd_path(int32 fd, char *path, uint32 cap)
+{
+    int32  idx;
+    uint32 i = 0u;
+
+    if(fd < 0)
+    {
+        return -LX_EBADF;
+    }
+    if(fd <= 2)
+    {
+        idx = lx_std_slot(fd);
+        if(idx < 0)
+        {
+            return -LX_EBADF;
+        }
+    }
+    else
+    {
+        idx = lx_fd_find(fd);
+        if(idx < 0)
+        {
+            return -LX_EBADF;
+        }
+    }
+    if(s_fd[idx].path[0] == 0)
+    {
+        return -LX_EBADF;
+    }
+    while((s_fd[idx].path[i] != 0) && ((i + 1u) < cap))
+    {
+        path[i] = s_fd[idx].path[i];
+        i++;
+    }
+    if(s_fd[idx].path[i] != 0)
+    {
+        return -LX_ENAMETOOLONG;
+    }
+    path[i] = 0;
+    return 0;
+}
+
+/* chmod 一族共用：路径已解出，mode 只留权限位（类型位由文件系统给）。 */
+static int32 lx_chmod_apply(const char *path, uint32 mode)
+{
+    int32 rc = arkrtos_vfs_app_chmod(path, mode & (uint32)ARKRTOS_VFS_S_PERM);
+
+    return (rc < 0) ? lx_vfs_to_errno(rc) : 0;
+}
+
+static int32 lx_chmod_path(void *p_ctx, uint32 dirfd, uint32 path_idx,
+                           uint32 mode)
+{
+    char  path[LX_PATH_MAX];
+    int32 rc;
+
+    rc = lx_copy_path(p_ctx, path_idx, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(path[0] == 0)
+    {
+        return -LX_ENOENT;
+    }
+    rc = lx_dirfd_check((int32)dirfd, path);
+    if(rc != 0)
+    {
+        return rc;
+    }
+    return lx_chmod_apply(path, mode);
+}
+
+/* fchmodat(53) / ARM 333 */
+static int32 lx_fchmodat(void *p_ctx)
+{
+    return lx_chmod_path(p_ctx, ARKRTOS_SVC_ARG(p_ctx, 0u), 1u,
+                         ARKRTOS_SVC_ARG(p_ctx, 2u));
+}
+
+/* fchmodat2(452)：与 fchmodat 同，多一个 flags。Linux 只认
+ * AT_SYMLINK_NOFOLLOW（本层无 symlink，等于空操作），其余位 -EINVAL。 */
+static int32 lx_fchmodat2(void *p_ctx)
+{
+    uint32 flags = ARKRTOS_SVC_ARG(p_ctx, 3u);
+
+    if((flags & ~(uint32)LX_AT_SYMLINK_NOFOLLOW) != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    return lx_chmod_path(p_ctx, ARKRTOS_SVC_ARG(p_ctx, 0u), 1u,
+                         ARKRTOS_SVC_ARG(p_ctx, 2u));
+}
+
+/* ARM 15：chmod(path, mode)，没有 dirfd 格。 */
+static int32 lx_arm_chmod(void *p_ctx)
+{
+    return lx_chmod_path(p_ctx, (uint32)LX_AT_FDCWD, 0u,
+                         ARKRTOS_SVC_ARG(p_ctx, 1u));
+}
+
+/* fchmod(52) / ARM 94 */
+static int32 lx_fchmod(void *p_ctx)
+{
+    char  path[LX_PATH_MAX];
+    int32 rc;
+
+    rc = lx_fd_path((int32)ARKRTOS_SVC_ARG(p_ctx, 0u), path,
+                    (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    return lx_chmod_apply(path, ARKRTOS_SVC_ARG(p_ctx, 1u));
+}
+
+/* chown 一族共用。 */
+static int32 lx_chown_apply(const char *path, uint32 uid, uint32 gid)
+{
+    int32 rc = arkrtos_vfs_app_chown(path, uid, gid);
+
+    return (rc < 0) ? lx_vfs_to_errno(rc) : 0;
+}
+
+/* fchownat(54) / ARM 325：flags 只认 AT_SYMLINK_NOFOLLOW；path 为空且带
+ * AT_EMPTY_PATH 时按 dirfd 本身（= fchown）。 */
+static int32 lx_fchownat(void *p_ctx)
+{
+    int32  dirfd = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32 flags = ARKRTOS_SVC_ARG(p_ctx, 4u);
+    uint32 uid   = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    uint32 gid   = ARKRTOS_SVC_ARG(p_ctx, 3u);
+    char   path[LX_PATH_MAX];
+    int32  rc;
+
+    if((flags & ~((uint32)LX_AT_SYMLINK_NOFOLLOW | (uint32)LX_AT_EMPTY_PATH)) != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    rc = lx_copy_path(p_ctx, 1u, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(path[0] == 0)
+    {
+        if((flags & (uint32)LX_AT_EMPTY_PATH) == 0u)
+        {
+            return -LX_ENOENT;
+        }
+        rc = lx_fd_path(dirfd, path, (uint32)sizeof(path));
+        if(rc != 0)
+        {
+            return rc;
+        }
+        return lx_chown_apply(path, uid, gid);
+    }
+    rc = lx_dirfd_check(dirfd, path);
+    if(rc != 0)
+    {
+        return rc;
+    }
+    return lx_chown_apply(path, uid, gid);
+}
+
+/* fchown(55) / ARM 207（fchown32） */
+static int32 lx_fchown(void *p_ctx)
+{
+    char  path[LX_PATH_MAX];
+    int32 rc;
+
+    rc = lx_fd_path((int32)ARKRTOS_SVC_ARG(p_ctx, 0u), path,
+                    (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    return lx_chown_apply(path, ARKRTOS_SVC_ARG(p_ctx, 1u),
+                          ARKRTOS_SVC_ARG(p_ctx, 2u));
+}
+
+/* ARM 182（chown，16 位）/ ARM 212（chown32）：两者参数格相同，只是宽度
+ * 不同，用 p16 区分。 */
+static int32 lx_arm_chown(void *p_ctx, uint32 p16)
+{
+    uint32 uid = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32 gid = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    char   path[LX_PATH_MAX];
+    int32  rc;
+
+    if(p16 != 0u)
+    {
+        if((uid > LX_UID16_MAX) || (gid > LX_UID16_MAX))
+        {
+            return -LX_EINVAL;
+        }
+        uid &= LX_UID16_MAX;
+        gid &= LX_UID16_MAX;
+    }
+    rc = lx_copy_path(p_ctx, 0u, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(path[0] == 0)
+    {
+        return -LX_ENOENT;
+    }
+    return lx_chown_apply(path, uid, gid);
+}
+
+/* ARM 95（fchown，16 位） */
+static int32 lx_arm_fchown16(void *p_ctx)
+{
+    uint32 uid = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32 gid = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    char   path[LX_PATH_MAX];
+    int32  rc;
+
+    if((uid > LX_UID16_MAX) || (gid > LX_UID16_MAX))
+    {
+        return -LX_EINVAL;
+    }
+    rc = lx_fd_path((int32)ARKRTOS_SVC_ARG(p_ctx, 0u), path,
+                    (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    return lx_chown_apply(path, uid & LX_UID16_MAX, gid & LX_UID16_MAX);
+}
+
+/* ---------------- utimensat ---------------- */
+
+/* timespec 里 nsec 的两个哨兵值（Linux 的 UTIME_NOW / UTIME_OMIT）。它们不是
+ * 纳秒数，换算成毫秒或跟 1e9 比大小都会把它们弄丢，所以必须在**原始**布局上
+ * 判，判完再决定这一半改不改。 */
+#define LX_UTIME_NOW                (0x3FFFFFFFL)
+#define LX_UTIME_OMIT               (0x3FFFFFFEL)
+
+/* 同一份 timespec 在三种布局里的宽度。与睡眠那套 LX_TS_* 共用常量：
+ * 布局跟着**调用号**走（ARM 348 是 time32、412 是 time64），不跟着目标字长猜。 */
+static uint32 lx_tspec_unit(uint8 layout)
+{
+    if(layout == (uint8)LX_TS_W32)
+    {
+        return 4u;
+    }
+    if(layout == (uint8)LX_TS_W64)
+    {
+        return 8u;
+    }
+    return (uint32)sizeof(long);
+}
+
+/* 读一份 timespec 的原始 sec/nsec（不换算）。 */
+static int32 lx_tspec_read(unsigned long ua, uint8 layout, long long *p_sec,
+                           long long *p_nsec)
+{
+    uint32 unit = lx_tspec_unit(layout);
+
+    if(ua == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    if(unit == 4u)
+    {
+        int32 v[2];
+
+        if(arkrtos_copy_from_user(v, (const void *)ua, 8u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        *p_sec  = (long long)v[0];
+        *p_nsec = (long long)v[1];
+        return 0;
+    }
+    if(unit == 8u)
+    {
+        long long v[2];
+
+        if(arkrtos_copy_from_user(v, (const void *)ua, 16u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        *p_sec  = v[0];
+        *p_nsec = v[1];
+        return 0;
+    }
+    {
+        long v[2];
+
+        if(arkrtos_copy_from_user(v, (const void *)ua, (uint32)sizeof(v)) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        *p_sec  = (long long)v[0];
+        *p_nsec = (long long)v[1];
+    }
+    return 0;
+}
+
+/* 一份 timespec 的合法性：Linux 先校验参数再谈落点，两份都要过。 */
+static int32 lx_tspec_check(long long sec, long long nsec)
+{
+    if((nsec == (long long)LX_UTIME_NOW) || (nsec == (long long)LX_UTIME_OMIT))
+    {
+        return 0;
+    }
+    if((sec < 0) || (nsec < 0) || (nsec >= 1000000000LL))
+    {
+        return -LX_EINVAL;
+    }
+    return 0;
+}
+
+/* utimensat(88) / ARM 348 / ARM 412。
+ *
+ * 四条与 Linux 对齐的判据：
+ *   1) times == NULL ≡ 两个时间都设成「现在」。本机没有墙钟，用**开机秒数**，
+ *      与 ramfs 自己盖的时间戳同一个时钟域（见已知限制，不冒充 epoch）；
+ *   2) 每一半可以是 UTIME_NOW / UTIME_OMIT，也可以是一个具体时刻；
+ *   3) atime 我们**不存**：只校验、不落盘，mtime = UTIME_OMIT 时仍要确认路径
+ *      存在（Linux 会），然后回 0；
+ *   4) flags 只认 AT_SYMLINK_NOFOLLOW，其余 -EINVAL。 */
+static int32 lx_utimensat(void *p_ctx, uint8 layout)
+{
+    int32         dirfd  = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long utimes = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    uint32        flags  = ARKRTOS_SVC_ARG(p_ctx, 3u);
+    char          path[LX_PATH_MAX];
+    long long     at_sec = 0;
+    long long     at_nsec = 0;
+    long long     mt_sec = 0;
+    long long     mt_nsec = 0;
+    arkrtos_vfs_app_meta_t meta;
+    uint32        now;
+    int32         rc;
+
+    if((flags & ~(uint32)LX_AT_SYMLINK_NOFOLLOW) != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    rc = lx_copy_path(p_ctx, 1u, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(path[0] == 0)
+    {
+        /* 空名字 ≡ futimens(fd)。 */
+        rc = lx_fd_path(dirfd, path, (uint32)sizeof(path));
+        if(rc != 0)
+        {
+            return rc;
+        }
+    }
+    else
+    {
+        rc = lx_dirfd_check(dirfd, path);
+        if(rc != 0)
+        {
+            return rc;
+        }
+    }
+
+    now = arkrtos_kernel_get_time() / 1000u;
+    if(utimes == 0ul)
+    {
+        rc = arkrtos_vfs_app_utimes(path, now);
+        return (rc < 0) ? lx_vfs_to_errno(rc) : 0;
+    }
+
+    rc = lx_tspec_read(utimes, layout, &at_sec, &at_nsec);
+    if(rc != 0)
+    {
+        return rc;
+    }
+    rc = lx_tspec_read(utimes + (unsigned long)(lx_tspec_unit(layout) * 2u),
+                       layout, &mt_sec, &mt_nsec);
+    if(rc != 0)
+    {
+        return rc;
+    }
+    rc = lx_tspec_check(at_sec, at_nsec);
+    if(rc != 0)
+    {
+        return rc;
+    }
+    rc = lx_tspec_check(mt_sec, mt_nsec);
+    if(rc != 0)
+    {
+        return rc;
+    }
+
+    if(mt_nsec == (long long)LX_UTIME_OMIT)
+    {
+        /* mtime 不改。VFS 没有 atime 可改，所以这里只剩「确认路径存在」这一
+         * 件事：路径不存在时 Linux 回 -ENOENT，不能因为「无事可做」就回 0。 */
+        rc = arkrtos_vfs_app_stat_meta(path, &meta);
+        return (rc < 0) ? lx_vfs_to_errno(rc) : 0;
+    }
+    if(mt_nsec == (long long)LX_UTIME_NOW)
+    {
+        rc = arkrtos_vfs_app_utimes(path, now);
+        return (rc < 0) ? lx_vfs_to_errno(rc) : 0;
+    }
+    /* 具体的时刻：VFS 的 mtime 是 32 位秒，装不下的值按上限夹住。2038 之后
+     * 的 far-future 时间戳在这里会变成 0xFFFFFFFF，而不是回绕成一个过去。 */
+    rc = arkrtos_vfs_app_utimes(path,
+                                (mt_sec > 0xFFFFFFFFLL) ? 0xFFFFFFFFu
+                                                        : (uint32)mt_sec);
+    return (rc < 0) ? lx_vfs_to_errno(rc) : 0;
+}
+
 /* mprotect(addr, len, prot)
  *
  * 两种档的语义必须分开读，不许混着讲：
@@ -7902,12 +8397,17 @@ static int32 lx_mmap_file(void *p_ctx, uint32 len, uint32 prot, uint32 flags)
     unsigned long end;
     uint32 uoff = ARKRTOS_SVC_ARG(p_ctx, 5u);
 
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
     /* ARM EABI 的 mmap2 传的是页号：乘回字节。溢出在分派那一层就拒过了
      * （那里连匿名映射一起拒），所以这里只做换算，不重复判断。 */
     if(s_mmap_off_pages != 0u)
     {
         uoff *= 4096u;
     }
+#else
+    /* 非 ARM 档 offset 就是字节：这条形参不参与计算，显式吃掉。 */
+    (void)uoff;
+#endif
     uint32 size = 0u;
     uint32 i;
     uint32 n;
@@ -11574,6 +12074,24 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
     case LX_SYS_UMASK:
         rc = lx_umask(p_svc_ctx);
         break;
+    case LX_SYS_FCHMOD:
+        rc = lx_fchmod(p_svc_ctx);
+        break;
+    case LX_SYS_FCHMODAT:
+        rc = lx_fchmodat(p_svc_ctx);
+        break;
+    case LX_SYS_FCHMODAT2:
+        rc = lx_fchmodat2(p_svc_ctx);
+        break;
+    case LX_SYS_FCHOWN:
+        rc = lx_fchown(p_svc_ctx);
+        break;
+    case LX_SYS_FCHOWNAT:
+        rc = lx_fchownat(p_svc_ctx);
+        break;
+    case LX_SYS_UTIMENSAT:
+        rc = lx_utimensat(p_svc_ctx, (uint8)LX_TS_NATIVE);
+        break;
     /* ARM 私有伪号（参数格与 asm-generic 不同的那些）。与 LLSEEK 同一条
      * 口径放在 ARM 档 #if 之外：不带 ARM 号表时没人会产生这些号，但用例
      * 可以直接拿伪号进来，实现也就不会变成「定义了没人调」。 */
@@ -11605,6 +12123,24 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         break;
     case LX_SYS_ARM_RENAME:
         rc = lx_arm_rename(p_svc_ctx);
+        break;
+    case LX_SYS_ARM_CHMOD:
+        rc = lx_arm_chmod(p_svc_ctx);
+        break;
+    case LX_SYS_ARM_CHOWN16:
+        rc = lx_arm_chown(p_svc_ctx, 1u);
+        break;
+    case LX_SYS_ARM_CHOWN32:
+        rc = lx_arm_chown(p_svc_ctx, 0u);
+        break;
+    case LX_SYS_ARM_FCHOWN16:
+        rc = lx_arm_fchown16(p_svc_ctx);
+        break;
+    case LX_SYS_ARM_UTIMENSAT32:
+        rc = lx_utimensat(p_svc_ctx, (uint8)LX_TS_W32);
+        break;
+    case LX_SYS_ARM_UTIMENSAT64:
+        rc = lx_utimensat(p_svc_ctx, (uint8)LX_TS_W64);
         break;
     case LX_SYS_PIPE2:
         rc = lx_pipe2(p_svc_ctx);

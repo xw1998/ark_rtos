@@ -40,7 +40,7 @@ a purely Linux-ABI static binary with its own `_start`):
 **"A static program runs" is not "Linux is supported".** Section 3 lists what is
 explicitly unsupported.
 
-## 1 Supported syscalls (79; 60 measured on QEMU, 19 table-and-host-assertion only: `pread64`, `lseek`, `ioctl`, `madvise`, `getrandom`, `readv`, `writev`, `mkdirat`, `unlinkat`, `renameat`, `truncate`, `ftruncate`, `faccessat`, `getdents64`, `newfstatat`, `fstat`, `umask`, `nanosleep`, `clock_nanosleep`)
+## 1 Supported syscalls (85; 60 measured on QEMU, 25 table-and-host-assertion only: `pread64`, `lseek`, `ioctl`, `madvise`, `getrandom`, `readv`, `writev`, `mkdirat`, `unlinkat`, `renameat`, `truncate`, `ftruncate`, `faccessat`, `getdents64`, `newfstatat`, `fstat`, `umask`, `nanosleep`, `clock_nanosleep`, `fchmod`, `fchmodat`, `fchmodat2`, `fchown`, `fchownat`, `utimensat`)
 
 Numbers follow `asm-generic` (shared by LoongArch / RISC-V / ARM64):
 
@@ -56,6 +56,10 @@ Numbers follow `asm-generic` (shared by LoongArch / RISC-V / ARM64):
 | 45 | `truncate` | lands on `app_truncate_path(path, len)`; on this tier it can legitimately fail with `-EROFS` on a read-only filesystem | host: `truncate(path,128) -> 0`, read-only `-EROFS`, empty path `-ENOENT` |
 | 46 | `ftruncate` | resolves the path from the fd, then applies the two POSIX pre-checks (not a file `-EINVAL`, opened read-only `-EINVAL`, directory `-EISDIR`); **this tier cannot reach the success path**, see 1.3 | host: bad fd `-EBADF`, read-only fd `-EINVAL`, directory `-EISDIR`, pipe `-EINVAL` |
 | 48 | `faccessat` | three rules: `W_OK` always `-EACCES` (VFS writes are `-EROFS`, so claiming writability would be a lie), `X_OK` looks at any execute bit (root semantics), `R_OK`/`F_OK` only check existence | host: `R_OK/F_OK -> 0`, `W_OK -> -EACCES`, `X_OK -> -EACCES` on 0644, `X_OK -> 0` on 0755 |
+| 52 | `fchmod` | resolves the path from the fd, then calls `app_chmod()` (no permission check: whoever calls is root), see 1.5 | host: `fchmod(3, 0755) -> 0`, `stat` reads 0755 back, bad fd `-EBADF` |
+| 53 | `fchmodat` | `(dirfd, path, mode, flags)`; the plain entry takes no flags (non-zero returns `-EINVAL`), the path goes through the dirfd pre-check | host: an absolute path becomes 0755 and reads back, relative + bad dirfd `-EBADF`, relative + `AT_FDCWD` `-ENOSYS`, empty path `-ENOENT` |
+| 54 | `fchownat` | `(dirfd, path, uid, gid, flags)`; `AT_EMPTY_PATH` is honoured (empty name goes through the fd), any other bit is `-EINVAL`; `-1` in `uid`/`gid` means unchanged | host: uid/gid land and read back through `st_uid@24`/`st_gid@28`, unknown flags `-EINVAL`, empty name without `AT_EMPTY_PATH` `-ENOENT`, `AT_EMPTY_PATH` goes through the fd |
+| 55 | `fchown` | resolves the path from the fd, then calls `app_chown()` | host: `fchown(3, 13, 14) -> 0`, `st_gid` reads back 14 |
 | 56 | `openat` | `arkrtos_vfs_app_stat()` on the VFS namespace; directories return `-EISDIR` | `openat>0 -> 1 ok` |
 | 57 | `close` | release the fd slot, return 0 (a pipe end drops its reference count) | `close -> 0 ok` |
 | 59 | `pipe2` | ring-buffer pipe with per-end reference counts; **blocking by default**, `O_NONBLOCK` mode alongside (section 6) | `read empty -> -EAGAIN = -11` (non-blocking mode) / `blocking pipe read waited >= 40 ms -> 1 ok` (fork tier, section 8.15) / `exit code 55` |
@@ -68,6 +72,7 @@ Numbers follow `asm-generic` (shared by LoongArch / RISC-V / ARM64):
 | 67 | `pread64` | read at `pos` **without moving the fd cursor** (what `ld.so` needs to walk a segment table) | no fixture readout (1.1) |
 | 79 | `newfstatat` | arguments `(dirfd, path, buf, flags)`; `AT_EMPTY_PATH` with an empty path stats that fd; a relative path has no current directory, so a bad dirfd returns `-EBADF` first and `-ENOSYS` second (Linux's precedence); the layout follows the target ABI (LA64 uses the 128-byte asm-generic 64-bit layout) | host: every LP64 field (`st_dev@0`/`st_mode@16`/`st_size@48`/`st_blocks@64`/sentinel@128) |
 | 80 | `fstat` | file and directory fds ask the VFS once at call time (a file resized after open still reports correctly); `0..2` without an alias report a character device 0666; pipes and sockets report the same (they are streams, and inventing a `st_size` would be the lie) | host: file `st_size@48`, fd 0 is `S_IFCHR\|0666` with size 0, bad fd `-EBADF` |
+| 88 | `utimensat` | `(dirfd, path, times, flags)`: `times == NULL` uses the current time; `UTIME_NOW` takes the current time, `UTIME_OMIT` only confirms the path exists; both timespecs are range-checked (`tv_nsec >= 1e9`, negative seconds `-EINVAL`); an empty name is `futimens` (through the fd path); the VFS stores mtime only, atime is validated and then dropped (1.5) | host: 15 checks covering `times=NULL`/explicit time/`UTIME_OMIT`/`UTIME_NOW`/out-of-range nsec/non-zero flags `-EINVAL`/null pointer `-EFAULT`/empty name through the fd/`-ENOSYS`/`-EROFS` mapping, plus the two ARM timespec layouts 348/412 |
 | 93 | `exit` | `arkrtos_thread_exit_code_internal()` | `exit code 7` |
 | 94 | `exit_group` | same (single-threaded) | same |
 | 96 | `set_tid_address` | remember the address, return the task id (not involved in futex; see 8.4) | same path as getpid |
@@ -112,6 +117,7 @@ Numbers follow `asm-generic` (shared by LoongArch / RISC-V / ARM64):
 | 233 | `madvise` | arguments validated as Linux does (4 KiB aligned address, `advice` in `0..15`/`18..21`), then 0: this layer has no page cache, readahead or reclaim to tune, so it is an **honest no-op** and never pretends the length did something | host: `MADV_NORMAL`/`COLD(20)`/`PAGEOUT(21) -> 0`; misaligned or unknown advice `-EINVAL` |
 | 278 | `getrandom` | an xorshift64* fill of the user buffer; `GRND_NONBLOCK`/`RANDOM`/`INSECURE` accepted, anything else `-EINVAL` (flags checked before the length, same order as Linux). **It is a PRNG, not a CSPRNG**: no entropy pool, no `/dev/urandom`, no hardware source | host: 16 non-zero bytes, two calls differ, bad flags `-EINVAL` |
 | 293 | `rseq` | registration contract (`len` must be 32, `flags` must be 0, 32-byte aligned address, `NULL` deregisters) plus `cpu_id_start`/`cpu_id` written as 0; the two abort points of `rseq_cs` (before signal delivery, before a tick preemption, section 8.14) | `rseq register rc = 0 ok` / `cpu_id readback 0 = 0 ok` / `signal aborted the critical section = 1 ok` / `rseq_cs cleared by the abort = 0 ok` / `tick preemption aborted the critical section = 1 ok` (thread tier) / `exit code 57` |
+| 452 | `fchmodat2` | what a new glibc's flagged `fchmodat` goes through: only `AT_SYMLINK_NOFOLLOW` is accepted (no symlinks here, so accepting it is just the plain path), any other bit is `-EINVAL` | host: flags 0 and 0x100 accepted, 0x200 `-EINVAL` |
 
 The ARM 32-bit profile carries eight more numbers (`19 lseek` / `54 ioctl` /
 `63 dup2` / `140 _llseek` / `145 readv` / `146 writev` / `220 madvise` /
@@ -127,7 +133,13 @@ numbers (4004 `DUP2` / 4005 `LLSEEK`) in the number-table translation layer. The
 pseudo numbers are only produced on ARM and never leak into the `asm-generic`
 range. B6 added three more (`162 nanosleep` and `265 clock_nanosleep` are time32;
 `407 clock_nanosleep_time64` uses pseudo number 4023, because its `timespec` is two
-8-byte fields — routing it through 265 would compute a wrong time instead of failing).
+8-byte fields — routing it through 265 would compute a wrong time instead of failing). B5b added eleven more (`15 chmod` / `94 fchmod` / `95 fchown` / `182 chown`
+with 16-bit uids / `207 fchown32` / `212 chown32` / `325 fchownat` / `333 fchmodat` /
+`348 utimensat` is time32 / `412 utimensat_time64` uses pseudo number 4025 / `452 fchmodat2`).
+The two `utimensat` `timespec` layouts (time32 = two 4-byte fields, time64 = two
+8-byte fields) each get their own pseudo number (4024 / 4025) rather than guessing
+"4 bytes because it is a 32-bit system"; `utimes`(269) and `futimesat`(326) take a
+`struct timeval`, a different layout, and are explicitly not implemented.
 
 The socket family (`198-210`, `242`, 13 numbers) is described in section 8.9: it is
 implemented in the translation layer, covered by **964 host assertions** and by the
@@ -146,8 +158,8 @@ profile".
 added on 2026-11-30, and B5 added the stat family, directory and metadata numbers
 (`mkdirat`/`unlinkat`/`renameat`/`truncate`/`ftruncate`/`faccessat`/`getdents64`/
 `newfstatat`/`fstat`/`umask`, plus sixteen ARM entries), and B6 added two more
-(`nanosleep`/`clock_nanosleep`); today their readout is the **877 assertions of the
-main host tier** (`LINUX-ABI HOST OK`; 1231 in the futex tier, which can replay, and
+(`nanosleep`/`clock_nanosleep`); today their readout is the **953 assertions of the
+main host tier** (`LINUX-ABI HOST OK`; 1307 in the futex tier, which can replay, and
 92 each on the two ARM tiers) with **no QEMU serial fixture** yet: their semantics depend
 neither on page tables nor on the port, so the host tier exercises the same
 `lx_dispatch` branches. Fixtures follow with the A7 board bring-up (see
@@ -186,11 +198,14 @@ each field as bytes and the tests assert fixed offsets too.
 |---|---:|---|
 | `LX_ST_LP64` | 128 | `dev@0` `ino@8` `mode@16` `nlink@20` `uid@24` `gid@28` `rdev@32` `size@48` `blksize@56` `blocks@64` `atime@72` `mtime@88` `ctime@104` |
 | `LX_ST_ARM64` | 96 | `dev@0` `ino@12` `mode@16` `nlink@20` `uid@24` `gid@28` `rdev@32` `size@44` `blksize@52` `blocks@56` `atime@64` `mtime@72` `ctime@80` `ino@88` |
-| `LX_ST_ARM32` | 64 | `dev@0` `ino@4` `mode@8`(16-bit) `nlink@10`(16-bit) `uid@12`(16-bit) `gid@14`(16-bit) `rdev@16` `size@20` `blksize@24` `blocks@28` `atime@32` `mtime@40` `ctime@48` |
+| `LX_ST_ARM32` | 64 | `dev@0` `ino@4` `mode@8`(16-bit) `nlink@10`(16-bit) `uid@12`(16-bit) `gid@14`(16-bit) `rdev@16` `__pad1@20` `size@24` `blksize@28` `blocks@32` `atime@36` `mtime@44` `ctime@52` `__unused4@60` |
 
-**`st_ino` and the three timestamps are honestly 0.** The VFS offers neither an
-inode number nor an mtime; inventing one would make tools such as `make` draw the
-wrong newer/older conclusion, which is worse than 0. Likewise `st_blocks` is
+**`st_ino`, `st_atime` and `st_ctime` are honestly 0; `st_mtime` is the value the
+VFS node carries (since B5b).** The VFS offers no inode number and no atime/ctime;
+inventing one would make tools such as `make` draw the wrong newer/older
+conclusion, which is worse than 0. `st_mtime` only reports a value that was really
+stored (seconds since boot, see 1.5); tiers that store no timestamp (devfs/procfs/
+littlefs) still report 0, recorded in the [known limitations](已知限制.en.md). Likewise `st_blocks` is
 `ceil(size/512)`, `st_blksize` is a fixed 4096, `st_dev` is 1 and `nlink` is 2 for
 directories and 1 otherwise - those five are semantics this layer can own;
 everything else is 0 and recorded in the [known limitations](已知限制.en.md).
@@ -217,10 +232,8 @@ only the pre-checks are exercised (bad fd `-EBADF`, read-only fd `-EINVAL`,
 directory `-EISDIR`, pipe `-EINVAL`). `truncate(path)` is the path that can really
 change a length.
 
-**chmod / chown / utimensat are not implemented**: the VFS only has
-`chmod`/`chown` for in-volume paths and no app-level facade; adding one requires a
-new facade in `arkrtos_vfs` plus the API documentation, which is a separate batch
-tracked in the [backlog](欠账盘点.md).
+**chmod / chown / utimensat now land on the VFS node** (B5b, 2026-11-30): see 1.5,
+where the boundaries are written down just as plainly.
 
 The twelve scheduling numbers (118-127, 274/275) report under the `[sched]` prefix:
 they are the translation-layer evidence of section 8.17, which is a different job
@@ -261,6 +274,44 @@ restarted.
 
 **`-EAGAIN` when there is no task identity, `-ENOSYS` when the port cannot replay**:
 nothing pretends to have slept.
+
+### 1.5 Permission bits, ownership and mtime live on the VFS node (B5b, 2026-11-30)
+
+The `chmod` family, the `chown` family and `utimensat` **do not keep a shadow table
+in the ABI layer**; they write back to the same VFS node: `arkrtos_vfs_app_chmod()` /
+`app_chown()` / `app_utimes()` forward to the `ark_vfs` facade, `ramfs` stores
+`perm`/`uid`/`gid`/`mtime` on the node and `stat` reads them back. That way a
+`chmod` is visible to `stat` and `ls -l` from the same source of truth; a shadow
+table would make `stat` disagree with `chmod`, which is a lie.
+
+This also fixed a real B5 defect: `arkrtos_vfs_app_stat()` used to report only
+`S_IFMT` (the type bits) in `mode`, wiping the permission bits so `ls -l` printed
+`----------` for every file; it now reports `S_IFMT | permission bits`.
+
+Boundaries (written down, never pretended):
+
+- **No permission check**: whoever calls is root, so `chmod`/`chown` never refuse
+  based on the caller's uid, and `chown` does not clear `setuid`/`setgid` (this
+  layer has no execution semantics for those bits).
+- **mtime only**: VFS nodes have no atime/ctime, so `utimensat`'s atime argument is
+  only range-checked (`tv_nsec >= 1e9`, negative seconds `-EINVAL`) and then
+  dropped; `UTIME_OMIT` is left as "confirm the path exists" (a missing path is
+  `-ENOENT`, as on Linux) and does not call the facade.
+- **mtime is seconds since boot**, not epoch time - the same stance as
+  `clock_gettime(REALTIME) = -ENOSYS`; it resets on every boot. Recorded in the
+  [known limitations](已知限制.en.md).
+- **`utimes`(269) / `futimesat`(326) are not implemented**: they take a
+  `struct timeval`, a different layout (not a "32-bit timespec").
+- **16-bit uid/gid ABIs report `-EINVAL` past the range**: ARM `chown`(182) /
+  `fchown`(95) accept only `0..0xFFFF` and never silently truncate to a different
+  user (security relevant).
+- **`fchmodat2`(452) accepts `AT_SYMLINK_NOFOLLOW`** (no symlinks here, so accepting
+  it equals the plain path); any other bit is `-EINVAL`. `fchmodat`(53)'s plain
+  entry takes no flags.
+- **`utimensat`'s seconds are clamped to 32 bits**: the VFS mtime is `uint32`, so a
+  larger value is clamped to `0xFFFFFFFF` (never truncated into a small time);
+  ARM `utimensat_time64`(412) therefore really reads the high 32 bits and clamps,
+  instead of ignoring them.
 
 ## 2 How the two ABIs are told apart
 
@@ -2676,7 +2727,14 @@ the frame still carries a siginfo; (3) `tkill` -> `si_code = SI_TKILL`; (4) SIGP
 pc / ra / tp / sp: no FP / vector state, no altstack, no `uc_link`. (4) Writing the
 `ucontext` has no effect. (5) The header size is derived from the machine word and the frame
 buffer is sized in **bytes** - that one is a real bug U-31 uncovered, see section 11 (11th
-entry).
+entry). (6) The `siginfo_t` / `ucontext_t` handed to a `SA_SIGINFO` handler live on the
+**user stack frame the kernel builds**, and - exactly as on Linux - are valid **only inside
+the handler**: once it returns that stack area is reused by the following call chain, so
+reading through the pointer afterwards is undefined (the B5b wrap-up observed the overwrite
+on QEMU directly: `si_signo` differed per run and `si_fd` turned into an unrelated value).
+**Copy the fields out inside the handler and judge the copy**; the QEMU fixture's `on_sigio`
+/ `on_sigpipe` in `linux_fork.c` now snapshot on entry, and the fingerprint of a partial
+overlap was `si_band` staying correct while the rest went wrong.
 
 ## 9 Switch and zero footprint
 

@@ -53,6 +53,10 @@ PLV3 空间并跳 `e_entry`（见 [MMU进程模型与ELF装载.md](MMU进程模�
 | 45 | `truncate` | 落到 `app_truncate_path(path, len)`；本档可在只读文件系统上失败为 `-EROFS` | 宿主：`truncate(path,128) -> 0`、只读 `-EROFS`、空路径 `-ENOENT` |
 | 46 | `ftruncate` | 先按 fd 找路径，再做 POSIX 的两条前置检查（不是文件 `-EINVAL`、只读打开 `-EINVAL`、目录 `-EISDIR`）；**本档拿不到可写 fd**，见 §1.3 | 宿主：坏 fd `-EBADF`、只读 fd `-EINVAL`、目录 `-EISDIR`、管道 `-EINVAL` |
 | 48 | `faccessat` | 三条判据：`W_OK` 恒 `-EACCES`（VFS 写一律 `-EROFS`，说可写就是撒谎）、`X_OK` 看任一执行位（root 语义）、`R_OK`/`F_OK` 只看存在 | 宿主：`R_OK/F_OK -> 0`、`W_OK -> -EACCES`、0644 上 `X_OK -> -EACCES`、0755 上 `X_OK -> 0` |
+| 52 | `fchmod` | 先按 fd 找路径，再调 `app_chmod()`（不做权限检查，谁调谁就是 root），见 §1.5 | 宿主：`fchmod(3, 0755) -> 0`、stat 读回 0755、坏 fd `-EBADF` |
+| 53 | `fchmodat` | `(dirfd, path, mode, flags)`；普通入口不认 flags（非 0 回 `-EINVAL`），路径过 dirfd 前置检查 | 宿主：绝对路径改 0755 并读回、相对路径 + 坏 dirfd `-EBADF`、相对 + `AT_FDCWD` `-ENOSYS`、空路径 `-ENOENT` |
+| 54 | `fchownat` | `(dirfd, path, uid, gid, flags)`；认 `AT_EMPTY_PATH`（空名走 fd），其余位 `-EINVAL`；`uid`/`gid` 给 `-1` 表示不改 | 宿主：落 uid/gid 并 stat 读回 `st_uid@24`/`st_gid@28`、未知 flags `-EINVAL`、空名无 `AT_EMPTY_PATH` `-ENOENT`、`AT_EMPTY_PATH` 走 fd |
+| 55 | `fchown` | 按 fd 找路径后调 `app_chown()` | 宿主：`fchown(3, 13, 14) -> 0`、`st_gid` 读回 14 |
 | 56 | `openat` | `arkrtos_vfs_app_stat()` 查命名空间；目录返 `-EISDIR` | `openat>0 -> 1 ok` |
 | 57 | `close` | 释放 fd 槽，返 0；管道端会减引用计数 | `close -> 0 ok` |
 | 59 | `pipe2` | 环形缓冲管道 + 两端引用计数；**默认阻塞**、`O_NONBLOCK` 档并存（见 §6） | `read empty -> -EAGAIN = -11`（非阻塞档）/ `blocking pipe read waited >= 40 ms -> 1 ok`（fork 档，见 §8.15）/ `exit code 55` |
@@ -65,6 +69,7 @@ PLV3 空间并跳 `e_entry`（见 [MMU进程模型与ELF装载.md](MMU进程模�
 | 67 | `pread64` | 按 `pos` 直读、**不改 fd 读游标**（`ld.so` 按段表随机访问同一个文件要用） | 无夹具读数（§1.1） |
 | 79 | `newfstatat` | 参数 `(dirfd, path, buf, flags)`；`AT_EMPTY_PATH` + 空路径 → stat 这个 fd；相对路径没有当前目录，先回 `-EBADF`（坏 dirfd）再回 `-ENOSYS`（Linux 的先验顺序）；布局按目标 ABI（LA64 是 128 字节 asm-generic 64 位） | 宿主：LP64 布局逐字段（`st_dev@0`/`st_mode@16`/`st_size@48`/`st_blocks@64`/哨兵@128） |
 | 80 | `fstat` | 文件与目录 fd 现场问一次 VFS（打开后被改长度也能读对）；`0..2` 无别名按字符设备 0666 报；管道/socket 同样按字符设备报（它们是流，编一个 `st_size` 才是假的） | 宿主：文件 `st_size@48`、fd 0 是 `S_IFCHR\|0666` 且 size 0、坏 fd `-EBADF` |
+| 88 | `utimensat` | `(dirfd, path, times, flags)`：`times == NULL` 用当前时刻；`UTIME_NOW` 取当前、`UTIME_OMIT` 只确认路径存在；两份 timespec 都做范围校验（`tv_nsec >= 1e9`、负秒 `-EINVAL`）；空名字 ≡ `futimens`（走 fd 路径）；VFS 只存 mtime，atime 校验后丢弃（§1.5） | 宿主：15 条，含 `times=NULL`/明确时刻/`UTIME_OMIT`/`UTIME_NOW`/nsec 越界/flags 非 0 `-EINVAL`/空指针 `-EFAULT`/空名字走 fd/`-ENOSYS`/`-EROFS` 映射，以及 ARM 348/412 两种 timespec 布局 |
 | 93 | `exit` | `arkrtos_thread_exit_code_internal()` | `exit code 7` |
 | 94 | `exit_group` | 同上（单线程程序等价） | 同上 |
 | 96 | `set_tid_address` | 记住地址、返本任务 id（不参与 futex；futex 见 §8.4） | `getpid==task id>0 -> 1 ok` 同路径 |
@@ -109,6 +114,7 @@ PLV3 空间并跳 `e_entry`（见 [MMU进程模型与ELF装载.md](MMU进程模�
 | 233 | `madvise` | 参数照 Linux 校验（地址 4 KiB 对齐、`advice` 落在 `0..15`/`18..21`），通过就回 0：本层没有页缓存、预读、换出可调，**如实空操作**，不假装按长度做了什么 | 宿主：`MADV_NORMAL`/`COLD(20)`/`PAGEOUT(21) -> 0`；非对齐与未认取值 `-EINVAL` |
 | 278 | `getrandom` | xorshift64* 填充用户缓冲；`GRND_NONBLOCK`/`RANDOM`/`INSECURE` 三位接受、其余 `-EINVAL`（先判 flags 再判长度，与 Linux 同序）。**是伪随机，不是 CSPRNG**：无熵池、无 `/dev/urandom`、无硬件随机源 | 宿主：16 字节非零、两次调用结果不同、坏 flags `-EINVAL` |
 | 293 | `rseq` | 注册契约（`len` 必须 32、`flags` 必须 0、地址 32 字节对齐、`NULL` 注销）+ `cpu_id_start`/`cpu_id` 写回 0；`rseq_cs` 的两处中止点（信号投递前、tick 抢占前，§8.14） | `rseq register rc = 0 ok` / `cpu_id readback 0 = 0 ok` / `signal aborted the critical section = 1 ok` / `rseq_cs cleared by the abort = 0 ok` / `tick preemption aborted the critical section = 1 ok`（线程档）/ `exit code 57` |
+| 452 | `fchmodat2` | 新版 glibc 带 flags 的 `fchmodat` 会走这条：只认 `AT_SYMLINK_NOFOLLOW`（本层无符号链接，接受即普通路径），其余位 `-EINVAL` | 宿主：flags 0 与 0x100 接受、0x200 `-EINVAL` |
 
 ARM 32 位档另有八个号（`19 lseek` / `54 ioctl` / `63 dup2` / `140 _llseek` /
 `145 readv` / `146 writev` / `220 madvise` / `384 getrandom`），2026-11-30 的
@@ -117,7 +123,12 @@ B5 又补了十六个（`10 unlink` / `33 access` / `38 rename` / `39 mkdir` /
 `107 lstat` / `108 fstat` / `195 stat64` / `196 lstat64` / `197 fstat64` /
 `217 getdents64` / `327 fstatat64`），B6 再补三个（`162 nanosleep` /
 `265 clock_nanosleep` 是 time32；`407 clock_nanosleep_time64` 走伪号 4023，
-因为它的 `timespec` 是两个 8 字节 —— 顺着 265 走会把时间算错而不是报错）。其中 `dup2` 与 `_llseek` 的**参数格**与
+因为它的 `timespec` 是两个 8 字节 —— 顺着 265 走会把时间算错而不是报错）。B5b 再补十一个（`15 chmod` / `94 fchmod` / `95 fchown` / `182 chown`
+是 16 位 uid 档 / `207 fchown32` / `212 chown32` / `325 fchownat` / `333 fchmodat` /
+`348 utimensat` 是 time32 / `412 utimensat_time64` 走伪号 4025 / `452 fchmodat2`）。
+其中 `utimensat` 的两种 `timespec` 布局（time32 两对 4 字节、time64 两个 8 字节）
+各走一个伪号（4024 / 4025），不靠 32 位系统「大概就是 4 字节」猜；`utimes`(269) 与
+`futimesat`(326) 吃的是 `struct timeval`，是另一套布局，明确不做。其中 `dup2` 与 `_llseek` 的**参数格**与
 `asm-generic` 那两条不同（`dup2` 没有 flags 格但也**不**像 `dup3` 那样把
 `old==new` 判成 `-EINVAL`；`_llseek` 是 hi/lo 分开传入、64 位结果写进用户内存），
 所以各有独立实现，靠两个内部伪号（4004 `DUP2` / 4005 `LLSEEK`）在号表翻译层
@@ -138,8 +149,8 @@ socket 家族（`198-210`、`242`，共 13 个）见 §8.9：它们在翻译层�
 补的四个号，`readv`(65) / `writev`(66) 同日再补两个，B5 又补了 stat 结构族、
 目录与元数据十个号（`mkdirat`/`unlinkat`/`renameat`/`truncate`/`ftruncate`/
 `faccessat`/`getdents64`/`newfstatat`/`fstat`/`umask`，另有 ARM 十六个号段），
-B6 又补了两个（`nanosleep`/`clock_nanosleep`），目前读数是**宿主主档 877 条断言**
-（`LINUX-ABI HOST OK`；带重放能力的 futex 档 1231 条，ARM 两档各 92），**还没有 QEMU
+B6 又补了两个（`nanosleep`/`clock_nanosleep`），目前读数是**宿主主档 953 条断言**
+（`LINUX-ABI HOST OK`；带重放能力的 futex 档 1307 条，ARM 两档各 92），**还没有 QEMU
 串口夹具**：它们的语义不依赖页表与端口，宿主档跑到的是同一份 `lx_dispatch`
 分支。等 A7 板级翻档时一并补夹具（见 [欠账盘点](欠账盘点.md) §六「五续」）。
 
@@ -171,10 +182,13 @@ ILP32，照 `sizeof(struct stat)` 写会把 LP64 布局写错 —— 所以 `lx_
 |---|---:|---|
 | `LX_ST_LP64` | 128 | `dev@0` `ino@8` `mode@16` `nlink@20` `uid@24` `gid@28` `rdev@32` `size@48` `blksize@56` `blocks@64` `atime@72` `mtime@88` `ctime@104` |
 | `LX_ST_ARM64` | 96 | `dev@0` `ino@12` `mode@16` `nlink@20` `uid@24` `gid@28` `rdev@32` `size@44` `blksize@52` `blocks@56` `atime@64` `mtime@72` `ctime@80` `ino@88` |
-| `LX_ST_ARM32` | 64 | `dev@0` `ino@4` `mode@8`(16 位) `nlink@10`(16 位) `uid@12`(16 位) `gid@14`(16 位) `rdev@16` `size@20` `blksize@24` `blocks@28` `atime@32` `mtime@40` `ctime@48` |
+| `LX_ST_ARM32` | 64 | `dev@0` `ino@4` `mode@8`(16 位) `nlink@10`(16 位) `uid@12`(16 位) `gid@14`(16 位) `rdev@16` `__pad1@20` `size@24` `blksize@28` `blocks@32` `atime@36` `mtime@44` `ctime@52` `__unused4@60` |
 
-**`st_ino` 与三个时间戳如实写 0。** VFS 不提供 inode 号与 mtime；编一个出来
-会让 `make` 一类工具做出错误的新旧判断，比 0 更糟。同理 `st_blocks` 按
+**`st_ino`、`st_atime`、`st_ctime` 如实写 0，`st_mtime` 是 VFS 里那个节点的值（B5b 起）。**
+VFS 不提供 inode 号，也没有 atime/ctime；编一个出来会让 `make` 一类工具做出
+错误的新旧判断，比 0 更糟。`st_mtime` 只写真实存下来的值（开机秒数，见 §1.5），
+没存过时间戳的档位（devfs/procfs/littlefs）仍是 0，并写进
+[已知限制](已知限制.md)。同理 `st_blocks` 按
 `ceil(size/512)` 算，`st_blksize` 固定 4096，`st_dev` 固定 1，`nlink` 目录
 是 2、其余是 1 —— 这五个是**本层能负责的语义**，其余一律 0 并写进
 [已知限制](已知限制.md)。
@@ -197,9 +211,8 @@ ILP32，照 `sizeof(struct stat)` 写会把 LP64 布局写错 —— 所以 `lx_
 fd `-EINVAL`、目录 `-EISDIR`、管道 `-EINVAL`）。能真改长度的是
 `truncate(path)`。
 
-**chmod / chown / utimensat 未做**：VFS 只有卷内路径的 `chmod`/`chown`，没有
-app 级门面；要补得先在 `arkrtos_vfs` 加门面并同步 [API 文档](API/README.md)，
-是独立一批，登记在 [欠账盘点](欠账盘点.md)。
+**chmod / chown / utimensat 已落到 VFS 节点**（B5b，2026-11-30）：见 §1.5，
+边界同样写死在那里。
 
 调度策略那十二个号（118-127、274/275）读数在 `[sched]` 前缀下：它们是 §8.17 的翻译层证据，
 与内核 deadline 类的「选择次序/预算」证据（宿主 `test_deadline_class` 52 条）分工不同，不能互相替代。
@@ -230,6 +243,37 @@ time32（两对 4 字节），`407` 是 time64（两个 8 字节），同一个 
 格，不写。已睡过的部分不重来。
 
 **没有任务身份时 `-EAGAIN`、端口不能重放时 `-ENOSYS`**：不假装睡过。
+
+### 1.5 权限位、属主与 mtime 落在 VFS 节点上（B5b，2026-11-30）
+
+`chmod` 族 / `chown` 族 / `utimensat` **不在 ABI 层做一张影子表**，而是写回
+VFS 的同一个节点：`arkrtos_vfs_app_chmod()` / `app_chown()` / `app_utimes()`
+转发到 `ark_vfs` 门面，`ramfs` 把 `perm`/`uid`/`gid`/`mtime` 记在节点上，
+`stat` 再读回来。这样 `chmod` 之后 `stat`/`ls -l` 看到的是同一份事实，不会
+两层各说一套（影子表那种做法，`chmod` 完 `stat` 读不到，等于撒谎）。
+
+顺带修了 B5 的一个真缺陷：`arkrtos_vfs_app_stat()` 的 `mode` 原来只回
+`S_IFMT`（类型位），权限位被抹成 0，`ls -l` 会把每个文件印成 `----------`；
+现在回 `S_IFMT | 权限位`。
+
+边界（写死，不假装）：
+
+- **不做权限检查**：谁调谁就是 root，`chmod`/`chown` 不因当前 uid 拒绝；
+  `chown` 也不清 `setuid`/`setgid` 位（本层没有这些位的执行语义）。
+- **只有 mtime**：VFS 节点没有 atime/ctime，`utimensat` 的 atime 入参只做
+  范围校验（`tv_nsec >= 1e9`、负秒 `-EINVAL`）后丢弃；`UTIME_OMIT` 只剩
+  「确认路径存在」（不存在回 `-ENOENT`，与 Linux 一致），不调门面。
+- **mtime 是开机以来秒数**，不是 epoch —— 与 `clock_gettime(REALTIME)` 回
+  `-ENOSYS` 同一口径；每次启动归零。写进 [已知限制](已知限制.md)。
+- **`utimes`(269) / `futimesat`(326) 不做**：它们吃的是 `struct timeval`，
+  是另一套布局（不是「32 位版 timespec」）。
+- **16 位 uid/gid ABI 超界报 `-EINVAL`**：ARM `chown`(182)/`fchown`(95) 只认
+  `0..0xFFFF`，不悄悄截断成别的用户（安全相关）。
+- **`fchmodat2`(452) 认 `AT_SYMLINK_NOFOLLOW`**（本层无符号链接，接受即等于
+  普通路径），其余位 `-EINVAL`；`fchmodat`(53) 的普通入口不吃 flags。
+- **`utimensat` 的秒数夹在 32 位**：VFS 的 mtime 是 `uint32`，给更大的值
+  夹到 `0xFFFFFFFF`（不截断成一个小时间）；ARM `utimensat_time64`(412) 的
+  高 32 位因此被如实读到再夹，而不是被忽略。
 
 ## 2 两个 ABI 怎么分界
 
@@ -2283,7 +2327,7 @@ SS_DISABLE`；② 没装 `SA_SIGINFO` 时 `a1` / `a2` 原样不动，但帧里�
 **边界。** ① 同一信号不排队、只留最后一次来源；② `si_uid` 恒 0（本层没有 uid）；
 ③ `ucontext` 只填 `uc_sigmask` 与 pc / ra / tp / sp，没有浮点 / 向量现场与 altstack，
 也没有 `uc_link`；④ 改 `ucontext` 不生效（要改上下文得走别的接口）；⑤ 帧头的字节数
-按字宽派生、缓冲按**字节**算——这一条是 U-31 踩出来的真 bug，见 §11 ⑪。
+按字宽派生、缓冲按**字节**算——这一条是 U-31 踩出来的真 bug，见 §11 ⑪；⑥ 递给 `SA_SIGINFO` handler 的 `siginfo_t` / `ucontext_t` 铺在**内核搭的那层用户栈**上，与 Linux 一致**只在 handler 内部有效**：handler 一返回，那块用户栈马上会被后续调用链复用，此时再顺着指针读已属未定义（B5b 收尾时 QEMU 上直接观测到覆盖，`si_signo` 每次不同、`si_fd` 变成无关值）。**要在 handler 里把字段拷走再判**；QEMU 夹具 `linux_fork.c` 的 `on_sigio` / `on_sigpipe` 就改成进场即快照，`si_band` 恒对而其余错，正是「部分重叠覆盖」的指纹。
 
 ## 9 开关与零体积
 
