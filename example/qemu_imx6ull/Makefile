@@ -31,6 +31,7 @@ CFLAGS := $(ARCH_FLAGS) -g -O1 -ffreestanding -fno-common -nostdlib -nostartfile
 ASFLAGS := $(ARCH_FLAGS) -g -x assembler-with-cpp
 
 SRCS_C := kernelsrc/port/arm/cortex-a7/arkrtos_a7_platform.c \
+	kernelsrc/port/arm/cortex-a7/arkrtos_a7_paging.c \
           example/qemu_imx6ull/main.c
 SRCS_S := example/qemu_imx6ull/start.S
 

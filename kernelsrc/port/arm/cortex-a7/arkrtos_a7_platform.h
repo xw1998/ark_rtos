@@ -31,6 +31,11 @@ void a7_putu(uint32_t v);
 void a7_mmu_init(void);
 uint32_t a7_mmu_sctlr(void);
 
+/* 一级表只读访问（分页后端 arkrtos_a7_paging.c 用）：每空间页表以内核
+ * 恒等映射表为底，再覆盖用户窗口那几条 —— 恒等映射是「换完表下一条
+ * 指令还取得到」的唯一保证，所以它只能有一份来源，不能抄第二份。 */
+const uint32_t *a7_mmu_kernel_l1(void);
+
 /* ---- MMU 按任务页表（ARKRTOS_USE_MMU_PER_TASK，默认 0）----
  * 关档时下面这组符号不存在（不是空实现）：打开才编进内核。
  *

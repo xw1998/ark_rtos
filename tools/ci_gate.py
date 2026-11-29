@@ -1634,6 +1634,32 @@ def check_arm_a7_kernel():
     else:
         fail("imx6ul-kernel", txt[-320:])
 
+def check_arm_a7_paging():
+    """i.MX6ULL 的 **分页后端**（`ARKRTOS_USE_PAGING=1`）：每空间页表 + 4 KB 小页 + 帧池。
+
+    `imx6ul-kernel` 走的是另一份 port（`ARKRTOS_USE_MMU_PER_TASK`）；这一档把
+    `arkrtos_a7_paging.c` 接上 TTBR0，App 窗口 VA（0x40000000，4 MB）在每个空间里
+    整段换成 4 KB 小页，帧来自板级帧池。最容易出的假绿有三类：小页描述符的
+    TEX 位写错（段 TEX@14:12、小页 TEX@8:6，写错会把 PA 第 12 位顶掉，整窗平移
+    一页但读到的仍是合法页面）、帧池记账错位（少算一个窗口，第二个空间才分错）、
+    释放后不清零（跨 App 读到别人字节）。所以判的是探针六行 `[PG]` 的**每一列**，
+    期望值从 `board/imx6ull_100ask/arkrtos_board_config.h` 的几何求出（不抄常数）：
+    spaces / pairs / used0 / used1 / used2 / used3，外加同 VA 两空间互不可见、
+    重新激活拿到的帧必须清零、space 0 内容不受影响。再判切表后内核仍在正常跑
+    （`[A]` 轮次、`[B]` 切换、`svc_ok`、d_tick/d_ms）。
+
+    不覆盖：App 绑定空间后的 ELF 装载（`arkrtos_paging_bind_task` 的调用点在
+    B8-M2）；这一档 `[U]`/`[F]` 的用户指针校验拒绝是预期行为。
+    """
+    r = _run_check([sys.executable, os.path.join("tools", "qemu_a7_paging_gate.py")])
+    txt = ((r.stdout or "") + (r.stderr or "")).strip()
+    if r.returncode == 0 and "QEMU-A7-PAGING-GATE OK" in txt:
+        ok("imx6ul-paging",
+           "6x [PG] columns vs board geometry (spaces/pairs/used0..3) + window "
+           "iso + release/re-activate zeroed + tick/switch/SVC alive")
+    else:
+        fail("imx6ul-paging", txt[-320:])
+
 ARMGCC_DIR_DEFAULT = "D:/env/tools/gnu_gcc/arm_gcc/bin"
 
 def _find_armgcc():
@@ -6694,6 +6720,7 @@ CHECK_TABLE = (
     ("imx6ul-a7", check_arm_a7_probe),
     ("imx6ul-boot", check_arm_a7_boot),
     ("imx6ul-kernel", check_arm_a7_kernel),
+    ("imx6ul-paging", check_arm_a7_paging),
     ("imx6ul-lxabi", check_arm_a7_lxabi),
     ("seccheck", check_seccheck_syntax),
     ("sign-host", check_sign_host),

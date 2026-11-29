@@ -32,6 +32,7 @@
 #include "arkrtos_config.h"
 #include "arkrtos.h"
 #include "arkrtos_board.h"
+#include "arkrtos_mpu.h"        /* 分页后端抽象层：space/帧池读数（PAGING 自证探针用） */
 #include "arkrtos_a7_platform.h" /* arkrtos_port_svc_user_count() 的声明 */
 #include "arkrtos_ushell.h"     /* arkrtos_shell_print()：用户任务的控制台通道 */
 
@@ -574,6 +575,119 @@ static void task_w(void)
 *             第一个任务在这一步之后才开始运行；
 *          4) 之后进入 WFI 循环。
 */
+#if (ARKRTOS_USE_PAGING == 1)
+/* ============================================================
+ * 分页后端自证（ARKRTOS_USE_PAGING=1）
+ * @details 三件事，每件都必须是「读得出来」而不是「看起来没崩」：
+ *          1) 窗口 VA 与帧池真的存在（spaces / pool 读数）；
+ *          2) space 0 与 space 1 的同一个 VA 落在不同物理帧：给 space 0 写
+ *             一个值，切到 space 1 读同一地址必须读到 0（帧池清零），写另一个
+ *             值再切回 space 0，读到的必须还是第一个值 —— 这一条是「同一 VA
+ *             两个空间互不可见」的硬证据；
+ *          3) 帧池账本对得上：用了两个空间的窗口帧，used 必须等于 2×窗口页数；
+ *          4) 还帧与重建：释放 space 1 必须把整窗帧还给池子（used 掉回一个
+ *             窗口），再激活必须重新拿到一整窗且内容清零（帧池不许把上一个
+ *             空间的字节漏给下一个），同时 space 0 的帧不受影响。
+ *          读数前缀 [PG]，门禁 `tools/qemu_a7_paging_gate.py` 逐条对账。
+ * @note 探针跑在开调度之前（start_idle 之前），此刻只有引导任务在跑，
+ *       切 TTBR0 不影响任何在场任务的栈：内核栈都在恒等映射里。
+ * ============================================================ */
+#define A7PG_PROBE_MAGIC_A  0xA7A70001u
+#define A7PG_PROBE_MAGIC_B  0xA7A70002u
+
+static void a7pg_probe(void)
+{
+    volatile uint32 *win =
+        (volatile uint32 *)(unsigned long)arkrtos_paging_window_va();
+    uint32 used0 = arkrtos_paging_frame_used();
+    uint32 pairs = arkrtos_paging_pair_total();
+    uint32 used1;
+    uint32 used2;
+    uint32 used3;
+    int32  rc0;
+    int32  rc1;
+    int32  rc_rel;
+    int32  rc_re;
+    uint32 rd_a;
+    uint32 rd_b;
+    uint32 zero;
+    uint32 zero2;
+    uint32 back;
+    uint32 keep;
+
+    arkrtos_board_puts("[PG] spaces=");
+    arkrtos_board_putu(arkrtos_paging_space_count());
+    arkrtos_board_puts(" pool=");
+    arkrtos_board_putu(used0);
+    arkrtos_board_puts(" pairs=");
+    arkrtos_board_putu(pairs);
+    arkrtos_board_puts("\n");
+
+    rc0 = arkrtos_paging_space_activate(0u);
+    win[0] = A7PG_PROBE_MAGIC_A;
+    rd_a = win[0];
+
+    rc1 = arkrtos_paging_space_activate(1u);
+    zero = win[0];
+    win[0] = A7PG_PROBE_MAGIC_B;
+    rd_b = win[0];
+
+    (void)arkrtos_paging_space_activate(0u);
+    back = win[0];
+
+    used1 = arkrtos_paging_frame_used();
+
+    arkrtos_board_puts("[PG] act0=");
+    arkrtos_board_putu((uint32)rc0);
+    arkrtos_board_puts(" wr_a=");
+    arkrtos_board_putu((rd_a == A7PG_PROBE_MAGIC_A) ? 1u : 0u);
+    arkrtos_board_puts("\n");
+
+    arkrtos_board_puts("[PG] act1=");
+    arkrtos_board_putu((uint32)rc1);
+    arkrtos_board_puts(" zero=");
+    arkrtos_board_putu((zero == 0u) ? 1u : 0u);
+    arkrtos_board_puts(" wr_b=");
+    arkrtos_board_putu((rd_b == A7PG_PROBE_MAGIC_B) ? 1u : 0u);
+    arkrtos_board_puts("\n");
+
+    arkrtos_board_puts("[PG] iso=");
+    arkrtos_board_putu((back == A7PG_PROBE_MAGIC_A) ? 1u : 0u);
+    arkrtos_board_puts(" used0=");
+    arkrtos_board_putu(used0);
+    arkrtos_board_puts(" used1=");
+    arkrtos_board_putu(used1);
+    arkrtos_board_puts("\n");
+
+    /* 4) 还帧与重建：见函数头第 4 条。release 时若正好站在该空间上，
+     *    port 会先切回内核表，所以之后的读不再走旧窗口。 */
+    rc_rel = arkrtos_paging_space_release(1u);
+    used2 = arkrtos_paging_frame_used();
+
+    rc_re = arkrtos_paging_space_activate(1u);
+    zero2 = win[0];
+    used3 = arkrtos_paging_frame_used();
+
+    (void)arkrtos_paging_space_activate(0u);
+    keep = win[0];
+
+    arkrtos_board_puts("[PG] rel=");
+    arkrtos_board_putu((uint32)rc_rel);
+    arkrtos_board_puts(" used2=");
+    arkrtos_board_putu(used2);
+    arkrtos_board_puts(" re=");
+    arkrtos_board_putu((uint32)rc_re);
+    arkrtos_board_puts(" used3=");
+    arkrtos_board_putu(used3);
+    arkrtos_board_puts(" zero2=");
+    arkrtos_board_putu((zero2 == 0u) ? 1u : 0u);
+    arkrtos_board_puts(" keep=");
+    arkrtos_board_putu((keep == A7PG_PROBE_MAGIC_A) ? 1u : 0u);
+    arkrtos_board_puts("\n");
+}
+
+#endif /* ARKRTOS_USE_PAGING */
+
 static void arkrtos_start_idle(void)
 {
     uint32 sp = (uint32)(&s_idle_stack[IDLE_STACK_WORDS]);
@@ -618,7 +732,7 @@ int main(void)
 
     arkrtos_port_board_init();
 
-#if (ARKRTOS_USE_MMU_PER_TASK == 1)
+#if (ARKRTOS_USE_MMU_PER_TASK == 1) || (ARKRTOS_USE_PAGING == 1)
     /* MMU bring-up 必须在任何任务起来之前：内核表是恒等映射（VA == PA），所以
      * 打开它不改任何地址，只是让权限位开始生效。此后每次切换到用户任务，
      * port 会把 TTBR0 换成该任务自己的那张表（见 arkrtos_port.c 的两处钩子）。 */
@@ -691,6 +805,11 @@ int main(void)
     arkrtos_port_irq_init();
 
     arkrtos_kernel_module_init();
+
+#if (ARKRTOS_USE_PAGING == 1)
+    /* 页表后端的一趟自证：窗口 VA 在两个空间里指向不同物理帧（见 a7pg_probe） */
+    a7pg_probe();
+#endif
 
     s_sem = arkrtos_sem_create_internal("imx6ull", 0);
 

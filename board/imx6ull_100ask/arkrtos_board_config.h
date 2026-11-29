@@ -118,6 +118,35 @@
 #define ARKRTOS_USE_A7_FPU           0
 #endif
 
+/* 分页后端（ARKRTOS_USE_PAGING）：每空间页表 + 4 KB 小页 + 帧池，
+ * 实现在 kernelsrc/port/arm/cortex-a7/arkrtos_a7_paging.c。默认 0，由命令行
+ * -DARKRTOS_USE_PAGING=1 打开（与 PRIV=1 成对，见 config 的三条 #error）。
+ * 下面四个量是这块板的几何，改之前先看 paging.c 文件头的三条前提。 */
+#ifndef ARKRTOS_USE_PAGING
+#define ARKRTOS_USE_PAGING           0
+#endif
+/* 用户窗口 VA：0x40000000 一带在 i.MX6UL 上没有设备，拿来当用户虚拟窗口
+ * 不会和任何真实 MMIO 撞；窗口在每空间表里被整段换成 4 KB 用户页。 */
+#ifndef ARKRTOS_A7_PG_WIN_BASE
+#define ARKRTOS_A7_PG_WIN_BASE       0x40000000u
+#endif
+#ifndef ARKRTOS_A7_PG_WIN_SIZE
+#define ARKRTOS_A7_PG_WIN_SIZE       (4u * 1024u * 1024u)
+#endif
+/* 帧池：DDR 0x89000000 起 16 MB（4096 帧）。必须落在 0xA0000000 以下，
+ * paging.c 有 #error 守这一条。 */
+#ifndef ARKRTOS_A7_PG_POOL_BASE
+#define ARKRTOS_A7_PG_POOL_BASE      0x89000000u
+#endif
+#ifndef ARKRTOS_A7_PG_POOL_FRAMES
+#define ARKRTOS_A7_PG_POOL_FRAMES    4096u
+#endif
+/* 地址空间数：每个空间占满整个窗口（4 MB = 1024 帧）。4 个空间 = 16 MB
+ * 帧池刚好用满。 */
+#ifndef ARKRTOS_PAGING_APPS_MAX
+#define ARKRTOS_PAGING_APPS_MAX      4u
+#endif
+
 /* 心跳合同：QEMU 上没有看门狗，守卫真咬人的前提不存在，关掉。 */
 #undef  ARKRTOS_USE_KERNEL_GUARD
 #define ARKRTOS_USE_KERNEL_GUARD     0

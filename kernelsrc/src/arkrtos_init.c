@@ -81,7 +81,11 @@ void arkrtos_kernel_module_init(void)
     /* 内置定时器服务任务：须在 cfg_load 之后、调度启动之前注册 */
     arkrtos_timer_task_install();
 
-    #if (ARKRTOS_USE_MPU == 1)
+    /* 页表后端走同一入口：arkrtos_paging.c 与 arkrtos_mpu.c 是互斥的两份
+     * 实现（同一组 arkrtos_mpu_* 名字），哪个开关打开就编进来哪一份。
+     * 只判 MPU 会让 PAGING 档悄悄跳过初始化——s_a7pg_kern_l1 全是 0，
+     * 切空间时装上去的是一张空表。 */
+    #if ((ARKRTOS_USE_MPU == 1) || (ARKRTOS_USE_PAGING == 1))
     arkrtos_mpu_module_init();
     #endif
 

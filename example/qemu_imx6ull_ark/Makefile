@@ -47,6 +47,13 @@ FPU   ?= $(PRIV)
 ifeq ($(FPU),1)
 ARCH_FLAGS += -mfpu=vfpv4
 endif
+# PAGING=1 打开「每空间页表 + 帧池」这一档（kernelsrc/port/arm/cortex-a7/
+# arkrtos_a7_paging.c）。它与 MMU=1（按任务页表）互斥：两者都靠 TTBR0 切表，
+# 同时开会互相拆台，所以这里强制 MMU=0，paging.c 里另有一条 #error 兜底。
+PAGING ?= 0
+ifeq ($(PAGING),1)
+MMU := 0
+endif
 ELF   := $(BUILD)/ark_imx6ull_kernel.elf
 LDSCR := $(BUILD)/link.ld
 
@@ -77,6 +84,7 @@ CFLAGS := $(ARCH_FLAGS) -g -O2 -ffreestanding -fno-common -nostdlib -nostartfile
           -DARKRTOS_USE_A7_USER_FAULT=$(UFAULT) \
           -DARKRTOS_USE_MMU_PER_TASK=$(MMU) \
           -DARKRTOS_USE_A7_FPU=$(FPU) \
+          -DARKRTOS_USE_PAGING=$(PAGING) \
           -include arkrtos_board_config.h \
           -DLFS_NO_MALLOC -DLFS_NO_ASSERT -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR
 
@@ -86,6 +94,7 @@ ASFLAGS := $(ARCH_FLAGS) -g -x assembler-with-cpp \
            -DARKRTOS_USE_A7_USER_FAULT=$(UFAULT) \
            -DARKRTOS_USE_MMU_PER_TASK=$(MMU) \
            -DARKRTOS_USE_A7_FPU=$(FPU) \
+           -DARKRTOS_USE_PAGING=$(PAGING) \
            -include arkrtos_board_config.h \
           -DMDK_TRACE_ENABLE=1 -DMDK_TRACE_BACKEND_BUFF=1 \
           -DMDK_TRACE_USE_RDTIME=1 -DMDK_TRACE_CPU_HZ=62500000u
@@ -104,6 +113,7 @@ SRCS_C := $(KERNEL_SRCS) \
 	kernelsrc/components/mdk_trace/mdk_trace_arkrtos.c \
 	kernelsrc/sdk/app_sdk/arkrtos_oslib.c \
 	kernelsrc/port/arm/cortex-a7/arkrtos_port.c \
+	kernelsrc/port/arm/cortex-a7/arkrtos_a7_paging.c \
 	kernelsrc/port/arm/cortex-a7/arkrtos_a7_platform.c \
 	board/imx6ull_100ask/arkrtos_board.c \
 	example/qemu_imx6ull_ark/main.c \

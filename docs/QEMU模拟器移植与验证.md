@@ -10950,3 +10950,119 @@ ARM 的那一版。
 - 覆盖率：`arkrtos_linux_abi` 并入并集后的读数按 `python tools/coverage_gate.py`；
 - QEMU：本批**没有新增夹具**，`readv`/`writev` 已列进
   [Linux可执行文件兼容-系统调用ABI](Linux可执行文件兼容-系统调用ABI.md) §1.1。
+
+## 25. Cortex-A7 分页后端：每空间页表 + 4 KB 小页 + 帧池（2026-11-30）
+
+### 25.1 为什么（欠账原文）
+
+[欠账盘点](欠账盘点.md) §六 的「仍未做」第一条写的是：`arkrtos_port_paging_*`
+全族**只有 LA64 实现**，A7 打开 `ARKRTOS_USE_LINUX_ABI` 之前要先有整套 A7 分页
+后端。这一节交付的是这条的第一档（**后端**）：窗口、页表、帧池、释放与动态
+别名都真在 `mcimx6ul-evk` 上跑出读数。App 绑定空间后的 ELF 装载 / `mmap` /
+按需缺页是下一档（B8-M2），不在本节。
+
+### 25.2 与「按任务页表」（§20）是什么关系
+
+两份 port **互斥**，不是叠加：
+
+| | `ARKRTOS_USE_MMU_PER_TASK`（§20） | `ARKRTOS_USE_PAGING`（本节） |
+|---|---|---|
+| 页表来源 | 内核表逐任务复制、改 AP 位 | 内核表复制 + 窗口段换成每空间二级表 |
+| 用户内存 | 每任务**登记一页**（4 KB，PL0 可读写） | 每空间**整窗 1024 页**，帧来自帧池 |
+| 切换 | 写 TTBR0 + TLBIALL | 写 TTBR0 + TLBIALL |
+| 适合 | 用户态权限机制取证（一页足够） | 装载器/多空间/帧回收（要整窗） |
+
+两者都靠 TTBR0 切表，同时开会互相拆台；`arkrtos_a7_paging.c` 里有一条
+`#if (ARKRTOS_USE_MMU_PER_TASK == 1) #error` 兜底，Makefile 的 `PAGING=1`
+强制 `MMU := 0`。
+
+### 25.3 机制
+
+1. **内核表接管**：`arkrtos_port_paging_init()` 把平台层 `a7_mmu_init()` 建好的
+   恒等映射表复制成 `s_a7pg_kern_l1` 并装上，读完 TTBR0 回校（装上了 ≠ 读回来
+   对得上，两者分开报）。之后动态别名有地方落，恒等映射一字不变。
+2. **每空间一张一级表 + 一个二级表**：`a7pg_space_build(space)` 以内核表为底
+   逐条复制，把窗口 `[0x40000000, +4 MB)` 的 4 条段描述符换成粗表指针；二级表
+   256 条小页条目全设 `PL1 独占`，再按帧池给该空间整块拿来的 1024 个 4 KB 帧
+   填 PA（`AP=PL0 RW`、`TEX=WB-WA`、`C=1 B=1`）。表在 `.bss`（16 KB×4 + 1 KB×4），
+   **页表本身在 PL1**，用户态读不到也改不了。
+3. **切表**：`a7pg_install(space)` = `TTBR0 <- 该空间 L1` → `DSB` → `TLBIALL` →
+   `DSB` → `ISB`。A7 内核栈恒在恒等映射里，写完 TTBR0 紧接着取指走的是新表，
+   而新表恒等段一字未动 —— 所以不需要 LA64 那种「推迟到恢复现场」的延期机制。
+4. **帧池**：板级 `0x89000000` 起 4096 帧，位图 first-fit 连续段分配；空间整窗
+   一次拿 1024 帧并**整段清零**（刚还回来的帧不许带别人的字节）。
+5. **释放**：`arkrtos_port_paging_space_release(space)` 先撤该空间的窗口/作废其
+   表，再把 1024 帧还池；正好站在该空间上时先切回内核表。
+6. **动态别名**：8 槽 VA 池（给驱动 `ioremap` 一类用途），登记时把内核表对应
+   条目换成小页并让所有空间表作废重建（`a7pg_refresh_views`）。
+
+### 25.4 本轮定位并修掉的两个根因
+
+| 现象 | 根因 | 修法 |
+|---|---|---|
+| 探针把窗口 VA 当内存写，得到 `[A7 FATAL] dabt fsr=00000808 far=40000000`（同步外部中止）；换一个 VA 又变成「写读都成功但读回另一个空间的值」 | **PAGING 档根本没有打开 MMU**：`main()` 里 `a7_mmu_init()` 的调用条件只判 `ARKRTOS_USE_MMU_PER_TASK == 1`，PAGING 档 Go 不到那句；MMU 关着时写 TTBR0 没有任何效果，0x40000000 在物理上又没有 RAM 背衬 | `example/qemu_imx6ull_ark/main.c` 的条件改成 `#if (ARKRTOS_USE_MMU_PER_TASK == 1) \|\| (ARKRTOS_USE_PAGING == 1)` |
+| 修完 MMU 后窗口仍是恒等映射（`lookup` 命中内核段而不是小页）；在 `arkrtos_port_paging_init()` 里加的打印**一行都不出现** | **`arkrtos_mpu_module_init()` 整段被编掉**：`arkrtos_init.c` 的模块初始化序列用 `#if (ARKRTOS_USE_MPU == 1)` 守着，PAGING 档 `USE_MPU=0` ⇒ `s_a7pg_kern_l1` 全 0、TTBR0 装的是空白表，「看起来像 TLB 滞后一档」，实际是初始化从未执行 | `kernelsrc/src/arkrtos_init.c`：条件改成 `#if ((ARKRTOS_USE_MPU == 1) \|\| (ARKRTOS_USE_PAGING == 1))`，两份实现仍互斥，只是「哪个开关打开就初始化哪一份」 |
+
+外加一个**真 bug**（不是接线问题）：
+
+> **小页描述符的 TEX 位与段描述符不在同一位置**：段 `TEX[2:0]@14:12`，小页
+> `TEX[2:0]@8:6`。第一版 `a7pg_page_from_section()` 直接把段的 14:12 搬到
+> 小页上，等于把 PA 第 12 位顶掉 —— 生成 `0x8900103E`（PA 被抬成 `0x89001000`），
+> 整窗平移一页。这种错**不产生异常**：读到的仍是合法页面，只是内容错一页。
+> 修法：新增 `A7PG_TEX_WBWA_PAGE (1u << 6)`，`page_from_section` 改成
+> `(((sec >> 12) & 0x7u) << 6)`，窗口小页与动态别名的属性同步改用页版宏；
+> 段版宏保留作对照，注释写明两者位置不同。
+
+### 25.5 探针与门禁
+
+`a7pg_probe()`（`ARKRTOS_USE_PAGING=1` 时在 `arkrtos_start_idle()` 之前跑，
+此刻只有引导任务在场，切表不影响任何人的栈）打六行：
+
+```
+[PG] spaces=4 pool=0 pairs=512
+[PG] act0=0 wr_a=1
+[PG] act1=0 zero=1 wr_b=1
+[PG] iso=1 used0=0 used1=2048
+[PG] rel=0 used2=1024 re=0 used3=2048 zero2=1 keep=1
+```
+
+判据（`tools/qemu_a7_paging_gate.py`，`ci_gate` 项 `imx6ul-paging`）：
+
+- `spaces` / `pairs` / `usedN` **不是抄常数**，而是从 `board/imx6ull_100ask/arkrtos_board_config.h`
+  的 `ARKRTOS_PAGING_APPS_MAX` / `ARKRTOS_A7_PG_WIN_SIZE` / `ARKRTOS_A7_PG_POOL_FRAMES`
+  求出来（`pairs = WIN_SIZE/8 KB`、`used1 = 2×WIN_SIZE/4 KB`、`used2 = used1/2`、
+  `used3 = used1`），几何改了门禁跟着改；
+- 同一 VA 在 space 0 / space 1 互不可见（`iso=1`）、切到 space 1 首读为 0
+  （`zero=1`，帧池清零）、space 1 写完切回 space 0 仍是第一个值；
+- 释放一个空间掉回一个窗口（`used2`）、重新激活拿回整窗且**内容清零**
+  （`zero2=1`，跨空间不泄漏）、space 0 的帧不受影响（`keep=1`）；
+- 切表之后内核仍正常跑：`[A]` ≥6 轮、`[B]` ≥5 次唤醒、`svc_ok` ≥5、
+  `d_tick ∈ 1000±100`、`d_ms ∈ 500±30`，无 `[A7 FATAL]`、无 `[STK]`。
+
+解析器自带 **24 类退化自检**（缺探针、spaces/pairs 错、act0/act1 失败、
+`wr_a/wr_b=0`、`zero=0`、`iso=0`、`used1/used2/used3` 错、`rel/re` 失败、
+`zero2=0`、`keep=0`、FATAL、`[STK]`、SVC 失配、d_tick/d_ms 越界、A/B 轮次不足），
+每一类都必须判红，好日志必须判绿。
+
+### 25.6 实测读数
+
+```
+$ make -f example/qemu_imx6ull_ark/Makefile PRIV=1 PAGING=1 BUILD=build/a7pg -j8
+$ env -u PYTHONHOME -u PYTHONPATH python tools/qemu_a7_paging_gate.py
+ok   imx6ul-paging      window iso (space0/space1 disjoint), frame pool 2048/4096
+                         (2 win), release/re-activate 1024/2048 (fresh zeroed),
+                         512 pairs, S=4, tick+switch+SVC alive on mcimx6ul-evk
+QEMU-A7-PAGING-GATE OK (per-space page tables + frame pool on mcimx6ul-evk)
+```
+
+同一镜像跑 40 s 后 `[A]` 16 轮、`[B]` 16 次唤醒、`[K]` 16 行、无 `[A7 FATAL]`。
+
+### 25.7 边界（明确不覆盖）
+
+- **用户任务还没有绑定空间**：`arkrtos_paging_bind_task()` 的调用点在 ELF 装载
+  那一档（B8-M2）。这一档用户任务仍跑在镜像里的 `.userram`（恒等地址），
+  所以用户指针校验（`copy_from_user`）返回 -2、`[U]`/`[F]` 行不出现 —— 这是
+  **预期**，不是打印丢失；`[K]` 的 `u_round` / `f_pass` 仍证明两个用户任务在跑。
+- 没有按需缺页、`mmap` 语义、逐页权限（`mprotect`）、COW、fork、页替换、
+  ASID（每次切表 `TLBIALL`）。这些随 Linux ABI / ELF 档一起做。
+- QEMU 是 L2 载体，不是真硅；真机验收见 [真机验收清单](真机验收清单.md)。

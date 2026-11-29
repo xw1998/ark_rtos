@@ -6856,3 +6856,109 @@ first and addresses below the base fold into a value that always fails.
   figure;
 - QEMU: **no new fixture** in this batch; `readv`/`writev` are listed in
   [Linux ABI](Linux可执行文件兼容-系统调用ABI.en.md) section 1.1.
+
+## 25. Cortex-A7 paging backend: per-space page tables + 4 KB pages + frame pool (2026-11-30)
+
+### 25.1 Why (the debt, verbatim in spirit)
+
+The debt ledger section 6 said the `arkrtos_port_paging_*` family existed **only
+on LA64**, and that A7 could not open `ARKRTOS_USE_LINUX_ABI` before a full A7
+paging backend existed. This section delivers the first tier of that: **the
+backend** -- window, page tables, frame pool, release and dynamic aliases all
+produce readings on `mcimx6ul-evk`. Binding Apps to spaces, ELF loading and
+`mmap` are the next tier (B8-M2).
+
+### 25.2 Relation to the per-task page tables (section 20)
+
+The two ports are **mutually exclusive**, not stacked: `MMU_PER_TASK` copies the
+kernel table per task and changes AP bits (one 4 KB page per task, enough to
+prove the privilege mechanism); `PAGING` copies the kernel table per space and
+replaces the whole 4 MB window with a coarse L2 of 4 KB pages backed by the
+frame pool (what a loader and multi-space accounting need). Both switch by
+writing TTBR0, so enabling both would fight; `arkrtos_a7_paging.c` has an
+`#error` guard and the Makefile forces `MMU := 0` when `PAGING=1`.
+
+### 25.3 Mechanism
+
+1. **Kernel-table take-over**: `arkrtos_port_paging_init()` copies the identity
+   table built by `a7_mmu_init()` into `s_a7pg_kern_l1`, installs it and reads
+   TTBR0 back (installed != read back, reported separately).
+2. **One L1 + one L2 per space**: `a7pg_space_build()` copies the kernel table,
+   replaces the window's 4 section entries with a coarse-table pointer, sets all
+   256 small-page entries to PL1-only, then fills the 1024 4 KB frames taken for
+   that space (`AP=PL0 RW`, `TEX=WB-WA`, `C=1 B=1`). The tables live in `.bss`
+   and stay in PL1.
+3. **Switch**: `TTBR0 <- space L1`, `DSB`, `TLBIALL`, `DSB`, `ISB`. Kernel
+   stacks are identity-mapped, so writing TTBR0 and fetching immediately after is
+   safe; no LA64-style deferral is needed.
+4. **Frame pool**: 4096 frames at `0x89000000`, bitmap first-fit. A space takes
+   the whole window (1024 frames) and **zeroes the run** (returned frames must
+   not carry another space's bytes).
+5. **Release**: drop the space's window entries, invalidate its table, give the
+   1024 frames back; if the caller is standing in that space, switch to the
+   kernel table first.
+6. **Dynamic aliases**: 8 VA slots (for driver `ioremap`-style use); registering
+   one turns the kernel entry into a small page and invalidates every space
+   table so they rebuild.
+
+### 25.4 Two root causes found and fixed in this round
+
+| Symptom | Root cause | Fix |
+|---|---|---|
+| Probe writing the window VA produced `[A7 FATAL] dabt fsr=00000808 far=40000000` (synchronous external abort); with another VA it "succeeded" but read back the other space's value | **The MMU was never enabled in the PAGING tier**: `main()` only called `a7_mmu_init()` when `MMU_PER_TASK == 1`; with the MMU off, writing TTBR0 changes nothing and `0x40000000` has no RAM behind it | condition in `example/qemu_imx6ull_ark/main.c` became `#if (ARKRTOS_USE_MMU_PER_TASK == 1) \|\| (ARKRTOS_USE_PAGING == 1)` |
+| After that, the window still walked the identity section; a print added inside `arkrtos_port_paging_init()` **never appeared** | **`arkrtos_mpu_module_init()` was compiled out**: `arkrtos_init.c` guarded it with `#if (ARKRTOS_USE_MPU == 1)`, so the PAGING tier never built `s_a7pg_kern_l1` and installed an empty table -- it looked like "TLB one step behind" but initialisation had never run | `kernelsrc/src/arkrtos_init.c`: guard is now `#if ((ARKRTOS_USE_MPU == 1) \|\| (ARKRTOS_USE_PAGING == 1))` |
+
+Plus one **real bug** rather than a wiring issue: for a small page the TEX bits
+are at **8:6**, while for a section they are at **14:12**. The first
+`a7pg_page_from_section()` copied bits 14:12 straight into the page entry, which
+overwrote PA bit 12 (`0x8900103E`, PA bumped to `0x89001000`): the whole window
+shifted by one page, **silently** -- still a legal page, just the wrong one. Fix:
+`A7PG_TEX_WBWA_PAGE (1u << 6)` and `(((sec >> 12) & 0x7u) << 6)`; the section
+macro is kept only as a side-by-side reminder.
+
+### 25.5 Probe and gate
+
+`a7pg_probe()` prints six lines before `arkrtos_start_idle()`:
+
+```
+[PG] spaces=4 pool=0 pairs=512
+[PG] act0=0 wr_a=1
+[PG] act1=0 zero=1 wr_b=1
+[PG] iso=1 used0=0 used1=2048
+[PG] rel=0 used2=1024 re=0 used3=2048 zero2=1 keep=1
+```
+
+`tools/qemu_a7_paging_gate.py` (ci_gate item `imx6ul-paging`) **derives** the
+expected `spaces` / `pairs` / `usedN` from the board header
+(`ARKRTOS_PAGING_APPS_MAX`, `ARKRTOS_A7_PG_WIN_SIZE`, `ARKRTOS_A7_PG_POOL_FRAMES`)
+instead of hard-coding them, and requires: same VA disjoint across spaces,
+first read in space 1 is zero, write/read-back in both spaces, release drops one
+window, re-activate takes a fresh **zeroed** window, space 0 untouched, plus the
+kernel still alive after the switch (`[A]`, `[B]`, `svc_ok`, `d_tick`, `d_ms`,
+no `[A7 FATAL]`, no `[STK]`). The parser self-check feeds 24 degenerate logs and
+every one must be rejected.
+
+### 25.6 Readings
+
+```
+$ env -u PYTHONHOME -u PYTHONPATH python tools/qemu_a7_paging_gate.py
+ok   imx6ul-paging      window iso (space0/space1 disjoint), frame pool 2048/4096
+                         (2 win), release/re-activate 1024/2048 (fresh zeroed),
+                         512 pairs, S=4, tick+switch+SVC alive on mcimx6ul-evk
+QEMU-A7-PAGING-GATE OK (per-space page tables + frame pool on mcimx6ul-evk)
+```
+
+The same image ran 40 s with 16 `[A]` rounds, 16 `[B]` wakes, 16 `[K]` rows and
+no `[A7 FATAL]`.
+
+### 25.7 Boundaries (not covered)
+
+- **User tasks are not bound to spaces yet** (`arkrtos_paging_bind_task()` is
+  called from the ELF loader tier, B8-M2). They still run from `.userram` at its
+  identity address, so user-pointer checks (`copy_from_user`) return -2 and the
+  `[U]`/`[F]` lines do not appear -- **expected**, not lost output; `[K]`'s
+  `u_round` / `f_pass` still prove both user tasks run.
+- No demand paging, no `mmap`, no per-page permissions (`mprotect`), no COW /
+  fork / swap, no ASID (every switch does `TLBIALL`). Those come with the Linux
+  ABI / ELF tier.
+- QEMU is an L2 carrier, not silicon; see the board acceptance checklist.
