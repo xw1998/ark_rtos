@@ -124,10 +124,33 @@ int main(void)
 #define T_NR_IOCTL          (29u)
 #define T_NR_MADVISE        (233u)
 #define T_NR_GETRANDOM      (278u)
+/* B5：文件元数据与目录语义（asm-generic 规范号） */
+#define T_NR_MKDIRAT        (34u)
+#define T_NR_UNLINKAT       (35u)
+#define T_NR_RENAMEAT       (38u)
+#define T_NR_TRUNCATE       (45u)
+#define T_NR_FTRUNCATE      (46u)
+#define T_NR_FACCESSAT      (48u)
+#define T_NR_GETDENTS64     (61u)
+#define T_NR_NEWFSTATAT     (79u)
+#define T_NR_FSTAT          (80u)
+#define T_NR_UMASK          (166u)
 /* 两个内部伪号（ARM 表专用，asm-generic 上不存在）。非 ARM 档拿它们
  * 直接进来，验的是「实现本身」；ARM 档用硬件号验的是「号→语义」。 */
 #define T_NR_DUP2           (4004u)
 #define T_NR_LLSEEK         (4005u)
+/* B5 私有伪号：ARM 的 stat 族与无 dirfd 的元数据入口，在非 ARM 宿主上直接测 */
+#define T_NR_ARM_STAT       (4010u)
+#define T_NR_ARM_LSTAT      (4011u)
+#define T_NR_ARM_FSTAT32    (4012u)
+#define T_NR_ARM_STAT64     (4013u)
+#define T_NR_ARM_LSTAT64    (4014u)
+#define T_NR_ARM_FSTAT64    (4015u)
+#define T_NR_ARM_UNLINK     (4016u)
+#define T_NR_ARM_MKDIR      (4017u)
+#define T_NR_ARM_RMDIR      (4018u)
+#define T_NR_ARM_ACCESS     (4019u)
+#define T_NR_ARM_RENAME     (4020u)
 #define T_NR_PSELECT6       (72u)
 #define T_NR_EXIT           (93u)
 #define T_NR_EXIT_GROUP     (94u)
@@ -208,6 +231,12 @@ int main(void)
 #define T_ESPIPE            (29)
 #define T_EOVERFLOW         (75)
 #define T_ETIMEDOUT         (110)
+/* B5 新增的五个 errno（与 ABI 层新增的一致） */
+#define T_EEXIST            (7 + 10)
+#define T_ENOTDIR           (20)
+#define T_ENOSPC            (28)
+#define T_ENOTEMPTY         (39)
+#define T_ELOOP             (40)
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
 #define T_EMFILE            (24)
 #define T_ENOTSOCK          (88)
@@ -305,6 +334,16 @@ int main(void)
 #define T_STR_OFF           (0x00600u)
 #define T_DATA_OFF          (0x01000u)
 #define T_IOV_OFF           (0x00E00u)   /* iovec 数组（8/16 字节一格） */
+#define T_DIRENT_OFF        (0x01500u)   /* linux_dirent64 缓冲（256 字节） */
+#define T_STAT_OFF          (0x01800u)   /* struct stat 缓冲（128 字节 + 哨兵） */
+/* *at 族与 access 的标志（asm-generic 值）。 */
+#define T_AT_FDCWD          (-100L)
+#define T_AT_REMOVEDIR      (0x200L)
+#define T_AT_EMPTY_PATH     (0x1000L)
+#define T_F_OK              (0L)
+#define T_X_OK              (1L)
+#define T_W_OK              (2L)
+#define T_R_OK              (4L)
 /* rseq 区必须 32 字节对齐（内核按 Linux 的契约拒绝对不齐的地址）。
  * 0x1000 + 0x900 = 0x1900，0x1900 % 32 == 0。rseq_cs 结构紧跟其后。 */
 #define T_RSEQ_OFF          (T_DATA_OFF + 0x900u)
@@ -1017,6 +1056,157 @@ int32 arkrtos_vfs_write_file(const char *path, const uint8 *buf, uint32 len)
     return 0;
 }
 
+/* ---------------- 假 VFS 元数据 / 目录门面（B5） ----------------
+ *
+ * B5 把 stat 结构族、目录语义与元数据改动的门面接进 ABI 层，链接期就需要
+ * 这些符号。目录用一张 8 条的小表：每条的「文件名/类型位/大小」由用例摆，
+ * readdir 的游标是全局一格（一次只开一个目录句柄，够用且不假装支持并发），
+ * 其余门面只记账最后一次调用的路径与返回码 —— 判据落在「哪条路被调到了」
+ * 与「errno 翻得对不对」上。 */
+#define T_FAKE_DIR_MAX      (8u)
+
+static char   g_dir_name[T_FAKE_DIR_MAX][64];
+static uint32 g_dir_mode[T_FAKE_DIR_MAX];
+static uint32 g_dir_size[T_FAKE_DIR_MAX];
+static uint32 g_dir_count;
+static uint32 g_dir_cursor;
+static int32  g_dir_open_rc;
+static uint32 g_dir_open_flags;
+static char   g_dir_open_path[64];
+static int    g_dir_close_calls;
+static int32  g_vfs_rc;
+static char   g_vfs_last;
+static char   g_vfs_path[64];
+static char   g_vfs_path2[64];
+static uint32 g_vfs_trunc_len;
+static uint32 g_vfs_mode;
+
+static void g_vfs_rec(char what, const char *path)
+{
+    size_t n = strlen(path);
+
+    if(n >= sizeof(g_vfs_path))
+    {
+        n = sizeof(g_vfs_path) - 1u;
+    }
+    memcpy(g_vfs_path, path, n);
+    g_vfs_path[n] = 0;
+    g_vfs_last = what;
+}
+
+static void g_dir_set(uint32 i, const char *name, uint32 mode, uint32 size)
+{
+    size_t n = strlen(name);
+
+    if(i >= T_FAKE_DIR_MAX)
+    {
+        return;
+    }
+    if(n >= sizeof(g_dir_name[i]))
+    {
+        n = sizeof(g_dir_name[i]) - 1u;
+    }
+    memset(g_dir_name[i], 0, sizeof(g_dir_name[i]));
+    memcpy(g_dir_name[i], name, n);
+    g_dir_mode[i] = mode;
+    g_dir_size[i] = size;
+}
+
+int32 arkrtos_vfs_app_open(const char *path, uint32 flags)
+{
+    size_t n = strlen(path);
+
+    if(n >= sizeof(g_dir_open_path))
+    {
+        n = sizeof(g_dir_open_path) - 1u;
+    }
+    memcpy(g_dir_open_path, path, n);
+    g_dir_open_path[n] = 0;
+    g_dir_open_flags = flags;
+    g_vfs_mode = flags;
+    if(g_dir_open_rc != 0)
+    {
+        return g_dir_open_rc;
+    }
+    g_dir_cursor = 0u;
+    return (int32)0x12340001;
+}
+
+int32 arkrtos_vfs_app_readdir(int32 handle, char *name, uint32 cap,
+                              uint32 *mode, uint32 *size)
+{
+    size_t n;
+
+    (void)handle;
+    if(g_dir_cursor >= g_dir_count)
+    {
+        return 1;
+    }
+    n = strlen(g_dir_name[g_dir_cursor]);
+    if((n + 1u) > (size_t)cap)
+    {
+        n = (size_t)cap - 1u;
+    }
+    memcpy(name, g_dir_name[g_dir_cursor], n);
+    name[n] = 0;
+    if(mode != (uint32 *)0)
+    {
+        *mode = g_dir_mode[g_dir_cursor];
+    }
+    if(size != (uint32 *)0)
+    {
+        *size = g_dir_size[g_dir_cursor];
+    }
+    g_dir_cursor++;
+    return 0;
+}
+
+int32 arkrtos_vfs_app_close(int32 handle)
+{
+    (void)handle;
+    g_dir_close_calls++;
+    return 0;
+}
+
+int32 arkrtos_vfs_app_unlink(const char *path)
+{
+    g_vfs_rec('u', path);
+    return g_vfs_rc;
+}
+
+int32 arkrtos_vfs_app_mkdir(const char *path)
+{
+    g_vfs_rec('m', path);
+    return g_vfs_rc;
+}
+
+int32 arkrtos_vfs_app_rmdir(const char *path)
+{
+    g_vfs_rec('d', path);
+    return g_vfs_rc;
+}
+
+int32 arkrtos_vfs_app_rename(const char *old_path, const char *new_path)
+{
+    size_t n = strlen(new_path);
+
+    if(n >= sizeof(g_vfs_path2))
+    {
+        n = sizeof(g_vfs_path2) - 1u;
+    }
+    memcpy(g_vfs_path2, new_path, n);
+    g_vfs_path2[n] = 0;
+    g_vfs_rec('r', old_path);
+    return g_vfs_rc;
+}
+
+int32 arkrtos_vfs_app_truncate_path(const char *path, uint32 size)
+{
+    g_vfs_rec('t', path);
+    g_vfs_trunc_len = size;
+    return g_vfs_rc;
+}
+
 /* ---------------- 假 ELF 装载器 ---------------- */
 
 static int32 g_exec_rc;
@@ -1311,8 +1501,13 @@ static void t_open_close(t_ctx *c)
 
     g_stat_rc = 0;
     g_stat_mode = ARKRTOS_VFS_S_IFDIR;
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_WRONLY, 0UL);
+    ck_ret(c, -T_EISDIR, "目录以 O_WRONLY 打开回 -EISDIR（Linux 同义）");
     (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
-    ck_ret(c, -T_EISDIR, "目录回 -EISDIR");
+    ck_ret(c, 3, "目录只读打开给一个句柄（getdents64 要用）");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "关掉目录句柄");
     g_stat_mode = 0u;
 
     /* 成功：fd 从 3 起，路径经 VFS 命名空间门面解析（原样带过去）。 */
@@ -8153,6 +8348,704 @@ static void t_readv_writev(t_ctx *c)
     (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
 }
 
+/* ---------------- 分组 19c：stat 结构族 / 目录 / 元数据（B5）
+ *
+ * 这一组咬三件最容易「看起来对、其实错」的事：
+ *
+ *   1) `struct stat` 的三种字节布局（LP64 128 字节 / ARM stat64 96 / ARM 旧
+ *      stat 64）。宿主是 32 位 ILP32，照 sizeof 写会把 LP64 布局写错（long
+ *      只有 4 字节），所以断言全部落在固定字节偏移上，末尾再放一个哨兵，
+ *      验「只写了该写的那几个字节」；
+ *   2) 目录句柄：openat 只读打开目录给一个 LX_FD_DIR 句柄，read/write 回
+ *      -EISDIR、lseek 回 -ESPIPE、getdents64 认它，游标按「已发条目数」推进；
+ *   3) 元数据改动落到哪个 VFS 门面、VFS 错误码翻成哪个 errno、access 的三条
+ *      判据（W 恒拒、X 看执行位、R 只看存在）与 umask 只记账。
+ */
+#define T_ST_IFREG          (0x8000u)
+#define T_ST_IFDIR          (0x4000u)
+#define T_ST_IFCHR          (0x2000u)
+#define T_ST_0644           (0x01A4u)
+#define T_ST_0755           (0x01EDu)
+
+static void t_meta_dir(t_ctx *c)
+{
+    char  name[64];
+    uint32 i;
+
+    /* ------------------------------------------- LP64 newfstatat（128 字节） */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 300u;
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    memset(&g_user[T_STAT_OFF], 0xAA, 136u);
+    u_put_str(T_PATH_OFF, "/a.txt");
+
+    (void)call(c, T_NR_NEWFSTATAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               u_ptr(T_STAT_OFF), 0UL);
+    ck_ret(c, 0, "newfstatat(79) 绝对路径回 0");
+    ck(strcmp(g_stat_path, "/a.txt") == 0, "newfstatat 把命名空间路径交给 VFS");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 0u), 1u, "LP64 st_dev@0");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 8u), 0u, "LP64 st_ino@8 如实 0");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 16u),
+         (unsigned long)(T_ST_IFREG | T_ST_0644), "LP64 st_mode@16");
+    ck_u(u_get32(T_STAT_OFF + 20u), 1u, "LP64 普通文件 st_nlink@20 = 1");
+    ck_u(u_get32(T_STAT_OFF + 24u), 0u, "LP64 st_uid@24");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 32u), 0u, "LP64 st_rdev@32");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 48u), 300u, "LP64 st_size@48");
+    ck_u(u_get32(T_STAT_OFF + 56u), 4096u, "LP64 st_blksize@56");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 64u), 1u,
+         "LP64 st_blocks@64 = ceil(300/512)");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 72u), 0u, "LP64 atime@72 如实 0");
+    ck_u(u_get8(T_STAT_OFF + 127u), 0u, "LP64 尾部@127 归零");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 120u), 0u, "LP64 unused@120 = 0");
+    ck_u(u_get8(T_STAT_OFF + 128u), 0xAAu, "LP64 只写 128 字节，哨兵没被踩");
+
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+    g_stat_size = 0u;
+    (void)call(c, T_NR_NEWFSTATAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               u_ptr(T_STAT_OFF), 0UL);
+    ck_ret(c, 0, "newfstatat 目录回 0");
+    ck_u(u_get32(T_STAT_OFF + 20u), 2u, "目录 st_nlink = 2（不是 1）");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 16u),
+         (unsigned long)(T_ST_IFDIR | T_ST_0755), "目录 st_mode 带 S_IFDIR");
+
+    /* 前置检查：空缓冲 / 不存在 / 相对路径 / 坏 dirfd / 空路径 */
+    (void)call(c, T_NR_NEWFSTATAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "newfstatat 空缓冲 -EFAULT");
+    g_stat_rc = -1;
+    (void)call(c, T_NR_NEWFSTATAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               u_ptr(T_STAT_OFF), 0UL);
+    ck_ret(c, -T_ENOENT, "newfstatat 不存在 -ENOENT");
+    g_stat_rc = 0;
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    u_put_str(T_PATH_OFF, "rel.txt");
+    (void)call(c, T_NR_NEWFSTATAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               u_ptr(T_STAT_OFF), 0UL);
+    ck_ret(c, -T_ENOSYS, "相对路径 + AT_FDCWD 没有当前目录 → -ENOSYS");
+    (void)call(c, T_NR_NEWFSTATAT, 99UL, u_ptr(T_PATH_OFF),
+               u_ptr(T_STAT_OFF), 0UL);
+    ck_ret(c, -T_EBADF, "相对路径 + 坏 dirfd 先回 -EBADF");
+    u_put_str(T_PATH_OFF, "");
+    (void)call(c, T_NR_NEWFSTATAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               u_ptr(T_STAT_OFF), 0UL);
+    ck_ret(c, -T_ENOENT, "空路径且无 AT_EMPTY_PATH → -ENOENT");
+
+    /* AT_EMPTY_PATH：空路径 + fd → stat 这个 fd 本身 */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 300u;
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "fstat 用例打开文件 fd 3");
+    u_put_str(T_PATH_OFF, "");
+    (void)call(c, T_NR_NEWFSTATAT, 3UL, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF),
+               (unsigned long)0x1000L);
+    ck_ret(c, 0, "newfstatat(AT_EMPTY_PATH) 空路径 → stat fd 本身");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 48u), 300u,
+         "AT_EMPTY_PATH 拿到的 st_size 来自 fd 的路径");
+
+    /* fstat(80)：文件 / 控制台 / 坏 fd */
+    (void)call(c, T_NR_FSTAT, 3UL, u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "fstat(80) 文件 fd 回 0");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 48u), 300u, "fstat 文件 st_size@48");
+    (void)call(c, T_NR_FSTAT, 0UL, u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "fstat(fd 0 无别名) 回 0（控制台）");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 16u),
+         (unsigned long)(T_ST_IFCHR | 0x1B6u), "fstat(fd 0) 报字符设备 0666");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 48u), 0u, "字符设备 st_size = 0");
+    (void)call(c, T_NR_FSTAT, 99UL, u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "fstat 坏 fd -EBADF");
+
+    /* ------------------------------------------- ARM 旧 stat（64 字节） */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 300u;
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    memset(&g_user[T_STAT_OFF], 0xAA, 136u);
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_ARM_STAT, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "ARM stat(伪号 4010) 回 0");
+    ck_u(u_get32(T_STAT_OFF + 0u), 1u, "ARM32 st_dev@0（32 位）");
+    ck_u(u_get8(T_STAT_OFF + 8u), (unsigned long)(T_ST_0644 & 0xFFu),
+         "ARM32 st_mode@8 低字节");
+    ck_u(u_get8(T_STAT_OFF + 9u), 0x81u, "ARM32 st_mode@9 高字节 = S_IFREG|0644 的高位");
+    ck_u(u_get32(T_STAT_OFF + 10u) & 0xFFFFu, 1u, "ARM32 st_nlink@10 是 16 位");
+    ck_u(u_get32(T_STAT_OFF + 20u), 300u, "ARM32 st_size@20（32 位）");
+    ck_u(u_get32(T_STAT_OFF + 24u), 4096u, "ARM32 st_blksize@24");
+    ck_u(u_get32(T_STAT_OFF + 28u), 1u, "ARM32 st_blocks@28");
+    ck_u(u_get8(T_STAT_OFF + 64u), 0xAAu, "ARM32 只写 64 字节，哨兵没被踩");
+    (void)call(c, T_NR_ARM_LSTAT, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "ARM lstat(伪号 4011) 与 stat 同义");
+
+    /* ------------------------------------------- ARM stat64（96 字节） */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 300u;
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    memset(&g_user[T_STAT_OFF], 0xAA, 136u);
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_ARM_STAT64, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "ARM stat64(伪号 4013) 回 0");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 0u), 1u, "ARM64 st_dev@0（64 位）");
+    ck_u((unsigned long)u_get32(T_STAT_OFF + 16u),
+         (unsigned long)(T_ST_IFREG | T_ST_0644), "ARM64 st_mode@16");
+    ck_u(u_get32(T_STAT_OFF + 20u), 1u, "ARM64 st_nlink@20");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 44u), 300u, "ARM64 st_size@44（64 位）");
+    ck_u(u_get32(T_STAT_OFF + 52u), 4096u, "ARM64 st_blksize@52");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 56u), 1u, "ARM64 st_blocks@56");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 88u), 0u, "ARM64 st_ino@88 如实 0");
+    ck_u(u_get8(T_STAT_OFF + 96u), 0xAAu, "ARM64 只写 96 字节，哨兵没被踩");
+    (void)call(c, T_NR_ARM_LSTAT64, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "ARM lstat64(伪号 4014) 与 stat64 同义");
+
+    /* ARM 的两个 fstat：按 fd 现场问 VFS，布局跟着伪号走 */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 300u;
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "ARM fstat 用例打开文件 fd 3");
+    (void)call(c, T_NR_ARM_FSTAT32, 3UL, u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "ARM fstat(伪号 4012) 回 0");
+    ck_u(u_get32(T_STAT_OFF + 20u), 300u, "ARM fstat 用旧布局：st_size@20");
+    (void)call(c, T_NR_ARM_FSTAT64, 3UL, u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "ARM fstat64(伪号 4015) 回 0");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 44u), 300u,
+         "ARM fstat64 用 stat64 布局：st_size@44");
+
+    /* ------------------------------------------- 目录句柄 + getdents64 */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 0u;
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+    g_dir_open_rc = 0;
+    g_dir_count = 3u;
+    g_dir_cursor = 0u;
+    g_dir_close_calls = 0;
+    g_dir_set(0u, "a.txt", (uint32)(T_ST_IFREG | T_ST_0644), 100u);
+    g_dir_set(1u, "sub", (uint32)(T_ST_IFDIR | T_ST_0755), 64u);
+    g_dir_set(2u, "b.bin", (uint32)(T_ST_IFREG | T_ST_0644), 2000u);
+    u_put_str(T_PATH_OFF, "/dir");
+
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "目录只读打开得到 fd 3");
+    (void)call(c, T_NR_READ, 3UL, u_ptr(T_DATA_OFF), 16UL, 0UL);
+    ck_ret(c, -T_EISDIR, "目录 fd read 回 -EISDIR");
+    (void)call(c, T_NR_WRITE, 3UL, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, -T_EISDIR, "目录 fd write 回 -EISDIR");
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, -T_ESPIPE, "目录 fd lseek 回 -ESPIPE");
+
+    memset(&g_user[T_DIRENT_OFF], 0, 256u);
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 256UL, 0UL);
+    ck_ret(c, 88, "getdents64 三条目合计 88 字节（32 + 24 + 32）");
+    ck(strcmp(g_dir_open_path, "/dir") == 0, "getdents64 按 fd 的路径重开目录");
+    ck_u(g_dir_open_flags,
+         (unsigned long)(ARKRTOS_VFS_O_RDONLY | ARKRTOS_VFS_O_DIRECTORY),
+         "getdents64 用 O_RDONLY | O_DIRECTORY 打开目录");
+    ck(g_dir_close_calls > 0, "getdents64 用完把下层句柄还了");
+
+    /* 第一条：a.txt */
+    ck_u((unsigned long)u_get64(T_DIRENT_OFF + 0u), 0u, "a.txt d_ino 如实 0");
+    ck_u((unsigned long)u_get64(T_DIRENT_OFF + 8u), 1u, "a.txt d_off = 1");
+    ck_u(u_get32(T_DIRENT_OFF + 16u) & 0xFFFFu, 32u, "a.txt d_reclen = 32");
+    ck_u(u_get8(T_DIRENT_OFF + 18u), 8u, "a.txt d_type = DT_REG");
+    u_get(T_DIRENT_OFF + 19u, name, 6u);
+    ck(strcmp(name, "a.txt") == 0, "a.txt 名字在 d_name@19");
+    /* 第二条：sub（@32） */
+    ck_u((unsigned long)u_get64(T_DIRENT_OFF + 32u + 8u), 2u, "sub d_off = 2");
+    ck_u(u_get32(T_DIRENT_OFF + 32u + 16u) & 0xFFFFu, 24u, "sub d_reclen = 24");
+    ck_u(u_get8(T_DIRENT_OFF + 32u + 18u), 4u, "sub d_type = DT_DIR");
+    u_get(T_DIRENT_OFF + 32u + 19u, name, 4u);
+    ck(strcmp(name, "sub") == 0, "sub 名字在 d_name@19");
+    /* 第三条：b.bin（@56） */
+    ck_u((unsigned long)u_get64(T_DIRENT_OFF + 56u + 8u), 3u, "b.bin d_off = 3");
+    ck_u(u_get32(T_DIRENT_OFF + 56u + 16u) & 0xFFFFu, 32u, "b.bin d_reclen = 32");
+    ck_u(u_get8(T_DIRENT_OFF + 56u + 18u), 8u, "b.bin d_type = DT_REG");
+    u_get(T_DIRENT_OFF + 56u + 19u, name, 6u);
+    ck(strcmp(name, "b.bin") == 0, "b.bin 名字在 d_name@19");
+
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 256UL, 0UL);
+    ck_ret(c, 0, "列完再调 getdents64 回 0（不是 -EINVAL）");
+
+    /* 缓冲下限与小缓冲游标：40 字节一次只装 32；第二/三次接着往下取 */
+    memset(&g_user[T_DIRENT_OFF], 0, 256u);
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 31UL, 0UL);
+    ck_ret(c, -T_EINVAL, "count < 32 回 -EINVAL");
+    (void)call(c, T_NR_GETDENTS64, 99UL, u_ptr(T_DIRENT_OFF), 256UL, 0UL);
+    ck_ret(c, -T_EBADF, "getdents64 坏 fd 回 -EBADF");
+
+    /* 重新打开一个目录 fd：游标从头开始 */
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "关掉目录 fd");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "重新打开目录又得到 fd 3");
+    g_dir_cursor = 0u;
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 40UL, 0UL);
+    ck_ret(c, 32, "40 字节缓冲第一次只放下 32（a.txt）");
+    ck_u((unsigned long)u_get64(T_DIRENT_OFF + 8u), 1u, "第一条的 d_off 仍是 1");
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 40UL, 0UL);
+    ck_ret(c, 24, "40 字节缓冲第二次放下 24（sub），游标从前一次接着走");
+    ck_u((unsigned long)u_get64(T_DIRENT_OFF + 8u), 2u,
+         "第二次的第一条 d_off = 2（游标没有回到 1）");
+    ck_u(u_get8(T_DIRENT_OFF + 18u), 4u, "第二次拿到的是 sub（DT_DIR）");
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 40UL, 0UL);
+    ck_ret(c, 32, "第三次放下 32（b.bin）");
+    ck_u((unsigned long)u_get64(T_DIRENT_OFF + 8u), 3u, "第三次的 d_off = 3");
+
+    /* 非目录 fd：ENOTDIR */
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "打开一个普通文件 fd 3");
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 256UL, 0UL);
+    ck_ret(c, -T_ENOTDIR, "普通文件 fd 上 getdents64 回 -ENOTDIR");
+    (void)call(c, T_NR_GETDENTS64, 3UL, 0UL, 256UL, 0UL);
+    ck_ret(c, -T_EFAULT, "getdents64 空缓冲 -EFAULT");
+
+    /* ------------------------------------------- unlinkat / mkdirat / renameat */
+    fresh(c);
+    g_vfs_rc = 0;
+    g_vfs_last = 0;
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)-100L, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "unlinkat(35) 普通文件回 0");
+    ck(g_vfs_last == 'u', "unlinkat 走的是 app_unlink");
+    ck(strcmp(g_vfs_path, "/a.txt") == 0, "unlinkat 把路径原样交给 VFS");
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               (unsigned long)0x200L, 0UL);
+    ck_ret(c, 0, "unlinkat(AT_REMOVEDIR) 目录回 0");
+    ck(g_vfs_last == 'd', "unlinkat + AT_REMOVEDIR 走的是 app_rmdir");
+    g_vfs_rc = -8;
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)-100L, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ENOTEMPTY, "VFS -8（非空目录）翻成 -ENOTEMPTY");
+    g_vfs_rc = -7;
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)-100L, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EEXIST, "VFS -7（已存在）翻成 -EEXIST");
+    g_vfs_rc = -9;
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)-100L, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EROFS, "VFS -9（只读）翻成 -EROFS");
+    g_vfs_rc = -6;
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)-100L, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ENOTDIR, "VFS -6（不是目录）翻成 -ENOTDIR");
+    g_vfs_rc = -14;
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)-100L, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ELOOP, "VFS -14（符号链接环）翻成 -ELOOP");
+    g_vfs_rc = -10;
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)-100L, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ENOSPC, "VFS -10（空间不足）翻成 -ENOSPC");
+    g_vfs_rc = -11;
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)-100L, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EIO, "VFS -11（IO 错）翻成 -EIO");
+    g_vfs_rc = -13;
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)-100L, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ENAMETOOLONG, "VFS -13（名字太长）翻成 -ENAMETOOLONG");
+    g_vfs_rc = -12;
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)-100L, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "VFS -12（不支持）翻成 -ENOSYS");
+    g_vfs_rc = -3;
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)-100L, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ENOSPC, "VFS -3（表满）也翻成 -ENOSPC");
+    g_vfs_rc = 0;
+
+    u_put_str(T_PATH_OFF, "");
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)-100L, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "unlinkat 空路径 -ENOENT");
+
+    u_put_str(T_PATH_OFF, "/newdir");
+    (void)call(c, T_NR_MKDIRAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               (unsigned long)(T_ST_0755), 0UL);
+    ck_ret(c, 0, "mkdirat(34) 回 0");
+    ck(g_vfs_last == 'm', "mkdirat 走的是 app_mkdir");
+    ck(strcmp(g_vfs_path, "/newdir") == 0, "mkdirat 把路径交给 VFS");
+    g_vfs_rc = -7;
+    (void)call(c, T_NR_MKDIRAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               (unsigned long)(T_ST_0755), 0UL);
+    ck_ret(c, -T_EEXIST, "mkdirat 撞名翻成 -EEXIST");
+    g_vfs_rc = 0;
+
+    u_put_str(T_PATH_OFF, "/a.txt");
+    u_put_str(T_OLD_OFF, "/b.txt");
+    (void)call(c, T_NR_RENAMEAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               (unsigned long)-100L, u_ptr(T_OLD_OFF));
+    ck_ret(c, 0, "renameat(38) 回 0");
+    ck(g_vfs_last == 'r', "renameat 走的是 app_rename");
+    ck(strcmp(g_vfs_path, "/a.txt") == 0, "renameat 的旧路径交给 VFS");
+    ck(strcmp(g_vfs_path2, "/b.txt") == 0, "renameat 的新路径交给 VFS");
+
+    /* ------------------------------------------- truncate / ftruncate */
+    fresh(c);
+    g_vfs_rc = 0;
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_TRUNCATE, u_ptr(T_PATH_OFF), 128UL, 0UL, 0UL);
+    ck_ret(c, 0, "truncate(45) 回 0");
+    ck(g_vfs_last == 't', "truncate 走的是 app_truncate_path");
+    ck_u(g_vfs_trunc_len, 128u, "truncate 把新长度交给 VFS");
+    g_vfs_rc = -9;
+    (void)call(c, T_NR_TRUNCATE, u_ptr(T_PATH_OFF), 128UL, 0UL, 0UL);
+    ck_ret(c, -T_EROFS, "truncate 在只读文件系统上翻成 -EROFS");
+    g_vfs_rc = 0;
+    u_put_str(T_PATH_OFF, "");
+    (void)call(c, T_NR_TRUNCATE, u_ptr(T_PATH_OFF), 128UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "truncate 空路径 -ENOENT");
+
+    /* ftruncate(46)：本档拿不到可写 fd，验的是四条前置检查 */
+    (void)call(c, T_NR_FTRUNCATE, 99UL, 64UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "ftruncate 坏 fd -EBADF");
+    (void)call(c, T_NR_FTRUNCATE, 0UL, 64UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "ftruncate(fd 0 无别名) -EBADF");
+    g_stat_rc = 0;
+    g_stat_size = 300u;
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "ftruncate 用例打开只读文件 fd 3");
+    (void)call(c, T_NR_FTRUNCATE, 3UL, 64UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "只读打开的 fd 上 ftruncate 回 -EINVAL（POSIX）");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "ftruncate 用例打开目录 fd 3");
+    (void)call(c, T_NR_FTRUNCATE, 3UL, 64UL, 0UL, 0UL);
+    ck_ret(c, -T_EISDIR, "目录 fd 上 ftruncate 回 -EISDIR");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+
+    /* ------------------------------------------- access / faccessat / umask */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 300u;
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_FACCESSAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               4UL, 0UL);
+    ck_ret(c, 0, "faccessat(R_OK) 回 0");
+    (void)call(c, T_NR_FACCESSAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               0UL, 0UL);
+    ck_ret(c, 0, "faccessat(F_OK) 回 0");
+    (void)call(c, T_NR_FACCESSAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               2UL, 0UL);
+    ck_ret(c, -T_EACCES, "faccessat(W_OK) 恒拒 -EACCES（VFS 写一律 -EROFS）");
+    (void)call(c, T_NR_FACCESSAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               1UL, 0UL);
+    ck_ret(c, -T_EACCES, "faccessat(X_OK) 在 0644 上 -EACCES");
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0755);
+    (void)call(c, T_NR_FACCESSAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               1UL, 0UL);
+    ck_ret(c, 0, "faccessat(X_OK) 在 0755 上回 0（root 语义：任一位即可）");
+    g_stat_rc = -1;
+    (void)call(c, T_NR_FACCESSAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               4UL, 0UL);
+    ck_ret(c, -T_ENOENT, "faccessat 不存在 -ENOENT");
+
+    /* ARM 的三个入口（伪号）：unlink(4016) / mkdir(4017) / rmdir(4018) /
+     * access(4019) / rename(4020) —— 参数格与 *at 族不同，映射错一位就会
+     * 把 dirfd 当路径解。 */
+    fresh(c);
+    g_vfs_rc = 0;
+    g_stat_rc = 0;
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0755);
+    g_stat_size = 300u;
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_ARM_UNLINK, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "ARM unlink(伪号 4016) 回 0");
+    ck(g_vfs_last == 'u', "ARM unlink 走 app_unlink");
+    (void)call(c, T_NR_ARM_MKDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "ARM mkdir(伪号 4017) 回 0");
+    ck(g_vfs_last == 'm', "ARM mkdir 走 app_mkdir");
+    (void)call(c, T_NR_ARM_RMDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "ARM rmdir(伪号 4018) 回 0");
+    ck(g_vfs_last == 'd', "ARM rmdir 走 app_rmdir");
+    (void)call(c, T_NR_ARM_ACCESS, u_ptr(T_PATH_OFF), 1UL, 0UL, 0UL);
+    ck_ret(c, 0, "ARM access(伪号 4019)(X_OK, 0755) 回 0");
+    u_put_str(T_OLD_OFF, "/b.txt");
+    (void)call(c, T_NR_ARM_RENAME, u_ptr(T_PATH_OFF), u_ptr(T_OLD_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "ARM rename(伪号 4020) 回 0");
+    ck(g_vfs_last == 'r', "ARM rename 走 app_rename");
+    ck(strcmp(g_vfs_path2, "/b.txt") == 0, "ARM rename 的新路径在第 2 格");
+
+    /* umask(166)：读回旧值，新值只留 0x1FF 位，且不施用于任何创建路径 */
+    fresh(c);
+    (void)call(c, T_NR_UMASK, 18UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "umask 第一次调用读回初始值 0");
+    (void)call(c, T_NR_UMASK, 0x5FFUL, 0UL, 0UL, 0UL);
+    ck_ret(c, 18, "umask 第二次读回上一次的值 022");
+    (void)call(c, T_NR_UMASK, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0x1FF, "umask 超出 0777 的位被截掉（只留 0x1FF）");
+}
+
+/* ---------------- 元数据/目录的边界分支（B5 覆盖率补齐） ----------------
+ *
+ * 上面 t_meta_dir 咬的是「正常路径 + 主要错误码」，这里专门咬那些只有某条
+ * 分支才会走到的行：拷回用户缓冲失败、ARM 入口的空路径/坏指针、fstat 的
+ * 管道与「文件被删」、getdents64 的重开失败/游标越界/一条放不下/半路
+ * EFAULT、*at 族的两处 rc 短路，以及 FILEMAP 档才可达的 ftruncate 成功路。
+ * 桩的旋钮（g_stat_rc / g_dir_open_rc / g_vfs_rc / g_to_budget）都在上面
+ * 假 VFS 那一节里。 */
+static void t_meta_edges(t_ctx *c)
+{
+    uint32 fds[2];
+
+    /* --- stat 写回：拷回失败 / 空路径 / 坏指针 ------------------------- */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 7u;
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    u_put_str(T_PATH_OFF, "/a.txt");
+    g_to_budget = 0;
+    (void)call(c, T_NR_NEWFSTATAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               u_ptr(T_STAT_OFF), 0UL);
+    ck_ret(c, -T_EFAULT, "newfstatat 拷回用户缓冲失败 -EFAULT");
+    g_to_budget = -1;
+
+    u_put_str(T_PATH_OFF, "");
+    (void)call(c, T_NR_ARM_STAT, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "ARM stat 空路径 -ENOENT（stat_path_buf 那条）");
+    (void)call(c, T_NR_ARM_STAT, 0UL, u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "ARM stat 空路径指针 -EFAULT（拷路径失败）");
+    (void)call(c, T_NR_NEWFSTATAT, (unsigned long)-100L, 0UL,
+               u_ptr(T_STAT_OFF), 0UL);
+    ck_ret(c, -T_EFAULT, "newfstatat 空路径指针 -EFAULT");
+
+    /* fstat 的负 fd / 现场 stat 失败 / 管道按字符设备报 */
+    (void)call(c, T_NR_FSTAT, (unsigned long)-1L, u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "fstat 负 fd -EBADF");
+
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 300u;
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "fstat 边界用例打开文件 fd 3");
+    g_stat_rc = -1;
+    (void)call(c, T_NR_FSTAT, 3UL, u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "fstat 现场 stat 失败 -ENOENT（文件已被删）");
+    g_stat_rc = 0;
+
+    fresh(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    u_get(T_DATA_OFF, fds, 8u);
+    (void)call(c, T_NR_FSTAT, (unsigned long)fds[0], u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "fstat 管道读端回 0");
+    ck_u(u_get32(T_STAT_OFF + 16u), (unsigned long)(T_ST_IFCHR | 0x1B6u),
+         "管道不是文件：按字符设备 0666 报，不编 st_size");
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)fds[1], 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "ftruncate 管道 -EINVAL（不能改长度）");
+
+    /* --- getdents64 的边界 --------------------------------------------- */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 0u;
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+    g_dir_open_rc = 0;
+    g_dir_count = 3u;
+    g_dir_cursor = 0u;
+    g_dir_close_calls = 0;
+    g_dir_set(0u, "a.txt", (uint32)(T_ST_IFREG | T_ST_0644), 10u);
+    g_dir_set(1u, "dev", (uint32)(T_ST_IFCHR | 0x1B6u), 0u);
+    g_dir_set(2u, "weird", 0x1000u, 0u);      /* FIFO：dt_of 的 default */
+    u_put_str(T_PATH_OFF, "/dir");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "getdents 边界用例打开目录 fd 3");
+
+    /* d_type 的两条没咬过的分支：字符设备与未知类型 */
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 256UL, 0UL);
+    ck_ret(c, 88, "三条目合计 88 字节（32 + 24 + 32）");
+    ck_u(u_get8(T_DIRENT_OFF + 32u + 18u), 2u, "字符设备 d_type = DT_CHR");
+    ck_u(u_get8(T_DIRENT_OFF + 56u + 18u), 0u, "未知类型 d_type = DT_UNKNOWN");
+
+    /* 重开下层目录失败：ENOENT 直译，其余翻 errno */
+    g_dir_open_rc = -1;
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 256UL, 0UL);
+    ck_ret(c, -T_ENOENT, "getdents64 重开目录 -ENOENT");
+    g_dir_open_rc = -2;
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 256UL, 0UL);
+    ck_ret(c, -T_EINVAL, "getdents64 重开目录 -EINVAL 走 VFS 翻译");
+    g_dir_open_rc = 0;
+
+    /* 列到末尾后再把目录「变短」：跳过已发条目时列不到，游标停末尾回 0 */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 0u;
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+    g_dir_open_rc = 0;
+    g_dir_count = 3u;
+    g_dir_cursor = 0u;
+    g_dir_set(0u, "a.txt", (uint32)(T_ST_IFREG | T_ST_0644), 10u);
+    g_dir_set(1u, "sub", (uint32)(T_ST_IFDIR | T_ST_0755), 0u);
+    g_dir_set(2u, "b.bin", (uint32)(T_ST_IFREG | T_ST_0644), 10u);
+    u_put_str(T_PATH_OFF, "/dir");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "目录变短用例打开目录 fd 3");
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 256UL, 0UL);
+    ck_ret(c, 88, "先把三条列完（游标到 3）");
+    g_dir_count = 1u;
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 256UL, 0UL);
+    ck_ret(c, 0, "目录变短：跳过停在末尾，回 0");
+    g_dir_count = 3u;
+
+    /* 一条都放不下：回 -EINVAL，不回 0（0 是「列完了」） */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 0u;
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+    g_dir_open_rc = 0;
+    g_dir_count = 1u;
+    g_dir_cursor = 0u;
+    g_dir_set(0u, "a-very-long-entry-name.bin",
+              (uint32)(T_ST_IFREG | T_ST_0644), 10u);
+    u_put_str(T_PATH_OFF, "/dir");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "放不下用例打开目录 fd 3");
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 32UL, 0UL);
+    ck_ret(c, -T_EINVAL, "缓冲连一条都放不下时回 -EINVAL");
+
+    /* 半路拷回失败：如实回已交付字节数 */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 0u;
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+    g_dir_open_rc = 0;
+    g_dir_count = 2u;
+    g_dir_cursor = 0u;
+    g_dir_set(0u, "a.txt", (uint32)(T_ST_IFREG | T_ST_0644), 10u);
+    g_dir_set(1u, "b.bin", (uint32)(T_ST_IFREG | T_ST_0644), 10u);
+    u_put_str(T_PATH_OFF, "/dir");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "半路失败用例打开目录 fd 3");
+    g_to_budget = 1;
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 256UL, 0UL);
+    ck_ret(c, 32, "第二条拷回失败时回已交付的 32 字节");
+    g_to_budget = -1;
+
+    /* --- *at 族与 ARM 入口的 rc 短路 ------------------------------------ */
+    fresh(c);
+    g_vfs_rc = 0;
+    u_put_str(T_PATH_OFF, "/a.txt");
+    u_put_str(T_OLD_OFF, "/b.txt");
+
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)-100L, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "unlinkat 拷路径失败 -EFAULT");
+    u_put_str(T_PATH_OFF, "rel.txt");
+    (void)call(c, T_NR_UNLINKAT, 99UL, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "unlinkat 相对路径 + 坏 dirfd -EBADF");
+
+    u_put_str(T_PATH_OFF, "/newdir");
+    (void)call(c, T_NR_MKDIRAT, (unsigned long)-100L, 0UL,
+               (unsigned long)T_ST_0755, 0UL);
+    ck_ret(c, -T_EFAULT, "mkdirat 拷路径失败 -EFAULT");
+    u_put_str(T_PATH_OFF, "");
+    (void)call(c, T_NR_MKDIRAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               (unsigned long)T_ST_0755, 0UL);
+    ck_ret(c, -T_ENOENT, "mkdirat 空路径 -ENOENT");
+    u_put_str(T_PATH_OFF, "rel");
+    (void)call(c, T_NR_MKDIRAT, 99UL, u_ptr(T_PATH_OFF),
+               (unsigned long)T_ST_0755, 0UL);
+    ck_ret(c, -T_EBADF, "mkdirat 相对路径 + 坏 dirfd -EBADF");
+
+    u_put_str(T_PATH_OFF, "/a.txt");
+    u_put_str(T_OLD_OFF, "/b.txt");
+    (void)call(c, T_NR_RENAMEAT, (unsigned long)-100L, 0UL,
+               (unsigned long)-100L, u_ptr(T_OLD_OFF));
+    ck_ret(c, -T_EFAULT, "renameat 旧路径拷失败 -EFAULT");
+    (void)call(c, T_NR_RENAMEAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               (unsigned long)-100L, 0UL);
+    ck_ret(c, -T_EFAULT, "renameat 新路径拷失败 -EFAULT");
+    u_put_str(T_PATH_OFF, "");
+    (void)call(c, T_NR_RENAMEAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               (unsigned long)-100L, u_ptr(T_OLD_OFF));
+    ck_ret(c, -T_ENOENT, "renameat 空旧路径 -ENOENT");
+    u_put_str(T_PATH_OFF, "rel");
+    (void)call(c, T_NR_RENAMEAT, 99UL, u_ptr(T_PATH_OFF),
+               (unsigned long)-100L, u_ptr(T_OLD_OFF));
+    ck_ret(c, -T_EBADF, "renameat 旧路径坏 dirfd -EBADF");
+    u_put_str(T_PATH_OFF, "/a.txt");
+    u_put_str(T_OLD_OFF, "rel2");
+    (void)call(c, T_NR_RENAMEAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               99UL, u_ptr(T_OLD_OFF));
+    ck_ret(c, -T_EBADF, "renameat 新路径坏 dirfd -EBADF");
+
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_ARM_UNLINK, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "ARM unlink 拷路径失败 -EFAULT");
+    u_put_str(T_PATH_OFF, "");
+    (void)call(c, T_NR_ARM_UNLINK, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "ARM unlink 空路径 -ENOENT");
+
+    (void)call(c, T_NR_ARM_MKDIR, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "ARM mkdir 拷路径失败 -EFAULT");
+    (void)call(c, T_NR_ARM_MKDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "ARM mkdir 空路径 -ENOENT");
+
+    (void)call(c, T_NR_ARM_RMDIR, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "ARM rmdir 拷路径失败 -EFAULT");
+    (void)call(c, T_NR_ARM_RMDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "ARM rmdir 空路径 -ENOENT");
+
+    u_put_str(T_PATH_OFF, "/a.txt");
+    u_put_str(T_OLD_OFF, "/b.txt");
+    (void)call(c, T_NR_ARM_RENAME, 0UL, u_ptr(T_OLD_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "ARM rename 旧路径拷失败 -EFAULT");
+    (void)call(c, T_NR_ARM_RENAME, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "ARM rename 新路径拷失败 -EFAULT");
+    u_put_str(T_PATH_OFF, "");
+    (void)call(c, T_NR_ARM_RENAME, u_ptr(T_PATH_OFF), u_ptr(T_OLD_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "ARM rename 空旧路径 -ENOENT");
+
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_TRUNCATE, 0UL, 128UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "truncate 拷路径失败 -EFAULT");
+
+    /* access 空路径 + faccessat 两处短路 + ARM access 拷失败 */
+    u_put_str(T_PATH_OFF, "");
+    (void)call(c, T_NR_ARM_ACCESS, u_ptr(T_PATH_OFF), 4UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "ARM access 空路径 -ENOENT");
+    (void)call(c, T_NR_ARM_ACCESS, 0UL, 4UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "ARM access 拷路径失败 -EFAULT");
+
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_FACCESSAT, (unsigned long)-100L, 0UL, 4UL, 0UL);
+    ck_ret(c, -T_EFAULT, "faccessat 拷路径失败 -EFAULT");
+    u_put_str(T_PATH_OFF, "rel");
+    (void)call(c, T_NR_FACCESSAT, 99UL, u_ptr(T_PATH_OFF), 4UL, 0UL);
+    ck_ret(c, -T_EBADF, "faccessat 相对路径 + 坏 dirfd -EBADF");
+
+    /* VFS 错误码三条没咬过的：ENOENT / EBADF / EISDIR */
+    u_put_str(T_PATH_OFF, "/a.txt");
+    g_vfs_rc = -1;
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)-100L, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "VFS -1 翻成 -ENOENT");
+    g_vfs_rc = -4;
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)-100L, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "VFS -4 翻成 -EBADF");
+    g_vfs_rc = -5;
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)-100L, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EISDIR, "VFS -5 翻成 -EISDIR");
+    g_vfs_rc = 0;
+
+    /* FILEMAP 档才有的可写 fd：ftruncate 的成功路只在这一档可达 */
+#if defined(ARKRTOS_USE_PAGING_FILEMAP) && (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 300u;
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    g_vfs_rc = 0;
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_RDWR, 0UL);
+    ck_ret(c, 3, "FILEMAP 档 O_RDWR 打开已存在文件 fd 3");
+    (void)call(c, T_NR_FTRUNCATE, 3UL, 64UL, 0UL, 0UL);
+    ck_ret(c, 0, "FILEMAP 档可写 fd 上 ftruncate 回 0");
+    ck_u(g_vfs_trunc_len, 64u, "ftruncate 把新长度交给 VFS 门面");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+#endif
+}
+
 /* ---------------- 分组 20：ARM 32 位 EABI 号表 ---------------- */
 
 /* ARM EABI 的号段与 asm-generic **完全不同**：write 在 ARM 是 4、在
@@ -8203,6 +9096,27 @@ static void t_readv_writev(t_ctx *c)
 #define A_NR_SET_TID        (256u)
 #define A_NR_CLOCK_GETTIME  (263u)
 #define A_NR_OPENAT         (322u)
+/* B5 的 ARM 号面（arch/arm/tools/syscall.tbl）：
+ *   stat 族 106/107/108、stat64 族 195/196/197、getdents64 217、fstatat64 327、
+ *   unlink 10、mkdir 39、rmdir 40、access 33、rename 38、umask 60、
+ *   truncate 92、ftruncate 93。
+ * 注意 ARM 的 45 是 brk 而不是 truncate —— 这一条踩过的坑写在这里。 */
+#define A_NR_STAT           (106u)
+#define A_NR_LSTAT          (107u)
+#define A_NR_FSTAT          (108u)
+#define A_NR_STAT64         (195u)
+#define A_NR_LSTAT64        (196u)
+#define A_NR_FSTAT64        (197u)
+#define A_NR_GETDENTS64     (217u)
+#define A_NR_NEWFSTATAT     (327u)
+#define A_NR_UNLINK         (10u)
+#define A_NR_MKDIR          (39u)
+#define A_NR_RMDIR          (40u)
+#define A_NR_ACCESS         (33u)
+#define A_NR_RENAME         (38u)
+#define A_NR_UMASK          (60u)
+#define A_NR_TRUNCATE       (92u)
+#define A_NR_FTRUNCATE      (93u)
 /* ARM 私有号段（__ARM_NR_BASE = 0x0F0000）。 */
 #define A_NR_CACHEFLUSH     (0x0F0002u)
 #define A_NR_SET_TLS        (0x0F0005u)
@@ -8420,9 +9334,99 @@ static void t_arm_nr(t_ctx *c)
     (void)call(c, A_NR_CACHEFLUSH, 0UL, 0x1000UL, 1UL, 0UL);
     ck_ret(c, -T_EINVAL, "ARM cacheflush flags != 0 回 -EINVAL");
 
+    /* --- B5 号面：stat 三种布局 / 目录 / 元数据 ---
+     * 每条都咬「映射到哪个调用 + 哪种布局」：ARM 的 106 用 64 字节旧布局、
+     * 195 用 96 字节 stat64 布局，把两者搞混会让 st_mode 落在别的偏移上。 */
+    fresh(c);
+    g_stat_rc = -1;
+    u_put_str(T_PATH_OFF, "/nope");
+    (void)call(c, A_NR_STAT, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "ARM stat(106) 不存在 -ENOENT");
+    (void)call(c, A_NR_LSTAT, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "ARM lstat(107) 不存在 -ENOENT");
+    (void)call(c, A_NR_STAT64, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "ARM stat64(195) 不存在 -ENOENT");
+    (void)call(c, A_NR_LSTAT64, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "ARM lstat64(196) 不存在 -ENOENT");
+    (void)call(c, A_NR_NEWFSTATAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               u_ptr(T_STAT_OFF), 0UL);
+    ck_ret(c, -T_ENOENT, "ARM fstatat64(327) 不存在 -ENOENT");
+    (void)call(c, A_NR_FSTAT, 99UL, u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "ARM fstat(108) 坏 fd -EBADF");
+    (void)call(c, A_NR_FSTAT64, 99UL, u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "ARM fstat64(197) 坏 fd -EBADF");
+    (void)call(c, A_NR_GETDENTS64, 99UL, u_ptr(T_DIRENT_OFF), 256UL, 0UL);
+    ck_ret(c, -T_EBADF, "ARM getdents64(217) 坏 fd -EBADF");
+
+    g_stat_rc = 0;
+    g_stat_size = 300u;
+    g_stat_mode = (uint32)(0x8000u | 0x01A4u);
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, A_NR_STAT, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "ARM stat(106) 回 0");
+    ck_u(u_get8(T_STAT_OFF + 8u), 0xA4u, "ARM stat(106) 用 64 字节旧布局：st_mode@8");
+    ck_u(u_get32(T_STAT_OFF + 20u), 300u, "ARM stat(106) st_size@20");
+    (void)call(c, A_NR_STAT64, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "ARM stat64(195) 回 0");
+    ck_u(u_get8(T_STAT_OFF + 16u), 0xA4u, "ARM stat64(195) 用 96 字节布局：st_mode@16");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 44u), 300u, "ARM stat64(195) st_size@44");
+
+    /* 目录：openat 只读打开给 LX_FD_DIR，getdents64 认得它 */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 0u;
+    g_stat_mode = (uint32)(0x4000u | 0x01EDu);
+    g_dir_open_rc = 0;
+    g_dir_count = 1u;
+    g_dir_cursor = 0u;
+    g_dir_set(0u, "only", (uint32)(0x8000u | 0x01A4u), 7u);
+    u_put_str(T_PATH_OFF, "/dir");
+    (void)call(c, A_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "ARM 目录只读打开得到 fd 3");
+    (void)call(c, A_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 64UL, 0UL);
+    ck_ret(c, 24, "ARM getdents64(217) 一条 24 字节（名字 4 字符 + 头 19，8 对齐）");
+    ck_u(u_get8(T_DIRENT_OFF + 18u), 8u, "ARM getdents64 d_type = DT_REG");
+
+    /* 元数据入口（没有 dirfd 格）：unlink / mkdir / rmdir / rename */
+    g_vfs_rc = 0;
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, A_NR_UNLINK, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "ARM unlink(10) 回 0");
+    ck(g_vfs_last == 'u', "ARM unlink(10) 走 app_unlink");
+    (void)call(c, A_NR_MKDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "ARM mkdir(39) 回 0");
+    ck(g_vfs_last == 'm', "ARM mkdir(39) 走 app_mkdir");
+    (void)call(c, A_NR_RMDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "ARM rmdir(40) 回 0");
+    ck(g_vfs_last == 'd', "ARM rmdir(40) 走 app_rmdir");
+    u_put_str(T_OLD_OFF, "/b.txt");
+    (void)call(c, A_NR_RENAME, u_ptr(T_PATH_OFF), u_ptr(T_OLD_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "ARM rename(38) 回 0");
+    ck(g_vfs_last == 'r', "ARM rename(38) 走 app_rename");
+
+    /* access(33) / umask(60) / truncate(92) / ftruncate(93) */
+    g_stat_rc = 0;
+    g_stat_mode = (uint32)(0x8000u | 0x01EDu);
+    (void)call(c, A_NR_ACCESS, u_ptr(T_PATH_OFF), 1UL, 0UL, 0UL);
+    ck_ret(c, 0, "ARM access(33)(X_OK, 0755) 回 0");
+    g_stat_mode = (uint32)(0x8000u | 0x01A4u);
+    (void)call(c, A_NR_ACCESS, u_ptr(T_PATH_OFF), 1UL, 0UL, 0UL);
+    ck_ret(c, -T_EACCES, "ARM access(33)(X_OK, 0644) -EACCES");
+    (void)call(c, A_NR_UMASK, 18UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "ARM umask(60) 读回初始值 0");
+    (void)call(c, A_NR_UMASK, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 18, "ARM umask(60) 读回上一次的 022");
+    (void)call(c, A_NR_TRUNCATE, u_ptr(T_PATH_OFF), 256UL, 0UL, 0UL);
+    ck_ret(c, 0, "ARM truncate(92) 回 0");
+    ck_u(g_vfs_trunc_len, 256u, "ARM truncate(92) 把新长度交给 VFS");
+    (void)call(c, A_NR_FTRUNCATE, 99UL, 64UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "ARM ftruncate(93) 坏 fd -EBADF");
+
     /* --- 直方图记的是**硬件号**，不是翻译后的规范号 ---
      * 这一条不是形式主义：直方图是用来回答「这台机器上到底哪个号在被调用」的，
      * 记成规范号就再也对不上 strace 与 syscall.tbl 了。 */
+    fresh(c);
+    (void)call(c, A_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
     n0 = arkrtos_linux_abi_nr_slots();
     ck(n0 > 0u, "ARM 直方图有槽");
     for(i = 0u; i < n0; i++)
@@ -8471,6 +9475,8 @@ int main(void)
     t_pread(&c);
     t_seek_ioctl_rand(&c);
     t_readv_writev(&c);
+    t_meta_dir(&c);
+    t_meta_edges(&c);
     t_pipe(&c);
     t_pipe_block(&c);
     t_dup(&c);

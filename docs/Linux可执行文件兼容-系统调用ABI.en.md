@@ -40,7 +40,7 @@ a purely Linux-ABI static binary with its own `_start`):
 **"A static program runs" is not "Linux is supported".** Section 3 lists what is
 explicitly unsupported.
 
-## 1 Supported syscalls (67; 60 measured on QEMU, 7 table-and-host-assertion only: `pread64`, `lseek`, `ioctl`, `madvise`, `getrandom`, `readv`, `writev`)
+## 1 Supported syscalls (77; 60 measured on QEMU, 17 table-and-host-assertion only: `pread64`, `lseek`, `ioctl`, `madvise`, `getrandom`, `readv`, `writev`, `mkdirat`, `unlinkat`, `renameat`, `truncate`, `ftruncate`, `faccessat`, `getdents64`, `newfstatat`, `fstat`, `umask`)
 
 Numbers follow `asm-generic` (shared by LoongArch / RISC-V / ARM64):
 
@@ -50,15 +50,24 @@ Numbers follow `asm-generic` (shared by LoongArch / RISC-V / ARM64):
 | 24 | `dup3` | copy to a chosen number (a socket source copies the handle too; a socket target slot, or a `0..2` alias pointing at one, is still refused); `fd 0..2` becomes an alias instead of a shared slot; `O_CLOEXEC` is **accepted and recorded**, `old==new` is refused (8.12) | `dup3(writer, 1) returns 1 -> 1 ok` / `dup3(1, 6, O_CLOEXEC) returns 6 -> 6 ok` / `dup3(reader, writer) overwrites -> 4 ok` |
 | 25 | `fcntl` | six commands: `F_DUPFD` / `F_GETFD` / `F_SETFD` / `F_GETFL` / `F_SETFL` / `F_DUPFD_CLOEXEC` (the last is `F_DUPFD` plus `FD_CLOEXEC`); every other command returns `-EINVAL` (8.13) | `F_GETFD reads FD_CLOEXEC back -> 1 ok` / `F_GETFL(reader) = O_RDONLY\|O_NONBLOCK = 2048 ok` / `F_DUPFD_CLOEXEC(9) -> 9 = 9 ok` |
 | 29 | `ioctl` | four commands only: `FIOCLEX`/`FIONCLEX` (the same cell as `fcntl(F_SETFD)`), `FIONBIO` (the same cell as `F_SETFL(O_NONBLOCK)`), `TIOCGWINSZ` (a fixed 24x80), `FIONREAD` (bytes left in a pipe read end, 0 otherwise); `TCGETS`/`TCSETS` and everything else return `-ENOTTY` (**no faked termios**) | host: `FIOCLEX` equals `fcntl(F_GETFD)`, `winsize = 24x80`, `TCGETS -> -ENOTTY` |
+| 34 | `mkdirat` | lands on `arkrtos_vfs_app_mkdir()`; `mode` and `umask` are recorded but not passed down (the VFS `mkdir` is a fixed 0755), see 1.3; a relative path with no current directory returns `-ENOSYS` | host: `mkdirat -> 0`, name clash `-EEXIST`, empty path `-ENOENT` |
+| 35 | `unlinkat` | `AT_REMOVEDIR` goes to `app_rmdir()`, otherwise `app_unlink()`; every VFS error code is translated to an errno (-7 to `-EEXIST`, -8 to `-ENOTEMPTY`, -9 to `-EROFS`, -10 to `-ENOSPC`, -14 to `-ELOOP`) | host: plain unlink / `AT_REMOVEDIR` / seven VFS error mappings |
+| 38 | `renameat` | two `(dirfd, path)` pairs, both paths go through the dirfd pre-check; a cross-mount rename is refused by the VFS | host: both paths reach the VFS unchanged |
+| 45 | `truncate` | lands on `app_truncate_path(path, len)`; on this tier it can legitimately fail with `-EROFS` on a read-only filesystem | host: `truncate(path,128) -> 0`, read-only `-EROFS`, empty path `-ENOENT` |
+| 46 | `ftruncate` | resolves the path from the fd, then applies the two POSIX pre-checks (not a file `-EINVAL`, opened read-only `-EINVAL`, directory `-EISDIR`); **this tier cannot reach the success path**, see 1.3 | host: bad fd `-EBADF`, read-only fd `-EINVAL`, directory `-EISDIR`, pipe `-EINVAL` |
+| 48 | `faccessat` | three rules: `W_OK` always `-EACCES` (VFS writes are `-EROFS`, so claiming writability would be a lie), `X_OK` looks at any execute bit (root semantics), `R_OK`/`F_OK` only check existence | host: `R_OK/F_OK -> 0`, `W_OK -> -EACCES`, `X_OK -> -EACCES` on 0644, `X_OK -> 0` on 0755 |
 | 56 | `openat` | `arkrtos_vfs_app_stat()` on the VFS namespace; directories return `-EISDIR` | `openat>0 -> 1 ok` |
 | 57 | `close` | release the fd slot, return 0 (a pipe end drops its reference count) | `close -> 0 ok` |
 | 59 | `pipe2` | ring-buffer pipe with per-end reference counts; **blocking by default**, `O_NONBLOCK` mode alongside (section 6) | `read empty -> -EAGAIN = -11` (non-blocking mode) / `blocking pipe read waited >= 40 ms -> 1 ok` (fork tier, section 8.15) / `exit code 55` |
+| 61 | `getdents64` | the directory cursor lives in the fd's `off` cell (number of entries already returned); each call does `app_open(O_RDONLY\|O_DIRECTORY)` and skips to the cursor before reading on; `linux_dirent64` has `d_ino` honestly 0, `d_off` equal to the cursor and `d_reclen` rounded up to 8 bytes; `count < 32` returns `-EINVAL` (when not even one entry fits the call **never returns 0**, because 0 means "end of directory") | host: three entries `a.txt`/`sub`/`b.bin` total 88 bytes, per-entry `d_type`, a 40-byte buffer split 32/24/32, non-directory fd `-ENOTDIR` |
 | 62 | `lseek` | a signed 32-bit offset with `SET`/`CUR`/`END` (`END` uses the size recorded at open); `0..2` without an alias, pipes and sockets return `-ESPIPE`; a negative position returns `-EINVAL`; a result beyond the 32-bit return channel returns `-EOVERFLOW` (**never truncated**, section 1.2) | host: `SET 10 -> 10`, `CUR -1` (sign-extended from 32 bits), `0x7FFFFFFF` succeeds, one more step `-EOVERFLOW` |
 | 63 | `read` | `arkrtos_vfs_read_at()` at the fd offset | `read 4 bytes -> 4 ok` |
 | 64 | `write` | 128-byte chunks through `arkrtos_board_putc` | the program's own text |
 | 65 | `readv` | walks the iovec array segment by segment through `lx_read_body()` (exactly the same semantics as `read`: fd resolution, standard-stream aliases, console EOF, blocking pipe, file cursor); **the fd is validated before the iovec walk**, so a bad fd is `-EBADF`; zero-length segments are skipped, a short read stops the walk, bytes already delivered are returned; `iovcnt > 1024` or a segment longer than `INT32_MAX` returns `-EINVAL`; a socket fd answers `-ENOSYS` (socket readv is not implemented) | host: 10+20 segments read 30, short read 269, `iovcnt 0 -> 0`, bad fd `-EBADF`, out-of-window iovec `-EFAULT` |
 | 66 | `writev` | the mirror of `readv`, segment by segment through `lx_write_body()` (whole-line console lock, blocking pipe, file write `-ENOSYS`); a short write stops the walk and the bytes already written are returned; a socket fd answers `-ENOSYS` | host: two segments `abcdefg` in one call, zero-length segment skipped, 200 bytes returned when the second segment address is invalid, bad fd `-EBADF` |
 | 67 | `pread64` | read at `pos` **without moving the fd cursor** (what `ld.so` needs to walk a segment table) | no fixture readout (1.1) |
+| 79 | `newfstatat` | arguments `(dirfd, path, buf, flags)`; `AT_EMPTY_PATH` with an empty path stats that fd; a relative path has no current directory, so a bad dirfd returns `-EBADF` first and `-ENOSYS` second (Linux's precedence); the layout follows the target ABI (LA64 uses the 128-byte asm-generic 64-bit layout) | host: every LP64 field (`st_dev@0`/`st_mode@16`/`st_size@48`/`st_blocks@64`/sentinel@128) |
+| 80 | `fstat` | file and directory fds ask the VFS once at call time (a file resized after open still reports correctly); `0..2` without an alias report a character device 0666; pipes and sockets report the same (they are streams, and inventing a `st_size` would be the lie) | host: file `st_size@48`, fd 0 is `S_IFCHR\|0666` with size 0, bad fd `-EBADF` |
 | 93 | `exit` | `arkrtos_thread_exit_code_internal()` | `exit code 7` |
 | 94 | `exit_group` | same (single-threaded) | same |
 | 96 | `set_tid_address` | remember the address, return the task id (not involved in futex; see 8.4) | same path as getpid |
@@ -84,6 +93,7 @@ Numbers follow `asm-generic` (shared by LoongArch / RISC-V / ARM64):
 | 139 | `rt_sigreturn` | validates frame `magic` and length, then restores the whole frame; privilege level is not taken from the user frame (section 7) | triggered by the restorer; readouts stay correct after the handler returns |
 | 160 | `uname` | `sysname=ArkRTOS`, `machine=loongarch64` | `uname -> 0 ok` |
 | 168 | `getcpu` | two 4-byte out-pointers (either may be NULL, out-of-window `-EFAULT`) plus a cache argument (ignored); single core, so both the CPU number and the NUMA node number are written as 0 - they must equal the `cpu_id` `rseq` writes back (section 8.14) | `getcpu rc = 0 ok` / `getcpu cpu = 0 ok` / `getcpu node = 0 ok` |
+| 166 | `umask` | returns the old value and records the new one (masked to `0x1FF`); **recorded but never enforced** - this layer has no "create a file with this mode" path, see 1.3 | host: `umask(022)` returns 0, the next call returns 022, bits above 0777 are dropped |
 | 172 | `getpid` | internal task id | `getpid==task id>0 -> 1 ok` |
 | 174 | `getuid` | always 0 | same path |
 | 175 | `geteuid` | always 0 | same path |
@@ -103,7 +113,10 @@ Numbers follow `asm-generic` (shared by LoongArch / RISC-V / ARM64):
 
 The ARM 32-bit profile carries eight more numbers (`19 lseek` / `54 ioctl` /
 `63 dup2` / `140 _llseek` / `145 readv` / `146 writev` / `220 madvise` /
-`384 getrandom`). `dup2` and `_llseek` have a
+`384 getrandom`), and B5 on 2026-11-30 added sixteen more (`10 unlink` /
+`33 access` / `38 rename` / `39 mkdir` / `40 rmdir` / `60 umask` /
+`92 truncate` / `93 ftruncate` / `106 stat` / `107 lstat` / `108 fstat` /
+`195 stat64` / `196 lstat64` / `197 fstat64` / `217 getdents64` / `327 fstatat64`). `dup2` and `_llseek` have a
 **different argument layout** from their `asm-generic` counterparts (`dup2` has no
 flags cell but also does **not** turn `old==new` into `-EINVAL` the way `dup3`
 does; `_llseek` takes hi/lo separately and writes a 64-bit result into user
@@ -126,8 +139,11 @@ it: only "the number matches `asm-generic` plus it compiles under the LA64 board
 profile".
 
 `lseek`(62) / `ioctl`(29) / `madvise`(233) / `getrandom`(278) are the four numbers
-added on 2026-11-30; today their readout is the **614 host assertions**
-(`LINUX-ABI HOST OK`) with **no QEMU serial fixture** yet: their semantics depend
+added on 2026-11-30, and B5 added the stat family, directory and metadata numbers
+(`mkdirat`/`unlinkat`/`renameat`/`truncate`/`ftruncate`/`faccessat`/`getdents64`/
+`newfstatat`/`fstat`/`umask`, plus sixteen ARM entries); today their readout is the
+**840 host assertions** (`LINUX-ABI HOST OK`, 86 each on the two ARM tiers) with
+**no QEMU serial fixture** yet: their semantics depend
 neither on page tables nor on the port, so the host tier exercises the same
 `lx_dispatch` branches. Fixtures follow with the A7 board bring-up (see
 [backlog](欠账盘点.md) section 6, "five-th continuation").
@@ -151,6 +167,55 @@ result itself with `lx_ret()` and returns `LX_RET_PTR_DONE` when
 `pos >= 0x7FFFFE00`, so the dispatcher does not overwrite it -- the sentinel range
 is an internal dispatcher convention and no syscall's value range should have to
 bend around it.
+
+### 1.3 `struct stat` has three layouts; `umask` and `ftruncate` cannot succeed on this tier
+
+**The three layouts are written as hard-coded byte offsets per target ABI, never
+through `sizeof`**: `struct stat` is 128 bytes on asm-generic 64-bit (LA64),
+96 bytes for ARM `stat64` and 64 bytes for the old ARM `stat` (`mode`/`nlink`/
+`uid`/`gid` are 16-bit there). The host is 32-bit ILP32, so writing the LP64
+layout via `sizeof(struct stat)` would be wrong - `lx_stat_fill()` therefore writes
+each field as bytes and the tests assert fixed offsets too.
+
+| Layout | Bytes | Key offsets |
+|---|---:|---|
+| `LX_ST_LP64` | 128 | `dev@0` `ino@8` `mode@16` `nlink@20` `uid@24` `gid@28` `rdev@32` `size@48` `blksize@56` `blocks@64` `atime@72` `mtime@88` `ctime@104` |
+| `LX_ST_ARM64` | 96 | `dev@0` `ino@12` `mode@16` `nlink@20` `uid@24` `gid@28` `rdev@32` `size@44` `blksize@52` `blocks@56` `atime@64` `mtime@72` `ctime@80` `ino@88` |
+| `LX_ST_ARM32` | 64 | `dev@0` `ino@4` `mode@8`(16-bit) `nlink@10`(16-bit) `uid@12`(16-bit) `gid@14`(16-bit) `rdev@16` `size@20` `blksize@24` `blocks@28` `atime@32` `mtime@40` `ctime@48` |
+
+**`st_ino` and the three timestamps are honestly 0.** The VFS offers neither an
+inode number nor an mtime; inventing one would make tools such as `make` draw the
+wrong newer/older conclusion, which is worse than 0. Likewise `st_blocks` is
+`ceil(size/512)`, `st_blksize` is a fixed 4096, `st_dev` is 1 and `nlink` is 2 for
+directories and 1 otherwise - those five are semantics this layer can own;
+everything else is 0 and recorded in the [known limitations](已知限制.en.md).
+
+**`linux_dirent64` layout**: `d_ino@0`(8) `d_off@8`(8) `d_reclen@16`(2)
+`d_type@18`(1) `d_name@19`; `d_reclen` is rounded up to 8 bytes and `d_type` is
+`DT_REG=8`/`DT_DIR=4`/`DT_CHR=2`/`DT_UNKNOWN=0`.
+
+**The directory cursor lives in the fd's `off` cell** (number of entries already
+returned); `getdents64` re-opens with `app_open(O_RDONLY|O_DIRECTORY)` and skips to
+that cursor each time. The cost is O(n^2); the benefit is that no lower-layer
+handle has to be attached to the fd cell, where it would leak across `fork` and
+exit. Directory entries are few, so the trade is worth it; it is recorded in the
+[known limitations](已知限制.en.md).
+
+**`umask` is recorded but never enforced**: the VFS `mkdir` carries no `mode` and
+`openat` always creates with `-EROFS`, so this layer has no "create a file with
+this mode" path; `umask` is only read back and masked to `0x1FF`. It does not
+pretend to take effect.
+
+**`ftruncate` cannot reach its success path on this tier**: outside the file
+mapping tier `openat(O_RDWR)` returns `-EROFS`, so a writable fd never exists and
+only the pre-checks are exercised (bad fd `-EBADF`, read-only fd `-EINVAL`,
+directory `-EISDIR`, pipe `-EINVAL`). `truncate(path)` is the path that can really
+change a length.
+
+**chmod / chown / utimensat are not implemented**: the VFS only has
+`chmod`/`chown` for in-volume paths and no app-level facade; adding one requires a
+new facade in `arkrtos_vfs` plus the API documentation, which is a separate batch
+tracked in the [backlog](欠账盘点.md).
 
 The twelve scheduling numbers (118-127, 274/275) report under the `[sched]` prefix:
 they are the translation-layer evidence of section 8.17, which is a different job

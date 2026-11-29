@@ -37,7 +37,7 @@ PLV3 空间并跳 `e_entry`（见 [MMU进程模型与ELF装载.md](MMU进程模�
 
 **「静态程序能跑」≠「支持 Linux」。** 第 3 节列的是明确不支持项，一条不含糊。
 
-## 1 支持的系统调用（67 个；60 个有 QEMU 实跑读数，7 个只有号表与宿主断言（`pread64`、`lseek`、`ioctl`、`madvise`、`getrandom`、`readv`、`writev`））
+## 1 支持的系统调用（77 个；60 个有 QEMU 实跑读数，17 个只有号表与宿主断言（`pread64`、`lseek`、`ioctl`、`madvise`、`getrandom`、`readv`、`writev`、`mkdirat`、`unlinkat`、`renameat`、`truncate`、`ftruncate`、`faccessat`、`getdents64`、`newfstatat`、`fstat`、`umask`））
 
 编号取 `asm-generic`（LoongArch / RISC-V / ARM64 共用这一套）：
 
@@ -47,15 +47,24 @@ PLV3 空间并跳 `e_entry`（见 [MMU进程模型与ELF装载.md](MMU进程模�
 | 24 | `dup3` | 复制到指定号（源是 socket 也照抄句柄；目标槽或 `0..2` 别名指向 socket 仍拒）；`fd 0..2` 走别名（不共享槽）；`O_CLOEXEC` **接受并记账**，`old==new` 明确拒（§8.12） | `dup3(writer, 1) returns 1 -> 1 ok` / `dup3(1, 6, O_CLOEXEC) returns 6 -> 6 ok` / `dup3(reader, writer) overwrites -> 4 ok` |
 | 25 | `fcntl` | 六条 cmd：`F_DUPFD` / `F_GETFD` / `F_SETFD` / `F_GETFL` / `F_SETFL` / `F_DUPFD_CLOEXEC`（最后一条就是 `F_DUPFD` 顺带置 `FD_CLOEXEC`）；其余 cmd 一律 `-EINVAL`（§8.13） | `F_GETFD reads FD_CLOEXEC back -> 1 ok` / `F_GETFL(reader) = O_RDONLY\|O_NONBLOCK = 2048 ok` / `F_DUPFD_CLOEXEC(9) -> 9 = 9 ok` |
 | 29 | `ioctl` | 只认四件事：`FIOCLEX`/`FIONCLEX`（与 `fcntl(F_SETFD)` 落同一格）、`FIONBIO`（与 `F_SETFL(O_NONBLOCK)` 落同一格）、`TIOCGWINSZ`（固定 24x80）、`FIONREAD`（管道读端剩余字节，其余回 0）；`TCGETS`/`TCSETS` 一族与其余一律 `-ENOTTY`（**不伪造 termios**） | 宿主：`FIOCLEX` 与 `fcntl(F_GETFD)` 同值、`winsize = 24x80`、`TCGETS -> -ENOTTY` |
+| 34 | `mkdirat` | 落到 `arkrtos_vfs_app_mkdir()`；`mode` 与 `umask` 都记下但不下传（VFS 的 `mkdir` 固定 0755），见 §1.3；相对路径 + 无当前目录回 `-ENOSYS` | 宿主：`mkdirat -> 0`、撞名 `-EEXIST`、空路径 `-ENOENT` |
+| 35 | `unlinkat` | `AT_REMOVEDIR` 走 `app_rmdir()`，否则走 `app_unlink()`；VFS 错误码逐个翻成 errno（-7 → `-EEXIST`、-8 → `-ENOTEMPTY`、-9 → `-EROFS`、-10 → `-ENOSPC`、-14 → `-ELOOP`） | 宿主：普通删除 / `AT_REMOVEDIR` / 七种 VFS 错误码映射 |
+| 38 | `renameat` | 两对 `(dirfd, path)`，两个路径都要过 dirfd 前置检查；跨挂载点由 VFS 拒绝 | 宿主：两对路径原样交给 VFS |
+| 45 | `truncate` | 落到 `app_truncate_path(path, len)`；本档可在只读文件系统上失败为 `-EROFS` | 宿主：`truncate(path,128) -> 0`、只读 `-EROFS`、空路径 `-ENOENT` |
+| 46 | `ftruncate` | 先按 fd 找路径，再做 POSIX 的两条前置检查（不是文件 `-EINVAL`、只读打开 `-EINVAL`、目录 `-EISDIR`）；**本档拿不到可写 fd**，见 §1.3 | 宿主：坏 fd `-EBADF`、只读 fd `-EINVAL`、目录 `-EISDIR`、管道 `-EINVAL` |
+| 48 | `faccessat` | 三条判据：`W_OK` 恒 `-EACCES`（VFS 写一律 `-EROFS`，说可写就是撒谎）、`X_OK` 看任一执行位（root 语义）、`R_OK`/`F_OK` 只看存在 | 宿主：`R_OK/F_OK -> 0`、`W_OK -> -EACCES`、0644 上 `X_OK -> -EACCES`、0755 上 `X_OK -> 0` |
 | 56 | `openat` | `arkrtos_vfs_app_stat()` 查命名空间；目录返 `-EISDIR` | `openat>0 -> 1 ok` |
 | 57 | `close` | 释放 fd 槽，返 0；管道端会减引用计数 | `close -> 0 ok` |
 | 59 | `pipe2` | 环形缓冲管道 + 两端引用计数；**默认阻塞**、`O_NONBLOCK` 档并存（见 §6） | `read empty -> -EAGAIN = -11`（非阻塞档）/ `blocking pipe read waited >= 40 ms -> 1 ok`（fork 档，见 §8.15）/ `exit code 55` |
+| 61 | `getdents64` | 目录游标记在 fd 的 `off` 格里（「已发条目数」），每次按 `app_open(O_RDONLY\|O_DIRECTORY)` + 跳到游标再往下取；`linux_dirent64` 的 `d_ino` 如实 0、`d_off` 是本游标、`d_reclen` 按 8 字节对齐；`count < 32` 回 `-EINVAL`（一条都放不下时**不回 0**，因为 0 是「列完了」） | 宿主：三条目 `a.txt`/`sub`/`b.bin` 合计 88 字节、逐条 `d_type`、40 字节缓冲分三次 32/24/32、非目录 fd `-ENOTDIR` |
 | 62 | `lseek` | 32 位有符号偏移按 `SET`/`CUR`/`END` 定位（`END` 用 open 时记下的文件大小）；`0..2` 无别名、管道、socket 一律 `-ESPIPE`；落到负位置 `-EINVAL`；结果超出 32 位返回值通道 `-EOVERFLOW`（**不截断**，见 §1.2） | 宿主：`SET 10 -> 10`、`CUR -1`（按 32 位符号扩展）、`0x7FFFFFFF` 顶格成功、再往前 `-EOVERFLOW` |
 | 63 | `read` | `arkrtos_vfs_read_at()` 按 fd 的偏移读 | `read 4 bytes -> 4 ok`（读到 ELF magic） |
 | 64 | `write` | 逐 128 字节 `arkrtos_board_putc` | `hello from the Linux syscall ABI` 正文 |
 | 65 | `readv` | 按 iovec 数组逐段调 `lx_read_body()`（与 `read` 完全同一份语义：fd 解析、标准流别名、控制台 EOF、管道阻塞、文件游标）；**先验 fd 再进 iovec**，坏 fd 一律 `-EBADF`；0 长度段跳过、短读即停、已读字节照回；`iovcnt > 1024` 或单段长度超 `INT32_MAX` 回 `-EINVAL`；socket fd 如实 `-ENOSYS`（网络层的 readv 未做） | 宿主：两段 10+20 读满 30、短读 269、`iovcnt 0 -> 0`、坏 fd `-EBADF`、窗口外 iovec `-EFAULT` |
 | 66 | `writev` | 与 `readv` 对称，逐段调 `lx_write_body()`（控制台整行加锁、管道阻塞、文件写 `-ENOSYS`）；短写即停、已写字节照回；socket fd 如实 `-ENOSYS` | 宿主：两段 `abcdefg` 一次写出、0 长度段跳过、第二段地址非法时回第一段已写 200、坏 fd `-EBADF` |
 | 67 | `pread64` | 按 `pos` 直读、**不改 fd 读游标**（`ld.so` 按段表随机访问同一个文件要用） | 无夹具读数（§1.1） |
+| 79 | `newfstatat` | 参数 `(dirfd, path, buf, flags)`；`AT_EMPTY_PATH` + 空路径 → stat 这个 fd；相对路径没有当前目录，先回 `-EBADF`（坏 dirfd）再回 `-ENOSYS`（Linux 的先验顺序）；布局按目标 ABI（LA64 是 128 字节 asm-generic 64 位） | 宿主：LP64 布局逐字段（`st_dev@0`/`st_mode@16`/`st_size@48`/`st_blocks@64`/哨兵@128） |
+| 80 | `fstat` | 文件与目录 fd 现场问一次 VFS（打开后被改长度也能读对）；`0..2` 无别名按字符设备 0666 报；管道/socket 同样按字符设备报（它们是流，编一个 `st_size` 才是假的） | 宿主：文件 `st_size@48`、fd 0 是 `S_IFCHR\|0666` 且 size 0、坏 fd `-EBADF` |
 | 93 | `exit` | `arkrtos_thread_exit_code_internal()` | `exit code 7` |
 | 94 | `exit_group` | 同上（单线程程序等价） | 同上 |
 | 96 | `set_tid_address` | 记住地址、返本任务 id（不参与 futex；futex 见 §8.4） | `getpid==task id>0 -> 1 ok` 同路径 |
@@ -81,6 +90,7 @@ PLV3 空间并跳 `e_entry`（见 [MMU进程模型与ELF装载.md](MMU进程模�
 | 139 | `rt_sigreturn` | 校验帧 `magic` 与帧长后整帧装回；特权级不认用户帧（§7） | 由 restorer 触发，处理函数返回后读数仍正确 |
 | 160 | `uname` | `sysname=ArkRTOS`、`machine=loongarch64` | `uname -> 0 ok` / `sysname=ArkRTOS machine=loongarch64` |
 | 168 | `getcpu` | 两个 4 字节出参（任一可为 NULL，越界 `-EFAULT`）+ 一个 cache 参数（不看）；单核，CPU 号与 NUMA 节点号都写 0——必须与 `rseq` 写回的 `cpu_id` 同值（§8.14） | `getcpu rc = 0 ok` / `getcpu cpu = 0 ok` / `getcpu node = 0 ok` |
+| 166 | `umask` | 读回旧值并记下新值（只留 `0x1FF` 位）；**只记账不施用**——本层没有「按 mode 建文件」的路径，见 §1.3 | 宿主：`umask(022)` 读回 0、再读回 022、超出 0777 的位被截掉 |
 | 172 | `getpid` | 返内任务 id | `getpid==task id>0 -> 1 ok` |
 | 174 | `getuid` | 恒 0 | 走同一返回路径 |
 | 175 | `geteuid` | 恒 0 | 走同一返回路径 |
@@ -99,7 +109,11 @@ PLV3 空间并跳 `e_entry`（见 [MMU进程模型与ELF装载.md](MMU进程模�
 | 293 | `rseq` | 注册契约（`len` 必须 32、`flags` 必须 0、地址 32 字节对齐、`NULL` 注销）+ `cpu_id_start`/`cpu_id` 写回 0；`rseq_cs` 的两处中止点（信号投递前、tick 抢占前，§8.14） | `rseq register rc = 0 ok` / `cpu_id readback 0 = 0 ok` / `signal aborted the critical section = 1 ok` / `rseq_cs cleared by the abort = 0 ok` / `tick preemption aborted the critical section = 1 ok`（线程档）/ `exit code 57` |
 
 ARM 32 位档另有八个号（`19 lseek` / `54 ioctl` / `63 dup2` / `140 _llseek` /
-`145 readv` / `146 writev` / `220 madvise` / `384 getrandom`）。其中 `dup2` 与 `_llseek` 的**参数格**与
+`145 readv` / `146 writev` / `220 madvise` / `384 getrandom`），2026-11-30 的
+B5 又补了十六个（`10 unlink` / `33 access` / `38 rename` / `39 mkdir` /
+`40 rmdir` / `60 umask` / `92 truncate` / `93 ftruncate` / `106 stat` /
+`107 lstat` / `108 fstat` / `195 stat64` / `196 lstat64` / `197 fstat64` /
+`217 getdents64` / `327 fstatat64`）。其中 `dup2` 与 `_llseek` 的**参数格**与
 `asm-generic` 那两条不同（`dup2` 没有 flags 格但也**不**像 `dup3` 那样把
 `old==new` 判成 `-EINVAL`；`_llseek` 是 hi/lo 分开传入、64 位结果写进用户内存），
 所以各有独立实现，靠两个内部伪号（4004 `DUP2` / 4005 `LLSEEK`）在号表翻译层
@@ -117,7 +131,10 @@ socket 家族（`198-210`、`242`，共 13 个）见 §8.9：它们在翻译层�
 `asm-generic` 相等 + LA64 板级编译通过」。
 
 `lseek`(62) / `ioctl`(29) / `madvise`(233) / `getrandom`(278) 是 2026-11-30
-补的四个号，`readv`(65) / `writev`(66) 同日再补两个，目前读数是**宿主 614 条断言**（`LINUX-ABI HOST OK`），**还没有 QEMU
+补的四个号，`readv`(65) / `writev`(66) 同日再补两个，B5 又补了 stat 结构族、
+目录与元数据十个号（`mkdirat`/`unlinkat`/`renameat`/`truncate`/`ftruncate`/
+`faccessat`/`getdents64`/`newfstatat`/`fstat`/`umask`，另有 ARM 十六个号段），
+目前读数是**宿主 840 条断言**（`LINUX-ABI HOST OK`，ARM 两档各 86），**还没有 QEMU
 串口夹具**：它们的语义不依赖页表与端口，宿主档跑到的是同一份 `lx_dispatch`
 分支。等 A7 板级翻档时一并补夹具（见 [欠账盘点](欠账盘点.md) §六「五续」）。
 
@@ -136,6 +153,48 @@ SEEK_SET)` 的返回值一个字都没写回用户态（`ret not written`，用�
 `LX_RET_PTR_DONE`，让分派器不要覆盖 —— 哨兵段是分派层的内部约定，不该
 由任何一个系统调用的取值范围去迁就它。
 
+
+### 1.3 `struct stat` 有三种布局，`umask` 与 `ftruncate` 在本档到不了「成功」
+
+**三种布局按目标 ABI 硬编码字节偏移，不信 `sizeof`**：`struct stat` 在
+asm-generic 64 位（LA64）上是 128 字节、ARM 的 `stat64` 是 96 字节、ARM 旧
+`stat` 是 64 字节（`mode`/`nlink`/`uid`/`gid` 都只有 16 位）。宿主是 32 位
+ILP32，照 `sizeof(struct stat)` 写会把 LP64 布局写错 —— 所以 `lx_stat_fill()`
+按布局逐个字段写字节，三种布局的偏移全写在代码里，用例也按固定偏移断言。
+
+| 布局 | 字节 | 关键偏移 |
+|---|---:|---|
+| `LX_ST_LP64` | 128 | `dev@0` `ino@8` `mode@16` `nlink@20` `uid@24` `gid@28` `rdev@32` `size@48` `blksize@56` `blocks@64` `atime@72` `mtime@88` `ctime@104` |
+| `LX_ST_ARM64` | 96 | `dev@0` `ino@12` `mode@16` `nlink@20` `uid@24` `gid@28` `rdev@32` `size@44` `blksize@52` `blocks@56` `atime@64` `mtime@72` `ctime@80` `ino@88` |
+| `LX_ST_ARM32` | 64 | `dev@0` `ino@4` `mode@8`(16 位) `nlink@10`(16 位) `uid@12`(16 位) `gid@14`(16 位) `rdev@16` `size@20` `blksize@24` `blocks@28` `atime@32` `mtime@40` `ctime@48` |
+
+**`st_ino` 与三个时间戳如实写 0。** VFS 不提供 inode 号与 mtime；编一个出来
+会让 `make` 一类工具做出错误的新旧判断，比 0 更糟。同理 `st_blocks` 按
+`ceil(size/512)` 算，`st_blksize` 固定 4096，`st_dev` 固定 1，`nlink` 目录
+是 2、其余是 1 —— 这五个是**本层能负责的语义**，其余一律 0 并写进
+[已知限制](已知限制.md)。
+
+**`linux_dirent64` 布局**：`d_ino@0`(8) `d_off@8`(8) `d_reclen@16`(2)
+`d_type@18`(1) `d_name@19`；`d_reclen` 按 8 字节对齐向上取整，
+`d_type` 是 `DT_REG=8`/`DT_DIR=4`/`DT_CHR=2`/`DT_UNKNOWN=0`。
+
+**目录游标放在 fd 的 `off` 格里**（值是「已发出的条目数」），`getdents64`
+每次 `app_open(O_RDONLY|O_DIRECTORY)` 再跳到游标处往下取。代价是 O(n²)，
+好处是不必在 fd 格里再挂一个会跨 `fork`/退出泄漏的下层句柄。目录项少，这个
+取舍划算；已写进 [已知限制](已知限制.md)。
+
+**`umask` 只记账不施用**：VFS 的 `mkdir` 不带 `mode`，`openat` 建文件一律
+`-EROFS`，本层没有「按 mode 建文件」的路径，所以 `umask` 只被读回与截到
+`0x1FF`，不作用于任何地方 —— 不假装生效。
+
+**`ftruncate` 在本档到不了成功路径**：非文件映射档 `openat(O_RDWR)` 回
+`-EROFS`，永远拿不到可写 fd，所以这一档只验前置检查（坏 fd `-EBADF`、只读
+fd `-EINVAL`、目录 `-EISDIR`、管道 `-EINVAL`）。能真改长度的是
+`truncate(path)`。
+
+**chmod / chown / utimensat 未做**：VFS 只有卷内路径的 `chmod`/`chown`，没有
+app 级门面；要补得先在 `arkrtos_vfs` 加门面并同步 [API 文档](API/README.md)，
+是独立一批，登记在 [欠账盘点](欠账盘点.md)。
 
 调度策略那十二个号（118-127、274/275）读数在 `[sched]` 前缀下：它们是 §8.17 的翻译层证据，
 与内核 deadline 类的「选择次序/预算」证据（宿主 `test_deadline_class` 52 条）分工不同，不能互相替代。
