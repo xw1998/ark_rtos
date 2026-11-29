@@ -117,6 +117,8 @@ int main(void)
 #define T_NR_PIPE2          (59u)
 #define T_NR_READ           (63u)
 #define T_NR_WRITE          (64u)
+#define T_NR_READV          (65u)
+#define T_NR_WRITEV         (66u)
 #define T_NR_PREAD64        (67u)
 #define T_NR_LSEEK          (62u)
 #define T_NR_IOCTL          (29u)
@@ -302,6 +304,7 @@ int main(void)
 #define T_ARGV_OFF          (0x00400u)
 #define T_STR_OFF           (0x00600u)
 #define T_DATA_OFF          (0x01000u)
+#define T_IOV_OFF           (0x00E00u)   /* iovec 数组（8/16 字节一格） */
 /* rseq 区必须 32 字节对齐（内核按 Linux 的契约拒绝对不齐的地址）。
  * 0x1000 + 0x900 = 0x1900，0x1900 % 32 == 0。rseq_cs 结构紧跟其后。 */
 #define T_RSEQ_OFF          (T_DATA_OFF + 0x900u)
@@ -423,9 +426,18 @@ static int32 host_copy_from(void *dst, const void *usrc, uint32 len)
     {
         return -3;
     }
-    if((a < U_BASE) || ((unsigned long)len > (unsigned long)U_SIZE - (a - U_BASE)))
+    /* 先算偏移再比较：`U_SIZE - (a - U_BASE)` 在 a 远高于窗口基址时会
+     * 无符号回绕成一个巨大的数，于是「窗口外的高地址」反而被判成合法，
+     * 接着 memcpy 就从 g_user 外面读 —— 用例想验 -EFAULT，结果验出了
+     * 段错误。这里把「低于基址」折成一个必然越界的偏移。 */
     {
-        return -3;
+        unsigned long off = (a < U_BASE) ? (~0ul) : (a - U_BASE);
+
+        if((off > (unsigned long)U_SIZE) ||
+           ((unsigned long)len > ((unsigned long)U_SIZE - off)))
+        {
+            return -3;
+        }
     }
     if(g_from_budget > 0)
     {
@@ -443,9 +455,18 @@ static int32 host_copy_to(void *udst, const void *src, uint32 len)
     {
         return -3;
     }
-    if((a < U_BASE) || ((unsigned long)len > (unsigned long)U_SIZE - (a - U_BASE)))
+    /* 先算偏移再比较：`U_SIZE - (a - U_BASE)` 在 a 远高于窗口基址时会
+     * 无符号回绕成一个巨大的数，于是「窗口外的高地址」反而被判成合法，
+     * 接着 memcpy 就从 g_user 外面读 —— 用例想验 -EFAULT，结果验出了
+     * 段错误。这里把「低于基址」折成一个必然越界的偏移。 */
     {
-        return -3;
+        unsigned long off = (a < U_BASE) ? (~0ul) : (a - U_BASE);
+
+        if((off > (unsigned long)U_SIZE) ||
+           ((unsigned long)len > ((unsigned long)U_SIZE - off)))
+        {
+            return -3;
+        }
     }
     if(g_to_budget > 0)
     {
@@ -7990,6 +8011,148 @@ static void t_seek_ioctl_rand(t_ctx *c)
     ck_ret(c, -T_EINVAL, "madvise(MADV_HWPOISON=99 类外的值) -EINVAL");
 }
 
+/* ---------------- 分组 19b：readv / writev（65/66）
+ *
+ * 分散/聚集读写最容易被写成「循环调用 read 就完事」，然后在这几处出错：
+ * 短读之后还继续读后面几段（把 EOF 之后的垃圾也交出去）、把 0 长度段当
+ * EOF 提前收工、某段失败时把前面已交付的字节数丢掉、iovec 布局按编译机
+ * 字长而不是目标机字长算。这一组的每条读数都钉在其中一条上。
+ */
+struct t_iov
+{
+    unsigned long base;
+    unsigned long len;
+};
+
+static void t_iov_set(uint32 idx, unsigned long base, unsigned long len)
+{
+    struct t_iov v;
+
+    v.base = base;
+    v.len  = len;
+    u_put(T_IOV_OFF + (idx * (uint32)sizeof(v)), &v, (uint32)sizeof(v));
+}
+
+static void t_readv_writev(t_ctx *c)
+{
+    uint32 i;
+    uint8  buf[64];
+
+    /* ------------------------------------------------ writev：两段拼起来 */
+    fresh(c);
+    g_putc_len = 0u;
+    u_put_str(T_STR_OFF, "abc");
+    u_put_str(T_STR_OFF + 0x20u, "defg");
+    t_iov_set(0u, u_ptr(T_STR_OFF), 3UL);
+    t_iov_set(1u, u_ptr(T_STR_OFF + 0x20u), 4UL);
+
+    (void)call(c, T_NR_WRITEV, 1UL, u_ptr(T_IOV_OFF), 2UL, 0UL);
+    ck_ret(c, 7, "writev(1) 返回两段之和");
+    ck((g_putc_len == 7u) && (memcmp(g_putc, "abcdefg", 7u) == 0),
+       "writev 按 iovec 顺序逐段写出");
+    ck((g_con_lock_calls == g_con_unlock_calls) && (g_con_held == 0u),
+       "writev 结束后控制台锁已释放");
+
+    (void)call(c, T_NR_WRITEV, 1UL, u_ptr(T_IOV_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "writev iovcnt 0 回 0（不碰 iovec）");
+    (void)call(c, T_NR_WRITEV, 1UL, u_ptr(T_IOV_OFF), (unsigned long)-1, 0UL);
+    ck_ret(c, -T_EINVAL, "writev iovcnt < 0 回 -EINVAL");
+    (void)call(c, T_NR_WRITEV, 1UL, u_ptr(T_IOV_OFF), 1025UL, 0UL);
+    ck_ret(c, -T_EINVAL, "writev iovcnt > 1024 回 -EINVAL");
+    (void)call(c, T_NR_WRITEV, 1UL, 0UL, 2UL, 0UL);
+    ck_ret(c, -T_EFAULT, "writev 空 iovec 指针 -EFAULT");
+    (void)call(c, T_NR_WRITEV, 1UL, 0x40UL, 2UL, 0UL);
+    ck_ret(c, -T_EFAULT, "writev iovec 在窗口外 -EFAULT");
+    (void)call(c, T_NR_WRITEV, 7UL, u_ptr(T_IOV_OFF), 2UL, 0UL);
+    ck_ret(c, -T_EBADF, "writev 坏 fd -EBADF");
+
+    /* 0 长度段跳过，不当 EOF：先 0 长度再 5 字节，仍要写出 5 字节 */
+    fresh(c);
+    g_putc_len = 0u;
+    u_put_str(T_STR_OFF, "hello");
+    t_iov_set(0u, u_ptr(T_STR_OFF), 0UL);
+    t_iov_set(1u, u_ptr(T_STR_OFF), 5UL);
+    (void)call(c, T_NR_WRITEV, 1UL, u_ptr(T_IOV_OFF), 2UL, 0UL);
+    ck_ret(c, 5, "writev 跳过 0 长度段继续写下一段");
+    ck((g_putc_len == 5u) && (memcmp(g_putc, "hello", 5u) == 0),
+       "0 长度段没有截断后面的内容");
+
+    /* 第二段用户地址在窗口外：第一段 200 字节照样写完并交付，然后回 200
+     * 而不是 -EFAULT —— 已交付的字节不能因为后一段坏了就吞掉（Linux 的
+     * writev 也是部分写就回字节数）。这一条同时证明 iovec 是逐段取的：
+     * 如果实现先把整张表校验一遍，读数会是 -EFAULT 而不是 200。 */
+    fresh(c);
+    g_putc_len = 0u;
+    t_iov_set(0u, u_ptr(T_DATA_OFF), 200UL);
+    t_iov_set(1u, 0x40UL, 64UL);
+    (void)call(c, T_NR_WRITEV, 1UL, u_ptr(T_IOV_OFF), 2UL, 0UL);
+    ck_ret(c, 200, "writev 第二段地址非法时返回第一段已写字节数");
+    ck_u((unsigned long)g_putc_len, 200u, "第一段 200 字节真的写到了控制台");
+
+    /* ------------------------------------------------ readv：文件两段 */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 300u;
+    g_read_rc = 0;
+    g_synth_any = 0;
+    g_file_len = 300u;
+    for(i = 0u; i < g_file_len; i++)
+    {
+        g_file[i] = (uint8)(i & 0xFFu);
+    }
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "readv 用例打开文件 fd 3");
+
+    t_iov_set(0u, u_ptr(T_DATA_OFF), 10UL);
+    t_iov_set(1u, u_ptr(T_DATA_OFF + 0x100u), 20UL);
+    (void)call(c, T_NR_READV, 3UL, u_ptr(T_IOV_OFF), 2UL, 0UL);
+    ck_ret(c, 30, "readv 读满两段共 30 字节");
+    u_get(T_DATA_OFF, buf, 4u);
+    ck(buf[0] == 0u && buf[3] == 3u, "readv 第一段拿到文件头");
+    u_get(T_DATA_OFF + 0x100u, buf, 4u);
+    ck(buf[0] == 10u && buf[3] == 13u, "readv 第二段接着往下读（游标连续）");
+    (void)call(c, T_NR_READ, 3UL, u_ptr(T_DATA_OFF), 1UL, 0UL);
+    ck_ret(c, 1, "readv 之后 read 还能读");
+    ck_u(u_get8(T_DATA_OFF), 30u, "readv 把游标推到了第 30 字节");
+
+    /* 短读：游标已在 31，文件还剩 269 字节；两段各 200 → 第一段满 200，
+     * 第二段只拿 69，然后停（第三段连碰都不碰）。 */
+    t_iov_set(0u, u_ptr(T_DATA_OFF), 200UL);
+    t_iov_set(1u, u_ptr(T_DATA_OFF + 0x100u), 200UL);
+    t_iov_set(2u, u_ptr(T_DATA_OFF + 0x200u), 200UL);
+    (void)call(c, T_NR_READV, 3UL, u_ptr(T_IOV_OFF), 3UL, 0UL);
+    ck_ret(c, 269, "readv 短读时返回实际总字节数并停在当段");
+
+    /* 越过末尾：回 0 而不是负数或死循环 */
+    (void)call(c, T_NR_READV, 3UL, u_ptr(T_IOV_OFF), 1UL, 0UL);
+    ck_ret(c, 0, "readv 已在文件末尾回 0");
+
+    /* 标准流 fd 0 无别名：读到 EOF，readv 回 0 */
+    t_iov_set(0u, u_ptr(T_DATA_OFF), 8UL);
+    (void)call(c, T_NR_READV, 0UL, u_ptr(T_IOV_OFF), 1UL, 0UL);
+    ck_ret(c, 0, "readv(fd 0 无别名) 回 0（EOF）");
+
+    (void)call(c, T_NR_READV, 99UL, u_ptr(T_IOV_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EBADF, "readv 坏 fd -EBADF");
+    (void)call(c, T_NR_READV, 3UL, u_ptr(T_IOV_OFF), (unsigned long)-1, 0UL);
+    ck_ret(c, -T_EINVAL, "readv iovcnt < 0 回 -EINVAL");
+    (void)call(c, T_NR_READV, 3UL, 0UL, 1UL, 0UL);
+    ck_ret(c, -T_EFAULT, "readv 空 iovec 指针 -EFAULT");
+    (void)call(c, T_NR_READV, 3UL, 0x40UL, 1UL, 0UL);
+    ck_ret(c, -T_EFAULT, "readv iovec 在窗口外 -EFAULT");
+
+    /* 半路读失败：第一段成功、第二段 VFS 出错 → 返回已读第一段 */
+    g_read_rc = -1;
+    t_iov_set(0u, u_ptr(T_DATA_OFF), 10UL);
+    t_iov_set(1u, u_ptr(T_DATA_OFF + 0x100u), 10UL);
+    (void)call(c, T_NR_READV, 3UL, u_ptr(T_IOV_OFF), 2UL, 0UL);
+    g_read_rc = 0;
+    ck_ret(c, -T_EIO, "readv 第一段就 VFS 出错回 -EIO");
+
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+}
+
 /* ---------------- 分组 20：ARM 32 位 EABI 号表 ---------------- */
 
 /* ARM EABI 的号段与 asm-generic **完全不同**：write 在 ARM 是 4、在
@@ -8015,6 +8178,8 @@ static void t_seek_ioctl_rand(t_ctx *c)
 #define A_NR_DUP            (41u)
 #define A_NR_FCNTL          (55u)
 #define A_NR_PREAD64        (180u)
+#define A_NR_READV          (145u)
+#define A_NR_WRITEV         (146u)
 #define A_NR_LSEEK          (19u)
 #define A_NR_IOCTL          (54u)
 #define A_NR_DUP2           (63u)
@@ -8155,6 +8320,13 @@ static void t_arm_nr(t_ctx *c)
     ck_ret(c, -T_EINVAL, "ARM madvise(220) 非页对齐 -EINVAL");
     (void)call(c, A_NR_GETRANDOM, u_ptr(T_DATA_OFF), 8UL, 8UL, 0UL);
     ck_ret(c, -T_EINVAL, "ARM getrandom(384) 坏 flags -EINVAL");
+
+    /* readv(145) / writev(146)：ARM 与 asm-generic（65/66）差得最远的一对，
+     * 映射错了会落到 select/socket 那一带完全不相关的号上。 */
+    (void)call(c, A_NR_READV, 99UL, u_ptr(T_IOV_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EBADF, "ARM readv(145) 坏 fd -EBADF");
+    (void)call(c, A_NR_WRITEV, 99UL, u_ptr(T_IOV_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EBADF, "ARM writev(146) 坏 fd -EBADF");
 
     /* 内存：ARM 的 brk 是 45、munmap 是 91、mprotect 是 125。 */
     (void)call(c, A_NR_BRK, 0UL, 0UL, 0UL, 0UL);
@@ -8298,6 +8470,7 @@ int main(void)
     t_write(&c);
     t_pread(&c);
     t_seek_ioctl_rand(&c);
+    t_readv_writev(&c);
     t_pipe(&c);
     t_pipe_block(&c);
     t_dup(&c);

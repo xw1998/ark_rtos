@@ -10895,3 +10895,58 @@ flags 判据与 Linux 的 `GRND_VALID_FLAGS` 一致（`NONBLOCK|RANDOM|INSECURE`
 - 覆盖率：`arkrtos_linux_abi` 并集 97.24%（基线 97.00%）⇒ `COVERAGE-GATE OK`；
 - QEMU：本批**没有新增夹具**（六个号的语义不依赖页表与端口，宿主档跑的是同一份
   `lx_dispatch` 分支），已列进 [Linux可执行文件兼容-系统调用ABI](Linux可执行文件兼容-系统调用ABI.md) §1.1。
+
+## 24. syscall 面续：`readv` / `writev`（2026-11-30）
+
+### 24.1 为什么先拆 core 再做 readv
+
+`readv`/`writev` 的语义必须与 `read`/`write` **逐条一致**：fd 解析（含 `dup2`
+之后 `fd 0..2` 的别名）、控制台读回 EOF、管道阻塞与时间片重放、文件游标推进、
+`-EFAULT` 的部分交付。把这套复制一份进 `readv`，两份实现迟早分叉；所以先把
+`lx_read`/`lx_write` 拆成 `lx_read_body(p_ctx, fd, ua, want, allow_sock)` /
+`lx_write_body(...)`，原系统调用退化成「从 `p_ctx` 取三个参数」的薄包装。
+
+### 24.2 iovec 布局：跟目标机字长走，不做 `#if`
+
+`struct iovec { void *iov_base; size_t iov_len; }` 两个字段都是目标机字长，
+所以实现里只用 `unsigned long[2]` 一次拷出 16 / 8 字节：LA64 上 16 字节，
+ARM EABI 与 RV32 上 8 字节。一份代码吃两种布局，宿主档（32 位）跑的正是
+ARM 的那一版。
+
+### 24.3 先验 fd，再进 iovec 循环（ARM 档用例抓到的一个真偏差）
+
+第一版逐段取 iovec、逐段调本体：一张「全是 0 长度」的 iovec 表会在循环里
+全部 `continue`，于是**坏 fd 也回 0**。调用方拿到 0 只会理解成「读到了 EOF」，
+而 Linux 的 `readv`/`writev` 是 `fdget` 在前、坏 fd 一律 `-EBADF`。ARM 档
+用例（`readv(145, iov, 1)` 坏 fd）第一次跑就红，随后加了 `lx_fd_valid()`
+前置校验：`fd 0..2` 一律合法（有别名落别名、没有就是 EOF/控制台），其余
+必须能在 fd 表里找到。
+
+### 24.4 边界表
+
+| 情形 | 行为 | 理由 |
+|---|---|---|
+| `iovcnt == 0` | 回 0 | Linux 同：没有要传的数据，也不碰 iovec 指针 |
+| `iovcnt < 0` 或 `> 1024` | `-EINVAL` | `UIO_MAXIOV` 是 1024；更大的值只会是调用方的错 |
+| 单段 `len > INT32_MAX` | `-EINVAL`（不截断） | 截断成「合法但不对」的字节数只能靠上层数据比对才发现 |
+| 某段 `len == 0` | 跳过该段，继续下一段 | 0 长度段不是 EOF；当 EOF 会把后面的数据丢掉 |
+| 某段短读/短写 | 立刻停，返回已处理总数 | Linux 也在当段停；继续读后面几段等于把内核放弃的部分补上 |
+| 某段失败且前面已有字节 | 返回已处理数（不吞） | 部分成功就是部分成功，不能因为后一段坏了把前面交付的字节数抹掉 |
+| socket fd | `-ENOSYS` | `lx_sock_read()` 从 `p_ctx` 按 `(fd, buf, len)` 取参，直接复用会把 iovec 指针当缓冲写 |
+
+### 24.5 顺带修掉的宿主用例桩缺陷
+
+`host_copy_from()` / `host_copy_to()` 原来的边界判断是
+`(a < U_BASE) || (len > U_SIZE - (a - U_BASE))`：`a` 远高于窗口基址时
+`U_SIZE - (a - U_BASE)` 无符号回绕成一个巨大的数，于是**窗口外的高地址
+被判成合法**，`memcpy` 从 `g_user` 外面读 —— 用例本意验 `-EFAULT`，实际
+收到段错误。现在先算偏移再比较，低于基址的地址折成必然越界的值。
+
+### 24.6 读数
+
+- 宿主：`LINUX-ABI HOST OK 641 checks, 0 failed`（§23 时 614）；
+  `LINUX-ABI ARM-HOST OK 54 checks, 0 failed`（§23 时 52，新增两条号映射），
+  FILEMAP 档同值；
+- 覆盖率：`arkrtos_linux_abi` 并入并集后的读数按 `python tools/coverage_gate.py`；
+- QEMU：本批**没有新增夹具**，`readv`/`writev` 已列进
+  [Linux可执行文件兼容-系统调用ABI](Linux可执行文件兼容-系统调用ABI.md) §1.1。

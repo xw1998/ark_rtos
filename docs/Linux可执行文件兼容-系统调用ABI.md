@@ -37,7 +37,7 @@ PLV3 空间并跳 `e_entry`（见 [MMU进程模型与ELF装载.md](MMU进程模�
 
 **「静态程序能跑」≠「支持 Linux」。** 第 3 节列的是明确不支持项，一条不含糊。
 
-## 1 支持的系统调用（65 个；60 个有 QEMU 实跑读数，5 个只有号表与宿主断言（`pread64`、`lseek`、`ioctl`、`madvise`、`getrandom`））
+## 1 支持的系统调用（67 个；60 个有 QEMU 实跑读数，7 个只有号表与宿主断言（`pread64`、`lseek`、`ioctl`、`madvise`、`getrandom`、`readv`、`writev`））
 
 编号取 `asm-generic`（LoongArch / RISC-V / ARM64 共用这一套）：
 
@@ -53,6 +53,8 @@ PLV3 空间并跳 `e_entry`（见 [MMU进程模型与ELF装载.md](MMU进程模�
 | 62 | `lseek` | 32 位有符号偏移按 `SET`/`CUR`/`END` 定位（`END` 用 open 时记下的文件大小）；`0..2` 无别名、管道、socket 一律 `-ESPIPE`；落到负位置 `-EINVAL`；结果超出 32 位返回值通道 `-EOVERFLOW`（**不截断**，见 §1.2） | 宿主：`SET 10 -> 10`、`CUR -1`（按 32 位符号扩展）、`0x7FFFFFFF` 顶格成功、再往前 `-EOVERFLOW` |
 | 63 | `read` | `arkrtos_vfs_read_at()` 按 fd 的偏移读 | `read 4 bytes -> 4 ok`（读到 ELF magic） |
 | 64 | `write` | 逐 128 字节 `arkrtos_board_putc` | `hello from the Linux syscall ABI` 正文 |
+| 65 | `readv` | 按 iovec 数组逐段调 `lx_read_body()`（与 `read` 完全同一份语义：fd 解析、标准流别名、控制台 EOF、管道阻塞、文件游标）；**先验 fd 再进 iovec**，坏 fd 一律 `-EBADF`；0 长度段跳过、短读即停、已读字节照回；`iovcnt > 1024` 或单段长度超 `INT32_MAX` 回 `-EINVAL`；socket fd 如实 `-ENOSYS`（网络层的 readv 未做） | 宿主：两段 10+20 读满 30、短读 269、`iovcnt 0 -> 0`、坏 fd `-EBADF`、窗口外 iovec `-EFAULT` |
+| 66 | `writev` | 与 `readv` 对称，逐段调 `lx_write_body()`（控制台整行加锁、管道阻塞、文件写 `-ENOSYS`）；短写即停、已写字节照回；socket fd 如实 `-ENOSYS` | 宿主：两段 `abcdefg` 一次写出、0 长度段跳过、第二段地址非法时回第一段已写 200、坏 fd `-EBADF` |
 | 67 | `pread64` | 按 `pos` 直读、**不改 fd 读游标**（`ld.so` 按段表随机访问同一个文件要用） | 无夹具读数（§1.1） |
 | 93 | `exit` | `arkrtos_thread_exit_code_internal()` | `exit code 7` |
 | 94 | `exit_group` | 同上（单线程程序等价） | 同上 |
@@ -96,8 +98,8 @@ PLV3 空间并跳 `e_entry`（见 [MMU进程模型与ELF装载.md](MMU进程模�
 | 278 | `getrandom` | xorshift64* 填充用户缓冲；`GRND_NONBLOCK`/`RANDOM`/`INSECURE` 三位接受、其余 `-EINVAL`（先判 flags 再判长度，与 Linux 同序）。**是伪随机，不是 CSPRNG**：无熵池、无 `/dev/urandom`、无硬件随机源 | 宿主：16 字节非零、两次调用结果不同、坏 flags `-EINVAL` |
 | 293 | `rseq` | 注册契约（`len` 必须 32、`flags` 必须 0、地址 32 字节对齐、`NULL` 注销）+ `cpu_id_start`/`cpu_id` 写回 0；`rseq_cs` 的两处中止点（信号投递前、tick 抢占前，§8.14） | `rseq register rc = 0 ok` / `cpu_id readback 0 = 0 ok` / `signal aborted the critical section = 1 ok` / `rseq_cs cleared by the abort = 0 ok` / `tick preemption aborted the critical section = 1 ok`（线程档）/ `exit code 57` |
 
-ARM 32 位档另有六个号（`19 lseek` / `54 ioctl` / `63 dup2` / `140 _llseek` /
-`220 madvise` / `384 getrandom`）。其中 `dup2` 与 `_llseek` 的**参数格**与
+ARM 32 位档另有八个号（`19 lseek` / `54 ioctl` / `63 dup2` / `140 _llseek` /
+`145 readv` / `146 writev` / `220 madvise` / `384 getrandom`）。其中 `dup2` 与 `_llseek` 的**参数格**与
 `asm-generic` 那两条不同（`dup2` 没有 flags 格但也**不**像 `dup3` 那样把
 `old==new` 判成 `-EINVAL`；`_llseek` 是 hi/lo 分开传入、64 位结果写进用户内存），
 所以各有独立实现，靠两个内部伪号（4004 `DUP2` / 4005 `LLSEEK`）在号表翻译层
@@ -115,7 +117,7 @@ socket 家族（`198-210`、`242`，共 13 个）见 §8.9：它们在翻译层�
 `asm-generic` 相等 + LA64 板级编译通过」。
 
 `lseek`(62) / `ioctl`(29) / `madvise`(233) / `getrandom`(278) 是 2026-11-30
-补的四个号，目前读数是**宿主 614 条断言**（`LINUX-ABI HOST OK`），**还没有 QEMU
+补的四个号，`readv`(65) / `writev`(66) 同日再补两个，目前读数是**宿主 614 条断言**（`LINUX-ABI HOST OK`），**还没有 QEMU
 串口夹具**：它们的语义不依赖页表与端口，宿主档跑到的是同一份 `lx_dispatch`
 分支。等 A7 板级翻档时一并补夹具（见 [欠账盘点](欠账盘点.md) §六「五续」）。
 

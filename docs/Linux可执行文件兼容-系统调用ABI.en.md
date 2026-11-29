@@ -40,7 +40,7 @@ a purely Linux-ABI static binary with its own `_start`):
 **"A static program runs" is not "Linux is supported".** Section 3 lists what is
 explicitly unsupported.
 
-## 1 Supported syscalls (65; 60 measured on QEMU, 5 table-and-host-assertion only: `pread64`, `lseek`, `ioctl`, `madvise`, `getrandom`)
+## 1 Supported syscalls (67; 60 measured on QEMU, 7 table-and-host-assertion only: `pread64`, `lseek`, `ioctl`, `madvise`, `getrandom`, `readv`, `writev`)
 
 Numbers follow `asm-generic` (shared by LoongArch / RISC-V / ARM64):
 
@@ -56,6 +56,8 @@ Numbers follow `asm-generic` (shared by LoongArch / RISC-V / ARM64):
 | 62 | `lseek` | a signed 32-bit offset with `SET`/`CUR`/`END` (`END` uses the size recorded at open); `0..2` without an alias, pipes and sockets return `-ESPIPE`; a negative position returns `-EINVAL`; a result beyond the 32-bit return channel returns `-EOVERFLOW` (**never truncated**, section 1.2) | host: `SET 10 -> 10`, `CUR -1` (sign-extended from 32 bits), `0x7FFFFFFF` succeeds, one more step `-EOVERFLOW` |
 | 63 | `read` | `arkrtos_vfs_read_at()` at the fd offset | `read 4 bytes -> 4 ok` |
 | 64 | `write` | 128-byte chunks through `arkrtos_board_putc` | the program's own text |
+| 65 | `readv` | walks the iovec array segment by segment through `lx_read_body()` (exactly the same semantics as `read`: fd resolution, standard-stream aliases, console EOF, blocking pipe, file cursor); **the fd is validated before the iovec walk**, so a bad fd is `-EBADF`; zero-length segments are skipped, a short read stops the walk, bytes already delivered are returned; `iovcnt > 1024` or a segment longer than `INT32_MAX` returns `-EINVAL`; a socket fd answers `-ENOSYS` (socket readv is not implemented) | host: 10+20 segments read 30, short read 269, `iovcnt 0 -> 0`, bad fd `-EBADF`, out-of-window iovec `-EFAULT` |
+| 66 | `writev` | the mirror of `readv`, segment by segment through `lx_write_body()` (whole-line console lock, blocking pipe, file write `-ENOSYS`); a short write stops the walk and the bytes already written are returned; a socket fd answers `-ENOSYS` | host: two segments `abcdefg` in one call, zero-length segment skipped, 200 bytes returned when the second segment address is invalid, bad fd `-EBADF` |
 | 67 | `pread64` | read at `pos` **without moving the fd cursor** (what `ld.so` needs to walk a segment table) | no fixture readout (1.1) |
 | 93 | `exit` | `arkrtos_thread_exit_code_internal()` | `exit code 7` |
 | 94 | `exit_group` | same (single-threaded) | same |
@@ -99,8 +101,9 @@ Numbers follow `asm-generic` (shared by LoongArch / RISC-V / ARM64):
 | 278 | `getrandom` | an xorshift64* fill of the user buffer; `GRND_NONBLOCK`/`RANDOM`/`INSECURE` accepted, anything else `-EINVAL` (flags checked before the length, same order as Linux). **It is a PRNG, not a CSPRNG**: no entropy pool, no `/dev/urandom`, no hardware source | host: 16 non-zero bytes, two calls differ, bad flags `-EINVAL` |
 | 293 | `rseq` | registration contract (`len` must be 32, `flags` must be 0, 32-byte aligned address, `NULL` deregisters) plus `cpu_id_start`/`cpu_id` written as 0; the two abort points of `rseq_cs` (before signal delivery, before a tick preemption, section 8.14) | `rseq register rc = 0 ok` / `cpu_id readback 0 = 0 ok` / `signal aborted the critical section = 1 ok` / `rseq_cs cleared by the abort = 0 ok` / `tick preemption aborted the critical section = 1 ok` (thread tier) / `exit code 57` |
 
-The ARM 32-bit profile carries six more numbers (`19 lseek` / `54 ioctl` / `63 dup2` /
-`140 _llseek` / `220 madvise` / `384 getrandom`). `dup2` and `_llseek` have a
+The ARM 32-bit profile carries eight more numbers (`19 lseek` / `54 ioctl` /
+`63 dup2` / `140 _llseek` / `145 readv` / `146 writev` / `220 madvise` /
+`384 getrandom`). `dup2` and `_llseek` have a
 **different argument layout** from their `asm-generic` counterparts (`dup2` has no
 flags cell but also does **not** turn `old==new` into `-EINVAL` the way `dup3`
 does; `_llseek` takes hi/lo separately and writes a 64-bit result into user

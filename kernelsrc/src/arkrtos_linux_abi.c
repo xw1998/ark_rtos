@@ -78,6 +78,8 @@
 #define LX_SYS_READ                 (63u)
 #define LX_SYS_WRITE                (64u)
 #define LX_SYS_PREAD64              (67u)
+#define LX_SYS_READV                (65u)   /* 分散读：iovec 数组，逐段落 lx_read_body */
+#define LX_SYS_WRITEV               (66u)   /* 聚集写：同上，逐段落 lx_write_body */
 #define LX_SYS_PSELECT6             (72u)
 #define LX_SYS_EXIT                 (93u)
 #define LX_SYS_EXIT_GROUP           (94u)
@@ -243,6 +245,8 @@ static const lx_arm_nr_t s_arm_nr[] =
     { 125u, LX_SYS_MPROTECT },
     { 140u, LX_SYS_LLSEEK },        /* _llseek(fd,hi,lo,ures,whence) */
     { 144u, LX_SYS_MSYNC },
+    { 145u, LX_SYS_READV },
+    { 146u, LX_SYS_WRITEV },
     { 180u, LX_SYS_PREAD64 },
     { 192u, LX_SYS_MMAP2_PG },
     { 220u, LX_SYS_MADVISE },
@@ -5983,17 +5987,18 @@ static int32 lx_madvise(void *p_ctx)
     return -LX_EINVAL;
 }
 
-static int32 lx_read(void *p_ctx)
+/* read 的本体：一次「fd + 用户缓冲 + 长度」，不再从 p_ctx 里取参数。
+ * 抽出它的唯一原因是 readv：分散读要把同一个 fd 上的 N 段连续读出来，
+ * 而每段的语义必须与 read 完全一致（fd 解析、标准流别名、控制台 EOF、
+ * 管道阻塞、文件游标推进），复制一份就等于养两份迟早分叉的实现。
+ *
+ * allow_sock=0 时 socket fd 回 -ENOSYS：readv 的参数格是 (fd, iov, cnt)，
+ * 而 lx_sock_read() 是从 p_ctx 里按 (fd, buf, len) 读参数的，直接复用会把
+ * iovec 指针当成缓冲写 —— 那种「看着成功、写坏了别人的内存」的路径宁可
+ * 明确拒绝。socket 的 readv 等网络层自己实现。 */
+static int32 lx_read_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
+                          uint32 allow_sock)
 {
-#if (ARKRTOS_USE_LINUX_SOCKET == 1)
-    if(lx_sock_armed() != 0u)
-    {
-        return lx_sock_read(p_ctx);
-    }
-#endif
-    int32  fd   = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
-    unsigned long ua = ARKRTOS_SVC_ARG(p_ctx, 1u);
-    uint32 want = ARKRTOS_SVC_ARG(p_ctx, 2u);
     uint8  buf[LX_IO_CHUNK];
     uint32 done = 0u;
     int32  idx;
@@ -6019,6 +6024,10 @@ static int32 lx_read(void *p_ctx)
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     if(s_fd[idx].kind == LX_FD_SOCKET)
     {
+        if(allow_sock == 0u)
+        {
+            return -LX_ENOSYS;
+        }
         return lx_sock_read(p_ctx);
     }
 #endif
@@ -6083,6 +6092,19 @@ static int32 lx_read(void *p_ctx)
     return (int32)done;
 }
 
+static int32 lx_read(void *p_ctx)
+{
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    if(lx_sock_armed() != 0u)
+    {
+        return lx_sock_read(p_ctx);
+    }
+#endif
+    return lx_read_body(p_ctx, (int32)ARKRTOS_SVC_ARG(p_ctx, 0u),
+                        ARKRTOS_SVC_ARG(p_ctx, 1u),
+                        ARKRTOS_SVC_ARG(p_ctx, 2u), 1u);
+}
+
 /* fd 1/2（以及 dup 出来的控制台引用）的写：整次 write 独占控制台。
  * 内核日志（[LA64U] ...）拿的是同一把锁，于是用户的一行不会被切成两截。
  * 之前逐字节直写 board_putc、不拿锁，子进程的 COW 日志能插在
@@ -6130,17 +6152,11 @@ static int32 lx_console_out(unsigned long ua, uint32 want)
     return (int32)want;
 }
 
-static int32 lx_write(void *p_ctx)
+/* write 的本体，理由与 lx_read_body() 相同（writev 要复用同一份语义：
+ * 控制台整行加锁、管道阻塞、文件写 -ENOSYS）。 */
+static int32 lx_write_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
+                           uint32 allow_sock)
 {
-#if (ARKRTOS_USE_LINUX_SOCKET == 1)
-    if(lx_sock_armed() != 0u)
-    {
-        return lx_sock_write(p_ctx);
-    }
-#endif
-    int32  fd   = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
-    unsigned long ua = ARKRTOS_SVC_ARG(p_ctx, 1u);
-    uint32 want = ARKRTOS_SVC_ARG(p_ctx, 2u);
     int32  idx;
 
     if((fd >= 0) && (fd <= 2))
@@ -6164,6 +6180,10 @@ static int32 lx_write(void *p_ctx)
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     if(s_fd[idx].kind == LX_FD_SOCKET)
     {
+        if(allow_sock == 0u)
+        {
+            return -LX_ENOSYS;
+        }
         return lx_sock_write(p_ctx);
     }
 #endif
@@ -6183,6 +6203,191 @@ static int32 lx_write(void *p_ctx)
         return -LX_EBADF;
     }
     return lx_pipe_write(p_ctx, idx, ua, want);
+}
+
+static int32 lx_write(void *p_ctx)
+{
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    if(lx_sock_armed() != 0u)
+    {
+        return lx_sock_write(p_ctx);
+    }
+#endif
+    return lx_write_body(p_ctx, (int32)ARKRTOS_SVC_ARG(p_ctx, 0u),
+                         ARKRTOS_SVC_ARG(p_ctx, 1u),
+                         ARKRTOS_SVC_ARG(p_ctx, 2u), 1u);
+}
+
+/* readv / writev(65/66)：iovec 数组逐个落到上面两个本体上。
+ *
+ * iovec 的布局跟着目标 ABI 走，不是编译机：`struct iovec { void *iov_base;
+ * size_t iov_len; }`，两个字段都是目标机的字长，所以这里用 `unsigned long`
+ * 两块拼——LA64 上是 16 字节、ARM EABI 与 RV32 上是 8 字节，与
+ * arkrtos_copy_from_user 的字节拷贝天然对齐，不发散成两套代码。
+ *
+ * 语义按 Linux 的 readv/writev：
+ *   - iovcnt == 0 → 0；iovcnt < 0 或 > LX_IOV_MAX → -EINVAL（Linux 的
+ *     UIO_MAXIOV 是 1024，这里同样 1024：更大的值只会是调用方的错）；
+ *   - 逐段调用本体，**遇到短读/短写立刻停**，返回已处理总数；
+ *   - 某段失败时，若前面已有字节则返回已处理数（不吞掉），否则回该错误；
+ *   - 单段长度为 0 时跳过（Linux 也是这样，不把 0 长度段当 EOF）。
+ *     「0 长度段跳过」与「短读即停」并不矛盾：前者是本段没数据要传，
+ *     后者是内核这一侧给不满了。
+ */
+#define LX_IOV_MAX                  (1024u)
+
+/* fd 先验一遍再进 iovec 循环：Linux 的 readv/writev 是 fdget 在前，坏 fd
+ * 一律 -EBADF —— 不管 iovec 里有没有长度。若不先验，一张「全是 0 长度」的
+ * 表会直接回 0（本实现逐段取 iovec、0 长度段跳过），把坏 fd 伪装成成功，
+ * 调用方拿到 0 就以为读到了 EOF。 */
+static int32 lx_fd_valid(int32 fd)
+{
+    if((fd >= 0) && (fd <= 2))
+    {
+        return 0;       /* 标准流：有别名落到别名，没有就是 EOF / 控制台 */
+    }
+    return (lx_fd_find(fd) < 0) ? -LX_EBADF : 0;
+}
+
+/* 从用户态取第 i 个 iovec。返回 0 成功、-1 失败（调用方给 -EFAULT）。 */
+static int32 lx_iov_get(unsigned long uvec, uint32 i, unsigned long *p_base,
+                        unsigned long *p_len)
+{
+    unsigned long pair[2];
+
+    if(arkrtos_copy_from_user(pair,
+                              (const void *)(unsigned long)
+                                  (uvec + ((unsigned long)i *
+                                           (2ul * (unsigned long)sizeof(unsigned long)))),
+                              (uint32)(2u * sizeof(unsigned long))) != 0)
+    {
+        return -1;
+    }
+    *p_base = pair[0];
+    *p_len  = pair[1];
+    return 0;
+}
+
+static int32 lx_readv(void *p_ctx)
+{
+    int32  fd   = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long uvec = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    int32  cnt  = (int32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    int32  total = 0;
+    int32  i;
+
+    if(cnt == 0)
+    {
+        return 0;
+    }
+    if((cnt < 0) || ((uint32)cnt > LX_IOV_MAX))
+    {
+        return -LX_EINVAL;
+    }
+    if(uvec == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    {
+        int32 vrc = lx_fd_valid(fd);
+
+        if(vrc != 0)
+        {
+            return vrc;
+        }
+    }
+    for(i = 0; i < cnt; i++)
+    {
+        unsigned long base = 0ul;
+        unsigned long len  = 0ul;
+        int32 rc;
+
+        if(lx_iov_get(uvec, (uint32)i, &base, &len) != 0)
+        {
+            return (total > 0) ? total : -LX_EFAULT;
+        }
+        if(len == 0ul)
+        {
+            continue;
+        }
+        if(len > 0x7FFFFFFFul)
+        {
+            /* 单段长度超过 int32 返回值能表达的上限：不截断（截断成
+             * 「合法但不对」的字节数只能靠上层数据比对才发现），直接拒。 */
+            return (total > 0) ? total : -LX_EINVAL;
+        }
+        rc = lx_read_body(p_ctx, fd, base, (uint32)len, 0u);
+        if(rc < 0)
+        {
+            return (total > 0) ? total : rc;
+        }
+        total += rc;
+        if((uint32)rc < (uint32)len)
+        {
+            break;              /* 短读：后面几段不再读（Linux 同） */
+        }
+    }
+    return total;
+}
+
+static int32 lx_writev(void *p_ctx)
+{
+    int32  fd   = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long uvec = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    int32  cnt  = (int32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    int32  total = 0;
+    int32  i;
+
+    if(cnt == 0)
+    {
+        return 0;
+    }
+    if((cnt < 0) || ((uint32)cnt > LX_IOV_MAX))
+    {
+        return -LX_EINVAL;
+    }
+    if(uvec == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    {
+        int32 vrc = lx_fd_valid(fd);
+
+        if(vrc != 0)
+        {
+            return vrc;
+        }
+    }
+    for(i = 0; i < cnt; i++)
+    {
+        unsigned long base = 0ul;
+        unsigned long len  = 0ul;
+        int32 rc;
+
+        if(lx_iov_get(uvec, (uint32)i, &base, &len) != 0)
+        {
+            return (total > 0) ? total : -LX_EFAULT;
+        }
+        if(len == 0ul)
+        {
+            continue;
+        }
+        if(len > 0x7FFFFFFFul)
+        {
+            return (total > 0) ? total : -LX_EINVAL;
+        }
+        rc = lx_write_body(p_ctx, fd, base, (uint32)len, 0u);
+        if(rc < 0)
+        {
+            return (total > 0) ? total : rc;
+        }
+        total += rc;
+        if((uint32)rc < (uint32)len)
+        {
+            break;              /* 短写：Linux 也在这里停 */
+        }
+    }
+    return total;
 }
 
 static int32 lx_clock_gettime(void *p_ctx)
@@ -10192,6 +10397,12 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         break;
     case LX_SYS_WRITE:
         rc = lx_write(p_svc_ctx);
+        break;
+    case LX_SYS_READV:
+        rc = lx_readv(p_svc_ctx);
+        break;
+    case LX_SYS_WRITEV:
+        rc = lx_writev(p_svc_ctx);
         break;
     case LX_SYS_PREAD64:
         rc = lx_pread64(p_svc_ctx);

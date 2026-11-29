@@ -6797,3 +6797,62 @@ readahead or reclaim, so "doing something" keyed on the length would be wrong.
   page tables nor on the port, and the host tier runs the same `lx_dispatch`
   branches); listed in
   [Linux ABI](Linux可执行文件兼容-系统调用ABI.en.md) section 1.1.
+
+## 24. Syscall surface continued: `readv` / `writev` (2026-11-30)
+
+### 24.1 Why the core split comes first
+
+`readv`/`writev` must match `read`/`write` line by line: fd resolution (including
+`fd 0..2` aliases after `dup2`), console reads returning EOF, blocking pipe with
+tick replay, file cursor advance, partial delivery on `-EFAULT`. Copying that into
+`readv` guarantees two implementations that drift apart, so `lx_read`/`lx_write`
+were first split into `lx_read_body(p_ctx, fd, ua, want, allow_sock)` /
+`lx_write_body(...)`, leaving the syscalls as thin wrappers that pull three
+arguments out of `p_ctx`.
+
+### 24.2 iovec layout follows the target word size, with no `#if`
+
+`struct iovec { void *iov_base; size_t iov_len; }` has two target-word-sized
+fields, so the implementation copies `unsigned long[2]` in one go: 16 bytes on
+LA64, 8 bytes on ARM EABI and RV32. One code path, two layouts -- and the host tier
+(32-bit) exercises exactly the ARM one.
+
+### 24.3 Validate the fd before walking the iovec (a real deviation the ARM tier caught)
+
+The first version walked the iovec and called the body per segment: a table of
+all-zero lengths hit `continue` for every entry, so **a bad fd returned 0**. The
+caller reads that as "EOF", while Linux's `readv`/`writev` do `fdget` first and
+return `-EBADF`. The ARM tier (`readv(145, iov, 1)` on a bad fd) went red on the
+first run; `lx_fd_valid()` now runs up front: `fd 0..2` are always valid (alias if
+present, EOF/console otherwise) and anything else must exist in the fd table.
+
+### 24.4 Edge table
+
+| Case | Behaviour | Why |
+|---|---|---|
+| `iovcnt == 0` | 0 | same as Linux: nothing to move, and the iovec pointer is not touched |
+| `iovcnt < 0` or `> 1024` | `-EINVAL` | `UIO_MAXIOV` is 1024; anything larger is caller error |
+| a segment `len > INT32_MAX` | `-EINVAL` (never truncated) | a truncated "legal but wrong" count can only be found by comparing data upstream |
+| a segment `len == 0` | skip it, continue | a zero-length segment is not EOF; treating it as EOF would drop later data |
+| a short read/write | stop right there, return the total | Linux stops at that segment too; continuing would invent data the kernel refused |
+| a failing segment after bytes were moved | return the amount moved | partial success is partial success; the delivered count must not be erased |
+| socket fd | `-ENOSYS` | `lx_sock_read()` reads `(fd, buf, len)` out of `p_ctx`; reusing it would treat the iovec pointer as a buffer |
+
+### 24.5 A host harness bug fixed along the way
+
+`host_copy_from()` / `host_copy_to()` checked
+`(a < U_BASE) || (len > U_SIZE - (a - U_BASE))`: for an address far above the
+window base, `U_SIZE - (a - U_BASE)` wraps unsigned into a huge number, so an
+**out-of-window high address was accepted** and `memcpy` read outside `g_user` --
+a test that meant to check `-EFAULT` segfaulted instead. The offset is now computed
+first and addresses below the base fold into a value that always fails.
+
+### 24.6 Readings
+
+- Host: `LINUX-ABI HOST OK 641 checks, 0 failed` (614 in section 23);
+  `LINUX-ABI ARM-HOST OK 54 checks, 0 failed` (52 in section 23, plus two numbering
+  assertions), FILEMAP tier identical;
+- Coverage: see `python tools/coverage_gate.py` for the merged `arkrtos_linux_abi`
+  figure;
+- QEMU: **no new fixture** in this batch; `readv`/`writev` are listed in
+  [Linux ABI](Linux可执行文件兼容-系统调用ABI.en.md) section 1.1.
