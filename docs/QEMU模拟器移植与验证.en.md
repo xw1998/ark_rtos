@@ -6274,3 +6274,339 @@ watermark, full watermark — each of which must fail; the good log and the
   trap stack, upgrading "watermark diagnostics" to "overflow faults immediately";
 - VFP/NEON context save;
 - ARM EABI sections + musl dynamic loading.
+
+## 20. Cortex-A7 per-task page tables: narrowing "a user task can read and write all physical memory" to one page
+
+### 20.1 Why (the debt, verbatim)
+
+With `ARKRTOS_USE_PRIV` on, a user task does run in `User(0x10)` and can only enter the
+kernel through SVC — but it can still **read and write the entire physical address
+space**. This target (`example/qemu_imx6ull_ark`) never enables the MMU: addresses are
+physical addresses and there is no AP check anywhere. `User` decides *who* accesses, not
+*where*. A single `ldr r0,[r1]` aimed at kernel `.data`, at another task's stack, or at
+UART MMIO is a legal access.
+
+In an aviation-grade system that is unacceptable: tasks trampling each other, user mode
+rewriting kernel data, user mode poking peripheral registers — any one of them turns
+"time/space isolation" into an empty phrase. This section closes it.
+
+### 20.2 Mechanism: identity-mapped kernel table + one AP-adjusted copy per task
+
+1. **Turn the MMU on (only when `ARKRTOS_USE_MMU_PER_TASK=1`)**: `main()` calls
+   `a7_mmu_init()` (`arkrtos_a7_platform.c`) right after `arkrtos_port_board_init()` and
+   before any task starts. The kernel L1 table identity-maps 4 GB in three ranges:
+   `0x00000000..0x7FFFFFFF` device (XN, non-cacheable),
+   `0x80000000..0x9FFFFFFF` normal memory (WB-WA, executable),
+   `0xA0000000..0xFFFFFFFF` device. **Identity** is the point: enabling the MMU changes
+   no address, so the next instruction still fetches; only permission bits can bite.
+   Only `SCTLR.M` is set; I-cache / D-cache / branch prediction stay off (same M1
+   discipline: every extra bit is one more variable).
+2. **One L1 table per task**: `a7_mmu_task_table_build(tid)` copies the kernel table
+   entry by entry and rewrites permissions:
+   - all 4096 entries become `SEC_AP_PL1_ONLY` (PL1 only; PL0 access = permission abort);
+   - the image range `[CHIP_FLASH_BASE, +CHIP_FLASH_SIZE)` becomes `SEC_AP_PL0_RO`
+     (PL1+PL0 read-only: user mode can fetch and read constants, not write);
+   - the 1 MiB section holding the task's registered page gets an L2 table: all 256
+     small-page entries PL1-only, only that one page `PG_AP_FULL` (PL0 read/write).
+   Tables live in `.bss` (32×16 KB L1 + 32×1 KB L2 = 544 KB, fits `KERNEL_RAM`), and the
+   **page tables themselves are PL1**: a user task can neither read nor edit them.
+3. **Two switch hooks**: `a7_switch_inline()` (switching to the task about to resume) and
+   the exit of `a7_trap_c()` (settle the schedule, then return). "Load whose table" and
+   "return whose frame" must be paired, otherwise you restore B's frame with A's table.
+   Switching = write TTBR0 → `DSB` → `TLBIALL` → `DSB` → `ISB`.
+4. **The user stack moves**: the old scheme put the user stack top at the trap frame base
+   (frame and user stack in the same memory). Once that memory is PL0-writable it is a
+   **privilege-escalation channel**: the user rewrites the CPSR saved in its own frame
+   and one `msr spsr_cxsf` gets back to SVC mode. Now the frame stays on the kernel stack
+   (PL1 only) and the user stack moves to the tail of the user page
+   (`a7_mmu_user_stack_top(tid)`); `a7_first_entry_fixup()` branches per task.
+5. **Where the user page comes from**: the `.userram` section (`link.ld.in`) sits at the
+   head of the `SLOT_RAM` pool, `NOLOAD` (no image bytes; `main()` zeroes it before the
+   scheduler starts). `SLOT_RAM` rather than `SHARE_RAM`: the latter's last 512 bytes are
+   the crash-log partition, so a second page there would hand the user task a writable
+   crash log. Not `KERNEL_RAM` either: `arkrtos_kernel_ptr_ram_ok()` rejects kernel RAM
+   outright, so SVC argument blocks and print buffers would fail validation. The linker
+   asserts `__userram_end <= SLOT_RAM_BASE + SLOT_RAM_TOTAL`.
+6. **No silent degradation**: a user task without a registered page falls back to the
+   kernel table and prints **once**
+   `[a7] mmu: task N has no user page -> kernel table (isolation off for it)`, so the
+   reading shows it, and the gate routes on the `mmu on=` banner.
+
+### 20.3 Permissions per user task
+
+| Physical region | That user task's permission |
+| --- | --- |
+| Image range `[CHIP_FLASH_BASE, +CHIP_FLASH_SIZE)` | PL0 read-only, executable (fetch + constants) |
+| Its one registered 4 KB page | PL0 read/write (line buffer, counters, user stack) |
+| Kernel `.data`/`.bss`/trap stacks/page tables | PL1 only (PL0 access = DABT, fsr = permission) |
+| Another task's page, other `SLOT_RAM` windows | PL1 only |
+| Peripheral MMIO (UART/GIC/GPT) | PL1 only |
+
+### 20.4 Measured readings (2026-11-30, 15 s, PRIV=1 MMU=1, `-icount shift=3`)
+
+```
+[ark] tstack a=80208960 b=80209960 u=8020A960 f=8020B960 idle=80207960
+[ark] mmu on=1 u=809F1000 f=809F0000 kmark=80202030 slot_base=809F0000 slot_total=00010000
+[U] round=0 mode=user ms=16
+[F] enter pass=1
+
+[A7 FAULT] task=4 kind=4 pc=8000BBC0 psr=60000010 lr=8000BBB0 usp=809F0FF0 fsr=0000000D far=80202030
+[F] pass=2 udf
+
+[A7 FAULT] task=4 kind=1 pc=8000BC98 psr=60000010 lr=8000BC98 usp=809F1000
+[F] alive pass=3
+[K] svc_user=7 svc_u=3 tstk_u=188 svc_f=4 tstk_f=248 faults=2 f_pass=2 u_round=1
+```
+
+Reading it line by line:
+
+- `u=809F1000` / `f=809F0000`: each user task owns one page of the `SLOT_RAM` pool,
+  4 KB aligned, distinct; `kmark=80202030` is in kernel RAM (from
+  `KERNEL_RAM_BASE=0x80202000`) and below `slot_base`.
+- First `[A7 FAULT]`: **kind=4 (DABT)**, `far=80202030` exactly equal to `kmark` — the
+  fault *is* task_f's user-mode read of kernel `.data`, not some stray pointer;
+  `fsr=0000000D` is a **permission fault (section)**, not a translation fault (which
+  would mean the mapping was never built). `usp=809F0FF0` shows the user stack really is
+  at the page tail (16 bytes below 0x809F1000).
+- Second `[A7 FAULT]`: kind=1 (UNDEF); `udf #0` was caught and the task restarted.
+- `[F] alive pass=3`: after two recoveries the task is still running.
+- `[K]` (read by the kernel side, since the user task cannot read kernel `.bss`):
+  `svc_u` grows per round, `tstk_u=188` (the user task's trap-stack watermark),
+  `faults=2`, `f_pass=2`.
+
+### 20.5 Gate criteria (`judge_priv` in `tools/qemu_a7_kernel_gate.py`)
+
+1. The `[ark] mmu` banner must exist; both user pages must be 4 KB aligned, distinct, and
+   inside `[slot_base, slot_base+slot_total)`; `kmark` must lie in
+   `[0x80202000, slot_base)` (really in kernel RAM, and not inside the user-writable pool);
+2. at least 3 `[K]` rows: `svc_user`/`svc_u`/`u_round` monotonic, final `svc_u` ≥
+   2×(rounds-1), the window maximum of `tstk_u`/`tstk_f` inside (0, 4096), `faults` never
+   decreasing and ending at 2, `f_pass` ∈ {2, 3}, and final `u_round` ≥ `[U]` rows - 1;
+3. exactly 2 `[A7 FAULT]` rows, kinds 4 then 1, both psr mode bits `0x10`, same task; the
+   DABT row must have `far == kmark` and `fsr` low nibble ∈ {0xD, 0xF} (permission fault);
+4. exactly one `[F] enter pass=1`, one `[F] pass=2 udf`, at least 2 `[F] alive pass=3`;
+   with page tables on, `no fault on kmark read` must not appear;
+5. when the MMU is off (`mmu on=0`) the "no isolation" reading is judged honestly:
+   exactly one `no fault on kmark read`, one UNDEF `[A7 FAULT]`, final `faults` = 1.
+
+Self-check (`self_check()`) gains 25 degradations: missing banner, unaligned/duplicate/
+out-of-pool user page, out-of-range `kmark`, missing `[K]`, stalled `svc_u`, watermark
+zero/full, short `faults`, missing DABT, reversed kind order, wrong `far`, `fsr` being a
+translation fault, `no fault` present while tables are on, absent while off — each must be
+judged red.
+
+### 20.6 Boundaries (what this must not be read as)
+
+1. **No ASID reuse**: every switch does `TLBIALL`, so a user↔kernel round trip flushes the
+   whole TLB (tens of microseconds on real silicon). A correctness-first trade-off, not an
+   impossibility; reducing it needs per-task ASIDs and `TLBIASID`.
+2. **User code and kernel `.text` share one read-only region**: a user task can jump into
+   kernel code (read-only, cannot modify). True per-image executable windows need the ELF
+   loader to plan a range per image.
+3. **4 KB granularity**: other pages in the same 1 MiB section stay PL1-only and only the
+   registered page is granted to PL0, so neighbours are safe; but a task can register only
+   **one** page today — there is no multi-region (`.text`/`.rodata`/`.data`/`.bss`) policy.
+4. **`.userram` is a fixed QEMU-side placement**: it sits at the head of the `SLOT_RAM`
+   pool with a linker assertion on the upper bound; on real hardware the image loader puts
+   the user page into that image's own `SLOT_RAM` window. This section only proves the
+   mechanism.
+5. **No guard page**: pages below the user page are PL1-only (PL0 access aborts), so a
+   user stack overflow **aborts immediately** instead of trampling a neighbour — but the
+   kernel-side trap stacks still have no guard page and rely on the §19 watermark.
+6. **Only `SCTLR.M` is set**: D-cache / I-cache remain off; that is the M1 discipline
+   carried forward, not a conclusion of this section.
+
+### 20.7 Next
+
+- ~~VFP/NEON context save~~ — **done**, see §21;
+- multi-region permissions for the user page (map `.text`/`.rodata`/`.data` separately);
+- ASIDs and `TLBIASID`, cutting the switch cost from "full TLB flush" to "flush by ASID".
+
+## 21. Cortex-A7 VFP context save: closing "two tasks share one register file"
+
+### 21.1 Why (the debt, verbatim)
+
+`docs/已知限制` row A7 item ④ reads: "no VFP/NEON context save (board
+`ARKRTOS_USE_FPU=0`); User tasks cannot use floating point". Unpacked, this is a
+**correctness** gap rather than a missing feature:
+
+- `s0-s31` is the *only* physical register file on the core and it does not follow the
+  task. A-profile VFP has no M-profile style lazy stacking on exception entry — whoever
+  switches must move it;
+- not moving it does not crash, it **silently corrupts numbers**: task A parks an
+  intermediate in `s13`, is switched out; task B computes into the same registers; A comes
+  back and reads B's garbage from `s13`. The symptom looks exactly like memory corruption
+  ("logic is right, readings are randomly wrong") while the root cause is different, so
+  debugging it as a memory bug is a dead end;
+- this port compiles with `-mfloat-abi=soft` (all floating point through software
+  helpers), so the compiler never emits VFP code and the gap stays invisible — until any
+  task uses VFP (a library memcpy variant, or hand-written assembly) and it becomes a real
+  defect. An aviation-grade RTOS cannot lean on "we don't use it today": either the
+  feature is off by default, or it has to be real.
+
+### 21.2 Mechanism: one 33-word per-task FP area + two switch exits
+
+1. **Switch**: `ARKRTOS_USE_A7_FPU` (`features.h` default 0, board header repeats the
+   default 0, `config/kconfig/Kconfig.features` has `depends on ARKRTOS_USE_PRIV` and
+   `default n`). The demo Makefile uses `FPU ?= $(PRIV)` so "user-mode build = everything
+   on" is an executable discipline; **turning it off keeps behaviour byte-for-byte
+   identical** (the PRIV=0 build was re-run and matches the pre-change output).
+2. **Assembly half** (`arkrtos_context.S`, wrapped in `#if (ARKRTOS_USE_A7_FPU == 1)`):
+   - `a7_fp_save(uint32 *p)`: `vstmia p, {s0-s31}` + `vmrs r1, fpscr` + `str r1,[p,#128]`;
+   - `a7_fp_restore(const uint32 *p)`: `vldmia` + `vmsr fpscr`;
+   - `a7_fp_hw_init()`: `CPACR` (CP15 `c1,c0,2`) grants CP10/CP11 full access → `isb`
+     → `FPEXC.EN` → `isb`. **Both steps are required**: CPACR only "allows access to the
+     coprocessor"; the unit's master switch is `FPEXC.EN`, and with only the first step the
+     very first VFP instruction still UNDEFs. It lives in assembly rather than C because
+     `-mfloat-abi=soft` neither generates VFP instructions nor emits a `.fpu` directive for
+     us, and each C inline-asm site would have to spell `.fpu vfpv4` itself (the fixture
+     does exactly that, see `fp_load8` in `main.c`).
+3. **Storage** (`arkrtos_port.c`): `s_fp_save[ARKRTOS_TASK_MAX_NUM][33]`, 8-byte aligned;
+   33 = `s0..s31` (128 bytes) + `FPSCR`. With four tasks that is 4×132 bytes — negligible;
+   even 32 tasks is only 4224 bytes.
+4. **Handover point**: `a7_fp_switch(prev, next)` is called at **both** switch exits, at
+   exactly the same point as the trap-stack sync and the MMU table load:
+   - `a7_switch_inline()`: `prev` is read **before** `arkrtos_sched_activate()` (activate
+     rewrites `current_task_id`, so a later read no longer knows whose state is still in
+     the registers); `next` is `arkrtos_current_task_id` after activate;
+   - `a7_trap_c()`: `prev` captured on entry (traps can switch tasks too: SVC blocking,
+     fault recovery), handover at the exit settlement, before stack-select / table-load.
+   Both paths obey one rule: **the frame we return, the trap stack we load, the page table
+   we load and the FP state we load are updated as a group**. When `prev == next` (the
+   scheduler picked the same task) the helper returns immediately — save-then-restore is
+   an identity, but it would move 33 words for nothing and, worse, would write the
+   fault-point state back into a slot that fault recovery had just cleared.
+5. **Fault-recovery semantics**: after a successful `a7_user_fault_recover()` the port sets
+   `s_fp_reset_tid = tid`; the next real switch away from that task **does not save** the
+   `s0-s31` of the fault instant — the slot stays zeroed, so a task restarted from its entry
+   sees reset values instead of the half-finished intermediates it died with.
+6. **Fixture** (`main.c`, `#if PRIV && A7_FPU`): two **privileged** tasks (they do not take
+   user pages and do not feed the user-mode judgments; priorities 14/15):
+   - `task_v` writes `s0..s7` with round-derived values (`0x5A5A0000 + (round<<8) + i`,
+     different every round) → sleeps 300 ms → reads them back word by word →
+     `[V] round=N ok` or `[V] round=N BAD i=.. want=.. got=..`;
+   - `task_w` writes garbage into the same registers every round
+     (`0xDEAD0000 + (round<<8) + i`) → `[W] clobber round=N` → sleeps 250 ms.
+   The staggered periods (300 vs 250) guarantee that W wakes at least once inside V's sleep
+   window and **really wrote the registers**; a `[V] ok` without any W row would be a
+   vacuous check, so the gate judges both sides.
+
+### 21.3 Measured readings (2026-11-30, 25 s, PRIV=1 MMU=1 FPU=1, `-icount shift=3`)
+
+```
+[ark] fpu on=1 v=5 w=6
+[W] clobber round=0
+[W] clobber round=1
+[V] round=0 ok
+[W] clobber round=2
+[V] round=1 ok
+...
+[V] round=9 ok
+```
+
+Reading it:
+
+- consecutive `[V] round=N ok` with no `BAD`: after "switched out → W scribbles → switched
+  back", V's `s0..s7` are still **word for word** its own eight values — that is the hard
+  evidence that the state was actually handed over;
+- more `[W] clobber` rows than `[V] ok` rows, interleaved: the check window really had
+  someone writing the same registers, so `[V] ok` is not vacuous;
+- `got=` only appears on a BAD line — on the healthy run not a single word is reprinted.
+
+**Counter-test (mandatory, otherwise "all ok" may just mean the fixture is inert)**: add a
+`return` as the first line of `a7_fp_switch()` (nothing else changed), rebuild the same
+`main.c` and run it; `[V]` immediately becomes
+
+```
+[V] round=0 BAD i=0 want=5A5A0000 got=DEAD0100
+[V] round=1 BAD i=0 want=5A5A0100 got=DEAD0200
+... (22 BAD rows in 25 s)
+```
+
+`got` is exactly task_w's `0xDEAD..` sequence — the fixture catches "switch did not hand
+over the state", not some unrelated failure. The `return` was removed and the image rebuilt
+right after; no experiment switch is left in the source.
+
+### 21.4 Gate criteria (`judge_priv` in `tools/qemu_a7_kernel_gate.py`)
+
+- with `[ark] fpu on=1`: the banner must carry two distinct `v=`/`w=` task ids; `[V]
+  round=N ok` ≥ `MIN_V_ROUNDS`(5); **not a single BAD**; `[W] clobber round=N` ≥
+  `MIN_W_ROUNDS`(5);
+- with `[ark] fpu on=0`: neither `[V]` nor `[W]` rows may appear — this is what stops
+  "off" from being read as "on";
+- the synthetic-log self-check (`self_check()`) gains five degenerations that must each go
+  red: missing `[ark] fpu` banner, a `[V] ... BAD` row, too few `[V] ok` rows, too few
+  `[W]` rows (no clobberer), and `[V]` rows while `fpu on=0`.
+
+### 21.5 Boundaries (what this must not be read as)
+
+1. **Whole VFP state only**: no lazy stacking (33 words moved unconditionally on every
+   switch — Linux's `TIF_NEED_FPU` laziness is not reproduced) and no separate NEON
+   accounting — `d0-d15` alias `s0-s31` so saving `s0-s31` covers them, but **`d16-d31`
+   (the NEON upper half) is not covered**; this port does not use the NEON data path.
+2. **Save/restore only, not "may a user task use floating point"**: CPACR grants CP10/CP11
+   to PL0 and PL1 (`0xF << 20`), so user tasks can use VFP too. Narrowing it to
+   "privileged only" means flipping the CPACR PL0 bits per task — separate work (same
+   layer as the §20 page permissions, but CPACR is not in the page tables).
+3. **`FPSCR` is saved/restored as-is**, including exception flags and rounding mode. That is
+   the correct choice ("do not leak the previous task's FP exception state into the next
+   task"), but it also means **no stop-the-machine diagnostics**: FP exceptions
+   (INV/OVF/DIV0) do not trap by default; the flags just accumulate in `FPSCR`.
+4. **FPU power-up point = `arkrtos_port_irq_init()`**, before the first task runs. No VFP
+   instruction may execute before it — the boot path (`start.S`) never touches floating
+   point.
+5. **The fixtures are privileged tasks**: their readings prove "the switch hands the state
+   over", **not** "a user task may use floating point". The latter needs item 2 above.
+
+### 21.6 Next
+
+- per-task CPACR narrowing (may a user task use FP at all — same layer as §20 permissions);
+- `d16-d31` (NEON upper half) and lazy loading (`TIF_NEED_FPU` style);
+- FP exception trapping (`FPSCR` enable bits), upgrading "silent wrong numbers" to "fault
+  on the spot".
+
+### 21.7 A real defect caught while wrapping up: non-reentrant console `putc` drops bytes (2026-11-30)
+
+**Symptom**: with the VFP fixtures in place, a full gate run intermittently failed the
+`imx6ul-user` tier on "`[U] ... ms=` sequence is not monotonic". The raw serial text read:
+
+```
+[U] round=31 mode=user ms=6004[W] clobber round=62
+```
+
+`16004` came out as `6004`: the leading `1` and the trailing `\n` were dropped and the
+`[W]` line ran on. This was **a lost serial byte**, not a time regression (15488 < 16004 <
+16520 — the value itself is consistent).
+
+**Root cause**: `arkrtos_board_putc()` in `board/imx6ull_100ask/arkrtos_board.c` used to
+write UTXD then spin a fixed 2000 iterations to "guess" the timing, with the write outside
+any critical section. With two writers (the user task's SVC print path plus `task_w`/
+`task_v` writing directly) the latter overwrote UTXD before the former's character had
+shifted out — a dropped byte. The file header also claimed "QEMU does not set TDRE", which
+is also wrong: after configuring UCR2/UCR3 at boot we measured `USR1=0x00006040` (bit14
+TDRE, bit13, bit6 TC all set) — **QEMU does set TDRE**.
+
+**Fix** (localized to the board layer, shared by both tiers):
+
+1. `putc` now **polls `USR1.TDRE` (bit14)** until the transmitter is ready before writing,
+   instead of guessing with a fixed spin; a bounded fallback (200000 tries, then the old
+   2000-iteration spin) keeps output going if the status bit ever stops being set — slow
+   rather than lossy.
+2. The "ready check → write UTXD" pair is wrapped in
+   `arkrtos_port_enter_critical()/exit_critical()` — a one-store window. Otherwise two
+   writers both see "ready" and the second overwrites an unshifted character.
+3. The header comment is corrected to the measured value and `UART_USR1`/`UART_USR1_TDRE`
+   are defined.
+
+**Verification**: after the fix, a 6-way × 70 s parallel stress (`-icount shift=3`) gave six
+logs with monotonic `[U]` lines, contiguous rounds, `faults=2` (only `task_f`'s two intended
+traps), and zero occurrences of the `[U] ... ms=<digits>[` missing-newline pattern;
+`qemu_a7_kernel_gate.py` passed both tiers.
+
+> **One "phantom fault" clarified**: the earlier full-gate `imx6ul-kernel` failure with
+> `faults=3` turned out to be judged against an 18:18 stale image (`port.c` only gained the
+> `[A7 FRAME]` forensics at 18:52, so that image had no such line) that did not match the
+> source. Rebuilt from current source, 6×70 s plus the official two-tier gate were all green
+> and the third exception never reappeared. **Lesson**: when a gate runs the `build/`
+> artifacts in the repo, check that the artifact timestamps are not older than the source —
+> otherwise both "reproduces" and "does not reproduce" can be false.

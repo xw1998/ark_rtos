@@ -5,7 +5,12 @@
  * 之类的地方，读起来像是别的问题。
  * ------------------------------------------------------------------------- */
 
-#include "arkrtos_a7_platform.h"
+#include "arkrtos_a7_platform.h"   /* 同时兜底 ARKRTOS_USE_MMU_PER_TASK 的默认 0 */
+/* 只取分区几何（ARKRTOS_TASK_MAX_NUM / CHIP_FLASH_BASE / CHIP_FLASH_SIZE），
+ * **不**包含 arkrtos_config.h：本文件也被 tools/qemu_a7_boot_gate.py 单独编
+ * （那一档没有内核，只有平台层），把整本内核配置拉进来会让「平台层能否独立
+ * 成立」这件事失去意义，也会把无关的配置告警带进那一档。 */
+#include "arkrtos_partition.h"
 
 #define REG(addr) (*(volatile uint32_t *)(addr))
 
@@ -170,6 +175,234 @@ uint32_t a7_mmu_sctlr(void)
     __asm__ volatile ("mrc p15, 0, %0, c1, c0, 0" : "=r" (sctlr));
     return sctlr;
 }
+
+/* ============================ MMU 按任务页表 ============================
+ * 内核表（s_a7_l1）把所有段都写成 AP=0b011（PL1 与 PL0 都可读写），所以只打开
+ * ARKRTOS_USE_PRIV 时用户任务**照样能读写整个物理空间** —— 特权级挡的是「谁在
+ * 访问」，挡不住「访问哪里」。这一段给每个用户任务单独编一张一级表（外加一张
+ * 二级表），把权限收成：
+ *
+ *   物理区域                                        该用户任务的权限
+ *   ----------------------------------------------  ----------------------------
+ *   镜像区 [CHIP_FLASH_BASE, +CHIP_FLASH_SIZE)      PL0 只读、可执行（用户代码/常量）
+ *   该任务登记的那一页 4 KB                          PL0 可读写
+ *   其它一切（内核 .data/.bss、别的任务的页、       PL1 独占（用户访问 = 权限中止，
+ *   外设 MMIO、SLOT_RAM 里别的镜像窗口…）             DABT，fsr=permission）
+ *
+ * 为什么每任务一张表：用户页由调用方按任务登记（正式路径里就是该镜像自己的
+ * SLOT_RAM 窗口），任务之间也不该互相看见。32 张表 = 32×16 KB（一级）
+ * + 32×1 KB（二级）= 544 KB .bss，KERNEL_RAM 约 7.9 MB 装得下（链接断言
+ * __bss_end <= KERNEL_RAM 覆盖它）。
+ *
+ * 为什么以内核表为底逐条改 AP，而不是另写一套映射：恒等映射是切表时「换完表
+ * 下一条指令还取得到」的唯一保证。改动只有两处（AP 位、用户页所在的 1 MiB 段
+ * 换成小节表），表构建因此不需要任何锁，也不可能漏掉某个物理段。
+ *
+ * 已知边界（不遮掩）：
+ *  1) 不复用 ASID：切表一律 TLBIALL，用户/内核来回切一次就是一次全 TLB 失效
+ *     （真硅上几十微秒量级）。正确性优先的取舍，不是做不到；
+ *  2) 用户代码与内核 .text 落在同一只读段 ⇒ 用户任务能跳到内核代码里执行
+ *     （只读，改不了）。真正的用户/内核代码分离要等 ELF 装载路径给每个镜像
+ *     单独的可执行窗口；
+ *  3) 4 KB 粒度：同一 1 MiB 段里别的页必须显式登记才会映射给某个任务，未登记
+ *     一律 PL1 独占；
+ *  4) 页表本身在内核 .bss（PL1 独占）：用户任务读不到也改不了自己的表。
+ * ==================================================================== */
+#if (ARKRTOS_USE_MMU_PER_TASK == 1)
+
+#define A7_L2_ENTRIES      256u
+#define A7_PAGE_BYTES      4096u
+
+/* 段描述符（1 MiB）的权限位 */
+#define SEC_AP_PL0_RO      0x8C00u  /* AP=0b111：PL1 只读、PL0 只读（XN 保持 0） */
+#define SEC_AP_PL1_ONLY    0x0400u  /* AP=0b001：只有 PL1 可读写 */
+
+/* 小页描述符（4 KB）的权限位与属性（与上面 a7_section_desc 同一套缓存口径） */
+#define PG_TYPE_SMALL      0x0002u
+#define PG_AP_PL1_ONLY     0x0010u  /* AP[1:0]=0b01（只有 PL1），AP[2]=0 */
+#define PG_AP_FULL         0x0030u  /* AP[1:0]=0b11（PL1+PL0），AP[2]=0 */
+#define PG_TEX_WBWA        0x0040u  /* TEX=001 */
+#define PG_C               0x0008u
+#define PG_B               0x0004u
+#define PG_ATTR_NORMAL     (PG_TEX_WBWA | PG_C | PG_B)
+
+static uint32_t s_a7_l1_task[ARKRTOS_TASK_MAX_NUM][A7_L1_ENTRIES]
+    __attribute__((aligned(16384)));
+static uint32_t s_a7_l2_task[ARKRTOS_TASK_MAX_NUM][A7_L2_ENTRIES]
+    __attribute__((aligned(1024)));
+static uint8_t  s_a7_l1_task_ready[ARKRTOS_TASK_MAX_NUM];
+static uint32_t s_a7_user_page[ARKRTOS_TASK_MAX_NUM];
+
+/* 当前装的是哪张表：-1 = 内核表，>0 = 该任务号。只在切换函数里改，
+ * 用来跳过「已经在这张表上」的重复写 TTBR + TLBIALL。 */
+static int32_t  s_a7_mmu_active = -1;
+/* 「登记了用户页但表还没建」的告警只打一次，避免异常循环里刷屏。 */
+static uint8_t  s_a7_mmu_warned[ARKRTOS_TASK_MAX_NUM];
+
+uint32_t a7_mmu_ttbr0(void)
+{
+    uint32_t v;
+    __asm__ volatile ("mrc p15, 0, %0, c2, c0, 0" : "=r" (v));
+    return v;
+}
+
+/**
+* @brief 给任务登记它自己那一页用户内存（4 KB 对齐，取整页）
+* @param tid  任务号（1..ARKRTOS_TASK_MAX_NUM；其它值忽略）
+* @param page 页基址（低 12 位被忽略）
+* @details 只记账，不建表。表在**第一次切到该任务**时建：这一刻之前该任务
+*          还没跑过，没人能观察到「表还没建」这个中间态。
+*/
+void a7_mmu_per_task_register(int32_t tid, uint32_t page)
+{
+    if ((tid <= 0) || ((uint32_t)tid > (uint32_t)ARKRTOS_TASK_MAX_NUM))
+    {
+        return;
+    }
+    s_a7_user_page[tid - 1] = page & ~(A7_PAGE_BYTES - 1u);
+    s_a7_l1_task_ready[tid - 1] = 0u;
+    s_a7_mmu_warned[tid - 1] = 0u;
+}
+
+/**
+* @brief 该任务登记的用户页基址（0 = 没登记）
+* @details 诊断读数：门禁据此证明「两个用户任务各有一页、地址不同」。
+*/
+uint32_t a7_mmu_user_page(int32_t tid)
+{
+    if ((tid <= 0) || ((uint32_t)tid > (uint32_t)ARKRTOS_TASK_MAX_NUM))
+    {
+        return 0u;
+    }
+    return s_a7_user_page[tid - 1];
+}
+
+/**
+* @brief 该任务用户栈的栈顶（页尾；0 = 没登记页）
+* @details 用户栈长在用户页尾部（向下生长），与内核帧不再共用生长区：共享
+*          会让用户改写自己 trap 帧里保存的 CPSR，一条 `msr spsr` 就提权。
+*          首入改写用它填帧的字 13（见 arkrtos_port.c 的 a7_first_entry_fixup）。
+*/
+uint32_t a7_mmu_user_stack_top(int32_t tid)
+{
+    uint32_t page = a7_mmu_user_page(tid);
+
+    return (page == 0u) ? 0u : (page + A7_PAGE_BYTES);
+}
+
+/**
+* @brief 建该任务的一级/二级表（幂等）
+* @details 三步：内核表为底收 AP → 镜像区改 PL0 只读 → 用户页那 1 MiB 换小节表
+*          并只把该任务自己那一页打开。全程只写本任务自己的两块表，不碰内核表。
+*/
+static void a7_mmu_task_table_build(int32_t tid)
+{
+    uint32_t i;
+    uint32_t page = s_a7_user_page[tid - 1];
+    uint32_t *l1 = s_a7_l1_task[tid - 1];
+    uint32_t *l2 = s_a7_l2_task[tid - 1];
+    uint32_t l1_idx = page >> 20;
+    uint32_t page_off = (page >> 12) & 0xFFu;
+    uint32_t first = (uint32_t)(CHIP_FLASH_BASE >> 20);
+    uint32_t count = ((uint32_t)CHIP_FLASH_SIZE + 0xFFFFFu) >> 20;
+
+    /* 1) 以内核表为底，所有段收成「只有 PL1」 */
+    for (i = 0u; i < A7_L1_ENTRIES; i++)
+    {
+        uint32_t d = s_a7_l1[i];
+        d &= ~((1u << 15) | (3u << 10));
+        d |= SEC_AP_PL1_ONLY;
+        l1[i] = d;
+    }
+
+    /* 2) 镜像区（Flash）改 PL0 只读：用户任务要在里面取指、读自己的常量 */
+    for (i = 0u; i < count; i++)
+    {
+        uint32_t d = l1[first + i];
+        d &= ~((1u << 15) | (3u << 10));
+        d |= SEC_AP_PL0_RO;
+        l1[first + i] = d;
+    }
+
+    /* 3) 用户页所在的 1 MiB 段换成小节表：先全 PL1，只打开本任务那一页 */
+    for (i = 0u; i < A7_L2_ENTRIES; i++)
+    {
+        uint32_t pa = (l1_idx << 20) + (i << 12);
+        l2[i] = (pa & 0xFFFFF000u) | PG_ATTR_NORMAL | PG_AP_PL1_ONLY | PG_TYPE_SMALL;
+    }
+    l2[page_off] = (page & 0xFFFFF000u) | PG_ATTR_NORMAL | PG_AP_FULL | PG_TYPE_SMALL;
+    /* 一级表项换成「指向二级表的表描述符」：bits[1:0]=0b01、域 0、表基址 1 KB 对齐 */
+    l1[l1_idx] = ((uint32_t)(unsigned long)l2 & 0xFFFFFC00u) | 0x1u;
+
+    s_a7_l1_task_ready[tid - 1] = 1u;
+}
+
+/**
+* @brief 把 TTBR0 换成新表并让 TLB 全部失效
+* @details 顺序不能换：写 TTBR0 之前 DSB 保证之前的访问都完成，写完之后必须
+*          TLBIALL —— 旧表留下的 TLB 项与 ASID 0 相同，不刷掉就会「换了表还
+*          按旧权限走」。ISB 让后续取指看见新表。
+*/
+static void a7_mmu_load(uint32_t ttbr)
+{
+    __asm__ volatile ("dsb" ::: "memory");
+    __asm__ volatile ("mcr p15, 0, %0, c2, c0, 0" :: "r" (ttbr) : "memory");
+    __asm__ volatile ("dsb" ::: "memory");
+    __asm__ volatile ("mcr p15, 0, %0, c8, c7, 0" :: "r" (0u) : "memory");
+    __asm__ volatile ("dsb" ::: "memory");
+    __asm__ volatile ("isb" ::: "memory");
+}
+
+/**
+* @brief 切回内核表（不重复装载）
+*/
+void a7_mmu_use_kernel_table(void)
+{
+    if (s_a7_mmu_active == -1)
+    {
+        return;
+    }
+    a7_mmu_load((uint32_t)(unsigned long)s_a7_l1);
+    s_a7_mmu_active = -1;
+}
+
+/**
+* @brief 切到该任务自己的表
+* @return 1 = 已在该任务的表上；0 = 该任务没有登记的页（调用方应视为配置错误）
+* @details 没登记用户页时**退回内核表**并打一条告警，不做静默降级：用户任务
+*          若真被切上去，第一次压栈就会权限中止，读起来像无关的 bug。
+*/
+uint32_t a7_mmu_use_task_table(int32_t tid)
+{
+    if ((tid <= 0) || ((uint32_t)tid > (uint32_t)ARKRTOS_TASK_MAX_NUM) ||
+        (s_a7_user_page[tid - 1] == 0u))
+    {
+        if ((tid > 0) && ((uint32_t)tid <= (uint32_t)ARKRTOS_TASK_MAX_NUM) &&
+            (s_a7_mmu_warned[tid - 1] == 0u))
+        {
+            s_a7_mmu_warned[tid - 1] = 1u;
+            a7_puts("[a7] mmu: task ");
+            a7_putu((uint32_t)tid);
+            a7_puts(" has no user page -> kernel table (isolation off for it)\n");
+        }
+        a7_mmu_use_kernel_table();
+        return 0u;
+    }
+    if (s_a7_mmu_active == tid)
+    {
+        return 1u;
+    }
+    if (s_a7_l1_task_ready[tid - 1] == 0u)
+    {
+        a7_mmu_task_table_build(tid);
+    }
+    a7_mmu_load((uint32_t)(unsigned long)s_a7_l1_task[tid - 1]);
+    s_a7_mmu_active = tid;
+    return 1u;
+}
+
+#endif /* ARKRTOS_USE_MMU_PER_TASK */
+
 
 /* ============================== GIC-400 ============================== */
 #define GICD_CTLR       (A7_GIC_DIST_BASE + 0x000u)

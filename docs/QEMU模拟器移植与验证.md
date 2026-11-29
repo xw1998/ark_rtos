@@ -10415,3 +10415,311 @@ CPU 已经被交给任务 B**。B 再来一次异常时，它的 C 帧会压在 
   「水位线诊断」升级成「溢出即 fault」；
 - VFP/NEON 现场保存；
 - ARM EABI 号段 + musl 动态装载。
+
+## 20. Cortex-A7 按任务页表：把「用户任务能读写整个物理内存」这条收窄到一页
+
+### 20.1 为什么（欠账原文）
+
+开了 `ARKRTOS_USE_PRIV` 之后，用户任务确实跑在 `User(0x10)` 上、也**只能**经
+SVC 进内核，但**它照样能读写整个物理空间**：本档（`example/qemu_imx6ull_ark`）
+从 start.S 到 port 都没有打开 MMU，地址就是物理地址、也没有任何 AP 检查。
+`User` 挡的是「谁在访问」，挡不住「访问哪里」—— 一条 `ldr r0,[r1]` 指向内核
+`.data`、指向别的任务的栈、指向 UART 的 MMIO，都是合法访问。
+
+航空级系统里这条不可接受：任务间互相踩、用户态改内核数据、用户态直接操作外设
+寄存器，任何一条都能把「时间/空间隔离」这句话变成空话。这一节就是把它堵上。
+
+### 20.2 机制：内核表恒等映射 + 每任务一张改过 AP 的副本
+
+1. **打开 MMU（仅当 `ARKRTOS_USE_MMU_PER_TASK=1`）**：`main()` 在
+   `arkrtos_port_board_init()` 之后、任何任务起来之前调 `a7_mmu_init()`
+   （`arkrtos_a7_platform.c`）。内核一级表把 4 GB 恒等映射成三段：
+   `0x00000000..0x7FFFFFFF` 设备（XN、不缓存）、`0x80000000..0x9FFFFFFF` 普通内存
+   （WB-WA、可执行）、`0xA0000000..0xFFFFFFFF` 设备。**恒等**是关键：打开 MMU
+   不改任何地址，下一条指令照旧取得到，能出问题的只可能是权限位。
+   只置 `SCTLR.M`，I-cache / D-cache / 分支预测保持关闭（与 M1 阶段同口径：
+   多开一样东西就多一个变量）。
+2. **每任务一张一级表**：`a7_mmu_task_table_build(tid)` 以内核表为底**逐条**
+   拷到该任务的表里，然后把 AP 位改掉：
+   - 全部 4096 条先改成 `SEC_AP_PL1_ONLY`（PL1 独占，PL0 访问 = 权限中止）；
+   - 镜像区 `[CHIP_FLASH_BASE, +CHIP_FLASH_SIZE)` 改成 `SEC_AP_PL0_RO`
+     （PL1+PL0 只读，用户态能取指、能读常量，不能改）；
+   - 该任务登记的那一页所在的 1 MiB 段换成二级表：256 条小页条目全
+     PL1 独占，只把那一页设成 `PG_AP_FULL`（PL0 可读写）。
+   表建在 `.bss`（32×16 KB 一级 + 32×1 KB 二级 = 544 KB，`KERNEL_RAM` 装得下），
+   **页表本身在 PL1**，用户任务读不到也改不了自己的表。
+3. **两个切表钩子**：`a7_switch_inline()`（切到即将恢复的任务）与 `a7_trap_c()`
+   出口（先结算调度再返回）各一处 —— 只有「装谁的表」与「返回谁的帧」成对，
+   才不会出现「用 A 的表恢复 B 的帧」。切表 = 写 TTBR0 → `DSB` → `TLBIALL`
+   → `DSB` → `ISB`。
+4. **用户栈搬家**：旧做法把用户栈顶设成 trap 帧基址（帧和用户栈同一块内存），
+   在 PL0 可写之后那就是**提权通道**：用户改写自己帧里保存的 CPSR，一条
+   `msr spsr_cxsf` 就回到 SVC 特权。现在帧留在内核栈（PL1 独占），用户栈搬到
+   用户页尾部（`a7_mmu_user_stack_top(tid)`），`a7_first_entry_fixup()` 按用户
+   任务分流。
+5. **用户页从哪来**：`.userram` 段（`link.ld.in`）落在 `SLOT_RAM` 池头部，
+   `NOLOAD`（不占镜像体积，`main()` 起调度前清零）。选 `SLOT_RAM` 而不是
+   `SHARE_RAM`：后者的尾部 512 字节是崩溃日志分区，把第二页放进去等于给用户
+   任务一个可写崩溃日志的窗口；也不选 `KERNEL_RAM`：内核的
+   `arkrtos_kernel_ptr_ram_ok()` 一律拒绝内核 RAM，`SVC` 参数块与打印缓冲会
+   通不过校验。链接脚本带断言：`__userram_end <= SLOT_RAM_BASE + SLOT_RAM_TOTAL`。
+6. **未登记不静默降级**：用户任务没有登记页时，切表退回内核表并打**一次**
+   `[a7] mmu: task N has no user page -> kernel table (isolation off for it)`，
+   读数里看得见，门禁也按横幅 `mmu on=` 分流。
+
+### 20.3 每个用户任务的权限
+
+| 物理区域 | 该用户任务的权限 |
+| --- | --- |
+| 镜像区 `[CHIP_FLASH_BASE, +CHIP_FLASH_SIZE)` | PL0 只读、可执行（取指 + 常量） |
+| 该任务登记的那一页 4 KB | PL0 可读写（行缓冲、计数、用户栈） |
+| 内核 `.data`/`.bss`/异常栈/页表 | PL1 独占（PL0 访问 = DABT，fsr = 权限中止） |
+| 别的任务的页、`SLOT_RAM` 里别的窗口 | PL1 独占 |
+| 外设 MMIO（UART/GIC/GPT） | PL1 独占 |
+
+### 20.4 实测读数（2026-11-30，15 s，PRIV=1 MMU=1，`-icount shift=3`）
+
+```
+[ark] tstack a=80208960 b=80209960 u=8020A960 f=8020B960 idle=80207960
+[ark] mmu on=1 u=809F1000 f=809F0000 kmark=80202030 slot_base=809F0000 slot_total=00010000
+[U] round=0 mode=user ms=16
+[F] enter pass=1
+
+[A7 FAULT] task=4 kind=4 pc=8000BBC0 psr=60000010 lr=8000BBB0 usp=809F0FF0 fsr=0000000D far=80202030
+[F] pass=2 udf
+
+[A7 FAULT] task=4 kind=1 pc=8000BC98 psr=60000010 lr=8000BC98 usp=809F1000
+[F] alive pass=3
+[K] svc_user=7 svc_u=3 tstk_u=188 svc_f=4 tstk_f=248 faults=2 f_pass=2 u_round=1
+```
+
+逐条读：
+
+- `u=809F1000` / `f=809F0000`：两个用户任务各拿到 `SLOT_RAM` 池里的一页，4 KB
+  对齐、互不相同；`kmark=80202030` 在内核 RAM（`KERNEL_RAM_BASE=0x80202000` 起），
+  低于 `slot_base`。
+- 第一条 `[A7 FAULT]`：**kind=4（DABT）**、`far=80202030` 恰好等于 `kmark` ——
+  故障就是 task_f 那句「从用户态读内核 `.data`」，不是别的野指针；`fsr=0000000D`
+  是**权限中止（section）**，不是转换中止（那说明映射没建）。`usp=809F0FF0` 说明
+  用户栈确实在页尾（0x809F1000 往下 16 字节）。
+- 第二条 `[A7 FAULT]`：kind=1（UNDEF），`udf #0` 被接住，任务重启。
+- `[F] alive pass=3`：两次回收之后任务仍在跑。
+- `[K]`（内核侧代读，因为用户任务读不到内核 `.bss`）：`svc_u` 随轮次增长、
+  `tstk_u=188`（用户任务异常栈水位线）、`faults=2`、`f_pass=2`。
+
+### 20.5 门禁判据（`tools/qemu_a7_kernel_gate.py` 的 `judge_priv`）
+
+1. `[ark] mmu` 横幅必须存在；两个用户页必须 4 KB 对齐、互不相同、落在
+   `[slot_base, slot_base+slot_total)` 内；`kmark` 必须落在
+   `[0x80202000, slot_base)` 内（真在内核 RAM，且不在用户可写池里）；
+2. `[K]` 行 ≥ 3 条：`svc_user`/`svc_u`/`u_round` 单调、`svc_u` 末值 ≥ 2×(轮次-1)、
+   `tstk_u`/`tstk_f` 全程最大值落在 (0, 4096)、`faults` 不倒退且终值 = 2、
+   `f_pass` ∈ {2, 3}；`u_round` 末值 ≥ `[U]` 行数 - 1；
+3. `[A7 FAULT]` 恰好 2 条、kind 依次 4 → 1、psr 模式位都是 `0x10`、同一 task；
+   DABT 那条 `far == kmark`、`fsr` 低 4 位 ∈ {0xD, 0xF}（权限中止）；
+4. `[F] enter pass=1` 与 `[F] pass=2 udf` 各恰好 1 条、`[F] alive pass=3` ≥ 2 条；
+   页表开着时不许出现 `no fault on kmark read`；
+5. MMU 没开（`mmu on=0`）时按「不隔离」的诚实读数判：`no fault on kmark read`
+   恰好 1 条、`[A7 FAULT]` 只有 1 条 UNDEF、`faults` 终值 = 1。
+   两档各判各的结论，不会把「没开」当「开了」。
+
+自检（`self_check()`）新增 25 类退化：缺横幅、用户页未对齐/同一页/越池、`kmark`
+越界、缺 `[K]`、`svc_u` 停滞、水位线为 0/顶满、`faults` 终值不足、缺 DABT、
+kind 顺序反、`far` 不符、`fsr` 是转换中止、开着页表却有 `no fault` 行、页表关
+却没 `no fault` 行……每条都必须判红。
+
+### 20.6 边界（不许读成什么）
+
+1. **不复用 ASID**：每次切表一律 `TLBIALL`，用户/内核来回切一次就是一次全 TLB
+   失效（真硅上几十微秒量级）。正确性优先的取舍，不是做不到；要降开销就得
+   给每任务 ASID 并改用 `TLBIASID`。
+2. **用户代码与内核 `.text` 在同一只读段**：用户任务能跳到内核代码里执行（只读，
+   改不了）。真正的「每镜像独立可执行窗口」要等 ELF 装载路径给每个镜像单独
+   规划区间。
+3. **4 KB 粒度**：同一 1 MiB 段里别的页默认 PL1 独占，只有登记的那一页给 PL0，
+   所以「同一段里的邻页」是安全的；但一个任务只能登记**一页**，还没有多段
+   权限（`.text`/`.rodata`/`.data`/`.bss` 分别设权）的能力。
+4. **`.userram` 是 QEMU 口径的固定选址**：它落在 `SLOT_RAM` 池头部并由链接
+   断言守住上界；真机上由镜像装载器把用户页放进该镜像自己的 `SLOT_RAM` 窗口，
+   这一段只负责证明机制成立。
+5. **没有守护页**：用户页下方的页仍是 PL1 独占（PL0 访问即 DABT），所以用户栈
+   溢出会**立刻**中止而不是踩邻块 —— 但异常栈（内核侧）没有守护页，仍靠 §19
+   的水位线诊断。
+6. **MMU 只置 `SCTLR.M`**：D-cache / I-cache 仍是关的，这是 M1 口径的延续，
+   不是本节的结论。
+
+### 20.7 下一步
+
+- ~~VFP/NEON 现场保存~~ —— **已做**，见 §21；
+- 用户页的多段权限（把 `.text`/`.rodata`/`.data` 分开映射）；
+- ASID 与 `TLBIASID`，把切表开销从「全 TLB 失效」降到「按 ASID 失效」。
+
+## 21. Cortex-A7 VFP 现场保存：把「两个任务共用一个寄存器堆」这条补上
+
+### 21.1 为什么（欠账原文）
+
+《已知限制》A7 行第 ④ 条原文：「VFP/NEON 现场保存（板级 `ARKRTOS_USE_FPU=0`），
+User 任务不能用浮点」。把它摊开说，是一条**正确性**缺口而不是「少个特性」：
+
+- `s0-s31` 是 CPU 上**唯一**的一份物理寄存器堆，不随任务走。A-profile 的 VFP
+  没有 M-profile 那种「异常压栈时自动 lazy stacking」——谁切换谁负责搬；
+- 不搬的后果不是崩溃，而是**静默错数**：任务 A 把中间结果放在 `s13`，被切走；
+  任务 B 用同一批寄存器算自己的东西；A 回来读 `s13` 拿到 B 的垃圾。症状与
+  内存踩坏同形（「逻辑对、读数随机错」），但根因完全不同 —— 按内存问题查会
+  查到怀疑人生；
+- 本档的编译器口径是 `-mfloat-abi=soft`（浮点全部走软件调用），所以**编译器
+  不会自己生成 VFP 代码**，缺口平时看不见；一旦有任务（哪怕是库里的 memcpy
+  变体、或者手写汇编）用了 VFP，缺口立刻变成真缺陷。航空级取向不能靠「我们
+  现在不用」来关掉它 —— 要么关死（默认关），要么做成真的。
+
+### 21.2 机制：一块 33 字的每任务 FP 区 + 两条切换出口
+
+1. **开关**：`ARKRTOS_USE_A7_FPU`（`features.h` 默认 0、板级再兜一次默认 0、
+   `config/kconfig/Kconfig.features` 里 `depends on ARKRTOS_USE_PRIV`、
+   `default n`）。示例 Makefile 用 `FPU ?= $(PRIV)`，让「用户态档 = 全开」
+   成为可执行的口径；**关掉时行为逐字节不变**（PRIV=0 档实测输出与改动前
+   完全一致）。
+2. **汇编半段**（`arkrtos_context.S`，`#if (ARKRTOS_USE_A7_FPU == 1)` 包裹）：
+   - `a7_fp_save(uint32 *p)`：`vstmia p, {s0-s31}` + `vmrs r1, fpscr` + `str r1,[p,#128]`；
+   - `a7_fp_restore(const uint32 *p)`：`vldmia` + `vmsr fpscr`；
+   - `a7_fp_hw_init()`：`CPACR`（CP15 `c1,c0,2`）放出 CP10/CP11 全访问 → `isb`
+     → `FPEXC.EN` → `isb`。**两步都必须做**：CPACR 只是「允许访问协处理器」，
+    真正的单元总开关是 `FPEXC.EN`，只做前一步第一条 VFP 指令仍 UNDEF。
+   放在汇编而不是 C 的原因：`-mfloat-abi=soft` 下编译器不生成 VFP 指令，也不
+   替我们输出 `.fpu` 指令，C 内联汇编还得每处自己补 `.fpu vfpv4`（夹具里就是
+   这么写的，见 main.c 的 `fp_load8`）。
+3. **存储**（`arkrtos_port.c`）：`s_fp_save[ARKRTOS_TASK_MAX_NUM][33]`，8 字节
+   对齐；33 = `s0..s31`（128 字节）+ `FPSCR`。4 个任务时 4×132 字节，代价可以
+   忽略；32 个任务全满也只有 4224 字节。
+4. **交接时机**：`a7_fp_switch(prev, next)` 在**两条切换出口**各调一次，位置与
+   异常栈同步、MMU 切表**完全同位**：
+   - `a7_switch_inline()`：`prev` 在 `arkrtos_sched_activate()` **之前**取
+     （activate 会把 `current_task_id` 改成目标，取晚了就不知道谁的现场还在
+     寄存器里）；`next` 用 activate 之后的 `arkrtos_current_task_id`；
+   - `a7_trap_c()`：入口取 `prev`（异常里也可能切任务：SVC 阻塞、故障回收），
+     出口结算（`a7_trap_stack_select` / 切表之前）交接。
+   两条路径都遵守同一条纪律：**返回谁的帧、装谁的异常栈、装谁的表、装谁的
+   浮点现场，四件事成对更新**。`prev == next`（调度器算出下一个还是自己）时
+   函数直接返回 —— 保存再恢复是等价操作，但会白搬 33 个字，还会把「刚被故障
+   回收清零的槽」用故障点现场写回去。
+5. **故障回收的浮点语义**：`a7_user_fault_recover()` 成功后置
+   `s_fp_reset_tid = tid`；下次真正切走这个任务时**不保存**「故障点那一刻的
+   s0-s31」，槽保持清零 —— 任务从入口重跑，看到的是复位初值，而不是它崩之前
+   的半成品中间量。
+6. **夹具**（`main.c`，`#if PRIV && A7_FPU`）：两个**特权**任务（不占用户页、
+   不掺进用户态判据，优先级 14/15）：
+   - `task_v` 把 `s0..s7` 写成「轮次派生值」（`0x5A5A0000 + (round<<8) + i`，
+     每轮都不同）→ 阻塞 300 ms → 读回逐字比对 → `[V] round=N ok` /
+     `[V] round=N BAD i=.. want=.. got=..`；
+   - `task_w` 每轮往同一批寄存器写垃圾（`0xDEAD0000 + (round<<8) + i`）→
+     `[W] clobber round=N` → 阻塞 250 ms。
+   周期错开（300 vs 250）保证 V 睡着的窗口里 W 至少醒一次、**真的把寄存器写
+   过**；没有 W 的 `[V] ok` 是空判，所以门禁两边都要判。
+
+### 21.3 实测读数（2026-11-30，25 s，PRIV=1 MMU=1 FPU=1，`-icount shift=3`）
+
+```
+[ark] fpu on=1 v=5 w=6
+[W] clobber round=0
+[W] clobber round=1
+[V] round=0 ok
+[W] clobber round=2
+[V] round=1 ok
+[W] clobber round=3
+[V] round=2 ok
+...
+[V] round=9 ok
+```
+
+逐条读：
+
+- `[V] round=N ok` 连续、无一条 `BAD`：V 的 `s0..s7` 在「被切走 → W 写垃圾 →
+  被切回」之后**逐字**还是自己那 8 个值 —— 这就是「现场真的被交接了」。
+- `[W] clobber` 的行数比 `[V] ok` 多、且交替出现：证明校验窗口里确实有人写过
+  同一批寄存器，`[V] ok` 不是空判。
+- 打印内容里 `got=` 只有出现 BAD 时才有 —— 正常运行时 8 个字一个都不用重打。
+
+**反证（必须做，否则「全 ok」可能只是夹具没生效）**：把 `a7_fp_switch()` 临时
+改成第一行 `return`（不动别的），同一份 main.c 重编再跑，`[V]` 立刻变成：
+
+```
+[V] round=0 BAD i=0 want=5A5A0000 got=DEAD0100
+[V] round=1 BAD i=0 want=5A5A0100 got=DEAD0200
+...（25 s 内 22 条 BAD）
+```
+
+`got` 正是 task_w 写的 `0xDEAD..` 序列 —— 夹具抓的确实是「切换没交接现场」，
+不是别的失败。验证完立刻把 `return` 去掉重编（源码里没有任何实验开关残留）。
+
+### 21.4 门禁判据（`tools/qemu_a7_kernel_gate.py` 的 `judge_priv`）
+
+- `[ark] fpu on=1` 时：横幅必须带 `v=`/`w=` 两个任务号且互不相同；`[V] round=N ok`
+  ≥ `MIN_V_ROUNDS`(5)；**一条 BAD 都不许有**；`[W] clobber round=N` ≥
+  `MIN_W_ROUNDS`(5)。
+- `[ark] fpu on=0` 时：`[V]`/`[W]` 两组行**一条都不许出现** —— 防止把「没开」
+  当成「开了」。
+- 合成日志自检（`self_check()`）新增 5 类退化必须各自判红：缺 `[ark] fpu`
+  横幅、出现 `[V] ... BAD`、`[V]` ok 行不够、`[W]` 行不够（没有破坏方）、
+  `fpu on=0` 却出现 `[V]` 行。
+
+### 21.5 边界（不许读成什么）
+
+1. **只覆盖整份 VFP 现场**：没有 lazy stacking（每次切换无条件搬 33 个字，不复现
+   Linux 的 `TIF_NEED_FPU` 惰性口径）；没有 NEON 的单独统计 —— `d0-d15` 与
+   `s0-s31` 共用物理寄存器，存 `s0-s31` 已覆盖它们，但 **`d16-d31`（NEON 高半）
+   不在其中**，本档不走 NEON 数据通路。
+2. **只做「保存/恢复」，不做「用户态能不能用浮点」**：CPACR 给的是 CP10/CP11
+   PL0+PL1 全访问（`0xF << 20`），也就是用户任务本身也能用 VFP；如果要按任务
+   收窄到「只有特权任务能用浮点」，得在切表时改 CPACR 的 PL0 位 —— 那是另一项
+   工作（与 §20 的页表权限同一层，但 CPACR 不在页表里）。
+3. **`FPSCR` 原样保存/恢复**：包括异常标志位与舍入模式。这是「不许把上一个任务
+   的浮点异常状态漏给下一个任务」的正确取向；但也意味着**不停机诊断**：浮点
+   异常（INV/OVF/DIV0）默认不 trap，标志位只在 `FPSCR` 里累积。
+4. **浮点单元上电时机 = `arkrtos_port_irq_init()`**：在第一个任务起来之前、
+   开中断之后（实际是 GIC 使能前后同一层，节拍还没开始）。开机到这一步之间不许
+   有任何 VFP 指令 —— 启动代码（`start.S`）不碰浮点。
+5. **夹具是特权任务**：它们的读数证明「切换是否交接现场」，**不**证明「用户任务
+   用浮点是否安全」；后者要等第 2 条的 CPACR PL0 口径单独立项。
+
+### 21.6 下一步
+
+- CPACR 按任务收窄（用户任务能否用浮点，与 §20 的页权限同一层）；
+- `d16-d31`（NEON 高半）与懒加载（`TIF_NEED_FPU` 式）；
+- 浮点异常 trap（`FPSCR` 的异常使能位），把「静默错数」升级成「当场故障」。
+
+### 21.7 收尾时抓到的一个真缺陷：控制台 `putc` 不可重入导致丢字（2026-11-30）
+
+**现象**：VFP 夹具接上后跑全量门禁，`imx6ul-user` 档偶发判红，判据是
+`[U] ... ms=` 序列「不单调」。原始串口文本里对应行是：
+
+```
+[U] round=31 mode=user ms=6004[W] clobber round=62
+```
+
+`16004` 被打成了 `6004`：丢了前导 `1` 和行尾 `\n` 两个字节，`[W]` 的行直接接在
+后面。这是**串口丢字节**，不是时间回退（15488 < 16004 < 16520，值本身自洽）。
+
+**根因**：`board/imx6ull_100ask/arkrtos_board.c` 的 `arkrtos_board_putc()` 早先是
+「写 UTXD 之后空转 2000 次」猜时序，且写入不受临界区保护。两个写者（用户任务的
+SVC 打印路径 + 特权任务 `task_w`/`task_v` 的直写）并发时，后者会在前者字符还没
+移出就把 UTXD 覆盖掉 —— 丢字。文件头原注释还写着「QEMU 不置 TDRE」，这一条也是
+错的：上电配完 UCR2/UCR3 后实测 `USR1=0x00006040`（bit14 TDRE、bit13、bit6 TC
+均置位），**QEMU 是置 TDRE 的**。
+
+**修法**（就地改板级，两档共用）：
+
+1. `putc` 改为**轮询 `USR1.TDRE`(bit14)** 等发送器就绪再写，不再用固定空转猜时序；
+   保留一个有界回退（200000 次仍未就绪则退回 2000 次空转），宁慢不丢。
+2. 「判定就绪 → 写 UTXD」这一步放进 `arkrtos_port_enter_critical()/exit_critical()`，
+   窗口只有一条 store。否则两个写者会同时看到「就绪」，后写者覆盖前者未移出的字。
+3. 文件头注释订正为实测值，并把 `UART_USR1`/`UART_USR1_TDRE` 定义补上。
+
+**验证**：修复后集中跑 6 路 ×70 s 并行长跑（`-icount shift=3`），6 份日志
+`[U]` 行全部单调、轮次连续、`faults=2`（只有 `task_f` 的两次预期踩雷）、
+`[U] ... ms=<digits>[` 缺换行模式 0 次；`qemu_a7_kernel_gate.py` 两档全 OK。
+
+> **顺带澄清一次「假故障」**：之前全量门禁 `imx6ul-kernel` 那次 `faults=3` 的判红，
+> 事后核对是被检镜像为 18:18 的旧构建（`port.c` 18:52 才补上 `[A7 FRAME]` 取证，
+> 旧镜像里没有该行），与当时源码不一致；当前源码重建后 6×70 s + 官方两档门禁全绿，
+> 未再出现第三条异常。**教训**：门禁跑的是仓库里的 `build/` 产物时，先确认产物
+> 时间戳不早于源码，否则「复现」和「不复现」都可能是假的。

@@ -92,6 +92,34 @@ SECTIONS
     /* 主栈顶：RAM 末端 */
     __stack_top = __ram_end;
 
+    /* ---- 用户页（每任务一页 4 KB，ARKRTOS_USE_MMU_PER_TASK 用） ----
+     * 选址：镜像 RAM 池（SLOT_RAM）头部两个 4 KB 页。
+     *
+     * 为什么不放 SHARE_RAM：那 8 KB 的尾部 512 字节是跨复位崩溃日志
+     * （CRASH_LOG_BASE..+512），第二页会把它变成用户可写；也不放 KERNEL_RAM：
+     * 内核 RAM 在 arkrtos_kernel_ptr_ram_ok() 里是「一律拒绝」的地址段，
+     * 用户任务的 SVC 参数块与打印缓冲都会被判非法指针。
+     *
+     * 为什么放 SLOT_RAM 是对的：那本来就是「用户可见 RAM」（同上判定）
+     * —— 正式路径里每个镜像的栈与 .data 就在它自己的窗口里，用户页自然
+     * 落在同一个窗口内；本档没有装载任何镜像，池子是空的，因此借用池头
+     * 两页作为 bring-up 的静态用户页。地址由分区头的 SLOT_RAM_BASE /
+     * SLOT_RAM_TOTAL 唯一决定（gen_ldconsts.py 导出）。
+     *
+     * NOLOAD：不占镜像体积。里面只有零初值的静态量（用户栈、行缓冲、
+     * 轮次计数），由 kernel 侧在建任务前显式清零（见 main.c），不依赖
+     * 复位时的 RAM 内容。断言把「越出池」变成链接错误，而不是运行期
+     * 覆盖别的镜像窗口。 */
+    .userram SLOT_RAM_BASE (NOLOAD) : ALIGN(4096)
+    {
+        __userram_start = .;
+        KEEP(*(.userram))
+        . = ALIGN(4096);
+        __userram_end = .;
+    }
+    ASSERT(__userram_end <= (SLOT_RAM_BASE + SLOT_RAM_TOTAL),
+           "user pages overrun the SLOT_RAM pool")
+
     /* 静态数据 + 主栈不得越过 RAM 末端 */
     ASSERT(__bss_end + __stack_reserve <= __ram_end, "RAM overflow: .bss + stack exceeds CHIP_RAM")
     /* 静态数据不得越过内核 RAM 分区（后面是 SLOT_RAM 镜像池） */

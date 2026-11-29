@@ -33,6 +33,7 @@
 #include "arkrtos.h"
 #include "arkrtos_board.h"
 #include "arkrtos_a7_platform.h" /* arkrtos_port_svc_user_count() 的声明 */
+#include "arkrtos_ushell.h"     /* arkrtos_shell_print()：用户任务的控制台通道 */
 
 /* A-profile 的软件帧是 64 字节整帧（16 字），一个任务 2 KB 与其它 QEMU 目标
  * 同档，避免"换个目标就换一套余量"的口径漂移。 */
@@ -49,13 +50,161 @@ static uint32 s_stack_u[TASK_STACK_WORDS];
 #if (ARKRTOS_USE_PRIV == 1) && (ARKRTOS_USE_A7_USER_FAULT == 1)
 static uint32 s_stack_f[TASK_STACK_WORDS];
 #endif
+#if (ARKRTOS_USE_PRIV == 1) && (ARKRTOS_USE_A7_FPU == 1)
+/* 浮点现场保存的两个夹具任务：都是**特权**任务（不占用户页、不掺进用户态
+ * 判据），只用来压「任务切换时 s0-s31 是否原样交接」。 */
+static uint32 s_stack_v[TASK_STACK_WORDS];
+static uint32 s_stack_w[TASK_STACK_WORDS];
+#endif
 static uint32 s_idle_stack[IDLE_STACK_WORDS];
+
+#if (ARKRTOS_USE_PRIV == 1)
+/* ============================================================
+ * 用户页（每任务一页 4 KB，放 .userram = SLOT_RAM 池头部，见 link.ld.in）
+ * @details 打开按任务页表（ARKRTOS_USE_MMU_PER_TASK）后，用户任务在 User 态
+ *          能碰到的内存只有两处：只读镜像区（取指 + 常量）与**它自己这一页**。
+ *          所以用户任务的一切可写数据 —— 用户栈、行缓冲、轮次计数 —— 都必须
+ *          落在这一页里；内核 .bss 里的任何变量（哪怕只是读）都会 DABT。
+ *
+ *          页内布局（4 KB 整页，低 2 KB 静态区 + 高 2 KB 用户栈）：
+ *            0x000..0x09F  char line[160]   行缓冲（整行一次 SVC 送出）
+ *            0x0A0..0x0A3  u32 round        用户侧自增轮次（内核也读它做对账）
+ *            0x0A4..0x0A7  u32 pass         task_f 的趟号（1 = 读内核标记踩雷，
+ *                                           2 = udf，3 = 活着）
+ *            0x0A8..0x0AB  u32 kmark        内核 .data 里那个标记的地址
+ *            0x800..0xFFF  用户栈（向下生长，栈顶 = 页尾）
+ *
+ *          为什么用户栈不能和内核帧共用生长区（旧做法）：共用时用户能改写自己
+ *          trap 帧里保存的 CPSR，一条 `msr spsr_cxsf` 就回到 SVC 特权 —— 那是
+ *          提权通道，不是风格问题。现在帧留在内核栈（PL1 独占）上，用户栈在
+ *          这一页（PL0 可读写），两者物理上分开。
+ *
+ *          NOLOAD + 显式清零：段不占镜像体积，初值由 main() 在起调度前清零。
+ * ============================================================ */
+#define USER_PAGE_BYTES     4096u
+#define USER_LINE_BYTES     160u
+#define USER_STACK_BYTES    2048u
+
+typedef struct
+{
+    char           line[USER_LINE_BYTES];
+    volatile uint32 round;
+    volatile uint32 pass;
+    volatile uint32 kmark;
+    uint8          pad[(USER_PAGE_BYTES - USER_STACK_BYTES) - (USER_LINE_BYTES + 12u)];
+    uint32         stack[USER_STACK_BYTES / 4u];
+} ark_user_page_t;
+
+/* 尺寸契约：整页 4 KB，用户栈顶 = 页尾。写歪了在编译期就报，不留到运行期。 */
+typedef char ark_user_page_size_check[
+    ((sizeof(ark_user_page_t) == USER_PAGE_BYTES) &&
+     ((__builtin_offsetof(ark_user_page_t, stack) + USER_STACK_BYTES) == USER_PAGE_BYTES))
+    ? 1 : -1];
+
+static ark_user_page_t s_upage_u __attribute__((section(".userram"), aligned(USER_PAGE_BYTES)));
+#if (ARKRTOS_USE_A7_USER_FAULT == 1)
+static ark_user_page_t s_upage_f __attribute__((section(".userram"), aligned(USER_PAGE_BYTES)));
+#endif
+
+/* 内核 .data 里的标记：task_f 第一趟从用户态读它的地址，期望**权限中止**。
+ * 非零初值 ⇒ 落在 .data（KERNEL_RAM），不是 .bss 也不是只读区；门禁核对
+ * 「DABT 的 far 等于横幅里这个地址」。 */
+static volatile uint32 s_kernel_marker = 0x5A5A0001u;
+
+/* ---- 用户侧（非特权）小工具：只碰本页内存，不碰内核 .bss、不碰 MMIO ---- */
+static char *u_puts(char *p, const char *s)
+{
+    while(*s != '\0')
+    {
+        *p++ = *s++;
+    }
+    return p;
+}
+
+static char *u_putu(char *p, uint32 v)
+{
+    char b[11];
+    int n = 0;
+
+    if(v == 0u)
+    {
+        *p++ = '0';
+        return p;
+    }
+    while((v != 0u) && (n < 10))
+    {
+        b[n++] = (char)('0' + (char)(v % 10u));
+        v /= 10u;
+    }
+    while(n != 0)
+    {
+        *p++ = b[--n];
+    }
+    return p;
+}
+
+/**
+* @brief 把行缓冲整行送出去（一次 SVC 0x1A）
+* @details 缓冲区在这一页里（RAM 窗口），内核的 user_ro_ok 才认；内核把长度
+*          夹在 128 字节以内，所以行缓冲只写短行。用户任务**不能**调
+*          arkrtos_board_puts：UART 是 MMIO，按任务页表下它落在 PL1 独占段，
+*          从 User 写它会数据中止。
+*/
+static void u_flush(ark_user_page_t *pg)
+{
+    pg->line[USER_LINE_BYTES - 1u] = '\0';
+    (void)arkrtos_shell_print(pg->line);
+}
+
+/* 页内清零：段是 NOLOAD，不能指望镜像里的初值（真机上电 RAM 内容不确定）。 */
+static void user_page_reset(ark_user_page_t *pg)
+{
+    uint32 i;
+
+    for(i = 0u; i < (uint32)(sizeof(ark_user_page_t) / 4u); i++)
+    {
+        ((uint32 *)(void *)pg)[i] = 0u;
+    }
+}
+
+/**
+* @brief 内核侧的控制台输出（shell 打印桩的强符号，见 kernel_stubs.c 的弱桩）
+* @details 本档没有 shell 任务，`arkrtos_shell_print_n()` 在这里直接写板级
+*          控制台：用户任务的 SVC 0x1A print 就是落到这里。返回已写字节数
+*          （>= 0 表示成功），与内核 svc_shell 的约定一致。
+*/
+int32 arkrtos_shell_print_n(const char *msg, uint32 len)
+{
+    uint32 i;
+
+    if((msg == 0) || (len == 0u))
+    {
+        return -1;
+    }
+    for(i = 0u; i < len; i++)
+    {
+        arkrtos_board_putc(msg[i]);
+    }
+    return (int32)len;
+}
+#endif /* ARKRTOS_USE_PRIV == 1 */
 
 static int32 s_sem = -1;
 
 /* 让读数本身可被观察，而不是"看起来在跑" */
 static volatile uint32 s_a_rounds = 0u;
 static volatile uint32 s_b_rounds = 0u;
+
+#if (ARKRTOS_USE_PRIV == 1)
+/* 用户任务号：main() 注册成功后写入。任务体自己**不**读它们 —— 按任务页表
+ * 打开后用户任务读不到内核 .bss，读数统一由特权任务 task_a 在 `[K]` 行给出；
+ * 这里留给 task_a 索引「本任务 SVC 分桶」与异常栈水位线。
+ * 任务只可能在 start_idle 之后被切上 CPU，而注册在此之前，无可见性竞争。 */
+static volatile int32 s_u_tid = -1;
+#if (ARKRTOS_USE_A7_USER_FAULT == 1)
+static volatile int32 s_f_tid = -1;
+#endif
+#endif /* ARKRTOS_USE_PRIV == 1 */
 
 /**
 * @brief 任务 A：周期性打印节拍与毫秒时间，并释放一次信号量
@@ -100,6 +249,38 @@ static void task_a(void)
             arkrtos_board_puts("\n");
         }
 
+#if (ARKRTOS_USE_PRIV == 1)
+        /* 内核侧观测行 `[K]`：用户任务自己读不到内核 .bss（按任务页表打开后
+         * 就是 DABT），所以「用户任务做了几次 SVC、异常栈用了多少、页面里的
+         * 轮次走到哪」必须由特权任务代读。这一行是本档所有用户态读数的唯一
+         * 事实来源，门禁 tools/qemu_a7_kernel_gate.py 逐列判红。
+         *
+         * 列序固定（门禁按列名取值，不按位置）：
+         *   svc_user 全局用户态 SVC 计数，svc_u 本用户任务分桶；
+         *   tstk_u   本用户任务异常栈历史最深字节（0 < x < 4096）；
+         *   faults   用户故障回收次数；u_round 页面里的轮次计数。
+         */
+        arkrtos_board_puts("[K] svc_user=");
+        arkrtos_board_putu(arkrtos_port_svc_user_count());
+        arkrtos_board_puts(" svc_u=");
+        arkrtos_board_putu(arkrtos_port_svc_user_count_task(s_u_tid));
+        arkrtos_board_puts(" tstk_u=");
+        arkrtos_board_putu(arkrtos_port_trap_stack_watermark(s_u_tid));
+#if (ARKRTOS_USE_A7_USER_FAULT == 1)
+        arkrtos_board_puts(" svc_f=");
+        arkrtos_board_putu(arkrtos_port_svc_user_count_task(s_f_tid));
+        arkrtos_board_puts(" tstk_f=");
+        arkrtos_board_putu(arkrtos_port_trap_stack_watermark(s_f_tid));
+        arkrtos_board_puts(" faults=");
+        arkrtos_board_putu(arkrtos_port_user_fault_count());
+        arkrtos_board_puts(" f_pass=");
+        arkrtos_board_putu(s_upage_f.pass);
+#endif
+        arkrtos_board_puts(" u_round=");
+        arkrtos_board_putu(s_upage_u.round);
+        arkrtos_board_puts("\n");
+#endif /* ARKRTOS_USE_PRIV == 1 */
+
         (void)arkrtos_sem_post_internal(s_sem);
 
         /* 阻塞 500 ms：挂进延时链，由节拍唤醒 */
@@ -132,47 +313,45 @@ static void task_b(void)
 }
 
 #if (ARKRTOS_USE_PRIV == 1)
-/* task_u 的任务号：注册后写入，任务体据此读自己的 SVC 分桶。任务只可能在
- * 调度器启动后被切上 CPU，而启动在注册之后，所以这里没有可见性竞争。 */
-static volatile int32 s_u_tid = -1;
 
 /**
-* @brief 任务 U：User(0x10) 模式下的任务，每轮打一次读数并发一次 SVC
-* @details 它是这一档唯一跑在非特权态的上下文，用来把三条链路一起压住：
+* @brief 任务 U：User(0x10) 模式下的任务，每轮在自己那一页里拼一行再 SVC 送出
+* @details 它是这一档唯一跑在非特权态的上下文，用来把四条链路一起压住：
 *          1) 首入：port 改初始帧（第 13 字 = 用户栈顶、CPSR 模式位 = User），
 *             出口宏 A7_EXIT 装好 r13_usr 后 rfeia 到入口 —— 与普通
 *             「从 SVC 返回用户任务」同一条路径，没有专用 trampoline；
 *          2) 每轮切换：r13_usr 是 CPU bank、不随任务走，所以 port 必须在
 *             进/出时把它从/向帧的第 13 字搬一次（见 arkrtos_context.S 的
 *             A7_EXIT）；
-*          3) SVC：`arkrtos_get_time_ms()` 从 User 发起，trap 帧的 CPSR 模式
-*             位必须是 0x10 —— svc_from_user 递增就是这条的硬证据，比
-*             「看起来能跑」可靠（UNDEF/ABT 仍是 fatal，不能靠它取证）。
+*          3) SVC：`arkrtos_get_time_ms()` 与 `arkrtos_shell_print()` 都从 User
+*             发起，trap 帧的 CPSR 模式位必须是 0x10 —— svc_from_user 递增
+*             就是这条的硬证据（读数由 task_a 的 `[K]` 行给出，用户任务自己
+*             读不到内核计数器，这也正好验证了隔离）；
+*          4) 按任务页表：本任务只被授予这一页（PL0 可读写），所以
+*             **行缓冲与用户栈都在页内**；写内核 .bss、写 UART(MMIO) 都会
+*             数据中止。能打印出这一行，就是「用户态只能碰自己那页」的实证。
+*
+*          这一行不能再用 arkrtos_board_puts：UART 是 MMIO，按任务页表下它
+*          落在 PL1 独占段，从 User 写它就是 DABT。整行由 u_puts/u_putu 拼进
+*          pg->line，再由一次 SVC 0x1A 送出（内核 user_ro_ok 认 RAM 窗口）。
 */
 static void task_u(void)
 {
-    uint32 round = 0u;
+    ark_user_page_t *pg = &s_upage_u;
 
     for(;;)
     {
-        arkrtos_board_puts("[U] round=");
-        arkrtos_board_putu(round);
-        arkrtos_board_puts(" mode=user svc_from_user=");
-        arkrtos_board_putu(arkrtos_port_svc_user_count());
-        /* 分桶读数：全局数会被同一镜像里其它用户任务（故障用例 task_f 每秒
-         * 一次 task_wait）搅动，只有本任务的桶能证明「每轮恰好两次 SVC」
-         * （get_time_ms + task_wait）。门禁判的就是这一列。 */
-        arkrtos_board_puts(" svc_self=");
-        arkrtos_board_putu(arkrtos_port_svc_user_count_task(s_u_tid));
-        /* 异常栈水位线（历史最深字节数）：证明「每次 SVC 的 C 段跑在本任务
-         * 自己那块 4 KB 上」，并且离顶满还有多远。门禁判 0 < tstack < 4096。 */
-        arkrtos_board_puts(" tstack=");
-        arkrtos_board_putu(arkrtos_port_trap_stack_watermark(s_u_tid));
-        arkrtos_board_puts(" ms=");
-        arkrtos_board_putu(arkrtos_get_time_ms());
-        arkrtos_board_puts("\n");
+        char *p = pg->line;
 
-        round++;
+        p = u_puts(p, "[U] round=");
+        p = u_putu(p, pg->round);
+        p = u_puts(p, " mode=user ms=");
+        p = u_putu(p, arkrtos_get_time_ms());
+        p = u_puts(p, "\n");
+        *p = '\0';
+        u_flush(pg);
+
+        pg->round++;
         /* 用户态只能走 SVC 版阻塞：`_internal` 是内核侧的直调实现，里面会
          * 直接做特权指令（cps / rfeia）与关中断，在 User 模式下必然 UNDEF。
          * 这一行是「非特权任务必须经系统调用进入内核」的实证约束，不是风格
@@ -183,60 +362,208 @@ static void task_u(void)
 #endif /* ARKRTOS_USE_PRIV == 1 */
 
 #if (ARKRTOS_USE_PRIV == 1) && (ARKRTOS_USE_A7_USER_FAULT == 1)
-/* 第一趟置 1，用来区分「重启前的第一趟」与「恢复后的第二趟」。
- * 必须是静态量：任务重启会由 arkrtos_task_stack_init() 重建栈帧，
- * 任务里的局部变量会回到初值，只有静态区不受影响。 */
-static volatile uint32 s_f_faulted = 0u;
-
-/* task_f 的任务号：与 s_u_tid 同理，注册后写入，任务体读自己的异常栈水位线。 */
-static volatile int32 s_f_tid = -1;
 
 /**
-* @brief 任务 F：用户态故意执行一条未定义指令，验证「故障回收而非停机」
-* @details 期望序列（门禁 tools/qemu_a7_kernel_gate.py 按此判红）：
-*          1) 第一趟打印 `[F] enter faults=0`，然后 `udf #0` 触发 UNDEF；
-*          2) port 的 a7_user_fault_recover() 判为「用户任务自己踩雷」，
-*             打恰好一条 `[A7 FAULT] task=.. kind=1 pc=.. psr=0x..10`，
-*             调 arkrtos_task_recover() 重启本任务；
-*          3) 第二趟从 entry 重跑，s_f_faulted 已是 1，打印
-*             `[F] alive faults=1` 并每秒打一次 —— 证明任务真的活过来了，
-*             而不是整机 wfi。
+* @brief 任务 F：用户态两趟故意踩雷，验证「故障回收而非停机」
+* @details 趟号 **存进本任务那一页**（pg->pass），不存内核静态量：任务重启
+*          会重建栈帧，局部变量回到初值；而页面是静态数据，重启不动它。这也
+*          正好说明「重启只换栈，不换地址空间」。
 *
-*          若 port 没把首入改写成用户态，本任务会以 SVC 特权跑在 udf 上，
-*          故障帧 psr 模式位就是 0x13，回收条件不成立 -> 走 `[A7 FATAL]`
-*          undef -> 整机停机。所以这一条用例同时验证了首入改写与回收两条。 */
+*          期望序列（门禁 tools/qemu_a7_kernel_gate.py 按此判红）：
+*          pass=0 → 1：打印 `[F] enter pass=1`，然后从用户态读内核 `.data`
+*                      里的 s_kernel_marker ⇒ 期望 **DABT(kind=4)**，且
+*                      `[A7 FAULT]` 行的 `far` 恰好等于横幅里的 kmark 地址。
+*                      这是「按任务页表把 PL0 挡在内核 RAM 之外」最硬的证据：
+*                      far 对得上说明是那条 ld、而不是别的野指针。
+*          pass=1 → 2：打印 `[F] pass=2 udf`，`udf #0` ⇒ 期望 **UNDEF(kind=1)**。
+*          pass=2 → 3：每 1000 ms 打印 `[F] alive pass=3`：两次回收之后任务
+*                      仍在跑，不是整机 wfi。
+*
+*          若按任务页表没打开（MMU=0/PRIV=0 的构建），第一趟那条读**不会**
+*          fault，任务会打印 `[F] no fault on kmark read` 并直接走到 udf ——
+*          这正是「该档不做隔离」的诚实读数，门禁按横幅有无 `[ark] mmu` 分流。
+*/
 static void task_f(void)
 {
-    if(s_f_faulted == 0u)
+    ark_user_page_t *pg = &s_upage_f;
+
+    while(pg->pass < 2u)
     {
-        s_f_faulted = 1u;
+        if(pg->pass == 0u)
+        {
+            char *p = pg->line;
 
-        arkrtos_board_puts("[F] enter faults=");
-        arkrtos_board_putu(arkrtos_port_user_fault_count());
-        arkrtos_board_puts(" tstack=");
-        arkrtos_board_putu(arkrtos_port_trap_stack_watermark(s_f_tid));
-        arkrtos_board_puts("\n");
+            pg->pass = 1u;
 
-        /* A32 未定义指令（UDiv 之类没有，udf 是架构里保证 UNDEF 的那条）。 */
-        __asm__ volatile("udf #0" ::: "memory");
+            p = u_puts(p, "[F] enter pass=1\n");
+            *p = '\0';
+            u_flush(pg);
 
-        /* 走到这里说明 udf 没触发异常 —— 只可能是回收被关掉后 port 把 UNDEF
-         * 当致命停机、根本回不来；所以这一行正常时永远打印不到。 */
-        arkrtos_board_puts("[F] udf did not trap?!\n");
+            /* 用户态读内核 .data：按任务页表下必 DABT，far == 下面的地址。 */
+            (void)*(volatile uint32 *)((unsigned long)pg->kmark);
+
+            p = pg->line;
+            p = u_puts(p, "[F] no fault on kmark read (isolation off)\n");
+            *p = '\0';
+            u_flush(pg);
+            pg->pass = 2u;
+        }
+        else /* pass == 1：被 DABT 回收后从入口重跑 */
+        {
+            char *p = pg->line;
+
+            pg->pass = 2u;
+
+            p = u_puts(p, "[F] pass=2 udf\n");
+            *p = '\0';
+            u_flush(pg);
+
+            /* A32 未定义指令（udf 是架构里保证 UNDEF 的那条）。 */
+            __asm__ volatile("udf #0" ::: "memory");
+
+            /* 走到这里说明 udf 没触发异常 —— 只可能是回收被关掉后 port 把
+             * UNDEF 当致命停机、根本回不来；正常时永远打印不到。 */
+            p = pg->line;
+            p = u_puts(p, "[F] udf did not trap?!\n");
+            *p = '\0';
+            u_flush(pg);
+        }
     }
 
     for(;;)
     {
-        arkrtos_board_puts("[F] alive faults=");
-        arkrtos_board_putu(arkrtos_port_user_fault_count());
-        arkrtos_board_puts(" tstack=");
-        arkrtos_board_putu(arkrtos_port_trap_stack_watermark(s_f_tid));
-        arkrtos_board_puts("\n");
+        char *p = pg->line;
+
+        p = u_puts(p, "[F] alive pass=3\n");
+        *p = '\0';
+        u_flush(pg);
 
         arkrtos_task_wait(1000u);
     }
 }
 #endif /* PRIV && A7_USER_FAULT */
+
+#if (ARKRTOS_USE_PRIV == 1) && (ARKRTOS_USE_A7_FPU == 1)
+
+/**
+* @brief VFP 现场保存的两个夹具任务（V = 验证方，W = 破坏方）
+* @details 这一对要证明的是一件很具体的事：**s0-s31 是全局唯一的物理寄存器
+*          堆，切换时如果不存/不装，两个用浮点的任务就会互相覆盖**。
+*
+*          V：把 s0..s7 写成「轮次派生值」（每轮都不同）→ 阻塞 300 ms →
+*             读回逐字比对 → 打 `[V] round=N ok` 或 `[V] round=N BAD ...`。
+*          W：每轮往同一批寄存器写垃圾（0xDEAD....+轮次），打 `[W] clobber
+*             round=N`，再阻塞 250 ms。两者周期错开，保证 V 睡着的窗口里
+*             W 至少醒一次、真的把寄存器写过。
+*
+*          为什么夹具用**内联汇编**而不是 C 浮点表达式：本档全程
+*          `-mfloat-abi=soft`，编译器不生成 VFP 代码（这是刻意的 —— 内核对
+*          浮点的依赖要显式可见）。浮点只从这两个 `vldmia/vstmia` 进出，
+*          C 侧的算术与打印全是整数。
+*
+*          两个任务都是特权任务：用户态下 VFP 访问还涉及 CPACR 的 PL0 位，
+*          那属于「用户态能不能用浮点」的另一个问题，不在本项欠账里。
+*          边界见 docs/QEMU模拟器移植与验证.md §21。
+*/
+static uint32 s_v_want[8] __attribute__((aligned(8)));
+static uint32 s_v_got[8]  __attribute__((aligned(8)));
+static volatile uint32 s_v_round = 0u;
+static volatile uint32 s_w_round = 0u;
+
+/* src[0..7] → s0..s7 */
+static void fp_load8(const uint32 *src)
+{
+    /* `.fpu vfpv4` 必须写在 asm 里：本档 -mfloat-abi=soft，编译器不会替我们
+     * 输出 .fpu 指令（它一个 VFP 指令也不生成），只剩汇编器还认这些
+     * mnemonic —— 不给它这个指令就报 "selected processor does not support"。 */
+    __asm__ volatile(".fpu vfpv4\n\tvldmia %0, {s0-s7}" : : "r"(src) : "memory");
+}
+
+/* s0..s7 → dst[0..7] */
+static void fp_store8(uint32 *dst)
+{
+    __asm__ volatile(".fpu vfpv4\n\tvstmia %0, {s0-s7}" : : "r"(dst) : "memory");
+}
+
+static void task_v(void)
+{
+    uint32 round = 0u;
+
+    for(;;)
+    {
+        uint32 i;
+        uint32 bad = 0u;
+        uint32 want = 0x5A5A0000u + ((round & 0xFFu) << 8);
+
+        for(i = 0u; i < 8u; i++)
+        {
+            s_v_want[i] = want + i;
+        }
+        fp_load8(s_v_want);          /* s0..s7 = want */
+
+        /* 睡一觉：窗口里 task_w 会往同一批寄存器写垃圾。本任务的现场
+         * 要么由切换代码保管（ok），要么被它踩掉（BAD）。 */
+        arkrtos_task_wait_internal(300u);
+
+        fp_store8(s_v_got);
+
+        for(i = 0u; i < 8u; i++)
+        {
+            if(s_v_got[i] != s_v_want[i])
+            {
+                bad = 1u;
+                arkrtos_board_puts("[V] round=");
+                arkrtos_board_putu(round);
+                arkrtos_board_puts(" BAD i=");
+                arkrtos_board_putu(i);
+                arkrtos_board_puts(" want=");
+                arkrtos_board_puthex(s_v_want[i]);
+                arkrtos_board_puts(" got=");
+                arkrtos_board_puthex(s_v_got[i]);
+                arkrtos_board_puts("\n");
+                break;
+            }
+        }
+        if(bad == 0u)
+        {
+            arkrtos_board_puts("[V] round=");
+            arkrtos_board_putu(round);
+            arkrtos_board_puts(" ok\n");
+        }
+
+        round++;
+        s_v_round++;
+    }
+}
+
+static void task_w(void)
+{
+    uint32 round = 0u;
+    uint32 junk[8] __attribute__((aligned(8)));
+
+    for(;;)
+    {
+        uint32 i;
+        uint32 base = 0xDEAD0000u + ((round & 0xFFu) << 8);
+
+        for(i = 0u; i < 8u; i++)
+        {
+            junk[i] = base + i;
+        }
+        fp_load8(junk);              /* s0..s7 = 垃圾 */
+
+        arkrtos_board_puts("[W] clobber round=");
+        arkrtos_board_putu(round);
+        arkrtos_board_puts("\n");
+
+        round++;
+        s_w_round++;
+
+        arkrtos_task_wait_internal(250u);
+    }
+}
+
+#endif /* PRIV && A7_FPU */
 
 /**
 * @brief 进入空闲上下文并启动调度
@@ -284,8 +611,19 @@ int main(void)
 #if (ARKRTOS_USE_PRIV == 1) && (ARKRTOS_USE_A7_USER_FAULT == 1)
     int32 id_f;
 #endif
+#if (ARKRTOS_USE_PRIV == 1) && (ARKRTOS_USE_A7_FPU == 1)
+    int32 id_v;
+    int32 id_w;
+#endif
 
     arkrtos_port_board_init();
+
+#if (ARKRTOS_USE_MMU_PER_TASK == 1)
+    /* MMU bring-up 必须在任何任务起来之前：内核表是恒等映射（VA == PA），所以
+     * 打开它不改任何地址，只是让权限位开始生效。此后每次切换到用户任务，
+     * port 会把 TTBR0 换成该任务自己的那张表（见 arkrtos_port.c 的两处钩子）。 */
+    a7_mmu_init();
+#endif
 
     arkrtos_cfg_load();
 
@@ -313,6 +651,42 @@ int main(void)
         s_f_tid = id_f;
     }
 #endif
+
+#if (ARKRTOS_USE_PRIV == 1) && (ARKRTOS_USE_A7_FPU == 1)
+    /* 浮点夹具：两个特权任务，优先级排在用户任务之后，让用户态读数先稳定。 */
+    id_v = arkrtos_task_register(task_v, s_stack_v, sizeof(s_stack_v), 14u, 0u);
+    id_w = arkrtos_task_register(task_w, s_stack_w, sizeof(s_stack_w), 15u, 0u);
+#endif
+
+#if (ARKRTOS_USE_PRIV == 1)
+    /* 用户页是 NOLOAD 段（不占镜像体积），RAM 上电内容不确定，必须自己清零。
+     * 放在注册之后、开中断之前：任务只可能在 start_idle 之后被切上 CPU。 */
+    user_page_reset(&s_upage_u);
+#if (ARKRTOS_USE_A7_USER_FAULT == 1)
+    user_page_reset(&s_upage_f);
+    /* task_f 第一趟要读的「内核地址」由这里发下来：用户页里只存地址，不存
+     * 值 —— 值留在内核 .data，用户态越过页表就是 DABT。 */
+    s_upage_f.kmark = (uint32)(unsigned long)&s_kernel_marker;
+#endif
+
+#if (ARKRTOS_USE_MMU_PER_TASK == 1)
+    /* 把每个用户任务绑到它自己那一页：页表在该页所在的 1 MiB 段上建 L2，
+     * 只给这一页 PL0 可读写，其余保持 PL1 独占。未登记的用户任务会在切换
+     * 时打一次告警并退回内核表（隔离对该任务失效），不静默降级。 */
+    if(id_u > 0)
+    {
+        a7_mmu_per_task_register(id_u,
+                                 (uint32)(unsigned long)&s_upage_u);
+    }
+#if (ARKRTOS_USE_A7_USER_FAULT == 1)
+    if(id_f > 0)
+    {
+        a7_mmu_per_task_register(id_f,
+                                 (uint32)(unsigned long)&s_upage_f);
+    }
+#endif
+#endif /* ARKRTOS_USE_MMU_PER_TASK */
+#endif /* ARKRTOS_USE_PRIV */
 
     arkrtos_port_irq_init();
 
@@ -359,6 +733,42 @@ int main(void)
     arkrtos_board_puts(" idle=");
     arkrtos_board_puthex(arkrtos_port_trap_stack_base(0));
     arkrtos_board_puts("\n");
+
+#if (ARKRTOS_USE_PRIV == 1)
+    /* 用户页与内核标记的地址：门禁拿这一行当对账基准 ——
+     *   kmark 是 task_f 第一趟要读的地址（期望 DABT 的 far == kmark），
+     *   u/f   是两个用户任务各自被授予的那一页（期望落在 SLOT_RAM 池内、
+     *         互不相同、4 KB 对齐）。
+     * MMU 没打开时 u/f 仍是「登记值」，但页表不会用它 —— 门禁按这一行前面
+     * 有没有 `[ark] mmu on` 分流判据，不会把「登记了」当成「隔离生效了」。 */
+    arkrtos_board_puts("[ark] mmu on=");
+    arkrtos_board_putu((uint32)ARKRTOS_USE_MMU_PER_TASK);
+    arkrtos_board_puts(" u=");
+    arkrtos_board_puthex((uint32)(unsigned long)&s_upage_u);
+#if (ARKRTOS_USE_A7_USER_FAULT == 1)
+    arkrtos_board_puts(" f=");
+    arkrtos_board_puthex((uint32)(unsigned long)&s_upage_f);
+#endif
+    arkrtos_board_puts(" kmark=");
+    arkrtos_board_puthex((uint32)(unsigned long)&s_kernel_marker);
+    arkrtos_board_puts(" slot_base=");
+    arkrtos_board_puthex((uint32)SLOT_RAM_BASE);
+    arkrtos_board_puts(" slot_total=");
+    arkrtos_board_puthex((uint32)SLOT_RAM_TOTAL);
+    arkrtos_board_puts("\n");
+
+    /* 浮点现场保存横幅：on=1 时给出两个夹具的任务号，门禁据此判 `[V]`/`[W]`
+     * 两组读数；on=0 时不得出现这两组行（否则就是把「没开」当成「开了」）。 */
+    arkrtos_board_puts("[ark] fpu on=");
+    arkrtos_board_putu((uint32)ARKRTOS_USE_A7_FPU);
+#if (ARKRTOS_USE_A7_FPU == 1)
+    arkrtos_board_puts(" v=");
+    arkrtos_board_putu((uint32)id_v);
+    arkrtos_board_puts(" w=");
+    arkrtos_board_putu((uint32)id_w);
+#endif
+    arkrtos_board_puts("\n");
+#endif
 
     arkrtos_start_idle();
 

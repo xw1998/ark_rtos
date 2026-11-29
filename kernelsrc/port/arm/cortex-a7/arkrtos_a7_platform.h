@@ -31,6 +31,32 @@ void a7_putu(uint32_t v);
 void a7_mmu_init(void);
 uint32_t a7_mmu_sctlr(void);
 
+/* ---- MMU 按任务页表（ARKRTOS_USE_MMU_PER_TASK，默认 0）----
+ * 关档时下面这组符号不存在（不是空实现）：打开才编进内核。
+ *
+ * `a7_mmu_per_task_register(tid, page)`：给一个用户任务登记它自己的那一页
+ * 4 KB 用户内存（页基址，低 12 位忽略）。表在第一次切到该任务时才建。
+ *
+ * `a7_mmu_use_task_table(tid)` / `a7_mmu_use_kernel_table()`：由 port 的两条
+ * 出口（任务上下文切换、异常出口结算）按「即将恢复的任务」调用。切表 = 写
+ * TTBR0 + TLBIALL + DSB/ISB；已经在该表上时是空操作。
+ *
+ * `a7_mmu_ttbr0()` / `a7_mmu_user_page(tid)`：诊断读数（门禁证明「用户任务
+ * 跑的是自己的表、各有一页」），不参与调度。 */
+/* 本头可能先于 arkrtos_features.h 被包含（platform.c 的包含顺序），
+ * 所以默认值在这里再护一次；值仍由 features.h / 板级头唯一决定。 */
+#ifndef ARKRTOS_USE_MMU_PER_TASK
+#define ARKRTOS_USE_MMU_PER_TASK 0
+#endif
+#if (ARKRTOS_USE_MMU_PER_TASK == 1)
+void a7_mmu_per_task_register(int32_t tid, uint32_t page);
+uint32_t a7_mmu_user_page(int32_t tid);
+uint32_t a7_mmu_user_stack_top(int32_t tid);
+uint32_t a7_mmu_use_task_table(int32_t tid);
+void a7_mmu_use_kernel_table(void);
+uint32_t a7_mmu_ttbr0(void);
+#endif
+
 /* ---- 异常向量 ---- */
 void a7_vectors_install(void);     /* 写 VBAR = &_vectors */
 void a7_fault(uint32_t tag);       /* 未定义/预取/数据异常：打标记后停机 */

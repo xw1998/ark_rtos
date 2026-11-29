@@ -54,6 +54,11 @@ WANTED = [
     # 和 audit 报的不是同一块内存（audit 的运行期比对就查这一条）。
     "CRASH_LOG_BASE",
     "CRASH_LOG_SIZE",
+    # 镜像 RAM 池：A7 bring-up 把两个用户任务的页放在池头部（见
+    # example/qemu_imx6ull_ark/link.ld.in 的 .userram）。链接脚本要靠这两个
+    # 宏把 .userram 钉在池内并断言不越界。
+    "SLOT_RAM_BASE",
+    "SLOT_RAM_TOTAL",
 ]
 
 

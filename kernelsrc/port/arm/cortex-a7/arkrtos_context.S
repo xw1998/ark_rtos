@@ -394,4 +394,66 @@ arkrtos_port_resume_task:
  *          的 C 栈，也读不了任务表）。
  * ============================================================ */
 
+/* ============================================================
+ * VFP/NEON 现场保存（ARKRTOS_USE_A7_FPU=1 时才有符号）
+ * @details 为什么放在这里而不是 C：`vstmia`/`vmrs`/`vmsr` 在
+ *          `-mfloat-abi=soft` 下编译器不生成、也不保证内联汇编被允许用
+ *          （需要 -mfpu）；本文件由 GCC 预处理后交给汇编器，一行
+ *          `.fpu vfpv4` 就让 mnemonics 可用，且**不改变任何 C 代码的
+ *          浮点 ABI**（仍是 soft，浮点只从手写夹具进出）。
+ *
+ *          保存范围：s0-s31（32 字 = 128 字节）+ FPSCR（1 字）。d0-d15 与
+ *          s0-s31 共用物理寄存器，所以 d 寄存器也被覆盖；d16-d31（NEON 的
+ *          高 16 个双字寄存器）不在其中 —— 本档不用 NEON 数据通路，
+ *          这条边界写在文档 §21 的「仍不构成」里。
+ *
+ *          每任务一块 33 字（见 arkrtos_port.c 的 s_fp_save），按 8 字节
+ *          对齐：VSTM/VLDM 对 s 寄存器列表只要求字对齐，但 8 字节对齐不
+ *          增加任何代价，也给将来存 d 寄存器留位。
+ * ============================================================ */
+#if (ARKRTOS_USE_A7_FPU == 1)
+
+    .fpu    vfpv4
+    .section .text.a7_fp, "ax", %progbits
+    .align  3
+
+/* void a7_fp_save(uint32 *p)：p[0..31] = s0..s31，p[32] = FPSCR */
+    .global a7_fp_save
+    .type   a7_fp_save, %function
+a7_fp_save:
+    vstmia  r0, {s0-s31}
+    vmrs    r1, fpscr
+    str     r1, [r0, #128]
+    bx      lr
+    .size   a7_fp_save, . - a7_fp_save
+
+/* void a7_fp_restore(const uint32 *p)：与 a7_fp_save 逆向 */
+    .global a7_fp_restore
+    .type   a7_fp_restore, %function
+a7_fp_restore:
+    vldmia  r0, {s0-s31}
+    ldr     r1, [r0, #128]
+    vmsr    fpscr, r1
+    bx      lr
+    .size   a7_fp_restore, . - a7_fp_restore
+
+/* void a7_fp_hw_init(void)：CPACR 放出 CP10/CP11，再置 FPEXC.EN
+ * @details 两步都必须做：CPACR 只授予「允许访问协处理器」，FPEXC.EN 才是
+ *          VFP 单元的总开关；只做前一步时第一条 VFP 指令仍是 UNDEF。写
+ *          CPACR 之后要 isb，否则后续指令可能按旧配置取指。 */
+    .global a7_fp_hw_init
+    .type   a7_fp_hw_init, %function
+a7_fp_hw_init:
+    mrc     p15, 0, r0, c1, c0, 2       /* CPACR */
+    orr     r0, r0, #(0xFu << 20)       /* CP10/CP11：PL0+PL1 全访问 */
+    mcr     p15, 0, r0, c1, c0, 2
+    isb
+    mov     r0, #0x40000000             /* FPEXC.EN */
+    vmsr    fpexc, r0
+    isb
+    bx      lr
+    .size   a7_fp_hw_init, . - a7_fp_hw_init
+
+#endif /* ARKRTOS_USE_A7_FPU == 1 */
+
     .end

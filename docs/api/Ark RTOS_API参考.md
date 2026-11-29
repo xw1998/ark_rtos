@@ -72,7 +72,8 @@
 - [kernelsrc/include/arkrtos_utest.h](#kernelsrcincludearkrtos_utesth)（22 项）
 - [kernelsrc/include/arkrtos_version.h](#kernelsrcincludearkrtos_versionh)（2 项）
 - [kernelsrc/include/arkrtos_vfs.h](#kernelsrcincludearkrtos_vfsh)（44 项）
-- [kernelsrc/port/arm/cortex-a7/arkrtos_port.c](#kernelsrcportarmcortex-a7arkrtos_portc)（16 项）
+- [kernelsrc/port/arm/cortex-a7/arkrtos_a7_platform.c](#kernelsrcportarmcortex-a7arkrtos_a7_platformc)（7 项）
+- [kernelsrc/port/arm/cortex-a7/arkrtos_port.c](#kernelsrcportarmcortex-a7arkrtos_portc)（17 项）
 - [kernelsrc/port/arm/cortex-m3/arkrtos_port.c](#kernelsrcportarmcortex-m3arkrtos_portc)（9 项）
 - [kernelsrc/port/arm/cortex-m4/arkrtos_port.c](#kernelsrcportarmcortex-m4arkrtos_portc)（9 项）
 - [kernelsrc/port/arm/cortex-m7/arkrtos_port.c](#kernelsrcportarmcortex-m7arkrtos_portc)（9 项）
@@ -10619,6 +10620,80 @@ void arkrtos_vfs_app_task_exit(uint32 task_id);
 > 说明：必须在任务还被标记为有效时调用（表里靠任务号比对），且对没有
 句柄的任务是无副作用的空操作。
 
+## kernelsrc/port/arm/cortex-a7/arkrtos_a7_platform.c
+
+### `void a7_mmu_per_task_register(int32_t tid, uint32_t page) {`
+
+```c
+void a7_mmu_per_task_register(int32_t tid, uint32_t page) {
+```
+
+**给任务登记它自己那一页用户内存（4 KB 对齐，取整页）**
+- `tid`：任务号（1..ARKRTOS_TASK_MAX_NUM；其它值忽略）
+- `page`：页基址（低 12 位被忽略）
+只记账，不建表。表在**第一次切到该任务**时建：这一刻之前该任务
+还没跑过，没人能观察到「表还没建」这个中间态。
+
+### `uint32_t a7_mmu_user_page(int32_t tid) {`
+
+```c
+uint32_t a7_mmu_user_page(int32_t tid) {
+```
+
+**该任务登记的用户页基址（0 = 没登记）**
+诊断读数：门禁据此证明「两个用户任务各有一页、地址不同」。
+
+### `uint32_t a7_mmu_user_stack_top(int32_t tid) {`
+
+```c
+uint32_t a7_mmu_user_stack_top(int32_t tid) {
+```
+
+**该任务用户栈的栈顶（页尾；0 = 没登记页）**
+用户栈长在用户页尾部（向下生长），与内核帧不再共用生长区：共享
+会让用户改写自己 trap 帧里保存的 CPSR，一条 `msr spsr` 就提权。
+首入改写用它填帧的字 13（见 arkrtos_port.c 的 a7_first_entry_fixup）。
+
+### `static void a7_mmu_task_table_build(int32_t tid) {`
+
+```c
+static void a7_mmu_task_table_build(int32_t tid) {
+```
+
+**建该任务的一级/二级表（幂等）**
+三步：内核表为底收 AP → 镜像区改 PL0 只读 → 用户页那 1 MiB 换小节表
+并只把该任务自己那一页打开。全程只写本任务自己的两块表，不碰内核表。
+
+### `static void a7_mmu_load(uint32_t ttbr) {`
+
+```c
+static void a7_mmu_load(uint32_t ttbr) {
+```
+
+**把 TTBR0 换成新表并让 TLB 全部失效**
+顺序不能换：写 TTBR0 之前 DSB 保证之前的访问都完成，写完之后必须
+TLBIALL —— 旧表留下的 TLB 项与 ASID 0 相同，不刷掉就会「换了表还
+按旧权限走」。ISB 让后续取指看见新表。
+
+### `void a7_mmu_use_kernel_table(void) {`
+
+```c
+void a7_mmu_use_kernel_table(void) {
+```
+
+**切回内核表（不重复装载）**
+
+### `uint32_t a7_mmu_use_task_table(int32_t tid) {`
+
+```c
+uint32_t a7_mmu_use_task_table(int32_t tid) {
+```
+
+**切到该任务自己的表**
+**返回**：1 = 已在该任务的表上；0 = 该任务没有登记的页（调用方应视为配置错误）
+没登记用户页时**退回内核表**并打一条告警，不做静默降级：用户任务
+若真被切上去，第一次压栈就会权限中止，读起来像无关的 bug。
+
 ## kernelsrc/port/arm/cortex-a7/arkrtos_port.c
 
 ### `#include "arkrtos_hal.h" #include "arkrtos_task.h" #include "arkrtos_c`
@@ -10748,6 +10823,20 @@ stack_init() 就地重建，这条约定一旦不成立，bootstrap 的
 `sub ip, sp, #72` 就把 r13_usr 装成垃圾（实测 0），任务以 user 态
 从 entry 起跑、第一次 push 就写 0xFFFFFFF8 数据中止，然后无限重启。
 改成「帧里写死用户栈顶」后，恢复路径不再依赖任何寄存器约定。
+
+### `static void a7_fp_switch(int32 prev, int32 next) {`
+
+```c
+static void a7_fp_switch(int32 prev, int32 next) {
+```
+
+**切换时的 FP 现场交接：存 outgoing、装 incoming**
+- `prev`：切换前在跑的任务号（0 = idle）
+- `next`：切换后要跑的任务号（0 = idle）
+只在「真的换了任务」时动寄存器：prev == next（调度器算出下一个还是
+自己）时保存再恢复是等价操作，但会白白多走 33 个字、还会把
+「故障回收刚清零的槽」用故障点现场写回去，所以直接返回。
+idle 没有 FP 上下文（它只 WFI），两侧都跳过。
 
 ### `uint32 *a7_switch_inline(uint32 *frame) {`
 

@@ -109,7 +109,13 @@ DMS_TOL = 30            # d_ms 允许 500 ± 30（±6%）
 MIN_A_ROUNDS = 6        # 至少 6 轮 A 打印
 MIN_B_WAKES = 5         # 至少 5 次真实切换
 MIN_U_ROUNDS = 5        # 用户态档至少 5 轮 [U] 打印
+MIN_K_ROWS = 3          # 至少 3 条 [K] 内核侧代读行（用户态读数的唯一来源）
+# imx6ull_100ask 分区：CHIP_RAM_BASE = 0x80200000，KERNEL_RAM_BASE = +SHARE(8KB)。
+# 用来判「task_f 读的那个地址确实落内核 RAM」，不是随便哪个地址。
+A7_KERNEL_RAM_BASE = 0x80202000
 MIN_F_ALIVE = 2         # 故障回收档至少要看到 2 次 [F] alive（任务真活过来了）
+MIN_V_ROUNDS = 5        # 浮点现场保存档至少 5 轮 [V] 校验（全部 ok）
+MIN_W_ROUNDS = 5        # 且至少 5 次 [W] 破坏（证明校验窗口里真有人写过寄存器）
 TRAP_STACK_BYTES = 4096 # 每任务异常栈容量（arkrtos_port.c 的 A7_TRAP_STACK_WORDS*4）
 
 FAILURES = []
@@ -272,157 +278,323 @@ def _synthetic(a_rounds=8, b_wakes=7, d_tick=1014, d_ms=507,
 def judge_priv(text):
     """判用户态档（PRIV=1）串口文本。返回问题列表（空 = 全中）。
 
-    先复跑内核档的全部判据（A/B/节拍/SVC/无致命），再加用户态专属两组：
+    先复跑内核档的全部判据（A/B/节拍/SVC/无致命），再判用户态三组：
 
-    1) 用户态本身：[U] 轮数、**本任务** SVC 计数 svc_self 每轮 +2、ms 单调递增；
-    2) 用户态故障回收（ARKRTOS_USE_A7_USER_FAULT，Makefile 里 UFAULT ?= PRIV）：
-       任务 F 用一条 `udf #0` 故意踩雷，期望「恰好一条 `[A7 FAULT]`（kind=1、
-       模式位 User）→ 任务在 User 态被重启 → `[F] alive faults=1` 持续打印」。
-       判据写死三件事，任何一条不成立都说明回收链断了：
-         - 故障行数 = 1（0 = 没判成用户故障直接停机；>1 = 无限重启）；
-         - faults 恒为 1（restart 计数器没被重置，重启是真的）；
-         - 没有 `recover failed`。
+    1) 用户态任务本身：`[U]` 行轮数、毫秒单调；`[K]` 行（内核侧代读）里
+       **本任务** 的 SVC 分桶单调且末值够、异常栈水位线在 (0, 4096) 内、
+       页面里的轮次与 `[U]` 行对得上；
+    2) 按任务页表（ARKRTOS_USE_MMU_PER_TASK）：`[ark] mmu on=1` 横幅给出两个
+       用户页与内核标记地址 —— 页必须 4 KB 对齐、互不相同、落在 SLOT_RAM 池内；
+       kmark 必须在内核 RAM 且低于 SLOT_RAM 池。task_f 第一趟从用户态读它，
+       必须打出 **DABT(kind=4)** 且 `far == kmark`、`fsr` 是权限中止而不是
+       转换中止（转换中止 = 映射没建，权限中止 = 映射建了但 PL0 无权）；
+    3) 故障回收：两趟踩雷（DABT + UNDEF）各自恰好一条 `[A7 FAULT]`、kind 顺序
+       为 4 → 1、psr 模式位都是 User，任务每次都重跑并最终常驻 `[F] alive pass=3`。
+
+    4) 浮点现场保存（ARKRTOS_USE_A7_FPU）：`[ark] fpu on=1` 时必须有 `[V] round=N ok`
+       至少 MIN_V_ROUNDS 条、**一条 BAD 都不许有**，且 `[W] clobber round=N` 至少
+       MIN_W_ROUNDS 条 —— BAD 的具体形态是 `[V] ... got=DEAD....`，也就是
+       「验证方睡一觉回来发现寄存器里是破坏方写的垃圾」；`[W]` 少说明校验窗口
+       里根本没人写过，那样的 `[V] ok` 是空判。`fpu on=0` 时这两组行都不许出现。
+
+    MMU 没打开（`mmu on=0`）时第 2 组按「不隔离」的诚实读数判：必须有且仅有一条
+    `[F] no fault on kmark read (isolation off)`，故障只有 UNDEF 一条。这样
+    两档各自判各自的结论，不会把「没开」当成「开了」。
     """
     problems = judge(text)
     tag = "user-task: "
 
-    rows = re.findall(r"\[U\] round=(\d+) mode=user svc_from_user=(\d+) "
-                      r"svc_self=(\d+) tstack=(\d+) ms=(\d+)", text)
+    # ---- 横幅：用户页与内核标记 ----
+    mmu_on = False
+    kmark = None
+    bm = re.search(r"\[ark\] mmu on=(\d+) u=([0-9A-Fa-f]+)"
+                   r"(?: f=([0-9A-Fa-f]+))? kmark=([0-9A-Fa-f]+)"
+                   r" slot_base=([0-9A-Fa-f]+) slot_total=([0-9A-Fa-f]+)", text)
+    if not bm:
+        problems.append("缺 `[ark] mmu` 横幅（用户页/内核标记地址没有证据）")
+    else:
+        mmu_on = bm.group(1) == "1"
+        u_pg = int(bm.group(2), 16)
+        f_pg = int(bm.group(3), 16) if bm.group(3) else None
+        kmark = int(bm.group(4), 16)
+        sbase = int(bm.group(5), 16)
+        stot = int(bm.group(6), 16)
+        if stot == 0:
+            problems.append(tag + "slot_total=0（SLOT_RAM 池没有容量）")
+        for name, pg in (("u", u_pg), ("f", f_pg)):
+            if pg is None:
+                continue
+            if pg % 4096 != 0:
+                problems.append(tag + "用户页 %s=%08X 不是 4 KB 对齐" % (name, pg))
+            if pg < sbase or pg + 4096 > sbase + stot:
+                problems.append(tag + "用户页 %s=%08X 不在 SLOT_RAM 池 "
+                                      "[%08X, %08X) 内" % (name, pg, sbase, sbase + stot))
+        if f_pg is not None and f_pg == u_pg:
+            problems.append(tag + "两个用户任务拿到同一页 %08X（页隔离失效）" % u_pg)
+        if not (A7_KERNEL_RAM_BASE <= kmark < sbase):
+            problems.append(tag + "kmark=%08X 不在内核 RAM [%08X, %08X) 内"
+                            "（读它就不是「越权读内核数据」了）"
+                            % (kmark, A7_KERNEL_RAM_BASE, sbase))
+
+    # ---- [U]：用户任务自己的行 ----
+    rows = re.findall(r"\[U\] round=(\d+) mode=user ms=(\d+)", text)
     if len(rows) < MIN_U_ROUNDS:
         problems.append(tag + "[U] 打印只有 %d 轮 < %d（User 任务没跑够窗口）"
                         % (len(rows), MIN_U_ROUNDS))
         return problems
-
-    rounds = [int(r) for r, _, _, _, _ in rows]
-    svcs = [int(v) for _, v, _, _, _ in rows]
-    selfs = [int(v) for _, _, v, _, _ in rows]
-    tstk = [int(v) for _, _, _, v, _ in rows]
-    mss = [int(v) for _, _, _, _, v in rows]
-
+    rounds = [int(r) for r, _ in rows]
+    mss = [int(v) for _, v in rows]
     if rounds != list(range(len(rows))):
         problems.append(tag + "轮次不连续：%s" % rounds[:8])
-
-    # 每轮两次 SVC（get_time_ms + task_wait），打印发生在两次之前；所以同一
-    # 个任务的相邻两行必然差 2。判的是**本任务分桶**而不是全局总数：镜像里
-    # 还有故障用例 task_f，它每秒一次 task_wait 也是一次用户态 SVC，会把
-    # 全局数搅成 +2/+3 交替（曾经因此误判）。
-    steps = sorted(set(b - a for a, b in zip(selfs, selfs[1:])))
-    if steps != [2]:
-        problems.append(tag + "svc_self 增量不是恒为 2：%s（本任务的 User 态 "
-                              "SVC 没按轮发生）" % steps[:8])
-    need = 2 * (len(rows) - 1)
-    if selfs[-1] < need:
-        problems.append(tag + "svc_self 末值 %d < %d（本任务的用户态 SVC 次数不够）"
-                        % (selfs[-1], need))
-
-    # 全局总数只需「不倒退、不小于本任务分桶」：它被别的用户任务搅动是正常的，
-    # 但倒退说明计数被清零，小于分桶说明分桶在别的路径上被写错。
-    if svcs != sorted(svcs):
-        problems.append(tag + "svc_from_user 全局计数不单调：%s" % svcs[:8])
-    elif svcs[-1] < selfs[-1]:
-        problems.append(tag + "svc_from_user 全局 %d < 本任务 %d（分桶统计写错）"
-                        % (svcs[-1], selfs[-1]))
-
     if mss != sorted(mss):
         problems.append(tag + "ms 读数不单调：%s" % mss[:8])
     if mss[-1] <= 0:
         problems.append(tag + "ms 读数全为 0（SVC 时间没取到）")
 
-    # ---- 每任务异常栈的水位线（运行期证据，与横幅里的地址互补）----
-    # tstack = 本任务那块 4 KB 异常栈的历史最深用量（字节）。0 = 从没用过
-    # （trap C 段没跑在本任务自己的栈上），顶到 4096 = 可能已经溢出。
-    if any(v <= 0 for v in tstk):
-        problems.append(tag + "[U] tstack 出现非正值 %s（本任务的异常栈没被用过）"
-                        % tstk[:8])
-    elif any(v >= TRAP_STACK_BYTES for v in tstk):
-        problems.append(tag + "[U] tstack 顶到 %d（>= %d，异常栈可能已溢出）"
-                        % (max(tstk), TRAP_STACK_BYTES))
-    if tstk != sorted(tstk):
-        problems.append(tag + "[U] tstack 水位线不单调：%s" % tstk[:8])
+    # ---- [K]：内核侧代读的行 ----
+    # [K] svc_user= svc_u= tstk_u= [svc_f= tstk_f= faults= f_pass=] u_round=
+    ks = re.findall(r"\[K\] svc_user=(\d+) svc_u=(\d+) tstk_u=(\d+)"
+                    r"(?: svc_f=(\d+) tstk_f=(\d+) faults=(\d+) f_pass=(\d+))?"
+                    r" u_round=(\d+)", text)
+    if len(ks) < MIN_K_ROWS:
+        problems.append(tag + "`[K]` 行只有 %d 条 < %d（用户态读数没有内核侧证据）"
+                        % (len(ks), MIN_K_ROWS))
+        return problems
 
-    # task_f 的异常栈同理：故障回收的 C 段（含打印）必须跑在它自己那块上。
-    ftstk = [int(v) for v in re.findall(
-        r"\[F\] (?:enter faults=0|alive faults=\d+) tstack=(\d+)", text)]
-    if not ftstk:
-        problems.append(tag + "缺少 [F] 的 tstack 读数（故障路径的异常栈没证据）")
-    elif any(v <= 0 or v >= TRAP_STACK_BYTES for v in ftstk):
-        problems.append(tag + "[F] tstack 读数越界：%s（应在 0 < t < %d）"
-                        % (ftstk[:8], TRAP_STACK_BYTES))
+    gsvc  = [int(k[0]) for k in ks]
+    usvc  = [int(k[1]) for k in ks]
+    utstk = [int(k[2]) for k in ks]
+    u_round = [int(k[7]) for k in ks]
 
-    # ---- 用户态故障回收 ----
+    if gsvc != sorted(gsvc):
+        problems.append(tag + "[K] svc_user 不单调：%s" % gsvc[:8])
+    if usvc != sorted(usvc):
+        problems.append(tag + "[K] svc_u 不单调：%s" % usvc[:8])
+    elif gsvc[-1] < usvc[-1]:
+        problems.append(tag + "[K] 全局 svc_user=%d < 本任务 svc_u=%d（分桶写错）"
+                        % (gsvc[-1], usvc[-1]))
+    if u_round != sorted(u_round):
+        problems.append(tag + "[K] u_round 不单调：%s" % u_round[:8])
+    elif u_round[-1] < len(rows) - 1:
+        problems.append(tag + "[K] u_round 末值 %d < [U] 行数-1=%d（页面计数丢了）"
+                        % (u_round[-1], len(rows) - 1))
+
+    # 本任务每轮至少两次用户态 SVC（打印 + 阻塞），页面轮次为 n 则分桶 ≥ 2n。
+    need = 2 * max(u_round[-1] - 1, 0)
+    if usvc[-1] < need:
+        problems.append(tag + "[K] svc_u 末值 %d < %d（本任务的用户态 SVC 次数不够）"
+                        % (usvc[-1], need))
+
+    # 水位线是历史最深用量：首条 [K]（u_round=0）必然为 0 —— 那时用户任务还
+    # 没跑过，不算「异常栈没被用」。判的是整段窗口的最大值，以及它单调。
+    utstk_max = max(utstk)
+    if utstk_max <= 0:
+        problems.append(tag + "[K] tstk_u 全程为 0（本任务的异常栈没被用过）")
+    elif utstk_max >= TRAP_STACK_BYTES:
+        problems.append(tag + "[K] tstk_u 顶到 %d（>= %d，异常栈可能已溢出）"
+                        % (utstk_max, TRAP_STACK_BYTES))
+    if utstk != sorted(utstk):
+        problems.append(tag + "[K] tstk_u 水位线不单调：%s" % utstk[:8])
+
+    has_fault_cols = ks[0][5] is not None
+    if has_fault_cols:
+        ftstk = [int(k[4]) for k in ks]
+        faults = [int(k[5]) for k in ks]
+        fpass  = [int(k[6]) for k in ks]
+        ftstk_max = max(ftstk)
+        if ftstk_max <= 0:
+            problems.append(tag + "[K] tstk_f 全程为 0（故障路径的异常栈没被用过）")
+        elif ftstk_max >= TRAP_STACK_BYTES:
+            problems.append(tag + "[K] tstk_f 顶到 %d（>= %d，异常栈可能已溢出）"
+                            % (ftstk_max, TRAP_STACK_BYTES))
+        if faults != sorted(faults):
+            problems.append(tag + "[K] faults 计数倒退：%s（回收计数被清零）"
+                            % faults[:8])
+        want_faults = 2 if mmu_on else 1
+        if faults[-1] != want_faults:
+            problems.append(tag + "[K] faults 终值 %d != %d（%s）"
+                            % (faults[-1], want_faults,
+                               "DABT+UNDEF 两次回收" if mmu_on else "只有 UNDEF 一次"))
+        if fpass[-1] != 2 and fpass[-1] != 3:
+            problems.append(tag + "[K] f_pass=%d（应在 2 = 两次踩雷跑完，或 3 = 常驻）"
+                            % fpass[-1])
+    elif mmu_on:
+        problems.append(tag + "[K] 缺 svc_f/tstk_f/faults 列（故障回收用例没编进来）")
+
+    # ---- [F]：两趟踩雷 ----
+    if text.count("[F] enter pass=1") != 1:
+        problems.append(tag + "`[F] enter pass=1` 出现 %d 次 != 1"
+                        % text.count("[F] enter pass=1"))
+    if text.count("[F] pass=2 udf") != 1:
+        problems.append(tag + "`[F] pass=2 udf` 出现 %d 次 != 1"
+                        % text.count("[F] pass=2 udf"))
+    alive = len(re.findall(r"\[F\] alive pass=3", text))
+    if alive < MIN_F_ALIVE:
+        problems.append(tag + "[F] alive pass=3 只有 %d 行 < %d（回收后任务没在跑）"
+                        % (alive, MIN_F_ALIVE))
+
+    # ---- [A7 FAULT]：两次踩雷各自恰好一条，且是「权限中止 + 正确地址」 ----
     faults = re.findall(r"\[A7 FAULT\] task=(\d+) kind=(\d+) pc=([0-9A-Fa-f]+) "
-                        r"psr=([0-9A-Fa-f]+)", text)
-    if len(faults) != 1:
-        problems.append(tag + "[A7 FAULT] 行数为 %d != 1（0 = 故障被当致命停机；"
-                              ">1 = 任务在无限重启）" % len(faults))
+                        r"psr=([0-9A-Fa-f]+) lr=([0-9A-Fa-f]+) usp=([0-9A-Fa-f]+)"
+                        r"(?: fsr=([0-9A-Fa-f]+) far=([0-9A-Fa-f]+))?", text)
+    want_kinds = ["4", "1"] if mmu_on else ["1"]
+    if len(faults) != len(want_kinds):
+        problems.append(tag + "[A7 FAULT] 行数为 %d != %d（少了 = 故障被当致命停机，"
+                              "多了 = 任务在无限重启）" % (len(faults), len(want_kinds)))
     else:
-        if faults[0][1] != "1":
-            problems.append(tag + "[A7 FAULT] kind=%s 不是 1(UNDEF)"
-                            % faults[0][1])
-        if int(faults[0][3], 16) & 0x1F != 0x10:
-            problems.append(tag + "[A7 FAULT] psr=%s 的模式位不是 User"
-                                  "（故障不是从用户态来的）" % faults[0][3])
+        kinds = [f[1] for f in faults]
+        if kinds != want_kinds:
+            problems.append(tag + "[A7 FAULT] kind 序列 %s != %s（%s）"
+                            % (kinds, want_kinds,
+                               "应先 DABT(4) 再 UNDEF(1)" if mmu_on else "只应 UNDEF(1)"))
+        tids = set(f[0] for f in faults)
+        if len(tids) != 1:
+            problems.append(tag + "[A7 FAULT] 故障来自多个任务 %s（不是同一个用例）"
+                            % sorted(tids))
+        for f in faults:
+            psr = int(f[3], 16)
+            if psr & 0x1F != 0x10:
+                problems.append(tag + "[A7 FAULT] psr=%s 的模式位不是 User"
+                                      "（故障不是从用户态来的）" % f[3])
+                break
+        if mmu_on:
+            dabt = faults[0]
+            fsr = int(dabt[6], 16) if dabt[6] else None
+            far = int(dabt[7], 16) if dabt[7] else None
+            if far is None:
+                problems.append(tag + "[A7 FAULT] DABT 行缺 far（越权地址没有证据）")
+            elif kmark is not None and far != kmark:
+                problems.append(tag + "[A7 FAULT] far=%08X != kmark=%08X"
+                                      "（不是读内核标记那一条指令）" % (far, kmark))
+            if fsr is not None and (fsr & 0x0F) not in (0x0D, 0x0F):
+                problems.append(tag + "[A7 FAULT] fsr=%02X 不是权限中止"
+                                      "（0xD/0xF；转换中止 = 页表没建好）" % fsr)
 
     if "[A7 FAULT] recover failed" in text:
         problems.append(tag + "出现 recover failed（内核没接住这次故障）")
 
-    if text.count("[F] enter faults=0") != 1:
-        problems.append(tag + "`[F] enter faults=0` 出现 %d 次 != 1"
-                        % text.count("[F] enter faults=0"))
+    # 不隔离档：必须有且仅有一条「读内核标记没 fault」的诚实读数。
+    nofault = text.count("[F] no fault on kmark read (isolation off)")
+    if mmu_on and nofault != 0:
+        problems.append(tag + "按任务页表开着，却出现 `no fault on kmark read`")
+    if (not mmu_on) and nofault != 1:
+        problems.append(tag + "MMU 未开时 `no fault on kmark read` 出现 %d 次 != 1"
+                        % nofault)
 
-    alive = [int(v) for v in re.findall(r"\[F\] alive faults=(\d+)", text)]
-    if len(alive) < MIN_F_ALIVE:
-        problems.append(tag + "[F] alive 只有 %d 行 < %d（回收后任务没在跑）"
-                        % (len(alive), MIN_F_ALIVE))
-    elif set(alive) != {1}:
-        problems.append(tag + "[F] alive faults 取值不是恒为 1：%s"
-                        % sorted(set(alive))[:6])
+    # ---- 浮点现场保存（[ark] fpu on=） ----
+    fm = re.search(r"\[ark\] fpu on=(\d+)(?: v=(\d+) w=(\d+))?", text)
+    fpu_on = False
+    if not fm:
+        problems.append("缺 `[ark] fpu` 横幅（浮点现场保存没有口径）")
+    else:
+        fpu_on = fm.group(1) == "1"
+        vrows = re.findall(r"\[V\] round=(\d+) ok", text)
+        vbad = re.findall(r"\[V\] round=(\d+) BAD i=(\d+) want=([0-9A-Fa-f]+) "
+                          r"got=([0-9A-Fa-f]+)", text)
+        wrows = re.findall(r"\[W\] clobber round=(\d+)", text)
+        if fpu_on:
+            if fm.group(2) is None or fm.group(3) is None:
+                problems.append(tag + "fpu on=1 但横幅缺 v=/w= 任务号")
+            elif fm.group(2) == fm.group(3):
+                problems.append(tag + "浮点两个夹具任务号相同 %s" % fm.group(2))
+            if vbad:
+                problems.append(tag + "[V] 有 %d 条 BAD（首条 want=%s got=%s："
+                                      "切换没把 s0-s31 交接回来）"
+                                % (len(vbad), vbad[0][2], vbad[0][3]))
+            if len(vrows) < MIN_V_ROUNDS:
+                problems.append(tag + "[V] ok 只有 %d 条 < %d（浮点校验没跑够窗口）"
+                                % (len(vrows), MIN_V_ROUNDS))
+            if len(wrows) < MIN_W_ROUNDS:
+                problems.append(tag + "[W] clobber 只有 %d 条 < %d（没有破坏方，"
+                                      "校验是空判）" % (len(wrows), MIN_W_ROUNDS))
+        else:
+            if vrows or vbad:
+                problems.append(tag + "fpu on=0 却出现 [V] 校验行（把没开当成开了）")
+            if wrows:
+                problems.append(tag + "fpu on=0 却出现 [W] 破坏行")
 
     return problems
 
-
-def _synthetic_priv(u_rounds=8, svc_step=2, ms_base=12, drop_u=False,
-                    svc_global_step=3, svc_global_reset=False,
-                    ms_desc=False, fatal=False, fault_count=1,
-                    fault_psr="60000010", fault_kind=1, alive_lines=8,
-                    alive_val=1, enter_lines=1, recover_failed=False,
-                    tstack_dup=False, tstack_zero=False, tstack_full=False,
-                    drop_tstack=False):
+def _synthetic_priv(u_rounds=8, ms_base=12, drop_u=False, drop_k=False,
+                    drop_banner=False, ms_desc=False, mmu_on=True,
+                    u_page=0x809F1000, f_page=0x809F0000,
+                    kmark=0x80202030, slot_base=0x809F0000, slot_total=0x10000,
+                    svc_u_step=3, svc_u_stall=False, tstk_u=188, tstk_f=248,
+                    final_faults=None, final_fpass=2, enter_lines=1,
+                    udf_lines=1, alive_lines=8, fault_kinds=None,
+                    fault_psr="60000010", far=None, fsr="0000000D",
+                    no_fault_line=None, recover_failed=False, fatal=False,
+                    fpu_on=True, drop_fpu_banner=False, v_rows=6, w_rows=6,
+                    v_bad=False, force_fpu_rows=False):
     text = _synthetic(a_rounds=u_rounds, b_wakes=u_rounds - 1, fatal=fatal)
     if drop_u:
         return text
     lines = text.splitlines()
-    # 用户态档的横幅多两行读数：5 块异常栈地址（a/b/u/f/idle）。
     lines = [ln for ln in lines if not ln.startswith("[ark] tstack")]
-    if not drop_tstack:
-        a_addr, b_addr = 0x8020A000, 0x8020B000
-        if tstack_dup:
-            a_addr = b_addr
-        lines.append("[ark] tstack a=%08X b=%08X u=%08X f=%08X idle=%08X"
-                     % (a_addr, b_addr, 0x8020C000, 0x8020D000, 0x80209000))
-    if enter_lines:
-        lines.append("[F] enter faults=0 tstack=%d" % (0 if tstack_zero else 96))
-    for _ in range(fault_count):
-        lines.append("[A7 FAULT] task=4 kind=%d pc=8000B5AC psr=%s lr=8000B3E0 "
-                     "usp=802068D0" % (fault_kind, fault_psr))
+    lines.append("[ark] tstack a=%08X b=%08X u=%08X f=%08X idle=%08X"
+                 % (0x8020A000, 0x8020B000, 0x8020C000, 0x8020D000, 0x80209000))
+    if not drop_banner:
+        lines.append("[ark] mmu on=%d u=%08X f=%08X kmark=%08X slot_base=%08X "
+                     "slot_total=%08X"
+                     % (1 if mmu_on else 0, u_page, f_page, kmark,
+                        slot_base, slot_total))
+    if not drop_fpu_banner:
+        lines.append("[ark] fpu on=%d%s"
+                     % (1 if fpu_on else 0,
+                        (" v=5 w=6" if fpu_on else "")))
+    if fpu_on or force_fpu_rows:
+        for r in range(v_rows):
+            lines.append("[V] round=%d ok" % r)
+        if v_bad:
+            lines.append("[V] round=%d BAD i=0 want=5A5A0000 got=DEAD0100" % v_rows)
+        for r in range(w_rows):
+            lines.append("[W] clobber round=%d" % r)
+    if mmu_on:
+        far = kmark if far is None else far
+        kinds = fault_kinds if fault_kinds is not None else [4, 1]
+    else:
+        kinds = fault_kinds if fault_kinds is not None else [1]
+    want_faults = len(kinds)
+    if final_faults is None:
+        final_faults = want_faults
+
+    order = []
+    for i, k in enumerate(kinds):
+        if k == 4:
+            order.append(("fault", "[A7 FAULT] task=4 kind=4 pc=8000BBC0 psr=%s "
+                                  "lr=8000BBB0 usp=%08X fsr=%s far=%08X"
+                          % (fault_psr, f_page + 0xFF0, fsr, far)))
+        else:
+            order.append(("fault", "[A7 FAULT] task=4 kind=1 pc=8000BC98 psr=%s "
+                                  "lr=8000BC98 usp=%08X" % (fault_psr, f_page + 0x1000)))
+    for _ in range(enter_lines):
+        order.insert(0, ("enter", "[F] enter pass=1"))
+    for _ in range(udf_lines if len(kinds) > 1 or not mmu_on else 0):
+        order.append(("udf", "[F] pass=2 udf"))
     if recover_failed:
-        lines.append("[A7 FAULT] recover failed")
+        order.append(("pfail", "[A7 FAULT] recover failed"))
     for _ in range(alive_lines):
-        lines.append("[F] alive faults=%d tstack=%d" % (alive_val,
-                                                        0 if tstack_zero else 132))
+        order.append(("alive", "[F] alive pass=3"))
+    nf = (0 if mmu_on else 1) if no_fault_line is None else no_fault_line
+    for _ in range(nf):
+        order.append(("nofault", "[F] no fault on kmark read (isolation off)"))
+    for _, ln in order:
+        lines.append(ln)
+
+    if not drop_k:
+        for r in range(u_rounds - 1):
+            u_usvc = (0 if svc_u_stall else r * svc_u_step)
+            gsvc = u_usvc + 2
+            cols = ""
+            if mmu_on or final_faults >= 0:
+                cols = " svc_f=%d tstk_f=%d faults=%d f_pass=%d" % (
+                    4 + r, tstk_f, final_faults, final_fpass)
+            lines.append("[K] svc_user=%d svc_u=%d tstk_u=%d%s u_round=%d"
+                         % (gsvc, u_usvc, tstk_u, cols, r + 1))
     for r in range(u_rounds):
         ms = (u_rounds - r) * 507 if ms_desc else r * 507
-        # svc_from_user 用与 svc_self 不同的步长：真实镜像里全局数被故障用例
-        # task_f 的 task_wait 搅动，判据不能因此判红（这条就是回归保护）。
-        gsvc = 0 if (svc_global_reset and r == u_rounds - 1) else r * svc_global_step
-        # 水位线随轮次单调涨到 320 字节，封顶 4096（tstack_full 用来越界）。
-        tw = 4096 if tstack_full else (88 + min(r, 4) * 58)
-        if tstack_zero:
-            tw = 0
-        lines.append("[U] round=%d mode=user svc_from_user=%d svc_self=%d "
-                     "tstack=%d ms=%d" % (r, gsvc, r * svc_step, tw, ms + ms_base))
+        lines.append("[U] round=%d mode=user ms=%d" % (r, ms + ms_base))
     return "\n".join(lines) + "\n"
-
 
 def self_check():
     """判定函数必须能抓住每一类退化；写松了这里先红。"""
@@ -445,37 +617,55 @@ def self_check():
         bad("self-check: 只抓住 %d/%d 类退化" % (caught, len(cases)))
         return False
 
-    # 用户态档：好日志必须过，各类退化必须各自判红。
-    if judge_priv(_synthetic_priv()):
-        bad("self-check(priv): 好日志被判 FAIL（%s）"
-            % "; ".join(judge_priv(_synthetic_priv())))
-        return False
-    # 回归保护：全局数被「同一镜像里其它用户任务」搅动（步长 != 本任务步长）
-    # 是正常现象，判据若退化成看全局数，这里先红。
-    if judge_priv(_synthetic_priv(svc_global_step=3)):
-        bad("self-check(priv): 全局 svc_from_user 被搅动就判红（判据写错）")
+    # 用户态档：好日志（页表开 / 关两档）都必须过，各类退化必须各自判红。
+    for name, text in (("MMU 开", _synthetic_priv()),
+                       ("MMU 关", _synthetic_priv(mmu_on=False))):
+        if judge_priv(text):
+            bad("self-check(priv/%s): 好日志被判 FAIL（%s）"
+                % (name, "; ".join(judge_priv(text))))
+            return False
+    # 回归保护：svc_user（全局）被同一镜像里其它用户任务搅动是正常的，判据
+    # 只看「不倒退、不小于本任务分桶」；若退化成看全局步长，这里先红。
+    if judge_priv(_synthetic_priv(svc_u_step=3)):
+        bad("self-check(priv): 全局 svc_user 步长 > 本任务就被判红（判据写错）")
         return False
     priv_cases = [
         ("用户态档没有 [U]", _synthetic_priv(drop_u=True)),
-        ("本任务 svc_self 不按轮 +2", _synthetic_priv(svc_step=1)),
-        ("全局 svc_from_user 计数被清零", _synthetic_priv(svc_global_reset=True)),
-        ("用户态档出现致命异常", _synthetic_priv(fatal=True)),
+        ("用户态档没有 [K]", _synthetic_priv(drop_k=True)),
+        ("缺 mmu 横幅", _synthetic_priv(drop_banner=True)),
         ("ms 不单调", _synthetic_priv(ms_desc=True)),
-        ("用户故障没被回收（没有 FAULT 行）", _synthetic_priv(fault_count=0)),
-        ("用户故障后无限重启（FAULT 行两条）", _synthetic_priv(fault_count=2)),
-        ("故障 psr 不是 User", _synthetic_priv(fault_psr="60000013")),
-        ("故障 kind 不是 UNDEF", _synthetic_priv(fault_kind=4)),
+        ("用户态档出现致命异常", _synthetic_priv(fatal=True)),
+        ("svc_u 不随轮增长", _synthetic_priv(svc_u_stall=True)),
+        ("tstk_u 为 0（异常栈没被用）", _synthetic_priv(tstk_u=0)),
+        ("tstk_u 顶满", _synthetic_priv(tstk_u=TRAP_STACK_BYTES)),
+        ("tstk_f 为 0", _synthetic_priv(tstk_f=0)),
+        ("faults 终值不足（少一次回收）", _synthetic_priv(final_faults=1)),
+        ("正文没有 [F] enter pass=1", _synthetic_priv(enter_lines=0)),
+        ("正文没有 [F] pass=2 udf", _synthetic_priv(udf_lines=0)),
         ("回收后任务没活", _synthetic_priv(alive_lines=0)),
-        ("faults 计数被重置", _synthetic_priv(alive_val=2)),
+        ("缺 DABT（只有 UNDEF）", _synthetic_priv(fault_kinds=[1])),
+        ("kind 顺序反（先 UNDEF 后 DABT）", _synthetic_priv(fault_kinds=[1, 4])),
+        ("故障 psr 不是 User", _synthetic_priv(fault_psr="60000013")),
+        ("far 不等于 kmark", _synthetic_priv(far=0x80202100)),
+        ("fsr 是转换中止而非权限中止", _synthetic_priv(fsr="00000005")),
+        ("kmark 落在 SLOT_RAM 里", _synthetic_priv(kmark=0x809F2000)),
+        ("用户页未 4 KB 对齐", _synthetic_priv(u_page=0x809F1800)),
+        ("两个用户任务同一页", _synthetic_priv(f_page=0x809F1000)),
+        ("用户页越出 SLOT_RAM 池", _synthetic_priv(u_page=0x80A00000)),
+        ("开着页表却出现 no fault 行", _synthetic_priv(no_fault_line=1)),
+        ("页表关却没有 no fault 行", _synthetic_priv(mmu_on=False, no_fault_line=0)),
         ("recover failed", _synthetic_priv(recover_failed=True)),
-        ("缺 tstack 横幅", _synthetic_priv(drop_tstack=True)),
-        ("tstack 地址重复（退回全局一块）", _synthetic_priv(tstack_dup=True)),
-        ("tstack 水位线为 0（栈没被用）", _synthetic_priv(tstack_zero=True)),
-        ("tstack 水位线顶满", _synthetic_priv(tstack_full=True)),
+        ("缺 fpu 横幅", _synthetic_priv(drop_fpu_banner=True)),
+        ("浮点校验出现 BAD", _synthetic_priv(v_bad=True)),
+        ("[V] ok 行不够", _synthetic_priv(v_rows=2)),
+        ("[W] 破坏方行不够", _synthetic_priv(w_rows=2)),
+        ("fpu on=0 却有 [V] 行", _synthetic_priv(fpu_on=False, force_fpu_rows=True)),
     ]
     caught = sum(1 for _, text in priv_cases if judge_priv(text))
     if caught != len(priv_cases):
-        bad("self-check(priv): 只抓住 %d/%d 类退化" % (caught, len(priv_cases)))
+        missing = [n for n, text in priv_cases if not judge_priv(text)]
+        bad("self-check(priv): 只抓住 %d/%d 类退化，漏：%s"
+            % (caught, len(priv_cases), ", ".join(missing)))
         return False
     return True
 
@@ -569,8 +759,11 @@ def main(argv):
                 % ("; ".join(problems), txt[-600:]), tag="imx6ul-user")
             print("\nQEMU-A7-KERNEL-GATE FAIL (reading priv)")
             return 1
-        ok("[U] round>=%d all mode=user, svc_self +2/round, "
-           "no FATAL/STK on %s" % (MIN_U_ROUNDS, MACHINE), tag="imx6ul-user")
+        ok("[U] round>=%d mode=user, [K] svc_u/tstk ok, per-task page tables "
+           "(DABT far==kmark), 2 faults recovered, [V]>=%d ok / [W]>=%d "
+           "(VFP ctx save), no FATAL/STK on %s"
+           % (MIN_U_ROUNDS, MIN_V_ROUNDS, MIN_W_ROUNDS, MACHINE),
+           tag="imx6ul-user")
     finally:
         if args.keep:
             print("run dir kept: %s" % outdir)

@@ -191,6 +191,37 @@ config ARKRTOS_USE_A7_USER_FAULT
 	  Exceptions taken from kernel context stay fatal. Needs
 	  ARKRTOS_USE_PRIV and ARKRTOS_USE_FAULT_RECOVER; off by default.
 
+config ARKRTOS_USE_MMU_PER_TASK
+	bool "Cortex-A7 per-task MMU page tables"
+	depends on ARKRTOS_USE_PRIV
+	default n
+	help
+	  Give every user task its own ARMv7 short-descriptor first-level table
+	  (plus one 4 KB-granularity second-level table) so that, under User
+	  mode, the task can reach only the read-only image region, its own 4 KB
+	  user page and nothing else: kernel RAM, other tasks' pages, MMIO and
+	  other images' SLOT_RAM windows are all PL1-only and fault on access.
+
+config ARKRTOS_USE_A7_FPU
+	bool "Cortex-A7 VFP/NEON context save on task switch"
+	depends on ARKRTOS_USE_PRIV
+	default n
+	help
+	  Save s0-s31 and FPSCR into a per-task FP area whenever a Cortex-A7
+	  task is switched out, and reload it when the task is switched back
+	  in. Without this, two tasks using the FPU overwrite each other's
+	  registers. Covers the whole VFP state (no lazy stacking, no separate
+	  NEON accounting); off by default, and the port keeps building with
+	  -mfloat-abi=soft (VFP is reached through hand-written assembly only).
+
+	  Off by default: with it off a user task still runs on the kernel
+	  table and can read/write the whole physical address space (only the
+	  privilege level separates it from the kernel). Turning it on requires
+	  ARKRTOS_USE_PRIV and a registered user page per user task
+	  (a7_mmu_per_task_register); a user task without one falls back to the
+	  kernel table and logs a warning rather than pretending isolation works.
+	  Switching tables always does a full TLBIALL (no ASID reuse).
+
 config ARKRTOS_USE_MPU_APPLY_CACHE
 	bool "MPU context apply cache"
 	default y

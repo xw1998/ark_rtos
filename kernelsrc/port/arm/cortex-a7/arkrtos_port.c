@@ -94,6 +94,22 @@ extern void arkrtos_board_puts(const char *s) __attribute__((weak));
 extern void arkrtos_board_putu(uint32 value) __attribute__((weak));
 extern void arkrtos_board_puthex(uint32 value) __attribute__((weak));
 
+#if (ARKRTOS_USE_MMU_PER_TASK == 1)
+/* 平台层（arkrtos_a7_platform.c）的按任务页表接口。不整头包含 platform.h：
+ * port 只需要这两个符号，包含平台头会把 UART/GIC/GPT 的声明一并拉进来。 */
+void a7_mmu_use_kernel_table(void);
+uint32 a7_mmu_use_task_table(int32 tid);
+uint32 a7_mmu_user_stack_top(int32 tid);
+#endif
+
+#if (ARKRTOS_USE_A7_FPU == 1)
+/* VFP/NEON 现场保存的汇编半段（arkrtos_context.S）。函数体里的 vstmia 等
+ * 在 -mfloat-abi=soft 下只能由汇编写，C 侧只负责「什么时候存、存谁的」。 */
+void a7_fp_save(uint32 *p);
+void a7_fp_restore(const uint32 *p);
+void a7_fp_hw_init(void);
+#endif
+
 /* ============================================================
  * CP15 / 协处理器访问
  * ============================================================ */
@@ -647,7 +663,20 @@ static uint32 *a7_first_entry_fixup(uint32 *p_next)
          * 收尸路径），用户态跳进去只会取指异常；换成 entry 后，即使任务
          * 从入口正常 return，也只是回到自己入口（用户态下 entry 不可返回，
          * 但回溯链干净）。 */
+#if (ARKRTOS_USE_MMU_PER_TASK == 1)
+        /* 登记了用户页时，用户栈长在那一页的尾部（PL0 可读写），**不再**与
+         * 内核帧共用生长区：共用一个生长区时，用户能改写自己帧里保存的
+         * CPSR，一条 `msr spsr_cxsf` 就回到 SVC 特权（提权通道）。帧留在
+         * 内核栈（PL1 独占）上，用户碰不到。没有登记页时退回旧行为
+         * （帧基址），关掉本开关的档位行为逐字节不变。 */
+        {
+            uint32 uptop = a7_mmu_user_stack_top(arkrtos_current_task_id);
+
+            p_next[A7_FR_USP] = (uptop != 0u) ? uptop : (uint32)(unsigned long)p_next;
+        }
+#else
         p_next[A7_FR_USP]  = (uint32)(unsigned long)p_next;
+#endif
         p_next[A7_FR_LR]   = p_next[A7_FR_PC];
         p_next[A7_FR_CPSR] = 0x00000010u;   /* User、ARM、I/F 开 */
     }
@@ -655,6 +684,78 @@ static uint32 *a7_first_entry_fixup(uint32 *p_next)
 
     return p_next;
 }
+
+/* ============================================================
+ * 每任务 VFP 现场（ARKRTOS_USE_A7_FPU，默认 0）
+ * @details 为什么必须是「每任务一块」：s0-s31 是**一个**物理寄存器堆，不随
+ *          任务走（A-profile 的 VFP 没有 M-profile 那种 lazy stacking）。
+ *          不在切换时整块搬走，两个都用浮点的任务就会互相看到对方的草稿纸
+ *          —— 第一个任务的校验值被第二个任务的垃圾覆盖，症状是「逻辑对、
+ *          读数随机错」，与内存踩坏同形但根因完全不同。
+ *
+ *          布局：33 字 = s0..s31（128 字节）+ FPSCR。按 8 字节对齐，VSTM
+ *          只要求字对齐，多出来的约束是给将来存 d 寄存器留的位。
+ *
+ *          **不保存**的部分（文档 §21 的「仍不构成」）：d16-d31（NEON 高半）
+ *          与 FPSID/MVFR 这类只读 ID 寄存器；本档不走 NEON 数据通路。
+ * ============================================================ */
+#if (ARKRTOS_USE_A7_FPU == 1)
+
+static uint32 s_fp_save[ARKRTOS_TASK_MAX_NUM][33] __attribute__((aligned(8)));
+
+/* 「这个任务的 FP 现场要作废」的标记：故障回收把任务重建成「从入口重跑」，
+ * 它的浮点状态必须是复位初值，而不是故障点那一刻。标记在切换时兑现 ——
+ * 那里才知道该不该写（prev == next 时不保存，槽位保持清零）。 */
+static int32 s_fp_reset_tid = 0;
+
+static uint32 a7_fp_tid_ok(int32 tid)
+{
+    return ((tid > 0) && ((uint32)tid <= (uint32)ARKRTOS_TASK_MAX_NUM)) ? 1u : 0u;
+}
+
+/**
+* @brief 切换时的 FP 现场交接：存 outgoing、装 incoming
+* @param prev 切换前在跑的任务号（0 = idle）
+* @param next 切换后要跑的任务号（0 = idle）
+* @details 只在「真的换了任务」时动寄存器：prev == next（调度器算出下一个还是
+*          自己）时保存再恢复是等价操作，但会白白多走 33 个字、还会把
+*          「故障回收刚清零的槽」用故障点现场写回去，所以直接返回。
+*          idle 没有 FP 上下文（它只 WFI），两侧都跳过。
+*/
+static void a7_fp_switch(int32 prev, int32 next)
+{
+    if(prev == next)
+    {
+        return;
+    }
+
+    if(a7_fp_tid_ok(prev) != 0u)
+    {
+        if(prev == s_fp_reset_tid)
+        {
+            /* 刚被故障回收、还没重跑：不保存那一刻的现场，槽保持清零，
+             * 任务从入口起跑时看到的是复位初值。 */
+            uint32 i;
+
+            for(i = 0u; i < 33u; i++)
+            {
+                s_fp_save[prev - 1][i] = 0u;
+            }
+            s_fp_reset_tid = 0;
+        }
+        else
+        {
+            a7_fp_save(&s_fp_save[prev - 1][0]);
+        }
+    }
+
+    if(a7_fp_tid_ok(next) != 0u)
+    {
+        a7_fp_restore(&s_fp_save[next - 1][0]);
+    }
+}
+
+#endif /* ARKRTOS_USE_A7_FPU == 1 */
 
 /* 从 User 模式进来的 SVC 次数。这是「用户任务真的在用户态跑过」的硬证据：
  * 内核侧看的是 trap 帧里保存的 CPSR 模式位，不是任务属性。
@@ -677,6 +778,15 @@ uint32 *a7_switch_inline(uint32 *frame)
 {
     int32 next;
     unsigned long next_sp;
+#if (ARKRTOS_USE_A7_FPU == 1)
+    int32 prev_fp;
+#endif
+
+#if (ARKRTOS_USE_A7_FPU == 1)
+    /* 必须在 activate 之前取：activate 会把 current_task_id 改成目标，
+     * 之后就不知道「谁的浮点现场还留在寄存器里」了。 */
+    prev_fp = arkrtos_current_task_id;
+#endif
 
     next = arkrtos_sched_is_switching();
     if(next < 0)
@@ -692,9 +802,29 @@ uint32 *a7_switch_inline(uint32 *frame)
         return frame;
     }
 
+#if (ARKRTOS_USE_A7_FPU == 1)
+    /* 浮点现场交接：此刻寄存器里是 prev 的 s0-s31，装完就是 next 的。
+     * 与下面两段同一个时刻 —— 返回之后的第一条指令就跑在 next 的现场上。 */
+    a7_fp_switch(prev_fp, arkrtos_current_task_id);
+#endif
+
     /* 已经决定换到 next 上跑：异常栈同步到 next（切过去之后来的第一个异常
      * 用它）。必须在返回前做，入口宏没有 C 栈可用、读不了任务表。 */
     a7_trap_stack_select(arkrtos_current_task_id);
+
+#if (ARKRTOS_USE_MMU_PER_TASK == 1)
+    /* 页表同步到 next：切过去之后，用户任务只能看见自己那一页（见
+     * arkrtos_a7_platform.c 的「MMU 按任务页表」）。内核任务回到内核表。
+     * 必须在返回帧之前做完：返回之后的第一条指令就用新表的权限取指。 */
+    if(s_next_is_priv == 0u)
+    {
+        (void)a7_mmu_use_task_table(arkrtos_current_task_id);
+    }
+    else
+    {
+        a7_mmu_use_kernel_table();
+    }
+#endif
 
     /* 首入改写共用 a7_first_entry_fixup()：trap 出口结算也调它，两条路径
      * 才不会一条改一条不改（见函数注释）。 */
@@ -912,6 +1042,16 @@ static uint32 a7_user_fault_recover(uint32 kind, uint32 *frame, uint32 **pp_new)
         a7_puthex((uint32)far);
     }
     a7_puts("\n");
+    a7_puts("[A7 FRAME]");
+    {
+        uint32 k;
+        for(k = 0u; k < 18u; k++)
+        {
+            a7_puts(" ");
+            a7_puthex(frame[k]);
+        }
+        a7_puts("\n");
+    }
 
     /* 复核一次：上面的打印与 arkrtos_fault_record 都可能让 tick 在中间推进，
      * 但任务属性不会变，这里只是把「判据在动作之前成立」写死成读得到的顺序。 */
@@ -923,6 +1063,12 @@ static uint32 a7_user_fault_recover(uint32 kind, uint32 *frame, uint32 **pp_new)
         a7_puts("[A7 FAULT] recover failed\n");
         return 0u;
     }
+
+#if (ARKRTOS_USE_A7_FPU == 1)
+    /* 任务被重建成「从入口重跑」，它的浮点现场也要回到复位初值：槽清掉，
+     * 下次切换离开它时不保存故障点那一刻的 s0-s31（见 a7_fp_switch）。 */
+    s_fp_reset_tid = tid;
+#endif
 
     *pp_new = (uint32 *)sp;
     return 1u;
@@ -1394,6 +1540,12 @@ static void a7_irq_dispatch(void)
  */
 uint32 *a7_trap_c(uint32 *frame, uint32 kind)
 {
+#if (ARKRTOS_USE_A7_FPU == 1)
+    /* 同 a7_switch_inline：异常里也可能切任务（SVC 阻塞、故障回收），
+     * 而 activate 会改 current_task_id，所以入口就得记住「被打断的是谁」。 */
+    int32 prev_fp = arkrtos_current_task_id;
+#endif
+
     /* 取证件：入口帧（见 A7_DBG 注释），默认关。 */
     if(A7_DBG != 0)
     {
@@ -1546,7 +1698,27 @@ uint32 *a7_trap_c(uint32 *frame, uint32 kind)
     /* 异常栈同步到最后决定恢复的那个任务：切换落地时是 next，没切换时就是
      * 自己（同值重设，无副作用）。放在首入改写旁边，保证「返回哪块帧」与
      * 「下次从哪块 C 栈起跑」永远成对更新。 */
+#if (ARKRTOS_USE_A7_FPU == 1)
+    /* 与下面两段同一时刻：返回谁的帧、装谁的异常栈、装谁的表、装谁的
+     * 浮点现场，四件事必须成对更新。没切过时 prev == next，函数内直接返回。 */
+    a7_fp_switch(prev_fp, arkrtos_current_task_id);
+#endif
+
     a7_trap_stack_select(arkrtos_current_task_id);
+
+#if (ARKRTOS_USE_MMU_PER_TASK == 1)
+    /* 与上面同一时刻、同一判据：出口结算可能已经在异常里切过任务（故障
+     * 回收就走这条），所以「返回谁的帧」与「装谁的表」必须成对更新。
+     * 没切过时同值重设，a7_mmu_use_* 内部按「已在该表上」直接返回。 */
+    if(s_next_is_priv == 0u)
+    {
+        (void)a7_mmu_use_task_table(arkrtos_current_task_id);
+    }
+    else
+    {
+        a7_mmu_use_kernel_table();
+    }
+#endif
 
     frame = a7_first_entry_fixup(frame);
     return frame;
@@ -1624,6 +1796,14 @@ void arkrtos_port_irq_init(void)
      * 不是异常路径：4 KB × 33 块一次性填充，几十毫秒级的初始化开销，
      * 绝不能进中断延迟。 */
     a7_trap_stack_pool_init();
+
+#if (ARKRTOS_USE_A7_FPU == 1)
+    /* 浮点单元上电：CPACR 放 CP10/CP11、置 FPEXC.EN。**必须在第一个任务
+     * 起来之前**（首个 VFP 指令之前），否则第一条 vldmia 就 UNDEF。放在
+     * 这一层而不是 board_init：它是 port 的职责（CPACR 是 CPU 的），
+     * 板级只管时钟与引脚。 */
+    a7_fp_hw_init();
+#endif
 
     a7_vbar_write((uint32)(unsigned long)a7_vectors);
     __asm__ volatile("isb" ::: "memory");

@@ -104,6 +104,20 @@
 #define ARKRTOS_USE_A7_USER_FAULT    0
 #endif
 
+/* MMU 按任务页表（同理用 #ifndef 允许 -DARKRTOS_USE_MMU_PER_TASK=1 覆盖，
+ * Makefile 的 MMU 变量跟 PRIV 一起开）：用户任务只看得见只读镜像区与自己
+ * 那一页 4 KB，其它一律 PL1 独占。默认 0 = 用户任务仍在内核表下跑。 */
+#ifndef ARKRTOS_USE_MMU_PER_TASK
+#define ARKRTOS_USE_MMU_PER_TASK     0
+#endif
+
+/* VFP/NEON 现场保存（同理允许 -DARKRTOS_USE_A7_FPU=1 覆盖，Makefile 的 FPU
+ * 变量跟 PRIV 一起开）：任务切换时把 s0-s31 + FPSCR 存进每任务 FP 区。
+ * 默认 0 = 不做浮点现场保存（本档浮点是 soft ABI，编译器不生成 VFP 代码）。 */
+#ifndef ARKRTOS_USE_A7_FPU
+#define ARKRTOS_USE_A7_FPU           0
+#endif
+
 /* 心跳合同：QEMU 上没有看门狗，守卫真咬人的前提不存在，关掉。 */
 #undef  ARKRTOS_USE_KERNEL_GUARD
 #define ARKRTOS_USE_KERNEL_GUARD     0

@@ -165,6 +165,32 @@
 #define ARKRTOS_USE_A7_USER_FAULT       0
 #endif
 
+/* Cortex-A7（A-profile）MMU 按任务页表：给每个用户任务编一张一级表（外加一张
+ * 4 KB 粒度的小节表），把权限收成「镜像区只读可执行 + 自己那一页 4 KB 可读写 +
+ * 其余一律 PL1 独占」。关掉时用户任务在 MMU 的内核表下跑，能读写整个物理空间
+ * —— 这正是它默认关的原因：本开关是**新增行为**，且必须是可选档。
+ *
+ * 打开的前提：ARKRTOS_USE_PRIV == 1（没有非特权态就谈不上用户页权限），
+ * 且调用方要给每个用户任务登记它自己的那一页（a7_mmu_per_task_register）。
+ * 没有登记页的用户任务会退回内核表并打印一条告警 —— 不做静默降级，也不假装
+ * 隔离生效。机制与边界见 docs/QEMU模拟器移植与验证.md §20。 */
+#ifndef ARKRTOS_USE_MMU_PER_TASK
+#define ARKRTOS_USE_MMU_PER_TASK        0
+#endif
+
+/* Cortex-A7（VFPv4）浮点现场保存：任务切换时把 s0-s31 与 FPSCR 一起存进
+ * 每任务一块的 FP 区，恢复时整块装回。**默认关**：本档本来是 -mfloat-abi=soft
+ * （没有编译器生成的 VFP 代码），关掉时行为逐字节不变；打开后内核才保证
+ * 「一个任务用浮点、另一个任务也把 s0-s31 当草稿纸」不会互相踩。
+ *
+ * 打开的前提：ARKRTOS_USE_PRIV == 1（用户态档才需要跨任务隔离的完整现场，
+ * 也是本档的演示口径）。只覆盖「整份 VFP 现场」，不做 lazy stacking、
+ * 不区分 NEON（D 寄存器与 S 寄存器共用物理寄存器，存 s0-s31 已覆盖 d0-d15）。
+ * 边界见 docs/QEMU模拟器移植与验证.md §21。 */
+#ifndef ARKRTOS_USE_A7_FPU
+#define ARKRTOS_USE_A7_FPU              0
+#endif
+
 /* 隔离后端：0 = 窗口（ARM MPU / RISC-V PMP），1 = 页表（MMU）。
  * 由 Kconfig 选择（config ARKRTOS_USE_PAGING）。打开后 arkrtos_paging.c
  * 接管 arkrtos_mpu_* 这一套契约；它要求芯片真有页表部件

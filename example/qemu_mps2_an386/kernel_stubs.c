@@ -104,8 +104,11 @@ int32 arkrtos_shell_ext_unregister(const char *name)
  * @details 本档没有 shell 任务，任何输出请求都当作失败；不打到串口是为避免
  *          与任务自检输出混在一起造成误读。
  * @return 恒返回 -1
+ * @note 声明为 weak：某些移植档（如 qemu_imx6ull_ark）会给出强定义把消息
+ *       真正打到板级控制台，而本档不参与那些源文件编译，保留 weak 桩即可
+ *       既满足链接又不影响本档行为。
  */
-int32 arkrtos_shell_print_n(const char *msg, uint32 len)
+__attribute__((weak)) int32 arkrtos_shell_print_n(const char *msg, uint32 len)
 {
     (void)msg;
     (void)len;

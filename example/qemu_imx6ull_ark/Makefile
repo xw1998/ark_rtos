@@ -36,6 +36,17 @@ PRIV  ?= 0
 # 而不是停机）。它默认是 0（features.h），这里只做「用户态档 = 全开」的成对
 # 口径，这样门禁第二档测的就是完整的用户态语义。
 UFAULT ?= $(PRIV)
+# MMU=1 打开「按任务页表」（用户任务只看得见自己那一页），默认跟 PRIV 一起开：
+# 用户态档测的就是完整隔离语义。PRIV=0 时无意义（没有非特权态），保持 0。
+MMU   ?= $(PRIV)
+# FPU=1 打开「VFP/NEON 现场保存」（任务切换时存/装 s0-s31 + FPSCR），默认跟
+# PRIV 一起开。它同时把 -mfpu=vfpv4 交给汇编器与编译器：**不改浮点 ABI**
+# （-mfloat-abi=soft 保持），只是让 .S 里的 vstmia/vldmia/vmsr 与 C 内联汇编
+# 能被汇编，编译器仍不生成 VFP 代码 —— 浮点只从手写夹具进去。
+FPU   ?= $(PRIV)
+ifeq ($(FPU),1)
+ARCH_FLAGS += -mfpu=vfpv4
+endif
 ELF   := $(BUILD)/ark_imx6ull_kernel.elf
 LDSCR := $(BUILD)/link.ld
 
@@ -64,6 +75,8 @@ CFLAGS := $(ARCH_FLAGS) -g -O2 -ffreestanding -fno-common -nostdlib -nostartfile
           -DARKRTOS_BOARD_CONFIG='"arkrtos_board_config.h"' \
           -DARKRTOS_USE_PRIV=$(PRIV) \
           -DARKRTOS_USE_A7_USER_FAULT=$(UFAULT) \
+          -DARKRTOS_USE_MMU_PER_TASK=$(MMU) \
+          -DARKRTOS_USE_A7_FPU=$(FPU) \
           -include arkrtos_board_config.h \
           -DLFS_NO_MALLOC -DLFS_NO_ASSERT -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR
 
@@ -71,6 +84,8 @@ ASFLAGS := $(ARCH_FLAGS) -g -x assembler-with-cpp \
            -DARKRTOS_BOARD_CONFIG='"arkrtos_board_config.h"' \
            -DARKRTOS_USE_PRIV=$(PRIV) \
            -DARKRTOS_USE_A7_USER_FAULT=$(UFAULT) \
+           -DARKRTOS_USE_MMU_PER_TASK=$(MMU) \
+           -DARKRTOS_USE_A7_FPU=$(FPU) \
            -include arkrtos_board_config.h \
           -DMDK_TRACE_ENABLE=1 -DMDK_TRACE_BACKEND_BUFF=1 \
           -DMDK_TRACE_USE_RDTIME=1 -DMDK_TRACE_CPU_HZ=62500000u
@@ -89,6 +104,7 @@ SRCS_C := $(KERNEL_SRCS) \
 	kernelsrc/components/mdk_trace/mdk_trace_arkrtos.c \
 	kernelsrc/sdk/app_sdk/arkrtos_oslib.c \
 	kernelsrc/port/arm/cortex-a7/arkrtos_port.c \
+	kernelsrc/port/arm/cortex-a7/arkrtos_a7_platform.c \
 	board/imx6ull_100ask/arkrtos_board.c \
 	example/qemu_imx6ull_ark/main.c \
 	example/qemu_mps2_an386/libc_shim.c \
