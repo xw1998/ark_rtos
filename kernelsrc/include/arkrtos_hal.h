@@ -200,6 +200,31 @@ int32  arkrtos_port_svc_exec_frame(void *p_exc_ctx, unsigned long entry,
 *          同一手法：参数寄存器在帧里本来就没被改写，重放读到的就是同一组值。
 */
 int32  arkrtos_port_svc_restart(void *p_exc_ctx);
+
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+/**
+* @brief 写用户态 TLS 指针（ARM 私有号 `__ARM_NR_set_tls`，0x0f0005）
+* @param tls 新的线程指针（写进 TPIDRURO / c13,c0,3）
+* @return 0 = 已写入；-1 = 本 port 不支持（调用方回 -ENOSYS）
+* @details ARM 没有 `arch_prctl`，TLS 指针只靠这一条私有调用建立。musl 的
+*          `__init_tls` 与 pthread 的每线程 TCB 全指着它；没有实现就不能
+*          把「支持 musl 动态二进制」这件事说出口。写入对当前任务生效，
+*          任务切换时不保存 —— 与 Linux 的 TPIDRURO 语义一致（它是**线程**
+*          状态，由用户态在切换后自己重建）。
+*/
+int32  arkrtos_port_set_user_tls(unsigned long tls);
+
+/**
+* @brief 刷用户态指令/数据 cache（ARM 私有号 `__ARM_NR_cacheflush`，0x0f0002）
+* @param start 起始地址（含）
+* @param end   结束地址（不含）
+* @param flags 0 = 只刷数据（clean+invalidate），其它值如实 -EINVAL
+* @details JIT 与「写了代码再执行」的程序靠它。ARMv7 的 I-cache 与 D-cache
+*          不保证一致，不刷就会执行到旧指令。
+*/
+void   arkrtos_port_user_cache_flush(unsigned long start, unsigned long end,
+                                     unsigned long flags);
+#endif
 #endif
 /* 系统调用上下文统一访问宏：内核代码只使用这三个宏 */
 #define ARKRTOS_SVC_ARG(p_ctx, idx)    arkrtos_port_svc_get_arg((void *)(p_ctx), (uint32)(idx))

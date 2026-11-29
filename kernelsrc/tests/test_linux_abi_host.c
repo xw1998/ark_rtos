@@ -7711,6 +7711,268 @@ static void t_siginfo(t_ctx *c)
 #endif
 }
 
+/* ---------------- 分组 20：ARM 32 位 EABI 号表 ---------------- */
+
+/* ARM EABI 的号段与 asm-generic **完全不同**：write 在 ARM 是 4、在
+ * asm-generic 是 64；read 是 3 对 63；mmap2 是 192 对 222 的 mmap。所以本
+ * 文件上半部分那些用 asm-generic 号写的用例，在 ARM 档里喂进去的是「另一个
+ * 系统调用」—— 那不是被测实现错了，而是用例的输入选错了架构。
+ *
+ * 这一组因此不重复上半部分的逐语义穷举（那些语义与号无关，同一个 lx_dispatch
+ * 分支已经在别的档里被咬过），只咬两件在 ARM 档才会错的事：
+ *
+ *   1) 号 → 语义的对应关系本身（每条都挑「同一个号在 asm-generic 上是另一个
+ *      调用」的位置，错一位立刻表现为返回码不同）；
+ *   2) 翻译表里**没有**的号必须 -ENOSYS，绝不能退回 asm-generic 去执行 ——
+ *      把 ARM 的 getppid(64) 当成 asm-generic 的 write(64) 跑，是这个兼容层
+ *      最不能犯的错。 */
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+
+/* 号表另写一份（理由同上半部分：用例不该因为被测实现改了常量就跟着改）。
+ * 数值取自 arch/arm/tools/syscall.tbl。 */
+#define A_NR_READ           (3u)
+#define A_NR_WRITE          (4u)
+#define A_NR_CLOSE          (6u)
+#define A_NR_DUP            (41u)
+#define A_NR_FCNTL          (55u)
+#define A_NR_PREAD64        (180u)
+#define A_NR_FCNTL64        (221u)
+#define A_NR_RT_SIGACTION   (174u)
+#define A_NR_TKILL          (238u)
+#define A_NR_TGKILL         (268u)
+#define A_NR_GETPID         (20u)
+#define A_NR_GETUID         (24u)
+#define A_NR_KILL           (37u)
+#define A_NR_BRK            (45u)
+#define A_NR_GETEUID        (49u)
+#define A_NR_MUNMAP         (91u)
+#define A_NR_UNAME          (122u)
+#define A_NR_MPROTECT       (125u)
+#define A_NR_MMAP2          (192u)
+#define A_NR_GETTID         (224u)
+#define A_NR_SET_TID        (256u)
+#define A_NR_CLOCK_GETTIME  (263u)
+#define A_NR_OPENAT         (322u)
+/* ARM 私有号段（__ARM_NR_BASE = 0x0F0000）。 */
+#define A_NR_CACHEFLUSH     (0x0F0002u)
+#define A_NR_SET_TLS        (0x0F0005u)
+/* 刻意不映射的号：
+ *   64  = ARM getppid（asm-generic 上是 write —— 直通就会往 fd 64 写）；
+ *   90  = ARM mmap（参数是结构指针，不是六参展开，语义装不进同一个入口）；
+ *   403 = clock_gettime64、422 = futex_time64（32 位结构装不下 64 位
+ *         timespec，直通会把时间算错而不是报错）。 */
+#define A_NR_RAW_GETPPID    (64u)
+#define A_NR_RAW_MMAP       (90u)
+#define A_NR_RAW_CGT64      (403u)
+#define A_NR_RAW_FUTEX64    (422u)
+
+/* 六参入口：mmap2 是 addr/len/prot/flags/fd/offset（页号）。上半部分的 call6
+ * 只在文件映射 / futex / select / socket 档编进来，ARM 档不一定有，所以这里
+ * 自带一个 —— 也顺手把「ARM 档的 mmap2 传的是页号」这件事写进调用点。 */
+static int a_call6(t_ctx *c, uint32 nr, unsigned long a0, unsigned long a1,
+                   unsigned long a2, unsigned long a3, unsigned long a4,
+                   unsigned long a5)
+{
+    c->nr = nr;
+    c->is_linux = 1;
+    c->arg[0] = a0;
+    c->arg[1] = a1;
+    c->arg[2] = a2;
+    c->arg[3] = a3;
+    c->arg[4] = a4;
+    c->arg[5] = a5;
+    c->ret = 0xDEADBEEFUL;
+    c->ret_written = 0;
+    return (int)arkrtos_linux_abi_try(c);
+}
+
+static void t_arm_nr(t_ctx *c)
+{
+    unsigned long base = U_BASE + ((unsigned long)U_SIZE / 2UL);
+    uint32 n0;
+    uint32 i;
+    uint32 seen = 0u;
+    char sysname[65];
+    uint32 ts[2];
+
+    fresh(c);
+
+    /* --- 号 → 语义：19 条代表性映射 --- */
+    (void)call(c, A_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "ARM getpid(20)");
+#if (ARKRTOS_USE_LINUX_THREAD == 1)
+    (void)call(c, A_NR_GETTID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "ARM gettid(224)");
+#else
+    /* 无线程档时 gettid 仍是 -ENOSYS（号认识，但这一档没有「线程」这件事）。
+     * 这一条把「号表认得」与「这一档实现了」两件事分开钉住。 */
+    (void)call(c, A_NR_GETTID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "ARM gettid(224) 无线程档时如实 -ENOSYS");
+#endif
+    (void)call(c, A_NR_GETUID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "ARM getuid(24)");
+    (void)call(c, A_NR_GETEUID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "ARM geteuid(49)");
+
+    u_put32(T_DATA_OFF, 0xA5A5A5A5u);
+    (void)call(c, A_NR_SET_TID, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "ARM set_tid_address(256) 回报 tid");
+    ck_u(u_get32(T_DATA_OFF), 0xA5A5A5A5u, "ARM set_tid_address 不写用户内存");
+
+    /* 文件：ARM 的 openat 是 322、close 是 6。若号表把 322 漏掉，这里拿到的是
+     * -ENOSYS；若把 ARM 的 6 当成 asm-generic 的 6（无此调用），close 会失败。 */
+    g_stat_rc = 0;
+    g_stat_size = 100u;
+    g_stat_mode = 0u;
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, A_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "ARM openat(322) 第一个文件 fd = 3");
+    (void)call(c, A_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "ARM close(6) 成功");
+    (void)call(c, A_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "ARM close(6) 重复关闭回 -EBADF");
+    (void)call(c, A_NR_READ, 3UL, u_ptr(T_DATA_OFF), 16UL, 0UL);
+    ck_ret(c, -T_EBADF, "ARM read(3) 坏 fd 回 -EBADF");
+
+    /* 其余号行各咬一条能分辨「映射到哪个调用」的读数：这些调用在参数非法时
+     * 的返回码各不相同，映射错一位就会变成另一个 errno（例如把 ARM 的
+     * dup(41) 当成 asm-generic 的 41 = socket，返回码立刻不一样）。 */
+    (void)call(c, A_NR_DUP, 99UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "ARM dup(41) 坏 fd 回 -EBADF");
+    (void)call(c, A_NR_PREAD64, 99UL, u_ptr(T_DATA_OFF), 10UL, 0UL);
+    ck_ret(c, -T_EBADF, "ARM pread64(180) 坏 fd 回 -EBADF");
+    (void)call(c, A_NR_FCNTL, 99UL, (unsigned long)T_F_GETFD, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "ARM fcntl(55) 坏 fd 回 -EBADF");
+    (void)call(c, A_NR_FCNTL64, 99UL, (unsigned long)T_F_GETFD, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "ARM fcntl64(221) 坏 fd 回 -EBADF");
+    (void)call(c, A_NR_RT_SIGACTION, 0UL, u_ptr(T_ACT_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, -T_EINVAL, "ARM rt_sigaction(174) 信号 0 回 -EINVAL");
+    (void)call(c, A_NR_TKILL, 43UL, 10UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "ARM tkill(238) 不是自己回 -ESRCH");
+    (void)call(c, A_NR_TGKILL, 1UL, 2UL, 10UL, 0UL);
+    ck_ret(c, -T_ESRCH, "ARM tgkill(268) tgid != tid 回 -ESRCH");
+
+    /* 内存：ARM 的 brk 是 45、munmap 是 91、mprotect 是 125。 */
+    (void)call(c, A_NR_BRK, 0UL, 0UL, 0UL, 0UL);
+    ck_u(c->ret, base, "ARM brk(45)(0) 返回初始 break");
+    (void)call(c, A_NR_MUNMAP, 0UL, 0x1000UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "ARM munmap(91)(0) 回 -EINVAL");
+    (void)call(c, A_NR_MUNMAP, U_BASE + 0x1000UL, 0x1000UL, 0UL, 0UL);
+    ck_ret(c, 0, "ARM munmap(91) 接受但不还地址");
+    (void)call(c, A_NR_MPROTECT, U_BASE + 0x1001UL, 0x1000UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "ARM mprotect(125) 非页对齐回 -EINVAL");
+    (void)call(c, A_NR_MPROTECT, U_BASE + 0x1000UL, 0x1000UL, 0UL, 0UL);
+    ck_ret(c, 0, "ARM mprotect(125) 接受");
+
+    /* mmap2(192)：offset 传的是**页号**。
+     *   a) 匿名映射成功，游标被推过去；
+     *   b) 非匿名 + 坏 fd → -EBADF（说明确实进了文件映射那条路）；
+     *   c) 页号大到 32 位字节偏移溢出 → -EINVAL（在 fd 判定之前就拒，不许
+     *      截断成一个「合法但不对」的偏移）。 */
+    (void)a_call6(c, A_NR_MMAP2, 0UL, 0x1000UL,
+                  (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                  (unsigned long)(T_MAP_PRIVATE | T_MAP_ANONYMOUS),
+                  0xFFFFFFFFUL, 0UL);
+    ck_u(c->ret, base, "ARM mmap2(192) 匿名映射从窗口半程起");
+    (void)call(c, A_NR_BRK, 0UL, 0UL, 0UL, 0UL);
+    ck_u(c->ret, base + 0x1000UL, "ARM mmap2 推进了堆游标");
+
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    /* 文件映射档：非匿名请求真的会走到文件映射那条路，坏 fd 就该是 -EBADF，
+     * 而不是「这一档不支持文件映射」。 */
+    (void)a_call6(c, A_NR_MMAP2, 0UL, 0x1000UL,
+                  (unsigned long)T_PROT_READ, (unsigned long)T_MAP_PRIVATE,
+                  0xFFFFFFFFUL, 1UL);
+    ck_ret(c, -T_EBADF, "ARM mmap2 非匿名 + 坏 fd 回 -EBADF");
+#else
+    /* 没开文件映射档：非匿名请求必须如实 -ENOSYS（不假装成功、也不当成匿名）。 */
+    (void)a_call6(c, A_NR_MMAP2, 0UL, 0x1000UL,
+                  (unsigned long)T_PROT_READ, (unsigned long)T_MAP_PRIVATE,
+                  0xFFFFFFFFUL, 1UL);
+    ck_ret(c, -T_ENOSYS, "ARM mmap2 非匿名在无文件映射档回 -ENOSYS");
+#endif
+    /* 页号溢出：分派层就拒，与有没有文件映射档无关。 */
+    (void)a_call6(c, A_NR_MMAP2, 0UL, 0x1000UL,
+                  (unsigned long)T_PROT_READ, (unsigned long)T_MAP_PRIVATE,
+                  0xFFFFFFFFUL, 0x00100000UL);
+    ck_ret(c, -T_EINVAL, "ARM mmap2 页号溢出回 -EINVAL（不截断偏移）");
+
+    /* 元信息：ARM 的 uname 是 122、clock_gettime 是 263。 */
+    (void)call(c, A_NR_UNAME, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "ARM uname(122) 成功");
+    u_get(T_DATA_OFF, sysname, 65u);
+    ck(strcmp(sysname, "ArkRTOS") == 0, "ARM uname.sysname = ArkRTOS");
+
+    (void)call(c, A_NR_CLOCK_GETTIME, 1UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "ARM clock_gettime(263) CLOCK_MONOTONIC 成功");
+    u_get(T_DATA_OFF, ts, 8u);
+    ck(ts[0] == 1234u && ts[1] == 567000000u, "ARM timespec 按 ms 换算");
+
+    /* 信号：ARM 的 kill 是 37（asm-generic 上是 129）。 */
+    (void)call(c, A_NR_KILL, 7UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "ARM kill(37) 自己 sig 0 成功");
+    (void)call(c, A_NR_KILL, 43UL, 10UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "ARM kill(37) 不是自己回 -ESRCH");
+
+    /* --- 表里没有的号：必须 -ENOSYS，且计进 OTHER（3） --- */
+    n0 = arkrtos_linux_abi_stat(3u);
+    (void)call(c, A_NR_RAW_GETPPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "ARM getppid(64) 未映射回 -ENOSYS（不退化成 write 64）");
+    (void)call(c, A_NR_RAW_MMAP, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "ARM mmap(90) 结构参数版明确不支持");
+    (void)call(c, A_NR_RAW_CGT64, 1UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "ARM clock_gettime64(403) 明确不支持（不静默算错）");
+    (void)call(c, A_NR_RAW_FUTEX64, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "ARM futex_time64(422) 明确不支持");
+    (void)call(c, 0x0F0001u, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "ARM 私有号 0x0F0001 未映射回 -ENOSYS");
+    (void)call(c, 0x0F0006u, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "ARM 私有号 0x0F0006 未映射回 -ENOSYS");
+    ck_u(arkrtos_linux_abi_stat(3u) - n0, 6u, "六个未映射号都计进 OTHER");
+
+    /* --- ARM 私有号：set_tls 与 cacheflush ---
+     * set_tls 走端口；宿主这一档端口是弱默认（回 -1），所以必须如实 -ENOSYS，
+     * 而不是回一个「看起来成功了但 TLS 没建立」的 0。
+     * cacheflush(start, end, flags)：flags 非 0 或 end < start 是调用方写错，
+     * 别的都交给端口（弱默认什么都不做，回 0）。 */
+    (void)call(c, A_NR_SET_TLS, 0x00001234UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "ARM set_tls(0x0F0005) 端口不支持时 -ENOSYS");
+    (void)call(c, A_NR_CACHEFLUSH, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "ARM cacheflush(0,0,0) 交给端口回 0");
+    (void)call(c, A_NR_CACHEFLUSH, 0x1000UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "ARM cacheflush end < start 回 -EINVAL");
+    (void)call(c, A_NR_CACHEFLUSH, 0UL, 0x1000UL, 1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "ARM cacheflush flags != 0 回 -EINVAL");
+
+    /* --- 直方图记的是**硬件号**，不是翻译后的规范号 ---
+     * 这一条不是形式主义：直方图是用来回答「这台机器上到底哪个号在被调用」的，
+     * 记成规范号就再也对不上 strace 与 syscall.tbl 了。 */
+    n0 = arkrtos_linux_abi_nr_slots();
+    ck(n0 > 0u, "ARM 直方图有槽");
+    for(i = 0u; i < n0; i++)
+    {
+        uint32 nr = 0u;
+
+        if(arkrtos_linux_abi_nr_slot(i, &nr) >= 1u && nr == A_NR_GETPID)
+        {
+            seen = 1u;
+        }
+    }
+    ck(seen == 1u, "ARM 直方图记到硬件号 20（getpid）");
+}
+
+#endif /* ARKRTOS_LINUX_ABI_ARM_EABI == 1 */
+
+/* 两档各一个读数：asm-generic 档读 "LINUX-ABI HOST OK"，ARM 档读
+ * "LINUX-ABI ARM-HOST OK"。门禁按 marker 分辨跑的是哪一档 —— 同一句话被两档
+ * 共用，会让「ARM 档根本没跑起来」看起来和「跑了但没说话」一样。 */
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+#define T_TIER_NAME     "ARM-HOST"
+#else
+#define T_TIER_NAME     "HOST"
+#endif
+
 int main(void)
 {
     t_ctx c;
@@ -7720,6 +7982,12 @@ int main(void)
     ctx_init(&c);
     ck(sizeof(unsigned long) == 4u, "宿主字宽 4 字节");
 
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+    /* ARM 档整体换一组用例：上面那些用例喂的是 asm-generic 号，在 ARM 上
+     * 每个号都指向另一个系统调用，跑出来的红不是被测实现的错。两档各有一个
+     * 读数（marker 不同），coverage 按行号并集合并。 */
+    t_arm_nr(&c);
+#else
     t_entry(&c);
     t_exit(&c);
     t_open_close(&c);
@@ -7765,13 +8033,14 @@ int main(void)
     t_filemap(&c);
     t_filemap_edge(&c);
 #endif
+#endif /* ARKRTOS_LINUX_ABI_ARM_EABI == 1 */
 
     if(g_fails != 0)
     {
-        printf("LINUX-ABI HOST FAIL %d/%d\n", g_fails, g_checks);
+        printf("LINUX-ABI " T_TIER_NAME " FAIL %d/%d\n", g_fails, g_checks);
         return 1;
     }
-    printf("LINUX-ABI HOST OK %d checks, 0 failed\n", g_checks);
+    printf("LINUX-ABI " T_TIER_NAME " OK %d checks, 0 failed\n", g_checks);
     return 0;
 }
 

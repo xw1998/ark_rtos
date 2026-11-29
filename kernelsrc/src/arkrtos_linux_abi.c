@@ -156,6 +156,183 @@
 #define LX_SYS_SCHED_GETATTR        (275u)
 #endif
 
+/* ---------------------------------------------- ARM(32 位) EABI 号表翻译 */
+
+/* 内部伪号：只用来区分「同一个动作、不同参数编码」的 ARM 号，不对外暴露。
+ * 用 4000 段，与 asm-generic（最大 4xx）和 ARM（最大 4xx）都不撞。 */
+#define LX_SYS_MMAP2_PG             (4001u)  /* ARM 192：offset 以 4 KB 页为单位 */
+#define LX_SYS_ARM_SET_TLS          (4002u)  /* ARM 私有 0x0f0005 */
+#define LX_SYS_ARM_CACHEFLUSH       (4003u)  /* ARM 私有 0x0f0002 */
+
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+/* ARM 私有号段：`__ARM_NR_*` 都在 0x0f0000 之上。 */
+#define LX_ARM_NR_PRIVATE_BASE      (0x0F0000u)
+
+/* 一行号表：硬件号 → 内部规范号。写成**静态数据表**而不是六十条 case 的
+ * switch，理由有三条，都不是风格问题：
+ *   1) 这张表是要被逐行审计的（对着 arch/arm/tools/syscall.tbl 一行一行核），
+ *      数据表能按列对齐、能 diff、能整表打印；switch 做不到；
+ *   2) 表行不产生可执行代码，行覆盖率不会因为「加了二十个号」而虚降 ——
+ *      否则每加一个号都得再编一条用例才能保住门禁，那是被门禁牵着走；
+ *   3) 以后换排序 + 二分查找只动查找函数，不动表。
+ * 查找是线性扫（最多几十次比较）。系统调用入口不在中断路径上，这点开销
+ * 相对一次 fd 查找、一次用户内存拷贝可以忽略。
+ *
+ * 表里只写**真的实现了**的号，逐条对应 Linux 的
+ * `arch/arm/tools/syscall.tbl`（2026-11-30 对齐 master 那份）。刻意不写
+ * 近似映射：
+ *   - `mmap`(90，参数是结构指针) 不做，只认 `mmap2`(192)；
+ *   - `time64` 一族（403/404/407/413/414/421/422…）暂不做：它们的 `timespec`
+ *     是 64 位，直接映射到 32 位那条会**算错时间**，宁可 -ENOSYS；
+ *   - `stat64`/`fstat64`/`getdents64` 等要 32 位结构布局的号，等布局按
+ *     EABI 写完后单独接。
+ * 表是纯数据，与寄存器无关，宿主上可编可测
+ * （`-DARKRTOS_LINUX_ABI_ARM_EABI=1`）。
+ */
+typedef struct
+{
+    uint32 hw;      /* ARM EABI 号（寄存器 r7 里的那个） */
+    uint32 canon;   /* 内部规范号（asm-generic 值或私有伪号） */
+} lx_arm_nr_t;
+
+static const lx_arm_nr_t s_arm_nr[] =
+{
+    /* 进程 / 线程 */
+    { 1u,   LX_SYS_EXIT },
+    { 11u,  LX_SYS_EXECVE },
+    { 20u,  LX_SYS_GETPID },
+    { 114u, LX_SYS_WAIT4 },
+    { 120u, LX_SYS_CLONE },
+    { 224u, LX_SYS_GETTID },
+    { 248u, LX_SYS_EXIT_GROUP },
+    { 256u, LX_SYS_SET_TID_ADDRESS },
+    { 338u, LX_SYS_SET_ROBUST_LIST },
+    { 339u, LX_SYS_GET_ROBUST_LIST },
+    { 345u, LX_SYS_GETCPU },
+    { 398u, LX_SYS_RSEQ },
+
+    /* 身份 */
+    { 24u,  LX_SYS_GETUID },
+    { 49u,  LX_SYS_GETEUID },
+    { 199u, LX_SYS_GETUID },        /* getuid32 */
+    { 201u, LX_SYS_GETEUID },       /* geteuid32 */
+
+    /* 文件 / fd / 内存 */
+    { 3u,   LX_SYS_READ },
+    { 4u,   LX_SYS_WRITE },
+    { 6u,   LX_SYS_CLOSE },
+    { 41u,  LX_SYS_DUP },
+    { 45u,  LX_SYS_BRK },
+    { 55u,  LX_SYS_FCNTL },
+    { 91u,  LX_SYS_MUNMAP },
+    { 125u, LX_SYS_MPROTECT },
+    { 144u, LX_SYS_MSYNC },
+    { 180u, LX_SYS_PREAD64 },
+    { 192u, LX_SYS_MMAP2_PG },
+    { 221u, LX_SYS_FCNTL },         /* fcntl64：cmd 语义同 fcntl */
+    { 322u, LX_SYS_OPENAT },
+    { 358u, LX_SYS_DUP3 },
+    { 359u, LX_SYS_PIPE2 },
+
+    /* 信号 */
+    { 37u,  LX_SYS_KILL },
+    { 173u, LX_SYS_RT_SIGRETURN },
+    { 174u, LX_SYS_RT_SIGACTION },
+    { 175u, LX_SYS_RT_SIGPROCMASK },
+    { 238u, LX_SYS_TKILL },
+    { 268u, LX_SYS_TGKILL },
+
+    /* IPC / 等待 */
+    { 240u, LX_SYS_FUTEX },
+    { 335u, LX_SYS_PSELECT6 },
+
+    /* 调度（号只在 ARKRTOS_USE_LINUX_SCHED 档存在） */
+#if (ARKRTOS_USE_LINUX_SCHED == 1)
+    { 154u, LX_SYS_SCHED_SETPARAM },
+    { 155u, LX_SYS_SCHED_GETPARAM },
+    { 156u, LX_SYS_SCHED_SETSCHEDULER },
+    { 157u, LX_SYS_SCHED_GETSCHEDULER },
+    { 158u, LX_SYS_SCHED_YIELD },
+    { 159u, LX_SYS_SCHED_GET_PRIORITY_MAX },
+    { 160u, LX_SYS_SCHED_GET_PRIORITY_MIN },
+    { 161u, LX_SYS_SCHED_RR_GET_INTERVAL },
+    { 241u, LX_SYS_SCHED_SETAFFINITY },
+    { 242u, LX_SYS_SCHED_GETAFFINITY },
+    { 380u, LX_SYS_SCHED_SETATTR },
+    { 381u, LX_SYS_SCHED_GETATTR },
+#endif /* ARKRTOS_USE_LINUX_SCHED */
+
+    /* 网络（号只在 ARKRTOS_USE_LINUX_SOCKET 档存在） */
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    { 281u, LX_SYS_SOCKET },
+    { 282u, LX_SYS_BIND },
+    { 283u, LX_SYS_CONNECT },
+    { 284u, LX_SYS_LISTEN },
+    { 285u, LX_SYS_ACCEPT },
+    { 286u, LX_SYS_GETSOCKNAME },
+    { 287u, LX_SYS_GETPEERNAME },
+    { 290u, LX_SYS_SENDTO },
+    { 292u, LX_SYS_RECVFROM },
+    { 293u, LX_SYS_SHUTDOWN },
+    { 294u, LX_SYS_SETSOCKOPT },
+    { 295u, LX_SYS_GETSOCKOPT },
+    { 366u, LX_SYS_ACCEPT4 },
+#endif /* ARKRTOS_USE_LINUX_SOCKET */
+
+    /* 其它 */
+    { 122u, LX_SYS_UNAME },
+    { 263u, LX_SYS_CLOCK_GETTIME }
+};
+
+/**
+* @brief 硬件号 → 内部规范号（asm-generic 值）
+* @param nr port 层从寄存器取到的号
+* @return 规范号；0xFFFFFFFF = 不认识（调用方回 -ENOSYS 并计数）
+* @details 私有号段（`__ARM_NR_*`）先按偏移分派，其余查 `s_arm_nr` 表。
+*          表里没有的号**必须**回 0xFFFFFFFF，不能退回 asm-generic 直通：
+*          那会把 ARM 的 getppid(64) 当成 asm-generic 的 write(64) 去执行。
+*/
+static uint32 lx_nr_arm_to_canon(uint32 nr)
+{
+    uint32 i;
+
+    if(nr >= LX_ARM_NR_PRIVATE_BASE)
+    {
+        switch(nr - LX_ARM_NR_PRIVATE_BASE)
+        {
+        case 2u:  return LX_SYS_ARM_CACHEFLUSH;   /* __ARM_NR_cacheflush */
+        case 5u:  return LX_SYS_ARM_SET_TLS;      /* __ARM_NR_set_tls    */
+        default:  return 0xFFFFFFFFu;
+        }
+    }
+
+    for(i = 0u; i < (uint32)(sizeof(s_arm_nr) / sizeof(s_arm_nr[0])); i++)
+    {
+        if(s_arm_nr[i].hw == nr)
+        {
+            return s_arm_nr[i].canon;
+        }
+    }
+
+    return 0xFFFFFFFFu;
+}
+#endif /* ARKRTOS_LINUX_ABI_ARM_EABI */
+
+/**
+* @brief 把 port 层给出的号翻成内部规范号
+* @details ARM EABI 档以外的架构原样返回（asm-generic 就是规范号）。
+*          **只在 Linux ABI 入口调用一次**：之后 switch 用的全是规范号，
+*          所以 dispatch 表不需要第二份，也不会出现「同一动作两处实现」。
+*/
+static uint32 lx_nr_norm(uint32 nr)
+{
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+    return lx_nr_arm_to_canon(nr);
+#else
+    return nr;
+#endif
+}
+
 /* errno（asm-generic 编号，程序侧读到的是 -errno） */
 #define LX_EPERM                    (1)
 #define LX_ESRCH                    (3)
@@ -1030,6 +1207,12 @@ static uint32       s_nr_overflow;
 /* 堆游标（brk / mmap 共用）。窗口是整块静态映射，所以这里的"分配"只是
  * 在窗口内划出一段不重叠的地址，不建立任何新映射。 */
 static unsigned long s_heap_cur;
+
+/* ARM EABI 的 `mmap2`(192) 把 offset 以 4 KB 页为单位传（旧 `mmap`(90)
+ * 传的是 struct，本层不认）。这个标志只在 MMAP2_PG 那个分支里短暂置位，
+ * 用来在文件映射那条路上把 offset 乘回字节；匿名映射不看 offset，置位也
+ * 不影响。别的架构上恒为 0，编译器会把乘法折掉。 */
+static uint8 s_mmap_off_pages;
 
 /* ---------------------------------------------------------------- 小工具 */
 
@@ -5934,6 +6117,13 @@ static int32 lx_mmap_file(void *p_ctx, uint32 len, uint32 prot, uint32 flags)
     unsigned long start;
     unsigned long end;
     uint32 uoff = ARKRTOS_SVC_ARG(p_ctx, 5u);
+
+    /* ARM EABI 的 mmap2 传的是页号：乘回字节。溢出在分派那一层就拒过了
+     * （那里连匿名映射一起拒），所以这里只做换算，不重复判断。 */
+    if(s_mmap_off_pages != 0u)
+    {
+        uoff *= 4096u;
+    }
     uint32 size = 0u;
     uint32 i;
     uint32 n;
@@ -8729,6 +8919,27 @@ ARKRTOS_PORT_FALLBACK_LINKAGE int32 arkrtos_port_svc_restart(void *p_exc_ctx)
 }
 #endif
 
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+/* 没有 TPIDRURO 写入口的 port（或宿主用例）如实回 -1：set_tls 于是回
+ * -ENOSYS。绝不返回 0 假装写过 —— 程序会以为自己已经拿到了线程块。 */
+ARKRTOS_PORT_FALLBACK_LINKAGE int32 arkrtos_port_set_user_tls(unsigned long tls)
+{
+    (void)tls;
+    return -1;
+}
+
+/* cache flush 在「没有缓存架构」的目标上是真空操作；有 D-cache 不分立的
+ * port 必须自己实现这条路（A7 就是这么做的）。 */
+ARKRTOS_PORT_FALLBACK_LINKAGE void arkrtos_port_user_cache_flush(unsigned long start,
+                                                                 unsigned long end,
+                                                                 unsigned long flags)
+{
+    (void)start;
+    (void)end;
+    (void)flags;
+}
+#endif
+
 static int32 lx_exec_errno(int32 rc)
 {
     switch(rc)
@@ -9457,6 +9668,38 @@ static void lx_note_nr(uint32 num)
 }
 #endif
 
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+/* ARM 私有 `__ARM_NR_set_tls`：写 TPIDRURO。端口不支持时如实 -ENOSYS ——
+ * 给程序一个「看起来成功了但 TLS 没建立」的 0，下一次访问 __thread 变量
+ * 就会读到任意内存，那种崩溃查不到源头。 */
+static int32 lx_arm_set_tls(void *p_ctx)
+{
+    if(arkrtos_port_set_user_tls(ARKRTOS_SVC_ARG(p_ctx, 0u)) != 0)
+    {
+        return -LX_ENOSYS;
+    }
+
+    return 0;
+}
+
+/* ARM 私有 `__ARM_NR_cacheflush`：start/end/flags。end < start 或 flags 非 0
+ * 如实 -EINVAL（Linux 只认 flags=0 这一档，认了别的值等于假装刷过）。 */
+static int32 lx_arm_cacheflush(void *p_ctx)
+{
+    unsigned long start = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long end   = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    unsigned long flags = ARKRTOS_SVC_ARG(p_ctx, 2u);
+
+    if((flags != 0ul) || (end < start))
+    {
+        return -LX_EINVAL;
+    }
+
+    arkrtos_port_user_cache_flush(start, end, flags);
+    return 0;
+}
+#endif /* ARKRTOS_LINUX_ABI_ARM_EABI */
+
 /* 号表分派。返回非 0 表示「这次调用已经结束、调用方直接 return 1」——只有
  * exit 族（帧已交还）与 default（回了 -ENOSYS）这两条路会这样；其余都写
  * *p_rc 交给调用方做返回值分类。 */
@@ -9535,6 +9778,31 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
     case LX_SYS_MMAP:
         rc = lx_mmap(p_svc_ctx);
         break;
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+    case LX_SYS_MMAP2_PG:
+        /* offset 以 4 KB 页为单位（ARM EABI 的 mmap2）。置位后进同一条
+         * mmap 实现：语义只差这一个单位，不做第二份映射代码。
+         *
+         * 页号大到字节偏移装不进 32 位时**在这里就拒**，而不是等到文件映射
+         * 那条路上去查：匿名映射根本不看 offset，但「这个页号根本表示不了」
+         * 是请求本身的错，不该因为带了 MAP_ANONYMOUS 就放过。截断成一个
+         * 「合法但不对」的偏移，只能靠数据比对才能发现。 */
+        if(ARKRTOS_SVC_ARG(p_svc_ctx, 5u) > (0xFFFFFFFFu / 4096u))
+        {
+            rc = -LX_EINVAL;
+            break;
+        }
+        s_mmap_off_pages = 1u;
+        rc = lx_mmap(p_svc_ctx);
+        s_mmap_off_pages = 0u;
+        break;
+    case LX_SYS_ARM_SET_TLS:
+        rc = lx_arm_set_tls(p_svc_ctx);
+        break;
+    case LX_SYS_ARM_CACHEFLUSH:
+        rc = lx_arm_cacheflush(p_svc_ctx);
+        break;
+#endif
     case LX_SYS_MUNMAP:
         rc = lx_munmap(p_svc_ctx);
         break;
@@ -9796,8 +10064,22 @@ int32 arkrtos_linux_abi_try(void *p_svc_ctx)
 
 
     #if (ARKRTOS_LINUX_ABI_SYSSTAT == 1)
+    /* 直方图记的是**硬件号**：诊断表要回答「这个程序到底发了什么号」，
+     * 规范化之后的号对「哪些号没被支持」这个问题没有意义。 */
     lx_note_nr(num);
     #endif
+
+    /* ARM EABI：硬件号 → 规范号。别的架构上这一步是恒等映射。
+     * 表里没有的号**如实 -ENOSYS**（并计入 OTHER 直方图），不做近似映射：
+     * 把 ARM 的 `getppid`(64) 当成 asm-generic 的 `write`(64) 去执行，是这
+     * 个兼容层最不能犯的错。 */
+    num = lx_nr_norm(num);
+    if(num == 0xFFFFFFFFu)
+    {
+        s_stat[LX_STAT_OTHER]++;
+        ARKRTOS_SVC_RET(p_svc_ctx, (uint32)(-LX_ENOSYS));
+        return 1;
+    }
 
     if(lx_dispatch(p_svc_ctx, num, &rc) != 0)
     {

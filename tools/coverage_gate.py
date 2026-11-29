@@ -968,6 +968,34 @@ CASES = [
      {"incs": ["-Iboard/qemu_loongarch64",
                "-Ikernelsrc/port/loongarch/la64"],
       "ldflags": ["-Wl,--wrap=arkrtos_port_svc_exec_frame"]}),
+    # ARM 32 位 EABI 号表档：同一份用例在 ARM 号段下只跑自己的那一组
+    # （t_arm_nr），marker 也不同（"ARM-HOST"）。号表翻译层
+    # （lx_nr_arm_to_canon / lx_arm_set_tls / lx_arm_cacheflush / 私有号段）
+    # 只在 ARM 档编进来，不加这一档那些行就是「写了没人跑」。
+    ("linuxabiarm", "kernelsrc/tests/test_linux_abi_host.c",
+     ["kernelsrc/src/arkrtos_linux_abi.c"],
+     [BOARD_QEMU_LA64_DEFS[0], "-include", "arkrtos_board_config.h",
+      SIGN_KEY_DEF, "-DARKRTOS_LINUX_ABI_ARM_EABI=1",
+      "-DARKRTOS_LINUX_ABI_SYSSTAT=1", "-DARKRTOS_HOST_WEAK_PORT=0",
+      "-fno-asynchronous-unwind-tables", "-ffunction-sections"],
+     "LINUX-ABI ARM-HOST OK",
+     {"incs": ["-Iboard/qemu_loongarch64",
+               "-Ikernelsrc/port/loongarch/la64"],
+      "ldflags": ["-Wl,--wrap=arkrtos_port_svc_exec_frame"]}),
+    # ARM + 文件映射：mmap2 的「页号 → 字节」换算只在文件映射那条路上执行，
+    # 与 ARM 档按行号求并集才能把那一行跑到。这一档同时验证「非匿名 mmap2
+    # 在开了文件映射之后是 -EBADF 而不是 -ENOSYS」。
+    ("linuxabiarmfilemap", "kernelsrc/tests/test_linux_abi_host.c",
+     ["kernelsrc/src/arkrtos_linux_abi.c"],
+     [BOARD_QEMU_LA64_DEFS[0], "-include", "arkrtos_board_config.h",
+      SIGN_KEY_DEF, "-DARKRTOS_LINUX_ABI_ARM_EABI=1",
+      "-DARKRTOS_LINUX_ABI_SYSSTAT=1", "-DARKRTOS_HOST_WEAK_PORT=0",
+      "-DARKRTOS_USE_PAGING_FILEMAP=1", "-DARKRTOS_USE_PAGING_DEMAND=1",
+      "-fno-asynchronous-unwind-tables", "-ffunction-sections"],
+     "LINUX-ABI ARM-HOST OK",
+     {"incs": ["-Iboard/qemu_loongarch64",
+               "-Ikernelsrc/port/loongarch/la64"],
+      "ldflags": ["-Wl,--wrap=arkrtos_port_svc_exec_frame"]}),
     # 异步 I/O 档（U-29）：与 linuxabi 共用同一个 .c，多定义
     # ARKRTOS_USE_LINUX_SIGIO=1。任务表与信号投递全在同一个翻译层里，不需要
     # 额外桩；被量的仍是 arkrtos_linux_abi.c，与其它 Linux ABI 档求行并集。

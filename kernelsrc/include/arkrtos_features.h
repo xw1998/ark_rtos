@@ -233,6 +233,32 @@
 #error "ARKRTOS_USE_LINUX_ABI=1 requires ARKRTOS_USE_ELF=1 (only ELF user tasks are routed)"
 #endif
 
+/* ARM(32 位) Linux EABI 号表（2026-11-30）。
+ *
+ * 背景：`LX_SYS_*` 目前全是 asm-generic 值，只有 RISC-V 与 LoongArch 的 Linux
+ * UAPI 用这一套。ARM 32 位的 EABI 号段**完全不同**（`write`=4、`read`=3、
+ * `exit`=1、`mmap2`=192、`openat`=322……），把 asm-generic 的表直接搬到
+ * Cortex-A7 上，每一次调用都会落到**另一个**系统调用上——那是「看起来在跑、
+ * 实际全错」的失败模式，比拒绝加载更糟。
+ *
+ * 打开后：内核在入口处把硬件号（ARM EABI）翻成内部规范号（仍用 asm-generic
+ * 的值，dispatch 表不需要第二份），翻译表只覆盖真正实现了的号；没覆盖的号
+ * 一律 -ENOSYS 并计数，**不做近似映射**。ARM 私有号段（`0x0f0000`）另走一条
+ * 路：`set_tls` 有实现、`cacheflush` 有实现、其余如实 -ENOSYS。
+ *
+ * 默认值：`__arm__` 且 Linux ABI 档打开时为 1，其余为 0。宿主上可以显式
+ * 定义成 1 来跑翻译表的单测（表是纯数据，与寄存器无关）。 */
+#ifndef ARKRTOS_LINUX_ABI_ARM_EABI
+#if defined(__arm__) && (ARKRTOS_USE_LINUX_ABI == 1)
+#define ARKRTOS_LINUX_ABI_ARM_EABI      1
+#else
+#define ARKRTOS_LINUX_ABI_ARM_EABI      0
+#endif
+#endif
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1) && (ARKRTOS_USE_LINUX_ABI != 1)
+#error "ARKRTOS_LINUX_ABI_ARM_EABI=1 requires ARKRTOS_USE_LINUX_ABI=1"
+#endif
+
 
 /* 退出码通道（U-8）：0 = 关（TCB 无字段、SVC 子 4 不认、shell 不打印，
  * 整个功能不占一个字节），1 = 任务可以用 EXIT_CODE 子命令上报 int32
