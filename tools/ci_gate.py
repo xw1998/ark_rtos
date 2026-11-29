@@ -1580,6 +1580,30 @@ def check_arm_a7_probe():
     else:
         fail("imx6ul-a7", txt[-320:])
 
+def check_arm_a7_boot():
+    """i.MX6ULL 平台层（MMU / GIC / 通用定时器 tick / GPT）要真在 QEMU 里跑出读数。
+
+    这一档比 `imx6ul-a7`（只证明「载体会出字」）严格一步：`example/qemu_imx6ull/`
+    是 `kernelsrc/port/arm/cortex-a7` 的平台层自检，判据是四件可证伪的事——
+    MMU 开了且控制台还活着、GIC 真投递 PPI 29（IAR=0x1d、spurious=0）、
+    tick 周期 62500±64（1 kHz @ 62.5 MHz，`-icount shift=auto` 下确定性可复现）、
+    GPT 的 free-run 计数器会走。
+
+    为什么必须盯着：GIC 分组配错的表现是「pending 位竖着、IAR 回 1022、CPU
+    永不进异常」；定时器号抄成 PPI 30 的表现是「ISENABLE 对不上、串口停在
+    tick reload 那一行」。这两种退化都不会让别的门禁变红。
+
+    边界：QEMU 是 L2 载体（`docs/验证载体分级.md`），这一档没有 Ark 内核、
+    没有任务切换，只证明平台层地基。
+    """
+    r = _run_check([sys.executable, os.path.join("tools", "qemu_a7_boot_gate.py")])
+    txt = ((r.stdout or "") + (r.stderr or "")).strip()
+    if r.returncode == 0 and "QEMU-A7-BOOT-GATE OK" in txt:
+        ok("imx6ul-boot",
+           "MMU on + PPI 29 IRQ + 1 kHz tick + GPT counter on mcimx6ul-evk")
+    else:
+        fail("imx6ul-boot", txt[-320:])
+
 def check_seccheck_syntax():
     """SECCHECK (security baseline self-check) must compile with the switch ON.
 
@@ -6477,6 +6501,7 @@ LOCAL_TOOLCHAIN = {
     "swap": "armclang (Keil MDK)",
     "mps2-m4": "arm-none-eabi-gcc + qemu-system-arm + make",
     "imx6ul-a7": "arm-none-eabi-gcc + qemu-system-arm",
+    "imx6ul-boot": "arm-none-eabi-gcc + qemu-system-arm",
 
     "paging": "LA64 / RV32 cross gcc",
     "la64-build": "LA64 cross gcc + make",
@@ -6574,6 +6599,7 @@ CHECK_TABLE = (
     ("smp", check_smp),
     ("mps2-m4", check_mps2_m4),
     ("imx6ul-a7", check_arm_a7_probe),
+    ("imx6ul-boot", check_arm_a7_boot),
     ("seccheck", check_seccheck_syntax),
     ("sign-host", check_sign_host),
     ("sign-ed25519", check_sign_ed25519),

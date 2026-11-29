@@ -1,0 +1,86 @@
+/* Ark RTOS - ARM Cortex-A7（i.MX6UL / `mcimx6ul-evk`）平台层
+ * -----------------------------------------------------------------------------
+ * 这一层只做「让内核能跑起来」的四件基础设施，刻意不含任何调度/中断语义：
+ *   1. UART1 轮询控制台（i.MX6UL UART，基址 0x02020000，ttymxc0）；
+ *   2. 短描述符 MMU（16 KB 一级表，1 MiB 段映射，恒等）；
+ *   3. GIC-400（A7 MPCore 内的 GIC，dist 0x00A01000 / cpu 0x00A02000）；
+ *   4. i.MX GPT 周期定时器（GPT1，基址 0x02098000，IRQ 55）。
+ *
+ * 为什么单开一个文件而不是直接写 `arkrtos_port.c`：port 那个文件要实现六十来个
+ * HAL 入口（含任务切换、SVC 帧、分页、SMP…），先把平台件单独编出来、单独在 QEMU
+ * 上出读数，后面接 port 时才有「地基是对的这一层结论」，不至于把平台 bug 和
+ * 调度 bug 混在一次调试里。
+ *
+ * 所有寄存器操作都按 i.MX6UL 参考手册的位序写，不抄别家 SoC 的地址。
+ * ------------------------------------------------------------------------- */
+
+#ifndef ARKRTOS_A7_PLATFORM_H
+#define ARKRTOS_A7_PLATFORM_H
+
+#include <stdint.h>
+
+/* ---- 控制台：i.MX6UL UART1（ttymxc0） ---- */
+#define A7_UART1_BASE       0x02020000u
+void a7_console_init(void);
+void a7_putc(char c);
+void a7_puts(const char *s);
+void a7_putx(uint32_t v);          /* 0x 前缀，小写十六进制，不补零 */
+void a7_putu(uint32_t v);
+
+/* ---- MMU：短描述符，一级表 16 KB，4096 条 1 MiB 段 ---- */
+void a7_mmu_init(void);
+uint32_t a7_mmu_sctlr(void);
+
+/* ---- 异常向量 ---- */
+void a7_vectors_install(void);     /* 写 VBAR = &_vectors */
+void a7_fault(uint32_t tag);       /* 未定义/预取/数据异常：打标记后停机 */
+
+/* ---- GIC-400 ---- */
+#define A7_GIC_DIST_BASE    0x00A01000u
+#define A7_GIC_CPU_BASE     0x00A02000u
+void a7_gic_init(void);
+uint32_t a7_gic_security_extn(void);   /* GICD_TYPER.bit10 */
+void a7_gic_enable_irq(uint32_t irq, uint8_t priority);
+uint32_t a7_gic_ack(void);
+void a7_gic_eoi(uint32_t iar);
+
+/* ---- i.MX GPT 周期定时器 ---- */
+#define A7_GPT1_BASE        0x02098000u
+#define A7_GPT1_IRQ         55u
+void a7_gpt_init(uint32_t ocr1, uint32_t irq_enable);
+uint32_t a7_gpt_counter(void);
+void a7_gpt_irq_clear(void);
+
+/* ---- ARMv7 通用定时器（CP15 CNTP，PPI 29，见下方说明）----
+ * A7 的**架构**定时器，不依赖 SoC 的 CCM 时钟树，QEMU 一定实现。M1 的 tick 用它
+ * 而不是 i.MX GPT：QEMU 的 imx_gpt 模型寄存器布局是老 i.MX（SWR@15、OM1@20），
+ * 不是 i.MX6UL 手册那套（OM@12:10、SWR@31），拿它当第一版 tick 源会让「模型
+ * 不对」与「我们配错了」长得一模一样。 */
+/* 中断号：**ARMv7 的 CP15 CNTP_* 是按安全状态分组的**。本内核复位后处在
+ * 安全态（SCR.NS=0），此时 CNTP_CTL/TVAL 访问的是「安全物理定时器」，其中断
+ * 是 PPI 29；非安全态（SCR.NS=1）访问的「物理定时器」才是 PPI 30。实测读数
+ * 就是这么打的：写 CNTP_TVAL/CTL 之后 CNTP_CTL.ISTATUS=1、GICD_ISPEND0 的
+ * bit29 竖起来、bit30 一直是 0。别照抄 PPI 30——那是 Linux 在非安全态下看到
+ * 的号，抄过来会得到「pending 有、ISENABLE 对不上、永不进异常」的假象。
+ *
+ * 两条都使能、分发器两条都认：没有安全扩展的 GIC 上同一段 CP15 代码对应的
+ * 是 PPI 30（没有安全世界就没有「安全物理定时器」这个说法），使能另一条也
+ * 不会有信号，代价为零。自检里打印实际用的是哪条。 */
+#define A7_TIMER_PPI       29u      /* 安全态：CNTP = 安全物理定时器 */
+#define A7_TIMER_PPI_NS    30u      /* 非安全态 / 无安全扩展：物理定时器 */
+void a7_timer_init(uint32_t hz);
+uint32_t a7_cntfrq(void);
+uint64_t a7_cntpct(void);
+extern volatile uint32_t a7_tick_reload;
+/* tick 周期读数：在**中断里**打 CNTPCT 时间戳，量的是两次中断之间的真实间隔。
+ * 主循环采样量不出周期——采样的轮询延迟会把 ±十几 ms 的抖动混进读数里。 */
+extern volatile uint32_t a7_tick_irqn;    /* 实际投递的 PPI（29 或 30） */
+extern volatile uint32_t a7_tick_dmin;    /* 相邻 tick 的最小/最大间隔（CNTPCT 计） */
+extern volatile uint32_t a7_tick_dmax;
+
+/* ---- 统计与主循环用 ---- */
+extern volatile uint32_t a7_irq_count;
+extern volatile uint32_t a7_last_iar;
+extern volatile uint32_t a7_spurious;
+
+#endif /* ARKRTOS_A7_PLATFORM_H */

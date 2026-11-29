@@ -9914,3 +9914,91 @@ QEMU 是被 `timeout 8` 杀掉的（探针是死循环），`rc=124` 属正常�
 3. 再往上才是用户态与 Linux ABI 的 ARM EABI 号段问题——
    **ARM32 的 syscall 号与 asm-generic 号段完全不同**（`write`=4、`read`=3、
    `exit`=1、`mmap2`=192…），现有 `LX_SYS_*` 表不能直接复用。
+
+## 15. Cortex-A7 平台层（M1）：MMU / GIC / 通用定时器
+
+§14 只回答「载体会出字」。这一节是往上一档：`kernelsrc/port/arm/cortex-a7/`
+的第一层平台件真在 `mcimx6ul-evk` 上跑出读数。**它还不是 Ark 的 port**——没有
+任务切换、没有 SVC 语义、没有 syscall；它只证明「后面 port 要站的那块地是实的」。
+
+### 15.1 文件与分工
+
+| 文件 | 内容 |
+|---|---|
+| `kernelsrc/port/arm/cortex-a7/arkrtos_a7_platform.h` | 控制台 / MMU / 向量 / GIC / GPT / 通用定时器的入口与常量 |
+| `kernelsrc/port/arm/cortex-a7/arkrtos_a7_platform.c` | 实现（UART1 直写、L1 段式恒等映射、GIC-400、GPT free-run、CNTP tick） |
+| `example/qemu_imx6ull/start.S` | 复位入口（先装 SP）、8 条向量、IRQ 与 FIQ **共用**同一个分发器 |
+| `example/qemu_imx6ull/main.c` | 自检读数与判词 `IMX6ULL-BOOT OK` |
+| `example/qemu_imx6ull/link.ld` | `.text.start` 首放、`__stack_top = 0x9F000000` |
+| `example/qemu_imx6ull/Makefile` | `make -f example/qemu_imx6ull/Makefile [run]` |
+| `tools/qemu_a7_boot_gate.py` | 门禁：编译 + QEMU 跑 + 判四类读数（带判定函数自检） |
+
+### 15.2 实测读数
+
+```
+$ make -f example/qemu_imx6ull/Makefile run        # 内部带 -icount shift=auto
+[imx6ull] Ark platform bring-up (Cortex-A7, mcimx6ul-evk)
+[imx6ull] vbar = 0x80000000
+[imx6ull] sctlr = 0xc50079
+[imx6ull] mmu: on
+[imx6ull] gic: dist=0xa01000 cpu=0xa02000 enabled, se=1
+[imx6ull] gpt: base = 0x2098000
+[imx6ull] gpt: cnt a = 0x3
+[imx6ull] gpt: cnt b = 0x74049
+[imx6ull] cntfrq = 62500000
+[imx6ull] tick reload = 62500
+[imx6ull] irq: count = 21
+[imx6ull] irq: last iar = 0x1d
+[imx6ull] irq: spurious = 0
+[imx6ull] tick: ppi = 29
+[imx6ull] tick: counts/tick min = 62521
+[imx6ull] tick: counts/tick max = 62530
+[imx6ull] IMX6ULL-BOOT OK
+```
+
+逐项对应：`vbar` 是我们装的向量表地址；`sctlr.M = 1` 且之后还能打印，说明翻译
+生效且映射对（表错了第一条取指就进异常）；`last iar = 0x1d` 是 PPI 29、
+`spurious = 0` 说明没有空转中断；`counts/tick` 是**在中断入口**读 CNTPCT 量出
+的相邻周期，62521–62530 对 62500 的误差 < 0.02%。
+
+### 15.3 四个根因（都是「看起来像别的问题」的那种）
+
+| 现象 | 根因 | 处置 |
+|---|---|---|
+| 待处理位竖着、`IAR` 回 `0x3FF`、CPU 永不进异常 | 中断挂在 **group0** 而 group0 在安全世界走 **nFIQ**，我们只 `cpsie i` | 见下条：改用 group0 + 两条向量共用分发器 |
+| 把中断改成 group1 后 `IAR/HPPIR` 回 **1022**、仍不投递 | GICv2 里 1022 = 「该中断所属的组本接口不投递」；QEMU 的 A7MPCore 模型对 group1 就是这么回的，而 group0 在这个模型上直接当 nIRQ 送进来 | **只用 group0**；`start.S` 把 `_irq` 与 `_fiq` 指向同一段入口（真硅走 FIQ 向量、QEMU 走 IRQ 向量，上层都只看见「第 N 号中断到了」） |
+| 写 `CNTP_TVAL/CTL` 后 `GICD_ISPEND0` 的 **bit29** 竖起而不是 bit30 | **ARMv7 的 CP15 `CNTP_*` 按安全状态分组**：复位后 SCR.NS=0，`CNTP_*` 访问的是「安全物理定时器」，其中断是 PPI 29；PPI 30 是非安全态的物理定时器（Linux 在 NS 世界看到的就是这个号） | `A7_TIMER_PPI = 29`、`A7_TIMER_PPI_NS = 30` 两条都使能、分发器两条都认，自检打印实际投递号 |
+| 第一次中断来了，之后再也不来 | `GICD_ICFGR` 复位值 `0xAAAAAAAA` 全是**边沿**，而通用定时器是**电平保持** | `a7_gic_enable_irq()` 把对应两位清 0（电平） |
+| tick 周期读数在 1–5 个周期之间乱漂 | 不带 `-icount` 时 QEMU 的虚拟时钟按宿主机墙钟推进、定时器到期检查落在 TB 边界——那测的是宿主调度，不是内核周期 | 门禁与 `make run` 一律带 `-icount shift=auto`，虚拟时间钉在指令数上，同 ELF 可复现 |
+
+另外两条与 §14 同源、这里再确认一次：QEMU 的 `imx_gpt` 模型寄存器布局是老 i.MX
+（`SWR@15`、`OM1@20-22`），不是 i.MX6UL 手册那套（`OM@12:10`、`SWR@31`），所以
+**GPT 只做 free-run 计数器 sanity，不拿它当 tick 源**；tick 用 ARMv7 架构定时器
+（CNTP），不依赖 SoC 的 CCM 时钟树。
+
+### 15.4 门禁
+
+`tools/qemu_a7_boot_gate.py` → `ci_gate.py` 的 `imx6ul-boot` 项。判据：
+MMU 开且控制台活着、`IAR = 0x1d`、`spurious = 0`、`counts/tick` 落在 62500±64、
+GPT 两次读数不同、末行 `IMX6ULL-BOOT OK`；判定函数自带合成日志自检（缺行、
+周期越界、GPT 不走、自己判 FAIL、MMU 没开，五类退化必须都抓住）。
+
+判据里 `±64` 与 `main.c` 的 `TICK_TOL` 是同一个口径，改一处必须同时改另一处。
+
+### 15.5 边界
+
+1. **L2 载体**，不是真硅（[验证载体分级](验证载体分级.md)）。这一档不能升 L3。
+2. MMU 只开 `SCTLR.M`，**D-cache / I-cache 全关**：开 cache 要配 clean/invalidate
+   与页属性回写，属 M2，不属这里。
+3. 没有 Ark 内核：无任务切换、无 SVC 帧、无 syscall、无 tick 消费者。
+4. 单核；SMP 与 GIC 的 SGI/PPI 路由未涉及。
+
+### 15.6 下一步
+
+1. `kernelsrc/port/arm/cortex-a7/arkrtos_port.c`：实现 HAL 契约（异常向量的
+   SVC 帧、任务栈初始化、临界区、tick 接口、`arkrtos_port_switch_task`）；
+2. `board/imx6ull_100ask`：DDR `0x80000000` 链接脚本、`-kernel` 启动约定、
+   `ttymxc0` 控制台口径、`arkrtos_board_config.h`；
+3. 之后才是用户态与 Linux ABI：**ARM32 的 syscall 号段与 asm-generic 完全不同**
+   （`write`=4、`read`=3、`exit`=1、`mmap2`=192…），现有 `LX_SYS_*` 表不能复用。
+

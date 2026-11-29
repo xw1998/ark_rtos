@@ -5695,3 +5695,99 @@ GIC-400, i.MX GPT/EPIT timer, UART1 console) → `board/imx6ull_100ask` (DDR
 then user mode and the ABI question: **ARM32 syscall numbers are a completely
 different numbering from the asm-generic set** (`write`=4, `read`=3, `exit`=1,
 `mmap2`=192, …), so the existing `LX_SYS_*` table cannot be reused as-is.
+
+## 15. Cortex-A7 platform layer (M1): MMU / GIC / generic timer
+
+§14 only answered "the carrier prints". This section is one step up: the first layer
+of `kernelsrc/port/arm/cortex-a7/` actually produces readings on `mcimx6ul-evk`.
+**It is not the Ark port yet** — no task switching, no SVC semantics, no syscalls.
+It only proves the ground the port will stand on is solid.
+
+### 15.1 Files
+
+| File | Contents |
+|---|---|
+| `kernelsrc/port/arm/cortex-a7/arkrtos_a7_platform.h` | console / MMU / vectors / GIC / GPT / generic-timer entry points |
+| `kernelsrc/port/arm/cortex-a7/arkrtos_a7_platform.c` | implementation (UART1 direct write, identity section map, GIC-400, GPT free-run, CNTP tick) |
+| `example/qemu_imx6ull/start.S` | reset entry (SP first), 8 vectors, IRQ and FIQ **share** one dispatcher |
+| `example/qemu_imx6ull/main.c` | self-check readings and the verdict `IMX6ULL-BOOT OK` |
+| `example/qemu_imx6ull/link.ld` | `.text.start` first, `__stack_top = 0x9F000000` |
+| `example/qemu_imx6ull/Makefile` | `make -f example/qemu_imx6ull/Makefile [run]` |
+| `tools/qemu_a7_boot_gate.py` | gate: build + QEMU run + four reading classes, with a judge self-check |
+
+### 15.2 Measured readings
+
+```
+$ make -f example/qemu_imx6ull/Makefile run        # carries -icount shift=auto
+[imx6ull] Ark platform bring-up (Cortex-A7, mcimx6ul-evk)
+[imx6ull] vbar = 0x80000000
+[imx6ull] sctlr = 0xc50079
+[imx6ull] mmu: on
+[imx6ull] gic: dist=0xa01000 cpu=0xa02000 enabled, se=1
+[imx6ull] gpt: base = 0x2098000
+[imx6ull] gpt: cnt a = 0x3
+[imx6ull] gpt: cnt b = 0x74049
+[imx6ull] cntfrq = 62500000
+[imx6ull] tick reload = 62500
+[imx6ull] irq: count = 21
+[imx6ull] irq: last iar = 0x1d
+[imx6ull] irq: spurious = 0
+[imx6ull] tick: ppi = 29
+[imx6ull] tick: counts/tick min = 62521
+[imx6ull] tick: counts/tick max = 62530
+[imx6ull] IMX6ULL-BOOT OK
+```
+
+Item by item: `vbar` is our vector table; `sctlr.M = 1` with console still alive means
+translation works and the map is right (a wrong table aborts on the first fetch);
+`last iar = 0x1d` is PPI 29 and `spurious = 0` means no phantom interrupts;
+`counts/tick` is the inter-tick period measured by stamping CNTPCT **inside the
+handler**, 62521–62530 against 62500 is < 0.02 % error.
+
+### 15.3 Four root causes (the kind that look like something else)
+
+| Symptom | Root cause | Fix |
+|---|---|---|
+| pending bit set, `IAR` returns `0x3FF`, CPU never takes the exception | the interrupt sits in **group0**, and group0 is signalled as **nFIQ** in the secure world while we only did `cpsie i` | use group0 and let `_irq` / `_fiq` share one entry (real silicon takes the FIQ vector, QEMU takes the IRQ vector; the layer above only sees "IRQ N arrived") |
+| after switching to group1, `IAR/HPPIR` return **1022** and still nothing | in GICv2, 1022 = "the group this interrupt belongs to is not signalled by this interface"; QEMU's A7MPCore model behaves exactly that way for group1 while group0 is delivered as nIRQ | use group0 only (see previous row) |
+| writing `CNTP_TVAL/CTL` sets **bit29** of `GICD_ISPEND0`, not bit30 | CP15 `CNTP_*` in ARMv7 is banked by security state: after reset SCR.NS=0, so `CNTP_*` is the **secure** physical timer whose interrupt is PPI 29; PPI 30 is the non-secure physical timer (the number Linux sees in the NS world) | `A7_TIMER_PPI = 29` and `A7_TIMER_PPI_NS = 30`, both enabled, dispatcher accepts both, the self-check prints which one fires |
+| first interrupt arrives, then never again | `GICD_ICFGR` reset value is `0xAAAAAAAA` (all **edge**) while the generic timer holds its line **level** | `a7_gic_enable_irq()` clears the two config bits to level |
+| tick period wanders between 1 and 5 periods | without `-icount`, QEMU's virtual clock follows host wall time and timer expiry is only checked at TB boundaries — that measures host jitter, not the kernel period | gate and `make run` always pass `-icount shift=auto`; virtual time is pinned to instruction count and the same ELF reproduces |
+
+Two more facts confirmed here (same as §14): QEMU's `imx_gpt` model uses the old i.MX
+register layout (`SWR@15`, `OM1@20-22`), not the i.MX6UL manual one (`OM@12:10`,
+`SWR@31`), so **GPT is only a free-run counter sanity check and is not the tick
+source**; the tick uses the ARMv7 architectural timer (CNTP), independent of the SoC
+clock tree.
+
+### 15.4 Gate
+
+`tools/qemu_a7_boot_gate.py` → the `imx6ul-boot` entry in `ci_gate.py`. Criteria: MMU
+on with a live console, `IAR = 0x1d`, `spurious = 0`, `counts/tick` within 62500±64,
+the two GPT readings differ, last line `IMX6ULL-BOOT OK`; the judge runs a synthetic
+log self-check (missing line, out-of-range period, frozen GPT, self-declared FAIL,
+MMU off — all five degradations must be caught).
+
+The `±64` here is the same tolerance as `TICK_TOL` in `main.c`; change one and change
+the other.
+
+### 15.5 Boundaries
+
+1. **L2 carrier, not silicon** ([carrier levels](验证载体分级.en.md)); cannot be
+   promoted to L3.
+2. MMU only turns on `SCTLR.M`; **D-cache and I-cache stay off** (cache needs
+   clean/invalidate and page-attribute writeback — that is M2).
+3. No Ark kernel: no task switch, no SVC frame, no syscall, no tick consumer.
+4. Single core; SGI/PPI routing for SMP is not covered.
+
+### 15.6 Next
+
+1. `kernelsrc/port/arm/cortex-a7/arkrtos_port.c`: implement the HAL contract (SVC
+   frame, task stack init, critical sections, tick interface,
+   `arkrtos_port_switch_task`);
+2. `board/imx6ull_100ask`: DDR `0x80000000` linker script, `-kernel` boot convention,
+   `ttymxc0` console, `arkrtos_board_config.h`;
+3. only then user mode and the Linux ABI: **ARM32 syscall numbers are a completely
+   different numbering from the asm-generic set** (`write`=4, `read`=3, `exit`=1,
+   `mmap2`=192, …), so the existing `LX_SYS_*` table cannot be reused.
+
