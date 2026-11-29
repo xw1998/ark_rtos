@@ -127,6 +127,13 @@
 #define LX_SYS_FSTAT                (80u)   /* fstat(fd, buf) */
 #define LX_SYS_UMASK                (166u)  /* umask(mask) */
 
+/* 时间与睡眠（B6，2026-11-30）。asm-generic 号；ARM EABI 的三个号在
+ * s_arm_nr[] 里映射到 40xx 私有伪号——不是因为参数格不同，而是因为
+ * timespec 的**布局**不同（162/265 是 time32，407 是 time64），布局必须
+ * 跟着调用号走，不能跟着目标字长猜。 */
+#define LX_SYS_NANOSLEEP            (101u)  /* nanosleep(rqtp, rmtp) */
+#define LX_SYS_CLOCK_NANOSLEEP      (115u)  /* clock_nanosleep(clockid, flags, rqtp) */
+
 /* 信号相关的号：rt_sigaction / rt_sigprocmask / kill / tkill / tgkill /
  * rt_sigreturn。asm-generic 编号，LoongArch 与 RISC-V 共用。 */
 #define LX_SYS_KILL                 (129u)
@@ -201,6 +208,9 @@
 #define LX_SYS_ARM_RMDIR            (4018u)  /* ARM 40：rmdir(path) */
 #define LX_SYS_ARM_ACCESS           (4019u)  /* ARM 33：access(path, mode) */
 #define LX_SYS_ARM_RENAME           (4020u)  /* ARM 38：rename(old,new)，2 参数版 */
+#define LX_SYS_ARM_NANOSLEEP32      (4021u)  /* ARM 162：nanosleep，time32 布局 */
+#define LX_SYS_ARM_CLOCK_NANOSLEEP32 (4022u) /* ARM 265：clock_nanosleep，time32 */
+#define LX_SYS_ARM_CLOCK_NANOSLEEP64 (4023u) /* ARM 407：clock_nanosleep_time64 */
 
 #if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
 /* ARM 私有号段：`__ARM_NR_*` 都在 0x0f0000 之上。 */
@@ -220,8 +230,10 @@
  * `arch/arm/tools/syscall.tbl`（2026-11-30 对齐 master 那份）。刻意不写
  * 近似映射：
  *   - `mmap`(90，参数是结构指针) 不做，只认 `mmap2`(192)；
- *   - `time64` 一族（403/404/407/413/414/421/422…）暂不做：它们的 `timespec`
- *     是 64 位，直接映射到 32 位那条会**算错时间**，宁可 -ENOSYS；
+ *   - `time64` 一族（403/404/413/414/421/422…）暂不做：它们的 `timespec`
+ *     是 64 位，直接映射到 32 位那条会**算错时间**，宁可 -ENOSYS。唯一的
+ *     例外是 `clock_nanosleep_time64`（407）：它已经有独立实现，按 time64
+ *     布局解析（伪号 4023），所以进了表；
  *   - `stat64`/`fstat64`/`getdents64` 等要 32 位结构布局的号，等布局按
  *     EABI 写完后单独接。
  * 表是纯数据，与寄存器无关，宿主上可编可测
@@ -299,6 +311,11 @@ static const lx_arm_nr_t s_arm_nr[] =
     { 197u, LX_SYS_ARM_FSTAT64 },
     { 217u, LX_SYS_GETDENTS64 },
     { 327u, LX_SYS_NEWFSTATAT },        /* fstatat64 */
+
+    /* 时间与睡眠（B6） */
+    { 162u, LX_SYS_ARM_NANOSLEEP32 },
+    { 265u, LX_SYS_ARM_CLOCK_NANOSLEEP32 },
+    { 407u, LX_SYS_ARM_CLOCK_NANOSLEEP64 },
 
     /* 信号 */
     { 37u,  LX_SYS_KILL },
@@ -6502,6 +6519,263 @@ static int32 lx_clock_gettime(void *p_ctx)
     return 0;
 }
 
+/* -------------------------------------------------- 睡眠（B6，nanosleep） */
+
+/* timespec 的三种布局。为什么按调用号而不是按字长选：ARM 的
+ * clock_nanosleep 有 265（time32）与 407（time64）两个号同时存在，同一个
+ * 32 位目标机上两种都会出现（libc 新旧编译产物并存），只能按号分。 */
+#define LX_TS_NATIVE                (0u)    /* 两个 long（本目标 ABI 的自然宽度） */
+#define LX_TS_W32                   (1u)    /* 两个 int32 */
+#define LX_TS_W64                   (2u)    /* 两个 int64 */
+
+#define LX_TIMER_ABSTIME            (1u)    /* clock_nanosleep 的 flags 位 */
+
+/* 每个任务一个睡眠槽。为什么需要它：相对睡眠的截止时刻只该在**第一次**
+ * 进入时算（now + 时长）。时间片醒来重放时若重新算一遍，永远到不了期。
+ * 槽里只存截止时刻，不存「哪个号进来的」——重放的参数寄存器是原样保留的，
+ * 号与布局每次都重新解析，一次被抢占不改变这次调用的语义。 */
+typedef struct
+{
+    uint32 used;        /* 本任务是否正在这次睡眠里 */
+    uint32 deadline_ms; /* 第一次进入算出的截止时刻（内核毫秒坐标） */
+} lx_sleep_t;
+
+static lx_sleep_t s_sleep[ARKRTOS_TASK_MAX_NUM];
+
+/* 读用户给的 timespec，换算成毫秒。absolute != 0 时不做「从现在起」的
+ * 换算，原样当作内核毫秒坐标上的时刻。返回 0 或负数 errno。 */
+static int32 lx_ts_read(unsigned long ua, uint8 layout, int32 absolute,
+                        uint32 *p_ms)
+{
+    long long sec;
+    long long nsec;
+    uint32    ms;
+
+    if(ua == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    if(layout == LX_TS_W32)
+    {
+        int32 v[2];
+
+        if(arkrtos_copy_from_user(v, (const void *)ua, 8u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        sec  = (long long)v[0];
+        nsec = (long long)v[1];
+    }
+    else if(layout == LX_TS_W64)
+    {
+        long long v[2];
+
+        if(arkrtos_copy_from_user(v, (const void *)ua, 16u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        sec  = v[0];
+        nsec = v[1];
+    }
+    else
+    {
+        long v[2];
+
+        if(arkrtos_copy_from_user(v, (const void *)ua, (uint32)sizeof(v)) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        sec  = (long long)v[0];
+        nsec = (long long)v[1];
+    }
+    if((sec < 0) || (nsec < 0) || (nsec >= 1000000000LL))
+    {
+        return -LX_EINVAL;          /* Linux 也是 -EINVAL，不是 -EDOM */
+    }
+    if(sec > 2147483LL)
+    {
+        /* 2^31-1 ms 约 24.8 天：更长的时长按上限算，避免 32 位乘加溢出后
+         * 变成一个**很短**的睡眠（那是把「睡很久」变成「马上醒」）。 */
+        ms = 0x7FFFFFFFu;
+    }
+    else
+    {
+        /* 向上取整到毫秒：请求 1 ns 就该至少睡一个时间片，而不是被截成 0
+         * 之后立刻返回。 */
+        ms = ((uint32)sec * 1000u) + (uint32)((nsec + 999999LL) / 1000000LL);
+        if(ms > 0x7FFFFFFFu)
+        {
+            ms = 0x7FFFFFFFu;
+        }
+    }
+    (void)absolute;
+    *p_ms = ms;
+    return 0;
+}
+
+/* 把剩余时长按同一布局写回用户内存（只有 nanosleep 的 rmtp 会用到；
+ * clock_nanosleep 没有这个参数格，传 ua = 0）。
+ *
+ * 只有 time32 与「目标自然宽度」两种落点：Linux 没有 nanosleep_time64，
+ * 唯一的 time64 睡眠号是 clock_nanosleep_time64（407），而它**没有** rmtp
+ * 参数。所以这里不为 W64 写第三条分支 —— 写了也没有调用者，只会变成一段
+ * 永远不执行的"看起来支持"的代码。真要加 time64 的 nanosleep，必须在这里
+ * 加分支，而不是让它悄悄落到 else 上按 32 位宽度写。 */
+static int32 lx_ts_write(unsigned long ua, uint8 layout, uint32 ms)
+{
+    long long sec  = (long long)(ms / 1000u);
+    long long nsec = (long long)(ms % 1000u) * 1000000LL;
+    uint32    unit = (layout == LX_TS_W32) ? 4u : (uint32)sizeof(long);
+    long long v[2];
+
+    if(ua == 0ul)
+    {
+        return 0;
+    }
+    v[0] = sec;
+    v[1] = nsec;
+    if(arkrtos_copy_to_user((void *)ua, v, unit * 2u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    return 0;
+}
+
+/* 作废本任务的睡眠登记。参数坏了、时钟不认识、端口不能重放：这些路径都
+ * 不该把上一次的截止时刻留在槽里（留着的话下一次同任务的睡眠会沿用别人算
+ * 出的截止点）。 */
+static void lx_sleep_forget(void)
+{
+    int32 me = (int32)arkrtos_current_task_id;
+
+    if((me > 0) && (me <= (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        s_sleep[me - 1].used = 0u;
+    }
+}
+
+/* 睡眠的共同部分。返回 0 = 睡够了；LX_RET_RETRY = 这次调用还没结束（时间片
+ * 到点，参数寄存器原样留给重放）；负数 = errno。
+ *
+ * 三条与 Linux 对齐的判据：
+ *   1) timespec 非法（负值、tv_nsec >= 1e9）在**进入时**就回 -EINVAL，
+ *      不是睡一觉再报；
+ *   2) 已到期按 0 返回（0 ns 的 nanosleep 就是「立刻成功」，不挂起）；
+ *   3) 有未屏蔽待投递信号时回 -EINTR，并把剩余时间写回 rmtp（clock_nanosleep
+ *      没有 rmtp，不写）。已睡过的部分不重来——截止点是绝对时刻。
+ *
+ * 为什么把「睡够」判据写成 (int32)(now - deadline) >= 0：内核毫秒计数会
+ * 回绕，用有符号差值判定在 |差值| < 2^31 时天然正确，不需要额外的比较分支。 */
+static int32 lx_sleep_core(void *p_ctx, unsigned long ua, unsigned long urem,
+                           uint8 layout, int32 absolute)
+{
+    int32  me = (int32)arkrtos_current_task_id;
+    uint32 req = 0u;
+    uint32 now;
+    uint32 dl;
+    uint32 rem;
+    uint32 crit;
+    int32  rc;
+
+    rc = lx_ts_read(ua, layout, absolute, &req);
+    if(rc < 0)
+    {
+        lx_sleep_forget();                  /* 参数坏了：这次的登记作废 */
+        return rc;
+    }
+    if((me <= 0) || (me > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return -LX_EAGAIN;          /* 没有任务身份：不假装睡过 */
+    }
+    now = arkrtos_kernel_get_time();
+    if(s_sleep[me - 1].used != 0u)
+    {
+        dl = s_sleep[me - 1].deadline_ms;   /* 重放：沿用第一次的截止点 */
+    }
+    else if(absolute != 0)
+    {
+        dl = req;                           /* 绝对时刻本身就是截止点 */
+    }
+    else
+    {
+        dl = now + req;                     /* 相对时长只在第一次换算 */
+    }
+    if((int32)(now - dl) >= 0)
+    {
+        s_sleep[me - 1].used = 0u;
+        return 0;                           /* 到点了：这次调用正常结束 */
+    }
+    if(lx_sig_pending_unblocked() != 0u)
+    {
+        rem = dl - now;
+        s_sleep[me - 1].used = 0u;
+        /* 剩余时间写不回去时按 Linux 回 -EFAULT（盖过 -EINTR）：程序拿不到
+         * 「还剩多少」时，报「被信号打断」会让它按一个未初始化的值重睡。 */
+        rc = lx_ts_write(urem, layout, rem);
+        if(rc < 0)
+        {
+            return rc;
+        }
+        return -LX_EINTR;
+    }
+    if(arkrtos_port_svc_restart(p_ctx) != 0)
+    {
+        s_sleep[me - 1].used = 0u;
+        return -LX_ENOSYS;                  /* 端口不能重放：如实拒绝 */
+    }
+    rem = dl - now;
+    if(rem > (uint32)LX_WAIT_SLICE_MS)
+    {
+        rem = (uint32)LX_WAIT_SLICE_MS;     /* 一个时间片后再判一次 */
+    }
+    crit = ARKRTOS_ENTER_CRITICAL();
+    s_sleep[me - 1].used        = 1u;
+    s_sleep[me - 1].deadline_ms = dl;
+    ARKRTOS_EXIT_CRITICAL(crit);
+    (void)arkrtos_task_block_in_critical(rem);
+    return LX_RET_RETRY;
+}
+
+/* nanosleep(rqtp, rmtp)：相对睡眠。 */
+static int32 lx_nanosleep(void *p_ctx, uint8 layout)
+{
+    return lx_sleep_core(p_ctx,
+                         ARKRTOS_SVC_ARG(p_ctx, 0u),
+                         ARKRTOS_SVC_ARG(p_ctx, 1u),
+                         layout, 0);
+}
+
+/* clock_nanosleep(clockid, flags, rqtp)。带 TIMER_ABSTIME 时 rqtp 是单调
+ * 时钟上的绝对时刻；不带时是相对时长。
+ *
+ * CLOCK_REALTIME 明确 -ENOSYS：这台机器没有墙钟（与 clock_gettime 同一条
+ * 口径），拿开机时长冒充「现在几点」会让程序算出错误的绝对时刻。
+ * 未知 clockid 与未知 flags 位都按 Linux 回 -EINVAL，不做「忽略未知位」。 */
+static int32 lx_clock_nanosleep(void *p_ctx, uint8 layout)
+{
+    uint32        clk   = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32        flags = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    unsigned long ua    = ARKRTOS_SVC_ARG(p_ctx, 2u);
+
+    if(clk == LX_CLOCK_REALTIME)
+    {
+        lx_sleep_forget();
+        return -LX_ENOSYS;
+    }
+    if((clk != LX_CLOCK_MONOTONIC) && (clk != LX_CLOCK_MONOTONIC_RAW))
+    {
+        lx_sleep_forget();
+        return -LX_EINVAL;
+    }
+    if((flags & ~(uint32)LX_TIMER_ABSTIME) != 0u)
+    {
+        lx_sleep_forget();
+        return -LX_EINVAL;          /* TIMER_CANCEL 一族本层没有 */
+    }
+    return lx_sleep_core(p_ctx, ua, 0ul, layout,
+                         ((flags & (uint32)LX_TIMER_ABSTIME) != 0u) ? 1 : 0);
+}
+
 static int32 lx_uname(void *p_ctx)
 {
     unsigned long ua = ARKRTOS_SVC_ARG(p_ctx, 0u);
@@ -11359,6 +11633,25 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
     case LX_SYS_CLOCK_GETTIME:
         rc = lx_clock_gettime(p_svc_ctx);
         break;
+    case LX_SYS_NANOSLEEP:
+        rc = lx_nanosleep(p_svc_ctx, LX_TS_NATIVE);
+        break;
+    case LX_SYS_CLOCK_NANOSLEEP:
+        rc = lx_clock_nanosleep(p_svc_ctx, LX_TS_NATIVE);
+        break;
+    /* ARM EABI 的三个睡眠号：162/265 是 time32，407 是 time64。放在 ARM 档
+     * 的 #if 之外（与 LLSEEK 同一条口径）：不带 ARM 号表时没人会产生这些
+     * 伪号，但用例可以直接拿伪号进来验两种布局，实现在非 ARM 档也不会变成
+     * 「定义了没人调」。 */
+    case LX_SYS_ARM_NANOSLEEP32:
+        rc = lx_nanosleep(p_svc_ctx, LX_TS_W32);
+        break;
+    case LX_SYS_ARM_CLOCK_NANOSLEEP32:
+        rc = lx_clock_nanosleep(p_svc_ctx, LX_TS_W32);
+        break;
+    case LX_SYS_ARM_CLOCK_NANOSLEEP64:
+        rc = lx_clock_nanosleep(p_svc_ctx, LX_TS_W64);
+        break;
     case LX_SYS_UNAME:
         rc = lx_uname(p_svc_ctx);
         break;
@@ -11997,6 +12290,14 @@ void arkrtos_linux_abi_reset(void)
     {
         s_pipe_wait[i].used = 0u;
         s_pipe_wait[i].done = 0u;
+    }
+
+    /* 睡眠登记也是任务自己的：换程序就该视为没在睡。上一个程序的截止时刻
+     * 在新程序里没有意义（新的 nanosleep 会自己算一遍）。 */
+    for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        s_sleep[i].used        = 0u;
+        s_sleep[i].deadline_ms = 0u;
     }
 
     /* 信号：动作表、pending、屏蔽字已在上面逐槽清过，这里只归零计数器。

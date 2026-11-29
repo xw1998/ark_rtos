@@ -135,6 +135,15 @@ int main(void)
 #define T_NR_NEWFSTATAT     (79u)
 #define T_NR_FSTAT          (80u)
 #define T_NR_UMASK          (166u)
+/* B6：睡眠与 time64 布局（asm-generic 101/115；ARM 的 162/265/407 走伪号）。 */
+#define T_NR_NANOSLEEP          (101u)
+#define T_NR_CLOCK_NANOSLEEP    (115u)
+#define T_NR_ARM_NANOSLEEP32    (4021u)
+#define T_NR_ARM_CLOCK_NANOSLEEP32 (4022u)
+#define T_NR_ARM_CLOCK_NANOSLEEP64 (4023u)
+#define T_TIMER_ABSTIME     (1u)
+#define T_CLOCK_REALTIME    (0u)
+#define T_CLOCK_MONOTONIC   (1u)
 /* 两个内部伪号（ARM 表专用，asm-generic 上不存在）。非 ARM 档拿它们
  * 直接进来，验的是「实现本身」；ARM 档用硬件号验的是「号→语义」。 */
 #define T_NR_DUP2           (4004u)
@@ -9046,6 +9055,256 @@ static void t_meta_edges(t_ctx *c)
 #endif
 }
 
+/* ---------------- 分组 19b：睡眠（nanosleep / clock_nanosleep） ---------------- */
+
+/* 睡眠的三条判据：参数在**进入时**就判、0 ns 立刻成功、到期判据用有符号
+ * 差值。这里要咬死的两件事：
+ *
+ *   1) 时间片重放期间的**截止点不动**。相对睡眠若每次唤醒都重新算 now+时长，
+ *      就永远也到不了期（这是这类实现最常见的一种活锁）；
+ *   2) 剩余时间的布局跟着调用号走，不跟着目标字长猜：ARM 的 162/265 是
+ *      time32、407 是 time64，同一个 32 位系统上两种都会出现。
+ *
+ * 端口能不能重放由档位决定（linuxabi 主档拿到的是库里那条恒回 -1 的缺省
+ * 实现；futex/select/socket 档用用例自己的 g_restart_rc）。所以「睡一觉再
+ * 醒来」的那一段分档写，不假装主档也能跑通。 */
+static void t_nanosleep(t_ctx *c)
+{
+    uint32 saved_ms = g_ms;
+
+    /* ---- 1) 参数检查：都在进入时回，不睡 ---- */
+    fresh(c);
+    g_ms = 1000000u;
+    g_block_calls = 0;
+    (void)call(c, T_NR_NANOSLEEP, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "nanosleep 空 rqtp -EFAULT");
+    u_put32(T_DATA_OFF, 0u);
+    u_put32(T_DATA_OFF + 4u, 1000000000u);
+    (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "tv_nsec = 1e9 回 -EINVAL");
+    u_put32(T_DATA_OFF + 4u, 0xFFFFFFFFu);
+    (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "tv_nsec 为负回 -EINVAL");
+    u_put32(T_DATA_OFF, 0xFFFFFFFFu);
+    u_put32(T_DATA_OFF + 4u, 0u);
+    (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "tv_sec 为负回 -EINVAL");
+    ck(g_block_calls == 0, "参数非法时不登记、不睡");
+
+    /* ---- 2) 0 ns：立刻成功，不登记 ---- */
+    u_put32(T_DATA_OFF, 0u);
+    u_put32(T_DATA_OFF + 4u, 0u);
+    (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "0 ns 的 nanosleep 立刻成功");
+    ck(g_block_calls == 0, "0 ns 不睡");
+
+    /* ---- 3) 1 ns：向上取整到 1 ms（截断成 0 会让「睡一下」变成忙等） ---- */
+    u_put32(T_DATA_OFF + 4u, 1u);
+#if !defined(ARKRTOS_HOST_NO_PORT_RESTART)
+    (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "端口不能重放时 nanosleep 回 -ENOSYS（不假装睡过）");
+    ck(g_block_calls == 0, "-ENOSYS 时不登记、不睡");
+#else
+    g_restart_rc = 0;
+    g_block_ms = 0u;
+    (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_pending(c, "1 ns 的睡眠登记重放（向上取整到 1 ms）");
+    ck_u((unsigned long)g_block_ms, 1u, "1 ns 的请求睡满 1 ms");
+    g_ms += 1u;
+    (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "时间推进后重放称睡够，回 0");
+
+    /* ---- 4) 跨多个时间片：250 ms 分三段睡完，截止点不因重放而顺延 ---- */
+    fresh(c);
+    g_ms = 2000000u;
+    u_put32(T_DATA_OFF, 0u);
+    u_put32(T_DATA_OFF + 4u, 250000000u);
+    g_block_ms = 0u;
+    (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_pending(c, "250 ms 的睡眠先睡一个时间片");
+    ck_u((unsigned long)g_block_ms, 100u, "第一段按时间片上限 100 ms 睡");
+    g_ms += 100u;
+    g_block_ms = 0u;
+    (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_pending(c, "第二段仍是重放（累计 100/250 ms）");
+    ck_u((unsigned long)g_block_ms, 100u, "第二段还是 100 ms");
+    g_ms += 100u;
+    g_block_ms = 0u;
+    (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_pending(c, "第三段只剩 50 ms");
+    ck_u((unsigned long)g_block_ms, 50u, "第三段按剩余量睡 50 ms（不是又 100）");
+    g_ms += 50u;
+    (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "累计 250 ms 后回 0，且截止点没有被重放顺延");
+
+    /* ---- 5) 绝对时刻：过去就立刻成功，不需要登记也不需要端口 ---- */
+    g_ms = 3000000u;
+    u_put32(T_DATA_OFF, 2900u);
+    u_put32(T_DATA_OFF + 4u, 0u);
+    (void)call(c, T_NR_CLOCK_NANOSLEEP, (unsigned long)T_CLOCK_MONOTONIC,
+               (unsigned long)T_TIMER_ABSTIME, u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, 0, "ABSTIME 的过去时刻立刻成功");
+
+    /* ---- 6) 未来的绝对时刻：第一段睡「到点还差多少」，不是整个时间片 ---- */
+    g_block_ms = 0u;
+    u_put32(T_DATA_OFF, 3000u);
+    u_put32(T_DATA_OFF + 4u, 20000000u);        /* 3000.020 s，还差 20 ms */
+    (void)call(c, T_NR_CLOCK_NANOSLEEP, (unsigned long)T_CLOCK_MONOTONIC,
+               (unsigned long)T_TIMER_ABSTIME, u_ptr(T_DATA_OFF), 0UL);
+    ck_pending(c, "未来的绝对时刻登记重放");
+    ck_u((unsigned long)g_block_ms, 20u, "按「还差 20 ms」睡，不睡满一个时间片");
+    g_ms += 20u;
+    (void)call(c, T_NR_CLOCK_NANOSLEEP, (unsigned long)T_CLOCK_MONOTONIC,
+               (unsigned long)T_TIMER_ABSTIME, u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, 0, "到达绝对时刻后回 0");
+    g_restart_rc = -1;
+#endif
+
+    /* ---- 7) clock_nanosleep 的前置校验 ---- */
+    fresh(c);
+    g_ms = 1000000u;
+    (void)call(c, T_NR_CLOCK_NANOSLEEP, (unsigned long)T_CLOCK_REALTIME, 0UL,
+               u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, -T_ENOSYS, "CLOCK_REALTIME 的 clock_nanosleep 回 -ENOSYS（无墙钟）");
+    (void)call(c, T_NR_CLOCK_NANOSLEEP, 2UL, 0UL, u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "未知 clockid 回 -EINVAL");
+    (void)call(c, T_NR_CLOCK_NANOSLEEP, (unsigned long)T_CLOCK_MONOTONIC, 2UL,
+               u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "未知 flags 位回 -EINVAL（不忽略）");
+    (void)call(c, T_NR_CLOCK_NANOSLEEP, (unsigned long)T_CLOCK_MONOTONIC,
+               (unsigned long)T_TIMER_ABSTIME, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "clock_nanosleep 空 rqtp -EFAULT");
+
+    /* ---- 8) 未屏蔽的待投递信号：不睡，回 -EINTR 并回填剩余时间 ---- */
+    fresh(c);
+    g_ms = 5000000u;
+    /* 处理函数装在一个读不出来的地址上：投递时铺不了帧，pending 位留着，
+     * 于是下一个入口仍看得见它（管道那组用的是同一招）。 */
+    ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0,
+       "给 SIGUSR1 装一个投递不到的处理函数");
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    u_put32(T_DATA_OFF, 1u);
+    u_put32(T_DATA_OFF + 4u, 0u);
+    u_put32(T_DATA_OFF + 0x20u, 0xA5A5A5A5u);
+    u_put32(T_DATA_OFF + 0x24u, 0xA5A5A5A5u);
+    u_put32(T_DATA_OFF + 0x28u, 0xA5A5A5A5u);
+    g_block_calls = 0;
+    (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF),
+               u_ptr(T_DATA_OFF + 0x20u), 0UL, 0UL);
+    ck_ret(c, -T_EINTR, "有未屏蔽待投递信号时 nanosleep 回 -EINTR");
+    ck(g_block_calls == 0, "有信号要处理时不睡");
+    ck_u(u_get32(T_DATA_OFF + 0x20u), 1u, "rmtp 回填剩余秒数");
+    ck_u(u_get32(T_DATA_OFF + 0x24u), 0u, "rmtp 回填剩余纳秒");
+    ck_u(u_get32(T_DATA_OFF + 0x28u), 0xA5A5A5A5u, "rmtp 只写两个 long（不越界）");
+    /* 收尾：把 pending 真的销掉（改成 SIG_IGN，下一次返回时信号层丢掉它）。 */
+    /* ---- 8b) rmtp 为空 / 写不进去 ---- */
+    ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0,
+       "再装一次投递不到的处理函数");
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINTR, "rmtp 为空时仍回 -EINTR（不写任何东西）");
+    g_to_budget = 0;
+    (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF),
+               u_ptr(T_DATA_OFF + 0x20u), 0UL, 0UL);
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT, "rmtp 写不进去时回 -EFAULT（盖过 -EINTR）");
+    ck(sig_install_act(c, 10u, 1UL, 0UL, 0UL) == 0, "把 SIGUSR1 改成 SIG_IGN");
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "收尾：待投递信号被丢掉");
+
+    /* ---- 9) time32 伪号（ARM 162/265）：布局是两对 4 字节 ---- */
+    fresh(c);
+    g_ms = 1000000u;
+    u_put32(T_DATA_OFF, 0u);
+    u_put32(T_DATA_OFF + 4u, 1000000000u);
+    (void)call(c, T_NR_ARM_NANOSLEEP32, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "time32 伪号：tv_nsec = 1e9 回 -EINVAL");
+    u_put32(T_DATA_OFF + 4u, 0u);
+    (void)call(c, T_NR_ARM_NANOSLEEP32, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "time32 伪号：0 ns 立刻成功");
+    (void)call(c, T_NR_ARM_CLOCK_NANOSLEEP32, (unsigned long)T_CLOCK_REALTIME,
+               0UL, u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, -T_ENOSYS, "time32 伪号：CLOCK_REALTIME 仍回 -ENOSYS");
+
+    /* ---- 10) time64 伪号（ARM 407）：布局是一个 8 字节 + 一个 8 字节 ---- */
+    u_put64(T_DATA_OFF, 1000ull);               /* 1000 s，已过去 */
+    u_put64(T_DATA_OFF + 8u, 0ull);
+    (void)call(c, T_NR_ARM_CLOCK_NANOSLEEP64, (unsigned long)T_CLOCK_MONOTONIC,
+               (unsigned long)T_TIMER_ABSTIME, u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, 0, "time64 伪号：ABSTIME 的过去时刻立刻成功");
+    u_put64(T_DATA_OFF + 8u, 1000000000ull);
+    (void)call(c, T_NR_ARM_CLOCK_NANOSLEEP64, (unsigned long)T_CLOCK_MONOTONIC,
+               (unsigned long)T_TIMER_ABSTIME, u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "time64 伪号：tv_nsec = 1e9 回 -EINVAL");
+    /* 秒数的高 32 位必须真被读到：2^32 s 是「很远」，按 32 位读只会看到 0，
+     * 那就变成「立刻到期」。 */
+    u_put64(T_DATA_OFF, 0x100000000ull);
+    u_put64(T_DATA_OFF + 8u, 0ull);
+#if defined(ARKRTOS_HOST_NO_PORT_RESTART)
+    g_restart_rc = 0;           /* 这一档能重放：登记之后再判 */
+#endif
+    (void)call(c, T_NR_ARM_CLOCK_NANOSLEEP64, (unsigned long)T_CLOCK_MONOTONIC,
+               (unsigned long)T_TIMER_ABSTIME, u_ptr(T_DATA_OFF), 0UL);
+#if !defined(ARKRTOS_HOST_NO_PORT_RESTART)
+    ck_ret(c, -T_ENOSYS, "time64 伪号：高位秒数被读到（不是把 0 当立刻到期）");
+#else
+    ck_pending(c, "time64 伪号：高位秒数被读到（登记重放而不是立刻成功）");
+    g_restart_rc = -1;
+    /* 收尾：REALTIME 那条路会作废登记（sleep_forget），0 ns 的睡眠于是又能
+     * 立刻成功。这一步验的是「作废真的生效」——留着上面那个 24.8 天的截止点
+     * 会让同一个任务后面的每一次睡眠都直接接着它算。 */
+    (void)call(c, T_NR_ARM_CLOCK_NANOSLEEP64, (unsigned long)T_CLOCK_REALTIME,
+               0UL, u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, -T_ENOSYS, "收尾：REALTIME 拒绝并作废上次的登记");
+#endif
+    u_put64(T_DATA_OFF, 0ull);
+    u_put64(T_DATA_OFF + 8u, 0ull);
+    (void)call(c, T_NR_ARM_CLOCK_NANOSLEEP64, (unsigned long)T_CLOCK_MONOTONIC,
+               0UL, u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, 0, "收尾：0 ns 的相对睡眠立刻成功");
+
+    /* ---- 11) 三种布局各自的「拷不进来」 ---- */
+    fresh(c);
+    g_ms = 1000000u;
+    (void)call(c, T_NR_NANOSLEEP, U_BASE + U_SIZE, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "rqtp 在窗口外 -EFAULT（自然宽度）");
+    (void)call(c, T_NR_ARM_NANOSLEEP32, U_BASE + U_SIZE, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "rqtp 在窗口外 -EFAULT（time32）");
+    (void)call(c, T_NR_ARM_CLOCK_NANOSLEEP64, (unsigned long)T_CLOCK_MONOTONIC,
+               (unsigned long)T_TIMER_ABSTIME, U_BASE + U_SIZE, 0UL);
+    ck_ret(c, -T_EFAULT, "rqtp 在窗口外 -EFAULT（time64）");
+
+    /* ---- 12) 毫秒数超出 2^31-1：压到上限，不许回绕成「很短」 ---- */
+    u_put32(T_DATA_OFF, 2147483u);
+    u_put32(T_DATA_OFF + 4u, 999999999u);
+#if !defined(ARKRTOS_HOST_NO_PORT_RESTART)
+    (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "2147483 s 的睡眠在上限处仍然登记（不是变成 0 ns）");
+#else
+    g_restart_rc = 0;
+    g_block_ms = 0u;
+    (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_pending(c, "2147483 s 的睡眠登记重放（不是变成 0 ns 立刻成功）");
+    ck_u((unsigned long)g_block_ms, 100u, "上限时长按时间片睡");
+    g_restart_rc = -1;
+    (void)call(c, T_NR_CLOCK_NANOSLEEP, (unsigned long)T_CLOCK_REALTIME, 0UL,
+               u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, -T_ENOSYS, "收尾：REALTIME 拒绝并作废登记");
+#endif
+
+    /* ---- 13) 没有任务身份：如实拒绝，不假装睡过 ---- */
+    u_put32(T_DATA_OFF, 0u);
+    u_put32(T_DATA_OFF + 4u, 1000000u);
+    arkrtos_current_task_id = 0;
+    g_block_calls = 0;
+    (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "没有任务身份时 nanosleep 回 -EAGAIN");
+    ck(g_block_calls == 0, "没有任务身份时不睡");
+    arkrtos_current_task_id = 7;
+
+    g_ms = saved_ms;
+}
+
 /* ---------------- 分组 20：ARM 32 位 EABI 号表 ---------------- */
 
 /* ARM EABI 的号段与 asm-generic **完全不同**：write 在 ARM 是 4、在
@@ -9117,6 +9376,11 @@ static void t_meta_edges(t_ctx *c)
 #define A_NR_UMASK          (60u)
 #define A_NR_TRUNCATE       (92u)
 #define A_NR_FTRUNCATE      (93u)
+/* B6：162 是 time32 的 nanosleep，265/407 是 clock_nanosleep 的 time32 /
+ * time64 两条。407 必须走伪号：它的 timespec 是 64 位的，直通 265 会算错。 */
+#define A_NR_NANOSLEEP      (162u)
+#define A_NR_CLOCK_NANOSLEEP      (265u)
+#define A_NR_CLOCK_NANOSLEEP64    (407u)
 /* ARM 私有号段（__ARM_NR_BASE = 0x0F0000）。 */
 #define A_NR_CACHEFLUSH     (0x0F0002u)
 #define A_NR_SET_TLS        (0x0F0005u)
@@ -9234,6 +9498,29 @@ static void t_arm_nr(t_ctx *c)
     ck_ret(c, -T_EINVAL, "ARM madvise(220) 非页对齐 -EINVAL");
     (void)call(c, A_NR_GETRANDOM, u_ptr(T_DATA_OFF), 8UL, 8UL, 0UL);
     ck_ret(c, -T_EINVAL, "ARM getrandom(384) 坏 flags -EINVAL");
+
+    /* 睡眠（B6）：162 = nanosleep（time32）、265 = clock_nanosleep（time32）、
+     * 407 = clock_nanosleep_time64。三条各咬一个能分辨布局与号的读数。 */
+    (void)call(c, A_NR_NANOSLEEP, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "ARM nanosleep(162) 空 rqtp -EFAULT");
+    u_put32(T_DATA_OFF, 0u);
+    u_put32(T_DATA_OFF + 4u, 1000000000u);
+    (void)call(c, A_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "ARM nanosleep(162) tv_nsec = 1e9 回 -EINVAL");
+    u_put32(T_DATA_OFF + 4u, 0u);
+    (void)call(c, A_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "ARM nanosleep(162) 0 ns 立刻成功");
+    (void)call(c, A_NR_CLOCK_NANOSLEEP, (unsigned long)T_CLOCK_REALTIME, 0UL,
+               u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, -T_ENOSYS, "ARM clock_nanosleep(265) CLOCK_REALTIME 回 -ENOSYS");
+    (void)call(c, A_NR_CLOCK_NANOSLEEP, (unsigned long)T_CLOCK_MONOTONIC, 2UL,
+               u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "ARM clock_nanosleep(265) 未知 flags 回 -EINVAL");
+    u_put64(T_DATA_OFF, 1000ull);
+    u_put64(T_DATA_OFF + 8u, 0ull);
+    (void)call(c, A_NR_CLOCK_NANOSLEEP64, (unsigned long)T_CLOCK_MONOTONIC,
+               (unsigned long)T_TIMER_ABSTIME, u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, 0, "ARM clock_nanosleep_time64(407) 过去时刻立刻成功");
 
     /* readv(145) / writev(146)：ARM 与 asm-generic（65/66）差得最远的一对，
      * 映射错了会落到 select/socket 那一带完全不相关的号上。 */
@@ -9477,6 +9764,7 @@ int main(void)
     t_readv_writev(&c);
     t_meta_dir(&c);
     t_meta_edges(&c);
+    t_nanosleep(&c);
     t_pipe(&c);
     t_pipe_block(&c);
     t_dup(&c);

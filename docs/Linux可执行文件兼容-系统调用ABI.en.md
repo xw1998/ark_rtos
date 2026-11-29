@@ -40,7 +40,7 @@ a purely Linux-ABI static binary with its own `_start`):
 **"A static program runs" is not "Linux is supported".** Section 3 lists what is
 explicitly unsupported.
 
-## 1 Supported syscalls (77; 60 measured on QEMU, 17 table-and-host-assertion only: `pread64`, `lseek`, `ioctl`, `madvise`, `getrandom`, `readv`, `writev`, `mkdirat`, `unlinkat`, `renameat`, `truncate`, `ftruncate`, `faccessat`, `getdents64`, `newfstatat`, `fstat`, `umask`)
+## 1 Supported syscalls (79; 60 measured on QEMU, 19 table-and-host-assertion only: `pread64`, `lseek`, `ioctl`, `madvise`, `getrandom`, `readv`, `writev`, `mkdirat`, `unlinkat`, `renameat`, `truncate`, `ftruncate`, `faccessat`, `getdents64`, `newfstatat`, `fstat`, `umask`, `nanosleep`, `clock_nanosleep`)
 
 Numbers follow `asm-generic` (shared by LoongArch / RISC-V / ARM64):
 
@@ -74,6 +74,8 @@ Numbers follow `asm-generic` (shared by LoongArch / RISC-V / ARM64):
 | 98 | `futex` | eleven ops: `WAIT`/`WAKE`/`REQUEUE`/`CMP_REQUEUE`/`WAIT_BITSET`/`WAKE_BITSET` with timeout and bitsets, the PI trio `LOCK_PI`/`UNLOCK_PI`/`TRYLOCK_PI` and the condition-variable PI variants `WAIT_REQUEUE_PI`/`CMP_REQUEUE_PI`; key = physical frame + offset in page (`ARKRTOS_USE_LINUX_FUTEX`, 8.4 / 8.4b / 8.4c) | `futex(WAIT) on a different value == -EAGAIN -> -11 ok` / `futex(WAIT) returned 0 after being woken -> 0 ok` / `futex2 bitset waker saw 1, woke only matching (bits=7) -> 7 ok` / `futex(WAIT) with 50 ms timeout == -ETIMEDOUT -> -110 ok` / `futex LOCK_PI on a free word == 0 -> 0 ok` / `futex LOCK_PI twice == -EDEADLK -> -35 ok` / `futex TRYLOCK_PI on an owned word == -EAGAIN -> -11 ok` |
 | 99 | `set_robust_list` | register the chain of locks that must be settled if the owner dies: non-null head, 8-byte aligned, length fits `next/futex_offset/pending`, else `-EINVAL` (8.4b) | `set_robust_list with a short length == -EINVAL -> -22 ok` / `set_robust_list on a well formed head == 0 -> 0 ok` |
 | 100 | `get_robust_list` | own pid only (there is no second process identity to query); a foreign pid honestly returns `-ESRCH`, a null out-pointer `-EFAULT` (8.4b) | `get_robust_list(self) == 0 -> 0 ok` / `get_robust_list reports the length we registered -> 24 ok` / `get_robust_list on a foreign pid == -ESRCH -> -3 ok` |
+| 101 | `nanosleep` | `(rqtp, rmtp)` relative sleep: a negative field or `tv_nsec >= 1e9` is `-EINVAL` on entry; 0 ns returns 0 at once; otherwise the call parks in 100 ms slices (`LX_RET_RETRY`) with the **deadline pinned on first entry** so a replay never extends it; an unblocked pending signal gives `-EINTR` with the remaining time written back to `rmtp` (a failed write-back returns `-EFAULT`, which overrides `-EINTR`), see 1.4 | host: `0 ns -> 0`, `1 ns` sleeps 1 ms, 250 ms in three slices 100/100/50, plus one reading each for `-EINVAL`/`-EFAULT`/`-EINTR` |
+| 115 | `clock_nanosleep` | `(clockid, flags, rqtp)`; only `MONOTONIC`/`MONOTONIC_RAW` are accepted, `REALTIME` is explicitly `-ENOSYS` (no wall clock); only the `TIMER_ABSTIME` flag bit is known, any other bit is `-EINVAL` (never ignored); with ABSTIME, `rqtp` is an absolute deadline in kernel milliseconds and needs no cross-replay state | host: a past ABSTIME returns 0 at once, a future one sleeps "the 20 ms still missing", unknown clockid/flags each `-EINVAL` |
 | 113 | `clock_gettime` | `MONOTONIC` from kernel ticks; `REALTIME` returns `-ENOSYS` | `MONOTONIC -> 0 ok` / `REALTIME -> -38 ok` |
 | 118 | `sched_setparam` | priority only, policy unchanged; `priority != 0` on `OTHER`/`BATCH`/`IDLE` and anything on `DEADLINE` return `-EINVAL` (as on Linux: use `sched_setattr` for the latter) (section 8.17) | part of the 63 `[sched]` checks; `getparam FIFO priority is 88 -> 88 ok`; error face in the 633 host checks |
 | 119 | `sched_setscheduler` | `pid` / `policy` / `sched_param*`; FIFO/RR land on `100-priority`, OTHER/BATCH on `128+nice`, IDLE on 147; `DEADLINE` has no field for the triplet, so `-EINVAL` (section 8.17) | `getscheduler default -> 0 ok` / `getparam FIFO priority is 88 -> 88 ok` |
@@ -123,7 +125,9 @@ does; `_llseek` takes hi/lo separately and writes a 64-bit result into user
 memory), so each has its own implementation, reached through two internal pseudo
 numbers (4004 `DUP2` / 4005 `LLSEEK`) in the number-table translation layer. The
 pseudo numbers are only produced on ARM and never leak into the `asm-generic`
-range.
+range. B6 added three more (`162 nanosleep` and `265 clock_nanosleep` are time32;
+`407 clock_nanosleep_time64` uses pseudo number 4023, because its `timespec` is two
+8-byte fields — routing it through 265 would compute a wrong time instead of failing).
 
 The socket family (`198-210`, `242`, 13 numbers) is described in section 8.9: it is
 implemented in the translation layer, covered by **964 host assertions** and by the
@@ -141,9 +145,10 @@ profile".
 `lseek`(62) / `ioctl`(29) / `madvise`(233) / `getrandom`(278) are the four numbers
 added on 2026-11-30, and B5 added the stat family, directory and metadata numbers
 (`mkdirat`/`unlinkat`/`renameat`/`truncate`/`ftruncate`/`faccessat`/`getdents64`/
-`newfstatat`/`fstat`/`umask`, plus sixteen ARM entries); today their readout is the
-**840 host assertions** (`LINUX-ABI HOST OK`, 86 each on the two ARM tiers) with
-**no QEMU serial fixture** yet: their semantics depend
+`newfstatat`/`fstat`/`umask`, plus sixteen ARM entries), and B6 added two more
+(`nanosleep`/`clock_nanosleep`); today their readout is the **877 assertions of the
+main host tier** (`LINUX-ABI HOST OK`; 1231 in the futex tier, which can replay, and
+92 each on the two ARM tiers) with **no QEMU serial fixture** yet: their semantics depend
 neither on page tables nor on the port, so the host tier exercises the same
 `lx_dispatch` branches. Fixtures follow with the A7 board bring-up (see
 [backlog](欠账盘点.md) section 6, "five-th continuation").
@@ -221,6 +226,41 @@ The twelve scheduling numbers (118-127, 274/275) report under the `[sched]` pref
 they are the translation-layer evidence of section 8.17, which is a different job
 from the "selection order and budget" evidence for the kernel deadline class (52
 host checks in `test_deadline_class`). Neither can stand in for the other.
+
+### 1.4 Sleeps have no wall clock, park in slices, and report the remaining time when signalled
+
+**There is no wall clock**, so `clock_gettime(REALTIME)` and
+`clock_nanosleep(CLOCK_REALTIME, ...)` both return `-ENOSYS`: passing boot uptime off
+as "the time of day" would make a program compute a wrong absolute deadline, which is
+worse than an honest refusal. `MONOTONIC` and `MONOTONIC_RAW` are the kernel
+millisecond counter.
+
+**A relative sleep pins its deadline on first entry** (`now + duration`) in a
+per-task slot (`s_sleep[task]`, the same shape futex/select timeouts use). A replay
+after a slice **only reads that deadline**: recomputing `now + duration` on every
+replay would never expire — the classic live-lock of this kind of implementation, and
+the "250 ms in three slices 100/100/50" fixture pins it down (the third slice is 50 ms,
+proving the accounting rather than another full slice).
+
+**Expiry is decided with a signed difference, `(int32)(now - deadline) >= 0`**: the
+kernel millisecond counter wraps, and a signed difference is correct for any
+|difference| < 2^31 without an extra comparison branch. Durations past 2^31-1 ms
+(about 24.8 days) clamp to the ceiling — a 32-bit multiply overflow must never turn a
+long sleep into a short one.
+
+**The `timespec` layout follows the syscall number, never the target word size**: ARM
+`162`/`265` are time32 (two 4-byte fields) while `407` is time64 (two 8-byte fields),
+and both appear on the same 32-bit system (old and new libc artefacts coexist). The
+three ARM numbers map to three internal pseudo numbers (4021/4022/4023), and the
+pseudo number decides the layout.
+
+**A signal interrupt returns `-EINTR` and writes the remaining time back into
+`nanosleep`'s `rmtp`**; if that write fails, `-EFAULT` overrides `-EINTR` (Linux order).
+`clock_nanosleep` has no `rmtp` slot and writes nothing. Time already slept is not
+restarted.
+
+**`-EAGAIN` when there is no task identity, `-ENOSYS` when the port cannot replay**:
+nothing pretends to have slept.
 
 ## 2 How the two ABIs are told apart
 

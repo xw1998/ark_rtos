@@ -37,7 +37,7 @@ PLV3 空间并跳 `e_entry`（见 [MMU进程模型与ELF装载.md](MMU进程模�
 
 **「静态程序能跑」≠「支持 Linux」。** 第 3 节列的是明确不支持项，一条不含糊。
 
-## 1 支持的系统调用（77 个；60 个有 QEMU 实跑读数，17 个只有号表与宿主断言（`pread64`、`lseek`、`ioctl`、`madvise`、`getrandom`、`readv`、`writev`、`mkdirat`、`unlinkat`、`renameat`、`truncate`、`ftruncate`、`faccessat`、`getdents64`、`newfstatat`、`fstat`、`umask`））
+## 1 支持的系统调用（79 个；60 个有 QEMU 实跑读数，19 个只有号表与宿主断言（`pread64`、`lseek`、`ioctl`、`madvise`、`getrandom`、`readv`、`writev`、`mkdirat`、`unlinkat`、`renameat`、`truncate`、`ftruncate`、`faccessat`、`getdents64`、`newfstatat`、`fstat`、`umask`、`nanosleep`、`clock_nanosleep`））
 
 编号取 `asm-generic`（LoongArch / RISC-V / ARM64 共用这一套）：
 
@@ -71,6 +71,8 @@ PLV3 空间并跳 `e_entry`（见 [MMU进程模型与ELF装载.md](MMU进程模�
 | 98 | `futex` | 十一档 op：`WAIT`/`WAKE`/`REQUEUE`/`CMP_REQUEUE`/`WAIT_BITSET`/`WAKE_BITSET`（含超时与位集）+ PI 三档 `LOCK_PI`/`UNLOCK_PI`/`TRYLOCK_PI` + 条件变量的 PI 变体 `WAIT_REQUEUE_PI`/`CMP_REQUEUE_PI`，键 = 物理帧 + 页内偏移（`ARKRTOS_USE_LINUX_FUTEX`，§8.4 / §8.4b / §8.4c） | `futex(WAIT) on a different value == -EAGAIN -> -11 ok` / `futex(WAIT) returned 0 after being woken -> 0 ok` / `futex2 bitset waker saw 1, woke only matching (bits=7) -> 7 ok` / `futex(WAIT) with 50 ms timeout == -ETIMEDOUT -> -110 ok` / `futex LOCK_PI on a free word == 0 -> 0 ok` / `futex LOCK_PI twice == -EDEADLK -> -35 ok` / `futex TRYLOCK_PI on an owned word == -EAGAIN -> -11 ok` |
 | 99 | `set_robust_list` | 登记「持有者死掉时要替我交代的锁链」：链头非空、8 字节对齐、长度装得下 `next/futex_offset/pending` 三格，否则 `-EINVAL`（§8.4b） | `set_robust_list with a short length == -EINVAL -> -22 ok` / `set_robust_list on a well formed head == 0 -> 0 ok` |
 | 100 | `get_robust_list` | 只认自己（本内核没有可查询的第二个进程身份），别人的 pid 如实 `-ESRCH`；出参指针为空 `-EFAULT`（§8.4b） | `get_robust_list(self) == 0 -> 0 ok` / `get_robust_list reports the length we registered -> 24 ok` / `get_robust_list on a foreign pid == -ESRCH -> -3 ok` |
+| 101 | `nanosleep` | `(rqtp, rmtp)` 相对睡眠：`tv_nsec >= 1e9` 或负值进入时就 `-EINVAL`；0 ns 立刻返 0；按 100 ms 时间片挂起重放（`LX_RET_RETRY`），**截止点在第一次进入时算死**，重放不顺延；未屏蔽待投递信号时 `-EINTR` 并把剩余时间写回 `rmtp`（写不回去则 `-EFAULT` 盖过 `-EINTR`），见 §1.4 | 宿主：`0 ns -> 0`、`1 ns` 睡 1 ms、250 ms 分三段 100/100/50、`-EINVAL`/`-EFAULT`/`-EINTR` 各一条 |
+| 115 | `clock_nanosleep` | `(clockid, flags, rqtp)`；只认 `MONOTONIC`/`MONOTONIC_RAW`，`REALTIME` 明确 `-ENOSYS`（无墙钟）；`flags` 只认 `TIMER_ABSTIME`，其余位 `-EINVAL`（不忽略）；ABSTIME 时 `rqtp` 是内核毫秒坐标上的绝对时刻，不需要跨重放的状态 | 宿主：ABSTIME 过去时刻立刻 0、未来时刻按「还差 20 ms」睡、未知 clockid/flags 各 `-EINVAL` |
 | 113 | `clock_gettime` | `MONOTONIC` 返内核节拍；`REALTIME` 返 `-ENOSYS` | `MONOTONIC -> 0 ok` / `REALTIME -> -38 ok` |
 | 118 | `sched_setparam` | 只改优先级、策略不变；`OTHER`/`BATCH`/`IDLE` 上 `priority != 0` 与 `DEADLINE` 上都回 `-EINVAL`（同 Linux：后者改用 `sched_setattr`）（§8.17） | `[sched]` 段 63 条，其中 `getparam FIFO priority is 88 -> 88 ok`、`setparam` 错误面见宿主 633 条 |
 | 119 | `sched_setscheduler` | `pid`/`policy`/`sched_param*`；FIFO/RR 落 `100-priority`，OTHER/BATCH 落 `128+nice`，IDLE 落 147；`DEADLINE` 无字段承载三元组，回 `-EINVAL`（§8.17） | `getscheduler default -> 0 ok` / `getparam FIFO priority is 88 -> 88 ok` |
@@ -113,7 +115,9 @@ ARM 32 位档另有八个号（`19 lseek` / `54 ioctl` / `63 dup2` / `140 _llsee
 B5 又补了十六个（`10 unlink` / `33 access` / `38 rename` / `39 mkdir` /
 `40 rmdir` / `60 umask` / `92 truncate` / `93 ftruncate` / `106 stat` /
 `107 lstat` / `108 fstat` / `195 stat64` / `196 lstat64` / `197 fstat64` /
-`217 getdents64` / `327 fstatat64`）。其中 `dup2` 与 `_llseek` 的**参数格**与
+`217 getdents64` / `327 fstatat64`），B6 再补三个（`162 nanosleep` /
+`265 clock_nanosleep` 是 time32；`407 clock_nanosleep_time64` 走伪号 4023，
+因为它的 `timespec` 是两个 8 字节 —— 顺着 265 走会把时间算错而不是报错）。其中 `dup2` 与 `_llseek` 的**参数格**与
 `asm-generic` 那两条不同（`dup2` 没有 flags 格但也**不**像 `dup3` 那样把
 `old==new` 判成 `-EINVAL`；`_llseek` 是 hi/lo 分开传入、64 位结果写进用户内存），
 所以各有独立实现，靠两个内部伪号（4004 `DUP2` / 4005 `LLSEEK`）在号表翻译层
@@ -134,7 +138,8 @@ socket 家族（`198-210`、`242`，共 13 个）见 §8.9：它们在翻译层�
 补的四个号，`readv`(65) / `writev`(66) 同日再补两个，B5 又补了 stat 结构族、
 目录与元数据十个号（`mkdirat`/`unlinkat`/`renameat`/`truncate`/`ftruncate`/
 `faccessat`/`getdents64`/`newfstatat`/`fstat`/`umask`，另有 ARM 十六个号段），
-目前读数是**宿主 840 条断言**（`LINUX-ABI HOST OK`，ARM 两档各 86），**还没有 QEMU
+B6 又补了两个（`nanosleep`/`clock_nanosleep`），目前读数是**宿主主档 877 条断言**
+（`LINUX-ABI HOST OK`；带重放能力的 futex 档 1231 条，ARM 两档各 92），**还没有 QEMU
 串口夹具**：它们的语义不依赖页表与端口，宿主档跑到的是同一份 `lx_dispatch`
 分支。等 A7 板级翻档时一并补夹具（见 [欠账盘点](欠账盘点.md) §六「五续」）。
 
@@ -198,6 +203,33 @@ app 级门面；要补得先在 `arkrtos_vfs` 加门面并同步 [API 文档](AP
 
 调度策略那十二个号（118-127、274/275）读数在 `[sched]` 前缀下：它们是 §8.17 的翻译层证据，
 与内核 deadline 类的「选择次序/预算」证据（宿主 `test_deadline_class` 52 条）分工不同，不能互相替代。
+
+### 1.4 睡眠没有墙钟，按时间片重放，被信号打断时回填剩余时间
+
+**没有墙钟**，所以 `clock_gettime(REALTIME)` 与 `clock_nanosleep(CLOCK_REALTIME, …)`
+一律 `-ENOSYS`：拿开机时长冒充「现在几点」会让程序算出一个错误的绝对时刻，比
+「明确不支持」更糟。`MONOTONIC` 与 `MONOTONIC_RAW` 都是内核毫秒计数。
+
+**相对睡眠的截止点在第一次进入时算死**（`now + 时长`），存在每任务一个的槽里
+（`s_sleep[task]`，与 futex/select 的超时同一套写法）。时间片醒来重放时**只用**
+槽里的截止点：若每次重放都重新算一遍 `now + 时长`，就永远也到不了期 —— 这是这
+类实现最常见的一种活锁，用例里用「250 ms 分三段 100/100/50」把它钉住（第三段只剩
+50 ms，证明累计口径，而不是又睡一整片）。
+
+**到期判据用有符号差值 `(int32)(now - deadline) >= 0`**：内核毫秒计数会回绕，
+有符号差值在 |差值| < 2^31 时天然正确，不需要额外的比较分支。时长超过 2^31-1 ms
+（约 24.8 天）按上限算，绝不因为 32 位乘加溢出把一个长睡眠变成一个短睡眠。
+
+**`timespec` 的布局跟着调用号走，不跟着目标字长猜**：ARM 的 `162`/`265` 是
+time32（两对 4 字节），`407` 是 time64（两个 8 字节），同一个 32 位系统上两种
+都会出现（新旧 libc 产物并存）。三个 ARM 号映射到三个内部伪号（4021/4022/4023），
+布局由伪号决定。
+
+**被信号打断回 `-EINTR`，并把剩余时间写回 `nanosleep` 的 `rmtp`**；`rmtp` 写不
+进去时 `-EFAULT` 盖过 `-EINTR`（Linux 同序）。`clock_nanosleep` 没有 `rmtp` 参数
+格，不写。已睡过的部分不重来。
+
+**没有任务身份时 `-EAGAIN`、端口不能重放时 `-ENOSYS`**：不假装睡过。
 
 ## 2 两个 ABI 怎么分界
 
