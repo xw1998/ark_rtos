@@ -6,7 +6,7 @@
 |---|---|
 | 把 App/驱动调试起来、装到板子上、处理崩溃 | **[Ark RTOS应用安装与调试指南.md](Ark RTOS应用安装与调试指南.md)**（操作手册，先读这份） |
 | Read the same page in English | [Ark RTOS应用安装与调试指南.en.md](Ark RTOS应用安装与调试指南.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
-| 用英文读这份文档索引（按主题找页） | [README.en.md](README.en.md)（同一组 58 个主题的英文索引；描述是浓缩版，中文页 normative，不新增主张与读数） |
+| 用英文读这份文档索引（按主题找页） | [README.en.md](README.en.md)（同一组 59 个主题的英文索引；描述是浓缩版，中文页 normative，不新增主张与读数） |
 | 搞懂安装策略、设备端配置区、槽位与 RAM 窗口 | [配置区与安装策略.md](配置区与安装策略.md)（配置记录格式 + 两种安装策略） |
 | 用英文读同一份配置区与安装策略 | [配置区与安装策略.en.md](配置区与安装策略.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
 | 把为 Linux/Windows 写的 C 程序搬到 Ark RTOS 上跑 | [POSIX与Windows兼容层说明.md](POSIX与Windows兼容层说明.md)（能力表 + 不支持项及原因） |
@@ -128,13 +128,15 @@
 | 想知道为什么只做双核并行、不做对称调度与 TLB shootdown | [SMP对称调度与TLB-shootdown-设计裁定.md](SMP对称调度与TLB-shootdown-设计裁定.md)（三台阶与本内核现状四条边界、对称调度五条代价、`invtlb` op 在本 QEMU 上的行为表、三条前置全不成立、重开条件 R1–R5 与最小第一步） |
 | Read the SMP ruling in English | [SMP对称调度与TLB-shootdown-设计裁定.en.md](SMP对称调度与TLB-shootdown-设计裁定.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
 | 用英文读同一份限制清单（哪些是取舍、哪些是欠账） | [已知限制.en.md](已知限制.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
+| 手上有了真板，想知道卡在真机的项一条条怎么验、判据是什么 | [真机验收清单.md](真机验收清单.md)（19 项规程：SMP/TLB shootdown、每进程地址空间、非 ARM swap、控制台与软定时器两处 32 位栈、RDP/WRP、OTP 一次性语义、产线身份、跨复位回滚、物理注入、Flash 掉电窗口、软总线物理线、以太网 PHY、串口时序与 NVIC、gdb、板端覆盖率、armcc5/IAR 的 C++、四项范围裁定、顺路升档；每项给前置/步骤/判据/失败判词/回写四处，本身不含新读数） |
+| Read the on-silicon acceptance checklist in English | [真机验收清单.en.md](真机验收清单.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
 
 ## 目录结构
 
 ```
 docs/
 ├── README.md                              # 本文件（文档索引 + API 文档生成说明）
-├── README.en.md                           # 【English】本索引的英文版（同一组 58 个主题；描述浓缩，页面集合由 doc-index 门禁逐名核对）
+├── README.en.md                           # 【English】本索引的英文版（同一组 59 个主题；描述浓缩，页面集合由 doc-index 门禁逐名核对）
 ├── Ark RTOS应用安装与调试指南.md             # 【操作手册】开发调试/串口安装/启动流程/故障处理/排错
 ├── Ark RTOS应用安装与调试指南.en.md         # 【English】Ark RTOS应用安装与调试指南页的浓缩英文版（中文页 normative；不新增主张与读数）
 ├── 配置区与安装策略.md                      # 【设计说明】分区/池粒度/槽位与 RAM 窗口/配置记录格式/安装策略
@@ -227,6 +229,8 @@ docs/
 ├── 内核Shell控制台使用说明.en.md              # 【English】Shell 控制台页的浓缩英文版（中文页 normative；不新增主张与读数）
 ├── 已知限制.md                              # 【设计说明】唯一一页限制清单：执行模型/应用形态/系统服务/可靠性安全/工具链，逐条标注取舍或欠账
 ├── 已知限制.en.md                           # 【English】浓缩英文版：五张限制表（执行模型/应用形态/系统服务/可靠性安全/工具链），逐条标取舍或欠账并给证据；中文页 normative
+├── 真机验收清单.md                          # 【规程】19 项卡真机/产线的验收规程：前置/步骤/判据/失败判词/回写四处；本身不含新读数
+├── 真机验收清单.en.md                       # 【English】真机验收清单页的浓缩英文版（中文页 normative；不新增主张与读数）
 
 ├── 欠账盘点.md                              # 【清单】功能/工程能力/易读性/文档四类欠账，每条带核对命令与判据、优先级与维护规则
 ├── 格式基线.md                              # 【设计说明】`.editorconfig` + `tools/format_gate.py`：四条纯字节规则（无制表符/无行尾空白/文件以换行结尾/无 BOM）、vendored 豁免表、喂毒自检、`\r\r\n` 致 `__LINE__` 偏移 1143 的取证

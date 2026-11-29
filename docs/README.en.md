@@ -93,6 +93,7 @@ page. Each row below links both.
 | 与Linux差距盘点 | A dimension-by-dimension gap table against Linux, with each entry classified as trade-off, debt or ecosystem, plus the debt ordering. | [与Linux差距盘点.en.md](与Linux差距盘点.en.md) | [与Linux差距盘点.md](与Linux差距盘点.md) |
 | 与成熟RTOS对比 | The same comparison against FreeRTOS / RT-Thread / Zephyr: a per-dimension matrix and gap tiers. | [与成熟RTOS对比.en.md](与成熟RTOS对比.en.md) | [与成熟RTOS对比.md](与成熟RTOS对比.md) |
 | 已知限制 | The single limits page: execution model, application forms, system services, reliability and security, toolchain, each item marked as trade-off or debt with evidence. | [已知限制.en.md](已知限制.en.md) | [已知限制.md](已知限制.md) |
+| 真机验收清单 | The on-silicon acceptance checklist: 19 procedures for the rows blocked only on a board, a production line or an external environment (SMP/TLB shootdown, per-process address space, non-ARM swap, both 32-bit stack checks, RDP/WRP, OTP one-time semantics, production identity, rollback across reset, physical fault injection, Flash power-cut window, softbus over a real wire, Ethernet PHY, UART timing and NVIC preemption, gdb, on-board coverage, C++ under armcc5/IAR, four scope rulings, cheap level upgrades). Each gives preconditions, steps, criteria, failure verdict and the four places to write the result back; the page adds no readings. | [真机验收清单.en.md](真机验收清单.en.md) | [真机验收清单.md](真机验收清单.md) |
 | stm32h743-external-memory | External SDRAM/FMC on the H743: the FMCEN master gate, 32 MB read/write verification, the compiler pool and ramfs living in SDRAM. | [stm32h743-external-memory.en.md](stm32h743-external-memory.en.md) | [stm32h743-external-memory.md](stm32h743-external-memory.md) |
 
 ## Pages that exist only in Chinese
@@ -118,8 +119,8 @@ record and its readouts are single-sourced in the Chinese page. |
 ```
 docs/
 ├── README.md                             # the index of record (Chinese)
-├── README.en.md                          # this file (English index of the same 58 topics)
-├── <topic>.md  /  <topic>.en.md          # 58 topics in both editions; 欠账盘点.md is Chinese only
+├── README.en.md                          # this file (English index of the same 59 topics)
+├── <topic>.md  /  <topic>.en.md          # 59 topics in both editions; 欠账盘点.md is Chinese only
 ├── 欠账盘点.md                            # debt ledger (Chinese only)
 ├── img/                                  # measured figures referenced by the root README
 └── api/
