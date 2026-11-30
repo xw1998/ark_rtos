@@ -12,6 +12,7 @@
 #define ENOENT       2  /* No such file or directory */
 #define EINTR        4  /* Interrupted system call */
 #define EIO          5  /* I/O error */
+#define EBADF        9  /* Bad file number（描述符已释放/不归我们） */
 #define ENXIO        6  /* No such device or address */
 #define E2BIG        7  /* Argument list too long */
 #define EAGAIN      11  /* Try again */
@@ -28,17 +29,18 @@
 #define ENOSYS      38  /* Function not implemented */
 #define EOPNOTSUPP  95  /* Operation not supported on transport endpoint */
 
-/* 内核里判断「返回值是不是错误」的惯用写法 */
+/* 内核里判断「返回值是不是错误」的惯用写法。
+ *
+ * 指针与整数的转换一律走 `arkrtos_uptr_t`（与指针同宽）：
+ *   - `IS_ERR_VALUE` 用指针宽度比较，LLP64（Win64）与 LP64 都对；
+ *   - `ERR_PTR` 不做函数调用再强转（那会被 -Wbad-function-cast 抓），
+ *     直接两次整数转换，符号扩展由调用者传进来的 long 负责。 */
 #define MAX_ERRNO 4095
 #ifndef IS_ERR
-#define IS_ERR_VALUE(x) ((unsigned long)(x) >= (unsigned long)-MAX_ERRNO)
-static inline long arkrtos_ldrv_err_ptr(long error)
-{
-    return (long)error;
-}
-#define IS_ERR(ptr)        IS_ERR_VALUE((unsigned long)(ptr))
-#define PTR_ERR(ptr)       ((long)(ptr))
-#define ERR_PTR(error)     ((void *)arkrtos_ldrv_err_ptr(error))
+#define IS_ERR_VALUE(x) ((arkrtos_uptr_t)(x) >= (arkrtos_uptr_t)-MAX_ERRNO)
+#define IS_ERR(ptr)        IS_ERR_VALUE((arkrtos_uptr_t)(ptr))
+#define PTR_ERR(ptr)       ((long)(arkrtos_uptr_t)(ptr))
+#define ERR_PTR(error)     ((void *)(arkrtos_uptr_t)(long)(error))
 #endif
 
 #endif /* _LINUX_ERRNO_H */

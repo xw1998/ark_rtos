@@ -34,7 +34,8 @@ QEMU 串口逐行对账（5 路 GPIO 探测 + 负向探测 + gpiolib 读数 + �
 边界
 ----
 - 这一档只覆盖 shim 与 **一个** 真驱动（gpio-mxc）；中断子系统、DMA、regmap、
-  pinctrl、`gpiod_*`、sysfs 明确不做（见 docs/Linux驱动源码级移植-shim.md）。
+  pinctrl、sysfs 明确不做。`gpiod_*` 描述符层已落地（消费侧 API + 两格
+  `<编号,标志>` 约定），判据在 [GPIOD] 段（见 docs/Linux驱动源码级移植-shim.md）。
 - QEMU 的 imx GPIO 模型不实现中断（`to_irq` 走 -ENOSYS），也不把输出回灌 PSR；
   这两个边界是**实测的仿真事实**，门禁按它们判，并在文档里写清。
 - 不做 `.ko` 加载：Ark 自研 ABI，`.ko` 已移出范围。
@@ -286,6 +287,25 @@ def judge(text, geo):
 
     need(r"^\[LDRV\] PASS$", "PASS")
 
+    # --- gpiod 描述符层：两格 <编号,标志>，active-low 逻辑/raw 相反，
+    #     与 legacy 共用记账（put 后 requests=0），to_irq 不猜，devm 自动放线 ---
+    need(r"^\[GPIOD\] count_null=1$", "gpiod_count(NULL) = 1")
+    need(r"^\[GPIOD\] count_reset=1$", "gpiod_count(reset) = 1")
+    need(r"^\[GPIOD\] get_hi_err=0$", "gpiod_get(gpios) ok")
+    need(r"^\[GPIOD\] get_lo_err=0$", "gpiod_get(reset) ok")
+    need(r"^\[GPIOD\] lo_active_low=1$", "reset desc active-low from flags cell")
+    need(r"^\[GPIOD\] out_low_raw=1$", "active-low OUT_LOW -> raw 1")
+    need(r"^\[GPIOD\] out_low_logic=0$", "active-low OUT_LOW -> logic 0")
+    need(r"^\[GPIOD\] set1_raw=0$", "set_value(1) -> raw 0")
+    need(r"^\[GPIOD\] set1_logic=1$", "set_value(1) -> logic 1")
+    need(r"^\[GPIOD\] to_irq=-38$", "gpiod_to_irq -> -ENOSYS")
+    need(r"^\[GPIOD\] noent=-2$", "missing property -> -ENOENT")
+    need(r"^\[GPIOD\] requests_after_put=0$", "gpiod_put releases request ledger")
+    need(r"^\[GPIOD\] devm_err=0$", "devm_gpiod_get ok")
+    need(r"^\[GPIOD\] devm_requests=1$", "devm request counted")
+    need(r"^\[GPIOD\] devm_after_release=0$", "devres release_all frees gpiod")
+    need(r"^\[GPIOD\] PASS$", "GPIOD PASS")
+
     # --- 任何失败/中止都不能出现 ---
     for bad_tok in ("FAIL", "A7 FATAL", "A7 FAULT", "A7 USER FAULT", "STK"):
         if bad_tok in text:
@@ -338,6 +358,25 @@ def _synthetic(geo, **over):
     ]
     if over.get("pass", True):
         rows.append("[LDRV] PASS")
+    rows += [
+        "[GPIOD] count_null=1",
+        "[GPIOD] count_reset=1",
+        "[GPIOD] get_hi_err=0",
+        "[GPIOD] get_lo_err=0",
+        "[GPIOD] lo_active_low=1",
+        "[GPIOD] out_low_raw=1",
+        "[GPIOD] out_low_logic=0",
+        "[GPIOD] set1_raw=0",
+        "[GPIOD] set1_logic=1",
+        "[GPIOD] to_irq=%d" % over.get("gpiod_to_irq", -38),
+        "[GPIOD] noent=%d" % over.get("gpiod_noent", -2),
+        "[GPIOD] requests_after_put=%d" % over.get("gpiod_req", 0),
+        "[GPIOD] devm_err=0",
+        "[GPIOD] devm_requests=1",
+        "[GPIOD] devm_after_release=0",
+    ]
+    if over.get("gpiod_pass", True):
+        rows.append("[GPIOD] PASS")
     if over.get("extra"):
         rows.append(over["extra"])
     return "\n".join(rows) + "\n"
@@ -367,6 +406,10 @@ def self_check():
         ("to_irq claimed supported", {"to_irq": 32}),
         ("negative probe rc wrong", {"fail_rc": 22}),
         ("FAIL leaked", {"extra": "[LDRV] PASS FAIL"}),
+        ("gpiod to_irq claimed", {"gpiod_to_irq": 32}),
+        ("gpiod noent wrong", {"gpiod_noent": 0}),
+        ("gpiod request leaked", {"gpiod_req": 1}),
+        ("gpiod PASS missing", {"gpiod_pass": False}),
         ("fatal leaked", {"extra": "[A7 FATAL] dabt pc=80002260 far=0209C024"}),
     ]
     ok_all = True
@@ -518,7 +561,9 @@ def main(argv):
             print("\nLDRV-GATE FAIL (reading)")
             return 1
         ok("%d gpio controllers @ %s (probe %d ok / 1 negative-unwound), "
-           "gpiolib semantics, DR-readback, heap/devres ledger, [LDRV] PASS on %s"
+           "gpiolib semantics, DR-readback, heap/devres ledger, gpiod descriptors "
+           "(2-cell <num,flags>, active-low logic/raw, shared ledger, devm), "
+           "[LDRV]/[GPIOD] PASS on %s"
            % (geo["num"],
               ",".join("0x%08x" % b for b in geo["bases"]),
               geo["num"], MACHINE))

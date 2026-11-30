@@ -36,6 +36,16 @@ struct ldrv_devres_irq {
     void *dev_id;
 };
 
+/* devm_gpiod_get() 的登记项：卸载时 gpiod_put()。与上面两张表同理分开：
+ * 释放动作不同（gpiod_put → gpio_free），混表就要加类型字段。 */
+#define ARK_LDRV_DEVRES_GPIOD_MAX 4
+
+struct gpio_desc;
+
+struct ldrv_devres_gpiod {
+    struct gpio_desc *desc;
+};
+
 struct device {
     const char          *init_name;
     void                *driver_data;
@@ -45,6 +55,8 @@ struct device {
     u32                  res_used;
     struct ldrv_devres_irq res_irq[ARK_LDRV_DEVRES_IRQ_MAX];
     u32                  res_irq_used;
+    struct ldrv_devres_gpiod res_gpiod[ARK_LDRV_DEVRES_GPIOD_MAX];
+    u32                  res_gpiod_used;
 };
 
 static inline const char *dev_name(const struct device *dev)

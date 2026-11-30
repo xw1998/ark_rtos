@@ -32,11 +32,11 @@
 ## 2 组成
 
 ```
-kernelsrc/linuxshim/include/linux/      # 14 个薄头文件，全部自研，不含 Linux 源码
+kernelsrc/linuxshim/include/linux/      # 15 个薄头文件，全部自研，不含 Linux 源码
     types.h errno.h kernel.h io.h printk.h slab.h of.h device.h
-    platform_device.h module.h clk.h gpio.h gpio/driver.h interrupt.h
+    platform_device.h module.h clk.h gpio.h gpio/driver.h gpio/consumer.h interrupt.h
 kernelsrc/include/arkrtos_ldrv.h        # Ark 侧账本与入口（灌 arena、init、stats）
-kernelsrc/src/arkrtos_ldrv.c            # ~1500 行：arena/devres/设备树/platform/gpiolib/clk/请求中断/printf
+kernelsrc/src/arkrtos_ldrv.c            # ~1900 行：arena/devres/设备树/platform/gpiolib/gpiod/clk/请求中断/printf
 board/imx6ull_100ask/drvgpio_mxc.c      # 首个 Linux 写法驱动：i.MX6UL GPIO1..5（**板级**）
 ```
 
@@ -101,7 +101,12 @@ unregister`、`platform_get_resource`、`platform_get_irq`、
 `devm_request_irq`（挂在 `ARKRTOS_USE_IRQ` 的内核中断核心上，见 §4.2）、
 `gpiochip_add_data`/`gpiochip_remove`/`gpiochip_get_base`、`gpio_request/free/
 direction_input/direction_output/get_value/set_value/get_direction/to_irq/
-is_valid/export(_cansleep)`、`clk_get/devm_clk_get/clk_prepare_enable/
+is_valid/export(_cansleep)`、**描述符 API** `gpiod_get/get_index/get_optional/
+get_index_optional`、`gpiod_put`、`devm_gpiod_get/get_index/get_optional/
+get_index_optional`、`devm_gpiod_put`、`gpiod_direction_input/output`、
+`gpiod_get_value(_cansleep)`/`gpiod_get_raw_value(_cansleep)`、`gpiod_set_value
+(_cansleep)`/`gpiod_set_raw_value(_cansleep)`、`gpiod_to_irq`/`gpiod_is_active_low`/
+`gpiod_cansleep`/`gpiod_count`（见 §4.3）、`clk_get/devm_clk_get/clk_prepare_enable/
 clk_disable_unprepare/clk_get_rate`、`printk`/`pr_*`/`dev_*`、`readl/writel/
 readb/writeb/setbits_le32/clrbits_le32`。
 
@@ -111,7 +116,7 @@ readb/writeb/setbits_le32/clrbits_le32`。
 - 中断子系统里**超出私有电平/边沿线**的那部分：`IRQF_SHARED`（共享线）、
   `IRQF_ONESHOT`（threaded IRQ）、irq domain 树与中断亲和性（线性域够用，见
   `arkrtos_irq.h` 的边界）；`gpio_to_irq` 有回调就用、没回调返回 `-ENOSYS`；
-- DMA、`regmap`、`pinctrl`、`gpiod_*` 描述符、`gpio-hog`；
+- DMA、`regmap`、`pinctrl`、`gpio-hog`、`gpiod_get_array`/`gpiod_set_debounce`；
 - 电源管理、`sysfs`、`debugfs`；
 - phandle / `__symbols__` / 子节点遍历；`of_property_read_u32` 只读 1 个 cell；
 - 动态内存增长（arena 是链接期定长 4 KB，不允许睡眠，`GFP_*` 被忽略）。
@@ -158,6 +163,38 @@ readb/writeb/setbits_le32/clrbits_le32`。
 RAO/WI（永远使能、软件屏蔽无效）**这一条是硬件事实，因此屏蔽语义不在目标上验，
 改由假控制器在宿主用例里验。
 
+### 4.3 gpiod 描述符：两格 `<编号, 标志>`，没有 phandle
+
+Linux 4.5+ 的驱动只该用 `gpiod_*`：拿描述符，方向、电平、active-low 挂在描述符上，
+驱动不碰全局编号。Ark 的 MCU 档没有 FDT、没有 phandle，所以 `gpios` 属性的约定是
+**两格一个描述符**：
+
+```
+<全局编号, 标志>      标志 0 = active high，1 = active low（与 Linux GPIO_ACTIVE_LOW 同值）
+```
+
+`con_id` 为 `NULL` 读 `gpios`，为 `"reset"` 读 `reset-gpios`（拼不出来 / 超过 32 字节
+返回 `-EINVAL`）。形状仍是 Linux 的 `<controller offset flags>` 三元组语义，只是把
+前两格压成一个全局编号 —— **没有 phandle 解引用，就没有"驱动拿到错节点"这一类错**。
+
+几条硬约定：
+
+- **与 `gpio_*` 共用同一张 chip 表和同一份请求记账**：同一个脚不能既被 `gpio_request`
+  又被 `gpiod_get` 各拿一次，第二次 `-EBUSY`；`gpiod_put` 后 `stats.requests` 必须回 0。
+- **active-low 在描述符上，不在驱动里**：`gpiod_direction_output(d, 0)` 对 active-low
+  脚落成 **raw=1**；`gpiod_get_value()` 返回逻辑值（`active_low ? !raw : !!raw`），
+  `gpiod_get_raw_value()` 返回物理电平。写反了驱动会以为继电器吸合、其实断开。
+- **`devm_gpiod_get` 用第三张表**（`struct device` 的 `res_gpiod[4]`）：`res[]` 卸载是
+  `kfree`、`res_irq[]` 是 `free_irq`、gpiod 是 `gpiod_put`（内部 `gpio_free`）。卸载
+  顺序是 **gpiod → irq → kfree**：gpiod 的 `free` 回调可能间接用到中断账本与驱动上下文，
+  必须都排在堆释放之前。
+- **不假装硬件语义**：没有开漏通路，`GPIOD_OUT_*_OPEN_DRAIN` 与对应普通输出等价并在头
+  文件写明；`gpiod_cansleep()` 恒 0（不睡眠也不真睡眠）；`gpiod_to_irq()` 没回调就
+  `-ENOSYS`，不猜编号。
+- **错误码确定**：无 `of_node` / 属性或索引缺失 → `-ENOENT`；编号不属于已注册 chip →
+  `-ENODEV`；描述符池耗尽 → `-ENOMEM`；无效 flags → `-EINVAL`；已释放的描述符 →
+  `-EBADF`（`errno.h` 为此补了 `EBADF 9`）。
+
 ## 5 开关与构建
 
 - 开关：`ARKRTOS_USE_LINUX_DRV`，**默认 0**（`kernelsrc/include/arkrtos_features.h`
@@ -193,6 +230,22 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [LDRV] regs after-free gdir=00000000 dr=00000000 psr=00000000
 [LDRV] stats devices=6 drivers=2 probed=5 failed=1 chips=5 gpios=160 requests=0 heap_used=440 peak=480 fail=0 devres=10
 [LDRV] PASS
+[GPIOD] count_null=1
+[GPIOD] count_reset=1
+[GPIOD] get_hi_err=0
+[GPIOD] get_lo_err=0
+[GPIOD] lo_active_low=1
+[GPIOD] out_low_raw=1
+[GPIOD] out_low_logic=0
+[GPIOD] set1_raw=0
+[GPIOD] set1_logic=1
+[GPIOD] to_irq=-38
+[GPIOD] noent=-2
+[GPIOD] requests_after_put=0
+[GPIOD] devm_err=0
+[GPIOD] devm_requests=1
+[GPIOD] devm_after_release=0
+[GPIOD] PASS
 ```
 
 读法：
@@ -205,6 +258,11 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 | `req_dup=-16` / `req_bad=-22` / `noreq=-1` | 重复请求、越界编号、未请求就操作分别被拒 |
 | `to_irq=-38` | 模型不实现中断，明确 `-ENOSYS` 而不是假报一个号 |
 | `heap_used=440 peak=480 devres=10` | arena 记账；`devres=10` 而不是 11，证明失败探测的 1 块已回卷 |
+| `lo_active_low=1` | 描述符的极性来自属性第二格（`7,1`），不是驱动猜的 |
+| `out_low_raw=1` / `out_low_logic=0` | active-low 的 OUT_LOW 驱动物理线为高，逻辑读回 0 |
+| `set1_raw=0` / `set1_logic=1` | 写逻辑 1 落成 raw=0，逻辑/物理必须相反 |
+| `noent=-2` | 属性缺失是 `-ENOENT`，不返回 NULL 让驱动空指针 |
+| `requests_after_put=0` / `devm_after_release=0` | gpiod 与 legacy 共用记账；devm 由卸载路径放线 |
 
 ## 7 门禁 `tools/ldrv_gate.py`
 
@@ -212,24 +270,28 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 
 1. **关档零符号**：`LDRV=0` 构建后 `arm-none-eabi-nm` 查不到任何 shim 符号；
 2. **开关一致**：`features.h` 默认 0 与 `Kconfig.features` 同名项同时存在；
-3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：227 条断言，覆盖 arena
+3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：296 条断言，覆盖 arena
    （首次适配/拆分/前后合并/耗尽/复用清零）、devres（登记/逆序回卷/表满/外部指针
    拒绝）、设备树（存在/缺失/长度不足/index/bool/整串 compatible/name 兜底）、
    platform（重名/表满/无 probe/匹配与探测/探测失败记账/资源与 IRQ/注销）、gpiolib
    （base 自动分配/区间重叠/编号边界/重复请求/未请求拒绝/方向语义/无回调
    `-ENOSYS`/chip 注销清账）、**中断**（`request_irq` 参数校验/重复线 `-EBUSY`/
    真分发/无人认领仍应答/嵌套开关/凭据配对/`free_irq` 误配静默/devm 自动摘线/
-   无控制器 `-ENODEV`）、`printf`（`%08x`/`%08lx`/`%-8s`/`%08d` 符号位/
+   无控制器 `-ENODEV`）、**gpiod**（两格解析/极性/逻辑与 raw 相反/legacy 撞车
+   `-EBUSY`/put 后 `-EBADF`/索引与越界/`gpiod_count`/optional 折 NULL/`-ENODEV`/
+   半格 `-ENOENT`/超长 con_id `-EINVAL`/未知 flags 回卷/池耗尽 `-ENOMEM`/devm 自动
+   放线与显式 `devm_gpiod_put`）、`printf`（`%08x`/`%08lx`/`%-8s`/`%08d` 符号位/
    `%p`/`%%`/行尾只补一个换行）；
 4. **QEMU 逐行对账**：5 路探测基址从 `board/imx6ull_100ask/arkrtos_board.c` 的
    `IMX6UL_GPIO_BASE(n)` / `IMX6UL_GPIO_NUM` 求出、每控制器线数从
    `MXC_GPIO_NR_LINES` 求出，不抄常数；外加负向探测 `rc=-5`、gpiolib 读数、账本
-   行（`heap_used=440 peak=480 devres=10`）与 `PASS`，且不得出现
+   行（`heap_used=440 peak=480 devres=10`）、15 行 `[GPIOD]` 读数与两个 `PASS`，且不得出现
    `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`。
 
-门禁自带 `self_check()`：合成一份好日志必须全过；11 类坏日志（缺 PASS、基址错、
-探测数错、devres 未回卷、heap 数错、errno 错、编号边界错、to_irq 假支持、负向 rc
-错、漏进 `FAIL`、漏进 `A7 FATAL`）必须各自被抓到 —— 判据退化了要当场暴露。
+门禁自带 `self_check()`：合成一份好日志必须全过；15 类坏日志（缺 `[LDRV] PASS`、
+基址错、探测数错、devres 未回卷、heap 数错、errno 错、编号边界错、to_irq 假支持、
+负向 rc 错、漏进 `FAIL`、漏进 `A7 FATAL`、gpiod to_irq 假支持、gpiod noent 错、
+gpiod 请求泄漏、缺 `[GPIOD] PASS`）必须各自被抓到 —— 判据退化了要当场暴露。
 
 它登记为 `ci_gate` 的 `ldrv` 项。
 

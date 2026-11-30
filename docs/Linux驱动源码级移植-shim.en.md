@@ -36,9 +36,9 @@ not driver-body changes. What a driver actually needs from the kernel is:
 ## 2 Composition
 
 ```
-kernelsrc/linuxshim/include/linux/      14 thin headers, all self-written (no Linux source)
+kernelsrc/linuxshim/include/linux/      15 thin headers, all self-written (no Linux source)
 kernelsrc/include/arkrtos_ldrv.h        Ark-side ledger and entry points
-kernelsrc/src/arkrtos_ldrv.c            ~1500 lines: arena/devres/DT/platform/gpiolib/clk/irq/printf
+kernelsrc/src/arkrtos_ldrv.c            ~1900 lines: arena/devres/DT/platform/gpiolib/gpiod/clk/irq/printf
 board/imx6ull_100ask/drvgpio_mxc.c     first Linux-style driver: i.MX6UL GPIO1..5 (board-level)
 
 **Why the chip driver is not under `kernelsrc/src/`**: every example Makefile picks up
@@ -101,14 +101,20 @@ unregister`, `platform_get_resource`, `platform_get_irq`,
 `devm_request_irq` (on the `ARKRTOS_USE_IRQ` kernel interrupt core, see 4.2),
 `gpiochip_add_data`/`gpiochip_remove`/`gpiochip_get_base`, `gpio_request/free/
 direction_input/direction_output/get_value/set_value/get_direction/to_irq/
-is_valid/export(_cansleep)`, `clk_*`, `printk`/`pr_*`/`dev_*`, `readl/writel/
-readb/writeb/setbits_le32/clrbits_le32`.
+is_valid/export(_cansleep)`, the **descriptor API** `gpiod_get/get_index/
+get_optional/get_index_optional`, `gpiod_put`, `devm_gpiod_get(...)`,
+`devm_gpiod_put`, `gpiod_direction_input/output`, `gpiod_get_value(_cansleep)`/
+`gpiod_get_raw_value(_cansleep)`, `gpiod_set_value(_cansleep)`/
+`gpiod_set_raw_value(_cansleep)`, `gpiod_to_irq`/`gpiod_is_active_low`/
+`gpiod_cansleep`/`gpiod_count` (see 4.3), `clk_*`, `printk`/`pr_*`/`dev_*`,
+`readl/writel/readb/writeb/setbits_le32/clrbits_le32`.
 
 **Explicit non-goals:** `.ko` loading / ELF relocation; the part of the interrupt
 subsystem **beyond private level/edge lines** — `IRQF_SHARED`, `IRQF_ONESHOT`
 (threaded IRQ), irq-domain trees and affinity (the linear domain suffices, see
 `arkrtos_irq.h`); `gpio_to_irq` returns `-ENOSYS` without a callback;
-DMA, `regmap`, `pinctrl`, `gpiod_*` descriptors, `gpio-hog`; power management,
+DMA, `regmap`, `pinctrl`, `gpio-hog`, `gpiod_get_array`/`gpiod_set_debounce`;
+power management,
 `sysfs`, `debugfs`; phandle / child-node traversal (1-cell `of_property_read_u32`
 only); dynamic heap growth (a fixed 4 KB link-time arena, non-sleeping, `GFP_*`
 ignored).
@@ -149,6 +155,47 @@ fact that **GICv2 SGIs are RAO/WI** (always enabled; software cannot mask them),
 so masking semantics are verified on a fake controller in the host test rather
 than on target.
 
+### 4.3 gpiod descriptors: two cells `<num, flags>`, no phandle
+
+Drivers since Linux 4.5 should use `gpiod_*`: hold a descriptor; direction,
+level and active-low travel with it, and the driver never touches global
+numbers. Ark's MCU profile has no FDT and no phandle, so the `gpios` property
+convention is **two cells per descriptor**:
+
+```
+<global number, flags>      flags 0 = active high, 1 = active low (same value as Linux GPIO_ACTIVE_LOW)
+```
+
+`con_id == NULL` reads `gpios`; `"reset"` reads `reset-gpios` (a name that
+overflows 32 bytes returns `-EINVAL`). The shape is still Linux's
+`<controller offset flags>` triple semantics — the first two cells are simply
+compressed into one global number, so **with no phandle dereference there is no
+"driver got the wrong node" class of bug**.
+
+Hard rules:
+
+- **Shared chip table and request ledger with `gpio_*`**: one line cannot be
+  taken by `gpio_request` and `gpiod_get` separately — the second gets `-EBUSY`;
+  after `gpiod_put`, `stats.requests` must return to 0.
+- **Active-low lives on the descriptor, not in the driver**: on an active-low
+  line `gpiod_direction_output(d, 0)` produces **raw=1**; `gpiod_get_value()`
+  returns the logical value (`active_low ? !raw : !!raw`) while
+  `gpiod_get_raw_value()` returns the physical level. Inverted, the driver would
+  think a relay is energised while it is actually released.
+- **`devm_gpiod_get` uses a third table** (`res_gpiod[4]` in `struct device`):
+  `res[]` frees with `kfree`, `res_irq[]` with `free_irq`, gpiod with
+  `gpiod_put` (which calls `gpio_free`). Release order is **gpiod → irq →
+  kfree**: a gpiod `free` callback may reach the interrupt ledger and driver
+  context, so both must precede the heap free.
+- **No faked hardware semantics**: there is no open-drain path;
+  `GPIOD_OUT_*_OPEN_DRAIN` is equivalent to the plain output and the header says
+  so; `gpiod_cansleep()` is always 0; `gpiod_to_irq()` returns `-ENOSYS` without
+  a callback rather than guessing a number.
+- **Deterministic errnos**: missing `of_node` / property / index → `-ENOENT`;
+  number outside a registered chip → `-ENODEV`; descriptor pool exhausted →
+  `-ENOMEM`; invalid flags → `-EINVAL`; released descriptor → `-EBADF` (hence
+  `EBADF 9` was added to `errno.h`).
+
 ## 5 Switch and build
 
 `ARKRTOS_USE_LINUX_DRV`, default **0** (`arkrtos_features.h` + `Kconfig.features`).
@@ -177,22 +224,45 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [LDRV] to_irq=-38
 [LDRV] stats devices=6 drivers=2 probed=5 failed=1 chips=5 gpios=160 requests=0 heap_used=440 peak=480 fail=0 devres=10
 [LDRV] PASS
+[GPIOD] count_null=1
+[GPIOD] count_reset=1
+[GPIOD] get_hi_err=0
+[GPIOD] get_lo_err=0
+[GPIOD] lo_active_low=1
+[GPIOD] out_low_raw=1
+[GPIOD] out_low_logic=0
+[GPIOD] set1_raw=0
+[GPIOD] set1_logic=1
+[GPIOD] to_irq=-38
+[GPIOD] noent=-2
+[GPIOD] requests_after_put=0
+[GPIOD] devm_err=0
+[GPIOD] devm_requests=1
+[GPIOD] devm_after_release=0
+[GPIOD] PASS
 ```
 
 `devres=10` (not 11) proves the failed probe's single allocation was unwound;
-`psr=0` is the measured QEMU boundary from §3.1.
+`psr=0` is the measured QEMU boundary from §3.1. In the `[GPIOD]` block,
+`lo_active_low=1` shows polarity came from the second cell (`7,1`), not from a
+driver guess; `out_low_raw=1`/`out_low_logic=0` and `set1_raw=0`/`set1_logic=1`
+show logical and physical levels stay opposite on an active-low line;
+`noent=-2` is `-ENOENT` rather than NULL; `requests_after_put=0` and
+`devm_after_release=0` show gpiod shares the ledger and devm release drops the
+line.
 
 ## 7 Gate `tools/ldrv_gate.py`
 
 Four parts, all required: (1) `LDRV=0` has **zero** shim symbols under `nm`;
 (2) switch default 0 consistent between `features.h` and `Kconfig`; (3) host test
-`test_ldrv_host.c` — **227** assertions across arena/devres/device-tree/platform/
-gpiolib/interrupt/printf; (4) QEMU line-by-line reconciliation — 5 controller bases derived
+`test_ldrv_host.c` — **296** assertions across arena/devres/device-tree/platform/
+gpiolib/gpiod/interrupt/printf; (4) QEMU line-by-line reconciliation — 5 controller bases derived
 from `IMX6UL_GPIO_BASE(n)`/`IMX6UL_GPIO_NUM`, lines-per-controller from
 `MXC_GPIO_NR_LINES` (no hard-coded constants), plus the negative probe `rc=-5`,
-gpiolib readouts, the `heap_used=440 peak=480 devres=10` ledger and `PASS`, with
-no `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`. The gate carries a `self_check()` that
-fails if any of 11 bad-log mutations goes uncaught. It registers as `ci_gate`'s
+gpiolib readouts, the `heap_used=440 peak=480 devres=10` ledger, 15 `[GPIOD]`
+readouts and both `PASS` lines, with no `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`. The
+gate carries a `self_check()` that fails if any of 15 bad-log mutations goes
+uncaught. It registers as `ci_gate`'s
 `ldrv` item.
 
 A second gate, **`tools/hw_decoupling_gate.py`** (`hw-decoupling` in `ci_gate`),

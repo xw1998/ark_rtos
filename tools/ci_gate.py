@@ -1700,13 +1700,14 @@ def check_ldrv():
       3) 宿主用例 test_ldrv_host.c 全过（arena/devres/设备树/platform/gpiolib/
          printf 宽度）；
       4) QEMU 串口逐行对账：5 路 GPIO 控制器探测（基址从板级宏求出）、负向
-         探测 -EIO 且 devres 回卷、gpiolib 语义、`DR` 读回写、`heap_used=440
-         peak=480 devres=10` 的账本。
+         探测 -EIO 且 devres 回卷、gpiolib 语义、gpiod 描述符层（两格
+         `<编号,标志>`、active-low 逻辑/raw 相反、与 legacy 共用记账、devm
+         自动放线）、`DR` 读回写、`heap_used=440 peak=480 devres=10` 的账本。
 
     已知仿真边界：QEMU 的 imx GPIO 只有 0x20 字节窗口、没有 DR_SET、不把输出
     回灌 PSR、不实现中断（`to_irq` -> -ENOSYS）。门禁按这些实测事实判，不当成
     缺陷掩盖。不覆盖：`.ko` 加载（Ark 自研 ABI，已移出范围）、中断子系统、
-    DMA/regmap/pinctrl/`gpiod_*`/sysfs。
+    DMA/regmap/pinctrl/sysfs。
     """
     r = _run_check([sys.executable, os.path.join("tools", "ldrv_gate.py")])
     txt = ((r.stdout or "") + (r.stderr or "")).strip()
@@ -1714,7 +1715,7 @@ def check_ldrv():
         ok("ldrv",
            "5 gpio controllers probed by compatible (base from board macros) + "
            "negative probe unwound + gpiolib/DR-readback/heap-ledger + zero "
-           "shim symbols in LDRV=0 + 227 host checks (incl. request_irq ledger)")
+           "shim symbols in LDRV=0 + 296 host checks (incl. request_irq/gpiod)")
     else:
         fail("ldrv", txt[-320:])
 

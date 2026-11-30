@@ -31,6 +31,7 @@
 #include <linux/clk.h>
 #include <linux/module.h>
 #include <linux/interrupt.h>
+#include <linux/gpio/consumer.h>
 #include "arkrtos_irq.h"
 #include <stdarg.h>
 
@@ -541,12 +542,16 @@ void devm_kfree(struct device *dev, void *ptr)
 /* 前向声明：定义在“八、中断”一节，释放顺序是「先摘中断、再放内存」——
  * 反过来的话处理器可能拿着已经 free 的 dev_id 跑（中断随时会来）。 */
 void arkrtos_ldrv_devres_release_irq(struct device *dev);
+void arkrtos_ldrv_devres_release_gpiod(struct device *dev);
 
 void arkrtos_ldrv_devres_release_all(struct device *dev)
 {
     if (!dev) {
         return;
     }
+    /* 先放 GPIO 描述符、再摘中断，最后才是堆内存：两个回调都可能碰到驱动
+     * 自己的上下文，必须都排在 kfree 之前。 */
+    arkrtos_ldrv_devres_release_gpiod(dev);
     arkrtos_ldrv_devres_release_irq(dev);
     while (dev->res_used > 0u) {
         dev->res_used--;
@@ -1197,6 +1202,405 @@ int gpio_export(unsigned gpio, bool direction_may_change)
     (void)gpio;
     (void)direction_may_change;
     return -ENOSYS;   /* 没有 sysfs */
+}
+
+/* ============================================================
+ * 六点五、gpiod 描述符层（Linux 4.5+ 驱动用的那一套）
+ * ============================================================
+ * 与编号 API 共用 chip 表与 request 记账：`gpiod_get()` 内部就是按解析出的
+ * 全局编号做一次 `gpio_request()`，`gpiod_put()` 就是 `gpio_free()`。这样驱动
+ * 混用两套接口也不会出现"同一根脚两个人同时拿着"的情况。
+ */
+
+#define LDRV_GPIOD_MAX 8
+
+typedef struct {
+    uint32 used;
+    uint32 gpio;
+    uint32 active_low;
+} ldrv_desc_slot_t;
+
+static ldrv_desc_slot_t s_descs[LDRV_GPIOD_MAX];
+
+/* `con_id` → 属性名："reset" → "reset-gpios"；NULL → "gpios"。 */
+static int32 ldrv_gpiod_prop_name(const char *con_id, char *buf, uint32 cap)
+{
+    uint32 n = 0u;
+
+    if (!buf || cap == 0u) {
+        return ARKRTOS_LDRV_ERR_PARAM;
+    }
+    if (!con_id) {
+        const char *s = "gpios";
+        while (*s && n + 1u < cap) {
+            buf[n++] = *s++;
+        }
+        buf[n] = '\0';
+        return (*s == '\0') ? 0 : ARKRTOS_LDRV_ERR_PARAM;
+    }
+    while (*con_id) {
+        if (n + 8u >= cap) {   /* 还要留 "-gpios" */
+            return ARKRTOS_LDRV_ERR_PARAM;
+        }
+        buf[n++] = *con_id++;
+    }
+    buf[n++] = '-';
+    {
+        const char *s = "gpios";
+        while (*s) {
+            buf[n++] = *s++;
+        }
+    }
+    buf[n] = '\0';
+    return 0;
+}
+
+static ldrv_desc_slot_t *ldrv_desc_alloc(void)
+{
+    uint32 i;
+
+    for (i = 0u; i < LDRV_GPIOD_MAX; i++) {
+        if (!s_descs[i].used) {
+            s_descs[i].used = 1u;
+            s_descs[i].active_low = 0u;
+            s_descs[i].gpio = 0u;
+            return &s_descs[i];
+        }
+    }
+    return (ldrv_desc_slot_t *)0;
+}
+
+/* 描述符就是槽地址；`used == 0` 的槽指针视为无效（put 过之后再用会返回
+ * -EBADF 一类错误，而不是读写别人手里的脚）。 */
+static ldrv_desc_slot_t *ldrv_desc_of(const struct gpio_desc *desc)
+{
+    /* 走整数转换而不是 (void *)：`desc` 是 const 入参（Linux 的读接口就是
+     * const），强转会丢限定符。这里只是把"槽地址"当句柄比回去。 */
+    ldrv_desc_slot_t *slot = (ldrv_desc_slot_t *)(arkrtos_uptr_t)desc;
+    arkrtos_uptr_t base = (arkrtos_uptr_t)(void *)&s_descs[0];
+    arkrtos_uptr_t addr = (arkrtos_uptr_t)(void *)slot;
+
+    if (!slot) {
+        return (ldrv_desc_slot_t *)0;
+    }
+    if (addr < base || addr >= base + sizeof(s_descs)) {
+        return (ldrv_desc_slot_t *)0;
+    }
+    return slot->used ? slot : (ldrv_desc_slot_t *)0;
+}
+
+struct gpio_desc *gpiod_get_index(struct device *dev, const char *con_id,
+                                  unsigned int idx, enum gpiod_flags flags)
+{
+    struct device_node *np;
+    char prop[32];
+    u32 num = 0u;
+    u32 cell = 0u;
+    ldrv_desc_slot_t *slot;
+    int rc;
+
+    if (!dev) {
+        return (struct gpio_desc *)ERR_PTR(-EINVAL);
+    }
+    np = (struct device_node *)(arkrtos_uptr_t)dev->of_node;
+    if (!np) {
+        /* 没有固件节点就无从知道用哪根脚 —— 与 Linux 一样返回 -ENOENT，
+         * 不猜"第 0 根"。 */
+        return (struct gpio_desc *)ERR_PTR(-ENOENT);
+    }
+    if (ldrv_gpiod_prop_name(con_id, prop, (uint32)sizeof(prop)) != 0) {
+        return (struct gpio_desc *)ERR_PTR(-EINVAL);
+    }
+    /* 每个描述符两格：<全局编号, 标志>。属性不存在与索引越界都按"找不到
+     * 这个描述符"处理（Linux 同样返回 -ENOENT）。 */
+    if (of_property_read_u32_index(np, prop, idx * 2u, &num) != 0 ||
+        of_property_read_u32_index(np, prop, idx * 2u + 1u, &cell) != 0) {
+        return (struct gpio_desc *)ERR_PTR(-ENOENT);
+    }
+    if (!gpio_is_valid((int)num)) {
+        return (struct gpio_desc *)ERR_PTR(-ENODEV);
+    }
+    slot = ldrv_desc_alloc();
+    if (!slot) {
+        return (struct gpio_desc *)ERR_PTR(-ENOMEM);
+    }
+    slot->gpio = num;
+    slot->active_low = cell & 1u;
+    rc = gpio_request((unsigned)num, con_id ? con_id : "gpiod");
+    if (rc != 0) {
+        slot->used = 0u;
+        return (struct gpio_desc *)ERR_PTR(rc);
+    }
+    switch (flags) {
+    case GPIOD_ASIS:
+        break;
+    case GPIOD_IN:
+        rc = gpiod_direction_input((struct gpio_desc *)(void *)slot);
+        break;
+    case GPIOD_OUT_LOW:
+    case GPIOD_OUT_LOW_OPEN_DRAIN:
+        rc = gpiod_direction_output((struct gpio_desc *)(void *)slot, 0);
+        break;
+    case GPIOD_OUT_HIGH:
+    case GPIOD_OUT_HIGH_OPEN_DRAIN:
+        rc = gpiod_direction_output((struct gpio_desc *)(void *)slot, 1);
+        break;
+    default:
+        rc = -EINVAL;
+        break;
+    }
+    if (rc != 0) {
+        gpio_free((unsigned)num);
+        slot->used = 0u;
+        return (struct gpio_desc *)ERR_PTR(rc);
+    }
+    return (struct gpio_desc *)(void *)slot;
+}
+
+struct gpio_desc *gpiod_get(struct device *dev, const char *con_id,
+                            enum gpiod_flags flags)
+{
+    return gpiod_get_index(dev, con_id, 0u, flags);
+}
+
+struct gpio_desc *gpiod_get_index_optional(struct device *dev, const char *con_id,
+                                           unsigned int idx, enum gpiod_flags flags)
+{
+    struct gpio_desc *desc = gpiod_get_index(dev, con_id, idx, flags);
+
+    /* optional 只把"属性不存在"折成 NULL；其它错误原样带出去。 */
+    return (PTR_ERR(desc) == -ENOENT) ? (struct gpio_desc *)0 : desc;
+}
+
+struct gpio_desc *gpiod_get_optional(struct device *dev, const char *con_id,
+                                     enum gpiod_flags flags)
+{
+    return gpiod_get_index_optional(dev, con_id, 0u, flags);
+}
+
+void gpiod_put(struct gpio_desc *desc)
+{
+    ldrv_desc_slot_t *slot = ldrv_desc_of(desc);
+
+    if (!slot) {
+        return;   /* 空/已释放：不动任何状态（Linux 同样不容忍，这里不给它踩内存的机会） */
+    }
+    gpio_free((unsigned)slot->gpio);
+    slot->used = 0u;
+    slot->gpio = 0u;
+    slot->active_low = 0u;
+}
+
+struct gpio_desc *devm_gpiod_get_index(struct device *dev, const char *con_id,
+                                       unsigned int idx, enum gpiod_flags flags)
+{
+    struct gpio_desc *desc = gpiod_get_index(dev, con_id, idx, flags);
+
+    if (IS_ERR(desc)) {
+        return desc;
+    }
+    if (dev->res_gpiod_used >= ARK_LDRV_DEVRES_GPIOD_MAX) {
+        gpiod_put(desc);
+        return (struct gpio_desc *)ERR_PTR(-ENOMEM);
+    }
+    dev->res_gpiod[dev->res_gpiod_used].desc = desc;
+    dev->res_gpiod_used++;
+    return desc;
+}
+
+struct gpio_desc *devm_gpiod_get(struct device *dev, const char *con_id,
+                                 enum gpiod_flags flags)
+{
+    return devm_gpiod_get_index(dev, con_id, 0u, flags);
+}
+
+struct gpio_desc *devm_gpiod_get_index_optional(struct device *dev,
+                                                const char *con_id,
+                                                unsigned int idx,
+                                                enum gpiod_flags flags)
+{
+    struct gpio_desc *desc = gpiod_get_index_optional(dev, con_id, idx, flags);
+
+    if (!desc) {
+        return (struct gpio_desc *)0;   /* 属性不存在 */
+    }
+    if (IS_ERR(desc)) {
+        return desc;
+    }
+    if (dev->res_gpiod_used >= ARK_LDRV_DEVRES_GPIOD_MAX) {
+        gpiod_put(desc);
+        return (struct gpio_desc *)ERR_PTR(-ENOMEM);
+    }
+    dev->res_gpiod[dev->res_gpiod_used].desc = desc;
+    dev->res_gpiod_used++;
+    return desc;
+}
+
+struct gpio_desc *devm_gpiod_get_optional(struct device *dev, const char *con_id,
+                                          enum gpiod_flags flags)
+{
+    return devm_gpiod_get_index_optional(dev, con_id, 0u, flags);
+}
+
+void devm_gpiod_put(struct device *dev, struct gpio_desc *desc)
+{
+    uint32 i;
+
+    if (!dev || !desc) {
+        return;
+    }
+    for (i = 0u; i < dev->res_gpiod_used; i++) {
+        if (dev->res_gpiod[i].desc == desc) {
+            uint32 k;
+            for (k = i + 1u; k < dev->res_gpiod_used; k++) {
+                dev->res_gpiod[k - 1u] = dev->res_gpiod[k];
+            }
+            dev->res_gpiod_used--;
+            dev->res_gpiod[dev->res_gpiod_used].desc = (struct gpio_desc *)0;
+            break;
+        }
+    }
+    gpiod_put(desc);
+}
+
+void arkrtos_ldrv_devres_release_gpiod(struct device *dev)
+{
+    if (dev == (struct device *)0) {
+        return;
+    }
+    while (dev->res_gpiod_used > 0u) {
+        dev->res_gpiod_used--;
+        gpiod_put(dev->res_gpiod[dev->res_gpiod_used].desc);
+        dev->res_gpiod[dev->res_gpiod_used].desc = (struct gpio_desc *)0;
+    }
+}
+
+int gpiod_direction_input(struct gpio_desc *desc)
+{
+    ldrv_desc_slot_t *slot = ldrv_desc_of(desc);
+
+    if (!slot) {
+        return -EBADF;
+    }
+    return gpio_direction_input((unsigned)slot->gpio);
+}
+
+int gpiod_direction_output(struct gpio_desc *desc, int value)
+{
+    ldrv_desc_slot_t *slot = ldrv_desc_of(desc);
+
+    if (!slot) {
+        return -EBADF;
+    }
+    return gpio_direction_output((unsigned)slot->gpio,
+                                 slot->active_low ? !value : value);
+}
+
+int gpiod_get_raw_value(const struct gpio_desc *desc)
+{
+    ldrv_desc_slot_t *slot = ldrv_desc_of(desc);
+
+    if (!slot) {
+        return -EBADF;
+    }
+    return gpio_get_value((unsigned)slot->gpio);
+}
+
+int gpiod_get_value(const struct gpio_desc *desc)
+{
+    ldrv_desc_slot_t *slot = ldrv_desc_of(desc);
+    int raw;
+
+    if (!slot) {
+        return -EBADF;
+    }
+    raw = gpio_get_value((unsigned)slot->gpio);
+    if (raw < 0) {
+        return raw;
+    }
+    return slot->active_low ? !(raw != 0) : (raw != 0);
+}
+
+int gpiod_get_value_cansleep(const struct gpio_desc *desc)
+{
+    return gpiod_get_value(desc);
+}
+
+int gpiod_get_raw_value_cansleep(const struct gpio_desc *desc)
+{
+    return gpiod_get_raw_value(desc);
+}
+
+void gpiod_set_raw_value(struct gpio_desc *desc, int value)
+{
+    ldrv_desc_slot_t *slot = ldrv_desc_of(desc);
+
+    if (!slot) {
+        return;
+    }
+    gpio_set_value((unsigned)slot->gpio, value);
+}
+
+void gpiod_set_value(struct gpio_desc *desc, int value)
+{
+    ldrv_desc_slot_t *slot = ldrv_desc_of(desc);
+
+    if (!slot) {
+        return;
+    }
+    gpio_set_value((unsigned)slot->gpio, slot->active_low ? !value : value);
+}
+
+void gpiod_set_value_cansleep(struct gpio_desc *desc, int value)
+{
+    gpiod_set_value(desc, value);
+}
+
+void gpiod_set_raw_value_cansleep(struct gpio_desc *desc, int value)
+{
+    gpiod_set_raw_value(desc, value);
+}
+
+int gpiod_to_irq(const struct gpio_desc *desc)
+{
+    ldrv_desc_slot_t *slot = ldrv_desc_of(desc);
+
+    if (!slot) {
+        return -EBADF;
+    }
+    return gpio_to_irq((unsigned)slot->gpio);
+}
+
+int gpiod_is_active_low(const struct gpio_desc *desc)
+{
+    ldrv_desc_slot_t *slot = ldrv_desc_of(desc);
+
+    return slot ? (int)slot->active_low : -EBADF;
+}
+
+int gpiod_cansleep(const struct gpio_desc *desc)
+{
+    return ldrv_desc_of(desc) ? 0 : -EBADF;   /* Ark 的 chip 回调都不许睡 */
+}
+
+int gpiod_count(struct device *dev, const char *con_id)
+{
+    struct device_node *np;
+    char prop[32];
+    const struct ldrv_property *p;
+
+    if (!dev || !dev->of_node) {
+        return -ENOENT;
+    }
+    np = (struct device_node *)(arkrtos_uptr_t)dev->of_node;
+    if (ldrv_gpiod_prop_name(con_id, prop, (uint32)sizeof(prop)) != 0) {
+        return -EINVAL;
+    }
+    p = of_lookup(np, prop);
+    if (!p) {
+        return -ENOENT;
+    }
+    return (int)(p->len / 8u);   /* 两格 u32 一个描述符 */
 }
 
 /* ============================================================

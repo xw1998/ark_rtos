@@ -202,4 +202,4 @@ ASLR、内核模块、包管理器、共享内存 IPC、`/sys`+热插拔、对�
 - [小程序设计](小程序设计.md) —— 与 ELF 的对照
 - [崩溃恢复与镜像版本把关](崩溃恢复与镜像版本把关.md) —— 签名/回滚边界
 - [硬件耦合审计](硬件耦合审计.md) —— 能力/选配/契约/布局四层
-- [Linux驱动源码级移植-shim](Linux驱动源码级移植-shim.md) —— Linux 写法驱动源码级移植：14 个自研薄头、arena/devres、platform 总线、gpiolib-lite、`request_irq` 接到内核中断核心、i.MX6UL gpio-mxc
+- [Linux驱动源码级移植-shim](Linux驱动源码级移植-shim.md) —— Linux 写法驱动源码级移植：15 个自研薄头、arena/devres、platform 总线、gpiolib-lite + gpiod 描述符层（两格 `<编号,标志>`）、`request_irq` 接到内核中断核心、i.MX6UL gpio-mxc

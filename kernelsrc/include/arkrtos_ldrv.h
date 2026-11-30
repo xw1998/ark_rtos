@@ -107,6 +107,9 @@ const char *arkrtos_ldrv_last_error(void);
  * 总线在探测失败/卸载时经 `arkrtos_ldrv_devres_release_all()` 调它 —— 分开
  * 导出是为了让宿主用例能只验这一段（不必造设备表）。 */
 void arkrtos_ldrv_devres_release_irq(struct device *dev);
+/* devm_gpiod_get() 的自动回卷。与中断同理：先把手里的脚放掉，再让 devres
+ * 释放内存（顺序反了 chip 回调可能踩到已释放的驱动数据）。 */
+void arkrtos_ldrv_devres_release_gpiod(struct device *dev);
 
 /* 二进制可重入检查用：把 arena 归零（只允许在没有任何登记时调用）。
  * 宿主门禁用它在每个用例之间复位；目标上 `arkrtos_ldrv_init()` 之前也置位。 */

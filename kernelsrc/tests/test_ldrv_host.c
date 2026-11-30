@@ -46,6 +46,7 @@
 #include <linux/platform_device.h>
 #include <linux/gpio.h>
 #include <linux/gpio/driver.h>
+#include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
 
 /* 内核中断账本用到的临界区：宿主上是空的（单线程） */
@@ -669,6 +670,188 @@ static void test_gpio(void)
 }
 
 /* ------------------------------------------------------------------
+ * 六点五、gpiod 描述符层
+ * ------------------------------------------------------------------ */
+struct fake_gpiod_bus {
+    struct device dev;
+};
+
+static int fg_to_irq(struct gpio_chip *chip, unsigned off)
+{
+    (void)chip;
+    return 60 + (int)off;
+}
+
+static const u32 s_prop_gpios[2]   = { 5u, GPIO_ACTIVE_HIGH };
+static const u32 s_prop_resets[4]  = { 6u, GPIO_ACTIVE_LOW, 7u, GPIO_ACTIVE_HIGH };
+static const u32 s_prop_badnum[2]  = { 999u, GPIO_ACTIVE_HIGH };
+static const u32 s_prop_half[1]    = { 5u };
+static const u32 s_prop_pool[16]   = {
+    8u, 0u, 9u, 0u, 10u, 0u, 11u, 0u,
+    12u, 0u, 13u, 0u, 14u, 0u, 15u, 0u
+};
+
+static const struct ldrv_property s_gpiod_props[] = {
+    { "gpios",        8u,  s_prop_gpios },
+    { "reset-gpios", 16u,  s_prop_resets },
+    { "oob-gpios",    8u,  s_prop_badnum },
+    { "short-gpios",  4u,  s_prop_half },
+    { "pool-gpios",  64u,  s_prop_pool },
+    ARK_LDRV_PROP_END
+};
+
+static const struct device_node s_gpiod_np = {
+    "gpiod-test", "ark,gpiod-test", s_gpiod_props, 5u, 1u
+};
+
+static void test_gpiod(void)
+{
+    static struct fake_gpio ga;
+    static struct fake_gpio gb;
+    static struct device dev;
+    static struct device bare;
+    struct gpio_desc *d;
+    struct gpio_desc *pool[8];   /* 与实现里的 LDRV_GPIOD_MAX 一致 */
+    arkrtos_ldrv_stats_t st;
+    int i;
+
+    CK_EQ(arkrtos_ldrv_reset(), 0, "reset before gpiod tests");
+    fill_fake(&ga, "gpiod-a", 0, 32);
+    ga.chip.to_irq = fg_to_irq;
+    CK_EQ(gpiochip_add_data(&ga.chip, 0), 0, "gpiod: add chip a");
+    fill_fake(&gb, "gpiod-b", -1, 16);
+    CK_EQ(gpiochip_add_data(&gb.chip, 0), 0, "gpiod: add chip b");
+
+    memset(&dev, 0, sizeof(dev));
+    dev.init_name = "gpiod-dev";
+    dev.of_node = &s_gpiod_np;
+    memset(&bare, 0, sizeof(bare));
+    bare.init_name = "gpiod-no-node";
+
+    /* --- 没有固件节点：不猜第 0 根 --- */
+    CK_EQ((long)PTR_ERR(gpiod_get(&bare, (const char *)0, GPIOD_ASIS)), -ENOENT,
+          "no of_node -> -ENOENT");
+    CK_EQ((long)PTR_ERR(gpiod_get((struct device *)0, (const char *)0, GPIOD_ASIS)),
+          -EINVAL, "null dev -> -EINVAL");
+
+    /* --- 基础解析：gpios = <5 ACTIVE_HIGH> --- */
+    d = gpiod_get(&dev, (const char *)0, GPIOD_ASIS);
+    ck(!IS_ERR(d), "gpiod_get(gpios) ok");
+    CK_EQ(gpiod_is_active_low(d), 0, "gpios cell 0 is active high");
+    CK_EQ(gpiod_cansleep(d), 0, "chip callbacks never sleep");
+    CK_EQ(gpiod_to_irq(d), 65, "gpiod_to_irq -> 60+offset");
+    CK_EQ(gpiod_get_value(d), 0, "logical level 0");
+    CK_EQ(gpiod_direction_output(d, 1), 0, "direction_output via desc");
+    CK_EQ(ga.dr[5], 1u, "controller got raw 1");
+    gpiod_set_value(d, 0);
+    CK_EQ(ga.dr[5], 0u, "set_value reached controller");
+    gpiod_set_raw_value(d, 1);
+    CK_EQ(ga.dr[5], 1u, "set_raw_value bypasses polarity");
+    CK_EQ(gpiod_get_raw_value(d), 1, "get_raw_value");
+    gpiod_set_value_cansleep(d, 1);
+    CK_EQ(gpiod_get_value_cansleep(d), 1, "cansleep logical read-back");
+    CK_EQ(gpiod_get_raw_value_cansleep(d), 1, "cansleep raw read-back");
+    CK_EQ(gpiod_get_value(d), 1, "logical read-back");
+
+    /* 同一根脚不能同时被两条路拿着 */
+    CK_EQ(gpio_request(5u, "legacy"), -EBUSY, "legacy request sees gpiod owner");
+    CK_EQ((long)PTR_ERR(gpiod_get(&dev, (const char *)0, GPIOD_ASIS)), -EBUSY,
+          "second gpiod_get on same line -> -EBUSY");
+
+    gpiod_put(d);
+    CK_EQ(gpiod_get_value(d), -EBADF, "released desc -> -EBADF");
+    CK_EQ(gpiod_is_active_low(d), -EBADF, "released desc polarity -> -EBADF");
+    gpiod_put(d);                       /* 二次释放：静默 */
+    gpiod_put((struct gpio_desc *)0);
+    gpiod_set_value((struct gpio_desc *)0, 1);   /* 空指针：静默 */
+
+    /* --- active-low：逻辑与原始相反 --- */
+    d = gpiod_get(&dev, "reset", GPIOD_IN);
+    ck(!IS_ERR(d), "gpiod_get(reset-gpios) ok");
+    CK_EQ(gpiod_is_active_low(d), 1, "reset-gpios cell 1 is active low");
+    CK_EQ(gpiod_direction_input(d), 0, "direction_input via desc");
+    CK_EQ(ga.gdir[6], 1u, "controller switched to input");
+    ga.dr[6] = 1u;
+    CK_EQ(gpiod_get_raw_value(d), 1, "raw 1");
+    CK_EQ(gpiod_get_value(d), 0, "active-low logical 0");
+    gpiod_set_value(d, 1);
+    CK_EQ(ga.dr[6], 0u, "active-low logical 1 drives raw 0");
+    CK_EQ(gpiod_direction_output(d, 1), 0, "active-low initial value inverted");
+    CK_EQ(ga.dr[6], 0u, "initial logical 1 -> raw 0");
+    gpiod_put(d);
+
+    /* --- 索引与计数 --- */
+    d = gpiod_get_index(&dev, "reset", 1u, GPIOD_OUT_HIGH);
+    ck(!IS_ERR(d), "reset-gpios[1] ok");
+    CK_EQ(ga.dr[7], 1u, "GPIOD_OUT_HIGH drives 1");
+    CK_EQ(gpiod_is_active_low(d), 0, "reset-gpios[1] active high");
+    gpiod_put(d);
+    CK_EQ((long)PTR_ERR(gpiod_get_index(&dev, "reset", 2u, GPIOD_ASIS)), -ENOENT,
+          "index past the cells -> -ENOENT");
+    CK_EQ(gpiod_count(&dev, "reset"), 2, "gpiod_count(reset)=2");
+    CK_EQ(gpiod_count(&dev, (const char *)0), 1, "gpiod_count(gpios)=1");
+    CK_EQ(gpiod_count(&dev, "absent"), -ENOENT, "gpiod_count(absent) -> -ENOENT");
+    CK_EQ(gpiod_count(&bare, (const char *)0), -ENOENT, "gpiod_count without node -> -ENOENT");
+
+    /* --- optional 只折叠"不存在" --- */
+    ck(gpiod_get_optional(&dev, "absent", GPIOD_ASIS) == (struct gpio_desc *)0,
+       "optional absent -> NULL");
+    CK_EQ((long)PTR_ERR(gpiod_get(&dev, "absent", GPIOD_ASIS)), -ENOENT,
+          "non-optional absent -> -ENOENT");
+    CK_EQ((long)PTR_ERR(gpiod_get(&dev, "oob", GPIOD_ASIS)), -ENODEV,
+          "spec points at unregistered line -> -ENODEV");
+    CK_EQ((long)PTR_ERR(gpiod_get(&dev, "short", GPIOD_ASIS)), -ENOENT,
+          "half a descriptor (no flags cell) -> -ENOENT");
+    CK_EQ((long)PTR_ERR(gpiod_get(&dev, "context-name-that-is-way-too-long", GPIOD_ASIS)),
+          -EINVAL, "con_id too long for the 32-byte property name -> -EINVAL");
+    CK_EQ((long)PTR_ERR(gpiod_get(&dev, (const char *)0, (enum gpiod_flags)99)),
+          -EINVAL, "unknown flags -> -EINVAL and request unwound");
+    CK_EQ(gpio_is_valid(5), 1, "unwound request leaves line free");
+    CK_EQ(gpio_request(5u, "probe"), 0, "line really free after unwind");
+    gpio_free(5u);
+
+    /* --- 开漏：没有硬件语义，等价于普通输出（明确不假装） --- */
+    d = gpiod_get(&dev, (const char *)0, GPIOD_OUT_LOW_OPEN_DRAIN);
+    ck(!IS_ERR(d), "OUT_LOW_OPEN_DRAIN accepted");
+    CK_EQ(ga.dr[5], 0u, "OUT_LOW_OPEN_DRAIN drives 0 like OUT_LOW");
+    gpiod_put(d);
+
+    /* --- devm：卸载时自动放线 --- */
+    d = devm_gpiod_get(&dev, (const char *)0, GPIOD_OUT_HIGH);
+    ck(!IS_ERR(d), "devm_gpiod_get ok");
+    CK_EQ(dev.res_gpiod_used, 1u, "devres recorded the gpiod");
+    CK_EQ(ga.dr[5], 1u, "devm OUT_HIGH drove 1");
+    arkrtos_ldrv_devres_release_gpiod(&dev);
+    CK_EQ(dev.res_gpiod_used, 0u, "devres gpiod slot released");
+    CK_EQ(gpio_is_valid(5), 1, "devm put left the line addressable");
+    CK_EQ(gpio_request(5u, "after-devm"), 0, "devm released the request");
+    gpio_free(5u);
+
+    d = devm_gpiod_get(&dev, (const char *)0, GPIOD_ASIS);
+    ck(!IS_ERR(d), "devm get again");
+    devm_gpiod_put(&dev, d);
+    CK_EQ(dev.res_gpiod_used, 0u, "devm_gpiod_put drops the registration");
+
+    /* --- 描述符池耗尽 --- */
+    for (i = 0; i < 8; i++) {
+        pool[i] = gpiod_get_index(&dev, "pool", (unsigned int)i, GPIOD_ASIS);
+        ck(!IS_ERR(pool[i]), "pool alloc");
+    }
+    CK_EQ((long)PTR_ERR(gpiod_get_index(&dev, "pool", 0u, GPIOD_ASIS)), -ENOMEM,
+          "descriptor pool exhausted -> -ENOMEM (8 slots, same line already held)");
+    for (i = 7; i >= 0; i--) {
+        gpiod_put(pool[i]);
+    }
+
+    CK_EQ(arkrtos_ldrv_stats(&st), 0, "gpiod stats ok");
+    CK_EQ(st.requests, 0u, "no dangling requests after gpiod teardown");
+    CK_EQ(st.chips, 2u, "two chips still registered");
+
+    gpiochip_remove(&ga.chip);
+    gpiochip_remove(&gb.chip);
+}
+
+/* ------------------------------------------------------------------
  * 六、printf 格式化
  * ------------------------------------------------------------------ */
 static char g_con[512];
@@ -909,6 +1092,7 @@ int main(void)
     test_platform();
     test_devres();
     test_gpio();
+    test_gpiod();
     test_printf();
     test_reset_semantics();
     test_irq();

@@ -45,7 +45,10 @@
 #endif
 #if (ARKRTOS_USE_LINUX_DRV == 1)
 #include "arkrtos_ldrv.h"       /* Linux 驱动源码级移植层：总线/账本入口 */
-#include <linux/gpio.h>         /* 驱动层消费者 API：gpio_request / direction_xxx / get / set */
+#include <linux/gpio.h>         /* 编号 API：gpio_request / direction_xxx / get / set */
+#include <linux/gpio/consumer.h> /* 描述符 API：gpiod_get / get_value / set_value */
+#include <linux/device.h>        /* struct device：属性挂在 dev.of_node 上 */
+#include <linux/of.h>            /* 静态 device_node / ldrv_property */
 #endif
 
 /* A-profile 的软件帧是 64 字节整帧（16 字），一个任务 2 KB 与其它 QEMU 目标
@@ -1073,6 +1076,143 @@ static void ldrv_demo(void)
         arkrtos_board_puts("[LDRV] FAIL\n");
     }
 }
+
+/* ============================================================
+ * gpiod 描述符层的端到端读数（[GPIOD] 行）
+ * @details Linux 4.5+ 的驱动只该用 `gpiod_*`：拿描述符，方向/电平/
+ *          active-low 都挂在描述符上，驱动不碰全局编号。判据在
+ *          tools/ldrv_gate.py 的 GPIOD 段里逐条对账：
+ *          - 属性按「两格一个描述符」读：<全局编号, 标志>，标志 1 =
+ *            active low（与 Linux GPIO_ACTIVE_LOW 同值）；
+ *          - active-low + OUT_LOW：逻辑 0 落成 raw=1，逻辑值与 raw 值
+ *            必须相反（写反了驱动会以为继电器吸合、其实是断开）；
+ *          - 与 legacy `gpio_*` 共用一份请求记账：put 后 requests 回 0；
+ *          - 不猜中断：chip 没实现 to_irq，就返回 -ENOSYS；
+ *          - devm 申请由 `arkrtos_ldrv_devres_release_all()` 放线。
+ * ============================================================ */
+static const u32 s_gpiod_gpios[2] = { 6u, 0u };
+static const u32 s_gpiod_reset[2] = { 7u, 1u };  /* 7 号脚，active low */
+
+static const struct ldrv_property s_gpiod_props[] = {
+    { "gpios",       8u, s_gpiod_gpios },
+    { "reset-gpios", 8u, s_gpiod_reset },
+    { 0, 0u, 0 }
+};
+
+static const struct device_node s_gpiod_np = {
+    "gpiod-demo", "ark,gpiod-demo", s_gpiod_props, 2u, 0u
+};
+
+static void gpiod_kv(const char *key, int32 value)
+{
+    arkrtos_board_puts("[GPIOD] ");
+    arkrtos_board_puts(key);
+    arkrtos_board_putc('=');
+    if(value < 0)
+    {
+        arkrtos_board_putc('-');
+        arkrtos_board_putu((uint32)(-value));
+    }
+    else
+    {
+        arkrtos_board_putu((uint32)value);
+    }
+    arkrtos_board_putc('\n');
+}
+
+static void gpiod_demo(void)
+{
+    struct device dev = { 0 };
+    struct gpio_desc *hi;
+    struct gpio_desc *lo;
+    struct gpio_desc *dm;
+    arkrtos_ldrv_stats_t st;
+    int32 bad = 0;
+
+    dev.init_name = "gpiod-demo";
+    dev.of_node = &s_gpiod_np;
+
+    gpiod_kv("count_null", gpiod_count(&dev, (const char *)0));
+    gpiod_kv("count_reset", gpiod_count(&dev, "reset"));
+    if((gpiod_count(&dev, (const char *)0) != 1) ||
+       (gpiod_count(&dev, "reset") != 1))
+    {
+        bad = 1;
+    }
+
+    hi = gpiod_get(&dev, (const char *)0, GPIOD_ASIS);
+    lo = gpiod_get(&dev, "reset", GPIOD_OUT_LOW);
+    gpiod_kv("get_hi_err", (int32)IS_ERR(hi));
+    gpiod_kv("get_lo_err", (int32)IS_ERR(lo));
+    gpiod_kv("lo_active_low", gpiod_is_active_low(lo));
+    if(IS_ERR(hi) || IS_ERR(lo) || (gpiod_is_active_low(lo) != 1))
+    {
+        bad = 1;
+        arkrtos_board_puts("[GPIOD] FAIL\n");
+        return;
+    }
+
+    /* active low + 逻辑 0：物理线拉高（raw=1），逻辑读回 0 */
+    gpiod_kv("out_low_raw", gpiod_get_raw_value(lo));
+    gpiod_kv("out_low_logic", gpiod_get_value(lo));
+    if((gpiod_get_raw_value(lo) != 1) || (gpiod_get_value(lo) != 0))
+    {
+        bad = 1;
+    }
+
+    /* 写逻辑 1：raw 必须翻成 0，逻辑读回 1 */
+    gpiod_set_value(lo, 1);
+    gpiod_kv("set1_raw", gpiod_get_raw_value(lo));
+    gpiod_kv("set1_logic", gpiod_get_value(lo));
+    if((gpiod_get_raw_value(lo) != 0) || (gpiod_get_value(lo) != 1))
+    {
+        bad = 1;
+    }
+
+    /* 不猜中断：gpio-mxc 的 to_irq 没接，必须 -ENOSYS 而不是某个编号 */
+    gpiod_kv("to_irq", gpiod_to_irq(lo));
+
+    /* 属性不存在 → -ENOENT，不能返回 NULL 让驱动空指针 */
+    dm = gpiod_get(&dev, "nope", GPIOD_ASIS);
+    gpiod_kv("noent", IS_ERR(dm) ? (int32)PTR_ERR(dm) : 0);
+    if(!IS_ERR(dm))
+    {
+        bad = 1;
+        gpiod_put(dm);
+    }
+
+    gpiod_put(hi);
+    gpiod_put(lo);
+    if((arkrtos_ldrv_stats(&st) == 0) && (st.requests != 0u))
+    {
+        bad = 1;
+    }
+    gpiod_kv("requests_after_put", (arkrtos_ldrv_stats(&st) == 0) ?
+             (int32)st.requests : -1);
+
+    /* devm：申请即登记，卸载路径（release_all）自动放线 */
+    dm = devm_gpiod_get(&dev, (const char *)0, GPIOD_IN);
+    gpiod_kv("devm_err", (int32)IS_ERR(dm));
+    gpiod_kv("devm_requests", (arkrtos_ldrv_stats(&st) == 0) ?
+             (int32)st.requests : -1);
+    arkrtos_ldrv_devres_release_all(&dev);
+    gpiod_kv("devm_after_release", (arkrtos_ldrv_stats(&st) == 0) ?
+             (int32)st.requests : -1);
+    if(IS_ERR(dm) ||
+       ((arkrtos_ldrv_stats(&st) == 0) && (st.requests != 0u)))
+    {
+        bad = 1;
+    }
+
+    if(bad == 0)
+    {
+        arkrtos_board_puts("[GPIOD] PASS\n");
+    }
+    else
+    {
+        arkrtos_board_puts("[GPIOD] FAIL\n");
+    }
+}
 #endif /* ARKRTOS_USE_LINUX_DRV */
 
 #if (ARKRTOS_USE_IRQ == 1)
@@ -1416,6 +1556,7 @@ int main(void)
     /* Linux 驱动层自证：探测在调度起来之前一次做完（单线程、读数确定）。
      * 板级已在 arkrtos_dev_board_init() 里登记好 platform 设备。 */
     ldrv_demo();
+    gpiod_demo();
 #endif
 
 #if (ARKRTOS_USE_IRQ == 1)
