@@ -598,8 +598,36 @@ config ARKRTOS_USE_ELF_TLS
 	  the port and the image are byte-for-byte what they were before
 	  this option existed.
 
+config ARKRTOS_USE_IRQ
+	bool "Kernel interrupt core (controller table + per-line handlers)"
+	help
+	  Give the kernel one answer to "who handles this interrupt line":
+	  a table of controllers (linear ranges, Linux irq_domain_add_linear
+	  shaped), a ledger of handlers with disable nesting, and a single
+	  dispatch entry the port exception entry calls.
+
+	  Before this, every port hard-wired its own interrupt sources (the
+	  Cortex-A7 port accepts only the timer PPI and counts everything else
+	  as spurious; Cortex-M binds handlers through the vector table), so
+	  adding a driver with an interrupt meant editing the kernel core and
+	  every architecture's port.
+
+	  Boundaries, stated so this is not read as "the Linux IRQ subsystem":
+
+	    - No shared lines (one handler per line, no IRQF_SHARED).
+	    - No nesting: handlers run with interrupts masked and may not
+	      block, sleep or switch tasks (same contract as RT-Thread).
+	    - No threaded IRQ, no affinity, no irq domain tree.
+	    - A line nobody handles is still acknowledged (EOI) and counted as
+	      unclaimed; the interrupt is never swallowed.
+
+	  Off (default) compiles arkrtos_irq.c into an empty translation unit,
+	  ports keep their static dispatch, and the image is byte-for-byte
+	  what it was before this option existed.
+
 config ARKRTOS_USE_LINUX_DRV
 	bool "Source-level port of Linux drivers (platform bus + gpiolib shim)"
+	depends on ARKRTOS_USE_IRQ
 	help
 	  Compile Linux drivers into the kernel from their Linux sources, unchanged,
 	  against a small self-written shim (kernelsrc/linuxshim/include/linux/):
@@ -618,10 +646,11 @@ config ARKRTOS_USE_LINUX_DRV
 	      does not change.
 	    - Coverage is deliberately a small, auditable set: platform bus,
 	      devres, gpiolib (integer GPIO only), clk (dummy), printk/dev_*,
-	      kmalloc/kzalloc, readl/writel, of_property_read_u32.  Interrupt
-	      subsystem, DMA, regmap, pinctrl, descriptor-based gpiod_*, runtime
-	      PM and sysfs are not implemented, and a driver that needs them must
-	      be reported as such rather than silently mis-compiled.
+	      kmalloc/kzalloc, readl/writel, of_property_read_u32, request_irq
+	      (over the kernel interrupt core, see ARKRTOS_USE_IRQ).  DMA,
+	      regmap, pinctrl, descriptor-based gpiod_*, runtime PM and sysfs
+	      are not implemented, and a driver that needs them must be reported
+	      as such rather than silently mis-compiled.
 
 	  Off (default) compiles both implementation files into empty translation
 	  units and the image is byte-for-byte what it was before this option

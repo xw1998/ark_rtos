@@ -60,6 +60,16 @@
 #define A7_GIC_CPU_BASE     0x00A02000u
 #endif
 
+/* GIC-400 在 i.MX6UL 上管理的线号条数（Distributor 的 ITLinesNumber）。
+ * 160 = SPI 0..127 + PPI 16..31 + SGI 0..15，见 i.MX6UL 参考手册第 3 章
+ * 与 QEMU fsl-imx6ul 的实测值。内核中断核心（ARKRTOS_USE_IRQ）按这个数给
+ * GIC 登记线号区间：改大只多占静态 RAM，改小会让高段线号以 -3（没有控制器）
+ * 失败。 */
+#ifndef A7_GIC_IRQ_LINES
+#define A7_GIC_IRQ_LINES    160u
+#endif
+
+
 /* ============================================================
  * 四、i.MX GPT（周期定时器，本档只作 free-run 计数器读数）
  * ============================================================ */

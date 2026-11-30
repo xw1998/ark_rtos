@@ -30,6 +30,8 @@
 #include <linux/gpio/driver.h>
 #include <linux/clk.h>
 #include <linux/module.h>
+#include <linux/interrupt.h>
+#include "arkrtos_irq.h"
 #include <stdarg.h>
 
 /* 前置声明：reset() 在文件前部就要查设备表，定义在后面。 */
@@ -536,11 +538,16 @@ void devm_kfree(struct device *dev, void *ptr)
     /* 不在登记表里的指针：不属于 devm_，拒绝（不 free 别人的内存） */
 }
 
+/* 前向声明：定义在“八、中断”一节，释放顺序是「先摘中断、再放内存」——
+ * 反过来的话处理器可能拿着已经 free 的 dev_id 跑（中断随时会来）。 */
+void arkrtos_ldrv_devres_release_irq(struct device *dev);
+
 void arkrtos_ldrv_devres_release_all(struct device *dev)
 {
     if (!dev) {
         return;
     }
+    arkrtos_ldrv_devres_release_irq(dev);
     while (dev->res_used > 0u) {
         dev->res_used--;
         kfree(dev->res[dev->res_used].ptr);
@@ -1228,7 +1235,206 @@ u32 clk_get_rate(struct clk *clk)
 }
 
 /* ============================================================
- * 八、账本与初始化
+ * 八、中断：request_irq 一族挂在内核中断账本上
+ * ============================================================ */
+
+/* 桥接表：Linux 处理器签名是 (int irq, void *dev_id)，内核账本的是
+ * (uint32 irq, void *arg)。这里把"挂上去的那一份"记下来 —— free_irq 靠
+ * dev_id 配对，enable/disable 靠 irq 找到人，都从这张表查。
+ *
+ * 为什么用定长表而不是把 dev_id 直接塞进账本的 arg：账本只存一个指针，
+ * 而 free_irq 需要 **配对凭据**（Linux 语义：dev_id 不匹配就不该释放别人的
+ * 线）。表项 16 条够用：LDRV 场景是 SoC 片上外设，4~8 个驱动封顶。 */
+#define LDRV_IRQ_REQ_MAX 16
+
+typedef struct {
+    u32             irq;
+    void           *dev_id;
+    irq_handler_t   handler;
+    const char     *name;
+    unsigned long   flags;
+} ldrv_irq_req_t;
+
+static ldrv_irq_req_t s_irq_reqs[LDRV_IRQ_REQ_MAX];
+static u32            s_irq_reqs_used;
+static u32            s_irq_requests;      /* 成功申请的累计次数（账本读数） */
+
+static ldrv_irq_req_t *ldrv_irq_find(u32 irq, void *dev_id, int need_id)
+{
+    u32 i;
+
+    for (i = 0u; i < LDRV_IRQ_REQ_MAX; i++) {
+        if (s_irq_reqs[i].handler == (irq_handler_t)0 || s_irq_reqs[i].irq != irq) {
+            continue;
+        }
+        if (need_id && (s_irq_reqs[i].dev_id != dev_id)) {
+            continue;
+        }
+        return &s_irq_reqs[i];
+    }
+    return (ldrv_irq_req_t *)0;
+}
+
+/* 内核账本回调 → Linux 处理器。返回值翻译：IRQ_HANDLED 之外一律算"不是我"，
+ * 包括 IRQ_WAKE_THREAD（本 shim 不支持线程化下半部，见 linux/interrupt.h）。 */
+static int32 ldrv_irq_adapter(uint32 irq, void *arg)
+{
+    ldrv_irq_req_t *req = (ldrv_irq_req_t *)arg;
+    irqreturn_t r;
+
+    if ((req == (ldrv_irq_req_t *)0) || (req->handler == (irq_handler_t)0)) {
+        return 1;               /* 账本里还有条目但桥接表已经收摊：不是我 */
+    }
+    r = req->handler((int)irq, req->dev_id);
+    return (r == IRQ_HANDLED) ? 0 : 1;
+}
+
+int request_irq(unsigned int irq, irq_handler_t handler, unsigned long flags,
+                const char *name, void *dev_id)
+{
+    ldrv_irq_req_t *slot = (ldrv_irq_req_t *)0;
+    u32 i;
+
+    if (handler == (irq_handler_t)0) {
+        return -EINVAL;
+    }
+    /* 共享线明确不支持：账本一条线一个处理器，硬支持会变成"只调第一个"，
+     * 而第二个驱动会以为自己已经注册成功（Linux 上这类失败叫 spurious storm）。 */
+    if ((flags & IRQF_SHARED) != 0u) {
+        return -EINVAL;
+    }
+    if (flags & IRQF_ONESHOT) {
+        /* 只对 threaded IRQ 有意义；线程化不支持，声明它就是自相矛盾 */
+        return -ENOSYS;
+    }
+    if (s_irq_reqs_used >= LDRV_IRQ_REQ_MAX) {
+        return -ENOMEM;
+    }
+    for (i = 0u; i < LDRV_IRQ_REQ_MAX; i++) {
+        if (s_irq_reqs[i].handler == (irq_handler_t)0) {
+            slot = &s_irq_reqs[i];
+            break;
+        }
+    }
+    if (slot == (ldrv_irq_req_t *)0) {
+        return -ENOMEM;
+    }
+    if (ldrv_irq_find((u32)irq, dev_id, 0) != (ldrv_irq_req_t *)0) {
+        return -EBUSY;          /* 这条线已经有人挂了（dev_id 不同也一样） */
+    }
+
+    slot->irq = (u32)irq;
+    slot->dev_id = dev_id;
+    slot->handler = handler;
+    slot->name = name;
+    slot->flags = flags;
+
+    /* 真正挂到账本上：失败要把桥接表回卷，别留下"账本没有、桥接有"的悬空项 */
+    {
+        int32 rc = arkrtos_irq_attach((u32)irq, ldrv_irq_adapter, slot,
+                                      (name != (const char *)0) ? name : "ldrv");
+
+        if (rc < 0) {
+            slot->handler = (irq_handler_t)0;
+            slot->irq = 0u;
+            slot->dev_id = (void *)0;
+            switch (rc) {
+            case ARKRTOS_IRQ_ERR_RANGE:  return -ERANGE;
+            case ARKRTOS_IRQ_ERR_NOCHIP: return -ENODEV;
+            case ARKRTOS_IRQ_ERR_EXIST:  return -EBUSY;
+            case ARKRTOS_IRQ_ERR_NOSLOT:  return -ENOMEM;
+            default:                     return -EINVAL;
+            }
+        }
+    }
+    s_irq_reqs_used++;
+    s_irq_requests++;
+    return 0;
+}
+
+void free_irq(unsigned int irq, void *dev_id)
+{
+    ldrv_irq_req_t *req = ldrv_irq_find((u32)irq, dev_id, 1);
+
+    if (req == (ldrv_irq_req_t *)0) {
+        return;                 /* 不是你的线：静默返回（与 Linux 同口径） */
+    }
+    (void)arkrtos_irq_detach((u32)irq);
+    req->handler = (irq_handler_t)0;
+    req->irq = 0u;
+    req->dev_id = (void *)0;
+    req->name = (const char *)0;
+    req->flags = 0u;
+    if (s_irq_reqs_used > 0u) {
+        s_irq_reqs_used--;
+    }
+}
+
+void enable_irq(unsigned int irq)
+{
+    /* 账本用返回值表达"enable 多于 disable"这类记账错误；Linux 的 enable_irq
+     * 没有返回值，这里也不假装有 —— 错误会进账本的 enable_fail 计数，
+     * 由 arkrtos_ldrv_stats() 的读数看见。 */
+    (void)arkrtos_irq_enable((u32)irq);
+}
+
+void disable_irq_nosync(unsigned int irq)
+{
+    (void)arkrtos_irq_disable((u32)irq);
+}
+
+void disable_irq(unsigned int irq)
+{
+    /* 本 shim 里处理器在关中断上下文里跑、不阻塞，所以"等正在执行的处理器
+     * 返回"这一步天然成立；nosync 与非 nosync 的区别在这里只剩语义。 */
+    (void)arkrtos_irq_disable((u32)irq);
+}
+
+int irq_is_requested(unsigned int irq)
+{
+    return (ldrv_irq_find((u32)irq, (void *)0, 0) != (ldrv_irq_req_t *)0) ? 1 : 0;
+}
+
+int devm_request_irq(struct device *dev, unsigned int irq, irq_handler_t handler,
+                     unsigned long flags, const char *name, void *dev_id)
+{
+    int rc;
+
+    if (dev == (struct device *)0) {
+        return -EINVAL;
+    }
+    if (dev->res_irq_used >= ARK_LDRV_DEVRES_IRQ_MAX) {
+        return -ENOMEM;
+    }
+    rc = request_irq(irq, handler, flags, name, dev_id);
+    if (rc != 0) {
+        return rc;
+    }
+    dev->res_irq[dev->res_irq_used].irq = (u32)irq;
+    dev->res_irq[dev->res_irq_used].dev_id = dev_id;
+    dev->res_irq_used++;
+    return 0;
+}
+
+/* 由 arkrtos_ldrv_devres_release_all() 调用：设备卸载/探测失败时把
+ * devm_request_irq 申请的线按逆序摘干净。摘漏的后果不是内存泄漏，而是
+ * "线号上挂着一个已经 unmap 的设备" —— 下次中断进来处理器踩空指针。 */
+void arkrtos_ldrv_devres_release_irq(struct device *dev)
+{
+    if (dev == (struct device *)0) {
+        return;
+    }
+    while (dev->res_irq_used > 0u) {
+        dev->res_irq_used--;
+        free_irq((unsigned int)dev->res_irq[dev->res_irq_used].irq,
+                 dev->res_irq[dev->res_irq_used].dev_id);
+        dev->res_irq[dev->res_irq_used].irq = 0u;
+        dev->res_irq[dev->res_irq_used].dev_id = (void *)0;
+    }
+}
+
+/* ============================================================
+ * 九、账本与初始化
  * ============================================================ */
 
 /* 内置驱动由**板级**源文件用 module_platform_driver() 生成注册函数，这里显式
@@ -1263,6 +1469,8 @@ int32 arkrtos_ldrv_stats(arkrtos_ldrv_stats_t *out)
     out->heap_peak    = s_heap_peak;
     out->heap_fail    = s_heap_fail;
     out->devres_live  = live;
+    out->irq_live     = s_irq_reqs_used;
+    out->irq_requests = s_irq_requests;
     return ARKRTOS_LDRV_OK;
 }
 

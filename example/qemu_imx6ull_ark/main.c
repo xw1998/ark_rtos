@@ -35,6 +35,9 @@
 #include "arkrtos_mpu.h"        /* 分页后端抽象层：space/帧池读数（PAGING 自证探针用） */
 #include "arkrtos_a7_platform.h" /* arkrtos_port_svc_user_count() 的声明 */
 #include "arkrtos_ushell.h"     /* arkrtos_shell_print()：用户任务的控制台通道 */
+#if (ARKRTOS_USE_IRQ == 1)
+#include "arkrtos_irq.h"        /* 内核中断核心：控制器表 + 线号账本（[IRQ] 自证段用） */
+#endif
 #if (ARKRTOS_USE_LINUX_ABI == 1)
 #include "arkrtos_vfs.h"        /* LX 演示：ramfs 落盘 + 按路径装载 */
 #include "arkrtos_elf.h"
@@ -1072,6 +1075,217 @@ static void ldrv_demo(void)
 }
 #endif /* ARKRTOS_USE_LINUX_DRV */
 
+#if (ARKRTOS_USE_IRQ == 1)
+/* ============================================================
+ * 内核中断核心的端到端读数（[IRQ] 行）
+ * @details 判据全在 tools/qemu_a7_kernel_gate.py 的 IRQ 档里逐条对账。
+ *
+ *          为什么值得单独一段：直接调处理器不叫「中断能用」。这里每一跳都是
+ *          真的 —— GIC 收到 GICD_SGIR 写 → 挂起 → CPU 取 IRQ 异常 →
+ *          a7_irq_dispatch 读到 IAR → arkrtos_irq_dispatch 查表 → 调处理器
+ *          → 写 GICC_EOIR → 回到这里。少任何一跳，读数就对不上：
+ *            - 控制器没登记：attach 返回 -3，hits 永远是 0；
+ *            - 没真的投递（比如实现成「直接调 handler」）：orphan 段的
+ *              unclaimed 不会涨 —— 「直接调用」没有线号可查，也验不出应答；
+ *            - 忘了 EOI：SGI 是边沿型不会活锁，但同样的错落在 SPI 上是会
+ *              卡死的；所以应答路径必须每次都走（核心对「没人认领」的线也
+ *              应答，读数看 unclaimed 与后续行的继续输出）；
+ *            - 屏蔽语义**不在这里验**：GICv2 的 SGI 是 RAO/WI（永远使能、
+ *              不可屏蔽），硬件不配合；那段读数本身就是这条架构事实的记录，
+ *              真正的屏蔽/嵌套语义由宿主用例 test_irq_host.c 用假控制器验。
+ *
+ *          跑在调度起来之前（与 ldrv_demo 同位置）：单线程、读数确定。
+ * ============================================================ */
+#define IRQ_DEMO_LINE   3u    /* SGI 3：自检用的那条线 */
+#define IRQ_DEMO_ORPHAN 4u    /* SGI 4：故意不挂处理器，验「不吞中断」 */
+
+static volatile uint32 s_irq_hits;
+static volatile uint32 s_irq_arg_ok;
+static volatile uint32 s_irq_last;
+
+static int32 irq_demo_handler(uint32 irq, void *arg)
+{
+    if(irq == IRQ_DEMO_LINE)
+    {
+        s_irq_hits++;
+    }
+    if(arg == (void *)&s_irq_hits)
+    {
+        s_irq_arg_ok++;
+    }
+    s_irq_last = irq;
+    return 0;
+}
+
+static uint32 irq_unclaimed(void)
+{
+    arkrtos_irq_stats_t st;
+
+    if(arkrtos_irq_stats(&st) != 0)
+    {
+        return 0xFFFFFFFFu;
+    }
+    return st.unclaimed;
+}
+
+static void irq_demo(void)
+{
+    arkrtos_irq_stats_t st;
+    int32 bad = 0;
+    int32 rc;
+    uint32 u0;
+
+    arkrtos_board_puts("[IRQ] core max=");
+    arkrtos_board_putu(arkrtos_irq_max());
+    rc = arkrtos_irq_attach(IRQ_DEMO_LINE, irq_demo_handler,
+                            (void *)&s_irq_hits, "sgi3-demo");
+    arkrtos_board_puts(" attach=");
+    arkrtos_board_putu((uint32)rc);
+    arkrtos_board_putc('\n');
+    if(rc != 0)
+    {
+        bad++;
+    }
+
+    /* 一次真投递 */
+    arkrtos_port_irq_inject(IRQ_DEMO_LINE);
+    arkrtos_board_puts("[IRQ] raise hits=");
+    arkrtos_board_putu(s_irq_hits);
+    arkrtos_board_puts(" arg=");
+    arkrtos_board_putu(s_irq_arg_ok);
+    arkrtos_board_puts(" last=");
+    arkrtos_board_putu(s_irq_last);
+    arkrtos_board_putc('\n');
+    if((s_irq_hits != 1u) || (s_irq_arg_ok != 1u) || (s_irq_last != IRQ_DEMO_LINE))
+    {
+        bad++;
+    }
+
+    /* 再投递一次：同一处理器能重复叫起来（不是"只认第一次"的边沿配置错误） */
+    arkrtos_port_irq_inject(IRQ_DEMO_LINE);
+    arkrtos_board_puts("[IRQ] again hits=");
+    arkrtos_board_putu(s_irq_hits);
+    arkrtos_board_putc('\n');
+    if(s_irq_hits != 2u)
+    {
+        bad++;
+    }
+
+    /* 屏蔽：这里要如实记一条**架构事实** —— GICv2 的 SGI 位 ISENABLER0/ICENABLER0
+     * [15:0] 是 RAO/WI：SGI **永远使能、不可屏蔽**。所以软件账本说「已屏蔽」，
+     * 硬件照样投递。这段读数就是那个事实本身（hits 仍然 +1），不是缺陷：
+     *   - 若某颗芯片/某个模型真的按 ICENABLER 屏蔽了 SGI，这一行会变成 +0，
+     *     门禁立刻报出来（说明我们对这条架构约束的理解或 QEMU 行为变了）；
+     *   - 屏蔽语义（disable 嵌套、enable 平衡）由宿主用例 test_irq_host.c
+     *     用假控制器逐条验，不在这里演戏。
+     * SPI/PPI 上是真屏蔽 —— 但 GICv2 的 SPI/PPI 不能软件触发，没法在自检里
+     * 造出来，那正是需要一条真设备的场合。 */
+    rc = arkrtos_irq_disable(IRQ_DEMO_LINE);
+    arkrtos_port_irq_inject(IRQ_DEMO_LINE);
+    arkrtos_board_puts("[IRQ] sgi_rao_wi disable=");
+    arkrtos_board_putu((uint32)rc);
+    arkrtos_board_puts(" masked=");
+    arkrtos_board_putu(arkrtos_irq_is_masked(IRQ_DEMO_LINE));
+    arkrtos_board_puts(" hits=");
+    arkrtos_board_putu(s_irq_hits);
+    arkrtos_board_putc('\n');
+    if((rc != 0) || (arkrtos_irq_is_masked(IRQ_DEMO_LINE) != 1u) || (s_irq_hits != 3u))
+    {
+        bad++;
+    }
+
+    /* 复使能：账本回到"未屏蔽"，再投递一次照样能进（s_irq_hits=4） */
+    rc = arkrtos_irq_enable(IRQ_DEMO_LINE);
+    arkrtos_port_irq_inject(IRQ_DEMO_LINE);
+    arkrtos_board_puts("[IRQ] enable enable=");
+    arkrtos_board_putu((uint32)rc);
+    arkrtos_board_puts(" masked=");
+    arkrtos_board_putu(arkrtos_irq_is_masked(IRQ_DEMO_LINE));
+    arkrtos_board_puts(" hits=");
+    arkrtos_board_putu(s_irq_hits);
+    arkrtos_board_putc('\n');
+    if((rc != 0) || (arkrtos_irq_is_masked(IRQ_DEMO_LINE) != 0u) || (s_irq_hits != 4u))
+    {
+        bad++;
+    }
+
+    /* enable 多于 disable：记账错误必须报出来，不能静默加一 */
+    rc = arkrtos_irq_enable(IRQ_DEMO_LINE);
+    arkrtos_board_puts("[IRQ] over_enable=");
+    arkrtos_board_putu((uint32)rc);
+    arkrtos_board_putc('\n');
+    if(rc >= 0)
+    {
+        bad++;
+    }
+
+    /* 摘掉处理器后投递：没人认领，但必须应答（不吞），系统继续往下跑 */
+    rc = arkrtos_irq_detach(IRQ_DEMO_LINE);
+    u0 = irq_unclaimed();
+    arkrtos_port_irq_inject(IRQ_DEMO_ORPHAN);
+    arkrtos_board_puts("[IRQ] orphan detach=");
+    arkrtos_board_putu((uint32)rc);
+    arkrtos_board_puts(" attached=");
+    arkrtos_board_putu(arkrtos_irq_attached(IRQ_DEMO_LINE));
+    arkrtos_board_puts(" unclaimed+=");
+    arkrtos_board_putu(irq_unclaimed() - u0);
+    arkrtos_board_putc('\n');
+    if((rc != 0) || (arkrtos_irq_attached(IRQ_DEMO_LINE) != 0u) ||
+       ((irq_unclaimed() - u0) != 1u))
+    {
+        bad++;
+    }
+
+    /* 负向：越界线号 / 空处理器 / 未挂就 enable */
+    rc = arkrtos_irq_attach(0x7FFu, irq_demo_handler, 0, "oob");
+    arkrtos_board_puts("[IRQ] neg range=");
+    arkrtos_board_putu((uint32)rc);
+    rc = arkrtos_irq_attach(IRQ_DEMO_LINE, 0, 0, "null");
+    arkrtos_board_puts(" null=");
+    arkrtos_board_putu((uint32)rc);
+    rc = arkrtos_irq_enable(IRQ_DEMO_LINE);
+    arkrtos_board_puts(" unbound=");
+    arkrtos_board_putu((uint32)rc);
+    arkrtos_board_putc('\n');
+    if(rc != ARKRTOS_IRQ_ERR_STATE)
+    {
+        bad++;
+    }
+
+    if(arkrtos_irq_stats(&st) != 0)
+    {
+        bad++;
+    }
+    arkrtos_board_puts("[IRQ] stats chips=");
+    arkrtos_board_putu(st.chips);
+    arkrtos_board_puts(" lines=");
+    arkrtos_board_putu(st.lines);
+    arkrtos_board_puts(" attached=");
+    arkrtos_board_putu(st.attached);
+    arkrtos_board_puts(" dispatches=");
+    arkrtos_board_putu(st.dispatches);
+    arkrtos_board_puts(" handled=");
+    arkrtos_board_putu(st.handled);
+    arkrtos_board_puts(" unclaimed=");
+    arkrtos_board_putu(st.unclaimed);
+    arkrtos_board_puts(" bad=");
+    arkrtos_board_putu(st.bad_call);
+    arkrtos_board_puts(" enable_fail=");
+    arkrtos_board_putu(st.enable_fail);
+    arkrtos_board_putc('\n');
+
+    /* 处理器认领的次数必须与 hits 对得上：差一条就说明「答复」与「记账」
+     * 不在同一条路上（比如分发成功但处理器被调了两次）。 */
+    if(st.handled != s_irq_hits)
+    {
+        bad++;
+    }
+    arkrtos_board_puts("[IRQ] ");
+    arkrtos_board_puts((bad == 0) ? "PASS\n" : "FAIL\n");
+}
+
+#endif /* ARKRTOS_USE_IRQ */
+
 static void arkrtos_start_idle(void)
 {
     uint32 sp = (uint32)(&s_idle_stack[IDLE_STACK_WORDS]);
@@ -1202,6 +1416,12 @@ int main(void)
     /* Linux 驱动层自证：探测在调度起来之前一次做完（单线程、读数确定）。
      * 板级已在 arkrtos_dev_board_init() 里登记好 platform 设备。 */
     ldrv_demo();
+#endif
+
+#if (ARKRTOS_USE_IRQ == 1)
+    /* 内核中断核心自证：真 GIC 投递 → 异常入口 → 分发 → 处理器 → 应答。
+     * 放在调度之前，与 ldrv_demo 同位置（单线程、读数确定）。 */
+    irq_demo();
 #endif
 
 #if (ARKRTOS_USE_PAGING == 1)

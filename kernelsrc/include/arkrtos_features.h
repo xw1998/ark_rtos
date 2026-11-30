@@ -266,6 +266,33 @@
 #endif
 
 
+/* 内核中断核心（arkrtos_irq.c / arkrtos_irq.h）。
+ *
+ * 它回答的问题只有一个：**一条中断线由谁处理**。在它之前，每个 port 都把自己
+ * 的中断源写死在异常入口里（A7 只认节拍 PPI，别的一律记 spurious；Cortex-M
+ * 走向量表静态绑定），驱动想要一条线只能去改 port —— 那是「每加一个带中断的
+ * 驱动，就动一次内核核心 + 每个架构的 port」。
+ *
+ * 1 = 内核有控制器表（线性域）+ 线号账本 + 分发入口：驱动/板级可以
+ *     `arkrtos_irq_chip_register()` / `arkrtos_irq_attach()`，
+ *     port 的异常入口改调 `arkrtos_irq_dispatch()`；Linux shim 的
+ *     request_irq/free_irq/enable_irq/disable_irq 也落在这一层。
+ * 0 = 关：arkrtos_irq.c 编成空 TU，port 维持原来的静态分发，镜像逐字节不变。
+ *
+ * 边界（与 Linux 中断子系统的差距，写在这里免得被读成"全兼容"）：
+ *   - **不共享中断线**（一条线一个处理器，没有 IRQF_SHARED）；
+ *   - **无中断嵌套**：处理器在关中断上下文里跑，不得阻塞/睡眠/切任务
+ *     （与 RT-Thread 同口径）；
+ *   - 无 threaded IRQ、无 CPU 亲和性、无 irq domain 树（线性域够用）；
+ *   - 没有人认领的线仍会应答（EOI），只在统计里记 unclaimed —— 不吞中断。
+ *
+ * 依赖：无（与 PRIV/MMU/PAGING 正交）。被 ARKRTOS_USE_LINUX_DRV 依赖
+ * （request_irq 需要这本账，见 arkrtos_config.h 的 #error）。
+ * 由 Kconfig 选择（config ARKRTOS_USE_IRQ）。 */
+#ifndef ARKRTOS_USE_IRQ
+#define ARKRTOS_USE_IRQ                 0
+#endif
+
 /* Linux 驱动源码级移植层（kernelsrc/linuxshim/ + arkrtos_ldrv.c）。
  *
  * 0 = 关：arkrtos_ldrv.c / arkrtos_ldrv_gpio_mxc.c 都编成空 TU，头文件不进
@@ -279,12 +306,15 @@
  *   2) 设备树是**静态 C 表**（板级 ARK_LDRV_PROP_U32 写死），MCU 档没有
  *      FDT blob；LA64 开 ARKRTOS_USE_FDT 时由一个桥把 blob 填成同样的表；
  *   3) 只覆盖驱动最常用的那一小撮 API（platform/devres/gpiolib/clk/printk/
- *      kmalloc/readl/of_property）。中断子系统、DMA、regmap、pinctrl、
+ *      kmalloc/readl/of_property/中断）。DMA、regmap、pinctrl、
  *      gpiod_* 描述符接口、runtime PM、sysfs 属性**明确不做**——它们的
  *      基础设施在 MCU 档不存在，硬做只会得到"编得过、跑不起来"的骨架。
  *
- * 依赖：无。这一层不依赖 ELF/Linux ABI/VFS，MCU 档（PRIV=0、无 MMU）一样
- * 能开——它只要求板级把 platform_device 登记进总线。
+ * 依赖：`ARKRTOS_USE_IRQ=1`。request_irq 一族挂在内核中断账本上；没有账本
+ * 时它只能返回 -ENOSYS，那是"接口在、语义不在"，不算实现 —— 依赖关系由
+ * arkrtos_config.h 的 #error 拦下，不留给链接期。除此之外这一层不依赖
+ * ELF/Linux ABI/VFS，MCU 档（PRIV=0、无 MMU）一样能开——它只要求板级把
+ * platform_device 登记进总线。
  * 由 Kconfig 选择（config ARKRTOS_USE_LINUX_DRV）。 */
 #ifndef ARKRTOS_USE_LINUX_DRV
 #define ARKRTOS_USE_LINUX_DRV           0

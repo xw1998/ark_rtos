@@ -25,6 +25,17 @@ struct ldrv_devres {
     void *ptr;
 };
 
+/* devm_request_irq() 的登记项。它单独一张表、不并进 res[]：res[] 里的东西
+ * 卸载时是 kfree（堆内存），而中断要用 free_irq(irq, dev_id) 摘处理器 ——
+ * 混在一张表里就得给每项加"类型"字段，那等于把一个 8 项的定长表做成半个
+ * devres 框架。两张表各自 4 项，够用且读得懂。 */
+#define ARK_LDRV_DEVRES_IRQ_MAX 4
+
+struct ldrv_devres_irq {
+    u32   irq;
+    void *dev_id;
+};
+
 struct device {
     const char          *init_name;
     void                *driver_data;
@@ -32,6 +43,8 @@ struct device {
     struct platform_device   *pdev;      /* 由总线填；不属于 platform 设备时为 NULL */
     struct ldrv_devres   res[ARK_LDRV_DEVRES_MAX];
     u32                  res_used;
+    struct ldrv_devres_irq res_irq[ARK_LDRV_DEVRES_IRQ_MAX];
+    u32                  res_irq_used;
 };
 
 static inline const char *dev_name(const struct device *dev)

@@ -635,6 +635,18 @@ void arkrtos_board_reboot(void);
 void arkrtos_port_irq_init(void);
 
 /**
+* @brief 软件触发一条中断线（**可选能力**）
+* @details 只在 port 实现了它时可用：Cortex-A7 走 GICv2 的 GICD_SGIR（SGI 0..15），
+*          Cortex-M / RISC-V 若要支持可走 NVIC->STIR / 软中断位。
+*          存在它的**唯一目的**是让"中断核心"能被证伪地验一遍：直接调处理器
+*          不是中断，只有"控制器投递 → 异常入口 → 分发 → 处理器 → 应答"整条
+*          链路走通才算。门禁与自检用它制造一次真中断。
+*          @param irq 线号（只接受控制器允许软件触发的号，如 SGI 0..15；
+*                     其它值静默忽略 —— 软件触发 SPI/PPI 在硬件上不存在）
+*/
+void arkrtos_port_irq_inject(uint32 irq);
+
+/**
 * @brief 设置空闲任务MPU区域
 * @details 当 ARKRTOS_USE_MPU=1 时由port层实现
 * @param task_func 任务函数地址

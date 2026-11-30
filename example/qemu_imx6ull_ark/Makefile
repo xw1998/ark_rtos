@@ -81,6 +81,16 @@ endif
 # 关档两份实现都是空 TU，镜像逐字节不变。
 LDRV  ?= 0
 
+# 内核中断核心（ARKRTOS_USE_IRQ）：控制器表 + 线号账本 + 分发入口。
+# 默认 0（关档编成空 TU，port 维持静态分发，镜像逐字节不变）。
+# LDRV=1 时强制打开：shim 的 request_irq 就挂在这本账上，没有账本它只能
+# 返回 -ENOSYS —— 那是「接口在、语义不在」，不算实现（arkrtos_config.h
+# 里也有 #error 兜住，这里先算好，免得用户还要多敲一个 -D）。
+IRQ   ?= 0
+ifeq ($(LDRV),1)
+IRQ   := 1
+endif
+
 ELF   := $(BUILD)/ark_imx6ull_kernel.elf
 LDSCR := $(BUILD)/link.ld
 
@@ -124,7 +134,7 @@ CFLAGS := $(ARCH_FLAGS) -g -O2 -ffreestanding -fno-common -nostdlib -nostartfile
           -DARKRTOS_USE_LINUX_ABI=$(LX) \
           -DARKRTOS_LINUX_ABI_ARM_EABI=$(LX) \
           -DARKRTOS_USE_EXIT_CODE=$(EXITCODE) \
-          -DARKRTOS_USE_LINUX_DRV=$(LDRV) \
+          -DARKRTOS_USE_LINUX_DRV=$(LDRV) -DARKRTOS_USE_IRQ=$(IRQ) \
           -DARK_RAMFS_FILE_CAP=131072 \
           -include arkrtos_board_config.h \
           -DLFS_NO_MALLOC -DLFS_NO_ASSERT -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR

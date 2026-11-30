@@ -36,9 +36,9 @@ not driver-body changes. What a driver actually needs from the kernel is:
 ## 2 Composition
 
 ```
-kernelsrc/linuxshim/include/linux/      13 thin headers, all self-written (no Linux source)
+kernelsrc/linuxshim/include/linux/      14 thin headers, all self-written (no Linux source)
 kernelsrc/include/arkrtos_ldrv.h        Ark-side ledger and entry points
-kernelsrc/src/arkrtos_ldrv.c            ~1200 lines: arena/devres/DT/platform/gpiolib/clk/printf
+kernelsrc/src/arkrtos_ldrv.c            ~1500 lines: arena/devres/DT/platform/gpiolib/clk/irq/printf
 board/imx6ull_100ask/drvgpio_mxc.c     first Linux-style driver: i.MX6UL GPIO1..5 (board-level)
 
 **Why the chip driver is not under `kernelsrc/src/`**: every example Makefile picks up
@@ -97,13 +97,17 @@ unregister`, `platform_get_resource`, `platform_get_irq`,
 `devm_ioremap_resource`/`devm_platform_ioremap_resource`, `devm_kzalloc`/
 `devm_kfree`/`devres_release_all`, `kmalloc/kzalloc/kfree`, `of_property_read_u32
 (_index)`/`of_property_read_bool`/`of_match_device`/`of_node_full_name`,
+`request_irq`/`free_irq`/`enable_irq`/`disable_irq(_nosync)`/`irq_is_requested`/
+`devm_request_irq` (on the `ARKRTOS_USE_IRQ` kernel interrupt core, see 4.2),
 `gpiochip_add_data`/`gpiochip_remove`/`gpiochip_get_base`, `gpio_request/free/
 direction_input/direction_output/get_value/set_value/get_direction/to_irq/
 is_valid/export(_cansleep)`, `clk_*`, `printk`/`pr_*`/`dev_*`, `readl/writel/
 readb/writeb/setbits_le32/clrbits_le32`.
 
-**Explicit non-goals:** `.ko` loading / ELF relocation; the interrupt subsystem
-(`request_irq`, irq domain — `gpio_to_irq` returns `-ENOSYS` without a callback);
+**Explicit non-goals:** `.ko` loading / ELF relocation; the part of the interrupt
+subsystem **beyond private level/edge lines** — `IRQF_SHARED`, `IRQF_ONESHOT`
+(threaded IRQ), irq-domain trees and affinity (the linear domain suffices, see
+`arkrtos_irq.h`); `gpio_to_irq` returns `-ENOSYS` without a callback;
 DMA, `regmap`, `pinctrl`, `gpiod_*` descriptors, `gpio-hog`; power management,
 `sysfs`, `debugfs`; phandle / child-node traversal (1-cell `of_property_read_u32`
 only); dynamic heap growth (a fixed 4 KB link-time arena, non-sleeping, `GFP_*`
@@ -119,6 +123,31 @@ host test caught it (it did not surface on target because the platform device na
 happened to equal the driver name, exercising the name fallback). Fixed to **whole
 string exact compare**; to match several compatibles, write several `of_device_id`
 entries in the driver and let the board fill the highest-priority one.
+
+### 4.2 Interrupts go through the kernel interrupt core, not a private shim table
+
+The `request_irq` family does **not** keep its own table: it attaches lines to the
+kernel's `arkrtos_irq_*` core (`kernelsrc/include/arkrtos_irq.h`), which finds the
+chip, calls the handler and acknowledges. Reasons: there is exactly **one answer
+per line** (otherwise the port entry point would have to know the shim exists, and
+the dependency runs backwards); the **controller is a hardware fact** (the A7 port
+registers the GIC as an `arkrtos_irq_chip_t` with `base=0`, `lines=160`); a
+**16-slot credential table** keyed on `(irq, dev_id)` reproduces Linux pairing
+semantics (`free_irq` with a mismatched `dev_id` returns silently); and refusals
+are explicit — `IRQF_SHARED` → `-EINVAL`, `IRQF_ONESHOT` → `-ENOSYS`, duplicate
+line → `-EBUSY`, out-of-range line → `-ERANGE`, no controller → `-ENODEV` —
+instead of degrading to "treat it as a private line". `devm_request_irq` uses a
+**separate** `res_irq[]` table because `res[]` entries are `kfree`d while an IRQ
+needs `free_irq(irq, dev_id)`, and release order is **detach first, free memory
+second**. `ARKRTOS_USE_LINUX_DRV=1` forces `ARKRTOS_USE_IRQ=1` via a compile-time
+`#error` and a Kconfig `depends on` — without the ledger `request_irq` would only
+have `-ENOSYS`, i.e. the interface without the semantics.
+
+Measured: kernel side `[IRQ] PASS` with `dispatches=5 handled=4 unclaimed=1`; the
+host test exercises request/pairing/nesting/auto-unwind/stats. Note the hardware
+fact that **GICv2 SGIs are RAO/WI** (always enabled; software cannot mask them),
+so masking semantics are verified on a fake controller in the host test rather
+than on target.
 
 ## 5 Switch and build
 
@@ -157,8 +186,8 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 
 Four parts, all required: (1) `LDRV=0` has **zero** shim symbols under `nm`;
 (2) switch default 0 consistent between `features.h` and `Kconfig`; (3) host test
-`test_ldrv_host.c` — **190** assertions across arena/devres/device-tree/platform/
-gpiolib/printf; (4) QEMU line-by-line reconciliation — 5 controller bases derived
+`test_ldrv_host.c` — **227** assertions across arena/devres/device-tree/platform/
+gpiolib/interrupt/printf; (4) QEMU line-by-line reconciliation — 5 controller bases derived
 from `IMX6UL_GPIO_BASE(n)`/`IMX6UL_GPIO_NUM`, lines-per-controller from
 `MXC_GPIO_NR_LINES` (no hard-coded constants), plus the negative probe `rc=-5`,
 gpiolib readouts, the `heap_used=440 peak=480 devres=10` ledger and `PASS`, with
@@ -189,7 +218,7 @@ comma-splitting `compatible`; writing 0x24 (DR_SET does not exist here, window i
 QEMU's `imx.gpio` has only a 0x20-byte window, no DR_SET, does not feed output
 back into PSR, and implements no interrupts — all measured facts the gate judges
 against; reconfirm DR readback and the IRQ path on silicon. Only one driver
-(gpio-mxc) is ported so far; uart/i2c/spi need their bus shims and interrupts
-(tracked in `docs/欠账盘点.md`). On LA64 a future `ARKRTOS_USE_FDT` bridge can fill
+(gpio-mxc) is ported so far; uart/i2c/spi need their bus shims — interrupts no
+longer block them (4.2) — tracked in `docs/欠账盘点.md`. On LA64 a future `ARKRTOS_USE_FDT` bridge can fill
 the same C table with parsed blobs without touching drivers. `devm_*` reclaims only
 memory and MMIO registrations — there is no generic `devm_add_action` chain.

@@ -56,10 +56,11 @@
 - [kernelsrc/include/arkrtos_fs.h](#kernelsrcincludearkrtos_fsh)（30 项）
 - [kernelsrc/include/arkrtos_gdbstub.h](#kernelsrcincludearkrtos_gdbstubh)（15 项）
 - [kernelsrc/include/arkrtos_guard.h](#kernelsrcincludearkrtos_guardh)（13 项）
-- [kernelsrc/include/arkrtos_hal.h](#kernelsrcincludearkrtos_halh)（101 项）
+- [kernelsrc/include/arkrtos_hal.h](#kernelsrcincludearkrtos_halh)（102 项）
 - [kernelsrc/include/arkrtos_hwsafe.h](#kernelsrcincludearkrtos_hwsafeh)（4 项）
 - [kernelsrc/include/arkrtos_init.h](#kernelsrcincludearkrtos_inith)（1 项）
 - [kernelsrc/include/arkrtos_installer.h](#kernelsrcincludearkrtos_installerh)（3 项）
+- [kernelsrc/include/arkrtos_irq.h](#kernelsrcincludearkrtos_irqh)（18 项）
 - [kernelsrc/include/arkrtos_layout.h](#kernelsrcincludearkrtos_layouth)（12 项）
 - [kernelsrc/include/arkrtos_layout_def.h](#kernelsrcincludearkrtos_layout_defh)（2 项）
 - [kernelsrc/include/arkrtos_linux_abi.h](#kernelsrcincludearkrtos_linux_abih)（8 项）
@@ -101,7 +102,7 @@
 - [kernelsrc/include/arkrtos_vfs.h](#kernelsrcincludearkrtos_vfsh)（49 项）
 - [kernelsrc/port/arm/cortex-a7/arkrtos_a7_paging.c](#kernelsrcportarmcortex-a7arkrtos_a7_pagingc)（13 项）
 - [kernelsrc/port/arm/cortex-a7/arkrtos_a7_platform.c](#kernelsrcportarmcortex-a7arkrtos_a7_platformc)（7 项）
-- [kernelsrc/port/arm/cortex-a7/arkrtos_port.c](#kernelsrcportarmcortex-a7arkrtos_portc)（20 项）
+- [kernelsrc/port/arm/cortex-a7/arkrtos_port.c](#kernelsrcportarmcortex-a7arkrtos_portc)（21 项）
 - [kernelsrc/port/arm/cortex-m3/arkrtos_port.c](#kernelsrcportarmcortex-m3arkrtos_portc)（9 项）
 - [kernelsrc/port/arm/cortex-m4/arkrtos_port.c](#kernelsrcportarmcortex-m4arkrtos_portc)（9 项）
 - [kernelsrc/port/arm/cortex-m7/arkrtos_port.c](#kernelsrcportarmcortex-m7arkrtos_portc)（9 项）
@@ -6583,6 +6584,21 @@ void arkrtos_port_irq_init(void);
 **中断控制器初始化**
 配置NVIC优先级分组，设置PendSV/SysTick/SVC优先级
 
+### `void arkrtos_port_irq_inject(uint32 irq);`
+
+```c
+void arkrtos_port_irq_inject(uint32 irq);
+```
+
+**软件触发一条中断线（**可选能力**）**
+只在 port 实现了它时可用：Cortex-A7 走 GICv2 的 GICD_SGIR（SGI 0..15），
+Cortex-M / RISC-V 若要支持可走 NVIC->STIR / 软中断位。
+存在它的**唯一目的**是让"中断核心"能被证伪地验一遍：直接调处理器
+不是中断，只有"控制器投递 → 异常入口 → 分发 → 处理器 → 应答"整条
+链路走通才算。门禁与自检用它制造一次真中断。
+- `irq`：线号（只接受控制器允许软件触发的号，如 SGI 0..15；
+其它值静默忽略 —— 软件触发 SPI/PPI 在硬件上不存在）
+
 ### `void arkrtos_port_set_idle_mpu(uint32 task_func, uint32 stack_addr, ui`
 
 ```c
@@ -7358,6 +7374,201 @@ fit in RAM. A mounted volume is required; with none mounted it
 returns ARKRTOS_LOADER_ERR_PARAM rather than guessing.
 Whether the image starts is decided by the header flags, exactly as
 on the serial path and at boot - one rule, three entrances.
+
+## kernelsrc/include/arkrtos_irq.h
+
+**内核中断核心：线号账本 + 控制器登记 + 处理器分发**
+这个文件只回答一个问题：**一条中断线由谁处理**。
+在它之前内核里没有这个答案：每个 port 都把自己的中断源写死在异常
+入口里 —— A7 只认节拍 PPI，别的一律记 spurious（`arkrtos_port.c`
+
+### `typedef int32 (*arkrtos_irq_fn)(uint32 irq, void *arg);`
+
+```c
+typedef int32 (*arkrtos_irq_fn)(uint32 irq, void *arg);
+```
+
+**中断处理器**
+- `irq`：线号（全局编号，与控制器表里的 base 同一坐标系）
+- `arg`：挂处理器时给的参数（驱动上下文指针）
+**返回**：0 = 认领（我处理了）；非 0 = 不是我（内核记 unclaimed）
+> 说明：在关中断上下文里调用：不得阻塞、不得睡眠、不得切任务。
+
+### `typedef struct {`
+
+```c
+typedef struct {
+```
+
+**中断控制器描述（线性域）**
+一个控制器负责 [base, base+lines) 这一段线号。三个回调里只有
+set_enabled 是必须的：应答（EOI / 清挂起）在某些控制器上是例外
+语义（A7 的 GIC 用 GICC_EOIR，Cortex-M 的 NVIC 写 ICPR），而有的
+控制器根本没有应答寄存器（写使能位即清）。给 NULL 表示"不需要"，
+由 port 在自己的异常出口补上 —— **不要**为了填满结构体而写一个
+空实现，那会让"忘记应答"看起来像"应答过了"。
+
+### `int32 (*set_enabled)(uint32 irq, int32 on);`
+
+```c
+int32 (*set_enabled)(uint32 irq, int32 on);
+```
+
+使能/关闭一条线。on != 0 = 使能；0 = 关闭。0 = 成功，负 = 拒绝。
+
+### `int32 (*ack)(uint32 irq);`
+
+```c
+int32 (*ack)(uint32 irq);
+```
+
+应答一条线（EOI / 清挂起）。可空。0 = 成功，负 = 拒绝。
+
+### `typedef struct {`
+
+```c
+typedef struct {
+```
+
+**运行期账本（顺序固定，shell 与门禁按下标读）**
+
+### `int32 arkrtos_irq_chip_register(const arkrtos_irq_chip_t *chip);`
+
+```c
+int32 arkrtos_irq_chip_register(const arkrtos_irq_chip_t *chip);
+```
+
+**登记一个中断控制器**
+**返回**：0 成功；-1 参数非法；-4 与已登记区间重叠或同名；-6 控制器表满
+区间重叠一律拒绝：两条线号被两个控制器同时认领，之后谁使能、
+谁应答就取决于查表顺序 —— 那正是最难查的一类竞态。
+
+### `int32 arkrtos_irq_chip_unregister(const arkrtos_irq_chip_t *chip);`
+
+```c
+int32 arkrtos_irq_chip_unregister(const arkrtos_irq_chip_t *chip);
+```
+
+**注销控制器**
+**返回**：0 成功；-1 参数非法；-5 还有线挂着处理器（先 detach 再注销）
+「先挂线后注销」必须被拒绝：否则线号账本里留下指向已消失控制器的
+条目，下一次 dispatch 会回 -3，而驱动以为自己的处理器还在。
+
+### `int32 arkrtos_irq_attach(uint32 irq, arkrtos_irq_fn fn, void *arg, con`
+
+```c
+int32 arkrtos_irq_attach(uint32 irq, arkrtos_irq_fn fn, void *arg, const char *name);
+```
+
+**为一条线挂处理器（等价 Linux request_irq 的核心部分）**
+- `irq`：线号
+- `fn`：处理器（不得为空）
+- `arg`：传给处理器的参数
+- `name`：名字（静态字符串，只存指针；用于 shell 与调试打印）
+**返回**：0 成功；-1 参数非法；-2 线号越界；-3 没有控制器覆盖；-4 已挂
+挂上即**上使能**（与 Linux request_irq 的 irq_startup 同口径：
+驱动不需要再自己 enable 一次）。屏蔽嵌套深度复位为 0。
+name 传 NULL 时用 "?"，不为它分配内存。
+
+### `int32 arkrtos_irq_detach(uint32 irq);`
+
+```c
+int32 arkrtos_irq_detach(uint32 irq);
+```
+
+**摘掉处理器并关这条线**
+**返回**：0 成功；-2 线号越界；-5 该线没有挂处理器
+无论屏蔽嵌套深度是多少都先关线再清账：留着一条"已关但还有处理器"
+的线，下一次有人 attach 时会因为 -4 失败，很难看出是谁没摘干净。
+
+### `int32 arkrtos_irq_enable(uint32 irq);`
+
+```c
+int32 arkrtos_irq_enable(uint32 irq);
+```
+
+**允许这条线中断（嵌套计数减一，减到 0 才真正开）**
+**返回**：0 成功；-2 越界；-5 未挂或已经开过（enable 次数多于 disable）
+语义照 Linux：disable_irq 可以嵌套，成对调用才恢复。enable 多于
+disable 是调用方的记账错误，返回 -5 而不是静默加一 —— 后者会让
+「忘了 disable」永远看不出来。
+
+### `int32 arkrtos_irq_disable(uint32 irq);`
+
+```c
+int32 arkrtos_irq_disable(uint32 irq);
+```
+
+**屏蔽这条线中断（嵌套计数加一，第一次才真正关）**
+**返回**：0 成功；-2 越界；-5 未挂
+
+### `uint32 arkrtos_irq_attached(uint32 irq);`
+
+```c
+uint32 arkrtos_irq_attached(uint32 irq);
+```
+
+**这条线当前是否挂了处理器（1 = 是）**
+
+### `uint32 arkrtos_irq_is_masked(uint32 irq);`
+
+```c
+uint32 arkrtos_irq_is_masked(uint32 irq);
+```
+
+**这条线当前是否在屏蔽态（嵌套计数 > 0；1 = 屏蔽）**
+
+### `const char *arkrtos_irq_name(uint32 irq);`
+
+```c
+const char *arkrtos_irq_name(uint32 irq);
+```
+
+**这条线的名字；没挂或越界返回 NULL**
+
+### `int32 arkrtos_irq_dispatch(uint32 irq);`
+
+```c
+int32 arkrtos_irq_dispatch(uint32 irq);
+```
+
+**分发一条中断线（由 port 的异常入口在读到线号后调用）**
+- `irq`：线号
+**返回**：ARKRTOS_IRQ_HANDLED(0) 处理器认领了；
+ARKRTOS_IRQ_UNHANDLED(1) 线上没人，或处理器说"不是我"；
+负值：线号越界（-2）、没有控制器（-3）、处理器返回了负值（-1）
+**应答语义**：控制器给了 `ack` 回调时，本函数在返回前调用它 ——
+无论有没有人认领。这是「不吞中断」的口径：一条没人管的线也必须
+EOI，否则电平型中断会在异常出口立刻重新挂起，形成活锁。
+控制器**没有**给 ack 回调时，返回值告诉 port 自己去应答：
+rc >= 0 时 port 仍需自行 EOI（见各 port 的注释）。
+
+### `int32 arkrtos_irq_stats(arkrtos_irq_stats_t *out);`
+
+```c
+int32 arkrtos_irq_stats(arkrtos_irq_stats_t *out);
+```
+
+**读账本；out 为空返回 -1**
+
+### `uint32 arkrtos_irq_max(void);`
+
+```c
+uint32 arkrtos_irq_max(void);
+```
+
+**全局线号上限（= 账本长度），供 shell/驱动算边界**
+
+### `int32 arkrtos_irq_reset(void);`
+
+```c
+int32 arkrtos_irq_reset(void);
+```
+
+**清空账本（只允许在没有任何控制器与处理器时调用）**
+**返回**：0 成功；-5 还有控制器或处理器挂着
+宿主用例在每段之间复位；目标上在 irq_init 之前也置位。带守卫是
+因为「清空一半」会让后面的用例看到上一个用例的残账。
 
 ## kernelsrc/include/arkrtos_layout.h
 
@@ -12783,7 +12994,7 @@ uint32_t a7_mmu_use_task_table(int32_t tid) {
 ### `#include "arkrtos_hal.h" #include "arkrtos_task.h" #include "arkrtos_c`
 
 ```c
-#include "arkrtos_hal.h" #include "arkrtos_task.h" #include "arkrtos_config.h" #include "arkrtos_cfg.h"        /* arkrtos_task_table：用户态故障回收要读 is_priv */ #if (ARKRTOS_USE_A7_USER_FAULT == 1) #include "arkrtos_fault.h"     /* arkrtos_fault_record() + USGFAULT/BUSFAULT */
+#include "arkrtos_hal.h" #include "arkrtos_task.h" #include "arkrtos_config.h" #include "arkrtos_cfg.h"        /* arkrtos_task_table：用户态故障回收要读 is_priv */ #include "arkrtos_irq.h"       /* 内核中断核心：GIC 作为控制器登记，线号交给它分发 */ #if (ARKRTOS_USE_A7_USER_FAULT == 1)
 ```
 
 **Ark RTOS Cortex-A7（ARMv7-A，A32 状态）移植层实现**
@@ -13089,6 +13300,19 @@ void arkrtos_port_irq_init(void) {
 顺序：装向量表 → 初始化 GIC → 使能通用定时器的两条 PPI。
 向量表必须在任何中断使能之前装好，否则第一条中断会落到 VBAR=0
 （NOR 地址 0 上是向量表还是别的，真硅上不一定）。
+
+### `void arkrtos_port_irq_inject(uint32 irq) {`
+
+```c
+void arkrtos_port_irq_inject(uint32 irq) {
+```
+
+**软件触发一条中断线（GICv2 SGI，见 arkrtos_hal.h 的"可选能力"）**
+只接受 SGI（0..15）：PPI/SPI 在 GICv2 上不能软件触发，写 SGIR 也
+不会让它们挂起。传别的号静默忽略 —— 这是「参数非法」，不是
+「中断丢了」，用它的只有自检与门禁。
+目标过滤位 [25:24] = 0b10（只投给发起请求的这颗核）：多核上必须写，
+0b00 会广播给所有核，自检会看到两倍的次数。
 
 ## kernelsrc/port/arm/cortex-m3/arkrtos_port.c
 

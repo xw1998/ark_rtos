@@ -283,6 +283,37 @@ void HardFault_Handler(void)
 | `arkrtos_port_enable_fpu()` | FPU使能 |
 | `arkrtos_port_set_idle_mpu()` | 空闲任务MPU设置 |
 
+#### 4.5.1 中断控制器（`ARKRTOS_USE_IRQ=1` 时才需要）
+
+内核有一条与架构无关的中断核心（`kernelsrc/include/arkrtos_irq.h`）：它维护
+「线号 → 处理器」的账本，port 只需要回答两件事 —— 怎么开关一条线、怎么应答一条线。
+port 在 `arkrtos_port_irq_init()` 里把中断控制器登记进去：
+
+```c
+static const arkrtos_irq_chip_t s_chip = {
+    "gicv2",           /* 名字，只用于日志 */
+    0u,                /* base：控制器负责的第一条线号（线性域） */
+    A7_GIC_IRQ_LINES,  /* lines：这一段有多少条线 */
+    my_set_enabled,    /* int32 (*)(uint32 irq, int32 on)：on!=0 开，on==0 关 */
+    my_ack,            /* int32 (*)(uint32 irq)：应答（EOI） */
+};
+arkrtos_irq_chip_register(&s_chip);
+```
+
+中断入口里**不要**自己查表或调处理器，统一交给
+`arkrtos_irq_dispatch(iar)`：它返回 `ARKRTOS_IRQ_HANDLED` / `ARKRTOS_IRQ_UNHANDLED` /
+负的 `ARKRTOS_IRQ_ERR_*`，并且在能应答时已经应答过。**负数返回时必须由 port 补一次
+应答**（没有控制器就没有 `ack`，电平型中断不应答会立刻重新挂起）。节拍线走的仍然
+是 port 自己的快路径，不经过这张表。
+
+可选能力（门禁用它证明「处理器是被中断调用的，而不是直接函数调用」）：
+
+| 函数 | 说明 |
+|------|------|
+| `arkrtos_port_irq_inject(uint32 irq)` | 软件触发一条线。只有能软件触发中断的架构才实现（GICv2 仅 SGI 0..15 可触发） |
+
+不具备这项能力的 port 不实现即可（HAL 里是可选的强符号，没有弱默认）。
+
 ### 4.6 MPU接口层
 
 | 函数 | 说明 |

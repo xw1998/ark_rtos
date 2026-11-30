@@ -33,6 +33,7 @@
 */
 
 #include "arkrtos_ldrv.h"
+#include "arkrtos_irq.h"   /* request_irq 挂在它上面：用例要直接驱动账本 */
 
 #if (ARKRTOS_USE_LINUX_DRV == 1)
 
@@ -45,6 +46,11 @@
 #include <linux/platform_device.h>
 #include <linux/gpio.h>
 #include <linux/gpio/driver.h>
+#include <linux/interrupt.h>
+
+/* 内核中断账本用到的临界区：宿主上是空的（单线程） */
+uint32 arkrtos_port_enter_critical(void) { return 0u; }
+void   arkrtos_port_exit_critical(uint32 state) { (void)state; }
 
 #include <stdio.h>
 #include <string.h>
@@ -761,6 +767,137 @@ static void test_reset_semantics(void)
     ck(arkrtos_ldrv_last_error() != 0, "last_error is never NULL");
 }
 
+/* ------------------------------------------------------------------
+ * 中断（request_irq 一族）：挂在内核中断账本上，不是接口摆设
+ * @details 这里用**假控制器**驱动内核账本，再走一遍 shim 的 Linux 接口。
+ *          验的是三件事：
+ *            1) 语义翻译：Linux 处理器返回 IRQ_HANDLED / IRQ_NONE 与内核账本
+ *               的 handled / unclaimed 对得上；
+ *            2) 凭据配对：free_irq(irq, dev_id) 的 dev_id 不匹配时不许释放；
+ *            3) devres：devm_request_irq 的线在 devres_release 时被摘掉 ——
+ *               否则设备卸载后线号上还挂着一个已经失效的处理器。
+ * ------------------------------------------------------------------ */
+static int   g_irq_enable_log[8];
+static int   g_irq_enable_n;
+static int   g_irq_ack_n;
+
+static int32 test_irq_set_enabled(uint32 irq, int32 on)
+{
+    if (g_irq_enable_n < 8) {
+        g_irq_enable_log[g_irq_enable_n++] = (on != 0) ? (int)irq : -(int)irq;
+    }
+    return 0;
+}
+
+static int32 test_irq_ack(uint32 irq)
+{
+    (void)irq;
+    g_irq_ack_n++;
+    return 0;
+}
+
+static const arkrtos_irq_chip_t s_test_irq_chip = {
+    "fake-irq", 0u, 32u, test_irq_set_enabled, test_irq_ack
+};
+
+static int g_isr_calls;
+static int g_isr_last_irq;
+static void *g_isr_last_dev;
+static irqreturn_t g_isr_ret = IRQ_HANDLED;
+
+static irqreturn_t test_isr(int irq, void *dev_id)
+{
+    g_isr_calls++;
+    g_isr_last_irq = irq;
+    g_isr_last_dev = dev_id;
+    return g_isr_ret;
+}
+
+static void test_irq(void)
+{
+    static struct device dev;
+    arkrtos_irq_stats_t kst;
+    arkrtos_ldrv_stats_t st;
+    int probe_id = 7;
+
+    CK_EQ(arkrtos_irq_reset(), 0, "irq ledger reset");
+    CK_EQ(arkrtos_irq_chip_register(&s_test_irq_chip), 0, "irq chip registered");
+    memset(&dev, 0, sizeof(dev));
+    dev.init_name = "irq-test";
+    g_irq_enable_n = 0;
+    g_irq_ack_n = 0;
+    g_isr_calls = 0;
+
+    /* --- 参数与不支持的形态 --- */
+    CK_EQ(request_irq(5u, (irq_handler_t)0, 0, "n", &probe_id), -EINVAL,
+          "null handler rejected");
+    CK_EQ(request_irq(5u, test_isr, IRQF_SHARED, "sh", &probe_id), -EINVAL,
+          "IRQF_SHARED rejected (one handler per line)");
+    CK_EQ(request_irq(5u, test_isr, IRQF_ONESHOT, "os", &probe_id), -ENOSYS,
+          "IRQF_ONESHOT rejected (no threaded IRQ)");
+
+    /* --- 正常申请：账本真的开线了 --- */
+    CK_EQ(request_irq(5u, test_isr, IRQF_TRIGGER_FALLING, "demo", &probe_id), 0,
+          "request_irq ok");
+    CK_EQ(g_irq_enable_n, 1, "attach enabled the line at the controller");
+    CK_EQ(g_irq_enable_log[0], 5, "controller saw line 5 enabled");
+    CK_EQ(irq_is_requested(5u), 1, "irq_is_requested=1");
+    CK_EQ(request_irq(5u, test_isr, 0, "dup", &probe_id), -EBUSY,
+          "second request on the same line is -EBUSY");
+
+    /* --- 一次真分发：Linux 处理器被调到，参数对得上 --- */
+    CK_EQ(arkrtos_irq_dispatch(5u), ARKRTOS_IRQ_HANDLED, "dispatch handled");
+    CK_EQ(g_isr_calls, 1, "linux handler called once");
+    CK_EQ(g_isr_last_irq, 5, "linux handler got the irq number");
+    ck( g_isr_last_dev == &probe_id, "linux handler got dev_id");
+
+    /* --- IRQ_NONE：Linux"不是我"要变成账本的 unclaimed --- */
+    g_isr_ret = IRQ_NONE;
+    CK_EQ(arkrtos_irq_dispatch(5u), ARKRTOS_IRQ_UNHANDLED, "IRQ_NONE -> unhandled");
+    CK_EQ(arkrtos_irq_stats(&kst), 0, "kernel stats ok");
+    CK_EQ(kst.unclaimed, 1u, "unclaimed counted");
+    g_isr_ret = IRQ_HANDLED;
+
+    /* --- 屏蔽/复使能走账本嵌套 --- */
+    disable_irq(5u);
+    CK_EQ(arkrtos_irq_is_masked(5u), 1u, "disable_irq masks ledger line");
+    disable_irq_nosync(5u);
+    enable_irq(5u);
+    CK_EQ(arkrtos_irq_is_masked(5u), 1u, "still masked after one enable");
+    CK_EQ(g_irq_enable_n, 2, "controller not touched while nesting");
+    enable_irq(5u);
+    CK_EQ(arkrtos_irq_is_masked(5u), 0u, "unmasked at depth 0");
+    CK_EQ(g_irq_enable_n, 3, "controller re-enabled once");
+    CK_EQ(g_irq_enable_log[2], 5, "controller saw line 5 re-enabled");
+
+    /* --- 凭据配对：dev_id 不匹配时不许释放别人的线 --- */
+    free_irq(5u, (void *)0);
+    CK_EQ(irq_is_requested(5u), 1, "free_irq with wrong dev_id is a no-op");
+    free_irq(5u, &probe_id);
+    CK_EQ(irq_is_requested(5u), 0, "free_irq released the line");
+    CK_EQ(arkrtos_irq_attached(5u), 0u, "ledger line detached");
+
+    /* --- devres：设备卸载时线必须被摘掉 --- */
+    CK_EQ(devm_request_irq(&dev, 6u, test_isr, 0, "devm", &dev), 0, "devm_request_irq ok");
+    CK_EQ(irq_is_requested(6u), 1, "devm line requested");
+    CK_EQ(dev.res_irq_used, 1u, "devres recorded the irq");
+    arkrtos_ldrv_devres_release_irq(&dev);
+    CK_EQ(dev.res_irq_used, 0u, "devres irq slot released");
+    CK_EQ(irq_is_requested(6u), 0, "devm line freed on device teardown");
+    CK_EQ(arkrtos_irq_attached(6u), 0u, "ledger detached by devres");
+
+    /* --- 没有控制器覆盖的线：-ENODEV（不是"静默成功"） --- */
+    CK_EQ(request_irq(100u, test_isr, 0, "oob", &probe_id), -ENODEV,
+          "line without controller is -ENODEV");
+
+    /* --- 账本读数 --- */
+    CK_EQ(arkrtos_ldrv_stats(&st), 0, "ldrv stats ok");
+    CK_EQ(st.irq_requests, 2u, "irq_requests counts successful requests only (5, devm 6; rejected 100 not counted)");
+    CK_EQ(st.irq_live, 0u, "irq_live back to 0");
+
+    CK_EQ(arkrtos_irq_chip_unregister(&s_test_irq_chip), 0, "irq chip unregistered");
+}
+
 /* ------------------------------------------------------------------ */
 int main(void)
 {
@@ -774,6 +911,7 @@ int main(void)
     test_gpio();
     test_printf();
     test_reset_semantics();
+    test_irq();
 
     printf("checks=%d fails=%d\n", g_checks, g_fails);
     if (g_fails != 0) {

@@ -261,6 +261,13 @@
 #error "ARKRTOS_USE_SMP_TLB_SD requires ARKRTOS_CPU_NUM >= 2: with one core there is nothing to invalidate elsewhere."
 #endif
 
+/* Linux 驱动 shim 的 request_irq 一族挂在内核中断账本上（arkrtos_irq.c）。
+ * 没有账本时它只能返回 -ENOSYS —— 那是「接口在、语义不在」，不算实现，
+ * 所以在这里拦成编译错误，而不是留到链接期或运行期才发现。 */
+#if (ARKRTOS_USE_LINUX_DRV == 1) && (ARKRTOS_USE_IRQ != 1)
+#error "ARKRTOS_USE_LINUX_DRV=1 requires ARKRTOS_USE_IRQ=1: request_irq needs the kernel interrupt ledger, and -ENOSYS is not 'implemented'."
+#endif
+
 #define ARKRTOS_MS_TO_TICK(ms)      ((ms) * 1000 / ARKRTOS_TICK_PERIOD_US)
 
 /* ============================================================

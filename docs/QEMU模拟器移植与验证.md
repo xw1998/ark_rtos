@@ -11254,3 +11254,75 @@ QEMU-A7-LINUX-GATE OK (Linux ELF ABI end-to-end on mcimx6ul-evk)
 - 无按需缺页、`mprotect` 逐页权限、COW、页替换、ASID（每次切表
   `TLBIALL`）。随「MMU 档真语义」一起做。
 - QEMU 是 L2 载体，不是真硅；真机验收见 [真机验收清单](真机验收清单.md)。
+
+## 27. Cortex-A7 中断核心档：GIC 控制器 + SGI 真投递（2026-11-30）
+
+### 27.1 这一档在验什么
+
+不是「能不能进中断」（节拍早就在进了），而是**「别的线由谁处理」这条内核级问题**：
+
+- 内核中断核心（`kernelsrc/src/arkrtos_irq.c`）能不能登记控制器、挂处理器、
+  按线号分发、并在**无人认领**时也照常应答；
+- A7 port 把 GIC 登记成一个控制器后，SGI 从 `GICD_SGIR` 发出、经异常入口、`IAR`
+  读号、分发、`EOIR` 应答这一整条链路是否真的通；
+- 关档（`ARKRTOS_USE_IRQ=0`）时镜像与行为是否原样。
+
+### 27.2 为什么用 SGI 而不是挂一个真实外设
+
+GICv2 只有 SGI（0..15）能软件触发；PPI/SPI 写 `SGIR` 不会挂起。所以自检用两条 SGI
+（3 = 被挂处理器的那条，4 = 故意不挂任何人的那条），把「真投递」与「无人认领」都
+测到。`arkrtos_port_irq_inject()` 是 HAL 里的**可选能力**，只有当它存在时，「处理器
+被调用」才不是「直接函数调用」的伪装。
+
+### 27.3 构建与运行
+
+```
+$ make -f example/qemu_imx6ull_ark/Makefile IRQ=1 BUILD=build/qemu_imx6ull_ark_irq -j8
+$ env -u PYTHONHOME -u PYTHONPATH python tools/qemu_a7_kernel_gate.py
+ok   imx6ul-kernel      tick d_tick=1000±100 / d_ms=500±30, [B] woke>=5, ...
+ok   imx6ul-user        [U] round>=5 mode=user, ...
+ok   imx6ul-irq         IRQ core: GIC 登记 lines=160, SGI 真投递 hits=4/4,
+                       SGI 是 RAO/WI（不可屏蔽，如实记）, orphan 无人认领=1 且仍应答,
+                       段后内核继续启动
+QEMU-A7-KERNEL-GATE OK (kernel bring-up + user mode on mcimx6ul-evk)
+```
+
+`LDRV=1` 时 Makefile 自动把 `IRQ := 1`（shim 的 `request_irq` 需要中断核心；
+`arkrtos_config.h` 有 `#error` 兜底）。
+
+### 27.4 串口读数（逐行都是判据）
+
+```
+[a7] irq core rc=0 lines=160
+[IRQ] core max=160 attach=0
+[IRQ] raise hits=1 arg=1 last=3
+[IRQ] again hits=2
+[IRQ] sgi_rao_wi disable=0 masked=1 hits=3
+[IRQ] enable enable=0 masked=0 hits=4
+[IRQ] over_enable=4294967291
+[IRQ] orphan detach=0 attached=0 unclaimed+=1
+[IRQ] neg range=4294967294 null=4294967295 unbound=4294967291
+[IRQ] stats chips=1 lines=160 attached=0 dispatches=5 handled=4 unclaimed=1 bad=0 enable_fail=0
+[IRQ] PASS
+```
+
+- `hits` 从 1 到 4 是**处理器真的被中断调用过四次**（两次投递 + 屏蔽后一次 + 重新
+  使能后一次），参数 `arg=1 last=3` 证明 `irq` 与 `void *arg` 都没串；
+- `over_enable=4294967291` = `(uint32)-5`：多使能一次的返回码是 `ERR_STATE`，不是
+  静默变成负数计数器；
+- `neg` 三个数分别是 `-2`（越界）/ `-1`（空处理器）/ `-5`（线未挂）；
+- `stats` 自洽：`dispatches == handled + unclaimed`。
+
+### 27.5 一个必须如实记录的硬件事实：SGI 是 RAO/WI
+
+GICv2 的 SGI 位在 `GICD_ISENABLER0/ICENABLER0[15:0]` 是 **RAO/WI** —— 永远使能，
+写 `ICENABLER0` 也关不掉。所以「屏蔽后投递，次数不许涨」这个验证在硬件上做不到。
+`[IRQ] sgi_rao_wi disable=0 masked=1 hits=3` 就是把事实打出来：软件账本说「已屏蔽」
+（`masked=1`），但第三次投递仍然进了处理器（`hits=3`）。屏蔽/嵌套语义因此**不在这
+一档验**，改由宿主用例 `kernelsrc/tests/test_irq_host.c` 用假控制器验（113 断言）。
+
+### 27.6 边界
+
+- 不验共享中断线（`IRQF_SHARED` 明确不支持）、不验 threaded IRQ、不验中断亲和性；
+- 不验优先级抢占（核心不嵌套）；
+- QEMU 的 GIC 是模型，真机的 `ICFGR` 复位值 / 去抖要再核。

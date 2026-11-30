@@ -17,8 +17,9 @@
 *             不是 FDT blob 解析；LA64 开 FDT 时可通过桥填同一张表；
 *          3. 提供的内核 API 是驱动最常用的那一小撮：platform 总线、devres、
 *             gpiolib（chip + legacy 编号接口）、clk 哑实现、printk、kmalloc、
-*             readl/writel、of_property。**没有** 中断子系统、DMA、regmap、
-*             pinctrl、`gpiod_*` 描述符、电源管理、sysfs；
+*             readl/writel、of_property、request_irq（挂在内核中断账本上，
+*             见 arkrtos_irq.h）。**没有** DMA、regmap、pinctrl、
+*             `gpiod_*` 描述符、电源管理、sysfs、threaded IRQ；
 *          4. 分配器是链接期定长的静态 arena，不允许睡眠；`GFP_*` 被忽略。
 */
 #ifndef __ARKRTOS_LDRV_H__
@@ -29,6 +30,10 @@ extern "C" {
 #endif
 
 #include "arkrtos_def.h"
+
+/* 这里只用指针，不 include <linux/device.h>：本头是内核侧契约，不该把 shim 的
+ * 头文件拖进内核核心的编译单元。 */
+struct device;
 
 /* shim 的静态堆（字节）。0 = 关档（同 ARKRTOS_USE_LINUX_DRV=0），>0 时在 .bss
  * 里开一块 arena。默认 4 KB：一个 platform 设备私有的 `struct mxc_gpio_port`
@@ -69,6 +74,8 @@ typedef struct {
     uint32 heap_peak;      /* 历史峰值 */
     uint32 heap_fail;      /* 分配失败次数 */
     uint32 devres_live;    /* devm_ 登记仍在的条目数（探测失败后应回落到 0） */
+    uint32 irq_live;       /* 当前仍挂着的中断线数（request_irq 减去 free_irq） */
+    uint32 irq_requests;   /* 累计成功申请的次数（不是当前占用数） */
 } arkrtos_ldrv_stats_t;
 
 /* 返回码（内部 APIs 与 shell 判据共用，值不得单独修改） */
@@ -95,6 +102,11 @@ uint32 arkrtos_ldrv_device_count(void);
 uint32 arkrtos_ldrv_probed_count(void);
 uint32 arkrtos_ldrv_failed_count(void);
 const char *arkrtos_ldrv_last_error(void);
+
+/* devres 的组成部分：把 devm_request_irq 申请的线逆序摘掉。
+ * 总线在探测失败/卸载时经 `arkrtos_ldrv_devres_release_all()` 调它 —— 分开
+ * 导出是为了让宿主用例能只验这一段（不必造设备表）。 */
+void arkrtos_ldrv_devres_release_irq(struct device *dev);
 
 /* 二进制可重入检查用：把 arena 归零（只允许在没有任何登记时调用）。
  * 宿主门禁用它在每个用例之间复位；目标上 `arkrtos_ldrv_init()` 之前也置位。 */

@@ -32,11 +32,11 @@
 ## 2 组成
 
 ```
-kernelsrc/linuxshim/include/linux/      # 13 个薄头文件，全部自研，不含 Linux 源码
+kernelsrc/linuxshim/include/linux/      # 14 个薄头文件，全部自研，不含 Linux 源码
     types.h errno.h kernel.h io.h printk.h slab.h of.h device.h
-    platform_device.h module.h clk.h gpio.h gpio/driver.h
+    platform_device.h module.h clk.h gpio.h gpio/driver.h interrupt.h
 kernelsrc/include/arkrtos_ldrv.h        # Ark 侧账本与入口（灌 arena、init、stats）
-kernelsrc/src/arkrtos_ldrv.c            # ~1200 行：arena/devres/设备树/platform/gpiolib/clk/printf
+kernelsrc/src/arkrtos_ldrv.c            # ~1500 行：arena/devres/设备树/platform/gpiolib/clk/请求中断/printf
 board/imx6ull_100ask/drvgpio_mxc.c      # 首个 Linux 写法驱动：i.MX6UL GPIO1..5（**板级**）
 ```
 
@@ -97,6 +97,8 @@ unregister`、`platform_get_resource`、`platform_get_irq`、
 `devm_ioremap_resource`/`devm_platform_ioremap_resource`、`devm_kzalloc`/
 `devm_kfree`/`devres_release_all`、`kmalloc/kzalloc/kfree`、`of_property_read_u32
 (_index)`/`of_property_read_bool`/`of_match_device`/`of_node_full_name`、
+`request_irq`/`free_irq`/`enable_irq`/`disable_irq(_nosync)`/`irq_is_requested`/
+`devm_request_irq`（挂在 `ARKRTOS_USE_IRQ` 的内核中断核心上，见 §4.2）、
 `gpiochip_add_data`/`gpiochip_remove`/`gpiochip_get_base`、`gpio_request/free/
 direction_input/direction_output/get_value/set_value/get_direction/to_irq/
 is_valid/export(_cansleep)`、`clk_get/devm_clk_get/clk_prepare_enable/
@@ -106,8 +108,9 @@ readb/writeb/setbits_le32/clrbits_le32`。
 **明确不做**（不是"还没做"，是"这一层不做"）：
 
 - `.ko` 加载 / ELF 重定位（Ark 自研 ABI，已移出范围）；
-- 中断子系统（`request_irq`、irq domain）；`gpio_to_irq` 有回调就用、没回调返回
-  `-ENOSYS`；
+- 中断子系统里**超出私有电平/边沿线**的那部分：`IRQF_SHARED`（共享线）、
+  `IRQF_ONESHOT`（threaded IRQ）、irq domain 树与中断亲和性（线性域够用，见
+  `arkrtos_irq.h` 的边界）；`gpio_to_irq` 有回调就用、没回调返回 `-ENOSYS`；
 - DMA、`regmap`、`pinctrl`、`gpiod_*` 描述符、`gpio-hog`；
 - 电源管理、`sysfs`、`debugfs`；
 - phandle / `__symbols__` / 子节点遍历；`of_property_read_u32` 只读 1 个 cell；
@@ -123,6 +126,37 @@ readb/writeb/setbits_le32/clrbits_le32`。
 
 修正为**整串精确比较**。需要匹配多个兼容串时，在驱动侧写多条 `of_device_id`，板级
 按最高优先级填一条。
+
+### 4.2 中断走内核中断核心，不是 shim 自己维护一张表
+
+`request_irq` 一族**不**在 shim 里另起一套：它们把线号挂到内核的
+`arkrtos_irq_*`（`kernelsrc/include/arkrtos_irq.h`）上，由内核找控制器、调处理器、
+统一应答。理由与结构：
+
+- **一条线只有一个答案**。shim 若自己存处理器，port 的中断入口就得知道 shim 存在，
+  等于把「驱动 → 内核」的依赖反过来；现在 port 只认 `arkrtos_irq_dispatch(iar)`，
+  shim 只是它的一个使用者。
+- **控制器是硬件事实**。GIC 作为 `arkrtos_irq_chip_t`（`base=0`、`lines=160`）由
+  A7 port 登记，`set_enabled` 复用 `a7_gic_enable_irq()`（group0 / 触发方式 / 优先级 /
+  目标核一起配），`ack` 写 `GICC_EOIR`。换 SoC 只换控制器实现，内核核心与 shim 不动。
+- **16 槽凭据表**（`s_irq_reqs[]`，键 `(irq, dev_id)`）只为满足 Linux 的配对语义：
+  `free_irq(irq, dev_id)` 的 `dev_id` 必须与申请时相同，不匹配静默返回（与 Linux 一致）。
+- **拒掉的语义要显式**：`IRQF_SHARED` → `-EINVAL`（不共享线），`IRQF_ONESHOT` →
+  `-ENOSYS`（没有 threaded IRQ），重复申请同一线 → `-EBUSY`，线号超出控制器 →
+  `-ERANGE`，没有控制器 → `-ENODEV`。不把「做不到」静默退化成「当私有线用」。
+- **`devm_request_irq` 用另一张表**（`struct device` 的 `res_irq[4]`）：`res[]` 的项
+  卸载时是 `kfree`，中断要 `free_irq(irq, dev_id)`，混表就得加类型字段。卸载顺序
+  必须是**先摘中断、再放内存**（`arkrtos_ldrv_devres_release_all()` 的第一步），
+  反了处理器会踩已释放内存。
+- **`ARKRTOS_USE_LINUX_DRV=1` 强制 `ARKRTOS_USE_IRQ=1`**：`arkrtos_config.h` 的
+  `#error` 与 `Kconfig.features` 的 `depends on` 双重拦。没有中断核心时
+  `request_irq` 只剩 `-ENOSYS`，那是「接口在、语义不在」。
+
+实测读数（`IRQ=1`，见 [QEMU模拟器移植与验证](QEMU模拟器移植与验证.md)）：内核侧
+`[IRQ] PASS` 与 `stats ... dispatches=5 handled=4 unclaimed=1`；shim 侧宿主用例
+`test_ldrv_host.c` 的中断段验了申请/配对/嵌套/自动回卷/stats。**GICv2 的 SGI 是
+RAO/WI（永远使能、软件屏蔽无效）**这一条是硬件事实，因此屏蔽语义不在目标上验，
+改由假控制器在宿主用例里验。
 
 ## 5 开关与构建
 
@@ -178,12 +212,14 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 
 1. **关档零符号**：`LDRV=0` 构建后 `arm-none-eabi-nm` 查不到任何 shim 符号；
 2. **开关一致**：`features.h` 默认 0 与 `Kconfig.features` 同名项同时存在；
-3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：190 条断言，覆盖 arena
+3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：227 条断言，覆盖 arena
    （首次适配/拆分/前后合并/耗尽/复用清零）、devres（登记/逆序回卷/表满/外部指针
    拒绝）、设备树（存在/缺失/长度不足/index/bool/整串 compatible/name 兜底）、
    platform（重名/表满/无 probe/匹配与探测/探测失败记账/资源与 IRQ/注销）、gpiolib
    （base 自动分配/区间重叠/编号边界/重复请求/未请求拒绝/方向语义/无回调
-   `-ENOSYS`/chip 注销清账）、`printf`（`%08x`/`%08lx`/`%-8s`/`%08d` 符号位/
+   `-ENOSYS`/chip 注销清账）、**中断**（`request_irq` 参数校验/重复线 `-EBUSY`/
+   真分发/无人认领仍应答/嵌套开关/凭据配对/`free_irq` 误配静默/devm 自动摘线/
+   无控制器 `-ENODEV`）、`printf`（`%08x`/`%08lx`/`%-8s`/`%08d` 符号位/
    `%p`/`%%`/行尾只补一个换行）；
 4. **QEMU 逐行对账**：5 路探测基址从 `board/imx6ull_100ask/arkrtos_board.c` 的
    `IMX6UL_GPIO_BASE(n)` / `IMX6UL_GPIO_NUM` 求出、每控制器线数从
@@ -223,8 +259,8 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 - **仿真边界**：QEMU 的 `imx.gpio` 只有 0x20 字节窗口、没有 DR_SET、不回灌 PSR、
   不实现中断。这些是实测事实，门禁按它们判；真机上要再核一遍 DR 读回与中断路径。
 - **只做了 GPIO 一个驱动**：`gpio-mxc` 是第一个，说明"Linux 写法能落地"；uart/
-  i2c/spi 之类要等各自的总线 shim（`i2c_adapter`/`spi_controller`）与中断，
-  目前在 `docs/欠账盘点.md` 里单列。
+  i2c/spi 之类要等各自的总线 shim（`i2c_adapter`/`spi_controller`）——中断这一条
+  已经不挡路了（§4.2），其余在 `docs/欠账盘点.md` 里单列。
 - **LA64**：设备树将来若开 `ARKRTOS_USE_FDT`，可由一个桥把解析出的 blob 填成同一张
   C 表，驱动一行不改；本层不依赖它。
 - **`devm_*` 只回收内存与 MMIO 登记**，没有 `devm_add_action` 之类通用析构链。

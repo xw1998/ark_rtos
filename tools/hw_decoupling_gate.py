@@ -112,6 +112,7 @@ SOC_FACT_REQUIRED = (
     "A7_RAM_BASE", "A7_RAM_END", "A7_UART1_BASE",
     "A7_GIC_DIST_BASE", "A7_GIC_CPU_BASE",
     "A7_GPT1_BASE", "A7_GPT1_IRQ", "A7_FAULT_TAG",
+    "A7_GIC_IRQ_LINES",
 )
 # i.MX6UL 的外设基址：只能出现在板级 cfg 头里，port 目录的代码里出现即判红。
 SOC_ADDR_LITERALS = (

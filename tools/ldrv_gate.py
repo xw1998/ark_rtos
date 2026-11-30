@@ -73,6 +73,7 @@ ELF_OFF_REL = os.path.join(BUILD_OFF, "ark_imx6ull_kernel.elf")
 
 HOST_TEST_REL = os.path.join("kernelsrc", "tests", "test_ldrv_host.c")
 HOST_SRC_REL = os.path.join("kernelsrc", "src", "arkrtos_ldrv.c")
+HOST_IRQ_SRC_REL = os.path.join("kernelsrc", "src", "arkrtos_irq.c")
 HOST_INCS = [
     "-Ikernelsrc/include",
     "-Ikernelsrc/linuxshim/include",
@@ -82,6 +83,9 @@ HOST_CFLAGS = [
     "-std=gnu11",
     "-D__USE_MINGW_ANSI_STDIO=1",
     "-DARKRTOS_USE_LINUX_DRV=1",
+    # request_irq 挂在内核中断账本上（arkrtos_irq.c）；features.h 里有 #error
+    # 兜住这条依赖，宿主用例也要按同样的组合编。
+    "-DARKRTOS_USE_IRQ=1",
     "-Wall", "-Wextra", "-Werror", "-Wno-missing-field-initializers",
 ]
 
@@ -427,7 +431,7 @@ def check_switch_consistency():
 def run_host_test(cc, outdir):
     exe = os.path.join(outdir, "test_ldrv_host.exe" if os.name == "nt" else "test_ldrv_host")
     cmd = ([cc] + mingw_prefix(cc) + HOST_CFLAGS + HOST_INCS +
-           [HOST_TEST_REL, HOST_SRC_REL, "-o", exe])
+           [HOST_TEST_REL, HOST_SRC_REL, HOST_IRQ_SRC_REL, "-o", exe])
     r = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE,
                        stderr=subprocess.STDOUT, timeout=600)
     out = decode(r.stdout)

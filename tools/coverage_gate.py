@@ -185,6 +185,11 @@ CASES = [
     ("fault", "kernelsrc/tests/test_fault_host.c",
      ["kernelsrc/src/arkrtos_fault.c"],
      ["-fno-asynchronous-unwind-tables"], "FAULT-HOST OK"),
+    # 2026-11-30：内核中断核心。它刻意只用假控制器测账本语义 —— 真实投递
+    # 链路（IAR/EOIR/异常入口）在 qemu_a7_kernel_gate 的 IRQ 档里验，而
+    # 屏蔽/嵌套在 GICv2 的 SGI 上根本造不出来（SGI 是 RAO/WI）。
+    ("irq", "kernelsrc/tests/test_irq_host.c",
+     ["kernelsrc/src/arkrtos_irq.c"], ["-DARKRTOS_USE_IRQ=1"], "IRQ-HOST OK"),
     ("eset", "kernelsrc/tests/test_eset_host.c",
      ["kernelsrc/src/arkrtos_eset.c"],
      ["-DARKRTOS_USE_ESET=1", "-DARKRTOS_ESET_HOST_TEST"], "ESET-HOST OK"),

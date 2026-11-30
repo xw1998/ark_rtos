@@ -85,6 +85,8 @@ BUILD_REL = os.path.join("build", "qemu_imx6ull_ark")
 ELF_REL = os.path.join(BUILD_REL, "ark_imx6ull_kernel.elf")
 PRIV_BUILD_REL = os.path.join("build", "qemu_imx6ull_ark_priv")
 PRIV_ELF_REL = os.path.join(PRIV_BUILD_REL, "ark_imx6ull_kernel.elf")
+IRQ_ELF_REL = os.path.join("build", "qemu_imx6ull_ark_irq",
+                           "ark_imx6ull_kernel.elf")
 
 DEFAULT_ARMGCC = "D:/env/tools/gnu_gcc/arm_gcc/bin"
 QEMU_CANDIDATES = (
@@ -596,6 +598,31 @@ def _synthetic_priv(u_rounds=8, ms_base=12, drop_u=False, drop_k=False,
         lines.append("[U] round=%d mode=user ms=%d" % (r, ms + ms_base))
     return "\n".join(lines) + "\n"
 
+def _synthetic_irq(drop=(), stats=None, boot=True, banner=True, quiet=False):
+    """IRQ 档的合成日志：默认是「全中」的那份，参数用来做退化变体。"""
+    rows = []
+    if banner:
+        rows.append("[a7] irq core rc=0 lines=160")
+    if not quiet:
+        rows += [
+            "[IRQ] core max=160 attach=0",
+            "[IRQ] raise hits=1 arg=1 last=3",
+            "[IRQ] again hits=2",
+            "[IRQ] sgi_rao_wi disable=0 masked=1 hits=3",
+            "[IRQ] enable enable=0 masked=0 hits=4",
+            "[IRQ] over_enable=4294967291",
+            "[IRQ] orphan detach=0 attached=0 unclaimed+=1",
+            "[IRQ] neg range=4294967294 null=4294967295 unbound=4294967291",
+            stats or ("[IRQ] stats chips=1 lines=160 attached=0 dispatches=5 "
+                      "handled=4 unclaimed=1 bad=0 enable_fail=0"),
+            "[IRQ] PASS",
+        ]
+    rows = [r for r in rows if not any(d in r for d in drop)]
+    if boot:
+        rows.append("[ark] mcimx6ul-evk cortex-a7 bring-up")
+        rows.append("[ark] task_a=1 task_b=2 sem=3 sysclk=528000000 tick_us=500")
+    return "\n".join(rows) + "\n"
+
 def self_check():
     """判定函数必须能抓住每一类退化；写松了这里先红。"""
     if judge(_synthetic()):
@@ -667,28 +694,149 @@ def self_check():
         bad("self-check(priv): 只抓住 %d/%d 类退化，漏：%s"
             % (caught, len(priv_cases), ", ".join(missing)))
         return False
+
+    # --- IRQ 档 ---------------------------------------------------------
+    if judge_irq(_synthetic_irq()):
+        bad("self-check(irq): 好日志被判 FAIL（%s）"
+            % "; ".join(judge_irq(_synthetic_irq())))
+        return False
+    irq_cases = [
+        ("完全没有 [IRQ] 行", _synthetic_irq(quiet=True)),
+        ("GIC 没登记成控制器", _synthetic_irq(banner=False)),
+        ("第一次投递没走通", _synthetic_irq(drop=("raise hits=1",))),
+        ("第二次投递丢了", _synthetic_irq(drop=("again hits=2",))),
+        ("屏蔽账本没记上 / RAO-WI 行为变了", _synthetic_irq(drop=("sgi_rao_wi",))),
+        ("复使能没回到未屏蔽", _synthetic_irq(drop=("enable enable=0",))),
+        ("enable 失衡没报 -5", _synthetic_irq(drop=("over_enable",))),
+        ("orphan 没被记成无人认领", _synthetic_irq(drop=("orphan",))),
+        ("负向三连不对", _synthetic_irq(drop=("neg range",))),
+        ("stats 行缺失", _synthetic_irq(drop=("stats chips=1",))),
+        ("dispatches 与 handled+unclaimed 不自洽",
+         _synthetic_irq(stats="[IRQ] stats chips=1 lines=160 attached=0 "
+                             "dispatches=4 handled=4 unclaimed=1 bad=0 enable_fail=0")),
+        ("unclaimed 没涨（应答没做）",
+         _synthetic_irq(stats="[IRQ] stats chips=1 lines=160 attached=0 "
+                             "dispatches=4 handled=4 unclaimed=0 bad=0 enable_fail=0")),
+        ("自证段自己判 FAIL", _synthetic_irq(drop=("[IRQ] PASS",))),
+        ("IRQ 段之后内核卡死", _synthetic_irq(boot=False)),
+    ]
+    irq_caught = sum(1 for _, text in irq_cases if judge_irq(text))
+    if irq_caught != len(irq_cases):
+        missing = [n for n, text in irq_cases if not judge_irq(text)]
+        bad("self-check(irq): 只抓住 %d/%d 类退化，漏：%s"
+            % (irq_caught, len(irq_cases), ", ".join(missing)))
+        return False
     return True
 
 
-def build(toolchain, outdir, priv=0):
+IRQ_BUILD_REL = os.path.join("build", "qemu_imx6ull_ark_irq")
+
+# [IRQ] 一档的判据。数字全部写死：它们是**契约**，不是"大概这个量级"。
+# 任何一条对不上，都说明链路上少了一跳（见 example/qemu_imx6ull_ark/main.c
+# 里 irq_demo() 的注释：哪一跳断了、读数会变成什么）。
+IRQ_EXPECT = [
+    ("core max=160 attach=0",
+     "内核账本长度与 GIC 线号条数（A7_GIC_IRQ_LINES=160）对不上，"
+     "或 attach 失败（失败时这里会是 -3/-4）"),
+    ("raise hits=1 arg=1 last=3",
+     "第一次真投递没走通：GIC 没投递 / 异常入口没分发 / 处理器没拿到正确参数"),
+    ("again hits=2",
+     "同一处理器不能被重复叫起来（要么只认第一次，要么应答没做）"),
+    ("sgi_rao_wi disable=0 masked=1 hits=3",
+     "屏蔽账本没记上（masked 应为 1），或 SGI 的 RAO/WI 行为与预期不同"),
+    ("enable enable=0 masked=0 hits=4",
+     "复使能没回到未屏蔽态，或复使能之后再收不到中断"),
+    ("over_enable=",   # 具体负值随实现，见下一条断言
+     None),
+    ("orphan detach=0 attached=0 unclaimed+=1",
+     "摘掉处理器后投递必须被记为「无人认领」且仍被应答（不吞中断）"),
+    ("stats chips=1 lines=160 attached=0",
+     "控制器/线号的账不对：应该恰好 1 个控制器、160 条线、收尾时 0 条挂着"),
+    ("[IRQ] PASS", "自证段自己判失败（前缀行里任一断言不成立）"),
+]
+
+def judge_irq(txt):
+    problems = []
+    rows = [ln.strip() for ln in txt.splitlines() if ln.strip().startswith("[IRQ]")]
+
+    if not rows:
+        return ["没有任何 [IRQ] 行（IRQ=1 档没起来，或串口读数被截断）"]
+    if not any("irq core rc=0 lines=160" in ln for ln in txt.splitlines()):
+        problems.append("没有 `[a7] irq core rc=0 lines=160`：GIC 没登记成控制器")
+
+    joined = "\n".join(rows)
+    for want, why in IRQ_EXPECT:
+        if want.startswith("[IRQ] "):
+            needle = want
+        else:
+            needle = "[IRQ] " + want
+        if needle not in joined:
+            problems.append("缺 `%s`%s" % (needle, ("：" + why) if why else ""))
+
+    # over_enable / neg 三连的负值：只认 -5 / -2 / -1 的 uint32 写法
+    if "[IRQ] over_enable=4294967291" not in joined:
+        problems.append("enable 多于 disable 必须报 -5（4294967291），否则「忘了 disable」永远看不见")
+    if "[IRQ] neg range=4294967294 null=4294967295 unbound=4294967291" not in joined:
+        problems.append("负向三连必须分别是 -2（越界）/ -1（空处理器）/ -5（未挂）")
+
+    # dispatches = handled + unclaimed：账必须自洽
+    st = [ln for ln in rows if ln.startswith("[IRQ] stats")]
+    if st:
+        kv = {}
+        for tok in st[-1].split():
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                kv[k] = v
+        try:
+            if int(kv["dispatches"]) != int(kv["handled"]) + int(kv["unclaimed"]):
+                problems.append("stats 不自洽：dispatches != handled + unclaimed")
+            if int(kv["handled"]) != 4:
+                problems.append("handled 应为 4（raise/again/rao_wi/enable 各一次），实为 %s"
+                                % kv["handled"])
+            if int(kv["unclaimed"]) != 1:
+                problems.append("unclaimed 应为 1（orphan 那一次），实为 %s" % kv["unclaimed"])
+            if int(kv["bad"]) != 0 or int(kv["enable_fail"]) != 0:
+                problems.append("bad/enable_fail 应为 0，实为 %s/%s"
+                                % (kv["bad"], kv["enable_fail"]))
+        except (KeyError, ValueError):
+            problems.append("stats 行缺字段或不是数字：%r" % st[-1])
+
+    # orphan 之后必须还能继续往下跑：SGI 是边沿型不会活锁，但「应答没做」
+    # 这类错若落在 SPI 上就是整机卡死；这里用「后面还有内核启动行」当探针。
+    idx = next((i for i, ln in enumerate(txt.splitlines())
+                if ln.strip().startswith("[IRQ] stats")), None)
+    if idx is None:
+        problems.append("没有 [IRQ] stats 行")
+    else:
+        tail = "\n".join(txt.splitlines()[idx:])
+        if "[ark] task_a=" not in tail:
+            problems.append("IRQ 段之后内核没继续启动（应答/分发可能死循环）")
+    return problems
+
+def build(toolchain, outdir, priv=0, irq=0):
     env = dict(os.environ)
     env["TOOLCHAIN"] = toolchain
     args = ["make", "-f", MAKEFILE]
     if priv:
         args += ["PRIV=1", "BUILD=" + PRIV_BUILD_REL]
+    if irq:
+        # 中断核心一档：单独一个构建目录，免得和默认档的 .o 混在一起
+        args += ["IRQ=1", "BUILD=" + IRQ_BUILD_REL]
     r = subprocess.run(args, cwd=ROOT, env=env,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                        timeout=1800)
     if r.returncode != 0:
         bad("build failed: %s" % r.stdout.decode("utf-8", "replace")[-500:])
         return None
-    elf_rel = PRIV_ELF_REL if priv else ELF_REL
+    elf_rel = IRQ_ELF_REL if irq else (PRIV_ELF_REL if priv else ELF_REL)
     elf = os.path.join(ROOT, elf_rel)
     if not os.path.isfile(elf):
         bad("build 没产出 %s" % elf_rel)
         return None
     # -kernel 只吃裸文件名：含中文的绝对路径 QEMU 打不开，所以拷进临时目录跑。
-    name = "ark_imx6ull_kernel_priv.elf" if priv else "ark_imx6ull_kernel.elf"
+    name = ("ark_imx6ull_kernel_irq.elf" if irq else
+            "ark_imx6ull_kernel_priv.elf" if priv else
+            "ark_imx6ull_kernel.elf")
     dst = os.path.join(outdir, name)
     shutil.copyfile(elf, dst)
     return dst
@@ -764,6 +912,21 @@ def main(argv):
            "(VFP ctx save), no FATAL/STK on %s"
            % (MIN_U_ROUNDS, MIN_V_ROUNDS, MIN_W_ROUNDS, MACHINE),
            tag="imx6ul-user")
+        # 档 3：IRQ=1，内核中断核心跑在真 GIC 上 —— SGI 真投递、真应答。
+        elf = build(toolchain, outdir, irq=1)
+        if not elf:
+            print("\nQEMU-A7-KERNEL-GATE FAIL (build irq)")
+            return 1
+        txt = run_qemu(qemu, outdir, "ark_imx6ull_kernel_irq.elf")
+        problems = judge_irq(txt)
+        if problems:
+            bad("serial reading: %s | got: %r"
+                % ("; ".join(problems), txt[-600:]), tag="imx6ul-irq")
+            print("\nQEMU-A7-KERNEL-GATE FAIL (reading irq)")
+            return 1
+        ok("IRQ core: GIC 登记 lines=160, SGI 真投递 hits=4/4, SGI 是 RAO/WI"
+           "（不可屏蔽，如实记）, orphan 无人认领=1 且仍应答, 段后内核继续启动",
+           tag="imx6ul-irq")
     finally:
         if args.keep:
             print("run dir kept: %s" % outdir)

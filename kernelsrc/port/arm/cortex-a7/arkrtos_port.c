@@ -72,6 +72,7 @@
 #include "arkrtos_task.h"
 #include "arkrtos_config.h"
 #include "arkrtos_cfg.h"        /* arkrtos_task_table：用户态故障回收要读 is_priv */
+#include "arkrtos_irq.h"       /* 内核中断核心：GIC 作为控制器登记，线号交给它分发 */
 #if (ARKRTOS_USE_A7_USER_FAULT == 1)
 #include "arkrtos_fault.h"     /* arkrtos_fault_record() + USGFAULT/BUSFAULT */
 #endif
@@ -209,9 +210,14 @@ static inline uint32 a7_mpidr_read(void)
 #define A7_GICD_TYPER       (*(volatile uint32 *)(A7_GIC_DIST_BASE + 0x004u))
 #define A7_GICD_IGROUPR     (*(volatile uint32 *)(A7_GIC_DIST_BASE + 0x080u))
 #define A7_GICD_ISENABLER   (*(volatile uint32 *)(A7_GIC_DIST_BASE + 0x100u))
+#define A7_GICD_ICENABLER   (*(volatile uint32 *)(A7_GIC_DIST_BASE + 0x180u))
 #define A7_GICD_ICFGR       (*(volatile uint32 *)(A7_GIC_DIST_BASE + 0xC00u))
 #define A7_GICD_IPRIORITYR  (*(volatile uint32 *)(A7_GIC_DIST_BASE + 0x400u))
 #define A7_GICD_ITARGETSR   (*(volatile uint32 *)(A7_GIC_DIST_BASE + 0x800u))
+/* 软件触发（SGI）：GICv2 规范偏移 0xF00。只有 0..15 能软件触发，目标过滤位
+ * [25:24] = 0b10 = 只给发起请求的那颗核。它只服务自检：直接调处理器不是中断，
+ * 必须让控制器真的投递一次，整条链路才算被验过。 */
+#define A7_GICD_SGIR        (*(volatile uint32 *)(A7_GIC_DIST_BASE + 0xF00u))
 
 #define A7_GICC_CTLR        (*(volatile uint32 *)(A7_GIC_CPU_BASE + 0x000u))
 #define A7_GICC_PMR         (*(volatile uint32 *)(A7_GIC_CPU_BASE + 0x004u))
@@ -1980,14 +1986,37 @@ static void a7_irq_dispatch(void)
             a7_port_tick_irqn = iar;
             a7_cntp_tval_write(s_tick_reload);   /* 重装（清 ISTATUS） */
             arkrtos_kernel_tick_handler();
+            /* 节拍线的应答在这里做一次；下面非节拍线由中断核心按认领结果应答 */
+            A7_GICC_EOIR = iar;
         }
         else
         {
-            /* 本 port 还没有别的中断源。来了就是配置错误：计数，不吞。 */
-            a7_port_spurious++;
-        }
+#if (ARKRTOS_USE_IRQ == 1)
+            /* 非节拍线交给内核中断核心：查表 → 调处理器 → 应答（chip->ack）。
+             * 返回值必须三段处理，不能合并：
+             *   HANDLED   —— 处理器认领了，核心已经 EOI，这里什么都不做；
+             *   UNHANDLED —— 线上没人、或处理器说「不是我」，核心也已 EOI，
+             *                只计数（不吞中断：应答照做，账照记）；
+             *   < 0       —— 线号越界 / 没有控制器 / 处理器自己报错。核心**没有**
+             *                应答（没有控制器就没有 ack），必须在这里补 EOI，
+             *                否则电平型中断在异常出口立刻重新挂起 = 整机卡死。 */
+            int32 rc = arkrtos_irq_dispatch(iar);
 
-        A7_GICC_EOIR = iar;
+            if(rc != ARKRTOS_IRQ_HANDLED)
+            {
+                a7_port_spurious++;
+                if(rc < 0)
+                {
+                    A7_GICC_EOIR = iar;
+                }
+            }
+#else
+            /* 中断核心关档：本 port 没有别的中断源。来了就是配置错误：
+             * 计数，不吞（照常应答）。 */
+            a7_port_spurious++;
+            A7_GICC_EOIR = iar;
+#endif
+        }
         a7_port_irq_count++;
     }
 }
@@ -2241,6 +2270,50 @@ static void a7_gic_enable_irq(uint32 irq)
     __asm__ volatile("dsb" ::: "memory");
 }
 
+
+#if (ARKRTOS_USE_IRQ == 1)
+/* ---- GIC 作为「中断核心」的一个控制器 ------------------------------------
+ * 三处都值得解释，因为它们都是「写漏了不会报错、只会静默错」的地方：
+ *   1) 使能走 a7_gic_enable_irq()：它同时配 group0 / 电平触发 / 优先级 / 目标核。
+ *      attach 一条 SGI 或 SPI 时这些配置必须一起生效，只写 ISENABLER 不够
+ *      （ICFGR 复位值是全边沿，QQMU 上只写使能位会得到「只认第一次」的线）；
+ *   2) 关闭写 ICENABLER：GICv2 的置位/清除寄存器都是**写 1 生效**，不是读改写；
+ *   3) 应答是 GICC_EOIR：它必须在处理器**之后**调用，顺序由 arkrtos_irq.c 保证，
+ *      所以这里只写寄存器 —— 不在这里判断谁认领，那是核心的账。 */
+static int32 a7_gic_irq_set_enabled(uint32 irq, int32 on)
+{
+    uint32 bit = 1u << (irq & 31u);
+
+    if(on != 0)
+    {
+        a7_gic_enable_irq(irq);
+    }
+    else
+    {
+        A7_GICD_ICENABLER = bit;
+        __asm__ volatile("dsb" ::: "memory");
+    }
+    return 0;
+}
+
+static int32 a7_gic_irq_ack(uint32 irq)
+{
+    A7_GICC_EOIR = irq;
+    return 0;
+}
+
+/* 线号条数来自板级（A7_GIC_IRQ_LINES 是 SoC 事实，见 arkrtos_a7_platform_cfg.h）；
+ * base 恒为 0：GICv2 的线号空间本来就是 0..N-1，没有「外挂控制器再往高段挂」
+ * 那种事 —— 那类级联在 GICv2 上走的是某一条 SPI 的中断处理里再分发。 */
+static const arkrtos_irq_chip_t s_a7_gic_chip = {
+    "gicv2",
+    0u,
+    A7_GIC_IRQ_LINES,
+    a7_gic_irq_set_enabled,
+    a7_gic_irq_ack
+};
+#endif /* ARKRTOS_USE_IRQ */
+
 /**
 * @brief 中断控制器初始化（内核在任务注册之后调用）
 * @details 顺序：装向量表 → 初始化 GIC → 使能通用定时器的两条 PPI。
@@ -2275,6 +2348,20 @@ void arkrtos_port_irq_init(void)
         a7_gic_enable_irq(A7_TIMER_PPI_NS);
     }
 
+#if (ARKRTOS_USE_IRQ == 1)
+    /* 把 GIC 登记成中断核心的一个控制器。失败要能看出来：-4 = 这段线号已被
+     * 别的控制器认领，-6 = 控制器表满。两种都是构建配置错误，打出来，不静默。 */
+    {
+        int32 irc = arkrtos_irq_chip_register(&s_a7_gic_chip);
+
+        a7_puts("[a7] irq core rc=");
+        a7_putu((uint32)irc);
+        a7_puts(" lines=");
+        a7_putu(A7_GIC_IRQ_LINES);
+        a7_puts("\n");
+    }
+#endif
+
     a7_puts("[a7] gic enabled, typer=");
     a7_puthex(A7_GICD_TYPER);
     a7_puts(" timer ppi=");
@@ -2284,6 +2371,25 @@ void arkrtos_port_irq_init(void)
     a7_puts(" vbar=");
     a7_puthex((uint32)(unsigned long)a7_vectors);
     a7_puts("\n");
+}
+
+/**
+* @brief 软件触发一条中断线（GICv2 SGI，见 arkrtos_hal.h 的"可选能力"）
+* @details 只接受 SGI（0..15）：PPI/SPI 在 GICv2 上不能软件触发，写 SGIR 也
+*          不会让它们挂起。传别的号静默忽略 —— 这是「参数非法」，不是
+*          「中断丢了」，用它的只有自检与门禁。
+*          目标过滤位 [25:24] = 0b10（只投给发起请求的这颗核）：多核上必须写，
+*          0b00 会广播给所有核，自检会看到两倍的次数。
+*/
+void arkrtos_port_irq_inject(uint32 irq)
+{
+    if(irq >= 16u)
+    {
+        return;
+    }
+    __asm__ volatile("dsb" ::: "memory");
+    A7_GICD_SGIR = (irq & 0x0Fu) | 0x02000000u;
+    __asm__ volatile("dsb" ::: "memory");
 }
 
 __attribute__((weak)) void arkrtos_port_board_init(void)
