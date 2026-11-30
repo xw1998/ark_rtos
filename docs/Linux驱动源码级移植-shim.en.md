@@ -36,9 +36,9 @@ not driver-body changes. What a driver actually needs from the kernel is:
 ## 2 Composition
 
 ```
-kernelsrc/linuxshim/include/linux/      15 thin headers, all self-written (no Linux source)
+kernelsrc/linuxshim/include/linux/      16 thin headers, all self-written (no Linux source)
 kernelsrc/include/arkrtos_ldrv.h        Ark-side ledger and entry points
-kernelsrc/src/arkrtos_ldrv.c            ~1900 lines: arena/devres/DT/platform/gpiolib/gpiod/clk/irq/printf
+kernelsrc/src/arkrtos_ldrv.c            ~2100 lines: arena/devres/DT/platform/gpiolib/gpiod/regmap/clk/irq/printf
 board/imx6ull_100ask/drvgpio_mxc.c     first Linux-style driver: i.MX6UL GPIO1..5 (board-level)
 
 **Why the chip driver is not under `kernelsrc/src/`**: every example Makefile picks up
@@ -106,15 +106,19 @@ get_optional/get_index_optional`, `gpiod_put`, `devm_gpiod_get(...)`,
 `devm_gpiod_put`, `gpiod_direction_input/output`, `gpiod_get_value(_cansleep)`/
 `gpiod_get_raw_value(_cansleep)`, `gpiod_set_value(_cansleep)`/
 `gpiod_set_raw_value(_cansleep)`, `gpiod_to_irq`/`gpiod_is_active_low`/
-`gpiod_cansleep`/`gpiod_count` (see 4.3), `clk_*`, `printk`/`pr_*`/`dev_*`,
+`gpiod_cansleep`/`gpiod_count` (see 4.3), the **register map** `regmap_init_mmio`/
+`devm_regmap_init_mmio`/`regmap_exit`/`regmap_read`/`regmap_write`/
+`regmap_update_bits`/`regmap_bulk_read`/`regmap_bulk_write` (see 4.4), `clk_*`,
+`printk`/`pr_*`/`dev_*`,
 `readl/writel/readb/writeb/setbits_le32/clrbits_le32`.
 
 **Explicit non-goals:** `.ko` loading / ELF relocation; the part of the interrupt
 subsystem **beyond private level/edge lines** — `IRQF_SHARED`, `IRQF_ONESHOT`
 (threaded IRQ), irq-domain trees and affinity (the linear domain suffices, see
 `arkrtos_irq.h`); `gpio_to_irq` returns `-ENOSYS` without a callback;
-DMA, `regmap`, `pinctrl`, `gpio-hog`, `gpiod_get_array`/`gpiod_set_debounce`;
-power management,
+DMA, `pinctrl`, `gpio-hog`, `gpiod_get_array`/`gpiod_set_debounce`; regmap's
+register cache (regcache), `regmap_field`/`regmap_irq`/`regmap_bus`, I2C/SPI
+backends, `regmap_read_poll_timeout` (see 4.4); power management,
 `sysfs`, `debugfs`; phandle / child-node traversal (1-cell `of_property_read_u32`
 only); dynamic heap growth (a fixed 4 KB link-time arena, non-sleeping, `GFP_*`
 ignored).
@@ -196,6 +200,33 @@ Hard rules:
   `-ENOMEM`; invalid flags → `-EINVAL`; released descriptor → `-EBADF` (hence
   `EBADF 9` was added to `errno.h`).
 
+### 4.4 regmap: MMIO-only "base + address policy + value width"
+
+`regmap_init_mmio(dev, base, cfg)` / `devm_regmap_init_mmio`; the base is passed
+in by the driver and the layer knows no chip, so a new SoC changes only the base.
+
+- **`reg_bits` accepts 32 only**: an MMIO register address is a **byte offset**;
+  8/16-bit address buses are meaningless here, anything else is `-EINVAL`.
+  `val_bits` accepts 8/16/32 (`readb/readw/readl`).
+- **`reg_stride`** 0 means 1; byte offset = `reg × stride`, same as Linux
+  (consecutive 32-bit registers need `reg_stride = 4`).
+- **`max_register` is checked against the register number** (not the byte
+  offset), out of range -> `-EIO`; 0 means unbounded.
+- **`read_flag_mask`/`write_flag_mask` are OR'd into the register address**,
+  matching Linux MMIO semantics.
+- **Access filters**: `readable_reg`/`writeable_reg` returning false -> `-EIO`.
+- **No register cache**: `volatile_reg`/`precious_reg` are accepted but unused —
+  every read hits real hardware, always semantically right, only slower.
+- **`regmap_update_bits`** reads, changes only masked bits, and **skips the write
+  when the value is unchanged**.
+- **`regmap_bulk_read/write`** go register by register through
+  `regmap_read/write`, packed by `val_bits` (`u8[]`/`u16[]`/`u32[]`), reg +1 per
+  element (times stride).
+- **`devm_regmap_init_mmio` reuses `dev->res[]`**: `regmap_exit()` is exactly
+  `kfree(map)`, so no fourth table; table full -> `-ENOMEM`.
+- **Not done**: regcache, `regmap_field`/`regmap_irq`/`regmap_bus`, I2C/SPI
+  backends, `regmap_read_poll_timeout`.
+
 ## 5 Switch and build
 
 `ARKRTOS_USE_LINUX_DRV`, default **0** (`arkrtos_features.h` + `Kconfig.features`).
@@ -240,6 +271,17 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [GPIOD] devm_requests=1
 [GPIOD] devm_after_release=0
 [GPIOD] PASS
+[REGMAP] init_err=0
+[REGMAP] read_gdir=0
+[REGMAP] write_bit5=0
+[REGMAP] gdir_bit5_set=32
+[REGMAP] update_clr=0
+[REGMAP] gdir_bit5_clr=0
+[REGMAP] oob=-5
+[REGMAP] devm_err=0
+[REGMAP] devm_used=1
+[REGMAP] devm_after=0
+[REGMAP] PASS
 ```
 
 `devres=10` (not 11) proves the failed probe's single allocation was unwound;
@@ -249,20 +291,24 @@ driver guess; `out_low_raw=1`/`out_low_logic=0` and `set1_raw=0`/`set1_logic=1`
 show logical and physical levels stay opposite on an active-low line;
 `noent=-2` is `-ENOENT` rather than NULL; `requests_after_put=0` and
 `devm_after_release=0` show gpiod shares the ledger and devm release drops the
-line.
+line. In the `[REGMAP]` block, `gdir_bit5_set=32` shows write-through (no
+register cache), `gdir_bit5_clr=0` shows `update_bits` touches only masked bits,
+`oob=-5` shows an out-of-range register number is `-EIO` instead of reaching
+hardware, and `devm_used=1`/`devm_after=0` show the devm map lives in `res[]`
+and is dropped by `release_all`.
 
 ## 7 Gate `tools/ldrv_gate.py`
 
 Four parts, all required: (1) `LDRV=0` has **zero** shim symbols under `nm`;
 (2) switch default 0 consistent between `features.h` and `Kconfig`; (3) host test
-`test_ldrv_host.c` — **296** assertions across arena/devres/device-tree/platform/
-gpiolib/gpiod/interrupt/printf; (4) QEMU line-by-line reconciliation — 5 controller bases derived
+`test_ldrv_host.c` — **370** assertions across arena/devres/device-tree/platform/
+gpiolib/gpiod/interrupt/printf/regmap; (4) QEMU line-by-line reconciliation — 5 controller bases derived
 from `IMX6UL_GPIO_BASE(n)`/`IMX6UL_GPIO_NUM`, lines-per-controller from
 `MXC_GPIO_NR_LINES` (no hard-coded constants), plus the negative probe `rc=-5`,
-gpiolib readouts, the `heap_used=440 peak=480 devres=10` ledger, 15 `[GPIOD]`
-readouts and both `PASS` lines, with no `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`. The
-gate carries a `self_check()` that fails if any of 15 bad-log mutations goes
-uncaught. It registers as `ci_gate`'s
+gpiolib readouts, the `heap_used=440 peak=480 devres=10` ledger, 15 `[GPIOD]` +
+11 `[REGMAP]` readouts and all three `PASS` lines, with no `FAIL`/`A7 FATAL`/
+`A7 FAULT`/`STK`. The gate carries a `self_check()` that fails if any of 19
+bad-log mutations goes uncaught. It registers as `ci_gate`'s
 `ldrv` item.
 
 A second gate, **`tools/hw_decoupling_gate.py`** (`hw-decoupling` in `ci_gate`),
@@ -281,7 +327,8 @@ board header at all.
 comma-splitting `compatible`; writing 0x24 (DR_SET does not exist here, window is
 0x20 bytes); `get` reading PSR (always 0 in emulation); `MAX_CHIP=4` (i.MX6UL has
 5 controllers); `platform_device_register` overwriting `dev.init_name`; reversed
-`get_direction` semantics; `%08lx` printed verbatim before the formatter rewrite.
+`get_direction` semantics; `%08lx` printed verbatim before the formatter rewrite;
+a regmap probe on DR (QEMU mixes GDIR/PSR into DR reads, so GDIR is used).
 
 ## 9 Boundaries and follow-ups
 

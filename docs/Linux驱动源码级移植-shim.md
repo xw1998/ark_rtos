@@ -32,11 +32,12 @@
 ## 2 组成
 
 ```
-kernelsrc/linuxshim/include/linux/      # 15 个薄头文件，全部自研，不含 Linux 源码
+kernelsrc/linuxshim/include/linux/      # 16 个薄头文件，全部自研，不含 Linux 源码
     types.h errno.h kernel.h io.h printk.h slab.h of.h device.h
-    platform_device.h module.h clk.h gpio.h gpio/driver.h gpio/consumer.h interrupt.h
+    platform_device.h module.h clk.h gpio.h gpio/driver.h gpio/consumer.h
+    interrupt.h regmap.h
 kernelsrc/include/arkrtos_ldrv.h        # Ark 侧账本与入口（灌 arena、init、stats）
-kernelsrc/src/arkrtos_ldrv.c            # ~1900 行：arena/devres/设备树/platform/gpiolib/gpiod/clk/请求中断/printf
+kernelsrc/src/arkrtos_ldrv.c            # ~2100 行：arena/devres/设备树/platform/gpiolib/gpiod/regmap/clk/请求中断/printf
 board/imx6ull_100ask/drvgpio_mxc.c      # 首个 Linux 写法驱动：i.MX6UL GPIO1..5（**板级**）
 ```
 
@@ -106,7 +107,10 @@ get_index_optional`、`gpiod_put`、`devm_gpiod_get/get_index/get_optional/
 get_index_optional`、`devm_gpiod_put`、`gpiod_direction_input/output`、
 `gpiod_get_value(_cansleep)`/`gpiod_get_raw_value(_cansleep)`、`gpiod_set_value
 (_cansleep)`/`gpiod_set_raw_value(_cansleep)`、`gpiod_to_irq`/`gpiod_is_active_low`/
-`gpiod_cansleep`/`gpiod_count`（见 §4.3）、`clk_get/devm_clk_get/clk_prepare_enable/
+`gpiod_cansleep`/`gpiod_count`（见 §4.3）、**寄存器映射** `regmap_init_mmio`/
+`devm_regmap_init_mmio`/`regmap_exit`/`regmap_read`/`regmap_write`/
+`regmap_update_bits`/`regmap_bulk_read`/`regmap_bulk_write`（见 §4.4）、
+`clk_get/devm_clk_get/clk_prepare_enable/
 clk_disable_unprepare/clk_get_rate`、`printk`/`pr_*`/`dev_*`、`readl/writel/
 readb/writeb/setbits_le32/clrbits_le32`。
 
@@ -116,7 +120,9 @@ readb/writeb/setbits_le32/clrbits_le32`。
 - 中断子系统里**超出私有电平/边沿线**的那部分：`IRQF_SHARED`（共享线）、
   `IRQF_ONESHOT`（threaded IRQ）、irq domain 树与中断亲和性（线性域够用，见
   `arkrtos_irq.h` 的边界）；`gpio_to_irq` 有回调就用、没回调返回 `-ENOSYS`；
-- DMA、`regmap`、`pinctrl`、`gpio-hog`、`gpiod_get_array`/`gpiod_set_debounce`；
+- DMA、`pinctrl`、`gpio-hog`、`gpiod_get_array`/`gpiod_set_debounce`；
+- regmap 的寄存器缓存（regcache）、`regmap_field`/`regmap_irq`/`regmap_bus`、
+  I2C/SPI 总线后端、`regmap_read_poll_timeout` 一族（见 §4.4）；
 - 电源管理、`sysfs`、`debugfs`；
 - phandle / `__symbols__` / 子节点遍历；`of_property_read_u32` 只读 1 个 cell；
 - 动态内存增长（arena 是链接期定长 4 KB，不允许睡眠，`GFP_*` 被忽略）。
@@ -195,6 +201,44 @@ Linux 4.5+ 的驱动只该用 `gpiod_*`：拿描述符，方向、电平、activ
   `-ENODEV`；描述符池耗尽 → `-ENOMEM`；无效 flags → `-EINVAL`；已释放的描述符 →
   `-EBADF`（`errno.h` 为此补了 `EBADF 9`）。
 
+### 4.4 regmap：只做 MMIO 的「基址 + 地址策略 + 值位宽」
+
+```c
+struct regmap_config {
+    const char *name;
+    unsigned int reg_bits, val_bits, reg_stride, max_register;
+    unsigned int read_flag_mask, write_flag_mask;
+    bool (*readable_reg)(struct device *, unsigned int);
+    bool (*writeable_reg)(struct device *, unsigned int);
+    bool (*volatile_reg)(struct device *, unsigned int);
+    bool (*precious_reg)(struct device *, unsigned int);
+};
+```
+
+- **只做 MMIO**：`regmap_init_mmio(dev, base, cfg)` / `devm_regmap_init_mmio`。基址由驱动
+  传进来，本层不认识任何芯片；换 SoC 只换基址，等价于 Linux 的 `devm_regmap_init_mmio`。
+- **`reg_bits` 只接受 32**：MMIO 的寄存器地址是**字节偏移**，8/16 位地址总线在这一层没有
+  意义；传别的值 `-EINVAL`，不假装能编址。`val_bits` 只接受 8/16/32，对应 `readb/readw/
+  readl`。
+- **`reg_stride`**：0 视为 1；字节偏移 = `寄存器号 × stride`，与 Linux 同口径（32 位值宽
+  的连续寄存器要靠 `reg_stride = 4` 才落到相邻 4 字节）。
+- **`max_register` 按寄存器号检查**（不是字节偏移），超出 `-EIO`。`0` 表示不设上界。
+- **`read_flag_mask` / `write_flag_mask` 或进寄存器地址**：`offset = reg × stride | mask`，
+  与 Linux 的 MMIO 语义一致（用来表达「读地址 bit7 置位」这类总线约定）。
+- **访问过滤**：`readable_reg`/`writeable_reg` 返回 false → `-EIO`，与 Linux 一致；静默放行
+  会把非法访问落到硬件上。
+- **没有寄存器缓存**：`volatile_reg`/`precious_reg` 只接受、不参与判断 —— 每次读都是真硬件，
+  语义始终正确，只是慢。头注释里写明：要 regcache 就得处理「写后缓存与硬件不一致」的一堆
+  规则，这一层宁慢不乱。
+- **`regmap_update_bits`**：读回 → 只改掩码位 → **值没变就不写**（省一次 MMIO，语义不变，
+  与 Linux 相同）。
+- **`regmap_bulk_read/write`**：逐寄存器走 `regmap_read/write`，按 `val_bits` 宽度紧排
+  （`u8[]`/`u16[]`/`u32[]`），寄存器号逐个 +1（再乘 stride）。
+- **`devm_regmap_init_mmio` 复用 `dev->res[]`**：`regmap_exit()` 就是 `kfree(map)`，与 `res[]`
+  的卸载动作完全一致，因此不为 regmap 再开第四张表；表满 `-ENOMEM`。
+- **不做的**：regcache、`regmap_field`/`regmap_irq`/`regmap_bus`、I2C/SPI 后端、
+  `regmap_read_poll_timeout`（超时轮询该由驱动自己按需写，不塞进这一层）。
+
 ## 5 开关与构建
 
 - 开关：`ARKRTOS_USE_LINUX_DRV`，**默认 0**（`kernelsrc/include/arkrtos_features.h`
@@ -246,6 +290,17 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [GPIOD] devm_requests=1
 [GPIOD] devm_after_release=0
 [GPIOD] PASS
+[REGMAP] init_err=0
+[REGMAP] read_gdir=0
+[REGMAP] write_bit5=0
+[REGMAP] gdir_bit5_set=32
+[REGMAP] update_clr=0
+[REGMAP] gdir_bit5_clr=0
+[REGMAP] oob=-5
+[REGMAP] devm_err=0
+[REGMAP] devm_used=1
+[REGMAP] devm_after=0
+[REGMAP] PASS
 ```
 
 读法：
@@ -263,6 +318,10 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 | `set1_raw=0` / `set1_logic=1` | 写逻辑 1 落成 raw=0，逻辑/物理必须相反 |
 | `noent=-2` | 属性缺失是 `-ENOENT`，不返回 NULL 让驱动空指针 |
 | `requests_after_put=0` / `devm_after_release=0` | gpiod 与 legacy 共用记账；devm 由卸载路径放线 |
+| `gdir_bit5_set=32` | 写 GDIR bit5 后读回仍是 32：写穿透，没有寄存器缓存 |
+| `gdir_bit5_clr=0` | `regmap_update_bits` 只清掩码位，其余位不动 |
+| `oob=-5` | 寄存器号 0x10 > `max_register` 0x08 → `-EIO`，越界不落到硬件 |
+| `devm_used=1` / `devm_after=0` | `devm_regmap_init_mmio` 登记进 `res[]`，release_all 后归零 |
 
 ## 7 门禁 `tools/ldrv_gate.py`
 
@@ -270,7 +329,7 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 
 1. **关档零符号**：`LDRV=0` 构建后 `arm-none-eabi-nm` 查不到任何 shim 符号；
 2. **开关一致**：`features.h` 默认 0 与 `Kconfig.features` 同名项同时存在；
-3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：296 条断言，覆盖 arena
+3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：370 条断言，覆盖 arena
    （首次适配/拆分/前后合并/耗尽/复用清零）、devres（登记/逆序回卷/表满/外部指针
    拒绝）、设备树（存在/缺失/长度不足/index/bool/整串 compatible/name 兜底）、
    platform（重名/表满/无 probe/匹配与探测/探测失败记账/资源与 IRQ/注销）、gpiolib
@@ -280,18 +339,23 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
    无控制器 `-ENODEV`）、**gpiod**（两格解析/极性/逻辑与 raw 相反/legacy 撞车
    `-EBUSY`/put 后 `-EBADF`/索引与越界/`gpiod_count`/optional 折 NULL/`-ENODEV`/
    半格 `-ENOENT`/超长 con_id `-EINVAL`/未知 flags 回卷/池耗尽 `-ENOMEM`/devm 自动
-   放线与显式 `devm_gpiod_put`）、`printf`（`%08x`/`%08lx`/`%-8s`/`%08d` 符号位/
+   放线与显式 `devm_gpiod_put`）、**regmap**（32/16/8 位值宽往返、stride 与
+   max_register 上界、flag mask 或进地址、readable/writeable 过滤、update_bits 掩码与
+   无变化不写、bulk 紧排与越界、null/非法配置拒绝、devm 登记与表满 `-ENOMEM`）、
+   `printf`（`%08x`/`%08lx`/`%-8s`/`%08d` 符号位/
    `%p`/`%%`/行尾只补一个换行）；
 4. **QEMU 逐行对账**：5 路探测基址从 `board/imx6ull_100ask/arkrtos_board.c` 的
    `IMX6UL_GPIO_BASE(n)` / `IMX6UL_GPIO_NUM` 求出、每控制器线数从
    `MXC_GPIO_NR_LINES` 求出，不抄常数；外加负向探测 `rc=-5`、gpiolib 读数、账本
-   行（`heap_used=440 peak=480 devres=10`）、15 行 `[GPIOD]` 读数与两个 `PASS`，且不得出现
+   行（`heap_used=440 peak=480 devres=10`）、15 行 `[GPIOD]` + 11 行 `[REGMAP]` 读数与
+   三个 `PASS`，且不得出现
    `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`。
 
-门禁自带 `self_check()`：合成一份好日志必须全过；15 类坏日志（缺 `[LDRV] PASS`、
+门禁自带 `self_check()`：合成一份好日志必须全过；19 类坏日志（缺 `[LDRV] PASS`、
 基址错、探测数错、devres 未回卷、heap 数错、errno 错、编号边界错、to_irq 假支持、
 负向 rc 错、漏进 `FAIL`、漏进 `A7 FATAL`、gpiod to_irq 假支持、gpiod noent 错、
-gpiod 请求泄漏、缺 `[GPIOD] PASS`）必须各自被抓到 —— 判据退化了要当场暴露。
+gpiod 请求泄漏、缺 `[GPIOD] PASS`、regmap 越界放行、regmap 读到缓存而非硬件、
+   regmap devm 泄漏、缺 `[REGMAP] PASS`）必须各自被抓到 —— 判据退化了要当场暴露。
 
 它登记为 `ci_gate` 的 `ldrv` 项。
 
@@ -315,6 +379,9 @@ gpiod 请求泄漏、缺 `[GPIOD] PASS`）必须各自被抓到 —— 判据退
    返回；订正为 `(GDIR & BIT) ? 0 : 1`。
 7. **`%08lx` 原样输出** → 格式化器重写，支持 `0`/`-` 标志与十进制宽度（`%08d` 的
    `-5` → `-0000005`）。
+8. **regmap 探针用 DR 读回** → QEMU 的 `imx.gpio` 读 DR 会按 GDIR 混算 PSR（输入脚读回
+   pad 状态），写进去的 bit 读不回来；改用 GDIR（纯状态寄存器）当被测寄存器，并在用例
+   代码里写明原因（§4.4 / §6）。
 
 ## 9 边界与后续
 

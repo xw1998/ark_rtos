@@ -49,6 +49,7 @@
 #include <linux/gpio/consumer.h> /* 描述符 API：gpiod_get / get_value / set_value */
 #include <linux/device.h>        /* struct device：属性挂在 dev.of_node 上 */
 #include <linux/of.h>            /* 静态 device_node / ldrv_property */
+#include <linux/regmap.h>        /* 寄存器映射：regmap_read / write / update_bits */
 #endif
 
 /* A-profile 的软件帧是 64 字节整帧（16 字），一个任务 2 KB 与其它 QEMU 目标
@@ -1213,6 +1214,110 @@ static void gpiod_demo(void)
         arkrtos_board_puts("[GPIOD] FAIL\n");
     }
 }
+
+/* ============================================================
+ * regmap（MMIO 寄存器映射）的端到端读数（[REGMAP] 行）
+ * @details 判据在 tools/ldrv_gate.py 的 REGMAP 段里逐条对账。用 GPIO1 的
+ *          寄存器窗口（0x0209C000，QEMU imx.gpio 32 字节）当被测硬件：
+ *          - 同一份代码只换 `base` 就能指向任意片内外设，本层不认识芯片；
+ *          - 写 DR → 读回必须一致，update_bits 只动掩码位（读真硬件，
+ *            没有寄存器缓存，所以读回值就是硬件当前值）；
+ *          - 寄存器号超过 max_register 必须 -EIO（10 = 0x0A > 0x08）；
+ *          - devm 走 res[]，release_all 之后 devres_live 回 0。
+ *          跑完把 DR 恢复成进来时的值，不污染后续段。
+ * ============================================================ */
+static void regmap_kv(const char *key, int32 value)
+{
+    arkrtos_board_puts("[REGMAP] ");
+    arkrtos_board_puts(key);
+    arkrtos_board_putc('=');
+    if(value < 0)
+    {
+        arkrtos_board_putc('-');
+        arkrtos_board_putu((uint32)(-value));
+    }
+    else
+    {
+        arkrtos_board_putu((uint32)value);
+    }
+    arkrtos_board_putc('\n');
+}
+
+static void regmap_demo(void)
+{
+    uint32 *base = (uint32 *)0x0209C000u;   /* GPIO1 DR/GDIR/PSR：读走 readl */
+    struct regmap_config cfg = { 0 };
+    struct regmap *m;
+    struct device dev = { 0 };
+    unsigned int old_dr = 0u;
+    unsigned int v = 0u;
+    int32 rc;
+    int32 bad = 0;
+
+    cfg.name = "gpio1-regmap";
+    cfg.reg_bits = 32;
+    cfg.val_bits = 32;
+    cfg.max_register = 0x08u;   /* DR(0x00) / GDIR(0x04) / PSR(0x08) */
+
+    m = regmap_init_mmio((struct device *)0, (void __iomem *)base, &cfg);
+    regmap_kv("init_err", IS_ERR(m) ? (int32)PTR_ERR(m) : 0);
+    if(IS_ERR(m))
+    {
+        arkrtos_board_puts("[REGMAP] FAIL\n");
+        return;
+    }
+
+    /* 用 GDIR（0x04）当被测寄存器：QEMU 的 imx.gpio 里 GDIR 是纯读写状态
+     * 寄存器，而 DR 读回会被 GDIR/PSR 混算（输入脚读回 PSR），不适合当
+     * "写什么读什么"的探针。写后恢复，不改变后续段的引脚方向账本。 */
+    rc = regmap_read(m, 0x04u, &old_dr);
+    regmap_kv("read_gdir", rc);
+    if(rc != 0) { bad = 1; }
+
+    /* 写 GDIR 的 bit5 → 读回一致（写穿透，没有寄存器缓存） */
+    rc = regmap_write(m, 0x04u, old_dr | 0x20u);
+    regmap_kv("write_bit5", rc);
+    if(rc != 0) { bad = 1; }
+    rc = regmap_read(m, 0x04u, &v);
+    regmap_kv("gdir_bit5_set", (int32)(v & 0x20u));
+    if((rc != 0) || ((v & 0x20u) == 0u)) { bad = 1; }
+
+    /* update_bits 清掉 bit5，其余位不动 */
+    rc = regmap_update_bits(m, 0x04u, 0x20u, 0u);
+    regmap_kv("update_clr", rc);
+    if(rc != 0) { bad = 1; }
+    rc = regmap_read(m, 0x04u, &v);
+    regmap_kv("gdir_bit5_clr", (int32)(v & 0x20u));
+    if((rc != 0) || ((v & 0x20u) != 0u)) { bad = 1; }
+
+    /* 越界：寄存器号 0x10 > max_register 0x08 → -EIO */
+    rc = regmap_read(m, 0x10u, &v);
+    regmap_kv("oob", rc);
+    if(rc != -5) { bad = 1; }
+
+    /* 恢复 GDIR */
+    (void)regmap_write(m, 0x04u, (unsigned int)old_dr);
+    regmap_exit(m);
+
+    /* devm：登记进 res[]，release_all 后 devres_live 回 0 */
+    dev.init_name = "regmap-demo";
+    m = devm_regmap_init_mmio(&dev, (void __iomem *)base, &cfg);
+    regmap_kv("devm_err", IS_ERR(m) ? (int32)PTR_ERR(m) : 0);
+    if(IS_ERR(m)) { bad = 1; }
+    regmap_kv("devm_used", (int32)arkrtos_ldrv_devres_used(&dev));
+    arkrtos_ldrv_devres_release_all(&dev);
+    regmap_kv("devm_after", (int32)arkrtos_ldrv_devres_used(&dev));
+    if(arkrtos_ldrv_devres_used(&dev) != 0u) { bad = 1; }
+
+    if(bad == 0)
+    {
+        arkrtos_board_puts("[REGMAP] PASS\n");
+    }
+    else
+    {
+        arkrtos_board_puts("[REGMAP] FAIL\n");
+    }
+}
 #endif /* ARKRTOS_USE_LINUX_DRV */
 
 #if (ARKRTOS_USE_IRQ == 1)
@@ -1557,6 +1662,7 @@ int main(void)
      * 板级已在 arkrtos_dev_board_init() 里登记好 platform 设备。 */
     ldrv_demo();
     gpiod_demo();
+    regmap_demo();
 #endif
 
 #if (ARKRTOS_USE_IRQ == 1)

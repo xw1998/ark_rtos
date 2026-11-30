@@ -32,6 +32,7 @@
 #include <linux/module.h>
 #include <linux/interrupt.h>
 #include <linux/gpio/consumer.h>
+#include <linux/regmap.h>
 #include "arkrtos_irq.h"
 #include <stdarg.h>
 
@@ -1601,6 +1602,256 @@ int gpiod_count(struct device *dev, const char *con_id)
         return -ENOENT;
     }
     return (int)(p->len / 8u);   /* 两格 u32 一个描述符 */
+}
+
+/* ============================================================
+ * 六点七、regmap：MMIO 寄存器映射
+ * @details 只做「基址 + 地址策略 + 值位宽」这一件事。基址由驱动传进来，
+ *          本层不认识任何芯片；地址策略（stride / max_register / R/W 标志位）
+ *          与值位宽全部来自 `struct regmap_config`，因此换 SoC 时驱动只换基址。
+ *
+ *          为什么没有寄存器缓存：Linux 的 regcache 是性能设施。没有它，每次
+ *          `regmap_read` 读到的都是硬件当前值，语义仍然正确；有了它反而要处
+ *          理"写后缓存与硬件不一致"的一堆规则。这一层宁慢不乱，边界写进
+ *          `linux/regmap.h` 的头注释，驱动作者一眼能看到。
+ * ============================================================ */
+
+struct regmap {
+    void __iomem         *base;
+    struct device        *dev;
+    struct regmap_config  cfg;
+};
+
+/* 寄存器号 → 字节偏移（含 stride 与 R/W 标志位），并做上界检查。 */
+static int ldrv_regmap_off(const struct regmap *map, unsigned int reg,
+                           unsigned int flag_mask, u32 *off)
+{
+    u64 span;
+    u32 stride;
+
+    if (map->cfg.max_register != 0u && reg > map->cfg.max_register) {
+        return -EIO;
+    }
+    stride = (map->cfg.reg_stride != 0u) ? map->cfg.reg_stride : 1u;
+    span = (u64)reg * (u64)stride;
+    if (span > 0xFFFFFFFFull) {
+        return -EIO;
+    }
+    *off = (u32)span | flag_mask;
+    return 0;
+}
+
+static struct regmap *ldrv_regmap_new(struct device *dev, void __iomem *base,
+                                      const struct regmap_config *config)
+{
+    struct regmap *map;
+    u64 span;
+    u32 stride;
+
+    if (!base || !config) {
+        return ERR_PTR(-EINVAL);
+    }
+    if (config->reg_bits != 32) {
+        return ERR_PTR(-EINVAL);   /* MMIO 的寄存器地址是字节偏移 */
+    }
+    if ((config->val_bits != 8) && (config->val_bits != 16) &&
+        (config->val_bits != 32)) {
+        return ERR_PTR(-EINVAL);
+    }
+    stride = (config->reg_stride != 0u) ? config->reg_stride : 1u;
+    span = (u64)config->max_register * (u64)stride;
+    if (span > 0xFFFFFFFFull) {
+        return ERR_PTR(-EINVAL);
+    }
+    map = kzalloc((arkrtos_uptr_t)sizeof(*map), GFP_KERNEL);
+    if (!map) {
+        return ERR_PTR(-ENOMEM);
+    }
+    map->base = base;
+    map->dev = dev;
+    map->cfg = *config;   /* 拷一份：驱动的 config 可能在栈上 */
+    return map;
+}
+
+struct regmap *regmap_init_mmio(struct device *dev, void __iomem *base,
+                                const struct regmap_config *config)
+{
+    return ldrv_regmap_new(dev, base, config);
+}
+
+struct regmap *devm_regmap_init_mmio(struct device *dev, void __iomem *base,
+                                     const struct regmap_config *config)
+{
+    struct regmap *map;
+
+    if (!dev) {
+        return ERR_PTR(-EINVAL);
+    }
+    map = ldrv_regmap_new(dev, base, config);
+    if (IS_ERR(map)) {
+        return map;
+    }
+    /* `regmap_exit()` 就是 kfree(map)，与 res[] 的卸载动作一致，所以复用
+     * 第一张 devres 表，不为 regmap 再开一张。 */
+    if (dev->res_used >= ARK_LDRV_DEVRES_MAX) {
+        kfree(map);
+        return ERR_PTR(-ENOMEM);
+    }
+    dev->res[dev->res_used].ptr = map;
+    dev->res_used++;
+    return map;
+}
+
+void regmap_exit(struct regmap *map)
+{
+    if (!map) {
+        return;
+    }
+    kfree(map);
+}
+
+int regmap_read(struct regmap *map, unsigned int reg, unsigned int *val)
+{
+    u32 off;
+    int rc;
+
+    if (!map || !val) {
+        return -EINVAL;
+    }
+    if (map->cfg.readable_reg && !map->cfg.readable_reg(map->dev, reg)) {
+        return -EIO;
+    }
+    rc = ldrv_regmap_off(map, reg, map->cfg.read_flag_mask, &off);
+    if (rc != 0) {
+        return rc;
+    }
+    switch (map->cfg.val_bits) {
+    case 8:
+        *val = (unsigned int)readb(map->base + off);
+        break;
+    case 16:
+        *val = (unsigned int)readw(map->base + off);
+        break;
+    default:
+        *val = (unsigned int)readl(map->base + off);
+        break;
+    }
+    return 0;
+}
+
+int regmap_write(struct regmap *map, unsigned int reg, unsigned int val)
+{
+    u32 off;
+    int rc;
+
+    if (!map) {
+        return -EINVAL;
+    }
+    if (map->cfg.writeable_reg && !map->cfg.writeable_reg(map->dev, reg)) {
+        return -EIO;
+    }
+    rc = ldrv_regmap_off(map, reg, map->cfg.write_flag_mask, &off);
+    if (rc != 0) {
+        return rc;
+    }
+    switch (map->cfg.val_bits) {
+    case 8:
+        writeb((u8)val, map->base + off);
+        break;
+    case 16:
+        writew((u16)val, map->base + off);
+        break;
+    default:
+        writel((u32)val, map->base + off);
+        break;
+    }
+    return 0;
+}
+
+int regmap_update_bits(struct regmap *map, unsigned int reg,
+                       unsigned int mask, unsigned int val)
+{
+    unsigned int old = 0u;
+    unsigned int next;
+    int rc;
+
+    if (!map) {
+        return -EINVAL;
+    }
+    rc = regmap_read(map, reg, &old);
+    if (rc != 0) {
+        return rc;
+    }
+    next = (old & ~mask) | (val & mask);
+    if (next == old) {
+        return 0;   /* 值没变就不写：少一次 MMIO，语义不变 */
+    }
+    return regmap_write(map, reg, next);
+}
+
+int regmap_bulk_read(struct regmap *map, unsigned int reg, void *val,
+                     arkrtos_uptr_t val_count)
+{
+    arkrtos_uptr_t i;
+    unsigned int r = reg;
+
+    if (!map || (!val && val_count != 0u)) {
+        return -EINVAL;
+    }
+    for (i = 0u; i < val_count; i++) {
+        unsigned int v = 0u;
+        int rc = regmap_read(map, r, &v);
+
+        if (rc != 0) {
+            return rc;
+        }
+        switch (map->cfg.val_bits) {
+        case 8:
+            ((u8 *)val)[i] = (u8)v;
+            break;
+        case 16:
+            ((u16 *)val)[i] = (u16)v;
+            break;
+        default:
+            ((u32 *)val)[i] = (u32)v;
+            break;
+        }
+        r++;
+    }
+    return 0;
+}
+
+int regmap_bulk_write(struct regmap *map, unsigned int reg, const void *val,
+                      arkrtos_uptr_t val_count)
+{
+    arkrtos_uptr_t i;
+    unsigned int r = reg;
+
+    if (!map || (!val && val_count != 0u)) {
+        return -EINVAL;
+    }
+    for (i = 0u; i < val_count; i++) {
+        unsigned int v;
+        int rc;
+
+        switch (map->cfg.val_bits) {
+        case 8:
+            v = (unsigned int)((const u8 *)val)[i];
+            break;
+        case 16:
+            v = (unsigned int)((const u16 *)val)[i];
+            break;
+        default:
+            v = (unsigned int)((const u32 *)val)[i];
+            break;
+        }
+        rc = regmap_write(map, r, v);
+        if (rc != 0) {
+            return rc;
+        }
+        r++;
+    }
+    return 0;
 }
 
 /* ============================================================

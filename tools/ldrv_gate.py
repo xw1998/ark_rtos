@@ -35,7 +35,8 @@ QEMU 串口逐行对账（5 路 GPIO 探测 + 负向探测 + gpiolib 读数 + �
 ----
 - 这一档只覆盖 shim 与 **一个** 真驱动（gpio-mxc）；中断子系统、DMA、regmap、
   pinctrl、sysfs 明确不做。`gpiod_*` 描述符层已落地（消费侧 API + 两格
-  `<编号,标志>` 约定），判据在 [GPIOD] 段（见 docs/Linux驱动源码级移植-shim.md）。
+  `<编号,标志>` 约定）与 regmap（MMIO 寄存器映射），判据在 [GPIOD] /
+  [REGMAP] 段（见 docs/Linux驱动源码级移植-shim.md）。
 - QEMU 的 imx GPIO 模型不实现中断（`to_irq` 走 -ENOSYS），也不把输出回灌 PSR；
   这两个边界是**实测的仿真事实**，门禁按它们判，并在文档里写清。
 - 不做 `.ko` 加载：Ark 自研 ABI，`.ko` 已移出范围。
@@ -306,6 +307,20 @@ def judge(text, geo):
     need(r"^\[GPIOD\] devm_after_release=0$", "devres release_all frees gpiod")
     need(r"^\[GPIOD\] PASS$", "GPIOD PASS")
 
+    # --- regmap（MMIO）：写穿透（无寄存器缓存）、update_bits 只动掩码位、
+    #     max_register 按寄存器号上界、devm 复用 res[] 卸载即释放 ---
+    need(r"^\[REGMAP\] init_err=0$", "regmap_init_mmio ok")
+    need(r"^\[REGMAP\] read_gdir=0$", "regmap_read ok")
+    need(r"^\[REGMAP\] write_bit5=0$", "regmap_write ok")
+    need(r"^\[REGMAP\] gdir_bit5_set=32$", "write readable back from hardware")
+    need(r"^\[REGMAP\] update_clr=0$", "regmap_update_bits ok")
+    need(r"^\[REGMAP\] gdir_bit5_clr=0$", "update_bits clears only masked bit")
+    need(r"^\[REGMAP\] oob=-5$", "reg > max_register -> -EIO")
+    need(r"^\[REGMAP\] devm_err=0$", "devm_regmap_init_mmio ok")
+    need(r"^\[REGMAP\] devm_used=1$", "devm map registered in devres")
+    need(r"^\[REGMAP\] devm_after=0$", "devres release_all drops map")
+    need(r"^\[REGMAP\] PASS$", "REGMAP PASS")
+
     # --- 任何失败/中止都不能出现 ---
     for bad_tok in ("FAIL", "A7 FATAL", "A7 FAULT", "A7 USER FAULT", "STK"):
         if bad_tok in text:
@@ -377,6 +392,20 @@ def _synthetic(geo, **over):
     ]
     if over.get("gpiod_pass", True):
         rows.append("[GPIOD] PASS")
+    rows += [
+        "[REGMAP] init_err=%d" % over.get("rm_init", 0),
+        "[REGMAP] read_gdir=%d" % over.get("rm_read", 0),
+        "[REGMAP] write_bit5=%d" % over.get("rm_write", 0),
+        "[REGMAP] gdir_bit5_set=%d" % over.get("rm_bit5", 32),
+        "[REGMAP] update_clr=%d" % over.get("rm_upd", 0),
+        "[REGMAP] gdir_bit5_clr=%d" % over.get("rm_bit5c", 0),
+        "[REGMAP] oob=%d" % over.get("rm_oob", -5),
+        "[REGMAP] devm_err=0",
+        "[REGMAP] devm_used=%d" % over.get("rm_devm", 1),
+        "[REGMAP] devm_after=%d" % over.get("rm_after", 0),
+    ]
+    if over.get("regmap_pass", True):
+        rows.append("[REGMAP] PASS")
     if over.get("extra"):
         rows.append(over["extra"])
     return "\n".join(rows) + "\n"
@@ -410,6 +439,10 @@ def self_check():
         ("gpiod noent wrong", {"gpiod_noent": 0}),
         ("gpiod request leaked", {"gpiod_req": 1}),
         ("gpiod PASS missing", {"gpiod_pass": False}),
+        ("regmap oob allowed", {"rm_oob": 0}),
+        ("regmap cached not hardware", {"rm_bit5": 0}),
+        ("regmap devm leaked", {"rm_after": 1}),
+        ("regmap PASS missing", {"regmap_pass": False}),
         ("fatal leaked", {"extra": "[A7 FATAL] dabt pc=80002260 far=0209C024"}),
     ]
     ok_all = True
@@ -563,7 +596,8 @@ def main(argv):
         ok("%d gpio controllers @ %s (probe %d ok / 1 negative-unwound), "
            "gpiolib semantics, DR-readback, heap/devres ledger, gpiod descriptors "
            "(2-cell <num,flags>, active-low logic/raw, shared ledger, devm), "
-           "[LDRV]/[GPIOD] PASS on %s"
+           "regmap MMIO (write-through, update_bits mask, max_register bound, "
+           "devm res[]), [LDRV]/[GPIOD]/[REGMAP] PASS on %s"
            % (geo["num"],
               ",".join("0x%08x" % b for b in geo["bases"]),
               geo["num"], MACHINE))

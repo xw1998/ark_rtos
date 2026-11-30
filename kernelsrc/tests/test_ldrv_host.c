@@ -47,6 +47,7 @@
 #include <linux/gpio.h>
 #include <linux/gpio/driver.h>
 #include <linux/gpio/consumer.h>
+#include <linux/regmap.h>
 #include <linux/interrupt.h>
 
 /* 内核中断账本用到的临界区：宿主上是空的（单线程） */
@@ -852,6 +853,227 @@ static void test_gpiod(void)
 }
 
 /* ------------------------------------------------------------------
+ * 六点五二、regmap（MMIO 寄存器映射）
+ * ------------------------------------------------------------------ */
+static u32 s_rm_buf[128];   /* 512 B：够 flag mask 0x80/0x40 落在界内 */
+
+static bool rm_readable(struct device *dev, unsigned int reg)
+{
+    (void)dev;
+    return reg == 0x04u;
+}
+
+static bool rm_writeable(struct device *dev, unsigned int reg)
+{
+    (void)dev;
+    return reg == 0x08u;
+}
+
+static void test_regmap(void)
+{
+    static struct device dev;
+    static struct device full;
+    struct regmap_config cfg;
+    struct regmap *m;
+    unsigned int v;
+    u32 bulk[4];
+    u8  bbulk[4];
+    int i;
+
+    CK_EQ(arkrtos_ldrv_reset(), 0, "reset before regmap tests");
+    for (i = 0; i < 128; i++) {
+        s_rm_buf[i] = 0u;
+    }
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.name = "rm32";
+    cfg.reg_bits = 32;
+    cfg.val_bits = 32;
+    cfg.max_register = 0x1Cu;
+
+    m = regmap_init_mmio((struct device *)0, (void __iomem *)(void *)s_rm_buf, &cfg);
+    ck((m != (struct regmap *)0) && !IS_ERR(m), "regmap: init 32-bit mmio");
+    CK_EQ(regmap_write(m, 0x00u, 0x12345678u), 0, "regmap: write 32-bit");
+    CK_EQ(regmap_read(m, 0x00u, &v), 0, "regmap: read 32-bit");
+    CK_EQ(v, 0x12345678u, "regmap: read back value");
+    CK_EQ(s_rm_buf[0], 0x12345678u, "regmap: write really hit MMIO");
+
+    CK_EQ(regmap_update_bits(m, 0x00u, 0xFF000000u, 0xA5000000u), 0,
+          "regmap: update_bits masked");
+    CK_EQ(regmap_read(m, 0x00u, &v), 0, "regmap: read after update");
+    CK_EQ(v, 0xA5345678u, "regmap: update keeps unmasked bits");
+    CK_EQ(regmap_update_bits(m, 0x00u, 0xFF000000u, 0xA5000000u), 0,
+          "regmap: update_bits no-op value");
+    CK_EQ(regmap_read(m, 0x00u, &v), 0, "regmap: read after no-op update");
+    CK_EQ(v, 0xA5345678u, "regmap: no-op update changes nothing");
+
+    CK_EQ(regmap_read(m, 0x20u, &v), -EIO, "regmap: reg > max_register -> -EIO");
+    CK_EQ(regmap_write(m, 0x24u, 1u), -EIO, "regmap: write oob -> -EIO");
+    CK_EQ(regmap_read(m, 0x00u, (unsigned int *)0), -EINVAL,
+          "regmap: null value pointer -> -EINVAL");
+    CK_EQ(regmap_read((struct regmap *)0, 0x00u, &v), -EINVAL,
+          "regmap: null map read -> -EINVAL");
+    CK_EQ(regmap_write((struct regmap *)0, 0x00u, 1u), -EINVAL,
+          "regmap: null map write -> -EINVAL");
+    CK_EQ(regmap_update_bits((struct regmap *)0, 0x00u, 1u, 1u), -EINVAL,
+          "regmap: null map update -> -EINVAL");
+    regmap_exit((struct regmap *)0);   /* 允许空指针 */
+
+    /* 配置校验：reg_bits 只支持 32、val_bits 只支持 8/16/32 */
+    cfg.reg_bits = 16;
+    m = regmap_init_mmio((struct device *)0, (void __iomem *)(void *)s_rm_buf, &cfg);
+    ck(IS_ERR(m), "regmap: reg_bits 16 refused");
+    CK_EQ(PTR_ERR(m), -EINVAL, "regmap: reg_bits 16 -> -EINVAL");
+    cfg.reg_bits = 32;
+    cfg.val_bits = 24;
+    m = regmap_init_mmio((struct device *)0, (void __iomem *)(void *)s_rm_buf, &cfg);
+    ck(IS_ERR(m), "regmap: val_bits 24 refused");
+    CK_EQ(PTR_ERR(m), -EINVAL, "regmap: val_bits 24 -> -EINVAL");
+    cfg.val_bits = 32;
+    m = regmap_init_mmio((struct device *)0, (void __iomem *)0, &cfg);
+    CK_EQ(PTR_ERR(m), -EINVAL, "regmap: null base -> -EINVAL");
+    m = regmap_init_mmio((struct device *)0, (void __iomem *)(void *)s_rm_buf,
+                         (const struct regmap_config *)0);
+    CK_EQ(PTR_ERR(m), -EINVAL, "regmap: null config -> -EINVAL");
+
+    /* R/W 标志位按 Linux MMIO 语义或进寄存器地址 */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.reg_bits = 32;
+    cfg.val_bits = 32;
+    cfg.max_register = 0xFFu;
+    cfg.read_flag_mask = 0x80u;
+    cfg.write_flag_mask = 0x40u;
+    m = regmap_init_mmio((struct device *)0, (void __iomem *)(void *)s_rm_buf, &cfg);
+    ck((m != (struct regmap *)0) && !IS_ERR(m), "regmap: init with flag masks");
+    CK_EQ(regmap_write(m, 0x04u, 0xCAFEBABEu), 0, "regmap: masked write");
+    CK_EQ(s_rm_buf[(0x40u | 0x04u) / 4u], 0xCAFEBABEu,
+          "regmap: write_flag_mask OR'd into address");
+    s_rm_buf[(0x80u | 0x04u) / 4u] = 0x5A5A5A5Au;
+    CK_EQ(regmap_read(m, 0x04u, &v), 0, "regmap: masked read");
+    CK_EQ(v, 0x5A5A5A5Au, "regmap: read_flag_mask OR'd into address");
+    regmap_exit(m);
+
+    /* readable_reg / writeable_reg 回调 */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.reg_bits = 32;
+    cfg.val_bits = 32;
+    cfg.max_register = 0x1Cu;
+    cfg.readable_reg = rm_readable;
+    cfg.writeable_reg = rm_writeable;
+    m = regmap_init_mmio((struct device *)0, (void __iomem *)(void *)s_rm_buf, &cfg);
+    ck((m != (struct regmap *)0) && !IS_ERR(m), "regmap: init with access filters");
+    CK_EQ(regmap_read(m, 0x00u, &v), -EIO, "regmap: unreadable reg -> -EIO");
+    CK_EQ(regmap_read(m, 0x04u, &v), 0, "regmap: readable reg ok");
+    CK_EQ(regmap_write(m, 0x04u, 1u), -EIO, "regmap: unwriteable reg -> -EIO");
+    CK_EQ(regmap_write(m, 0x08u, 0x55u), 0, "regmap: writeable reg ok");
+    regmap_exit(m);
+
+    /* reg_stride：寄存器号 × 步长 = 字节偏移 */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.reg_bits = 32;
+    cfg.val_bits = 32;
+    cfg.reg_stride = 4u;
+    cfg.max_register = 8u;
+    for (i = 0; i < 128; i++) {
+        s_rm_buf[i] = 0u;
+    }
+    m = regmap_init_mmio((struct device *)0, (void __iomem *)(void *)s_rm_buf, &cfg);
+    ck((m != (struct regmap *)0) && !IS_ERR(m), "regmap: init stride 4");
+    CK_EQ(regmap_write(m, 2u, 0x0BADF00Du), 0, "regmap: stride write");
+    CK_EQ(s_rm_buf[2], 0x0BADF00Du, "regmap: stride 2 -> offset 8");
+    CK_EQ(regmap_read(m, 2u, &v), 0, "regmap: stride read");
+    CK_EQ(v, 0x0BADF00Du, "regmap: stride read back");
+    CK_EQ(regmap_read(m, 9u, &v), -EIO, "regmap: stride max_register still applies");
+    regmap_exit(m);
+
+    /* 8 / 16 位值宽：分别落在 readb/readw */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.reg_bits = 32;
+    cfg.val_bits = 16;
+    cfg.max_register = 0x10u;
+    m = regmap_init_mmio((struct device *)0, (void __iomem *)(void *)s_rm_buf, &cfg);
+    ck((m != (struct regmap *)0) && !IS_ERR(m), "regmap: init 16-bit values");
+    CK_EQ(regmap_write(m, 3u, 0xABCDu), 0, "regmap: write 16-bit");
+    CK_EQ(regmap_read(m, 3u, &v), 0, "regmap: read 16-bit");
+    CK_EQ(v, 0xABCDu, "regmap: 16-bit value round-trip");
+    regmap_exit(m);
+
+    cfg.val_bits = 8;
+    cfg.max_register = 0x10u;
+    m = regmap_init_mmio((struct device *)0, (void __iomem *)(void *)s_rm_buf, &cfg);
+    ck((m != (struct regmap *)0) && !IS_ERR(m), "regmap: init 8-bit values");
+    CK_EQ(regmap_write(m, 5u, 0x7Eu), 0, "regmap: write 8-bit");
+    CK_EQ(regmap_read(m, 5u, &v), 0, "regmap: read 8-bit");
+    CK_EQ(v, 0x7Eu, "regmap: 8-bit value round-trip");
+    CK_EQ(regmap_write(m, 5u, 0x17Fu), 0, "regmap: 8-bit write truncates");
+    CK_EQ(regmap_read(m, 5u, &v), 0, "regmap: read after truncating write");
+    CK_EQ(v, 0x7Fu, "regmap: 8-bit keeps low byte");
+
+    /* 批量：按 val_bits 紧排 */
+    bbulk[0] = 1u; bbulk[1] = 2u; bbulk[2] = 3u; bbulk[3] = 4u;
+    CK_EQ(regmap_bulk_write(m, 8u, bbulk, 4u), 0, "regmap: bulk_write 8-bit");
+    memset(bbulk, 0, sizeof(bbulk));
+    CK_EQ(regmap_bulk_read(m, 8u, bbulk, 4u), 0, "regmap: bulk_read 8-bit");
+    CK_EQ(bbulk[0], 1u, "regmap: bulk 8-bit [0]");
+    CK_EQ(bbulk[3], 4u, "regmap: bulk 8-bit [3]");
+    CK_EQ(regmap_bulk_write(m, 0x11u, bbulk, 1u), -EIO,
+          "regmap: bulk_write past max_register -> -EIO");
+    CK_EQ(regmap_bulk_read(m, 0u, (void *)0, 1u), -EINVAL,
+          "regmap: bulk_read null buffer -> -EINVAL");
+    CK_EQ(regmap_bulk_read(m, 0u, (void *)0, 0u), 0,
+          "regmap: bulk_read zero count ok");
+    CK_EQ(regmap_bulk_write(m, 0u, "x", 0u), 0, "regmap: bulk_write zero count ok");
+    regmap_exit(m);
+
+    /* 32 位批量：val_bits=32 时寄存器号仍逐个 +1，靠 reg_stride=4 落到
+     * 相邻 4 字节；这是 Linux regmap 的同一口径（stride 决定相邻寄存器间距）。 */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.reg_bits = 32;
+    cfg.val_bits = 32;
+    cfg.reg_stride = 4u;
+    cfg.max_register = 8u;
+    for (i = 0; i < 128; i++) {
+        s_rm_buf[i] = 0u;
+    }
+    m = regmap_init_mmio((struct device *)0, (void __iomem *)(void *)s_rm_buf, &cfg);
+    ck((m != (struct regmap *)0) && !IS_ERR(m), "regmap: init for 32-bit bulk");
+    bulk[0] = 11u; bulk[1] = 22u; bulk[2] = 33u;
+    CK_EQ(regmap_bulk_write(m, 4u, bulk, 3u), 0, "regmap: bulk_write 32-bit");
+    CK_EQ(s_rm_buf[4], 11u, "regmap: bulk 32-bit [0] hit offset 16");
+    CK_EQ(s_rm_buf[6], 33u, "regmap: bulk 32-bit [2] hit offset 24");
+    bulk[0] = bulk[1] = bulk[2] = bulk[3] = 0u;
+    CK_EQ(regmap_bulk_read(m, 4u, bulk, 3u), 0, "regmap: bulk_read 32-bit");
+    CK_EQ(bulk[0], 11u, "regmap: bulk 32-bit [0]");
+    CK_EQ(bulk[1], 22u, "regmap: bulk 32-bit [1]");
+    CK_EQ(bulk[2], 33u, "regmap: bulk 32-bit [2]");
+    CK_EQ(regmap_bulk_write(m, 8u, bulk, 2u), -EIO,
+          "regmap: bulk_write past max_register -> -EIO");
+    regmap_exit(m);
+
+    /* devm：走 res[]，卸载即 kfree(map) */
+    memset(&dev, 0, sizeof(dev));
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.reg_bits = 32;
+    cfg.val_bits = 32;
+    cfg.max_register = 0x1Cu;
+    m = devm_regmap_init_mmio(&dev, (void __iomem *)(void *)s_rm_buf, &cfg);
+    ck((m != (struct regmap *)0) && !IS_ERR(m), "regmap: devm init");
+    CK_EQ(arkrtos_ldrv_devres_used(&dev), 1u, "regmap: devm registered in devres");
+    CK_EQ(regmap_write(m, 0x04u, 0x42u), 0, "regmap: devm write works");
+    arkrtos_ldrv_devres_release_all(&dev);
+    CK_EQ(arkrtos_ldrv_devres_used(&dev), 0u, "regmap: devres release drops map");
+
+    m = devm_regmap_init_mmio((struct device *)0, (void __iomem *)(void *)s_rm_buf, &cfg);
+    CK_EQ(PTR_ERR(m), -EINVAL, "regmap: devm null dev -> -EINVAL");
+
+    memset(&full, 0, sizeof(full));
+    full.res_used = ARK_LDRV_DEVRES_MAX;   /* 表满 */
+    m = devm_regmap_init_mmio(&full, (void __iomem *)(void *)s_rm_buf, &cfg);
+    CK_EQ(PTR_ERR(m), -ENOMEM, "regmap: devm devres full -> -ENOMEM");
+    full.res_used = 0u;
+}
+
+/* ------------------------------------------------------------------
  * 六、printf 格式化
  * ------------------------------------------------------------------ */
 static char g_con[512];
@@ -1093,6 +1315,7 @@ int main(void)
     test_devres();
     test_gpio();
     test_gpiod();
+    test_regmap();
     test_printf();
     test_reset_semantics();
     test_irq();
