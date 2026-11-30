@@ -32,12 +32,12 @@
 ## 2 组成
 
 ```
-kernelsrc/linuxshim/include/linux/      # 17 个薄头文件，全部自研，不含 Linux 源码
+kernelsrc/linuxshim/include/linux/      # 18 个薄头文件，全部自研，不含 Linux 源码
     types.h errno.h kernel.h io.h printk.h slab.h of.h device.h
     platform_device.h module.h clk.h gpio.h gpio/driver.h gpio/consumer.h
-    interrupt.h regmap.h pinctrl/consumer.h
+    interrupt.h regmap.h pinctrl/consumer.h dma-mapping.h
 kernelsrc/include/arkrtos_ldrv.h        # Ark 侧账本与入口（灌 arena、init、stats）
-kernelsrc/src/arkrtos_ldrv.c            # ~2300 行：arena/devres/设备树/platform/gpiolib/gpiod/regmap/pinctrl/clk/请求中断/printf
+kernelsrc/src/arkrtos_ldrv.c            # ~2550 行：arena/devres/设备树/platform/gpiolib/gpiod/regmap/pinctrl/dma/clk/请求中断/printf
 board/imx6ull_100ask/drvgpio_mxc.c      # 首个 Linux 写法驱动：i.MX6UL GPIO1..5（**板级**）
 ```
 
@@ -111,7 +111,11 @@ get_index_optional`、`devm_gpiod_put`、`gpiod_direction_input/output`、
 `devm_regmap_init_mmio`/`regmap_exit`/`regmap_read`/`regmap_write`/
 `regmap_update_bits`/`regmap_bulk_read`/`regmap_bulk_write`（见 §4.4）、
 **pinctrl 状态选择** `pinctrl_get`/`devm_pinctrl_get`/`pinctrl_put`/`devm_pinctrl_put`/
-`pinctrl_lookup_state`/`pinctrl_select_state`（见 §4.5）、
+`pinctrl_lookup_state`/`pinctrl_select_state`（见 §4.5）、**DMA 映射**
+`dma_alloc_coherent`/`dma_free_coherent`/`dma_map_single`/`dma_unmap_single`/
+`dma_sync_single_for_cpu`/`dma_sync_single_for_device`/`dma_mapping_error`/
+`dmam_alloc_coherent`/`dmam_free_coherent`/`dma_set_mask`/`dma_set_coherent_mask`
+（见 §4.6）、
 `clk_get/devm_clk_get/clk_prepare_enable/
 clk_disable_unprepare/clk_get_rate`、`printk`/`pr_*`/`dev_*`、`readl/writel/
 readb/writeb/setbits_le32/clrbits_le32`。
@@ -122,7 +126,8 @@ readb/writeb/setbits_le32/clrbits_le32`。
 - 中断子系统里**超出私有电平/边沿线**的那部分：`IRQF_SHARED`（共享线）、
   `IRQF_ONESHOT`（threaded IRQ）、irq domain 树与中断亲和性（线性域够用，见
   `arkrtos_irq.h` 的边界）；`gpio_to_irq` 有回调就用、没回调返回 `-ENOSYS`；
-- DMA、`gpio-hog`、`gpiod_get_array`/`gpiod_set_debounce`；
+- `gpio-hog`、`gpiod_get_array`/`gpiod_set_debounce`；scatterlist / `dma_map_sg`、
+  `dma_pool`、dmaengine、IOMMU（DMA 只做单缓冲映射，见 §4.6）；
 - pinctrl 的**驱动侧**（`pinctrl_register`/`pinctrl_desc`/`pinctrl_map` 表）——那属于板级
   与具体 IOMUX，内核核心只做消费者语义（见 §4.5）；
 - regmap 的寄存器缓存（regcache）、`regmap_field`/`regmap_irq`/`regmap_bus`、
@@ -272,6 +277,39 @@ int pinctrl_select_state(struct pinctrl *p, struct pinctrl_state *state);
 - **不做的**：pinctrl 驱动侧（`pinctrl_register`/`pinctrl_desc`/`pinctrl_map` 表）、
   `pinctrl_gpio_*`、`pinctrl_force_*`、把状态名解析成 pinmux group/function。
 
+### 4.6 DMA：API 表面 + 派发，分配与 cache 维护交板级
+
+```c
+void *dma_alloc_coherent(struct device *dev, arkrtos_uptr_t size,
+                         dma_addr_t *dma_handle, u32 gfp);
+dma_addr_t dma_map_single(struct device *dev, void *cpu_addr,
+                          arkrtos_uptr_t size, enum dma_data_direction dir);
+void dma_sync_single_for_device(...);   /* CPU 写完交给设备读：clean */
+void dma_sync_single_for_cpu(...);      /* 设备写完交给 CPU 读：invalidate */
+int  dma_mapping_error(struct device *dev, dma_addr_t addr);
+```
+
+- **内核核心不做任何地址/缓存假设**：分配内存、换算总线地址、cache clean/
+  invalidate 全部交给板级 `struct arkrtos_ldrv_dma_ops`（`arkrtos_ldrv_dma_set_ops()`
+  装/卸）。这些强依赖体系结构（cache 开没开、是否恒等映射、行宽），内核核心
+  不认识；换 SoC 只换板级 ops，一行内核代码不动。
+- **没有板级 ops 就响亮失败**：`dma_alloc_coherent()` 返回 NULL 且
+  `*dma_handle = DMA_MAPPING_ERROR`；`dma_map_single()` 返回 `DMA_MAPPING_ERROR`
+  且 `dma_mapping_error()` 为真。驱动按 Linux 写法 `if (!buf) return -ENOMEM;`
+  就能退出。**为什么不像 Linux 那样默认恒等映射 + 空 flush**：本层拿不到「这块
+  内存可不可缓存」的事实，猜错就是静默数据损坏（设备读到脏行、CPU 读到旧值），
+  航空级系统不能容忍。
+- **参数与方向校验**：`size == 0`、`cpu_addr == NULL`、`dev == NULL`、方向为
+  `DMA_NONE` 或非法值，一律映射失败；已映射的 `unmap`/`sync` 只在方向合法且
+  地址不是哨兵时才派发（无效映射没有东西可解、也不该去刷缓存）。
+- **`dmam_alloc_coherent` 走设备自己的 DMA 登记表**（`ARK_LDRV_DEVRES_DMA_MAX`
+  2 项，卸载动作是 `dma_free_coherent`）：表满时把刚分配的块退回板级并返回
+  NULL（不泄漏）；显式 `dmam_free_coherent()` 摘掉自己的登记，防二次释放。
+- **`dma_set_mask`/`dma_set_coherent_mask`**：只做「接受掩码」的语义（本层地址
+  是 uptr 宽），传 0 → `-EINVAL`。
+- **不做的**：scatterlist / `dma_map_sg`、`dma_pool`、dmaengine、IOMMU、
+  `dma_get_required_mask` 一族。
+
 ## 5 开关与构建
 
 - 开关：`ARKRTOS_USE_LINUX_DRV`，**默认 0**（`kernelsrc/include/arkrtos_features.h`
@@ -348,6 +386,21 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [PINCTRL] devm_used=1
 [PINCTRL] devm_after_put=0
 [PINCTRL] PASS
+[DMA] ops_prev_null=1
+[DMA] noops_alloc_null=1
+[DMA] noops_map_err=1
+[DMA] alloc_err=0
+[DMA] handle_identity=1
+[DMA] map_identity=1
+[DMA] dir_to_device=0
+[DMA] sync_dev=1
+[DMA] sync_cpu=1
+[DMA] unmap=1
+[DMA] dmam_used=1
+[DMA] dmam_full_err=1
+[DMA] dmam_after=1
+[DMA] mask_bad=-22
+[DMA] PASS
 ```
 
 读法：
@@ -373,6 +426,11 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 | `select_nohook=-95` | 没注册板级 apply 时 `-ENOTSUP`，绝不假装引脚已复用 |
 | `hook_default=1` / `hook_sleep=1` / `hook_calls=2` | 板级回调收到的正是 `pinctrl-names` 里的名字，一态一次 |
 | `devm_used=1` / `devm_after_put=0` | devm 复用 `res[]`，显式 put 摘掉自己的登记、不留二次 kfree |
+| `noops_alloc_null=1` / `noops_map_err=1` | 没有板级 DMA ops 时 alloc/map 响亮失败，不假装可用 |
+| `handle_identity=1` / `map_identity=1` | 演示板级 ops 返回 identity 总线地址（QEMU 无 DMA 控制器） |
+| `dir_to_device=0` | 映射方向原样透传给板级（0 = `DMA_TO_DEVICE`） |
+| `sync_dev=1` / `sync_cpu=1` / `unmap=1` | 三个后置动作各派发一次，`to_cpu` 方向由 API 决定 |
+| `dmam_full_err=1` / `dmam_after=1` | dmam 表满明确失败（块退回板级）；显式 free 少一项 |
 
 ## 7 门禁 `tools/ldrv_gate.py`
 
@@ -380,7 +438,7 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 
 1. **关档零符号**：`LDRV=0` 构建后 `arm-none-eabi-nm` 查不到任何 shim 符号；
 2. **开关一致**：`features.h` 默认 0 与 `Kconfig.features` 同名项同时存在；
-3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：399 条断言，覆盖 arena
+3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：451 条断言，覆盖 arena
    （首次适配/拆分/前后合并/耗尽/复用清零）、devres（登记/逆序回卷/表满/外部指针
    拒绝）、设备树（存在/缺失/长度不足/index/bool/整串 compatible/name 兜底）、
    platform（重名/表满/无 probe/匹配与探测/探测失败记账/资源与 IRQ/注销）、gpiolib
@@ -396,21 +454,25 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
    **pinctrl**（`pinctrl-names` 切分与最多 4 态、超量 `-E2BIG`、空名/缺末尾 NUL
    `-EINVAL`、缺属性 `-ENOENT`、未知状态 `-ENODEV`、无板级钩子 `-ENOTSUP`、状态不属
    该句柄 `-EINVAL`、装/卸回调、devm 复用 `res[]` 与显式 put 摘登记）、
+   **DMA**（无 ops 时 alloc/map 失败与哨兵、参数/方向校验、identity 透传、
+   sync 的 `to_cpu` 方向、unmap/sync 跳过无效映射、dmam 登记表满退回、显式
+   free 摘登记与 release_all 收尾、掩码协商）、
    `printf`（`%08x`/`%08lx`/`%-8s`/`%08d` 符号位/
    `%p`/`%%`/行尾只补一个换行）；
 4. **QEMU 逐行对账**：5 路探测基址从 `board/imx6ull_100ask/arkrtos_board.c` 的
    `IMX6UL_GPIO_BASE(n)` / `IMX6UL_GPIO_NUM` 求出、每控制器线数从
    `MXC_GPIO_NR_LINES` 求出，不抄常数；外加负向探测 `rc=-5`、gpiolib 读数、账本
    行（`heap_used=440 peak=480 devres=10`）、15 行 `[GPIOD]` + 11 行 `[REGMAP]` +
-   14 行 `[PINCTRL]` 读数与四个 `PASS`，且不得出现
+   14 行 `[PINCTRL]` + 15 行 `[DMA]` 读数与五个 `PASS`，且不得出现
    `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`。
 
-门禁自带 `self_check()`：合成一份好日志必须全过；23 类坏日志（缺 `[LDRV] PASS`、
+门禁自带 `self_check()`：合成一份好日志必须全过；28 类坏日志（缺 `[LDRV] PASS`、
 基址错、探测数错、devres 未回卷、heap 数错、errno 错、编号边界错、to_irq 假支持、
 负向 rc 错、漏进 `FAIL`、漏进 `A7 FATAL`、gpiod to_irq 假支持、gpiod noent 错、
 gpiod 请求泄漏、缺 `[GPIOD] PASS`、regmap 越界放行、regmap 读到缓存而非硬件、
    regmap devm 泄漏、缺 `[REGMAP] PASS`、pinctrl 无钩子却假报成功、pinctrl 状态名送错、
-   pinctrl devm 泄漏、缺 `[PINCTRL] PASS`）必须各自被抓到 —— 判据退化了要当场暴露。
+   pinctrl devm 泄漏、缺 `[PINCTRL] PASS`、DMA 无 ops 却假报分配成功、DMA 方向丢失、
+   dmam 泄漏、掩码 0 被接受、缺 `[DMA] PASS`）必须各自被抓到 —— 判据退化了要当场暴露。
 
 它登记为 `ci_gate` 的 `ldrv` 项。
 

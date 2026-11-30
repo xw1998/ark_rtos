@@ -33,10 +33,11 @@ QEMU 串口逐行对账（5 路 GPIO 探测 + 负向探测 + gpiolib 读数 + �
 
 边界
 ----
-- 这一档只覆盖 shim 与 **一个** 真驱动（gpio-mxc）；中断子系统、DMA、sysfs
-  明确不做。`gpiod_*` 描述符层已落地（消费侧 API + 两格 `<编号,标志>` 约定）、
-  regmap（MMIO 寄存器映射）与 pinctrl（状态名 + 板级 apply 回调），判据在
-  [GPIOD] / [REGMAP] / [PINCTRL] 段（见 docs/Linux驱动源码级移植-shim.md）。
+- 这一档只覆盖 shim 与 **一个** 真驱动（gpio-mxc）；中断子系统、sysfs 明确
+  不做。`gpiod_*` 描述符层（消费侧 API + 两格 `<编号,标志>` 约定）、regmap
+  （MMIO 寄存器映射）、pinctrl（状态名 + 板级 apply 回调）与 DMA 映射（分配与
+  cache 维护交板级 ops）已落地，判据在 [GPIOD] / [REGMAP] / [PINCTRL] / [DMA]
+  段（见 docs/Linux驱动源码级移植-shim.md）。
 - QEMU 的 imx GPIO 模型不实现中断（`to_irq` 走 -ENOSYS），也不把输出回灌 PSR；
   这两个边界是**实测的仿真事实**，门禁按它们判，并在文档里写清。
 - 不做 `.ko` 加载：Ark 自研 ABI，`.ko` 已移出范围。
@@ -341,6 +342,24 @@ def judge(text, geo):
          "devm_pinctrl_put drops its devres entry")
     need(r"^\[PINCTRL\] PASS$", "PINCTRL PASS")
 
+    # --- DMA：没有板级 ops 时 alloc/map 必须**响亮失败**（NULL / 映射错误哨兵），
+    #     有 ops 时方向与 to_cpu 透传、dmam 走设备自己的登记表 ---
+    need(r"^\[DMA\] ops_prev_null=1$", "first set_ops returns NULL")
+    need(r"^\[DMA\] noops_alloc_null=1$", "no board ops -> alloc NULL")
+    need(r"^\[DMA\] noops_map_err=1$", "no board ops -> map returns error sentinel")
+    need(r"^\[DMA\] alloc_err=0$", "coherent alloc ok via board ops")
+    need(r"^\[DMA\] handle_identity=1$", "bus address is the board-reported handle")
+    need(r"^\[DMA\] map_identity=1$", "map returns identity bus address")
+    need(r"^\[DMA\] dir_to_device=0$", "direction passed through to board")
+    need(r"^\[DMA\] sync_dev=1$", "sync_for_device dispatched once")
+    need(r"^\[DMA\] sync_cpu=1$", "sync_for_cpu dispatched once")
+    need(r"^\[DMA\] unmap=1$", "unmap dispatched once")
+    need(r"^\[DMA\] dmam_used=1$", "dmam registers in the device DMA table")
+    need(r"^\[DMA\] dmam_full_err=1$", "dmam table full -> explicit NULL")
+    need(r"^\[DMA\] dmam_after=1$", "explicit dmam_free drops one entry")
+    need(r"^\[DMA\] mask_bad=-22$", "dma_set_mask(0) -> -EINVAL")
+    need(r"^\[DMA\] PASS$", "DMA PASS")
+
     # --- 任何失败/中止都不能出现 ---
     for bad_tok in ("FAIL", "A7 FATAL", "A7 FAULT", "A7 USER FAULT", "STK"):
         if bad_tok in text:
@@ -443,6 +462,24 @@ def _synthetic(geo, **over):
     ]
     if over.get("pinctrl_pass", True):
         rows.append("[PINCTRL] PASS")
+    rows += [
+        "[DMA] ops_prev_null=%d" % over.get("dma_prev", 1),
+        "[DMA] noops_alloc_null=%d" % over.get("dma_noalloc", 1),
+        "[DMA] noops_map_err=%d" % over.get("dma_nomap", 1),
+        "[DMA] alloc_err=%d" % over.get("dma_alloc", 0),
+        "[DMA] handle_identity=%d" % over.get("dma_handle", 1),
+        "[DMA] map_identity=%d" % over.get("dma_map", 1),
+        "[DMA] dir_to_device=%d" % over.get("dma_dir", 0),
+        "[DMA] sync_dev=%d" % over.get("dma_sdev", 1),
+        "[DMA] sync_cpu=%d" % over.get("dma_scpu", 1),
+        "[DMA] unmap=%d" % over.get("dma_unmap", 1),
+        "[DMA] dmam_used=%d" % over.get("dma_used", 1),
+        "[DMA] dmam_full_err=%d" % over.get("dma_full", 1),
+        "[DMA] dmam_after=%d" % over.get("dma_after", 1),
+        "[DMA] mask_bad=%d" % over.get("dma_mask", -22),
+    ]
+    if over.get("dma_pass", True):
+        rows.append("[DMA] PASS")
     if over.get("extra"):
         rows.append(over["extra"])
     return "\n".join(rows) + "\n"
@@ -484,6 +521,11 @@ def self_check():
         ("pinctrl state name wrong", {"pnc_hkd": 0}),
         ("pinctrl devm leaked", {"pnc_after": 1}),
         ("pinctrl PASS missing", {"pinctrl_pass": False}),
+        ("dma no-ops alloc faked", {"dma_noalloc": 0}),
+        ("dma direction lost", {"dma_dir": 1}),
+        ("dma dmam leaked", {"dma_after": 2}),
+        ("dma mask accepted 0", {"dma_mask": 0}),
+        ("dma PASS missing", {"dma_pass": False}),
         ("fatal leaked", {"extra": "[A7 FATAL] dabt pc=80002260 far=0209C024"}),
     ]
     ok_all = True
@@ -639,8 +681,10 @@ def main(argv):
            "(2-cell <num,flags>, active-low logic/raw, shared ledger, devm), "
            "regmap MMIO (write-through, update_bits mask, max_register bound, "
            "devm res[]), pinctrl (state names from pinctrl-names, board apply "
-           "hook, -ENOTSUP without hook, devm res[]), "
-           "[LDRV]/[GPIOD]/[REGMAP]/[PINCTRL] PASS on %s"
+           "hook, -ENOTSUP without hook, devm res[]), DMA mapping (board ops "
+           "required: alloc/map fail loudly without them, direction/to_cpu "
+           "passed through, dmam device table), "
+           "[LDRV]/[GPIOD]/[REGMAP]/[PINCTRL]/[DMA] PASS on %s"
            % (geo["num"],
               ",".join("0x%08x" % b for b in geo["bases"]),
               geo["num"], MACHINE))

@@ -49,6 +49,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/regmap.h>
 #include <linux/pinctrl/consumer.h>
+#include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 
 /* 内核中断账本用到的临界区：宿主上是空的（单线程） */
@@ -1469,6 +1470,235 @@ static void test_irq(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* ------------------------------------------------------------------
+ * 六点五四、DMA 映射（只做 API 表面 + 派发）
+ *
+ * 测三件事：① 没有板级 ops 时 alloc/map **响亮失败**（不是假装成功）；
+ * ② 有 ops 时方向/参数透传给板级、identity 映射与缓存维护的调用次数对；
+ * ③ dmam 的登记表：表满退回上、显式 put 摘登记、release_all 逆序释放。
+ * ------------------------------------------------------------------ */
+static unsigned char s_dma_buf[32];
+
+static u32 s_dma_alloc_n;
+static u32 s_dma_free_n;
+static u32 s_dma_map_n;
+static u32 s_dma_unmap_n;
+static u32 s_dma_sync_dev_n;
+static u32 s_dma_sync_cpu_n;
+static int s_dma_last_dir;
+static int s_dma_last_to_cpu;
+
+static void *fake_dma_alloc(struct device *dev, arkrtos_uptr_t size,
+                            dma_addr_t *handle)
+{
+    (void)dev;
+    if (size > (arkrtos_uptr_t)sizeof(s_dma_buf)) {
+        return (void *)0;
+    }
+    s_dma_alloc_n++;
+    *handle = (dma_addr_t)(arkrtos_uptr_t)s_dma_buf;
+    return s_dma_buf;
+}
+
+static void fake_dma_free(struct device *dev, arkrtos_uptr_t size, void *cpu,
+                          dma_addr_t handle)
+{
+    (void)dev;
+    (void)size;
+    (void)handle;
+    if (cpu == (void *)s_dma_buf) {
+        s_dma_free_n++;
+    }
+}
+
+static dma_addr_t fake_dma_map(struct device *dev, void *cpu,
+                               arkrtos_uptr_t size, int dir)
+{
+    (void)dev;
+    if ((size == 0u) || (size > (arkrtos_uptr_t)sizeof(s_dma_buf))) {
+        return DMA_MAPPING_ERROR;
+    }
+    s_dma_map_n++;
+    s_dma_last_dir = dir;
+    return (dma_addr_t)(arkrtos_uptr_t)cpu;
+}
+
+static void fake_dma_unmap(struct device *dev, dma_addr_t addr,
+                           arkrtos_uptr_t size, int dir)
+{
+    (void)dev;
+    (void)addr;
+    (void)size;
+    (void)dir;
+    s_dma_unmap_n++;
+}
+
+static void fake_dma_sync(struct device *dev, dma_addr_t addr,
+                          arkrtos_uptr_t size, int dir, int to_cpu)
+{
+    (void)dev;
+    (void)addr;
+    (void)size;
+    (void)dir;
+    s_dma_last_to_cpu = to_cpu;
+    if (to_cpu) {
+        s_dma_sync_cpu_n++;
+    } else {
+        s_dma_sync_dev_n++;
+    }
+}
+
+static const struct arkrtos_ldrv_dma_ops s_fake_dma_ops = {
+    fake_dma_alloc, fake_dma_free, fake_dma_map, fake_dma_unmap, fake_dma_sync
+};
+
+static void test_dma(void)
+{
+    static struct device dev;
+    dma_addr_t h;
+    void *cpu;
+    void *cpu2;
+
+    CK_EQ(arkrtos_ldrv_reset(), 0, "reset before dma tests");
+    (void)arkrtos_ldrv_dma_set_ops((const struct arkrtos_ldrv_dma_ops *)0);
+
+    memset(&dev, 0, sizeof(dev));
+    dev.init_name = "dma-test";
+
+    /* ① 没有板级 ops：响亮失败 */
+    h = (dma_addr_t)0;
+    cpu = dma_alloc_coherent(&dev, 16u, &h, GFP_KERNEL);
+    CK_PTR_EQ(cpu, (void *)0, "dma: no ops -> alloc returns NULL");
+    CK_EQ(h, DMA_MAPPING_ERROR, "dma: no ops -> handle is DMA_MAPPING_ERROR");
+    CK_EQ(dma_map_single(&dev, s_dma_buf, 16u, DMA_TO_DEVICE), DMA_MAPPING_ERROR,
+          "dma: no ops -> map returns DMA_MAPPING_ERROR");
+    CK_EQ(dma_mapping_error(&dev, DMA_MAPPING_ERROR), 1,
+          "dma: mapping_error sees the sentinel");
+    CK_EQ(dma_mapping_error(&dev, (dma_addr_t)0), 0,
+          "dma: address 0 is not a mapping error");
+    cpu = dmam_alloc_coherent(&dev, 16u, &h, GFP_KERNEL);
+    CK_PTR_EQ(cpu, (void *)0, "dma: no ops -> dmam returns NULL");
+    CK_EQ(arkrtos_ldrv_devres_dma_used(&dev), 0u, "dma: no ops -> nothing registered");
+
+    /* 参数校验（有 ops 也一样要挡） */
+    cpu = dma_alloc_coherent(&dev, 0u, &h, GFP_KERNEL);
+    CK_PTR_EQ(cpu, (void *)0, "dma: size 0 -> NULL");
+    cpu = dma_alloc_coherent(&dev, 16u, (dma_addr_t *)0, GFP_KERNEL);
+    CK_PTR_EQ(cpu, (void *)0, "dma: NULL handle -> NULL");
+    cpu = dma_alloc_coherent((struct device *)0, 16u, &h, GFP_KERNEL);
+    CK_PTR_EQ(cpu, (void *)0, "dma: NULL dev -> NULL");
+
+    /* ② 装上板级 ops */
+    CK_PTR_EQ(arkrtos_ldrv_dma_set_ops(&s_fake_dma_ops),
+              (const struct arkrtos_ldrv_dma_ops *)0,
+              "dma: set_ops returns previous (NULL)");
+    CK_PTR_EQ(arkrtos_ldrv_dma_set_ops(&s_fake_dma_ops), &s_fake_dma_ops,
+              "dma: set_ops returns previous (fake)");
+
+    s_dma_alloc_n = 0u;
+    s_dma_free_n = 0u;
+    h = (dma_addr_t)0;
+    cpu = dma_alloc_coherent(&dev, 32u, &h, GFP_KERNEL);
+    ck(cpu == (void *)s_dma_buf, "dma: alloc returns board buffer");
+    CK_EQ(h, (dma_addr_t)(arkrtos_uptr_t)s_dma_buf,
+          "dma: coherent handle is board-reported bus address");
+    CK_EQ(s_dma_alloc_n, 1u, "dma: alloc dispatched once");
+
+    /* 超尺寸由板级拒绝 -> handle 回到哨兵（本层不假装成功） */
+    h = (dma_addr_t)0;
+    cpu2 = dma_alloc_coherent(&dev, 64u, &h, GFP_KERNEL);
+    CK_PTR_EQ(cpu2, (void *)0, "dma: board refuses oversized alloc");
+    CK_EQ(h, DMA_MAPPING_ERROR, "dma: refused alloc leaves handle as sentinel");
+
+    dma_free_coherent(&dev, 32u, cpu, (dma_addr_t)(arkrtos_uptr_t)s_dma_buf);
+    CK_EQ(s_dma_free_n, 1u, "dma: free dispatched to board");
+
+    /* 流式映射：方向透传、identity 地址 */
+    s_dma_map_n = 0u;
+    s_dma_last_dir = -1;
+    CK_EQ(dma_map_single(&dev, s_dma_buf, 8u, DMA_TO_DEVICE),
+          (dma_addr_t)(arkrtos_uptr_t)s_dma_buf,
+          "dma: map returns identity bus address");
+    CK_EQ(s_dma_last_dir, (int)DMA_TO_DEVICE, "dma: direction passed to board");
+    CK_EQ(s_dma_map_n, 1u, "dma: map dispatched once");
+
+    CK_EQ(dma_map_single(&dev, s_dma_buf, 64u, DMA_TO_DEVICE), DMA_MAPPING_ERROR,
+          "dma: board refuses oversized map");
+    CK_EQ(dma_map_single(&dev, (void *)0, 8u, DMA_TO_DEVICE), DMA_MAPPING_ERROR,
+          "dma: NULL cpu addr -> mapping error");
+    CK_EQ(dma_map_single(&dev, s_dma_buf, 0u, DMA_TO_DEVICE), DMA_MAPPING_ERROR,
+          "dma: size 0 -> mapping error");
+    CK_EQ(dma_map_single(&dev, s_dma_buf, 8u, DMA_NONE), DMA_MAPPING_ERROR,
+          "dma: DMA_NONE -> mapping error");
+    CK_EQ(dma_map_single((struct device *)0, s_dma_buf, 8u, DMA_TO_DEVICE),
+          DMA_MAPPING_ERROR, "dma: NULL dev -> mapping error");
+
+    /* sync / unmap */
+    s_dma_sync_dev_n = 0u;
+    s_dma_sync_cpu_n = 0u;
+    s_dma_unmap_n = 0u;
+    s_dma_last_to_cpu = -1;
+    dma_sync_single_for_device(&dev, (dma_addr_t)(arkrtos_uptr_t)s_dma_buf, 8u,
+                               DMA_TO_DEVICE);
+    CK_EQ(s_dma_sync_dev_n, 1u, "dma: sync_for_device dispatched");
+    CK_EQ(s_dma_last_to_cpu, 0, "dma: sync_for_device passes to_cpu=0");
+    dma_sync_single_for_cpu(&dev, (dma_addr_t)(arkrtos_uptr_t)s_dma_buf, 8u,
+                            DMA_FROM_DEVICE);
+    CK_EQ(s_dma_sync_cpu_n, 1u, "dma: sync_for_cpu dispatched");
+    CK_EQ(s_dma_last_to_cpu, 1, "dma: sync_for_cpu passes to_cpu=1");
+    dma_unmap_single(&dev, (dma_addr_t)(arkrtos_uptr_t)s_dma_buf, 8u,
+                     DMA_BIDIRECTIONAL);
+    CK_EQ(s_dma_unmap_n, 1u, "dma: unmap dispatched");
+
+    /* 无效映射不该被解/同步（板级计数不动） */
+    s_dma_unmap_n = 0u;
+    s_dma_sync_dev_n = 0u;
+    dma_unmap_single(&dev, DMA_MAPPING_ERROR, 8u, DMA_TO_DEVICE);
+    dma_sync_single_for_device(&dev, DMA_MAPPING_ERROR, 8u, DMA_TO_DEVICE);
+    dma_unmap_single(&dev, (dma_addr_t)(arkrtos_uptr_t)s_dma_buf, 8u, DMA_NONE);
+    CK_EQ(s_dma_unmap_n, 0u, "dma: unmap skips sentinel / bad direction");
+    CK_EQ(s_dma_sync_dev_n, 0u, "dma: sync skips sentinel");
+
+    /* ③ dmam：登记表 */
+    s_dma_alloc_n = 0u;
+    s_dma_free_n = 0u;
+    h = (dma_addr_t)0;
+    cpu = dmam_alloc_coherent(&dev, 32u, &h, GFP_KERNEL);
+    ck(cpu == (void *)s_dma_buf, "dma: dmam alloc");
+    CK_EQ(arkrtos_ldrv_devres_dma_used(&dev), 1u, "dma: dmam registered");
+    /* 表满（上限 2）：第二次照常，第三次明确失败且把刚分配的退回 */
+    cpu2 = dmam_alloc_coherent(&dev, 32u, &h, GFP_KERNEL);
+    ck(cpu2 == (void *)s_dma_buf, "dma: dmam second alloc");
+    CK_EQ(arkrtos_ldrv_devres_dma_used(&dev), 2u, "dma: two dmam entries");
+    CK_EQ(s_dma_free_n, 0u, "dma: nothing freed yet");
+    cpu2 = dmam_alloc_coherent(&dev, 32u, &h, GFP_KERNEL);
+    CK_PTR_EQ(cpu2, (void *)0, "dma: dmam table full -> NULL");
+    CK_EQ(s_dma_free_n, 1u, "dma: rejected dmam block returned to board");
+    CK_EQ(arkrtos_ldrv_devres_dma_used(&dev), 2u, "dma: table still holds 2");
+
+    /* 显式 put 摘登记，只释放一次 */
+    dmam_free_coherent(&dev, 32u, cpu, (dma_addr_t)(arkrtos_uptr_t)s_dma_buf);
+    CK_EQ(arkrtos_ldrv_devres_dma_used(&dev), 1u, "dma: explicit dmam_free drops entry");
+    CK_EQ(s_dma_free_n, 2u, "dma: explicit dmam_free releases once");
+    /* release_all 释放剩下那块，且不会再动已摘掉的那块 */
+    arkrtos_ldrv_devres_release_all(&dev);
+    CK_EQ(arkrtos_ldrv_devres_dma_used(&dev), 0u, "dma: release_all drains dmam table");
+    CK_EQ(s_dma_free_n, 3u, "dma: release_all frees the remaining block once");
+
+    /* 掩码 */
+    CK_EQ(dma_set_mask(&dev, DMA_BIT_MASK(32)), 0, "dma: set_mask 32-bit ok");
+    CK_EQ(dma_set_coherent_mask(&dev, DMA_BIT_MASK(64)), 0,
+          "dma: set_coherent_mask 64-bit ok");
+    CK_EQ(dma_set_mask(&dev, (u64)0), -EINVAL, "dma: set_mask 0 -> -EINVAL");
+    CK_EQ(dma_set_mask((struct device *)0, DMA_BIT_MASK(32)), -EINVAL,
+          "dma: set_mask NULL dev -> -EINVAL");
+    CK_EQ((int)(DMA_BIT_MASK(32) >> 32), 0, "dma: DMA_BIT_MASK(32) has high bits clear");
+    CK_EQ((int)(DMA_BIT_MASK(32) & (u64)0xffffffff), -1,
+          "dma: DMA_BIT_MASK(32) low 32 bits all set");
+
+    (void)arkrtos_ldrv_dma_set_ops((const struct arkrtos_ldrv_dma_ops *)0);
+}
+
 int main(void)
 {
     printf("== ldrv host tests ==\n");
@@ -1482,6 +1712,7 @@ int main(void)
     test_gpiod();
     test_regmap();
     test_pinctrl();
+    test_dma();
     test_printf();
     test_reset_semantics();
     test_irq();

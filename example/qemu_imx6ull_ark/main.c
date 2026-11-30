@@ -51,6 +51,7 @@
 #include <linux/of.h>            /* 静态 device_node / ldrv_property */
 #include <linux/regmap.h>        /* 寄存器映射：regmap_read / write / update_bits */
 #include <linux/pinctrl/consumer.h> /* pinctrl 状态：pinctrl_get / select_state */
+#include <linux/dma-mapping.h>      /* DMA 映射：派发给板级 ops */
 #endif
 
 /* A-profile 的软件帧是 64 字节整帧（16 字），一个任务 2 KB 与其它 QEMU 目标
@@ -1464,6 +1465,218 @@ static void pinctrl_demo(void)
         arkrtos_board_puts("[PINCTRL] FAIL\n");
     }
 }
+
+/* ============================================================
+ * DMA 的端到端读数（[DMA] 行）
+ * @details 这一层**不假设**恒等映射，也不替板级决定缓存策略：分配与 cache
+ *          维护全部由板级 `struct arkrtos_ldrv_dma_ops` 负责。QEMU 不建模任何
+ *          DMA 控制器，所以这里装一份「identity 映射 + 记账」的板级 ops，验证：
+ *          - 没有 ops 时 alloc/map **响亮失败**（不假装可用）；
+ *          - 有 ops 时方向与参数原样透传、identity 地址成立、sync 的 to_cpu
+ *            方向对；dmam 走设备自己的 DMA 登记表并正确收尾。
+ *          真机上板级 ops 里做 dcache clean/invalidate 并返回真实总线地址，
+ *          内核核心一行不改。
+ * ============================================================ */
+static unsigned char s_dma_demo_buf[32];
+static u32 s_dma_demo_frees;
+static u32 s_dma_demo_sync_dev;
+static u32 s_dma_demo_sync_cpu;
+static u32 s_dma_demo_unmaps;
+static int s_dma_demo_dir;
+
+static void *dma_demo_alloc(struct device *dev, arkrtos_uptr_t size,
+                            dma_addr_t *handle)
+{
+    (void)dev;
+    if (size > (arkrtos_uptr_t)sizeof(s_dma_demo_buf))
+    {
+        return (void *)0;
+    }
+    *handle = (dma_addr_t)(arkrtos_uptr_t)s_dma_demo_buf;
+    return s_dma_demo_buf;
+}
+
+static void dma_demo_free(struct device *dev, arkrtos_uptr_t size, void *cpu,
+                          dma_addr_t handle)
+{
+    (void)dev;
+    (void)size;
+    (void)handle;
+    if (cpu == (void *)s_dma_demo_buf)
+    {
+        s_dma_demo_frees++;
+    }
+}
+
+static dma_addr_t dma_demo_map(struct device *dev, void *cpu,
+                               arkrtos_uptr_t size, int dir)
+{
+    (void)dev;
+    if ((size == 0u) || (size > (arkrtos_uptr_t)sizeof(s_dma_demo_buf)))
+    {
+        return DMA_MAPPING_ERROR;
+    }
+    s_dma_demo_dir = dir;
+    return (dma_addr_t)(arkrtos_uptr_t)cpu;
+}
+
+static void dma_demo_unmap(struct device *dev, dma_addr_t addr,
+                           arkrtos_uptr_t size, int dir)
+{
+    (void)dev;
+    (void)addr;
+    (void)size;
+    (void)dir;
+    s_dma_demo_unmaps++;
+}
+
+static void dma_demo_sync(struct device *dev, dma_addr_t addr,
+                          arkrtos_uptr_t size, int dir, int to_cpu)
+{
+    (void)dev;
+    (void)addr;
+    (void)size;
+    (void)dir;
+    if (to_cpu)
+    {
+        s_dma_demo_sync_cpu++;
+    }
+    else
+    {
+        s_dma_demo_sync_dev++;
+    }
+}
+
+static const struct arkrtos_ldrv_dma_ops s_dma_demo_ops = {
+    dma_demo_alloc, dma_demo_free, dma_demo_map, dma_demo_unmap, dma_demo_sync
+};
+
+static void dma_kv(const char *key, int32 value)
+{
+    arkrtos_board_puts("[DMA] ");
+    arkrtos_board_puts(key);
+    arkrtos_board_putc('=');
+    if(value < 0)
+    {
+        arkrtos_board_putc('-');
+        arkrtos_board_putu((uint32)(-value));
+    }
+    else
+    {
+        arkrtos_board_putu((uint32)value);
+    }
+    arkrtos_board_putc('\n');
+}
+
+static void dma_demo(void)
+{
+    struct device dev = { 0 };
+    const struct arkrtos_ldrv_dma_ops *prev;
+    dma_addr_t h;
+    void *cpu;
+    int32 bad = 0;
+
+    dev.init_name = "dma-demo";
+
+    /* ① 没有板级 ops：必须响亮失败 */
+    prev = arkrtos_ldrv_dma_set_ops((const struct arkrtos_ldrv_dma_ops *)0);
+    dma_kv("ops_prev_null", (prev == (const struct arkrtos_ldrv_dma_ops *)0) ? 1 : 0);
+    if(prev != (const struct arkrtos_ldrv_dma_ops *)0)
+    {
+        bad |= 1;
+    }
+    h = (dma_addr_t)1;
+    cpu = dma_alloc_coherent(&dev, 16u, &h, GFP_KERNEL);
+    dma_kv("noops_alloc_null", (cpu == (void *)0) ? 1 : 0);
+    if((cpu != (void *)0) || (h != DMA_MAPPING_ERROR))
+    {
+        bad |= 2;
+    }
+    dma_kv("noops_map_err",
+           (dma_map_single(&dev, s_dma_demo_buf, 8u, DMA_TO_DEVICE) ==
+            DMA_MAPPING_ERROR) ? 1 : 0);
+    if(dma_map_single(&dev, s_dma_demo_buf, 8u, DMA_TO_DEVICE) !=
+       DMA_MAPPING_ERROR)
+    {
+        bad |= 4;
+    }
+
+    /* ② 装上 identity 板级 ops */
+    (void)arkrtos_ldrv_dma_set_ops(&s_dma_demo_ops);
+    h = (dma_addr_t)0;
+    cpu = dma_alloc_coherent(&dev, 32u, &h, GFP_KERNEL);
+    dma_kv("alloc_err", (cpu == (void *)0) ? 1 : 0);
+    dma_kv("handle_identity",
+           (h == (dma_addr_t)(arkrtos_uptr_t)s_dma_demo_buf) ? 1 : 0);
+    if((cpu != (void *)s_dma_demo_buf) ||
+       (h != (dma_addr_t)(arkrtos_uptr_t)s_dma_demo_buf))
+    {
+        bad |= 8;
+    }
+    dma_kv("map_identity",
+           (dma_map_single(&dev, s_dma_demo_buf, 8u, DMA_TO_DEVICE) ==
+            (dma_addr_t)(arkrtos_uptr_t)s_dma_demo_buf) ? 1 : 0);
+    dma_kv("dir_to_device", (int32)s_dma_demo_dir);
+    if(s_dma_demo_dir != (int)DMA_TO_DEVICE)
+    {
+        bad |= 16;
+    }
+
+    s_dma_demo_sync_dev = 0u;
+    s_dma_demo_sync_cpu = 0u;
+    dma_sync_single_for_device(&dev, (dma_addr_t)(arkrtos_uptr_t)s_dma_demo_buf,
+                               8u, DMA_TO_DEVICE);
+    dma_sync_single_for_cpu(&dev, (dma_addr_t)(arkrtos_uptr_t)s_dma_demo_buf,
+                            8u, DMA_FROM_DEVICE);
+    s_dma_demo_unmaps = 0u;
+    dma_unmap_single(&dev, (dma_addr_t)(arkrtos_uptr_t)s_dma_demo_buf, 8u,
+                     DMA_TO_DEVICE);
+    dma_kv("sync_dev", (int32)s_dma_demo_sync_dev);
+    dma_kv("sync_cpu", (int32)s_dma_demo_sync_cpu);
+    dma_kv("unmap", (int32)s_dma_demo_unmaps);
+    if((s_dma_demo_sync_dev != 1u) || (s_dma_demo_sync_cpu != 1u) ||
+       (s_dma_demo_unmaps != 1u))
+    {
+        bad |= 32;
+    }
+    dma_free_coherent(&dev, 32u, cpu, h);
+
+    /* ③ dmam：设备自己的登记表（上限 2），表满明确失败并把块退回 */
+    s_dma_demo_frees = 0u;
+    cpu = dmam_alloc_coherent(&dev, 32u, &h, GFP_KERNEL);
+    dma_kv("dmam_used", (int32)arkrtos_ldrv_devres_dma_used(&dev));
+    (void)dmam_alloc_coherent(&dev, 32u, &h, GFP_KERNEL);
+    dma_kv("dmam_full_err",
+           (dmam_alloc_coherent(&dev, 32u, &h, GFP_KERNEL) == (void *)0) ? 1 : 0);
+    if((arkrtos_ldrv_devres_dma_used(&dev) != 2u) || (s_dma_demo_frees != 1u))
+    {
+        bad |= 64;
+    }
+    dmam_free_coherent(&dev, 32u, cpu, (dma_addr_t)(arkrtos_uptr_t)s_dma_demo_buf);
+    dma_kv("dmam_after", (int32)arkrtos_ldrv_devres_dma_used(&dev));
+    if(arkrtos_ldrv_devres_dma_used(&dev) != 1u)
+    {
+        bad |= 128;
+    }
+    arkrtos_ldrv_devres_release_all(&dev);
+
+    dma_kv("mask_bad", dma_set_mask(&dev, (u64)0));
+    if(dma_set_mask(&dev, (u64)0) != -EINVAL)
+    {
+        bad |= 256;
+    }
+    (void)arkrtos_ldrv_dma_set_ops((const struct arkrtos_ldrv_dma_ops *)0);
+
+    if(bad == 0)
+    {
+        arkrtos_board_puts("[DMA] PASS\n");
+    }
+    else
+    {
+        arkrtos_board_puts("[DMA] FAIL\n");
+    }
+}
+
 #endif /* ARKRTOS_USE_LINUX_DRV */
 
 #if (ARKRTOS_USE_IRQ == 1)
@@ -1810,6 +2023,7 @@ int main(void)
     gpiod_demo();
     regmap_demo();
     pinctrl_demo();
+    dma_demo();
 #endif
 
 #if (ARKRTOS_USE_IRQ == 1)

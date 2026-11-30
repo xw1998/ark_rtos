@@ -34,6 +34,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/regmap.h>
 #include <linux/pinctrl/consumer.h>
+#include <linux/dma-mapping.h>
 #include "arkrtos_irq.h"
 #include <stdarg.h>
 
@@ -546,6 +547,8 @@ void devm_kfree(struct device *dev, void *ptr)
 void arkrtos_ldrv_devres_release_irq(struct device *dev);
 void arkrtos_ldrv_devres_release_gpiod(struct device *dev);
 
+static void ldrv_devres_release_dma(struct device *dev);
+
 void arkrtos_ldrv_devres_release_all(struct device *dev)
 {
     if (!dev) {
@@ -555,6 +558,7 @@ void arkrtos_ldrv_devres_release_all(struct device *dev)
      * 自己的上下文，必须都排在 kfree 之前。 */
     arkrtos_ldrv_devres_release_gpiod(dev);
     arkrtos_ldrv_devres_release_irq(dev);
+    ldrv_devres_release_dma(dev);
     while (dev->res_used > 0u) {
         dev->res_used--;
         kfree(dev->res[dev->res_used].ptr);
@@ -2039,6 +2043,226 @@ int pinctrl_select_state(struct pinctrl *p, struct pinctrl_state *state)
         return -ENOTSUP;   /* 本板没有 pinctrl 支持：不假装成功 */
     }
     return s_pinctrl_apply(p->dev, state->name);
+}
+
+/* ============================================================
+ * 六点九、DMA 映射：API 表面 + 派发（地址与缓存维护交板级）
+ * @details 内核核心只拥有「API 表面 + 参数/方向校验 + devm 记账 + 统一派发」，
+ *          分配与 cache 维护交给板级注册的 `struct arkrtos_ldrv_dma_ops`。
+ *
+ *          为什么不做「默认恒等映射 + 按需 flush」：本层拿不到「这块内存可不可
+ *          缓存」的事实，猜错就是**静默数据损坏**（设备读到脏行、CPU 读到旧值）。
+ *          所以没有板级 ops 时，`dma_alloc_coherent()` 返回 NULL、
+ *          `dma_map_single()` 返回 `DMA_MAPPING_ERROR` —— 都是响亮的失败，驱动
+ *          按 Linux 写法 `if (!buf) return -ENOMEM;` 就能退出，而不是以为内存已
+ *          可用于 DMA。航空级系统宁可「明确不支持」，不可「假装能用」。
+ * ============================================================ */
+
+static const struct arkrtos_ldrv_dma_ops *s_dma_ops;
+
+const struct arkrtos_ldrv_dma_ops *arkrtos_ldrv_dma_set_ops(
+    const struct arkrtos_ldrv_dma_ops *ops)
+{
+    const struct arkrtos_ldrv_dma_ops *old = s_dma_ops;
+
+    s_dma_ops = ops;
+    return old;
+}
+
+/* 方向合法性：`DMA_NONE` 不传给映射函数（Linux 同）。用 int 比较，避免枚举
+ * 与整型混比在 -Wconversion 下告警。 */
+static int ldrv_dma_dir_ok(int dir)
+{
+    return (dir == (int)DMA_TO_DEVICE) || (dir == (int)DMA_FROM_DEVICE) ||
+           (dir == (int)DMA_BIDIRECTIONAL);
+}
+
+/* 由 release_all 调用：把 dmam_alloc_coherent 登记的块按逆序退回板级分配器。
+ * 放在这里（而不是 devres 那节）是因为它要用 s_dma_ops。 */
+static void ldrv_devres_release_dma(struct device *dev)
+{
+    while (dev->res_dma_used > 0u) {
+        struct ldrv_devres_dma *e;
+
+        dev->res_dma_used--;
+        e = &dev->res_dma[dev->res_dma_used];
+        if (s_dma_ops && s_dma_ops->free_coherent && e->cpu) {
+            s_dma_ops->free_coherent(dev, e->size, e->cpu, e->handle);
+        }
+        e->cpu = (void *)0;
+        e->size = 0u;
+        e->handle = (dma_addr_t)0;
+    }
+}
+
+void *dma_alloc_coherent(struct device *dev, arkrtos_uptr_t size,
+                         dma_addr_t *dma_handle, u32 gfp)
+{
+    dma_addr_t handle = DMA_MAPPING_ERROR;
+    void *cpu;
+
+    (void)gfp;
+    if (dma_handle) {
+        *dma_handle = DMA_MAPPING_ERROR;   /* 失败时调用方也能看到「不是地址」 */
+    }
+    if (!dev || (size == 0u) || !dma_handle) {
+        return (void *)0;
+    }
+    if (!s_dma_ops || !s_dma_ops->alloc_coherent) {
+        return (void *)0;                  /* 本板没有 DMA 支持：明确失败 */
+    }
+    cpu = s_dma_ops->alloc_coherent(dev, size, &handle);
+    if (!cpu) {
+        return (void *)0;
+    }
+    *dma_handle = handle;
+    return cpu;
+}
+
+void dma_free_coherent(struct device *dev, arkrtos_uptr_t size,
+                       void *cpu_addr, dma_addr_t dma_handle)
+{
+    /* 没有 ops 就是空操作：只有 alloc 成功过的地址才该走到这里，正确驱动
+     * 走不到。这里不能「替它 kfree」——分配者不是本层。 */
+    if (!s_dma_ops || !s_dma_ops->free_coherent) {
+        return;
+    }
+    s_dma_ops->free_coherent(dev, size, cpu_addr, dma_handle);
+}
+
+dma_addr_t dma_map_single(struct device *dev, void *cpu_addr,
+                          arkrtos_uptr_t size, enum dma_data_direction dir)
+{
+    if (!dev || !cpu_addr || (size == 0u) || !ldrv_dma_dir_ok((int)dir)) {
+        return DMA_MAPPING_ERROR;
+    }
+    if (!s_dma_ops || !s_dma_ops->map_single) {
+        return DMA_MAPPING_ERROR;          /* 没人做 cache 维护：不能假装映射好 */
+    }
+    return s_dma_ops->map_single(dev, cpu_addr, size, (int)dir);
+}
+
+void dma_unmap_single(struct device *dev, dma_addr_t dma_addr,
+                      arkrtos_uptr_t size, enum dma_data_direction dir)
+{
+    if (!s_dma_ops || !s_dma_ops->unmap_single) {
+        return;
+    }
+    if (!ldrv_dma_dir_ok((int)dir) || (dma_addr == DMA_MAPPING_ERROR)) {
+        return;                            /* 无效映射没东西可解 */
+    }
+    s_dma_ops->unmap_single(dev, dma_addr, size, (int)dir);
+}
+
+void dma_sync_single_for_cpu(struct device *dev, dma_addr_t dma_addr,
+                             arkrtos_uptr_t size, enum dma_data_direction dir)
+{
+    if (!s_dma_ops || !s_dma_ops->sync_single) {
+        return;
+    }
+    if (!ldrv_dma_dir_ok((int)dir) || (dma_addr == DMA_MAPPING_ERROR)) {
+        return;
+    }
+    s_dma_ops->sync_single(dev, dma_addr, size, (int)dir, 1);
+}
+
+void dma_sync_single_for_device(struct device *dev, dma_addr_t dma_addr,
+                                arkrtos_uptr_t size,
+                                enum dma_data_direction dir)
+{
+    if (!s_dma_ops || !s_dma_ops->sync_single) {
+        return;
+    }
+    if (!ldrv_dma_dir_ok((int)dir) || (dma_addr == DMA_MAPPING_ERROR)) {
+        return;
+    }
+    s_dma_ops->sync_single(dev, dma_addr, size, (int)dir, 0);
+}
+
+int dma_mapping_error(struct device *dev, dma_addr_t dma_addr)
+{
+    (void)dev;                             /* Linux 也忽略 dev */
+    return (dma_addr == DMA_MAPPING_ERROR) ? 1 : 0;
+}
+
+void *dmam_alloc_coherent(struct device *dev, arkrtos_uptr_t size,
+                          dma_addr_t *dma_handle, u32 gfp)
+{
+    dma_addr_t handle = DMA_MAPPING_ERROR;
+    void *cpu;
+
+    if (!dev) {
+        if (dma_handle) {
+            *dma_handle = DMA_MAPPING_ERROR;
+        }
+        return (void *)0;
+    }
+    cpu = dma_alloc_coherent(dev, size, &handle, gfp);
+    if (!cpu) {
+        return (void *)0;
+    }
+    if (dev->res_dma_used >= ARK_LDRV_DEVRES_DMA_MAX) {
+        /* 表满：把刚分配的块退回板级分配器，再明确失败（不能泄漏）。 */
+        if (s_dma_ops && s_dma_ops->free_coherent) {
+            s_dma_ops->free_coherent(dev, size, cpu, handle);
+        }
+        if (dma_handle) {
+            *dma_handle = DMA_MAPPING_ERROR;
+        }
+        return (void *)0;
+    }
+    dev->res_dma[dev->res_dma_used].cpu = cpu;
+    dev->res_dma[dev->res_dma_used].size = size;
+    dev->res_dma[dev->res_dma_used].handle = handle;
+    dev->res_dma_used++;
+    if (dma_handle) {
+        *dma_handle = handle;
+    }
+    return cpu;
+}
+
+void dmam_free_coherent(struct device *dev, arkrtos_uptr_t size,
+                        void *cpu_addr, dma_addr_t dma_handle)
+{
+    u32 i;
+
+    if (!dev || !cpu_addr) {
+        return;
+    }
+    /* 摘掉自己的登记，防 release_all 二次释放（与 devm_pinctrl_put 同理）。 */
+    for (i = 0u; i < dev->res_dma_used; i++) {
+        if (dev->res_dma[i].cpu == cpu_addr) {
+            u32 k;
+
+            for (k = i + 1u; k < dev->res_dma_used; k++) {
+                dev->res_dma[k - 1u] = dev->res_dma[k];
+            }
+            dev->res_dma_used--;
+            dev->res_dma[dev->res_dma_used].cpu = (void *)0;
+            dev->res_dma[dev->res_dma_used].size = 0u;
+            dev->res_dma[dev->res_dma_used].handle = (dma_addr_t)0;
+            break;
+        }
+    }
+    dma_free_coherent(dev, size, cpu_addr, dma_handle);
+}
+
+u32 arkrtos_ldrv_devres_dma_used(const struct device *dev)
+{
+    return dev ? dev->res_dma_used : 0u;
+}
+
+int dma_set_mask(struct device *dev, u64 mask)
+{
+    if (!dev || (mask == (u64)0)) {
+        return -EINVAL;
+    }
+    return 0;
+}
+
+int dma_set_coherent_mask(struct device *dev, u64 mask)
+{
+    return dma_set_mask(dev, mask);
 }
 
 /* ============================================================

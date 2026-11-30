@@ -36,9 +36,9 @@ not driver-body changes. What a driver actually needs from the kernel is:
 ## 2 Composition
 
 ```
-kernelsrc/linuxshim/include/linux/      17 thin headers, all self-written (no Linux source)
+kernelsrc/linuxshim/include/linux/      18 thin headers, all self-written (no Linux source)
 kernelsrc/include/arkrtos_ldrv.h        Ark-side ledger and entry points
-kernelsrc/src/arkrtos_ldrv.c            ~2300 lines: arena/devres/DT/platform/gpiolib/gpiod/regmap/pinctrl/clk/irq/printf
+kernelsrc/src/arkrtos_ldrv.c            ~2550 lines: arena/devres/DT/platform/gpiolib/gpiod/regmap/pinctrl/dma/clk/irq/printf
 board/imx6ull_100ask/drvgpio_mxc.c     first Linux-style driver: i.MX6UL GPIO1..5 (board-level)
 
 **Why the chip driver is not under `kernelsrc/src/`**: every example Makefile picks up
@@ -110,7 +110,11 @@ get_optional/get_index_optional`, `gpiod_put`, `devm_gpiod_get(...)`,
 `devm_regmap_init_mmio`/`regmap_exit`/`regmap_read`/`regmap_write`/
 `regmap_update_bits`/`regmap_bulk_read`/`regmap_bulk_write` (see 4.4),
 **pinctrl state selection** `pinctrl_get`/`devm_pinctrl_get`/`pinctrl_put`/
-`devm_pinctrl_put`/`pinctrl_lookup_state`/`pinctrl_select_state` (see 4.5), `clk_*`,
+`devm_pinctrl_put`/`pinctrl_lookup_state`/`pinctrl_select_state` (see 4.5),
+**DMA mapping** `dma_alloc_coherent`/`dma_free_coherent`/`dma_map_single`/
+`dma_unmap_single`/`dma_sync_single_for_{cpu,device}`/`dma_mapping_error`/
+`dmam_alloc_coherent`/`dmam_free_coherent`/`dma_set_mask`/`dma_set_coherent_mask`
+(see 4.6), `clk_*`,
 `printk`/`pr_*`/`dev_*`,
 `readl/writel/readb/writeb/setbits_le32/clrbits_le32`.
 
@@ -118,7 +122,8 @@ get_optional/get_index_optional`, `gpiod_put`, `devm_gpiod_get(...)`,
 subsystem **beyond private level/edge lines** — `IRQF_SHARED`, `IRQF_ONESHOT`
 (threaded IRQ), irq-domain trees and affinity (the linear domain suffices, see
 `arkrtos_irq.h`); `gpio_to_irq` returns `-ENOSYS` without a callback;
-DMA, `gpio-hog`, `gpiod_get_array`/`gpiod_set_debounce`; the pinctrl **driver
+`gpio-hog`, `gpiod_get_array`/`gpiod_set_debounce`; scatterlist / `dma_map_sg`,
+`dma_pool`, dmaengine, IOMMU (DMA is single-buffer mapping only, see 4.6); the pinctrl **driver
 side** (`pinctrl_register`/`pinctrl_desc`/`pinctrl_map` tables, which belong to the
 board and a specific IOMUX — the core only provides consumer semantics, see 4.5);
 regmap's
@@ -267,6 +272,41 @@ int pinctrl_select_state(struct pinctrl *p, struct pinctrl_state *state);
   `pinctrl_map` tables), `pinctrl_gpio_*`, `pinctrl_force_*`, and resolving state
   names into pinmux groups/functions.
 
+### 4.6 DMA: API surface + dispatch, allocation and cache upkeep on the board
+
+```c
+void *dma_alloc_coherent(struct device *dev, arkrtos_uptr_t size,
+                         dma_addr_t *dma_handle, u32 gfp);
+dma_addr_t dma_map_single(struct device *dev, void *cpu_addr,
+                          arkrtos_uptr_t size, enum dma_data_direction dir);
+void dma_sync_single_for_device(...);   /* CPU wrote: clean */
+void dma_sync_single_for_cpu(...);      /* device wrote: invalidate */
+int  dma_mapping_error(struct device *dev, dma_addr_t addr);
+```
+
+- **The core makes no address or cache assumption**: allocating memory, computing
+  a bus address, and cache clean/invalidate all come from the board's
+  `struct arkrtos_ldrv_dma_ops` (`arkrtos_ldrv_dma_set_ops()`). Those depend on
+  the architecture (caches on or off, identity mapping or not, line size), which
+  the core does not know; a new SoC only swaps the board ops.
+- **No board ops -> loud failure**: `dma_alloc_coherent()` returns NULL with
+  `*dma_handle = DMA_MAPPING_ERROR`; `dma_map_single()` returns
+  `DMA_MAPPING_ERROR` and `dma_mapping_error()` is true. A driver's Linux-style
+  `if (!buf) return -ENOMEM;` then exits. **Why not default identity mapping with
+  empty flush**: the layer cannot know whether the memory is cacheable, and
+  guessing wrong silently corrupts data (device sees a stale line, CPU sees an old
+  value) — unacceptable for an aviation-grade RTOS.
+- **Validation**: `size == 0`, `cpu_addr == NULL`, `dev == NULL`, `DMA_NONE` or an
+  invalid direction all fail the map; `unmap`/`sync` only dispatch when the
+  direction is valid and the address is not the sentinel.
+- **`dmam_alloc_coherent` uses the device's own DMA table** (2 entries, release
+  action `dma_free_coherent`): a full table returns the freshly allocated block to
+  the board and returns NULL (no leak); an explicit `dmam_free_coherent()` removes
+  its entry so `release_all` cannot double-free.
+- **`dma_set_mask`/`dma_set_coherent_mask`** only accept a mask (addresses are
+  uptr-wide); 0 -> `-EINVAL`.
+- **Not done**: scatterlist / `dma_map_sg`, `dma_pool`, dmaengine, IOMMU.
+
 ## 5 Switch and build
 
 `ARKRTOS_USE_LINUX_DRV`, default **0** (`arkrtos_features.h` + `Kconfig.features`).
@@ -336,6 +376,21 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [PINCTRL] devm_used=1
 [PINCTRL] devm_after_put=0
 [PINCTRL] PASS
+[DMA] ops_prev_null=1
+[DMA] noops_alloc_null=1
+[DMA] noops_map_err=1
+[DMA] alloc_err=0
+[DMA] handle_identity=1
+[DMA] map_identity=1
+[DMA] dir_to_device=0
+[DMA] sync_dev=1
+[DMA] sync_cpu=1
+[DMA] unmap=1
+[DMA] dmam_used=1
+[DMA] dmam_full_err=1
+[DMA] dmam_after=1
+[DMA] mask_bad=-22
+[DMA] PASS
 ```
 
 `devres=10` (not 11) proves the failed probe's single allocation was unwound;
@@ -355,19 +410,26 @@ shows an undeclared state is `-ENODEV` (not NULL), `select_nohook=-95` shows
 `hook_sleep=1`/`hook_calls=2` show the board callback receives exactly the names
 from `pinctrl-names`, one call per state, and `devm_used=1`/`devm_after_put=0`
 show devm reuses `res[]` and an explicit put drops its own entry (no double free).
+In the `[DMA]` block, `noops_alloc_null=1`/`noops_map_err=1` show allocation and
+mapping fail loudly without board ops; `handle_identity=1`/`map_identity=1` show
+the demo board ops return identity bus addresses (QEMU models no DMA controller);
+`dir_to_device=0` shows the direction reaches the board; `sync_dev=1`/`sync_cpu=1`/
+`unmap=1` show each post-step dispatched once with the right `to_cpu`; and
+`dmam_full_err=1`/`dmam_after=1` show a full dmam table fails explicitly while an
+explicit free drops one entry.
 
 ## 7 Gate `tools/ldrv_gate.py`
 
 Four parts, all required: (1) `LDRV=0` has **zero** shim symbols under `nm`;
 (2) switch default 0 consistent between `features.h` and `Kconfig`; (3) host test
-`test_ldrv_host.c` — **399** assertions across arena/devres/device-tree/platform/
-gpiolib/gpiod/interrupt/printf/regmap/pinctrl; (4) QEMU line-by-line reconciliation — 5 controller bases derived
+`test_ldrv_host.c` — **451** assertions across arena/devres/device-tree/platform/
+gpiolib/gpiod/interrupt/printf/regmap/pinctrl/dma; (4) QEMU line-by-line reconciliation — 5 controller bases derived
 from `IMX6UL_GPIO_BASE(n)`/`IMX6UL_GPIO_NUM`, lines-per-controller from
 `MXC_GPIO_NR_LINES` (no hard-coded constants), plus the negative probe `rc=-5`,
 gpiolib readouts, the `heap_used=440 peak=480 devres=10` ledger, 15 `[GPIOD]` +
-11 `[REGMAP]` + 14 `[PINCTRL]` readouts and all four `PASS` lines, with no
-`FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`. The gate carries a `self_check()` that fails
-if any of 23 bad-log mutations goes uncaught. It registers as `ci_gate`'s
+11 `[REGMAP]` + 14 `[PINCTRL]` + 15 `[DMA]` readouts and all five `PASS` lines,
+with no `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`. The gate carries a `self_check()` that
+fails if any of 28 bad-log mutations goes uncaught. It registers as `ci_gate`'s
 `ldrv` item.
 
 A second gate, **`tools/hw_decoupling_gate.py`** (`hw-decoupling` in `ci_gate`),

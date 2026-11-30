@@ -1705,12 +1705,15 @@ def check_ldrv():
          自动放线）、regmap（MMIO 写穿透、update_bits 掩码、max_register
          上界、devm 复用 res[]）、pinctrl（状态名只从 `pinctrl-names` 取、
          无板级回调必须 `-ENOTSUP` 而不是静默成功、devm 复用 res[] 且显式
-         put 摘登记）、`DR` 读回写、`heap_used=440 peak=480 devres=10` 的账本。
+         put 摘登记）、DMA 映射（没板级 ops 时 alloc/map 响亮失败、方向与
+         `to_cpu` 透传、`dmam_*` 走设备自己的登记表）、`DR` 读回写、
+         `heap_used=440 peak=480 devres=10` 的账本。
 
     已知仿真边界：QEMU 的 imx GPIO 只有 0x20 字节窗口、没有 DR_SET、不把输出
     回灌 PSR（读 DR 会混算 GDIR/PSR，所以 regmap 探针用 GDIR）、不实现中断
     （`to_irq` -> -ENOSYS）。门禁按这些实测事实判，不当成缺陷掩盖。不覆盖：
-    `.ko` 加载（Ark 自研 ABI，已移出范围）、中断子系统、DMA/sysfs。
+    `.ko` 加载（Ark 自研 ABI，已移出范围）、中断子系统、sysfs、scatterlist/
+    dmaengine。
     """
     r = _run_check([sys.executable, os.path.join("tools", "ldrv_gate.py")])
     txt = ((r.stdout or "") + (r.stderr or "")).strip()
@@ -1718,8 +1721,8 @@ def check_ldrv():
         ok("ldrv",
            "5 gpio controllers probed by compatible (base from board macros) + "
            "negative probe unwound + gpiolib/DR-readback/heap-ledger + zero "
-           "shim symbols in LDRV=0 + 399 host checks "
-           "(incl. gpiod/regmap/pinctrl)")
+           "shim symbols in LDRV=0 + 451 host checks "
+           "(incl. gpiod/regmap/pinctrl/dma)")
     else:
         fail("ldrv", txt[-320:])
 

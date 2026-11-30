@@ -19,7 +19,8 @@
 *             gpiolib（chip + legacy 编号接口）、clk 哑实现、printk、kmalloc、
 *             readl/writel、of_property、request_irq（挂在内核中断账本上，
 *             见 arkrtos_irq.h）、`gpiod_*` 描述符、regmap（MMIO）、pinctrl
-*             状态选择。**没有** DMA、电源管理、sysfs、threaded IRQ；
+*             状态选择、DMA 映射（分配与 cache 维护交板级，见下）。
+*             **没有**电源管理、sysfs、threaded IRQ、scatterlist/dmaengine；
 *          4. 分配器是链接期定长的静态 arena，不允许睡眠；`GFP_*` 被忽略。
 */
 #ifndef __ARKRTOS_LDRV_H__
@@ -137,6 +138,41 @@ int arkrtos_ldrv_register_builtin_drivers(void);
 typedef int (*arkrtos_ldrv_pinctrl_apply_fn)(struct device *dev, const char *state);
 
 void arkrtos_ldrv_pinctrl_set_apply(arkrtos_ldrv_pinctrl_apply_fn fn);
+
+/* ============================================================
+ * DMA 的板级 ops（**板级责任**）。内核侧的 DMA 层只做 API 表面、方向/参数
+ * 校验、devm 记账与派发；分配内存、换算总线地址、cache clean/invalidate 全部
+ * 由板级提供 —— 这些强依赖体系结构（cache 开没开、是否恒等映射、行宽）。
+ *
+ * 为什么不在内核核心里给个「恒等映射 + 空 flush」的默认实现：本层拿不到
+ * 「这块内存可不可缓存」的事实，猜错就是**静默数据损坏**（设备读到脏行、CPU
+ * 读到旧值）。所以没注册 ops 时 `dma_alloc_coherent()` 返回 NULL、
+ * `dma_map_single()` 返回 `DMA_MAPPING_ERROR` —— 都是响亮的失败，驱动按
+ * Linux 写法 `if (!buf) return -ENOMEM;` 就能退出，而不是以为内存已可用于
+ * DMA。航空级系统宁可「明确不支持」，不可「假装能用」。
+ *
+ * 约定：地址用 `arkrtos_uptr_t`（shim 的 `dma_addr_t` 就是它，uptr 宽）；
+ * `dir` 是 `enum dma_data_direction` 的整型值（0/1/2）；`sync_single` 的
+ * `to_cpu` 非 0 表示「设备写完、交给 CPU 读」（invalidate），0 表示「CPU 写完、
+ * 交给设备读」（clean）。返回值：`alloc_coherent` 失败返回 NULL（handle 不用
+ * 关心），`map_single` 失败返回全 1 哨兵。传 NULL 注销（只用于测试/卸载）。
+ * ============================================================ */
+struct arkrtos_ldrv_dma_ops {
+    void       *(*alloc_coherent)(struct device *dev, arkrtos_uptr_t size,
+                                  arkrtos_uptr_t *handle);
+    void        (*free_coherent)(struct device *dev, arkrtos_uptr_t size,
+                                 void *cpu, arkrtos_uptr_t handle);
+    arkrtos_uptr_t (*map_single)(struct device *dev, void *cpu,
+                                 arkrtos_uptr_t size, int dir);
+    void        (*unmap_single)(struct device *dev, arkrtos_uptr_t addr,
+                                arkrtos_uptr_t size, int dir);
+    void        (*sync_single)(struct device *dev, arkrtos_uptr_t addr,
+                               arkrtos_uptr_t size, int dir, int to_cpu);
+};
+
+/* 装/卸板级 DMA ops，返回先前那份（便于测试与恢复）。 */
+const struct arkrtos_ldrv_dma_ops *arkrtos_ldrv_dma_set_ops(
+    const struct arkrtos_ldrv_dma_ops *ops);
 
 #ifdef __cplusplus
 }

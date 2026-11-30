@@ -46,6 +46,16 @@ struct ldrv_devres_gpiod {
     struct gpio_desc *desc;
 };
 
+/* dmam_alloc_coherent() 的登记项：卸载时 dma_free_coherent()（要板级 DMA ops）。
+ * 与上面三张表同理分开：释放动作是「交给板级分配器」，不是 kfree/free_irq。 */
+#define ARK_LDRV_DEVRES_DMA_MAX 2
+
+struct ldrv_devres_dma {
+    void           *cpu;
+    arkrtos_uptr_t  size;
+    dma_addr_t      handle;
+};
+
 struct device {
     const char          *init_name;
     void                *driver_data;
@@ -57,6 +67,8 @@ struct device {
     u32                  res_irq_used;
     struct ldrv_devres_gpiod res_gpiod[ARK_LDRV_DEVRES_GPIOD_MAX];
     u32                  res_gpiod_used;
+    struct ldrv_devres_dma res_dma[ARK_LDRV_DEVRES_DMA_MAX];
+    u32                  res_dma_used;
 };
 
 static inline const char *dev_name(const struct device *dev)
@@ -80,5 +92,6 @@ void *devm_kzalloc(struct device *dev, arkrtos_uptr_t size, u32 flags);
 void  devm_kfree(struct device *dev, void *ptr);
 void  arkrtos_ldrv_devres_release_all(struct device *dev);
 u32   arkrtos_ldrv_devres_used(const struct device *dev);
+u32   arkrtos_ldrv_devres_dma_used(const struct device *dev);
 
 #endif /* _LINUX_DEVICE_H */
