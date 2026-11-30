@@ -1630,7 +1630,8 @@ def check_arm_a7_kernel():
     txt = ((r.stdout or "") + (r.stderr or "")).strip()
     if r.returncode == 0 and "QEMU-A7-KERNEL-GATE OK" in txt:
         ok("imx6ul-kernel",
-           "tick 500ms +/-10% + [B] switch + SVC round-trip on mcimx6ul-evk")
+           "tick 500ms +/-10% + [B] switch + SVC round-trip + IRQ core (GIC 160 lines, "
+           "SGI 真投递/无人认领仍应答) on mcimx6ul-evk")
     else:
         fail("imx6ul-kernel", txt[-320:])
 
@@ -1713,7 +1714,7 @@ def check_ldrv():
         ok("ldrv",
            "5 gpio controllers probed by compatible (base from board macros) + "
            "negative probe unwound + gpiolib/DR-readback/heap-ledger + zero "
-           "shim symbols in LDRV=0 + 190 host checks")
+           "shim symbols in LDRV=0 + 227 host checks (incl. request_irq ledger)")
     else:
         fail("ldrv", txt[-320:])
 
