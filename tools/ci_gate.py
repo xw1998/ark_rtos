@@ -1744,7 +1744,7 @@ def check_hw_decoupling():
         ok("hw-decoupling",
            "kernel core chip-free (no chip identifiers, no board headers, no "
            "chip driver in kernelsrc/src) + board driver wired by Makefile + "
-           "9/9 gate self-check")
+           "arch port reads SoC facts from board + 9/9 + 6/6 gate self-check")
     else:
         fail("hw-decoupling", txt[-320:])
 

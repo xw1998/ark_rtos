@@ -139,8 +139,17 @@ ARKRTOS/
 | Cortex-M3 | port/arm/cortex-m3 | 无FPU，MPU可选 |
 | Cortex-M4 | port/arm/cortex-m4 | 有FPU和MPU |
 | Cortex-M7 | port/arm/cortex-m7 | 待实现 |
+| Cortex-A7 | port/arm/cortex-a7 | 需板级 `arkrtos_a7_platform_cfg.h` 给 SoC 事实 |
 
 将对应目录下的 `arkrtos_port.c` 和 `arkrtos_context.S` 加入工程。
+
+Cortex-A7 这一档还多一层：`port/arm/cortex-a7/` 里只有**架构**代码（向量表、短描述符
+MMU、GICv2 寄存器布局、CP15 CNTP 定时器），"DDR 窗口在哪、UART/GIC/GPT 译到哪个地址、
+停机打什么标记"这些**芯片事实**全部来自板级
+`board/<芯片>/arkrtos_a7_platform_cfg.h`（参考
+`board/imx6ull_100ask/arkrtos_a7_platform_cfg.h`）。换一颗 A7 SoC 只加这一份头、把
+`-Iboard/<芯片>` 加进 INCLUDES，port 目录的 `.c` 一行都不改；反过来，把地址写回 port
+目录会被 `hw-decoupling` 门禁的判据 D 判红。
 
 ### 3.3 第三步：实现板级适配文件
 

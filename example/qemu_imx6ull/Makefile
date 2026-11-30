@@ -23,7 +23,8 @@ ARCH_FLAGS := -mcpu=cortex-a7 -marm -mfloat-abi=soft
 BUILD := build/qemu_imx6ull
 ELF   := $(BUILD)/ark_imx6ull.elf
 
-INCLUDES := -Ikernelsrc/port/arm/cortex-a7 -Iexample/qemu_imx6ull
+INCLUDES := -Ikernelsrc/port/arm/cortex-a7 -Ikernelsrc/include \
+            -Iboard/imx6ull_100ask -Iconfig -Iexample/qemu_imx6ull
 
 CFLAGS := $(ARCH_FLAGS) -g -O1 -ffreestanding -fno-common -nostdlib -nostartfiles \
           -fno-builtin -ffunction-sections -fdata-sections -Wall -Wextra -MMD -MP

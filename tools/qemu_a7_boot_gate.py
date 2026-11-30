@@ -216,6 +216,7 @@ def build(gcc, outdir):
               "-ffreestanding", "-fno-common", "-nostdlib", "-nostartfiles",
               "-fno-builtin", "-ffunction-sections", "-fdata-sections",
               "-Wall", "-Wextra", "-I" + PLATFORM_DIR, "-I" + SRC_DIR,
+              "-I" + os.path.join(ROOT, "board", "imx6ull_100ask"),
               # 平台层只需要分区几何（ARKRTOS_TASK_MAX_NUM / CHIP_FLASH_*）；
               # 它是 config/arkrtos_partition.h，不是内核全局配置。
               "-I" + os.path.join(ROOT, "config")]

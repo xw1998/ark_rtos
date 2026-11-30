@@ -73,8 +73,8 @@
 #if ((ARKRTOS_PAGING_APPS_MAX < 1u) || (ARKRTOS_PAGING_APPS_MAX > 8u))
 #error "ARKRTOS_PAGING_APPS_MAX 必须在 1..8（每空间 16 KB 一级表 + 每 MiB 1 KB 二级表）"
 #endif
-#if ((ARKRTOS_A7_PG_POOL_BASE + (ARKRTOS_A7_PG_POOL_FRAMES * 4096u)) > 0xA0000000u)
-#error "帧池越出 mcimx6ul-evk 的 DDR 上界 0xA0000000"
+#if ((ARKRTOS_A7_PG_POOL_BASE + (ARKRTOS_A7_PG_POOL_FRAMES * 4096u)) > A7_RAM_END)
+#error "帧池越出板级配置的 DDR 上界 A7_RAM_END"
 #endif
 
 #define A7PG_L1_ENTRIES     4096u

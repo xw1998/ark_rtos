@@ -196,14 +196,14 @@ static inline uint32 a7_mpidr_read(void)
 
 /* ============================================================
  * GIC（GICv2：Distributor + CPU Interface）
- * @details 基址来自板级配置；偏移量是 GICv2 架构固定值。
+ * @details 两个基址来自板级：`arkrtos_board_config.h` 包含的
+ *          `arkrtos_a7_platform_cfg.h` 给出 A7_GIC_DIST_BASE /
+ *          A7_GIC_CPU_BASE；下面全是 GICv2 架构固定偏移，与芯片无关。
+ *
+ *          这里**故意不再写 #ifndef 兜底值**：兜底值就是「port 认识这颗
+ *          芯片」，换一颗 A7 SoC 时会静默编成错地址（能打印、一进中断就丢），
+ *          而不是在编译期报「你没告诉我 GIC 在哪」。
  * ============================================================ */
-#ifndef A7_GIC_DIST_BASE
-#define A7_GIC_DIST_BASE    0x00A01000u
-#endif
-#ifndef A7_GIC_CPU_BASE
-#define A7_GIC_CPU_BASE     0x00A02000u
-#endif
 
 #define A7_GICD_CTLR        (*(volatile uint32 *)(A7_GIC_DIST_BASE + 0x000u))
 #define A7_GICD_TYPER       (*(volatile uint32 *)(A7_GIC_DIST_BASE + 0x004u))

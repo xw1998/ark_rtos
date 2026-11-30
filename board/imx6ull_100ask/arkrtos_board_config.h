@@ -65,8 +65,15 @@
  * CNTFRQ 为 0 时的兜底值，取同一个数。 */
 #define ARKRTOS_MACHINE_TIMER_HZ     62500000u
 
-/* i.MX6UL UART1（ttymxc0）基址：控制台轮询输出。 */
-#define ARKRTOS_IMX6ULL_UART1_BASE   0x02020000u
+/* Cortex-A7 平台层的 SoC 事实（DDR 窗口、UART1/GIC/GPT 基址、故障标记）
+ * 全在这份头里，port 目录的 .c 只认 A7_* 名字。它单独成头是因为
+ * `arkrtos_a7_platform.c` 与 `tools/qemu_a7_boot_gate.py` 要在**不包含**
+ * 本文件（没有内核）的前提下编出来，见那份头的说明。 */
+#include "arkrtos_a7_platform_cfg.h"
+
+/* i.MX6UL UART1（ttymxc0）基址：控制台轮询输出。数值的唯一真源已经上移到
+ * arkrtos_a7_platform_cfg.h 的 A7_UART1_BASE，这里只是板级旧名字的别名。 */
+#define ARKRTOS_IMX6ULL_UART1_BASE   A7_UART1_BASE
 
 /* 复位：A-profile 没有 AIRCR.SYSRESETREQ 这种标准写法（那是 M-profile），
  * 这里不定义 ARKRTOS_PLATFORM_REBOOT_PORT，port 层的软复位返回不支持。 */

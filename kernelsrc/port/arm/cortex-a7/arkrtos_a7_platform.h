@@ -19,8 +19,12 @@
 
 #include <stdint.h>
 
-/* ---- 控制台：i.MX6UL UART1（ttymxc0） ---- */
-#define A7_UART1_BASE       0x02020000u
+/* SoC 事实（DDR 窗口、UART/GIC/GPT 基址、故障标记）全部来自板级。
+ * 本目录的 `.c` 不写死任何地址：换一颗 A7 SoC 只换这一份头，
+ * 平台层与 port 层一行都不改。 */
+#include "arkrtos_a7_platform_cfg.h"
+
+/* ---- 控制台：板级配置指定的 UART（i.MX6UL 上是 UART1 / ttymxc0） ---- */
 void a7_console_init(void);
 void a7_putc(char c);
 void a7_puts(const char *s);
@@ -66,9 +70,7 @@ uint32_t a7_mmu_ttbr0(void);
 void a7_vectors_install(void);     /* 写 VBAR = &_vectors */
 void a7_fault(uint32_t tag);       /* 未定义/预取/数据异常：打标记后停机 */
 
-/* ---- GIC-400 ---- */
-#define A7_GIC_DIST_BASE    0x00A01000u
-#define A7_GIC_CPU_BASE     0x00A02000u
+/* ---- GIC-400（dist/cpu 基址来自板级配置） ---- */
 void a7_gic_init(void);
 uint32_t a7_gic_security_extn(void);   /* GICD_TYPER.bit10 */
 void a7_gic_enable_irq(uint32_t irq, uint8_t priority);
@@ -103,9 +105,7 @@ uint32_t arkrtos_port_user_fault_count(void);
 uint32_t arkrtos_port_trap_stack_base(int32_t tid);
 uint32_t arkrtos_port_trap_stack_watermark(int32_t tid);
 
-/* ---- i.MX GPT 周期定时器 ---- */
-#define A7_GPT1_BASE        0x02098000u
-#define A7_GPT1_IRQ         55u
+/* ---- SoC 周期定时器（本档是 i.MX GPT1；基址与 IRQ 号来自板级配置） ---- */
 void a7_gpt_init(uint32_t ocr1, uint32_t irq_enable);
 uint32_t a7_gpt_counter(void);
 void a7_gpt_irq_clear(void);

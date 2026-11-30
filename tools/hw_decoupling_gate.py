@@ -13,7 +13,7 @@
      内核源码不直接 `#include` 它）；
   2. **契约层**：`arkrtos_hal.h` / `arkrtos_ldrv.h` 里声明的钩子，由 board 实现。
 
-三道判据（任一不过即 FAIL）：
+四道判据（任一不过即 FAIL）：
 
   A. **芯片标识符扫描**：注释与字符串剥掉之后，`kernelsrc/src/*.c` 与
      `kernelsrc/include/*.h` 里出现芯片/外设专有名字即失败
@@ -40,7 +40,7 @@
        （漏编 = 链接期才发现；钩子若写成弱默认实现，就会变成「0 驱动」假绿，
        所以 `arkrtos_ldrv.h` 里故意不给弱默认）。
 
-门禁自带 9 组合成样本自检（该抓的抓、不该抓的不抓），样本全在内存里造，
+门禁自带 9 + 4 组合成样本自检（该抓的抓、不该抓的不抓），样本全在内存里造，
 不落盘。
 """
 
@@ -100,6 +100,30 @@ FORBIDDEN_INCLUDES = [
 CHIP_DRIVER_NAME = re.compile(r"(^|_)(drv|mxc|stm32|imx|soc)([_.]|$)", re.IGNORECASE)
 
 HOOK_SYMBOL = "arkrtos_ldrv_register_builtin_drivers"
+
+# 判据 D：架构 port 目录与它的 SoC 事实头。
+# A7 的 port 目录（向量表 / 短描述符 MMU / GIC-400 布局 / CP15 CNTP）是
+# **架构**代码，换一颗 A7 SoC 不该改它；芯片事实（地址、DDR 窗口、故障标记）
+# 只许来自板级的 arkrtos_a7_platform_cfg.h。这条判据把「今天刚好合规」变成
+# 「以后不许退回去」：地址字面量一旦重新写进 port 目录就判红。
+ARCH_PORT_DIR = os.path.join("kernelsrc", "port", "arm", "cortex-a7")
+SOC_CFG_HEADER = "arkrtos_a7_platform_cfg.h"
+SOC_FACT_REQUIRED = (
+    "A7_RAM_BASE", "A7_RAM_END", "A7_UART1_BASE",
+    "A7_GIC_DIST_BASE", "A7_GIC_CPU_BASE",
+    "A7_GPT1_BASE", "A7_GPT1_IRQ", "A7_FAULT_TAG",
+)
+# i.MX6UL 的外设基址：只能出现在板级 cfg 头里，port 目录的代码里出现即判红。
+SOC_ADDR_LITERALS = (
+    "0x02020000", "0x00a01000", "0x00a02000", "0x02098000",
+)
+# DDR 窗口（0x80000000/0xA0000000）单独按**比较用法**抓：这两个数在别处是
+# 合法的位模式（GPT_CR.SWR 就是 0x80000000），裸字面量匹配会误报，所以只认
+# 「拿来比大小」的形态——那才是「port 把内存映射写死了」。
+SOC_WINDOW_PATTERNS = (
+    r"(?:>=|<=|>|<)\s*0x80000000u?",
+    r"(?:>=|<=|>|<)\s*0xa0000000u?",
+)
 
 _errors = []
 _checks = 0
@@ -303,6 +327,92 @@ def check_driver_placement():
     return ok
 
 
+def check_arch_port_soc_facts():
+    """判据 D：架构 port 不认识芯片——SoC 事实只能来自板级 cfg 头。"""
+    ok = True
+    port_dir = os.path.join(ROOT, ARCH_PORT_DIR)
+    if not os.path.isdir(port_dir):
+        bad("arch port dir missing: %s" % ARCH_PORT_DIR)
+        return False
+
+    # D1：port 目录的代码里不许出现芯片名（注释与字符串不算，理由同判据 A）。
+    hits = []
+    for name in sorted(os.listdir(port_dir)):
+        if not name.endswith((".c", ".h")):
+            continue
+        rel = "%s/%s" % (ARCH_PORT_DIR.replace(os.sep, "/"), name)
+        text = strip_comments_and_strings(read_text(os.path.join(port_dir, name)))
+        for line_no, line in enumerate(text.split("\n"), 1):
+            for pat in CHIP_PATTERNS:
+                m = re.search(pat, line, re.IGNORECASE)
+                if m:
+                    hits.append((rel, line_no, m.group(0)))
+    if hits:
+        for rel, line_no, tok in hits[:8]:
+            bad("chip name inside arch port code: %s:%d -> %r" % (rel, line_no, tok))
+        ok = False
+    else:
+        note("arch port code names no chip (comments/strings excluded)")
+
+    # D2：port 里不许写死 SoC 地址字面量（代码段，注释/字符串不算）。
+    addr_hits = []
+    for name in sorted(os.listdir(port_dir)):
+        if not name.endswith((".c", ".h")):
+            continue
+        rel = "%s/%s" % (ARCH_PORT_DIR.replace(os.sep, "/"), name)
+        text = strip_comments_and_strings(read_text(os.path.join(port_dir, name))).lower()
+        for lit in SOC_ADDR_LITERALS:
+            if lit in text:
+                addr_hits.append((rel, lit))
+        for pat in SOC_WINDOW_PATTERNS:
+            m = re.search(pat, text)
+            if m:
+                addr_hits.append((rel, m.group(0).strip()))
+    if addr_hits:
+        for rel, lit in addr_hits[:8]:
+            bad("SoC address literal %s in arch port: %s (move it to board/*/%s)"
+                % (lit, rel, SOC_CFG_HEADER))
+        ok = False
+    else:
+        note("arch port hard-codes no SoC address literal")
+
+    # D3：平台头必须从板级 cfg 头取事实，且那份头真的在 board/ 下、宏齐全。
+    platform_h = os.path.join(port_dir, "arkrtos_a7_platform.h")
+    if not os.path.isfile(platform_h):
+        bad("missing %s/arkrtos_a7_platform.h" % ARCH_PORT_DIR.replace(os.sep, "/"))
+        return False
+    head_text = read_text(platform_h)
+    if ('#include "%s"' % SOC_CFG_HEADER) not in head_text:
+        bad("arkrtos_a7_platform.h does not include %s" % SOC_CFG_HEADER)
+        ok = False
+
+    board_root = os.path.join(ROOT, BOARD_DIR)
+    cfg_found = None
+    for b in sorted(os.listdir(board_root)) if os.path.isdir(board_root) else []:
+        cand = os.path.join(board_root, b, SOC_CFG_HEADER)
+        if os.path.isfile(cand):
+            cfg_found = "%s/%s/%s" % (BOARD_DIR, b, SOC_CFG_HEADER)
+            cfg_text = read_text(cand)
+            missing = [m for m in SOC_FACT_REQUIRED
+                       if not re.search(r"#\s*define\s+%s\b" % m, cfg_text)]
+            if missing:
+                bad("%s does not define %s" % (cfg_found, ", ".join(missing)))
+                ok = False
+            else:
+                note("SoC facts come from %s (%d macro(s))"
+                     % (cfg_found, len(SOC_FACT_REQUIRED)))
+            break
+    if cfg_found is None:
+        bad("no board/*/%s supplies the A7 SoC facts" % SOC_CFG_HEADER)
+        ok = False
+    return ok
+
+def _soc_literal_check(src):
+    text = strip_comments_and_strings(src).lower()
+    return (any(lit in text for lit in SOC_ADDR_LITERALS)
+            or any(re.search(p, text) for p in SOC_WINDOW_PATTERNS)
+            or any(re.search(p, text, re.IGNORECASE) for p in CHIP_PATTERNS))
+
 def _synth_check(src, expect_hit):
     stripped = strip_comments_and_strings(src)
     hit = any(re.search(p, stripped, re.IGNORECASE) for p in CHIP_PATTERNS)
@@ -333,6 +443,24 @@ def self_check():
             ok = False
     if ok:
         note("self-check 9/9 (code hits, comments/strings do not)")
+
+    # 判据 D 的 4 条样本：写死地址/芯片名要抓，注释与宏用法不抓。
+    d_samples = [
+        ("SoC address in code", '#define UART_BASE 0x02020000u', True),
+        ("GIC address in code", 'REG(0x00A01000 + 0x0C) = 1u;', True),
+        ("DDR window compare in code",
+         'int n = (base >= 0x80000000u && base < 0xA0000000u);', True),
+        ("address only in comment", '/* DDR 到 0xA0000000 为止 */\nint x;', False),
+        ("bit mask that happens to be 0x80000000",
+         'REG(GPT_CR) = 0x80000000u;', False),
+        ("macro-based access", 'REG(A7_UART1_BASE + 0x40u) = c;', False),
+    ]
+    for name, src, expect in d_samples:
+        if _soc_literal_check(src) != expect:
+            bad("self-check D: sample %r expected hit=%s" % (name, expect))
+            ok = False
+    if ok:
+        note("self-check D 6/6 (SoC literals hit, comments/macros/bit-mask do not)")
     return ok
 
 
@@ -346,10 +474,12 @@ def main():
     ok = check_chip_identifiers() and ok
     ok = check_reverse_includes() and ok
     ok = check_driver_placement() and ok
+    ok = check_arch_port_soc_facts() and ok
     if not ok:
         print("HW-DECOUPLING-GATE FAIL (%d problem(s))" % len(_errors))
         return 1
-    print("HW-DECOUPLING-GATE OK (kernel core chip-free, board drivers wired)")
+    print("HW-DECOUPLING-GATE OK (kernel core chip-free, board drivers wired, "
+          "arch port reads SoC facts from board)")
     return 0
 
 

@@ -1,4 +1,8 @@
-/* Ark RTOS - ARM Cortex-A7 平台层实现（i.MX6UL / mcimx6ul-evk）
+/* Ark RTOS - ARM Cortex-A7 平台层实现
+ *
+ * 这一层只写 **ARMv7-A 架构** 的代码（向量表、短描述符 MMU、GIC-400 的
+ * 寄存器布局、CP15 CNTP 定时器）；「是哪颗芯片、寄存器译到哪、DDR 有多宽」
+ * 全部来自板级的 `arkrtos_a7_platform_cfg.h`，本文件不出现任何 SoC 地址。
  * -----------------------------------------------------------------------------
  * 顺序上这些函数必须在开中断之前全部做完：控制台 → 向量表 → MMU → GIC → GPT。
  * 倒过来做的后果是「第一条中断进来时向量表还没装」，QEMU 会把 lr 指到 0x4
@@ -94,7 +98,8 @@ void a7_vectors_install(void)
 
 void a7_fault(uint32_t tag)
 {
-    a7_puts("\n[imx6ull] FAULT tag=");
+    /* 芯片名来自板级配置：读数里看到哪一行，就知道是哪颗芯片的平台层倒了。 */
+    a7_puts(A7_FAULT_TAG);
     a7_putx(tag);
     a7_puts(" (halt)\n");
     for (;;) {
@@ -143,7 +148,9 @@ void a7_mmu_init(void)
 
     for (i = 0u; i < A7_L1_ENTRIES; i++) {
         uint32_t base = i << 20;
-        int normal = (base >= 0x80000000u && base < 0xA0000000u) ? 1 : 0;
+        /* 「普通内存窗口」是芯片事实（板级 A7_RAM_BASE/A7_RAM_END），
+         * 不是架构常量：窗口内 WB-WA 可执行，窗口外按设备内存映射。 */
+        int normal = (base >= A7_RAM_BASE && base < A7_RAM_END) ? 1 : 0;
         s_a7_l1[i] = a7_section_desc(base, normal);
     }
 
