@@ -1773,6 +1773,189 @@ static void sg_demo(void)
 }
 
 /* ============================================================
+ * dma_pool 定长块池的端到端读数（[DMAPOOL] 行）
+ * @details 块仍然由板级 `alloc_coherent` 一块一块给（这里是一份只给两块、
+ *          记账 free 的 identity 板级 ops），池只做「对齐/边界挑偏移 + 空闲表
+ *          复用 + 销毁整体退回」。对账五件事：① create 不预分配；② 对齐在块内
+ *          算死；③ 复用不回头找板级、total 不涨；④ 活跃块下 destroy 回 -EBUSY
+ *          且一块不放；⑤ 边界池挑出的块不跨窗口；没 ops 时 alloc 响亮失败。
+ * ============================================================ */
+static unsigned char s_pool_demo_mem[2][96];
+static u32 s_pool_demo_allocs;
+static u32 s_pool_demo_frees;
+static dma_addr_t s_pool_demo_base;
+
+static void *pool_demo_alloc(struct device *dev, arkrtos_uptr_t size,
+                             dma_addr_t *handle)
+{
+    u32 i;
+
+    (void)dev;
+    if ((size > (arkrtos_uptr_t)sizeof(s_pool_demo_mem[0])) ||
+        (s_pool_demo_allocs >= 2u))
+    {
+        *handle = DMA_MAPPING_ERROR;
+        return (void *)0;
+    }
+    i = s_pool_demo_allocs++;
+    *handle = s_pool_demo_base + (dma_addr_t)(i * 0x100u);
+    return s_pool_demo_mem[i];
+}
+
+static void pool_demo_free(struct device *dev, arkrtos_uptr_t size, void *cpu,
+                           dma_addr_t handle)
+{
+    u32 i;
+
+    (void)dev;
+    (void)size;
+    (void)handle;
+    for (i = 0u; i < 2u; i++)
+    {
+        if ((void *)s_pool_demo_mem[i] == cpu)
+        {
+            s_pool_demo_frees++;
+            return;
+        }
+    }
+}
+
+static dma_addr_t pool_demo_map(struct device *dev, void *cpu,
+                                arkrtos_uptr_t size, int dir)
+{
+    (void)dev;
+    (void)size;
+    (void)dir;
+    return (dma_addr_t)(arkrtos_uptr_t)cpu;
+}
+
+static void pool_demo_unmap(struct device *dev, dma_addr_t addr,
+                            arkrtos_uptr_t size, int dir)
+{
+    (void)dev;
+    (void)addr;
+    (void)size;
+    (void)dir;
+}
+
+static void pool_demo_sync(struct device *dev, dma_addr_t addr,
+                           arkrtos_uptr_t size, int dir, int to_cpu)
+{
+    (void)dev;
+    (void)addr;
+    (void)size;
+    (void)dir;
+    (void)to_cpu;
+}
+
+static const struct arkrtos_ldrv_dma_ops s_pool_demo_ops = {
+    pool_demo_alloc, pool_demo_free, pool_demo_map, pool_demo_unmap,
+    pool_demo_sync
+};
+
+static int32 s_pool_bad;
+
+static void pool_kv(const char *key, int32 got, int32 want)
+{
+    gext_kv("DMAPOOL", key, got);
+    if(got != want)
+    {
+        s_pool_bad = 1;
+    }
+}
+
+static void dma_pool_demo(void)
+{
+    struct device dev = { 0 };
+    struct dma_pool *p;
+    void *a;
+    void *b;
+    void *c;
+    dma_addr_t ha = DMA_MAPPING_ERROR;
+    dma_addr_t hb = DMA_MAPPING_ERROR;
+    dma_addr_t hc = DMA_MAPPING_ERROR;
+
+    dev.init_name = "pool-demo";
+    s_pool_bad = 0;
+    s_pool_demo_allocs = 0u;
+    s_pool_demo_frees = 0u;
+    s_pool_demo_base = (dma_addr_t)0x1009u;
+
+    /* ① 没有板级 ops：create 仍成功、alloc 响亮失败 */
+    (void)arkrtos_ldrv_dma_set_ops((const struct arkrtos_ldrv_dma_ops *)0);
+    p = dma_pool_create("pnoops", &dev, 16u, 1u, 0u);
+    pool_kv("noops_create", (p != (struct dma_pool *)0) ? 1 : 0, 1);
+    pool_kv("noops_alloc",
+            (dma_pool_alloc(p, GFP_KERNEL, &ha) == (void *)0) ? 1 : 0, 1);
+    pool_kv("noops_handle", (ha == DMA_MAPPING_ERROR) ? 1 : 0, 1);
+    pool_kv("noops_destroy", dma_pool_destroy(p), 0);
+
+    /* ② 对齐池：create 不预分配，首块 32 对齐 */
+    (void)arkrtos_ldrv_dma_set_ops(&s_pool_demo_ops);
+    p = dma_pool_create("p32", &dev, 32u, 32u, 0u);
+    pool_kv("create", (p != (struct dma_pool *)0) ? 1 : 0, 1);
+    pool_kv("create_board_calls", (int32)s_pool_demo_allocs, 0);
+    a = dma_pool_alloc(p, GFP_KERNEL, &ha);
+    pool_kv("alloc", (a != (void *)0) ? 1 : 0, 1);
+    pool_kv("align_ok", ((ha & (dma_addr_t)31u) == 0u) ? 1 : 0, 1);
+    pool_kv("dma0", (int32)ha, 0x1020);
+    pool_kv("cpu_bump", (a == (void *)(s_pool_demo_mem[0] + 23)) ? 1 : 0, 1);
+    pool_kv("total1", (int32)arkrtos_ldrv_dma_pool_total(p), 1);
+
+    b = dma_pool_alloc(p, GFP_KERNEL, &hb);
+    pool_kv("total2", (int32)arkrtos_ldrv_dma_pool_total(p), 2);
+    pool_kv("board2", (int32)s_pool_demo_allocs, 2);
+
+    /* ③ 复用：free 后再要，不回头找板级 */
+    dma_pool_free(p, a, ha);
+    c = dma_pool_alloc(p, GFP_KERNEL, &hc);
+    pool_kv("reuse", (c == a) ? 1 : 0, 1);
+    pool_kv("reuse_dma", (hc == ha) ? 1 : 0, 1);
+    pool_kv("reuse_board", (int32)s_pool_demo_allocs, 2);
+    pool_kv("reuse_total", (int32)arkrtos_ldrv_dma_pool_total(p), 2);
+
+    /* ④ 活跃块下 destroy：-EBUSY，一块都不放 */
+    pool_kv("busy_destroy", dma_pool_destroy(p), -EBUSY);
+    pool_kv("busy_live", (int32)arkrtos_ldrv_dma_pool_live(p), 2);
+    pool_kv("busy_frees", (int32)s_pool_demo_frees, 0);
+    dma_pool_free(p, c, hc);
+    dma_pool_free(p, b, hb);
+    pool_kv("after_free_live", (int32)arkrtos_ldrv_dma_pool_live(p), 0);
+    pool_kv("destroy", dma_pool_destroy(p), 0);
+    pool_kv("board_free", (int32)s_pool_demo_frees, 2);
+
+    /* ⑤ 边界池：整块必须落在同一个 32 字节窗口里 */
+    s_pool_demo_allocs = 0u;
+    s_pool_demo_frees = 0u;
+    s_pool_demo_base = (dma_addr_t)0x2019u;
+    p = dma_pool_create("p16b32", &dev, 16u, 1u, 32u);
+    pool_kv("b_create", (p != (struct dma_pool *)0) ? 1 : 0, 1);
+    ha = DMA_MAPPING_ERROR;
+    a = dma_pool_alloc(p, GFP_KERNEL, &ha);
+    pool_kv("b_alloc", (a != (void *)0) ? 1 : 0, 1);
+    pool_kv("b_dma", (int32)ha, 0x2020);
+    pool_kv("b_window",
+            ((((arkrtos_uptr_t)ha) >> 5) == (((arkrtos_uptr_t)ha + 15u) >> 5)) ? 1 : 0, 1);
+    dma_pool_free(p, a, ha);
+    pool_kv("b_destroy", dma_pool_destroy(p), 0);
+
+    /* ⑥ 参数关：边界比块小必须当场拒绝 */
+    pool_kv("bad_boundary",
+            (dma_pool_create("bad", &dev, 16u, 1u, 8u) ==
+             (struct dma_pool *)0) ? 1 : 0, 1);
+
+    (void)arkrtos_ldrv_dma_set_ops((const struct arkrtos_ldrv_dma_ops *)0);
+    if(s_pool_bad == 0)
+    {
+        arkrtos_board_puts("[DMAPOOL] PASS\n");
+    }
+    else
+    {
+        arkrtos_board_puts("[DMAPOOL] FAIL\n");
+    }
+}
+
+/* ============================================================
  * gpiod 数组 / 硬件防抖 / gpio-hog 的端到端读数
  *          （[GPIOARR] / [DEBOUNCE] / [HOG] 行）
  * @details 三段都在 QEMU 上跑真链路：
@@ -2642,6 +2825,7 @@ int main(void)
     pinctrl_demo();
     dma_demo();
     sg_demo();
+    dma_pool_demo();
 #endif
 
 #if (ARKRTOS_USE_IRQ == 1)

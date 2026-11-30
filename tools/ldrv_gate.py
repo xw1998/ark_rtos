@@ -381,6 +381,50 @@ def judge(text, geo):
     need(r"^\[SG\] left=0$", "sg: nothing is left mapped after rollback")
     need(r"^\[SG\] PASS$", "SG PASS")
 
+    # --- dma_pool 定长块池：create 不预分配、对齐/边界在块内挑、复用不打扰
+    #     板级、活跃块下 destroy 回 -EBUSY 且一块不放、没 ops 时 alloc 响亮失败 ---
+    need(r"^\[DMAPOOL\] noops_create=1$", "pool: create works without board ops")
+    need(r"^\[DMAPOOL\] noops_alloc=1$",
+         "pool: no ops -> alloc fails loudly")
+    need(r"^\[DMAPOOL\] noops_handle=1$", "pool: no ops -> sentinel handle")
+    need(r"^\[DMAPOOL\] noops_destroy=0$", "pool: empty pool destroys cleanly")
+    need(r"^\[DMAPOOL\] create=1$", "pool: create succeeds")
+    need(r"^\[DMAPOOL\] create_board_calls=0$",
+         "pool: create does not preallocate")
+    need(r"^\[DMAPOOL\] alloc=1$", "pool: first block allocated")
+    need(r"^\[DMAPOOL\] align_ok=1$", "pool: dma honours the alignment")
+    need(r"^\[DMAPOOL\] dma0=4128$",
+         "pool: aligned block starts at the first aligned address")
+    need(r"^\[DMAPOOL\] cpu_bump=1$",
+         "pool: cpu pointer carries the same offset")
+    need(r"^\[DMAPOOL\] total1=1$", "pool: total counts one board block")
+    need(r"^\[DMAPOOL\] total2=2$", "pool: second block grows total")
+    need(r"^\[DMAPOOL\] board2=2$", "pool: second block asks the board")
+    need(r"^\[DMAPOOL\] reuse=1$", "pool: reused block is the freed one")
+    need(r"^\[DMAPOOL\] reuse_dma=1$", "pool: reused block keeps its dma")
+    need(r"^\[DMAPOOL\] reuse_board=2$",
+         "pool: reuse never goes back to the board")
+    need(r"^\[DMAPOOL\] reuse_total=2$", "pool: reuse does not grow total")
+    need(r"^\[DMAPOOL\] busy_destroy=-16$",
+         "pool: destroy with live blocks -> -EBUSY")
+    need(r"^\[DMAPOOL\] busy_live=2$", "pool: busy destroy keeps the blocks")
+    need(r"^\[DMAPOOL\] busy_frees=0$",
+         "pool: busy destroy releases nothing to the board")
+    need(r"^\[DMAPOOL\] after_free_live=0$", "pool: all blocks returned")
+    need(r"^\[DMAPOOL\] destroy=0$", "pool: destroy after free returns 0")
+    need(r"^\[DMAPOOL\] board_free=2$",
+         "pool: destroy returns every block to the board")
+    need(r"^\[DMAPOOL\] b_create=1$", "pool: boundary pool created")
+    need(r"^\[DMAPOOL\] b_alloc=1$", "pool: boundary block allocated")
+    need(r"^\[DMAPOOL\] b_dma=8224$",
+         "pool: boundary pool skips past the crossing window")
+    need(r"^\[DMAPOOL\] b_window=1$",
+         "pool: block does not cross the boundary")
+    need(r"^\[DMAPOOL\] b_destroy=0$", "pool: boundary pool destroyed")
+    need(r"^\[DMAPOOL\] bad_boundary=1$",
+         "pool: boundary smaller than size is rejected")
+    need(r"^\[DMAPOOL\] PASS$", "DMAPOOL PASS")
+
     # --- gpiod 数组：一次取全部描述符、active-low 从标志格来、put 后记账回 0；
     #     坏档里第二个编号越界必须整组回卷（-ENODEV 且 requests 留 0） ---
     need(r"^\[GPIOARR\] count=2$", "array: gpiod_count=2")
@@ -588,6 +632,39 @@ def _synthetic(geo, **over):
     if over.get("sg_pass", True):
         rows.append("[SG] PASS")
     rows += [
+        "[DMAPOOL] noops_create=%d" % over.get("dp_noops_create", 1),
+        "[DMAPOOL] noops_alloc=%d" % over.get("dp_noops_alloc", 1),
+        "[DMAPOOL] noops_handle=%d" % over.get("dp_noops_handle", 1),
+        "[DMAPOOL] noops_destroy=%d" % over.get("dp_noops_destroy", 0),
+        "[DMAPOOL] create=%d" % over.get("dp_create", 1),
+        "[DMAPOOL] create_board_calls=%d" % over.get("dp_create_calls", 0),
+        "[DMAPOOL] alloc=%d" % over.get("dp_alloc", 1),
+        "[DMAPOOL] align_ok=%d" % over.get("dp_align", 1),
+        "[DMAPOOL] dma0=%d" % over.get("dp_dma0", 4128),
+        "[DMAPOOL] cpu_bump=%d" % over.get("dp_cpubump", 1),
+        "[DMAPOOL] total1=%d" % over.get("dp_total1", 1),
+        "[DMAPOOL] total2=%d" % over.get("dp_total2", 2),
+        "[DMAPOOL] board2=%d" % over.get("dp_board2", 2),
+        "[DMAPOOL] reuse=%d" % over.get("dp_reuse", 1),
+        "[DMAPOOL] reuse_dma=%d" % over.get("dp_reuse_dma", 1),
+        "[DMAPOOL] reuse_board=%d" % over.get("dp_reuse_board", 2),
+        "[DMAPOOL] reuse_total=%d" % over.get("dp_reuse_total", 2),
+        "[DMAPOOL] busy_destroy=%d" % over.get("dp_busy", -16),
+        "[DMAPOOL] busy_live=%d" % over.get("dp_busy_live", 2),
+        "[DMAPOOL] busy_frees=%d" % over.get("dp_busy_frees", 0),
+        "[DMAPOOL] after_free_live=%d" % over.get("dp_after_live", 0),
+        "[DMAPOOL] destroy=%d" % over.get("dp_destroy", 0),
+        "[DMAPOOL] board_free=%d" % over.get("dp_board_free", 2),
+        "[DMAPOOL] b_create=%d" % over.get("dp_b_create", 1),
+        "[DMAPOOL] b_alloc=%d" % over.get("dp_b_alloc", 1),
+        "[DMAPOOL] b_dma=%d" % over.get("dp_b_dma", 8224),
+        "[DMAPOOL] b_window=%d" % over.get("dp_b_window", 1),
+        "[DMAPOOL] b_destroy=%d" % over.get("dp_b_destroy", 0),
+        "[DMAPOOL] bad_boundary=%d" % over.get("dp_bad_boundary", 1),
+    ]
+    if over.get("dmapool_pass", True):
+        rows.append("[DMAPOOL] PASS")
+    rows += [
         "[GPIOARR] count=%d" % over.get("ga_count", 2),
         "[GPIOARR] ndescs=%d" % over.get("ga_ndescs", 2),
         "[GPIOARR] desc0_low=%d" % over.get("ga_low0", 0),
@@ -703,6 +780,16 @@ def self_check():
         ("sg bad segment not rolled back", {"sg_rollback": 3, "sg_left": 8}),
         ("sg mapped segment leaked on rollback", {"sg_rollunmap": 0}),
         ("sg PASS missing", {"sg_pass": False}),
+        ("pool preallocated at create", {"dp_create_calls": 1}),
+        ("pool alignment lost", {"dp_align": 0, "dp_dma0": 4105}),
+        ("pool reuse goes back to the board", {"dp_reuse_board": 3,
+                                               "dp_reuse_total": 3}),
+        ("pool busy destroy releases anyway", {"dp_busy": 0, "dp_busy_frees": 2}),
+        ("pool destroy leaks a block", {"dp_board_free": 1}),
+        ("pool block crosses the boundary", {"dp_b_dma": 8217, "dp_b_window": 0}),
+        ("pool alloc faked without ops", {"dp_noops_alloc": 0, "dp_noops_handle": 1}),
+        ("pool accepts tiny boundary", {"dp_bad_boundary": 0}),
+        ("pool PASS missing", {"dmapool_pass": False}),
         ("array not unwound", {"ga_badleft": 1}),
         ("array ndescs wrong", {"ga_ndescs": 1}),
         ("debounce faked without hook", {"db_nohook": 0}),
@@ -886,7 +973,11 @@ def main(argv):
            "task-context pump runs the bottom half, wake hook, free purges "
            "pending), scatterlist (per-segment dispatch through the board ops, "
            "zero-length segments skipped, whole-table unwind on a bad segment), "
-           "[LDRV]/[GPIOD]/[REGMAP]/[PINCTRL]/[DMA]/[SG]/[GPIOARR]/[DEBOUNCE]/"
+           "dma_pool (create does not preallocate, alignment/boundary picked "
+           "inside a board block, reuse never returns to the board, destroy with "
+           "live blocks is -EBUSY and releases nothing), "
+           "[LDRV]/[GPIOD]/[REGMAP]/[PINCTRL]/[DMA]/[SG]/[DMAPOOL]/[GPIOARR]/"
+           "[DEBOUNCE]/"
            "[HOG]/[IRQSHARE]/[IRQTHREAD] "
            "PASS on %s"
            % (geo["num"],

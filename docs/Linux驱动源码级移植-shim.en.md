@@ -124,6 +124,8 @@ registration, see 4.7), the **register map** `regmap_init_mmio`/
 the **scatterlist multi-segment mapping** `sg_init_table`/`sg_init_one`/
 `sg_set_buf`/`sg_next`/`sg_nents`/`sg_virt`/`sg_is_last`/`for_each_sg`/
 `dma_map_sg`/`dma_unmap_sg`/`dma_sync_sg_for_{cpu,device}` (see 4.6/4.9),
+the **fixed-size block pool** `dma_pool_create`/`dma_pool_alloc`/`dma_pool_free`/
+`dma_pool_destroy` (blocks still come from the board's `alloc_coherent`, see 4.10),
 `clk_*`,
 `printk`/`pr_*`/`dev_*`,
 `readl/writel/readb/writeb/setbits_le32/clrbits_le32`.
@@ -133,8 +135,8 @@ affinity (the linear domain suffices, see `arkrtos_irq.h`); **this layer creates
 no threads** — scheduling a threaded bottom half is a board/app decision, the
 pump is called from the board (see 4.8); `gpio_to_irq` returns `-ENOSYS` without
 a callback;
-`dma_pool`, dmaengine, IOMMU, the `dma_get_required_mask` family (multi-segment
-mapping exists, see 4.9); **no `struct page` means no `sg_page`/`sg_set_page`/
+dmaengine, IOMMU, the `dma_get_required_mask` family, `dmam_pool_create`
+(multi-segment mapping exists, see 4.9; the fixed-size pool is 4.10); **no `struct page` means no `sg_page`/`sg_set_page`/
 `sg_phys`**, and no adjacent-segment merging (nents is returned verbatim); the pinctrl **driver
 side** (`pinctrl_register`/`pinctrl_desc`/`pinctrl_map` tables, which belong to the
 board and a specific IOMUX — the core only provides consumer semantics, see 4.5);
@@ -326,9 +328,10 @@ int  dma_mapping_error(struct device *dev, dma_addr_t addr);
   its entry so `release_all` cannot double-free.
 - **`dma_set_mask`/`dma_set_coherent_mask`** only accept a mask (addresses are
   uptr-wide); 0 -> `-EINVAL`.
-- **Not done**: `dma_pool`, dmaengine, IOMMU, the `dma_get_required_mask`
-  family. `sg_page`/`sg_set_page`/`sg_phys` are absent too — there is no
-  `struct page` in this layer (multi-segment mapping is in 4.9).
+- **Not done**: dmaengine, IOMMU, the `dma_get_required_mask` family,
+  `dmam_pool_create`. `sg_page`/`sg_set_page`/`sg_phys` are absent too — there is
+  no `struct page` in this layer (multi-segment mapping is in 4.9, the fixed-size
+  pool in 4.10).
 
 ### 4.7 The three gpiod extras: arrays, hardware debounce, gpio-hog
 
@@ -476,6 +479,46 @@ void dma_sync_sg_for_cpu/_for_device(...);     /* touches mapped segments only *
   single-buffer path, this layer knows nothing about addresses or caches and
   will not guess.
 
+### 4.10 dma_pool: the fixed-size block pool
+
+```c
+struct dma_pool;
+struct dma_pool *dma_pool_create(const char *name, struct device *dev,
+                                 arkrtos_uptr_t size, arkrtos_uptr_t align,
+                                 arkrtos_uptr_t boundary);
+void  *dma_pool_alloc(struct dma_pool *pool, u32 gfp, dma_addr_t *handle);
+void   dma_pool_free(struct dma_pool *pool, void *vaddr, dma_addr_t dma);
+int    dma_pool_destroy(struct dma_pool *pool);   /* Linux returns void */
+```
+
+- **The pool owns no memory**: blocks still come from the board's
+  `alloc_coherent`, one block at a time; the pool only picks an aligned,
+  boundary-safe offset, recycles free blocks and hands everything back on
+  destroy. Changing SoC still means changing board ops only — no new interface,
+  and the pool knows nothing about addresses or caches.
+- **create never preallocates and always succeeds** (given valid parameters):
+  the first block is requested on the first `alloc`. So create can only fail on
+  bad parameters or a full pool table (8), and a driver never has to tell
+  "out of memory" apart from "bad argument".
+- **Alignment and boundary are settled here**: the pool asks the board for
+  `size + align - 1 + boundary - 1` bytes and picks an offset that is both
+  aligned and keeps the block inside one boundary window; if no offset fits, the
+  block goes straight back to the board and `alloc` returns NULL — it never
+  hands out an address that violates the constraints. `align` must be a power of
+  two (0 means 1); `boundary` must be a power of two and at least `size`.
+- **Reuse never disturbs the board**: `free` only pushes the block onto the free
+  list; the next `alloc` reuses it and `total` does not grow — that is the point
+  of a pool. Both tables are bounded (8 pools x 32 blocks) and fail loudly when
+  full rather than growing without limit.
+- **`destroy` returns int (a deliberate deviation from Linux)**: with live
+  blocks it returns `-EBUSY` and releases nothing — the device may still hold
+  those addresses, and quietly taking them back hands it a dangling handle.
+  Ignoring the return value still compiles, but a correct driver looks at it.
+- **No board ops or a failed board allocation**: `alloc` returns NULL with
+  `handle = DMA_MAPPING_ERROR` and neither `total` nor `live` moves; a `vaddr`/
+  `dma` pair that does not belong to this pool, or a double free, leaves the state
+  untouched.
+
 ## 5 Switch and build
 
 `ARKRTOS_USE_LINUX_DRV`, default **0** (`arkrtos_features.h` + `Kconfig.features`).
@@ -578,6 +621,36 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [SG] rollback_unmap=1
 [SG] left=0
 [SG] PASS
+[DMAPOOL] noops_create=1
+[DMAPOOL] noops_alloc=1
+[DMAPOOL] noops_handle=1
+[DMAPOOL] noops_destroy=0
+[DMAPOOL] create=1
+[DMAPOOL] create_board_calls=0
+[DMAPOOL] alloc=1
+[DMAPOOL] align_ok=1
+[DMAPOOL] dma0=4128
+[DMAPOOL] cpu_bump=1
+[DMAPOOL] total1=1
+[DMAPOOL] total2=2
+[DMAPOOL] board2=2
+[DMAPOOL] reuse=1
+[DMAPOOL] reuse_dma=1
+[DMAPOOL] reuse_board=2
+[DMAPOOL] reuse_total=2
+[DMAPOOL] busy_destroy=-16
+[DMAPOOL] busy_live=2
+[DMAPOOL] busy_frees=0
+[DMAPOOL] after_free_live=0
+[DMAPOOL] destroy=0
+[DMAPOOL] board_free=2
+[DMAPOOL] b_create=1
+[DMAPOOL] b_alloc=1
+[DMAPOOL] b_dma=8224
+[DMAPOOL] b_window=1
+[DMAPOOL] b_destroy=0
+[DMAPOOL] bad_boundary=1
+[DMAPOOL] PASS
 [IRQSHARE] req_a=0
 [IRQSHARE] req_b=0
 [IRQSHARE] a=1
@@ -655,30 +728,44 @@ hard handler ran in interrupt context and the bottom half did **not**;
 `masked=1`/`masked_after=0` show ONESHOT masks the line while queued and the pump
 unmasks it; `pending=1` → `pending_after=0`/`runs=1` show one entry in, one
 execution out; `after_free=0` shows `free_irq` left no dangling handler.
+In `[DMAPOOL]`, `create_board_calls=0` shows `dma_pool_create` touches no memory,
+`dma0=4128`/`cpu_bump=1` show the board base 0x1009 is skewed to 0x1020 by 23
+bytes (the CPU pointer moves with it), `total1=1`/`total2=2`/`board2=2` show one
+board block per allocation, and `reuse=1`/`reuse_board=2`/`reuse_total=2` show a
+freed block comes back without touching the board. `busy_destroy=-16`/
+`busy_frees=0` show destroy with live blocks refuses and releases nothing;
+`after_free_live=0`/`destroy=0`/`board_free=2` show every block goes back to the
+board once free. `b_dma=8224`/`b_window=1` show the boundary pool jumps from
+0x2019 to 0x2020 so a 16-byte block stays inside one 32-byte window, and
+`noops_alloc=1`/`noops_handle=1` show a loud failure without board ops.
 
 ## 7 Gate `tools/ldrv_gate.py`
 
 Four parts, all required: (1) `LDRV=0` has **zero** shim symbols under `nm`;
 (2) switch default 0 consistent between `features.h` and `Kconfig`; (3) host test
-`test_ldrv_host.c` — **616** assertions across arena/devres/device-tree/platform/
-gpiolib/gpiod/interrupt/printf/regmap/pinctrl/dma/scatterlist/gpiod-array/
-shared-irq/threaded-irq; (4) QEMU line-by-line reconciliation — 5 controller bases derived
+`test_ldrv_host.c` — **707** assertions across arena/devres/device-tree/platform/
+gpiolib/gpiod/interrupt/printf/regmap/pinctrl/dma/scatterlist/dma-pool/
+gpiod-array/shared-irq/threaded-irq; (4) QEMU line-by-line reconciliation — 5 controller bases derived
 from `IMX6UL_GPIO_BASE(n)`/`IMX6UL_GPIO_NUM`, lines-per-controller from
 `MXC_GPIO_NR_LINES` (no hard-coded constants), plus the negative probe `rc=-5`,
 gpiolib readouts, the `heap_used=440 peak=480 devres=10` ledger, 15 `[GPIOD]` +
-11 `[REGMAP]` + 14 `[PINCTRL]` + 15 `[DMA]` + 17 `[SG]` + 9 `[GPIOARR]` +
-9 `[DEBOUNCE]` + 10 `[HOG]` + 7 `[IRQSHARE]` + 11 `[IRQTHREAD]` readouts and all
-eleven `PASS` lines,
+11 `[REGMAP]` + 14 `[PINCTRL]` + 15 `[DMA]` + 17 `[SG]` + 29 `[DMAPOOL]` +
+9 `[GPIOARR]` + 9 `[DEBOUNCE]` + 10 `[HOG]` + 7 `[IRQSHARE]` + 11 `[IRQTHREAD]`
+readouts and all twelve `PASS` lines,
 with no
 `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`. The gate carries a `self_check()` that
-fails if any of 51 bad-log mutations goes uncaught (including an unwound-less
+fails if any of 60 bad-log mutations goes uncaught (including an unwound-less
 partial array, a faked debounce without a hook, a hog with lines left behind, a
 chip that failed to roll back, a non-inverted active-low hog, a shared fan-out
 that stops at the first `IRQ_NONE`, a line detached too early or leaked after the
 last free, a threaded handler that ran in IRQ context, ONESHOT not masked, never
 re-enabled, a pump that does nothing, a zero-length segment dispatched, a lost
 segment offset, a sync hitting an unmapped segment, an unmap that skips a mapped
-segment, a bad segment not rolled back, or a mapped segment leaked on rollback). It registers as `ci_gate`'s
+segment, a bad segment not rolled back, a mapped segment leaked on rollback, a
+pool preallocating at create, a pool losing alignment, a pool going back to the
+board on reuse, a busy destroy releasing anyway, a destroy leaking a block, a
+boundary-crossing block, a pool alloc faked without board ops, or a boundary
+smaller than the block being accepted). It registers as `ci_gate`'s
 `ldrv` item.
 
 A second gate, **`tools/hw_decoupling_gate.py`** (`hw-decoupling` in `ci_gate`),

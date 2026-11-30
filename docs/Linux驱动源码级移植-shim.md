@@ -123,6 +123,8 @@ get_index_optional`、`devm_gpiod_put`、`gpiod_direction_input/output`、
 **散列表多段映射** `sg_init_table`/`sg_init_one`/`sg_set_buf`/`sg_next`/`sg_nents`/
 `sg_virt`/`sg_is_last`/`for_each_sg`/`dma_map_sg`/`dma_unmap_sg`/
 `dma_sync_sg_for_cpu`/`dma_sync_sg_for_device`（见 §4.6/§4.9）、
+**定长块池** `dma_pool_create`/`dma_pool_alloc`/`dma_pool_free`/`dma_pool_destroy`
+（块仍来自板级 `alloc_coherent`，见 §4.10）、
 `clk_get/devm_clk_get/clk_prepare_enable/
 clk_disable_unprepare/clk_get_rate`、`printk`/`pr_*`/`dev_*`、`readl/writel/
 readb/writeb/setbits_le32/clrbits_le32`。
@@ -133,8 +135,8 @@ readb/writeb/setbits_le32/clrbits_le32`。
 - 中断子系统里的 irq domain 树、中断亲和性/优先级继承（线性域够用，见
   `arkrtos_irq.h` 的边界）；`gpio_to_irq` 有回调就用、没回调返回 `-ENOSYS`；
   **本层不创建线程**：线程化下半部的调度由板级调泵（见 §4.8）；
-- `dma_pool`、dmaengine、IOMMU、`dma_get_required_mask` 一族（多段映射已做，
-  见 §4.9）；**没有 `struct page` 就没有 `sg_page`/`sg_set_page`/`sg_phys`**，
+- dmaengine、IOMMU、`dma_get_required_mask` 一族、`dmam_pool_create`（多段映射
+  已见 §4.9，定长池见 §4.10）；**没有 `struct page` 就没有 `sg_page`/`sg_set_page`/`sg_phys`**，
   多段映射也不做相邻段合并（如实返回 nents）；
 - pinctrl 的**驱动侧**（`pinctrl_register`/`pinctrl_desc`/`pinctrl_map` 表）——那属于板级
   与具体 IOMUX，内核核心只做消费者语义（见 §4.5）；
@@ -319,9 +321,9 @@ int  dma_mapping_error(struct device *dev, dma_addr_t addr);
   NULL（不泄漏）；显式 `dmam_free_coherent()` 摘掉自己的登记，防二次释放。
 - **`dma_set_mask`/`dma_set_coherent_mask`**：只做「接受掩码」的语义（本层地址
   是 uptr 宽），传 0 → `-EINVAL`。
-- **不做的**：`dma_pool`、dmaengine、IOMMU、`dma_get_required_mask` 一族。
+- **不做的**：dmaengine、IOMMU、`dma_get_required_mask` 一族、`dmam_pool_create`。
   `sg_page`/`sg_set_page`/`sg_phys` 也不做 —— 本层没有 `struct page`（多段映射
-  见 §4.9）。
+  见 §4.9，定长池见 §4.10）。
 
 ### 4.7 gpiod 补充三件：数组、硬件消抖、gpio-hog
 
@@ -442,6 +444,37 @@ void dma_sync_sg_for_cpu/_for_device(...);       /* 只碰已映射段 */
 - **没有板级 ops 就返回 0**（表不变、不派发）：和单缓冲一样，本层不认识地址与
   cache，猜不得。
 
+### 4.10 dma_pool：定长块的池
+
+```c
+struct dma_pool;
+struct dma_pool *dma_pool_create(const char *name, struct device *dev,
+                                 arkrtos_uptr_t size, arkrtos_uptr_t align,
+                                 arkrtos_uptr_t boundary);
+void  *dma_pool_alloc(struct dma_pool *pool, u32 gfp, dma_addr_t *handle);
+void   dma_pool_free(struct dma_pool *pool, void *vaddr, dma_addr_t dma);
+int    dma_pool_destroy(struct dma_pool *pool);   /* Linux 是 void */
+```
+
+- **池不自己管内存**：块仍然由板级 `alloc_coherent` 一次一块要来，池只做
+  「对齐/边界挑偏移 + 空闲表复用 + 销毁时整体退回」。所以换 SoC 还是只换板级
+  ops，一条接口都不新增，池自己不认识地址与 cache。
+- **create 不预分配、必然成功**（只要参数合法）：第一块到第一次 `alloc` 才向板级
+  要。所以 create 失败只有「参数错」和「池表满（8 个）」两种，驱动不必区分
+  "内存不够"。
+- **对齐与边界在这里算死**：向板级多要 `align - 1 + boundary - 1` 字节，在块内挑
+  一个「既对齐、又不跨 boundary 窗口」的偏移；挑不出来把这块原样退回板级并返回
+  NULL —— 绝不交出一个违反约束的地址。`align` 必须是 2 的幂（0 当 1），
+  `boundary` 必须是 2 的幂且不小于块长（否则当场拒绝）。
+- **复用不打扰板级**：`free` 只把块挂回空闲表，下一次 `alloc` 直接复用，`total`
+  不涨 —— 这就是池存在的理由；池表/块表各有上限（8 池 × 32 块），满了响亮失败，
+  不让池无限膨胀。
+- **`destroy` 返回 int（与 Linux 有意偏差）**：还有活跃块时回 `-EBUSY` 且一块都
+  不释放 —— 设备手里可能还攥着这些地址，悄悄收回去等于给它一个悬空句柄。驱动
+  忽略返回值也照样编过，但正确驱动会看。
+- **没有板级 ops 或板级分配失败**：`alloc` 返回 NULL、`handle = DMA_MAPPING_ERROR`，
+  `total/live` 不涨；参数里 `vaddr`/`dma` 不匹配本池的块、重复释放都不动状态。
+
 ## 5 开关与构建
 
 - 开关：`ARKRTOS_USE_LINUX_DRV`，**默认 0**（`kernelsrc/include/arkrtos_features.h`
@@ -551,6 +584,36 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [SG] rollback_unmap=1
 [SG] left=0
 [SG] PASS
+[DMAPOOL] noops_create=1
+[DMAPOOL] noops_alloc=1
+[DMAPOOL] noops_handle=1
+[DMAPOOL] noops_destroy=0
+[DMAPOOL] create=1
+[DMAPOOL] create_board_calls=0
+[DMAPOOL] alloc=1
+[DMAPOOL] align_ok=1
+[DMAPOOL] dma0=4128
+[DMAPOOL] cpu_bump=1
+[DMAPOOL] total1=1
+[DMAPOOL] total2=2
+[DMAPOOL] board2=2
+[DMAPOOL] reuse=1
+[DMAPOOL] reuse_dma=1
+[DMAPOOL] reuse_board=2
+[DMAPOOL] reuse_total=2
+[DMAPOOL] busy_destroy=-16
+[DMAPOOL] busy_live=2
+[DMAPOOL] busy_frees=0
+[DMAPOOL] after_free_live=0
+[DMAPOOL] destroy=0
+[DMAPOOL] board_free=2
+[DMAPOOL] b_create=1
+[DMAPOOL] b_alloc=1
+[DMAPOOL] b_dma=8224
+[DMAPOOL] b_window=1
+[DMAPOOL] b_destroy=0
+[DMAPOOL] bad_boundary=1
+[DMAPOOL] PASS
 [GPIOARR] count=2
 [GPIOARR] ndescs=2
 [GPIOARR] desc0_low=0
@@ -636,6 +699,14 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 | `[SG] sync_dev=2` / `sync_cpu=2` | 两个同步动作只碰已映射段（空段不该被刷缓存） |
 | `[SG] unmap=2` / `left=0` | 解映射只对已映射段派发，解完 `dma_length` 全归零 |
 | `[SG] rollback=0` / `rollback_unmap=1` | 第三段超上限 → 整表回卷：返回 0，已映射的那段被解掉（泄漏 0） |
+| `[DMAPOOL] create_board_calls=0` | `dma_pool_create` 一块内存都不碰，首块留到第一次 alloc |
+| `[DMAPOOL] dma0=4128` / `cpu_bump=1` | 板级给的基址 0x1009 不对齐，块内挑到 0x1020；CPU 指针同步挪 23 字节 |
+| `[DMAPOOL] total1=1` / `total2=2` / `board2=2` | 每块都向板级要一次，total 是真实块数 |
+| `[DMAPOOL] reuse=1` / `reuse_board=2` / `reuse_total=2` | free 过的块被原样复用，板级与 total 都没再动 |
+| `[DMAPOOL] busy_destroy=-16` / `busy_frees=0` | 还有活跃块时 `destroy` 回 `-EBUSY`，一块都不退回板级 |
+| `[DMAPOOL] after_free_live=0` / `destroy=0` / `board_free=2` | 全部释放后销毁成功，两块都按板级起点退回 |
+| `[DMAPOOL] b_dma=8224` / `b_window=1` | 边界池从 0x2019 起跳到 0x2020，16 字节块完整落在同一个 32 字节窗口 |
+| `[DMAPOOL] noops_alloc=1` / `noops_handle=1` | 没有板级 ops 时 alloc 响亮失败（哨兵 handle），create 仍只记参数 |
 | `[GPIOARR] ndescs=2` / `requests=2` | 两格一个描述符，`gpios = <6 0; 7 1>` 一次全取 |
 | `[GPIOARR] bad=-19` / `bad_left=0` | 第二格编号 999 越界 → `-ENODEV`，第一格已申请也必须退回 |
 | `[GPIOARR] after_put=0` | `gpiod_put_array` 与 legacy 共用记账，put 后全释放 |
@@ -659,7 +730,7 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 
 1. **关档零符号**：`LDRV=0` 构建后 `arm-none-eabi-nm` 查不到任何 shim 符号；
 2. **开关一致**：`features.h` 默认 0 与 `Kconfig.features` 同名项同时存在；
-3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：616 条断言，覆盖 arena
+3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：707 条断言，覆盖 arena
    （首次适配/拆分/前后合并/耗尽/复用清零）、devres（登记/逆序回卷/表满/外部指针
    拒绝）、设备树（存在/缺失/长度不足/index/bool/整串 compatible/name 兜底）、
    platform（重名/表满/无 probe/匹配与探测/探测失败记账/资源与 IRQ/注销）、gpiolib
@@ -683,19 +754,22 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
    free 摘登记与 release_all 收尾、掩码协商）、**scatterlist**（建表打 END/
    `sg_nents`/`sg_next` 越界/`sg_virt` 偏移/空段无 virt/NULL 安全、逐段派发与零长
    段跳过、`dma_len` 与地址、参数关四连、sync 各两次且 `to_cpu` 正确、unmap 清字段
-   且之后再 sync 为 0、坏段整表回卷与已映射段解掉）、
+   且之后再 sync 为 0、坏段整表回卷与已映射段解掉）、**dma_pool**（create 参数关
+   六连且不碰板级、不预分配、对齐与边界挑偏移、复用不回头找板级、重复/外来释放
+   不动状态、活跃块下 destroy `-EBUSY` 且零退回、无 ops/板级失败时 NULL+哨兵、
+   池表满第 9 个 NULL 且槽位可复用）、
    `printf`（`%08x`/`%08lx`/`%-8s`/`%08d` 符号位/
    `%p`/`%%`/行尾只补一个换行）；
 4. **QEMU 逐行对账**：5 路探测基址从 `board/imx6ull_100ask/arkrtos_board.c` 的
    `IMX6UL_GPIO_BASE(n)` / `IMX6UL_GPIO_NUM` 求出、每控制器线数从
    `MXC_GPIO_NR_LINES` 求出，不抄常数；外加负向探测 `rc=-5`、gpiolib 读数、账本
    行（`heap_used=440 peak=480 devres=10`）、15 行 `[GPIOD]` + 11 行 `[REGMAP]` +
-   14 行 `[PINCTRL]` + 15 行 `[DMA]` + 17 行 `[SG]` + 9 行 `[GPIOARR]` +
-   9 行 `[DEBOUNCE]` + 10 行 `[HOG]` + 7 行 `[IRQSHARE]` + 11 行 `[IRQTHREAD]`
-   读数与十一个 `PASS`，且不得出现
+   14 行 `[PINCTRL]` + 15 行 `[DMA]` + 17 行 `[SG]` + 29 行 `[DMAPOOL]` +
+   9 行 `[GPIOARR]` + 9 行 `[DEBOUNCE]` + 10 行 `[HOG]` + 7 行 `[IRQSHARE]` +
+   11 行 `[IRQTHREAD]` 读数与十二个 `PASS`，且不得出现
    `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`。
 
-门禁自带 `self_check()`：合成一份好日志必须全过；51 类坏日志（缺 `[LDRV] PASS`、
+门禁自带 `self_check()`：合成一份好日志必须全过；60 类坏日志（缺 `[LDRV] PASS`、
 基址错、探测数错、devres 未回卷、heap 数错、errno 错、编号边界错、to_irq 假支持、
 负向 rc 错、漏进 `FAIL`、漏进 `A7 FATAL`、gpiod to_irq 假支持、gpiod noent 错、
 gpiod 请求泄漏、缺 `[GPIOD] PASS`、regmap 越界放行、regmap 读到缓存而非硬件、
@@ -703,7 +777,10 @@ gpiod 请求泄漏、缺 `[GPIOD] PASS`、regmap 越界放行、regmap 读到缓
    pinctrl devm 泄漏、缺 `[PINCTRL] PASS`、DMA 无 ops 却假报分配成功、DMA 方向丢失、
    dmam 泄漏、掩码 0 被接受、缺 `[DMA] PASS`、零长段也派发、段偏移丢失、
    同步碰到未映射段、解映射漏掉一段、坏段没整表回卷、回卷泄漏已映射段、
-   缺 `[SG] PASS`、数组半途失败却没回卷、数组 `ndescs` 错、
+   缺 `[SG] PASS`、池在 create 时预分配、池对齐丢失、池复用却回头找板级、
+   活跃块下 destroy 强行释放、池销毁漏退一块、边界块跨窗口、
+   无 ops 却假报池分配成功、边界比块小也放行、缺 `[DMAPOOL] PASS`、
+   数组半途失败却没回卷、数组 `ndescs` 错、
    无钩子却假报消抖成功、消抖微秒数丢失、hog 半途失败留下占用线、hog 失败后 chip 没回卷、
    hog 的 active-low 没取反、共享线扇出在第一条 NONE 处就停、共享线过早摘线、
    共享线最后一条 free 后泄漏、下半部在中断上下文里跑、`ONESHOT` 没关线、

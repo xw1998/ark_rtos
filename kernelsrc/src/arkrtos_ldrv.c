@@ -2732,6 +2732,317 @@ void dma_sync_sg_for_device(struct device *dev, struct scatterlist *sg,
 }
 
 /* ============================================================
+ * 六点十一、dma_pool：定长块的缓存池（地址仍来自板级分配器）
+ *
+ *          用途：驱动反复要"同尺寸、对齐、不能跨边界"的小块（描述符环、DMA
+ *          邮箱），Linux 用 dma_pool 避免每次都走页分配器。本层的池**不自己
+ *          管内存**：块仍然由板级 `alloc_coherent` 一次一块地要来，池只做
+ *          「对齐 / 边界挑选 + 空闲表复用 + 销毁时整体退回」。所以换 SoC 还是
+ *          只换板级 ops，一条接口都不新增。
+ *
+ *          三条边界（都写死在这里，驱动读不到第二条路径）：
+ *            - **不预分配、不整页切块**：`dma_pool_create()` 只要参数合法就成功，
+ *              一块内存都不碰；第一块在第一次 `alloc` 时才向板级要。所以
+ *              create 失败只可能是参数错，不会因为"内存不够"。
+ *            - **对齐与边界在这里算死**：多要 `align - 1 + boundary - 1` 字节，
+ *              在块内挑一个「既对齐、又不跨 boundary」的偏移；挑不出来就把
+ *              这块原样退回板级并返回 NULL（不返回一个违反约束的地址）。
+ *            - **`dma_pool_destroy()` 返回 int**（Linux 是 void）：还有活跃块时
+ *              回 `-EBUSY` 且一块都不释放 —— 设备手里可能还攥着这些地址，
+ *              悄悄收回去等于给它一个悬空句柄。这是与 Linux 的有意偏差，驱动
+ *              把返回值忽略掉也照样编过。
+ * ============================================================ */
+
+struct ldrv_pool_blk {
+    void      *base;         /* 板级分配起点 */
+    dma_addr_t base_dma;
+    arkrtos_uptr_t base_size;
+    void      *cpu;          /* 交给驱动的（对齐后）块起点 */
+    dma_addr_t dma;
+    struct ldrv_pool_blk *next_all;
+    struct ldrv_pool_blk *next_free;
+    int        in_use;
+};
+
+struct dma_pool {
+    int        used;
+    char       name[12];
+    struct device *dev;
+    arkrtos_uptr_t size;
+    arkrtos_uptr_t align;
+    arkrtos_uptr_t boundary;   /* 0 = 不约束 */
+    struct ldrv_pool_blk *free_list;
+    struct ldrv_pool_blk *all;
+    u32        live;           /* 在用的块 */
+    u32        total;          /* 已经向板级要过的块 */
+};
+
+#define ARK_LDRV_DMA_POOL_MAX        8u
+#define ARK_LDRV_DMA_POOL_BLOCK_MAX  32u
+
+static struct dma_pool s_dma_pools[ARK_LDRV_DMA_POOL_MAX];
+static struct ldrv_pool_blk s_dma_pool_blks[ARK_LDRV_DMA_POOL_BLOCK_MAX];
+
+static int ldrv_pow2(arkrtos_uptr_t v)
+{
+    return ((v != 0u) && ((v & (v - 1u)) == 0u)) ? 1 : 0;
+}
+
+/* 一段 [`dma`, `dma + size`) 是否落在同一个 boundary 窗口里。boundary 为 0
+ * 表示不约束（Linux 同）。 */
+static int ldrv_pool_fits(dma_addr_t dma, arkrtos_uptr_t size,
+                          arkrtos_uptr_t boundary)
+{
+    dma_addr_t start;
+    dma_addr_t end;
+
+    if (boundary == 0u) {
+        return 1;
+    }
+    start = dma & ~((dma_addr_t)boundary - 1u);
+    end = (dma + (dma_addr_t)(size - 1u)) & ~((dma_addr_t)boundary - 1u);
+    return (start == end) ? 1 : 0;
+}
+
+struct dma_pool *dma_pool_create(const char *name, struct device *dev,
+                                 arkrtos_uptr_t size, arkrtos_uptr_t align,
+                                 arkrtos_uptr_t boundary)
+{
+    u32 i;
+
+    if (!name || !dev || (size == 0u)) {
+        return (struct dma_pool *)0;
+    }
+    if (align == 0u) {
+        align = 1u;                        /* Linux 同：0 当 1 */
+    }
+    if (!ldrv_pow2(align)) {
+        return (struct dma_pool *)0;       /* 对齐不是 2 的幂：当场拒绝 */
+    }
+    if (boundary != 0u) {
+        if (!ldrv_pow2(boundary) || (boundary < size)) {
+            return (struct dma_pool *)0;   /* 边界比块还小：永远挑不出偏移 */
+        }
+    }
+    for (i = 0u; i < ARK_LDRV_DMA_POOL_MAX; i++) {
+        struct dma_pool *p = &s_dma_pools[i];
+        u32 k;
+
+        if (p->used != 0) {
+            continue;
+        }
+        p->used = 1;
+        p->dev = dev;
+        p->size = size;
+        p->align = align;
+        p->boundary = boundary;
+        p->free_list = (struct ldrv_pool_blk *)0;
+        p->all = (struct ldrv_pool_blk *)0;
+        p->live = 0u;
+        p->total = 0u;
+        for (k = 0u; k < (u32)sizeof(p->name); k++) {
+            p->name[k] = (char)0;
+        }
+        for (k = 0u; (k < (u32)(sizeof(p->name) - 1u)) && (name[k] != '\0'); k++) {
+            p->name[k] = name[k];
+        }
+        return p;
+    }
+    return (struct dma_pool *)0;           /* 池表满：响亮失败，不偷第 9 个 */
+}
+
+const char *arkrtos_ldrv_dma_pool_name(const struct dma_pool *pool)
+{
+    return pool ? pool->name : (const char *)0;
+}
+
+u32 arkrtos_ldrv_dma_pool_live(const struct dma_pool *pool)
+{
+    return pool ? pool->live : 0u;
+}
+
+u32 arkrtos_ldrv_dma_pool_total(const struct dma_pool *pool)
+{
+    return pool ? pool->total : 0u;
+}
+
+/* 在板级给的 `base/base_dma`(`base_size` 字节) 里挑一个既满足对齐又满足
+ * boundary 的偏移；挑不出来返回 0（调用方负责把这块退回板级）。 */
+static int ldrv_pool_pick(const struct dma_pool *pool, void *base,
+                          dma_addr_t base_dma, arkrtos_uptr_t base_size,
+                          void **cpu, dma_addr_t *dma)
+{
+    arkrtos_uptr_t off;
+    arkrtos_uptr_t step = pool->align;
+    arkrtos_uptr_t limit = base_size - pool->size;
+
+    /* 第一个满足对齐的偏移：让 (base_dma + off) % align == 0。 */
+    {
+        arkrtos_uptr_t mis = (arkrtos_uptr_t)(base_dma &
+                                              (dma_addr_t)(pool->align - 1u));
+
+        off = (mis == 0u) ? 0u : (pool->align - mis);
+    }
+    while (off <= limit) {
+        if (ldrv_pool_fits(base_dma + (dma_addr_t)off, pool->size,
+                           pool->boundary)) {
+            *cpu = (void *)((unsigned char *)base + off);
+            *dma = base_dma + (dma_addr_t)off;
+            return 1;
+        }
+        off += step;
+    }
+    return 0;
+}
+
+static struct ldrv_pool_blk *ldrv_pool_take_slot(void)
+{
+    u32 i;
+
+    for (i = 0u; i < ARK_LDRV_DMA_POOL_BLOCK_MAX; i++) {
+        if (s_dma_pool_blks[i].base == (void *)0) {
+            return &s_dma_pool_blks[i];
+        }
+    }
+    return (struct ldrv_pool_blk *)0;
+}
+
+void *dma_pool_alloc(struct dma_pool *pool, u32 gfp, dma_addr_t *handle)
+{
+    struct ldrv_pool_blk *blk;
+    void *cpu;
+    dma_addr_t dma;
+
+    if (!pool || (pool->used == 0)) {
+        if (handle) {
+            *handle = DMA_MAPPING_ERROR;
+        }
+        return (void *)0;
+    }
+    if (pool->free_list) {
+        /* 复用：不再打扰板级分配器（这就是池存在的理由）。 */
+        blk = pool->free_list;
+        pool->free_list = blk->next_free;
+        blk->next_free = (struct ldrv_pool_blk *)0;
+        blk->in_use = 1;
+        pool->live++;
+        if (handle) {
+            *handle = blk->dma;
+        }
+        return blk->cpu;
+    }
+    blk = ldrv_pool_take_slot();
+    if (!blk) {
+        if (handle) {
+            *handle = DMA_MAPPING_ERROR;
+        }
+        return (void *)0;                  /* 块表满：不让池无限膨胀 */
+    }
+    {
+        /* 多要「对齐 - 1 + 边界 - 1」字节，好让块内挑得出合规偏移。 */
+        arkrtos_uptr_t need = pool->size + (pool->align - 1u);
+
+        if (pool->boundary != 0u) {
+            need += pool->boundary - 1u;
+        }
+        dma = DMA_MAPPING_ERROR;
+        cpu = dma_alloc_coherent(pool->dev, need, &dma, gfp);
+        if (!cpu || (dma == DMA_MAPPING_ERROR)) {
+            if (handle) {
+                *handle = DMA_MAPPING_ERROR;
+            }
+            return (void *)0;              /* 板级没有 DMA 支持或内存不够 */
+        }
+        {
+            void *pick_cpu = (void *)0;
+            dma_addr_t pick_dma = DMA_MAPPING_ERROR;
+
+            if (!ldrv_pool_pick(pool, cpu, dma, need, &pick_cpu, &pick_dma)) {
+                /* 约束挑不出来：原样退回，绝不交出违反约束的地址。 */
+                dma_free_coherent(pool->dev, need, cpu, dma);
+                if (handle) {
+                    *handle = DMA_MAPPING_ERROR;
+                }
+                return (void *)0;
+            }
+            blk->base = cpu;
+            blk->base_dma = dma;
+            blk->base_size = need;
+            blk->cpu = pick_cpu;
+            blk->dma = pick_dma;
+        }
+    }
+    blk->in_use = 1;
+    blk->next_free = (struct ldrv_pool_blk *)0;
+    blk->next_all = pool->all;
+    pool->all = blk;
+    pool->live++;
+    pool->total++;
+    if (handle) {
+        *handle = blk->dma;
+    }
+    return blk->cpu;
+}
+
+void dma_pool_free(struct dma_pool *pool, void *vaddr, dma_addr_t dma)
+{
+    struct ldrv_pool_blk *blk;
+
+    if (!pool || !vaddr || (pool->used == 0)) {
+        return;
+    }
+    for (blk = pool->all; blk; blk = blk->next_all) {
+        if ((blk->cpu == vaddr) && (blk->dma == dma)) {
+            break;
+        }
+    }
+    if (!blk || (blk->in_use == 0)) {
+        return;                            /* 不是本池的块 / 重复释放：不动状态 */
+    }
+    blk->in_use = 0;
+    blk->next_free = pool->free_list;
+    pool->free_list = blk;
+    pool->live--;
+}
+
+int dma_pool_destroy(struct dma_pool *pool)
+{
+    struct ldrv_pool_blk *blk;
+
+    if (!pool || (pool->used == 0)) {
+        return -EINVAL;
+    }
+    if (pool->live != 0u) {
+        return -EBUSY;                     /* 还有块在设备手里：一块都不放 */
+    }
+    blk = pool->all;
+    while (blk) {
+        struct ldrv_pool_blk *next = blk->next_all;
+
+        dma_free_coherent(pool->dev, blk->base_size, blk->base, blk->base_dma);
+        blk->base = (void *)0;
+        blk->cpu = (void *)0;
+        blk->dma = (dma_addr_t)0;
+        blk->base_dma = (dma_addr_t)0;
+        blk->base_size = 0u;
+        blk->next_all = (struct ldrv_pool_blk *)0;
+        blk->next_free = (struct ldrv_pool_blk *)0;
+        blk->in_use = 0;
+        blk = next;
+    }
+    pool->all = (struct ldrv_pool_blk *)0;
+    pool->free_list = (struct ldrv_pool_blk *)0;
+    pool->live = 0u;
+    pool->total = 0u;
+    pool->used = 0;
+    pool->dev = (struct device *)0;
+    pool->size = 0u;
+    pool->align = 0u;
+    pool->boundary = 0u;
+    return 0;
+}
+
+/* ============================================================
  * 七、clk 哑实现
  * ============================================================ */
 

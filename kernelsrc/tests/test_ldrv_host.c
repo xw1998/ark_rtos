@@ -1978,6 +1978,288 @@ static void test_sg(void)
 }
 
 /* ------------------------------------------------------------------
+ * 六点五六、dma_pool：定长块的池
+ *
+ * 测六件事：① create 参数关（名字/设备/长度/对齐非 2 的幂/边界不是 2 的幂/边界
+ * 比块小）一律 NULL，且**不碰板级分配器**；② create 不预分配，第一块到第一次
+ * alloc 才向板级要；③ 复用：free 过的块再 alloc 不会回到板级、total 不涨；
+ * ④ 对齐与边界在块内挑偏移（挑出来的地址必须满足约束）；⑤ destroy 在还有活跃
+ * 块时回 -EBUSY 且一块都不释放，全部 free 后按板级起点整块退回；⑥ 没板级 ops /
+ * 板级分配失败时 alloc 返回 NULL 且 handle == DMA_MAPPING_ERROR。
+ * ------------------------------------------------------------------ */
+static unsigned char s_pool_mem[4][160];
+static int s_pool_taken[4];
+static u32 s_pool_alloc_n;
+static u32 s_pool_free_n;
+static dma_addr_t s_pool_base_dma;
+static int s_pool_alloc_fail;
+static void *s_pool_freed[8];
+static u32 s_pool_freed_n;
+static arkrtos_uptr_t s_pool_last_size;
+
+static void *pool_dma_alloc(struct device *dev, arkrtos_uptr_t size,
+                            dma_addr_t *handle)
+{
+    u32 i;
+
+    (void)dev;
+    s_pool_last_size = size;
+    if ((s_pool_alloc_fail != 0) || (size > (arkrtos_uptr_t)sizeof(s_pool_mem[0]))) {
+        *handle = DMA_MAPPING_ERROR;
+        return (void *)0;
+    }
+    for (i = 0u; i < 4u; i++) {
+        if (s_pool_taken[i] == 0) {
+            s_pool_taken[i] = 1;
+            s_pool_alloc_n++;
+            *handle = s_pool_base_dma + (dma_addr_t)(i * 0x100u);
+            return s_pool_mem[i];
+        }
+    }
+    *handle = DMA_MAPPING_ERROR;
+    return (void *)0;
+}
+
+static void pool_dma_free(struct device *dev, arkrtos_uptr_t size, void *cpu,
+                          dma_addr_t handle)
+{
+    u32 i;
+
+    (void)dev;
+    (void)size;
+    (void)handle;
+    for (i = 0u; i < 4u; i++) {
+        if ((void *)s_pool_mem[i] == cpu) {
+            s_pool_taken[i] = 0;
+            s_pool_free_n++;
+            if (s_pool_freed_n < 8u) {
+                s_pool_freed[s_pool_freed_n++] = cpu;
+            }
+            return;
+        }
+    }
+}
+
+static dma_addr_t pool_dma_map(struct device *dev, void *cpu,
+                               arkrtos_uptr_t size, int dir)
+{
+    (void)dev;
+    (void)size;
+    (void)dir;
+    return (dma_addr_t)(arkrtos_uptr_t)cpu;
+}
+
+static void pool_dma_unmap(struct device *dev, dma_addr_t addr,
+                           arkrtos_uptr_t size, int dir)
+{
+    (void)dev;
+    (void)addr;
+    (void)size;
+    (void)dir;
+}
+
+static void pool_dma_sync(struct device *dev, dma_addr_t addr,
+                          arkrtos_uptr_t size, int dir, int to_cpu)
+{
+    (void)dev;
+    (void)addr;
+    (void)size;
+    (void)dir;
+    (void)to_cpu;
+}
+
+static const struct arkrtos_ldrv_dma_ops s_pool_dma_ops = {
+    pool_dma_alloc, pool_dma_free, pool_dma_map, pool_dma_unmap, pool_dma_sync
+};
+
+static void test_dma_pool(void)
+{
+    static struct device dev;
+    struct dma_pool *p;
+    struct dma_pool *fill[8];
+    struct dma_pool *over;
+    void *a;
+    void *b;
+    void *c;
+    dma_addr_t ha;
+    dma_addr_t hb;
+    dma_addr_t hc;
+    u32 i;
+
+    CK_EQ(arkrtos_ldrv_reset(), 0, "reset before dma_pool tests");
+    memset(&dev, 0, sizeof(dev));
+    dev.init_name = "pool-test";
+    (void)arkrtos_ldrv_dma_set_ops((const struct arkrtos_ldrv_dma_ops *)0);
+    s_pool_alloc_n = 0u;
+    s_pool_free_n = 0u;
+    s_pool_freed_n = 0u;
+    s_pool_alloc_fail = 0;
+    s_pool_base_dma = (dma_addr_t)0x1000u;
+
+    /* ① 参数关：一律 NULL，且不碰板级 */
+    CK_PTR_EQ(dma_pool_create((const char *)0, &dev, 16u, 4u, 0u),
+              (struct dma_pool *)0, "pool: NULL name -> NULL");
+    CK_PTR_EQ(dma_pool_create("p", (struct device *)0, 16u, 4u, 0u),
+              (struct dma_pool *)0, "pool: NULL dev -> NULL");
+    CK_PTR_EQ(dma_pool_create("p", &dev, 0u, 4u, 0u),
+              (struct dma_pool *)0, "pool: size 0 -> NULL");
+    CK_PTR_EQ(dma_pool_create("p", &dev, 16u, 3u, 0u),
+              (struct dma_pool *)0, "pool: align 3 is not a power of two -> NULL");
+    CK_PTR_EQ(dma_pool_create("p", &dev, 16u, 4u, 3u),
+              (struct dma_pool *)0, "pool: boundary 3 is not a power of two -> NULL");
+    CK_PTR_EQ(dma_pool_create("p", &dev, 16u, 4u, 8u),
+              (struct dma_pool *)0, "pool: boundary smaller than size -> NULL");
+    CK_EQ(s_pool_alloc_n, 0u, "pool: rejected creates never call the board");
+
+    /* ② create 不预分配；第一块在第一次 alloc 时向板级要 */
+    (void)arkrtos_ldrv_dma_set_ops(&s_pool_dma_ops);
+    p = dma_pool_create("p16", &dev, 16u, 4u, 0u);
+    CK_PTR_EQ(p != (struct dma_pool *)0, 1, "pool: create succeeds without memory");
+    CK_EQ(s_pool_alloc_n, 0u, "pool: create does not preallocate");
+    CK_EQ(arkrtos_ldrv_dma_pool_live(p), 0u, "pool: live starts at 0");
+    CK_EQ(arkrtos_ldrv_dma_pool_total(p), 0u, "pool: total starts at 0");
+    ck((arkrtos_ldrv_dma_pool_name(p) != (const char *)0) &&
+       (strcmp(arkrtos_ldrv_dma_pool_name(p), "p16") == 0),
+       "pool: name is kept");
+    CK_PTR_EQ(arkrtos_ldrv_dma_pool_name((const struct dma_pool *)0),
+              (const char *)0, "pool: name(NULL) is NULL");
+    CK_EQ(arkrtos_ldrv_dma_pool_live((const struct dma_pool *)0), 0u,
+          "pool: live(NULL) is 0");
+    CK_EQ(arkrtos_ldrv_dma_pool_total((const struct dma_pool *)0), 0u,
+          "pool: total(NULL) is 0");
+
+    /* ③ 基本分配：对齐、计数、板级只被要一次一块 */
+    ha = DMA_MAPPING_ERROR;
+    a = dma_pool_alloc(p, GFP_KERNEL, &ha);
+    CK_PTR_EQ(a, (void *)s_pool_mem[0], "pool: first block comes from the board");
+    CK_EQ(s_pool_alloc_n, 1u, "pool: board asked once for one block");
+    CK_EQ(s_pool_last_size, 19u, "pool: board is asked size + align - 1");
+    CK_EQ((long long)(ha & (dma_addr_t)3u), 0, "pool: returned dma is aligned");
+    CK_EQ(arkrtos_ldrv_dma_pool_live(p), 1u, "pool: live counts the block");
+    CK_EQ(arkrtos_ldrv_dma_pool_total(p), 1u, "pool: total counts the block");
+
+    hb = DMA_MAPPING_ERROR;
+    b = dma_pool_alloc(p, GFP_KERNEL, &hb);
+    CK_PTR_EQ(b, (void *)s_pool_mem[1], "pool: second block is a new one");
+    CK_EQ(s_pool_alloc_n, 2u, "pool: second block asks the board");
+    CK_EQ(arkrtos_ldrv_dma_pool_total(p), 2u, "pool: total is 2");
+
+    /* ④ 复用：free 后再 alloc 不回头找板级 */
+    dma_pool_free(p, a, ha);
+    CK_EQ(arkrtos_ldrv_dma_pool_live(p), 1u, "pool: free lowers live");
+    hc = DMA_MAPPING_ERROR;
+    c = dma_pool_alloc(p, GFP_KERNEL, &hc);
+    CK_PTR_EQ(c, a, "pool: reused block is the freed one");
+    CK_EQ((long long)hc, (long long)ha, "pool: reused block keeps its dma");
+    CK_EQ(s_pool_alloc_n, 2u, "pool: reuse does not call the board");
+    CK_EQ(arkrtos_ldrv_dma_pool_total(p), 2u, "pool: reuse does not grow total");
+    CK_EQ(arkrtos_ldrv_dma_pool_live(p), 2u, "pool: live back to 2");
+
+    /* 重复释放 / 别人的指针：状态不动 */
+    dma_pool_free(p, a, ha);               /* 合法释放复用块 c */
+    CK_EQ(arkrtos_ldrv_dma_pool_live(p), 1u, "pool: freeing the reused block lowers live");
+    CK_EQ(s_pool_free_n, 0u, "pool: free never reaches the board");
+    dma_pool_free(p, a, ha);               /* 重复 */
+    dma_pool_free(p, a, ha);
+    CK_EQ(arkrtos_ldrv_dma_pool_live(p), 1u, "pool: double free does not lower live");
+    CK_EQ(s_pool_free_n, 0u, "pool: double free does not reach the board");
+    dma_pool_free(p, (void *)s_pool_mem[3], (dma_addr_t)0x9999u);
+    CK_EQ(arkrtos_ldrv_dma_pool_live(p), 1u, "pool: foreign block is ignored");
+    dma_pool_free(p, (void *)0, (dma_addr_t)0);
+    dma_pool_free((struct dma_pool *)0, a, ha);
+
+    /* ⑤ destroy：还有活跃块 -> -EBUSY，一块都不放 */
+    CK_EQ(dma_pool_destroy(p), -EBUSY, "pool: destroy with live blocks is -EBUSY");
+    CK_EQ(s_pool_free_n, 0u, "pool: busy destroy releases nothing");
+    CK_EQ(arkrtos_ldrv_dma_pool_total(p), 2u, "pool: busy destroy keeps total");
+    CK_EQ(arkrtos_ldrv_dma_pool_live(p), 1u, "pool: busy destroy keeps live");
+
+    dma_pool_free(p, b, hb);
+    CK_EQ(arkrtos_ldrv_dma_pool_live(p), 0u, "pool: all blocks returned");
+    CK_EQ(dma_pool_destroy(p), 0, "pool: destroy after free returns 0");
+    CK_EQ(s_pool_free_n, 2u, "pool: destroy returns every block to the board");
+    CK_PTR_EQ(s_pool_freed[0], (void *)s_pool_mem[1], "pool: base of block 1 freed first");
+    CK_PTR_EQ(s_pool_freed[1], (void *)s_pool_mem[0], "pool: base of block 0 freed next");
+    CK_EQ(dma_pool_destroy(p), -EINVAL, "pool: destroy twice is -EINVAL");
+    CK_EQ(dma_pool_destroy((struct dma_pool *)0), -EINVAL,
+          "pool: destroy(NULL) is -EINVAL");
+    CK_PTR_EQ(dma_pool_alloc((struct dma_pool *)0, GFP_KERNEL, &ha), (void *)0,
+              "pool: alloc(NULL) is NULL");
+    CK_EQ(ha, DMA_MAPPING_ERROR, "pool: alloc(NULL) sets the sentinel");
+
+    /* ⑥ 对齐：块起点必须落到 align 上 */
+    s_pool_base_dma = (dma_addr_t)0x3001u;
+    p = dma_pool_create("p8a8", &dev, 8u, 8u, 0u);
+    CK_PTR_EQ(p != (struct dma_pool *)0, 1, "pool: align pool created");
+    ha = DMA_MAPPING_ERROR;
+    a = dma_pool_alloc(p, GFP_KERNEL, &ha);
+    CK_EQ(s_pool_last_size, 15u, "pool: align pool asks size + align - 1");
+    CK_EQ((long long)(ha & (dma_addr_t)7u), 0, "pool: aligned dma is 8-aligned");
+    CK_EQ((long long)ha, 0x3008LL, "pool: aligned dma skips the misaligned head");
+    CK_PTR_EQ(a, (void *)(s_pool_mem[0] + 7), "pool: cpu pointer gets the same bump");
+    dma_pool_free(p, a, ha);
+    CK_EQ(dma_pool_destroy(p), 0, "pool: align pool destroyed");
+
+    /* ⑦ 边界：整块必须落在同一个 boundary 窗口里 */
+    s_pool_base_dma = (dma_addr_t)0x2009u;
+    p = dma_pool_create("p8b16", &dev, 8u, 1u, 16u);
+    CK_PTR_EQ(p != (struct dma_pool *)0, 1, "pool: boundary pool created");
+    ha = DMA_MAPPING_ERROR;
+    a = dma_pool_alloc(p, GFP_KERNEL, &ha);
+    CK_EQ(s_pool_last_size, 23u, "pool: boundary pool asks size + boundary - 1");
+    CK_EQ((long long)(ha & (dma_addr_t)15u), 0, "pool: boundary-aligned dma");
+    CK_EQ((long long)ha, 0x2010LL, "pool: boundary pool picks the first window");
+    ck((((arkrtos_uptr_t)ha) / 16u) == (((arkrtos_uptr_t)ha + 7u) / 16u),
+       "pool: block does not cross the boundary");
+    dma_pool_free(p, a, ha);
+    CK_EQ(dma_pool_destroy(p), 0, "pool: boundary pool destroyed");
+
+    /* ⑧ 没有板级 ops：create 仍成功（不碰内存），alloc 响亮失败 */
+    (void)arkrtos_ldrv_dma_set_ops((const struct arkrtos_ldrv_dma_ops *)0);
+    p = dma_pool_create("pnoops", &dev, 16u, 1u, 0u);
+    CK_PTR_EQ(p != (struct dma_pool *)0, 1, "pool: create works without board ops");
+    s_pool_alloc_n = 0u;
+    s_pool_free_n = 0u;
+    ha = (dma_addr_t)0;
+    CK_PTR_EQ(dma_pool_alloc(p, GFP_KERNEL, &ha), (void *)0,
+              "pool: no ops -> alloc is NULL");
+    CK_EQ(ha, DMA_MAPPING_ERROR, "pool: no ops -> sentinel handle");
+    CK_EQ(arkrtos_ldrv_dma_pool_total(p), 0u, "pool: no ops -> total stays 0");
+    CK_EQ(dma_pool_destroy(p), 0, "pool: empty pool destroys without the board");
+    CK_EQ(s_pool_free_n, 0u, "pool: nothing extra was freed");
+
+    /* ⑨ 板级分配失败：同样 NULL + sentinel，且不占块表 */
+    (void)arkrtos_ldrv_dma_set_ops(&s_pool_dma_ops);
+    p = dma_pool_create("pfail", &dev, 16u, 1u, 0u);
+    s_pool_alloc_fail = 1;
+    s_pool_alloc_n = 0u;
+    ha = (dma_addr_t)0;
+    CK_PTR_EQ(dma_pool_alloc(p, GFP_KERNEL, &ha), (void *)0,
+              "pool: board failure -> alloc is NULL");
+    CK_EQ(ha, DMA_MAPPING_ERROR, "pool: board failure -> sentinel handle");
+    CK_EQ(arkrtos_ldrv_dma_pool_total(p), 0u, "pool: board failure -> total stays 0");
+    CK_EQ(arkrtos_ldrv_dma_pool_live(p), 0u, "pool: board failure -> live stays 0");
+    s_pool_alloc_fail = 0;
+    CK_EQ(dma_pool_destroy(p), 0, "pool: failed pool destroys cleanly");
+
+    /* ⑩ 池表满：第 9 个响亮失败，不偷表项 */
+    for (i = 0u; i < 8u; i++) {
+        fill[i] = dma_pool_create("fill", &dev, 16u, 1u, 0u);
+        CK_PTR_EQ(fill[i] != (struct dma_pool *)0, 1, "pool: fill slot created");
+    }
+    over = dma_pool_create("over", &dev, 16u, 1u, 0u);
+    CK_PTR_EQ(over, (struct dma_pool *)0, "pool: table full -> NULL");
+    for (i = 0u; i < 8u; i++) {
+        CK_EQ(dma_pool_destroy(fill[i]), 0, "pool: fill slot destroyed");
+    }
+    over = dma_pool_create("again", &dev, 16u, 1u, 0u);
+    CK_PTR_EQ(over != (struct dma_pool *)0, 1,
+              "pool: freed table slot is reusable again");
+    CK_EQ(dma_pool_destroy(over), 0, "pool: last pool destroyed");
+    (void)arkrtos_ldrv_dma_set_ops((const struct arkrtos_ldrv_dma_ops *)0);
+}
+
+/* ------------------------------------------------------------------
  * 六点五五、gpiod 数组 / 硬件防抖 / gpio-hog
  * ------------------------------------------------------------------ */
 static const u32 s_arr_two[4]   = { 1u, 0u, 2u, 1u };    /* 两个描述符 */
@@ -2181,6 +2463,7 @@ int main(void)
     test_pinctrl();
     test_dma();
     test_sg();
+    test_dma_pool();
     test_printf();
     test_reset_semantics();
     test_irq();

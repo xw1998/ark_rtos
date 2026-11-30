@@ -21,8 +21,8 @@
 *          两者都是**响亮的失败**，能驱动 `if (!buf) return -ENOMEM;` 按 Linux 写法
 *          退出，而不是让它以为内存已经可用于 DMA。
 
-*          边界（明确不做）：`dma_pool`、dmaengine、IOMMU、`dma_get_required_mask`
-*          一族；**没有 `struct page`，所以不提供 `sg_page`/`sg_set_page`/
+*          边界（明确不做）：dmaengine、IOMMU、`dma_get_required_mask`
+*          一族、`dmam_pool_create`（池的 devm 版）；**没有 `struct page`，所以不提供 `sg_page`/`sg_set_page`/
 *          `sg_phys`**（要物理地址走 `dma_map_sg` 的交出值，别拿虚拟地址凑）；
 *          多段映射不做相邻段合并（Linux 会合并，本层如实返回 nents）；
 *          `dma_set_mask/_coherent_mask` 只
@@ -145,5 +145,32 @@ void dma_sync_sg_for_cpu(struct device *dev, struct scatterlist *sg, int nents,
                          enum dma_data_direction dir);
 void dma_sync_sg_for_device(struct device *dev, struct scatterlist *sg,
                             int nents, enum dma_data_direction dir);
+
+/* ============================================================
+ * dma_pool：定长块的池（块仍来自板级 `alloc_coherent`）
+ *
+ * 与 Linux 语义相同的地方：`create` 只记参数、`alloc` 复用空闲块而不回到
+ * 分配器、`boundary` 表示块不得跨越的窗口（0 = 不约束）、`align` 必须是 2 的
+ * 幂、`boundary` 必须是 2 的幂且不小于块长。
+ *
+ * 与 Linux **有意不同**的两点，写在这里免得驱动按 Linux 的直觉读：
+ *   1) `dma_pool_create()` 在参数合法时**必然成功**、不预分配：失败只有「池表
+ *      用满」或「参数错」两种，驱动不必区分"内存不够"。
+ *   2) `dma_pool_destroy()` 返回 int：还有活跃块时回 `-EBUSY` 且一块都不释放
+ *      （设备可能还攥着这些地址）。忽略返回值也照样编过，但正确驱动会看。
+ * ============================================================ */
+struct dma_pool;
+
+struct dma_pool *dma_pool_create(const char *name, struct device *dev,
+                                 arkrtos_uptr_t size, arkrtos_uptr_t align,
+                                 arkrtos_uptr_t boundary);
+void *dma_pool_alloc(struct dma_pool *pool, u32 gfp, dma_addr_t *handle);
+void  dma_pool_free(struct dma_pool *pool, void *vaddr, dma_addr_t dma);
+int   dma_pool_destroy(struct dma_pool *pool);
+
+/* 读数/断言用（不是 Linux API）：池名、在用块数、已向板级要过的块数。 */
+const char *arkrtos_ldrv_dma_pool_name(const struct dma_pool *pool);
+u32 arkrtos_ldrv_dma_pool_live(const struct dma_pool *pool);
+u32 arkrtos_ldrv_dma_pool_total(const struct dma_pool *pool);
 
 #endif /* _LINUX_DMA_MAPPING_H */
