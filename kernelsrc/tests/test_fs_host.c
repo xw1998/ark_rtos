@@ -102,13 +102,30 @@ static const arkrtos_blk_dev_t g_dev_noeu =
     0, 0, 0, 0, 0
 };
 
-/* mount_default 走的是板级宏里的 "nor0" / 4 MB；这里刻意注册一块更小的盘，
- * 让默认挂载以「几何不合」失败——默认路径被走到，且不会真的吞掉 4 MB。 */
+/* mount_default 走的是布局层给的默认卷 "nor0" / 4 MB（桩见下）；这里刻意注册
+ * 一块更小的盘，让默认挂载以「几何不合」失败——默认路径被走到，且不会真的
+ * 吞掉 4 MB。 */
 static const arkrtos_blk_dev_t g_dev_nor =
 {
     "nor0", DISK_BYTES, 4096u,
     0, 0, 0, 0, 0
 };
+
+/* 布局层的默认卷查询：宿主没有板级布局，用桩代替。三元组与板级宏同值
+ * （nor0 / 0 / 4 MB），门面必须原样透传给 arkrtos_fs_mount()。 */
+static int g_no_volume;
+
+int32 arkrtos_layout_default_volume(const char **dev, uint32 *base, uint32 *size)
+{
+    if (g_no_volume)
+    {
+        return 1;       /* 本板不配卷：ARKRTOS_FS_SIZE == 0 的那一支 */
+    }
+    *dev  = "nor0";
+    *base = 0u;
+    *size = 4u * 1024u * 1024u;
+    return 0;
+}
 
 const arkrtos_blk_dev_t *arkrtos_blk_find(const char *name)
 {
@@ -1043,8 +1060,16 @@ static void test_mount_default(void)
 {
     env_reset();
     CK_I(arkrtos_fs_mount_default(), -1);
-    CK_I(arkrtos_fs_last_error(), -1001);
+    CK_I(arkrtos_fs_last_error(), -1001);   /* 体积超过设备容量 —— 几何不合 */
     CK_I(arkrtos_fs_mounted(), 0);
+
+    /* "本板没有卷"：同样是 FAIL，但原因码必须不同。两者混成一个数字的话，
+     * 现场就分不出「装错了板」与「卷被写坏了」。 */
+    g_no_volume = 1;
+    CK_I(arkrtos_fs_mount_default(), -1);
+    CK_I(arkrtos_fs_last_error(), -1003);
+    CK_I(arkrtos_fs_mounted(), 0);
+    g_no_volume = 0;
 }
 
 #else   /* ARKRTOS_USE_FS == 0 */

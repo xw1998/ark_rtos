@@ -90,6 +90,20 @@ int32  arkrtos_layout_slot_by_base(uint32 addr);
 /** @brief Human-readable name of a validation reason code (ASCII, for the shell). */
 const char *arkrtos_layout_reason_text(uint32 reason);
 
+/**
+* @brief The board's default file-system volume: device name, offset, size.
+* @details 布局层回答"板载默认卷在哪"，文件系统门面只负责挂载，不需要知道机内
+*          还放了什么（因此也不必 include 分区头）。三元组来自
+*          config/arkrtos_partition.h 的 ARKRTOS_FS_DEV_NAME / _BASE / _SIZE。
+* @param dev  out: NUL-terminated block-device name (not written on failure)
+* @param base out: volume offset inside that device
+* @param size out: volume size in bytes
+* @return 0 = a volume is configured; 1 = this board has none
+*         (ARKRTOS_FS_SIZE == 0, which is a compile-time fact, not a run-time
+*         probe); -1 = a null pointer was passed
+*/
+int32  arkrtos_layout_default_volume(const char **dev, uint32 *base, uint32 *size);
+
 /* ============================================================
  * 记录校验
  * ============================================================ */

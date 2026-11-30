@@ -60,7 +60,7 @@
 - [kernelsrc/include/arkrtos_hwsafe.h](#kernelsrcincludearkrtos_hwsafeh)（4 项）
 - [kernelsrc/include/arkrtos_init.h](#kernelsrcincludearkrtos_inith)（1 项）
 - [kernelsrc/include/arkrtos_installer.h](#kernelsrcincludearkrtos_installerh)（3 项）
-- [kernelsrc/include/arkrtos_layout.h](#kernelsrcincludearkrtos_layouth)（11 项）
+- [kernelsrc/include/arkrtos_layout.h](#kernelsrcincludearkrtos_layouth)（12 项）
 - [kernelsrc/include/arkrtos_layout_def.h](#kernelsrcincludearkrtos_layout_defh)（2 项）
 - [kernelsrc/include/arkrtos_linux_abi.h](#kernelsrcincludearkrtos_linux_abih)（8 项）
 - [kernelsrc/include/arkrtos_loader.h](#kernelsrcincludearkrtos_loaderh)（33 项）
@@ -5383,8 +5383,16 @@ the honest answer - use arkrtos_fs_format() first, on purpose.
 int32 arkrtos_fs_mount_default(void);
 ```
 
-**Mount the board's default volume (see ARKRTOS_FS_* in the partition**
-header). Returns -1 with last_error = -2 when no volume is configured.
+**Mount the board's default volume.**
+"Where that volume is" belongs to the layout layer, so this module
+asks arkrtos_layout_default_volume() for the
+(device, offset, size) triple and never includes the partition
+header itself. A board with no volume configured
+(ARKRTOS_FS_SIZE == 0) answers -1 with last_error = -1003
+(ARKRTOS_FS_ERR_NO_VOLUME), which is deliberately different from
+the -1001 a volume that does not fit its device returns: "this
+board has no file system" and "the volume is misconfigured" are
+different problems and must not share a number.
 
 ### `int32 arkrtos_fs_unmount(void);`
 
@@ -7422,6 +7430,23 @@ const char *arkrtos_layout_reason_text(uint32 reason);
 ```
 
 **Human-readable name of a validation reason code (ASCII, for the shell).**
+
+### `int32  arkrtos_layout_default_volume(const char **dev, uint32 *base, u`
+
+```c
+int32  arkrtos_layout_default_volume(const char **dev, uint32 *base, uint32 *size);
+```
+
+**The board's default file-system volume: device name, offset, size.**
+布局层回答"板载默认卷在哪"，文件系统门面只负责挂载，不需要知道机内
+还放了什么（因此也不必 include 分区头）。三元组来自
+config/arkrtos_partition.h 的 ARKRTOS_FS_DEV_NAME / _BASE / _SIZE。
+- `dev`：out: NUL-terminated block-device name (not written on failure)
+- `base`：out: volume offset inside that device
+- `size`：out: volume size in bytes
+**返回**：0 = a volume is configured; 1 = this board has none
+(ARKRTOS_FS_SIZE == 0, which is a compile-time fact, not a run-time
+probe); -1 = a null pointer was passed
 
 ### `uint32 arkrtos_layout_validate(const arkrtos_cfg_record_t *rec);`
 

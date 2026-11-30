@@ -59,8 +59,16 @@ extern "C" {
 int32 arkrtos_fs_mount(const char *dev, uint32 offset, uint32 size);
 
 /**
- * @brief Mount the board's default volume (see ARKRTOS_FS_* in the partition
- *        header). Returns -1 with last_error = -2 when no volume is configured.
+ * @brief Mount the board's default volume.
+ * @details "Where that volume is" belongs to the layout layer, so this module
+ *          asks arkrtos_layout_default_volume() for the
+ *          (device, offset, size) triple and never includes the partition
+ *          header itself. A board with no volume configured
+ *          (ARKRTOS_FS_SIZE == 0) answers -1 with last_error = -1003
+ *          (ARKRTOS_FS_ERR_NO_VOLUME), which is deliberately different from
+ *          the -1001 a volume that does not fit its device returns: "this
+ *          board has no file system" and "the volume is misconfigured" are
+ *          different problems and must not share a number.
  */
 int32 arkrtos_fs_mount_default(void);
 

@@ -735,6 +735,27 @@ int32 arkrtos_layout_slot_by_base(uint32 addr)
     return ARKRTOS_LAYOUT_ERR_NOTFOUND;
 }
 
+int32 arkrtos_layout_default_volume(const char **dev, uint32 *base, uint32 *size)
+{
+    if((dev == 0) || (base == 0) || (size == 0))
+    {
+        return -1;
+    }
+
+    /* 本板不配文件系统（ARKRTOS_FS_SIZE 填 0）是编译期事实：这一支由预处理器
+     * 裁掉，调用方拿到的只有一个"没有卷"的返回值，镜像里不会留下一次对着
+     * 板子从没注册过的设备发起的挂载尝试（那既是 AC5 #111-D 的死代码，也
+     * 让人读起来像"有卷但没挂上"）。 */
+#if (ARKRTOS_FS_SIZE == 0u)
+    return 1;
+#else
+    *dev  = ARKRTOS_FS_DEV_NAME;
+    *base = (uint32)ARKRTOS_FS_BASE;
+    *size = (uint32)ARKRTOS_FS_SIZE;
+    return 0;
+#endif
+}
+
 const char *arkrtos_layout_reason_text(uint32 reason)
 {
     switch(reason)

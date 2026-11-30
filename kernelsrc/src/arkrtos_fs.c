@@ -25,7 +25,7 @@
 #include "arkrtos_audit_log.h"
 #endif
 #include "arkrtos_blk.h"
-#include "arkrtos_partition.h"
+#include "arkrtos_layout.h"    /* 默认卷三元组：布局层给，本模块不 include 分区头 */
 
 #include "lfs.h"
 #include "lfs_arkrtos_config.h"   /* asserts the LFS_NO_* build switches */
@@ -422,19 +422,24 @@ int32 arkrtos_fs_mount(const char *dev, uint32 offset, uint32 size)
 
 int32 arkrtos_fs_mount_default(void)
 {
-    /* A board with no external NOR defines ARKRTOS_FS_SIZE as 0. "No volume
-     * configured" is the honest answer there, and asking the preprocessor
-     * keeps the call from being compiled at all: a run-time check would leave
-     * a mount attempt against a device the board never registered sitting in
-     * the image, which is both unreachable (AC5 #111-D) and misleading to
-     * read. */
-#if (ARKRTOS_FS_SIZE == 0u)
-    g_fs.last_error = ARKRTOS_FS_ERR_NO_VOLUME;   /* see the partition header */
-    return ARKRTOS_FS_FAIL;
-#else
-    return arkrtos_fs_mount(ARKRTOS_FS_DEV_NAME, (uint32)ARKRTOS_FS_BASE,
-                          (uint32)ARKRTOS_FS_SIZE);
-#endif
+    /* Where the board's default volume lives is a layout fact, not a file
+     * system fact: ask the layout layer for the (dev, offset, size) triple and
+     * stay ignorant of the rest of the memory map. "This board has no volume"
+     * comes back as a non-zero answer there, still decided by the
+     * preprocessor, so no image carries a mount attempt against a device the
+     * board never registered (AC5 #111-D, and it would read as "a volume that
+     * failed to mount"). */
+    const char *dev  = 0;
+    uint32      base = 0u;
+    uint32      size = 0u;
+
+    if(arkrtos_layout_default_volume(&dev, &base, &size) != 0)
+    {
+        g_fs.last_error = ARKRTOS_FS_ERR_NO_VOLUME;
+        return ARKRTOS_FS_FAIL;
+    }
+
+    return arkrtos_fs_mount(dev, base, size);
 }
 
 int32 arkrtos_fs_unmount(void)

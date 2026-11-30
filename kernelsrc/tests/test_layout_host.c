@@ -1088,6 +1088,44 @@ static void test_erase(void)
          "a failed erase leaves the current layout alone");
 }
 
+/* ------------------------------------------------------------
+ * 默认卷三元组：布局层替文件系统回答「板载默认卷在哪」
+ *
+ * 文件系统门面因此不必 include 分区头。这里钉两件事：三元组逐项等于板级宏，
+ * 以及空指针被拒（返回值 1 表示"本板不配卷"，那是编译期事实，宿主默认板
+ * 配了 4 MB，所以这一档只会走 0）。
+ * ------------------------------------------------------------ */
+
+static void test_default_volume(void)
+{
+    const char *dev = (const char *)0x1;
+    uint32 base = 0xFFFFFFFFu;
+    uint32 size = 0xFFFFFFFFu;
+
+    ck(arkrtos_layout_default_volume(0, &base, &size) == -1,
+       "null dev is refused");
+    ck(arkrtos_layout_default_volume(&dev, 0, &size) == -1,
+       "null base is refused");
+    ck(arkrtos_layout_default_volume(&dev, &base, 0) == -1,
+       "null size is refused");
+    ck(base == 0xFFFFFFFFu && size == 0xFFFFFFFFu && dev == (const char *)0x1,
+       "a refused call writes nothing");
+
+#if (ARKRTOS_FS_SIZE == 0u)
+    ck(arkrtos_layout_default_volume(&dev, &base, &size) == 1,
+       "a board without a volume says so instead of pointing at address 0");
+#else
+    ck(arkrtos_layout_default_volume(&dev, &base, &size) == 0,
+       "a configured volume is reported");
+    ck(dev != 0 && strcmp(dev, ARKRTOS_FS_DEV_NAME) == 0,
+       "device name comes from the partition header");
+    ck_u((unsigned long)base, (unsigned long)ARKRTOS_FS_BASE,
+         "offset comes from the partition header");
+    ck_u((unsigned long)size, (unsigned long)ARKRTOS_FS_SIZE,
+         "size comes from the partition header");
+#endif
+}
+
 /* ---------------- main ---------------- */
 
 int main(void)
@@ -1113,6 +1151,7 @@ int main(void)
     test_write();
     test_write_full_region();
     test_erase();
+    test_default_volume();
 
     if(g_fails != 0)
     {
