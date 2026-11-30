@@ -36,6 +36,7 @@
 #include <linux/pinctrl/consumer.h>
 #include <linux/dma-mapping.h>
 #include "arkrtos_irq.h"
+#include "arkrtos_hal.h"     /* ARKRTOS_ENTER_CRITICAL：下半部泵的出队要跟 IRQ 入队互斥 */
 #include <stdarg.h>
 
 /* 前置声明：reset() 在文件前部就要查设备表，定义在后面。 */
@@ -2584,27 +2585,68 @@ u32 clk_get_rate(struct clk *clk)
  *
  * 为什么用定长表而不是把 dev_id 直接塞进账本的 arg：账本只存一个指针，
  * 而 free_irq 需要 **配对凭据**（Linux 语义：dev_id 不匹配就不该释放别人的
- * 线）。表项 16 条够用：LDRV 场景是 SoC 片上外设，4~8 个驱动封顶。 */
-#define LDRV_IRQ_REQ_MAX 16
+ * 线）。表项 16 条够用：LDRV 场景是 SoC 片上外设，4~8 个驱动封顶。
+ *
+ * **共享线**（IRQF_SHARED）：一条线上可以挂多条 action。内核账本仍然坚持
+ * "一条线一个处理器"，扇出在这一层做 —— 对应 Linux 的 generic irq 层
+ * （`__handle_irq_event_percpu` 遍历 action chain）。这样内核核心不必为共享
+ * 改造：原生 RTOS 用户与别的 port 看到的账本语义不变。
+ *
+ * **线程化中断**（request_threaded_irq）：本层不创建线程，只把"待跑的下半部"
+ * 排进定长队；真正的执行在任务上下文，由板级调
+ * `arkrtos_ldrv_irq_thread_run()`。入队是纯记账：不分配、不睡、不回调驱动。
+ * 同一个 action 只排一份（同 Linux 的 IRQS_PENDING 合并）。 */
+#define LDRV_IRQ_REQ_MAX     16
+#define LDRV_IRQ_LINE_MAX    LDRV_IRQ_REQ_MAX
+#define LDRV_IRQ_THREAD_MAX  LDRV_IRQ_REQ_MAX
 
 typedef struct {
     u32             irq;
     void           *dev_id;
-    irq_handler_t   handler;
+    irq_handler_t   handler;    /* 硬上下文处理器；只登记下半部时为 0 */
+    irq_handler_t   thread_fn;  /* 0 = 非线程化 */
     const char     *name;
     unsigned long   flags;
 } ldrv_irq_req_t;
 
-static ldrv_irq_req_t s_irq_reqs[LDRV_IRQ_REQ_MAX];
-static u32            s_irq_reqs_used;
-static u32            s_irq_requests;      /* 成功申请的累计次数（账本读数） */
+/* 一条线一份账（users = 这条线上挂了几条 action；0 = 空槽）。 */
+typedef struct {
+    u32 irq;
+    u32 users;
+} ldrv_irq_line_t;
+
+/* 待跑的下半部。req 指向 action 槽：free_irq 会把对应条目摘掉，槽位复用后
+ * 也不会把别人的下半部跑起来。 */
+typedef struct {
+    ldrv_irq_req_t *req;
+    u32             irq;
+    u32             oneshot;    /* 入队时已关线，跑完要开回来 */
+} ldrv_irq_pend_t;
+
+static ldrv_irq_req_t  s_irq_reqs[LDRV_IRQ_REQ_MAX];
+static ldrv_irq_line_t s_irq_lines[LDRV_IRQ_LINE_MAX];
+static u32             s_irq_reqs_used;    /* 当前 action 数（stats.irq_live） */
+static u32             s_irq_requests;     /* 成功申请的累计次数（账本读数） */
+
+static ldrv_irq_pend_t s_irq_pend[LDRV_IRQ_THREAD_MAX];
+static u32             s_irq_pend_n;
+static u32             s_irq_thread_runs;     /* 真正跑过的下半部次数 */
+static u32             s_irq_thread_drops;    /* 队满丢弃（队深 = action 表深，正常不可达） */
+static u32             s_irq_wake_no_thread;  /* 处理器返回 WAKE_THREAD 却没人接 */
+static arkrtos_ldrv_irq_wake_fn s_irq_wake;
+
+static int ldrv_irq_action_live(const ldrv_irq_req_t *req)
+{
+    return (req->handler != (irq_handler_t)0) ||
+           (req->thread_fn != (irq_handler_t)0);
+}
 
 static ldrv_irq_req_t *ldrv_irq_find(u32 irq, void *dev_id, int need_id)
 {
     u32 i;
 
     for (i = 0u; i < LDRV_IRQ_REQ_MAX; i++) {
-        if (s_irq_reqs[i].handler == (irq_handler_t)0 || s_irq_reqs[i].irq != irq) {
+        if (!ldrv_irq_action_live(&s_irq_reqs[i]) || s_irq_reqs[i].irq != irq) {
             continue;
         }
         if (need_id && (s_irq_reqs[i].dev_id != dev_id)) {
@@ -2615,43 +2657,159 @@ static ldrv_irq_req_t *ldrv_irq_find(u32 irq, void *dev_id, int need_id)
     return (ldrv_irq_req_t *)0;
 }
 
-/* 内核账本回调 → Linux 处理器。返回值翻译：IRQ_HANDLED 之外一律算"不是我"，
- * 包括 IRQ_WAKE_THREAD（本 shim 不支持线程化下半部，见 linux/interrupt.h）。 */
-static int32 ldrv_irq_adapter(uint32 irq, void *arg)
+/* 该线在表里的账；没挂过返回 0。 */
+static ldrv_irq_line_t *ldrv_irq_line_find(u32 irq)
 {
-    ldrv_irq_req_t *req = (ldrv_irq_req_t *)arg;
-    irqreturn_t r;
-
-    if ((req == (ldrv_irq_req_t *)0) || (req->handler == (irq_handler_t)0)) {
-        return 1;               /* 账本里还有条目但桥接表已经收摊：不是我 */
-    }
-    r = req->handler((int)irq, req->dev_id);
-    return (r == IRQ_HANDLED) ? 0 : 1;
-}
-
-int request_irq(unsigned int irq, irq_handler_t handler, unsigned long flags,
-                const char *name, void *dev_id)
-{
-    ldrv_irq_req_t *slot = (ldrv_irq_req_t *)0;
     u32 i;
 
-    if (handler == (irq_handler_t)0) {
+    for (i = 0u; i < LDRV_IRQ_LINE_MAX; i++) {
+        if ((s_irq_lines[i].users != 0u) && (s_irq_lines[i].irq == irq)) {
+            return &s_irq_lines[i];
+        }
+    }
+    return (ldrv_irq_line_t *)0;
+}
+
+/* 这条线上挂了几条 action。不能只看线表的 users：那条账是缓存，真正的
+ * 事实源是 action 表（free_irq 把 action 清掉后 users 才减一，两者在临界区
+ * 之外会短暂不一致，所以审批一律从 action 表重算）。 */
+static u32 ldrv_irq_users(u32 irq)
+{
+    u32 i;
+    u32 n = 0u;
+
+    for (i = 0u; i < LDRV_IRQ_REQ_MAX; i++) {
+        if (ldrv_irq_action_live(&s_irq_reqs[i]) && (s_irq_reqs[i].irq == irq)) {
+            n++;
+        }
+    }
+    return n;
+}
+
+/* 入队（IRQ 上下文）。只做记账：不分配、不睡、不调这个层以外的东西。 */
+static void ldrv_irq_enqueue(ldrv_irq_req_t *req)
+{
+    u32 i;
+    ldrv_irq_pend_t *p;
+
+    for (i = 0u; i < s_irq_pend_n; i++) {
+        if (s_irq_pend[i].req == req) {
+            return;                     /* 已排：合并，不重复跑（Linux IRQS_PENDING） */
+        }
+    }
+    if (s_irq_pend_n >= LDRV_IRQ_THREAD_MAX) {
+        s_irq_thread_drops++;           /* 队深 = action 表深，正常不可达 */
+        return;
+    }
+    p = &s_irq_pend[s_irq_pend_n];
+    p->req = req;
+    p->irq = req->irq;
+    p->oneshot = ((req->flags & IRQF_ONESHOT) != 0u) ? 1u : 0u;
+    s_irq_pend_n++;
+
+    /* ONESHOT：下半部跑完之前把线关住。电平型中断不关，会在异常出口立刻
+     * 重新挂起，下半部永远排不上（Linux 的 IRQF_ONESHOT 就是干这个）。
+     * 走账本的嵌套计数：用户自己 disable_irq 的层数不会被这里冲掉。 */
+    if (p->oneshot != 0u) {
+        (void)arkrtos_irq_disable(req->irq);
+    }
+    if (s_irq_wake != (arkrtos_ldrv_irq_wake_fn)0) {
+        s_irq_wake();                   /* 只允许"唤醒一个任务"级别的动作 */
+    }
+}
+
+/* 内核账本回调 → 本线的全部 Linux 处理器（共享线扇出）。
+ * 返回 0 = 有人认领（账本记 handled）；1 = 全都说"不是我"（记 unclaimed，
+ * 与 Linux 共享线上的 spurious 同口径）。 */
+static int32 ldrv_irq_adapter(uint32 irq, void *arg)
+{
+    ldrv_irq_line_t *line = (ldrv_irq_line_t *)arg;
+    u32 i;
+    int32 handled = 0;
+
+    if (line == (ldrv_irq_line_t *)0) {
+        return 1;
+    }
+    /* 按登记顺序**全部**调一遍 —— Linux 共享线就是这样：每个处理器自己判断
+     * 是不是它的设备，谁都不能假设"前面那个人处理了就没我的事"。 */
+    for (i = 0u; i < LDRV_IRQ_REQ_MAX; i++) {
+        ldrv_irq_req_t *req = &s_irq_reqs[i];
+        irqreturn_t r;
+
+        if (!ldrv_irq_action_live(req) || (req->irq != line->irq)) {
+            continue;
+        }
+        if (req->handler == (irq_handler_t)0) {
+            /* 只登记了下半部（申请时已强制 IRQF_ONESHOT）：硬上下文无事可做 */
+            r = IRQ_WAKE_THREAD;
+        } else {
+            r = req->handler((int)irq, req->dev_id);
+        }
+        if (r == IRQ_WAKE_THREAD) {
+            if (req->thread_fn != (irq_handler_t)0) {
+                ldrv_irq_enqueue(req);
+                handled = 1;            /* 排上下半部就算认领（Linux 同口径） */
+            } else {
+                s_irq_wake_no_thread++; /* 驱动返回了没人接的请求：计数，不假装处理 */
+            }
+        } else if (r == IRQ_HANDLED) {
+            handled = 1;
+        }
+        /* IRQ_NONE：这条 action 说不是它，继续问下一条 */
+    }
+    return (handled != 0) ? 0 : 1;
+}
+
+int request_threaded_irq(unsigned int irq, irq_handler_t handler,
+                         irq_handler_t thread_fn, unsigned long flags,
+                         const char *name, void *dev_id)
+{
+    ldrv_irq_req_t *slot = (ldrv_irq_req_t *)0;
+    ldrv_irq_line_t *line;
+    u32 i;
+    u32 users;
+
+    if ((handler == (irq_handler_t)0) && (thread_fn == (irq_handler_t)0)) {
         return -EINVAL;
     }
-    /* 共享线明确不支持：账本一条线一个处理器，硬支持会变成"只调第一个"，
-     * 而第二个驱动会以为自己已经注册成功（Linux 上这类失败叫 spurious storm）。 */
-    if ((flags & IRQF_SHARED) != 0u) {
+    /* ONESHOT 是给"下半部在跑"用的屏蔽语义；没有下半部还声明它就是自相矛盾
+     * （Linux 同样返回 -EINVAL）。 */
+    if ((thread_fn == (irq_handler_t)0) && ((flags & IRQF_ONESHOT) != 0u)) {
         return -EINVAL;
     }
-    if (flags & IRQF_ONESHOT) {
-        /* 只对 threaded IRQ 有意义；线程化不支持，声明它就是自相矛盾 */
-        return -ENOSYS;
+    /* 只登记下半部时必须 ONESHOT：没有硬处理器，线不在下半部跑完前关住，
+     * 电平型中断会在入队的瞬间再次进异常，排队变成刷屏。Linux 同规。 */
+    if ((handler == (irq_handler_t)0) && ((flags & IRQF_ONESHOT) == 0u)) {
+        return -EINVAL;
     }
     if (s_irq_reqs_used >= LDRV_IRQ_REQ_MAX) {
         return -ENOMEM;
     }
+
+    users = ldrv_irq_users((u32)irq);
+    if (users != 0u) {
+        /* 独占线上再挂一个（不管声明与否）：-EBUSY，与 Linux "irq 已被占用"同口径。
+         * 共享线上挂独占的也拒 —— 两种语义混在一根线上，独占方会假设自己是
+         * 唯一收件人而吞掉别人的事件。 */
+        if ((flags & IRQF_SHARED) == 0u) {
+            return -EBUSY;
+        }
+        for (i = 0u; i < LDRV_IRQ_REQ_MAX; i++) {
+            if (ldrv_irq_action_live(&s_irq_reqs[i]) &&
+                (s_irq_reqs[i].irq == (u32)irq) &&
+                ((s_irq_reqs[i].flags & IRQF_SHARED) == 0u)) {
+                return -EBUSY;          /* 线上已有独占者 */
+            }
+        }
+        /* 同一 dev_id 在同一线上重复挂：同一个设备挂两次处理器是 bug，
+         * 放手会让 free_irq 的配对失去唯一性。 */
+        if (ldrv_irq_find((u32)irq, dev_id, 1) != (ldrv_irq_req_t *)0) {
+            return -EBUSY;
+        }
+    }
+
     for (i = 0u; i < LDRV_IRQ_REQ_MAX; i++) {
-        if (s_irq_reqs[i].handler == (irq_handler_t)0) {
+        if (!ldrv_irq_action_live(&s_irq_reqs[i])) {
             slot = &s_irq_reqs[i];
             break;
         }
@@ -2659,54 +2817,123 @@ int request_irq(unsigned int irq, irq_handler_t handler, unsigned long flags,
     if (slot == (ldrv_irq_req_t *)0) {
         return -ENOMEM;
     }
-    if (ldrv_irq_find((u32)irq, dev_id, 0) != (ldrv_irq_req_t *)0) {
-        return -EBUSY;          /* 这条线已经有人挂了（dev_id 不同也一样） */
-    }
 
     slot->irq = (u32)irq;
     slot->dev_id = dev_id;
     slot->handler = handler;
+    slot->thread_fn = thread_fn;
     slot->name = name;
     slot->flags = flags;
+    s_irq_reqs_used++;
 
-    /* 真正挂到账本上：失败要把桥接表回卷，别留下"账本没有、桥接有"的悬空项 */
-    {
-        int32 rc = arkrtos_irq_attach((u32)irq, ldrv_irq_adapter, slot,
-                                      (name != (const char *)0) ? name : "ldrv");
+    if (users == 0u) {
+        /* 这条线的第一条 action：分配线账并真正挂到内核账本 */
+        int32 rc;
 
-        if (rc < 0) {
+        line = (ldrv_irq_line_t *)0;
+        for (i = 0u; i < LDRV_IRQ_LINE_MAX; i++) {
+            if (s_irq_lines[i].users == 0u) {
+                line = &s_irq_lines[i];
+                break;
+            }
+        }
+        if (line == (ldrv_irq_line_t *)0) {
             slot->handler = (irq_handler_t)0;
+            slot->thread_fn = (irq_handler_t)0;
             slot->irq = 0u;
             slot->dev_id = (void *)0;
+            slot->name = (const char *)0;
+            slot->flags = 0u;
+            s_irq_reqs_used--;
+            return -ENOMEM;
+        }
+        line->irq = (u32)irq;
+        line->users = 1u;
+
+        rc = arkrtos_irq_attach((u32)irq, ldrv_irq_adapter, line,
+                                (name != (const char *)0) ? name : "ldrv");
+        if (rc < 0) {
+            /* 账本没挂上：线账与 action 一起回卷，别留下"表里有、账本没有" */
+            line->users = 0u;
+            line->irq = 0u;
+            slot->handler = (irq_handler_t)0;
+            slot->thread_fn = (irq_handler_t)0;
+            slot->irq = 0u;
+            slot->dev_id = (void *)0;
+            slot->name = (const char *)0;
+            slot->flags = 0u;
+            s_irq_reqs_used--;
             switch (rc) {
             case ARKRTOS_IRQ_ERR_RANGE:  return -ERANGE;
             case ARKRTOS_IRQ_ERR_NOCHIP: return -ENODEV;
             case ARKRTOS_IRQ_ERR_EXIST:  return -EBUSY;
-            case ARKRTOS_IRQ_ERR_NOSLOT:  return -ENOMEM;
+            case ARKRTOS_IRQ_ERR_NOSLOT: return -ENOMEM;
             default:                     return -EINVAL;
             }
         }
+    } else {
+        line = ldrv_irq_line_find((u32)irq);
+        if (line != (ldrv_irq_line_t *)0) {
+            line->users++;
+        }
     }
-    s_irq_reqs_used++;
+
     s_irq_requests++;
     return 0;
+}
+
+int request_irq(unsigned int irq, irq_handler_t handler, unsigned long flags,
+                const char *name, void *dev_id)
+{
+    /* Linux 里 request_irq 就是"没有下半部"的 threaded 版本 */
+    return request_threaded_irq(irq, handler, (irq_handler_t)0, flags, name, dev_id);
 }
 
 void free_irq(unsigned int irq, void *dev_id)
 {
     ldrv_irq_req_t *req = ldrv_irq_find((u32)irq, dev_id, 1);
+    ldrv_irq_line_t *line;
+    u32 i;
 
     if (req == (ldrv_irq_req_t *)0) {
         return;                 /* 不是你的线：静默返回（与 Linux 同口径） */
     }
-    (void)arkrtos_irq_detach((u32)irq);
     req->handler = (irq_handler_t)0;
+    req->thread_fn = (irq_handler_t)0;
     req->irq = 0u;
     req->dev_id = (void *)0;
     req->name = (const char *)0;
     req->flags = 0u;
     if (s_irq_reqs_used > 0u) {
         s_irq_reqs_used--;
+    }
+
+    /* 把还没跑的下半部摘掉：槽位会被下一个申请复用，留着旧指针就会调到
+     * "别的新驱动"的下半部 —— 比不调用更糟（串设备）。 */
+    for (i = 0u; i < s_irq_pend_n; ) {
+        if (s_irq_pend[i].req == req) {
+            u32 j;
+
+            for (j = i; (j + 1u) < s_irq_pend_n; j++) {
+                s_irq_pend[j] = s_irq_pend[j + 1u];
+            }
+            s_irq_pend_n--;
+        } else {
+            i++;
+        }
+    }
+
+    /* 线账：只有最后一条 action 走人才把线从账本上摘掉（共享线的另一家
+     * 还得收中断）。 */
+    line = ldrv_irq_line_find((u32)irq);
+    if (line != (ldrv_irq_line_t *)0) {
+        if (line->users > 0u) {
+            line->users--;
+        }
+        if (line->users == 0u) {
+            (void)arkrtos_irq_detach((u32)irq);
+            line->irq = 0u;
+        }
     }
 }
 
@@ -2735,8 +2962,9 @@ int irq_is_requested(unsigned int irq)
     return (ldrv_irq_find((u32)irq, (void *)0, 0) != (ldrv_irq_req_t *)0) ? 1 : 0;
 }
 
-int devm_request_irq(struct device *dev, unsigned int irq, irq_handler_t handler,
-                     unsigned long flags, const char *name, void *dev_id)
+int devm_request_threaded_irq(struct device *dev, unsigned int irq,
+                              irq_handler_t handler, irq_handler_t thread_fn,
+                              unsigned long flags, const char *name, void *dev_id)
 {
     int rc;
 
@@ -2746,7 +2974,7 @@ int devm_request_irq(struct device *dev, unsigned int irq, irq_handler_t handler
     if (dev->res_irq_used >= ARK_LDRV_DEVRES_IRQ_MAX) {
         return -ENOMEM;
     }
-    rc = request_irq(irq, handler, flags, name, dev_id);
+    rc = request_threaded_irq(irq, handler, thread_fn, flags, name, dev_id);
     if (rc != 0) {
         return rc;
     }
@@ -2754,6 +2982,13 @@ int devm_request_irq(struct device *dev, unsigned int irq, irq_handler_t handler
     dev->res_irq[dev->res_irq_used].dev_id = dev_id;
     dev->res_irq_used++;
     return 0;
+}
+
+int devm_request_irq(struct device *dev, unsigned int irq, irq_handler_t handler,
+                     unsigned long flags, const char *name, void *dev_id)
+{
+    return devm_request_threaded_irq(dev, irq, handler, (irq_handler_t)0,
+                                     flags, name, dev_id);
 }
 
 /* 由 arkrtos_ldrv_devres_release_all() 调用：设备卸载/探测失败时把
@@ -2771,6 +3006,78 @@ void arkrtos_ldrv_devres_release_irq(struct device *dev)
         dev->res_irq[dev->res_irq_used].irq = 0u;
         dev->res_irq[dev->res_irq_used].dev_id = (void *)0;
     }
+}
+
+/* ------------------------------------------------------------------
+ * 线程化中断的"下半部泵"
+ * @details IRQ 上下文只入队，真正的 thread_fn 在这里（任务上下文）执行。
+ *          为什么不在中断里直接调 thread_fn：Linux 线程化中断的全部意义就是
+ *          "允许这个处理器睡"（I2C/SPI 传输、mutex、msleep）。在关中断上下文
+ *          里跑它，等于把驱动最危险的那部分代码放进最苛刻的执行环境。
+ *
+ *          ONESHOT 的复使能在下半部**跑完之后**：先跑再开线，否则开线的瞬间
+ *          电平型中断立刻重入，同一件事排两遍。
+ * ------------------------------------------------------------------ */
+
+uint32 arkrtos_ldrv_irq_thread_run(void)
+{
+    u32 ran = 0u;
+
+    for (;;) {
+        ldrv_irq_pend_t job;
+        irq_handler_t fn;
+        void *dev_id;
+        uint32 state;
+        u32 i;
+
+        /* 出队与入队要互斥：入队发生在中断上下文，会插在任务上下文的
+         * 任何一条指令之间。 */
+        state = ARKRTOS_ENTER_CRITICAL();
+        if (s_irq_pend_n == 0u) {
+            ARKRTOS_EXIT_CRITICAL(state);
+            break;
+        }
+        job = s_irq_pend[0];
+        for (i = 0u; (i + 1u) < s_irq_pend_n; i++) {
+            s_irq_pend[i] = s_irq_pend[i + 1u];
+        }
+        s_irq_pend_n--;
+        ARKRTOS_EXIT_CRITICAL(state);
+
+        fn = job.req->thread_fn;
+        dev_id = job.req->dev_id;
+        if (fn != (irq_handler_t)0) {
+            /* 下半部允许睡、允许长跑：这里是任务上下文 */
+            (void)fn((int)job.irq, dev_id);
+            s_irq_thread_runs++;
+            ran++;
+        }
+        if (job.oneshot != 0u) {
+            /* 线还在（action 没被释放）才开回来；释放已经把线摘了，
+             * 再 enable 会返回记账错误。 */
+            if (irq_is_requested(job.irq) != 0) {
+                (void)arkrtos_irq_enable(job.irq);
+            }
+        }
+    }
+    return ran;
+}
+
+int32 arkrtos_ldrv_irq_thread_stats(arkrtos_ldrv_irq_thread_stats_t *out)
+{
+    if (out == (arkrtos_ldrv_irq_thread_stats_t *)0) {
+        return ARKRTOS_LDRV_ERR_PARAM;
+    }
+    out->pending        = s_irq_pend_n;
+    out->runs           = s_irq_thread_runs;
+    out->drops          = s_irq_thread_drops;
+    out->wake_no_thread = s_irq_wake_no_thread;
+    return ARKRTOS_LDRV_OK;
+}
+
+void arkrtos_ldrv_irq_thread_wake_set(arkrtos_ldrv_irq_wake_fn fn)
+{
+    s_irq_wake = fn;
 }
 
 /* ============================================================

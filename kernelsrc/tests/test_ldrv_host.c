@@ -1384,11 +1384,47 @@ static irqreturn_t test_isr(int irq, void *dev_id)
     return g_isr_ret;
 }
 
+/* 共享线上的第二条 action：自己的返回值与计数器，验"扇出不互相干扰"。 */
+static int g_isr2_calls;
+static irqreturn_t g_isr2_ret = IRQ_HANDLED;
+
+static irqreturn_t test_isr2(int irq, void *dev_id)
+{
+    (void)irq;
+    (void)dev_id;
+    g_isr2_calls++;
+    return g_isr2_ret;
+}
+
+/* 线程化下半部：本层不该在 IRQ 上下文里调它。 */
+static int g_thread_calls;
+static int g_thread_last_irq;
+static void *g_thread_last_dev;
+
+static irqreturn_t test_thread_fn(int irq, void *dev_id)
+{
+    g_thread_calls++;
+    g_thread_last_irq = irq;
+    g_thread_last_dev = dev_id;
+    return IRQ_HANDLED;
+}
+
+static int g_wake_calls;
+
+static void test_wake(void)
+{
+    g_wake_calls++;
+}
+
 static void test_irq(void)
 {
     static struct device dev;
+    static int dev_a;
+    static int dev_b;
+    static int dev_c;
     arkrtos_irq_stats_t kst;
     arkrtos_ldrv_stats_t st;
+    arkrtos_ldrv_irq_thread_stats_t tst;
     int probe_id = 7;
 
     CK_EQ(arkrtos_irq_reset(), 0, "irq ledger reset");
@@ -1398,14 +1434,20 @@ static void test_irq(void)
     g_irq_enable_n = 0;
     g_irq_ack_n = 0;
     g_isr_calls = 0;
+    g_isr2_calls = 0;
+    g_thread_calls = 0;
+    g_wake_calls = 0;
+    arkrtos_ldrv_irq_thread_wake_set(test_wake);
 
-    /* --- 参数与不支持的形态 --- */
+    /* --- 参数与非法形态 --- */
     CK_EQ(request_irq(5u, (irq_handler_t)0, 0, "n", &probe_id), -EINVAL,
           "null handler rejected");
-    CK_EQ(request_irq(5u, test_isr, IRQF_SHARED, "sh", &probe_id), -EINVAL,
-          "IRQF_SHARED rejected (one handler per line)");
-    CK_EQ(request_irq(5u, test_isr, IRQF_ONESHOT, "os", &probe_id), -ENOSYS,
-          "IRQF_ONESHOT rejected (no threaded IRQ)");
+    CK_EQ(request_irq(5u, test_isr, IRQF_ONESHOT, "os", &probe_id), -EINVAL,
+          "IRQF_ONESHOT without a thread_fn is -EINVAL");
+    CK_EQ(request_threaded_irq(5u, (irq_handler_t)0, (irq_handler_t)0, 0, "t0", &probe_id),
+          -EINVAL, "threaded with neither handler is -EINVAL");
+    CK_EQ(request_threaded_irq(5u, (irq_handler_t)0, test_thread_fn, 0, "t1", &probe_id),
+          -EINVAL, "bottom-half-only without IRQF_ONESHOT is -EINVAL");
 
     /* --- 正常申请：账本真的开线了 --- */
     CK_EQ(request_irq(5u, test_isr, IRQF_TRIGGER_FALLING, "demo", &probe_id), 0,
@@ -1415,6 +1457,8 @@ static void test_irq(void)
     CK_EQ(irq_is_requested(5u), 1, "irq_is_requested=1");
     CK_EQ(request_irq(5u, test_isr, 0, "dup", &probe_id), -EBUSY,
           "second request on the same line is -EBUSY");
+    CK_EQ(request_irq(5u, test_isr2, IRQF_SHARED, "mix", &dev_a), -EBUSY,
+          "shared request on an exclusive line is -EBUSY");
 
     /* --- 一次真分发：Linux 处理器被调到，参数对得上 --- */
     CK_EQ(arkrtos_irq_dispatch(5u), ARKRTOS_IRQ_HANDLED, "dispatch handled");
@@ -1448,6 +1492,114 @@ static void test_irq(void)
     CK_EQ(irq_is_requested(5u), 0, "free_irq released the line");
     CK_EQ(arkrtos_irq_attached(5u), 0u, "ledger line detached");
 
+    /* --- 共享线：两条 action 一条线，按登记顺序全部调到 --- */
+    g_isr_calls = 0;
+    g_isr2_calls = 0;
+    g_isr_ret = IRQ_NONE;
+    g_isr2_ret = IRQ_HANDLED;
+    CK_EQ(request_irq(7u, test_isr, IRQF_SHARED, "sh-a", &dev_a), 0,
+          "shared action A registered");
+    CK_EQ(request_irq(7u, test_isr2, IRQF_SHARED, "sh-b", &dev_b), 0,
+          "shared action B registered on the same line");
+    CK_EQ(request_irq(7u, test_isr, IRQF_SHARED, "sh-dup", &dev_a), -EBUSY,
+          "same dev_id twice on one line is -EBUSY");
+    CK_EQ(g_irq_enable_n, 5, "the shared line is enabled once, not per action (detach of line 5 also logged)");
+    CK_EQ(arkrtos_irq_dispatch(7u), ARKRTOS_IRQ_HANDLED,
+          "shared dispatch: B claims, A said NONE");
+    CK_EQ(g_isr_calls, 1, "action A was called");
+    CK_EQ(g_isr2_calls, 1, "action B was called even though A said NONE");
+    {
+        u32 un0;
+
+        CK_EQ(arkrtos_irq_stats(&kst), 0, "kernel stats ok");
+        un0 = kst.unclaimed;
+        g_isr2_ret = IRQ_NONE;
+        CK_EQ(arkrtos_irq_dispatch(7u), ARKRTOS_IRQ_UNHANDLED,
+              "nobody claims the shared line -> unhandled");
+        CK_EQ(arkrtos_irq_stats(&kst), 0, "kernel stats ok");
+        CK_EQ(kst.unclaimed, un0 + 1u, "all-NONE on a shared line is one unclaimed");
+    }
+    free_irq(7u, &dev_a);
+    CK_EQ(irq_is_requested(7u), 1, "line stays attached while one action remains");
+    g_isr_calls = 0;
+    g_isr2_calls = 0;
+    g_isr2_ret = IRQ_HANDLED;
+    CK_EQ(arkrtos_irq_dispatch(7u), ARKRTOS_IRQ_HANDLED, "remaining action still dispatched");
+    CK_EQ(g_isr_calls, 0, "freed action is not called any more");
+    CK_EQ(g_isr2_calls, 1, "remaining action called");
+    free_irq(7u, &dev_b);
+    CK_EQ(irq_is_requested(7u), 0, "line detached after the last action");
+    CK_EQ(arkrtos_irq_attached(7u), 0u, "ledger line detached");
+
+    /* --- 线程化：硬上下文只排队，下半部在任务上下文跑；ONESHOT 期间线关着 --- */
+    CK_EQ(request_threaded_irq(8u, test_isr, test_thread_fn, IRQF_ONESHOT, "th", &dev_c), 0,
+          "threaded+ONESHOT registered");
+    g_isr_calls = 0;
+    g_thread_calls = 0;
+    g_isr_ret = IRQ_WAKE_THREAD;
+    CK_EQ(arkrtos_irq_dispatch(8u), ARKRTOS_IRQ_HANDLED, "WAKE_THREAD counts as handled");
+    CK_EQ(g_isr_calls, 1, "hard handler ran");
+    CK_EQ(g_thread_calls, 0, "thread_fn did NOT run in IRQ context");
+    CK_EQ(arkrtos_ldrv_irq_thread_stats(&tst), 0, "thread stats ok");
+    CK_EQ(tst.pending, 1u, "one bottom half queued");
+    CK_EQ(g_wake_calls, 1, "wake hook fired on enqueue");
+    CK_EQ(arkrtos_irq_is_masked(8u), 1u, "ONESHOT masks the line until the thread runs");
+    CK_EQ(arkrtos_irq_dispatch(8u), ARKRTOS_IRQ_HANDLED, "dispatch again");
+    CK_EQ(arkrtos_ldrv_irq_thread_stats(&tst), 0, "thread stats ok");
+    CK_EQ(tst.pending, 1u, "same action coalesced into one pending entry");
+    CK_EQ(arkrtos_ldrv_irq_thread_run(), 1u, "pump ran exactly one");
+    CK_EQ(g_thread_calls, 1, "thread_fn ran in task context");
+    CK_EQ(g_thread_last_irq, 8, "thread_fn got the irq number");
+    ck( g_thread_last_dev == &dev_c, "thread_fn got dev_id");
+    CK_EQ(arkrtos_irq_is_masked(8u), 0u, "line re-enabled after the thread finished");
+    CK_EQ(arkrtos_ldrv_irq_thread_stats(&tst), 0, "thread stats ok");
+    CK_EQ(tst.pending, 0u, "queue drained");
+    CK_EQ(tst.runs, 1u, "runs counted once");
+
+    /* 硬处理器直接 HANDLED：不排下半部 */
+    g_isr_ret = IRQ_HANDLED;
+    CK_EQ(arkrtos_irq_dispatch(8u), ARKRTOS_IRQ_HANDLED, "plain handled");
+    CK_EQ(arkrtos_ldrv_irq_thread_stats(&tst), 0, "thread stats ok");
+    CK_EQ(tst.pending, 0u, "no bottom half queued when the hard handler claims it");
+
+    /* 释放时把还没跑的下半部摘掉：槽位复用后不能跑到别人的下半部 */
+    g_isr_ret = IRQ_WAKE_THREAD;
+    CK_EQ(arkrtos_irq_dispatch(8u), ARKRTOS_IRQ_HANDLED, "queue one more");
+    free_irq(8u, &dev_c);
+    CK_EQ(arkrtos_ldrv_irq_thread_stats(&tst), 0, "thread stats ok");
+    CK_EQ(tst.pending, 0u, "free_irq purged the pending bottom half");
+    CK_EQ(arkrtos_ldrv_irq_thread_run(), 0u, "nothing left to run");
+    CK_EQ(g_thread_calls, 1, "thread_fn not called after free");
+    CK_EQ(arkrtos_irq_attached(8u), 0u, "ledger detached");
+
+    /* --- 只有下半部（handler == NULL）：硬上下文直接排 --- */
+    g_thread_calls = 0;
+    CK_EQ(request_threaded_irq(9u, (irq_handler_t)0, test_thread_fn, IRQF_ONESHOT,
+                               "bh", &dev_a), 0, "bottom-half-only registered");
+    CK_EQ(arkrtos_irq_dispatch(9u), ARKRTOS_IRQ_HANDLED, "default primary claims it");
+    CK_EQ(arkrtos_ldrv_irq_thread_stats(&tst), 0, "thread stats ok");
+    CK_EQ(tst.pending, 1u, "queued");
+    CK_EQ(arkrtos_ldrv_irq_thread_run(), 1u, "ran");
+    CK_EQ(g_thread_calls, 1, "thread_fn ran");
+    free_irq(9u, &dev_a);
+
+    /* --- 返回 WAKE_THREAD 却没有下半部：计数 + 当"不是我"，不假装处理 --- */
+    g_isr_ret = IRQ_WAKE_THREAD;
+    CK_EQ(request_irq(10u, test_isr, 0, "wt", &dev_a), 0, "plain line ok");
+    {
+        u32 un0;
+
+        CK_EQ(arkrtos_irq_stats(&kst), 0, "kernel stats ok");
+        un0 = kst.unclaimed;
+        CK_EQ(arkrtos_irq_dispatch(10u), ARKRTOS_IRQ_UNHANDLED, "unhandled");
+        CK_EQ(arkrtos_irq_stats(&kst), 0, "kernel stats ok");
+        CK_EQ(kst.unclaimed, un0 + 1u, "counted as unclaimed");
+    }
+    CK_EQ(arkrtos_ldrv_irq_thread_stats(&tst), 0, "thread stats ok");
+    CK_EQ(tst.wake_no_thread, 1u, "wake-without-thread counted");
+    free_irq(10u, &dev_a);
+    g_isr_ret = IRQ_HANDLED;
+
     /* --- devres：设备卸载时线必须被摘掉 --- */
     CK_EQ(devm_request_irq(&dev, 6u, test_isr, 0, "devm", &dev), 0, "devm_request_irq ok");
     CK_EQ(irq_is_requested(6u), 1, "devm line requested");
@@ -1457,15 +1609,24 @@ static void test_irq(void)
     CK_EQ(irq_is_requested(6u), 0, "devm line freed on device teardown");
     CK_EQ(arkrtos_irq_attached(6u), 0u, "ledger detached by devres");
 
+    /* devres 的线程化版本也走同一张表 */
+    CK_EQ(devm_request_threaded_irq(&dev, 11u, test_isr, test_thread_fn, IRQF_ONESHOT,
+                                    "devm-th", &dev), 0, "devm_request_threaded_irq ok");
+    CK_EQ(dev.res_irq_used, 1u, "devres recorded the threaded irq");
+    arkrtos_ldrv_devres_release_irq(&dev);
+    CK_EQ(irq_is_requested(11u), 0, "threaded devm line freed on teardown");
+
     /* --- 没有控制器覆盖的线：-ENODEV（不是"静默成功"） --- */
     CK_EQ(request_irq(100u, test_isr, 0, "oob", &probe_id), -ENODEV,
           "line without controller is -ENODEV");
 
     /* --- 账本读数 --- */
     CK_EQ(arkrtos_ldrv_stats(&st), 0, "ldrv stats ok");
-    CK_EQ(st.irq_requests, 2u, "irq_requests counts successful requests only (5, devm 6; rejected 100 not counted)");
+    CK_EQ(st.irq_requests, 8u,
+          "irq_requests counts successful requests only (5, 7x2, 8, 9, 10, devm 6, devm-th 11)");
     CK_EQ(st.irq_live, 0u, "irq_live back to 0");
 
+    arkrtos_ldrv_irq_thread_wake_set((arkrtos_ldrv_irq_wake_fn)0);
     CK_EQ(arkrtos_irq_chip_unregister(&s_test_irq_chip), 0, "irq chip unregistered");
 }
 

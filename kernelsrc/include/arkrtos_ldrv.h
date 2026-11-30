@@ -75,7 +75,7 @@ typedef struct {
     uint32 heap_peak;      /* 历史峰值 */
     uint32 heap_fail;      /* 分配失败次数 */
     uint32 devres_live;    /* devm_ 登记仍在的条目数（探测失败后应回落到 0） */
-    uint32 irq_live;       /* 当前仍挂着的中断线数（request_irq 减去 free_irq） */
+    uint32 irq_live;       /* 当前仍挂着的中断 action 数（共享线上多条都算；最后一条 free 才摘线） */
     uint32 irq_requests;   /* 累计成功申请的次数（不是当前占用数） */
 } arkrtos_ldrv_stats_t;
 
@@ -153,6 +153,48 @@ void arkrtos_ldrv_pinctrl_set_apply(arkrtos_ldrv_pinctrl_apply_fn fn);
 typedef int32 (*arkrtos_ldrv_gpio_debounce_fn)(uint32 gpio, uint32 usec);
 
 void arkrtos_ldrv_gpio_debounce_set_apply(arkrtos_ldrv_gpio_debounce_fn fn);
+
+/* ============================================================
+ * 线程化中断下半部（Linux `request_threaded_irq` 的落地方式）
+ * @details 本层**不创建线程**：它只把"待跑的下半部"排进一张定长队，真正的
+ *          执行发生在任务上下文 —— 由板级/示例在合适的位置调
+ *          `arkrtos_ldrv_irq_thread_run()`（可以是一个低优先级任务的循环体，
+ *          也可以是主循环的一站）。这样定，是因为线程由谁创建、优先级给多少、
+ *          栈开多大，全是板级/应用的决定，内核层替它猜就是错。
+ *
+ *          纪律：
+ *            - 硬上下文里绝不做可能睡的事：入队是纯记账，不分配、不回调驱动；
+ *            - 同一个 action 只排一份（同 Linux 的 IRQS_PENDING 合并），
+ *              中断反复来不会把队列撑爆；
+ *            - 队深 = action 表深，满（丢失）理论不可达；真发生就计数，
+ *              `arkrtos_ldrv_irq_thread_stats()` 看得见，不静默。
+ *
+ *          `IRQF_ONESHOT` 的屏蔽由本层自己做：入队时把线关一层（账本嵌套
+ *          计数），下半部跑完再减一层；用户自己 `disable_irq()` 的层数不受影响。
+ *
+ *          想"一入队就唤醒"的板级可以注册 wake 钩子（在 IRQ 上下文里被调，
+ *          只允许做"唤醒一个任务"这类不阻塞的事）。没注册钩子时队列仍然会攒着，
+ *          等到下一次有人调泵 —— 不丢，但延迟取决于调用频率；这是板级要负
+ *          的责任，所以钩子存在而不是替板级起线程。
+ * ============================================================ */
+typedef struct {
+    uint32 pending;        /* 当前待跑的下半部条数 */
+    uint32 runs;           /* 累计真正跑过的下半部次数 */
+    uint32 drops;          /* 队满丢弃次数（应恒为 0） */
+    uint32 wake_no_thread; /* 处理器返回 WAKE_THREAD 却没人接（驱动写错了） */
+} arkrtos_ldrv_irq_thread_stats_t;
+
+/* 读下半部账本；out 为空返回 ARKRTOS_LDRV_ERR_PARAM。 */
+int32 arkrtos_ldrv_irq_thread_stats(arkrtos_ldrv_irq_thread_stats_t *out);
+
+/* 在**任务上下文**调用：把待跑的下半部逐个跑完，返回本次跑了几条。
+ * 跑的过程中新入队的条目会在同一轮里继续跑完。 */
+uint32 arkrtos_ldrv_irq_thread_run(void);
+
+/* 入队时（IRQ 上下文）被调的通知钩子；传 NULL 注销。 */
+typedef void (*arkrtos_ldrv_irq_wake_fn)(void);
+
+void arkrtos_ldrv_irq_thread_wake_set(arkrtos_ldrv_irq_wake_fn fn);
 
 /* ============================================================
  * DMA 的板级 ops（**板级责任**）。内核侧的 DMA 层只做 API 表面、方向/参数

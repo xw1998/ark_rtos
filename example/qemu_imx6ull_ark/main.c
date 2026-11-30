@@ -53,6 +53,7 @@
 #include <linux/regmap.h>        /* 寄存器映射：regmap_read / write / update_bits */
 #include <linux/pinctrl/consumer.h> /* pinctrl 状态：pinctrl_get / select_state */
 #include <linux/dma-mapping.h>      /* DMA 映射：派发给板级 ops */
+#include <linux/interrupt.h>       /* request_irq / request_threaded_irq：共享线与下半部演示 */
 #endif
 
 /* A-profile 的软件帧是 64 字节整帧（16 字），一个任务 2 KB 与其它 QEMU 目标
@@ -1983,6 +1984,199 @@ hog_part:
     }
 }
 
+#if (ARKRTOS_USE_IRQ == 1)
+/* ---------- 共享线 + 线程化下半部（[IRQSHARE] / [IRQTHREAD] 行） ----------
+ * @details 走真 GIC 投递（SGI 5/6），不是直接调处理器：注入 → 取 IAR →
+ *          arkrtos_irq_dispatch 查账本 → 本层的扇出/适配器 → 处理器 →
+ *          GICC_EOIR。下半部由**任务上下文**的泵跑，这里直接调
+ *          arkrtos_ldrv_irq_thread_run()，演示板级该怎么接（真实系统里是
+ *          低优先级任务的循环体，或主循环的一站）。
+ *
+ *          读数为什么值得逐条对：
+ *            - 共享线上第一条说 IRQ_NONE、第二条说 HANDLED，两条都必须被调到
+ *              （只调第一条 = 典型的"假装支持共享"）；
+ *            - 线程化：硬处理器返回 WAKE_THREAD 时下半部**不得**在中断里跑
+ *              （soft_before=0），入队后线被 ONESHOT 关住（masked=1），
+ *              泵跑完才开（masked_after=0）；
+ *            - 读不到线程账（stats 失败）就算不过 —— 不靠"看起来像"。
+ * */
+#define IRQ_DEMO_SHARED 5u
+#define IRQ_DEMO_THREAD 6u
+
+static volatile uint32 s_sh_a_calls;
+static volatile uint32 s_sh_b_calls;
+static volatile uint32 s_sh_wrong;
+static volatile uint32 s_th_hard;
+static volatile uint32 s_th_soft;
+
+static irqreturn_t irq_sh_a(int irq, void *dev_id)
+{
+    if(dev_id != (void *)&s_sh_a_calls)
+    {
+        s_sh_wrong++;
+    }
+    if(irq != (int)IRQ_DEMO_SHARED)
+    {
+        s_sh_wrong++;
+    }
+    s_sh_a_calls++;
+    return IRQ_NONE;      /* 不是我的：扇出必须继续问下一条 */
+}
+
+static irqreturn_t irq_sh_b(int irq, void *dev_id)
+{
+    if(dev_id != (void *)&s_sh_b_calls)
+    {
+        s_sh_wrong++;
+    }
+    if(irq != (int)IRQ_DEMO_SHARED)
+    {
+        s_sh_wrong++;
+    }
+    s_sh_b_calls++;
+    return IRQ_HANDLED;
+}
+
+static irqreturn_t irq_th_hard(int irq, void *dev_id)
+{
+    (void)irq;
+    (void)dev_id;
+    s_th_hard++;
+    return IRQ_WAKE_THREAD;
+}
+
+static irqreturn_t irq_th_soft(int irq, void *dev_id)
+{
+    (void)irq;
+    (void)dev_id;
+    s_th_soft++;
+    return IRQ_HANDLED;
+}
+
+static void irq_ext_demo(void)
+{
+    arkrtos_ldrv_irq_thread_stats_t ts;
+    int32 bad_sh = 0;
+    int32 bad_th = 0;
+    int32 rc;
+
+    /* ---------- 共享线 ---------- */
+    s_sh_a_calls = 0u;
+    s_sh_b_calls = 0u;
+    s_sh_wrong = 0u;
+    rc = request_irq(IRQ_DEMO_SHARED, irq_sh_a, IRQF_SHARED, "sh-a",
+                     (void *)&s_sh_a_calls);
+    gext_kv("IRQSHARE", "req_a", rc);
+    if(rc != 0)
+    {
+        bad_sh = 1;
+    }
+    rc = request_irq(IRQ_DEMO_SHARED, irq_sh_b, IRQF_SHARED, "sh-b",
+                     (void *)&s_sh_b_calls);
+    gext_kv("IRQSHARE", "req_b", rc);
+    if(rc != 0)
+    {
+        bad_sh = 1;
+    }
+    arkrtos_port_irq_inject(IRQ_DEMO_SHARED);
+    gext_kv("IRQSHARE", "a", (int32)s_sh_a_calls);
+    gext_kv("IRQSHARE", "b", (int32)s_sh_b_calls);
+    gext_kv("IRQSHARE", "wrong", (int32)s_sh_wrong);
+    if((s_sh_a_calls != 1u) || (s_sh_b_calls != 1u) || (s_sh_wrong != 0u))
+    {
+        bad_sh = 1;
+    }
+    free_irq(IRQ_DEMO_SHARED, (void *)&s_sh_a_calls);
+    gext_kv("IRQSHARE", "after_one", irq_is_requested(IRQ_DEMO_SHARED));
+    if(irq_is_requested(IRQ_DEMO_SHARED) != 1)
+    {
+        bad_sh = 1;       /* 还有一条 action 在，线不许摘 */
+    }
+    free_irq(IRQ_DEMO_SHARED, (void *)&s_sh_b_calls);
+    gext_kv("IRQSHARE", "after_all", irq_is_requested(IRQ_DEMO_SHARED));
+    if(irq_is_requested(IRQ_DEMO_SHARED) != 0)
+    {
+        bad_sh = 1;
+    }
+    if(bad_sh == 0)
+    {
+        arkrtos_board_puts("[IRQSHARE] PASS\n");
+    }
+    else
+    {
+        arkrtos_board_puts("[IRQSHARE] FAIL\n");
+    }
+
+    /* ---------- 线程化下半部 ---------- */
+    s_th_hard = 0u;
+    s_th_soft = 0u;
+    rc = request_threaded_irq(IRQ_DEMO_THREAD, irq_th_hard, irq_th_soft,
+                              IRQF_ONESHOT, "th", (void *)&s_th_soft);
+    gext_kv("IRQTHREAD", "req", rc);
+    if(rc != 0)
+    {
+        bad_th = 1;
+    }
+    arkrtos_port_irq_inject(IRQ_DEMO_THREAD);
+    gext_kv("IRQTHREAD", "hard", (int32)s_th_hard);
+    gext_kv("IRQTHREAD", "soft_before", (int32)s_th_soft);
+    gext_kv("IRQTHREAD", "masked", (int32)arkrtos_irq_is_masked(IRQ_DEMO_THREAD));
+    if((s_th_hard != 1u) || (s_th_soft != 0u) ||
+       (arkrtos_irq_is_masked(IRQ_DEMO_THREAD) != 1u))
+    {
+        bad_th = 1;       /* 下半部在中断里跑过 / ONESHOT 没关线 */
+    }
+    if(arkrtos_ldrv_irq_thread_stats(&ts) != 0)
+    {
+        bad_th = 1;
+    }
+    else
+    {
+        gext_kv("IRQTHREAD", "pending", (int32)ts.pending);
+        if(ts.pending != 1u)
+        {
+            bad_th = 1;
+        }
+    }
+    /* 板级该做的事：任务上下文的泵。这里当场泵一次 */
+    gext_kv("IRQTHREAD", "ran", (int32)arkrtos_ldrv_irq_thread_run());
+    gext_kv("IRQTHREAD", "soft_after", (int32)s_th_soft);
+    gext_kv("IRQTHREAD", "masked_after", (int32)arkrtos_irq_is_masked(IRQ_DEMO_THREAD));
+    if((s_th_soft != 1u) || (arkrtos_irq_is_masked(IRQ_DEMO_THREAD) != 0u))
+    {
+        bad_th = 1;
+    }
+    if(arkrtos_ldrv_irq_thread_stats(&ts) != 0)
+    {
+        bad_th = 1;
+    }
+    else
+    {
+        gext_kv("IRQTHREAD", "pending_after", (int32)ts.pending);
+        gext_kv("IRQTHREAD", "runs", (int32)ts.runs);
+        if((ts.pending != 0u) || (ts.runs != 1u) || (ts.drops != 0u) ||
+           (ts.wake_no_thread != 0u))
+        {
+            bad_th = 1;
+        }
+    }
+    free_irq(IRQ_DEMO_THREAD, (void *)&s_th_soft);
+    gext_kv("IRQTHREAD", "after_free", irq_is_requested(IRQ_DEMO_THREAD));
+    if(irq_is_requested(IRQ_DEMO_THREAD) != 0)
+    {
+        bad_th = 1;
+    }
+    if(bad_th == 0)
+    {
+        arkrtos_board_puts("[IRQTHREAD] PASS\n");
+    }
+    else
+    {
+        arkrtos_board_puts("[IRQTHREAD] FAIL\n");
+    }
+}
+#endif /* ARKRTOS_USE_IRQ */
+
 #endif /* ARKRTOS_USE_LINUX_DRV */
 
 #if (ARKRTOS_USE_IRQ == 1)
@@ -2337,6 +2531,11 @@ int main(void)
     /* 内核中断核心自证：真 GIC 投递 → 异常入口 → 分发 → 处理器 → 应答。
      * 放在调度之前，与 ldrv_demo 同位置（单线程、读数确定）。 */
     irq_demo();
+#if (ARKRTOS_USE_LINUX_DRV == 1)
+    /* 共享线/线程化演示放在 [IRQ] 自证之后：那一段按 hits 逐条对账派发次数，
+     * 先跑这里会把它读到的 handled 计数污染掉。 */
+    irq_ext_demo();
+#endif
 #endif
 
 #if (ARKRTOS_USE_PAGING == 1)

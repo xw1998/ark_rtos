@@ -398,6 +398,33 @@ def judge(text, geo):
     need(r"^\[HOG\] oob_valid=0$", "hog: chip registration rolled back")
     need(r"^\[HOG\] PASS$", "HOG PASS")
 
+    # --- 共享线：一条线上两条 action，扇出按登记顺序**全部**调到；第一条说
+    #     IRQ_NONE 不许影响第二条；只剩一条 action 时线不许摘 ---
+    need(r"^\[IRQSHARE\] req_a=0$", "shared: action A registered")
+    need(r"^\[IRQSHARE\] req_b=0$", "shared: action B registered on the same line")
+    need(r"^\[IRQSHARE\] a=1$", "shared: A called for a real GIC injection")
+    need(r"^\[IRQSHARE\] b=1$", "shared: B called even though A said IRQ_NONE")
+    need(r"^\[IRQSHARE\] wrong=0$", "shared: both actions got the right irq/dev_id")
+    need(r"^\[IRQSHARE\] after_one=1$", "shared: line stays attached while one action remains")
+    need(r"^\[IRQSHARE\] after_all=0$", "shared: last free_irq detaches the line")
+    need(r"^\[IRQSHARE\] PASS$", "IRQSHARE PASS")
+
+    # --- 线程化下半部：硬处理器只排队（soft_before=0），ONESHOT 关线，
+    #     任务上下文的泵跑完才开线；账本读数全对 ---
+    need(r"^\[IRQTHREAD\] req=0$", "threaded: request_threaded_irq ok")
+    need(r"^\[IRQTHREAD\] hard=1$", "threaded: hard handler ran in IRQ context")
+    need(r"^\[IRQTHREAD\] soft_before=0$",
+         "threaded: thread_fn did NOT run in IRQ context")
+    need(r"^\[IRQTHREAD\] masked=1$", "threaded: IRQF_ONESHOT masks the line while pending")
+    need(r"^\[IRQTHREAD\] pending=1$", "threaded: one bottom half queued")
+    need(r"^\[IRQTHREAD\] ran=1$", "threaded: the task-context pump ran it")
+    need(r"^\[IRQTHREAD\] soft_after=1$", "threaded: thread_fn ran exactly once")
+    need(r"^\[IRQTHREAD\] masked_after=0$", "threaded: line re-enabled after the thread")
+    need(r"^\[IRQTHREAD\] pending_after=0$", "threaded: queue drained")
+    need(r"^\[IRQTHREAD\] runs=1$", "threaded: runs ledger counts one")
+    need(r"^\[IRQTHREAD\] after_free=0$", "threaded: free_irq detaches the line")
+    need(r"^\[IRQTHREAD\] PASS$", "IRQTHREAD PASS")
+
     # --- 任何失败/中止都不能出现 ---
     for bad_tok in ("FAIL", "A7 FATAL", "A7 FAULT", "A7 USER FAULT", "STK"):
         if bad_tok in text:
@@ -555,6 +582,32 @@ def _synthetic(geo, **over):
     ]
     if over.get("hog_pass", True):
         rows.append("[HOG] PASS")
+    rows += [
+        "[IRQSHARE] req_a=%d" % over.get("sh_reqa", 0),
+        "[IRQSHARE] req_b=%d" % over.get("sh_reqb", 0),
+        "[IRQSHARE] a=%d" % over.get("sh_a", 1),
+        "[IRQSHARE] b=%d" % over.get("sh_b", 1),
+        "[IRQSHARE] wrong=%d" % over.get("sh_wrong", 0),
+        "[IRQSHARE] after_one=%d" % over.get("sh_after1", 1),
+        "[IRQSHARE] after_all=%d" % over.get("sh_afterall", 0),
+    ]
+    if over.get("irqshare_pass", True):
+        rows.append("[IRQSHARE] PASS")
+    rows += [
+        "[IRQTHREAD] req=%d" % over.get("th_req", 0),
+        "[IRQTHREAD] hard=%d" % over.get("th_hard", 1),
+        "[IRQTHREAD] soft_before=%d" % over.get("th_soft0", 0),
+        "[IRQTHREAD] masked=%d" % over.get("th_mask", 1),
+        "[IRQTHREAD] pending=%d" % over.get("th_pend", 1),
+        "[IRQTHREAD] ran=%d" % over.get("th_ran", 1),
+        "[IRQTHREAD] soft_after=%d" % over.get("th_soft1", 1),
+        "[IRQTHREAD] masked_after=%d" % over.get("th_mask2", 0),
+        "[IRQTHREAD] pending_after=%d" % over.get("th_pend2", 0),
+        "[IRQTHREAD] runs=%d" % over.get("th_runs", 1),
+        "[IRQTHREAD] after_free=%d" % over.get("th_after", 0),
+    ]
+    if over.get("irqthread_pass", True):
+        rows.append("[IRQTHREAD] PASS")
     if over.get("extra"):
         rows.append(over["extra"])
     return "\n".join(rows) + "\n"
@@ -608,6 +661,15 @@ def self_check():
         ("hog partial left behind", {"hog_oobleft": 1}),
         ("hog chip not rolled back", {"hog_oobvalid": 1}),
         ("hog active-low not inverted", {"hog_dr5": 1}),
+        ("shared fan-out stops at first NONE", {"sh_b": 0}),
+        ("shared line detached too early", {"sh_after1": 0}),
+        ("shared line leaked after last free", {"sh_afterall": 1}),
+        ("threaded ran in IRQ context", {"th_soft0": 1}),
+        ("threaded ONESHOT not masked", {"th_mask": 0}),
+        ("threaded never re-enabled", {"th_mask2": 1}),
+        ("threaded pump did nothing", {"th_ran": 0, "th_soft1": 0}),
+        ("threaded PASS missing", {"irqthread_pass": False}),
+        ("irqshare PASS missing", {"irqshare_pass": False}),
         ("fatal leaked", {"extra": "[A7 FATAL] dabt pc=80002260 far=0209C024"}),
     ]
     ok_all = True
@@ -769,7 +831,13 @@ def main(argv):
            "partial array unwound), hardware debounce (board hook or -ENOTSUP, "
            "usec 0 disables), gpio-hog (auto request + direction lock at chip "
            "registration, active-low inversion, rollback on bad offset), "
-           "[LDRV]/[GPIOD]/[REGMAP]/[PINCTRL]/[DMA]/[GPIOARR]/[DEBOUNCE]/[HOG] "
+           "shared IRQ lines (action fan-out in registration order, IRQ_NONE does "
+           "not stop the chain, line detaches only after the last action), "
+           "threaded IRQ (hard handler queues only, IRQF_ONESHOT masks until the "
+           "task-context pump runs the bottom half, wake hook, free purges "
+           "pending), "
+           "[LDRV]/[GPIOD]/[REGMAP]/[PINCTRL]/[DMA]/[GPIOARR]/[DEBOUNCE]/[HOG]/"
+           "[IRQSHARE]/[IRQTHREAD] "
            "PASS on %s"
            % (geo["num"],
               ",".join("0x%08x" % b for b in geo["bases"]),

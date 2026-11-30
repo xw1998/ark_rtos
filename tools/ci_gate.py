@@ -1721,8 +1721,8 @@ def check_ldrv():
         ok("ldrv",
            "5 gpio controllers probed by compatible (base from board macros) + "
            "negative probe unwound + gpiolib/DR-readback/heap-ledger + zero "
-           "shim symbols in LDRV=0 + 511 host checks "
-           "(incl. gpiod/regmap/pinctrl/dma/gpiod-array/hog)")
+           "shim symbols in LDRV=0 + 574 host checks "
+           "(incl. gpiod/regmap/pinctrl/dma/gpiod-array/hog/shared-irq/threaded-irq)")
     else:
         fail("ldrv", txt[-320:])
 

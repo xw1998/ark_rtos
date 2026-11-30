@@ -97,8 +97,11 @@ unregister`, `platform_get_resource`, `platform_get_irq`,
 `devm_ioremap_resource`/`devm_platform_ioremap_resource`, `devm_kzalloc`/
 `devm_kfree`/`devres_release_all`, `kmalloc/kzalloc/kfree`, `of_property_read_u32
 (_index)`/`of_property_read_bool`/`of_match_device`/`of_node_full_name`,
-`request_irq`/`free_irq`/`enable_irq`/`disable_irq(_nosync)`/`irq_is_requested`/
-`devm_request_irq` (on the `ARKRTOS_USE_IRQ` kernel interrupt core, see 4.2),
+`request_irq`/`request_threaded_irq`/`free_irq`/`enable_irq`/`disable_irq(_nosync)`/
+`irq_is_requested`/`devm_request_irq`/`devm_request_threaded_irq`, **shared lines**
+(`IRQF_SHARED`; the action chain is fanned out in this layer) and **threaded
+handlers** (`IRQF_ONESHOT`; the hard handler only queues, the board pumps the
+thread side — see 4.8), all on the `ARKRTOS_USE_IRQ` kernel interrupt core (see 4.2),
 `gpiochip_add_data`/`gpiochip_remove`/`gpiochip_get_base`, `gpio_request/free/
 direction_input/direction_output/get_value/set_value/get_direction/to_irq/
 is_valid/export(_cansleep)`, the **descriptor API** `gpiod_get/get_index/
@@ -122,10 +125,11 @@ registration, see 4.7), the **register map** `regmap_init_mmio`/
 `printk`/`pr_*`/`dev_*`,
 `readl/writel/readb/writeb/setbits_le32/clrbits_le32`.
 
-**Explicit non-goals:** `.ko` loading / ELF relocation; the part of the interrupt
-subsystem **beyond private level/edge lines** — `IRQF_SHARED`, `IRQF_ONESHOT`
-(threaded IRQ), irq-domain trees and affinity (the linear domain suffices, see
-`arkrtos_irq.h`); `gpio_to_irq` returns `-ENOSYS` without a callback;
+**Explicit non-goals:** `.ko` loading / ELF relocation; irq-domain trees and
+affinity (the linear domain suffices, see `arkrtos_irq.h`); **this layer creates
+no threads** — scheduling a threaded bottom half is a board/app decision, the
+pump is called from the board (see 4.8); `gpio_to_irq` returns `-ENOSYS` without
+a callback;
 scatterlist / `dma_map_sg`,
 `dma_pool`, dmaengine, IOMMU (DMA is single-buffer mapping only, see 4.6); the pinctrl **driver
 side** (`pinctrl_register`/`pinctrl_desc`/`pinctrl_map` tables, which belong to the
@@ -157,18 +161,27 @@ per line** (otherwise the port entry point would have to know the shim exists, a
 the dependency runs backwards); the **controller is a hardware fact** (the A7 port
 registers the GIC as an `arkrtos_irq_chip_t` with `base=0`, `lines=160`); a
 **16-slot credential table** keyed on `(irq, dev_id)` reproduces Linux pairing
-semantics (`free_irq` with a mismatched `dev_id` returns silently); and refusals
-are explicit — `IRQF_SHARED` → `-EINVAL`, `IRQF_ONESHOT` → `-ENOSYS`, duplicate
-line → `-EBUSY`, out-of-range line → `-ERANGE`, no controller → `-ENODEV` —
-instead of degrading to "treat it as a private line". `devm_request_irq` uses a
+semantics (`free_irq` with a mismatched `dev_id` returns silently); shared lines
+keep **one ledger entry plus a fan-out adapter**, threaded handlers keep an
+action-identity queue (4.8). Both what is accepted and what is refused are stated
+rather than guessed: mixing exclusive and `IRQF_SHARED` actions on one line →
+`-EBUSY`, a second action with the same `dev_id` → `-EBUSY`, `IRQF_ONESHOT`
+without `thread_fn` (a masked line with nothing to unmask it) → `-EINVAL`,
+`thread_fn` without `IRQF_ONESHOT` (it would re-enter forever) → `-EINVAL`, both
+handlers NULL → `-EINVAL`, out-of-range line → `-ERANGE`, no controller →
+`-ENODEV` — instead of degrading to "treat it as a private line".
+`devm_request_irq` uses a
 **separate** `res_irq[]` table because `res[]` entries are `kfree`d while an IRQ
 needs `free_irq(irq, dev_id)`, and release order is **detach first, free memory
 second**. `ARKRTOS_USE_LINUX_DRV=1` forces `ARKRTOS_USE_IRQ=1` via a compile-time
 `#error` and a Kconfig `depends on` — without the ledger `request_irq` would only
 have `-ENOSYS`, i.e. the interface without the semantics.
 
-Measured: kernel side `[IRQ] PASS` with `dispatches=5 handled=4 unclaimed=1`; the
-host test exercises request/pairing/nesting/auto-unwind/stats. Note the hardware
+Measured: kernel side `[IRQ] PASS` with `dispatches=5 handled=4 unclaimed=1`, plus
+`[IRQSHARE] PASS` (one real GIC injection wakes both actions; `after_one=1`
+`after_all=0`) and `[IRQTHREAD] PASS` (the bottom half never ran in IRQ context,
+`masked=1` while queued, `masked_after=0` after the pump); the host test exercises
+request/pairing/nesting/auto-unwind/stats/shared fan-out/threaded queueing. Note the hardware
 fact that **GICv2 SGIs are RAO/WI** (always enabled; software cannot mask them),
 so masking semantics are verified on a fake controller in the host test rather
 than on target.
@@ -360,6 +373,59 @@ int gpiod_set_debounce(struct gpio_desc *desc, unsigned int usec);
   single descriptors, then interrupts, then `kfree` — arrays and single descriptors
   share the slot table, but both must go before the heap.
 
+### 4.8 Shared lines and threaded bottom halves: fan-out here, threads on the board
+
+```c
+int request_threaded_irq(unsigned int irq, irq_handler_t handler,
+                         irq_handler_t thread_fn, unsigned long flags,
+                         const char *name, void *dev_id);
+int devm_request_threaded_irq(struct device *dev, unsigned int irq,
+                              irq_handler_t handler, irq_handler_t thread_fn,
+                              unsigned long flags, const char *name, void *dev_id);
+
+/* board side: run bottom halves in task context; the wake hook is called in IRQ
+   context and may only wake a task */
+uint32 arkrtos_ldrv_irq_thread_run(void);
+void   arkrtos_ldrv_irq_thread_wake_set(arkrtos_ldrv_irq_wake_fn fn);
+int32  arkrtos_ldrv_irq_thread_stats(arkrtos_ldrv_irq_thread_stats_t *out);
+```
+
+- **Shared lines: the kernel ledger stays "one handler per line", the fan-out is
+  here.** When the first action is attached, the line gets one adapter in the
+  ledger (`arg` points at the line bookkeeping); the adapter walks **every**
+  action in registration order, whoever returns `IRQ_HANDLED`/`IRQ_WAKE_THREAD`
+  counts as claimed, and only when all return `IRQ_NONE` is it an unclaimed
+  interrupt (same accounting as Linux's spurious detection on shared lines). The
+  reason is **layering**: Linux's action chain lives in the generic irq layer and
+  this shim is the stand-in for exactly that layer; the kernel core keeps
+  "one handler per line", so native RTOS users and other ports are untouched by
+  shared lines.
+- **The line is detached only when the last action goes**: `free_irq` removes its
+  own credential; only when the line table's `users` hits zero does it call
+  `arkrtos_irq_detach()` — detaching early means "the other sharer silently lost
+  its interrupt".
+- **Threaded: this layer creates no threads.** When the hard handler returns
+  `IRQ_WAKE_THREAD` (or when `handler == NULL`, the default hard handler) the
+  action is queued in a fixed-size queue (**one entry per action**, the same
+  coalescing as Linux's `IRQS_PENDING`) and the interrupt counts as claimed. The
+  real `thread_fn` is run by the board in task context via
+  `arkrtos_ldrv_irq_thread_run()` — thread creation, priority and stack are
+  board/app decisions (the kernel guessing them would be wrong).
+- **`IRQF_ONESHOT` masking is done here**: queueing calls `arkrtos_irq_disable()`
+  (the ledger's nesting count) and the pump calls `enable_irq()` when the bottom
+  half finishes. A level interrupt left unmasked re-enters immediately on the
+  exception return and the bottom half never runs; the user's own
+  `disable_irq()` nesting is unaffected.
+- **Release leaves nothing behind**: `free_irq` also drops the action's not-yet-run
+  queue entries — slots are reused by the next request, and a stale pointer would
+  run the *next* driver's bottom half (crossed devices). Releasing from inside the
+  bottom half itself is safe (the pump already holds the handle and simply stops
+  touching the line afterwards).
+- **Failures are loud**: `wake_no_thread` (a handler asks for a thread but none is
+  registered) and `drops` (queue full; depth equals table depth, unreachable by
+  construction) are visible in `arkrtos_ldrv_irq_thread_stats()` — nothing is
+  dropped silently and nothing pretends to have been handled.
+
 ## 5 Switch and build
 
 `ARKRTOS_USE_LINUX_DRV`, default **0** (`arkrtos_features.h` + `Kconfig.features`).
@@ -444,6 +510,26 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [DMA] dmam_after=1
 [DMA] mask_bad=-22
 [DMA] PASS
+[IRQSHARE] req_a=0
+[IRQSHARE] req_b=0
+[IRQSHARE] a=1
+[IRQSHARE] b=1
+[IRQSHARE] wrong=0
+[IRQSHARE] after_one=1
+[IRQSHARE] after_all=0
+[IRQSHARE] PASS
+[IRQTHREAD] req=0
+[IRQTHREAD] hard=1
+[IRQTHREAD] soft_before=0
+[IRQTHREAD] masked=1
+[IRQTHREAD] pending=1
+[IRQTHREAD] ran=1
+[IRQTHREAD] soft_after=1
+[IRQTHREAD] masked_after=0
+[IRQTHREAD] pending_after=0
+[IRQTHREAD] runs=1
+[IRQTHREAD] after_free=0
+[IRQTHREAD] PASS
 ```
 
 `devres=10` (not 11) proves the failed probe's single allocation was unwound;
@@ -481,22 +567,35 @@ request plus active-low inversion of `output-high` into raw 0, `gdir2=0`/`dr2=1`
 show offset 2 locked as output driving high, `after_remove=0` shows chip removal
 clears the ledger, and `oob=-22`/`oob_left=0`/`oob_valid=0` show a bad offset
 rolls the whole chip registration back.
+In `[IRQSHARE]`, `a=1`/`b=1`/`wrong=0` show one real GIC injection calls both
+actions (A answering `IRQ_NONE` does not stop B) with the right arguments, and
+`after_one=1`/`after_all=0` show the line survives freeing one action and is
+detached only after the last. In `[IRQTHREAD]`, `hard=1`/`soft_before=0` show the
+hard handler ran in interrupt context and the bottom half did **not**;
+`masked=1`/`masked_after=0` show ONESHOT masks the line while queued and the pump
+unmasks it; `pending=1` → `pending_after=0`/`runs=1` show one entry in, one
+execution out; `after_free=0` shows `free_irq` left no dangling handler.
 
 ## 7 Gate `tools/ldrv_gate.py`
 
 Four parts, all required: (1) `LDRV=0` has **zero** shim symbols under `nm`;
 (2) switch default 0 consistent between `features.h` and `Kconfig`; (3) host test
-`test_ldrv_host.c` — **511** assertions across arena/devres/device-tree/platform/
-gpiolib/gpiod/interrupt/printf/regmap/pinctrl/dma/gpiod-array; (4) QEMU line-by-line reconciliation — 5 controller bases derived
+`test_ldrv_host.c` — **574** assertions across arena/devres/device-tree/platform/
+gpiolib/gpiod/interrupt/printf/regmap/pinctrl/dma/gpiod-array/shared-irq/
+threaded-irq; (4) QEMU line-by-line reconciliation — 5 controller bases derived
 from `IMX6UL_GPIO_BASE(n)`/`IMX6UL_GPIO_NUM`, lines-per-controller from
 `MXC_GPIO_NR_LINES` (no hard-coded constants), plus the negative probe `rc=-5`,
 gpiolib readouts, the `heap_used=440 peak=480 devres=10` ledger, 15 `[GPIOD]` +
 11 `[REGMAP]` + 14 `[PINCTRL]` + 15 `[DMA]` + 9 `[GPIOARR]` + 9 `[DEBOUNCE]` +
-10 `[HOG]` readouts and all eight `PASS` lines, with no
+10 `[HOG]` + 7 `[IRQSHARE]` + 11 `[IRQTHREAD]` readouts and all ten `PASS` lines,
+with no
 `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`. The gate carries a `self_check()` that
-fails if any of 36 bad-log mutations goes uncaught (including an unwound-less
+fails if any of 46 bad-log mutations goes uncaught (including an unwound-less
 partial array, a faked debounce without a hook, a hog with lines left behind, a
-chip that failed to roll back, and a non-inverted active-low hog). It registers as `ci_gate`'s
+chip that failed to roll back, a non-inverted active-low hog, a shared fan-out
+that stops at the first `IRQ_NONE`, a line detached too early or leaked after the
+last free, a threaded handler that ran in IRQ context, ONESHOT not masked, never
+re-enabled, or a pump that does nothing). It registers as `ci_gate`'s
 `ldrv` item.
 
 A second gate, **`tools/hw_decoupling_gate.py`** (`hw-decoupling` in `ci_gate`),

@@ -98,8 +98,10 @@ unregister`、`platform_get_resource`、`platform_get_irq`、
 `devm_ioremap_resource`/`devm_platform_ioremap_resource`、`devm_kzalloc`/
 `devm_kfree`/`devres_release_all`、`kmalloc/kzalloc/kfree`、`of_property_read_u32
 (_index)`/`of_property_read_bool`/`of_match_device`/`of_node_full_name`、
-`request_irq`/`free_irq`/`enable_irq`/`disable_irq(_nosync)`/`irq_is_requested`/
-`devm_request_irq`（挂在 `ARKRTOS_USE_IRQ` 的内核中断核心上，见 §4.2）、
+`request_irq`/`request_threaded_irq`/`free_irq`/`enable_irq`/`disable_irq(_nosync)`/
+`irq_is_requested`/`devm_request_irq`/`devm_request_threaded_irq`、
+**`IRQF_SHARED` 共享线**（多条 action 扇出）与 **`IRQF_ONESHOT` 线程化下半部**
+（挂在 `ARKRTOS_USE_IRQ` 的内核中断核心上，见 §4.2/§4.8）、
 `gpiochip_add_data`/`gpiochip_remove`/`gpiochip_get_base`、`gpio_request/free/
 direction_input/direction_output/get_value/set_value/get_direction/to_irq/
 is_valid/export(_cansleep)`、**描述符 API** `gpiod_get/get_index/get_optional/
@@ -126,9 +128,9 @@ readb/writeb/setbits_le32/clrbits_le32`。
 **明确不做**（不是"还没做"，是"这一层不做"）：
 
 - `.ko` 加载 / ELF 重定位（Ark 自研 ABI，已移出范围）；
-- 中断子系统里**超出私有电平/边沿线**的那部分：`IRQF_SHARED`（共享线）、
-  `IRQF_ONESHOT`（threaded IRQ）、irq domain 树与中断亲和性（线性域够用，见
+- 中断子系统里的 irq domain 树、中断亲和性/优先级继承（线性域够用，见
   `arkrtos_irq.h` 的边界）；`gpio_to_irq` 有回调就用、没回调返回 `-ENOSYS`；
+  **本层不创建线程**：线程化下半部的调度由板级调泵（见 §4.8）；
 - scatterlist / `dma_map_sg`、`dma_pool`、dmaengine、IOMMU（DMA 只做单缓冲映射，
   见 §4.6）；
 - pinctrl 的**驱动侧**（`pinctrl_register`/`pinctrl_desc`/`pinctrl_map` 表）——那属于板级
@@ -164,9 +166,13 @@ readb/writeb/setbits_le32/clrbits_le32`。
   目标核一起配），`ack` 写 `GICC_EOIR`。换 SoC 只换控制器实现，内核核心与 shim 不动。
 - **16 槽凭据表**（`s_irq_reqs[]`，键 `(irq, dev_id)`）只为满足 Linux 的配对语义：
   `free_irq(irq, dev_id)` 的 `dev_id` 必须与申请时相同，不匹配静默返回（与 Linux 一致）。
-- **拒掉的语义要显式**：`IRQF_SHARED` → `-EINVAL`（不共享线），`IRQF_ONESHOT` →
-  `-ENOSYS`（没有 threaded IRQ），重复申请同一线 → `-EBUSY`，线号超出控制器 →
-  `-ERANGE`，没有控制器 → `-ENODEV`。不把「做不到」静默退化成「当私有线用」。
+- **支持的形态**：独占线（一条 action）、`IRQF_SHARED` 共享线（同一线多条
+  action，扇出在本层做，见 §4.8）、线程化 `request_threaded_irq`（硬处理器只排队，
+  下半部在任务上下文跑，见 §4.8）。
+- **拒掉的语义要显式**：独占线与共享线混挂 → `-EBUSY`；同一 `dev_id` 在同一线
+  重复挂 → `-EBUSY`；`IRQF_ONESHOT` 却没有下半部 → `-EINVAL`；只有下半部
+  （`handler == NULL`）却没声明 `IRQF_ONESHOT` → `-EINVAL`；线号超出控制器 →
+  `-ERANGE`；没有控制器 → `-ENODEV`。不把「做不到」静默退化成「当私有线用」。
 - **`devm_request_irq` 用另一张表**（`struct device` 的 `res_irq[4]`）：`res[]` 的项
   卸载时是 `kfree`，中断要 `free_irq(irq, dev_id)`，混表就得加类型字段。卸载顺序
   必须是**先摘中断、再放内存**（`arkrtos_ldrv_devres_release_all()` 的第一步），
@@ -357,6 +363,46 @@ int gpiod_set_debounce(struct gpio_desc *desc, unsigned int usec);
   再摘中断、最后 `kfree` —— 数组里的描述符与单描述符共用槽表，先放谁都不会踩对方，
   但两者都必须在堆释放之前。
 
+### 4.8 共享线与线程化下半部：扇出在 shim、线程由板级
+
+```c
+int request_threaded_irq(unsigned int irq, irq_handler_t handler,
+                         irq_handler_t thread_fn, unsigned long flags,
+                         const char *name, void *dev_id);
+int devm_request_threaded_irq(struct device *dev, unsigned int irq,
+                              irq_handler_t handler, irq_handler_t thread_fn,
+                              unsigned long flags, const char *name, void *dev_id);
+
+/* 板级：任务上下文里跑下半部；wake 钩子在 IRQ 上下文里被调（只许唤醒任务） */
+uint32 arkrtos_ldrv_irq_thread_run(void);
+void   arkrtos_ldrv_irq_thread_wake_set(arkrtos_ldrv_irq_wake_fn fn);
+int32  arkrtos_ldrv_irq_thread_stats(arkrtos_ldrv_irq_thread_stats_t *out);
+```
+
+- **共享线：内核账本仍然"一线一处理器"，扇出在这一层**。第一张 action 挂上去时
+  给账本装一个适配器（`arg` 是这条线的账），适配器按登记顺序把**所有** action
+  调一遍，谁返回 `IRQ_HANDLED`/`IRQ_WAKE_THREAD` 算谁认领，全都 `IRQ_NONE` 才记
+  unclaimed（Linux 共享线的 spurious 同口径）。这样做的理由是**分层**：Linux 的
+  action chain 本来就在 generic irq 层，本 shim 正是那一层的替身；内核核心保持
+  "一线一处理器"，原生 RTOS 用户与其它 port 不为共享改造。
+- **最后一条 action 走了才摘线**：`free_irq` 只清自己那条凭据；线表 `users` 归零
+  才对账本 `arkrtos_irq_detach()` —— 提前摘线就是"共享的另一家静默失联"。
+- **线程化：本层不创建线程**。硬处理器返回 `IRQ_WAKE_THREAD`（或 `handler == NULL`
+  的默认硬处理器）时，把这条 action 排进定长队（**同一个 action 只排一份**，
+  同 Linux `IRQS_PENDING` 合并），然后返回"已认领"。真正的 `thread_fn` 由板级在
+  任务上下文调 `arkrtos_ldrv_irq_thread_run()` 跑 —— 线程的创建、优先级、栈
+  都是板级/应用的决定（内核替你猜就是错）。
+- **`IRQF_ONESHOT` 的屏蔽由本层做**：入队时 `arkrtos_irq_disable()` 关一层
+  （账本嵌套计数），下半部跑完再 `enable_irq()` 开一层。电平型中断不关，会在
+  异常出口立刻重入，下半部永远排不上；用户自己 `disable_irq()` 的层数不受影响。
+- **释放要收干净**：`free_irq` 把该 action 还没跑的下半部从队列里摘掉 —— 槽位会
+  被下个申请复用，留着旧指针就会跑到"别的新驱动"的下半部（串设备）。释放发生在
+  下半部自己身上也安全（泵已经取走句柄，跑完只是不再碰线）。
+- **失败要响**：`wake_no_thread`（处理器返回 `WAKE_THREAD` 却没有下半部）、
+  `drops`（队满，队深 = 表深，正常不可达）都在 `arkrtos_ldrv_irq_thread_stats()`
+  里可见；不静默丢、不假装处理。
+
+
 ## 5 开关与构建
 
 - 开关：`ARKRTOS_USE_LINUX_DRV`，**默认 0**（`kernelsrc/include/arkrtos_features.h`
@@ -476,6 +522,26 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [HOG] oob_left=0
 [HOG] oob_valid=0
 [HOG] PASS
+[IRQSHARE] req_a=0
+[IRQSHARE] req_b=0
+[IRQSHARE] a=1
+[IRQSHARE] b=1
+[IRQSHARE] wrong=0
+[IRQSHARE] after_one=1
+[IRQSHARE] after_all=0
+[IRQSHARE] PASS
+[IRQTHREAD] req=0
+[IRQTHREAD] hard=1
+[IRQTHREAD] soft_before=0
+[IRQTHREAD] masked=1
+[IRQTHREAD] pending=1
+[IRQTHREAD] ran=1
+[IRQTHREAD] soft_after=1
+[IRQTHREAD] masked_after=0
+[IRQTHREAD] pending_after=0
+[IRQTHREAD] runs=1
+[IRQTHREAD] after_free=0
+[IRQTHREAD] PASS
 ```
 
 读法：
@@ -516,6 +582,12 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 | `[HOG] gdir2=0` / `dr2=1` | offset 2 被锁成输出并驱动高电平 |
 | `[HOG] after_remove=0` | chip 注销连带清请求记账，没有悬空占用 |
 | `[HOG] oob=-22` / `oob_left=0` / `oob_valid=0` | 越界 offset → `-EINVAL`；整只 chip 注册回卷，200..207 不再有主人 |
+| `[IRQSHARE] a=1` / `b=1` / `wrong=0` | 一次真 GIC 注入把两条 action 都叫起来（A 说 NONE 也挡不住 B），参数都对 |
+| `[IRQSHARE] after_one=1` / `after_all=0` | 只 free 掉一条时线还在（另一家要收）；最后一条走了才摘线 |
+| `[IRQTHREAD] hard=1` / `soft_before=0` | 硬处理器在中断里跑过，下半部**没有**在中断上下文里跑 |
+| `[IRQTHREAD] masked=1` / `masked_after=0` | ONESHOT 在排队期间关线，任务上下文泵跑完才开线 |
+| `[IRQTHREAD] pending=1` → `pending_after=0` / `runs=1` | 队列一进一出，账本计数对得上 |
+| `[IRQTHREAD] after_free=0` | `free_irq` 把线摘干净，没有悬空处理器 |
 
 ## 7 门禁 `tools/ldrv_gate.py`
 
@@ -523,14 +595,17 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 
 1. **关档零符号**：`LDRV=0` 构建后 `arm-none-eabi-nm` 查不到任何 shim 符号；
 2. **开关一致**：`features.h` 默认 0 与 `Kconfig.features` 同名项同时存在；
-3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：511 条断言，覆盖 arena
+3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：574 条断言，覆盖 arena
    （首次适配/拆分/前后合并/耗尽/复用清零）、devres（登记/逆序回卷/表满/外部指针
    拒绝）、设备树（存在/缺失/长度不足/index/bool/整串 compatible/name 兜底）、
    platform（重名/表满/无 probe/匹配与探测/探测失败记账/资源与 IRQ/注销）、gpiolib
    （base 自动分配/区间重叠/编号边界/重复请求/未请求拒绝/方向语义/无回调
    `-ENOSYS`/chip 注销清账）、**中断**（`request_irq` 参数校验/重复线 `-EBUSY`/
    真分发/无人认领仍应答/嵌套开关/凭据配对/`free_irq` 误配静默/devm 自动摘线/
-   无控制器 `-ENODEV`）、**gpiod**（两格解析/极性/逻辑与 raw 相反/legacy 撞车
+   无控制器 `-ENODEV`/共享线扇出与全 NONE 记 unclaimed/独占与共享混挂 `-EBUSY`/
+   同 `dev_id` 重复挂 `-EBUSY`/线程化排队与合并/`ONESHOT` 关线到泵跑完才开/
+   只有下半部时强制 `IRQF_ONESHOT`/释放清掉未跑的下半部/`wake_no_thread` 计数/
+   devm 线程化版本共用 `res_irq[]`）、**gpiod**（两格解析/极性/逻辑与 raw 相反/legacy 撞车
    `-EBUSY`/put 后 `-EBADF`/索引与越界/`gpiod_count`/optional 折 NULL/`-ENODEV`/
    半格 `-ENOENT`/超长 con_id `-EINVAL`/未知 flags 回卷/池耗尽 `-ENOMEM`/devm 自动
    放线与显式 `devm_gpiod_put`）、**regmap**（32/16/8 位值宽往返、stride 与
@@ -549,10 +624,10 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
    `MXC_GPIO_NR_LINES` 求出，不抄常数；外加负向探测 `rc=-5`、gpiolib 读数、账本
    行（`heap_used=440 peak=480 devres=10`）、15 行 `[GPIOD]` + 11 行 `[REGMAP]` +
    14 行 `[PINCTRL]` + 15 行 `[DMA]` + 9 行 `[GPIOARR]` + 9 行 `[DEBOUNCE]` +
-   10 行 `[HOG]` 读数与八个 `PASS`，且不得出现
+   10 行 `[HOG]` + 7 行 `[IRQSHARE]` + 11 行 `[IRQTHREAD]` 读数与十个 `PASS`，且不得出现
    `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`。
 
-门禁自带 `self_check()`：合成一份好日志必须全过；36 类坏日志（缺 `[LDRV] PASS`、
+门禁自带 `self_check()`：合成一份好日志必须全过；46 类坏日志（缺 `[LDRV] PASS`、
 基址错、探测数错、devres 未回卷、heap 数错、errno 错、编号边界错、to_irq 假支持、
 负向 rc 错、漏进 `FAIL`、漏进 `A7 FATAL`、gpiod to_irq 假支持、gpiod noent 错、
 gpiod 请求泄漏、缺 `[GPIOD] PASS`、regmap 越界放行、regmap 读到缓存而非硬件、
@@ -560,7 +635,10 @@ gpiod 请求泄漏、缺 `[GPIOD] PASS`、regmap 越界放行、regmap 读到缓
    pinctrl devm 泄漏、缺 `[PINCTRL] PASS`、DMA 无 ops 却假报分配成功、DMA 方向丢失、
    dmam 泄漏、掩码 0 被接受、缺 `[DMA] PASS`、数组半途失败却没回卷、数组 `ndescs` 错、
    无钩子却假报消抖成功、消抖微秒数丢失、hog 半途失败留下占用线、hog 失败后 chip 没回卷、
-   hog 的 active-low 没取反）必须各自被抓到 —— 判据退化了要当场暴露。
+   hog 的 active-low 没取反、共享线扇出在第一条 NONE 处就停、共享线过早摘线、
+   共享线最后一条 free 后泄漏、下半部在中断上下文里跑、`ONESHOT` 没关线、
+   下半部跑完没开线、泵空转、缺 `[IRQSHARE]`/`[IRQTHREAD] PASS`）必须各自被抓到
+   —— 判据退化了要当场暴露。
 
 它登记为 `ci_gate` 的 `ldrv` 项。
 
