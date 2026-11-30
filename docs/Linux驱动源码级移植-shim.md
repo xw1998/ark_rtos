@@ -32,12 +32,12 @@
 ## 2 组成
 
 ```
-kernelsrc/linuxshim/include/linux/      # 16 个薄头文件，全部自研，不含 Linux 源码
+kernelsrc/linuxshim/include/linux/      # 17 个薄头文件，全部自研，不含 Linux 源码
     types.h errno.h kernel.h io.h printk.h slab.h of.h device.h
     platform_device.h module.h clk.h gpio.h gpio/driver.h gpio/consumer.h
-    interrupt.h regmap.h
+    interrupt.h regmap.h pinctrl/consumer.h
 kernelsrc/include/arkrtos_ldrv.h        # Ark 侧账本与入口（灌 arena、init、stats）
-kernelsrc/src/arkrtos_ldrv.c            # ~2100 行：arena/devres/设备树/platform/gpiolib/gpiod/regmap/clk/请求中断/printf
+kernelsrc/src/arkrtos_ldrv.c            # ~2300 行：arena/devres/设备树/platform/gpiolib/gpiod/regmap/pinctrl/clk/请求中断/printf
 board/imx6ull_100ask/drvgpio_mxc.c      # 首个 Linux 写法驱动：i.MX6UL GPIO1..5（**板级**）
 ```
 
@@ -110,6 +110,8 @@ get_index_optional`、`devm_gpiod_put`、`gpiod_direction_input/output`、
 `gpiod_cansleep`/`gpiod_count`（见 §4.3）、**寄存器映射** `regmap_init_mmio`/
 `devm_regmap_init_mmio`/`regmap_exit`/`regmap_read`/`regmap_write`/
 `regmap_update_bits`/`regmap_bulk_read`/`regmap_bulk_write`（见 §4.4）、
+**pinctrl 状态选择** `pinctrl_get`/`devm_pinctrl_get`/`pinctrl_put`/`devm_pinctrl_put`/
+`pinctrl_lookup_state`/`pinctrl_select_state`（见 §4.5）、
 `clk_get/devm_clk_get/clk_prepare_enable/
 clk_disable_unprepare/clk_get_rate`、`printk`/`pr_*`/`dev_*`、`readl/writel/
 readb/writeb/setbits_le32/clrbits_le32`。
@@ -120,7 +122,9 @@ readb/writeb/setbits_le32/clrbits_le32`。
 - 中断子系统里**超出私有电平/边沿线**的那部分：`IRQF_SHARED`（共享线）、
   `IRQF_ONESHOT`（threaded IRQ）、irq domain 树与中断亲和性（线性域够用，见
   `arkrtos_irq.h` 的边界）；`gpio_to_irq` 有回调就用、没回调返回 `-ENOSYS`；
-- DMA、`pinctrl`、`gpio-hog`、`gpiod_get_array`/`gpiod_set_debounce`；
+- DMA、`gpio-hog`、`gpiod_get_array`/`gpiod_set_debounce`；
+- pinctrl 的**驱动侧**（`pinctrl_register`/`pinctrl_desc`/`pinctrl_map` 表）——那属于板级
+  与具体 IOMUX，内核核心只做消费者语义（见 §4.5）；
 - regmap 的寄存器缓存（regcache）、`regmap_field`/`regmap_irq`/`regmap_bus`、
   I2C/SPI 总线后端、`regmap_read_poll_timeout` 一族（见 §4.4）；
 - 电源管理、`sysfs`、`debugfs`；
@@ -239,6 +243,35 @@ struct regmap_config {
 - **不做的**：regcache、`regmap_field`/`regmap_irq`/`regmap_bus`、I2C/SPI 后端、
   `regmap_read_poll_timeout`（超时轮询该由驱动自己按需写，不塞进这一层）。
 
+### 4.5 pinctrl：状态名 + 板级 apply 回调
+
+```c
+struct pinctrl;                       /* 不透明：一面「状态名」的表 */
+struct pinctrl_state;                 /* 一个状态名，只比对不解析 */
+struct pinctrl *pinctrl_get(struct device *dev);
+struct pinctrl *devm_pinctrl_get(struct device *dev);
+void pinctrl_put(struct pinctrl *p);
+void devm_pinctrl_put(struct pinctrl *p);
+struct pinctrl_state *pinctrl_lookup_state(struct pinctrl *p, const char *name);
+int pinctrl_select_state(struct pinctrl *p, struct pinctrl_state *state);
+```
+
+- **只做「状态选择」**：`pinctrl-names` 是一串 NUL 分隔的名字（`"default\0sleep\0"`），
+  本层把它们切成至多 4 个状态（超出 `-E2BIG`）。名字是指向静态 `device_node` 属性的
+  指针，不拷贝 —— 与 `compatible` 同寿命，不新增释放点。
+- **真正写 IOMUX 的是板级**：`pinctrl_select_state()` 只把状态名交给板级钩子
+  `int (*)(struct device *, const char *state)`（`arkrtos_ldrv_pinctrl_set_apply(fn)`
+  注册，`fn=NULL` 注销）。内核核心一行寄存器偏移都不认识，换 SoC 只换板级 apply。
+- **没注册板级钩子 → `-ENOTSUP`（不是 0）**：假装成功会让驱动以为引脚已经复用，实际
+  还是复位默认功能 —— 这正是航空级不能容忍的静默失败。这里是**故意不装成"OK"**。
+- **边界**：`of_node` 缺失或没有 `pinctrl-names` → `-ENOENT`；属性形状错（空名、缺末尾
+  NUL）→ `-EINVAL`；查不到的状态 → `-ENODEV`；`state` 不属于该句柄 → `-EINVAL`。
+- **devm 复用 `dev->res[]`**：`devm_pinctrl_get` 登记的元素卸载动作就是 `kfree(p)`，与
+  regmap 同表；显式 `devm_pinctrl_put()` 必须把自己的登记**摘掉**，否则
+  `devres_release_all` 会二次 `kfree`。
+- **不做的**：pinctrl 驱动侧（`pinctrl_register`/`pinctrl_desc`/`pinctrl_map` 表）、
+  `pinctrl_gpio_*`、`pinctrl_force_*`、把状态名解析成 pinmux group/function。
+
 ## 5 开关与构建
 
 - 开关：`ARKRTOS_USE_LINUX_DRV`，**默认 0**（`kernelsrc/include/arkrtos_features.h`
@@ -301,6 +334,20 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [REGMAP] devm_used=1
 [REGMAP] devm_after=0
 [REGMAP] PASS
+[PINCTRL] get_err=0
+[PINCTRL] lookup_default=0
+[PINCTRL] lookup_sleep=0
+[PINCTRL] lookup_nope=-19
+[PINCTRL] select_nohook=-95
+[PINCTRL] apply_default=0
+[PINCTRL] hook_default=1
+[PINCTRL] apply_sleep=0
+[PINCTRL] hook_sleep=1
+[PINCTRL] hook_calls=2
+[PINCTRL] devm_err=0
+[PINCTRL] devm_used=1
+[PINCTRL] devm_after_put=0
+[PINCTRL] PASS
 ```
 
 读法：
@@ -322,6 +369,10 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 | `gdir_bit5_clr=0` | `regmap_update_bits` 只清掩码位，其余位不动 |
 | `oob=-5` | 寄存器号 0x10 > `max_register` 0x08 → `-EIO`，越界不落到硬件 |
 | `devm_used=1` / `devm_after=0` | `devm_regmap_init_mmio` 登记进 `res[]`，release_all 后归零 |
+| `lookup_nope=-19` | 未声明的状态名是 `-ENODEV`，不是 NULL |
+| `select_nohook=-95` | 没注册板级 apply 时 `-ENOTSUP`，绝不假装引脚已复用 |
+| `hook_default=1` / `hook_sleep=1` / `hook_calls=2` | 板级回调收到的正是 `pinctrl-names` 里的名字，一态一次 |
+| `devm_used=1` / `devm_after_put=0` | devm 复用 `res[]`，显式 put 摘掉自己的登记、不留二次 kfree |
 
 ## 7 门禁 `tools/ldrv_gate.py`
 
@@ -329,7 +380,7 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 
 1. **关档零符号**：`LDRV=0` 构建后 `arm-none-eabi-nm` 查不到任何 shim 符号；
 2. **开关一致**：`features.h` 默认 0 与 `Kconfig.features` 同名项同时存在；
-3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：370 条断言，覆盖 arena
+3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：399 条断言，覆盖 arena
    （首次适配/拆分/前后合并/耗尽/复用清零）、devres（登记/逆序回卷/表满/外部指针
    拒绝）、设备树（存在/缺失/长度不足/index/bool/整串 compatible/name 兜底）、
    platform（重名/表满/无 probe/匹配与探测/探测失败记账/资源与 IRQ/注销）、gpiolib
@@ -342,20 +393,24 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
    放线与显式 `devm_gpiod_put`）、**regmap**（32/16/8 位值宽往返、stride 与
    max_register 上界、flag mask 或进地址、readable/writeable 过滤、update_bits 掩码与
    无变化不写、bulk 紧排与越界、null/非法配置拒绝、devm 登记与表满 `-ENOMEM`）、
+   **pinctrl**（`pinctrl-names` 切分与最多 4 态、超量 `-E2BIG`、空名/缺末尾 NUL
+   `-EINVAL`、缺属性 `-ENOENT`、未知状态 `-ENODEV`、无板级钩子 `-ENOTSUP`、状态不属
+   该句柄 `-EINVAL`、装/卸回调、devm 复用 `res[]` 与显式 put 摘登记）、
    `printf`（`%08x`/`%08lx`/`%-8s`/`%08d` 符号位/
    `%p`/`%%`/行尾只补一个换行）；
 4. **QEMU 逐行对账**：5 路探测基址从 `board/imx6ull_100ask/arkrtos_board.c` 的
    `IMX6UL_GPIO_BASE(n)` / `IMX6UL_GPIO_NUM` 求出、每控制器线数从
    `MXC_GPIO_NR_LINES` 求出，不抄常数；外加负向探测 `rc=-5`、gpiolib 读数、账本
-   行（`heap_used=440 peak=480 devres=10`）、15 行 `[GPIOD]` + 11 行 `[REGMAP]` 读数与
-   三个 `PASS`，且不得出现
+   行（`heap_used=440 peak=480 devres=10`）、15 行 `[GPIOD]` + 11 行 `[REGMAP]` +
+   14 行 `[PINCTRL]` 读数与四个 `PASS`，且不得出现
    `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`。
 
-门禁自带 `self_check()`：合成一份好日志必须全过；19 类坏日志（缺 `[LDRV] PASS`、
+门禁自带 `self_check()`：合成一份好日志必须全过；23 类坏日志（缺 `[LDRV] PASS`、
 基址错、探测数错、devres 未回卷、heap 数错、errno 错、编号边界错、to_irq 假支持、
 负向 rc 错、漏进 `FAIL`、漏进 `A7 FATAL`、gpiod to_irq 假支持、gpiod noent 错、
 gpiod 请求泄漏、缺 `[GPIOD] PASS`、regmap 越界放行、regmap 读到缓存而非硬件、
-   regmap devm 泄漏、缺 `[REGMAP] PASS`）必须各自被抓到 —— 判据退化了要当场暴露。
+   regmap devm 泄漏、缺 `[REGMAP] PASS`、pinctrl 无钩子却假报成功、pinctrl 状态名送错、
+   pinctrl devm 泄漏、缺 `[PINCTRL] PASS`）必须各自被抓到 —— 判据退化了要当场暴露。
 
 它登记为 `ci_gate` 的 `ldrv` 项。
 

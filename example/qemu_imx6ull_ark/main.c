@@ -50,6 +50,7 @@
 #include <linux/device.h>        /* struct device：属性挂在 dev.of_node 上 */
 #include <linux/of.h>            /* 静态 device_node / ldrv_property */
 #include <linux/regmap.h>        /* 寄存器映射：regmap_read / write / update_bits */
+#include <linux/pinctrl/consumer.h> /* pinctrl 状态：pinctrl_get / select_state */
 #endif
 
 /* A-profile 的软件帧是 64 字节整帧（16 字），一个任务 2 KB 与其它 QEMU 目标
@@ -1318,6 +1319,151 @@ static void regmap_demo(void)
         arkrtos_board_puts("[REGMAP] FAIL\n");
     }
 }
+
+/* ============================================================
+ * pinctrl 的端到端读数（[PINCTRL] 行）
+ * @details 内核侧 pinctrl 只管「状态名」，真正写 IOMUX 的是板级回调。这里
+ *          把两段都验掉：
+ *          - 没有注册板级回调时 `pinctrl_select_state()` 必须 `-ENOTSUP`
+ *            （不假装引脚已复用）；
+ *          - 注册回调后，回调收到的正是 `pinctrl-names` 里的名字；
+ *          - 状态名只从静态 `device_node` 的 `pinctrl-names`（NUL 分隔）来；
+ *          - devm 走 `res[]`，显式 put 会摘掉自己的登记。
+ *          QEMU 不建模 IOMUXC（0x020E0000），所以这里的回调只记录状态名、
+ *          不写复用寄存器 —— 真机上板级的 apply 才动 IOMUX，内核核心一行不改。
+ * ============================================================ */
+static const char s_pnc_names[] = "default\0sleep";   /* 14 B，含末尾 NUL */
+static const struct ldrv_property s_pnc_props[] = {
+    { "pinctrl-names", (u32)sizeof(s_pnc_names), s_pnc_names },
+    { 0, 0u, 0 }
+};
+static const struct device_node s_pnc_np = {
+    "pinctrl-demo", "ark,pinctrl-demo", s_pnc_props, 1u, 0u
+};
+
+static uint32 s_pnc_calls;
+static uint32 s_pnc_last_is_default;
+static uint32 s_pnc_last_is_sleep;
+
+/* freestanding：没有 strcmp，自己比（只比 ASCII 名，够了）。 */
+static uint32 pnc_name_is(const char *a, const char *b)
+{
+    while((*a != '\0') && (*a == *b))
+    {
+        a++;
+        b++;
+    }
+    return (uint32)((*a == '\0') && (*b == '\0'));
+}
+
+static int pnc_demo_apply(struct device *dev, const char *state)
+{
+    (void)dev;
+    s_pnc_calls++;
+    s_pnc_last_is_default = pnc_name_is(state, "default");
+    s_pnc_last_is_sleep = pnc_name_is(state, "sleep");
+    return 0;
+}
+
+static void pinctrl_kv(const char *key, int32 value)
+{
+    arkrtos_board_puts("[PINCTRL] ");
+    arkrtos_board_puts(key);
+    arkrtos_board_putc('=');
+    if(value < 0)
+    {
+        arkrtos_board_putc('-');
+        arkrtos_board_putu((uint32)(-value));
+    }
+    else
+    {
+        arkrtos_board_putu((uint32)value);
+    }
+    arkrtos_board_putc('\n');
+}
+
+static void pinctrl_demo(void)
+{
+    struct device dev = { 0 };
+    struct pinctrl *p;
+    struct pinctrl *dm;
+    struct pinctrl_state *st_def;
+    struct pinctrl_state *st_slp;
+    int32 bad = 0;
+    int32 rc;
+    int32 hook_def;
+    int32 hook_slp;
+
+    dev.init_name = "pinctrl-demo";
+    dev.of_node = &s_pnc_np;
+
+    p = pinctrl_get(&dev);
+    pinctrl_kv("get_err", IS_ERR(p) ? (int32)PTR_ERR(p) : 0);
+    if(IS_ERR(p))
+    {
+        arkrtos_board_puts("[PINCTRL] FAIL\n");
+        return;
+    }
+    st_def = pinctrl_lookup_state(p, "default");
+    st_slp = pinctrl_lookup_state(p, "sleep");
+    pinctrl_kv("lookup_default", IS_ERR(st_def) ? (int32)PTR_ERR(st_def) : 0);
+    pinctrl_kv("lookup_sleep", IS_ERR(st_slp) ? (int32)PTR_ERR(st_slp) : 0);
+    if(IS_ERR(st_def) || IS_ERR(st_slp))
+    {
+        bad |= 1;
+    }
+    pinctrl_kv("lookup_nope", (int32)PTR_ERR(pinctrl_lookup_state(p, "nope")));
+
+    /* 没有板级回调：必须明确不支持，而不是静默成功 */
+    rc = pinctrl_select_state(p, st_def);
+    pinctrl_kv("select_nohook", rc);
+    if(rc != -95)
+    {
+        bad |= 2;
+    }
+
+    /* 装上板级回调（真机上是 IOMUX 写寄存器；这里只记录状态名）。
+     * 注意：s_pnc_last_is_* 每次回调都会重写，所以每个状态的结果必须
+     * 在「紧随其后的那次 select」之后立刻捕获，不能留到最后再判。 */
+    arkrtos_ldrv_pinctrl_set_apply(pnc_demo_apply);
+    s_pnc_calls = 0u;
+    rc = pinctrl_select_state(p, st_def);
+    hook_def = (int32)s_pnc_last_is_default;
+    pinctrl_kv("apply_default", rc);
+    pinctrl_kv("hook_default", hook_def);
+    rc = pinctrl_select_state(p, st_slp);
+    hook_slp = (int32)s_pnc_last_is_sleep;
+    pinctrl_kv("apply_sleep", rc);
+    pinctrl_kv("hook_sleep", hook_slp);
+    pinctrl_kv("hook_calls", (int32)s_pnc_calls);
+    if((s_pnc_calls != 2u) || (hook_def == 0) || (hook_slp == 0) ||
+       (rc != 0))
+    {
+        bad |= 4;
+    }
+    pinctrl_put(p);
+
+    /* devm：登记进 res[]，显式 put 摘掉登记，release_all 收尾 */
+    dm = devm_pinctrl_get(&dev);
+    pinctrl_kv("devm_err", IS_ERR(dm) ? (int32)PTR_ERR(dm) : 0);
+    pinctrl_kv("devm_used", (int32)arkrtos_ldrv_devres_used(&dev));
+    devm_pinctrl_put(dm);
+    pinctrl_kv("devm_after_put", (int32)arkrtos_ldrv_devres_used(&dev));
+    if(IS_ERR(dm) || (arkrtos_ldrv_devres_used(&dev) != 0u))
+    {
+        bad |= 8;
+    }
+    arkrtos_ldrv_pinctrl_set_apply((arkrtos_ldrv_pinctrl_apply_fn)0);
+
+    if(bad == 0)
+    {
+        arkrtos_board_puts("[PINCTRL] PASS\n");
+    }
+    else
+    {
+        arkrtos_board_puts("[PINCTRL] FAIL\n");
+    }
+}
 #endif /* ARKRTOS_USE_LINUX_DRV */
 
 #if (ARKRTOS_USE_IRQ == 1)
@@ -1663,6 +1809,7 @@ int main(void)
     ldrv_demo();
     gpiod_demo();
     regmap_demo();
+    pinctrl_demo();
 #endif
 
 #if (ARKRTOS_USE_IRQ == 1)

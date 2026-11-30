@@ -48,6 +48,7 @@
 #include <linux/gpio/driver.h>
 #include <linux/gpio/consumer.h>
 #include <linux/regmap.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/interrupt.h>
 
 /* 内核中断账本用到的临界区：宿主上是空的（单线程） */
@@ -1073,6 +1074,170 @@ static void test_regmap(void)
     full.res_used = 0u;
 }
 
+
+/* ------------------------------------------------------------------
+ * 六点五三、pinctrl：状态名来自 pinctrl-names，apply 交给板级回调
+ * ------------------------------------------------------------------ */
+static const char s_pnc_names[] = "default\0sleep";   /* 14 字节，含末尾 NUL */
+static const char s_pnc_noname[1] = { 0 };            /* 空 blob */
+static const char s_pnc_nonul[] = { 'a', 'b', 'c' };  /* 末尾缺 NUL */
+static const char s_pnc_toomany[] = "a\0b\0c\0d\0e";  /* 5 项 > 4 */
+
+static const struct ldrv_property s_pnc_props_good[] = {
+    { "pinctrl-names", (u32)sizeof(s_pnc_names), s_pnc_names },
+    { 0, 0u, 0 }
+};
+static const struct device_node s_pnc_np_good = {
+    "pnc-demo", "ark,pnc-demo", s_pnc_props_good, 1u, 0u
+};
+static const struct ldrv_property s_pnc_props_empty[] = {
+    { "pinctrl-names", 1u, s_pnc_noname },
+    { 0, 0u, 0 }
+};
+static const struct device_node s_pnc_np_empty = {
+    "pnc-empty", "ark,pnc-empty", s_pnc_props_empty, 1u, 0u
+};
+static const struct ldrv_property s_pnc_props_nonul[] = {
+    { "pinctrl-names", (u32)sizeof(s_pnc_nonul), s_pnc_nonul },
+    { 0, 0u, 0 }
+};
+static const struct device_node s_pnc_np_nonul = {
+    "pnc-nonul", "ark,pnc-nonul", s_pnc_props_nonul, 1u, 0u
+};
+static const struct ldrv_property s_pnc_props_toomany[] = {
+    { "pinctrl-names", (u32)sizeof(s_pnc_toomany), s_pnc_toomany },
+    { 0, 0u, 0 }
+};
+static const struct device_node s_pnc_np_toomany = {
+    "pnc-many", "ark,pnc-many", s_pnc_props_toomany, 1u, 0u
+};
+static const struct ldrv_property s_pnc_props_empty_table[] = {
+    { 0, 0u, 0 }
+};
+static const struct device_node s_pnc_np_notable = {
+    "pnc-bare", "ark,pnc-bare", s_pnc_props_empty_table, 0u, 0u
+};
+
+static u32 s_pnc_calls;
+static char s_pnc_last[16];
+
+static int pnc_apply(struct device *dev, const char *state)
+{
+    size_t n = strlen(state);
+
+    (void)dev;
+    s_pnc_calls++;
+    if (n >= sizeof(s_pnc_last)) {
+        n = sizeof(s_pnc_last) - 1u;
+    }
+    memcpy(s_pnc_last, state, n);
+    s_pnc_last[n] = '\0';
+    return 0;
+}
+
+static void test_pinctrl(void)
+{
+    static struct device dev;
+    static struct device full;
+    static struct device other;
+    struct pinctrl *p;
+    struct pinctrl *q;
+    struct pinctrl_state *st_def;
+    struct pinctrl_state *st_slp;
+
+    CK_EQ(arkrtos_ldrv_reset(), 0, "reset before pinctrl tests");
+    arkrtos_ldrv_pinctrl_set_apply((arkrtos_ldrv_pinctrl_apply_fn)0);
+
+    memset(&dev, 0, sizeof(dev));
+    p = pinctrl_get(&dev);
+    CK_EQ(PTR_ERR(p), -ENOENT, "pinctrl: no of_node -> -ENOENT");
+    p = pinctrl_get((struct device *)0);
+    CK_EQ(PTR_ERR(p), -EINVAL, "pinctrl: null dev -> -EINVAL");
+
+    dev.of_node = &s_pnc_np_notable;
+    p = pinctrl_get(&dev);
+    CK_EQ(PTR_ERR(p), -ENOENT, "pinctrl: no pinctrl-names -> -ENOENT");
+
+    dev.of_node = &s_pnc_np_empty;
+    p = pinctrl_get(&dev);
+    CK_EQ(PTR_ERR(p), -EINVAL, "pinctrl: empty name blob -> -EINVAL");
+
+    dev.of_node = &s_pnc_np_nonul;
+    p = pinctrl_get(&dev);
+    CK_EQ(PTR_ERR(p), -EINVAL, "pinctrl: missing trailing NUL -> -EINVAL");
+
+    dev.of_node = &s_pnc_np_toomany;
+    p = pinctrl_get(&dev);
+    CK_EQ(PTR_ERR(p), -E2BIG, "pinctrl: more than 4 states -> -E2BIG");
+
+    dev.of_node = &s_pnc_np_good;
+    p = pinctrl_get(&dev);
+    ck((p != (struct pinctrl *)0) && !IS_ERR(p), "pinctrl: get with names");
+    st_def = pinctrl_lookup_state(p, "default");
+    st_slp = pinctrl_lookup_state(p, "sleep");
+    ck(!IS_ERR(st_def) && !IS_ERR(st_slp), "pinctrl: lookup default/sleep");
+    CK_EQ(PTR_ERR(pinctrl_lookup_state(p, "nope")), -ENODEV,
+          "pinctrl: unknown state -> -ENODEV");
+    CK_EQ(PTR_ERR(pinctrl_lookup_state(p, (const char *)0)), -EINVAL,
+          "pinctrl: null state name -> -EINVAL");
+    CK_EQ(PTR_ERR(pinctrl_lookup_state((struct pinctrl *)0, "default")), -EINVAL,
+          "pinctrl: null handle -> -EINVAL");
+
+    CK_EQ(pinctrl_select_state(p, (struct pinctrl_state *)0), -EINVAL,
+          "pinctrl: select null state -> -EINVAL");
+    CK_EQ(pinctrl_select_state((struct pinctrl *)0, st_def), -EINVAL,
+          "pinctrl: select null handle -> -EINVAL");
+    CK_EQ(pinctrl_select_state(p, st_def), -ENOTSUP,
+          "pinctrl: no board apply hook -> -ENOTSUP");
+
+    /* 板级回调：拿到状态名，不改内核侧任何状态 */
+    s_pnc_calls = 0u;
+    s_pnc_last[0] = '\0';
+    arkrtos_ldrv_pinctrl_set_apply(pnc_apply);
+    CK_EQ(pinctrl_select_state(p, st_def), 0, "pinctrl: select default via hook");
+    ck(strcmp(s_pnc_last, "default") == 0, "pinctrl: hook got the state name");
+    CK_EQ(pinctrl_select_state(p, st_slp), 0, "pinctrl: select sleep via hook");
+    ck(strcmp(s_pnc_last, "sleep") == 0, "pinctrl: hook got sleep");
+    CK_EQ(s_pnc_calls, 2u, "pinctrl: hook called twice");
+
+    /* 别的句柄的状态不能拿来配这个设备的引脚 */
+    memset(&other, 0, sizeof(other));
+    other.of_node = &s_pnc_np_good;
+    q = pinctrl_get(&other);
+    ck((q != (struct pinctrl *)0) && !IS_ERR(q), "pinctrl: second handle");
+    CK_EQ(pinctrl_select_state(p, pinctrl_lookup_state(q, "default")), -EINVAL,
+          "pinctrl: foreign state -> -EINVAL");
+    pinctrl_put(q);
+    pinctrl_put(p);
+    pinctrl_put((struct pinctrl *)0);   /* 空指针允许 */
+
+    /* devm：登记进 res[]，显式 put 要摘登记，release_all 也要能清 */
+    memset(&dev, 0, sizeof(dev));
+    dev.of_node = &s_pnc_np_good;
+    p = devm_pinctrl_get(&dev);
+    ck((p != (struct pinctrl *)0) && !IS_ERR(p), "pinctrl: devm get");
+    CK_EQ(arkrtos_ldrv_devres_used(&dev), 1u, "pinctrl: devm registered");
+    devm_pinctrl_put(p);
+    CK_EQ(arkrtos_ldrv_devres_used(&dev), 0u,
+          "pinctrl: devm_pinctrl_put drops its res[] slot");
+    p = devm_pinctrl_get(&dev);
+    ck((p != (struct pinctrl *)0) && !IS_ERR(p), "pinctrl: devm get again");
+    arkrtos_ldrv_devres_release_all(&dev);
+    CK_EQ(arkrtos_ldrv_devres_used(&dev), 0u, "pinctrl: release_all clears");
+
+    p = devm_pinctrl_get((struct device *)0);
+    CK_EQ(PTR_ERR(p), -EINVAL, "pinctrl: devm null dev -> -EINVAL");
+
+    memset(&full, 0, sizeof(full));
+    full.of_node = &s_pnc_np_good;
+    full.res_used = ARK_LDRV_DEVRES_MAX;
+    p = devm_pinctrl_get(&full);
+    CK_EQ(PTR_ERR(p), -ENOMEM, "pinctrl: devm res table full -> -ENOMEM");
+    full.res_used = 0u;
+
+    arkrtos_ldrv_pinctrl_set_apply((arkrtos_ldrv_pinctrl_apply_fn)0);
+}
+
 /* ------------------------------------------------------------------
  * 六、printf 格式化
  * ------------------------------------------------------------------ */
@@ -1316,6 +1481,7 @@ int main(void)
     test_gpio();
     test_gpiod();
     test_regmap();
+    test_pinctrl();
     test_printf();
     test_reset_semantics();
     test_irq();

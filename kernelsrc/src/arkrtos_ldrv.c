@@ -33,6 +33,7 @@
 #include <linux/interrupt.h>
 #include <linux/gpio/consumer.h>
 #include <linux/regmap.h>
+#include <linux/pinctrl/consumer.h>
 #include "arkrtos_irq.h"
 #include <stdarg.h>
 
@@ -1852,6 +1853,192 @@ int regmap_bulk_write(struct regmap *map, unsigned int reg, const void *val,
         r++;
     }
     return 0;
+}
+
+/* ============================================================
+ * 六点八、pinctrl：状态名 + 板级 apply 回调
+ * @details 内核核心只认识「状态名」，不认识 SoC 的 IOMUX 寄存器：状态名来自
+ *          静态 `device_node` 的 `pinctrl-names`（NUL 分隔），真正写复用寄存器
+ *          的动作由板级注册的 apply 回调完成。没有注册回调就是 `-ENOTSUP`，
+ *          不假装成功 —— 假装成功会让驱动以为引脚已复用，实际还是复位默认功能。
+ *
+ *          为什么状态表放在 static blob 里而不是拷一份：`pinctrl-names` 的
+ *          值本来就是板级编译期常量（与 `compatible`/属性表同寿命），指针指
+ *          进去即可；拷一份反而要管第二个释放点。
+ * ============================================================ */
+
+#define LDRV_PINCTRL_STATES_MAX 4
+
+struct pinctrl_state {
+    const char *name;
+};
+
+struct pinctrl {
+    struct device       *dev;
+    struct pinctrl_state states[LDRV_PINCTRL_STATES_MAX];
+    uint32               nstates;
+};
+
+typedef int (*ldrv_pinctrl_apply_fn)(struct device *dev, const char *state);
+
+static ldrv_pinctrl_apply_fn s_pinctrl_apply;   /* 板级注册；0 = 本板不支持 */
+
+void arkrtos_ldrv_pinctrl_set_apply(int (*fn)(struct device *dev, const char *state))
+{
+    s_pinctrl_apply = fn;
+}
+
+/* `pinctrl-names` 是 NUL 分隔的字符串序列（Linux DT 同形）。末尾必须有 NUL，
+ * 不允许空名字；每项存指针，不拷贝。 */
+static int ldrv_pinctrl_parse_names(const struct ldrv_property *prop,
+                                    struct pinctrl *p)
+{
+    const char *blob = (const char *)prop->value;
+    uint32 off = 0u;
+
+    if (!blob || prop->len == 0u) {
+        return -EINVAL;
+    }
+    while (off < prop->len) {
+        uint32 end = off;
+
+        while ((end < prop->len) && (blob[end] != '\0')) {
+            end++;
+        }
+        if (end >= prop->len) {
+            return -EINVAL;   /* 末尾缺 NUL：属性表写坏了 */
+        }
+        if (end == off) {
+            return -EINVAL;   /* 空名字 */
+        }
+        if (p->nstates >= LDRV_PINCTRL_STATES_MAX) {
+            return -E2BIG;
+        }
+        p->states[p->nstates].name = blob + off;
+        p->nstates++;
+        off = end + 1u;
+    }
+    return (p->nstates == 0u) ? -EINVAL : 0;
+}
+
+struct pinctrl *pinctrl_get(struct device *dev)
+{
+    const struct ldrv_property *prop;
+    const struct device_node *np;
+    struct pinctrl *p;
+    int rc;
+
+    if (!dev) {
+        return (struct pinctrl *)ERR_PTR(-EINVAL);
+    }
+    np = dev->of_node;
+    if (!np) {
+        return (struct pinctrl *)ERR_PTR(-ENOENT);
+    }
+    prop = of_lookup(np, "pinctrl-names");
+    if (!prop || !prop->value) {
+        return (struct pinctrl *)ERR_PTR(-ENOENT);
+    }
+    p = (struct pinctrl *)kzalloc((arkrtos_uptr_t)sizeof(*p), GFP_KERNEL);
+    if (!p) {
+        return (struct pinctrl *)ERR_PTR(-ENOMEM);
+    }
+    p->dev = dev;
+    rc = ldrv_pinctrl_parse_names(prop, p);
+    if (rc != 0) {
+        kfree(p);
+        return (struct pinctrl *)ERR_PTR(rc);
+    }
+    return p;
+}
+
+void pinctrl_put(struct pinctrl *p)
+{
+    if (!p) {
+        return;
+    }
+    kfree(p);
+}
+
+struct pinctrl *devm_pinctrl_get(struct device *dev)
+{
+    struct pinctrl *p = pinctrl_get(dev);
+
+    if (IS_ERR(p)) {
+        return p;
+    }
+    /* 与 regmap 同理：卸载动作就是 kfree，复用 res[]，不再开新表。 */
+    if (dev->res_used >= ARK_LDRV_DEVRES_MAX) {
+        kfree(p);
+        return (struct pinctrl *)ERR_PTR(-ENOMEM);
+    }
+    dev->res[dev->res_used].ptr = p;
+    dev->res_used++;
+    return p;
+}
+
+void devm_pinctrl_put(struct pinctrl *p)
+{
+    struct device *dev;
+    uint32 i;
+
+    if (!p) {
+        return;
+    }
+    dev = p->dev;
+    /* 显式放掉就要把 res[] 里的登记摘掉，否则 release_all 会二次 kfree。 */
+    if (dev) {
+        for (i = 0u; i < dev->res_used; i++) {
+            if (dev->res[i].ptr == (void *)p) {
+                uint32 k;
+
+                for (k = i + 1u; k < dev->res_used; k++) {
+                    dev->res[k - 1u] = dev->res[k];
+                }
+                dev->res_used--;
+                dev->res[dev->res_used].ptr = (void *)0;
+                break;
+            }
+        }
+    }
+    kfree(p);
+}
+
+struct pinctrl_state *pinctrl_lookup_state(struct pinctrl *p, const char *name)
+{
+    uint32 i;
+
+    if (!p || !name) {
+        return (struct pinctrl_state *)ERR_PTR(-EINVAL);
+    }
+    for (i = 0u; i < p->nstates; i++) {
+        if (of_strcmp(p->states[i].name, name) == 0) {
+            return &p->states[i];
+        }
+    }
+    return (struct pinctrl_state *)ERR_PTR(-ENODEV);
+}
+
+int pinctrl_select_state(struct pinctrl *p, struct pinctrl_state *state)
+{
+    uint32 i;
+
+    if (!p || !state) {
+        return -EINVAL;
+    }
+    /* 必须属于这个 pinctrl 句柄：拿 A 设备的状态去配 B 设备的引脚是错用。 */
+    for (i = 0u; i < p->nstates; i++) {
+        if (&p->states[i] == state) {
+            break;
+        }
+    }
+    if (i >= p->nstates) {
+        return -EINVAL;
+    }
+    if (!s_pinctrl_apply) {
+        return -ENOTSUP;   /* 本板没有 pinctrl 支持：不假装成功 */
+    }
+    return s_pinctrl_apply(p->dev, state->name);
 }
 
 /* ============================================================

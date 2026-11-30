@@ -36,9 +36,9 @@ not driver-body changes. What a driver actually needs from the kernel is:
 ## 2 Composition
 
 ```
-kernelsrc/linuxshim/include/linux/      16 thin headers, all self-written (no Linux source)
+kernelsrc/linuxshim/include/linux/      17 thin headers, all self-written (no Linux source)
 kernelsrc/include/arkrtos_ldrv.h        Ark-side ledger and entry points
-kernelsrc/src/arkrtos_ldrv.c            ~2100 lines: arena/devres/DT/platform/gpiolib/gpiod/regmap/clk/irq/printf
+kernelsrc/src/arkrtos_ldrv.c            ~2300 lines: arena/devres/DT/platform/gpiolib/gpiod/regmap/pinctrl/clk/irq/printf
 board/imx6ull_100ask/drvgpio_mxc.c     first Linux-style driver: i.MX6UL GPIO1..5 (board-level)
 
 **Why the chip driver is not under `kernelsrc/src/`**: every example Makefile picks up
@@ -108,7 +108,9 @@ get_optional/get_index_optional`, `gpiod_put`, `devm_gpiod_get(...)`,
 `gpiod_set_raw_value(_cansleep)`, `gpiod_to_irq`/`gpiod_is_active_low`/
 `gpiod_cansleep`/`gpiod_count` (see 4.3), the **register map** `regmap_init_mmio`/
 `devm_regmap_init_mmio`/`regmap_exit`/`regmap_read`/`regmap_write`/
-`regmap_update_bits`/`regmap_bulk_read`/`regmap_bulk_write` (see 4.4), `clk_*`,
+`regmap_update_bits`/`regmap_bulk_read`/`regmap_bulk_write` (see 4.4),
+**pinctrl state selection** `pinctrl_get`/`devm_pinctrl_get`/`pinctrl_put`/
+`devm_pinctrl_put`/`pinctrl_lookup_state`/`pinctrl_select_state` (see 4.5), `clk_*`,
 `printk`/`pr_*`/`dev_*`,
 `readl/writel/readb/writeb/setbits_le32/clrbits_le32`.
 
@@ -116,7 +118,10 @@ get_optional/get_index_optional`, `gpiod_put`, `devm_gpiod_get(...)`,
 subsystem **beyond private level/edge lines** — `IRQF_SHARED`, `IRQF_ONESHOT`
 (threaded IRQ), irq-domain trees and affinity (the linear domain suffices, see
 `arkrtos_irq.h`); `gpio_to_irq` returns `-ENOSYS` without a callback;
-DMA, `pinctrl`, `gpio-hog`, `gpiod_get_array`/`gpiod_set_debounce`; regmap's
+DMA, `gpio-hog`, `gpiod_get_array`/`gpiod_set_debounce`; the pinctrl **driver
+side** (`pinctrl_register`/`pinctrl_desc`/`pinctrl_map` tables, which belong to the
+board and a specific IOMUX — the core only provides consumer semantics, see 4.5);
+regmap's
 register cache (regcache), `regmap_field`/`regmap_irq`/`regmap_bus`, I2C/SPI
 backends, `regmap_read_poll_timeout` (see 4.4); power management,
 `sysfs`, `debugfs`; phandle / child-node traversal (1-cell `of_property_read_u32`
@@ -227,6 +232,41 @@ in by the driver and the layer knows no chip, so a new SoC changes only the base
 - **Not done**: regcache, `regmap_field`/`regmap_irq`/`regmap_bus`, I2C/SPI
   backends, `regmap_read_poll_timeout`.
 
+### 4.5 pinctrl: state names + a board-level apply callback
+
+```c
+struct pinctrl;                       /* opaque: a table of "state names" */
+struct pinctrl_state;                 /* one name, compared, never parsed */
+struct pinctrl *pinctrl_get(struct device *dev);
+struct pinctrl *devm_pinctrl_get(struct device *dev);
+void pinctrl_put(struct pinctrl *p);
+void devm_pinctrl_put(struct pinctrl *p);
+struct pinctrl_state *pinctrl_lookup_state(struct pinctrl *p, const char *name);
+int pinctrl_select_state(struct pinctrl *p, struct pinctrl_state *state);
+```
+
+- **State selection only**: `pinctrl-names` is a NUL-separated blob
+  (`"default\0sleep\0"`); this layer splits it into at most four states (more is
+  `-E2BIG`). Names point into the static `device_node` property and are not
+  copied — same lifetime as `compatible`, so no new free site.
+- **The board writes the IOMUX**: `pinctrl_select_state()` hands the name to a
+  board hook `int (*)(struct device *, const char *state)`
+  (`arkrtos_ldrv_pinctrl_set_apply(fn)`, `fn=NULL` unregisters). The core knows
+  no register offset; a new SoC only swaps the board apply.
+- **No board hook -> `-ENOTSUP` (not 0)**: pretending success would let a driver
+  believe pins are muxed while they are still at reset default — exactly the
+  silent failure an aviation-grade RTOS must not tolerate. Returning "OK" here
+  is deliberately avoided.
+- **Edges**: missing `of_node` or no `pinctrl-names` -> `-ENOENT`; malformed
+  (empty name / missing trailing NUL) -> `-EINVAL`; unknown state -> `-ENODEV`;
+  a `state` from another handle -> `-EINVAL`.
+- **devm reuses `dev->res[]`**: the release action for a `devm_pinctrl_get` entry
+  is just `kfree(p)`, the same table as regmap; an explicit `devm_pinctrl_put()`
+  must **remove** its own entry or `devres_release_all` would double-free.
+- **Not done**: the pinctrl driver side (`pinctrl_register`/`pinctrl_desc`/
+  `pinctrl_map` tables), `pinctrl_gpio_*`, `pinctrl_force_*`, and resolving state
+  names into pinmux groups/functions.
+
 ## 5 Switch and build
 
 `ARKRTOS_USE_LINUX_DRV`, default **0** (`arkrtos_features.h` + `Kconfig.features`).
@@ -282,6 +322,20 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [REGMAP] devm_used=1
 [REGMAP] devm_after=0
 [REGMAP] PASS
+[PINCTRL] get_err=0
+[PINCTRL] lookup_default=0
+[PINCTRL] lookup_sleep=0
+[PINCTRL] lookup_nope=-19
+[PINCTRL] select_nohook=-95
+[PINCTRL] apply_default=0
+[PINCTRL] hook_default=1
+[PINCTRL] apply_sleep=0
+[PINCTRL] hook_sleep=1
+[PINCTRL] hook_calls=2
+[PINCTRL] devm_err=0
+[PINCTRL] devm_used=1
+[PINCTRL] devm_after_put=0
+[PINCTRL] PASS
 ```
 
 `devres=10` (not 11) proves the failed probe's single allocation was unwound;
@@ -295,20 +349,25 @@ line. In the `[REGMAP]` block, `gdir_bit5_set=32` shows write-through (no
 register cache), `gdir_bit5_clr=0` shows `update_bits` touches only masked bits,
 `oob=-5` shows an out-of-range register number is `-EIO` instead of reaching
 hardware, and `devm_used=1`/`devm_after=0` show the devm map lives in `res[]`
-and is dropped by `release_all`.
+and is dropped by `release_all`. In the `[PINCTRL]` block, `lookup_nope=-19`
+shows an undeclared state is `-ENODEV` (not NULL), `select_nohook=-95` shows
+`-ENOTSUP` without a board apply (never a silent success), `hook_default=1`/
+`hook_sleep=1`/`hook_calls=2` show the board callback receives exactly the names
+from `pinctrl-names`, one call per state, and `devm_used=1`/`devm_after_put=0`
+show devm reuses `res[]` and an explicit put drops its own entry (no double free).
 
 ## 7 Gate `tools/ldrv_gate.py`
 
 Four parts, all required: (1) `LDRV=0` has **zero** shim symbols under `nm`;
 (2) switch default 0 consistent between `features.h` and `Kconfig`; (3) host test
-`test_ldrv_host.c` — **370** assertions across arena/devres/device-tree/platform/
-gpiolib/gpiod/interrupt/printf/regmap; (4) QEMU line-by-line reconciliation — 5 controller bases derived
+`test_ldrv_host.c` — **399** assertions across arena/devres/device-tree/platform/
+gpiolib/gpiod/interrupt/printf/regmap/pinctrl; (4) QEMU line-by-line reconciliation — 5 controller bases derived
 from `IMX6UL_GPIO_BASE(n)`/`IMX6UL_GPIO_NUM`, lines-per-controller from
 `MXC_GPIO_NR_LINES` (no hard-coded constants), plus the negative probe `rc=-5`,
 gpiolib readouts, the `heap_used=440 peak=480 devres=10` ledger, 15 `[GPIOD]` +
-11 `[REGMAP]` readouts and all three `PASS` lines, with no `FAIL`/`A7 FATAL`/
-`A7 FAULT`/`STK`. The gate carries a `self_check()` that fails if any of 19
-bad-log mutations goes uncaught. It registers as `ci_gate`'s
+11 `[REGMAP]` + 14 `[PINCTRL]` readouts and all four `PASS` lines, with no
+`FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`. The gate carries a `self_check()` that fails
+if any of 23 bad-log mutations goes uncaught. It registers as `ci_gate`'s
 `ldrv` item.
 
 A second gate, **`tools/hw_decoupling_gate.py`** (`hw-decoupling` in `ci_gate`),

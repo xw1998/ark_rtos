@@ -18,8 +18,8 @@
 *          3. 提供的内核 API 是驱动最常用的那一小撮：platform 总线、devres、
 *             gpiolib（chip + legacy 编号接口）、clk 哑实现、printk、kmalloc、
 *             readl/writel、of_property、request_irq（挂在内核中断账本上，
-*             见 arkrtos_irq.h）。**没有** DMA、regmap、pinctrl、
-*             `gpiod_*` 描述符、电源管理、sysfs、threaded IRQ；
+*             见 arkrtos_irq.h）、`gpiod_*` 描述符、regmap（MMIO）、pinctrl
+*             状态选择。**没有** DMA、电源管理、sysfs、threaded IRQ；
 *          4. 分配器是链接期定长的静态 arena，不允许睡眠；`GFP_*` 被忽略。
 */
 #ifndef __ARKRTOS_LDRV_H__
@@ -124,6 +124,19 @@ int32 arkrtos_ldrv_reset(void);
  * 必须在自己的板级源码里提供它（i.MX6UL 的实现见
  * board/imx6ull_100ask/drvgpio_mxc.c），没有默认值。 */
 int arkrtos_ldrv_register_builtin_drivers(void);
+
+/* pinctrl 的板级 apply 钩子（**板级责任**）。内核侧的 pinctrl 只把状态名
+ * （"default"/"sleep"/…）交给它，真正写 IOMUX 寄存器的是板级代码：
+ *
+ *     int my_board_pinctrl_apply(struct device *dev, const char *state);
+ *     arkrtos_ldrv_pinctrl_set_apply(my_board_pinctrl_apply);
+ *
+ * 板级源码在 init 阶段注册（i.MX6UL 见 board/imx6ull_100ask/drvgpio_mxc.c）。
+ * 没有注册的板子 `pinctrl_select_state()` 返回 `-ENOTSUP` —— 不假装引脚已
+ * 复用。传 NULL 可以注销（只用于测试/卸载）。 */
+typedef int (*arkrtos_ldrv_pinctrl_apply_fn)(struct device *dev, const char *state);
+
+void arkrtos_ldrv_pinctrl_set_apply(arkrtos_ldrv_pinctrl_apply_fn fn);
 
 #ifdef __cplusplus
 }

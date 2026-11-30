@@ -28,6 +28,7 @@
 #define EOVERFLOW   75  /* Value too large for defined data type */
 #define ENOSYS      38  /* Function not implemented */
 #define EOPNOTSUPP  95  /* Operation not supported on transport endpoint */
+#define ENOTSUP     EOPNOTSUPP  /* 同一数值：pinctrl_select_state 等用它 */
 
 /* 内核里判断「返回值是不是错误」的惯用写法。
  *

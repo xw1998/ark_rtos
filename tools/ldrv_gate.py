@@ -33,10 +33,10 @@ QEMU 串口逐行对账（5 路 GPIO 探测 + 负向探测 + gpiolib 读数 + �
 
 边界
 ----
-- 这一档只覆盖 shim 与 **一个** 真驱动（gpio-mxc）；中断子系统、DMA、regmap、
-  pinctrl、sysfs 明确不做。`gpiod_*` 描述符层已落地（消费侧 API + 两格
-  `<编号,标志>` 约定）与 regmap（MMIO 寄存器映射），判据在 [GPIOD] /
-  [REGMAP] 段（见 docs/Linux驱动源码级移植-shim.md）。
+- 这一档只覆盖 shim 与 **一个** 真驱动（gpio-mxc）；中断子系统、DMA、sysfs
+  明确不做。`gpiod_*` 描述符层已落地（消费侧 API + 两格 `<编号,标志>` 约定）、
+  regmap（MMIO 寄存器映射）与 pinctrl（状态名 + 板级 apply 回调），判据在
+  [GPIOD] / [REGMAP] / [PINCTRL] 段（见 docs/Linux驱动源码级移植-shim.md）。
 - QEMU 的 imx GPIO 模型不实现中断（`to_irq` 走 -ENOSYS），也不把输出回灌 PSR；
   这两个边界是**实测的仿真事实**，门禁按它们判，并在文档里写清。
 - 不做 `.ko` 加载：Ark 自研 ABI，`.ko` 已移出范围。
@@ -321,6 +321,26 @@ def judge(text, geo):
     need(r"^\[REGMAP\] devm_after=0$", "devres release_all drops map")
     need(r"^\[REGMAP\] PASS$", "REGMAP PASS")
 
+    # --- pinctrl：只做「状态名 + 板级 apply」，未注册板级回调必须 -ENOTSUP
+    #     （不假装引脚已复用），状态名只从 pinctrl-names 来，devm 复用 res[]
+    #     且显式 put 会摘掉自己的登记 ---
+    need(r"^\[PINCTRL\] get_err=0$", "pinctrl_get ok")
+    need(r"^\[PINCTRL\] lookup_default=0$", "lookup default state ok")
+    need(r"^\[PINCTRL\] lookup_sleep=0$", "lookup sleep state ok")
+    need(r"^\[PINCTRL\] lookup_nope=-19$", "unknown state -> -ENODEV")
+    need(r"^\[PINCTRL\] select_nohook=-95$",
+         "no board hook -> -ENOTSUP (not silent success)")
+    need(r"^\[PINCTRL\] apply_default=0$", "select default via board hook")
+    need(r"^\[PINCTRL\] hook_default=1$", "hook receives 'default'")
+    need(r"^\[PINCTRL\] apply_sleep=0$", "select sleep via board hook")
+    need(r"^\[PINCTRL\] hook_sleep=1$", "hook receives 'sleep'")
+    need(r"^\[PINCTRL\] hook_calls=2$", "hook called exactly twice")
+    need(r"^\[PINCTRL\] devm_err=0$", "devm_pinctrl_get ok")
+    need(r"^\[PINCTRL\] devm_used=1$", "devm pinctrl registered in devres")
+    need(r"^\[PINCTRL\] devm_after_put=0$",
+         "devm_pinctrl_put drops its devres entry")
+    need(r"^\[PINCTRL\] PASS$", "PINCTRL PASS")
+
     # --- 任何失败/中止都不能出现 ---
     for bad_tok in ("FAIL", "A7 FATAL", "A7 FAULT", "A7 USER FAULT", "STK"):
         if bad_tok in text:
@@ -406,6 +426,23 @@ def _synthetic(geo, **over):
     ]
     if over.get("regmap_pass", True):
         rows.append("[REGMAP] PASS")
+    rows += [
+        "[PINCTRL] get_err=%d" % over.get("pnc_get", 0),
+        "[PINCTRL] lookup_default=%d" % over.get("pnc_lud", 0),
+        "[PINCTRL] lookup_sleep=%d" % over.get("pnc_lus", 0),
+        "[PINCTRL] lookup_nope=%d" % over.get("pnc_lun", -19),
+        "[PINCTRL] select_nohook=%d" % over.get("pnc_nohook", -95),
+        "[PINCTRL] apply_default=%d" % over.get("pnc_apd", 0),
+        "[PINCTRL] hook_default=%d" % over.get("pnc_hkd", 1),
+        "[PINCTRL] apply_sleep=%d" % over.get("pnc_aps", 0),
+        "[PINCTRL] hook_sleep=%d" % over.get("pnc_hks", 1),
+        "[PINCTRL] hook_calls=%d" % over.get("pnc_calls", 2),
+        "[PINCTRL] devm_err=0",
+        "[PINCTRL] devm_used=%d" % over.get("pnc_devm", 1),
+        "[PINCTRL] devm_after_put=%d" % over.get("pnc_after", 0),
+    ]
+    if over.get("pinctrl_pass", True):
+        rows.append("[PINCTRL] PASS")
     if over.get("extra"):
         rows.append(over["extra"])
     return "\n".join(rows) + "\n"
@@ -443,6 +480,10 @@ def self_check():
         ("regmap cached not hardware", {"rm_bit5": 0}),
         ("regmap devm leaked", {"rm_after": 1}),
         ("regmap PASS missing", {"regmap_pass": False}),
+        ("pinctrl nohook faked", {"pnc_nohook": 0}),
+        ("pinctrl state name wrong", {"pnc_hkd": 0}),
+        ("pinctrl devm leaked", {"pnc_after": 1}),
+        ("pinctrl PASS missing", {"pinctrl_pass": False}),
         ("fatal leaked", {"extra": "[A7 FATAL] dabt pc=80002260 far=0209C024"}),
     ]
     ok_all = True
@@ -597,7 +638,9 @@ def main(argv):
            "gpiolib semantics, DR-readback, heap/devres ledger, gpiod descriptors "
            "(2-cell <num,flags>, active-low logic/raw, shared ledger, devm), "
            "regmap MMIO (write-through, update_bits mask, max_register bound, "
-           "devm res[]), [LDRV]/[GPIOD]/[REGMAP] PASS on %s"
+           "devm res[]), pinctrl (state names from pinctrl-names, board apply "
+           "hook, -ENOTSUP without hook, devm res[]), "
+           "[LDRV]/[GPIOD]/[REGMAP]/[PINCTRL] PASS on %s"
            % (geo["num"],
               ",".join("0x%08x" % b for b in geo["bases"]),
               geo["num"], MACHINE))
