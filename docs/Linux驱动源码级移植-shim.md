@@ -37,13 +37,27 @@ kernelsrc/linuxshim/include/linux/      # 13 个薄头文件，全部自研，�
     platform_device.h module.h clk.h gpio.h gpio/driver.h
 kernelsrc/include/arkrtos_ldrv.h        # Ark 侧账本与入口（灌 arena、init、stats）
 kernelsrc/src/arkrtos_ldrv.c            # ~1200 行：arena/devres/设备树/platform/gpiolib/clk/printf
-kernelsrc/src/arkrtos_ldrv_gpio_mxc.c   # 首个 Linux 写法驱动：i.MX6UL GPIO1..5
+board/imx6ull_100ask/drvgpio_mxc.c      # 首个 Linux 写法驱动：i.MX6UL GPIO1..5（**板级**）
 ```
 
+**芯片驱动为什么不放在 `kernelsrc/src/`**：每个 example 的 Makefile 用
+`$(wildcard kernelsrc/src/*.c)` 收源文件，放在内核核心就等于"谁的镜像都编进这颗芯片
+的寄存器偏移、线数和 compatible 串"。所以芯片驱动下沉到 `board/<chip>/`，内核只留
+一个**契约钩子**（`arkrtos_ldrv.h`）：
+
+```c
+int arkrtos_ldrv_register_builtin_drivers(void);   /* 由板级源文件定义 */
+```
+
+`arkrtos_ldrv.c` 只调这一个函数，不认识任何芯片名；换芯片 = 复制
+`board/imx6ull_100ask/drvgpio_mxc.c` 改寄存器口径 + 在板子 Makefile 的 `SRCS_C` 里
+写一行，内核一行不动。钩子**故意不给弱默认实现**：漏挂驱动应当是链接错误，而不是
+"0 个驱动"的假绿。门禁 `hw-decoupling` 钉住这三件事（见 §7）。
+
 `module_platform_driver(x)` 在 Linux 里把驱动塞进链接段；这里宏展开成一个**具名注册
-函数** `arkrtos_ldrv_module_##x()`，由 `arkrtos_ldrv_init()` 的显式表调用 —— 「写了
-`module_platform_driver` 就会被注册」这一条在源码层面仍然成立，只是登记点从链接段
-变成了一张显式表。
+函数** `arkrtos_ldrv_module_##x()`，由板级 `arkrtos_ldrv_register_builtin_drivers()`
+的显式表调用 —— 「写了 `module_platform_driver` 就会被注册」这一条在源码层面仍然
+成立，只是登记点从链接段变成了一张显式表。
 
 ## 3 首个驱动：i.MX6UL GPIO（以及一次真实的寄存器口径纠错）
 
@@ -114,7 +128,7 @@ readb/writeb/setbits_le32/clrbits_le32`。
 
 - 开关：`ARKRTOS_USE_LINUX_DRV`，**默认 0**（`kernelsrc/include/arkrtos_features.h`
   + `config/kconfig/Kconfig.features`）。
-- 关档时 `arkrtos_ldrv.c` 与 `gpio_mxc.c` 编成**空 TU**：`nm` 查不到 `arkrtos_ldrv_*`
+- 关档时 `arkrtos_ldrv.c` 与 `drvgpio_mxc.c` 编成**空 TU**：`nm` 查不到 `arkrtos_ldrv_*`
   或 `gpio_*`，镜像逐字节不变。`linuxshim` 的头目录**只在开档时**进搜索路径 ——
   关档时任何 `#include <linux/...>` 都必须当场报错，而不是被这层悄悄满足。
 - 构建：`make -f example/qemu_imx6ull_ark/Makefile LDRV=1 BUILD=build/qemu_imx6ull_ark_ldrv`。
@@ -182,6 +196,14 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 错、漏进 `FAIL`、漏进 `A7 FATAL`）必须各自被抓到 —— 判据退化了要当场暴露。
 
 它登记为 `ci_gate` 的 `ldrv` 项。
+
+另有 **`tools/hw_decoupling_gate.py`**（`ci_gate` 的 `hw-decoupling` 项）盯的是
+"芯片驱动有没有住进内核核心"：注释/字符串剥掉后 `kernelsrc/src` + `kernelsrc/include`
+不许出现芯片标识符；内核核心不许反向 `#include` 板级头；提到
+`ARKRTOS_USE_LINUX_DRV` 的 example 必须真的把 `board/<b>/` 下定义了钩子的源文件编进
+`SRCS_C`。脚本自带 9 组合成样本自检（该抓的抓、不该抓的不抓），抓不到就判红。
+控制台的五个函数与可选 `reboot` 只在 `arkrtos_hal.h` 的板级层声明一次，各板
+`arkrtos_board.h` 只留自己的扩展 —— 内核核心因此一个板级头都不 include。
 
 ## 8 踩过的坑（都是真坑，不是想象）
 

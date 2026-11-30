@@ -1231,9 +1231,9 @@ u32 clk_get_rate(struct clk *clk)
  * 八、账本与初始化
  * ============================================================ */
 
-/* 内置驱动由各自的源文件用 module_platform_driver() 生成注册函数，
- * 这里显式调用 —— 不用链接段（没有任何板级的链接脚本需要为它改动）。 */
-extern int arkrtos_ldrv_register_builtin_drivers(void);
+/* 内置驱动由**板级**源文件用 module_platform_driver() 生成注册函数，这里显式
+ * 调用 —— 不用链接段（没有任何板级的链接脚本需要为它改动）。声明的唯一真源
+ * 是 arkrtos_ldrv.h：内核核心只认这一个契约，不出现任何芯片名。 */
 
 int32 arkrtos_ldrv_stats(arkrtos_ldrv_stats_t *out)
 {

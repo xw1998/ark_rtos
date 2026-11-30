@@ -1,5 +1,5 @@
 /**
-* @file arkrtos_ldrv_gpio_mxc.c
+* @file drvgpio_mxc.c
 * @brief 首个「Linux 驱动源码级移植」驱动：i.MX6UL GPIO 控制器（gpio-mxc）
 * @details 这份驱动**按 Linux 驱动的写法**写：`platform_driver` + `probe()` +
 *          `gpio_chip` 回调 + `readl/writel` + `devm_*` + `of_match_table`。
@@ -29,6 +29,13 @@
 *          边界：不实现中断（`to_irq` 缺省 → `gpio_to_irq()` 返回 -ENOSYS）、
 *          不实现开漏/上下拉（那在 IOMUXC，不在 GPIO 控制器里）、不做
 *          runtime PM。
+*
+*          为什么这个文件在 board/ 而不是 kernelsrc/src/：它是**这颗芯片**的
+*          驱动，寄存器偏移、线数、compatible 都是 i.MX6UL 的事实。内核核心
+*          （kernelsrc/src）不许出现芯片名，否则换平台时就得动内核。板级目录
+*          提供驱动、内核只留一个契约钩子（`arkrtos_ldrv_register_builtin_drivers()`
+*          声明在 arkrtos_ldrv.h），结构门禁 `hw-decoupling` 钉住这条边界。
+*          换一颗芯片 = 复制这个文件改寄存器口径，内核一行不动。
 */
 #include "arkrtos_ldrv.h"
 

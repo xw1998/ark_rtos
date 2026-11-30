@@ -39,7 +39,23 @@ not driver-body changes. What a driver actually needs from the kernel is:
 kernelsrc/linuxshim/include/linux/      13 thin headers, all self-written (no Linux source)
 kernelsrc/include/arkrtos_ldrv.h        Ark-side ledger and entry points
 kernelsrc/src/arkrtos_ldrv.c            ~1200 lines: arena/devres/DT/platform/gpiolib/clk/printf
-kernelsrc/src/arkrtos_ldrv_gpio_mxc.c   first Linux-style driver: i.MX6UL GPIO1..5
+board/imx6ull_100ask/drvgpio_mxc.c     first Linux-style driver: i.MX6UL GPIO1..5 (board-level)
+
+**Why the chip driver is not under `kernelsrc/src/`**: every example Makefile picks up
+sources with `$(wildcard kernelsrc/src/*.c)`, so keeping it in the kernel core would mean
+every image compiles in this chip's register offsets, line count and compatible strings.
+The driver therefore lives under `board/<chip>/` and the kernel keeps only a contract hook
+declared in `arkrtos_ldrv.h`:
+
+```c
+int arkrtos_ldrv_register_builtin_drivers(void);   /* implemented by a board file */
+```
+
+`arkrtos_ldrv.c` calls that single function and never names a chip. Porting to another
+SoC means copying `board/imx6ull_100ask/drvgpio_mxc.c`, editing the register layout and
+adding one line to the board Makefile's `SRCS_C` — the kernel does not change. The hook
+deliberately has **no weak default**: a missing driver must be a link error, not a silent
+`0 drivers` green. Gate `hw-decoupling` pins all three properties.
 ```
 
 `module_platform_driver(x)` expands to a named registration function
@@ -107,7 +123,7 @@ entries in the driver and let the board fill the highest-priority one.
 ## 5 Switch and build
 
 `ARKRTOS_USE_LINUX_DRV`, default **0** (`arkrtos_features.h` + `Kconfig.features`).
-With it off, `arkrtos_ldrv.c` and `gpio_mxc.c` compile to **empty TUs** (`nm` shows
+With it off, `arkrtos_ldrv.c` and `drvgpio_mxc.c` compile to **empty TUs** (`nm` shows
 no `arkrtos_ldrv_*`/`gpio_*`, image byte-identical); the shim include directory is
 on the search path **only when enabled**, so any `#include <linux/...>` must fail
 when the feature is off.
@@ -149,6 +165,17 @@ gpiolib readouts, the `heap_used=440 peak=480 devres=10` ledger and `PASS`, with
 no `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`. The gate carries a `self_check()` that
 fails if any of 11 bad-log mutations goes uncaught. It registers as `ci_gate`'s
 `ldrv` item.
+
+A second gate, **`tools/hw_decoupling_gate.py`** (`hw-decoupling` in `ci_gate`),
+checks that no chip driver lives in the kernel core: after stripping
+comments/strings, no chip identifier may appear in `kernelsrc/src` +
+`kernelsrc/include`; the core must not `#include` any board header; and every
+example that mentions `ARKRTOS_USE_LINUX_DRV` must compile a `board/<b>/` source
+defining the hook into its `SRCS_C`. It self-checks on nine in-memory samples and
+fails loudly if a rule degrades. The five console functions plus the optional
+`reboot` are declared once, in the board layer of `arkrtos_hal.h`; each board's
+`arkrtos_board.h` keeps only its own extensions, so the kernel core includes no
+board header at all.
 
 ## 8 Pitfalls hit (all real)
 

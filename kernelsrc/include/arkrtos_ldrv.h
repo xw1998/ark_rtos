@@ -100,6 +100,16 @@ const char *arkrtos_ldrv_last_error(void);
  * 宿主门禁用它在每个用例之间复位；目标上 `arkrtos_ldrv_init()` 之前也置位。 */
 int32 arkrtos_ldrv_reset(void);
 
+/* 板级驱动登记钩子（**契约层**，见 docs/硬件耦合审计.md §五）。
+ *
+ * 内核只调这一个函数，不知道任何具体芯片：谁提供它、里面注册哪几个
+ * platform_driver，全是板级目录（board/<chip>/drv*.c）的事。
+ * 为什么不开一个“默认为空”的弱实现：那样漏挂驱动会静默变成「0 个驱动」的
+ * 假绿，而这里宁可链接期就报错——打开 ARKRTOS_USE_LINUX_DRV 的工程
+ * 必须在自己的板级源码里提供它（i.MX6UL 的实现见
+ * board/imx6ull_100ask/drvgpio_mxc.c），没有默认值。 */
+int arkrtos_ldrv_register_builtin_drivers(void);
+
 #ifdef __cplusplus
 }
 #endif

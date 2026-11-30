@@ -59,7 +59,6 @@
 #include "arkrtos_mpu.h"
 #include "arkrtos_fs.h"
 #include "arkrtos_vfs.h"
-#include "arkrtos_board.h"
 #include "arkrtos_log.h"   /* write(1/2) 要独占控制台，别让内核日志插进半行 */
 #include "arkrtos_elf.h"   /* execve：装载器接口与 ARKRTOS_ELF_ERR_* */
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)

@@ -10,31 +10,7 @@
 #define __ARKRTOS_BOARD_H__
 
 #include "arkrtos_types.h"
-
-/**
-* @brief 初始化控制台 UART（CMSDK APB UART0，8N1，轮询发送）
-*/
-void arkrtos_board_console_init(void);
-
-/**
-* @brief 轮询发送一个字符（换行自动补 '\r'）
-*/
-void arkrtos_board_putc(char c);
-
-/**
-* @brief 发送一个字符串
-*/
-void arkrtos_board_puts(const char *s);
-
-/**
-* @brief 以十进制发送一个无符号整数
-*/
-void arkrtos_board_putu(uint32 value);
-
-/**
-* @brief 以十六进制发送一个无符号整数（不带 0x 前缀，定宽 8 位）
-*/
-void arkrtos_board_puthex(uint32 value);
+#include "arkrtos_hal.h"   /* 控制台/复位契约：内核与板级共用的唯一真源 */
 
 /**
 * @brief 异常现场输出（覆盖 port 层弱钩子，可选）

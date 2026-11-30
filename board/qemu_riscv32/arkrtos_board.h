@@ -10,31 +10,7 @@
 #define __ARKRTOS_BOARD_H__
 
 #include "arkrtos_types.h"
-
-/**
-* @brief 初始化控制台 UART（16550，8N1，轮询发送）
-*/
-void arkrtos_board_console_init(void);
-
-/**
-* @brief 轮询发送一个字符（换行自动补 '\r'，QEMU 串口按终端语义显示）
-*/
-void arkrtos_board_putc(char c);
-
-/**
-* @brief 发送一个字符串
-*/
-void arkrtos_board_puts(const char *s);
-
-/**
-* @brief 以十进制发送一个无符号整数
-*/
-void arkrtos_board_putu(uint32 value);
-
-/**
-* @brief 以十六进制发送一个无符号整数（不带 0x 前缀，定宽 8 位）
-*/
-void arkrtos_board_puthex(uint32 value);
+#include "arkrtos_hal.h"   /* 控制台/复位契约：内核与板级共用的唯一真源 */
 
 /**
 * @brief 开启 16550 的中断接收（IER.RDA）+ 使能 PLIC 上的 UART0 源
@@ -74,12 +50,5 @@ void arkrtos_port_fault_detail(uint32 mcause, uint32 mtval, uint32 from_priv);
 * @return 0 成功；负值失败（同名 / 表满 / 描述符缺项）
 */
 int32 arkrtos_board_uart_dev_register(void);
-
-/**
-* @brief 整机复位（QEMU virt 的 sifive_test：0x00100000 写 0x7777）
-* @details Cortex-M 上的 AIRCR 写法在这里没有对应映射，
-*          所以 Shell 的 reboot 命令走这条板级实现。
-*/
-void arkrtos_board_reboot(void);
 
 #endif /* __ARKRTOS_BOARD_H__ */

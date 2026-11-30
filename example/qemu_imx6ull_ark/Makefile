@@ -74,7 +74,8 @@ VFS := 0
 EXITCODE := 0
 endif
 # LDRV=1 打开「Linux 驱动源码级移植」层（kernelsrc/linuxshim/include/linux/
-# + arkrtos_ldrv.c + arkrtos_ldrv_gpio_mxc.c）：驱动按 Linux 的写法编进内核。
+# + kernelsrc/src/arkrtos_ldrv.c 通用层 + board/imx6ull_100ask/drvgpio_mxc.c 芯片驱动）：
+# 驱动按 Linux 的写法编进内核；芯片驱动**只在板级目录**，内核核心不含芯片名。
 # 它与其他档正交——不看 PRIV/MMU/PAGING，MCU 档（PRIV=0 无 MMU）也能开，
 # 因为这一层只用静态 C 表当设备树、只用 readl/writel 碰寄存器。默认关：
 # 关档两份实现都是空 TU，镜像逐字节不变。
@@ -166,6 +167,7 @@ SRCS_C := $(KERNEL_SRCS) \
 	kernelsrc/components/ark_vfs/port/ark_vfs_devfs.c \
 	kernelsrc/port/arm/cortex-a7/arkrtos_a7_platform.c \
 	board/imx6ull_100ask/arkrtos_board.c \
+	board/imx6ull_100ask/drvgpio_mxc.c \
 	example/qemu_imx6ull_ark/main.c \
 	example/qemu_mps2_an386/libc_shim.c \
 	example/qemu_mps2_an386/kernel_stubs.c

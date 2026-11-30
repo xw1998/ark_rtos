@@ -3281,9 +3281,9 @@ unsigned long arkrtos_sched_activate(int32 new_task, unsigned long old_psp)
                 {
                     /* 这里在上下文切换路径上，不能走 ARKRTOS_LOGx（那套要
                      * 拿日志锁、可能触发调度）；用裸打印，单核下不会与别的
-                     * 输出交错。只在这一条故障路上出现，常态零开销。 */
-                    extern void arkrtos_board_puts(const char *);
-                    extern void arkrtos_board_putu(unsigned int);
+                     * 输出交错。只在这一条故障路上出现，常态零开销。
+                     * 声明只有一份：arkrtos_hal.h 的板级控制台契约
+                     * （门禁 hw-decoupling 钉住，本地再写一遍就会类型漂移）。 */
                     arkrtos_board_puts("[STKOVF] task ");
                     arkrtos_board_putu((unsigned int)(tid + 1));
 #if (ARKRTOS_USE_LINUX_FORK == 1)

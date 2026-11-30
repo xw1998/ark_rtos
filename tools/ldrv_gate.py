@@ -28,7 +28,8 @@ QEMU 串口逐行对账（5 路 GPIO 探测 + 负向探测 + gpiolib 读数 + �
 期望值不抄常数：
   - GPIO 控制器基址/数量从 `board/imx6ull_100ask/arkrtos_board.c` 的
     `IMX6UL_GPIO_BASE(n)` / `IMX6UL_GPIO_NUM` 求出；
-  - 每个控制器的线数从 `arkrtos_ldrv_gpio_mxc.c` 的 `MXC_GPIO_NR_LINES` 求出。
+  - 每个控制器的线数从板级驱动 `board/imx6ull_100ask/drvgpio_mxc.c` 的
+    `MXC_GPIO_NR_LINES` 求出（芯片驱动在板级目录，内核核心不含芯片名）。
 
 边界
 ----
@@ -61,7 +62,7 @@ ROOT = os.path.dirname(HERE)
 
 MAKEFILE_REL = "example/qemu_imx6ull_ark/Makefile"
 BOARD_C_REL = os.path.join("board", "imx6ull_100ask", "arkrtos_board.c")
-MXC_C_REL = os.path.join("kernelsrc", "src", "arkrtos_ldrv_gpio_mxc.c")
+MXC_C_REL = os.path.join("board", "imx6ull_100ask", "drvgpio_mxc.c")
 FEATURES_REL = os.path.join("kernelsrc", "include", "arkrtos_features.h")
 KCONFIG_REL = os.path.join("config", "kconfig", "Kconfig.features")
 

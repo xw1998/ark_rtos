@@ -10,32 +10,8 @@
 #define __ARKRTOS_BOARD_H__
 
 #include "arkrtos_types.h"
+#include "arkrtos_hal.h"   /* 控制台/复位契约：内核与板级共用的唯一真源 */
 #include "arkrtos_features.h"
-
-/**
-* @brief 初始化控制台 UART（ns16550a，8N1，轮询发送）
-*/
-void arkrtos_board_console_init(void);
-
-/**
-* @brief 轮询发送一个字符（换行自动补 '\r'，QEMU 串口按终端语义显示）
-*/
-void arkrtos_board_putc(char c);
-
-/**
-* @brief 发送一个字符串
-*/
-void arkrtos_board_puts(const char *s);
-
-/**
-* @brief 以十进制发送一个无符号整数
-*/
-void arkrtos_board_putu(uint32 value);
-
-/**
-* @brief 以十六进制发送一个无符号整数（不带 0x 前缀，定宽 8 位）
-*/
-void arkrtos_board_puthex(uint32 value);
 
 /**
 * @brief 把 ns16550a 注册成设备框架里的 ttyS0（`SHELL_DEV_NAME`）
@@ -65,12 +41,5 @@ const void *arkrtos_board_dtb(uint32 *size);
 */
 const void *arkrtos_board_fdt_overlay_demo(uint32 *size);
 #endif
-
-/**
-* @brief 整机复位
-* @note QEMU loongarch `virt` 没有 sifive_test 那种复位设备（RISC-V virt 才有），
-*       本实现只能打印一句说明后停机：假装复位成功比明确说"做不到"更糟。
-*/
-void arkrtos_board_reboot(void);
 
 #endif /* __ARKRTOS_BOARD_H__ */

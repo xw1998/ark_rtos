@@ -581,6 +581,53 @@ uint32 arkrtos_port_wdg_timeout_ms(void);
 */
 void arkrtos_port_board_init(void);
 
+/* ------------------------------------------------------------
+ * 板级控制台契约（板级能力层，由 board/<chip>/arkrtos_board.c 实现）
+ *
+ * 为什么这五个函数声明在**内核头**里而不是各板 arkrtos_board.h 里：
+ * 内核核心（kernelsrc/src、kernelsrc/shell）要往串口打字，却不应认识
+ * 「哪块板」。契约留在这里，内核只依赖这一份声明；换芯片只要实现这五
+ * 个函数，内核一行不动。门禁 hw-decoupling 判据 B 禁止内核核心反向
+ * include 任何 board/ 下的头，正是钉住这件事。
+ *
+ * 约定：console_init 之前不得调用其它四个；putc 要在异常/故障路径上
+ * 也能用——只做轮询发送，不阻塞等硬件、不申请内存、不取锁。
+ * ------------------------------------------------------------ */
+
+/**
+* @brief 初始化控制台（8N1 轮询发送）。启动早期调用一次，幂等。
+*/
+void arkrtos_board_console_init(void);
+
+/**
+* @brief 轮询发送一个字符（换行自动补 '\r'）
+*/
+void arkrtos_board_putc(char c);
+
+/**
+* @brief 发送一个字符串（不要在 ISR 里打长串）
+*/
+void arkrtos_board_puts(const char *s);
+
+/**
+* @brief 以十进制发送一个无符号整数
+*/
+void arkrtos_board_putu(uint32 value);
+
+/**
+* @brief 以十六进制发送一个无符号整数（不带 0x 前缀，定宽 8 位）
+*/
+void arkrtos_board_puthex(uint32 value);
+
+/**
+* @brief 整机复位（**可选能力**）
+* @details 只在板级配置定义 ARKRTOS_PLATFORM_REBOOT_PORT 时被调用：
+*          Cortex-M 写 AIRCR 就能软复位，用不到它；有专用复位设备的板子
+*          （RISC-V virt 的 sifive_test、LoongArch 仿真复位）在这里落地。
+*          没定义该宏的板子不必实现，内核也不会引用（调用点已条件编译）。
+*/
+void arkrtos_board_reboot(void);
+
 /**
 * @brief 中断控制器初始化
 * @details 配置NVIC优先级分组，设置PendSV/SysTick/SVC优先级

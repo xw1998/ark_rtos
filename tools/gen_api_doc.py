@@ -67,6 +67,14 @@ def build_utf8_tree():
     参考会静默丢掉声明里的左花括号、甚至整段（arkrtos_log.c 就这样消失过）。
     2026-11-19 修复，改后同一份源码的生成结果与跨平台生成的一致。
     """
+    # 临时树必须先清空：否则上一轮生成后删掉/改名（git mv）的文件会一直留在树里，
+    # 生成的 API 参考里继续挂着一条"这个文件已不存在"的条目。2026-11-30 实测：
+    # kernelsrc/src/arkrtos_ldrv_gpio_mxc.c 迁到 board/imx6ull_100ask/ 后，
+    # 参考文档里仍留着旧路径。
+    if os.path.isdir(GEN):
+        import shutil as _shutil
+        _shutil.rmtree(GEN, ignore_errors=True)
+
     count = 0
     for rel in SRC_DIRS:
         src = os.path.join(ROOT, rel)
@@ -169,11 +177,18 @@ def gen_markdown():
            u""]
     index, sections = [], []
 
+    # 内核核心 + 板级一起收：芯片驱动下沉 board/<chip>/ 之后，板级文件同样是
+    # "别人要照着实现的契约面"（控制台五函数、驱动钩子、板级扩展），
+    # 只扫 kernelsrc 会让这块在参考里整体消失。
     files = []
-    for dirpath, _dirs, fnames in os.walk(os.path.join(GEN, "kernelsrc")):
-        for fn in sorted(fnames):
-            if fn.endswith((".h", ".c", ".S")):
-                files.append(os.path.join(dirpath, fn))
+    for top in ("kernelsrc", "board"):
+        base = os.path.join(GEN, top)
+        if not os.path.isdir(base):
+            continue
+        for dirpath, _dirs, fnames in os.walk(base):
+            for fn in sorted(fnames):
+                if fn.endswith((".h", ".c", ".S")):
+                    files.append(os.path.join(dirpath, fn))
     files.sort()
 
     for path in files:

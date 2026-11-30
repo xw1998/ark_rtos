@@ -33,7 +33,7 @@
 /* 复位入口归本地化时，特权制应用本机没有 AIRCR 这个寄存器；此时由板级提供
  * arkrtos_board_reboot()，并由板级配置定义 ARKRTOS_PLATFORM_REBOOT_PORT。 */
 #if defined(ARKRTOS_PLATFORM_REBOOT_PORT)
-#include "arkrtos_board.h"
+#include "arkrtos_hal.h"        /* arkrtos_board_reboot 是 HAL 板级层契约 */
 #endif
 
 /* 发送忙等上限：中断发送在 TxFIFO 满时写不进去，等一小会儿再试。

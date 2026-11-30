@@ -15,9 +15,9 @@
 *              寄存器读数不可读（等于没有日志）。
 *
 *          被测的是真实的 arkrtos_ldrv.c；GPIO controller 用会记账的假 chip。
-*          不链接 arkrtos_ldrv_gpio_mxc.c：真驱动 probe 会碰 MMIO，宿主上
-*          没有那块地址空间。`arkrtos_ldrv_register_builtin_drivers()` 由本
-*          文件提供一个空实现（目标上它注册 mxc + 负向驱动）。
+*          不链接 board/imx6ull_100ask/drvgpio_mxc.c：真驱动 probe 会碰 MMIO，
+*          宿主上没有那块地址空间。`arkrtos_ldrv_register_builtin_drivers()`
+*          由本文件提供一个空实现（目标上它由板级驱动注册 mxc + 负向驱动）。
 *
 *          覆盖范围（如实说明）：
 *            已验证：arena 首次适配/拆分/前后合并/耗尽与复用清零、devres 登记与

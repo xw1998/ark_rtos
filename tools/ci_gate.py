@@ -1717,6 +1717,37 @@ def check_ldrv():
     else:
         fail("ldrv", txt[-320:])
 
+def check_hw_decoupling():
+    """内核核心必须保持"不认识芯片"：多架构移植的底线。
+
+    `kernelsrc/src/*.c` 会被各 example 的 `wildcard` 自动编进镜像，所以只要
+    内核核心里有半行芯片知识（寄存器偏移、线数、compatible 串、`HAL_*` 调用、
+    `#include "arkrtos_board.h"`），换一块板子就得改内核——这正是"很难移植到
+    其他平台"的成因。判据交给 tools/hw_decoupling_gate.py（脚本自带 9 组合成
+    样本自检，抓不到就判红，不空转）：
+
+      A. 注释/字符串剥掉后，`kernelsrc/src` + `kernelsrc/include` 里不许出现
+         芯片/外设专有标识符（imx6*、stm32*、mps2、fsl,、HAL_*、GPIOA …）；
+      B. 内核核心不许反向 include 板级头（`arkrtos_board.h` / `board/...` /
+         `<stm32*.h>` / `<core_cm*.h>`）；控制台契约只在 `arkrtos_hal.h` 的
+         板级层声明一次，板子去实现；
+      C. `kernelsrc/src/` 下不许有芯片驱动文件；提到 `ARKRTOS_USE_LINUX_DRV`
+         的 example，其引用的 board/<b>/ 必须有源文件定义
+         `arkrtos_ldrv_register_builtin_drivers` 且真被编进 SRCS_C。
+
+    写成结构门禁而不是"约定"，是因为"约定"在多人协作里等于没有：漏挂驱动
+    若靠弱默认实现，会静默变成「0 个驱动」的假绿。
+    """
+    r = _run_check([sys.executable, os.path.join("tools", "hw_decoupling_gate.py")])
+    txt = ((r.stdout or "") + (r.stderr or "")).strip()
+    if r.returncode == 0 and "HW-DECOUPLING-GATE OK" in txt:
+        ok("hw-decoupling",
+           "kernel core chip-free (no chip identifiers, no board headers, no "
+           "chip driver in kernelsrc/src) + board driver wired by Makefile + "
+           "9/9 gate self-check")
+    else:
+        fail("hw-decoupling", txt[-320:])
+
 ARMGCC_DIR_DEFAULT = "D:/env/tools/gnu_gcc/arm_gcc/bin"
 
 def _find_armgcc():
@@ -6780,6 +6811,7 @@ CHECK_TABLE = (
     ("imx6ul-paging", check_arm_a7_paging),
     ("imx6ul-linux", check_arm_a7_linux),
     ("ldrv", check_ldrv),
+    ("hw-decoupling", check_hw_decoupling),
     ("imx6ul-lxabi", check_arm_a7_lxabi),
     ("seccheck", check_seccheck_syntax),
     ("sign-host", check_sign_host),

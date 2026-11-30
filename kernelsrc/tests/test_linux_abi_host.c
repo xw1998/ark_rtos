@@ -86,7 +86,7 @@ int main(void)
 #include "arkrtos_vfs.h"
 #include "arkrtos_hal.h"
 #include "arkrtos_mpu.h"
-#include "arkrtos_board.h"
+#include "arkrtos_hal.h"       /* 板级控制台契约（本用例自带 putc 实现） */
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
 /* net_abi 的子命令/错误号从这张头来；它不拉 lwIP（只有 net.c 才拉）。 */
 #include "arkrtos_net.h"

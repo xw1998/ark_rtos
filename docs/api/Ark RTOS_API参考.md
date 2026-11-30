@@ -5,6 +5,33 @@
 
 ## 目录
 
+- [board/imx6ull_100ask/drvgpio_mxc.c](#boardimx6ull_100askdrvgpio_mxcc)（1 项）
+- [board/la32_generic/arkrtos_board.h](#boardla32_genericarkrtos_boardh)（1 项）
+- [board/la32_generic/drvblk.h](#boardla32_genericdrvblkh)（7 项）
+- [board/qemu_loongarch64/arkrtos_board.c](#boardqemu_loongarch64arkrtos_boardc)（1 项）
+- [board/qemu_loongarch64/arkrtos_board.h](#boardqemu_loongarch64arkrtos_boardh)（3 项）
+- [board/qemu_loongarch64/drvblk.h](#boardqemu_loongarch64drvblkh)（7 项）
+- [board/qemu_mps2_an386/arkrtos_board.h](#boardqemu_mps2_an386arkrtos_boardh)（1 项）
+- [board/qemu_riscv32/arkrtos_board.c](#boardqemu_riscv32arkrtos_boardc)（6 项）
+- [board/qemu_riscv32/arkrtos_board.h](#boardqemu_riscv32arkrtos_boardh)（7 项）
+- [board/qemu_riscv32/drvblk.h](#boardqemu_riscv32drvblkh)（7 项）
+- [board/stm32f401/arkrtos_board.c](#boardstm32f401arkrtos_boardc)（1 项）
+- [board/stm32f401/drvflash.c](#boardstm32f401drvflashc)（1 项）
+- [board/stm32f401/drvflash.h](#boardstm32f401drvflashh)（3 项）
+- [board/stm32f427/arkrtos_board.c](#boardstm32f427arkrtos_boardc)（1 项）
+- [board/stm32f427/drvblk.h](#boardstm32f427drvblkh)（1 项）
+- [board/stm32f427/drvflash.c](#boardstm32f427drvflashc)（1 项）
+- [board/stm32f427/drvflash.h](#boardstm32f427drvflashh)（3 项）
+- [board/stm32f427/drvnor.c](#boardstm32f427drvnorc)（3 项）
+- [board/stm32f427/drvnor.h](#boardstm32f427drvnorh)（12 项）
+- [board/stm32h743/arkrtos_board.c](#boardstm32h743arkrtos_boardc)（1 项）
+- [board/stm32h743/drvblk.h](#boardstm32h743drvblkh)（1 项）
+- [board/stm32h743/drvflash.c](#boardstm32h743drvflashc)（1 项）
+- [board/stm32h743/drvflash.h](#boardstm32h743drvflashh)（3 项）
+- [board/stm32h743/drvfmc.h](#boardstm32h743drvfmch)（9 项）
+- [board/stm32h743/drvqspi.c](#boardstm32h743drvqspic)（52 项）
+- [board/stm32h743/drvqspi.h](#boardstm32h743drvqspih)（19 项）
+- [board/stm32h743/drvwdg.c](#boardstm32h743drvwdgc)（1 项）
 - [kernelsrc/include/arkrtos.h](#kernelsrcincludearkrtosh)（110 项）
 - [kernelsrc/include/arkrtos_app_image.h](#kernelsrcincludearkrtos_app_imageh)（39 项）
 - [kernelsrc/include/arkrtos_apppack.h](#kernelsrcincludearkrtos_apppackh)（9 项）
@@ -29,7 +56,7 @@
 - [kernelsrc/include/arkrtos_fs.h](#kernelsrcincludearkrtos_fsh)（30 项）
 - [kernelsrc/include/arkrtos_gdbstub.h](#kernelsrcincludearkrtos_gdbstubh)（15 项）
 - [kernelsrc/include/arkrtos_guard.h](#kernelsrcincludearkrtos_guardh)（13 项）
-- [kernelsrc/include/arkrtos_hal.h](#kernelsrcincludearkrtos_halh)（95 项）
+- [kernelsrc/include/arkrtos_hal.h](#kernelsrcincludearkrtos_halh)（101 项）
 - [kernelsrc/include/arkrtos_hwsafe.h](#kernelsrcincludearkrtos_hwsafeh)（4 项）
 - [kernelsrc/include/arkrtos_init.h](#kernelsrcincludearkrtos_inith)（1 项）
 - [kernelsrc/include/arkrtos_installer.h](#kernelsrcincludearkrtos_installerh)（3 项）
@@ -110,7 +137,6 @@
 - [kernelsrc/src/arkrtos_fs.c](#kernelsrcsrcarkrtos_fsc)（1 项）
 - [kernelsrc/src/arkrtos_guard.c](#kernelsrcsrcarkrtos_guardc)（1 项）
 - [kernelsrc/src/arkrtos_installer.c](#kernelsrcsrcarkrtos_installerc)（1 项）
-- [kernelsrc/src/arkrtos_ldrv_gpio_mxc.c](#kernelsrcsrcarkrtos_ldrv_gpio_mxcc)（1 项）
 - [kernelsrc/src/arkrtos_linux_abi.c](#kernelsrcsrcarkrtos_linux_abic)（10 项）
 - [kernelsrc/src/arkrtos_loader.c](#kernelsrcsrcarkrtos_loaderc)（6 项）
 - [kernelsrc/src/arkrtos_log.c](#kernelsrcsrcarkrtos_logc)（1 项）
@@ -126,6 +152,1749 @@
 - [kernelsrc/src/arkrtos_vfs_lfs.c](#kernelsrcsrcarkrtos_vfs_lfsc)（3 项）
 
 ---
+
+## board/imx6ull_100ask/drvgpio_mxc.c
+
+**首个「Linux 驱动源码级移植」驱动：i.MX6UL GPIO 控制器（gpio-mxc）**
+这份驱动**按 Linux 驱动的写法**写：`platform_driver` + `probe()` +
+`gpio_chip` 回调 + `readl/writel` + `devm_*` + `of_match_table`。
+它一行都不依赖 Lark 私有 API —— 只有在 `kernelsrc/linuxshim/` 那一
+
+### `static int mxc_gpio_get(struct gpio_chip *chip, unsigned offset) {`
+
+```c
+static int mxc_gpio_get(struct gpio_chip *chip, unsigned offset) {
+```
+
+**读引脚电平**
+**读 DR，不读 PSR**，这是一处有意的、写明的偏离：Linux 的
+`drivers/gpio/gpio-mxc.c` 读 PSR，但 QEMU 的 imx.gpio 模型只在
+外部驱动 pad 时更新 PSR，**不把内部输出回灌进 PSR**（实测：
+GDIR=0x20/DR=0x20 之后 PSR 仍是 0）——照 Linux 读 PSR，输出电平
+在仿真里永远读回 0，任何"输出后读回"的判据都只能是假绿或假红。
+而按 RM 32.5.1，DR 的读是**方向相关**的：输出时读回写入值、输入
+时读回 pad 状态（等于 PSR），所以读 DR 在硅片上与读 PSR 等价，
+在 QEMU 上又能真的看到输出电平。代价写清楚：DR 看不到外部把线
+拉反（那正是 PSR 比 DR 强的地方），本档不假装有那个能力。
+
+## board/la32_generic/arkrtos_board.h
+
+**通用 LoongArch32 板级接口（参考目标，未在硬件上运行）**
+只暴露控制台输出与板级初始化。这份板级是从 la64 的 QEMU virt 版
+照搬的**参考目标**：地址映射沿用 LoongArch virt 的约定
+（ns16550a @0x1FE001E0、TCFG 定时器），但**没有任何 LA32 机器
+
+### `int32 arkrtos_board_uart_dev_register(void);`
+
+```c
+int32 arkrtos_board_uart_dev_register(void);
+```
+
+**把 ns16550a 注册成设备框架里的 ttyS0（`SHELL_DEV_NAME`）**
+Shell 不直接用板级打印函数，它按**设备**打开控制台，所以板级必须
+先把这个名字注册进去（见 board/la32_generic/drvuart.c）。
+**返回**：0 成功；负值失败（同名 / 表满 / 描述符缺项）
+
+## board/la32_generic/drvblk.h
+
+**LA32 参考目标板级块设备注册 - RAM 模拟的 NOR 语义设备**
+与 board/qemu_loongarch64/drvblk.h 同构、逐条语义一致。这一块存储
+只回答一个问题：**在没有 Flash 控制器的平台上，文件系统 / 挂载链路
+上面的每一层能不能照常跑**。
+
+### `#define ARKRTOS_LA32_BLK_NAME        "ram0"`
+
+```c
+#define ARKRTOS_LA32_BLK_NAME        "ram0"
+```
+
+注册名（文件系统卷挂在它上面）
+
+### `#define ARKRTOS_LA32_BLK_SIZE        (512u * 1024u)`
+
+```c
+#define ARKRTOS_LA32_BLK_SIZE        (512u * 1024u)
+```
+
+容量
+
+### `#define ARKRTOS_LA32_BLK_ERASE       (4096u)`
+
+```c
+#define ARKRTOS_LA32_BLK_ERASE       (4096u)
+```
+
+擦除单位（与 littlefs 的 block size 一致）
+
+### `int32 arkrtos_board_blk_init(void);`
+
+```c
+int32 arkrtos_board_blk_init(void);
+```
+
+**注册 ram0 到块设备层。**
+**返回**：0 成功；-1 注册失败（表满 / 名字非法 / 描述符缺项）
+
+### `uint32 arkrtos_board_blk_bytes_written(void);`
+
+```c
+uint32 arkrtos_board_blk_bytes_written(void);
+```
+
+**已编程的字节数（写成功累计），用于证明"真的写进去了"**
+
+### `uint32 arkrtos_board_blk_write_rejected(void);`
+
+```c
+uint32 arkrtos_board_blk_write_rejected(void);
+```
+
+**被拒绝的覆写次数（目标字节不是 0xFF），用于证明 NOR 语义在生效**
+
+### `uint32 arkrtos_board_blk_erase_count(void);`
+
+```c
+uint32 arkrtos_board_blk_erase_count(void);
+```
+
+**擦除次数**
+
+## board/qemu_loongarch64/arkrtos_board.c
+
+### `#include "arkrtos_hal.h" #include "arkrtos_config.h" #include "arkrtos`
+
+```c
+#include "arkrtos_hal.h" #include "arkrtos_config.h" #include "arkrtos_board.h" #include "arkrtos_trace.h"     /* arkrtos_trace_init()：内核事件追踪 */ #if (ARKRTOS_USE_DEVICE_ID == 1) #include "arkrtos_devid.h"
+```
+
+**Ark RTOS 板级实现 - QEMU `virt` 机器（LoongArch64，单核）**
+这一份板级只做三件事：
+1) 把 ns16550a UART 配成 8N1 并给出轮询输出；
+2) 覆盖 port 层的弱板级钩子（开机横幅、致命异常报告）；
+3) 提供 Flash / 看门狗的空桩 —— 注意是「明确返回失败」的空桩，
+不是假装成功的桩：QEMU 上没有片内 Flash，也没有 IWDG，
+声称擦写成功会让上层以为它真写进去了。
+唯一的例外是**镜像池那一段**：它用 RAM 模拟 Flash（擦除写
+0xFF、编程按字节覆盖，见下面的 arkrtos_qemu_pool_*），因为
+池内安装这条路要真跑才能验证；池以外（内核代码区、配置区）
+仍然一律明确失败。
+> 说明：异常入口（EENTRY）与 CRMD.IE 的配置留在 port 层的默认实现里：
+它是 LoongArch 架构的固定动作，不是板级知识。
+`@author xw`
+
+## board/qemu_loongarch64/arkrtos_board.h
+
+**QEMU `virt`（LoongArch64）板级接口**
+只暴露控制台输出与板级初始化。真实芯片的板级头会声明 LED、
+Flash、看门狗等驱动；QEMU 上这些都不存在，所以这里只有 ns16550a。
+`@author xw`
+
+### `int32 arkrtos_board_uart_dev_register(void);`
+
+```c
+int32 arkrtos_board_uart_dev_register(void);
+```
+
+**把 ns16550a 注册成设备框架里的 ttyS0（`SHELL_DEV_NAME`）**
+Shell 不直接用板级打印函数，它按**设备**打开控制台，所以板级必须
+先把这个名字注册进去（见 board/qemu_loongarch64/drvuart.c）。
+**返回**：0 成功；负值失败（同名 / 表满 / 描述符缺项）
+
+### `const void *arkrtos_board_dtb(uint32 *size);`
+
+```c
+const void *arkrtos_board_dtb(uint32 *size);
+```
+
+**编进镜像的标准设备树 blob（.dtb）与它的字节数**
+MMU 档不 link MCU 那张 const C 平表：镜像里放的是一块标准
+.dtb（tools/dts/dtc_lite.py --format dtb），由启动代码交给
+arkrtos_fdt_init() 解析。返回的指针指向只读数据，生命周期与
+镜像相同。
+
+### `const void *arkrtos_board_fdt_overlay_demo(uint32 *size);`
+
+```c
+const void *arkrtos_board_fdt_overlay_demo(uint32 *size);
+```
+
+**编进镜像的 overlay demo fragment（一块普通 .dtb）**
+只给 `fdt overlay` 命令用：合并进当前树之后，shell 会把结果装
+成新的树；这块 fragment 本身不参与启动。返回只读数据，生命
+周期与镜像相同。
+
+## board/qemu_loongarch64/drvblk.h
+
+**QEMU `virt`（LoongArch64）板级块设备注册 - RAM 模拟的 NOR 语义设备**
+这一块存储只回答一个问题：**在没有 Flash 控制器的平台上，
+文件系统 / 安装链路上面的每一层能不能照常跑**。
+它不是「假装有 NOR」。三条与真实 NOR 相同的语义被严格实现：
+
+### `#define ARKRTOS_QEMU_BLK_NAME        "ram0"`
+
+```c
+#define ARKRTOS_QEMU_BLK_NAME        "ram0"
+```
+
+注册名（文件系统卷挂在它上面）
+
+### `#define ARKRTOS_QEMU_BLK_SIZE        (4u * 1024u * 1024u)`
+
+```c
+#define ARKRTOS_QEMU_BLK_SIZE        (4u * 1024u * 1024u)
+```
+
+容量
+> 说明：4 MiB 不是为了"越大越好"，而是为了让**真实发行版二进制装得下**：
+本地龙芯 glibc 工具链编出来的静态 hello 是 623728 B、它依赖的
+libc.so.6 是 1571208 B，两样加起来 2.1 MB 已经超过旧卷（512 KiB）
+的四倍。卷再大就要动内核 RAM 预算（本板 RAM 8 MB、.bss 现约
+0.8 MB），所以取"够放下一份真实静态二进制 + 一份 libc"的最小值。
+
+### `#define ARKRTOS_QEMU_BLK_ERASE       (4096u)`
+
+```c
+#define ARKRTOS_QEMU_BLK_ERASE       (4096u)
+```
+
+擦除单位（与 littlefs 的 block size 一致）
+
+### `int32 arkrtos_board_blk_init(void);`
+
+```c
+int32 arkrtos_board_blk_init(void);
+```
+
+**注册 ram0 到块设备层。**
+**返回**：0 成功；-1 注册失败（表满 / 名字非法 / 描述符缺项）
+
+### `uint32 arkrtos_board_blk_bytes_written(void);`
+
+```c
+uint32 arkrtos_board_blk_bytes_written(void);
+```
+
+**已编程的字节数（写成功累计），用于证明"真的写进去了"**
+
+### `uint32 arkrtos_board_blk_write_rejected(void);`
+
+```c
+uint32 arkrtos_board_blk_write_rejected(void);
+```
+
+**被拒绝的覆写次数（目标字节不是 0xFF），用于证明 NOR 语义在生效**
+
+### `uint32 arkrtos_board_blk_erase_count(void);`
+
+```c
+uint32 arkrtos_board_blk_erase_count(void);
+```
+
+**擦除次数**
+
+## board/qemu_mps2_an386/arkrtos_board.h
+
+**QEMU `mps2-an386`（Cortex-M4）板级接口**
+只暴露控制台输出与板级初始化。真实芯片的板级头会声明 LED、
+Flash、看门狗等驱动；这一档只有一颗 CMSDK APB UART0。
+`@author xw`
+
+### `void arkrtos_board_fault_report(const char *name, uint32 cfsr, uint32 `
+
+```c
+void arkrtos_board_fault_report(const char *name, uint32 cfsr, uint32 hfsr, uint32 mmfar, uint32 bfar);
+```
+
+**异常现场输出（覆盖 port 层弱钩子，可选）**
+本档没有故障恢复链路，四个 fault body 打印完现场就停机。
+
+## board/qemu_riscv32/arkrtos_board.c
+
+### `#include "arkrtos_hal.h" #include "arkrtos_config.h" #include "arkrtos`
+
+```c
+#include "arkrtos_hal.h" #include "arkrtos_config.h" #include "arkrtos_board.h" #include "arkrtos_task.h"   /* arkrtos_current_task_id（故障现场的任务号） */ #include "arkrtos_trace.h"  /* arkrtos_trace_init()：追踪随板起来 */
+```
+
+**Ark RTOS 板级实现 - QEMU `virt` 机器（RISC-V RV32，单 hart）**
+这一份板级只做三件事：
+1) 把 16550 UART 配成 8N1 并给出轮询输出；
+2) 覆盖 port 层的弱板级钩子（开机横幅、致命异常报告）；
+3) 提供 Flash / 看门狗的空桩 —— 注意是「明确返回失败」的空桩，
+不是假装成功的桩：QEMU 上没有片内 Flash，也没有 IWDG，
+声称擦写成功会让上层以为它真写进去了。
+> 说明：中断入口（mtvec）与 mie/mstatus 的配置留在 port 层的默认实现里：
+它是 RISC-V 特权架构的固定动作，不是板级知识。
+`@author xw`
+
+### `void arkrtos_board_uart_rx_hook(uint8 byte);`
+
+```c
+void arkrtos_board_uart_rx_hook(uint8 byte);
+```
+
+**每收到一个字节在中断里调一次（弱钩子，应用可覆盖）**
+存在的意义是让"中断 -> 内核"这一段变成应用可见的事件：应用在
+钩子里调 arkrtos_sem_post_from_isr()，就能拿到"在中断里唤醒任务"
+的完整证据链（而不是靠轮询"看起来切过去了"）。
+！！只能做中断安全的事：不能阻塞、不能长循环。
+
+### `void arkrtos_board_uart_irq_init(void) {`
+
+```c
+void arkrtos_board_uart_irq_init(void) {
+```
+
+**中断接收：把 16550 的"接收数据可用"接到 PLIC，并打开该源**
+三条一起才成立：
+1) 16550 自己开 IER 的 RDA 位（否则它不会拉 INTx）；
+2) PLIC 给 UART0 的 IRQ（virt 机器固定 = 10）一个非零优先级；
+3) PLIC 的使能位与抢占阈值放行。
+少了 2 或 3，串口会在 host 端收到字节时把数据静静丢掉 ——
+表现为"能打不能收"，很容易误判成驱动写错。
+发送仍然是轮询：QEMU 的 16550 发送永远就绪，用中断只会多一层
+状态机而没有任何收益；真实板子上发送中断的意义是"别忙等"，
+那是驱动层的取舍，与本移植要验证的"中断入口到得了内核"无关。
+
+### `uint32 arkrtos_board_uart_rx_read(uint8 *buf, uint32 max) {`
+
+```c
+uint32 arkrtos_board_uart_rx_read(uint8 *buf, uint32 max) {
+```
+
+**从接收环形缓冲取数据（任务上下文）**
+- `buf`：目标缓冲
+- `max`：最多取多少字节
+**返回**：实际取到的字节数（0 = 当前没有数据）
+
+### `static void uart_isr(void) {`
+
+```c
+static void uart_isr(void) {
+```
+
+**16550 中断服务：把源摘干净再返回**
+电平触发断不能"看一眼就走"——IIR 的 bit0 还在就说明没摘净，
+PLIC 会立刻再投一次，表现为中断风暴把节拍饿死。所以这里是
+"按 IIR 的类型把对应寄存器读到空"的循环。
+
+### `void arkrtos_port_external_isr(uint32 irq) {`
+
+```c
+void arkrtos_port_external_isr(uint32 irq) {
+```
+
+**外部中断分发（覆盖 port 层弱实现）**
+只认 UART0。其它中断号只计数不处理 —— 不假装处理，也不停机：
+停机会把一个配错的 plic_enable() 变成整机死机。
+
+## board/qemu_riscv32/arkrtos_board.h
+
+**QEMU `virt`（RISC-V RV32）板级接口**
+只暴露控制台输出与板级初始化。真实芯片的板级头会声明 LED、
+Flash、看门狗等驱动；QEMU 上这些都不存在，所以这里只有 16550。
+`@author xw`
+
+### `void arkrtos_board_uart_irq_init(void);`
+
+```c
+void arkrtos_board_uart_irq_init(void);
+```
+
+**开启 16550 的中断接收（IER.RDA）+ 使能 PLIC 上的 UART0 源**
+必须在 arkrtos_port_irq_init() 之后调：PLIC 只能在内核已能接
+外部中断之后才启用源，否则第一个字节就可能把系统栽在中断入口里。
+
+### `uint32 arkrtos_board_uart_rx_read(uint8 *buf, uint32 max);`
+
+```c
+uint32 arkrtos_board_uart_rx_read(uint8 *buf, uint32 max);
+```
+
+**从接收环形缓冲取数据（任务上下文）**
+
+### `uint32 arkrtos_board_uart_isr_count(void);`
+
+```c
+uint32 arkrtos_board_uart_isr_count(void);
+```
+
+中断层读数：进过几次串口 ISR / 收过多少字节 / 满缓冲丢了多少
+
+### `uint32 arkrtos_board_uart_unknown_irq(void);`
+
+```c
+uint32 arkrtos_board_uart_unknown_irq(void);
+```
+
+投到本板但不属于 UART0 的外部中断号个数（正常应为 0）
+
+### `void arkrtos_board_uart_rx_hook(uint8 byte);`
+
+```c
+void arkrtos_board_uart_rx_hook(uint8 byte);
+```
+
+**每收到一个字节在 ISR 里调一次（弱钩子，应用覆盖）**
+> 说明：只能做中断安全的事：不能阻塞、不能长循环。
+
+### `void arkrtos_port_fault_detail(uint32 mcause, uint32 mtval, uint32 fro`
+
+```c
+void arkrtos_port_fault_detail(uint32 mcause, uint32 mtval, uint32 from_priv);
+```
+
+**PMP 违规现场（覆盖 port 层弱钩子；mcause / mtval / 来源特权）**
+> 说明：只在 ARKRTOS_USE_PRIV == 1 且真的发生违规时被调用。
+
+### `int32 arkrtos_board_uart_dev_register(void);`
+
+```c
+int32 arkrtos_board_uart_dev_register(void);
+```
+
+**把 16550 注册成设备框架里的 ttyS0（SHELL_DEV_NAME）**
+Shell 不直接用板级打印函数，它按设备打开控制台，所以板级必须先把名字注册进去。
+**返回**：0 成功；负值失败（同名 / 表满 / 描述符缺项）
+
+## board/qemu_riscv32/drvblk.h
+
+**QEMU `virt`（RISC-V RV32）板级块设备注册 - RAM 模拟的 NOR 语义设备**
+这一块存储只回答一个问题：**在没有 Flash 控制器的平台上，
+文件系统 / 安装链路上面的每一层能不能照常跑**。
+它不是「假装有 NOR」。三条与真实 NOR 相同的语义被严格实现：
+
+### `#define ARKRTOS_QEMU_BLK_NAME        "ram0"`
+
+```c
+#define ARKRTOS_QEMU_BLK_NAME        "ram0"
+```
+
+注册名（文件系统卷挂在它上面）
+
+### `#define ARKRTOS_QEMU_BLK_SIZE        (512u * 1024u)`
+
+```c
+#define ARKRTOS_QEMU_BLK_SIZE        (512u * 1024u)
+```
+
+容量
+
+### `#define ARKRTOS_QEMU_BLK_ERASE       (4096u)`
+
+```c
+#define ARKRTOS_QEMU_BLK_ERASE       (4096u)
+```
+
+擦除单位（与 littlefs 的 block size 一致）
+
+### `int32 arkrtos_board_blk_init(void);`
+
+```c
+int32 arkrtos_board_blk_init(void);
+```
+
+**注册 ram0 到块设备层。**
+**返回**：0 成功；-1 注册失败（表满 / 名字非法 / 描述符缺项）
+
+### `uint32 arkrtos_board_blk_bytes_written(void);`
+
+```c
+uint32 arkrtos_board_blk_bytes_written(void);
+```
+
+**已编程的字节数（写成功累计），用于证明"真的写进去了"**
+
+### `uint32 arkrtos_board_blk_write_rejected(void);`
+
+```c
+uint32 arkrtos_board_blk_write_rejected(void);
+```
+
+**被拒绝的覆写次数（目标字节不是 0xFF），用于证明 NOR 语义在生效**
+
+### `uint32 arkrtos_board_blk_erase_count(void);`
+
+```c
+uint32 arkrtos_board_blk_erase_count(void);
+```
+
+**擦除次数**
+
+## board/stm32f401/arkrtos_board.c
+
+### `#include "stm32f4xx.h" #include "stm32f4xx_hal.h"   /* HAL_IncTick(): `
+
+```c
+#include "stm32f4xx.h" #include "stm32f4xx_hal.h"   /* HAL_IncTick(): 板级补 HAL 毫秒时基 */ #include "arkrtos_hal.h" #include "arkrtos_dev.h" #include "arkrtos_task.h" #include "arkrtos_config.h"
+```
+
+**Ark RTOS 板级移植层 - STM32F401**
+实现 port 层要求板级提供的基础配置：
+- FPU 使能（CPACR + FPCCR）
+- NVIC 优先级分组与内核异常优先级
+- 板载设备注册（ttyS0 = USART2 / led0 = PC13）
+- CPU 异常向量与系统节拍入口
+其余 CPU 相关实现全部在 port/arm/cortex-m4/，
+board/ 只承担芯片相关的差异。
+`@author xw`
+`@date 2026.05.03`
+
+## board/stm32f401/drvflash.c
+
+**STM32F401 片内 Flash 擦写驱动实现（HAL 库）**
+STM32F401（512KB）的扇区划分：
+- 扇区 0~3 ：16KB
+- 扇区 4   ：64KB
+
+### `static uint32 arkrtos_flash_sector_index(uint32 addr) {`
+
+```c
+static uint32 arkrtos_flash_sector_index(uint32 addr) {
+```
+
+**计算地址所在的扇区号**
+- `addr`：片内 Flash 地址
+**返回**：扇区号（本芯片 0~7），地址非法返回 0xFFFFFFFF
+
+## board/stm32f401/drvflash.h
+
+**STM32F401 片内 Flash 擦写驱动（板级）**
+为内核 Loader 提供 Flash 擦除/编程能力。接口契约定义在
+kernelsrc/include/arkrtos_hal.h 中（arkrtos_port_flash_*），
+本文件仅声明板级实现，供板级代码直接调用。
+
+### `int32 arkrtos_port_flash_erase(uint32 addr, uint32 size);`
+
+```c
+int32 arkrtos_port_flash_erase(uint32 addr, uint32 size);
+```
+
+**擦除 Flash 区间（按扇区擦除，自动对齐到扇区边界）**
+- `addr`：起始地址（必须位于片内 Flash）
+- `size`：字节长度
+**返回**：0=成功，-1=失败
+
+### `int32 arkrtos_port_flash_write(uint32 addr, const uint8 *data, uint32 `
+
+```c
+int32 arkrtos_port_flash_write(uint32 addr, const uint8 *data, uint32 len);
+```
+
+**写入 Flash（按字节编程，写入前该区间必须已擦除）**
+- `addr`：起始地址
+- `data`：数据指针
+- `len`：字节长度
+**返回**：0=成功，-1=失败
+
+### `uint32 arkrtos_port_flash_sector_size(uint32 addr);`
+
+```c
+uint32 arkrtos_port_flash_sector_size(uint32 addr);
+```
+
+**获取指定地址所在扇区的大小（字节）**
+- `addr`：Flash 地址
+**返回**：扇区大小；地址非法返回 0
+
+## board/stm32f427/arkrtos_board.c
+
+### `#include "stm32f4xx.h" #include "stm32f4xx_hal.h"   /* HAL_IncTick(): `
+
+```c
+#include "stm32f4xx.h" #include "stm32f4xx_hal.h"   /* HAL_IncTick(): 板级补 HAL 毫秒时基 */ #include "arkrtos_hal.h" #include "arkrtos_dev.h" #include "arkrtos_task.h" #include "arkrtos_config.h"
+```
+
+**Ark RTOS 板级移植层 - STM32F427**
+实现 port 层要求板级提供的基础配置：
+- FPU 使能（CPACR + FPCCR）
+- NVIC 优先级分组与内核异常优先级
+- 板载设备注册（ttyS0 / led0 / led1）
+- CPU 异常向量与系统节拍入口
+其余 CPU 相关实现全部在 port/arm/cortex-m4/，
+board/ 只承担芯片相关的差异。
+`@author xw`
+`@date 2026.05.03`
+
+## board/stm32f427/drvblk.h
+
+**STM32F427 board level block device registration**
+Registers the two non-volatile backends this board has:
+int0 - the internal flash image pool region (see
+config/arkrtos_partition.h). Memory mapped, erased in
+
+### `int32 arkrtos_board_blk_init(void);`
+
+```c
+int32 arkrtos_board_blk_init(void);
+```
+
+**Register the board backends with the kernel block device registry**
+**返回**：0 = both registered, -1 = at least one registration was refused
+> 说明：Called once from arkrtos_dev_board_init(); no hardware is touched.
+
+## board/stm32f427/drvflash.c
+
+**STM32F427 片内 Flash 擦写驱动实现（HAL 库）**
+支持 1MB / 2MB 两种扇区划分：
+- 扇区 0~3  ：16KB
+- 扇区 4    ：64KB
+
+### `static uint32 arkrtos_flash_sector_index(uint32 addr) {`
+
+```c
+static uint32 arkrtos_flash_sector_index(uint32 addr) {
+```
+
+**计算地址所在的扇区号**
+- `addr`：片内 Flash 地址
+**返回**：扇区号（0~23），地址非法返回 0xFFFFFFFF
+
+## board/stm32f427/drvflash.h
+
+**STM32F427 片内 Flash 擦写驱动（板级）**
+为内核 Loader 提供 Flash 擦除/编程能力。接口契约定义在
+kernelsrc/include/arkrtos_hal.h 中（arkrtos_port_flash_*），
+本文件仅声明板级实现，供板级代码直接调用。
+
+### `int32 arkrtos_port_flash_erase(uint32 addr, uint32 size);`
+
+```c
+int32 arkrtos_port_flash_erase(uint32 addr, uint32 size);
+```
+
+**擦除 Flash 区间（按扇区擦除，自动对齐到扇区边界）**
+- `addr`：起始地址（必须位于片内 Flash）
+- `size`：字节长度
+**返回**：0=成功，-1=失败
+
+### `int32 arkrtos_port_flash_write(uint32 addr, const uint8 *data, uint32 `
+
+```c
+int32 arkrtos_port_flash_write(uint32 addr, const uint8 *data, uint32 len);
+```
+
+**写入 Flash（按字节编程，写入前该区间必须已擦除）**
+- `addr`：起始地址
+- `data`：数据指针
+- `len`：字节长度
+**返回**：0=成功，-1=失败
+
+### `uint32 arkrtos_port_flash_sector_size(uint32 addr);`
+
+```c
+uint32 arkrtos_port_flash_sector_size(uint32 addr);
+```
+
+**获取指定地址所在扇区的大小（字节）**
+- `addr`：Flash 地址
+**返回**：扇区大小；地址非法返回 0
+
+## board/stm32f427/drvnor.c
+
+**STM32F427 onboard SPI NOR flash (W25Q128, 16 MiB) - board level**
+See drvnor.h for the schematic wiring. SPI2 + PE15 chip select.
+Why this file initialises the SPI pins itself instead of relying on
+the CubeMX generated HAL_SPI_MspInit(): board/ is a standalone layer
+
+### `static int32 nor_tx(const uint8 *buf, uint32 len) {`
+
+```c
+static int32 nor_tx(const uint8 *buf, uint32 len) {
+```
+
+**Send len bytes with CS held low for the whole call**
+
+### `static int32 nor_rx(uint8 *buf, uint32 len) {`
+
+```c
+static int32 nor_rx(uint8 *buf, uint32 len) {
+```
+
+**Receive len bytes (clocks out 0xFF) with CS held low for the whole call**
+
+### `static void nor_cmd_addr(uint8 *hdr, uint8 cmd, uint32 addr) {`
+
+```c
+static void nor_cmd_addr(uint8 *hdr, uint8 cmd, uint32 addr) {
+```
+
+**Build the 4-byte "cmd + 24-bit address" header**
+
+## board/stm32f427/drvnor.h
+
+**STM32F427 onboard SPI NOR flash (W25Q128, 16 MiB) - board level**
+Wiring taken from the board schematic
+(example/stm32f427/开发板资料/原理图.pdf, U4 = W25Q128, SPI FLASH block):
+U4 pin 1  CS        -> PE15   (plain GPIO, no external pull-up)
+
+### `#define ARKRTOS_NOR_SECTOR_BYTES    (4096u)`
+
+```c
+#define ARKRTOS_NOR_SECTOR_BYTES    (4096u)
+```
+
+**Erase granularity of this part, in bytes (4 KiB sectors)**
+
+### `#define ARKRTOS_NOR_JEDEC_W25Q128   (0xEF4018u)`
+
+```c
+#define ARKRTOS_NOR_JEDEC_W25Q128   (0xEF4018u)
+```
+
+**Winbond JEDEC id read back on a healthy W25Q128 (0xEF / 0x40 / 0x18)**
+
+### `int32 arkrtos_nor_init(void);`
+
+```c
+int32 arkrtos_nor_init(void);
+```
+
+**Bring up SPI2 + CS GPIO and identify the chip**
+**返回**：0 = chip answered with a recognized JEDEC id, -1 = no/bogus chip
+> 说明：Safe to call more than once; the second call only re-reads the id.
+
+### `uint8 arkrtos_nor_present(void);`
+
+```c
+uint8 arkrtos_nor_present(void);
+```
+
+**Was the chip identified successfully by arkrtos_nor_init()?**
+**返回**：1 = present, 0 = not present (all other calls then fail fast)
+
+### `uint32 arkrtos_nor_jedec_id(void);`
+
+```c
+uint32 arkrtos_nor_jedec_id(void);
+```
+
+**Last JEDEC id read (0 when absent)**
+
+### `uint32 arkrtos_nor_capacity(void);`
+
+```c
+uint32 arkrtos_nor_capacity(void);
+```
+
+**Capacity in bytes derived from the JEDEC id (0 when absent)**
+
+### `uint32 arkrtos_nor_sector_size(void);`
+
+```c
+uint32 arkrtos_nor_sector_size(void);
+```
+
+**Erase granularity in bytes (always 4096 for this part)**
+
+### `int32 arkrtos_nor_read(uint32 addr, uint8 *buf, uint32 len);`
+
+```c
+int32 arkrtos_nor_read(uint32 addr, uint8 *buf, uint32 len);
+```
+
+**Read len bytes (no alignment requirement)**
+**返回**：0 = success, -1 = not present / len == 0 / range out of device
+
+### `int32 arkrtos_nor_write(uint32 addr, const uint8 *data, uint32 len);`
+
+```c
+int32 arkrtos_nor_write(uint32 addr, const uint8 *data, uint32 len);
+```
+
+**Write len bytes, splitting on 256-byte pages as needed**
+The target range must already be erased: NOR programming can only
+clear bits, so writing over a non-0xFF byte silently ANDs the data.
+This is the caller's contract, same as any raw flash API.
+**返回**：0 = success, -1 = failure (not present, out of range, timeout)
+
+### `int32 arkrtos_nor_erase_sector(uint32 addr);`
+
+```c
+int32 arkrtos_nor_erase_sector(uint32 addr);
+```
+
+**Erase the 4 KiB sector containing addr. @return 0 = success**
+
+### `int32 arkrtos_nor_erase(uint32 addr, uint32 size);`
+
+```c
+int32 arkrtos_nor_erase(uint32 addr, uint32 size);
+```
+
+**Erase every 4 KiB sector overlapping [addr, addr + size)**
+**返回**：0 = success, -1 = failure
+
+### `int32 arkrtos_nor_wait_ready(uint32 timeout_ms);`
+
+```c
+int32 arkrtos_nor_wait_ready(uint32 timeout_ms);
+```
+
+**Busy-wait until WIP clears. @return 0 = idle, -1 = timeout**
+
+## board/stm32h743/arkrtos_board.c
+
+### `#include "stm32h7xx.h" #include "stm32h7xx_hal.h"   /* HAL_IncTick(): `
+
+```c
+#include "stm32h7xx.h" #include "stm32h7xx_hal.h"   /* HAL_IncTick(): 板级补 HAL 毫秒时基 */ #include "arkrtos_hal.h" #include "arkrtos_dev.h" #include "arkrtos_task.h" #include "arkrtos_config.h"
+```
+
+**Ark RTOS 板级移植层 - STM32H743**
+实现 port 层要求板级提供的基础配置：
+- FPU 使能（CPACR + FPCCR）
+- NVIC 优先级分组与内核异常优先级
+- 板载设备注册（ttyS0 / led0）
+- CPU 异常向量与系统节拍入口
+其余 CPU 相关实现全部在 port/arm/cortex-m7/，
+board/ 只承担芯片相关的差异。
+本文件由 F427 版本派生，改动只有四处，逐条列出以便核对：
+1. 头文件换成 stm32h7xx.h / stm32h7xx_hal.h；
+2. 灯只剩一颗（PC13，低电平点亮），注册名仍是 "led0"；
+3. 不再注册 led1/led2；
+4. 块设备只有内部的 int0（QSPI NOR 见 drvqspi.c：默认关，只做取证）。
+CPACR/FPCCR 的位、NVIC 优先级数值、SysTick 补 HAL 时基的算法
+与 F427 完全一致：这些是 ARMv7-M 架构与内核节拍约定，
+不是芯片差异，改了就是引入新的行为。
+`@author xw`
+`@date 2026.11.04`
+
+## board/stm32h743/drvblk.h
+
+**STM32H743 board level block device registration**
+Registers the non-volatile backends this board has *today*:
+int0 - the internal flash image pool region (see
+config/stm32h743/arkrtos_partition.h). Memory mapped,
+
+### `int32 arkrtos_board_blk_init(void);`
+
+```c
+int32 arkrtos_board_blk_init(void);
+```
+
+**Register the board backends with the kernel block device registry**
+**返回**：0 = registered, -1 = registration was refused
+> 说明：Called once from arkrtos_dev_board_init(); no hardware is touched.
+
+## board/stm32h743/drvflash.c
+
+**STM32H743 片内 Flash 擦写驱动实现（HAL 库）**
+H743XI 是 2MB 双 bank 器件，每个 bank 8 个 128KB 扇区：
+bank1  0x08000000 ~ 0x080FFFFF  sector 0~7
+bank2  0x08100000 ~ 0x081FFFFF  sector 8~15（HAL 口径仍写 0~7 + BANK_2）
+
+### `static uint32 arkrtos_flash_sector_index(uint32 addr) {`
+
+```c
+static uint32 arkrtos_flash_sector_index(uint32 addr) {
+```
+
+**计算地址所在的扇区号（0 ~ 15，跨 bank 连续编号）**
+**返回**：扇区号；地址非法返回 0xFFFFFFFF
+
+## board/stm32h743/drvflash.h
+
+**STM32H743 片内 Flash 擦写驱动（板级）**
+为内核 Loader 提供 Flash 擦除/编程能力。接口契约定义在
+kernelsrc/include/arkrtos_hal.h 中（arkrtos_port_flash_*），
+本文件仅声明板级实现，供板级代码直接调用。
+
+### `int32 arkrtos_port_flash_erase(uint32 addr, uint32 size);`
+
+```c
+int32 arkrtos_port_flash_erase(uint32 addr, uint32 size);
+```
+
+**擦除 Flash 区间（按扇区擦除，自动对齐到扇区边界）**
+- `addr`：起始地址（必须位于片内 Flash）
+- `size`：字节长度
+**返回**：0=成功，-1=失败
+
+### `int32 arkrtos_port_flash_write(uint32 addr, const uint8 *data, uint32 `
+
+```c
+int32 arkrtos_port_flash_write(uint32 addr, const uint8 *data, uint32 len);
+```
+
+**写入 Flash（按 256 bit flash word 编程，写入前该区间必须已擦除）**
+- `addr`：起始地址
+- `data`：数据指针
+- `len`：字节长度
+**返回**：0=成功，-1=失败
+
+### `uint32 arkrtos_port_flash_sector_size(uint32 addr);`
+
+```c
+uint32 arkrtos_port_flash_sector_size(uint32 addr);
+```
+
+**获取指定地址所在扇区的大小（字节）**
+- `addr`：Flash 地址
+**返回**：扇区大小；地址非法返回 0
+
+## board/stm32h743/drvfmc.h
+
+**STM32H743 board level external SDRAM (FMC SDRAM Bank1) bring-up**
+The board carries a Winbond W9825G6KH-6: 32 MiB, 16-bit bus, four
+banks, 13 row address bits (A0..A12) and 9 column address bits
+(A0..A8), wired to FMC SDRAM Bank1 (SDNE0 / SDCKE0), therefore
+
+### `int32 arkrtos_sdram_init(void);`
+
+```c
+int32 arkrtos_sdram_init(void);
+```
+
+**Bring the FMC SDRAM controller up and run the JEDEC init sequence**
+**返回**：0 = ready, negative = the first step that failed
+> 说明：Must run before anything touches the SDRAM region (the arkc arena and
+the ramfs file buffers live there).  Called from
+arkrtos_port_board_init(), which the kernel calls before any module
+init.
+
+### `int32 arkrtos_sdram_verify(void);`
+
+```c
+int32 arkrtos_sdram_verify(void);
+```
+
+**Prove the window: write one word at the far end and read it back**
+**返回**：0 = verified, -1 = not configured, -2 = the window did not give the
+word back
+Separate from arkrtos_sdram_init() on purpose.  Init is called from
+board init, before the fault handlers and the console exist, so it
+may only do things that cannot fault; a bus error there leaves the
+board silent with nothing on the UART to explain it.  Anything that
+actually touches the window belongs here, where a failure is
+reported (as PANIC BUS with the address) instead of swallowed.
+If the memory path is wedged, this call does not return - the
+fault handler runs.  That is the honest outcome, not a defect.
+
+### `int32 arkrtos_sdram_ready(void);`
+
+```c
+int32 arkrtos_sdram_ready(void);
+```
+
+**1 = verified (data may be placed in the SDRAM), 0 = not verified**
+> 说明：The distinction is what keeps "the registers look right" from being
+reported as "the memory works": the arkc arena and the ramfs buffers
+are only moved there when this says 1.
+
+### `int32 arkrtos_sdram_configured(void);`
+
+```c
+int32 arkrtos_sdram_configured(void);
+```
+
+**1 = controller programmed (whether or not the window answers)**
+
+### `int32 arkrtos_sdram_last_error(void);`
+
+```c
+int32 arkrtos_sdram_last_error(void);
+```
+
+**Step number at which the last init stopped (0 = succeeded)**
+Board init runs before the console is up, so a failed bring-up
+cannot report itself through a log line; this is what the shell
+command and the boot path read instead.
+-1 = this board declares no SDRAM, -2 = SDCLK out of range,
+-3..-7 = the JEDEC step that never completed, -8 = the controller
+did not report Normal mode.  A window that answers nothing is not
+in here: bring-up never touches the window (see
+arkrtos_sdram_verify).
+
+### `typedef struct {`
+
+```c
+typedef struct {
+```
+
+**Geometry actually programmed, for logs and the shell command**
+
+### `void arkrtos_sdram_geo(arkrtos_sdram_geo_t *out);`
+
+```c
+void arkrtos_sdram_geo(arkrtos_sdram_geo_t *out);
+```
+
+**Copy the programmed geometry out (zeros when not initialised)**
+
+### `int32 arkrtos_sdram_selftest(uint32 *fail_addr, uint32 *expect, uint32`
+
+```c
+int32 arkrtos_sdram_selftest(uint32 *fail_addr, uint32 *expect, uint32 *got);
+```
+
+**Walk the whole chip: bus tests, address-uniqueness test, full sweep**
+- `fail_addr`：first failing address (may be NULL)
+- `expect`：value expected at that address (may be NULL)
+- `got`：value read back (may be NULL)
+**返回**：0 = pass, >0 = number of failures, negative = not initialised
+Address uniqueness is the part that matters: a wrong row/column
+geometry or a timing violation does not produce random garbage, it
+produces aliasing (two addresses hitting the same cell).  A pattern
+written at an address-derived value catches exactly that.
+
+### `int arkrtos_sdram_shell_cmd(int argc, char *argv[]);`
+
+```c
+int arkrtos_sdram_shell_cmd(int argc, char *argv[]);
+```
+
+**Shell command "sdram": see arkrtos_sdram_shell_cmd() usage string**
+**返回**：0 = ok, -1 = not configured / the request failed
+> 说明：Declared here and registered by the board through the public
+external-command table, so the kernel shell does not need to know
+this board exists (at ARKRTOS_USE_SDRAM=0 the command table is
+byte-for-byte what it was).
+
+## board/stm32h743/drvqspi.c
+
+**STM32H743 board level QSPI NOR (W25Q64) bring-up - see drvqspi.h**
+只做"能不能读到这颗芯片"的取证：JEDEC ID、状态寄存器、间接读、
+内存映射读、QUADSPI 寄存器。没有擦写，没有文件系统。
+引脚（来自 dts/stm32h743.dts 的记录，不是从数据手册推的）：
+
+### `static uint32 nor_ms_to_cyc(uint32 ms) {`
+
+```c
+static uint32 nor_ms_to_cyc(uint32 ms) {
+```
+
+**把一个毫秒超时换算成 DWT 周期数（本板 DWT 计的是 CPU 周期）**
+
+### `static void nor_cyc_start(void) {`
+
+```c
+static void nor_cyc_start(void) {
+```
+
+**把 DWT 周期计数器打开并清零（只用于量"一次传输到底花了多久"）**
+
+### `static uint32 nor_cyc_now(void) {`
+
+```c
+static uint32 nor_cyc_now(void) {
+```
+
+**读 DWT 周期计数（480 MHz 下 1 us = 480 个周期）**
+
+### `static void nor_gpio_out_high(GPIO_TypeDef *port, uint32 pin) {`
+
+```c
+static void nor_gpio_out_high(GPIO_TypeDef *port, uint32 pin) {
+```
+
+**把一根引脚配成推挽输出并置高**
+为什么需要它：W25Q64 是标准 SPI + 双/四线共引脚封装，引脚 3 在单线
+模式下是 /WP、引脚 7 是 /HOLD。QUADSPI 在单线模式里不驱动 IO2/IO3，
+但 pad 仍在 AF 输出状态——实测 /WP 被拉低，芯片于是"允许读、拒绝
+写"：0x9F/0x03/0x05 全对，而 WREN 之后 WEL 永远读回 0，扇区擦除
+一字不动。所以单线模式下必须把这两根钉成 GPIO 输出高电平。
+
+### `static void nor_pins_init(void) {`
+
+```c
+static void nor_pins_init(void) {
+```
+
+**打开 QUADSPI 与 GPIOF/GPIOG 的时钟，配置 6 根引脚**
+> 说明：复用号是芯片事实（PF6/7/10 = AF9、PF8/9 = AF10、PG6 = AF10，逐根见文件头
+NOR_AF_* 的注释），不是可调参数；写错的表现
+是"读到 0x000000 / 0xFFFFFF"，与"芯片没焊"极像，所以每一根都单独
+写出来，不靠循环下标推断。
+
+### `static void nor_set_af(uint32 af_pf, uint32 af_pg) {`
+
+```c
+static void nor_set_af(uint32 af_pf, uint32 af_pg) {
+```
+
+**把 6 根引脚整体切到指定的复用号（PF* 一个、PG6 一个）**
+真实映射是 PF6/7/10=AF9、PF8/9=AF10、PG6=AF10，**两组不同号**，
+所以这个"整组同号"的入口已经无法表达正确的组合——它只留作反证：
+把整组打到 AF10 或 AF11，能复现"传输不完成"；把整组打到 AF9，
+能复现"传输完成但零数据"。要让芯片真的应答，请走 nor_pins_init()。
+这个入口只为取证存在，不许它参与正常启动路径。
+
+### `static int32 nor_reg_init(void) {`
+
+```c
+static int32 nor_reg_init(void) {
+```
+
+**打开 QUADSPI 外设时钟、复位一次、写 CR/DCR，并把回读值核对一遍**
+**返回**：0 = 寄存器与写入值一致；负值为 ARKRTOS_NOR_ERR_x
+
+### `static void nor_bb_pin_cfg(GPIO_TypeDef *port, uint32 pin, uint32 is_o`
+
+```c
+static void nor_bb_pin_cfg(GPIO_TypeDef *port, uint32 pin, uint32 is_output) {
+```
+
+**把一根 QSPI 引脚配成普通 GPIO（1 = 输出，0 = 输入）**
+
+### `static uint8 nor_bb_xfer(uint8 out) {`
+
+```c
+static uint8 nor_bb_xfer(uint8 out) {
+```
+
+**SPI mode 0 收发一个字节（MSB 先出，上升沿采样）**
+
+### `static void nor_bb_enter(void) {`
+
+```c
+static void nor_bb_enter(void) {
+```
+
+**位敲模式进出：把 6 根引脚从 QUADSPI 手上接管/交还**
+
+### `static void nor_bb_leave(void) {`
+
+```c
+static void nor_bb_leave(void) {
+```
+
+**把引脚交回 QUADSPI 并让它重新起作用**
+
+### `static void nor_bb_cmd(uint8 cmd, uint8 *out, uint32 outlen) {`
+
+```c
+static void nor_bb_cmd(uint8 cmd, uint8 *out, uint32 outlen) {
+```
+
+**位敲发一条命令（可选读回 outlen 字节）**
+它是整个驱动的"外部见证人"：位敲只依赖 GPIO，不依赖 QUADSPI 的
+任何配置。外设说的话与它对不上时，以位敲为准。
+
+### `static int32 nor_wait_idle(void) {`
+
+```c
+static int32 nor_wait_idle(void) {
+```
+
+**等 BUSY 落下（上一次传输结束）**
+
+### `static void nor_clear_flags(void) {`
+
+```c
+static void nor_clear_flags(void) {
+```
+
+**清掉 QUADSPI 的四个标志位**
+只清 TCF/TEF 是不够的：一次失败或超时之后，FIFO 里可能还留着没被
+取走的字节（SR.FLEVEL>0），下一条读命令的第一个字节就会读到上一条
+命令遗留的数据，末尾那一个字节则永远等不到——现象是"读全 0/读超时"，
+看起来像芯片坏了。所以这里把 TOF/SMF 一起清掉，并让调用方先排空 FIFO。
+
+### `static void nor_drain_fifo(void) {`
+
+```c
+static void nor_drain_fifo(void) {
+```
+
+**把 FIFO 里残留的字节读走（每次取 DR 都会让 FLEVEL 减一）**
+
+### `static int32 nor_recover(void) {`
+
+```c
+static int32 nor_recover(void) {
+```
+
+**把外设退回"干净可发命令"的状态**
+用在任何一次失败之后。做法是整块复位 QUADSPI（RCC 复位位）再按配置
+重来：比逐位修补可靠，因为坏状态的具体形状不止一种（残留 FIFO、
+ABORT 位没落、CCR 停在半截命令）。复位是幂等的，代价只有微秒级。
+
+### `static int32 nor_fifo_get(uint8 *out) {`
+
+```c
+static int32 nor_fifo_get(uint8 *out) {
+```
+
+**从 FIFO 取一个字节**
+> 说明：只在 FLEVEL>0 时读 DR：TC 已置但 FIFO 空，说明命令早结束了却少给了
+数据（引脚/配置问题），这时读 DR 会拿到上一次的残留，属于"错答案"，
+所以直接报错。
+
+### `static int32 nor_indirect_read(uint8 instr, uint32 addr, uint32 has_ad`
+
+```c
+static int32 nor_indirect_read(uint8 instr, uint32 addr, uint32 has_addr, uint8 *buf, uint32 len) {
+```
+
+**发一条 1 线间接读命令并收 len 个字节**
+- `instr`：指令字节（0x9F / 0x05 / 0x03 ...）
+- `addr`：24 位地址（has_addr = 0 时不使用）
+- `has_addr`：是否带地址段（JEDEC/状态寄存器命令不带）
+> 说明：写入顺序与 HAL 一致：DLR -> AR -> CCR（写 CCR 触发传输）。
+
+### `static int nor_dr_width(void) {`
+
+```c
+static int nor_dr_width(void) {
+```
+
+**同一笔 0x9F 用两种宽度取 DR：8 位逐字节 vs 32 位整字**
+为什么需要它：外设确实在按 SCK 时钟跑（周期随分频线性变化），
+但每个字节读出来都是 0x00。若 32 位整字能读到 0xEF4017，那问题
+就在"FIFO 读取宽度"这一层，而不是引脚或波形；反之才能把"数据没
+进来"钉在总线侧。
+
+### `static int nor_write_path_probe(void) {`
+
+```c
+static int nor_write_path_probe(void) {
+```
+
+**用 QUADSPI 发一条 0x06（Write Enable），再用位敲读 SR1 看 WEL 位**
+这是把"写路径"和"读路径"分开的关键实验：
+- 0x06 没有数据阶段，只要 CS/CLK/DI 三根线真的到了器件，器件就会
+置 WEL；位敲读回 SR1 时 WEL=1 就证明"外设确实在驱总线"。
+- 若 WEL 一直是 0，那 QUADSPI 根本没有把命令送到器件上，问题在
+引脚/外设侧，而不是"读回来的字节为什么是 0"。
+位敲读 SR1 会临时接管引脚，所以函数末尾把 AF 与 QUADSPI 都还原。
+
+### `static int nor_edge_probe(void) {`
+
+```c
+static int nor_edge_probe(void) {
+```
+
+**用 EXTI 的 pending 位当"硬件示波器"：传输期间 CLK/NCS/DI 到底有没有动**
+前面所有引脚观察都有一个共同缺陷：CPU 在写 CCR 期间被总线挡住，
+等它回头读 GPIO->IDR 时传输已经结束，于是永远看到 0 个边沿。EXTI 的
+pending 位由硬件在边沿上置位，不需要 CPU 参与，传输结束后再读即可。
+这就是"这条线到底通不通"的判定仪器：
+CLK rising 有 pending ⇒ 外设真的在驱 SCK；
+NCS falling 有 pending ⇒ 外设真的在拉片选。
+两者都在、数据却还是 0，问题就只能落在数据输入这根线上。
+
+### `static int nor_bus_probe(void) {`
+
+```c
+static int nor_bus_probe(void) {
+```
+
+**在一条长读命令期间用 GPIO->IDR 看总线：CLK 到底动没动、NCS 到底拉没拉**
+为什么需要它：位敲（一样的三根线、一样的电平）能读到 0xEF4017，
+QUADSPI 却只能收到 0x000000。这两种结果同时成立时，"引脚不对/芯片不应答"
+已经被位敲排除了，剩下唯一没被观测的就是"外设到底有没有在驱这几根线"。
+AF 模式下 GPIOx->IDR 仍然回报引脚真实电平（drvfmc.c 用同一个办法看
+FMC 输出），所以这个探针不占引脚、不改配置，只是站在旁边看。
+**返回**：0 = 探针跑完（读数含义在打印里，不在这里判）
+
+### `static int32 nor_abort(void) {`
+
+```c
+static int32 nor_abort(void) {
+```
+
+**中止当前传输（内存映射模式必须先退出，否则下一次命令拿不到总线）**
+
+### `static int32 nor_read_sr2(uint8 *sr2) {`
+
+```c
+static int32 nor_read_sr2(uint8 *sr2) {
+```
+
+**读状态寄存器 2（0x35）：bit1 = QE，只有它置位才允许发 0xEB**
+
+### `static int32 nor_bitbang_read(uint32 addr, uint8 *buf, uint32 len) {`
+
+```c
+static int32 nor_bitbang_read(uint32 addr, uint8 *buf, uint32 len) {
+```
+
+**位敲读一笔：两条读通路里的"参照臂"，只在自证/回落/对照时用**
+
+### `static int32 nor_mm_read_mode(uint32 addr, uint8 *buf, uint32 len, int`
+
+```c
+static int32 nor_mm_read_mode(uint32 addr, uint8 *buf, uint32 len, int32 mode) {
+```
+
+**内存映射读一笔：进 MM -> 逐字节拷 -> abort 退出**
+- `mode`：1 = 0x03（指令/地址/数据各 1 线）；2 = 0xEB（地址与数据 4 线 + 6 空周期）
+**返回**：0 = 拷贝完成且已退出 MM；负值 = 外设状态不对
+> 说明：每次读都进出一次 MM。留在 MM 里能省掉几微秒的进门开销，但写/擦要抢
+引脚，一旦忘了退出就是"写进不去、读全 0xFF"——为 256 字节的读去赌这
+件事不值得：进出一次的代价是十几微秒，读一笔的收益是三个数量级。
+
+### `static uint32 nor_mm_selftest(int32 mode) {`
+
+```c
+static uint32 nor_mm_selftest(int32 mode) {
+```
+
+**用「同一段地址、两条通路各读 32 字节」自证指定模式的内存映射读**
+- `mode`：1 或 2，含义同 nor_mm_read_mode()
+**返回**：1 = 通过（可以启用）；0 = 不通过（不得启用）
+两条判据缺一不可：① MM 与位敲逐字节相同；② 内容本身不是一片同值。
+候选窗口两处：卷首（0，littlefs 超级块/元数据所在地）与最后一个
+4 KiB 扇区的首 32 字节（不在文件系统卷内）。两处都拿不到"非同值"
+就判不通过——此时位敲是唯一有证据的通路，宁可慢。
+
+### `static const char *nor_mm_mode_name(int32 mode) {`
+
+```c
+static const char *nor_mm_mode_name(int32 mode) {
+```
+
+**读通道的可读名字（只用于日志/命令回显）**
+
+### `static void nor_select_read_channel(void) {`
+
+```c
+static void nor_select_read_channel(void) {
+```
+
+**启动时选定读通道：位敲 -> MM 1 线 ->（可选）MM 4 线，逐级自证**
+每一级都要"上一级已通过"才试：4 线是 1 线之上的提速，1 线没立住
+时试 4 线只会把两种故障混成一个现象。
+从不写 SR2：为了跑快而改芯片的 QE/写保护配置，是拿"写不进去"换
+"读得快"，这笔账在这个项目里不划算。
+
+### `static int32 nor_indirect_write(uint8 instr, uint32 addr, uint32 has_a`
+
+```c
+static int32 nor_indirect_write(uint8 instr, uint32 addr, uint32 has_addr, const uint8 *buf, uint32 len) {
+```
+
+**一笔间接写：指令（+可选地址，1 线）+ 数据（1 线）**
+- `instr`：指令字节（0x06 / 0x02 / 0x20 ...）
+- `addr`：24 位地址；has_addr = 0 时不发地址段
+- `has_addr`：是否带地址段
+- `buf`：数据缓冲；len = 0 表示这笔命令没有数据段（如 WREN / SE）
+- `len`：数据字节数（<= 256，页内）
+**返回**：0 = 外设报告传输完成；负值 = 错
+> 说明：为什么用 8 位写 DR：DCR.ABMODE/DMODE 都是 1 线，FIFO 按字节推进，
+与读路径一一对应；用 32 位写会在 len 不是 4 的倍数时要额外处理尾字节。
+观察到的事实：写 CCR 的 AHB 写会一直阻塞到这笔传输结束（与读路径
+相同），所以发完 CCR 再逐字节写 DR 时，芯片侧已经在等数据了。
+
+### `static int32 nor_read_sr1(uint8 *sr) {`
+
+```c
+static int32 nor_read_sr1(uint8 *sr) {
+```
+
+**读 SR1（0x05），顺带把 WIP/WEL 交给调用者判断**
+**返回**：0 = 读到；负值 = 传输失败
+
+### `static int32 nor_wait_ready(uint32 tmo_ms) {`
+
+```c
+static int32 nor_wait_ready(uint32 tmo_ms) {
+```
+
+**等芯片内部操作结束（SR1.WIP 清零）**
+- `tmo_ms`：超时毫秒
+**返回**：0 = 空闲；-1 = 超时或读状态失败
+> 说明：为什么要等：擦除/编程在 CS 拉高之后仍继续，期间任何新命令都会被
+芯片丢弃。不等就发下一条命令，读回的就是"上一次的内容"。
+
+### `static int32 nor_write_enable(void) {`
+
+```c
+static int32 nor_write_enable(void) {
+```
+
+**发 WREN 并回读确认 WEL 真的置位**
+**返回**：0 = WEL=1；负值 = 命令没到/被丢弃
+> 说明：少了这一步，后面那次编程会一字不写却"返回成功"，读回还是 FF，
+现象与"擦除没生效"完全一样，排查会绕很久。
+
+### `static int32 nor_page_program(uint32 addr, const uint8 *data, uint32 l`
+
+```c
+static int32 nor_page_program(uint32 addr, const uint8 *data, uint32 len) {
+```
+
+**页编程：一次最多写一页（256B），调用者负责不跨页、且目标已擦**
+**返回**：0 = 芯片报告完成；负值 = 失败
+
+### `static int32 nor_sector_erase(uint32 addr) {`
+
+```c
+static int32 nor_sector_erase(uint32 addr) {
+```
+
+**扇区擦除（4 KiB）**
+- `addr`：必须是 4 KiB 对齐的地址
+**返回**：0 = 擦完；负值 = 参数/命令/超时失败
+
+### `static void nor_bb_begin(void) {`
+
+```c
+static void nor_bb_begin(void) {
+```
+
+**接管引脚：关 QUADSPI、把 6 根脚变成 GPIO**
+
+### `static void nor_bb_end(void) {`
+
+```c
+static void nor_bb_end(void) {
+```
+
+**交还引脚：恢复 AF 配置并整块复位 QUADSPI（清掉可能的残留状态）**
+
+### `static void nor_bb_read_stream(uint32 addr, uint8 *buf, uint32 len) {`
+
+```c
+static void nor_bb_read_stream(uint32 addr, uint8 *buf, uint32 len) {
+```
+
+**位敲顺序读（0x03 + 24 位地址 + 数据），调用前必须已经 nor_bb_begin()**
+
+### `static int32 nor_bb_read_sr1(uint8 *sr) {`
+
+```c
+static int32 nor_bb_read_sr1(uint8 *sr) {
+```
+
+**位敲读 SR1**
+
+### `static int32 nor_bb_wait_ready(uint32 tmo_ms) {`
+
+```c
+static int32 nor_bb_wait_ready(uint32 tmo_ms) {
+```
+
+**位敲等 WIP 落（芯片内部操作结束）**
+
+### `static int32 nor_bb_wren(void) {`
+
+```c
+static int32 nor_bb_wren(void) {
+```
+
+**位敲发 WREN 并回读确认 WEL**
+
+### `static int32 nor_bb_page_program(uint32 addr, const uint8 *buf, uint32`
+
+```c
+static int32 nor_bb_page_program(uint32 addr, const uint8 *buf, uint32 len) {
+```
+
+**位敲页编程：写一页（<=256B），目标必须已擦**
+
+### `static int32 nor_bb_erase_sector(uint32 addr) {`
+
+```c
+static int32 nor_bb_erase_sector(uint32 addr) {
+```
+
+**位敲扇区擦除（0x20，4 KiB）**
+
+### `static uint32 nor_all_bytes(const uint8 *buf, uint32 len, uint8 value)`
+
+```c
+static uint32 nor_all_bytes(const uint8 *buf, uint32 len, uint8 value) {
+```
+
+**一块缓冲区里是否全是 value**
+
+### `int32 arkrtos_board_nor_roundtrip(void) {`
+
+```c
+int32 arkrtos_board_nor_roundtrip(void) {
+```
+
+**用最后 4 KiB 扇区做一次"擦→写→读回→再擦"的往返自检**
+**返回**：0 = 四步全过；负值 = 哪一步先失败
+为什么必须做这一遍才敢注册块设备：JEDEC ID 只能证明"芯片在、
+引脚通"，证明不了数据通路是双向的。写路径专用的三件事——WREN 的
+WEL 置位、页编程完成、擦除后回读全 FF——每一条都可能单独失败，
+而失败现场读起来都像"文件系统坏了"。这里把它们分开验。
+为什么用最后那个扇区：文件系统卷只占 0..4 MiB，尾部扇区不归任何
+人用；拿它当草稿不会碰到任何数据。**注意这条自检是破坏性的**：
+它会擦掉 0x7FF000 起的 4 KiB，跑之前不能有东西住在那里。
+
+### `static int nor_parse_hex(const char *s, uint32 *out) {`
+
+```c
+static int nor_parse_hex(const char *s, uint32 *out) {
+```
+
+**"0x1A2B" / "1A2B" 都按十六进制解析；成功返回 0**
+
+### `static int nor_parse_dec(const char *s, uint32 *out) {`
+
+```c
+static int nor_parse_dec(const char *s, uint32 *out) {
+```
+
+**十进制解析（只用于长度，避免把 10 当成 0x10）**
+
+### `static int nor_streq(const char *a, const char *b) {`
+
+```c
+static int nor_streq(const char *a, const char *b) {
+```
+
+**大小写不敏感的全串比较（不用 libc：这里只需要比较命令名）**
+
+### `static int nor_parse_rd_args(int argc, char *argv[], const char *usage`
+
+```c
+static int nor_parse_rd_args(int argc, char *argv[], const char *usage, uint32 *addr, uint32 *len) {
+```
+
+**把 "read"/"mm" 共用的参数解析出来；失败时已经打印用法**
+
+### `static uint32 nor_kbps10(uint32 bytes, uint32 cyc) {`
+
+```c
+static uint32 nor_kbps10(uint32 bytes, uint32 cyc) {
+```
+
+**0.1 KB/s 单位的吞吐 = 字节数 x 4687500 / CPU 周期（480 MHz 计数）**
+
+### `static int nor_read_bench(uint32 kb) {`
+
+```c
+static int nor_read_bench(uint32 kb) {
+```
+
+**量两条读通道的吞吐，并把同一段数据逐字节对照**
+- `kb`：每个通道读多少 KiB（1..64）
+**返回**：0 = 量完（结论在打印里）
+三个数一起看才有意义：位敲耗时、MM 耗时、memcmp 结果。判据：
+① 两条通路内容相同，否则提速免谈（先把数据对上）；
+② 位敲读数应落在历史量级（约 62 KB/s）——若它自己变了，说明量的
+不是原来那条路（时钟被 "nor clk" 改过、引脚被别的驱动抢走），
+这时两边的数都不能当"提速收益"；
+③ MM 明显更快。三条都成立才叫"读通道换了"。
+
+### `static void nor_dump_pins(void) {`
+
+```c
+static void nor_dump_pins(void) {
+```
+
+**打印 6 根 QSPI 引脚的复用与电平（只读寄存器，不会 fault）**
+
+## board/stm32h743/drvqspi.h
+
+**STM32H743 board level QSPI NOR (W25Q64) - 读 / 写 / 擦**
+证据链的顺序（每一步都留了独立入口，别跳）：
+1) 引脚复用：来自 ST 自家 CubeMX 器件库，PF6/7/10=AF9、PF8/9=AF10、
+PG6=AF10。**同一端口上两个不同的复用号**是这个驱动第一版读全 0
+
+### `#ifndef ARKRTOS_NOR_MM_QUAD #define ARKRTOS_NOR_MM_QUAD      (0u) #end`
+
+```c
+#ifndef ARKRTOS_NOR_MM_QUAD #define ARKRTOS_NOR_MM_QUAD      (0u) #endif
+```
+
+**读通道用不用 4 线（0xEB）：1 = SR2 的 QE 已置位时优先 4 线**
+4 线带宽是 1 线的 4 倍，但它依赖芯片 SR2 的 QE 位（非易失，
+W25Q64 出厂值不定）。本驱动**只读 QE、从不写 SR2**：为了跑快
+去改芯片的写保护配置，等于拿"写不进去"换"读得快"。
+默认 0：先用 1 线把"内存映射这条路本身"立住，4 线是它之上的
+第二次提速，单独一个开关便于 A/B。
+
+### `#define ARKRTOS_NOR_ERR_PARAM   (-1)`
+
+```c
+#define ARKRTOS_NOR_ERR_PARAM   (-1)
+```
+
+**参数非法（空指针 / 长度 0 / 越过 8 MB）**
+
+### `#define ARKRTOS_NOR_ERR_HAL     (-2)`
+
+```c
+#define ARKRTOS_NOR_ERR_HAL     (-2)
+```
+
+**寄存器配置回读不一致，或命令超时（QUADSPI 没有在预期时间内回到非 BUSY）**
+
+### `#define ARKRTOS_NOR_ERR_ID      (-3)`
+
+```c
+#define ARKRTOS_NOR_ERR_ID      (-3)
+```
+
+**读到的 JEDEC ID 不是 W25Q64（0xEF4017）：器件不在、或引脚对不上**
+
+### `#define ARKRTOS_NOR_ERR_STATE   (-4)`
+
+```c
+#define ARKRTOS_NOR_ERR_STATE   (-4)
+```
+
+**还没成功 init 就想读**
+
+### `#define ARKRTOS_NOR_JEDEC_W25Q64  (0x00EF4017u)`
+
+```c
+#define ARKRTOS_NOR_JEDEC_W25Q64  (0x00EF4017u)
+```
+
+**W25Q64 的 JEDEC ID（厂商 0xEF + 类型 0x40 + 容量 0x17 = 8 MiB）**
+
+### `#define ARKRTOS_NOR_SIZE          (8u * 1024u * 1024u)`
+
+```c
+#define ARKRTOS_NOR_SIZE          (8u * 1024u * 1024u)
+```
+
+**W25Q64 容量（字节）**
+
+### `int32 arkrtos_board_nor_init(void);`
+
+```c
+int32 arkrtos_board_nor_init(void);
+```
+
+**起来 QUADSPI 并读一次 JEDEC ID；已 init 过则直接返回上次结果**
+**返回**：0 = 器件应答且 ID 正确；负值为 ARKRTOS_NOR_ERR_x
+> 说明：这个函数会**打印**为什么失败（HAL 返回码、读到的 ID、CR/SR 的值），
+因为"没起来"的所有原因在串口上必须能区分开。
+
+### `int32 arkrtos_board_nor_id(uint32 *jedec);`
+
+```c
+int32 arkrtos_board_nor_id(uint32 *jedec);
+```
+
+**读 JEDEC ID（0x9F，1 线）**
+- `jedec`：收 3 字节，按 (mfr<<16)|(type<<8)|cap 组装
+**返回**：0 = 读到；负值为 ARKRTOS_NOR_ERR_x
+
+### `int32 arkrtos_board_nor_status(uint8 *sr1);`
+
+```c
+int32 arkrtos_board_nor_status(uint8 *sr1);
+```
+
+**读状态寄存器 1（0x05）**
+
+### `int32 arkrtos_board_nor_read(uint32 addr, uint8 *buf, uint32 len);`
+
+```c
+int32 arkrtos_board_nor_read(uint32 addr, uint8 *buf, uint32 len);
+```
+
+**间接读（0x03，1 线地址 1 线数据），不依赖内存映射窗口**
+> 说明：bring-up 阶段先用最慢但最不挑配置的那条读命令：它的成败只说明
+"引脚 + 片选 + 时钟通不通"，不掺 quad 模式/空周期配置的错误。
+
+### `int32 arkrtos_board_nor_mm_read(uint32 addr, uint8 *buf, uint32 len);`
+
+```c
+int32 arkrtos_board_nor_mm_read(uint32 addr, uint8 *buf, uint32 len);
+```
+
+**内存映射读（进 MM 模式读一段再 abort），用于区分"芯片能应答"与**
+"0x90000000 这个窗口能不能用"
+> 说明：这是诊断入口：不管读通道当前选了哪条，它都能单独试一次内存映射。
+
+### `int32 arkrtos_board_nor_read_mode(void);`
+
+```c
+int32 arkrtos_board_nor_read_mode(void);
+```
+
+**当前读通道：0 = 位敲，1 = 内存映射 1 线（0x03），2 = 内存映射 4 线（0xEB）**
+> 说明：具体选到哪一档由启动时的自证结果决定（见 drvqspi.c 的
+nor_select_read_channel）；运行中可以用 shell "nor mmode <0|1|2>" 改。
+
+### `int32 arkrtos_board_nor_write(uint32 addr, const uint8 *buf, uint32 le`
+
+```c
+int32 arkrtos_board_nor_write(uint32 addr, const uint8 *buf, uint32 len);
+```
+
+**写（页编程 0x02）：自动按 256 字节页切分，调用者负责目标已擦**
+**返回**：0 = 成功；负值为 ARKRTOS_NOR_ERR_x
+> 说明：契约与 arkrtos_blk 一致：只能往已擦成 0xFF 的字节写 1→0，
+不擦就写是调用者的 bug，本层不会假装成功（写后由调用者读回比对）。
+
+### `int32 arkrtos_board_nor_erase(uint32 addr, uint32 len);`
+
+```c
+int32 arkrtos_board_nor_erase(uint32 addr, uint32 len);
+```
+
+**擦（扇区擦除 0x20，4 KiB）：addr 与 len 必须 4 KiB 对齐**
+
+### `int32 arkrtos_board_nor_roundtrip(void);`
+
+```c
+int32 arkrtos_board_nor_roundtrip(void);
+```
+
+**写擦往返自检：用最后一个 4 KiB 扇区做擦→空→写→比对→再擦**
+**返回**：0 = 四步全过
+> 说明：**破坏性**：会擦掉 0x7FF000 起的 4 KiB。它不在文件系统卷（0..4 MiB）
+之内，所以正常装配下不会碰到数据。
+
+### `int32 arkrtos_board_nor_last_error(void);`
+
+```c
+int32 arkrtos_board_nor_last_error(void);
+```
+
+**上一次失败的码（0 = 无）；给 shell 与日志用**
+
+### `uint32 arkrtos_board_nor_last_id(void);`
+
+```c
+uint32 arkrtos_board_nor_last_id(void);
+```
+
+**最近一次读到的 JEDEC ID（未读过为 0）**
+
+### `int arkrtos_board_nor_shell_cmd(int argc, char *argv[]);`
+
+```c
+int arkrtos_board_nor_shell_cmd(int argc, char *argv[]);
+```
+
+**Shell 命令 "nor"**
+nor [info | init | id | sr | sr2 | mmode [0|1|2] | speed [KiB] |
+read <hexaddr> [len] | mm <hexaddr> [len] | regs | pins | abort |
+verify | er <addr> | wr <addr> [len]]
+
+## board/stm32h743/drvwdg.c
+
+### `#include "stm32h7xx.h" #include "stm32h7xx_hal.h"   /* __HAL_DBGMCU_FR`
+
+```c
+#include "stm32h7xx.h" #include "stm32h7xx_hal.h"   /* __HAL_DBGMCU_FREEZE_IWDG1() */
+```
+
+**STM32H743 independent watchdog (IWDG1) - see arkrtos_hal.h for the contract**
+Register access only; four registers, no HAL module beyond two
+macros. The IWDG is clocked from the LSI, which this file turns on
+itself, so nothing here depends on the PLL settings or on the
+system clock being correct.
+Board differences from the F427 port, and nothing else changed:
+- the block moved: IWDG1 sits at 0x58004800 (D3/APB1) on H7,
+not at the F4 address 0x40003000;
+- RCC->CSR is used instead of a hard-coded F4 RCC address
+(0x40023874), so the LSION/LSIRDY bits come from the CMSIS
+header of the part actually built;
+- the debug-freeze bit is H7-specific: DBGMCU->APB4FZ1
+DBG_IWDG1, reached through __HAL_DBGMCU_FREEZE_IWDG1()
+rather than a hand-written F4 bit position.
+Two properties shape the code:
+- the counter cannot be stopped once started (short of an option
+byte change), so the decision to start it belongs to the caller
+(ARKRTOS_WDG_ENABLE) and this file never starts it on its own;
+- the LSI is only accurate to about +/- 50%, so the timeout is
+nominal. The kernel guard treats it as "roughly this long", not
+as a deadline it can reason about to the millisecond.
+`@author xw`
+`@date 2026.11.04`
 
 ## kernelsrc/include/arkrtos.h
 
@@ -4744,6 +6513,58 @@ void arkrtos_port_board_init(void);
 
 **板卡硬件初始化**
 初始化CPU协处理器（如FPU）、时钟等
+
+### `void arkrtos_board_console_init(void);`
+
+```c
+void arkrtos_board_console_init(void);
+```
+
+**初始化控制台（8N1 轮询发送）。启动早期调用一次，幂等。**
+
+### `void arkrtos_board_putc(char c);`
+
+```c
+void arkrtos_board_putc(char c);
+```
+
+**轮询发送一个字符（换行自动补 '\r'）**
+
+### `void arkrtos_board_puts(const char *s);`
+
+```c
+void arkrtos_board_puts(const char *s);
+```
+
+**发送一个字符串（不要在 ISR 里打长串）**
+
+### `void arkrtos_board_putu(uint32 value);`
+
+```c
+void arkrtos_board_putu(uint32 value);
+```
+
+**以十进制发送一个无符号整数**
+
+### `void arkrtos_board_puthex(uint32 value);`
+
+```c
+void arkrtos_board_puthex(uint32 value);
+```
+
+**以十六进制发送一个无符号整数（不带 0x 前缀，定宽 8 位）**
+
+### `void arkrtos_board_reboot(void);`
+
+```c
+void arkrtos_board_reboot(void);
+```
+
+**整机复位（**可选能力**）**
+只在板级配置定义 ARKRTOS_PLATFORM_REBOOT_PORT 时被调用：
+Cortex-M 写 AIRCR 就能软复位，用不到它；有专用复位设备的板子
+（RISC-V virt 的 sifive_test、LoongArch 仿真复位）在这里落地。
+没定义该宏的板子不必实现，内核也不会引用（调用点已条件编译）。
 
 ### `void arkrtos_port_irq_init(void);`
 
@@ -14797,30 +16618,6 @@ static int32 arkrtos_installer_pump(int32 dev) {
 先用 4 字节窗口匹配魔数，不匹配则逐字节左移继续找，
 因此串口上混杂的杂散字节会被自动跳过。
 达到空转上限时**保留已收字节**直接返回，由调用方让出 CPU 后继续。
-
-## kernelsrc/src/arkrtos_ldrv_gpio_mxc.c
-
-**首个「Linux 驱动源码级移植」驱动：i.MX6UL GPIO 控制器（gpio-mxc）**
-这份驱动**按 Linux 驱动的写法**写：`platform_driver` + `probe()` +
-`gpio_chip` 回调 + `readl/writel` + `devm_*` + `of_match_table`。
-它一行都不依赖 Lark 私有 API —— 只有在 `kernelsrc/linuxshim/` 那一
-
-### `static int mxc_gpio_get(struct gpio_chip *chip, unsigned offset) {`
-
-```c
-static int mxc_gpio_get(struct gpio_chip *chip, unsigned offset) {
-```
-
-**读引脚电平**
-**读 DR，不读 PSR**，这是一处有意的、写明的偏离：Linux 的
-`drivers/gpio/gpio-mxc.c` 读 PSR，但 QEMU 的 imx.gpio 模型只在
-外部驱动 pad 时更新 PSR，**不把内部输出回灌进 PSR**（实测：
-GDIR=0x20/DR=0x20 之后 PSR 仍是 0）——照 Linux 读 PSR，输出电平
-在仿真里永远读回 0，任何"输出后读回"的判据都只能是假绿或假红。
-而按 RM 32.5.1，DR 的读是**方向相关**的：输出时读回写入值、输入
-时读回 pad 状态（等于 PSR），所以读 DR 在硅片上与读 PSR 等价，
-在 QEMU 上又能真的看到输出电平。代价写清楚：DR 看不到外部把线
-拉反（那正是 PSR 比 DR 强的地方），本档不假装有那个能力。
 
 ## kernelsrc/src/arkrtos_linux_abi.c
 
