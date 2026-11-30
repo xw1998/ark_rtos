@@ -28,9 +28,17 @@
 *             「FIQ 打断用户代码且该代码正用 r8-r12」这一情形不被支持
 *             （本 port 不用 FIQ：GIC group0 在 QEMU 上按 nIRQ 送）。
 *
-*          4) **返回地址的修正只对中止类异常成立**（ARM 状态：取指/数据
-*             中止的 LR 指向「出错指令 + 8」，减 4 才是出错指令 + 4）。
-*             IRQ / FIQ / SVC 的 LR 已经指向下一条指令，一个字都不许减。
+*          4) **返回地址的修正（fixlr）按异常类分别取值**：ARMv7-A32 在进入
+*             同步异常时把 LR 记成「首选返回地址 + 4」—— 对取指/数据中止，
+*             它是「出错指令 + 8」（首选返回地址已越过出错指令 4 字节）；对
+*             IRQ/FIQ/UNDEF/RESERVED，它是「被打断指令 + 4」。因此要得到
+*             「出错/被打断那条指令」，UNDEF/PABT/RESERVED/IRQ/FIQ 都要减 4，
+*             只有 DABT 减 8。SVC 例外：同模式手工构造帧，LR 已经是「下一条」，
+*             不减（fixlr=0，配 arkrtos_port_svc_restart() 的 PC-=4 自洽）。
+*             **历史坑**：本 port 曾把 IRQ 也按 0 处理，于是每次节拍的 rfeia
+*             都把 PC 送回「被打断指令 + 4」，跳过了被中断指令的下一条 ——
+*             表现为一段大 memcpy 在 64K 处被截断、关中断即正常（证据链见
+*             docs/QEMU模拟器验证与移植.md §26）。
 *
 *          5) **User 模式需要两个栈**。A-profile 的 r13 按模式分 bank：
 *             User 的 r13_usr 与 SVC 的 r13_svc 是两个物理寄存器。任务
@@ -163,7 +171,8 @@ a7_vectors:
  * @param fixlr  要把 LR 回退多少字节才是「出错的那条指令」：ARMv7 A32 的
  *               同步异常在进入时把 LR 记成「首选返回地址 + 4」，唯一的例外是
  *               数据中止记的是 +8。所以：
- *                 UNDEF/PABT/RESERVED → 4，DABT → 8，IRQ/FIQ/SVC/RESET → 0
+ *                 UNDEF/PABT/RESERVED → 4，DABT → 8，IRQ/FIQ → 4（LR=被打断
+ *                 指令+4，减 4 才对得上）；SVC/RESET → 0（同模式手工构造）
  *               （帧里的 PC 只用于取证与重启，不从它续跑，但取证的地址必须
  *               是真正出错那条，否则会把人引到 +4 的下一条指令上去）。
  *
@@ -294,8 +303,8 @@ a7_vectors:
     A7_TRAP_XMODE a7_pabt_trap,     A7_TRAP_PABT,     4
     A7_TRAP_XMODE a7_dabt_trap,     A7_TRAP_DABT,     8
     A7_TRAP_XMODE a7_reserved_trap, A7_TRAP_RESERVED, 4
-    A7_TRAP_XMODE a7_irq_trap,      A7_TRAP_IRQ,      0
-    A7_TRAP_XMODE a7_fiq_trap,      A7_TRAP_FIQ,      0
+    A7_TRAP_XMODE a7_irq_trap,      A7_TRAP_IRQ,      4
+    A7_TRAP_XMODE a7_fiq_trap,      A7_TRAP_FIQ,      4
     A7_TRAP_LOCAL a7_reset_trap,    A7_TRAP_RESET,    0
 
 /* 首次进入用户态不再需要专用 trampoline（2026-11-29 删）：

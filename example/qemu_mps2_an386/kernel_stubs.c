@@ -28,8 +28,11 @@
 
 /* 编译期护栏：一旦将来在这些板级档位里打开了对应功能，本文件必须改写，
  * 不允许「开关开了但实现还是桩」这种假绿状态存在。 */
-#if (ARKRTOS_USE_FS != 0) || (ARKRTOS_USE_VFS != 0)
-#error "kernel_stubs.c: FS/VFS 已启用，请改用 kernelsrc/src/arkrtos_fs.c 的真实现"
+/* VFS 单独打开（FS=0、VFS=1，如 LX 档的 ramfs 命名空间）不需要删本文件的桩：
+ * 这里的桩是 flash/shell 的，VFS 本身不引用它们；arkrtos_fs 的真实现
+ * （kernelsrc/src/arkrtos_fs.c）无条件在编译单里，FS 开了才会和桩冲突。 */
+#if (ARKRTOS_USE_FS != 0)
+#error "kernel_stubs.c: FS 已启用，请改用 kernelsrc/src/arkrtos_fs.c 的真实现"
 #endif
 #if (ARKRTOS_USE_SHELL != 0)
 #error "kernel_stubs.c: SHELL 已启用，请删除 arkrtos_shell_* 桩并写实现"

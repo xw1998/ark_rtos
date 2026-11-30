@@ -35,10 +35,18 @@
 #include "arkrtos_mpu.h"        /* 分页后端抽象层：space/帧池读数（PAGING 自证探针用） */
 #include "arkrtos_a7_platform.h" /* arkrtos_port_svc_user_count() 的声明 */
 #include "arkrtos_ushell.h"     /* arkrtos_shell_print()：用户任务的控制台通道 */
+#if (ARKRTOS_USE_LINUX_ABI == 1)
+#include "arkrtos_vfs.h"        /* LX 演示：ramfs 落盘 + 按路径装载 */
+#include "arkrtos_elf.h"
+#include "linux_hello_arm_blob.h" /* 夹具由 Makefile 在构建时生成（LX=1 才有） */
+#endif
 
 /* A-profile 的软件帧是 64 字节整帧（16 字），一个任务 2 KB 与其它 QEMU 目标
  * 同档，避免"换个目标就换一套余量"的口径漂移。 */
 #define TASK_STACK_WORDS     512u
+/* LX 演示任务要穿过 VFS 读路径与 ELF 装载器两层调用，比纯打印任务深，
+ * 给 6 KB（1.5K words）。 */
+#define LX_STACK_WORDS       1536u
 #define IDLE_STACK_WORDS     512u
 
 static uint32 s_stack_a[TASK_STACK_WORDS];
@@ -56,6 +64,9 @@ static uint32 s_stack_f[TASK_STACK_WORDS];
  * 判据），只用来压「任务切换时 s0-s31 是否原样交接」。 */
 static uint32 s_stack_v[TASK_STACK_WORDS];
 static uint32 s_stack_w[TASK_STACK_WORDS];
+#endif
+#if (ARKRTOS_USE_LINUX_ABI == 1)
+static uint32 s_stack_lx[LX_STACK_WORDS];
 #endif
 static uint32 s_idle_stack[IDLE_STACK_WORDS];
 
@@ -688,6 +699,203 @@ static void a7pg_probe(void)
 
 #endif /* ARKRTOS_USE_PAGING */
 
+#if (ARKRTOS_USE_LINUX_ABI == 1)
+/* ============================================================
+ * LX 演示：Linux 可执行文件走真实装载路径
+ * @details 四步、四条读数，缺一不可：
+ *   1) arkrtos_vfs_init()        -> 命名空间（/ = ramfs）站起来；
+ *   2) arkrtos_vfs_write_file()  -> 把夹具 ELF 写进 /self.elf；
+ *   3) arkrtos_elf_exec()        -> 按路径装载并起降权任务；
+ *   4) 等程序自己 exit_group，核对空间/退出码读数。
+ * 程序本身只发 ARM EABI 的 Linux 号（见 elf/linux_hello_arm.c），
+ * 所以 `[LX] PASS` 能出现在串口上，就说明「可执行文件 + 系统调用号表
+ * + 用户内存拷贝 + 分页窗口」四段同时是通的。
+ * ============================================================ */
+#define LX_PATH      "/self.elf"
+#define LX_WAIT_MS   20000u
+#define LX_POLL_MS   50u
+
+static void task_lx(void)
+{
+    arkrtos_elf_info_t info;
+    char *argv[2];
+    int32 rc;
+    uint32 waited = 0u;
+    uint32 running;
+
+    rc = arkrtos_vfs_init();
+    arkrtos_board_puts("[LX] vfs rc=");
+    arkrtos_board_putu((uint32)rc);
+    arkrtos_board_puts("\n");
+
+    {
+        uint32 c = ARKRTOS_ENTER_CRITICAL();
+        rc = arkrtos_vfs_write_file(LX_PATH, ark_example_linux_hello_arm,
+                                    (uint32)ARK_EXAMPLE_LINUX_HELLO_ARM_LEN);
+        ARKRTOS_EXIT_CRITICAL(c);
+    }
+
+    arkrtos_board_puts("[LX] write rc=");
+    arkrtos_board_putu((uint32)rc);
+    arkrtos_board_puts(" len=");
+    arkrtos_board_putu((uint32)ARK_EXAMPLE_LINUX_HELLO_ARM_LEN);
+    arkrtos_board_puts("\n");
+
+    if (rc < 0)
+    {
+        return;
+    }
+
+    argv[0] = (char *)"self.elf";
+    argv[1] = (char *)0;
+    rc = arkrtos_elf_exec(LX_PATH, 1, argv);
+    arkrtos_board_puts("[LX] exec rc=");
+    arkrtos_board_putu((uint32)rc);
+    arkrtos_board_puts("\n");
+
+    if (rc != 0)
+    {
+        return;
+    }
+
+    info.entry = 0u;
+    info.bytes = 0u;
+    info.segs = 0u;
+    info.argc = 0u;
+    info.sp = 0u;
+    info.stack_size = 0u;
+    info.task = 0;
+    info.dynamic = 0u;
+    info.interp_base = 0u;
+    info.interp_entry = 0u;
+    info.upcall_base = 0ul;
+    info.stub_va = 0ul;
+    info.upcall_sp = 0ul;
+#if (ARKRTOS_USE_EXIT_CODE == 1)
+    info.exit_code = 0;
+    info.exit_code_set = 0u;
+#endif
+    rc = arkrtos_elf_info(&info);
+
+    /* 装载回读（证据行）：切到装载所用的空间，直接读窗口里的
+     * 头部字和入口字。两个读数都非 0 才说明「镜像真的落进了这块
+     * 帧」；它和「程序能跑起来」是两条独立判据，出问题时能立刻
+     * 分出是「没写进去」还是「写进去了但切表没落地」。 */
+    {
+        uint32 sp_last = (uint32)arkrtos_elf_last_space();
+        uint32 sp_cur  = arkrtos_paging_space_current();
+        uint32 wva     = (uint32)arkrtos_paging_window_va();
+        uint32 at_base = 0u;
+        uint32 at_entry = 0u;
+        int32  act_rc  = -1;
+
+        if (sp_last >= 0)
+        {
+            act_rc = (int32)arkrtos_paging_space_activate(sp_last);
+            at_base = *(volatile uint32 *)(unsigned long)wva;
+            if (info.entry >= (uint32)ARKRTOS_ELF_WINDOW_BASE)
+            {
+                at_entry = *(volatile uint32 *)(unsigned long)
+                           (wva + (info.entry - (uint32)ARKRTOS_ELF_WINDOW_BASE));
+            }
+            (void)arkrtos_paging_space_activate(sp_cur);
+        }
+
+        {
+            uint32 fpa = arkrtos_paging_space_frame(0u);
+            arkrtos_board_puts("[LX] pa=");
+            arkrtos_board_puthex(fpa);
+            arkrtos_board_puts(" ph0=");
+            arkrtos_board_puthex((fpa != 0u) ? *(volatile uint32 *)(unsigned long)fpa : 0u);
+            arkrtos_board_puts(" ph56c=");
+            arkrtos_board_puthex((fpa != 0u) ? *(volatile uint32 *)(unsigned long)(fpa + 0x56Cu) : 0u);
+            arkrtos_board_puts(" bytes=");
+            arkrtos_board_putu((uint32)info.bytes);
+            arkrtos_board_puts(" segs=");
+            arkrtos_board_putu((uint32)info.segs);
+            arkrtos_board_puts(" sp=");
+            arkrtos_board_puthex((uint32)info.sp);
+            arkrtos_board_puts("\n");
+        }
+        {
+            uint32 lppn = 0u;
+            uint32 lps = 0u;
+            uint32 lok;
+            (void)arkrtos_paging_space_activate(sp_last);
+            lok = (uint32)arkrtos_port_paging_lookup((unsigned long)wva, 0, &lppn, &lps);
+            arkrtos_board_puts("[LX] walk ok=");
+            arkrtos_board_putu(lok);
+            arkrtos_board_puts(" pa=");
+            arkrtos_board_puthex(lppn);
+            arkrtos_board_puts(" ps=");
+            arkrtos_board_puthex(lps);
+            arkrtos_board_puts("\n");
+            (void)arkrtos_paging_space_activate(sp_cur);
+        }
+
+        arkrtos_board_puts("[LX] win cur=");
+        arkrtos_board_putu(sp_cur);
+        arkrtos_board_puts(" last=");
+        arkrtos_board_putu(sp_last);
+        arkrtos_board_puts(" act=");
+        arkrtos_board_putu((uint32)act_rc);
+        arkrtos_board_puts(" va=");
+        arkrtos_board_puthex(wva);
+        arkrtos_board_puts(" first=");
+        arkrtos_board_puthex(at_base);
+        arkrtos_board_puts(" entry@");
+        arkrtos_board_puthex(info.entry);
+        arkrtos_board_puts("=");
+        arkrtos_board_puthex(at_entry);
+        arkrtos_board_puts("\n");
+    }
+
+    running = (uint32)arkrtos_elf_running();
+    while ((running != 0u) && (waited < LX_WAIT_MS))
+    {
+        arkrtos_task_wait_internal(LX_POLL_MS);
+        waited += LX_POLL_MS;
+        running = (uint32)arkrtos_elf_running();
+    }
+
+    /* 退出码只在「任务死了、TCB 还没被复用」的那一次观察里被 elf_slot_live()
+     * 取进 s_elf_info；上面那份 info 是装载时的快照，没有退出码。这里重读一次，
+     * 否则 exit_set 永远是 0，门禁无法证明退出码。 */
+#if (ARKRTOS_USE_EXIT_CODE == 1)
+    (void)arkrtos_elf_info(&info);
+#endif
+
+    arkrtos_board_puts("[LX] done rc=");
+    arkrtos_board_putu((uint32)rc);
+    arkrtos_board_puts(" waitms=");
+    arkrtos_board_putu(waited);
+    arkrtos_board_puts(" running=");
+    arkrtos_board_putu(running);
+    arkrtos_board_puts(" task=");
+    arkrtos_board_putu((uint32)((info.task > 0) ? info.task : 0));
+    arkrtos_board_puts(" bytes=");
+    arkrtos_board_putu((uint32)info.bytes);
+    arkrtos_board_puts(" segs=");
+    arkrtos_board_putu((uint32)info.segs);
+    arkrtos_board_puts(" spaces=");
+    arkrtos_board_putu((uint32)arkrtos_elf_space_count());
+    arkrtos_board_puts(" last=");
+    arkrtos_board_putu((uint32)arkrtos_elf_last_space());
+#if (ARKRTOS_USE_EXIT_CODE == 1)
+    arkrtos_board_puts(" exit_set=");
+    arkrtos_board_putu((uint32)info.exit_code_set);
+    arkrtos_board_puts(" exit=");
+    arkrtos_board_putu((uint32)info.exit_code);
+#endif
+    arkrtos_board_puts("\n");
+
+    for (;;)
+    {
+        arkrtos_task_wait_internal(1000u);
+    }
+}
+#endif /* ARKRTOS_USE_LINUX_ABI */
+
 static void arkrtos_start_idle(void)
 {
     uint32 sp = (uint32)(&s_idle_stack[IDLE_STACK_WORDS]);
@@ -728,6 +936,9 @@ int main(void)
 #if (ARKRTOS_USE_PRIV == 1) && (ARKRTOS_USE_A7_FPU == 1)
     int32 id_v;
     int32 id_w;
+#endif
+#if (ARKRTOS_USE_LINUX_ABI == 1)
+    int32 id_lx;
 #endif
 
     arkrtos_port_board_init();
@@ -770,6 +981,11 @@ int main(void)
     /* 浮点夹具：两个特权任务，优先级排在用户任务之后，让用户态读数先稳定。 */
     id_v = arkrtos_task_register(task_v, s_stack_v, sizeof(s_stack_v), 14u, 0u);
     id_w = arkrtos_task_register(task_w, s_stack_w, sizeof(s_stack_w), 15u, 0u);
+#endif
+#if (ARKRTOS_USE_LINUX_ABI == 1)
+    /* LX 演示任务排在最后：先让 A/B/U/F/V/W 的读数稳定，再走文件系统与装载器。
+     * 装载出来的用户程序自己占一个地址空间（共 ARCH_PAGING_APPS_MAX 个）。 */
+    id_lx = arkrtos_task_register(task_lx, s_stack_lx, sizeof(s_stack_lx), 16u, 0u);
 #endif
 
 #if (ARKRTOS_USE_PRIV == 1)
@@ -825,6 +1041,10 @@ int main(void)
 #if (ARKRTOS_USE_PRIV == 1) && (ARKRTOS_USE_A7_USER_FAULT == 1)
     arkrtos_board_puts(" task_f=");
     arkrtos_board_putu((uint32)id_f);
+#endif
+#if (ARKRTOS_USE_LINUX_ABI == 1)
+    arkrtos_board_puts(" task_lx=");
+    arkrtos_board_putu((uint32)id_lx);
 #endif
     arkrtos_board_puts(" sem=");
     arkrtos_board_putu((uint32)s_sem);

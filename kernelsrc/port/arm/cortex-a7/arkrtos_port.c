@@ -475,6 +475,20 @@ static uint32 s_trap_stack_pool[ARKRTOS_TASK_MAX_NUM][A7_TRAP_STACK_WORDS]
     __attribute__((aligned(8)));
 static uint32 s_trap_stack_idle[A7_TRAP_STACK_WORDS] __attribute__((aligned(8)));
 
+/* 用户任务（非特权）的**内核异常帧专用落点**：与用户栈、C 异常栈三者分开。
+ * 背景：本 port 的异常帧固定落在「r13_svc - 72」。非 ELF 的用户任务里用户 sp
+ * 就取帧基址（帧基址以上用户不碰），不冲突；但 ELF 程序的用户 sp = argv 起点
+ * = 任务栈顶，帧就压在用户栈顶 72 字节上，两者互相踩（见 a7_first_entry_fixup
+ * 的注释）。ELF 用户任务的帧搬到这里以后，r13_svc 由 A7_EXIT 从区基址恢复
+ * （区基址 + 72），此后的 SVC/IRQ 都在本区重建帧，再不碰用户栈。
+ * 每任务一块、静态分配：跨切换稳定（activate 记的就是这块地址），互不复用。
+ * 只在 MMU_PER_TASK=0 档用到（MMU 档用户栈已搬到用户页尾、与内核帧天然
+ * 分开），MMU 档不定义，免得 -Werror 报未用变量。 */
+#if (ARKRTOS_USE_MMU_PER_TASK == 0)
+static uint32 s_a7_user_frame[ARKRTOS_TASK_MAX_NUM][A7_FRAME_WORDS]
+    __attribute__((aligned(8)));
+#endif
+
 /* 入口宏直接读这个指针（见 arkrtos_context.S）。默认 idle 块。 */
 uint32 *a7_trap_stack_cur = &s_trap_stack_idle[A7_TRAP_STACK_WORDS];
 
@@ -975,9 +989,36 @@ uint32 *a7_switch_inline(uint32 *frame);
  * 调它）。默认 1 = 内核态：任何没走激活路径的恢复都不能被误降权。 */
 static uint32 s_next_is_priv = 1u;
 
+/* 「这条任务第一次进用户态时，用户 sp 用哪个值」：由装载器通过
+ * arkrtos_port_set_boot_user_sp() 交接（见 arkrtos_elf.h）。0 = 没交接，
+ * 沿用本 port 自己的首入规则（帧基址 / MMU_PER_TASK 的用户页尾）。
+ * 为什么按任务号记、而不是「一次性全局」：装载器可能同时为两条任务做
+ * 交接（两次 ELF 装载落在两个空间里），任一方起跑时都要拿到自己那一份。 */
+static uint32 s_a7_boot_user_sp[ARKRTOS_TASK_MAX_NUM];
+
+int32 arkrtos_port_set_boot_user_sp(int32 task_id, unsigned long sp)
+{
+    /* 只接受「能落到本任务栈区间里」的值：sp 是用户栈顶，必须 8 字节对齐
+     * （帧长 72 也是 8 的倍数，任何非对齐值都意味着调用方算错了）。
+     * 这里不做区间检查 —— 任务刚注册时 stack_top/stack_bottom 由内核写好，
+     * 但那属于内核的账本，port 读它反而把边界责任摊到两边；区间校验放在
+     * 真正的使用点 a7_first_entry_fixup() 里做，一处判定。 */
+    if((task_id <= 0) || ((uint32)task_id > (uint32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return -1;
+    }
+    if((sp == 0UL) || ((sp & 7UL) != 0UL))
+    {
+        return -1;
+    }
+    s_a7_boot_user_sp[task_id - 1] = (uint32)sp;
+    return 0;
+}
+
 /**
 * @brief 首入改写：把一个「还没跑过」的任务帧改成该跑的样子
 * @param p_next 即将恢复的帧
+* @param tid    这条帧属于哪个任务（>0）；装载器可能给它交接了用户 sp
 * @return 同一个帧指针（就地改写）
 * @details stack_init() 造的帧在保留字里带着 A7_BOOT_MAGIC，表示「这个任务
 *          一次都没跑过」。此刻若它应当跑用户态，就**只改帧本身**：把字 13
@@ -999,7 +1040,7 @@ static uint32 s_next_is_priv = 1u;
 *          从 entry 起跑、第一次 push 就写 0xFFFFFFF8 数据中止，然后无限重启。
 *          改成「帧里写死用户栈顶」后，恢复路径不再依赖任何寄存器约定。
 */
-static uint32 *a7_first_entry_fixup(uint32 *p_next)
+static uint32 *a7_first_entry_fixup(uint32 *p_next, int32 tid)
 {
     if(p_next == 0)
     {
@@ -1032,7 +1073,47 @@ static uint32 *a7_first_entry_fixup(uint32 *p_next)
             p_next[A7_FR_USP] = (uptop != 0u) ? uptop : (uint32)(unsigned long)p_next;
         }
 #else
-        p_next[A7_FR_USP]  = (uint32)(unsigned long)p_next;
+        /* 装载器交接过的用户 sp 优先（ELF 程序：sp = argv 区起点，sp[0] 是
+         * argc）；没有交接时退回帧基址 —— 那是「用户栈与内核帧共用一段
+         * 生长区」的老行为，不带 ELF 的构建逐字节不变。
+         *
+         * 为什么必须优先用它：本 port 的陷阱帧固定在「任务栈顶 - 72」（
+         * A7_TRAP_LOCAL 用进来的 SVC sp 建帧），帧基址 = 栈顶 - 72。用户
+         * sp 若取帧基址，程序第一条 `ldr r0,[sp]` 读的就是帧里的 r0 槽
+         * （stack_init 填 0）—— Linux crt 会得到 argc = 0（实测）。
+         *
+         * 区间校验放在这里：交接值是「装载时算的」，而任务槽会复用，
+         * 只有用它自己的栈区间能反驳「这是上一条任务的遗留值」的才用。 */
+        if((tid > 0) && ((uint32)tid <= (uint32)ARKRTOS_TASK_MAX_NUM) &&
+           (s_a7_boot_user_sp[tid - 1] != 0u) &&
+           ((unsigned long)s_a7_boot_user_sp[tid - 1] >
+            (unsigned long)arkrtos_task_table[tid - 1].stack_bottom) &&
+           ((unsigned long)s_a7_boot_user_sp[tid - 1] <= arkrtos_task_table[tid - 1].stack_top))
+        {
+            /* ELF 程序：用户 sp = argv 起点，[argv_start, win_top) 是参数区，
+             * [stack_bottom, argv_start) 是用户栈。此时用户 sp == 任务栈顶，
+             * 而本 port 的异常帧固定落在「r13_svc - 72」= 任务栈顶 - 72，两者
+             * 在栈顶 72 字节上重叠：用户第一条 push 就压在帧上，反过来每次
+             * SVC 重建的帧又把用户栈顶保存的返回地址踩成帧里的 CPSR
+             * （实测 lx_main 的保存 LR@栈顶-4 被写成 0x60000010，`return` 时
+             * 以该地址取指中止）。根治办法：把「内核异常帧」搬进专用区
+             * s_a7_user_frame[tid]，用户栈 / 内核帧 / C 异常栈三者彻底分开。
+             * 搬走后 A7_EXIT 用新帧基址恢复 r13_svc（= 区基址 + 72），此后
+             * 的 SVC / IRQ 都在专用区重建帧，永不碰用户栈。 */
+            uint32 *p_uf = &s_a7_user_frame[tid - 1][0];
+            uint32  k;
+
+            for(k = 0u; k < A7_FRAME_WORDS; k++)
+            {
+                p_uf[k] = p_next[k];
+            }
+            p_uf[A7_FR_USP] = s_a7_boot_user_sp[tid - 1];
+            p_next = p_uf;
+        }
+        else
+        {
+            p_next[A7_FR_USP] = (uint32)(unsigned long)p_next;
+        }
 #endif
         p_next[A7_FR_LR]   = p_next[A7_FR_PC];
         p_next[A7_FR_CPSR] = 0x00000010u;   /* User、ARM、I/F 开 */
@@ -1185,7 +1266,7 @@ uint32 *a7_switch_inline(uint32 *frame)
 
     /* 首入改写共用 a7_first_entry_fixup()：trap 出口结算也调它，两条路径
      * 才不会一条改一条不改（见函数注释）。 */
-    return a7_first_entry_fixup((uint32 *)next_sp);
+    return a7_first_entry_fixup((uint32 *)next_sp, arkrtos_current_task_id);
 }
 
 /**
@@ -2077,7 +2158,7 @@ uint32 *a7_trap_c(uint32 *frame, uint32 kind)
     }
 #endif
 
-    frame = a7_first_entry_fixup(frame);
+    frame = a7_first_entry_fixup(frame, arkrtos_current_task_id);
     return frame;
 }
 

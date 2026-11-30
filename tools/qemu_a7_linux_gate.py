@@ -1,0 +1,589 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""i.MX6ULL（Cortex-A7）**Linux 可执行文件档**门禁：ELF 装载 + Linux 系统调用 ABI。
+
+为什么需要这一道
+----------------
+`imx6ul-kernel` 证明调度 / SVC / 每任务表；`imx6ul-paging` 证明分页后端把 App
+窗口整段换成 4 KB 页。这两档都**没有**把「文件 → 装载 → 绑定空间 → 用户态取指 →
+Linux 系统调用 → 退出码回收」这条整链路跑通。这一档（`LX=1`）才是：
+
+  1) `arkrtos_vfs_init()` 起命名空间（/ = ramfs），
+  2) 把夹具 ELF 写进 `/self.elf`（ramfs），
+  3) `arkrtos_elf_exec()` 按路径装载：段写进帧池、绑到新空间、起降权任务，
+  4) 程序以 ARM EABI 用户态发 `svc`，走 `arkrtos_linux_abi.c` 的号表，
+  5) 程序 `exit` 后退回内核，退出码被 `elf_slot_live()` 观察并收进 `s_elf_info`。
+
+这条链路上每一段都能「看着没崩、其实是错的」：
+
+  * ramfs 的 `pos/size` 若还是 16 位，写 67 KB 的文件会在 64 KB 处截断（历史
+    坑：memcpy 大文件在 64K 处停）→ 装载器读到半截镜像；
+  * 装载器不把窗口 VA 绑到新空间，切表后取指就 DABT；
+  * `e_machine` 若不是 40（EM_ARM），ARM 程序会被当成「不是给这台机器」拒掉；
+  * 用户栈顶与内核异常帧若共用一个地址，每次 SVC 建帧都会把 `lx_main` 保存的
+    返回地址踩坏 → `[LX] PASS` 后跳到一个垃圾 PC 循环（历史坑：`pc==psr==
+    0x60000010`）。修法是把每任务的 18 字内核帧搬进专用区 `s_a7_user_frame`；
+  * 退出码只有「任务死了、TCB 未复用」的那一次观察才落进 `s_elf_info`，装载
+    时那份 `info` 快照读不到，`exit_set` 恒为 0。
+
+所以判据不只看 `[LX] PASS`，而是把每一行读数逐条对账：
+
+  [LX] vfs rc=0
+  [LX] write rc=0 len=<ELF 文件字节数>
+  [LX] exec rc=0
+  [LX] pa=<hex> ph0=<hex> bytes=<n> segs=<n> sp=<hex>      （段真落进帧）
+  [LX] walk ok=1 pa=<hex> ps=0000000C                      （4 KB 小页翻译）
+  [LX] win cur=<n> last=<n> act=0 va=<win_base> first=<hex> entry@<hex>=<hex>
+  [LX] hello from Linux ARM EABI, argc=1 argv0=self.elf    （用户态真跑了）
+  [LX] uname sysname=ArkRTOS
+  [LX] main-finish
+  [LX] PASS pid=<n> sec=<n>
+  [LX] done rc=0 waitms=<n> running=0 task=<n> bytes=<n> segs=<n> spaces=<n>
+       last=<n> exit_set=1 exit=0
+
+期望值从 `board/imx6ull_100ask/arkrtos_board_config.h` 的几何求出：
+  - `win_base`   = ARKRTOS_A7_PG_WIN_BASE（0x40000000）
+  - `win_size`   = ARKRTOS_A7_PG_WIN_SIZE（4 MB）
+  - `sp_expected` = (win_base + win_size - ARGV_SIZE) & ~0xF
+    其中 ARGV_SIZE / STACK_SIZE 是 `arkrtos_elf.c` 的内核默认（16 KB / 32 KB），
+    见 `elf_window_layout()`。
+  - `len_expected` = 构建产物 `$(BUILD)/linux_hello_arm.elf` 的真实字节数。
+
+边界
+----
+- QEMU 是 L2 载体（`docs/验证载体分级.md`）。
+- 夹具是**静态** ELF：没有动态链接、fork、mmap 真语义、ARM sigcontext；
+  这些在 `docs/欠账盘点.md` 里单列，不在这一档判。
+- 这一档强制 `PAGING=1`：ELF 窗口 VA 只被分页后端映射；无分页时写窗口就是
+  写空洞（数据中止）。`PAGING=1` 与 `MMU_PER_TASK=1` 互斥，故 MMU=0。
+
+用法
+----
+    py -3 tools/qemu_a7_linux_gate.py
+    py -3 tools/qemu_a7_linux_gate.py --qemu "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-arm.exe"
+    py -3 tools/qemu_a7_linux_gate.py --toolchain "D:/env/tools/gnu_gcc/arm_gcc/bin" --keep
+
+退出码 0 = 全过；1 = 缺工具链、编译失败、读数不符、自检没抓住坏日志。
+缺工具链或 QEMU 一律 FAIL，不跳过 —— 跳过会把「没验」写成「通过」。
+"""
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+
+MAKEFILE = "example/qemu_imx6ull_ark/Makefile"
+BUILD_REL = os.path.join("build", "qemu_imx6ull_ark_lx")
+ELF_REL = os.path.join(BUILD_REL, "ark_imx6ull_kernel.elf")
+FIXTURE_REL = os.path.join(BUILD_REL, "linux_hello_arm.elf")
+
+BOARD_HDR = os.path.join("board", "imx6ull_100ask", "arkrtos_board_config.h")
+
+# `arkrtos_elf.c` 的内核默认几何（elf_window_layout）。
+ELF_ARGV_SIZE = 16 * 1024
+ELF_STACK_SIZE = 32 * 1024
+
+# ELF 头第一段的第一条指令（push {r4,r5,r6,r7,lr}）——ARM EABI 静态镜像的
+# 稳定指纹；比「非 0」更严，能分辨「窗口里是别的东西」。
+ELX_FIRST_INSN = 0xE92D40F0
+# 4 KB 小页的 page-size 编码（A7PG 里 PS_4K）。
+PS_4K = 0x0C
+
+DEFAULT_ARMGCC = "D:/env/tools/gnu_gcc/arm_gcc/bin"
+QEMU_CANDIDATES = (
+    "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-arm.exe",
+    "C:/Program Files/qemu/qemu-system-arm.exe",
+)
+
+MACHINE = "mcimx6ul-evk"
+CPU = "cortex-a7"
+ICOUNT = "shift=3"
+# 程序跑完 exit 后内核停在 task_lx 的 1 s 等待里；60 s 足够且留足余量。
+RUN_SECONDS = 60
+
+FAILURES = []
+
+
+def ok(detail, tag="imx6ul-linux"):
+    print("ok   %-18s %s" % (tag, detail))
+
+
+def bad(detail, tag="imx6ul-linux"):
+    FAILURES.append("%s: %s" % (tag, detail))
+    print("FAIL %-18s %s" % (tag, detail))
+
+
+def find_qemu(explicit):
+    if explicit:
+        return explicit if os.path.isfile(explicit) else None
+    for cand in QEMU_CANDIDATES:
+        if os.path.isfile(cand):
+            return cand
+    return shutil.which("qemu-system-arm")
+
+
+def find_gcc(toolchain):
+    exe = "arm-none-eabi-gcc" + (".exe" if os.name == "nt" else "")
+    cand = os.path.join(toolchain, exe)
+    if os.path.isfile(cand):
+        return toolchain
+    return None
+
+
+def _header_num(text, name):
+    """从板级头里取 `#define NAME <算术表达式>` 的值；支持十六进制（0x…）。
+
+    只允许数字 / 十六进制 / 乘 / 括号；宏别名（如 `ARKRTOS_ELF_WINDOW_BASE
+    ARKRTOS_A7_PG_WIN_BASE`）会因含字母标识符而 eval 失败，返回 None —— 调用
+    方应改用底层那个纯数值宏。
+    """
+    m = re.search(r"#define\s+%s\s+([0-9a-fA-FxXuU()*+ \t]+)" % re.escape(name),
+                  text)
+    if not m:
+        return None
+    expr = m.group(1).strip()
+    expr = expr.replace("u", "").replace("U", "").replace(" ", "").replace("\t", "")
+    if not expr or not re.fullmatch(r"[0-9a-fA-FxX()*+]+", expr):
+        return None
+    try:
+        return int(eval(expr, {"__builtins__": {}}, {}))
+    except Exception:
+        return None
+
+
+def load_geometry():
+    """从板级头求期望几何；取不到就返回 None（门禁直接判红，不猜）。"""
+    path = os.path.join(ROOT, BOARD_HDR)
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return None
+    win_base = _header_num(text, "ARKRTOS_A7_PG_WIN_BASE")
+    win_size = _header_num(text, "ARKRTOS_A7_PG_WIN_SIZE")
+    spaces = _header_num(text, "ARKRTOS_PAGING_APPS_MAX")
+    if not win_base or not win_size or not spaces:
+        return None
+    if win_size <= ELF_ARGV_SIZE + ELF_STACK_SIZE:
+        return None
+    sp_expected = (win_base + win_size - ELF_ARGV_SIZE) & ~0xF
+    return {
+        "win_base": win_base,
+        "win_size": win_size,
+        "sp_expected": sp_expected,
+        "spaces": spaces,
+    }
+
+
+def _one(regex, text):
+    """取恰好一个匹配组；返回 (match_or_None, 次数)。"""
+    found = re.findall(regex, text)
+    return (found[0] if found else None), len(found)
+
+
+def _hex(s):
+    return int(s, 16)
+
+
+def judge(text, geo, expect_len):
+    """判串口文本。返回问题列表（空 = 全中）。被自检复用。
+
+    expect_len 为夹具 ELF 的真实字节数（自检用固定值）。
+    """
+    problems = []
+
+    if geo is None:
+        problems.append("板级几何取不到（%s 里的窗口宏没解析出来）" % BOARD_HDR)
+        return problems
+
+    if "[ark] mcimx6ul-evk cortex-a7 bring-up" not in text:
+        problems.append("缺内核 bring-up 横幅（镜像没跑到 main）")
+
+    if "[A7 FATAL]" in text:
+        m = re.search(r"\[A7 FATAL\][^\n]*", text)
+        problems.append("出现致命异常：%s" % (m.group(0)[:120] if m else "[A7 FATAL]"))
+    if re.search(r"\[A7 FAULT\]", text):
+        m = re.search(r"\[A7 FAULT\][^\n]*", text)
+        problems.append("出现用户态故障（故障恢复路径被触发）：%s"
+                        % (m.group(0)[:120] if m else "[A7 FAULT]"))
+    if "[STK]" in text:
+        problems.append("栈守卫报警（[STK]）：上下文栈余量不足")
+
+    # --- 1) vfs ---
+    m, n = _one(r"\[LX\] vfs rc=(-?\d+)", text)
+    if n != 1:
+        problems.append("`[LX] vfs` 行数 %d != 1（探针没跑或跑了两次）" % n)
+    elif int(m) != 0:
+        problems.append("[LX] vfs rc=%s != 0（命名空间没站起来）" % m)
+
+    # --- 2) write ---
+    m, n = _one(r"\[LX\] write rc=(-?\d+) len=(\d+)", text)
+    if n != 1:
+        problems.append("`[LX] write` 行数 %d != 1" % n)
+    else:
+        rc, ln = int(m[0]), int(m[1])
+        if rc != 0:
+            problems.append("[LX] write rc=%d != 0（夹具没写进 ramfs）" % rc)
+        if expect_len is not None and ln != expect_len:
+            problems.append("[LX] write len=%d != %d（ramfs 写截断或夹具变了："
+                            "历史坑是 pos/size 16 位在 64 KB 处截断）"
+                            % (ln, expect_len))
+
+    # --- 3) exec ---
+    m, n = _one(r"\[LX\] exec rc=(-?\d+)", text)
+    if n != 1:
+        problems.append("`[LX] exec` 行数 %d != 1" % n)
+    elif int(m) != 0:
+        problems.append("[LX] exec rc=%s != 0（按路径装载失败）" % m)
+
+    # --- 4) 段落进帧 ---
+    m, n = _one(r"\[LX\] pa=([0-9A-Fa-f]+) ph0=([0-9A-Fa-f]+) "
+                r"ph56c=([0-9A-Fa-f]+) bytes=(\d+) segs=(\d+) "
+                r"sp=([0-9A-Fa-f]+)", text)
+    if n != 1:
+        problems.append("`[LX] pa/.../sp` 行数 %d != 1" % n)
+    else:
+        fpa = _hex(m[0])
+        ph0 = _hex(m[1])
+        nbytes = int(m[3])
+        nsegs = int(m[4])
+        sp = _hex(m[5])
+        if fpa == 0:
+            problems.append("[LX] pa=0（绑定空间没拿到帧）")
+        if ph0 != ELX_FIRST_INSN:
+            problems.append("[LX] ph0=0x%08X != 0x%08X（帧首不是 ELF 第一条指令："
+                            "镜像没真的落到帧里）" % (ph0, ELX_FIRST_INSN))
+        if nbytes <= 0:
+            problems.append("[LX] bytes=0（装载器没报告装载字节数）")
+        if nsegs < 1:
+            problems.append("[LX] segs=%d < 1（没有可装载段）" % nsegs)
+        if sp != geo["sp_expected"]:
+            problems.append("[LX] sp=0x%08X != 0x%08X（用户初始 sp != argv_start："
+                            "窗口布局或 ARGV/STACK 尺寸不对）"
+                            % (sp, geo["sp_expected"]))
+
+    # --- 5) 4 KB 小页翻译 ---
+    m, n = _one(r"\[LX\] walk ok=(\d+) pa=([0-9A-Fa-f]+) ps=([0-9A-Fa-f]+)", text)
+    if n != 1:
+        problems.append("`[LX] walk` 行数 %d != 1" % n)
+    else:
+        wok = int(m[0])
+        wps = _hex(m[2])
+        if wok != 1:
+            problems.append("[LX] walk ok=0（窗口 VA 查不到翻译）")
+        if wps != PS_4K:
+            problems.append("[LX] walk ps=0x%X != 0x%X（不是 4 KB 小页："
+                            "TEX 位或页大小编码错了）" % (wps, PS_4K))
+
+    # --- 6) 窗口读数 ---
+    m, n = _one(r"\[LX\] win cur=(\d+) last=(\d+) act=(-?\d+) va=([0-9A-Fa-f]+) "
+                r"first=([0-9A-Fa-f]+) entry@([0-9A-Fa-f]+)=([0-9A-Fa-f]+)", text)
+    if n != 1:
+        problems.append("`[LX] win` 行数 %d != 1" % n)
+    else:
+        act = int(m[2])
+        va = _hex(m[3])
+        first = _hex(m[4])
+        entry_f = _hex(m[6])
+        if act != 0:
+            problems.append("[LX] win act=%d != 0（装载空间激活失败）" % act)
+        if va != geo["win_base"]:
+            problems.append("[LX] win va=0x%08X != 0x%08X（窗口 VA 与板级几何不符）"
+                            % (va, geo["win_base"]))
+        if first == 0:
+            problems.append("[LX] win first=0（切到装载空间后窗口首字为 0）")
+        if entry_f == 0:
+            problems.append("[LX] win entry@=0（入口 VA 在窗口里的取指读数为 0）")
+
+    # --- 7) 用户态真跑了 ---
+    if "[LX] hello from Linux ARM EABI, argc=1 argv0=self.elf" not in text:
+        m = re.search(r"\[LX\] hello[^\n]*", text)
+        problems.append("用户态 hello 行缺失或参数不符（期望 argc=1 argv0=self.elf）：%s"
+                        % (repr(m.group(0)[:100]) if m else "缺 hello 行"))
+
+    m, n = _one(r"\[LX\] uname sysname=(\S+)", text)
+    if n != 1:
+        problems.append("`[LX] uname` 行数 %d != 1（uname 系统调用没通）" % n)
+    elif m != "ArkRTOS":
+        problems.append("[LX] uname sysname=%s != ArkRTOS" % m)
+
+    if "[LX] main-finish" not in text:
+        problems.append("缺 `[LX] main-finish`（用户程序没走完主流程）")
+
+    m, n = _one(r"\[LX\] PASS pid=(\d+) sec=(\d+)", text)
+    if n != 1:
+        problems.append("`[LX] PASS` 行数 %d != 1（程序未全绿或重复）" % n)
+    elif int(m[0]) <= 0:
+        problems.append("[LX] PASS pid=%s <= 0（getpid 没返回真号）" % m[0])
+
+    # --- 8) 退出与回收 ---
+    m, n = _one(r"\[LX\] done rc=(-?\d+) waitms=(\d+) running=(\d+) task=(\d+) "
+                r"bytes=(\d+) segs=(\d+) spaces=(\d+) last=(-?\d+) "
+                r"exit_set=(\d+) exit=(-?\d+)", text)
+    if n != 1:
+        problems.append("`[LX] done` 行数 %d != 1" % n)
+    else:
+        rc, running, task = int(m[0]), int(m[2]), int(m[3])
+        nsegs, spaces = int(m[5]), int(m[6])
+        exit_set, exit_code = int(m[8]), int(m[9])
+        if rc != 0:
+            problems.append("[LX] done rc=%d != 0（探针返回非零）" % rc)
+        if running != 0:
+            problems.append("[LX] done running=%d != 0（程序没退出，内核在超时后"
+                            "放弃等待）" % running)
+        if task <= 0:
+            problems.append("[LX] done task=%d <= 0（没记录到任务号）" % task)
+        if nsegs < 1:
+            problems.append("[LX] done segs=%d < 1" % nsegs)
+        if spaces < 1:
+            problems.append("[LX] done spaces=%d < 1（没有空间）" % spaces)
+        if exit_set != 1:
+            problems.append("[LX] done exit_set=0（退出码没被回收：任务死后那次"
+                            "观察没落进 s_elf_info）")
+        if exit_code != 0:
+            problems.append("[LX] done exit=%d != 0（程序退出码非 0）" % exit_code)
+
+    return problems
+
+
+def _synthetic(geo, expect_len, **kw):
+    """造一份串口文本；默认全绿，kw 用来注入单点退化。"""
+    g = geo
+    vfs_rc = kw.get("vfs_rc", 0)
+    n_vfs = kw.get("n_vfs", 1)
+    write_rc = kw.get("write_rc", 0)
+    write_len = kw.get("write_len", expect_len)
+    exec_rc = kw.get("exec_rc", 0)
+    pa = kw.get("pa", "89000000")
+    ph0 = kw.get("ph0", "%08X" % ELX_FIRST_INSN)
+    nbytes = kw.get("bytes", 1728)
+    nsegs = kw.get("segs", 1)
+    sp = kw.get("sp", "%08X" % g["sp_expected"])
+    walk_ok = kw.get("walk_ok", 1)
+    wps = kw.get("wps", "%08X" % PS_4K)
+    act = kw.get("act", 0)
+    va = kw.get("va", "%08X" % g["win_base"])
+    first = kw.get("first", "%08X" % ELX_FIRST_INSN)
+    entry = kw.get("entry", "400005A0")
+    entry_word = kw.get("entry_word", "E59D0000")
+    hello = kw.get("hello", "[LX] hello from Linux ARM EABI, argc=1 argv0=self.elf")
+    uname = kw.get("uname", "ArkRTOS")
+    n_uname = kw.get("n_uname", 1)
+    main_finish = kw.get("main_finish", True)
+    n_pass = kw.get("n_pass", 1)
+    pass_pid = kw.get("pass_pid", 9)
+    done_rc = kw.get("done_rc", 0)
+    running = kw.get("running", 0)
+    done_task = kw.get("done_task", 9)
+    done_segs = kw.get("done_segs", 1)
+    done_spaces = kw.get("done_spaces", g["spaces"])
+    exit_set = kw.get("exit_set", 1)
+    exit_code = kw.get("exit_code", 0)
+    n_done = kw.get("n_done", 1)
+    fatal = kw.get("fatal", False)
+    fault = kw.get("fault", False)
+    stk = kw.get("stk", False)
+    banner = kw.get("banner", True)
+
+    lines = []
+    if banner:
+        lines.append("[ark] mcimx6ul-evk cortex-a7 bring-up")
+    lines.append("[ark] task_a=1 task_b=2 task_u=3 task_f=4 task_lx=7 "
+                 "sem=19922944 sysclk=62500000 tick_us=500")
+    for _ in range(n_vfs):
+        lines.append("[LX] vfs rc=%d" % vfs_rc)
+    lines.append("[LX] write rc=%d len=%d" % (write_rc, write_len))
+    lines.append("[LX] exec rc=%d" % exec_rc)
+    lines.append("[LX] pa=%s ph0=%s ph56c=E3530000 bytes=%d segs=%d sp=%s"
+                 % (pa, ph0, nbytes, nsegs, sp))
+    lines.append("[LX] walk ok=%d pa=00089000 ps=%s" % (walk_ok, wps))
+    lines.append("[LX] win cur=0 last=0 act=%d va=%s first=%s entry@%s=%s"
+                 % (act, va, first, entry, entry_word))
+    lines.append(hello)
+    for _ in range(n_uname):
+        lines.append("[LX] uname sysname=%s" % uname)
+    if main_finish:
+        lines.append("[LX] main-finish")
+    for _ in range(n_pass):
+        lines.append("[LX] PASS pid=%d sec=0" % pass_pid)
+    for _ in range(n_done):
+        lines.append("[LX] done rc=%d waitms=50 running=%d task=%d bytes=%d "
+                     "segs=%d spaces=%d last=0 exit_set=%d exit=%d"
+                     % (done_rc, running, done_task, nbytes, done_segs,
+                        done_spaces, exit_set, exit_code))
+    if fault:
+        lines.append("[A7 FAULT] task=9 kind=3 pc=60000010 psr=60000010 "
+                     "lr=0000000F usp=403FC000 fsr=0000000D far=60000010")
+    if fatal:
+        lines.append("[A7 FATAL] dabt pc=8000AD8C psr=60000113 lr=8000AD88 "
+                     "r0=00000000 depth=1")
+    if stk:
+        lines.append("[STK] context stack low margin low=0x80204b18 margin=12B")
+    return "\n".join(lines) + "\n"
+
+
+def self_check():
+    """判定函数必须能抓住每一类退化；写松了这里先红。"""
+    geo = load_geometry()
+    if geo is None:
+        bad("self-check: 板级几何取不到（%s）" % BOARD_HDR)
+        return False
+    expect_len = 67712
+
+    good = _synthetic(geo, expect_len)
+    if judge(good, geo, expect_len):
+        bad("self-check: 好日志被判 FAIL，判定写反了（%s）"
+            % "; ".join(judge(good, geo, expect_len)))
+        return False
+
+    cases = [
+        ("缺 bring-up 横幅", _synthetic(geo, expect_len, banner=False)),
+        ("vfs 探针没跑", _synthetic(geo, expect_len, n_vfs=0)),
+        ("vfs 失败", _synthetic(geo, expect_len, vfs_rc=-2)),
+        ("write 失败", _synthetic(geo, expect_len, write_rc=-5)),
+        ("write 长度被截断", _synthetic(geo, expect_len, write_len=65536)),
+        ("exec 失败", _synthetic(geo, expect_len, exec_rc=-1)),
+        ("绑定空间没拿到帧", _synthetic(geo, expect_len, pa="00000000")),
+        ("帧首不是 ELF 首指令", _synthetic(geo, expect_len, ph0="00000000")),
+        ("装载字节数为 0", _synthetic(geo, expect_len, bytes=0)),
+        ("没有可装载段", _synthetic(geo, expect_len, segs=0)),
+        ("用户 sp 不等于 argv_start", _synthetic(geo, expect_len, sp="403F8000")),
+        ("窗口查不到翻译", _synthetic(geo, expect_len, walk_ok=0)),
+        ("不是 4 KB 小页", _synthetic(geo, expect_len, wps="0000000A")),
+        ("装载空间激活失败", _synthetic(geo, expect_len, act=-1)),
+        ("窗口 VA 不符", _synthetic(geo, expect_len, va="80000000")),
+        ("窗口首字为 0", _synthetic(geo, expect_len, first="00000000")),
+        ("入口取指为 0", _synthetic(geo, expect_len, entry_word="00000000")),
+        ("hello 参数不符", _synthetic(geo, expect_len,
+                                      hello="[LX] hello from Linux ARM EABI, argc=0")),
+        ("缺 hello 行", _synthetic(geo, expect_len, hello="[LX] nope")),
+        ("uname 没通", _synthetic(geo, expect_len, n_uname=0)),
+        ("uname 名字不对", _synthetic(geo, expect_len, uname="Linux")),
+        ("缺 main-finish", _synthetic(geo, expect_len, main_finish=False)),
+        ("PASS 没出现", _synthetic(geo, expect_len, n_pass=0)),
+        ("PASS pid 为 0", _synthetic(geo, expect_len, pass_pid=0)),
+        ("PASS 重复", _synthetic(geo, expect_len, n_pass=2)),
+        ("done rc 非 0", _synthetic(geo, expect_len, done_rc=-3)),
+        ("程序没退出", _synthetic(geo, expect_len, running=1)),
+        ("done task 为 0", _synthetic(geo, expect_len, done_task=0)),
+        ("done spaces 为 0", _synthetic(geo, expect_len, done_spaces=0)),
+        ("退出码没回收", _synthetic(geo, expect_len, exit_set=0)),
+        ("退出码非 0", _synthetic(geo, expect_len, exit_code=3)),
+        ("done 重复", _synthetic(geo, expect_len, n_done=2)),
+        ("用户态故障循环", _synthetic(geo, expect_len, fault=True)),
+        ("出现致命异常", _synthetic(geo, expect_len, fatal=True)),
+        ("栈守卫报警", _synthetic(geo, expect_len, stk=True)),
+    ]
+    caught = sum(1 for _, text in cases if judge(text, geo, expect_len))
+    if caught != len(cases):
+        missing = [n for n, text in cases if not judge(text, geo, expect_len)]
+        bad("self-check: 只抓住 %d/%d 类退化，漏：%s"
+            % (caught, len(cases), ", ".join(missing)))
+        return False
+    return True
+
+
+def build(toolchain, outdir):
+    env = dict(os.environ)
+    env["TOOLCHAIN"] = toolchain
+    # make 的命令行参数必须是正斜杠：sh 里反斜杠会被当转义符。
+    args = ["make", "-f", MAKEFILE, "PRIV=1", "PAGING=1", "LX=1",
+            "BUILD=" + BUILD_REL.replace(os.sep, "/")]
+    r = subprocess.run(args, cwd=ROOT, env=env,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       timeout=1800)
+    if r.returncode != 0:
+        bad("build failed: %s" % r.stdout.decode("utf-8", "replace")[-500:])
+        return None, None
+    elf = os.path.join(ROOT, ELF_REL)
+    fixture = os.path.join(ROOT, FIXTURE_REL)
+    if not os.path.isfile(elf):
+        bad("build 没产出 %s" % ELF_REL)
+        return None, None
+    if not os.path.isfile(fixture):
+        bad("build 没产出夹具 %s" % FIXTURE_REL)
+        return None, None
+    expect_len = os.path.getsize(fixture)
+    # -kernel 只吃裸文件名：含中文的绝对路径 QEMU 打不开，所以拷进临时目录跑。
+    name = "ark_imx6ull_kernel_lx.elf"
+    dst = os.path.join(outdir, name)
+    shutil.copyfile(elf, dst)
+    return dst, expect_len
+
+
+def run_qemu(qemu, outdir, elfname="ark_imx6ull_kernel_lx.elf"):
+    try:
+        r = subprocess.run([qemu, "-M", MACHINE, "-m", "512M",
+                            "-display", "none", "-icount", ICOUNT,
+                            "-serial", "stdio", "-kernel", elfname],
+                           cwd=outdir, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=RUN_SECONDS)
+        return r.stdout.decode("utf-8", "replace")
+    except subprocess.TimeoutExpired as exc:
+        # 内核是无限循环，超时是正常路径；收下它已经吐出来的部分。
+        raw = exc.output or b""
+        return raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(add_help=True)
+    ap.add_argument("--qemu", default=None)
+    ap.add_argument("--toolchain", default=DEFAULT_ARMGCC)
+    ap.add_argument("--keep", action="store_true")
+    args = ap.parse_args(argv)
+
+    if not self_check():
+        print("\nQEMU-A7-LINUX-GATE FAIL (parser self-check)")
+        return 1
+
+    geo = load_geometry()
+    if geo is None:
+        bad("板级几何取不到（%s）" % BOARD_HDR)
+        print("\nQEMU-A7-LINUX-GATE FAIL (board geometry)")
+        return 1
+
+    qemu = find_qemu(args.qemu)
+    toolchain = find_gcc(args.toolchain)
+    if not qemu:
+        bad("qemu-system-arm not found (tried %s)" % ", ".join(QEMU_CANDIDATES))
+    if not toolchain:
+        bad("arm-none-eabi-gcc not found (tried %s)" % args.toolchain)
+    if FAILURES:
+        print("\nQEMU-A7-LINUX-GATE FAIL (toolchain missing)")
+        return 1
+
+    outdir = tempfile.mkdtemp(prefix="imx6ul_a7_linux_")
+    try:
+        elf, expect_len = build(toolchain, outdir)
+        if not elf:
+            print("\nQEMU-A7-LINUX-GATE FAIL (build)")
+            return 1
+        txt = run_qemu(qemu, outdir)
+        problems = judge(txt, geo, expect_len)
+        if problems:
+            bad("serial reading: %s | got: %r"
+                % ("; ".join(problems), txt[-800:]))
+            print("\nQEMU-A7-LINUX-GATE FAIL (reading)")
+            return 1
+        ok("ELF exec (len=%d) -> bind space -> user-mode svc (hello/uname/PASS) "
+           "-> exit reclaimed (exit=0), win VA=0x%08X sp=0x%08X 4K-page walk ok "
+           "on %s"
+           % (expect_len, geo["win_base"], geo["sp_expected"], MACHINE))
+    finally:
+        if args.keep:
+            print("run dir kept: %s" % outdir)
+        else:
+            shutil.rmtree(outdir, ignore_errors=True)
+
+    print("QEMU-A7-LINUX-GATE OK (Linux ELF ABI end-to-end on %s)" % MACHINE)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

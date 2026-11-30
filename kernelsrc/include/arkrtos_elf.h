@@ -164,6 +164,25 @@ int32 arkrtos_elf_thread(void *p_svc_ctx, unsigned long child_stack,
                          void (*p_hook)(int32 parent, int32 child));
 #endif
 
+
+/**
+* @brief 告诉 port「这条任务第一次进用户态时，用户 sp 用哪个值」（可选能力）
+* @param task_id 刚注册出来的任务号（>0）
+* @param sp      loader 铺好的初始用户栈指针（非 0、8 字节对齐）
+* @return 0 = 已记下；-1 = 本 port 没有这个能力（回退到 port 自己的首入规则）
+* @details 为什么需要这条勾子：ARM A7 的异常帧被固定在「任务栈顶 - 帧长」这
+*          一处（A7_TRAP_LOCAL 用进来的 SVC sp 建帧、A7_EXIT 恢复后 SVC sp
+*          = 帧基址 + 帧长），于是首入改写如果只写「帧基址」当用户 sp，程序
+*          的 argc 就落在帧里那条 r0 槽上 —— 读到的是 0 而不是 argc。
+*          本勾子让 loader 把 argv_start 原样交给 port，port 在自己那次首入
+*          改写里优先用它；不带这条勾子（弱实现）的 port 行为逐字节不变。
+*          改了首入规则（例如 MMU_PER_TASK 档把栈搬到用户页尾）的 port 可以
+*          忽略本值 —— 返回值就是让 loader 知道「记下了没有」。
+* @note 只在 ARKRTOS_USE_ELF == 1 时存在；必须是纯记账，不许睡眠、
+*       不许碰用户内存。
+*/
+int32 arkrtos_port_set_boot_user_sp(int32 task_id, unsigned long sp);
+
 /** @brief 上一次成功装载的读数（最近一次的那个空间）；没有过成功装载时返回 ARKRTOS_ELF_ERR_PARAM */
 int32 arkrtos_elf_info(arkrtos_elf_info_t *p_out);
 

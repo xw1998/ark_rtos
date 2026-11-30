@@ -18,7 +18,7 @@
 - [kernelsrc/include/arkrtos_devid.h](#kernelsrcincludearkrtos_devidh)（9 项）
 - [kernelsrc/include/arkrtos_dt.h](#kernelsrcincludearkrtos_dth)（11 项）
 - [kernelsrc/include/arkrtos_ed25519.h](#kernelsrcincludearkrtos_ed25519h)（1 项）
-- [kernelsrc/include/arkrtos_elf.h](#kernelsrcincludearkrtos_elfh)（13 项）
+- [kernelsrc/include/arkrtos_elf.h](#kernelsrcincludearkrtos_elfh)（14 项）
 - [kernelsrc/include/arkrtos_export.h](#kernelsrcincludearkrtos_exporth)（3 项）
 - [kernelsrc/include/arkrtos_fdt.h](#kernelsrcincludearkrtos_fdth)（22 项）
 - [kernelsrc/include/arkrtos_fdt_console.h](#kernelsrcincludearkrtos_fdt_consoleh)（4 项）
@@ -72,6 +72,7 @@
 - [kernelsrc/include/arkrtos_utest.h](#kernelsrcincludearkrtos_utesth)（22 项）
 - [kernelsrc/include/arkrtos_version.h](#kernelsrcincludearkrtos_versionh)（2 项）
 - [kernelsrc/include/arkrtos_vfs.h](#kernelsrcincludearkrtos_vfsh)（49 项）
+- [kernelsrc/port/arm/cortex-a7/arkrtos_a7_paging.c](#kernelsrcportarmcortex-a7arkrtos_a7_pagingc)（13 项）
 - [kernelsrc/port/arm/cortex-a7/arkrtos_a7_platform.c](#kernelsrcportarmcortex-a7arkrtos_a7_platformc)（7 项）
 - [kernelsrc/port/arm/cortex-a7/arkrtos_port.c](#kernelsrcportarmcortex-a7arkrtos_portc)（20 项）
 - [kernelsrc/port/arm/cortex-m3/arkrtos_port.c](#kernelsrcportarmcortex-m3arkrtos_portc)（9 项）
@@ -2877,6 +2878,27 @@ ABI 会给自己惰性分配一份新槽，于是它有自己的 fd 表，
 stack_size = 0、栈底保护字不布防；线程栈靠按需缺页长出来，
 帧所在的那一对由 port 当场要帧并清零。
 > 说明：只在 ARKRTOS_USE_LINUX_THREAD == 1 时存在。
+
+### `int32 arkrtos_port_set_boot_user_sp(int32 task_id, unsigned long sp);`
+
+```c
+int32 arkrtos_port_set_boot_user_sp(int32 task_id, unsigned long sp);
+```
+
+**告诉 port「这条任务第一次进用户态时，用户 sp 用哪个值」（可选能力）**
+- `task_id`：刚注册出来的任务号（>0）
+- `sp`：loader 铺好的初始用户栈指针（非 0、8 字节对齐）
+**返回**：0 = 已记下；-1 = 本 port 没有这个能力（回退到 port 自己的首入规则）
+为什么需要这条勾子：ARM A7 的异常帧被固定在「任务栈顶 - 帧长」这
+一处（A7_TRAP_LOCAL 用进来的 SVC sp 建帧、A7_EXIT 恢复后 SVC sp
+= 帧基址 + 帧长），于是首入改写如果只写「帧基址」当用户 sp，程序
+的 argc 就落在帧里那条 r0 槽上 —— 读到的是 0 而不是 argc。
+本勾子让 loader 把 argv_start 原样交给 port，port 在自己那次首入
+改写里优先用它；不带这条勾子（弱实现）的 port 行为逐字节不变。
+改了首入规则（例如 MMU_PER_TASK 档把栈搬到用户页尾）的 port 可以
+忽略本值 —— 返回值就是让 loader 知道「记下了没有」。
+> 说明：只在 ARKRTOS_USE_ELF == 1 时存在；必须是纯记账，不许睡眠、
+不许碰用户内存。
 
 ### `int32 arkrtos_elf_info(arkrtos_elf_info_t *p_out);`
 
@@ -10709,6 +10731,132 @@ void arkrtos_vfs_app_task_exit(uint32 task_id);
 > 说明：必须在任务还被标记为有效时调用（表里靠任务号比对），且对没有
 句柄的任务是无副作用的空操作。
 
+## kernelsrc/port/arm/cortex-a7/arkrtos_a7_paging.c
+
+**Cortex-A7（ARMv7-A 短描述符）分页后端：每空间页表 + 4 KB 小页 + 帧池**
+这一份给 arkrtos_paging.c 提供 port 侧那一组接口，形态与 LoongArch
+那边不同，原因写在下面三条里，读之前先看清：
+1) **本 port 有真正的硬件页表遍历**。LA64 的 QEMU 载体没有 PTW，
+
+### `static void a7pg_tlb_flush_all(void) {`
+
+```c
+static void a7pg_tlb_flush_all(void) {
+```
+
+整 TLB 失效（短描述符：MCR p15,0,Rt,c8,c7,0 = TLBIALL）。
+> 说明：本 port 不用 ASID，切空间只能整表失效。真硅上这一条是几十微秒量级，
+正确性优先的取舍写在 a7_mmu_init 的「已知边界」里，口径一致。
+
+### `static void a7pg_load(uint32 table_pa) {`
+
+```c
+static void a7pg_load(uint32 table_pa) {
+```
+
+把一张表装进 TTBR0 并让旧翻译失效
+
+### `static const uint32 *a7pg_cur_l1(void) {`
+
+```c
+static const uint32 *a7pg_cur_l1(void) {
+```
+
+当前生效视图的一级表（内核视图 = 无空间装在上面）
+
+### `static void a7pg_kern_build(void) {`
+
+```c
+static void a7pg_kern_build(void) {
+```
+
+内核表 = 平台层恒等映射表的逐条副本（16 KB 拷贝，只在 init 与别名变更时做）
+
+### `static uint32 a7pg_page_from_section(uint32 sec, uint32 pa) {`
+
+```c
+static uint32 a7pg_page_from_section(uint32 sec, uint32 pa) {
+```
+
+**由段描述符派生同属性的 4 KB 小页描述符**
+- `sec`：段描述符（属性位从这里取）
+- `pa`：该页物理基址（4 KB 对齐）
+属性位在两种描述符里的位置并不一一对应（XN：段 bit4 / 页 bit0；
+AP[2]：段 bit15 / 页 bit9；AP[1:0]：段 bit11:10 / 页 bit5:4），
+所以必须显式搬，不能整字拷贝。
+
+### `static void a7pg_space_build(uint32 space) {`
+
+```c
+static void a7pg_space_build(uint32 space) {
+```
+
+**按「内核恒等表 + 用户窗口小页」编一张空间表**
+- `space`：空间号（0 .. A7PG_SPACES-1）
+先在整表上复制内核视图（保证恒等映射在切表前后一字不变），再把窗口
+覆盖的那几条一级表项换成粗表描述符。窗口内每一页都指向该空间自己的
+帧，属性是 PL0/PL1 可读写、可执行、普通内存。二次表与一级表在建完
+后才装进 TTBR0（见 a7pg_install），构建期没有并发现场。
+
+### `static uint32 a7pg_space_has_frames(uint32 space) {`
+
+```c
+static uint32 a7pg_space_has_frames(uint32 space) {
+```
+
+该空间是否在窗口 VA 里落着帧（0 = 没有）
+
+### `static int32 a7pg_space_frames(uint32 space) {`
+
+```c
+static int32 a7pg_space_frames(uint32 space) {
+```
+
+给空间整块拿窗口帧并清零；已拿过就是 0
+
+### `static int32 a7pg_install(uint32 space) {`
+
+```c
+static int32 a7pg_install(uint32 space) {
+```
+
+把空间表装进 TTBR0；空间缺帧或建表失败一律 -1，不留半装状态
+
+### `static void a7pg_use_kernel(void) {`
+
+```c
+static void a7pg_use_kernel(void) {
+```
+
+装回内核视图（内核任务跑在恒等映射上）
+
+### `static void a7pg_refresh_views(void) {`
+
+```c
+static void a7pg_refresh_views(void) {
+```
+
+内核表变了（动态别名）：所有空间表作废，当前视图立刻重建
+
+### `static uint32 a7pg_walk(uint32 va, uint32 *p_pa, uint32 *p_wr, uint32 `
+
+```c
+static uint32 a7pg_walk(uint32 va, uint32 *p_pa, uint32 *p_wr, uint32 *p_ps) {
+```
+
+**在当前视图里走一遍页表**
+**返回**：1 = 命中（*p_pa 填物理地址、*p_wr 填「PL1 可写」、*p_ps 填 12/20）；
+0 = 未映射（描述符类型不认识或二级表项无效）
+只读表，不改任何东西。D-cache 关闭，读表即读到最新值。
+
+### `static uint32 a7pg_static_hit(uint32 va) {`
+
+```c
+static uint32 a7pg_static_hit(uint32 va) {
+```
+
+这段 VA 是否落在「不许动态别名」的静态跨度里（窗口 / 镜像 / 数据区）
+
 ## kernelsrc/port/arm/cortex-a7/arkrtos_a7_platform.c
 
 ### `void a7_mmu_per_task_register(int32_t tid, uint32_t page) {`
@@ -10927,14 +11075,15 @@ execve 之后不保留任何寄存器），r7 也清零 —— 它现在是系�
 那些地址的旧指令可能还在 I-cache 里（当前 a7_mmu_init 没开
 I-cache，但这条路径不能依赖「碰巧没开」）。
 
-### `static uint32 *a7_first_entry_fixup(uint32 *p_next) {`
+### `static uint32 *a7_first_entry_fixup(uint32 *p_next, int32 tid) {`
 
 ```c
-static uint32 *a7_first_entry_fixup(uint32 *p_next) {
+static uint32 *a7_first_entry_fixup(uint32 *p_next, int32 tid) {
 ```
 
 **首入改写：把一个「还没跑过」的任务帧改成该跑的样子**
 - `p_next`：即将恢复的帧
+- `tid`：这条帧属于哪个任务（>0）；装载器可能给它交接了用户 sp
 **返回**：同一个帧指针（就地改写）
 stack_init() 造的帧在保留字里带着 A7_BOOT_MAGIC，表示「这个任务
 一次都没跑过」。此刻若它应当跑用户态，就**只改帧本身**：把字 13

@@ -1486,11 +1486,32 @@ static uint32 elf_app_task_count(uint32 owner)
 }
 #endif /* ARKRTOS_USE_APP_QUOTA == 1 */
 
+/* 没有「指定首入用户 sp」能力的 port（RISC-V / Cortex-M / LA 各档）不提供
+ * 这条符号：弱定义让那些构建照样链接，返回值告诉装载器「本 port 没记」，
+ * 于是 port 自己那条首入规则（帧基址 / 用户页尾）原样生效。绝不返回 0
+ * 假装记下 —— 那会让 loader 以为 argc 会落在 argv_start 上。 */
+/* MinGW 的 weak 函数不可靠：只定义 weak 版本时调用被解析到地址 0（实测
+ * 宿主 elf 测试 0xC0000005），所以宿主（_WIN32）退成普通强定义（返回值仍
+ * 是 -1，语义不变）；交叉编译到目标时才用 weak 让 port 的强定义覆盖它。 */
+#if defined(__GNUC__) && !defined(_WIN32)
+#define ARK_ELF_PORT_WEAK   __attribute__((weak))
+#else
+#define ARK_ELF_PORT_WEAK
+#endif
+ARK_ELF_PORT_WEAK int32
+arkrtos_port_set_boot_user_sp(int32 task_id, unsigned long sp)
+{
+    (void)task_id;
+    (void)sp;
+    return -1;
+}
+
 /* 第三阶段：注册任务、降权、写回窗口、绑帧，整段做成原子段。
  * 只在这一处做，是因为这四步之间被 tick 切走就会露出半配置状态
  * （5 连跑 2 败的间歇签名，见 §5.25）。返回任务 id 或负错误码。 */
 static int32 elf_start_task(elf_word_t entry, unsigned long stack_bottom,
-                            uint32 stack_bytes, uint32 space, unsigned long tp)
+                            uint32 stack_bytes, uint32 space, unsigned long tp,
+                            unsigned long boot_sp)
 {
     uint32 crit;
     int32 id;
@@ -1508,6 +1529,13 @@ static int32 elf_start_task(elf_word_t entry, unsigned long stack_bottom,
 
     /* 注册出来的任务默认是特权任务；ELF 程序必须降权，否则隔离为空。 */
     arkrtos_task_table[id - 1].is_priv = 0u;
+
+    /* 把 loader 铺好的初始用户 sp（= argv 区起点，sp[0] 就是 argc）交给 port：
+     * 有些 port 的异常帧固定在「任务栈顶 - 帧长」，按帧基址起跑会让程序读
+     * 到帧里的 r0（= 0）而不是 argc。必须在离开临界区之前交接摆好 —— 任务
+     * 此刻已经在就绪集里，晚一步它可能已用默认 sp 起跑。port 不支持时返回
+     * -1，它自己的首入规则照常生效，这里不把它当错误。 */
+    (void)arkrtos_port_set_boot_user_sp(id, boot_sp);
 
 #if (ARKRTOS_USE_APP_QUOTA == 1)
     /* 一次装载 = 一个新的 App 身份；它的 fork 子进程与线程都继承这个号。 */
@@ -2112,7 +2140,7 @@ static int32 elf_load_finish(elf_load_state_t *st)
 #endif
 
     id = elf_start_task(st->task_entry, st->stack_bottom, stack_bytes,
-                        st->space, st->tp);
+                        st->space, st->tp, sp);
     if(id <= 0)
     {
         return id;

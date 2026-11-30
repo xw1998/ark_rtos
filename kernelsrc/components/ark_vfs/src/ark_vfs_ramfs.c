@@ -56,14 +56,14 @@ struct ark_vfs_file {
     uint8_t  used;
     uint8_t  is_dir;
     uint8_t  flags;
-    uint16_t pos;
-    uint16_t scan;                  /* readdir cursor */
+    uint32_t pos;             /* byte offset; must span ARK_RAMFS_FILE_CAP */
+    uint32_t scan;                  /* readdir cursor */
     int16_t  node;                  /* index into g_nodes, or -1 */
 };
 
 struct ark_ramfs_node {
     uint8_t  used;
-    uint16_t size;
+    uint32_t size;      /* must span ARK_RAMFS_FILE_CAP, not 64 KB */
     uint16_t perm;                     /* ARK_S_I* access bits only */
     char     name[ARK_VFS_PATH_MAX];   /* path relative to the mount root */
     uint8_t  data[ARK_RAMFS_FILE_CAP];
@@ -401,7 +401,7 @@ static ark_ssize_t ramfs_read(struct ark_vfs_file *f, void *buf, ark_size_t n)
     if (take > 0u)
     {
         ark_p_memcpy(buf, &node->data[f->pos], take);
-        f->pos = (uint16_t)(f->pos + take);
+        f->pos = f->pos + (uint32_t)take;
     }
     return (ark_ssize_t)take;
 }
@@ -424,7 +424,7 @@ static ark_ssize_t ramfs_write(struct ark_vfs_file *f, const void *buf, ark_size
     }
     take = (n < room) ? n : room;
     ark_p_memcpy(&node->data[f->pos], buf, take);
-    f->pos = (uint16_t)(f->pos + take);
+    f->pos = f->pos + (uint32_t)take;
     if (f->pos > node->size)
     {
         node->size = f->pos;
@@ -467,7 +467,7 @@ static int32_t ramfs_seek(struct ark_vfs_file *f, ark_off_t off, int whence)
     {
         return ARK_E_INVAL;
     }
-    f->pos = (uint16_t)target;
+    f->pos = (uint32_t)target;
     return (int32_t)f->pos;
 }
 
@@ -835,10 +835,10 @@ static int32_t ramfs_truncate(struct ark_vfs_mnt *mnt, struct ark_vfs_file *f,
         /* Growing: POSIX fills the new bytes with zeros. This is RAM, so
          * the buffer is already zeroed at reset, but a node that was used
          * before may hold an older file's bytes - clear them. */
-        uint16_t old = node->size;
+        uint32_t old = node->size;
         ark_p_memset(&node->data[old], 0, (ark_size_t)(size - (ark_off_t)old));
     }
-    node->size = (uint16_t)size;
+    node->size = (uint32_t)size;
     node->mtime = ark_vfs_now_sec();
     return ARK_VFS_OK;
 }

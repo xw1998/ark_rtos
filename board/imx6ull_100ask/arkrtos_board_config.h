@@ -147,6 +147,24 @@
 #define ARKRTOS_PAGING_APPS_MAX      4u
 #endif
 
+/* Linux 可执行文件档（LX=1：ELF 装载 + Linux 系统调用 ABI + VFS/ramfs）。
+ * 可执行窗口就是分页窗口那一段 VA：装载器按空间把段写进帧，段地址、
+ * 用户栈、argv 区全在这 4 MB 里，和 ARKRTOS_A7_PG_WIN_* 必须逐字节
+ * 相同（两处分开改就会「写得进去、跑不起来」）。
+ *
+ * 机器类型：ELF 头 e_machine 必须等于 40（EM_ARM），否则装载器按
+ * 默认的 243（RISC-V）校验，ARM 程序会被当成「不是给这台机器的」拒掉——
+ * 那是本板与 riscv32 板唯一必须分开的一条。 */
+#ifndef ARKRTOS_ELF_WINDOW_BASE
+#define ARKRTOS_ELF_WINDOW_BASE      ARKRTOS_A7_PG_WIN_BASE
+#endif
+#ifndef ARKRTOS_ELF_WINDOW_SIZE
+#define ARKRTOS_ELF_WINDOW_SIZE      ARKRTOS_A7_PG_WIN_SIZE
+#endif
+#ifndef ARKRTOS_ELF_MACHINE
+#define ARKRTOS_ELF_MACHINE          40u   /* EM_ARM */
+#endif
+
 /* 心跳合同：QEMU 上没有看门狗，守卫真咬人的前提不存在，关掉。 */
 #undef  ARKRTOS_USE_KERNEL_GUARD
 #define ARKRTOS_USE_KERNEL_GUARD     0
@@ -160,12 +178,17 @@
 #define ARKRTOS_USE_LOG              0
 #undef  ARKRTOS_USE_LOG_RING
 #define ARKRTOS_USE_LOG_RING         0
-#undef  ARKRTOS_USE_BLK
+/* BLK / VFS 用 #ifndef 允许命令行覆盖：LX 档（Linux 可执行文件）要
+ * ramfs 命名空间，而 VFS 的前提是块设备层在场（VFS 的挂载后端就是 blk
+ * 窗口）。默认 0 = 本档不编这两层。 */
+#ifndef ARKRTOS_USE_BLK
 #define ARKRTOS_USE_BLK              0
+#endif
+#ifndef ARKRTOS_USE_VFS
+#define ARKRTOS_USE_VFS              0
+#endif
 #undef  ARKRTOS_USE_FS
 #define ARKRTOS_USE_FS               0
-#undef  ARKRTOS_USE_VFS
-#define ARKRTOS_USE_VFS              0
 #undef  ARKRTOS_USE_VFS_LFS
 #define ARKRTOS_USE_VFS_LFS          0
 #undef  ARKRTOS_USE_PROCFS

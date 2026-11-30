@@ -1660,6 +1660,31 @@ def check_arm_a7_paging():
     else:
         fail("imx6ul-paging", txt[-320:])
 
+def check_arm_a7_linux():
+    """i.MX6ULL 的 **Linux 可执行文件档**（`LX=1`）：ELF 装载 + Linux 系统调用 ABI。
+
+    `imx6ul-paging` 只证明分页后端（窗口/页表/帧池）能跑；这一档才把
+    「文件 → ramfs → `arkrtos_elf_exec` → 绑定空间 → 用户态取指 → 发 `svc`
+    走号表 → `exit` 退出码回收」整条链路跑通。容易出的假绿：ramfs 的
+    `pos/size` 16 位把 67 KB 夹具截在 64 KB（装载半截镜像也「跑得起来」）、
+    用户栈顶与内核异常帧共用地址把返回地址踩坏（PASS 后跳垃圾 PC 循环）、
+    退出码只在任务死后那次观察落进 `s_elf_info`（不重读 `exit_set` 恒 0）。
+
+    判据是 `[LX]` 每一行读数逐条对账（vfs/write/exec/pa/walk/win/hello/
+    uname/PASS/done），窗口 VA 与用户初始 sp 从板级几何求出，夹具字节数用
+    构建产物真实大小，不许出现 `[A7 FAULT]`/`[A7 FATAL]`/`[STK]`。
+
+    边界：夹具是静态 ELF，无动态链接/fork/mmap 真语义/ARM sigcontext。
+    """
+    r = _run_check([sys.executable, os.path.join("tools", "qemu_a7_linux_gate.py")])
+    txt = ((r.stdout or "") + (r.stderr or "")).strip()
+    if r.returncode == 0 and "QEMU-A7-LINUX-GATE OK" in txt:
+        ok("imx6ul-linux",
+           "ELF exec -> bind space -> user svc (hello/uname/PASS) -> exit=0 "
+           "reclaimed, win/sp/4K-walk vs board geometry on mcimx6ul-evk")
+    else:
+        fail("imx6ul-linux", txt[-320:])
+
 ARMGCC_DIR_DEFAULT = "D:/env/tools/gnu_gcc/arm_gcc/bin"
 
 def _find_armgcc():
@@ -6721,6 +6746,7 @@ CHECK_TABLE = (
     ("imx6ul-boot", check_arm_a7_boot),
     ("imx6ul-kernel", check_arm_a7_kernel),
     ("imx6ul-paging", check_arm_a7_paging),
+    ("imx6ul-linux", check_arm_a7_linux),
     ("imx6ul-lxabi", check_arm_a7_lxabi),
     ("seccheck", check_seccheck_syntax),
     ("sign-host", check_sign_host),

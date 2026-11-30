@@ -54,6 +54,25 @@ PAGING ?= 0
 ifeq ($(PAGING),1)
 MMU := 0
 endif
+# LX=1 打开「Linux 可执行文件」档：ELF 装载器 + Linux 系统调用 ABI +
+# VFS/ramfs（程序按路径读，装载路径与 LA64 完全同一条）。它要求 PAGING=1：
+# 可执行窗口 VA=0x40000000 在 i.MX6UL 上没有物理内存，只有分页后端能把
+# 它映到帧池；无分页档写窗口就是写空洞（数据中止）。三处开关跟着 LX 走，
+# 单独打开其中任意一个都是半档，不给这种组合。
+LX ?= 0
+ifeq ($(LX),1)
+BLK := 1
+VFS := 1
+EXITCODE := 1
+ifeq ($(PAGING),1)
+else
+$(error LX=1 requires PAGING=1: the ELF window VA 0x40000000 is only mapped by the paging backend)
+endif
+else
+BLK := 0
+VFS := 0
+EXITCODE := 0
+endif
 ELF   := $(BUILD)/ark_imx6ull_kernel.elf
 LDSCR := $(BUILD)/link.ld
 
@@ -85,6 +104,13 @@ CFLAGS := $(ARCH_FLAGS) -g -O2 -ffreestanding -fno-common -nostdlib -nostartfile
           -DARKRTOS_USE_MMU_PER_TASK=$(MMU) \
           -DARKRTOS_USE_A7_FPU=$(FPU) \
           -DARKRTOS_USE_PAGING=$(PAGING) \
+          -DARKRTOS_USE_BLK=$(BLK) \
+          -DARKRTOS_USE_VFS=$(VFS) \
+          -DARKRTOS_USE_ELF=$(LX) \
+          -DARKRTOS_USE_LINUX_ABI=$(LX) \
+          -DARKRTOS_LINUX_ABI_ARM_EABI=$(LX) \
+          -DARKRTOS_USE_EXIT_CODE=$(EXITCODE) \
+          -DARK_RAMFS_FILE_CAP=131072 \
           -include arkrtos_board_config.h \
           -DLFS_NO_MALLOC -DLFS_NO_ASSERT -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR
 
@@ -95,6 +121,12 @@ ASFLAGS := $(ARCH_FLAGS) -g -x assembler-with-cpp \
            -DARKRTOS_USE_MMU_PER_TASK=$(MMU) \
            -DARKRTOS_USE_A7_FPU=$(FPU) \
            -DARKRTOS_USE_PAGING=$(PAGING) \
+           -DARKRTOS_USE_BLK=$(BLK) \
+           -DARKRTOS_USE_VFS=$(VFS) \
+           -DARKRTOS_USE_ELF=$(LX) \
+           -DARKRTOS_USE_LINUX_ABI=$(LX) \
+           -DARKRTOS_LINUX_ABI_ARM_EABI=$(LX) \
+           -DARKRTOS_USE_EXIT_CODE=$(EXITCODE) \
            -include arkrtos_board_config.h \
           -DMDK_TRACE_ENABLE=1 -DMDK_TRACE_BACKEND_BUFF=1 \
           -DMDK_TRACE_USE_RDTIME=1 -DMDK_TRACE_CPU_HZ=62500000u
@@ -114,6 +146,10 @@ SRCS_C := $(KERNEL_SRCS) \
 	kernelsrc/sdk/app_sdk/arkrtos_oslib.c \
 	kernelsrc/port/arm/cortex-a7/arkrtos_port.c \
 	kernelsrc/port/arm/cortex-a7/arkrtos_a7_paging.c \
+	kernelsrc/components/ark_vfs/src/ark_vfs_core.c \
+	kernelsrc/components/ark_vfs/src/ark_vfs_ramfs.c \
+	kernelsrc/components/ark_vfs/port/ark_vfs_port_arkrtos.c \
+	kernelsrc/components/ark_vfs/port/ark_vfs_devfs.c \
 	kernelsrc/port/arm/cortex-a7/arkrtos_a7_platform.c \
 	board/imx6ull_100ask/arkrtos_board.c \
 	example/qemu_imx6ull_ark/main.c \
@@ -165,6 +201,32 @@ $(LDCONST): example/qemu_riscv32/gen_ldconsts.py config/arkrtos_partition.h boar
 $(LDSCR): example/qemu_imx6ull_ark/link.ld.in $(LDCONST)
 	@mkdir -p $(BUILD)
 	$(CC) -E -P -x c -I$(BUILD) $< -o $@
+
+# ---- Linux 可执行文件夹具（LX=1）：ARM EABI hello ----
+# 与 LA64 示例同一条链路：宿主上编成静态 ELF -> 转成内核镜像里的字节数组
+# -> 演示任务写进 ramfs -> arkrtos_elf_exec 按路径装载。装载器读的是文件，
+# 不是这个数组；数组只负责把文件运到板子上。链接基址必须是分页窗口的 VA
+# （0x40000000），否则段落在窗口外、绑定后会立刻取指中止。
+LXWIN       ?= 0x40000000
+LXHELLO_SRC := example/qemu_imx6ull_ark/elf/linux_hello_arm.c
+LXHELLO_ELF := $(BUILD)/linux_hello_arm.elf
+LXHELLO_H   := $(BUILD)/linux_hello_arm_blob.h
+
+$(LXHELLO_ELF): $(LXHELLO_SRC)
+	@mkdir -p $(BUILD)
+	$(CC) $(ARCH_FLAGS) -O2 -ffreestanding -nostdlib -nostartfiles -fno-builtin \
+	      -ffunction-sections -fdata-sections -Wl,--gc-sections \
+	      -Wl,-Ttext=$(LXWIN) -Wl,-e,_start -Wl,--strip-all \
+	      -o $@ $<
+
+# elf_blob.py 只做「二进制 -> C 数组」，与架构无关，直接复用 LA64 示例的那份。
+$(LXHELLO_H): $(LXHELLO_ELF) example/qemu_loongarch64/elf_blob.py
+	python example/qemu_loongarch64/elf_blob.py --input $(LXHELLO_ELF) \
+	       --output $@ --name ark_example_linux_hello_arm ;
+
+ifeq ($(LX),1)
+$(BUILD)/example/qemu_imx6ull_ark/main.o: $(LXHELLO_H)
+endif
 
 $(ELF): $(OBJS) $(LDSCR)
 	$(CC) $(ARCH_FLAGS) -T $(LDSCR) -Wl,--gc-sections -nostdlib -nostartfiles -o $@ $(OBJS) -lgcc

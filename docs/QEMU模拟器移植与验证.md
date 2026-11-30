@@ -11066,3 +11066,191 @@ QEMU-A7-PAGING-GATE OK (per-space page tables + frame pool on mcimx6ul-evk)
 - 没有按需缺页、`mmap` 语义、逐页权限（`mprotect`）、COW、fork、页替换、
   ASID（每次切表 `TLBIALL`）。这些随 Linux ABI / ELF 档一起做。
 - QEMU 是 L2 载体，不是真硅；真机验收见 [真机验收清单](真机验收清单.md)。
+
+## 26. Cortex-A7 Linux 可执行文件档：ELF 装载 + Linux 系统调用 ABI（2026-11-30）
+
+### 26.1 为什么（欠账原文）
+
+§25 的分页后端只证明「窗口 / 页表 / 帧池」这一层能跑；再往上还有一整条链路没
+被任何门禁覆盖过：
+
+> 「ark 支持 linux 100% 的 ABI 也就是可执行文件……全部实现了再统一运行全量
+> gate 检查中间只管实现功能做完以后再回归查问题解 bug」
+
+`LX=1` 档把这条链路一次性接起来：**文件 → ramfs → `arkrtos_elf_exec` → 绑定
+空间 → 用户态取指 → 发 `svc` 走号表 → `exit` 退出码回收**。这是一份「可执行
+文件真在 Ark 上跑」的端到端证据，不是某一层的单元读数。
+
+### 26.2 LX 档依赖 PAGING 档（不是可选项）
+
+ELF 段落在窗口 VA `0x40000000` 一带，而这块 VA **只被分页后端映射**；无分页时
+写窗口就是写空洞（数据中止）。所以 `Makefile` 里 `LX=1` 强制 `PAGING=1`：
+
+```make
+ifeq ($(LX),1)
+  ifneq ($(PAGING),1)
+    $(error LX=1 requires PAGING=1: the ELF window VA 0x40000000 is only mapped by the paging backend)
+  endif
+endif
+```
+
+`PAGING=1` 又强制 `MMU_PER_TASK=0`（二者互斥，见 §20 / §25）。于是 LX 档的口径
+是：`PRIV=1 PAGING=1 BLK=1 VFS=1 ELF=1 LINUX_ABI=1 LINUX_ABI_ARM_EABI=1
+EXIT_CODE=1 MMU_PER_TASK=0 A7_FPU=1`，外加 `-DARK_RAMFS_FILE_CAP=131072`（ramfs
+单文件上限抬到 128 KB，才放得下静态 ARM 镜像）。
+
+### 26.3 板级几何：窗口就是分页窗口，`e_machine` 必须是 40
+
+`board/imx6ull_100ask/arkrtos_board_config.h` 里 ELF 窗口直接等于分页窗口：
+
+```c
+#define ARKRTOS_ELF_WINDOW_BASE   ARKRTOS_A7_PG_WIN_BASE   /* 0x40000000 */
+#define ARKRTOS_ELF_WINDOW_SIZE   ARKRTOS_A7_PG_WIN_SIZE   /* 4 MB       */
+#define ARKRTOS_ELF_MACHINE       40u                      /* EM_ARM     */
+```
+
+两处分开改就会「写得进去、跑不起来」。`ARKRTOS_ELF_MACHINE=40` 是本板与
+riscv32 板唯一必须分开的一条：ARM 程序 `e_machine==40`，若沿用默认 243
+（RISC-V）会被装载器当「不是给这台机器」拒掉。
+
+`elf_window_layout()`（`arkrtos_elf.c`）从几何求：
+
+```
+win_top      = win_base + win_size                    = 0x40400000
+argv_start   = (win_top - ARGV_SIZE(16 KB)) & ~0xF    = 0x403FC000
+stack_bottom = argv_start - STACK_SIZE(32 KB)         = 0x403F4000
+sp           = argv_start                             = 0x403FC000
+```
+
+### 26.4 夹具七格：ARM EABI 静态 hello
+
+`example/qemu_imx6ull_ark/elf/linux_hello_arm.c` 是纯静态 ARM 程序，链接基址
+`-Wl,-Ttext=0x40000000 -Wl,--strip-all`，只发 ARM EABI 的 Linux 号（`write` /
+`getpid` / `uname` / `clock_gettime` / `openat` / `read` / `exit`）。Makefile 用
+`example/qemu_loongarch64/elf_blob.py`（与架构无关）把它转成内核镜像里的字节数组
+`ark_example_linux_hello_arm[]`，演示任务再写进 ramfs 的 `/self.elf`，装载器读
+的是**文件**而不是数组。
+
+程序本身打出的关键行（gate 逐条对账）：
+
+```
+[LX] hello from Linux ARM EABI, argc=1 argv0=self.elf
+[LX] uname sysname=ArkRTOS
+[LX] main-finish
+[LX] PASS pid=9 sec=0
+```
+
+### 26.5 装载 → 绑空间 → 切表链路
+
+`task_lx()`（`example/qemu_imx6ull_ark/main.c`）四步：
+
+1. `arkrtos_vfs_init()` 起命名空间（`/` = ramfs）；
+2. `arkrtos_vfs_write_file("/self.elf", blob, len)`；
+3. `arkrtos_elf_exec("/self.elf", 1, argv)`：装载器按空间把段写进帧池、绑到
+   新空间、起降权任务（`arkrtos_port_set_boot_user_sp(id, sp)` 把初始用户 sp
+   =`argv_start` 交接到 port；A7 port 用 `s_a7_boot_user_sp[]` 存，区间校验
+   `stack_bottom < sp <= stack_top`）；
+4. 轮询 `arkrtos_elf_running()` 直到任务死，再重读 `arkrtos_elf_info()` 拿
+   退出码。
+
+装载回读（证据行）会切到装载空间直接读窗口首字和入口字：
+
+```
+[LX] pa=89000000 ph0=E92D40F0 ph56c=E3530000 bytes=1728 segs=1 sp=403FC000
+[LX] walk ok=1 pa=00089000 ps=0000000C
+[LX] win cur=0 last=0 act=0 va=40000000 first=E92D40F0 entry@400005A0=E59D0000
+```
+
+`ph0=0xE92D40F0`（`push {r4,r5,r6,r7,lr}`）是 ARM EABI 静态镜像的稳定指纹，
+比「非 0」更严；`ps=0x0C` 是 4 KB 小页的 page-size 编码。
+
+### 26.6 本轮定位并修掉的三个根因
+
+**(a) ramfs 的 `pos/size` 16 位，67 KB 夹具在 64 KB 处截断。** 历史坑：大
+memcpy 在 64K 停。修法是把 `ark_vfs_ramfs.c` 里 `pos` / `scan` / `size` 加宽到
+`uint32_t`，`f->pos = f->pos + (uint32_t)take;`、`f->pos = (uint32_t)target;`。
+不修则装载器读到半截镜像，`write len=65536 != 67712` 会当场判红。
+
+**(b) IRQ 的 `fixlr` 曾按 0 处理，切表后跳过一条指令。** `arkrtos_context.S`
+的 `A7_TRAP_XMODE a7_irq_trap, A7_TRAP_IRQ, 0` 改为 `4`（IRQ/FIQ/UNDEF/
+RESERVED 都减 4，只有 DABT 减 8；SVC/RESET fixlr=0，与 `svc_restart` 的
+`PC-=4` 自洽）。同一轮把 `a7_fiq_trap` 从 0 改为 4 并订正了误导注释（本 port
+虽不用 FIQ，正确性要补齐）。表现是「大 memcpy 在 64K 处截断」之外的另一类
+「看着没崩、其实跳过了指令」。
+
+**(c) 用户栈顶与内核异常帧共用 72 字节 —— `[LX] PASS` 后跳垃圾 PC 循环。**
+这是最隐蔽的一个。任务栈顶 = `argv_start` = USP = `0x403FC000`；A7 异常帧恒落
+在 `r13_svc - 72 = 0x403FBFB8`。`lx_main` 被 `push {r4,r5,r6,r7,lr}` 保存的
+返回地址 `0x400005AC` 正好位于 `0x403FBFFC = 帧基址 + 68 = CPSR 槽`。每次 SVC
+重建帧都把该槽写成 CPSR `0x60000010`；`lx_main` 最后一句 `write("\n")` 的 SVC
+返回后 `pop {…pc}` 弹出被踩成 `0x60000010` 的「返回地址」→ 到 `0x60000010` 取
+指 → PABT，且 `pc==psr==far==0x60000010` 自循环 6770 次。
+
+根因是**三份栈（用户栈 / 内核异常帧 / C 异常栈）重叠**。修法（`arkrtos_port.c`
+的 `a7_first_entry_fixup`，`MMU_PER_TASK==0` 分支）：ELF 程序（boot_sp 有效）
+把 18 字帧从任务栈顶 `p_next` **复制到**每任务专用区
+`s_a7_user_frame[tid-1]`，设 `p_uf[USP] = s_a7_boot_user_sp[tid-1]`，`p_next =
+p_uf` 返回；帧搬走后由 A7_EXIT 用 `&area + 72` 恢复 `r13_svc`。非 ELF
+（无 boot_sp）仍走旧 `p_next[USP] = (uint32)p_next`，风险最小、不波及 LA64 的
+`elf_window_layout`。
+
+**(d) `exit_set` 恒为 0。** `main.c` 的 `info` 是装载时快照；退出码只在「任务
+死了、TCB 未复用」的那次 `elf_slot_live()` 观察里被收进 `s_elf_info`。修法：等待
+循环结束后重读 `arkrtos_elf_info(&info);`，否则门禁无法证明退出码。
+
+### 26.7 探针与门禁
+
+`tools/qemu_a7_linux_gate.py`（`ci_gate` 项 `imx6ul-linux`，登记在
+`imx6ul-paging` 之后）：
+
+- 构建：`make -f example/qemu_imx6ull_ark/Makefile PRIV=1 PAGING=1 LX=1
+  BUILD=build/qemu_imx6ull_ark_lx`；
+- 期望值**不抄常数**：`win_base` / `win_size` 从板级头求（`_header_num` 支持
+  十六进制），`sp_expected = (win_base + win_size - 16 KB) & ~0xF`，夹具字节数
+  用构建产物 `build/qemu_imx6ull_ark_lx/linux_hello_arm.elf` 的真实大小；
+- `judge()` 逐条对账 `[LX]` 每一行：`vfs rc==0`、`write rc==0 且 len==夹具
+  字节数`、`exec rc==0`、`pa!=0 且 ph0==0xE92D40F0`、`walk ok==1 且
+  ps==0x0C`、`win act==0 且 va==win_base 且 first/entry 非 0`、`hello … argc=1
+  argv0=self.elf`、`uname ArkRTOS`、`main-finish`、`PASS pid>0`、`done rc==0
+  running==0 task>0 segs>0 spaces>0 exit_set==1 exit==0`、且不得出现
+  `[A7 FAULT]` / `[A7 FATAL]` / `[STK]`；
+- 解析器自带 **35 类退化自检**（缺行、重复行、各 rc 非 0、写截断、帧首/入口
+  为 0、sp 不符、walk 失配、页大小错、故障循环、退出码未回收……），每一类都
+  必须判红，好日志必须判绿；
+- 缺工具链 / QEMU 一律 FAIL，不跳过。
+
+### 26.8 实测读数
+
+```
+$ env -u PYTHONHOME -u PYTHONPATH python tools/qemu_a7_linux_gate.py
+ok   imx6ul-linux  ELF exec (len=67712) -> bind space -> user-mode svc
+                   (hello/uname/PASS) -> exit reclaimed (exit=0),
+                   win VA=0x40000000 sp=0x403FC000 4K-page walk ok on mcimx6ul-evk
+QEMU-A7-LINUX-GATE OK (Linux ELF ABI end-to-end on mcimx6ul-evk)
+```
+
+同一镜像完整 `[LX]` 读数（无 `[A7 FAULT]`，总行数从故障时的 29417 降到 109，
+内核 tick 持续正常）：
+
+```
+[LX] vfs rc=0
+[LX] write rc=0 len=67712
+[LX] exec rc=0
+[LX] pa=89000000 ph0=E92D40F0 ph56c=E3530000 bytes=1728 segs=1 sp=403FC000
+[LX] walk ok=1 pa=00089000 ps=0000000C
+[LX] win cur=0 last=0 act=0 va=40000000 first=E92D40F0 entry@400005A0=E59D0000
+[LX] hello from Linux ARM EABI, argc=1 argv0=self.elf
+[LX] uname sysname=ArkRTOS
+[LX] main-finish
+[LX] PASS pid=9 sec=0
+[LX] done rc=0 waitms=50 running=0 task=9 bytes=1728 segs=1 spaces=4 last=0 exit_set=1 exit=0
+```
+
+### 26.9 边界（明确不覆盖）
+
+- 夹具是**静态** ELF：无动态链接 / `ld.so` / 重定位、无 `fork`、无 `mmap`
+  真语义、无 ARM `sigcontext`（信号帧格式）。这些在 `docs/欠账盘点.md` 里
+  单列，不在这一档判。
+- 无按需缺页、`mprotect` 逐页权限、COW、页替换、ASID（每次切表
+  `TLBIALL`）。随「MMU 档真语义」一起做。
+- QEMU 是 L2 载体，不是真硅；真机验收见 [真机验收清单](真机验收清单.md)。

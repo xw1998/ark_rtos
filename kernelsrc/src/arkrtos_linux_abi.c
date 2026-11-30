@@ -6847,6 +6847,9 @@ static int32 lx_uname(void *p_ctx)
     lx_copy_str(u.machine,  (uint32)sizeof(u.machine),  "loongarch64");
 #elif defined(__riscv)
     lx_copy_str(u.machine,  (uint32)sizeof(u.machine),  "riscv32");
+#elif defined(__arm__)
+    /* 跟 Linux 的 ARM 32 位机器名走：armv7l 是 uname -m 在这类板上的实际输出。 */
+    lx_copy_str(u.machine,  (uint32)sizeof(u.machine),  "armv7l");
 #else
     lx_copy_str(u.machine,  (uint32)sizeof(u.machine),  "unknown");
 #endif
