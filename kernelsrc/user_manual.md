@@ -408,7 +408,8 @@ int32 count = arkrtos_drv_get_count();
 // 内存配置
 // 注：ARKRTOS_SHARE_MEM_ADDR / ARKRTOS_SHARE_MEM_SIZE 已删除。
 // 共享内存位置由 config/arkrtos_partition.h 的 SHARE_RAM_BASE / SHARE_RAM_SIZE 决定。
-#define ARKRTOS_SYSTEM_CLOCK_HZ     (168000000)  // 系统主频
+// 注：ARKRTOS_SYSTEM_CLOCK_HZ 也已删除——系统主频唯一来源是 CMSIS 的
+//     SystemCoreClock（板级时钟初始化后有效），内核不读任何编译期频率宏。
 ```
 
 ### 10.2 Cortex-M3 最小配置

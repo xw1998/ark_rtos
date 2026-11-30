@@ -134,7 +134,9 @@ void   arkrtos_port_exit_critical(uint32 state);          /* 恢复状态 */
 4. **实现上下文汇编**：参考 `arm/cortex-m4/arkrtos_context.S`，
    完成「首次进入任务」「任务切换」「系统调用入口」三个入口。
 5. **创建板级配置**：`board/<芯片>/arkrtos_board_config.h`，至少设置
-   `ARKRTOS_ARCH_CORE`、`ARKRTOS_SYSTEM_CLOCK_HZ`、共享内存地址与大小。
+   `ARKRTOS_ARCH_CORE` 与各特性开关的默认值。
+   **不要**写系统主频（内核读 CMSIS 的 `SystemCoreClock`，没有编译期频率宏），
+   也**不要**写分区/共享内存地址（唯一真源是 `config/arkrtos_partition.h`）。
 6. **创建板级实现与驱动**：`board/<芯片>/arkrtos_board.c`，实现弱定义函数（板级初始化、
    中断初始化、空闲任务 MPU 配置）与中断入口（节拍中断调用 `arkrtos_kernel_tick_handler()`）。
 7. **工程配置**：把新核心目录的 `.c/.S` 加入工程源文件，头文件路径仍只需 `kernelsrc/include`

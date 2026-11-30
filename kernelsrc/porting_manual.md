@@ -106,8 +106,9 @@ ARKRTOS/
 #define __ARKRTOS_BOARD_CONFIG_H__
 
 #define ARKRTOS_CPU_ARCH            ARKRTOS_ARCH_CORTEX_M4
-#define ARKRTOS_SYSTEM_CLOCK_HZ     (168000000)
-/* 注：不要在这里写任何分区/共享内存地址。
+/* 注：不要在这里写系统主频。内核读的是 CMSIS 的 SystemCoreClock（由板级
+ * 时钟初始化函数设置），没有编译期频率宏；写一个只会变成没人读的假值。
+ * 也不要在这里写任何分区/共享内存地址。
  * 全工程的 Flash / RAM 布局（含 SHARE_RAM_BASE / SHARE_RAM_SIZE）
  * 统一在 config/arkrtos_partition.h 定义一次，板级头文件只放芯片相关参数。 */
 

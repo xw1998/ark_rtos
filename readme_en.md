@@ -630,7 +630,7 @@ configuration file.
 | `ARKRTOS_USE_CPU_LOAD` | 1 | CPU load accounting |
 | `ARKRTOS_USE_STACK_CHECK` | 1 | Stack overflow detection |
 | `ARKRTOS_SHARE_MEM_ADDR` / `ARKRTOS_SHARE_MEM_SIZE` | - | **Removed**: shared memory is placed by `SHARE_RAM_BASE` / `SHARE_RAM_SIZE` in `config/arkrtos_partition.h` |
-| `ARKRTOS_SYSTEM_CLOCK_HZ` | 168000000 | System clock (overridden by the board configuration) |
+| `ARKRTOS_SYSTEM_CLOCK_HZ` | - | **Removed**: the kernel reads CMSIS `SystemCoreClock` (valid after the board's clock init); there is no compile-time frequency macro |
 | `ARKRTOS_USE_MQ` / `ARKRTOS_MQ_NUM` | 1 / 8 | Message queues, on/off and count |
 | `ARKRTOS_MQ_DEPTH` / `ARKRTOS_MQ_MSG_WORDS` | 8 / 4 | Queue depth and maximum message length in words |
 | `ARKRTOS_USE_TIMER` / `ARKRTOS_TIMER_NUM` | 1 / 8 | Soft timers, on/off and count |

@@ -102,7 +102,8 @@ ARKRTOS/
 ```c
 /* board/stm32f427/arkrtos_board_config.h */
 #define ARKRTOS_CPU_ARCH            ARKRTOS_ARCH_CORTEX_M4
-#define ARKRTOS_SYSTEM_CLOCK_HZ     (168000000)
+/* 注意：ARKRTOS_SYSTEM_CLOCK_HZ 已删除——系统主频唯一来源是 CMSIS 的
+ * SystemCoreClock（板级时钟初始化后有效），内核不读任何编译期频率宏。 */
 /* 注意：ARKRTOS_SHARE_MEM_ADDR / ARKRTOS_SHARE_MEM_SIZE 已删除。
  * 共享内存位置由 config/arkrtos_partition.h 的 SHARE_RAM_BASE / SHARE_RAM_SIZE 决定，
  * 板级配置里不应再出现任何地址。 */
@@ -465,7 +466,8 @@ main()
 
 - [ ] **修改 `arkrtos_board_config.h`**：
   - `ARKRTOS_CPU_ARCH` — 设为对应的架构常量
-  - `ARKRTOS_SYSTEM_CLOCK_HZ` — 设为实际系统时钟频率
+  - （已移除）`ARKRTOS_SYSTEM_CLOCK_HZ`：内核读 CMSIS 的 `SystemCoreClock`，
+    没有编译期频率宏；板级只需把时钟初始化函数写对
   - （已移除）`ARKRTOS_SHARE_MEM_ADDR` / `ARKRTOS_SHARE_MEM_SIZE`：共享内存位置改由
     `config/arkrtos_partition.h` 的 `SHARE_RAM_BASE` / `SHARE_RAM_SIZE` 决定，板级配置里不要再写地址
 

@@ -65,11 +65,11 @@
  * FLASH_LATENCY_3 in the same function is the wait state count for a
  * 90..100 MHz SYSCLK on voltage scale 1, which agrees with 96 MHz.
  *
- * Note this is NOT board/stm32f427/arkrtos_board_config.h's
- * ARKRTOS_SYSTEM_CLOCK_HZ (168 MHz). That macro describes the part's nominal
- * maximum rather than this project's HSI-fed PLL, and nothing in the kernel
- * reads it today - but the difference matters here, because this value ends
- * up in the host's microsecond conversion. Do not copy the 168.
+ * History: this used to be contrasted with a board macro named
+ * ARKRTOS_SYSTEM_CLOCK_HZ (168 MHz, the part's nominal ceiling). That macro has
+ * been deleted - the kernel reads CMSIS SystemCoreClock instead - so this value
+ * is now the only clock the host side converts with. Do not reintroduce a
+ * compile-time frequency macro and do not copy the 168.
  */
 #ifndef MDK_TRACE_CPU_HZ
 #define MDK_TRACE_CPU_HZ              96000000

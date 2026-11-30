@@ -121,7 +121,7 @@ typedef signed   char  int8;
 | `ARKRTOS_USE_STACK_CHECK` | 1 | 栈溢出检测开关 |
 | `ARKRTOS_STACK_END_FLAG` | 0xed01 | 栈底标志值 |
 | `ARKRTOS_SHARE_MEM_ADDR` / `ARKRTOS_SHARE_MEM_SIZE` | — | **已删除**：位置改由 `config/arkrtos_partition.h` 的 `SHARE_RAM_BASE` / `SHARE_RAM_SIZE` 决定 |
-| `ARKRTOS_SYSTEM_CLOCK_HZ` | 168000000 | 系统主频 |
+| `ARKRTOS_SYSTEM_CLOCK_HZ` | — | **已删除**：系统主频唯一来源是 CMSIS 的 `SystemCoreClock`，内核不读编译期频率宏 |
 
 **板级覆盖机制**：通过编译选项 `-DARKRTOS_BOARD_CONFIG=\"arkrtos_board_config.h\"`，在文件末尾 `#include` 板级头文件，从而用板级配置覆盖默认值。
 
