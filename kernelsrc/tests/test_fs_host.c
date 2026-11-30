@@ -115,6 +115,9 @@ static const arkrtos_blk_dev_t g_dev_nor =
  * （nor0 / 0 / 4 MB），门面必须原样透传给 arkrtos_fs_mount()。 */
 static int g_no_volume;
 
+/* 与 arkrtos_layout.h 的声明同形；本文件只链门面，不链布局层。 */
+int32 arkrtos_layout_default_volume(const char **dev, uint32 *base, uint32 *size);
+
 int32 arkrtos_layout_default_volume(const char **dev, uint32 *base, uint32 *size)
 {
     if (g_no_volume)
