@@ -139,15 +139,33 @@ static void out(const char *s)
     }
 }
 
-static void out_num(lx_long v)
+
+/* 一行必须**一次 write 发出**：拆成多次 write 时，同级兄弟任务或心跳任务
+ * 可以把别的文字插进两个 write 之间（实测 `[rseq] getcpu rc = 0` 与
+ * `[A] round=1 tick=...` 挤在同一行，门禁按行解析就少一条 check —— 那是
+ * 日志交错，不是功能失败，但会让门禁偶发变红）。整行拼进缓冲再一次写：
+ * write(2) 在 SVC 里一次拷完，内核不可抢占，中间不会切到别的任务。 */
+static char *put_str(char *p, char *end, const char *s)
 {
-    char buf[24];
+    while ((*s != '\0') && (p < end))
+    {
+        *p++ = *s++;
+    }
+    return p;
+}
+
+static char *put_num(char *p, char *end, lx_long v)
+{
+    char tmp[24];
     int  i = 0;
     unsigned long u;
 
     if (v < 0)
     {
-        out("-");
+        if (p < end)
+        {
+            *p++ = '-';
+        }
         u = (unsigned long)(-v);
     }
     else
@@ -156,43 +174,52 @@ static void out_num(lx_long v)
     }
     if (u == 0ul)
     {
-        out("0");
-        return;
+        if (p < end)
+        {
+            *p++ = '0';
+        }
+        return p;
     }
-    while ((u != 0ul) && (i < (int)sizeof(buf)))
+    while ((u != 0ul) && (i < (int)sizeof(tmp)))
     {
-        buf[i] = (char)('0' + (int)(u % 10ul));
+        tmp[i] = (char)('0' + (int)(u % 10ul));
         u /= 10ul;
         i++;
     }
     while (i > 0)
     {
-        char c[2];
-
         i--;
-        c[0] = buf[i];
-        c[1] = '\0';
-        out(c);
+        if (p < end)
+        {
+            *p++ = tmp[i];
+        }
     }
+    return p;
 }
 
 static void check(const char *name, lx_long got, lx_long want)
 {
-    out("[rseq] ");
-    out(name);
-    out(" = ");
-    out_num(got);
+    char  line[192];
+    char *end = line + sizeof(line) - 1;   /* 留 NUL 位 */
+    char *p = line;
+
+    p = put_str(p, end, "[rseq] ");
+    p = put_str(p, end, name);
+    p = put_str(p, end, " = ");
+    p = put_num(p, end, got);
     if (got != want)
     {
-        out(" FAIL (want ");
-        out_num(want);
-        out(")\n");
+        p = put_str(p, end, " FAIL (want ");
+        p = put_num(p, end, want);
+        p = put_str(p, end, ")\n");
         s_fail++;
     }
     else
     {
-        out(" ok\n");
+        p = put_str(p, end, " ok\n");
     }
+    *p = '\0';
+    out(line);
 }
 
 /* ------------------------------------------------------------------
@@ -558,24 +585,37 @@ pre_after:
     rc = lx4(LX_RSEQ, 0, 32, 0, 0);
     check("rseq(NULL) deregisters", rc, 0);
 
-    if (s_fail == 0)
+    /* 收尾行同样一次写出（理由同 check()：拆写会被心跳任务插断）。 */
     {
-        out("[rseq] PASS: getcpu both outputs zero, rseq registered with "
-            "cpu_id written, signal delivery aborted the critical section at "
-            "abort_ip with rseq_cs cleared, ");
+        char  line[512];
+        char *end = line + sizeof(line) - 1;
+        char *p = line;
+
+        if (s_fail == 0)
+        {
+            p = put_str(p, end, "[rseq] PASS: getcpu both outputs zero, "
+                        "rseq registered with cpu_id written, signal delivery "
+                        "aborted the critical section at abort_ip with rseq_cs "
+                        "cleared, ");
 #if (ARKRTOS_USE_LINUX_THREAD == 1)
-        out("tick preemption aborted the critical section too, ");
+            p = put_str(p, end, "tick preemption aborted the critical "
+                        "section too, ");
 #endif
-        out("commit path completed, invalid contract refused, NULL "
-            "deregisters\n");
-        (void)lx1(LX_EXIT, 57);
-    }
-    else
-    {
-        out("[rseq] FAIL: ");
-        out_num((lx_long)s_fail);
-        out(" checks failed\n");
-        (void)lx1(LX_EXIT, 1);
+            p = put_str(p, end, "commit path completed, invalid contract "
+                        "refused, NULL deregisters\n");
+            *p = '\0';
+            out(line);
+            (void)lx1(LX_EXIT, 57);
+        }
+        else
+        {
+            p = put_str(p, end, "[rseq] FAIL: ");
+            p = put_num(p, end, (lx_long)s_fail);
+            p = put_str(p, end, " checks failed\n");
+            *p = '\0';
+            out(line);
+            (void)lx1(LX_EXIT, 1);
+        }
     }
     for (;;)
     {
