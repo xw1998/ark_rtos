@@ -1484,6 +1484,7 @@ static u32 s_dma_demo_frees;
 static u32 s_dma_demo_sync_dev;
 static u32 s_dma_demo_sync_cpu;
 static u32 s_dma_demo_unmaps;
+static u32 s_sg_maps;
 static int s_dma_demo_dir;
 
 static void *dma_demo_alloc(struct device *dev, arkrtos_uptr_t size,
@@ -1519,6 +1520,7 @@ static dma_addr_t dma_demo_map(struct device *dev, void *cpu,
         return DMA_MAPPING_ERROR;
     }
     s_dma_demo_dir = dir;
+    s_sg_maps++;
     return (dma_addr_t)(arkrtos_uptr_t)cpu;
 }
 
@@ -1676,6 +1678,97 @@ static void dma_demo(void)
     else
     {
         arkrtos_board_puts("[DMA] FAIL\n");
+    }
+}
+
+/** 期望值比对：打印读数，不符就记坏（最后一行据此判 PASS/FAIL）。 */
+static void gext_kv(const char *pfx, const char *key, int32 value);
+
+static int32 s_sg_bad;
+
+static void sg_expect(const char *key, int32 got, int32 want)
+{
+    gext_kv("SG", key, got);
+    if(got != want)
+    {
+        s_sg_bad = 1;
+    }
+}
+
+/* ============================================================
+ * scatterlist 多段映射的端到端读数（[SG] 行）
+ * @details 一张三段表（段 0/1 有内容、段 2 空）走同一份 identity 板级 ops，
+ *          对账四件事：① 末项标记与 sg_virt 的段内偏移；② 逐段派发、空段不派发、
+ *          dma_address 带段偏移；③ sync/unmap 只动已映射段；④ 坏表（超板级
+ *          上限的段）整表回卷 —— 已映射的段解掉、一条都不留在设备侧。
+ * ============================================================ */
+static void sg_demo(void)
+{
+    static struct scatterlist sg[3];
+    struct device dev = { 0 };
+    int32 n;
+    u32 maps;
+    u32 unmaps;
+
+    dev.init_name = "sg-demo";
+    (void)arkrtos_ldrv_dma_set_ops(&s_dma_demo_ops);
+    s_sg_bad = 0;
+
+    sg_init_table(sg, 3u);
+    sg_set_buf(&sg[0], s_dma_demo_buf, 8u);
+    sg_set_buf(&sg[1], s_dma_demo_buf, 8u);
+    sg[1].offset = 8u;                     /* 段内偏移必须进 sg_virt 与映射地址 */
+
+    sg_expect("nents", (int32)sg_nents(sg), 3);
+    sg_expect("last", sg_is_last(&sg[2]) ? 1 : 0, 1);
+    sg_expect("next_null", (sg_next(&sg[2]) == (struct scatterlist *)0) ? 1 : 0, 1);
+    sg_expect("virt_off",
+              (sg_virt(&sg[1]) == (void *)(s_dma_demo_buf + 8)) ? 1 : 0, 1);
+    sg_expect("empty_len", (int32)sg[2].length, 0);
+
+    s_sg_maps = 0u;
+    s_dma_demo_sync_dev = 0u;
+    s_dma_demo_sync_cpu = 0u;
+    s_dma_demo_unmaps = 0u;
+    n = dma_map_sg(&dev, sg, 3, DMA_TO_DEVICE);
+    maps = s_sg_maps;
+    sg_expect("map", n, 3);
+    sg_expect("maps", (int32)maps, 2);
+    sg_expect("addr0",
+              (sg_dma_address(&sg[0]) ==
+               (dma_addr_t)(arkrtos_uptr_t)s_dma_demo_buf) ? 1 : 0, 1);
+    sg_expect("addr1",
+              (sg_dma_address(&sg[1]) ==
+               (dma_addr_t)(arkrtos_uptr_t)(s_dma_demo_buf + 8)) ? 1 : 0, 1);
+    sg_expect("len0", (int32)sg_dma_len(&sg[0]), 8);
+    sg_expect("len2", (int32)sg_dma_len(&sg[2]), 0);
+
+    dma_sync_sg_for_device(&dev, sg, 3, DMA_TO_DEVICE);
+    dma_sync_sg_for_cpu(&dev, sg, 3, DMA_FROM_DEVICE);
+    sg_expect("sync_dev", (int32)s_dma_demo_sync_dev, 2);
+    sg_expect("sync_cpu", (int32)s_dma_demo_sync_cpu, 2);
+    dma_unmap_sg(&dev, sg, 3, DMA_TO_DEVICE);
+    sg_expect("unmap", (int32)s_dma_demo_unmaps, 2);
+
+    /* 坏表：第二段 64 字节超出板级上限 -> 整表回卷 */
+    sg_init_table(sg, 3u);
+    sg_set_buf(&sg[0], s_dma_demo_buf, 8u);
+    sg_set_buf(&sg[1], s_dma_demo_buf, 64u);
+    s_dma_demo_unmaps = 0u;
+    n = dma_map_sg(&dev, sg, 3, DMA_TO_DEVICE);
+    unmaps = s_dma_demo_unmaps;
+    sg_expect("rollback", n, 0);
+    sg_expect("rollback_unmap", (int32)unmaps, 1);
+    sg_expect("left", (int32)sg_dma_len(&sg[0]), 0);
+
+    (void)arkrtos_ldrv_dma_set_ops((const struct arkrtos_ldrv_dma_ops *)0);
+    if(s_sg_bad == 0)
+    {
+        arkrtos_board_puts("[SG] PASS\n");
+    }
+    else
+    {
+        arkrtos_board_puts("[SG] FAIL\n");
     }
 }
 
@@ -2003,6 +2096,26 @@ hog_part:
 #define IRQ_DEMO_SHARED 5u
 #define IRQ_DEMO_THREAD 6u
 
+/* 注入是「挂起 GIC 的 SGI」，异常在下一个指令边界才取。本演示在注入后
+ * **立刻**读数，若不等等到处理器真跑过，读数就会随代码布局/icount 相位漂移
+ * （实测踩过：a=0 b=1，第二次读数才凑齐）。有界自旋等账本涨到位 —— 超时
+ * 不掩盖失败，判据照旧按「必须等于 1」比。 */
+static void irq_ext_wait(volatile uint32 *counter, uint32 want)
+{
+    uint32 spin;
+
+    for(spin = 0u; (spin < 2000000u) && (*counter < want); spin++)
+    {
+        if((spin & 0xFFFFu) == 0u)
+        {
+            /* 纯计算自循环在 icount 下可能一直被 TB 链接，核不回宿主循环，
+             * 挂起的 SGI 就取不到（实测 a=0）。wfi 会让核退出当前 TB：有
+             * 挂起中断时它立即返回，异常在返回点取。 */
+            __asm__ volatile("wfi" ::: "memory");
+        }
+    }
+}
+
 static volatile uint32 s_sh_a_calls;
 static volatile uint32 s_sh_b_calls;
 static volatile uint32 s_sh_wrong;
@@ -2079,6 +2192,8 @@ static void irq_ext_demo(void)
         bad_sh = 1;
     }
     arkrtos_port_irq_inject(IRQ_DEMO_SHARED);
+    irq_ext_wait(&s_sh_a_calls, 1u);
+    irq_ext_wait(&s_sh_b_calls, 1u);
     gext_kv("IRQSHARE", "a", (int32)s_sh_a_calls);
     gext_kv("IRQSHARE", "b", (int32)s_sh_b_calls);
     gext_kv("IRQSHARE", "wrong", (int32)s_sh_wrong);
@@ -2118,6 +2233,7 @@ static void irq_ext_demo(void)
         bad_th = 1;
     }
     arkrtos_port_irq_inject(IRQ_DEMO_THREAD);
+    irq_ext_wait(&s_th_hard, 1u);
     gext_kv("IRQTHREAD", "hard", (int32)s_th_hard);
     gext_kv("IRQTHREAD", "soft_before", (int32)s_th_soft);
     gext_kv("IRQTHREAD", "masked", (int32)arkrtos_irq_is_masked(IRQ_DEMO_THREAD));
@@ -2525,6 +2641,7 @@ int main(void)
     regmap_demo();
     pinctrl_demo();
     dma_demo();
+    sg_demo();
 #endif
 
 #if (ARKRTOS_USE_IRQ == 1)

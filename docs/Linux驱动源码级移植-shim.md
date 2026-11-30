@@ -119,8 +119,10 @@ get_index_optional`、`devm_gpiod_put`、`gpiod_direction_input/output`、
 `pinctrl_lookup_state`/`pinctrl_select_state`（见 §4.5）、**DMA 映射**
 `dma_alloc_coherent`/`dma_free_coherent`/`dma_map_single`/`dma_unmap_single`/
 `dma_sync_single_for_cpu`/`dma_sync_single_for_device`/`dma_mapping_error`/
-`dmam_alloc_coherent`/`dmam_free_coherent`/`dma_set_mask`/`dma_set_coherent_mask`
-（见 §4.6）、
+`dmam_alloc_coherent`/`dmam_free_coherent`/`dma_set_mask`/`dma_set_coherent_mask`、
+**散列表多段映射** `sg_init_table`/`sg_init_one`/`sg_set_buf`/`sg_next`/`sg_nents`/
+`sg_virt`/`sg_is_last`/`for_each_sg`/`dma_map_sg`/`dma_unmap_sg`/
+`dma_sync_sg_for_cpu`/`dma_sync_sg_for_device`（见 §4.6/§4.9）、
 `clk_get/devm_clk_get/clk_prepare_enable/
 clk_disable_unprepare/clk_get_rate`、`printk`/`pr_*`/`dev_*`、`readl/writel/
 readb/writeb/setbits_le32/clrbits_le32`。
@@ -131,8 +133,9 @@ readb/writeb/setbits_le32/clrbits_le32`。
 - 中断子系统里的 irq domain 树、中断亲和性/优先级继承（线性域够用，见
   `arkrtos_irq.h` 的边界）；`gpio_to_irq` 有回调就用、没回调返回 `-ENOSYS`；
   **本层不创建线程**：线程化下半部的调度由板级调泵（见 §4.8）；
-- scatterlist / `dma_map_sg`、`dma_pool`、dmaengine、IOMMU（DMA 只做单缓冲映射，
-  见 §4.6）；
+- `dma_pool`、dmaengine、IOMMU、`dma_get_required_mask` 一族（多段映射已做，
+  见 §4.9）；**没有 `struct page` 就没有 `sg_page`/`sg_set_page`/`sg_phys`**，
+  多段映射也不做相邻段合并（如实返回 nents）；
 - pinctrl 的**驱动侧**（`pinctrl_register`/`pinctrl_desc`/`pinctrl_map` 表）——那属于板级
   与具体 IOMUX，内核核心只做消费者语义（见 §4.5）；
 - regmap 的寄存器缓存（regcache）、`regmap_field`/`regmap_irq`/`regmap_bus`、
@@ -316,8 +319,9 @@ int  dma_mapping_error(struct device *dev, dma_addr_t addr);
   NULL（不泄漏）；显式 `dmam_free_coherent()` 摘掉自己的登记，防二次释放。
 - **`dma_set_mask`/`dma_set_coherent_mask`**：只做「接受掩码」的语义（本层地址
   是 uptr 宽），传 0 → `-EINVAL`。
-- **不做的**：scatterlist / `dma_map_sg`、`dma_pool`、dmaengine、IOMMU、
-  `dma_get_required_mask` 一族。
+- **不做的**：`dma_pool`、dmaengine、IOMMU、`dma_get_required_mask` 一族。
+  `sg_page`/`sg_set_page`/`sg_phys` 也不做 —— 本层没有 `struct page`（多段映射
+  见 §4.9）。
 
 ### 4.7 gpiod 补充三件：数组、硬件消抖、gpio-hog
 
@@ -402,6 +406,41 @@ int32  arkrtos_ldrv_irq_thread_stats(arkrtos_ldrv_irq_thread_stats_t *out);
   `drops`（队满，队深 = 表深，正常不可达）都在 `arkrtos_ldrv_irq_thread_stats()`
   里可见；不静默丢、不假装处理。
 
+
+### 4.9 scatterlist：多段映射（表结构 + 逐段派发 + 整表回卷）
+
+```c
+struct scatterlist {
+    void      *buf;         /* 段起始 CPU 虚拟地址 */
+    u32        offset;      /* 段内偏移 */
+    u32        length;
+    dma_addr_t dma_address;
+    u32        dma_length;  /* 0 = 未映射 */
+    u32        flags;       /* bit0 = SG_FLAG_LAST（对应 Linux 的 SG_END） */
+};
+int  dma_map_sg(struct device *dev, struct scatterlist *sg, int nents,
+                enum dma_data_direction dir);
+void dma_unmap_sg(...);                          /* 解掉表里所有已映射段 */
+void dma_sync_sg_for_cpu/_for_device(...);       /* 只碰已映射段 */
+```
+
+- **表结构不抄 Linux 的 `page_link`**：本层没有 `struct page`，用 `buf + offset`
+  直接持 CPU 虚拟地址，Linux 的 `SG_END` 魔数落成显式 `flags` 位。**故意不提供
+  `sg_page`/`sg_set_page`/`sg_phys`**：驱动写了它们编译期就报错（响亮的失败），
+  比编译通过、运行时把一个虚拟地址当物理地址用（静默损坏）好得多。
+- **建表必须走 `sg_init_table()`**：它清零并把末项打 `SG_FLAG_LAST`，
+  `sg_nents`/`sg_next`/`for_each_sg` 都靠这个标记收尾。手工填的表不打标记就会
+  走飞 —— 本层不做魔数探测去猜"这张表是谁填的"。
+- **逐段派发，不合并**：`dma_map_sg()` 对每个非空段调板级 `map_single()`，
+  返回**传入的 nents**（Linux 允许合并相邻段并返回更小的值；这里不做，因为
+  "返回值与表项不一致"只在边界条件下咬人，航空级不赌）。
+- **零长段跳过**：`length == 0` 的段既不派发也不写 `dma_address`，`dma_length`
+  留 0 —— `sync`/`unmap` 只碰 `dma_length != 0` 的段。
+- **坏段整表回卷**：任一段 `buf` 为空 / `length` 为 0 但要求映射 / `offset+length`
+  溢出 / 板级 `map_single` 映射失败，就把**已经映射的段全部解掉**并清字段、
+  返回 0。设备拿到半张表就是静默数据损坏，与 Linux 同口径。
+- **没有板级 ops 就返回 0**（表不变、不派发）：和单缓冲一样，本层不认识地址与
+  cache，猜不得。
 
 ## 5 开关与构建
 
@@ -494,6 +533,24 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [DMA] dmam_after=1
 [DMA] mask_bad=-22
 [DMA] PASS
+[SG] nents=3
+[SG] last=1
+[SG] next_null=1
+[SG] virt_off=1
+[SG] empty_len=0
+[SG] map=3
+[SG] maps=2
+[SG] addr0=1
+[SG] addr1=1
+[SG] len0=8
+[SG] len2=0
+[SG] sync_dev=2
+[SG] sync_cpu=2
+[SG] unmap=2
+[SG] rollback=0
+[SG] rollback_unmap=1
+[SG] left=0
+[SG] PASS
 [GPIOARR] count=2
 [GPIOARR] ndescs=2
 [GPIOARR] desc0_low=0
@@ -572,6 +629,13 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 | `dir_to_device=0` | 映射方向原样透传给板级（0 = `DMA_TO_DEVICE`） |
 | `sync_dev=1` / `sync_cpu=1` / `unmap=1` | 三个后置动作各派发一次，`to_cpu` 方向由 API 决定 |
 | `dmam_full_err=1` / `dmam_after=1` | dmam 表满明确失败（块退回板级）；显式 free 少一项 |
+| `[SG] nents=3` / `last=1` / `next_null=1` | 三段表由 `sg_init_table` 打 END 标记，`sg_nents` 数得对，越界 `sg_next` 折 NULL |
+| `[SG] virt_off=1` / `empty_len=0` | `sg_virt` 叠了段内偏移；末尾空段保持空（不是被当成一段真数据） |
+| `[SG] map=3` / `maps=2` | 返回值是传入的 nents（不合并）；真正派发只有 2 段 —— 零长段没打扰板级 |
+| `[SG] addr0=1` / `addr1=1` / `len0=8` | 每段的 `dma_address` 来自它自己的 `map_single`，段 1 带偏移；`dma_len` 照抄段长 |
+| `[SG] sync_dev=2` / `sync_cpu=2` | 两个同步动作只碰已映射段（空段不该被刷缓存） |
+| `[SG] unmap=2` / `left=0` | 解映射只对已映射段派发，解完 `dma_length` 全归零 |
+| `[SG] rollback=0` / `rollback_unmap=1` | 第三段超上限 → 整表回卷：返回 0，已映射的那段被解掉（泄漏 0） |
 | `[GPIOARR] ndescs=2` / `requests=2` | 两格一个描述符，`gpios = <6 0; 7 1>` 一次全取 |
 | `[GPIOARR] bad=-19` / `bad_left=0` | 第二格编号 999 越界 → `-ENODEV`，第一格已申请也必须退回 |
 | `[GPIOARR] after_put=0` | `gpiod_put_array` 与 legacy 共用记账，put 后全释放 |
@@ -595,7 +659,7 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 
 1. **关档零符号**：`LDRV=0` 构建后 `arm-none-eabi-nm` 查不到任何 shim 符号；
 2. **开关一致**：`features.h` 默认 0 与 `Kconfig.features` 同名项同时存在；
-3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：574 条断言，覆盖 arena
+3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：616 条断言，覆盖 arena
    （首次适配/拆分/前后合并/耗尽/复用清零）、devres（登记/逆序回卷/表满/外部指针
    拒绝）、设备树（存在/缺失/长度不足/index/bool/整串 compatible/name 兜底）、
    platform（重名/表满/无 probe/匹配与探测/探测失败记账/资源与 IRQ/注销）、gpiolib
@@ -616,24 +680,30 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
    该句柄 `-EINVAL`、装/卸回调、devm 复用 `res[]` 与显式 put 摘登记）、
    **DMA**（无 ops 时 alloc/map 失败与哨兵、参数/方向校验、identity 透传、
    sync 的 `to_cpu` 方向、unmap/sync 跳过无效映射、dmam 登记表满退回、显式
-   free 摘登记与 release_all 收尾、掩码协商）、
+   free 摘登记与 release_all 收尾、掩码协商）、**scatterlist**（建表打 END/
+   `sg_nents`/`sg_next` 越界/`sg_virt` 偏移/空段无 virt/NULL 安全、逐段派发与零长
+   段跳过、`dma_len` 与地址、参数关四连、sync 各两次且 `to_cpu` 正确、unmap 清字段
+   且之后再 sync 为 0、坏段整表回卷与已映射段解掉）、
    `printf`（`%08x`/`%08lx`/`%-8s`/`%08d` 符号位/
    `%p`/`%%`/行尾只补一个换行）；
 4. **QEMU 逐行对账**：5 路探测基址从 `board/imx6ull_100ask/arkrtos_board.c` 的
    `IMX6UL_GPIO_BASE(n)` / `IMX6UL_GPIO_NUM` 求出、每控制器线数从
    `MXC_GPIO_NR_LINES` 求出，不抄常数；外加负向探测 `rc=-5`、gpiolib 读数、账本
    行（`heap_used=440 peak=480 devres=10`）、15 行 `[GPIOD]` + 11 行 `[REGMAP]` +
-   14 行 `[PINCTRL]` + 15 行 `[DMA]` + 9 行 `[GPIOARR]` + 9 行 `[DEBOUNCE]` +
-   10 行 `[HOG]` + 7 行 `[IRQSHARE]` + 11 行 `[IRQTHREAD]` 读数与十个 `PASS`，且不得出现
+   14 行 `[PINCTRL]` + 15 行 `[DMA]` + 17 行 `[SG]` + 9 行 `[GPIOARR]` +
+   9 行 `[DEBOUNCE]` + 10 行 `[HOG]` + 7 行 `[IRQSHARE]` + 11 行 `[IRQTHREAD]`
+   读数与十一个 `PASS`，且不得出现
    `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`。
 
-门禁自带 `self_check()`：合成一份好日志必须全过；46 类坏日志（缺 `[LDRV] PASS`、
+门禁自带 `self_check()`：合成一份好日志必须全过；51 类坏日志（缺 `[LDRV] PASS`、
 基址错、探测数错、devres 未回卷、heap 数错、errno 错、编号边界错、to_irq 假支持、
 负向 rc 错、漏进 `FAIL`、漏进 `A7 FATAL`、gpiod to_irq 假支持、gpiod noent 错、
 gpiod 请求泄漏、缺 `[GPIOD] PASS`、regmap 越界放行、regmap 读到缓存而非硬件、
    regmap devm 泄漏、缺 `[REGMAP] PASS`、pinctrl 无钩子却假报成功、pinctrl 状态名送错、
    pinctrl devm 泄漏、缺 `[PINCTRL] PASS`、DMA 无 ops 却假报分配成功、DMA 方向丢失、
-   dmam 泄漏、掩码 0 被接受、缺 `[DMA] PASS`、数组半途失败却没回卷、数组 `ndescs` 错、
+   dmam 泄漏、掩码 0 被接受、缺 `[DMA] PASS`、零长段也派发、段偏移丢失、
+   同步碰到未映射段、解映射漏掉一段、坏段没整表回卷、回卷泄漏已映射段、
+   缺 `[SG] PASS`、数组半途失败却没回卷、数组 `ndescs` 错、
    无钩子却假报消抖成功、消抖微秒数丢失、hog 半途失败留下占用线、hog 失败后 chip 没回卷、
    hog 的 active-low 没取反、共享线扇出在第一条 NONE 处就停、共享线过早摘线、
    共享线最后一条 free 后泄漏、下半部在中断上下文里跑、`ONESHOT` 没关线、

@@ -401,7 +401,16 @@ void arkrtos_port_exit_critical(uint32 state)
     arkrtos_rt_crit_exit();
 #endif
 
-    if((state & A7_CPSR_I_BIT) != 0u)
+    /* **条件不能反过来。** A-profile 的 CPSR.I 是「置 1 = 关中断」，与
+     * LoongArch 的 CRMD.IE、RISC-V 的 mstatus.MIE（置 1 = 开）方向相反：
+     * 只有「进临界区之前是**开着**的」（I 位为 0）才需要在出口开回来；
+     * 之前就已经关着（嵌套）的，出口必须保持关着。
+     * 写成 `!= 0` 会同时犯两个错：从开着的上下文进来后永远不开中断（任务
+     * 从此收不到节拍、调度器静默瘫痪），从关着的上下文进来却在出口开中断
+     * （异常内的嵌套由 arkrtos_port_enable_irq 的 s_in_trap 门控兜住，但
+     * 语义已经错了）。QEMU 上实测到的现象是：主流程里注入的 SGI 只能等
+     * 某次 putc 的临界区尾巴「碰巧」开中断才被取到，读数随代码布局漂移。 */
+    if((state & A7_CPSR_I_BIT) == 0u)
     {
         /* 走统一入口：异常内部由它压住不开（原因见 arkrtos_port_enable_irq） */
         arkrtos_port_enable_irq();
@@ -2371,6 +2380,11 @@ void arkrtos_port_irq_init(void)
     a7_puts(" vbar=");
     a7_puthex((uint32)(unsigned long)a7_vectors);
     a7_puts("\n");
+
+    /* 复位后 CPSR.I = 1，GIC/定时器都就绪了就得显式开 —— 上面每一次打印
+     * 都会进出临界区，靠 exit_critical 的副作用「碰巧」开中断是不允许的：
+     * 临界区必须恢复进它之前的状态，不能兼任开机开关。 */
+    arkrtos_port_enable_irq();
 }
 
 /**

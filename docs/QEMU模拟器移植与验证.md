@@ -10064,6 +10064,23 @@ GPT 两次读数不同、末行 `IMX6ULL-BOOT OK`；判定函数自带合成日�
 `rfeia sp!` 取 [56]/[60]。IRQ 的 frame[14] 语义是 `LR_irq`（被打断指令 + 4），
 排查时不要当精确 PC 用。
 
+### 16.3.1 第六个根因：临界区出口把 I 位方向写反了（2026-12-01）
+
+发现路径：给 Linux 驱动 shim 的共享线/线程化下半部做 QEMU 对账时，
+`[IRQSHARE] a=0`、`[IRQTHREAD] hard=0` —— 注入的 SGI 明明挂起了，处理器却要等到
+**下一次 `putc`** 才被叫起来，读数随代码布局漂移（同一份代码换个 demo 顺序就
+从"过"变成"不过"）。
+
+| 现象 | 根因 | 处置 |
+|---|---|---|
+| 注入 SGI 后立即读账本时有时无；插入纯计算自旋（甚至 `wfi`）也等不到；只有在某次打印之后才凑齐 | `arkrtos_port_exit_critical()` 写成 `if (state & A7_CPSR_I_BIT) enable_irq()`。A-profile 的 CPSR.I 是**置 1 = 关中断**，与 LoongArch 的 `CRMD.IE`、RISC-V 的 `mstatus.MIE`（置 1 = 开）极性相反 ⇒ 从**开着**进临界区后出口永远不开（任务从此收不到节拍、调度器静默瘫痪），从**关着**进却在出口开中断。复位后 I=1，主流程的中断于是只能靠"某次 `putc` 在关着的状态下进出临界区"这个副作用被打开 | 条件反转为 `if ((state & A7_CPSR_I_BIT) == 0u)`，并在 port 初始化末尾（GIC/定时器就绪之后）显式 `arkrtos_port_enable_irq()`：复位后的开中断必须是明确的一步，不能兼任临界区的副作用 |
+
+修复后同一份代码连跑三次，`[IRQSHARE] a=1 b=1`、`[IRQTHREAD] hard=1` 稳定成立，
+与代码布局无关；A7 的 5 路 GPIO / gpiod / regmap / pinctrl / DMA / scatterlist /
+共享线 / 线程化下半部十一组读数全绿。教训：**跨架构移植时，位极性与类型一样是契约**
+—— `enter/exit_critical` 返回值的每一位含义必须逐条对照该架构手册，不能按其它
+port 的"直觉"照抄。
+
 ### 16.4 门禁
 
 `tools/qemu_a7_kernel_gate.py` → `ci_gate.py` 的 `imx6ul-kernel` 项。判据：

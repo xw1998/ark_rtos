@@ -120,8 +120,11 @@ registration, see 4.7), the **register map** `regmap_init_mmio`/
 `devm_pinctrl_put`/`pinctrl_lookup_state`/`pinctrl_select_state` (see 4.5),
 **DMA mapping** `dma_alloc_coherent`/`dma_free_coherent`/`dma_map_single`/
 `dma_unmap_single`/`dma_sync_single_for_{cpu,device}`/`dma_mapping_error`/
-`dmam_alloc_coherent`/`dmam_free_coherent`/`dma_set_mask`/`dma_set_coherent_mask`
-(see 4.6), `clk_*`,
+`dmam_alloc_coherent`/`dmam_free_coherent`/`dma_set_mask`/`dma_set_coherent_mask`,
+the **scatterlist multi-segment mapping** `sg_init_table`/`sg_init_one`/
+`sg_set_buf`/`sg_next`/`sg_nents`/`sg_virt`/`sg_is_last`/`for_each_sg`/
+`dma_map_sg`/`dma_unmap_sg`/`dma_sync_sg_for_{cpu,device}` (see 4.6/4.9),
+`clk_*`,
 `printk`/`pr_*`/`dev_*`,
 `readl/writel/readb/writeb/setbits_le32/clrbits_le32`.
 
@@ -130,8 +133,9 @@ affinity (the linear domain suffices, see `arkrtos_irq.h`); **this layer creates
 no threads** — scheduling a threaded bottom half is a board/app decision, the
 pump is called from the board (see 4.8); `gpio_to_irq` returns `-ENOSYS` without
 a callback;
-scatterlist / `dma_map_sg`,
-`dma_pool`, dmaengine, IOMMU (DMA is single-buffer mapping only, see 4.6); the pinctrl **driver
+`dma_pool`, dmaengine, IOMMU, the `dma_get_required_mask` family (multi-segment
+mapping exists, see 4.9); **no `struct page` means no `sg_page`/`sg_set_page`/
+`sg_phys`**, and no adjacent-segment merging (nents is returned verbatim); the pinctrl **driver
 side** (`pinctrl_register`/`pinctrl_desc`/`pinctrl_map` tables, which belong to the
 board and a specific IOMUX — the core only provides consumer semantics, see 4.5);
 regmap's
@@ -322,7 +326,9 @@ int  dma_mapping_error(struct device *dev, dma_addr_t addr);
   its entry so `release_all` cannot double-free.
 - **`dma_set_mask`/`dma_set_coherent_mask`** only accept a mask (addresses are
   uptr-wide); 0 -> `-EINVAL`.
-- **Not done**: scatterlist / `dma_map_sg`, `dma_pool`, dmaengine, IOMMU.
+- **Not done**: `dma_pool`, dmaengine, IOMMU, the `dma_get_required_mask`
+  family. `sg_page`/`sg_set_page`/`sg_phys` are absent too — there is no
+  `struct page` in this layer (multi-segment mapping is in 4.9).
 
 ### 4.7 The three gpiod extras: arrays, hardware debounce, gpio-hog
 
@@ -426,6 +432,50 @@ int32  arkrtos_ldrv_irq_thread_stats(arkrtos_ldrv_irq_thread_stats_t *out);
   construction) are visible in `arkrtos_ldrv_irq_thread_stats()` — nothing is
   dropped silently and nothing pretends to have been handled.
 
+### 4.9 scatterlist: multi-segment mapping (table structure, per-segment dispatch, whole-table unwind)
+
+```c
+struct scatterlist {
+    void      *buf;         /* start of the segment, CPU virtual address */
+    u32        offset;      /* offset inside the segment */
+    u32        length;
+    dma_addr_t dma_address;
+    u32        dma_length;  /* 0 = not mapped */
+    u32        flags;       /* bit0 = SG_FLAG_LAST (Linux SG_END) */
+};
+int  dma_map_sg(struct device *dev, struct scatterlist *sg, int nents,
+                enum dma_data_direction dir);
+void dma_unmap_sg(...);                        /* unmaps every mapped segment */
+void dma_sync_sg_for_cpu/_for_device(...);     /* touches mapped segments only */
+```
+
+- **The table does not copy Linux's `page_link`**: there is no `struct page`
+  here, so a segment holds its CPU virtual address as `buf + offset` and Linux's
+  `SG_END` magic becomes an explicit `flags` bit. **`sg_page`/`sg_set_page`/
+  `sg_phys` are deliberately absent**: a driver that writes them fails to
+  compile (a loud failure) instead of silently handing a virtual address to a
+  device as a physical one.
+- **Tables must be built with `sg_init_table()`**: it zeroes the table and marks
+  the last entry with `SG_FLAG_LAST`, which is what `sg_nents`/`sg_next`/
+  `for_each_sg` walk to. A hand-filled table without the mark runs off the end —
+  this layer does not sniff magic numbers to guess who filled the table.
+- **Per-segment dispatch, no merging**: `dma_map_sg()` calls the board's
+  `map_single()` for every non-empty segment and returns **the nents it was
+  given** (Linux may merge adjacent segments and return a smaller count; this
+  layer does not, because "return value disagrees with the table" only bites at
+  the edges, and an aviation-grade system does not gamble on that).
+- **Zero-length segments are skipped**: `length == 0` is neither dispatched nor
+  given a `dma_address` (`dma_length` stays 0); `sync`/`unmap` only touch
+  segments with `dma_length != 0`.
+- **A bad segment unwinds the whole table**: a NULL `buf`, a zero `length` on a
+  segment that asked to be mapped, an overflowing `offset + length`, or a board
+  `map_single()` failure releases every segment already mapped, clears the
+  fields and returns 0. A device handed half a table is silent data corruption;
+  same rule as Linux.
+- **No board ops -> 0** (table untouched, nothing dispatched): exactly like the
+  single-buffer path, this layer knows nothing about addresses or caches and
+  will not guess.
+
 ## 5 Switch and build
 
 `ARKRTOS_USE_LINUX_DRV`, default **0** (`arkrtos_features.h` + `Kconfig.features`).
@@ -510,6 +560,24 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [DMA] dmam_after=1
 [DMA] mask_bad=-22
 [DMA] PASS
+[SG] nents=3
+[SG] last=1
+[SG] next_null=1
+[SG] virt_off=1
+[SG] empty_len=0
+[SG] map=3
+[SG] maps=2
+[SG] addr0=1
+[SG] addr1=1
+[SG] len0=8
+[SG] len2=0
+[SG] sync_dev=2
+[SG] sync_cpu=2
+[SG] unmap=2
+[SG] rollback=0
+[SG] rollback_unmap=1
+[SG] left=0
+[SG] PASS
 [IRQSHARE] req_a=0
 [IRQSHARE] req_b=0
 [IRQSHARE] a=1
@@ -556,6 +624,18 @@ the demo board ops return identity bus addresses (QEMU models no DMA controller)
 `unmap=1` show each post-step dispatched once with the right `to_cpu`; and
 `dmam_full_err=1`/`dmam_after=1` show a full dmam table fails explicitly while an
 explicit free drops one entry.
+In the `[SG]` block, `nents=3`/`last=1`/`next_null=1` show a three-segment table
+marked by `sg_init_table` (END flag, counted correctly, `sg_next` past the end is
+NULL); `virt_off=1`/`empty_len=0` show `sg_virt` applies the in-segment offset and
+the trailing empty segment stays empty; `map=3`/`maps=2` show the return value is
+the nents passed in (no merging) while only two segments actually reached the
+board (the zero-length one did not); `addr0=1`/`addr1=1`/`len0=8` show every
+`dma_address` came from its own `map_single` (segment 1 with its offset) and
+`dma_len` mirrors the segment length; `sync_dev=2`/`sync_cpu=2` show the two sync
+steps touch mapped segments only; `unmap=2`/`left=0` show unmapping dispatches
+only for mapped segments and clears their `dma_length`; and `rollback=0`/
+`rollback_unmap=1` show the third segment (over the size cap) unwinds the whole
+table — return 0 and the already-mapped segment is released, nothing leaked.
 In the `[GPIOARR]` block, `ndescs=2`/`requests=2` show `gpios = <6 0; 7 1>` is
 fetched in one shot, `bad=-19`/`bad_left=0` show the second cell (999) is out of
 range and the first line is unwound anyway, and `after_put=0` shows
@@ -580,22 +660,25 @@ execution out; `after_free=0` shows `free_irq` left no dangling handler.
 
 Four parts, all required: (1) `LDRV=0` has **zero** shim symbols under `nm`;
 (2) switch default 0 consistent between `features.h` and `Kconfig`; (3) host test
-`test_ldrv_host.c` — **574** assertions across arena/devres/device-tree/platform/
-gpiolib/gpiod/interrupt/printf/regmap/pinctrl/dma/gpiod-array/shared-irq/
-threaded-irq; (4) QEMU line-by-line reconciliation — 5 controller bases derived
+`test_ldrv_host.c` — **616** assertions across arena/devres/device-tree/platform/
+gpiolib/gpiod/interrupt/printf/regmap/pinctrl/dma/scatterlist/gpiod-array/
+shared-irq/threaded-irq; (4) QEMU line-by-line reconciliation — 5 controller bases derived
 from `IMX6UL_GPIO_BASE(n)`/`IMX6UL_GPIO_NUM`, lines-per-controller from
 `MXC_GPIO_NR_LINES` (no hard-coded constants), plus the negative probe `rc=-5`,
 gpiolib readouts, the `heap_used=440 peak=480 devres=10` ledger, 15 `[GPIOD]` +
-11 `[REGMAP]` + 14 `[PINCTRL]` + 15 `[DMA]` + 9 `[GPIOARR]` + 9 `[DEBOUNCE]` +
-10 `[HOG]` + 7 `[IRQSHARE]` + 11 `[IRQTHREAD]` readouts and all ten `PASS` lines,
+11 `[REGMAP]` + 14 `[PINCTRL]` + 15 `[DMA]` + 17 `[SG]` + 9 `[GPIOARR]` +
+9 `[DEBOUNCE]` + 10 `[HOG]` + 7 `[IRQSHARE]` + 11 `[IRQTHREAD]` readouts and all
+eleven `PASS` lines,
 with no
 `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`. The gate carries a `self_check()` that
-fails if any of 46 bad-log mutations goes uncaught (including an unwound-less
+fails if any of 51 bad-log mutations goes uncaught (including an unwound-less
 partial array, a faked debounce without a hook, a hog with lines left behind, a
 chip that failed to roll back, a non-inverted active-low hog, a shared fan-out
 that stops at the first `IRQ_NONE`, a line detached too early or leaked after the
 last free, a threaded handler that ran in IRQ context, ONESHOT not masked, never
-re-enabled, or a pump that does nothing). It registers as `ci_gate`'s
+re-enabled, a pump that does nothing, a zero-length segment dispatched, a lost
+segment offset, a sync hitting an unmapped segment, an unmap that skips a mapped
+segment, a bad segment not rolled back, or a mapped segment leaked on rollback). It registers as `ci_gate`'s
 `ldrv` item.
 
 A second gate, **`tools/hw_decoupling_gate.py`** (`hw-decoupling` in `ci_gate`),

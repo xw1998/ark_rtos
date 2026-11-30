@@ -21,8 +21,11 @@
 *          两者都是**响亮的失败**，能驱动 `if (!buf) return -ENOMEM;` 按 Linux 写法
 *          退出，而不是让它以为内存已经可用于 DMA。
 
-*          边界（明确不做）：scatterlist / `dma_map_sg`、`dma_pool`、dmaengine、
-*          IOMMU、`dma_get_required_mask` 一族；`dma_set_mask/_coherent_mask` 只
+*          边界（明确不做）：`dma_pool`、dmaengine、IOMMU、`dma_get_required_mask`
+*          一族；**没有 `struct page`，所以不提供 `sg_page`/`sg_set_page`/
+*          `sg_phys`**（要物理地址走 `dma_map_sg` 的交出值，别拿虚拟地址凑）；
+*          多段映射不做相邻段合并（Linux 会合并，本层如实返回 nents）；
+*          `dma_set_mask/_coherent_mask` 只
 *          做「接受并记下宽掩码」的语义（本层地址是 uptr 宽），不做真正的掩码协
 *          商。`dmam_*` 只支持 `alloc/free` 一对（走设备自己的 DMA 登记表）。
 */
@@ -85,5 +88,62 @@ void  dmam_free_coherent(struct device *dev, arkrtos_uptr_t size,
  * 传 0 或超过 64 位 → `-EINVAL`（写错掩码应当当场暴露）。 */
 int dma_set_mask(struct device *dev, u64 mask);
 int dma_set_coherent_mask(struct device *dev, u64 mask);
+
+/* ============================================================
+ * scatterlist：多段（scatter-gather）映射
+ *
+ * Linux 的 `struct scatterlist` 建在 `struct page` 上（`page_link` 低两位是
+ * END/CHAIN 标记），本层没有 `struct page`（物理页由板级 DMA ops 自己管），
+ * 所以这里直接持**CPU 虚拟地址 + 段内偏移**，并把 Linux 的 END 标记落成显式
+ * 的 `flags` 位。形状不同，语义相同：
+ *
+ *   - 表必须由 `sg_init_table()` 建立（它把末项打上 `SG_FLAG_LAST`）。
+ *     手工填表而不打标记，`sg_next()`/`sg_nents()` 会走飞 —— 本层不做魔数
+ *     探测（猜错就是越界读），这是**调用方契约**。
+ *   - `sg_set_buf()` 不模拟 Linux 的 `ARCH_KMALLOC_MINALIGN` 对齐（本层没有
+ *     cache 行概念，对齐由板级 ops 处理）。
+ *   - `dma_map_sg()` 逐段调板级 `map_single`（同一份 ops，不新增接口）；
+ *     任一段失败则**把已映射的段全部解映射**并返回 0（Linux 同口径），
+ *     不留半张表给设备。`length == 0` 的段不调板级、记 `dma_length = 0`。
+ *   - `dma_unmap_sg()` / `dma_sync_sg_for_*()` 只动 `dma_length > 0` 的段，
+ *     与本层「没成功映射过的地址不谈解映射」一致。
+ * ============================================================ */
+struct scatterlist {
+    void      *buf;         /* 本段起始的 CPU 虚拟地址（段内偏移另计） */
+    u32        offset;      /* 段内偏移，字节 */
+    u32        length;      /* 本段有效字节 */
+    dma_addr_t dma_address; /* `dma_map_sg()` 交出：设备侧地址 */
+    u32        dma_length;  /* `dma_map_sg()` 交出：设备侧长度（0 = 未映射） */
+    u32        flags;       /* bit0 = 表尾（对应 Linux 的 SG_END） */
+};
+
+#define SG_FLAG_LAST 0x1u
+
+#define sg_is_last(sg)       (((sg)->flags & SG_FLAG_LAST) != 0u)
+#define sg_dma_address(sg)   ((sg)->dma_address)
+#define sg_dma_len(sg)       ((sg)->dma_length)
+
+/* 表尾标记必须由 `sg_init_table()` 打；nents 为 0 的表非法（不打标记）。 */
+void sg_init_table(struct scatterlist *sg, unsigned int nents);
+void sg_set_buf(struct scatterlist *sg, const void *buf, unsigned int buflen);
+void sg_init_one(struct scatterlist *sg, const void *buf, unsigned int buflen);
+struct scatterlist *sg_next(struct scatterlist *sg);
+void *sg_virt(struct scatterlist *sg);
+unsigned int sg_nents(struct scatterlist *sg);
+
+/* `sg` 为 NULL 或表尾即终止；`nr` 是段数（`dma_map_sg` 的返回值）。 */
+#define for_each_sg(sglist, sg, nr, __i)                                      \
+    for ((__i) = 0, (sg) = (sglist); ((__i) < (nr)) && ((sg) != (void *)0);    \
+         (__i)++, (sg) = sg_next(sg))
+
+/* 返回成功映射的段数（Linux 同口径，失败返回 0 且整表回卷）。 */
+int  dma_map_sg(struct device *dev, struct scatterlist *sg, int nents,
+                enum dma_data_direction dir);
+void dma_unmap_sg(struct device *dev, struct scatterlist *sg, int nents,
+                  enum dma_data_direction dir);
+void dma_sync_sg_for_cpu(struct device *dev, struct scatterlist *sg, int nents,
+                         enum dma_data_direction dir);
+void dma_sync_sg_for_device(struct device *dev, struct scatterlist *sg,
+                            int nents, enum dma_data_direction dir);
 
 #endif /* _LINUX_DMA_MAPPING_H */

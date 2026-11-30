@@ -5856,6 +5856,24 @@ In `A7_TRAP_XMODE` both `stmia sp,{r0-r12,lr}` and the exit `ldmia sp,{r0-r12,lr
 on the PC slot for `rfeia sp!` to read [56]/[60]. For IRQs frame[14] means `LR_irq`
 (interrupted instruction + 4); do not read it as an exact PC while debugging.
 
+### 16.3.1 Sixth root cause: the critical-section exit had the I bit inverted (2026-12-01)
+
+How it surfaced: while reconciling the Linux driver shim's shared lines / threaded
+bottom halves on QEMU, `[IRQSHARE] a=0` and `[IRQTHREAD] hard=0` — the injected SGI
+was pending, but the handler only ran at the **next `putc`**, so the readouts moved
+with code layout (the same code flipped from pass to fail just by reordering a demo).
+
+| Symptom | Root cause | Fix |
+|---|---|---|
+| Readings right after an SGI injection are sometimes right, sometimes 0; a pure compute spin (even with `wfi`) does not help; they only settle after some print | `arkrtos_port_exit_critical()` read `if (state & A7_CPSR_I_BIT) enable_irq()`. On A-profile CPSR.I is **1 = masked**, the opposite polarity of LoongArch's `CRMD.IE` and RISC-V's `mstatus.MIE` (**1 = enabled**) ⇒ after a critical section entered from the *enabled* state, interrupts were never turned back on (a task would then silently stop taking ticks and lose preemption), while one entered from the *masked* state opened them on exit. Reset leaves I=1, so the main flow only got interrupts as a side effect of some `putc` entering a critical section while already masked | invert the condition to `if ((state & A7_CPSR_I_BIT) == 0u)` and call `arkrtos_port_enable_irq()` explicitly at the end of port init (after GIC/timer setup): turning interrupts on after reset must be a deliberate step, not a critical-section side effect |
+
+After the fix, the same code passes three runs in a row with `[IRQSHARE] a=1 b=1`
+and `[IRQTHREAD] hard=1` regardless of layout; all eleven A7 readout groups (GPIO /
+gpiod / regmap / pinctrl / DMA / scatterlist / shared line / threaded half) are green.
+Lesson: **when porting across architectures, bit polarity is part of the contract** —
+every bit of an `enter/exit_critical` return value has to be checked against that
+architecture's manual instead of copied from another port's "intuition".
+
 ### 16.4 Gate
 
 `tools/qemu_a7_kernel_gate.py` → the `imx6ul-kernel` entry in `ci_gate.py`. Criteria:

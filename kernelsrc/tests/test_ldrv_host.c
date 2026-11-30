@@ -1861,6 +1861,123 @@ static void test_dma(void)
 }
 
 /* ------------------------------------------------------------------
+ * 六点五四之一、scatterlist 多段映射
+ *
+ * 测四件事：① 表结构与遍历（末项标记、sg_next/sg_nents/sg_virt）；
+ * ② 逐段派发板级 map_single，零长段不派发；③ 任一段失败**整表回卷**
+ * （已映射的段解掉、dma_length 全 0、返回 0）；④ unmap/sync 只动已映射段。
+ * ------------------------------------------------------------------ */
+static void test_sg(void)
+{
+    static struct device dev;
+    static struct scatterlist sg[3];
+    static struct scatterlist one;
+    int n;
+
+    CK_EQ(arkrtos_ldrv_reset(), 0, "reset before sg tests");
+    (void)arkrtos_ldrv_dma_set_ops((const struct arkrtos_ldrv_dma_ops *)0);
+    memset(&dev, 0, sizeof(dev));
+    dev.init_name = "sg-test";
+
+    /* ① 表结构 */
+    sg_init_table(sg, 3u);
+    CK_EQ(sg_is_last(&sg[0]), 0, "sg: init leaves first entry unmarked");
+    CK_EQ(sg_is_last(&sg[2]), 1, "sg: init marks the last entry");
+    CK_EQ(sg_nents(sg), 3u, "sg: sg_nents walks to the last mark");
+    CK_PTR_EQ(sg_next(&sg[0]), &sg[1], "sg: sg_next is the next entry");
+    CK_PTR_EQ(sg_next(&sg[2]), (struct scatterlist *)0,
+              "sg: sg_next past the last entry is NULL");
+    CK_PTR_EQ(sg_next((struct scatterlist *)0), (struct scatterlist *)0,
+              "sg: sg_next(NULL) is NULL");
+    CK_EQ(sg_nents((struct scatterlist *)0), 0u, "sg: sg_nents(NULL) is 0");
+
+    sg_set_buf(&sg[0], s_dma_buf, 8u);
+    sg[1].buf = s_dma_buf;
+    sg[1].offset = 8u;
+    sg[1].length = 8u;
+    /* sg[2] 保持空段（length 0） */
+    CK_PTR_EQ(sg_virt(&sg[0]), s_dma_buf, "sg: sg_virt is buf + offset");
+    CK_PTR_EQ(sg_virt(&sg[1]), (void *)(s_dma_buf + 8), "sg: sg_virt honours offset");
+    CK_PTR_EQ(sg_virt(&sg[2]), (void *)0, "sg: empty segment has no virt");
+    CK_PTR_EQ(sg_virt((struct scatterlist *)0), (void *)0, "sg: sg_virt(NULL) is NULL");
+    sg_set_buf((struct scatterlist *)0, s_dma_buf, 8u);   /* 不崩即可 */
+
+    sg_init_one(&one, s_dma_buf, 4u);
+    CK_EQ(sg_is_last(&one), 1, "sg: sg_init_one marks a one-entry table");
+    CK_EQ(one.length, 4u, "sg: sg_init_one sets the length");
+
+    /* ② 没有板级 ops：整表不可用（不是假装映射好） */
+    s_dma_map_n = 0u;
+    CK_EQ(dma_map_sg(&dev, sg, 3, DMA_TO_DEVICE), 0,
+          "sg: no ops -> map_sg returns 0");
+    CK_EQ(s_dma_map_n, 0u, "sg: no ops -> board never called");
+    CK_EQ(sg[0].dma_length, 0u, "sg: no ops -> nothing mapped");
+
+    /* ③ 装上 ops：逐段派发，零长段跳过 */
+    (void)arkrtos_ldrv_dma_set_ops(&s_fake_dma_ops);
+    s_dma_map_n = 0u;
+    s_dma_last_dir = -1;
+    n = dma_map_sg(&dev, sg, 3, DMA_FROM_DEVICE);
+    CK_EQ(n, 3, "sg: map_sg reports every entry (no coalescing)");
+    CK_EQ(s_dma_map_n, 2u, "sg: zero-length segment is not dispatched");
+    CK_EQ(s_dma_last_dir, (int)DMA_FROM_DEVICE, "sg: direction passed to board");
+    CK_EQ((long long)sg_dma_address(&sg[0]), (long long)(arkrtos_uptr_t)s_dma_buf,
+          "sg: segment 0 maps to its own address");
+    CK_EQ((long long)sg_dma_address(&sg[1]),
+          (long long)(arkrtos_uptr_t)(s_dma_buf + 8),
+          "sg: segment 1 maps with its offset applied");
+    CK_EQ(sg_dma_len(&sg[0]), 8u, "sg: dma_len mirrors the segment length");
+    CK_EQ(sg_dma_len(&sg[2]), 0u, "sg: empty segment stays unmapped");
+
+    /* 参数关：一律 0，板级计数不动 */
+    s_dma_map_n = 0u;
+    CK_EQ(dma_map_sg((struct device *)0, sg, 3, DMA_TO_DEVICE), 0,
+          "sg: NULL dev -> 0");
+    CK_EQ(dma_map_sg(&dev, (struct scatterlist *)0, 3, DMA_TO_DEVICE), 0,
+          "sg: NULL table -> 0");
+    CK_EQ(dma_map_sg(&dev, sg, 0, DMA_TO_DEVICE), 0, "sg: nents 0 -> 0");
+    CK_EQ(dma_map_sg(&dev, sg, 3, DMA_NONE), 0, "sg: DMA_NONE -> 0");
+    CK_EQ(s_dma_map_n, 0u, "sg: rejected calls never reach the board");
+
+    /* sync：只动已映射段 */
+    s_dma_sync_dev_n = 0u;
+    s_dma_sync_cpu_n = 0u;
+    s_dma_last_to_cpu = -1;
+    dma_sync_sg_for_device(&dev, sg, 3, DMA_FROM_DEVICE);
+    CK_EQ(s_dma_sync_dev_n, 2u, "sg: sync_for_device touches mapped segments only");
+    CK_EQ(s_dma_last_to_cpu, 0, "sg: sync_for_device passes to_cpu=0");
+    dma_sync_sg_for_cpu(&dev, sg, 3, DMA_FROM_DEVICE);
+    CK_EQ(s_dma_sync_cpu_n, 2u, "sg: sync_for_cpu touches mapped segments only");
+    CK_EQ(s_dma_last_to_cpu, 1, "sg: sync_for_cpu passes to_cpu=1");
+
+    /* ④ unmap：逐段还回去，字段清空 */
+    s_dma_unmap_n = 0u;
+    dma_unmap_sg(&dev, sg, 3, DMA_FROM_DEVICE);
+    CK_EQ(s_dma_unmap_n, 2u, "sg: unmap_sg releases mapped segments");
+    CK_EQ(sg[0].dma_length, 0u, "sg: unmap clears dma_len");
+    CK_EQ(sg[1].dma_length, 0u, "sg: unmap clears the second dma_len");
+    s_dma_sync_dev_n = 0u;
+    dma_sync_sg_for_device(&dev, sg, 3, DMA_FROM_DEVICE);
+    CK_EQ(s_dma_sync_dev_n, 0u, "sg: sync after unmap is a no-op");
+
+    /* ⑤ 中途失败：整表回卷（第一段已映射也必须解掉） */
+    sg_init_table(sg, 3u);
+    sg_set_buf(&sg[0], s_dma_buf, 8u);
+    sg[1].buf = s_dma_buf;
+    sg[1].length = 64u;                    /* 超出板级上限 -> map 失败 */
+    s_dma_map_n = 0u;
+    s_dma_unmap_n = 0u;
+    CK_EQ(dma_map_sg(&dev, sg, 3, DMA_TO_DEVICE), 0,
+          "sg: one bad segment fails the whole table");
+    CK_EQ(s_dma_map_n, 1u, "sg: board mapped the good segment first");
+    CK_EQ(s_dma_unmap_n, 1u, "sg: the good segment is unwound");
+    CK_EQ(sg[0].dma_length, 0u, "sg: unwound segment keeps no dma_len");
+    CK_EQ(sg[1].dma_length, 0u, "sg: failed segment keeps no dma_len");
+
+    (void)arkrtos_ldrv_dma_set_ops((const struct arkrtos_ldrv_dma_ops *)0);
+}
+
+/* ------------------------------------------------------------------
  * 六点五五、gpiod 数组 / 硬件防抖 / gpio-hog
  * ------------------------------------------------------------------ */
 static const u32 s_arr_two[4]   = { 1u, 0u, 2u, 1u };    /* 两个描述符 */
@@ -2063,6 +2180,7 @@ int main(void)
     test_regmap();
     test_pinctrl();
     test_dma();
+    test_sg();
     test_printf();
     test_reset_semantics();
     test_irq();

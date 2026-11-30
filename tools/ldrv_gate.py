@@ -360,6 +360,27 @@ def judge(text, geo):
     need(r"^\[DMA\] mask_bad=-22$", "dma_set_mask(0) -> -EINVAL")
     need(r"^\[DMA\] PASS$", "DMA PASS")
 
+    # --- scatterlist 多段映射：末项标记与段内偏移、逐段派发（零长段不派发）、
+    #     映射地址带段偏移、sync/unmap 只动已映射段、坏段整表回卷 ---
+    need(r"^\[SG\] nents=3$", "sg: sg_nents counts to the END mark")
+    need(r"^\[SG\] last=1$", "sg: sg_init_table marks the last entry")
+    need(r"^\[SG\] next_null=1$", "sg: sg_next past the end is NULL")
+    need(r"^\[SG\] virt_off=1$", "sg: sg_virt applies the segment offset")
+    need(r"^\[SG\] empty_len=0$", "sg: the trailing segment stays empty")
+    need(r"^\[SG\] map=3$", "sg: dma_map_sg reports every entry")
+    need(r"^\[SG\] maps=2$", "sg: zero-length segment is not dispatched")
+    need(r"^\[SG\] addr0=1$", "sg: segment 0 maps to its own address")
+    need(r"^\[SG\] addr1=1$", "sg: segment 1 maps with the offset applied")
+    need(r"^\[SG\] len0=8$", "sg: dma_len mirrors the segment length")
+    need(r"^\[SG\] len2=0$", "sg: empty segment stays unmapped")
+    need(r"^\[SG\] sync_dev=2$", "sg: sync_for_device touches mapped segments only")
+    need(r"^\[SG\] sync_cpu=2$", "sg: sync_for_cpu touches mapped segments only")
+    need(r"^\[SG\] unmap=2$", "sg: unmap_sg releases mapped segments")
+    need(r"^\[SG\] rollback=0$", "sg: one bad segment fails the whole table")
+    need(r"^\[SG\] rollback_unmap=1$", "sg: the mapped segment is unwound")
+    need(r"^\[SG\] left=0$", "sg: nothing is left mapped after rollback")
+    need(r"^\[SG\] PASS$", "SG PASS")
+
     # --- gpiod 数组：一次取全部描述符、active-low 从标志格来、put 后记账回 0；
     #     坏档里第二个编号越界必须整组回卷（-ENODEV 且 requests 留 0） ---
     need(r"^\[GPIOARR\] count=2$", "array: gpiod_count=2")
@@ -546,6 +567,27 @@ def _synthetic(geo, **over):
     if over.get("dma_pass", True):
         rows.append("[DMA] PASS")
     rows += [
+        "[SG] nents=%d" % over.get("sg_nents", 3),
+        "[SG] last=%d" % over.get("sg_last", 1),
+        "[SG] next_null=%d" % over.get("sg_nextnull", 1),
+        "[SG] virt_off=%d" % over.get("sg_virtoff", 1),
+        "[SG] empty_len=%d" % over.get("sg_emptylen", 0),
+        "[SG] map=%d" % over.get("sg_map", 3),
+        "[SG] maps=%d" % over.get("sg_maps", 2),
+        "[SG] addr0=%d" % over.get("sg_addr0", 1),
+        "[SG] addr1=%d" % over.get("sg_addr1", 1),
+        "[SG] len0=%d" % over.get("sg_len0", 8),
+        "[SG] len2=%d" % over.get("sg_len2", 0),
+        "[SG] sync_dev=%d" % over.get("sg_syncdev", 2),
+        "[SG] sync_cpu=%d" % over.get("sg_synccpu", 2),
+        "[SG] unmap=%d" % over.get("sg_unmap", 2),
+        "[SG] rollback=%d" % over.get("sg_rollback", 0),
+        "[SG] rollback_unmap=%d" % over.get("sg_rollunmap", 1),
+        "[SG] left=%d" % over.get("sg_left", 0),
+    ]
+    if over.get("sg_pass", True):
+        rows.append("[SG] PASS")
+    rows += [
         "[GPIOARR] count=%d" % over.get("ga_count", 2),
         "[GPIOARR] ndescs=%d" % over.get("ga_ndescs", 2),
         "[GPIOARR] desc0_low=%d" % over.get("ga_low0", 0),
@@ -654,6 +696,13 @@ def self_check():
         ("dma dmam leaked", {"dma_after": 2}),
         ("dma mask accepted 0", {"dma_mask": 0}),
         ("dma PASS missing", {"dma_pass": False}),
+        ("sg zero-length segment dispatched", {"sg_maps": 3}),
+        ("sg offset lost in mapping", {"sg_addr1": 0}),
+        ("sg sync hits unmapped segment", {"sg_syncdev": 3}),
+        ("sg unmap skips a mapped segment", {"sg_unmap": 1}),
+        ("sg bad segment not rolled back", {"sg_rollback": 3, "sg_left": 8}),
+        ("sg mapped segment leaked on rollback", {"sg_rollunmap": 0}),
+        ("sg PASS missing", {"sg_pass": False}),
         ("array not unwound", {"ga_badleft": 1}),
         ("array ndescs wrong", {"ga_ndescs": 1}),
         ("debounce faked without hook", {"db_nohook": 0}),
@@ -835,9 +884,10 @@ def main(argv):
            "not stop the chain, line detaches only after the last action), "
            "threaded IRQ (hard handler queues only, IRQF_ONESHOT masks until the "
            "task-context pump runs the bottom half, wake hook, free purges "
-           "pending), "
-           "[LDRV]/[GPIOD]/[REGMAP]/[PINCTRL]/[DMA]/[GPIOARR]/[DEBOUNCE]/[HOG]/"
-           "[IRQSHARE]/[IRQTHREAD] "
+           "pending), scatterlist (per-segment dispatch through the board ops, "
+           "zero-length segments skipped, whole-table unwind on a bad segment), "
+           "[LDRV]/[GPIOD]/[REGMAP]/[PINCTRL]/[DMA]/[SG]/[GPIOARR]/[DEBOUNCE]/"
+           "[HOG]/[IRQSHARE]/[IRQTHREAD] "
            "PASS on %s"
            % (geo["num"],
               ",".join("0x%08x" % b for b in geo["bases"]),

@@ -2541,6 +2541,197 @@ int dma_set_coherent_mask(struct device *dev, u64 mask)
 }
 
 /* ============================================================
+ * 六点十、scatterlist：多段映射（同一份板级 ops，不新增接口）
+ *
+ *          本层只做「表结构 + 逐段派发 + 失败整表回卷」。每段的地址与 cache
+ *          维护仍是板级 `map_single`/`unmap_single`/`sync_single` 的责任，
+ *          所以一张 sg 表和一次 `dma_map_single()` 走的是同一条路径 —— 换 SoC
+ *          只换板级 ops。没有 `struct page`，段直接持 CPU 虚拟地址（见头文件）。
+ *
+ *          为什么失败要整表回卷：设备拿到半张表就会按自己的长度去读写，
+ *          后半段是垃圾地址 —— 静默数据损坏。所以要么整张表可用，要么 0、
+ *          一条都不留（Linux 同口径）。
+ * ============================================================ */
+
+void sg_init_table(struct scatterlist *sg, unsigned int nents)
+{
+    unsigned int i;
+
+    if (!sg || (nents == 0u)) {
+        return;                            /* 空表：调用方契约错误，不打标记 */
+    }
+    for (i = 0u; i < nents; i++) {
+        sg[i].buf = (void *)0;
+        sg[i].offset = 0u;
+        sg[i].length = 0u;
+        sg[i].dma_address = (dma_addr_t)0;
+        sg[i].dma_length = 0u;
+        sg[i].flags = 0u;
+    }
+    sg[nents - 1u].flags |= SG_FLAG_LAST;
+}
+
+void sg_set_buf(struct scatterlist *sg, const void *buf, unsigned int buflen)
+{
+    if (!sg) {
+        return;
+    }
+    sg->buf = (void *)buf;                 /* 本层不做 MINALIGN 对齐（见头文件） */
+    sg->offset = 0u;
+    sg->length = buflen;
+}
+
+void sg_init_one(struct scatterlist *sg, const void *buf, unsigned int buflen)
+{
+    sg_init_table(sg, 1u);
+    sg_set_buf(sg, buf, buflen);
+}
+
+struct scatterlist *sg_next(struct scatterlist *sg)
+{
+    if (!sg || sg_is_last(sg)) {
+        return (struct scatterlist *)0;    /* 表尾之后没有下一项 */
+    }
+    return sg + 1;
+}
+
+void *sg_virt(struct scatterlist *sg)
+{
+    if (!sg || !sg->buf) {
+        return (void *)0;
+    }
+    return (void *)((arkrtos_uptr_t)sg->buf + (arkrtos_uptr_t)sg->offset);
+}
+
+unsigned int sg_nents(struct scatterlist *sg)
+{
+    unsigned int n = 0u;
+
+    while (sg) {
+        n++;
+        if (sg_is_last(sg)) {
+            break;
+        }
+        sg++;
+    }
+    return n;
+}
+
+/* 段是否可交给板级：有虚拟地址、长度非 0、偏移+长度不溢出。 */
+static int ldrv_sg_seg_ok(const struct scatterlist *sg)
+{
+    if (!sg->buf || (sg->length == 0u)) {
+        return 0;
+    }
+    if ((arkrtos_uptr_t)sg->offset > ((arkrtos_uptr_t)~(arkrtos_uptr_t)0) -
+                                     (arkrtos_uptr_t)sg->length) {
+        return 0;
+    }
+    return 1;
+}
+
+/* 把已经映射过的前 n 段还回去（失败回卷与 unmap 共用）。 */
+static void ldrv_sg_unwind(struct device *dev, struct scatterlist *sg,
+                           int n, int dir)
+{
+    int i;
+
+    for (i = 0; i < n; i++) {
+        if (sg[i].dma_length == 0u) {
+            continue;
+        }
+        if (s_dma_ops && s_dma_ops->unmap_single) {
+            s_dma_ops->unmap_single(dev, sg[i].dma_address,
+                                    (arkrtos_uptr_t)sg[i].dma_length, dir);
+        }
+        sg[i].dma_address = (dma_addr_t)0;
+        sg[i].dma_length = 0u;
+    }
+}
+
+int dma_map_sg(struct device *dev, struct scatterlist *sg, int nents,
+               enum dma_data_direction dir)
+{
+    int i;
+
+    if (!dev || !sg || (nents <= 0) || !ldrv_dma_dir_ok((int)dir)) {
+        return 0;
+    }
+    if (!s_dma_ops || !s_dma_ops->map_single) {
+        return 0;                          /* 没人做 cache 维护：整表不可用 */
+    }
+    for (i = 0; i < nents; i++) {
+        dma_addr_t d;
+
+        if (!ldrv_sg_seg_ok(&sg[i])) {
+            /* 空段不派发（dma_length=0 表示"未映射"）；有 buf 却长度 0 也走这里，
+             * 与 Linux「段长度不得为 0」的调用契约一致，不猜。 */
+            sg[i].dma_address = (dma_addr_t)0;
+            sg[i].dma_length = 0u;
+            continue;
+        }
+        d = s_dma_ops->map_single(dev, sg_virt(&sg[i]),
+                                  (arkrtos_uptr_t)sg[i].length, (int)dir);
+        if (d == DMA_MAPPING_ERROR) {
+            ldrv_sg_unwind(dev, sg, i, (int)dir);   /* 整表回卷，一条不留 */
+            return 0;
+        }
+        sg[i].dma_address = d;
+        sg[i].dma_length = sg[i].length;
+    }
+    return nents;                          /* 本层不合并相邻段，如实返回段数 */
+}
+
+void dma_unmap_sg(struct device *dev, struct scatterlist *sg, int nents,
+                  enum dma_data_direction dir)
+{
+    if (!dev || !sg || (nents <= 0) || !ldrv_dma_dir_ok((int)dir)) {
+        return;
+    }
+    ldrv_sg_unwind(dev, sg, nents, (int)dir);
+}
+
+void dma_sync_sg_for_cpu(struct device *dev, struct scatterlist *sg, int nents,
+                         enum dma_data_direction dir)
+{
+    int i;
+
+    if (!dev || !sg || (nents <= 0) || !ldrv_dma_dir_ok((int)dir)) {
+        return;
+    }
+    if (!s_dma_ops || !s_dma_ops->sync_single) {
+        return;                            /* 没 map 成功过就走不到这里 */
+    }
+    for (i = 0; i < nents; i++) {
+        if (sg[i].dma_length == 0u) {
+            continue;
+        }
+        s_dma_ops->sync_single(dev, sg[i].dma_address,
+                               (arkrtos_uptr_t)sg[i].dma_length, (int)dir, 1);
+    }
+}
+
+void dma_sync_sg_for_device(struct device *dev, struct scatterlist *sg,
+                            int nents, enum dma_data_direction dir)
+{
+    int i;
+
+    if (!dev || !sg || (nents <= 0) || !ldrv_dma_dir_ok((int)dir)) {
+        return;
+    }
+    if (!s_dma_ops || !s_dma_ops->sync_single) {
+        return;
+    }
+    for (i = 0; i < nents; i++) {
+        if (sg[i].dma_length == 0u) {
+            continue;
+        }
+        s_dma_ops->sync_single(dev, sg[i].dma_address,
+                               (arkrtos_uptr_t)sg[i].dma_length, (int)dir, 0);
+    }
+}
+
+/* ============================================================
  * 七、clk 哑实现
  * ============================================================ */
 
