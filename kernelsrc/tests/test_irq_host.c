@@ -29,6 +29,10 @@
 /* ------------------------------------------------------------------
  * 平台桩
  * ------------------------------------------------------------------ */
+/* 先声明后定义：warn 门禁开着 -Wmissing-prototypes，桩也不例外。 */
+uint32 arkrtos_port_enter_critical(void);
+void   arkrtos_port_exit_critical(uint32 state);
+
 uint32 arkrtos_port_enter_critical(void) { return 0u; }
 void   arkrtos_port_exit_critical(uint32 state) { (void)state; }
 
@@ -215,7 +219,7 @@ static void t03_attach_dispatch(void)
     CHECK_EQ(g_enable_n, 1);
     CHECK_EQ(g_enable_seq[0], -5);      /* 负数 = 关线 */
     CHECK_EQ(arkrtos_irq_detach(5u), ARKRTOS_IRQ_ERR_STATE);
-    CHECK_EQ(arkrtos_irq_name(5u), (const char *)0);
+    CHECK(arkrtos_irq_name(5u) == (const char *)0);
     CHECK_EQ(arkrtos_irq_chip_unregister(&s_fake_chip), 0);
 }
 
@@ -336,7 +340,7 @@ static void t08_params(void)
     CHECK_EQ(arkrtos_irq_disable(1u), ARKRTOS_IRQ_ERR_STATE);
     CHECK_EQ(arkrtos_irq_attached((uint32)ARKRTOS_IRQ_MAX), 0u);
     CHECK_EQ(arkrtos_irq_is_masked((uint32)ARKRTOS_IRQ_MAX), 0u);
-    CHECK_EQ(arkrtos_irq_name((uint32)ARKRTOS_IRQ_MAX), (const char *)0);
+    CHECK(arkrtos_irq_name((uint32)ARKRTOS_IRQ_MAX) == (const char *)0);
     CHECK_EQ(arkrtos_irq_stats(0), ARKRTOS_IRQ_ERR_PARAM);
     CHECK_EQ(arkrtos_irq_max(), (uint32)ARKRTOS_IRQ_MAX);
 
