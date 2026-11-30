@@ -89,9 +89,11 @@ extern uint16 arkrtos_cpu_load_counter;
  * 宿主这里把这两条收进缓冲：既让链接成立，也让用例能断言「死亡是有声的」，
  * 而不是只看到任务表里多了一行 INVALID。
  * ------------------------------------------------------------------ */
-/* 先声明再定义：warn_gate 的 -Wmissing-prototypes 也管用例文件 */
+/* 先声明再定义：warn_gate 的 -Wmissing-prototypes 也管用例文件。
+ * 类型必须与 arkrtos_hal.h 的板级控制台契约逐字一致（uint32 在这里不是
+ * unsigned int）：抄错就是一次「conflicting types」编译失败。 */
 void arkrtos_board_puts(const char *s);
-void arkrtos_board_putu(unsigned int v);
+void arkrtos_board_putu(uint32 v);
 
 static char   g_board_out[256];
 static uint32 g_board_out_len;
@@ -111,7 +113,7 @@ void arkrtos_board_puts(const char *s)
     g_board_out[g_board_out_len] = '\0';
 }
 
-void arkrtos_board_putu(unsigned int v)
+void arkrtos_board_putu(uint32 v)
 {
     char tmp[12];
     int  n = 0;
