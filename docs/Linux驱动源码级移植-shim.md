@@ -107,7 +107,10 @@ get_index_optional`、`gpiod_put`、`devm_gpiod_get/get_index/get_optional/
 get_index_optional`、`devm_gpiod_put`、`gpiod_direction_input/output`、
 `gpiod_get_value(_cansleep)`/`gpiod_get_raw_value(_cansleep)`、`gpiod_set_value
 (_cansleep)`/`gpiod_set_raw_value(_cansleep)`、`gpiod_to_irq`/`gpiod_is_active_low`/
-`gpiod_cansleep`/`gpiod_count`（见 §4.3）、**寄存器映射** `regmap_init_mmio`/
+`gpiod_cansleep`/`gpiod_count`、**描述符数组** `gpiod_get_array`/`gpiod_put_array`/
+`devm_gpiod_get_array`/`devm_gpiod_put_array`、**硬件消抖** `gpiod_set_debounce`
+（板级钩子，没钩子 `-ENOTSUP`）、**`gpio-hog`**（控制器节点属性，`gpiochip_add_data`
+登记时自动申请并锁方向，见 §4.7）、**寄存器映射** `regmap_init_mmio`/
 `devm_regmap_init_mmio`/`regmap_exit`/`regmap_read`/`regmap_write`/
 `regmap_update_bits`/`regmap_bulk_read`/`regmap_bulk_write`（见 §4.4）、
 **pinctrl 状态选择** `pinctrl_get`/`devm_pinctrl_get`/`pinctrl_put`/`devm_pinctrl_put`/
@@ -126,8 +129,8 @@ readb/writeb/setbits_le32/clrbits_le32`。
 - 中断子系统里**超出私有电平/边沿线**的那部分：`IRQF_SHARED`（共享线）、
   `IRQF_ONESHOT`（threaded IRQ）、irq domain 树与中断亲和性（线性域够用，见
   `arkrtos_irq.h` 的边界）；`gpio_to_irq` 有回调就用、没回调返回 `-ENOSYS`；
-- `gpio-hog`、`gpiod_get_array`/`gpiod_set_debounce`；scatterlist / `dma_map_sg`、
-  `dma_pool`、dmaengine、IOMMU（DMA 只做单缓冲映射，见 §4.6）；
+- scatterlist / `dma_map_sg`、`dma_pool`、dmaengine、IOMMU（DMA 只做单缓冲映射，
+  见 §4.6）；
 - pinctrl 的**驱动侧**（`pinctrl_register`/`pinctrl_desc`/`pinctrl_map` 表）——那属于板级
   与具体 IOMUX，内核核心只做消费者语义（见 §4.5）；
 - regmap 的寄存器缓存（regcache）、`regmap_field`/`regmap_irq`/`regmap_bus`、
@@ -310,6 +313,50 @@ int  dma_mapping_error(struct device *dev, dma_addr_t addr);
 - **不做的**：scatterlist / `dma_map_sg`、`dma_pool`、dmaengine、IOMMU、
   `dma_get_required_mask` 一族。
 
+### 4.7 gpiod 补充三件：数组、硬件消抖、gpio-hog
+
+```c
+struct gpio_descs {                 /* desc[] 柔性数组，一次 kmalloc */
+    unsigned int      ndescs;
+    struct gpio_desc *desc[];
+};
+struct gpio_descs *gpiod_get_array(struct device *dev, const char *con_id,
+                                   enum gpiod_flags flags);
+void gpiod_put_array(struct gpio_descs *descs);
+struct gpio_descs *devm_gpiod_get_array(...);   /* 第五张 devres 表 */
+void devm_gpiod_put_array(struct device *dev, struct gpio_descs *descs);
+
+int gpiod_set_debounce(struct gpio_desc *desc, unsigned int usec);
+```
+
+- **数组是"全有或全无"**：`gpiod_get_array()` 先 `gpiod_count()` 拿到格数，
+  一次 `kmalloc(sizeof + ndescs * sizeof(ptr))`，再逐个 `gpiod_get_index()`；
+  任何一个失败就把**已取到的全部退回**（后取先放）再返回该错误 —— 不许把
+  "半个数组"交给驱动（半组片选比一组都没有更难查）。
+- **`devm_gpiod_get_array` 用第五张表**（`struct device` 的
+  `res_gpiod_arr[2]`，卸载动作 `gpiod_put_array`）：与前四张表同理单独一张，
+  释放动作不同就不混表；`devm_gpiod_put_array` 摘自己的登记再放描述符。
+- **消抖进板级**：`gpiod_set_debounce()` 只做 `desc` 有效性与派发，真正写寄存器的是
+  板级钩子
+  ```c
+  typedef int32 (*arkrtos_ldrv_gpio_debounce_fn)(uint32 gpio, uint32 usec);
+  void arkrtos_ldrv_gpio_debounce_set_apply(arkrtos_ldrv_gpio_debounce_fn fn);
+  ```
+  没有钩子 → `-ENOTSUP`；`desc` 无效 → `-EBADF`；`usec == 0` 是**关闭**（Linux 同口径）。
+  **为什么不用软件延时假装消抖**：那会在中断上下文里睡，且窗口内的边沿被吃掉，
+  静默丢事件是最坏的一种"成功"。
+- **`gpio-hog` 用属性表达**（静态设备树没有子节点遍历，见 `<linux/of.h>`）：
+  控制器节点上 `gpio-hog`（布尔，存在即启用）+ `gpios`（N 组
+  `<控制器内偏移, 标志>`，标志 bit0 = ACTIVE_LOW）+ `input` / `output-low` /
+  `output-high` **恰有其一**（缺了或给了两个都 `-EINVAL`，不猜默认方向）。
+  `gpiochip_add_data()` 登记成功后调用；`gpio_request()` 标号是 `"gpio-hog"`；
+  任何一条失败（越界 / 申请失败 / 设向失败）都**先把已申请的线全退掉，再让调用方
+  把整个 chip 注册回卷** —— 半 hog 的控制器比没有更糟。为什么归内核做：hog 的意义
+  就是"驱动完全无感"（复位脚、闪存 WP 脚上电就得定死），换板子只改设备树。
+- **开工顺序**：`arkrtos_ldrv_devres_release_all()` 现在先放数组、再放单描述符、
+  再摘中断、最后 `kfree` —— 数组里的描述符与单描述符共用槽表，先放谁都不会踩对方，
+  但两者都必须在堆释放之前。
+
 ## 5 开关与构建
 
 - 开关：`ARKRTOS_USE_LINUX_DRV`，**默认 0**（`kernelsrc/include/arkrtos_features.h`
@@ -401,6 +448,34 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [DMA] dmam_after=1
 [DMA] mask_bad=-22
 [DMA] PASS
+[GPIOARR] count=2
+[GPIOARR] ndescs=2
+[GPIOARR] desc0_low=0
+[GPIOARR] desc1_low=1
+[GPIOARR] requests=2
+[GPIOARR] after_put=0
+[GPIOARR] bad=-19
+[GPIOARR] bad_left=0
+[GPIOARR] PASS
+[DEBOUNCE] nohook=-95
+[DEBOUNCE] hook_rc=0
+[DEBOUNCE] hook_gpio=6
+[DEBOUNCE] hook_usec=1000
+[DEBOUNCE] calls=1
+[DEBOUNCE] off_rc=0
+[DEBOUNCE] off_usec=0
+[DEBOUNCE] unhook=-95
+[DEBOUNCE] PASS
+[HOG] add=0
+[HOG] requests=2
+[HOG] gdir2=0
+[HOG] dr2=1
+[HOG] dr5=0
+[HOG] after_remove=0
+[HOG] oob=-22
+[HOG] oob_left=0
+[HOG] oob_valid=0
+[HOG] PASS
 ```
 
 读法：
@@ -431,6 +506,16 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 | `dir_to_device=0` | 映射方向原样透传给板级（0 = `DMA_TO_DEVICE`） |
 | `sync_dev=1` / `sync_cpu=1` / `unmap=1` | 三个后置动作各派发一次，`to_cpu` 方向由 API 决定 |
 | `dmam_full_err=1` / `dmam_after=1` | dmam 表满明确失败（块退回板级）；显式 free 少一项 |
+| `[GPIOARR] ndescs=2` / `requests=2` | 两格一个描述符，`gpios = <6 0; 7 1>` 一次全取 |
+| `[GPIOARR] bad=-19` / `bad_left=0` | 第二格编号 999 越界 → `-ENODEV`，第一格已申请也必须退回 |
+| `[GPIOARR] after_put=0` | `gpiod_put_array` 与 legacy 共用记账，put 后全释放 |
+| `[DEBOUNCE] nohook=-95` / `unhook=-95` | 没板级钩子就是 `-ENOTSUP`：不假装消抖 |
+| `[DEBOUNCE] hook_gpio=6` / `hook_usec=1000` | 钩子收到的正是描述符的编号与微秒数 |
+| `[DEBOUNCE] off_usec=0` | `usec == 0` 关闭消抖，原样透传 |
+| `[HOG] requests=2` / `dr5=0` | 登记时自动申请两条线；offset 5 是 active-low，`output-high` 落成 raw 0 |
+| `[HOG] gdir2=0` / `dr2=1` | offset 2 被锁成输出并驱动高电平 |
+| `[HOG] after_remove=0` | chip 注销连带清请求记账，没有悬空占用 |
+| `[HOG] oob=-22` / `oob_left=0` / `oob_valid=0` | 越界 offset → `-EINVAL`；整只 chip 注册回卷，200..207 不再有主人 |
 
 ## 7 门禁 `tools/ldrv_gate.py`
 
@@ -438,7 +523,7 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 
 1. **关档零符号**：`LDRV=0` 构建后 `arm-none-eabi-nm` 查不到任何 shim 符号；
 2. **开关一致**：`features.h` 默认 0 与 `Kconfig.features` 同名项同时存在；
-3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：451 条断言，覆盖 arena
+3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：511 条断言，覆盖 arena
    （首次适配/拆分/前后合并/耗尽/复用清零）、devres（登记/逆序回卷/表满/外部指针
    拒绝）、设备树（存在/缺失/长度不足/index/bool/整串 compatible/name 兜底）、
    platform（重名/表满/无 probe/匹配与探测/探测失败记账/资源与 IRQ/注销）、gpiolib
@@ -463,16 +548,19 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
    `IMX6UL_GPIO_BASE(n)` / `IMX6UL_GPIO_NUM` 求出、每控制器线数从
    `MXC_GPIO_NR_LINES` 求出，不抄常数；外加负向探测 `rc=-5`、gpiolib 读数、账本
    行（`heap_used=440 peak=480 devres=10`）、15 行 `[GPIOD]` + 11 行 `[REGMAP]` +
-   14 行 `[PINCTRL]` + 15 行 `[DMA]` 读数与五个 `PASS`，且不得出现
+   14 行 `[PINCTRL]` + 15 行 `[DMA]` + 9 行 `[GPIOARR]` + 9 行 `[DEBOUNCE]` +
+   10 行 `[HOG]` 读数与八个 `PASS`，且不得出现
    `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`。
 
-门禁自带 `self_check()`：合成一份好日志必须全过；28 类坏日志（缺 `[LDRV] PASS`、
+门禁自带 `self_check()`：合成一份好日志必须全过；36 类坏日志（缺 `[LDRV] PASS`、
 基址错、探测数错、devres 未回卷、heap 数错、errno 错、编号边界错、to_irq 假支持、
 负向 rc 错、漏进 `FAIL`、漏进 `A7 FATAL`、gpiod to_irq 假支持、gpiod noent 错、
 gpiod 请求泄漏、缺 `[GPIOD] PASS`、regmap 越界放行、regmap 读到缓存而非硬件、
    regmap devm 泄漏、缺 `[REGMAP] PASS`、pinctrl 无钩子却假报成功、pinctrl 状态名送错、
    pinctrl devm 泄漏、缺 `[PINCTRL] PASS`、DMA 无 ops 却假报分配成功、DMA 方向丢失、
-   dmam 泄漏、掩码 0 被接受、缺 `[DMA] PASS`）必须各自被抓到 —— 判据退化了要当场暴露。
+   dmam 泄漏、掩码 0 被接受、缺 `[DMA] PASS`、数组半途失败却没回卷、数组 `ndescs` 错、
+   无钩子却假报消抖成功、消抖微秒数丢失、hog 半途失败留下占用线、hog 失败后 chip 没回卷、
+   hog 的 active-low 没取反）必须各自被抓到 —— 判据退化了要当场暴露。
 
 它登记为 `ci_gate` 的 `ldrv` 项。
 
@@ -509,4 +597,8 @@ gpiod 请求泄漏、缺 `[GPIOD] PASS`、regmap 越界放行、regmap 读到缓
   已经不挡路了（§4.2），其余在 `docs/欠账盘点.md` 里单列。
 - **LA64**：设备树将来若开 `ARKRTOS_USE_FDT`，可由一个桥把解析出的 blob 填成同一张
   C 表，驱动一行不改；本层不依赖它。
+- **`gpio-hog` 是属性而不是子节点**：静态表没有子节点遍历，所以一条 hog 只能挂在
+  控制器节点上、且以"组"的形式给出；Linux 的 `gpio-hog { gpios = <...>; line-name = ...; }`
+  子节点形状在开 FDT 之前不复刻（语义一致：申请 + 锁方向 + 可选 `line-name` 没有对应
+  消费者 API，驱动的确用不到）。
 - **`devm_*` 只回收内存与 MMIO 登记**，没有 `devm_add_action` 之类通用析构链。

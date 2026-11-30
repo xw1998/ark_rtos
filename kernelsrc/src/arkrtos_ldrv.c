@@ -546,6 +546,7 @@ void devm_kfree(struct device *dev, void *ptr)
  * 反过来的话处理器可能拿着已经 free 的 dev_id 跑（中断随时会来）。 */
 void arkrtos_ldrv_devres_release_irq(struct device *dev);
 void arkrtos_ldrv_devres_release_gpiod(struct device *dev);
+void arkrtos_ldrv_devres_release_gpiod_array(struct device *dev);
 
 static void ldrv_devres_release_dma(struct device *dev);
 
@@ -556,6 +557,7 @@ void arkrtos_ldrv_devres_release_all(struct device *dev)
     }
     /* 先放 GPIO 描述符、再摘中断，最后才是堆内存：两个回调都可能碰到驱动
      * 自己的上下文，必须都排在 kfree 之前。 */
+    arkrtos_ldrv_devres_release_gpiod_array(dev);
     arkrtos_ldrv_devres_release_gpiod(dev);
     arkrtos_ldrv_devres_release_irq(dev);
     ldrv_devres_release_dma(dev);
@@ -935,6 +937,116 @@ static ldrv_chip_slot_t s_chips[ARKRTOS_LDRV_MAX_CHIP];
 static uint32 s_gpios;
 static uint32 s_requests;
 
+/* gpio_request()/gpio_free()/gpio_direction_*() 定义在本节之后（编号 API 在
+ * chip 表之后才写），hog 在 chip 登记里就要用，所以先声明。 */
+int gpio_request(unsigned gpio, const char *label);
+void gpio_free(unsigned gpio);
+int gpio_direction_input(unsigned gpio);
+int gpio_direction_output(unsigned gpio, int value);
+
+/* ------------------------------------------------------------
+ * gpio-hog：控制器登记时自动把指定线申请并锁死方向/电平
+ * ------------------------------------------------------------
+ * Linux 用控制器节点的 `gpio-hog` 子节点表达；静态设备树没有子节点遍历
+ * （见 `<linux/of.h>`），所以在控制器节点上用**属性**表达，语义一一对应：
+ *
+ *     gpio-hog                       布尔，存在即启用
+ *     gpios                          N 组 <offset, flags>；offset 是**控制器内
+ *                                    偏移**（与 Linux 同形），flags bit0 =
+ *                                    ACTIVE_LOW（对输出电平取反；输入方向下无意义）
+ *     input / output-low / output-high   三者必须**恰有其一**（Linux 也没有缺省
+ *                                    方向；缺了就是设备树写错，不猜）
+ *
+ * 由 `gpiochip_add_data()` 在登记成功后调用；失败时调用方把整个 chip 注册
+ * 回卷 —— 留给驱动一个"hog 只配了一半"的控制器，比不给它更糟。
+ *
+ * 为什么归内核做而不是驱动做：hog 的意义就是「驱动完全无感」——某条线上电
+ * 就必须是固定电平（外部器件的复位脚、闪存的 WP 脚），驱动连知道都不用知道。
+ * 放在 gpiolib 里，换板子只改设备树。
+ * ------------------------------------------------------------ */
+static int32 ldrv_gpio_hog_apply(struct gpio_chip *chip)
+{
+    const struct device_node *np;
+    const struct ldrv_property *p;
+    uint32 groups;
+    uint32 i;
+    uint32 done = 0u;
+    int32 dir;   /* 0 = 输入，1 = 输出 0，2 = 输出 1 */
+    int32 rc;
+
+    if (!chip || !chip->parent) {
+        return 0;   /* 没有父设备就没有设备树，无从 hog */
+    }
+    np = chip->parent->of_node;
+    if (!np) {
+        return 0;
+    }
+    if (!of_property_read_bool(np, "gpio-hog")) {
+        return 0;
+    }
+    p = of_lookup(np, "gpios");
+    if (!p || p->len == 0u || (p->len % 8u) != 0u) {
+        return -EINVAL;
+    }
+    groups = p->len / 8u;
+    {
+        int32 nin = of_property_read_bool(np, "input") ? 1 : 0;
+        int32 nlow = of_property_read_bool(np, "output-low") ? 1 : 0;
+        int32 nhigh = of_property_read_bool(np, "output-high") ? 1 : 0;
+
+        if (nin + nlow + nhigh != 1) {
+            return -EINVAL;   /* 方向必须恰有一个：不猜"默认输入" */
+        }
+        dir = nin ? 0 : (nlow ? 1 : 2);
+    }
+    rc = 0;
+    for (i = 0u; i < groups; i++) {
+        u32 off = 0u;
+        u32 flags = 0u;
+        int32 gpio;
+        int32 value;
+
+        if (of_property_read_u32_index(np, "gpios", i * 2u, &off) != 0 ||
+            of_property_read_u32_index(np, "gpios", i * 2u + 1u, &flags) != 0) {
+            rc = -EINVAL;
+            break;
+        }
+        if (off >= (u32)chip->ngpio) {
+            rc = -EINVAL;
+            break;
+        }
+        gpio = chip->base + (int32)off;
+        rc = gpio_request((unsigned)gpio, "gpio-hog");
+        if (rc != 0) {
+            break;
+        }
+        done++;
+        if (dir == 0) {
+            rc = gpio_direction_input((unsigned)gpio);
+        } else {
+            value = (dir == 2) ? 1 : 0;
+            if ((flags & 1u) != 0u) {
+                value = !value;   /* ACTIVE_LOW：逻辑电平与线电平相反 */
+            }
+            rc = gpio_direction_output((unsigned)gpio, value);
+        }
+        if (rc != 0) {
+            break;
+        }
+    }
+    if (rc != 0) {
+        /* 回卷：已申请的全部释放，一条不留。chip 已经登记过，这里只退线；
+         * 退 chip 由调用方做（顺序是先线后 chip）。 */
+        for (i = 0u; i < done; i++) {
+            u32 off = 0u;
+
+            (void)of_property_read_u32_index(np, "gpios", i * 2u, &off);
+            gpio_free((unsigned)(chip->base + (int32)off));
+        }
+    }
+    return rc;
+}
+
 static int32 ldrv_chip_find(int gpio, ldrv_chip_slot_t **out, uint32 *offset)
 {
     uint32 i;
@@ -1021,6 +1133,19 @@ int gpiochip_add_data(struct gpio_chip *chip, void *data)
             }
             chip->base = base;
             s_gpios += (uint32)chip->ngpio;
+
+            /* 设备树上的 gpio-hog：登记成功后再锁线（要用 base 算全局编号）。
+             * 失败就把这张登记整个退掉 —— 半个 hog 的控制器比没有更糟。 */
+            {
+                int32 hog_rc = ldrv_gpio_hog_apply(chip);
+
+                if (hog_rc != 0) {
+                    s_gpios -= (uint32)chip->ngpio;
+                    s_chips[i].chip = (struct gpio_chip *)0;
+                    s_chips[i].used = 0u;
+                    return hog_rc;
+                }
+            }
             return 0;
         }
     }
@@ -1607,6 +1732,155 @@ int gpiod_count(struct device *dev, const char *con_id)
         return -ENOENT;
     }
     return (int)(p->len / 8u);   /* 两格 u32 一个描述符 */
+}
+
+/* ============================================================
+ * 六点六、gpiod 补充三件（数组 / 硬件消抖 / gpio-hog 的申请侧）
+ * ============================================================
+ * 这三件都是 Linux gpiolib 的"库内动作"，驱动只写一行调用：
+ *   - `gpiod_get_array()` 一次取属性里的全部描述符（片选组、数据总线）；
+ *   - `gpiod_set_debounce()` 把消抖时间交给控制器（硬件消抖）；
+ *   - `gpio-hog` 在控制器登记时自动把某几条线申请并锁到指定方向/电平，
+ *     驱动完全无感（实现见 `ldrv_gpio_hog_apply()`，在 chip 登记里调用）。
+ *
+ * 与前几节同一条纪律：**本层不知道硬件细节就响亮失败**。消抖寄存器在各 SoC
+ * 上形状各异（i.MX 在 IOMUXC、有的控制器根本没有），所以 `gpiod_set_debounce()`
+ * 派发到板级钩子，没有钩子返回 `-ENOTSUP`；不提供"用软件延时假装消抖"——
+ * 那会在中断上下文里睡，且掩盖漏边沿。
+ * ============================================================ */
+
+static arkrtos_ldrv_gpio_debounce_fn s_gpio_debounce_apply;
+
+void arkrtos_ldrv_gpio_debounce_set_apply(arkrtos_ldrv_gpio_debounce_fn fn)
+{
+    s_gpio_debounce_apply = fn;
+}
+
+int gpiod_set_debounce(struct gpio_desc *desc, unsigned int debounce)
+{
+    ldrv_desc_slot_t *slot = ldrv_desc_of(desc);
+
+    if (!slot) {
+        return -EBADF;
+    }
+    if (!s_gpio_debounce_apply) {
+        return -ENOTSUP;   /* 本板没有硬件消抖：不假装已经消抖 */
+    }
+    return (int)s_gpio_debounce_apply(slot->gpio, (uint32)debounce);
+}
+
+struct gpio_descs *gpiod_get_array(struct device *dev, const char *con_id,
+                                   enum gpiod_flags flags)
+{
+    struct gpio_descs *array;
+    arkrtos_uptr_t bytes;
+    unsigned int n;
+    unsigned int i;
+    int count;
+
+    if (!dev) {
+        return (struct gpio_descs *)ERR_PTR(-EINVAL);
+    }
+    count = gpiod_count(dev, con_id);
+    if (count < 0) {
+        return (struct gpio_descs *)ERR_PTR(count);
+    }
+    if (count == 0) {
+        return (struct gpio_descs *)ERR_PTR(-ENOENT);
+    }
+    n = (unsigned int)count;
+    bytes = (arkrtos_uptr_t)sizeof(struct gpio_descs) +
+            (arkrtos_uptr_t)n * (arkrtos_uptr_t)sizeof(struct gpio_desc *);
+    array = (struct gpio_descs *)kmalloc(bytes, GFP_KERNEL);
+    if (!array) {
+        return (struct gpio_descs *)ERR_PTR(-ENOMEM);
+    }
+    array->ndescs = n;
+    for (i = 0u; i < n; i++) {
+        struct gpio_desc *d = gpiod_get_index(dev, con_id, i, flags);
+
+        if (IS_ERR(d)) {
+            /* 半个数组不能留给调用方：已取到的全部退回（后取的先放），再把
+             * 错误带出去。 */
+            while (i > 0u) {
+                i--;
+                gpiod_put(array->desc[i]);
+            }
+            kfree(array);
+            return (struct gpio_descs *)d;
+        }
+        array->desc[i] = d;
+    }
+    return array;
+}
+
+void gpiod_put_array(struct gpio_descs *descs)
+{
+    unsigned int i;
+
+    if (!descs) {
+        return;
+    }
+    for (i = 0u; i < descs->ndescs; i++) {
+        gpiod_put(descs->desc[i]);
+    }
+    kfree(descs);
+}
+
+struct gpio_descs *devm_gpiod_get_array(struct device *dev, const char *con_id,
+                                        enum gpiod_flags flags)
+{
+    struct gpio_descs *descs;
+
+    if (!dev) {
+        return (struct gpio_descs *)ERR_PTR(-EINVAL);
+    }
+    descs = gpiod_get_array(dev, con_id, flags);
+    if (IS_ERR(descs)) {
+        return descs;
+    }
+    if (dev->res_gpiod_arr_used >= ARK_LDRV_DEVRES_GPIOD_ARR_MAX) {
+        gpiod_put_array(descs);
+        return (struct gpio_descs *)ERR_PTR(-ENOMEM);
+    }
+    dev->res_gpiod_arr[dev->res_gpiod_arr_used].descs = descs;
+    dev->res_gpiod_arr_used++;
+    return descs;
+}
+
+void devm_gpiod_put_array(struct device *dev, struct gpio_descs *descs)
+{
+    uint32 i;
+
+    if (!dev || !descs) {
+        return;
+    }
+    for (i = 0u; i < dev->res_gpiod_arr_used; i++) {
+        if (dev->res_gpiod_arr[i].descs == descs) {
+            uint32 k;
+
+            for (k = i + 1u; k < dev->res_gpiod_arr_used; k++) {
+                dev->res_gpiod_arr[k - 1u] = dev->res_gpiod_arr[k];
+            }
+            dev->res_gpiod_arr_used--;
+            dev->res_gpiod_arr[dev->res_gpiod_arr_used].descs =
+                (struct gpio_descs *)0;
+            break;
+        }
+    }
+    gpiod_put_array(descs);
+}
+
+void arkrtos_ldrv_devres_release_gpiod_array(struct device *dev)
+{
+    if (dev == (struct device *)0) {
+        return;
+    }
+    while (dev->res_gpiod_arr_used > 0u) {
+        dev->res_gpiod_arr_used--;
+        gpiod_put_array(dev->res_gpiod_arr[dev->res_gpiod_arr_used].descs);
+        dev->res_gpiod_arr[dev->res_gpiod_arr_used].descs = (struct gpio_descs *)0;
+    }
 }
 
 /* ============================================================

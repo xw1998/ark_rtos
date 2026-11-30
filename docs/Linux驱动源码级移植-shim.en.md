@@ -106,7 +106,11 @@ get_optional/get_index_optional`, `gpiod_put`, `devm_gpiod_get(...)`,
 `devm_gpiod_put`, `gpiod_direction_input/output`, `gpiod_get_value(_cansleep)`/
 `gpiod_get_raw_value(_cansleep)`, `gpiod_set_value(_cansleep)`/
 `gpiod_set_raw_value(_cansleep)`, `gpiod_to_irq`/`gpiod_is_active_low`/
-`gpiod_cansleep`/`gpiod_count` (see 4.3), the **register map** `regmap_init_mmio`/
+`gpiod_cansleep`/`gpiod_count`, the **descriptor array** `gpiod_get_array`/
+`gpiod_put_array`/`devm_gpiod_get_array`/`devm_gpiod_put_array`, **hardware
+debounce** `gpiod_set_debounce` (board hook, `-ENOTSUP` without one), **`gpio-hog`**
+(controller-node properties; `gpiochip_add_data` requests and locks the lines at
+registration, see 4.7), the **register map** `regmap_init_mmio`/
 `devm_regmap_init_mmio`/`regmap_exit`/`regmap_read`/`regmap_write`/
 `regmap_update_bits`/`regmap_bulk_read`/`regmap_bulk_write` (see 4.4),
 **pinctrl state selection** `pinctrl_get`/`devm_pinctrl_get`/`pinctrl_put`/
@@ -122,7 +126,7 @@ get_optional/get_index_optional`, `gpiod_put`, `devm_gpiod_get(...)`,
 subsystem **beyond private level/edge lines** — `IRQF_SHARED`, `IRQF_ONESHOT`
 (threaded IRQ), irq-domain trees and affinity (the linear domain suffices, see
 `arkrtos_irq.h`); `gpio_to_irq` returns `-ENOSYS` without a callback;
-`gpio-hog`, `gpiod_get_array`/`gpiod_set_debounce`; scatterlist / `dma_map_sg`,
+scatterlist / `dma_map_sg`,
 `dma_pool`, dmaengine, IOMMU (DMA is single-buffer mapping only, see 4.6); the pinctrl **driver
 side** (`pinctrl_register`/`pinctrl_desc`/`pinctrl_map` tables, which belong to the
 board and a specific IOMUX — the core only provides consumer semantics, see 4.5);
@@ -307,6 +311,55 @@ int  dma_mapping_error(struct device *dev, dma_addr_t addr);
   uptr-wide); 0 -> `-EINVAL`.
 - **Not done**: scatterlist / `dma_map_sg`, `dma_pool`, dmaengine, IOMMU.
 
+### 4.7 The three gpiod extras: arrays, hardware debounce, gpio-hog
+
+```c
+struct gpio_descs {                 /* desc[] is a flexible array, one kmalloc */
+    unsigned int      ndescs;
+    struct gpio_desc *desc[];
+};
+struct gpio_descs *gpiod_get_array(struct device *dev, const char *con_id,
+                                   enum gpiod_flags flags);
+void gpiod_put_array(struct gpio_descs *descs);
+struct gpio_descs *devm_gpiod_get_array(...);   /* fifth devres table */
+void devm_gpiod_put_array(struct device *dev, struct gpio_descs *descs);
+
+int gpiod_set_debounce(struct gpio_desc *desc, unsigned int usec);
+```
+
+- **An array is all-or-nothing**: `gpiod_get_array()` asks `gpiod_count()` for the
+  cell count, does one `kmalloc(sizeof + ndescs * sizeof(ptr))`, then calls
+  `gpiod_get_index()` per entry; on the first failure it **puts back every
+  descriptor already taken** (last in, first out) and returns that error. A half
+  array is never handed to a driver (half a chip-select group is harder to debug
+  than none at all).
+- **`devm_gpiod_get_array` uses the fifth table** (`res_gpiod_arr[2]`, release
+  action `gpiod_put_array`): a separate table again because the release action
+  differs; `devm_gpiod_put_array` drops its own entry first, then puts the array.
+- **Debounce belongs to the board**: `gpiod_set_debounce()` only validates `desc`
+  and dispatches to
+  ```c
+  typedef int32 (*arkrtos_ldrv_gpio_debounce_fn)(uint32 gpio, uint32 usec);
+  void arkrtos_ldrv_gpio_debounce_set_apply(arkrtos_ldrv_gpio_debounce_fn fn);
+  ```
+  No hook -> `-ENOTSUP`; invalid `desc` -> `-EBADF`; `usec == 0` means **off** (as
+  in Linux). **No software-delay fake debounce**: it would sleep in interrupt
+  context and silently eat edges — the worst kind of "success".
+- **`gpio-hog` is expressed with properties** (the static device tree has no child
+  traversal, see `<linux/of.h>`): on the controller node, `gpio-hog` (bool, present
+  means enabled) + `gpios` (N groups of `<controller offset, flags>`, flags bit0 =
+  ACTIVE_LOW) + exactly one of `input` / `output-low` / `output-high` (none or two
+  -> `-EINVAL`; the default direction is never guessed). `gpiochip_add_data()`
+  applies it after registering; lines are requested under the `"gpio-hog"` label;
+  any failure (out of range / request / direction) **releases every line already
+  taken and makes the caller roll back the whole chip registration** — a
+  half-hogged controller is worse than none. It lives in the core because that is
+  the point of hogging: the driver stays completely unaware (reset pins, flash WP
+  pins must be fixed from power-up), and a new board only changes device tree.
+- **Ordering**: `arkrtos_ldrv_devres_release_all()` now releases arrays first, then
+  single descriptors, then interrupts, then `kfree` — arrays and single descriptors
+  share the slot table, but both must go before the heap.
+
 ## 5 Switch and build
 
 `ARKRTOS_USE_LINUX_DRV`, default **0** (`arkrtos_features.h` + `Kconfig.features`).
@@ -417,19 +470,33 @@ the demo board ops return identity bus addresses (QEMU models no DMA controller)
 `unmap=1` show each post-step dispatched once with the right `to_cpu`; and
 `dmam_full_err=1`/`dmam_after=1` show a full dmam table fails explicitly while an
 explicit free drops one entry.
+In the `[GPIOARR]` block, `ndescs=2`/`requests=2` show `gpios = <6 0; 7 1>` is
+fetched in one shot, `bad=-19`/`bad_left=0` show the second cell (999) is out of
+range and the first line is unwound anyway, and `after_put=0` shows
+`gpiod_put_array` shares the ledger. In `[DEBOUNCE]`, `nohook=-95` and
+`unhook=-95` show `-ENOTSUP` without a board hook, `hook_gpio=6`/`hook_usec=1000`
+show the hook receives the descriptor's gpio and microseconds, and `off_usec=0`
+shows `usec == 0` disables. In `[HOG]`, `requests=2`/`dr5=0` show automatic
+request plus active-low inversion of `output-high` into raw 0, `gdir2=0`/`dr2=1`
+show offset 2 locked as output driving high, `after_remove=0` shows chip removal
+clears the ledger, and `oob=-22`/`oob_left=0`/`oob_valid=0` show a bad offset
+rolls the whole chip registration back.
 
 ## 7 Gate `tools/ldrv_gate.py`
 
 Four parts, all required: (1) `LDRV=0` has **zero** shim symbols under `nm`;
 (2) switch default 0 consistent between `features.h` and `Kconfig`; (3) host test
-`test_ldrv_host.c` — **451** assertions across arena/devres/device-tree/platform/
-gpiolib/gpiod/interrupt/printf/regmap/pinctrl/dma; (4) QEMU line-by-line reconciliation — 5 controller bases derived
+`test_ldrv_host.c` — **511** assertions across arena/devres/device-tree/platform/
+gpiolib/gpiod/interrupt/printf/regmap/pinctrl/dma/gpiod-array; (4) QEMU line-by-line reconciliation — 5 controller bases derived
 from `IMX6UL_GPIO_BASE(n)`/`IMX6UL_GPIO_NUM`, lines-per-controller from
 `MXC_GPIO_NR_LINES` (no hard-coded constants), plus the negative probe `rc=-5`,
 gpiolib readouts, the `heap_used=440 peak=480 devres=10` ledger, 15 `[GPIOD]` +
-11 `[REGMAP]` + 14 `[PINCTRL]` + 15 `[DMA]` readouts and all five `PASS` lines,
-with no `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`. The gate carries a `self_check()` that
-fails if any of 28 bad-log mutations goes uncaught. It registers as `ci_gate`'s
+11 `[REGMAP]` + 14 `[PINCTRL]` + 15 `[DMA]` + 9 `[GPIOARR]` + 9 `[DEBOUNCE]` +
+10 `[HOG]` readouts and all eight `PASS` lines, with no
+`FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`. The gate carries a `self_check()` that
+fails if any of 36 bad-log mutations goes uncaught (including an unwound-less
+partial array, a faked debounce without a hook, a hog with lines left behind, a
+chip that failed to roll back, and a non-inverted active-low hog). It registers as `ci_gate`'s
 `ldrv` item.
 
 A second gate, **`tools/hw_decoupling_gate.py`** (`hw-decoupling` in `ci_gate`),

@@ -15,12 +15,27 @@
 *          ——没有 phandle 解引用，就没有"驱动拿到错节点"的可能。
 *          `con_id` 为 "reset" 时属性名是 `reset-gpios`，为 NULL 时是 `gpios`。
 *
-*          **边界**：没有 `gpio-hog`、没有 `gpiod_get_array()`、没有
-*          `gpiod_set_debounce()`、没有 open-drain 的硬件语义（`GPIOD_OUT_LOW_
-*          OPEN_DRAIN` 与 `GPIOD_OUT_LOW` 等价，**不假装**支持开漏）；不睡眠
-*          也不真睡眠（`cansleep` 版本直接转发，返回 0）。
-*          `gpiod_to_irq()` 依赖 chip 的 `to_irq` 回调，没有就返回 `-ENOSYS`
-*          ——不猜编号。
+*          **一组描述符**：`gpiod_get_array()` 把 `gpios` 属性里的全部描述符
+*          一次取回（`struct gpio_descs` 的 `ndescs` + 柔性数组），任一个失败
+*          就整组回卷，不留"半个数组"；`devm_` 版本挂第五张 devres 表，卸载时
+*          整组退回。
+*
+*          **硬件消抖**：`gpiod_set_debounce(desc, usec)` 只做检查与派发，
+*          真正写寄存器的是板级钩子（`arkrtos_ldrv_gpio_debounce_set_apply()`，
+*          见 `<arkrtos_ldrv.h>`）。没有钩子返回 `-ENOTSUP`，**不**用软件延时
+*          假装消抖。`usec == 0` 表示关闭。
+*
+*          **gpio-hog**：Linux 用控制器节点的 `gpio-hog` 子节点表达；静态设
+*          备树没有子节点遍历（见 `<linux/of.h>`），所以改在控制器节点上用属性
+*          表达：`gpio-hog`（布尔，存在即启用）+ `gpios`（N 组
+*          `<控制器内偏移, 标志>`，标志 bit0 = ACTIVE_LOW）+ `input` /
+*          `output-low` / `output-high` 恰有其一。`gpiochip_add_data()` 登记
+*          成功后自动申请并锁方向/电平；hog 失败整个 chip 注册回卷。
+*
+*          **其它边界**：没有 open-drain 的硬件语义（`GPIOD_OUT_LOW_OPEN_DRAIN`
+*          与 `GPIOD_OUT_LOW` 等价，**不假装**支持开漏）；不睡眠也不真睡眠
+*          （`cansleep` 版本直接转发，返回 0）。`gpiod_to_irq()` 依赖 chip 的
+*          `to_irq` 回调，没有就返回 `-ENOSYS` ——不猜编号。
 */
 #ifndef _LINUX_GPIO_CONSUMER_H
 #define _LINUX_GPIO_CONSUMER_H
@@ -86,5 +101,25 @@ int  gpiod_is_active_low(const struct gpio_desc *desc);
 int  gpiod_cansleep(const struct gpio_desc *desc);
 /* 该 dev 上 con_id 属性里有多少个描述符（单元格数 / 2）。 */
 int  gpiod_count(struct device *dev, const char *con_id);
+
+/* 一组描述符。`desc[]` 是柔性数组：`ndescs` 个指针紧跟在结构体后面，
+ * 一次 kmalloc 分配（与 Linux 的 for_each_gpio_desc 用法一致）。 */
+struct gpio_descs {
+    unsigned int       ndescs;
+    struct gpio_desc  *desc[];
+};
+
+/* 取 `con_id` 属性里的全部描述符。属性不存在返回 -ENOENT；任一个取不到时
+ * 已取到的全部退回再返回该错误 —— 不许把"半个数组"交给驱动。 */
+struct gpio_descs *gpiod_get_array(struct device *dev, const char *con_id,
+                                   enum gpiod_flags flags);
+void gpiod_put_array(struct gpio_descs *descs);
+
+struct gpio_descs *devm_gpiod_get_array(struct device *dev, const char *con_id,
+                                        enum gpiod_flags flags);
+void devm_gpiod_put_array(struct device *dev, struct gpio_descs *descs);
+
+/* 硬件消抖：`debounce` 单位微秒，0 = 关闭。没有板级钩子 -> -ENOTSUP。 */
+int gpiod_set_debounce(struct gpio_desc *desc, unsigned int debounce);
 
 #endif /* _LINUX_GPIO_CONSUMER_H */

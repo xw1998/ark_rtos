@@ -360,6 +360,44 @@ def judge(text, geo):
     need(r"^\[DMA\] mask_bad=-22$", "dma_set_mask(0) -> -EINVAL")
     need(r"^\[DMA\] PASS$", "DMA PASS")
 
+    # --- gpiod 数组：一次取全部描述符、active-low 从标志格来、put 后记账回 0；
+    #     坏档里第二个编号越界必须整组回卷（-ENODEV 且 requests 留 0） ---
+    need(r"^\[GPIOARR\] count=2$", "array: gpiod_count=2")
+    need(r"^\[GPIOARR\] ndescs=2$", "array: ndescs=2")
+    need(r"^\[GPIOARR\] desc0_low=0$", "array: [0] active high")
+    need(r"^\[GPIOARR\] desc1_low=1$", "array: [1] active low")
+    need(r"^\[GPIOARR\] requests=2$", "array: both lines requested")
+    need(r"^\[GPIOARR\] after_put=0$", "array: put releases every line")
+    need(r"^\[GPIOARR\] bad=-19$", "array: invalid cell -> -ENODEV")
+    need(r"^\[GPIOARR\] bad_left=0$", "array: partial array unwound")
+    need(r"^\[GPIOARR\] PASS$", "GPIOARR PASS")
+
+    # --- 硬件消抖：没有板级钩子必须 -ENOTSUP（不假装消抖），装了才派发、
+    #     卸掉又回到 -ENOTSUP，usec=0 表示关闭 ---
+    need(r"^\[DEBOUNCE\] nohook=-95$", "debounce: no hook -> -ENOTSUP")
+    need(r"^\[DEBOUNCE\] hook_rc=0$", "debounce: hook accepted")
+    need(r"^\[DEBOUNCE\] hook_gpio=6$", "debounce: hook sees the descriptor's gpio")
+    need(r"^\[DEBOUNCE\] hook_usec=1000$", "debounce: usec passed through")
+    need(r"^\[DEBOUNCE\] calls=1$", "debounce: hook called once")
+    need(r"^\[DEBOUNCE\] off_rc=0$", "debounce: 0 disables")
+    need(r"^\[DEBOUNCE\] off_usec=0$", "debounce: disable passes usec 0")
+    need(r"^\[DEBOUNCE\] unhook=-95$", "debounce: hook removed -> -ENOTSUP")
+    need(r"^\[DEBOUNCE\] PASS$", "DEBOUNCE PASS")
+
+    # --- gpio-hog：控制器登记时自动申请两条线并锁方向；active-low 那条 raw
+    #     电平取反；chip 注销后 requests 回 0；越界 offset 让整个 chip 注册
+    #     回卷（-EINVAL、requests 0、该区间不再有主人） ---
+    need(r"^\[HOG\] add=0$", "hog: gpiochip_add_data with hog ok")
+    need(r"^\[HOG\] requests=2$", "hog: both lines requested automatically")
+    need(r"^\[HOG\] gdir2=0$", "hog: offset 2 driven as output")
+    need(r"^\[HOG\] dr2=1$", "hog: output-high drives raw 1")
+    need(r"^\[HOG\] dr5=0$", "hog: active-low + output-high drives raw 0")
+    need(r"^\[HOG\] after_remove=0$", "hog: requests cleared with chip")
+    need(r"^\[HOG\] oob=-22$", "hog: offset past ngpio -> -EINVAL")
+    need(r"^\[HOG\] oob_left=0$", "hog: no partial hog left behind")
+    need(r"^\[HOG\] oob_valid=0$", "hog: chip registration rolled back")
+    need(r"^\[HOG\] PASS$", "HOG PASS")
+
     # --- 任何失败/中止都不能出现 ---
     for bad_tok in ("FAIL", "A7 FATAL", "A7 FAULT", "A7 USER FAULT", "STK"):
         if bad_tok in text:
@@ -480,6 +518,43 @@ def _synthetic(geo, **over):
     ]
     if over.get("dma_pass", True):
         rows.append("[DMA] PASS")
+    rows += [
+        "[GPIOARR] count=%d" % over.get("ga_count", 2),
+        "[GPIOARR] ndescs=%d" % over.get("ga_ndescs", 2),
+        "[GPIOARR] desc0_low=%d" % over.get("ga_low0", 0),
+        "[GPIOARR] desc1_low=%d" % over.get("ga_low1", 1),
+        "[GPIOARR] requests=%d" % over.get("ga_req", 2),
+        "[GPIOARR] after_put=%d" % over.get("ga_after", 0),
+        "[GPIOARR] bad=%d" % over.get("ga_bad", -19),
+        "[GPIOARR] bad_left=%d" % over.get("ga_badleft", 0),
+    ]
+    if over.get("gpioarr_pass", True):
+        rows.append("[GPIOARR] PASS")
+    rows += [
+        "[DEBOUNCE] nohook=%d" % over.get("db_nohook", -95),
+        "[DEBOUNCE] hook_rc=%d" % over.get("db_rc", 0),
+        "[DEBOUNCE] hook_gpio=%d" % over.get("db_gpio", 6),
+        "[DEBOUNCE] hook_usec=%d" % over.get("db_usec", 1000),
+        "[DEBOUNCE] calls=%d" % over.get("db_calls", 1),
+        "[DEBOUNCE] off_rc=%d" % over.get("db_off", 0),
+        "[DEBOUNCE] off_usec=%d" % over.get("db_offusec", 0),
+        "[DEBOUNCE] unhook=%d" % over.get("db_unhook", -95),
+    ]
+    if over.get("debounce_pass", True):
+        rows.append("[DEBOUNCE] PASS")
+    rows += [
+        "[HOG] add=%d" % over.get("hog_add", 0),
+        "[HOG] requests=%d" % over.get("hog_req", 2),
+        "[HOG] gdir2=%d" % over.get("hog_gdir", 0),
+        "[HOG] dr2=%d" % over.get("hog_dr2", 1),
+        "[HOG] dr5=%d" % over.get("hog_dr5", 0),
+        "[HOG] after_remove=%d" % over.get("hog_after", 0),
+        "[HOG] oob=%d" % over.get("hog_oob", -22),
+        "[HOG] oob_left=%d" % over.get("hog_oobleft", 0),
+        "[HOG] oob_valid=%d" % over.get("hog_oobvalid", 0),
+    ]
+    if over.get("hog_pass", True):
+        rows.append("[HOG] PASS")
     if over.get("extra"):
         rows.append(over["extra"])
     return "\n".join(rows) + "\n"
@@ -526,6 +601,13 @@ def self_check():
         ("dma dmam leaked", {"dma_after": 2}),
         ("dma mask accepted 0", {"dma_mask": 0}),
         ("dma PASS missing", {"dma_pass": False}),
+        ("array not unwound", {"ga_badleft": 1}),
+        ("array ndescs wrong", {"ga_ndescs": 1}),
+        ("debounce faked without hook", {"db_nohook": 0}),
+        ("debounce usec lost", {"db_usec": 0}),
+        ("hog partial left behind", {"hog_oobleft": 1}),
+        ("hog chip not rolled back", {"hog_oobvalid": 1}),
+        ("hog active-low not inverted", {"hog_dr5": 1}),
         ("fatal leaked", {"extra": "[A7 FATAL] dabt pc=80002260 far=0209C024"}),
     ]
     ok_all = True
@@ -683,8 +765,12 @@ def main(argv):
            "devm res[]), pinctrl (state names from pinctrl-names, board apply "
            "hook, -ENOTSUP without hook, devm res[]), DMA mapping (board ops "
            "required: alloc/map fail loudly without them, direction/to_cpu "
-           "passed through, dmam device table), "
-           "[LDRV]/[GPIOD]/[REGMAP]/[PINCTRL]/[DMA] PASS on %s"
+           "passed through, dmam device table), gpiod arrays (one-shot fetch, "
+           "partial array unwound), hardware debounce (board hook or -ENOTSUP, "
+           "usec 0 disables), gpio-hog (auto request + direction lock at chip "
+           "registration, active-low inversion, rollback on bad offset), "
+           "[LDRV]/[GPIOD]/[REGMAP]/[PINCTRL]/[DMA]/[GPIOARR]/[DEBOUNCE]/[HOG] "
+           "PASS on %s"
            % (geo["num"],
               ",".join("0x%08x" % b for b in geo["bases"]),
               geo["num"], MACHINE))

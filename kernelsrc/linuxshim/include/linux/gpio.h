@@ -5,8 +5,12 @@
 *          记账、方向与电平都落到 chip 的回调上；编号非法、未申请就设方向、
 *          chip 没有对应回调，全部返回负 errno，**不静默**。
 *
-*          边界：没有设备树 gpio 描述符（`gpiod_*`）与 `gpio-hog`；`gpio_to_irq`
-*          在 QEMU 的 i.MX GPIO 上返回 -ENOSYS（模型不实现中断）。
+*          本头只放编号 API；描述符接口见 `<linux/gpio/consumer.h>`（`gpiod_*`、
+*          `gpiod_get_array()`、`gpiod_set_debounce()`），两者共用同一份 chip
+*          表与 request 记账。`gpio-hog` 由 `gpiochip_add_data()` 在登记时按
+*          控制器节点属性自动申请（见 consumer.h 的说明），驱动不必调用任何
+*          编号 API。`gpio_to_irq` 在 QEMU 的 i.MX GPIO 上返回 -ENOSYS（模型
+*          不实现中断）。
 */
 #ifndef _LINUX_GPIO_H
 #define _LINUX_GPIO_H

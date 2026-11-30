@@ -1699,6 +1699,194 @@ static void test_dma(void)
     (void)arkrtos_ldrv_dma_set_ops((const struct arkrtos_ldrv_dma_ops *)0);
 }
 
+/* ------------------------------------------------------------------
+ * 六点五五、gpiod 数组 / 硬件防抖 / gpio-hog
+ * ------------------------------------------------------------------ */
+static const u32 s_arr_two[4]   = { 1u, 0u, 2u, 1u };    /* 两个描述符 */
+static const u32 s_arr_bad[4]   = { 1u, 0u, 999u, 0u };  /* 第二个编号越界 */
+static const u32 s_hog_lines[4] = { 2u, 0u, 5u, 1u };    /* offset 2 高、5 active-low */
+static const u32 s_hog_oob[2]   = { 9u, 0u };            /* 越界 offset */
+static const u32 s_one[1]       = { 1u };
+
+static const struct ldrv_property s_arr_props[] = {
+    { "gpios",        16u, s_arr_two },
+    { "badarr-gpios", 16u, s_arr_bad },
+    ARK_LDRV_PROP_END
+};
+static const struct device_node s_arr_np = {
+    "arr-test", "ark,arr-test", s_arr_props, 2u, 2u
+};
+
+/* hog：控制器节点上的属性（静态表没有子节点遍历，见 consumer.h 注释） */
+static const struct ldrv_property s_hog_props[] = {
+    { "gpio-hog",    4u, s_one },
+    { "gpios",       16u, s_hog_lines },
+    { "output-high", 4u, s_one },
+    ARK_LDRV_PROP_END
+};
+static const struct device_node s_hog_np = {
+    "hog-test", "ark,hog-test", s_hog_props, 3u, 3u
+};
+
+static const struct ldrv_property s_hog_oob_props[] = {
+    { "gpio-hog",    4u, s_one },
+    { "gpios",       8u,  s_hog_oob },
+    { "output-low",  4u, s_one },
+    ARK_LDRV_PROP_END
+};
+static const struct device_node s_hog_oob_np = {
+    "hog-oob", "ark,hog-oob", s_hog_oob_props, 3u, 4u
+};
+
+static const struct ldrv_property s_hog_nodir_props[] = {
+    { "gpio-hog", 4u, s_one },
+    { "gpios",    8u, s_hog_lines },
+    ARK_LDRV_PROP_END
+};
+static const struct device_node s_hog_nodir_np = {
+    "hog-nodir", "ark,hog-nodir", s_hog_nodir_props, 2u, 5u
+};
+
+static int   s_db_calls;
+static uint32 s_db_gpio;
+static uint32 s_db_usec;
+
+static int32 fake_debounce(uint32 gpio, uint32 usec)
+{
+    s_db_calls++;
+    s_db_gpio = gpio;
+    s_db_usec = usec;
+    return (usec == 0xFFFFFFFFu) ? -EINVAL : 0;
+}
+
+static void test_gpiod_ext(void)
+{
+    static struct fake_gpio ga;
+    static struct fake_gpio gh;
+    static struct device dev;
+    static struct device hogdev;
+    static struct device hogbad;
+    struct gpio_descs *arr;
+    struct gpio_desc *d;
+    arkrtos_ldrv_stats_t st;
+
+    CK_EQ(arkrtos_ldrv_reset(), 0, "reset before gpiod-ext tests");
+    fill_fake(&ga, "arr-a", 0, 32);
+    CK_EQ(gpiochip_add_data(&ga.chip, 0), 0, "ext: add chip");
+    memset(&dev, 0, sizeof(dev));
+    dev.init_name = "arr-dev";
+    dev.of_node = &s_arr_np;
+
+    /* --- 数组：一次取到全部描述符 --- */
+    CK_EQ(gpiod_count(&dev, (const char *)0), 2, "array: count=2");
+    arr = gpiod_get_array(&dev, (const char *)0, GPIOD_ASIS);
+    ck(!IS_ERR(arr), "gpiod_get_array ok");
+    if (!IS_ERR(arr)) {
+        CK_EQ(arr->ndescs, 2u, "array: ndescs=2");
+        ck(arr->desc[0] != (struct gpio_desc *)0, "array: desc[0] present");
+        ck(arr->desc[1] != (struct gpio_desc *)0, "array: desc[1] present");
+        CK_EQ(gpiod_is_active_low(arr->desc[0]), 0, "array: [0] active high");
+        CK_EQ(gpiod_is_active_low(arr->desc[1]), 1, "array: [1] active low");
+        CK_EQ(arkrtos_ldrv_stats(&st), 0, "array stats");
+        CK_EQ(st.requests, 2u, "array: two lines requested");
+        gpiod_put_array(arr);
+        CK_EQ(arkrtos_ldrv_stats(&st), 0, "array stats after put");
+        CK_EQ(st.requests, 0u, "put_array released every line");
+    }
+
+    /* --- 半途失败：整个数组回卷，一条线都不留 --- */
+    CK_EQ((long)PTR_ERR(gpiod_get_array(&dev, "badarr", GPIOD_ASIS)), -ENODEV,
+          "array: invalid cell -> -ENODEV");
+    CK_EQ(arkrtos_ldrv_stats(&st), 0, "array bad stats");
+    CK_EQ(st.requests, 0u, "array: first element unwound on failure");
+    CK_EQ(gpio_request(1u, "probe"), 0, "array: line 1 really free after unwind");
+    gpio_free(1u);
+    CK_EQ((long)PTR_ERR(gpiod_get_array(&dev, "absent", GPIOD_ASIS)), -ENOENT,
+          "array: missing property -> -ENOENT");
+    CK_EQ((long)PTR_ERR(gpiod_get_array((struct device *)0, (const char *)0, GPIOD_ASIS)),
+          -EINVAL, "array: null dev -> -EINVAL");
+
+    /* --- devm 数组：卸载时整组退回 --- */
+    arr = devm_gpiod_get_array(&dev, (const char *)0, GPIOD_OUT_HIGH);
+    ck(!IS_ERR(arr), "devm_gpiod_get_array ok");
+    CK_EQ(dev.res_gpiod_arr_used, 1u, "devm array recorded");
+    CK_EQ(arkrtos_ldrv_stats(&st), 0, "devm array stats");
+    CK_EQ(st.requests, 2u, "devm array requested both lines");
+    arkrtos_ldrv_devres_release_all(&dev);
+    CK_EQ(dev.res_gpiod_arr_used, 0u, "devm array slot released");
+    CK_EQ(arkrtos_ldrv_stats(&st), 0, "devm array stats after release");
+    CK_EQ(st.requests, 0u, "devm array released both lines");
+    arr = devm_gpiod_get_array(&dev, (const char *)0, GPIOD_ASIS);
+    ck(!IS_ERR(arr), "devm array again");
+    devm_gpiod_put_array(&dev, arr);
+    CK_EQ(dev.res_gpiod_arr_used, 0u, "devm_gpiod_put_array drops registration");
+
+    /* --- 硬件防抖：没有板级钩子就 -ENOTSUP --- */
+    d = gpiod_get(&dev, (const char *)0, GPIOD_ASIS);
+    ck(!IS_ERR(d), "debounce: get desc");
+    CK_EQ(gpiod_set_debounce(d, 1000u), -ENOTSUP, "debounce: no hook -> -ENOTSUP");
+    arkrtos_ldrv_gpio_debounce_set_apply(fake_debounce);
+    CK_EQ(gpiod_set_debounce(d, 1000u), 0, "debounce: hook accepted 1000us");
+    CK_EQ(s_db_calls, 1, "debounce: hook called once");
+    CK_EQ(s_db_gpio, 1u, "debounce: hook saw gpio 1");
+    CK_EQ(s_db_usec, 1000u, "debounce: hook saw 1000us");
+    CK_EQ(gpiod_set_debounce(d, 0u), 0, "debounce: 0 disables");
+    CK_EQ(s_db_usec, 0u, "debounce: hook saw 0");
+    CK_EQ(gpiod_set_debounce(d, 0xFFFFFFFFu), -EINVAL, "debounce: hook rejects");
+    CK_EQ(gpiod_set_debounce((struct gpio_desc *)0, 1000u), -EBADF,
+          "debounce: null desc -> -EBADF");
+    arkrtos_ldrv_gpio_debounce_set_apply((arkrtos_ldrv_gpio_debounce_fn)0);
+    CK_EQ(gpiod_set_debounce(d, 1000u), -ENOTSUP, "debounce: hook removed -> -ENOTSUP");
+    gpiod_put(d);
+
+    /* --- gpio-hog：chip 注册时由核心自动申请并锁方向/电平 --- */
+    fill_fake(&gh, "hog-ch", 64, 8);
+    memset(&hogdev, 0, sizeof(hogdev));
+    hogdev.init_name = "hog-dev";
+    hogdev.of_node = &s_hog_np;
+    gh.chip.parent = &hogdev;
+    CK_EQ(gpiochip_add_data(&gh.chip, 0), 0, "hog: chip add with hog config");
+    CK_EQ(arkrtos_ldrv_stats(&st), 0, "hog stats");
+    CK_EQ(st.requests, 2u, "hog: both lines requested automatically");
+    CK_EQ(gh.gdir[2], 0u, "hog: offset 2 driven as output");
+    CK_EQ(gh.dr[2], 1u, "hog: output-high drives raw 1");
+    CK_EQ(gh.gdir[5], 0u, "hog: offset 5 driven as output");
+    CK_EQ(gh.dr[5], 0u, "hog: active-low + output-high drives raw 0");
+    CK_EQ(gpio_get_direction(66u), 0, "hog: line 66 output through gpiolib");
+    gpiochip_remove(&gh.chip);
+    CK_EQ(arkrtos_ldrv_stats(&st), 0, "hog stats after remove");
+    CK_EQ(st.requests, 0u, "hog: requests cleared with chip");
+
+    /* 越界 offset：整条 hog 回卷，chip 也不留 */
+    fill_fake(&gh, "hog-oob", 64, 8);
+    memset(&hogbad, 0, sizeof(hogbad));
+    hogbad.init_name = "hog-oob-dev";
+    hogbad.of_node = &s_hog_oob_np;
+    gh.chip.parent = &hogbad;
+    CK_EQ(gpiochip_add_data(&gh.chip, 0), -EINVAL, "hog: offset past ngpio -> -EINVAL");
+    CK_EQ(arkrtos_ldrv_stats(&st), 0, "hog oob stats");
+    /* 本用例前面已经挂了一个 32 线的假控制器，所以 chips 应为 1 —— 回卷的是
+     * 这一只 hog 控制器，不是把别人的也数没了。 */
+    CK_EQ(st.chips, 1u, "hog: chip registration rolled back");
+    CK_EQ(gpio_is_valid(64), 0, "hog: rolled-back chip no longer owns 64..71");
+    CK_EQ(st.requests, 0u, "hog: partial hog unwound");
+
+    /* 方向属性缺失 / 两个方向：都不猜 */
+    fill_fake(&gh, "hog-nodir", 64, 8);
+    memset(&hogdev, 0, sizeof(hogdev));
+    hogdev.init_name = "hog-nodir-dev";
+    hogdev.of_node = &s_hog_nodir_np;
+    gh.chip.parent = &hogdev;
+    CK_EQ(gpiochip_add_data(&gh.chip, 0), -EINVAL, "hog: no direction -> -EINVAL");
+    CK_EQ(arkrtos_ldrv_stats(&st), 0, "hog nodir stats");
+    CK_EQ(st.chips, 1u, "hog: chip rolled back without direction");
+    CK_EQ(gpio_is_valid(64), 0, "hog: nodir chip also unregistered");
+
+    gpiochip_remove(&ga.chip);
+    CK_EQ(arkrtos_ldrv_stats(&st), 0, "gpiod-ext stats end");
+    CK_EQ(st.requests, 0u, "no dangling requests after gpiod-ext");
+}
+
 int main(void)
 {
     printf("== ldrv host tests ==\n");
@@ -1710,6 +1898,7 @@ int main(void)
     test_devres();
     test_gpio();
     test_gpiod();
+    test_gpiod_ext();
     test_regmap();
     test_pinctrl();
     test_dma();

@@ -47,6 +47,7 @@
 #include "arkrtos_ldrv.h"       /* Linux 驱动源码级移植层：总线/账本入口 */
 #include <linux/gpio.h>         /* 编号 API：gpio_request / direction_xxx / get / set */
 #include <linux/gpio/consumer.h> /* 描述符 API：gpiod_get / get_value / set_value */
+#include <linux/gpio/driver.h>   /* 控制器登记：gpiochip_add_data（hog 演示要造假控制器） */
 #include <linux/device.h>        /* struct device：属性挂在 dev.of_node 上 */
 #include <linux/of.h>            /* 静态 device_node / ldrv_property */
 #include <linux/regmap.h>        /* 寄存器映射：regmap_read / write / update_bits */
@@ -1677,6 +1678,311 @@ static void dma_demo(void)
     }
 }
 
+/* ============================================================
+ * gpiod 数组 / 硬件防抖 / gpio-hog 的端到端读数
+ *          （[GPIOARR] / [DEBOUNCE] / [HOG] 行）
+ * @details 三段都在 QEMU 上跑真链路：
+ *          - 数组：`gpios = <6 0; 7 1>` 两个描述符一次取到，`put_array`
+ *            后 requests 必须回 0（半途失败的坏档同理，一条都不许留下）；
+ *          - 防抖：没有板级钩子必须 `-ENOTSUP`，装了钩子才派发，卸掉又回到
+ *            `-ENOTSUP` —— 不假装硬件支持；
+ *          - hog：给一个假控制器（base 64、8 线）挂带 `gpio-hog` 属性的
+ *            节点，`gpiochip_add_data()` 必须自动申请两条线并按
+ *            `output-high` 锁方向；active-low 那条的 raw 电平必须取反。
+ *            越界 offset 的坏档必须让整个 chip 注册回卷、requests 留 0。
+ *          QEMU 的 imx.gpio 只有 32 字节窗口，假控制器只记 gdir/dr，
+ *          不碰真硬件 —— 但走的是同一条 gpioid 派发路径。
+ * ============================================================ */
+static const u32 s_garr_lines[4] = { 6u, 0u, 7u, 1u };
+static const u32 s_garr_bad[4]   = { 6u, 0u, 999u, 0u };
+static const u32 s_ghog_lines[4] = { 2u, 0u, 5u, 1u };
+static const u32 s_ghog_oob[2]   = { 9u, 0u };
+static const u32 s_ghog_one[1]   = { 1u };
+
+static const struct ldrv_property s_garr_props[] = {
+    { "gpios",        16u, s_garr_lines },
+    { "badarr-gpios", 16u, s_garr_bad },
+    { 0, 0u, 0 }
+};
+
+static const struct device_node s_garr_np = {
+    "gpioarr-demo", "ark,gpioarr-demo", s_garr_props, 2u, 0u
+};
+
+static const struct ldrv_property s_ghog_props[] = {
+    { "gpio-hog",    4u, s_ghog_one },
+    { "gpios",       16u, s_ghog_lines },
+    { "output-high", 4u, s_ghog_one },
+    { 0, 0u, 0 }
+};
+
+static const struct device_node s_ghog_np = {
+    "gpiohog-demo", "ark,gpiohog-demo", s_ghog_props, 3u, 0u
+};
+
+static const struct ldrv_property s_ghog_oob_props[] = {
+    { "gpio-hog",   4u, s_ghog_one },
+    { "gpios",      8u, s_ghog_oob },
+    { "output-low", 4u, s_ghog_one },
+    { 0, 0u, 0 }
+};
+
+static const struct device_node s_ghog_oob_np = {
+    "gpiohog-oob", "ark,gpiohog-oob", s_ghog_oob_props, 3u, 0u
+};
+
+/* 假控制器：只记 gdir/dr，不碰 MMIO。chip 必须是第一个成员（回调里取回自身）。 */
+struct gext_fake_chip {
+    struct gpio_chip chip;
+    uint32 gdir[8];
+    uint32 dr[8];
+};
+
+static struct gext_fake_chip s_gext_chip;
+
+static int gext_dir_in(struct gpio_chip *chip, unsigned offset)
+{
+    struct gext_fake_chip *g = (struct gext_fake_chip *)chip;
+
+    g->gdir[offset] = 1u;
+    return 0;
+}
+
+static int gext_dir_out(struct gpio_chip *chip, unsigned offset, int value)
+{
+    struct gext_fake_chip *g = (struct gext_fake_chip *)chip;
+
+    g->gdir[offset] = 0u;
+    g->dr[offset] = (value != 0) ? 1u : 0u;
+    return 0;
+}
+
+static int gext_get(struct gpio_chip *chip, unsigned offset)
+{
+    struct gext_fake_chip *g = (struct gext_fake_chip *)chip;
+
+    return (g->dr[offset] != 0u) ? 1 : 0;
+}
+
+static void gext_set(struct gpio_chip *chip, unsigned offset, int value)
+{
+    struct gext_fake_chip *g = (struct gext_fake_chip *)chip;
+
+    g->dr[offset] = (value != 0) ? 1u : 0u;
+}
+
+static void gext_kv(const char *pfx, const char *key, int32 value)
+{
+    arkrtos_board_puts("[");
+    arkrtos_board_puts(pfx);
+    arkrtos_board_puts("] ");
+    arkrtos_board_puts(key);
+    arkrtos_board_putc('=');
+    if(value < 0)
+    {
+        arkrtos_board_putc('-');
+        arkrtos_board_putu((uint32)(-value));
+    }
+    else
+    {
+        arkrtos_board_putu((uint32)value);
+    }
+    arkrtos_board_putc('\n');
+}
+
+static int32 s_gext_db_calls;
+static uint32 s_gext_db_gpio;
+static uint32 s_gext_db_usec;
+
+static int32 gext_debounce(uint32 gpio, uint32 usec)
+{
+    s_gext_db_calls++;
+    s_gext_db_gpio = gpio;
+    s_gext_db_usec = usec;
+    return 0;
+}
+
+static void gpio_ext_demo(void)
+{
+    struct device dev = { 0 };
+    struct gpio_descs *arr;
+    struct gpio_desc *d;
+    arkrtos_ldrv_stats_t st;
+    struct gext_fake_chip *g = &s_gext_chip;
+    int32 bad = 0;
+    int32 v;
+
+    /* ---------- 数组 ---------- */
+    dev.init_name = "gpioarr-demo";
+    dev.of_node = &s_garr_np;
+    gext_kv("GPIOARR", "count", gpiod_count(&dev, (const char *)0));
+    arr = gpiod_get_array(&dev, (const char *)0, GPIOD_ASIS);
+    if(IS_ERR(arr))
+    {
+        gext_kv("GPIOARR", "get_err", (int32)PTR_ERR(arr));
+        bad = 1;
+    }
+    else
+    {
+        gext_kv("GPIOARR", "ndescs", (int32)arr->ndescs);
+        gext_kv("GPIOARR", "desc0_low", gpiod_is_active_low(arr->desc[0]));
+        gext_kv("GPIOARR", "desc1_low", gpiod_is_active_low(arr->desc[1]));
+        if((arr->ndescs != 2u) || (gpiod_is_active_low(arr->desc[0]) != 0) ||
+           (gpiod_is_active_low(arr->desc[1]) != 1))
+        {
+            bad = 1;
+        }
+        gext_kv("GPIOARR", "requests",
+                (arkrtos_ldrv_stats(&st) == 0) ? (int32)st.requests : -1);
+        gpiod_put_array(arr);
+        gext_kv("GPIOARR", "after_put",
+                (arkrtos_ldrv_stats(&st) == 0) ? (int32)st.requests : -1);
+        if((arkrtos_ldrv_stats(&st) != 0) || (st.requests != 0u))
+        {
+            bad = 1;
+        }
+    }
+    /* 半途失败：第二个编号越界 → -ENODEV，第一条线必须回卷 */
+    arr = gpiod_get_array(&dev, "badarr", GPIOD_ASIS);
+    gext_kv("GPIOARR", "bad", IS_ERR(arr) ? (int32)PTR_ERR(arr) : 0);
+    if(!IS_ERR(arr))
+    {
+        bad = 1;
+        gpiod_put_array(arr);
+    }
+    gext_kv("GPIOARR", "bad_left",
+            (arkrtos_ldrv_stats(&st) == 0) ? (int32)st.requests : -1);
+    if((arkrtos_ldrv_stats(&st) != 0) || (st.requests != 0u))
+    {
+        bad = 1;
+    }
+    if(bad == 0)
+    {
+        arkrtos_board_puts("[GPIOARR] PASS\n");
+    }
+    else
+    {
+        arkrtos_board_puts("[GPIOARR] FAIL\n");
+    }
+
+    /* ---------- 硬件防抖 ---------- */
+    bad = 0;
+    d = gpiod_get(&dev, (const char *)0, GPIOD_OUT_LOW);
+    if(IS_ERR(d))
+    {
+        gext_kv("DEBOUNCE", "get_err", (int32)PTR_ERR(d));
+        arkrtos_board_puts("[DEBOUNCE] FAIL\n");
+        goto hog_part;
+    }
+    gext_kv("DEBOUNCE", "nohook", gpiod_set_debounce(d, 1000u));
+    if(gpiod_set_debounce(d, 1000u) != -ENOTSUP)
+    {
+        bad = 1;
+    }
+    arkrtos_ldrv_gpio_debounce_set_apply(gext_debounce);
+    gext_kv("DEBOUNCE", "hook_rc", gpiod_set_debounce(d, 1000u));
+    gext_kv("DEBOUNCE", "hook_gpio", (int32)s_gext_db_gpio);
+    gext_kv("DEBOUNCE", "hook_usec", (int32)s_gext_db_usec);
+    gext_kv("DEBOUNCE", "calls", s_gext_db_calls);
+    v = gpiod_set_debounce(d, 0u);
+    gext_kv("DEBOUNCE", "off_rc", v);
+    gext_kv("DEBOUNCE", "off_usec", (int32)s_gext_db_usec);
+    if((s_gext_db_gpio != 6u) || (s_gext_db_usec != 0u))
+    {
+        bad = 1;
+    }
+    arkrtos_ldrv_gpio_debounce_set_apply((arkrtos_ldrv_gpio_debounce_fn)0);
+    gext_kv("DEBOUNCE", "unhook", gpiod_set_debounce(d, 1000u));
+    if(gpiod_set_debounce(d, 1000u) != -ENOTSUP)
+    {
+        bad = 1;
+    }
+    gpiod_put(d);
+    if(bad == 0)
+    {
+        arkrtos_board_puts("[DEBOUNCE] PASS\n");
+    }
+    else
+    {
+        arkrtos_board_puts("[DEBOUNCE] FAIL\n");
+    }
+
+hog_part:
+    /* ---------- gpio-hog ---------- */
+    bad = 0;
+    {
+        struct device hogdev = { 0 };
+
+        hogdev.init_name = "gpiohog-demo";
+        hogdev.of_node = &s_ghog_np;
+        g->chip.label = "gext-hog";
+        g->chip.parent = &hogdev;
+        g->chip.base = 200;   /* 真 i.MX 五组 bank 占 0..159，200 起是空的 */
+        g->chip.ngpio = 8;
+        g->chip.direction_input = gext_dir_in;
+        g->chip.direction_output = gext_dir_out;
+        g->chip.get = gext_get;
+        g->chip.set = gext_set;
+        gext_kv("HOG", "add", gpiochip_add_data(&g->chip, (void *)0));
+        gext_kv("HOG", "requests",
+                (arkrtos_ldrv_stats(&st) == 0) ? (int32)st.requests : -1);
+        gext_kv("HOG", "gdir2", (int32)g->gdir[2]);
+        gext_kv("HOG", "dr2", (int32)g->dr[2]);
+        gext_kv("HOG", "dr5", (int32)g->dr[5]);
+        if((arkrtos_ldrv_stats(&st) != 0) || (st.requests != 2u) ||
+           (g->gdir[2] != 0u) || (g->dr[2] != 1u) || (g->dr[5] != 0u))
+        {
+            bad = 1;
+        }
+        gpiochip_remove(&g->chip);
+        gext_kv("HOG", "after_remove",
+                (arkrtos_ldrv_stats(&st) == 0) ? (int32)st.requests : -1);
+        if((arkrtos_ldrv_stats(&st) != 0) || (st.requests != 0u))
+        {
+            bad = 1;
+        }
+    }
+    {
+        struct device oobdev = { 0 };
+        struct gext_fake_chip *oob = (struct gext_fake_chip *)0;
+        uint32 k;
+
+        /* 复用同一块静态存储：先清零，避免上一段的 gdir/dr 读数混进来 */
+        oob = g;
+        for(k = 0u; k < 8u; k++)
+        {
+            oob->gdir[k] = 0u;
+            oob->dr[k] = 0u;
+        }
+        oobdev.init_name = "gpiohog-oob";
+        oobdev.of_node = &s_ghog_oob_np;
+        oob->chip.label = "gext-hog-oob";
+        oob->chip.parent = &oobdev;
+        oob->chip.base = 200;
+        oob->chip.ngpio = 8;
+        oob->chip.direction_input = gext_dir_in;
+        oob->chip.direction_output = gext_dir_out;
+        oob->chip.get = gext_get;
+        oob->chip.set = gext_set;
+        gext_kv("HOG", "oob", gpiochip_add_data(&oob->chip, (void *)0));
+        gext_kv("HOG", "oob_left",
+                (arkrtos_ldrv_stats(&st) == 0) ? (int32)st.requests : -1);
+        gext_kv("HOG", "oob_valid", gpio_is_valid(200));
+        if((arkrtos_ldrv_stats(&st) != 0) || (st.requests != 0u))
+        {
+            bad = 1;
+        }
+    }
+    if(bad == 0)
+    {
+        arkrtos_board_puts("[HOG] PASS\n");
+    }
+    else
+    {
+        arkrtos_board_puts("[HOG] FAIL\n");
+    }
+}
+
 #endif /* ARKRTOS_USE_LINUX_DRV */
 
 #if (ARKRTOS_USE_IRQ == 1)
@@ -2021,6 +2327,7 @@ int main(void)
      * 板级已在 arkrtos_dev_board_init() 里登记好 platform 设备。 */
     ldrv_demo();
     gpiod_demo();
+    gpio_ext_demo();
     regmap_demo();
     pinctrl_demo();
     dma_demo();

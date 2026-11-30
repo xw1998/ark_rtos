@@ -48,6 +48,16 @@ struct ldrv_devres_gpiod {
 
 /* dmam_alloc_coherent() 的登记项：卸载时 dma_free_coherent()（要板级 DMA ops）。
  * 与上面三张表同理分开：释放动作是「交给板级分配器」，不是 kfree/free_irq。 */
+/* devm_gpiod_get_array() 的登记项：卸载时 gpiod_put_array()（整组描述符
+ * 一起退回）。与单描述符那张表分开，理由同上：释放动作不同。 */
+#define ARK_LDRV_DEVRES_GPIOD_ARR_MAX 2
+
+struct gpio_descs;
+
+struct ldrv_devres_gpiod_arr {
+    struct gpio_descs *descs;
+};
+
 #define ARK_LDRV_DEVRES_DMA_MAX 2
 
 struct ldrv_devres_dma {
@@ -69,6 +79,8 @@ struct device {
     u32                  res_gpiod_used;
     struct ldrv_devres_dma res_dma[ARK_LDRV_DEVRES_DMA_MAX];
     u32                  res_dma_used;
+    struct ldrv_devres_gpiod_arr res_gpiod_arr[ARK_LDRV_DEVRES_GPIOD_ARR_MAX];
+    u32                  res_gpiod_arr_used;
 };
 
 static inline const char *dev_name(const struct device *dev)

@@ -139,6 +139,21 @@ typedef int (*arkrtos_ldrv_pinctrl_apply_fn)(struct device *dev, const char *sta
 
 void arkrtos_ldrv_pinctrl_set_apply(arkrtos_ldrv_pinctrl_apply_fn fn);
 
+/* gpiod_set_debounce() 的板级钩子（**板级责任**）。内核侧只做参数检查与
+ * 派发，真正写消抖寄存器的是板级代码 —— 消抖在 i.MX 上属于 IOMUXC、在别的
+ * SoC 上可能由控制器自己带、也可能根本没有，本层不认识任何寄存器：
+ *
+ *     int my_board_gpio_debounce(uint32 gpio, uint32 usec);
+ *     arkrtos_ldrv_gpio_debounce_set_apply(my_board_gpio_debounce);
+ *
+ * `usec == 0` 表示关闭消抖（与 Linux 同口径）。返回 0 成功，负值表示该线或
+ * 该消抖值不被硬件接受。没有注册钩子时 `gpiod_set_debounce()` 返回
+ * `-ENOTSUP` —— 不提供"软件延时假装消抖"：那会在中断上下文里睡，且漏边沿。
+ * 传 NULL 注销（只用于测试/卸载）。 */
+typedef int32 (*arkrtos_ldrv_gpio_debounce_fn)(uint32 gpio, uint32 usec);
+
+void arkrtos_ldrv_gpio_debounce_set_apply(arkrtos_ldrv_gpio_debounce_fn fn);
+
 /* ============================================================
  * DMA 的板级 ops（**板级责任**）。内核侧的 DMA 层只做 API 表面、方向/参数
  * 校验、devm 记账与派发；分配内存、换算总线地址、cache clean/invalidate 全部
