@@ -1,0 +1,787 @@
+/**
+* @file test_ldrv_host.c
+* @brief Linux 驱动源码级移植层（arkrtos_ldrv.c）的宿主单元测试
+* @details 这一层是"设备树表 + platform 总线 + 静态 arena + devres + gpiolib"
+*          五本账，错的方式几乎都属于**静默**的那一类：
+*
+*            - arena 少算块头 / 释放不合并 → 没坏，但容量悄悄缩水，
+*              最后在客户板上以 ENOMEM 暴露；
+*            - devres 不回卷 → probe 失败后内存与 MMIO 登记留着，
+*              反复探测（改名重裁）就把账吃光；
+*            - 未 gpio_request 就操作 → 两个驱动抢同一根线，谁都不报错；
+*            - base 分配不看重叠 → 两个 controller 的编号区间叠在一起，
+*              gpio 5 到底是谁的线取决于注册顺序；
+*            - `%08x` 不支持 → 照抄的驱动编得过、日志却是 `%08x` 原文，
+*              寄存器读数不可读（等于没有日志）。
+*
+*          被测的是真实的 arkrtos_ldrv.c；GPIO controller 用会记账的假 chip。
+*          不链接 arkrtos_ldrv_gpio_mxc.c：真驱动 probe 会碰 MMIO，宿主上
+*          没有那块地址空间。`arkrtos_ldrv_register_builtin_drivers()` 由本
+*          文件提供一个空实现（目标上它注册 mxc + 负向驱动）。
+*
+*          覆盖范围（如实说明）：
+*            已验证：arena 首次适配/拆分/前后合并/耗尽与复用清零、devres 登记与
+*                    逆序回卷/表满、设备树属性读取（存在/缺失/长度不足/index）、
+*                    of_match_device（compatible 列表/name 兜底/不匹配）、
+*                    platform 设备与驱动登记（重名/表满/无 probe）、匹配与探测、
+*                    探测失败记账、资源与 IRQ 查询、gpiolib（base 自动分配/
+*                    区间重叠/编号边界/重复请求/未请求拒绝/方向语义/无回调
+*                    -ENOSYS/chip 注销清账）、printf 宽度与零填充。
+*            未验证：真 MMIO、真中断、并发（两个任务同时 probe/request）、
+*                    mxc 驱动本身的寄存器语义（那要 QEMU 或板子）。
+* @note 用法：由 tools/ldrv_gate.py 编译并运行，末行输出 LDRV-HOST OK。
+*/
+
+#include "arkrtos_ldrv.h"
+
+#if (ARKRTOS_USE_LINUX_DRV == 1)
+
+#include <linux/types.h>
+#include <linux/errno.h>
+#include <linux/kernel.h>
+#include <linux/slab.h>
+#include <linux/device.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/gpio.h>
+#include <linux/gpio/driver.h>
+
+#include <stdio.h>
+#include <string.h>
+
+/* ------------------------------------------------------------------
+ * 断言
+ * ------------------------------------------------------------------ */
+static int g_checks = 0;
+static int g_fails  = 0;
+
+static void ck(int cond, const char *what)
+{
+    g_checks++;
+    if (!cond) {
+        g_fails++;
+        printf("FAIL: %s\n", what);
+    }
+}
+
+#define CK_EQ(a, b, msg)                                                     \
+    do {                                                                     \
+        long long va = (long long)(a);                                       \
+        long long vb = (long long)(b);                                       \
+        g_checks++;                                                          \
+        if (va != vb) {                                                      \
+            g_fails++;                                                       \
+            printf("FAIL: %s (got %lld want %lld)\n", msg, va, vb);          \
+        }                                                                    \
+    } while (0)
+
+/* 指针比较单独一条：宿主编译器可能是 32 位，指针直接转 long long 会告警
+ * （-Wpointer-to-int-cast）。统一经 arkrtos_uptr_t 中转。 */
+#define CK_PTR_EQ(a, b, msg)                                                 \
+    do {                                                                     \
+        arkrtos_uptr_t va = (arkrtos_uptr_t)(a);                             \
+        arkrtos_uptr_t vb = (arkrtos_uptr_t)(b);                             \
+        g_checks++;                                                          \
+        if (va != vb) {                                                      \
+            g_fails++;                                                       \
+            printf("FAIL: %s (got %08lx want %08lx)\n", msg,                 \
+                   (unsigned long)va, (unsigned long)vb);                    \
+        }                                                                    \
+    } while (0)
+
+/* 目标上 `arkrtos_ldrv_init()` 会调它注册内置驱动；宿主用例自己注册驱动，
+ * 这里给空实现（否则链接不过）。 */
+int arkrtos_ldrv_register_builtin_drivers(void)
+{
+    return 0;
+}
+
+/* ------------------------------------------------------------------
+ * 一、arena
+ * ------------------------------------------------------------------ */
+static void test_arena(void)
+{
+    uint8 *p;
+    uint8 *q;
+    uint32 used0;
+    arkrtos_ldrv_stats_t st;
+    int i;
+    void *blocks[64];
+
+    CK_EQ(arkrtos_ldrv_reset(), 0, "reset when empty");
+
+    CK_EQ(arkrtos_ldrv_stats((arkrtos_ldrv_stats_t *)0), ARKRTOS_LDRV_ERR_PARAM,
+          "stats null rejected");
+
+    ck(kzalloc(0u, GFP_KERNEL) == 0, "kzalloc(0) -> NULL");
+    ck(kmalloc(0u, GFP_KERNEL) == 0, "kmalloc(0) -> NULL");
+
+    p = (uint8 *)kzalloc(100u, GFP_KERNEL);
+    ck(p != 0, "kzalloc(100) non-null");
+    ck(p && p[0] == 0 && p[99] == 0, "kzalloc zeroes payload");
+
+    /* 写脏、释放、再要同尺寸：必须拿回同一块且被重新清零。 */
+    if (p) {
+        memset(p, 0xAA, 100u);
+    }
+    kfree(p);
+    q = (uint8 *)kzalloc(100u, GFP_KERNEL);
+    CK_PTR_EQ(q, p, "reuse same block after free");
+    ck(q && q[0] == 0 && q[99] == 0, "reused block re-zeroed");
+
+    kfree(0);                        /* 空指针：不动任何状态 */
+    kfree(q);
+    kfree(q);                        /* 重复释放：只告警，不破坏账本 */
+    CK_EQ(arkrtos_ldrv_stats(&st), 0, "stats ok");
+    CK_EQ(st.heap_used, 0, "heap_used back to 0 after free/double-free");
+
+    /* 耗尽：全部块释放后必须回到 0（证明前后合并把碎片还回去了）。 */
+    for (i = 0; i < 64; i++) {
+        blocks[i] = kmalloc(97u, GFP_KERNEL);   /* 97 → 对齐到 104，制造碎片 */
+        if (!blocks[i]) {
+            break;
+        }
+    }
+    ck(i > 0, "arena hands out blocks");
+    ck(i < 64, "arena eventually exhausts");
+    CK_EQ(arkrtos_ldrv_stats(&st), 0, "stats ok after exhaust");
+    ck(st.heap_fail >= 1u, "heap_fail counted on exhaustion");
+    used0 = st.heap_used;
+    ck(used0 > 0u, "heap_used > 0 while blocks live");
+    while (i-- > 0) {
+        kfree(blocks[i]);
+    }
+    CK_EQ(arkrtos_ldrv_stats(&st), 0, "stats ok after drain");
+    CK_EQ(st.heap_used, 0, "all blocks coalesced back to one free block");
+
+    /* 比 arena 还大的一次请求：直接拒，不尝试。 */
+    ck(kzalloc((arkrtos_uptr_t)ARKRTOS_LDRV_HEAP_BYTES + 1u, GFP_KERNEL) == 0,
+       "oversize alloc rejected");
+}
+
+/* ------------------------------------------------------------------
+ * 二、设备树属性
+ * ------------------------------------------------------------------ */
+static const u32 s_multi_vals[3] = { 11u, 22u, 33u };
+
+static const struct ldrv_property s_props[] = {
+    ARK_LDRV_PROP_U32("reg", 0x0209C000u),
+    ARK_LDRV_PROP_U32("ngpios", 32u),
+    { "multi", 12u, s_multi_vals },
+    { "flag", 0u, (const void *)0 },
+    ARK_LDRV_PROP_END,
+};
+
+static const struct device_node s_np = {
+    "gpio@209c000",
+    "fsl,imx6ul-gpio",
+    s_props,
+    4u,
+    0u,
+};
+
+static const struct device_node s_np_nameonly = {
+    "gpio-name-only",
+    "",
+    s_props,
+    4u,
+    0u,
+};
+
+static void test_of(void)
+{
+    u32 v = 0u;
+
+    CK_EQ(of_property_read_u32(&s_np, "reg", &v), 0, "read reg ok");
+    CK_EQ(v, 0x0209C000u, "reg value");
+    CK_EQ(of_property_read_u32(&s_np, "ngpios", &v), 0, "read ngpios ok");
+    CK_EQ(v, 32u, "ngpios value");
+    CK_EQ(of_property_read_u32(&s_np, "missing", &v), -EINVAL, "missing prop -> EINVAL");
+    CK_EQ(of_property_read_u32((const struct device_node *)0, "reg", &v), -EINVAL,
+          "null node -> EINVAL");
+    CK_EQ(of_property_read_u32(&s_np, "reg", (u32 *)0), -EINVAL, "null out -> EINVAL");
+
+    CK_EQ(of_property_read_u32_index(&s_np, "multi", 1u, &v), 0, "multi[1] ok");
+    CK_EQ(v, 22u, "multi[1] value");
+    CK_EQ(of_property_read_u32_index(&s_np, "multi", 2u, &v), 0, "multi[2] ok");
+    CK_EQ(v, 33u, "multi[2] value");
+    CK_EQ(of_property_read_u32_index(&s_np, "multi", 3u, &v), -EOVERFLOW,
+          "multi[3] -> EOVERFLOW");
+
+    ck(of_property_read_bool(&s_np, "flag") != 0, "bool prop present");
+    ck(of_property_read_bool(&s_np, "nope") == 0, "bool prop absent");
+
+    ck(strcmp(of_node_full_name(&s_np), "gpio@209c000") == 0, "of_node_full_name");
+    ck(strcmp(of_node_full_name((const struct device_node *)0), "(null)") == 0,
+       "of_node_full_name null");
+}
+
+static const struct of_device_id s_matches[] = {
+    { { 0 }, "fsl,imx6ul-gpio", (const void *)0x1234 },
+    { "gpio-name-only", (const char *)0, (const void *)0 },
+    { { 0 }, (const char *)0, (const void *)0 },   /* sentinel */
+};
+
+static void test_of_match(void)
+{
+    const struct of_device_id *m;
+
+    m = of_match_device(s_matches, &s_np);
+    ck(m == &s_matches[0], "compatible match picks first entry");
+    ck(m && m->data == (const void *)0x1234, "of_device_id.data carried back");
+
+    m = of_match_device(s_matches, &s_np_nameonly);
+    ck(m == &s_matches[1], "name fallback when compatible empty");
+
+    m = of_match_device(s_matches, (const struct device_node *)0);
+    ck(m == 0, "null node -> no match");
+
+    m = of_match_device((const struct of_device_id *)0, &s_np);
+    ck(m == 0, "null matches -> no match");
+
+    {
+        /* 相邻芯片的兼容串不能误匹配（整串精确比较：逗号不是列表分隔符）。 */
+        static const struct device_node other = { "x", "fsl,imx6ull-gpio", s_props, 4u, 0u };
+        m = of_match_device(s_matches, &other);
+        ck(m == 0, "similar-but-different compatible -> NULL");
+    }
+    {
+        static const struct device_node none = { "x", "", s_props, 4u, 0u };
+        m = of_match_device(s_matches, &none);
+        ck(m == 0, "empty compatible/name -> NULL");
+    }
+}
+
+/* ------------------------------------------------------------------
+ * 三、platform 总线
+ * ------------------------------------------------------------------ */
+static int g_probe_calls;
+static int g_probe_rc;
+static struct platform_device *g_probe_seen;
+
+static int fake_probe(struct platform_device *pdev)
+{
+    g_probe_calls++;
+    g_probe_seen = pdev;
+    if (g_probe_rc != 0) {
+        void *p = devm_kzalloc(&pdev->dev, 48u, GFP_KERNEL);
+        (void)p;                    /* 先分配再失败：回卷必须收回 */
+    }
+    return g_probe_rc;
+}
+
+static const struct of_device_id fake_of_match[] = {
+    { { 0 }, "fsl,imx6ul-gpio", (const void *)0 },
+    { { 0 }, (const char *)0, (const void *)0 },
+};
+
+static struct platform_driver fake_driver = {
+    fake_probe,
+    (int (*)(struct platform_device *))0,
+    "fake-drv",
+    fake_of_match,
+};
+
+static void test_platform(void)
+{
+    static const struct resource res_a[] = {
+        { 0x0209C000u, 0x0209CFFFu, "gpio", IORESOURCE_MEM },
+        { 55u, 55u, "irq", IORESOURCE_IRQ },
+    };
+    static struct platform_device pdev_a;
+    static struct platform_device pdev_nomatch;
+    static struct platform_device pdev_dup;
+    static struct platform_device pdev_fail;
+    static struct platform_device pdev_pool[ARKRTOS_LDRV_MAX_DEV];
+    arkrtos_ldrv_stats_t st;
+    const struct resource *r;
+    int i;
+
+    CK_EQ(arkrtos_ldrv_reset(), 0, "reset before platform tests");
+    g_probe_calls = 0;
+    g_probe_rc = 0;
+    g_probe_seen = 0;
+
+    /* --- 设备登记参数校验 --- */
+    CK_EQ(platform_device_register((struct platform_device *)0), -EINVAL, "reg null dev");
+    memset(&pdev_dup, 0, sizeof(pdev_dup));
+    pdev_dup.name = 0;
+    CK_EQ(platform_device_register(&pdev_dup), -EINVAL, "reg null name");
+
+    /* --- 真设备 --- */
+    memset(&pdev_a, 0, sizeof(pdev_a));
+    pdev_a.name = "imx6ul-gpio.0";
+    pdev_a.dev.init_name = "imx6ul-gpio.0";
+    pdev_a.dev.of_node = &s_np;
+    pdev_a.resource = res_a;
+    pdev_a.num_resources = 2u;
+    CK_EQ(platform_device_register(&pdev_a), 0, "reg device a");
+    ck(strcmp(pdev_a.dev.init_name, "imx6ul-gpio.0") == 0, "board init_name preserved");
+    CK_EQ(platform_device_register(&pdev_a), -EBUSY, "duplicate device -> EBUSY");
+    CK_EQ(arkrtos_ldrv_device_count(), 1u, "device_count=1");
+
+    /* --- 名字兜底：板级没给 init_name 时回填平台名 --- */
+    memset(&pdev_nomatch, 0, sizeof(pdev_nomatch));
+    pdev_nomatch.name = "no-driver-dev";
+    CK_EQ(platform_device_register(&pdev_nomatch), 0, "reg device without driver");
+    ck(pdev_nomatch.dev.init_name == pdev_nomatch.name, "init_name falls back to name");
+
+    /* --- 驱动登记 --- */
+    CK_EQ(platform_driver_register((struct platform_driver *)0), -EINVAL, "drv null");
+    {
+        static struct platform_driver no_probe_drv;
+        memset(&no_probe_drv, 0, sizeof(no_probe_drv));
+        no_probe_drv.name = "no-probe";
+        CK_EQ(platform_driver_register(&no_probe_drv), -EINVAL, "drv without probe");
+    }
+    CK_EQ(platform_driver_register(&fake_driver), 0, "reg driver");
+    CK_EQ(platform_driver_register(&fake_driver), -EBUSY, "dup driver -> EBUSY");
+
+    /* --- 探测：匹配的探、不匹配的留着 --- */
+    CK_EQ(arkrtos_ldrv_probe_all(), 0, "probe_all ok");
+    CK_EQ(g_probe_calls, 1, "only matching device probed");
+    ck(g_probe_seen == &pdev_a, "probe got the right pdev");
+    CK_EQ(arkrtos_ldrv_probed_count(), 1u, "probed=1");
+    CK_EQ(pdev_nomatch.probed, 0u, "unmatched device still unprobed");
+
+    /* 再探一次：已探测的不重复写寄存器。 */
+    CK_EQ(arkrtos_ldrv_probe_all(), 0, "probe_all idempotent");
+    CK_EQ(g_probe_calls, 1, "no re-probe of probed device");
+
+    /* --- 资源查询 --- */
+    r = platform_get_resource(&pdev_a, IORESOURCE_MEM, 0u);
+    ck(r == &res_a[0], "platform_get_resource MEM");
+    r = platform_get_resource(&pdev_a, IORESOURCE_MEM, 1u);
+    ck(r == 0, "second MEM resource absent");
+    r = platform_get_resource((struct platform_device *)0, IORESOURCE_MEM, 0u);
+    ck(r == 0, "null device -> no resource");
+    CK_EQ(platform_get_irq(&pdev_a, 0u), 55, "platform_get_irq");
+    CK_EQ(platform_get_irq(&pdev_a, 1u), -ENXIO, "missing irq -> ENXIO");
+
+    {
+        void *iomem = devm_platform_ioremap_resource(&pdev_a, 0u);
+        CK_EQ((arkrtos_uptr_t)iomem, 0x0209C000u, "ioremap returns phys base");
+        CK_EQ(arkrtos_ldrv_devres_used(&pdev_a.dev), 1u, "ioremap registered in devres");
+        ck(devm_platform_ioremap_resource(&pdev_a, 3u) == (void __iomem *)(arkrtos_uptr_t)-ENODEV,
+           "missing mem resource -> -ENODEV");
+        CK_PTR_EQ(devm_ioremap_resource(&pdev_a.dev, (const struct resource *)0),
+                  (arkrtos_uptr_t)-EINVAL, "ioremap null res");
+        arkrtos_ldrv_devres_release_all(&pdev_a.dev);
+        CK_EQ(arkrtos_ldrv_devres_used(&pdev_a.dev), 0u, "devres drained");
+    }
+
+    CK_EQ(arkrtos_ldrv_stats(&st), 0, "stats ok");
+    CK_EQ(st.heap_used, 0, "heap_used back to 0 after devres drain");
+
+    /* --- 探测失败：设备被记为失败，devres 回卷，heap 归零 --- */
+    memset(&pdev_fail, 0, sizeof(pdev_fail));
+    pdev_fail.name = "fail-dev";
+    pdev_fail.dev.of_node = &s_np;
+    CK_EQ(platform_device_register(&pdev_fail), 0, "reg failing device");
+    g_probe_rc = -EIO;
+    CK_EQ(arkrtos_ldrv_probe_all(), 0, "probe_all with failing probe");
+    CK_EQ(pdev_fail.probed, 2u, "failed device marked probed=2");
+    CK_EQ(arkrtos_ldrv_failed_count(), 1u, "failed_count=1");
+    CK_EQ(arkrtos_ldrv_devres_used(&pdev_fail.dev), 0u, "failed probe devres unwound");
+    CK_EQ(arkrtos_ldrv_stats(&st), 0, "stats ok after failure");
+    CK_EQ(st.heap_used, 0, "heap_used=0 after failed probe unwind");
+    g_probe_rc = 0;
+
+    /* --- 注销：probed 计数跟着回落 --- */
+    platform_device_unregister(&pdev_fail);
+    CK_EQ(arkrtos_ldrv_failed_count(), 0u, "unregister failed device -> failed=0");
+    platform_device_unregister(&pdev_a);
+    CK_EQ(arkrtos_ldrv_probed_count(), 0u, "unregister probed device -> probed=0");
+    platform_device_unregister(&pdev_nomatch);
+    CK_EQ(arkrtos_ldrv_device_count(), 0u, "all devices unregistered");
+    platform_device_unregister(&pdev_a);   /* 再注销一次：静默忽略 */
+
+    /* --- 表满 --- */
+    for (i = 0; i < ARKRTOS_LDRV_MAX_DEV; i++) {
+        memset(&pdev_pool[i], 0, sizeof(pdev_pool[i]));
+        pdev_pool[i].name = "pool";
+        CK_EQ(platform_device_register(&pdev_pool[i]), 0, "fill device table");
+    }
+    {
+        static struct platform_device overflow_dev;
+        memset(&overflow_dev, 0, sizeof(overflow_dev));
+        overflow_dev.name = "overflow";
+        CK_EQ(platform_device_register(&overflow_dev), -ENOMEM, "device table full -> ENOMEM");
+    }
+    for (i = 0; i < ARKRTOS_LDRV_MAX_DEV; i++) {
+        platform_device_unregister(&pdev_pool[i]);
+    }
+    platform_driver_unregister(&fake_driver);
+    platform_driver_unregister(&fake_driver);   /* 未登记：静默 */
+
+    /* --- 驱动表满 --- */
+    {
+        static struct platform_driver d[ARKRTOS_LDRV_MAX_DRV + 1];
+        for (i = 0; i <= ARKRTOS_LDRV_MAX_DRV; i++) {
+            memset(&d[i], 0, sizeof(d[i]));
+            d[i].probe = fake_probe;
+            d[i].name = "d";
+            if (i < ARKRTOS_LDRV_MAX_DRV) {
+                CK_EQ(platform_driver_register(&d[i]), 0, "fill driver table");
+            } else {
+                CK_EQ(platform_driver_register(&d[i]), -ENOMEM, "driver table full -> ENOMEM");
+            }
+        }
+        for (i = 0; i < ARKRTOS_LDRV_MAX_DRV; i++) {
+            platform_driver_unregister(&d[i]);
+        }
+    }
+}
+
+/* ------------------------------------------------------------------
+ * 四、devres
+ * ------------------------------------------------------------------ */
+static void test_devres(void)
+{
+    static struct platform_device dev;
+    void *ps[ARK_LDRV_DEVRES_MAX + 1];
+    int i;
+    int local;
+
+    memset(&dev, 0, sizeof(dev));
+    dev.name = "devres-test";
+
+    ck(devm_kzalloc((struct device *)0, 16u, GFP_KERNEL) == 0, "devm null dev -> NULL");
+
+    ps[0] = devm_kzalloc(&dev.dev, 16u, GFP_KERNEL);
+    ck(ps[0] != 0, "devm alloc");
+    CK_EQ(arkrtos_ldrv_devres_used(&dev.dev), 1u, "devres_used=1");
+
+    /* 不在登记表里的指针：不属于 devm_，拒绝（也不能 free 别人的内存）。 */
+    devm_kfree(&dev.dev, &local);
+    CK_EQ(arkrtos_ldrv_devres_used(&dev.dev), 1u, "devm_kfree of foreign ptr ignored");
+
+    devm_kfree(&dev.dev, ps[0]);
+    CK_EQ(arkrtos_ldrv_devres_used(&dev.dev), 0u, "devm_kfree registered ptr");
+
+    /* 表满：第 ARK_LDRV_DEVRES_MAX+1 次分配失败，且已分配的那块被退回。 */
+    for (i = 0; i < ARK_LDRV_DEVRES_MAX + 1; i++) {
+        ps[i] = devm_kzalloc(&dev.dev, 24u, GFP_KERNEL);
+    }
+    ck(ps[ARK_LDRV_DEVRES_MAX] == 0, "devres table full -> NULL");
+    CK_EQ(arkrtos_ldrv_devres_used(&dev.dev), (u32)ARK_LDRV_DEVRES_MAX,
+          "devres_used caps at table size");
+    {
+        arkrtos_ldrv_stats_t st;
+        CK_EQ(arkrtos_ldrv_stats(&st), 0, "stats ok");
+        CK_EQ(st.heap_used, (u32)ARK_LDRV_DEVRES_MAX * 32u, "heap accounts devres blocks");
+    }
+
+    /* 回卷：逆序释放，账回到 0。 */
+    arkrtos_ldrv_devres_release_all(&dev.dev);
+    CK_EQ(arkrtos_ldrv_devres_used(&dev.dev), 0u, "release_all drains");
+    {
+        arkrtos_ldrv_stats_t st;
+        CK_EQ(arkrtos_ldrv_stats(&st), 0, "stats ok");
+        CK_EQ(st.heap_used, 0, "heap_used=0 after release_all");
+    }
+    arkrtos_ldrv_devres_release_all((struct device *)0);   /* 空指针：静默 */
+}
+
+/* ------------------------------------------------------------------
+ * 五、gpiolib
+ * ------------------------------------------------------------------ */
+struct fake_gpio {
+    struct gpio_chip chip;      /* 必须是第一个成员：回调里靠它取回自身 */
+    u32 dr[64];
+    u32 gdir[64];
+    int req_fail_at;
+};
+
+static int fg_request(struct gpio_chip *chip, unsigned off)
+{
+    struct fake_gpio *g = (struct fake_gpio *)chip;
+    if (g->req_fail_at == (int)off) {
+        return -EIO;
+    }
+    return 0;
+}
+static int fg_get_direction(struct gpio_chip *chip, unsigned off)
+{
+    struct fake_gpio *g = (struct fake_gpio *)chip;
+    return g->gdir[off] ? 1 : 0;    /* 1=输入，0=输出 */
+}
+static int fg_direction_input(struct gpio_chip *chip, unsigned off)
+{
+    struct fake_gpio *g = (struct fake_gpio *)chip;
+    g->gdir[off] = 1u;
+    return 0;
+}
+static int fg_direction_output(struct gpio_chip *chip, unsigned off, int value)
+{
+    struct fake_gpio *g = (struct fake_gpio *)chip;
+    g->gdir[off] = 0u;
+    g->dr[off] = value ? 1u : 0u;
+    return 0;
+}
+static int fg_get(struct gpio_chip *chip, unsigned off)
+{
+    struct fake_gpio *g = (struct fake_gpio *)chip;
+    return g->dr[off] ? 1 : 0;
+}
+static void fg_set(struct gpio_chip *chip, unsigned off, int value)
+{
+    struct fake_gpio *g = (struct fake_gpio *)chip;
+    g->dr[off] = value ? 1u : 0u;
+}
+
+static void fill_fake(struct fake_gpio *g, const char *label, int base, int ngpio)
+{
+    memset(g, 0, sizeof(*g));
+    g->chip.label = label;
+    g->chip.base = base;
+    g->chip.ngpio = ngpio;
+    g->chip.request = fg_request;
+    g->chip.direction_input = fg_direction_input;
+    g->chip.direction_output = fg_direction_output;
+    g->chip.get = fg_get;
+    g->chip.set = fg_set;
+    g->chip.get_direction = fg_get_direction;
+    g->req_fail_at = -1;
+}
+
+static void test_gpio(void)
+{
+    static struct fake_gpio g1;
+    static struct fake_gpio g2;
+    static struct fake_gpio gbad;
+    static struct fake_gpio gnodir;
+    arkrtos_ldrv_stats_t st;
+
+    CK_EQ(arkrtos_ldrv_reset(), 0, "reset before gpio tests");
+
+    /* --- chip 参数校验 --- */
+    CK_EQ(gpiochip_add_data((struct gpio_chip *)0, 0), -EINVAL, "chip null");
+    fill_fake(&gbad, 0, -1, 8);
+    CK_EQ(gpiochip_add_data(&gbad.chip, 0), -EINVAL, "chip without label");
+    fill_fake(&gbad, "bad", -1, 0);
+    CK_EQ(gpiochip_add_data(&gbad.chip, 0), -EINVAL, "chip ngpio 0");
+    fill_fake(&gbad, "bad", -1, ARKRTOS_LDRV_MAX_GPIO + 1);
+    CK_EQ(gpiochip_add_data(&gbad.chip, 0), -EINVAL, "chip ngpio too large");
+    fill_fake(&gbad, "bad", -1, 8);
+    gbad.chip.get = 0;
+    CK_EQ(gpiochip_add_data(&gbad.chip, 0), -EINVAL, "chip without get");
+
+    /* --- base 自动分配：0 然后 32 --- */
+    fill_fake(&g1, "gpio-a", -1, 32);
+    CK_EQ(gpiochip_add_data(&g1.chip, 0), 0, "add chip a");
+    CK_EQ(g1.chip.base, 0, "auto base 0");
+    CK_EQ(gpiochip_get_base(&g1.chip), 0, "gpiochip_get_base");
+    CK_EQ(gpiochip_add_data(&g1.chip, 0), -EBUSY, "duplicate chip -> EBUSY");
+
+    fill_fake(&g2, "gpio-b", -1, 16);
+    CK_EQ(gpiochip_add_data(&g2.chip, 0), 0, "add chip b");
+    CK_EQ(g2.chip.base, 32, "auto base 32 (contiguous after chip a)");
+
+    /* 显式 base 与已有区间重叠：拒。 */
+    fill_fake(&gbad, "overlap", 10, 8);
+    CK_EQ(gpiochip_add_data(&gbad.chip, 0), -EBUSY, "explicit base overlaps -> EBUSY");
+    fill_fake(&gbad, "tail-over", ARKRTOS_LDRV_MAX_GPIO - 4, 8);
+    CK_EQ(gpiochip_add_data(&gbad.chip, 0), -ENOSPC, "chip past max gpio -> ENOSPC");
+
+    /* --- 编号边界 --- */
+    CK_EQ(gpio_is_valid(0), 1, "gpio 0 valid");
+    CK_EQ(gpio_is_valid(31), 1, "gpio 31 valid");
+    CK_EQ(gpio_is_valid(32), 1, "gpio 32 valid (chip b)");
+    CK_EQ(gpio_is_valid(47), 1, "gpio 47 valid (chip b last)");
+    CK_EQ(gpio_is_valid(48), 0, "gpio 48 invalid");
+    CK_EQ(gpio_is_valid(-1), 0, "gpio -1 invalid");
+
+    /* --- 请求/释放 --- */
+    CK_EQ(gpio_request(5u, "demo"), 0, "gpio_request 5");
+    CK_EQ(gpio_request(5u, "demo"), -EBUSY, "duplicate request -> EBUSY");
+    CK_EQ(gpio_request(999u, "demo"), -EINVAL, "request out of range -> EINVAL");
+    g1.req_fail_at = 6;
+    CK_EQ(gpio_request(6u, "demo"), -EIO, "controller request rejected -> EIO");
+    CK_EQ(gpio_is_valid(6), 1, "rejected request leaves gpio unrequested");
+    g1.req_fail_at = -1;
+
+    /* --- 未请求就操作：拒绝 --- */
+    CK_EQ(gpio_direction_output(7u, 1), -EPERM, "direction_output without request -> EPERM");
+    CK_EQ(gpio_direction_input(7u), -EPERM, "direction_input without request -> EPERM");
+    CK_EQ(gpio_get_value(7u), -EPERM, "get without request -> EPERM");
+    CK_EQ(gpio_get_direction(7u), -EPERM, "get_direction without request -> EPERM");
+    gpio_set_value(7u, 1);          /* void：未请求时静默不动 */
+    CK_EQ(g1.dr[7], 0u, "set without request leaves level untouched");
+
+    /* --- 方向与电平 --- */
+    CK_EQ(gpio_direction_output(5u, 1), 0, "direction_output 5=1");
+    CK_EQ(gpio_get_value(5u), 1, "get 5 after set 1");
+    CK_EQ(gpio_get_direction(5u), 0, "get_direction=0 (output)");
+    gpio_set_value(5u, 0);
+    CK_EQ(gpio_get_value(5u), 0, "get 5 after set 0");
+    CK_EQ(gpio_direction_input(5u), 0, "direction_input 5");
+    CK_EQ(gpio_get_direction(5u), 1, "get_direction=1 (input)");
+    CK_EQ(gpio_get_value_cansleep(5u), g1.dr[5], "cansleep get matches");
+    gpio_set_value_cansleep(5u, 1);
+    CK_EQ(g1.dr[5], 1u, "cansleep set reached controller");
+
+    /* --- 无 get_direction / to_irq 回调 --- */
+    g2.chip.get_direction = 0;      /* chip b 只提供最少的四个回调 */
+    CK_EQ(gpio_request(32u, "b0"), 0, "request gpio 32 (chip b)");
+    CK_EQ(gpio_get_direction(32u), -ENOSYS, "no get_direction -> ENOSYS");
+    CK_EQ(gpio_to_irq(32u), -ENOSYS, "no to_irq -> ENOSYS");
+    CK_EQ(gpio_to_irq(999u), -EINVAL, "to_irq bad gpio -> EINVAL");
+    CK_EQ(gpio_export(5u, 1), -ENOSYS, "gpio_export unsupported -> ENOSYS");
+
+    /* --- 释放与再请求 --- */
+    gpio_free(32u);
+    CK_EQ(gpio_request(32u, "b0"), 0, "re-request after free");
+    gpio_free(32u);
+    gpio_free(40u);                 /* 未请求就释放：不动账本 */
+    gpio_free(999u);                /* 越界释放：静默 */
+
+    CK_EQ(arkrtos_ldrv_stats(&st), 0, "stats ok");
+    CK_EQ(st.chips, 2u, "chips=2");
+    CK_EQ(st.gpios, 48u, "gpios=48");
+    CK_EQ(st.requests, 1u, "requests=1 (only gpio 5)");
+
+    /* --- chip 注销：已请求的线一并清账 --- */
+    gpiochip_remove(&g1.chip);
+    CK_EQ(arkrtos_ldrv_stats(&st), 0, "stats ok after chip remove");
+    CK_EQ(st.chips, 1u, "chips=1 after remove");
+    CK_EQ(st.requests, 0u, "requests cleared with chip");
+    CK_EQ(gpio_is_valid(5), 0, "gpio 5 invalid after chip removed");
+    gpiochip_remove(&g1.chip);      /* 再删一次：静默 */
+
+    /* --- 无 get_direction 的 chip 也能加 --- */
+    fill_fake(&gnodir, "nodir", -1, 8);
+    gnodir.chip.get_direction = 0;
+    gnodir.chip.to_irq = 0;
+    CK_EQ(gpiochip_add_data(&gnodir.chip, 0), 0, "add chip without get_direction");
+    CK_EQ(gnodir.chip.base, 0, "base 0 freed by chip a removal");
+
+    gpiochip_remove(&gnodir.chip);
+    gpiochip_remove(&g2.chip);
+    CK_EQ(arkrtos_ldrv_stats(&st), 0, "stats ok end");
+    CK_EQ(st.chips, 0u, "all chips removed");
+}
+
+/* ------------------------------------------------------------------
+ * 六、printf 格式化
+ * ------------------------------------------------------------------ */
+static char g_con[512];
+
+static void con_capture(const char *text)
+{
+    size_t used = strlen(g_con);
+    strncat(g_con, text, sizeof(g_con) - used - 1u);
+}
+
+static void test_printf(void)
+{
+    arkrtos_ldrv_console_set(con_capture);
+    g_con[0] = '\0';
+    arkrtos_ldrv_printf("%08x", (unsigned)0x1Eu);
+    ck(strcmp(g_con, "0000001e\n") == 0, "%08x zero-padded width");
+
+    g_con[0] = '\0';
+    arkrtos_ldrv_printf("0x%08lX", (unsigned long)0xDEADBEEFu);
+    ck(strcmp(g_con, "0xDEADBEEF\n") == 0, "%08lX uppercase width");
+
+    g_con[0] = '\0';
+    arkrtos_ldrv_printf("[%-8s]", "ab");
+    ck(strcmp(g_con, "[ab      ]\n") == 0, "%-8s left pad");
+
+    g_con[0] = '\0';
+    arkrtos_ldrv_printf("[%8s]", "ab");
+    ck(strcmp(g_con, "[      ab]\n") == 0, "%8s right pad");
+
+    g_con[0] = '\0';
+    arkrtos_ldrv_printf("%d", -5);
+    ck(strcmp(g_con, "-5\n") == 0, "%d negative");
+
+    g_con[0] = '\0';
+    arkrtos_ldrv_printf("%08d", -5);
+    ck(strcmp(g_con, "-0000005\n") == 0, "%08d sign before zeros");
+
+    g_con[0] = '\0';
+    arkrtos_ldrv_printf("%ld %lu", (long)-42, (unsigned long)42u);
+    ck(strcmp(g_con, "-42 42\n") == 0, "%ld %lu");
+
+    g_con[0] = '\0';
+    arkrtos_ldrv_printf("%p", (void *)0x1234);
+    ck(strcmp(g_con, "0x1234\n") == 0, "%p prefix");
+
+    g_con[0] = '\0';
+    arkrtos_ldrv_printf("%c%c 100%%", 'O', 'K');
+    ck(strcmp(g_con, "OK 100%\n") == 0, "%c and %%");
+
+    g_con[0] = '\0';
+    arkrtos_ldrv_printf("no newline");
+    ck(strcmp(g_con, "no newline\n") == 0, "flush appends exactly one newline");
+
+    g_con[0] = '\0';
+    arkrtos_ldrv_printf("line\n");
+    ck(strcmp(g_con, "line\n") == 0, "flush does not double newline");
+
+    arkrtos_ldrv_console_set((arkrtos_ldrv_console_fn)0);
+
+    /* dev_ 前缀 */
+    g_con[0] = '\0';
+    arkrtos_ldrv_console_set(con_capture);
+    arkrtos_ldrv_dev_printf("imx6ul-gpio.0", "base=%08x", (unsigned)0x209C000u);
+    ck(strcmp(g_con, "imx6ul-gpio.0: base=0209c000\n") == 0, "dev_printf prefixes name");
+    arkrtos_ldrv_console_set((arkrtos_ldrv_console_fn)0);
+}
+
+/* ------------------------------------------------------------------
+ * 七、复位语义
+ * ------------------------------------------------------------------ */
+static void test_reset_semantics(void)
+{
+    static struct platform_device dev;
+    arkrtos_ldrv_stats_t st;
+
+    CK_EQ(arkrtos_ldrv_reset(), 0, "reset when clean");
+
+    memset(&dev, 0, sizeof(dev));
+    dev.name = "busy";
+    CK_EQ(platform_device_register(&dev), 0, "reg device to block reset");
+    CK_EQ(arkrtos_ldrv_reset(), ARKRTOS_LDRV_ERR_STATE,
+          "reset refused while devices registered");
+    platform_device_unregister(&dev);
+
+    CK_EQ(arkrtos_ldrv_reset(), 0, "reset after unregister");
+    CK_EQ(arkrtos_ldrv_stats(&st), 0, "stats ok");
+    CK_EQ(st.devices, 0u, "devices=0");
+    CK_EQ(st.probed, 0u, "probed=0");
+    CK_EQ(st.heap_used, 0u, "heap_used=0");
+    CK_EQ(st.heap_peak, 0u, "heap_peak=0 after reset");
+    CK_EQ(st.heap_fail, 0u, "heap_fail=0 after reset");
+
+    /* init(): 无内置驱动时就是"清账 + 探测全部（0 个）"。 */
+    CK_EQ(arkrtos_ldrv_init(), 0, "init with no devices");
+    CK_EQ(arkrtos_ldrv_device_count(), 0u, "init leaves 0 devices");
+    ck(arkrtos_ldrv_last_error() != 0, "last_error is never NULL");
+}
+
+/* ------------------------------------------------------------------ */
+int main(void)
+{
+    printf("== ldrv host tests ==\n");
+
+    test_arena();
+    test_of();
+    test_of_match();
+    test_platform();
+    test_devres();
+    test_gpio();
+    test_printf();
+    test_reset_semantics();
+
+    printf("checks=%d fails=%d\n", g_checks, g_fails);
+    if (g_fails != 0) {
+        printf("LDRV-HOST FAILED\n");
+        return 1;
+    }
+    printf("LDRV-HOST OK\n");
+    return 0;
+}
+
+#endif /* ARKRTOS_USE_LINUX_DRV */

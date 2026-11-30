@@ -110,6 +110,7 @@
 - [kernelsrc/src/arkrtos_fs.c](#kernelsrcsrcarkrtos_fsc)（1 项）
 - [kernelsrc/src/arkrtos_guard.c](#kernelsrcsrcarkrtos_guardc)（1 项）
 - [kernelsrc/src/arkrtos_installer.c](#kernelsrcsrcarkrtos_installerc)（1 项）
+- [kernelsrc/src/arkrtos_ldrv_gpio_mxc.c](#kernelsrcsrcarkrtos_ldrv_gpio_mxcc)（1 项）
 - [kernelsrc/src/arkrtos_linux_abi.c](#kernelsrcsrcarkrtos_linux_abic)（10 项）
 - [kernelsrc/src/arkrtos_loader.c](#kernelsrcsrcarkrtos_loaderc)（6 项）
 - [kernelsrc/src/arkrtos_log.c](#kernelsrcsrcarkrtos_logc)（1 项）
@@ -14796,6 +14797,30 @@ static int32 arkrtos_installer_pump(int32 dev) {
 先用 4 字节窗口匹配魔数，不匹配则逐字节左移继续找，
 因此串口上混杂的杂散字节会被自动跳过。
 达到空转上限时**保留已收字节**直接返回，由调用方让出 CPU 后继续。
+
+## kernelsrc/src/arkrtos_ldrv_gpio_mxc.c
+
+**首个「Linux 驱动源码级移植」驱动：i.MX6UL GPIO 控制器（gpio-mxc）**
+这份驱动**按 Linux 驱动的写法**写：`platform_driver` + `probe()` +
+`gpio_chip` 回调 + `readl/writel` + `devm_*` + `of_match_table`。
+它一行都不依赖 Lark 私有 API —— 只有在 `kernelsrc/linuxshim/` 那一
+
+### `static int mxc_gpio_get(struct gpio_chip *chip, unsigned offset) {`
+
+```c
+static int mxc_gpio_get(struct gpio_chip *chip, unsigned offset) {
+```
+
+**读引脚电平**
+**读 DR，不读 PSR**，这是一处有意的、写明的偏离：Linux 的
+`drivers/gpio/gpio-mxc.c` 读 PSR，但 QEMU 的 imx.gpio 模型只在
+外部驱动 pad 时更新 PSR，**不把内部输出回灌进 PSR**（实测：
+GDIR=0x20/DR=0x20 之后 PSR 仍是 0）——照 Linux 读 PSR，输出电平
+在仿真里永远读回 0，任何"输出后读回"的判据都只能是假绿或假红。
+而按 RM 32.5.1，DR 的读是**方向相关**的：输出时读回写入值、输入
+时读回 pad 状态（等于 PSR），所以读 DR 在硅片上与读 PSR 等价，
+在 QEMU 上又能真的看到输出电平。代价写清楚：DR 看不到外部把线
+拉反（那正是 PSR 比 DR 强的地方），本档不假装有那个能力。
 
 ## kernelsrc/src/arkrtos_linux_abi.c
 

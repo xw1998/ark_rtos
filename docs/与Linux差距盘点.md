@@ -40,6 +40,7 @@
 | socket / select | lwIP 2.1.3 + `socket/select` 兼容面，`SOCKET_DEMO` `pass=36 fail=0`（**回环**网卡） | [socket与select兼容层](socket与select兼容层.md) |
 | `/proc` | `version/uptime/meminfo/cpuinfo/tasks`，内容每次读取现生成 | `kernelsrc/include/arkrtos_features.h`（`ARKRTOS_USE_PROCFS`） |
 | 设备模型 | 设备树（DTS 子集）+ compatible 匹配；`dt` 命令打印 20 节点 | [设备树](设备树.md) |
+| 驱动写法 | **Linux 驱动源码级移植 shim**：`platform_driver`+`probe()`+`of_*`+`devm_*`+`readl/writel`+`gpio_chip` 原样编进镜像（开关 `ARKRTOS_USE_LINUX_DRV` 默认 0）；首个驱动 i.MX6UL `gpio-mxc` 5 路 160 线，QEMU `[LDRV] PASS` | [Linux驱动源码级移植-shim](Linux驱动源码级移植-shim.md) |
 | 内核控制台 | `console` 命令族 + `mount/ls/cat/fs` 等，操作习惯向 Linux 靠 | [内核Shell控制台使用说明](内核Shell控制台使用说明.md)、[Shell与日志Linux化](Shell与日志Linux化.md) |
 | 线程服务 | 内核新增 SVC 0x1B（`arkrtos_thread_create/self/exit`），POSIX `pthread` 建在其上 | [POSIX与Windows兼容层说明](POSIX与Windows兼容层说明.md) §5 |
 | 权限模型 | 任务跑非特权态、SVC 陷入内核、MPU 逐任务隔离，越权当场硬件拦下（`pass=78 fail=0`） | [内存保护与App越权验证](内存保护与App越权验证.md) |
@@ -147,7 +148,7 @@
 |---------|---------|------|
 | init / systemd / service manager | 无 init 系统；有**开机自启清单**（镜像头 `auto-start`） | 取舍 |
 | 完整 coreutils、包管理（apt/opkg） | 无包管理器；内核控制台给了一套精简命令（`info/app/drv/task/sched/fault/install/log/pool/trace/cfg` + `mount/ls/cat/fs`） | 取舍 |
-| 内核模块 `.ko` | 无内核模块；**但驱动/App 走同一条动态安装通道**（`.svcapp` → `install`），这条主线本身就是对"装模块"的替代 | —— |
+| 内核模块 `.ko` | 无内核模块，**`.ko` 已明确移出范围**（Ark 自研 ABI）；驱动改走**源码级移植 + Linux 驱动 API shim**（[Linux驱动源码级移植-shim](Linux驱动源码级移植-shim.md)），App 走 `.svcapp` → `install` 动态安装通道 | 取舍 |
 | 用户 / 登录 / 会话 / `su` / `sudo` | 无 | 取舍 |
 | 电源管理（DVFS / suspend / resume） | 无 | 取舍 |
 | `/sys` / `sysctl` / `udev` 热插拔 | 无 `/sys`、无热插拔；设备在启动时按设备树枚举 | 取舍 |
@@ -201,3 +202,4 @@ ASLR、内核模块、包管理器、共享内存 IPC、`/sys`+热插拔、对�
 - [小程序设计](小程序设计.md) —— 与 ELF 的对照
 - [崩溃恢复与镜像版本把关](崩溃恢复与镜像版本把关.md) —— 签名/回滚边界
 - [硬件耦合审计](硬件耦合审计.md) —— 能力/选配/契约/布局四层
+- [Linux驱动源码级移植-shim](Linux驱动源码级移植-shim.md) —— Linux 写法驱动源码级移植：13 个自研薄头、arena/devres、platform 总线、gpiolib-lite、i.MX6UL gpio-mxc

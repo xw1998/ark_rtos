@@ -266,6 +266,30 @@
 #endif
 
 
+/* Linux 驱动源码级移植层（kernelsrc/linuxshim/ + arkrtos_ldrv.c）。
+ *
+ * 0 = 关：arkrtos_ldrv.c / arkrtos_ldrv_gpio_mxc.c 都编成空 TU，头文件不进
+ * 任何搜索路径，镜像体积与行为与本开关引入前逐字节相同。
+ * 1 = 驱动可以**按 Linux 的写法**编进内核：platform_driver / probe() /
+ * gpio_chip / readl / devm_kzalloc / of_match_table / dev_info 这一套。
+ *
+ * 边界先写死在文档里（docs/Linux驱动源码级移植-shim.md），这里重申三条：
+ *   1) **源码级**兼容，不是二进制兼容：.ko 不在范围内，驱动是编译期编进
+ *      内核的源码（`module_platform_driver()` 生成的是注册函数，不是模块）；
+ *   2) 设备树是**静态 C 表**（板级 ARK_LDRV_PROP_U32 写死），MCU 档没有
+ *      FDT blob；LA64 开 ARKRTOS_USE_FDT 时由一个桥把 blob 填成同样的表；
+ *   3) 只覆盖驱动最常用的那一小撮 API（platform/devres/gpiolib/clk/printk/
+ *      kmalloc/readl/of_property）。中断子系统、DMA、regmap、pinctrl、
+ *      gpiod_* 描述符接口、runtime PM、sysfs 属性**明确不做**——它们的
+ *      基础设施在 MCU 档不存在，硬做只会得到"编得过、跑不起来"的骨架。
+ *
+ * 依赖：无。这一层不依赖 ELF/Linux ABI/VFS，MCU 档（PRIV=0、无 MMU）一样
+ * 能开——它只要求板级把 platform_device 登记进总线。
+ * 由 Kconfig 选择（config ARKRTOS_USE_LINUX_DRV）。 */
+#ifndef ARKRTOS_USE_LINUX_DRV
+#define ARKRTOS_USE_LINUX_DRV           0
+#endif
+
 /* 退出码通道（U-8）：0 = 关（TCB 无字段、SVC 子 4 不认、shell 不打印，
  * 整个功能不占一个字节），1 = 任务可以用 EXIT_CODE 子命令上报 int32
  * 退出码，装载器在任务变 INVALID 时取走，exec 打印 exit code N。

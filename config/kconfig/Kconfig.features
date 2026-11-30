@@ -598,6 +598,35 @@ config ARKRTOS_USE_ELF_TLS
 	  the port and the image are byte-for-byte what they were before
 	  this option existed.
 
+config ARKRTOS_USE_LINUX_DRV
+	bool "Source-level port of Linux drivers (platform bus + gpiolib shim)"
+	help
+	  Compile Linux drivers into the kernel from their Linux sources, unchanged,
+	  against a small self-written shim (kernelsrc/linuxshim/include/linux/):
+	  platform_driver + probe() + gpio_chip + readl/writel + devm_kzalloc +
+	  of_match_table + dev_info.
+
+	  What this is and is not, stated up front:
+
+	    - Source-level only.  Loadable modules (*.ko) are out of scope: the
+	      ELF loader maps a single address space, there is no relocation and
+	      no symbol table at run time, so a module boundary cannot be honest.
+	      Drivers are built into the image.
+	    - The device tree is a static C table (ARK_LDRV_PROP_U32 in the board
+	      file), because MCU-class targets have no FDT blob.  A board that
+	      does have one can fill the same table from a bridge; the driver
+	      does not change.
+	    - Coverage is deliberately a small, auditable set: platform bus,
+	      devres, gpiolib (integer GPIO only), clk (dummy), printk/dev_*,
+	      kmalloc/kzalloc, readl/writel, of_property_read_u32.  Interrupt
+	      subsystem, DMA, regmap, pinctrl, descriptor-based gpiod_*, runtime
+	      PM and sysfs are not implemented, and a driver that needs them must
+	      be reported as such rather than silently mis-compiled.
+
+	  Off (default) compiles both implementation files into empty translation
+	  units and the image is byte-for-byte what it was before this option
+	  existed, so it can be enabled per board without touching the core.
+
 config ARKRTOS_USE_LINUX_ABI
 	bool "Linux syscall ABI for ELF user tasks"
 	depends on ARKRTOS_USE_ELF

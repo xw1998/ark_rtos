@@ -1888,6 +1888,28 @@ static void a7_fatal(uint32 kind, uint32 *frame)
         a7_puthex(frame[A7_FR_USP]);
         a7_puts(" fp=");
         a7_puthex((uint32)(unsigned long)frame);
+        /* 中止类异常把「哪一类、哪个地址」一起打出来：帧里的寄存器只是旁证，
+         * CP15 的 DFSR/DFAR（指令侧 IFSR/IFAR）才是根因。别的异常没有 FAR。 */
+        if((kind == 4u) || (kind == 3u))
+        {
+            unsigned long fsr;
+            unsigned long far;
+
+            if(kind == 4u)
+            {
+                __asm__ volatile("mrc p15, 0, %0, c5, c0, 0" : "=r"(fsr));
+                __asm__ volatile("mrc p15, 0, %0, c6, c0, 0" : "=r"(far));
+            }
+            else
+            {
+                __asm__ volatile("mrc p15, 0, %0, c5, c0, 1" : "=r"(fsr));
+                __asm__ volatile("mrc p15, 0, %0, c6, c0, 2" : "=r"(far));
+            }
+            a7_puts(" fsr=");
+            a7_puthex((uint32)fsr);
+            a7_puts(" far=");
+            a7_puthex((uint32)far);
+        }
     }
     a7_puts(" depth=");
     a7_putu(s_in_trap);

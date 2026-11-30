@@ -1,0 +1,168 @@
+# Linux driver source-level port (shim): building Linux-style drivers unchanged on Ark RTOS
+
+**[简体中文](Linux驱动源码级移植-shim.md) | English([Linux驱动源码级移植-shim.en.md](Linux驱动源码级移植-shim.en.md))**
+
+*Condensed English edition. The Chinese page is normative; no new claims or readouts
+are introduced here.*
+
+## 0 In one sentence
+
+Source code written the **Linux driver** way (`platform_driver` + `probe()` +
+`gpio_chip` + `readl/writel` + `of_*` + `devm_*`) compiles, registers and runs
+unchanged on Ark RTOS. The first driver is i.MX6UL `gpio-mxc` (5 controllers,
+160 lines), and it reaches `[LDRV] PASS` under QEMU.
+
+**Boundary up front:** this is **source-level** compatibility — the driver is
+recompiled into this image. There is **no `.ko` loading** and no ELF relocation
+(Ark has its own ABI; `.ko` is explicitly out of scope).
+
+## 1 Why this layer exists
+
+The route decision was "Ark has its own ABI, `.ko` is out of scope", which leaves
+one viable path for "100% Linux drivers": **source-level porting**. A Linux
+driver source should only need board wiring changes (which address, which line),
+not driver-body changes. What a driver actually needs from the kernel is:
+
+| Driver needs | Linux name | Ark approach |
+|---|---|---|
+| Where devices come from | `platform_device` + device tree | static C table (`device_node` + `ARK_LDRV_PROP_U32`) |
+| How they match | `of_match_table` / name | same, compatible first, name fallback |
+| Allocate freely, free on failure | `devm_kzalloc` / devres | 8-entry devres table + reverse unwind on probe failure |
+| Register access | `readl` / `writel` | direct physical access (A7 MMIO identity map) |
+| GPIO numbering and accounting | gpiolib (`gpio_chip` + `gpio_request`) | 8-slot chip table + 256-line bitmap |
+| Logging | `dev_err` / `printk` | minimal formatter (`%08x`, `%08lx`, `%-8s`) |
+| Clocks | `clk_get` / `clk_prepare_enable` | dummy (one static clk) |
+
+## 2 Composition
+
+```
+kernelsrc/linuxshim/include/linux/      13 thin headers, all self-written (no Linux source)
+kernelsrc/include/arkrtos_ldrv.h        Ark-side ledger and entry points
+kernelsrc/src/arkrtos_ldrv.c            ~1200 lines: arena/devres/DT/platform/gpiolib/clk/printf
+kernelsrc/src/arkrtos_ldrv_gpio_mxc.c   first Linux-style driver: i.MX6UL GPIO1..5
+```
+
+`module_platform_driver(x)` expands to a named registration function
+`arkrtos_ldrv_module_##x()` that `arkrtos_ldrv_init()`'s explicit table calls —
+"writing `module_platform_driver` gets you registered" still holds at source
+level; only the registration point moved from a linker section to a table.
+
+## 3 The first driver: i.MX6UL GPIO (and a real register-map correction)
+
+The first version implemented output through the bit-band alias registers
+`DR_SET/DR_CLEAR/DR_TOGGLE` (0x24/0x28/0x2C). Under QEMU that is a data abort:
+
+```
+[A7 FATAL] dabt pc=80002260 ... far=0209C024 fsr=0808
+```
+
+Root cause was established with evidence, not guesswork: QEMU monitor
+`info mtree -f` shows the `imx.gpio` window is only **0x20 bytes**
+(`000000000209c000-000000000209c01f`), and the i.MX6UL/6ULL reference manual shows
+this GPIO generation has **only 8 registers** — `DR GDIR PSR ICR1 ICR2 IMR ISR
+EDGE_SEL`. **There is no DR_SET** (that belongs to i.MX8-class SoCs). Output was
+switched to **DR read-modify-write**, matching Linux `gpio-mxc.c`'s
+`mxc_gpio_set()`.
+
+### 3.1 PSR does not read back: a measured emulation boundary
+
+Linux's `mxc_gpio_get()` reads PSR. Measured: QEMU's `imx.gpio` model does **not**
+feed internal output back into PSR — after `GDIR=0x20`, `DR=0x20`, PSR stays 0.
+Copying Linux would give a readout that is always 0 in emulation. Per RM 32.5.1
+the **DR read is direction-dependent** (output reads back the written value, input
+reads the pad = PSR), so Ark's `get` reads **DR**: equivalent on silicon,
+verifiable in emulation. The cost (you cannot see an external pull-against on an
+output) is written in the driver comment.
+
+## 4 Covered API and explicit non-goals
+
+**Provided:** `platform_device_register/unregister`, `platform_driver_register/
+unregister`, `platform_get_resource`, `platform_get_irq`,
+`devm_ioremap_resource`/`devm_platform_ioremap_resource`, `devm_kzalloc`/
+`devm_kfree`/`devres_release_all`, `kmalloc/kzalloc/kfree`, `of_property_read_u32
+(_index)`/`of_property_read_bool`/`of_match_device`/`of_node_full_name`,
+`gpiochip_add_data`/`gpiochip_remove`/`gpiochip_get_base`, `gpio_request/free/
+direction_input/direction_output/get_value/set_value/get_direction/to_irq/
+is_valid/export(_cansleep)`, `clk_*`, `printk`/`pr_*`/`dev_*`, `readl/writel/
+readb/writeb/setbits_le32/clrbits_le32`.
+
+**Explicit non-goals:** `.ko` loading / ELF relocation; the interrupt subsystem
+(`request_irq`, irq domain — `gpio_to_irq` returns `-ENOSYS` without a callback);
+DMA, `regmap`, `pinctrl`, `gpiod_*` descriptors, `gpio-hog`; power management,
+`sysfs`, `debugfs`; phandle / child-node traversal (1-cell `of_property_read_u32`
+only); dynamic heap growth (a fixed 4 KB link-time arena, non-sleeping, `GFP_*`
+ignored).
+
+### 4.1 compatible is a single string, not a list
+
+`struct device_node` has one `const char *compatible` and cannot express Linux's
+prioritised compatible list. The first version split on commas and compared "any
+item equal", so `"fsl,imx6ul-gpio"` became `"fsl"` and `"imx6ul-gpio"` and **never
+matched** — the comma is the `vendor,device` separator, not a list separator. The
+host test caught it (it did not surface on target because the platform device name
+happened to equal the driver name, exercising the name fallback). Fixed to **whole
+string exact compare**; to match several compatibles, write several `of_device_id`
+entries in the driver and let the board fill the highest-priority one.
+
+## 5 Switch and build
+
+`ARKRTOS_USE_LINUX_DRV`, default **0** (`arkrtos_features.h` + `Kconfig.features`).
+With it off, `arkrtos_ldrv.c` and `gpio_mxc.c` compile to **empty TUs** (`nm` shows
+no `arkrtos_ldrv_*`/`gpio_*`, image byte-identical); the shim include directory is
+on the search path **only when enabled**, so any `#include <linux/...>` must fail
+when the feature is off.
+
+```
+make -f example/qemu_imx6ull_ark/Makefile LDRV=1 BUILD=build/qemu_imx6ull_ark_ldrv
+```
+
+## 6 QEMU readout (`mcimx6ul-evk`, LDRV=1)
+
+```
+imx6ul-gpio.0: imx6ul-gpio base=0x209c000 ngpio=32 gdir=0x00000000 dr=0x00000000 psr=0x00000000
+... gpio.1..4 likewise (base 0x20a0000/0x20a4000/0x20a8000/0x20ac000)
+ark-ldrv-probe-fail.0: intentional failure (negative probe)
+[ldrv] ark-ldrv-probe-fail: probe failed rc=-5
+[LDRV] bus devices=6 probed=5 failed=1
+[LDRV] valid 0=1 31=1 32=1 159=1 160=0
+[LDRV] regs out1 gdir=00000020 dr=00000020 psr=00000000
+[LDRV] req_dup=-16
+[LDRV] req_bad=-22
+[LDRV] noreq=-1
+[LDRV] to_irq=-38
+[LDRV] stats devices=6 drivers=2 probed=5 failed=1 chips=5 gpios=160 requests=0 heap_used=440 peak=480 fail=0 devres=10
+[LDRV] PASS
+```
+
+`devres=10` (not 11) proves the failed probe's single allocation was unwound;
+`psr=0` is the measured QEMU boundary from §3.1.
+
+## 7 Gate `tools/ldrv_gate.py`
+
+Four parts, all required: (1) `LDRV=0` has **zero** shim symbols under `nm`;
+(2) switch default 0 consistent between `features.h` and `Kconfig`; (3) host test
+`test_ldrv_host.c` — **190** assertions across arena/devres/device-tree/platform/
+gpiolib/printf; (4) QEMU line-by-line reconciliation — 5 controller bases derived
+from `IMX6UL_GPIO_BASE(n)`/`IMX6UL_GPIO_NUM`, lines-per-controller from
+`MXC_GPIO_NR_LINES` (no hard-coded constants), plus the negative probe `rc=-5`,
+gpiolib readouts, the `heap_used=440 peak=480 devres=10` ledger and `PASS`, with
+no `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`. The gate carries a `self_check()` that
+fails if any of 11 bad-log mutations goes uncaught. It registers as `ci_gate`'s
+`ldrv` item.
+
+## 8 Pitfalls hit (all real)
+
+comma-splitting `compatible`; writing 0x24 (DR_SET does not exist here, window is
+0x20 bytes); `get` reading PSR (always 0 in emulation); `MAX_CHIP=4` (i.MX6UL has
+5 controllers); `platform_device_register` overwriting `dev.init_name`; reversed
+`get_direction` semantics; `%08lx` printed verbatim before the formatter rewrite.
+
+## 9 Boundaries and follow-ups
+
+QEMU's `imx.gpio` has only a 0x20-byte window, no DR_SET, does not feed output
+back into PSR, and implements no interrupts — all measured facts the gate judges
+against; reconfirm DR readback and the IRQ path on silicon. Only one driver
+(gpio-mxc) is ported so far; uart/i2c/spi need their bus shims and interrupts
+(tracked in `docs/欠账盘点.md`). On LA64 a future `ARKRTOS_USE_FDT` bridge can fill
+the same C table with parsed blobs without touching drivers. `devm_*` reclaims only
+memory and MMIO registrations — there is no generic `devm_add_action` chain.

@@ -1,0 +1,107 @@
+/**
+* @file arkrtos_ldrv.h
+* @brief Linux 驱动源码级移植层（shim）—— Ark 侧入口
+* @details 让「按 Linux 驱动写法」写的驱动源码（`platform_driver` + `probe()` +
+*          `gpio_chip` + `readl/writel` + `of_*`）在 Ark RTOS 上原样编译、原样
+*          注册、原样跑起来。Linux 侧头文件在 `kernelsrc/linuxshim/include/linux/`，
+*          全部是自写的薄层，**不含任何 Linux 源码**；这一头是内核侧的账本与
+*          总线入口。
+*
+*          开关：`ARKRTOS_USE_LINUX_DRV`（默认 0）。关档时 `arkrtos_ldrv.c` 与
+*          驱动文件都编成空 TU（`nm` 查不到符号），镜像逐字节不变。
+*
+*          边界（必须写在前面，别让"能编过"被读成"Linux 驱动全兼容"）：
+*          1. 只做 **源码级** 兼容：驱动重编进本镜像，不收 `.ko`、不做 ELF
+*             重定位加载（Ark 自研 ABI，`.ko` 已明确移出范围）；
+*          2. 设备树是**静态 C 表**（`struct device_node` + `ARK_LDRV_PROP_U32`），
+*             不是 FDT blob 解析；LA64 开 FDT 时可通过桥填同一张表；
+*          3. 提供的内核 API 是驱动最常用的那一小撮：platform 总线、devres、
+*             gpiolib（chip + legacy 编号接口）、clk 哑实现、printk、kmalloc、
+*             readl/writel、of_property。**没有** 中断子系统、DMA、regmap、
+*             pinctrl、`gpiod_*` 描述符、电源管理、sysfs；
+*          4. 分配器是链接期定长的静态 arena，不允许睡眠；`GFP_*` 被忽略。
+*/
+#ifndef __ARKRTOS_LDRV_H__
+#define __ARKRTOS_LDRV_H__
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#include "arkrtos_def.h"
+
+/* shim 的静态堆（字节）。0 = 关档（同 ARKRTOS_USE_LINUX_DRV=0），>0 时在 .bss
+ * 里开一块 arena。默认 4 KB：一个 platform 设备私有的 `struct mxc_gpio_port`
+ * 约 64 B，4 个 GPIO 控制器 + 几个驱动私有的余量足够；写死而不按需增长是
+ * 航空级的口径（内存用量构建期可算清）。 */
+#ifndef ARKRTOS_LDRV_HEAP_BYTES
+#define ARKRTOS_LDRV_HEAP_BYTES      4096
+#endif
+
+/* 容量上限（全部是定长表，满了明确报错而不是悄悄丢） */
+#ifndef ARKRTOS_LDRV_MAX_DEV
+#define ARKRTOS_LDRV_MAX_DEV         8
+#endif
+#ifndef ARKRTOS_LDRV_MAX_DRV
+#define ARKRTOS_LDRV_MAX_DRV         4
+#endif
+/* 8 而不是 4：i.MX6UL 一颗片子就有 5 路 GPIO 控制器，表小于 5 会让第 5 路
+ * 以 -ENOSPC 探测失败 —— 那不是"板子不对"，是账本开小了。 */
+#ifndef ARKRTOS_LDRV_MAX_CHIP
+#define ARKRTOS_LDRV_MAX_CHIP        8
+#endif
+#ifndef ARKRTOS_LDRV_MAX_GPIO
+#define ARKRTOS_LDRV_MAX_GPIO        256
+#endif
+
+/* 运行期账本：门禁逐项对账，也供 shell/演示打印。字段顺序与
+ * `arkrtos_ldrv_stats_decode()` 的下标一一对应，改顺序两边一起改。 */
+typedef struct {
+    uint32 devices;        /* 已登记 platform 设备数 */
+    uint32 drivers;        /* 已登记 driver 数 */
+    uint32 probed;         /* probe 返回 0 的设备数 */
+    uint32 probe_failed;   /* probe 返回非 0 的设备数（devres 已回卷） */
+    uint32 chips;          /* 已挂上的 gpio_chip 数 */
+    uint32 gpios;          /* chip 覆盖的 GPIO 总数 */
+    uint32 requests;       /* 当前仍被占用的 GPIO 编号数 */
+    uint32 heap_bytes;     /* arena 总字节 */
+    uint32 heap_used;      /* 当前已用（含块头） */
+    uint32 heap_peak;      /* 历史峰值 */
+    uint32 heap_fail;      /* 分配失败次数 */
+    uint32 devres_live;    /* devm_ 登记仍在的条目数（探测失败后应回落到 0） */
+} arkrtos_ldrv_stats_t;
+
+/* 返回码（内部 APIs 与 shell 判据共用，值不得单独修改） */
+#define ARKRTOS_LDRV_OK             0
+#define ARKRTOS_LDRV_ERR_PARAM     (-1)   /* 空指针 / 尺寸非法 */
+#define ARKRTOS_LDRV_ERR_NOSLOT    (-2)   /* 定长表已满 */
+#define ARKRTOS_LDRV_ERR_EXIST     (-3)   /* 同名/同对象已登记 */
+#define ARKRTOS_LDRV_ERR_STATE     (-4)   /* 顺序不对（先登记驱动、先 init） */
+#define ARKRTOS_LDRV_ERR_NOMEM     (-5)   /* 静态 arena 不足 */
+
+/* 一行控制台钩子：由板级或示例注册（示例把 `arkrtos_board_puts` 接上）。
+ * 没有钩子时驱动打印静默丢弃 —— 不借 stdio、不因为没控制台就崩。 */
+typedef void (*arkrtos_ldrv_console_fn)(const char *text);
+
+void  arkrtos_ldrv_console_set(arkrtos_ldrv_console_fn fn);
+int   arkrtos_ldrv_printf(const char *fmt, ...);
+
+/* 清账 + 注册内置驱动 + 探测全部设备。重复调用是幂等的**除了**探测：
+ * 已探测成功的设备不会被再探一次（那会在真实芯片上重复写寄存器）。 */
+int32 arkrtos_ldrv_init(void);
+int32 arkrtos_ldrv_probe_all(void);
+int32 arkrtos_ldrv_stats(arkrtos_ldrv_stats_t *out);
+uint32 arkrtos_ldrv_device_count(void);
+uint32 arkrtos_ldrv_probed_count(void);
+uint32 arkrtos_ldrv_failed_count(void);
+const char *arkrtos_ldrv_last_error(void);
+
+/* 二进制可重入检查用：把 arena 归零（只允许在没有任何登记时调用）。
+ * 宿主门禁用它在每个用例之间复位；目标上 `arkrtos_ldrv_init()` 之前也置位。 */
+int32 arkrtos_ldrv_reset(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* __ARKRTOS_LDRV_H__ */

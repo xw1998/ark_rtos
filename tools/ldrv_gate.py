@@ -1,0 +1,534 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Linux 驱动源码级移植档（`LDRV=1`）门禁：shim 能不能真的把 Linux 写法驱动跑起来。
+
+为什么需要这一道
+----------------
+`imx6ul-linux` 证明的是 **Linux 可执行文件**（ELF + 系统调用）能跑；这一档证明
+的是另一半：**Linux 驱动源码**（`platform_driver` + `probe` + `gpio_chip` +
+`readl/writel` + `of_*`）能在 Ark 上原样编进来、原样注册、原样操作寄存器。
+
+这条链上每一段都能「看着跑起来了、其实是错的」，而且错法都是**静默**的：
+
+  * `compatible` 匹配按逗号切分（第一版就是），"fsl,imx6ul-gpio" 被切成
+    "fsl" 与 "imx6ul-gpio"，永远匹配不上；目标上没暴露，是因为平台设备名
+    恰好与驱动名相同，走的是 name 兜底。宿主用例 test_ldrv_host.c 抓到的。
+  * 输出走位带别名 `DR_SET`（0x24）—— 这一代 i.MX GPIO 没有这个寄存器，
+    QEMU 的 `imx.gpio` 也只映射 0x20 字节；写进去是数据中止（历史坑：
+    `[A7 FATAL] dabt ... far=0209C024`）。
+  * `get` 读 PSR —— QEMU 模型不把输出回灌 PSR，读数恒 0，判据假绿。
+  * probe 失败不回卷 devres —— `heap_used` / `devres_live` 的账看着平，
+    实际上每次失败探测都漏一块。
+  * 关档（`LDRV=0`）没真的变空 —— 头文件搜索路径漏进来时 `#include <linux/...>`
+    仍然编得过，"功能没开却编过了"。
+
+所以判据分四块：关档零符号（`nm`）、开关与 Kconfig 一致、宿主用例全过、
+QEMU 串口逐行对账（5 路 GPIO 探测 + 负向探测 + gpiolib 读数 + 账本）。
+
+期望值不抄常数：
+  - GPIO 控制器基址/数量从 `board/imx6ull_100ask/arkrtos_board.c` 的
+    `IMX6UL_GPIO_BASE(n)` / `IMX6UL_GPIO_NUM` 求出；
+  - 每个控制器的线数从 `arkrtos_ldrv_gpio_mxc.c` 的 `MXC_GPIO_NR_LINES` 求出。
+
+边界
+----
+- 这一档只覆盖 shim 与 **一个** 真驱动（gpio-mxc）；中断子系统、DMA、regmap、
+  pinctrl、`gpiod_*`、sysfs 明确不做（见 docs/Linux驱动源码级移植-shim.md）。
+- QEMU 的 imx GPIO 模型不实现中断（`to_irq` 走 -ENOSYS），也不把输出回灌 PSR；
+  这两个边界是**实测的仿真事实**，门禁按它们判，并在文档里写清。
+- 不做 `.ko` 加载：Ark 自研 ABI，`.ko` 已移出范围。
+
+用法
+----
+    py -3 tools/ldrv_gate.py
+    py -3 tools/ldrv_gate.py --qemu "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-arm.exe"
+    py -3 tools/ldrv_gate.py --toolchain "D:/env/tools/gnu_gcc/arm_gcc/bin" --keep
+
+退出码 0 = 全过；1 = 缺工具链 / 编译失败 / 关档漏符号 / 宿主用例失败 /
+读数不符 / 自检没抓住坏日志。缺工具链一律 FAIL，不跳过。
+"""
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+
+MAKEFILE_REL = "example/qemu_imx6ull_ark/Makefile"
+BOARD_C_REL = os.path.join("board", "imx6ull_100ask", "arkrtos_board.c")
+MXC_C_REL = os.path.join("kernelsrc", "src", "arkrtos_ldrv_gpio_mxc.c")
+FEATURES_REL = os.path.join("kernelsrc", "include", "arkrtos_features.h")
+KCONFIG_REL = os.path.join("config", "kconfig", "Kconfig.features")
+
+BUILD_ON = "build/qemu_imx6ull_ark_ldrv"
+BUILD_OFF = "build/qemu_imx6ull_ark_ldrvoff"
+ELF_ON_REL = os.path.join(BUILD_ON, "ark_imx6ull_kernel.elf")
+ELF_OFF_REL = os.path.join(BUILD_OFF, "ark_imx6ull_kernel.elf")
+
+HOST_TEST_REL = os.path.join("kernelsrc", "tests", "test_ldrv_host.c")
+HOST_SRC_REL = os.path.join("kernelsrc", "src", "arkrtos_ldrv.c")
+HOST_INCS = [
+    "-Ikernelsrc/include",
+    "-Ikernelsrc/linuxshim/include",
+    "-Iconfig",
+]
+HOST_CFLAGS = [
+    "-std=gnu11",
+    "-D__USE_MINGW_ANSI_STDIO=1",
+    "-DARKRTOS_USE_LINUX_DRV=1",
+    "-Wall", "-Wextra", "-Werror", "-Wno-missing-field-initializers",
+]
+
+DEFAULT_ARMGCC = "D:/env/tools/gnu_gcc/arm_gcc/bin"
+QEMU_CANDIDATES = (
+    "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-arm.exe",
+    "C:/Program Files/qemu/qemu-system-arm.exe",
+)
+GCC_FALLBACKS = [
+    r"D:\mingw\MinGW\bin\gcc.exe",
+    r"C:\mingw64\bin\gcc.exe",
+    "gcc",
+]
+
+MACHINE = "mcimx6ul-evk"
+ICOUNT = "shift=3"
+RUN_SECONDS = 45
+
+FAILURES = []
+
+
+def ok(detail, tag="ldrv"):
+    print("ok   %-16s %s" % (tag, detail))
+
+
+def bad(detail, tag="ldrv"):
+    FAILURES.append("%s: %s" % (tag, detail))
+    print("FAIL %-16s %s" % (tag, detail))
+
+
+def skip(detail, tag="ldrv"):
+    print("skip %-16s %s" % (tag, detail))
+
+
+# ----------------------------------------------------------------------
+# 工具链 / QEMU 发现
+# ----------------------------------------------------------------------
+def find_qemu(explicit):
+    if explicit:
+        return explicit if os.path.isfile(explicit) else None
+    for cand in QEMU_CANDIDATES:
+        if os.path.isfile(cand):
+            return cand
+    return shutil.which("qemu-system-arm")
+
+
+def find_armgcc(toolchain):
+    exe = "arm-none-eabi-gcc" + (".exe" if os.name == "nt" else "")
+    cand = os.path.join(toolchain, exe)
+    return toolchain if os.path.isfile(cand) else None
+
+
+def find_armnm(toolchain):
+    exe = "arm-none-eabi-nm" + (".exe" if os.name == "nt" else "")
+    cand = os.path.join(toolchain, exe)
+    return cand if os.path.isfile(cand) else None
+
+
+def find_hostgcc(explicit):
+    if explicit:
+        return explicit if os.path.isfile(explicit) else None
+    for cand in GCC_FALLBACKS:
+        if os.path.isfile(cand):
+            return cand
+    return shutil.which("gcc")
+
+
+def mingw_prefix(cc):
+    """MinGW 的 gcc 要 -B<dir> 才找得到自己的 cc1as / 运行库（否则 `CreateProcess`
+    报错）。GCC 4.8 i686 实测必需。"""
+    if "mingw" in cc.replace("\\", "/").lower():
+        return ["-B" + os.path.dirname(cc)]
+    return []
+
+
+def decode(raw):
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("gbk", "replace")
+
+
+# ----------------------------------------------------------------------
+# 期望几何（从源码求，不抄常数）
+# ----------------------------------------------------------------------
+def _read(path):
+    with open(os.path.join(ROOT, path), "r", encoding="utf-8", errors="replace") as fh:
+        return fh.read()
+
+
+def _eval_int(expr):
+    # 先去类型转换（"uint32" 里有 'u'，必须先去转换再去 'u' 后缀），再去 u/U 后缀。
+    expr = expr.replace("(uint32)", "").replace("(int32)", "").replace("(int)", "")
+    expr = expr.replace("u", "").replace("U", "")
+    if not re.fullmatch(r"[0-9a-fA-FxX()*+ \t]+", expr):
+        return None
+    try:
+        return int(eval(expr, {"__builtins__": {}}, {}))
+    except Exception:
+        return None
+
+
+def load_geometry():
+    """GPIO 控制器基址列表与线数；取不到返回 None（门禁直接判红，不猜）。"""
+    try:
+        board = _read(BOARD_C_REL)
+        mxc = _read(MXC_C_REL)
+    except OSError:
+        return None
+
+    m_num = re.search(r"#define\s+IMX6UL_GPIO_NUM\s+([0-9]+)[uU]?", board)
+    m_base = re.search(r"#define\s+IMX6UL_GPIO_BASE\(n\)\s+(.+)$", board, re.M)
+    m_lines = re.search(r"#define\s+MXC_GPIO_NR_LINES\s+([0-9]+)[uU]?", mxc)
+    if not (m_num and m_base and m_lines):
+        return None
+
+    num = int(m_num.group(1))
+    lines = int(m_lines.group(1))
+    bases = []
+    for i in range(num):
+        # 只替换独立标识符 n（"uint32" 里也有 n，字符串替换会把类型名打烂）。
+        expr = re.sub(r"\bn\b", "(%d)" % i, m_base.group(1))
+        v = _eval_int(expr)
+        if v is None:
+            return None
+        bases.append(v)
+    return {"num": num, "lines": lines, "bases": bases}
+
+
+# ----------------------------------------------------------------------
+# 判读
+# ----------------------------------------------------------------------
+def judge(text, geo):
+    """判串口文本，返回问题列表（空 = 全中）。自检复用同一套。"""
+    text = text.replace("\r", "")     # QEMU 串口是 CRLF；按行判前统一去掉 \r
+    problems = []
+    num = geo["num"]
+    lines = geo["lines"]
+    total_gpios = num * lines
+    devices = num + 1                       # GPIO 控制器 + 负向设备
+    drivers = 2                             # gpio-mxc + 负向驱动
+
+    def need(pattern, what, count=1):
+        found = re.findall(pattern, text, re.M)
+        if len(found) != count:
+            problems.append("%s: want %d hit(s), got %d" % (what, count, len(found)))
+        return found
+
+    # --- 每路控制器的探测（compatible 匹配后 probe 一行 + 关中断一行） ---
+    for i, base in enumerate(geo["bases"]):
+        need(r"imx6ul-gpio\.%d: no interrupt described, GPIO irq disabled" % i,
+             "gpio.%d irq-disabled line" % i)
+        need(r"imx6ul-gpio\.%d: imx6ul-gpio base=0x%x ngpio=%d "
+             r"gdir=0x[0-9a-f]{8} dr=0x[0-9a-f]{8} psr=0x[0-9a-f]{8}"
+             % (i, base, lines), "gpio.%d probe summary (base=0x%x)" % (i, base))
+
+    # --- 负向探测：必须真失败，且 rc 与驱动返回值一致（-EIO = -5） ---
+    need(r"ark-ldrv-probe-fail\.0: intentional failure \(negative probe\)",
+         "negative probe entered")
+    need(r"\[ldrv\] ark-ldrv-probe-fail: probe failed rc=-5",
+         "negative probe failed with -EIO")
+
+    # --- 总线账本 ---
+    need(r"^\[LDRV\] init=0$", "init rc=0")
+    need(r"^\[LDRV\] bus devices=%d probed=%d failed=1$" % (devices, num),
+         "bus counts (devices=%d probed=%d failed=1)" % (devices, num))
+
+    # --- 编号边界：0..(total-1) 有效，total 无效 ---
+    valid_str = "[LDRV] valid 0=1 31=1 %d=1 %d=1 %d=0" % (
+        lines, total_gpios - 1, total_gpios)
+    need(r"^" + re.escape(valid_str) + r"$",
+         "gpio numbering boundary (0/31/%d/%d valid, %d invalid)"
+         % (lines, total_gpios - 1, total_gpios))
+
+    # --- gpiolib 读数 ---
+    need(r"^\[LDRV\] get1=1$", "get after set 1")
+    need(r"^\[LDRV\] get0=0$", "get after set 0")
+    need(r"^\[LDRV\] dir_in=1$", "get_direction = 1 (input)")
+    need(r"^\[LDRV\] req_dup=-16$", "duplicate request -> -EBUSY")
+    need(r"^\[LDRV\] req_bad=-22$", "bad gpio -> -EINVAL")
+    need(r"^\[LDRV\] noreq=-1$", "no-request op -> -EPERM")
+    need(r"^\[LDRV\] to_irq=-38$", "gpio_to_irq -> -ENOSYS (model has no IRQ)")
+
+    # --- 寄存器读数：输出走 DR 读改写（窗口只有 0x20 字节，没有 DR_SET） ---
+    need(r"^\[LDRV\] regs out1 gdir=00000020 dr=00000020 psr=00000000$",
+         "regs out1 (gdir=dr=bit5, psr stays 0 in QEMU)")
+    need(r"^\[LDRV\] regs set0 gdir=00000020 dr=00000000 psr=00000000$",
+         "regs set0 (dr cleared, direction kept)")
+    need(r"^\[LDRV\] regs after-free gdir=00000000 dr=00000000 psr=00000000$",
+         "regs after free")
+
+    # --- 账本：heap_used/peak 是定值的证明（arena 记账正确才等于这两个数），
+    #     devres=10 证明负向探测的 1 块已回卷（11 条登记 - 1 条失败回卷）。 ---
+    need(r"^\[LDRV\] stats devices=%d drivers=%d probed=%d failed=1 chips=%d "
+         r"gpios=%d requests=0 heap_used=440 peak=480 fail=0 devres=10$"
+         % (devices, drivers, num, num, total_gpios),
+         "stats line (heap_used=440 peak=480 devres=10)")
+
+    need(r"^\[LDRV\] PASS$", "PASS")
+
+    # --- 任何失败/中止都不能出现 ---
+    for bad_tok in ("FAIL", "A7 FATAL", "A7 FAULT", "A7 USER FAULT", "STK"):
+        if bad_tok in text:
+            problems.append("unexpected %r in serial output" % bad_tok)
+
+    return problems
+
+
+# ----------------------------------------------------------------------
+# 自检：好日志必过，坏日志必被抓
+# ----------------------------------------------------------------------
+def _synthetic(geo, **over):
+    num = geo["num"]
+    lines = geo["lines"]
+    total = num * lines
+    heap_used = over.get("heap_used", 440)
+    devres = over.get("devres", 10)
+    rows = []
+    for i, base in enumerate(geo["bases"]):
+        rows.append("imx6ul-gpio.%d: no interrupt described, GPIO irq disabled" % i)
+        rows.append("imx6ul-gpio.%d: imx6ul-gpio base=0x%x ngpio=%d "
+                    "gdir=0x%08x dr=0x%08x psr=0x%08x"
+                    % (i, over.get("base_%d" % i, base), lines,
+                       0, 0, 0))
+    rows += [
+        "ark-ldrv-probe-fail.0: intentional failure (negative probe)",
+        "[ldrv] ark-ldrv-probe-fail: probe failed rc=-%d" % over.get("fail_rc", 5),
+        "[LDRV] init=%d" % over.get("init", 0),
+        "[LDRV] bus devices=%d probed=%d failed=1"
+        % (over.get("devices", num + 1), over.get("probed", num)),
+        "[LDRV] valid 0=1 31=1 %d=1 %d=1 %d=0"
+        % (lines, total - 1, over.get("valid_total", total)),
+        "[LDRV] req=%d" % over.get("req", 0),
+        "[LDRV] out1=%d" % over.get("out1", 0),
+        "[LDRV] regs out1 gdir=00000020 dr=00000020 psr=00000000",
+        "[LDRV] get1=%d" % over.get("get1", 1),
+        "[LDRV] regs set0 gdir=00000020 dr=00000000 psr=00000000",
+        "[LDRV] get0=%d" % over.get("get0", 0),
+        "[LDRV] in=0",
+        "[LDRV] dir_in=%d" % over.get("dir_in", 1),
+        "[LDRV] req_dup=%d" % over.get("req_dup", -16),
+        "[LDRV] req_bad=%d" % over.get("req_bad", -22),
+        "[LDRV] noreq=%d" % over.get("noreq", -1),
+        "[LDRV] to_irq=%d" % over.get("to_irq", -38),
+        "[LDRV] regs after-free gdir=00000000 dr=00000000 psr=00000000",
+        "[LDRV] stats devices=%d drivers=2 probed=%d failed=1 chips=%d "
+        "gpios=%d requests=0 heap_used=%d peak=480 fail=0 devres=%d"
+        % (over.get("devices", num + 1), over.get("probed", num), num,
+           total, heap_used, devres),
+    ]
+    if over.get("pass", True):
+        rows.append("[LDRV] PASS")
+    if over.get("extra"):
+        rows.append(over["extra"])
+    return "\n".join(rows) + "\n"
+
+
+def self_check():
+    """好日志必须全过；每一类坏日志必须被抓到。抓不到就说明判据退化了。"""
+    geo = load_geometry()
+    if geo is None:
+        print("self-check: geometry unavailable")
+        return False
+
+    good = _synthetic(geo)
+    problems = judge(good, geo)
+    if problems:
+        print("self-check: synthetic good log rejected: %s" % problems)
+        return False
+
+    mutations = [
+        ("missing PASS", {"pass": False}),
+        ("wrong base", {"base_0": geo["bases"][0] + 0x4000}),
+        ("probe count off", {"probed": geo["num"] - 1}),
+        ("devres not unwound", {"devres": 11}),
+        ("heap_used wrong", {"heap_used": 448}),
+        ("req_dup wrong errno", {"req_dup": -11}),
+        ("valid boundary wrong", {"valid_total": geo["num"] * geo["lines"] + 1}),
+        ("to_irq claimed supported", {"to_irq": 32}),
+        ("negative probe rc wrong", {"fail_rc": 22}),
+        ("FAIL leaked", {"extra": "[LDRV] PASS FAIL"}),
+        ("fatal leaked", {"extra": "[A7 FATAL] dabt pc=80002260 far=0209C024"}),
+    ]
+    ok_all = True
+    for name, over in mutations:
+        if not judge(_synthetic(geo, **over), geo):
+            print("self-check: mutation %r not caught" % name)
+            ok_all = False
+    return ok_all
+
+
+# ----------------------------------------------------------------------
+# 构建 / 运行
+# ----------------------------------------------------------------------
+def _make(args, what):
+    env = dict(os.environ)
+    r = subprocess.run(["make", "-f", MAKEFILE_REL] + args, cwd=ROOT, env=env,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       timeout=1800)
+    if r.returncode != 0:
+        bad("%s build failed: %s" % (what, decode(r.stdout)[-500:]))
+        return False
+    return True
+
+
+def check_off_symbols(toolchain):
+    """关档必须真的没有 shim 符号：那是"功能没开、镜像逐字节不变"的硬证据。"""
+    nm = find_armnm(toolchain)
+    if nm is None:
+        skip("off-symbols", "arm-none-eabi-nm not found")
+        return
+    if not os.path.isfile(os.path.join(ROOT, ELF_OFF_REL)):
+        bad("off build produced no elf", "off-symbols")
+        return
+    r = subprocess.run([nm, ELF_OFF_REL], cwd=ROOT, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT)
+    txt = decode(r.stdout)
+    leaks = [ln for ln in txt.splitlines()
+             if re.search(r"\b(arkrtos_ldrv_\w+|gpio_request|gpiochip_add_data|"
+                          r"platform_driver_register|of_property_read_u32)\b", ln)]
+    if leaks:
+        bad("LDRV=0 still defines shim symbols: %s" % leaks[:5], "off-symbols")
+    else:
+        ok("LDRV=0 image has zero shim symbols (nm)", "off-symbols")
+
+
+def check_switch_consistency():
+    """features.h 默认 0、Kconfig 有同名 bool —— 两处漏一处就是"开关装了没接线"。"""
+    try:
+        feats = _read(FEATURES_REL)
+        kconf = _read(KCONFIG_REL)
+    except OSError:
+        bad("features.h / Kconfig.features unreadable", "switch")
+        return
+    if not re.search(r"#define\s+ARKRTOS_USE_LINUX_DRV\s+0\b", feats):
+        bad("features.h has no ARKRTOS_USE_LINUX_DRV default 0", "switch")
+    elif not re.search(r"^config\s+ARKRTOS_USE_LINUX_DRV\b", kconf, re.M):
+        bad("Kconfig.features has no ARKRTOS_USE_LINUX_DRV", "switch")
+    else:
+        ok("switch default 0 in features.h + Kconfig entry", "switch")
+
+
+def run_host_test(cc, outdir):
+    exe = os.path.join(outdir, "test_ldrv_host.exe" if os.name == "nt" else "test_ldrv_host")
+    cmd = ([cc] + mingw_prefix(cc) + HOST_CFLAGS + HOST_INCS +
+           [HOST_TEST_REL, HOST_SRC_REL, "-o", exe])
+    r = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, timeout=600)
+    out = decode(r.stdout)
+    if r.returncode != 0:
+        bad("host test build failed: %s" % out[-600:], "host")
+        return
+    r = subprocess.run([exe], cwd=outdir, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, timeout=120)
+    out = decode(r.stdout)
+    if r.returncode != 0 or "LDRV-HOST OK" not in out:
+        bad("host test failed: %s" % out[-600:], "host")
+        return
+    m = re.search(r"checks=(\d+) fails=0", out)
+    ok("host test %s checks (%s)" % (m.group(1) if m else "?",
+                                     "arena/of/platform/devres/gpiolib/printf"), "host")
+
+
+def run_qemu(qemu, outdir):
+    name = "ark_imx6ull_kernel_ldrv.elf"
+    dst = os.path.join(outdir, name)
+    shutil.copyfile(os.path.join(ROOT, ELF_ON_REL), dst)
+    try:
+        r = subprocess.run([qemu, "-M", MACHINE, "-m", "512M",
+                            "-display", "none", "-icount", ICOUNT,
+                            "-serial", "stdio", "-kernel", name],
+                           cwd=outdir, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=RUN_SECONDS)
+        return decode(r.stdout)
+    except subprocess.TimeoutExpired as exc:
+        raw = exc.output or b""
+        return decode(raw) if isinstance(raw, bytes) else str(raw)
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(add_help=True)
+    ap.add_argument("--qemu", default=None)
+    ap.add_argument("--toolchain", default=DEFAULT_ARMGCC)
+    ap.add_argument("--hostcc", default=None)
+    ap.add_argument("--keep", action="store_true")
+    args = ap.parse_args(argv)
+
+    geo = load_geometry()
+    if geo is None:
+        print("LDRV-GATE FAIL (board geometry: %s / %s)" % (BOARD_C_REL, MXC_C_REL))
+        return 1
+
+    if not self_check():
+        print("\nLDRV-GATE FAIL (parser self-check)")
+        return 1
+
+    qemu = find_qemu(args.qemu)
+    toolchain = find_armgcc(args.toolchain)
+    cc = find_hostgcc(args.hostcc)
+    if not qemu:
+        bad("qemu-system-arm not found (tried %s)" % ", ".join(QEMU_CANDIDATES))
+    if not toolchain:
+        bad("arm-none-eabi-gcc not found (%s)" % args.toolchain)
+    if not cc:
+        bad("host gcc not found (tried %s)" % ", ".join(GCC_FALLBACKS))
+    if FAILURES:
+        print("\nLDRV-GATE FAIL (toolchain missing)")
+        return 1
+
+    check_switch_consistency()
+
+    outdir = tempfile.mkdtemp(prefix="ldrv_gate_")
+    try:
+        run_host_test(cc, outdir)
+
+        print("... building LDRV=0 (must stay empty)")
+        if _make(["BUILD=" + BUILD_OFF], "LDRV=0"):
+            check_off_symbols(toolchain)
+
+        print("... building LDRV=1")
+        if not _make(["LDRV=1", "BUILD=" + BUILD_ON], "LDRV=1"):
+            print("\nLDRV-GATE FAIL (build)")
+            return 1
+
+        txt = run_qemu(qemu, outdir)
+        problems = judge(txt, geo)
+        if problems:
+            bad("serial reading: %s | got: %r"
+                % ("; ".join(problems), txt[-800:]), "qemu")
+            print("\nLDRV-GATE FAIL (reading)")
+            return 1
+        ok("%d gpio controllers @ %s (probe %d ok / 1 negative-unwound), "
+           "gpiolib semantics, DR-readback, heap/devres ledger, [LDRV] PASS on %s"
+           % (geo["num"],
+              ",".join("0x%08x" % b for b in geo["bases"]),
+              geo["num"], MACHINE))
+    finally:
+        if args.keep:
+            print("run dir kept: %s" % outdir)
+        else:
+            shutil.rmtree(outdir, ignore_errors=True)
+
+    if FAILURES:
+        print("\nLDRV-GATE FAIL")
+        return 1
+    print("LDRV-GATE OK (Linux driver source-level port on %s)" % MACHINE)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

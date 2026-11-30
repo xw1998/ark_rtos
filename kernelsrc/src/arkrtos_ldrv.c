@@ -1,0 +1,1304 @@
+/**
+* @file arkrtos_ldrv.c
+* @brief Linux 驱动源码级移植层（shim）—— 总线 / 分配器 / gpiolib / printk
+* @details 本文件是 `kernelsrc/linuxshim/include/linux/` 下的头文件的实现侧。设计口径见
+*          `arkrtos_ldrv.h` 文件头：源码级兼容、设备树是静态 C 表、只做驱动最
+*          常用的那一小撮 API。
+*
+*          为什么这一层必须自己写（不抄 Linux）：Linux 的这些接口受 GPL 约束，
+*          而且它们假定的基础设施（struct device 的 kobject、sysfs、workqueue、
+*          中断子系统）在 MCU 档根本不存在；照抄进来只会得到一份"编得过、跑
+*          不起来"的骨架。这里的每一处实现都能在 QEMU 上打出读数（见
+*          `docs/Linux驱动源码级移植-shim.md` §5）。
+*
+*          关档（ARKRTOS_USE_LINUX_DRV=0）时整个文件编成空 TU。
+*/
+#include "arkrtos_ldrv.h"
+
+#if (ARKRTOS_USE_LINUX_DRV == 1)
+
+#include <linux/types.h>
+#include <linux/kernel.h>
+#include <linux/errno.h>
+#include <linux/slab.h>
+#include <linux/device.h>
+#include <linux/of.h>
+#include <linux/io.h>
+#include <linux/printk.h>
+#include <linux/platform_device.h>
+#include <linux/gpio.h>
+#include <linux/gpio/driver.h>
+#include <linux/clk.h>
+#include <linux/module.h>
+#include <stdarg.h>
+
+/* 前置声明：reset() 在文件前部就要查设备表，定义在后面。 */
+static uint32 s_devices_used(void);
+
+/* ============================================================
+ * 一、控制台：printf 与钩子
+ * ============================================================ */
+
+#define LDRV_LINE_MAX 160
+
+static arkrtos_ldrv_console_fn s_console;
+static char    s_line[LDRV_LINE_MAX];
+static uint32  s_line_len;
+
+static void ldrv_putc(char c)
+{
+    if (s_line_len + 1u < LDRV_LINE_MAX) {
+        s_line[s_line_len++] = c;
+    }
+}
+
+static void ldrv_putc_cstr(const char *s)
+{
+    if (!s) {
+        s = "(null)";
+    }
+    while (*s) {
+        ldrv_putc(*s++);
+    }
+}
+
+static uint32 ldrv_cstr_len(const char *s)
+{
+    uint32 n = 0u;
+
+    if (!s) {
+        return 0u;
+    }
+    while (s[n]) {
+        n++;
+    }
+    return n;
+}
+
+void arkrtos_ldrv_console_set(arkrtos_ldrv_console_fn fn)
+{
+    s_console = fn;
+}
+
+/* 把无符号整数按 base 旋成字符串（不补零），返回长度；缓冲区不足时截断，
+ * 绝不越界。cap 含结尾 NUL。 */
+static uint32 ldrv_utoa(char *buf, uint32 cap, arkrtos_uptr_t v,
+                        uint32 base, int32 uppercase)
+{
+    char tmp[24];
+    uint32 n = 0u;
+    uint32 i = 0u;
+    const char *digits = uppercase ? "0123456789ABCDEF" : "0123456789abcdef";
+
+    if (!buf || cap < 2u || base < 2u || base > 16u) {
+        if (buf && cap > 0u) {
+            buf[0] = '\0';
+        }
+        return 0u;
+    }
+    if (v == 0u) {
+        buf[0] = '0';
+        buf[1] = '\0';
+        return 1u;
+    }
+    while (v != 0u && n < sizeof(tmp)) {
+        tmp[n++] = digits[(uint32)(v % base)];
+        v /= base;
+    }
+    while (i < n && (i + 1u) < cap) {
+        buf[i] = tmp[n - 1u - i];
+        i++;
+    }
+    buf[i] = '\0';
+    return i;
+}
+
+/* 补位：把整段已渲染好的内容按 width 补齐（空格或零）。sign 可为 "-" / "0x"
+ * 这类前缀，宽度算的是**整段**（含前缀），与 printf 一致。 */
+static void ldrv_emit_padded(const char *sign, const char *body, uint32 width,
+                             uint32 zpad, uint32 left)
+{
+    uint32 body_len = ldrv_cstr_len(body);
+    uint32 total = body_len + ldrv_cstr_len(sign);
+
+    if (left || !zpad) {
+        uint32 have = total;
+        if (!left) {
+            while (have < width) { ldrv_putc(' '); have++; }
+        }
+        if (sign) {
+            ldrv_putc_cstr(sign);
+        }
+        ldrv_putc_cstr(body);
+        have = total;
+        if (left) {
+            while (have < width) { ldrv_putc(' '); have++; }
+        }
+        return;
+    }
+    /* 零填充：前缀先出，零补在前缀与数字之间（%08d 的 -5 → -0000005）。 */
+    if (sign) {
+        ldrv_putc_cstr(sign);
+    }
+    while (total < width) { ldrv_putc('0'); total++; }
+    ldrv_putc_cstr(body);
+}
+
+/* 支持子集：%[0|-][宽度]{s,d,i,u,x,X,p,c,%%} 与 l 长度修饰（仅用于整型）。
+ * 为什么要有宽度：Linux 驱动满地把寄存器打成 `%08x`，不支持就等于"照抄的
+ * 驱动源码改不了、编出来的日志也读不了"。这里不支持浮点与 `%*`。 */
+static void ldrv_vformat(const char *fmt, va_list ap)
+{
+    char buf[32];
+
+    while (*fmt) {
+        uint32 zpad, left, width;
+        char sign[3];
+
+        if (*fmt != '%') {
+            ldrv_putc(*fmt++);
+            continue;
+        }
+        fmt++;
+        zpad = 0u;
+        left = 0u;
+        width = 0u;
+        sign[0] = '\0';
+        sign[1] = '\0';
+        sign[2] = '\0';
+
+        while (*fmt == '0' || *fmt == '-') {
+            if (*fmt == '0') {
+                zpad = 1u;
+            } else {
+                left = 1u;
+            }
+            fmt++;
+        }
+        while (*fmt >= '0' && *fmt <= '9') {
+            width = (width * 10u) + (uint32)(*fmt - '0');
+            fmt++;
+        }
+        if (zpad && left) {
+            zpad = 0u;   /* 左对齐不再吃零填充，与 printf 一致 */
+        }
+
+        switch (*fmt) {
+        case 's': {
+            const char *sv = va_arg(ap, const char *);
+            if (!sv) {
+                sv = "(null)";
+            }
+            ldrv_emit_padded(0, sv, width, 0u, left);
+            break;
+        }
+        case 'd':
+        case 'i': {
+            int32 v = (int32)va_arg(ap, int);
+            if (v < 0) {
+                sign[0] = '-';
+                ldrv_utoa(buf, sizeof(buf), (arkrtos_uptr_t)(-(long long)v), 10u, 0);
+            } else {
+                ldrv_utoa(buf, sizeof(buf), (arkrtos_uptr_t)v, 10u, 0);
+            }
+            ldrv_emit_padded(sign, buf, width, zpad, left);
+            break;
+        }
+        case 'u':
+            ldrv_utoa(buf, sizeof(buf), (arkrtos_uptr_t)va_arg(ap, unsigned int), 10u, 0);
+            ldrv_emit_padded(0, buf, width, zpad, left);
+            break;
+        case 'x':
+            ldrv_utoa(buf, sizeof(buf), (arkrtos_uptr_t)va_arg(ap, unsigned int), 16u, 0);
+            ldrv_emit_padded(0, buf, width, zpad, left);
+            break;
+        case 'X':
+            ldrv_utoa(buf, sizeof(buf), (arkrtos_uptr_t)va_arg(ap, unsigned int), 16u, 1);
+            ldrv_emit_padded(0, buf, width, zpad, left);
+            break;
+        case 'p':
+            ldrv_utoa(buf, sizeof(buf), (arkrtos_uptr_t)va_arg(ap, void *), 16u, 0);
+            ldrv_emit_padded("0x", buf, width, zpad, left);
+            break;
+        case 'c':
+            buf[0] = (char)va_arg(ap, int);
+            buf[1] = '\0';
+            ldrv_emit_padded(0, buf, width, zpad, left);
+            break;
+        case 'l':
+            fmt++;
+            if (!*fmt) {
+                ldrv_putc('%');
+                ldrv_putc('l');
+                return;
+            }
+            if (*fmt == 'd') {
+                long v = va_arg(ap, long);
+                if (v < 0) {
+                    sign[0] = '-';
+                    ldrv_utoa(buf, sizeof(buf), (arkrtos_uptr_t)(-(long long)v), 10u, 0);
+                } else {
+                    ldrv_utoa(buf, sizeof(buf), (arkrtos_uptr_t)v, 10u, 0);
+                }
+                ldrv_emit_padded(sign, buf, width, zpad, left);
+            } else if (*fmt == 'u') {
+                ldrv_utoa(buf, sizeof(buf), (arkrtos_uptr_t)va_arg(ap, unsigned long), 10u, 0);
+                ldrv_emit_padded(0, buf, width, zpad, left);
+            } else if (*fmt == 'x') {
+                ldrv_utoa(buf, sizeof(buf), (arkrtos_uptr_t)va_arg(ap, unsigned long), 16u, 0);
+                ldrv_emit_padded(0, buf, width, zpad, left);
+            } else if (*fmt == 'X') {
+                ldrv_utoa(buf, sizeof(buf), (arkrtos_uptr_t)va_arg(ap, unsigned long), 16u, 1);
+                ldrv_emit_padded(0, buf, width, zpad, left);
+            } else {
+                ldrv_putc('%');
+                ldrv_putc('l');
+                ldrv_putc(*fmt);
+            }
+            break;
+        case '%':
+            ldrv_putc('%');
+            break;
+        case '\0':
+            ldrv_putc('%');
+            return;
+        default:
+            ldrv_putc('%');
+            ldrv_putc(*fmt);
+            break;
+        }
+        if (*fmt) {
+            fmt++;
+        }
+    }
+}
+
+/* 行尾收口：恰好一个换行（fmt 自带就不补），然后一次交给钩子 —— 一次格式化
+ * 一次输出，避免半行被别的任务插进来（QEMU 控制台是轮询输出，插进去就断行）。*/
+static uint32 ldrv_flush(void)
+{
+    uint32 written = s_line_len;
+
+    if (s_console) {
+        if (s_line_len == 0u || s_line[s_line_len - 1u] != '\n') {
+            if (s_line_len + 1u < LDRV_LINE_MAX) {
+                s_line[s_line_len++] = '\n';
+            }
+        }
+        s_line[s_line_len] = '\0';
+        s_console(s_line);
+    }
+    return written;
+}
+
+int arkrtos_ldrv_printf(const char *fmt, ...)
+{
+    va_list ap;
+    uint32 written;
+
+    s_line_len = 0u;
+    if (!fmt) {
+        return 0;
+    }
+    va_start(ap, fmt);
+    ldrv_vformat(fmt, ap);
+    va_end(ap);
+    written = ldrv_flush();
+    return (int)written;
+}
+
+int arkrtos_ldrv_dev_printf(const char *name, const char *fmt, ...)
+{
+    va_list ap;
+    uint32 written;
+
+    s_line_len = 0u;
+    if (!name) {
+        name = "(unnamed)";
+    }
+    if (!fmt) {
+        return 0;
+    }
+    ldrv_putc_cstr(name);
+    ldrv_putc(':');
+    ldrv_putc(' ');
+    va_start(ap, fmt);
+    ldrv_vformat(fmt, ap);
+    va_end(ap);
+    written = ldrv_flush();
+    return (int)written;
+}
+
+/* ============================================================
+ * 二、静态 arena：kmalloc / kzalloc / kfree
+ * ============================================================ */
+
+typedef struct {
+    uint32 size;   /* 载荷字节数（不含块头） */
+    uint32 used;   /* 0 = 空闲，1 = 已分配 */
+} ldrv_blk_t;
+
+#define LDRV_BLK_HDR  ((uint32)sizeof(ldrv_blk_t))
+#define LDRV_ALIGN    8u
+#define LDRV_SPLIT_MIN 16u    /* 余量小于这个就不拆（拆了也放不下头） */
+
+static uint32 s_heap[(ARKRTOS_LDRV_HEAP_BYTES + 3u) / 4u]
+    __attribute__((aligned(LDRV_ALIGN)));
+
+static uint32 s_heap_used;
+static uint32 s_heap_peak;
+static uint32 s_heap_fail;
+
+static uint32 ldrv_align_up(uint32 v)
+{
+    return (v + (LDRV_ALIGN - 1u)) & ~(LDRV_ALIGN - 1u);
+}
+
+static uint8 *ldrv_heap_base(void)
+{
+    return (uint8 *)s_heap;
+}
+
+int32 arkrtos_ldrv_reset(void)
+{
+    ldrv_blk_t *blk;
+
+    if (s_devices_used() != 0u) {
+        return ARKRTOS_LDRV_ERR_STATE;
+    }
+    blk = (ldrv_blk_t *)ldrv_heap_base();
+    blk->size = (uint32)sizeof(s_heap) - LDRV_BLK_HDR;
+    blk->used = 0u;
+    s_heap_used = 0u;
+    s_heap_peak = 0u;
+    s_heap_fail = 0u;
+    s_line_len = 0u;
+    s_console = (arkrtos_ldrv_console_fn)0;
+    return ARKRTOS_LDRV_OK;
+}
+
+static void *ldrv_alloc(uint32 size, uint32 zero)
+{
+    uint8 *p = ldrv_heap_base();
+    uint8 *end = p + sizeof(s_heap);
+
+    if (size == 0u) {
+        return (void *)0;
+    }
+    size = ldrv_align_up(size);
+
+    while (p + LDRV_BLK_HDR <= end) {
+        ldrv_blk_t *blk = (ldrv_blk_t *)p;
+
+        if (blk->used == 0u) {
+            if (blk->size >= size) {
+                uint32 rest = blk->size - size;
+
+                if (rest >= LDRV_SPLIT_MIN) {
+                    ldrv_blk_t *next = (ldrv_blk_t *)(p + LDRV_BLK_HDR + size);
+                    next->size = rest - LDRV_BLK_HDR;
+                    next->used = 0u;
+                    blk->size = size;
+                }
+                blk->used = 1u;
+                s_heap_used += blk->size + LDRV_BLK_HDR;
+                if (s_heap_used > s_heap_peak) {
+                    s_heap_peak = s_heap_used;
+                }
+                if (zero) {
+                    uint32 i;
+                    uint8 *payload = p + LDRV_BLK_HDR;
+                    for (i = 0u; i < blk->size; i++) {
+                        payload[i] = 0u;
+                    }
+                }
+                return p + LDRV_BLK_HDR;
+            }
+        }
+        p += LDRV_BLK_HDR + blk->size;
+    }
+
+    s_heap_fail++;
+    return (void *)0;
+}
+
+void *kmalloc(arkrtos_uptr_t size, u32 flags)
+{
+    (void)flags;
+    if (size > (arkrtos_uptr_t)sizeof(s_heap)) {
+        s_heap_fail++;
+        return (void *)0;
+    }
+    return ldrv_alloc((uint32)size, 0u);
+}
+
+void *kzalloc(arkrtos_uptr_t size, u32 flags)
+{
+    (void)flags;
+    if (size > (arkrtos_uptr_t)sizeof(s_heap)) {
+        s_heap_fail++;
+        return (void *)0;
+    }
+    return ldrv_alloc((uint32)size, 1u);
+}
+
+void kfree(const void *ptr)
+{
+    uint8 *p = ldrv_heap_base();
+    uint8 *end = p + sizeof(s_heap);
+
+    if (!ptr) {
+        return;
+    }
+    while (p + LDRV_BLK_HDR <= end) {
+        ldrv_blk_t *blk = (ldrv_blk_t *)p;
+
+        if ((const void *)(p + LDRV_BLK_HDR) == ptr) {
+            if (blk->used == 0u) {
+                return;   /* 重复释放：一个字节都不动 */
+            }
+            blk->used = 0u;
+            s_heap_used -= blk->size + LDRV_BLK_HDR;
+
+            /* 向后合并 */
+            {
+                uint8 *n = p + LDRV_BLK_HDR + blk->size;
+                while (n + LDRV_BLK_HDR <= end) {
+                    ldrv_blk_t *nb = (ldrv_blk_t *)n;
+                    if (nb->used != 0u) {
+                        break;
+                    }
+                    blk->size += LDRV_BLK_HDR + nb->size;
+                    n = p + LDRV_BLK_HDR + blk->size;
+                }
+            }
+            /* 向前合并 */
+            {
+                uint8 *q = ldrv_heap_base();
+                while (q + LDRV_BLK_HDR <= p) {
+                    ldrv_blk_t *qb = (ldrv_blk_t *)q;
+                    uint8 *nq = q + LDRV_BLK_HDR + qb->size;
+                    if (nq == p && qb->used == 0u) {
+                        qb->size += LDRV_BLK_HDR + blk->size;
+                        break;
+                    }
+                    q = nq;
+                }
+            }
+            return;
+        }
+        p += LDRV_BLK_HDR + blk->size;
+    }
+}
+
+/* ============================================================
+ * 三、devres：devm_kzalloc / 探测失败逆序回卷
+ * ============================================================ */
+
+void *devm_kzalloc(struct device *dev, arkrtos_uptr_t size, u32 flags)
+{
+    void *p;
+
+    if (!dev) {
+        return (void *)0;
+    }
+    p = kzalloc(size, flags);
+    if (!p) {
+        return (void *)0;
+    }
+    if (dev->res_used >= ARK_LDRV_DEVRES_MAX) {
+        kfree(p);
+        return (void *)0;
+    }
+    dev->res[dev->res_used].ptr = p;
+    dev->res_used++;
+    return p;
+}
+
+void devm_kfree(struct device *dev, void *ptr)
+{
+    uint32 i;
+
+    if (!dev || !ptr) {
+        return;
+    }
+    for (i = 0u; i < dev->res_used; i++) {
+        if (dev->res[i].ptr == ptr) {
+            uint32 j;
+            for (j = i + 1u; j < dev->res_used; j++) {
+                dev->res[j - 1u].ptr = dev->res[j].ptr;
+            }
+            dev->res_used--;
+            kfree(ptr);
+            return;
+        }
+    }
+    /* 不在登记表里的指针：不属于 devm_，拒绝（不 free 别人的内存） */
+}
+
+void arkrtos_ldrv_devres_release_all(struct device *dev)
+{
+    if (!dev) {
+        return;
+    }
+    while (dev->res_used > 0u) {
+        dev->res_used--;
+        kfree(dev->res[dev->res_used].ptr);
+        dev->res[dev->res_used].ptr = (void *)0;
+    }
+}
+
+u32 arkrtos_ldrv_devres_used(const struct device *dev)
+{
+    return dev ? dev->res_used : 0u;
+}
+
+/* ============================================================
+ * 四、设备树（静态 C 表）
+ * ============================================================ */
+
+static const struct ldrv_property *of_lookup(const struct device_node *np,
+                                             const char *propname)
+{
+    uint32 i;
+
+    if (!np || !propname) {
+        return (const struct ldrv_property *)0;
+    }
+    for (i = 0u; i < np->nprops; i++) {
+        const char *n = np->props[i].name;
+        const char *q = propname;
+        if (!n) {
+            continue;
+        }
+        while (*n && *n == *q) {
+            n++;
+            q++;
+        }
+        if (*n == '\0' && *q == '\0') {
+            return &np->props[i];
+        }
+    }
+    return (const struct ldrv_property *)0;
+}
+
+int of_property_read_u32_index(const struct device_node *np, const char *propname,
+                               u32 index, u32 *out_value)
+{
+    const struct ldrv_property *prop = of_lookup(np, propname);
+    const u32 *cells;
+
+    if (!out_value) {
+        return -EINVAL;
+    }
+    if (!prop || !prop->value) {
+        return -EINVAL;
+    }
+    if ((index + 1u) * 4u > prop->len) {
+        return -EOVERFLOW;
+    }
+    cells = (const u32 *)prop->value;
+    *out_value = cells[index];
+    return 0;
+}
+
+int of_property_read_u32(const struct device_node *np, const char *propname,
+                         u32 *out_value)
+{
+    return of_property_read_u32_index(np, propname, 0u, out_value);
+}
+
+bool of_property_read_bool(const struct device_node *np, const char *propname)
+{
+    return of_lookup(np, propname) ? true : false;
+}
+
+const char *of_node_full_name(const struct device_node *np)
+{
+    return np && np->name ? np->name : "(null)";
+}
+
+static int of_strcmp(const char *a, const char *b)
+{
+    while (*a && *a == *b) {
+        a++;
+        b++;
+    }
+    return (int)(unsigned char)*a - (int)(unsigned char)*b;
+}
+
+/* `compatible` 在静态 C 表里是**单个**字符串（`struct device_node` 只有一个
+ * 指针，表达不了 Linux 那种"一个节点按优先级列多个兼容串"的列表）。所以这里
+ * 做**整串精确比较**，绝不按逗号切分 —— 逗号是 `vendor,device` 内部的分隔符，
+ * 按它切会把 "fsl,imx6ul-gpio" 切成 "fsl" 与 "imx6ul-gpio"，于是永远匹配不上。
+ * 第一版就是按逗号切的，宿主用例 test_ldrv_host.c 当场抓到；这一条在目标上
+ * 之所以没暴露，是因为板级的 platform 设备名恰好与驱动名相同，走的是 name
+ * 匹配那条兜底。边界与对策见 docs/Linux驱动源码级移植-shim.md：
+ * 需要匹配多个兼容串时，在驱动侧写多条 of_device_id；板级按最高优先级填一条。 */
+static int of_compatible_has(const char *list, const char *want)
+{
+    if (!list || !want) {
+        return 0;
+    }
+    return of_strcmp(list, want) == 0;
+}
+
+const struct of_device_id *of_match_device(const struct of_device_id *matches,
+                                           const struct device_node *np)
+{
+    const struct of_device_id *m;
+
+    if (!matches) {
+        return (const struct of_device_id *)0;
+    }
+    for (m = matches; m->compatible || m->name[0]; m++) {
+        if (!np) {
+            continue;
+        }
+        if (m->compatible && of_compatible_has(np->compatible, m->compatible)) {
+            return m;
+        }
+        if (!m->compatible && m->name[0] && np->name && of_strcmp(np->name, m->name) == 0) {
+            return m;
+        }
+    }
+    return (const struct of_device_id *)0;
+}
+
+/* ============================================================
+ * 五、platform 总线
+ * ============================================================ */
+
+static struct platform_device *s_devs[ARKRTOS_LDRV_MAX_DEV];
+static uint32 s_devs_used;
+static struct platform_driver *s_drvs[ARKRTOS_LDRV_MAX_DRV];
+static uint32 s_drvs_used;
+static uint32 s_probed;
+static uint32 s_probe_failed;
+static const char *s_last_error = "";
+
+static uint32 s_devices_used(void)
+{
+    return s_devs_used;
+}
+
+const char *arkrtos_ldrv_last_error(void)
+{
+    return s_last_error;
+}
+
+int platform_device_register(struct platform_device *pdev)
+{
+    uint32 i;
+
+    if (!pdev || !pdev->name) {
+        s_last_error = "platform_device_register: null";
+        return -EINVAL;
+    }
+    if (s_devs_used >= ARKRTOS_LDRV_MAX_DEV) {
+        s_last_error = "platform_device_register: table full";
+        return -ENOMEM;
+    }
+    for (i = 0u; i < s_devs_used; i++) {
+        if (s_devs[i] == pdev) {
+            s_last_error = "platform_device_register: already registered";
+            return -EBUSY;
+        }
+    }
+    /* 名字：板级若已给 dev.init_name（Linux 的 "name.id" 形态），**不许覆盖** ——
+     * 覆盖掉之后 5 路 GPIO 控制器会都叫 "imx6ul-gpio"，读数就分不清是谁打的。
+     * 板级没给时退回平台名（此时与 Linux 的 dev_set_name 不同：本层不做
+     * 名字拼接的堆分配，见 docs/Linux驱动源码级移植-shim.md 的边界）。 */
+    if (!pdev->dev.init_name) {
+        pdev->dev.init_name = pdev->name;
+    }
+    pdev->dev.pdev = pdev;
+    pdev->probed = 0u;
+    s_devs[s_devs_used++] = pdev;
+    return 0;
+}
+
+void platform_device_unregister(struct platform_device *pdev)
+{
+    uint32 i;
+
+    for (i = 0u; i < s_devs_used; i++) {
+        if (s_devs[i] == pdev) {
+            uint32 j;
+            for (j = i + 1u; j < s_devs_used; j++) {
+                s_devs[j - 1u] = s_devs[j];
+            }
+            s_devs_used--;
+            if (pdev->probed == 1u) {
+                s_probed--;
+            } else if (pdev->probed == 2u) {
+                s_probe_failed--;
+            }
+            pdev->probed = 0u;
+            return;
+        }
+    }
+}
+
+struct platform_device *to_platform_device(struct device *dev)
+{
+    return dev ? dev->pdev : (struct platform_device *)0;
+}
+
+int platform_driver_register(struct platform_driver *drv)
+{
+    uint32 i;
+
+    if (!drv || !drv->probe) {
+        s_last_error = "platform_driver_register: no probe";
+        return -EINVAL;
+    }
+    if (s_drvs_used >= ARKRTOS_LDRV_MAX_DRV) {
+        s_last_error = "platform_driver_register: table full";
+        return -ENOMEM;
+    }
+    for (i = 0u; i < s_drvs_used; i++) {
+        if (s_drvs[i] == drv) {
+            s_last_error = "platform_driver_register: already registered";
+            return -EBUSY;
+        }
+    }
+    s_drvs[s_drvs_used++] = drv;
+    return 0;
+}
+
+void platform_driver_unregister(struct platform_driver *drv)
+{
+    uint32 i;
+
+    for (i = 0u; i < s_drvs_used; i++) {
+        if (s_drvs[i] == drv) {
+            uint32 j;
+            for (j = i + 1u; j < s_drvs_used; j++) {
+                s_drvs[j - 1u] = s_drvs[j];
+            }
+            s_drvs_used--;
+            return;
+        }
+    }
+}
+
+static struct platform_driver *ldrv_match(struct platform_device *pdev)
+{
+    uint32 i;
+
+    for (i = 0u; i < s_drvs_used; i++) {
+        struct platform_driver *drv = s_drvs[i];
+
+        if (drv->of_match_table && pdev->dev.of_node) {
+            if (of_match_device(drv->of_match_table, pdev->dev.of_node)) {
+                return drv;
+            }
+        }
+        if (drv->name && pdev->name && of_strcmp(drv->name, pdev->name) == 0) {
+            return drv;
+        }
+    }
+    return (struct platform_driver *)0;
+}
+
+int32 arkrtos_ldrv_probe_all(void)
+{
+    uint32 i;
+
+    for (i = 0u; i < s_devs_used; i++) {
+        struct platform_device *pdev = s_devs[i];
+        struct platform_driver *drv;
+        int rc;
+
+        if (pdev->probed != 0u) {
+            continue;   /* 已探测过：不重复写寄存器 */
+        }
+        drv = ldrv_match(pdev);
+        if (!drv) {
+            continue;   /* 没有驱动认领：留待下一次（驱动后注册） */
+        }
+        rc = drv->probe(pdev);
+        if (rc == 0) {
+            pdev->probed = 1u;
+            s_probed++;
+        } else {
+            pdev->probed = 2u;
+            s_probe_failed++;
+            arkrtos_ldrv_devres_release_all(&pdev->dev);
+            s_last_error = "probe failed";
+            arkrtos_ldrv_printf("[ldrv] %s: probe failed rc=%d", pdev->name, rc);
+        }
+    }
+    return ARKRTOS_LDRV_OK;
+}
+
+const struct resource *platform_get_resource(struct platform_device *pdev,
+                                             u32 type, u32 num)
+{
+    u32 i;
+    u32 seen = 0u;
+
+    if (!pdev || !pdev->resource) {
+        return (const struct resource *)0;
+    }
+    for (i = 0u; i < pdev->num_resources; i++) {
+        if ((pdev->resource[i].flags & type) == type) {
+            if (seen == num) {
+                return &pdev->resource[i];
+            }
+            seen++;
+        }
+    }
+    return (const struct resource *)0;
+}
+
+int platform_get_irq(struct platform_device *pdev, u32 num)
+{
+    const struct resource *res = platform_get_resource(pdev, IORESOURCE_IRQ, num);
+
+    if (!res) {
+        return -ENXIO;
+    }
+    return (int)res->start;
+}
+
+void __iomem *devm_ioremap_resource(struct device *dev, const struct resource *res)
+{
+    void *p;
+
+    if (!dev || !res) {
+        return (void __iomem *)(arkrtos_uptr_t)-EINVAL;
+    }
+    if ((res->flags & IORESOURCE_MEM) == 0u || res->end < res->start) {
+        return (void __iomem *)(arkrtos_uptr_t)-EINVAL;
+    }
+    /* 记账：把"这个设备用过这块 MMIO"记进 devres，卸载时能打印/核对。
+     * 物理地址直访（A7 的 MMIO 恒等映射），所以返回值就是 start。 */
+    p = kzalloc(sizeof(struct resource), GFP_KERNEL);
+    if (!p) {
+        return (void __iomem *)(arkrtos_uptr_t)-ENOMEM;
+    }
+    *(struct resource *)p = *res;
+    if (dev->res_used >= ARK_LDRV_DEVRES_MAX) {
+        kfree(p);
+        return (void __iomem *)(arkrtos_uptr_t)-ENOMEM;
+    }
+    dev->res[dev->res_used].ptr = p;
+    dev->res_used++;
+    return (void __iomem *)res->start;
+}
+
+void __iomem *devm_platform_ioremap_resource(struct platform_device *pdev, u32 index)
+{
+    const struct resource *res;
+
+    if (!pdev) {
+        return (void __iomem *)(arkrtos_uptr_t)-EINVAL;
+    }
+    res = platform_get_resource(pdev, IORESOURCE_MEM, index);
+    if (!res) {
+        return (void __iomem *)(arkrtos_uptr_t)-ENODEV;
+    }
+    return devm_ioremap_resource(&pdev->dev, res);
+}
+
+/* ============================================================
+ * 六、gpiolib-lite
+ * ============================================================ */
+
+typedef struct {
+    struct gpio_chip *chip;
+    uint32            requested[ARKRTOS_LDRV_MAX_GPIO / 32u];
+    uint32            used;
+} ldrv_chip_slot_t;
+
+static ldrv_chip_slot_t s_chips[ARKRTOS_LDRV_MAX_CHIP];
+static uint32 s_gpios;
+static uint32 s_requests;
+
+static int32 ldrv_chip_find(int gpio, ldrv_chip_slot_t **out, uint32 *offset)
+{
+    uint32 i;
+
+    if (gpio < 0) {
+        return ARKRTOS_LDRV_ERR_PARAM;
+    }
+    for (i = 0u; i < ARKRTOS_LDRV_MAX_CHIP; i++) {
+        struct gpio_chip *chip = s_chips[i].chip;
+        if (!chip) {
+            continue;
+        }
+        if (gpio >= chip->base && gpio < chip->base + chip->ngpio) {
+            *out = &s_chips[i];
+            *offset = (uint32)(gpio - chip->base);
+            return 0;
+        }
+    }
+    return ARKRTOS_LDRV_ERR_PARAM;
+}
+
+static uint32 ldrv_bit_get(const uint32 *map, uint32 bit)
+{
+    return (map[bit / 32u] >> (bit % 32u)) & 1u;
+}
+
+static void ldrv_bit_set(uint32 *map, uint32 bit)
+{
+    map[bit / 32u] |= (1u << (bit % 32u));
+}
+
+static void ldrv_bit_clear(uint32 *map, uint32 bit)
+{
+    map[bit / 32u] &= ~(1u << (bit % 32u));
+}
+
+int gpiochip_add_data(struct gpio_chip *chip, void *data)
+{
+    uint32 i;
+    int32 base;
+
+    (void)data;
+    if (!chip || !chip->label || chip->ngpio <= 0 ||
+        chip->ngpio > (int)ARKRTOS_LDRV_MAX_GPIO ||
+        !chip->direction_input || !chip->direction_output ||
+        !chip->get || !chip->set) {
+        return -EINVAL;
+    }
+    for (i = 0u; i < ARKRTOS_LDRV_MAX_CHIP; i++) {
+        if (s_chips[i].chip == chip) {
+            return -EBUSY;
+        }
+    }
+    /* base 分配：-1 = 顺序取第一个空闲编号；否则必须不与已有 chip 重叠。 */
+    if (chip->base < 0) {
+        int32 candidate = 0;
+        int32 k;
+        for (k = 0; k < (int)ARKRTOS_LDRV_MAX_CHIP; k++) {
+            struct gpio_chip *c = s_chips[k].chip;
+            if (c && candidate < c->base + c->ngpio && candidate + chip->ngpio > c->base) {
+                candidate = c->base + c->ngpio;
+            }
+        }
+        base = candidate;
+    } else {
+        for (i = 0u; i < ARKRTOS_LDRV_MAX_CHIP; i++) {
+            struct gpio_chip *c = s_chips[i].chip;
+            if (c && chip->base < c->base + c->ngpio && chip->base + chip->ngpio > c->base) {
+                return -EBUSY;
+            }
+        }
+        base = chip->base;
+    }
+    if (base + chip->ngpio > (int)ARKRTOS_LDRV_MAX_GPIO) {
+        return -ENOSPC;
+    }
+    for (i = 0u; i < ARKRTOS_LDRV_MAX_CHIP; i++) {
+        if (!s_chips[i].chip) {
+            uint32 k;
+            s_chips[i].chip = chip;
+            s_chips[i].used = 1u;
+            for (k = 0u; k < (ARKRTOS_LDRV_MAX_GPIO / 32u); k++) {
+                s_chips[i].requested[k] = 0u;
+            }
+            chip->base = base;
+            s_gpios += (uint32)chip->ngpio;
+            return 0;
+        }
+    }
+    return -ENOSPC;
+}
+
+void gpiochip_remove(struct gpio_chip *chip)
+{
+    uint32 i;
+
+    for (i = 0u; i < ARKRTOS_LDRV_MAX_CHIP; i++) {
+        if (s_chips[i].chip == chip) {
+            uint32 k;
+            for (k = 0u; k < (ARKRTOS_LDRV_MAX_GPIO / 32u); k++) {
+                uint32 b;
+                for (b = 0u; b < 32u; b++) {
+                    if ((s_chips[i].requested[k] >> b) & 1u) {
+                        s_requests--;
+                    }
+                }
+            }
+            s_gpios -= (uint32)chip->ngpio;
+            s_chips[i].chip = (struct gpio_chip *)0;
+            s_chips[i].used = 0u;
+            return;
+        }
+    }
+}
+
+int gpiochip_get_base(const struct gpio_chip *chip)
+{
+    return chip ? chip->base : -EINVAL;
+}
+
+int gpio_is_valid(int gpio)
+{
+    ldrv_chip_slot_t *slot;
+    uint32 offset;
+    return (ldrv_chip_find(gpio, &slot, &offset) == 0) ? 1 : 0;
+}
+
+int gpio_request(unsigned gpio, const char *label)
+{
+    ldrv_chip_slot_t *slot;
+    uint32 offset;
+    int rc;
+
+    (void)label;
+    rc = ldrv_chip_find((int)gpio, &slot, &offset);
+    if (rc != 0) {
+        return -EINVAL;
+    }
+    if (ldrv_bit_get(slot->requested, offset)) {
+        return -EBUSY;
+    }
+    if (slot->chip->request) {
+        rc = slot->chip->request(slot->chip, offset);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    ldrv_bit_set(slot->requested, offset);
+    s_requests++;
+    return 0;
+}
+
+void gpio_free(unsigned gpio)
+{
+    ldrv_chip_slot_t *slot;
+    uint32 offset;
+    int rc;
+
+    rc = ldrv_chip_find((int)gpio, &slot, &offset);
+    if (rc != 0 || !ldrv_bit_get(slot->requested, offset)) {
+        return;   /* 未申请就释放：不动任何状态（Linux 同样只告警） */
+    }
+    if (slot->chip->free) {
+        slot->chip->free(slot->chip, offset);
+    }
+    ldrv_bit_clear(slot->requested, offset);
+    s_requests--;
+}
+
+static int32 ldrv_gpio_require(int gpio, ldrv_chip_slot_t **slot, uint32 *offset)
+{
+    if (ldrv_chip_find(gpio, slot, offset) != 0) {
+        return -EINVAL;
+    }
+    if (!ldrv_bit_get((*slot)->requested, *offset)) {
+        return -EPERM;   /* 没有 gpio_request 就操作：拒绝，不静默放行 */
+    }
+    return 0;
+}
+
+int gpio_direction_input(unsigned gpio)
+{
+    ldrv_chip_slot_t *slot;
+    uint32 offset;
+    int32 rc = ldrv_gpio_require((int)gpio, &slot, &offset);
+
+    if (rc != 0) {
+        return rc;
+    }
+    return slot->chip->direction_input(slot->chip, offset);
+}
+
+int gpio_direction_output(unsigned gpio, int value)
+{
+    ldrv_chip_slot_t *slot;
+    uint32 offset;
+    int32 rc = ldrv_gpio_require((int)gpio, &slot, &offset);
+
+    if (rc != 0) {
+        return rc;
+    }
+    return slot->chip->direction_output(slot->chip, offset, value);
+}
+
+int gpio_get_value(unsigned gpio)
+{
+    ldrv_chip_slot_t *slot;
+    uint32 offset;
+    int32 rc = ldrv_gpio_require((int)gpio, &slot, &offset);
+
+    if (rc != 0) {
+        return rc;
+    }
+    return slot->chip->get(slot->chip, offset);
+}
+
+/* 与 Linux 一致：返回 1 = 输入、0 = 输出；chip 没提供 get_direction 时返回
+ * -ENOSYS（明确"这一档问不出来"，不猜）。 */
+int gpio_get_direction(unsigned gpio)
+{
+    ldrv_chip_slot_t *slot;
+    uint32 offset;
+    int32 rc = ldrv_gpio_require((int)gpio, &slot, &offset);
+
+    if (rc != 0) {
+        return rc;
+    }
+    if (!slot->chip->get_direction) {
+        return -ENOSYS;
+    }
+    return slot->chip->get_direction(slot->chip, offset);
+}
+
+void gpio_set_value(unsigned gpio, int value)
+{
+    ldrv_chip_slot_t *slot;
+    uint32 offset;
+
+    if (ldrv_gpio_require((int)gpio, &slot, &offset) != 0) {
+        return;
+    }
+    slot->chip->set(slot->chip, offset, value);
+}
+
+int gpio_get_value_cansleep(unsigned gpio)
+{
+    return gpio_get_value(gpio);
+}
+
+void gpio_set_value_cansleep(unsigned gpio, int value)
+{
+    gpio_set_value(gpio, value);
+}
+
+int gpio_to_irq(unsigned gpio)
+{
+    ldrv_chip_slot_t *slot;
+    uint32 offset;
+
+    if (ldrv_chip_find((int)gpio, &slot, &offset) != 0) {
+        return -EINVAL;
+    }
+    if (!slot->chip->to_irq) {
+        return -ENOSYS;
+    }
+    return slot->chip->to_irq(slot->chip, offset);
+}
+
+int gpio_export(unsigned gpio, bool direction_may_change)
+{
+    (void)gpio;
+    (void)direction_may_change;
+    return -ENOSYS;   /* 没有 sysfs */
+}
+
+/* ============================================================
+ * 七、clk 哑实现
+ * ============================================================ */
+
+static struct clk s_dummy_clk;
+
+struct clk *clk_get(struct device *dev, const char *id)
+{
+    (void)dev;
+    (void)id;
+    return &s_dummy_clk;
+}
+
+struct clk *devm_clk_get(struct device *dev, const char *id)
+{
+    return clk_get(dev, id);
+}
+
+int clk_prepare_enable(struct clk *clk)
+{
+    (void)clk;
+    return 0;
+}
+
+void clk_disable_unprepare(struct clk *clk)
+{
+    (void)clk;
+}
+
+u32 clk_get_rate(struct clk *clk)
+{
+    (void)clk;
+    return 0u;   /* 0 = 这一档不知道速率（见 clk.h 文件头） */
+}
+
+/* ============================================================
+ * 八、账本与初始化
+ * ============================================================ */
+
+/* 内置驱动由各自的源文件用 module_platform_driver() 生成注册函数，
+ * 这里显式调用 —— 不用链接段（没有任何板级的链接脚本需要为它改动）。 */
+extern int arkrtos_ldrv_register_builtin_drivers(void);
+
+int32 arkrtos_ldrv_stats(arkrtos_ldrv_stats_t *out)
+{
+    uint32 i;
+    uint32 live = 0u;
+
+    if (!out) {
+        return ARKRTOS_LDRV_ERR_PARAM;
+    }
+    for (i = 0u; i < s_devs_used; i++) {
+        live += arkrtos_ldrv_devres_used(&s_devs[i]->dev);
+    }
+    out->devices      = s_devs_used;
+    out->drivers      = s_drvs_used;
+    out->probed       = s_probed;
+    out->probe_failed = s_probe_failed;
+    out->chips        = 0u;
+    for (i = 0u; i < ARKRTOS_LDRV_MAX_CHIP; i++) {
+        if (s_chips[i].chip) {
+            out->chips++;
+        }
+    }
+    out->gpios        = s_gpios;
+    out->requests     = s_requests;
+    out->heap_bytes   = (uint32)sizeof(s_heap);
+    out->heap_used    = s_heap_used;
+    out->heap_peak    = s_heap_peak;
+    out->heap_fail    = s_heap_fail;
+    out->devres_live  = live;
+    return ARKRTOS_LDRV_OK;
+}
+
+uint32 arkrtos_ldrv_device_count(void)
+{
+    return s_devs_used;
+}
+
+uint32 arkrtos_ldrv_probed_count(void)
+{
+    return s_probed;
+}
+
+uint32 arkrtos_ldrv_failed_count(void)
+{
+    return s_probe_failed;
+}
+
+int32 arkrtos_ldrv_init(void)
+{
+    ldrv_blk_t *blk;
+    int rc;
+
+    /* 首次调用：把 arena 初始化成一个大空闲块。重复调用保持原状。 */
+    blk = (ldrv_blk_t *)ldrv_heap_base();
+    if (blk->size == 0u && blk->used == 0u) {
+        blk->size = (uint32)sizeof(s_heap) - LDRV_BLK_HDR;
+        blk->used = 0u;
+    }
+
+    rc = arkrtos_ldrv_register_builtin_drivers();
+    if (rc != 0) {
+        s_last_error = "gpio-mxc register failed";
+        return ARKRTOS_LDRV_ERR_STATE;
+    }
+    return arkrtos_ldrv_probe_all();
+}
+
+#endif /* ARKRTOS_USE_LINUX_DRV */

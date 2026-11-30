@@ -73,6 +73,13 @@ BLK := 0
 VFS := 0
 EXITCODE := 0
 endif
+# LDRV=1 打开「Linux 驱动源码级移植」层（kernelsrc/linuxshim/include/linux/
+# + arkrtos_ldrv.c + arkrtos_ldrv_gpio_mxc.c）：驱动按 Linux 的写法编进内核。
+# 它与其他档正交——不看 PRIV/MMU/PAGING，MCU 档（PRIV=0 无 MMU）也能开，
+# 因为这一层只用静态 C 表当设备树、只用 readl/writel 碰寄存器。默认关：
+# 关档两份实现都是空 TU，镜像逐字节不变。
+LDRV  ?= 0
+
 ELF   := $(BUILD)/ark_imx6ull_kernel.elf
 LDSCR := $(BUILD)/link.ld
 
@@ -94,6 +101,12 @@ INCLUDES := -Ikernelsrc/include \
             -Ikernelsrc/components/ark_softbus/port \
             -I$(BUILD)
 
+# linuxshim 的头目录只在开档时进搜索路径：关档时任何 `#include <linux/...>`
+# 都必须当场报错，而不是被这层悄悄满足（那是"功能没开却编过了"）。
+ifeq ($(LDRV),1)
+INCLUDES += -Ikernelsrc/linuxshim/include
+endif
+
 .DEFAULT_GOAL := all
 
 CFLAGS := $(ARCH_FLAGS) -g -O2 -ffreestanding -fno-common -nostdlib -nostartfiles \
@@ -110,6 +123,7 @@ CFLAGS := $(ARCH_FLAGS) -g -O2 -ffreestanding -fno-common -nostdlib -nostartfile
           -DARKRTOS_USE_LINUX_ABI=$(LX) \
           -DARKRTOS_LINUX_ABI_ARM_EABI=$(LX) \
           -DARKRTOS_USE_EXIT_CODE=$(EXITCODE) \
+          -DARKRTOS_USE_LINUX_DRV=$(LDRV) \
           -DARK_RAMFS_FILE_CAP=131072 \
           -include arkrtos_board_config.h \
           -DLFS_NO_MALLOC -DLFS_NO_ASSERT -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR

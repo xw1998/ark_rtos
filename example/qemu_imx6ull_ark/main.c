@@ -40,6 +40,10 @@
 #include "arkrtos_elf.h"
 #include "linux_hello_arm_blob.h" /* 夹具由 Makefile 在构建时生成（LX=1 才有） */
 #endif
+#if (ARKRTOS_USE_LINUX_DRV == 1)
+#include "arkrtos_ldrv.h"       /* Linux 驱动源码级移植层：总线/账本入口 */
+#include <linux/gpio.h>         /* 驱动层消费者 API：gpio_request / direction_xxx / get / set */
+#endif
 
 /* A-profile 的软件帧是 64 字节整帧（16 字），一个任务 2 KB 与其它 QEMU 目标
  * 同档，避免"换个目标就换一套余量"的口径漂移。 */
@@ -896,6 +900,178 @@ static void task_lx(void)
 }
 #endif /* ARKRTOS_USE_LINUX_ABI */
 
+#if (ARKRTOS_USE_LINUX_DRV == 1)
+/* ============================================================
+ * Linux 驱动源码级移植层的端到端读数（[LDRV] 行）
+ * @details 这一段的判据全部在 tools/ldrv_gate.py 里逐条对账：
+ *          - 5 路 GPIO 控制器按 compatible `fsl,imx6ul-gpio` 探测成功，
+ *            每路 probe 自己用 `dev_info()` 打出基址/ngpio/GDIR/DR/PSR
+ *            （这本身就是"Linux 驱动写法 + dev_* 打印"能跑的证明）；
+ *          - 负向设备必须探测失败，且 devres 逆序回卷到 heap_used=0；
+ *          - 消费者 API 的每条失败路径都返回确定的负 errno（不静默放行）；
+ *          - 输出电平走 DR_SET/DR_CLEAR，读回走 PSR（硅片语义）。
+ *          这段在进入调度之前跑：单线程、无并发、读数确定。
+ * ============================================================ */
+static void ldrv_regs_line(const char *tag)
+{
+    volatile uint32 *g1 = (volatile uint32 *)0x0209C000u;
+
+    arkrtos_board_puts("[LDRV] regs ");
+    arkrtos_board_puts(tag);
+    arkrtos_board_puts(" gdir=");
+    arkrtos_board_puthex(g1[1]);
+    arkrtos_board_puts(" dr=");
+    arkrtos_board_puthex(g1[0]);
+    arkrtos_board_puts(" psr=");
+    arkrtos_board_puthex(g1[2]);
+    arkrtos_board_putc('\n');
+}
+
+static void ldrv_kv_int(const char *key, int32 value)
+{
+    arkrtos_board_puts("[LDRV] ");
+    arkrtos_board_puts(key);
+    arkrtos_board_putc('=');
+    if(value < 0)
+    {
+        arkrtos_board_putc('-');
+        arkrtos_board_putu((uint32)(-value));
+    }
+    else
+    {
+        arkrtos_board_putu((uint32)value);
+    }
+    arkrtos_board_putc('\n');
+}
+
+static void ldrv_stats_line(void)
+{
+    arkrtos_ldrv_stats_t st;
+
+    if(arkrtos_ldrv_stats(&st) != 0)
+    {
+        arkrtos_board_puts("[LDRV] stats unavailable\n");
+        return;
+    }
+    arkrtos_board_puts("[LDRV] stats devices=");
+    arkrtos_board_putu(st.devices);
+    arkrtos_board_puts(" drivers=");
+    arkrtos_board_putu(st.drivers);
+    arkrtos_board_puts(" probed=");
+    arkrtos_board_putu(st.probed);
+    arkrtos_board_puts(" failed=");
+    arkrtos_board_putu(st.probe_failed);
+    arkrtos_board_puts(" chips=");
+    arkrtos_board_putu(st.chips);
+    arkrtos_board_puts(" gpios=");
+    arkrtos_board_putu(st.gpios);
+    arkrtos_board_puts(" requests=");
+    arkrtos_board_putu(st.requests);
+    arkrtos_board_puts(" heap_used=");
+    arkrtos_board_putu(st.heap_used);
+    arkrtos_board_puts(" peak=");
+    arkrtos_board_putu(st.heap_peak);
+    arkrtos_board_puts(" fail=");
+    arkrtos_board_putu(st.heap_fail);
+    arkrtos_board_puts(" devres=");
+    arkrtos_board_putu(st.devres_live);
+    arkrtos_board_putc('\n');
+}
+
+static void ldrv_demo(void)
+{
+    int32 bad = 0;
+    int32 rc;
+
+    arkrtos_ldrv_console_set(arkrtos_board_puts);
+    rc = arkrtos_ldrv_init();
+    ldrv_kv_int("init", rc);
+
+    /* 总线读数：登记了 6 个设备（5 GPIO + 1 负向），2 个驱动，
+     * 探测成功 5、失败 1 —— 仪器先说清楚自己看见了什么。 */
+    arkrtos_board_puts("[LDRV] bus devices=");
+    arkrtos_board_putu(arkrtos_ldrv_device_count());
+    arkrtos_board_puts(" probed=");
+    arkrtos_board_putu(arkrtos_ldrv_probed_count());
+    arkrtos_board_puts(" failed=");
+    arkrtos_board_putu(arkrtos_ldrv_failed_count());
+    arkrtos_board_putc('\n');
+
+    /* 编号区间：5 路 × 32 线 = 0..159 有效，160 必须是非法编号。 */
+    arkrtos_board_puts("[LDRV] valid 0=");
+    arkrtos_board_putu((uint32)gpio_is_valid(0));
+    arkrtos_board_puts(" 31=");
+    arkrtos_board_putu((uint32)gpio_is_valid(31));
+    arkrtos_board_puts(" 32=");
+    arkrtos_board_putu((uint32)gpio_is_valid(32));
+    arkrtos_board_puts(" 159=");
+    arkrtos_board_putu((uint32)gpio_is_valid(159));
+    arkrtos_board_puts(" 160=");
+    arkrtos_board_putu((uint32)gpio_is_valid(160));
+    arkrtos_board_putc('\n');
+
+    /* 消费者 API：申请 → 输出 1 → 读回 → 输出 0 → 读回 → 切输入 → 查方向。 */
+    rc = gpio_request(5u, "ldrv-demo");
+    ldrv_kv_int("req", rc);
+    if(rc != 0) { bad = 1; }
+
+    rc = gpio_direction_output(5u, 1);
+    ldrv_kv_int("out1", rc);
+    if(rc != 0) { bad = 1; }
+    ldrv_regs_line("out1");
+    rc = gpio_get_value(5u);
+    ldrv_kv_int("get1", rc);
+    if(rc != 1) { bad = 1; }
+
+    gpio_set_value(5u, 0);
+    ldrv_regs_line("set0");
+    rc = gpio_get_value(5u);
+    ldrv_kv_int("get0", rc);
+    if(rc != 0) { bad = 1; }
+
+    rc = gpio_direction_input(5u);
+    ldrv_kv_int("in", rc);
+    if(rc != 0) { bad = 1; }
+    rc = gpio_get_direction(5u);
+    ldrv_kv_int("dir_in", rc);
+    if(rc != 1) { bad = 1; }
+
+    /* 失败路径：重复申请 -EBUSY(16)、非法编号 -EINVAL(22)、未申请就操作
+     * -EPERM(1)、无中断回调 -ENOSYS(38)。一条都不能返回 0。 */
+    rc = gpio_request(5u, "dup");
+    ldrv_kv_int("req_dup", rc);
+    if(rc != -16) { bad = 1; }
+    rc = gpio_request(999u, "bad");
+    ldrv_kv_int("req_bad", rc);
+    if(rc != -22) { bad = 1; }
+    rc = gpio_direction_output(7u, 1);
+    ldrv_kv_int("noreq", rc);
+    if(rc != -1) { bad = 1; }
+    rc = gpio_to_irq(5u);
+    ldrv_kv_int("to_irq", rc);
+    if(rc != -38) { bad = 1; }
+
+    /* 释放后 request 计数必须回到 0（账本不能漏减）。 */
+    gpio_free(5u);
+
+    /* 直接读回 GPIO1 的三个寄存器：门禁拿这一行证明"驱动真的碰了硬件"，
+     * 并把 GDIR/DR/PSR 的关系钉死（输出位：PSR 应等于 DR）。 */
+    ldrv_regs_line("after-free");
+
+    ldrv_stats_line();
+    if(arkrtos_ldrv_failed_count() != 1u) { bad = 1; }
+
+    if(bad == 0)
+    {
+        arkrtos_board_puts("[LDRV] PASS\n");
+    }
+    else
+    {
+        arkrtos_board_puts("[LDRV] FAIL\n");
+    }
+}
+#endif /* ARKRTOS_USE_LINUX_DRV */
+
 static void arkrtos_start_idle(void)
 {
     uint32 sp = (uint32)(&s_idle_stack[IDLE_STACK_WORDS]);
@@ -1021,6 +1197,12 @@ int main(void)
     arkrtos_port_irq_init();
 
     arkrtos_kernel_module_init();
+
+#if (ARKRTOS_USE_LINUX_DRV == 1)
+    /* Linux 驱动层自证：探测在调度起来之前一次做完（单线程、读数确定）。
+     * 板级已在 arkrtos_dev_board_init() 里登记好 platform 设备。 */
+    ldrv_demo();
+#endif
 
 #if (ARKRTOS_USE_PAGING == 1)
     /* 页表后端的一趟自证：窗口 VA 在两个空间里指向不同物理帧（见 a7pg_probe） */

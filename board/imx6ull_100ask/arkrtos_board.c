@@ -156,10 +156,87 @@ void arkrtos_port_board_init(void)
 
 /* ============================================================
  * 板载设备注册
- * @details 设备框架本身是内核必编的一部分（arkrtos_dev_module_init 无条件调用），
- *          但本档 ARKRTOS_USE_SHELL = 0、没有驱动需要命名，所以这里不登记
- *          任何设备。这是明确空桩，不是漏写。
+ * @details 设备框架本身是内核必编的一部分（arkrtos_dev_module_init 无条件调用）。
+ *          本档在 ARKRTOS_USE_LINUX_DRV = 1 时把 5 个 GPIO 控制器登记到
+ *          platform 总线（驱动的 `of_match_table` 按 compatible 匹配），并登记
+ *          一个"必须探测失败"的负向设备证明 devres 回卷；关档时这里仍是空桩。
  * ============================================================ */
+#if (ARKRTOS_USE_LINUX_DRV == 1)
+
+#include <linux/platform_device.h>
+#include <linux/of.h>
+
+/* i.MX6UL/6ULL 的 5 路 GPIO：GPIO1 0x0209C000，每路步长 0x4000（RM 第 32 章），
+ * 每路 32 线。QEMU 的 mcimx6ul-evk 有这 5 路 imx_gpio 模型（M25 台账已核实），
+ * 所以读回的是模型里的真实寄存器，不是空洞。 */
+#define IMX6UL_GPIO_BASE(n)     (0x0209C000u + ((uint32)(n) * 0x4000u))
+#define IMX6UL_GPIO_REG_BYTES   0x1000u
+#define IMX6UL_GPIO_NUM         5u
+
+static struct resource        s_ldrv_gpio_res[IMX6UL_GPIO_NUM];
+static struct device_node     s_ldrv_gpio_np[IMX6UL_GPIO_NUM];
+static struct platform_device s_ldrv_gpio_dev[IMX6UL_GPIO_NUM];
+
+static const char *const s_ldrv_gpio_node_name[IMX6UL_GPIO_NUM] = {
+    "gpio@209c000", "gpio@20a0000", "gpio@20a4000", "gpio@20a8000", "gpio@20ac000",
+};
+static const char *const s_ldrv_gpio_dev_name[IMX6UL_GPIO_NUM] = {
+    "imx6ul-gpio.0", "imx6ul-gpio.1", "imx6ul-gpio.2", "imx6ul-gpio.3", "imx6ul-gpio.4",
+};
+
+/* 负向设备：compatible 命中负向驱动，probe 里先 devm_kzalloc(32) 再返回 -EIO。
+ * 门禁据此核对两件事：失败计数 +1、devres 逆序回卷（heap_used 回到 0）。 */
+static const struct device_node s_ldrv_fail_np = {
+    .name       = "ldrv-fail",
+    .compatible = "ark,ldrv-probe-fail",
+    .props      = 0,
+    .nprops     = 0u,
+    .id         = 0u,
+};
+static struct platform_device s_ldrv_fail_dev;
+
+#endif /* ARKRTOS_USE_LINUX_DRV */
+
 void arkrtos_dev_board_init(void)
 {
+#if (ARKRTOS_USE_LINUX_DRV == 1)
+    uint32 i;
+
+    for(i = 0u; i < IMX6UL_GPIO_NUM; i++)
+    {
+        s_ldrv_gpio_res[i].start = (arkrtos_uptr_t)IMX6UL_GPIO_BASE(i);
+        s_ldrv_gpio_res[i].end   = (arkrtos_uptr_t)(IMX6UL_GPIO_BASE(i) + IMX6UL_GPIO_REG_BYTES - 1u);
+        s_ldrv_gpio_res[i].name  = s_ldrv_gpio_dev_name[i];
+        s_ldrv_gpio_res[i].flags = IORESOURCE_MEM;
+
+        s_ldrv_gpio_np[i].name       = s_ldrv_gpio_node_name[i];
+        s_ldrv_gpio_np[i].compatible = "fsl,imx6ul-gpio";
+        s_ldrv_gpio_np[i].props      = 0;
+        s_ldrv_gpio_np[i].nprops     = 0u;
+        s_ldrv_gpio_np[i].id         = 0u;
+
+        s_ldrv_gpio_dev[i].name          = "imx6ul-gpio";
+        s_ldrv_gpio_dev[i].id            = (int)i;
+        s_ldrv_gpio_dev[i].dev.init_name = s_ldrv_gpio_dev_name[i];
+        s_ldrv_gpio_dev[i].dev.of_node   = &s_ldrv_gpio_np[i];
+        s_ldrv_gpio_dev[i].resource      = &s_ldrv_gpio_res[i];
+        s_ldrv_gpio_dev[i].num_resources = 1u;
+        s_ldrv_gpio_dev[i].platform_data = 0;
+        s_ldrv_gpio_dev[i].probed        = 0u;
+
+        /* 登记只入表、不探测：探测统一由 arkrtos_ldrv_init() 做，
+         * 这样"登记了几个、探测成功几个"是两个可分别对账的读数。 */
+        (void)platform_device_register(&s_ldrv_gpio_dev[i]);
+    }
+
+    s_ldrv_fail_dev.name          = "ark-ldrv-probe-fail";
+    s_ldrv_fail_dev.id            = 0;
+    s_ldrv_fail_dev.dev.init_name = "ark-ldrv-probe-fail.0";
+    s_ldrv_fail_dev.dev.of_node   = &s_ldrv_fail_np;
+    s_ldrv_fail_dev.resource      = 0;
+    s_ldrv_fail_dev.num_resources = 0u;
+    s_ldrv_fail_dev.platform_data = 0;
+    s_ldrv_fail_dev.probed        = 0u;
+    (void)platform_device_register(&s_ldrv_fail_dev);
+#endif /* ARKRTOS_USE_LINUX_DRV */
 }

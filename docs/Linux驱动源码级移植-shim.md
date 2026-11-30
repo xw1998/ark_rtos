@@ -1,0 +1,208 @@
+# Linux 驱动源码级移植（shim）：在 Ark RTOS 上原样编 Linux 写法的驱动
+
+**[简体中文](Linux驱动源码级移植-shim.md) | English([Linux驱动源码级移植-shim.en.md](Linux驱动源码级移植-shim.en.md))**
+
+## 0 一句话
+
+让**按 Linux 驱动写法**写的源码（`platform_driver` + `probe()` + `gpio_chip` +
+`readl/writel` + `of_*` + `devm_*`）在 Ark RTOS 上**原样编译、原样注册、原样跑**。
+首个驱动是 i.MX6UL 的 `gpio-mxc`（5 路控制器、160 根线），在 QEMU 上跑出
+`[LDRV] PASS`。
+
+**边界先说清**：这是**源码级**兼容 —— 驱动重编进本镜像，**不收 `.ko`**、不做 ELF
+重定位加载（Ark 自研 ABI，`.ko` 已明确移出范围）。第 4 节列的是明确不做的项。
+
+## 1 为什么需要这一层
+
+路线裁定（2026-11-29）是「Ark 自研 ABI，`.ko` 移出范围」，于是「Linux 100% 驱动」
+只剩一条可行路径：**源码级移植**。目标是让一份 Linux 驱动源码只改板级接线（谁在
+哪个地址、哪根线），不改驱动主体。要做到这一点，缺的不是"能编过"，而是驱动真正
+依赖的那几件内核设施：
+
+| 驱动依赖的东西 | Linux 里叫什么 | Ark 上怎么办 |
+|---|---|---|
+| 设备从哪来 | `platform_device` + 设备树 | 静态 C 表（`device_node` + `ARK_LDRV_PROP_U32`） |
+| 怎么匹配 | `of_match_table` / 名字 | 同一套，compatible 优先、名字兜底 |
+| 随手分配、失败自动回收 | `devm_kzalloc` / devres | 8 条定长 devres 表 + 探测失败逆序回卷 |
+| 寄存器访问 | `readl` / `writel` | 物理地址直访（A7 MMIO 恒等映射） |
+| GPIO 编号与记账 | gpiolib（`gpio_chip` + `gpio_request`） | 8 槽 chip 表 + 256 线位图记账 |
+| 打印 | `dev_err` / `printk` | 极简格式化器（支持 `%08x`、`%08lx`、`%-8s`） |
+| 时钟 | `clk_get` / `clk_prepare_enable` | 哑实现（返回一个静态 clk） |
+
+## 2 组成
+
+```
+kernelsrc/linuxshim/include/linux/      # 13 个薄头文件，全部自研，不含 Linux 源码
+    types.h errno.h kernel.h io.h printk.h slab.h of.h device.h
+    platform_device.h module.h clk.h gpio.h gpio/driver.h
+kernelsrc/include/arkrtos_ldrv.h        # Ark 侧账本与入口（灌 arena、init、stats）
+kernelsrc/src/arkrtos_ldrv.c            # ~1200 行：arena/devres/设备树/platform/gpiolib/clk/printf
+kernelsrc/src/arkrtos_ldrv_gpio_mxc.c   # 首个 Linux 写法驱动：i.MX6UL GPIO1..5
+```
+
+`module_platform_driver(x)` 在 Linux 里把驱动塞进链接段；这里宏展开成一个**具名注册
+函数** `arkrtos_ldrv_module_##x()`，由 `arkrtos_ldrv_init()` 的显式表调用 —— 「写了
+`module_platform_driver` 就会被注册」这一条在源码层面仍然成立，只是登记点从链接段
+变成了一张显式表。
+
+## 3 首个驱动：i.MX6UL GPIO（以及一次真实的寄存器口径纠错）
+
+第一版按「DR_SET / DR_CLEAR / DR_TOGGLE 位带别名寄存器（0x24/0x28/0x2C）写 1 生效」
+实现输出，QEMU 上直接数据中止：
+
+```
+[A7 FATAL] dabt pc=80002260 ... far=0209C024 fsr=0808
+```
+
+查根因用了两步，而不是猜：
+
+1. QEMU monitor `info mtree -f`：`imx.gpio` 的映射窗口**只有 0x20 字节**
+   （`000000000209c000-000000000209c01f`），`xp` 到 `0x209c020` 就是
+   `Cannot access memory`；
+2. 核对 i.MX6UL/6ULL 参考手册：这一代 GPIO **只有 8 个寄存器** ——
+   `DR(0x00) GDIR(0x04) PSR(0x08) ICR1(0x0C) ICR2(0x10) IMR(0x14) ISR(0x18)
+   EDGE_SEL(0x1C)`。**没有 DR_SET**，那是 i.MX8 一类 SoC 才有的。
+
+于是输出改成 **DR 读改写**（与 Linux `drivers/gpio/gpio-mxc.c` 的 `mxc_gpio_set()`
+一致）；`direction_output` 先写 DR 再置 GDIR 位。
+
+### 3.1 PSR 读不回来：一个必须写明的仿真边界
+
+Linux 的 `mxc_gpio_get()` 读 PSR。实测 QEMU 的 `imx.gpio` 模型**不把内部输出回灌
+PSR**：`GDIR=0x20`、`DR=0x20` 之后 `PSR` 仍是 0（driver 的 `regs out1` 行三列都在
+串口里，肉眼可核）。照抄 Linux 会得到仿真永远 0 的假读数。
+
+按参考手册 32.5.1，**DR 的读是方向相关的**：输出读回写入值、输入读回 pad 状态
+（=PSR）。所以 Ark 侧 `get` 读 **DR**：硅片上与读 PSR 等价，仿真可验。代价如实写在
+驱动注释里 —— 读 DR 看不到「外部把输出拉反」这种情况，要那一路就得等真机/中断。
+
+## 4 覆盖的 API 与明确不做的
+
+**已提供**：`platform_device_register/unregister`、`platform_driver_register/
+unregister`、`platform_get_resource`、`platform_get_irq`、
+`devm_ioremap_resource`/`devm_platform_ioremap_resource`、`devm_kzalloc`/
+`devm_kfree`/`devres_release_all`、`kmalloc/kzalloc/kfree`、`of_property_read_u32
+(_index)`/`of_property_read_bool`/`of_match_device`/`of_node_full_name`、
+`gpiochip_add_data`/`gpiochip_remove`/`gpiochip_get_base`、`gpio_request/free/
+direction_input/direction_output/get_value/set_value/get_direction/to_irq/
+is_valid/export(_cansleep)`、`clk_get/devm_clk_get/clk_prepare_enable/
+clk_disable_unprepare/clk_get_rate`、`printk`/`pr_*`/`dev_*`、`readl/writel/
+readb/writeb/setbits_le32/clrbits_le32`。
+
+**明确不做**（不是"还没做"，是"这一层不做"）：
+
+- `.ko` 加载 / ELF 重定位（Ark 自研 ABI，已移出范围）；
+- 中断子系统（`request_irq`、irq domain）；`gpio_to_irq` 有回调就用、没回调返回
+  `-ENOSYS`；
+- DMA、`regmap`、`pinctrl`、`gpiod_*` 描述符、`gpio-hog`；
+- 电源管理、`sysfs`、`debugfs`；
+- phandle / `__symbols__` / 子节点遍历；`of_property_read_u32` 只读 1 个 cell；
+- 动态内存增长（arena 是链接期定长 4 KB，不允许睡眠，`GFP_*` 被忽略）。
+
+### 4.1 compatible 是单个字符串，不是列表
+
+`struct device_node` 只有一个 `const char *compatible`，表达不了 Linux「一个节点按
+优先级列多个兼容串」的列表。第一版按逗号切分做「任意一项相等」，结果
+`"fsl,imx6ul-gpio"` 被切成 `"fsl"` 与 `"imx6ul-gpio"`，**永远匹配不上** —— 逗号是
+`vendor,device` 的内部分隔符，不是列表分隔符。宿主用例 `test_ldrv_host.c` 当场抓到
+（目标上没暴露，是因为平台设备名恰好与驱动名相同，走的是名字兜底）。
+
+修正为**整串精确比较**。需要匹配多个兼容串时，在驱动侧写多条 `of_device_id`，板级
+按最高优先级填一条。
+
+## 5 开关与构建
+
+- 开关：`ARKRTOS_USE_LINUX_DRV`，**默认 0**（`kernelsrc/include/arkrtos_features.h`
+  + `config/kconfig/Kconfig.features`）。
+- 关档时 `arkrtos_ldrv.c` 与 `gpio_mxc.c` 编成**空 TU**：`nm` 查不到 `arkrtos_ldrv_*`
+  或 `gpio_*`，镜像逐字节不变。`linuxshim` 的头目录**只在开档时**进搜索路径 ——
+  关档时任何 `#include <linux/...>` 都必须当场报错，而不是被这层悄悄满足。
+- 构建：`make -f example/qemu_imx6ull_ark/Makefile LDRV=1 BUILD=build/qemu_imx6ull_ark_ldrv`。
+
+## 6 QEMU 读数（`mcimx6ul-evk`，LDRV=1）
+
+```
+imx6ul-gpio.0: no interrupt described, GPIO irq disabled
+imx6ul-gpio.0: imx6ul-gpio base=0x209c000 ngpio=32 gdir=0x00000000 dr=0x00000000 psr=0x00000000
+... imx6ul-gpio.1..4 同构（base 0x20a0000/0x20a4000/0x20a8000/0x20ac000）
+ark-ldrv-probe-fail.0: intentional failure (negative probe)
+[ldrv] ark-ldrv-probe-fail: probe failed rc=-5
+[LDRV] init=0
+[LDRV] bus devices=6 probed=5 failed=1
+[LDRV] valid 0=1 31=1 32=1 159=1 160=0
+[LDRV] req=0
+[LDRV] out1=0
+[LDRV] regs out1 gdir=00000020 dr=00000020 psr=00000000
+[LDRV] get1=1
+[LDRV] regs set0 gdir=00000020 dr=00000000 psr=00000000
+[LDRV] get0=0
+[LDRV] in=0
+[LDRV] dir_in=1
+[LDRV] req_dup=-16
+[LDRV] req_bad=-22
+[LDRV] noreq=-1
+[LDRV] to_irq=-38
+[LDRV] regs after-free gdir=00000000 dr=00000000 psr=00000000
+[LDRV] stats devices=6 drivers=2 probed=5 failed=1 chips=5 gpios=160 requests=0 heap_used=440 peak=480 fail=0 devres=10
+[LDRV] PASS
+```
+
+读法：
+
+| 读数 | 证明 |
+|---|---|
+| `bus devices=6 probed=5 failed=1` | 5 路控制器 + 1 个负向设备；探测成功 5、失败 1 |
+| `valid ...159=1 160=0` | 编号 0..159 有效（5×32），160 越界 |
+| `regs out1 gdir=00000020 dr=00000020` | 输出走 DR 读改写；`psr=0` 是 QEMU 不回灌的实测边界 |
+| `req_dup=-16` / `req_bad=-22` / `noreq=-1` | 重复请求、越界编号、未请求就操作分别被拒 |
+| `to_irq=-38` | 模型不实现中断，明确 `-ENOSYS` 而不是假报一个号 |
+| `heap_used=440 peak=480 devres=10` | arena 记账；`devres=10` 而不是 11，证明失败探测的 1 块已回卷 |
+
+## 7 门禁 `tools/ldrv_gate.py`
+
+四块，缺一块都算没过：
+
+1. **关档零符号**：`LDRV=0` 构建后 `arm-none-eabi-nm` 查不到任何 shim 符号；
+2. **开关一致**：`features.h` 默认 0 与 `Kconfig.features` 同名项同时存在；
+3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：190 条断言，覆盖 arena
+   （首次适配/拆分/前后合并/耗尽/复用清零）、devres（登记/逆序回卷/表满/外部指针
+   拒绝）、设备树（存在/缺失/长度不足/index/bool/整串 compatible/name 兜底）、
+   platform（重名/表满/无 probe/匹配与探测/探测失败记账/资源与 IRQ/注销）、gpiolib
+   （base 自动分配/区间重叠/编号边界/重复请求/未请求拒绝/方向语义/无回调
+   `-ENOSYS`/chip 注销清账）、`printf`（`%08x`/`%08lx`/`%-8s`/`%08d` 符号位/
+   `%p`/`%%`/行尾只补一个换行）；
+4. **QEMU 逐行对账**：5 路探测基址从 `board/imx6ull_100ask/arkrtos_board.c` 的
+   `IMX6UL_GPIO_BASE(n)` / `IMX6UL_GPIO_NUM` 求出、每控制器线数从
+   `MXC_GPIO_NR_LINES` 求出，不抄常数；外加负向探测 `rc=-5`、gpiolib 读数、账本
+   行（`heap_used=440 peak=480 devres=10`）与 `PASS`，且不得出现
+   `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`。
+
+门禁自带 `self_check()`：合成一份好日志必须全过；11 类坏日志（缺 PASS、基址错、
+探测数错、devres 未回卷、heap 数错、errno 错、编号边界错、to_irq 假支持、负向 rc
+错、漏进 `FAIL`、漏进 `A7 FATAL`）必须各自被抓到 —— 判据退化了要当场暴露。
+
+它登记为 `ci_gate` 的 `ldrv` 项。
+
+## 8 踩过的坑（都是真坑，不是想象）
+
+1. **`compatible` 按逗号切分** → 永远匹配不上；宿主用例抓的（§4.1）。
+2. **写 0x24（DR_SET）** → QEMU 数据中止；窗口只有 0x20 字节，这一代没有该寄存器（§3）。
+3. **`get` 读 PSR** → 仿真恒 0 的假绿；改读 DR 并写明代价（§3.1）。
+4. **`MAX_CHIP = 4`** → 第 5 路控制器 `-ENOSPC`；一颗 i.MX6UL 就有 5 路，改成 8。
+5. **`platform_device_register` 用 `pdev->name` 覆盖 `dev.init_name`** → 5 个控制器
+   都叫 `imx6ul-gpio`，读数分不清是谁；改为仅在 `init_name` 为空时回填。
+6. **`mxc_gpio_get_direction` 语义反了** → chip 回调约定 1=输入、0=输出，原实现反着
+   返回；订正为 `(GDIR & BIT) ? 0 : 1`。
+7. **`%08lx` 原样输出** → 格式化器重写，支持 `0`/`-` 标志与十进制宽度（`%08d` 的
+   `-5` → `-0000005`）。
+
+## 9 边界与后续
+
+- **仿真边界**：QEMU 的 `imx.gpio` 只有 0x20 字节窗口、没有 DR_SET、不回灌 PSR、
+  不实现中断。这些是实测事实，门禁按它们判；真机上要再核一遍 DR 读回与中断路径。
+- **只做了 GPIO 一个驱动**：`gpio-mxc` 是第一个，说明"Linux 写法能落地"；uart/
+  i2c/spi 之类要等各自的总线 shim（`i2c_adapter`/`spi_controller`）与中断，
+  目前在 `docs/欠账盘点.md` 里单列。
+- **LA64**：设备树将来若开 `ARKRTOS_USE_FDT`，可由一个桥把解析出的 blob 填成同一张
+  C 表，驱动一行不改；本层不依赖它。
+- **`devm_*` 只回收内存与 MMIO 登记**，没有 `devm_add_action` 之类通用析构链。

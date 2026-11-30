@@ -1,0 +1,59 @@
+/**
+* @file linux/device.h
+* @brief Linux 驱动 shim：设备模型（自研）
+* @details `struct device` 只保留驱动真正用到的字段：名字、driver_data、
+*          设备树节点、所属 platform_device 的反向指针。`devm_kzalloc()` 的
+*          登记表也挂在 device 上（8 条定长），由总线在探测失败/卸载时统一
+*          逆序释放 —— 这条 unwind 是 Linux 驱动"probe 里随手分配、失败不用
+*          手写 goto 清理"的前提，不能省。
+*/
+#ifndef _LINUX_DEVICE_H
+#define _LINUX_DEVICE_H
+
+#include <linux/types.h>
+#include <linux/slab.h>
+/* dev_err()/dev_info() 这一族在 Linux 里由 device.h 带出来（dev_printk.h），
+ * 驱动只 include <linux/device.h> 就能用；这里照做，避免驱动多写一行 include。 */
+#include <linux/printk.h>
+
+struct device_node;
+struct platform_device;
+
+#define ARK_LDRV_DEVRES_MAX 8
+
+struct ldrv_devres {
+    void *ptr;
+};
+
+struct device {
+    const char          *init_name;
+    void                *driver_data;
+    const struct device_node *of_node;
+    struct platform_device   *pdev;      /* 由总线填；不属于 platform 设备时为 NULL */
+    struct ldrv_devres   res[ARK_LDRV_DEVRES_MAX];
+    u32                  res_used;
+};
+
+static inline const char *dev_name(const struct device *dev)
+{
+    return (dev && dev->init_name) ? dev->init_name : "(unnamed)";
+}
+
+static inline void *dev_get_drvdata(const struct device *dev)
+{
+    return dev ? dev->driver_data : (void *)0;
+}
+
+static inline void dev_set_drvdata(struct device *dev, void *data)
+{
+    if (dev) {
+        dev->driver_data = data;
+    }
+}
+
+void *devm_kzalloc(struct device *dev, arkrtos_uptr_t size, u32 flags);
+void  devm_kfree(struct device *dev, void *ptr);
+void  arkrtos_ldrv_devres_release_all(struct device *dev);
+u32   arkrtos_ldrv_devres_used(const struct device *dev);
+
+#endif /* _LINUX_DEVICE_H */

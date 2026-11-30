@@ -57,6 +57,7 @@ habits:
 | socket / select | lwIP 2.1.3 plus a `socket/select` compatibility surface, `SOCKET_DEMO` `pass=36 fail=0` (**loopback** netif) | [socket与select兼容层](socket与select兼容层.md) |
 | `/proc` | `version/uptime/meminfo/cpuinfo/tasks`, generated fresh on every read | `kernelsrc/include/arkrtos_features.h` (`ARKRTOS_USE_PROCFS`) |
 | Device model | Device tree (a DTS subset) plus compatible matching; `dt` prints 20 nodes | [设备树](设备树.md) |
+| Driver style | **Linux driver source-level port shim**: `platform_driver` + `probe()` + `of_*` + `devm_*` + `readl/writel` + `gpio_chip` compile into the image unchanged (switch `ARKRTOS_USE_LINUX_DRV`, default 0); first driver is i.MX6UL `gpio-mxc`, 5 controllers / 160 lines, QEMU `[LDRV] PASS` | [Linux驱动源码级移植-shim](Linux驱动源码级移植-shim.md) |
 | Kernel console | The `console` command family plus `mount/ls/cat/fs`, habits leaning on Linux | [内核Shell控制台使用说明](内核Shell控制台使用说明.md), [Shell与日志Linux化](Shell与日志Linux化.md) |
 | Thread service | New kernel SVC 0x1B (`arkrtos_thread_create/self/exit`); POSIX `pthread` is built on it | §5 of [POSIX与Windows兼容层说明](POSIX与Windows兼容层说明.md) |
 | Privilege model | Tasks run unprivileged, SVC traps into the kernel, per-task MPU isolation; an overreach is stopped by hardware on the spot (`pass=78 fail=0`) | [内存保护与App越权验证](内存保护与App越权验证.md) |
@@ -167,7 +168,7 @@ In one line: **the "behaves like Linux" main line works**; what follows is what 
 |---|---|---|
 | init / systemd / service manager | No init system; there is a **boot autostart list** (image-header `auto-start`) | Trade-off |
 | Full coreutils, package manager (apt/opkg) | No package manager; the kernel console offers a compact set (`info/app/drv/task/sched/fault/install/log/pool/trace/cfg` + `mount/ls/cat/fs`) | Trade-off |
-| Kernel modules `.ko` | No kernel modules; **but drivers and Apps take the same dynamic install path** (`.svcapp` → `install`), and that main line is itself the substitute for "loading a module" | — |
+| Kernel modules `.ko` | No kernel modules, **`.ko` is explicitly out of scope** (Ark's own ABI); drivers go through **source-level port + Linux driver API shim** ([Linux驱动源码级移植-shim](Linux驱动源码级移植-shim.md)), Apps through `.svcapp` → `install` | Trade-off |
 | Users / login / sessions / `su` / `sudo` | None | Trade-off |
 | Power management (DVFS / suspend / resume) | None | Trade-off |
 | `/sys` / `sysctl` / `udev` hotplug | No `/sys`, no hotplug; devices are enumerated from the device tree at boot | Trade-off |
@@ -223,3 +224,4 @@ list**; what `fork` still lacks is preemptive signal delivery; threads landed wi
 - [小程序设计](小程序设计.md) — the contrast with ELF
 - [崩溃恢复与镜像版本把关](崩溃恢复与镜像版本把关.md) — signing / rollback boundary
 - [硬件耦合审计](硬件耦合审计.md) — capability / optional / contract / layout, four layers
+- [Linux驱动源码级移植-shim](Linux驱动源码级移植-shim.md) — source-level port of Linux-style drivers: 13 thin headers, arena/devres, platform bus, gpiolib-lite, i.MX6UL gpio-mxc

@@ -1685,6 +1685,38 @@ def check_arm_a7_linux():
     else:
         fail("imx6ul-linux", txt[-320:])
 
+def check_ldrv():
+    """Linux 驱动**源码级移植**档：shim 能不能把 Linux 写法驱动跑起来。
+
+    `imx6ul-linux` 证明的是 Linux **可执行文件**能跑；这一档证明另一半：按
+    Linux 写法写的**驱动源码**（`platform_driver` + `probe` + `gpio_chip` +
+    `readl/writel` + `of_*`）能原样编进来、原样注册、原样操作寄存器。
+
+    判据四块（都由 tools/ldrv_gate.py 做）：
+      1) 关档（LDRV=0）`nm` 查不到任何 shim 符号 —— "功能没开、镜像不变"不是
+         靠嘴说，是靠符号表；
+      2) features.h 默认 0 与 Kconfig 同名项一致；
+      3) 宿主用例 test_ldrv_host.c 全过（arena/devres/设备树/platform/gpiolib/
+         printf 宽度）；
+      4) QEMU 串口逐行对账：5 路 GPIO 控制器探测（基址从板级宏求出）、负向
+         探测 -EIO 且 devres 回卷、gpiolib 语义、`DR` 读回写、`heap_used=440
+         peak=480 devres=10` 的账本。
+
+    已知仿真边界：QEMU 的 imx GPIO 只有 0x20 字节窗口、没有 DR_SET、不把输出
+    回灌 PSR、不实现中断（`to_irq` -> -ENOSYS）。门禁按这些实测事实判，不当成
+    缺陷掩盖。不覆盖：`.ko` 加载（Ark 自研 ABI，已移出范围）、中断子系统、
+    DMA/regmap/pinctrl/`gpiod_*`/sysfs。
+    """
+    r = _run_check([sys.executable, os.path.join("tools", "ldrv_gate.py")])
+    txt = ((r.stdout or "") + (r.stderr or "")).strip()
+    if r.returncode == 0 and "LDRV-GATE OK" in txt:
+        ok("ldrv",
+           "5 gpio controllers probed by compatible (base from board macros) + "
+           "negative probe unwound + gpiolib/DR-readback/heap-ledger + zero "
+           "shim symbols in LDRV=0 + 190 host checks")
+    else:
+        fail("ldrv", txt[-320:])
+
 ARMGCC_DIR_DEFAULT = "D:/env/tools/gnu_gcc/arm_gcc/bin"
 
 def _find_armgcc():
@@ -6747,6 +6779,7 @@ CHECK_TABLE = (
     ("imx6ul-kernel", check_arm_a7_kernel),
     ("imx6ul-paging", check_arm_a7_paging),
     ("imx6ul-linux", check_arm_a7_linux),
+    ("ldrv", check_ldrv),
     ("imx6ul-lxabi", check_arm_a7_lxabi),
     ("seccheck", check_seccheck_syntax),
     ("sign-host", check_sign_host),
