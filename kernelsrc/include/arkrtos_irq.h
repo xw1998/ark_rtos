@@ -52,17 +52,30 @@ extern "C" {
 
 #include "arkrtos_def.h"
 
-/* 全局线号上限（= 账本长度）。默认 160：i.MX6UL 的 GIC 给出 160 条线
- * （SPI 0..127 + PPI 16..31 + SGI 0..15），是当前要覆盖的最大一颗片子；
- * 板级可以用 -D 覆盖成更大的数值，每多一条线多 16 字节静态 RAM。 */
+/* 全局线号上限（= 账本长度）。默认 320：前 160 给主控制器（i.MX6UL 的 GIC
+ * 给 160 条：SPI 0..127 + PPI 16..31 + SGI 0..15），后 160 给**动态区**
+ * （线性 irq domain 切块，见 ARKRTOS_IRQ_DOMAIN_BASE）。160 ÷ 32 = 5 路 GPIO，
+ * 正好是这颗片子的 GPIOn 数。
+ *
+ * 板级可以用 -D 覆盖：每多一条线多 16 字节静态 RAM，MCU 档要按实际外设裁。
+ * **动态区不够时 irq_domain_add_linear 返回 NULL（响亮失败），不会挤占主控制器
+ * 的线号** —— 两者区间重叠会让 GIC 的线被域当成自己的线使能，是最难查的一类。 */
 #ifndef ARKRTOS_IRQ_MAX
-#define ARKRTOS_IRQ_MAX                 160
+#define ARKRTOS_IRQ_MAX                 320
 #endif
 
-/* 控制器表长度。4 够用：主控制器（GIC / NVIC）+ 至多三个外挂控制器
- * （GPIO 扩展、FPGA 桥、IIO）。满了返回明确错误，不悄悄覆盖。 */
+/* 动态区起点（irq domain 的第一条 virq）。必须 >= 所有静态控制器的
+ * base+lines：默认 160 = i.MX6UL GIC 的线数（A7_GIC_IRQ_LINES）。
+ * 换一颗 GIC 线数不同的片子时，板级把这两个数一起改（或让 port 用同一个宏）。 */
+#ifndef ARKRTOS_IRQ_DOMAIN_BASE
+#define ARKRTOS_IRQ_DOMAIN_BASE         160
+#endif
+
+/* 控制器表长度。8 够用：主控制器（GIC / NVIC）+ 每个 irq domain 一个
+ * （i.MX6UL 是 5 路 GPIO）+ 余量（FPGA 桥、IIO）。满了返回明确错误，
+ * 不悄悄覆盖。 */
 #ifndef ARKRTOS_IRQ_CHIP_MAX
-#define ARKRTOS_IRQ_CHIP_MAX            4
+#define ARKRTOS_IRQ_CHIP_MAX            8
 #endif
 
 /* 返回码。0 是"成功"，1 在 dispatch 里表示"这条线没人认领"，

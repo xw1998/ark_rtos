@@ -605,7 +605,7 @@ def _synthetic_irq(drop=(), stats=None, boot=True, banner=True, quiet=False):
         rows.append("[a7] irq core rc=0 lines=160")
     if not quiet:
         rows += [
-            "[IRQ] core max=160 attach=0",
+            "[IRQ] core max=320 attach=0",
             "[IRQ] raise hits=1 arg=1 last=3",
             "[IRQ] again hits=2",
             "[IRQ] sgi_rao_wi disable=0 masked=1 hits=3",
@@ -735,8 +735,9 @@ IRQ_BUILD_REL = os.path.join("build", "qemu_imx6ull_ark_irq")
 # 任何一条对不上，都说明链路上少了一跳（见 example/qemu_imx6ull_ark/main.c
 # 里 irq_demo() 的注释：哪一跳断了、读数会变成什么）。
 IRQ_EXPECT = [
-    ("core max=160 attach=0",
-     "内核账本长度与 GIC 线号条数（A7_GIC_IRQ_LINES=160）对不上，"
+    ("core max=320 attach=0",
+     "内核账本长度不对：应为 320 = GIC 的 160 条（A7_GIC_IRQ_LINES）"
+     "+ 线性 irq domain 的 160 条（ARKRTOS_IRQ_DOMAIN_BASE 起，5 路 GPIO × 32）；"
      "或 attach 失败（失败时这里会是 -3/-4）"),
     ("raise hits=1 arg=1 last=3",
      "第一次真投递没走通：GIC 没投递 / 异常入口没分发 / 处理器没拿到正确参数"),

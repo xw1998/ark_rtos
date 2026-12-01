@@ -33,20 +33,24 @@
 | 传输引擎 | `dma_request_chan` / `dmaengine_submit` / `dmaengine_terminate_*` | 描述符、cookie、队列、完成回调在内核层；引擎寄存器与 cache 交板级 ops（见 §4.16） |
 | I2C 总线 | `i2c_add_adapter` / `i2c_transfer` / `i2c_smbus_*` | 适配器/客户端/驱动表与 SMBus 助手在内核层；寄存器时序交板级 `master_xfer`（见 §4.17） |
 | IOMMU | `iommu_domain_alloc` / `iommu_map` / `iommu_attach_device` | 域/设备绑定/映射账本与参数校验在内核层；页表与 TLB 交板级 ops（见 §4.18） |
+| GPIO 中断 | `gpiochip_irqchip_add` / `gpio_to_irq` / `irq_set_chained_handler_and_data` | 线性 `irq_domain` + `irq_chip` + 流处理器 + 级联在内核层；ICR/IMR/ISR 的位序交板级（见 §4.21） |
 
 ## 2 组成
 
 ```
-kernelsrc/linuxshim/include/linux/      # 23 个薄头文件，全部自研，不含 Linux 源码
+kernelsrc/linuxshim/include/linux/      # 26 个薄头文件，全部自研，不含 Linux 源码
     types.h errno.h kernel.h io.h printk.h slab.h of.h device.h
     platform_device.h module.h clk.h gpio.h gpio/driver.h gpio/consumer.h
-    interrupt.h regmap.h pinctrl/consumer.h dma-mapping.h sysfs.h debugfs.h
-    dmaengine.h i2c.h iommu.h
+    interrupt.h irq.h irqdomain.h regmap.h pinctrl/consumer.h dma-mapping.h
+    sysfs.h debugfs.h dmaengine.h i2c.h iommu.h spi.h
 kernelsrc/include/arkrtos_ldrv.h        # Ark 侧账本与入口（灌 arena、init、stats）
-kernelsrc/src/arkrtos_ldrv.c            # ~7400 行：arena/devres/设备树/platform/gpiolib/gpiod/regmap/pinctrl/dma/clk/中断/printf/sysfs/debugfs/dmaengine/i2c/iommu
-board/imx6ull_100ask/drvgpio_mxc.c      # 首个 Linux 写法驱动：i.MX6UL GPIO1..5（**板级**）
+kernelsrc/src/arkrtos_ldrv.c            # ~8900 行：arena/devres/设备树/platform/gpiolib/gpiod/regmap/pinctrl/dma/clk/中断（含线性域与级联）/printf/sysfs/debugfs/dmaengine/i2c/iommu/spi
+board/imx6ull_100ask/drvgpio_mxc.c      # 首个 Linux 写法驱动：i.MX6UL GPIO1..5（**板级**，含 `irq_chip` 与级联处理器）
+board/imx6ull_100ask/drvgpiokey.c       # GPIO 按键客户端（`ark,gpio-key`，`gpiod_get`→`request_irq`，**板级**）
 board/imx6ull_100ask/drvi2c_imx.c       # i.MX6UL I2C1 控制器驱动（轮询，**板级**）
 board/imx6ull_100ask/drvtmp105.c        # TMP105 温度传感器客户端驱动（sysfs 属性，**板级**）
+board/imx6ull_100ask/drvspi_imx.c       # i.MX6UL ECSPI4 控制器驱动（轮询，**板级**）
+board/imx6ull_100ask/drvspiflash.c      # `spi-nor-lite` 客户端（只读三属性，**板级**）
 kernelsrc/components/ark_vfs/port/ark_vfs_ldrvfs.c
                                         # /sys 这层 VFS（fsdrv "ldrvfs"，由上面两张登记表供给）
 ```
@@ -110,6 +114,13 @@ unregister`、`platform_get_resource`、`platform_get_irq`、
 (_index)`/`of_property_read_bool`/`of_match_device`/`of_node_full_name`、
 `request_irq`/`request_threaded_irq`/`free_irq`/`enable_irq`/`disable_irq(_nosync)`/
 `irq_is_requested`/`devm_request_irq`/`devm_request_threaded_irq`、
+**generic irq 层** `irq_chip`/`irq_data`/`irq_desc`/`irq_set_chip_and_handler`/
+`irq_set_chip_data`/`irq_get_irq_data`/`irq_set_irq_type`/`generic_handle_irq`/
+`handle_level_irq`/`handle_edge_irq`/`handle_simple_irq`/
+`irq_set_chained_handler_and_data`/`chained_irq_enter`/`chained_irq_exit`、
+**线性中断域** `irq_domain_add_linear`/`irq_domain_remove`/`irq_create_mapping`/
+`irq_find_mapping`、**gpio 中断** `gpiochip_irqchip_add`/
+`gpiochip_set_chained_irqchip`/`gpiochip_irqchip_remove`/`gpiochip_get_data`（见 §4.21）、
 **`IRQF_SHARED` 共享线**（多条 action 扇出）与 **`IRQF_ONESHOT` 线程化下半部**
 （挂在 `ARKRTOS_USE_IRQ` 的内核中断核心上，见 §4.2/§4.8）、
 `gpiochip_add_data`/`gpiochip_remove`/`gpiochip_get_base`、`gpio_request/free/
@@ -148,11 +159,10 @@ readb/writeb/setbits_le32/clrbits_le32`。
 **明确不做**（不是"还没做"，是"这一层不做"）：
 
 - `.ko` 加载 / ELF 重定位（Ark 自研 ABI，已移出范围）；
-- 中断子系统里的 irq domain 树、中断亲和性/优先级继承（线性域够用，见
-  `arkrtos_irq.h` 的边界）；`gpio_to_irq` 有回调就用、没回调返回 `-ENOSYS`
-  （i.MX 的 gpio-mxc 接了回调：**合并中断号 + 线偏移**，编号来自板级 IRQ 资源
-  66..70，与 Linux DT 同口径；QEMU 的 imx.gpio 不实现线路触发，所以能核对
-  "编号对"、核对不了"边沿能上报"）；
+- 中断子系统里的**域树**（`irq_domain_add_tree`/`add_nomap`/`irq_domain_xlate_*`：
+  没有 phandle 就没有翻译输入）、中断亲和性/优先级继承、`irq_set_wake` 的电源
+  语义；只实现**线性域** + 级联（见 §4.21）。`gpio_to_irq` 没接 irqchip 的控制器
+  返回 `-ENOSYS`，不猜编号；
   **本层不创建线程**：线程化下半部的调度由板级调泵（见 §4.8）；
 - IOMMU 的**页表与 TLB 侧**（域/设备绑定/映射账本/参数校验已在框架层落地，见
   §4.18）、dmaengine 的**控制器驱动**（寄存器/通道映射/cache 维护属
@@ -937,6 +947,143 @@ FIFO 怎么排空、时钟怎么分频、CS 什么时候拉**在板级
    在真机上再验；本层用 `bits_per_word_mask = SPI_BPW_MASK(8)` 把 16 位请求
    当场拒掉，而不是让它跑成两个 8 位。
 
+### 4.21 GPIO 中断：线性域 + `irq_chip` + 级联，一层都不省
+
+```c
+/* 控制器侧（谁被编程） */
+int  irq_set_chip_and_handler (unsigned int virq, struct irq_chip *chip,
+                               irq_flow_handler_t handle);
+void irq_set_chip_data (unsigned int virq, void *data);
+struct irq_data *irq_get_irq_data (unsigned int virq);
+int  irq_set_irq_type (unsigned int virq, unsigned int type);   /* 0 / -ENXIO / 负 */
+void generic_handle_irq (unsigned int virq);
+void handle_level_irq / handle_edge_irq / handle_simple_irq (struct irq_desc *);
+
+/* 域（hwirq ↔ virq 的翻译表） */
+struct irq_domain *irq_domain_add_linear (struct device_node *, unsigned int size,
+                                          const struct irq_domain_ops *, void *host);
+int           irq_domain_remove (struct irq_domain *);
+unsigned int  irq_create_mapping / irq_find_mapping (struct irq_domain *, irq_hw_number_t);
+
+/* 级联（父线 → 子控制器） */
+int  irq_set_chained_handler_and_data (unsigned int parent, irq_flow_handler_t, void *);
+void chained_irq_enter / chained_irq_exit (struct irq_chip *, struct irq_desc *);
+
+/* gpio 层的封装（与 Linux 同名同签名） */
+int  gpiochip_irqchip_add (struct gpio_chip *, struct irq_chip *, unsigned int first_irq,
+                           irq_flow_handler_t, unsigned int default_type);
+int  gpiochip_set_chained_irqchip (struct gpio_chip *, struct irq_chip *,
+                                   unsigned int parent_irq, irq_flow_handler_t);
+void gpiochip_irqchip_remove (struct gpio_chip *);
+void *gpiochip_get_data (struct gpio_chip *);
+```
+
+**为什么非要这一整层**：`request_irq()` 那一层（§4.2/§4.8）回答的是「谁想要这条线」，
+它把处理器挂在**内核中断账本**（`arkrtos_irq.h`）的线号上。而一颗 GPIO 控制器有
+32 条子线，驱动要的是「第 8 根引脚有事件时跑到我的处理器」—— 这中间缺三件东西：
+**编号翻译**（hwirq 8 → 全局唯一的 virq）、**控制器编程**（屏蔽/应答/触发类型）、
+**事件流语义**（先屏蔽还是先应答）。缺任何一件，驱动就只能自己拿引脚号当线号，
+那正是上一版驱动的错法：`to_irq = 合并中断号 + 偏移`，bank0 的 66..97 与 bank1 的
+67..98 直接重叠，非零号上两个 bank 抢同一个数（当时 QEMU 只读过编号，所以"看起来
+对"）。这一节就是把这三件事补上，并让 5 路控制器真的能同时接中断。
+
+**编号怎么来（域的算术）**：
+
+- 内核账本的本体（GIC）占 `0..N-1`（A7 档 `N=160`），域从
+  `ARKRTOS_IRQ_DOMAIN_BASE`（默认 **160**）往上**顺序切块**，每建一个域切走 `size` 条，
+  `virq = base + hwirq`。
+- 切块账**单调**：注销的域不把编号还回去。复用已注销域的 virq 会让「上一个驱动
+  忘了 `free_irq()`」变成「新驱动的处理器被旧中断调用」—— 这类错误在日志里长得像
+  随机串设备，不值得为省几个编号换。
+- 5 路 GPIO × 32 线 = **160 条域线**，virq **160..319**；`zero`-based 的编号正好
+  与 `ARKRTOS_IRQ_MAX=320` 对齐。读数：`to_irq=165 / to_irq_b1=197 /
+  to_irq_end=319`（bank0 线 5、bank1 线 5、bank4 线 31）。
+- **建域时就把 32 条映射全部建出来**（Linux 是懒创建）。本层没有「virq → desc」的
+  懒分配路径，而 `gpio_to_irq()` 在任何时刻都必须查得到；32 × 5 的静态账比一条
+  运行期失败路径便宜。desc 表 192 条 = 160 条域线 + 每路 2 条父线（低/高 16 线
+  合并中断）× 5 = 170，向上取整（`ARK_LDRV_IRQ_DESC_MAX`，板级可 `-D` 覆盖；
+  表满时 `irq_set_chip_and_handler()` 回 `-ENOMEM`，不静默丢线）。
+
+**事件怎么走（一次真实分发）**：
+
+```
+GIC 收到 GPIO1 的合并中断（INTID 98）
+  → port 的异常出口 arkrtos_irq_dispatch(98)
+    → 账本找到处理器 = ldrv_irq_chained_adapter（父线 attach 时挂的）
+      → desc[98].handle_irq = mxc_gpio_irq_handler（板级，drvgpio_mxc.c）
+        → pending = ISR & IMR；逐位 __ffs
+          → generic_handle_irq(irq_find_mapping(domain, 8)) = virq 168
+            → desc[168].handle_irq = handle_level_irq
+              → chip->irq_mask（IMR 清 bit8）→ chip->irq_ack（ISR 写 1 清）
+              → 账本 dispatch(168) → 扇出 action chain（gpio-key 的处理器）
+              → 出口：未被软件 disable 则 chip->irq_unmask（IMR 置 bit8）
+```
+
+三段各有各的账，门禁分开核对：`generic=2`（`generic_handle_irq` 被调 2 次）、
+`chained=2`（父线处理器跑 2 次）、`count1/count2`（客户端处理器真的跑了 2 次）——
+只核其中一个都可能被「直接把函数调一遍」蒙过去。
+
+**分流语义（三个流处理器，别混用）**：
+
+- `handle_level_irq`：**先屏蔽 → 应答 → 跑处理器 → 放开**。电平型不先屏蔽，
+  处理器还没跑完线就再次断言（QEMU 的 ISR 只置不清，这一条在那里表现为"立刻
+  重挂"，在真硅上同样成立）。
+- `handle_edge_irq`：**先应答 → 跑处理器**。应答晚于处理，处理期间新到的边沿会
+  被一起清掉。
+- `handle_simple_irq`：只跑，不做次序假设（给那些自己保证不重入的控制器）。
+- **出口守卫**：处理器里调 `disable_irq_nosync()` 的（电平型按键驱动都这么写，
+  见 `board/imx6ull_100ask/drvgpiokey.c`）必须保持屏蔽。流处理器出口查
+  `arkrtos_irq_is_masked()`，是「软件层 disable 位」而不是 `irq_data` 的硬件态 ——
+  拿硬件态代替会把"处理器自己关的线"在出口又放开，电平还在 = 活锁。
+- **两层 ack 不是重复**：流处理器 ack（Linux 语义，先清挂起再跑）+ 内核核心在
+  `dispatch()` 返回前**再** ack 一次（核心对「没人认领」的线也必须应答，不能指望
+  流处理器一定存在）。写 1 清零的寄存器重写一次无害。
+
+**板上那一份（`board/imx6ull_100ask/drvgpio_mxc.c`）只做寄存器**：
+
+- `irq_chip` = `mask/unmask/ack/set_type` 四个回调，全部按 `irq_data` 里的
+  `hwirq` 算 ICR1/ICR2 的两位、`IMR`/`ISR` 的一位、`EDGE_SEL` 的覆盖位。
+- `set_irq_type()` 的次序是硬的：**先写 ICR，再写 ISR 清旧挂起**。QEMU 的
+  `imx_gpio_set_int_line()` 只置不清，先清后写 ICR 会把旧电平重新点亮；对电平型
+  来说写 ISR 那一刻同时就是"按新配置武装"（低电平立即置位、高电平立即清掉）。
+- `to_irq` 走域（`irq_find_mapping`），不是加法。
+- 父线处理器 `mxc_gpio_irq_handler()` 与 Linux 的 `mxc_gpio_irq_handler` 同形状：
+  `chained_irq_enter` → 读 `ISR & IMR` → 逐位 `generic_handle_irq` → `chained_irq_exit`。
+  扫整 32 位，所以「低 16 线走 irq[0]、高 16 线走 irq[1]」的硬件差异在处理器里
+  不需要体现。
+- 客户端 `board/imx6ull_100ask/drvgpiokey.c`（`compatible = "ark,gpio-key"`）按
+  Linux `gpio-keys` 的写法组织：`gpiod_get` → `gpiod_to_irq` → `request_irq`，
+  处理器里 `disable_irq_nosync()` 并置 `need_rearm`，由演示重新武装。
+
+**六条实测边界（QEMU `mcimx6ul-evk`）**：
+
+1. **`imx_gpio_set_int_line()` 有 `if (!extract32(s->gdir, line, 1)) return;`**：
+   模型只在 GDIR=1 时评估中断，而 GDIR=1 在真硅上是**输出**方向 —— 与真硅的
+   「输入才上报」相反。所以演示的电平源用 `gpio_direction_output(gpio, 0)`
+   （片上把自己拉低）：同时满足模型守卫与真硅的电气成立（ICR 只看电平）。驱动
+   注释里写明真机应当 `direction_input`，这是被测对象收窄到"中断链"的边界，不是
+   把驱动写反去迁就模型。
+2. **ISR 只置不清**：`ack` 写 1 之后，电平仍成立时模型会立刻重新置位。收敛靠
+   `handle_level_irq` 的「先屏蔽再应答」，不靠"多写几次 ISR"。
+3. **GIC 的外部输入是扁平 INTID**：`imx6ul` 的 `98+2n` 已经含了 SPI 偏移 32
+   （GPIO1_LOW_IRQ=66 → INTID 98）。别处若按「SPI 号再加 32」就整体错位 32。
+4. **`GICD_ISENABLER`/`IGROUPR` 是每 32 条一个字**（真 bug，本轮修掉）：
+   port 里原来只写 word 0，所以 INTID ≥ 32 的线（所有 GPIO 合并中断都在 98..108）
+   从来没被真正使能过 —— 表现为"分发函数单独能被调用，整机永远不进来"。读数
+   `gic_enab98=1` 就是这条修复的证据（读 `0x00A01000+0x100+12`）。
+5. **`gic_pend98=0` 在处理器跑完之后**：电平线被应答且 IMR 关着，模型不再挂起。
+   这条读数同时证明「子线真的走完了应答」和「父线没有留下挂起」。
+6. **边沿型不可验**：模型的 `EDGE_SEL`/边沿位不产生事件（没有可编程的电平跳变
+   源），所以本档只验电平链；边沿路径（`handle_edge_irq` + `EDGE_SEL`）只在
+   宿主用例里验语义，真机再验。
+
+**与 Linux 的差（都是明说的）**：域只有线性一种、`size ≤ 64`（位图一个字宽）、
+`revmap` 只有一个方向；`irq_domain_remove()` 返回 `int`（Linux 是 `void`）——
+注销失败必须看得见，静默失败会让新域复用旧 virq 时撞上旧 desc；级联父线若是裸线
+（没有域、也没有 `irq_chip`），摘处理器时**把那条临时 desc 还回池子**（Linux 的
+desc 表是常驻的，本层是 192 条定长池，反复加载/卸载控制器不回收会耗尽）；没有
+`pinctrl` 的唤醒配置、没有 `IRQF_NO_AUTOEN`、没有 per-line 优先级。
+
 ## 5 开关与构建
 
 - 开关：`ARKRTOS_USE_LINUX_DRV`，**默认 0**（`kernelsrc/include/arkrtos_features.h`
@@ -954,29 +1101,30 @@ FIFO 怎么排空、时钟怎么分频、CS 什么时候拉**在板级
 ## 6 QEMU 读数（`mcimx6ul-evk`，LDRV=1）
 
 ```
-imx6ul-gpio.0: imx6ul-gpio base=0x209c000 ngpio=32 irq=66 gdir=0x00000000 dr=0x00000000 psr=0x00000000
-... imx6ul-gpio.1..4 同构（base 0x20a0000/0x20a4000/0x20a8000/0x20ac000，irq 67/68/69/70）
+imx6ul-gpio.0: imx6ul-gpio base=0x209c000 ngpio=32 irq=98 irq_hi=99 gdir=0x00000000 dr=0x00000000 psr=0x00000000
+... imx6ul-gpio.1..4 同构（base 0x20a0000/0x20a4000/0x20a8000/0x20ac000，irq 100/102/104/106，irq_hi 各 +1）
+ark-gpio-key.0: gpio-key gpio=8 virq=168 level=low(片上输出低)
 ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [ldrv] ark-ldrv-probe-fail: probe failed rc=-5
 [LDRV] init=0
-[LDRV] bus devices=8 probed=7 failed=1
+[LDRV] bus devices=9 probed=8 failed=1
 [LDRV] valid 0=1 31=1 32=1 159=1 160=0
 [LDRV] req=0
 [LDRV] out1=0
-[LDRV] regs out1 gdir=00000020 dr=00000020 psr=00000000
+[LDRV] regs out1 gdir=00000120 dr=00000020 psr=00000000
 [LDRV] get1=1
-[LDRV] regs set0 gdir=00000020 dr=00000000 psr=00000000
+[LDRV] regs set0 gdir=00000120 dr=00000000 psr=00000000
 [LDRV] get0=0
 [LDRV] in=0
 [LDRV] dir_in=1
 [LDRV] req_dup=-16
 [LDRV] req_bad=-22
 [LDRV] noreq=-1
-[LDRV] to_irq=71
-[LDRV] to_irq_b1=72
-[LDRV] to_irq_end=101
-[LDRV] regs after-free gdir=00000000 dr=00000000 psr=00000000
-[LDRV] stats devices=8 drivers=4 probed=7 failed=1 chips=5 gpios=160 requests=0 heap_used=488 peak=528 fail=0 devres=12
+[LDRV] to_irq=165
+[LDRV] to_irq_b1=197
+[LDRV] to_irq_end=319
+[LDRV] regs after-free gdir=00000100 dr=00000000 psr=00000000
+[LDRV] stats devices=9 drivers=5 probed=8 failed=1 chips=5 gpios=160 requests=1 heap_used=688 peak=728 fail=0 devres=12
 [LDRV] PASS
 [GPIOD] count_null=1
 [GPIOD] count_reset=1
@@ -987,12 +1135,12 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [GPIOD] out_low_logic=0
 [GPIOD] set1_raw=0
 [GPIOD] set1_logic=1
-[GPIOD] to_irq=73
+[GPIOD] to_irq=167
 [GPIOD] noent=-2
-[GPIOD] requests_after_put=0
+[GPIOD] requests_after_put=1
 [GPIOD] devm_err=0
-[GPIOD] devm_requests=1
-[GPIOD] devm_after_release=0
+[GPIOD] devm_requests=2
+[GPIOD] devm_after_release=1
 [GPIOD] PASS
 [REGMAP] init_err=0
 [REGMAP] read_gdir=0
@@ -1107,10 +1255,10 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [GPIOARR] ndescs=2
 [GPIOARR] desc0_low=0
 [GPIOARR] desc1_low=1
-[GPIOARR] requests=2
-[GPIOARR] after_put=0
+[GPIOARR] requests=3
+[GPIOARR] after_put=1
 [GPIOARR] bad=-19
-[GPIOARR] bad_left=0
+[GPIOARR] bad_left=1
 [GPIOARR] PASS
 [DEBOUNCE] nohook=-95
 [DEBOUNCE] hook_rc=0
@@ -1122,13 +1270,13 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [DEBOUNCE] unhook=-95
 [DEBOUNCE] PASS
 [HOG] add=0
-[HOG] requests=2
+[HOG] requests=3
 [HOG] gdir2=0
 [HOG] dr2=1
 [HOG] dr5=0
-[HOG] after_remove=0
+[HOG] after_remove=1
 [HOG] oob=-22
-[HOG] oob_left=0
+[HOG] oob_left=1
 [HOG] oob_valid=0
 [HOG] PASS
 [IRQSHARE] req_a=0
@@ -1259,19 +1407,20 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 
 | 读数 | 证明 |
 |---|---|
-| `bus devices=6 probed=5 failed=1` | 5 路控制器 + 1 个负向设备；探测成功 5、失败 1 |
+| `bus devices=9 probed=8 failed=1` | 5 路控制器 + I2C + ECSPI + gpio-key + 1 个负向设备；探测成功 8、失败 1 |
 | `valid ...159=1 160=0` | 编号 0..159 有效（5×32），160 越界 |
 | `regs out1 gdir=00000020 dr=00000020` | 输出走 DR 读改写；`psr=0` 是 QEMU 不回灌的实测边界 |
 | `req_dup=-16` / `req_bad=-22` / `noreq=-1` | 重复请求、越界编号、未请求就操作分别被拒 |
-| `irq=66` … `irq=70` | 五路 GPIO 的合并中断号来自板级 IRQ 资源（RM 表 3-2），不是驱动常数 |
-| `to_irq=71` / `to_irq_b1=72` / `to_irq_end=101` | `gpio_to_irq` = 该 bank 合并号 + 线偏移：bank0 线 5、bank1 线 5、最后一线 bank4 线 31 |
-| `[GPIOD] to_irq=73` | 描述符经自己的 chip 解析：bank0 线 7 → 66+7 |
-| `heap_used=440 peak=480 devres=10` | arena 记账；`devres=10` 而不是 11，证明失败探测的 1 块已回卷 |
+| `irq=98 irq_hi=99` … `irq=106 irq_hi=107` | 五路 GPIO 的两个合并中断（低/高）来自板级 IRQ 资源，扁平 INTID **不加 32**；驱动只记到日志，不参与编号 |
+| `to_irq=165` / `to_irq_b1=197` / `to_irq_end=319` | `gpio_to_irq` 走 `irq_domain`：域基址 160 + bank×32 + 线偏移（bank0 线 5、bank1 线 5、bank4 线 31） |
+| `[GPIOD] to_irq=167` | 描述符经自己的 chip 与域解析：bank0 线 7 → 160+7 |
+| `heap_used=688 peak=728 devres=12` | arena 记账；`devres=12` 证明 13 条登记里失败探测的那 1 块已回卷；`requests=1` 是 gpio-key 常驻占的一条线 |
+| `regs out1 gdir=00000120` | bit5 是演示自己开的输出；bit8 是 gpio-key 的「片上电平源」（见 §4.21），所以两处读数都带着它 |
 | `lo_active_low=1` | 描述符的极性来自属性第二格（`7,1`），不是驱动猜的 |
 | `out_low_raw=1` / `out_low_logic=0` | active-low 的 OUT_LOW 驱动物理线为高，逻辑读回 0 |
 | `set1_raw=0` / `set1_logic=1` | 写逻辑 1 落成 raw=0，逻辑/物理必须相反 |
 | `noent=-2` | 属性缺失是 `-ENOENT`，不返回 NULL 让驱动空指针 |
-| `requests_after_put=0` / `devm_after_release=0` | gpiod 与 legacy 共用记账；devm 由卸载路径放线 |
+| `requests_after_put=1` / `devm_after_release=1` | gpiod 与 legacy 共用记账；put/release 只放自己那条，gpio-key 那条仍然在 |
 | `gdir_bit5_set=32` | 写 GDIR bit5 后读回仍是 32：写穿透，没有寄存器缓存 |
 | `gdir_bit5_clr=0` | `regmap_update_bits` 只清掩码位，其余位不动 |
 | `oob=-5` | 寄存器号 0x10 > `max_register` 0x08 → `-EIO`，越界不落到硬件 |
@@ -1314,7 +1463,7 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 | `[DEBOUNCE] nohook=-95` / `unhook=-95` | 没板级钩子就是 `-ENOTSUP`：不假装消抖 |
 | `[DEBOUNCE] hook_gpio=6` / `hook_usec=1000` | 钩子收到的正是描述符的编号与微秒数 |
 | `[DEBOUNCE] off_usec=0` | `usec == 0` 关闭消抖，原样透传 |
-| `[HOG] requests=2` / `dr5=0` | 登记时自动申请两条线；offset 5 是 active-low，`output-high` 落成 raw 0 |
+| `[HOG] requests=3` / `dr5=0` | 登记时自动申请两条线（+key 一条 = 3）；offset 5 是 active-low，`output-high` 落成 raw 0 |
 | `[HOG] gdir2=0` / `dr2=1` | offset 2 被锁成输出并驱动高电平 |
 | `[HOG] after_remove=0` | chip 注销连带清请求记账，没有悬空占用 |
 | `[HOG] oob=-22` / `oob_left=0` / `oob_valid=0` | 越界 offset → `-EINVAL`；整只 chip 注册回卷，200..207 不再有主人 |
@@ -1373,12 +1522,51 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 | `[SPI] messages=4` / `transfers=8` / `tx_bytes=4` / `rx_bytes=19` | 账本与控制器读数交叉对得上（6+6+6+1 = 19 收） |
 | `[SPI] xfer_errors=0` / `devices_after=0` / `gone=1` | 无失败传输；注销后设备表回 0、sysfs 组摘净 |
 
+### GPIO 中断链的一组（`[GPIOIRQ]`，见 §4.21）
+
+```
+[GPIOIRQ] regs before icr1=00000000 icr2=00000000 imr=00000000 isr=000001E0
+[GPIOIRQ] gic_pend98=0
+[GPIOIRQ] gic_enab98=1
+[GPIOIRQ] gpio=8
+[GPIOIRQ] virq=168
+[GPIOIRQ] virq_base=160
+[GPIOIRQ] count1=1
+[GPIOIRQ] need_rearm1=1
+[GPIOIRQ] regs after1 icr1=00000000 icr2=00000000 imr=00000000 isr=000001E0
+[GPIOIRQ] rearm=0
+[GPIOIRQ] count2=2
+[GPIOIRQ] need_rearm2=1
+[GPIOIRQ] regs after2 icr1=00000000 icr2=00000000 imr=00000000 isr=000001C0
+[GPIOIRQ] domains=5
+[GPIOIRQ] maps=160
+[GPIOIRQ] descs=170
+[GPIOIRQ] generic=2
+[GPIOIRQ] chained=2
+[GPIOIRQ] bad=0
+[GPIOIRQ] type_missing=0
+[GPIOIRQ] PASS
+```
+
+| 读数 | 证明 |
+|---|---|
+| `regs before ... isr=000001E0` | IMR=0（没有线被使能）但 ISR 已经有挂起位；这些位在 ICR 编程那一刻就按电平置起来了 —— 次序必须是「先编程、再上使能」 |
+| `gic_enab98=1` | 合并中断 INTID 98 在 GIC 里**真的使能**了（`ISENABLER` 第 3 个字，不是 word 0）；上一版只写 word 0，所以这条线永远进不来 |
+| `gic_pend98=0` | 处理器跑完后父线没有留挂起：子线被应答、IMR 关着，合并线不再断言 |
+| `gpio=8 virq=168 virq_base=160` | 客户端从描述符拿到的就是「域基址 + 线偏移」，不是合并中断号加偏移 |
+| `count1=1 need_rearm1=1` | 一次电平事件真的跑到了客户端处理器，处理器自己关了线 |
+| `rearm=0` → `count2=2` | 三步重新武装（高→低→`enable_irq`）之后第二次事件也进来了 —— 证明不是同一次事件的回声 |
+| `regs after2 ... imr=00000000` | 第二次之后线又处于「已关」态（处理器关自己），不是被自动放开形成活锁 |
+| `domains=5 maps=160 descs=170` | 5 个域 × 32 条映射全部建好；desc = 160 条域线 + 10 条父线 |
+| `generic=2 chained=2` | 事件真的走了「父线处理器 → `generic_handle_irq` → 流处理器」两层，不是直接调客户端函数 |
+| `bad=0 type_missing=0` | 没有坏调用；`IRQF_TRIGGER_LOW` 真的编程到了 ICR（没走「控制器不支持就算了」那条路） |
+
 ### `LDRVFS=1` 追加的一组（同一颗内核，`/sys` 读出来的账本）
 
 ```
 [LDRVFS] vfs_init=0
 [LDRVFS] root_count=2 root_dirs=2 root_devices=1 root_kernel=1 stale_dev=0
-[LDRVFS] dev_is_dir=8
+[LDRVFS] dev_is_dir=9
 [LDRVFS] add_rw=0 add_ro=0 probe_dir=1 attr_count=2 attr_files=2 attr_val=1
 [LDRVFS] val_len=2 val_read=1 val_write=2 val_word=61 val_readback=1
 [LDRVFS] ro_write=-9 noent=-1 open_dir=-1
@@ -1392,7 +1580,7 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 
 - `stale_dev=0`：`i2c_demo()` 里注销掉的 tmp105 客户端**不再**出现在 `/sys/devices`
   —— 属性摘光即刻退出 owner 表，不留空壳设备。
-- `dev_is_dir=8`：`/sys/devices` 下 8 项全是目录（`value == count`，与平台设备表条数一致）。
+- `dev_is_dir=9`：`/sys/devices` 下 9 项全是目录（`value == count`，与平台设备表条数一致）。
 - `val_word=61`：写 `a
 ` 时 `store` 收到的是 `a`（`0x61`），行尾换行被吃掉一次。
 - `ro_write=-9`：只读属性写失败是 `-EROFS`（`ARK_E_ROFS = -9`），不是"静默成功"。
@@ -1410,7 +1598,7 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 
 1. **关档零符号**：`LDRV=0` 构建后 `arm-none-eabi-nm` 查不到任何 shim 符号；
 2. **开关一致**：`features.h` 默认 0 与 `Kconfig.features` 同名项同时存在；
-3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：1532 条断言，覆盖 arena
+3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：1579 条断言，覆盖 arena
    （首次适配/拆分/前后合并/耗尽/复用清零）、devres（登记/逆序回卷/表满/外部指针
    拒绝）、设备树（存在/缺失/长度不足/index/bool/整串 compatible/name 兜底）、
    platform（重名/表满/无 probe/匹配与探测/探测失败记账/资源与 IRQ/注销）、gpiolib
@@ -1485,18 +1673,18 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
    `MXC_GPIO_NR_LINES` 求出、合并中断号从 `IMX6UL_GPIO_IRQ(n)` 求出，不抄常数；
    `gpio_to_irq` 的期望值按这套编号现算，且旧降级行 `no interrupt described`
    断言不得再出现（资源丢了必须响亮）；外加负向探测 `rc=-5`、gpiolib 读数、账本
-   行（`heap_used=488 peak=528 devres=12`）、27 行 `[I2C]`、15 行 `[GPIOD]` + 11 行 `[REGMAP]` +
+   行（`heap_used=688 peak=728 devres=12`）、27 行 `[I2C]`、15 行 `[GPIOD]` + 11 行 `[REGMAP]` +
    14 行 `[PINCTRL]` + 16 行 `[DMA]` + 17 行 `[SG]` + 29 行 `[DMAPOOL]` +
    21 行 `[DMAMASK]` + 36 行 `[SPI]` + 9 行 `[GPIOARR]` + 9 行 `[DEBOUNCE]` + 10 行 `[HOG]` +
    7 行 `[IRQSHARE]` + 11 行 `[IRQTHREAD]` + 19 行 `[CLK]` + 49 行 `[SYSFS]` +
-   34 行 `[DBGFS]` + 36 行 `[DMAENG]` + 44 行 `[IOMMU]`
-   读数与二十个 `PASS`
+   34 行 `[DBGFS]` + 36 行 `[DMAENG]` + 44 行 `[IOMMU]` + 21 行 `[GPIOIRQ]`
+   读数与二十二个 `PASS`
    （`[DMA]` 那段多一行 `mask_noptr`），且不得出现
    `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`。**同一颗内核再建一次 `LDRVFS=1`**，
    跑第二个 QEMU 并逐行核对 34 行 `[LDRVFS]` + `[LDRVFS] PASS`（上面那批行必须
    一字不变）；`LDRVFS=0` 的档里出现任何一行 `[LDRVFS]` 直接判红。
 
-门禁自带 `self_check()`：合成两份好日志（`LDRVFS=0/1`）必须全过；181 类坏日志（缺 `[LDRV] PASS`、
+门禁自带 `self_check()`：合成两份好日志（`LDRVFS=0/1`）必须全过；196 类坏日志（缺 `[LDRV] PASS`、
 基址错、探测数错、devres 未回卷、heap 数错、errno 错、编号边界错、GPIO 中断号丢失、
 bank1 借用 bank0 的合并号、最后一线不加偏移、probe 摘要漏 `irq=`、
 负向 rc 错、漏进 `FAIL`、漏进 `A7 FATAL`、gpiod 中断号映射丢失、gpiod noent 错、
@@ -1576,11 +1764,24 @@ gpiod 请求泄漏、缺 `[GPIOD] PASS`、regmap 越界放行、regmap 读到缓
 8. **regmap 探针用 DR 读回** → QEMU 的 `imx.gpio` 读 DR 会按 GDIR 混算 PSR（输入脚读回
    pad 状态），写进去的 bit 读不回来；改用 GDIR（纯状态寄存器）当被测寄存器，并在用例
    代码里写明原因（§4.4 / §6）。
+9. **GIC 使能只写 word 0** → 所有 INTID ≥ 32 的线（GPIO 合并中断在 98..108）从来没被
+   真正使能过。症状极具欺骗性：`arkrtos_irq_dispatch(98)` 单独调能跑，整机永远不进来。
+   `GICD_ISENABLER`/`IGROUPR`/`ICENABLER`/`ISPENDR` 都是**每 32 条一个字**，按
+   `INTID/32` 索引（§4.21）。
+10. **`[IRQ] handled` 拿绝对值当判据** → GPIO 演示经 `generic_handle_irq` 也记 handled，
+    绝对值从 4 变 8，判据当场红。改为**相对入口基线**（`hdelta=`）；仪器不该因为多了
+    一个常驻消费者就判驱动泄漏（§6）。
+11. **级联父线的 desc 与父控制器都没还** → 宿主用例末尾 `arkrtos_irq_reset()` 以
+    `-5`（STATE）拒绝，报错点离真正的漏点隔了一个用例。两处都补：裸父线的临时 desc
+    在摘处理器时还回池子、假父控制器显式 `arkrtos_irq_chip_unregister()`；同时
+    `arkrtos_ldrv_reset()` 把中断申请表一起复位（有活 action 时守卫拒绝）。
 
 ## 9 边界与后续
 
-- **仿真边界**：QEMU 的 `imx.gpio` 只有 0x20 字节窗口、没有 DR_SET、不回灌 PSR、
-  不实现中断。这些是实测事实，门禁按它们判；真机上要再核一遍 DR 读回与中断路径。
+- **仿真边界**：QEMU 的 `imx.gpio` 只有 0x20 字节窗口、没有 DR_SET、不回灌 PSR；
+  它的线路中断只在 **GDIR=1** 时评估（与真硅的「输入才上报」相反），所以演示用
+  `gpio_direction_output(pin, 0)` 当片上电平源（§4.21）。这些是实测事实，门禁按它们
+  判；真机上要再核一遍 DR 读回、`direction_input` 的中断路径与边沿触发。
 - **已落地的控制器与客户端**：`gpio-mxc`（§3）、`i2c-imx`+`tmp105`（§4.17）、
   `imx-ecspi`+`spi-nor-lite`（§4.20）是当前这批，说明"Linux 写法能落地"；每加一条
   总线只需补对应 shim（`i2c_adapter`/`spi_controller`），框架与驱动都不改。uart 与
@@ -1588,6 +1789,12 @@ gpiod 请求泄漏、缺 `[GPIOD] PASS`、regmap 越界放行、regmap 读到缓
 - **SPI 只支持 8 位字宽**：`bits_per_word_mask = SPI_BPW_MASK(8)`，16 位请求在设备
   登记/段校验处就被 `-EOPNOTSUPP` 挡掉——1 MiB NOR 与 tmp105 这类器件用不到 16 位，
   按"最小可信面"砍掉，等有 16 位器件再补（补时只需在板级按 `bits_per_word` 分派）。
+- **GPIO 中断只验电平链**：QEMU 的 `imx.gpio` 没有可编程的电平跳变源，边沿型
+  （`EDGE_SEL` + `handle_edge_irq`）只在宿主用例里验语义，上板再验；没有 `pinctrl`
+  的唤醒配置（`irq_set_wake`）、没有 per-line 优先级与亲和性（§4.21）。
+- **中断域只有线性一种**：`size ≤ 64`、没有 `xlate`/phandle、没有域树；`irq_domain_remove()`
+  返回 `int`（注销失败必须看得见）。desc 表 192 条是定长池，裸父线的临时 desc 在摘
+  处理器时回收 —— 反复加载/卸载控制器不会耗尽（§4.21）。
 - **`spi-nor-lite` 不是 MTD**：它只做 `jedec_id`/`status`/`partname` 三个只读属性，
   没有擦写、没有坏块、没有 `/dev/mtd*`——目的是验证"SPI 客户端经总线框架真的换到
   了字节"，不是替代 MTD 子系统。要 MTD 得先有 `mtd_info` 抽象，本层不欠这个。

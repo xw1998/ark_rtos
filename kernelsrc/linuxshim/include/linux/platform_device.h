@@ -24,6 +24,14 @@
 #define IORESOURCE_IRQ  0x00000400u
 #define IORESOURCE_IO   0x00000100u
 
+/* IRQ 资源的触发类型位（与 Linux 同值）。板级在资源上声明「这条线是低电平
+ * 触发」；`request_irq()` 上使能前会把它翻成 IRQ_TYPE_* 交给控制器的
+ * `irq_set_type`。没有这些位 = 触发类型由控制器/DT 决定，驱动不改。 */
+#define IORESOURCE_IRQ_HIGHEDGE   0x00000001u
+#define IORESOURCE_IRQ_LOWEDGE    0x00000008u
+#define IORESOURCE_IRQ_HIGHLEVEL  0x00000002u
+#define IORESOURCE_IRQ_LOWLEVEL   0x00000004u
+
 #define PLATFORM_DEVID_NONE (-1)
 #define PLATFORM_DEVID_AUTO (-2)
 

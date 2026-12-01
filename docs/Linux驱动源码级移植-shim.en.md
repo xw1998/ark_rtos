@@ -37,14 +37,25 @@ not driver-body changes. What a driver actually needs from the kernel is:
 | Transfer engine | `dma_request_chan` / `dmaengine_submit` / `dmaengine_terminate_*` | descriptors, cookies, queue and callbacks in the core; registers and cache upkeep on board ops (see 4.16) |
 | I2C bus | `i2c_add_adapter` / `i2c_transfer` / `i2c_smbus_*` | adapter/client/driver tables and the SMBus helpers in the core; register timing on the board's `master_xfer` (see 4.17) |
 | IOMMU | `iommu_domain_alloc` / `iommu_map` / `iommu_attach_device` | domains/device bindings/mapping ledger and validation in the core; page tables and TLB on board ops (see 4.18) |
+| GPIO interrupts | `gpiochip_irqchip_add` / `gpio_to_irq` / `irq_set_chained_handler_and_data` | linear `irq_domain` + `irq_chip` + flow handlers + chaining in the core; ICR/IMR/ISR bit layout on the board (see 4.21) |
 
 ## 2 Composition
 
 ```
-kernelsrc/linuxshim/include/linux/      23 thin headers, all self-written (no Linux source)
+kernelsrc/linuxshim/include/linux/      26 thin headers, all self-written (no Linux source)
+    types.h errno.h kernel.h io.h printk.h slab.h of.h device.h
+    platform_device.h module.h clk.h gpio.h gpio/driver.h gpio/consumer.h
+    interrupt.h irq.h irqdomain.h regmap.h pinctrl/consumer.h dma-mapping.h
+    sysfs.h debugfs.h dmaengine.h i2c.h iommu.h spi.h
 kernelsrc/include/arkrtos_ldrv.h        Ark-side ledger and entry points
-kernelsrc/src/arkrtos_ldrv.c            ~7400 lines: arena/devres/DT/platform/gpiolib/gpiod/regmap/pinctrl/dma/clk/irq/printf/sysfs/debugfs/dmaengine/i2c/iommu
-board/imx6ull_100ask/drvgpio_mxc.c     first Linux-style driver: i.MX6UL GPIO1..5 (board-level)
+kernelsrc/src/arkrtos_ldrv.c            ~8900 lines: arena/devres/DT/platform/gpiolib/gpiod/regmap/pinctrl/dma/clk/irq (incl. the linear domain and chaining)/printf/sysfs/debugfs/dmaengine/i2c/iommu/spi
+board/imx6ull_100ask/drvgpio_mxc.c      first Linux-style driver: i.MX6UL GPIO1..5 (board-level, incl. `irq_chip` and the chained handler)
+board/imx6ull_100ask/drvgpiokey.c       GPIO key client (`ark,gpio-key`; `gpiod_get` -> `request_irq`; board-level)
+board/imx6ull_100ask/drvi2c_imx.c       i.MX6UL I2C1 controller driver (polled, board-level)
+board/imx6ull_100ask/drvtmp105.c        TMP105 temperature client (sysfs attributes, board-level)
+board/imx6ull_100ask/drvspi_imx.c       i.MX6UL ECSPI4 controller driver (polled, board-level)
+board/imx6ull_100ask/drvspiflash.c      `spi-nor-lite` client (three read-only attributes, board-level)
+```
 
 **Why the chip driver is not under `kernelsrc/src/`**: every example Makefile picks up
 sources with `$(wildcard kernelsrc/src/*.c)`, so keeping it in the kernel core would mean
@@ -61,7 +72,6 @@ SoC means copying `board/imx6ull_100ask/drvgpio_mxc.c`, editing the register lay
 adding one line to the board Makefile's `SRCS_C` — the kernel does not change. The hook
 deliberately has **no weak default**: a missing driver must be a link error, not a silent
 `0 drivers` green. Gate `hw-decoupling` pins all three properties.
-```
 
 `module_platform_driver(x)` expands to a named registration function
 `arkrtos_ldrv_module_##x()` that `arkrtos_ldrv_init()`'s explicit table calls —
@@ -103,7 +113,13 @@ unregister`, `platform_get_resource`, `platform_get_irq`,
 `devm_kfree`/`devres_release_all`, `kmalloc/kzalloc/kfree`, `of_property_read_u32
 (_index)`/`of_property_read_bool`/`of_match_device`/`of_node_full_name`,
 `request_irq`/`request_threaded_irq`/`free_irq`/`enable_irq`/`disable_irq(_nosync)`/
-`irq_is_requested`/`devm_request_irq`/`devm_request_threaded_irq`, **shared lines**
+`irq_is_requested`/`devm_request_irq`/`devm_request_threaded_irq`, the **generic irq layer** `irq_chip`/`irq_data`/`irq_desc`/`irq_set_chip_and_handler`/`irq_set_chip_data`/
+`irq_get_irq_data`/`irq_set_irq_type`/`generic_handle_irq`/`handle_level_irq`/
+`handle_edge_irq`/`handle_simple_irq`/`irq_set_chained_handler_and_data`/
+`chained_irq_enter`/`chained_irq_exit`, the **linear interrupt domain**
+`irq_domain_add_linear`/`irq_domain_remove`/`irq_create_mapping`/`irq_find_mapping`,
+and the **gpio interrupt** wrappers `gpiochip_irqchip_add`/
+`gpiochip_set_chained_irqchip`/`gpiochip_irqchip_remove`/`gpiochip_get_data` (see 4.21), **shared lines**
 (`IRQF_SHARED`; the action chain is fanned out in this layer) and **threaded
 handlers** (`IRQF_ONESHOT`; the hard handler only queues, the board pumps the
 thread side — see 4.8), all on the `ARKRTOS_USE_IRQ` kernel interrupt core (see 4.2),
@@ -143,15 +159,14 @@ board, see 4.11),
 `printk`/`pr_*`/`dev_*`,
 `readl/writel/readb/writeb/setbits_le32/clrbits_le32`.
 
-**Explicit non-goals:** `.ko` loading / ELF relocation; irq-domain trees and
-affinity (the linear domain suffices, see `arkrtos_irq.h`); **this layer creates
-no threads** — scheduling a threaded bottom half is a board/app decision, the
-pump is called from the board (see 4.8); `gpio_to_irq` uses the chip callback when
-there is one and returns `-ENOSYS` without it (i.MX's gpio-mxc does install one:
-**merged interrupt number + line offset**, the base coming from the board's IRQ
-resource 66..70, the same numbering as the Linux DT; QEMU's `imx.gpio` does not
-model line triggering, so the *number* is checkable while the *edge delivery* is
-not);
+**Explicit non-goals:** `.ko` loading / ELF relocation; **irq-domain trees** in
+the interrupt subsystem (`irq_domain_add_tree`/`add_nomap`/`irq_domain_xlate_*`:
+without a phandle there is no translation input), interrupt affinity / priority
+inheritance, and the power-management semantics of `irq_set_wake`; only the
+**linear domain** plus chaining is implemented (see 4.21). `gpio_to_irq` on a
+controller with no irqchip returns `-ENOSYS` and never guesses a number;
+**this layer creates no threads** — scheduling a threaded bottom half is a board
+decision, the pump is called from the board (see 4.8);
 IOMMU's **page-table and TLB side** (domains, device binding, the mapping
 ledger and validation exist in the core, see 4.18), and dmaengine's **controller
 driver**
@@ -1082,6 +1097,183 @@ real silicon):
    requests outright via `bits_per_word_mask = SPI_BPW_MASK(8)` instead of
    letting them run as two 8-bit transfers.
 
+### 4.21 GPIO interrupts: linear domain + `irq_chip` + chaining, nothing skipped
+
+```c
+/* controller side (who gets programmed) */
+int  irq_set_chip_and_handler (unsigned int virq, struct irq_chip *chip,
+                               irq_flow_handler_t handle);
+void irq_set_chip_data (unsigned int virq, void *data);
+struct irq_data *irq_get_irq_data (unsigned int virq);
+int  irq_set_irq_type (unsigned int virq, unsigned int type);   /* 0 / -ENXIO / negative */
+void generic_handle_irq (unsigned int virq);
+void handle_level_irq / handle_edge_irq / handle_simple_irq (struct irq_desc *);
+
+/* domain (the hwirq <-> virq translation table) */
+struct irq_domain *irq_domain_add_linear (struct device_node *, unsigned int size,
+                                          const struct irq_domain_ops *, void *host);
+int           irq_domain_remove (struct irq_domain *);
+unsigned int  irq_create_mapping / irq_find_mapping (struct irq_domain *, irq_hw_number_t);
+
+/* chaining (parent line -> child controller) */
+int  irq_set_chained_handler_and_data (unsigned int parent, irq_flow_handler_t, void *);
+void chained_irq_enter / chained_irq_exit (struct irq_chip *, struct irq_desc *);
+
+/* the gpio-layer wrappers (same names and signatures as Linux) */
+int  gpiochip_irqchip_add (struct gpio_chip *, struct irq_chip *, unsigned int first_irq,
+                           irq_flow_handler_t, unsigned int default_type);
+int  gpiochip_set_chained_irqchip (struct gpio_chip *, struct irq_chip *,
+                                   unsigned int parent_irq, irq_flow_handler_t);
+void gpiochip_irqchip_remove (struct gpio_chip *);
+void *gpiochip_get_data (struct gpio_chip *);
+```
+
+**Why this whole layer is required**: the `request_irq()` layer (§4.2/§4.8)
+answers "who wants this line" — it hangs the handler on a line number in the
+**kernel interrupt ledger** (`arkrtos_irq.h`). A GPIO controller then has 32
+child lines, and the driver wants "when pin 8 has an event, run my handler".
+Three things are missing in between: **number translation** (hwirq 8 → one
+globally unique virq), **controller programming** (mask / ack / trigger type),
+and **event-flow semantics** (mask first or ack first). Without any one of them
+a driver can only use the pin number as a line number — precisely the previous
+driver's mistake: `to_irq = merged interrupt number + offset`, where bank0's
+66..97 and bank1's 67..98 overlap directly and two banks fight over the same
+number on the non-zero entries (QEMU only read the number back then, so it
+"looked right"). This section adds those three pieces and lets five controllers
+really take interrupts at the same time.
+
+**Where the numbering comes from (domain arithmetic)**:
+
+- The kernel ledger's own body (the GIC) occupies `0..N-1` (`N=160` on the A7
+  build); domains carve blocks **sequentially upward** from
+  `ARKRTOS_IRQ_DOMAIN_BASE` (default **160**), each domain taking `size` lines,
+  with `virq = base + hwirq`.
+- Carving is **monotonic**: a removed domain does not give its numbers back.
+  Reusing the virqs of a removed domain turns "the previous driver forgot
+  `free_irq()`" into "the new driver's handler gets called by the old
+  interrupt" — that kind of bug looks like randomness in a log and is not worth
+  saving a few numbers.
+- 5 GPIOs × 32 lines = **160 domain lines**, virq **160..319**; the `zero`-based
+  numbering lands exactly on `ARKRTOS_IRQ_MAX=320`. Readout: `to_irq=165 /
+  to_irq_b1=197 / to_irq_end=319` (bank0 line 5, bank1 line 5, bank4 line 31).
+- **All 32 mappings are created when the domain is built** (Linux creates them
+  lazily). This layer has no lazy "virq → desc" path, and `gpio_to_irq()` must
+  answer at any moment; a static 32 × 5 ledger is cheaper than a runtime failure
+  path. The desc table is 192 entries = 160 domain lines + 2 parent lines (the
+  merged low/high 16-line interrupts) × 5 = 170, rounded up
+  (`ARK_LDRV_IRQ_DESC_MAX`, overridable per board with `-D`; when the table is
+  full `irq_set_chip_and_handler()` returns `-ENOMEM` instead of silently
+  dropping the line).
+
+**How an event travels (one real dispatch)**:
+
+```
+GIC receives GPIO1's merged interrupt (INTID 98)
+  -> the port's exception exit arkrtos_irq_dispatch(98)
+    -> the ledger finds the handler = ldrv_irq_chained_adapter (installed at parent attach)
+      -> desc[98].handle_irq = mxc_gpio_irq_handler (board, drvgpio_mxc.c)
+        -> pending = ISR & IMR; one bit at a time via __ffs
+          -> generic_handle_irq(irq_find_mapping(domain, 8)) = virq 168
+            -> desc[168].handle_irq = handle_level_irq
+              -> chip->irq_mask (clear IMR bit8) -> chip->irq_ack (write 1 to ISR)
+              -> ledger dispatch(168) -> fan out the action chain (the gpio-key handler)
+              -> on exit: if not software-disabled, chip->irq_unmask (set IMR bit8)
+```
+
+Each of the three stages keeps its own ledger and the gate checks them
+separately: `generic=2` (`generic_handle_irq` was called twice), `chained=2`
+(the parent handler ran twice), and `count1/count2` (the client handler really
+ran twice) — checking only one of them can be fooled by "just call the function
+once directly".
+
+**Flow semantics (three flow handlers, never mix them)**:
+
+- `handle_level_irq`: **mask → ack → run handler → unmask**. A level line that is
+  not masked first is asserted again before the handler finishes (QEMU's ISR
+  only sets, never clears, so there it shows up as "re-armed immediately"; the
+  same holds on real silicon).
+- `handle_edge_irq`: **ack → run handler**. The ack comes before the work, so an
+  edge arriving during the handler is cleared along with the original one.
+- `handle_simple_irq`: just run, with no ordering assumption (for controllers
+  that guarantee their own non-reentrancy).
+- **Exit guard**: a handler that calls `disable_irq_nosync()` (every level-
+  triggered key driver does, see `board/imx6ull_100ask/drvgpiokey.c`) must stay
+  masked. The flow handler's exit path consults `arkrtos_irq_is_masked()` — the
+  **software disable bit**, not the hardware state in `irq_data`; using the
+  hardware state would re-open the line the handler just closed while the level
+  is still asserted, which is a livelock.
+- **The two acks are not a duplicate**: the flow handler acks (Linux semantics:
+  clear the pending bit before running) *and* the kernel core acks once more
+  before `dispatch()` returns (the core cannot assume a flow handler exists — an
+  unclaimed line still has to be acknowledged). Re-writing a write-1-to-clear
+  register is harmless.
+
+**The board side (`board/imx6ull_100ask/drvgpio_mxc.c`) only touches
+registers**:
+
+- `irq_chip` = the four callbacks `mask/unmask/ack/set_type`, all computing the
+  two ICR1/ICR2 bits, the one IMR/ISR bit and the `EDGE_SEL` override bit from
+  the `hwirq` in `irq_data`.
+- The order inside `set_irq_type()` is hard: **write ICR first, then write ISR to
+  clear the stale pending bit**. QEMU's `imx_gpio_set_int_line()` only sets,
+  never clears, so clearing before programming ICR would re-light the old level;
+  for a level line, the moment ISR is written is also the moment the new
+  configuration arms (a low level sets immediately, a high level clears
+  immediately).
+- `to_irq` goes through the domain (`irq_find_mapping`), not through addition.
+- The parent-line handler `mxc_gpio_irq_handler()` has the same shape as Linux's
+  `mxc_gpio_irq_handler`: `chained_irq_enter` → read `ISR & IMR` → one
+  `generic_handle_irq` per bit → `chained_irq_exit`. It scans all 32 bits, so
+  the hardware split of "low 16 lines on irq[0], high 16 on irq[1]" does not
+  need to appear in the handler.
+- The client `board/imx6ull_100ask/drvgpiokey.c` (`compatible = "ark,gpio-key"`)
+  is organised the way Linux `gpio-keys` is: `gpiod_get` → `gpiod_to_irq` →
+  `request_irq`, and the handler calls `disable_irq_nosync()` and sets
+  `need_rearm`, with the demo re-arming it.
+
+**Six measured boundaries (QEMU `mcimx6ul-evk`)**:
+
+1. **`imx_gpio_set_int_line()` has `if (!extract32(s->gdir, line, 1)) return;`**:
+   the model only evaluates an interrupt when GDIR=1, and on real silicon
+   GDIR=1 means **output** — the opposite of "only inputs report". So the demo's
+   level source uses `gpio_direction_output(gpio, 0)` (the chip pulls itself low):
+   that satisfies both the model's guard and the silicon's electrical reality
+   (ICR looks only at the level). The driver comment states that on real
+   hardware it should be `direction_input`; narrowing the unit under test to the
+   "interrupt chain" is the boundary, not writing the driver backwards to please
+   the model.
+2. **The ISR only sets, never clears**: after `ack` writes 1, the model re-sets
+   immediately while the level still holds. Convergence comes from
+   `handle_level_irq`'s "mask first, then ack", not from "writing ISR a few more
+   times".
+3. **The GIC's external inputs are flat INTIDs**: `imx6ul`'s `98+2n` already
+   includes the SPI offset of 32 (GPIO1_LOW_IRQ=66 → INTID 98). Adding another
+   32 to a "SPI number" elsewhere is off by 32 across the board.
+4. **`GICD_ISENABLER`/`IGROUPR` are one word per 32 lines** (a real bug, fixed
+   this round): the port used to write word 0 only, so no line with INTID ≥ 32
+   (every GPIO merged interrupt is in 98..108) was ever really enabled — the
+   symptom is highly deceptive: `arkrtos_irq_dispatch(98)` works when called
+   directly, yet the machine never gets there. The readout `gic_enab98=1` is the
+   evidence for this fix (reading `0x00A01000+0x100+12`).
+5. **`gic_pend98=0` after the handler has run**: the level line was acknowledged
+   and IMR is closed, so the model no longer pends it. The same readout proves
+   both "the child line really finished its ack" and "the parent line left no
+   pending bit".
+6. **The edge type cannot be verified**: the model's `EDGE_SEL`/edge bits
+   produce no events (there is no programmable level-transition source), so this
+   build verifies the level chain only; the edge path (`handle_edge_irq` +
+   `EDGE_SEL`) is verified semantically in the host tests and on silicon later.
+
+**Differences from Linux (all stated)**: the domain is linear only, `size ≤ 64`
+(one word of bitmap), and `revmap` goes one way; `irq_domain_remove()` returns
+`int` (Linux returns `void`) because a failed unregister must be visible —
+silently failing lets a new domain collide with an old desc when it reuses the
+old virqs; if a chained parent line is a bare line (no domain, no `irq_chip`),
+detaching the handler **returns that temporary desc to the pool** (Linux's desc
+table is permanent; this layer's is a fixed pool of 192, and repeatedly
+loading/unloading controllers would exhaust it); there is no `pinctrl` wake
+configuration, no `IRQF_NO_AUTOEN`, and no per-line priority.
+
 ## 5 Switch and build
 
 `ARKRTOS_USE_LINUX_DRV`, default **0** (`arkrtos_features.h` + `Kconfig.features`).
@@ -1107,20 +1299,30 @@ make -f example/qemu_imx6ull_ark/Makefile LDRV=1 LDRVFS=1 BUILD=build/qemu_imx6u
 ## 6 QEMU readout (`mcimx6ul-evk`, LDRV=1)
 
 ```
-imx6ul-gpio.0: imx6ul-gpio base=0x209c000 ngpio=32 irq=66 gdir=0x00000000 dr=0x00000000 psr=0x00000000
-... gpio.1..4 likewise (base 0x20a0000/0x20a4000/0x20a8000/0x20ac000, irq 67/68/69/70)
+imx6ul-gpio.0: imx6ul-gpio base=0x209c000 ngpio=32 irq=98 irq_hi=99 gdir=0x00000000 dr=0x00000000 psr=0x00000000
+... imx6ul-gpio.1..4 同构（base 0x20a0000/0x20a4000/0x20a8000/0x20ac000，irq 100/102/104/106，irq_hi 各 +1）
+ark-gpio-key.0: gpio-key gpio=8 virq=168 level=low(片上输出低)
 ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [ldrv] ark-ldrv-probe-fail: probe failed rc=-5
-[LDRV] bus devices=8 probed=7 failed=1
+[LDRV] init=0
+[LDRV] bus devices=9 probed=8 failed=1
 [LDRV] valid 0=1 31=1 32=1 159=1 160=0
-[LDRV] regs out1 gdir=00000020 dr=00000020 psr=00000000
+[LDRV] req=0
+[LDRV] out1=0
+[LDRV] regs out1 gdir=00000120 dr=00000020 psr=00000000
+[LDRV] get1=1
+[LDRV] regs set0 gdir=00000120 dr=00000000 psr=00000000
+[LDRV] get0=0
+[LDRV] in=0
+[LDRV] dir_in=1
 [LDRV] req_dup=-16
 [LDRV] req_bad=-22
 [LDRV] noreq=-1
-[LDRV] to_irq=71
-[LDRV] to_irq_b1=72
-[LDRV] to_irq_end=101
-[LDRV] stats devices=8 drivers=4 probed=7 failed=1 chips=5 gpios=160 requests=0 heap_used=488 peak=528 fail=0 devres=12
+[LDRV] to_irq=165
+[LDRV] to_irq_b1=197
+[LDRV] to_irq_end=319
+[LDRV] regs after-free gdir=00000100 dr=00000000 psr=00000000
+[LDRV] stats devices=9 drivers=5 probed=8 failed=1 chips=5 gpios=160 requests=1 heap_used=688 peak=728 fail=0 devres=12
 [LDRV] PASS
 [GPIOD] count_null=1
 [GPIOD] count_reset=1
@@ -1131,12 +1333,12 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [GPIOD] out_low_logic=0
 [GPIOD] set1_raw=0
 [GPIOD] set1_logic=1
-[GPIOD] to_irq=73
+[GPIOD] to_irq=167
 [GPIOD] noent=-2
-[GPIOD] requests_after_put=0
+[GPIOD] requests_after_put=1
 [GPIOD] devm_err=0
-[GPIOD] devm_requests=1
-[GPIOD] devm_after_release=0
+[GPIOD] devm_requests=2
+[GPIOD] devm_after_release=1
 [GPIOD] PASS
 [REGMAP] init_err=0
 [REGMAP] read_gdir=0
@@ -1247,6 +1449,34 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [DMAMASK] dmam_release_forced=1
 [DMAMASK] dmam_release_free=1
 [DMAMASK] PASS
+[GPIOARR] count=2
+[GPIOARR] ndescs=2
+[GPIOARR] desc0_low=0
+[GPIOARR] desc1_low=1
+[GPIOARR] requests=3
+[GPIOARR] after_put=1
+[GPIOARR] bad=-19
+[GPIOARR] bad_left=1
+[GPIOARR] PASS
+[DEBOUNCE] nohook=-95
+[DEBOUNCE] hook_rc=0
+[DEBOUNCE] hook_gpio=6
+[DEBOUNCE] hook_usec=1000
+[DEBOUNCE] calls=1
+[DEBOUNCE] off_rc=0
+[DEBOUNCE] off_usec=0
+[DEBOUNCE] unhook=-95
+[DEBOUNCE] PASS
+[HOG] add=0
+[HOG] requests=3
+[HOG] gdir2=0
+[HOG] dr2=1
+[HOG] dr5=0
+[HOG] after_remove=1
+[HOG] oob=-22
+[HOG] oob_left=1
+[HOG] oob_valid=0
+[HOG] PASS
 [IRQSHARE] req_a=0
 [IRQSHARE] req_b=0
 [IRQSHARE] a=1
@@ -1325,20 +1555,23 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [SPI] PASS
 ```
 
-`devres=10` (not 11) proves the failed probe's single allocation was unwound;
-`psr=0` is the measured QEMU boundary from §3.1. The `irq=66` … `irq=70` fields
-are the five merged GPIO interrupts taken from the board's IRQ resource (RM table
-3-2, same as the Linux DT), not constants in the driver; `to_irq=71` /
-`to_irq_b1=72` / `to_irq_end=101` show `gpio_to_irq` = that bank's merged number
-+ line offset (bank0 line 5, bank1 line 5, last line of bank4 line 31), and
-`[GPIOD] to_irq=73` shows a descriptor resolving through its own chip (bank0
-line 7 → 66+7). The *triggering* itself is not wired yet — see §4. In the `[GPIOD]` block,
+`devres=12` (not 13) proves the failed probe's single allocation was unwound;
+`psr=0` is the measured QEMU boundary from §3.1. The `irq=98 irq_hi=99` … `irq=106
+irq_hi=107` fields are the five GPIO banks' two merged interrupts (low/high 16
+lines) taken from the board's IRQ resources (RM table 3-2, same as the Linux DT),
+not constants in the driver; these are **flat INTIDs** (the SPI offset 32 is
+already folded in) and the driver only logs them. `to_irq=165` / `to_irq_b1=197` /
+`to_irq_end=319` show `gpio_to_irq` resolving through a **linear irq_domain**
+(base 160 + bank × 32 + line offset: bank0 line 5, bank1 line 5, last line of
+bank4 line 31), and `[GPIOD] to_irq=167` shows a descriptor resolving through its
+own chip's domain (bank0 line 7 → 160+7). The triggering side is wired too: see
+the `[GPIOIRQ]` group below and §4.21. In the `[GPIOD]` block,
 `lo_active_low=1` shows polarity came from the second cell (`7,1`), not from a
 driver guess; `out_low_raw=1`/`out_low_logic=0` and `set1_raw=0`/`set1_logic=1`
 show logical and physical levels stay opposite on an active-low line;
-`noent=-2` is `-ENOENT` rather than NULL; `requests_after_put=0` and
-`devm_after_release=0` show gpiod shares the ledger and devm release drops the
-line. In the `[REGMAP]` block, `gdir_bit5_set=32` shows write-through (no
+`noent=-2` is `-ENOENT` rather than NULL; `requests_after_put=1` and
+`devm_after_release=1` show gpiod shares the ledger with the resident gpio-key
+line and both put/release drop only their own line. In the `[REGMAP]` block, `gdir_bit5_set=32` shows write-through (no
 register cache), `gdir_bit5_clr=0` shows `update_bits` touches only masked bits,
 `oob=-5` shows an out-of-range register number is `-EIO` instead of reaching
 hardware, and `devm_used=1`/`devm_after=0` show the devm map lives in `res[]`
@@ -1367,16 +1600,16 @@ steps touch mapped segments only; `unmap=2`/`left=0` show unmapping dispatches
 only for mapped segments and clears their `dma_length`; and `rollback=0`/
 `rollback_unmap=1` show the third segment (over the size cap) unwinds the whole
 table — return 0 and the already-mapped segment is released, nothing leaked.
-In the `[GPIOARR]` block, `ndescs=2`/`requests=2` show `gpios = <6 0; 7 1>` is
-fetched in one shot, `bad=-19`/`bad_left=0` show the second cell (999) is out of
-range and the first line is unwound anyway, and `after_put=0` shows
-`gpiod_put_array` shares the ledger. In `[DEBOUNCE]`, `nohook=-95` and
+In the `[GPIOARR]` block, `ndescs=2`/`requests=3` show `gpios = <6 0; 7 1>` is
+fetched in one shot, `bad=-19`/`bad_left=1` show the second cell (999) is out of
+range and the first line is unwound anyway, and `after_put=1` shows
+`gpiod_put_array` only drops its own lines (the gpio-key line stays). In `[DEBOUNCE]`, `nohook=-95` and
 `unhook=-95` show `-ENOTSUP` without a board hook, `hook_gpio=6`/`hook_usec=1000`
 show the hook receives the descriptor's gpio and microseconds, and `off_usec=0`
-shows `usec == 0` disables. In `[HOG]`, `requests=2`/`dr5=0` show automatic
+shows `usec == 0` disables. In `[HOG]`, `requests=3`/`dr5=0` show automatic
 request plus active-low inversion of `output-high` into raw 0, `gdir2=0`/`dr2=1`
-show offset 2 locked as output driving high, `after_remove=0` shows chip removal
-clears the ledger, and `oob=-22`/`oob_left=0`/`oob_valid=0` show a bad offset
+show offset 2 locked as output driving high, `after_remove=1` shows chip removal
+drops its own three, and `oob=-22`/`oob_left=1`/`oob_valid=0` show a bad offset
 rolls the whole chip registration back.
 In `[IRQSHARE]`, `a=1`/`b=1`/`wrong=0` show one real GIC injection calls both
 actions (A answering `IRQ_NONE` does not stop B) with the right arguments, and
@@ -1469,12 +1702,51 @@ handing every prepared descriptor back (so a new prep works afterwards); and
 `stats_ok=0`/`stats_releases=2`/`unregister=0`/`stats_cleared=0` show the ledger is
 readable, releases are counted, unregister succeeds and clears the ledger.
 
+### The GPIO interrupt-chain group (`[GPIOIRQ]`, see §4.21)
+
+```
+[GPIOIRQ] regs before icr1=00000000 icr2=00000000 imr=00000000 isr=000001E0
+[GPIOIRQ] gic_pend98=0
+[GPIOIRQ] gic_enab98=1
+[GPIOIRQ] gpio=8
+[GPIOIRQ] virq=168
+[GPIOIRQ] virq_base=160
+[GPIOIRQ] count1=1
+[GPIOIRQ] need_rearm1=1
+[GPIOIRQ] regs after1 icr1=00000000 icr2=00000000 imr=00000000 isr=000001E0
+[GPIOIRQ] rearm=0
+[GPIOIRQ] count2=2
+[GPIOIRQ] need_rearm2=1
+[GPIOIRQ] regs after2 icr1=00000000 icr2=00000000 imr=00000000 isr=000001C0
+[GPIOIRQ] domains=5
+[GPIOIRQ] maps=160
+[GPIOIRQ] descs=170
+[GPIOIRQ] generic=2
+[GPIOIRQ] chained=2
+[GPIOIRQ] bad=0
+[GPIOIRQ] type_missing=0
+[GPIOIRQ] PASS
+```
+
+| Readout | What it proves |
+|---|---|
+| `regs before ... isr=000001E0` | `IMR=0` (no line enabled) yet `ISR` already has pending bits: they were set the moment `ICR` was programmed — the order must be "program type first, enable after" |
+| `gic_enab98=1` | merged INTID 98 really is enabled in the GIC (`ISENABLER` word 3, not word 0); the previous port wrote word 0 only, so this line could never arrive |
+| `gic_pend98=0` | no pending left on the parent after the handler ran: the child was acknowledged and `IMR` is closed, so the merged line no longer asserts |
+| `gpio=8 virq=168 virq_base=160` | the client gets "domain base + line offset", not "merged irq + offset" |
+| `count1=1 need_rearm1=1` | one level event really reached the client handler, which disabled its own line |
+| `rearm=0` → `count2=2` | after the three-step rearm (high → low → `enable_irq`) the second event arrives too — proof it is not the echo of the first one |
+| `regs after2 ... imr=00000000` | after the second event the line is closed again (the handler disabled itself), not auto-unmasked into a livelock |
+| `domains=5 maps=160 descs=170` | five domains × 32 mappings built; descs = 160 domain lines + 10 parent lines |
+| `generic=2 chained=2` | the event really went through "parent handler → `generic_handle_irq` → flow handler", not a direct call to the client |
+| `bad=0 type_missing=0` | no bad calls, and `IRQF_TRIGGER_LOW` really reached `ICR` (it did not take the "controller cannot set type" path) |
+
 ### The extra `LDRVFS=1` group (same kernel, the `/sys` ledger)
 
 ```
 [LDRVFS] vfs_init=0
 [LDRVFS] root_count=2 root_dirs=2 root_devices=1 root_kernel=1 stale_dev=0
-[LDRVFS] dev_is_dir=8
+[LDRVFS] dev_is_dir=9
 [LDRVFS] add_rw=0 add_ro=0 probe_dir=1 attr_count=2 attr_files=2 attr_val=1
 [LDRVFS] val_len=2 val_read=1 val_write=2 val_word=61 val_readback=1
 [LDRVFS] ro_write=-9 noent=-1 open_dir=-1
@@ -1490,7 +1762,7 @@ matches line by line.)
 - `stale_dev=0`: the tmp105 client unregistered inside `i2c_demo()` is **no
   longer** under `/sys/devices` — the owner entry is dropped as soon as the last
   attribute goes, so no empty shell device is left behind.
-- `dev_is_dir=8`: all 8 entries under `/sys/devices` are directories
+- `dev_is_dir=9`: all 9 entries under `/sys/devices` are directories
   (`value == count`, matching the platform device table).
 - `val_word=61`: writing `a\n` reaches `store` as `a` (`0x61`) — one trailing
   newline is eaten.
@@ -1511,7 +1783,7 @@ independent proofs that the switch really compiles the code out.
 
 Four parts, all required: (1) `LDRV=0` has **zero** shim symbols under `nm`;
 (2) switch default 0 consistent between `features.h` and `Kconfig`; (3) host test
-`test_ldrv_host.c` — **1532** assertions across arena/devres/device-tree/platform/
+`test_ldrv_host.c` — **1579** assertions across arena/devres/device-tree/platform/
 gpiolib/gpiod/interrupt/printf/regmap/pinctrl/dma/scatterlist/dma-pool/dma-mask/
 clk/sysfs/debugfs/dmaengine/i2c/spi/iommu/gpiod-array/shared-irq/threaded-irq; (4) QEMU line-by-line reconciliation — 5 controller bases derived
 from `IMX6UL_GPIO_BASE(n)`/`IMX6UL_GPIO_NUM`, lines-per-controller from
@@ -1519,18 +1791,18 @@ from `IMX6UL_GPIO_BASE(n)`/`IMX6UL_GPIO_NUM`, lines-per-controller from
 hard-coded constants), with every `gpio_to_irq` expectation recomputed from that
 numbering and the legacy `no interrupt described` degradation asserted absent;
 plus the negative probe `rc=-5`,
-gpiolib readouts, the `heap_used=488 peak=528 devres=12` ledger, 27 `[I2C]` + 15 `[GPIOD]` +
+gpiolib readouts, the `heap_used=688 peak=728 devres=12` ledger, 27 `[I2C]` + 15 `[GPIOD]` +
 11 `[REGMAP]` + 14 `[PINCTRL]` + 16 `[DMA]` + 17 `[SG]` + 29 `[DMAPOOL]` +
 21 `[DMAMASK]` + 36 `[SPI]` + 9 `[GPIOARR]` + 9 `[DEBOUNCE]` + 10 `[HOG]` + 7 `[IRQSHARE]` +
 11 `[IRQTHREAD]` + 19 `[CLK]` + 49 `[SYSFS]` + 34 `[DBGFS]` + 36 `[DMAENG]` +
-44 `[IOMMU]`
-readouts and all twenty `PASS` lines,
+44 `[IOMMU]` + 21 `[GPIOIRQ]`
+readouts and all twenty-two `PASS` lines,
 with no
 `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`. The **same kernel is then rebuilt with
 `LDRVFS=1`**, a second QEMU run checks 34 `[LDRVFS]` lines plus `[LDRVFS] PASS`
 line by line (the group above must stay byte-identical), and any `[LDRVFS]` line
 in the `LDRVFS=0` run is a failure. The gate carries a `self_check()` that
-fails if any of 181 bad-log mutations goes uncaught (including a channel handed
+fails if any of 196 bad-log mutations goes uncaught (including a channel handed
 out with no engine, the same channel handed out twice, cookies not starting at 1,
 a submission not in flight, a completion not reported, a memcpy that moved
 nothing, an invented in-flight residue, sg segments overwriting each other, a
@@ -1612,15 +1884,50 @@ comma-splitting `compatible`; writing 0x24 (DR_SET does not exist here, window i
 `get_direction` semantics; `%08lx` printed verbatim before the formatter rewrite;
 a regmap probe on DR (QEMU mixes GDIR/PSR into DR reads, so GDIR is used).
 
+Three more from the GPIO interrupt chain:
+
+9. **The GIC was enabled in word 0 only** — every line with INTID ≥ 32 (the GPIO
+   merged interrupts sit in 98..108) had never really been enabled. The symptom
+   is highly deceptive: `arkrtos_irq_dispatch(98)` works when called directly,
+   yet the machine never gets there. `GICD_ISENABLER`/`IGROUPR`/`ICENABLER`/
+   `ISPENDR` are all **one word per 32 lines**, indexed by `INTID/32` (4.21).
+10. **`[IRQ] handled` used an absolute value as the criterion** — the GPIO demo
+    also counts through `generic_handle_irq`, so the absolute number went from 4
+    to 8 and the check went red on the spot. Changed to a **baseline-relative
+    delta** (`hdelta=`); instrumentation must not report a leak just because a
+    resident consumer appeared (6).
+11. **Neither the chained parent desc nor the fake parent controller was given
+    back** — the host test's trailing `arkrtos_irq_reset()` refused with `-5`
+    (STATE), one test case away from the real leak. Both were fixed: the bare
+    parent's temporary desc is returned to the pool when the handler is
+    detached, and the fake parent controller is explicitly
+    `arkrtos_irq_chip_unregister()`ed; `arkrtos_ldrv_reset()` also resets the
+    interrupt request ledger (refusing with a guard while live actions exist).
+
 ## 9 Boundaries and follow-ups
 
-QEMU's `imx.gpio` has only a 0x20-byte window, no DR_SET, does not feed output
-back into PSR, and implements no interrupts — all measured facts the gate judges
-against; reconfirm DR readback and the IRQ path on silicon. The ported controllers
-and clients so far are `gpio-mxc` (section 3), `i2c-imx` + `tmp105` (4.17) and
-`imx-ecspi` + `spi-nor-lite` (4.20); each new bus only needs its own shim
-(`i2c_adapter`/`spi_controller`), never a framework or driver change. uart and the
-remaining SoC drivers are tracked in `docs/欠账盘点.md`.
+- **Emulation boundaries**: QEMU's `imx.gpio` has only a 0x20-byte window, no
+  DR_SET, does not feed output back into PSR, and evaluates a line interrupt
+  only when **GDIR=1** (the opposite of real silicon's "only inputs report"), so
+  the demo uses `gpio_direction_output(pin, 0)` as the on-chip level source
+  (4.21). These are measured facts and the gate judges against them; on silicon,
+  re-confirm DR readback, the `direction_input` interrupt path, and edge
+  triggering.
+- **Controllers and clients in place**: `gpio-mxc` (section 3), `i2c-imx` +
+  `tmp105` (4.17) and `imx-ecspi` + `spi-nor-lite` (4.20) are this batch, proving
+  "Linux style really lands"; each new bus only needs its own shim
+  (`i2c_adapter`/`spi_controller`), never a framework or driver change. uart and
+  the remaining SoC drivers are tracked in `docs/欠账盘点.md`.
+- **The GPIO interrupt chain verifies the level path only**: QEMU's `imx.gpio`
+  has no programmable level-transition source, so the edge type (`EDGE_SEL` +
+  `handle_edge_irq`) is verified semantically in the host tests and on silicon
+  later; there is no `pinctrl` wake configuration (`irq_set_wake`) and no
+  per-line priority or affinity (4.21).
+- **There is one kind of interrupt domain, linear**: `size ≤ 64`, no `xlate` /
+  phandle, no domain tree; `irq_domain_remove()` returns `int` (a failed
+  unregister must be visible). The desc table is a fixed pool of 192, and a bare
+  parent line's temporary desc is recycled when the handler is detached —
+  repeatedly loading/unloading controllers does not exhaust it (4.21).
 
 - **SPI is 8-bit only**: `bits_per_word_mask = SPI_BPW_MASK(8)`, so a 16-bit
   request is rejected with `-EOPNOTSUPP` at device registration / segment check.

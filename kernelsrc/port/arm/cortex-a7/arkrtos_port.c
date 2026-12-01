@@ -2247,8 +2247,13 @@ static void a7_gic_enable_irq(uint32 irq)
     uint32 word = irq >> 5;
     uint32 sh = (irq & 31u) * 2u;
 
-    /* 显式 group0：QEMU 模型不投递 group1（实测 IAR 回 1022）。 */
-    A7_GICD_IGROUPR &= ~bit;
+    /* 显式 group0：QEMU 模型不投递 group1（实测 IAR 回 1022）。
+     * **必须带 word 偏移**：IGROUPR/ISENABLER 都是「每 32 条中断一个字」的
+     * 数组，不带偏移就永远只改 0..31。此前这条线只走过 SGI（0..15）和
+     * PPI（29/30），全在 word 0，所以漏写偏移一直没暴露；接上 GPIO 合并线
+     * （SPI 66 → INTID 98，word 3）后症状是"硬件已挂起（ISPENDR=1）却永远
+     * 不进处理器（ISENABLER=0）"。 */
+    (&A7_GICD_IGROUPR)[word] &= ~bit;
 
     /* ICFGR 每中断两位：0b00 = 电平触发。QEMU 复位值是 0xAAAAAAAA
      * （全边沿），不显式清掉的话电平型定时器只在第一次下降沿被看见。 */
@@ -2274,8 +2279,7 @@ static void a7_gic_enable_irq(uint32 irq)
         p_tgt[irq] = 0x01u;
     }
 
-    (void)word;
-    A7_GICD_ISENABLER = bit;    /* ISENABLER[n] = 1 即使能 */
+    (&A7_GICD_ISENABLER)[word] = bit;    /* ISENABLER[word] = 1 即使能 */
     __asm__ volatile("dsb" ::: "memory");
 }
 
@@ -2292,6 +2296,7 @@ static void a7_gic_enable_irq(uint32 irq)
 static int32 a7_gic_irq_set_enabled(uint32 irq, int32 on)
 {
     uint32 bit = 1u << (irq & 31u);
+    uint32 word = irq >> 5;
 
     if(on != 0)
     {
@@ -2299,7 +2304,8 @@ static int32 a7_gic_irq_set_enabled(uint32 irq, int32 on)
     }
     else
     {
-        A7_GICD_ICENABLER = bit;
+        /* 同 enable：ICENABLER 也是数组，不带偏移只关得掉 0..31。 */
+        (&A7_GICD_ICENABLER)[word] = bit;
         __asm__ volatile("dsb" ::: "memory");
     }
     return 0;

@@ -11366,7 +11366,7 @@ QEMU-A7-KERNEL-GATE OK (kernel bring-up + user mode on mcimx6ul-evk)
 
 ```
 [a7] irq core rc=0 lines=160
-[IRQ] core max=160 attach=0
+[IRQ] core max=320 attach=0
 [IRQ] raise hits=1 arg=1 last=3
 [IRQ] again hits=2
 [IRQ] sgi_rao_wi disable=0 masked=1 hits=3
@@ -11380,6 +11380,9 @@ QEMU-A7-KERNEL-GATE OK (kernel bring-up + user mode on mcimx6ul-evk)
 
 - `hits` 从 1 到 4 是**处理器真的被中断调用过四次**（两次投递 + 屏蔽后一次 + 重新
   使能后一次），参数 `arg=1 last=3` 证明 `irq` 与 `void *arg` 都没串；
+- `core max=320`：内核账本容量 = GIC 的 160 条（`A7_GIC_IRQ_LINES`）+ 线性 irq
+  domain 的 160 条（`ARKRTOS_IRQ_DOMAIN_BASE=160` 起，5 路 GPIO × 32 条）；GIC 自己
+  仍是 `lines=160`（见上一行 `[a7] irq core rc=0 lines=160`）；
 - `over_enable=4294967291` = `(uint32)-5`：多使能一次的返回码是 `ERR_STATE`，不是
   静默变成负数计数器；
 - `neg` 三个数分别是 `-2`（越界）/ `-1`（空处理器）/ `-5`（线未挂）；

@@ -28,6 +28,8 @@
 #include <linux/platform_device.h>
 #include <linux/gpio.h>
 #include <linux/gpio/driver.h>
+#include <linux/irq.h>
+#include <linux/irqdomain.h>
 #include <linux/clk.h>
 #include <linux/module.h>
 #include <linux/interrupt.h>
@@ -46,6 +48,9 @@
 #include <stdarg.h>
 
 /* 前置声明：reset() 在文件前部就要查设备表，定义在后面。 */
+/* 中断域计数器：request_threaded_irq 在节八就用到触发类型计数，
+ * 定义写在节八点五（tentative definition，与下面的定义合为一处）。 */
+static u32 s_irq_type_missing;
 static uint32 s_devices_used(void);
 /* 属性表的卸载在 devres 回卷里最先跑，实现放在文末第十节（同 pool 的做法）。 */
 static void ldrv_sysfs_release(struct device *dev);
@@ -62,6 +67,10 @@ void arkrtos_ldrv_i2c_reset(void);
 void arkrtos_ldrv_iommu_reset(void);
 /* SPI 的控制器/设备/驱动表（第十五节）。 */
 void arkrtos_ldrv_spi_reset(void);
+/* irq domain / desc 表（第八点五节）。 */
+static void ldrv_irq_domain_reset(void);
+/* 触发类型翻译（第八点五节）；request_irq 在它之前，先声明。 */
+static unsigned int ldrv_trigger_type(unsigned long flags);
 /* sysfs 属性页的设备枚举表：平台设备在 s_devs 里，i2c 等非平台设备的属性
  * 只能靠 sysfs_create_file() 时指名登记（见第十六节）。表在 reset() 里清空，
  * 所以声明放在文件前部。 */
@@ -489,6 +498,7 @@ static uint8 *ldrv_heap_base(void)
 }
 
 static void ldrv_pool_forced_clear(void);
+static int32 ldrv_irq_ledger_reset(void);
 
 int32 arkrtos_ldrv_reset(void)
 {
@@ -513,6 +523,18 @@ int32 arkrtos_ldrv_reset(void)
     arkrtos_ldrv_i2c_reset();
     arkrtos_ldrv_spi_reset();
     arkrtos_ldrv_iommu_reset();
+    ldrv_irq_domain_reset();
+    /* 中断申请表也归这一层：不跟着复位的话，`irq_requests`/`irq_thread_*`
+     * 这些"账本读数"会把上一个用例（或上一次板级初始化）的累计值带进
+     * 下一轮，读数与 live 数对不上。守卫与设备表同口径：还有活着的 action
+     * 就拒绝复位，绝不静默丢一条挂着处理器的线。 */
+    {
+        int32 irc = ldrv_irq_ledger_reset();
+
+        if (irc != ARKRTOS_LDRV_OK) {
+            return irc;
+        }
+    }
     return ARKRTOS_LDRV_OK;
 }
 
@@ -1296,7 +1318,6 @@ int gpiochip_add_data(struct gpio_chip *chip, void *data)
     uint32 i;
     int32 base;
 
-    (void)data;
     if (!chip || !chip->label || chip->ngpio <= 0 ||
         chip->ngpio > (int)ARKRTOS_LDRV_MAX_GPIO ||
         !chip->direction_input || !chip->direction_output ||
@@ -1340,6 +1361,7 @@ int gpiochip_add_data(struct gpio_chip *chip, void *data)
                 s_chips[i].requested[k] = 0u;
             }
             chip->base = base;
+            chip->data = data;
             s_gpios += (uint32)chip->ngpio;
 
             /* 设备树上的 gpio-hog：登记成功后再锁线（要用 base 算全局编号）。
@@ -1520,6 +1542,11 @@ int gpio_get_value_cansleep(unsigned gpio)
 void gpio_set_value_cansleep(unsigned gpio, int value)
 {
     gpio_set_value(gpio, value);
+}
+
+void *gpiochip_get_data(struct gpio_chip *chip)
+{
+    return (chip != (struct gpio_chip *)0) ? chip->data : (void *)0;
 }
 
 int gpio_to_irq(unsigned gpio)
@@ -3803,6 +3830,43 @@ static ldrv_irq_line_t *ldrv_irq_line_find(u32 irq)
     return (ldrv_irq_line_t *)0;
 }
 
+/* 复位中断申请表（由 `arkrtos_ldrv_reset()` 调用）。有活着的 action 就拒绝：
+ * 账本（内核 irq 核心）与这张表是一对，单方面清这里会让核心那边留下
+ * 指向已消失槽位的处理器 —— 下一次 dispatch 调到空指针。 */
+static int32 ldrv_irq_ledger_reset(void)
+{
+    u32 i;
+
+    if (s_irq_reqs_used != 0u) {
+        return ARKRTOS_LDRV_ERR_STATE;
+    }
+    for (i = 0u; i < LDRV_IRQ_REQ_MAX; i++) {
+        s_irq_reqs[i].irq = 0u;
+        s_irq_reqs[i].dev_id = (void *)0;
+        s_irq_reqs[i].handler = (irq_handler_t)0;
+        s_irq_reqs[i].thread_fn = (irq_handler_t)0;
+        s_irq_reqs[i].name = (const char *)0;
+        s_irq_reqs[i].flags = 0u;
+    }
+    for (i = 0u; i < LDRV_IRQ_LINE_MAX; i++) {
+        s_irq_lines[i].irq = 0u;
+        s_irq_lines[i].users = 0u;
+    }
+    for (i = 0u; i < LDRV_IRQ_THREAD_MAX; i++) {
+        s_irq_pend[i].req = (ldrv_irq_req_t *)0;
+        s_irq_pend[i].irq = 0u;
+        s_irq_pend[i].oneshot = 0u;
+    }
+    s_irq_reqs_used = 0u;
+    s_irq_requests = 0u;
+    s_irq_pend_n = 0u;
+    s_irq_thread_runs = 0u;
+    s_irq_thread_drops = 0u;
+    s_irq_wake_no_thread = 0u;
+    s_irq_wake = (arkrtos_ldrv_irq_wake_fn)0;
+    return ARKRTOS_LDRV_OK;
+}
+
 /* 这条线上挂了几条 action。不能只看线表的 users：那条账是缓存，真正的
  * 事实源是 action 表（free_irq 把 action 清掉后 users 才减一，两者在临界区
  * 之外会短暂不一致，所以审批一律从 action 表重算）。 */
@@ -3982,6 +4046,20 @@ int request_threaded_irq(unsigned int irq, irq_handler_t handler,
         }
         line->irq = (u32)irq;
         line->users = 1u;
+
+        /* 触发类型必须在**上使能之前**编程：电平型 GPIO 的挂起位是在写 ICR
+         * 那一刻按当前引脚电平置起来的，晚于 unmask 就会漏掉第一个事件。
+         * 控制器不实现 set_type 时 -ENXIO 只表示"这一档问不出来"，不因此让
+         * 申请失败（很多控制器靠硬件默认），但要计数，让"没设上"看得见。 */
+        {
+            unsigned int ttype = ldrv_trigger_type(flags);
+
+            if (ttype != 0u) {
+                if (irq_set_irq_type((unsigned int)irq, ttype) == -ENXIO) {
+                    s_irq_type_missing++;
+                }
+            }
+        }
 
         rc = arkrtos_irq_attach((u32)irq, ldrv_irq_adapter, line,
                                 (name != (const char *)0) ? name : "ldrv");
@@ -4214,6 +4292,722 @@ void arkrtos_ldrv_irq_thread_wake_set(arkrtos_ldrv_irq_wake_fn fn)
 }
 
 /* ============================================================
+ * 八点五、irq domain + irq_chip：hwirq → virq 的翻译与事件流
+ *
+ * @details 设计口径见 linux/irq.h 与 linux/irqdomain.h 的文件头。这里只补
+ *          三条**实现**约定：
+ *
+ *          1) desc 表是定长的、按 virq 线性查找。为什么不按 virq 直接索引：
+ *             virq 空间有 320 个位置，而真正带 irq_chip 的线只有动态区那几十
+ *             条；直接索引要 320 份 desc（每份 24 字节 = 7.5 KiB）只为省掉
+ *             一次线性查找，而这次查找不在热路径上 —— 每条中断的热路径走的是
+ *             内核账本的 O(1) 下标，desc 只在「控制器编程 / 事件流整理」时查。
+ *
+ *          2) `request_irq()` 上使能**之前**先按 IRQF_TRIGGER_* 编程触发类型：
+ *             电平型 GPIO 的挂起位是在写 ICR 的那一刻按当前引脚电平置起来的，
+ *             晚于 unmask 就会漏掉第一个事件（板级资源上的
+ *             IORESOURCE_IRQ_LOWLEVEL 等也在那里翻成 IRQ_TYPE_*）。
+ *
+ *          3) 域的使能/应答回调（交给内核账本的 set_enabled/ack）转发给这条
+ *             线的 irq_chip；线没绑定 chip 时返回负值 —— 让 attach 失败，而不是
+ *             挂上一条「永远不使能」的线然后说一切正常。
+ * ============================================================ */
+
+/* desc 表长度：一颗 i.MX6UL 有 5 路 GPIO，每路一个 32 线的域（建域时**全部**
+ * 线都建 desc，见 irqdomain.h 的说明）= 160 条，再加每路两条父线（低/高 16 线
+ * 合并线）= 10 条，共 170 条。192 是这个数向上取整；表满时 `ldrv_desc_ensure()`
+ * 返回 NULL，`irq_set_chip_and_handler()` 回 -ENOMEM —— 响亮失败，不静默丢线。
+ * 板级可 -D 覆盖（换一颗 GPIO 更多的芯片时改这里，而不是改实现）。 */
+#ifndef ARK_LDRV_IRQ_DESC_MAX
+#define ARK_LDRV_IRQ_DESC_MAX   192
+#endif
+
+/* 域表长度 = gpiochip 表长度上限（域的主体就是 gpiochip / 级联控制器）。 */
+#define ARK_LDRV_IRQ_DOMAIN_MAX 8
+
+typedef struct {
+    u32             used;
+    struct irq_desc desc;
+} ldrv_irq_desc_slot_t;
+
+/* 级联适配器：把内核账本的"处理器"接到 desc 的流处理器上。声明提前，
+ * 因为父线 attach 在它定义之前。 */
+static int32 ldrv_irq_chained_adapter(uint32 irq, void *arg);
+
+static struct irq_domain    s_irq_domain_pool[ARK_LDRV_IRQ_DOMAIN_MAX];
+static ldrv_irq_desc_slot_t s_irq_descs[ARK_LDRV_IRQ_DESC_MAX];
+static u32                  s_irq_desc_used;
+
+static struct irq_domain   *s_irq_domains[ARK_LDRV_IRQ_DOMAIN_MAX];
+static arkrtos_irq_chip_t   s_irq_domain_chip[ARK_LDRV_IRQ_DOMAIN_MAX];
+static const char           s_irq_domain_name[] = "irqdomain";
+static u32                  s_irq_domain_count;
+static u32                  s_irq_domain_virq_next;   /* 单调切块，不回收 */
+static u32                  s_irq_domain_maps;        /* 已建映射数 */
+
+static u32                  s_irq_generic_calls;      /* generic_handle_irq 次数 */
+static u32                  s_irq_chained_calls;      /* 级联父线处理器次数 */
+static u32                  s_irq_domain_bad;         /* 域层坏调用（参数/表满） */
+static u32                  s_irq_type_missing;       /* request_irq 声明了触发类型但控制器不支持 */
+
+static ldrv_irq_desc_slot_t *ldrv_desc_find(unsigned int irq)
+{
+    u32 i;
+
+    for (i = 0u; i < ARK_LDRV_IRQ_DESC_MAX; i++) {
+        if ((s_irq_descs[i].used != 0u) && (s_irq_descs[i].desc.irq_data.irq == irq)) {
+            return &s_irq_descs[i];
+        }
+    }
+    return (ldrv_irq_desc_slot_t *)0;
+}
+
+static ldrv_irq_desc_slot_t *ldrv_desc_ensure(unsigned int irq)
+{
+    ldrv_irq_desc_slot_t *slot = ldrv_desc_find(irq);
+    u32 i;
+
+    if (slot != (ldrv_irq_desc_slot_t *)0) {
+        return slot;
+    }
+    for (i = 0u; i < ARK_LDRV_IRQ_DESC_MAX; i++) {
+        if (s_irq_descs[i].used == 0u) {
+            slot = &s_irq_descs[i];
+            slot->used = 1u;
+            slot->desc.irq_data.irq = irq;
+            slot->desc.irq_data.hwirq = 0u;
+            slot->desc.irq_data.chip = (struct irq_chip *)0;
+            slot->desc.irq_data.domain = (struct irq_domain *)0;
+            slot->desc.irq_data.chip_data = (void *)0;
+            slot->desc.handle_irq = (irq_flow_handler_t)0;
+            slot->desc.handler_data = (void *)0;
+            s_irq_desc_used++;
+            return slot;
+        }
+    }
+    return (ldrv_irq_desc_slot_t *)0;
+}
+
+/* 把一条 desc 还回池子。只对"临时 desc"用：级联父线在没有域、也没有
+ * irq_chip 时，这条 desc 纯粹是为了挂流处理器才建的（`irq_set_chained_handler_and_data`），
+ * 摘掉处理器后它没有任何事实可留。域线的 desc 归域所有，不能在这里还
+ * （域注销时统一清，`irq_domain_remove()`）；绑了 chip 的线归驱动所有。 */
+static void ldrv_desc_release(ldrv_irq_desc_slot_t *slot)
+{
+    if (slot == (ldrv_irq_desc_slot_t *)0) {
+        return;
+    }
+    slot->used = 0u;
+    slot->desc.irq_data.irq = 0u;
+    slot->desc.irq_data.hwirq = 0u;
+    slot->desc.irq_data.chip = (struct irq_chip *)0;
+    slot->desc.irq_data.domain = (struct irq_domain *)0;
+    slot->desc.irq_data.chip_data = (void *)0;
+    slot->desc.handle_irq = (irq_flow_handler_t)0;
+    slot->desc.handler_data = (void *)0;
+    if (s_irq_desc_used > 0u) {
+        s_irq_desc_used--;
+    }
+}
+
+/* ---- 线 → 控制器 ---------------------------------------------------- */
+
+int irq_set_chip_and_handler(unsigned int irq, struct irq_chip *chip,
+                             irq_flow_handler_t handle)
+{
+    ldrv_irq_desc_slot_t *slot;
+
+    if ((chip == (struct irq_chip *)0) || (handle == (irq_flow_handler_t)0)) {
+        return -EINVAL;
+    }
+    slot = ldrv_desc_ensure(irq);
+    if (slot == (ldrv_irq_desc_slot_t *)0) {
+        s_irq_domain_bad++;
+        return -ENOMEM;
+    }
+    slot->desc.irq_data.chip = chip;
+    slot->desc.handle_irq = handle;
+    return 0;
+}
+
+void irq_set_chip_data(unsigned int irq, void *data)
+{
+    ldrv_irq_desc_slot_t *slot = ldrv_desc_find(irq);
+
+    if (slot == (ldrv_irq_desc_slot_t *)0) {
+        s_irq_domain_bad++;
+        return;
+    }
+    slot->desc.irq_data.chip_data = data;
+}
+
+struct irq_data *irq_get_irq_data(unsigned int irq)
+{
+    ldrv_irq_desc_slot_t *slot = ldrv_desc_find(irq);
+
+    return (slot != (ldrv_irq_desc_slot_t *)0) ? &slot->desc.irq_data : (struct irq_data *)0;
+}
+
+int irq_set_irq_type(unsigned int irq, unsigned int type)
+{
+    ldrv_irq_desc_slot_t *slot = ldrv_desc_find(irq);
+
+    if ((slot == (ldrv_irq_desc_slot_t *)0) || (slot->desc.irq_data.chip == (struct irq_chip *)0)) {
+        return -ENXIO;      /* 「这条线没有控制器」——调用方据此决定放弃还是只记录 */
+    }
+    if (slot->desc.irq_data.chip->irq_set_type == (int (*)(struct irq_data *, unsigned int))0) {
+        return -ENXIO;
+    }
+    return slot->desc.irq_data.chip->irq_set_type(&slot->desc.irq_data, type);
+}
+
+/* 把 IRQF_TRIGGER_* / IORESOURCE_IRQ_* 翻成 IRQ_TYPE_*。没有触发位返回 0。 */
+static unsigned int ldrv_trigger_type(unsigned long flags)
+{
+    if ((flags & IRQF_TRIGGER_MASK) == 0u) {
+        return 0u;
+    }
+    if ((flags & (IRQF_TRIGGER_LOW | IRQF_TRIGGER_HIGH)) != 0u) {
+        return ((flags & IRQF_TRIGGER_LOW) != 0u) ? (unsigned int)IRQ_TYPE_LEVEL_LOW
+                                                  : (unsigned int)IRQ_TYPE_LEVEL_HIGH;
+    }
+    if ((flags & (IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING)) ==
+        (IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING)) {
+        return (unsigned int)IRQ_TYPE_EDGE_BOTH;
+    }
+    return ((flags & IRQF_TRIGGER_RISING) != 0u) ? (unsigned int)IRQ_TYPE_EDGE_RISING
+                                                 : (unsigned int)IRQ_TYPE_EDGE_FALLING;
+}
+
+/* ---- 事件流 --------------------------------------------------------- */
+
+void handle_level_irq(struct irq_desc *desc)
+{
+    struct irq_data *d;
+
+    if (desc == (struct irq_desc *)0) {
+        return;
+    }
+    d = &desc->irq_data;
+    /* 次序是硬的：先屏蔽（处理器跑完前不再收这条线），再应答（清掉已经挂起
+     * 的那一次），再跑处理器，最后放开。电平型中断若先应答后处理，引脚还
+     * 在有效电平上，出口立刻重新挂起 = 活锁。 */
+    if ((d->chip != (struct irq_chip *)0) && (d->chip->irq_mask != (void (*)(struct irq_data *))0)) {
+        d->chip->irq_mask(d);
+    }
+    if ((d->chip != (struct irq_chip *)0) && (d->chip->irq_ack != (void (*)(struct irq_data *))0)) {
+        d->chip->irq_ack(d);
+    }
+    (void)arkrtos_irq_dispatch(d->irq);
+    /* 出口守卫：处理器里调 disable_irq_nosync() 的（电平型按键驱动就这么做，
+     * 见 board/imx6ull_100ask/drvgpiokey.c）必须保持屏蔽，不能在这里被放开，
+     * 否则电平还在有效态，放开即重挂 = 活锁。对应 Linux 在
+     * __handle_irq_event_percpu 之后查 IRQS_DISABLED 位再决定是否 unmask。
+     * 注意这是"软件层 disable 位"，不是 irq_chip->irq_mask 的硬件态，
+     * 两者语义不同，不能拿 irq_data 的 mask 状态代替。 */
+    if ((d->chip != (struct irq_chip *)0) && (d->chip->irq_unmask != (void (*)(struct irq_data *))0)
+        && (arkrtos_irq_is_masked(d->irq) == 0u)) {
+        d->chip->irq_unmask(d);
+    }
+}
+
+void handle_edge_irq(struct irq_desc *desc)
+{
+    struct irq_data *d;
+
+    if (desc == (struct irq_desc *)0) {
+        return;
+    }
+    d = &desc->irq_data;
+    /* 边沿型：先应答再处理。应答晚于处理，处理期间新到的边沿会被一起清掉。 */
+    if ((d->chip != (struct irq_chip *)0) && (d->chip->irq_ack != (void (*)(struct irq_data *))0)) {
+        d->chip->irq_ack(d);
+    }
+    (void)arkrtos_irq_dispatch(d->irq);
+}
+
+void handle_simple_irq(struct irq_desc *desc)
+{
+    if (desc == (struct irq_desc *)0) {
+        return;
+    }
+    (void)arkrtos_irq_dispatch(desc->irq_data.irq);
+}
+
+void generic_handle_irq(unsigned int irq)
+{
+    ldrv_irq_desc_slot_t *slot;
+
+    s_irq_generic_calls++;
+    slot = ldrv_desc_find(irq);
+    if ((slot == (ldrv_irq_desc_slot_t *)0) ||
+        (slot->desc.handle_irq == (irq_flow_handler_t)0)) {
+        /* 没绑定流处理器：直接进内核账本，不静默丢。这条路径也是"域建了但
+         * 驱动没 set_chip_and_handler"的兜底 —— 它仍会被计数（dispatches）。 */
+        (void)arkrtos_irq_dispatch(irq);
+        return;
+    }
+    slot->desc.handle_irq(&slot->desc);
+}
+
+/* ---- 级联 ----------------------------------------------------------- */
+
+int irq_set_chained_handler_and_data(unsigned int irq,
+                                     irq_flow_handler_t handler, void *data)
+{
+    ldrv_irq_desc_slot_t *slot;
+    int32 rc;
+
+    if (handler == (irq_flow_handler_t)0) {
+        /* Linux 用同一个入口拆级联：handler 为 NULL = 摘掉父线的处理器。
+         * 不提供这条路径的话，卸控制器时那条父线会一直挂着（下一个用户
+         * attach 拿到 -EBUSY），而调用方只看得到一个"卸载失败"。 */
+        slot = ldrv_desc_find(irq);
+        if (slot == (ldrv_irq_desc_slot_t *)0) {
+            return -ENODEV;
+        }
+        if (slot->desc.handle_irq == (irq_flow_handler_t)0) {
+            return -ENODEV;   /* 本来就没挂：不当作成功，免得掩盖状态错 */
+        }
+        slot->desc.handle_irq = (irq_flow_handler_t)0;
+        slot->desc.handler_data = (void *)0;
+        rc = arkrtos_irq_detach(irq);
+        if (rc < 0) {
+            return (rc == ARKRTOS_IRQ_ERR_RANGE) ? -ERANGE : -EINVAL;
+        }
+        /* 父线是裸线（没有域、也没有 irq_chip）时，这条 desc 是为级联临时
+         * 建的：摘掉处理器就一起还回池子。否则反复加载/卸载控制器会把
+         * 192 条 desc 耗光，下一次 gpiochip 加载在 irq_set_chip_and_handler
+         * 里拿到 -ENOMEM 却看不出是谁漏的。域线（父线本身是别的域的线，
+         * 例如挂在 GPIO 扩展器上的二级控制器）归域所有，不能在这里还。 */
+        if ((slot->desc.irq_data.domain == (struct irq_domain *)0) &&
+            (slot->desc.irq_data.chip == (struct irq_chip *)0)) {
+            ldrv_desc_release(slot);
+        }
+        return 0;
+    }
+    slot = ldrv_desc_ensure(irq);
+    if (slot == (ldrv_irq_desc_slot_t *)0) {
+        s_irq_domain_bad++;
+        return -ENOMEM;
+    }
+    slot->desc.handle_irq = handler;
+    slot->desc.handler_data = data;
+    /* 父线挂到内核账本：挂上即上使能，这是「子控制器能被听见」的唯一开关。
+     * 父线本身没有 irq_chip（GIC 的屏蔽/应答由 port 的异常出口负责），所以
+     * 这里给 NULL 并不会让 dispatch 失败 —— 账本的 chip 是 GIC 那一个。 */
+    rc = arkrtos_irq_attach(irq, ldrv_irq_chained_adapter, slot, "chained");
+    if (rc < 0) {
+        switch (rc) {
+        case ARKRTOS_IRQ_ERR_RANGE:  return -ERANGE;
+        case ARKRTOS_IRQ_ERR_NOCHIP: return -ENODEV;
+        case ARKRTOS_IRQ_ERR_EXIST:  return -EBUSY;
+        default:                     return -EINVAL;
+        }
+    }
+    return 0;
+}
+
+void chained_irq_enter(struct irq_chip *chip, struct irq_desc *desc)
+{
+    (void)desc;
+    if ((chip != (struct irq_chip *)0) && (chip->irq_mask != (void (*)(struct irq_data *))0)) {
+        chip->irq_mask(&desc->irq_data);
+    }
+}
+
+void chained_irq_exit(struct irq_chip *chip, struct irq_desc *desc)
+{
+    (void)desc;
+    if ((chip != (struct irq_chip *)0) && (chip->irq_unmask != (void (*)(struct irq_data *))0)) {
+        chip->irq_unmask(&desc->irq_data);
+    }
+}
+
+/* 内核账本的处理器 → desc 的流处理器。返回 0 = 认领（父线的事件已被子控制器
+ * 消化）；1 = desc 丢了（不该发生，但比踩空指针好）。 */
+static int32 ldrv_irq_chained_adapter(uint32 irq, void *arg)
+{
+    ldrv_irq_desc_slot_t *slot = (ldrv_irq_desc_slot_t *)arg;
+
+    (void)irq;
+    if ((slot == (ldrv_irq_desc_slot_t *)0) ||
+        (slot->desc.handle_irq == (irq_flow_handler_t)0)) {
+        return 1;
+    }
+    s_irq_chained_calls++;
+    slot->desc.handle_irq(&slot->desc);
+    return 0;
+}
+
+/* ---- 线性域 --------------------------------------------------------- */
+
+/* 内核账本里的控制器回调：转发给这条线的 irq_chip。 */
+static int32 ldrv_domain_set_enabled(uint32 irq, int32 on)
+{
+    ldrv_irq_desc_slot_t *slot = ldrv_desc_find(irq);
+    struct irq_data *d;
+
+    if (slot == (ldrv_irq_desc_slot_t *)0) {
+        return -1;
+    }
+    d = &slot->desc.irq_data;
+    if (d->chip == (struct irq_chip *)0) {
+        return -1;      /* 线没有控制器：让 attach 失败，别挂一条不会使能的线 */
+    }
+    if (on != 0) {
+        if (d->chip->irq_unmask != (void (*)(struct irq_data *))0) {
+            d->chip->irq_unmask(d);
+        }
+    } else {
+        if (d->chip->irq_mask != (void (*)(struct irq_data *))0) {
+            d->chip->irq_mask(d);
+        }
+    }
+    return 0;
+}
+
+static int32 ldrv_domain_ack(uint32 irq)
+{
+    ldrv_irq_desc_slot_t *slot = ldrv_desc_find(irq);
+    struct irq_data *d;
+
+    if (slot == (ldrv_irq_desc_slot_t *)0) {
+        return -1;
+    }
+    d = &slot->desc.irq_data;
+    if ((d->chip != (struct irq_chip *)0) && (d->chip->irq_ack != (void (*)(struct irq_data *))0)) {
+        d->chip->irq_ack(d);
+    }
+    return 0;
+}
+
+struct irq_domain *irq_domain_add_linear(struct device_node *of_node,
+                                         unsigned int size,
+                                         const struct irq_domain_ops *ops,
+                                         void *host_data)
+{
+    struct irq_domain *d = (struct irq_domain *)0;
+    arkrtos_irq_chip_t *kc;
+    u32 i;
+    u32 base;
+    int32 rc;
+
+    if ((size == 0u) || (size > 64u)) {
+        s_irq_domain_bad++;
+        return (struct irq_domain *)0;
+    }
+    for (i = 0u; i < ARK_LDRV_IRQ_DOMAIN_MAX; i++) {
+        if (s_irq_domains[i] == (struct irq_domain *)0) {
+            d = &s_irq_domain_pool[i];
+            kc = &s_irq_domain_chip[i];
+            break;
+        }
+    }
+    if (d == (struct irq_domain *)0) {
+        s_irq_domain_bad++;
+        return (struct irq_domain *)0;
+    }
+    /* 从动态区顺序切块。起点在第一次建域时对齐到 ARKRTOS_IRQ_DOMAIN_BASE。 */
+    if (s_irq_domain_virq_next == 0u) {
+        s_irq_domain_virq_next = (u32)ARKRTOS_IRQ_DOMAIN_BASE;
+    }
+    base = s_irq_domain_virq_next;
+    if ((base >= arkrtos_irq_max()) || (size > (arkrtos_irq_max() - base))) {
+        s_irq_domain_bad++;     /* 动态区不够：响亮失败，不挤占主控制器线号 */
+        return (struct irq_domain *)0;
+    }
+
+    d->name = s_irq_domain_name;
+    d->ops = ops;
+    d->host_data = host_data;
+    d->of_node = of_node;
+    d->size = size;
+    d->virq_base = base;
+    d->mapped[0] = 0u;
+    d->mapped[1] = 0u;
+
+    kc->name = s_irq_domain_name;
+    kc->base = base;
+    kc->lines = size;
+    kc->set_enabled = ldrv_domain_set_enabled;
+    kc->ack = ldrv_domain_ack;
+    rc = arkrtos_irq_chip_register(kc);
+    if (rc != ARKRTOS_IRQ_OK) {
+        d->name = (const char *)0;
+        s_irq_domain_bad++;
+        return (struct irq_domain *)0;   /* 编号没被切走：next 不动 */
+    }
+
+    s_irq_domains[i] = d;
+    s_irq_domain_count++;
+    s_irq_domain_virq_next = base + size;
+    return d;
+}
+
+int irq_domain_remove(struct irq_domain *domain)
+{
+    u32 i;
+    u32 hwirq;
+
+    if ((domain == (struct irq_domain *)0) || (domain->size == 0u)) {
+        return -EINVAL;
+    }
+    for (i = 0u; i < ARK_LDRV_IRQ_DOMAIN_MAX; i++) {
+        if (s_irq_domains[i] == domain) {
+            break;
+        }
+    }
+    if (i == ARK_LDRV_IRQ_DOMAIN_MAX) {
+        return -EINVAL;      /* 不是本层建的域 */
+    }
+    /* 还有线挂着就拒：注销后复用的 virq 会撞上旧 desc（见 irqdomain.h）。 */
+    for (hwirq = 0u; hwirq < domain->size; hwirq++) {
+        if (arkrtos_irq_attached(domain->virq_base + hwirq) != 0u) {
+            return -EBUSY;
+        }
+    }
+    if (arkrtos_irq_chip_unregister(&s_irq_domain_chip[i]) != ARKRTOS_IRQ_OK) {
+        return -EBUSY;
+    }
+    for (hwirq = 0u; hwirq < domain->size; hwirq++) {
+        unsigned int virq = domain->virq_base + hwirq;
+        ldrv_irq_desc_slot_t *slot;
+
+        if ((domain->mapped[hwirq / 32u] & (1u << (hwirq % 32u))) == 0u) {
+            continue;
+        }
+        if ((domain->ops != (const struct irq_domain_ops *)0) &&
+            (domain->ops->unmap != (void (*)(struct irq_domain *, unsigned int))0)) {
+            domain->ops->unmap(domain, virq);
+        }
+        slot = ldrv_desc_find(virq);
+        if (slot != (ldrv_irq_desc_slot_t *)0) {
+            /* 清整条 desc（含 chip/handler）：留着它，下一条复用这个 virq 的线
+             * 会看到上一个控制器的回调。 */
+            slot->used = 0u;
+            slot->desc.irq_data.irq = 0u;
+            slot->desc.irq_data.chip = (struct irq_chip *)0;
+            slot->desc.irq_data.domain = (struct irq_domain *)0;
+            slot->desc.irq_data.chip_data = (void *)0;
+            slot->desc.handle_irq = (irq_flow_handler_t)0;
+            slot->desc.handler_data = (void *)0;
+            if (s_irq_desc_used > 0u) {
+                s_irq_desc_used--;
+            }
+        }
+    }
+    domain->size = 0u;
+    s_irq_domains[i] = (struct irq_domain *)0;
+    if (s_irq_domain_count > 0u) {
+        s_irq_domain_count--;
+    }
+    return 0;
+}
+
+unsigned int irq_create_mapping(struct irq_domain *domain,
+                                irq_hw_number_t hwirq)
+{
+    unsigned int virq;
+    ldrv_irq_desc_slot_t *slot;
+
+    if ((domain == (struct irq_domain *)0) || (hwirq >= (irq_hw_number_t)domain->size)) {
+        s_irq_domain_bad++;
+        return 0u;
+    }
+    virq = domain->virq_base + (unsigned int)hwirq;
+    /* desc 在这里就建：hwirq / domain 是 irq_data 的事实，而 irq_set_chip_and_handler
+     * 只负责"谁处理"。Linux 的 irq_create_mapping 同样会在这一步分配 desc。 */
+    slot = ldrv_desc_ensure(virq);
+    if (slot == (ldrv_irq_desc_slot_t *)0) {
+        s_irq_domain_bad++;
+        return 0u;
+    }
+    slot->desc.irq_data.hwirq = hwirq;
+    slot->desc.irq_data.domain = domain;
+
+    if ((domain->mapped[hwirq / 32u] & (1u << (hwirq % 32u))) != 0u) {
+        return virq;            /* 已建：幂等 */
+    }
+    if ((domain->ops != (const struct irq_domain_ops *)0) &&
+        (domain->ops->map != (int (*)(struct irq_domain *, unsigned int, irq_hw_number_t))0)) {
+        if (domain->ops->map(domain, virq, hwirq) != 0) {
+            s_irq_domain_bad++;
+            return 0u;
+        }
+    }
+    domain->mapped[hwirq / 32u] |= (1u << (hwirq % 32u));
+    s_irq_domain_maps++;
+    return virq;
+}
+
+unsigned int irq_find_mapping(struct irq_domain *domain,
+                              irq_hw_number_t hwirq)
+{
+    if ((domain == (struct irq_domain *)0) || (hwirq >= (irq_hw_number_t)domain->size)) {
+        return 0u;
+    }
+    if ((domain->mapped[hwirq / 32u] & (1u << (hwirq % 32u))) == 0u) {
+        return 0u;
+    }
+    return domain->virq_base + (unsigned int)hwirq;
+}
+
+/* ---- gpiochip 侧：把子线接到域上 ------------------------------------ */
+
+/* 默认的 to_irq：Linux 的 gpiochip_to_irq 同义 —— 有了域之后，线偏移到 virq
+ * 的翻译就是域自己的事，驱动不必再写一遍。驱动自己实现了 to_irq（比如要按
+ * 触发类型做额外校验）就保留它，这里只在为空时补上。 */
+static int ldrv_gpiochip_to_irq(struct gpio_chip *chip, unsigned int offset)
+{
+    unsigned int virq;
+
+    if (chip->irqdomain == (struct irq_domain *)0) {
+        return -ENOSYS;
+    }
+    if ((int)offset >= chip->ngpio) {
+        return -EINVAL;
+    }
+    virq = irq_find_mapping(chip->irqdomain, (irq_hw_number_t)offset);
+    return (virq == 0u) ? -ENOSYS : (int)virq;
+}
+
+int gpiochip_irqchip_add(struct gpio_chip *chip, struct irq_chip *irqchip,
+                         unsigned int first_irq, irq_flow_handler_t handler,
+                         unsigned int default_type)
+{
+    struct irq_domain *d;
+    int i;
+    int rc;
+
+    (void)first_irq;    /* Linux 的历史参数：virq 由域分配，不再由调用方指定 */
+    if ((chip == (struct gpio_chip *)0) || (irqchip == (struct irq_chip *)0) ||
+        (handler == (irq_flow_handler_t)0) || (chip->ngpio <= 0)) {
+        return -EINVAL;
+    }
+    if (chip->irqdomain != (struct irq_domain *)0) {
+        return -EBUSY;
+    }
+    d = irq_domain_add_linear((chip->parent != (struct device *)0)
+                                  ? (struct device_node *)chip->parent->of_node
+                                  : (struct device_node *)0,
+                              (unsigned int)chip->ngpio,
+                              (const struct irq_domain_ops *)0, chip);
+    if (d == (struct irq_domain *)0) {
+        return -ENOMEM;
+    }
+    chip->irqdomain = d;
+    chip->irq_base = d->virq_base;
+    if (chip->to_irq == (int (*)(struct gpio_chip *, unsigned int))0) {
+        chip->to_irq = ldrv_gpiochip_to_irq;
+    }
+
+    for (i = 0; i < chip->ngpio; i++) {
+        unsigned int virq = irq_create_mapping(d, (irq_hw_number_t)i);
+
+        if (virq == 0u) {
+            rc = -ENOMEM;
+            goto fail;
+        }
+        rc = irq_set_chip_and_handler(virq, irqchip, handler);
+        if (rc != 0) {
+            goto fail;
+        }
+        irq_set_chip_data(virq, chip);
+        if (default_type != (unsigned int)IRQ_TYPE_NONE) {
+            (void)irq_set_irq_type(virq, default_type);
+        }
+    }
+    return 0;
+
+fail:
+    /* 回卷：留半个中断域的 gpiochip，`gpio_to_irq()` 会返回查得到但永远不触发
+     * 的 virq —— 比没有中断更难查。 */
+    (void)irq_domain_remove(d);
+    chip->irqdomain = (struct irq_domain *)0;
+    chip->irq_base = 0u;
+    if (chip->to_irq == ldrv_gpiochip_to_irq) {
+        chip->to_irq = (int (*)(struct gpio_chip *, unsigned int))0;
+    }
+    return rc;
+}
+
+int gpiochip_set_chained_irqchip(struct gpio_chip *chip,
+                                 struct irq_chip *irqchip,
+                                 unsigned int parent_irq,
+                                 irq_flow_handler_t parent_handler)
+{
+    (void)irqchip;      /* 子控制器的回调在每条 virq 的 irq_data 里，父线不用它 */
+    if ((chip == (struct gpio_chip *)0) || (parent_handler == (irq_flow_handler_t)0) ||
+        (chip->irqdomain == (struct irq_domain *)0)) {
+        return -EINVAL;
+    }
+    if (parent_irq == 0u) {
+        return -EINVAL;
+    }
+    return irq_set_chained_handler_and_data(parent_irq, parent_handler, chip);
+}
+
+void gpiochip_irqchip_remove(struct gpio_chip *chip)
+{
+    if (chip == (struct gpio_chip *)0) {
+        return;
+    }
+    if (chip->irqdomain != (struct irq_domain *)0) {
+        (void)irq_domain_remove(chip->irqdomain);
+        chip->irqdomain = (struct irq_domain *)0;
+        chip->irq_base = 0u;
+    }
+    if (chip->to_irq == ldrv_gpiochip_to_irq) {
+        chip->to_irq = (int (*)(struct gpio_chip *, unsigned int))0;
+    }
+}
+
+/* 域层读数：与 sysfs 的"readable evidence"同口径 —— 没有读数就没法证明
+ * "域真的建了、映射真的建了、级联真的跑过"。 */
+int32 arkrtos_ldrv_irq_domain_stats(arkrtos_ldrv_irq_domain_stats_t *out)
+{
+    if (out == (arkrtos_ldrv_irq_domain_stats_t *)0) {
+        return ARKRTOS_LDRV_ERR_PARAM;
+    }
+    out->domains       = s_irq_domain_count;
+    out->maps          = s_irq_domain_maps;
+    out->descs         = s_irq_desc_used;
+    out->generic_calls = s_irq_generic_calls;
+    out->chained_calls = s_irq_chained_calls;
+    out->bad_calls     = s_irq_domain_bad;
+    out->type_missing  = s_irq_type_missing;
+    return ARKRTOS_LDRV_OK;
+}
+
+static void ldrv_irq_domain_reset(void)
+{
+    u32 i;
+
+    for (i = 0u; i < ARK_LDRV_IRQ_DESC_MAX; i++) {
+        s_irq_descs[i].used = 0u;
+        s_irq_descs[i].desc.irq_data.irq = 0u;
+        s_irq_descs[i].desc.irq_data.chip = (struct irq_chip *)0;
+        s_irq_descs[i].desc.irq_data.domain = (struct irq_domain *)0;
+        s_irq_descs[i].desc.handle_irq = (irq_flow_handler_t)0;
+        s_irq_descs[i].desc.handler_data = (void *)0;
+    }
+    for (i = 0u; i < ARK_LDRV_IRQ_DOMAIN_MAX; i++) {
+        s_irq_domains[i] = (struct irq_domain *)0;
+        s_irq_domain_pool[i].size = 0u;
+        s_irq_domain_pool[i].virq_base = 0u;
+    }
+    s_irq_desc_used = 0u;
+    s_irq_domain_count = 0u;
+    s_irq_domain_virq_next = 0u;
+    s_irq_domain_maps = 0u;
+    s_irq_generic_calls = 0u;
+    s_irq_chained_calls = 0u;
+    s_irq_domain_bad = 0u;
+    s_irq_type_missing = 0u;
+}
+
+/* ============================================================
  * 九、账本与初始化
  * ============================================================ */
 
@@ -4302,8 +5096,12 @@ int32 arkrtos_ldrv_init(void)
 
     rc = arkrtos_ldrv_register_builtin_drivers();
     if (rc != 0) {
-        s_last_error = "gpio-mxc register failed";
-        return ARKRTOS_LDRV_ERR_STATE;
+        /* 别把所有原因折叠成同一个码：表满（-ENOMEM）说明账本开小了，
+         * 与"驱动本身的 probe 指针没填"（-EINVAL）是两类问题，混在一起
+         * 只会看到"init 失败、所有驱动都没 probe"。 */
+        s_last_error = (rc == -ENOMEM) ? "builtin driver table full"
+                                       : "builtin driver register failed";
+        return (rc == -ENOMEM) ? ARKRTOS_LDRV_ERR_NOSLOT : ARKRTOS_LDRV_ERR_STATE;
     }
     return arkrtos_ldrv_probe_all();
 }

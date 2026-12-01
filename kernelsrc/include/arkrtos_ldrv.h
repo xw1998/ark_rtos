@@ -49,11 +49,21 @@ struct scatterlist;
 #endif
 
 /* 容量上限（全部是定长表，满了明确报错而不是悄悄丢） */
+/* 12：i.MX6UL 板级平台设备当前是 5 路 gpio + 1 路 i2c + 1 路 ecspi +
+ * 1 个 gpio-key + 1 个负向探针（必失败夹具）+ 演示里 spi_new_device() 建的
+ * nor 设备 = 10。旧值 8 会让第 9 个设备注册被丢弃 —— 而那次"丢弃"正好是
+ * 负向探针，症状是"failed=0、所有设备都 probe 成功"，负向路径实际上没被
+ * 走到，门禁就成了假绿。留 2 格余量给板级追加设备。 */
 #ifndef ARKRTOS_LDRV_MAX_DEV
-#define ARKRTOS_LDRV_MAX_DEV         8
+#define ARKRTOS_LDRV_MAX_DEV         12
 #endif
+/* 8：内置平台驱动当前是 6 个（gpio-mxc / imx-i2c / tmp105 / imx-ecspi /
+ * spi-nor-lite / gpio-key），再加板级用例里的 ldrv_fail 探针 = 7。账本开到
+ * 4 会让第 5 个注册以 -ENOMEM 失败，而 arkrtos_ldrv_init() 会把它折叠成
+ * ARKRTOS_LDRV_ERR_STATE，症状是"所有驱动都没 probe"—— 账本开小造成的假红，
+ * 和 gpio 表开 4 是同一类错误。留 1 格余量给板级追加驱动。 */
 #ifndef ARKRTOS_LDRV_MAX_DRV
-#define ARKRTOS_LDRV_MAX_DRV         4
+#define ARKRTOS_LDRV_MAX_DRV         8
 #endif
 /* 8 而不是 4：i.MX6UL 一颗片子就有 5 路 GPIO 控制器，表小于 5 会让第 5 路
  * 以 -ENOSPC 探测失败 —— 那不是"板子不对"，是账本开小了。 */
@@ -204,6 +214,36 @@ uint32 arkrtos_ldrv_irq_thread_run(void);
 typedef void (*arkrtos_ldrv_irq_wake_fn)(void);
 
 void arkrtos_ldrv_irq_thread_wake_set(arkrtos_ldrv_irq_wake_fn fn);
+
+/* ============================================================
+ * irq domain / irq_chip 层（Linux generic irq 的骨架）
+ * @details 为什么它在这层而不是内核核心：内核核心（`arkrtos_irq.c`）只回答
+ *          「一条线由谁处理」，它假定线号是**平的**；而 GPIO 这类控制器是
+ *          「一个控制器 + 32 条子线，每个控制器内部都从 0 编号」。把 hwirq
+ *          翻译成全局唯一 virq 是 Linux `irq_domain` 的职责，属于驱动 shim，
+ *          不属于任何一颗芯片、也不属于内核核心。
+ *
+ *          落地形状（细节见 `linux/irq.h` / `linux/irqdomain.h` 文件头）：
+ *            - 线性域把 `[ARKRTOS_IRQ_DOMAIN_BASE, ARKRTOS_IRQ_MAX)` 顺序切块；
+ *            - 每条 virq 有一份 `irq_desc`（irq_chip + 流处理器 + 级联数据）；
+ *            - 域的使能/应答转发给该线的 irq_chip，事件流决定 mask/ack 次序；
+ *            - 级联控制器在父线处理器里用 `generic_handle_irq()` 分发子线。
+ *
+ *          读数为什么必须有：`domains=5 maps=160` 只证明"表建了"，
+ *          `generic_calls/chained_calls` 才证明"事件真的从父线走到了子线"。
+ * ============================================================ */
+typedef struct {
+    uint32 domains;        /* 当前活着的域数 */
+    uint32 maps;           /* 已建 hwirq→virq 映射数 */
+    uint32 descs;          /* 已占 desc 条数 */
+    uint32 generic_calls;  /* generic_handle_irq() 被调用次数 */
+    uint32 chained_calls;  /* 级联父线处理器真正跑过的次数 */
+    uint32 bad_calls;      /* 域层的坏调用（参数非法 / 表满 / 空间不足） */
+    uint32 type_missing;   /* request_irq 声明了触发类型、控制器却报 -ENXIO 的次数 */
+} arkrtos_ldrv_irq_domain_stats_t;
+
+/* 读域层账本；out 为空返回 ARKRTOS_LDRV_ERR_PARAM。 */
+int32 arkrtos_ldrv_irq_domain_stats(arkrtos_ldrv_irq_domain_stats_t *out);
 
 /* ============================================================
  * DMA 的板级 ops（**板级责任**）。内核侧的 DMA 层只做 API 表面、方向/参数

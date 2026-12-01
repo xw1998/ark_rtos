@@ -5,7 +5,8 @@
 
 ## 目录
 
-- [board/imx6ull_100ask/drvgpio_mxc.c](#boardimx6ull_100askdrvgpio_mxcc)（1 项）
+- [board/imx6ull_100ask/drvgpio_mxc.c](#boardimx6ull_100askdrvgpio_mxcc)（2 项）
+- [board/imx6ull_100ask/drvgpiokey.c](#boardimx6ull_100askdrvgpiokeyc)（2 项）
 - [board/la32_generic/arkrtos_board.h](#boardla32_genericarkrtos_boardh)（1 项）
 - [board/la32_generic/drvblk.h](#boardla32_genericdrvblkh)（7 项）
 - [board/qemu_loongarch64/arkrtos_board.c](#boardqemu_loongarch64arkrtos_boardc)（1 项）
@@ -158,8 +159,18 @@
 
 **首个「Linux 驱动源码级移植」驱动：i.MX6UL GPIO 控制器（gpio-mxc）**
 这份驱动**按 Linux 驱动的写法**写：`platform_driver` + `probe()` +
-`gpio_chip` 回调 + `readl/writel` + `devm_*` + `of_match_table`。
-它一行都不依赖 Lark 私有 API —— 只有在 `kernelsrc/linuxshim/` 那一
+`gpio_chip` 回调 + `irq_chip` + `irq_domain` + `readl/writel` +
+`devm_*` + `of_match_table`。它一行都不依赖 Lark 私有 API —— 只有
+
+### `int mxc_gpio_irq_stat(unsigned int bank, uint32 *icr1, uint32 *icr2, u`
+
+```c
+int mxc_gpio_irq_stat(unsigned int bank, uint32 *icr1, uint32 *icr2, uint32 *imr, uint32 *isr, int32 *virq_base) {
+```
+
+**读一路控制器的中断寄存器与域编号（演示/门禁对账用）**
+- `bank`：probe 顺序（0 = 第一路，即 GPIO1）
+**返回**：0 成功；-ENODEV 该 bank 未探测成功；-EINVAL 出参为空
 
 ### `static int mxc_gpio_get(struct gpio_chip *chip, unsigned offset) {`
 
@@ -177,6 +188,37 @@ GDIR=0x20/DR=0x20 之后 PSR 仍是 0）——照 Linux 读 PSR，输出电平
 时读回 pad 状态（等于 PSR），所以读 DR 在硅片上与读 PSR 等价，
 在 QEMU 上又能真的看到输出电平。代价写清楚：DR 看不到外部把线
 拉反（那正是 PSR 比 DR 强的地方），本档不假装有那个能力。
+
+## board/imx6ull_100ask/drvgpiokey.c
+
+**GPIO 键客户端：把「引脚 → 中断 → 处理器」这条链真的接通**
+这是 GPIO 中断链的**消费者**，与 Linux 里 `gpio-keys` 的写法同构：
+probe 里 `gpio_request()` → `gpio_direction_input()` →
+`gpio_to_irq()`（域分配的 virq，不是芯片的合并号）→
+
+### `int imx_gpio_key_stat(u32 *count, int *irq, u32 *gpio, u32 *need_rearm`
+
+```c
+int imx_gpio_key_stat(u32 *count, int *irq, u32 *gpio, u32 *need_rearm) {
+```
+
+**读键的账（计数、virq、引脚、是否等武装）**
+**返回**：0 成功；-ENODEV 还没探测；-EINVAL 出参为空
+
+### `int imx_gpio_key_rearm(void) {`
+
+```c
+int imx_gpio_key_rearm(void) {
+```
+
+**重新武装一次（模拟 Linux gpio-keys 的"松开后重新使能"）**
+三步，次序是硬的（理由见 drvgpio_mxc.c 的 set_irq_type）：
+① 换成高电平：ICR 改成 01，旧挂起位被清掉且不会立刻重置；
+② 换回低电平：ICR 改回 00，按当前 PSR=0 立刻置起新挂起；
+③ `enable_irq()`：解除账本屏蔽 → IMR 置位 → 线断言。
+把 ① 省掉会得到"第二次永远不来"（旧挂起被 ISR 写清又被电平重
+置，看起来像来了，其实 IMR 一开就是同一次事件的回声）。
+**返回**：0 成功；-ENODEV 还没探测
 
 ## board/la32_generic/arkrtos_board.h
 

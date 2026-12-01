@@ -33,6 +33,10 @@
 
 #define DIV_ROUND_UP(n, d)      (((n) + (d) - 1) / (d))
 
+/* Linux 的 __ffs：最低置位位的下标（参数必须非 0，否则行为未定义 —— 与
+ * Linux 同一条纪律：先判非 0 再调）。GCC 的 ctzl 在 32/64 位上都是常量时间。 */
+#define __ffs(word)             ((unsigned long)__builtin_ctzl(word))
+
 #ifndef __maybe_unused
 #define __maybe_unused          __attribute__((unused))
 #endif

@@ -41,11 +41,15 @@ QEMU 串口逐行对账（5 路 GPIO 探测 + 负向探测 + gpiolib 读数 + �
   cache 维护交板级 ops）、sysfs 属性表（登记 + 分组前缀 + 按名派发 + emit 截断，
   不做 VFS）与 debugfs 值表（目录前缀 + u8..u64/x8..x64/bool 按名读写，不做
   file_operations）与 dmaengine 框架（描述符 + cookie + 提交队列 + 完成回调 +
-  terminate，引擎在板级 ops）已落地，判据在 [GPIOD] / [REGMAP] / [PINCTRL] /
-  [DMA] / [SYSFS] / [DBGFS] / [DMAENG] 段（见
+  terminate，引擎在板级 ops）与 GPIO 中断链（`irq_chip` + `irq_domain` +
+  `generic_handle_irq` + `gpiochip_set_chained_irqchip` 级联，客户端是
+  gpio-keys 写法）已落地，判据在 [GPIOD] / [REGMAP] / [PINCTRL] / [DMA] /
+  [SYSFS] / [DBGFS] / [DMAENG] / [GPIOIRQ] 段（见
   docs/Linux驱动源码级移植-shim.md）。
-- QEMU 的 imx GPIO 模型不实现中断（`to_irq` 走 -ENOSYS），也不把输出回灌 PSR；
-  这两个边界是**实测的仿真事实**，门禁按它们判，并在文档里写清。
+- QEMU 的 imx GPIO 模型有两个边界，门禁按实测事实判：不把输出回灌 PSR；
+  中断只在 **GDIR=1**（模型当成"方向已设置"）时才评估，与真硅语义相反。
+  所以 [GPIOIRQ] 用 `gpio_direction_output(gpio, 0)` 做「片上可控电平源」，
+  被测对象是**中断链**而不是按键语义（见 docs 里 §4.21）。
 - 不做 `.ko` 加载：Ark 自研 ABI，`.ko` 已移出范围。
 
 用法
@@ -73,6 +77,8 @@ MAKEFILE_REL = "example/qemu_imx6ull_ark/Makefile"
 BOARD_C_REL = os.path.join("board", "imx6ull_100ask", "arkrtos_board.c")
 MXC_C_REL = os.path.join("board", "imx6ull_100ask", "drvgpio_mxc.c")
 LDRV_H_REL = os.path.join("kernelsrc", "include", "arkrtos_ldrv.h")
+IRQ_H_REL = os.path.join("kernelsrc", "include", "arkrtos_irq.h")
+LDRV_C_REL = os.path.join("kernelsrc", "src", "arkrtos_ldrv.c")
 FEATURES_REL = os.path.join("kernelsrc", "include", "arkrtos_features.h")
 KCONFIG_REL = os.path.join("config", "kconfig", "Kconfig.features")
 
@@ -207,6 +213,8 @@ def load_geometry():
         board = _read(BOARD_C_REL)
         mxc = _read(MXC_C_REL)
         ldrv_h = _read(LDRV_H_REL)
+        irq_h = _read(IRQ_H_REL)
+        ldrv_c = _read(LDRV_C_REL)
     except OSError:
         return None
 
@@ -216,7 +224,12 @@ def load_geometry():
     m_irq = re.search(r"#define\s+IMX6UL_GPIO_IRQ\(n\)\s+(.+)$", board, re.M)
     m_desc = re.search(r"#define\s+ARK_LDRV_DMA_DESC_MAX\s+([0-9]+)[uU]?\s*$",
                        ldrv_h, re.M)
-    if not (m_num and m_base and m_lines and m_irq and m_desc):
+    m_dbase = re.search(r"#define\s+ARKRTOS_IRQ_DOMAIN_BASE\s+([0-9]+)[uU]?",
+                        irq_h)
+    m_dmax = re.search(r"#define\s+ARK_LDRV_IRQ_DESC_MAX\s+([0-9]+)[uU]?",
+                       ldrv_c)
+    if not (m_num and m_base and m_lines and m_irq and m_desc and
+            m_dbase and m_dmax):
         return None
 
     num = int(m_num.group(1))
@@ -236,7 +249,9 @@ def load_geometry():
             return None
         irqs.append(v2)
     return {"num": num, "lines": lines, "bases": bases, "irqs": irqs,
-            "dma_desc_max": int(m_desc.group(1))}
+            "dma_desc_max": int(m_desc.group(1)),
+            "domain_base": int(m_dbase.group(1)),
+            "irq_desc_max": int(m_dmax.group(1))}
 
 
 # ----------------------------------------------------------------------
@@ -254,8 +269,12 @@ def judge(text, geo, ldrvfs=False):
     num = geo["num"]
     lines = geo["lines"]
     total_gpios = num * lines
-    devices = num + 3                       # GPIO 控制器 + I2C1 + ECSPI4 + 负向设备
-    drivers = 4                             # gpio-mxc + imx_i2c + imx_ecspi + 负向驱动
+    devices = num + 4       # 5 路 GPIO + I2C1 + ECSPI4 + gpio-key + 负向设备
+    drivers = 5             # gpio-mxc + imx_i2c + imx_ecspi + gpio-key + 负向驱动
+    dbase = geo["domain_base"]              # 域分配出去的 virq 从这条线起算
+    # gpio 8 是 gpio-key 的「片上可控电平源」（drvgpiokey.c 用输出低造中断），
+    # 所以 bank0 的 GDIR 里除了演示自己开的 bit5，还常驻这一位。
+    relay = 1 << 8
 
     def need(pattern, what, count=1):
         found = re.findall(pattern, text, re.M)
@@ -267,10 +286,10 @@ def judge(text, geo, ldrvfs=False):
     #     板级资源，不是驱动里的常数），且不再出现"没描述中断"的降级行 ---
     for i, base in enumerate(geo["bases"]):
         need(r"imx6ul-gpio\.%d: imx6ul-gpio base=0x%x ngpio=%d irq=%d "
-             r"gdir=0x[0-9a-f]{8} dr=0x[0-9a-f]{8} psr=0x[0-9a-f]{8}"
-             % (i, base, lines, geo["irqs"][i]),
-             "gpio.%d probe summary (base=0x%x irq=%d)"
-             % (i, base, geo["irqs"][i]))
+             r"irq_hi=%d gdir=0x[0-9a-f]{8} dr=0x[0-9a-f]{8} psr=0x[0-9a-f]{8}"
+             % (i, base, lines, geo["irqs"][i], geo["irqs"][i] + 1),
+             "gpio.%d probe summary (base=0x%x irq=%d/%d)"
+             % (i, base, geo["irqs"][i], geo["irqs"][i] + 1))
     if "no interrupt described" in text:
         problems.append("gpio probe fell back to irq-disabled although the "
                         "board provides an IRQ resource")
@@ -284,8 +303,8 @@ def judge(text, geo, ldrvfs=False):
     # --- 总线账本 ---
     need(r"^\[LDRV\] init=0$", "init rc=0")
     need(r"^\[LDRV\] bus devices=%d probed=%d failed=1$"
-         % (devices, num + 2),
-         "bus counts (devices=%d probed=%d failed=1)" % (devices, num + 1))
+         % (devices, num + 3),
+         "bus counts (devices=%d probed=%d failed=1)" % (devices, num + 3))
 
     # --- 编号边界：0..(total-1) 有效，total 无效 ---
     valid_str = "[LDRV] valid 0=1 31=1 %d=1 %d=1 %d=0" % (
@@ -301,28 +320,33 @@ def judge(text, geo, ldrvfs=False):
     need(r"^\[LDRV\] req_dup=-16$", "duplicate request -> -EBUSY")
     need(r"^\[LDRV\] req_bad=-22$", "bad gpio -> -EINVAL")
     need(r"^\[LDRV\] noreq=-1$", "no-request op -> -EPERM")
-    need(r"^\[LDRV\] to_irq=%d$" % (geo["irqs"][0] + 5),
-         "gpio_to_irq = merge irq + offset")
-    need(r"^\[LDRV\] to_irq_b1=%d$" % (geo["irqs"][1] + 5),
-         "gpio_to_irq on bank 1 uses that bank's merge irq")
+    need(r"^\[LDRV\] to_irq=%d$" % (dbase + 5),
+         "gpio_to_irq = irq_domain virq base + line offset")
+    need(r"^\[LDRV\] to_irq_b1=%d$" % (dbase + lines + 5),
+         "gpio_to_irq on bank 1 lands in that bank's own 32-virq window")
     need(r"^\[LDRV\] to_irq_end=%d$"
-         % (geo["irqs"][num - 1] + lines - 1),
-         "last line of the last bank maps to its merge irq + offset")
+         % (dbase + (num - 1) * lines + lines - 1),
+         "last line of the last bank = base + (num-1)*lines + lines-1")
 
     # --- 寄存器读数：输出走 DR 读改写（窗口只有 0x20 字节，没有 DR_SET） ---
-    need(r"^\[LDRV\] regs out1 gdir=00000020 dr=00000020 psr=00000000$",
-         "regs out1 (gdir=dr=bit5, psr stays 0 in QEMU)")
-    need(r"^\[LDRV\] regs set0 gdir=00000020 dr=00000000 psr=00000000$",
+    need(r"^\[LDRV\] regs out1 gdir=%08x dr=%08x psr=00000000$"
+         % (relay | 0x20, 0x20),
+         "regs out1 (gdir=relay|bit5, dr=bit5, psr stays 0 in QEMU)")
+    need(r"^\[LDRV\] regs set0 gdir=%08x dr=00000000 psr=00000000$"
+         % (relay | 0x20),
          "regs set0 (dr cleared, direction kept)")
-    need(r"^\[LDRV\] regs after-free gdir=00000000 dr=00000000 psr=00000000$",
-         "regs after free")
+    need(r"^\[LDRV\] regs after-free gdir=%08x dr=00000000 psr=00000000$"
+         % relay,
+         "regs after free (only the long-lived relay line is left)")
 
     # --- 账本：heap_used/peak 是定值的证明（arena 记账正确才等于这两个数），
     #     devres=12 证明负向探测的 1 块已回卷（13 条登记 - 1 条失败回卷）。 ---
+    # requests=1：gpio-key 常驻占着一条线（其余演示各自回卷干净）；
+    # heap_used/peak 仍是定值 —— 证明新加的 key 设备没从 arena 额外要块。
     need(r"^\[LDRV\] stats devices=%d drivers=%d probed=%d failed=1 chips=%d "
-         r"gpios=%d requests=0 heap_used=488 peak=528 fail=0 devres=12$"
-         % (devices, drivers, num + 2, num, total_gpios),
-         "stats line (heap_used=488 peak=528 devres=12)")
+         r"gpios=%d requests=1 heap_used=688 peak=728 fail=0 devres=12$"
+         % (devices, drivers, num + 3, num, total_gpios),
+         "stats line (requests=1 heap_used=688 peak=728 devres=12)")
 
     need(r"^\[LDRV\] PASS$", "PASS")
 
@@ -337,13 +361,15 @@ def judge(text, geo, ldrvfs=False):
     need(r"^\[GPIOD\] out_low_logic=0$", "active-low OUT_LOW -> logic 0")
     need(r"^\[GPIOD\] set1_raw=0$", "set_value(1) -> raw 0")
     need(r"^\[GPIOD\] set1_logic=1$", "set_value(1) -> logic 1")
-    need(r"^\[GPIOD\] to_irq=%d$" % (geo["irqs"][0] + 7),
-         "gpiod_to_irq resolves through the descriptor's chip")
+    need(r"^\[GPIOD\] to_irq=%d$" % (dbase + 7),
+         "gpiod_to_irq resolves through the descriptor's chip + domain")
     need(r"^\[GPIOD\] noent=-2$", "missing property -> -ENOENT")
-    need(r"^\[GPIOD\] requests_after_put=0$", "gpiod_put releases request ledger")
+    need(r"^\[GPIOD\] requests_after_put=1$",
+         "gpiod_put releases its own line (the gpio-key line stays requested)")
     need(r"^\[GPIOD\] devm_err=0$", "devm_gpiod_get ok")
-    need(r"^\[GPIOD\] devm_requests=1$", "devm request counted")
-    need(r"^\[GPIOD\] devm_after_release=0$", "devres release_all frees gpiod")
+    need(r"^\[GPIOD\] devm_requests=2$", "devm request counted on top of the key line")
+    need(r"^\[GPIOD\] devm_after_release=1$",
+         "devres release_all frees the devm line, key line survives")
     need(r"^\[GPIOD\] PASS$", "GPIOD PASS")
 
     # --- regmap（MMIO）：写穿透（无寄存器缓存）、update_bits 只动掩码位、
@@ -505,10 +531,11 @@ def judge(text, geo, ldrvfs=False):
     need(r"^\[GPIOARR\] ndescs=2$", "array: ndescs=2")
     need(r"^\[GPIOARR\] desc0_low=0$", "array: [0] active high")
     need(r"^\[GPIOARR\] desc1_low=1$", "array: [1] active low")
-    need(r"^\[GPIOARR\] requests=2$", "array: both lines requested")
-    need(r"^\[GPIOARR\] after_put=0$", "array: put releases every line")
+    need(r"^\[GPIOARR\] requests=3$", "array: both lines requested (2 + key line)")
+    need(r"^\[GPIOARR\] after_put=1$", "array: put releases every line it took")
     need(r"^\[GPIOARR\] bad=-19$", "array: invalid cell -> -ENODEV")
-    need(r"^\[GPIOARR\] bad_left=0$", "array: partial array unwound")
+    need(r"^\[GPIOARR\] bad_left=1$",
+         "array: partial array unwound (only the key line is left)")
     need(r"^\[GPIOARR\] PASS$", "GPIOARR PASS")
 
     # --- 硬件消抖：没有板级钩子必须 -ENOTSUP（不假装消抖），装了才派发、
@@ -527,13 +554,13 @@ def judge(text, geo, ldrvfs=False):
     #     电平取反；chip 注销后 requests 回 0；越界 offset 让整个 chip 注册
     #     回卷（-EINVAL、requests 0、该区间不再有主人） ---
     need(r"^\[HOG\] add=0$", "hog: gpiochip_add_data with hog ok")
-    need(r"^\[HOG\] requests=2$", "hog: both lines requested automatically")
+    need(r"^\[HOG\] requests=3$", "hog: both lines requested automatically (+ key)")
     need(r"^\[HOG\] gdir2=0$", "hog: offset 2 driven as output")
     need(r"^\[HOG\] dr2=1$", "hog: output-high drives raw 1")
     need(r"^\[HOG\] dr5=0$", "hog: active-low + output-high drives raw 0")
-    need(r"^\[HOG\] after_remove=0$", "hog: requests cleared with chip")
+    need(r"^\[HOG\] after_remove=1$", "hog: requests cleared with the chip")
     need(r"^\[HOG\] oob=-22$", "hog: offset past ngpio -> -EINVAL")
-    need(r"^\[HOG\] oob_left=0$", "hog: no partial hog left behind")
+    need(r"^\[HOG\] oob_left=1$", "hog: no partial hog left behind")
     need(r"^\[HOG\] oob_valid=0$", "hog: chip registration rolled back")
     need(r"^\[HOG\] PASS$", "HOG PASS")
 
@@ -842,6 +869,68 @@ def judge(text, geo, ldrvfs=False):
     need(r"^\[IOMMU\] dma_domain=1$", "iommu: a DMA-type domain allocates too")
     need(r"^\[IOMMU\] PASS$", "IOMMU PASS")
 
+    # --- GPIO 中断链：一条真设备的低电平从「片上输出低」→ ICR 编程 →
+    #     ISR 置位 → 合并线 → 级联父线(98) → GIC → generic_handle_irq →
+    #     子线处理器 → disable_irq_nosync。四类证据各管一段：
+    #       · probe 行 + regs：连线与触发类型落到了寄存器上；
+    #       · GIC 的 pend/enab：合并线真的进了控制器、这条 SPI 真的使能；
+    #       · count/need_rearm：处理器真被叫到，且中断被关掉等 rearm；
+    #       · domains/maps/descs/generic/chained：走的是域层+级联，不是直接
+    #         调函数（chained==2 说明两条中断各过一次父线）。
+    need(r"^ark-gpio-key\.0: gpio-key gpio=8 virq=%d level=low"
+         % (dbase + 8), "gpio-key bound line 8 to its domain virq")
+    need(r"^\[GPIOIRQ\] gpio=8$", "gpioirq: handler reports gpio 8")
+    need(r"^\[GPIOIRQ\] virq=%d$" % (dbase + 8),
+         "gpioirq: virq = domain base + 8")
+    need(r"^\[GPIOIRQ\] virq_base=%d$" % dbase, "gpioirq: domain base")
+    need(r"^\[GPIOIRQ\] count1=1$", "gpioirq: first interrupt reached the handler")
+    need(r"^\[GPIOIRQ\] need_rearm1=1$",
+         "gpioirq: handler disabled its own line (level source would re-fire)")
+    need(r"^\[GPIOIRQ\] rearm=0$", "gpioirq: rearm accepted")
+    need(r"^\[GPIOIRQ\] count2=2$", "gpioirq: rearm re-armed the same line")
+    need(r"^\[GPIOIRQ\] need_rearm2=1$", "gpioirq: second interrupt handled too")
+    need(r"^\[GPIOIRQ\] gic_enab98=1$",
+         "gpioirq: the merge SPI (INTID 98) is enabled in GICD_ISENABLER word 3")
+    need(r"^\[GPIOIRQ\] gic_pend98=0$",
+         "gpioirq: the merge line is no longer pending (it was acknowledged)")
+
+    # 寄存器面：ICR 上 line 8 的两位必须是 00（低电平）；ISR 的 bit8 必须还
+    # 立着（QEMU 的电平型 ISR 只置不清，处理器关掉 IMR 后就停在那儿）。
+    for tag in ("before", "after1", "after2"):
+        m = re.search(r"^\[GPIOIRQ\] regs %s icr1=([0-9A-Fa-f]{8}) "
+                      r"icr2=([0-9A-Fa-f]{8}) imr=([0-9A-Fa-f]{8}) "
+                      r"isr=([0-9A-Fa-f]{8})$" % tag, text, re.M)
+        if not m:
+            problems.append("gpioirq: missing/incomplete regs %s line" % tag)
+            continue
+        icr1 = int(m.group(1), 16)
+        isr = int(m.group(4), 16)
+        if ((icr1 >> 16) & 0x3) != 0:
+            problems.append("gpioirq: regs %s: line 8 is not coded as low level "
+                            "(icr1=%08x)" % (tag, icr1))
+        if (isr & 0x100) == 0:
+            problems.append("gpioirq: regs %s: ISR bit8 not set (isr=%08x) — "
+                            "the pin level never latched" % (tag, isr))
+
+    need(r"^\[GPIOIRQ\] domains=%d$" % num,
+         "gpioirq: one irq_domain per controller")
+    need(r"^\[GPIOIRQ\] maps=%d$" % (num * lines),
+         "gpioirq: every line got a mapping")
+    need(r"^\[GPIOIRQ\] descs=%d$" % (num * lines + 2 * num),
+         "gpioirq: desc table = %d domains x %d + %d parent lines x 2"
+         % (num, lines, num))
+    need(r"^\[GPIOIRQ\] generic=2$",
+         "gpioirq: two interrupts went through generic_handle_irq")
+    need(r"^\[GPIOIRQ\] chained=2$",
+         "gpioirq: two interrupts came through the chained parent line")
+    need(r"^\[GPIOIRQ\] bad=0$", "gpioirq: no bad domain/chip calls")
+    need(r"^\[GPIOIRQ\] type_missing=0$",
+         "gpioirq: trigger type was programmed for both requests")
+    need(r"^\[GPIOIRQ\] PASS$", "GPIOIRQ PASS")
+
+    if "wait1_timeout" in text or "wait2_timeout" in text:
+        problems.append("gpioirq: the handler never ran (wait timed out)")
+
     # --- /sys（ldrvfs）：sysfs 属性表与 debugfs 值表在 VFS 下的只读视图。
     #     路径相对 /sys：devices/<dev>/<attr>、kernel/debug/<key>。要求列出来的
     #     名字都在登记表里（不编）、读出来的值与 show 输出一致（现读现生成）、
@@ -857,7 +946,7 @@ def judge(text, geo, ldrvfs=False):
         need(r"^\[LDRVFS\] root_kernel=1$", "ldrvfs: /sys/kernel listed")
         need(r"^\[LDRVFS\] stale_dev=0$",
              "ldrvfs: unregistered device no longer listed (no shell device)")
-        need(r"^\[LDRVFS\] dev_is_dir=8$",
+        need(r"^\[LDRVFS\] dev_is_dir=%d$" % devices,
              "ldrvfs: stat says directory for /sys/devices (S_IFDIR)")
         need(r"^\[LDRVFS\] add_rw=0$", "ldrvfs: probe device created")
         need(r"^\[LDRVFS\] add_ro=0$", "ldrvfs: its attributes added")
@@ -922,41 +1011,45 @@ def _synthetic(geo, **over):
     num = geo["num"]
     lines = geo["lines"]
     total = num * lines
-    heap_used = over.get("heap_used", 488)
+    heap_used = over.get("heap_used", 688)
     devres = over.get("devres", 12)
+    dbase = geo["domain_base"]
+    relay = over.get("relay", 1 << 8)
     rows = []
     for i, base in enumerate(geo["bases"]):
         rows.append("imx6ul-gpio.%d: imx6ul-gpio base=0x%x ngpio=%d irq=%d "
-                    "gdir=0x%08x dr=0x%08x psr=0x%08x"
+                    "irq_hi=%d gdir=0x%08x dr=0x%08x psr=0x%08x"
                     % (i, over.get("base_%d" % i, base), lines,
-                       over.get("irq_%d" % i, geo["irqs"][i]), 0, 0, 0))
+                       over.get("irq_%d" % i, geo["irqs"][i]),
+                       over.get("irqhi_%d" % i, geo["irqs"][i] + 1), 0, 0, 0))
     rows += [
         "ark-ldrv-probe-fail.0: intentional failure (negative probe)",
         "[ldrv] ark-ldrv-probe-fail: probe failed rc=-%d" % over.get("fail_rc", 5),
         "[LDRV] init=%d" % over.get("init", 0),
         "[LDRV] bus devices=%d probed=%d failed=1"
-        % (over.get("devices", num + 3), over.get("probed", num + 2)),
+        % (over.get("devices", num + 4), over.get("probed", num + 3)),
         "[LDRV] valid 0=1 31=1 %d=1 %d=1 %d=0"
         % (lines, total - 1, over.get("valid_total", total)),
         "[LDRV] req=%d" % over.get("req", 0),
         "[LDRV] out1=%d" % over.get("out1", 0),
-        "[LDRV] regs out1 gdir=00000020 dr=00000020 psr=00000000",
+        "[LDRV] regs out1 gdir=%08x dr=00000020 psr=00000000" % (relay | 0x20),
         "[LDRV] get1=%d" % over.get("get1", 1),
-        "[LDRV] regs set0 gdir=00000020 dr=00000000 psr=00000000",
+        "[LDRV] regs set0 gdir=%08x dr=00000000 psr=00000000" % (relay | 0x20),
         "[LDRV] get0=%d" % over.get("get0", 0),
         "[LDRV] in=0",
         "[LDRV] dir_in=%d" % over.get("dir_in", 1),
         "[LDRV] req_dup=%d" % over.get("req_dup", -16),
         "[LDRV] req_bad=%d" % over.get("req_bad", -22),
         "[LDRV] noreq=%d" % over.get("noreq", -1),
-        "[LDRV] to_irq=%d" % over.get("to_irq", geo["irqs"][0] + 5),
-        "[LDRV] to_irq_b1=%d" % over.get("to_irq_b1", geo["irqs"][1] + 5),
+        "[LDRV] to_irq=%d" % over.get("to_irq", dbase + 5),
+        "[LDRV] to_irq_b1=%d" % over.get("to_irq_b1", dbase + lines + 5),
         "[LDRV] to_irq_end=%d"
-        % over.get("to_irq_end", geo["irqs"][num - 1] + lines - 1),
-        "[LDRV] regs after-free gdir=00000000 dr=00000000 psr=00000000",
-        "[LDRV] stats devices=%d drivers=4 probed=%d failed=1 chips=%d "
-        "gpios=%d requests=0 heap_used=%d peak=528 fail=0 devres=%d"
-        % (over.get("devices", num + 3), over.get("probed", num + 2), num,
+        % over.get("to_irq_end",
+                   dbase + (num - 1) * lines + lines - 1),
+        "[LDRV] regs after-free gdir=%08x dr=00000000 psr=00000000" % relay,
+        "[LDRV] stats devices=%d drivers=5 probed=%d failed=1 chips=%d "
+        "gpios=%d requests=1 heap_used=%d peak=728 fail=0 devres=%d"
+        % (over.get("devices", num + 4), over.get("probed", num + 3), num,
            total, heap_used, devres),
     ]
     if over.get("pass", True):
@@ -971,12 +1064,12 @@ def _synthetic(geo, **over):
         "[GPIOD] out_low_logic=0",
         "[GPIOD] set1_raw=0",
         "[GPIOD] set1_logic=1",
-        "[GPIOD] to_irq=%d" % over.get("gpiod_to_irq", geo["irqs"][0] + 7),
+        "[GPIOD] to_irq=%d" % over.get("gpiod_to_irq", dbase + 7),
         "[GPIOD] noent=%d" % over.get("gpiod_noent", -2),
-        "[GPIOD] requests_after_put=%d" % over.get("gpiod_req", 0),
+        "[GPIOD] requests_after_put=%d" % over.get("gpiod_req", 1),
         "[GPIOD] devm_err=0",
-        "[GPIOD] devm_requests=1",
-        "[GPIOD] devm_after_release=0",
+        "[GPIOD] devm_requests=%d" % over.get("gpiod_devm", 2),
+        "[GPIOD] devm_after_release=%d" % over.get("gpiod_devm_after", 1),
     ]
     if over.get("gpiod_pass", True):
         rows.append("[GPIOD] PASS")
@@ -1112,10 +1205,10 @@ def _synthetic(geo, **over):
         "[GPIOARR] ndescs=%d" % over.get("ga_ndescs", 2),
         "[GPIOARR] desc0_low=%d" % over.get("ga_low0", 0),
         "[GPIOARR] desc1_low=%d" % over.get("ga_low1", 1),
-        "[GPIOARR] requests=%d" % over.get("ga_req", 2),
-        "[GPIOARR] after_put=%d" % over.get("ga_after", 0),
+        "[GPIOARR] requests=%d" % over.get("ga_req", 3),
+        "[GPIOARR] after_put=%d" % over.get("ga_after", 1),
         "[GPIOARR] bad=%d" % over.get("ga_bad", -19),
-        "[GPIOARR] bad_left=%d" % over.get("ga_badleft", 0),
+        "[GPIOARR] bad_left=%d" % over.get("ga_badleft", 1),
     ]
     if over.get("gpioarr_pass", True):
         rows.append("[GPIOARR] PASS")
@@ -1133,13 +1226,13 @@ def _synthetic(geo, **over):
         rows.append("[DEBOUNCE] PASS")
     rows += [
         "[HOG] add=%d" % over.get("hog_add", 0),
-        "[HOG] requests=%d" % over.get("hog_req", 2),
+        "[HOG] requests=%d" % over.get("hog_req", 3),
         "[HOG] gdir2=%d" % over.get("hog_gdir", 0),
         "[HOG] dr2=%d" % over.get("hog_dr2", 1),
         "[HOG] dr5=%d" % over.get("hog_dr5", 0),
-        "[HOG] after_remove=%d" % over.get("hog_after", 0),
+        "[HOG] after_remove=%d" % over.get("hog_after", 1),
         "[HOG] oob=%d" % over.get("hog_oob", -22),
-        "[HOG] oob_left=%d" % over.get("hog_oobleft", 0),
+        "[HOG] oob_left=%d" % over.get("hog_oobleft", 1),
         "[HOG] oob_valid=%d" % over.get("hog_oobvalid", 0),
     ]
     if over.get("hog_pass", True):
@@ -1301,6 +1394,47 @@ def _synthetic(geo, **over):
             "[IOMMU] PASS",
         ]
     rows += [
+    ]
+    # GPIO 中断链：域层 + 级联父线 + 一条真设备低电平
+    if over.get("gpioirq", True):
+        gi_low = over.get("gi_level", "(片上输出低)")
+        rows += [
+            "ark-gpio-key.0: gpio-key gpio=8 virq=%d level=low%s"
+            % (over.get("gi_virq", dbase + 8), gi_low),
+            "[GPIOIRQ] regs before icr1=%s icr2=%s imr=%08x isr=%08x"
+            % (over.get("gi_icr1", "00000000"), over.get("gi_icr2", "00000000"),
+               over.get("gi_imr", 0), over.get("gi_isr", 0x1E0)),
+            "[GPIOIRQ] gic_pend98=%d" % over.get("gi_pend", 0),
+            "[GPIOIRQ] gic_enab98=%d" % over.get("gi_enab", 1),
+            "[GPIOIRQ] gpio=%d" % over.get("gi_gpio", 8),
+            "[GPIOIRQ] virq=%d" % over.get("gi_virq", dbase + 8),
+            "[GPIOIRQ] virq_base=%d" % over.get("gi_vbase", dbase),
+            "[GPIOIRQ] count1=%d" % over.get("gi_count1", 1),
+            "[GPIOIRQ] need_rearm1=%d" % over.get("gi_need1", 1),
+            "[GPIOIRQ] regs after1 icr1=%s icr2=%s imr=%08x isr=%08x"
+            % (over.get("gi_icr1", "00000000"), over.get("gi_icr2", "00000000"),
+               over.get("gi_imr", 0), over.get("gi_isr", 0x1E0)),
+        ]
+        if over.get("gi_timeout"):
+            rows.append("[GPIOIRQ] wait1_timeout=1")
+        rows += [
+            "[GPIOIRQ] rearm=%d" % over.get("gi_rearm", 0),
+            "[GPIOIRQ] count2=%d" % over.get("gi_count2", 2),
+            "[GPIOIRQ] need_rearm2=%d" % over.get("gi_need2", 1),
+            "[GPIOIRQ] regs after2 icr1=%s icr2=%s imr=%08x isr=%08x"
+            % (over.get("gi_icr1", "00000000"), over.get("gi_icr2", "00000000"),
+               over.get("gi_imr", 0), over.get("gi_isr2", 0x1C0)),
+            "[GPIOIRQ] domains=%d" % over.get("gi_domains", num),
+            "[GPIOIRQ] maps=%d" % over.get("gi_maps", total),
+            "[GPIOIRQ] descs=%d" % over.get("gi_descs", total + 2 * num),
+            "[GPIOIRQ] generic=%d" % over.get("gi_generic", 2),
+            "[GPIOIRQ] chained=%d" % over.get("gi_chained", 2),
+            "[GPIOIRQ] bad=%d" % over.get("gi_bad", 0),
+            "[GPIOIRQ] type_missing=%d" % over.get("gi_type", 0),
+        ]
+        if over.get("gi_pass", True):
+            rows.append("[GPIOIRQ] PASS")
+    rows += [
         "[IRQSHARE] req_a=%d" % over.get("sh_reqa", 0),
         "[IRQSHARE] req_b=%d" % over.get("sh_reqb", 0),
         "[IRQSHARE] a=%d" % over.get("sh_a", 1),
@@ -1446,7 +1580,7 @@ def _synthetic(geo, **over):
                 "[LDRVFS] root_devices=%d" % over.get("fs_root_dev", 1),
                 "[LDRVFS] root_kernel=%d" % over.get("fs_root_kern", 1),
                 "[LDRVFS] stale_dev=%d" % over.get("fs_stale", 0),
-                "[LDRVFS] dev_is_dir=%d" % over.get("fs_dir", 8),
+                "[LDRVFS] dev_is_dir=%d" % over.get("fs_dir", num + 4),
                 "[LDRVFS] add_rw=%d" % over.get("fs_add_rw", 0),
                 "[LDRVFS] add_ro=%d" % over.get("fs_add_ro", 0),
                 "[LDRVFS] probe_dir=%d" % over.get("fs_probe", 1),
@@ -1516,7 +1650,8 @@ def self_check():
         ("FAIL leaked", {"extra": "[LDRV] PASS FAIL"}),
         ("gpiod irq mapping lost", {"gpiod_to_irq": -38}),
         ("gpiod noent wrong", {"gpiod_noent": 0}),
-        ("gpiod request leaked", {"gpiod_req": 1}),
+        ("gpiod request leaked", {"gpiod_req": 2}),
+        ("gpiod devm line never released", {"gpiod_devm_after": 2}),
         ("gpiod PASS missing", {"gpiod_pass": False}),
         ("regmap oob allowed", {"rm_oob": 0}),
         ("regmap cached not hardware", {"rm_bit5": 0}),
@@ -1540,6 +1675,20 @@ def self_check():
         ("iommu freed domain kept its mapping", {"io_aftermap": 1}),
         ("iommu page table disagrees with the ledger", {"io_ptmismatch": 1}),
         ("iommu PASS missing", {"iommu_pass": False}),
+        ("gpio irq handler never ran", {"gi_timeout": True}),
+        ("chained parent line bypassed", {"gi_chained": 0}),
+        ("child virq collides with the parent INTID", {"gi_virq": 98}),
+        ("pin level never latched into ISR", {"gi_isr": 0x0E0}),
+        ("trigger type left unprogrammed", {"gi_type": 1}),
+        ("merge SPI left disabled in the GIC", {"gi_enab": 0}),
+        ("merge line still pending after EOI", {"gi_pend": 1}),
+        ("desc table too small for the domains", {"gi_descs": 160}),
+        ("handler did not disable its own line", {"gi_need1": 0}),
+        ("rearm dropped the line", {"gi_count2": 1}),
+        ("domain missing for a controller", {"gi_domains": 4}),
+        ("one line never mapped", {"gi_maps": 159}),
+        ("handler reports the wrong pin", {"gi_gpio": 9}),
+        ("GPIOIRQ PASS missing", {"gi_pass": False}),
         ("spi jedec read wrong", {"spi_jedec": 0}),
         ("spi sysfs and direct reads disagree", {"spi_rdid": 0xEF4016}),
         ("spi chip select never asserted", {"spi_cs_asserts": 0}),
@@ -1580,11 +1729,11 @@ def self_check():
         ("dmam release leaked the registration", {"dm_rel_reg": 1}),
         ("dmam release did not force the live block", {"dm_rel_forced": 0}),
         ("dmam release block not returned to the board", {"dm_rel_free": 0}),
-        ("array not unwound", {"ga_badleft": 1}),
+        ("array not unwound", {"ga_badleft": 0}),
         ("array ndescs wrong", {"ga_ndescs": 1}),
         ("debounce faked without hook", {"db_nohook": 0}),
         ("debounce usec lost", {"db_usec": 0}),
-        ("hog partial left behind", {"hog_oobleft": 1}),
+        ("hog partial left behind", {"hog_oobleft": 0}),
         ("hog chip not rolled back", {"hog_oobvalid": 1}),
         ("hog active-low not inverted", {"hog_dr5": 1}),
         ("shared fan-out stops at first NONE", {"sh_b": 0}),
@@ -1947,9 +2096,14 @@ def main(argv):
            "refuse writes with -EROFS, a directory cannot be opened as a "
            "file, a removed device disappears at once, and the whole layer "
            "is compiled out when LDRVFS=0), "
+           "gpio irq (irq_chip per bank + one 32-line irq_domain each, a "
+           "level-low line armed as an on-chip relay source, ISR->merge "
+           "line->chained parent->generic_handle_irq->child handler, the "
+           "handler disabling its own line and a rearm re-arming it, while "
+           "the shim's desc table is sized from the domain count), "
            "[LDRV]/[GPIOD]/[REGMAP]/[PINCTRL]/[DMA]/[SG]/[DMAPOOL]/[DMAMASK]/"
-           "[CLK]/[SYSFS]/[DBGFS]/[DMAENG]/[I2C]/[SPI]/[IOMMU]/[LDRVFS]/"
-           "[GPIOARR]/[DEBOUNCE]/"
+           "[CLK]/[SYSFS]/[DBGFS]/[DMAENG]/[I2C]/[SPI]/[IOMMU]/[GPIOIRQ]/"
+           "[LDRVFS]/[GPIOARR]/[DEBOUNCE]/"
            "[HOG]/[IRQSHARE]/[IRQTHREAD] "
            "PASS on %s"
            % (geo["num"],

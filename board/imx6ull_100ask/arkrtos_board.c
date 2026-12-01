@@ -174,16 +174,21 @@ void arkrtos_port_board_init(void)
 #define IMX6UL_GPIO_REG_BYTES   0x1000u
 #define IMX6UL_GPIO_NUM         5u
 
-/* 每路 GPIO 的合并中断在 GIC 上的 SPI 号：GPIO1 = 66 … GPIO5 = 70（RM 表 3-2
- * "GPIO interrupts"，与 Linux `arch/arm/boot/dts/imx6ul.dtsi` 的
- * `interrupts = <GIC_SPI 66 …>` 一致）。这一行是**板级事实**：换 SoC 只改这里的
- * 编号，驱动与内核核心一行不动。 */
-#define IMX6UL_GPIO_IRQ(n)      (66u + (uint32)(n))
+/* 每路 GPIO 的合并中断：数据手册给的是 GIC SPI 号（GPIO1 = 66 … GPIO5 = 70，
+ * RM 表 3-2 "GPIO interrupts"，与 Linux `arch/arm/boot/dts/imx6ul.dtsi` 的
+ * `interrupts = <GIC_SPI 66 …>` 一致），但**送进 GIC 分发器的是扁平 INTID**
+ * —— QEMU/ARM 的 `gic_set_irq()` 把外部输入索引加 32（GIC_INTERNAL），所以
+ * SPI 66 在 GICD_ISENABLER 上的位号是 98。板级给的就是这个扁平号（与
+ * 驱动里 `arkrtos_irq_dispatch(iar)` 直接拿 IAR 的 INTID 分发同口径）。
+ * 每路两条：低 16 线与高 16 线各一条（RM 32.4.1 的 GPIO interrupt 结构）。
+ * 这一行是**板级事实**：换 SoC 只改这里的编号，驱动与内核核心一行不动。 */
+#define IMX6UL_GPIO_IRQ(n)      (98u + (2u * (uint32)(n)))
+#define IMX6UL_GPIO_IRQ_HI(n)   (IMX6UL_GPIO_IRQ(n) + 1u)
 
-/* 每个设备两条资源：MMIO 窗口 + 合并中断号。顺序无所谓，
- * `platform_get_resource()` 按 flags 取。 */
-static struct resource        s_ldrv_gpio_res[IMX6UL_GPIO_NUM][2];
-static struct resource        s_ldrv_gpio_irq[IMX6UL_GPIO_NUM];
+/* 每个设备三条资源：MMIO 窗口 + 两条合并中断。顺序无所谓，
+ * `platform_get_resource()` 按 flags 取，`platform_get_irq(pdev, i)` 按序号取。 */
+static struct resource        s_ldrv_gpio_res[IMX6UL_GPIO_NUM][3];
+static struct resource        s_ldrv_gpio_irq[IMX6UL_GPIO_NUM][2];
 static struct device_node     s_ldrv_gpio_np[IMX6UL_GPIO_NUM];
 static struct platform_device s_ldrv_gpio_dev[IMX6UL_GPIO_NUM];
 
@@ -226,6 +231,21 @@ static struct resource        s_ldrv_spi_res;
 static struct device_node     s_ldrv_spi_np;
 static struct platform_device s_ldrv_spi_dev;
 
+/* GPIO 键客户端设备（drvgpiokey.c）：compatible `ark,gpio-key`，属性只有一个
+ * `gpio` = 全局编号。为什么选 8 号线：bank0 的 0..9 里 1/2/5/6/7/9 已被其它
+ * 演示占用（数组/hog/描述符层），8 号空着；换成别的脚只改这一个数字。
+ * **不放中断资源**：virq 由 GPIO 控制器的域分配，板级无从预知（域在
+ * gpio-mxc 的 probe 里才建），客户端驱动用 gpio_to_irq() 查 —— 这正是
+ * irq_domain 存在的意义，也是"板级不猜号"的边界。 */
+static const struct ldrv_property s_ldrv_key_props[] = {
+    ARK_LDRV_PROP_U32("gpio", 8u),
+    ARK_LDRV_PROP_END
+};
+static const struct device_node s_ldrv_key_np = {
+    "gpio-keys", "ark,gpio-key", s_ldrv_key_props, 1u, 0u
+};
+static struct platform_device s_ldrv_key_dev;
+
 /* 负向设备：compatible 命中负向驱动，probe 里先 devm_kzalloc(32) 再返回 -EIO。
  * 门禁据此核对两件事：失败计数 +1、devres 逆序回卷（heap_used 回到 0）。 */
 static const struct device_node s_ldrv_fail_np = {
@@ -252,12 +272,18 @@ void arkrtos_dev_board_init(void)
         s_ldrv_gpio_res[i][0].name  = s_ldrv_gpio_dev_name[i];
         s_ldrv_gpio_res[i][0].flags = IORESOURCE_MEM;
 
-        s_ldrv_gpio_irq[i].start = (arkrtos_uptr_t)IMX6UL_GPIO_IRQ(i);
-        s_ldrv_gpio_irq[i].end   = (arkrtos_uptr_t)IMX6UL_GPIO_IRQ(i);
-        s_ldrv_gpio_irq[i].name  = s_ldrv_gpio_dev_name[i];
-        s_ldrv_gpio_irq[i].flags = IORESOURCE_IRQ;
+        s_ldrv_gpio_irq[i][0].start = (arkrtos_uptr_t)IMX6UL_GPIO_IRQ(i);
+        s_ldrv_gpio_irq[i][0].end   = (arkrtos_uptr_t)IMX6UL_GPIO_IRQ(i);
+        s_ldrv_gpio_irq[i][0].name  = s_ldrv_gpio_dev_name[i];
+        s_ldrv_gpio_irq[i][0].flags = IORESOURCE_IRQ;
 
-        s_ldrv_gpio_res[i][1] = s_ldrv_gpio_irq[i];
+        s_ldrv_gpio_irq[i][1].start = (arkrtos_uptr_t)IMX6UL_GPIO_IRQ_HI(i);
+        s_ldrv_gpio_irq[i][1].end   = (arkrtos_uptr_t)IMX6UL_GPIO_IRQ_HI(i);
+        s_ldrv_gpio_irq[i][1].name  = s_ldrv_gpio_dev_name[i];
+        s_ldrv_gpio_irq[i][1].flags = IORESOURCE_IRQ;
+
+        s_ldrv_gpio_res[i][1] = s_ldrv_gpio_irq[i][0];
+        s_ldrv_gpio_res[i][2] = s_ldrv_gpio_irq[i][1];
 
         s_ldrv_gpio_np[i].name       = s_ldrv_gpio_node_name[i];
         s_ldrv_gpio_np[i].compatible = "fsl,imx6ul-gpio";
@@ -270,7 +296,7 @@ void arkrtos_dev_board_init(void)
         s_ldrv_gpio_dev[i].dev.init_name = s_ldrv_gpio_dev_name[i];
         s_ldrv_gpio_dev[i].dev.of_node   = &s_ldrv_gpio_np[i];
         s_ldrv_gpio_dev[i].resource      = &s_ldrv_gpio_res[i][0];
-        s_ldrv_gpio_dev[i].num_resources = 2u;
+        s_ldrv_gpio_dev[i].num_resources = 3u;
         s_ldrv_gpio_dev[i].platform_data = 0;
         s_ldrv_gpio_dev[i].probed        = 0u;
 
@@ -322,6 +348,16 @@ void arkrtos_dev_board_init(void)
     s_ldrv_spi_dev.platform_data = 0;
     s_ldrv_spi_dev.probed        = 0u;
     (void)platform_device_register(&s_ldrv_spi_dev);
+
+    s_ldrv_key_dev.name          = "ark-gpio-key";
+    s_ldrv_key_dev.id            = 0;
+    s_ldrv_key_dev.dev.init_name = "ark-gpio-key.0";
+    s_ldrv_key_dev.dev.of_node   = &s_ldrv_key_np;
+    s_ldrv_key_dev.resource      = 0;
+    s_ldrv_key_dev.num_resources = 0u;
+    s_ldrv_key_dev.platform_data = 0;
+    s_ldrv_key_dev.probed        = 0u;
+    (void)platform_device_register(&s_ldrv_key_dev);
 
     s_ldrv_fail_dev.name          = "ark-ldrv-probe-fail";
     s_ldrv_fail_dev.id            = 0;

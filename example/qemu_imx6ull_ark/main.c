@@ -61,6 +61,14 @@
 #include <linux/i2c.h>          /* I2C 总线：适配器/客户端/驱动/传输/SMBus 助手 */
 #include <linux/iommu.h>
 #include <linux/spi.h>          /* SPI 总线：控制器/设备/驱动/消息泵（寄存器时序在板级） */         /* IOMMU：域/设备绑定/映射账本（页表与 TLB 在板级） */
+
+/* 板级私有读数 API（`drvgpio_mxc.c` / `drvgpiokey.c` 导出）。声明就近放在
+ * 调用方 —— 与 imx_ecspi_stat 同做法：它们是**板级事实**（这颗 SoC 的寄存器
+ * 与这颗板上的键），不进内核头，也不进 shim。 */
+int mxc_gpio_irq_stat(unsigned int bank, uint32 *icr1, uint32 *icr2,
+                      uint32 *imr, uint32 *isr, int32 *virq_base);
+int imx_gpio_key_stat(uint32 *count, int *irq, uint32 *gpio, uint32 *need_rearm);
+int imx_gpio_key_rearm(void);
 #if (ARKRTOS_USE_LDRVFS == 1)
 #include "arkrtos_vfs.h"         /* LDRVFS 演示：按路径读 /sys（属性与调试值） */
 #endif
@@ -1069,19 +1077,35 @@ static void ldrv_demo(void)
     rc = gpio_direction_output(7u, 1);
     ldrv_kv_int("noreq", rc);
     if(rc != -1) { bad = 1; }
-    /* 中断号是板级资源给的（GPIO1..5 = 66..70，与 Linux DT 同口径），
-     * 驱动只做 "合并号 + 线偏移"。QEMU 的 imx.gpio 不实现线路触发，所以这里
-     * 核对的是**编号**：bank0 的 5 号线 = 66+5，bank1 的 5 号线 = 67+5，
-     * 最后一条线（bank4 offset31）= 70+31。 */
-    rc = gpio_to_irq(5u);
-    ldrv_kv_int("to_irq", rc);
-    if(rc != 71) { bad = 1; }
-    rc = gpio_to_irq(37u);
-    ldrv_kv_int("to_irq_b1", rc);
-    if(rc != 72) { bad = 1; }
-    rc = gpio_to_irq(159u);
-    ldrv_kv_int("to_irq_end", rc);
-    if(rc != 101) { bad = 1; }
+    /* 中断号：gpio-mxc 在 probe 里建了线性域，`gpio_to_irq()` 返回的是**域分配
+     * 的 virq**（动态区从 ARKRTOS_IRQ_DOMAIN_BASE = 160 起，每路 32 条），
+     * 不再是"合并中断号 + 线偏移"——那个旧口径在 bank 之间会重叠（bank0 的
+     * 66..97 与 bank1 的 67..98 抢号），域正是为消除它而存在。期望值用驱动
+     * 现场报出的域基址算（不抄常数），绝对值另由门禁按头文件里的基址独立核对：
+     * bank0 5 号线 = 160+5，bank1 的 5 号线 = 192+5，最后一条 = 288+31。 */
+    {
+        uint32 icr1;
+        uint32 icr2;
+        uint32 imr;
+        uint32 isr;
+        int32 vb0 = -1;
+        int32 vb1 = -1;
+        int32 vb4 = -1;
+
+        (void)mxc_gpio_irq_stat(0u, &icr1, &icr2, &imr, &isr, &vb0);
+        (void)mxc_gpio_irq_stat(1u, &icr1, &icr2, &imr, &isr, &vb1);
+        (void)mxc_gpio_irq_stat(4u, &icr1, &icr2, &imr, &isr, &vb4);
+
+        rc = gpio_to_irq(5u);
+        ldrv_kv_int("to_irq", rc);
+        if((vb0 < 0) || (rc != vb0 + 5)) { bad = 1; }
+        rc = gpio_to_irq(37u);
+        ldrv_kv_int("to_irq_b1", rc);
+        if((vb1 < 0) || (rc != vb1 + 5)) { bad = 1; }
+        rc = gpio_to_irq(159u);
+        ldrv_kv_int("to_irq_end", rc);
+        if((vb4 < 0) || (rc != vb4 + 31)) { bad = 1; }
+    }
 
     /* 释放后 request 计数必须回到 0（账本不能漏减）。 */
     gpio_free(5u);
@@ -1153,7 +1177,16 @@ static void gpiod_demo(void)
     struct gpio_desc *lo;
     struct gpio_desc *dm;
     arkrtos_ldrv_stats_t st;
+    uint32 req_base = 0u;
     int32 bad = 0;
+
+    /* "requests 回到 0"这类判据在本 demo 里必须相对**本段入口**算：
+     * gpio-key 驱动 probe 时申请 1 条线并一直占着（按键必须守着），
+     * 全局计数因此不是 0。拿绝对值当判据，仪器就会把外来消费者误判成
+     * 自己的泄漏。 */
+    if (arkrtos_ldrv_stats(&st) == 0) {
+        req_base = st.requests;
+    }
 
     dev.init_name = "gpiod-demo";
     dev.of_node = &s_gpiod_np;
@@ -1195,12 +1228,23 @@ static void gpiod_demo(void)
         bad = 1;
     }
 
-    /* 描述符到中断号：gpio-mxc 的 to_irq 用板级给的合并号 + 线偏移
-     * （reset-gpios 是 bank0 offset 7 → 66+7），不猜、也不返回 0。 */
-    gpiod_kv("to_irq", gpiod_to_irq(lo));
-    if(gpiod_to_irq(lo) != 73)
+    /* 描述符到中断号：gpio-mxc 的 to_irq 走域（reset-gpios 是 bank0 offset 7
+     * → 域基址 + 7），不猜、也不返回 0。域基址从驱动现场读，不抄常数。 */
     {
-        bad = 1;
+        uint32 icr1;
+        uint32 icr2;
+        uint32 imr;
+        uint32 isr;
+        int32 vb0 = -1;
+        int32 want;
+
+        (void)mxc_gpio_irq_stat(0u, &icr1, &icr2, &imr, &isr, &vb0);
+        want = (vb0 >= 0) ? (vb0 + 7) : -1;
+        gpiod_kv("to_irq", gpiod_to_irq(lo));
+        if(gpiod_to_irq(lo) != want)
+        {
+            bad = 1;
+        }
     }
 
     /* 属性不存在 → -ENOENT，不能返回 NULL 让驱动空指针 */
@@ -1214,7 +1258,7 @@ static void gpiod_demo(void)
 
     gpiod_put(hi);
     gpiod_put(lo);
-    if((arkrtos_ldrv_stats(&st) == 0) && (st.requests != 0u))
+    if((arkrtos_ldrv_stats(&st) == 0) && (st.requests != req_base))
     {
         bad = 1;
     }
@@ -1230,7 +1274,7 @@ static void gpiod_demo(void)
     gpiod_kv("devm_after_release", (arkrtos_ldrv_stats(&st) == 0) ?
              (int32)st.requests : -1);
     if(IS_ERR(dm) ||
-       ((arkrtos_ldrv_stats(&st) == 0) && (st.requests != 0u)))
+       ((arkrtos_ldrv_stats(&st) == 0) && (st.requests != req_base)))
     {
         bad = 1;
     }
@@ -3571,8 +3615,15 @@ static void gpio_ext_demo(void)
     struct gpio_desc *d;
     arkrtos_ldrv_stats_t st;
     struct gext_fake_chip *g = &s_gext_chip;
+    uint32 req_base = 0u;
     int32 bad = 0;
     int32 v;
+
+    /* 同 gpiod_demo：requests 判据全部相对本段入口。gpio-key 常驻占 1 条线，
+     * 绝对 0 已经不是这个系统的合法稳定值。 */
+    if (arkrtos_ldrv_stats(&st) == 0) {
+        req_base = st.requests;
+    }
 
     /* ---------- 数组 ---------- */
     dev.init_name = "gpioarr-demo";
@@ -3599,7 +3650,7 @@ static void gpio_ext_demo(void)
         gpiod_put_array(arr);
         gext_kv("GPIOARR", "after_put",
                 (arkrtos_ldrv_stats(&st) == 0) ? (int32)st.requests : -1);
-        if((arkrtos_ldrv_stats(&st) != 0) || (st.requests != 0u))
+        if((arkrtos_ldrv_stats(&st) != 0) || (st.requests != req_base))
         {
             bad = 1;
         }
@@ -3614,7 +3665,7 @@ static void gpio_ext_demo(void)
     }
     gext_kv("GPIOARR", "bad_left",
             (arkrtos_ldrv_stats(&st) == 0) ? (int32)st.requests : -1);
-    if((arkrtos_ldrv_stats(&st) != 0) || (st.requests != 0u))
+    if((arkrtos_ldrv_stats(&st) != 0) || (st.requests != req_base))
     {
         bad = 1;
     }
@@ -3691,7 +3742,7 @@ hog_part:
         gext_kv("HOG", "gdir2", (int32)g->gdir[2]);
         gext_kv("HOG", "dr2", (int32)g->dr[2]);
         gext_kv("HOG", "dr5", (int32)g->dr[5]);
-        if((arkrtos_ldrv_stats(&st) != 0) || (st.requests != 2u) ||
+        if((arkrtos_ldrv_stats(&st) != 0) || (st.requests != (req_base + 2u)) ||
            (g->gdir[2] != 0u) || (g->dr[2] != 1u) || (g->dr[5] != 0u))
         {
             bad = 1;
@@ -3699,7 +3750,7 @@ hog_part:
         gpiochip_remove(&g->chip);
         gext_kv("HOG", "after_remove",
                 (arkrtos_ldrv_stats(&st) == 0) ? (int32)st.requests : -1);
-        if((arkrtos_ldrv_stats(&st) != 0) || (st.requests != 0u))
+        if((arkrtos_ldrv_stats(&st) != 0) || (st.requests != req_base))
         {
             bad = 1;
         }
@@ -3730,7 +3781,7 @@ hog_part:
         gext_kv("HOG", "oob_left",
                 (arkrtos_ldrv_stats(&st) == 0) ? (int32)st.requests : -1);
         gext_kv("HOG", "oob_valid", gpio_is_valid(200));
-        if((arkrtos_ldrv_stats(&st) != 0) || (st.requests != 0u))
+        if((arkrtos_ldrv_stats(&st) != 0) || (st.requests != req_base))
         {
             bad = 1;
         }
@@ -3961,6 +4012,196 @@ static void irq_ext_demo(void)
 }
 #endif /* ARKRTOS_USE_IRQ */
 
+#if (ARKRTOS_USE_IRQ == 1)
+/* ============================================================
+ * GPIO 中断触发链的端到端读数（[GPIOIRQ] 行）
+ * @details 这条链是「irq_domain + irq_chip + 级联」三件事合起来的验收：
+ *          gpio-mxc 在 probe 里给每路建线性域（基址 160 + 32*bank）、挂
+ *          irq_chip（ICR/IMR/ISR）、把两条合并线（98/99 …）挂上级联处理器；
+ *          gpio-key 客户端用 gpio_to_irq() 拿域编号并 request_irq(IRQF_TRIGGER_LOW)。
+ *
+ *          **为什么低电平能触发**：QEMU 的 imx_gpio 在写 ICR/IMR/ISR/GDIR 时
+ *          会按当前 PSR 重新评估挂起位，而 PSR 复位为 0。于是「把某线配成低
+ *          电平有效」这一动作本身就让 `0 == PSR[line]` 成立 → ISR 置位 →
+ *          IMR 一开就是一条真中断。边沿型在 EVK 上没法验证（没有器件驱动
+ *          GPIO 输入），本档不假装能验。
+ *
+ *          **处理器为什么必须关自己**：引脚恒在低电平，处理完放开就立刻重入
+ *          （真硅上按键按住不放也是同一个物理事实）。所以处理器
+ *          disable_irq_nosync() 收敛，再由 `imx_gpio_key_rearm()` 模拟
+ *          "下半部重新武装"：高电平（清旧挂起）→ 低电平（重新置起）→ 使能。
+ * ============================================================ */
+/* 等按键计数到 want。返回 1 = 等到了，0 = 超时（仪器不能因为一个没来的
+ * 中断就永久卡在自旋里 —— 那样门禁只会看到"超时"，看不到 IMR/ISR 读数，
+ * 根因就被埋掉了）。上限按 icount 下每秒可走的轮数量级取。 */
+static uint32 gpioirq_wait(uint32 want)
+{
+    uint32 spin;
+    uint32 c;
+    uint32 g;
+    uint32 n;
+    int i;
+
+    for(spin = 0u; spin < 20000u; spin++)
+    {
+        c = 0u;
+        g = 0u;
+        n = 0u;
+        i = -1;
+        if((imx_gpio_key_stat(&c, &i, &g, &n) == 0) && (c >= want))
+        {
+            return 1u;
+        }
+        if((spin & 0xFFFFu) == 0u)
+        {
+            /* 同 irq_ext_wait：纯自循环在 icount 下可能一直被 TB 链接，核
+             * 不回宿主循环，挂起的中断就取不到；wfi 让核退出当前 TB。 */
+            __asm__ volatile("wfi" ::: "memory");
+        }
+    }
+    return 0u;
+}
+
+static void gpioirq_regs_line(const char *tag)
+{
+    uint32 icr1 = 0u;
+    uint32 icr2 = 0u;
+    uint32 imr = 0u;
+    uint32 isr = 0u;
+    int32 vb = -1;
+
+    if(mxc_gpio_irq_stat(0u, &icr1, &icr2, &imr, &isr, &vb) != 0)
+    {
+        arkrtos_board_puts("[GPIOIRQ] regs unavailable\n");
+        return;
+    }
+    arkrtos_board_puts("[GPIOIRQ] regs ");
+    arkrtos_board_puts(tag);
+    arkrtos_board_puts(" icr1=");
+    arkrtos_board_puthex(icr1);
+    arkrtos_board_puts(" icr2=");
+    arkrtos_board_puthex(icr2);
+    arkrtos_board_puts(" imr=");
+    arkrtos_board_puthex(imr);
+    arkrtos_board_puts(" isr=");
+    arkrtos_board_puthex(isr);
+    arkrtos_board_putc('\n');
+}
+
+static void gpio_irq_demo(void)
+{
+    arkrtos_ldrv_irq_domain_stats_t ds;
+    uint32 count = 0u;
+    uint32 gpio = 0u;
+    uint32 need_rearm = 0u;
+    uint32 icr1;
+    uint32 icr2;
+    uint32 imr;
+    uint32 isr;
+    int32 vb0 = -1;
+    int irq = -1;
+    int32 rc;
+    int32 bad = 0;
+
+    if(imx_gpio_key_stat(&count, &irq, &gpio, &need_rearm) != 0)
+    {
+        arkrtos_board_puts("[GPIOIRQ] key=ENODEV\n[GPIOIRQ] FAIL\n");
+        return;
+    }
+    (void)mxc_gpio_irq_stat(0u, &icr1, &icr2, &imr, &isr, &vb0);
+
+    /* 等待之前先把寄存器读出来：ICR/IMR/ISR 是"链有没有武装"的唯一证据，
+     * 中断一直不来时，没有这一行就只剩"卡死"一个症状。 */
+    gpioirq_regs_line("before");
+    /* GIC 侧的两个位是把"控制器内"与"控制器外"分开的关键证据：
+     * ISPENDR（0xA0120C，INTID 98 = 3*32+2）为 1 说明 GPIO 的合并线真的
+     * 拉高了；ISENABLER（0xA0110C）为 1 说明这条 SPI 在分发侧是开的。
+     * 两者都对而处理器没跑 → 问题在中断入口；两者有 0 → 问题在连线。 */
+    {
+        uint32 pend = *(volatile uint32 *)(0x00A01000u + 0x200u + 12u);
+        uint32 enab = *(volatile uint32 *)(0x00A01000u + 0x100u + 12u);
+        gext_kv("GPIOIRQ", "gic_pend98", (int32)((pend >> 2) & 1u));
+        gext_kv("GPIOIRQ", "gic_enab98", (int32)((enab >> 2) & 1u));
+    }
+
+    /* probe 时就武装了；第一条中断是异步投递的，等它落地再读数（确定性）。 */
+    if(gpioirq_wait(1u) == 0u)
+    {
+        gext_kv("GPIOIRQ", "wait1_timeout", 1);
+        bad = 1;
+        gpioirq_regs_line("timeout1");
+    }
+    (void)imx_gpio_key_stat(&count, &irq, &gpio, &need_rearm);
+
+    gext_kv("GPIOIRQ", "gpio", (int32)gpio);
+    gext_kv("GPIOIRQ", "virq", irq);
+    gext_kv("GPIOIRQ", "virq_base", vb0);
+    gext_kv("GPIOIRQ", "count1", (int32)count);
+    gext_kv("GPIOIRQ", "need_rearm1", (int32)need_rearm);
+    if((gpio != 8u) || (vb0 < 0) || (irq != (int32)((uint32)vb0 + 8u)) ||
+       (count != 1u) || (need_rearm != 1u))
+    {
+        bad = 1;
+    }
+    gpioirq_regs_line("after1");
+
+    rc = imx_gpio_key_rearm();
+    gext_kv("GPIOIRQ", "rearm", rc);
+    if(rc != 0)
+    {
+        bad = 1;
+    }
+    if(gpioirq_wait(2u) == 0u)
+    {
+        gext_kv("GPIOIRQ", "wait2_timeout", 1);
+        bad = 1;
+        gpioirq_regs_line("timeout2");
+    }
+    (void)imx_gpio_key_stat(&count, &irq, &gpio, &need_rearm);
+    gext_kv("GPIOIRQ", "count2", (int32)count);
+    gext_kv("GPIOIRQ", "need_rearm2", (int32)need_rearm);
+    if((count != 2u) || (need_rearm != 1u))
+    {
+        bad = 1;
+    }
+    gpioirq_regs_line("after2");
+
+    /* 域层读数：5 个域（每路一个）、160 条映射（5×32）、每条真中断一次
+     * generic 与一次 chained。bad/type_missing 必须是 0 —— 前者是"域层被
+     * 乱调用"，后者是"触发类型没编程上"（本档 chip 实现了 set_type，漏掉
+     * 就说明 request_irq 的上使能次序坏了）。 */
+    if(arkrtos_ldrv_irq_domain_stats(&ds) == 0)
+    {
+        gext_kv("GPIOIRQ", "domains", (int32)ds.domains);
+        gext_kv("GPIOIRQ", "maps", (int32)ds.maps);
+        gext_kv("GPIOIRQ", "descs", (int32)ds.descs);
+        gext_kv("GPIOIRQ", "generic", (int32)ds.generic_calls);
+        gext_kv("GPIOIRQ", "chained", (int32)ds.chained_calls);
+        gext_kv("GPIOIRQ", "bad", (int32)ds.bad_calls);
+        gext_kv("GPIOIRQ", "type_missing", (int32)ds.type_missing);
+        if((ds.domains != 5u) || (ds.maps != 160u) ||
+           (ds.generic_calls != 2u) || (ds.chained_calls != 2u) ||
+           (ds.bad_calls != 0u) || (ds.type_missing != 0u))
+        {
+            bad = 1;
+        }
+    }
+    else
+    {
+        bad = 1;
+    }
+
+    if(bad == 0)
+    {
+        arkrtos_board_puts("[GPIOIRQ] PASS\n");
+    }
+    else
+    {
+        arkrtos_board_puts("[GPIOIRQ] FAIL\n");
+    }
+}
+#endif /* ARKRTOS_USE_IRQ */
+
 #endif /* ARKRTOS_USE_LINUX_DRV */
 
 #if (ARKRTOS_USE_IRQ == 1)
@@ -4022,7 +4263,15 @@ static void irq_demo(void)
     int32 bad = 0;
     int32 rc;
     uint32 u0;
+    uint32 h0;
 
+    /* 本段只看「自己贡献的那部分」：更早的 GPIO 中断链演示已经用
+     * generic_handle_irq 记过 handled，绝对计数不再属于本演示。 */
+    h0 = 0u;
+    if(arkrtos_irq_stats(&st) == 0)
+    {
+        h0 = st.handled;
+    }
     arkrtos_board_puts("[IRQ] core max=");
     arkrtos_board_putu(arkrtos_irq_max());
     rc = arkrtos_irq_attach(IRQ_DEMO_LINE, irq_demo_handler,
@@ -4154,6 +4403,8 @@ static void irq_demo(void)
     arkrtos_board_putu(st.dispatches);
     arkrtos_board_puts(" handled=");
     arkrtos_board_putu(st.handled);
+    arkrtos_board_puts(" hdelta=");
+    arkrtos_board_putu(st.handled - h0);
     arkrtos_board_puts(" unclaimed=");
     arkrtos_board_putu(st.unclaimed);
     arkrtos_board_puts(" bad=");
@@ -4164,7 +4415,7 @@ static void irq_demo(void)
 
     /* 处理器认领的次数必须与 hits 对得上：差一条就说明「答复」与「记账」
      * 不在同一条路上（比如分发成功但处理器被调了两次）。 */
-    if(st.handled != s_irq_hits)
+    if((st.handled - h0) != s_irq_hits)
     {
         bad++;
     }
@@ -4588,6 +4839,7 @@ int main(void)
     i2c_demo();
     spi_demo();
     iommu_demo();
+    gpio_irq_demo();
 #if (ARKRTOS_USE_LDRVFS == 1)
     /* /sys：把上面两张登记表挂成命名空间（必须在 i2c/debugfs 之后，
      * 那时 tmp105 的属性才存在） */

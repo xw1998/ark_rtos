@@ -194,6 +194,7 @@ SRCS_C := $(KERNEL_SRCS) \
 	kernelsrc/port/arm/cortex-a7/arkrtos_a7_platform.c \
 	board/imx6ull_100ask/arkrtos_board.c \
 	board/imx6ull_100ask/drvgpio_mxc.c \
+	board/imx6ull_100ask/drvgpiokey.c \
 	board/imx6ull_100ask/drvi2c_imx.c \
 	board/imx6ull_100ask/drvtmp105.c \
 	board/imx6ull_100ask/drvspi_imx.c \

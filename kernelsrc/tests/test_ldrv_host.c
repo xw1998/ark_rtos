@@ -1455,6 +1455,9 @@ static void test_irq(void)
     arkrtos_ldrv_irq_thread_stats_t tst;
     int probe_id = 7;
 
+    /* 本层自己的计数从零开始：`irq_requests` 是 ldrv 层的累计值，
+     * 前面用过 request_irq() 的用例（gpio 中断链）会把它抬起来。 */
+    CK_EQ(arkrtos_ldrv_reset(), 0, "reset before irq tests");
     CK_EQ(arkrtos_irq_reset(), 0, "irq ledger reset");
     CK_EQ(arkrtos_irq_chip_register(&s_test_irq_chip), 0, "irq chip registered");
     memset(&dev, 0, sizeof(dev));
@@ -5010,6 +5013,190 @@ static void test_iommu(void)
     (void)arkrtos_ldrv_iommu_set_ops((const struct arkrtos_ldrv_iommu_ops *)0);
 }
 
+/* ------------------------------------------------------------------
+ * GPIO 中断链：gpiochip_irqchip_add（域）+ gpiochip_set_chained_irqchip（父线）
+ *
+ * 这一段的「静默错法」有四种，宿主上都能抓：
+ *   ① 没有 irqchip 却给了编号 —— gpio_to_irq 必须 -ENOSYS，不能猜；
+ *   ② 域切出来的一批 virq 是两个 bank 共用的 —— 每个 chip 的 virq 必须是
+ *      自己那段（域基址 + 线偏移），否则 bank1 的线 0 与 bank0 的线 32 撞；
+ *   ③ 级联父线只是「登记了一下」而没真的分发 —— 父线处理器里必须能通过
+ *      irq_find_mapping + generic_handle_irq 把子线的事件送进内核核心；
+ *   ④ handle_level_irq 的出口守卫丢了 —— 处理器里 disable_irq_nosync 之后
+ *      不许被流处理器自动放开（电平型会活锁）。
+ * ------------------------------------------------------------------ */
+static int g_chain_ack_n;
+static int g_chain_mask_n;
+static int g_chain_unmask_n;
+static unsigned int g_chain_type;
+static int g_chain_child_n;
+static int g_chain_parent_n;
+static unsigned int g_chain_isr_bits;
+
+static void chain_mask(struct irq_data *d)
+{
+    (void)d;
+    g_chain_mask_n++;
+}
+static void chain_unmask(struct irq_data *d)
+{
+    (void)d;
+    g_chain_unmask_n++;
+}
+static void chain_ack(struct irq_data *d)
+{
+    (void)d;
+    g_chain_ack_n++;
+}
+static int chain_set_type(struct irq_data *d, unsigned int type)
+{
+    (void)d;
+    g_chain_type = type;
+    return 0;
+}
+
+static struct irq_chip s_chain_irq_chip = {
+    "gpio-chain", chain_mask, chain_unmask, chain_ack, chain_set_type
+};
+
+/* 父线处理器：照 Linux gpio-mxc 的写法读子控制器的挂起位，逐位送进核心。 */
+static void chain_parent(struct irq_desc *desc)
+{
+    struct gpio_chip *gc = (struct gpio_chip *)irq_desc_get_handler_data(desc);
+    unsigned int virq;
+
+    g_chain_parent_n++;
+    if ((g_chain_isr_bits & (1u << 3)) != 0u) {
+        virq = irq_find_mapping(gc->irqdomain, 3u);
+        if (virq != 0u) {
+            generic_handle_irq(virq);
+        }
+    }
+}
+
+static irqreturn_t chain_child_isr(int irq, void *dev_id)
+{
+    (void)irq;
+    (void)dev_id;
+    g_chain_child_n++;
+    return IRQ_HANDLED;
+}
+
+static void test_gpio_irq_chain(void)
+{
+    static struct fake_gpio gc;
+    arkrtos_ldrv_irq_domain_stats_t ds;
+    unsigned int virq;
+    unsigned int parent = 9u;   /* 假控制器（0..31）里一条父线 */
+
+    printf("== gpio irq chain ==\n");
+    CK_EQ(arkrtos_ldrv_reset(), 0, "reset before gpio irq tests");
+    CK_EQ(arkrtos_irq_reset(), 0, "irq ledger reset");
+    CK_EQ(arkrtos_irq_chip_register(&s_test_irq_chip), 0,
+          "parent controller registered");
+    g_chain_ack_n = 0;
+    g_chain_mask_n = 0;
+    g_chain_unmask_n = 0;
+    g_chain_type = 0u;
+    g_chain_child_n = 0;
+    g_chain_parent_n = 0;
+    g_chain_isr_bits = 0u;
+
+    fill_fake(&gc, "chain", -1, 32);
+    CK_EQ(gpiochip_add_data(&gc.chip, 0), 0, "chain chip added");
+
+    /* ① 没登记 irqchip：不许猜编号。 */
+    CK_EQ(gpio_to_irq(3u), -ENOSYS, "no irqchip -> gpio_to_irq is -ENOSYS");
+
+    /* ② 域：参数校验 + 每个 chip 一段连续 virq。 */
+    CK_EQ(gpiochip_irqchip_add(&gc.chip, (struct irq_chip *)0, 0,
+                               handle_level_irq, IRQ_TYPE_LEVEL_LOW),
+          -EINVAL, "null irqchip rejected");
+    CK_EQ(gpiochip_irqchip_add(&gc.chip, &s_chain_irq_chip, 0,
+                               handle_level_irq, IRQ_TYPE_LEVEL_LOW), 0,
+          "irqchip added (linear domain)");
+    CK_EQ(gpiochip_irqchip_add(&gc.chip, &s_chain_irq_chip, 0,
+                               handle_level_irq, IRQ_TYPE_LEVEL_LOW), -EBUSY,
+          "second irqchip add on the same chip is -EBUSY");
+    virq = (unsigned int)gpio_to_irq(3u);
+    CK_EQ((int)virq, (int)(ARKRTOS_IRQ_DOMAIN_BASE + 3u),
+          "virq = domain base + line offset");
+    CK_EQ((int)gpio_to_irq(32u), -EINVAL, "line past ngpio is refused");
+    ck(gc.chip.irqdomain != (struct irq_domain *)0, "chip records its domain");
+
+    /* ③ 申请：触发类型编程到 irq_chip，然后上使能；handler 挂在子线上。 */
+    CK_EQ(request_irq(virq, chain_child_isr, IRQF_TRIGGER_LOW, "chain", &gc), 0,
+          "child line requested");
+    CK_EQ((int)g_chain_type, (int)IRQ_TYPE_LEVEL_LOW,
+          "trigger type programmed through gpio irq_chip");
+    CK_EQ(g_chain_unmask_n, 1, "child line unmasked on request");
+
+    /* ④ 父线级联：挂上即上使能；没有控制器覆盖的线要响亮拒绝。 */
+    CK_EQ(gpiochip_set_chained_irqchip(&gc.chip, &s_chain_irq_chip, 300u,
+                                       chain_parent), -ENODEV,
+          "parent line nobody owns is refused (-ENODEV)");
+    CK_EQ(gpiochip_set_chained_irqchip(&gc.chip, &s_chain_irq_chip, parent,
+                                       chain_parent), 0,
+          "chained parent attached");
+
+    /* ⑤ 一次真分发：父线 → generic_handle_irq → handle_level_irq → action。 */
+    g_chain_isr_bits = 1u << 3;
+    CK_EQ(arkrtos_irq_dispatch(parent), ARKRTOS_IRQ_HANDLED,
+          "parent line dispatch handled");
+    CK_EQ(g_chain_parent_n, 1, "parent handler ran");
+    CK_EQ(g_chain_child_n, 1, "child handler ran through generic_handle_irq");
+    /* 应答两次是分层的结果，不是重复：电平流处理器先 ack（Linux 语义，
+     * 先清挂起再跑处理器），内核核心在返回前**再** ack 一次 —— 核心对
+     * 「无人认领」的线也必须应答，不能指望流处理器一定存在。写 1 清零的
+     * 寄存器重写一次无害（QEMU 的 ISR 同样只置不清）。 */
+    CK_EQ(g_chain_ack_n, 2, "level flow + core both acknowledged the child line");
+    CK_EQ(g_chain_mask_n, 1, "level flow masked before running the handler");
+    CK_EQ(g_chain_unmask_n, 2, "level flow unmasked on exit");
+
+    /* ⑥ 电平型出口守卫：处理器里 disable_irq_nosync 之后不许被自动放开。 */
+    disable_irq_nosync(virq);
+    g_chain_isr_bits = 1u << 3;
+    CK_EQ(arkrtos_irq_dispatch(parent), ARKRTOS_IRQ_HANDLED,
+          "second dispatch while software-masked");
+    CK_EQ(g_chain_child_n, 2, "child handler still called (mask is software)");
+    CK_EQ(g_chain_unmask_n, 2,
+          "unmask skipped: a handler that disabled its own line stays masked");
+    CK_EQ(arkrtos_irq_is_masked(virq), 1u, "ledger says masked");
+    enable_irq(virq);
+    CK_EQ(arkrtos_irq_is_masked(virq), 0u, "re-enabled by the driver");
+
+    /* ⑦ 域账本：一个域、32 条映射、若干 desc；注销域必须先放处理器。 */
+    CK_EQ(arkrtos_ldrv_irq_domain_stats(&ds), 0, "domain stats readable");
+    CK_EQ(ds.domains, 1u, "one domain live");
+    CK_EQ(ds.maps, 32u, "32 mappings");
+    CK_EQ(ds.generic_calls, 2u, "two generic dispatches counted");
+    CK_EQ(ds.chained_calls, 2u, "two chained dispatches counted");
+    CK_EQ(ds.bad_calls, 0u, "no bad calls");
+    CK_EQ(ds.type_missing, 0u, "type was programmed");
+    {
+        unsigned int i;
+        int left = 0;
+
+        for (i = 0u; i < 32u; i++) {
+            if (irq_find_mapping(gc.chip.irqdomain, i) == 0u) {
+                left++;
+            }
+        }
+        CK_EQ(left, 0, "every line has a mapping (no lazy gaps)");
+    }
+
+    free_irq(virq, &gc);
+    CK_EQ(irq_set_chained_handler_and_data(parent, (irq_flow_handler_t)0, 0), 0,
+          "chained parent detached");
+    gpiochip_irqchip_remove(&gc.chip);
+    CK_EQ(gpio_to_irq(3u), -ENOSYS, "irqchip removed -> back to -ENOSYS");
+    gpiochip_remove(&gc.chip);
+    /* 假父控制器也得摘：留着它，下一个用例的 arkrtos_irq_reset() 会以
+     * ERR_STATE 响亮拒绝（"还挂着东西"),而报错点离真正的漏点很远。 */
+    CK_EQ(arkrtos_irq_chip_unregister(&s_test_irq_chip), 0,
+          "parent controller unregistered");
+}
+
 int main(void)
 {
     /* 输出不缓冲：用例中途崩掉时已经跑过的行不能陪着一块丢 —— 门禁要能
@@ -5037,6 +5224,7 @@ int main(void)
     test_i2c();
     test_spi();
     test_iommu();
+    test_gpio_irq_chain();
     test_printf();
     test_reset_semantics();
     test_irq();
