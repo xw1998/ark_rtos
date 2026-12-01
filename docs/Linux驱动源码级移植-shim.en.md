@@ -31,7 +31,7 @@ not driver-body changes. What a driver actually needs from the kernel is:
 | Register access | `readl` / `writel` | direct physical access (A7 MMIO identity map) |
 | GPIO numbering and accounting | gpiolib (`gpio_chip` + `gpio_request`) | 8-slot chip table + 256-line bitmap |
 | Logging | `dev_err` / `printk` | minimal formatter (`%08x`, `%08lx`, `%-8s`) |
-| Clocks | `clk_get` / `clk_prepare_enable` | dummy (one static clk) |
+| Clocks | `clk_get` / `clk_prepare_enable` / `clk_get_rate` | handle and depth here, rate and gating on the board (see 4.11) |
 
 ## 2 Composition
 
@@ -126,7 +126,11 @@ the **scatterlist multi-segment mapping** `sg_init_table`/`sg_init_one`/
 `dma_map_sg`/`dma_unmap_sg`/`dma_sync_sg_for_{cpu,device}` (see 4.6/4.9),
 the **fixed-size block pool** `dma_pool_create`/`dma_pool_alloc`/`dma_pool_free`/
 `dma_pool_destroy` (blocks still come from the board's `alloc_coherent`, see 4.10),
-`clk_*`,
+the **clock API** `clk_get`/`devm_clk_get`/`devm_clk_get_optional`/`clk_put`/
+`clk_prepare`/`clk_unprepare`/`clk_enable`/`clk_disable`/`clk_prepare_enable`/
+`clk_disable_unprepare`/`clk_is_enabled`/`clk_get_rate`/`clk_set_rate`/
+`clk_round_rate`/`clk_get_name` (handle and depth here, rate and gating on the
+board, see 4.11),
 `printk`/`pr_*`/`dev_*`,
 `readl/writel/readb/writeb/setbits_le32/clrbits_le32`.
 
@@ -524,6 +528,56 @@ int    dma_pool_destroy(struct dma_pool *pool);   /* Linux returns void */
   `dma` pair that does not belong to this pool, or a double free, leaves the state
   untouched.
 
+### 4.11 clk: handle and depth here, rate and gating on the board
+
+```c
+struct clk;                                      /* opaque */
+struct clk *clk_get(struct device *dev, const char *id);
+struct clk *devm_clk_get(struct device *dev, const char *id);
+struct clk *devm_clk_get_optional(struct device *dev, const char *id);
+void clk_put(struct clk *clk);
+int  clk_prepare/clk_enable/clk_prepare_enable(struct clk *clk);
+void clk_unprepare/clk_disable/clk_disable_unprepare(struct clk *clk);
+int  clk_is_enabled(struct clk *clk);
+u32  clk_get_rate(struct clk *clk);
+int  clk_set_rate(struct clk *clk, u32 hz);
+int32 clk_round_rate(struct clk *clk, u32 hz);   /* negative = -errno */
+const char *clk_get_name(const struct clk *clk);
+```
+
+Two ownership groups are easy to confuse, so state them plainly:
+
+- **This layer owns**: the handle (`(dev,id)` unique, same pair reuses it and
+  bumps the reference), the two-level `prepare`/`enable` depth (Linux keeps
+  separate counters for `clk_prepare` and `clk_enable`), the `devm` table (every
+  `devm_clk_get` takes one row, released row by row on detach), and a ledger
+  (`get/put/prepared/prepares/unprepares/enables/disables/unbalanced/set_rates/
+  round_rates`).
+- **The board owns** (`arkrtos_ldrv_clk_ops`): `get_rate`/`set_rate`/`round_rate`
+  — frequency and gating depend hard on the SoC's CCM/CRG, which this layer does
+  not know and will not invent.
+
+That yields four rules:
+
+1. **Without board ops the rate is "unknown" = 0**, not a made-up number: a wrong
+   rate used for a baud divisor or pixel clock is silently bad data, far worse
+   than a loud failure; `set_rate`/`round_rate` return `-ENOTSUP` without ops.
+   `clk_get` still hands out a handle (a driver may only `prepare_enable` and
+   never ask for the rate).
+2. **Unbalanced calls are only counted, never applied**: `clk_disable`/
+   `clk_unprepare` are `void` and have no error path, so an extra disable is
+   invisible to the caller — exactly where driver bugs hide, so every "already
+   0, disabled again" is added to `unbalanced` for the gate to judge.
+3. **`devm_clk_get` takes a row every time, no dedup**: this guarantees get and
+   put pair up and the reference reaches zero; when the table is full (2 rows)
+   it `clk_put`s the handle it just took and returns `-ENOMEM`.
+4. **`clk_round_rate` returns `int32` with a negative errno (a deliberate
+   deviation)**: Linux stuffs a negative into `unsigned long`; this layer gives a
+   clean error path, written in the header comment.
+
+The handle pool holds 4, names are capped at 16 bytes (`-ENAMETOOLONG`);
+changing SoC means changing board ops only.
+
 ## 5 Switch and build
 
 `ARKRTOS_USE_LINUX_DRV`, default **0** (`arkrtos_features.h` + `Kconfig.features`).
@@ -678,6 +732,26 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [IRQTHREAD] runs=1
 [IRQTHREAD] after_free=0
 [IRQTHREAD] PASS
+[CLK] noops_get=1
+[CLK] noops_rate=0
+[CLK] noops_set=-95
+[CLK] noops_round=-95
+[CLK] name_ok=1
+[CLK] same=1
+[CLK] prep=0
+[CLK] enabled1=1
+[CLK] enabled0=0
+[CLK] unbal=2
+[CLK] rate=24000000
+[CLK] set=0
+[CLK] set_calls=1
+[CLK] rate_after=48000000
+[CLK] round=1008
+[CLK] unknown_rate=0
+[CLK] optional_null=1
+[CLK] devm_rows=1
+[CLK] devm_after=0
+[CLK] PASS
 ```
 
 `devres=10` (not 11) proves the failed probe's single allocation was unwound;
@@ -751,13 +825,25 @@ freed block comes back without touching the board. `busy_destroy=-16`/
 board once free. `b_dma=8224`/`b_window=1` show the boundary pool jumps from
 0x2019 to 0x2020 so a 16-byte block stays inside one 32-byte window, and
 `noops_alloc=1`/`noops_handle=1` show a loud failure without board ops.
+In `[CLK]`, `noops_get=1`/`noops_rate=0` show a handle is still handed out
+without board ops while the rate is "unknown" = 0 (never faked), and
+`noops_set=-95`/`noops_round=-95` show set/round fail loudly with `-ENOTSUP`;
+`same=1`/`name_ok=1` show the same `(dev,id)` reuses one handle and the name
+round-trips; `prep=0`/`enabled1=1`/`enabled0=0` show a balanced
+prepare-enable/disable cycle; `unbal=2` shows an extra disable and unprepare are
+counted in the ledger without changing state; `rate=24000000`/`set=0`/
+`set_calls=1`/`rate_after=48000000` show rate/set are dispatched to the board ops
+and the rate reflects the new value; `round=1008` shows `clk_round_rate` reaches
+the board's 16 Hz rounding; `unknown_rate=0`/`optional_null=1` show a board-unknown
+clock reads 0 and `devm_clk_get_optional` folds to NULL; `devm_rows=1`/
+`devm_after=0` show one row registered and the handle returned on release.
 
 ## 7 Gate `tools/ldrv_gate.py`
 
 Four parts, all required: (1) `LDRV=0` has **zero** shim symbols under `nm`;
 (2) switch default 0 consistent between `features.h` and `Kconfig`; (3) host test
-`test_ldrv_host.c` — **707** assertions across arena/devres/device-tree/platform/
-gpiolib/gpiod/interrupt/printf/regmap/pinctrl/dma/scatterlist/dma-pool/
+`test_ldrv_host.c` — **780** assertions across arena/devres/device-tree/platform/
+gpiolib/gpiod/interrupt/printf/regmap/pinctrl/dma/scatterlist/dma-pool/clk/
 gpiod-array/shared-irq/threaded-irq; (4) QEMU line-by-line reconciliation — 5 controller bases derived
 from `IMX6UL_GPIO_BASE(n)`/`IMX6UL_GPIO_NUM`, lines-per-controller from
 `MXC_GPIO_NR_LINES`, and the merged IRQ numbers from `IMX6UL_GPIO_IRQ(n)` (no
@@ -766,11 +852,11 @@ numbering and the legacy `no interrupt described` degradation asserted absent;
 plus the negative probe `rc=-5`,
 gpiolib readouts, the `heap_used=440 peak=480 devres=10` ledger, 15 `[GPIOD]` +
 11 `[REGMAP]` + 14 `[PINCTRL]` + 15 `[DMA]` + 17 `[SG]` + 29 `[DMAPOOL]` +
-9 `[GPIOARR]` + 9 `[DEBOUNCE]` + 10 `[HOG]` + 7 `[IRQSHARE]` + 11 `[IRQTHREAD]`
-readouts and all twelve `PASS` lines,
+9 `[GPIOARR]` + 9 `[DEBOUNCE]` + 10 `[HOG]` + 7 `[IRQSHARE]` + 11 `[IRQTHREAD]` +
+19 `[CLK]` readouts and all thirteen `PASS` lines,
 with no
 `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`. The gate carries a `self_check()` that
-fails if any of 63 bad-log mutations goes uncaught (including an unwound-less
+fails if any of 71 bad-log mutations goes uncaught (including an unwound-less
 partial array, a faked debounce without a hook, a hog with lines left behind, a
 chip that failed to roll back, a non-inverted active-low hog, a shared fan-out
 that stops at the first `IRQ_NONE`, a line detached too early or leaked after the
@@ -783,8 +869,10 @@ board on reuse, a busy destroy releasing anyway, a destroy leaking a block, a
 boundary-crossing block, a pool alloc faked without board ops, a boundary
 smaller than the block being accepted, a lost GPIO IRQ numbering, a bank-1 line
 reusing bank-0's merged number, a last-line mapping without the offset, a probe
-summary omitting `irq=`, or a gpiod IRQ mapping lost). It registers as `ci_gate`'s
-`ldrv` item.
+summary omitting `irq=`, a gpiod IRQ mapping lost, a clk rate faked without ops, a
+clk set silently accepted without ops, a clk round faked, a board set_rate not
+dispatched, an uncounted clk imbalance, a lost clk handle, a leaked devm clk
+registration, or a missing `[CLK] PASS`). It registers as `ci_gate`'s `ldrv` item.
 
 A second gate, **`tools/hw_decoupling_gate.py`** (`hw-decoupling` in `ci_gate`),
 checks that no chip driver lives in the kernel core: after stripping

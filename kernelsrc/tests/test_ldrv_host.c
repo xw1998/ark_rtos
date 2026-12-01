@@ -51,6 +51,7 @@
 #include <linux/pinctrl/consumer.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
+#include <linux/clk.h>
 
 /* 内核中断账本用到的临界区：宿主上是空的（单线程） */
 uint32 arkrtos_port_enter_critical(void) { return 0u; }
@@ -2447,6 +2448,227 @@ static void test_gpiod_ext(void)
     CK_EQ(st.requests, 0u, "no dangling requests after gpiod-ext");
 }
 
+/* ------------------------------------------------------------------
+ * clk：句柄/引用计数/深度在 shim，速率与门控交板级 ops
+ * ------------------------------------------------------------------ */
+static struct device s_clk_dev;
+static u32 s_clk_rate_hz = 0u;
+static u32 s_clk_set_hz  = 0u;
+static u32 s_clk_rate_calls = 0u;
+static u32 s_clk_set_calls  = 0u;
+static u32 s_clk_round_calls = 0u;
+static struct device *s_clk_dev_seen = (struct device *)0;
+
+static u32 fake_clk_rate(struct device *dev, const char *id)
+{
+    s_clk_rate_calls++;
+    s_clk_dev_seen = dev;
+    if (!id || strcmp(id, "gpio") != 0) {
+        return 0u;   /* 不认识的时钟：0 = 不知道 */
+    }
+    return s_clk_rate_hz;
+}
+
+static int32 fake_clk_set(struct device *dev, const char *id, u32 hz)
+{
+    (void)dev;
+    s_clk_set_calls++;
+    if (!id || strcmp(id, "gpio") != 0) {
+        return -ENODEV;
+    }
+    s_clk_set_hz = hz;
+    s_clk_rate_hz = hz;
+    return 0;
+}
+
+static int32 fake_clk_round(struct device *dev, const char *id, u32 hz, u32 *out)
+{
+    (void)dev;
+    (void)id;
+    s_clk_round_calls++;
+    *out = (hz + 15u) & ~15u;   /* 假装按 16 Hz 取整 */
+    return 0;
+}
+
+static const struct arkrtos_ldrv_clk_ops s_fake_clk_ops = {
+    fake_clk_rate, fake_clk_set, fake_clk_round
+};
+
+static void test_clk(void)
+{
+    static struct device dev;
+    struct clk *c;
+    struct clk *c2;
+    struct clk *pool[4];
+    arkrtos_ldrv_clk_stats_t a;
+    arkrtos_ldrv_clk_stats_t b;
+    u32 i;
+
+    CK_EQ(arkrtos_ldrv_reset(), 0, "reset before clk tests");
+    memset(&dev, 0, sizeof(dev));
+    dev.init_name = "clk-test";
+    memset(&s_clk_dev, 0, sizeof(s_clk_dev));
+    s_clk_dev.init_name = "clk-board";
+    (void)arkrtos_ldrv_clk_set_ops((const struct arkrtos_ldrv_clk_ops *)0);
+
+    /* --- ① 参数关：不猜 --- */
+    ck(IS_ERR(clk_get((struct device *)0, "gpio")), "clk_get(NULL dev) -> ERR");
+    ck(IS_ERR(clk_get(&dev, (const char *)0)), "clk_get(NULL id) -> ERR");
+    ck(IS_ERR(clk_get(&dev, "this-name-is-way-too-long")),
+       "clk_get(long id) -> ERR (no silent truncation)");
+    CK_EQ(clk_set_rate((struct clk *)0, 1000u), -EINVAL, "clk_set_rate(NULL) -> -EINVAL");
+    CK_EQ(clk_round_rate((struct clk *)0, 1000u), -EINVAL, "clk_round_rate(NULL) -> -EINVAL");
+    CK_EQ(clk_prepare((struct clk *)0), -EINVAL, "clk_prepare(NULL) -> -EINVAL");
+    CK_EQ(clk_enable((struct clk *)0), -EINVAL, "clk_enable(NULL) -> -EINVAL");
+    CK_EQ(clk_is_enabled((struct clk *)0), 0, "clk_is_enabled(NULL) = 0");
+    ck(clk_get_name((const struct clk *)0) == (const char *)0,
+       "clk_get_name(NULL) = NULL");
+    clk_put((struct clk *)0);   /* 不崩、不记 */
+
+    /* --- ② 没有板级 ops：速率不知道、设频/取整响亮失败 --- */
+    CK_EQ(arkrtos_ldrv_clk_stats(&a), 0, "clk stats");
+    c = clk_get(&dev, "gpio");
+    ck(!IS_ERR(c), "clk_get without ops still hands out a handle");
+    ck(strcmp(clk_get_name(c), "gpio") == 0, "clk name kept");
+    CK_EQ(clk_get_rate(c), 0u, "no ops: rate 0 (unknown)");
+    CK_EQ(clk_set_rate(c, 48000000u), -ENOTSUP, "no ops: set_rate -> -ENOTSUP");
+    CK_EQ(clk_round_rate(c, 48000000u), -ENOTSUP, "no ops: round_rate -> -ENOTSUP");
+    CK_EQ(arkrtos_ldrv_clk_stats(&b), 0, "clk stats b");
+    CK_EQ(b.set_rates - a.set_rates, 1u, "set_rate counted even when refused");
+    CK_EQ(b.round_rates - a.round_rates, 1u, "round_rate counted even when refused");
+
+    /* --- ③ prepare/enable 深度：不平衡只记账，不改状态 --- */
+    CK_EQ(clk_prepare_enable(c), 0, "prepare_enable");
+    CK_EQ(clk_is_enabled(c), 1, "enabled after prepare_enable");
+    CK_EQ(clk_prepare(c), 0, "prepare again (depth 2)");
+    clk_disable(c);
+    CK_EQ(clk_is_enabled(c), 0, "one disable takes enable depth to 0");
+    CK_EQ(arkrtos_ldrv_clk_stats(&a), 0, "clk stats a2");
+    clk_disable(c);              /* 多关一次 */
+    clk_unprepare(c);
+    clk_unprepare(c);
+    clk_unprepare(c);            /* 多 unprepare 一次 */
+    CK_EQ(arkrtos_ldrv_clk_stats(&b), 0, "clk stats b2");
+    CK_EQ(b.unbalanced - a.unbalanced, 2u,
+          "two unbalanced calls counted (extra disable + extra unprepare)");
+    /* prepare 深度确实下来了：再来一轮仍从 0 起算 */
+    CK_EQ(clk_prepare_enable(c), 0, "prepare_enable after unbalanced");
+    CK_EQ(clk_is_enabled(c), 1, "enabled again");
+    clk_disable_unprepare(c);
+
+    /* --- ④ 同一 (dev,id) 复用句柄，引用计数归零才回收 --- */
+    clk_put(c);
+    c = clk_get(&dev, "gpio");
+    c2 = clk_get(&dev, "gpio");
+    CK_PTR_EQ(c, c2, "same (dev,id) returns the same handle");
+    clk_put(c2);
+    clk_put(c);
+    c2 = clk_get(&dev, "gpio");
+    ck(!IS_ERR(c2), "slot reusable after refcount hits 0");
+    CK_PTR_EQ(c, c2, "reused slot is the same storage");
+    clk_put(c2);
+
+    /* --- ⑤ 句柄池满：4 个，第 5 个 -ENOMEM；放掉后可再用 --- */
+    CK_EQ(arkrtos_ldrv_clk_stats(&a), 0, "clk stats a3");
+    for (i = 0u; i < 4u; i++) {
+        char name[8];
+        name[0] = 'c';
+        name[1] = (char)('0' + (char)i);
+        name[2] = '\0';
+        pool[i] = clk_get(&dev, name);
+        ck(!IS_ERR(pool[i]), "clk pool slot allocated");
+    }
+    c = clk_get(&dev, "extra");
+    CK_EQ(IS_ERR(c) ? (int)PTR_ERR(c) : 0, -ENOMEM, "5th clk_get -> -ENOMEM");
+    CK_EQ(arkrtos_ldrv_clk_stats(&b), 0, "clk stats b3");
+    CK_EQ(b.exhausted - a.exhausted, 1u, "exhaustion counted");
+    for (i = 0u; i < 4u; i++) {
+        clk_put(pool[i]);
+    }
+    c = clk_get(&dev, "extra");
+    ck(!IS_ERR(c), "slot reusable after pool release");
+    clk_put(c);
+
+    /* --- ⑥ 装板级 ops：速率/设频/取整都由板级回答 --- */
+    s_clk_rate_hz = 24000000u;
+    s_clk_set_hz = 0u;
+    s_clk_rate_calls = 0u;
+    s_clk_set_calls = 0u;
+    s_clk_round_calls = 0u;
+    (void)arkrtos_ldrv_clk_set_ops(&s_fake_clk_ops);
+    c = clk_get(&s_clk_dev, "gpio");
+    ck(!IS_ERR(c), "clk_get with ops");
+    CK_EQ(clk_get_rate(c), 24000000u, "rate comes from the board");
+    CK_PTR_EQ(s_clk_dev_seen, &s_clk_dev, "clk ops got the handle's device");
+    CK_EQ(clk_set_rate(c, 48000000u), 0, "set_rate accepted");
+    CK_EQ(s_clk_set_calls, 1u, "board set_rate called once");
+    CK_EQ(s_clk_set_hz, 48000000u, "board saw the requested rate");
+    CK_EQ(clk_get_rate(c), 48000000u, "rate reflects the board's change");
+    CK_EQ(clk_round_rate(c, 1000u), 1008, "round_rate goes through the board");
+    CK_EQ(s_clk_round_calls, 1u, "board round_rate called once");
+    /* 板级不认的 id：rate 0、set_rate -ENODEV（板级自己的 errno 原样透传） */
+    c2 = clk_get(&s_clk_dev, "uart");
+    ck(!IS_ERR(c2), "clk_get for unknown clock still succeeds (board decides)");
+    CK_EQ(clk_get_rate(c2), 0u, "unknown clock: rate 0");
+    CK_EQ(clk_set_rate(c2, 115200u), -ENODEV, "board errno passed through");
+    /* 可选时钟：板级不认识 -> NULL（不是错误） */
+    ck(devm_clk_get_optional(&dev, "uart") == (struct clk *)0,
+       "devm_clk_get_optional: unknown clock -> NULL");
+    CK_EQ(dev.res_clk_used, 0u, "unknown optional clock registers nothing");
+    ck(!IS_ERR(devm_clk_get_optional(&dev, "gpio")),
+       "optional known clock -> handle");
+    CK_EQ(dev.res_clk_used, 1u, "optional known clock registered");
+    arkrtos_ldrv_devres_release_all(&dev);
+    CK_EQ(dev.res_clk_used, 0u, "optional registration released");
+    clk_put(c2);
+    clk_put(c);
+
+    /* --- ⑦ devm：卸载时自动 clk_put，且不重复放 --- */
+    CK_EQ(arkrtos_ldrv_clk_stats(&a), 0, "clk stats a4");
+    c = devm_clk_get(&dev, "gpio");
+    ck(!IS_ERR(c), "devm_clk_get");
+    CK_EQ(dev.res_clk_used, 1u, "devm_clk_get registered");
+    /* 同一个时钟再 devm 一次：每次调用都占一行（每次都多一层引用），
+     * 卸载时逐行 put，引用才归零。 */
+    c2 = devm_clk_get(&dev, "gpio");
+    CK_PTR_EQ(c, c2, "devm_clk_get twice -> same handle");
+    CK_EQ(dev.res_clk_used, 2u, "second devm_clk_get adds its own row");
+    arkrtos_ldrv_devres_release_all(&dev);
+    CK_EQ(dev.res_clk_used, 0u, "release_all drops clk registrations");
+    CK_EQ(arkrtos_ldrv_clk_stats(&b), 0, "clk stats b4");
+    CK_EQ(b.puts - a.puts, 2u, "release_all put both references");
+    /* 引用确实归零：句柄槽被释放，池子空出来（否则第 5 个会 -ENOMEM） */
+    {
+        struct clk *x = clk_get(&dev, "fresh");
+        ck(!IS_ERR(x), "handle released after release_all");
+        clk_put(x);
+    }
+
+    /* --- ⑧ 登记表满：2 行，第 3 个不同时钟 -> -ENOMEM 且回收句柄 --- */
+    {
+        struct clk *x = devm_clk_get(&dev, "gpio");
+        struct clk *y = devm_clk_get(&dev, "perclk");
+        struct clk *z;
+        ck(!IS_ERR(x) && !IS_ERR(y), "two devm clocks fit");
+        CK_EQ(dev.res_clk_used, 2u, "two rows used");
+        z = devm_clk_get(&dev, "uart");
+        CK_EQ(IS_ERR(z) ? (int)PTR_ERR(z) : 0, -ENOMEM,
+              "third distinct devm clock -> -ENOMEM");
+        arkrtos_ldrv_devres_release_all(&dev);
+        CK_EQ(dev.res_clk_used, 0u, "clk rows cleared");
+        c = clk_get(&dev, "uart");   /* 表满时被回收的句柄不能泄进池子 */
+        ck(!IS_ERR(c), "rejected devm clock handle was released");
+        clk_put(c);
+    }
+
+    (void)arkrtos_ldrv_clk_set_ops((const struct arkrtos_ldrv_clk_ops *)0);
+    c = clk_get(&dev, "gpio");
+    CK_EQ(clk_get_rate(c), 0u, "ops removed: rate back to 0");
+    clk_put(c);
+    arkrtos_ldrv_devres_release_all(&dev);
+    CK_EQ(dev.res_clk_used, 0u, "final clk rows cleared");
+}
+
 int main(void)
 {
     printf("== ldrv host tests ==\n");
@@ -2464,6 +2686,7 @@ int main(void)
     test_dma();
     test_sg();
     test_dma_pool();
+    test_clk();
     test_printf();
     test_reset_semantics();
     test_irq();

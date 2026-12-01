@@ -231,6 +231,50 @@ struct arkrtos_ldrv_dma_ops {
 const struct arkrtos_ldrv_dma_ops *arkrtos_ldrv_dma_set_ops(
     const struct arkrtos_ldrv_dma_ops *ops);
 
+/* ============================================================
+ * 时钟的板级 ops（**板级责任**）。shim 侧只管句柄、引用计数与 prepare/
+ * enable 深度；**速率是多少、门控怎么写**由板级回答 —— 那是 CCM/CRG 寄存器，
+ * 属芯片而不是本层。没装 ops 时 `clk_get_rate()` 回 0（不知道）、
+ * `clk_set_rate()` 回 -ENOTSUP、`clk_round_rate()` 回负值：宁可"明确不知道"，
+ * 也不编一个看似合理的频率 —— 拿错频率做分频会算错波特率/像素时钟，属于
+ * 静默错数据，比响亮的失败糟得多。
+ *
+ * 约定：`id` 是驱动传给 `clk_get(dev, id)` 的那一个（可为 NULL，表示"这个设备
+ * 的主时钟"）；返回 0 表示"本板不认识这个时钟"；`set_rate` 成功回 0、失败回负
+ * errno；`round_rate` 把可接受的实际频率写进 `*out`，无此能力返回负 errno
+ * （-ENOTSUP）。传 NULL 注销 ops（只用于测试/卸载）。
+ * ============================================================ */
+struct arkrtos_ldrv_clk_ops {
+    uint32 (*get_rate)(struct device *dev, const char *id);
+    int32  (*set_rate)(struct device *dev, const char *id, uint32 hz);
+    int32  (*round_rate)(struct device *dev, const char *id, uint32 hz,
+                         uint32 *out);
+};
+
+/* 装/卸板级时钟 ops，返回先前那份（便于测试与恢复）。 */
+const struct arkrtos_ldrv_clk_ops *arkrtos_ldrv_clk_set_ops(
+    const struct arkrtos_ldrv_clk_ops *ops);
+
+/* 时钟层账本：句柄与 prepare/enable 的收发次数。`unbalanced` 是**驱动写错的
+ * 证据**（多 unprepare / 多 disable），Linux 只打印警告，这里计数以便门禁判。
+ * `null_ops` 记"没装板级 ops 就被要求设频/取整"的次数。 */
+typedef struct {
+    uint32 gets;        /* clk_get/ devm_clk_get 成功次数（含复用） */
+    uint32 puts;        /* clk_put 次数 */
+    uint32 prepared;    /* 进入 prepared 状态的次数（深度 0 → 1） */
+    uint32 prepares;    /* 累计 prepare 调用 */
+    uint32 unprepares;  /* 累计 unprepare 调用 */
+    uint32 enables;     /* 累计 enable 调用 */
+    uint32 disables;    /* 累计 disable 调用 */
+    uint32 unbalanced;  /* 深度已是 0 还 unprepare/disable 的次数 */
+    uint32 exhausted;   /* 句柄池满导致 clk_get 失败的次数 */
+    uint32 set_rates;   /* 累计 clk_set_rate 调用（含失败） */
+    uint32 round_rates; /* 累计 clk_round_rate 调用（含失败） */
+} arkrtos_ldrv_clk_stats_t;
+
+/* 读时钟层账本；out 为空返回 ARKRTOS_LDRV_ERR_PARAM。 */
+int32 arkrtos_ldrv_clk_stats(arkrtos_ldrv_clk_stats_t *out);
+
 #ifdef __cplusplus
 }
 #endif

@@ -58,6 +58,16 @@ struct ldrv_devres_gpiod_arr {
     struct gpio_descs *descs;
 };
 
+/* devm_clk_get() 的登记项：卸载时 clk_put()。与上面几张表同理分开：释放动作是
+ * 「退回时钟句柄的引用」，不是 kfree/free_irq/gpiod_put。 */
+#define ARK_LDRV_DEVRES_CLK_MAX 2
+
+struct clk;
+
+struct ldrv_devres_clk {
+    struct clk *clk;
+};
+
 #define ARK_LDRV_DEVRES_DMA_MAX 2
 
 struct ldrv_devres_dma {
@@ -81,6 +91,8 @@ struct device {
     u32                  res_dma_used;
     struct ldrv_devres_gpiod_arr res_gpiod_arr[ARK_LDRV_DEVRES_GPIOD_ARR_MAX];
     u32                  res_gpiod_arr_used;
+    struct ldrv_devres_clk res_clk[ARK_LDRV_DEVRES_CLK_MAX];
+    u32                  res_clk_used;
 };
 
 static inline const char *dev_name(const struct device *dev)

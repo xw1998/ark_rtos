@@ -508,6 +508,30 @@ def judge(text, geo):
     need(r"^\[IRQTHREAD\] after_free=0$", "threaded: free_irq detaches the line")
     need(r"^\[IRQTHREAD\] PASS$", "IRQTHREAD PASS")
 
+    # --- clk：句柄/引用计数与 prepare-enable 深度在 shim，速率与门控交板级；
+    #     没有板级 ops 时频率必须是 0（不知道），设频/取整必须响亮失败，
+    #     不许编一个假频率出来 ---
+    need(r"^\[CLK\] noops_get=1$", "clk: handle handed out even without board ops")
+    need(r"^\[CLK\] noops_rate=0$", "clk: no ops -> rate 0 (unknown, not faked)")
+    need(r"^\[CLK\] noops_set=-95$", "clk: no ops -> clk_set_rate -ENOTSUP")
+    need(r"^\[CLK\] noops_round=-95$", "clk: no ops -> clk_round_rate -ENOTSUP")
+    need(r"^\[CLK\] name_ok=1$", "clk: clk_get_name round-trips the id")
+    need(r"^\[CLK\] same=1$", "clk: same (dev,id) reuses the handle")
+    need(r"^\[CLK\] prep=0$", "clk: clk_prepare_enable ok")
+    need(r"^\[CLK\] enabled1=1$", "clk: enabled after prepare_enable")
+    need(r"^\[CLK\] enabled0=0$", "clk: disabled after a balanced disable")
+    need(r"^\[CLK\] unbal=2$", "clk: extra disable+unprepare counted as unbalanced, state untouched")
+    need(r"^\[CLK\] rate=24000000$", "clk: board get_rate dispatched")
+    need(r"^\[CLK\] set=0$", "clk: board set_rate accepted")
+    need(r"^\[CLK\] set_calls=1$", "clk: set_rate reached the board exactly once")
+    need(r"^\[CLK\] rate_after=48000000$", "clk: rate reflects the board after set")
+    need(r"^\[CLK\] round=1008$", "clk: round_rate dispatched to the board")
+    need(r"^\[CLK\] unknown_rate=0$", "clk: board-unknown clock -> rate 0")
+    need(r"^\[CLK\] optional_null=1$", "clk: devm_clk_get_optional -> NULL for a board-unknown clock")
+    need(r"^\[CLK\] devm_rows=1$", "clk: devm_clk_get registered one row")
+    need(r"^\[CLK\] devm_after=0$", "clk: devres release put the handle back")
+    need(r"^\[CLK\] PASS$", "CLK PASS")
+
     # --- 任何失败/中止都不能出现 ---
     for bad_tok in ("FAIL", "A7 FATAL", "A7 FAULT", "A7 USER FAULT", "STK"):
         if bad_tok in text:
@@ -733,6 +757,29 @@ def _synthetic(geo, **over):
     if over.get("irqshare_pass", True):
         rows.append("[IRQSHARE] PASS")
     rows += [
+        "[CLK] noops_get=%d" % over.get("clk_noops_get", 1),
+        "[CLK] noops_rate=%d" % over.get("clk_noops_rate", 0),
+        "[CLK] noops_set=%d" % over.get("clk_noops_set", -95),
+        "[CLK] noops_round=%d" % over.get("clk_noops_round", -95),
+        "[CLK] name_ok=%d" % over.get("clk_name_ok", 1),
+        "[CLK] same=%d" % over.get("clk_same", 1),
+        "[CLK] prep=%d" % over.get("clk_prep", 0),
+        "[CLK] enabled1=%d" % over.get("clk_en1", 1),
+        "[CLK] enabled0=%d" % over.get("clk_en0", 0),
+        "[CLK] unbal=%d" % over.get("clk_unbal", 2),
+        "[CLK] rate=%d" % over.get("clk_rate", 24000000),
+        "[CLK] set=%d" % over.get("clk_set", 0),
+        "[CLK] set_calls=%d" % over.get("clk_set_calls", 1),
+        "[CLK] rate_after=%d" % over.get("clk_rate_after", 48000000),
+        "[CLK] round=%d" % over.get("clk_round", 1008),
+        "[CLK] unknown_rate=%d" % over.get("clk_unknown_rate", 0),
+        "[CLK] optional_null=%d" % over.get("clk_optional_null", 1),
+        "[CLK] devm_rows=%d" % over.get("clk_devm_rows", 1),
+        "[CLK] devm_after=%d" % over.get("clk_devm_after", 0),
+    ]
+    if over.get("clk_pass", True):
+        rows.append("[CLK] PASS")
+    rows += [
         "[IRQTHREAD] req=%d" % over.get("th_req", 0),
         "[IRQTHREAD] hard=%d" % over.get("th_hard", 1),
         "[IRQTHREAD] soft_before=%d" % over.get("th_soft0", 0),
@@ -829,6 +876,14 @@ def self_check():
         ("threaded pump did nothing", {"th_ran": 0, "th_soft1": 0}),
         ("threaded PASS missing", {"irqthread_pass": False}),
         ("irqshare PASS missing", {"irqshare_pass": False}),
+        ("clk rate faked without ops", {"clk_noops_rate": 24000000}),
+        ("clk set silently accepted without ops", {"clk_noops_set": 0}),
+        ("clk round faked without ops", {"clk_noops_round": 1008}),
+        ("clk board set_rate not dispatched", {"clk_rate_after": 24000000}),
+        ("clk unbalanced not counted", {"clk_unbal": 0}),
+        ("clk same handle lost", {"clk_same": 0}),
+        ("clk devm registration leaked", {"clk_devm_after": 1}),
+        ("clk PASS missing", {"clk_pass": False}),
         ("fatal leaked", {"extra": "[A7 FATAL] dabt pc=80002260 far=0209C024"}),
     ]
     ok_all = True
@@ -908,7 +963,8 @@ def run_host_test(cc, outdir):
         return
     m = re.search(r"checks=(\d+) fails=0", out)
     ok("host test %s checks (%s)" % (m.group(1) if m else "?",
-                                     "arena/of/platform/devres/gpiolib/printf"), "host")
+                                     "arena/of/platform/devres/gpiolib/"
+                                     "dma/sg/dma_pool/clk/printf"), "host")
 
 
 def run_qemu(qemu, outdir):
@@ -1001,8 +1057,11 @@ def main(argv):
            "live blocks is -EBUSY and releases nothing), gpio irq numbering "
            "(merge irq taken from the board IRQ resources, to_irq = merge + line "
            "offset, no legacy 'interrupt not described' fallback), "
-           "[LDRV]/[GPIOD]/[REGMAP]/[PINCTRL]/[DMA]/[SG]/[DMAPOOL]/[GPIOARR]/"
-           "[DEBOUNCE]/"
+           "clk (handle/reference counting, prepare/enable depth with an "
+           "unbalanced ledger, board-provided rate/set/round, no fake "
+           "frequency without ops), "
+           "[LDRV]/[GPIOD]/[REGMAP]/[PINCTRL]/[DMA]/[SG]/[DMAPOOL]/[CLK]/"
+           "[GPIOARR]/[DEBOUNCE]/"
            "[HOG]/[IRQSHARE]/[IRQTHREAD] "
            "PASS on %s"
            % (geo["num"],

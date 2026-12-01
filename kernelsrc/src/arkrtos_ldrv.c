@@ -548,6 +548,7 @@ void devm_kfree(struct device *dev, void *ptr)
 void arkrtos_ldrv_devres_release_irq(struct device *dev);
 void arkrtos_ldrv_devres_release_gpiod(struct device *dev);
 void arkrtos_ldrv_devres_release_gpiod_array(struct device *dev);
+void arkrtos_ldrv_devres_release_clk(struct device *dev);
 
 static void ldrv_devres_release_dma(struct device *dev);
 
@@ -560,6 +561,7 @@ void arkrtos_ldrv_devres_release_all(struct device *dev)
      * 自己的上下文，必须都排在 kfree 之前。 */
     arkrtos_ldrv_devres_release_gpiod_array(dev);
     arkrtos_ldrv_devres_release_gpiod(dev);
+    arkrtos_ldrv_devres_release_clk(dev);
     arkrtos_ldrv_devres_release_irq(dev);
     ldrv_devres_release_dma(dev);
     while (dev->res_used > 0u) {
@@ -3043,38 +3045,294 @@ int dma_pool_destroy(struct dma_pool *pool)
 }
 
 /* ============================================================
- * 七、clk 哑实现
+ * 七、clk：句柄与 prepare/enable 深度在这里，速率与门控交板级
  * ============================================================ */
 
-static struct clk s_dummy_clk;
+#define ARK_LDRV_CLK_MAX      4u
+#define ARK_LDRV_CLK_NAME_MAX 16u
+
+struct clk {
+    u32           used;
+    u32           refs;      /* clk_get 的引用计数，归零才回收槽位 */
+    u32           prepared;  /* prepare 深度（Linux 语义：prepare 与 enable 各一层） */
+    u32           enabled;   /* enable 深度 */
+    const struct device *dev;
+    char          name[ARK_LDRV_CLK_NAME_MAX];
+};
+
+static struct clk s_clks[ARK_LDRV_CLK_MAX];
+static const struct arkrtos_ldrv_clk_ops *s_clk_ops;
+static arkrtos_ldrv_clk_stats_t s_clk_stats;
+
+const struct arkrtos_ldrv_clk_ops *arkrtos_ldrv_clk_set_ops(
+    const struct arkrtos_ldrv_clk_ops *ops)
+{
+    const struct arkrtos_ldrv_clk_ops *prev = s_clk_ops;
+
+    s_clk_ops = ops;
+    return prev;
+}
+
+int32 arkrtos_ldrv_clk_stats(arkrtos_ldrv_clk_stats_t *out)
+{
+    if (!out) {
+        return ARKRTOS_LDRV_ERR_PARAM;
+    }
+    *out = s_clk_stats;
+    return 0;
+}
+
+static int ldrv_clk_same(const struct clk *clk, const struct device *dev,
+                         const char *id)
+{
+    return (clk->dev == dev) && (of_strcmp(clk->name, id ? id : "") == 0);
+}
 
 struct clk *clk_get(struct device *dev, const char *id)
 {
-    (void)dev;
-    (void)id;
-    return &s_dummy_clk;
+    uint32 i;
+    uint32 free_slot = ARK_LDRV_CLK_MAX;
+    uint32 n;
+
+    if (!dev || !id) {
+        return (struct clk *)ERR_PTR(-EINVAL);
+    }
+    /* 名字要能整段装下：装不下就拒绝，截断会让两个不同的时钟别名成同一个
+     * 句柄（那是最难查的一类错）。 */
+    n = ldrv_cstr_len(id);
+    if (n >= ARK_LDRV_CLK_NAME_MAX) {
+        return (struct clk *)ERR_PTR(-ENAMETOOLONG);
+    }
+    for (i = 0u; i < ARK_LDRV_CLK_MAX; i++) {
+        if (s_clks[i].used && ldrv_clk_same(&s_clks[i], dev, id)) {
+            s_clks[i].refs++;
+            s_clk_stats.gets++;
+            return &s_clks[i];
+        }
+    }
+    for (i = 0u; i < ARK_LDRV_CLK_MAX; i++) {
+        if (!s_clks[i].used) {
+            free_slot = i;
+            break;
+        }
+    }
+    if (free_slot >= ARK_LDRV_CLK_MAX) {
+        s_clk_stats.exhausted++;
+        return (struct clk *)ERR_PTR(-ENOMEM);
+    }
+    {
+        struct clk *clk = &s_clks[free_slot];
+        uint32 k;
+
+        clk->used = 1u;
+        clk->refs = 1u;
+        clk->prepared = 0u;
+        clk->enabled = 0u;
+        clk->dev = dev;
+        for (k = 0u; k < ARK_LDRV_CLK_NAME_MAX; k++) {
+            clk->name[k] = '\0';
+        }
+        for (k = 0u; k < n; k++) {
+            clk->name[k] = id[k];
+        }
+        s_clk_stats.gets++;
+        return clk;
+    }
+}
+
+void clk_put(struct clk *clk)
+{
+    if (!clk) {
+        return;
+    }
+    s_clk_stats.puts++;
+    if (clk->refs > 0u) {
+        clk->refs--;
+    }
+    if (clk->refs == 0u) {
+        /* 语义边界：句柄回收时不清零 prepared/enabled 深度 —— 那些计数属于
+         * 硬件状态，回收句柄不等于关时钟；板级该关没关应该在驱动里显式做。 */
+        clk->used = 0u;
+        clk->dev = (const struct device *)0;
+        clk->name[0] = '\0';
+    }
+}
+
+/* devm_clk_get 的登记，由 release_all 调用。 */
+void arkrtos_ldrv_devres_release_clk(struct device *dev)
+{
+    if (!dev) {
+        return;
+    }
+    while (dev->res_clk_used > 0u) {
+        dev->res_clk_used--;
+        clk_put(dev->res_clk[dev->res_clk_used].clk);
+        dev->res_clk[dev->res_clk_used].clk = (struct clk *)0;
+    }
+}
+
+static struct clk *ldrv_devm_clk_get(struct device *dev, const char *id,
+                                     int optional)
+{
+    struct clk *clk;
+
+    if (!dev || !id) {
+        return (struct clk *)ERR_PTR(-EINVAL);
+    }
+    /* 可选时钟：板级不认识这个 id 就回 NULL（不是错误），与 Linux 的
+     * devm_clk_get_optional 同义。 */
+    if (optional && s_clk_ops && s_clk_ops->get_rate &&
+        s_clk_ops->get_rate(dev, id) == 0u) {
+        return (struct clk *)0;
+    }
+    clk = clk_get(dev, id);
+    if (IS_ERR(clk)) {
+        return clk;
+    }
+    /* 每次 devm_clk_get 都占一行，**即使句柄相同**：每次调用都做过一次
+     * clk_get（引用 +1），卸载时必须有对应的一次 clk_put，否则引用永远不归零、
+     * 句柄槽悄悄漏掉。Linux 的 devres 也是每次调用挂一个节点。 */
+    if (dev->res_clk_used >= ARK_LDRV_DEVRES_CLK_MAX) {
+        clk_put(clk);
+        return (struct clk *)ERR_PTR(-ENOMEM);
+    }
+    dev->res_clk[dev->res_clk_used].clk = clk;
+    dev->res_clk_used++;
+    return clk;
 }
 
 struct clk *devm_clk_get(struct device *dev, const char *id)
 {
-    return clk_get(dev, id);
+    return ldrv_devm_clk_get(dev, id, 0);
+}
+
+struct clk *devm_clk_get_optional(struct device *dev, const char *id)
+{
+    return ldrv_devm_clk_get(dev, id, 1);
+}
+
+int clk_prepare(struct clk *clk)
+{
+    if (!clk) {
+        return -EINVAL;
+    }
+    s_clk_stats.prepares++;
+    if (clk->prepared == 0u) {
+        s_clk_stats.prepared++;
+    }
+    if (clk->prepared < 0xFFFFFFFFu) {
+        clk->prepared++;
+    }
+    return 0;
+}
+
+void clk_unprepare(struct clk *clk)
+{
+    if (!clk) {
+        return;
+    }
+    s_clk_stats.unprepares++;
+    if (clk->prepared == 0u) {
+        s_clk_stats.unbalanced++;
+        return;
+    }
+    clk->prepared--;
+}
+
+int clk_enable(struct clk *clk)
+{
+    if (!clk) {
+        return -EINVAL;
+    }
+    s_clk_stats.enables++;
+    if (clk->enabled < 0xFFFFFFFFu) {
+        clk->enabled++;
+    }
+    return 0;
+}
+
+void clk_disable(struct clk *clk)
+{
+    if (!clk) {
+        return;
+    }
+    s_clk_stats.disables++;
+    if (clk->enabled == 0u) {
+        s_clk_stats.unbalanced++;
+        return;
+    }
+    clk->enabled--;
 }
 
 int clk_prepare_enable(struct clk *clk)
 {
-    (void)clk;
-    return 0;
+    int rc = clk_prepare(clk);
+
+    if (rc != 0) {
+        return rc;
+    }
+    return clk_enable(clk);
 }
 
 void clk_disable_unprepare(struct clk *clk)
 {
-    (void)clk;
+    clk_disable(clk);
+    clk_unprepare(clk);
+}
+
+int clk_is_enabled(struct clk *clk)
+{
+    if (!clk) {
+        return 0;
+    }
+    return (clk->enabled > 0u) ? 1 : 0;
+}
+
+const char *clk_get_name(const struct clk *clk)
+{
+    return clk ? clk->name : (const char *)0;
 }
 
 u32 clk_get_rate(struct clk *clk)
 {
-    (void)clk;
-    return 0u;   /* 0 = 这一档不知道速率（见 clk.h 文件头） */
+    if (!clk || !s_clk_ops || !s_clk_ops->get_rate) {
+        return 0u;   /* 0 = 这一档不知道速率（见 clk.h 文件头） */
+    }
+    return s_clk_ops->get_rate((struct device *)clk->dev, clk->name);
+}
+
+int clk_set_rate(struct clk *clk, u32 hz)
+{
+    s_clk_stats.set_rates++;
+    if (!clk) {
+        return -EINVAL;
+    }
+    if (!s_clk_ops || !s_clk_ops->set_rate) {
+        /* 不假装改成功：没装 ops 就回 -ENOTSUP，驱动据此报错而不是以为改了。 */
+        return -ENOTSUP;
+    }
+    return s_clk_ops->set_rate((struct device *)clk->dev, clk->name, hz);
+}
+
+int32 clk_round_rate(struct clk *clk, u32 hz)
+{
+    uint32 out = 0u;
+    int32 rc;
+
+    s_clk_stats.round_rates++;
+    if (!clk) {
+        return -EINVAL;
+    }
+    if (!s_clk_ops || !s_clk_ops->round_rate) {
+        /* 没有取整能力就如实回错：回 hz 等于承诺"板级必然接受这个频率"，那是
+         * 编出来的保证。 */
+        return -ENOTSUP;
+    }
+    rc = s_clk_ops->round_rate((struct device *)clk->dev, clk->name, hz, &out);
+    if (rc != 0) {
+        return rc;
+    }
+    return (int32)out;
 }
 
 /* ============================================================

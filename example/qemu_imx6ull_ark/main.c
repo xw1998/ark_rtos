@@ -54,6 +54,7 @@
 #include <linux/pinctrl/consumer.h> /* pinctrl 状态：pinctrl_get / select_state */
 #include <linux/dma-mapping.h>      /* DMA 映射：派发给板级 ops */
 #include <linux/interrupt.h>       /* request_irq / request_threaded_irq：共享线与下半部演示 */
+#include <linux/clk.h>             /* 时钟：句柄/深度在本层，速率与门控交板级 ops */
 #endif
 
 /* A-profile 的软件帧是 64 字节整帧（16 字），一个任务 2 KB 与其它 QEMU 目标
@@ -1971,6 +1972,148 @@ static void dma_pool_demo(void)
 }
 
 /* ============================================================
+ * 时钟层的端到端读数（[CLK] 行）
+ * @details 两段对照：
+ *          - **没有板级 ops**：句柄照发（Linux 驱动用 IS_ERR 判），但速率回 0
+ *            （=不知道）、设频/取整一律 -ENOTSUP —— 不编频率；
+ *          - **装上 demo 板级 ops**：速率由板级给 24 MHz，`clk_set_rate()` 真的
+ *            派发到板级并回读新速率，`clk_round_rate()` 按 16 Hz 取整。
+ *          另外验证：同一 (dev,id) 复用句柄、prepare/enable 深度、以及
+ *          "多 unprepare / 多 disable" 只进账本（`unbalanced`）不改状态。
+ * ============================================================ */
+static int32 s_clk_bad;
+static uint32 s_clk_demo_rate = 24000000u;
+static uint32 s_clk_demo_set_hz;
+static uint32 s_clk_demo_set_calls;
+
+static void clk_kv(const char *key, int32 got, int32 want)
+{
+    gext_kv("CLK", key, got);
+    if(got != want)
+    {
+        s_clk_bad = 1;
+    }
+}
+
+static int32 clk_demo_streq(const char *a, const char *b)
+{
+    uint32 i = 0u;
+
+    while((a[i] != '\0') && (b[i] != '\0'))
+    {
+        if(a[i] != b[i])
+        {
+            return 0;
+        }
+        i++;
+    }
+    return (a[i] == b[i]) ? 1 : 0;
+}
+
+static uint32 clk_demo_get_rate(struct device *dev, const char *id)
+{
+    (void)dev;
+    if((id != (const char *)0) && (clk_demo_streq(id, "gpio") != 0))
+    {
+        return s_clk_demo_rate;
+    }
+    return 0u;   /* 本板不认识的时钟：0 = 不知道 */
+}
+
+static int32 clk_demo_set_rate(struct device *dev, const char *id, uint32 hz)
+{
+    (void)dev;
+    (void)id;
+    s_clk_demo_set_calls++;
+    s_clk_demo_set_hz = hz;
+    s_clk_demo_rate = hz;
+    return 0;
+}
+
+static int32 clk_demo_round_rate(struct device *dev, const char *id, uint32 hz,
+                                 uint32 *out)
+{
+    (void)dev;
+    (void)id;
+    *out = (hz + 15u) & ~15u;   /* 演示板：按 16 Hz 取整 */
+    return 0;
+}
+
+static const struct arkrtos_ldrv_clk_ops s_clk_demo_ops = {
+    clk_demo_get_rate, clk_demo_set_rate, clk_demo_round_rate
+};
+
+static void clk_demo(void)
+{
+    struct device dev = { 0 };
+    struct clk *c;
+    struct clk *c2;
+    arkrtos_ldrv_clk_stats_t st0;
+    arkrtos_ldrv_clk_stats_t st1;
+
+    dev.init_name = "clk-demo";
+    s_clk_bad = 0;
+    s_clk_demo_rate = 24000000u;
+    s_clk_demo_set_hz = 0u;
+    s_clk_demo_set_calls = 0u;
+
+    /* ① 没有板级 ops：句柄照发，频率"不知道"，设频/取整响亮失败 */
+    (void)arkrtos_ldrv_clk_set_ops((const struct arkrtos_ldrv_clk_ops *)0);
+    c = clk_get(&dev, "gpio");
+    clk_kv("noops_get", ((c != (struct clk *)0) && (IS_ERR(c) == 0)) ? 1 : 0, 1);
+    clk_kv("noops_rate", (int32)clk_get_rate(c), 0);
+    clk_kv("noops_set", clk_set_rate(c, 48000000u), -ENOTSUP);
+    clk_kv("noops_round", clk_round_rate(c, 1000u), -ENOTSUP);
+    clk_kv("name_ok", (clk_demo_streq(clk_get_name(c), "gpio") != 0) ? 1 : 0, 1);
+    clk_kv("same", (clk_get(&dev, "gpio") == c) ? 1 : 0, 1);
+
+    /* ② prepare/enable 深度；不平衡只进账本 */
+    clk_kv("prep", clk_prepare_enable(c), 0);
+    clk_kv("enabled1", clk_is_enabled(c), 1);
+    clk_disable(c);
+    clk_kv("enabled0", clk_is_enabled(c), 0);
+    (void)arkrtos_ldrv_clk_stats(&st0);
+    clk_disable(c);       /* 多关一次 */
+    clk_unprepare(c);
+    clk_unprepare(c);     /* 多 unprepare 一次 */
+    (void)arkrtos_ldrv_clk_stats(&st1);
+    clk_kv("unbal", (int32)(st1.unbalanced - st0.unbalanced), 2);
+
+    /* ③ 装板级 ops：速率/设频/取整都走板级 */
+    (void)arkrtos_ldrv_clk_set_ops(&s_clk_demo_ops);
+    clk_kv("rate", (int32)clk_get_rate(c), 24000000);
+    clk_kv("set", clk_set_rate(c, 48000000u), 0);
+    clk_kv("set_calls", (int32)s_clk_demo_set_calls, 1);
+    clk_kv("rate_after", (int32)clk_get_rate(c), 48000000);
+    clk_kv("round", clk_round_rate(c, 1000u), 1008);
+
+    /* ④ 板级不认识的时钟：rate 0、可选 API 回 NULL（不是错误） */
+    c2 = clk_get(&dev, "uart");
+    clk_kv("unknown_rate", (int32)clk_get_rate(c2), 0);
+    clk_kv("optional_null",
+           (devm_clk_get_optional(&dev, "uart") == (struct clk *)0) ? 1 : 0, 1);
+
+    /* ⑤ devm 登记：卸载时自动 put，引用归零后槽位可复用 */
+    (void)devm_clk_get(&dev, "gpio");
+    clk_kv("devm_rows", (int32)dev.res_clk_used, 1);
+    arkrtos_ldrv_devres_release_all(&dev);
+    clk_kv("devm_after", (int32)dev.res_clk_used, 0);
+
+    clk_put(c2);
+    clk_put(c);
+    (void)arkrtos_ldrv_clk_set_ops((const struct arkrtos_ldrv_clk_ops *)0);
+
+    if(s_clk_bad == 0)
+    {
+        arkrtos_board_puts("[CLK] PASS\n");
+    }
+    else
+    {
+        arkrtos_board_puts("[CLK] FAIL\n");
+    }
+}
+
+/* ============================================================
  * gpiod 数组 / 硬件防抖 / gpio-hog 的端到端读数
  *          （[GPIOARR] / [DEBOUNCE] / [HOG] 行）
  * @details 三段都在 QEMU 上跑真链路：
@@ -2841,6 +2984,7 @@ int main(void)
     dma_demo();
     sg_demo();
     dma_pool_demo();
+    clk_demo();
 #endif
 
 #if (ARKRTOS_USE_IRQ == 1)

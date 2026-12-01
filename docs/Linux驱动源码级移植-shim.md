@@ -27,7 +27,7 @@
 | 寄存器访问 | `readl` / `writel` | 物理地址直访（A7 MMIO 恒等映射） |
 | GPIO 编号与记账 | gpiolib（`gpio_chip` + `gpio_request`） | 8 槽 chip 表 + 256 线位图记账 |
 | 打印 | `dev_err` / `printk` | 极简格式化器（支持 `%08x`、`%08lx`、`%-8s`） |
-| 时钟 | `clk_get` / `clk_prepare_enable` | 哑实现（返回一个静态 clk） |
+| 时钟 | `clk_get` / `clk_prepare_enable` / `clk_get_rate` | 句柄与深度在 shim，速率/门控交板级（见 §4.11） |
 
 ## 2 组成
 
@@ -125,8 +125,11 @@ get_index_optional`、`devm_gpiod_put`、`gpiod_direction_input/output`、
 `dma_sync_sg_for_cpu`/`dma_sync_sg_for_device`（见 §4.6/§4.9）、
 **定长块池** `dma_pool_create`/`dma_pool_alloc`/`dma_pool_free`/`dma_pool_destroy`
 （块仍来自板级 `alloc_coherent`，见 §4.10）、
-`clk_get/devm_clk_get/clk_prepare_enable/
-clk_disable_unprepare/clk_get_rate`、`printk`/`pr_*`/`dev_*`、`readl/writel/
+**时钟** `clk_get`/`devm_clk_get`/`devm_clk_get_optional`/`clk_put`/
+`clk_prepare`/`clk_unprepare`/`clk_enable`/`clk_disable`/`clk_prepare_enable`/
+`clk_disable_unprepare`/`clk_is_enabled`/`clk_get_rate`/`clk_set_rate`/
+`clk_round_rate`/`clk_get_name`（句柄与深度在本层，速率与门控交板级，见 §4.11）、
+`printk`/`pr_*`/`dev_*`、`readl/writel/
 readb/writeb/setbits_le32/clrbits_le32`。
 
 **明确不做**（不是"还没做"，是"这一层不做"）：
@@ -478,6 +481,49 @@ int    dma_pool_destroy(struct dma_pool *pool);   /* Linux 是 void */
 - **没有板级 ops 或板级分配失败**：`alloc` 返回 NULL、`handle = DMA_MAPPING_ERROR`，
   `total/live` 不涨；参数里 `vaddr`/`dma` 不匹配本池的块、重复释放都不动状态。
 
+### 4.11 clk：句柄与深度在本层，速率与门控交板级
+
+```c
+struct clk;                                      /* 不透明 */
+struct clk *clk_get(struct device *dev, const char *id);
+struct clk *devm_clk_get(struct device *dev, const char *id);
+struct clk *devm_clk_get_optional(struct device *dev, const char *id);
+void clk_put(struct clk *clk);
+int  clk_prepare/clk_enable/clk_prepare_enable(struct clk *clk);
+void clk_unprepare/clk_disable/clk_disable_unprepare(struct clk *clk);
+int  clk_is_enabled(struct clk *clk);
+u32  clk_get_rate(struct clk *clk);
+int  clk_set_rate(struct clk *clk, u32 hz);
+int32 clk_round_rate(struct clk *clk, u32 hz);   /* 负值 = -errno */
+const char *clk_get_name(const struct clk *clk);
+```
+
+两条占用关系容易混，这里写清楚：
+
+- **本层管的**：句柄（`(dev,id)` 唯一、同址复用加引用）、`prepare`/`enable`
+  两级深度（Linux 里 `clk_prepare` 与 `clk_enable` 是两套计数）、`devm` 登记
+  表（每次 `devm_clk_get` 占一行，卸载时逐行 `put`）、以及一本账
+  （`get/put/prepared/prepares/unprepares/enables/disables/unbalanced/set_rates/
+  round_rates`）。
+- **板级管的**（`arkrtos_ldrv_clk_ops`）：`get_rate`/`set_rate`/`round_rate`
+  —— 频率与门控强依赖 SoC 的 CCM/CRG，本层不认识也不编。
+
+由此定了四条语义：
+
+1. **无板级 ops 时频率是「不知道」= 0**，不是编一个数：拿错频率算波特率/像素
+   时钟属静默错数据，比响亮失败危险得多；`set_rate`/`round_rate` 无 ops 时
+   `-ENOTSUP`。`clk_get` 照样发句柄（驱动可以只做 `prepare_enable` 而从不问
+   频率）。
+2. **不平衡只记账、不改状态**：`clk_disable`/`clk_unprepare` 是 `void`、无回错
+   通道，多关一次不会被上层看见——正是最容易掩盖驱动 bug 的地方，所以把
+   每一次「已经 0 了还关」记进 `unbalanced` 让门禁可判。
+3. **`devm_clk_get` 每次登记一行，不去重**：保证 get 与 put 次数必然配对、引用
+   最终归零；表满（2 行）时先 `clk_put` 把刚拿的句柄放回去再回 `-ENOMEM`。
+4. **`clk_round_rate` 返 `int32` 负 errno（与 Linux 有意偏差）**：Linux 是
+   `unsigned long` 里塞负值，本层给一条干净的回错通道；头注释已写明。
+
+句柄池 4 个、名字 16 字节上限（超长 `-ENAMETOOLONG`），换 SoC 只换板级 ops。
+
 ## 5 开关与构建
 
 - 开关：`ARKRTOS_USE_LINUX_DRV`，**默认 0**（`kernelsrc/include/arkrtos_features.h`
@@ -666,6 +712,26 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [IRQTHREAD] runs=1
 [IRQTHREAD] after_free=0
 [IRQTHREAD] PASS
+[CLK] noops_get=1
+[CLK] noops_rate=0
+[CLK] noops_set=-95
+[CLK] noops_round=-95
+[CLK] name_ok=1
+[CLK] same=1
+[CLK] prep=0
+[CLK] enabled1=1
+[CLK] enabled0=0
+[CLK] unbal=2
+[CLK] rate=24000000
+[CLK] set=0
+[CLK] set_calls=1
+[CLK] rate_after=48000000
+[CLK] round=1008
+[CLK] unknown_rate=0
+[CLK] optional_null=1
+[CLK] devm_rows=1
+[CLK] devm_after=0
+[CLK] PASS
 ```
 
 读法：
@@ -729,6 +795,15 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 | `[IRQTHREAD] masked=1` / `masked_after=0` | ONESHOT 在排队期间关线，任务上下文泵跑完才开线 |
 | `[IRQTHREAD] pending=1` → `pending_after=0` / `runs=1` | 队列一进一出，账本计数对得上 |
 | `[IRQTHREAD] after_free=0` | `free_irq` 把线摘干净，没有悬空处理器 |
+| `[CLK] noops_get=1` / `noops_rate=0` | 没有板级 ops 也发句柄，但频率是「不知道」= 0（不编） |
+| `[CLK] noops_set=-95` / `noops_round=-95` | 无 ops 时设频/取整响亮 `-ENOTSUP`，不静默成功 |
+| `[CLK] same=1` / `name_ok=1` | 同 `(dev,id)` 复用同一句柄；`clk_get_name` 回原 id |
+| `[CLK] prep=0` / `enabled1=1` / `enabled0=0` | `prepare_enable` 后使能，平衡 `disable` 后关闭 |
+| `[CLK] unbal=2` | 多关一次 + 多 unprepare 一次都进 `unbalanced` 账本，状态不被改 |
+| `[CLK] rate=24000000` / `set=0` / `set_calls=1` / `rate_after=48000000` | 取频/设频真派发到板级 ops，设频后读回新值 |
+| `[CLK] round=1008` | `clk_round_rate` 派发板级，按其 16 Hz 取整 |
+| `[CLK] unknown_rate=0` / `optional_null=1` | 板级不认识的时钟 rate 0；`devm_clk_get_optional` 折 NULL 而不是错误 |
+| `[CLK] devm_rows=1` / `devm_after=0` | `devm_clk_get` 占一行登记，`release_all` 后句柄归还、登记归零 |
 
 ## 7 门禁 `tools/ldrv_gate.py`
 
@@ -736,7 +811,7 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 
 1. **关档零符号**：`LDRV=0` 构建后 `arm-none-eabi-nm` 查不到任何 shim 符号；
 2. **开关一致**：`features.h` 默认 0 与 `Kconfig.features` 同名项同时存在；
-3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：707 条断言，覆盖 arena
+3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：780 条断言，覆盖 arena
    （首次适配/拆分/前后合并/耗尽/复用清零）、devres（登记/逆序回卷/表满/外部指针
    拒绝）、设备树（存在/缺失/长度不足/index/bool/整串 compatible/name 兜底）、
    platform（重名/表满/无 probe/匹配与探测/探测失败记账/资源与 IRQ/注销）、gpiolib
@@ -763,7 +838,10 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
    且之后再 sync 为 0、坏段整表回卷与已映射段解掉）、**dma_pool**（create 参数关
    六连且不碰板级、不预分配、对齐与边界挑偏移、复用不回头找板级、重复/外来释放
    不动状态、活跃块下 destroy `-EBUSY` 且零退回、无 ops/板级失败时 NULL+哨兵、
-   池表满第 9 个 NULL 且槽位可复用）、
+   池表满第 9 个 NULL 且槽位可复用）、**clk**（无 ops 时句柄照发、rate 0、set/round
+   `-ENOTSUP`；同 `(dev,id)` 复用与回收；prepare/enable 两套深度与不平衡记账；池满
+   4+1；板级 ops 的 rate/set/round 派发；板级不认识时钟 rate 0 与 optional 折 NULL；
+   devm 两行两 put；登记表满 `-ENOMEM` 且句柄回卷）、
    `printf`（`%08x`/`%08lx`/`%-8s`/`%08d` 符号位/
    `%p`/`%%`/行尾只补一个换行）；
 4. **QEMU 逐行对账**：5 路探测基址从 `board/imx6ull_100ask/arkrtos_board.c` 的
@@ -774,10 +852,10 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
    行（`heap_used=440 peak=480 devres=10`）、15 行 `[GPIOD]` + 11 行 `[REGMAP]` +
    14 行 `[PINCTRL]` + 15 行 `[DMA]` + 17 行 `[SG]` + 29 行 `[DMAPOOL]` +
    9 行 `[GPIOARR]` + 9 行 `[DEBOUNCE]` + 10 行 `[HOG]` + 7 行 `[IRQSHARE]` +
-   11 行 `[IRQTHREAD]` 读数与十二个 `PASS`，且不得出现
+   11 行 `[IRQTHREAD]` + 19 行 `[CLK]` 读数与十三个 `PASS`，且不得出现
    `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`。
 
-门禁自带 `self_check()`：合成一份好日志必须全过；63 类坏日志（缺 `[LDRV] PASS`、
+门禁自带 `self_check()`：合成一份好日志必须全过；71 类坏日志（缺 `[LDRV] PASS`、
 基址错、探测数错、devres 未回卷、heap 数错、errno 错、编号边界错、GPIO 中断号丢失、
 bank1 借用 bank0 的合并号、最后一线不加偏移、probe 摘要漏 `irq=`、
 负向 rc 错、漏进 `FAIL`、漏进 `A7 FATAL`、gpiod 中断号映射丢失、gpiod noent 错、
@@ -793,7 +871,10 @@ gpiod 请求泄漏、缺 `[GPIOD] PASS`、regmap 越界放行、regmap 读到缓
    无钩子却假报消抖成功、消抖微秒数丢失、hog 半途失败留下占用线、hog 失败后 chip 没回卷、
    hog 的 active-low 没取反、共享线扇出在第一条 NONE 处就停、共享线过早摘线、
    共享线最后一条 free 后泄漏、下半部在中断上下文里跑、`ONESHOT` 没关线、
-   下半部跑完没开线、泵空转、缺 `[IRQSHARE]`/`[IRQTHREAD] PASS`）必须各自被抓到
+   下半部跑完没开线、泵空转、clk 无 ops 却假报频率、clk 无 ops 却静默接受设频、
+   clk 无 ops 却假报取整、clk 板级设频没派发、clk 不平衡没记账、clk 句柄未复用、
+   clk devm 登记泄漏、缺 `[CLK] PASS`、
+   缺 `[IRQSHARE]`/`[IRQTHREAD] PASS`）必须各自被抓到
    —— 判据退化了要当场暴露。
 
 它登记为 `ci_gate` 的 `ldrv` 项。
