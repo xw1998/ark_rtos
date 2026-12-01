@@ -68,7 +68,7 @@
 - [kernelsrc/include/arkrtos_layout_def.h](#kernelsrcincludearkrtos_layout_defh)（2 项）
 - [kernelsrc/include/arkrtos_linux_abi.h](#kernelsrcincludearkrtos_linux_abih)（8 项）
 - [kernelsrc/include/arkrtos_loader.h](#kernelsrcincludearkrtos_loaderh)（33 项）
-- [kernelsrc/include/arkrtos_log.h](#kernelsrcincludearkrtos_logh)（16 项）
+- [kernelsrc/include/arkrtos_log.h](#kernelsrcincludearkrtos_logh)（18 项）
 - [kernelsrc/include/arkrtos_mempool.h](#kernelsrcincludearkrtos_mempoolh)（13 项）
 - [kernelsrc/include/arkrtos_mini.h](#kernelsrcincludearkrtos_minih)（20 项）
 - [kernelsrc/include/arkrtos_modld.h](#kernelsrcincludearkrtos_modldh)（8 项）
@@ -8551,6 +8551,34 @@ void   arkrtos_console_unlock(void);
 
 **Release the console**
 > 说明：Must only be called when arkrtos_console_lock() returned 1.
+
+### `#define ARKRTOS_CONSOLE_LINE_BEGIN()      arkrtos_console_lock()`
+
+```c
+#define ARKRTOS_CONSOLE_LINE_BEGIN()      arkrtos_console_lock()
+```
+
+**One output line assembled from several raw writes (kernel tasks only)**
+arkrtos_board_puts()/putu() 是板级的裸字节出口，它们不加锁：
+由几段拼出来的一行（例如演示任务的心跳行）会被「拿着控制台锁
+的写者」从中间劈开——内核日志行、Shell 一次命令输出、用户态经
+SVC 转发的写都走 arkrtos_console_write()，它们都持锁。所以
+自拼行的内核任务必须整行持锁：
+int32 held = ARKRTOS_CONSOLE_LINE_BEGIN();
+arkrtos_board_puts("[A] round="); ... arkrtos_board_puts("\n");
+ARKRTOS_CONSOLE_LINE_END(held);
+ARKRTOS_USE_LOG=0 时锁退化为「没拿到」，宏照常展开，调用方直写。
+持锁时间必须是一行的量级：不要在锁内做阻塞等待或长计算。
+**返回**：1 = 已持有，0 = 控制台一直忙（照写，但不要解别人持有的锁）
+
+### `#define ARKRTOS_CONSOLE_LINE_END(held)    \ do { if((held) != 0) { ark`
+
+```c
+#define ARKRTOS_CONSOLE_LINE_END(held)    \ do { if((held) != 0) { arkrtos_console_unlock(); } } while(0)
+```
+
+**Release a line taken by ARKRTOS_CONSOLE_LINE_BEGIN()**
+- `held`：ARKRTOS_CONSOLE_LINE_BEGIN() 的返回值
 
 ### `uint32 arkrtos_console_busy_count(void);`
 
