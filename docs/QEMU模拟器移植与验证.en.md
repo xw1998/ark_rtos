@@ -6740,6 +6740,55 @@ still theoretically possible. That is the trade-off for "never drop output, neve
 interrupt context", not an oversight. `arkrtos_board_puts()/putu()` remain raw byte sinks:
 they cannot make a line atomic, so kernel tasks that print a line use this macro pair.
 
+### 21.10 Demo output moves to a line buffer: atomicity moves from call-site discipline into the writer (2026-12-02)
+
+The fix in 21.9 was "every hand-assembled line takes the console lock itself". The same gate
+went red a second time, on a different line:
+
+```
+dt : 'model=QEMU virt loongarch64 nodes=10'
+fdt: 'model=QEMU[dup] write /mnt/ram/linux_dup rc=0 size=10024'
+```
+
+`[dup] write ...` is the first fragment of the dup demo line in `elf_demo.c`. **Same root
+cause, missed at site 28**: `elf_demo.c` has 28 hand-assembled lines, 27 of them wrapped in
+the lock pair, and the dup line's seven `demo_puts()/demo_putu()` fragments went straight to
+the UART. Discipline does not hold at 27/28, and a miss produces no compiler warning and no
+static-check signal.
+
+**Fix**: move atomicity out of "the call site remembers to lock" and into the writer.
+
+- `demo_puts()/demo_putu()` now append to a 160-byte file-scope line buffer and only take
+  the console lock when they see `'\n'` or the buffer is about to overflow (159 bytes);
+  then they write the whole run and release. A writer is therefore whole-line by
+  construction, and call sites neither need nor are allowed to add a lock.
+- All 27 `demo_lock()/demo_unlock()` pairs (55 lines) were deleted; call-site text is
+  unchanged.
+- `demo_putu()` formats decimal itself (it used to call `arkrtos_board_putu()`, a board-level
+  direct write that bypasses the line buffer).
+
+Cost and precondition are documented at the function head: if the task dies mid-line, that
+half line never reaches the serial port (output happens on overflow or newline) — every demo
+criterion is whole-line text, so this is accepted; anything that must show a half line goes
+through the kernel log (`arkrtos_log_emit()` holds one lock per line and is atomic already).
+The buffer is file-scope because **only one task calls it** (`task_elf_demo`); a second
+caller would need a per-task (or stack) buffer, otherwise two lines merge.
+
+Four further sites in `example/qemu_loongarch64/main.c` were wrapped in the lock pair —
+they print from task context while the shell is live and were also bare: the `[fcsr]`
+report, `[lsx] pre`, the `[lsx]` report, and the procfs directory line (`fs_list_cb`).
+
+**Evidence**: `python tools/fdt_gate.py` → `14 passed, 0 failed`; `qemu-shell` reports
+"5 lines identical (dt flat table == fdt parse), nodes=10"; `qemu-overlay` passes all
+seven checks; the LA64 build is error-free and warning-free.
+
+**Remaining boundary**: a number of task-context hand-assembled lines in `example/*/main.c`
+(SMP self-tests, soft bus, the rb demo, ...) still take no lock. They print far less often
+than the heartbeats, but the mechanism can still split a line. The thorough fix is a kernel
+primitive that makes "one line = one call" (`arkrtos_console_printf`: format into a stack
+buffer, then write once under the lock) and eliminates bare fragments wholesale. Not done in
+this round; tracked in `docs/欠账盘点.md`, not claimed as solved.
+
 ## 22. Cortex-A7 Linux ABI port surface + ARM 32-bit EABI numbering (2026-11-30)
 
 ### 22.1 Why the numbering table comes before the board switch

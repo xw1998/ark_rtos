@@ -114,38 +114,93 @@
 
 static uint32 s_demo_stack[DEMO_STACK_WORDS];
 
+/* 演示任务的输出一律整行原子：Shell 的命令输出、内核日志行、用户态经 SVC
+ * 转发的写都持**控制台锁**，而 arkrtos_board_puts()/putu() 是板级的裸字节
+ * 出口、不加锁——由几段拼出来的一行会被上面任何一个写者从中间劈开，fdt
+ * 门禁逐行比较时就把半行读成错位读数（2026-12-02 的 `[dup] write ...` 与
+ * `[A] round=...` 两次都是这个形状）。
+ *
+ * 上一版让每个调用点自己 demo_lock()/demo_unlock() 包住一行：27 处包对了，
+ * 第 28 处（dup 演示的写夹具行）漏了，门禁就红。手工纪律在代码量面前守不住，
+ * 所以这一版把原子性做进出口本身：demo_puts()/demo_putu() 只往行缓冲里追加，
+ * 遇到 '\n' 或缓冲将满才取一次控制台锁、整段写出再释放。写者按构造原子，
+ * 调用点不需要也不允许再加锁。
+ *
+ * 缓冲是文件静态的：本文件只有一个演示任务（task_elf_demo）在用，没有第二个
+ * 写者。若将来有第二个任务调用这些函数，必须改成每任务一份缓冲（或改用
+ * 栈上的行缓冲），否则两行会拼成一行。
+ *
+ * 代价：任务若在某行中间挂死，这半行不会出现在串口上（攒满 160 B 或遇到
+ * '\n' 才落笔）。演示行的判据都是整行文本，接受这个代价；要「半行也能看到」
+ * 的调试输出请走内核日志（arkrtos_log_emit 一行一把锁，本身就是原子的）。
+ *
+ * 160 B 是按最长演示行（[dyn] info ...）实测不到 96 B 留的一倍余量。超长行
+ * 会按 159 B 切块，切点之后的那一块重新争锁——真要写更长的行，先加长缓冲。 */
+#define DEMO_LINE_BUF   160u
+
+static char   s_demo_line[DEMO_LINE_BUF];
+static uint32 s_demo_used = 0u;
+
+static void demo_flush(void)
+{
+    uint32 i;
+    int32  held;
+
+    if(s_demo_used == 0u)
+    {
+        return;
+    }
+
+    held = ARKRTOS_CONSOLE_LINE_BEGIN();
+    for(i = 0u; i < s_demo_used; i++)
+    {
+        arkrtos_board_putc(s_demo_line[i]);
+    }
+    s_demo_used = 0u;
+    ARKRTOS_CONSOLE_LINE_END(held);
+}
+
+static void demo_putc(char c)
+{
+    s_demo_line[s_demo_used] = c;
+    s_demo_used++;
+    if((c == '\n') || (s_demo_used >= (DEMO_LINE_BUF - 1u)))
+    {
+        demo_flush();
+    }
+}
+
 static void demo_puts(const char *s)
 {
-    arkrtos_board_puts(s);
+    while(*s != '\0')
+    {
+        demo_putc(*s);
+        s++;
+    }
 }
 
+/* 十进制无符号：原来的 arkrtos_board_putu 是板级的，直接落 UART、绕不过
+ * 行缓冲，所以在这里自己转一次。 */
 static void demo_putu(uint32 v)
 {
-    arkrtos_board_putu(v);
-}
+    char   tmp[10];
+    uint32 n = 0u;
 
-/* 一行读数必须一次写完：否则刚起来的用户任务会在半行处抢走 CPU，日志里
- * 就剩半个 "[l"，判据会把「输出被打断」误读成「没打印」。锁只包住打印
- * 本身（UART 轮询），不包装载/等待那些长路径。
- *
- * 拉的是**控制台锁**而不是调度器锁：调度器锁只挡住「别的任务被调度」，
- * 挡不住「别人已经拿着控制台锁写到一半」——Shell 的命令输出、内核日志行、
- * 用户态经 SVC 转发的写都持控制台锁，它们可以在两次 put 之间整段插进来
- * （实测 fdt 门禁的 `dt` 节点行就是这么被心跳行劈开的）。控制台锁是多写者
- * 之间唯一的仲裁点。持锁标记记在文件里，调用点保持 lock()/unlock() 一对。 */
-static uint32 s_demo_held = 0u;
-
-static void demo_lock(void)
-{
-    s_demo_held = (uint32)ARKRTOS_CONSOLE_LINE_BEGIN();
-}
-
-static void demo_unlock(void)
-{
-    if(s_demo_held != 0u)
+    if(v == 0u)
     {
-        arkrtos_console_unlock();
-        s_demo_held = 0u;
+        demo_putc('0');
+        return;
+    }
+    while((v != 0u) && (n < (uint32)sizeof(tmp)))
+    {
+        tmp[n] = (char)('0' + (char)(v % 10u));
+        v /= 10u;
+        n++;
+    }
+    while(n != 0u)
+    {
+        n--;
+        demo_putc(tmp[n]);
     }
 }
 
@@ -167,7 +222,6 @@ static int32 dyn_write(const char *path, const unsigned char *blob, uint32 len)
         arkrtos_task_wait_internal(100u);
     }
 
-    demo_lock();
     demo_puts("[dyn] write ");
     demo_puts(path);
     demo_puts(" rc=");
@@ -175,7 +229,6 @@ static int32 dyn_write(const char *path, const unsigned char *blob, uint32 len)
     demo_puts(" size=");
     demo_putu(len);
     demo_puts("\n");
-    demo_unlock();
 
     return (rc >= 0) ? 0 : -1;
 }
@@ -194,13 +247,11 @@ static void dyn_run(const char *path, const char *name)
 
     rc = arkrtos_elf_exec(path, 1, argv);
 
-    demo_lock();
     demo_puts("[dyn] exec ");
     demo_puts(name);
     demo_puts(" rc=");
     demo_putu((uint32)rc);
     demo_puts("\n");
-    demo_unlock();
     if (rc != ARKRTOS_ELF_OK)
     {
         return;
@@ -208,7 +259,6 @@ static void dyn_run(const char *path, const char *name)
 
     if (arkrtos_elf_info(&info) == ARKRTOS_ELF_OK)
     {
-        demo_lock();
         demo_puts("[dyn] info dynamic=");
         demo_putu(info.dynamic);
         demo_puts(" interp_base=");
@@ -216,7 +266,6 @@ static void dyn_run(const char *path, const char *name)
         demo_puts(" interp_entry=");
         demo_putu(info.interp_entry);
         demo_puts("\n");
-        demo_unlock();
     }
 
     while ((arkrtos_elf_running() != 0) && (waited < DEMO_WAIT_MS))
@@ -225,7 +274,6 @@ static void dyn_run(const char *path, const char *name)
         waited += DEMO_POLL_MS;
     }
 
-    demo_lock();
     demo_puts("[dyn] finished after ");
     demo_putu(waited);
     demo_puts(" ms, exit code ");
@@ -243,7 +291,6 @@ static void dyn_run(const char *path, const char *name)
     demo_puts("(exit code channel off)");
 #endif
     demo_puts("\n");
-    demo_unlock();
 }
 #endif /* ARKRTOS_USE_DYNLOAD */
 
@@ -273,7 +320,6 @@ static void ushell_iso_run(void)
         arkrtos_task_wait_internal(100u);
     }
 
-    demo_lock();
     demo_puts("[ushell] write ");
     demo_puts(USHELL_ISO_PATH);
     demo_puts(" rc=");
@@ -281,7 +327,6 @@ static void ushell_iso_run(void)
     demo_puts(" size=");
     demo_putu((uint32)ARK_EXAMPLE_USHELL_ISO_LEN);
     demo_puts("\n");
-    demo_unlock();
     if (rc < 0)
     {
         return;
@@ -291,11 +336,9 @@ static void ushell_iso_run(void)
     argv[1] = (char *)0;
 
     rc = arkrtos_elf_exec(USHELL_ISO_PATH, 1, argv);
-    demo_lock();
     demo_puts("[ushell] exec rc=");
     demo_putu((uint32)rc);
     demo_puts("\n");
-    demo_unlock();
     if (rc != ARKRTOS_ELF_OK)
     {
         return;
@@ -309,11 +352,9 @@ static void ushell_iso_run(void)
         waited += DEMO_POLL_MS;
     }
 
-    demo_lock();
     demo_puts("[ushell] app resident after ");
     demo_putu(waited);
     demo_puts(" ms (try: hi a b)\n");
-    demo_unlock();
 }
 #endif /* ARKRTOS_USE_USHELL_ISO */
 
@@ -360,7 +401,6 @@ static void task_elf_demo(void)
 
     rc = arkrtos_elf_exec(DEMO_PATH, 3, argv);
 
-    demo_lock();
     demo_puts("[ELF] exec rc=");
     demo_putu((uint32)rc);
     if (rc != ARKRTOS_ELF_OK)
@@ -368,14 +408,12 @@ static void task_elf_demo(void)
         demo_puts(" (");
         demo_puts(arkrtos_elf_error_name(rc));
         demo_puts(")\n");
-        demo_unlock();
         for (;;)
         {
             arkrtos_task_wait_internal(1000u);
         }
     }
     demo_puts("\n");
-    demo_unlock();
 
     while (arkrtos_elf_running() != 0)
     {
@@ -457,11 +495,9 @@ static void task_elf_demo(void)
             argv[0] = "linux_hello";
             rc = arkrtos_elf_exec(LX_DEMO_PATH, 1, argv);
 
-            demo_lock();
             demo_puts("[linux] exec rc=");
             demo_putu((uint32)rc);
             demo_puts("\n");
-            demo_unlock();
 
             if(rc == ARKRTOS_ELF_OK)
             {
@@ -472,7 +508,6 @@ static void task_elf_demo(void)
                     waited += DEMO_POLL_MS;
                 }
 
-                demo_lock();
                 demo_puts("[linux] finished after ");
                 demo_putu(waited);
                 demo_puts(" ms, exit code ");
@@ -490,7 +525,6 @@ static void task_elf_demo(void)
                 demo_puts("(exit code channel off)");
                 #endif
                 demo_puts("\n");
-                demo_unlock();
             }
         }
     }
@@ -532,11 +566,9 @@ static void task_elf_demo(void)
             xargv[0] = (char *)LX_EXEC_PATH;
             rc = arkrtos_elf_exec(LX_EXEC_PATH, 1, xargv);
 
-            demo_lock();
             demo_puts("[execve] exec rc=");
             demo_putu((uint32)rc);
             demo_puts("\n");
-            demo_unlock();
 
             if(rc == ARKRTOS_ELF_OK)
             {
@@ -547,7 +579,6 @@ static void task_elf_demo(void)
                     waited += DEMO_POLL_MS;
                 }
 
-                demo_lock();
                 demo_puts("[execve] finished after ");
                 demo_putu(waited);
                 demo_puts(" ms, exit code ");
@@ -565,7 +596,6 @@ static void task_elf_demo(void)
                 demo_puts("(exit code channel off)");
                 #endif
                 demo_puts("\n");
-                demo_unlock();
             }
         }
     }
@@ -602,11 +632,9 @@ static void task_elf_demo(void)
             pargv[0] = "linux_pipe";
             rc = arkrtos_elf_exec(LX_PIPE_PATH, 1, pargv);
 
-            demo_lock();
             demo_puts("[pipe] exec rc=");
             demo_putu((uint32)rc);
             demo_puts("\n");
-            demo_unlock();
 
             if(rc == ARKRTOS_ELF_OK)
             {
@@ -617,7 +645,6 @@ static void task_elf_demo(void)
                     waited += DEMO_POLL_MS;
                 }
 
-                demo_lock();
                 demo_puts("[pipe] finished after ");
                 demo_putu(waited);
                 demo_puts(" ms, exit code ");
@@ -635,7 +662,6 @@ static void task_elf_demo(void)
                 demo_puts("(exit code channel off)");
                 #endif
                 demo_puts("\n");
-                demo_unlock();
             }
         }
     }
@@ -675,11 +701,9 @@ static void task_elf_demo(void)
             pargv[0] = "linux_dup";
             rc = arkrtos_elf_exec(LX_DUP_PATH, 1, pargv);
 
-            demo_lock();
             demo_puts("[dup] exec rc=");
             demo_putu((uint32)rc);
             demo_puts("\n");
-            demo_unlock();
 
             if(rc == ARKRTOS_ELF_OK)
             {
@@ -690,7 +714,6 @@ static void task_elf_demo(void)
                     waited += DEMO_POLL_MS;
                 }
 
-                demo_lock();
                 demo_puts("[dup] finished after ");
                 demo_putu(waited);
                 demo_puts(" ms, exit code ");
@@ -708,7 +731,6 @@ static void task_elf_demo(void)
                 demo_puts("(exit code channel off)");
                 #endif
                 demo_puts("\n");
-                demo_unlock();
             }
         }
     }
@@ -749,11 +771,9 @@ static void task_elf_demo(void)
             pargv[0] = "linux_rseq";
             rc = arkrtos_elf_exec(LX_RSEQ_PATH, 1, pargv);
 
-            demo_lock();
             demo_puts("[rseq] exec rc=");
             demo_putu((uint32)rc);
             demo_puts("\n");
-            demo_unlock();
 
             if(rc == ARKRTOS_ELF_OK)
             {
@@ -764,7 +784,6 @@ static void task_elf_demo(void)
                     waited += DEMO_POLL_MS;
                 }
 
-                demo_lock();
                 demo_puts("[rseq] finished after ");
                 demo_putu(waited);
                 demo_puts(" ms, exit code ");
@@ -782,7 +801,6 @@ static void task_elf_demo(void)
                 demo_puts("(exit code channel off)");
                 #endif
                 demo_puts("\n");
-                demo_unlock();
             }
         }
     }
@@ -822,11 +840,9 @@ static void task_elf_demo(void)
             pargv[0] = "linux_signal";
             rc = arkrtos_elf_exec(LX_SIG_PATH, 1, pargv);
 
-            demo_lock();
             demo_puts("[sig] exec rc=");
             demo_putu((uint32)rc);
             demo_puts("\n");
-            demo_unlock();
 
             if(rc == ARKRTOS_ELF_OK)
             {
@@ -837,7 +853,6 @@ static void task_elf_demo(void)
                     waited += DEMO_POLL_MS;
                 }
 
-                demo_lock();
                 demo_puts("[sig] finished after ");
                 demo_putu(waited);
                 demo_puts(" ms, exit code ");
@@ -855,7 +870,6 @@ static void task_elf_demo(void)
                 demo_puts("(exit code channel off)");
                 #endif
                 demo_puts("\n");
-                demo_unlock();
             }
         }
     }
@@ -939,7 +953,6 @@ static void task_elf_demo(void)
         /* 整行一次发完：这一行是 fork 夹具「确实被送进去」的证据，被
          * 周期任务的半行插进来就判据读不到（实测 [A]/[B] 的心跳行正好
          * 插在 "/mnt/ram/l" 与 "inux_fork" 之间）。锁只包住打印本身。 */
-        demo_lock();
         demo_puts("[fork] write ");
         demo_puts(LX_FORK_PATH);
         demo_puts(" rc=");
@@ -947,7 +960,6 @@ static void task_elf_demo(void)
         demo_puts(" size=");
         demo_putu((uint32)ARK_EXAMPLE_LINUX_FORK_LEN);
         demo_puts("\n");
-        demo_unlock();
 
         {
             int32  wrc = rc;        /* write 的结果：循环里不能被 exec 覆盖 */
@@ -960,21 +972,17 @@ static void task_elf_demo(void)
                 if(fk != 0u)
                 {
                     /* 压力档才有的一行：默认档一个字节都不多打。 */
-                    demo_lock();
                     demo_puts("[fork] iter=");
                     demo_putu(fk + 1u);
                     demo_puts("\n");
-                    demo_unlock();
                 }
 
                 fargv[0] = "linux_fork";
                 erc = arkrtos_elf_exec(LX_FORK_PATH, 1, fargv);
 
-                demo_lock();
                 demo_puts("[fork] exec rc=");
                 demo_putu((uint32)erc);
                 demo_puts("\n");
-                demo_unlock();
 
                 if(erc == ARKRTOS_ELF_OK)
                 {
@@ -985,7 +993,6 @@ static void task_elf_demo(void)
                         waited += DEMO_POLL_MS;
                     }
 
-                    demo_lock();
                     demo_puts("[fork] finished after ");
                     demo_putu(waited);
                     demo_puts(" ms, exit code ");
@@ -1003,7 +1010,6 @@ static void task_elf_demo(void)
                     demo_puts("(exit code channel off)");
                     #endif
                     demo_puts("\n");
-                    demo_unlock();
                 }
                 else
                 {
@@ -1050,11 +1056,9 @@ static void task_elf_demo(void)
             argv[0] = "tls_main";
             rc = arkrtos_elf_exec(TLS_DEMO_PATH, 1, argv);
 
-            demo_lock();
             demo_puts("[tls] exec rc=");
             demo_putu((uint32)rc);
             demo_puts("\n");
-            demo_unlock();
 
             if(rc == ARKRTOS_ELF_OK)
             {
@@ -1065,7 +1069,6 @@ static void task_elf_demo(void)
                     waited += DEMO_POLL_MS;
                 }
 
-                demo_lock();
                 demo_puts("[tls] finished after ");
                 demo_putu(waited);
                 demo_puts(" ms, exit code ");
@@ -1083,7 +1086,6 @@ static void task_elf_demo(void)
                 demo_puts("(exit code channel off)");
                 #endif
                 demo_puts("\n");
-                demo_unlock();
             }
         }
     }
@@ -1098,7 +1100,6 @@ static void task_elf_demo(void)
         uint32 i;
         uint32 slots = arkrtos_linux_abi_nr_slots();
 
-        demo_lock();
         demo_puts("[lxstat] slots=");
         demo_putu(slots);
         demo_puts(" overflow=");
@@ -1115,7 +1116,6 @@ static void task_elf_demo(void)
             demo_putu(hits);
             demo_puts("\n");
         }
-        demo_unlock();
     }
 #endif
 

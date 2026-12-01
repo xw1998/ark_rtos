@@ -328,6 +328,8 @@ static void task_fcsr_b(void)
         arkrtos_task_wait_internal(1u);
     }
 
+    int32 held = DEMO_LINE_LOCK();
+
     arkrtos_board_puts("[fcsr] A rm=1 bad=");
     arkrtos_board_putu(s_fcsr_a_bad);
     arkrtos_board_puts(" rounds=");
@@ -345,6 +347,7 @@ static void task_fcsr_b(void)
     {
         arkrtos_board_puts(" -> FAIL (FCSR leaked between tasks)\n");
     }
+    DEMO_LINE_UNLOCK(held);
 
     for(;;)
     {
@@ -497,6 +500,8 @@ static void lsx_self_loop(const uint32 *pat, uint32 *out,
             diff++;
         }
     }
+    int32 held = DEMO_LINE_LOCK();
+
     arkrtos_board_puts("[lsx] pre bad=");
     arkrtos_board_putu(diff);
     arkrtos_board_puts(" out0=");
@@ -508,6 +513,7 @@ static void lsx_self_loop(const uint32 *pat, uint32 *out,
     arkrtos_board_puts(" pat16=");
     arkrtos_board_putu((uint32)pat[16]);
     arkrtos_board_puts("\n");
+    DEMO_LINE_UNLOCK(held);
 
     for(i = 0u; i < LSX_ROUNDS; i++)
     {
@@ -554,6 +560,8 @@ static void task_lsx_b(void)
         arkrtos_task_wait_internal(1u);
     }
 
+    int32 held = DEMO_LINE_LOCK();
+
     arkrtos_board_puts("[lsx] A bad=");
     arkrtos_board_putu(s_lsx_a_bad);
     arkrtos_board_puts(" rounds=");
@@ -571,6 +579,7 @@ static void task_lsx_b(void)
     {
         arkrtos_board_puts(" -> FAIL (vector regs leaked between tasks)\n");
     }
+    DEMO_LINE_UNLOCK(held);
 
     for(;;)
     {
@@ -605,6 +614,8 @@ static int fs_list_cb(const char *name, const arkrtos_vfs_stat_t *st, void *arg)
 {
     (void)arg;
 
+    int32 held = DEMO_LINE_LOCK();
+
     arkrtos_board_puts("  ");
     arkrtos_board_puts(name);
     arkrtos_board_puts(((st != 0) &&
@@ -612,6 +623,7 @@ static int fs_list_cb(const char *name, const arkrtos_vfs_stat_t *st, void *arg)
     arkrtos_board_puts(" size=");
     arkrtos_board_putu((st != 0) ? (uint32)st->size : 0u);
     arkrtos_board_puts("\n");
+    DEMO_LINE_UNLOCK(held);
 
     return 0;
 }

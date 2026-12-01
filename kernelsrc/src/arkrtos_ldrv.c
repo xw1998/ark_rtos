@@ -6655,6 +6655,19 @@ void dma_release_channel(struct dma_chan *chan)
     s_dmaeng_stats.releases++;
 }
 
+/* 方向值来自调用方：`enum dma_transfer_direction` 的底层类型由 ABI 定，
+ * ARM EABI 下是无符号，`dir < DMA_MEM_TO_MEM` 会被编译器折成恒假并告警
+ * （-Wtype-limits），判据本身也就没了。先落到 volatile 的 int32 再比：
+ * volatile 是一次真实的存储/读取，编译器不能把取值范围带过来，判据按
+ * 调用方给的字节原样生效——驱动交上来的越界方向值要能拒。 */
+static int32 ldrv_dma_xfer_dir_ok(enum dma_transfer_direction dir)
+{
+    volatile int32 v = (int32)dir;
+
+    return ((v >= (int32)DMA_MEM_TO_MEM) &&
+            (v <= (int32)DMA_DEV_TO_DEV)) ? 1 : 0;
+}
+
 int dmaengine_slave_config(struct dma_chan *chan, struct dma_slave_config *cfg)
 {
     int32 slot = ldrv_dma_slot(chan);
@@ -6665,7 +6678,7 @@ int dmaengine_slave_config(struct dma_chan *chan, struct dma_slave_config *cfg)
         s_dmaeng_stats.bad_param++;
         return -EINVAL;
     }
-    if ((cfg->direction < DMA_MEM_TO_MEM) || (cfg->direction > DMA_DEV_TO_DEV)) {
+    if (ldrv_dma_xfer_dir_ok(cfg->direction) == 0) {
         s_dmaeng_stats.bad_param++;
         return -EINVAL;
     }
@@ -6763,8 +6776,7 @@ struct dma_async_tx_descriptor *dmaengine_prep_slave_sg(
     uint32 i;
     uint32 total = 0u;
 
-    if ((slot < 0) || (!sgl) || (sg_len == 0u) ||
-        ((int32)dir < (int32)DMA_MEM_TO_MEM) || ((int32)dir > (int32)DMA_DEV_TO_DEV)) {
+    if ((slot < 0) || (!sgl) || (sg_len == 0u) || (ldrv_dma_xfer_dir_ok(dir) == 0)) {
         s_dmaeng_stats.bad_param++;
         return (struct dma_async_tx_descriptor *)0;
     }

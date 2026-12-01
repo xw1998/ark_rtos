@@ -105,6 +105,8 @@ HOST_INCS = [
 HOST_STM32_TEST_REL = os.path.join("kernelsrc", "tests",
                                    "test_ldrv_stm32gpio_host.c")
 STM32_DRV_REL = os.path.join("board", "stm32f427", "drvgpio_stm32.c")
+# 内核驱动层本体：与板级驱动分开编，验证 shim 与 ldrv.c 也能过 M4 的 ABI。
+LDRV_CORE_REL = os.path.join("kernelsrc", "src", "arkrtos_ldrv.c")
 STM32_INCS = ["-Iboard/stm32f427"]
 STM32_HOST_OK = "LDRV-STM32GPIO-HOST OK"
 # 同一份驱动按 Cortex-M4 的 ABI 编一遍（只编不链）：目标上它是 M4 的代码，
@@ -1996,6 +1998,29 @@ def compile_stm32_cm4(toolchain, outdir):
     ok("stm32 driver compiles for cortex-m4 (-Wall -Wextra -Werror)", "cm4")
 
 
+def compile_ldrv_cm4(toolchain, outdir):
+    """内核驱动层按 Cortex-M4 的 ABI 再编一遍（只编不链）。
+
+    enum 的底层类型是 ABI 定的：ARM EABI 下 `enum dma_transfer_direction`
+    是无符号，`dir < DMA_MEM_TO_MEM` 这类范围判断会被折成恒假，判据就没了，
+    而宿主（MinGW/GCC x86）与 A7 都不报。只在 M4 档出现的告警必须由 M4
+    档来守——2026-12-02 的两条 -Wtype-limits 就是这么漏过去的。
+    """
+    cc = os.path.join(toolchain, "arm-none-eabi-gcc"
+                      + (".exe" if os.name == "nt" else ""))
+    obj = os.path.join(outdir, "arkrtos_ldrv_cm4.o")
+    cmd = ([cc] + STM32_CM4_CFLAGS + HOST_INCS +
+           ["-c", LDRV_CORE_REL, "-o", obj])
+    r = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, timeout=300)
+    out = decode(r.stdout)
+    if r.returncode != 0 or not os.path.isfile(obj):
+        bad("cortex-m4 compile of arkrtos_ldrv.c failed: %s" % out[-600:], "cm4")
+        return
+    ok("driver core (arkrtos_ldrv.c) compiles for cortex-m4 "
+       "(-Wall -Wextra -Werror)", "cm4")
+
+
 def run_qemu(qemu, outdir, elf_rel=ELF_ON_REL,
              name="ark_imx6ull_kernel_ldrv.elf"):
     dst = os.path.join(outdir, name)
@@ -2057,6 +2082,7 @@ def main(argv):
         run_host_test(cc, outdir)
         run_host_stm32(cc, outdir)
         compile_stm32_cm4(toolchain, outdir)
+        compile_ldrv_cm4(toolchain, outdir)
 
         print("... building LDRV=0 (must stay empty)")
         if _make(["BUILD=" + BUILD_OFF], "LDRV=0"):
