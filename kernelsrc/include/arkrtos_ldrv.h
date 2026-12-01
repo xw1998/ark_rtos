@@ -65,10 +65,12 @@ struct scatterlist;
 #ifndef ARKRTOS_LDRV_MAX_DRV
 #define ARKRTOS_LDRV_MAX_DRV         8
 #endif
-/* 8 而不是 4：i.MX6UL 一颗片子就有 5 路 GPIO 控制器，表小于 5 会让第 5 路
- * 以 -ENOSPC 探测失败 —— 那不是"板子不对"，是账本开小了。 */
+/* 16：i.MX6UL 一颗片子有 5 路 GPIO 控制器；STM32F4 有 11 路（GPIOA..K，
+ * 每路 16 条线）。表小于这两者会让控制器以 -ENOSPC 探测失败 —— 那不是
+ * "板子不对"，是账本开小了（i.MX 上旧值 8 刚好够，换一块片子就会踩）。
+ * 每格约 40 字节，吃紧的板子可用 `-DARKRTOS_LDRV_MAX_CHIP=` 裁剪。 */
 #ifndef ARKRTOS_LDRV_MAX_CHIP
-#define ARKRTOS_LDRV_MAX_CHIP        8
+#define ARKRTOS_LDRV_MAX_CHIP        16
 #endif
 #ifndef ARKRTOS_LDRV_MAX_GPIO
 #define ARKRTOS_LDRV_MAX_GPIO        256

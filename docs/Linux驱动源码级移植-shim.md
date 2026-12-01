@@ -1084,6 +1084,85 @@ GIC 收到 GPIO1 的合并中断（INTID 98）
 desc 表是常驻的，本层是 192 条定长池，反复加载/卸载控制器不回收会耗尽）；没有
 `pinctrl` 的唤醒配置、没有 `IRQF_NO_AUTOEN`、没有 per-line 优先级。
 
+### 4.22 第二块板子：STM32F427 GPIO + EXTI（形状完全不同的一份驱动）
+
+`board/stm32f427/drvgpio_stm32.c` 存在的理由只有一个：**反驳"shim 其实是按 i.MX 的
+形状写死的"**。在此之前"真驱动"只有 `gpio-mxc` 一份，任何"这套接口只适配那一种
+控制器"的说法在仓库里都拿不出反例。STM32F4 的 GPIO/EXTI 与它差在每一层：
+
+| 形状 | i.MX6UL `gpio-mxc` | STM32F427 `drvgpio_stm32` |
+|---|---|---|
+| 一片的线数 | 32 | 16 |
+| 一片片子几个控制器 | 5 | 11（GPIOA..K）⇒ 176 条线 |
+| 中断来源 | 每片 **2 条**合并线（低/高 16 线） | 16 条 EXTI 线**全片共享**，哪片的针接哪条线由 `SYSCFG_EXTICR` 四位字段选 |
+| 父子关系 | 每片自己的子域 → 自己的父线 | **一个** 16 线子域 → **7 条** NVIC 向量（EXTI0..4 各一条、5..9 合并、10..15 合并） |
+| 挂起位 | `ISR` 写 1 清 | `EXTI_PR` 写 1 清 |
+| 触发类型 | `ICR1/ICR2` 两位编码 | `RTSR`/`FTSR` 两条寄存器各自一位 |
+| 输出寄存器 | `DR` 直写 | `BSRR`（低 16 置位 / 高 16 复位） |
+
+**为什么不是"照抄 gpio-mxc 改改寄存器"**：`gpiochip_irqchip_add()` 会把域大小定成
+`chip->ngpio`，而 STM32 是 11 片 × 16 线 = 176 > 64（线性域上限），且 EXTI 线本就
+全片共享 —— 给每片建一个域在语义上就是错的。所以这里的分工与 Linux
+`pinctrl-stm32.c` + `irq-stm32-exti.c` 一致：
+
+- **11 个纯 `gpio_chip`**（每 bank 一个，没有 `irqdomain`），负责方向/电平；
+- **一个 16 线 `irq_domain_add_linear()`**，`gpio_to_irq()` 走 `chip->to_irq`：
+  `offset >= 16` 回 `-EINVAL`；读 `EXTICR` 半字节与本 bank 编号不符回 `-ENXIO`
+  （这条线的"硬件事实"不是这张片），相符才 `irq_find_mapping()`；
+- **7 条父线各挂一个分组处理器**（`stm32_exti_group0..6`），只扫自己那段
+  `PR & IMR & range`，逐位 `generic_handle_irq()`。
+
+**两条刻意的语义选择**：
+
+1. **`to_irq()` 不改寄存器**。带配置副作用的查询口会在 `gpiod_to_irq()` 这种
+   "看一眼"的调用里踩坑；路由做成显式 `stm32_gpio_route_exti(bank, pin)`：抢别人
+   已占的线回 `-EBUSY`，且**失败时不写任何寄存器**（不留半截配置）。软件归属表
+   （`s_exti_owner[]`，`0xFF` = 未分配）与硬件 `EXTICR` 读数分开看：复位值 0 恒
+   "像 GPIOA 占着"，只看寄存器分不清"真在用"与"从来没配过"。
+2. **`irq_set_type()` 只收边沿**（`EDGE_RISING/FALLING/BOTH`），电平型回
+   `-EINVAL`。本层的流处理器在建域时就定死成 `handle_edge_irq`（EXTI 的边沿语义），
+   电平型要另一个流处理器 + 出口守卫，属于单独一档。`NONE` 回 0（等同"不关心类型"）。
+
+**证据档（写清楚，免得"能编过"被读成"真板跑过"）**：
+
+- **宿主全链**：`kernelsrc/tests/test_ldrv_stm32gpio_host.c`（87 条断言）把 11 个
+  bank + EXTI + SYSCFG 三块窗口做成 RAM，跑真的 `probe()` → 11 次
+  `gpiochip_add_data()` → `irq_domain_add_linear()` → `request_irq()` → 7 条父线
+  级联 → `handle_edge_irq`。断言逐条钉住寄存器写入（`MODER`/`BSRR`/`IDR`/`IMR`/
+  `RTSR`/`FTSR`/`PR`/`EXTICR`）、`gpio_to_irq` 的拒绝语义、路由冲突不落寄存器、
+  分组掩码（`EXTI0` 的向量不服务 line 3、`EXTI9_5` 服务 line 5）、**应答先于
+  处理器**（进入 ISR 时 `PR` 已写着这一位）、IMR 关掉的线不派发、卸载回卷。
+- **Cortex-M4 编译档**：`arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -Wall -Wextra
+  -Werror` 只编不链，证明这份代码不是 A7 专属。
+- **没做**：本板（`board/stm32f427/`）**没有**开 `ARKRTOS_USE_LINUX_DRV`。那个开关
+  硬性要求 `ARKRTOS_USE_IRQ=1`，而该 port 还没有中断控制器的 bring-up（NVIC 侧只有
+  异常入口），强行打开只会造出"能编过但跑不了"的假绿灯。所以这份驱动的 `probe()`
+  现在没有任何量产路径会调到它 —— 这是事实，不写成"已上板"。真板上板时要补：
+  NVIC 向量表与 `arkrtos_irq_chip_register()`（`base=0`、64 线）、SYSCFG 时钟、
+  以及边沿型的实测。
+
+**它逼出来的三处框架修正（都是真缺陷，不是配置问题）**：
+
+1. **`ARK_LDRV_DEVRES_MAX` 8 → 16**：一个 11 bank 的控制器要 13 次
+   `devm_ioremap_resource()` + 1 次 `devm_kzalloc()`。旧值 8 让第 9 次 mapping 以
+   `-ENOMEM` 失败，症状是"probe 在第 8 块窗口上莫名其妙地失败" —— 不是寄存器、不是
+   设备树。点不是"STM32 要得多"，而是**定长表的默认值原本只按一块板子的形状定**。
+2. **`ARKRTOS_LDRV_MAX_CHIP` 8 → 16**：旧值刚好够 i.MX 的 5 路；11 路的片子会以
+   `-ENOSPC` 在第 9 片失败。两个宏都改成了 `#ifndef` 可覆盖，吃紧的板子按构建裁剪。
+3. **注销真的要解绑**：`platform_device_unregister()` 原来只把设备摘出表，
+   **从不调 `driver->remove()`** —— 这一条直到"板级卸载一个 11 片控制器"才暴露：
+   设备没了而 11 个 `gpio_chip` + 一个 `irq_domain` 还挂在账本里，再没有任何路径能
+   回收它们。现在按 Linux 的 `device_release_driver()` 顺序补上：**先
+   `remove()`、再放 devres**（反过来就是 use-after-free：`stm32_gpio_unwind()` 要拿
+   `ctl->banks[]` 去摘 chip）；`platform_driver_unregister()` 同样先解绑它接管的
+   设备。宿主用例里"卸载后 `chips==0`、`irq_live==0`、父线被请去关线"三条断言
+   就是这条的证据。
+
+**门禁**：`tools/ldrv_gate.py` 多了两个档 —— `host-stm32`（上面那份 87 条断言，
+要求 `LDRV-STM32GPIO-HOST OK`）与 `cm4`（Cortex-M4 编过）。它们和 i.MX 的宿主档、
+QEMU 读数档并列，任何一档红了整道门禁就红。
+
+
 ## 5 开关与构建
 
 - 开关：`ARKRTOS_USE_LINUX_DRV`，**默认 0**（`kernelsrc/include/arkrtos_features.h`
@@ -1668,7 +1747,12 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
    时摘控制器 `-EBUSY`、驱动注销调 remove 并解绑、设备表满、reset 清账）、
    `printf`（`%08x`/`%08lx`/`%-8s`/`%08d` 符号位/
    `%p`/`%%`/行尾只补一个换行）；
-4. **QEMU 逐行对账**：5 路 GPIO 探测与 I2C1 适配器基址从 `board/imx6ull_100ask/arkrtos_board.c` 的
+4. **第二平台宿主用例** `kernelsrc/tests/test_ldrv_stm32gpio_host.c`：87 条断言，
+   11 个 bank + EXTI + SYSCFG 三块 RAM 窗口跑真的 `probe()` 到级联分发（§4.22），
+   要求输出 `LDRV-STM32GPIO-HOST OK`；
+5. **Cortex-M4 编译档**：同一份 STM32 驱动用 `arm-none-eabi-gcc -mcpu=cortex-m4
+   -mthumb -Wall -Wextra -Werror` 只编不链 —— 目标是块 M4，不能只有 A7 能编过；
+6. **QEMU 逐行对账**：5 路 GPIO 探测与 I2C1 适配器基址从 `board/imx6ull_100ask/arkrtos_board.c` 的
    `IMX6UL_GPIO_BASE(n)` / `IMX6UL_GPIO_NUM` 求出、每控制器线数从
    `MXC_GPIO_NR_LINES` 求出、合并中断号从 `IMX6UL_GPIO_IRQ(n)` 求出，不抄常数；
    `gpio_to_irq` 的期望值按这套编号现算，且旧降级行 `no interrupt described`
@@ -1783,9 +1867,14 @@ gpiod 请求泄漏、缺 `[GPIOD] PASS`、regmap 越界放行、regmap 读到缓
   `gpio_direction_output(pin, 0)` 当片上电平源（§4.21）。这些是实测事实，门禁按它们
   判；真机上要再核一遍 DR 读回、`direction_input` 的中断路径与边沿触发。
 - **已落地的控制器与客户端**：`gpio-mxc`（§3）、`i2c-imx`+`tmp105`（§4.17）、
-  `imx-ecspi`+`spi-nor-lite`（§4.20）是当前这批，说明"Linux 写法能落地"；每加一条
-  总线只需补对应 shim（`i2c_adapter`/`spi_controller`），框架与驱动都不改。uart 与
-  其余 SoC 驱动仍在 `docs/欠账盘点.md` 里单列。
+  `imx-ecspi`+`spi-nor-lite`（§4.20）、GPIO 中断链（§4.21）与**第二块板子的**
+  `drvgpio_stm32`（§4.22）是当前这批，说明"Linux 写法能落地、且不是只对一种控制器
+  形状成立"；每加一条总线只需补对应 shim（`i2c_adapter`/`spi_controller`），框架与
+  驱动都不改。uart 与其余 SoC 驱动仍在 `docs/欠账盘点.md` 里单列。
+- **STM32F427 驱动的证据只到"宿主全链 + Cortex-M4 编译"**（§4.22）：本板没有开
+  `ARKRTOS_USE_LINUX_DRV`（那个开关要求 `ARKRTOS_USE_IRQ=1`，而该 port 还没有中断
+  控制器的 bring-up），所以它的 `probe()` 现在没有量产路径会调到；真板上板要补
+  NVIC 向量表与 `arkrtos_irq_chip_register()`、SYSCFG 时钟、边沿型实测。
 - **SPI 只支持 8 位字宽**：`bits_per_word_mask = SPI_BPW_MASK(8)`，16 位请求在设备
   登记/段校验处就被 `-EOPNOTSUPP` 挡掉——1 MiB NOR 与 tmp105 这类器件用不到 16 位，
   按"最小可信面"砍掉，等有 16 位器件再补（补时只需在板级按 `bits_per_word` 分派）。

@@ -23,6 +23,8 @@
 - [board/stm32f427/drvblk.h](#boardstm32f427drvblkh)（1 项）
 - [board/stm32f427/drvflash.c](#boardstm32f427drvflashc)（1 项）
 - [board/stm32f427/drvflash.h](#boardstm32f427drvflashh)（3 项）
+- [board/stm32f427/drvgpio_stm32.c](#boardstm32f427drvgpio_stm32c)（3 项）
+- [board/stm32f427/drvgpio_stm32.h](#boardstm32f427drvgpio_stm32h)（4 项）
 - [board/stm32f427/drvnor.c](#boardstm32f427drvnorc)（3 项）
 - [board/stm32f427/drvnor.h](#boardstm32f427drvnorh)（12 项）
 - [board/stm32h743/arkrtos_board.c](#boardstm32h743arkrtos_boardc)（1 项）
@@ -832,6 +834,88 @@ uint32 arkrtos_port_flash_sector_size(uint32 addr);
 **获取指定地址所在扇区的大小（字节）**
 - `addr`：Flash 地址
 **返回**：扇区大小；地址非法返回 0
+
+## board/stm32f427/drvgpio_stm32.c
+
+**STM32F427 GPIO 控制器 + EXTI 中断线（Linux 驱动写法，走同一条 shim）**
+这是**第二块板子上的第一份 Linux 写法驱动**，存在的理由只有一个：
+证明「换平台只改板级」。i.MX6UL 的 gpio-mxc 证明了 shim 能跑通一种
+控制器；如果只有它一份，任何"shim 其实按 i.MX 的形状写死了"的说法
+
+### `int stm32_gpio_route_exti(unsigned int bank, unsigned int pin) {`
+
+```c
+int stm32_gpio_route_exti(unsigned int bank, unsigned int pin) {
+```
+
+**把某个 bank 的第 pin 号引脚接到 EXTI 第 pin 号线**
+**返回**：0 成功；-ENODEV 控制器还没 probe；-EINVAL 越界；-EBUSY 已被别的 bank 占用
+
+### `int stm32_gpio_stat(unsigned int bank, uint32 *moder, uint32 *idr, uin`
+
+```c
+int stm32_gpio_stat(unsigned int bank, uint32 *moder, uint32 *idr, uint32 *odr, uint32 *exti_imr, int32 *virq_base) {
+```
+
+**读一路 bank 的方向/电平/中断使能（演示与门禁对账用）**
+**返回**：0 成功；-ENODEV 控制器还没 probe；-EINVAL 出参为空或 bank 越界
+
+### `int stm32_gpio_board_register(void) {`
+
+```c
+int stm32_gpio_board_register(void) {
+```
+
+**板级：登记 STM32F4 GPIO/EXTI 的平台设备（失败 = 响亮返回）**
+**返回**：0 成功；负 = 总线拒绝
+
+## board/stm32f427/drvgpio_stm32.h
+
+**STM32F427 GPIO + EXTI 驱动的板级接口**
+驱动本身是 Linux 写法（`platform_driver` + `gpio_chip` + `irq_chip`），
+这三条是**板级**才需要知道的：登记设备、把一个 bank 的引脚接到
+EXTI 线、以及查询控制器的探测读数。内核核心与 shim 一行都不认这些。
+
+### `int  stm32_gpio_board_register(void);`
+
+```c
+int  stm32_gpio_board_register(void);
+```
+
+**板级登记：把一个 GPIO 控制器（11 个 bank）+ EXTI 挂上 platform 总线**
+**返回**：0 成功；负 = 总线拒绝（设备/驱动账本满等）
+> 说明：登记只入表；真正的 probe 由 `arkrtos_ldrv_init()` 统一做。
+
+### `void stm32_gpio_board_unregister(void);`
+
+```c
+void stm32_gpio_board_unregister(void);
+```
+
+**反向：注销平台设备（还没 probe 的队列项才会被摘掉）**
+
+### `int  stm32_gpio_route_exti(unsigned int bank, unsigned int pin);`
+
+```c
+int  stm32_gpio_route_exti(unsigned int bank, unsigned int pin);
+```
+
+**把某个 bank 的第 pin 号引脚接到 EXTI 第 pin 号线**
+- `bank`：0 = GPIOA .. 10 = GPIOK
+- `pin`：0..15
+**返回**：0 成功；-ENODEV 控制器还没 probe；-EINVAL 越界；
+-EBUSY 这条线已经被另一个 bank 占了（EXTI 线是片内独占资源）
+这是 Linux 里 pinctrl 的活。做成显式调用而不是让 `gpio_to_irq()`
+顺手改寄存器：查询口不该有配置副作用。
+
+### `int  stm32_gpio_stat(unsigned int bank, uint32 *moder, uint32 *idr, ui`
+
+```c
+int  stm32_gpio_stat(unsigned int bank, uint32 *moder, uint32 *idr, uint32 *odr, uint32 *exti_imr, int32 *virq_base);
+```
+
+**读一路 bank 的方向/电平/中断使能（演示与门禁对账用）**
+**返回**：0 成功；-ENODEV 控制器还没 probe
 
 ## board/stm32f427/drvnor.c
 

@@ -1274,6 +1274,102 @@ table is permanent; this layer's is a fixed pool of 192, and repeatedly
 loading/unloading controllers would exhaust it); there is no `pinctrl` wake
 configuration, no `IRQF_NO_AUTOEN`, and no per-line priority.
 
+### 4.22 A second board: STM32F427 GPIO + EXTI (a driver of a completely different shape)
+
+`board/stm32f427/drvgpio_stm32.c` exists for exactly one reason: **to refute
+"the shim is secretly shaped like i.MX"**. Until now the only "real driver" was
+`gpio-mxc`, so nothing in the tree could disprove "these interfaces only fit
+that one controller". STM32F4 differs from it at every layer:
+
+| Shape | i.MX6UL `gpio-mxc` | STM32F427 `drvgpio_stm32` |
+|---|---|---|
+| Lines per block | 32 | 16 |
+| Blocks per chip | 5 | 11 (GPIOA..K) ⇒ 176 lines |
+| Interrupt source | **2** merged lines per block (low/high 16) | 16 EXTI lines **shared chip-wide**; which block's pin reaches line *n* is chosen by the four-bit `SYSCFG_EXTICR` field |
+| Parent/child | each block owns a child domain → its own parent lines | **one** 16-line child domain → **7** NVIC vectors (EXTI0..4 one each, 5..9 merged, 10..15 merged) |
+| Pending bit | `ISR`, write 1 to clear | `EXTI_PR`, write 1 to clear |
+| Trigger type | two-bit encoding in `ICR1/ICR2` | one bit each in `RTSR`/`FTSR` |
+| Output register | direct `DR` write | `BSRR` (low 16 set / high 16 reset) |
+
+**Why this is not "copy gpio-mxc and swap registers"**: `gpiochip_irqchip_add()`
+fixes the domain size at `chip->ngpio`, but STM32 has 11 × 16 = 176 > 64 (the
+linear-domain cap), and EXTI lines are shared chip-wide anyway — giving every
+block its own domain would be wrong semantics. The split therefore follows Linux
+`pinctrl-stm32.c` + `irq-stm32-exti.c`:
+
+- **eleven plain `gpio_chip`s** (one per bank, no `irqdomain`) for direction/level;
+- **one 16-line `irq_domain_add_linear()`**; `gpio_to_irq()` goes through
+  `chip->to_irq`: `offset >= 16` is `-EINVAL`; reading the `EXTICR` nibble and
+  finding it is not this bank yields `-ENXIO` (the line's hardware fact belongs
+  to another block), otherwise `irq_find_mapping()`;
+- **one grouped handler per parent line** (`stm32_exti_group0..6`), each scanning
+  only its own `PR & IMR & range` slice and calling `generic_handle_irq()` per bit.
+
+**Two deliberate semantic choices**:
+
+1. **`to_irq()` never touches a register.** A query with configuration side
+   effects bites exactly in "just look at it" callers like `gpiod_to_irq()`.
+   Routing is the explicit `stm32_gpio_route_exti(bank, pin)`: stealing a line
+   that someone else owns returns `-EBUSY` and **writes nothing** (no
+   half-applied configuration). The software ownership table (`s_exti_owner[]`,
+   `0xFF` = free) is kept apart from the hardware `EXTICR` readout: after reset
+   the field reads 0, which always "looks like GPIOA owns it", so the register
+   alone cannot tell "really in use" from "never configured".
+2. **`irq_set_type()` accepts edges only** (`EDGE_RISING/FALLING/BOTH`); level
+   types return `-EINVAL`. The flow handler is fixed at domain construction
+   (`handle_edge_irq`, the EXTI semantics); level types would need a second
+   flow handler plus an exit guard, i.e. a separate tier. `NONE` returns 0.
+
+**Evidence tier (spelled out so "it compiles" is not read as "it ran on silicon")**:
+
+- **Host, full chain**: `kernelsrc/tests/test_ldrv_stm32gpio_host.c` (87
+  assertions) models the 11 bank + EXTI + SYSCFG windows as RAM and runs the real
+  `probe()` → eleven `gpiochip_add_data()` → `irq_domain_add_linear()` →
+  `request_irq()` → seven chained parents → `handle_edge_irq`. Assertions pin
+  every register write (`MODER`/`BSRR`/`IDR`/`IMR`/`RTSR`/`FTSR`/`PR`/`EXTICR`),
+  the refusal semantics of `gpio_to_irq`, "a failed route writes nothing", group
+  masking (`EXTI0`'s vector does not serve line 3; `EXTI9_5` does), **ack before
+  handler** (`PR` already holds the bit when the ISR runs), masked lines not
+  dispatched, and rollback on unbind.
+- **Cortex-M4 compile tier**: `arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -Wall
+  -Wextra -Werror`, compile only, proving the code is not A7-specific.
+- **Not done**: this board (`board/stm32f427/`) does **not** enable
+  `ARKRTOS_USE_LINUX_DRV`. That switch hard-requires `ARKRTOS_USE_IRQ=1`, and
+  the port has no interrupt-controller bring-up yet (NVIC only has exception
+  entries), so enabling it would manufacture a "compiles but cannot run" green
+  light. The driver's `probe()` therefore has no production caller today — a
+  fact, not an "already on hardware" claim. On real silicon one still needs: the
+  NVIC vector table plus `arkrtos_irq_chip_register()` (`base=0`, 64 lines),
+  the SYSCFG clock, and edge-type measurement.
+
+**Three framework fixes this driver forced (real defects, not configuration)**:
+
+1. **`ARK_LDRV_DEVRES_MAX` 8 → 16**: an 11-bank controller needs 13
+   `devm_ioremap_resource()` calls plus one `devm_kzalloc()`. The old 8 made the
+   ninth mapping fail with `-ENOMEM` — the symptom is "probe mysteriously fails
+   on the eighth window", which is neither a register nor a device-tree problem.
+   The point is not that STM32 is greedy: the fixed-size default was sized for
+   one board's shape.
+2. **`ARKRTOS_LDRV_MAX_CHIP` 8 → 16**: the old value exactly fitted i.MX's five
+   blocks; an 11-block chip failed with `-ENOSPC` at the ninth. Both macros are
+   now `#ifndef`-overridable so tight boards can trim at build time.
+3. **Unregister really unbinds now**: `platform_device_unregister()` used to
+   only drop the device from the table and **never call `driver->remove()`** — a
+   gap that only surfaced when a board unregisters an 11-block controller: the
+   device is gone while eleven `gpio_chip`s and one `irq_domain` remain in the
+   ledger with no path left to reclaim them. It now follows Linux's
+   `device_release_driver()` order: **`remove()` first, devres after** (the other
+   way round is a use-after-free, since `stm32_gpio_unwind()` needs
+   `ctl->banks[]` to remove the chips); `platform_driver_unregister()` likewise
+   unbinds the devices it had claimed. Three host assertions — `chips==0`,
+   `irq_live==0`, and "every parent line was asked to disable" — are the proof.
+
+**Gate**: `tools/ldrv_gate.py` gained two tiers — `host-stm32` (the 87
+assertions above, requiring `LDRV-STM32GPIO-HOST OK`) and `cm4` (the Cortex-M4
+compile). They sit next to the i.MX host tier and the QEMU readout tier; any one
+of them red turns the whole gate red.
+
+
 ## 5 Switch and build
 
 `ARKRTOS_USE_LINUX_DRV`, default **0** (`arkrtos_features.h` + `Kconfig.features`).
@@ -1781,11 +1877,18 @@ independent proofs that the switch really compiles the code out.
 
 ## 7 Gate `tools/ldrv_gate.py`
 
-Four parts, all required: (1) `LDRV=0` has **zero** shim symbols under `nm`;
+Six parts, all required: (1) `LDRV=0` has **zero** shim symbols under `nm`;
 (2) switch default 0 consistent between `features.h` and `Kconfig`; (3) host test
 `test_ldrv_host.c` — **1579** assertions across arena/devres/device-tree/platform/
 gpiolib/gpiod/interrupt/printf/regmap/pinctrl/dma/scatterlist/dma-pool/dma-mask/
-clk/sysfs/debugfs/dmaengine/i2c/spi/iommu/gpiod-array/shared-irq/threaded-irq; (4) QEMU line-by-line reconciliation — 5 controller bases derived
+clk/sysfs/debugfs/dmaengine/i2c/spi/iommu/gpiod-array/shared-irq/threaded-irq;
+(4) second-platform host test `test_ldrv_stm32gpio_host.c` — **87** assertions
+driving the real `probe()` of `board/stm32f427/drvgpio_stm32.c` over eleven RAM
+bank windows plus EXTI and SYSCFG, up to the seven-vector chained dispatch
+(§4.22), required to print `LDRV-STM32GPIO-HOST OK`; (5) Cortex-M4 compile check —
+the same driver built with `arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -Wall
+-Wextra -Werror` (compile only), because the target is an M4 and "only A7 could
+compile it" is not good enough; (6) QEMU line-by-line reconciliation — 5 controller bases derived
 from `IMX6UL_GPIO_BASE(n)`/`IMX6UL_GPIO_NUM`, lines-per-controller from
 `MXC_GPIO_NR_LINES`, and the merged IRQ numbers from `IMX6UL_GPIO_IRQ(n)` (no
 hard-coded constants), with every `gpio_to_irq` expectation recomputed from that
@@ -1914,10 +2017,18 @@ Three more from the GPIO interrupt chain:
   re-confirm DR readback, the `direction_input` interrupt path, and edge
   triggering.
 - **Controllers and clients in place**: `gpio-mxc` (section 3), `i2c-imx` +
-  `tmp105` (4.17) and `imx-ecspi` + `spi-nor-lite` (4.20) are this batch, proving
-  "Linux style really lands"; each new bus only needs its own shim
-  (`i2c_adapter`/`spi_controller`), never a framework or driver change. uart and
-  the remaining SoC drivers are tracked in `docs/欠账盘点.md`.
+  `tmp105` (4.17), `imx-ecspi` + `spi-nor-lite` (4.20), the GPIO interrupt chain
+  (4.21) and the **second board's** `drvgpio_stm32` (4.22) are this batch, proving
+  "Linux style really lands, and not only for one controller shape"; each new bus
+  only needs its own shim (`i2c_adapter`/`spi_controller`), never a framework or
+  driver change. uart and the remaining SoC drivers are tracked in
+  `docs/欠账盘点.md`.
+- **The STM32F427 driver's evidence stops at "host full chain + Cortex-M4
+  compile"** (4.22): this board does not enable `ARKRTOS_USE_LINUX_DRV` (that
+  switch requires `ARKRTOS_USE_IRQ=1`, and the port has no interrupt-controller
+  bring-up yet), so its `probe()` has no production caller; on silicon one still
+  needs the NVIC vector table plus `arkrtos_irq_chip_register()`, the SYSCFG
+  clock, and edge-type measurement.
 - **The GPIO interrupt chain verifies the level path only**: QEMU's `imx.gpio`
   has no programmable level-transition source, so the edge type (`EDGE_SEL` +
   `handle_edge_irq`) is verified semantically in the host tests and on silicon

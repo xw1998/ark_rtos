@@ -19,7 +19,16 @@
 struct device_node;
 struct platform_device;
 
-#define ARK_LDRV_DEVRES_MAX 8
+/* devres 登记表深度。Linux 的 devres 是链表、深度无上限；这里是定长表，
+ * 所以按"最贪的驱动"来定：一颗片子 11 个 GPIO bank 的控制器要
+ * 13 次 `devm_ioremap_resource()`（11 bank + EXTI + SYSCFG）+ 控制器私有
+ * 结构 1 次 `devm_kzalloc()`。旧值 8 让第 9 次 mapping 以 -ENOMEM 失败，
+ * 症状是"probe 在第 8 块窗口上莫名其妙失败"（不是寄存器、不是设备树）。
+ * 16 覆盖这个形状并留 2 格余量；每条 4 字节，代价是每个 `struct device`
+ * 多 32 字节 —— 吃紧的板子可用 `-DARK_LDRV_DEVRES_MAX=` 按构建裁剪。 */
+#ifndef ARK_LDRV_DEVRES_MAX
+#define ARK_LDRV_DEVRES_MAX 16
+#endif
 
 struct ldrv_devres {
     void *ptr;

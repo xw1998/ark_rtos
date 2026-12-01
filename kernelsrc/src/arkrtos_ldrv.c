@@ -968,6 +968,36 @@ int platform_device_register(struct platform_device *pdev)
     return 0;
 }
 
+static struct platform_driver *ldrv_match(struct platform_device *pdev);
+
+/* 解绑一台已探测成功的设备：先 `driver->remove()`，再放掉 devres。
+ *
+ * 顺序不能反 —— Linux 的 `device_release_driver()` 就是 remove 在前：驱动在
+ * remove 里往往还要用到 probe 时 `devm_kzalloc()` 出来的私有结构（本层的
+ * `stm32_gpio_unwind()` 要拿 `ctl->banks[]` 摘 chip），devres 先放掉就是
+ * use-after-free。设备注销与驱动注销共用这一段。
+ *
+ * 解绑后 `probed` 回 0：设备还在总线上，驱动再次注册时它应该被重新探测
+ * （Linux 同义）。探测失败的设备（probed=2）没有 bind 过，这里不碰它。 */
+static void ldrv_device_unbind(struct platform_device *pdev)
+{
+    struct platform_driver *drv;
+
+    if (pdev->probed != 1u) {
+        return;
+    }
+    drv = ldrv_match(pdev);
+    if ((drv != (struct platform_driver *)0) &&
+        (drv->remove != (int (*)(struct platform_device *))0)) {
+        (void)drv->remove(pdev);
+    }
+    arkrtos_ldrv_devres_release_all(&pdev->dev);
+    pdev->probed = 0u;
+    if (s_probed > 0u) {
+        s_probed--;
+    }
+}
+
 void platform_device_unregister(struct platform_device *pdev)
 {
     uint32 i;
@@ -975,13 +1005,17 @@ void platform_device_unregister(struct platform_device *pdev)
     for (i = 0u; i < s_devs_used; i++) {
         if (s_devs[i] == pdev) {
             uint32 j;
+            /* 先解绑（driver->remove + devres 回收），再摘出设备表：Linux 的
+             * `device_unregister()` 也走 `device_release_driver()`。少了这一步，
+             * 「板级卸载控制器」会把 11 个 gpio_chip 和一个 irq_domain 留在
+             * 账本里，而设备已经不在了 —— 没有任何后续路径能再回收它们，
+             * 下一次加载同一块板子只会拿到 -ENOSPC/-EBUSY。 */
+            ldrv_device_unbind(pdev);
             for (j = i + 1u; j < s_devs_used; j++) {
                 s_devs[j - 1u] = s_devs[j];
             }
             s_devs_used--;
-            if (pdev->probed == 1u) {
-                s_probed--;
-            } else if (pdev->probed == 2u) {
+            if (pdev->probed == 2u) {
                 s_probe_failed--;
             }
             pdev->probed = 0u;
@@ -1021,6 +1055,14 @@ void platform_driver_unregister(struct platform_driver *drv)
 {
     uint32 i;
 
+    /* 先解绑它接管的设备（Linux: driver_unregister → 总线上每台设备
+     * device_release_driver）。不解绑的话，驱动从表里消失而它 probe 出来的
+     * chip/域还挂着：`probe_all()` 再也找不到驱动认领这些设备，资源没人回收。 */
+    for (i = 0u; i < s_devs_used; i++) {
+        if ((s_devs[i]->probed == 1u) && (ldrv_match(s_devs[i]) == drv)) {
+            ldrv_device_unbind(s_devs[i]);
+        }
+    }
     for (i = 0u; i < s_drvs_used; i++) {
         if (s_drvs[i] == drv) {
             uint32 j;

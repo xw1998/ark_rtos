@@ -98,6 +98,22 @@ HOST_INCS = [
     "-Ikernelsrc/linuxshim/include",
     "-Iconfig",
 ]
+
+# 第二块板子（STM32F427）的 GPIO + EXTI 驱动器：形状与 i.MX 完全不同
+# （16 线一片 × 11 片、EXTI 线全片共享 + SYSCFG 路由、7 条 NVIC 向量、
+# PR 写 1 清零）。它存在的意义是反驳"shim 其实是按 i.MX 的形状写死的"。
+HOST_STM32_TEST_REL = os.path.join("kernelsrc", "tests",
+                                   "test_ldrv_stm32gpio_host.c")
+STM32_DRV_REL = os.path.join("board", "stm32f427", "drvgpio_stm32.c")
+STM32_INCS = ["-Iboard/stm32f427"]
+STM32_HOST_OK = "LDRV-STM32GPIO-HOST OK"
+# 同一份驱动按 Cortex-M4 的 ABI 编一遍（只编不链）：目标上它是 M4 的代码，
+# 宿主用例只证明"语义对"，这里证明"这份代码不是 A7 专属"。
+STM32_CM4_CFLAGS = [
+    "-mcpu=cortex-m4", "-mthumb", "-std=gnu11",
+    "-Wall", "-Wextra", "-Werror", "-Wno-missing-field-initializers",
+    "-DARKRTOS_USE_LINUX_DRV=1", "-DARKRTOS_USE_IRQ=1",
+]
 HOST_CFLAGS = [
     "-std=gnu11",
     "-D__USE_MINGW_ANSI_STDIO=1",
@@ -1939,6 +1955,47 @@ def run_host_test(cc, outdir):
        "host")
 
 
+def run_host_stm32(cc, outdir):
+    """第二平台驱动：宿主寄存器模型跑全链（11 bank + EXTI + SYSCFG 三块窗口）。"""
+    exe = os.path.join(outdir, "test_ldrv_stm32gpio.exe" if os.name == "nt"
+                       else "test_ldrv_stm32gpio")
+    cmd = ([cc] + mingw_prefix(cc) + HOST_CFLAGS + HOST_INCS + STM32_INCS +
+           [HOST_STM32_TEST_REL, STM32_DRV_REL, HOST_SRC_REL, HOST_IRQ_SRC_REL,
+            "-o", exe])
+    r = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, timeout=600)
+    out = decode(r.stdout)
+    if r.returncode != 0:
+        bad("stm32 host test build failed: %s" % out[-600:], "host-stm32")
+        return
+    r = subprocess.run([exe], cwd=outdir, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, timeout=120)
+    out = decode(r.stdout)
+    if r.returncode != 0 or STM32_HOST_OK not in out:
+        bad("stm32 host test failed: %s" % out[-800:], "host-stm32")
+        return
+    m = re.search(r"LDRV-STM32GPIO-HOST OK\s+(\d+) checks", out)
+    ok("stm32 host test %s checks (probe shape 13 MEM/7 IRQ, MODER/BSRR/IDR, "
+       "EXTICR routing + refusal, RTSR/FTSR, 7-vector group masks, ack-before-"
+       "handler, devres unbind)" % (m.group(1) if m else "?"), "host-stm32")
+
+
+def compile_stm32_cm4(toolchain, outdir):
+    """Cortex-M4 编译档：驱动是 M4 的代码，不能只有 A7 能编过。"""
+    cc = os.path.join(toolchain, "arm-none-eabi-gcc"
+                      + (".exe" if os.name == "nt" else ""))
+    obj = os.path.join(outdir, "drvgpio_stm32_cm4.o")
+    cmd = ([cc] + STM32_CM4_CFLAGS + HOST_INCS + STM32_INCS +
+           ["-c", STM32_DRV_REL, "-o", obj])
+    r = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, timeout=300)
+    out = decode(r.stdout)
+    if r.returncode != 0 or not os.path.isfile(obj):
+        bad("cortex-m4 compile failed: %s" % out[-600:], "cm4")
+        return
+    ok("stm32 driver compiles for cortex-m4 (-Wall -Wextra -Werror)", "cm4")
+
+
 def run_qemu(qemu, outdir, elf_rel=ELF_ON_REL,
              name="ark_imx6ull_kernel_ldrv.elf"):
     dst = os.path.join(outdir, name)
@@ -1998,6 +2055,8 @@ def main(argv):
     outdir = tempfile.mkdtemp(prefix="ldrv_gate_")
     try:
         run_host_test(cc, outdir)
+        run_host_stm32(cc, outdir)
+        compile_stm32_cm4(toolchain, outdir)
 
         print("... building LDRV=0 (must stay empty)")
         if _make(["BUILD=" + BUILD_OFF], "LDRV=0"):
