@@ -37,6 +37,7 @@
 #include "arkrtos_board.h"
 #include "arkrtos_shell.h"     /* arkrtos_shell_init()：内核 Shell 控制台 */
 #include "arkrtos_blk.h"
+#include "arkrtos_log.h"       /* 整行持锁：心跳行与 Shell 输出共用一个串口 */
 #include "arkrtos_smp.h"       /* SMP 自检：每核状态 / 在线掩码 / IPI（默认关时空头） */
 #if (ARKRTOS_USE_SMP_SCHED == 1)
 #include "arkrtos_smp_sched.h" /* 调度分核自检：次核运行队列 / 显式迁移（默认关时空头） */
@@ -66,16 +67,12 @@
 #include "arkrtos_fdt_res.h"   /* 把树当驱动配置源：时基/定时器口径核对 */
 #endif
 
-/* 心跳行整行原子：控制台是多写者共享的，分多次 put 的一行会被节拍切走，
- * 别处的半行插进来。调度器锁把「一整行」变成不可抢占；开关关掉时退化为
- * 直写（该档本来就没有调度锁可用，日志交错的代价由该档自担）。 */
-#if (ARKRTOS_USE_SCHED_LOCK == 1)
-#define DEMO_LINE_LOCK()   arkrtos_sched_lock_internal()
-#define DEMO_LINE_UNLOCK() ((void)arkrtos_sched_unlock_internal())
-#else
-#define DEMO_LINE_LOCK()   ((void)0)
-#define DEMO_LINE_UNLOCK() ((void)0)
-#endif
+/* 心跳行整行原子：控制台是多写者共享的，分多次 put 的一行会被切走，
+ * 别处的半行插进来。仲裁点是控制台锁（arkrtos_console_lock）：内核日志、
+ * Shell 的命令输出、用户态经 SVC 转发的写都走它——只挡调度器挡不住
+ * 「别人正拿着控制台锁写到一半」。日志关档时宏退化为直写，行为不变。 */
+#define DEMO_LINE_LOCK()    ARKRTOS_CONSOLE_LINE_BEGIN()
+#define DEMO_LINE_UNLOCK(h) ARKRTOS_CONSOLE_LINE_END(h)
 
 /* PLV3 探针与 ELF 装载器抢同一块 2 MB 窗口（0x02000000）：
  * 探针的代码/栈全在 .appprobe 里，而装载器要往同一页拷程序，先跑探针再
@@ -166,9 +163,12 @@ static void task_a(void)
         /* 一行一次发完：控制台是多写者共享的（任务心跳 / Shell / App 经
          * SVC 的写都落在同一个串口上）。分多次 put 时，节拍一到就能切走，
          * 别处的半行会插进这一行中间——不是功能失败，但日志按行解析就会
-         * 少一条读数（实测 [fork] 的写入证据被这一行劈成两半）。调度器锁
-         * 把整行变成不可抢占。 */
-        DEMO_LINE_LOCK();
+         * 少一条读数（实测 [fork] 的写入证据被这一行劈成两半；Shell 的
+         * `dt` 节点行也被劈成 `compat` + 半行，fdt 门禁读到错位读数）。
+         * 控制台锁把整行变成不可抢占：别的写者要么整段插在前面，要么
+         * 整段排在这行之后。 */
+        int32 held = DEMO_LINE_LOCK();
+
         arkrtos_board_puts("[A] round=");
         arkrtos_board_putu(round);
         arkrtos_board_puts(" tick=");
@@ -183,7 +183,7 @@ static void task_a(void)
         arkrtos_board_putu(ms_svc);
         arkrtos_board_puts(p_svc);
         arkrtos_board_puts("\n");
-        DEMO_LINE_UNLOCK();
+        DEMO_LINE_UNLOCK(held);
 
         tick_prev = tick;
         ms_prev   = ms;
@@ -216,14 +216,15 @@ static void task_b(void)
             s_b_loops++;
 
 #if !defined(ARKRTOS_QEMU_DEMO_QUIET) || (ARKRTOS_QEMU_DEMO_QUIET == 0)
-            /* 同任务 A：整行一次发完，别处的半行不会插进来。 */
-            DEMO_LINE_LOCK();
+            /* 同任务 A：整行持控制台锁，别处的半行不会插进来。 */
+            int32 held = DEMO_LINE_LOCK();
+
             arkrtos_board_puts("[B] woke, round=");
             arkrtos_board_putu(round);
             arkrtos_board_puts(" tick=");
             arkrtos_board_putu(arkrtos_kernel_get_tick());
             arkrtos_board_puts("\n");
-            DEMO_LINE_UNLOCK();
+            DEMO_LINE_UNLOCK(held);
 #endif
         }
     }

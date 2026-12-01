@@ -48,6 +48,7 @@
 #include "arkrtos_config.h"
 #include "arkrtos.h"
 #include "arkrtos_board.h"
+#include "arkrtos_log.h"       /* 整行持锁：控制台是多写者共享的 */
 #include "arkrtos_shell.h"     /* arkrtos_shell_init()：内核 Shell 控制台 */
 #include "arkrtos_ptable.h"
 #include "arkrtos_crash.h"
@@ -99,6 +100,15 @@ static void task_a(void)
          * 入口；在调度器内部拿 SVC 换毫秒只是多一次 syscall 往返。 */
         uint32 ms   = (tick * ARKRTOS_TICK_PERIOD_US) / 1000u;
 
+        /* SVC 通路自检。内核任务跑在内核态，本可以直接读节拍；这里每轮
+         * 仍走一次 syscall（arkrtos_get_time_ms），把 「异常 → SVC_Server →
+         * 返回 a0」整条链也当成被测对象：它坏了，ms_svc 就会和 ms 对不上。
+         * 两次读数都在取锁之前：整行锁只包打印，不横跨一次 SVC。 */
+        uint32 ms_svc = arkrtos_get_time_ms();
+        const char *p_svc = (ms_svc + 2u < ms || ms + 2u < ms_svc)
+                            ? " SVC_MISMATCH" : " svc_ok";
+        int32  held = ARKRTOS_CONSOLE_LINE_BEGIN();
+
         arkrtos_board_puts("[A] round=");
         arkrtos_board_putu(round);
         arkrtos_board_puts(" tick=");
@@ -109,23 +119,16 @@ static void task_a(void)
         arkrtos_board_putu(ms);
         arkrtos_board_puts(" d_ms=");
         arkrtos_board_putu(ms - ms_prev);
+        arkrtos_board_puts(" ms_svc=");
+        arkrtos_board_putu(ms_svc);
+        arkrtos_board_puts(p_svc);
+        arkrtos_board_puts("\n");
+        ARKRTOS_CONSOLE_LINE_END(held);
 
         tick_prev = tick;
         ms_prev   = ms;
         round++;
         s_a_loops++;
-
-        /* SVC 通路自检。内核任务跑在内核态，本可以直接读节拍；这里每轮
-         * 仍走一次 syscall（arkrtos_get_time_ms），把 「异常 → SVC_Server →
-         * 返回 a0」整条链也当成被测对象：它坏了，ms_svc 就会和 ms 对不上。 */
-        {
-            uint32 ms_svc = arkrtos_get_time_ms();
-
-            arkrtos_board_puts(" ms_svc=");
-            arkrtos_board_putu(ms_svc);
-            arkrtos_board_puts((ms_svc + 2u < ms || ms + 2u < ms_svc) ? " SVC_MISMATCH" : " svc_ok");
-            arkrtos_board_puts("\n");
-        }
 
         /* 释放信号量：唤醒任务 B */
         (void)arkrtos_sem_post_internal(s_sem);
@@ -151,11 +154,14 @@ static void task_b(void)
             round++;
             s_b_loops++;
 
+            int32 held = ARKRTOS_CONSOLE_LINE_BEGIN();
+
             arkrtos_board_puts("[B] woke, round=");
             arkrtos_board_putu(round);
             arkrtos_board_puts(" tick=");
             arkrtos_board_putu(arkrtos_kernel_get_tick());
             arkrtos_board_puts("\n");
+            ARKRTOS_CONSOLE_LINE_END(held);
         }
     }
 }

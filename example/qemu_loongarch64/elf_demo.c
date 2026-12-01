@@ -20,6 +20,7 @@
 #include "arkrtos_task.h"
 #include "arkrtos_vfs.h"
 #include "arkrtos_elf.h"
+#include "arkrtos_log.h"       /* 整行持锁：控制台多写者共用一个串口 */
 #include "arkrtos_board.h"
 /* 隔离执行（SEC-G08）那一段用 ARKRTOS_USE_USHELL_ISO 判是否编进演示。
  * 这个开关的推导只有一处（PRIV + PAGING + PAGING_PAGES + ELF），所以直接
@@ -125,15 +126,27 @@ static void demo_putu(uint32 v)
 
 /* 一行读数必须一次写完：否则刚起来的用户任务会在半行处抢走 CPU，日志里
  * 就剩半个 "[l"，判据会把「输出被打断」误读成「没打印」。锁只包住打印
- * 本身（UART 轮询），不包装载/等待那些长路径。 */
+ * 本身（UART 轮询），不包装载/等待那些长路径。
+ *
+ * 拉的是**控制台锁**而不是调度器锁：调度器锁只挡住「别的任务被调度」，
+ * 挡不住「别人已经拿着控制台锁写到一半」——Shell 的命令输出、内核日志行、
+ * 用户态经 SVC 转发的写都持控制台锁，它们可以在两次 put 之间整段插进来
+ * （实测 fdt 门禁的 `dt` 节点行就是这么被心跳行劈开的）。控制台锁是多写者
+ * 之间唯一的仲裁点。持锁标记记在文件里，调用点保持 lock()/unlock() 一对。 */
+static uint32 s_demo_held = 0u;
+
 static void demo_lock(void)
 {
-    arkrtos_sched_lock_internal();
+    s_demo_held = (uint32)ARKRTOS_CONSOLE_LINE_BEGIN();
 }
 
 static void demo_unlock(void)
 {
-    (void)arkrtos_sched_unlock_internal();
+    if(s_demo_held != 0u)
+    {
+        arkrtos_console_unlock();
+        s_demo_held = 0u;
+    }
 }
 
 #if (ARKRTOS_USE_DYNLOAD == 1)

@@ -6684,6 +6684,62 @@ kernel tasks, `arkrtos_console_lock()` for the log/SVC paths), not on hardware. 
 remains a diagnostic channel, not a data path; a non-zero `arkrtos_console_busy_count()`
 still means "lock budget expired, wrote anyway" — that trade-off is unchanged.
 
+### 21.9 Whole-line atomicity, one layer deeper: the arbiter is the console lock, not the scheduler lock (2026-12-02)
+
+21.8 put the heartbeat lines under the **scheduler lock** and called it done. The `fdt`
+item of the full `ci_gate` disproved that: **the scheduler lock cannot stop a writer that
+already holds the console lock.**
+
+**Symptom**: line 4 of the `qemu-shell` check in `build/gate_logs/fdt_gate.log` differed:
+
+```
+dt : '  serial@1fe001e0 compat=ns16550a reg=0x1fe001e0/0x100 okay'
+fdt: '  serial@1fe001e0 compat[A] round=3 tick=3010 d_tick=1001 ms=1505 d_ms=501 ... svc_ok'
+```
+
+The `fdt` node line was cut right after `compat` by a whole `[A]` heartbeat line;
+`shell-selfcheck` went red with it (`12 passed, 2 failed`).
+
+**Root cause**: three writers take the console lock — the shell
+(`platform_console_begin()` → `arkrtos_console_lock()`), kernel log lines
+(`arkrtos_log_emit()`, one lock per line) and user-mode output relayed by SVC 0x10
+(`arkrtos_console_write()`). They only know the console lock. The heartbeat used the
+scheduler lock: it stops *other tasks from being scheduled in*, but not a writer that is
+already holding the console lock and pushing bytes one at a time. **The console lock is
+the only arbiter between writers**; the scheduler lock is just an approximation of it.
+
+**Fix**: `kernelsrc/include/arkrtos_log.h` gained a macro pair that turns "assemble one
+line yourself" from a convention into a readable interface:
+
+```c
+int32 held = ARKRTOS_CONSOLE_LINE_BEGIN();
+arkrtos_board_puts("[A] round="); ... arkrtos_board_puts("\n");
+ARKRTOS_CONSOLE_LINE_END(held);      /* held==0 (lock budget expired) => do not release */
+```
+
+With `ARKRTOS_USE_LOG=0` the lock returns 0 and the unlock is a no-op, so the macros still
+expand and behaviour falls back to the old direct write. All five demo boards now use it:
+`qemu_loongarch64` (`task_a`/`task_b` heartbeats, plus `demo_lock()/demo_unlock()` in
+`elf_demo.c` — 27 call sites, implemented with a file-scope `s_demo_held` flag so the call
+sites stay a lock/unlock pair), `qemu_riscv32` (`[A]`/`[B]`/`[R]`), `qemu_mps2_an386` and
+`la32_generic` (`[A]`/`[B]`), `qemu_imx6ull_ark` (`[A]`/`[B]`/both `[V]`/`[W]`).
+
+The SVC reading is always taken **before** the lock: a whole-line lock must not span a
+`syscall`/`ecall`, otherwise the console write inside it hits the lock the task already
+holds. Those boards used to print `ms_svc=` from a second `puts` block; the read moved up
+and the print joined the locked block.
+
+**Evidence**: `python tools/fdt_gate.py` → `14 passed, 0 failed`, with `qemu-shell`
+reporting "5 lines identical (dt flat table == fdt parse), nodes=10"; all five boards build
+with zero errors and zero warnings; `tools/format_gate.py` reports 567 own C/asm files
+clean; the full `ci_gate` run is in §7.
+
+**Boundary**: the bounded spin of `arkrtos_console_lock()` is unchanged — past the budget
+the writer **writes anyway** (`arkrtos_console_busy_count()` records it), so a splice is
+still theoretically possible. That is the trade-off for "never drop output, never wedge an
+interrupt context", not an oversight. `arkrtos_board_puts()/putu()` remain raw byte sinks:
+they cannot make a line atomic, so kernel tasks that print a line use this macro pair.
+
 ## 22. Cortex-A7 Linux ABI port surface + ARM 32-bit EABI numbering (2026-11-30)
 
 ### 22.1 Why the numbering table comes before the board switch

@@ -31,6 +31,7 @@
 #include "arkrtos_config.h"
 #include "arkrtos.h"
 #include "arkrtos_board.h"
+#include "arkrtos_log.h"       /* 整行持锁：控制台是多写者共享的 */
 
 /* Cortex-M 的硬件异常帧只有 32 字节（不带 FPU 扩展帧时），内核侧的软件帧
  * 再存 R4-R11 与 EXC_RETURN，一个任务 1 KB 已经很宽裕；取 2 KB 与其它
@@ -62,6 +63,15 @@ static void task_a(void)
         uint32 tick = arkrtos_kernel_get_tick();
         uint32 ms   = (tick * ARKRTOS_TICK_PERIOD_US) / 1000u;
 
+        /* SVC 通路自检：两侧紧贴同一时刻取值，容差才只需要 ±1 ms（中间
+         * 若隔着一整行打印，16550 上一轮就是 2~3 ms，会打出假失配）。
+         * 两次读数都在取锁之前：整行锁只包打印，不横跨一次 SVC。 */
+        uint32 ms_now = (arkrtos_kernel_get_tick() * ARKRTOS_TICK_PERIOD_US) / 1000u;
+        uint32 ms_svc = arkrtos_get_time_ms();
+        const char *p_svc = (ms_svc + 1u < ms_now || ms_now + 1u < ms_svc)
+                            ? " SVC_MISMATCH" : " svc_ok";
+        int32  held = ARKRTOS_CONSOLE_LINE_BEGIN();
+
         arkrtos_board_puts("[A] round=");
         arkrtos_board_putu(round);
         arkrtos_board_puts(" tick=");
@@ -72,24 +82,16 @@ static void task_a(void)
         arkrtos_board_putu(ms);
         arkrtos_board_puts(" d_ms=");
         arkrtos_board_putu(ms - ms_prev);
+        arkrtos_board_puts(" ms_svc=");
+        arkrtos_board_putu(ms_svc);
+        arkrtos_board_puts(p_svc);
+        arkrtos_board_puts("\n");
+        ARKRTOS_CONSOLE_LINE_END(held);
 
         tick_prev = tick;
         ms_prev   = ms;
         round++;
         s_a_rounds++;
-
-        /* SVC 通路自检：两侧都紧贴同一时刻取值，容差只需要 ±1 ms。
-         * 中间若隔一整行打印，16550 上一轮就有 2~3 ms，会打出假失配。 */
-        {
-            uint32 ms_now = (arkrtos_kernel_get_tick() * ARKRTOS_TICK_PERIOD_US) / 1000u;
-            uint32 ms_svc = arkrtos_get_time_ms();
-
-            arkrtos_board_puts(" ms_svc=");
-            arkrtos_board_putu(ms_svc);
-            arkrtos_board_puts((ms_svc + 1u < ms_now || ms_now + 1u < ms_svc)
-                               ? " SVC_MISMATCH" : " svc_ok");
-            arkrtos_board_puts("\n");
-        }
 
         (void)arkrtos_sem_post_internal(s_sem);
 
@@ -113,11 +115,14 @@ static void task_b(void)
             round++;
             s_b_rounds++;
 
+            int32 held = ARKRTOS_CONSOLE_LINE_BEGIN();
+
             arkrtos_board_puts("[B] woke, round=");
             arkrtos_board_putu(round);
             arkrtos_board_puts(" tick=");
             arkrtos_board_putu(arkrtos_kernel_get_tick());
             arkrtos_board_puts("\n");
+            ARKRTOS_CONSOLE_LINE_END(held);
         }
     }
 }

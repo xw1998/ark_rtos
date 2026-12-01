@@ -10796,6 +10796,60 @@ QEMU 上串口永远就绪、又只有一块写者时看不出来；真硅上两
 `arkrtos_console_lock()`），不是硬件能力 —— 控制台仍是诊断通道，不是数据通路；
 `arkrtos_console_busy_count()` 非零仍表示「等锁超预算、照写」，那一条取舍没变。
 
+### 21.9 整行原子再补一层：仲裁点是控制台锁，不是调度器锁（2026-12-02）
+
+§21.8 把心跳行放进**调度器锁**，当时认为「整行不可抢占」就到位了。全量 `ci_gate`
+的 `fdt` 项判红推翻了它：**调度器锁挡不住已经拿着控制台锁写到一半的写者。**
+
+**现象**：`build/gate_logs/fdt_gate.log` 的 `qemu-shell` 第 4 行不同——
+
+```
+dt : '  serial@1fe001e0 compat=ns16550a reg=0x1fe001e0/0x100 okay'
+fdt: '  serial@1fe001e0 compat[A] round=3 tick=3010 d_tick=1001 ms=1505 d_ms=501 ... svc_ok'
+```
+
+即 `fdt` 那条节点行在 `compat` 之后被 `[A]` 心跳行整段插入。`shell-selfcheck`
+因「读数没过」连带判红（该次 `12 passed, 2 failed`）。
+
+**根因**：控制台有三个持锁写者——Shell（`platform_console_begin()` →
+`arkrtos_console_lock()`）、内核日志行（`arkrtos_log_emit()` 整行一把锁）、
+用户态经 SVC 0x10 转发的写（`arkrtos_console_write()`）。它们**只认控制台锁**。
+心跳行拿的是调度器锁：它挡住「别的任务被调度」，却挡不住「别人已经持锁、
+正在逐字节往串口里写」——两者互不相识，于是 Shell 的节点行被切开。
+**多写者之间唯一的仲裁点是控制台锁**，调度器锁只是它的一个近似。
+
+**修法**：`kernelsrc/include/arkrtos_log.h` 新增一对宏，把「自拼一行」这件事
+从调用纪律变成可读的接口：
+
+```c
+int32 held = ARKRTOS_CONSOLE_LINE_BEGIN();
+arkrtos_board_puts("[A] round="); ... arkrtos_board_puts("\n");
+ARKRTOS_CONSOLE_LINE_END(held);      /* held==0（等锁超预算）时不解别人的锁 */
+```
+
+`ARKRTOS_USE_LOG=0` 时 `arkrtos_console_lock()` 返回 0、`unlock()` 是空函数，
+宏照常展开、行为回到旧档（直写）。把五块演示板的自拼行全部换成它：
+
+- `example/qemu_loongarch64/main.c`（`task_a`/`task_b` 心跳行）与
+  `elf_demo.c`（`demo_lock()/demo_unlock()` 一对，27 个调用点，改成文件内 `s_demo_held`
+  标记 + 控制台锁，调用点不动）；
+- `example/qemu_riscv32/main.c`（`[A]`/`[B]`/`[R]` 两处报告行）；
+- `example/qemu_mps2_an386/main.c`、`example/la32_generic/main.c`（`[A]`/`[B]`）；
+- `example/qemu_imx6ull_ark/main.c`（`[A]`/`[B]`/`[V]` 两处/`[W]`）。
+
+SVC 读数一律**先取再锁**：整行锁不横跨一次 `syscall`/`ecall`，否则 ecall 里的
+控制台写会撞上自己持有的锁（这五块板原来把 `ms_svc=` 放在另一段 `puts` 里，
+本轮一并把读数提前、打印并进同一段）。
+
+**判据**：`python tools/fdt_gate.py` → `14 passed, 0 failed`，`qemu-shell` 那一项
+报「5 行逐行相同（dt 平表 == fdt 解析），nodes=10」；五块板零 error 零 warning 编译；
+`tools/format_gate.py` 567 个自有 C/asm 文件干净；全量 `ci_gate` 见 §7。
+
+**边界**：`arkrtos_console_lock()` 的有界自旋没变——等锁超过预算就**照写**
+（`arkrtos_console_busy_count()` 记账），所以理论上仍可能出现拼接；这是
+「不丢输出、不把中断上下文卡死」的取舍，不是遗漏。`arkrtos_board_puts()/putu()`
+是板级裸字节出口，**不需要锁也锁不住一行**：内核任务要打一行，用这对宏。
+
 ## 22. Cortex-A7 Linux ABI 端口面 + ARM 32 位 EABI 号表（2026-11-30）
 
 ### 22.1 为什么先做号表，而不是直接打开板级开关

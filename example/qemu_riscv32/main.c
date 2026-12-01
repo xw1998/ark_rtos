@@ -34,6 +34,7 @@
 #include "arkrtos.h"
 #include "arkrtos_board.h"
 #include "arkrtos_blk.h"
+#include "arkrtos_log.h"       /* 整行持锁：心跳行与 Shell 输出共用一个串口 */
 #include "arkrtos_fs.h"
 #include "arkrtos_vfs.h"
 #include "arkrtos_shell.h"     /* arkrtos_shell_init()：内核 Shell 控制台 */
@@ -95,6 +96,20 @@ static void task_a(void)
          * 入口；在调度器内部拿 SVC 换毫秒只是多一次 ecall 往返。 */
         uint32 ms   = (tick * ARKRTOS_TICK_PERIOD_US) / 1000u;
 
+        /* SVC 通路自检。内核任务跑在内核态，本可以直接读节拍；这里每轮
+         * 仍走一次 ecall（arkrtos_get_time_ms），把 「trap → SVC_Server →
+         * 返回 a0」整条链也当成被测对象：它坏了，ms_svc 就会和 ms 对不上。
+         *
+         * 两侧紧贴同一个时刻取值，容差才只需要 ±1 ms：中间若隔着一整行
+         * 打印（16550 上一轮就是 2~3 ms），会打出假的 SVC_MISMATCH。
+         * 两次读数都在取锁之前，整行锁只包打印、不横跨 ecall —— 否则
+         * ecall 里的控制台写会撞上自己正持有的锁。 */
+        uint32 ms_now = (arkrtos_kernel_get_tick() * ARKRTOS_TICK_PERIOD_US) / 1000u;
+        uint32 ms_svc = arkrtos_get_time_ms();
+        const char *p_svc = (ms_svc + 1u < ms_now || ms_now + 1u < ms_svc)
+                            ? " SVC_MISMATCH" : " svc_ok";
+        int32  held = ARKRTOS_CONSOLE_LINE_BEGIN();
+
         arkrtos_board_puts("[A] round=");
         arkrtos_board_putu(round);
         arkrtos_board_puts(" tick=");
@@ -105,30 +120,16 @@ static void task_a(void)
         arkrtos_board_putu(ms);
         arkrtos_board_puts(" d_ms=");
         arkrtos_board_putu(ms - ms_prev);
+        arkrtos_board_puts(" ms_svc=");
+        arkrtos_board_putu(ms_svc);
+        arkrtos_board_puts(p_svc);
         arkrtos_board_puts("\n");
+        ARKRTOS_CONSOLE_LINE_END(held);
 
         tick_prev = tick;
         ms_prev   = ms;
         round++;
         s_a_loops++;
-
-        /* SVC 通路自检。内核任务跑在内核态，本可以直接读节拍；这里每轮
-         * 仍走一次 ecall（arkrtos_get_time_ms），把 「trap → SVC_Server →
-         * 返回 a0」整条链也当成被测对象：它坏了，ms_svc 就会和 ms 对不上。
-         *
-         * 比的是「紧贴 ecall 之前重读一次节拍」而不是上面那次快照：上面那次
-         * 快照和这里之间隔了一整行打印（约 60 个字符），在 16550 上一轮就是
-         * 2~3 ms，够把 ±2 ms 的容差顶穿 —— 实测因此打出过假的 SVC_MISMATCH。
-         * 两侧都紧贴同一个时刻取值，容差才只需要 ±1。 */
-        {
-            uint32 ms_now = (arkrtos_kernel_get_tick() * ARKRTOS_TICK_PERIOD_US) / 1000u;
-            uint32 ms_svc = arkrtos_get_time_ms();
-
-            arkrtos_board_puts(" ms_svc=");
-            arkrtos_board_putu(ms_svc);
-            arkrtos_board_puts((ms_svc + 1u < ms_now || ms_now + 1u < ms_svc) ? " SVC_MISMATCH" : " svc_ok");
-            arkrtos_board_puts("\n");
-        }
 
         /* 释放信号量：唤醒任务 B */
         (void)arkrtos_sem_post_internal(s_sem);
@@ -154,11 +155,14 @@ static void task_b(void)
             round++;
             s_b_loops++;
 
+            int32 held = ARKRTOS_CONSOLE_LINE_BEGIN();
+
             arkrtos_board_puts("[B] woke, round=");
             arkrtos_board_putu(round);
             arkrtos_board_puts(" tick=");
             arkrtos_board_putu(arkrtos_kernel_get_tick());
             arkrtos_board_puts("\n");
+            ARKRTOS_CONSOLE_LINE_END(held);
         }
     }
 }
@@ -223,6 +227,8 @@ static void task_rx(void)
                 s_rx_report_ms = now;
             }
 
+            int32 held = ARKRTOS_CONSOLE_LINE_BEGIN();
+
             arkrtos_board_puts("[R] wake=");
             arkrtos_board_putu(s_rx_wakes);
             arkrtos_board_puts(" isr=");
@@ -232,6 +238,7 @@ static void task_rx(void)
             arkrtos_board_puts(" drop=");
             arkrtos_board_putu(arkrtos_board_uart_rx_dropped());
             arkrtos_board_puts(" (console owned by shell)\n");
+            ARKRTOS_CONSOLE_LINE_END(held);
 #else
             uint8 buf[32];
             uint32 n;
@@ -246,6 +253,8 @@ static void task_rx(void)
                 {
                     break;
                 }
+
+                int32 held = ARKRTOS_CONSOLE_LINE_BEGIN();
 
                 arkrtos_board_puts("[R] wake=");
                 arkrtos_board_putu(s_rx_wakes);
@@ -271,6 +280,7 @@ static void task_rx(void)
                     }
                 }
                 arkrtos_board_puts("\n");
+                ARKRTOS_CONSOLE_LINE_END(held);
             }
 #endif /* SHELL_ENABLE */
         }

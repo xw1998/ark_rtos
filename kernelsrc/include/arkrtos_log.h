@@ -166,6 +166,31 @@ int32  arkrtos_console_lock(void);
 void   arkrtos_console_unlock(void);
 
 /**
+* @brief One output line assembled from several raw writes (kernel tasks only)
+* @details arkrtos_board_puts()/putu() 是板级的裸字节出口，它们不加锁：
+*          由几段拼出来的一行（例如演示任务的心跳行）会被「拿着控制台锁
+*          的写者」从中间劈开——内核日志行、Shell 一次命令输出、用户态经
+*          SVC 转发的写都走 arkrtos_console_write()，它们都持锁。所以
+*          自拼行的内核任务必须整行持锁：
+*
+*              int32 held = ARKRTOS_CONSOLE_LINE_BEGIN();
+*              arkrtos_board_puts("[A] round="); ... arkrtos_board_puts("\n");
+*              ARKRTOS_CONSOLE_LINE_END(held);
+*
+*          ARKRTOS_USE_LOG=0 时锁退化为「没拿到」，宏照常展开，调用方直写。
+*          持锁时间必须是一行的量级：不要在锁内做阻塞等待或长计算。
+* @return 1 = 已持有，0 = 控制台一直忙（照写，但不要解别人持有的锁）
+*/
+#define ARKRTOS_CONSOLE_LINE_BEGIN()      arkrtos_console_lock()
+
+/**
+* @brief Release a line taken by ARKRTOS_CONSOLE_LINE_BEGIN()
+* @param held ARKRTOS_CONSOLE_LINE_BEGIN() 的返回值
+*/
+#define ARKRTOS_CONSOLE_LINE_END(held)    \
+    do { if((held) != 0) { arkrtos_console_unlock(); } } while(0)
+
+/**
 * @brief How many times a console unit was written without the lock
 * @details Non zero means the console was busy for longer than the bounded
 *          spin budget; output is intact but may have been spliced.  A
