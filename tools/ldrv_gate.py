@@ -202,12 +202,14 @@ def load_geometry():
     m_num = re.search(r"#define\s+IMX6UL_GPIO_NUM\s+([0-9]+)[uU]?", board)
     m_base = re.search(r"#define\s+IMX6UL_GPIO_BASE\(n\)\s+(.+)$", board, re.M)
     m_lines = re.search(r"#define\s+MXC_GPIO_NR_LINES\s+([0-9]+)[uU]?", mxc)
-    if not (m_num and m_base and m_lines):
+    m_irq = re.search(r"#define\s+IMX6UL_GPIO_IRQ\(n\)\s+(.+)$", board, re.M)
+    if not (m_num and m_base and m_lines and m_irq):
         return None
 
     num = int(m_num.group(1))
     lines = int(m_lines.group(1))
     bases = []
+    irqs = []
     for i in range(num):
         # 只替换独立标识符 n（"uint32" 里也有 n，字符串替换会把类型名打烂）。
         expr = re.sub(r"\bn\b", "(%d)" % i, m_base.group(1))
@@ -215,7 +217,12 @@ def load_geometry():
         if v is None:
             return None
         bases.append(v)
-    return {"num": num, "lines": lines, "bases": bases}
+        e2 = re.sub(r"\bn\b", "(%d)" % i, m_irq.group(1))
+        v2 = _eval_int(e2)
+        if v2 is None:
+            return None
+        irqs.append(v2)
+    return {"num": num, "lines": lines, "bases": bases, "irqs": irqs}
 
 
 # ----------------------------------------------------------------------
@@ -237,13 +244,17 @@ def judge(text, geo):
             problems.append("%s: want %d hit(s), got %d" % (what, count, len(found)))
         return found
 
-    # --- 每路控制器的探测（compatible 匹配后 probe 一行 + 关中断一行） ---
+    # --- 每路控制器的探测：probe 一行带出基址/线数/合并中断号（中断号来自
+    #     板级资源，不是驱动里的常数），且不再出现"没描述中断"的降级行 ---
     for i, base in enumerate(geo["bases"]):
-        need(r"imx6ul-gpio\.%d: no interrupt described, GPIO irq disabled" % i,
-             "gpio.%d irq-disabled line" % i)
-        need(r"imx6ul-gpio\.%d: imx6ul-gpio base=0x%x ngpio=%d "
+        need(r"imx6ul-gpio\.%d: imx6ul-gpio base=0x%x ngpio=%d irq=%d "
              r"gdir=0x[0-9a-f]{8} dr=0x[0-9a-f]{8} psr=0x[0-9a-f]{8}"
-             % (i, base, lines), "gpio.%d probe summary (base=0x%x)" % (i, base))
+             % (i, base, lines, geo["irqs"][i]),
+             "gpio.%d probe summary (base=0x%x irq=%d)"
+             % (i, base, geo["irqs"][i]))
+    if "no interrupt described" in text:
+        problems.append("gpio probe fell back to irq-disabled although the "
+                        "board provides an IRQ resource")
 
     # --- 负向探测：必须真失败，且 rc 与驱动返回值一致（-EIO = -5） ---
     need(r"ark-ldrv-probe-fail\.0: intentional failure \(negative probe\)",
@@ -270,7 +281,13 @@ def judge(text, geo):
     need(r"^\[LDRV\] req_dup=-16$", "duplicate request -> -EBUSY")
     need(r"^\[LDRV\] req_bad=-22$", "bad gpio -> -EINVAL")
     need(r"^\[LDRV\] noreq=-1$", "no-request op -> -EPERM")
-    need(r"^\[LDRV\] to_irq=-38$", "gpio_to_irq -> -ENOSYS (model has no IRQ)")
+    need(r"^\[LDRV\] to_irq=%d$" % (geo["irqs"][0] + 5),
+         "gpio_to_irq = merge irq + offset")
+    need(r"^\[LDRV\] to_irq_b1=%d$" % (geo["irqs"][1] + 5),
+         "gpio_to_irq on bank 1 uses that bank's merge irq")
+    need(r"^\[LDRV\] to_irq_end=%d$"
+         % (geo["irqs"][num - 1] + lines - 1),
+         "last line of the last bank maps to its merge irq + offset")
 
     # --- 寄存器读数：输出走 DR 读改写（窗口只有 0x20 字节，没有 DR_SET） ---
     need(r"^\[LDRV\] regs out1 gdir=00000020 dr=00000020 psr=00000000$",
@@ -300,7 +317,8 @@ def judge(text, geo):
     need(r"^\[GPIOD\] out_low_logic=0$", "active-low OUT_LOW -> logic 0")
     need(r"^\[GPIOD\] set1_raw=0$", "set_value(1) -> raw 0")
     need(r"^\[GPIOD\] set1_logic=1$", "set_value(1) -> logic 1")
-    need(r"^\[GPIOD\] to_irq=-38$", "gpiod_to_irq -> -ENOSYS")
+    need(r"^\[GPIOD\] to_irq=%d$" % (geo["irqs"][0] + 7),
+         "gpiod_to_irq resolves through the descriptor's chip")
     need(r"^\[GPIOD\] noent=-2$", "missing property -> -ENOENT")
     need(r"^\[GPIOD\] requests_after_put=0$", "gpiod_put releases request ledger")
     need(r"^\[GPIOD\] devm_err=0$", "devm_gpiod_get ok")
@@ -509,11 +527,10 @@ def _synthetic(geo, **over):
     devres = over.get("devres", 10)
     rows = []
     for i, base in enumerate(geo["bases"]):
-        rows.append("imx6ul-gpio.%d: no interrupt described, GPIO irq disabled" % i)
-        rows.append("imx6ul-gpio.%d: imx6ul-gpio base=0x%x ngpio=%d "
+        rows.append("imx6ul-gpio.%d: imx6ul-gpio base=0x%x ngpio=%d irq=%d "
                     "gdir=0x%08x dr=0x%08x psr=0x%08x"
                     % (i, over.get("base_%d" % i, base), lines,
-                       0, 0, 0))
+                       over.get("irq_%d" % i, geo["irqs"][i]), 0, 0, 0))
     rows += [
         "ark-ldrv-probe-fail.0: intentional failure (negative probe)",
         "[ldrv] ark-ldrv-probe-fail: probe failed rc=-%d" % over.get("fail_rc", 5),
@@ -533,7 +550,10 @@ def _synthetic(geo, **over):
         "[LDRV] req_dup=%d" % over.get("req_dup", -16),
         "[LDRV] req_bad=%d" % over.get("req_bad", -22),
         "[LDRV] noreq=%d" % over.get("noreq", -1),
-        "[LDRV] to_irq=%d" % over.get("to_irq", -38),
+        "[LDRV] to_irq=%d" % over.get("to_irq", geo["irqs"][0] + 5),
+        "[LDRV] to_irq_b1=%d" % over.get("to_irq_b1", geo["irqs"][1] + 5),
+        "[LDRV] to_irq_end=%d"
+        % over.get("to_irq_end", geo["irqs"][num - 1] + lines - 1),
         "[LDRV] regs after-free gdir=00000000 dr=00000000 psr=00000000",
         "[LDRV] stats devices=%d drivers=2 probed=%d failed=1 chips=%d "
         "gpios=%d requests=0 heap_used=%d peak=480 fail=0 devres=%d"
@@ -552,7 +572,7 @@ def _synthetic(geo, **over):
         "[GPIOD] out_low_logic=0",
         "[GPIOD] set1_raw=0",
         "[GPIOD] set1_logic=1",
-        "[GPIOD] to_irq=%d" % over.get("gpiod_to_irq", -38),
+        "[GPIOD] to_irq=%d" % over.get("gpiod_to_irq", geo["irqs"][0] + 7),
         "[GPIOD] noent=%d" % over.get("gpiod_noent", -2),
         "[GPIOD] requests_after_put=%d" % over.get("gpiod_req", 0),
         "[GPIOD] devm_err=0",
@@ -753,10 +773,13 @@ def self_check():
         ("heap_used wrong", {"heap_used": 448}),
         ("req_dup wrong errno", {"req_dup": -11}),
         ("valid boundary wrong", {"valid_total": geo["num"] * geo["lines"] + 1}),
-        ("to_irq claimed supported", {"to_irq": 32}),
+        ("gpio irq numbering lost", {"to_irq": -38}),
+        ("bank-1 irq uses bank-0 merge irq", {"to_irq_b1": geo["irqs"][0] + 5}),
+        ("last-line irq not offset", {"to_irq_end": geo["irqs"][geo["num"] - 1]}),
+        ("probe summary omits irq", {"irq_0": 0}),
         ("negative probe rc wrong", {"fail_rc": 22}),
         ("FAIL leaked", {"extra": "[LDRV] PASS FAIL"}),
-        ("gpiod to_irq claimed", {"gpiod_to_irq": 32}),
+        ("gpiod irq mapping lost", {"gpiod_to_irq": -38}),
         ("gpiod noent wrong", {"gpiod_noent": 0}),
         ("gpiod request leaked", {"gpiod_req": 1}),
         ("gpiod PASS missing", {"gpiod_pass": False}),
@@ -975,7 +998,9 @@ def main(argv):
            "zero-length segments skipped, whole-table unwind on a bad segment), "
            "dma_pool (create does not preallocate, alignment/boundary picked "
            "inside a board block, reuse never returns to the board, destroy with "
-           "live blocks is -EBUSY and releases nothing), "
+           "live blocks is -EBUSY and releases nothing), gpio irq numbering "
+           "(merge irq taken from the board IRQ resources, to_irq = merge + line "
+           "offset, no legacy 'interrupt not described' fallback), "
            "[LDRV]/[GPIOD]/[REGMAP]/[PINCTRL]/[DMA]/[SG]/[DMAPOOL]/[GPIOARR]/"
            "[DEBOUNCE]/"
            "[HOG]/[IRQSHARE]/[IRQTHREAD] "

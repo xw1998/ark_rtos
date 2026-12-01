@@ -1723,7 +1723,7 @@ def check_ldrv():
            "negative probe unwound + gpiolib/DR-readback/heap-ledger + zero "
            "shim symbols in LDRV=0 + 707 host checks "
            "(incl. gpiod/regmap/pinctrl/dma/gpiod-array/hog/shared-irq/"
-           "threaded-irq/scatterlist/dma-pool)")
+           "threaded-irq/scatterlist/dma-pool/gpio-irq-numbering)")
     else:
         fail("ldrv", txt[-320:])
 

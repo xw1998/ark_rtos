@@ -1058,9 +1058,19 @@ static void ldrv_demo(void)
     rc = gpio_direction_output(7u, 1);
     ldrv_kv_int("noreq", rc);
     if(rc != -1) { bad = 1; }
+    /* 中断号是板级资源给的（GPIO1..5 = 66..70，与 Linux DT 同口径），
+     * 驱动只做 "合并号 + 线偏移"。QEMU 的 imx.gpio 不实现线路触发，所以这里
+     * 核对的是**编号**：bank0 的 5 号线 = 66+5，bank1 的 5 号线 = 67+5，
+     * 最后一条线（bank4 offset31）= 70+31。 */
     rc = gpio_to_irq(5u);
     ldrv_kv_int("to_irq", rc);
-    if(rc != -38) { bad = 1; }
+    if(rc != 71) { bad = 1; }
+    rc = gpio_to_irq(37u);
+    ldrv_kv_int("to_irq_b1", rc);
+    if(rc != 72) { bad = 1; }
+    rc = gpio_to_irq(159u);
+    ldrv_kv_int("to_irq_end", rc);
+    if(rc != 101) { bad = 1; }
 
     /* 释放后 request 计数必须回到 0（账本不能漏减）。 */
     gpio_free(5u);
@@ -1174,8 +1184,13 @@ static void gpiod_demo(void)
         bad = 1;
     }
 
-    /* 不猜中断：gpio-mxc 的 to_irq 没接，必须 -ENOSYS 而不是某个编号 */
+    /* 描述符到中断号：gpio-mxc 的 to_irq 用板级给的合并号 + 线偏移
+     * （reset-gpios 是 bank0 offset 7 → 66+7），不猜、也不返回 0。 */
     gpiod_kv("to_irq", gpiod_to_irq(lo));
+    if(gpiod_to_irq(lo) != 73)
+    {
+        bad = 1;
+    }
 
     /* 属性不存在 → -ENOENT，不能返回 NULL 让驱动空指针 */
     dm = gpiod_get(&dev, "nope", GPIOD_ASIS);

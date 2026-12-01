@@ -173,7 +173,16 @@ void arkrtos_port_board_init(void)
 #define IMX6UL_GPIO_REG_BYTES   0x1000u
 #define IMX6UL_GPIO_NUM         5u
 
-static struct resource        s_ldrv_gpio_res[IMX6UL_GPIO_NUM];
+/* 每路 GPIO 的合并中断在 GIC 上的 SPI 号：GPIO1 = 66 … GPIO5 = 70（RM 表 3-2
+ * "GPIO interrupts"，与 Linux `arch/arm/boot/dts/imx6ul.dtsi` 的
+ * `interrupts = <GIC_SPI 66 …>` 一致）。这一行是**板级事实**：换 SoC 只改这里的
+ * 编号，驱动与内核核心一行不动。 */
+#define IMX6UL_GPIO_IRQ(n)      (66u + (uint32)(n))
+
+/* 每个设备两条资源：MMIO 窗口 + 合并中断号。顺序无所谓，
+ * `platform_get_resource()` 按 flags 取。 */
+static struct resource        s_ldrv_gpio_res[IMX6UL_GPIO_NUM][2];
+static struct resource        s_ldrv_gpio_irq[IMX6UL_GPIO_NUM];
 static struct device_node     s_ldrv_gpio_np[IMX6UL_GPIO_NUM];
 static struct platform_device s_ldrv_gpio_dev[IMX6UL_GPIO_NUM];
 
@@ -204,10 +213,18 @@ void arkrtos_dev_board_init(void)
 
     for(i = 0u; i < IMX6UL_GPIO_NUM; i++)
     {
-        s_ldrv_gpio_res[i].start = (arkrtos_uptr_t)IMX6UL_GPIO_BASE(i);
-        s_ldrv_gpio_res[i].end   = (arkrtos_uptr_t)(IMX6UL_GPIO_BASE(i) + IMX6UL_GPIO_REG_BYTES - 1u);
-        s_ldrv_gpio_res[i].name  = s_ldrv_gpio_dev_name[i];
-        s_ldrv_gpio_res[i].flags = IORESOURCE_MEM;
+        s_ldrv_gpio_res[i][0].start = (arkrtos_uptr_t)IMX6UL_GPIO_BASE(i);
+        s_ldrv_gpio_res[i][0].end   =
+            (arkrtos_uptr_t)(IMX6UL_GPIO_BASE(i) + IMX6UL_GPIO_REG_BYTES - 1u);
+        s_ldrv_gpio_res[i][0].name  = s_ldrv_gpio_dev_name[i];
+        s_ldrv_gpio_res[i][0].flags = IORESOURCE_MEM;
+
+        s_ldrv_gpio_irq[i].start = (arkrtos_uptr_t)IMX6UL_GPIO_IRQ(i);
+        s_ldrv_gpio_irq[i].end   = (arkrtos_uptr_t)IMX6UL_GPIO_IRQ(i);
+        s_ldrv_gpio_irq[i].name  = s_ldrv_gpio_dev_name[i];
+        s_ldrv_gpio_irq[i].flags = IORESOURCE_IRQ;
+
+        s_ldrv_gpio_res[i][1] = s_ldrv_gpio_irq[i];
 
         s_ldrv_gpio_np[i].name       = s_ldrv_gpio_node_name[i];
         s_ldrv_gpio_np[i].compatible = "fsl,imx6ul-gpio";
@@ -219,8 +236,8 @@ void arkrtos_dev_board_init(void)
         s_ldrv_gpio_dev[i].id            = (int)i;
         s_ldrv_gpio_dev[i].dev.init_name = s_ldrv_gpio_dev_name[i];
         s_ldrv_gpio_dev[i].dev.of_node   = &s_ldrv_gpio_np[i];
-        s_ldrv_gpio_dev[i].resource      = &s_ldrv_gpio_res[i];
-        s_ldrv_gpio_dev[i].num_resources = 1u;
+        s_ldrv_gpio_dev[i].resource      = &s_ldrv_gpio_res[i][0];
+        s_ldrv_gpio_dev[i].num_resources = 2u;
         s_ldrv_gpio_dev[i].platform_data = 0;
         s_ldrv_gpio_dev[i].probed        = 0u;
 

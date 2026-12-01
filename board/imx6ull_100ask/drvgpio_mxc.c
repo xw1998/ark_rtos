@@ -26,8 +26,15 @@
 *          按 Linux `drivers/gpio/gpio-mxc.c` 的写法做 DR 的读改写，这是这一代
 *          硅片唯一诚实的做法，也是 QEMU 上能跑通的那一种。
 *
-*          边界：不实现中断（`to_irq` 缺省 → `gpio_to_irq()` 返回 -ENOSYS）、
-*          不实现开漏/上下拉（那在 IOMUXC，不在 GPIO 控制器里）、不做
+*          中断：只做**编号映射**（`to_irq` = 合并中断号 + 线偏移），不编程
+*          ICR/IMR/ISR，也不挂 `irq_chip`。原因分两层：① 这一代 GPIO 的每线
+*          边沿/电平配置在 ICR1/ICR2/EDGE_SEL，真正的使能要经过 GIC 的 SPI
+*          66..70，属于"中断控制器 + 引脚复用"的另一条链，驱动源码级移植的
+*          下一层才做；② QEMU 的 imx.gpio 模型不实现任何中断线触发，把编号
+*          编出来会让"能 request_irq 但永远不触发"看起来像能用。所以这里给
+*          出**真实编号**（`gpio_to_irq()` 返回 66..70 + offset，与 Linux 的
+*          gpio-mxc 同口径），并在文件头明说触发尚未接通。
+*          边界：不实现开漏/上下拉（那在 IOMUXC，不在 GPIO 控制器里）、不做
 *          runtime PM。
 *
 *          为什么这个文件在 board/ 而不是 kernelsrc/src/：它是**这颗芯片**的
@@ -71,6 +78,21 @@ struct mxc_gpio_port {
 };
 
 static void mxc_gpio_set(struct gpio_chip *chip, unsigned offset, int value);
+
+/* 编号映射与 Linux gpio-mxc 同口径：`gpio_to_irq(gpio) = 合并中断号 + 偏移`。
+ * 没有中断资源（其它板子/别的 SoC 的组合）时照旧回 -ENOSYS：不猜一个号。 */
+static int mxc_gpio_to_irq(struct gpio_chip *chip, unsigned offset)
+{
+    struct mxc_gpio_port *port = container_of(chip, struct mxc_gpio_port, chip);
+
+    if (port->irq <= 0) {
+        return -ENOSYS;
+    }
+    if ((int)offset >= port->chip.ngpio) {
+        return -EINVAL;
+    }
+    return port->irq + (int)offset;
+}
 
 static int mxc_gpio_get_direction(struct gpio_chip *chip, unsigned offset)
 {
@@ -190,6 +212,9 @@ static int mxc_gpio_probe(struct platform_device *pdev)
     port->chip.direction_output = mxc_gpio_direction_output;
     port->chip.get = mxc_gpio_get;
     port->chip.set = mxc_gpio_set;
+    /* 只有真的拿到了中断号才接 to_irq：没资源时保持 NULL，
+     * `gpio_to_irq()` 就会响亮地回 -ENOSYS。 */
+    port->chip.to_irq = (port->irq > 0) ? mxc_gpio_to_irq : 0;
 
     ret = gpiochip_add_data(&port->chip, port);
     if (ret) {
@@ -202,8 +227,9 @@ static int mxc_gpio_probe(struct platform_device *pdev)
     /* 探测读数：初始方向/电平/采样值一起打出来。三个寄存器全 0 与"驱动
      * 根本没摸到寄存器"长得一样，所以必须把地址也打出来（门禁对账）。 */
     dev_info(&pdev->dev,
-             "imx6ul-gpio base=0x%lx ngpio=%u gdir=0x%08lx dr=0x%08lx psr=0x%08lx\n",
-             (unsigned long)res->start, (unsigned)port->chip.ngpio,
+             "imx6ul-gpio base=0x%lx ngpio=%u irq=%d gdir=0x%08lx dr=0x%08lx "
+             "psr=0x%08lx\n",
+             (unsigned long)res->start, (unsigned)port->chip.ngpio, port->irq,
              (unsigned long)readl(port->base + GPIO_GDIR),
              (unsigned long)readl(port->base + GPIO_DR),
              (unsigned long)readl(port->base + GPIO_PSR));

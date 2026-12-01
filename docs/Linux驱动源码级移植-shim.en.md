@@ -133,8 +133,12 @@ the **fixed-size block pool** `dma_pool_create`/`dma_pool_alloc`/`dma_pool_free`
 **Explicit non-goals:** `.ko` loading / ELF relocation; irq-domain trees and
 affinity (the linear domain suffices, see `arkrtos_irq.h`); **this layer creates
 no threads** — scheduling a threaded bottom half is a board/app decision, the
-pump is called from the board (see 4.8); `gpio_to_irq` returns `-ENOSYS` without
-a callback;
+pump is called from the board (see 4.8); `gpio_to_irq` uses the chip callback when
+there is one and returns `-ENOSYS` without it (i.MX's gpio-mxc does install one:
+**merged interrupt number + line offset**, the base coming from the board's IRQ
+resource 66..70, the same numbering as the Linux DT; QEMU's `imx.gpio` does not
+model line triggering, so the *number* is checkable while the *edge delivery* is
+not);
 dmaengine, IOMMU, the `dma_get_required_mask` family, `dmam_pool_create`
 (multi-segment mapping exists, see 4.9; the fixed-size pool is 4.10); **no `struct page` means no `sg_page`/`sg_set_page`/
 `sg_phys`**, and no adjacent-segment merging (nents is returned verbatim); the pinctrl **driver
@@ -226,8 +230,9 @@ Hard rules:
   context, so both must precede the heap free.
 - **No faked hardware semantics**: there is no open-drain path;
   `GPIOD_OUT_*_OPEN_DRAIN` is equivalent to the plain output and the header says
-  so; `gpiod_cansleep()` is always 0; `gpiod_to_irq()` returns `-ENOSYS` without
-  a callback rather than guessing a number.
+  so; `gpiod_cansleep()` is always 0; `gpiod_to_irq()` resolves through the
+  descriptor's own chip and returns `-ENOSYS` only when that chip has no
+  `to_irq` — it never guesses a number.
 - **Deterministic errnos**: missing `of_node` / property / index → `-ENOENT`;
   number outside a registered chip → `-ENODEV`; descriptor pool exhausted →
   `-ENOMEM`; invalid flags → `-EINVAL`; released descriptor → `-EBADF` (hence
@@ -534,8 +539,8 @@ make -f example/qemu_imx6ull_ark/Makefile LDRV=1 BUILD=build/qemu_imx6ull_ark_ld
 ## 6 QEMU readout (`mcimx6ul-evk`, LDRV=1)
 
 ```
-imx6ul-gpio.0: imx6ul-gpio base=0x209c000 ngpio=32 gdir=0x00000000 dr=0x00000000 psr=0x00000000
-... gpio.1..4 likewise (base 0x20a0000/0x20a4000/0x20a8000/0x20ac000)
+imx6ul-gpio.0: imx6ul-gpio base=0x209c000 ngpio=32 irq=66 gdir=0x00000000 dr=0x00000000 psr=0x00000000
+... gpio.1..4 likewise (base 0x20a0000/0x20a4000/0x20a8000/0x20ac000, irq 67/68/69/70)
 ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [ldrv] ark-ldrv-probe-fail: probe failed rc=-5
 [LDRV] bus devices=6 probed=5 failed=1
@@ -544,7 +549,9 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [LDRV] req_dup=-16
 [LDRV] req_bad=-22
 [LDRV] noreq=-1
-[LDRV] to_irq=-38
+[LDRV] to_irq=71
+[LDRV] to_irq_b1=72
+[LDRV] to_irq_end=101
 [LDRV] stats devices=6 drivers=2 probed=5 failed=1 chips=5 gpios=160 requests=0 heap_used=440 peak=480 fail=0 devres=10
 [LDRV] PASS
 [GPIOD] count_null=1
@@ -556,7 +563,7 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [GPIOD] out_low_logic=0
 [GPIOD] set1_raw=0
 [GPIOD] set1_logic=1
-[GPIOD] to_irq=-38
+[GPIOD] to_irq=73
 [GPIOD] noent=-2
 [GPIOD] requests_after_put=0
 [GPIOD] devm_err=0
@@ -674,7 +681,13 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 ```
 
 `devres=10` (not 11) proves the failed probe's single allocation was unwound;
-`psr=0` is the measured QEMU boundary from §3.1. In the `[GPIOD]` block,
+`psr=0` is the measured QEMU boundary from §3.1. The `irq=66` … `irq=70` fields
+are the five merged GPIO interrupts taken from the board's IRQ resource (RM table
+3-2, same as the Linux DT), not constants in the driver; `to_irq=71` /
+`to_irq_b1=72` / `to_irq_end=101` show `gpio_to_irq` = that bank's merged number
++ line offset (bank0 line 5, bank1 line 5, last line of bank4 line 31), and
+`[GPIOD] to_irq=73` shows a descriptor resolving through its own chip (bank0
+line 7 → 66+7). The *triggering* itself is not wired yet — see §4. In the `[GPIOD]` block,
 `lo_active_low=1` shows polarity came from the second cell (`7,1`), not from a
 driver guess; `out_low_raw=1`/`out_low_logic=0` and `set1_raw=0`/`set1_logic=1`
 show logical and physical levels stay opposite on an active-low line;
@@ -747,14 +760,17 @@ Four parts, all required: (1) `LDRV=0` has **zero** shim symbols under `nm`;
 gpiolib/gpiod/interrupt/printf/regmap/pinctrl/dma/scatterlist/dma-pool/
 gpiod-array/shared-irq/threaded-irq; (4) QEMU line-by-line reconciliation — 5 controller bases derived
 from `IMX6UL_GPIO_BASE(n)`/`IMX6UL_GPIO_NUM`, lines-per-controller from
-`MXC_GPIO_NR_LINES` (no hard-coded constants), plus the negative probe `rc=-5`,
+`MXC_GPIO_NR_LINES`, and the merged IRQ numbers from `IMX6UL_GPIO_IRQ(n)` (no
+hard-coded constants), with every `gpio_to_irq` expectation recomputed from that
+numbering and the legacy `no interrupt described` degradation asserted absent;
+plus the negative probe `rc=-5`,
 gpiolib readouts, the `heap_used=440 peak=480 devres=10` ledger, 15 `[GPIOD]` +
 11 `[REGMAP]` + 14 `[PINCTRL]` + 15 `[DMA]` + 17 `[SG]` + 29 `[DMAPOOL]` +
 9 `[GPIOARR]` + 9 `[DEBOUNCE]` + 10 `[HOG]` + 7 `[IRQSHARE]` + 11 `[IRQTHREAD]`
 readouts and all twelve `PASS` lines,
 with no
 `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`. The gate carries a `self_check()` that
-fails if any of 60 bad-log mutations goes uncaught (including an unwound-less
+fails if any of 63 bad-log mutations goes uncaught (including an unwound-less
 partial array, a faked debounce without a hook, a hog with lines left behind, a
 chip that failed to roll back, a non-inverted active-low hog, a shared fan-out
 that stops at the first `IRQ_NONE`, a line detached too early or leaked after the
@@ -764,8 +780,10 @@ segment offset, a sync hitting an unmapped segment, an unmap that skips a mapped
 segment, a bad segment not rolled back, a mapped segment leaked on rollback, a
 pool preallocating at create, a pool losing alignment, a pool going back to the
 board on reuse, a busy destroy releasing anyway, a destroy leaking a block, a
-boundary-crossing block, a pool alloc faked without board ops, or a boundary
-smaller than the block being accepted). It registers as `ci_gate`'s
+boundary-crossing block, a pool alloc faked without board ops, a boundary
+smaller than the block being accepted, a lost GPIO IRQ numbering, a bank-1 line
+reusing bank-0's merged number, a last-line mapping without the offset, a probe
+summary omitting `irq=`, or a gpiod IRQ mapping lost). It registers as `ci_gate`'s
 `ldrv` item.
 
 A second gate, **`tools/hw_decoupling_gate.py`** (`hw-decoupling` in `ci_gate`),

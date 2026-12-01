@@ -133,7 +133,10 @@ readb/writeb/setbits_le32/clrbits_le32`。
 
 - `.ko` 加载 / ELF 重定位（Ark 自研 ABI，已移出范围）；
 - 中断子系统里的 irq domain 树、中断亲和性/优先级继承（线性域够用，见
-  `arkrtos_irq.h` 的边界）；`gpio_to_irq` 有回调就用、没回调返回 `-ENOSYS`；
+  `arkrtos_irq.h` 的边界）；`gpio_to_irq` 有回调就用、没回调返回 `-ENOSYS`
+  （i.MX 的 gpio-mxc 接了回调：**合并中断号 + 线偏移**，编号来自板级 IRQ 资源
+  66..70，与 Linux DT 同口径；QEMU 的 imx.gpio 不实现线路触发，所以能核对
+  "编号对"、核对不了"边沿能上报"）；
   **本层不创建线程**：线程化下半部的调度由板级调泵（见 §4.8）；
 - dmaengine、IOMMU、`dma_get_required_mask` 一族、`dmam_pool_create`（多段映射
   已见 §4.9，定长池见 §4.10）；**没有 `struct page` 就没有 `sg_page`/`sg_set_page`/`sg_phys`**，
@@ -487,9 +490,8 @@ int    dma_pool_destroy(struct dma_pool *pool);   /* Linux 是 void */
 ## 6 QEMU 读数（`mcimx6ul-evk`，LDRV=1）
 
 ```
-imx6ul-gpio.0: no interrupt described, GPIO irq disabled
-imx6ul-gpio.0: imx6ul-gpio base=0x209c000 ngpio=32 gdir=0x00000000 dr=0x00000000 psr=0x00000000
-... imx6ul-gpio.1..4 同构（base 0x20a0000/0x20a4000/0x20a8000/0x20ac000）
+imx6ul-gpio.0: imx6ul-gpio base=0x209c000 ngpio=32 irq=66 gdir=0x00000000 dr=0x00000000 psr=0x00000000
+... imx6ul-gpio.1..4 同构（base 0x20a0000/0x20a4000/0x20a8000/0x20ac000，irq 67/68/69/70）
 ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [ldrv] ark-ldrv-probe-fail: probe failed rc=-5
 [LDRV] init=0
@@ -506,7 +508,9 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [LDRV] req_dup=-16
 [LDRV] req_bad=-22
 [LDRV] noreq=-1
-[LDRV] to_irq=-38
+[LDRV] to_irq=71
+[LDRV] to_irq_b1=72
+[LDRV] to_irq_end=101
 [LDRV] regs after-free gdir=00000000 dr=00000000 psr=00000000
 [LDRV] stats devices=6 drivers=2 probed=5 failed=1 chips=5 gpios=160 requests=0 heap_used=440 peak=480 fail=0 devres=10
 [LDRV] PASS
@@ -519,7 +523,7 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [GPIOD] out_low_logic=0
 [GPIOD] set1_raw=0
 [GPIOD] set1_logic=1
-[GPIOD] to_irq=-38
+[GPIOD] to_irq=73
 [GPIOD] noent=-2
 [GPIOD] requests_after_put=0
 [GPIOD] devm_err=0
@@ -672,7 +676,9 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 | `valid ...159=1 160=0` | 编号 0..159 有效（5×32），160 越界 |
 | `regs out1 gdir=00000020 dr=00000020` | 输出走 DR 读改写；`psr=0` 是 QEMU 不回灌的实测边界 |
 | `req_dup=-16` / `req_bad=-22` / `noreq=-1` | 重复请求、越界编号、未请求就操作分别被拒 |
-| `to_irq=-38` | 模型不实现中断，明确 `-ENOSYS` 而不是假报一个号 |
+| `irq=66` … `irq=70` | 五路 GPIO 的合并中断号来自板级 IRQ 资源（RM 表 3-2），不是驱动常数 |
+| `to_irq=71` / `to_irq_b1=72` / `to_irq_end=101` | `gpio_to_irq` = 该 bank 合并号 + 线偏移：bank0 线 5、bank1 线 5、最后一线 bank4 线 31 |
+| `[GPIOD] to_irq=73` | 描述符经自己的 chip 解析：bank0 线 7 → 66+7 |
 | `heap_used=440 peak=480 devres=10` | arena 记账；`devres=10` 而不是 11，证明失败探测的 1 块已回卷 |
 | `lo_active_low=1` | 描述符的极性来自属性第二格（`7,1`），不是驱动猜的 |
 | `out_low_raw=1` / `out_low_logic=0` | active-low 的 OUT_LOW 驱动物理线为高，逻辑读回 0 |
@@ -762,16 +768,19 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
    `%p`/`%%`/行尾只补一个换行）；
 4. **QEMU 逐行对账**：5 路探测基址从 `board/imx6ull_100ask/arkrtos_board.c` 的
    `IMX6UL_GPIO_BASE(n)` / `IMX6UL_GPIO_NUM` 求出、每控制器线数从
-   `MXC_GPIO_NR_LINES` 求出，不抄常数；外加负向探测 `rc=-5`、gpiolib 读数、账本
+   `MXC_GPIO_NR_LINES` 求出、合并中断号从 `IMX6UL_GPIO_IRQ(n)` 求出，不抄常数；
+   `gpio_to_irq` 的期望值按这套编号现算，且旧降级行 `no interrupt described`
+   断言不得再出现（资源丢了必须响亮）；外加负向探测 `rc=-5`、gpiolib 读数、账本
    行（`heap_used=440 peak=480 devres=10`）、15 行 `[GPIOD]` + 11 行 `[REGMAP]` +
    14 行 `[PINCTRL]` + 15 行 `[DMA]` + 17 行 `[SG]` + 29 行 `[DMAPOOL]` +
    9 行 `[GPIOARR]` + 9 行 `[DEBOUNCE]` + 10 行 `[HOG]` + 7 行 `[IRQSHARE]` +
    11 行 `[IRQTHREAD]` 读数与十二个 `PASS`，且不得出现
    `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`。
 
-门禁自带 `self_check()`：合成一份好日志必须全过；60 类坏日志（缺 `[LDRV] PASS`、
-基址错、探测数错、devres 未回卷、heap 数错、errno 错、编号边界错、to_irq 假支持、
-负向 rc 错、漏进 `FAIL`、漏进 `A7 FATAL`、gpiod to_irq 假支持、gpiod noent 错、
+门禁自带 `self_check()`：合成一份好日志必须全过；63 类坏日志（缺 `[LDRV] PASS`、
+基址错、探测数错、devres 未回卷、heap 数错、errno 错、编号边界错、GPIO 中断号丢失、
+bank1 借用 bank0 的合并号、最后一线不加偏移、probe 摘要漏 `irq=`、
+负向 rc 错、漏进 `FAIL`、漏进 `A7 FATAL`、gpiod 中断号映射丢失、gpiod noent 错、
 gpiod 请求泄漏、缺 `[GPIOD] PASS`、regmap 越界放行、regmap 读到缓存而非硬件、
    regmap devm 泄漏、缺 `[REGMAP] PASS`、pinctrl 无钩子却假报成功、pinctrl 状态名送错、
    pinctrl devm 泄漏、缺 `[PINCTRL] PASS`、DMA 无 ops 却假报分配成功、DMA 方向丢失、
