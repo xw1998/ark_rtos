@@ -33,12 +33,13 @@ QEMU 串口逐行对账（5 路 GPIO 探测 + 负向探测 + gpiolib 读数 + �
 
 边界
 ----
-- 这一档只覆盖 shim 与 **一个** 真驱动（gpio-mxc）；中断子系统与 sysfs 只做
-  「框架语义」不做硬件后端/文件系统。`gpiod_*` 描述符层（消费侧 API + 两格 `<编号,标志>` 约定）、regmap
+- 这一档只覆盖 shim 与 **一个** 真驱动（gpio-mxc）；中断子系统、sysfs 与
+  debugfs 只做「框架语义」不做硬件后端/文件系统。`gpiod_*` 描述符层（消费侧 API + 两格 `<编号,标志>` 约定）、regmap
   （MMIO 寄存器映射）、pinctrl（状态名 + 板级 apply 回调）、DMA 映射（分配与
-  cache 维护交板级 ops）与 sysfs 属性表（登记 + 分组前缀 + 按名派发 + emit 截断，
-  不做 VFS）已落地，判据在 [GPIOD] / [REGMAP] / [PINCTRL] / [DMA] / [SYSFS]
-  段（见 docs/Linux驱动源码级移植-shim.md）。
+  cache 维护交板级 ops）、sysfs 属性表（登记 + 分组前缀 + 按名派发 + emit 截断，
+  不做 VFS）与 debugfs 值表（目录前缀 + u8..u64/x8..x64/bool 按名读写，不做
+  file_operations）已落地，判据在 [GPIOD] / [REGMAP] / [PINCTRL] / [DMA] /
+  [SYSFS] / [DBGFS] 段（见 docs/Linux驱动源码级移植-shim.md）。
 - QEMU 的 imx GPIO 模型不实现中断（`to_irq` 走 -ENOSYS），也不把输出回灌 PSR；
   这两个边界是**实测的仿真事实**，门禁按它们判，并在文档里写清。
 - 不做 `.ko` 加载：Ark 自研 ABI，`.ko` 已移出范围。
@@ -621,6 +622,41 @@ def judge(text, geo):
     need(r"^\[SYSFS\] leftover=1$", "sysfs: leftover attribute counted, not silently dropped")
     need(r"^\[SYSFS\] after_read=-2$", "sysfs: leftover entry unreachable after teardown")
     need(r"^\[SYSFS\] PASS$", "SYSFS PASS")
+    # --- debugfs：值表登记与按名读写（不做 file_operations / 文件系统）---
+    need(r"^\[DBGFS\] dir=1$", "debugfs: root directory created")
+    need(r"^\[DBGFS\] count1=1$", "debugfs: registry counts the directory")
+    need(r"^\[DBGFS\] name0=1$", "debugfs: root directory name")
+    need(r"^\[DBGFS\] dup=0$", "debugfs: duplicate dir -> NULL")
+    need(r"^\[DBGFS\] nested_name=1$", "debugfs: parent prefix joined with '/'")
+    need(r"^\[DBGFS\] stray=0$", "debugfs: foreign dentry handle rejected")
+    need(r"^\[DBGFS\] badparent=0$", "debugfs: non-dir parent rejected")
+    need(r"^\[DBGFS\] badparam=0$", "debugfs: NULL value pointer rejected")
+    need(r"^\[DBGFS\] u32_len=11$", "debugfs: u32 read length")
+    need(r"^\[DBGFS\] u32_val=1$", "debugfs: u32 read is decimal")
+    need(r"^\[DBGFS\] u64_len=20$", "debugfs: u64 read length")
+    need(r"^\[DBGFS\] u64_val=1$", "debugfs: u64 read uses all 64 bits")
+    need(r"^\[DBGFS\] x8_val=1$", "debugfs: x8 read is zero-padded hex")
+    need(r"^\[DBGFS\] x32_val=1$", "debugfs: x32 read is zero-padded hex")
+    need(r"^\[DBGFS\] bool_Y=1$", "debugfs: bool read is Y when set")
+    need(r"^\[DBGFS\] write=3$", "debugfs: write returns the count")
+    need(r"^\[DBGFS\] wrote=123$", "debugfs: decimal value stored")
+    need(r"^\[DBGFS\] hex_write=4$", "debugfs: 0x prefix accepted")
+    need(r"^\[DBGFS\] hex_val=16$", "debugfs: hex value stored")
+    need(r"^\[DBGFS\] overflow=-34$", "debugfs: u8 overflow -> -ERANGE")
+    need(r"^\[DBGFS\] invalid=-22$", "debugfs: non-numeric -> -EINVAL")
+    need(r"^\[DBGFS\] bool_clear=1$", "debugfs: bool write 'n'")
+    need(r"^\[DBGFS\] bool_val=0$", "debugfs: bool cleared by 'n'")
+    need(r"^\[DBGFS\] eisdir=-21$", "debugfs: read a directory -> -EISDIR")
+    need(r"^\[DBGFS\] noent=-2$", "debugfs: unknown name read -> -ENOENT")
+    need(r"^\[DBGFS\] missing2=-2$", "debugfs: unknown name write -> -ENOENT")
+    need(r"^\[DBGFS\] removed=0$", "debugfs: remove drops dir and children recursively")
+    need(r"^\[DBGFS\] stats=0$", "debugfs: stats readable")
+    need(r"^\[DBGFS\] stats_dup=1$", "debugfs: stats duplicate counted")
+    need(r"^\[DBGFS\] stats_stray=1$", "debugfs: stats foreign handle counted")
+    need(r"^\[DBGFS\] stats_badparent=1$", "debugfs: stats bad parent counted")
+    need(r"^\[DBGFS\] stats_badparam=1$", "debugfs: stats bad param counted")
+    need(r"^\[DBGFS\] stats_eisdir=1$", "debugfs: stats directory access counted")
+    need(r"^\[DBGFS\] PASS$", "DBGFS PASS")
 
     # --- 任何失败/中止都不能出现 ---
     for bad_tok in ("FAIL", "A7 FATAL", "A7 FAULT", "A7 USER FAULT", "STK"):
@@ -945,6 +981,43 @@ def _synthetic(geo, **over):
     if over.get("sysfs_pass", True):
         rows.append("[SYSFS] PASS")
     rows += [
+        "[DBGFS] dir=%d" % over.get("dbg_dir", 1),
+        "[DBGFS] count1=%d" % over.get("dbg_count1", 1),
+        "[DBGFS] name0=%d" % over.get("dbg_name0", 1),
+        "[DBGFS] dup=%d" % over.get("dbg_dup", 0),
+        "[DBGFS] nested_name=%d" % over.get("dbg_nested", 1),
+        "[DBGFS] stray=%d" % over.get("dbg_stray", 0),
+        "[DBGFS] badparent=%d" % over.get("dbg_badparent", 0),
+        "[DBGFS] badparam=%d" % over.get("dbg_badparam", 0),
+        "[DBGFS] u32_len=%d" % over.get("dbg_u32_len", 11),
+        "[DBGFS] u32_val=%d" % over.get("dbg_u32_val", 1),
+        "[DBGFS] u64_len=%d" % over.get("dbg_u64_len", 20),
+        "[DBGFS] u64_val=%d" % over.get("dbg_u64_val", 1),
+        "[DBGFS] x8_val=%d" % over.get("dbg_x8_val", 1),
+        "[DBGFS] x32_val=%d" % over.get("dbg_x32_val", 1),
+        "[DBGFS] bool_Y=%d" % over.get("dbg_bool_y", 1),
+        "[DBGFS] write=%d" % over.get("dbg_write", 3),
+        "[DBGFS] wrote=%d" % over.get("dbg_wrote", 123),
+        "[DBGFS] hex_write=%d" % over.get("dbg_hex_write", 4),
+        "[DBGFS] hex_val=%d" % over.get("dbg_hex_val", 16),
+        "[DBGFS] overflow=%d" % over.get("dbg_overflow", -34),
+        "[DBGFS] invalid=%d" % over.get("dbg_invalid", -22),
+        "[DBGFS] bool_clear=%d" % over.get("dbg_bool_clear", 1),
+        "[DBGFS] bool_val=%d" % over.get("dbg_bool_val", 0),
+        "[DBGFS] eisdir=%d" % over.get("dbg_eisdir", -21),
+        "[DBGFS] noent=%d" % over.get("dbg_noent", -2),
+        "[DBGFS] missing2=%d" % over.get("dbg_missing2", -2),
+        "[DBGFS] removed=%d" % over.get("dbg_removed", 0),
+        "[DBGFS] stats=%d" % over.get("dbg_stats", 0),
+        "[DBGFS] stats_dup=%d" % over.get("dbg_stats_dup", 1),
+        "[DBGFS] stats_stray=%d" % over.get("dbg_stats_stray", 1),
+        "[DBGFS] stats_badparent=%d" % over.get("dbg_stats_badparent", 1),
+        "[DBGFS] stats_badparam=%d" % over.get("dbg_stats_badparam", 1),
+        "[DBGFS] stats_eisdir=%d" % over.get("dbg_stats_eisdir", 1),
+    ]
+    if over.get("debugfs_pass", True):
+        rows.append("[DBGFS] PASS")
+    rows += [
         "[IRQTHREAD] req=%d" % over.get("th_req", 0),
         "[IRQTHREAD] hard=%d" % over.get("th_hard", 1),
         "[IRQTHREAD] soft_before=%d" % over.get("th_soft0", 0),
@@ -1079,6 +1152,24 @@ def self_check():
         ("sysfs leftover not counted", {"sf_leftover": 0}),
         ("sysfs leftover still reachable", {"sf_after_read": 2}),
         ("sysfs PASS missing", {"sysfs_pass": False}),
+        ("debugfs duplicate dir accepted", {"dbg_dup": 1}),
+        ("debugfs parent prefix dropped", {"dbg_nested": 0}),
+        ("debugfs foreign handle accepted", {"dbg_stray": 1}),
+        ("debugfs non-dir parent accepted", {"dbg_badparent": 1}),
+        ("debugfs null value accepted", {"dbg_badparam": 1}),
+        ("debugfs u32 format wrong", {"dbg_u32_val": 0}),
+        ("debugfs u64 truncated to 32 bits", {"dbg_u64_val": 0}),
+        ("debugfs x32 not zero-padded", {"dbg_x32_val": 0}),
+        ("debugfs bool read not Y/N", {"dbg_bool_y": 0}),
+        ("debugfs hex prefix ignored", {"dbg_hex_val": 0}),
+        ("debugfs overflow allowed", {"dbg_overflow": 0}),
+        ("debugfs invalid value accepted", {"dbg_invalid": 0}),
+        ("debugfs bool cleared wrongly", {"dbg_bool_val": 1}),
+        ("debugfs directory was readable", {"dbg_eisdir": 0}),
+        ("debugfs remove not recursive", {"dbg_removed": 1}),
+        ("debugfs stray not counted", {"dbg_stats_stray": 0}),
+        ("debugfs stats not recorded", {"dbg_stats_dup": 0}),
+        ("debugfs PASS missing", {"debugfs_pass": False}),
         ("fatal leaked", {"extra": "[A7 FATAL] dabt pc=80002260 far=0209C024"}),
     ]
     ok_all = True
@@ -1159,7 +1250,7 @@ def run_host_test(cc, outdir):
     m = re.search(r"checks=(\d+) fails=0", out)
     ok("host test %s checks (%s)" % (m.group(1) if m else "?",
                                      "arena/of/platform/devres/gpiolib/"
-                                     "dma/sg/dma_pool/dma_mask/clk/sysfs/printf"),
+                                     "dma/sg/dma_pool/dma_mask/clk/sysfs/debugfs/printf"),
        "host")
 
 
@@ -1261,8 +1352,13 @@ def main(argv):
            "-EEXIST/-ENOSPC/-ENAMETOOLONG contract, group prefix and whole-"
            "group rollback, mode-checked dispatch -EACCES/-EIO/-ENOENT, page-"
            "bounded emit, devm unroll, leftover attributes counted), "
+           "debugfs (dir/parent-prefix value registry, bad/foreign/non-dir "
+           "parents and bad params counted, u8..u64 decimal and x8..x64 "
+           "zero-padded hex reads, bool Y/N, decimal and 0x writes with one "
+           "trailing newline, per-width -ERANGE, -EISDIR/-ENOENT/-EACCES, "
+           "recursive remove, stats ledger), "
            "[LDRV]/[GPIOD]/[REGMAP]/[PINCTRL]/[DMA]/[SG]/[DMAPOOL]/[DMAMASK]/"
-           "[CLK]/[SYSFS]/"
+           "[CLK]/[SYSFS]/[DBGFS]/"
            "[GPIOARR]/[DEBOUNCE]/"
            "[HOG]/[IRQSHARE]/[IRQTHREAD] "
            "PASS on %s"

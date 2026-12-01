@@ -56,6 +56,7 @@
 #include <linux/interrupt.h>       /* request_irq / request_threaded_irq：共享线与下半部演示 */
 #include <linux/clk.h>             /* 时钟：句柄/深度在本层，速率与门控交板级 ops */
 #include <linux/sysfs.h>           /* 属性表：登记/分组前缀/mode 判权/emit 截断（不做 VFS） */
+#include <linux/debugfs.h>       /* 调试值表：u8..u64/x8..x64/bool 按名读写（不做 file_operations） */
 #endif
 
 /* A-profile 的软件帧是 64 字节整帧（16 字），一个任务 2 KB 与其它 QEMU 目标
@@ -2412,6 +2413,139 @@ static void sysfs_demo(void)
     }
 }
 
+
+/* ============================================================
+ * debugfs：调试值表的登记与按名读写（[DBGFS] 行，本层没有 /sys/kernel/debug）
+ * @details `debugfs_create_u32("count", 0644, dir, &drv->count)` 这一族把
+ *          「名字 + 位宽 + 读写格式」压在一次调用里，驱动不写回调。演示覆盖：
+ *          - 目录前缀拼接；重名/外来句柄/父非目录/坏参数分别记账；
+ *          - u8..u64 读十进制、x8..x64 读补零十六进制、bool 读 `Y`/`N`；
+ *          - 写十进制与 0x 前缀、容忍一个行尾换行、溢出 `-ERANGE`、非法
+ *            `-EINVAL`；目录读写 `-EISDIR`、不存在 `-ENOENT`、mode 判权限；
+ *          - `debugfs_remove()` 递归摘子项；stats 账本计数。
+ * ============================================================ */
+static int32 s_dbg_bad;
+static u8    s_dbg_u8 = 7u;
+static u16   s_dbg_u16 = 0x1234u;
+static u32   s_dbg_u32 = 4000000000u;
+static u64   s_dbg_u64 = 0x1122334455667788ull;
+static u8    s_dbg_x8 = 0xabu;
+static u32   s_dbg_x32 = 0xdeadbeefu;
+static bool  s_dbg_bool = 1;
+
+static void debugfs_kv(const char *key, int32 got, int32 want)
+{
+    gext_kv("DBGFS", key, got);
+    if(got != want)
+    {
+        s_dbg_bad = 1;
+    }
+}
+
+static void debugfs_demo(void)
+{
+    static char buf[64];
+    struct dentry *dir;
+    struct dentry *d2;
+    struct dentry *v32;
+    arkrtos_ldrv_debugfs_stats_t st;
+    int32 n;
+
+    s_dbg_bad = 0;
+
+    /* ① 目录、嵌套前缀、重名、外来句柄、父非目录、坏参数 */
+    dir = debugfs_create_dir("dbg", (struct dentry *)0);
+    debugfs_kv("dir", (dir != (struct dentry *)0) ? 1 : 0, 1);
+    debugfs_kv("count1", (int32)arkrtos_ldrv_debugfs_count(), 1);
+    debugfs_kv("name0",
+               (clk_demo_streq(arkrtos_ldrv_debugfs_name(0u), "dbg") != 0) ? 1 : 0,
+               1);
+    debugfs_kv("dup",
+               (debugfs_create_dir("dbg", (struct dentry *)0) != (struct dentry *)0)
+                   ? 1 : 0, 0);
+    (void)debugfs_create_u8("u8", 0644, dir, &s_dbg_u8);
+    (void)debugfs_create_u16("u16", 0644, dir, &s_dbg_u16);
+    v32 = debugfs_create_u32("u32", 0644, dir, &s_dbg_u32);
+    (void)debugfs_create_u64("u64", 0644, dir, &s_dbg_u64);
+    (void)debugfs_create_x8("x8", 0644, dir, &s_dbg_x8);
+    (void)debugfs_create_x32("x32", 0644, dir, &s_dbg_x32);
+    (void)debugfs_create_bool("bool", 0644, dir, &s_dbg_bool);
+    debugfs_kv("nested_name",
+               (clk_demo_streq(arkrtos_ldrv_debugfs_name(1u), "dbg/u8") != 0)
+                   ? 1 : 0, 1);
+    debugfs_kv("stray",
+               (debugfs_create_u32("evil", 0644, (struct dentry *)&st, &s_dbg_u32)
+                != (struct dentry *)0) ? 1 : 0, 0);
+    debugfs_kv("badparent",
+               (debugfs_create_u32("under-val", 0644, v32, &s_dbg_u32)
+                != (struct dentry *)0) ? 1 : 0, 0);
+    debugfs_kv("badparam",
+               (debugfs_create_u32("noval", 0644, dir, (u32 *)0)
+                != (struct dentry *)0) ? 1 : 0, 0);
+
+    /* ② 读格式：十进制、补零十六进制、bool Y/N */
+    n = arkrtos_ldrv_debugfs_read("dbg/u32", buf, (uint32)sizeof(buf));
+    debugfs_kv("u32_len", n, 11);
+    debugfs_kv("u32_val", (clk_demo_streq(buf, "4000000000\n") != 0) ? 1 : 0, 1);
+    n = arkrtos_ldrv_debugfs_read("dbg/u64", buf, (uint32)sizeof(buf));
+    debugfs_kv("u64_len", n, 20);
+    debugfs_kv("u64_val",
+               (clk_demo_streq(buf, "1234605616436508552\n") != 0) ? 1 : 0, 1);
+    n = arkrtos_ldrv_debugfs_read("dbg/x8", buf, (uint32)sizeof(buf));
+    debugfs_kv("x8_val", (clk_demo_streq(buf, "ab\n") != 0) ? 1 : 0, 1);
+    n = arkrtos_ldrv_debugfs_read("dbg/x32", buf, (uint32)sizeof(buf));
+    debugfs_kv("x32_val",
+               (clk_demo_streq(buf, "deadbeef\n") != 0) ? 1 : 0, 1);
+    n = arkrtos_ldrv_debugfs_read("dbg/bool", buf, (uint32)sizeof(buf));
+    debugfs_kv("bool_Y", (clk_demo_streq(buf, "Y\n") != 0) ? 1 : 0, 1);
+
+    /* ③ 写：十进制/0x/换行、溢出、非法、bool */
+    debugfs_kv("write", arkrtos_ldrv_debugfs_write("dbg/u32", "123", 3u), 3);
+    debugfs_kv("wrote", (int32)s_dbg_u32, 123);
+    debugfs_kv("hex_write",
+               arkrtos_ldrv_debugfs_write("dbg/u32", "0x10", 4u), 4);
+    debugfs_kv("hex_val", (int32)s_dbg_u32, 16);
+    debugfs_kv("overflow",
+               arkrtos_ldrv_debugfs_write("dbg/u8", "256", 3u), -ERANGE);
+    debugfs_kv("invalid",
+               arkrtos_ldrv_debugfs_write("dbg/u32", "abc", 3u), -EINVAL);
+    debugfs_kv("bool_clear",
+               arkrtos_ldrv_debugfs_write("dbg/bool", "n", 1u), 1);
+    debugfs_kv("bool_val", (int32)s_dbg_bool, 0);
+
+    /* ④ 目录读写、不存在、权限 */
+    debugfs_kv("eisdir",
+               arkrtos_ldrv_debugfs_read("dbg", buf, (uint32)sizeof(buf)),
+               -EISDIR);
+    debugfs_kv("noent",
+               arkrtos_ldrv_debugfs_read("dbg/nope", buf,
+                                         (uint32)sizeof(buf)), -ENOENT);
+    debugfs_kv("missing2",
+               arkrtos_ldrv_debugfs_write("dbg/zz", "1", 1u), -ENOENT);
+
+    /* ⑤ 递归摘除 + stats */
+    d2 = debugfs_create_dir("sub", dir);
+    (void)debugfs_create_u8("leaf", 0644, d2, &s_dbg_u8);
+    (void)debugfs_create_dir("deep", d2);
+    debugfs_remove(dir);
+    debugfs_kv("removed", (int32)arkrtos_ldrv_debugfs_count(), 0);
+    debugfs_kv("stats", arkrtos_ldrv_debugfs_stats(&st), 0);
+    debugfs_kv("stats_dup", (int32)st.dup, 1);
+    debugfs_kv("stats_stray", (int32)st.stray, 1);
+    debugfs_kv("stats_badparent", (int32)st.badparent, 1);
+    debugfs_kv("stats_badparam", (int32)st.badparam, 1);
+    debugfs_kv("stats_eisdir", (int32)st.eisdir, 1);
+
+    if(s_dbg_bad == 0)
+    {
+        arkrtos_board_puts("[DBGFS] PASS\n");
+    }
+    else
+    {
+        arkrtos_board_puts("[DBGFS] FAIL\n");
+    }
+}
+
 /* ============================================================
  * gpiod 数组 / 硬件防抖 / gpio-hog 的端到端读数
  *          （[GPIOARR] / [DEBOUNCE] / [HOG] 行）
@@ -3286,6 +3420,7 @@ int main(void)
     dma_mask_demo();
     clk_demo();
     sysfs_demo();
+    debugfs_demo();
 #endif
 
 #if (ARKRTOS_USE_IRQ == 1)

@@ -22,6 +22,8 @@
 #define EBUSY       16  /* Device or resource busy */
 #define EEXIST      17  /* File exists */
 #define ENODEV      19  /* No such device */
+#define ENOTDIR     20  /* Not a directory（debugfs 的父句柄必须是目录） */
+#define EISDIR      21  /* Is a directory（对目录做了值文件的读写） */
 #define EINVAL      22  /* Invalid argument */
 #define ENOSPC      28  /* No space left on device */
 #define ERANGE      34  /* Result too large */

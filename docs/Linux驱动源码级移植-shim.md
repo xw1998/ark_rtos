@@ -29,16 +29,17 @@
 | 打印 | `dev_err` / `printk` | 极简格式化器（支持 `%08x`、`%08lx`、`%-8s`） |
 | 时钟 | `clk_get` / `clk_prepare_enable` / `clk_get_rate` | 句柄与深度在 shim，速率/门控交板级（见 §4.11） |
 | 属性表 | `DEVICE_ATTR_RW` / `sysfs_create_group` / `sysfs_emit` | 登记表 + 分组前缀 + 按名派发；不做 VFS（见 §4.13） |
+| 调试值表 | `debugfs_create_u32` / `debugfs_create_bool` / `debugfs_remove` | 值指针登记表 + 按位宽按名读写；不做 file_operations（见 §4.15） |
 
 ## 2 组成
 
 ```
-kernelsrc/linuxshim/include/linux/      # 19 个薄头文件，全部自研，不含 Linux 源码
+kernelsrc/linuxshim/include/linux/      # 20 个薄头文件，全部自研，不含 Linux 源码
     types.h errno.h kernel.h io.h printk.h slab.h of.h device.h
     platform_device.h module.h clk.h gpio.h gpio/driver.h gpio/consumer.h
-    interrupt.h regmap.h pinctrl/consumer.h dma-mapping.h sysfs.h
+    interrupt.h regmap.h pinctrl/consumer.h dma-mapping.h sysfs.h debugfs.h
 kernelsrc/include/arkrtos_ldrv.h        # Ark 侧账本与入口（灌 arena、init、stats）
-kernelsrc/src/arkrtos_ldrv.c            # ~4730 行：arena/devres/设备树/platform/gpiolib/gpiod/regmap/pinctrl/dma/clk/中断/printf/sysfs
+kernelsrc/src/arkrtos_ldrv.c            # ~5300 行：arena/devres/设备树/platform/gpiolib/gpiod/regmap/pinctrl/dma/clk/中断/printf/sysfs/debugfs
 board/imx6ull_100ask/drvgpio_mxc.c      # 首个 Linux 写法驱动：i.MX6UL GPIO1..5（**板级**）
 ```
 
@@ -152,8 +153,9 @@ readb/writeb/setbits_le32/clrbits_le32`。
   与具体 IOMUX，内核核心只做消费者语义（见 §4.5）；
 - regmap 的寄存器缓存（regcache）、`regmap_field`/`regmap_irq`/`regmap_bus`、
   I2C/SPI 总线后端、`regmap_read_poll_timeout` 一族（见 §4.4）；
-- 电源管理、`debugfs`；`sysfs` 只做**属性表的语义**（登记/分组/派发/emit），
-  不做文件系统：没有 inode、目录项、`poll()`、`bin_attribute`、`is_visible()`（见 §4.13）；
+- 电源管理；`sysfs` 只做**属性表的语义**（登记/分组/派发/emit），`debugfs`
+  只做**值与目录的登记与读写**，两者都不做文件系统：没有 inode、目录项、
+  `poll()`、`bin_attribute`、`is_visible()`、`file_operations`（见 §4.13 / §4.15）；
 - phandle / `__symbols__` / 子节点遍历；`of_property_read_u32` 只读 1 个 cell；
 - 动态内存增长（arena 是链接期定长 4 KB，不允许睡眠，`GFP_*` 被忽略）。
 
@@ -616,6 +618,42 @@ bool sysfs_streq  (const char *s1, const char *s2);
 `__PTRDIFF_TYPE__` 取编译器口径，两处一致，语义不丢 —— 这也是宿主用例能在同一份
 源码上跑的原因。
 
+### 4.15 debugfs：调试值表，不做 file_operations
+
+```c
+struct dentry *debugfs_create_dir  (const char *name, struct dentry *parent);
+struct dentry *debugfs_create_u8 / u16 / u32 / u64(name, mode, parent, value);
+struct dentry *debugfs_create_x8 / x16 / x32 / x64(name, mode, parent, value);
+struct dentry *debugfs_create_bool (name, mode, parent, bool *value);
+void debugfs_remove           (struct dentry *dentry);
+void debugfs_remove_recursive (struct dentry *dentry);
+```
+
+`debugfs_create_u32("count", 0644, dir, &drv->count)` 这一族把「名字 + 位宽 + 读写
+格式」压在**一次调用**里，驱动不写回调 —— 所以本层能做一个忠实的小实现：值指针
+存进表，读写按位宽格式化。与 sysfs 的分工：sysfs 的属性是驱动静态定义、带
+show/store 回调；debugfs 的值对象是本层代管的指针，没有回调。两者都不做文件系统，
+派发入口都是"按名 cat/echo"。
+
+- **表挂在全局**（24 格，名字上限 47 字节，拼成 `父/名` 完整路径）：名字装不下是
+  `-ENAMETOOLONG`（不截断，截断会让两个调试项撞名）；同名 `-EEXIST`；表满
+  `-ENOSPC`；父句柄必须是本表里的目录（外来指针记账但绝不解引用，父是值文件
+  `-ENOTDIR`）；空名/空值指针 `-EINVAL`。
+- **读格式按位宽**：u8/u16/u32/u64 十进制 `%u\n`/`%llu\n`，x8/x16/x32/x64 补零
+  十六进制（`%02x` / `%04x` / `%08x` / `%016llx`），bool `Y\n` / `N\n`。u64 走
+  格式化器新加的 `%ll` 分支（32 位目标上 64 位统计量是常态）。
+- **写**解析十进制或 `0x` 十六进制、容忍一个行尾换行；按位宽查溢出（u8 > 0xff
+  等 → `-ERANGE`，原值不动），非法字符/负号 `-EINVAL`；bool 只认 `y/Y/1` 与
+  `n/N/0`。
+- **`arkrtos_ldrv_debugfs_read/write()` 是本层的 cat/echo**：按 `mode` 判 `-EACCES`、
+  读/写目录 `-EISDIR`、名字不存在 `-ENOENT`；`debugfs_remove()` **递归**摘掉 `父`
+  与所有 `父/...` 子项（Linux 同口径），`debugfs_remove_recursive()` 同义。
+- **所有成功与失败都进账本** `arkrtos_ldrv_debugfs_stats()`（created/removed/dup/
+  full/nametoolong/badparent/badparam/stray/noent/eisdir）—— 驱动写错的证据不会
+  静默消失。
+- **不做** `debugfs_create_file`（要 `file_operations`/`seq_file`）、`blob`、
+  `regset32`、`str`、`devm_*`、`debugfs_lookup` —— 只做"最常用的一小撮"。
+
 ## 5 开关与构建
 
 - 开关：`ARKRTOS_USE_LINUX_DRV`，**默认 0**（`kernelsrc/include/arkrtos_features.h`
@@ -893,6 +931,40 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [SYSFS] leftover=1
 [SYSFS] after_read=-2
 [SYSFS] PASS
+[DBGFS] dir=1
+[DBGFS] count1=1
+[DBGFS] name0=1
+[DBGFS] dup=0
+[DBGFS] nested_name=1
+[DBGFS] stray=0
+[DBGFS] badparent=0
+[DBGFS] badparam=0
+[DBGFS] u32_len=11
+[DBGFS] u32_val=1
+[DBGFS] u64_len=20
+[DBGFS] u64_val=1
+[DBGFS] x8_val=1
+[DBGFS] x32_val=1
+[DBGFS] bool_Y=1
+[DBGFS] write=3
+[DBGFS] wrote=123
+[DBGFS] hex_write=4
+[DBGFS] hex_val=16
+[DBGFS] overflow=-34
+[DBGFS] invalid=-22
+[DBGFS] bool_clear=1
+[DBGFS] bool_val=0
+[DBGFS] eisdir=-21
+[DBGFS] noent=-2
+[DBGFS] missing2=-2
+[DBGFS] removed=0
+[DBGFS] stats=0
+[DBGFS] stats_dup=1
+[DBGFS] stats_stray=1
+[DBGFS] stats_badparent=1
+[DBGFS] stats_badparam=1
+[DBGFS] stats_eisdir=1
+[DBGFS] PASS
 ```
 
 读法：
@@ -982,6 +1054,13 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 | `[SYSFS] streq_nl=1` / `streq_2nl=0` | `sysfs_streq` 只容忍一个行尾换行 |
 | `[SYSFS] devm_rows=1` / `devm_after=0` / `teardown_count=0` | devm 组占一行，卸载回卷干净 |
 | `[SYSFS] leftover=1` / `after_read=-2` | 非 devm 属性卸载时被强摘并计数；之后不可达（不是静默泄漏） |
+| `[DBGFS] nested_name=1` / `dup=0` / `stray=0` | 父目录前缀真拼进完整路径；重名回 NULL；外来 dentry 句柄被拒 |
+| `[DBGFS] u32_val=1` / `u64_val=1` / `x32_val=1` / `bool_Y=1` | u* 十进制、u64 用满 64 位、x32 补零十六进制、bool 读 `Y` |
+| `[DBGFS] write=3` / `hex_write=4` / `hex_val=16` | 写返回 count；十进制与 `0x` 前缀都解析，值真落进指针 |
+| `[DBGFS] overflow=-34` / `invalid=-22` / `bool_val=0` | 超位宽 `-ERANGE`、非法字符 `-EINVAL`、bool 写 `n` 清零 |
+| `[DBGFS] eisdir=-21` / `noent=-2` / `missing2=-2` | 目录读写 `-EISDIR`；读/写不存在名字 `-ENOENT` |
+| `[DBGFS] removed=0` | `debugfs_remove` 递归摘掉目录与 `sub/leaf`、`sub/deep` 全部子项 |
+| `[DBGFS] stats_dup=1` / `stats_stray=1` / `stats_badparent=1` / `stats_badparam=1` / `stats_eisdir=1` | 五类失败各记一笔账：驱动写错的证据不会静默消失 |
 
 ## 7 门禁 `tools/ldrv_gate.py`
 
@@ -989,7 +1068,7 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 
 1. **关档零符号**：`LDRV=0` 构建后 `arm-none-eabi-nm` 查不到任何 shim 符号；
 2. **开关一致**：`features.h` 默认 0 与 `Kconfig.features` 同名项同时存在；
-3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：906 条断言，覆盖 arena
+3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：1014 条断言，覆盖 arena
    （首次适配/拆分/前后合并/耗尽/复用清零）、devres（登记/逆序回卷/表满/外部指针
    拒绝）、设备树（存在/缺失/长度不足/index/bool/整串 compatible/name 兜底）、
    platform（重名/表满/无 probe/匹配与探测/探测失败记账/资源与 IRQ/注销）、gpiolib
@@ -1029,7 +1108,10 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
    `-EEXIST`、只摘自己、建组中途表满整组回卷且回卷后不可达；派发的 show 长度/
    内容/store 错误传播/`-EACCES`/`-EIO`/`-ENOENT`/短缓冲截断；`sysfs_emit` 一页
    截断与 NUL、`emit_at` 三个越界位；`streq` 六种组合；devm 组登记/重复/表满/
-   卸载回卷；非 devm 属性卸载被丢弃并计数）、
+   卸载回卷；非 devm 属性卸载被丢弃并计数）、**debugfs**（目录与父前缀拼路径、
+   重名/外来句柄/父非目录/空参数分别记账、u8..u64 十进制与 x8..x64 补零十六进制
+   读、bool `Y`/`N`、十进制与 `0x` 写与一个行尾换行、按位宽 `-ERANGE`、目录读写
+   `-EISDIR`、`-ENOENT`、`-EACCES`、递归摘除、stats 账本、表满与 reset 清空）、
    `printf`（`%08x`/`%08lx`/`%-8s`/`%08d` 符号位/
    `%p`/`%%`/行尾只补一个换行）；
 4. **QEMU 逐行对账**：5 路探测基址从 `board/imx6ull_100ask/arkrtos_board.c` 的
@@ -1040,12 +1122,13 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
    行（`heap_used=440 peak=480 devres=10`）、15 行 `[GPIOD]` + 11 行 `[REGMAP]` +
    14 行 `[PINCTRL]` + 16 行 `[DMA]` + 17 行 `[SG]` + 29 行 `[DMAPOOL]` +
    21 行 `[DMAMASK]` + 9 行 `[GPIOARR]` + 9 行 `[DEBOUNCE]` + 10 行 `[HOG]` +
-   7 行 `[IRQSHARE]` + 11 行 `[IRQTHREAD]` + 19 行 `[CLK]` + 49 行 `[SYSFS]`
-   读数与十五个 `PASS`
+   7 行 `[IRQSHARE]` + 11 行 `[IRQTHREAD]` + 19 行 `[CLK]` + 49 行 `[SYSFS]` +
+   34 行 `[DBGFS]`
+   读数与十六个 `PASS`
    （`[DMA]` 那段多一行 `mask_noptr`），且不得出现
    `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`。
 
-门禁自带 `self_check()`：合成一份好日志必须全过；101 类坏日志（缺 `[LDRV] PASS`、
+门禁自带 `self_check()`：合成一份好日志必须全过；119 类坏日志（缺 `[LDRV] PASS`、
 基址错、探测数错、devres 未回卷、heap 数错、errno 错、编号边界错、GPIO 中断号丢失、
 bank1 借用 bank0 的合并号、最后一线不加偏移、probe 摘要漏 `irq=`、
 负向 rc 错、漏进 `FAIL`、漏进 `A7 FATAL`、gpiod 中断号映射丢失、gpiod noent 错、
@@ -1074,6 +1157,12 @@ gpiod 请求泄漏、缺 `[GPIOD] PASS`、regmap 越界放行、regmap 读到缓
    sysfs emit 不按页截断、sysfs emit_at 越界照写、sysfs streq 多吃一个换行、
    sysfs devm 登记泄漏、sysfs 遗留属性不计数、sysfs 卸载后仍可达、
    缺 `[SYSFS] PASS`、
+   debugfs 重名目录照建、debugfs 父前缀丢失、debugfs 外来句柄照用、
+   debugfs 父非目录照建、debugfs 空值指针放行、debugfs u32 格式错、
+   debugfs u64 截成 32 位、debugfs x32 不补零、debugfs bool 读非 Y/N、
+   debugfs `0x` 前缀丢失、debugfs 溢出放行、debugfs 非法值放行、
+   debugfs bool 清错、debugfs 目录可读、debugfs remove 不递归、
+   debugfs 外来句柄不计数、debugfs stats 不记、缺 `[DBGFS] PASS`、
    缺 `[IRQSHARE]`/`[IRQTHREAD] PASS`）必须各自被抓到
    —— 判据退化了要当场暴露。
 

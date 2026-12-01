@@ -57,6 +57,7 @@
 #include <linux/interrupt.h>
 #include <linux/clk.h>
 #include <linux/sysfs.h>
+#include <linux/debugfs.h>
 
 /* 内核中断账本用到的临界区：宿主上是空的（单线程） */
 uint32 arkrtos_port_enter_critical(void) { return 0u; }
@@ -1286,6 +1287,18 @@ static void test_printf(void)
     g_con[0] = '\0';
     arkrtos_ldrv_printf("%ld %lu", (long)-42, (unsigned long)42u);
     ck(strcmp(g_con, "-42 42\n") == 0, "%ld %lu");
+
+    g_con[0] = '\0';
+    arkrtos_ldrv_printf("%llu", (unsigned long long)1234605616436508552ull);
+    ck(strcmp(g_con, "1234605616436508552\n") == 0, "%llu wide decimal");
+
+    g_con[0] = '\0';
+    arkrtos_ldrv_printf("%016llx", (unsigned long long)0x0011223344556677ull);
+    ck(strcmp(g_con, "0011223344556677\n") == 0, "%016llx wide hex");
+
+    g_con[0] = '\0';
+    arkrtos_ldrv_printf("%lld", (long long)-9000000000ll);
+    ck(strcmp(g_con, "-9000000000\n") == 0, "%lld negative wide");
 
     g_con[0] = '\0';
     arkrtos_ldrv_printf("%p", (void *)0x1234);
@@ -3101,6 +3114,215 @@ static void test_sysfs(void)
     CK_EQ(arkrtos_ldrv_sysfs_count(&dev), 0u, "final teardown clears the table");
 }
 
+/* ------------------------------------------------------------------
+ * debugfs：值表登记与按名读写（没有 /sys/kernel/debug）
+ * ------------------------------------------------------------------ */
+static void test_debugfs(void)
+{
+    struct dentry *dir;
+    struct dentry *d2;
+    struct dentry *v8;
+    struct dentry *v16;
+    struct dentry *v32;
+    struct dentry *v64;
+    struct dentry *xb8;
+    struct dentry *xb16;
+    struct dentry *xb32;
+    struct dentry *xb64;
+    struct dentry *bl;
+    struct dentry *ro;
+    struct dentry *wo;
+    static u8   u8v   = 7u;
+    static u16  u16v  = 0x1234u;
+    static u32  u32v  = 4000000000u;
+    static u64  u64v  = 0x1122334455667788ull;
+    static u8   x8v   = 0xabu;
+    static u16  x16v  = 0xbeefu;
+    static u32  x32v  = 0xdeadbeefu;
+    static u64  x64v  = 0x0011223344556677ull;
+    static bool bv    = 1;
+    char buf[64];
+    arkrtos_ldrv_debugfs_stats_t st;
+    int n;
+
+    CK_EQ(arkrtos_ldrv_reset(), 0, "reset before debugfs tests");
+
+    /* --- ① 建目录、嵌套、重名、外来句柄、父非目录、坏参数 --- */
+    dir = debugfs_create_dir("dbg", (struct dentry *)0);
+    ck(dir != (struct dentry *)0, "create root debugfs dir");
+    CK_EQ(arkrtos_ldrv_debugfs_count(), 1u, "one entry after root dir");
+    ck(st_eq(arkrtos_ldrv_debugfs_name(0u), "dbg"), "root dir name");
+
+    ck(debugfs_create_dir("dbg", (struct dentry *)0) == (struct dentry *)0,
+       "duplicate dir -> NULL");
+    v32 = debugfs_create_u32("count", 0644, dir, &u32v);
+    ck(v32 != (struct dentry *)0, "create nested u32");
+    ck(st_eq(arkrtos_ldrv_debugfs_name(1u), "dbg/count"),
+       "parent prefix joined with '/'");
+
+    /* 外来 dentry：不是本表里的句柄 → 拒绝并记账 */
+    ck(debugfs_create_u32("evil", 0644, (struct dentry *)&st, &u32v) ==
+           (struct dentry *)0, "foreign parent handle -> NULL");
+    /* 父不是目录（是个值文件）→ -ENOTDIR 口径 */
+    ck(debugfs_create_u32("under-val", 0644, v32, &u32v) ==
+           (struct dentry *)0, "parent that is a value file -> NULL");
+    /* 坏参数：空名、空值指针 */
+    ck(debugfs_create_u32("", 0644, dir, &u32v) == (struct dentry *)0,
+       "empty name -> NULL");
+    ck(debugfs_create_u32("noval", 0644, dir, (u32 *)0) ==
+           (struct dentry *)0, "NULL value pointer -> NULL");
+
+    /* --- ② 各值类型的读格式 --- */
+    v8  = debugfs_create_u8("u8", 0644, dir, &u8v);
+    v16 = debugfs_create_u16("u16", 0644, dir, &u16v);
+    v64 = debugfs_create_u64("u64", 0644, dir, &u64v);
+    xb8 = debugfs_create_x8("x8", 0644, dir, &x8v);
+    xb16 = debugfs_create_x16("x16", 0644, dir, &x16v);
+    xb32 = debugfs_create_x32("x32", 0644, dir, &x32v);
+    xb64 = debugfs_create_x64("x64", 0644, dir, &x64v);
+    bl = debugfs_create_bool("bool", 0644, dir, &bv);
+    ck(v8 && v16 && v64 && xb8 && xb16 && xb32 && xb64 && bl,
+       "value files created");
+
+    n = arkrtos_ldrv_debugfs_read("dbg/u8", buf, sizeof(buf));
+    CK_EQ(n, 2, "u8 read length");
+    ck(st_eq(buf, "7\n"), "u8 read is decimal");
+    n = arkrtos_ldrv_debugfs_read("dbg/u16", buf, sizeof(buf));
+    CK_EQ(n, 5, "u16 read length");
+    ck(st_eq(buf, "4660\n"), "u16 read is decimal");
+    n = arkrtos_ldrv_debugfs_read("dbg/count", buf, sizeof(buf));
+    CK_EQ(n, 11, "u32 read length");
+    ck(st_eq(buf, "4000000000\n"), "u32 read is decimal");
+    n = arkrtos_ldrv_debugfs_read("dbg/u64", buf, sizeof(buf));
+    CK_EQ(n, 20, "u64 read length");
+    ck(st_eq(buf, "1234605616436508552\n"), "u64 read uses 64 bits");
+    n = arkrtos_ldrv_debugfs_read("dbg/x8", buf, sizeof(buf));
+    CK_EQ(n, 3, "x8 read length");
+    ck(st_eq(buf, "ab\n"), "x8 read is zero-padded hex");
+    n = arkrtos_ldrv_debugfs_read("dbg/x16", buf, sizeof(buf));
+    CK_EQ(n, 5, "x16 read length");
+    ck(st_eq(buf, "beef\n"), "x16 read is zero-padded hex");
+    n = arkrtos_ldrv_debugfs_read("dbg/x32", buf, sizeof(buf));
+    CK_EQ(n, 9, "x32 read length");
+    ck(st_eq(buf, "deadbeef\n"), "x32 read is zero-padded hex");
+    n = arkrtos_ldrv_debugfs_read("dbg/x64", buf, sizeof(buf));
+    CK_EQ(n, 17, "x64 read length");
+    ck(st_eq(buf, "0011223344556677\n"), "x64 read is zero-padded hex");
+    n = arkrtos_ldrv_debugfs_read("dbg/bool", buf, sizeof(buf));
+    CK_EQ(n, 2, "bool read length");
+    ck(st_eq(buf, "Y\n"), "bool read is Y when set");
+    bv = 0;
+    n = arkrtos_ldrv_debugfs_read("dbg/bool", buf, sizeof(buf));
+    ck(st_eq(buf, "N\n"), "bool read is N when clear");
+
+    /* --- ③ 写：十进制、0x 前缀、换行容忍、溢出、非法 --- */
+    CK_EQ(arkrtos_ldrv_debugfs_write("dbg/count", "123", 3u), 3,
+          "write returns the count");
+    CK_EQ(u32v, 123u, "u32 stored");
+    CK_EQ(arkrtos_ldrv_debugfs_write("dbg/count", "0x10", 4u), 4,
+          "0x prefix accepted");
+    CK_EQ(u32v, 16u, "hex value stored");
+    CK_EQ(arkrtos_ldrv_debugfs_write("dbg/count", "42\n", 3u), 3,
+          "one trailing newline tolerated");
+    CK_EQ(u32v, 42u, "newline stripped before parse");
+    CK_EQ(arkrtos_ldrv_debugfs_write("dbg/u8", "256", 3u), -ERANGE,
+          "u8 overflow -> -ERANGE");
+    CK_EQ(u8v, 7u, "u8 unchanged after overflow");
+    CK_EQ(arkrtos_ldrv_debugfs_write("dbg/u16", "0x1ffff", 7u), -ERANGE,
+          "u16 overflow -> -ERANGE");
+    CK_EQ(arkrtos_ldrv_debugfs_write("dbg/count", "abc", 3u), -EINVAL,
+          "non-numeric -> -EINVAL");
+    CK_EQ(arkrtos_ldrv_debugfs_write("dbg/count", "-1", 2u), -EINVAL,
+          "negative -> -EINVAL");
+    CK_EQ(arkrtos_ldrv_debugfs_write("dbg/count", "", 0u), -EINVAL,
+          "empty write -> -EINVAL");
+    CK_EQ(arkrtos_ldrv_debugfs_write("dbg/bool", "n", 1u), 1, "bool write n");
+    CK_EQ(bv, 0u, "bool cleared by 'n'");
+    CK_EQ(arkrtos_ldrv_debugfs_write("dbg/bool", "Y", 1u), 1, "bool write Y");
+    CK_EQ(bv, 1u, "bool set by 'Y'");
+    CK_EQ(arkrtos_ldrv_debugfs_write("dbg/bool", "2", 1u), -EINVAL,
+          "illegal bool -> -EINVAL");
+
+    /* --- ④ 目录读写、权限、名字不存在、截断 --- */
+    CK_EQ(arkrtos_ldrv_debugfs_read("dbg", buf, sizeof(buf)), -EISDIR,
+          "read a directory -> -EISDIR");
+    CK_EQ(arkrtos_ldrv_debugfs_write("dbg", "1", 1u), -EISDIR,
+          "write a directory -> -EISDIR");
+    CK_EQ(arkrtos_ldrv_debugfs_read("dbg/nope", buf, sizeof(buf)), -ENOENT,
+          "unknown name read -> -ENOENT");
+    CK_EQ(arkrtos_ldrv_debugfs_write("dbg/nope", "1", 1u), -ENOENT,
+          "unknown name write -> -ENOENT");
+    CK_EQ(arkrtos_ldrv_debugfs_read("dbg/count", buf, 1u), -EINVAL,
+          "buffer too small -> -EINVAL");
+    n = arkrtos_ldrv_debugfs_read("dbg/count", buf, 3u);
+    CK_EQ(n, 2, "short buffer truncates visibly");
+    ck(st_eq(buf, "42"), "truncated read keeps the prefix");
+    ro = debugfs_create_u32("ro", 0444, dir, &u32v);
+    ck(ro != (struct dentry *)0, "read-only value created");
+    CK_EQ(arkrtos_ldrv_debugfs_write("dbg/ro", "1", 1u), -EACCES,
+          "write to mode 0444 -> -EACCES");
+    wo = debugfs_create_u32("wo", 0222, dir, &u32v);
+    ck(wo != (struct dentry *)0, "write-only value created");
+    CK_EQ(arkrtos_ldrv_debugfs_read("dbg/wo", buf, sizeof(buf)), -EACCES,
+          "read of mode 0222 -> -EACCES");
+
+    /* --- ⑤ 递归摘除：dir 连子目录一起没 --- */
+    d2 = debugfs_create_dir("sub", dir);
+    ck(d2 != (struct dentry *)0, "nested dir created");
+    ck(debugfs_create_u8("leaf", 0644, d2, &u8v) != (struct dentry *)0,
+       "leaf under nested dir");
+    ck(st_eq(arkrtos_ldrv_debugfs_name(arkrtos_ldrv_debugfs_count() - 1u),
+             "dbg/sub/leaf"), "deep path composed");
+    debugfs_remove((struct dentry *)0);            /* 幂等：NULL 容忍 */
+    debugfs_remove(dir);
+    CK_EQ(arkrtos_ldrv_debugfs_count(), 0u,
+          "remove drops the dir and every child recursively");
+    debugfs_remove_recursive((struct dentry *)0);  /* NULL 同样容忍 */
+
+    /* --- ⑥ stats 账本 --- */
+    CK_EQ(arkrtos_ldrv_debugfs_stats(&st), 0, "stats readable");
+    CK_EQ(st.dup, 1u, "stats: duplicate dir counted");
+    CK_EQ(st.stray, 1u, "stats: foreign handle counted");
+    CK_EQ(st.badparent, 1u, "stats: non-dir parent counted");
+    CK_EQ(st.badparam, 2u, "stats: two bad params counted");
+    CK_EQ(st.noent, 2u, "stats: two missing-name accesses counted");
+    CK_EQ(st.eisdir, 2u, "stats: two directory accesses counted");
+    ck(st.created > 0u, "stats: creations counted");
+    ck(st.removed > 0u, "stats: removals counted");
+    CK_EQ(arkrtos_ldrv_debugfs_stats((arkrtos_ldrv_debugfs_stats_t *)0),
+          ARKRTOS_LDRV_ERR_PARAM, "NULL stats out -> ERR_PARAM");
+
+    /* --- ⑦ 表满 --- */
+    {
+        u32 i;
+
+        for (i = 0u; i < ARK_DEBUGFS_MAX; i++) {
+            static char names[ARK_DEBUGFS_MAX][8];
+            char d = (char)('0' + (char)i);
+
+            names[i][0] = 'f';
+            names[i][1] = 'i';
+            names[i][2] = 'l';
+            names[i][3] = d;
+            names[i][4] = '\0';
+            ck(debugfs_create_dir(names[i], (struct dentry *)0) !=
+                   (struct dentry *)0, "fill one debugfs slot");
+        }
+        CK_EQ(arkrtos_ldrv_debugfs_count(), ARK_DEBUGFS_MAX,
+              "table is full");
+        ck(debugfs_create_dir("over", (struct dentry *)0) ==
+               (struct dentry *)0, "table full -> NULL");
+        CK_EQ(arkrtos_ldrv_debugfs_stats(&st), 0, "stats after full");
+        CK_EQ(st.full, 1u, "stats: full counted");
+    }
+
+    /* --- ⑧ reset 清空 --- */
+    CK_EQ(arkrtos_ldrv_reset(), 0, "reset clears the debugfs table");
+    CK_EQ(arkrtos_ldrv_debugfs_count(), 0u, "debugfs table empty after reset");
+    CK_EQ(arkrtos_ldrv_debugfs_stats(&st), 0, "stats readable after reset");
+    CK_EQ(st.created, 0u, "stats reset");
+}
+
 int main(void)
 {
     /* 输出不缓冲：用例中途崩掉时已经跑过的行不能陪着一块丢 —— 门禁要能
@@ -3123,6 +3345,7 @@ int main(void)
     test_dma_pool();
     test_clk();
     test_sysfs();
+    test_debugfs();
     test_printf();
     test_reset_semantics();
     test_irq();

@@ -301,6 +301,41 @@ int32 arkrtos_ldrv_sysfs_write(struct device *dev, const char *name,
  * 这些入口在卸载时会被强制扔掉（留着会指向已释放的驱动数据），但计数留下。 */
 uint32 arkrtos_ldrv_sysfs_leftover(void);
 
+/* ============================================================
+ * debugfs 值表的派发入口（**本层没有 /sys/kernel/debug**）
+ * @details 驱动侧用 `debugfs_create_u32("count", 0644, dir, &drv->count)`
+ *          这一族把「名字 + 位宽 + 读写格式」压在一次调用里；本层做的是这
+ *          张值表的语义（目录前缀、重名/表满/超长名/父非目录分别记账、
+ *          按位宽格式化、按 mode 判权限、溢出拒绝），不做文件系统本身。
+ *
+ *          `debugfs_read` 按位宽输出文本（u* 十进制、x8..x64 补零十六进制、
+ *          bool 输出 `Y\n`/`N\n`），返回拷贝长度；`len` 不够时可见地截断。
+ *          `debugfs_write` 解析十进制或 0x 十六进制、容忍一个行尾换行，溢出
+ *          -ERANGE、非法 -EINVAL、读目录 -EISDIR、名字不存在 -ENOENT、
+ *          无写权限 -EACCES。两者都是本层的 `cat`/`echo`，不做 VFS。
+ * ============================================================ */
+typedef struct {
+    uint32 created;      /* 成功登记次数 */
+    uint32 removed;      /* 成功摘除次数（含递归摘子项） */
+    uint32 dup;          /* 同名冲突次数（-EEXIST 口径） */
+    uint32 full;         /* 表满次数 */
+    uint32 nametoolong;  /* 路径超长次数 */
+    uint32 badparent;    /* 父句柄不是目录的次数 */
+    uint32 badparam;     /* 空名/值指针为空等参数错误次数 */
+    uint32 stray;        /* 外来（非本表）dentry 句柄次数 */
+    uint32 noent;        /* 按名读写时名字不存在次数 */
+    uint32 eisdir;       /* 对目录读写次数 */
+} arkrtos_ldrv_debugfs_stats_t;
+
+/* 表内条目数 / 第 idx 条的名字（越界返回 NULL）。 */
+uint32 arkrtos_ldrv_debugfs_count(void);
+const char *arkrtos_ldrv_debugfs_name(uint32 idx);
+/* 按名读/写一个值文件，返回长度或负 errno。 */
+int32 arkrtos_ldrv_debugfs_read(const char *name, char *buf, uint32 len);
+int32 arkrtos_ldrv_debugfs_write(const char *name, const char *buf, uint32 len);
+/* 读账本；out 为空返回 ARKRTOS_LDRV_ERR_PARAM。 */
+int32 arkrtos_ldrv_debugfs_stats(arkrtos_ldrv_debugfs_stats_t *out);
+
 #ifdef __cplusplus
 }
 #endif

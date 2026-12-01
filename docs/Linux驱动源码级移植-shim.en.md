@@ -33,13 +33,14 @@ not driver-body changes. What a driver actually needs from the kernel is:
 | Logging | `dev_err` / `printk` | minimal formatter (`%08x`, `%08lx`, `%-8s`) |
 | Clocks | `clk_get` / `clk_prepare_enable` / `clk_get_rate` | handle and depth here, rate and gating on the board (see 4.11) |
 | Attribute tables | `DEVICE_ATTR_RW` / `sysfs_create_group` / `sysfs_emit` | registry + group prefix + dispatch by name; no VFS (see 4.13) |
+| Debug value tables | `debugfs_create_u32` / `debugfs_create_bool` / `debugfs_remove` | value-pointer registry + per-width read/write by name; no file_operations (see 4.15) |
 
 ## 2 Composition
 
 ```
-kernelsrc/linuxshim/include/linux/      19 thin headers, all self-written (no Linux source)
+kernelsrc/linuxshim/include/linux/      20 thin headers, all self-written (no Linux source)
 kernelsrc/include/arkrtos_ldrv.h        Ark-side ledger and entry points
-kernelsrc/src/arkrtos_ldrv.c            ~4730 lines: arena/devres/DT/platform/gpiolib/gpiod/regmap/pinctrl/dma/clk/irq/printf/sysfs
+kernelsrc/src/arkrtos_ldrv.c            ~5300 lines: arena/devres/DT/platform/gpiolib/gpiod/regmap/pinctrl/dma/clk/irq/printf/sysfs/debugfs
 board/imx6ull_100ask/drvgpio_mxc.c     first Linux-style driver: i.MX6UL GPIO1..5 (board-level)
 
 **Why the chip driver is not under `kernelsrc/src/`**: every example Makefile picks up
@@ -156,10 +157,12 @@ side** (`pinctrl_register`/`pinctrl_desc`/`pinctrl_map` tables, which belong to 
 board and a specific IOMUX — the core only provides consumer semantics, see 4.5);
 regmap's
 register cache (regcache), `regmap_field`/`regmap_irq`/`regmap_bus`, I2C/SPI
-backends, `regmap_read_poll_timeout` (see 4.4); power management, `debugfs`;
-`sysfs` only for the **semantics of the attribute table** (registry, groups,
-dispatch, emit), not the filesystem — no inodes, dentries, `poll()`,
-`bin_attribute` or `is_visible()` (see 4.13); phandle / child-node traversal (1-cell `of_property_read_u32`
+backends, `regmap_read_poll_timeout` (see 4.4); power management; `sysfs` only
+for the **semantics of the attribute table** (registry, groups, dispatch, emit)
+and `debugfs` only for the **registration and read/write of values and
+directories**, neither being a filesystem — no inodes, dentries, `poll()`,
+`bin_attribute`, `is_visible()` or `file_operations` (see 4.13 / 4.15);
+phandle / child-node traversal (1-cell `of_property_read_u32`
 only); dynamic heap growth (a fixed 4 KB link-time arena, non-sleeping, `GFP_*`
 ignored).
 
@@ -691,6 +694,50 @@ libc (i686, `unsigned int`/`int`), the target links no libc at all. The widths c
 from `__SIZE_TYPE__`/`__PTRDIFF_TYPE__`, so both agree and the same test source
 runs in the host gate and on target.
 
+### 4.15 debugfs: value tables, not file_operations
+
+```c
+struct dentry *debugfs_create_dir  (const char *name, struct dentry *parent);
+struct dentry *debugfs_create_u8 / u16 / u32 / u64(name, mode, parent, value);
+struct dentry *debugfs_create_x8 / x16 / x32 / x64(name, mode, parent, value);
+struct dentry *debugfs_create_bool (name, mode, parent, bool *value);
+void debugfs_remove           (struct dentry *dentry);
+void debugfs_remove_recursive (struct dentry *dentry);
+```
+
+`debugfs_create_u32("count", 0644, dir, &drv->count)` folds "name + width + read/
+write format" into a **single call** with no callback, so this layer can be a
+faithful small implementation: the value pointer goes into a table and reads/
+writes format by width. Division of labour with sysfs: sysfs attributes are
+statically defined by the driver with show/store callbacks; debugfs values are
+pointers the layer owns, with no callback. Neither is a filesystem; both dispatch
+by name ("cat"/"echo").
+
+- **The table is global** (24 slots, 47-byte name limit, composed into a full
+  `parent/name` path): a name that does not fit is `-ENAMETOOLONG` (never
+  truncated — truncation would let two debug entries collide); same name
+  `-EEXIST`; table full `-ENOSPC`; the parent handle must be a directory in this
+  table (a foreign pointer is counted but never dereferenced, a value-file parent
+  is `-ENOTDIR`); empty name / NULL value pointer `-EINVAL`.
+- **Read format by width**: u8/u16/u32/u64 decimal `%u\n`/`%llu\n`,
+  x8/x16/x32/x64 zero-padded hex (`%02x` / `%04x` / `%08x` / `%016llx`), bool
+  `Y\n` / `N\n`. u64 goes through the new `%ll` branch of the formatter (64-bit
+  counters are the norm on 32-bit targets).
+- **Write** parses decimal or `0x` hex and tolerates one trailing newline; it
+  checks the width (u8 > 0xff etc. → `-ERANGE`, value untouched), rejects
+  non-digits/negatives with `-EINVAL`; bool accepts only `y/Y/1` and `n/N/0`.
+- **`arkrtos_ldrv_debugfs_read/write()` is the layer's cat/echo**: mode-checked
+  `-EACCES`, reading/writing a directory `-EISDIR`, unknown name `-ENOENT`;
+  `debugfs_remove()` **recurses** over `parent` and every `parent/...` child
+  (Linux semantics), `debugfs_remove_recursive()` is the same.
+- **Every success and failure is recorded** in
+  `arkrtos_ldrv_debugfs_stats()` (created/removed/dup/full/nametoolong/badparent/
+  badparam/stray/noent/eisdir) — evidence of a driver mistake never disappears
+  silently.
+- **Not done**: `debugfs_create_file` (needs `file_operations`/`seq_file`),
+  `blob`, `regset32`, `str`, `devm_*`, `debugfs_lookup` — only the most common
+  handful.
+
 ## 5 Switch and build
 
 `ARKRTOS_USE_LINUX_DRV`, default **0** (`arkrtos_features.h` + `Kconfig.features`).
@@ -995,14 +1042,27 @@ show page-bounded emit and an out-of-range offset writing nothing;
 `devm_after=0`/`teardown_count=0` show a clean devm rollback; and
 `leftover=1`/`after_read=-2` show a non-devm attribute force-dropped and counted,
 unreachable afterwards.
+In `[DBGFS]`, `nested_name=1`/`dup=0`/`stray=0` show the parent prefix really
+lands in the full path, a duplicate dir returns NULL, and a foreign dentry handle
+is rejected; `u32_val=1`/`u64_val=1`/`x32_val=1`/`bool_Y=1` show decimal u*
+reads, u64 using all 64 bits, zero-padded hex x32, and `Y` for bool;
+`write=3`/`hex_write=4`/`hex_val=16` show both decimal and `0x` writes parse and
+the value lands in the pointer; `overflow=-34`/`invalid=-22`/`bool_val=0` show
+per-width `-ERANGE`, `-EINVAL` on junk, and bool cleared by `n`;
+`eisdir=-21`/`noent=-2`/`missing2=-2` show `-EISDIR` on a directory and
+`-ENOENT` on unknown names for both read and write; `removed=0` shows
+`debugfs_remove` recurses through `sub/leaf` and `sub/deep`; and
+`stats_dup=1`/`stats_stray=1`/`stats_badparent=1`/`stats_badparam=1`/
+`stats_eisdir=1` show every failure class is counted (a driver mistake is never
+silent).
 
 ## 7 Gate `tools/ldrv_gate.py`
 
 Four parts, all required: (1) `LDRV=0` has **zero** shim symbols under `nm`;
 (2) switch default 0 consistent between `features.h` and `Kconfig`; (3) host test
-`test_ldrv_host.c` — **906** assertions across arena/devres/device-tree/platform/
+`test_ldrv_host.c` — **1014** assertions across arena/devres/device-tree/platform/
 gpiolib/gpiod/interrupt/printf/regmap/pinctrl/dma/scatterlist/dma-pool/dma-mask/
-clk/sysfs/gpiod-array/shared-irq/threaded-irq; (4) QEMU line-by-line reconciliation — 5 controller bases derived
+clk/sysfs/debugfs/gpiod-array/shared-irq/threaded-irq; (4) QEMU line-by-line reconciliation — 5 controller bases derived
 from `IMX6UL_GPIO_BASE(n)`/`IMX6UL_GPIO_NUM`, lines-per-controller from
 `MXC_GPIO_NR_LINES`, and the merged IRQ numbers from `IMX6UL_GPIO_IRQ(n)` (no
 hard-coded constants), with every `gpio_to_irq` expectation recomputed from that
@@ -1011,11 +1071,11 @@ plus the negative probe `rc=-5`,
 gpiolib readouts, the `heap_used=440 peak=480 devres=10` ledger, 15 `[GPIOD]` +
 11 `[REGMAP]` + 14 `[PINCTRL]` + 16 `[DMA]` + 17 `[SG]` + 29 `[DMAPOOL]` +
 21 `[DMAMASK]` + 9 `[GPIOARR]` + 9 `[DEBOUNCE]` + 10 `[HOG]` + 7 `[IRQSHARE]` +
-11 `[IRQTHREAD]` + 19 `[CLK]` + 49 `[SYSFS]` readouts and all fifteen `PASS`
-lines,
+11 `[IRQTHREAD]` + 19 `[CLK]` + 49 `[SYSFS]` + 34 `[DBGFS]` readouts and all
+sixteen `PASS` lines,
 with no
 `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`. The gate carries a `self_check()` that
-fails if any of 101 bad-log mutations goes uncaught (including an unwound-less
+fails if any of 119 bad-log mutations goes uncaught (including an unwound-less
 partial array, a faked debounce without a hook, a hog with lines left behind, a
 chip that failed to roll back, a non-inverted active-low hog, a shared fan-out
 that stops at the first `IRQ_NONE`, a line detached too early or leaked after the
@@ -1044,7 +1104,12 @@ read-only attribute writable, a write-only attribute readable, a missing store
 succeeding silently, an unbounded `sysfs_emit`, an out-of-range `sysfs_emit_at`
 writing anyway, a `sysfs_streq` eating two newlines, a leaked devm sysfs row, an
 uncounted leftover attribute, or a leftover still reachable after teardown, or a
-missing `[CLK]`/`[SYSFS] PASS`). It registers as `ci_gate`'s `ldrv` item.
+a debugfs feature that accepted a duplicate dir / a foreign handle / a non-dir
+parent / a NULL value / a wrong u32 value / a truncated u64 / an unpadded x32 / a
+non-Y/N bool / a lost `0x` prefix / an allowed overflow / an accepted bad value /
+wrongly-cleared bool / a readable directory / a non-recursive remove / uncounted
+stray or stats / a missing `[DBGFS] PASS`, missing `[CLK]`/`[SYSFS]`/`[DBGFS]`
+`PASS`). It registers as `ci_gate`'s `ldrv` item.
 
 A second gate, **`tools/hw_decoupling_gate.py`** (`hw-decoupling` in `ci_gate`),
 checks that no chip driver lives in the kernel core: after stripping

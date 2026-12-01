@@ -36,6 +36,7 @@
 #include <linux/pinctrl/consumer.h>
 #include <linux/dma-mapping.h>
 #include <linux/sysfs.h>
+#include <linux/debugfs.h>
 #include "arkrtos_irq.h"
 #include "arkrtos_hal.h"     /* ARKRTOS_ENTER_CRITICAL：下半部泵的出队要跟 IRQ 入队互斥 */
 #include <stdarg.h>
@@ -45,6 +46,10 @@ static uint32 s_devices_used(void);
 /* 属性表的卸载在 devres 回卷里最先跑，实现放在文末第十节（同 pool 的做法）。 */
 static void ldrv_sysfs_release(struct device *dev);
 static void ldrv_sysfs_forced_clear(void);
+/* debugfs 的表在 reset() 里清空（全局表，不属于任何设备）。 */
+static void ldrv_debugfs_clear_all(void);
+/* debugfs 的递归摘除要用前缀判定，定义在节末，先声明。 */
+static int32 ldrv_str_prefix(const char *name, const char *prefix, uint32 plen);
 
 /* ============================================================
  * 一、控制台：printf 与钩子
@@ -134,6 +139,39 @@ static uint32 ldrv_utoa(char *buf, uint32 cap, arkrtos_uptr_t v,
     while (v != 0u && n < sizeof(tmp)) {
         tmp[n++] = digits[(uint32)(v % base)];
         v /= base;
+    }
+    while (i < n && (i + 1u) < cap) {
+        buf[i] = tmp[n - 1u - i];
+        i++;
+    }
+    buf[i] = '\0';
+    return i;
+}
+
+/* 64 位版：`%llu`/`%llx` 与 `debugfs_create_u64/x64` 都要它。与 32 位版同
+ * 口径（不补零、缓冲区不足截断、cap 含 NUL），只是余数用 64 位除。 */
+static uint32 ldrv_utoa64(char *buf, uint32 cap, u64 v, uint32 base,
+                          int32 uppercase)
+{
+    char tmp[24];
+    uint32 n = 0u;
+    uint32 i = 0u;
+    const char *digits = uppercase ? "0123456789ABCDEF" : "0123456789abcdef";
+
+    if (!buf || cap < 2u || base < 2u || base > 16u) {
+        if (buf && cap > 0u) {
+            buf[0] = '\0';
+        }
+        return 0u;
+    }
+    if (v == 0u) {
+        buf[0] = '0';
+        buf[1] = '\0';
+        return 1u;
+    }
+    while (v != 0u && n < sizeof(tmp)) {
+        tmp[n++] = digits[(uint32)(v % (u64)base)];
+        v /= (u64)base;
     }
     while (i < n && (i + 1u) < cap) {
         buf[i] = tmp[n - 1u - i];
@@ -257,6 +295,49 @@ static void ldrv_vformat(const char *fmt, va_list ap)
             break;
         case 'l':
             fmt++;
+            if (*fmt == 'l') {
+                /* `%lld/%llu/%llx/%llX`：64 位统计量在 32 位目标上是常态
+                 * （`debugfs_create_u64` 的读法就是 `%llu\n`）。 */
+                u64 v64;
+                long long s64;
+
+                fmt++;
+                if (!*fmt) {
+                    ldrv_putc('%');
+                    ldrv_putc('l');
+                    ldrv_putc('l');
+                    return;
+                }
+                if (*fmt == 'd' || *fmt == 'i') {
+                    s64 = va_arg(ap, long long);
+                    if (s64 < 0) {
+                        sign[0] = '-';
+                        ldrv_utoa64(buf, sizeof(buf),
+                                    (u64)(0u - (unsigned long long)s64), 10u, 0);
+                    } else {
+                        ldrv_utoa64(buf, sizeof(buf), (u64)s64, 10u, 0);
+                    }
+                    ldrv_emit_padded(sign, buf, width, zpad, left);
+                } else if (*fmt == 'u') {
+                    v64 = (u64)va_arg(ap, unsigned long long);
+                    ldrv_utoa64(buf, sizeof(buf), v64, 10u, 0);
+                    ldrv_emit_padded(0, buf, width, zpad, left);
+                } else if (*fmt == 'x') {
+                    v64 = (u64)va_arg(ap, unsigned long long);
+                    ldrv_utoa64(buf, sizeof(buf), v64, 16u, 0);
+                    ldrv_emit_padded(0, buf, width, zpad, left);
+                } else if (*fmt == 'X') {
+                    v64 = (u64)va_arg(ap, unsigned long long);
+                    ldrv_utoa64(buf, sizeof(buf), v64, 16u, 1);
+                    ldrv_emit_padded(0, buf, width, zpad, left);
+                } else {
+                    ldrv_putc('%');
+                    ldrv_putc('l');
+                    ldrv_putc('l');
+                    ldrv_putc(*fmt);
+                }
+                break;
+            }
             if (!*fmt) {
                 ldrv_putc('%');
                 ldrv_putc('l');
@@ -408,6 +489,7 @@ int32 arkrtos_ldrv_reset(void)
     s_console = (arkrtos_ldrv_console_fn)0;
     ldrv_pool_forced_clear();
     ldrv_sysfs_forced_clear();
+    ldrv_debugfs_clear_all();
     return ARKRTOS_LDRV_OK;
 }
 
@@ -4726,6 +4808,599 @@ bool sysfs_streq(const char *s1, const char *s2)
         return true;
     }
     return false;
+}
+
+/* ============================================================
+ * 十一、debugfs：调试项登记与按名读写（本层没有 /sys/kernel/debug）
+ *
+ *          debugfs 是驱动挂"调试用内部量"的地方：计数、开关、状态。Linux 的
+ *          `debugfs_create_u32("count", 0644, dir, &drv->count)` 这一族把
+ *          「名字 + 位宽 + 读写格式」压在**一次调用**里，驱动不用写任何回调
+ *          —— 所以本层也能做一个忠实的小实现：值指针存进表，读写按位宽
+ *          格式化。
+ *
+ *          与 sysfs 的分工：sysfs 的属性对象是驱动静态定义、带 show/store
+ *          回调；debugfs 的值对象是本层代管的指针，没有回调。两者都不做
+ *          文件系统，派发入口都是"按名 cat/echo"。
+ * ============================================================ */
+
+/* 条目种类。DIR 是容器，其余是值文件；`data` 对 DIR 为空。 */
+#define LDRV_DBG_DIR 0u
+#define LDRV_DBG_U8  1u
+#define LDRV_DBG_U16 2u
+#define LDRV_DBG_U32 3u
+#define LDRV_DBG_U64 4u
+#define LDRV_DBG_X8  5u
+#define LDRV_DBG_X16 6u
+#define LDRV_DBG_X32 7u
+#define LDRV_DBG_X64 8u
+#define LDRV_DBG_BOOL 9u
+
+/* 不透明句柄的实布局：`priv` 指回条目自身（也用于外部指针的归属校验）。 */
+struct dentry {
+    void *priv;
+};
+
+struct ldrv_debugfs_entry {
+    struct dentry h;
+    char          name[ARK_DEBUGFS_NAME_MAX];
+    u8            kind;
+    u16           mode;
+    void         *data;
+};
+
+static struct ldrv_debugfs_entry s_dbg[ARK_DEBUGFS_MAX];
+static uint32 s_dbg_used;
+static arkrtos_ldrv_debugfs_stats_t s_dbg_stats;
+/* 读写格式化用的页（Linux 的 debugfs 读写也是一页）。 */
+static char s_dbg_page[ARK_SYSFS_PAGE_SIZE];
+
+static void ldrv_dbg_clear_entry(struct ldrv_debugfs_entry *e)
+{
+    uint32 i;
+
+    e->h.priv = (void *)0;
+    e->kind = 0u;
+    e->mode = 0u;
+    e->data = (void *)0;
+    for (i = 0u; i < ARK_DEBUGFS_NAME_MAX; i++) {
+        e->name[i] = '\0';
+    }
+}
+
+static void ldrv_debugfs_clear_all(void)
+{
+    uint32 i;
+
+    for (i = 0u; i < ARK_DEBUGFS_MAX; i++) {
+        ldrv_dbg_clear_entry(&s_dbg[i]);
+    }
+    s_dbg_used = 0u;
+    s_dbg_stats.created = 0u;
+    s_dbg_stats.removed = 0u;
+    s_dbg_stats.dup = 0u;
+    s_dbg_stats.full = 0u;
+    s_dbg_stats.nametoolong = 0u;
+    s_dbg_stats.badparent = 0u;
+    s_dbg_stats.badparam = 0u;
+    s_dbg_stats.stray = 0u;
+    s_dbg_stats.noent = 0u;
+    s_dbg_stats.eisdir = 0u;
+}
+
+static int32 ldrv_dbg_find(const char *name)
+{
+    uint32 i;
+
+    if (!name) {
+        return -1;
+    }
+    for (i = 0u; i < s_dbg_used; i++) {
+        if (ldrv_str_same(s_dbg[i].name, name)) {
+            return (int32)i;
+        }
+    }
+    return -1;
+}
+
+/* 外部 dentry 指针的归属校验：只认本表内的句柄（驱动存了一个野指针时
+ * 不能凭它去读任意内存）。 */
+static struct ldrv_debugfs_entry *ldrv_dbg_owned(struct dentry *d)
+{
+    uint32 i;
+
+    if (!d) {
+        return (struct ldrv_debugfs_entry *)0;
+    }
+    for (i = 0u; i < s_dbg_used; i++) {
+        if (&s_dbg[i].h == d) {
+            return &s_dbg[i];
+        }
+    }
+    return (struct ldrv_debugfs_entry *)0;
+}
+
+/* 拼完整路径：父名 + "/" + name。父不是目录 -ENOTDIR；装不下
+ * -ENAMETOOLONG（不截断：截断会让两个调试项撞名）。 */
+static int32 ldrv_dbg_compose(const struct dentry *parent, const char *name,
+                              char *out)
+{
+    uint32 n = 0u;
+    uint32 i;
+
+    if (!name || name[0] == '\0' || !out) {
+        return -EINVAL;
+    }
+    if (parent) {
+        const struct ldrv_debugfs_entry *pe;
+
+        pe = ldrv_dbg_owned((struct dentry *)parent);
+        if (!pe) {
+            return -EINVAL;
+        }
+        if (pe->kind != LDRV_DBG_DIR) {
+            return -ENOTDIR;
+        }
+        i = 0u;
+        while (pe->name[i]) {
+            if ((n + 1u) >= ARK_DEBUGFS_NAME_MAX) {
+                return -ENAMETOOLONG;
+            }
+            out[n++] = pe->name[i++];
+        }
+        if ((n + 1u) >= ARK_DEBUGFS_NAME_MAX) {
+            return -ENAMETOOLONG;
+        }
+        out[n++] = '/';
+    }
+    i = 0u;
+    while (name[i]) {
+        if ((n + 1u) >= ARK_DEBUGFS_NAME_MAX) {
+            return -ENAMETOOLONG;
+        }
+        out[n++] = name[i++];
+    }
+    out[n] = '\0';
+    return 0;
+}
+
+/* 公共创建路径：所有 `debugfs_create_*` 都走这里，失败原因进 stats，
+ * 驱动侧只看到 NULL（与 Linux 的 `if (!d)` 同写法）。 */
+static struct dentry *ldrv_dbg_add(u8 kind, u16 mode, const char *name,
+                                   struct dentry *parent, void *data)
+{
+    char full[ARK_DEBUGFS_NAME_MAX];
+    int32 rc;
+    struct ldrv_debugfs_entry *e;
+
+    if (!name || name[0] == '\0') {
+        s_dbg_stats.badparam++;
+        return (struct dentry *)0;
+    }
+    if ((kind != LDRV_DBG_DIR) && (!data)) {
+        s_dbg_stats.badparam++;
+        return (struct dentry *)0;
+    }
+    if (parent && (!ldrv_dbg_owned(parent))) {
+        s_dbg_stats.stray++;
+        return (struct dentry *)0;
+    }
+    rc = ldrv_dbg_compose(parent, name, full);
+    if (rc == -ENOTDIR) {
+        s_dbg_stats.badparent++;
+        return (struct dentry *)0;
+    }
+    if (rc == -ENAMETOOLONG) {
+        s_dbg_stats.nametoolong++;
+        return (struct dentry *)0;
+    }
+    if (rc != 0) {
+        s_dbg_stats.badparam++;
+        return (struct dentry *)0;
+    }
+    if (s_dbg_used >= ARK_DEBUGFS_MAX) {
+        s_dbg_stats.full++;
+        return (struct dentry *)0;
+    }
+    if (ldrv_dbg_find(full) >= 0) {
+        s_dbg_stats.dup++;
+        return (struct dentry *)0;
+    }
+    e = &s_dbg[s_dbg_used];
+    ldrv_dbg_clear_entry(e);
+    (void)ldrv_str_copy(e->name, ARK_DEBUGFS_NAME_MAX, full);
+    e->kind = kind;
+    /* Linux：mode 为 0 时按 0600 处理（debugfs 的默认）。 */
+    e->mode = (mode == 0u) ? (u16)0600 : mode;
+    e->data = data;
+    e->h.priv = e;
+    s_dbg_used++;
+    s_dbg_stats.created++;
+    return &e->h;
+}
+
+struct dentry *debugfs_create_dir(const char *name, struct dentry *parent)
+{
+    return ldrv_dbg_add(LDRV_DBG_DIR, 0755u, name, parent, (void *)0);
+}
+
+struct dentry *debugfs_create_u8(const char *name, u16 mode,
+                                 struct dentry *parent, u8 *value)
+{
+    return ldrv_dbg_add(LDRV_DBG_U8, mode, name, parent, (void *)value);
+}
+
+struct dentry *debugfs_create_u16(const char *name, u16 mode,
+                                  struct dentry *parent, u16 *value)
+{
+    return ldrv_dbg_add(LDRV_DBG_U16, mode, name, parent, (void *)value);
+}
+
+struct dentry *debugfs_create_u32(const char *name, u16 mode,
+                                  struct dentry *parent, u32 *value)
+{
+    return ldrv_dbg_add(LDRV_DBG_U32, mode, name, parent, (void *)value);
+}
+
+struct dentry *debugfs_create_u64(const char *name, u16 mode,
+                                  struct dentry *parent, u64 *value)
+{
+    return ldrv_dbg_add(LDRV_DBG_U64, mode, name, parent, (void *)value);
+}
+
+struct dentry *debugfs_create_x8(const char *name, u16 mode,
+                                 struct dentry *parent, u8 *value)
+{
+    return ldrv_dbg_add(LDRV_DBG_X8, mode, name, parent, (void *)value);
+}
+
+struct dentry *debugfs_create_x16(const char *name, u16 mode,
+                                  struct dentry *parent, u16 *value)
+{
+    return ldrv_dbg_add(LDRV_DBG_X16, mode, name, parent, (void *)value);
+}
+
+struct dentry *debugfs_create_x32(const char *name, u16 mode,
+                                  struct dentry *parent, u32 *value)
+{
+    return ldrv_dbg_add(LDRV_DBG_X32, mode, name, parent, (void *)value);
+}
+
+struct dentry *debugfs_create_x64(const char *name, u16 mode,
+                                  struct dentry *parent, u64 *value)
+{
+    return ldrv_dbg_add(LDRV_DBG_X64, mode, name, parent, (void *)value);
+}
+
+struct dentry *debugfs_create_bool(const char *name, u16 mode,
+                                   struct dentry *parent, bool *value)
+{
+    return ldrv_dbg_add(LDRV_DBG_BOOL, mode, name, parent, (void *)value);
+}
+
+/* 单条摘除（数组搬移，保持创建顺序）。 */
+static void ldrv_dbg_drop(uint32 idx)
+{
+    uint32 k;
+
+    for (k = idx + 1u; k < s_dbg_used; k++) {
+        s_dbg[k - 1u] = s_dbg[k];
+    }
+    s_dbg_used--;
+    ldrv_dbg_clear_entry(&s_dbg[s_dbg_used]);
+    s_dbg_stats.removed++;
+}
+
+/* 摘掉 `prefix` 自身与所有 `prefix/...` 子项。名字先拷出来：删除会搬移
+ * 数组，指向条目的指针在第一次删除后就失效了。 */
+static void ldrv_dbg_remove_tree(const char *prefix)
+{
+    char root[ARK_DEBUGFS_NAME_MAX];
+    uint32 plen;
+    int32 idx;
+
+    if (!prefix) {
+        return;
+    }
+    if (ldrv_str_copy(root, ARK_DEBUGFS_NAME_MAX, prefix) == 0u) {
+        return;
+    }
+    plen = ldrv_cstr_len(root);
+    for (;;) {
+        uint32 i;
+        int32 hit = -1;
+
+        for (i = 0u; i < s_dbg_used; i++) {
+            const char *n = s_dbg[i].name;
+
+            if (ldrv_str_same(n, root)) {
+                hit = (int32)i;
+                break;
+            }
+            if (ldrv_str_prefix(n, root, plen)) {
+                hit = (int32)i;
+                break;
+            }
+        }
+        if (hit < 0) {
+            break;
+        }
+        ldrv_dbg_drop((uint32)hit);
+        idx = ldrv_dbg_find(root);
+        if (idx < 0) {
+            /* 根已经删掉了，后续只剩子项：继续按前缀扫一轮。 */
+        }
+    }
+}
+
+void debugfs_remove(struct dentry *dentry)
+{
+    struct ldrv_debugfs_entry *e;
+
+    if (!dentry) {
+        return;
+    }
+    e = ldrv_dbg_owned(dentry);
+    if (!e) {
+        s_dbg_stats.stray++;
+        return;
+    }
+    ldrv_dbg_remove_tree(e->name);
+}
+
+void debugfs_remove_recursive(struct dentry *dentry)
+{
+    debugfs_remove(dentry);
+}
+
+/* `name` 是否以 `prefix` 开头并且下一个字符是 '/'（或 prefix 就是全名）。 */
+static int32 ldrv_str_prefix(const char *name, const char *prefix, uint32 plen)
+{
+    uint32 i;
+
+    if (!name || !prefix || plen == 0u) {
+        return 0;
+    }
+    for (i = 0u; i < plen; i++) {
+        if (name[i] != prefix[i]) {
+            return 0;
+        }
+    }
+    return (name[plen] == '/') ? 1 : 0;
+}
+
+uint32 arkrtos_ldrv_debugfs_count(void)
+{
+    return s_dbg_used;
+}
+
+const char *arkrtos_ldrv_debugfs_name(uint32 idx)
+{
+    if (idx >= s_dbg_used) {
+        return (const char *)0;
+    }
+    return s_dbg[idx].name;
+}
+
+/* 值 → 文本。按位宽与进制，与 Linux 的 debugfs 读格式一致：
+ * u* 十进制、x8/x16/x32/x64 补零十六进制、bool 是 `Y\n`/`N\n`。 */
+static int32 ldrv_dbg_format(const struct ldrv_debugfs_entry *e, char *page)
+{
+    switch (e->kind) {
+    case LDRV_DBG_U8:
+        return sysfs_emit(page, "%u\n", (unsigned int)*(const u8 *)e->data);
+    case LDRV_DBG_U16:
+        return sysfs_emit(page, "%u\n", (unsigned int)*(const u16 *)e->data);
+    case LDRV_DBG_U32:
+        return sysfs_emit(page, "%u\n", (unsigned int)*(const u32 *)e->data);
+    case LDRV_DBG_U64:
+        return sysfs_emit(page, "%llu\n", (unsigned long long)*(const u64 *)e->data);
+    case LDRV_DBG_X8:
+        return sysfs_emit(page, "%02x\n", (unsigned int)*(const u8 *)e->data);
+    case LDRV_DBG_X16:
+        return sysfs_emit(page, "%04x\n", (unsigned int)*(const u16 *)e->data);
+    case LDRV_DBG_X32:
+        return sysfs_emit(page, "%08x\n", (unsigned int)*(const u32 *)e->data);
+    case LDRV_DBG_X64:
+        return sysfs_emit(page, "%016llx\n",
+                          (unsigned long long)*(const u64 *)e->data);
+    case LDRV_DBG_BOOL:
+        return sysfs_emit(page, "%c\n", (*(const bool *)e->data != 0) ? 'Y' : 'N');
+    default:
+        return -EISDIR;
+    }
+}
+
+/* 解析无符号数：十进制或 0x 前缀十六进制，允许一个行尾换行。
+ * 负号、空串、尾随垃圾、溢出都回 -EINVAL（原值不动）。 */
+static int32 ldrv_dbg_parse_u64(const char *buf, uint32 len, u64 *out)
+{
+    uint32 i = 0u;
+    u64 v = 0u;
+    u32 base = 10u;
+    u32 digits = 0u;
+
+    if (!buf || !out || len == 0u) {
+        return -EINVAL;
+    }
+    while ((i < len) && ((buf[i] == ' ') || (buf[i] == '\t'))) {
+        i++;
+    }
+    if ((i + 1u < len) && (buf[i] == '0') && ((buf[i + 1u] == 'x') || (buf[i + 1u] == 'X'))) {
+        base = 16u;
+        i += 2u;
+    }
+    for (; (i < len) && (buf[i] != '\n') && (buf[i] != '\r'); i++) {
+        u32 d;
+        char c = buf[i];
+
+        if ((c >= '0') && (c <= '9')) {
+            d = (u32)(c - '0');
+        } else if ((base == 16u) && (c >= 'a') && (c <= 'f')) {
+            d = (u32)(c - 'a') + 10u;
+        } else if ((base == 16u) && (c >= 'A') && (c <= 'F')) {
+            d = (u32)(c - 'A') + 10u;
+        } else {
+            return -EINVAL;
+        }
+        if (v > (((u64)-1) - (u64)d) / (u64)base) {
+            return -EINVAL;          /* 溢出 */
+        }
+        v = (v * (u64)base) + (u64)d;
+        digits++;
+    }
+    if (digits == 0u) {
+        return -EINVAL;
+    }
+    /* 换行后只允许空白 */
+    for (; i < len; i++) {
+        if ((buf[i] != '\n') && (buf[i] != '\r') && (buf[i] != ' ') && (buf[i] != '\t')) {
+            return -EINVAL;
+        }
+    }
+    *out = v;
+    return 0;
+}
+
+/* 布尔：`y/Y/1` 真、`n/N/0` 假，允许一个行尾换行。其它一律 -EINVAL。 */
+static int32 ldrv_dbg_parse_bool(const char *buf, uint32 len, bool *out)
+{
+    uint32 n = len;
+
+    if (!buf || !out || len == 0u) {
+        return -EINVAL;
+    }
+    if (buf[n - 1u] == '\n') {
+        n--;
+    }
+    if (buf[n - 1u] == '\r') {
+        n--;
+    }
+    if (n != 1u) {
+        return -EINVAL;
+    }
+    switch (buf[0]) {
+    case 'y':
+    case 'Y':
+    case '1':
+        *out = 1;
+        return 0;
+    case 'n':
+    case 'N':
+    case '0':
+        *out = 0;
+        return 0;
+    default:
+        return -EINVAL;
+    }
+}
+
+int32 arkrtos_ldrv_debugfs_read(const char *name, char *buf, uint32 len)
+{
+    int32 idx;
+    const struct ldrv_debugfs_entry *e;
+    int32 n;
+    uint32 copy;
+
+    if (!name || !buf || len < 2u) {
+        return -EINVAL;
+    }
+    idx = ldrv_dbg_find(name);
+    if (idx < 0) {
+        s_dbg_stats.noent++;
+        return -ENOENT;
+    }
+    e = &s_dbg[(uint32)idx];
+    if ((e->mode & 0444u) == 0u) {
+        return -EACCES;
+    }
+    n = ldrv_dbg_format(e, s_dbg_page);
+    if (n < 0) {
+        s_dbg_stats.eisdir++;
+        return n;
+    }
+    copy = (uint32)n;
+    if (copy > (len - 1u)) {
+        copy = len - 1u;      /* 可见截断：返回值变小 */
+    }
+    {
+        uint32 i;
+
+        for (i = 0u; i < copy; i++) {
+            buf[i] = s_dbg_page[i];
+        }
+        buf[copy] = '\0';
+    }
+    return (int32)copy;
+}
+
+int32 arkrtos_ldrv_debugfs_write(const char *name, const char *buf, uint32 len)
+{
+    int32 idx;
+    struct ldrv_debugfs_entry *e;
+    u64 v = 0u;
+    int32 rc;
+
+    if (!name || !buf || len == 0u) {
+        return -EINVAL;
+    }
+    idx = ldrv_dbg_find(name);
+    if (idx < 0) {
+        s_dbg_stats.noent++;
+        return -ENOENT;
+    }
+    e = &s_dbg[(uint32)idx];
+    if (e->kind == LDRV_DBG_DIR) {
+        s_dbg_stats.eisdir++;
+        return -EISDIR;
+    }
+    if ((e->mode & 0222u) == 0u) {
+        return -EACCES;
+    }
+    if (e->kind == LDRV_DBG_BOOL) {
+        rc = ldrv_dbg_parse_bool(buf, len, (bool *)e->data);
+        return (rc == 0) ? (int32)len : rc;
+    }
+    rc = ldrv_dbg_parse_u64(buf, len, &v);
+    if (rc != 0) {
+        return rc;
+    }
+    switch (e->kind) {
+    case LDRV_DBG_U8:
+    case LDRV_DBG_X8:
+        if (v > 0xffu) {
+            return -ERANGE;
+        }
+        *(u8 *)e->data = (u8)v;
+        break;
+    case LDRV_DBG_U16:
+    case LDRV_DBG_X16:
+        if (v > 0xffffu) {
+            return -ERANGE;
+        }
+        *(u16 *)e->data = (u16)v;
+        break;
+    case LDRV_DBG_U32:
+    case LDRV_DBG_X32:
+        if (v > 0xffffffffu) {
+            return -ERANGE;
+        }
+        *(u32 *)e->data = (u32)v;
+        break;
+    default:
+        *(u64 *)e->data = v;
+        break;
+    }
+    return (int32)len;
+}
+
+int32 arkrtos_ldrv_debugfs_stats(arkrtos_ldrv_debugfs_stats_t *out)
+{
+    if (!out) {
+        return ARKRTOS_LDRV_ERR_PARAM;
+    }
+    *out = s_dbg_stats;
+    return ARKRTOS_LDRV_OK;
 }
 
 #endif /* ARKRTOS_USE_LINUX_DRV */
