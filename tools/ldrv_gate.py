@@ -33,10 +33,11 @@ QEMU 串口逐行对账（5 路 GPIO 探测 + 负向探测 + gpiolib 读数 + �
 
 边界
 ----
-- 这一档只覆盖 shim 与 **一个** 真驱动（gpio-mxc）；中断子系统、sysfs 明确
-  不做。`gpiod_*` 描述符层（消费侧 API + 两格 `<编号,标志>` 约定）、regmap
-  （MMIO 寄存器映射）、pinctrl（状态名 + 板级 apply 回调）与 DMA 映射（分配与
-  cache 维护交板级 ops）已落地，判据在 [GPIOD] / [REGMAP] / [PINCTRL] / [DMA]
+- 这一档只覆盖 shim 与 **一个** 真驱动（gpio-mxc）；中断子系统与 sysfs 只做
+  「框架语义」不做硬件后端/文件系统。`gpiod_*` 描述符层（消费侧 API + 两格 `<编号,标志>` 约定）、regmap
+  （MMIO 寄存器映射）、pinctrl（状态名 + 板级 apply 回调）、DMA 映射（分配与
+  cache 维护交板级 ops）与 sysfs 属性表（登记 + 分组前缀 + 按名派发 + emit 截断，
+  不做 VFS）已落地，判据在 [GPIOD] / [REGMAP] / [PINCTRL] / [DMA] / [SYSFS]
   段（见 docs/Linux驱动源码级移植-shim.md）。
 - QEMU 的 imx GPIO 模型不实现中断（`to_irq` 走 -ENOSYS），也不把输出回灌 PSR；
   这两个边界是**实测的仿真事实**，门禁按它们判，并在文档里写清。
@@ -568,6 +569,59 @@ def judge(text, geo):
     need(r"^\[CLK\] devm_after=0$", "clk: devres release put the handle back")
     need(r"^\[CLK\] PASS$", "CLK PASS")
 
+    # --- sysfs：本层只做属性表的语义（登记 / 分组前缀 / mode 判权 / 按名派发 /
+    #     emit 按页截断），不做 /sys 文件系统；每条 errno 都是**不同事实**，
+    #     不许合并成一个负数，更不许静默成功 ---
+    need(r"^\[SYSFS\] create=0$", "sysfs: single attribute registered")
+    need(r"^\[SYSFS\] count1=1$", "sysfs: registry counts the attribute")
+    need(r"^\[SYSFS\] name0=1$", "sysfs: registered name is the attribute name")
+    need(r"^\[SYSFS\] dup=-17$", "sysfs: duplicate name -> -EEXIST")
+    need(r"^\[SYSFS\] null=-22$", "sysfs: NULL attribute -> -EINVAL")
+    need(r"^\[SYSFS\] toolong=-36$", "sysfs: name too long -> -ENAMETOOLONG (no truncation)")
+    need(r"^\[SYSFS\] removed=0$", "sysfs: remove leaves the table empty")
+    need(r"^\[SYSFS\] group=0$", "sysfs: attribute group created")
+    need(r"^\[SYSFS\] gcount=2$", "sysfs: group registered both attributes")
+    need(r"^\[SYSFS\] gname0=1$", "sysfs: group prefix applied to the first name")
+    need(r"^\[SYSFS\] gname1=1$", "sysfs: group prefix applied to the second name")
+    need(r"^\[SYSFS\] gdup=-17$", "sysfs: duplicate group -> -EEXIST")
+    need(r"^\[SYSFS\] gdup_count=2$", "sysfs: failed group left the table untouched")
+    need(r"^\[SYSFS\] g2=0$", "sysfs: second group created")
+    need(r"^\[SYSFS\] g2count=4$", "sysfs: both groups coexist")
+    need(r"^\[SYSFS\] g2gone=2$", "sysfs: remove_group drops only its own attributes")
+    need(r"^\[SYSFS\] read_len=2$", "sysfs: read returns the show length")
+    need(r"^\[SYSFS\] read_zero=1$", "sysfs: read content comes from the show callback")
+    need(r"^\[SYSFS\] write=3$", "sysfs: write returns the store count")
+    need(r"^\[SYSFS\] wrote_val=321$", "sysfs: store callback saw the value")
+    need(r"^\[SYSFS\] read_back=4$", "sysfs: read back the stored value")
+    need(r"^\[SYSFS\] read_back_val=1$", "sysfs: value round-trips through the page")
+    need(r"^\[SYSFS\] store_err=-22$", "sysfs: store error is propagated")
+    need(r"^\[SYSFS\] ro_write=-13$", "sysfs: write to a read-only attribute -> -EACCES")
+    need(r"^\[SYSFS\] missing=-2$", "sysfs: unknown name -> -ENOENT")
+    need(r"^\[SYSFS\] small=-22$", "sysfs: buffer smaller than the content -> -EINVAL")
+    need(r"^\[SYSFS\] trunc_len=2$", "sysfs: short buffer truncates visibly")
+    need(r"^\[SYSFS\] trunc_val=1$", "sysfs: truncated read keeps the prefix")
+    need(r"^\[SYSFS\] wo_add=0$", "sysfs: write-only attribute registered")
+    need(r"^\[SYSFS\] wo_read=-13$", "sysfs: read of a write-only attribute -> -EACCES")
+    need(r"^\[SYSFS\] eio_add=0$", "sysfs: 0644 attribute without a store registered")
+    need(r"^\[SYSFS\] eio_write=-5$", "sysfs: missing store -> -EIO (not a silent success)")
+    need(r"^\[SYSFS\] emit_len=14$", "sysfs_emit: formatting length")
+    need(r"^\[SYSFS\] emit_val=1$", "sysfs_emit: formatting content")
+    need(r"^\[SYSFS\] emit_trunc=4095$", "sysfs_emit: truncates at one page - 1")
+    need(r"^\[SYSFS\] emit_at_oob=0$", "sysfs_emit_at: past the page writes nothing")
+    need(r"^\[SYSFS\] emit_at_neg=0$", "sysfs_emit_at: negative offset writes nothing")
+    need(r"^\[SYSFS\] streq_nl=1$", "sysfs_streq: one trailing newline tolerated")
+    need(r"^\[SYSFS\] streq_2nl=0$", "sysfs_streq: two newlines differ")
+    need(r"^\[SYSFS\] devm_add=0$", "sysfs: devm group registered")
+    need(r"^\[SYSFS\] devm_rows=1$", "sysfs: one devres row")
+    need(r"^\[SYSFS\] devm_count=2$", "sysfs: devm group attributes exist")
+    need(r"^\[SYSFS\] devm_dup=-17$", "sysfs: same devm group twice -> -EEXIST")
+    need(r"^\[SYSFS\] leftover_add=0$", "sysfs: non-devm attribute registered")
+    need(r"^\[SYSFS\] devm_after=0$", "sysfs: devres rows cleared")
+    need(r"^\[SYSFS\] teardown_count=0$", "sysfs: teardown clears the table")
+    need(r"^\[SYSFS\] leftover=1$", "sysfs: leftover attribute counted, not silently dropped")
+    need(r"^\[SYSFS\] after_read=-2$", "sysfs: leftover entry unreachable after teardown")
+    need(r"^\[SYSFS\] PASS$", "SYSFS PASS")
+
     # --- 任何失败/中止都不能出现 ---
     for bad_tok in ("FAIL", "A7 FATAL", "A7 FAULT", "A7 USER FAULT", "STK"):
         if bad_tok in text:
@@ -836,9 +890,60 @@ def _synthetic(geo, **over):
         "[CLK] optional_null=%d" % over.get("clk_optional_null", 1),
         "[CLK] devm_rows=%d" % over.get("clk_devm_rows", 1),
         "[CLK] devm_after=%d" % over.get("clk_devm_after", 0),
+        "[SYSFS] create=%d" % over.get("sf_create", 0),
+        "[SYSFS] count1=%d" % over.get("sf_count1", 1),
+        "[SYSFS] name0=%d" % over.get("sf_name0", 1),
+        "[SYSFS] dup=%d" % over.get("sf_dup", -17),
+        "[SYSFS] null=%d" % over.get("sf_null", -22),
+        "[SYSFS] toolong=%d" % over.get("sf_long", -36),
+        "[SYSFS] removed=%d" % over.get("sf_removed", 0),
+        "[SYSFS] group=%d" % over.get("sf_group", 0),
+        "[SYSFS] gcount=%d" % over.get("sf_gcount", 2),
+        "[SYSFS] gname0=%d" % over.get("sf_gname0", 1),
+        "[SYSFS] gname1=%d" % over.get("sf_gname1", 1),
+        "[SYSFS] gdup=%d" % over.get("sf_gdup", -17),
+        "[SYSFS] gdup_count=%d" % over.get("sf_gdup_count", 2),
+        "[SYSFS] g2=%d" % over.get("sf_g2", 0),
+        "[SYSFS] g2count=%d" % over.get("sf_g2count", 4),
+        "[SYSFS] g2gone=%d" % over.get("sf_g2gone", 2),
+        "[SYSFS] read_len=%d" % over.get("sf_read_len", 2),
+        "[SYSFS] read_zero=%d" % over.get("sf_read_zero", 1),
+        "[SYSFS] write=%d" % over.get("sf_write", 3),
+        "[SYSFS] wrote_val=%d" % over.get("sf_wrote", 321),
+        "[SYSFS] read_back=%d" % over.get("sf_read_back", 4),
+        "[SYSFS] read_back_val=%d" % over.get("sf_read_back_val", 1),
+        "[SYSFS] store_err=%d" % over.get("sf_store_err", -22),
+        "[SYSFS] ro_write=%d" % over.get("sf_ro_write", -13),
+        "[SYSFS] missing=%d" % over.get("sf_missing", -2),
+        "[SYSFS] small=%d" % over.get("sf_small", -22),
+        "[SYSFS] trunc_len=%d" % over.get("sf_trunc_len", 2),
+        "[SYSFS] trunc_val=%d" % over.get("sf_trunc_val", 1),
+        "[SYSFS] wo_add=%d" % over.get("sf_wo_add", 0),
+        "[SYSFS] wo_read=%d" % over.get("sf_wo_read", -13),
+        "[SYSFS] eio_add=%d" % over.get("sf_eio_add", 0),
+        "[SYSFS] eio_write=%d" % over.get("sf_eio_write", -5),
+        "[SYSFS] emit_len=%d" % over.get("sf_emit_len", 14),
+        "[SYSFS] emit_val=%d" % over.get("sf_emit_val", 1),
+        "[SYSFS] emit_trunc=%d" % over.get("sf_emit_trunc", 4095),
+        "[SYSFS] emit_at_oob=%d" % over.get("sf_emit_oob", 0),
+        "[SYSFS] emit_at_neg=%d" % over.get("sf_emit_neg", 0),
+        "[SYSFS] streq_nl=%d" % over.get("sf_streq_nl", 1),
+        "[SYSFS] streq_2nl=%d" % over.get("sf_streq_2nl", 0),
+        "[SYSFS] devm_add=%d" % over.get("sf_devm_add", 0),
+        "[SYSFS] devm_rows=%d" % over.get("sf_devm_rows", 1),
+        "[SYSFS] devm_count=%d" % over.get("sf_devm_count", 2),
+        "[SYSFS] devm_dup=%d" % over.get("sf_devm_dup", -17),
+        "[SYSFS] leftover_add=%d" % over.get("sf_leftover_add", 0),
+        "[SYSFS] devm_after=%d" % over.get("sf_devm_after", 0),
+        "[SYSFS] teardown_count=%d" % over.get("sf_teardown", 0),
+        "[SYSFS] leftover=%d" % over.get("sf_leftover", 1),
+        "[SYSFS] after_read=%d" % over.get("sf_after_read", -2),
     ]
+
     if over.get("clk_pass", True):
         rows.append("[CLK] PASS")
+    if over.get("sysfs_pass", True):
+        rows.append("[SYSFS] PASS")
     rows += [
         "[IRQTHREAD] req=%d" % over.get("th_req", 0),
         "[IRQTHREAD] hard=%d" % over.get("th_hard", 1),
@@ -957,6 +1062,23 @@ def self_check():
         ("clk same handle lost", {"clk_same": 0}),
         ("clk devm registration leaked", {"clk_devm_after": 1}),
         ("clk PASS missing", {"clk_pass": False}),
+        ("sysfs duplicate name accepted", {"sf_dup": 0}),
+        ("sysfs NULL attribute accepted", {"sf_null": 0}),
+        ("sysfs long name truncated", {"sf_long": 0}),
+        ("sysfs group prefix dropped", {"sf_gname0": 0}),
+        ("sysfs duplicate group accepted", {"sf_gdup": 0}),
+        ("sysfs failed group left attributes behind", {"sf_gdup_count": 3}),
+        ("sysfs remove_group removed foreign attributes", {"sf_g2gone": 0}),
+        ("sysfs read-only attribute writable", {"sf_ro_write": 3}),
+        ("sysfs write-only attribute readable", {"sf_wo_read": 2}),
+        ("sysfs missing store silently succeeded", {"sf_eio_write": 1}),
+        ("sysfs emit not page-bounded", {"sf_emit_trunc": 5000}),
+        ("sysfs emit_at out of bounds wrote", {"sf_emit_oob": 1}),
+        ("sysfs streq ate two newlines", {"sf_streq_2nl": 1}),
+        ("sysfs devm row leaked", {"sf_devm_after": 1}),
+        ("sysfs leftover not counted", {"sf_leftover": 0}),
+        ("sysfs leftover still reachable", {"sf_after_read": 2}),
+        ("sysfs PASS missing", {"sysfs_pass": False}),
         ("fatal leaked", {"extra": "[A7 FATAL] dabt pc=80002260 far=0209C024"}),
     ]
     ok_all = True
@@ -1037,7 +1159,7 @@ def run_host_test(cc, outdir):
     m = re.search(r"checks=(\d+) fails=0", out)
     ok("host test %s checks (%s)" % (m.group(1) if m else "?",
                                      "arena/of/platform/devres/gpiolib/"
-                                     "dma/sg/dma_pool/dma_mask/clk/printf"),
+                                     "dma/sg/dma_pool/dma_mask/clk/sysfs/printf"),
        "host")
 
 
@@ -1135,9 +1257,12 @@ def main(argv):
            "never below 32 bits, dmam pool forced out at device removal), "
            "clk (handle/reference counting, prepare/enable depth with an "
            "unbalanced ledger, board-provided rate/set/round, no fake "
-           "frequency without ops), "
+           "frequency without ops), sysfs (attribute registry with the same "
+           "-EEXIST/-ENOSPC/-ENAMETOOLONG contract, group prefix and whole-"
+           "group rollback, mode-checked dispatch -EACCES/-EIO/-ENOENT, page-"
+           "bounded emit, devm unroll, leftover attributes counted), "
            "[LDRV]/[GPIOD]/[REGMAP]/[PINCTRL]/[DMA]/[SG]/[DMAPOOL]/[DMAMASK]/"
-           "[CLK]/"
+           "[CLK]/[SYSFS]/"
            "[GPIOARR]/[DEBOUNCE]/"
            "[HOG]/[IRQSHARE]/[IRQTHREAD] "
            "PASS on %s"

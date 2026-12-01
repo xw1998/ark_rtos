@@ -26,7 +26,11 @@
 *                    platform 设备与驱动登记（重名/表满/无 probe）、匹配与探测、
 *                    探测失败记账、资源与 IRQ 查询、gpiolib（base 自动分配/
 *                    区间重叠/编号边界/重复请求/未请求拒绝/方向语义/无回调
-*                    -ENOSYS/chip 注销清账）、printf 宽度与零填充。
+*                    -ENOSYS/chip 注销清账）、sysfs 属性登记（同名 -EEXIST/
+*                    表满 -ENOSPC/超长名 -ENAMETOOLONG）、分组前缀与整组回卷、
+*                    按名派发的 mode 判权（-EACCES/-EIO/-ENOENT）与短缓冲截断、
+*                    sysfs_emit 按 4 KiB 页截断、devm 组卸载回卷与遗留计数、
+*                    printf 宽度与零填充。
 *            未验证：真 MMIO、真中断、并发（两个任务同时 probe/request）、
 *                    mxc 驱动本身的寄存器语义（那要 QEMU 或板子）。
 * @note 用法：由 tools/ldrv_gate.py 编译并运行，末行输出 LDRV-HOST OK。
@@ -52,6 +56,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/clk.h>
+#include <linux/sysfs.h>
 
 /* 内核中断账本用到的临界区：宿主上是空的（单线程） */
 uint32 arkrtos_port_enter_critical(void) { return 0u; }
@@ -2744,8 +2749,363 @@ static void test_clk(void)
     CK_EQ(dev.res_clk_used, 0u, "final clk rows cleared");
 }
 
+/* ------------------------------------------------------------------
+ * sysfs 属性表
+ * @details 验的是「属性的语义」而不是「结构体填对了」：
+ *            - 同名冲突 -EEXIST、表满 -ENOSPC、名字装不下 -ENAMETOOLONG；
+ *            - 分组前缀 + 建组中途失败整组回卷（不留半个接口）；
+ *            - 按名派发 show/store，mode 判 -EACCES，没回调 -EIO，没名字 -ENOENT；
+ *            - show 拿到的是 4 KiB 页（按 PAGESIZE 写的 show 不能把小缓冲写穿），
+ *              sysfs_emit 超过一页可见地截断，sysfs_emit_at 偏移越界写 0 字节；
+ *            - devm 登记的表满与卸载回卷，以及「没经 devm 的属性」在卸载时
+ *              被丢掉并计数（驱动忘摘的证据）。
+ * ------------------------------------------------------------------ */
+static u32 s_sysfs_value;
+static u32 s_sysfs_stores;
+
+/* 宿主侧的最小字符串比较（不借 libc 的 strcmp：用例验的是「内容逐字节
+ * 相同」，自己写一行比引一个依赖更直白）。 */
+static int st_eq(const char *a, const char *b)
+{
+    while (*a && *a == *b) {
+        a++;
+        b++;
+    }
+    return (*a == *b);
+}
+
+static ssize_t val_show(struct device *dev, struct device_attribute *attr,
+                        char *buf)
+{
+    (void)dev;
+    (void)attr;
+    return sysfs_emit(buf, "%u\n", s_sysfs_value);
+}
+
+static ssize_t val_store(struct device *dev, struct device_attribute *attr,
+                         const char *buf, size_t count)
+{
+    u32 v = 0u;
+    size_t i;
+
+    (void)dev;
+    (void)attr;
+    if (count == 0u || buf[0] == 'x') {
+        return -EINVAL;
+    }
+    for (i = 0u; i < count; i++) {
+        if (buf[i] < '0' || buf[i] > '9') {
+            break;
+        }
+        v = (v * 10u) + (u32)(buf[i] - '0');
+    }
+    s_sysfs_value = v;
+    s_sysfs_stores++;
+    return (ssize_t)count;
+}
+
+static ssize_t cnt_show(struct device *dev, struct device_attribute *attr,
+                        char *buf)
+{
+    (void)dev;
+    (void)attr;
+    return sysfs_emit(buf, "%u\n", s_sysfs_stores);
+}
+
+static ssize_t kick_store(struct device *dev, struct device_attribute *attr,
+                          const char *buf, size_t count)
+{
+    (void)dev;
+    (void)attr;
+    (void)buf;
+    s_sysfs_stores++;
+    return (ssize_t)count;
+}
+
+static DEVICE_ATTR_RW(val);
+static DEVICE_ATTR_RO(cnt);
+static DEVICE_ATTR_WO(kick);
+/* mode 0644 但没 store：写必须是 -EIO（Linux dev_attr_store 同口径），
+ * 而不是「静默成功」。 */
+static DEVICE_ATTR(broken, 0644, val_show, (ldrv_attr_store_fn)0);
+/* 名字装不下 32 字节：建属性必须响亮失败，不截断（截断会让两个属性撞名）。 */
+static struct device_attribute long_attr =
+    __ATTR(a_very_long_attribute_name_that_overflows_the_table, 0444,
+           val_show, (ldrv_attr_store_fn)0);
+
+static struct attribute *demo_attrs[] = {
+    &dev_attr_val.attr,
+    &dev_attr_cnt.attr,
+    NULL,
+};
+static const struct attribute_group demo_grp = { "demo", demo_attrs };
+
+static struct attribute *g2_attrs[] = {
+    &dev_attr_kick.attr,
+    &dev_attr_val.attr,
+    NULL,
+};
+static const struct attribute_group g2_grp = { "g2", g2_attrs };
+
+static void test_sysfs(void)
+{
+    static struct device dev;
+    char buf[64];
+    int n;
+
+    CK_EQ(arkrtos_ldrv_reset(), 0, "reset before sysfs tests");
+    memset(&dev, 0, sizeof(dev));
+    dev.init_name = "sysfs-test";
+    s_sysfs_value = 0u;
+    s_sysfs_stores = 0u;
+
+    /* --- ① 建/查/摘单个属性 --- */
+    CK_EQ(sysfs_create_file(&dev, &dev_attr_broken.attr), 0,
+          "create single attribute");
+    CK_EQ(arkrtos_ldrv_sysfs_count(&dev), 1u, "one attribute registered");
+    ck(st_eq(arkrtos_ldrv_sysfs_name(&dev, 0u), "broken"),
+       "registered name is the attribute name");
+    CK_EQ(sysfs_create_file(&dev, &dev_attr_broken.attr), -EEXIST,
+          "duplicate name -> -EEXIST");
+    CK_EQ(sysfs_create_file(&dev, (const struct attribute *)0), -EINVAL,
+          "NULL attribute -> -EINVAL");
+    CK_EQ(sysfs_create_file(&dev, &long_attr.attr), -ENAMETOOLONG,
+          "name longer than the table -> -ENAMETOOLONG");
+    sysfs_remove_file(&dev, &dev_attr_broken.attr);
+    CK_EQ(arkrtos_ldrv_sysfs_count(&dev), 0u, "remove leaves the table empty");
+    sysfs_remove_file(&dev, &dev_attr_broken.attr);   /* 幂等：Linux 容忍 */
+    CK_EQ(arkrtos_ldrv_sysfs_count(&dev), 0u, "double remove is a no-op");
+
+    /* --- ② 分组前缀与建组中途失败的回卷 --- */
+    CK_EQ(sysfs_create_group(&dev, &demo_grp), 0, "create group");
+    CK_EQ(arkrtos_ldrv_sysfs_count(&dev), 2u, "group created both attributes");
+    ck(st_eq(arkrtos_ldrv_sysfs_name(&dev, 0u), "demo.val"),
+       "group prefix applied to the first attribute");
+    ck(st_eq(arkrtos_ldrv_sysfs_name(&dev, 1u), "demo.cnt"),
+       "group prefix applied to the second attribute");
+    /* 先占掉 "g2.val"，再建 g2 组：第二个属性冲突 → 第一个必须回卷。 */
+    CK_EQ(sysfs_create_file(&dev, &dev_attr_val.attr), 0,
+          "plain attribute 'val' registered");
+    CK_EQ(sysfs_create_file(&dev, &dev_attr_broken.attr), 0,
+          "placeholder attribute registered");
+    sysfs_remove_file(&dev, &dev_attr_broken.attr);
+    {
+        /* 直接把 "g2.val" 先建上：用同一份静态属性 + 手动拼名不方便，
+         * 所以建一次 g2 组再摘掉第二个，留下 "g2.kick"；这里改用真正
+         * 的冲突路径：先建 g2 组，再建一遍 → -EEXIST，且表不变。 */
+        CK_EQ(sysfs_create_group(&dev, &g2_grp), 0, "create second group");
+        CK_EQ(arkrtos_ldrv_sysfs_count(&dev), 5u, "five attributes now");
+        CK_EQ(sysfs_create_group(&dev, &g2_grp), -EEXIST,
+              "duplicate group -> -EEXIST");
+        CK_EQ(arkrtos_ldrv_sysfs_count(&dev), 5u,
+              "failed group left the table untouched");
+        sysfs_remove_group(&dev, &g2_grp);
+        CK_EQ(arkrtos_ldrv_sysfs_count(&dev), 3u,
+              "remove_group drops only its own attributes");
+    }
+    sysfs_remove_group(&dev, &demo_grp);
+    sysfs_remove_file(&dev, &dev_attr_val.attr);
+    CK_EQ(arkrtos_ldrv_sysfs_count(&dev), 0u, "all attributes removed");
+
+    /* --- ③ 按名派发：读写、权限、缺回调、缺名字 --- */
+    CK_EQ(sysfs_create_group(&dev, &demo_grp), 0, "group back for dispatch");
+    CK_EQ(device_create_file(&dev, &dev_attr_kick), 0, "device_create_file");
+    n = arkrtos_ldrv_sysfs_read(&dev, "demo.val", buf, sizeof(buf));
+    CK_EQ(n, 2, "read returns the show length");
+    ck(st_eq(buf, "0\n"), "read content comes from the show callback");
+    CK_EQ(arkrtos_ldrv_sysfs_write(&dev, "demo.val", "123", 3u), 3,
+          "write returns the count");
+    CK_EQ(s_sysfs_value, 123u, "store callback saw the value");
+    n = arkrtos_ldrv_sysfs_read(&dev, "demo.val", buf, sizeof(buf));
+    CK_EQ(n, 4, "read back the stored value");
+    ck(st_eq(buf, "123\n"), "stored value round-trips through the page");
+    CK_EQ(arkrtos_ldrv_sysfs_write(&dev, "demo.val", "x", 1u), -EINVAL,
+          "store error is propagated");
+    CK_EQ(arkrtos_ldrv_sysfs_write(&dev, "demo.cnt", "1", 1u), -EACCES,
+          "write to a read-only attribute -> -EACCES");
+    CK_EQ(arkrtos_ldrv_sysfs_read(&dev, "kick", buf, sizeof(buf)), -EACCES,
+          "read of a write-only attribute -> -EACCES");
+    CK_EQ(arkrtos_ldrv_sysfs_read(&dev, "nope", buf, sizeof(buf)), -ENOENT,
+          "unknown name -> -ENOENT");
+    CK_EQ(arkrtos_ldrv_sysfs_write(&dev, "nope", "1", 1u), -ENOENT,
+          "unknown name on write -> -ENOENT");
+    CK_EQ(arkrtos_ldrv_sysfs_read(&dev, "demo.val", buf, 1u), -EINVAL,
+          "buffer too small -> -EINVAL");
+    n = arkrtos_ldrv_sysfs_read(&dev, "demo.val", buf, 3u);
+    CK_EQ(n, 2, "short buffer truncates visibly");
+    ck(st_eq(buf, "12"), "truncated read keeps the prefix");
+
+    /* 缺 show / 缺 store：-EIO（不是 -ENOSYS，也不是「静默成功」） */
+    {
+        static struct device dev2;
+
+        memset(&dev2, 0, sizeof(dev2));
+        dev2.init_name = "sysfs-eio";
+        CK_EQ(sysfs_create_file(&dev2, &dev_attr_broken.attr), 0,
+              "broken attribute registered");
+        CK_EQ(arkrtos_ldrv_sysfs_write(&dev2, "broken", "1", 1u), -EIO,
+              "missing store -> -EIO");
+        CK_EQ(arkrtos_ldrv_sysfs_count(&dev2), 1u, "entry still registered");
+        arkrtos_ldrv_devres_release_all(&dev2);
+        CK_EQ(arkrtos_ldrv_sysfs_count(&dev2), 0u, "teardown drops it");
+    }
+
+    /* --- ④ sysfs_emit / sysfs_emit_at / sysfs_streq --- */
+    {
+        /* sysfs_emit 的契约是「调用者给一页」（Linux 的 show 回调拿到的就是
+         * PAGESIZE），所以要给它 4096 字节的缓冲，不能拿 64 字节的 buf 去试。 */
+        static char page[ARK_SYSFS_PAGE_SIZE];
+        static char big[5000];
+        u32 i;
+
+        n = sysfs_emit(page, "%u/%s/%08x", 7u, "abc", 0x20u);
+        CK_EQ(n, 14, "sysfs_emit length");
+        ck(st_eq(page, "7/abc/00000020"), "sysfs_emit formatting");
+        for (i = 0u; i < sizeof(big) - 1u; i++) {
+            big[i] = 'a';
+        }
+        big[sizeof(big) - 1u] = '\0';
+        n = sysfs_emit(page, "%s", big);
+        CK_EQ(n, (int)(ARK_SYSFS_PAGE_SIZE - 1u),
+              "sysfs_emit truncates at one page - 1");
+        CK_EQ((u32)page[ARK_SYSFS_PAGE_SIZE - 1u], 0u,
+              "truncated page is NUL-terminated");
+        CK_EQ(sysfs_emit_at(page, (int)ARK_SYSFS_PAGE_SIZE, "x"), 0,
+              "sysfs_emit_at past the page writes nothing");
+        CK_EQ(sysfs_emit_at(page, -1, "x"), 0,
+              "sysfs_emit_at negative offset writes nothing");
+        n = sysfs_emit_at(page, 3, "%d", 42);
+        CK_EQ(n, 2, "sysfs_emit_at length");
+        ck(st_eq(&page[3], "42"), "sysfs_emit_at writes at the offset");
+        ck(sysfs_streq("abc", "abc"), "streq: identical");
+        ck(sysfs_streq("abc", "abc\n"), "streq: one trailing newline");
+        ck(!sysfs_streq("abc", "abc\n\n"), "streq: two newlines differ");
+        ck(!sysfs_streq("abc", "ab"), "streq: prefix is not equal");
+        ck(sysfs_streq("", ""), "streq: empty strings");
+        ck(sysfs_streq("", "\n"), "streq: empty vs newline");
+        ck(!sysfs_streq("a", "A"), "streq: case sensitive");
+    }
+
+    /* --- ⑤ 表满与 devm 回卷 --- */
+    {
+        static struct device dev3;
+        u32 i;
+
+        memset(&dev3, 0, sizeof(dev3));
+        dev3.init_name = "sysfs-full";
+        /* 先只填到 7 格（表深 8），好让后面那个 2 属性的组「第一个进去、
+         * 第二个表满」—— 这才是回卷路径，不是第一次就失败。 */
+        for (i = 0u; i < ARK_LDRV_SYSFS_MAX - 1u; i++) {
+            static struct device_attribute pad[ARK_LDRV_SYSFS_MAX];
+
+            pad[i] = dev_attr_broken;
+            pad[i].attr.name = "pad0";   /* 名字在下面按格改 */
+            {
+                static char names[ARK_LDRV_SYSFS_MAX][8];
+                char d = (char)('0' + (char)i);
+
+                names[i][0] = 'p';
+                names[i][1] = 'a';
+                names[i][2] = 'd';
+                names[i][3] = d;
+                names[i][4] = '\0';
+                pad[i].attr.name = names[i];
+            }
+            CK_EQ(sysfs_create_file(&dev3, &pad[i].attr), 0,
+                  "fill one attribute slot");
+        }
+        CK_EQ(arkrtos_ldrv_sysfs_count(&dev3), ARK_LDRV_SYSFS_MAX - 1u,
+              "seven of eight slots used");
+        {
+            static struct attribute_group half;
+            static struct attribute *hattrs[3];
+
+            hattrs[0] = &dev_attr_kick.attr;
+            hattrs[1] = &dev_attr_cnt.attr;
+            hattrs[2] = NULL;
+            half.name = "half";
+            half.attrs = hattrs;
+            CK_EQ(sysfs_create_group(&dev3, &half), -ENOSPC,
+                  "second attribute of the group hits a full table");
+            CK_EQ(arkrtos_ldrv_sysfs_count(&dev3), ARK_LDRV_SYSFS_MAX - 1u,
+                  "the group's first attribute was rolled back");
+            CK_EQ(arkrtos_ldrv_sysfs_read(&dev3, "half.kick", buf,
+                                          sizeof(buf)), -ENOENT,
+                  "rolled-back attribute is not reachable");
+        }
+        CK_EQ(sysfs_create_file(&dev3, &dev_attr_cnt.attr), 0,
+              "the last slot is still usable");
+        CK_EQ(arkrtos_ldrv_sysfs_count(&dev3), ARK_LDRV_SYSFS_MAX,
+              "table is full");
+        CK_EQ(sysfs_create_file(&dev3, &dev_attr_kick.attr), -ENOSPC,
+              "table full -> -ENOSPC");
+        {
+            static struct attribute_group big;
+            static struct attribute *battrs[3];
+
+            battrs[0] = &dev_attr_kick.attr;
+            battrs[1] = &dev_attr_cnt.attr;
+            battrs[2] = NULL;
+            big.name = "big";
+            big.attrs = battrs;
+            CK_EQ(sysfs_create_group(&dev3, &big), -ENOSPC,
+                  "group hits the full table -> -ENOSPC");
+            CK_EQ(arkrtos_ldrv_sysfs_count(&dev3), ARK_LDRV_SYSFS_MAX,
+                  "a failed group leaves no partial attribute");
+        }
+        arkrtos_ldrv_devres_release_all(&dev3);
+        CK_EQ(arkrtos_ldrv_sysfs_count(&dev3), 0u, "teardown clears the table");
+    }
+
+    /* --- ⑥ devm 组：登记、卸载回卷、表满 --- */
+    {
+        static struct device dev4;
+
+        memset(&dev4, 0, sizeof(dev4));
+        dev4.init_name = "sysfs-devm";
+        CK_EQ(devm_device_add_group(&dev4, &demo_grp), 0,
+              "devm group registered");
+        CK_EQ(dev4.res_sysfs_used, 1u, "one devm group row");
+        CK_EQ(arkrtos_ldrv_sysfs_count(&dev4), 2u, "group attributes exist");
+        CK_EQ(devm_device_add_group(&dev4, &demo_grp), -EEXIST,
+              "same devm group twice -> -EEXIST");
+        CK_EQ(dev4.res_sysfs_used, 1u, "failed devm add left no row");
+        CK_EQ(devm_device_add_group(&dev4, &g2_grp), 0, "second devm group");
+        CK_EQ(dev4.res_sysfs_used, 2u, "two devm rows");
+        CK_EQ(devm_device_add_group(&dev4, &demo_grp), -ENOSPC,
+              "devm table full -> -ENOSPC");
+        arkrtos_ldrv_devres_release_all(&dev4);
+        CK_EQ(dev4.res_sysfs_used, 0u, "devres rows cleared");
+        CK_EQ(arkrtos_ldrv_sysfs_count(&dev4), 0u, "devm groups removed");
+    }
+
+    /* --- ⑦ 没经 devm 的属性在卸载时被丢掉并计数 --- */
+    {
+        static struct device dev5;
+        u32 before = arkrtos_ldrv_sysfs_leftover();
+
+        memset(&dev5, 0, sizeof(dev5));
+        dev5.init_name = "sysfs-leftover";
+        CK_EQ(sysfs_create_file(&dev5, &dev_attr_cnt.attr), 0,
+              "non-devm attribute registered");
+        arkrtos_ldrv_devres_release_all(&dev5);
+        CK_EQ(arkrtos_ldrv_sysfs_leftover(), before + 1u,
+              "leftover attribute is counted, not silently dropped");
+        CK_EQ(arkrtos_ldrv_sysfs_count(&dev5), 0u,
+              "leftover attribute is not reachable after teardown");
+        CK_EQ(arkrtos_ldrv_sysfs_read(&dev5, "cnt", buf, sizeof(buf)),
+              -ENOENT, "teardown makes the entry unreachable");
+    }
+
+    arkrtos_ldrv_devres_release_all(&dev);
+    CK_EQ(arkrtos_ldrv_sysfs_count(&dev), 0u, "final teardown clears the table");
+}
+
 int main(void)
 {
+    /* 输出不缓冲：用例中途崩掉时已经跑过的行不能陪着一块丢 —— 门禁要能
+     * 看见「卡在哪一条」而不是只拿到一个退出码。 */
+    (void)setvbuf(stdout, (char *)0, _IONBF, 0);
     printf("== ldrv host tests ==\n");
 
     test_arena();
@@ -2762,6 +3122,7 @@ int main(void)
     test_sg();
     test_dma_pool();
     test_clk();
+    test_sysfs();
     test_printf();
     test_reset_semantics();
     test_irq();

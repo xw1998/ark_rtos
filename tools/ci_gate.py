@@ -1709,12 +1709,15 @@ def check_ldrv():
          `to_cpu` 透传、`dmam_*` 走设备自己的登记表）、`DR` 读回写、
          `heap_used=440 peak=480 devres=10` 的账本；clk（句柄/引用计数与
          prepare-enable 深度在 shim、速率与门控交板级 ops，无 ops 时 rate=0
-         且 set/round 响亮失败，不编频率）。
+         且 set/round 响亮失败，不编频率）、sysfs 属性表（登记 + 分组前缀 +
+         整组回卷 + mode 判权派发 + emit 按 4 KiB 页截断 + devm 卸载回卷 +
+         遗留属性计数）。
 
     已知仿真边界：QEMU 的 imx GPIO 只有 0x20 字节窗口、没有 DR_SET、不把输出
     回灌 PSR（读 DR 会混算 GDIR/PSR，所以 regmap 探针用 GDIR）、不实现中断
     （`to_irq` -> -ENOSYS）。门禁按这些实测事实判，不当成缺陷掩盖。不覆盖：
-    `.ko` 加载（Ark 自研 ABI，已移出范围）、中断子系统、sysfs、dmaengine。
+    `.ko` 加载（Ark 自研 ABI，已移出范围）、中断子系统后端、sysfs 的 VFS 层
+    （只做属性表的语义）、dmaengine。
     """
     r = _run_check([sys.executable, os.path.join("tools", "ldrv_gate.py")])
     txt = ((r.stdout or "") + (r.stderr or "")).strip()
@@ -1726,7 +1729,7 @@ def check_ldrv():
            "shim symbols in LDRV=0 + %s host checks "
            "(incl. gpiod/regmap/pinctrl/dma/gpiod-array/hog/shared-irq/"
            "threaded-irq/scatterlist/dma-pool/dma-mask/dmam-pool/clk/"
-           "gpio-irq-numbering)" % (m.group(1) if m else "?"))
+           "gpio-irq-numbering/sysfs)" % (m.group(1) if m else "?"))
     else:
         fail("ldrv", txt[-320:])
 

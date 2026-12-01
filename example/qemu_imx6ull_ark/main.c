@@ -55,6 +55,7 @@
 #include <linux/dma-mapping.h>      /* DMA 映射：派发给板级 ops */
 #include <linux/interrupt.h>       /* request_irq / request_threaded_irq：共享线与下半部演示 */
 #include <linux/clk.h>             /* 时钟：句柄/深度在本层，速率与门控交板级 ops */
+#include <linux/sysfs.h>           /* 属性表：登记/分组前缀/mode 判权/emit 截断（不做 VFS） */
 #endif
 
 /* A-profile 的软件帧是 64 字节整帧（16 字），一个任务 2 KB 与其它 QEMU 目标
@@ -2187,6 +2188,231 @@ static void clk_demo(void)
 }
 
 /* ============================================================
+ * sysfs 属性表的端到端读数（[SYSFS] 行）
+ * @details 本层没有 `/sys` 文件系统，验的是**表的语义**，也就是驱动把
+ *          `DEVICE_ATTR_RW()` 那张静态表填对之后能不能被正确理解：
+ *          - 登记：同名冲突 `-EEXIST`、空指针 `-EINVAL`、名字装不下
+ *            `-ENAMETOOLONG`（截断会让两个属性撞名，所以不截）；
+ *          - 分组：`demo.val` 前缀、重复组 `-EEXIST`、摘组只摘自己；
+ *          - 派发（本层的 cat/echo）：show 长度与内容、store 返回值传播、
+ *            只读属性写 `-EACCES`、只写属性读 `-EACCES`、名字不存在
+ *            `-ENOENT`、缓冲太小 `-EINVAL`、短缓冲可见截断；
+ *          - 缺 store 的 0644 属性：写必须 `-EIO`，不静默成功；
+ *          - `sysfs_emit()` 按 4 KiB 页截断、`sysfs_emit_at()` 越界不写、
+ *            `sysfs_streq()` 只容忍一个行尾换行；
+ *          - devm：登记一行、重复 `-EEXIST`、卸载回卷；非 devm 属性在卸载
+ *            时被强摘并计入 leftover（驱动漏摘的证据，不是静默泄漏）。
+ * ============================================================ */
+static int32 s_sysfs_bad;
+static uint32 s_sysfs_val;
+static uint32 s_sysfs_stores;
+
+static void sysfs_kv(const char *key, int32 got, int32 want)
+{
+    gext_kv("SYSFS", key, got);
+    if(got != want)
+    {
+        s_sysfs_bad = 1;
+    }
+}
+
+static ssize_t sysval_show(struct device *dev, struct device_attribute *attr,
+                              char *buf)
+{
+    (void)dev;
+    (void)attr;
+    return sysfs_emit(buf, "%u\n", s_sysfs_val);
+}
+
+static ssize_t sysval_store(struct device *dev, struct device_attribute *attr,
+                               const char *buf, size_t count)
+{
+    uint32 v = 0u;
+    size_t i;
+
+    (void)dev;
+    (void)attr;
+    if((count == 0u) || (buf[0] == 'x'))
+    {
+        return -EINVAL;      /* 坏值：派发层必须把错误原样传回调用者 */
+    }
+    for(i = 0u; i < count; i++)
+    {
+        if((buf[i] < '0') || (buf[i] > '9'))
+        {
+            break;
+        }
+        v = (v * 10u) + (uint32)(buf[i] - '0');
+    }
+    s_sysfs_val = v;
+    s_sysfs_stores++;
+    return (ssize_t)count;
+}
+
+static ssize_t syscnt_show(struct device *dev, struct device_attribute *attr,
+                              char *buf)
+{
+    (void)dev;
+    (void)attr;
+    return sysfs_emit(buf, "%u\n", s_sysfs_stores);
+}
+
+static ssize_t syskick_store(struct device *dev, struct device_attribute *attr,
+                                const char *buf, size_t count)
+{
+    (void)dev;
+    (void)attr;
+    (void)buf;
+    s_sysfs_stores++;
+    return (ssize_t)count;
+}
+
+static DEVICE_ATTR_RW(sysval);
+static DEVICE_ATTR_RO(syscnt);
+static DEVICE_ATTR_WO(syskick);
+/* mode 0644 但没有 store：写必须是 -EIO（Linux 的 dev_attr_store 同口径）。 */
+static DEVICE_ATTR(sysbroken, 0644, sysval_show, (ldrv_attr_store_fn)0);
+/* 名字装不下表里的 32 字节：建属性要响亮失败，不能截断。 */
+static struct device_attribute sysfs_long_attr =
+    __ATTR(a_very_long_attribute_name_that_overflows_the_table, 0444,
+           sysval_show, (ldrv_attr_store_fn)0);
+
+static struct attribute *sysfs_demo_attrs[] = {
+    &dev_attr_sysval.attr,
+    &dev_attr_syscnt.attr,
+    (struct attribute *)0
+};
+static const struct attribute_group sysfs_demo_grp = { "demo", sysfs_demo_attrs };
+
+static struct attribute *sysfs_g2_attrs[] = {
+    &dev_attr_syskick.attr,
+    &dev_attr_sysval.attr,
+    (struct attribute *)0
+};
+static const struct attribute_group sysfs_g2_grp = { "g2", sysfs_g2_attrs };
+
+static void sysfs_demo(void)
+{
+    static struct device dev;
+    static char page[ARK_SYSFS_PAGE_SIZE];
+    static char big[ARK_SYSFS_PAGE_SIZE + 64];
+    char buf[64];
+    int32 n;
+    uint32 before;
+    uint32 i;
+
+    dev.init_name = "sysfs-demo";
+    s_sysfs_bad = 0;
+    s_sysfs_val = 0u;
+    s_sysfs_stores = 0u;
+
+    /* ① 单个属性：建/计数/名字/重复/空指针/超长名/摘除 */
+    sysfs_kv("create", sysfs_create_file(&dev, &dev_attr_sysbroken.attr), 0);
+    sysfs_kv("count1", (int32)arkrtos_ldrv_sysfs_count(&dev), 1);
+    sysfs_kv("name0",
+             (clk_demo_streq(arkrtos_ldrv_sysfs_name(&dev, 0u), "sysbroken") != 0)
+                 ? 1 : 0, 1);
+    sysfs_kv("dup", sysfs_create_file(&dev, &dev_attr_sysbroken.attr), -EEXIST);
+    sysfs_kv("null", sysfs_create_file(&dev, (const struct attribute *)0), -EINVAL);
+    sysfs_kv("toolong", sysfs_create_file(&dev, &sysfs_long_attr.attr),
+             -ENAMETOOLONG);
+    sysfs_remove_file(&dev, &dev_attr_sysbroken.attr);
+    sysfs_kv("removed", (int32)arkrtos_ldrv_sysfs_count(&dev), 0);
+
+    /* ② 分组前缀、重复组、只摘自己 */
+    sysfs_kv("group", sysfs_create_group(&dev, &sysfs_demo_grp), 0);
+    sysfs_kv("gcount", (int32)arkrtos_ldrv_sysfs_count(&dev), 2);
+    sysfs_kv("gname0",
+             (clk_demo_streq(arkrtos_ldrv_sysfs_name(&dev, 0u), "demo.sysval") != 0)
+                 ? 1 : 0, 1);
+    sysfs_kv("gname1",
+             (clk_demo_streq(arkrtos_ldrv_sysfs_name(&dev, 1u), "demo.syscnt") != 0)
+                 ? 1 : 0, 1);
+    sysfs_kv("gdup", sysfs_create_group(&dev, &sysfs_demo_grp), -EEXIST);
+    sysfs_kv("gdup_count", (int32)arkrtos_ldrv_sysfs_count(&dev), 2);
+    sysfs_kv("g2", sysfs_create_group(&dev, &sysfs_g2_grp), 0);
+    sysfs_kv("g2count", (int32)arkrtos_ldrv_sysfs_count(&dev), 4);
+    sysfs_remove_group(&dev, &sysfs_g2_grp);
+    sysfs_kv("g2gone", (int32)arkrtos_ldrv_sysfs_count(&dev), 2);
+
+    /* ③ 按名派发：本层的 cat / echo */
+    n = arkrtos_ldrv_sysfs_read(&dev, "demo.sysval", buf, (uint32)sizeof(buf));
+    sysfs_kv("read_len", n, 2);
+    sysfs_kv("read_zero", (clk_demo_streq(buf, "0\n") != 0) ? 1 : 0, 1);
+    sysfs_kv("write", arkrtos_ldrv_sysfs_write(&dev, "demo.sysval", "321", 3u), 3);
+    sysfs_kv("wrote_val", (int32)s_sysfs_val, 321);
+    n = arkrtos_ldrv_sysfs_read(&dev, "demo.sysval", buf, (uint32)sizeof(buf));
+    sysfs_kv("read_back", n, 4);
+    sysfs_kv("read_back_val", (clk_demo_streq(buf, "321\n") != 0) ? 1 : 0, 1);
+    sysfs_kv("store_err", arkrtos_ldrv_sysfs_write(&dev, "demo.sysval", "x", 1u),
+             -EINVAL);
+    sysfs_kv("ro_write", arkrtos_ldrv_sysfs_write(&dev, "demo.syscnt", "1", 1u),
+             -EACCES);
+    sysfs_kv("missing", arkrtos_ldrv_sysfs_read(&dev, "nope", buf,
+                                               (uint32)sizeof(buf)), -ENOENT);
+    sysfs_kv("small", arkrtos_ldrv_sysfs_read(&dev, "demo.sysval", buf, 1u),
+             -EINVAL);
+    n = arkrtos_ldrv_sysfs_read(&dev, "demo.sysval", buf, 3u);
+    sysfs_kv("trunc_len", n, 2);
+    sysfs_kv("trunc_val", (clk_demo_streq(buf, "32") != 0) ? 1 : 0, 1);
+
+    /* 只写属性（顶层建一个）：读必须 -EACCES */
+    sysfs_kv("wo_add", device_create_file(&dev, &dev_attr_syskick), 0);
+    sysfs_kv("wo_read", arkrtos_ldrv_sysfs_read(&dev, "syskick", buf,
+                                               (uint32)sizeof(buf)), -EACCES);
+    device_remove_file(&dev, &dev_attr_syskick);
+
+    /* 0644 但缺 store：写 -EIO（不静默成功） */
+    sysfs_kv("eio_add", sysfs_create_file(&dev, &dev_attr_sysbroken.attr), 0);
+    sysfs_kv("eio_write", arkrtos_ldrv_sysfs_write(&dev, "sysbroken", "1", 1u),
+             -EIO);
+    sysfs_remove_file(&dev, &dev_attr_sysbroken.attr);
+
+    /* ④ emit / emit_at / streq */
+    n = sysfs_emit(page, "%u/%s/%08x", 7u, "abc", 0x20u);
+    sysfs_kv("emit_len", n, 14);
+    sysfs_kv("emit_val", (clk_demo_streq(page, "7/abc/00000020") != 0) ? 1 : 0, 1);
+    for(i = 0u; i < (uint32)(sizeof(big) - 1u); i++)
+    {
+        big[i] = 'a';
+    }
+    big[sizeof(big) - 1u] = '\0';
+    sysfs_kv("emit_trunc", sysfs_emit(page, "%s", big),
+             (int32)(ARK_SYSFS_PAGE_SIZE - 1u));
+    sysfs_kv("emit_at_oob",
+             sysfs_emit_at(page, (int)ARK_SYSFS_PAGE_SIZE, "x"), 0);
+    sysfs_kv("emit_at_neg", sysfs_emit_at(page, -1, "x"), 0);
+    sysfs_kv("streq_nl", sysfs_streq("abc", "abc\n") ? 1 : 0, 1);
+    sysfs_kv("streq_2nl", sysfs_streq("abc", "abc\n\n") ? 1 : 0, 0);
+
+    /* ⑤ devm 组：登记一行、重复 -EEXIST、卸载回卷 */
+    sysfs_remove_group(&dev, &sysfs_demo_grp);
+    sysfs_kv("devm_add", devm_device_add_group(&dev, &sysfs_demo_grp), 0);
+    sysfs_kv("devm_rows", (int32)dev.res_sysfs_used, 1);
+    sysfs_kv("devm_count", (int32)arkrtos_ldrv_sysfs_count(&dev), 2);
+    sysfs_kv("devm_dup", devm_device_add_group(&dev, &sysfs_demo_grp), -EEXIST);
+
+    /* ⑥ 非 devm 属性在卸载时被强摘并计数（驱动漏摘的证据） */
+    sysfs_kv("leftover_add", sysfs_create_file(&dev, &dev_attr_syscnt.attr), 0);
+    before = arkrtos_ldrv_sysfs_leftover();
+    arkrtos_ldrv_devres_release_all(&dev);
+    sysfs_kv("devm_after", (int32)dev.res_sysfs_used, 0);
+    sysfs_kv("teardown_count", (int32)arkrtos_ldrv_sysfs_count(&dev), 0);
+    sysfs_kv("leftover", (int32)(arkrtos_ldrv_sysfs_leftover() - before), 1);
+    sysfs_kv("after_read", arkrtos_ldrv_sysfs_read(&dev, "syscnt", buf,
+                                                  (uint32)sizeof(buf)), -ENOENT);
+
+    if(s_sysfs_bad == 0)
+    {
+        arkrtos_board_puts("[SYSFS] PASS\n");
+    }
+    else
+    {
+        arkrtos_board_puts("[SYSFS] FAIL\n");
+    }
+}
+
+/* ============================================================
  * gpiod 数组 / 硬件防抖 / gpio-hog 的端到端读数
  *          （[GPIOARR] / [DEBOUNCE] / [HOG] 行）
  * @details 三段都在 QEMU 上跑真链路：
@@ -3059,6 +3285,7 @@ int main(void)
     dma_pool_demo();
     dma_mask_demo();
     clk_demo();
+    sysfs_demo();
 #endif
 
 #if (ARKRTOS_USE_IRQ == 1)

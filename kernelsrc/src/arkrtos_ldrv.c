@@ -35,12 +35,16 @@
 #include <linux/regmap.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/dma-mapping.h>
+#include <linux/sysfs.h>
 #include "arkrtos_irq.h"
 #include "arkrtos_hal.h"     /* ARKRTOS_ENTER_CRITICAL：下半部泵的出队要跟 IRQ 入队互斥 */
 #include <stdarg.h>
 
 /* 前置声明：reset() 在文件前部就要查设备表，定义在后面。 */
 static uint32 s_devices_used(void);
+/* 属性表的卸载在 devres 回卷里最先跑，实现放在文末第十节（同 pool 的做法）。 */
+static void ldrv_sysfs_release(struct device *dev);
+static void ldrv_sysfs_forced_clear(void);
 
 /* ============================================================
  * 一、控制台：printf 与钩子
@@ -52,8 +56,27 @@ static arkrtos_ldrv_console_fn s_console;
 static char    s_line[LDRV_LINE_MAX];
 static uint32  s_line_len;
 
+/* 输出汇：默认是行缓冲（printk 走控制台）；`sysfs_emit()` 这类「格式化到
+ * 调用者缓冲区」的 API 临时把汇指到外部页上（Linux 侧就是 PAGESIZE 的
+ * 属性页）。之所以做加法而不是再写一份格式化器：两份必然分叉，一份
+ * 支持的格式子集才是「驱动源码原样编进来」真正验证到的东西。
+ * `s_out_ovf` 记「写满被丢过」—— 返回值已经表达了长度，这个位只是给
+ * sysfs_emit_at 的边界判断留个痕迹，不对外部行为做手脚。 */
+static char   *s_out_buf;
+static uint32  s_out_cap;
+static uint32  s_out_len;
+static uint32  s_out_ovf;
+
 static void ldrv_putc(char c)
 {
+    if (s_out_buf) {
+        if (s_out_len + 1u < s_out_cap) {
+            s_out_buf[s_out_len++] = c;
+        } else {
+            s_out_ovf = 1u;
+        }
+        return;
+    }
     if (s_line_len + 1u < LDRV_LINE_MAX) {
         s_line[s_line_len++] = c;
     }
@@ -384,6 +407,7 @@ int32 arkrtos_ldrv_reset(void)
     s_line_len = 0u;
     s_console = (arkrtos_ldrv_console_fn)0;
     ldrv_pool_forced_clear();
+    ldrv_sysfs_forced_clear();
     return ARKRTOS_LDRV_OK;
 }
 
@@ -561,7 +585,10 @@ void arkrtos_ldrv_devres_release_all(struct device *dev)
     if (!dev) {
         return;
     }
-    /* 先放 GPIO 描述符、再摘中断，最后才是堆内存：两个回调都可能碰到驱动
+    /* 属性表排最前：它是用户态的入口（`cat`/`echo` 的替身），设备要走了
+     * 还留着入口，下一次窗口期就会回调到已经卸载的驱动上。 */
+    ldrv_sysfs_release(dev);
+    /* 再放 GPIO 描述符、再摘中断，最后才是堆内存：两个回调都可能碰到驱动
      * 自己的上下文，必须都排在 kfree 之前。 */
     arkrtos_ldrv_devres_release_gpiod_array(dev);
     arkrtos_ldrv_devres_release_gpiod(dev);
@@ -4098,6 +4125,607 @@ int32 arkrtos_ldrv_init(void)
         return ARKRTOS_LDRV_ERR_STATE;
     }
     return arkrtos_ldrv_probe_all();
+}
+
+/* ============================================================
+ * 十、sysfs：属性登记与 show/store 派发（本层没有 /sys 文件系统）
+ *
+ *          Linux 驱动把「哪个值叫什么、谁能读、谁能写」写成静态属性表，
+ *          用户态 `cat`/`echo` 就拿到它。本层做的是这张表的**语义**：
+ *          同名冲突、表满、分组前缀、按名派发、mode 判权限、没有回调回
+ *          `-EIO`。不做的是文件系统本身（inode/目录项/poll）—— 那需要
+ *          VFS，而本层连 `open()` 都没有。
+ *
+ *          派发入口 `arkrtos_ldrv_sysfs_read()/write()` 就是本层的 `cat`/
+ *          `echo`：门禁用它逐条对账，板级/示例也可以把它接给小 shell。
+ *          所以「属性真的能读能写」是被验证过的，不是「结构体填对了」。
+ * ============================================================ */
+
+/* 属性页大小：Linux 的 sysfs show 回调拿到的就是 PAGESIZE（4 KiB）缓冲。
+ * 常量在 <linux/sysfs.h> 里（驱动侧也要用它交代缓冲大小）。 */
+#define ARK_LDRV_PAGE_SIZE ARK_SYSFS_PAGE_SIZE
+
+/* 卸载时没经 devm 登记、仍留在表上的属性数：驱动漏了 sysfs_remove_group()
+ * 的证据。Linux 下这种漏叫「sysfs 目录项指向已释放内存」，这里能计数。 */
+static uint32 s_sysfs_leftover;
+
+static void ldrv_sysfs_forced_clear(void)
+{
+    s_sysfs_leftover = 0u;
+}
+
+u32 arkrtos_ldrv_sysfs_leftover(void)
+{
+    return s_sysfs_leftover;
+}
+
+/* 定长拷贝（cap 含 NUL），返回写下的长度；超长由调用方先判。 */
+static uint32 ldrv_str_copy(char *dst, uint32 cap, const char *src)
+{
+    uint32 n = 0u;
+
+    if (!dst || cap == 0u) {
+        return 0u;
+    }
+    while (src && src[n] && (n + 1u) < cap) {
+        dst[n] = src[n];
+        n++;
+    }
+    dst[n] = '\0';
+    return n;
+}
+
+static int32 ldrv_str_same(const char *a, const char *b)
+{
+    uint32 i = 0u;
+
+    if (!a || !b) {
+        return 0;
+    }
+    while (a[i] && b[i]) {
+        if (a[i] != b[i]) {
+            return 0;
+        }
+        i++;
+    }
+    return (a[i] == b[i]) ? 1 : 0;
+}
+
+/* 按登记名查表，命中返回下标，否则 -1。 */
+static int32 ldrv_sysfs_find(const struct device *dev, const char *name)
+{
+    u32 i;
+
+    if (!dev || !name) {
+        return -1;
+    }
+    for (i = 0u; i < dev->sysfs_used; i++) {
+        if (ldrv_str_same(dev->sysfs[i].name, name)) {
+            return (int32)i;
+        }
+    }
+    return -1;
+}
+
+static void ldrv_sysfs_clear_slot(struct device *dev, u32 idx)
+{
+    u32 k;
+
+    for (k = idx + 1u; k < dev->sysfs_used; k++) {
+        dev->sysfs[k - 1u] = dev->sysfs[k];
+    }
+    dev->sysfs_used--;
+    dev->sysfs[dev->sysfs_used].attr = (const struct attribute *)0;
+    dev->sysfs[dev->sysfs_used].name[0] = '\0';
+}
+
+/* 登记一条：名字已拼好（含分组前缀）。同名 -EEXIST、表满 -ENOSPC、
+ * 名字装不下一律 -ENAMETOOLONG —— 截断名字会让两个属性撞成一个。 */
+static int ldrv_sysfs_add(struct device *dev, const struct attribute *attr,
+                          const char *name)
+{
+    if (!dev || !attr || !attr->name || !name) {
+        return -EINVAL;
+    }
+    if (dev->sysfs_used >= ARK_LDRV_SYSFS_MAX) {
+        return -ENOSPC;
+    }
+    if (ldrv_sysfs_find(dev, name) >= 0) {
+        return -EEXIST;
+    }
+    if (ldrv_cstr_len(name) + 1u > ARK_LDRV_SYSFS_NAME_MAX) {
+        return -ENAMETOOLONG;
+    }
+    (void)ldrv_str_copy(dev->sysfs[dev->sysfs_used].name,
+                        ARK_LDRV_SYSFS_NAME_MAX, name);
+    dev->sysfs[dev->sysfs_used].attr = attr;
+    dev->sysfs_used++;
+    return 0;
+}
+
+static void ldrv_sysfs_del_name(struct device *dev, const char *name)
+{
+    int32 idx;
+
+    if (!dev) {
+        return;
+    }
+    idx = ldrv_sysfs_find(dev, name);
+    if (idx >= 0) {
+        ldrv_sysfs_clear_slot(dev, (u32)idx);
+    }
+}
+
+/* 属性名 = 组名前缀 + 属性名的拼装；返回 0 成功、-ENAMETOOLONG 装不下。 */
+static int ldrv_sysfs_full_name(const struct attribute_group *grp,
+                                const struct attribute *attr, char *out,
+                                uint32 cap)
+{
+    uint32 n = 0u;
+
+    if (!grp || !attr || !attr->name || !out) {
+        return -EINVAL;
+    }
+    if (grp->name && grp->name[0]) {
+        n = ldrv_cstr_len(grp->name);
+        if (n + 1u >= cap) {
+            return -ENAMETOOLONG;
+        }
+        (void)ldrv_str_copy(out, cap, grp->name);
+        out[n++] = '.';
+        out[n] = '\0';
+        if (n + ldrv_cstr_len(attr->name) + 1u > cap) {
+            return -ENAMETOOLONG;
+        }
+        (void)ldrv_str_copy(out + n, cap - n, attr->name);
+        return 0;
+    }
+    if (ldrv_cstr_len(attr->name) + 1u > cap) {
+        return -ENAMETOOLONG;
+    }
+    (void)ldrv_str_copy(out, cap, attr->name);
+    return 0;
+}
+
+int sysfs_create_file(struct device *dev, const struct attribute *attr)
+{
+    if (!dev || !attr || !attr->name) {
+        return -EINVAL;
+    }
+    return ldrv_sysfs_add(dev, attr, attr->name);
+}
+
+void sysfs_remove_file(struct device *dev, const struct attribute *attr)
+{
+    u32 i;
+
+    if (!dev || !attr) {
+        return;
+    }
+    for (i = 0u; i < dev->sysfs_used; i++) {
+        if (dev->sysfs[i].attr == attr) {
+            ldrv_sysfs_clear_slot(dev, i);
+            return;
+        }
+    }
+}
+
+int sysfs_create_group(struct device *dev, const struct attribute_group *grp)
+{
+    uint32 made = 0u;
+    uint32 i;
+    int rc = 0;
+
+    if (!dev || !grp || !grp->attrs) {
+        return -EINVAL;
+    }
+    for (i = 0u; grp->attrs[i]; i++) {
+        char name[ARK_LDRV_SYSFS_NAME_MAX];
+
+        rc = ldrv_sysfs_full_name(grp, grp->attrs[i], name, sizeof(name));
+        if (rc == 0) {
+            rc = ldrv_sysfs_add(dev, grp->attrs[i], name);
+        }
+        if (rc != 0) {
+            break;
+        }
+        made++;
+    }
+    if (rc != 0) {
+        /* 整组回卷：建到一半失败时把本组已经建好的摘掉，不留半个接口
+         * （Linux internal_create_group() 同口径）。 */
+        uint32 k;
+
+        for (k = 0u; k < made; k++) {
+            char name[ARK_LDRV_SYSFS_NAME_MAX];
+
+            if (ldrv_sysfs_full_name(grp, grp->attrs[k], name,
+                                     sizeof(name)) == 0) {
+                ldrv_sysfs_del_name(dev, name);
+            }
+        }
+    }
+    return rc;
+}
+
+void sysfs_remove_group(struct device *dev, const struct attribute_group *grp)
+{
+    uint32 i;
+
+    if (!dev || !grp || !grp->attrs) {
+        return;
+    }
+    for (i = 0u; grp->attrs[i]; i++) {
+        char name[ARK_LDRV_SYSFS_NAME_MAX];
+
+        if (ldrv_sysfs_full_name(grp, grp->attrs[i], name, sizeof(name)) == 0) {
+            ldrv_sysfs_del_name(dev, name);
+        }
+    }
+}
+
+int sysfs_create_groups(struct device *dev,
+                        const struct attribute_group **groups)
+{
+    uint32 i;
+
+    if (!dev) {
+        return -EINVAL;
+    }
+    for (i = 0u; groups && groups[i]; i++) {
+        int rc = sysfs_create_group(dev, groups[i]);
+
+        if (rc != 0) {
+            /* 最多回卷已经建好的那几组（组 0..i-1）。 */
+            uint32 k;
+
+            for (k = 0u; k < i; k++) {
+                sysfs_remove_group(dev, groups[k]);
+            }
+            return rc;
+        }
+    }
+    return 0;
+}
+
+void sysfs_remove_groups(struct device *dev,
+                         const struct attribute_group **groups)
+{
+    uint32 i;
+
+    if (!dev) {
+        return;
+    }
+    for (i = 0u; groups && groups[i]; i++) {
+        sysfs_remove_group(dev, groups[i]);
+    }
+}
+
+int device_create_file(struct device *dev, const struct device_attribute *attr)
+{
+    if (!dev || !attr) {
+        return -EINVAL;
+    }
+    return sysfs_create_file(dev, &attr->attr);
+}
+
+void device_remove_file(struct device *dev,
+                        const struct device_attribute *attr)
+{
+    if (dev && attr) {
+        sysfs_remove_file(dev, &attr->attr);
+    }
+}
+
+int device_add_groups(struct device *dev,
+                      const struct attribute_group **groups)
+{
+    return sysfs_create_groups(dev, groups);
+}
+
+void device_remove_groups(struct device *dev,
+                          const struct attribute_group **groups)
+{
+    sysfs_remove_groups(dev, groups);
+}
+
+void devm_device_remove_group(struct device *dev,
+                              const struct attribute_group *grp);
+
+/* devm 版：登记进设备的 devres，卸载时自动摘。表满/建组失败都回错误，
+ * 不把「登记了但没建」的半条留在表里。 */
+int devm_device_add_group(struct device *dev, const struct attribute_group *grp)
+{
+    int rc;
+
+    if (!dev || !grp) {
+        return -EINVAL;
+    }
+    if (dev->res_sysfs_used >= ARK_LDRV_DEVRES_SYSFS_MAX) {
+        return -ENOSPC;
+    }
+    rc = sysfs_create_group(dev, grp);
+    if (rc != 0) {
+        return rc;
+    }
+    dev->res_sysfs[dev->res_sysfs_used].grp = grp;
+    dev->res_sysfs_used++;
+    return 0;
+}
+
+int devm_device_add_groups(struct device *dev,
+                           const struct attribute_group **groups)
+{
+    uint32 i;
+
+    if (!dev) {
+        return -EINVAL;
+    }
+    for (i = 0u; groups && groups[i]; i++) {
+        int rc = devm_device_add_group(dev, groups[i]);
+
+        if (rc != 0) {
+            /* 回卷：本组及前面建好的都摘掉，devres 登记一并退回。 */
+            uint32 k;
+
+            for (k = 0u; k < i; k++) {
+                devm_device_remove_group(dev, groups[k]);
+            }
+            return rc;
+        }
+    }
+    return 0;
+}
+
+/* 从 devres 表里摘掉一组登记（显式 remove 与卸载释放共用），返回是否摘到。 */
+static int32 ldrv_sysfs_drop_devres(struct device *dev,
+                                    const struct attribute_group *grp)
+{
+    u32 i;
+
+    for (i = 0u; i < dev->res_sysfs_used; i++) {
+        if (dev->res_sysfs[i].grp == grp) {
+            u32 k;
+
+            for (k = i + 1u; k < dev->res_sysfs_used; k++) {
+                dev->res_sysfs[k - 1u] = dev->res_sysfs[k];
+            }
+            dev->res_sysfs_used--;
+            dev->res_sysfs[dev->res_sysfs_used].grp =
+                (const struct attribute_group *)0;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void devm_device_remove_group(struct device *dev,
+                              const struct attribute_group *grp)
+{
+    if (!dev || !grp) {
+        return;
+    }
+    sysfs_remove_group(dev, grp);
+    (void)ldrv_sysfs_drop_devres(dev, grp);
+}
+
+void devm_device_remove_groups(struct device *dev,
+                               const struct attribute_group **groups)
+{
+    uint32 i;
+
+    if (!dev) {
+        return;
+    }
+    for (i = 0u; groups && groups[i]; i++) {
+        devm_device_remove_group(dev, groups[i]);
+    }
+}
+
+/* 设备卸载时的属性回卷：先摘 devm 登记的组（逆序，与登记相反），再把
+ * 剩下**没经 devm 登记**的属性全部扔掉并计数 —— 驱动忘了 sysfs_remove_group()
+ * 是驱动自己的 bug，读数要看得见（`arkrtos_ldrv_sysfs_leftover()`），
+ * 但设备已经不存在时留着这些入口只会把用户态引到已释放的驱动数据上。 */
+static void ldrv_sysfs_release(struct device *dev)
+{
+    if (!dev) {
+        return;
+    }
+    while (dev->res_sysfs_used > 0u) {
+        const struct attribute_group *grp;
+
+        dev->res_sysfs_used--;
+        grp = dev->res_sysfs[dev->res_sysfs_used].grp;
+        dev->res_sysfs[dev->res_sysfs_used].grp =
+            (const struct attribute_group *)0;
+        if (grp) {
+            sysfs_remove_group(dev, grp);
+        }
+    }
+    s_sysfs_leftover += dev->sysfs_used;
+    dev->sysfs_used = 0u;
+    {
+        u32 i;
+
+        for (i = 0u; i < ARK_LDRV_SYSFS_MAX; i++) {
+            dev->sysfs[i].attr = (const struct attribute *)0;
+            dev->sysfs[i].name[0] = '\0';
+        }
+    }
+}
+
+/* ---- 派发入口：本层的 `cat` / `echo` ---------------------------------- */
+
+u32 arkrtos_ldrv_sysfs_count(const struct device *dev)
+{
+    return dev ? dev->sysfs_used : 0u;
+}
+
+const char *arkrtos_ldrv_sysfs_name(const struct device *dev, u32 idx)
+{
+    if (!dev || idx >= dev->sysfs_used) {
+        return (const char *)0;
+    }
+    return dev->sysfs[idx].name;
+}
+
+/* show 回调拿到的是 Linux 那样的一页缓冲：先用内部页接，再按调用者的容量
+ * 拷贝 —— 否则一个按 PAGESIZE 写的 show（`sysfs_emit` 的标准写法）会把
+ * 小缓冲写穿。返回值 = 拷贝后的长度（不含 NUL）。 */
+static char s_sysfs_page[ARK_LDRV_PAGE_SIZE];
+
+int32 arkrtos_ldrv_sysfs_read(struct device *dev, const char *name,
+                              char *buf, u32 len)
+{
+    int32 idx;
+    const struct device_attribute *da;
+    ssize_t n;
+    u32 copy;
+
+    if (!dev || !name || !buf || len < 2u) {
+        return -EINVAL;
+    }
+    idx = ldrv_sysfs_find(dev, name);
+    if (idx < 0) {
+        return -ENOENT;
+    }
+    if ((dev->sysfs[idx].attr->mode & 0444u) == 0u) {
+        return -EACCES;      /* 只写属性：Linux 是 VFS 在 open() 时拒绝 */
+    }
+    da = to_dev_attr(dev->sysfs[idx].attr);
+    if (!da->show) {
+        return -EIO;         /* Linux dev_attr_show：没有 show 就是 -EIO */
+    }
+    n = da->show(dev, (struct device_attribute *)da, s_sysfs_page);
+    if (n < 0) {
+        return (int32)n;
+    }
+    if (n > (ssize_t)(ARK_LDRV_PAGE_SIZE - 1u)) {
+        n = (ssize_t)(ARK_LDRV_PAGE_SIZE - 1u);   /* 一页装不下：可见地截断 */
+    }
+    s_sysfs_page[n] = '\0';
+    copy = (u32)n;
+    if (copy > len - 1u) {
+        copy = len - 1u;
+    }
+    {
+        u32 i;
+
+        for (i = 0u; i < copy; i++) {
+            buf[i] = s_sysfs_page[i];
+        }
+        buf[copy] = '\0';
+    }
+    return (int32)copy;
+}
+
+int32 arkrtos_ldrv_sysfs_write(struct device *dev, const char *name,
+                               const char *buf, u32 len)
+{
+    int32 idx;
+    const struct device_attribute *da;
+    ssize_t n;
+
+    if (!dev || !name || !buf) {
+        return -EINVAL;
+    }
+    idx = ldrv_sysfs_find(dev, name);
+    if (idx < 0) {
+        return -ENOENT;
+    }
+    if ((dev->sysfs[idx].attr->mode & 0222u) == 0u) {
+        return -EACCES;      /* 只读属性：`echo` 到它上面必须是权限错 */
+    }
+    da = to_dev_attr(dev->sysfs[idx].attr);
+    if (!da->store) {
+        return -EIO;
+    }
+    n = da->store(dev, (struct device_attribute *)da, buf, (size_t)len);
+    if (n < 0) {
+        return (int32)n;
+    }
+    return (int32)n;
+}
+
+/* ---- sysfs_emit 一族 ---------------------------------------------------- */
+
+/* 把格式化输出暂时接到调用者的页上。返回写下的字节数（不含 NUL），发生
+ * 截断时返回值就是容量 - 1。 */
+static int ldrv_emit(char *buf, uint32 cap, const char *fmt, va_list ap)
+{
+    char   *prev_buf;
+    uint32  prev_cap;
+    uint32  prev_len;
+    uint32  prev_ovf;
+    int     n;
+
+    prev_buf = s_out_buf;
+    prev_cap = s_out_cap;
+    prev_len = s_out_len;
+    prev_ovf = s_out_ovf;
+    s_out_buf = buf;
+    s_out_cap = cap;
+    s_out_len = 0u;
+    s_out_ovf = 0u;
+    ldrv_vformat(fmt, ap);
+    buf[s_out_len] = '\0';
+    n = (int)s_out_len;
+    s_out_buf = prev_buf;
+    s_out_cap = prev_cap;
+    s_out_len = prev_len;
+    s_out_ovf = prev_ovf;
+    return n;
+}
+
+int sysfs_emit(char *buf, const char *fmt, ...)
+{
+    va_list ap;
+    int n;
+
+    if (!buf || !fmt) {
+        return -EINVAL;
+    }
+    va_start(ap, fmt);
+    n = ldrv_emit(buf, ARK_LDRV_PAGE_SIZE, fmt, ap);
+    va_end(ap);
+    return n;
+}
+
+int sysfs_emit_at(char *buf, int at, const char *fmt, ...)
+{
+    va_list ap;
+    int n;
+
+    if (!buf || !fmt) {
+        return -EINVAL;
+    }
+    if (at < 0 || (uint32)at >= ARK_LDRV_PAGE_SIZE) {
+        return 0;            /* Linux 在这里 WARN：偏移越界，什么都不写 */
+    }
+    va_start(ap, fmt);
+    n = ldrv_emit(buf + at, ARK_LDRV_PAGE_SIZE - (uint32)at, fmt, ap);
+    va_end(ap);
+    return n;
+}
+
+bool sysfs_streq(const char *s1, const char *s2)
+{
+    uint32 i = 0u;
+
+    if (!s1 || !s2) {
+        return false;
+    }
+    while (s1[i] && s1[i] == s2[i]) {
+        i++;
+    }
+    if (s1[i] == s2[i]) {
+        return true;         /* 两串完全一致 */
+    }
+    /* 只容忍**一个**行尾换行：`echo 1 > attr` 送来的是 "1\n"。 */
+    if (s1[i] == '\0' && s2[i] == '\n' && s2[i + 1u] == '\0') {
+        return true;
+    }
+    return false;
 }
 
 #endif /* ARKRTOS_USE_LINUX_DRV */

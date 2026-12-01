@@ -28,16 +28,17 @@
 | GPIO 编号与记账 | gpiolib（`gpio_chip` + `gpio_request`） | 8 槽 chip 表 + 256 线位图记账 |
 | 打印 | `dev_err` / `printk` | 极简格式化器（支持 `%08x`、`%08lx`、`%-8s`） |
 | 时钟 | `clk_get` / `clk_prepare_enable` / `clk_get_rate` | 句柄与深度在 shim，速率/门控交板级（见 §4.11） |
+| 属性表 | `DEVICE_ATTR_RW` / `sysfs_create_group` / `sysfs_emit` | 登记表 + 分组前缀 + 按名派发；不做 VFS（见 §4.13） |
 
 ## 2 组成
 
 ```
-kernelsrc/linuxshim/include/linux/      # 18 个薄头文件，全部自研，不含 Linux 源码
+kernelsrc/linuxshim/include/linux/      # 19 个薄头文件，全部自研，不含 Linux 源码
     types.h errno.h kernel.h io.h printk.h slab.h of.h device.h
     platform_device.h module.h clk.h gpio.h gpio/driver.h gpio/consumer.h
-    interrupt.h regmap.h pinctrl/consumer.h dma-mapping.h
+    interrupt.h regmap.h pinctrl/consumer.h dma-mapping.h sysfs.h
 kernelsrc/include/arkrtos_ldrv.h        # Ark 侧账本与入口（灌 arena、init、stats）
-kernelsrc/src/arkrtos_ldrv.c            # ~2550 行：arena/devres/设备树/platform/gpiolib/gpiod/regmap/pinctrl/dma/clk/请求中断/printf
+kernelsrc/src/arkrtos_ldrv.c            # ~4730 行：arena/devres/设备树/platform/gpiolib/gpiod/regmap/pinctrl/dma/clk/中断/printf/sysfs
 board/imx6ull_100ask/drvgpio_mxc.c      # 首个 Linux 写法驱动：i.MX6UL GPIO1..5（**板级**）
 ```
 
@@ -151,7 +152,8 @@ readb/writeb/setbits_le32/clrbits_le32`。
   与具体 IOMUX，内核核心只做消费者语义（见 §4.5）；
 - regmap 的寄存器缓存（regcache）、`regmap_field`/`regmap_irq`/`regmap_bus`、
   I2C/SPI 总线后端、`regmap_read_poll_timeout` 一族（见 §4.4）；
-- 电源管理、`sysfs`、`debugfs`；
+- 电源管理、`debugfs`；`sysfs` 只做**属性表的语义**（登记/分组/派发/emit），
+  不做文件系统：没有 inode、目录项、`poll()`、`bin_attribute`、`is_visible()`（见 §4.13）；
 - phandle / `__symbols__` / 子节点遍历；`of_property_read_u32` 只读 1 个 cell；
 - 动态内存增长（arena 是链接期定长 4 KB，不允许睡眠，`GFP_*` 被忽略）。
 
@@ -570,6 +572,50 @@ void dmam_pool_destroy(struct dma_pool *pool);
   块"记进 `arkrtos_ldrv_dma_pool_forced()` —— 驱动卸载路径漏放块时，这个读数
   会说话，而不是静默泄漏。
 
+### 4.13 sysfs：属性表的语义，不做文件系统
+
+```c
+int  sysfs_create_file (struct device *dev, const struct attribute *attr);
+int  sysfs_create_group(struct device *dev, const struct attribute_group *grp);
+int  devm_device_add_group(struct device *dev, const struct attribute_group *grp);
+void sysfs_remove_group(struct device *dev, const struct attribute_group *grp);
+int  sysfs_emit   (char *buf, const char *fmt, ...);
+int  sysfs_emit_at(char *buf, int at, const char *fmt, ...);
+bool sysfs_streq  (const char *s1, const char *s2);
+```
+
+驱动的 `DEVICE_ATTR_RW()` 是**自描述接口**：静态表里写着"哪个值叫什么、谁能读、
+谁能写"，show/store 是回调。本层没有 VFS，所以只做这张表的**语义**：
+
+- **登记表挂在 `struct device` 上**（8 格，名字上限 31 字节）。同名 `-EEXIST`、
+  表满 `-ENOSPC`、空指针 `-EINVAL`、名字装不下 `-ENAMETOOLONG` —— **不截断**：
+  截断会让两个属性撞名，比报错危险得多。
+- **分组名带前缀**（`name.attr`），`sysfs_create_group()` 建到一半失败会把本组
+  **已经建好的**全部摘掉再回错（Linux 的 `internal_create_group()` 同口径，
+  否则 probe 失败会留下半个接口）；`remove_group()` 只摘自己那几条。
+- **按名派发就是本层的 `cat` / `echo`**：`arkrtos_ldrv_sysfs_read/write()`。
+  `show` 拿到的是一页 4 KiB（Linux 的 `PAGESIZE`），返回值是内容长度；
+  写只读属性、读只写属性按 `attr.mode` 判 `-EACCES`（Linux 是 VFS 在 open 时判，
+  本层没有 open，所以在派发口判）；名字不存在 `-ENOENT`；`show`/`store` 缺失
+  `-EIO`（Linux 的 `dev_attr_show/store` 同口径）；调用者缓冲比内容短时**可见地
+  截断**（返回值变小），不越界。
+- **`sysfs_emit()` 复用同一份格式化器**（`ldrv_putc` 加了一个"输出汇"），不另写
+  一份 snprintf —— 两份格式化器必然分叉，而"驱动源码原样编进来"验证的正是这份子集。
+  写入超过一页按 Linux 截断（最多 4095 字节 + NUL），`sysfs_emit_at()` 偏移越界回 0。
+- **`sysfs_streq()` 容忍一个行尾 `\n`**（`echo 1 > ...` 会带换行），两个换行不等。
+- **devm 组在设备卸载时回卷**，且 `release_all()` 里排在最前（sysfs → gpiod 数组 →
+  gpiod → clk → 池 → 中断 → dma → res[]）：设备要走了还留着用户态入口，回调会
+  打到已卸载驱动的数据上。**没经 devm 登记、也没显式摘的属性**在卸载时被强摘，
+  并累加 `arkrtos_ldrv_sysfs_leftover()` —— 驱动漏摘的证据，不是静默泄漏。
+
+### 4.14 属性表的大小与 `ssize_t`
+
+`size_t` / `ssize_t` 由 shim 提供，但按 libc 的守卫宏（`_SIZE_T_DEFINED` /
+`_SSIZE_T_` / `_SSIZE_T_DEFINED`）让位：宿主门禁链接 MinGW libc（i686，二者分别是
+`unsigned int` / `int`），目标上不链接 libc。宽度用 `__SIZE_TYPE__` /
+`__PTRDIFF_TYPE__` 取编译器口径，两处一致，语义不丢 —— 这也是宿主用例能在同一份
+源码上跑的原因。
+
 ## 5 开关与构建
 
 - 开关：`ARKRTOS_USE_LINUX_DRV`，**默认 0**（`kernelsrc/include/arkrtos_features.h`
@@ -797,8 +843,56 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [CLK] unknown_rate=0
 [CLK] optional_null=1
 [CLK] devm_rows=1
-[CLK] devm_after=0
 [CLK] PASS
+[SYSFS] create=0
+[SYSFS] count1=1
+[SYSFS] name0=1
+[SYSFS] dup=-17
+[SYSFS] null=-22
+[SYSFS] toolong=-36
+[SYSFS] removed=0
+[SYSFS] group=0
+[SYSFS] gcount=2
+[SYSFS] gname0=1
+[SYSFS] gname1=1
+[SYSFS] gdup=-17
+[SYSFS] gdup_count=2
+[SYSFS] g2=0
+[SYSFS] g2count=4
+[SYSFS] g2gone=2
+[SYSFS] read_len=2
+[SYSFS] read_zero=1
+[SYSFS] write=3
+[SYSFS] wrote_val=321
+[SYSFS] read_back=4
+[SYSFS] read_back_val=1
+[SYSFS] store_err=-22
+[SYSFS] ro_write=-13
+[SYSFS] missing=-2
+[SYSFS] small=-22
+[SYSFS] trunc_len=2
+[SYSFS] trunc_val=1
+[SYSFS] wo_add=0
+[SYSFS] wo_read=-13
+[SYSFS] eio_add=0
+[SYSFS] eio_write=-5
+[SYSFS] emit_len=14
+[SYSFS] emit_val=1
+[SYSFS] emit_trunc=4095
+[SYSFS] emit_at_oob=0
+[SYSFS] emit_at_neg=0
+[SYSFS] streq_nl=1
+[SYSFS] streq_2nl=0
+[SYSFS] devm_add=0
+[SYSFS] devm_rows=1
+[SYSFS] devm_count=2
+[SYSFS] devm_dup=-17
+[SYSFS] leftover_add=0
+[SYSFS] devm_after=0
+[SYSFS] teardown_count=0
+[SYSFS] leftover=1
+[SYSFS] after_read=-2
+[SYSFS] PASS
 ```
 
 读法：
@@ -879,6 +973,15 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 | `[CLK] round=1008` | `clk_round_rate` 派发板级，按其 16 Hz 取整 |
 | `[CLK] unknown_rate=0` / `optional_null=1` | 板级不认识的时钟 rate 0；`devm_clk_get_optional` 折 NULL 而不是错误 |
 | `[CLK] devm_rows=1` / `devm_after=0` | `devm_clk_get` 占一行登记，`release_all` 后句柄归还、登记归零 |
+| `[SYSFS] dup=-17` / `null=-22` / `toolong=-36` | 同名、空指针、超长名三种失败各是各的 errno；名字不截断（截断会撞名） |
+| `[SYSFS] gname0=1` / `gname1=1` / `g2gone=2` | 组名前缀真拼进属性名；`remove_group` 只摘自己的两条 |
+| `[SYSFS] read_len=2` / `read_zero=1` / `read_back_val=1` | 读走 show 回调、内容经 4 KiB 页回读，写进去的值能原样读回来 |
+| `[SYSFS] ro_write=-13` / `wo_read=-13` / `eio_write=-5` | 只读不许写、只写不许读（`-EACCES`）；缺 store 的 0644 属性写 `-EIO`，不静默成功 |
+| `[SYSFS] missing=-2` / `small=-22` / `trunc_len=2` | 名字不存在 `-ENOENT`；缓冲装不下内容 `-EINVAL`；只差一点时可见截断 |
+| `[SYSFS] emit_trunc=4095` / `emit_at_oob=0` | `sysfs_emit` 按一页截断；`emit_at` 偏移越界一个字都不写 |
+| `[SYSFS] streq_nl=1` / `streq_2nl=0` | `sysfs_streq` 只容忍一个行尾换行 |
+| `[SYSFS] devm_rows=1` / `devm_after=0` / `teardown_count=0` | devm 组占一行，卸载回卷干净 |
+| `[SYSFS] leftover=1` / `after_read=-2` | 非 devm 属性卸载时被强摘并计数；之后不可达（不是静默泄漏） |
 
 ## 7 门禁 `tools/ldrv_gate.py`
 
@@ -886,7 +989,7 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 
 1. **关档零符号**：`LDRV=0` 构建后 `arm-none-eabi-nm` 查不到任何 shim 符号；
 2. **开关一致**：`features.h` 默认 0 与 `Kconfig.features` 同名项同时存在；
-3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：818 条断言，覆盖 arena
+3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：906 条断言，覆盖 arena
    （首次适配/拆分/前后合并/耗尽/复用清零）、devres（登记/逆序回卷/表满/外部指针
    拒绝）、设备树（存在/缺失/长度不足/index/bool/整串 compatible/name 兜底）、
    platform（重名/表满/无 probe/匹配与探测/探测失败记账/资源与 IRQ/注销）、gpiolib
@@ -921,7 +1024,12 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
    卸载 release_all 再强收一块且块只退回板级一次）、**clk**（无 ops 时句柄照发、rate 0、set/round
    `-ENOTSUP`；同 `(dev,id)` 复用与回收；prepare/enable 两套深度与不平衡记账；池满
    4+1；板级 ops 的 rate/set/round 派发；板级不认识时钟 rate 0 与 optional 折 NULL；
-   devm 两行两 put；登记表满 `-ENOMEM` 且句柄回卷）、
+   devm 两行两 put；登记表满 `-ENOMEM` 且句柄回卷）、**sysfs**（同名 `-EEXIST`/
+   表满 `-ENOSPC`/超长名 `-ENAMETOOLONG`/空指针 `-EINVAL`；分组前缀、重复组
+   `-EEXIST`、只摘自己、建组中途表满整组回卷且回卷后不可达；派发的 show 长度/
+   内容/store 错误传播/`-EACCES`/`-EIO`/`-ENOENT`/短缓冲截断；`sysfs_emit` 一页
+   截断与 NUL、`emit_at` 三个越界位；`streq` 六种组合；devm 组登记/重复/表满/
+   卸载回卷；非 devm 属性卸载被丢弃并计数）、
    `printf`（`%08x`/`%08lx`/`%-8s`/`%08d` 符号位/
    `%p`/`%%`/行尾只补一个换行）；
 4. **QEMU 逐行对账**：5 路探测基址从 `board/imx6ull_100ask/arkrtos_board.c` 的
@@ -932,11 +1040,12 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
    行（`heap_used=440 peak=480 devres=10`）、15 行 `[GPIOD]` + 11 行 `[REGMAP]` +
    14 行 `[PINCTRL]` + 16 行 `[DMA]` + 17 行 `[SG]` + 29 行 `[DMAPOOL]` +
    21 行 `[DMAMASK]` + 9 行 `[GPIOARR]` + 9 行 `[DEBOUNCE]` + 10 行 `[HOG]` +
-   7 行 `[IRQSHARE]` + 11 行 `[IRQTHREAD]` + 19 行 `[CLK]` 读数与十四个 `PASS`
+   7 行 `[IRQSHARE]` + 11 行 `[IRQTHREAD]` + 19 行 `[CLK]` + 49 行 `[SYSFS]`
+   读数与十五个 `PASS`
    （`[DMA]` 那段多一行 `mask_noptr`），且不得出现
    `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`。
 
-门禁自带 `self_check()`：合成一份好日志必须全过；84 类坏日志（缺 `[LDRV] PASS`、
+门禁自带 `self_check()`：合成一份好日志必须全过；101 类坏日志（缺 `[LDRV] PASS`、
 基址错、探测数错、devres 未回卷、heap 数错、errno 错、编号边界错、GPIO 中断号丢失、
 bank1 借用 bank0 的合并号、最后一线不加偏移、probe 摘要漏 `irq=`、
 负向 rc 错、漏进 `FAIL`、漏进 `A7 FATAL`、gpiod 中断号映射丢失、gpiod noent 错、
@@ -959,6 +1068,12 @@ gpiod 请求泄漏、缺 `[GPIOD] PASS`、regmap 越界放行、regmap 读到缓
    required mask 低于 32 位、and_coherent 失败却改了掩码、段长默认值丢失、
    devm 池没登记、普通 destroy 强收、devm 登记泄漏、卸载没强收活跃块、
    强收的块没退回板级、缺 `[DMAMASK] PASS`、
+   sysfs 同名不拒、sysfs 空指针放行、sysfs 超长名截断、sysfs 组前缀丢失、
+   sysfs 重复组放行、sysfs 建组失败留下半个接口、sysfs 摘组带走别人的属性、
+   sysfs 只读属性可写、sysfs 只写属性可读、sysfs 缺 store 静默成功、
+   sysfs emit 不按页截断、sysfs emit_at 越界照写、sysfs streq 多吃一个换行、
+   sysfs devm 登记泄漏、sysfs 遗留属性不计数、sysfs 卸载后仍可达、
+   缺 `[SYSFS] PASS`、
    缺 `[IRQSHARE]`/`[IRQTHREAD] PASS`）必须各自被抓到
    —— 判据退化了要当场暴露。
 
@@ -1002,3 +1117,6 @@ gpiod 请求泄漏、缺 `[GPIOD] PASS`、regmap 越界放行、regmap 读到缓
   子节点形状在开 FDT 之前不复刻（语义一致：申请 + 锁方向 + 可选 `line-name` 没有对应
   消费者 API，驱动的确用不到）。
 - **`devm_*` 只回收内存与 MMIO 登记**，没有 `devm_add_action` 之类通用析构链。
+- **`sysfs` 没有文件系统**：`/sys` 一棵树、inode/目录项、`poll()`、`bin_attribute`、
+  `is_visible()` 都没做；属性表的语义（登记/前缀/派发/权限/emit 截断/devm 回卷）
+  已经按 Linux 的 errno 口径验过，接 VFS 时只需把"按名派发"换成"按 inode 找属性"。

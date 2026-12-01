@@ -32,13 +32,14 @@ not driver-body changes. What a driver actually needs from the kernel is:
 | GPIO numbering and accounting | gpiolib (`gpio_chip` + `gpio_request`) | 8-slot chip table + 256-line bitmap |
 | Logging | `dev_err` / `printk` | minimal formatter (`%08x`, `%08lx`, `%-8s`) |
 | Clocks | `clk_get` / `clk_prepare_enable` / `clk_get_rate` | handle and depth here, rate and gating on the board (see 4.11) |
+| Attribute tables | `DEVICE_ATTR_RW` / `sysfs_create_group` / `sysfs_emit` | registry + group prefix + dispatch by name; no VFS (see 4.13) |
 
 ## 2 Composition
 
 ```
-kernelsrc/linuxshim/include/linux/      18 thin headers, all self-written (no Linux source)
+kernelsrc/linuxshim/include/linux/      19 thin headers, all self-written (no Linux source)
 kernelsrc/include/arkrtos_ldrv.h        Ark-side ledger and entry points
-kernelsrc/src/arkrtos_ldrv.c            ~2550 lines: arena/devres/DT/platform/gpiolib/gpiod/regmap/pinctrl/dma/clk/irq/printf
+kernelsrc/src/arkrtos_ldrv.c            ~4730 lines: arena/devres/DT/platform/gpiolib/gpiod/regmap/pinctrl/dma/clk/irq/printf/sysfs
 board/imx6ull_100ask/drvgpio_mxc.c     first Linux-style driver: i.MX6UL GPIO1..5 (board-level)
 
 **Why the chip driver is not under `kernelsrc/src/`**: every example Makefile picks up
@@ -155,8 +156,10 @@ side** (`pinctrl_register`/`pinctrl_desc`/`pinctrl_map` tables, which belong to 
 board and a specific IOMUX — the core only provides consumer semantics, see 4.5);
 regmap's
 register cache (regcache), `regmap_field`/`regmap_irq`/`regmap_bus`, I2C/SPI
-backends, `regmap_read_poll_timeout` (see 4.4); power management,
-`sysfs`, `debugfs`; phandle / child-node traversal (1-cell `of_property_read_u32`
+backends, `regmap_read_poll_timeout` (see 4.4); power management, `debugfs`;
+`sysfs` only for the **semantics of the attribute table** (registry, groups,
+dispatch, emit), not the filesystem — no inodes, dentries, `poll()`,
+`bin_attribute` or `is_visible()` (see 4.13); phandle / child-node traversal (1-cell `of_property_read_u32`
 only); dynamic heap growth (a fixed 4 KB link-time arena, non-sleeping, `GFP_*`
 ignored).
 
@@ -635,6 +638,59 @@ would be wrong: what the driver stored must be what it reads back.
   `arkrtos_ldrv_dma_pool_forced()` — a driver that forgets to free on unload has
   that number speaking up instead of leaking silently.
 
+### 4.13 sysfs: attribute-table semantics, not a filesystem
+
+```c
+int  sysfs_create_file (struct device *dev, const struct attribute *attr);
+int  sysfs_create_group(struct device *dev, const struct attribute_group *grp);
+int  devm_device_add_group(struct device *dev, const struct attribute_group *grp);
+void sysfs_remove_group(struct device *dev, const struct attribute_group *grp);
+int  sysfs_emit   (char *buf, const char *fmt, ...);
+int  sysfs_emit_at(char *buf, int at, const char *fmt, ...);
+bool sysfs_streq  (const char *s1, const char *s2);
+```
+
+`DEVICE_ATTR_RW()` is a **self-describing interface**: the static table says which
+value is called what and who may read or write it, and show/store are callbacks.
+With no VFS here, this layer only does the **semantics** of that table:
+
+- **The registry hangs off `struct device`** (8 slots, names up to 31 bytes).
+  Duplicate name `-EEXIST`, full table `-ENOSPC`, NULL `-EINVAL`, name too long
+  `-ENAMETOOLONG` — and **no truncation**: truncating would make two attributes
+  collide, which is far worse than an error.
+- **Group names are prefixed** (`name.attr`), and a `sysfs_create_group()` that
+  fails halfway removes everything it already created in that group before
+  returning (same as Linux's `internal_create_group()`, otherwise a failed probe
+  leaves half an interface behind); `remove_group()` drops only its own.
+- **Dispatch by name is this layer's `cat`/`echo`**:
+  `arkrtos_ldrv_sysfs_read/write()`. `show` gets a 4 KiB page (Linux `PAGESIZE`)
+  and returns the length; writing a read-only attribute or reading a write-only
+  one is `-EACCES` by `attr.mode` (Linux judges this in VFS `open()`, which does
+  not exist here); an unknown name is `-ENOENT`; a missing `show`/`store` is
+  `-EIO` (Linux `dev_attr_show/store`); a caller buffer too small for the content
+  **truncates visibly** (smaller return value), never overruns.
+- **`sysfs_emit()` reuses the same formatter** (via an output sink added to
+  `ldrv_putc`) instead of a second snprintf — two formatters would drift apart,
+  and "the driver source compiles as-is" is exactly what that subset is for.
+  Overlong output truncates at one page (at most 4095 bytes plus NUL);
+  `sysfs_emit_at()` past the page writes nothing.
+- **`sysfs_streq()` tolerates one trailing `\n`** (`echo 1 > ...` adds it); two
+  newlines differ.
+- **devm groups roll back at device teardown**, and `release_all()` does sysfs
+  first (sysfs → gpiod array → gpiod → clk → pool → IRQ → DMA → `res[]`): a
+  user-facing entry left behind after the device goes away would call back into
+  unloaded driver data. Attributes neither devm-registered nor explicitly removed
+  are **force-dropped** at teardown and counted in
+  `arkrtos_ldrv_sysfs_leftover()` — evidence of a driver leak, not a silent one.
+
+### 4.14 `size_t` / `ssize_t` and table sizes
+
+The shim provides `size_t`/`ssize_t` but yields to libc's guard macros
+(`_SIZE_T_DEFINED` / `_SSIZE_T_` / `_SSIZE_T_DEFINED`): the host gate links MinGW
+libc (i686, `unsigned int`/`int`), the target links no libc at all. The widths come
+from `__SIZE_TYPE__`/`__PTRDIFF_TYPE__`, so both agree and the same test source
+runs in the host gate and on target.
+
 ## 5 Switch and build
 
 `ARKRTOS_USE_LINUX_DRV`, default **0** (`arkrtos_features.h` + `Kconfig.features`).
@@ -926,14 +982,27 @@ and the rate reflects the new value; `round=1008` shows `clk_round_rate` reaches
 the board's 16 Hz rounding; `unknown_rate=0`/`optional_null=1` show a board-unknown
 clock reads 0 and `devm_clk_get_optional` folds to NULL; `devm_rows=1`/
 `devm_after=0` show one row registered and the handle returned on release.
+In `[SYSFS]`, `dup=-17`/`null=-22`/`toolong=-36` keep the three registration
+failures apart and never truncate a name; `gname0=1`/`gname1=1`/`g2gone=2` show
+the group prefix really lands in the attribute names and `remove_group` drops only
+its own; `read_len=2`/`read_zero=1`/`read_back_val=1` show reads come from the
+show callback through the 4 KiB page and a stored value round-trips;
+`ro_write=-13`/`wo_read=-13`/`eio_write=-5` show mode-checked `-EACCES` and a
+missing store as a loud `-EIO`; `missing=-2`/`small=-22`/`trunc_len=2` show
+`-ENOENT`, `-EINVAL` and visible truncation; `emit_trunc=4095`/`emit_at_oob=0`
+show page-bounded emit and an out-of-range offset writing nothing;
+`streq_nl=1`/`streq_2nl=0` show the single-newline tolerance; `devm_rows=1`/
+`devm_after=0`/`teardown_count=0` show a clean devm rollback; and
+`leftover=1`/`after_read=-2` show a non-devm attribute force-dropped and counted,
+unreachable afterwards.
 
 ## 7 Gate `tools/ldrv_gate.py`
 
 Four parts, all required: (1) `LDRV=0` has **zero** shim symbols under `nm`;
 (2) switch default 0 consistent between `features.h` and `Kconfig`; (3) host test
-`test_ldrv_host.c` — **818** assertions across arena/devres/device-tree/platform/
+`test_ldrv_host.c` — **906** assertions across arena/devres/device-tree/platform/
 gpiolib/gpiod/interrupt/printf/regmap/pinctrl/dma/scatterlist/dma-pool/dma-mask/
-clk/gpiod-array/shared-irq/threaded-irq; (4) QEMU line-by-line reconciliation — 5 controller bases derived
+clk/sysfs/gpiod-array/shared-irq/threaded-irq; (4) QEMU line-by-line reconciliation — 5 controller bases derived
 from `IMX6UL_GPIO_BASE(n)`/`IMX6UL_GPIO_NUM`, lines-per-controller from
 `MXC_GPIO_NR_LINES`, and the merged IRQ numbers from `IMX6UL_GPIO_IRQ(n)` (no
 hard-coded constants), with every `gpio_to_irq` expectation recomputed from that
@@ -942,10 +1011,11 @@ plus the negative probe `rc=-5`,
 gpiolib readouts, the `heap_used=440 peak=480 devres=10` ledger, 15 `[GPIOD]` +
 11 `[REGMAP]` + 14 `[PINCTRL]` + 16 `[DMA]` + 17 `[SG]` + 29 `[DMAPOOL]` +
 21 `[DMAMASK]` + 9 `[GPIOARR]` + 9 `[DEBOUNCE]` + 10 `[HOG]` + 7 `[IRQSHARE]` +
-11 `[IRQTHREAD]` + 19 `[CLK]` readouts and all fourteen `PASS` lines,
+11 `[IRQTHREAD]` + 19 `[CLK]` + 49 `[SYSFS]` readouts and all fifteen `PASS`
+lines,
 with no
 `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`. The gate carries a `self_check()` that
-fails if any of 84 bad-log mutations goes uncaught (including an unwound-less
+fails if any of 101 bad-log mutations goes uncaught (including an unwound-less
 partial array, a faked debounce without a hook, a hog with lines left behind, a
 chip that failed to roll back, a non-inverted active-low hog, a shared fan-out
 that stops at the first `IRQ_NONE`, a line detached too early or leaked after the
@@ -967,7 +1037,14 @@ reusing bank-0's merged number, a last-line mapping without the offset, a probe
 summary omitting `irq=`, a gpiod IRQ mapping lost, a clk rate faked without ops, a
 clk set silently accepted without ops, a clk round faked, a board set_rate not
 dispatched, an uncounted clk imbalance, a lost clk handle, a leaked devm clk
-registration, or a missing `[CLK] PASS`). It registers as `ci_gate`'s `ldrv` item.
+registration, a `sysfs` duplicate name accepted, a NULL attribute accepted, a
+long name truncated, a lost group prefix, a duplicate group accepted, a failed
+group leaving attributes behind, a `remove_group` taking foreign attributes, a
+read-only attribute writable, a write-only attribute readable, a missing store
+succeeding silently, an unbounded `sysfs_emit`, an out-of-range `sysfs_emit_at`
+writing anyway, a `sysfs_streq` eating two newlines, a leaked devm sysfs row, an
+uncounted leftover attribute, or a leftover still reachable after teardown, or a
+missing `[CLK]`/`[SYSFS] PASS`). It registers as `ci_gate`'s `ldrv` item.
 
 A second gate, **`tools/hw_decoupling_gate.py`** (`hw-decoupling` in `ci_gate`),
 checks that no chip driver lives in the kernel core: after stripping
@@ -997,3 +1074,8 @@ against; reconfirm DR readback and the IRQ path on silicon. Only one driver
 longer block them (4.2) — tracked in `docs/欠账盘点.md`. On LA64 a future `ARKRTOS_USE_FDT` bridge can fill
 the same C table with parsed blobs without touching drivers. `devm_*` reclaims only
 memory and MMIO registrations — there is no generic `devm_add_action` chain.
+`sysfs` has no filesystem: no `/sys` tree, inodes, dentries, `poll()`,
+`bin_attribute` or `is_visible()`; the table semantics (registry, prefix,
+dispatch, mode checks, page-bounded emit, devm rollback) are verified with
+Linux's errno contract, so wiring a VFS later only means replacing "dispatch by
+name" with "find the attribute by inode".

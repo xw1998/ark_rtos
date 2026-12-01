@@ -86,6 +86,29 @@ struct ldrv_devres_pool {
     struct dma_pool *pool;
 };
 
+/* sysfs 属性登记表：属性对象是驱动里静态定义的，这里只记「哪个设备上叫什么
+ * 名字」——分组会把组名前缀拼进来，所以名字要单独存一份（定长 32 字节，含
+ * NUL；更长的名字建组时显式失败，不截断）。 */
+#define ARK_LDRV_SYSFS_MAX      8
+#define ARK_LDRV_SYSFS_NAME_MAX 32
+
+struct attribute;
+
+struct ldrv_sysfs_entry {
+    const struct attribute *attr;   /* 驱动静态表里的那份，不复制回调 */
+    char                    name[ARK_LDRV_SYSFS_NAME_MAX];
+};
+
+/* devm_device_add_group() 的登记项：卸载时 sysfs_remove_group()。与上面各表
+ * 同理分开：释放动作是「摘掉用户态入口」，不是 kfree/free_irq。 */
+#define ARK_LDRV_DEVRES_SYSFS_MAX 2
+
+struct attribute_group;
+
+struct ldrv_devres_sysfs {
+    const struct attribute_group *grp;
+};
+
 struct device {
     const char          *init_name;
     void                *driver_data;
@@ -105,6 +128,10 @@ struct device {
     u32                  res_clk_used;
     struct ldrv_devres_pool res_pool[ARK_LDRV_DEVRES_POOL_MAX];
     u32                  res_pool_used;
+    struct ldrv_sysfs_entry sysfs[ARK_LDRV_SYSFS_MAX];
+    u32                  sysfs_used;
+    struct ldrv_devres_sysfs res_sysfs[ARK_LDRV_DEVRES_SYSFS_MAX];
+    u32                  res_sysfs_used;
     /* DMA 掩码：Linux 是 `u64 *dma_mask` + `u64 coherent_dma_mask`，驱动既会
      * 经 dma_set_mask() 设置，也会直接写 `*dev->dma_mask`。两个字段都保留：
      * 指针为空时按 Linux 语义「没有专门设置」，读数走 coherent 那一份。 */

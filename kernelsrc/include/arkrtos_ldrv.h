@@ -275,6 +275,32 @@ typedef struct {
 /* 读时钟层账本；out 为空返回 ARKRTOS_LDRV_ERR_PARAM。 */
 int32 arkrtos_ldrv_clk_stats(arkrtos_ldrv_clk_stats_t *out);
 
+/* ============================================================
+ * sysfs 属性表的派发入口（**本层没有 /sys 文件系统**）
+ * @details 驱动侧用 `sysfs_create_group()` / `DEVICE_ATTR_*` 把「哪个值叫什么、
+ *          谁能读写」写成静态表；本层做的是这张表的语义（同名冲突、表满、
+ *          分组前缀、按名派发、mode 判权限），不做文件系统本身。
+ *
+ *          下面三个读数就是本层的 `cat`/`echo`：门禁用它们逐条对账，
+ *          板级/小 shell 也可以把属性暴露成命令。
+ *
+ *          `sysfs_read` 给 show 回调的是 Linux 那样的 4 KiB 页（回调里
+ *          写 `sysfs_emit()`），返回拷贝到调用者缓冲的长度；`len` 不够时
+ *          可见地截断（返回值变小），不越界。`sysfs_write` 原样转给 store，
+ *          返回 store 的返回值（正常是 count）。两条都按 mode 判 `-EACCES`
+ *          （Linux 是 VFS 在 open() 时判的）。
+ * ============================================================ */
+uint32 arkrtos_ldrv_sysfs_count(const struct device *dev);
+const char *arkrtos_ldrv_sysfs_name(const struct device *dev, uint32 idx);
+int32 arkrtos_ldrv_sysfs_read(struct device *dev, const char *name,
+                              char *buf, uint32 len);
+int32 arkrtos_ldrv_sysfs_write(struct device *dev, const char *name,
+                               const char *buf, uint32 len);
+
+/* 设备卸载时还留在表上、**没经 devm 登记**的属性个数（驱动忘摘的证据）。
+ * 这些入口在卸载时会被强制扔掉（留着会指向已释放的驱动数据），但计数留下。 */
+uint32 arkrtos_ldrv_sysfs_leftover(void);
+
 #ifdef __cplusplus
 }
 #endif

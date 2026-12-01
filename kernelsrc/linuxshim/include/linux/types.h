@@ -31,6 +31,22 @@ typedef arkrtos_uptr_t phys_addr_t;
 typedef arkrtos_uptr_t resource_size_t;
 typedef arkrtos_uptr_t dma_addr_t;
 
+/* size_t / ssize_t：Linux 驱动签名里躲不开（`sysfs` 的 show/store 就是
+ * `ssize_t (*)(..., char *buf)` 与 `size_t count`）。目标上不链接 libc，由这里
+ * 给；宿主门禁里 libc 也会给同名类型（MinGW 是 i686：`size_t` 是 unsigned int、
+ * `ssize_t` 是 int），所以都按标准守卫宏让位，避免 "conflicting types"。
+ * 宽度取编译器内建的 __SIZE_TYPE__ / __PTRDIFF_TYPE__：这正是各 ABI 下
+ * 与指针同宽的整型，与 Linux 的 `ssize_t = long`（LP64）/`int`（ILP32）一致。 */
+#if !defined(_SIZE_T_DEFINED) && !defined(__SIZE_T_DEFINED)
+typedef __SIZE_TYPE__ size_t;
+#define _SIZE_T_DEFINED 1
+#endif
+#if !defined(_SSIZE_T_) && !defined(_SSIZE_T_DEFINED)
+typedef __PTRDIFF_TYPE__ ssize_t;
+#define _SSIZE_T_ 1
+#define _SSIZE_T_DEFINED 1
+#endif
+
 #ifndef __iomem
 #define __iomem
 #endif
