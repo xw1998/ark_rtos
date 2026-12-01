@@ -1847,16 +1847,51 @@ static void test_dma(void)
     CK_EQ(arkrtos_ldrv_devres_dma_used(&dev), 0u, "dma: release_all drains dmam table");
     CK_EQ(s_dma_free_n, 3u, "dma: release_all frees the remaining block once");
 
-    /* 掩码 */
+    /* 掩码：没有 dma_mask 指针的设备连设置都不该成功（Linux 是 -EIO） */
+    CK_EQ(dma_set_mask(&dev, DMA_BIT_MASK(32)), -EIO,
+          "dma: set_mask without dma_mask pointer -> -EIO");
+    CK_EQ(dma_get_required_mask(&dev), 0,
+          "dma: required mask unknown when no mask was ever set");
+    dev.dma_mask = &dev.dma_mask_store;
+    CK_EQ(dma_get_required_mask(&dev), 0,
+          "dma: required mask still unknown with a null mask value");
     CK_EQ(dma_set_mask(&dev, DMA_BIT_MASK(32)), 0, "dma: set_mask 32-bit ok");
-    CK_EQ(dma_set_coherent_mask(&dev, DMA_BIT_MASK(64)), 0,
-          "dma: set_coherent_mask 64-bit ok");
+    CK_EQ(*dev.dma_mask, DMA_BIT_MASK(32), "dma: set_mask stores through the pointer");
+    CK_EQ(dma_get_required_mask(&dev), DMA_BIT_MASK(32),
+          "dma: required mask is the 32-bit device mask");
+    CK_EQ(dma_set_mask(&dev, DMA_BIT_MASK(24)), 0, "dma: set_mask 24-bit ok");
+    CK_EQ(dma_get_required_mask(&dev), DMA_BIT_MASK(32),
+          "dma: required mask never goes below 32 bits");
+    CK_EQ(dma_set_coherent_mask(&dev, DMA_BIT_MASK(40)), 0,
+          "dma: set_coherent_mask 40-bit ok");
+    CK_EQ(dev.coherent_dma_mask, DMA_BIT_MASK(40),
+          "dma: coherent mask stored on the device");
+    CK_EQ(dma_get_required_mask(&dev), DMA_BIT_MASK(40),
+          "dma: required mask prefers the coherent mask");
+    CK_EQ(dma_set_mask_and_coherent(&dev, DMA_BIT_MASK(32)), 0,
+          "dma: set_mask_and_coherent 32-bit ok");
+    CK_EQ(*dev.dma_mask, DMA_BIT_MASK(32), "dma: and_coherent sets the device mask");
+    CK_EQ(dev.coherent_dma_mask, DMA_BIT_MASK(32),
+          "dma: and_coherent sets the coherent mask");
+    CK_EQ(dma_set_mask_and_coherent(&dev, (u64)0), -EINVAL,
+          "dma: and_coherent 0 -> -EINVAL");
+    CK_EQ(dev.coherent_dma_mask, DMA_BIT_MASK(32),
+          "dma: failed and_coherent leaves the coherent mask alone");
     CK_EQ(dma_set_mask(&dev, (u64)0), -EINVAL, "dma: set_mask 0 -> -EINVAL");
-    CK_EQ(dma_set_mask((struct device *)0, DMA_BIT_MASK(32)), -EINVAL,
-          "dma: set_mask NULL dev -> -EINVAL");
+    CK_EQ(dma_set_mask((struct device *)0, DMA_BIT_MASK(32)), -EIO,
+          "dma: set_mask NULL dev -> -EIO");
+    CK_EQ(dma_set_coherent_mask((struct device *)0, DMA_BIT_MASK(32)), -EIO,
+          "dma: set_coherent_mask NULL dev -> -EIO");
+    CK_PTR_EQ(dma_max_mapping_size(&dev), ~(arkrtos_uptr_t)0,
+              "dma: max mapping size is 'no known limit'");
+    CK_EQ(dma_get_max_seg_size(&dev), 0x10000u,
+          "dma: max segment size defaults to 64 KiB");
     CK_EQ((int)(DMA_BIT_MASK(32) >> 32), 0, "dma: DMA_BIT_MASK(32) has high bits clear");
     CK_EQ((int)(DMA_BIT_MASK(32) & (u64)0xffffffff), -1,
           "dma: DMA_BIT_MASK(32) low 32 bits all set");
+    dev.dma_mask = (u64 *)0;
+    dev.dma_mask_store = (u64)0;
+    dev.coherent_dma_mask = (u64)0;
 
     (void)arkrtos_ldrv_dma_set_ops((const struct arkrtos_ldrv_dma_ops *)0);
 }
@@ -2257,6 +2292,46 @@ static void test_dma_pool(void)
     CK_PTR_EQ(over != (struct dma_pool *)0, 1,
               "pool: freed table slot is reusable again");
     CK_EQ(dma_pool_destroy(over), 0, "pool: last pool destroyed");
+
+    /* ⑪ dmam 池：登记表 2 项，销毁/卸载时强制退回活跃块并计数 */
+    CK_EQ(arkrtos_ldrv_dma_pool_forced(), 0u, "dmam pool: no forced frees yet");
+    CK_PTR_EQ(dmam_pool_create("d", (struct device *)0, 16u, 4u, 0u),
+              (struct dma_pool *)0, "dmam pool: NULL dev -> NULL");
+    CK_PTR_EQ(dmam_pool_create((const char *)0, &dev, 16u, 4u, 0u),
+              (struct dma_pool *)0, "dmam pool: NULL name -> NULL");
+    CK_PTR_EQ(dmam_pool_create("bad", &dev, 16u, 3u, 0u),
+              (struct dma_pool *)0, "dmam pool: bad align -> NULL");
+    CK_EQ(dev.res_pool_used, 0u, "dmam pool: rejected creates do not register");
+    p = dmam_pool_create("d0", &dev, 16u, 4u, 0u);
+    CK_PTR_EQ(p != (struct dma_pool *)0, 1, "dmam pool: first pool created");
+    CK_EQ(dev.res_pool_used, 1u, "dmam pool: first pool registered");
+    fill[0] = dmam_pool_create("d1", &dev, 16u, 1u, 0u);
+    CK_PTR_EQ(fill[0] != (struct dma_pool *)0, 1, "dmam pool: second pool created");
+    CK_EQ(dev.res_pool_used, 2u, "dmam pool: two pools registered");
+    CK_PTR_EQ(dmam_pool_create("d2", &dev, 16u, 1u, 0u), (struct dma_pool *)0,
+              "dmam pool: registration table full -> NULL");
+    CK_EQ(dev.res_pool_used, 2u, "dmam pool: table full keeps both entries");
+
+    /* 活跃块未放就销毁：强收一块、登记摘掉、块表归还 */
+    s_pool_free_n = 0u;
+    ha = DMA_MAPPING_ERROR;
+    a = dma_pool_alloc(p, GFP_KERNEL, &ha);
+    CK_PTR_EQ(a != (void *)0, 1, "dmam pool: block allocated");
+    CK_EQ(dma_pool_destroy(p), -EBUSY, "dmam pool: raw destroy refuses while busy");
+    CK_EQ(arkrtos_ldrv_dma_pool_forced(), 0u, "dmam pool: raw destroy forces nothing");
+    dmam_pool_destroy(p);
+    CK_EQ(arkrtos_ldrv_dma_pool_forced(), 1u, "dmam pool: forced free counted");
+    CK_EQ(s_pool_free_n, 1u, "dmam pool: live block returned to the board");
+    CK_EQ(dev.res_pool_used, 1u, "dmam pool: explicit destroy unregistered");
+
+    /* 剩下的池留一块活跃块，由设备卸载整池收回 */
+    b = dma_pool_alloc(fill[0], GFP_KERNEL, &hb);
+    CK_PTR_EQ(b != (void *)0, 1, "dmam pool: second pool serves a block");
+    s_pool_free_n = 0u;
+    arkrtos_ldrv_devres_release_all(&dev);
+    CK_EQ(dev.res_pool_used, 0u, "dmam pool: release_all drained the pool table");
+    CK_EQ(arkrtos_ldrv_dma_pool_forced(), 2u, "dmam pool: second forced free counted");
+    CK_EQ(s_pool_free_n, 1u, "dmam pool: release_all returned the live block once");
     (void)arkrtos_ldrv_dma_set_ops((const struct arkrtos_ldrv_dma_ops *)0);
 }
 

@@ -375,6 +375,8 @@ def judge(text, geo):
     need(r"^\[DMA\] dmam_used=1$", "dmam registers in the device DMA table")
     need(r"^\[DMA\] dmam_full_err=1$", "dmam table full -> explicit NULL")
     need(r"^\[DMA\] dmam_after=1$", "explicit dmam_free drops one entry")
+    need(r"^\[DMA\] mask_noptr=-5$",
+         "dma_set_mask without a dma_mask pointer -> -EIO")
     need(r"^\[DMA\] mask_bad=-22$", "dma_set_mask(0) -> -EINVAL")
     need(r"^\[DMA\] PASS$", "DMA PASS")
 
@@ -442,6 +444,40 @@ def judge(text, geo):
     need(r"^\[DMAPOOL\] bad_boundary=1$",
          "pool: boundary smaller than size is rejected")
     need(r"^\[DMAPOOL\] PASS$", "DMAPOOL PASS")
+
+    # --- DMA 掩码协商 + dmam 池：设备没挂 dma_mask 指针时设置必须 -EIO（Linux
+    #     同口径），掩码一定要记到设备上并成为 required mask 的读数来源，required
+    #     永远不低于 32 位；dmam 池在设备卸载时把活跃块强制退回并计数 ---
+    need(r"^\[DMAMASK\] no_ptr=-5$",
+         "mask: no dma_mask pointer -> -EIO (not -EINVAL)")
+    need(r"^\[DMAMASK\] unknown=1$", "mask: required mask is unknown before any set")
+    need(r"^\[DMAMASK\] zero=-22$", "mask: zero mask -> -EINVAL")
+    need(r"^\[DMAMASK\] set32=0$", "mask: 32-bit mask accepted")
+    need(r"^\[DMAMASK\] req32=1$", "mask: required mask reads the device mask")
+    need(r"^\[DMAMASK\] set24=0$", "mask: narrower mask accepted")
+    need(r"^\[DMAMASK\] req_never_below32=1$",
+         "mask: required mask never falls below 32 bits")
+    need(r"^\[DMAMASK\] and64=0$", "mask: set_mask_and_coherent ok")
+    need(r"^\[DMAMASK\] req64=1$", "mask: required mask follows the coherent mask")
+    need(r"^\[DMAMASK\] and_zero=-22$", "mask: and_coherent with 0 -> -EINVAL")
+    need(r"^\[DMAMASK\] req_kept=1$",
+         "mask: a failed and_coherent leaves the masks alone")
+    need(r"^\[DMAMASK\] max_seg=65536$",
+         "mask: max segment size defaults to 64 KiB")
+    need(r"^\[DMAMASK\] dmam_create=1$", "dmam pool: created")
+    need(r"^\[DMAMASK\] dmam_reg=1$", "dmam pool: registered in the device table")
+    need(r"^\[DMAMASK\] dmam_alloc=1$", "dmam pool: serves a block")
+    need(r"^\[DMAMASK\] dmam_busy=-16$",
+         "dmam pool: raw destroy still refuses while busy")
+    need(r"^\[DMAMASK\] dmam_forced0=0$",
+         "dmam pool: raw destroy forces nothing")
+    need(r"^\[DMAMASK\] dmam_release_reg=0$",
+         "dmam pool: release_all drains the pool table")
+    need(r"^\[DMAMASK\] dmam_release_forced=1$",
+         "dmam pool: release_all forces the live block out and counts it")
+    need(r"^\[DMAMASK\] dmam_release_free=1$",
+         "dmam pool: the forced block goes back to the board exactly once")
+    need(r"^\[DMAMASK\] PASS$", "DMAMASK PASS")
 
     # --- gpiod 数组：一次取全部描述符、active-low 从标志格来、put 后记账回 0；
     #     坏档里第二个编号越界必须整组回卷（-ENODEV 且 requests 留 0） ---
@@ -650,6 +686,7 @@ def _synthetic(geo, **over):
         "[DMA] dmam_used=%d" % over.get("dma_used", 1),
         "[DMA] dmam_full_err=%d" % over.get("dma_full", 1),
         "[DMA] dmam_after=%d" % over.get("dma_after", 1),
+        "[DMA] mask_noptr=%d" % over.get("dma_mask_noptr", -5),
         "[DMA] mask_bad=%d" % over.get("dma_mask", -22),
     ]
     if over.get("dma_pass", True):
@@ -708,6 +745,29 @@ def _synthetic(geo, **over):
     ]
     if over.get("dmapool_pass", True):
         rows.append("[DMAPOOL] PASS")
+        rows.append("[DMAMASK] no_ptr=%d" % over.get("dm_no_ptr", -5))
+        rows.append("[DMAMASK] unknown=%d" % over.get("dm_unknown", 1))
+        rows.append("[DMAMASK] zero=%d" % over.get("dm_zero", -22))
+        rows.append("[DMAMASK] set32=%d" % over.get("dm_set32", 0))
+        rows.append("[DMAMASK] req32=%d" % over.get("dm_req32", 1))
+        rows.append("[DMAMASK] set24=%d" % over.get("dm_set24", 0))
+        rows.append("[DMAMASK] req_never_below32=%d"
+                    % over.get("dm_req_min32", 1))
+        rows.append("[DMAMASK] and64=%d" % over.get("dm_and64", 0))
+        rows.append("[DMAMASK] req64=%d" % over.get("dm_req64", 1))
+        rows.append("[DMAMASK] and_zero=%d" % over.get("dm_and_zero", -22))
+        rows.append("[DMAMASK] req_kept=%d" % over.get("dm_req_kept", 1))
+        rows.append("[DMAMASK] max_seg=%d" % over.get("dm_max_seg", 0x10000))
+        rows.append("[DMAMASK] dmam_create=%d" % over.get("dm_create", 1))
+        rows.append("[DMAMASK] dmam_reg=%d" % over.get("dm_reg", 1))
+        rows.append("[DMAMASK] dmam_alloc=%d" % over.get("dm_alloc", 1))
+        rows.append("[DMAMASK] dmam_busy=%d" % over.get("dm_busy", -16))
+        rows.append("[DMAMASK] dmam_forced0=%d" % over.get("dm_forced0", 0))
+        rows.append("[DMAMASK] dmam_release_reg=%d" % over.get("dm_rel_reg", 0))
+        rows.append("[DMAMASK] dmam_release_forced=%d"
+                    % over.get("dm_rel_forced", 1))
+        rows.append("[DMAMASK] dmam_release_free=%d" % over.get("dm_rel_free", 1))
+        rows.append("[DMAMASK] PASS")
     rows += [
         "[GPIOARR] count=%d" % over.get("ga_count", 2),
         "[GPIOARR] ndescs=%d" % over.get("ga_ndescs", 2),
@@ -860,6 +920,19 @@ def self_check():
         ("pool alloc faked without ops", {"dp_noops_alloc": 0, "dp_noops_handle": 1}),
         ("pool accepts tiny boundary", {"dp_bad_boundary": 0}),
         ("pool PASS missing", {"dmapool_pass": False}),
+        ("mask accepted without a dma_mask pointer", {"dm_no_ptr": 0}),
+        ("required mask invented before any set", {"dm_unknown": 0}),
+        ("mask 0 accepted", {"dm_zero": 0}),
+        ("set_mask did not store the mask", {"dm_req32": 0}),
+        ("required mask below 32 bits", {"dm_req_min32": 0}),
+        ("and_coherent faked the mask", {"dm_req64": 0}),
+        ("failed and_coherent clobbered the mask", {"dm_req_kept": 0}),
+        ("segment size default lost", {"dm_max_seg": 0}),
+        ("dmam pool not registered", {"dm_reg": 0}),
+        ("dmam busy destroy forced blocks", {"dm_forced0": 1}),
+        ("dmam release leaked the registration", {"dm_rel_reg": 1}),
+        ("dmam release did not force the live block", {"dm_rel_forced": 0}),
+        ("dmam release block not returned to the board", {"dm_rel_free": 0}),
         ("array not unwound", {"ga_badleft": 1}),
         ("array ndescs wrong", {"ga_ndescs": 1}),
         ("debounce faked without hook", {"db_nohook": 0}),
@@ -964,7 +1037,8 @@ def run_host_test(cc, outdir):
     m = re.search(r"checks=(\d+) fails=0", out)
     ok("host test %s checks (%s)" % (m.group(1) if m else "?",
                                      "arena/of/platform/devres/gpiolib/"
-                                     "dma/sg/dma_pool/clk/printf"), "host")
+                                     "dma/sg/dma_pool/dma_mask/clk/printf"),
+       "host")
 
 
 def run_qemu(qemu, outdir):
@@ -1056,11 +1130,14 @@ def main(argv):
            "inside a board block, reuse never returns to the board, destroy with "
            "live blocks is -EBUSY and releases nothing), gpio irq numbering "
            "(merge irq taken from the board IRQ resources, to_irq = merge + line "
-           "offset, no legacy 'interrupt not described' fallback), "
+           "offset, no legacy 'interrupt not described' fallback), dma mask "
+           "(stored on the device, -EIO without a mask pointer, required mask "
+           "never below 32 bits, dmam pool forced out at device removal), "
            "clk (handle/reference counting, prepare/enable depth with an "
            "unbalanced ledger, board-provided rate/set/round, no fake "
            "frequency without ops), "
-           "[LDRV]/[GPIOD]/[REGMAP]/[PINCTRL]/[DMA]/[SG]/[DMAPOOL]/[CLK]/"
+           "[LDRV]/[GPIOD]/[REGMAP]/[PINCTRL]/[DMA]/[SG]/[DMAPOOL]/[DMAMASK]/"
+           "[CLK]/"
            "[GPIOARR]/[DEBOUNCE]/"
            "[HOG]/[IRQSHARE]/[IRQTHREAD] "
            "PASS on %s"

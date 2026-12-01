@@ -366,6 +366,8 @@ static uint8 *ldrv_heap_base(void)
     return (uint8 *)s_heap;
 }
 
+static void ldrv_pool_forced_clear(void);
+
 int32 arkrtos_ldrv_reset(void)
 {
     ldrv_blk_t *blk;
@@ -381,6 +383,7 @@ int32 arkrtos_ldrv_reset(void)
     s_heap_fail = 0u;
     s_line_len = 0u;
     s_console = (arkrtos_ldrv_console_fn)0;
+    ldrv_pool_forced_clear();
     return ARKRTOS_LDRV_OK;
 }
 
@@ -549,6 +552,7 @@ void arkrtos_ldrv_devres_release_irq(struct device *dev);
 void arkrtos_ldrv_devres_release_gpiod(struct device *dev);
 void arkrtos_ldrv_devres_release_gpiod_array(struct device *dev);
 void arkrtos_ldrv_devres_release_clk(struct device *dev);
+void arkrtos_ldrv_devres_release_pool(struct device *dev);
 
 static void ldrv_devres_release_dma(struct device *dev);
 
@@ -562,6 +566,9 @@ void arkrtos_ldrv_devres_release_all(struct device *dev)
     arkrtos_ldrv_devres_release_gpiod_array(dev);
     arkrtos_ldrv_devres_release_gpiod(dev);
     arkrtos_ldrv_devres_release_clk(dev);
+    /* 池要排在中断之前：池里的块是板级一致性内存，设备还在收中断时就把块
+     * 退回分配器，等于给处理器一个随时会被别人复用的缓冲区。 */
+    arkrtos_ldrv_devres_release_pool(dev);
     arkrtos_ldrv_devres_release_irq(dev);
     ldrv_devres_release_dma(dev);
     while (dev->res_used > 0u) {
@@ -736,6 +743,15 @@ int platform_device_register(struct platform_device *pdev)
         pdev->dev.init_name = pdev->name;
     }
     pdev->dev.pdev = pdev;
+    /* 32 位平台设备在 Linux 上由板级/arch 给 dma_mask 与 32 位一致性掩码；
+     * 本层同口径补上默认值（板级若已自己设过就不覆盖），否则驱动的
+     * dma_set_mask() 会像 Linux 一样回 -EIO —— 那是真实行为，不是本层的怪癖。 */
+    if (!pdev->dev.dma_mask) {
+        pdev->dev.dma_mask = &pdev->dev.dma_mask_store;
+    }
+    if (pdev->dev.coherent_dma_mask == (u64)0) {
+        pdev->dev.coherent_dma_mask = DMA_BIT_MASK(32);
+    }
     pdev->probed = 0u;
     s_devs[s_devs_used++] = pdev;
     return 0;
@@ -2531,15 +2547,79 @@ u32 arkrtos_ldrv_devres_dma_used(const struct device *dev)
 
 int dma_set_mask(struct device *dev, u64 mask)
 {
-    if (!dev || (mask == (u64)0)) {
+    /* Linux 同口径：设备没挂 `dma_mask` 指针 → `-EIO`（不是 EINVAL）：这不是
+     * 参数写错，而是"这个设备根本没有可协商的地址宽"。掩码 0 仍是 `-EINVAL`。 */
+    if (!dev || !dev->dma_mask) {
+        return -EIO;
+    }
+    if (mask == (u64)0) {
         return -EINVAL;
     }
+    *dev->dma_mask = mask;
     return 0;
 }
 
 int dma_set_coherent_mask(struct device *dev, u64 mask)
 {
-    return dma_set_mask(dev, mask);
+    if (!dev) {
+        return -EIO;
+    }
+    if (mask == (u64)0) {
+        return -EINVAL;
+    }
+    dev->coherent_dma_mask = mask;
+    return 0;
+}
+
+int dma_set_mask_and_coherent(struct device *dev, u64 mask)
+{
+    int ret = dma_set_mask(dev, mask);
+
+    if (ret) {
+        return ret;                        /* 第一个失败就不动第二个（Linux 同） */
+    }
+    dev->coherent_dma_mask = mask;
+    return 0;
+}
+
+u64 dma_get_required_mask(struct device *dev)
+{
+    u64 mask;
+
+    if (!dev) {
+        return (u64)0;
+    }
+    /* 与 Linux 的顺序一致：先看一致性掩码，再退回设备掩码指针。两者都没有
+     * = 这个设备没谈过地址宽，回 0（驱动不得据此做分段/分频计算）。 */
+    mask = dev->coherent_dma_mask;
+    if ((mask == (u64)0) && dev->dma_mask) {
+        mask = *dev->dma_mask;
+    }
+    if (mask == (u64)0) {
+        return (u64)0;
+    }
+    /* Linux 同语义：返回值至少 32 位（分配器最少按 32 位对齐返回），哪怕设备
+     * 只挂了 24 位地址。 */
+    if (mask < DMA_BIT_MASK(32)) {
+        mask = DMA_BIT_MASK(32);
+    }
+    return mask;
+}
+
+arkrtos_uptr_t dma_max_mapping_size(struct device *dev)
+{
+    /* 本层不了解 IOMMU 与设备窗口：回"没有已知上限"（Linux 在无受限总线时
+     * 也是这个值）。驱动拿它算分段数时得到的是全 1，不会把段切错。 */
+    (void)dev;
+    return (arkrtos_uptr_t)~(arkrtos_uptr_t)0;
+}
+
+unsigned int dma_get_max_seg_size(struct device *dev)
+{
+    /* Linux 的默认值 SZ_64K（没有 dma_parms 时）。本层没有 dma_parms 概念，
+     * 一律回默认值而不是编一个 SoC 相关的数。 */
+    (void)dev;
+    return 0x10000u;
 }
 
 /* ============================================================
@@ -3042,6 +3122,110 @@ int dma_pool_destroy(struct dma_pool *pool)
     pool->align = 0u;
     pool->boundary = 0u;
     return 0;
+}
+
+/* ============================================================
+ * 六点十二、dma_pool 的 devm 版：设备卸载时整池退回
+ *
+ *          `dmam_pool_create()` 只是「登记 + 转调」，语义边界在销毁一侧：
+ *          设备要销毁时，驱动已经不在、没人再持有块地址，按 `dma_pool_destroy()`
+ *          的 `-EBUSY` 拒收只会让板级一致性内存永久泄漏。所以这里**强制**收回：
+ *          先把 live 清零（块已经无主），再整池退回，并把"强收了几个块"记进
+ *          读数 —— 有驱动在卸载路径漏放块时，这个数会说话，而不是静默泄漏。
+ * ============================================================ */
+
+static u32 s_dma_pool_forced;
+
+static void ldrv_pool_forced_clear(void)
+{
+    s_dma_pool_forced = 0u;
+}
+
+u32 arkrtos_ldrv_dma_pool_forced(void)
+{
+    return s_dma_pool_forced;
+}
+
+/* 把池从设备的登记表里摘掉（显式 destroy 与卸载释放共用）。池的 dev 指针
+ * 在被 dma_pool_destroy() 清空之前必须用它定位表。 */
+static void ldrv_pool_unregister(struct dma_pool *pool)
+{
+    struct device *dev;
+    u32 i;
+
+    if (!pool || !pool->dev) {
+        return;
+    }
+    dev = pool->dev;
+    for (i = 0u; i < dev->res_pool_used; i++) {
+        if (dev->res_pool[i].pool == pool) {
+            u32 k;
+
+            for (k = i + 1u; k < dev->res_pool_used; k++) {
+                dev->res_pool[k - 1u] = dev->res_pool[k];
+            }
+            dev->res_pool_used--;
+            dev->res_pool[dev->res_pool_used].pool = (struct dma_pool *)0;
+            break;
+        }
+    }
+}
+
+struct dma_pool *dmam_pool_create(const char *name, struct device *dev,
+                                  arkrtos_uptr_t size, arkrtos_uptr_t align,
+                                  arkrtos_uptr_t boundary)
+{
+    struct dma_pool *pool;
+
+    if (!dev || !name) {
+        return (struct dma_pool *)0;
+    }
+    if (dev->res_pool_used >= ARK_LDRV_DEVRES_POOL_MAX) {
+        return (struct dma_pool *)0;       /* 登记表满：响亮失败 */
+    }
+    pool = dma_pool_create(name, dev, size, align, boundary);
+    if (!pool) {
+        return (struct dma_pool *)0;       /* 参数错/池表满，原样传出去 */
+    }
+    dev->res_pool[dev->res_pool_used].pool = pool;
+    dev->res_pool_used++;
+    return pool;
+}
+
+void dmam_pool_destroy(struct dma_pool *pool)
+{
+    if (!pool) {
+        return;
+    }
+    ldrv_pool_unregister(pool);
+    /* devm 版的销毁就是"给设备收尾"：还有活跃块时不能按 -EBUSY 留下板级
+     * 内存与定长块表项（那块内存已经没人认得，留着才是真泄漏）。强收并计数。 */
+    if (pool->live != 0u) {
+        s_dma_pool_forced += pool->live;
+        pool->live = 0u;
+    }
+    (void)dma_pool_destroy(pool);
+}
+
+void arkrtos_ldrv_devres_release_pool(struct device *dev)
+{
+    if (!dev) {
+        return;
+    }
+    while (dev->res_pool_used > 0u) {
+        struct dma_pool *pool;
+
+        dev->res_pool_used--;
+        pool = dev->res_pool[dev->res_pool_used].pool;
+        dev->res_pool[dev->res_pool_used].pool = (struct dma_pool *)0;
+        if (!pool) {
+            continue;
+        }
+        /* 卸载路径：块已经无主，强收（见本节注释）。 */
+        s_dma_pool_forced += pool->live;
+        pool->live = 0u;
+        (void)dma_pool_destroy(pool);
+    }
 }
 
 /* ============================================================

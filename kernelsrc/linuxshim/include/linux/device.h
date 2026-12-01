@@ -76,6 +76,16 @@ struct ldrv_devres_dma {
     dma_addr_t      handle;
 };
 
+/* dmam_pool_create() 的登记项：卸载时 dma_pool_destroy()（池自己再把每块
+ * 交回板级分配器）。与 res_dma 分开：释放动作是「整池退回」，不是单块 free。 */
+#define ARK_LDRV_DEVRES_POOL_MAX 2
+
+struct dma_pool;
+
+struct ldrv_devres_pool {
+    struct dma_pool *pool;
+};
+
 struct device {
     const char          *init_name;
     void                *driver_data;
@@ -93,6 +103,14 @@ struct device {
     u32                  res_gpiod_arr_used;
     struct ldrv_devres_clk res_clk[ARK_LDRV_DEVRES_CLK_MAX];
     u32                  res_clk_used;
+    struct ldrv_devres_pool res_pool[ARK_LDRV_DEVRES_POOL_MAX];
+    u32                  res_pool_used;
+    /* DMA 掩码：Linux 是 `u64 *dma_mask` + `u64 coherent_dma_mask`，驱动既会
+     * 经 dma_set_mask() 设置，也会直接写 `*dev->dma_mask`。两个字段都保留：
+     * 指针为空时按 Linux 语义「没有专门设置」，读数走 coherent 那一份。 */
+    u64                 *dma_mask;
+    u64                  dma_mask_store;
+    u64                  coherent_dma_mask;
 };
 
 static inline const char *dev_name(const struct device *dev)

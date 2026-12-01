@@ -1719,12 +1719,14 @@ def check_ldrv():
     r = _run_check([sys.executable, os.path.join("tools", "ldrv_gate.py")])
     txt = ((r.stdout or "") + (r.stderr or "")).strip()
     if r.returncode == 0 and "LDRV-GATE OK" in txt:
+        m = re.search(r"host test (\d+) checks", txt)
         ok("ldrv",
            "5 gpio controllers probed by compatible (base from board macros) + "
            "negative probe unwound + gpiolib/DR-readback/heap-ledger + zero "
-           "shim symbols in LDRV=0 + 780 host checks "
+           "shim symbols in LDRV=0 + %s host checks "
            "(incl. gpiod/regmap/pinctrl/dma/gpiod-array/hog/shared-irq/"
-           "threaded-irq/scatterlist/dma-pool/clk/gpio-irq-numbering)")
+           "threaded-irq/scatterlist/dma-pool/dma-mask/dmam-pool/clk/"
+           "gpio-irq-numbering)" % (m.group(1) if m else "?"))
     else:
         fail("ldrv", txt[-320:])
 

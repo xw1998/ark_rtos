@@ -119,12 +119,15 @@ get_index_optional`、`devm_gpiod_put`、`gpiod_direction_input/output`、
 `pinctrl_lookup_state`/`pinctrl_select_state`（见 §4.5）、**DMA 映射**
 `dma_alloc_coherent`/`dma_free_coherent`/`dma_map_single`/`dma_unmap_single`/
 `dma_sync_single_for_cpu`/`dma_sync_single_for_device`/`dma_mapping_error`/
-`dmam_alloc_coherent`/`dmam_free_coherent`/`dma_set_mask`/`dma_set_coherent_mask`、
+`dmam_alloc_coherent`/`dmam_free_coherent`/`dma_set_mask`/`dma_set_coherent_mask`/
+`dma_set_mask_and_coherent`/`dma_get_required_mask`/`dma_max_mapping_size`/
+`dma_get_max_seg_size`、
 **散列表多段映射** `sg_init_table`/`sg_init_one`/`sg_set_buf`/`sg_next`/`sg_nents`/
 `sg_virt`/`sg_is_last`/`for_each_sg`/`dma_map_sg`/`dma_unmap_sg`/
 `dma_sync_sg_for_cpu`/`dma_sync_sg_for_device`（见 §4.6/§4.9）、
 **定长块池** `dma_pool_create`/`dma_pool_alloc`/`dma_pool_free`/`dma_pool_destroy`
-（块仍来自板级 `alloc_coherent`，见 §4.10）、
+与其 devm 版 `dmam_pool_create`/`dmam_pool_destroy`
+（块仍来自板级 `alloc_coherent`，见 §4.10；掩码与 devm 池的收尾见 §4.12）、
 **时钟** `clk_get`/`devm_clk_get`/`devm_clk_get_optional`/`clk_put`/
 `clk_prepare`/`clk_unprepare`/`clk_enable`/`clk_disable`/`clk_prepare_enable`/
 `clk_disable_unprepare`/`clk_is_enabled`/`clk_get_rate`/`clk_set_rate`/
@@ -141,8 +144,8 @@ readb/writeb/setbits_le32/clrbits_le32`。
   66..70，与 Linux DT 同口径；QEMU 的 imx.gpio 不实现线路触发，所以能核对
   "编号对"、核对不了"边沿能上报"）；
   **本层不创建线程**：线程化下半部的调度由板级调泵（见 §4.8）；
-- dmaengine、IOMMU、`dma_get_required_mask` 一族、`dmam_pool_create`（多段映射
-  已见 §4.9，定长池见 §4.10）；**没有 `struct page` 就没有 `sg_page`/`sg_set_page`/`sg_phys`**，
+- dmaengine（传输引擎框架）、IOMMU（设备地址转换）—— 多段映射
+  已见 §4.9，定长池见 §4.10；**没有 `struct page` 就没有 `sg_page`/`sg_set_page`/`sg_phys`**，
   多段映射也不做相邻段合并（如实返回 nents）；
 - pinctrl 的**驱动侧**（`pinctrl_register`/`pinctrl_desc`/`pinctrl_map` 表）——那属于板级
   与具体 IOMUX，内核核心只做消费者语义（见 §4.5）；
@@ -325,11 +328,14 @@ int  dma_mapping_error(struct device *dev, dma_addr_t addr);
 - **`dmam_alloc_coherent` 走设备自己的 DMA 登记表**（`ARK_LDRV_DEVRES_DMA_MAX`
   2 项，卸载动作是 `dma_free_coherent`）：表满时把刚分配的块退回板级并返回
   NULL（不泄漏）；显式 `dmam_free_coherent()` 摘掉自己的登记，防二次释放。
-- **`dma_set_mask`/`dma_set_coherent_mask`**：只做「接受掩码」的语义（本层地址
-  是 uptr 宽），传 0 → `-EINVAL`。
-- **不做的**：dmaengine、IOMMU、`dma_get_required_mask` 一族、`dmam_pool_create`。
-  `sg_page`/`sg_set_page`/`sg_phys` 也不做 —— 本层没有 `struct page`（多段映射
-  见 §4.9，定长池见 §4.10）。
+- **`dma_set_mask`/`dma_set_coherent_mask`/`dma_set_mask_and_coherent`**：
+  掩码**记到设备上**（`dma_mask` 指针 + `coherent_dma_mask`），设备没挂
+  `dma_mask` 指针时设置回 `-EIO`（Linux 同口径：这不是参数错，是"设备没有可
+  协商的地址宽"），掩码 0 → `-EINVAL`。`dma_get_required_mask()` 读记下的
+  值、且不低于 32 位（详见 §4.12）。
+- **不做的**：dmaengine、IOMMU。`sg_page`/`sg_set_page`/`sg_phys` 也不做 ——
+  本层没有 `struct page`（多段映射见 §4.9，定长池见 §4.10，掩码与 devm 池
+  见 §4.12）。
 
 ### 4.7 gpiod 补充三件：数组、硬件消抖、gpio-hog
 
@@ -524,6 +530,46 @@ const char *clk_get_name(const struct clk *clk);
 
 句柄池 4 个、名字 16 字节上限（超长 `-ENAMETOOLONG`），换 SoC 只换板级 ops。
 
+### 4.12 DMA 掩码协商与 dmam 池的收尾
+
+```c
+int dma_set_mask(struct device *dev, u64 mask);
+int dma_set_coherent_mask(struct device *dev, u64 mask);
+int dma_set_mask_and_coherent(struct device *dev, u64 mask);
+u64 dma_get_required_mask(struct device *dev);
+arkrtos_uptr_t dma_max_mapping_size(struct device *dev);
+unsigned int   dma_get_max_seg_size(struct device *dev);
+
+struct dma_pool *dmam_pool_create(const char *name, struct device *dev,
+                                  arkrtos_uptr_t size, arkrtos_uptr_t align,
+                                  arkrtos_uptr_t boundary);
+void dmam_pool_destroy(struct dma_pool *pool);
+```
+
+掩码这一族驱动主要用它**决定分段/分频**，所以"接受并扔掉"是错的：驱动读回来
+必须是自己设过的值。
+
+- **掩码真的记在设备上**：`dma_set_mask()` 写 `*dev->dma_mask`（平台设备登记
+  时指向 `dma_mask_store`，与 Linux 的 plat 设备预置同口径），
+  `dma_set_coherent_mask()` 写 `coherent_dma_mask`；
+  `dma_set_mask_and_coherent()` 两个一起设，第一个失败就一个都不动。
+- **没有 `dma_mask` 指针回 `-EIO`（不是 `-EINVAL`）**：Linux 的语义是"这个设备
+  没有可协商的地址宽"，与"参数写错"是两件事 —— 读数上必须能分开。
+- **`dma_get_required_mask()` 不低于 32 位**：先看一致性掩码、再退回设备掩码，
+  两者都没设回 0（= 未知）；有值但不含 32 位时按 32 位返回 —— Linux 同语义
+  （分配器最少按 32 位对齐返回），这里不"优化"成设备的实际窄掩码。
+- **`dma_max_mapping_size()` 回全 1、`dma_get_max_seg_size()` 回 64 KiB**：
+  本层不了解 IOMMU 与设备窗口，给 Linux 在没有受限总线/`dma_parms` 时的默认
+  值，而不是编一个 SoC 相关的数。
+- **`dmam_pool_create()` 只是"登记 + 转调"**：进设备的池表（2 项），参数错/表满
+  原样回 NULL。
+- **devm 池的销毁是"给设备收尾"**：普通 `dma_pool_destroy()` 有活跃块回
+  `-EBUSY` 一块不放（见 §4.10），但设备都要销毁了、没人再认得这些块，按
+  `-EBUSY` 留着就是板级一致性内存与块表项的永久泄漏。所以 devm 版
+  （显式 `dmam_pool_destroy()` 与卸载释放两条路径）**强制收回**，并把"强收了几
+  块"记进 `arkrtos_ldrv_dma_pool_forced()` —— 驱动卸载路径漏放块时，这个读数
+  会说话，而不是静默泄漏。
+
 ## 5 开关与构建
 
 - 开关：`ARKRTOS_USE_LINUX_DRV`，**默认 0**（`kernelsrc/include/arkrtos_features.h`
@@ -664,6 +710,27 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [DMAPOOL] b_destroy=0
 [DMAPOOL] bad_boundary=1
 [DMAPOOL] PASS
+[DMAMASK] no_ptr=-5
+[DMAMASK] unknown=1
+[DMAMASK] zero=-22
+[DMAMASK] set32=0
+[DMAMASK] req32=1
+[DMAMASK] set24=0
+[DMAMASK] req_never_below32=1
+[DMAMASK] and64=0
+[DMAMASK] req64=1
+[DMAMASK] and_zero=-22
+[DMAMASK] req_kept=1
+[DMAMASK] max_seg=65536
+[DMAMASK] dmam_create=1
+[DMAMASK] dmam_reg=1
+[DMAMASK] dmam_alloc=1
+[DMAMASK] dmam_busy=-16
+[DMAMASK] dmam_forced0=0
+[DMAMASK] dmam_release_reg=0
+[DMAMASK] dmam_release_forced=1
+[DMAMASK] dmam_release_free=1
+[DMAMASK] PASS
 [GPIOARR] count=2
 [GPIOARR] ndescs=2
 [GPIOARR] desc0_low=0
@@ -779,6 +846,14 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 | `[DMAPOOL] after_free_live=0` / `destroy=0` / `board_free=2` | 全部释放后销毁成功，两块都按板级起点退回 |
 | `[DMAPOOL] b_dma=8224` / `b_window=1` | 边界池从 0x2019 起跳到 0x2020，16 字节块完整落在同一个 32 字节窗口 |
 | `[DMAPOOL] noops_alloc=1` / `noops_handle=1` | 没有板级 ops 时 alloc 响亮失败（哨兵 handle），create 仍只记参数 |
+| `[DMAMASK] no_ptr=-5` / `zero=-22` | 设备没有 `dma_mask` 指针时 `-EIO`（无地址宽），有指针但掩码 0 才是 `-EINVAL` |
+| `[DMAMASK] unknown=1` / `set32=0` / `req32=1` | 没设过掩码时 required=0（未知）；设 32 位后读回的就是那个掩码 |
+| `[DMAMASK] set24=0` / `req_never_below32=1` | 24 位掩码照样接受，但 `dma_get_required_mask()` 按 32 位返回（Linux 同语义） |
+| `[DMAMASK] and64=0` / `req64=1` / `and_zero=-22` / `req_kept=1` | `set_mask_and_coherent` 两个一起设；失败时一个都不动 |
+| `[DMAMASK] max_seg=65536` | 无 `dma_parms` 时的默认段长（Linux 同值），不编 SoC 相关数 |
+| `[DMAMASK] dmam_create=1` / `dmam_reg=1` | devm 池进设备池表 |
+| `[DMAMASK] dmam_busy=-16` / `dmam_forced0=0` | 普通 `dma_pool_destroy` 仍有活跃块 → `-EBUSY`，强收计数不动 |
+| `[DMAMASK] dmam_release_forced=1` / `dmam_release_free=1` | 设备卸载时 devm 池把那块强制退回板级，并记账 1 块（不是静默泄漏） |
 | `[GPIOARR] ndescs=2` / `requests=2` | 两格一个描述符，`gpios = <6 0; 7 1>` 一次全取 |
 | `[GPIOARR] bad=-19` / `bad_left=0` | 第二格编号 999 越界 → `-ENODEV`，第一格已申请也必须退回 |
 | `[GPIOARR] after_put=0` | `gpiod_put_array` 与 legacy 共用记账，put 后全释放 |
@@ -811,7 +886,7 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 
 1. **关档零符号**：`LDRV=0` 构建后 `arm-none-eabi-nm` 查不到任何 shim 符号；
 2. **开关一致**：`features.h` 默认 0 与 `Kconfig.features` 同名项同时存在；
-3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：780 条断言，覆盖 arena
+3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：818 条断言，覆盖 arena
    （首次适配/拆分/前后合并/耗尽/复用清零）、devres（登记/逆序回卷/表满/外部指针
    拒绝）、设备树（存在/缺失/长度不足/index/bool/整串 compatible/name 兜底）、
    platform（重名/表满/无 probe/匹配与探测/探测失败记账/资源与 IRQ/注销）、gpiolib
@@ -838,7 +913,12 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
    且之后再 sync 为 0、坏段整表回卷与已映射段解掉）、**dma_pool**（create 参数关
    六连且不碰板级、不预分配、对齐与边界挑偏移、复用不回头找板级、重复/外来释放
    不动状态、活跃块下 destroy `-EBUSY` 且零退回、无 ops/板级失败时 NULL+哨兵、
-   池表满第 9 个 NULL 且槽位可复用）、**clk**（无 ops 时句柄照发、rate 0、set/round
+   池表满第 9 个 NULL 且槽位可复用）、**DMA 掩码与 dmam 池**（无 `dma_mask`
+   指针 `-EIO`/掩码 0 `-EINVAL` 分开、掩码写到设备上并被 required mask 读回、
+   required 不低于 32 位、`and_coherent` 失败不动任何一个、`max_mapping_size`/
+   `max_seg_size` 默认值；devm 池参数关三连、登记表 2 项、表满不登记、
+   普通 destroy 仍 `-EBUSY` 不计强收、显式 devm_destroy 强收一块并记账、
+   卸载 release_all 再强收一块且块只退回板级一次）、**clk**（无 ops 时句柄照发、rate 0、set/round
    `-ENOTSUP`；同 `(dev,id)` 复用与回收；prepare/enable 两套深度与不平衡记账；池满
    4+1；板级 ops 的 rate/set/round 派发；板级不认识时钟 rate 0 与 optional 折 NULL；
    devm 两行两 put；登记表满 `-ENOMEM` 且句柄回卷）、
@@ -850,12 +930,13 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
    `gpio_to_irq` 的期望值按这套编号现算，且旧降级行 `no interrupt described`
    断言不得再出现（资源丢了必须响亮）；外加负向探测 `rc=-5`、gpiolib 读数、账本
    行（`heap_used=440 peak=480 devres=10`）、15 行 `[GPIOD]` + 11 行 `[REGMAP]` +
-   14 行 `[PINCTRL]` + 15 行 `[DMA]` + 17 行 `[SG]` + 29 行 `[DMAPOOL]` +
-   9 行 `[GPIOARR]` + 9 行 `[DEBOUNCE]` + 10 行 `[HOG]` + 7 行 `[IRQSHARE]` +
-   11 行 `[IRQTHREAD]` + 19 行 `[CLK]` 读数与十三个 `PASS`，且不得出现
+   14 行 `[PINCTRL]` + 16 行 `[DMA]` + 17 行 `[SG]` + 29 行 `[DMAPOOL]` +
+   21 行 `[DMAMASK]` + 9 行 `[GPIOARR]` + 9 行 `[DEBOUNCE]` + 10 行 `[HOG]` +
+   7 行 `[IRQSHARE]` + 11 行 `[IRQTHREAD]` + 19 行 `[CLK]` 读数与十四个 `PASS`
+   （`[DMA]` 那段多一行 `mask_noptr`），且不得出现
    `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`。
 
-门禁自带 `self_check()`：合成一份好日志必须全过；71 类坏日志（缺 `[LDRV] PASS`、
+门禁自带 `self_check()`：合成一份好日志必须全过；84 类坏日志（缺 `[LDRV] PASS`、
 基址错、探测数错、devres 未回卷、heap 数错、errno 错、编号边界错、GPIO 中断号丢失、
 bank1 借用 bank0 的合并号、最后一线不加偏移、probe 摘要漏 `irq=`、
 负向 rc 错、漏进 `FAIL`、漏进 `A7 FATAL`、gpiod 中断号映射丢失、gpiod noent 错、
@@ -874,6 +955,10 @@ gpiod 请求泄漏、缺 `[GPIOD] PASS`、regmap 越界放行、regmap 读到缓
    下半部跑完没开线、泵空转、clk 无 ops 却假报频率、clk 无 ops 却静默接受设频、
    clk 无 ops 却假报取整、clk 板级设频没派发、clk 不平衡没记账、clk 句柄未复用、
    clk devm 登记泄漏、缺 `[CLK] PASS`、
+   掩码无指针也接受、required mask 凭空出现、掩码 0 被接受、掩码没记到设备上、
+   required mask 低于 32 位、and_coherent 失败却改了掩码、段长默认值丢失、
+   devm 池没登记、普通 destroy 强收、devm 登记泄漏、卸载没强收活跃块、
+   强收的块没退回板级、缺 `[DMAMASK] PASS`、
    缺 `[IRQSHARE]`/`[IRQTHREAD] PASS`）必须各自被抓到
    —— 判据退化了要当场暴露。
 

@@ -120,12 +120,16 @@ registration, see 4.7), the **register map** `regmap_init_mmio`/
 `devm_pinctrl_put`/`pinctrl_lookup_state`/`pinctrl_select_state` (see 4.5),
 **DMA mapping** `dma_alloc_coherent`/`dma_free_coherent`/`dma_map_single`/
 `dma_unmap_single`/`dma_sync_single_for_{cpu,device}`/`dma_mapping_error`/
-`dmam_alloc_coherent`/`dmam_free_coherent`/`dma_set_mask`/`dma_set_coherent_mask`,
+`dmam_alloc_coherent`/`dmam_free_coherent`/`dma_set_mask`/`dma_set_coherent_mask`/
+`dma_set_mask_and_coherent`/`dma_get_required_mask`/`dma_max_mapping_size`/
+`dma_get_max_seg_size`,
 the **scatterlist multi-segment mapping** `sg_init_table`/`sg_init_one`/
 `sg_set_buf`/`sg_next`/`sg_nents`/`sg_virt`/`sg_is_last`/`for_each_sg`/
 `dma_map_sg`/`dma_unmap_sg`/`dma_sync_sg_for_{cpu,device}` (see 4.6/4.9),
 the **fixed-size block pool** `dma_pool_create`/`dma_pool_alloc`/`dma_pool_free`/
-`dma_pool_destroy` (blocks still come from the board's `alloc_coherent`, see 4.10),
+`dma_pool_destroy` and its devm form `dmam_pool_create`/`dmam_pool_destroy`
+(blocks still come from the board's `alloc_coherent`, see 4.10; masks and the
+devm teardown are in 4.12),
 the **clock API** `clk_get`/`devm_clk_get`/`devm_clk_get_optional`/`clk_put`/
 `clk_prepare`/`clk_unprepare`/`clk_enable`/`clk_disable`/`clk_prepare_enable`/
 `clk_disable_unprepare`/`clk_is_enabled`/`clk_get_rate`/`clk_set_rate`/
@@ -143,9 +147,10 @@ there is one and returns `-ENOSYS` without it (i.MX's gpio-mxc does install one:
 resource 66..70, the same numbering as the Linux DT; QEMU's `imx.gpio` does not
 model line triggering, so the *number* is checkable while the *edge delivery* is
 not);
-dmaengine, IOMMU, the `dma_get_required_mask` family, `dmam_pool_create`
-(multi-segment mapping exists, see 4.9; the fixed-size pool is 4.10); **no `struct page` means no `sg_page`/`sg_set_page`/
-`sg_phys`**, and no adjacent-segment merging (nents is returned verbatim); the pinctrl **driver
+dmaengine (a transfer-engine framework), IOMMU (device address translation) —
+multi-segment mapping exists, see 4.9, the fixed-size pool is 4.10; **no
+`struct page` means no `sg_page`/`sg_set_page`/`sg_phys`**, and no
+adjacent-segment merging (nents is returned verbatim); the pinctrl **driver
 side** (`pinctrl_register`/`pinctrl_desc`/`pinctrl_map` tables, which belong to the
 board and a specific IOMUX — the core only provides consumer semantics, see 4.5);
 regmap's
@@ -335,12 +340,15 @@ int  dma_mapping_error(struct device *dev, dma_addr_t addr);
   action `dma_free_coherent`): a full table returns the freshly allocated block to
   the board and returns NULL (no leak); an explicit `dmam_free_coherent()` removes
   its entry so `release_all` cannot double-free.
-- **`dma_set_mask`/`dma_set_coherent_mask`** only accept a mask (addresses are
-  uptr-wide); 0 -> `-EINVAL`.
-- **Not done**: dmaengine, IOMMU, the `dma_get_required_mask` family,
-  `dmam_pool_create`. `sg_page`/`sg_set_page`/`sg_phys` are absent too — there is
-  no `struct page` in this layer (multi-segment mapping is in 4.9, the fixed-size
-  pool in 4.10).
+- **`dma_set_mask`/`dma_set_coherent_mask`/`dma_set_mask_and_coherent`** store the
+  mask **on the device** (`dma_mask` pointer + `coherent_dma_mask`); a device with
+  no `dma_mask` pointer gets `-EIO` (the Linux reading: not a bad argument, but
+  "this device has no address width to negotiate"), a zero mask gets `-EINVAL`.
+  `dma_get_required_mask()` reads back what was stored and never drops below 32
+  bits (see 4.12).
+- **Not done**: dmaengine, IOMMU. `sg_page`/`sg_set_page`/`sg_phys` are absent
+  too — there is no `struct page` in this layer (multi-segment mapping is in 4.9,
+  the fixed-size pool in 4.10, masks and the devm pool in 4.12).
 
 ### 4.7 The three gpiod extras: arrays, hardware debounce, gpio-hog
 
@@ -578,6 +586,55 @@ That yields four rules:
 The handle pool holds 4, names are capped at 16 bytes (`-ENAMETOOLONG`);
 changing SoC means changing board ops only.
 
+### 4.12 DMA mask negotiation and the devm pool teardown
+
+```c
+int dma_set_mask(struct device *dev, u64 mask);
+int dma_set_coherent_mask(struct device *dev, u64 mask);
+int dma_set_mask_and_coherent(struct device *dev, u64 mask);
+u64 dma_get_required_mask(struct device *dev);
+arkrtos_uptr_t dma_max_mapping_size(struct device *dev);
+unsigned int   dma_get_max_seg_size(struct device *dev);
+
+struct dma_pool *dmam_pool_create(const char *name, struct device *dev,
+                                  arkrtos_uptr_t size, arkrtos_uptr_t align,
+                                  arkrtos_uptr_t boundary);
+void dmam_pool_destroy(struct dma_pool *pool);
+```
+
+Drivers use this family to size segments and divisors, so "accept and discard"
+would be wrong: what the driver stored must be what it reads back.
+
+- **The mask really lives on the device**: `dma_set_mask()` writes
+  `*dev->dma_mask` (platform devices get it pointed at `dma_mask_store` at
+  registration, the same default as Linux platform devices) and
+  `dma_set_coherent_mask()` writes `coherent_dma_mask`;
+  `dma_set_mask_and_coherent()` sets both and touches neither when the first
+  fails.
+- **No `dma_mask` pointer means `-EIO`, not `-EINVAL`**: in Linux that is "the
+  device has no address width to negotiate", a different fact from "bad
+  argument" — the readouts must be able to tell them apart.
+- **`dma_get_required_mask()` never drops below 32 bits**: the coherent mask
+  first, then the device mask; zero for both means "unknown"; a narrower value is
+  reported as 32 bits, same as Linux (the allocator returns at least 32-bit
+  aligned memory). This layer does not "optimise" it down to the device's real
+  narrow mask.
+- **`dma_max_mapping_size()` returns all ones, `dma_get_max_seg_size()` returns
+  64 KiB**: this layer knows nothing about IOMMUs or device windows, so it gives
+  Linux's defaults for an unrestricted bus / missing `dma_parms` instead of
+  inventing a SoC number.
+- **`dmam_pool_create()` is registration plus delegation**: it takes a slot in the
+  device pool table (2 rows) and passes NULL straight through on bad parameters
+  or a full table.
+- **The devm teardown is a device teardown**: the plain `dma_pool_destroy()`
+  returns `-EBUSY` and releases nothing while blocks are live (see 4.10), but the
+  device is going away and nobody owns those blocks any more — honouring
+  `-EBUSY` would leak board coherent memory and block-table slots for good. So
+  the devm form (both explicit `dmam_pool_destroy()` and the unload path) **forces
+  the reclaim** and counts "how many blocks were forced out" in
+  `arkrtos_ldrv_dma_pool_forced()` — a driver that forgets to free on unload has
+  that number speaking up instead of leaking silently.
+
 ## 5 Switch and build
 
 `ARKRTOS_USE_LINUX_DRV`, default **0** (`arkrtos_features.h` + `Kconfig.features`).
@@ -712,6 +769,27 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [DMAPOOL] b_destroy=0
 [DMAPOOL] bad_boundary=1
 [DMAPOOL] PASS
+[DMAMASK] no_ptr=-5
+[DMAMASK] unknown=1
+[DMAMASK] zero=-22
+[DMAMASK] set32=0
+[DMAMASK] req32=1
+[DMAMASK] set24=0
+[DMAMASK] req_never_below32=1
+[DMAMASK] and64=0
+[DMAMASK] req64=1
+[DMAMASK] and_zero=-22
+[DMAMASK] req_kept=1
+[DMAMASK] max_seg=65536
+[DMAMASK] dmam_create=1
+[DMAMASK] dmam_reg=1
+[DMAMASK] dmam_alloc=1
+[DMAMASK] dmam_busy=-16
+[DMAMASK] dmam_forced0=0
+[DMAMASK] dmam_release_reg=0
+[DMAMASK] dmam_release_forced=1
+[DMAMASK] dmam_release_free=1
+[DMAMASK] PASS
 [IRQSHARE] req_a=0
 [IRQSHARE] req_b=0
 [IRQSHARE] a=1
@@ -825,6 +903,17 @@ freed block comes back without touching the board. `busy_destroy=-16`/
 board once free. `b_dma=8224`/`b_window=1` show the boundary pool jumps from
 0x2019 to 0x2020 so a 16-byte block stays inside one 32-byte window, and
 `noops_alloc=1`/`noops_handle=1` show a loud failure without board ops.
+In `[DMAMASK]`, `no_ptr=-5`/`zero=-22` show the two failure facts stay apart
+(`-EIO` means "no address width to negotiate", `-EINVAL` means "bad mask");
+`unknown=1`/`set32=0`/`req32=1` show the required mask is unknown before any set
+and then reads back exactly what was stored; `set24=0`/`req_never_below32=1`
+show a 24-bit device is still reported as 32 bits; `and64=0`/`req64=1`/
+`and_zero=-22`/`req_kept=1` show `and_coherent` sets both masks and a failed one
+touches neither; `max_seg=65536` is the documented default; `dmam_create=1`/
+`dmam_reg=1`/`dmam_alloc=1` show the devm pool registers and serves a block;
+`dmam_busy=-16`/`dmam_forced0=0` show the plain destroy still refuses a live pool
+without forcing; and `dmam_release_forced=1`/`dmam_release_free=1` show the
+unload path forces exactly one live block back to the board instead of leaking it.
 In `[CLK]`, `noops_get=1`/`noops_rate=0` show a handle is still handed out
 without board ops while the rate is "unknown" = 0 (never faked), and
 `noops_set=-95`/`noops_round=-95` show set/round fail loudly with `-ENOTSUP`;
@@ -842,21 +931,21 @@ clock reads 0 and `devm_clk_get_optional` folds to NULL; `devm_rows=1`/
 
 Four parts, all required: (1) `LDRV=0` has **zero** shim symbols under `nm`;
 (2) switch default 0 consistent between `features.h` and `Kconfig`; (3) host test
-`test_ldrv_host.c` — **780** assertions across arena/devres/device-tree/platform/
-gpiolib/gpiod/interrupt/printf/regmap/pinctrl/dma/scatterlist/dma-pool/clk/
-gpiod-array/shared-irq/threaded-irq; (4) QEMU line-by-line reconciliation — 5 controller bases derived
+`test_ldrv_host.c` — **818** assertions across arena/devres/device-tree/platform/
+gpiolib/gpiod/interrupt/printf/regmap/pinctrl/dma/scatterlist/dma-pool/dma-mask/
+clk/gpiod-array/shared-irq/threaded-irq; (4) QEMU line-by-line reconciliation — 5 controller bases derived
 from `IMX6UL_GPIO_BASE(n)`/`IMX6UL_GPIO_NUM`, lines-per-controller from
 `MXC_GPIO_NR_LINES`, and the merged IRQ numbers from `IMX6UL_GPIO_IRQ(n)` (no
 hard-coded constants), with every `gpio_to_irq` expectation recomputed from that
 numbering and the legacy `no interrupt described` degradation asserted absent;
 plus the negative probe `rc=-5`,
 gpiolib readouts, the `heap_used=440 peak=480 devres=10` ledger, 15 `[GPIOD]` +
-11 `[REGMAP]` + 14 `[PINCTRL]` + 15 `[DMA]` + 17 `[SG]` + 29 `[DMAPOOL]` +
-9 `[GPIOARR]` + 9 `[DEBOUNCE]` + 10 `[HOG]` + 7 `[IRQSHARE]` + 11 `[IRQTHREAD]` +
-19 `[CLK]` readouts and all thirteen `PASS` lines,
+11 `[REGMAP]` + 14 `[PINCTRL]` + 16 `[DMA]` + 17 `[SG]` + 29 `[DMAPOOL]` +
+21 `[DMAMASK]` + 9 `[GPIOARR]` + 9 `[DEBOUNCE]` + 10 `[HOG]` + 7 `[IRQSHARE]` +
+11 `[IRQTHREAD]` + 19 `[CLK]` readouts and all fourteen `PASS` lines,
 with no
 `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`. The gate carries a `self_check()` that
-fails if any of 71 bad-log mutations goes uncaught (including an unwound-less
+fails if any of 84 bad-log mutations goes uncaught (including an unwound-less
 partial array, a faked debounce without a hook, a hog with lines left behind, a
 chip that failed to roll back, a non-inverted active-low hog, a shared fan-out
 that stops at the first `IRQ_NONE`, a line detached too early or leaked after the
@@ -867,7 +956,13 @@ segment, a bad segment not rolled back, a mapped segment leaked on rollback, a
 pool preallocating at create, a pool losing alignment, a pool going back to the
 board on reuse, a busy destroy releasing anyway, a destroy leaking a block, a
 boundary-crossing block, a pool alloc faked without board ops, a boundary
-smaller than the block being accepted, a lost GPIO IRQ numbering, a bank-1 line
+smaller than the block being accepted, a mask accepted without a `dma_mask`
+pointer, a required mask invented from nothing, a zero mask accepted, a mask not
+stored on the device, a required mask below 32 bits, a failed `and_coherent`
+clobbering a mask, a lost segment-size default, an unregistered devm pool, a
+forced free from the plain destroy, a leaked devm pool registration, a live block
+not forced out on unload, a forced block not returned to the board, a lost GPIO
+IRQ numbering, a bank-1 line
 reusing bank-0's merged number, a last-line mapping without the offset, a probe
 summary omitting `irq=`, a gpiod IRQ mapping lost, a clk rate faked without ops, a
 clk set silently accepted without ops, a clk round faked, a board set_rate not

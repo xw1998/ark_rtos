@@ -21,13 +21,15 @@
 *          两者都是**响亮的失败**，能驱动 `if (!buf) return -ENOMEM;` 按 Linux 写法
 *          退出，而不是让它以为内存已经可用于 DMA。
 
-*          边界（明确不做）：dmaengine、IOMMU、`dma_get_required_mask`
-*          一族、`dmam_pool_create`（池的 devm 版）；**没有 `struct page`，所以不提供 `sg_page`/`sg_set_page`/
+*          边界（明确不做）：dmaengine（传输引擎框架）、IOMMU（设备地址转换）；**没有 `struct page`，所以不提供 `sg_page`/`sg_set_page`/
 *          `sg_phys`**（要物理地址走 `dma_map_sg` 的交出值，别拿虚拟地址凑）；
 *          多段映射不做相邻段合并（Linux 会合并，本层如实返回 nents）；
 *          `dma_set_mask/_coherent_mask` 只
-*          做「接受并记下宽掩码」的语义（本层地址是 uptr 宽），不做真正的掩码协
-*          商。`dmam_*` 只支持 `alloc/free` 一对（走设备自己的 DMA 登记表）。
+*          做「接受并**记下**宽掩码」的语义（本层地址是 uptr 宽，没有 32 位
+*          设备的寄存器行为），不做真正的掩码协商；记下的值就是
+*          `dma_get_required_mask()` 的读数来源。`dmam_*` 支持
+*          `alloc/free` 一对与 `dmam_pool_create/destroy`（都走设备自己的
+*          登记表）。
 */
 #ifndef _LINUX_DMA_MAPPING_H
 #define _LINUX_DMA_MAPPING_H
@@ -84,10 +86,24 @@ void *dmam_alloc_coherent(struct device *dev, arkrtos_uptr_t size,
 void  dmam_free_coherent(struct device *dev, arkrtos_uptr_t size,
                          void *cpu_addr, dma_addr_t dma_handle);
 
-/* 掩码协商：本层不做真正的地址宽协商，接受 64 位以内的掩码并返回 0；
- * 传 0 或超过 64 位 → `-EINVAL`（写错掩码应当当场暴露）。 */
+/* 掩码协商：本层不做真正的地址宽协商，接受 64 位以内的掩码并**记到设备上**
+ * （`dma_mask`/`coherent_dma_mask`），传 0 → `-EINVAL`（写错掩码应当当场
+ * 暴露）。`dma_set_mask_and_coherent()` 两个掩码一起设（Linux 3.13+ 的写法，
+ * 驱动里很常见）。 */
 int dma_set_mask(struct device *dev, u64 mask);
 int dma_set_coherent_mask(struct device *dev, u64 mask);
+int dma_set_mask_and_coherent(struct device *dev, u64 mask);
+
+/* 设备「够得着」的地址范围（Linux 同口径）：没有设过掩码回 0（= 未知，驱动
+ * 不该据此做分频/分段）；否则取设备掩码，且**至少 32 位**（Linux 里这不是
+ * 优化而是语义：即便设备只挂了 24 位地址，DMA API 的返回值也按 32 位给，
+ * 因为分配器最少按 32 位对齐返回）。 */
+u64 dma_get_required_mask(struct device *dev);
+
+/* 单次映射/单段长度上限：本层不了解 IOMMU 与设备窗口，回「没有已知上限」
+ * （全 1）。Linux 在没有受限总线时也是这个值。 */
+arkrtos_uptr_t dma_max_mapping_size(struct device *dev);
+unsigned int   dma_get_max_seg_size(struct device *dev);
 
 /* ============================================================
  * scatterlist：多段（scatter-gather）映射
@@ -168,9 +184,19 @@ void *dma_pool_alloc(struct dma_pool *pool, u32 gfp, dma_addr_t *handle);
 void  dma_pool_free(struct dma_pool *pool, void *vaddr, dma_addr_t dma);
 int   dma_pool_destroy(struct dma_pool *pool);
 
-/* 读数/断言用（不是 Linux API）：池名、在用块数、已向板级要过的块数。 */
+/* 池的 devm 版：登记进设备的池表（`ARK_LDRV_DEVRES_POOL_MAX` 项），卸载时
+ * `dmam_pool_destroy()`。与 Linux 的差别只在「销毁有活跃块时整池强制退回」：
+ * 设备都要没了，块已经无主，留着只会泄漏板级内存（计数见下面的读数）。 */
+struct dma_pool *dmam_pool_create(const char *name, struct device *dev,
+                                  arkrtos_uptr_t size, arkrtos_uptr_t align,
+                                  arkrtos_uptr_t boundary);
+void dmam_pool_destroy(struct dma_pool *pool);
+
+/* 读数/断言用（不是 Linux API）：池名、在用块数、已向板级要过的块数、卸载
+ * 时被强制退回的活跃块数。 */
 const char *arkrtos_ldrv_dma_pool_name(const struct dma_pool *pool);
 u32 arkrtos_ldrv_dma_pool_live(const struct dma_pool *pool);
 u32 arkrtos_ldrv_dma_pool_total(const struct dma_pool *pool);
+u32 arkrtos_ldrv_dma_pool_forced(void);
 
 #endif /* _LINUX_DMA_MAPPING_H */

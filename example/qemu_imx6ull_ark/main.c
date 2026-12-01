@@ -1680,6 +1680,14 @@ static void dma_demo(void)
     }
     arkrtos_ldrv_devres_release_all(&dev);
 
+    /* 掩码：没有 dma_mask 指针 -> -EIO（Linux 同口径）；挂上指针后 0 才是
+     * -EINVAL。两个读数分开打，别让「设备没有地址宽」被当成「参数没给」。 */
+    dma_kv("mask_noptr", dma_set_mask(&dev, DMA_BIT_MASK(32)));
+    if(dma_set_mask(&dev, DMA_BIT_MASK(32)) != -EIO)
+    {
+        bad |= 512;
+    }
+    dev.dma_mask = &dev.dma_mask_store;
     dma_kv("mask_bad", dma_set_mask(&dev, (u64)0));
     if(dma_set_mask(&dev, (u64)0) != -EINVAL)
     {
@@ -1871,6 +1879,17 @@ static const struct arkrtos_ldrv_dma_ops s_pool_demo_ops = {
 
 static int32 s_pool_bad;
 
+static int32 s_mask_bad;
+
+static void mask_kv(const char *key, int32 got, int32 want)
+{
+    gext_kv("DMAMASK", key, got);
+    if(got != want)
+    {
+        s_mask_bad = 1;
+    }
+}
+
 static void pool_kv(const char *key, int32 got, int32 want)
 {
     gext_kv("DMAPOOL", key, got);
@@ -1968,6 +1987,60 @@ static void dma_pool_demo(void)
     else
     {
         arkrtos_board_puts("[DMAPOOL] FAIL\n");
+    }
+}
+
+/* 掩码协商 + dmam 池：设备没有 dma_mask 指针时设置必须 -EIO（Linux 同口径）；
+ * 记下的掩码就是 dma_get_required_mask() 的读数；dmam 池在设备卸载时把活跃块
+ * 强制退回并计数。读数一律落成布尔比较（32 位掩码放不进 int32 正数）。 */
+static void dma_mask_demo(void)
+{
+    struct device dev = { 0 };
+    struct dma_pool *p;
+    void *a;
+    dma_addr_t ha = DMA_MAPPING_ERROR;
+
+    dev.init_name = "mask-demo";
+    s_pool_demo_allocs = 0u;
+    s_pool_demo_frees = 0u;
+    s_pool_demo_base = (dma_addr_t)0x3009u;
+
+    mask_kv("no_ptr", dma_set_mask(&dev, DMA_BIT_MASK(32)), -EIO);
+    mask_kv("unknown", (dma_get_required_mask(&dev) == (u64)0) ? 1 : 0, 1);
+    dev.dma_mask = &dev.dma_mask_store;
+    mask_kv("zero", dma_set_mask(&dev, (u64)0), -EINVAL);
+    mask_kv("set32", dma_set_mask(&dev, DMA_BIT_MASK(32)), 0);
+    mask_kv("req32", (dma_get_required_mask(&dev) == DMA_BIT_MASK(32)) ? 1 : 0, 1);
+    mask_kv("set24", dma_set_mask(&dev, DMA_BIT_MASK(24)), 0);
+    mask_kv("req_never_below32",
+            (dma_get_required_mask(&dev) == DMA_BIT_MASK(32)) ? 1 : 0, 1);
+    mask_kv("and64", dma_set_mask_and_coherent(&dev, DMA_BIT_MASK(64)), 0);
+    mask_kv("req64", (dma_get_required_mask(&dev) == DMA_BIT_MASK(64)) ? 1 : 0, 1);
+    mask_kv("and_zero", dma_set_mask_and_coherent(&dev, (u64)0), -EINVAL);
+    mask_kv("req_kept", (dma_get_required_mask(&dev) == DMA_BIT_MASK(64)) ? 1 : 0, 1);
+    mask_kv("max_seg", (int32)dma_get_max_seg_size(&dev), 0x10000);
+
+    (void)arkrtos_ldrv_dma_set_ops(&s_pool_demo_ops);
+    p = dmam_pool_create("dmam", &dev, 16u, 4u, 0u);
+    mask_kv("dmam_create", (p != (struct dma_pool *)0) ? 1 : 0, 1);
+    mask_kv("dmam_reg", (int32)dev.res_pool_used, 1);
+    a = dma_pool_alloc(p, GFP_KERNEL, &ha);
+    mask_kv("dmam_alloc", (a != (void *)0) ? 1 : 0, 1);
+    mask_kv("dmam_busy", dma_pool_destroy(p), -EBUSY);
+    mask_kv("dmam_forced0", (int32)arkrtos_ldrv_dma_pool_forced(), 0);
+    arkrtos_ldrv_devres_release_all(&dev);
+    mask_kv("dmam_release_reg", (int32)dev.res_pool_used, 0);
+    mask_kv("dmam_release_forced", (int32)arkrtos_ldrv_dma_pool_forced(), 1);
+    mask_kv("dmam_release_free", (int32)s_pool_demo_frees, 1);
+    (void)arkrtos_ldrv_dma_set_ops((const struct arkrtos_ldrv_dma_ops *)0);
+
+    if(s_mask_bad == 0)
+    {
+        arkrtos_board_puts("[DMAMASK] PASS\n");
+    }
+    else
+    {
+        arkrtos_board_puts("[DMAMASK] FAIL\n");
     }
 }
 
@@ -2984,6 +3057,7 @@ int main(void)
     dma_demo();
     sg_demo();
     dma_pool_demo();
+    dma_mask_demo();
     clk_demo();
 #endif
 
