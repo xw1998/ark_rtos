@@ -647,14 +647,35 @@ config ARKRTOS_USE_LINUX_DRV
 	    - Coverage is deliberately a small, auditable set: platform bus,
 	      devres, gpiolib (integer GPIO only), clk (dummy), printk/dev_*,
 	      kmalloc/kzalloc, readl/writel, of_property_read_u32, request_irq
-	      (over the kernel interrupt core, see ARKRTOS_USE_IRQ).  DMA,
-	      regmap, pinctrl, descriptor-based gpiod_*, runtime PM and sysfs
-	      are not implemented, and a driver that needs them must be reported
-	      as such rather than silently mis-compiled.
+	      (over the kernel interrupt core, see ARKRTOS_USE_IRQ), plus DMA
+	      mapping, scatterlist, dma_pool, dmaengine, i2c, IOMMU, regmap,
+	      pinctrl, descriptor-based gpiod_*, sysfs attribute tables and the
+	      debugfs value tables.  runtime PM and the hwmon device class are
+	      not implemented, and a driver that needs them must be reported as
+	      such rather than silently mis-compiled.  The sysfs/debugfs
+	      *filesystem* on top of those tables is ARKRTOS_USE_LDRVFS.
 
 	  Off (default) compiles both implementation files into empty translation
 	  units and the image is byte-for-byte what it was before this option
 	  existed, so it can be enabled per board without touching the core.
+
+config ARKRTOS_USE_LDRVFS
+	bool "Export the driver shim's sysfs/debugfs tables as /sys"
+	depends on ARKRTOS_USE_LINUX_DRV && ARKRTOS_USE_VFS
+	help
+	  Mount two generated filesystems taken from the driver shim's own tables:
+
+	    /sys/devices/<dev>/<attr>   sysfs attributes (show/store, mode checked)
+	    /sys/kernel/debug/<key>     debugfs values (u8..u64, x8..x64, bool)
+
+	  Content is produced from the live tables on every read: no storage, no
+	  cached copy, and a name that is not in the table is reported as ENOENT
+	  rather than invented.  Writes go through the same sysfs_write() /
+	  debugfs_write() entry points the drivers already use, so the filesystem
+	  cannot drift away from the tables.
+
+	  Off (default) compiles the filesystem into an empty translation unit:
+	  there is no /sys mount point and the image is byte-for-byte unchanged.
 
 config ARKRTOS_USE_LINUX_ABI
 	bool "Linux syscall ABI for ELF user tasks"

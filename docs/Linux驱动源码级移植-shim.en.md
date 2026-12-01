@@ -939,6 +939,58 @@ only that one file.
   and default domains, DMA-IOMMU's IOVA allocator (the address is picked by the
   caller), nested domains (`iommu_enable_nesting`), SVA/PASID.
 
+### 4.19 ldrvfs: the `/sys` VFS layer is fed by the shim's own registries
+
+Sections 4.13/4.14 built the **semantics** of the sysfs attribute table and the
+debugfs value table (registry, dispatch, formatting). This section builds their
+**view**: how `/sys` is walked, how names are listed, how files are read and
+written.
+
+```c
+/* no new facade API: one fsdrv mounted at "/sys" */
+extern const ark_vfs_fsdrv_t ark_vfs_arkrtos_ldrvfs;   /* name "ldrvfs" */
+```
+
+`ark_vfs_port_init()` mounts it when `ARKRTOS_USE_LDRVFS=1`:
+
+```c
+ark_vfs_mount("ldrvfs", "/sys", &ark_vfs_arkrtos_ldrvfs, NULL, 0u, NULL);
+```
+
+**Path grammar** (callbacks get a normalised path, relative to the mount point,
+no leading `/`):
+
+| Path | Contents |
+| --- | --- |
+| `""` | `devices` + `kernel` |
+| `devices` | registered device names (platform devices + anything owning attributes) |
+| `devices/<dev>` | that device's attribute names |
+| `devices/<dev>/<attr>` | the attribute file: reads go to `show`, writes to `store` |
+| `kernel` | `debug` |
+| `kernel/debug` | debugfs top-level names (including synthetic subdirectories) |
+| `kernel/debug/<key>` | a value file (`key` may contain `/`; directories are prefixes) |
+
+- **Rendered on demand, never cached**: every `read` calls `show` again into a
+  shared page; `stat` reports `ARK_SYSFS_PAGE_SIZE` (sysfs) or 0 (debugfs) —
+  **`show` is never run from `stat`**. Linux/kernfs has the same contract: `ls -l`
+  must not trigger a hardware read.
+- **Names are never invented**: everything listed comes from a registry;
+  `resolve()` reports `ARK_E_NOENT` when it misses. `/sys/devices` only lists
+  devices that really own attributes — a device whose last attribute was removed
+  leaves the owner table at once, so after `i2c_unregister_device()` it is gone.
+- **First match wins for duplicate device names**: this layer does not mint
+  unique names (that is the device model's job).
+- **Read-only attributes refuse writes with `-EROFS`**, decided by the sysfs mode
+  check, not by this layer.
+- **A directory cannot be opened as a file**: the type is checked before the
+  open, and `opendir` only accepts directories.
+- **Synthetic directories by prefix**: a key such as `kernel/debug/a/b` has no
+  directory record; listing `a/` relies on "has children", and duplicate children
+  are collapsed once. Good enough — the whole tree is never listed at once and
+  nothing is cached.
+- **Not done**: kobject/uevent, `/sys/class`, `/sys/bus`, symlinks and permission
+  bits, `poll`/`mmap`, segmented `store` buffering (one write is one `store`).
+
 ## 5 Switch and build
 
 `ARKRTOS_USE_LINUX_DRV`, default **0** (`arkrtos_features.h` + `Kconfig.features`).
@@ -949,6 +1001,16 @@ when the feature is off.
 
 ```
 make -f example/qemu_imx6ull_ark/Makefile LDRV=1 BUILD=build/qemu_imx6ull_ark_ldrv
+```
+
+The `/sys` layer has its own switch, `ARKRTOS_USE_LDRVFS`, **default 0**, which
+requires `ARKRTOS_USE_LINUX_DRV=1` **and** `ARKRTOS_USE_VFS=1` (two `#error`s in
+`arkrtos_config.h`; `LDRVFS=1` in the Makefile pulls in `BLK=1 VFS=1`). With it
+off, `ark_vfs_ldrvfs.c` compiles to an empty TU: no `/sys`, and not one `[LDRVFS]`
+line in the log.
+
+```
+make -f example/qemu_imx6ull_ark/Makefile LDRV=1 LDRVFS=1 BUILD=build/qemu_imx6ull_ark_ldrvfs
 ```
 
 ## 6 QEMU readout (`mcimx6ul-evk`, LDRV=1)
@@ -1280,6 +1342,44 @@ handing every prepared descriptor back (so a new prep works afterwards); and
 `stats_ok=0`/`stats_releases=2`/`unregister=0`/`stats_cleared=0` show the ledger is
 readable, releases are counted, unregister succeeds and clears the ledger.
 
+### The extra `LDRVFS=1` group (same kernel, the `/sys` ledger)
+
+```
+[LDRVFS] vfs_init=0
+[LDRVFS] root_count=2 root_dirs=2 root_devices=1 root_kernel=1 stale_dev=0
+[LDRVFS] dev_is_dir=7
+[LDRVFS] add_rw=0 add_ro=0 probe_dir=1 attr_count=2 attr_files=2 attr_val=1
+[LDRVFS] val_len=2 val_read=1 val_write=2 val_word=61 val_readback=1
+[LDRVFS] ro_write=-9 noent=-1 open_dir=-1
+[LDRVFS] dbg_dir=1 dbg_add=1 dbg_root=0 dbg_sub_count=1 dbg_sub_file=1
+[LDRVFS] dbg_len=2 dbg_val=1 dbg_write=2 dbg_word=42 dbg_readback=1 dbg_noent=-1
+[LDRVFS] drop_dev=0 drop_path=-1
+[LDRVFS] PASS
+```
+
+(grouped for readability; the serial output is one value per line and the gate
+matches line by line.)
+
+- `stale_dev=0`: the tmp105 client unregistered inside `i2c_demo()` is **no
+  longer** under `/sys/devices` — the owner entry is dropped as soon as the last
+  attribute goes, so no empty shell device is left behind.
+- `dev_is_dir=7`: `stat` of `/sys/devices` reports `S_IFDIR`
+  (`ARK_VFS_S_IFDIR = 7`).
+- `val_word=61`: writing `a\n` reaches `store` as `a` (`0x61`) — one trailing
+  newline is eaten.
+- `ro_write=-9`: writing a read-only attribute is `-EROFS` (`ARK_E_ROFS = -9`),
+  not a silent success.
+- `open_dir=-1`: opening a directory for reading is `-ENOENT` (`ARK_E_NOENT`).
+- `dbg_word=42`: after writing `42` to the debugfs value, reading it back renders
+  `42`, and that happens on the `kernel/debug/<key>` path, not in the sysfs
+  attribute table.
+- `drop_path=-1`: once `device_remove_file()` removed the last attribute, the
+  device's path is `-ENOENT` immediately.
+
+In the `LDRVFS=0` build **not one of these lines may appear** — the gate treats
+any occurrence as a failure; together with the `nm` symbol check that gives two
+independent proofs that the switch really compiles the code out.
+
 ## 7 Gate `tools/ldrv_gate.py`
 
 Four parts, all required: (1) `LDRV=0` has **zero** shim symbols under `nm`;
@@ -1299,8 +1399,11 @@ gpiolib readouts, the `heap_used=464 peak=504 devres=11` ledger, 27 `[I2C]` + 15
 44 `[IOMMU]`
 readouts and all nineteen `PASS` lines,
 with no
-`FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`. The gate carries a `self_check()` that
-fails if any of 147 bad-log mutations goes uncaught (including a channel handed
+`FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`. The **same kernel is then rebuilt with
+`LDRVFS=1`**, a second QEMU run checks 34 `[LDRVFS]` lines plus `[LDRVFS] PASS`
+line by line (the group above must stay byte-identical), and any `[LDRVFS]` line
+in the `LDRVFS=0` run is a failure. The gate carries a `self_check()` that
+fails if any of 172 bad-log mutations goes uncaught (including a channel handed
 out with no engine, the same channel handed out twice, cookies not starting at 1,
 a submission not in flight, a completion not reported, a memcpy that moved
 nothing, an invented in-flight residue, sg segments overwriting each other, a
@@ -1346,7 +1449,18 @@ parent / a NULL value / a wrong u32 value / a truncated u64 / an unpadded x32 / 
 non-Y/N bool / a lost `0x` prefix / an allowed overflow / an accepted bad value /
 wrongly-cleared bool / a readable directory / a non-recursive remove / uncounted
 stray or stats / a missing `[DBGFS] PASS`, missing `[CLK]`/`[SYSFS]`/`[DBGFS]`
-`PASS`). It registers as `ci_gate`'s `ldrv` item.
+`PASS`, a ldrvfs root listing that lost a node, a synthetic dir reported as a
+file, devices not listed from the registry, an unregistered device still visible,
+a stat that does not say directory, an invisible probe device, a missing
+attribute, an attribute reported as a directory, a read that never reached
+`show`, a read length that is not the rendered page, a write that never reached
+`store`, a store that received the newline, a read-back inventing the old value,
+a read-only attribute accepting a write, an invented missing attribute, a
+directory opened as a file, a debugfs subdirectory listed twice, a debugfs value
+reported as a directory, a debugfs write not decoded, a stale debugfs read-back,
+an invented unknown debugfs key, a removed device still visible, a missing
+`[LDRVFS] PASS`, or a `[LDRVFS]` line leaking into the switch-off log). It
+registers as `ci_gate`'s `ldrv` item.
 
 A second gate, **`tools/hw_decoupling_gate.py`** (`hw-decoupling` in `ci_gate`),
 checks that no chip driver lives in the kernel core: after stripping
@@ -1376,8 +1490,10 @@ against; reconfirm DR readback and the IRQ path on silicon. Only one driver
 longer block them (4.2) — tracked in `docs/欠账盘点.md`. On LA64 a future `ARKRTOS_USE_FDT` bridge can fill
 the same C table with parsed blobs without touching drivers. `devm_*` reclaims only
 memory and MMIO registrations — there is no generic `devm_add_action` chain.
-`sysfs` has no filesystem: no `/sys` tree, inodes, dentries, `poll()`,
-`bin_attribute` or `is_visible()`; the table semantics (registry, prefix,
-dispatch, mode checks, page-bounded emit, devm rollback) are verified with
-Linux's errno contract, so wiring a VFS later only means replacing "dispatch by
-name" with "find the attribute by inode".
+The `sysfs` VFS layer covers **one** mount point, `/sys` (4.19,
+`ARKRTOS_USE_LDRVFS`): the `devices/<dev>/<attr>` and `kernel/debug/<key>` paths,
+reads through `show`, writes through `store`, rendered on demand. **Not done**:
+inode/dentry caches, `poll()`/`mmap`, `bin_attribute`, `is_visible()`,
+`/sys/class` and `/sys/bus` symlinks, permission bits and ownership, `uevent`.
+Reproducing those needs an inode layer first; at that point "find the attribute
+by name" becomes "find it by inode" and the semantic layer stays unchanged.

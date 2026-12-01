@@ -78,8 +78,11 @@ KCONFIG_REL = os.path.join("config", "kconfig", "Kconfig.features")
 
 BUILD_ON = "build/qemu_imx6ull_ark_ldrv"
 BUILD_OFF = "build/qemu_imx6ull_ark_ldrvoff"
+# /sys（ldrvfs）要 VFS，单独一个构建：同一份内核再开 LDRVFS=1。
+BUILD_FS = "build/qemu_imx6ull_ark_ldrvfs"
 ELF_ON_REL = os.path.join(BUILD_ON, "ark_imx6ull_kernel.elf")
 ELF_OFF_REL = os.path.join(BUILD_OFF, "ark_imx6ull_kernel.elf")
+ELF_FS_REL = os.path.join(BUILD_FS, "ark_imx6ull_kernel.elf")
 
 HOST_TEST_REL = os.path.join("kernelsrc", "tests", "test_ldrv_host.c")
 HOST_SRC_REL = os.path.join("kernelsrc", "src", "arkrtos_ldrv.c")
@@ -239,8 +242,13 @@ def load_geometry():
 # ----------------------------------------------------------------------
 # 判读
 # ----------------------------------------------------------------------
-def judge(text, geo):
-    """判串口文本，返回问题列表（空 = 全中）。自检复用同一套。"""
+def judge(text, geo, ldrvfs=False):
+    """判串口文本，返回问题列表（空 = 全中）。自检复用同一套。
+
+    ldrvfs=True 时同一份内核还带 /sys（LDRVFS=1），额外逐行核对
+    sysfs/debugfs 的 VFS 视图；ldrvfs=False 时要求这些行一行都不出现，
+    那是"开关关掉就真的没这段代码"的软证据（硬证据是 nm）。
+    """
     text = text.replace("\r", "")     # QEMU 串口是 CRLF；按行判前统一去掉 \r
     problems = []
     num = geo["num"]
@@ -791,6 +799,71 @@ def judge(text, geo):
     need(r"^\[IOMMU\] dma_domain=1$", "iommu: a DMA-type domain allocates too")
     need(r"^\[IOMMU\] PASS$", "IOMMU PASS")
 
+    # --- /sys（ldrvfs）：sysfs 属性表与 debugfs 值表在 VFS 下的只读视图。
+    #     路径相对 /sys：devices/<dev>/<attr>、kernel/debug/<key>。要求列出来的
+    #     名字都在登记表里（不编）、读出来的值与 show 输出一致（现读现生成）、
+    #     写走 store、只读属性 -EROFS、不存在的 -ENOENT、目录不能 open 当文件、
+    #     设备注销后立刻从 /sys 消失。 ---
+    if ldrvfs:
+        need(r"^\[LDRVFS\] vfs_init=0$", "ldrvfs: vfs mounted")
+        need(r"^\[LDRVFS\] root_count=2$", "ldrvfs: /sys has two entries")
+        need(r"^\[LDRVFS\] root_dirs=2$",
+             "ldrvfs: devices and kernel are both directories")
+        need(r"^\[LDRVFS\] root_devices=1$",
+             "ldrvfs: /sys/devices listed from the registry")
+        need(r"^\[LDRVFS\] root_kernel=1$", "ldrvfs: /sys/kernel listed")
+        need(r"^\[LDRVFS\] stale_dev=0$",
+             "ldrvfs: unregistered device no longer listed (no shell device)")
+        need(r"^\[LDRVFS\] dev_is_dir=7$",
+             "ldrvfs: stat says directory for /sys/devices (S_IFDIR)")
+        need(r"^\[LDRVFS\] add_rw=0$", "ldrvfs: probe device created")
+        need(r"^\[LDRVFS\] add_ro=0$", "ldrvfs: its attributes added")
+        need(r"^\[LDRVFS\] probe_dir=1$",
+             "ldrvfs: /sys/devices/ldrvfs-probe appears")
+        need(r"^\[LDRVFS\] attr_count=2$",
+             "ldrvfs: both attributes listed")
+        need(r"^\[LDRVFS\] attr_files=2$",
+             "ldrvfs: attributes are files, not directories")
+        need(r"^\[LDRVFS\] attr_val=1$", "ldrvfs: ldrvfs_val listed")
+        need(r"^\[LDRVFS\] val_len=2$",
+             "ldrvfs: read length = rendered page")
+        need(r"^\[LDRVFS\] val_read=1$", "ldrvfs: show callback reached via read")
+        need(r"^\[LDRVFS\] val_write=2$", "ldrvfs: write went to the store")
+        need(r"^\[LDRVFS\] val_word=61$",
+             "ldrvfs: store received the bytes without a trailing newline")
+        need(r"^\[LDRVFS\] val_readback=1$",
+             "ldrvfs: read-back renders the stored value")
+        need(r"^\[LDRVFS\] ro_write=-9$",
+             "ldrvfs: read-only attribute refused with -EROFS")
+        need(r"^\[LDRVFS\] noent=-1$",
+             "ldrvfs: unknown attribute is -ENOENT, never invented")
+        need(r"^\[LDRVFS\] open_dir=-1$",
+             "ldrvfs: opening a directory for read is refused")
+        need(r"^\[LDRVFS\] dbg_dir=1$", "ldrvfs: debugfs dir listed")
+        need(r"^\[LDRVFS\] dbg_add=1$", "ldrvfs: debugfs value added")
+        need(r"^\[LDRVFS\] dbg_root=0$",
+             "ldrvfs: /sys/kernel/debug lists from the value registry")
+        need(r"^\[LDRVFS\] dbg_sub_count=1$",
+             "ldrvfs: subdirectory listed once (no duplicates)")
+        need(r"^\[LDRVFS\] dbg_sub_file=1$",
+             "ldrvfs: the value inside the subdirectory is a file")
+        need(r"^\[LDRVFS\] dbg_len=2$", "ldrvfs: debugfs read length")
+        need(r"^\[LDRVFS\] dbg_val=1$", "ldrvfs: debugfs value read back")
+        need(r"^\[LDRVFS\] dbg_write=2$",
+             "ldrvfs: debugfs write accepted the decimal")
+        need(r"^\[LDRVFS\] dbg_word=42$", "ldrvfs: debugfs value decoded to 42")
+        need(r"^\[LDRVFS\] dbg_readback=1$",
+             "ldrvfs: debugfs read-back renders the new value")
+        need(r"^\[LDRVFS\] dbg_noent=-1$",
+             "ldrvfs: unknown debugfs key is -ENOENT")
+        need(r"^\[LDRVFS\] drop_dev=0$", "ldrvfs: probe device removed")
+        need(r"^\[LDRVFS\] drop_path=-1$",
+             "ldrvfs: removed device disappears from /sys at once")
+        need(r"^\[LDRVFS\] PASS$", "LDRVFS PASS")
+    else:
+        if re.search(r"^\[LDRVFS\]", text, re.M):
+            problems.append("LDRVFS lines present although the switch is 0")
+
     # --- 任何失败/中止都不能出现 ---
     for bad_tok in ("FAIL", "A7 FATAL", "A7 FAULT", "A7 USER FAULT", "STK"):
         if bad_tok in text:
@@ -1282,6 +1355,45 @@ def _synthetic(geo, **over):
     ]
     if over.get("irqthread_pass", True):
         rows.append("[IRQTHREAD] PASS")
+    if over.get("ldrvfs"):
+        if over.get("fs_pass", True):
+            rows += [
+                "[LDRVFS] vfs_init=%d" % over.get("fs_init", 0),
+                "[LDRVFS] root_count=%d" % over.get("fs_root_count", 2),
+                "[LDRVFS] root_dirs=%d" % over.get("fs_root_dirs", 2),
+                "[LDRVFS] root_devices=%d" % over.get("fs_root_dev", 1),
+                "[LDRVFS] root_kernel=%d" % over.get("fs_root_kern", 1),
+                "[LDRVFS] stale_dev=%d" % over.get("fs_stale", 0),
+                "[LDRVFS] dev_is_dir=%d" % over.get("fs_dir", 7),
+                "[LDRVFS] add_rw=%d" % over.get("fs_add_rw", 0),
+                "[LDRVFS] add_ro=%d" % over.get("fs_add_ro", 0),
+                "[LDRVFS] probe_dir=%d" % over.get("fs_probe", 1),
+                "[LDRVFS] attr_count=%d" % over.get("fs_attr_count", 2),
+                "[LDRVFS] attr_files=%d" % over.get("fs_attr_files", 2),
+                "[LDRVFS] attr_val=%d" % over.get("fs_attr_val", 1),
+                "[LDRVFS] val_len=%d" % over.get("fs_val_len", 2),
+                "[LDRVFS] val_read=%d" % over.get("fs_val_read", 1),
+                "[LDRVFS] val_write=%d" % over.get("fs_val_write", 2),
+                "[LDRVFS] val_word=%d" % over.get("fs_val_word", 61),
+                "[LDRVFS] val_readback=%d" % over.get("fs_val_back", 1),
+                "[LDRVFS] ro_write=%d" % over.get("fs_ro_write", -9),
+                "[LDRVFS] noent=%d" % over.get("fs_noent", -1),
+                "[LDRVFS] open_dir=%d" % over.get("fs_open_dir", -1),
+                "[LDRVFS] dbg_dir=%d" % over.get("fs_dbg_dir", 1),
+                "[LDRVFS] dbg_add=%d" % over.get("fs_dbg_add", 1),
+                "[LDRVFS] dbg_root=%d" % over.get("fs_dbg_root", 0),
+                "[LDRVFS] dbg_sub_count=%d" % over.get("fs_dbg_sub", 1),
+                "[LDRVFS] dbg_sub_file=%d" % over.get("fs_dbg_subfile", 1),
+                "[LDRVFS] dbg_len=%d" % over.get("fs_dbg_len", 2),
+                "[LDRVFS] dbg_val=%d" % over.get("fs_dbg_val", 1),
+                "[LDRVFS] dbg_write=%d" % over.get("fs_dbg_write", 2),
+                "[LDRVFS] dbg_word=%d" % over.get("fs_dbg_word", 42),
+                "[LDRVFS] dbg_readback=%d" % over.get("fs_dbg_back", 1),
+                "[LDRVFS] dbg_noent=%d" % over.get("fs_dbg_noent", -1),
+                "[LDRVFS] drop_dev=%d" % over.get("fs_drop_dev", 0),
+                "[LDRVFS] drop_path=%d" % over.get("fs_drop_path", -1),
+                "[LDRVFS] PASS",
+            ]
     if over.get("extra"):
         rows.append(over["extra"])
     return "\n".join(rows) + "\n"
@@ -1298,6 +1410,12 @@ def self_check():
     problems = judge(good, geo)
     if problems:
         print("self-check: synthetic good log rejected: %s" % problems)
+        return False
+
+    good_fs = _synthetic(geo, ldrvfs=True)
+    problems = judge(good_fs, geo, ldrvfs=True)
+    if problems:
+        print("self-check: synthetic ldrvfs log rejected: %s" % problems)
         return False
 
     mutations = [
@@ -1452,10 +1570,45 @@ def self_check():
         ("dmaengine served a channel after unregister", {"de_noeng2": 0}),
         ("dmaengine PASS missing", {"dmaeng_pass": False}),
         ("fatal leaked", {"extra": "[A7 FATAL] dabt pc=80002260 far=0209C024"}),
+        # 开关关掉时，日志里一行 [LDRVFS] 都不许有（说明代码真的没编进去）
+        ("ldrvfs lines leaked with the switch off", {"ldrvfs": True}),
     ]
     ok_all = True
     for name, over in mutations:
         if not judge(_synthetic(geo, **over), geo):
+            print("self-check: mutation %r not caught" % name)
+            ok_all = False
+
+    # /sys 视图的变异：一个好日志要全过，每一种坏日志都要被抓。
+    fs_mutations = [
+        ("ldrvfs root listing lost a node", {"fs_root_count": 1}),
+        ("ldrvfs synthetic dir reported as file", {"fs_root_dirs": 1}),
+        ("ldrvfs devices not listed from the registry", {"fs_root_dev": 0}),
+        ("ldrvfs unregistered device still listed", {"fs_stale": 1}),
+        ("ldrvfs stat did not say directory", {"fs_dir": 0}),
+        ("ldrvfs probe device invisible", {"fs_probe": 0}),
+        ("ldrvfs attribute missing from the listing", {"fs_attr_count": 1}),
+        ("ldrvfs attribute reported as a directory", {"fs_attr_files": 1}),
+        ("ldrvfs read did not reach show", {"fs_val_read": 0}),
+        ("ldrvfs read length not the rendered page", {"fs_val_len": 0}),
+        ("ldrvfs write did not reach store", {"fs_val_write": 1}),
+        ("ldrvfs store got the newline", {"fs_val_word": 62}),
+        ("ldrvfs read-back invented the old value", {"fs_val_back": 0}),
+        ("ldrvfs read-only attribute accepted a write", {"fs_ro_write": 2}),
+        ("ldrvfs missing attribute invented", {"fs_noent": 1}),
+        ("ldrvfs open on a directory faked a file", {"fs_open_dir": 1}),
+        ("ldrvfs debugfs subdirectory listed twice", {"fs_dbg_sub": 2}),
+        ("ldrvfs debugfs value reported as a directory", {"fs_dbg_subfile": 0}),
+        ("ldrvfs debugfs write not decoded", {"fs_dbg_word": 0}),
+        ("ldrvfs debugfs read-back stale", {"fs_dbg_back": 0}),
+        ("ldrvfs unknown debugfs key invented", {"fs_dbg_noent": 1}),
+        ("ldrvfs removed device still visible", {"fs_drop_path": 0}),
+        ("ldrvfs PASS missing", {"fs_pass": False}),
+    ]
+    for name, over in fs_mutations:
+        over = dict(over)
+        over["ldrvfs"] = True
+        if not judge(_synthetic(geo, **over), geo, ldrvfs=True):
             print("self-check: mutation %r not caught" % name)
             ok_all = False
     return ok_all
@@ -1511,6 +1664,15 @@ def check_switch_consistency():
     else:
         ok("switch default 0 in features.h + Kconfig entry", "switch")
 
+    # /sys 这层是 LINUX_DRV 之上的可选件：默认也必须是 0，Kconfig 里也要有。
+    if not re.search(r"#define\s+ARKRTOS_USE_LDRVFS\s+0\b", feats):
+        bad("features.h has no ARKRTOS_USE_LDRVFS default 0", "switch")
+    elif not re.search(r"^config\s+ARKRTOS_USE_LDRVFS\b", kconf, re.M):
+        bad("Kconfig.features has no ARKRTOS_USE_LDRVFS", "switch")
+    else:
+        ok("ldrvfs switch default 0 + Kconfig entry (depends on LINUX_DRV/VFS)",
+           "switch")
+
 
 def run_host_test(cc, outdir):
     exe = os.path.join(outdir, "test_ldrv_host.exe" if os.name == "nt" else "test_ldrv_host")
@@ -1535,10 +1697,10 @@ def run_host_test(cc, outdir):
        "host")
 
 
-def run_qemu(qemu, outdir):
-    name = "ark_imx6ull_kernel_ldrv.elf"
+def run_qemu(qemu, outdir, elf_rel=ELF_ON_REL,
+             name="ark_imx6ull_kernel_ldrv.elf"):
     dst = os.path.join(outdir, name)
-    shutil.copyfile(os.path.join(ROOT, ELF_ON_REL), dst)
+    shutil.copyfile(os.path.join(ROOT, elf_rel), dst)
     try:
         r = subprocess.run([qemu, "-M", MACHINE, "-m", "512M",
                             "-display", "none", "-icount", ICOUNT,
@@ -1607,6 +1769,21 @@ def main(argv):
                 % ("; ".join(problems), txt[-800:]), "qemu")
             print("\nLDRV-GATE FAIL (reading)")
             return 1
+        # --- 第二档：同一内核再开 VFS + LDRVFS，/sys 由 sysfs/debugfs 的
+        #     登记表现读现生成。LDRV/GPIOD/... 那批行必须一字不变。---
+        print("... building LDRV=1 VFS=1 LDRVFS=1")
+        if not _make(["LDRV=1", "LDRVFS=1", "BUILD=" + BUILD_FS], "LDRVFS=1"):
+            print("\nLDRV-GATE FAIL (build)")
+            return 1
+        txt_fs = run_qemu(qemu, outdir, ELF_FS_REL,
+                          "ark_imx6ull_kernel_ldrvfs.elf")
+        problems = judge(txt_fs, geo, ldrvfs=True)
+        if problems:
+            bad("ldrvfs serial reading: %s | got: %r"
+                % ("; ".join(problems), txt_fs[-800:]), "ldrvfs")
+            print("\nLDRV-GATE FAIL (ldrvfs reading)")
+            return 1
+        ok("LDRVFS=1 serial reading matches the /sys ledger", "ldrvfs")
         ok("%d gpio controllers @ %s (probe %d ok / 1 negative-unwound), "
            "gpiolib semantics, DR-readback, heap/devres ledger, gpiod descriptors "
            "(2-cell <num,flags>, active-low logic/raw, shared ledger, devm), "
@@ -1659,8 +1836,15 @@ def main(argv):
            "4 KiB granularity, whole-entry unmap only, no ops means no domain "
            "instead of a fake identity, faults dispatched without detaching "
            "the device, page-table cross-check counted), "
+           "ldrvfs (a /sys fsdrv driven by the shim's own registries: "
+           "devices/<dev>/<attr> and kernel/debug/<key> resolved from the "
+           "sysfs/debugfs tables and rendered on demand, never cached and "
+           "never invented - unknown names are -ENOENT, read-only attributes "
+           "refuse writes with -EROFS, a directory cannot be opened as a "
+           "file, a removed device disappears at once, and the whole layer "
+           "is compiled out when LDRVFS=0), "
            "[LDRV]/[GPIOD]/[REGMAP]/[PINCTRL]/[DMA]/[SG]/[DMAPOOL]/[DMAMASK]/"
-           "[CLK]/[SYSFS]/[DBGFS]/[DMAENG]/[I2C]/[IOMMU]/"
+           "[CLK]/[SYSFS]/[DBGFS]/[DMAENG]/[I2C]/[IOMMU]/[LDRVFS]/"
            "[GPIOARR]/[DEBOUNCE]/"
            "[HOG]/[IRQSHARE]/[IRQTHREAD] "
            "PASS on %s"

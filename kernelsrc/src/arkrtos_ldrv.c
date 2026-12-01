@@ -59,6 +59,12 @@ static void ldrv_dmaeng_clear_all(void);
 void arkrtos_ldrv_i2c_reset(void);
 /* IOMMU 的域/设备表同理（第十四节）。 */
 void arkrtos_ldrv_iommu_reset(void);
+/* sysfs 属性页的设备枚举表：平台设备在 s_devs 里，i2c 等非平台设备的属性
+ * 只能靠 sysfs_create_file() 时指名登记（见第十六节）。表在 reset() 里清空，
+ * 所以声明放在文件前部。 */
+#define ARK_LDRV_SYSFS_OWNER_MAX 8u
+static struct device *s_sysfs_owner[ARK_LDRV_SYSFS_OWNER_MAX];
+static uint32 s_sysfs_owner_used;
 
 /* ============================================================
  * 一、控制台：printf 与钩子
@@ -498,6 +504,7 @@ int32 arkrtos_ldrv_reset(void)
     s_console = (arkrtos_ldrv_console_fn)0;
     ldrv_pool_forced_clear();
     ldrv_sysfs_forced_clear();
+    s_sysfs_owner_used = 0u;
     ldrv_debugfs_clear_all();
     ldrv_dmaeng_clear_all();
     arkrtos_ldrv_i2c_reset();
@@ -822,6 +829,63 @@ const struct of_device_id *of_match_device(const struct of_device_id *matches,
 
 static struct platform_device *s_devs[ARKRTOS_LDRV_MAX_DEV];
 static uint32 s_devs_used;
+
+static bool ldrv_dev_in_s_devs(const struct device *dev)
+{
+    uint32 i;
+
+    for (i = 0u; i < s_devs_used; i++) {
+        if ((const struct device *)s_devs[i] == dev) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* 非平台设备（i2c 客户端等）建了属性就登记进 owner 表，/sys 才列得出来。
+ * 按指针去重；表满时不假装记住了 —— 宁可少列一个设备，也不越界写。 */
+static void ldrv_sysfs_note_owner(struct device *dev)
+{
+    uint32 i;
+
+    if (!dev || ldrv_dev_in_s_devs(dev)) {
+        return;
+    }
+    for (i = 0u; i < s_sysfs_owner_used; i++) {
+        if (s_sysfs_owner[i] == dev) {
+            return;
+        }
+    }
+    if (s_sysfs_owner_used >= ARK_LDRV_SYSFS_OWNER_MAX) {
+        return;
+    }
+    s_sysfs_owner[s_sysfs_owner_used++] = dev;
+}
+
+/* 设备不再持有任何属性时把它从 /sys 的 owner 表里摘掉。不摘的话，一个
+ * 已经注销的设备会一直出现在 /sys/devices 里 —— 那是「列出了一个不存在
+ * 的设备」；i2c 客户端的池槽还会被下一次 i2c_new_device() 复用，那就成了
+ * 把别的设备的属性挂到旧名字下。 */
+static void ldrv_sysfs_drop_owner(struct device *dev)
+{
+    uint32 i;
+
+    if (!dev || dev->sysfs_used != 0u) {
+        return;
+    }
+    for (i = 0u; i < s_sysfs_owner_used; i++) {
+        if (s_sysfs_owner[i] == dev) {
+            uint32 j;
+
+            for (j = i + 1u; j < s_sysfs_owner_used; j++) {
+                s_sysfs_owner[j - 1u] = s_sysfs_owner[j];
+            }
+            s_sysfs_owner_used--;
+            s_sysfs_owner[s_sysfs_owner_used] = (struct device *)0;
+            return;
+        }
+    }
+}
 static struct platform_driver *s_drvs[ARKRTOS_LDRV_MAX_DRV];
 static uint32 s_drvs_used;
 static uint32 s_probed;
@@ -4191,6 +4255,25 @@ uint32 arkrtos_ldrv_device_count(void)
     return s_devs_used;
 }
 
+/* /sys 的设备枚举视图：先平台设备（登记顺序），再只带属性的非平台设备。
+ * 同一台设备只出现一次（ldrv_sysfs_note_owner() 已排除平台设备）。 */
+uint32 arkrtos_ldrv_devs_count(void)
+{
+    return s_devs_used + s_sysfs_owner_used;
+}
+
+struct device *arkrtos_ldrv_devs_at(uint32 idx)
+{
+    if (idx < s_devs_used) {
+        return (struct device *)s_devs[idx];
+    }
+    idx -= s_devs_used;
+    if (idx < s_sysfs_owner_used) {
+        return s_sysfs_owner[idx];
+    }
+    return (struct device *)0;
+}
+
 uint32 arkrtos_ldrv_probed_count(void)
 {
     return s_probed;
@@ -4311,6 +4394,7 @@ static void ldrv_sysfs_clear_slot(struct device *dev, u32 idx)
     dev->sysfs_used--;
     dev->sysfs[dev->sysfs_used].attr = (const struct attribute *)0;
     dev->sysfs[dev->sysfs_used].name[0] = '\0';
+    ldrv_sysfs_drop_owner(dev);
 }
 
 /* 登记一条：名字已拼好（含分组前缀）。同名 -EEXIST、表满 -ENOSPC、
@@ -4334,6 +4418,7 @@ static int ldrv_sysfs_add(struct device *dev, const struct attribute *attr,
                         ARK_LDRV_SYSFS_NAME_MAX, name);
     dev->sysfs[dev->sysfs_used].attr = attr;
     dev->sysfs_used++;
+    ldrv_sysfs_note_owner(dev);
     return 0;
 }
 
@@ -4638,6 +4723,7 @@ static void ldrv_sysfs_release(struct device *dev)
     }
     s_sysfs_leftover += dev->sysfs_used;
     dev->sysfs_used = 0u;
+    ldrv_sysfs_drop_owner(dev);
     {
         u32 i;
 
@@ -5192,6 +5278,17 @@ const char *arkrtos_ldrv_debugfs_name(uint32 idx)
         return (const char *)0;
     }
     return s_dbg[idx].name;
+}
+
+/* 第 idx 条是不是目录（debugfs_create_dir 的登记项）。越界 -1、目录 1、
+ * 值文件 0 —— /sys/kernel/debug 的目录/文件区分靠它，不靠「有没有子项」猜，
+ * 否则一个空目录会被列成文件。 */
+int32 arkrtos_ldrv_debugfs_isdir(uint32 idx)
+{
+    if (idx >= s_dbg_used) {
+        return -1;
+    }
+    return (s_dbg[idx].kind == LDRV_DBG_DIR) ? 1 : 0;
 }
 
 /* 值 → 文本。按位宽与进制，与 Linux 的 debugfs 读格式一致：

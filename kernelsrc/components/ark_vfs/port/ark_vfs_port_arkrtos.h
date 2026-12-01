@@ -99,6 +99,16 @@ extern const ark_vfs_fsdrv_t ark_vfs_arkrtos_devfs;
  *  ark_vfs_port_init() so a stray write is refused at the core. */
 extern const ark_vfs_fsdrv_t ark_vfs_arkrtos_procfs;
 
+/** @brief The driver shim's sysfs/debugfs registries as /sys.
+ *
+ *  /sys/devices/<dev>/<attr> for every attribute the shim holds, and
+ *  /sys/kernel/debug/<key> for the debugfs value table (a '/' in a key is a
+ *  '/' in the namespace).  Read-only namespace, writable leaves: a write
+ *  goes straight to the attribute's store.  Needs ARKRTOS_USE_LINUX_DRV and
+ *  ARKRTOS_USE_VFS; mounted rw by ark_vfs_port_init() when
+ *  ARKRTOS_USE_LDRVFS=1. */
+extern const ark_vfs_fsdrv_t ark_vfs_arkrtos_ldrvfs;
+
 #ifdef __cplusplus
 }
 #endif

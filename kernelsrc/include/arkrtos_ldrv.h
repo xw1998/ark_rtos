@@ -104,6 +104,11 @@ int32 arkrtos_ldrv_init(void);
 int32 arkrtos_ldrv_probe_all(void);
 int32 arkrtos_ldrv_stats(arkrtos_ldrv_stats_t *out);
 uint32 arkrtos_ldrv_device_count(void);
+/* 导出视图（LDRVFS 的 /sys/devices 用）：平台设备在前，其后是只靠
+ * sysfs_create_file() 登记了属性、但不在平台总线上的设备（i2c 客户端等）。
+ * 同一台设备只出现一次；越界返回 NULL。 */
+uint32 arkrtos_ldrv_devs_count(void);
+struct device *arkrtos_ldrv_devs_at(uint32 idx);
 uint32 arkrtos_ldrv_probed_count(void);
 uint32 arkrtos_ldrv_failed_count(void);
 const char *arkrtos_ldrv_last_error(void);
@@ -334,6 +339,9 @@ typedef struct {
 /* 表内条目数 / 第 idx 条的名字（越界返回 NULL）。 */
 uint32 arkrtos_ldrv_debugfs_count(void);
 const char *arkrtos_ldrv_debugfs_name(uint32 idx);
+/* 第 idx 条是不是目录：越界 -1，目录 1，值文件 0（LDRVFS 靠它区分
+ * /sys/kernel/debug 下的目录与文件，不靠“有没有子项”猜）。 */
+int32 arkrtos_ldrv_debugfs_isdir(uint32 idx);
 /* 按名读/写一个值文件，返回长度或负 errno。 */
 int32 arkrtos_ldrv_debugfs_read(const char *name, char *buf, uint32 len);
 int32 arkrtos_ldrv_debugfs_write(const char *name, const char *buf, uint32 len);

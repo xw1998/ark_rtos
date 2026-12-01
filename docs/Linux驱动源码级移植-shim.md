@@ -47,6 +47,8 @@ kernelsrc/src/arkrtos_ldrv.c            # ~7400 行：arena/devres/设备树/pla
 board/imx6ull_100ask/drvgpio_mxc.c      # 首个 Linux 写法驱动：i.MX6UL GPIO1..5（**板级**）
 board/imx6ull_100ask/drvi2c_imx.c       # i.MX6UL I2C1 控制器驱动（轮询，**板级**）
 board/imx6ull_100ask/drvtmp105.c        # TMP105 温度传感器客户端驱动（sysfs 属性，**板级**）
+kernelsrc/components/ark_vfs/port/ark_vfs_ldrvfs.c
+                                        # /sys 这层 VFS（fsdrv "ldrvfs"，由上面两张登记表供给）
 ```
 
 **芯片驱动为什么不放在 `kernelsrc/src/`**：每个 example 的 Makefile 用
@@ -815,6 +817,51 @@ int  iommu_set_fault_handler (struct iommu_domain *domain, handler, void *token)
   DMA-IOMMU 的 IOVA 分配器（地址由调用方挑）、嵌套域（`iommu_enable_nesting`）、
   SVA/PASID。
 
+### 4.19 ldrvfs：`/sys` 这层 VFS 由 shim 自己的登记表供给
+
+前面 4.13/4.14 做的是 sysfs 属性表与 debugfs 值表的**语义**（登记、派发、格式化），
+这一节做的是它们的**视图**：怎么从 `/sys` 走进去、怎么列出名字、怎么读写。
+
+```c
+/* 对外只有 VFS 层，没有新的门面 API：一个 fsdrv 挂到 "/sys" */
+extern const ark_vfs_fsdrv_t ark_vfs_arkrtos_ldrvfs;   /* 名字 "ldrvfs" */
+```
+
+挂载由 `ark_vfs_port_init()` 完成（`ARKRTOS_USE_LDRVFS=1` 时）：
+
+```c
+ark_vfs_mount("ldrvfs", "/sys", &ark_vfs_arkrtos_ldrvfs, NULL, 0u, NULL);
+```
+
+**路径语法**（回调收到的路径已规范化、相对挂载点、无前导 `/`）：
+
+| 路径 | 内容 |
+| --- | --- |
+| `""` | `devices` + `kernel` 两项 |
+| `devices` | 已登记设备名（平台设备 + 挂过属性的所有者） |
+| `devices/<dev>` | 该设备的属性名 |
+| `devices/<dev>/<attr>` | 属性文件：读走 `show`、写走 `store` |
+| `kernel` | `debug` |
+| `kernel/debug` | debugfs 顶层名（含合成子目录） |
+| `kernel/debug/<key>` | 值文件（`key` 可带 `/`，目录靠前缀合成） |
+
+- **现读现生成，不缓存**：`read` 每次都调 `show` 重新渲染到共享页，`stat` 报
+  `ARK_SYSFS_PAGE_SIZE`（sysfs）或 0（debugfs）—— **不在 `stat` 里跑 `show`**。
+  Linux 的 kernfs 也是这个口径：`ls -l` 不能触发一次硬件读。
+- **不编名字**：列表里的每一项都来自登记表；`resolve()` 查不到就是
+  `ARK_E_NOENT`。`/sys/devices` 只列"真的有属性"的设备 —— 属性被摘光的设备当场
+  从 owner 表退出，所以 `i2c_unregister_device()` 之后 `/sys` 里不再有它。
+- **同名设备取第一个**（按登记顺序）：本层不做唯一名，也不加序号后缀；要唯一
+  名是设备模型该做的事。
+- **只读属性写 `-EROFS`**：由 sysfs 的 mode 判权，不是这一层自己判。
+- **目录不能当文件 `open`**：返回 `ARK_E_NOENT` 之前先判类型，避免"读目录读到
+  垃圾"。`opendir` 只接受目录。
+- **合成目录按前缀判**：`kernel/debug/a/b` 这种键没有单独的目录登记项，列
+  `a/` 时靠"有子项"认定它是目录；重复子项去重一次。够用即可 —— 不一次列全树，
+  也不建缓存。
+- **不做的**：kobject/uevent、`/sys/class`、`/sys/bus`、符号链接与权限位、
+  `poll`/`mmap`、写属性时的 `store` 分段缓冲（一次写入即一次 `store`）。
+
 ## 5 开关与构建
 
 - 开关：`ARKRTOS_USE_LINUX_DRV`，**默认 0**（`kernelsrc/include/arkrtos_features.h`
@@ -823,6 +870,11 @@ int  iommu_set_fault_handler (struct iommu_domain *domain, handler, void *token)
   或 `gpio_*`，镜像逐字节不变。`linuxshim` 的头目录**只在开档时**进搜索路径 ——
   关档时任何 `#include <linux/...>` 都必须当场报错，而不是被这层悄悄满足。
 - 构建：`make -f example/qemu_imx6ull_ark/Makefile LDRV=1 BUILD=build/qemu_imx6ull_ark_ldrv`。
+- `/sys` 这层另有开关：`ARKRTOS_USE_LDRVFS`，**默认 0**，强制依赖
+  `ARKRTOS_USE_LINUX_DRV=1` 且 `ARKRTOS_USE_VFS=1`（`arkrtos_config.h` 里两条
+  `#error` 兜住，Makefile 的 `LDRVFS=1` 会自动带上 `BLK=1 VFS=1`）。关档时
+  `ark_vfs_ldrvfs.c` 编成空 TU，`/sys` 不存在、日志里也没有一行 `[LDRVFS]`。
+  构建：`make -f example/qemu_imx6ull_ark/Makefile LDRV=1 LDRVFS=1 BUILD=build/qemu_imx6ull_ark_ldrvfs`。
 
 ## 6 QEMU 读数（`mcimx6ul-evk`，LDRV=1）
 
@@ -1235,6 +1287,37 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 | `[DMAENG] desc_max=16` / `stats_desc_full=1` / `desc_reclaim=1` | 描述符表 16 条封顶、第 17 条回 NULL 且记账、terminate 把预好的全部收回（之后还能再预） |
 | `[DMAENG] stats_ok=0` / `stats_releases=2` / `unregister=0` / `stats_cleared=0` | 账本可读、release 计数、注销成功且清空账本 |
 
+### `LDRVFS=1` 追加的一组（同一颗内核，`/sys` 读出来的账本）
+
+```
+[LDRVFS] vfs_init=0
+[LDRVFS] root_count=2 root_dirs=2 root_devices=1 root_kernel=1 stale_dev=0
+[LDRVFS] dev_is_dir=7
+[LDRVFS] add_rw=0 add_ro=0 probe_dir=1 attr_count=2 attr_files=2 attr_val=1
+[LDRVFS] val_len=2 val_read=1 val_write=2 val_word=61 val_readback=1
+[LDRVFS] ro_write=-9 noent=-1 open_dir=-1
+[LDRVFS] dbg_dir=1 dbg_add=1 dbg_root=0 dbg_sub_count=1 dbg_sub_file=1
+[LDRVFS] dbg_len=2 dbg_val=1 dbg_write=2 dbg_word=42 dbg_readback=1 dbg_noent=-1
+[LDRVFS] drop_dev=0 drop_path=-1
+[LDRVFS] PASS
+```
+
+（上面为了篇幅按组并排，串口里是一行一个值，门禁逐行匹配。）
+
+- `stale_dev=0`：`i2c_demo()` 里注销掉的 tmp105 客户端**不再**出现在 `/sys/devices`
+  —— 属性摘光即刻退出 owner 表，不留空壳设备。
+- `dev_is_dir=7`：`/sys/devices` 的 `stat` 报 `S_IFDIR`（`ARK_VFS_S_IFDIR = 7`）。
+- `val_word=61`：写 `a
+` 时 `store` 收到的是 `a`（`0x61`），行尾换行被吃掉一次。
+- `ro_write=-9`：只读属性写失败是 `-EROFS`（`ARK_E_ROFS = -9`），不是"静默成功"。
+- `open_dir=-1`：以读方式 `open` 一个目录是 `-ENOENT`（`ARK_E_NOENT`）。
+- `dbg_word=42`：debugfs 值写 `42` 之后读回渲染成 `42`，且在 `kernel/debug/<key>`
+  这条路径上而不是在 sysfs 属性表里。
+- `drop_path=-1`：`device_remove_file()` 摘光属性后，该设备的路径立刻 `-ENOENT`。
+
+这组行在 `LDRVFS=0` 的档里**必须一行都没有** —— 门禁按"出现即判红"处理，
+和 `nm` 查不到符号一起，构成"开关关掉就真没这段代码"的两条证据。
+
 ## 7 门禁 `tools/ldrv_gate.py`
 
 四块，缺一块都算没过：
@@ -1314,9 +1397,11 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
    34 行 `[DBGFS]` + 36 行 `[DMAENG]` + 44 行 `[IOMMU]`
    读数与十九个 `PASS`
    （`[DMA]` 那段多一行 `mask_noptr`），且不得出现
-   `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`。
+   `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`。**同一颗内核再建一次 `LDRVFS=1`**，
+   跑第二个 QEMU 并逐行核对 34 行 `[LDRVFS]` + `[LDRVFS] PASS`（上面那批行必须
+   一字不变）；`LDRVFS=0` 的档里出现任何一行 `[LDRVFS]` 直接判红。
 
-门禁自带 `self_check()`：合成一份好日志必须全过；147 类坏日志（缺 `[LDRV] PASS`、
+门禁自带 `self_check()`：合成两份好日志（`LDRVFS=0/1`）必须全过；172 类坏日志（缺 `[LDRV] PASS`、
 基址错、探测数错、devres 未回卷、heap 数错、errno 错、编号边界错、GPIO 中断号丢失、
 bank1 借用 bank0 的合并号、最后一线不加偏移、probe 摘要漏 `irq=`、
 负向 rc 错、漏进 `FAIL`、漏进 `A7 FATAL`、gpiod 中断号映射丢失、gpiod noent 错、
@@ -1359,6 +1444,15 @@ gpiod 请求泄漏、缺 `[GPIOD] PASS`、regmap 越界放行、regmap 读到缓
    i2c 阈值没到器件（只改缓存）、SMBus 读丢值、缺 `[I2C] PASS`、
    iommu 无 ops 却造出域、iommu 未对齐 iova 放行、iommu 半撤报成整撤、
    释放域后映射还在、iommu 页表与账本不一致、缺 `[IOMMU] PASS`、
+   ldrvfs 根列表少一项、ldrvfs 合成目录报成文件、ldrvfs 没从登记表列设备、
+   ldrvfs 已注销设备仍可见、ldrvfs stat 不报目录、ldrvfs 探针设备不可见、
+   ldrvfs 属性漏列、ldrvfs 属性报成目录、ldrvfs 读没到 show、
+   ldrvfs 读长度不是渲染页、ldrvfs 写没到 store、ldrvfs store 收到换行、
+   ldrvfs 读回编造旧值、ldrvfs 只读属性接受写、ldrvfs 不存在的属性被编出来、
+   ldrvfs 目录被 open 成文件、ldrvfs debugfs 子目录列两次、
+   ldrvfs debugfs 值报成目录、ldrvfs debugfs 写没解码、ldrvfs debugfs 读回陈旧、
+   ldrvfs 未知 debugfs 键被编出来、ldrvfs 摘掉的设备仍可见、缺 `[LDRVFS] PASS`、
+   关档日志里漏进 `[LDRVFS]` 行、
    缺 `[IRQSHARE]`/`[IRQTHREAD] PASS`）必须各自被抓到
    —— 判据退化了要当场暴露。
 
@@ -1402,6 +1496,9 @@ gpiod 请求泄漏、缺 `[GPIOD] PASS`、regmap 越界放行、regmap 读到缓
   子节点形状在开 FDT 之前不复刻（语义一致：申请 + 锁方向 + 可选 `line-name` 没有对应
   消费者 API，驱动的确用不到）。
 - **`devm_*` 只回收内存与 MMIO 登记**，没有 `devm_add_action` 之类通用析构链。
-- **`sysfs` 没有文件系统**：`/sys` 一棵树、inode/目录项、`poll()`、`bin_attribute`、
-  `is_visible()` 都没做；属性表的语义（登记/前缀/派发/权限/emit 截断/devm 回卷）
-  已经按 Linux 的 errno 口径验过，接 VFS 时只需把"按名派发"换成"按 inode 找属性"。
+- **`sysfs` 的 VFS 层只做了 `/sys` 一个挂载点**（§4.19，`ARKRTOS_USE_LDRVFS`）：
+  `devices/<dev>/<attr>` 与 `kernel/debug/<key>` 两条路径、读走 `show` 写走
+  `store`、现读现生成。**没做**：`inode`/目录项缓存、`poll()`/`mmap`、
+  `bin_attribute`、`is_visible()`、`/sys/class` 与 `/sys/bus` 的符号链接、权限位与
+  属主、`uevent`。要复刻这些得先有 inode 层，届时把"按名找属性"换成"按 inode
+  找属性"，语义层不用改。

@@ -923,6 +923,10 @@ static void task_elf_demo(void)
             arkrtos_task_wait_internal(100u);
         }
 
+        /* 整行一次发完：这一行是 fork 夹具「确实被送进去」的证据，被
+         * 周期任务的半行插进来就判据读不到（实测 [A]/[B] 的心跳行正好
+         * 插在 "/mnt/ram/l" 与 "inux_fork" 之间）。锁只包住打印本身。 */
+        demo_lock();
         demo_puts("[fork] write ");
         demo_puts(LX_FORK_PATH);
         demo_puts(" rc=");
@@ -930,6 +934,7 @@ static void task_elf_demo(void)
         demo_puts(" size=");
         demo_putu((uint32)ARK_EXAMPLE_LINUX_FORK_LEN);
         demo_puts("\n");
+        demo_unlock();
 
         {
             int32  wrc = rc;        /* write 的结果：循环里不能被 exec 覆盖 */

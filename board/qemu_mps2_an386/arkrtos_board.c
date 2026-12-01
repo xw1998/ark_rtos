@@ -77,7 +77,14 @@ void arkrtos_board_putc(char c)
         /* 等发送缓冲空出来 */
     }
 
-    UART0_REG(UART0_DATA) = (uint32)(uint8)c;
+    /* 就绪判定与写入必须原子：两个写者都可能看到「发送保持寄存器空」，
+     * 后写者会把前者还没移出的字符覆盖掉 —— 这就是被抢占时丢字的根因。
+     * 窗口只有一条 store，关中断的开销可忽略（同 imx6ull_100ask 板级）。 */
+    {
+        uint32 irq_state = arkrtos_port_enter_critical();
+        UART0_REG(UART0_DATA) = (uint32)(uint8)c;
+        arkrtos_port_exit_critical(irq_state);
+    }
 }
 
 void arkrtos_board_puts(const char *s)

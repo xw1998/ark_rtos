@@ -384,6 +384,19 @@ int32_t ark_vfs_port_init(void)
      * driver that has no write callback. */
     rc = ark_vfs_mount("procfs", "/proc", &ark_vfs_arkrtos_procfs, NULL,
                        ARK_MNT_RO, NULL);
+    if (rc != ARK_VFS_OK)
+    {
+        return rc;
+    }
+#endif
+
+#if (ARKRTOS_USE_LDRVFS == 1)
+    /* /sys is the driver shim's own two registries (see ark_vfs_ldrvfs.c).
+     * Mounted rw: the namespace is fixed (no create/unlink) but a leaf is
+     * the attribute's store, which is the whole point of a writable sysfs
+     * attribute.  The shim still decides per attribute. */
+    rc = ark_vfs_mount("ldrvfs", "/sys", &ark_vfs_arkrtos_ldrvfs, NULL,
+                       0u, NULL);
 #endif
 
     return rc;

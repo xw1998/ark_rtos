@@ -1723,13 +1723,18 @@ def check_ldrv():
          sysfs 属性 `temp1_input/max/min`，写阈值经寄存器读回核对）、IOMMU
          框架（域/设备绑定/映射账本在 shim，页表与 TLB 在板级 ops；4 KiB 粒度、
          只认整条撤销、没 ops 就没有域而不给假恒等映射、缺页派发不解绑设备、
-         页表交叉核对计数）。
+         页表交叉核对计数）、ldrvfs（`/sys` 这层 VFS：路径
+         `devices/<dev>/<attr>` 与 `kernel/debug/<key>` 全部由 sysfs/debugfs
+         的登记表现读现生成、不缓存也不编名字（不存在的名字一律 -ENOENT）、
+         只读属性写 -EROFS、目录不能当文件 open、设备注销后立刻从 `/sys`
+         消失；LDRVFS=0 时整层编译外，日志里连一行 `[LDRVFS]` 都不许出现）。
 
     已知仿真边界：QEMU 的 imx GPIO 只有 0x20 字节窗口、没有 DR_SET、不把输出
     回灌 PSR（读 DR 会混算 GDIR/PSR，所以 regmap 探针用 GDIR）、不实现中断
     （`to_irq` -> -ENOSYS）。门禁按这些实测事实判，不当成缺陷掩盖。不覆盖：
-    `.ko` 加载（Ark 自研 ABI，已移出范围）、中断子系统后端、sysfs/debugfs 的
-    VFS 层（只做属性/值表的语义）、dmaengine 的控制器驱动（只做框架层，引擎
+    `.ko` 加载（Ark 自研 ABI，已移出范围）、中断子系统后端、`/sys` 之外的
+    其它虚拟文件系统（只做了 sysfs/debugfs → `/sys` 这一条）、dmaengine 的
+    控制器驱动（只做框架层，引擎
     由板级 ops 提供）、hwmon 设备类（tmp105 用 sysfs 属性表顶，属性名与
     Linux 一致）、IOMMU 的**控制器驱动**（只做框架层，i.MX6UL 没有 IOMMU，
     演示用影子页表 ops 证明框架决定，不证明硬件地址转换）。
@@ -1741,11 +1746,12 @@ def check_ldrv():
         ok("ldrv",
            "5 gpio controllers + I2C1 probed by compatible (base from board "
            "macros) + tmp105 read/write over SMBus + negative probe unwound + "
-           "gpiolib/DR-readback/heap-ledger + zero "
+           "gpiolib/DR-readback/heap-ledger + /sys fsdrv over the same "
+           "registries + zero "
            "shim symbols in LDRV=0 + %s host checks "
            "(incl. gpiod/regmap/pinctrl/dma/gpiod-array/hog/shared-irq/"
            "threaded-irq/scatterlist/dma-pool/dma-mask/dmam-pool/clk/"
-           "gpio-irq-numbering/sysfs/debugfs/dmaengine/i2c/iommu)"
+           "gpio-irq-numbering/sysfs/debugfs/dmaengine/i2c/iommu/ldrvfs)"
            % (m.group(1) if m else "?"))
     else:
         fail("ldrv", txt[-320:])

@@ -305,10 +305,12 @@
  *      内核的源码（`module_platform_driver()` 生成的是注册函数，不是模块）；
  *   2) 设备树是**静态 C 表**（板级 ARK_LDRV_PROP_U32 写死），MCU 档没有
  *      FDT blob；LA64 开 ARKRTOS_USE_FDT 时由一个桥把 blob 填成同样的表；
- *   3) 只覆盖驱动最常用的那一小撮 API（platform/devres/gpiolib/clk/printk/
- *      kmalloc/readl/of_property/中断）。DMA、regmap、pinctrl、
- *      gpiod_* 描述符接口、runtime PM、sysfs 属性**明确不做**——它们的
- *      基础设施在 MCU 档不存在，硬做只会得到"编得过、跑不起来"的骨架。
+ *   3) 只覆盖驱动最常用的那一小撮 API（platform/devres/gpiolib/gpiod/clk/
+ *      regmap/pinctrl/DMA 映射/scatterlist/dma_pool/dmaengine/i2c/IOMMU/
+ *      sysfs/debugfs/printk/kmalloc/readl/of_property/中断）。runtime PM 与
+ *      hwmon 设备类**明确不做**——它们的语义依赖 Linux 的电源管理/设备类
+ *      框架，MCU 档不存在，硬做只会得到"编得过、跑不起来"的骨架。
+ *      sysfs/debugfs 的**文件系统层**是独立开关 ARKRTOS_USE_LDRVFS（默认 0）。
  *
  * 依赖：`ARKRTOS_USE_IRQ=1`。request_irq 一族挂在内核中断账本上；没有账本
  * 时它只能返回 -ENOSYS，那是"接口在、语义不在"，不算实现 —— 依赖关系由
@@ -318,6 +320,21 @@
  * 由 Kconfig 选择（config ARKRTOS_USE_LINUX_DRV）。 */
 #ifndef ARKRTOS_USE_LINUX_DRV
 #define ARKRTOS_USE_LINUX_DRV           0
+#endif
+
+/* Linux 驱动层的 **文件系统出口**：把 shim 的 sysfs 属性表与 debugfs 值表
+ * 暴露成命名空间里的两个挂载点 ——
+ *
+ *     /sys/devices/<dev>/<attr>     sysfs 属性（show/store，按 mode 判权）
+ *     /sys/kernel/debug/<key>       debugfs 值（u8..u64 / x8..x64 / bool）
+ *
+ * 关档（默认 0）时整个 TU 编成空目标，命名空间里没有 /sys，镜像逐字节不变。
+ * 开档依赖 ARKRTOS_USE_LINUX_DRV=1（属性/值表在内核核心）与
+ * ARKRTOS_USE_VFS=1（挂载点只能落在命名空间里）；缺一个由 arkrtos_config.h
+ * 的 #error 拦下。内容每次读取时现从活的表生成，不占存储。
+ * 由 Kconfig 选择（config ARKRTOS_USE_LDRVFS）。 */
+#ifndef ARKRTOS_USE_LDRVFS
+#define ARKRTOS_USE_LDRVFS              0
 #endif
 
 /* 退出码通道（U-8）：0 = 关（TCB 无字段、SVC 子 4 不认、shell 不打印，

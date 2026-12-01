@@ -90,6 +90,20 @@ IRQ   ?= 0
 ifeq ($(LDRV),1)
 IRQ   := 1
 endif
+# LDRVFS=1 把驱动 shim 的两张登记表（sysfs 属性 / debugfs 值）挂成 /sys：
+#   /sys/devices/<dev>/<attr>、/sys/kernel/debug/<key>
+# 它是 VFS 里的一个 fsdrv（kernelsrc/components/ark_vfs/port/ark_vfs_ldrvfs.c），
+# 所以要 VFS=1；表的来源在内核核心，所以要 LDRV=1。默认 0：关档文件编成空 TU，
+# 镜像逐字节不变（arkrtos_config.h 里有同样的 #error 兜住）。
+LDRVFS ?= 0
+ifeq ($(LDRVFS),1)
+BLK := 1
+VFS := 1
+ifeq ($(LDRV),1)
+else
+$(error LDRVFS=1 requires LDRV=1: /sys exports the driver shim's registries)
+endif
+endif
 
 ELF   := $(BUILD)/ark_imx6ull_kernel.elf
 LDSCR := $(BUILD)/link.ld
@@ -135,6 +149,7 @@ CFLAGS := $(ARCH_FLAGS) -g -O2 -ffreestanding -fno-common -nostdlib -nostartfile
           -DARKRTOS_LINUX_ABI_ARM_EABI=$(LX) \
           -DARKRTOS_USE_EXIT_CODE=$(EXITCODE) \
           -DARKRTOS_USE_LINUX_DRV=$(LDRV) -DARKRTOS_USE_IRQ=$(IRQ) \
+          -DARKRTOS_USE_LDRVFS=$(LDRVFS) \
           -DARK_RAMFS_FILE_CAP=131072 \
           -include arkrtos_board_config.h \
           -DLFS_NO_MALLOC -DLFS_NO_ASSERT -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR
@@ -175,6 +190,7 @@ SRCS_C := $(KERNEL_SRCS) \
 	kernelsrc/components/ark_vfs/src/ark_vfs_ramfs.c \
 	kernelsrc/components/ark_vfs/port/ark_vfs_port_arkrtos.c \
 	kernelsrc/components/ark_vfs/port/ark_vfs_devfs.c \
+	kernelsrc/components/ark_vfs/port/ark_vfs_ldrvfs.c \
 	kernelsrc/port/arm/cortex-a7/arkrtos_a7_platform.c \
 	board/imx6ull_100ask/arkrtos_board.c \
 	board/imx6ull_100ask/drvgpio_mxc.c \

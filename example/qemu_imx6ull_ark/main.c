@@ -60,6 +60,9 @@
 #include <linux/dmaengine.h>     /* 传输引擎：描述符/cookie/提交队列/完成回调/terminate（引擎在板级） */
 #include <linux/i2c.h>          /* I2C 总线：适配器/客户端/驱动/传输/SMBus 助手 */
 #include <linux/iommu.h>         /* IOMMU：域/设备绑定/映射账本（页表与 TLB 在板级） */
+#if (ARKRTOS_USE_LDRVFS == 1)
+#include "arkrtos_vfs.h"         /* LDRVFS 演示：按路径读 /sys（属性与调试值） */
+#endif
 #endif
 
 /* A-profile 的软件帧是 64 字节整帧（16 字），一个任务 2 KB 与其它 QEMU 目标
@@ -4005,6 +4008,275 @@ static void arkrtos_start_idle(void)
     }
 }
 
+#if (ARKRTOS_USE_LDRVFS == 1)
+/* ============================================================
+ * LDRVFS：把驱动 shim 的两张登记表挂成 /sys（[LDRVFS] 行）
+ * @details 每一条读数都走**命名空间**而不是 C 入口。要证明的四件事：
+ *          1) 目录树来自登记表：列出的就是登记过的，注销掉的设备不再出现；
+ *          2) 读是现读现生成、写落到 store：经 /sys 写一个属性，再读回来；
+ *          3) 错误口径沿用 shim：只读属性写回 ARK_E_ROFS，不存在的名字回
+ *             ARK_E_NOENT，打开目录回 ARK_E_ISDIR；
+ *          4) debugfs 名字里的 '/' 就是命名空间里的 '/'（`lvfs/count`）。
+ *
+ *          设备用本段自己的 `ldrvfs-probe`（不是 tmp105）：i2c_demo 结束时
+ *          已经把它注销了，正好顺带证明「注销后 /sys 上不再列出它」。
+ *          跑之前必须 arkrtos_vfs_init()：/sys 是 VFS 里的一个挂载点。
+ * ============================================================ */
+static int32 s_ldrvfs_bad;
+static uint32 s_ldrvfs_u32;
+static uint32 s_ldrvfs_val;
+static struct device s_ldrvfs_dev;
+
+static ssize_t ldrvfs_val_show(struct device *dev, struct device_attribute *a,
+                               char *buf)
+{
+    (void)dev; (void)a;
+    return sysfs_emit(buf, "%u\n", s_ldrvfs_val);
+}
+
+static ssize_t ldrvfs_val_store(struct device *dev, struct device_attribute *a,
+                                const char *buf, size_t count)
+{
+    uint32 v = 0u;
+    size_t i = 0u;
+
+    (void)dev; (void)a;
+    while ((i < count) && (buf[i] >= '0') && (buf[i] <= '9'))
+    {
+        v = (v * 10u) + (uint32)(buf[i] - '0');
+        i++;
+    }
+    if (i == 0u)
+    {
+        return -EINVAL;
+    }
+    s_ldrvfs_val = v;
+    return (ssize_t)count;
+}
+
+static ssize_t ldrvfs_ro_show(struct device *dev, struct device_attribute *a,
+                              char *buf)
+{
+    (void)dev; (void)a;
+    return sysfs_emit(buf, "ro\n");
+}
+
+static DEVICE_ATTR_RW(ldrvfs_val);
+static DEVICE_ATTR_RO(ldrvfs_ro);
+
+static void ldrvfs_kv(const char *key, int32 got, int32 want)
+{
+    gext_kv("LDRVFS", key, got);
+    if(got != want)
+    {
+        s_ldrvfs_bad = 1;
+    }
+}
+
+/* 按路径读一个小文件：开、读、关，返回长度（负数为错误码）。 */
+static int32 ldrvfs_read(const char *path, char *buf, uint32 cap)
+{
+    int32 h;
+    int32 n;
+
+    h = arkrtos_vfs_app_open(path, ARKRTOS_VFS_O_RDONLY);
+    if(h < 0)
+    {
+        return h;
+    }
+    n = arkrtos_vfs_app_read(h, (uint8 *)buf, cap - 1u);
+    (void)arkrtos_vfs_app_close(h);
+    if(n >= 0)
+    {
+        buf[n] = '\0';
+    }
+    return n;
+}
+
+/* 按路径写一个小文件：开（写）、写、关，返回写入长度（负数为错误码）。 */
+static int32 ldrvfs_write(const char *path, const char *text, uint32 len)
+{
+    int32 h;
+    int32 n;
+
+    h = arkrtos_vfs_app_open(path, ARKRTOS_VFS_O_WRONLY);
+    if(h < 0)
+    {
+        return h;
+    }
+    n = arkrtos_vfs_app_write(h, (const uint8 *)text, len);
+    (void)arkrtos_vfs_app_close(h);
+    return n;
+}
+
+/* 目录列举的记账：总数、目录/文件数、以及几个必须出现的名字。 */
+#define LDRVFS_WANT   5u
+static const char *const s_ldrvfs_want[LDRVFS_WANT] = {
+    "devices", "kernel", "ldrvfs-probe", "ldrvfs_val", "count"
+};
+
+typedef struct
+{
+    uint32 count;
+    uint32 dirs;
+    uint32 files;
+    uint32 hit[LDRVFS_WANT];
+} ldrvfs_list_t;
+
+static int ldrvfs_on_entry(const char *name, const arkrtos_vfs_stat_t *st,
+                           void *arg)
+{
+    ldrvfs_list_t *l = (ldrvfs_list_t *)arg;
+    uint32 i;
+
+    l->count++;
+    if((st->mode & ARKRTOS_VFS_S_IFMT) == ARKRTOS_VFS_S_IFDIR)
+    {
+        l->dirs++;
+    }
+    else
+    {
+        l->files++;
+    }
+    for(i = 0u; i < LDRVFS_WANT; i++)
+    {
+        if(clk_demo_streq(name, s_ldrvfs_want[i]) != 0)
+        {
+            l->hit[i]++;
+        }
+    }
+    return 0;
+}
+
+static void ldrvfs_list(const char *dir, ldrvfs_list_t *l)
+{
+    int32 rc;
+    uint32 i;
+
+    l->count = 0u;
+    l->dirs  = 0u;
+    l->files = 0u;
+    for(i = 0u; i < LDRVFS_WANT; i++)
+    {
+        l->hit[i] = 0u;
+    }
+    rc = arkrtos_vfs_list(dir, ldrvfs_on_entry, (void *)l);
+    if(rc != 0)
+    {
+        ldrvfs_kv("list_rc", rc, 0);
+    }
+}
+
+static void ldrvfs_demo(void)
+{
+    static struct dentry *dir;
+    char buf[64];
+    ldrvfs_list_t l;
+    int32 rc;
+
+    s_ldrvfs_bad = 0;
+    s_ldrvfs_u32 = 7u;
+    s_ldrvfs_val = 5u;
+
+    /* ① 先有 VFS：/sys 是它的一个挂载点（幂等，重复调用不重复挂） */
+    rc = arkrtos_vfs_init();
+    ldrvfs_kv("vfs_init", rc, 0);
+
+    /* ② 根的目录树来自登记：只有 devices 与 kernel 两项 */
+    ldrvfs_list("/sys", &l);
+    ldrvfs_kv("root_count", (int32)l.count, 2);
+    ldrvfs_kv("root_dirs", (int32)l.dirs, 2);
+    ldrvfs_kv("root_devices", (int32)l.hit[0], 1);
+    ldrvfs_kv("root_kernel", (int32)l.hit[1], 1);
+
+    /* ③ i2c_demo 已注销 tmp105：它的名字不许再出现在 /sys/devices 里
+     *    （属性全摘掉就该从 owner 表里退出来，而不是留一个空壳） */
+    ldrvfs_list("/sys/devices", &l);
+    ldrvfs_kv("stale_dev", (int32)l.hit[2], 0);
+    ldrvfs_kv("dev_is_dir", (int32)l.dirs, (int32)l.count);
+
+    /* ④ 本段自己的一台设备：两个属性（rw + ro），走 device_create_file */
+    s_ldrvfs_dev.init_name = "ldrvfs-probe";
+    ldrvfs_kv("add_rw", device_create_file(&s_ldrvfs_dev, &dev_attr_ldrvfs_val), 0);
+    ldrvfs_kv("add_ro", device_create_file(&s_ldrvfs_dev, &dev_attr_ldrvfs_ro), 0);
+
+    ldrvfs_list("/sys/devices", &l);
+    ldrvfs_kv("probe_dir", (int32)l.hit[2], 1);
+
+    /* ⑤ 属性表：两个名字，都是普通文件 */
+    ldrvfs_list("/sys/devices/ldrvfs-probe", &l);
+    ldrvfs_kv("attr_count", (int32)l.count, 2);
+    ldrvfs_kv("attr_files", (int32)l.files, (int32)l.count);
+    ldrvfs_kv("attr_val", (int32)l.hit[3], 1);
+
+    /* ⑥ 读是现读现生成、写落到 store 回调 */
+    rc = ldrvfs_read("/sys/devices/ldrvfs-probe/ldrvfs_val", buf,
+                     (uint32)sizeof(buf));
+    ldrvfs_kv("val_len", rc, 2);
+    ldrvfs_kv("val_read", (clk_demo_streq(buf, "5\n") != 0) ? 1 : 0, 1);
+    rc = ldrvfs_write("/sys/devices/ldrvfs-probe/ldrvfs_val", "61", 2u);
+    ldrvfs_kv("val_write", rc, 2);
+    ldrvfs_kv("val_word", (int32)s_ldrvfs_val, 61);
+    rc = ldrvfs_read("/sys/devices/ldrvfs-probe/ldrvfs_val", buf,
+                     (uint32)sizeof(buf));
+    ldrvfs_kv("val_readback", (clk_demo_streq(buf, "61\n") != 0) ? 1 : 0, 1);
+
+    /* ⑦ 错误口径：只读属性写 -> ARK_E_ROFS；没这个名字 -> ENOENT；
+     *    打开目录 -> 不是文件 */
+    rc = ldrvfs_write("/sys/devices/ldrvfs-probe/ldrvfs_ro", "1", 1u);
+    ldrvfs_kv("ro_write", rc, -9);           /* ARK_E_ROFS */
+    rc = ldrvfs_read("/sys/devices/ldrvfs-probe/nope", buf, (uint32)sizeof(buf));
+    ldrvfs_kv("noent", rc, -1);              /* ARK_E_NOENT */
+    rc = arkrtos_vfs_app_open("/sys/devices/ldrvfs-probe", ARKRTOS_VFS_O_RDONLY);
+    ldrvfs_kv("open_dir", (rc >= 0) ? 1 : -1, -1);
+
+    /* ⑧ debugfs：本段自己登记一个目录 + 一个 u32 值，再看命名空间 */
+    dir = debugfs_create_dir("lvfs", (struct dentry *)0);
+    ldrvfs_kv("dbg_dir", (dir != (struct dentry *)0) ? 1 : 0, 1);
+    ldrvfs_kv("dbg_add",
+              (debugfs_create_u32("count", 0644, dir, &s_ldrvfs_u32)
+               != (struct dentry *)0) ? 1 : 0, 1);
+
+    ldrvfs_list("/sys/kernel/debug", &l);
+    ldrvfs_kv("dbg_root", (int32)l.hit[1], 0);   /* no "kernel" here */
+    ldrvfs_list("/sys/kernel/debug/lvfs", &l);
+    ldrvfs_kv("dbg_sub_count", (int32)l.count, 1);
+    ldrvfs_kv("dbg_sub_file", (int32)l.hit[4], 1);
+
+    rc = ldrvfs_read("/sys/kernel/debug/lvfs/count", buf, (uint32)sizeof(buf));
+    ldrvfs_kv("dbg_len", rc, 2);
+    ldrvfs_kv("dbg_val", (clk_demo_streq(buf, "7\n") != 0) ? 1 : 0, 1);
+    rc = ldrvfs_write("/sys/kernel/debug/lvfs/count", "42", 2u);
+    ldrvfs_kv("dbg_write", rc, 2);
+    ldrvfs_kv("dbg_word", (int32)s_ldrvfs_u32, 42);
+    rc = ldrvfs_read("/sys/kernel/debug/lvfs/count", buf, (uint32)sizeof(buf));
+    ldrvfs_kv("dbg_readback", (clk_demo_streq(buf, "42\n") != 0) ? 1 : 0, 1);
+
+    /* ⑨ 不存在的 debugfs 名不编：/sys 上没有这一项 */
+    rc = ldrvfs_read("/sys/kernel/debug/lvfs/nope", buf, (uint32)sizeof(buf));
+    ldrvfs_kv("dbg_noent", rc, -1);
+
+    /* ⑩ 摘掉属性后这台设备就该从 /sys/devices 上消失（不留空壳） */
+    device_remove_file(&s_ldrvfs_dev, &dev_attr_ldrvfs_val);
+    device_remove_file(&s_ldrvfs_dev, &dev_attr_ldrvfs_ro);
+    ldrvfs_list("/sys/devices", &l);
+    ldrvfs_kv("drop_dev", (int32)l.hit[2], 0);
+    rc = ldrvfs_read("/sys/devices/ldrvfs-probe/ldrvfs_val", buf,
+                     (uint32)sizeof(buf));
+    ldrvfs_kv("drop_path", rc, -1);
+
+    if(s_ldrvfs_bad == 0)
+    {
+        arkrtos_board_puts("[LDRVFS] PASS\n");
+    }
+    else
+    {
+        arkrtos_board_puts("[LDRVFS] FAIL\n");
+    }
+}
+#endif /* ARKRTOS_USE_LDRVFS */
+
+
 int main(void)
 {
     int32 id_a;
@@ -4122,6 +4394,11 @@ int main(void)
     dmaeng_demo();
     i2c_demo();
     iommu_demo();
+#if (ARKRTOS_USE_LDRVFS == 1)
+    /* /sys：把上面两张登记表挂成命名空间（必须在 i2c/debugfs 之后，
+     * 那时 tmp105 的属性才存在） */
+    ldrvfs_demo();
+#endif
 #endif
 
 #if (ARKRTOS_USE_IRQ == 1)

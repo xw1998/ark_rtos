@@ -66,6 +66,17 @@
 #include "arkrtos_fdt_res.h"   /* 把树当驱动配置源：时基/定时器口径核对 */
 #endif
 
+/* 心跳行整行原子：控制台是多写者共享的，分多次 put 的一行会被节拍切走，
+ * 别处的半行插进来。调度器锁把「一整行」变成不可抢占；开关关掉时退化为
+ * 直写（该档本来就没有调度锁可用，日志交错的代价由该档自担）。 */
+#if (ARKRTOS_USE_SCHED_LOCK == 1)
+#define DEMO_LINE_LOCK()   arkrtos_sched_lock_internal()
+#define DEMO_LINE_UNLOCK() ((void)arkrtos_sched_unlock_internal())
+#else
+#define DEMO_LINE_LOCK()   ((void)0)
+#define DEMO_LINE_UNLOCK() ((void)0)
+#endif
+
 /* PLV3 探针与 ELF 装载器抢同一块 2 MB 窗口（0x02000000）：
  * 探针的代码/栈全在 .appprobe 里，而装载器要往同一页拷程序，先跑探针再
  * 覆盖它等于让程序踩正在执行的代码。所以二选一——本板打开 ELF 装载器时
@@ -145,7 +156,19 @@ static void task_a(void)
         /* 毫秒由节拍换算，不经 SVC：内核任务跑在内核态，SVC 是给 App 的
          * 入口；在调度器内部拿 SVC 换毫秒只是多一次 syscall 往返。 */
         uint32 ms   = (tick * ARKRTOS_TICK_PERIOD_US) / 1000u;
+        /* SVC 通路自检。内核任务跑在内核态，本可以直接读节拍；这里每轮
+         * 仍走一次 syscall（arkrtos_get_time_ms），把 「异常 → SVC_Server →
+         * 返回 a0」整条链也当成被测对象：它坏了，ms_svc 就会和 ms 对不上。
+         * 先取读数再打印：整行锁只包打印，不能横跨一次 SVC。 */
+        uint32 ms_svc = arkrtos_get_time_ms();
+        const char *p_svc = (ms_svc + 2u < ms || ms + 2u < ms_svc) ? " SVC_MISMATCH" : " svc_ok";
 
+        /* 一行一次发完：控制台是多写者共享的（任务心跳 / Shell / App 经
+         * SVC 的写都落在同一个串口上）。分多次 put 时，节拍一到就能切走，
+         * 别处的半行会插进这一行中间——不是功能失败，但日志按行解析就会
+         * 少一条读数（实测 [fork] 的写入证据被这一行劈成两半）。调度器锁
+         * 把整行变成不可抢占。 */
+        DEMO_LINE_LOCK();
         arkrtos_board_puts("[A] round=");
         arkrtos_board_putu(round);
         arkrtos_board_puts(" tick=");
@@ -156,23 +179,16 @@ static void task_a(void)
         arkrtos_board_putu(ms);
         arkrtos_board_puts(" d_ms=");
         arkrtos_board_putu(ms - ms_prev);
+        arkrtos_board_puts(" ms_svc=");
+        arkrtos_board_putu(ms_svc);
+        arkrtos_board_puts(p_svc);
+        arkrtos_board_puts("\n");
+        DEMO_LINE_UNLOCK();
 
         tick_prev = tick;
         ms_prev   = ms;
         round++;
         s_a_loops++;
-
-        /* SVC 通路自检。内核任务跑在内核态，本可以直接读节拍；这里每轮
-         * 仍走一次 syscall（arkrtos_get_time_ms），把 「异常 → SVC_Server →
-         * 返回 a0」整条链也当成被测对象：它坏了，ms_svc 就会和 ms 对不上。 */
-        {
-            uint32 ms_svc = arkrtos_get_time_ms();
-
-            arkrtos_board_puts(" ms_svc=");
-            arkrtos_board_putu(ms_svc);
-            arkrtos_board_puts((ms_svc + 2u < ms || ms + 2u < ms_svc) ? " SVC_MISMATCH" : " svc_ok");
-            arkrtos_board_puts("\n");
-        }
 #endif
 
         /* 释放信号量：唤醒任务 B */
@@ -200,11 +216,14 @@ static void task_b(void)
             s_b_loops++;
 
 #if !defined(ARKRTOS_QEMU_DEMO_QUIET) || (ARKRTOS_QEMU_DEMO_QUIET == 0)
+            /* 同任务 A：整行一次发完，别处的半行不会插进来。 */
+            DEMO_LINE_LOCK();
             arkrtos_board_puts("[B] woke, round=");
             arkrtos_board_putu(round);
             arkrtos_board_puts(" tick=");
             arkrtos_board_putu(arkrtos_kernel_get_tick());
             arkrtos_board_puts("\n");
+            DEMO_LINE_UNLOCK();
 #endif
         }
     }

@@ -268,6 +268,16 @@
 #error "ARKRTOS_USE_LINUX_DRV=1 requires ARKRTOS_USE_IRQ=1: request_irq needs the kernel interrupt ledger, and -ENOSYS is not 'implemented'."
 #endif
 
+/* Linux 驱动层导出的 /sys 是命名空间里的一个挂载点：属性/值表在内核核心
+ * （LINUX_DRV），挂载点只能在 VFS 里（VFS）。缺任何一个都不成立，所以
+ * 在这里拦成编译错误，而不是让 /sys 静默不存在。 */
+#if (ARKRTOS_USE_LDRVFS == 1) && (ARKRTOS_USE_LINUX_DRV != 1)
+#error "ARKRTOS_USE_LDRVFS=1 requires ARKRTOS_USE_LINUX_DRV=1: there is no sysfs/debugfs table to export."
+#endif
+#if (ARKRTOS_USE_LDRVFS == 1) && (ARKRTOS_USE_VFS != 1)
+#error "ARKRTOS_USE_LDRVFS=1 requires ARKRTOS_USE_VFS=1: /sys is a mount point, and mount points live in the namespace."
+#endif
+
 #define ARKRTOS_MS_TO_TICK(ms)      ((ms) * 1000 / ARKRTOS_TICK_PERIOD_US)
 
 /* ============================================================

@@ -6629,6 +6629,61 @@ traps), and zero occurrences of the `[U] ... ms=<digits>[` missing-newline patte
 > artifacts in the repo, check that the artifact timestamps are not older than the source —
 > otherwise both "reproduces" and "does not reproduce" can be false.
 
+### 21.8 Closing the same class of defect: whole-line console atomicity + the critical section on the other seven boards (2026-12-01)
+
+21.7 fixed **one byte** being overwritten; this round hit **one whole line** being split.
+Same root cause: the console is shared, and a *line* composed of several `puts` calls has
+no arbitration at all.
+
+**Symptom**: the full `ci_gate` `fork` check failed with "missing
+`[fork] write /mnt/ram/linux_fork rc=0`". The raw serial text read:
+
+```
+[fork] write /mnt/ram/l[A] round=1 tick=1036 d_tick=1003 ms=518 d_ms=502 ms_svc=518 svc_ok
+[B] woke, round=2 tick=1039
+inux_fork rc=0 size=51208
+```
+
+The `[A]`/`[B]` lines were spliced whole into the middle of the `[fork]` line — **no byte
+was lost** (the tail `inux_fork rc=0 size=51208` follows intact). A line-oriented judge
+naturally misses it, and `parser-selfcheck` fails along with it (69 passed / 2 failed).
+
+**Root cause A (line level, platform independent)**: in `example/qemu_loongarch64/main.c`
+the 500 ms heartbeats `task_a`/`task_b` compose one line from a dozen `arkrtos_board_puts/
+putu` calls with **no lock**, and `[fork] write` in `elf_demo.c` is likewise split across
+seven `demo_puts` calls although every other evidence line in that file is wrapped in
+`demo_lock()` (the scheduler lock). One tick landing between two puts lets another task
+splice a whole line in.
+
+**Fix A**: make the heartbeat lines and `[fork] write` **non-preemptible as a whole line** —
+`task_a`/`task_b` hold the scheduler lock across the line (the SVC reading is taken before
+the lock, which never spans a syscall; with `ARKRTOS_USE_SCHED_LOCK=0` the macro degrades to
+a plain write), and `elf_demo.c` follows its own `demo_lock()/demo_unlock()` convention. No
+new mechanism: the log side already has `arkrtos_console_lock()`, and `demo_lock()` is the
+established kernel-task precedent — these two sites simply missed it.
+
+**Root cause B (byte level, real-silicon semantics)**: the "ready check → write" race fixed
+in 21.7 was fixed on **imx6ull only**. The other seven boards (`la32_generic`,
+`qemu_riscv32`, `qemu_loongarch64`, `qemu_mps2_an386`, `stm32f401`, `stm32f427`,
+`stm32h743`) still poll then store bare. QEMU always reports ready and there is usually a
+single writer, so it never shows up there; on real silicon two writers both see "empty" and
+the second overwrites an unshifted character.
+
+**Fix B**: on all seven boards the store is wrapped in
+`arkrtos_port_enter_critical()/exit_critical()` (a one-store window), with a comment pointing
+at 21.7's measured evidence. `putc` is a board contract: one board missing it reintroduces
+lost bytes when you change hardware.
+
+**Evidence**: `python tools/fork_gate.py` went from `69 passed, 2 failed` to
+`71 passed, 0 failed` + `FORK-GATE OK` (all ten tiers, including the 322-check `appq` tier);
+the seven boards plus LA64 (`fork+…+appq` tier)/RV32/LA32/MPS2/STM32F401/F427/H743 all build
+with zero errors and zero warnings; the full `tools/ci_gate.py` run is green.
+
+**Boundary**: whole-line atomicity relies on **writer discipline** (scheduler lock for
+kernel tasks, `arkrtos_console_lock()` for the log/SVC paths), not on hardware. The console
+remains a diagnostic channel, not a data path; a non-zero `arkrtos_console_busy_count()`
+still means "lock budget expired, wrote anyway" — that trade-off is unchanged.
+
 ## 22. Cortex-A7 Linux ABI port surface + ARM 32-bit EABI numbering (2026-11-30)
 
 ### 22.1 Why the numbering table comes before the board switch

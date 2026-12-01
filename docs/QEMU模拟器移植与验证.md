@@ -10741,6 +10741,61 @@ SVC 打印路径 + 特权任务 `task_w`/`task_v` 的直写）并发时，后者
 > 未再出现第三条异常。**教训**：门禁跑的是仓库里的 `build/` 产物时，先确认产物
 > 时间戳不早于源码，否则「复现」和「不复现」都可能是假的。
 
+### 21.8 同一类缺陷的收尾：控制台「整行原子」与其余七块板补临界区（2026-12-01）
+
+§21.7 修的是**一个字节**被覆盖；这一轮撞上的是**一整行**被劈开，两者根因同源：
+控制台是多写者共享的，而「一行」不是一次写的调用方（内核任务的多次 `puts`）没有
+任何仲裁。
+
+**现象**：全量 `ci_gate` 的 `fork` 项判红，`qemu-readout` 报
+「缺 `[fork] write /mnt/ram/linux_fork rc=0`」，原始串口里那一行长这样：
+
+```
+[fork] write /mnt/ram/l[A] round=1 tick=1036 d_tick=1003 ms=518 d_ms=502 ms_svc=518 svc_ok
+[B] woke, round=2 tick=1039
+inux_fork rc=0 size=51208
+```
+
+`[A]`/`[B]` 两行整行插进了 `[fork] write ...` 的中间（**不是丢字节**，后半截
+`inux_fork rc=0 size=51208` 在两行之后原样出现）。判据按行读，自然读不到。
+`parser-selfcheck` 因为「读数没过」连带判红 —— 所以那一次是 69 passed / 2 failed。
+
+**根因 A（行级，平台无关的调用纪律）**：`example/qemu_loongarch64/main.c` 的
+`task_a`/`task_b` 每 500 ms 打一行心跳，一行由十几次 `arkrtos_board_puts/putu`
+拼出来，且**不在任何锁里**；`elf_demo.c` 的 `[fork] write` 证据行同样拆成七次
+`demo_puts`，而同一文件里其它证据行都按约定包在 `demo_lock()`（= 调度器锁）内。
+节拍一落在两次 put 之间，别的任务就把整行插了进来。
+
+**修法 A**：心跳行与 `[fork] write` 行改为**整行不可抢占**——`task_a`/`task_b`
+用调度器锁包住整行（SVC 读数先取出来，锁不横跨一次 syscall；`ARKRTOS_USE_SCHED_LOCK=0`
+的档位宏退化为直写），`elf_demo.c` 按文件既有约定加 `demo_lock()/demo_unlock()`。
+不引入新机制：控制台日志侧本来就有 `arkrtos_console_lock()`，内核任务侧的先例就是
+`demo_lock()`，缺的只是这两处漏掉。
+
+**根因 B（字节级，真硅语义）**：§21.7 的「判定就绪 → 写」竞态**只修了 imx6ull 一块板**
+（`board/imx6ull_100ask`），其余七块（`la32_generic`、`qemu_riscv32`、`qemu_loongarch64`、
+`qemu_mps2_an386`、`stm32f401`、`stm32f427`、`stm32h743`）仍是「轮询就绪 → 裸写」。
+QEMU 上串口永远就绪、又只有一块写者时看不出来；真硅上两个写者会同时看到「空」，
+后写者覆盖前者还没移出的字符 —— 与 §21.7 是同一个根因，只是没修全。
+
+**修法 B**：七块板的 `putc` 一律把那条 store 包进
+`arkrtos_port_enter_critical()/exit_critical()`（窗口只有一条 store，开销可忽略），
+注释指向 §21.7 的实测证据。**这是可移植性上的硬要求**：`putc` 是板级契约，任何一块
+漏掉，换板子就重新引入丢字。
+
+**判据**：
+
+- `python tools/fork_gate.py`：修复前 `69 passed, 2 failed`，修复后
+  `71 passed, 0 failed` + `FORK-GATE OK`（十档全跑，含 `appq` 档 322 条 check）；
+- 七块板 + LA64（`fork+…+appq` 档）/RV32/LA32/MPS2/STM32F401/F427/H743 全部
+  零 error、零 warning 编译；
+- 全量 `python build/launch_gate.py`（= `tools/ci_gate.py`）：见 §7 的本地运行
+  方式，本轮全绿。
+
+**边界**：整行原子靠的是**写者纪律**（内核任务用调度器锁、日志/SVC 路径用
+`arkrtos_console_lock()`），不是硬件能力 —— 控制台仍是诊断通道，不是数据通路；
+`arkrtos_console_busy_count()` 非零仍表示「等锁超预算、照写」，那一条取舍没变。
+
 ## 22. Cortex-A7 Linux ABI 端口面 + ARM 32 位 EABI 号表（2026-11-30）
 
 ### 22.1 为什么先做号表，而不是直接打开板级开关
