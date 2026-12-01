@@ -35,13 +35,14 @@ not driver-body changes. What a driver actually needs from the kernel is:
 | Attribute tables | `DEVICE_ATTR_RW` / `sysfs_create_group` / `sysfs_emit` | registry + group prefix + dispatch by name; no VFS (see 4.13) |
 | Debug value tables | `debugfs_create_u32` / `debugfs_create_bool` / `debugfs_remove` | value-pointer registry + per-width read/write by name; no file_operations (see 4.15) |
 | Transfer engine | `dma_request_chan` / `dmaengine_submit` / `dmaengine_terminate_*` | descriptors, cookies, queue and callbacks in the core; registers and cache upkeep on board ops (see 4.16) |
+| I2C bus | `i2c_add_adapter` / `i2c_transfer` / `i2c_smbus_*` | adapter/client/driver tables and the SMBus helpers in the core; register timing on the board's `master_xfer` (see 4.17) |
 
 ## 2 Composition
 
 ```
-kernelsrc/linuxshim/include/linux/      21 thin headers, all self-written (no Linux source)
+kernelsrc/linuxshim/include/linux/      22 thin headers, all self-written (no Linux source)
 kernelsrc/include/arkrtos_ldrv.h        Ark-side ledger and entry points
-kernelsrc/src/arkrtos_ldrv.c            ~6000 lines: arena/devres/DT/platform/gpiolib/gpiod/regmap/pinctrl/dma/clk/irq/printf/sysfs/debugfs/dmaengine
+kernelsrc/src/arkrtos_ldrv.c            ~6700 lines: arena/devres/DT/platform/gpiolib/gpiod/regmap/pinctrl/dma/clk/irq/printf/sysfs/debugfs/dmaengine/i2c
 board/imx6ull_100ask/drvgpio_mxc.c     first Linux-style driver: i.MX6UL GPIO1..5 (board-level)
 
 **Why the chip driver is not under `kernelsrc/src/`**: every example Makefile picks up
@@ -358,7 +359,7 @@ int  dma_mapping_error(struct device *dev, dma_addr_t addr);
   "this device has no address width to negotiate"), a zero mask gets `-EINVAL`.
   `dma_get_required_mask()` reads back what was stored and never drops below 32
   bits (see 4.12).
-- **Not done**: dmaengine, IOMMU. `sg_page`/`sg_set_page`/`sg_phys` are absent
+- **Not done**: IOMMU. `sg_page`/`sg_set_page`/`sg_phys` are absent
   too — there is no `struct page` in this layer (multi-segment mapping is in 4.9,
   the fixed-size pool in 4.10, masks and the devm pool in 4.12).
 
@@ -818,6 +819,62 @@ board's `struct arkrtos_ldrv_dmaengine_ops` (installed/removed through
   `dma_request_channel` filter callback, the `dmaengine_unmap` pool,
   `dma_set_residue`, and `slave_id` DT parsing.
 
+### 4.17 i2c: adapters/clients/drivers in the core, register timing on the board
+
+```c
+int  i2c_add_adapter / i2c_add_numbered_adapter (struct i2c_adapter *adap);
+void i2c_del_adapter (struct i2c_adapter *adap);
+struct i2c_adapter *i2c_get_adapter (int nr);       /* no refcount, see below */
+int  i2c_register_driver (struct module *owner, struct i2c_driver *drv);
+void i2c_del_driver (struct i2c_driver *drv);       /* #define i2c_add_driver */
+struct i2c_client *i2c_new_device (struct i2c_adapter *adap,
+                                   struct i2c_board_info *info);
+void i2c_unregister_device (struct i2c_client *client);
+int  i2c_transfer (struct i2c_adapter *adap, struct i2c_msg *msgs, int num);
+int  i2c_master_send / i2c_master_recv (const struct i2c_client *client, ...);
+s32  i2c_smbus_read_byte / _write_byte / _read_byte_data / _write_byte_data
+     / _read_word_data / _write_word_data / _read_word_swapped / _write_word_swapped;
+```
+
+**Split**: the adapter table, the client table, driver matching plus probe/remove,
+transfer dispatch and the SMBus helpers live in `kernelsrc/src/arkrtos_ldrv.c`;
+**how the registers are programmed, how the controller waits, how the bus is
+released** lives on the board in `struct i2c_algorithm::master_xfer` (this port's
+implementation is `board/imx6ull_100ask/drvi2c_imx.c`). Changing SoC means
+changing that one board file, the same route as GPIO/DMA/clk/pinctrl.
+
+- **Clients come from a static pool** (`ARK_LDRV_I2C_CLIENT_MAX`, 8 by default):
+  one `i2c_client` embeds a `struct device` with eight devres ledger tables, about
+  620 bytes, while this port's arena is only 4 KiB — allocating the eighth client
+  from the arena fails with `-ENOMEM`. The pool is deterministic and
+  `i2c_unregister_device()` only marks the slot free, it never `kfree`s.
+- **`i2c_transfer()` succeeds only when `rc == num`**: a controller returning 0 or
+  a partial count is normalised to `-EIO` (returning 0 would let the caller treat
+  "nothing went out" as success; Linux's contract is `num` too).
+- **Re-entry is `-EBUSY`**: there is exactly one controller state machine, and this
+  layer does neither `i2c_lock_bus()` nor bus recovery (a stuck SDA is left to the
+  on-board profile).
+- **SMBus always goes through `master_xfer`**: a controller need not implement
+  `smbus_xfer`; the ABI is equivalent at the cost of one extra message.
+  `read_word_swapped`/`write_word_swapped` only swap bytes and therefore count as
+  one hop in the ledger.
+- **Match order is the Linux one**: `of_match_table` → `id_table` → driver name. A
+  driver registered after its clients claims them and probes immediately.
+- **Removing an adapter requires removing its clients first**: it is refused
+  (`-EBUSY` plus a log line), otherwise a client would point at a released
+  adapter.
+- **`i2c_get_adapter()` has no refcount**: there is no `i2c_put_adapter()`; the
+  adapter's lifetime belongs to the board (which never unregisters it). This is
+  stated in the header instead of being pretended away.
+- **Ledger** `arkrtos_ldrv_i2c_stats()`: adapters/clients/drivers/transfers/msgs/
+  xfer_errors/bad_msg/no_adapter/busy/addr_conflict/probes/probe_failures/smbus.
+- **Not done**: the full `i2c_smbus_xfer` protocol family (only read/write
+  byte/word and the swapped variants), 10-bit addresses (`I2C_M_TEN` returns
+  `-EOPNOTSUPP`), `i2c_transfer_atomic`, mux/dummy/ancillary drivers,
+  `i2c_register_board_info` tables, and `platform_data`/device-tree instantiation
+  of clients (a client is created explicitly by the board or the caller with
+  `i2c_new_device()`; this port's tmp105 is created by the demo).
+
 ## 5 Switch and build
 
 `ARKRTOS_USE_LINUX_DRV`, default **0** (`arkrtos_features.h` + `Kconfig.features`).
@@ -846,7 +903,7 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [LDRV] to_irq=71
 [LDRV] to_irq_b1=72
 [LDRV] to_irq_end=101
-[LDRV] stats devices=6 drivers=2 probed=5 failed=1 chips=5 gpios=160 requests=0 heap_used=440 peak=480 fail=0 devres=10
+[LDRV] stats devices=7 drivers=3 probed=6 failed=1 chips=5 gpios=160 requests=0 heap_used=464 peak=504 fail=0 devres=11
 [LDRV] PASS
 [GPIOD] count_null=1
 [GPIOD] count_reset=1
@@ -1171,14 +1228,14 @@ from `IMX6UL_GPIO_BASE(n)`/`IMX6UL_GPIO_NUM`, lines-per-controller from
 hard-coded constants), with every `gpio_to_irq` expectation recomputed from that
 numbering and the legacy `no interrupt described` degradation asserted absent;
 plus the negative probe `rc=-5`,
-gpiolib readouts, the `heap_used=440 peak=480 devres=10` ledger, 15 `[GPIOD]` +
+gpiolib readouts, the `heap_used=464 peak=504 devres=11` ledger, 27 `[I2C]` + 15 `[GPIOD]` +
 11 `[REGMAP]` + 14 `[PINCTRL]` + 16 `[DMA]` + 17 `[SG]` + 29 `[DMAPOOL]` +
 21 `[DMAMASK]` + 9 `[GPIOARR]` + 9 `[DEBOUNCE]` + 10 `[HOG]` + 7 `[IRQSHARE]` +
 11 `[IRQTHREAD]` + 19 `[CLK]` + 49 `[SYSFS]` + 34 `[DBGFS]` + 36 `[DMAENG]`
-readouts and all seventeen `PASS` lines,
+readouts and all eighteen `PASS` lines,
 with no
 `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`. The gate carries a `self_check()` that
-fails if any of 139 bad-log mutations goes uncaught (including a channel handed
+fails if any of 142 bad-log mutations goes uncaught (including a channel handed
 out with no engine, the same channel handed out twice, cookies not starting at 1,
 a submission not in flight, a completion not reported, a memcpy that moved
 nothing, an invented in-flight residue, sg segments overwriting each other, a
@@ -1186,7 +1243,8 @@ silently dropped full queue, a terminate that never stops the engine or leaves
 the queue behind, a dropped cookie reported COMPLETE, a failed start still in
 flight or leaking its descriptor, a descriptor table overflowing, a full table
 not counted, terminated prepared descriptors leaked, an unregister that keeps the
-ledger or keeps serving channels, an unwound-less
+ledger or keeps serving channels, an i2c limit that only changed the cache, an
+SMBus read that lost its value, a missing `[I2C] PASS`, an unwound-less
 partial array, a faked debounce without a hook, a hog with lines left behind, a
 chip that failed to roll back, a non-inverted active-low hog, a shared fan-out
 that stops at the first `IRQ_NONE`, a line detached too early or leaked after the

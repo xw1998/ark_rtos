@@ -202,4 +202,4 @@ ASLR、内核模块、包管理器、共享内存 IPC、`/sys`+热插拔、对�
 - [小程序设计](小程序设计.md) —— 与 ELF 的对照
 - [崩溃恢复与镜像版本把关](崩溃恢复与镜像版本把关.md) —— 签名/回滚边界
 - [硬件耦合审计](硬件耦合审计.md) —— 能力/选配/契约/布局四层
-- [Linux驱动源码级移植-shim](Linux驱动源码级移植-shim.md) —— Linux 写法驱动源码级移植：21 个自研薄头、arena/devres、platform 总线、gpiolib-lite + gpiod 描述符层（两格 `<编号,标志>`）、regmap（MMIO-only，无寄存器缓存）、pinctrl（状态名 + 板级 apply 回调，无回调 -ENOTSUP）、DMA 映射（分配/cache 维护交板级 ops，无 ops 即响亮失败）、sysfs 属性表（登记/分组前缀/按名派发/emit 按页截断，不做 VFS）、debugfs 调试值表（u8..u64/x8..x64/bool 按名读写，不做 file_operations）、dmaengine 传输引擎框架（描述符/cookie/提交队列/完成回调/terminate 在内核层，引擎 register/cache 属板级 ops）、`request_irq` 接到内核中断核心、i.MX6UL gpio-mxc
+- [Linux驱动源码级移植-shim](Linux驱动源码级移植-shim.md) —— Linux 写法驱动源码级移植：22 个自研薄头、arena/devres、platform 总线、gpiolib-lite + gpiod 描述符层（两格 `<编号,标志>`）、regmap（MMIO-only，无寄存器缓存）、pinctrl（状态名 + 板级 apply 回调，无回调 -ENOTSUP）、DMA 映射（分配/cache 维护交板级 ops，无 ops 即响亮失败）、sysfs 属性表（登记/分组前缀/按名派发/emit 按页截断，不做 VFS）、debugfs 调试值表（u8..u64/x8..x64/bool 按名读写，不做 file_operations）、dmaengine 传输引擎框架（描述符/cookie/提交队列/完成回调/terminate 在内核层，引擎 register/cache 属板级 ops）、i2c 总线框架（适配器/客户端/驱动与 SMBus 助手在内核层，寄存器时序属板级 `master_xfer`；不做 hwmon 设备类、中断版、总线恢复、10 位地址）、`request_irq` 接到内核中断核心、i.MX6UL gpio-mxc

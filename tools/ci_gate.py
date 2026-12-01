@@ -1699,7 +1699,9 @@ def check_ldrv():
       2) features.h 默认 0 与 Kconfig 同名项一致；
       3) 宿主用例 test_ldrv_host.c 全过（arena/devres/设备树/platform/gpiolib/
          dma/sg/dma_pool/clk/printf 宽度/dmaengine）；
-      4) QEMU 串口逐行对账：5 路 GPIO 控制器探测（基址从板级宏求出）、负向
+      4) QEMU 串口逐行对账：5 路 GPIO 控制器探测（基址从板级宏求出）、I2C1
+         适配器由 platform 探测登记（地址字节走 I2DR、SMBus 助手读到的
+         tmp105 寄存器值逐项核对）、负向
          探测 -EIO 且 devres 回卷、gpiolib 语义、gpiod 描述符层（两格
          `<编号,标志>`、active-low 逻辑/raw 相反、与 legacy 共用记账、devm
          自动放线）、regmap（MMIO 写穿透、update_bits 掩码、max_register
@@ -1707,7 +1709,7 @@ def check_ldrv():
          无板级回调必须 `-ENOTSUP` 而不是静默成功、devm 复用 res[] 且显式
          put 摘登记）、DMA 映射（没板级 ops 时 alloc/map 响亮失败、方向与
          `to_cpu` 透传、`dmam_*` 走设备自己的登记表）、`DR` 读回写、
-         `heap_used=440 peak=480 devres=10` 的账本；clk（句柄/引用计数与
+         `heap_used=464 peak=504 devres=11` 的账本；clk（句柄/引用计数与
          prepare-enable 深度在 shim、速率与门控交板级 ops，无 ops 时 rate=0
          且 set/round 响亮失败，不编频率）、sysfs 属性表（登记 + 分组前缀 +
          整组回卷 + mode 判权派发 + emit 按 4 KiB 页截断 + devm 卸载回卷 +
@@ -1715,26 +1717,31 @@ def check_ldrv():
          读写 + 递归 remove + stats 账本）、dmaengine 框架（描述符/cookie/
          提交队列/完成回调/terminate 在 shim，引擎在板级 ops；队列满回
          cookie 0、terminate 停引擎并收回预好未提交的描述符、失败启动报
-         `DMA_ERROR` 不起回调）。
+         `DMA_ERROR` 不起回调）、i2c 总线框架（适配器/客户端表 + 驱动匹配 +
+         传输派发 + SMBus 助手在 shim，寄存器时序在板级 master_xfer；客户端
+         用静态池、部分完成归一到 -EIO、重入 -EBUSY；tmp105 客户端驱动走
+         sysfs 属性 `temp1_input/max/min`，写阈值经寄存器读回核对）。
 
     已知仿真边界：QEMU 的 imx GPIO 只有 0x20 字节窗口、没有 DR_SET、不把输出
     回灌 PSR（读 DR 会混算 GDIR/PSR，所以 regmap 探针用 GDIR）、不实现中断
     （`to_irq` -> -ENOSYS）。门禁按这些实测事实判，不当成缺陷掩盖。不覆盖：
     `.ko` 加载（Ark 自研 ABI，已移出范围）、中断子系统后端、sysfs/debugfs 的
     VFS 层（只做属性/值表的语义）、dmaengine 的控制器驱动（只做框架层，引擎
-    由板级 ops 提供）。
+    由板级 ops 提供）、hwmon 设备类（tmp105 用 sysfs 属性表顶，属性名与
+    Linux 一致）。
     """
     r = _run_check([sys.executable, os.path.join("tools", "ldrv_gate.py")])
     txt = ((r.stdout or "") + (r.stderr or "")).strip()
     if r.returncode == 0 and "LDRV-GATE OK" in txt:
         m = re.search(r"host test (\d+) checks", txt)
         ok("ldrv",
-           "5 gpio controllers probed by compatible (base from board macros) + "
-           "negative probe unwound + gpiolib/DR-readback/heap-ledger + zero "
+           "5 gpio controllers + I2C1 probed by compatible (base from board "
+           "macros) + tmp105 read/write over SMBus + negative probe unwound + "
+           "gpiolib/DR-readback/heap-ledger + zero "
            "shim symbols in LDRV=0 + %s host checks "
            "(incl. gpiod/regmap/pinctrl/dma/gpiod-array/hog/shared-irq/"
            "threaded-irq/scatterlist/dma-pool/dma-mask/dmam-pool/clk/"
-           "gpio-irq-numbering/sysfs/debugfs/dmaengine)"
+           "gpio-irq-numbering/sysfs/debugfs/dmaengine/i2c)"
            % (m.group(1) if m else "?"))
     else:
         fail("ldrv", txt[-320:])

@@ -246,8 +246,8 @@ def judge(text, geo):
     num = geo["num"]
     lines = geo["lines"]
     total_gpios = num * lines
-    devices = num + 1                       # GPIO 控制器 + 负向设备
-    drivers = 2                             # gpio-mxc + 负向驱动
+    devices = num + 2                       # GPIO 控制器 + I2C1 + 负向设备
+    drivers = 3                             # gpio-mxc + imx_i2c + 负向驱动
 
     def need(pattern, what, count=1):
         found = re.findall(pattern, text, re.M)
@@ -275,8 +275,9 @@ def judge(text, geo):
 
     # --- 总线账本 ---
     need(r"^\[LDRV\] init=0$", "init rc=0")
-    need(r"^\[LDRV\] bus devices=%d probed=%d failed=1$" % (devices, num),
-         "bus counts (devices=%d probed=%d failed=1)" % (devices, num))
+    need(r"^\[LDRV\] bus devices=%d probed=%d failed=1$"
+         % (devices, num + 1),
+         "bus counts (devices=%d probed=%d failed=1)" % (devices, num + 1))
 
     # --- 编号边界：0..(total-1) 有效，total 无效 ---
     valid_str = "[LDRV] valid 0=1 31=1 %d=1 %d=1 %d=0" % (
@@ -311,9 +312,9 @@ def judge(text, geo):
     # --- 账本：heap_used/peak 是定值的证明（arena 记账正确才等于这两个数），
     #     devres=10 证明负向探测的 1 块已回卷（11 条登记 - 1 条失败回卷）。 ---
     need(r"^\[LDRV\] stats devices=%d drivers=%d probed=%d failed=1 chips=%d "
-         r"gpios=%d requests=0 heap_used=440 peak=480 fail=0 devres=10$"
-         % (devices, drivers, num, num, total_gpios),
-         "stats line (heap_used=440 peak=480 devres=10)")
+         r"gpios=%d requests=0 heap_used=464 peak=504 fail=0 devres=11$"
+         % (devices, drivers, num + 1, num, total_gpios),
+         "stats line (heap_used=464 peak=504 devres=11)")
 
     need(r"^\[LDRV\] PASS$", "PASS")
 
@@ -706,6 +707,37 @@ def judge(text, geo):
     need(r"^\[DMAENG\] noeng_again=-19$", "dmaengine: no engine after unregister")
     need(r"^\[DMAENG\] PASS$", "DMAENG PASS")
 
+    # --- I2C：适配器/客户端/驱动匹配/传输派发/SMBus 助手（控制器在板级）---
+    need(r"^\[I2C\] adapter=1$", "i2c: adapter from the board's platform probe")
+    need(r"^\[I2C\] unknown_bus=1$", "i2c: unknown bus number -> NULL")
+    need(r"^\[I2C\] bad_addr=1$", "i2c: out-of-range address -> NULL")
+    need(r"^\[I2C\] client=1$", "i2c: client created")
+    need(r"^\[I2C\] stats_ok=0$", "i2c: stats readable")
+    need(r"^\[I2C\] adapters=1$", "i2c: one adapter")
+    need(r"^\[I2C\] clients=1$", "i2c: one client")
+    need(r"^\[I2C\] probes=1$", "i2c: client driver probed on registration")
+    need(r"^\[I2C\] probe_failures=0$", "i2c: probe did not fail")
+    need(r"^\[I2C\] read_rc=1$", "i2c: sysfs temp1_input readable")
+    need(r"^\[I2C\] temp_milli=0$", "i2c: temperature register read (tmp105 reset 0 C)")
+    need(r"^\[I2C\] tlow_raw=19200$",
+         "i2c: T_LOW raw word read back through SMBus (75.0 C)")
+    need(r"^\[I2C\] tlow_milli=75000$", "i2c: T_LOW millidegree via sysfs")
+    need(r"^\[I2C\] smbus_temp_raw=0$", "i2c: temperature via SMBus helper")
+    need(r"^\[I2C\] write_rc=6$", "i2c: sysfs temp1_max store accepted")
+    need(r"^\[I2C\] max_rc=1$", "i2c: sysfs temp1_max readable")
+    need(r"^\[I2C\] max_milli=60000$", "i2c: stored limit read back")
+    need(r"^\[I2C\] max_raw=15360$",
+         "i2c: the limit really reached the device register")
+    need(r"^\[I2C\] write_range=-22$", "i2c: out-of-range store -> -EINVAL")
+    need(r"^\[I2C\] max_milli2=60000$", "i2c: rejected store keeps the old value")
+    need(r"^\[I2C\] transfers=7$", "i2c: transfer count")
+    need(r"^\[I2C\] msgs=13$", "i2c: message count (reads 2 msgs, word write 1)")
+    need(r"^\[I2C\] smbus=7$", "i2c: smbus helper count")
+    need(r"^\[I2C\] xfer_errors=0$", "i2c: no failed transfer")
+    need(r"^\[I2C\] clients_after=0$", "i2c: unregister drops the client")
+    need(r"^\[I2C\] gone=1$", "i2c: sysfs group removed on unregister")
+    need(r"^\[I2C\] PASS$", "I2C PASS")
+
     # --- 任何失败/中止都不能出现 ---
     for bad_tok in ("FAIL", "A7 FATAL", "A7 FAULT", "A7 USER FAULT", "STK"):
         if bad_tok in text:
@@ -721,8 +753,8 @@ def _synthetic(geo, **over):
     num = geo["num"]
     lines = geo["lines"]
     total = num * lines
-    heap_used = over.get("heap_used", 440)
-    devres = over.get("devres", 10)
+    heap_used = over.get("heap_used", 464)
+    devres = over.get("devres", 11)
     rows = []
     for i, base in enumerate(geo["bases"]):
         rows.append("imx6ul-gpio.%d: imx6ul-gpio base=0x%x ngpio=%d irq=%d "
@@ -734,7 +766,7 @@ def _synthetic(geo, **over):
         "[ldrv] ark-ldrv-probe-fail: probe failed rc=-%d" % over.get("fail_rc", 5),
         "[LDRV] init=%d" % over.get("init", 0),
         "[LDRV] bus devices=%d probed=%d failed=1"
-        % (over.get("devices", num + 1), over.get("probed", num)),
+        % (over.get("devices", num + 2), over.get("probed", num + 1)),
         "[LDRV] valid 0=1 31=1 %d=1 %d=1 %d=0"
         % (lines, total - 1, over.get("valid_total", total)),
         "[LDRV] req=%d" % over.get("req", 0),
@@ -753,9 +785,9 @@ def _synthetic(geo, **over):
         "[LDRV] to_irq_end=%d"
         % over.get("to_irq_end", geo["irqs"][num - 1] + lines - 1),
         "[LDRV] regs after-free gdir=00000000 dr=00000000 psr=00000000",
-        "[LDRV] stats devices=%d drivers=2 probed=%d failed=1 chips=%d "
-        "gpios=%d requests=0 heap_used=%d peak=480 fail=0 devres=%d"
-        % (over.get("devices", num + 1), over.get("probed", num), num,
+        "[LDRV] stats devices=%d drivers=3 probed=%d failed=1 chips=%d "
+        "gpios=%d requests=0 heap_used=%d peak=504 fail=0 devres=%d"
+        % (over.get("devices", num + 2), over.get("probed", num + 1), num,
            total, heap_used, devres),
     ]
     if over.get("pass", True):
@@ -982,6 +1014,37 @@ def _synthetic(geo, **over):
             "[DMAENG] noeng_again=%d" % over.get("de_noeng2", -19),
             "[DMAENG] PASS",
         ]
+    if over.get("i2c_pass", True):
+        rows += [
+            "[I2C] adapter=%d" % over.get("i2c_adapter", 1),
+            "[I2C] unknown_bus=%d" % over.get("i2c_unknown", 1),
+            "[I2C] bad_addr=%d" % over.get("i2c_badaddr", 1),
+            "[I2C] client=%d" % over.get("i2c_client", 1),
+            "[I2C] stats_ok=%d" % over.get("i2c_stats", 0),
+            "[I2C] adapters=%d" % over.get("i2c_adapters", 1),
+            "[I2C] clients=%d" % over.get("i2c_clients", 1),
+            "[I2C] probes=%d" % over.get("i2c_probes", 1),
+            "[I2C] probe_failures=%d" % over.get("i2c_probefail", 0),
+            "[I2C] read_rc=%d" % over.get("i2c_read_rc", 1),
+            "[I2C] temp_milli=%d" % over.get("i2c_temp", 0),
+            "[I2C] tlow_raw=%d" % over.get("i2c_tlow", 19200),
+            "[I2C] tlow_milli=%d" % over.get("i2c_tlowm", 75000),
+            "[I2C] smbus_temp_raw=%d" % over.get("i2c_stemp", 0),
+            "[I2C] write_rc=%d" % over.get("i2c_write", 6),
+            "[I2C] max_rc=%d" % over.get("i2c_max_rc", 1),
+            "[I2C] max_milli=%d" % over.get("i2c_max", 60000),
+            "[I2C] max_raw=%d" % over.get("i2c_maxraw", 15360),
+            "[I2C] write_range=%d" % over.get("i2c_range", -22),
+            "[I2C] max_milli2=%d" % over.get("i2c_max2", 60000),
+            "[I2C] stats_ok2=%d" % over.get("i2c_stats2", 0),
+            "[I2C] transfers=%d" % over.get("i2c_transfers", 7),
+            "[I2C] msgs=%d" % over.get("i2c_msgs", 13),
+            "[I2C] smbus=%d" % over.get("i2c_smbus", 7),
+            "[I2C] xfer_errors=%d" % over.get("i2c_xerr", 0),
+            "[I2C] clients_after=%d" % over.get("i2c_after", 0),
+            "[I2C] gone=%d" % over.get("i2c_gone", 1),
+            "[I2C] PASS",
+        ]
     rows += [
         "[IRQSHARE] req_a=%d" % over.get("sh_reqa", 0),
         "[IRQSHARE] req_b=%d" % over.get("sh_reqb", 0),
@@ -1140,8 +1203,8 @@ def self_check():
     mutations = [
         ("missing PASS", {"pass": False}),
         ("wrong base", {"base_0": geo["bases"][0] + 0x4000}),
-        ("probe count off", {"probed": geo["num"] - 1}),
-        ("devres not unwound", {"devres": 11}),
+        ("probe count off", {"probed": geo["num"]}),
+        ("devres not unwound", {"devres": 12}),
         ("heap_used wrong", {"heap_used": 448}),
         ("req_dup wrong errno", {"req_dup": -11}),
         ("valid boundary wrong", {"valid_total": geo["num"] * geo["lines"] + 1}),
@@ -1167,6 +1230,9 @@ def self_check():
         ("dma direction lost", {"dma_dir": 1}),
         ("dma dmam leaked", {"dma_after": 2}),
         ("dma mask accepted 0", {"dma_mask": 0}),
+        ("i2c limit never reached the device", {"i2c_maxraw": 1200}),
+        ("i2c smbus read lost its value", {"i2c_tlow": 0}),
+        ("i2c PASS missing", {"i2c_pass": False}),
         ("dma PASS missing", {"dma_pass": False}),
         ("sg zero-length segment dispatched", {"sg_maps": 3}),
         ("sg offset lost in mapping", {"sg_addr1": 0}),
@@ -1358,7 +1424,7 @@ def run_host_test(cc, outdir):
     m = re.search(r"checks=(\d+) fails=0", out)
     ok("host test %s checks (%s)" % (m.group(1) if m else "?",
                                      "arena/of/platform/devres/gpiolib/"
-                                     "dma/sg/dma_pool/dma_mask/clk/sysfs/debugfs/dmaengine/printf"),
+                                     "dma/sg/dma_pool/dma_mask/clk/sysfs/debugfs/dmaengine/i2c/printf"),
        "host")
 
 
@@ -1369,7 +1435,11 @@ def run_qemu(qemu, outdir):
     try:
         r = subprocess.run([qemu, "-M", MACHINE, "-m", "512M",
                             "-display", "none", "-icount", ICOUNT,
-                            "-serial", "stdio", "-kernel", name],
+                            "-serial", "stdio",
+                            # i2c-bus.0 是 I2C1；tmp105 是板上真实挂在 0x48 的
+                            # 温度传感器，不挂它 I2C 段读到的全是 NAK。
+                            "-device", "tmp105,bus=i2c-bus.0,address=0x48",
+                            "-kernel", name],
                            cwd=outdir, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, timeout=RUN_SECONDS)
         return decode(r.stdout)
@@ -1472,9 +1542,14 @@ def main(argv):
            "residue is replayed after the descriptor is recycled, terminate "
            "stops the engine and hands prepared descriptors back, failed "
            "start reports DMA_ERROR without a callback, ledger cleared on "
-           "re-register), "
+           "re-register), i2c (adapter/client/driver tables and the SMBus "
+           "helpers live in the shim while the register timing stays in the "
+           "board master_xfer, clients come from a static pool, partial "
+           "transfers normalise to -EIO, re-entry is -EBUSY, tmp105 client "
+           "driver exposes temp1_input/max/min and a stored limit is read "
+           "back from the device), "
            "[LDRV]/[GPIOD]/[REGMAP]/[PINCTRL]/[DMA]/[SG]/[DMAPOOL]/[DMAMASK]/"
-           "[CLK]/[SYSFS]/[DBGFS]/[DMAENG]/"
+           "[CLK]/[SYSFS]/[DBGFS]/[DMAENG]/[I2C]/"
            "[GPIOARR]/[DEBOUNCE]/"
            "[HOG]/[IRQSHARE]/[IRQTHREAD] "
            "PASS on %s"

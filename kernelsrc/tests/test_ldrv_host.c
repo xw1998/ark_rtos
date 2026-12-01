@@ -59,6 +59,7 @@
 #include <linux/sysfs.h>
 #include <linux/debugfs.h>
 #include <linux/dmaengine.h>
+#include <linux/i2c.h>
 
 /* 内核中断账本用到的临界区：宿主上是空的（单线程） */
 uint32 arkrtos_port_enter_critical(void) { return 0u; }
@@ -3723,6 +3724,518 @@ static void test_dmaengine(void)
        "no engine after unregister");
 }
 
+/* ------------------------------------------------------------------
+ * I2C 总线框架（第十三节）
+ * ------------------------------------------------------------------ */
+
+/* 假控制器 + 假从设备：一块 8 字节寄存器堆、一个"寄存器指针"。写消息按
+ * SMBus 口径解释（首字节是命令/寄存器号、其余是数据），读消息从当前指针
+ * 顺序吐出字节。够用来验证「读寄存器 = 写命令 + 重复起始 + 读」这条链，
+ * 也够验证错误注入（负 errno / 0 / 部分完成 / 重入）。 */
+static u8  s_i2c_regs[8];
+static u8  s_i2c_ptr;
+static int s_i2c_xfer_calls;
+static int s_i2c_xfer_mode;     /* 0 正常，1 -EIO，2 返回 0，3 返回 1（部分） */
+static int s_i2c_reenter_rc;
+static struct i2c_adapter s_i2c_adap;
+static struct i2c_adapter s_i2c_adap2;
+static const struct i2c_algorithm s_i2c_algo_null;   /* 没有 master_xfer */
+static int s_i2c_probe_ok;
+static int s_i2c_probe_fail;
+static int s_i2c_remove_calls;
+static int s_i2c_probe_client_addr;
+static void *s_i2c_probe_data;
+static struct i2c_client *s_i2c_probe_client;
+static struct i2c_driver s_i2c_drv;
+static struct i2c_driver s_i2c_drv2;
+static struct i2c_client *s_i2c_saved_client;
+
+static int i2c_fake_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
+{
+    int i;
+
+    s_i2c_xfer_calls++;
+    if (s_i2c_xfer_mode == 1) {
+        return -EIO;
+    }
+    if (s_i2c_xfer_mode == 2) {
+        return 0;
+    }
+    if (s_i2c_xfer_mode == 3) {
+        return 1;
+    }
+    for (i = 0; i < num; i++) {
+        struct i2c_msg *m = &msgs[i];
+        u16 k;
+
+        if (m->flags & I2C_M_RD) {
+            for (k = 0u; k < m->len; k++) {
+                m->buf[k] = s_i2c_regs[(s_i2c_ptr + (u8)k) & 7u];
+            }
+        } else {
+            s_i2c_ptr = (u8)(m->buf[0] & 7u);
+            for (k = 1u; k < m->len; k++) {
+                s_i2c_regs[(s_i2c_ptr + (u8)(k - 1u)) & 7u] = m->buf[k];
+            }
+        }
+    }
+    (void)adap;
+    return num;
+}
+
+static int i2c_fake_reenter(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
+{
+    /* 控制器在 xfer 里再调 i2c_transfer（驱动写错时的典型形状）：必须被
+     * 总线层挡成 -EBUSY，而不是让它把控制器状态机踩坏。 */
+    s_i2c_reenter_rc = i2c_transfer(adap, msgs, num);
+    return num;
+}
+
+static u32 i2c_fake_func(struct i2c_adapter *adap)
+{
+    (void)adap;
+    return I2C_FUNC_I2C | I2C_FUNC_SMBUS_BYTE | I2C_FUNC_SMBUS_BYTE_DATA |
+           I2C_FUNC_SMBUS_WORD_DATA;
+}
+
+static const struct i2c_algorithm s_i2c_algo_real = { i2c_fake_xfer, i2c_fake_func };
+static const struct i2c_algorithm s_i2c_algo_reenter = { i2c_fake_reenter, i2c_fake_func };
+
+static int i2c_fake_probe(struct i2c_client *cli)
+{
+    s_i2c_probe_ok++;
+    s_i2c_probe_client_addr = (int)cli->addr;
+    s_i2c_probe_client = cli;
+    /* devm 分配要能被失败路径回卷：probe 里分配、故意返回错误。 */
+    s_i2c_probe_data = devm_kzalloc(&cli->dev, 16u, 0u);
+    i2c_set_clientdata(cli, (void *)0x1234);
+    return s_i2c_probe_fail ? -EIO : 0;
+}
+
+static int i2c_fake_remove(struct i2c_client *cli)
+{
+    (void)cli;
+    s_i2c_remove_calls++;
+    return 0;
+}
+
+static int i2c_fake_probe2(struct i2c_client *cli)
+{
+    (void)cli;
+    s_i2c_probe_ok++;
+    return 0;
+}
+
+static void test_i2c(void)
+{
+    static const struct i2c_device_id fake_ids[] = {
+        { "fake-temp", 0 },
+        { "", 0 },
+    };
+    static const struct of_device_id fake_of_match[] = {
+        { "", "acme,fake-temp", (void *)0 },
+        { "", (const char *)0, (void *)0 },
+    };
+    static struct device_node fake_np;
+    struct i2c_board_info bi;
+    arkrtos_ldrv_i2c_stats_t st;
+    struct i2c_client *cli;
+    struct i2c_client *cli2;
+    int rc;
+    u8 b1[2];
+    u8 b2[2];
+
+    printf("== i2c ==\n");
+    arkrtos_ldrv_i2c_reset();
+    memset(&s_i2c_adap, 0, sizeof(s_i2c_adap));
+    memset(&s_i2c_adap2, 0, sizeof(s_i2c_adap2));
+    memset(s_i2c_regs, 0, sizeof(s_i2c_regs));
+    memset(&fake_np, 0, sizeof(fake_np));
+    s_i2c_ptr = 0u;
+    s_i2c_xfer_calls = 0;
+    s_i2c_xfer_mode = 0;
+    s_i2c_probe_ok = 0;
+    s_i2c_probe_fail = 0;
+    s_i2c_remove_calls = 0;
+
+    /* ① 什么都没有时：传输必须 -ENODEV、账本记 no_adapter。 */
+    b1[0] = 0u;
+    rc = i2c_transfer(&s_i2c_adap, (struct i2c_msg *)0, 1);
+    CK_EQ(rc, -ENODEV, "transfer without an adapter is refused");
+    CK_EQ(arkrtos_ldrv_i2c_stats(&st), 0, "i2c stats readable");
+    CK_EQ(st.no_adapter, 1u, "no_adapter counted");
+    CK_EQ(st.adapters, 0u, "no adapters yet");
+
+    /* ② 适配器登记的参数关：空指针 / 没名字 / 没 algo 一律 -EINVAL。 */
+    CK_EQ(i2c_add_adapter((struct i2c_adapter *)0), -EINVAL, "null adapter rejected");
+    s_i2c_adap.name = "i2c-0";
+    s_i2c_adap.nr = 0u;
+    s_i2c_adap.algo = (const struct i2c_algorithm *)0;
+    CK_EQ(i2c_add_adapter(&s_i2c_adap), -EINVAL, "adapter without algo rejected");
+    s_i2c_adap.algo = &s_i2c_algo_real;
+    s_i2c_adap.name = (const char *)0;
+    CK_EQ(i2c_add_adapter(&s_i2c_adap), -EINVAL, "adapter without a name rejected");
+    s_i2c_adap.name = "i2c-0";
+    CK_EQ(i2c_add_adapter(&s_i2c_adap), 0, "adapter registers");
+    CK_EQ(i2c_add_adapter(&s_i2c_adap), -EBUSY, "same adapter twice is -EBUSY");
+    s_i2c_adap2.name = "i2c-0b";
+    s_i2c_adap2.nr = 0u;            /* 与 i2c-0 同号 */
+    s_i2c_adap2.algo = &s_i2c_algo_real;
+    CK_EQ(i2c_add_adapter(&s_i2c_adap2), -EBUSY, "duplicate bus number rejected");
+    CK_EQ(arkrtos_ldrv_i2c_stats(&st), 0, "i2c stats readable #2");
+    CK_EQ(st.adapters, 1u, "adapter counted");
+    CK_PTR_EQ(i2c_get_adapter(0), &s_i2c_adap, "get_adapter by number finds it");
+    CK_PTR_EQ(i2c_get_adapter(7), (struct i2c_adapter *)0, "get_adapter unknown number is NULL");
+
+    /* ③ 传输参数关：一帧都没发就拒掉的都记 bad_msg。 */
+    {
+        struct i2c_msg m;
+
+        m.addr = 0x48u;
+        m.flags = 0u;
+        m.len = 1u;
+        m.buf = b1;
+        CK_EQ(i2c_transfer(&s_i2c_adap, &m, 0), -EINVAL, "num 0 rejected");
+        CK_EQ(i2c_transfer(&s_i2c_adap, (struct i2c_msg *)0, 1), -EINVAL, "null msgs rejected");
+        m.len = 0u;
+        CK_EQ(i2c_transfer(&s_i2c_adap, &m, 1), -EINVAL, "zero-length msg rejected");
+        m.len = 1u;
+        m.buf = (u8 *)0;
+        CK_EQ(i2c_transfer(&s_i2c_adap, &m, 1), -EINVAL, "null buf rejected");
+        m.buf = b1;
+        m.addr = 0x07u;
+        CK_EQ(i2c_transfer(&s_i2c_adap, &m, 1), -EINVAL, "reserved addr 0x07 rejected");
+        m.addr = 0x78u;
+        CK_EQ(i2c_transfer(&s_i2c_adap, &m, 1), -EINVAL, "reserved addr 0x78 rejected");
+        m.addr = 0x48u;
+        m.flags = I2C_M_TEN;
+        CK_EQ(i2c_transfer(&s_i2c_adap, &m, 1), -EOPNOTSUPP, "10-bit addressing refused");
+        m.flags = 0u;
+        CK_EQ(arkrtos_ldrv_i2c_stats(&st), 0, "i2c stats readable #3");
+        CK_EQ(st.bad_msg, 7u, "every bad parameter counted");
+        CK_EQ(s_i2c_xfer_calls, 0, "controller was never entered on bad params");
+    }
+
+    /* ④ 控制器没有 master_xfer：-EOPNOTSUPP，且记 no_adapter。 */
+    {
+        struct i2c_adapter dummy;
+        struct i2c_msg m;
+
+        memset(&dummy, 0, sizeof(dummy));
+        dummy.name = "i2c-dummy";
+        dummy.nr = 7u;
+        dummy.algo = &s_i2c_algo_null;
+        CK_EQ(i2c_add_adapter(&dummy), 0, "adapter without master_xfer still registers");
+        m.addr = 0x48u;
+        m.flags = 0u;
+        m.len = 1u;
+        m.buf = b1;
+        CK_EQ(i2c_transfer(&dummy, &m, 1), -EOPNOTSUPP, "no master_xfer is -EOPNOTSUPP");
+        i2c_del_adapter(&dummy);
+    }
+
+    /* ⑤ 正常一笔：写 2 字节、再读回来（寄存器指针语义）。 */
+    {
+        struct i2c_msg msgs[2];
+
+        b1[0] = 0x03u;
+        b1[1] = 0xABu;
+        msgs[0].addr = 0x48u;
+        msgs[0].flags = 0u;
+        msgs[0].len = 2u;
+        msgs[0].buf = b1;
+        CK_EQ(i2c_transfer(&s_i2c_adap, msgs, 1), 1, "single write msg accepted");
+        CK_EQ(s_i2c_regs[3], 0xABu, "write landed in the fake register file");
+
+        b2[0] = 0u;
+        msgs[0].addr = 0x48u;
+        msgs[0].flags = 0u;
+        msgs[0].len = 1u;
+        msgs[0].buf = b1;               /* b1[0] == 0x03，选回同一寄存器 */
+        msgs[1].addr = 0x48u;
+        msgs[1].flags = I2C_M_RD;
+        msgs[1].len = 1u;
+        msgs[1].buf = b2;
+        CK_EQ(i2c_transfer(&s_i2c_adap, msgs, 2), 2, "write-then-read pair accepted");
+        CK_EQ(b2[0], 0xABu, "read sees what was written");
+        CK_EQ(arkrtos_ldrv_i2c_stats(&st), 0, "i2c stats readable #4");
+        CK_EQ(st.transfers, 2u, "successful transfers counted");
+        CK_EQ(st.msgs, 3u, "messages counted");
+    }
+
+    /* ⑥ 控制器错误路径：负 errno 原样回、返回 0 归一成 -EIO、部分完成回已传
+     * 条数但记 xfer_errors（不能当成功）。 */
+    {
+        struct i2c_msg m;
+
+        m.addr = 0x48u;
+        m.flags = 0u;
+        m.len = 1u;
+        m.buf = b1;
+        s_i2c_xfer_mode = 1;
+        CK_EQ(i2c_transfer(&s_i2c_adap, &m, 1), -EIO, "controller -EIO propagates");
+        s_i2c_xfer_mode = 2;
+        CK_EQ(i2c_transfer(&s_i2c_adap, &m, 1), -EIO, "controller 0 becomes -EIO");
+        s_i2c_xfer_mode = 3;    /* 两帧只传一帧 */
+        {
+            struct i2c_msg pair[2];
+
+            pair[0] = m;
+            pair[1] = m;
+            /* 控制器只传出去 1 帧：不能当成功，归一成 -EIO 并记账。 */
+            CK_EQ(i2c_transfer(&s_i2c_adap, pair, 2), -EIO,
+                  "partial completion is reported as an error");
+        }
+        s_i2c_xfer_mode = 0;
+        CK_EQ(arkrtos_ldrv_i2c_stats(&st), 0, "i2c stats readable #5");
+        CK_EQ(st.xfer_errors, 3u, "controller errors counted");
+        CK_EQ(st.transfers, 2u, "errors did not count as transfers");
+    }
+
+    /* ⑦ 重入：控制器在 xfer 里再调一次传输，被总线层挡成 -EBUSY。 */
+    {
+        struct i2c_adapter ra;
+        struct i2c_msg m;
+
+        memset(&ra, 0, sizeof(ra));
+        ra.name = "i2c-reent";
+        ra.nr = 9u;
+        ra.algo = &s_i2c_algo_reenter;
+        CK_EQ(i2c_add_adapter(&ra), 0, "re-entering adapter registers");
+        m.addr = 0x48u;
+        m.flags = 0u;
+        m.len = 1u;
+        m.buf = b1;
+        s_i2c_reenter_rc = 0;
+        CK_EQ(i2c_transfer(&ra, &m, 1), 1, "outer transfer completes");
+        CK_EQ(s_i2c_reenter_rc, -EBUSY, "nested transfer is -EBUSY");
+        CK_EQ(arkrtos_ldrv_i2c_stats(&st), 0, "i2c stats readable #6");
+        CK_EQ(st.busy, 1u, "re-entry counted");
+        i2c_del_adapter(&ra);
+    }
+
+    /* ⑧ i2c_master_send/recv 走同一套繁忙与参数关。 */
+    {
+        struct i2c_client c;
+
+        memset(&c, 0, sizeof(c));
+        c.addr = 0x48u;
+        c.adapter = &s_i2c_adap;
+        b1[0] = 0x05u;
+        b1[1] = 0x5Au;
+        CK_EQ(i2c_master_send(&c, (const char *)b1, 2), 2, "master_send returns count");
+        CK_EQ(s_i2c_regs[5], 0x5Au, "master_send wrote through");
+        CK_EQ(i2c_master_recv(&c, (char *)b2, 1), 1, "master_recv returns count");
+        CK_EQ(b2[0], 0x5Au, "master_recv read through");
+        CK_EQ(i2c_master_send(&c, (const char *)0, 1), -EINVAL, "master_send null buf");
+        CK_EQ(i2c_master_recv(&c, (char *)0, 1), -EINVAL, "master_recv null buf");
+        CK_EQ(i2c_master_send(&c, (const char *)b1, 0), -EINVAL, "master_send count 0");
+    }
+
+    /* ⑨ 客户端登记的参数关与地址独占。 */
+    memset(&bi, 0, sizeof(bi));
+    bi.addr = 0x48u;
+    bi.type = "fake-temp";
+    /* 先有设备、后有驱动是常态：没有驱动认领时客户端照样登记成功。 */
+    cli = i2c_new_device(&s_i2c_adap, &bi);
+    ck(cli != (struct i2c_client *)0, "client registers before any driver exists");
+    s_i2c_probe_client = cli;
+    {
+        struct i2c_board_info bad;
+
+        bad.addr = 0x48u;
+        bad.type = "fake-temp";
+        CK_PTR_EQ(i2c_new_device(&s_i2c_adap, (const struct i2c_board_info *)0),
+                  (struct i2c_client *)0, "null board info rejected");
+        bad.addr = 0x02u;
+        CK_PTR_EQ(i2c_new_device(&s_i2c_adap, &bad), (struct i2c_client *)0,
+                  "reserved client address rejected");
+        bad.addr = 0x48u;
+        bad.type = (const char *)0;
+        CK_PTR_EQ(i2c_new_device(&s_i2c_adap, &bad), (struct i2c_client *)0,
+                  "null type rejected");
+        bad.type = "abcdefghijklmnopqrstuvwxyz";   /* 26 字符 > 20 */
+        CK_PTR_EQ(i2c_new_device(&s_i2c_adap, &bad), (struct i2c_client *)0,
+                  "over-long client name rejected (not truncated)");
+    }
+
+    /* ⑩ 驱动登记：probe 被调用、clientdata 可读写、id_table 匹配。 */
+    memset(&s_i2c_drv, 0, sizeof(s_i2c_drv));
+    s_i2c_drv.name = "fake-temp";
+    s_i2c_drv.id_table = fake_ids;
+    s_i2c_drv.probe = i2c_fake_probe;
+    s_i2c_drv.remove = i2c_fake_remove;
+    CK_EQ(i2c_register_driver(&s_i2c_drv), 0, "i2c driver registers");
+    CK_EQ(i2c_register_driver(&s_i2c_drv), -EBUSY, "driver registered twice is -EBUSY");
+    CK_EQ(s_i2c_probe_ok, 1, "driver probed the waiting client");
+    CK_EQ(s_i2c_probe_client_addr, 0x48, "probe got the right address");
+    ck(s_i2c_probe_data != (void *)0, "devm_kzalloc works on i2c_client->dev");
+    CK_PTR_EQ(i2c_get_clientdata(s_i2c_probe_client), (void *)0x1234,
+              "clientdata round-trips");
+    CK_EQ(arkrtos_ldrv_i2c_stats(&st), 0, "i2c stats readable #7");
+    CK_EQ(st.drivers, 1u, "driver counted");
+    CK_EQ(st.probes, 1u, "probe counted");
+
+    /* ⑪ probe 失败：devres 回卷、不绑驱动、账本记失败。 */
+    {
+        struct i2c_board_info bi2;
+
+        memset(&bi2, 0, sizeof(bi2));
+        bi2.addr = 0x49u;
+        bi2.type = "fake-temp";
+        s_i2c_probe_fail = 1;
+        cli2 = i2c_new_device(&s_i2c_adap, &bi2);
+        ck(cli2 != (struct i2c_client *)0, "failed-probe client is still created");
+        s_i2c_probe_fail = 0;
+        CK_EQ(arkrtos_ldrv_devres_used(&cli2->dev), 0u, "devres unwound after probe failure");
+        ck(cli2->driver == (struct i2c_driver *)0, "failed client has no driver bound");
+        CK_EQ(arkrtos_ldrv_i2c_stats(&st), 0, "i2c stats readable #8");
+        CK_EQ(st.probe_failures, 1u, "probe failure counted");
+        CK_EQ(st.probes, 1u, "failures do not count as probes");
+        i2c_unregister_device(cli2);
+        /* fake_probe 里把 s_i2c_probe_client 指到了刚被释放的那个客户端上；
+         * 这里指回活着的那个，后面的断言不许踩悬垂指针。 */
+        s_i2c_probe_client = cli;
+    }
+
+    /* ⑫ 地址冲突：同一总线上再建一个同地址客户端必须被拒。 */
+    bi.addr = 0x48u;
+    bi.type = "other";
+    CK_PTR_EQ(i2c_new_device(&s_i2c_adap, &bi), (struct i2c_client *)0,
+              "duplicate address on the same bus is refused");
+    CK_EQ(arkrtos_ldrv_i2c_stats(&st), 0, "i2c stats readable #9");
+    CK_EQ(st.addr_conflict, 1u, "address conflict counted");
+
+    /* ⑬ 驱动注销：remove 被调、devres 回卷、客户端留在表上。 */
+    i2c_del_driver(&s_i2c_drv);
+    CK_EQ(s_i2c_remove_calls, 1, "remove called on driver unregister");
+    CK_EQ(arkrtos_ldrv_devres_used(&s_i2c_probe_client->dev), 0u,
+          "devres unwound on driver unregister");
+    ck(s_i2c_probe_client->driver == (struct i2c_driver *)0, "client unbound");
+    CK_EQ(arkrtos_ldrv_i2c_stats(&st), 0, "i2c stats readable #10");
+    CK_EQ(st.drivers, 0u, "driver table emptied");
+
+    /* ⑭ 复合驱动（of_match_table + 后登记）：客户端已在，驱动晚来也要认领。 */
+    memset(&s_i2c_drv2, 0, sizeof(s_i2c_drv2));
+    s_i2c_drv2.name = "fake-other";
+    s_i2c_drv2.of_match_table = fake_of_match;
+    s_i2c_drv2.probe = i2c_fake_probe2;
+    s_i2c_drv2.remove = i2c_fake_remove;
+    fake_np.name = "fake@48";
+    fake_np.compatible = "acme,fake-temp";
+    bi.addr = 0x4Au;
+    bi.type = "fake-other";
+    bi.of_node = &fake_np;
+    s_i2c_probe_ok = 0;
+    cli2 = i2c_new_device(&s_i2c_adap, &bi);
+    ck(cli2 != (struct i2c_client *)0, "of_node client created");
+    CK_EQ(s_i2c_probe_ok, 0, "no driver yet, so no probe");
+    CK_EQ(i2c_register_driver(&s_i2c_drv2), 0, "late driver registers");
+    CK_EQ(s_i2c_probe_ok, 1, "late driver probed the existing of_node client");
+    CK_EQ(arkrtos_ldrv_i2c_stats(&st), 0, "i2c stats readable #11");
+    CK_EQ(st.probes, 2u, "one more successful probe");
+    i2c_del_driver(&s_i2c_drv2);
+    i2c_unregister_device(cli2);
+
+    /* ⑮ SMBus 助手：读/写 byte、byte_data、word_data 与 swapped 变体。 */
+    {
+        s32 v;
+
+        CK_EQ(i2c_smbus_write_byte_data(s_i2c_probe_client, 0x01u, 0x5Au), 0,
+              "smbus write_byte_data ok");
+        CK_EQ(i2c_smbus_read_byte_data(s_i2c_probe_client, 0x01u), 0x5A,
+              "smbus read_byte_data ok");
+        CK_EQ(i2c_smbus_write_word_data(s_i2c_probe_client, 0x02u, 0x1234u), 0,
+              "smbus write_word_data ok");
+        CK_EQ(i2c_smbus_read_word_data(s_i2c_probe_client, 0x02u), 0x1234,
+              "smbus read_word_data is little-endian on the wire");
+        CK_EQ(i2c_smbus_read_word_swapped(s_i2c_probe_client, 0x02u), 0x3412,
+              "read_word_swapped swaps bytes");
+        CK_EQ(i2c_smbus_write_word_swapped(s_i2c_probe_client, 0x04u, 0x1234u), 0,
+              "write_word_swapped ok");
+        CK_EQ(s_i2c_regs[4], 0x12u, "swapped write puts the high byte first");
+        CK_EQ(s_i2c_regs[5], 0x34u, "swapped write puts the low byte second");
+        CK_EQ(i2c_smbus_write_byte(s_i2c_probe_client, 0x00u), 0, "smbus write_byte ok");
+        v = i2c_smbus_read_byte(s_i2c_probe_client);
+        CK_EQ(v, 0x00, "smbus read_byte ok");
+        CK_EQ(arkrtos_ldrv_i2c_stats(&st), 0, "i2c stats readable #12");
+        CK_EQ(st.smbus, 8u, "every smbus helper went through the bus");
+    }
+
+    /* ⑯ 注销客户端与适配器：还有客户端时 del_adapter 必须被拒。 */
+    CK_EQ(arkrtos_ldrv_i2c_stats(&st), 0, "i2c stats readable #13");
+    CK_EQ(st.clients, 1u, "one client left");
+    i2c_del_adapter(&s_i2c_adap);
+    CK_EQ(arkrtos_ldrv_i2c_stats(&st), 0, "i2c stats readable #14");
+    CK_EQ(st.adapters, 1u, "del_adapter with a client attached is refused");
+    s_i2c_saved_client = cli;
+    i2c_unregister_device(s_i2c_saved_client);
+    i2c_unregister_device(s_i2c_saved_client);      /* 重复注销：安全 */
+    CK_EQ(arkrtos_ldrv_i2c_stats(&st), 0, "i2c stats readable #15");
+    CK_EQ(st.clients, 0u, "client table emptied");
+    i2c_del_adapter(&s_i2c_adap);
+    CK_EQ(arkrtos_ldrv_i2c_stats(&st), 0, "i2c stats readable #16");
+    CK_EQ(st.adapters, 0u, "adapter table emptied");
+
+    /* ⑰ 表满必须响亮失败（不是悄悄丢）。 */
+    {
+        struct i2c_adapter a[ARK_LDRV_I2C_ADAPTER_MAX + 1u];
+        uint32 i;
+
+        for (i = 0u; i < ARK_LDRV_I2C_ADAPTER_MAX + 1u; i++) {
+            memset(&a[i], 0, sizeof(a[i]));
+            a[i].name = "i2c-fill";
+            a[i].nr = 20u + i;
+            a[i].algo = &s_i2c_algo_real;
+        }
+        for (i = 0u; i < ARK_LDRV_I2C_ADAPTER_MAX; i++) {
+            CK_EQ(i2c_add_adapter(&a[i]), 0, "fill adapter table");
+        }
+        CK_EQ(i2c_add_adapter(&a[ARK_LDRV_I2C_ADAPTER_MAX]), -ENOMEM,
+              "adapter table full is -ENOMEM");
+        for (i = 0u; i < ARK_LDRV_I2C_ADAPTER_MAX; i++) {
+            i2c_del_adapter(&a[i]);
+        }
+    }
+    {
+        struct i2c_board_info fb;
+
+        memset(&fb, 0, sizeof(fb));
+        fb.type = "fake-fill";
+        s_i2c_adap2.name = "i2c-1";
+        s_i2c_adap2.nr = 1u;
+        s_i2c_adap2.algo = &s_i2c_algo_real;
+        CK_EQ(i2c_add_adapter(&s_i2c_adap2), 0, "filler bus registers");
+        {
+            uint32 i;
+            for (i = 0u; i < ARK_LDRV_I2C_CLIENT_MAX; i++) {
+                fb.addr = (u16)(0x10u + i);
+                ck(i2c_new_device(&s_i2c_adap2, &fb) != (struct i2c_client *)0,
+                   "fill client table");
+            }
+            fb.addr = 0x40u;
+            CK_PTR_EQ(i2c_new_device(&s_i2c_adap2, &fb), (struct i2c_client *)0,
+                      "client table full is NULL");
+        }
+        CK_EQ(arkrtos_ldrv_i2c_stats(&st), 0, "i2c stats readable #17");
+        CK_EQ(st.clients, ARK_LDRV_I2C_CLIENT_MAX, "clients refused beyond the table");
+        i2c_del_adapter(&s_i2c_adap2);   /* 还被客户端占用 -> 拒绝 */
+        CK_EQ(arkrtos_ldrv_i2c_stats(&st), 0, "i2c stats readable #18");
+        CK_EQ(st.adapters, 1u, "bus stays while clients remain");
+        /* 收尾：把这张表的客户端与适配器全部退回（reset 兜底）。 */
+    }
+
+    /* ⑱ reset 清空三张表与账本。 */
+    arkrtos_ldrv_i2c_reset();
+    CK_EQ(arkrtos_ldrv_i2c_stats(&st), 0, "i2c stats readable #19");
+    CK_EQ(st.adapters, 0u, "reset clears adapters");
+    CK_EQ(st.clients, 0u, "reset clears clients");
+    CK_EQ(st.drivers, 0u, "reset clears drivers");
+    CK_EQ(st.transfers, 0u, "reset clears the ledger");
+    CK_EQ(arkrtos_ldrv_i2c_stats((arkrtos_ldrv_i2c_stats_t *)0),
+          ARKRTOS_LDRV_ERR_PARAM, "null stats out is rejected");
+}
+
 int main(void)
 {
     /* 输出不缓冲：用例中途崩掉时已经跑过的行不能陪着一块丢 —— 门禁要能
@@ -3747,6 +4260,7 @@ int main(void)
     test_sysfs();
     test_debugfs();
     test_dmaengine();
+    test_i2c();
     test_printf();
     test_reset_semantics();
     test_irq();

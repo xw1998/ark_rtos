@@ -28,6 +28,7 @@
 #define ENOSPC      28  /* No space left on device */
 #define ERANGE      34  /* Result too large */
 #define ENAMETOOLONG 36 /* File name too long（clk 句柄名装不下就拒绝，不截断） */
+#define ETIMEDOUT   110 /* Connection timed out（轮询超时：控制器没在预算内回 ICF） */
 #define EOVERFLOW   75  /* Value too large for defined data type */
 #define ENOSYS      38  /* Function not implemented */
 #define EOPNOTSUPP  95  /* Operation not supported on transport endpoint */

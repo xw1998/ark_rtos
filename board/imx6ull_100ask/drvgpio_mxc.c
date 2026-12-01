@@ -293,11 +293,25 @@ static struct platform_driver ldrv_fail_driver = {
  * module_platform_driver：Linux 的惯例一个文件一个驱动，它在这里只是门禁的
  * 反假绿夹具。 */
 int arkrtos_ldrv_module_mxc_gpio_driver(void);
+/* 板级另外两只驱动（平台控制器 + I2C 客户端）在各自文件里用 module_*_driver()
+ * 生成同名入口；同文件两个驱动在 Linux 里不常见，所以这里显式声明再统一调。 */
+int arkrtos_ldrv_module_imx_i2c_driver(void);
+int arkrtos_ldrv_module_tmp105_driver(void);
 
 int arkrtos_ldrv_register_builtin_drivers(void)
 {
     int rc = arkrtos_ldrv_module_mxc_gpio_driver();
 
+    if (rc != 0) {
+        return rc;
+    }
+    /* I2C 适配器驱动先注册，tmp105 客户端驱动后注册：顺序反过来也能工作
+     * （本层驱动晚于设备会自动认领已有客户端），这里按 Linux 的常识顺序写。 */
+    rc = arkrtos_ldrv_module_imx_i2c_driver();
+    if (rc != 0) {
+        return rc;
+    }
+    rc = arkrtos_ldrv_module_tmp105_driver();
     if (rc != 0) {
         return rc;
     }

@@ -31,18 +31,21 @@
 | 属性表 | `DEVICE_ATTR_RW` / `sysfs_create_group` / `sysfs_emit` | 登记表 + 分组前缀 + 按名派发；不做 VFS（见 §4.13） |
 | 调试值表 | `debugfs_create_u32` / `debugfs_create_bool` / `debugfs_remove` | 值指针登记表 + 按位宽按名读写；不做 file_operations（见 §4.15） |
 | 传输引擎 | `dma_request_chan` / `dmaengine_submit` / `dmaengine_terminate_*` | 描述符、cookie、队列、完成回调在内核层；引擎寄存器与 cache 交板级 ops（见 §4.16） |
+| I2C 总线 | `i2c_add_adapter` / `i2c_transfer` / `i2c_smbus_*` | 适配器/客户端/驱动表与 SMBus 助手在内核层；寄存器时序交板级 `master_xfer`（见 §4.17） |
 
 ## 2 组成
 
 ```
-kernelsrc/linuxshim/include/linux/      # 21 个薄头文件，全部自研，不含 Linux 源码
+kernelsrc/linuxshim/include/linux/      # 22 个薄头文件，全部自研，不含 Linux 源码
     types.h errno.h kernel.h io.h printk.h slab.h of.h device.h
     platform_device.h module.h clk.h gpio.h gpio/driver.h gpio/consumer.h
     interrupt.h regmap.h pinctrl/consumer.h dma-mapping.h sysfs.h debugfs.h
-    dmaengine.h
+    dmaengine.h i2c.h
 kernelsrc/include/arkrtos_ldrv.h        # Ark 侧账本与入口（灌 arena、init、stats）
-kernelsrc/src/arkrtos_ldrv.c            # ~6000 行：arena/devres/设备树/platform/gpiolib/gpiod/regmap/pinctrl/dma/clk/中断/printf/sysfs/debugfs/dmaengine
+kernelsrc/src/arkrtos_ldrv.c            # ~6700 行：arena/devres/设备树/platform/gpiolib/gpiod/regmap/pinctrl/dma/clk/中断/printf/sysfs/debugfs/dmaengine/i2c
 board/imx6ull_100ask/drvgpio_mxc.c      # 首个 Linux 写法驱动：i.MX6UL GPIO1..5（**板级**）
+board/imx6ull_100ask/drvi2c_imx.c       # i.MX6UL I2C1 控制器驱动（轮询，**板级**）
+board/imx6ull_100ask/drvtmp105.c        # TMP105 温度传感器客户端驱动（sysfs 属性，**板级**）
 ```
 
 **芯片驱动为什么不放在 `kernelsrc/src/`**：每个 example 的 Makefile 用
@@ -342,7 +345,7 @@ int  dma_mapping_error(struct device *dev, dma_addr_t addr);
   `dma_mask` 指针时设置回 `-EIO`（Linux 同口径：这不是参数错，是"设备没有可
   协商的地址宽"），掩码 0 → `-EINVAL`。`dma_get_required_mask()` 读记下的
   值、且不低于 32 位（详见 §4.12）。
-- **不做的**：dmaengine、IOMMU。`sg_page`/`sg_set_page`/`sg_phys` 也不做 ——
+- **不做的**：IOMMU。`sg_page`/`sg_set_page`/`sg_phys` 也不做 ——
   本层没有 `struct page`（多段映射见 §4.9，定长池见 §4.10，掩码与 devm 池
   见 §4.12）。
 
@@ -715,6 +718,53 @@ void dmaengine_synchronize (struct dma_chan *chan);
 - **不做**：`dma_slave_caps`/`dma_get_slave_caps`、cyclic（`prep_dma_cyclic`）、
   `dmaengine_get/put`（全局通道池）、`dma_request_channel` 的过滤回调、
   `dmaengine_unmap` 池、`dma_set_residue`、按 `slave_id` 的 DT 解析。
+
+### 4.17 i2c：适配器/客户端/驱动在内核层，寄存器时序在板级
+
+```c
+int  i2c_add_adapter / i2c_add_numbered_adapter (struct i2c_adapter *adap);
+void i2c_del_adapter (struct i2c_adapter *adap);
+struct i2c_adapter *i2c_get_adapter (int nr);       /* 不做引用计数，见下 */
+int  i2c_register_driver (struct module *owner, struct i2c_driver *drv);
+void i2c_del_driver (struct i2c_driver *drv);       /* #define i2c_add_driver */
+struct i2c_client *i2c_new_device (struct i2c_adapter *adap,
+                                   struct i2c_board_info *info);
+void i2c_unregister_device (struct i2c_client *client);
+int  i2c_transfer (struct i2c_adapter *adap, struct i2c_msg *msgs, int num);
+int  i2c_master_send / i2c_master_recv (const struct i2c_client *client, ...);
+s32  i2c_smbus_read_byte / _write_byte / _read_byte_data / _write_byte_data
+     / _read_word_data / _write_word_data / _read_word_swapped / _write_word_swapped;
+```
+
+**分工**：适配器表、客户端表、驱动匹配与 probe/remove、传输派发、SMBus 助手在
+`kernelsrc/src/arkrtos_ldrv.c`；**寄存器怎么编、时序怎么等、总线怎么收尾**在板级
+`struct i2c_algorithm::master_xfer`（本档实现见 `board/imx6ull_100ask/drvi2c_imx.c`）。
+换 SoC 只换板级那一个文件 —— 与 GPIO/DMA/clk/pinctrl 一个路子。
+
+- **客户端来自静态池**（`ARK_LDRV_I2C_CLIENT_MAX`，默认 8）：一个 `i2c_client`
+  内嵌 `struct device` 的 8 张 devres 记账表，约 620 字节，而本档 arena 只有 4 KiB
+  ——从 arena 分配第 8 个就会 `-ENOMEM`。池是确定的，`i2c_unregister_device()`
+  只把槽位标空，不 `kfree`。
+- **`i2c_transfer()` 只有 `rc == num` 才算成功**：控制器返回 0 或"发了一半"一律
+  归一成 `-EIO`（返回 0 会让调用方把"没发出去"当成功，Linux 的约定也是 num）。
+- **重入是 `-EBUSY`**：控制器状态机只有一份，本层不做 `i2c_lock_bus()`，也不做
+  总线恢复（SDA 被拉死怎么办留到上板档）。
+- **SMBus 一律用 `master_xfer` 拼消息**：控制器不必实现 `smbus_xfer`，ABI 等价，
+  代价是多一条消息。`read_word_swapped`/`write_word_swapped` 只做字节序交换，
+  所以账本里只算一跳。
+- **匹配顺序与 Linux 相同**：`of_match_table` → `id_table` → 驱动名。驱动晚于
+  客户端注册时，`i2c_register_driver()` 会认领已有客户端并当场 probe。
+- **删除适配器前必须先摘客户端**：还有客户端挂着就拒绝（`-EBUSY` + 日志），
+  否则客户端会指向已释放的适配器 —— 这类悬垂在本层不靠"调用方小心"。
+- **`i2c_get_adapter()` 不做引用计数**：本层没有 `i2c_put_adapter()`，适配器
+  生命周期归板级（板级不会再注销它）。写进头文件注释，不假装有。
+- **账本** `arkrtos_ldrv_i2c_stats()`：adapters/clients/drivers/transfers/msgs/
+  xfer_errors/bad_msg/no_adapter/busy/addr_conflict/probes/probe_failures/smbus。
+- **不做**：`i2c_smbus_xfer` 全协议族（只做 read/write byte/word 与 swapped）、
+  10 位地址（`I2C_M_TEN` 直接 `-EOPNOTSUPP`）、`i2c_transfer_atomic`、mux/
+  dummy/ancillary 驱动、`i2c_register_board_info` 的段表、`i2c_client` 的
+  `platform_data`/设备树实例化（客户端由板级或调用方显式 `i2c_new_device()`
+  建，本档的 tmp105 就是调用方建的）。
 
 ## 5 开关与构建
 
@@ -1191,24 +1241,29 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
    memcpy 与 sg 两条提交路径、在途/完成/残留量回放、回调只在
    `DMA_PREP_INTERRUPT`、错 cookie 与迟到完成记 stray、队列满与描述符表满分别
    记账、start 失败不回调不留在途、terminate 停引擎并收回预好未提交的描述符、
-   release 与注销）、
+   release 与注销）、**i2c**（无适配器 `-ENODEV`、参数关记账、无 `master_xfer`
+   `-EOPNOTSUPP`、写读回、控制器 `-EIO`/0/部分完成归一、重入 `-EBUSY`、
+   `master_send`/`master_recv`、地址范围与重名、客户端表满、驱动登记即 probe、
+   probe 失败 devres 回卷、`i2c_del_driver` 调 remove、晚注册驱动认领已有客户端、
+   SMBus 8 跳计数与 swapped 只算一跳、有客户端时 `i2c_del_adapter` 被拒、
+   适配器表满 `-ENOMEM`、`i2c_get_adapter()` 按号取/取不到回 NULL、reset 清账）、
    `printf`（`%08x`/`%08lx`/`%-8s`/`%08d` 符号位/
    `%p`/`%%`/行尾只补一个换行）；
-4. **QEMU 逐行对账**：5 路探测基址从 `board/imx6ull_100ask/arkrtos_board.c` 的
+4. **QEMU 逐行对账**：5 路 GPIO 探测与 I2C1 适配器基址从 `board/imx6ull_100ask/arkrtos_board.c` 的
    `IMX6UL_GPIO_BASE(n)` / `IMX6UL_GPIO_NUM` 求出、每控制器线数从
    `MXC_GPIO_NR_LINES` 求出、合并中断号从 `IMX6UL_GPIO_IRQ(n)` 求出，不抄常数；
    `gpio_to_irq` 的期望值按这套编号现算，且旧降级行 `no interrupt described`
    断言不得再出现（资源丢了必须响亮）；外加负向探测 `rc=-5`、gpiolib 读数、账本
-   行（`heap_used=440 peak=480 devres=10`）、15 行 `[GPIOD]` + 11 行 `[REGMAP]` +
+   行（`heap_used=464 peak=504 devres=11`）、27 行 `[I2C]`、15 行 `[GPIOD]` + 11 行 `[REGMAP]` +
    14 行 `[PINCTRL]` + 16 行 `[DMA]` + 17 行 `[SG]` + 29 行 `[DMAPOOL]` +
    21 行 `[DMAMASK]` + 9 行 `[GPIOARR]` + 9 行 `[DEBOUNCE]` + 10 行 `[HOG]` +
    7 行 `[IRQSHARE]` + 11 行 `[IRQTHREAD]` + 19 行 `[CLK]` + 49 行 `[SYSFS]` +
    34 行 `[DBGFS]` + 36 行 `[DMAENG]`
-   读数与十七个 `PASS`
+   读数与十八个 `PASS`
    （`[DMA]` 那段多一行 `mask_noptr`），且不得出现
    `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`。
 
-门禁自带 `self_check()`：合成一份好日志必须全过；139 类坏日志（缺 `[LDRV] PASS`、
+门禁自带 `self_check()`：合成一份好日志必须全过；142 类坏日志（缺 `[LDRV] PASS`、
 基址错、探测数错、devres 未回卷、heap 数错、errno 错、编号边界错、GPIO 中断号丢失、
 bank1 借用 bank0 的合并号、最后一线不加偏移、probe 摘要漏 `irq=`、
 负向 rc 错、漏进 `FAIL`、漏进 `A7 FATAL`、gpiod 中断号映射丢失、gpiod noent 错、
@@ -1248,6 +1303,7 @@ gpiod 请求泄漏、缺 `[GPIOD] PASS`、regmap 越界放行、regmap 读到缓
    terminate 不停引擎、terminate 留队列、被丢 cookie 报 COMPLETE、start 失败仍
    在途、失败描述符不回收也不记账、描述符表越界、表满不记账、terminate 漏回收
    预好描述符、注销不清账、注销后照发通道、缺 `[DMAENG] PASS`、
+   i2c 阈值没到器件（只改缓存）、SMBus 读丢值、缺 `[I2C] PASS`、
    缺 `[IRQSHARE]`/`[IRQTHREAD] PASS`）必须各自被抓到
    —— 判据退化了要当场暴露。
 

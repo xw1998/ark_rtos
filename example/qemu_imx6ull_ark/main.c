@@ -58,6 +58,7 @@
 #include <linux/sysfs.h>           /* 属性表：登记/分组前缀/mode 判权/emit 截断（不做 VFS） */
 #include <linux/debugfs.h>       /* 调试值表：u8..u64/x8..x64/bool 按名读写（不做 file_operations） */
 #include <linux/dmaengine.h>     /* 传输引擎：描述符/cookie/提交队列/完成回调/terminate（引擎在板级） */
+#include <linux/i2c.h>          /* I2C 总线：适配器/客户端/驱动/传输/SMBus 助手 */
 #endif
 
 /* A-profile 的软件帧是 64 字节整帧（16 字），一个任务 2 KB 与其它 QEMU 目标
@@ -2826,6 +2827,149 @@ static void dmaeng_demo(void)
 }
 
 /* ============================================================
+ * I2C 端到端：板级控制器驱动 -> 适配器 -> 客户端 -> 客户端驱动 -> 寄存器读数
+ *          （[I2C] 行）
+ * @details 这条链上没有一段是本文件造的：
+ *          - `i2c_get_adapter(0)` 拿到的是 `drvi2c_imx.c` 在 platform 探测里
+ *            用 `i2c_add_adapter()` 登记的那一个（总线号 0 = I2C1，板级事实）；
+ *          - `i2c_new_device()` 建客户端后，`tmp105` 驱动立刻被认领并 probe，
+ *            probe 里已经经 SMBus 助手读过温度/上下限三只寄存器；
+ *          - 下面再走一遍用户态口径：sysfs 属性 `temp1_input` / `temp1_max`
+ *            的读回与写入，写下去的值经寄存器再读回来必须一致。
+ *          QEMU 侧由命令行 `-device tmp105,bus=i2c-bus.0,address=0x48` 挂
+ *          从设备；没有这条参数时地址阶段会 NAK，读数就不是下面这些值。
+ * ============================================================ */
+static int32 s_i2c_bad;
+
+static void i2c_kv(const char *key, int32 got, int32 want)
+{
+    gext_kv("I2C", key, got);
+    if(got != want)
+    {
+        s_i2c_bad = 1;
+    }
+}
+
+/* 十进制解析（sysfs 读回的是 "25000\n" 这种）。失败回 0x7FFFFFFF。 */
+static int32 i2c_parse_dec(const char *s)
+{
+    int32 v = 0;
+    int32 neg = 0;
+
+    if((s == (const char *)0) || (*s == '\0'))
+    {
+        return 0x7FFFFFFF;
+    }
+    if(*s == '-')
+    {
+        neg = 1;
+        s++;
+    }
+    while((*s >= '0') && (*s <= '9'))
+    {
+        v = (v * 10) + (int32)(*s - '0');
+        s++;
+    }
+    return neg ? -v : v;
+}
+
+static void i2c_demo(void)
+{
+    struct i2c_adapter *adap;
+    struct i2c_board_info bi;
+    struct i2c_client *cli;
+    arkrtos_ldrv_i2c_stats_t st;
+    static char buf[64];
+    int32 rc;
+    int32 milli;
+    s32 raw;
+
+    s_i2c_bad = 0;
+
+    /* ① 适配器来自板级 platform 探测；没登记过的总线号必须取不到 */
+    adap = i2c_get_adapter(0);
+    i2c_kv("adapter", (adap != (struct i2c_adapter *)0) ? 1 : 0, 1);
+    i2c_kv("unknown_bus", (i2c_get_adapter(9) == (struct i2c_adapter *)0) ? 1 : 0, 1);
+
+    /* ② 坏参数：7 位地址范围外回 NULL、不占客户端表 */
+    bi.addr = 0x03u;
+    bi.flags = 0u;
+    bi.type = "tmp105";
+    bi.of_node = (const struct device_node *)0;
+    i2c_kv("bad_addr", (i2c_new_device(adap, &bi) == (struct i2c_client *)0) ? 1 : 0, 1);
+
+    /* ③ 建客户端：tmp105 驱动当场认领并 probe（probe 里已读过三只寄存器） */
+    bi.addr = 0x48u;
+    cli = i2c_new_device(adap, &bi);
+    i2c_kv("client", (cli != (struct i2c_client *)0) ? 1 : 0, 1);
+    i2c_kv("stats_ok", arkrtos_ldrv_i2c_stats(&st), 0);
+    i2c_kv("adapters", (int32)st.adapters, 1);
+    i2c_kv("clients", (int32)st.clients, 1);
+    i2c_kv("probes", (int32)st.probes, 1);
+    i2c_kv("probe_failures", (int32)st.probe_failures, 0);
+
+    /* ④ 用户态口径读温度：属性名与 Linux hwmon 相同 */
+    rc = arkrtos_ldrv_sysfs_read(&cli->dev, "temp1_input", buf, (uint32)sizeof(buf));
+    i2c_kv("read_rc", (rc > 0) ? 1 : 0, 1);
+    milli = i2c_parse_dec(buf);
+    /* QEMU 的 tmp105 模型复位温度就是 0 ℃（`temperature` 属性在 realize 的
+     * 复位里会被清零，命令行 `,temperature=` 设不进去），所以这里读到的 0
+     * 是"真的从寄存器读出来的 0"，不是读失败——下面再用复位默认的下限
+     * 75.0 ℃ 证明非零读数也对得上。 */
+    i2c_kv("temp_milli", milli, 0);
+
+    /* ⑤ 下限寄存器是器件复位默认值 75.0 ℃：非零读数，证明 SMBus 读真的
+     *    读到了器件里的值，不是"随便回个 0 也算过"。 */
+    rc = i2c_smbus_read_word_swapped(cli, 0x02u);
+    i2c_kv("tlow_raw", (int32)rc, 0x4b00);         /* 75.0 ℃ 左对齐 = 19200 */
+    rc = arkrtos_ldrv_sysfs_read(&cli->dev, "temp1_min", buf, (uint32)sizeof(buf));
+    i2c_kv("tlow_milli", i2c_parse_dec(buf), 75000);
+
+    /* ⑦ 直接走 SMBus 助手读温度寄存器，两路读数必须一致 */
+    raw = i2c_smbus_read_word_swapped(cli, 0x00u);
+    i2c_kv("smbus_temp_raw", (int32)raw, 0);       /* 0 ℃ */
+
+    /* ⑧ 写上限 -> 读回（寄存器真被写了，不是只改了缓存） */
+    rc = arkrtos_ldrv_sysfs_write(&cli->dev, "temp1_max", "60000\n", 6u);
+    i2c_kv("write_rc", rc, 6);
+    rc = arkrtos_ldrv_sysfs_read(&cli->dev, "temp1_max", buf, (uint32)sizeof(buf));
+    i2c_kv("max_rc", (rc > 0) ? 1 : 0, 1);
+    i2c_kv("max_milli", i2c_parse_dec(buf), 60000);
+    raw = i2c_smbus_read_word_swapped(cli, 0x03u);
+    i2c_kv("max_raw", (int32)raw, 15360);  /* 60.0 ℃ 左对齐 = 15360 */
+
+    /* ⑨ 越界写入被拒（millidegree 上界 127937），缓存保持原值 */
+    rc = arkrtos_ldrv_sysfs_write(&cli->dev, "temp1_max", "200000\n", 7u);
+    i2c_kv("write_range", rc, -EINVAL);
+    rc = arkrtos_ldrv_sysfs_read(&cli->dev, "temp1_max", buf, (uint32)sizeof(buf));
+    i2c_kv("max_milli2", i2c_parse_dec(buf), 60000);
+
+    /* ⑩ 账本 */
+    i2c_kv("stats_ok2", arkrtos_ldrv_i2c_stats(&st), 0);
+    /* 3 次 probe 读（温度/下限/上限）+ 下限读 + 温度读 + 写上限 + 上限读
+     * = 7 次传输；`msgs` 数的是**消息条数**：6 次读各 2 条（写寄存器指针 +
+     * 读 2 字节），写上限 1 条（指针 + 2 字节数据在同一消息里）= 13。 */
+    i2c_kv("transfers", (int32)st.transfers, 7);
+    i2c_kv("msgs", (int32)st.msgs, 13);
+    i2c_kv("smbus", (int32)st.smbus, 7);
+    i2c_kv("xfer_errors", (int32)st.xfer_errors, 0);
+
+    /* ⑪ 注销客户端：remove 被调、属性摘掉、客户端表回 0 */
+    i2c_unregister_device(cli);
+    i2c_kv("clients_after", arkrtos_ldrv_i2c_stats(&st) == 0 ? (int32)st.clients : -1, 0);
+    i2c_kv("gone", (arkrtos_ldrv_sysfs_name(&cli->dev, 0u) == (const char *)0) ? 1 : 0, 1);
+
+    if(s_i2c_bad == 0)
+    {
+        arkrtos_board_puts("[I2C] PASS\n");
+    }
+    else
+    {
+        arkrtos_board_puts("[I2C] FAIL\n");
+    }
+}
+
+/* ============================================================
  * gpiod 数组 / 硬件防抖 / gpio-hog 的端到端读数
  *          （[GPIOARR] / [DEBOUNCE] / [HOG] 行）
  * @details 三段都在 QEMU 上跑真链路：
@@ -3701,6 +3845,7 @@ int main(void)
     sysfs_demo();
     debugfs_demo();
     dmaeng_demo();
+    i2c_demo();
 #endif
 
 #if (ARKRTOS_USE_IRQ == 1)

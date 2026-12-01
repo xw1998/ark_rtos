@@ -38,6 +38,7 @@
 #include <linux/sysfs.h>
 #include <linux/debugfs.h>
 #include <linux/dmaengine.h>
+#include <linux/i2c.h>
 #include "arkrtos_irq.h"
 #include "arkrtos_hal.h"     /* ARKRTOS_ENTER_CRITICAL：下半部泵的出队要跟 IRQ 入队互斥 */
 #include <stdarg.h>
@@ -53,6 +54,8 @@ static void ldrv_debugfs_clear_all(void);
 static int32 ldrv_str_prefix(const char *name, const char *prefix, uint32 plen);
 /* dmaengine 的引擎/描述符表在 reset() 里清空（全局表，不属于任何设备）。 */
 static void ldrv_dmaeng_clear_all(void);
+/* I2C 的适配器/客户端/驱动表同理（第十三节）。 */
+void arkrtos_ldrv_i2c_reset(void);
 
 /* ============================================================
  * 一、控制台：printf 与钩子
@@ -494,6 +497,7 @@ int32 arkrtos_ldrv_reset(void)
     ldrv_sysfs_forced_clear();
     ldrv_debugfs_clear_all();
     ldrv_dmaeng_clear_all();
+    arkrtos_ldrv_i2c_reset();
     return ARKRTOS_LDRV_OK;
 }
 
@@ -6082,6 +6086,689 @@ uint32 arkrtos_ldrv_dmaengine_pending(uint32 chan)
         return 0u;
     }
     return s_dma_state[chan].q_count;
+}
+
+/* ============================================================
+ * 十三、I2C：适配器/客户端表、驱动匹配、传输派发、SMBus 助手
+ *
+ *          Linux 里这一层是 `drivers/i2c/i2c-core-base.c` 的骨架。驱动侧看到
+ *          的东西一样：`i2c_driver` + `probe(client)` + `i2c_transfer()` /
+ *          `i2c_smbus_read_*()`。控制器（寄存器、时钟分频、重复起始）是板级，
+ *          本层只认 `algo->master_xfer()`。
+ *
+ *          本层没有的东西（都写进 <linux/i2c.h> 的"有意差异"里）：
+ *          没有等待队列（重入回 -EBUSY）、没有 mux/atr、没有 10 位地址、
+ *          没有 SMBus 协议族全表、没有设备树实例化。
+ * ============================================================ */
+
+/* 适配器槽：`s_i2c_busy[]` 与它同下标，按槽而不是按指针记"在途" ——
+ * 适配器注销后同一下标立刻可以重登记，陈旧标志会拦错人。 */
+static struct i2c_adapter *s_i2c_adap[ARK_LDRV_I2C_ADAPTER_MAX];
+static uint32 s_i2c_adap_used;
+static uint8  s_i2c_busy[ARK_LDRV_I2C_ADAPTER_MAX];
+
+/* 客户端对象本身放在静态池里，不从 4 KB 的 arena 里切：一个 `struct device`
+ * 带着 8 张 devres 记账表（≈600 B），8 个客户端就要 5 KB —— 那是 arena 的
+ * 1.2 倍。池大小由 `ARK_LDRV_I2C_CLIENT_MAX` 决定，板级可以调小。 */
+static struct i2c_client  s_i2c_cli_pool[ARK_LDRV_I2C_CLIENT_MAX];
+static struct i2c_client *s_i2c_cli[ARK_LDRV_I2C_CLIENT_MAX];
+static uint32 s_i2c_cli_used;
+
+static void *ldrv_memset0(void *dst, uint32 n)
+{
+    uint8 *p = (uint8 *)dst;
+    uint32 i;
+
+    for (i = 0u; i < n; i++) {
+        p[i] = 0u;
+    }
+    return dst;
+}
+
+static struct i2c_driver *s_i2c_drv[ARK_LDRV_I2C_DRIVER_MAX];
+static uint32 s_i2c_drv_used;
+
+static arkrtos_ldrv_i2c_stats_t s_i2c_stats;
+
+/* 槽号查适配器。返回 -1 = 没登记（不是本层的适配器、或已注销）。 */
+static int32 ldrv_i2c_adap_slot(const struct i2c_adapter *adap)
+{
+    uint32 i;
+
+    if (!adap || adap->registered == 0u) {
+        return -1;
+    }
+    for (i = 0u; i < s_i2c_adap_used; i++) {
+        if (s_i2c_adap[i] == adap) {
+            return (int32)i;
+        }
+    }
+    return -1;
+}
+
+/* 客户端槽号。按指针查，不按地址 —— 同一个地址在不同适配器上是两个客户端。 */
+static int32 ldrv_i2c_cli_slot(const struct i2c_client *cli)
+{
+    uint32 i;
+
+    if (!cli || cli->registered == 0u) {
+        return -1;
+    }
+    for (i = 0u; i < s_i2c_cli_used; i++) {
+        if (s_i2c_cli[i] == cli) {
+            return (int32)i;
+        }
+    }
+    return -1;
+}
+
+/* 从定长表里摘掉第 idx 项（保持顺序：门禁读数按登记顺序打印）。 */
+static void ldrv_i2c_pop(void **tab, uint32 *used, uint32 idx)
+{
+    uint32 i;
+
+    for (i = idx + 1u; i < *used; i++) {
+        tab[i - 1u] = tab[i];
+    }
+    (*used)--;
+    tab[*used] = (void *)0;
+}
+
+static int ldrv_i2c_name_ok(const char *name)
+{
+    uint32 n = 0u;
+
+    if (!name || name[0] == '\0') {
+        return 0;
+    }
+    while (name[n] != '\0') {
+        n++;
+        if (n >= 20u) {
+            return 0;   /* 超 `i2c_client.name` 的定长缓冲：拒绝，不截断 */
+        }
+    }
+    return 1;
+}
+
+/* 驱动与客户端的匹配：compatible 优先（有设备树节点时），再 id_table，
+ * 最后驱动名对客户端名 —— 与 Linux 的 i2c_device_match 同序。 */
+static int ldrv_i2c_match(const struct i2c_client *cli,
+                          const struct i2c_driver *drv)
+{
+    if (!cli || !drv) {
+        return 0;
+    }
+    if (drv->of_match_table && cli->dev.of_node) {
+        if (of_match_device(drv->of_match_table, cli->dev.of_node)) {
+            return 1;
+        }
+    }
+    if (drv->id_table) {
+        uint32 i;
+
+        for (i = 0u; drv->id_table[i].name[0] != '\0'; i++) {
+            if (of_strcmp(drv->id_table[i].name, cli->name) == 0) {
+                return 1;
+            }
+        }
+    }
+    if (drv->name && of_strcmp(drv->name, cli->name) == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+/* 给一个客户端找驱动并 probe。已经认领过的不重复探（同 platform 总线：
+ * 不重复写寄存器）。probe 失败时逆序回卷 devres —— 与 Linux 的
+ * `devres_release_all()` 同一处语义，否则失败路径会漏掉 devm_* 的内存。 */
+static void ldrv_i2c_probe_client(struct i2c_client *cli)
+{
+    uint32 i;
+
+    if (!cli || cli->driver || cli->registered == 0u) {
+        return;
+    }
+    for (i = 0u; i < s_i2c_drv_used; i++) {
+        struct i2c_driver *drv = s_i2c_drv[i];
+        int rc;
+
+        if (!ldrv_i2c_match(cli, drv)) {
+            continue;
+        }
+        rc = drv->probe ? drv->probe(cli) : -ENODEV;
+        if (rc == 0) {
+            cli->driver = drv;
+            s_i2c_stats.probes++;
+        } else {
+            s_i2c_stats.probe_failures++;
+            arkrtos_ldrv_devres_release_all(&cli->dev);
+            arkrtos_ldrv_printf("[i2c] %s@0x%02x: probe failed rc=%d",
+                                cli->name, (uint32)cli->addr, rc);
+        }
+        return;     /* 一个客户端只认一个驱动（Linux 同） */
+    }
+}
+
+static void ldrv_i2c_probe_all(void)
+{
+    uint32 i;
+
+    for (i = 0u; i < s_i2c_cli_used; i++) {
+        ldrv_i2c_probe_client(s_i2c_cli[i]);
+    }
+}
+
+int i2c_add_adapter(struct i2c_adapter *adap)
+{
+    uint32 i;
+
+    if (!adap || !adap->name || !adap->algo) {
+        return -EINVAL;
+    }
+    for (i = 0u; i < s_i2c_adap_used; i++) {
+        if (s_i2c_adap[i] == adap) {
+            return -EBUSY;      /* 同一个适配器登记两次 */
+        }
+        if (s_i2c_adap[i]->nr == adap->nr) {
+            return -EBUSY;      /* 总线号重复：读数会串 */
+        }
+    }
+    if (s_i2c_adap_used >= ARK_LDRV_I2C_ADAPTER_MAX) {
+        return -ENOMEM;
+    }
+    if (!adap->dev.init_name) {
+        adap->dev.init_name = adap->name;
+    }
+    adap->registered = 1u;
+    s_i2c_busy[s_i2c_adap_used] = 0u;
+    s_i2c_adap[s_i2c_adap_used++] = adap;
+    return 0;
+}
+
+int i2c_add_numbered_adapter(struct i2c_adapter *adap)
+{
+    /* Linux 的名字区别在"自动分配还是用给定号"；本层只走给定号（见头文件），
+     * 所以两个入口是同一份实现。 */
+    return i2c_add_adapter(adap);
+}
+
+struct i2c_adapter *i2c_get_adapter(int nr)
+{
+    uint32 i;
+
+    for (i = 0u; i < s_i2c_adap_used; i++) {
+        if (s_i2c_adap[i]->registered != 0u && (int)s_i2c_adap[i]->nr == nr) {
+            return s_i2c_adap[i];
+        }
+    }
+    return NULL;
+}
+
+void i2c_del_adapter(struct i2c_adapter *adap)
+{
+    int32 slot = ldrv_i2c_adap_slot(adap);
+    uint32 i;
+
+    if (slot < 0) {
+        return;
+    }
+    /* 还有客户端挂着就不许摘：Linux 会先 unregister 子设备，本层把这件事
+     * 交回调用方，并如实回 -EBUSY（返回值体现在账本的 bad 计数上）。 */
+    for (i = 0u; i < s_i2c_cli_used; i++) {
+        if (s_i2c_cli[i]->adapter == adap) {
+            s_i2c_stats.bad_msg++;
+            arkrtos_ldrv_printf("[i2c] %s: del refused, clients still attached",
+                                adap->name);
+            return;
+        }
+    }
+    adap->registered = 0u;
+    s_i2c_busy[slot] = 0u;
+    ldrv_i2c_pop((void **)s_i2c_adap, &s_i2c_adap_used, (uint32)slot);
+    /* busy 标志数组按槽压缩：与 s_i2c_adap 同步搬一次。 */
+    for (i = (uint32)slot; i < s_i2c_adap_used; i++) {
+        s_i2c_busy[i] = s_i2c_busy[i + 1u];
+    }
+    s_i2c_busy[s_i2c_adap_used] = 0u;
+}
+
+int i2c_register_driver(struct i2c_driver *drv)
+{
+    uint32 i;
+
+    if (!drv || !drv->probe) {
+        return -EINVAL;
+    }
+    for (i = 0u; i < s_i2c_drv_used; i++) {
+        if (s_i2c_drv[i] == drv) {
+            return -EBUSY;
+        }
+    }
+    if (s_i2c_drv_used >= ARK_LDRV_I2C_DRIVER_MAX) {
+        return -ENOMEM;
+    }
+    s_i2c_drv[s_i2c_drv_used++] = drv;
+    /* 驱动晚于客户端登记是常态（Linux 同）：登记完立刻认领一轮。 */
+    ldrv_i2c_probe_all();
+    return 0;
+}
+
+void i2c_del_driver(struct i2c_driver *drv)
+{
+    uint32 i;
+
+    if (!drv) {
+        return;
+    }
+    for (i = 0u; i < s_i2c_drv_used; i++) {
+        if (s_i2c_drv[i] == drv) {
+            uint32 j;
+
+            /* 先解绑它认领的客户端：remove 回调 + devres 回卷，客户端留在
+             * 表上等下一个驱动（Linux 的 `i2c_unbind_device` 同口径）。 */
+            for (j = 0u; j < s_i2c_cli_used; j++) {
+                struct i2c_client *cli = s_i2c_cli[j];
+
+                if (cli->driver != drv) {
+                    continue;
+                }
+                if (drv->remove) {
+                    drv->remove(cli);
+                }
+                arkrtos_ldrv_devres_release_all(&cli->dev);
+                cli->driver = (struct i2c_driver *)0;
+                cli->dev.driver_data = (void *)0;
+            }
+            ldrv_i2c_pop((void **)s_i2c_drv, &s_i2c_drv_used, i);
+            return;
+        }
+    }
+}
+
+struct i2c_client *i2c_new_device(struct i2c_adapter *adap,
+                                  const struct i2c_board_info *info)
+{
+    struct i2c_client *cli;
+    uint32 i;
+    uint32 n;
+
+    if (ldrv_i2c_adap_slot(adap) < 0 || !info || !ldrv_i2c_name_ok(info->type)) {
+        s_i2c_stats.bad_msg++;
+        return (struct i2c_client *)0;
+    }
+    if ((info->addr < I2C_MIN_ADDR) || (info->addr > I2C_MAX_ADDR)) {
+        s_i2c_stats.bad_msg++;
+        return (struct i2c_client *)0;
+    }
+    for (i = 0u; i < s_i2c_cli_used; i++) {
+        if ((s_i2c_cli[i]->adapter == adap) && (s_i2c_cli[i]->addr == info->addr)) {
+            s_i2c_stats.addr_conflict++;
+            return (struct i2c_client *)0;
+        }
+    }
+    if (s_i2c_cli_used >= ARK_LDRV_I2C_CLIENT_MAX) {
+        return (struct i2c_client *)0;
+    }
+    cli = (struct i2c_client *)0;
+    for (i = 0u; i < ARK_LDRV_I2C_CLIENT_MAX; i++) {
+        uint32 j;
+        uint32 taken = 0u;
+
+        for (j = 0u; j < s_i2c_cli_used; j++) {
+            if (s_i2c_cli[j] == &s_i2c_cli_pool[i]) {
+                taken = 1u;
+                break;
+            }
+        }
+        if (taken == 0u) {
+            cli = &s_i2c_cli_pool[i];
+            break;
+        }
+    }
+    if (!cli) {
+        return (struct i2c_client *)0;
+    }
+    ldrv_memset0(cli, (uint32)sizeof(*cli));
+    n = 0u;
+    cli->addr = info->addr;
+    cli->adapter = adap;
+    for (n = 0u; info->type[n] != '\0'; n++) {
+        cli->name[n] = info->type[n];
+    }
+    cli->name[n] = '\0';
+    cli->dev.init_name = cli->name;
+    cli->dev.of_node = info->of_node;
+    cli->registered = 1u;
+    s_i2c_cli[s_i2c_cli_used++] = cli;
+    ldrv_i2c_probe_client(cli);
+    return cli;
+}
+
+void i2c_unregister_device(struct i2c_client *cli)
+{
+    int32 slot = ldrv_i2c_cli_slot(cli);
+
+    if (slot < 0) {
+        return;
+    }
+    if (cli->driver) {
+        if (cli->driver->remove) {
+            cli->driver->remove(cli);
+        }
+        cli->driver = (struct i2c_driver *)0;
+    }
+    /* devres 必须先回卷再还内存：devm_* 的指针都落在这块客户端里/由它记账。 */
+    arkrtos_ldrv_devres_release_all(&cli->dev);
+    ldrv_i2c_pop((void **)s_i2c_cli, &s_i2c_cli_used, (uint32)slot);
+    /* 池里的对象不清零：reset()/下一次 i2c_new_device() 会整块清。只把
+     * 「这个槽不再有效」的两个判据写清楚（registered == 0 就查不到）。 */
+    cli->registered = 0u;
+    cli->adapter = (struct i2c_adapter *)0;
+}
+
+/* 参数检查：一帧都还没发就拒掉的错误都记 `bad_msg`；"控制器/适配器不在"
+ * 记 `no_adapter`。两者分开，门禁才能区分"驱动写错参数"和"板级没登记"。 */
+static int ldrv_i2c_check_msgs(const struct i2c_msg *msgs, int num)
+{
+    int i;
+
+    if (!msgs || (num <= 0)) {
+        return -EINVAL;
+    }
+    for (i = 0; i < num; i++) {
+        const struct i2c_msg *m = &msgs[i];
+
+        if (m->flags & I2C_M_TEN) {
+            return -EOPNOTSUPP;
+        }
+        if ((m->addr < I2C_MIN_ADDR) || (m->addr > I2C_MAX_ADDR)) {
+            return -EINVAL;
+        }
+        if (!m->buf || (m->len == 0u)) {
+            return -EINVAL;
+        }
+    }
+    return 0;
+}
+
+int i2c_transfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
+{
+    int32 slot = ldrv_i2c_adap_slot(adap);
+    int rc;
+
+    if (slot < 0) {
+        s_i2c_stats.no_adapter++;
+        return -ENODEV;
+    }
+    rc = ldrv_i2c_check_msgs(msgs, num);
+    if (rc != 0) {
+        s_i2c_stats.bad_msg++;
+        return rc;
+    }
+    if (!adap->algo || !adap->algo->master_xfer) {
+        s_i2c_stats.no_adapter++;
+        return -EOPNOTSUPP;
+    }
+    if (s_i2c_busy[slot] != 0u) {
+        s_i2c_stats.busy++;
+        return -EBUSY;      /* 重入：控制器状态机只有一份 */
+    }
+    s_i2c_busy[slot] = 1u;
+    rc = adap->algo->master_xfer(adap, msgs, num);
+    s_i2c_busy[slot] = 0u;
+
+    if (rc == num) {
+        s_i2c_stats.transfers++;
+        s_i2c_stats.msgs += (uint32)num;
+        return num;
+    }
+    /* 控制器返回 0 或部分完成都算错误：返回 0 会让调用方把"没发出去"当成功
+     * （Linux 的约定是返回 num 才算全部成功）。 */
+    s_i2c_stats.xfer_errors++;
+    return (rc < 0) ? rc : -EIO;
+}
+
+int i2c_master_send(const struct i2c_client *client, const char *buf, int count)
+{
+    struct i2c_msg msg;
+    int rc;
+
+    if (!client || !buf || (count <= 0)) {
+        s_i2c_stats.bad_msg++;
+        return -EINVAL;
+    }
+    msg.addr = client->addr;
+    msg.flags = 0u;
+    msg.len = (u16)((count > 0xFFFF) ? 0xFFFF : count);
+    msg.buf = (u8 *)buf;
+    rc = i2c_transfer(client->adapter, &msg, 1);
+    return (rc == 1) ? msg.len : rc;
+}
+
+int i2c_master_recv(const struct i2c_client *client, char *buf, int count)
+{
+    struct i2c_msg msg;
+    int rc;
+
+    if (!client || !buf || (count <= 0)) {
+        s_i2c_stats.bad_msg++;
+        return -EINVAL;
+    }
+    msg.addr = client->addr;
+    msg.flags = I2C_M_RD;
+    msg.len = (u16)((count > 0xFFFF) ? 0xFFFF : count);
+    msg.buf = (u8 *)buf;
+    rc = i2c_transfer(client->adapter, &msg, 1);
+    return (rc == 1) ? msg.len : rc;
+}
+
+/* ------------------------------------------------------------
+ * SMBus 助手：全部用 `i2c_transfer()` 拼消息。Linux 有控制器的 `smbus_xfer`
+ * 快路径，本层的控制器不实现它 —— 拼消息是 ABI 层面等价的（SMBus 读寄存器
+ * = 写命令 + 重复起始 + 读 1/2 字节），代价只是多两条消息。
+ * ------------------------------------------------------------ */
+
+static s32 ldrv_i2c_smbus_transfer(const struct i2c_client *client,
+                                   struct i2c_msg *msgs, int num, int out_len)
+{
+    int rc;
+
+    if (!client || !client->adapter) {
+        s_i2c_stats.bad_msg++;
+        return -EINVAL;
+    }
+    s_i2c_stats.smbus++;
+    rc = i2c_transfer(client->adapter, msgs, num);
+    return (rc == num) ? out_len : (s32)rc;
+}
+
+s32 i2c_smbus_read_byte(const struct i2c_client *client)
+{
+    struct i2c_msg msg;
+    u8 val = 0u;
+
+    if (!client) {
+        s_i2c_stats.bad_msg++;
+        return -EINVAL;
+    }
+    msg.addr = client->addr;
+    msg.flags = I2C_M_RD;
+    msg.len = 1u;
+    msg.buf = &val;
+    {
+        s32 rc = ldrv_i2c_smbus_transfer(client, &msg, 1, 0);
+
+        if (rc < 0) {
+            return rc;
+        }
+    }
+    return (s32)val;
+}
+
+s32 i2c_smbus_write_byte(const struct i2c_client *client, u8 value)
+{
+    struct i2c_msg msg;
+    u8 buf[1];
+
+    if (!client) {
+        s_i2c_stats.bad_msg++;
+        return -EINVAL;
+    }
+    buf[0] = value;
+    msg.addr = client->addr;
+    msg.flags = 0u;
+    msg.len = 1u;
+    msg.buf = buf;
+    return ldrv_i2c_smbus_transfer(client, &msg, 1, 0);
+}
+
+s32 i2c_smbus_read_byte_data(const struct i2c_client *client, u8 command)
+{
+    struct i2c_msg msgs[2];
+    u8 val = 0u;
+
+    if (!client) {
+        s_i2c_stats.bad_msg++;
+        return -EINVAL;
+    }
+    msgs[0].addr = client->addr;
+    msgs[0].flags = 0u;
+    msgs[0].len = 1u;
+    msgs[0].buf = (u8 *)&command;
+    msgs[1].addr = client->addr;
+    msgs[1].flags = I2C_M_RD;
+    msgs[1].len = 1u;
+    msgs[1].buf = &val;
+    {
+        s32 rc = ldrv_i2c_smbus_transfer(client, msgs, 2, 0);
+
+        if (rc < 0) {
+            return rc;
+        }
+    }
+    return (s32)val;
+}
+
+s32 i2c_smbus_write_byte_data(const struct i2c_client *client, u8 command, u8 value)
+{
+    struct i2c_msg msg;
+    u8 buf[2];
+
+    if (!client) {
+        s_i2c_stats.bad_msg++;
+        return -EINVAL;
+    }
+    buf[0] = command;
+    buf[1] = value;
+    msg.addr = client->addr;
+    msg.flags = 0u;
+    msg.len = 2u;
+    msg.buf = buf;
+    return ldrv_i2c_smbus_transfer(client, &msg, 1, 0);
+}
+
+s32 i2c_smbus_read_word_data(const struct i2c_client *client, u8 command)
+{
+    struct i2c_msg msgs[2];
+    u8 val[2];
+
+    val[0] = 0u;
+    val[1] = 0u;
+    if (!client) {
+        s_i2c_stats.bad_msg++;
+        return -EINVAL;
+    }
+    msgs[0].addr = client->addr;
+    msgs[0].flags = 0u;
+    msgs[0].len = 1u;
+    msgs[0].buf = (u8 *)&command;
+    msgs[1].addr = client->addr;
+    msgs[1].flags = I2C_M_RD;
+    msgs[1].len = 2u;
+    msgs[1].buf = val;
+    {
+        s32 rc = ldrv_i2c_smbus_transfer(client, msgs, 2, 0);
+
+        if (rc < 0) {
+            return rc;
+        }
+    }
+    return (s32)((u16)val[0] | ((u16)val[1] << 8));
+}
+
+s32 i2c_smbus_write_word_data(const struct i2c_client *client, u8 command, u16 value)
+{
+    struct i2c_msg msg;
+    u8 buf[3];
+
+    if (!client) {
+        s_i2c_stats.bad_msg++;
+        return -EINVAL;
+    }
+    buf[0] = command;
+    buf[1] = (u8)(value & 0xFFu);
+    buf[2] = (u8)((value >> 8) & 0xFFu);
+    msg.addr = client->addr;
+    msg.flags = 0u;
+    msg.len = 3u;
+    msg.buf = buf;
+    return ldrv_i2c_smbus_transfer(client, &msg, 1, 0);
+}
+
+s32 i2c_smbus_read_word_swapped(const struct i2c_client *client, u8 command)
+{
+    s32 v = i2c_smbus_read_word_data(client, command);
+
+    if (v < 0) {
+        return v;
+    }
+    /* 12 位温度这类寄存器在设备里是**大端**，而 SMBus word 线上是低字节先。 */
+    return (s32)(((((u32)v & 0xFFu) << 8) | (((u32)v >> 8) & 0xFFu)));
+}
+
+s32 i2c_smbus_write_word_swapped(const struct i2c_client *client, u8 command, u16 value)
+{
+    return i2c_smbus_write_word_data(client, command,
+                                     (u16)(((value & 0xFFu) << 8) | ((value >> 8) & 0xFFu)));
+}
+
+int32 arkrtos_ldrv_i2c_stats(arkrtos_ldrv_i2c_stats_t *out)
+{
+    if (!out) {
+        return ARKRTOS_LDRV_ERR_PARAM;
+    }
+    *out = s_i2c_stats;
+    /* 三个"当前数量"每次现算：它们是表长，不是累计值 —— 统计结构体里放一份
+     * 就得在每个登记/注销点手动维护，漏一处读数就会说谎。 */
+    out->adapters = s_i2c_adap_used;
+    out->clients = s_i2c_cli_used;
+    out->drivers = s_i2c_drv_used;
+    return ARKRTOS_LDRV_OK;
+}
+
+void arkrtos_ldrv_i2c_reset(void)
+{
+    uint32 i;
+
+    for (i = 0u; i < ARK_LDRV_I2C_ADAPTER_MAX; i++) {
+        if (s_i2c_adap[i]) {
+            s_i2c_adap[i]->registered = 0u;
+        }
+        s_i2c_adap[i] = (struct i2c_adapter *)0;
+        s_i2c_busy[i] = 0u;
+    }
+    for (i = 0u; i < ARK_LDRV_I2C_CLIENT_MAX; i++) {
+        s_i2c_cli[i] = (struct i2c_client *)0;
+    }
+    for (i = 0u; i < ARK_LDRV_I2C_DRIVER_MAX; i++) {
+        s_i2c_drv[i] = (struct i2c_driver *)0;
+    }
+    s_i2c_adap_used = 0u;
+    s_i2c_cli_used = 0u;
+    s_i2c_drv_used = 0u;
+    for (i = 0u; i < (uint32)sizeof(s_i2c_stats); i++) {
+        ((uint8 *)&s_i2c_stats)[i] = 0u;
+    }
 }
 
 #endif /* ARKRTOS_USE_LINUX_DRV */

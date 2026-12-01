@@ -454,6 +454,64 @@ int32  arkrtos_ldrv_dmaengine_stats(arkrtos_ldrv_dmaengine_stats_t *out);
 /* 该引擎通道上排队（含在途）的描述符数；越界返回 0。 */
 uint32 arkrtos_ldrv_dmaengine_pending(uint32 chan);
 
+/* ============================================================
+ * I2C 总线框架（**内核侧**，控制器在板级）
+ * @details 框架部分（适配器/客户端表、驱动匹配、传输派发、SMBus 助手）在
+ *          shim 里；**控制器**是板级 —— 寄存器、时钟分频、重复起始、中断都
+ *          是芯片而不是本层。板级只做三步：
+ *
+ *              static struct i2c_adapter my_adap = { ... };
+ *              static const struct i2c_algorithm my_algo = { my_xfer, my_func };
+ *              i2c_add_adapter(&my_adap);          // nr 由板级填
+ *
+ *          没有登记适配器时 `i2c_transfer()` 一律 `-ENODEV`；没有
+ *          `master_xfer` 时 `-EOPNOTSUPP` —— 响亮的失败，不假装能读。
+ *
+ *          约定：`master_xfer(adap, msgs, num)` 返回**已传消息数**（Linux
+ *          同口径），失败返回负 errno；同一适配器上传输是串行的（重入回
+ *          `-EBUSY`，本层没有等待队列）。`i2c_transfer()` 成功返回 num，
+ *          失败返回负 errno。
+ *
+ *          客户端由板级 `i2c_new_device()` 显式建（本层不做设备树实例化）；
+ *          驱动登记或客户端登记都会触发一轮匹配，probe 失败的客户端会
+ *          逆序回卷 devres 并计入账本。
+ * ============================================================ */
+
+#ifndef ARK_LDRV_I2C_ADAPTER_MAX
+#define ARK_LDRV_I2C_ADAPTER_MAX 4
+#endif
+#ifndef ARK_LDRV_I2C_CLIENT_MAX
+#define ARK_LDRV_I2C_CLIENT_MAX  8
+#endif
+#ifndef ARK_LDRV_I2C_DRIVER_MAX
+#define ARK_LDRV_I2C_DRIVER_MAX  4
+#endif
+
+/* 账本：每一条都是「驱动/控制器写错了」的证据，不是装饰。前三条是**当前**
+ * 登记在案的数量（不是累计），其余是累计次数。 */
+typedef struct {
+    uint32 adapters;        /* 当前已登记的适配器数 */
+    uint32 clients;         /* 当前已登记的客户端数 */
+    uint32 drivers;         /* 当前已登记的 i2c_driver 数 */
+    uint32 transfers;       /* i2c_transfer 成功次数 */
+    uint32 msgs;            /* 成功传出去的消息总条数 */
+    uint32 xfer_errors;     /* 控制器 master_xfer 返回负值/0 的次数 */
+    uint32 bad_msg;         /* 参数检查拒绝次数（空指针/len 0/地址越界/10 位） */
+    uint32 no_adapter;      /* 适配器没登记 / 没有 master_xfer 的次数 */
+    uint32 busy;            /* 同一适配器传输重入被拒次数 */
+    uint32 addr_conflict;   /* 同总线重复地址被拒次数 */
+    uint32 probes;          /* 客户端 probe 成功次数 */
+    uint32 probe_failures;  /* 客户端 probe 返回非 0 次数 */
+    uint32 smbus;           /* SMBus 助手发起的传输次数 */
+} arkrtos_ldrv_i2c_stats_t;
+
+int32 arkrtos_ldrv_i2c_stats(arkrtos_ldrv_i2c_stats_t *out);
+
+/* reset() 内部调用：清空适配器/客户端/驱动三张表与账本（与 dmaengine 同
+ * 口径——一次登记对应一本账）。不对外承诺幂等，只允许在测试里没有任何
+ * 客户端在用的时候调。 */
+void  arkrtos_ldrv_i2c_reset(void);
+
 #ifdef __cplusplus
 }
 #endif

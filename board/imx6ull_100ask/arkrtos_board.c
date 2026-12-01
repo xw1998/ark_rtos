@@ -157,7 +157,8 @@ void arkrtos_port_board_init(void)
 /* ============================================================
  * 板载设备注册
  * @details 设备框架本身是内核必编的一部分（arkrtos_dev_module_init 无条件调用）。
- *          本档在 ARKRTOS_USE_LINUX_DRV = 1 时把 5 个 GPIO 控制器登记到
+ *          本档在 ARKRTOS_USE_LINUX_DRV = 1 时把 5 个 GPIO 控制器与 1 个 I2C
+*          控制器（I2C1）登记到
  *          platform 总线（驱动的 `of_match_table` 按 compatible 匹配），并登记
  *          一个"必须探测失败"的负向设备证明 devres 回卷；关档时这里仍是空桩。
  * ============================================================ */
@@ -192,6 +193,20 @@ static const char *const s_ldrv_gpio_node_name[IMX6UL_GPIO_NUM] = {
 static const char *const s_ldrv_gpio_dev_name[IMX6UL_GPIO_NUM] = {
     "imx6ul-gpio.0", "imx6ul-gpio.1", "imx6ul-gpio.2", "imx6ul-gpio.3", "imx6ul-gpio.4",
 };
+
+/* i.MX6UL I2C1：基址 0x021A0000，寄存器窗口 RM 第 55 章给出 0x14 字节
+ * （IADR..I2DR），这里按 4 KiB 页向下取整登记（与 GPIO 的粒度一致，避免为
+ * 一个控制器单独破例）。QEMU 的 `mcimx6ul-evk` 有 imx.i2c 模型，挂在
+ * `i2c-bus.0` 上；从设备（tmp105）由 QEMU 命令行 `-device` 挂，不在这里。 */
+#define IMX6UL_I2C1_BASE        0x021A0000u
+#define IMX6UL_I2C_REG_BYTES    0x1000u
+
+/* 注意：**不放中断资源**。本档的 I2C 控制器驱动是轮询实现（见
+ * drvi2c_imx.c 文件头），没有中断路径；登记一个可能不准的中断号只会让
+ * 「资源有、用不上」变成假象。要上板的档再补 IRQ 与驱动里的中断版。 */
+static struct resource        s_ldrv_i2c_res;
+static struct device_node     s_ldrv_i2c_np;
+static struct platform_device s_ldrv_i2c_dev;
 
 /* 负向设备：compatible 命中负向驱动，probe 里先 devm_kzalloc(32) 再返回 -EIO。
  * 门禁据此核对两件事：失败计数 +1、devres 逆序回卷（heap_used 回到 0）。 */
@@ -245,6 +260,28 @@ void arkrtos_dev_board_init(void)
          * 这样"登记了几个、探测成功几个"是两个可分别对账的读数。 */
         (void)platform_device_register(&s_ldrv_gpio_dev[i]);
     }
+
+    s_ldrv_i2c_res.start = (arkrtos_uptr_t)IMX6UL_I2C1_BASE;
+    s_ldrv_i2c_res.end   =
+        (arkrtos_uptr_t)(IMX6UL_I2C1_BASE + IMX6UL_I2C_REG_BYTES - 1u);
+    s_ldrv_i2c_res.name  = "imx6ul-i2c.0";
+    s_ldrv_i2c_res.flags = IORESOURCE_MEM;
+
+    s_ldrv_i2c_np.name       = "i2c@21a0000";
+    s_ldrv_i2c_np.compatible = "fsl,imx6ul-i2c";
+    s_ldrv_i2c_np.props      = 0;
+    s_ldrv_i2c_np.nprops     = 0u;
+    s_ldrv_i2c_np.id         = 0u;
+
+    s_ldrv_i2c_dev.name          = "imx6ul-i2c";
+    s_ldrv_i2c_dev.id            = 0;
+    s_ldrv_i2c_dev.dev.init_name = "imx6ul-i2c.0";
+    s_ldrv_i2c_dev.dev.of_node   = &s_ldrv_i2c_np;
+    s_ldrv_i2c_dev.resource      = &s_ldrv_i2c_res;
+    s_ldrv_i2c_dev.num_resources = 1u;
+    s_ldrv_i2c_dev.platform_data = 0;
+    s_ldrv_i2c_dev.probed        = 0u;
+    (void)platform_device_register(&s_ldrv_i2c_dev);
 
     s_ldrv_fail_dev.name          = "ark-ldrv-probe-fail";
     s_ldrv_fail_dev.id            = 0;
