@@ -58,6 +58,7 @@
 #include <linux/clk.h>
 #include <linux/sysfs.h>
 #include <linux/debugfs.h>
+#include <linux/dmaengine.h>
 
 /* 内核中断账本用到的临界区：宿主上是空的（单线程） */
 uint32 arkrtos_port_enter_critical(void) { return 0u; }
@@ -3323,6 +3324,405 @@ static void test_debugfs(void)
     CK_EQ(st.created, 0u, "stats reset");
 }
 
+/* ------------------------------------------------------------------
+ * 十七、dmaengine：描述符 / 提交 / 完成 / terminate
+ * ------------------------------------------------------------------ */
+
+static uint32 s_da_starts;
+static uint32 s_da_stops;
+static uint32 s_da_configs;
+static int32  s_da_fail_next;
+static uint32 s_da_cb_count;
+static arkrtos_ldrv_dma_slave_cfg_t s_da_cfg;
+static struct dma_async_tx_descriptor *s_da_spare;
+
+static void da_cb(void *param)
+{
+    uint32 *p = (uint32 *)param;
+
+    s_da_cb_count++;
+    if (p) {
+        (*p)++;
+    }
+}
+
+/* 同步引擎：设备地址按恒等映射当 CPU 指针用；干完活立刻回报完成。 */
+static int32 da_start(uint32 chan, uint32 cookie,
+                      const arkrtos_ldrv_dma_xfer_t *x)
+{
+    s_da_starts++;
+    if (s_da_fail_next > 0) {
+        s_da_fail_next--;
+        return -EIO;
+    }
+    if (x->kind == 0) {
+        if (x->len > 0u) {
+            memcpy((void *)x->dst, (const void *)x->src, (size_t)x->len);
+        }
+    } else {
+        struct scatterlist *sg = x->sgl;
+        /* slave_sg 的方向/设备地址不在描述符里，来自 slave_config —— 板级
+         * 引擎必须自己记住它（框架层不认识总线语义）。 */
+        arkrtos_uptr_t dst_addr = x->dst;
+        uint32 i;
+        uint32 off = 0u;
+
+        if (dst_addr == (arkrtos_uptr_t)0) {
+            dst_addr = (arkrtos_uptr_t)s_da_cfg.dst_addr;
+        }
+        for (i = 0u; (i < x->sg_len) && sg; i++) {
+            uint32 n = sg->length;
+
+            if (n > 0u) {
+                memcpy((uint8 *)(void *)dst_addr + off, sg_virt(sg), (size_t)n);
+            }
+            off += n;
+            sg = sg_next(sg);
+        }
+    }
+    arkrtos_ldrv_dmaengine_complete(chan, cookie, 0u);
+    return 0;
+}
+
+static int32 da_stop(uint32 chan)
+{
+    (void)chan;
+    s_da_stops++;
+    return 0;
+}
+
+static int32 da_config(uint32 chan, const arkrtos_ldrv_dma_slave_cfg_t *cfg)
+{
+    (void)chan;
+    s_da_cfg = *cfg;
+    s_da_configs++;
+    return 0;
+}
+
+/* 异步引擎：start 只记住"在跑哪一笔"，由用例自己调 complete 回报。 */
+static uint32 s_da_async_chan;
+static uint32 s_da_async_cookie;
+
+static int32 da_async_start(uint32 chan, uint32 cookie,
+                            const arkrtos_ldrv_dma_xfer_t *x)
+{
+    (void)x;
+    s_da_starts++;
+    if (s_da_fail_next > 0) {
+        s_da_fail_next--;
+        return -EIO;
+    }
+    s_da_async_chan = chan;
+    s_da_async_cookie = cookie;
+    return 0;
+}
+
+static const struct arkrtos_ldrv_dmaengine_ops s_da_sync_ops = {
+    da_start, da_stop, da_config
+};
+
+static const struct arkrtos_ldrv_dmaengine_ops s_da_async_ops = {
+    da_async_start, da_stop, (int32 (*)(uint32,
+        const arkrtos_ldrv_dma_slave_cfg_t *))0
+};
+
+static void test_dmaengine(void)
+{
+    struct dma_chan *c0;
+    struct dma_chan *c1;
+    struct dma_chan *c2;
+    struct dma_async_tx_descriptor *tx;
+    struct dma_tx_state txs;
+    struct dma_slave_config cfg;
+    arkrtos_ldrv_dmaengine_stats_t st;
+    uint8 src[8];
+    uint8 dst[16];
+    uint32 cb_arg = 0u;
+    dma_cookie_t cookie = 0;
+    dma_cookie_t cookie1 = 0;
+    dma_cookie_t cookie2 = 0;
+    struct scatterlist sg[2];
+    static uint8 sga[3];
+    static uint8 sgb[3];
+    uint32 i;
+
+    s_da_starts = 0u;
+    s_da_stops = 0u;
+    s_da_configs = 0u;
+    s_da_fail_next = 0;
+    s_da_cb_count = 0u;
+    s_da_spare = (struct dma_async_tx_descriptor *)0;
+    /* --- ① 没有引擎：响亮失败，不假装有通道 --- */
+    c0 = dma_request_chan((struct device *)0, (const char *)0);
+    ck(IS_ERR(c0) && (PTR_ERR(c0) == -ENODEV), "no engine -> ERR_PTR(-ENODEV)");
+    CK_EQ(arkrtos_ldrv_dmaengine_stats(&st), 0, "stats readable");
+    CK_EQ(st.no_engine, 1u, "stats: no-engine request counted");
+    CK_EQ(arkrtos_ldrv_dmaengine_set_engine("x", ARK_LDRV_DMA_CH_MAX + 1u,
+                                            &s_da_sync_ops),
+          ARKRTOS_LDRV_ERR_PARAM, "too many channels rejected");
+    CK_EQ(arkrtos_ldrv_dmaengine_set_engine("x", 0u, &s_da_sync_ops),
+          ARKRTOS_LDRV_OK, "channels == 0 means unregister");
+    arkrtos_ldrv_dmaengine_complete(0u, 1u, 0u);
+    CK_EQ(arkrtos_ldrv_dmaengine_stats(&st), 0, "stats after unregister");
+    CK_EQ(st.stray_complete, 1u, "completion with no engine is stray");
+    CK_EQ(st.no_engine, 0u, "unregister resets the ledger");
+    /* --- ② 登记引擎与取通道 --- */
+    CK_EQ(arkrtos_ldrv_dmaengine_set_engine("dma0", 2u, &s_da_sync_ops),
+          ARKRTOS_LDRV_OK, "register engine");
+    c0 = dma_request_chan((struct device *)0, "dma0");
+    ck(!IS_ERR(c0), "request by name");
+    c1 = dma_request_slave_channel((struct device *)0, (const char *)0);
+    ck(!IS_ERR(c1), "second channel, NULL name matches any");
+    ck(c0 != c1, "channels are exclusive");
+    c2 = dma_request_chan((struct device *)0, (const char *)0);
+    ck(IS_ERR(c2) && (PTR_ERR(c2) == -ENODEV), "no free channel -> -ENODEV");
+    c2 = dma_request_chan((struct device *)0, "dma1");
+    ck(IS_ERR(c2) && (PTR_ERR(c2) == -ENODEV), "unknown engine name -> -ENODEV");
+    CK_EQ(arkrtos_ldrv_dmaengine_set_engine("dma0", 2u, &s_da_sync_ops),
+          ARKRTOS_LDRV_ERR_STATE, "replacing an engine with busy channels refused");
+    CK_EQ(arkrtos_ldrv_dmaengine_stats(&st), 0, "stats after requests");
+    CK_EQ(st.requests, 2u, "stats: two channels handed out");
+    CK_EQ(st.no_channel, 2u, "stats: two refusals counted");
+    /* --- ③ 从设备配置 --- */
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.direction = DMA_MEM_TO_DEV;
+    cfg.src_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
+    cfg.dst_addr_width = DMA_SLAVE_BUSWIDTH_1_BYTE;
+    cfg.src_maxburst = 4u;
+    cfg.slave_id = 2u;
+    CK_EQ(dmaengine_slave_config(c0, &cfg), 0, "slave config accepted");
+    CK_EQ(s_da_configs, 1u, "board config callback ran once");
+    CK_EQ(dmaengine_slave_config(c0, (struct dma_slave_config *)0), -EINVAL,
+          "NULL config -> -EINVAL");
+    cfg.direction = (enum dma_transfer_direction)7;
+    CK_EQ(dmaengine_slave_config(c0, &cfg), -EINVAL,
+          "invalid direction -> -EINVAL");
+    cfg.direction = DMA_MEM_TO_MEM;
+    cfg.src_addr_width = (enum dma_slave_buswidth)5;
+    CK_EQ(dmaengine_slave_config(c0, &cfg), -EINVAL,
+          "invalid bus width -> -EINVAL");
+    cfg.src_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
+    /* --- ④ 同步 memcpy：提交、启动、完成、状态 --- */
+    for (i = 0u; i < 8u; i++) {
+        src[i] = (uint8)(0x10u + i);
+        dst[i] = 0u;
+    }
+    tx = dmaengine_prep_dma_memcpy(c0, (dma_addr_t)(arkrtos_uptr_t)dst,
+                                   (dma_addr_t)(arkrtos_uptr_t)src, 8u,
+                                   DMA_CTRL_ACK);
+    ck(tx != (struct dma_async_tx_descriptor *)0, "memcpy descriptor prepared");
+    CK_EQ(arkrtos_ldrv_dmaengine_pending(0u), 0u, "pending is 0 before submit");
+    cookie = dmaengine_submit(tx);
+    CK_EQ(cookie, 1, "first cookie is 1");
+    CK_EQ(arkrtos_ldrv_dmaengine_pending(0u), 1u, "pending counts the descriptor");
+    CK_EQ(dmaengine_tx_status(c0, cookie, &txs), DMA_IN_PROGRESS,
+          "submitted but not started -> IN_PROGRESS");
+    CK_EQ(txs.residue, 8u, "in-flight residue is the request length");
+    CK_EQ(txs.used, 1, "tx state: used cookie");
+    CK_EQ(txs.last, 0, "tx state: nothing completed yet");
+    dma_async_issue_pending(c0);
+    CK_EQ(s_da_starts, 1u, "engine start ran once");
+    CK_EQ(dmaengine_tx_status(c0, cookie, &txs), DMA_COMPLETE,
+          "sync engine -> COMPLETE");
+    CK_EQ(txs.last, 1, "tx state: last completed cookie");
+    CK_EQ(txs.residue, 0u, "completed residue is 0");
+    CK_EQ(dst[0], 0x10u, "memcpy first byte");
+    CK_EQ(dst[7], 0x17u, "memcpy last byte");
+    CK_EQ(arkrtos_ldrv_dmaengine_pending(0u), 0u, "queue empty after completion");
+    CK_EQ(s_da_cb_count, 0u, "no DMA_PREP_INTERRUPT -> no callback");
+    /* --- ⑤ 回调只在 DMA_PREP_INTERRUPT 时跑 --- */
+    tx = dmaengine_prep_dma_memcpy(c1, (dma_addr_t)(arkrtos_uptr_t)dst,
+                                   (dma_addr_t)(arkrtos_uptr_t)src, 4u,
+                                   DMA_PREP_INTERRUPT);
+    ck(tx != (struct dma_async_tx_descriptor *)0, "descriptor with INTERRUPT");
+    tx->callback = da_cb;
+    tx->callback_param = &cb_arg;
+    cookie = dmaengine_submit(tx);
+    CK_EQ(cookie, 1, "per-channel cookie numbering");
+    dma_async_issue_pending(c1);
+    CK_EQ(s_da_cb_count, 1u, "DMA_PREP_INTERRUPT -> callback ran");
+    CK_EQ(cb_arg, 1u, "callback param delivered");
+    CK_EQ(s_da_starts, 2u, "second channel used its own start");
+    /* --- ⑥ slave_sg：两段拼到连续缓冲 --- */
+    sga[0] = 0x61u; sga[1] = 0x62u; sga[2] = 0x63u;
+    sgb[0] = 0x71u; sgb[1] = 0x72u; sgb[2] = 0x73u;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.direction = DMA_MEM_TO_MEM;
+    cfg.dst_addr = (arkrtos_uptr_t)dst;
+    CK_EQ(dmaengine_slave_config(c0, &cfg), 0, "sg config accepted");
+    sg_init_table(sg, 2u);
+    sg_set_buf(&sg[0], sga, 3u);
+    sg_set_buf(&sg[1], sgb, 3u);
+    for (i = 0u; i < 8u; i++) {
+        dst[i] = 0u;
+    }
+    tx = dmaengine_prep_slave_sg(c0, sg, 2u, DMA_MEM_TO_MEM, 0ul);
+    ck(tx != (struct dma_async_tx_descriptor *)0, "sg descriptor prepared");
+    cookie1 = dmaengine_submit(tx);
+    CK_EQ(cookie1, 2, "sg uses the same per-channel counter");
+    CK_EQ(dmaengine_tx_status(c0, cookie1, &txs), DMA_IN_PROGRESS,
+          "sg queued -> IN_PROGRESS");
+    CK_EQ(txs.residue, 6u, "sg residue is the sum of segment lengths");
+    dma_async_issue_pending(c0);
+    CK_EQ(dmaengine_tx_status(c0, cookie1, &txs), DMA_COMPLETE, "sg completed");
+    CK_EQ(dst[0], 0x61u, "first segment copied");
+    CK_EQ(dst[2], 0x63u, "first segment tail copied");
+    CK_EQ(dst[3], 0x71u, "second segment starts right after the first");
+    CK_EQ(dst[5], 0x73u, "second segment tail copied");
+    CK_EQ(dst[6], 0x00u, "nothing written past the total length");
+    ck(dmaengine_prep_slave_sg(c0, sg, 0u, DMA_MEM_TO_MEM, 0ul) ==
+       (struct dma_async_tx_descriptor *)0, "sg_len == 0 -> NULL");
+    ck(dmaengine_prep_dma_memcpy(c0, (dma_addr_t)(arkrtos_uptr_t)dst,
+                                 (dma_addr_t)(arkrtos_uptr_t)src, 0u, 0ul) ==
+       (struct dma_async_tx_descriptor *)0, "len == 0 -> NULL");
+    /* --- ⑦ 异步引擎：在途 / 错 cookie / 迟到的完成 --- */
+    dma_release_channel(c0);
+    dma_release_channel(c1);
+    CK_EQ(arkrtos_ldrv_dmaengine_set_engine("dma0", 1u, &s_da_async_ops),
+          ARKRTOS_LDRV_OK, "swap to the async engine");
+    c0 = dma_request_chan((struct device *)0, "dma0");
+    ck(!IS_ERR(c0), "async channel");
+    tx = dmaengine_prep_dma_memcpy(c0, (dma_addr_t)(arkrtos_uptr_t)dst,
+                                   (dma_addr_t)(arkrtos_uptr_t)src, 4u,
+                                   DMA_PREP_INTERRUPT);
+    ck(tx != (struct dma_async_tx_descriptor *)0, "async descriptor");
+    tx->callback = da_cb;
+    tx->callback_param = (void *)0;
+    cookie2 = dmaengine_submit(tx);
+    CK_EQ(cookie2, 1, "async channel starts its own numbering");
+    dma_async_issue_pending(c0);
+    CK_EQ(dmaengine_tx_status(c0, cookie2, &txs), DMA_IN_PROGRESS,
+          "async engine keeps it in flight");
+    arkrtos_ldrv_dmaengine_complete(0u, (uint32)cookie2 + 7u, 0u);
+    CK_EQ(arkrtos_ldrv_dmaengine_stats(&st), 0, "stats after wrong cookie");
+    CK_EQ(st.bad_cookie, 1u, "stats: wrong cookie counted");
+    CK_EQ(dmaengine_tx_status(c0, cookie2, &txs), DMA_IN_PROGRESS,
+          "wrong cookie does not complete the transfer");
+    arkrtos_ldrv_dmaengine_complete(0u, (uint32)cookie2, 2u);
+    CK_EQ(dmaengine_tx_status(c0, cookie2, &txs), DMA_COMPLETE,
+          "engine completion finishes the transfer");
+    CK_EQ(txs.residue, 2u, "engine-reported residue surfaces in tx state");
+    arkrtos_ldrv_dmaengine_complete(0u, (uint32)cookie2, 0u);
+    CK_EQ(arkrtos_ldrv_dmaengine_stats(&st), 0, "stats after late completion");
+    CK_EQ(st.stray_complete, 1u, "stats: completion without in-flight work counted");
+    CK_EQ(arkrtos_ldrv_dmaengine_stats((arkrtos_ldrv_dmaengine_stats_t *)0),
+          ARKRTOS_LDRV_ERR_PARAM, "NULL dmaengine stats out -> ERR_PARAM");
+    /* --- ⑧ 队列满与描述符表满都是响亮的失败 --- */
+    {
+        struct dma_async_tx_descriptor *t[4];
+
+        for (i = 0u; i < 4u; i++) {
+            t[i] = dmaengine_prep_dma_memcpy(c0,
+                (dma_addr_t)(arkrtos_uptr_t)dst,
+                (dma_addr_t)(arkrtos_uptr_t)src, 1u, 0ul);
+            ck(t[i] != (struct dma_async_tx_descriptor *)0, "fill queue");
+            CK_EQ(dmaengine_submit(t[i]),
+                  (dma_cookie_t)(cookie2 + 1 + (dma_cookie_t)i),
+                  "queued cookie increments");
+        }
+        CK_EQ(arkrtos_ldrv_dmaengine_pending(0u), 4u, "queue holds four");
+        s_da_spare = dmaengine_prep_dma_memcpy(c0,
+            (dma_addr_t)(arkrtos_uptr_t)dst,
+            (dma_addr_t)(arkrtos_uptr_t)src, 1u, 0ul);
+        ck(s_da_spare != (struct dma_async_tx_descriptor *)0,
+           "fifth descriptor allocated");
+        CK_EQ(dmaengine_submit(s_da_spare), DMA_TRANS_NONE,
+              "queue full -> cookie 0");
+        CK_EQ(arkrtos_ldrv_dmaengine_stats(&st), 0, "stats after queue full");
+        CK_EQ(st.queue_full, 1u, "stats: queue-full counted");
+    }
+    /* --- ⑨ terminate：停引擎、丢干净、状态如实报错 --- */
+    cookie1 = cookie2 + 2;   /* 第二笔（被终止的那一笔）的 cookie */
+    dma_async_issue_pending(c0);          /* 队列真正进了引擎 */
+    CK_EQ(dmaengine_terminate_sync(c0), 0, "terminate with a running transfer");
+    CK_EQ(s_da_stops, 1u, "board stop called once");
+    CK_EQ(arkrtos_ldrv_dmaengine_pending(0u), 0u, "terminate drops the queue");
+    CK_EQ(dmaengine_tx_status(c0, cookie1, &txs), DMA_ERROR,
+          "terminated cookie -> DMA_ERROR (it will never complete)");
+    CK_EQ(arkrtos_ldrv_dmaengine_stats(&st), 0, "stats after terminate");
+    ck(st.terminated >= 5u, "stats: dropped queue and spare both counted");
+    /* 满队时留下的那条（prepared、没入队）也被 terminate 收回：它不会被
+     * 提交了，留着只会永久占住表项。 */
+    CK_EQ(dmaengine_submit(s_da_spare), DMA_TRANS_NONE,
+          "terminate also reclaimed the prepared-but-unsubmitted descriptor");
+    tx = dmaengine_prep_dma_memcpy(c0, (dma_addr_t)(arkrtos_uptr_t)dst,
+                                   (dma_addr_t)(arkrtos_uptr_t)src, 1u, 0ul);
+    ck(tx != (struct dma_async_tx_descriptor *)0,
+       "descriptor table recovered after terminate");
+    if (tx) {
+        (void)dmaengine_submit(tx);
+    }
+    (void)dmaengine_terminate_sync(c0);
+    s_da_spare = (struct dma_async_tx_descriptor *)0;
+    CK_EQ(dmaengine_terminate_sync((struct dma_chan *)0), -EINVAL,
+          "terminate on NULL -> -EINVAL");
+    /* --- ⑩ 引擎 start 失败：不回调、如实报错、继续服务 --- */
+    s_da_fail_next = 1;
+    tx = dmaengine_prep_dma_memcpy(c0, (dma_addr_t)(arkrtos_uptr_t)dst,
+                                   (dma_addr_t)(arkrtos_uptr_t)src, 4u,
+                                   DMA_PREP_INTERRUPT);
+    ck(tx != (struct dma_async_tx_descriptor *)0, "descriptor for the failing start");
+    tx->callback = da_cb;
+    cookie = dmaengine_submit(tx);
+    {
+        uint32 cb_before = s_da_cb_count;
+
+        dma_async_issue_pending(c0);
+        CK_EQ(s_da_cb_count, cb_before, "failed start does not fire the callback");
+    }
+    CK_EQ(dmaengine_tx_status(c0, cookie, &txs), DMA_ERROR,
+          "failed start -> cookie reports DMA_ERROR");
+    CK_EQ(arkrtos_ldrv_dmaengine_pending(0u), 0u, "failed descriptor is dropped");
+    CK_EQ(arkrtos_ldrv_dmaengine_stats(&st), 0, "stats after start error");
+    CK_EQ(st.start_errors, 1u, "stats: start error counted");
+    /* --- ⑪ 引擎不支持从设备配置：如实 -ENOTSUP --- */
+    CK_EQ(dmaengine_slave_config(c0, &cfg), -ENOTSUP,
+          "engine without config callback -> -ENOTSUP");
+    CK_EQ(arkrtos_ldrv_dmaengine_stats(&st), 0, "stats after unsupported config");
+    CK_EQ(st.config_unsup, 1u, "stats: unsupported config counted");
+    /* --- ⑫ 描述符表满 --- */
+    {
+        struct dma_async_tx_descriptor *t[17];
+        uint32 got = 0u;
+
+        for (i = 0u; i < 17u; i++) {
+            t[i] = dmaengine_prep_dma_memcpy(c0,
+                (dma_addr_t)(arkrtos_uptr_t)dst,
+                (dma_addr_t)(arkrtos_uptr_t)src, 1u, 0ul);
+            if (t[i]) {
+                got++;
+            }
+        }
+        CK_EQ(got, ARK_LDRV_DMA_DESC_MAX, "descriptor table caps prep");
+        CK_EQ(arkrtos_ldrv_dmaengine_stats(&st), 0, "stats after desc full");
+        CK_EQ(st.desc_full, 1u, "stats: descriptor-table full counted");
+        for (i = 0u; i < got; i++) {
+            (void)dmaengine_submit(t[i]);
+        }
+        (void)dmaengine_terminate_sync(c0);   /* 交还全部描述符 */
+    }
+    CK_EQ(arkrtos_ldrv_dmaengine_pending(0u), 0u, "queue empty after cleanup");
+    /* --- ⑬ release 与注销 --- */
+    CK_EQ(arkrtos_ldrv_dmaengine_stats(&st), 0, "stats readable before release");
+    CK_EQ(st.releases, 0u, "swapping the engine cleared the ledger");
+    dma_release_channel(c0);
+    CK_EQ(arkrtos_ldrv_dmaengine_stats(&st), 0, "stats after release");
+    CK_EQ(st.releases, 1u, "release counted");
+    dmaengine_terminate_sync(c0);
+    CK_EQ(arkrtos_ldrv_dmaengine_stats(&st), 0, "stale handle counted");
+    ck(st.bad_param >= 2u, "stale handle counted as bad param");
+    c0 = dma_request_chan((struct device *)0, (const char *)0);
+    ck(!IS_ERR(c0), "channel can be requested again after release");
+    dma_release_channel(c0);
+    CK_EQ(arkrtos_ldrv_dmaengine_set_engine((const char *)0, 0u,
+                                            (const struct arkrtos_ldrv_dmaengine_ops *)0),
+          ARKRTOS_LDRV_OK, "unregister engine");
+    CK_EQ(arkrtos_ldrv_dmaengine_stats(&st), 0, "stats cleared on unregister");
+    CK_EQ(st.requests, 0u, "unregister resets the ledger");
+    ck(IS_ERR(dma_request_chan((struct device *)0, (const char *)0)),
+       "no engine after unregister");
+}
+
 int main(void)
 {
     /* 输出不缓冲：用例中途崩掉时已经跑过的行不能陪着一块丢 —— 门禁要能
@@ -3346,6 +3746,7 @@ int main(void)
     test_clk();
     test_sysfs();
     test_debugfs();
+    test_dmaengine();
     test_printf();
     test_reset_semantics();
     test_irq();

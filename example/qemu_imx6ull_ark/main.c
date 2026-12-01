@@ -57,6 +57,7 @@
 #include <linux/clk.h>             /* 时钟：句柄/深度在本层，速率与门控交板级 ops */
 #include <linux/sysfs.h>           /* 属性表：登记/分组前缀/mode 判权/emit 截断（不做 VFS） */
 #include <linux/debugfs.h>       /* 调试值表：u8..u64/x8..x64/bool 按名读写（不做 file_operations） */
+#include <linux/dmaengine.h>     /* 传输引擎：描述符/cookie/提交队列/完成回调/terminate（引擎在板级） */
 #endif
 
 /* A-profile 的软件帧是 64 字节整帧（16 字），一个任务 2 KB 与其它 QEMU 目标
@@ -2547,6 +2548,284 @@ static void debugfs_demo(void)
 }
 
 /* ============================================================
+ * dmaengine：框架在内核层、引擎在板级的端到端读数（[DMAENG] 行）
+ * @details 演示里的"引擎"是 CPU 拷贝：它只认设备地址（这里按恒等映射当指针
+ *          用），和真 DMA 控制器走同一条框架路径 —— 描述符由框架分配、cookie
+ *          由框架发号、完成后由引擎调 `arkrtos_ldrv_dmaengine_complete()`
+ *          回报，`terminate()` 让板级 `stop()` 停引擎再丢队列。读数覆盖：
+ *          无引擎 -> `ERR_PTR(-ENODEV)`、按名取通道、通道独占、无空闲、
+ *          从设备配置、memcpy/sg 两条提交路径、完成后的状态与残留量回放、
+ *          队列满 `cookie=0`、terminate 后状态 `DMA_ERROR`、start 失败不回调、
+ *          描述符表满 `desc_full`、release/注销清账。
+ * ============================================================ */
+#define DMAENG_CH_MAX ARK_LDRV_DMA_CH_MAX
+
+static int32 s_dmaeng_bad;
+static uint32 s_dmaeng_stops;
+static uint32 s_dmaeng_configs;
+static int32 s_dmaeng_fail_next;
+static int32 s_dmaeng_async;      /* 1 = 引擎只记录、等用例回报（模拟异步控制器） */
+static arkrtos_ldrv_dma_slave_cfg_t s_dmaeng_cfg;
+static uint8 s_dmaeng_src[8];
+static uint8 s_dmaeng_dst[16];
+
+static void dmaeng_kv(const char *key, int32 got, int32 want)
+{
+    gext_kv("DMAENG", key, got);
+    if(got != want)
+    {
+        s_dmaeng_bad = 1;
+    }
+}
+
+static int32 dmaeng_start(uint32 chan, uint32 cookie,
+                          const arkrtos_ldrv_dma_xfer_t *x)
+{
+    if(s_dmaeng_fail_next > 0)
+    {
+        s_dmaeng_fail_next--;
+        return -EIO;
+    }
+    if(x->kind == 0)
+    {
+        uint32 i;
+
+        for(i = 0u; i < x->len; i++)
+        {
+            ((uint8 *)(void *)x->dst)[i] = ((const uint8 *)(const void *)x->src)[i];
+        }
+    }
+    else
+    {
+        struct scatterlist *sg = x->sgl;
+        arkrtos_uptr_t dst = x->dst;
+        uint32 off = 0u;
+        uint32 i;
+
+        if(dst == (arkrtos_uptr_t)0)
+        {
+            dst = (arkrtos_uptr_t)s_dmaeng_cfg.dst_addr;
+        }
+        for(i = 0u; (i < x->sg_len) && sg; i++)
+        {
+            const uint8 *p = (const uint8 *)sg_virt(sg);
+            uint32 n = sg->length;
+            uint32 k;
+
+            for(k = 0u; (k < n) && p; k++)
+            {
+                ((uint8 *)(void *)(dst + off))[k] = p[k];
+            }
+            off += n;
+            sg = sg_next(sg);
+        }
+    }
+    if(s_dmaeng_async != 0)
+    {
+        return 0;                     /* 异步控制器：完成由中断路径回报 */
+    }
+    arkrtos_ldrv_dmaengine_complete(chan, cookie, 0u);
+    return 0;
+}
+
+static int32 dmaeng_stop(uint32 chan)
+{
+    (void)chan;
+    s_dmaeng_stops++;
+    return 0;
+}
+
+static int32 dmaeng_config(uint32 chan, const arkrtos_ldrv_dma_slave_cfg_t *cfg)
+{
+    (void)chan;
+    s_dmaeng_cfg = *cfg;
+    s_dmaeng_configs++;
+    return 0;
+}
+
+static const struct arkrtos_ldrv_dmaengine_ops s_dmaeng_ops = {
+    dmaeng_start, dmaeng_stop, dmaeng_config
+};
+
+static void dmaeng_demo(void)
+{
+    struct dma_chan *c0;
+    struct dma_chan *c1;
+    struct dma_chan *c2;
+    struct dma_async_tx_descriptor *tx;
+    struct dma_tx_state txs;
+    struct dma_slave_config cfg;
+    arkrtos_ldrv_dmaengine_stats_t st;
+    dma_cookie_t cookie;
+    dma_cookie_t ck1;
+    dma_cookie_t sg_cookie_hold = 0;
+    uint32 i;
+
+    s_dmaeng_bad = 0;
+    s_dmaeng_stops = 0u;
+    s_dmaeng_configs = 0u;
+    s_dmaeng_fail_next = 0;
+    s_dmaeng_async = 0;
+    for(i = 0u; i < 8u; i++)
+    {
+        s_dmaeng_src[i] = (uint8)(0xa0u + i);
+        s_dmaeng_dst[i] = 0u;
+    }
+
+    /* ① 无引擎：响亮失败 */
+    c0 = dma_request_chan((struct device *)0, "dma0");
+    dmaeng_kv("noeng_errno", IS_ERR(c0) ? (int32)PTR_ERR(c0) : 0, -ENODEV);
+
+    /* ② 登记引擎、按名取通道、通道独占、无空闲 */
+    dmaeng_kv("register", arkrtos_ldrv_dmaengine_set_engine("dma0", 2u,
+                                                            &s_dmaeng_ops), 0);
+    c0 = dma_request_chan((struct device *)0, "dma0");
+    c1 = dma_request_slave_channel((struct device *)0, (const char *)0);
+    dmaeng_kv("req_ok", (!IS_ERR(c0) && !IS_ERR(c1)) ? 1 : 0, 1);
+    dmaeng_kv("exclusive", (c0 != c1) ? 1 : 0, 1);
+    c2 = dma_request_chan((struct device *)0, (const char *)0);
+    dmaeng_kv("nofree_errno", IS_ERR(c2) ? (int32)PTR_ERR(c2) : 0, -ENODEV);
+
+    /* ③ 从设备配置（板级回调拿到 direction/位宽/burst/slave_id） */
+    for(i = 0u; i < (uint32)sizeof(cfg); i++)
+    {
+        ((uint8 *)(void *)&cfg)[i] = 0u;
+    }
+    cfg.direction = DMA_MEM_TO_MEM;
+    cfg.src_addr_width = DMA_SLAVE_BUSWIDTH_1_BYTE;
+    cfg.dst_addr_width = DMA_SLAVE_BUSWIDTH_1_BYTE;
+    cfg.src_maxburst = 1u;
+    cfg.slave_id = 3u;
+    dmaeng_kv("config_rc", dmaengine_slave_config(c0, &cfg), 0);
+    dmaeng_kv("config_cb", (int32)s_dmaeng_configs, 1);
+
+    /* ④ memcpy 全流程：提交 -> 在途 -> 启动 -> 完成 -> 数据 -> 残留量 */
+    tx = dmaengine_prep_dma_memcpy(c0, (dma_addr_t)(arkrtos_uptr_t)s_dmaeng_dst,
+                                   (dma_addr_t)(arkrtos_uptr_t)s_dmaeng_src, 4u, 0ul);
+    dmaeng_kv("prep_memcpy", (tx != (struct dma_async_tx_descriptor *)0) ? 1 : 0, 1);
+    ck1 = dmaengine_submit(tx);
+    dmaeng_kv("cookie1", (int32)ck1, 1);
+    dmaeng_kv("status_queued", (int32)dmaengine_tx_status(c0, ck1, &txs), 1);
+    dma_async_issue_pending(c0);
+    dmaeng_kv("status_done", (int32)dmaengine_tx_status(c0, ck1, &txs), 0);
+    dmaeng_kv("memcpy_data",
+              ((s_dmaeng_dst[0] == 0xa0u) && (s_dmaeng_dst[3] == 0xa3u)) ? 1 : 0, 1);
+    dmaeng_kv("residue", (int32)txs.residue, 0);
+
+    /* ⑤ slave_sg：两段拼到配置里的设备地址（框架不替调用方映射段） */
+    {
+        struct scatterlist sg[2];
+        static uint8 sga[3] = { 0x11u, 0x22u, 0x33u };
+        static uint8 sgb[2] = { 0x44u, 0x55u };
+
+        for(i = 0u; i < 8u; i++)
+        {
+            s_dmaeng_dst[i] = 0u;
+        }
+        sg_init_table(sg, 2u);
+        sg_set_buf(&sg[0], sga, 3u);
+        sg_set_buf(&sg[1], sgb, 2u);
+        cfg.dst_addr = (arkrtos_uptr_t)s_dmaeng_dst;
+        (void)dmaengine_slave_config(c0, &cfg);
+        tx = dmaengine_prep_slave_sg(c0, sg, 2u, DMA_MEM_TO_MEM, 0ul);
+        dmaeng_kv("prep_sg", (tx != (struct dma_async_tx_descriptor *)0) ? 1 : 0, 1);
+        cookie = dmaengine_submit(tx);
+        sg_cookie_hold = cookie;
+        dmaeng_kv("sg_cookie", (int32)cookie, 2);
+        dmaeng_kv("sg_residue",
+                  (int32)(dmaengine_tx_status(c0, cookie, &txs), txs.residue), 5);
+        dma_async_issue_pending(c0);
+        dmaeng_kv("sg_status", (int32)dmaengine_tx_status(c0, cookie, &txs), 0);
+        dmaeng_kv("sg_data",
+                  ((s_dmaeng_dst[0] == 0x11u) && (s_dmaeng_dst[2] == 0x33u) &&
+                   (s_dmaeng_dst[3] == 0x44u) && (s_dmaeng_dst[4] == 0x55u) &&
+                   (s_dmaeng_dst[5] == 0x00u)) ? 1 : 0, 1);
+    }
+
+    /* ⑥ 队列满：第五笔提交必须回 cookie 0，不静默吞掉（这一段的引擎切成
+     *    异步模式，好让 ⑦ 的 terminate 真的有在途工作要停）。 */
+    s_dmaeng_async = 1;
+    for(i = 0u; i < 4u; i++)
+    {
+        tx = dmaengine_prep_dma_memcpy(c0, (dma_addr_t)(arkrtos_uptr_t)s_dmaeng_dst,
+                                       (dma_addr_t)(arkrtos_uptr_t)s_dmaeng_src,
+                                       1u, 0ul);
+        (void)dmaengine_submit(tx);
+    }
+    tx = dmaengine_prep_dma_memcpy(c0, (dma_addr_t)(arkrtos_uptr_t)s_dmaeng_dst,
+                                   (dma_addr_t)(arkrtos_uptr_t)s_dmaeng_src, 1u, 0ul);
+    dmaeng_kv("queue_full", (int32)dmaengine_submit(tx), 0);
+    dmaeng_kv("pending4", (int32)arkrtos_ldrv_dmaengine_pending(0u), 4);
+
+    /* ⑦ terminate：板级 stop 被调用、队列丢干净、被丢的 cookie 如实报错 */
+    dma_async_issue_pending(c0);
+    cookie = sg_cookie_hold + 1;      /* 队里第二笔：会被 terminate 丢掉 */
+    dmaeng_kv("terminate_rc", dmaengine_terminate_sync(c0), 0);
+    dmaeng_kv("stops", (int32)s_dmaeng_stops, 1);
+    dmaeng_kv("pending0", (int32)arkrtos_ldrv_dmaengine_pending(0u), 0);
+    dmaeng_kv("terminated_status", (int32)dmaengine_tx_status(c0, cookie, &txs), 3);
+    s_dmaeng_async = 0;
+
+    /* ⑧ 引擎 start 失败：不回调、记 start_errors、描述符不留在表里 */
+    s_dmaeng_fail_next = 1;
+    tx = dmaengine_prep_dma_memcpy(c0, (dma_addr_t)(arkrtos_uptr_t)s_dmaeng_dst,
+                                   (dma_addr_t)(arkrtos_uptr_t)s_dmaeng_src, 4u, 0ul);
+    cookie = dmaengine_submit(tx);
+    dma_async_issue_pending(c0);
+    dmaeng_kv("fail_status", (int32)dmaengine_tx_status(c0, cookie, &txs), 3);
+    dmaeng_kv("fail_pending", (int32)arkrtos_ldrv_dmaengine_pending(0u), 0);
+    dmaeng_kv("stats_start_errors", arkrtos_ldrv_dmaengine_stats(&st) == 0 ?
+              (int32)st.start_errors : -1, 1);
+
+    /* ⑨ 描述符表满：16 条预满后第 17 条回 NULL，terminate 全部收回 */
+    {
+        struct dma_async_tx_descriptor *t[ARK_LDRV_DMA_DESC_MAX + 1];
+        uint32 got = 0u;
+
+        for(i = 0u; i < (ARK_LDRV_DMA_DESC_MAX + 1u); i++)
+        {
+            t[i] = dmaengine_prep_dma_memcpy(c0,
+                    (dma_addr_t)(arkrtos_uptr_t)s_dmaeng_dst,
+                    (dma_addr_t)(arkrtos_uptr_t)s_dmaeng_src, 1u, 0ul);
+            if(t[i])
+            {
+                got++;
+            }
+        }
+        dmaeng_kv("desc_max", (int32)got, (int32)ARK_LDRV_DMA_DESC_MAX);
+        dmaeng_kv("stats_desc_full", arkrtos_ldrv_dmaengine_stats(&st) == 0 ?
+                  (int32)st.desc_full : -1, 1);
+        (void)dmaengine_terminate_sync(c0);
+        tx = dmaengine_prep_dma_memcpy(c0, (dma_addr_t)(arkrtos_uptr_t)s_dmaeng_dst,
+                                       (dma_addr_t)(arkrtos_uptr_t)s_dmaeng_src, 1u, 0ul);
+        dmaeng_kv("desc_reclaim", (tx != (struct dma_async_tx_descriptor *)0) ? 1 : 0, 1);
+        (void)dmaengine_terminate_sync(c0);
+    }
+
+    /* ⑩ release 与注销：账本收干净，注销后立刻回到"没引擎" */
+    dma_release_channel(c0);
+    dma_release_channel(c1);
+    dmaeng_kv("stats_ok", arkrtos_ldrv_dmaengine_stats(&st), 0);
+    dmaeng_kv("stats_releases", (int32)st.releases, 2);
+    dmaeng_kv("unregister",
+              arkrtos_ldrv_dmaengine_set_engine((const char *)0, 0u,
+                  (const struct arkrtos_ldrv_dmaengine_ops *)0), 0);
+    dmaeng_kv("stats_cleared", arkrtos_ldrv_dmaengine_stats(&st) == 0 ?
+              (int32)st.requests : -1, 0);
+    c0 = dma_request_chan((struct device *)0, (const char *)0);
+    dmaeng_kv("noeng_again", IS_ERR(c0) ? (int32)PTR_ERR(c0) : 0, -ENODEV);
+
+    if(s_dmaeng_bad == 0)
+    {
+        arkrtos_board_puts("[DMAENG] PASS\n");
+    }
+    else
+    {
+        arkrtos_board_puts("[DMAENG] FAIL\n");
+    }
+}
+
+/* ============================================================
  * gpiod 数组 / 硬件防抖 / gpio-hog 的端到端读数
  *          （[GPIOARR] / [DEBOUNCE] / [HOG] 行）
  * @details 三段都在 QEMU 上跑真链路：
@@ -3421,6 +3700,7 @@ int main(void)
     clk_demo();
     sysfs_demo();
     debugfs_demo();
+    dmaeng_demo();
 #endif
 
 #if (ARKRTOS_USE_IRQ == 1)

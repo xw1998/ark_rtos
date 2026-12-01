@@ -30,16 +30,18 @@
 | 时钟 | `clk_get` / `clk_prepare_enable` / `clk_get_rate` | 句柄与深度在 shim，速率/门控交板级（见 §4.11） |
 | 属性表 | `DEVICE_ATTR_RW` / `sysfs_create_group` / `sysfs_emit` | 登记表 + 分组前缀 + 按名派发；不做 VFS（见 §4.13） |
 | 调试值表 | `debugfs_create_u32` / `debugfs_create_bool` / `debugfs_remove` | 值指针登记表 + 按位宽按名读写；不做 file_operations（见 §4.15） |
+| 传输引擎 | `dma_request_chan` / `dmaengine_submit` / `dmaengine_terminate_*` | 描述符、cookie、队列、完成回调在内核层；引擎寄存器与 cache 交板级 ops（见 §4.16） |
 
 ## 2 组成
 
 ```
-kernelsrc/linuxshim/include/linux/      # 20 个薄头文件，全部自研，不含 Linux 源码
+kernelsrc/linuxshim/include/linux/      # 21 个薄头文件，全部自研，不含 Linux 源码
     types.h errno.h kernel.h io.h printk.h slab.h of.h device.h
     platform_device.h module.h clk.h gpio.h gpio/driver.h gpio/consumer.h
     interrupt.h regmap.h pinctrl/consumer.h dma-mapping.h sysfs.h debugfs.h
+    dmaengine.h
 kernelsrc/include/arkrtos_ldrv.h        # Ark 侧账本与入口（灌 arena、init、stats）
-kernelsrc/src/arkrtos_ldrv.c            # ~5300 行：arena/devres/设备树/platform/gpiolib/gpiod/regmap/pinctrl/dma/clk/中断/printf/sysfs/debugfs
+kernelsrc/src/arkrtos_ldrv.c            # ~6000 行：arena/devres/设备树/platform/gpiolib/gpiod/regmap/pinctrl/dma/clk/中断/printf/sysfs/debugfs/dmaengine
 board/imx6ull_100ask/drvgpio_mxc.c      # 首个 Linux 写法驱动：i.MX6UL GPIO1..5（**板级**）
 ```
 
@@ -146,9 +148,10 @@ readb/writeb/setbits_le32/clrbits_le32`。
   66..70，与 Linux DT 同口径；QEMU 的 imx.gpio 不实现线路触发，所以能核对
   "编号对"、核对不了"边沿能上报"）；
   **本层不创建线程**：线程化下半部的调度由板级调泵（见 §4.8）；
-- dmaengine（传输引擎框架）、IOMMU（设备地址转换）—— 多段映射
-  已见 §4.9，定长池见 §4.10；**没有 `struct page` 就没有 `sg_page`/`sg_set_page`/`sg_phys`**，
-  多段映射也不做相邻段合并（如实返回 nents）；
+- IOMMU（设备地址转换）、dmaengine 的**控制器驱动**（寄存器/通道映射/cache 维护属
+  板级；框架层已落地，见 §4.16）—— 多段映射已见 §4.9，定长池见 §4.10；
+  **没有 `struct page` 就没有 `sg_page`/`sg_set_page`/`sg_phys`**，多段映射也不做
+  相邻段合并（如实返回 nents）；
 - pinctrl 的**驱动侧**（`pinctrl_register`/`pinctrl_desc`/`pinctrl_map` 表）——那属于板级
   与具体 IOMUX，内核核心只做消费者语义（见 §4.5）；
 - regmap 的寄存器缓存（regcache）、`regmap_field`/`regmap_irq`/`regmap_bus`、
@@ -305,6 +308,8 @@ int pinctrl_select_state(struct pinctrl *p, struct pinctrl_state *state);
   `pinctrl_gpio_*`、`pinctrl_force_*`、把状态名解析成 pinmux group/function。
 
 ### 4.6 DMA：API 表面 + 派发，分配与 cache 维护交板级
+
+（传输引擎的框架层见 §4.16；这里讲的是单地址映射与分配。）
 
 ```c
 void *dma_alloc_coherent(struct device *dev, arkrtos_uptr_t size,
@@ -653,6 +658,63 @@ show/store 回调；debugfs 的值对象是本层代管的指针，没有回调�
   静默消失。
 - **不做** `debugfs_create_file`（要 `file_operations`/`seq_file`）、`blob`、
   `regset32`、`str`、`devm_*`、`debugfs_lookup` —— 只做"最常用的一小撮"。
+
+### 4.16 dmaengine：框架在内核层，引擎在板级
+
+```c
+struct dma_chan *dma_request_chan  (struct device *dev, const char *name);
+struct dma_chan *dma_request_slave_channel (struct device *dev, const char *name);
+void dma_release_channel (struct dma_chan *chan);
+int  dmaengine_slave_config (struct dma_chan *chan, struct dma_slave_config *cfg);
+struct dma_async_tx_descriptor *dmaengine_prep_slave_sg
+        (struct dma_chan *chan, struct scatterlist *sgl, unsigned int sg_len,
+         enum dma_transfer_direction dir, unsigned long flags);
+struct dma_async_tx_descriptor *dmaengine_prep_dma_memcpy
+        (struct dma_chan *chan, dma_addr_t dst, dma_addr_t src,
+         size_t len, unsigned long flags);
+dma_cookie_t dmaengine_submit (struct dma_async_tx_descriptor *tx);
+void dma_async_issue_pending (struct dma_chan *chan);
+enum dma_status dmaengine_tx_status (struct dma_chan *chan, dma_cookie_t cookie,
+                                     struct dma_tx_state *state);
+int  dmaengine_terminate_sync / _async / _all (struct dma_chan *chan);
+void dmaengine_synchronize (struct dma_chan *chan);
+```
+
+**分工**：描述符表、cookie 发号、提交队列、完成回调、`terminate` 语义在
+`kernelsrc/src/arkrtos_ldrv.c`；**寄存器怎么编、通道怎么映射、cache 怎么维护**
+在板级 `struct arkrtos_ldrv_dmaengine_ops`（`arkrtos_ldrv_dmaengine_set_engine()`
+装/卸）。换 SoC 只换板级 ops —— 与 dma-mapping、clk、pinctrl 一个路子。
+
+- **通道独占**：`dma_request_chan()` 一次只有一个持有者，第二个请求（含名字相同）
+  回 `ERR_PTR(-ENODEV)` 并记 `no_channel`；没有引擎时回 `ERR_PTR(-ENODEV)` 记
+  `no_engine`。**不排队等待** —— RTOS 内核里不造看不见的等待队列。
+- **cookie 每通道从 1 起**（0 保留为 `DMA_TRANS_NONE`），回绕跳过 0。
+- **同通道串行**：上一笔没完成不会再调 `start()`；队列定长（每通道 4、全表 16），
+  满了 `dmaengine_submit()` 回 0 并记 `queue_full` —— **响亮失败，不静默丢**。
+- **描述符表满**：`prep_*` 回 NULL 且记 `desc_full`（与 `queue_full` 分开记账，
+  否则"表用完"和"队列满"两种驱动 bug 分不清）。
+- **`slave_sg` 不替调用方映射段**：本层不认识总线/IOMMU，猜错是静默数据损坏；
+  段地址与方向来自 `dmaengine_slave_config()`，引擎自己记住（与 §4.6 同口径）。
+- **`tx_status()`**：未提交过的号 > `last_used` 或已被 terminate 丢掉的号一律
+  `DMA_ERROR` —— 报 `IN_PROGRESS` 会让调用方永久等待。**在途 `residue` 报请求
+  长度**（框架不知道引擎进度，不编中间值）；完成后的 `residue` 由引擎回报，且
+  描述符已回收时从**通道侧回放**（`last_residue`），不会读成 0。
+- **`terminate_async` ≡ `terminate_sync`**：本层没有完成量/等待队列，`stop()`
+  的契约就是同步的；`dmaengine_synchronize()` 是空操作（非法句柄照样记账）。
+  `terminate` 除了停引擎、清队列，还**收回本通道已预好但从未提交的描述符** ——
+  不给回的话 16 条预满就再也拿不到（本层没有"释放描述符"的驱动 API）。
+- **回调只在 `DMA_PREP_INTERRUPT` 且 `tx->callback` 非空时跑**，且在描述符回收
+  **之前**跑（回调里能读 `tx->cookie`）。`start()` 失败的描述符**不跑回调**
+  （它从未交给设备），直接回收并记 `start_errors`。
+- **重入闸**：同步引擎在 `start()` 里就调 `complete()`，`complete()` 又泵下一笔；
+  `pumping`/`again` 两道闸把递归压成迭代，栈深与队列长度无关。
+- **账本** `arkrtos_ldrv_dmaengine_stats()`：requests/releases/configs/config_unsup/
+  prep_memcpy/prep_sg/submits/queue_full/desc_full/started/start_errors/completes/
+  callbacks/terminations/terminated/stray_complete/bad_cookie/no_engine/no_channel/
+  bad_param；**注销引擎（`channels == 0` 或 `ops == NULL`）会清空整本账**。
+- **不做**：`dma_slave_caps`/`dma_get_slave_caps`、cyclic（`prep_dma_cyclic`）、
+  `dmaengine_get/put`（全局通道池）、`dma_request_channel` 的过滤回调、
+  `dmaengine_unmap` 池、`dma_set_residue`、按 `slave_id` 的 DT 解析。
 
 ## 5 开关与构建
 
@@ -1062,13 +1124,25 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 | `[DBGFS] removed=0` | `debugfs_remove` 递归摘掉目录与 `sub/leaf`、`sub/deep` 全部子项 |
 | `[DBGFS] stats_dup=1` / `stats_stray=1` / `stats_badparent=1` / `stats_badparam=1` / `stats_eisdir=1` | 五类失败各记一笔账：驱动写错的证据不会静默消失 |
 
+| `[DMAENG] noeng_errno=-19` / `noeng_again=-19` | 没引擎（含注销后）一律 `ERR_PTR(-ENODEV)`，不假装有通道 |
+| `[DMAENG] register=0` / `req_ok=1` / `exclusive=1` / `nofree_errno=-19` | 引擎登记、按名与空名各取一条、通道独占、无空闲同级拒绝 |
+| `[DMAENG] config_rc=0` / `config_cb=1` | `slave_config` 真派发到板级回调 |
+| `[DMAENG] prep_memcpy=1` / `cookie1=1` / `status_queued=1` / `status_done=0` | memcpy 描述符、cookie 从 1 起、提交后在途、完成后 COMPLETE |
+| `[DMAENG] memcpy_data=1` / `residue=0` | 数据真搬过去；同步引擎完成即 `residue=0` |
+| `[DMAENG] sg_cookie=2` / `sg_residue=5` / `sg_status=0` / `sg_data=1` | 同通道继续发号；在途残留=请求长度；两段按配置地址拼成连续缓冲且不多写 |
+| `[DMAENG] queue_full=0` / `pending4=4` | 队列深 4，第五笔提交回 `DMA_TRANS_NONE`，不静默丢 |
+| `[DMAENG] terminate_rc=0` / `stops=1` / `pending0=0` / `terminated_status=3` | terminate 调板级 stop 一次、清队列、被丢的 cookie 报 `DMA_ERROR` |
+| `[DMAENG] fail_status=3` / `fail_pending=0` / `stats_start_errors=1` | 引擎 start 失败：报错、不留在途、描述符回收并记账 |
+| `[DMAENG] desc_max=16` / `stats_desc_full=1` / `desc_reclaim=1` | 描述符表 16 条封顶、第 17 条回 NULL 且记账、terminate 把预好的全部收回（之后还能再预） |
+| `[DMAENG] stats_ok=0` / `stats_releases=2` / `unregister=0` / `stats_cleared=0` | 账本可读、release 计数、注销成功且清空账本 |
+
 ## 7 门禁 `tools/ldrv_gate.py`
 
 四块，缺一块都算没过：
 
 1. **关档零符号**：`LDRV=0` 构建后 `arm-none-eabi-nm` 查不到任何 shim 符号；
 2. **开关一致**：`features.h` 默认 0 与 `Kconfig.features` 同名项同时存在；
-3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：1014 条断言，覆盖 arena
+3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：1130 条断言，覆盖 arena
    （首次适配/拆分/前后合并/耗尽/复用清零）、devres（登记/逆序回卷/表满/外部指针
    拒绝）、设备树（存在/缺失/长度不足/index/bool/整串 compatible/name 兜底）、
    platform（重名/表满/无 probe/匹配与探测/探测失败记账/资源与 IRQ/注销）、gpiolib
@@ -1112,6 +1186,12 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
    重名/外来句柄/父非目录/空参数分别记账、u8..u64 十进制与 x8..x64 补零十六进制
    读、bool `Y`/`N`、十进制与 `0x` 写与一个行尾换行、按位宽 `-ERANGE`、目录读写
    `-EISDIR`、`-ENOENT`、`-EACCES`、递归摘除、stats 账本、表满与 reset 清空）、
+   **dmaengine**（无引擎/超通道数/注销清账；按名与空名取通道、独占、无空闲、
+   有占用时换引擎 `-ERR_STATE`；`slave_config` 参数四关与无回调 `-ENOTSUP`；
+   memcpy 与 sg 两条提交路径、在途/完成/残留量回放、回调只在
+   `DMA_PREP_INTERRUPT`、错 cookie 与迟到完成记 stray、队列满与描述符表满分别
+   记账、start 失败不回调不留在途、terminate 停引擎并收回预好未提交的描述符、
+   release 与注销）、
    `printf`（`%08x`/`%08lx`/`%-8s`/`%08d` 符号位/
    `%p`/`%%`/行尾只补一个换行）；
 4. **QEMU 逐行对账**：5 路探测基址从 `board/imx6ull_100ask/arkrtos_board.c` 的
@@ -1123,12 +1203,12 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
    14 行 `[PINCTRL]` + 16 行 `[DMA]` + 17 行 `[SG]` + 29 行 `[DMAPOOL]` +
    21 行 `[DMAMASK]` + 9 行 `[GPIOARR]` + 9 行 `[DEBOUNCE]` + 10 行 `[HOG]` +
    7 行 `[IRQSHARE]` + 11 行 `[IRQTHREAD]` + 19 行 `[CLK]` + 49 行 `[SYSFS]` +
-   34 行 `[DBGFS]`
-   读数与十六个 `PASS`
+   34 行 `[DBGFS]` + 36 行 `[DMAENG]`
+   读数与十七个 `PASS`
    （`[DMA]` 那段多一行 `mask_noptr`），且不得出现
    `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`。
 
-门禁自带 `self_check()`：合成一份好日志必须全过；119 类坏日志（缺 `[LDRV] PASS`、
+门禁自带 `self_check()`：合成一份好日志必须全过；139 类坏日志（缺 `[LDRV] PASS`、
 基址错、探测数错、devres 未回卷、heap 数错、errno 错、编号边界错、GPIO 中断号丢失、
 bank1 借用 bank0 的合并号、最后一线不加偏移、probe 摘要漏 `irq=`、
 负向 rc 错、漏进 `FAIL`、漏进 `A7 FATAL`、gpiod 中断号映射丢失、gpiod noent 错、
@@ -1163,6 +1243,11 @@ gpiod 请求泄漏、缺 `[GPIOD] PASS`、regmap 越界放行、regmap 读到缓
    debugfs `0x` 前缀丢失、debugfs 溢出放行、debugfs 非法值放行、
    debugfs bool 清错、debugfs 目录可读、debugfs remove 不递归、
    debugfs 外来句柄不计数、debugfs stats 不记、缺 `[DBGFS] PASS`、
+   dmaengine 无引擎照发通道、同通道发两次、cookie 不从 1 起、提交后不在途、
+   完成不报、memcpy 没搬字节、在途残留量凭空出现、sg 段互相覆盖、队列满静默丢、
+   terminate 不停引擎、terminate 留队列、被丢 cookie 报 COMPLETE、start 失败仍
+   在途、失败描述符不回收也不记账、描述符表越界、表满不记账、terminate 漏回收
+   预好描述符、注销不清账、注销后照发通道、缺 `[DMAENG] PASS`、
    缺 `[IRQSHARE]`/`[IRQTHREAD] PASS`）必须各自被抓到
    —— 判据退化了要当场暴露。
 

@@ -34,13 +34,14 @@ not driver-body changes. What a driver actually needs from the kernel is:
 | Clocks | `clk_get` / `clk_prepare_enable` / `clk_get_rate` | handle and depth here, rate and gating on the board (see 4.11) |
 | Attribute tables | `DEVICE_ATTR_RW` / `sysfs_create_group` / `sysfs_emit` | registry + group prefix + dispatch by name; no VFS (see 4.13) |
 | Debug value tables | `debugfs_create_u32` / `debugfs_create_bool` / `debugfs_remove` | value-pointer registry + per-width read/write by name; no file_operations (see 4.15) |
+| Transfer engine | `dma_request_chan` / `dmaengine_submit` / `dmaengine_terminate_*` | descriptors, cookies, queue and callbacks in the core; registers and cache upkeep on board ops (see 4.16) |
 
 ## 2 Composition
 
 ```
-kernelsrc/linuxshim/include/linux/      20 thin headers, all self-written (no Linux source)
+kernelsrc/linuxshim/include/linux/      21 thin headers, all self-written (no Linux source)
 kernelsrc/include/arkrtos_ldrv.h        Ark-side ledger and entry points
-kernelsrc/src/arkrtos_ldrv.c            ~5300 lines: arena/devres/DT/platform/gpiolib/gpiod/regmap/pinctrl/dma/clk/irq/printf/sysfs/debugfs
+kernelsrc/src/arkrtos_ldrv.c            ~6000 lines: arena/devres/DT/platform/gpiolib/gpiod/regmap/pinctrl/dma/clk/irq/printf/sysfs/debugfs/dmaengine
 board/imx6ull_100ask/drvgpio_mxc.c     first Linux-style driver: i.MX6UL GPIO1..5 (board-level)
 
 **Why the chip driver is not under `kernelsrc/src/`**: every example Makefile picks up
@@ -149,8 +150,10 @@ there is one and returns `-ENOSYS` without it (i.MX's gpio-mxc does install one:
 resource 66..70, the same numbering as the Linux DT; QEMU's `imx.gpio` does not
 model line triggering, so the *number* is checkable while the *edge delivery* is
 not);
-dmaengine (a transfer-engine framework), IOMMU (device address translation) —
-multi-segment mapping exists, see 4.9, the fixed-size pool is 4.10; **no
+IOMMU (device address translation), and dmaengine's **controller driver**
+(registers, channel mapping and cache upkeep belong to the board; the framework
+layer exists, see 4.16) — multi-segment mapping exists, see 4.9, the fixed-size
+pool is 4.10; **no
 `struct page` means no `sg_page`/`sg_set_page`/`sg_phys`**, and no
 adjacent-segment merging (nents is returned verbatim); the pinctrl **driver
 side** (`pinctrl_register`/`pinctrl_desc`/`pinctrl_map` tables, which belong to the
@@ -316,6 +319,9 @@ int pinctrl_select_state(struct pinctrl *p, struct pinctrl_state *state);
   names into pinmux groups/functions.
 
 ### 4.6 DMA: API surface + dispatch, allocation and cache upkeep on the board
+
+(The transfer-engine framework is 4.16; this section is single-address mapping
+and allocation.)
 
 ```c
 void *dma_alloc_coherent(struct device *dev, arkrtos_uptr_t size,
@@ -738,6 +744,80 @@ by name ("cat"/"echo").
   `blob`, `regset32`, `str`, `devm_*`, `debugfs_lookup` — only the most common
   handful.
 
+### 4.16 dmaengine: framework in the core, engine on the board
+
+```c
+struct dma_chan *dma_request_chan  (struct device *dev, const char *name);
+struct dma_chan *dma_request_slave_channel (struct device *dev, const char *name);
+void dma_release_channel (struct dma_chan *chan);
+int  dmaengine_slave_config (struct dma_chan *chan, struct dma_slave_config *cfg);
+struct dma_async_tx_descriptor *dmaengine_prep_slave_sg
+        (struct dma_chan *chan, struct scatterlist *sgl, unsigned int sg_len,
+         enum dma_transfer_direction dir, unsigned long flags);
+struct dma_async_tx_descriptor *dmaengine_prep_dma_memcpy
+        (struct dma_chan *chan, dma_addr_t dst, dma_addr_t src,
+         size_t len, unsigned long flags);
+dma_cookie_t dmaengine_submit (struct dma_async_tx_descriptor *tx);
+void dma_async_issue_pending (struct dma_chan *chan);
+enum dma_status dmaengine_tx_status (struct dma_chan *chan, dma_cookie_t cookie,
+                                     struct dma_tx_state *state);
+int  dmaengine_terminate_sync / _async / _all (struct dma_chan *chan);
+void dmaengine_synchronize (struct dma_chan *chan);
+```
+
+**Split**: descriptor table, cookie numbering, submit queue, completion callback
+and the `terminate` semantics live in `kernelsrc/src/arkrtos_ldrv.c`; **how the
+registers are programmed, how channels map, how cache is maintained** lives in the
+board's `struct arkrtos_ldrv_dmaengine_ops` (installed/removed through
+`arkrtos_ldrv_dmaengine_set_engine()`). Changing SoC means changing board ops only
+— the same shape as dma-mapping, clk and pinctrl.
+
+- **Channels are exclusive**: one owner per `dma_request_chan()`; a second request
+  (even with the same name) gets `ERR_PTR(-ENODEV)` and a `no_channel` count; with
+  no engine at all it is `ERR_PTR(-ENODEV)` plus `no_engine`. **No waiting**: an
+  RTOS core does not grow invisible wait queues.
+- **Cookies start at 1 per channel** (0 is reserved as `DMA_TRANS_NONE`), wrapping
+  past 0.
+- **One transfer in flight per channel**: `start()` is not called again until the
+  previous one completes; the queue is fixed (4 per channel, 16 descriptors in
+  total) and a full queue makes `dmaengine_submit()` return 0 with `queue_full`
+  counted — a loud failure, never a silent drop.
+- **Descriptor table full**: `prep_*` returns NULL and `desc_full` is counted
+  separately from `queue_full` (otherwise "table exhausted" and "queue full" bug
+  classes cannot be told apart).
+- **`slave_sg` never maps segments for the caller**: this layer knows nothing about
+  buses or IOMMUs, and guessing means silent data corruption; segment addresses and
+  direction come from `dmaengine_slave_config()` and the engine remembers them
+  (same rule as 4.6).
+- **`tx_status()`**: a cookie never submitted (above `last_used`) or dropped by
+  terminate reports `DMA_ERROR` — `IN_PROGRESS` would make the caller wait forever.
+  **In-flight `residue` is the requested length** (the framework does not know engine
+  progress and does not invent an intermediate value); the completion residue comes
+  from the engine and is **replayed from the channel state** (`last_residue`) once
+  the descriptor has been recycled, so it never reads back as 0.
+- **`terminate_async` ≡ `terminate_sync`**: there is no completion or wait queue
+  here and `stop()` is contractually synchronous; `dmaengine_synchronize()` is a
+  no-op (bad handles are still counted). `terminate` stops the engine, drops the
+  queue **and returns prepared-but-never-submitted descriptors of that channel** —
+  otherwise 16 prep calls would exhaust the table permanently (this layer has no
+  driver-facing "free descriptor" API).
+- **Callbacks run only with `DMA_PREP_INTERRUPT` and a non-NULL `tx->callback`**,
+  and before the descriptor is recycled (so the callback can read `tx->cookie`). A
+  descriptor whose `start()` failed **never fires the callback** (it was never given
+  to the device); it is recycled and `start_errors` is counted.
+- **Re-entrancy gate**: a synchronous engine completes inside `start()`, and
+  `complete()` pumps the next descriptor; the `pumping`/`again` pair turns that
+  recursion into iteration, so stack depth is independent of queue length.
+- **Ledger** `arkrtos_ldrv_dmaengine_stats()`: requests/releases/configs/
+  config_unsup/prep_memcpy/prep_sg/submits/queue_full/desc_full/started/
+  start_errors/completes/callbacks/terminations/terminated/stray_complete/
+  bad_cookie/no_engine/no_channel/bad_param; **unregistering an engine
+  (`channels == 0` or `ops == NULL`) clears the whole ledger**.
+- **Not done**: `dma_slave_caps`/`dma_get_slave_caps`, cyclic
+  (`prep_dma_cyclic`), `dmaengine_get/put` global channel pool, the
+  `dma_request_channel` filter callback, the `dmaengine_unmap` pool,
+  `dma_set_residue`, and `slave_id` DT parsing.
+
 ## 5 Switch and build
 
 `ARKRTOS_USE_LINUX_DRV`, default **0** (`arkrtos_features.h` + `Kconfig.features`).
@@ -1056,13 +1136,36 @@ per-width `-ERANGE`, `-EINVAL` on junk, and bool cleared by `n`;
 `stats_eisdir=1` show every failure class is counted (a driver mistake is never
 silent).
 
+In `[DMAENG]`, `noeng_errno=-19`/`noeng_again=-19` show that no engine (including
+after unregister) is always `ERR_PTR(-ENODEV)`, never a fake channel;
+`register=0`/`req_ok=1`/`exclusive=1`/`nofree_errno=-19` show registration, one
+channel by name and one by NULL name, exclusivity and the same refusal without a
+free channel; `config_rc=0`/`config_cb=1` show `slave_config` reaches the board;
+`prep_memcpy=1`/`cookie1=1`/`status_queued=1`/`status_done=0` show a memcpy
+descriptor, cookies from 1, IN_PROGRESS after submit and COMPLETE afterwards;
+`memcpy_data=1`/`residue=0` show the bytes really moved and a synchronous engine
+reporting no residue; `sg_cookie=2`/`sg_residue=5`/`sg_status=0`/`sg_data=1` show
+the per-channel counter continuing, in-flight residue equal to the requested
+length, and two segments landing back to back at the configured address without
+writing past the total; `queue_full=0`/`pending4=4` show a depth-4 queue and the
+fifth submit returning `DMA_TRANS_NONE` instead of a silent drop;
+`terminate_rc=0`/`stops=1`/`pending0=0`/`terminated_status=3` show terminate
+calling the board stop once, draining the queue and the dropped cookie reporting
+`DMA_ERROR`; `fail_status=3`/`fail_pending=0`/`stats_start_errors=1` show a failed
+start reporting an error, leaving nothing in flight, recycling the descriptor and
+counting it; `desc_max=16`/`stats_desc_full=1`/`desc_reclaim=1` show the table
+capping at 16, the 17th prep returning NULL and being counted, and terminate
+handing every prepared descriptor back (so a new prep works afterwards); and
+`stats_ok=0`/`stats_releases=2`/`unregister=0`/`stats_cleared=0` show the ledger is
+readable, releases are counted, unregister succeeds and clears the ledger.
+
 ## 7 Gate `tools/ldrv_gate.py`
 
 Four parts, all required: (1) `LDRV=0` has **zero** shim symbols under `nm`;
 (2) switch default 0 consistent between `features.h` and `Kconfig`; (3) host test
-`test_ldrv_host.c` — **1014** assertions across arena/devres/device-tree/platform/
+`test_ldrv_host.c` — **1130** assertions across arena/devres/device-tree/platform/
 gpiolib/gpiod/interrupt/printf/regmap/pinctrl/dma/scatterlist/dma-pool/dma-mask/
-clk/sysfs/debugfs/gpiod-array/shared-irq/threaded-irq; (4) QEMU line-by-line reconciliation — 5 controller bases derived
+clk/sysfs/debugfs/dmaengine/gpiod-array/shared-irq/threaded-irq; (4) QEMU line-by-line reconciliation — 5 controller bases derived
 from `IMX6UL_GPIO_BASE(n)`/`IMX6UL_GPIO_NUM`, lines-per-controller from
 `MXC_GPIO_NR_LINES`, and the merged IRQ numbers from `IMX6UL_GPIO_IRQ(n)` (no
 hard-coded constants), with every `gpio_to_irq` expectation recomputed from that
@@ -1071,11 +1174,19 @@ plus the negative probe `rc=-5`,
 gpiolib readouts, the `heap_used=440 peak=480 devres=10` ledger, 15 `[GPIOD]` +
 11 `[REGMAP]` + 14 `[PINCTRL]` + 16 `[DMA]` + 17 `[SG]` + 29 `[DMAPOOL]` +
 21 `[DMAMASK]` + 9 `[GPIOARR]` + 9 `[DEBOUNCE]` + 10 `[HOG]` + 7 `[IRQSHARE]` +
-11 `[IRQTHREAD]` + 19 `[CLK]` + 49 `[SYSFS]` + 34 `[DBGFS]` readouts and all
-sixteen `PASS` lines,
+11 `[IRQTHREAD]` + 19 `[CLK]` + 49 `[SYSFS]` + 34 `[DBGFS]` + 36 `[DMAENG]`
+readouts and all seventeen `PASS` lines,
 with no
 `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`. The gate carries a `self_check()` that
-fails if any of 119 bad-log mutations goes uncaught (including an unwound-less
+fails if any of 139 bad-log mutations goes uncaught (including a channel handed
+out with no engine, the same channel handed out twice, cookies not starting at 1,
+a submission not in flight, a completion not reported, a memcpy that moved
+nothing, an invented in-flight residue, sg segments overwriting each other, a
+silently dropped full queue, a terminate that never stops the engine or leaves
+the queue behind, a dropped cookie reported COMPLETE, a failed start still in
+flight or leaking its descriptor, a descriptor table overflowing, a full table
+not counted, terminated prepared descriptors leaked, an unregister that keeps the
+ledger or keeps serving channels, an unwound-less
 partial array, a faked debounce without a hook, a hog with lines left behind, a
 chip that failed to roll back, a non-inverted active-low hog, a shared fan-out
 that stops at the first `IRQ_NONE`, a line detached too early or leaked after the

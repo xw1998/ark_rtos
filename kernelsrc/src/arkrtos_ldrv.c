@@ -37,6 +37,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/sysfs.h>
 #include <linux/debugfs.h>
+#include <linux/dmaengine.h>
 #include "arkrtos_irq.h"
 #include "arkrtos_hal.h"     /* ARKRTOS_ENTER_CRITICAL：下半部泵的出队要跟 IRQ 入队互斥 */
 #include <stdarg.h>
@@ -50,6 +51,8 @@ static void ldrv_sysfs_forced_clear(void);
 static void ldrv_debugfs_clear_all(void);
 /* debugfs 的递归摘除要用前缀判定，定义在节末，先声明。 */
 static int32 ldrv_str_prefix(const char *name, const char *prefix, uint32 plen);
+/* dmaengine 的引擎/描述符表在 reset() 里清空（全局表，不属于任何设备）。 */
+static void ldrv_dmaeng_clear_all(void);
 
 /* ============================================================
  * 一、控制台：printf 与钩子
@@ -490,6 +493,7 @@ int32 arkrtos_ldrv_reset(void)
     ldrv_pool_forced_clear();
     ldrv_sysfs_forced_clear();
     ldrv_debugfs_clear_all();
+    ldrv_dmaeng_clear_all();
     return ARKRTOS_LDRV_OK;
 }
 
@@ -5401,6 +5405,683 @@ int32 arkrtos_ldrv_debugfs_stats(arkrtos_ldrv_debugfs_stats_t *out)
     }
     *out = s_dbg_stats;
     return ARKRTOS_LDRV_OK;
+}
+
+
+/* ============================================================
+ * 十二、dmaengine：描述符 / 提交队列 / 完成回调（引擎在板级）
+ *
+ * 框架只做四件事：发 cookie、按序把一个通道上的描述符交给引擎、按完成回报
+ * 收尾（含回调）、terminate 时把队列丢干净并记账。**同通道串行**：上一笔
+ * 没完成之前不会再调 `start()` —— 并发是引擎自己的事，框架不替它猜。
+ *
+ * 三张定长表：通道 8（句柄 + 队列状态）、描述符 16、每通道队列 4。全满时
+ * 是响亮的失败（`submit` 回 0、`request` 回 `ERR_PTR(-ENODEV)`），不是静默丢。
+ * ============================================================ */
+
+#define LDRV_DMA_CH_MAX    ((uint32)ARK_LDRV_DMA_CH_MAX)
+#define LDRV_DMA_DESC_MAX  ((uint32)ARK_LDRV_DMA_DESC_MAX)
+#define LDRV_DMA_QUEUE_MAX ((uint32)ARK_LDRV_DMA_QUEUE_MAX)
+
+/* 描述符状态。`DONE` 只在完成回调运行期间存在（回调里能再次 prep），回调
+ * 返回后立刻回到 `FREE`。 */
+enum {
+    LDRV_DMA_FREE = 0,
+    LDRV_DMA_PREPARED,
+    LDRV_DMA_SUBMITTED,
+    LDRV_DMA_DONE,
+    LDRV_DMA_ERROR
+};
+
+enum {
+    LDRV_DMA_KIND_MEMCPY = 0,
+    LDRV_DMA_KIND_SG     = 1
+};
+
+struct ldrv_dma_desc {
+    struct dma_async_tx_descriptor tx;   /* 必须在第一个：驱动手里只有这个指针 */
+    uint8  state;
+    uint8  kind;
+    int32  dir;
+    uint32 chan;                         /* 引擎通道号 */
+    dma_addr_t src;                      /* kind=0 */
+    dma_addr_t dst;
+    arkrtos_uptr_t len;
+    struct scatterlist *sgl;             /* kind=1，段表由调用方持有 */
+    uint32 sg_len;
+    uint32 residue;                      /* 在途 = 请求长度；完成后 = 引擎报的值 */
+};
+
+struct ldrv_dma_chan_state {
+    uint8  registered;   /* 已被 dma_request_chan 占用 */
+    uint8  running;      /* 有一笔在引擎里没完成 */
+    uint8  pumping;      /* 正在泵队列（回调里再提交用的重入闸） */
+    uint8  again;        /* 泵的过程中被要求再泵一遍 */
+    uint32 next_cookie;  /* 上一条发出去的号（0 保留） */
+    uint32 last_completed;
+    uint32 last_used;
+    uint32 last_residue; /* 最近一次完成时引擎报的残留量（tx_status 要回放） */
+    uint32 q[LDRV_DMA_QUEUE_MAX];
+    uint32 q_head;
+    uint32 q_count;
+};
+
+/* 交给驱动的句柄：不透明，只回指槽位。 */
+struct dma_chan {
+    uint32 slot;
+};
+
+static struct ldrv_dma_desc        s_dma_desc[LDRV_DMA_DESC_MAX];
+static struct ldrv_dma_chan_state  s_dma_state[LDRV_DMA_CH_MAX];
+static struct dma_chan             s_dma_chan[LDRV_DMA_CH_MAX];
+static const char                 *s_dmaeng_name;
+static uint32                      s_dmaeng_channels;
+static const struct arkrtos_ldrv_dmaengine_ops *s_dmaeng_ops;
+static arkrtos_ldrv_dmaengine_stats_t s_dmaeng_stats;
+
+/* 总线位宽只认 Linux 枚举里的那几档（0 表示"保持引擎当前设置"）。 */
+static int32 ldrv_dma_width_ok(uint32 w)
+{
+    switch (w) {
+    case 0u:
+    case 1u:
+    case 2u:
+    case 3u:
+    case 4u:
+    case 8u:
+    case 16u:
+    case 32u:
+    case 64u:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* 句柄 -> 槽位。逐项比地址而不做指针算术：句柄表是静态数组，比较是确定的，
+ * 落到表外的野指针一律不认；未登记的槽位也回 -1（release 后的旧句柄）。 */
+static int32 ldrv_dma_slot(const struct dma_chan *chan)
+{
+    uint32 i;
+
+    if (!chan) {
+        return -1;
+    }
+    for (i = 0u; i < LDRV_DMA_CH_MAX; i++) {
+        if (chan == &s_dma_chan[i]) {
+            return (s_dma_state[i].registered != 0u) ? (int32)i : -1;
+        }
+    }
+    return -1;
+}
+
+static void ldrv_dmaeng_clear_chan(uint32 slot)
+{
+    struct ldrv_dma_chan_state *st = &s_dma_state[slot];
+    uint32 i;
+
+    st->registered     = 0u;
+    st->running        = 0u;
+    st->pumping        = 0u;
+    st->again          = 0u;
+    st->next_cookie    = 0u;
+    st->last_completed = 0u;
+    st->last_used      = 0u;
+    st->last_residue   = 0u;
+    st->q_head         = 0u;
+    st->q_count        = 0u;
+    for (i = 0u; i < LDRV_DMA_QUEUE_MAX; i++) {
+        st->q[i] = 0u;
+    }
+}
+
+static void ldrv_dmaeng_clear_all(void)
+{
+    uint32 i;
+
+    for (i = 0u; i < LDRV_DMA_DESC_MAX; i++) {
+        s_dma_desc[i].state = LDRV_DMA_FREE;
+        s_dma_desc[i].tx.chan = (struct dma_chan *)0;
+        s_dma_desc[i].tx.cookie = 0;
+        s_dma_desc[i].tx.callback = (dma_async_tx_callback)0;
+        s_dma_desc[i].tx.callback_param = (void *)0;
+        s_dma_desc[i].tx.flags = 0ul;
+    }
+    for (i = 0u; i < LDRV_DMA_CH_MAX; i++) {
+        ldrv_dmaeng_clear_chan(i);
+    }
+    s_dmaeng_name     = (const char *)0;
+    s_dmaeng_channels = 0u;
+    s_dmaeng_ops      = (const struct arkrtos_ldrv_dmaengine_ops *)0;
+    s_dmaeng_stats.requests       = 0u;
+    s_dmaeng_stats.releases       = 0u;
+    s_dmaeng_stats.configs        = 0u;
+    s_dmaeng_stats.config_unsup   = 0u;
+    s_dmaeng_stats.prep_memcpy    = 0u;
+    s_dmaeng_stats.prep_sg        = 0u;
+    s_dmaeng_stats.submits        = 0u;
+    s_dmaeng_stats.queue_full     = 0u;
+    s_dmaeng_stats.desc_full      = 0u;
+    s_dmaeng_stats.started        = 0u;
+    s_dmaeng_stats.start_errors   = 0u;
+    s_dmaeng_stats.completes      = 0u;
+    s_dmaeng_stats.callbacks      = 0u;
+    s_dmaeng_stats.terminations   = 0u;
+    s_dmaeng_stats.terminated     = 0u;
+    s_dmaeng_stats.stray_complete = 0u;
+    s_dmaeng_stats.bad_cookie     = 0u;
+    s_dmaeng_stats.no_engine      = 0u;
+    s_dmaeng_stats.no_channel     = 0u;
+    s_dmaeng_stats.bad_param      = 0u;
+}
+
+
+int32 arkrtos_ldrv_dmaengine_set_engine(const char *name, uint32 channels,
+                                        const struct arkrtos_ldrv_dmaengine_ops *ops)
+{
+    uint32 i;
+
+    if ((ops == (const struct arkrtos_ldrv_dmaengine_ops *)0) || (channels == 0u)) {
+        /* 注销：先按引擎自报的能力停掉在途工作，再清表。占用的通道不算错误 ——
+         * 注销就是要把它们收走。 */
+        for (i = 0u; i < s_dmaeng_channels && i < LDRV_DMA_CH_MAX; i++) {
+            if ((s_dma_state[i].running != 0u) &&
+                (s_dmaeng_ops != (const struct arkrtos_ldrv_dmaengine_ops *)0) &&
+                (s_dmaeng_ops->stop != (int32 (*)(uint32))0)) {
+                (void)s_dmaeng_ops->stop(i);
+            }
+        }
+        ldrv_dmaeng_clear_all();
+        return ARKRTOS_LDRV_OK;
+    }
+    if (channels > LDRV_DMA_CH_MAX) {
+        return ARKRTOS_LDRV_ERR_PARAM;
+    }
+    /* 换引擎：旧通道还被占用就拒绝 —— 静默换掉会让在途传输失去引擎。 */
+    for (i = 0u; i < s_dmaeng_channels && i < LDRV_DMA_CH_MAX; i++) {
+        if (s_dma_state[i].registered != 0u) {
+            return ARKRTOS_LDRV_ERR_STATE;
+        }
+    }
+    ldrv_dmaeng_clear_all();
+    s_dmaeng_name     = name;
+    s_dmaeng_channels = channels;
+    s_dmaeng_ops      = ops;
+    return ARKRTOS_LDRV_OK;
+}
+
+struct dma_chan *dma_request_chan(struct device *dev, const char *name)
+{
+    (void)dev;
+    if ((s_dmaeng_ops == (const struct arkrtos_ldrv_dmaengine_ops *)0) ||
+        (s_dmaeng_channels == 0u)) {
+        s_dmaeng_stats.no_engine++;
+        return (struct dma_chan *)ERR_PTR(-ENODEV);
+    }
+    return dma_request_slave_channel((struct device *)0, name);
+}
+
+struct dma_chan *dma_request_slave_channel(struct device *dev, const char *name)
+{
+    uint32 i;
+
+    (void)dev;
+    if ((s_dmaeng_ops == (const struct arkrtos_ldrv_dmaengine_ops *)0) ||
+        (s_dmaeng_channels == 0u)) {
+        s_dmaeng_stats.no_engine++;
+        return (struct dma_chan *)ERR_PTR(-ENODEV);
+    }
+    if (name && s_dmaeng_name && (ldrv_str_same(name, s_dmaeng_name) == 0)) {
+        s_dmaeng_stats.no_channel++;
+        return (struct dma_chan *)ERR_PTR(-ENODEV);
+    }
+    for (i = 0u; i < s_dmaeng_channels; i++) {
+        if (s_dma_state[i].registered == 0u) {
+            ldrv_dmaeng_clear_chan(i);
+            s_dma_chan[i].slot = i;
+            s_dma_state[i].registered = 1u;
+            s_dmaeng_stats.requests++;
+            return &s_dma_chan[i];
+        }
+    }
+    s_dmaeng_stats.no_channel++;
+    return (struct dma_chan *)ERR_PTR(-ENODEV);
+}
+
+/* terminate 的公共本体：停引擎（如果它自报有 stop）、丢干净队列。
+ * 约定：`stop == NULL` 的引擎必须是同步的（start 返回前就完成），因此这时
+ * `running` 不该为 1；真为 1 就是引擎违反了契约 —— 照样丢描述符并计数，
+ * 之后引擎再报完成会落进 `stray_complete`，读得出来。 */
+static int32 ldrv_dma_terminate(struct dma_chan *chan, const char *who)
+{
+    int32 slot = ldrv_dma_slot(chan);
+    struct ldrv_dma_chan_state *st;
+    uint32 i;
+    int32 rc = 0;
+
+    (void)who;
+    if (slot < 0) {
+        s_dmaeng_stats.bad_param++;
+        return -EINVAL;
+    }
+    st = &s_dma_state[(uint32)slot];
+    s_dmaeng_stats.terminations++;
+    if ((st->running != 0u) &&
+        (s_dmaeng_ops != (const struct arkrtos_ldrv_dmaengine_ops *)0) &&
+        (s_dmaeng_ops->stop != (int32 (*)(uint32))0)) {
+        rc = s_dmaeng_ops->stop((uint32)slot);
+    }
+    while (st->q_count > 0u) {
+        struct ldrv_dma_desc *d = &s_dma_desc[st->q[st->q_head]];
+
+        d->state = LDRV_DMA_FREE;
+        st->q_head = (st->q_head + 1u) % LDRV_DMA_QUEUE_MAX;
+        st->q_count--;
+        s_dmaeng_stats.terminated++;
+    }
+    /* 预好但还没提交的描述符也算本通道的在途工作：本层没有"释放描述符"的
+     * 驱动 API，不在这里收走就会永久占住表项（16 条预完就再也拿不到）。 */
+    for (i = 0u; i < LDRV_DMA_DESC_MAX; i++) {
+        struct ldrv_dma_desc *d = &s_dma_desc[i];
+
+        if ((d->state == LDRV_DMA_PREPARED) && (d->chan == (uint32)slot)) {
+            d->state = LDRV_DMA_FREE;
+            s_dmaeng_stats.terminated++;
+        }
+    }
+    st->running = 0u;
+    return rc;
+}
+
+void dma_release_channel(struct dma_chan *chan)
+{
+    int32 slot = ldrv_dma_slot(chan);
+
+    if (slot < 0) {
+        s_dmaeng_stats.bad_param++;
+        return;
+    }
+    (void)ldrv_dma_terminate(chan, "release");
+    ldrv_dmaeng_clear_chan((uint32)slot);
+    s_dmaeng_stats.releases++;
+}
+
+int dmaengine_slave_config(struct dma_chan *chan, struct dma_slave_config *cfg)
+{
+    int32 slot = ldrv_dma_slot(chan);
+    arkrtos_ldrv_dma_slave_cfg_t kcfg;
+    int32 rc;
+
+    if ((slot < 0) || (!cfg)) {
+        s_dmaeng_stats.bad_param++;
+        return -EINVAL;
+    }
+    if ((cfg->direction < DMA_MEM_TO_MEM) || (cfg->direction > DMA_DEV_TO_DEV)) {
+        s_dmaeng_stats.bad_param++;
+        return -EINVAL;
+    }
+    if (!ldrv_dma_width_ok((uint32)cfg->src_addr_width) ||
+        !ldrv_dma_width_ok((uint32)cfg->dst_addr_width)) {
+        s_dmaeng_stats.bad_param++;
+        return -EINVAL;
+    }
+    if ((s_dmaeng_ops == (const struct arkrtos_ldrv_dmaengine_ops *)0) ||
+        (s_dmaeng_ops->config == (int32 (*)(uint32,
+            const arkrtos_ldrv_dma_slave_cfg_t *))0)) {
+        s_dmaeng_stats.config_unsup++;
+        return -ENOTSUP;
+    }
+    kcfg.dir       = (int32)cfg->direction;
+    kcfg.src_addr  = (arkrtos_uptr_t)cfg->src_addr;
+    kcfg.dst_addr  = (arkrtos_uptr_t)cfg->dst_addr;
+    kcfg.src_width = (uint32)cfg->src_addr_width;
+    kcfg.dst_width = (uint32)cfg->dst_addr_width;
+    kcfg.src_burst = cfg->src_maxburst;
+    kcfg.dst_burst = cfg->dst_maxburst;
+    kcfg.slave_id  = cfg->slave_id;
+    rc = s_dmaeng_ops->config((uint32)slot, &kcfg);
+    if (rc == 0) {
+        s_dmaeng_stats.configs++;
+    }
+    return rc;
+}
+
+static struct ldrv_dma_desc *ldrv_dma_desc_alloc(uint32 chan, int32 kind,
+                                                 int32 dir, unsigned long flags)
+{
+    uint32 i;
+
+    for (i = 0u; i < LDRV_DMA_DESC_MAX; i++) {
+        struct ldrv_dma_desc *d = &s_dma_desc[i];
+
+        if (d->state != LDRV_DMA_FREE) {
+            continue;
+        }
+        d->state  = LDRV_DMA_PREPARED;
+        d->kind   = (uint8)kind;
+        d->dir    = dir;
+        d->chan   = chan;
+        d->src    = (dma_addr_t)0;
+        d->dst    = (dma_addr_t)0;
+        d->len    = 0u;
+        d->sgl    = (struct scatterlist *)0;
+        d->sg_len = 0u;
+        d->residue = 0u;
+        d->tx.chan = (struct dma_chan *)0;
+        d->tx.cookie = 0;
+        d->tx.callback = (dma_async_tx_callback)0;
+        d->tx.callback_param = (void *)0;
+        d->tx.flags = flags;
+        return d;
+    }
+    return (struct ldrv_dma_desc *)0;
+}
+
+struct dma_async_tx_descriptor *dmaengine_prep_dma_memcpy(
+    struct dma_chan *chan, dma_addr_t dest, dma_addr_t src,
+    arkrtos_uptr_t len, unsigned long flags)
+{
+    int32 slot = ldrv_dma_slot(chan);
+    struct ldrv_dma_desc *d;
+
+    if ((slot < 0) || (len == 0u) ||
+        ((src == (dma_addr_t)0) && (dest == (dma_addr_t)0))) {
+        s_dmaeng_stats.bad_param++;
+        return (struct dma_async_tx_descriptor *)0;
+    }
+    d = ldrv_dma_desc_alloc((uint32)slot, LDRV_DMA_KIND_MEMCPY,
+                            (int32)DMA_MEM_TO_MEM, flags);
+    if (!d) {
+        s_dmaeng_stats.desc_full++;
+        return (struct dma_async_tx_descriptor *)0;
+    }
+    d->src = src;
+    d->dst = dest;
+    d->len = len;
+    d->residue = (uint32)len;
+    d->tx.chan = chan;
+    s_dmaeng_stats.prep_memcpy++;
+    return &d->tx;
+}
+
+struct dma_async_tx_descriptor *dmaengine_prep_slave_sg(
+    struct dma_chan *chan, struct scatterlist *sgl, unsigned int sg_len,
+    enum dma_transfer_direction dir, unsigned long flags)
+{
+    int32 slot = ldrv_dma_slot(chan);
+    struct ldrv_dma_desc *d;
+    struct scatterlist *sg;
+    uint32 i;
+    uint32 total = 0u;
+
+    if ((slot < 0) || (!sgl) || (sg_len == 0u) ||
+        ((int32)dir < (int32)DMA_MEM_TO_MEM) || ((int32)dir > (int32)DMA_DEV_TO_DEV)) {
+        s_dmaeng_stats.bad_param++;
+        return (struct dma_async_tx_descriptor *)0;
+    }
+    /* 段表里每一段的长度都要能算进残留量：`length` 是调用方给的（不是
+     * dma_length），本层不做映射，也不算"已映射段"的账。 */
+    sg = sgl;
+    for (i = 0u; (i < (uint32)sg_len) && sg; i++) {
+        total += sg->length;
+        sg = sg_next(sg);
+    }
+    if (total == 0u) {
+        s_dmaeng_stats.bad_param++;
+        return (struct dma_async_tx_descriptor *)0;
+    }
+    d = ldrv_dma_desc_alloc((uint32)slot, LDRV_DMA_KIND_SG, (int32)dir, flags);
+    if (!d) {
+        s_dmaeng_stats.desc_full++;
+        return (struct dma_async_tx_descriptor *)0;
+    }
+    d->sgl = sgl;
+    d->sg_len = (uint32)sg_len;
+    d->residue = total;
+    d->tx.chan = chan;
+    s_dmaeng_stats.prep_sg++;
+    return &d->tx;
+}
+
+/* 描述符指针必须落在本表内（驱动可能把野指针传进来）。 */
+static struct ldrv_dma_desc *ldrv_dma_desc_of(struct dma_async_tx_descriptor *tx)
+{
+    uint32 i;
+
+    if (!tx) {
+        return (struct ldrv_dma_desc *)0;
+    }
+    for (i = 0u; i < LDRV_DMA_DESC_MAX; i++) {
+        if (tx == &s_dma_desc[i].tx) {
+            return &s_dma_desc[i];
+        }
+    }
+    return (struct ldrv_dma_desc *)0;
+}
+
+dma_cookie_t dmaengine_submit(struct dma_async_tx_descriptor *tx)
+{
+    struct ldrv_dma_desc *d = ldrv_dma_desc_of(tx);
+    struct ldrv_dma_chan_state *st;
+    int32 slot;
+
+    if (!d || (d->state != LDRV_DMA_PREPARED)) {
+        s_dmaeng_stats.bad_param++;
+        return DMA_TRANS_NONE;
+    }
+    slot = ldrv_dma_slot(tx->chan);
+    if (slot < 0) {
+        s_dmaeng_stats.bad_param++;
+        return DMA_TRANS_NONE;
+    }
+    st = &s_dma_state[(uint32)slot];
+    if (st->q_count >= LDRV_DMA_QUEUE_MAX) {
+        s_dmaeng_stats.queue_full++;
+        return DMA_TRANS_NONE;
+    }
+    st->next_cookie++;
+    if (st->next_cookie == 0u) {
+        st->next_cookie = 1u;          /* 0 是 DMA_TRANS_NONE，跳过 */
+    }
+    tx->cookie = (dma_cookie_t)st->next_cookie;
+    st->last_used = st->next_cookie;
+    d->state = LDRV_DMA_SUBMITTED;
+    st->q[(st->q_head + st->q_count) % LDRV_DMA_QUEUE_MAX] =
+        (uint32)(d - &s_dma_desc[0]);
+    st->q_count++;
+    s_dmaeng_stats.submits++;
+    return tx->cookie;
+}
+
+/* 把队列里的描述符按序交给引擎。`complete()` 里会回调进来（同步引擎在
+ * `start()` 里就完成），所以用 `pumping`/`again` 两道闸把重入压成迭代：
+ * 栈深与队列长度无关，回调里再提交也不会把栈打穿。 */
+static void ldrv_dma_start_next(uint32 slot)
+{
+    struct ldrv_dma_chan_state *st = &s_dma_state[slot];
+
+    if (st->pumping != 0u) {
+        st->again = 1u;
+        return;
+    }
+    st->pumping = 1u;
+    do {
+        st->again = 0u;
+        while ((st->running == 0u) && (st->q_count > 0u)) {
+            struct ldrv_dma_desc *d = &s_dma_desc[st->q[st->q_head]];
+            arkrtos_ldrv_dma_xfer_t x;
+            int32 rc;
+
+            x.kind   = (int32)d->kind;
+            x.dir    = d->dir;
+            x.src    = (arkrtos_uptr_t)d->src;
+            x.dst    = (arkrtos_uptr_t)d->dst;
+            x.len    = (uint32)d->len;
+            x.sgl    = d->sgl;
+            x.sg_len = d->sg_len;
+
+            st->running = 1u;
+            s_dmaeng_stats.started++;
+            if (s_dmaeng_ops->start == (int32 (*)(uint32, uint32,
+                    const arkrtos_ldrv_dma_xfer_t *))0) {
+                rc = -ENOTSUP;
+            } else {
+                rc = s_dmaeng_ops->start(slot, (uint32)d->tx.cookie, &x);
+            }
+            if (rc < 0) {
+                /* 没启动：这一笔连回调都不该有（它从未交给设备）。 */
+                s_dmaeng_stats.start_errors++;
+                st->running = 0u;
+                st->q_head = (st->q_head + 1u) % LDRV_DMA_QUEUE_MAX;
+                st->q_count--;
+                d->state = LDRV_DMA_FREE;
+                continue;
+            }
+            /* 同步引擎：complete() 已把 running 清 0 并把描述符出队，
+             * 循环继续下一笔；异步引擎：running 仍是 1，退出等待回报。 */
+        }
+    } while (st->again != 0u);
+    st->pumping = 0u;
+}
+
+void dma_async_issue_pending(struct dma_chan *chan)
+{
+    int32 slot = ldrv_dma_slot(chan);
+
+    if (slot < 0) {
+        s_dmaeng_stats.bad_param++;
+        return;
+    }
+    ldrv_dma_start_next((uint32)slot);
+}
+
+void arkrtos_ldrv_dmaengine_complete(uint32 chan, uint32 cookie, uint32 residue)
+{
+    struct ldrv_dma_chan_state *st;
+    struct ldrv_dma_desc *d;
+
+    if ((chan >= LDRV_DMA_CH_MAX) ||
+        (s_dmaeng_ops == (const struct arkrtos_ldrv_dmaengine_ops *)0) ||
+        (s_dma_state[chan].registered == 0u)) {
+        s_dmaeng_stats.stray_complete++;
+        return;
+    }
+    st = &s_dma_state[chan];
+    if ((st->running == 0u) || (st->q_count == 0u)) {
+        s_dmaeng_stats.stray_complete++;
+        return;
+    }
+    d = &s_dma_desc[st->q[st->q_head]];
+    if ((uint32)d->tx.cookie != cookie) {
+        s_dmaeng_stats.bad_cookie++;
+        return;
+    }
+    d->residue = residue;
+    d->state = LDRV_DMA_DONE;
+    st->last_completed = cookie;
+    st->last_residue = residue;
+    st->running = 0u;
+    st->q_head = (st->q_head + 1u) % LDRV_DMA_QUEUE_MAX;
+    st->q_count--;
+    s_dmaeng_stats.completes++;
+
+    /* 回调在描述符仍有效时跑（回调里能读 tx->cookie），跑完才回收。 */
+    if ((d->tx.flags & DMA_PREP_INTERRUPT) != 0ul && d->tx.callback) {
+        dma_async_tx_callback cb = d->tx.callback;
+        void *param = d->tx.callback_param;
+
+        s_dmaeng_stats.callbacks++;
+        cb(param);
+    }
+    d->state = LDRV_DMA_FREE;
+    ldrv_dma_start_next(chan);
+}
+
+enum dma_status dmaengine_tx_status(struct dma_chan *chan, dma_cookie_t cookie,
+                                    struct dma_tx_state *state)
+{
+    int32 slot = ldrv_dma_slot(chan);
+    struct ldrv_dma_chan_state *st;
+    uint32 i;
+
+    if (slot < 0) {
+        s_dmaeng_stats.bad_param++;
+        return DMA_ERROR;
+    }
+    st = &s_dma_state[(uint32)slot];
+    if (state) {
+        state->residue_granularity = DMA_RESIDUE_GRANULARITY_DESCRIPTOR;
+        state->last = (dma_cookie_t)st->last_completed;
+        state->used = (dma_cookie_t)st->last_used;
+        state->residue = 0u;
+    }
+    if (cookie <= DMA_TRANS_NONE) {
+        return DMA_IN_PROGRESS;        /* Linux 同口径：没给 cookie 就是"在途" */
+    }
+    if ((uint32)cookie <= st->last_completed) {
+        if (state) {
+            /* 描述符已经回收，残留量只能从通道侧回放（否则调用方读到 0，
+             * 把"引擎报了 2 字节没搬"当成"全搬完了"）。 */
+            state->residue = st->last_residue;
+        }
+        return DMA_COMPLETE;
+    }
+    for (i = 0u; i < st->q_count; i++) {
+        struct ldrv_dma_desc *d =
+            &s_dma_desc[st->q[(st->q_head + i) % LDRV_DMA_QUEUE_MAX]];
+
+        if ((uint32)d->tx.cookie == (uint32)cookie) {
+            if (state) {
+                state->residue = d->residue;
+            }
+            return DMA_IN_PROGRESS;
+        }
+    }
+    /* > last_used：从没发过这个号；或者发过但被 terminate 丢了 —— 都不会
+     * 再完成，如实报错误，不报 IN_PROGRESS 让调用方永久等待。 */
+    return DMA_ERROR;
+}
+
+int dmaengine_terminate_sync(struct dma_chan *chan)
+{
+    return ldrv_dma_terminate(chan, "sync");
+}
+
+int dmaengine_terminate_all(struct dma_chan *chan)
+{
+    return ldrv_dma_terminate(chan, "all");
+}
+
+int dmaengine_terminate_async(struct dma_chan *chan)
+{
+    /* 引擎的 stop 是同步的（见 arkrtos_ldrv.h 的契约），所以 async 与 sync
+     * 同一份实现；名字保留只是为了驱动源码不改。 */
+    return ldrv_dma_terminate(chan, "async");
+}
+
+void dmaengine_synchronize(struct dma_chan *chan)
+{
+    /* stop 已经同步等住了硬件，这里没有等待队列要排。句柄非法时只记账。 */
+    if (ldrv_dma_slot(chan) < 0) {
+        s_dmaeng_stats.bad_param++;
+    }
+}
+
+int32 arkrtos_ldrv_dmaengine_stats(arkrtos_ldrv_dmaengine_stats_t *out)
+{
+    if (!out) {
+        return ARKRTOS_LDRV_ERR_PARAM;
+    }
+    *out = s_dmaeng_stats;
+    return ARKRTOS_LDRV_OK;
+}
+
+uint32 arkrtos_ldrv_dmaengine_pending(uint32 chan)
+{
+    if ((chan >= LDRV_DMA_CH_MAX) || (s_dma_state[chan].registered == 0u)) {
+        return 0u;
+    }
+    return s_dma_state[chan].q_count;
 }
 
 #endif /* ARKRTOS_USE_LINUX_DRV */

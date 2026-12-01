@@ -34,12 +34,16 @@ QEMU 串口逐行对账（5 路 GPIO 探测 + 负向探测 + gpiolib 读数 + �
 边界
 ----
 - 这一档只覆盖 shim 与 **一个** 真驱动（gpio-mxc）；中断子系统、sysfs 与
-  debugfs 只做「框架语义」不做硬件后端/文件系统。`gpiod_*` 描述符层（消费侧 API + 两格 `<编号,标志>` 约定）、regmap
+  debugfs 只做「框架语义」不做硬件后端/文件系统；dmaengine 只做**框架层**
+  （描述符/cookie/提交队列/完成回调/terminate），引擎寄存器与 cache 维护在
+  板级 ops 里，QEMU 的"引擎"是 CPU 拷贝。`gpiod_*` 描述符层（消费侧 API + 两格 `<编号,标志>` 约定）、regmap
   （MMIO 寄存器映射）、pinctrl（状态名 + 板级 apply 回调）、DMA 映射（分配与
   cache 维护交板级 ops）、sysfs 属性表（登记 + 分组前缀 + 按名派发 + emit 截断，
   不做 VFS）与 debugfs 值表（目录前缀 + u8..u64/x8..x64/bool 按名读写，不做
-  file_operations）已落地，判据在 [GPIOD] / [REGMAP] / [PINCTRL] / [DMA] /
-  [SYSFS] / [DBGFS] 段（见 docs/Linux驱动源码级移植-shim.md）。
+  file_operations）与 dmaengine 框架（描述符 + cookie + 提交队列 + 完成回调 +
+  terminate，引擎在板级 ops）已落地，判据在 [GPIOD] / [REGMAP] / [PINCTRL] /
+  [DMA] / [SYSFS] / [DBGFS] / [DMAENG] 段（见
+  docs/Linux驱动源码级移植-shim.md）。
 - QEMU 的 imx GPIO 模型不实现中断（`to_irq` 走 -ENOSYS），也不把输出回灌 PSR；
   这两个边界是**实测的仿真事实**，门禁按它们判，并在文档里写清。
 - 不做 `.ko` 加载：Ark 自研 ABI，`.ko` 已移出范围。
@@ -68,6 +72,7 @@ ROOT = os.path.dirname(HERE)
 MAKEFILE_REL = "example/qemu_imx6ull_ark/Makefile"
 BOARD_C_REL = os.path.join("board", "imx6ull_100ask", "arkrtos_board.c")
 MXC_C_REL = os.path.join("board", "imx6ull_100ask", "drvgpio_mxc.c")
+LDRV_H_REL = os.path.join("kernelsrc", "include", "arkrtos_ldrv.h")
 FEATURES_REL = os.path.join("kernelsrc", "include", "arkrtos_features.h")
 KCONFIG_REL = os.path.join("config", "kconfig", "Kconfig.features")
 
@@ -198,6 +203,7 @@ def load_geometry():
     try:
         board = _read(BOARD_C_REL)
         mxc = _read(MXC_C_REL)
+        ldrv_h = _read(LDRV_H_REL)
     except OSError:
         return None
 
@@ -205,7 +211,9 @@ def load_geometry():
     m_base = re.search(r"#define\s+IMX6UL_GPIO_BASE\(n\)\s+(.+)$", board, re.M)
     m_lines = re.search(r"#define\s+MXC_GPIO_NR_LINES\s+([0-9]+)[uU]?", mxc)
     m_irq = re.search(r"#define\s+IMX6UL_GPIO_IRQ\(n\)\s+(.+)$", board, re.M)
-    if not (m_num and m_base and m_lines and m_irq):
+    m_desc = re.search(r"#define\s+ARK_LDRV_DMA_DESC_MAX\s+([0-9]+)[uU]?\s*$",
+                       ldrv_h, re.M)
+    if not (m_num and m_base and m_lines and m_irq and m_desc):
         return None
 
     num = int(m_num.group(1))
@@ -224,7 +232,8 @@ def load_geometry():
         if v2 is None:
             return None
         irqs.append(v2)
-    return {"num": num, "lines": lines, "bases": bases, "irqs": irqs}
+    return {"num": num, "lines": lines, "bases": bases, "irqs": irqs,
+            "dma_desc_max": int(m_desc.group(1))}
 
 
 # ----------------------------------------------------------------------
@@ -658,6 +667,45 @@ def judge(text, geo):
     need(r"^\[DBGFS\] stats_eisdir=1$", "debugfs: stats directory access counted")
     need(r"^\[DBGFS\] PASS$", "DBGFS PASS")
 
+    # --- dmaengine：描述符/cookie/提交队列/完成回调/terminate（引擎在板级）---
+    need(r"^\[DMAENG\] noeng_errno=-19$", "dmaengine: no engine -> -ENODEV")
+    need(r"^\[DMAENG\] register=0$", "dmaengine: engine registered")
+    need(r"^\[DMAENG\] req_ok=1$", "dmaengine: two channels by name and by NULL name")
+    need(r"^\[DMAENG\] exclusive=1$", "dmaengine: a channel is handed out once")
+    need(r"^\[DMAENG\] nofree_errno=-19$", "dmaengine: no free channel -> -ENODEV")
+    need(r"^\[DMAENG\] config_rc=0$", "dmaengine: slave config accepted")
+    need(r"^\[DMAENG\] config_cb=1$", "dmaengine: board config callback ran")
+    need(r"^\[DMAENG\] prep_memcpy=1$", "dmaengine: memcpy descriptor prepared")
+    need(r"^\[DMAENG\] cookie1=1$", "dmaengine: cookies start at 1")
+    need(r"^\[DMAENG\] status_queued=1$", "dmaengine: submitted -> IN_PROGRESS")
+    need(r"^\[DMAENG\] status_done=0$", "dmaengine: completion -> DMA_COMPLETE")
+    need(r"^\[DMAENG\] memcpy_data=1$", "dmaengine: memcpy moved the bytes")
+    need(r"^\[DMAENG\] residue=0$", "dmaengine: synchronous engine reports no residue")
+    need(r"^\[DMAENG\] prep_sg=1$", "dmaengine: slave_sg descriptor prepared")
+    need(r"^\[DMAENG\] sg_cookie=2$", "dmaengine: per-channel counter keeps going")
+    need(r"^\[DMAENG\] sg_residue=5$", "dmaengine: in-flight residue is the requested length")
+    need(r"^\[DMAENG\] sg_status=0$", "dmaengine: sg completion -> DMA_COMPLETE")
+    need(r"^\[DMAENG\] sg_data=1$", "dmaengine: segments land back to back at the configured address")
+    need(r"^\[DMAENG\] queue_full=0$", "dmaengine: queue full -> cookie 0, not a silent drop")
+    need(r"^\[DMAENG\] pending4=4$", "dmaengine: queue depth is what was submitted")
+    need(r"^\[DMAENG\] terminate_rc=0$", "dmaengine: terminate succeeds")
+    need(r"^\[DMAENG\] stops=1$", "dmaengine: terminate calls the board stop once")
+    need(r"^\[DMAENG\] pending0=0$", "dmaengine: terminate drops the queue")
+    need(r"^\[DMAENG\] terminated_status=3$", "dmaengine: a dropped cookie reports DMA_ERROR")
+    need(r"^\[DMAENG\] fail_status=3$", "dmaengine: failed start reports DMA_ERROR")
+    need(r"^\[DMAENG\] fail_pending=0$", "dmaengine: failed start leaves no descriptor behind")
+    need(r"^\[DMAENG\] stats_start_errors=1$", "dmaengine: stats start error counted")
+    need(r"^\[DMAENG\] desc_max=%d$" % geo["dma_desc_max"],
+         "dmaengine: the descriptor table caps prep")
+    need(r"^\[DMAENG\] stats_desc_full=1$", "dmaengine: stats descriptor-table full counted")
+    need(r"^\[DMAENG\] desc_reclaim=1$", "dmaengine: terminate hands prepared descriptors back")
+    need(r"^\[DMAENG\] stats_ok=0$", "dmaengine: stats readable")
+    need(r"^\[DMAENG\] stats_releases=2$", "dmaengine: releases counted")
+    need(r"^\[DMAENG\] unregister=0$", "dmaengine: engine unregistered")
+    need(r"^\[DMAENG\] stats_cleared=0$", "dmaengine: unregister clears the ledger")
+    need(r"^\[DMAENG\] noeng_again=-19$", "dmaengine: no engine after unregister")
+    need(r"^\[DMAENG\] PASS$", "DMAENG PASS")
+
     # --- 任何失败/中止都不能出现 ---
     for bad_tok in ("FAIL", "A7 FATAL", "A7 FAULT", "A7 USER FAULT", "STK"):
         if bad_tok in text:
@@ -895,6 +943,45 @@ def _synthetic(geo, **over):
     ]
     if over.get("hog_pass", True):
         rows.append("[HOG] PASS")
+    if over.get("dmaeng_pass", True):
+        rows += [
+            "[DMAENG] noeng_errno=%d" % over.get("de_noeng", -19),
+            "[DMAENG] register=%d" % over.get("de_reg", 0),
+            "[DMAENG] req_ok=%d" % over.get("de_req", 1),
+            "[DMAENG] exclusive=%d" % over.get("de_excl", 1),
+            "[DMAENG] nofree_errno=%d" % over.get("de_nofree", -19),
+            "[DMAENG] config_rc=%d" % over.get("de_cfg", 0),
+            "[DMAENG] config_cb=%d" % over.get("de_cfg_cb", 1),
+            "[DMAENG] prep_memcpy=%d" % over.get("de_prep", 1),
+            "[DMAENG] cookie1=%d" % over.get("de_cookie1", 1),
+            "[DMAENG] status_queued=%d" % over.get("de_queued", 1),
+            "[DMAENG] status_done=%d" % over.get("de_done", 0),
+            "[DMAENG] memcpy_data=%d" % over.get("de_data", 1),
+            "[DMAENG] residue=%d" % over.get("de_residue", 0),
+            "[DMAENG] prep_sg=%d" % over.get("de_prep_sg", 1),
+            "[DMAENG] sg_cookie=%d" % over.get("de_sg_cookie", 2),
+            "[DMAENG] sg_residue=%d" % over.get("de_sg_residue", 5),
+            "[DMAENG] sg_status=%d" % over.get("de_sg_status", 0),
+            "[DMAENG] sg_data=%d" % over.get("de_sg_data", 1),
+            "[DMAENG] queue_full=%d" % over.get("de_qfull", 0),
+            "[DMAENG] pending4=%d" % over.get("de_pending", 4),
+            "[DMAENG] terminate_rc=%d" % over.get("de_term", 0),
+            "[DMAENG] stops=%d" % over.get("de_stops", 1),
+            "[DMAENG] pending0=%d" % over.get("de_pending0", 0),
+            "[DMAENG] terminated_status=%d" % over.get("de_term_status", 3),
+            "[DMAENG] fail_status=%d" % over.get("de_fail_status", 3),
+            "[DMAENG] fail_pending=%d" % over.get("de_fail_pending", 0),
+            "[DMAENG] stats_start_errors=%d" % over.get("de_start_err", 1),
+            "[DMAENG] desc_max=%d" % over.get("de_desc_max", geo["dma_desc_max"]),
+            "[DMAENG] stats_desc_full=%d" % over.get("de_desc_full", 1),
+            "[DMAENG] desc_reclaim=%d" % over.get("de_reclaim", 1),
+            "[DMAENG] stats_ok=%d" % over.get("de_stats", 0),
+            "[DMAENG] stats_releases=%d" % over.get("de_releases", 2),
+            "[DMAENG] unregister=%d" % over.get("de_unreg", 0),
+            "[DMAENG] stats_cleared=%d" % over.get("de_cleared", 0),
+            "[DMAENG] noeng_again=%d" % over.get("de_noeng2", -19),
+            "[DMAENG] PASS",
+        ]
     rows += [
         "[IRQSHARE] req_a=%d" % over.get("sh_reqa", 0),
         "[IRQSHARE] req_b=%d" % over.get("sh_reqb", 0),
@@ -1170,6 +1257,27 @@ def self_check():
         ("debugfs stray not counted", {"dbg_stats_stray": 0}),
         ("debugfs stats not recorded", {"dbg_stats_dup": 0}),
         ("debugfs PASS missing", {"debugfs_pass": False}),
+        ("dmaengine handed out a channel with no engine", {"de_noeng": 0}),
+        ("dmaengine handed the same channel out twice", {"de_excl": 0}),
+        ("dmaengine cookies did not start at 1", {"de_cookie1": 0}),
+        ("dmaengine submitted cookie not in flight", {"de_queued": 0}),
+        ("dmaengine completion not reported", {"de_done": 1}),
+        ("dmaengine memcpy moved nothing", {"de_data": 0}),
+        ("dmaengine in-flight residue invented", {"de_sg_residue": 0}),
+        ("dmaengine sg segments overwrote each other", {"de_sg_data": 0}),
+        ("dmaengine queue full silently dropped", {"de_qfull": 1, "de_pending": 4}),
+        ("dmaengine terminate did not stop the engine", {"de_stops": 0}),
+        ("dmaengine terminate left the queue behind", {"de_pending0": 4}),
+        ("dmaengine dropped cookie reported COMPLETE", {"de_term_status": 0}),
+        ("dmaengine failed start still reported in flight", {"de_fail_status": 1}),
+        ("dmaengine failed start left a descriptor behind",
+         {"de_fail_pending": 1, "de_start_err": 0}),
+        ("dmaengine descriptor table overflowed", {"de_desc_max": 17}),
+        ("dmaengine descriptor-table full not counted", {"de_desc_full": 0}),
+        ("dmaengine terminate leaked prepared descriptors", {"de_reclaim": 0}),
+        ("dmaengine unregister kept the ledger", {"de_cleared": 1}),
+        ("dmaengine served a channel after unregister", {"de_noeng2": 0}),
+        ("dmaengine PASS missing", {"dmaeng_pass": False}),
         ("fatal leaked", {"extra": "[A7 FATAL] dabt pc=80002260 far=0209C024"}),
     ]
     ok_all = True
@@ -1250,7 +1358,7 @@ def run_host_test(cc, outdir):
     m = re.search(r"checks=(\d+) fails=0", out)
     ok("host test %s checks (%s)" % (m.group(1) if m else "?",
                                      "arena/of/platform/devres/gpiolib/"
-                                     "dma/sg/dma_pool/dma_mask/clk/sysfs/debugfs/printf"),
+                                     "dma/sg/dma_pool/dma_mask/clk/sysfs/debugfs/dmaengine/printf"),
        "host")
 
 
@@ -1356,9 +1464,17 @@ def main(argv):
            "parents and bad params counted, u8..u64 decimal and x8..x64 "
            "zero-padded hex reads, bool Y/N, decimal and 0x writes with one "
            "trailing newline, per-width -ERANGE, -EISDIR/-ENOENT/-EACCES, "
-           "recursive remove, stats ledger), "
+           "recursive remove, stats ledger), dmaengine (framework owns the "
+           "descriptors/cookies/submit queue/completion callback/terminate "
+           "while the board owns the engine, per-channel cookies from 1, "
+           "exclusive channels, queue-full -> cookie 0 not a silent drop, "
+           "in-flight residue is the requested length and the last reported "
+           "residue is replayed after the descriptor is recycled, terminate "
+           "stops the engine and hands prepared descriptors back, failed "
+           "start reports DMA_ERROR without a callback, ledger cleared on "
+           "re-register), "
            "[LDRV]/[GPIOD]/[REGMAP]/[PINCTRL]/[DMA]/[SG]/[DMAPOOL]/[DMAMASK]/"
-           "[CLK]/[SYSFS]/[DBGFS]/"
+           "[CLK]/[SYSFS]/[DBGFS]/[DMAENG]/"
            "[GPIOARR]/[DEBOUNCE]/"
            "[HOG]/[IRQSHARE]/[IRQTHREAD] "
            "PASS on %s"

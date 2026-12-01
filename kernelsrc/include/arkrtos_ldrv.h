@@ -19,8 +19,11 @@
 *             gpiolib（chip + legacy 编号接口）、clk 哑实现、printk、kmalloc、
 *             readl/writel、of_property、request_irq（挂在内核中断账本上，
 *             见 arkrtos_irq.h）、`gpiod_*` 描述符、regmap（MMIO）、pinctrl
-*             状态选择、DMA 映射（分配与 cache 维护交板级，见下）。
-*             **没有**电源管理、sysfs、threaded IRQ、scatterlist/dmaengine；
+*             状态选择、DMA 映射与 scatterlist（分配与 cache 维护交板级）、
+*             dma_pool、dmaengine 框架（描述符/提交/回调在本层，引擎在板级）、
+*             sysfs 属性表与 debugfs 值表（都只做登记与按名读写，不做 VFS）；
+*             **没有**电源管理、真正的 sysfs/debugfs 文件系统、genirq 的
+*             线程化中断（只有下半部泵，见下）；
 *          4. 分配器是链接期定长的静态 arena，不允许睡眠；`GFP_*` 被忽略。
 */
 #ifndef __ARKRTOS_LDRV_H__
@@ -35,6 +38,7 @@ extern "C" {
 /* 这里只用指针，不 include <linux/device.h>：本头是内核侧契约，不该把 shim 的
  * 头文件拖进内核核心的编译单元。 */
 struct device;
+struct scatterlist;
 
 /* shim 的静态堆（字节）。0 = 关档（同 ARKRTOS_USE_LINUX_DRV=0），>0 时在 .bss
  * 里开一块 arena。默认 4 KB：一个 platform 设备私有的 `struct mxc_gpio_port`
@@ -335,6 +339,120 @@ int32 arkrtos_ldrv_debugfs_read(const char *name, char *buf, uint32 len);
 int32 arkrtos_ldrv_debugfs_write(const char *name, const char *buf, uint32 len);
 /* 读账本；out 为空返回 ARKRTOS_LDRV_ERR_PARAM。 */
 int32 arkrtos_ldrv_debugfs_stats(arkrtos_ldrv_debugfs_stats_t *out);
+
+/* ============================================================
+ * dmaengine 的板级 ops（**板级责任**）
+ * @details 框架部分（描述符、cookie、提交队列、完成回调、terminate）在 shim
+ *          里；真正编程传输控制器的是板级 —— 寄存器布局、通道映射、中断号
+ *          都是芯片而不是本层。注册一个引擎：
+ *
+ *              arkrtos_ldrv_dmaengine_set_engine("dma0", 2u, &my_ops);
+ *
+ *          没有注册引擎时 `dma_request_chan()` 一律 `ERR_PTR(-ENODEV)` ——
+ *          响亮的失败，不假装有通道。
+ *
+ *          完成回报：引擎每完成一笔，必须调
+ *          `arkrtos_ldrv_dmaengine_complete(chan, cookie, residue)`。允许在
+ *          `start()` 里同步调（QEMU 的循环拷贝引擎就是）；也允许事后从中断/
+ *          任务里调。**同一个通道同时只跑一笔**（框架串行化）：上一笔没完成
+ *          之前不会再调 `start()`。
+ *
+ *          约定：`chan` 是引擎内的通道号（0..channels-1，不是句柄）；
+ *          `cookie` 是框架发号的整型（≥1），完成时必须原样回传；
+ *          `residue` 是完成时的残留字节数（正常 0）。`stop()` 必须是同步的
+ *          （返回时硬件已停）；`start()`/`stop()`/`config()` 可以为 NULL，
+ *          语义分别是「不会成功启动（如实回错误）」「引擎本来就是同步停的、
+ *          不需要通知」「不支持从设备配置」（回 -ENOTSUP）。
+ *
+ *          `dmaengine_terminate_*()`：先调 `stop()`（非 NULL 且确有在途），
+ *          再把本通道队列里的**以及已预好但从未提交的**描述符全部交还描述符
+ *          表（后者不给回，16 条预满就再也拿不到）。被丢的 cookie 之后报
+ *          `DMA_ERROR`，不会报 `IN_PROGRESS` 让调用方永久等待；引擎如果违反
+ *          「stop 同步」的契约，后续 completion 会落进 `stray_complete`。
+ * ============================================================ */
+
+/* 一笔传输的描述（`kind` = 0 是 memcpy，1 是 slave_sg）。`src`/`dst`/`len`
+ * 只在 kind=0 时有效；`sgl`/`sg_len` 只在 kind=1 时有效，且段表在传输完成
+ * 之前必须一直有效（本层不复制段表，也不替调用方映射地址）。 */
+typedef struct {
+    int32              kind;
+    int32              dir;     /* 0..3，同 enum dma_transfer_direction */
+    arkrtos_uptr_t     src;
+    arkrtos_uptr_t     dst;
+    uint32             len;     /* 字节 */
+    struct scatterlist *sgl;
+    uint32             sg_len;
+} arkrtos_ldrv_dma_xfer_t;
+
+/* 从设备配置的板级形状（与驱动侧 struct dma_slave_config 逐字段对应）。
+ * `src_width`/`dst_width` 是字节数，0 = 未指定。 */
+typedef struct {
+    int32          dir;
+    arkrtos_uptr_t src_addr;
+    arkrtos_uptr_t dst_addr;
+    uint32         src_width;
+    uint32         dst_width;
+    uint32         src_burst;
+    uint32         dst_burst;
+    uint32         slave_id;
+} arkrtos_ldrv_dma_slave_cfg_t;
+
+/* 框架三张定长表的深度（驱动自检/门禁按它们判"满了要响亮失败"）。 */
+#ifndef ARK_LDRV_DMA_CH_MAX
+#define ARK_LDRV_DMA_CH_MAX    8
+#endif
+#ifndef ARK_LDRV_DMA_DESC_MAX
+#define ARK_LDRV_DMA_DESC_MAX  16
+#endif
+#ifndef ARK_LDRV_DMA_QUEUE_MAX
+#define ARK_LDRV_DMA_QUEUE_MAX 4
+#endif
+
+struct arkrtos_ldrv_dmaengine_ops {
+    int32 (*start)(uint32 chan, uint32 cookie,
+                   const arkrtos_ldrv_dma_xfer_t *xfer);
+    int32 (*stop)(uint32 chan);
+    int32 (*config)(uint32 chan, const arkrtos_ldrv_dma_slave_cfg_t *cfg);
+};
+
+/* 登记/注销引擎（`ops == NULL` 或 `channels == 0` 为注销）。注销时仍在跑的
+ * 传输会被停掉、排队描述符标 terminated；有通道被占用时回 `-EBUSY`。`name`
+ * 是 `dma_request_chan()` 的匹配串（NULL = 任意名字都匹配）。
+ * 返回 0 / 负 errno。 */
+int32 arkrtos_ldrv_dmaengine_set_engine(const char *name, uint32 channels,
+                                        const struct arkrtos_ldrv_dmaengine_ops *ops);
+
+/* 引擎完成一笔（IRQ 或任务上下文均可）。cookie 对不上/没有在途工作时计数，
+ * 不去猜是谁的完成。 */
+void arkrtos_ldrv_dmaengine_complete(uint32 chan, uint32 cookie, uint32 residue);
+
+/* 账本：每一条都是「驱动/引擎写错了」的证据，不是装饰。 */
+typedef struct {
+    uint32 requests;       /* dma_request_chan 成功次数 */
+    uint32 releases;       /* dma_release_channel 成功次数 */
+    uint32 configs;        /* slave_config 成功派发次数 */
+    uint32 config_unsup;   /* 引擎没有 config 回调的次数（-ENOTSUP） */
+    uint32 prep_memcpy;    /* prep_dma_memcpy 成功次数 */
+    uint32 prep_sg;        /* prep_slave_sg 成功次数 */
+    uint32 submits;        /* submit 入队成功次数 */
+    uint32 queue_full;     /* 队列满导致 submit 失败次数 */
+    uint32 desc_full;      /* 描述符表满导致 prep 失败次数 */
+    uint32 started;        /* 交给引擎 start 的次数（含引擎返回错误） */
+    uint32 start_errors;   /* 引擎 start 返回负值的次数 */
+    uint32 completes;      /* 有效完成回报次数 */
+    uint32 callbacks;      /* 因 DMA_PREP_INTERRUPT 而调的回调次数 */
+    uint32 terminations;   /* terminate 调用次数（含无事可停） */
+    uint32 terminated;     /* 被终止丢弃的描述符数 */
+    uint32 stray_complete; /* 没有在途工作时的完成回报次数 */
+    uint32 bad_cookie;     /* 在途工作存在但 cookie 对不上的次数 */
+    uint32 no_engine;      /* 没有引擎就取通道的次数 */
+    uint32 no_channel;     /* 没有空闲通道/名字不匹配的次数 */
+    uint32 bad_param;      /* 空指针/非法方向/非法位宽等参数错误次数 */
+} arkrtos_ldrv_dmaengine_stats_t;
+
+int32  arkrtos_ldrv_dmaengine_stats(arkrtos_ldrv_dmaengine_stats_t *out);
+/* 该引擎通道上排队（含在途）的描述符数；越界返回 0。 */
+uint32 arkrtos_ldrv_dmaengine_pending(uint32 chan);
 
 #ifdef __cplusplus
 }
