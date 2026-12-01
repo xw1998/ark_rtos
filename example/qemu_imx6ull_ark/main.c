@@ -59,6 +59,7 @@
 #include <linux/debugfs.h>       /* 调试值表：u8..u64/x8..x64/bool 按名读写（不做 file_operations） */
 #include <linux/dmaengine.h>     /* 传输引擎：描述符/cookie/提交队列/完成回调/terminate（引擎在板级） */
 #include <linux/i2c.h>          /* I2C 总线：适配器/客户端/驱动/传输/SMBus 助手 */
+#include <linux/iommu.h>         /* IOMMU：域/设备绑定/映射账本（页表与 TLB 在板级） */
 #endif
 
 /* A-profile 的软件帧是 64 字节整帧（16 字），一个任务 2 KB 与其它 QEMU 目标
@@ -2970,6 +2971,280 @@ static void i2c_demo(void)
 }
 
 /* ============================================================
+ * IOMMU 框架的端到端读数（[IOMMU] 行）
+ * @details i.MX6UL **没有** IOMMU，所以这里装的不是控制器驱动，而是
+ *          "影子页表 + 记账"的板级 ops：它证明的是框架层的每一条决定（域池、
+ *          设备绑定、对齐/窗口/重叠/权限校验、整条撤销、缺页派发、账本），
+ *          不证明任何硬件地址转换。接真 IOMMU 时换掉这份 ops 即可，驱动代码
+ *          一行不改 —— 这正是"寄存器时序归板级"的分工。
+ * ============================================================ */
+
+#define IOMMU_DEMO_ENT 4
+
+static int  s_iommu_demo_root;
+static int32 s_iommu_demo_bad;
+static uint32 s_iommu_demo_map_calls;
+static uint32 s_iommu_demo_unmap_calls;
+static uint32 s_iommu_demo_tlb_calls;
+static uint32 s_iommu_demo_domain_frees;
+static int32 s_iommu_demo_fault_calls;
+static unsigned long s_iommu_demo_fault_iova;
+static struct
+{
+    arkrtos_uptr_t iova;
+    arkrtos_uptr_t paddr;
+    arkrtos_uptr_t size;
+} s_iommu_demo_pt[IOMMU_DEMO_ENT];
+static uint32 s_iommu_demo_pt_n;
+
+static void *iommu_demo_domain_alloc(void)
+{
+    return (void *)&s_iommu_demo_root;
+}
+
+static void iommu_demo_domain_free(void *priv)
+{
+    if(priv == (void *)&s_iommu_demo_root)
+    {
+        s_iommu_demo_domain_frees++;
+    }
+}
+
+static int32 iommu_demo_map(void *priv, arkrtos_uptr_t iova,
+                            arkrtos_uptr_t paddr, arkrtos_uptr_t size,
+                            uint32 prot)
+{
+    (void)prot;
+    if(priv != (void *)&s_iommu_demo_root)
+    {
+        return -EINVAL;
+    }
+    s_iommu_demo_map_calls++;
+    if(s_iommu_demo_pt_n >= (uint32)IOMMU_DEMO_ENT)
+    {
+        return -ENOSPC;
+    }
+    s_iommu_demo_pt[s_iommu_demo_pt_n].iova = iova;
+    s_iommu_demo_pt[s_iommu_demo_pt_n].paddr = paddr;
+    s_iommu_demo_pt[s_iommu_demo_pt_n].size = size;
+    s_iommu_demo_pt_n++;
+    return 0;
+}
+
+static arkrtos_uptr_t iommu_demo_unmap(void *priv, arkrtos_uptr_t iova,
+                                       arkrtos_uptr_t size)
+{
+    uint32 i;
+
+    if(priv != (void *)&s_iommu_demo_root)
+    {
+        return 0u;
+    }
+    s_iommu_demo_unmap_calls++;
+    for(i = 0u; i < s_iommu_demo_pt_n; i++)
+    {
+        if((s_iommu_demo_pt[i].iova == iova) && (s_iommu_demo_pt[i].size == size))
+        {
+            uint32 k;
+
+            for(k = i; (k + 1u) < s_iommu_demo_pt_n; k++)
+            {
+                s_iommu_demo_pt[k] = s_iommu_demo_pt[k + 1u];
+            }
+            s_iommu_demo_pt_n--;
+            return size;
+        }
+    }
+    return 0u;
+}
+
+static arkrtos_uptr_t iommu_demo_iova_to_phys(void *priv, arkrtos_uptr_t iova)
+{
+    uint32 i;
+
+    (void)priv;
+    for(i = 0u; i < s_iommu_demo_pt_n; i++)
+    {
+        if((iova >= s_iommu_demo_pt[i].iova) &&
+           (iova < (s_iommu_demo_pt[i].iova + s_iommu_demo_pt[i].size)))
+        {
+            return s_iommu_demo_pt[i].paddr + (iova - s_iommu_demo_pt[i].iova);
+        }
+    }
+    return 0u;
+}
+
+static void iommu_demo_tlb_sync(void *priv, arkrtos_uptr_t iova,
+                                arkrtos_uptr_t size, int all)
+{
+    (void)priv;
+    (void)iova;
+    (void)size;
+    (void)all;
+    s_iommu_demo_tlb_calls++;
+}
+
+static int iommu_demo_fault(struct iommu_domain *domain, struct device *dev,
+                            unsigned long iova, int flags, void *token)
+{
+    (void)domain;
+    (void)dev;
+    (void)flags;
+    (void)token;
+    s_iommu_demo_fault_calls++;
+    s_iommu_demo_fault_iova = iova;
+    return 0;
+}
+
+static const struct arkrtos_ldrv_iommu_ops s_iommu_demo_ops =
+{
+    "demo-iommu",
+    65536u,
+    iommu_demo_domain_alloc,
+    iommu_demo_domain_free,
+    iommu_demo_map,
+    iommu_demo_unmap,
+    iommu_demo_iova_to_phys,
+    iommu_demo_tlb_sync,
+};
+
+static void iommu_kv(const char *key, int32 got, int32 want)
+{
+    gext_kv("IOMMU", key, got);
+    if(got != want)
+    {
+        s_iommu_demo_bad = 1;
+    }
+}
+
+static void iommu_demo(void)
+{
+    struct device dev = { 0 };
+    const struct arkrtos_ldrv_iommu_ops *prev;
+    struct iommu_domain *dom;
+    struct iommu_domain *dom2;
+    arkrtos_ldrv_iommu_stats_t st;
+    uint32 i;
+
+    s_iommu_demo_bad = 0;
+    s_iommu_demo_map_calls = 0u;
+    s_iommu_demo_unmap_calls = 0u;
+    s_iommu_demo_tlb_calls = 0u;
+    s_iommu_demo_domain_frees = 0u;
+    s_iommu_demo_fault_calls = 0;
+    s_iommu_demo_fault_iova = 0ul;
+    s_iommu_demo_pt_n = 0u;
+    for(i = 0u; i < (uint32)IOMMU_DEMO_ENT; i++)
+    {
+        s_iommu_demo_pt[i].iova = 0u;
+        s_iommu_demo_pt[i].paddr = 0u;
+        s_iommu_demo_pt[i].size = 0u;
+    }
+    dev.init_name = "iommu-demo";
+
+    /* ① 没有板级 ops：申请域必须回 NULL —— 没有隔离就说没有 */
+    prev = arkrtos_ldrv_iommu_set_ops((const struct arkrtos_ldrv_iommu_ops *)0);
+    iommu_kv("ops_prev_null", (prev == (const struct arkrtos_ldrv_iommu_ops *)0) ? 1 : 0, 1);
+    iommu_kv("noops_domain",
+             (iommu_domain_alloc(IOMMU_DOMAIN_UNMANAGED) == (struct iommu_domain *)0) ? 1 : 0,
+             1);
+
+    /* ② 装上影子页表 ops，申请一个域（窗口 64 KiB） */
+    (void)arkrtos_ldrv_iommu_set_ops(&s_iommu_demo_ops);
+    dom = iommu_domain_alloc(IOMMU_DOMAIN_UNMANAGED);
+    iommu_kv("domain", (dom != (struct iommu_domain *)0) ? 1 : 0, 1);
+
+    /* ③ 参数关：越窗 / 未对齐 / 无权限位 都必须 -EINVAL，且不进板级 */
+    iommu_kv("past_window", iommu_map(dom, 0x10000ul, 0x9000ul, 0x1000ul,
+                                      IOMMU_READ), -EINVAL);
+    iommu_kv("unaligned", iommu_map(dom, 0x1001ul, 0x9000ul, 0x1000ul,
+                                    IOMMU_READ), -EINVAL);
+    iommu_kv("prot_zero", iommu_map(dom, 0x1000ul, 0x9000ul, 0x1000ul, 0),
+             -EINVAL);
+    iommu_kv("bad_rejected", (s_iommu_demo_map_calls == 0u) ? 1 : 0, 1);
+
+    /* ④ 两条映射 + 查询（偏移必须保住） */
+    iommu_kv("map1", iommu_map(dom, 0x1000ul, 0x9000ul, 0x2000ul,
+                               IOMMU_READ | IOMMU_WRITE), 0);
+    iommu_kv("map2", iommu_map(dom, 0x4000ul, 0xb000ul, 0x1000ul,
+                               IOMMU_READ), 0);
+    iommu_kv("pa_off", (iommu_iova_to_phys(dom, 0x1800ul) == 0x9800ul) ? 1 : 0, 1);
+    iommu_kv("pa_absent", (iommu_iova_to_phys(dom, 0x3000ul) == 0ul) ? 1 : 0, 1);
+    iommu_kv("overlap", iommu_map(dom, 0x2000ul, 0xc000ul, 0x1000ul,
+                                  IOMMU_READ), -EEXIST);
+
+    /* ⑤ 撤销只认整条：半撤回 0，整条回 size */
+    iommu_kv("unmap_half", (int32)iommu_unmap(dom, 0x1000ul, 0x1000ul), 0);
+    iommu_kv("unmap_whole", (int32)iommu_unmap(dom, 0x1000ul, 0x2000ul), 0x2000);
+
+    /* ⑥ 设备绑定：一个设备只能挂一个域；再挂回 -EBUSY；缺页交给处理函数 */
+    iommu_kv("attach", iommu_attach_device(dom, &dev), 0);
+    iommu_kv("attach_twice", iommu_attach_device(dom, &dev), -EBUSY);
+    iommu_kv("for_dev",
+             (iommu_get_domain_for_dev(&dev) == dom) ? 1 : 0, 1);
+    iommu_kv("fault_nohandler",
+             arkrtos_ldrv_iommu_report_fault(&dev, 0x1000ul, 1u), -EINVAL);
+    (void)iommu_set_fault_handler(dom, iommu_demo_fault, (void *)&s_iommu_demo_root);
+    iommu_kv("fault_rc", arkrtos_ldrv_iommu_report_fault(&dev, 0x1234ul, 1u), 0);
+    iommu_kv("fault_calls", s_iommu_demo_fault_calls, 1);
+    iommu_kv("fault_iova", (s_iommu_demo_fault_iova == 0x1234ul) ? 1 : 0, 1);
+
+    /* ⑦ 账本：每一条都要对上，对不上就是框架错了 */
+    if(arkrtos_ldrv_iommu_stats(&st) != 0)
+    {
+        s_iommu_demo_bad = 1;
+    }
+    iommu_kv("domains", (int32)st.domains, 1);
+    iommu_kv("mappings", (int32)st.mappings, 1);
+    iommu_kv("mapped_bytes", (int32)st.mapped_bytes, 4096);
+    iommu_kv("attached", (int32)st.attached, 1);
+    iommu_kv("maps", (int32)st.maps, 2);
+    iommu_kv("unmaps", (int32)st.unmaps, 1);
+    iommu_kv("unmap_misses", (int32)st.unmap_misses, 1);
+    iommu_kv("bad_param", (int32)st.bad_param, 3);
+    iommu_kv("overlap_n", (int32)st.overlap, 1);
+    iommu_kv("no_ops", (int32)st.no_ops, 1);
+    iommu_kv("tlb_syncs", (int32)st.tlb_syncs, 3);
+    iommu_kv("faults", (int32)st.faults, 2);
+    iommu_kv("faults_handled", (int32)st.faults_handled, 1);
+    iommu_kv("faults_unhandled", (int32)st.faults_unhandled, 1);
+    iommu_kv("phys_mismatch", (int32)st.phys_mismatch, 0);
+
+    /* ⑧ 释放域：剩余那条映射交还板级，域/绑定/字节全部归零 */
+    iommu_domain_free(dom);
+    if(arkrtos_ldrv_iommu_stats(&st) != 0)
+    {
+        s_iommu_demo_bad = 1;
+    }
+    iommu_kv("after_domains", (int32)st.domains, 0);
+    iommu_kv("after_mappings", (int32)st.mappings, 0);
+    iommu_kv("after_attached", (int32)st.attached, 0);
+    iommu_kv("unmap_calls", (int32)s_iommu_demo_unmap_calls, 2);
+    iommu_kv("domain_frees", (int32)s_iommu_demo_domain_frees, 1);
+
+    /* ⑨ 释放后的域再用必须被拒；另一类域也能申请 */
+    iommu_kv("freed_map", iommu_map(dom, 0x1000ul, 0x9000ul, 0x1000ul,
+                                    IOMMU_READ), -EINVAL);
+    dom2 = iommu_domain_alloc(IOMMU_DOMAIN_DMA);
+    iommu_kv("dma_domain", (dom2 != (struct iommu_domain *)0) ? 1 : 0, 1);
+    if(dom2 != (struct iommu_domain *)0)
+    {
+        iommu_domain_free(dom2);
+    }
+    (void)arkrtos_ldrv_iommu_set_ops((const struct arkrtos_ldrv_iommu_ops *)0);
+    arkrtos_ldrv_iommu_reset();
+
+    if(s_iommu_demo_bad == 0)
+    {
+        arkrtos_board_puts("[IOMMU] PASS\n");
+    }
+    else
+    {
+        arkrtos_board_puts("[IOMMU] FAIL\n");
+    }
+}
+
+/* ============================================================
  * gpiod 数组 / 硬件防抖 / gpio-hog 的端到端读数
  *          （[GPIOARR] / [DEBOUNCE] / [HOG] 行）
  * @details 三段都在 QEMU 上跑真链路：
@@ -3846,6 +4121,7 @@ int main(void)
     debugfs_demo();
     dmaeng_demo();
     i2c_demo();
+    iommu_demo();
 #endif
 
 #if (ARKRTOS_USE_IRQ == 1)

@@ -58,6 +58,7 @@
 #include <linux/clk.h>
 #include <linux/sysfs.h>
 #include <linux/debugfs.h>
+#include <linux/iommu.h>
 #include <linux/dmaengine.h>
 #include <linux/i2c.h>
 
@@ -4236,6 +4237,364 @@ static void test_i2c(void)
           ARKRTOS_LDRV_ERR_PARAM, "null stats out is rejected");
 }
 
+
+/* ---------------------------------------------------------------- iommu */
+
+static int s_iommu_root;
+static int s_iommu_map_calls;
+static int s_iommu_unmap_calls;
+static int s_iommu_tlb_calls;
+static int s_iommu_domain_alls;
+static int s_iommu_domain_frees;
+static int s_iommu_map_mode;    /* 0 正常，1 回 -EIO */
+static int s_iommu_unmap_short; /* >0：少撤这么多字节 */
+static long s_iommu_pt_lie;     /* 交叉核对时页表读回多加的偏移 */
+static int s_iommu_fault_calls;
+static int s_iommu_fault_rc;
+static unsigned long s_iommu_fault_iova;
+static int s_iommu_fault_flags;
+
+/* 假页表：记录板级"真的建了哪几条映射"，iova_to_phys 从它读回 —— 交叉核对
+ * 要有真东西可核，否则 phys_mismatch 永远是 0，等于没验。 */
+struct s_iommu_pt {
+    arkrtos_uptr_t iova;
+    arkrtos_uptr_t paddr;
+    arkrtos_uptr_t size;
+};
+static struct s_iommu_pt s_iommu_pt[8];
+static unsigned int s_iommu_pt_n;
+
+static void *iommu_fake_domain_alloc(void)
+{
+    s_iommu_domain_alls++;
+    return (void *)&s_iommu_root;
+}
+
+static void iommu_fake_domain_free(void *priv)
+{
+    ck(priv == (void *)&s_iommu_root, "domain_free gets the root back");
+    s_iommu_domain_frees++;
+}
+
+static int32 iommu_fake_map(void *priv, arkrtos_uptr_t iova,
+                            arkrtos_uptr_t paddr, arkrtos_uptr_t size,
+                            uint32 prot)
+{
+    ck(priv == (void *)&s_iommu_root, "map gets the root");
+    ck(prot != 0u, "map only sees a non-zero prot");
+    s_iommu_map_calls++;
+    if (s_iommu_map_mode == 1) {
+        return -EIO;
+    }
+    if (s_iommu_pt_n < 8u) {
+        s_iommu_pt[s_iommu_pt_n].iova = iova;
+        s_iommu_pt[s_iommu_pt_n].paddr = paddr;
+        s_iommu_pt[s_iommu_pt_n].size = size;
+        s_iommu_pt_n++;
+    }
+    return 0;
+}
+
+static arkrtos_uptr_t iommu_fake_unmap(void *priv, arkrtos_uptr_t iova,
+                                       arkrtos_uptr_t size)
+{
+    unsigned int i;
+
+    ck(priv == (void *)&s_iommu_root, "unmap gets the root");
+    s_iommu_unmap_calls++;
+    for (i = 0u; i < s_iommu_pt_n; i++) {
+        if (s_iommu_pt[i].iova == iova && s_iommu_pt[i].size == size) {
+            unsigned int k;
+
+            for (k = i; k + 1u < s_iommu_pt_n; k++) {
+                s_iommu_pt[k] = s_iommu_pt[k + 1u];
+            }
+            s_iommu_pt_n--;
+            break;
+        }
+    }
+    return (s_iommu_unmap_short > 0) ? (size - (arkrtos_uptr_t)s_iommu_unmap_short)
+                                     : size;
+}
+
+static arkrtos_uptr_t iommu_fake_iova_to_phys(void *priv, arkrtos_uptr_t iova)
+{
+    unsigned int i;
+
+    (void)priv;
+    for (i = 0u; i < s_iommu_pt_n; i++) {
+        if (iova >= s_iommu_pt[i].iova &&
+            iova < s_iommu_pt[i].iova + s_iommu_pt[i].size) {
+            return (arkrtos_uptr_t)((long)(s_iommu_pt[i].paddr +
+                                           (iova - s_iommu_pt[i].iova)) +
+                                    s_iommu_pt_lie);
+        }
+    }
+    return 0u;
+}
+
+static void iommu_fake_tlb_sync(void *priv, arkrtos_uptr_t iova,
+                                arkrtos_uptr_t size, int all)
+{
+    (void)priv;
+    (void)iova;
+    (void)size;
+    ck(all == 0, "tlb_sync is asked for the range, not the whole TLB");
+    s_iommu_tlb_calls++;
+}
+
+static int iommu_fake_fault(struct iommu_domain *domain, struct device *dev,
+                            unsigned long iova, int flags, void *token)
+{
+    ck(domain != (struct iommu_domain *)0, "fault carries the domain");
+    ck(dev != (struct device *)0, "fault carries the device");
+    ck(token == (void *)&s_iommu_root, "fault carries the token");
+    s_iommu_fault_calls++;
+    s_iommu_fault_iova = iova;
+    s_iommu_fault_flags = flags;
+    return s_iommu_fault_rc;
+}
+
+static const struct arkrtos_ldrv_iommu_ops s_iommu_fake_ops = {
+    "fake-iommu",
+    65536u,
+    iommu_fake_domain_alloc,
+    iommu_fake_domain_free,
+    iommu_fake_map,
+    iommu_fake_unmap,
+    iommu_fake_iova_to_phys,
+    iommu_fake_tlb_sync,
+};
+
+static const struct arkrtos_ldrv_iommu_ops s_iommu_bad_window_ops = {
+    "bad-window",
+    3000u,          /* 不是 2 的幂，也不到一页 */
+    iommu_fake_domain_alloc,
+    iommu_fake_domain_free,
+    iommu_fake_map,
+    iommu_fake_unmap,
+    iommu_fake_iova_to_phys,
+    iommu_fake_tlb_sync,
+};
+
+static void test_iommu(void)
+{
+    struct iommu_domain *dom;
+    struct iommu_domain *dom2;
+    struct device devs[ARK_LDRV_IOMMU_DEV_MAX + 1];
+    arkrtos_ldrv_iommu_stats_t st;
+    unsigned int i;
+
+    printf("== iommu ==\n");
+    arkrtos_ldrv_iommu_reset();
+    (void)arkrtos_ldrv_iommu_set_ops((const struct arkrtos_ldrv_iommu_ops *)0);
+    s_iommu_map_calls = 0;
+    s_iommu_unmap_calls = 0;
+    s_iommu_tlb_calls = 0;
+    s_iommu_domain_alls = 0;
+    s_iommu_domain_frees = 0;
+    s_iommu_map_mode = 0;
+    s_iommu_unmap_short = 0;
+    s_iommu_pt_lie = 0;
+    s_iommu_fault_calls = 0;
+    s_iommu_fault_rc = 0;
+    s_iommu_pt_n = 0u;
+    memset(devs, 0, sizeof(devs));
+
+    /* ① 没有板级 ops：申请域回 NULL、映射响亮失败。没有隔离就必须说没有，
+     * 不许拿"恒等映射"顶替。 */
+    CK_PTR_EQ(iommu_domain_alloc(IOMMU_DOMAIN_UNMANAGED),
+              (struct iommu_domain *)0, "no ops -> domain_alloc is NULL");
+    CK_EQ(arkrtos_ldrv_iommu_stats(&st), 0, "iommu stats readable");
+    CK_EQ(st.no_ops, 1u, "no_ops counted");
+    CK_EQ(st.domains, 0u, "no domains yet");
+    CK_EQ(iommu_map((struct iommu_domain *)0, 0x1000ul, 0x9000ul, 0x1000ul,
+                    IOMMU_READ),
+          -EINVAL, "map on a NULL domain is refused");
+    CK_EQ(arkrtos_ldrv_iommu_stats(&st), 0, "iommu stats readable #1b");
+    CK_EQ(st.bad_param, 1u, "bad_param counted on the NULL domain");
+
+    /* ② 板级窗口写错（不是 2 的幂）：申请域直接回 NULL，不按最大值截一段。 */
+    (void)arkrtos_ldrv_iommu_set_ops(&s_iommu_bad_window_ops);
+    CK_PTR_EQ(iommu_domain_alloc(IOMMU_DOMAIN_DMA),
+              (struct iommu_domain *)0, "bad window -> no domain");
+    CK_EQ(s_iommu_domain_alls, 0, "bad window never reaches domain_alloc");
+
+    /* ③ 正常 ops：域分配、类型校验、表满。 */
+    (void)arkrtos_ldrv_iommu_set_ops(&s_iommu_fake_ops);
+    CK_PTR_EQ(iommu_domain_alloc(7),
+              (struct iommu_domain *)0, "unknown domain type is refused");
+    dom = iommu_domain_alloc(IOMMU_DOMAIN_UNMANAGED);
+    ck(dom != (struct iommu_domain *)0, "unmanaged domain allocated");
+    CK_EQ(s_iommu_domain_alls, 1, "domain_alloc called once");
+    dom2 = iommu_domain_alloc(IOMMU_DOMAIN_IDENTITY);
+    ck(dom2 != (struct iommu_domain *)0, "identity domain allocated");
+    CK_EQ(arkrtos_ldrv_iommu_stats(&st), 0, "iommu stats readable #2");
+    CK_EQ(st.domains, 2u, "two domains live");
+    CK_PTR_EQ(iommu_domain_alloc(IOMMU_DOMAIN_DMA),
+              (struct iommu_domain *)0, "domain table full -> NULL");
+
+    /* ④ 参数/对齐/窗口/权限：每一条都必须拒绝，且都记 bad_param。 */
+    CK_EQ(iommu_map(dom, 0x1000ul, 0x9000ul, 0ul, IOMMU_READ), -EINVAL,
+          "size 0 refused");
+    CK_EQ(iommu_map(dom, 0x1001ul, 0x9000ul, 0x1000ul, IOMMU_READ), -EINVAL,
+          "unaligned iova refused");
+    CK_EQ(iommu_map(dom, 0x1000ul, 0x9001ul, 0x1000ul, IOMMU_READ), -EINVAL,
+          "unaligned paddr refused");
+    CK_EQ(iommu_map(dom, 0x1000ul, 0x9000ul, 0x800ul, IOMMU_READ), -EINVAL,
+          "sub-page size refused");
+    CK_EQ(iommu_map(dom, 0x1000ul, 0x9000ul, 0x1000ul, 0), -EINVAL,
+          "prot 0 refused");
+    CK_EQ(iommu_map(dom, 0x1000ul, 0x9000ul, 0x1000ul, 1 << 2), -EINVAL,
+          "unknown prot bit refused");
+    CK_EQ(iommu_map(dom, 0xf000ul, 0x9000ul, 0x2000ul, IOMMU_READ), -EINVAL,
+          "range past the window refused");
+    CK_EQ(s_iommu_map_calls, 0, "no rejected request reached the board");
+    CK_EQ(iommu_map(dom2, 0x1000ul, 0x9000ul, 0x1000ul, IOMMU_READ), -EINVAL,
+          "identity domain refuses mappings");
+
+    /* ⑤ 成功映射：板级 map 一次、tlb_sync 一次、账本加一条。 */
+    CK_EQ(iommu_map(dom, 0x1000ul, 0x9000ul, 0x2000ul,
+                    IOMMU_READ | IOMMU_WRITE), 0, "map succeeds");
+    CK_EQ(s_iommu_map_calls, 1, "board map called once");
+    CK_EQ(s_iommu_tlb_calls, 1, "tlb_sync called once after map");
+    CK_EQ(arkrtos_ldrv_iommu_stats(&st), 0, "iommu stats readable #3");
+    CK_EQ(st.maps, 1u, "maps counted");
+    CK_EQ(st.mappings, 1u, "one mapping live");
+    CK_EQ(st.mapped_bytes, 0x2000u, "mapped bytes counted");
+
+    /* ⑥ 重叠：iova 落在已有条目里就 -EEXIST，不去问板级。 */
+    CK_EQ(iommu_map(dom, 0x2000ul, 0xa000ul, 0x1000ul, IOMMU_READ), -EEXIST,
+          "overlapping iova refused");
+    CK_EQ(arkrtos_ldrv_iommu_stats(&st), 0, "iommu stats readable #4");
+    CK_EQ(st.overlap, 1u, "overlap counted");
+    CK_EQ(s_iommu_map_calls, 1, "overlap never reached the board");
+
+    /* ⑦ 查询：账本为准，并和板级页表交叉核对。 */
+    CK_EQ((unsigned long)iommu_iova_to_phys(dom, 0x1000ul), 0x9000ul,
+          "iova 0x1000 -> pa 0x9000");
+    CK_EQ((unsigned long)iommu_iova_to_phys(dom, 0x2ffcul), 0xaffcul,
+          "offset inside the mapping is preserved");
+    CK_EQ((unsigned long)iommu_iova_to_phys(dom, 0x3000ul), 0ul,
+          "unmapped iova reads 0");
+    CK_EQ(arkrtos_ldrv_iommu_stats(&st), 0, "iommu stats readable #5");
+    CK_EQ(st.phys_mismatch, 0u, "page table agrees with the ledger");
+    s_iommu_pt_lie = 0x1000;
+    (void)iommu_iova_to_phys(dom, 0x1000ul);
+    CK_EQ(arkrtos_ldrv_iommu_stats(&st), 0, "iommu stats readable #6");
+    CK_EQ(st.phys_mismatch, 1u, "a lying page table is caught");
+    s_iommu_pt_lie = 0;
+
+    /* ⑧ 板级 map 失败：原样回 -EIO，账本记 map_failures，不留条目。 */
+    s_iommu_map_mode = 1;
+    CK_EQ(iommu_map(dom, 0x4000ul, 0xc000ul, 0x1000ul, IOMMU_READ), -EIO,
+          "board map failure is reported");
+    s_iommu_map_mode = 0;
+    CK_EQ(arkrtos_ldrv_iommu_stats(&st), 0, "iommu stats readable #7");
+    CK_EQ(st.map_failures, 1u, "map_failures counted");
+    CK_EQ(st.mappings, 1u, "failed map left no entry");
+
+    /* ⑨ 条目录满：8 条全用上之后 -ENOSPC，且不进板级。 */
+    for (i = 0u; i < (unsigned int)(ARK_LDRV_IOMMU_MAP_MAX - 1); i++) {
+        CK_EQ(iommu_map(dom, 0x4000ul + (unsigned long)i * 0x1000ul,
+                        0xc000ul + (unsigned long)i * 0x1000ul, 0x1000ul,
+                        IOMMU_READ), 0, "fill the map table");
+    }
+    CK_EQ(iommu_map(dom, 0xb000ul, 0xf000ul, 0x1000ul, IOMMU_READ), -ENOSPC,
+          "map table full -> -ENOSPC");
+
+    /* ⑩ 撤销：只认整条命中。半撤返回 0 并记 unmap_misses，板级也不会被叫。 */
+    CK_EQ(iommu_unmap(dom, 0x1000ul, 0x1000ul), 0ul,
+          "partial unmap is refused");
+    CK_EQ(arkrtos_ldrv_iommu_stats(&st), 0, "iommu stats readable #8");
+    CK_EQ(st.unmap_misses, 1u, "unmap_misses counted");
+    CK_EQ(s_iommu_unmap_calls, 0, "partial unmap never reached the board");
+    CK_EQ(iommu_unmap(dom, 0x1000ul, 0x2000ul), 0x2000ul, "whole entry unmapped");
+    CK_EQ(s_iommu_unmap_calls, 1, "board unmap called once");
+    CK_EQ(arkrtos_ldrv_iommu_stats(&st), 0, "iommu stats readable #9");
+    CK_EQ(st.unmaps, 1u, "unmaps counted");
+    CK_EQ(st.mappings, (uint32)(ARK_LDRV_IOMMU_MAP_MAX - 1), "entry removed");
+
+    /* ⑪ 板级少撤：账本不跟着改（否则真释放内存时会有人拿到还被映射的页）。 */
+    s_iommu_unmap_short = 0x1000;
+    CK_EQ(iommu_unmap(dom, 0x4000ul, 0x1000ul), 0ul,
+          "board unmapping too little is reported as 0");
+    s_iommu_unmap_short = 0;
+    CK_EQ(arkrtos_ldrv_iommu_stats(&st), 0, "iommu stats readable #10");
+    CK_EQ(st.unmap_misses, 2u, "short unmap counted as a miss");
+    CK_EQ(st.mappings, (uint32)(ARK_LDRV_IOMMU_MAP_MAX - 1),
+          "short unmap keeps the entry");
+
+    /* ⑫ 设备绑定：一个设备同时只能挂一个域；重复挂 -EBUSY；表满 -ENOSPC。 */
+    devs[0].init_name = "iommu-dev0";
+    CK_EQ(iommu_attach_device(dom, &devs[0]), 0, "attach succeeds");
+    CK_EQ(iommu_attach_device(dom2, &devs[0]), -EBUSY, "second attach refused");
+    CK_PTR_EQ(iommu_get_domain_for_dev(&devs[0]), dom, "device keeps its domain");
+    for (i = 1u; i < (unsigned int)ARK_LDRV_IOMMU_DEV_MAX; i++) {
+        devs[i].init_name = "iommu-dev";
+        CK_EQ(iommu_attach_device(dom, &devs[i]), 0, "attach fills the table");
+    }
+    CK_EQ(iommu_attach_device(dom, &devs[ARK_LDRV_IOMMU_DEV_MAX]), -ENOSPC,
+          "device table full -> -ENOSPC");
+    CK_EQ(arkrtos_ldrv_iommu_stats(&st), 0, "iommu stats readable #11");
+    CK_EQ(st.attached, (uint32)ARK_LDRV_IOMMU_DEV_MAX, "attached counted");
+
+    /* ⑬ 缺页上报：没处理函数 / 处理函数返回非 0 都算未处理，且不自动解绑。 */
+    CK_EQ(arkrtos_ldrv_iommu_report_fault(&devs[0], 0x1000ul, 1u), -EINVAL,
+          "fault without a handler is unhandled");
+    CK_EQ(iommu_set_fault_handler(dom, iommu_fake_fault, (void *)&s_iommu_root),
+          0, "fault handler installed");
+    CK_EQ(arkrtos_ldrv_iommu_report_fault(&devs[0], 0x1234ul, 2u), 0,
+          "handled fault returns 0");
+    CK_EQ(s_iommu_fault_calls, 1, "handler called once");
+    CK_EQ((long)s_iommu_fault_iova, 0x1234l, "handler sees the fault address");
+    CK_EQ(s_iommu_fault_flags, 2, "handler sees the fault flags");
+    s_iommu_fault_rc = 7;
+    CK_EQ(arkrtos_ldrv_iommu_report_fault(&devs[0], 0x1234ul, 2u), 7,
+          "unhandled fault propagates the handler's verdict");
+    s_iommu_fault_rc = 0;
+    CK_EQ(arkrtos_ldrv_iommu_report_fault(&devs[ARK_LDRV_IOMMU_DEV_MAX], 0ul,
+                                          0u), -ENODEV,
+          "fault on an unattached device is refused");
+    CK_EQ(arkrtos_ldrv_iommu_stats(&st), 0, "iommu stats readable #12");
+    CK_EQ(st.faults, 4u, "faults counted");
+    CK_EQ(st.faults_handled, 1u, "handled faults counted");
+    CK_EQ(st.faults_unhandled, 3u, "unhandled faults counted");
+    CK_PTR_EQ(iommu_get_domain_for_dev(&devs[0]), dom,
+              "an unhandled fault does not detach the device");
+
+    /* ⑭ 解绑与释放域：设备跟着域一起摘（按域遍历），映射逐条交还板级。 */
+    iommu_detach_device(dom, &devs[1]);
+    CK_PTR_EQ(iommu_get_domain_for_dev(&devs[1]), (struct iommu_domain *)0,
+              "detach clears the binding");
+    iommu_domain_free(dom2);
+    CK_EQ(s_iommu_domain_frees, 1, "domain_free reached the board");
+    CK_EQ(arkrtos_ldrv_iommu_stats(&st), 0, "iommu stats readable #13");
+    CK_EQ(st.domains, 1u, "one domain left");
+    CK_EQ(st.attached, (uint32)(ARK_LDRV_IOMMU_DEV_MAX - 1u),
+          "devices attached to the freed domain are gone");
+    iommu_domain_free(dom);
+    CK_EQ(s_iommu_domain_frees, 2, "second domain freed");
+    CK_EQ(s_iommu_unmap_calls, 2 + (int)(ARK_LDRV_IOMMU_MAP_MAX - 1),
+          "domain_free hands every mapping back");
+    CK_EQ(arkrtos_ldrv_iommu_stats(&st), 0, "iommu stats readable #14");
+    CK_EQ(st.domains, 0u, "no domains left");
+    CK_EQ(st.mappings, 0u, "no mappings left");
+    CK_EQ(st.mapped_bytes, 0u, "mapped bytes back to 0");
+    CK_EQ(st.attached, 0u, "no devices left");
+
+    /* ⑮ 有板级 ops 但域表已空时映射照样拒绝；reset 清账本。 */
+    CK_EQ(iommu_map(dom, 0x1000ul, 0x9000ul, 0x1000ul, IOMMU_READ), -EINVAL,
+          "map on a freed domain is refused");
+    arkrtos_ldrv_iommu_reset();
+    CK_EQ(arkrtos_ldrv_iommu_stats(&st), 0, "iommu stats readable #15");
+    CK_EQ(st.maps, 0u, "reset clears the ledger");
+    CK_EQ(st.bad_param, 0u, "reset clears bad_param");
+    CK_EQ(arkrtos_ldrv_iommu_stats((arkrtos_ldrv_iommu_stats_t *)0),
+          ARKRTOS_LDRV_ERR_PARAM, "null stats out is rejected");
+    (void)arkrtos_ldrv_iommu_set_ops((const struct arkrtos_ldrv_iommu_ops *)0);
+}
+
 int main(void)
 {
     /* 输出不缓冲：用例中途崩掉时已经跑过的行不能陪着一块丢 —— 门禁要能
@@ -4261,6 +4620,7 @@ int main(void)
     test_debugfs();
     test_dmaengine();
     test_i2c();
+    test_iommu();
     test_printf();
     test_reset_semantics();
     test_irq();

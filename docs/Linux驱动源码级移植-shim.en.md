@@ -36,13 +36,14 @@ not driver-body changes. What a driver actually needs from the kernel is:
 | Debug value tables | `debugfs_create_u32` / `debugfs_create_bool` / `debugfs_remove` | value-pointer registry + per-width read/write by name; no file_operations (see 4.15) |
 | Transfer engine | `dma_request_chan` / `dmaengine_submit` / `dmaengine_terminate_*` | descriptors, cookies, queue and callbacks in the core; registers and cache upkeep on board ops (see 4.16) |
 | I2C bus | `i2c_add_adapter` / `i2c_transfer` / `i2c_smbus_*` | adapter/client/driver tables and the SMBus helpers in the core; register timing on the board's `master_xfer` (see 4.17) |
+| IOMMU | `iommu_domain_alloc` / `iommu_map` / `iommu_attach_device` | domains/device bindings/mapping ledger and validation in the core; page tables and TLB on board ops (see 4.18) |
 
 ## 2 Composition
 
 ```
-kernelsrc/linuxshim/include/linux/      22 thin headers, all self-written (no Linux source)
+kernelsrc/linuxshim/include/linux/      23 thin headers, all self-written (no Linux source)
 kernelsrc/include/arkrtos_ldrv.h        Ark-side ledger and entry points
-kernelsrc/src/arkrtos_ldrv.c            ~6700 lines: arena/devres/DT/platform/gpiolib/gpiod/regmap/pinctrl/dma/clk/irq/printf/sysfs/debugfs/dmaengine/i2c
+kernelsrc/src/arkrtos_ldrv.c            ~7400 lines: arena/devres/DT/platform/gpiolib/gpiod/regmap/pinctrl/dma/clk/irq/printf/sysfs/debugfs/dmaengine/i2c/iommu
 board/imx6ull_100ask/drvgpio_mxc.c     first Linux-style driver: i.MX6UL GPIO1..5 (board-level)
 
 **Why the chip driver is not under `kernelsrc/src/`**: every example Makefile picks up
@@ -151,7 +152,9 @@ there is one and returns `-ENOSYS` without it (i.MX's gpio-mxc does install one:
 resource 66..70, the same numbering as the Linux DT; QEMU's `imx.gpio` does not
 model line triggering, so the *number* is checkable while the *edge delivery* is
 not);
-IOMMU (device address translation), and dmaengine's **controller driver**
+IOMMU's **page-table and TLB side** (domains, device binding, the mapping
+ledger and validation exist in the core, see 4.18), and dmaengine's **controller
+driver**
 (registers, channel mapping and cache upkeep belong to the board; the framework
 layer exists, see 4.16) — multi-segment mapping exists, see 4.9, the fixed-size
 pool is 4.10; **no
@@ -875,6 +878,67 @@ changing that one board file, the same route as GPIO/DMA/clk/pinctrl.
   of clients (a client is created explicitly by the board or the caller with
   `i2c_new_device()`; this port's tmp105 is created by the demo).
 
+### 4.18 IOMMU: domains/device binding/mapping ledger in the core, page tables and TLB on the board
+
+```c
+struct iommu_domain *iommu_domain_alloc (int type);   /* Linux takes (struct bus_type *) */
+void iommu_domain_free (struct iommu_domain *domain);
+int  iommu_map (struct iommu_domain *domain, unsigned long iova,
+                phys_addr_t paddr, unsigned long size, int prot);
+unsigned long iommu_unmap (struct iommu_domain *domain, unsigned long iova,
+                           unsigned long size);
+phys_addr_t iommu_iova_to_phys (struct iommu_domain *domain, unsigned long iova);
+int  iommu_attach_device (struct iommu_domain *domain, struct device *dev);
+void iommu_detach_device (struct iommu_domain *domain, struct device *dev);
+struct iommu_domain *iommu_get_domain_for_dev (struct device *dev);
+int  iommu_set_fault_handler (struct iommu_domain *domain, handler, void *token);
+```
+
+**Split**: the domain pool (2), the device-to-domain bindings (4 slots), the
+mapping ledger (8 entries per domain), all parameter/alignment/window/overlap/prot
+validation, whole-entry unmapping and fault dispatch live in
+`kernelsrc/src/arkrtos_ldrv.c`; **how the page table is written, how the TLB is
+invalidated, how the permission registers are programmed** lives on the board in
+`struct arkrtos_ldrv_iommu_ops`. i.MX6UL has no IOMMU, so this port's board ops
+are a "shadow page table + accounting" demo — they prove the framework's
+decisions, not any hardware address translation; wiring a real IOMMU replaces
+only that one file.
+
+- **No ops, no domain**: `iommu_domain_alloc()` returns NULL and `iommu_map()`
+  returns `-ENODEV`. Same reasoning as DMA mapping — this layer has no fact about
+  "which address space the device sees", so an "identity map" default would only
+  pretend there is isolation.
+- **Granularity is fixed at 4 KiB** (Linux negotiates `pgsize_bitmap` per domain):
+  `iova`/`paddr`/`size` must be multiples of 4096, otherwise `-EINVAL`. Finer
+  granularity belongs in the board's domain ops.
+- **Only whole-entry unmapping**: the range must hit one mapped entry exactly,
+  otherwise 0 is returned and `unmap_misses` is counted. A partial unmap means
+  splitting a page table and re-merging it; unmapping too much is an
+  under-mapping and too little an over-mapping, and both are silent data
+  corruption — the caller is asked to cut its mappings into the shapes it wants
+  to unmap.
+- **A board unmap that returns short does not rewrite the ledger**: on
+  `!= size` the call is counted as `unmap_misses` and the entry is **kept**.
+  Following the board would be cleaning up after it, and the next real free
+  would hand out a page that is still mapped.
+- **One domain per device**: a second attach is `-EBUSY` (Linux's semantics are
+  also detach-first); `iommu_domain_free()` detaches every device bound to the
+  domain (no dangling pointers).
+- **Faults do not detach the device**: `arkrtos_ldrv_iommu_report_fault()` only
+  dispatches to the handler installed by `iommu_set_fault_handler()`; a non-zero
+  return counts `faults_unhandled`. Linux's default is to detach, but after a
+  detach every transfer fails, and that decision belongs to the caller.
+- **`iova_to_phys` trusts the ledger and cross-checks it**: when the board
+  provides `iova_to_phys`, one page-table read-back is compared against the
+  ledger and a mismatch counts `phys_mismatch` (evidence of a page table that was
+  clobbered or a TLB flush that was skipped).
+- **Ledger** `arkrtos_ldrv_iommu_stats()`: domains/mappings/attached/mapped_bytes/
+  maps/map_failures/unmaps/unmap_misses/bad_param/overlap/no_ops/attach_busy/
+  faults/faults_handled/faults_unhandled/tlb_syncs/phys_mismatch.
+- **Not done**: `iommu_map_sg` / `iommu_map_pages` batch mapping, `iommu_group`
+  and default domains, DMA-IOMMU's IOVA allocator (the address is picked by the
+  caller), nested domains (`iommu_enable_nesting`), SVA/PASID.
+
 ## 5 Switch and build
 
 `ARKRTOS_USE_LINUX_DRV`, default **0** (`arkrtos_features.h` + `Kconfig.features`).
@@ -1220,9 +1284,9 @@ readable, releases are counted, unregister succeeds and clears the ledger.
 
 Four parts, all required: (1) `LDRV=0` has **zero** shim symbols under `nm`;
 (2) switch default 0 consistent between `features.h` and `Kconfig`; (3) host test
-`test_ldrv_host.c` — **1130** assertions across arena/devres/device-tree/platform/
+`test_ldrv_host.c` — **1411** assertions across arena/devres/device-tree/platform/
 gpiolib/gpiod/interrupt/printf/regmap/pinctrl/dma/scatterlist/dma-pool/dma-mask/
-clk/sysfs/debugfs/dmaengine/gpiod-array/shared-irq/threaded-irq; (4) QEMU line-by-line reconciliation — 5 controller bases derived
+clk/sysfs/debugfs/dmaengine/i2c/iommu/gpiod-array/shared-irq/threaded-irq; (4) QEMU line-by-line reconciliation — 5 controller bases derived
 from `IMX6UL_GPIO_BASE(n)`/`IMX6UL_GPIO_NUM`, lines-per-controller from
 `MXC_GPIO_NR_LINES`, and the merged IRQ numbers from `IMX6UL_GPIO_IRQ(n)` (no
 hard-coded constants), with every `gpio_to_irq` expectation recomputed from that
@@ -1231,11 +1295,12 @@ plus the negative probe `rc=-5`,
 gpiolib readouts, the `heap_used=464 peak=504 devres=11` ledger, 27 `[I2C]` + 15 `[GPIOD]` +
 11 `[REGMAP]` + 14 `[PINCTRL]` + 16 `[DMA]` + 17 `[SG]` + 29 `[DMAPOOL]` +
 21 `[DMAMASK]` + 9 `[GPIOARR]` + 9 `[DEBOUNCE]` + 10 `[HOG]` + 7 `[IRQSHARE]` +
-11 `[IRQTHREAD]` + 19 `[CLK]` + 49 `[SYSFS]` + 34 `[DBGFS]` + 36 `[DMAENG]`
-readouts and all eighteen `PASS` lines,
+11 `[IRQTHREAD]` + 19 `[CLK]` + 49 `[SYSFS]` + 34 `[DBGFS]` + 36 `[DMAENG]` +
+44 `[IOMMU]`
+readouts and all nineteen `PASS` lines,
 with no
 `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`. The gate carries a `self_check()` that
-fails if any of 142 bad-log mutations goes uncaught (including a channel handed
+fails if any of 147 bad-log mutations goes uncaught (including a channel handed
 out with no engine, the same channel handed out twice, cookies not starting at 1,
 a submission not in flight, a completion not reported, a memcpy that moved
 nothing, an invented in-flight residue, sg segments overwriting each other, a
@@ -1244,7 +1309,10 @@ the queue behind, a dropped cookie reported COMPLETE, a failed start still in
 flight or leaking its descriptor, a descriptor table overflowing, a full table
 not counted, terminated prepared descriptors leaked, an unregister that keeps the
 ledger or keeps serving channels, an i2c limit that only changed the cache, an
-SMBus read that lost its value, a missing `[I2C] PASS`, an unwound-less
+SMBus read that lost its value, a missing `[I2C] PASS`, an iommu domain invented
+without ops, an unaligned iova accepted, a partial unmap reported as a whole, a
+freed domain keeping its mapping, a page table disagreeing with the ledger, a
+missing `[IOMMU] PASS`, an unwound-less
 partial array, a faked debounce without a hook, a hog with lines left behind, a
 chip that failed to roll back, a non-inverted active-low hog, a shared fan-out
 that stops at the first `IRQ_NONE`, a line detached too early or leaked after the

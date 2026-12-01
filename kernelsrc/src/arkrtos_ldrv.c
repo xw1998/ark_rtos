@@ -39,6 +39,7 @@
 #include <linux/debugfs.h>
 #include <linux/dmaengine.h>
 #include <linux/i2c.h>
+#include <linux/iommu.h>
 #include "arkrtos_irq.h"
 #include "arkrtos_hal.h"     /* ARKRTOS_ENTER_CRITICAL：下半部泵的出队要跟 IRQ 入队互斥 */
 #include <stdarg.h>
@@ -56,6 +57,8 @@ static int32 ldrv_str_prefix(const char *name, const char *prefix, uint32 plen);
 static void ldrv_dmaeng_clear_all(void);
 /* I2C 的适配器/客户端/驱动表同理（第十三节）。 */
 void arkrtos_ldrv_i2c_reset(void);
+/* IOMMU 的域/设备表同理（第十四节）。 */
+void arkrtos_ldrv_iommu_reset(void);
 
 /* ============================================================
  * 一、控制台：printf 与钩子
@@ -498,6 +501,7 @@ int32 arkrtos_ldrv_reset(void)
     ldrv_debugfs_clear_all();
     ldrv_dmaeng_clear_all();
     arkrtos_ldrv_i2c_reset();
+    arkrtos_ldrv_iommu_reset();
     return ARKRTOS_LDRV_OK;
 }
 
@@ -6770,5 +6774,482 @@ void arkrtos_ldrv_i2c_reset(void)
         ((uint8 *)&s_i2c_stats)[i] = 0u;
     }
 }
+
+/* ============================================================
+ * 十四、IOMMU：域/设备绑定/映射账本（页表与 TLB 交板级）
+ * @details 内核核心只拥有「域池、设备-域绑定、映射条目账本、参数/对齐/窗口
+ *          校验、缺页派发」，页表与 TLB 由板级 `struct arkrtos_ldrv_iommu_ops`
+ *          提供。
+ *
+ *          为什么没有板级 ops 就一律失败：本层拿不到「设备看到的是哪个地址
+ *          空间」的事实（i.MX6UL 这类 SoC 根本没有 IOMMU），猜错就是**静默
+ *          数据损坏** —— 设备按一个 CPU 不知道的地址访问内存。航空级系统宁可
+ *          「明确没有隔离」，不可「假装有隔离」。
+ *
+ *          粒度固定 4 KiB（Linux 有 pgsize_bitmap 按域协商）：iova / paddr /
+ *          size 必须是 4096 的倍数，否则 -EINVAL。撤销只认整条命中：撤多一半
+ *          是"少映射"、留一半是"多映射"，两种都是静默错数据，所以宁可让调用
+ *          方把映射切成自己要撤的形状。
+ * ============================================================ */
+
+#define LDRV_IOMMU_PAGE      4096u
+#define LDRV_IOMMU_MAX_WINDOW (1024u * 1024u)
+
+static const struct arkrtos_ldrv_iommu_ops *s_iommu_ops;
+static struct iommu_domain  s_iommu_dom[ARK_LDRV_IOMMU_DOMAIN_MAX];
+static struct iommu_domain *s_iommu_dev_dom[ARK_LDRV_IOMMU_DEV_MAX];
+static struct device       *s_iommu_dev[ARK_LDRV_IOMMU_DEV_MAX];
+static arkrtos_ldrv_iommu_stats_t s_iommu_stats;
+
+const struct arkrtos_ldrv_iommu_ops *arkrtos_ldrv_iommu_set_ops(
+    const struct arkrtos_ldrv_iommu_ops *ops)
+{
+    const struct arkrtos_ldrv_iommu_ops *old = s_iommu_ops;
+
+    s_iommu_ops = ops;
+    return old;
+}
+
+static int ldrv_iommu_aligned(arkrtos_uptr_t v)
+{
+    return (v & (arkrtos_uptr_t)(LDRV_IOMMU_PAGE - 1u)) == 0u;
+}
+
+/* 板级自报的窗口必须可用：2 的幂、不少于一页、不超过 1 MiB。写错就是板级
+ * bug，这里拒绝而不是"按最大值截一段"（截出来的窗口和板级页表不一致，
+ * 属静默错数据）。 */
+static int ldrv_iommu_window_ok(const struct arkrtos_ldrv_iommu_ops *ops)
+{
+    arkrtos_uptr_t w = ops->iova_window;
+
+    if (w < (arkrtos_uptr_t)LDRV_IOMMU_PAGE ||
+        w > (arkrtos_uptr_t)LDRV_IOMMU_MAX_WINDOW) {
+        return 0;
+    }
+    return (w & (w - 1u)) == 0u;
+}
+
+static struct iommu_domain *ldrv_iommu_dom_of(const struct device *dev)
+{
+    uint32 i;
+
+    if (!dev) {
+        return (struct iommu_domain *)0;
+    }
+    for (i = 0u; i < ARK_LDRV_IOMMU_DEV_MAX; i++) {
+        if (s_iommu_dev[i] == dev && s_iommu_dev_dom[i]) {
+            return s_iommu_dev_dom[i];
+        }
+    }
+    return (struct iommu_domain *)0;
+}
+
+static void ldrv_iommu_detach_all(struct iommu_domain *dom)
+{
+    uint32 i;
+
+    for (i = 0u; i < ARK_LDRV_IOMMU_DEV_MAX; i++) {
+        if (s_iommu_dev_dom[i] == dom && s_iommu_dev[i]) {
+            s_iommu_dev_dom[i] = (struct iommu_domain *)0;
+            s_iommu_dev[i] = (struct device *)0;
+            if (s_iommu_stats.attached > 0u) {
+                s_iommu_stats.attached--;
+            }
+        }
+    }
+}
+
+struct iommu_domain *iommu_domain_alloc(int type)
+{
+    uint32 i;
+
+    if (!s_iommu_ops || !s_iommu_ops->domain_alloc ||
+        !s_iommu_ops->map || !s_iommu_ops->unmap) {
+        s_iommu_stats.no_ops++;
+        return (struct iommu_domain *)0;
+    }
+    if (!ldrv_iommu_window_ok(s_iommu_ops)) {
+        s_iommu_stats.bad_param++;
+        return (struct iommu_domain *)0;
+    }
+    if (type != IOMMU_DOMAIN_UNMANAGED && type != IOMMU_DOMAIN_DMA &&
+        type != IOMMU_DOMAIN_IDENTITY) {
+        s_iommu_stats.bad_param++;
+        return (struct iommu_domain *)0;
+    }
+    for (i = 0u; i < ARK_LDRV_IOMMU_DOMAIN_MAX; i++) {
+        struct iommu_domain *dom = &s_iommu_dom[i];
+        void *priv;
+
+        if (dom->used) {
+            continue;
+        }
+        priv = s_iommu_ops->domain_alloc();
+        if (!priv) {
+            return (struct iommu_domain *)0;   /* 板级建不出页表根：如实回 NULL */
+        }
+        dom->type = (unsigned int)type;
+        dom->priv = priv;
+        dom->window = (unsigned long)s_iommu_ops->iova_window;
+        dom->nent = 0u;
+        dom->fault_handler = (int (*)(struct iommu_domain *, struct device *,
+                                      unsigned long, int, void *))0;
+        dom->fault_token = (void *)0;
+        dom->used = 1u;
+        s_iommu_stats.domains++;
+        return dom;
+    }
+    s_iommu_stats.bad_param++;   /* 域表满 */
+    return (struct iommu_domain *)0;
+}
+
+void iommu_domain_free(struct iommu_domain *domain)
+{
+    uint32 i;
+
+    if (!domain || !domain->used) {
+        return;
+    }
+    /* 先把映射逐条交还板级。用当前装的 ops：如果板级在这一步之前就把 ops
+     * 摘了，本层只能清账（没有页表可拆），这已经在文档边界里写明。 */
+    if (s_iommu_ops && s_iommu_ops->unmap && domain->priv) {
+        for (i = 0u; i < domain->nent; i++) {
+            (void)s_iommu_ops->unmap(domain->priv,
+                                     (arkrtos_uptr_t)domain->ent[i].iova,
+                                     (arkrtos_uptr_t)domain->ent[i].size);
+        }
+    }
+    ldrv_iommu_detach_all(domain);
+    if (s_iommu_ops && s_iommu_ops->domain_free && domain->priv) {
+        s_iommu_ops->domain_free(domain->priv);
+    }
+    if (s_iommu_stats.mappings >= domain->nent) {
+        s_iommu_stats.mappings -= domain->nent;
+    } else {
+        s_iommu_stats.mappings = 0u;
+    }
+    for (i = 0u; i < domain->nent; i++) {
+        if (s_iommu_stats.mapped_bytes >= (uint32)domain->ent[i].size) {
+            s_iommu_stats.mapped_bytes -= (uint32)domain->ent[i].size;
+        } else {
+            s_iommu_stats.mapped_bytes = 0u;
+        }
+    }
+    if (s_iommu_stats.domains > 0u) {
+        s_iommu_stats.domains--;
+    }
+    {
+        uint32 k;
+
+        for (k = 0u; k < (uint32)sizeof(*domain); k++) {
+            ((uint8 *)domain)[k] = 0u;
+        }
+    }
+}
+
+int iommu_map(struct iommu_domain *domain, unsigned long iova,
+              phys_addr_t paddr, unsigned long size, int prot)
+{
+    uint32 i;
+    int32 rc;
+
+    if (!domain || !domain->used) {
+        s_iommu_stats.bad_param++;
+        return -EINVAL;
+    }
+    if (!s_iommu_ops || !s_iommu_ops->map) {
+        s_iommu_stats.no_ops++;
+        return -ENODEV;
+    }
+    if (domain->type == IOMMU_DOMAIN_IDENTITY) {
+        /* identity 域的意思是"设备直接用物理地址"，任何映射请求都是调用方
+         * 想错了；建映射会让"直通"和"转换"同时成立。 */
+        s_iommu_stats.bad_param++;
+        return -EINVAL;
+    }
+    if (size == 0u ||
+        !ldrv_iommu_aligned((arkrtos_uptr_t)iova) ||
+        !ldrv_iommu_aligned((arkrtos_uptr_t)paddr) ||
+        !ldrv_iommu_aligned((arkrtos_uptr_t)size)) {
+        s_iommu_stats.bad_param++;
+        return -EINVAL;
+    }
+    if (prot == 0 || (prot & ~(int)(IOMMU_READ | IOMMU_WRITE)) != 0) {
+        s_iommu_stats.bad_param++;
+        return -EINVAL;
+    }
+    if (iova >= domain->window ||
+        size > domain->window - iova) {
+        s_iommu_stats.bad_param++;
+        return -EINVAL;
+    }
+    for (i = 0u; i < domain->nent; i++) {
+        unsigned long e = domain->ent[i].iova;
+
+        if (iova < e + domain->ent[i].size && e < iova + size) {
+            s_iommu_stats.overlap++;
+            return -EEXIST;
+        }
+    }
+    if (domain->nent >= (uint32)ARK_LDRV_IOMMU_MAP_MAX) {
+        s_iommu_stats.map_failures++;
+        return -ENOSPC;
+    }
+    rc = s_iommu_ops->map(domain->priv, (arkrtos_uptr_t)iova,
+                          (arkrtos_uptr_t)paddr, (arkrtos_uptr_t)size,
+                          (uint32)prot);
+    if (rc != 0) {
+        s_iommu_stats.map_failures++;
+        return (rc < 0) ? rc : -EIO;
+    }
+    domain->ent[domain->nent].iova = iova;
+    domain->ent[domain->nent].paddr = (unsigned long)paddr;
+    domain->ent[domain->nent].size = size;
+    domain->ent[domain->nent].prot = prot;
+    domain->nent++;
+    s_iommu_stats.maps++;
+    s_iommu_stats.mappings++;
+    s_iommu_stats.mapped_bytes += (uint32)size;
+    if (s_iommu_ops->tlb_sync) {
+        s_iommu_ops->tlb_sync(domain->priv, (arkrtos_uptr_t)iova,
+                              (arkrtos_uptr_t)size, 0);
+        s_iommu_stats.tlb_syncs++;
+    }
+    return 0;
+}
+
+unsigned long iommu_unmap(struct iommu_domain *domain, unsigned long iova,
+                          unsigned long size)
+{
+    uint32 i;
+    arkrtos_uptr_t got;
+
+    if (!domain || !domain->used || size == 0u ||
+        !ldrv_iommu_aligned((arkrtos_uptr_t)iova) ||
+        !ldrv_iommu_aligned((arkrtos_uptr_t)size)) {
+        s_iommu_stats.bad_param++;
+        return 0ul;
+    }
+    if (!s_iommu_ops || !s_iommu_ops->unmap) {
+        s_iommu_stats.no_ops++;
+        return 0ul;
+    }
+    for (i = 0u; i < domain->nent; i++) {
+        if (domain->ent[i].iova == iova && domain->ent[i].size == size) {
+            break;
+        }
+    }
+    if (i >= domain->nent) {
+        s_iommu_stats.unmap_misses++;
+        return 0ul;
+    }
+    got = s_iommu_ops->unmap(domain->priv, (arkrtos_uptr_t)iova,
+                             (arkrtos_uptr_t)size);
+    if (got != (arkrtos_uptr_t)size) {
+        /* 板级没有按整条撤：账本不跟着改（跟着改就是替板级擦屁股，下次
+         * 真正释放内存时会有人拿到还被映射着的页）。 */
+        s_iommu_stats.unmap_misses++;
+        return (unsigned long)got;
+    }
+    domain->nent--;
+    for (; i < domain->nent; i++) {
+        domain->ent[i] = domain->ent[i + 1u];
+    }
+    s_iommu_stats.unmaps++;
+    if (s_iommu_stats.mappings > 0u) {
+        s_iommu_stats.mappings--;
+    }
+    if (s_iommu_stats.mapped_bytes >= (uint32)size) {
+        s_iommu_stats.mapped_bytes -= (uint32)size;
+    } else {
+        s_iommu_stats.mapped_bytes = 0u;
+    }
+    if (s_iommu_ops->tlb_sync) {
+        s_iommu_ops->tlb_sync(domain->priv, (arkrtos_uptr_t)iova,
+                              (arkrtos_uptr_t)size, 0);
+        s_iommu_stats.tlb_syncs++;
+    }
+    return size;
+}
+
+phys_addr_t iommu_iova_to_phys(struct iommu_domain *domain, unsigned long iova)
+{
+    uint32 i;
+
+    if (!domain || !domain->used) {
+        return (phys_addr_t)0;
+    }
+    for (i = 0u; i < domain->nent; i++) {
+        if (iova >= domain->ent[i].iova &&
+            iova < domain->ent[i].iova + domain->ent[i].size) {
+            phys_addr_t pa = (phys_addr_t)(domain->ent[i].paddr +
+                                           (iova - domain->ent[i].iova));
+
+            /* 账本为准，顺手核对页表读回：不一致就是板级漏了页表写或
+             * flush，属真缺陷。 */
+            if (s_iommu_ops && s_iommu_ops->iova_to_phys && domain->priv) {
+                arkrtos_uptr_t hw = s_iommu_ops->iova_to_phys(
+                    domain->priv, (arkrtos_uptr_t)iova);
+
+                if (hw != (arkrtos_uptr_t)pa) {
+                    s_iommu_stats.phys_mismatch++;
+                }
+            }
+            return pa;
+        }
+    }
+    if (s_iommu_ops && s_iommu_ops->iova_to_phys && domain->priv) {
+        if (s_iommu_ops->iova_to_phys(domain->priv,
+                                      (arkrtos_uptr_t)iova) != 0u) {
+            /* 板级还映射着本层不知道的东西：这才是真正危险的方向。 */
+            s_iommu_stats.phys_mismatch++;
+        }
+    }
+    return (phys_addr_t)0;
+}
+
+int iommu_attach_device(struct iommu_domain *domain, struct device *dev)
+{
+    uint32 i;
+
+    if (!domain || !domain->used || !dev) {
+        s_iommu_stats.bad_param++;
+        return -EINVAL;
+    }
+    if (!s_iommu_ops) {
+        s_iommu_stats.no_ops++;
+        return -ENODEV;
+    }
+    if (ldrv_iommu_dom_of(dev)) {
+        s_iommu_stats.attach_busy++;
+        return -EBUSY;
+    }
+    for (i = 0u; i < ARK_LDRV_IOMMU_DEV_MAX; i++) {
+        if (!s_iommu_dev[i]) {
+            s_iommu_dev[i] = dev;
+            s_iommu_dev_dom[i] = domain;
+            s_iommu_stats.attached++;
+            return 0;
+        }
+    }
+    s_iommu_stats.bad_param++;   /* 设备表满 */
+    return -ENOSPC;
+}
+
+void iommu_detach_device(struct iommu_domain *domain, struct device *dev)
+{
+    uint32 i;
+
+    for (i = 0u; i < ARK_LDRV_IOMMU_DEV_MAX; i++) {
+        if (s_iommu_dev[i] == dev && s_iommu_dev_dom[i] == domain) {
+            s_iommu_dev[i] = (struct device *)0;
+            s_iommu_dev_dom[i] = (struct iommu_domain *)0;
+            if (s_iommu_stats.attached > 0u) {
+                s_iommu_stats.attached--;
+            }
+            return;
+        }
+    }
+}
+
+struct iommu_domain *iommu_get_domain_for_dev(struct device *dev)
+{
+    return ldrv_iommu_dom_of(dev);
+}
+
+int iommu_set_fault_handler(struct iommu_domain *domain,
+                            int (*handler)(struct iommu_domain *,
+                                           struct device *, unsigned long,
+                                           int, void *),
+                            void *token)
+{
+    if (!domain || !domain->used) {
+        s_iommu_stats.bad_param++;
+        return -EINVAL;
+    }
+    domain->fault_handler = handler;
+    domain->fault_token = token;
+    return 0;
+}
+
+int32 arkrtos_ldrv_iommu_report_fault(struct device *dev,
+                                      arkrtos_uptr_t iova, uint32 flags)
+{
+    struct iommu_domain *dom;
+    int rc;
+
+    s_iommu_stats.faults++;
+    dom = ldrv_iommu_dom_of(dev);
+    if (!dom) {
+        s_iommu_stats.faults_unhandled++;
+        return -ENODEV;
+    }
+    if (!dom->fault_handler) {
+        s_iommu_stats.faults_unhandled++;
+        return -EINVAL;
+    }
+    rc = dom->fault_handler(dom, dev, (unsigned long)iova, (int)flags,
+                            dom->fault_token);
+    if (rc == 0) {
+        s_iommu_stats.faults_handled++;
+        return 0;
+    }
+    s_iommu_stats.faults_unhandled++;
+    return (int32)rc;
+}
+
+int32 arkrtos_ldrv_iommu_stats(arkrtos_ldrv_iommu_stats_t *out)
+{
+    uint32 i;
+
+    if (!out) {
+        return ARKRTOS_LDRV_ERR_PARAM;
+    }
+    /* 当前状态三项（域/映射/设备/字节）在增量里维护，这里再算一遍自己那份
+     * 累加不划算；只把表内真实状态校准一次，免得某条错误路径漏减。 */
+    s_iommu_stats.domains = 0u;
+    s_iommu_stats.mappings = 0u;
+    s_iommu_stats.mapped_bytes = 0u;
+    s_iommu_stats.attached = 0u;
+    for (i = 0u; i < ARK_LDRV_IOMMU_DOMAIN_MAX; i++) {
+        uint32 k;
+
+        if (!s_iommu_dom[i].used) {
+            continue;
+        }
+        s_iommu_stats.domains++;
+        s_iommu_stats.mappings += s_iommu_dom[i].nent;
+        for (k = 0u; k < s_iommu_dom[i].nent; k++) {
+            s_iommu_stats.mapped_bytes += (uint32)s_iommu_dom[i].ent[k].size;
+        }
+    }
+    for (i = 0u; i < ARK_LDRV_IOMMU_DEV_MAX; i++) {
+        if (s_iommu_dev[i]) {
+            s_iommu_stats.attached++;
+        }
+    }
+    *out = s_iommu_stats;
+    return ARKRTOS_LDRV_OK;
+}
+
+void arkrtos_ldrv_iommu_reset(void)
+{
+    uint32 i;
+
+    for (i = 0u; i < ARK_LDRV_IOMMU_DOMAIN_MAX; i++) {
+        if (s_iommu_dom[i].used) {
+            iommu_domain_free(&s_iommu_dom[i]);
+        }
+    }
+    for (i = 0u; i < ARK_LDRV_IOMMU_DEV_MAX; i++) {
+        s_iommu_dev[i] = (struct device *)0;
+        s_iommu_dev_dom[i] = (struct iommu_domain *)0;
+    }
+    for (i = 0u; i < (uint32)sizeof(s_iommu_stats); i++) {
+        ((uint8 *)&s_iommu_stats)[i] = 0u;
+    }
+    /* 板级 ops 保持不动：它属于板级生命周期（与 dma/clk 同口径）。 */
+}
+
 
 #endif /* ARKRTOS_USE_LINUX_DRV */

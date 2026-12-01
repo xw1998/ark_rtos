@@ -738,6 +738,59 @@ def judge(text, geo):
     need(r"^\[I2C\] gone=1$", "i2c: sysfs group removed on unregister")
     need(r"^\[I2C\] PASS$", "I2C PASS")
 
+    # --- IOMMU：域/设备绑定/映射账本（页表与 TLB 在板级 ops）---
+    need(r"^\[IOMMU\] ops_prev_null=1$", "iommu: no board ops installed yet")
+    need(r"^\[IOMMU\] noops_domain=1$",
+         "iommu: no ops -> domain_alloc is NULL (no fake identity)")
+    need(r"^\[IOMMU\] domain=1$", "iommu: domain allocated with board ops")
+    need(r"^\[IOMMU\] past_window=-22$", "iommu: iova past the window refused")
+    need(r"^\[IOMMU\] unaligned=-22$", "iommu: unaligned iova refused")
+    need(r"^\[IOMMU\] prot_zero=-22$", "iommu: no access bits refused")
+    need(r"^\[IOMMU\] bad_rejected=1$",
+         "iommu: rejected requests never reached the board")
+    need(r"^\[IOMMU\] map1=0$", "iommu: map succeeds")
+    need(r"^\[IOMMU\] map2=0$", "iommu: second disjoint map succeeds")
+    need(r"^\[IOMMU\] pa_off=1$",
+         "iommu: iova_to_phys keeps the offset inside the mapping")
+    need(r"^\[IOMMU\] pa_absent=1$", "iommu: unmapped iova reads 0")
+    need(r"^\[IOMMU\] overlap=-17$", "iommu: overlapping iova refused (-EEXIST)")
+    need(r"^\[IOMMU\] unmap_half=0$", "iommu: partial unmap is refused")
+    need(r"^\[IOMMU\] unmap_whole=8192$", "iommu: whole entry unmapped returns size")
+    need(r"^\[IOMMU\] attach=0$", "iommu: device attached to the domain")
+    need(r"^\[IOMMU\] attach_twice=-16$", "iommu: second attach refused (-EBUSY)")
+    need(r"^\[IOMMU\] for_dev=1$", "iommu: get_domain_for_dev returns the domain")
+    need(r"^\[IOMMU\] fault_nohandler=-22$",
+         "iommu: fault without a handler is refused")
+    need(r"^\[IOMMU\] fault_rc=0$", "iommu: handled fault returns 0")
+    need(r"^\[IOMMU\] fault_calls=1$", "iommu: handler called once")
+    need(r"^\[IOMMU\] fault_iova=1$", "iommu: handler sees the fault address")
+    need(r"^\[IOMMU\] domains=1$", "iommu: one domain live")
+    need(r"^\[IOMMU\] mappings=1$", "iommu: one mapping live after the unmap")
+    need(r"^\[IOMMU\] mapped_bytes=4096$", "iommu: mapped bytes accounted")
+    need(r"^\[IOMMU\] attached=1$", "iommu: one device attached")
+    need(r"^\[IOMMU\] maps=2$", "iommu: successful maps counted")
+    need(r"^\[IOMMU\] unmaps=1$", "iommu: unmaps counted")
+    need(r"^\[IOMMU\] unmap_misses=1$", "iommu: partial unmap counted as a miss")
+    need(r"^\[IOMMU\] bad_param=3$", "iommu: bad_param counts the three refusals")
+    need(r"^\[IOMMU\] overlap_n=1$", "iommu: overlap counted")
+    need(r"^\[IOMMU\] no_ops=1$", "iommu: no_ops counted")
+    need(r"^\[IOMMU\] tlb_syncs=3$",
+         "iommu: tlb_sync called after each map and unmap")
+    need(r"^\[IOMMU\] faults=2$", "iommu: faults counted")
+    need(r"^\[IOMMU\] faults_handled=1$", "iommu: handled faults counted")
+    need(r"^\[IOMMU\] faults_unhandled=1$", "iommu: unhandled faults counted")
+    need(r"^\[IOMMU\] phys_mismatch=0$",
+         "iommu: page table agrees with the ledger")
+    need(r"^\[IOMMU\] after_domains=0$", "iommu: domain freed")
+    need(r"^\[IOMMU\] after_mappings=0$", "iommu: freeing the domain drops mappings")
+    need(r"^\[IOMMU\] after_attached=0$", "iommu: freeing the domain detaches devices")
+    need(r"^\[IOMMU\] unmap_calls=2$",
+         "iommu: the board's unmap saw the explicit unmap and the domain free")
+    need(r"^\[IOMMU\] domain_frees=1$", "iommu: domain_free reached the board")
+    need(r"^\[IOMMU\] freed_map=-22$", "iommu: a freed domain refuses maps")
+    need(r"^\[IOMMU\] dma_domain=1$", "iommu: a DMA-type domain allocates too")
+    need(r"^\[IOMMU\] PASS$", "IOMMU PASS")
+
     # --- 任何失败/中止都不能出现 ---
     for bad_tok in ("FAIL", "A7 FATAL", "A7 FAULT", "A7 USER FAULT", "STK"):
         if bad_tok in text:
@@ -1045,6 +1098,53 @@ def _synthetic(geo, **over):
             "[I2C] gone=%d" % over.get("i2c_gone", 1),
             "[I2C] PASS",
         ]
+    if over.get("iommu_pass", True):
+        rows += [
+            "[IOMMU] ops_prev_null=%d" % over.get("io_prev", 1),
+            "[IOMMU] noops_domain=%d" % over.get("io_noops", 1),
+            "[IOMMU] domain=%d" % over.get("io_domain", 1),
+            "[IOMMU] past_window=%d" % over.get("io_window", -22),
+            "[IOMMU] unaligned=%d" % over.get("io_unaligned", -22),
+            "[IOMMU] prot_zero=%d" % over.get("io_prot0", -22),
+            "[IOMMU] bad_rejected=%d" % over.get("io_badrej", 1),
+            "[IOMMU] map1=%d" % over.get("io_map1", 0),
+            "[IOMMU] map2=%d" % over.get("io_map2", 0),
+            "[IOMMU] pa_off=%d" % over.get("io_paoff", 1),
+            "[IOMMU] pa_absent=%d" % over.get("io_paabsent", 1),
+            "[IOMMU] overlap=%d" % over.get("io_overlap", -17),
+            "[IOMMU] unmap_half=%d" % over.get("io_unhalf", 0),
+            "[IOMMU] unmap_whole=%d" % over.get("io_unwhole", 8192),
+            "[IOMMU] attach=%d" % over.get("io_attach", 0),
+            "[IOMMU] attach_twice=%d" % over.get("io_attach2", -16),
+            "[IOMMU] for_dev=%d" % over.get("io_fordev", 1),
+            "[IOMMU] fault_nohandler=%d" % over.get("io_faultnh", -22),
+            "[IOMMU] fault_rc=%d" % over.get("io_faultrc", 0),
+            "[IOMMU] fault_calls=%d" % over.get("io_faultcalls", 1),
+            "[IOMMU] fault_iova=%d" % over.get("io_faultiova", 1),
+            "[IOMMU] domains=%d" % over.get("io_domains", 1),
+            "[IOMMU] mappings=%d" % over.get("io_mappings", 1),
+            "[IOMMU] mapped_bytes=%d" % over.get("io_bytes", 4096),
+            "[IOMMU] attached=%d" % over.get("io_attached", 1),
+            "[IOMMU] maps=%d" % over.get("io_maps", 2),
+            "[IOMMU] unmaps=%d" % over.get("io_unmaps", 1),
+            "[IOMMU] unmap_misses=%d" % over.get("io_unmisses", 1),
+            "[IOMMU] bad_param=%d" % over.get("io_badparam", 3),
+            "[IOMMU] overlap_n=%d" % over.get("io_overlapn", 1),
+            "[IOMMU] no_ops=%d" % over.get("io_noopsc", 1),
+            "[IOMMU] tlb_syncs=%d" % over.get("io_tlbs", 3),
+            "[IOMMU] faults=%d" % over.get("io_faults", 2),
+            "[IOMMU] faults_handled=%d" % over.get("io_fhandled", 1),
+            "[IOMMU] faults_unhandled=%d" % over.get("io_funhandled", 1),
+            "[IOMMU] phys_mismatch=%d" % over.get("io_ptmismatch", 0),
+            "[IOMMU] after_domains=%d" % over.get("io_afterdom", 0),
+            "[IOMMU] after_mappings=%d" % over.get("io_aftermap", 0),
+            "[IOMMU] after_attached=%d" % over.get("io_afteratt", 0),
+            "[IOMMU] unmap_calls=%d" % over.get("io_unmapcalls", 2),
+            "[IOMMU] domain_frees=%d" % over.get("io_domfrees", 1),
+            "[IOMMU] freed_map=%d" % over.get("io_freedmap", -22),
+            "[IOMMU] dma_domain=%d" % over.get("io_dmadom", 1),
+            "[IOMMU] PASS",
+        ]
     rows += [
         "[IRQSHARE] req_a=%d" % over.get("sh_reqa", 0),
         "[IRQSHARE] req_b=%d" % over.get("sh_reqb", 0),
@@ -1233,6 +1333,13 @@ def self_check():
         ("i2c limit never reached the device", {"i2c_maxraw": 1200}),
         ("i2c smbus read lost its value", {"i2c_tlow": 0}),
         ("i2c PASS missing", {"i2c_pass": False}),
+        ("iommu faked an identity domain without ops",
+         {"io_noops": 0, "io_domain": 1}),
+        ("iommu let an unaligned iova through", {"io_unaligned": 0}),
+        ("iommu partial unmap reported as a whole", {"io_unhalf": 8192}),
+        ("iommu freed domain kept its mapping", {"io_aftermap": 1}),
+        ("iommu page table disagrees with the ledger", {"io_ptmismatch": 1}),
+        ("iommu PASS missing", {"iommu_pass": False}),
         ("dma PASS missing", {"dma_pass": False}),
         ("sg zero-length segment dispatched", {"sg_maps": 3}),
         ("sg offset lost in mapping", {"sg_addr1": 0}),
@@ -1424,7 +1531,7 @@ def run_host_test(cc, outdir):
     m = re.search(r"checks=(\d+) fails=0", out)
     ok("host test %s checks (%s)" % (m.group(1) if m else "?",
                                      "arena/of/platform/devres/gpiolib/"
-                                     "dma/sg/dma_pool/dma_mask/clk/sysfs/debugfs/dmaengine/i2c/printf"),
+                                     "dma/sg/dma_pool/dma_mask/clk/sysfs/debugfs/dmaengine/i2c/iommu/printf"),
        "host")
 
 
@@ -1547,9 +1654,13 @@ def main(argv):
            "board master_xfer, clients come from a static pool, partial "
            "transfers normalise to -EIO, re-entry is -EBUSY, tmp105 client "
            "driver exposes temp1_input/max/min and a stored limit is read "
-           "back from the device), "
+           "back from the device), iommu (domains/devices/mapping ledger live "
+           "in the shim while the page tables and TLB stay in the board ops, "
+           "4 KiB granularity, whole-entry unmap only, no ops means no domain "
+           "instead of a fake identity, faults dispatched without detaching "
+           "the device, page-table cross-check counted), "
            "[LDRV]/[GPIOD]/[REGMAP]/[PINCTRL]/[DMA]/[SG]/[DMAPOOL]/[DMAMASK]/"
-           "[CLK]/[SYSFS]/[DBGFS]/[DMAENG]/[I2C]/"
+           "[CLK]/[SYSFS]/[DBGFS]/[DMAENG]/[I2C]/[IOMMU]/"
            "[GPIOARR]/[DEBOUNCE]/"
            "[HOG]/[IRQSHARE]/[IRQTHREAD] "
            "PASS on %s"

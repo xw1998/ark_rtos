@@ -32,17 +32,18 @@
 | 调试值表 | `debugfs_create_u32` / `debugfs_create_bool` / `debugfs_remove` | 值指针登记表 + 按位宽按名读写；不做 file_operations（见 §4.15） |
 | 传输引擎 | `dma_request_chan` / `dmaengine_submit` / `dmaengine_terminate_*` | 描述符、cookie、队列、完成回调在内核层；引擎寄存器与 cache 交板级 ops（见 §4.16） |
 | I2C 总线 | `i2c_add_adapter` / `i2c_transfer` / `i2c_smbus_*` | 适配器/客户端/驱动表与 SMBus 助手在内核层；寄存器时序交板级 `master_xfer`（见 §4.17） |
+| IOMMU | `iommu_domain_alloc` / `iommu_map` / `iommu_attach_device` | 域/设备绑定/映射账本与参数校验在内核层；页表与 TLB 交板级 ops（见 §4.18） |
 
 ## 2 组成
 
 ```
-kernelsrc/linuxshim/include/linux/      # 22 个薄头文件，全部自研，不含 Linux 源码
+kernelsrc/linuxshim/include/linux/      # 23 个薄头文件，全部自研，不含 Linux 源码
     types.h errno.h kernel.h io.h printk.h slab.h of.h device.h
     platform_device.h module.h clk.h gpio.h gpio/driver.h gpio/consumer.h
     interrupt.h regmap.h pinctrl/consumer.h dma-mapping.h sysfs.h debugfs.h
-    dmaengine.h i2c.h
+    dmaengine.h i2c.h iommu.h
 kernelsrc/include/arkrtos_ldrv.h        # Ark 侧账本与入口（灌 arena、init、stats）
-kernelsrc/src/arkrtos_ldrv.c            # ~6700 行：arena/devres/设备树/platform/gpiolib/gpiod/regmap/pinctrl/dma/clk/中断/printf/sysfs/debugfs/dmaengine/i2c
+kernelsrc/src/arkrtos_ldrv.c            # ~7400 行：arena/devres/设备树/platform/gpiolib/gpiod/regmap/pinctrl/dma/clk/中断/printf/sysfs/debugfs/dmaengine/i2c/iommu
 board/imx6ull_100ask/drvgpio_mxc.c      # 首个 Linux 写法驱动：i.MX6UL GPIO1..5（**板级**）
 board/imx6ull_100ask/drvi2c_imx.c       # i.MX6UL I2C1 控制器驱动（轮询，**板级**）
 board/imx6ull_100ask/drvtmp105.c        # TMP105 温度传感器客户端驱动（sysfs 属性，**板级**）
@@ -151,7 +152,8 @@ readb/writeb/setbits_le32/clrbits_le32`。
   66..70，与 Linux DT 同口径；QEMU 的 imx.gpio 不实现线路触发，所以能核对
   "编号对"、核对不了"边沿能上报"）；
   **本层不创建线程**：线程化下半部的调度由板级调泵（见 §4.8）；
-- IOMMU（设备地址转换）、dmaengine 的**控制器驱动**（寄存器/通道映射/cache 维护属
+- IOMMU 的**页表与 TLB 侧**（域/设备绑定/映射账本/参数校验已在框架层落地，见
+  §4.18）、dmaengine 的**控制器驱动**（寄存器/通道映射/cache 维护属
   板级；框架层已落地，见 §4.16）—— 多段映射已见 §4.9，定长池见 §4.10；
   **没有 `struct page` 就没有 `sg_page`/`sg_set_page`/`sg_phys`**，多段映射也不做
   相邻段合并（如实返回 nents）；
@@ -766,6 +768,53 @@ s32  i2c_smbus_read_byte / _write_byte / _read_byte_data / _write_byte_data
   `platform_data`/设备树实例化（客户端由板级或调用方显式 `i2c_new_device()`
   建，本档的 tmp105 就是调用方建的）。
 
+### 4.18 IOMMU：域/设备绑定/映射账本在内核层，页表与 TLB 在板级
+
+```c
+struct iommu_domain *iommu_domain_alloc (int type);   /* Linux 是 (struct bus_type *) */
+void iommu_domain_free (struct iommu_domain *domain);
+int  iommu_map (struct iommu_domain *domain, unsigned long iova,
+                phys_addr_t paddr, unsigned long size, int prot);
+unsigned long iommu_unmap (struct iommu_domain *domain, unsigned long iova,
+                           unsigned long size);
+phys_addr_t iommu_iova_to_phys (struct iommu_domain *domain, unsigned long iova);
+int  iommu_attach_device (struct iommu_domain *domain, struct device *dev);
+void iommu_detach_device (struct iommu_domain *domain, struct device *dev);
+struct iommu_domain *iommu_get_domain_for_dev (struct device *dev);
+int  iommu_set_fault_handler (struct iommu_domain *domain, handler, void *token);
+```
+
+**分工**：域池（2 个）、设备-域绑定（4 格）、映射条目账本（每域 8 条）、参数/
+对齐/窗口/重叠/权限校验、整条撤销、缺页派发在 `kernelsrc/src/arkrtos_ldrv.c`；
+**页表怎么写、TLB 怎么失效、权限寄存器怎么设**在板级
+`struct arkrtos_ldrv_iommu_ops`。i.MX6UL 没有 IOMMU，所以本档的板级 ops 是
+"影子页表 + 记账"的演示实现 —— 它证明框架决定，不证明任何硬件地址转换；
+接真 IOMMU 只换这一个文件。
+
+- **没有 ops 就没有域**：`iommu_domain_alloc()` 回 NULL、`iommu_map()` 回
+  `-ENODEV`。理由和 DMA 映射一致 —— 本层拿不到"设备看到的是哪个地址空间"的
+  事实，给"恒等映射"默认实现就是假装有隔离。
+- **粒度固定 4 KiB**（Linux 有 `pgsize_bitmap` 按域协商）：`iova`/`paddr`/`size`
+  必须是 4096 的倍数，否则 `-EINVAL`。更细的粒度要在板级 domain ops 里做。
+- **只认整条撤销**：撤销范围必须精确命中一条已映射条目，否则返回 0 并记
+  `unmap_misses`。半撤要求先拆页表再重拼，撤多是"少映射"、撤少是"多映射"，
+  两种都是静默错数据 —— 宁可让调用方把映射切成自己要撤的形状。
+- **板级 unmap 少撤不跟着改账本**：返回 `!= size` 时按失败记 `unmap_misses` 并
+  **保留**条目。跟着改就是替板级擦屁股，下次真释放内存时会有人拿到还被映射的页。
+- **一个设备只能挂一个域**：再挂 `-EBUSY`（Linux 的语义也是先 detach）；
+  `iommu_domain_free()` 会把绑在它上面的设备一并摘掉（不留悬垂指针）。
+- **缺页不解绑设备**：`arkrtos_ldrv_iommu_report_fault()` 只派发到
+  `iommu_set_fault_handler()` 装的处理函数；处理函数返回非 0 记 `faults_unhandled`。
+  Linux 默认处理是"解绑"，但解绑之后所有传输都失败，这个决定交调用方。
+- **`iova_to_phys` 以账本为准并交叉核对**：装了板级 `iova_to_phys` 时对一次页表
+  读回，不一致记 `phys_mismatch`（页表被改坏或漏 flush 的证据）。
+- **账本** `arkrtos_ldrv_iommu_stats()`：domains/mappings/attached/mapped_bytes/
+  maps/map_failures/unmaps/unmap_misses/bad_param/overlap/no_ops/attach_busy/
+  faults/faults_handled/faults_unhandled/tlb_syncs/phys_mismatch。
+- **不做**：`iommu_map_sg` / `iommu_map_pages` 批量映射、`iommu_group` 与默认域、
+  DMA-IOMMU 的 IOVA 分配器（地址由调用方挑）、嵌套域（`iommu_enable_nesting`）、
+  SVA/PASID。
+
 ## 5 开关与构建
 
 - 开关：`ARKRTOS_USE_LINUX_DRV`，**默认 0**（`kernelsrc/include/arkrtos_features.h`
@@ -1192,7 +1241,7 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 
 1. **关档零符号**：`LDRV=0` 构建后 `arm-none-eabi-nm` 查不到任何 shim 符号；
 2. **开关一致**：`features.h` 默认 0 与 `Kconfig.features` 同名项同时存在；
-3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：1130 条断言，覆盖 arena
+3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：1411 条断言，覆盖 arena
    （首次适配/拆分/前后合并/耗尽/复用清零）、devres（登记/逆序回卷/表满/外部指针
    拒绝）、设备树（存在/缺失/长度不足/index/bool/整串 compatible/name 兜底）、
    platform（重名/表满/无 probe/匹配与探测/探测失败记账/资源与 IRQ/注销）、gpiolib
@@ -1247,6 +1296,10 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
    probe 失败 devres 回卷、`i2c_del_driver` 调 remove、晚注册驱动认领已有客户端、
    SMBus 8 跳计数与 swapped 只算一跳、有客户端时 `i2c_del_adapter` 被拒、
    适配器表满 `-ENOMEM`、`i2c_get_adapter()` 按号取/取不到回 NULL、reset 清账）、
+   **iommu**（无 ops 不造域且 `map` 回 `-ENODEV`、越窗/未对齐/零长/零权限 `-EINVAL`、
+   重叠 `-EEXIST`、`iova_to_phys` 命中与未命中、半撤不认、整条撤销回 size、
+   重复 attach `-EBUSY`、缺页无处理函数 `-EINVAL`、处理函数回调与未处理计数、
+   账本重算与 `phys_mismatch`、domain_free 逐条还给板级并摘设备、reset 清账）、
    `printf`（`%08x`/`%08lx`/`%-8s`/`%08d` 符号位/
    `%p`/`%%`/行尾只补一个换行）；
 4. **QEMU 逐行对账**：5 路 GPIO 探测与 I2C1 适配器基址从 `board/imx6ull_100ask/arkrtos_board.c` 的
@@ -1258,12 +1311,12 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
    14 行 `[PINCTRL]` + 16 行 `[DMA]` + 17 行 `[SG]` + 29 行 `[DMAPOOL]` +
    21 行 `[DMAMASK]` + 9 行 `[GPIOARR]` + 9 行 `[DEBOUNCE]` + 10 行 `[HOG]` +
    7 行 `[IRQSHARE]` + 11 行 `[IRQTHREAD]` + 19 行 `[CLK]` + 49 行 `[SYSFS]` +
-   34 行 `[DBGFS]` + 36 行 `[DMAENG]`
-   读数与十八个 `PASS`
+   34 行 `[DBGFS]` + 36 行 `[DMAENG]` + 44 行 `[IOMMU]`
+   读数与十九个 `PASS`
    （`[DMA]` 那段多一行 `mask_noptr`），且不得出现
    `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`。
 
-门禁自带 `self_check()`：合成一份好日志必须全过；142 类坏日志（缺 `[LDRV] PASS`、
+门禁自带 `self_check()`：合成一份好日志必须全过；147 类坏日志（缺 `[LDRV] PASS`、
 基址错、探测数错、devres 未回卷、heap 数错、errno 错、编号边界错、GPIO 中断号丢失、
 bank1 借用 bank0 的合并号、最后一线不加偏移、probe 摘要漏 `irq=`、
 负向 rc 错、漏进 `FAIL`、漏进 `A7 FATAL`、gpiod 中断号映射丢失、gpiod noent 错、
@@ -1304,6 +1357,8 @@ gpiod 请求泄漏、缺 `[GPIOD] PASS`、regmap 越界放行、regmap 读到缓
    在途、失败描述符不回收也不记账、描述符表越界、表满不记账、terminate 漏回收
    预好描述符、注销不清账、注销后照发通道、缺 `[DMAENG] PASS`、
    i2c 阈值没到器件（只改缓存）、SMBus 读丢值、缺 `[I2C] PASS`、
+   iommu 无 ops 却造出域、iommu 未对齐 iova 放行、iommu 半撤报成整撤、
+   释放域后映射还在、iommu 页表与账本不一致、缺 `[IOMMU] PASS`、
    缺 `[IRQSHARE]`/`[IRQTHREAD] PASS`）必须各自被抓到
    —— 判据退化了要当场暴露。
 

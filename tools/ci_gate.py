@@ -1720,7 +1720,10 @@ def check_ldrv():
          `DMA_ERROR` 不起回调）、i2c 总线框架（适配器/客户端表 + 驱动匹配 +
          传输派发 + SMBus 助手在 shim，寄存器时序在板级 master_xfer；客户端
          用静态池、部分完成归一到 -EIO、重入 -EBUSY；tmp105 客户端驱动走
-         sysfs 属性 `temp1_input/max/min`，写阈值经寄存器读回核对）。
+         sysfs 属性 `temp1_input/max/min`，写阈值经寄存器读回核对）、IOMMU
+         框架（域/设备绑定/映射账本在 shim，页表与 TLB 在板级 ops；4 KiB 粒度、
+         只认整条撤销、没 ops 就没有域而不给假恒等映射、缺页派发不解绑设备、
+         页表交叉核对计数）。
 
     已知仿真边界：QEMU 的 imx GPIO 只有 0x20 字节窗口、没有 DR_SET、不把输出
     回灌 PSR（读 DR 会混算 GDIR/PSR，所以 regmap 探针用 GDIR）、不实现中断
@@ -1728,7 +1731,8 @@ def check_ldrv():
     `.ko` 加载（Ark 自研 ABI，已移出范围）、中断子系统后端、sysfs/debugfs 的
     VFS 层（只做属性/值表的语义）、dmaengine 的控制器驱动（只做框架层，引擎
     由板级 ops 提供）、hwmon 设备类（tmp105 用 sysfs 属性表顶，属性名与
-    Linux 一致）。
+    Linux 一致）、IOMMU 的**控制器驱动**（只做框架层，i.MX6UL 没有 IOMMU，
+    演示用影子页表 ops 证明框架决定，不证明硬件地址转换）。
     """
     r = _run_check([sys.executable, os.path.join("tools", "ldrv_gate.py")])
     txt = ((r.stdout or "") + (r.stderr or "")).strip()
@@ -1741,7 +1745,7 @@ def check_ldrv():
            "shim symbols in LDRV=0 + %s host checks "
            "(incl. gpiod/regmap/pinctrl/dma/gpiod-array/hog/shared-irq/"
            "threaded-irq/scatterlist/dma-pool/dma-mask/dmam-pool/clk/"
-           "gpio-irq-numbering/sysfs/debugfs/dmaengine/i2c)"
+           "gpio-irq-numbering/sysfs/debugfs/dmaengine/i2c/iommu)"
            % (m.group(1) if m else "?"))
     else:
         fail("ldrv", txt[-320:])

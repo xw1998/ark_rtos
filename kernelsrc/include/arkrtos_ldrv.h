@@ -512,6 +512,77 @@ int32 arkrtos_ldrv_i2c_stats(arkrtos_ldrv_i2c_stats_t *out);
  * 客户端在用的时候调。 */
 void  arkrtos_ldrv_i2c_reset(void);
 
+/* ============================================================
+ * IOMMU 的板级 ops（**板级责任**）。内核侧的 IOMMU 层只做域/设备绑定/映射
+ * 账本/参数与对齐校验/IOVA 窗口边界/缺页上报；**页表、TLB、权限寄存器**由
+ * 板级提供 —— 那是 SoC 的 MMU/IOTLB 而不是本层。
+ *
+ * 为什么不在内核核心里给「恒等映射」默认实现：本层拿不到「设备看到的是哪个
+ * 地址空间」的事实（i.MX6UL 这类 SoC 根本没有 IOMMU），猜错就是**静默数据
+ * 损坏**。所以没装 ops 时 `iommu_domain_alloc()` 回 NULL、`iommu_map()` 回
+ * `-ENODEV`：响亮地不支持，而不是假装有隔离。
+ *
+ * 约定：`iova_window` 是域可用的 IOVA 窗口字节数，必须是 2 的幂、>= 4096、
+ * <= 1 MiB（本层按 4 KiB 页粒度校验 iova/paddr/size，超窗 `-EINVAL`）；
+ * `domain_alloc` 建页表根（失败回 NULL），`domain_free` 拆它；`map` 成功回 0、
+ * 失败回负 errno（`-EIO` 之外都按「板级拒绝」记一次 map_failures）；`unmap`
+ * 返回实际撤销的字节数（本层只按整条撤销派发，所以应当回 size）；`tlb_sync`
+ * 在每次映射/撤销成功后调一次（`what`：0 = 本次范围、1 = 全量失效）；
+ * `iova_to_phys` 只在查询时调（本层不信任它做映射账本，只做交叉核对）。
+ * 传 NULL 注销（只用于测试/卸载）。
+ * ============================================================ */
+#define ARK_LDRV_IOMMU_DOMAIN_MAX 2
+
+struct arkrtos_ldrv_iommu_ops {
+    const char     *name;
+    arkrtos_uptr_t  iova_window;
+    void  *(*domain_alloc)(void);
+    void   (*domain_free)(void *priv);
+    int32  (*map)(void *priv, arkrtos_uptr_t iova, arkrtos_uptr_t paddr,
+                  arkrtos_uptr_t size, uint32 prot);
+    arkrtos_uptr_t (*unmap)(void *priv, arkrtos_uptr_t iova,
+                            arkrtos_uptr_t size);
+    arkrtos_uptr_t (*iova_to_phys)(void *priv, arkrtos_uptr_t iova);
+    void   (*tlb_sync)(void *priv, arkrtos_uptr_t iova, arkrtos_uptr_t size,
+                       int all);
+};
+
+const struct arkrtos_ldrv_iommu_ops *arkrtos_ldrv_iommu_set_ops(
+    const struct arkrtos_ldrv_iommu_ops *ops);
+
+/* 账本：前三条是**当前**状态，其余是累计次数。`no_ops` 与 `overlap` 是
+ * 「驱动/板级写错了」的证据，不是装饰。 */
+typedef struct {
+    uint32 domains;         /* 当前已分配的域数 */
+    uint32 mappings;        /* 当前映射条目总数 */
+    uint32 attached;        /* 当前已挂设备数 */
+    uint32 mapped_bytes;    /* 当前映射字节总数 */
+    uint32 maps;            /* 累计成功映射次数 */
+    uint32 map_failures;    /* 累计失败的映射请求 */
+    uint32 unmaps;          /* 累计成功撤销次数 */
+    uint32 unmap_misses;    /* 撤销范围没有精确命中条目 */
+    uint32 bad_param;       /* 参数/对齐/窗口/权限拒绝 */
+    uint32 overlap;         /* IOVA 与已有条目重叠 */
+    uint32 no_ops;          /* 没有板级 ops 的域申请/映射尝试 */
+    uint32 attach_busy;     /* 设备已挂在别的域 */
+    uint32 faults;          /* 上报的缺页总次数 */
+    uint32 faults_handled;  /* 有处理函数且返回 0 */
+    uint32 faults_unhandled;/* 没处理函数或处理函数返回非 0 */
+    uint32 tlb_syncs;       /* 板级 tlb_sync 调用次数 */
+    uint32 phys_mismatch;   /* iova_to_phys 与板级页表读回不一致（板级写错了） */
+} arkrtos_ldrv_iommu_stats_t;
+
+int32 arkrtos_ldrv_iommu_stats(arkrtos_ldrv_iommu_stats_t *out);
+
+/* 板级在硬件缺页中断里调：找到该设备挂的域并调它装的处理函数。没有域 /
+ * 没有处理函数都是 `-ENODEV`/`-EINVAL` 并记账，**不自动解绑设备**（解绑之后
+ * 所有传输都失败，这个决定交调用方）。 */
+int32 arkrtos_ldrv_iommu_report_fault(struct device *dev,
+                                      arkrtos_uptr_t iova, uint32 flags);
+
+/* reset() 内部调用：撤销所有域上的映射、释放页表根、清设备表与账本。 */
+void  arkrtos_ldrv_iommu_reset(void);
+
 #ifdef __cplusplus
 }
 #endif
