@@ -61,10 +61,16 @@
 #include <linux/iommu.h>
 #include <linux/dmaengine.h>
 #include <linux/i2c.h>
+#include <linux/spi.h>
 
 /* 内核中断账本用到的临界区：宿主上是空的（单线程） */
 uint32 arkrtos_port_enter_critical(void) { return 0u; }
 void   arkrtos_port_exit_critical(uint32 state) { (void)state; }
+
+/* SPI 段间延时走端口层的忙等（见 linux/spi.h 差异 7）。宿主上只累加，
+ * 用来断言 `xfer->delay_usecs` 真的被本层执行了而不是被悄悄忽略。 */
+static uint32 g_delay_us_sum;
+void arkrtos_port_delay_us(uint32 us) { g_delay_us_sum += us; }
 
 #include <stdio.h>
 #include <string.h>
@@ -4238,6 +4244,415 @@ static void test_i2c(void)
 }
 
 
+/* ------------------------------------------------------------------
+ * SPI 总线框架（第十五节）
+ * ------------------------------------------------------------------ */
+
+/* 假控制器：一笔传输按「把 rx_buf 填成 0x40 + 偏移、记住首字节与长度」来
+ * 模拟一次真的交换；`s_spi_mode` 用来注入「回 -EIO」「回 1（消息到此为止）」
+ * 「在 transfer_one 里重入」三种驱动/控制器写错或必须被拦住的情形。 */
+static struct spi_controller s_spi_ctlr;
+static struct spi_controller s_spi_ctlr2;
+static struct spi_driver s_spi_drv;
+static int s_spi_transfer_calls;
+static int s_spi_set_cs_calls;
+static int s_spi_cs_level;
+static int s_spi_setup_calls;
+static int s_spi_mode;
+static int s_spi_reenter_rc;
+static u8  s_spi_last_tx;
+static u32 s_spi_last_len;
+static int s_spi_probe_calls;
+static int s_spi_remove_calls;
+static int s_spi_probe_fail;
+static struct spi_device *s_spi_probed;
+
+static int spi_fake_setup(struct spi_device *spi)
+{
+    (void)spi;
+    s_spi_setup_calls++;
+    return 0;
+}
+
+static int spi_fake_set_cs(struct spi_device *spi, bool enable)
+{
+    (void)spi;
+    s_spi_set_cs_calls++;
+    s_spi_cs_level = enable ? 1 : 0;
+    return 0;
+}
+
+static int spi_fake_transfer(struct spi_controller *ctlr,
+                             struct spi_device *spi,
+                             struct spi_transfer *xfer)
+{
+    unsigned i;
+
+    (void)ctlr;
+    s_spi_transfer_calls++;
+    if (s_spi_mode == 1) {
+        return -EIO;
+    }
+    if (s_spi_mode == 3) {
+        /* 控制器在 transfer_one 里再发一条消息（重入）：本层一次只跑一条
+         * 消息，必须被 -EBUSY 拦住而不是把状态机踩成两半。 */
+        struct spi_message msg;
+        struct spi_transfer x;
+        static u8 b[2];
+
+        memset(&x, 0, sizeof(x));
+        x.tx_buf = b;
+        x.len = 2u;
+        spi_message_init(&msg);
+        (void)spi_message_add_tail(&x, &msg);
+        s_spi_reenter_rc = spi_sync(spi, &msg);
+    }
+    s_spi_last_len = xfer->len;
+    if (xfer->tx_buf) {
+        s_spi_last_tx = ((const u8 *)xfer->tx_buf)[0];
+    }
+    if (xfer->rx_buf) {
+        for (i = 0u; i < xfer->len; i++) {
+            ((u8 *)xfer->rx_buf)[i] = (u8)(0x40u + i);
+        }
+    }
+    return (s_spi_mode == 2) ? 1 : 0;    /* 1 = 消息到此为止，不是错误 */
+}
+
+static int spi_fake_probe(struct spi_device *spi)
+{
+    s_spi_probe_calls++;
+    if (s_spi_probe_fail) {
+        return -EIO;
+    }
+    s_spi_probed = spi;
+    spi_set_drvdata(spi, (void *)0x5678);
+    return 0;
+}
+
+static int spi_fake_remove(struct spi_device *spi)
+{
+    (void)spi;
+    s_spi_remove_calls++;
+    return 0;
+}
+
+static void spi_ctlr_init(struct spi_controller *c, const char *name, u32 bus)
+{
+    memset(c, 0, sizeof(*c));
+    c->name = name;
+    c->bus_num = bus;
+    c->num_chipselect = 4u;
+    c->mode_bits = SPI_MODE_X_MASK;
+    c->bits_per_word_mask = SPI_BPW_MASK(8u);
+    c->min_speed_hz = 1000u;
+    c->max_speed_hz = 1000000u;
+    c->setup = spi_fake_setup;
+    c->set_cs = spi_fake_set_cs;
+    c->transfer_one = spi_fake_transfer;
+}
+
+static void test_spi(void)
+{
+    struct spi_controller bad;
+    struct spi_board_info bi;
+    struct spi_device *spi;
+    struct spi_device *devs[ARK_LDRV_SPI_DEVICE_MAX];
+    arkrtos_ldrv_spi_stats_t st;
+    struct spi_message msg;
+    struct spi_transfer x[ARK_LDRV_SPI_XFER_MAX + 1u];
+    u8 txbuf[2];
+    u8 rxbuf[2];
+    u32 i;
+
+    arkrtos_ldrv_spi_reset();
+
+    /* ① 控制器登记：不能传数据的总线、无名、无片选、总线号重复都拒。 */
+    CK_EQ(spi_register_controller((struct spi_controller *)0), -EINVAL,
+          "null controller rejected");
+    spi_ctlr_init(&bad, (const char *)0, 3u);
+    CK_EQ(spi_register_controller(&bad), -EINVAL, "unnamed controller rejected");
+    spi_ctlr_init(&bad, "spi-bad", 3u);
+    bad.num_chipselect = 0u;
+    CK_EQ(spi_register_controller(&bad), -EINVAL, "zero chipselect rejected");
+    spi_ctlr_init(&bad, "spi-bad", 3u);
+    bad.transfer_one = (int (*)(struct spi_controller *, struct spi_device *,
+                                struct spi_transfer *))0;
+    CK_EQ(spi_register_controller(&bad), -EOPNOTSUPP,
+          "controller without transfer_one is not a bus");
+
+    spi_ctlr_init(&s_spi_ctlr, "spi-fake", 3u);
+    CK_EQ(spi_register_controller(&s_spi_ctlr), 0, "controller registers");
+    CK_EQ(spi_register_controller(&s_spi_ctlr), -EBUSY, "same controller twice is -EBUSY");
+    spi_ctlr_init(&s_spi_ctlr2, "spi-fake2", 3u);
+    CK_EQ(spi_register_controller(&s_spi_ctlr2), -EBUSY,
+          "duplicate bus number is -EBUSY");
+    s_spi_ctlr2.bus_num = 4u;
+    CK_EQ(spi_register_controller(&s_spi_ctlr2), 0, "second bus registers");
+    CK_PTR_EQ(spi_busnum_to_master(3u), &s_spi_ctlr, "busnum 3 maps to the controller");
+    CK_PTR_EQ(spi_busnum_to_master(4u), &s_spi_ctlr2, "busnum 4 maps to the second");
+    CK_PTR_EQ(spi_busnum_to_master(9u), (struct spi_controller *)0,
+              "unknown bus number is NULL, not auto-created");
+    CK_EQ(arkrtos_ldrv_spi_stats(&st), 0, "spi stats readable #1");
+    CK_EQ(st.controllers, 2u, "two controllers counted");
+
+    /* ② 设备登记：坏参数一律 NULL 并进账本，而不是悄悄建成半个设备。 */
+    memset(&bi, 0, sizeof(bi));
+    bi.modalias = "fake-spi";
+    bi.bus_num = 3u;
+    bi.chip_select = 0u;
+    CK_PTR_EQ(spi_new_device((struct spi_controller *)0, &bi),
+              (struct spi_device *)0, "null controller -> NULL device");
+    CK_PTR_EQ(spi_new_device(&s_spi_ctlr, (const struct spi_board_info *)0),
+              (struct spi_device *)0, "null board info -> NULL device");
+    bi.modalias = (const char *)0;
+    CK_PTR_EQ(spi_new_device(&s_spi_ctlr, &bi), (struct spi_device *)0,
+              "null modalias rejected");
+    bi.modalias = "spi-name-that-is-longer-than-31-chars";
+    CK_PTR_EQ(spi_new_device(&s_spi_ctlr, &bi), (struct spi_device *)0,
+              "over-long modalias rejected (not truncated)");
+    bi.modalias = "fake-spi";
+    bi.chip_select = 4u;                       /* == num_chipselect */
+    CK_PTR_EQ(spi_new_device(&s_spi_ctlr, &bi), (struct spi_device *)0,
+              "chip_select out of range rejected");
+    /* setup 口径：模式位、位宽、速率都是硬校验（本层不做静默钳位）。 */
+    bi.chip_select = 0u;
+    bi.max_speed_hz = 0u;                      /* 0 = 用控制器上限 */
+    bi.mode = SPI_LOOP;                        /* 控制器只声明了 CPOL/CPHA */
+    CK_PTR_EQ(spi_new_device(&s_spi_ctlr, &bi), (struct spi_device *)0,
+              "unsupported mode is refused, not silently remapped");
+    bi.mode = 0u;
+    bi.max_speed_hz = 2000000u;                /* > 控制器 1 MHz */
+    CK_PTR_EQ(spi_new_device(&s_spi_ctlr, &bi), (struct spi_device *)0,
+              "speed above controller max is refused");
+    bi.max_speed_hz = 500u;                    /* < 控制器 1 kHz */
+    CK_PTR_EQ(spi_new_device(&s_spi_ctlr, &bi), (struct spi_device *)0,
+              "speed below controller min is refused");
+    bi.max_speed_hz = 0u;
+
+    /* ③ 正常登记：默认位宽 8、速率落到控制器上限，setup 被调一次。 */
+    s_spi_setup_calls = 0;
+    spi = spi_new_device(&s_spi_ctlr, &bi);
+    ck(spi != (struct spi_device *)0, "device registers with sane params");
+    CK_EQ(s_spi_setup_calls, 1, "spi_setup called once at registration");
+    CK_EQ(spi->bits_per_word, 8u, "bits_per_word defaults to 8");
+    CK_EQ(spi->max_speed_hz, 1000000u, "speed 0 takes the controller max");
+    CK_EQ(spi->registered, 1u, "device is registered");
+    CK_EQ(arkrtos_ldrv_spi_stats(&st), 0, "spi stats readable #2");
+    CK_EQ(st.devices, 1u, "device counted");
+    CK_EQ(st.setup_errors, 3u, "three rejected setups counted (mode/speed high/speed low)");
+    bi.chip_select = 0u;
+    CK_PTR_EQ(spi_new_device(&s_spi_ctlr, &bi), (struct spi_device *)0,
+              "duplicate chip select on the same bus is refused");
+    CK_EQ(arkrtos_ldrv_spi_stats(&st), 0, "spi stats readable #3");
+    CK_EQ(st.cs_conflict, 1u, "chip-select conflict counted");
+
+    /* ④ 驱动登记晚于设备：当场认领并 probe，clientdata round-trips。 */
+    memset(&s_spi_drv, 0, sizeof(s_spi_drv));
+    s_spi_drv.name = "fake-spi";
+    s_spi_drv.probe = spi_fake_probe;
+    s_spi_drv.remove = spi_fake_remove;
+    CK_EQ(spi_register_driver(&s_spi_drv), 0, "spi driver registers");
+    CK_EQ(spi_register_driver(&s_spi_drv), -EBUSY, "driver registered twice is -EBUSY");
+    CK_EQ(s_spi_probe_calls, 1, "late driver probed the existing device");
+    CK_PTR_EQ(s_spi_probed, spi, "probe got the right device");
+    CK_PTR_EQ(spi_get_drvdata(spi), (void *)0x5678, "drvdata round-trips");
+    CK_EQ(arkrtos_ldrv_spi_stats(&st), 0, "spi stats readable #4");
+    CK_EQ(st.drivers, 1u, "driver counted");
+    CK_EQ(st.probes, 1u, "probe counted");
+
+    /* ⑤ probe 失败：devres 回卷、不绑驱动、账本记失败而不是探过。 */
+    {
+        struct spi_board_info fb;
+        struct spi_device *spi2;
+
+        memset(&fb, 0, sizeof(fb));
+        fb.modalias = "fake-spi";
+        fb.chip_select = 1u;
+        s_spi_probe_fail = 1;
+        spi2 = spi_new_device(&s_spi_ctlr, &fb);
+        s_spi_probe_fail = 0;
+        ck(spi2 != (struct spi_device *)0, "failed-probe device is still created");
+        ck(spi2->driver == (struct spi_driver *)0, "failed device has no driver bound");
+        CK_EQ(arkrtos_ldrv_devres_used(&spi2->dev), 0u, "devres unwound after probe failure");
+        CK_EQ(arkrtos_ldrv_spi_stats(&st), 0, "spi stats readable #5");
+        CK_EQ(st.probe_failures, 1u, "probe failure counted");
+        CK_EQ(st.probes, 1u, "failures do not count as probes");
+        spi_unregister_device(spi2);
+    }
+
+    /* ⑥ 消息泵：两段（写命令 + 读回）、delay_usecs 真的走端口钩子。 */
+    txbuf[0] = 0x9Fu;
+    txbuf[1] = 0xA5u;
+    memset(&x[0], 0, sizeof(x[0]));
+    x[0].tx_buf = txbuf;
+    x[0].len = 2u;
+    memset(&x[1], 0, sizeof(x[1]));
+    x[1].rx_buf = rxbuf;
+    x[1].len = 2u;
+    x[1].delay_usecs = 7u;
+    spi_message_init(&msg);
+    CK_EQ(spi_message_add_tail(&x[0], &msg), 0, "first segment appended");
+    CK_EQ(spi_message_add_tail(&x[1], &msg), 0, "second segment appended");
+    s_spi_set_cs_calls = 0;
+    s_spi_transfer_calls = 0;
+    g_delay_us_sum = 0u;
+    CK_EQ(spi_sync(spi, &msg), 0, "two-segment message succeeds");
+    CK_EQ(msg.status, 0, "message status is 0");
+    CK_EQ(msg.actual_length, 4u, "actual_length covers both segments");
+    CK_EQ(s_spi_transfer_calls, 2, "transfer_one ran once per segment");
+    CK_EQ(s_spi_last_tx, 0x9Fu, "the controller saw the command byte of segment one");
+    CK_EQ(s_spi_last_len, 2u, "segment length reached the controller");
+    CK_EQ(s_spi_set_cs_calls, 2, "CS asserted and deasserted around the message");
+    CK_EQ(s_spi_cs_level, 0, "CS left deasserted");
+    CK_EQ((long)g_delay_us_sum, 7l, "delay_usecs went through the port hook");
+    CK_EQ(rxbuf[0], 0x40u, "rx buffer was filled through the bus");
+    CK_EQ(rxbuf[1], 0x41u, "rx buffer second byte");
+    CK_EQ(arkrtos_ldrv_spi_stats(&st), 0, "spi stats readable #6");
+    CK_EQ(st.messages, 1u, "message counted");
+    CK_EQ(st.transfers, 2u, "transfers counted");
+    CK_EQ(st.tx_bytes, 2u, "tx bytes counted");
+    CK_EQ(st.rx_bytes, 2u, "rx bytes counted");
+
+    /* ⑦ 快捷方式：write / read / write_then_read / w8r8 / w8r16（大端）。 */
+    txbuf[0] = 0x11u;
+    CK_EQ(spi_write(spi, txbuf, 1u), 0, "spi_write ok");
+    CK_EQ(spi_read(spi, rxbuf, 2u), 0, "spi_read ok");
+    CK_EQ(rxbuf[0], 0x40u, "spi_read saw the first byte");
+    CK_EQ(spi_write_then_read(spi, txbuf, 1u, rxbuf, 2u), 0, "write_then_read ok");
+    CK_EQ(spi_w8r8(spi, 0x05u), 0x40, "spi_w8r8 returns the byte");
+    CK_EQ(spi_w8r16(spi, 0x05u), 0x4041, "spi_w8r16 is big-endian on the wire");
+    CK_EQ(spi_write((struct spi_device *)0, txbuf, 1u), -EINVAL, "null device rejected");
+    CK_EQ(spi_write(spi, (const void *)0, 1u), -EINVAL, "null tx buffer rejected");
+
+    /* ⑧ 消息/段级参数的硬校验与「不允许悄悄丢段」。 */
+    spi_message_init(&msg);
+    CK_EQ(spi_sync(spi, &msg), -EINVAL, "empty message is -EINVAL");
+    for (i = 0u; i < (u32)(ARK_LDRV_SPI_XFER_MAX + 1u); i++) {
+        memset(&x[i], 0, sizeof(x[i]));
+        x[i].tx_buf = txbuf;
+        x[i].len = 1u;
+    }
+    spi_message_init(&msg);
+    for (i = 0u; i < (u32)ARK_LDRV_SPI_XFER_MAX; i++) {
+        CK_EQ(spi_message_add_tail(&x[i], &msg), 0, "append within the fixed array");
+    }
+    CK_EQ(spi_message_add_tail(&x[ARK_LDRV_SPI_XFER_MAX], &msg), -ENOSPC,
+          "segment overflow is -ENOSPC, never a silent drop");
+    spi_message_init(&msg);
+    memset(&x[0], 0, sizeof(x[0]));
+    spi_message_init(&msg);
+    x[0].tx_buf = txbuf;
+    x[0].len = 0u;                              /* 长度 0 */
+    (void)spi_message_add_tail(&x[0], &msg);
+    CK_EQ(spi_sync(spi, &msg), -EINVAL, "zero-length segment rejected");
+    spi_message_init(&msg);
+    memset(&x[0], 0, sizeof(x[0]));
+    x[0].len = 2u;                              /* tx/rx 都空 */
+    (void)spi_message_add_tail(&x[0], &msg);
+    CK_EQ(spi_sync(spi, &msg), -EINVAL, "segment with no buffer rejected");
+    spi_message_init(&msg);
+    memset(&x[0], 0, sizeof(x[0]));
+    x[0].tx_buf = txbuf;
+    x[0].len = 2u;
+    x[0].speed_hz = 2000000u;                   /* 超控制器上限 */
+    (void)spi_message_add_tail(&x[0], &msg);
+    CK_EQ(spi_sync(spi, &msg), -EINVAL, "per-transfer speed above max rejected");
+    spi_message_init(&msg);
+    memset(&x[0], 0, sizeof(x[0]));
+    x[0].tx_buf = txbuf;
+    x[0].len = 2u;
+    x[0].bits_per_word = 16u;                   /* 控制器只支持 8 */
+    (void)spi_message_add_tail(&x[0], &msg);
+    CK_EQ(spi_sync(spi, &msg), -EINVAL, "per-transfer bits_per_word outside mask rejected");
+
+    /* ⑨ transfer_one 回 1 = 消息到此为止（不是错误）；回负 = 失败并计错。 */
+    memset(&x[0], 0, sizeof(x[0]));
+    x[0].tx_buf = txbuf;
+    x[0].len = 1u;
+    spi_message_init(&msg);
+    (void)spi_message_add_tail(&x[0], &msg);
+    (void)spi_message_add_tail(&x[0], &msg);
+    s_spi_mode = 2;
+    s_spi_transfer_calls = 0;
+    CK_EQ(spi_sync(spi, &msg), 0, "transfer_one returning 1 ends the message cleanly");
+    CK_EQ(s_spi_transfer_calls, 1, "the pump stopped after the first segment");
+    CK_EQ(msg.actual_length, 1u, "actual_length stops where the controller stopped");
+    s_spi_mode = 1;
+    spi_message_init(&msg);
+    (void)spi_message_add_tail(&x[0], &msg);
+    CK_EQ(spi_sync(spi, &msg), -EIO, "controller error propagates");
+    CK_EQ(arkrtos_ldrv_spi_stats(&st), 0, "spi stats readable #7");
+    CK_EQ(st.errors, 1u, "controller error counted");
+    s_spi_mode = 3;
+    spi_message_init(&msg);
+    (void)spi_message_add_tail(&x[0], &msg);
+    s_spi_reenter_rc = 0;
+    CK_EQ(spi_sync(spi, &msg), 0, "outer message still succeeds");
+    CK_EQ(s_spi_reenter_rc, -EBUSY, "re-entrant message is -EBUSY");
+    CK_EQ(arkrtos_ldrv_spi_stats(&st), 0, "spi stats readable #8");
+    CK_EQ(st.busy, 1u, "re-entrancy counted");
+    s_spi_mode = 0;
+
+    /* ⑩ cs_change：段后翻转片选（撤 -> 再拉），只有控制器有 set_cs 才生效。 */
+    memset(&x[0], 0, sizeof(x[0]));
+    x[0].tx_buf = txbuf;
+    x[0].len = 1u;
+    x[0].cs_change = 1u;
+    spi_message_init(&msg);
+    (void)spi_message_add_tail(&x[0], &msg);
+    s_spi_set_cs_calls = 0;
+    CK_EQ(spi_sync(spi, &msg), 0, "message with cs_change succeeds");
+    CK_EQ(s_spi_set_cs_calls, 4, "cs_change toggles CS (assert, off/on, deassert)");
+
+    /* ⑪ 还有设备挂着就不许摘控制器；驱动注销要调 remove 并解绑。 */
+    CK_EQ(spi_unregister_controller(&s_spi_ctlr), -EBUSY,
+          "controller with devices attached is -EBUSY");
+    spi_unregister_driver(&s_spi_drv);
+    CK_EQ(s_spi_remove_calls, 1, "remove called on driver unregister");
+    ck(spi->driver == (struct spi_driver *)0, "device unbound");
+    CK_EQ(arkrtos_ldrv_spi_stats(&st), 0, "spi stats readable #9");
+    CK_EQ(st.drivers, 0u, "driver table emptied");
+
+    /* ⑫ 设备表满必须响亮失败；注销设备后设备数回 0。 */
+    spi_unregister_device(spi);         /* 先腾出总表里那一个位置 */
+    memset(&bi, 0, sizeof(bi));
+    bi.modalias = "fake-spi";
+    bi.max_speed_hz = 1000000u;
+    s_spi_ctlr2.num_chipselect = 8u;
+    for (i = 0u; i < (u32)ARK_LDRV_SPI_DEVICE_MAX; i++) {
+        bi.chip_select = (u16)i;
+        devs[i] = spi_new_device(&s_spi_ctlr2, &bi);
+        ck(devs[i] != (struct spi_device *)0, "fill device table");
+    }
+    bi.chip_select = 5u;
+    CK_PTR_EQ(spi_new_device(&s_spi_ctlr2, &bi), (struct spi_device *)0,
+              "device table full is NULL");
+    CK_EQ(arkrtos_ldrv_spi_stats(&st), 0, "spi stats readable #10");
+    CK_EQ(st.devices, (uint32)ARK_LDRV_SPI_DEVICE_MAX, "devices refused beyond the table");
+    for (i = 0u; i < (u32)ARK_LDRV_SPI_DEVICE_MAX; i++) {
+        spi_unregister_device(devs[i]);
+    }
+    spi_unregister_device(spi);
+    spi_unregister_device(spi);            /* 重复注销：安全 */
+    CK_EQ(arkrtos_ldrv_spi_stats(&st), 0, "spi stats readable #11");
+    CK_EQ(st.devices, 0u, "device table emptied");
+    CK_EQ(spi_unregister_controller(&s_spi_ctlr), 0, "controller unregisters");
+    CK_EQ(spi_unregister_controller(&s_spi_ctlr2), 0, "second controller unregisters");
+    CK_EQ(spi_unregister_controller(&s_spi_ctlr), -ENODEV, "stale controller is -ENODEV");
+    spi_unregister_driver(&s_spi_drv);   /* 再注销一次：空操作，不崩 */
+
+    /* ⑬ reset 清空三张表与账本；空指针出参被拒。 */
+    arkrtos_ldrv_spi_reset();
+    CK_EQ(arkrtos_ldrv_spi_stats(&st), 0, "spi stats readable #12");
+    CK_EQ(st.controllers, 0u, "reset clears controllers");
+    CK_EQ(st.devices, 0u, "reset clears devices");
+    CK_EQ(st.drivers, 0u, "reset clears drivers");
+    CK_EQ(st.messages, 0u, "reset clears the ledger");
+    CK_EQ(arkrtos_ldrv_spi_stats((arkrtos_ldrv_spi_stats_t *)0),
+          ARKRTOS_LDRV_ERR_PARAM, "null stats out is rejected");
+}
+
 /* ---------------------------------------------------------------- iommu */
 
 static int s_iommu_root;
@@ -4620,6 +5035,7 @@ int main(void)
     test_debugfs();
     test_dmaengine();
     test_i2c();
+    test_spi();
     test_iommu();
     test_printf();
     test_reset_semantics();

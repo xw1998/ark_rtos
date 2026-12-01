@@ -254,8 +254,8 @@ def judge(text, geo, ldrvfs=False):
     num = geo["num"]
     lines = geo["lines"]
     total_gpios = num * lines
-    devices = num + 2                       # GPIO 控制器 + I2C1 + 负向设备
-    drivers = 3                             # gpio-mxc + imx_i2c + 负向驱动
+    devices = num + 3                       # GPIO 控制器 + I2C1 + ECSPI4 + 负向设备
+    drivers = 4                             # gpio-mxc + imx_i2c + imx_ecspi + 负向驱动
 
     def need(pattern, what, count=1):
         found = re.findall(pattern, text, re.M)
@@ -284,7 +284,7 @@ def judge(text, geo, ldrvfs=False):
     # --- 总线账本 ---
     need(r"^\[LDRV\] init=0$", "init rc=0")
     need(r"^\[LDRV\] bus devices=%d probed=%d failed=1$"
-         % (devices, num + 1),
+         % (devices, num + 2),
          "bus counts (devices=%d probed=%d failed=1)" % (devices, num + 1))
 
     # --- 编号边界：0..(total-1) 有效，total 无效 ---
@@ -318,11 +318,11 @@ def judge(text, geo, ldrvfs=False):
          "regs after free")
 
     # --- 账本：heap_used/peak 是定值的证明（arena 记账正确才等于这两个数），
-    #     devres=10 证明负向探测的 1 块已回卷（11 条登记 - 1 条失败回卷）。 ---
+    #     devres=12 证明负向探测的 1 块已回卷（13 条登记 - 1 条失败回卷）。 ---
     need(r"^\[LDRV\] stats devices=%d drivers=%d probed=%d failed=1 chips=%d "
-         r"gpios=%d requests=0 heap_used=464 peak=504 fail=0 devres=11$"
-         % (devices, drivers, num + 1, num, total_gpios),
-         "stats line (heap_used=464 peak=504 devres=11)")
+         r"gpios=%d requests=0 heap_used=488 peak=528 fail=0 devres=12$"
+         % (devices, drivers, num + 2, num, total_gpios),
+         "stats line (heap_used=488 peak=528 devres=12)")
 
     need(r"^\[LDRV\] PASS$", "PASS")
 
@@ -746,6 +746,49 @@ def judge(text, geo, ldrvfs=False):
     need(r"^\[I2C\] gone=1$", "i2c: sysfs group removed on unregister")
     need(r"^\[I2C\] PASS$", "I2C PASS")
 
+    # --- SPI：控制器/设备/驱动表 + 消息泵 + 控制器真寄存器读数（ECSPI4）---
+    need(r"^\[SPI\] ctlr=1$", "spi: controller from the board's platform probe")
+    need(r"^\[SPI\] unknown_bus=1$", "spi: unknown bus number -> NULL")
+    need(r"^\[SPI\] bad_cs=1$", "spi: out-of-range chip select -> NULL")
+    need(r"^\[SPI\] bad_speed=1$", "spi: speed above the controller max refused")
+    need(r"^\[SPI\] bad_name=1$",
+         "spi: over-long modalias refused (not truncated)")
+    need(r"^\[SPI\] device=1$", "spi: client device created and probed")
+    need(r"^\[SPI\] stats_ok=0$", "spi: stats readable")
+    need(r"^\[SPI\] controllers=1$", "spi: one controller")
+    need(r"^\[SPI\] devices=1$", "spi: one device")
+    need(r"^\[SPI\] drivers=1$", "spi: one driver")
+    need(r"^\[SPI\] probes=1$", "spi: client probed on registration")
+    need(r"^\[SPI\] probe_failures=0$", "spi: probe did not fail")
+    need(r"^\[SPI\] cs_conflict=1$", "spi: duplicate chip select refused")
+    need(r"^\[SPI\] jedec_rc=1$", "spi: sysfs jedec_id readable")
+    need(r"^\[SPI\] jedec=2105364$",
+         "spi: JEDEC id read through the bus (Micron M25P80, 0x202014)")
+    need(r"^\[SPI\] partname_rc=1$", "spi: sysfs partname readable")
+    need(r"^\[SPI\] partname=1$", "spi: partname lookup says m25p80")
+    need(r"^\[SPI\] rdid_rc=0$", "spi: direct write_then_read rdid succeeded")
+    need(r"^\[SPI\] rdid=2105364$",
+         "spi: direct and sysfs reads agree (no shortcut behind sysfs)")
+    need(r"^\[SPI\] status_rc=1$", "spi: status register read (last bus op)")
+    need(r"^\[SPI\] status=0$", "spi: status register is clean")
+    need(r"^\[SPI\] ecspi_stat_rc=0$", "spi: controller register readout")
+    need(r"^\[SPI\] cs_asserts=4$", "spi: chip select really asserted per message")
+    need(r"^\[SPI\] ecspi_bytes=23$",
+         "spi: byte count matches the message ledger (4 tx + 19 rx)")
+    need(r"^\[SPI\] conreg_en=1$",
+         "spi: ECSPI CONREG kept EN set (EN=0 drops TXDATA)")
+    need(r"^\[SPI\] conreg_chmode0=1$", "spi: channel 0 master mode kept")
+    need(r"^\[SPI\] statreg_tc=0$", "spi: transfer-complete flag was cleared")
+    need(r"^\[SPI\] stats_ok2=0$", "spi: stats readable after transfers")
+    need(r"^\[SPI\] messages=4$", "spi: message count")
+    need(r"^\[SPI\] transfers=8$", "spi: transfer-segment count")
+    need(r"^\[SPI\] tx_bytes=4$", "spi: tx byte count")
+    need(r"^\[SPI\] rx_bytes=19$", "spi: rx byte count")
+    need(r"^\[SPI\] xfer_errors=0$", "spi: no failed transfer")
+    need(r"^\[SPI\] devices_after=0$", "spi: unregister drops the device")
+    need(r"^\[SPI\] gone=1$", "spi: sysfs group removed on unregister")
+    need(r"^\[SPI\] PASS$", "SPI PASS")
+
     # --- IOMMU：域/设备绑定/映射账本（页表与 TLB 在板级 ops）---
     need(r"^\[IOMMU\] ops_prev_null=1$", "iommu: no board ops installed yet")
     need(r"^\[IOMMU\] noops_domain=1$",
@@ -814,7 +857,7 @@ def judge(text, geo, ldrvfs=False):
         need(r"^\[LDRVFS\] root_kernel=1$", "ldrvfs: /sys/kernel listed")
         need(r"^\[LDRVFS\] stale_dev=0$",
              "ldrvfs: unregistered device no longer listed (no shell device)")
-        need(r"^\[LDRVFS\] dev_is_dir=7$",
+        need(r"^\[LDRVFS\] dev_is_dir=8$",
              "ldrvfs: stat says directory for /sys/devices (S_IFDIR)")
         need(r"^\[LDRVFS\] add_rw=0$", "ldrvfs: probe device created")
         need(r"^\[LDRVFS\] add_ro=0$", "ldrvfs: its attributes added")
@@ -879,8 +922,8 @@ def _synthetic(geo, **over):
     num = geo["num"]
     lines = geo["lines"]
     total = num * lines
-    heap_used = over.get("heap_used", 464)
-    devres = over.get("devres", 11)
+    heap_used = over.get("heap_used", 488)
+    devres = over.get("devres", 12)
     rows = []
     for i, base in enumerate(geo["bases"]):
         rows.append("imx6ul-gpio.%d: imx6ul-gpio base=0x%x ngpio=%d irq=%d "
@@ -892,7 +935,7 @@ def _synthetic(geo, **over):
         "[ldrv] ark-ldrv-probe-fail: probe failed rc=-%d" % over.get("fail_rc", 5),
         "[LDRV] init=%d" % over.get("init", 0),
         "[LDRV] bus devices=%d probed=%d failed=1"
-        % (over.get("devices", num + 2), over.get("probed", num + 1)),
+        % (over.get("devices", num + 3), over.get("probed", num + 2)),
         "[LDRV] valid 0=1 31=1 %d=1 %d=1 %d=0"
         % (lines, total - 1, over.get("valid_total", total)),
         "[LDRV] req=%d" % over.get("req", 0),
@@ -911,9 +954,9 @@ def _synthetic(geo, **over):
         "[LDRV] to_irq_end=%d"
         % over.get("to_irq_end", geo["irqs"][num - 1] + lines - 1),
         "[LDRV] regs after-free gdir=00000000 dr=00000000 psr=00000000",
-        "[LDRV] stats devices=%d drivers=3 probed=%d failed=1 chips=%d "
-        "gpios=%d requests=0 heap_used=%d peak=504 fail=0 devres=%d"
-        % (over.get("devices", num + 2), over.get("probed", num + 1), num,
+        "[LDRV] stats devices=%d drivers=4 probed=%d failed=1 chips=%d "
+        "gpios=%d requests=0 heap_used=%d peak=528 fail=0 devres=%d"
+        % (over.get("devices", num + 3), over.get("probed", num + 2), num,
            total, heap_used, devres),
     ]
     if over.get("pass", True):
@@ -1171,6 +1214,45 @@ def _synthetic(geo, **over):
             "[I2C] gone=%d" % over.get("i2c_gone", 1),
             "[I2C] PASS",
         ]
+    if over.get("spi_pass", True):
+        rows += [
+            "[SPI] ctlr=%d" % over.get("spi_ctlr", 1),
+            "[SPI] unknown_bus=%d" % over.get("spi_unknown", 1),
+            "[SPI] bad_cs=%d" % over.get("spi_badcs", 1),
+            "[SPI] bad_speed=%d" % over.get("spi_badspeed", 1),
+            "[SPI] bad_name=%d" % over.get("spi_badname", 1),
+            "[SPI] device=%d" % over.get("spi_device", 1),
+            "[SPI] stats_ok=%d" % over.get("spi_stats", 0),
+            "[SPI] controllers=%d" % over.get("spi_controllers", 1),
+            "[SPI] devices=%d" % over.get("spi_devices", 1),
+            "[SPI] drivers=%d" % over.get("spi_drivers", 1),
+            "[SPI] probes=%d" % over.get("spi_probes", 1),
+            "[SPI] probe_failures=%d" % over.get("spi_probefail", 0),
+            "[SPI] cs_conflict=%d" % over.get("spi_csconflict", 1),
+            "[SPI] jedec_rc=%d" % over.get("spi_jedec_rc", 1),
+            "[SPI] jedec=%d" % over.get("spi_jedec", 0x202014),
+            "[SPI] partname_rc=%d" % over.get("spi_part_rc", 1),
+            "[SPI] partname=%d" % over.get("spi_part", 1),
+            "[SPI] rdid_rc=%d" % over.get("spi_rdid_rc", 0),
+            "[SPI] rdid=%d" % over.get("spi_rdid", 0x202014),
+            "[SPI] status_rc=%d" % over.get("spi_status_rc", 1),
+            "[SPI] status=%d" % over.get("spi_status", 0),
+            "[SPI] ecspi_stat_rc=%d" % over.get("spi_ecspi_rc", 0),
+            "[SPI] cs_asserts=%d" % over.get("spi_cs_asserts", 4),
+            "[SPI] ecspi_bytes=%d" % over.get("spi_bytes", 23),
+            "[SPI] conreg_en=%d" % over.get("spi_conreg_en", 1),
+            "[SPI] conreg_chmode0=%d" % over.get("spi_chmode0", 1),
+            "[SPI] statreg_tc=%d" % over.get("spi_tc", 0),
+            "[SPI] stats_ok2=%d" % over.get("spi_stats2", 0),
+            "[SPI] messages=%d" % over.get("spi_messages", 4),
+            "[SPI] transfers=%d" % over.get("spi_transfers", 8),
+            "[SPI] tx_bytes=%d" % over.get("spi_tx", 4),
+            "[SPI] rx_bytes=%d" % over.get("spi_rx", 19),
+            "[SPI] xfer_errors=%d" % over.get("spi_xerr", 0),
+            "[SPI] devices_after=%d" % over.get("spi_after", 0),
+            "[SPI] gone=%d" % over.get("spi_gone", 1),
+            "[SPI] PASS",
+        ]
     if over.get("iommu_pass", True):
         rows += [
             "[IOMMU] ops_prev_null=%d" % over.get("io_prev", 1),
@@ -1364,7 +1446,7 @@ def _synthetic(geo, **over):
                 "[LDRVFS] root_devices=%d" % over.get("fs_root_dev", 1),
                 "[LDRVFS] root_kernel=%d" % over.get("fs_root_kern", 1),
                 "[LDRVFS] stale_dev=%d" % over.get("fs_stale", 0),
-                "[LDRVFS] dev_is_dir=%d" % over.get("fs_dir", 7),
+                "[LDRVFS] dev_is_dir=%d" % over.get("fs_dir", 8),
                 "[LDRVFS] add_rw=%d" % over.get("fs_add_rw", 0),
                 "[LDRVFS] add_ro=%d" % over.get("fs_add_ro", 0),
                 "[LDRVFS] probe_dir=%d" % over.get("fs_probe", 1),
@@ -1422,7 +1504,7 @@ def self_check():
         ("missing PASS", {"pass": False}),
         ("wrong base", {"base_0": geo["bases"][0] + 0x4000}),
         ("probe count off", {"probed": geo["num"]}),
-        ("devres not unwound", {"devres": 12}),
+        ("devres not unwound", {"devres": 13}),
         ("heap_used wrong", {"heap_used": 448}),
         ("req_dup wrong errno", {"req_dup": -11}),
         ("valid boundary wrong", {"valid_total": geo["num"] * geo["lines"] + 1}),
@@ -1458,6 +1540,15 @@ def self_check():
         ("iommu freed domain kept its mapping", {"io_aftermap": 1}),
         ("iommu page table disagrees with the ledger", {"io_ptmismatch": 1}),
         ("iommu PASS missing", {"iommu_pass": False}),
+        ("spi jedec read wrong", {"spi_jedec": 0}),
+        ("spi sysfs and direct reads disagree", {"spi_rdid": 0xEF4016}),
+        ("spi chip select never asserted", {"spi_cs_asserts": 0}),
+        ("spi controller byte count lost a transfer", {"spi_bytes": 21}),
+        ("spi controller EN dropped", {"spi_conreg_en": 0}),
+        ("spi transfer segments miscounted", {"spi_transfers": 9}),
+        ("spi rx byte count wrong", {"spi_rx": 18}),
+        ("spi duplicate chip select accepted", {"spi_csconflict": 0}),
+        ("spi PASS missing", {"spi_pass": False}),
         ("dma PASS missing", {"dma_pass": False}),
         ("sg zero-length segment dispatched", {"sg_maps": 3}),
         ("sg offset lost in mapping", {"sg_addr1": 0}),
@@ -1642,7 +1733,9 @@ def check_off_symbols(toolchain):
     txt = decode(r.stdout)
     leaks = [ln for ln in txt.splitlines()
              if re.search(r"\b(arkrtos_ldrv_\w+|gpio_request|gpiochip_add_data|"
-                          r"platform_driver_register|of_property_read_u32)\b", ln)]
+                          r"platform_driver_register|of_property_read_u32|"
+                          r"spi_register_controller|spi_new_device|"
+                          r"spi_write_then_read|imx_ecspi_stat)\b", ln)]
     if leaks:
         bad("LDRV=0 still defines shim symbols: %s" % leaks[:5], "off-symbols")
     else:
@@ -1708,6 +1801,10 @@ def run_qemu(qemu, outdir, elf_rel=ELF_ON_REL,
                             # i2c-bus.0 是 I2C1；tmp105 是板上真实挂在 0x48 的
                             # 温度传感器，不挂它 I2C 段读到的全是 NAK。
                             "-device", "tmp105,bus=i2c-bus.0,address=0x48",
+                            # m25p80 挂到 imx_spi 的匿名 SSI 总线上（QOM 名
+                            # /machine/spi4/spi = ECSPI4 0x02014000）；SPI 段
+                            # 读的就是这颗 Micron M25P80（JEDEC 0x202014）。
+                            "-device", "m25p80,bus=spi",
                             "-kernel", name],
                            cwd=outdir, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, timeout=RUN_SECONDS)
@@ -1836,6 +1933,13 @@ def main(argv):
            "4 KiB granularity, whole-entry unmap only, no ops means no domain "
            "instead of a fake identity, faults dispatched without detaching "
            "the device, page-table cross-check counted), "
+           "spi (controller/device/driver tables with CS and speed/bit-width "
+           "validated as hard errors rather than silent clamping, a message "
+           "pump with fixed-size segment arrays, transfer_one returning 1 "
+           "meaning stop-not-fail, re-entry -EBUSY, while the ECSPI registers "
+           "and clock dividers stay in the board; a spi-nor-lite client "
+           "driver reads the JEDEC id and status through the same bus the "
+           "sysfs attributes use), "
            "ldrvfs (a /sys fsdrv driven by the shim's own registries: "
            "devices/<dev>/<attr> and kernel/debug/<key> resolved from the "
            "sysfs/debugfs tables and rendered on demand, never cached and "
@@ -1844,7 +1948,7 @@ def main(argv):
            "file, a removed device disappears at once, and the whole layer "
            "is compiled out when LDRVFS=0), "
            "[LDRV]/[GPIOD]/[REGMAP]/[PINCTRL]/[DMA]/[SG]/[DMAPOOL]/[DMAMASK]/"
-           "[CLK]/[SYSFS]/[DBGFS]/[DMAENG]/[I2C]/[IOMMU]/[LDRVFS]/"
+           "[CLK]/[SYSFS]/[DBGFS]/[DMAENG]/[I2C]/[SPI]/[IOMMU]/[LDRVFS]/"
            "[GPIOARR]/[DEBOUNCE]/"
            "[HOG]/[IRQSHARE]/[IRQTHREAD] "
            "PASS on %s"

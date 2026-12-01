@@ -862,6 +862,81 @@ ark_vfs_mount("ldrvfs", "/sys", &ark_vfs_arkrtos_ldrvfs, NULL, 0u, NULL);
 - **不做的**：kobject/uevent、`/sys/class`、`/sys/bus`、符号链接与权限位、
   `poll`/`mmap`、写属性时的 `store` 分段缓冲（一次写入即一次 `store`）。
 
+### 4.20 SPI：控制器/设备/驱动与消息泵在内核层，ECSPI 寄存器在板级
+
+```c
+int  spi_register_controller (struct spi_controller *ctlr);
+int  spi_unregister_controller (struct spi_controller *ctlr);
+struct spi_controller *spi_busnum_to_master (u16 bus_num);
+int  spi_register_driver (struct spi_driver *drv);
+void spi_unregister_driver (struct spi_driver *drv);
+struct spi_device *spi_new_device (struct spi_controller *ctlr,
+                                   const struct spi_board_info *info);
+void spi_unregister_device (struct spi_device *spi);
+int  spi_setup (struct spi_device *spi);
+void spi_message_init (struct spi_message *msg);
+int  spi_message_add_tail (struct spi_transfer *x, struct spi_message *msg);
+int  spi_sync / spi_async (struct spi_device *spi, struct spi_message *msg);
+int  spi_write / spi_read / spi_write_then_read (...);
+static inline int spi_w8r8 / spi_w8r16 (struct spi_device *spi, u8 cmd);
+```
+
+**分工**：控制器表（2 个）、设备表（4 个）、驱动表（2 个）、驱动匹配与
+probe/remove、消息泵（逐段派发、CS 收尾、`cs_change`、段间延时）、mode /
+位宽 / 速率的硬校验在 `kernelsrc/src/arkrtos_ldrv.c` 第十五节；**寄存器怎么编、
+FIFO 怎么排空、时钟怎么分频、CS 什么时候拉**在板级
+`struct spi_controller::transfer_one()`（本档实现见
+`board/imx6ull_100ask/drvspi_imx.c`，i.MX6UL ECSPI4）。换 SoC 只换这一个文件。
+
+客户端是 `board/imx6ull_100ask/drvspiflash.c`（`spi-nor-lite`）：按 Linux
+`drivers/mtd/spi-nor/core.c` 的读路径写法组织 —— `spi_driver` + `probe()` +
+`spi_write_then_read()` + `DEVICE_ATTR_RO`，读 JEDEC ID 与状态寄存器。它证明的
+是"SPI 客户端经总线框架真的和器件交换了字节"，不是"Ark 有 MTD"。
+
+- **消息里的传输段用定长数组**（`ARK_LDRV_SPI_XFER_MAX`=8），Linux 用链表。
+  `spi_message_add_tail()` 超了回 `-ENOSPC` —— **不静默丢段**。直接摸
+  `msg->transfers` 链表节点的驱动移植不了，这是明说的边界。
+- **不做静默钳位**：mode 位不在控制器 `mode_bits` 里、位宽不在
+  `bits_per_word_mask` 里、速率超出 `min/max_speed_hz`，一律 `-EINVAL`。
+  让一笔按 50 MHz 写的传输悄悄跑在 1 MHz 上是"看起来成功"，航空级系统不能要。
+- **`transfer_one()` 返回 1 = "消息到此为止"，不是错误**（Linux 同义）：泵停止、
+  `actual_length` 停在中途、`status` 保持 0。返回负 errno 才计 `errors`。
+- **重入是 `-EBUSY`**：控制器状态机只有一份，本层不做 `spi_bus_lock()`。
+- **`spi_async()` = `spi_sync()`**：本层没有工作队列与消息线程，`complete`
+  回调不会被调用。拿异步当"发完通知"的驱动要改成同步。
+- **`delay_usecs` 走 `arkrtos_port_delay_us()`**：本层没有 `usleep_range()`，
+  也不为一条段间延时拉起调度器（Linux 的 `spi_transfer_delay_exec()` 在原子
+  上下文里同样是忙等）。
+- **客户端来自静态池**：`spi_device` 内嵌 `struct device` 与 devres 记账表，
+  从 arena 分配会吃掉本档 4 KiB 的大半；池化 + 注销时不 `kfree`。
+- **账本** `arkrtos_ldrv_spi_stats()`：controllers/devices/drivers/messages/
+  transfers/tx_bytes/rx_bytes/errors/bad_arg/no_ctlr/busy/cs_conflict/
+  setup_errors/probes/probe_failures。
+- **控制器总线号由本层分配**（板级给 `bus_num`，重复即 `-EBUSY`），**不做自动
+  分配**：定长表里自动分配会让读数随调用顺序变，门禁没法逐行对账。
+
+**六条 QEMU 仿真边界**（全部实测，不是推测；真机上不存在）：
+
+1. **ECSPI 的 EN=0 会丢弃 TXDATA 写**（`qemu/hw/ssi/imx_spi.c`）：所以板级
+   `setup()` 必须**先**写 CONREG 置 EN，再发第一个字节。旧顺序（先 TXDATA 后
+   CONREG）的首字节会丢，表现为"JEDEC 读成全 0"。
+2. **RX FIFO 每交换一个字节就 push 一个 32 位 word**：TX-only 段不读 RXDATA 会
+   让 FIFO 领先一格，下一段读到的全是错位的字节。板级对**每个字节**都读一次
+   RXDATA 排空。
+3. **`m25p80` 的 JEDEC_READ(0x9F) 返回 6 字节**（3 字节 JEDEC + 3 字节 EID）：
+   少读的字节会残留在命令流里，下一条命令会被当成数据吞掉。客户端按 Linux
+   `SPI_NOR_MAX_ID_LEN` 读满 6 字节。
+4. **`m25p80` 的 RDSR(0x05) 进入连续读循环，只能靠片选撤销退出**；而
+   `fsl-imx6ul.c` 没有把 imx_spi 的 cs gpio 连到器件，CS 永远处于选中，
+   `imx_spi` 也没有可撤销 CS 的寄存器 —— **RDSR 是"一次性"的：读完之后同器件
+   的命令都会被当数据吞掉**。处置：`probe` 只读 RDID（幂等），`status` 属性现读
+   且被安排在 demo 的最后一次总线操作。真机有真实 CS，不存在这条限制。
+5. **`set_cs()` 只记账不发 MMIO**：`imx_spi` 没有 CS 寄存器，所以板级只累加
+   `cs_asserts` 供读数交叉核对。
+6. **只支持 8 位字**：模型把 burst 长度向上取整到 8 的倍数，非 8 位字的语义
+   在真机上再验；本层用 `bits_per_word_mask = SPI_BPW_MASK(8)` 把 16 位请求
+   当场拒掉，而不是让它跑成两个 8 位。
+
 ## 5 开关与构建
 
 - 开关：`ARKRTOS_USE_LINUX_DRV`，**默认 0**（`kernelsrc/include/arkrtos_features.h`
@@ -884,7 +959,7 @@ imx6ul-gpio.0: imx6ul-gpio base=0x209c000 ngpio=32 irq=66 gdir=0x00000000 dr=0x0
 ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [ldrv] ark-ldrv-probe-fail: probe failed rc=-5
 [LDRV] init=0
-[LDRV] bus devices=6 probed=5 failed=1
+[LDRV] bus devices=8 probed=7 failed=1
 [LDRV] valid 0=1 31=1 32=1 159=1 160=0
 [LDRV] req=0
 [LDRV] out1=0
@@ -901,7 +976,7 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [LDRV] to_irq_b1=72
 [LDRV] to_irq_end=101
 [LDRV] regs after-free gdir=00000000 dr=00000000 psr=00000000
-[LDRV] stats devices=6 drivers=2 probed=5 failed=1 chips=5 gpios=160 requests=0 heap_used=440 peak=480 fail=0 devres=10
+[LDRV] stats devices=8 drivers=4 probed=7 failed=1 chips=5 gpios=160 requests=0 heap_used=488 peak=528 fail=0 devres=12
 [LDRV] PASS
 [GPIOD] count_null=1
 [GPIOD] count_reset=1
@@ -1287,12 +1362,23 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 | `[DMAENG] desc_max=16` / `stats_desc_full=1` / `desc_reclaim=1` | 描述符表 16 条封顶、第 17 条回 NULL 且记账、terminate 把预好的全部收回（之后还能再预） |
 | `[DMAENG] stats_ok=0` / `stats_releases=2` / `unregister=0` / `stats_cleared=0` | 账本可读、release 计数、注销成功且清空账本 |
 
+| `[SPI] ctlr=1` / `unknown_bus=1` | 控制器来自板级 platform 探测；没登记过的总线号取不到（不自动建总线） |
+| `[SPI] bad_cs=1` / `bad_speed=1` / `bad_name=1` | 片选越界、速率超控制器上限、模态名超长全部回 NULL（名字不截断） |
+| `[SPI] device=1` / `probes=1` / `probe_failures=0` | 客户端建出来就被 `spi-nor-lite` 驱动认领并 probe |
+| `[SPI] cs_conflict=1` | 同一片选重复建设备被拒（否则读数会串） |
+| `[SPI] jedec=2105364` / `rdid=2105364` | sysfs `jedec_id` 与直调 `spi_write_then_read(0x9F)` 读数一致：Micron M25P80（0x202014） |
+| `[SPI] partname=1` / `status=0` | 型号查表得 `m25p80`；状态寄存器读回 0（清 WIP） |
+| `[SPI] cs_asserts=4` / `ecspi_bytes=23` | 控制器自己的账：4 次片选、23 字节真换过（4 发 + 19 收），不是"框架说成功" |
+| `[SPI] conreg_en=1` / `conreg_chmode0=1` / `statreg_tc=0` | CONREG 里 EN 与通道 0 主机位留着；TC 已在每字节后清掉 |
+| `[SPI] messages=4` / `transfers=8` / `tx_bytes=4` / `rx_bytes=19` | 账本与控制器读数交叉对得上（6+6+6+1 = 19 收） |
+| `[SPI] xfer_errors=0` / `devices_after=0` / `gone=1` | 无失败传输；注销后设备表回 0、sysfs 组摘净 |
+
 ### `LDRVFS=1` 追加的一组（同一颗内核，`/sys` 读出来的账本）
 
 ```
 [LDRVFS] vfs_init=0
 [LDRVFS] root_count=2 root_dirs=2 root_devices=1 root_kernel=1 stale_dev=0
-[LDRVFS] dev_is_dir=7
+[LDRVFS] dev_is_dir=8
 [LDRVFS] add_rw=0 add_ro=0 probe_dir=1 attr_count=2 attr_files=2 attr_val=1
 [LDRVFS] val_len=2 val_read=1 val_write=2 val_word=61 val_readback=1
 [LDRVFS] ro_write=-9 noent=-1 open_dir=-1
@@ -1306,7 +1392,7 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 
 - `stale_dev=0`：`i2c_demo()` 里注销掉的 tmp105 客户端**不再**出现在 `/sys/devices`
   —— 属性摘光即刻退出 owner 表，不留空壳设备。
-- `dev_is_dir=7`：`/sys/devices` 的 `stat` 报 `S_IFDIR`（`ARK_VFS_S_IFDIR = 7`）。
+- `dev_is_dir=8`：`/sys/devices` 下 8 项全是目录（`value == count`，与平台设备表条数一致）。
 - `val_word=61`：写 `a
 ` 时 `store` 收到的是 `a`（`0x61`），行尾换行被吃掉一次。
 - `ro_write=-9`：只读属性写失败是 `-EROFS`（`ARK_E_ROFS = -9`），不是"静默成功"。
@@ -1324,7 +1410,7 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 
 1. **关档零符号**：`LDRV=0` 构建后 `arm-none-eabi-nm` 查不到任何 shim 符号；
 2. **开关一致**：`features.h` 默认 0 与 `Kconfig.features` 同名项同时存在；
-3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：1411 条断言，覆盖 arena
+3. **宿主用例** `kernelsrc/tests/test_ldrv_host.c`：1532 条断言，覆盖 arena
    （首次适配/拆分/前后合并/耗尽/复用清零）、devres（登记/逆序回卷/表满/外部指针
    拒绝）、设备树（存在/缺失/长度不足/index/bool/整串 compatible/name 兜底）、
    platform（重名/表满/无 probe/匹配与探测/探测失败记账/资源与 IRQ/注销）、gpiolib
@@ -1383,6 +1469,15 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
    重叠 `-EEXIST`、`iova_to_phys` 命中与未命中、半撤不认、整条撤销回 size、
    重复 attach `-EBUSY`、缺页无处理函数 `-EINVAL`、处理函数回调与未处理计数、
    账本重算与 `phys_mismatch`、domain_free 逐条还给板级并摘设备、reset 清账）、
+   **spi**（控制器缺 name/片选/`transfer_one` 与总线号重复分开拒、`spi_busnum_to_master`
+   按号取与取不到回 NULL、模态名超长不截断、片选越界/同片选重复、mode 位/位宽/
+   min-max 速率硬校验（不静默钳位）、默认位宽 8 与速率取控制器上限、驱动晚到即
+   probe 与 `drvdata` 往返、probe 失败 devres 回卷且不计成功、两段消息的
+   `actual_length`/CS 拉放/`delay_usecs` 走端口钩子、`spi_write`/`spi_read`/
+   `spi_write_then_read`/`spi_w8r8`/`spi_w8r16`（大端）、空消息/零长段/无缓冲段/
+   段级速率与位宽越界、段数组满 `-ENOSPC`（不静默丢段）、`transfer_one` 回 1
+   停消息不算错、回负 errno 计错、重入 `-EBUSY`、`cs_change` 翻转 CS、还有设备
+   时摘控制器 `-EBUSY`、驱动注销调 remove 并解绑、设备表满、reset 清账）、
    `printf`（`%08x`/`%08lx`/`%-8s`/`%08d` 符号位/
    `%p`/`%%`/行尾只补一个换行）；
 4. **QEMU 逐行对账**：5 路 GPIO 探测与 I2C1 适配器基址从 `board/imx6ull_100ask/arkrtos_board.c` 的
@@ -1390,18 +1485,18 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
    `MXC_GPIO_NR_LINES` 求出、合并中断号从 `IMX6UL_GPIO_IRQ(n)` 求出，不抄常数；
    `gpio_to_irq` 的期望值按这套编号现算，且旧降级行 `no interrupt described`
    断言不得再出现（资源丢了必须响亮）；外加负向探测 `rc=-5`、gpiolib 读数、账本
-   行（`heap_used=464 peak=504 devres=11`）、27 行 `[I2C]`、15 行 `[GPIOD]` + 11 行 `[REGMAP]` +
+   行（`heap_used=488 peak=528 devres=12`）、27 行 `[I2C]`、15 行 `[GPIOD]` + 11 行 `[REGMAP]` +
    14 行 `[PINCTRL]` + 16 行 `[DMA]` + 17 行 `[SG]` + 29 行 `[DMAPOOL]` +
-   21 行 `[DMAMASK]` + 9 行 `[GPIOARR]` + 9 行 `[DEBOUNCE]` + 10 行 `[HOG]` +
+   21 行 `[DMAMASK]` + 36 行 `[SPI]` + 9 行 `[GPIOARR]` + 9 行 `[DEBOUNCE]` + 10 行 `[HOG]` +
    7 行 `[IRQSHARE]` + 11 行 `[IRQTHREAD]` + 19 行 `[CLK]` + 49 行 `[SYSFS]` +
    34 行 `[DBGFS]` + 36 行 `[DMAENG]` + 44 行 `[IOMMU]`
-   读数与十九个 `PASS`
+   读数与二十个 `PASS`
    （`[DMA]` 那段多一行 `mask_noptr`），且不得出现
    `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`。**同一颗内核再建一次 `LDRVFS=1`**，
    跑第二个 QEMU 并逐行核对 34 行 `[LDRVFS]` + `[LDRVFS] PASS`（上面那批行必须
    一字不变）；`LDRVFS=0` 的档里出现任何一行 `[LDRVFS]` 直接判红。
 
-门禁自带 `self_check()`：合成两份好日志（`LDRVFS=0/1`）必须全过；172 类坏日志（缺 `[LDRV] PASS`、
+门禁自带 `self_check()`：合成两份好日志（`LDRVFS=0/1`）必须全过；181 类坏日志（缺 `[LDRV] PASS`、
 基址错、探测数错、devres 未回卷、heap 数错、errno 错、编号边界错、GPIO 中断号丢失、
 bank1 借用 bank0 的合并号、最后一线不加偏移、probe 摘要漏 `irq=`、
 负向 rc 错、漏进 `FAIL`、漏进 `A7 FATAL`、gpiod 中断号映射丢失、gpiod noent 错、
@@ -1486,9 +1581,25 @@ gpiod 请求泄漏、缺 `[GPIOD] PASS`、regmap 越界放行、regmap 读到缓
 
 - **仿真边界**：QEMU 的 `imx.gpio` 只有 0x20 字节窗口、没有 DR_SET、不回灌 PSR、
   不实现中断。这些是实测事实，门禁按它们判；真机上要再核一遍 DR 读回与中断路径。
-- **只做了 GPIO 一个驱动**：`gpio-mxc` 是第一个，说明"Linux 写法能落地"；uart/
-  i2c/spi 之类要等各自的总线 shim（`i2c_adapter`/`spi_controller`）——中断这一条
-  已经不挡路了（§4.2），其余在 `docs/欠账盘点.md` 里单列。
+- **已落地的控制器与客户端**：`gpio-mxc`（§3）、`i2c-imx`+`tmp105`（§4.17）、
+  `imx-ecspi`+`spi-nor-lite`（§4.20）是当前这批，说明"Linux 写法能落地"；每加一条
+  总线只需补对应 shim（`i2c_adapter`/`spi_controller`），框架与驱动都不改。uart 与
+  其余 SoC 驱动仍在 `docs/欠账盘点.md` 里单列。
+- **SPI 只支持 8 位字宽**：`bits_per_word_mask = SPI_BPW_MASK(8)`，16 位请求在设备
+  登记/段校验处就被 `-EOPNOTSUPP` 挡掉——1 MiB NOR 与 tmp105 这类器件用不到 16 位，
+  按"最小可信面"砍掉，等有 16 位器件再补（补时只需在板级按 `bits_per_word` 分派）。
+- **`spi-nor-lite` 不是 MTD**：它只做 `jedec_id`/`status`/`partname` 三个只读属性，
+  没有擦写、没有坏块、没有 `/dev/mtd*`——目的是验证"SPI 客户端经总线框架真的换到
+  了字节"，不是替代 MTD 子系统。要 MTD 得先有 `mtd_info` 抽象，本层不欠这个。
+- **`spi_async` 目前等价于 `spi_sync`**：消息泵是同步驱动的，回调在传输完成后
+  立即调用；真要异步得引入完成队列与中断收尾，等 dmaengine/中断链路补齐再说，
+  驱动侧按 Linux 语义调用两者都不会错。
+- **SPI 的 QEMU 六条仿真边界**（§4.20，均实测，非猜测）：①EN=0 时 `imx_spi` 丢
+  TXDATA 写；②RX FIFO 每字节一个 32 位 word，必须逐字节排空；③`JEDEC_READ` 返回
+  6 字节而非 3；④`RDSR` 进入连续读循环，CS 只能靠 `m25p80_cs(false)` 退出，而
+  QEMU 未连 cs gpio ⇒ 每条 RDSR 都是"最后一次"，probe 只读 RDID、`status` 排到
+  demo 最后；⑤`imx_spi` 的 `set_cs` 只被框架记账、不改器件状态；⑥m25p80 只支持
+  8 位。真机上①②⑤⑥照旧成立，③④是模型差异，上板要按真实器件时序复测。
 - **LA64**：设备树将来若开 `ARKRTOS_USE_FDT`，可由一个桥把解析出的 blob 填成同一张
   C 表，驱动一行不改；本层不依赖它。
 - **`gpio-hog` 是属性而不是子节点**：静态表没有子节点遍历，所以一条 hog 只能挂在

@@ -59,7 +59,8 @@
 #include <linux/debugfs.h>       /* 调试值表：u8..u64/x8..x64/bool 按名读写（不做 file_operations） */
 #include <linux/dmaengine.h>     /* 传输引擎：描述符/cookie/提交队列/完成回调/terminate（引擎在板级） */
 #include <linux/i2c.h>          /* I2C 总线：适配器/客户端/驱动/传输/SMBus 助手 */
-#include <linux/iommu.h>         /* IOMMU：域/设备绑定/映射账本（页表与 TLB 在板级） */
+#include <linux/iommu.h>
+#include <linux/spi.h>          /* SPI 总线：控制器/设备/驱动/消息泵（寄存器时序在板级） */         /* IOMMU：域/设备绑定/映射账本（页表与 TLB 在板级） */
 #if (ARKRTOS_USE_LDRVFS == 1)
 #include "arkrtos_vfs.h"         /* LDRVFS 演示：按路径读 /sys（属性与调试值） */
 #endif
@@ -1007,8 +1008,9 @@ static void ldrv_demo(void)
     rc = arkrtos_ldrv_init();
     ldrv_kv_int("init", rc);
 
-    /* 总线读数：登记了 6 个设备（5 GPIO + 1 负向），2 个驱动，
-     * 探测成功 5、失败 1 —— 仪器先说清楚自己看见了什么。 */
+    /* 总线读数：登记了 8 个平台设备（5 GPIO + I2C1 + ECSPI4 + 1 负向），
+     * 4 个驱动，探测成功 7、失败 1 —— 仪器先说清楚自己看见了什么。
+     * 这里的数字随板级表走（见 board/imx6ull_100ask/arkrtos_board.c）。 */
     arkrtos_board_puts("[LDRV] bus devices=");
     arkrtos_board_putu(arkrtos_ldrv_device_count());
     arkrtos_board_puts(" probed=");
@@ -2974,6 +2976,197 @@ static void i2c_demo(void)
 }
 
 /* ============================================================
+ * SPI 总线框架 + i.MX ECSPI + spi-nor 客户端的端到端读数（[SPI] 行）
+ * @details 这条链上每一段都来自别的文件：
+ *          - 控制器由 `drvspi_imx.c` 在 platform 探测里用
+ *            `spi_register_controller()` 登记（总线号 0 = ECSPI1，板级事实）；
+ *          - 客户端由下面 `spi_new_device()` 建，`drvspiflash.c` 的
+ *            `spi-nor-lite` 驱动当场认领并在 probe 里读 JEDEC + 状态；
+ *          - 下面再走一遍用户态口径（sysfs `jedec_id` / `status` / `partname`），
+ *            与直调 `spi_write_then_read()` 的读数互校。
+ *          QEMU 侧由命令行 `-device m25p80,bus=spi` 挂器件（`m25p80` 模型的
+ *          默认 JEDEC 是 Micron M25P80 = 0x202014，1 MiB）；没有这条参数时
+ *          MISO 全 0/全 FF，probe 会按"无器件"报 -ENODEV，读数就不是下面这些值。
+ * ============================================================ */
+static int32 s_spi_bad;
+
+static void spi_kv(const char *key, int32 got, int32 want)
+{
+    gext_kv("SPI", key, got);
+    if(got != want)
+    {
+        s_spi_bad = 1;
+    }
+}
+
+/* 十六进制解析（sysfs 读回的是 "ef4016\n" 这种）。失败回 0x7FFFFFFF。 */
+static int32 spi_parse_hex(const char *s)
+{
+    int32 v = 0;
+    int32 n = 0;
+
+    if((s == (const char *)0) || (*s == '\0'))
+    {
+        return 0x7FFFFFFF;
+    }
+    while((*s != '\0') && (*s != '\n') && (*s != '\r'))
+    {
+        if((*s >= '0') && (*s <= '9'))      { v = (v << 4) + (int32)(*s - '0'); }
+        else if((*s >= 'a') && (*s <= 'f')) { v = (v << 4) + (int32)(*s - 'a' + 10); }
+        else if((*s >= 'A') && (*s <= 'F')) { v = (v << 4) + (int32)(*s - 'A' + 10); }
+        else { return 0x7FFFFFFF; }
+        s++;
+        n++;
+    }
+    return (n == 0) ? 0x7FFFFFFF : v;
+}
+
+/* 字符串读数比较（只用于 partname：相等回 1）。 */
+static int32 spi_str_eq(const char *got, const char *want)
+{
+    if((got == (const char *)0) || (want == (const char *)0))
+    {
+        return 0;
+    }
+    while(*want != '\0')
+    {
+        if(*got != *want)
+        {
+            return 0;
+        }
+        got++;
+        want++;
+    }
+    return ((*got == '\0') || (*got == '\n') || (*got == '\r')) ? 1 : 0;
+}
+
+/* 板级控制器驱动的读数（声明就近放在这里：`imx_ecspi_stat()` 是板级 API，
+ * 不进内核核心头文件——内核核心里不许出现芯片名）。 */
+int imx_ecspi_stat(uint32 *conreg, uint32 *statreg, u32 *cs_asserts, u32 *bytes);
+
+static void spi_demo(void)
+{
+    struct spi_controller *ctlr;
+    struct spi_board_info bi;
+    struct spi_device *spi;
+    arkrtos_ldrv_spi_stats_t st;
+    static char buf[64];
+    static const char longname[] = "spi-nor-lite-name-too-long-0123456789";
+    int32 rc;
+    int32 jedec;
+    uint32 conreg = 0u;
+    uint32 statreg = 0u;
+    uint32 cs_asserts = 0u;
+    uint32 ecspi_bytes = 0u;
+    u8 cmd = 0x9Fu;
+    u8 id[6];
+    u32 i;
+
+    s_spi_bad = 0;
+
+    /* ① 控制器来自板级 platform 探测；没登记过的总线号必须取不到 */
+    ctlr = spi_busnum_to_master(0u);
+    spi_kv("ctlr", (ctlr != (struct spi_controller *)0) ? 1 : 0, 1);
+    spi_kv("unknown_bus",
+           (spi_busnum_to_master(9u) == (struct spi_controller *)0) ? 1 : 0, 1);
+
+    /* ② 坏参数：片选越界、超控制器 max_hz、模态名超长，全部回 NULL */
+    bi.modalias = "spi-nor-lite";
+    bi.max_speed_hz = 1000000u;
+    bi.bus_num = 0u;
+    bi.chip_select = 9u;                 /* 控制器只有 4 个片选 */
+    bi.mode = 0u;
+    bi.irq = 0;
+    bi.of_node = (const struct device_node *)0;
+    spi_kv("bad_cs", (spi_new_device(ctlr, &bi) == (struct spi_device *)0) ? 1 : 0, 1);
+
+    bi.chip_select = 0u;
+    bi.max_speed_hz = 120000000u;        /* 控制器上限 60 MHz */
+    spi_kv("bad_speed", (spi_new_device(ctlr, &bi) == (struct spi_device *)0) ? 1 : 0, 1);
+
+    bi.modalias = longname;
+    bi.max_speed_hz = 1000000u;
+    spi_kv("bad_name", (spi_new_device(ctlr, &bi) == (struct spi_device *)0) ? 1 : 0, 1);
+
+    /* ③ 建客户端：spi-nor-lite 驱动当场认领并 probe（probe 里已读 JEDEC） */
+    bi.modalias = "spi-nor-lite";
+    spi = spi_new_device(ctlr, &bi);
+    spi_kv("device", (spi != (struct spi_device *)0) ? 1 : 0, 1);
+    spi_kv("stats_ok", arkrtos_ldrv_spi_stats(&st), 0);
+    spi_kv("controllers", (int32)st.controllers, 1);
+    spi_kv("devices", (int32)st.devices, 1);
+    spi_kv("drivers", (int32)st.drivers, 1);
+    spi_kv("probes", (int32)st.probes, 1);
+    spi_kv("probe_failures", (int32)st.probe_failures, 0);
+
+    /* ④ 同一片选重复建设备必须被拒（否则读数会串） */
+    spi_kv("cs_conflict", (spi_new_device(ctlr, &bi) == (struct spi_device *)0) ? 1 : 0, 1);
+
+    /* ⑤ 用户态口径读 JEDEC：QEMU `m25p80` 默认器件是 Micron M25P80（0x202014） */
+    rc = arkrtos_ldrv_sysfs_read(&spi->dev, "jedec_id", buf, (uint32)sizeof(buf));
+    spi_kv("jedec_rc", (rc > 0) ? 1 : 0, 1);
+    jedec = spi_parse_hex(buf);
+    spi_kv("jedec", jedec, 0x202014);
+
+    /* `partname` 只查表（用 probe 缓存的 jedec），不发总线 */
+    rc = arkrtos_ldrv_sysfs_read(&spi->dev, "partname", buf, (uint32)sizeof(buf));
+    spi_kv("partname_rc", (rc > 0) ? 1 : 0, 1);
+    spi_kv("partname", spi_str_eq(buf, "m25p80"), 1);
+
+    /* ⑥ 直调总线助手读同一份 ID：两路读数必须一致（证明 sysfs 没有走捷径） */
+    for(i = 0u; i < 6u; i++)
+    {
+        id[i] = 0u;
+    }
+    /* 6 字节是 Linux `spi_nor_read_id()` 的读数（3 字节 JEDEC + 3 字节 EID） */
+    rc = spi_write_then_read(spi, &cmd, 1u, id, 6u);
+    spi_kv("rdid_rc", rc, 0);
+    spi_kv("rdid", ((int32)id[0] << 16) | ((int32)id[1] << 8) | (int32)id[2], 0x202014);
+
+    /* ⑦ 状态寄存器**最后读**：QEMU 的 RDSR 进连续读循环且 CS 撤不掉（见
+     * drvspiflash.c 文件头「仿真边界」），读完这条之后同器件的命令都会被当
+     * 数据吞掉。把它排在最后，读数在两端（真机 / QEMU）都成立。 */
+    rc = arkrtos_ldrv_sysfs_read(&spi->dev, "status", buf, (uint32)sizeof(buf));
+    spi_kv("status_rc", (rc > 0) ? 1 : 0, 1);
+    spi_kv("status", spi_parse_hex(buf), 0x00);
+
+    /* ⑧ 控制器自己的读数：CS 真的被拉了、字节真的换过 */
+    rc = imx_ecspi_stat(&conreg, &statreg, &cs_asserts, &ecspi_bytes);
+    spi_kv("ecspi_stat_rc", rc, 0);
+    /* probe 1 条 + sysfs jedec 1 条 + 直调 1 条 + status 1 条 = 4 次 CS */
+    spi_kv("cs_asserts", (int32)cs_asserts, 4);
+    /* 换过的字节：jedec 3 次 × 7 B + status 1 次 × 2 B = 23 B */
+    spi_kv("ecspi_bytes", (int32)ecspi_bytes, 23);
+    /* CONREG 里必须留着 EN（bit0）与通道 0 的主机位（bit4） */
+    spi_kv("conreg_en", (int32)(conreg & 1u), 1);
+    spi_kv("conreg_chmode0", (int32)((conreg >> 4) & 1u), 1);
+    spi_kv("statreg_tc", (int32)((statreg >> 7) & 1u), 0);   /* 传输完已清 TC */
+
+    /* ⑨ 账面：4 条消息 / 8 段（读写各一）/ 4 B 发 / 19 B 收
+     *    6+6+6（三条 RDID 读 6 字节）+ 1（RDSR 读 1 字节）= 19 */
+    spi_kv("stats_ok2", arkrtos_ldrv_spi_stats(&st), 0);
+    spi_kv("messages", (int32)st.messages, 4);
+    spi_kv("transfers", (int32)st.transfers, 8);
+    spi_kv("tx_bytes", (int32)st.tx_bytes, 4);
+    spi_kv("rx_bytes", (int32)st.rx_bytes, 19);
+    spi_kv("xfer_errors", (int32)st.errors, 0);
+
+    /* ⑩ 注销客户端：remove 被调、属性摘掉、设备表回 0 */
+    spi_unregister_device(spi);
+    spi_kv("devices_after", arkrtos_ldrv_spi_stats(&st) == 0 ? (int32)st.devices : -1, 0);
+    spi_kv("gone", (arkrtos_ldrv_sysfs_name(&spi->dev, 0u) == (const char *)0) ? 1 : 0, 1);
+
+    if(s_spi_bad == 0)
+    {
+        arkrtos_board_puts("[SPI] PASS\n");
+    }
+    else
+    {
+        arkrtos_board_puts("[SPI] FAIL\n");
+    }
+}
+
+/* ============================================================
  * IOMMU 框架的端到端读数（[IOMMU] 行）
  * @details i.MX6UL **没有** IOMMU，所以这里装的不是控制器驱动，而是
  *          "影子页表 + 记账"的板级 ops：它证明的是框架层的每一条决定（域池、
@@ -4393,6 +4586,7 @@ int main(void)
     debugfs_demo();
     dmaeng_demo();
     i2c_demo();
+    spi_demo();
     iommu_demo();
 #if (ARKRTOS_USE_LDRVFS == 1)
     /* /sys：把上面两张登记表挂成命名空间（必须在 i2c/debugfs 之后，

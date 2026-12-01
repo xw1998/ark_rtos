@@ -297,6 +297,8 @@ int arkrtos_ldrv_module_mxc_gpio_driver(void);
  * 生成同名入口；同文件两个驱动在 Linux 里不常见，所以这里显式声明再统一调。 */
 int arkrtos_ldrv_module_imx_i2c_driver(void);
 int arkrtos_ldrv_module_tmp105_driver(void);
+int arkrtos_ldrv_module_imx_ecspi_driver(void);
+int arkrtos_ldrv_module_spi_nor_lite_driver(void);
 
 int arkrtos_ldrv_register_builtin_drivers(void)
 {
@@ -312,6 +314,16 @@ int arkrtos_ldrv_register_builtin_drivers(void)
         return rc;
     }
     rc = arkrtos_ldrv_module_tmp105_driver();
+    if (rc != 0) {
+        return rc;
+    }
+    /* SPI 同序：控制器驱动先注册（板级平台设备已在 arkrtos_dev_board_init()
+     * 登记），nor 客户端驱动后注册；设备由板级/演示用 spi_new_device() 建。 */
+    rc = arkrtos_ldrv_module_imx_ecspi_driver();
+    if (rc != 0) {
+        return rc;
+    }
+    rc = arkrtos_ldrv_module_spi_nor_lite_driver();
     if (rc != 0) {
         return rc;
     }

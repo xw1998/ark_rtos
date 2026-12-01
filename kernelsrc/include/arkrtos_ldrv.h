@@ -521,6 +521,64 @@ int32 arkrtos_ldrv_i2c_stats(arkrtos_ldrv_i2c_stats_t *out);
 void  arkrtos_ldrv_i2c_reset(void);
 
 /* ============================================================
+ * SPI 总线框架（**内核侧**，控制器在板级）
+ * @details 与 I2C 同一分工：控制器表、设备表、驱动匹配、消息泵、模式/位宽/
+ *          速率校验、CS 与段间延时在 shim（`<linux/spi.h>`）；**寄存器、FIFO、
+ *          时钟分频**在板级 —— 板级填一个 `struct spi_controller` + 它的
+ *          `transfer_one()`（可选 `set_cs()` / `setup()`）再
+ *          `spi_register_controller()`。
+ *
+ *          没有登记控制器时 `spi_sync()` 一律 `-ENODEV`；控制器没有
+ *          `transfer_one` 时控制器根本登记不上（`-EOPNOTSUPP`）—— 一个不能
+ *          传数据的总线是假的总线。
+ *
+ *          约定：`transfer_one(ctlr, spi, xfer)` 返回 0 继续、1 表示「消息到此
+ *          为止」（Linux 同义，不是错误）、负 errno 是失败。本层**不做静默钳位**：
+ *          按 50 MHz 写的传输在 1 MHz 的控制器上会被拒绝（`-EINVAL`），而不是
+ *          悄悄降频跑完 —— 「看起来成功」在航空级系统里是最贵的一种错。
+ *
+ *          客户端由板级 `spi_new_device()` 显式建；驱动登记或设备登记都会
+ *          触发一轮匹配，probe 失败的设备会逆序回卷 devres 并计入账本。
+ * ============================================================ */
+
+#ifndef ARK_LDRV_SPI_CONTROLLER_MAX
+#define ARK_LDRV_SPI_CONTROLLER_MAX 2
+#endif
+#ifndef ARK_LDRV_SPI_DEVICE_MAX
+#define ARK_LDRV_SPI_DEVICE_MAX  4
+#endif
+#ifndef ARK_LDRV_SPI_DRIVER_MAX
+#define ARK_LDRV_SPI_DRIVER_MAX  2
+#endif
+
+/* 账本：前三条是**当前**登记在案的数量（不是累计），其余是累计次数。
+ * `truncated` 是「控制器写了比 len 还多的字节」的次数 —— 只有坏控制器才会
+ * 让它非零，驱动侧看见它说明总线不可信。 */
+typedef struct {
+    uint32 controllers;     /* 当前已登记的控制器数 */
+    uint32 devices;         /* 当前已登记的从设备数 */
+    uint32 drivers;         /* 当前已登记的 spi_driver 数 */
+    uint32 messages;        /* spi_sync 成功跑完的消息数 */
+    uint32 transfers;       /* 成功推进的传输段数 */
+    uint32 tx_bytes;        /* 下发字节数 */
+    uint32 rx_bytes;        /* 收回字节数 */
+    uint32 errors;          /* 控制器 transfer_one 返回负值的次数 */
+    uint32 bad_arg;         /* 参数校验拒绝次数（空指针/len 0/tx与rx都空等） */
+    uint32 no_ctlr;         /* 控制器/设备没登记的拒绝次数 */
+    uint32 busy;            /* 同一控制器消息重入被拒次数 */
+    uint32 cs_conflict;     /* 同总线重复片选被拒次数 */
+    uint32 setup_errors;    /* spi_setup 被控制器能力拒绝的次数 */
+    uint32 probes;          /* 设备 probe 成功次数 */
+    uint32 probe_failures;  /* 设备 probe 返回非 0 次数 */
+} arkrtos_ldrv_spi_stats_t;
+
+int32 arkrtos_ldrv_spi_stats(arkrtos_ldrv_spi_stats_t *out);
+
+/* reset() 内部调用：清空控制器/设备/驱动三张表与账本（与 i2c 同口径）。
+ * 板级填的 `struct spi_controller` 对象本身不动（生命周期归板级）。 */
+void  arkrtos_ldrv_spi_reset(void);
+
+/* ============================================================
  * IOMMU 的板级 ops（**板级责任**）。内核侧的 IOMMU 层只做域/设备绑定/映射
  * 账本/参数与对齐校验/IOVA 窗口边界/缺页上报；**页表、TLB、权限寄存器**由
  * 板级提供 —— 那是 SoC 的 MMU/IOTLB 而不是本层。

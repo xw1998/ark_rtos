@@ -208,6 +208,24 @@ static struct resource        s_ldrv_i2c_res;
 static struct device_node     s_ldrv_i2c_np;
 static struct platform_device s_ldrv_i2c_dev;
 
+/* i.MX6UL ECSPI4：基址 0x02014000（RM 第 20 章 / `fsl-imx6ul.h` 的
+ * `ECSPI4_ADDR`），四路控制器相隔 0x4000，寄存器到 0x40 为止，这里按 4 KiB
+ * 页登记（与 GPIO/I2C 同粒度）。
+ *
+ * **为什么是第 4 路而不是第 1 路**：QEMU 的 `mcimx6ul-evk` 建了 4 个
+ * `imx.spi` 模型，各挂一条同名的匿名 SSI 总线；命令行 `-device m25p80,bus=spi`
+ * 只能按名字匹配，实测解析到 `/machine/spi4`（ECSPI4，0x02014000）那条。
+ * 门的期望值（JEDEC）刻的是"这条总线上真的有一颗 W25Q32"，所以演示控制器
+ * 必须选在器件所在的那一路。驱动本身与通道号无关 —— 上板要换到 ECSPI1 只需
+ * 改这三个宏。**不放中断资源**：本档控制器驱动是轮询实现（见 drvspi_imx.c
+ * 文件头），登记一个用不上的中断号只会变成假象。 */
+#define IMX6UL_ECSPI1_BASE      0x02014000u
+#define IMX6UL_ECSPI_REG_BYTES  0x1000u
+
+static struct resource        s_ldrv_spi_res;
+static struct device_node     s_ldrv_spi_np;
+static struct platform_device s_ldrv_spi_dev;
+
 /* 负向设备：compatible 命中负向驱动，probe 里先 devm_kzalloc(32) 再返回 -EIO。
  * 门禁据此核对两件事：失败计数 +1、devres 逆序回卷（heap_used 回到 0）。 */
 static const struct device_node s_ldrv_fail_np = {
@@ -282,6 +300,28 @@ void arkrtos_dev_board_init(void)
     s_ldrv_i2c_dev.platform_data = 0;
     s_ldrv_i2c_dev.probed        = 0u;
     (void)platform_device_register(&s_ldrv_i2c_dev);
+
+    s_ldrv_spi_res.start = (arkrtos_uptr_t)IMX6UL_ECSPI1_BASE;
+    s_ldrv_spi_res.end   =
+        (arkrtos_uptr_t)(IMX6UL_ECSPI1_BASE + IMX6UL_ECSPI_REG_BYTES - 1u);
+    s_ldrv_spi_res.name  = "imx6ul-ecspi.3";
+    s_ldrv_spi_res.flags = IORESOURCE_MEM;
+
+    s_ldrv_spi_np.name       = "ecspi@2014000";
+    s_ldrv_spi_np.compatible = "fsl,imx6ul-ecspi";
+    s_ldrv_spi_np.props      = 0;
+    s_ldrv_spi_np.nprops     = 0u;
+    s_ldrv_spi_np.id         = 0u;
+
+    s_ldrv_spi_dev.name          = "imx6ul-ecspi";
+    s_ldrv_spi_dev.id            = 0;
+    s_ldrv_spi_dev.dev.init_name = "imx6ul-ecspi.3";
+    s_ldrv_spi_dev.dev.of_node   = &s_ldrv_spi_np;
+    s_ldrv_spi_dev.resource      = &s_ldrv_spi_res;
+    s_ldrv_spi_dev.num_resources = 1u;
+    s_ldrv_spi_dev.platform_data = 0;
+    s_ldrv_spi_dev.probed        = 0u;
+    (void)platform_device_register(&s_ldrv_spi_dev);
 
     s_ldrv_fail_dev.name          = "ark-ldrv-probe-fail";
     s_ldrv_fail_dev.id            = 0;

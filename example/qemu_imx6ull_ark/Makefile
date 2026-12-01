@@ -196,6 +196,8 @@ SRCS_C := $(KERNEL_SRCS) \
 	board/imx6ull_100ask/drvgpio_mxc.c \
 	board/imx6ull_100ask/drvi2c_imx.c \
 	board/imx6ull_100ask/drvtmp105.c \
+	board/imx6ull_100ask/drvspi_imx.c \
+	board/imx6ull_100ask/drvspiflash.c \
 	example/qemu_imx6ull_ark/main.c \
 	example/qemu_mps2_an386/libc_shim.c \
 	example/qemu_mps2_an386/kernel_stubs.c

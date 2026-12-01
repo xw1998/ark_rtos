@@ -1709,7 +1709,7 @@ def check_ldrv():
          无板级回调必须 `-ENOTSUP` 而不是静默成功、devm 复用 res[] 且显式
          put 摘登记）、DMA 映射（没板级 ops 时 alloc/map 响亮失败、方向与
          `to_cpu` 透传、`dmam_*` 走设备自己的登记表）、`DR` 读回写、
-         `heap_used=464 peak=504 devres=11` 的账本；clk（句柄/引用计数与
+         `heap_used=488 peak=528 devres=12` 的账本；clk（句柄/引用计数与
          prepare-enable 深度在 shim、速率与门控交板级 ops，无 ops 时 rate=0
          且 set/round 响亮失败，不编频率）、sysfs 属性表（登记 + 分组前缀 +
          整组回卷 + mode 判权派发 + emit 按 4 KiB 页截断 + devm 卸载回卷 +

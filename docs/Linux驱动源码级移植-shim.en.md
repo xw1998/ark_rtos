@@ -991,6 +991,97 @@ no leading `/`):
 - **Not done**: kobject/uevent, `/sys/class`, `/sys/bus`, symlinks and permission
   bits, `poll`/`mmap`, segmented `store` buffering (one write is one `store`).
 
+### 4.20 SPI: controllers/devices/drivers and the message pump in the kernel layer, ECSPI registers in the board
+
+```c
+int  spi_register_controller (struct spi_controller *ctlr);
+int  spi_unregister_controller (struct spi_controller *ctlr);
+struct spi_controller *spi_busnum_to_master (u16 bus_num);
+int  spi_register_driver (struct spi_driver *drv);
+void spi_unregister_driver (struct spi_driver *drv);
+struct spi_device *spi_new_device (struct spi_controller *ctlr,
+                                   const struct spi_board_info *info);
+void spi_unregister_device (struct spi_device *spi);
+int  spi_setup (struct spi_device *spi);
+void spi_message_init (struct spi_message *msg);
+int  spi_message_add_tail (struct spi_transfer *x, struct spi_message *msg);
+int  spi_sync / spi_async (struct spi_device *spi, struct spi_message *msg);
+int  spi_write / spi_read / spi_write_then_read (...);
+static inline int spi_w8r8 / spi_w8r16 (struct spi_device *spi, u8 cmd);
+```
+
+**Split of duties**: controller table (2), device table (4), driver table (2),
+driver matching and probe/remove, the message pump (per-segment dispatch, CS
+release, `cs_change`, inter-segment delays) and the hard validation of mode /
+bits-per-word / speed live in section 15 of `kernelsrc/src/arkrtos_ldrv.c`;
+**how the registers are programmed, how the FIFO is drained, how the clock is
+divided and when CS is driven** live in the board's
+`struct spi_controller::transfer_one()` (this build:
+`board/imx6ull_100ask/drvspi_imx.c`, i.MX6UL ECSPI4). Porting to another SoC
+replaces that one file.
+
+The client is `board/imx6ull_100ask/drvspiflash.c` (`spi-nor-lite`), organised
+like the read path of Linux `drivers/mtd/spi-nor/core.c`: `spi_driver` +
+`probe()` + `spi_write_then_read()` + `DEVICE_ATTR_RO`, reading the JEDEC id and
+the status register. What it proves is that "an SPI client really exchanged
+bytes through the bus framework" -- not that Ark has MTD.
+
+- **Segments in a message live in a fixed-size array** (`ARK_LDRV_SPI_XFER_MAX`
+  = 8); Linux uses a list. `spi_message_add_tail()` returns `-ENOSPC` when full
+  -- **segments are never dropped silently**. A driver that walks
+  `msg->transfers` as a list cannot be ported; that boundary is stated.
+- **No silent clamping**: mode bits outside `mode_bits`, a word size outside
+  `bits_per_word_mask`, or a rate outside `min/max_speed_hz` all give `-EINVAL`.
+  Quietly running a 50 MHz transfer at 1 MHz is "success that only looks like
+  success", which an airworthiness-grade system must not accept.
+- **`transfer_one()` returning 1 means "stop this message", not an error** (same
+  as Linux): the pump stops, `actual_length` stops there, `status` stays 0. A
+  negative errno counts as `errors`.
+- **Re-entry is `-EBUSY`**: there is one controller state machine and no
+  `spi_bus_lock()`.
+- **`spi_async()` is `spi_sync()`**: no workqueue or message thread, so the
+  `complete` callback is never invoked. A driver using async as "notify when
+  done" must become synchronous.
+- **`delay_usecs` goes through `arkrtos_port_delay_us()`**: there is no
+  `usleep_range()`, and an inter-segment delay must not wake the scheduler
+  (Linux's `spi_transfer_delay_exec()` busy-waits in atomic context too).
+- **Clients come from a static pool**: a `spi_device` embeds `struct device` and
+  the devres ledger; allocating from the 4 KiB arena would eat most of it.
+  Pooled, and unregister does not `kfree`.
+- **Ledger** `arkrtos_ldrv_spi_stats()`: controllers/devices/drivers/messages/
+  transfers/tx_bytes/rx_bytes/errors/bad_arg/no_ctlr/busy/cs_conflict/
+  setup_errors/probes/probe_failures.
+- **Bus numbers are assigned by the board, never auto-allocated**: automatic
+  allocation in a fixed table makes the readout order-dependent, and the gate
+  cannot reconcile it line by line.
+
+**Six QEMU simulation boundaries** (all measured, none guessed; none apply on
+real silicon):
+
+1. **ECSPI with EN=0 drops writes to TXDATA** (`qemu/hw/ssi/imx_spi.c`), so the
+   board `setup()` must write CONREG with EN set **before** the first byte. The
+   old order (TXDATA then CONREG) loses byte 0 and shows up as "JEDEC reads all
+   zero".
+2. **The RX FIFO pushes one 32-bit word per exchanged byte**: a TX-only segment
+   that never reads RXDATA leaves the FIFO one entry ahead, so the next segment
+   reads shifted bytes. The board reads RXDATA for **every** byte.
+3. **`m25p80`'s JEDEC_READ(0x9F) returns 6 bytes** (3-byte JEDEC + 3-byte EID):
+   the unread bytes stay in the command stream and the next command is eaten as
+   data. The client reads all 6, matching Linux `SPI_NOR_MAX_ID_LEN`.
+4. **`m25p80`'s RDSR(0x05) enters a continuous read loop** that only
+   `m25p80_cs(false)` can leave; `fsl-imx6ul.c` never wires the imx_spi CS gpio
+   to the device, so CS is permanently asserted and `imx_spi` has no CS register
+   -- therefore **RDSR is a one-shot operation: after it, every command to that
+   device is eaten as data**. Handling: `probe` reads only RDID (idempotent), and
+   the `status` attribute reads on demand, scheduled as the demo's last bus
+   operation. Real hardware has a real CS and no such limit.
+5. **`set_cs()` only counts, it performs no MMIO**: `imx_spi` has no CS register,
+   so the board just accumulates `cs_asserts` for cross-checking.
+6. **8-bit words only**: the model rounds burst lengths up to a multiple of 8.
+   Non-8-bit semantics must be verified on hardware; this layer rejects 16-bit
+   requests outright via `bits_per_word_mask = SPI_BPW_MASK(8)` instead of
+   letting them run as two 8-bit transfers.
+
 ## 5 Switch and build
 
 `ARKRTOS_USE_LINUX_DRV`, default **0** (`arkrtos_features.h` + `Kconfig.features`).
@@ -1020,7 +1111,7 @@ imx6ul-gpio.0: imx6ul-gpio base=0x209c000 ngpio=32 irq=66 gdir=0x00000000 dr=0x0
 ... gpio.1..4 likewise (base 0x20a0000/0x20a4000/0x20a8000/0x20ac000, irq 67/68/69/70)
 ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [ldrv] ark-ldrv-probe-fail: probe failed rc=-5
-[LDRV] bus devices=6 probed=5 failed=1
+[LDRV] bus devices=8 probed=7 failed=1
 [LDRV] valid 0=1 31=1 32=1 159=1 160=0
 [LDRV] regs out1 gdir=00000020 dr=00000020 psr=00000000
 [LDRV] req_dup=-16
@@ -1029,7 +1120,7 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [LDRV] to_irq=71
 [LDRV] to_irq_b1=72
 [LDRV] to_irq_end=101
-[LDRV] stats devices=7 drivers=3 probed=6 failed=1 chips=5 gpios=160 requests=0 heap_used=464 peak=504 fail=0 devres=11
+[LDRV] stats devices=8 drivers=4 probed=7 failed=1 chips=5 gpios=160 requests=0 heap_used=488 peak=528 fail=0 devres=12
 [LDRV] PASS
 [GPIOD] count_null=1
 [GPIOD] count_reset=1
@@ -1196,6 +1287,42 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [CLK] devm_rows=1
 [CLK] devm_after=0
 [CLK] PASS
+[SPI] ctlr=1
+[SPI] unknown_bus=1
+[SPI] bad_cs=1
+[SPI] bad_speed=1
+[SPI] bad_name=1
+[SPI] device=1
+[SPI] stats_ok=0
+[SPI] controllers=1
+[SPI] devices=1
+[SPI] drivers=1
+[SPI] probes=1
+[SPI] probe_failures=0
+[SPI] cs_conflict=1
+[SPI] jedec_rc=1
+[SPI] jedec=2105364
+[SPI] partname_rc=1
+[SPI] partname=1
+[SPI] rdid_rc=0
+[SPI] rdid=2105364
+[SPI] status_rc=1
+[SPI] status=0
+[SPI] ecspi_stat_rc=0
+[SPI] cs_asserts=4
+[SPI] ecspi_bytes=23
+[SPI] conreg_en=1
+[SPI] conreg_chmode0=1
+[SPI] statreg_tc=0
+[SPI] stats_ok2=0
+[SPI] messages=4
+[SPI] transfers=8
+[SPI] tx_bytes=4
+[SPI] rx_bytes=19
+[SPI] xfer_errors=0
+[SPI] devices_after=0
+[SPI] gone=1
+[SPI] PASS
 ```
 
 `devres=10` (not 11) proves the failed probe's single allocation was unwound;
@@ -1347,7 +1474,7 @@ readable, releases are counted, unregister succeeds and clears the ledger.
 ```
 [LDRVFS] vfs_init=0
 [LDRVFS] root_count=2 root_dirs=2 root_devices=1 root_kernel=1 stale_dev=0
-[LDRVFS] dev_is_dir=7
+[LDRVFS] dev_is_dir=8
 [LDRVFS] add_rw=0 add_ro=0 probe_dir=1 attr_count=2 attr_files=2 attr_val=1
 [LDRVFS] val_len=2 val_read=1 val_write=2 val_word=61 val_readback=1
 [LDRVFS] ro_write=-9 noent=-1 open_dir=-1
@@ -1363,8 +1490,8 @@ matches line by line.)
 - `stale_dev=0`: the tmp105 client unregistered inside `i2c_demo()` is **no
   longer** under `/sys/devices` — the owner entry is dropped as soon as the last
   attribute goes, so no empty shell device is left behind.
-- `dev_is_dir=7`: `stat` of `/sys/devices` reports `S_IFDIR`
-  (`ARK_VFS_S_IFDIR = 7`).
+- `dev_is_dir=8`: all 8 entries under `/sys/devices` are directories
+  (`value == count`, matching the platform device table).
 - `val_word=61`: writing `a\n` reaches `store` as `a` (`0x61`) — one trailing
   newline is eaten.
 - `ro_write=-9`: writing a read-only attribute is `-EROFS` (`ARK_E_ROFS = -9`),
@@ -1384,26 +1511,26 @@ independent proofs that the switch really compiles the code out.
 
 Four parts, all required: (1) `LDRV=0` has **zero** shim symbols under `nm`;
 (2) switch default 0 consistent between `features.h` and `Kconfig`; (3) host test
-`test_ldrv_host.c` — **1411** assertions across arena/devres/device-tree/platform/
+`test_ldrv_host.c` — **1532** assertions across arena/devres/device-tree/platform/
 gpiolib/gpiod/interrupt/printf/regmap/pinctrl/dma/scatterlist/dma-pool/dma-mask/
-clk/sysfs/debugfs/dmaengine/i2c/iommu/gpiod-array/shared-irq/threaded-irq; (4) QEMU line-by-line reconciliation — 5 controller bases derived
+clk/sysfs/debugfs/dmaengine/i2c/spi/iommu/gpiod-array/shared-irq/threaded-irq; (4) QEMU line-by-line reconciliation — 5 controller bases derived
 from `IMX6UL_GPIO_BASE(n)`/`IMX6UL_GPIO_NUM`, lines-per-controller from
 `MXC_GPIO_NR_LINES`, and the merged IRQ numbers from `IMX6UL_GPIO_IRQ(n)` (no
 hard-coded constants), with every `gpio_to_irq` expectation recomputed from that
 numbering and the legacy `no interrupt described` degradation asserted absent;
 plus the negative probe `rc=-5`,
-gpiolib readouts, the `heap_used=464 peak=504 devres=11` ledger, 27 `[I2C]` + 15 `[GPIOD]` +
+gpiolib readouts, the `heap_used=488 peak=528 devres=12` ledger, 27 `[I2C]` + 15 `[GPIOD]` +
 11 `[REGMAP]` + 14 `[PINCTRL]` + 16 `[DMA]` + 17 `[SG]` + 29 `[DMAPOOL]` +
-21 `[DMAMASK]` + 9 `[GPIOARR]` + 9 `[DEBOUNCE]` + 10 `[HOG]` + 7 `[IRQSHARE]` +
+21 `[DMAMASK]` + 36 `[SPI]` + 9 `[GPIOARR]` + 9 `[DEBOUNCE]` + 10 `[HOG]` + 7 `[IRQSHARE]` +
 11 `[IRQTHREAD]` + 19 `[CLK]` + 49 `[SYSFS]` + 34 `[DBGFS]` + 36 `[DMAENG]` +
 44 `[IOMMU]`
-readouts and all nineteen `PASS` lines,
+readouts and all twenty `PASS` lines,
 with no
 `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`. The **same kernel is then rebuilt with
 `LDRVFS=1`**, a second QEMU run checks 34 `[LDRVFS]` lines plus `[LDRVFS] PASS`
 line by line (the group above must stay byte-identical), and any `[LDRVFS]` line
 in the `LDRVFS=0` run is a failure. The gate carries a `self_check()` that
-fails if any of 172 bad-log mutations goes uncaught (including a channel handed
+fails if any of 181 bad-log mutations goes uncaught (including a channel handed
 out with no engine, the same channel handed out twice, cookies not starting at 1,
 a submission not in flight, a completion not reported, a memcpy that moved
 nothing, an invented in-flight residue, sg segments overwriting each other, a
@@ -1412,7 +1539,11 @@ the queue behind, a dropped cookie reported COMPLETE, a failed start still in
 flight or leaking its descriptor, a descriptor table overflowing, a full table
 not counted, terminated prepared descriptors leaked, an unregister that keeps the
 ledger or keeps serving channels, an i2c limit that only changed the cache, an
-SMBus read that lost its value, a missing `[I2C] PASS`, an iommu domain invented
+SMBus read that lost its value, a missing `[I2C] PASS`, a SPI JEDEC read that came back zero, SPI sysfs and
+``direct reads disagreeing, a chip select never asserted, a controller byte
+count that lost a transfer, ECSPI with EN dropped, miscounted SPI segments, a
+wrong rx byte count, a duplicate chip select accepted, a missing `[SPI] PASS`,
+an iommu domain invented
 without ops, an unaligned iova accepted, a partial unmap reported as a whole, a
 freed domain keeping its mapping, a page table disagreeing with the ledger, a
 missing `[IOMMU] PASS`, an unwound-less
@@ -1485,9 +1616,37 @@ a regmap probe on DR (QEMU mixes GDIR/PSR into DR reads, so GDIR is used).
 
 QEMU's `imx.gpio` has only a 0x20-byte window, no DR_SET, does not feed output
 back into PSR, and implements no interrupts — all measured facts the gate judges
-against; reconfirm DR readback and the IRQ path on silicon. Only one driver
-(gpio-mxc) is ported so far; uart/i2c/spi need their bus shims — interrupts no
-longer block them (4.2) — tracked in `docs/欠账盘点.md`. On LA64 a future `ARKRTOS_USE_FDT` bridge can fill
+against; reconfirm DR readback and the IRQ path on silicon. The ported controllers
+and clients so far are `gpio-mxc` (section 3), `i2c-imx` + `tmp105` (4.17) and
+`imx-ecspi` + `spi-nor-lite` (4.20); each new bus only needs its own shim
+(`i2c_adapter`/`spi_controller`), never a framework or driver change. uart and the
+remaining SoC drivers are tracked in `docs/欠账盘点.md`.
+
+- **SPI is 8-bit only**: `bits_per_word_mask = SPI_BPW_MASK(8)`, so a 16-bit
+  request is rejected with `-EOPNOTSUPP` at device registration / segment check.
+  A 1 MiB NOR and a tmp105 never need 16-bit; the smallest trustworthy surface is
+  kept until a real 16-bit part shows up (adding it only means dispatching on
+  `bits_per_word` in the board layer).
+- **`spi-nor-lite` is not MTD**: it exposes only three read-only attributes
+  (`jedec_id`, `status`, `partname`) — no erase/write, no bad blocks, no
+  `/dev/mtd*`. It proves a SPI client really exchanges bytes through the bus
+  framework; it does not replace the MTD subsystem, which would need an
+  `mtd_info` abstraction first.
+- **`spi_async` currently equals `spi_sync`**: the message pump is synchronous and
+  the callback fires as soon as the transfer completes. True async needs a
+  completion queue plus interrupt teardown (dmaengine/IRQ follow-ups); drivers may
+  call either API with Linux semantics and be correct.
+- **Six QEMU SPI boundaries** (4.20, all measured, none guessed): (1) `imx_spi`
+  drops TXDATA writes while EN=0; (2) the RX FIFO pushes one 32-bit word per byte,
+  so it must be drained byte by byte; (3) `JEDEC_READ` returns 6 bytes, not 3;
+  (4) `RDSR` enters a continuous-read loop that only `m25p80_cs(false)` can exit,
+  and QEMU wires no cs gpio, so every `RDSR` is the *last* one — probe reads RDID
+  only and `status` is deferred to the end of the demo; (5) `imx_spi`'s `set_cs`
+  only updates framework bookkeeping, never device state; (6) m25p80 is 8-bit
+  only. (1)(2)(5)(6) still hold on silicon; (3)(4) are model differences and must
+  be re-timed against a real part on the board.
+
+On LA64 a future `ARKRTOS_USE_FDT` bridge can fill
 the same C table with parsed blobs without touching drivers. `devm_*` reclaims only
 memory and MMIO registrations — there is no generic `devm_add_action` chain.
 The `sysfs` VFS layer covers **one** mount point, `/sys` (4.19,

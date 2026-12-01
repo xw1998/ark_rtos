@@ -40,6 +40,7 @@
 #include <linux/dmaengine.h>
 #include <linux/i2c.h>
 #include <linux/iommu.h>
+#include <linux/spi.h>
 #include "arkrtos_irq.h"
 #include "arkrtos_hal.h"     /* ARKRTOS_ENTER_CRITICAL：下半部泵的出队要跟 IRQ 入队互斥 */
 #include <stdarg.h>
@@ -59,6 +60,8 @@ static void ldrv_dmaeng_clear_all(void);
 void arkrtos_ldrv_i2c_reset(void);
 /* IOMMU 的域/设备表同理（第十四节）。 */
 void arkrtos_ldrv_iommu_reset(void);
+/* SPI 的控制器/设备/驱动表（第十五节）。 */
+void arkrtos_ldrv_spi_reset(void);
 /* sysfs 属性页的设备枚举表：平台设备在 s_devs 里，i2c 等非平台设备的属性
  * 只能靠 sysfs_create_file() 时指名登记（见第十六节）。表在 reset() 里清空，
  * 所以声明放在文件前部。 */
@@ -508,6 +511,7 @@ int32 arkrtos_ldrv_reset(void)
     ldrv_debugfs_clear_all();
     ldrv_dmaeng_clear_all();
     arkrtos_ldrv_i2c_reset();
+    arkrtos_ldrv_spi_reset();
     arkrtos_ldrv_iommu_reset();
     return ARKRTOS_LDRV_OK;
 }
@@ -7348,5 +7352,728 @@ void arkrtos_ldrv_iommu_reset(void)
     /* 板级 ops 保持不动：它属于板级生命周期（与 dma/clk 同口径）。 */
 }
 
+
+
+/* ============================================================
+ * 十五、SPI：控制器表、设备表、驱动匹配、消息泵（控制器在板级）
+ * @details Linux 里这一层是 `drivers/spi/spi.c` 的骨架：驱动侧看到的还是
+ *          `spi_driver` + `probe(spi)` + `spi_sync()` / `spi_write_then_read()`。
+ *          控制器（ECSPI 寄存器、FIFO、时钟分频、CS 时序）是板级，本层只认
+ *          `transfer_one()`（以及可选的 `set_cs()` / `setup()`）。
+ *
+ *          三条硬口径（与 I2C 层同源，理由也一样）：
+ *            ① 没有控制器就没有总线：`spi_sync()` 回 `-ENODEV`，不静默回 0；
+ *            ② 控制器没有 `transfer_one` 就登记不上（`-EOPNOTSUPP`）；
+ *            ③ 一次只跑一条消息（重入 `-EBUSY`），本层没有等待队列也没有
+ *               消息线程 —— 有队列就得有"谁来推进"的答案，而那个答案在
+ *               MCU 档是调度器策略，不是总线框架的事。
+ *
+ *          为什么 `transfer_one()` 返回 1 要当成功停止：Linux 的语义是
+ *          "控制器已经处理完这条消息、不要再喂了"（`spi_bitbang` 之类的
+ *          多段一次成型用它）。把它当错误会让合法驱动装不进本层。
+ * ============================================================ */
+
+static struct spi_controller *s_spi_ctlr[ARK_LDRV_SPI_CONTROLLER_MAX];
+static uint32 s_spi_ctlr_used;
+
+/* 与 i2c 同：按槽而不是按指针记"在途"，控制器注销后同一下标可立刻重登记。 */
+static uint8 s_spi_busy[ARK_LDRV_SPI_CONTROLLER_MAX];
+
+/* 设备对象放静态池：一个 `struct device` 带 8 张 devres 记账表（≈600 B），
+ * 从 4 KB arena 里切不够用（同 i2c 客户端池的理由）。 */
+static struct spi_device  s_spi_dev_pool[ARK_LDRV_SPI_DEVICE_MAX];
+static struct spi_device *s_spi_dev[ARK_LDRV_SPI_DEVICE_MAX];
+static uint32 s_spi_dev_used;
+
+static struct spi_driver *s_spi_drv[ARK_LDRV_SPI_DRIVER_MAX];
+static uint32 s_spi_drv_used;
+
+static arkrtos_ldrv_spi_stats_t s_spi_stats;
+
+/* mode_bits == 0 时的口径：按"定义的位全支持"处理（Linux 里 0 是"只能跑
+ * 模式 0"的反面 —— 本层要求板级把能力写清楚才好拒绝，所以 0 当作未声明）。 */
+#define LDRV_SPI_MODE_ALL 0xFFu
+
+static int32 ldrv_spi_ctlr_slot(const struct spi_controller *ctlr)
+{
+    uint32 i;
+
+    if (!ctlr || ctlr->registered == 0u) {
+        return -1;
+    }
+    for (i = 0u; i < s_spi_ctlr_used; i++) {
+        if (s_spi_ctlr[i] == ctlr) {
+            return (int32)i;
+        }
+    }
+    return -1;
+}
+
+static int32 ldrv_spi_dev_slot(const struct spi_device *spi)
+{
+    uint32 i;
+
+    if (!spi || spi->registered == 0u) {
+        return -1;
+    }
+    for (i = 0u; i < s_spi_dev_used; i++) {
+        if (s_spi_dev[i] == spi) {
+            return (int32)i;
+        }
+    }
+    return -1;
+}
+
+/* 模态名长度上界就是 modalias 的大小（32）：超了说明板级表写错，不截断
+ * （截断会让两个设备撞成同一个名字，读数就分不清谁是谁）。 */
+static int ldrv_spi_name_ok(const char *name)
+{
+    uint32 n = 0u;
+
+    if (!name || name[0] == '\0') {
+        return 0;
+    }
+    while (name[n] != '\0') {
+        n++;
+        if (n >= (uint32)sizeof(((struct spi_device *)0)->modalias)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* 驱动与设备的匹配：compatible 优先（有设备树节点时），再 id_table，最后
+ * 驱动名对模态名 —— 与 Linux 的 `spi_match_device()` 同序。 */
+static int ldrv_spi_match(const struct spi_device *spi,
+                          const struct spi_driver *drv)
+{
+    if (!spi || !drv) {
+        return 0;
+    }
+    if (drv->of_match_table && spi->dev.of_node) {
+        if (of_match_device(drv->of_match_table, spi->dev.of_node)) {
+            return 1;
+        }
+    }
+    if (drv->id_table) {
+        uint32 i;
+
+        for (i = 0u; drv->id_table[i].name[0] != '\0'; i++) {
+            if (of_strcmp(drv->id_table[i].name, spi->modalias) == 0) {
+                return 1;
+            }
+        }
+    }
+    if (drv->name && of_strcmp(drv->name, spi->modalias) == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+/* 给一个设备找驱动并 probe。已经认领的不重复探（同 platform 总线：不重复写
+ * 寄存器）。probe 失败逆序回卷 devres —— 失败路径漏掉 devm_* 是真实泄漏。 */
+static void ldrv_spi_probe_dev(struct spi_device *spi)
+{
+    uint32 i;
+
+    if (!spi || spi->driver || spi->registered == 0u) {
+        return;
+    }
+    for (i = 0u; i < s_spi_drv_used; i++) {
+        struct spi_driver *drv = s_spi_drv[i];
+        int rc;
+
+        if (!ldrv_spi_match(spi, drv)) {
+            continue;
+        }
+        rc = drv->probe ? drv->probe(spi) : -ENODEV;
+        if (rc == 0) {
+            spi->driver = drv;
+            s_spi_stats.probes++;
+        } else {
+            s_spi_stats.probe_failures++;
+            arkrtos_ldrv_devres_release_all(&spi->dev);
+            arkrtos_ldrv_printf("[spi] %s@cs%u: probe failed rc=%d",
+                                spi->modalias, (uint32)spi->chip_select, rc);
+        }
+        return;     /* 一个设备只认一个驱动（Linux 同） */
+    }
+}
+
+static void ldrv_spi_probe_all(void)
+{
+    uint32 i;
+
+    for (i = 0u; i < s_spi_dev_used; i++) {
+        ldrv_spi_probe_dev(s_spi_dev[i]);
+    }
+}
+
+int spi_register_controller(struct spi_controller *ctlr)
+{
+    uint32 i;
+
+    if (!ctlr || !ldrv_spi_name_ok(ctlr->name) || (ctlr->num_chipselect == 0u)) {
+        return -EINVAL;
+    }
+    if (!ctlr->transfer_one) {
+        /* 不能传数据的控制器登记进来，驱动会以为总线可用，然后在第一笔
+         * 传输上报错 —— 错误离根因太远。这里就拒。 */
+        return -EOPNOTSUPP;
+    }
+    for (i = 0u; i < s_spi_ctlr_used; i++) {
+        if (s_spi_ctlr[i] == ctlr) {
+            return -EBUSY;      /* 同一个控制器登记两次 */
+        }
+        if (s_spi_ctlr[i]->bus_num == ctlr->bus_num) {
+            return -EBUSY;      /* 总线号重复：读数会串 */
+        }
+    }
+    if (s_spi_ctlr_used >= ARK_LDRV_SPI_CONTROLLER_MAX) {
+        return -ENOSPC;
+    }
+    if (!ctlr->dev.init_name) {
+        ctlr->dev.init_name = ctlr->name;
+    }
+    ctlr->registered = 1u;
+    s_spi_busy[s_spi_ctlr_used] = 0u;
+    s_spi_ctlr[s_spi_ctlr_used++] = ctlr;
+    return 0;
+}
+
+int spi_unregister_controller(struct spi_controller *ctlr)
+{
+    int32 slot = ldrv_spi_ctlr_slot(ctlr);
+    uint32 i;
+
+    if (slot < 0) {
+        return -ENODEV;
+    }
+    /* 还有设备挂着就不许摘：先 `spi_unregister_device()`（Linux 的顺序）。 */
+    for (i = 0u; i < s_spi_dev_used; i++) {
+        if (s_spi_dev[i]->controller == ctlr) {
+            return -EBUSY;
+        }
+    }
+    ldrv_i2c_pop((void **)s_spi_ctlr, &s_spi_ctlr_used, (uint32)slot);
+    /* 该槽之后的槽位整体前移了，busy 标志按槽记会错位 —— 整排重排一次
+     * （表最多两三个元素，代价可以忽略；错位会让"重入"拦到别的控制器）。 */
+    for (i = (uint32)slot; (i + 1u) < (ARK_LDRV_SPI_CONTROLLER_MAX); i++) {
+        s_spi_busy[i] = s_spi_busy[i + 1u];
+    }
+    s_spi_busy[ARK_LDRV_SPI_CONTROLLER_MAX - 1u] = 0u;
+    ctlr->registered = 0u;
+    return 0;
+}
+
+struct spi_controller *spi_busnum_to_master(u16 bus_num)
+{
+    uint32 i;
+
+    for (i = 0u; i < s_spi_ctlr_used; i++) {
+        if ((s_spi_ctlr[i]->registered != 0u)
+            && (s_spi_ctlr[i]->bus_num == (u32)bus_num)) {
+            return s_spi_ctlr[i];
+        }
+    }
+    return (struct spi_controller *)0;
+}
+
+int spi_register_driver(struct spi_driver *drv)
+{
+    uint32 i;
+
+    if (!drv || !ldrv_spi_name_ok(drv->name)) {
+        return -EINVAL;
+    }
+    for (i = 0u; i < s_spi_drv_used; i++) {
+        if (s_spi_drv[i] == drv) {
+            return -EBUSY;
+        }
+    }
+    if (s_spi_drv_used >= ARK_LDRV_SPI_DRIVER_MAX) {
+        return -ENOSPC;
+    }
+    s_spi_drv[s_spi_drv_used++] = drv;
+    ldrv_spi_probe_all();       /* 驱动晚于设备是常态（Linux 同） */
+    return 0;
+}
+
+void spi_unregister_driver(struct spi_driver *drv)
+{
+    uint32 i;
+
+    if (!drv) {
+        return;
+    }
+    for (i = 0u; i < s_spi_drv_used; i++) {
+        if (s_spi_drv[i] != drv) {
+            continue;
+        }
+        {
+            uint32 j;
+
+            /* 先解绑它认领的设备：remove 回调 + devres 回卷，设备留在表上等
+             * 下一个驱动（与 i2c 同口径）。 */
+            for (j = 0u; j < s_spi_dev_used; j++) {
+                struct spi_device *spi = s_spi_dev[j];
+
+                if (spi->driver != drv) {
+                    continue;
+                }
+                if (drv->remove) {
+                    drv->remove(spi);
+                }
+                arkrtos_ldrv_devres_release_all(&spi->dev);
+                spi->driver = (struct spi_driver *)0;
+                spi->dev.driver_data = (void *)0;
+            }
+        }
+        ldrv_i2c_pop((void **)s_spi_drv, &s_spi_drv_used, i);
+        return;
+    }
+}
+
+/* 设备参数校验（`spi_setup()` 与每笔传输共用的一份口径）。返回 0 或负
+ * errno；`what` 只用于账本分流：0 = setup、1 = 传输段。 */
+static int ldrv_spi_check_params(struct spi_device *spi)
+{
+    struct spi_controller *ctlr;
+    u32 mode;
+    u32 mask;
+    u32 bpw;
+
+    if (!spi || spi->registered == 0u) {
+        s_spi_stats.bad_arg++;
+        return -EINVAL;
+    }
+    ctlr = spi->controller;
+    if (!ctlr || ctlr->registered == 0u) {
+        s_spi_stats.no_ctlr++;
+        return -ENODEV;
+    }
+    mode = (u32)spi->mode;
+    if (mode & ~(ctlr->mode_bits ? ctlr->mode_bits : LDRV_SPI_MODE_ALL)) {
+        s_spi_stats.setup_errors++;
+        return -EINVAL;             /* 控制器不支持这个模式：不静默改成模式 0 */
+    }
+    if (spi->bits_per_word == 0u) {
+        spi->bits_per_word = 8u;    /* Linux 的默认值 */
+    }
+    bpw = (u32)spi->bits_per_word;
+    if ((bpw == 0u) || (bpw > 32u) || ((bpw & (bpw - 1u)) != 0u)) {
+        s_spi_stats.setup_errors++;
+        return -EINVAL;             /* 非 2 的幂：驱动器算不出位时钟 */
+    }
+    mask = ctlr->bits_per_word_mask ? ctlr->bits_per_word_mask : SPI_BPW_MASK(8u);
+    if ((mask & SPI_BPW_MASK(bpw)) == 0u) {
+        s_spi_stats.setup_errors++;
+        return -EINVAL;
+    }
+    if (spi->max_speed_hz == 0u) {
+        spi->max_speed_hz = ctlr->max_speed_hz ? ctlr->max_speed_hz : 1000000u;
+    }
+    if (ctlr->max_speed_hz && (spi->max_speed_hz > ctlr->max_speed_hz)) {
+        s_spi_stats.setup_errors++;
+        return -EINVAL;
+    }
+    if (ctlr->min_speed_hz && (spi->max_speed_hz < ctlr->min_speed_hz)) {
+        s_spi_stats.setup_errors++;
+        return -EINVAL;
+    }
+    return 0;
+}
+
+int spi_setup(struct spi_device *spi)
+{
+    int rc = ldrv_spi_check_params(spi);
+
+    if (rc != 0) {
+        return rc;
+    }
+    if (spi->controller->setup) {
+        rc = spi->controller->setup(spi);
+        if (rc != 0) {
+            s_spi_stats.setup_errors++;
+        }
+    }
+    return rc;
+}
+
+/* 传输段的参数校验：`len == 0` 与「tx/rx 都空」都是驱动写错，不是总线错。
+ * 段级的 speed / bits_per_word 覆盖值走与设备同一套边界。 */
+static int ldrv_spi_check_xfer(const struct spi_controller *ctlr,
+                               const struct spi_transfer *x)
+{
+    u32 speed;
+    u32 bpw;
+    u32 mask;
+
+    if (!x || (x->len == 0u) || (!x->tx_buf && !x->rx_buf)) {
+        return -EINVAL;
+    }
+    speed = x->speed_hz;
+    if (speed != 0u) {
+        if (ctlr->max_speed_hz && (speed > ctlr->max_speed_hz)) {
+            return -EINVAL;
+        }
+        if (ctlr->min_speed_hz && (speed < ctlr->min_speed_hz)) {
+            return -EINVAL;
+        }
+    }
+    bpw = (u32)x->bits_per_word;
+    if (bpw != 0u) {
+        mask = ctlr->bits_per_word_mask ? ctlr->bits_per_word_mask
+                                        : SPI_BPW_MASK(8u);
+        if ((bpw > 32u) || ((bpw & (bpw - 1u)) != 0u)
+            || ((mask & SPI_BPW_MASK(bpw)) == 0u)) {
+            return -EINVAL;
+        }
+    }
+    return 0;
+}
+
+void spi_message_init(struct spi_message *msg)
+{
+    if (msg) {
+        ldrv_memset0(msg, (uint32)sizeof(*msg));
+    }
+}
+
+int spi_message_add_tail(struct spi_transfer *xfer, struct spi_message *msg)
+{
+    if (!msg || !xfer) {
+        s_spi_stats.bad_arg++;
+        return -EINVAL;
+    }
+    if (msg->n >= (unsigned)ARK_LDRV_SPI_XFER_MAX) {
+        /* 不静默丢段：少发一段在 SPI 上是"寄存器写了一半"，比失败更难查。 */
+        s_spi_stats.bad_arg++;
+        return -ENOSPC;
+    }
+    msg->transfers[msg->n++] = xfer;
+    return 0;
+}
+
+/* 消息泵：CS（若控制器提供 set_cs）→ 逐段 transfer_one → 段间延时 →
+ * 收尾 CS。账本只记"真的推进过"的事，失败也如实停在中途（`actual_length`）。 */
+static int ldrv_spi_pump(struct spi_device *spi, struct spi_message *msg)
+{
+    struct spi_controller *ctlr;
+    int32 slot;
+    unsigned i;
+    int rc = 0;
+
+    if (!spi || spi->registered == 0u || !msg) {
+        s_spi_stats.bad_arg++;
+        return -EINVAL;
+    }
+    ctlr = spi->controller;
+    if (!ctlr || ctlr->registered == 0u) {
+        s_spi_stats.no_ctlr++;
+        return -ENODEV;
+    }
+    if (!ctlr->transfer_one) {
+        s_spi_stats.no_ctlr++;
+        return -EOPNOTSUPP;
+    }
+    if (msg->n == 0u) {
+        s_spi_stats.bad_arg++;
+        return -EINVAL;
+    }
+    slot = ldrv_spi_ctlr_slot(ctlr);
+    if (slot < 0) {
+        s_spi_stats.no_ctlr++;
+        return -ENODEV;
+    }
+    msg->ctlr = ctlr;
+    msg->spi = spi;
+    msg->actual_length = 0u;
+    for (i = 0u; i < msg->n; i++) {
+        rc = ldrv_spi_check_xfer(ctlr, msg->transfers[i]);
+        if (rc != 0) {
+            s_spi_stats.bad_arg++;
+            return rc;
+        }
+    }
+    if (s_spi_busy[slot] != 0u) {
+        s_spi_stats.busy++;
+        return -EBUSY;      /* 重入：控制器状态机只有一份 */
+    }
+    s_spi_busy[slot] = 1u;
+    if (ctlr->set_cs) {
+        rc = ctlr->set_cs(spi, true);
+    }
+    if (rc == 0) {
+        for (i = 0u; i < msg->n; i++) {
+            struct spi_transfer *x = msg->transfers[i];
+
+            rc = ctlr->transfer_one(ctlr, spi, x);
+            if (rc < 0) {
+                s_spi_stats.errors++;
+                break;
+            }
+            s_spi_stats.transfers++;
+            if (x->tx_buf) {
+                s_spi_stats.tx_bytes += (uint32)x->len;
+            }
+            if (x->rx_buf) {
+                s_spi_stats.rx_bytes += (uint32)x->len;
+            }
+            msg->actual_length += (unsigned)x->len;
+            if (x->delay_usecs != 0u) {
+                /* 端口层的忙等：本档没有 `usleep_range()`，也不该为一条段间
+                 * 延时拉起调度器（Linux 的 `spi_transfer_delay_exec()` 在
+                 * 原子上下文里同样是忙等）。 */
+                arkrtos_port_delay_us((uint32)x->delay_usecs);
+            }
+            if (rc == 1) {
+                rc = 0;     /* 控制器说"消息到此为止"，不是错误 */
+                break;
+            }
+            if ((x->cs_change != 0u) && ctlr->set_cs) {
+                int rc2;
+
+                rc2 = ctlr->set_cs(spi, false);
+                if (rc2 != 0) {
+                    rc = rc2;
+                    break;
+                }
+                rc2 = ctlr->set_cs(spi, true);
+                if (rc2 != 0) {
+                    rc = rc2;
+                    break;
+                }
+            }
+        }
+    }
+    if (ctlr->set_cs) {
+        int rc2 = ctlr->set_cs(spi, false);
+
+        if ((rc == 0) && (rc2 != 0)) {
+            rc = rc2;   /* 收尾失败要上报：片选卡住＝总线被别人占着 */
+        }
+    }
+    s_spi_busy[slot] = 0u;
+    if (rc == 0) {
+        s_spi_stats.messages++;
+    }
+    return rc;
+}
+
+int spi_sync(struct spi_device *spi, struct spi_message *msg)
+{
+    if (!msg) {
+        s_spi_stats.bad_arg++;
+        return -EINVAL;
+    }
+    msg->status = ldrv_spi_pump(spi, msg);
+    return msg->status;
+}
+
+int spi_async(struct spi_device *spi, struct spi_message *msg)
+{
+    /* 见头文件差异 2：本层没有工作队列，异步 = 同步；`complete` 不会被调。 */
+    return spi_sync(spi, msg);
+}
+
+int spi_write(struct spi_device *spi, const void *buf, size_t len)
+{
+    struct spi_transfer xfer;
+    struct spi_message msg;
+
+    if (!buf) {
+        s_spi_stats.bad_arg++;
+        return -EINVAL;
+    }
+    ldrv_memset0(&xfer, (uint32)sizeof(xfer));
+    xfer.tx_buf = buf;
+    xfer.len = (unsigned)len;
+    spi_message_init(&msg);
+    (void)spi_message_add_tail(&xfer, &msg);
+    return spi_sync(spi, &msg);
+}
+
+int spi_read(struct spi_device *spi, void *buf, size_t len)
+{
+    struct spi_transfer xfer;
+    struct spi_message msg;
+
+    if (!buf) {
+        s_spi_stats.bad_arg++;
+        return -EINVAL;
+    }
+    ldrv_memset0(&xfer, (uint32)sizeof(xfer));
+    xfer.rx_buf = buf;
+    xfer.len = (unsigned)len;
+    spi_message_init(&msg);
+    (void)spi_message_add_tail(&xfer, &msg);
+    return spi_sync(spi, &msg);
+}
+
+int spi_write_then_read(struct spi_device *spi,
+                        const void *txbuf, unsigned n_tx,
+                        void *rxbuf, unsigned n_rx)
+{
+    struct spi_transfer tx;
+    struct spi_transfer rx;
+    struct spi_message msg;
+
+    if ((n_tx != 0u) && !txbuf) {
+        s_spi_stats.bad_arg++;
+        return -EINVAL;
+    }
+    if ((n_rx != 0u) && !rxbuf) {
+        s_spi_stats.bad_arg++;
+        return -EINVAL;
+    }
+    if ((n_tx == 0u) && (n_rx == 0u)) {
+        s_spi_stats.bad_arg++;
+        return -EINVAL;
+    }
+    spi_message_init(&msg);
+    if (n_tx != 0u) {
+        ldrv_memset0(&tx, (uint32)sizeof(tx));
+        tx.tx_buf = txbuf;
+        tx.len = n_tx;
+        (void)spi_message_add_tail(&tx, &msg);
+    }
+    if (n_rx != 0u) {
+        ldrv_memset0(&rx, (uint32)sizeof(rx));
+        rx.rx_buf = rxbuf;
+        rx.len = n_rx;
+        (void)spi_message_add_tail(&rx, &msg);
+    }
+    return spi_sync(spi, &msg);
+}
+
+struct spi_device *spi_new_device(struct spi_controller *ctlr,
+                                  const struct spi_board_info *info)
+{
+    struct spi_device *spi;
+    uint32 i;
+    uint32 n;
+    int rc;
+
+    if ((ldrv_spi_ctlr_slot(ctlr) < 0) || !info || !ldrv_spi_name_ok(info->modalias)) {
+        s_spi_stats.bad_arg++;
+        return (struct spi_device *)0;
+    }
+    if ((uint32)info->chip_select >= ctlr->num_chipselect) {
+        s_spi_stats.bad_arg++;
+        return (struct spi_device *)0;
+    }
+    for (i = 0u; i < s_spi_dev_used; i++) {
+        if ((s_spi_dev[i]->controller == ctlr)
+            && (s_spi_dev[i]->chip_select == (uint32)info->chip_select)) {
+            s_spi_stats.cs_conflict++;
+            return (struct spi_device *)0;
+        }
+    }
+    if (s_spi_dev_used >= ARK_LDRV_SPI_DEVICE_MAX) {
+        return (struct spi_device *)0;
+    }
+    spi = (struct spi_device *)0;
+    for (i = 0u; i < ARK_LDRV_SPI_DEVICE_MAX; i++) {
+        uint32 j;
+        uint32 taken = 0u;
+
+        for (j = 0u; j < s_spi_dev_used; j++) {
+            if (s_spi_dev[j] == &s_spi_dev_pool[i]) {
+                taken = 1u;
+                break;
+            }
+        }
+        if (taken == 0u) {
+            spi = &s_spi_dev_pool[i];
+            break;
+        }
+    }
+    if (!spi) {
+        return (struct spi_device *)0;
+    }
+    ldrv_memset0(spi, (uint32)sizeof(*spi));
+    spi->controller = ctlr;
+    spi->chip_select = (u32)info->chip_select;
+    spi->max_speed_hz = info->max_speed_hz;
+    spi->mode = info->mode;
+    spi->irq = info->irq;
+    for (n = 0u; info->modalias[n] != '\0'; n++) {
+        spi->modalias[n] = info->modalias[n];
+    }
+    spi->modalias[n] = '\0';
+    spi->dev.init_name = spi->modalias;
+    spi->dev.of_node = info->of_node;
+    /* 先 setup 再入表：参数不合控制器能力的设备不该出现在"已登记"里。
+     * `spi_setup()` 会校验"设备已登记"，所以这里先把 registered 置位、
+     * 失败再清回 —— 与"在不在表里"是两件事：表是 probe 之后才进。 */
+    spi->registered = 1u;
+    rc = spi_setup(spi);
+    if (rc != 0) {
+        spi->registered = 0u;
+        return (struct spi_device *)0;
+    }
+    s_spi_dev[s_spi_dev_used++] = spi;
+    ldrv_spi_probe_dev(spi);
+    return spi;
+}
+
+void spi_unregister_device(struct spi_device *spi)
+{
+    int32 slot = ldrv_spi_dev_slot(spi);
+
+    if (slot < 0) {
+        return;
+    }
+    if (spi->driver) {
+        if (spi->driver->remove) {
+            spi->driver->remove(spi);
+        }
+        spi->driver = (struct spi_driver *)0;
+    }
+    /* devres 必须先回卷再还内存：devm_* 的指针都落在这块设备里/由它记账。 */
+    arkrtos_ldrv_devres_release_all(&spi->dev);
+    ldrv_i2c_pop((void **)s_spi_dev, &s_spi_dev_used, (uint32)slot);
+    spi->registered = 0u;
+    spi->controller = (struct spi_controller *)0;
+}
+
+int32 arkrtos_ldrv_spi_stats(arkrtos_ldrv_spi_stats_t *out)
+{
+    if (!out) {
+        return ARKRTOS_LDRV_ERR_PARAM;
+    }
+    *out = s_spi_stats;
+    /* 三个"当前数量"每次现算：它们是表长，不是累计值。 */
+    out->controllers = s_spi_ctlr_used;
+    out->devices = s_spi_dev_used;
+    out->drivers = s_spi_drv_used;
+    return ARKRTOS_LDRV_OK;
+}
+
+void arkrtos_ldrv_spi_reset(void)
+{
+    uint32 i;
+
+    for (i = 0u; i < ARK_LDRV_SPI_CONTROLLER_MAX; i++) {
+        if (s_spi_ctlr[i]) {
+            s_spi_ctlr[i]->registered = 0u;
+        }
+        s_spi_ctlr[i] = (struct spi_controller *)0;
+        s_spi_busy[i] = 0u;
+    }
+    for (i = 0u; i < ARK_LDRV_SPI_DEVICE_MAX; i++) {
+        s_spi_dev[i] = (struct spi_device *)0;
+    }
+    for (i = 0u; i < ARK_LDRV_SPI_DRIVER_MAX; i++) {
+        s_spi_drv[i] = (struct spi_driver *)0;
+    }
+    s_spi_ctlr_used = 0u;
+    s_spi_dev_used = 0u;
+    s_spi_drv_used = 0u;
+    for (i = 0u; i < (uint32)sizeof(s_spi_stats); i++) {
+        ((uint8 *)&s_spi_stats)[i] = 0u;
+    }
+}
 
 #endif /* ARKRTOS_USE_LINUX_DRV */
