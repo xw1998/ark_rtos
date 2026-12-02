@@ -121,7 +121,7 @@ static void task_a(void)
         (void)arkrtos_sem_post_internal(s_sem);
 
         /* 阻塞 500 ms：挂进延时链，由节拍唤醒 */
-        arkrtos_task_wait_internal(500u);
+        arkrtos_task_wait(500u);   /* 走 SVC 阻塞路径：与目录自述一致，并长期覆盖嵌套 trap 回归 */
     }
 }
 

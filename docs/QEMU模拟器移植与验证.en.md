@@ -267,6 +267,7 @@ text 54536 / data 80 / bss 18032
 - Polled serial, no reset, 10 criteria.
 - **Erratum 2026-11-16**: the `utest` criterion used to be a false green (`0 matched, 0 passed, 0 failed`).
 - **Erratum 2026-11-18**: the `stack` criterion was hard-coded at `5 task(s)`. The example later registered ELF/MOD demo tasks, the count became 9, and the script had been failing for a reason unrelated to the object under test. Replaced by three criteria that do not grow with the example: count >= 5, `stack` count == `ps` PID rows (two independent views disagreeing means one of them is inventing numbers), plus `0 unmeasured` and `0 at/over 90%`. Current reading `9 task(s)`, script PASS again.
+- §6.1.6: the LA32 port missed that same gate; unfixed it printed `ecode=0x0d` (INE) after ~4k rounds of the 1 ms SVC stress, fixed runs were clean over ~155k rounds (see §6.1.6).
 - §5.11.3, the third silent wrong answer: enabling interrupts inside the exception path left `s_in_trap` permanently off by 1, so `d_tick=0` while SVC lagged 500 ms. Fix: `enable_irq` returns immediately when `s_in_trap != 0`. Before the fix, 6 of 14 runs showed it; after, 0 of 18.
 
 ### 5.12 PLV3 + static TLB
@@ -3669,6 +3670,56 @@ NOR negative control, and `stack check` worst < 90%.
 **Do not read this as silicon**: QEMU models no cache, bus timing, Flash ionization or external
 interrupt latency, and there is no LA32 board to cross-check. Timing conclusions hold only inside
 the emulator.
+
+### 6.1.6 LA32 missed the same gate: no interrupt enabling inside the exception path (2026-12-02)
+
+§5.11.3 records LA64's third silent wrong answer. The LA32 port **did not copy this one**:
+`arkrtos_port_enable_irq()` in `kernelsrc/port/loongarch/la32/arkrtos_port.c` wrote `CRMD.IE`
+unconditionally, so the "re-enable at the end of a blocking SVC" call opened the tick *inside*
+the exception handler. That nests a trap; the nested exit can switch tasks, the outer handler's
+C frame never returns, and its `s_in_trap--` is never executed. `s_in_trap` then stays at 1
+forever, so every later task-context switch request is only latched as pending (same symptom as
+LA64: `wait(500)` occasionally returns after 0 ticks, `d_tick=0`, while the SVC-read millisecond
+count lags by one full period).
+
+**How it was found — code comparison, not a guess**: comparing all three ports against the
+§5.11.3 checklist, la64 and rv32 both have `if(s_in_trap != 0u) return;` in front of the
+`csrxchg`, la32 did not. Counting `s_in_trap` sites: la64 has nine, la32 had four before the fix
+(readers in `in_isr` / `switch_task`, plus the `++` / `--` in `la_trap_c`) — exactly this one missing.
+
+**Fix**: the same gate, verbatim: return immediately when `s_in_trap != 0`. On the way out,
+`PRMD.PIE` restores the interrupted state and `ertn` re-enables interrupts; doing nothing here is
+the correct behaviour.
+
+**Deterministic reproduction** (the hard part was making the defect appear, not fixing it). The
+default example used `arkrtos_task_wait_internal()` (in-kernel direct call), which never enters
+SVC, so the unfixed build ran 4 instances × 305 s (756 periods of 500 ms) with zero hits. Switching
+the example to `arkrtos_task_wait()` (the SVC blocking path its own file header describes) and
+shortening the period to 1 ms raises the SVC rate to thousands per second and turns the defect
+from rare into routine:
+
+| Build | Configuration | Readings |
+| --- | --- | --- |
+| Unfixed | example at 1 ms + SVC blocking, 3 instances × 90 s | **one hit**: that instance printed `FATAL: estat=0x000d0000 ecode=0x0000000d era=0x00000002 crmd=0x00000008` (INE) after round 4054 and halted |
+| Fixed | same, 3 instances × 150 s | 38396 + 37233 rounds, every `d_tick=2`, no FATAL |
+| Fixed | same, 4 instances × 120 s | 39339 + 38717 + 38976 + 39659 rounds, every `d_tick=2`, no FATAL |
+| Fixed | shipping configuration (SVC blocking + 500 ms), 4 instances × 200 s | 529 rounds, every `d_tick` in {1000, 1001, 1002} and every `d_ms` in {500, 501}, no FATAL |
+
+That is roughly 155k clean rounds after the fix, against a defect that reproduced within a few thousand rounds in the same
+stress configuration before the fix.
+
+**Open observation (not closed, stated plainly)**: in the 1 ms stress run, 1 of the 8 fixed
+instances froze just as the shell started (`tick` stuck at 29, no output for 150 s, no FATAL).
+The shipping 500 ms configuration (4 instances × 200 s) and the 20 s gate never reproduced it. The
+current reading is that it is a separate, still-unlocated issue on the artificial "1 ms period plus
+shell start" path; this subsection does not count it as fixed.
+
+**Example change**: `task_a()` in `example/qemu_loongarch32/main.c` now calls
+`arkrtos_task_wait(500u)` instead of `arkrtos_task_wait_internal(500u)`. Two reasons: the file
+header already claimed the blocking path goes through `arkrtos_task_wait()` / syscalls, so the code
+now matches its own documentation; and only the SVC blocking path keeps the gate covering
+"interrupt enabled inside a trap" — an uncovered path is a path nobody can promise stays fixed.
+Gate readings are unchanged (`d_tick=1000`, `d_ms=500`, `ms_svc=500`, `LA32-MCU-GATE OK`).
 
 ### 6.2 Toolchain
 

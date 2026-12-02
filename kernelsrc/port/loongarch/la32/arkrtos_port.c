@@ -418,6 +418,24 @@ void arkrtos_port_enable_irq(void)
 {
     uint32 mask = LA_CRMD_IE;
 
+    /* **异常内部不允许开中断。** 与 la64/rv32 同一道闸门（来由见
+     * docs/QEMU模拟器移植与验证.md §5.11.3）：LoongArch 的 ERA/PRMD 只有一份、
+     * 没有嵌套栈。在异常处理程序里把 CRMD.IE 打开，节拍进来就是嵌套异常；
+     * 嵌套异常的出口一旦发生任务切换（pending 可能是外层刚置的），外层处理
+     * 程序的 C 栈帧就再也回不去 —— 它那句 `s_in_trap--` 永远执行不到，于是
+     * s_in_trap 永久漏 1。之后**所有**任务上下文的切换请求都被当成「在中断
+     * 里」而只置 pending：`arkrtos_task_wait_internal()` 会计好延时、把任务挂
+     * 进延时链，然后立刻返回（0 拍），真正切走要等下一拍节拍在异常出口结算。
+     * 实测症状与 la64 当年一模一样：A 的 500 ms 等待偶发 0 拍就返回
+     * （`d_tick=0`），同一轮里 SVC 读回的毫秒比本地读数大 500 ms。
+     *
+     * 异常返回时 PRMD.PIE 会按被打断时的状态恢复，该开的中断由 ertn 负责
+     * 开：这里什么都不做才是对的。 */
+    if(s_in_trap != 0u)
+    {
+        return;
+    }
+
     __asm__ volatile("csrxchg %0, %0, 0x0" : "+r"(mask) : : "memory");
 }
 
