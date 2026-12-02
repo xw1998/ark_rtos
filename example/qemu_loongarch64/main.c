@@ -54,6 +54,9 @@
 #include "arkrtos_fs.h"
 #include "arkrtos_vfs.h"
 #include "arkrtos_elf.h"       /* ARKRTOS_USE_ELF：ELF64 装载器（M1） */
+#if (ARKRTOS_USE_ARKVM == 1)
+#include "hello_arkvm_blob.h"   /* 编进镜像的 .arkvm 示例（USE_ARKVM=1 才有） */
+#endif
 #include "drvblk.h"
 #include "arkrtos_softbus_line.h"  /* 软总线物理线（第二条 UART，默认关时空头） */
 #if (ARKRTOS_USE_LWIP == 1)
@@ -722,6 +725,30 @@ static void task_fs(void)
         }
         ARKRTOS_CONSOLE_PRINTF("\n");
     }
+
+#if (ARKRTOS_USE_ARKVM == 1)
+    /* ---- 3b3) .arkvm 示例落进 ramfs ----
+     * QEMU 没有宿主文件注入通道，数组是把文件送到板子上的手段；
+     * `vm run /mnt/ram/hello.arkvm` 读的还是 VFS 里的这个文件。
+     * 路径必须带 `.arkvm` 后缀：本板的 ELF 演示（见 elf_demo.c）用的是
+     * `/mnt/ram/hello`，同名会把 6392 B 的 ELF 覆盖到 VM 镜像上
+     * （实测：`[VM] not a valid .arkvm (rc=-2, 6392 B)`）。
+     * 与 rv32 档共用同一份 hello.arkvm：LA64 上跑出同样的 guest 输出，
+     * 才是「一次编译、到处运行」的现场证据。 */
+    if(ok != 0u)
+    {
+        rc = arkrtos_vfs_write_file("/mnt/ram/hello.arkvm",
+                                    (const uint8 *)ark_example_hello_arkvm,
+                                    (uint32)ARK_EXAMPLE_HELLO_ARKVM_LEN);
+        ARKRTOS_CONSOLE_PRINTF("[ARKVM] write hello rc=%lu bytes=%lu\n",
+                               (unsigned long)((uint32)rc),
+                               (unsigned long)((uint32)ARK_EXAMPLE_HELLO_ARKVM_LEN));
+        if(rc != 0)
+        {
+            ok = 0u;
+        }
+    }
+#endif
 
     /* ---- 3c) 列目录 + 读 procfs ---- */
     if(ok != 0u)

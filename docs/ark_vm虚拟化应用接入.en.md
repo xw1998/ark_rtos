@@ -57,6 +57,7 @@ python tools/kconfig/genconfig.py --defconfig config/arkrtos_defconfig \
 | `kernelsrc/shell/arkrtos_shell.c` | registers the `vm` command (`need` estimate +1) |
 | `example/qemu_riscv32/{Makefile,main.c}` | `USE_ARKVM=1` switch, `.arkvm`→C array blob rule, demo that writes the sample image into ramfs |
 | `example/qemu_riscv32/arkvm/hello.arkvm` | sample container (9 608 B), checked in so builds do not depend on the ark_vm repo |
+| `example/qemu_loongarch64/{Makefile,main.c}` | same `USE_ARKVM` switch wired into the LoongArch64 target; it **shares the very same `hello.arkvm`** as rv32 (`.arkvm` is architecture-independent — that is exactly what this proves) |
 
 `arkrtos_arkvm.c` is entirely wrapped in `#if (ARKRTOS_USE_ARKVM == 1)`; the disabled
 build gets an empty translation unit.
@@ -123,13 +124,55 @@ Three negative controls:
 After a normal exit the slot is released (`vm list` / `vm stat` return to the empty
 state) and the task deletes itself — no zombie VM tasks are left behind.
 
+On QEMU `qemu_loongarch64` (virt, lp64d) with `USE_ARKVM=1`, using the path
+`/mnt/ram/hello.arkvm` (reason below):
+
+```text
+[ARKVM] write hello rc=0 bytes=9608
+ark@arkrtos:~$ vm list
+  no VM instance running (limit 1)
+ark@arkrtos:~$ vm run /mnt/ram/hello.arkvm
+[VM] running /mnt/ram/hello.arkvm as task 11, 9480 B image, 20480 B arena
+hello, ark_vm
+[VM] exit 0
+TASK:4739 task 11 exits (self kill)
+ark@arkrtos:~$ vm list
+  no VM instance running (limit 1)
+ark@arkrtos:~$ vm stat
+vm stat: nothing running
+ark@arkrtos:~$ vm run
+usage: vm run <path.arkvm> [args...]
+```
+
+Line-by-line against rv32: the **task id (11 vs 7) and the path** differ per platform;
+everything else (`9480 B image, 20480 B arena`, `hello, ark_vm`, `[VM] exit 0`, the
+`TASK:<tick> task <id> exits (self kill)` shape and all three negative controls) is
+identical. In captured logs `hello, ark_vm` often lands on the same line as the shell
+prompt (`ark@arkrtos:~$ hello, ark_vm`) — that is interactive tty echo interleaving, not
+an output difference.
+
+**One trap found on LA64**: that board's existing ELF demo (`elf_demo.c`) writes a
+6 392 B ELF to `/mnt/ram/hello`, the same name as the VM sample. After the ELF overwrote
+the image, `vm run /mnt/ram/hello` reported `[VM] not a valid .arkvm (rc=-2, 6392 B)`.
+The LA64 profile therefore lands the image at `/mnt/ram/hello.arkvm` instead of touching
+someone else's ELF demo; a temporary read-back probe confirmed the 9 608 B written at
+boot reads back intact (`first_bad=4294967295 bad=0`).
+
 ## 6. Building
 
 ```bash
 # full-feature profile (ELF / mini / softbus etc. also enabled)
 make -f example/qemu_riscv32/Makefile USE_ARKVM=1 -j8
 make -f example/qemu_riscv32/Makefile USE_ARKVM=1 run
+
+# LoongArch64 target (same hello.arkvm, proving cross-architecture)
+make -f example/qemu_loongarch64/Makefile USE_ARKVM=1 -j8
 ```
+
+In `example/qemu_loongarch64/Makefile` the conditional block must come **after** the
+`:=` definitions of `SRCS_C` and `INCLUDES` — those are immediate assignments, so any
+earlier `+=` is silently overwritten (hit once during implementation; it showed up as
+missing symbols at link time).
 
 With `USE_ARKVM=1` the Makefile does three things: adds `-Ikernelsrc/components/arkvm`,
 appends the two sources to `SRCS_C`, and makes `main.o` depend on the `.arkvm` blob header.
@@ -174,7 +217,8 @@ in the above sense: **no difference except the build timestamp**.
 
 | Item | Status |
 |---|---|
-| Byte-identical output on `qemu_loongarch64` | **untested**: that target does not wire `USE_ARKVM` yet |
+| Matching output on `qemu_loongarch64` | **verified**: with `USE_ARKVM=1` it produces the same guest output (`hello, ark_vm` / `[VM] exit 0`) and the same three negative controls; the only differences are the task id and the image path (`/mnt/ram/hello.arkvm`). A byte-level diff must exclude those two plus `__DATE__`/`__TIME__` |
+| `qemu_loongarch64` still builds with the feature off (`USE_ARKVM=0`) | **verified**: clean build passes, `arkvm` sources stay out of the compile |
 | F427 / F401 hardware (including the 16 KB arena profile) | **untested**: no boards at hand |
 | 100 start/stop cycles without stack/arena leaks | **not done**: only one cycle plus the empty-state check this round |
 | Full 131-item `ci_gate` | **not run**: only a local build and the QEMU readings this round |

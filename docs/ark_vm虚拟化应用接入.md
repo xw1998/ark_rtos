@@ -54,6 +54,7 @@ python tools/kconfig/genconfig.py --defconfig config/arkrtos_defconfig \
 | `kernelsrc/shell/arkrtos_shell.c` | 注册一条 `vm` 命令（`need` 估算同步 +1） |
 | `example/qemu_riscv32/{Makefile,main.c}` | `USE_ARKVM=1` 开关、`.arkvm` → C 数组的 blob 规则、启动时把示例写进 ramfs |
 | `example/qemu_riscv32/arkvm/hello.arkvm` | 示例容器（9 608 B），入库，构建不依赖 ark_vm 仓库在场 |
+| `example/qemu_loongarch64/{Makefile,main.c}` | 同一个 `USE_ARKVM` 开关接到 LoongArch64 档；与 rv32 **共用同一份 `hello.arkvm`**（`.arkvm` 是跨架构的，这正是要证的东西） |
 
 整个 `arkrtos_arkvm.c` 被 `#if (ARKRTOS_USE_ARKVM == 1)` 包住，关闭档是一个空 TU。
 
@@ -117,13 +118,52 @@ vm stat: nothing running
 正常退出后槽位释放（`vm list` / `vm stat` 回到空态），任务也自删，
 没有留一个"僵尸 VM 任务"。
 
+QEMU `qemu_loongarch64`（virt, lp64d）实跑，`USE_ARKVM=1`，镜像路径换成
+`/mnt/ram/hello.arkvm`（原因见下）：
+
+```text
+[ARKVM] write hello rc=0 bytes=9608
+ark@arkrtos:~$ vm list
+  no VM instance running (limit 1)
+ark@arkrtos:~$ vm run /mnt/ram/hello.arkvm
+[VM] running /mnt/ram/hello.arkvm as task 11, 9480 B image, 20480 B arena
+hello, ark_vm
+[VM] exit 0
+TASK:4739 task 11 exits (self kill)
+ark@arkrtos:~$ vm list
+  no VM instance running (limit 1)
+ark@arkrtos:~$ vm stat
+vm stat: nothing running
+ark@arkrtos:~$ vm run
+usage: vm run <path.arkvm> [args...]
+```
+
+与 rv32 逐行比对：`[VM] running …` 的**任务 id（11 vs 7）与路径**因平台而异，
+其余（`9480 B image, 20480 B arena`、`hello, ark_vm`、`[VM] exit 0`、
+`TASK:<tick> task <id> exits (self kill)` 的形态、三条负对照原文）完全一致。
+注意抓取日志里 `hello, ark_vm` 常与 shell 提示符出现在同一行
+（`ark@arkrtos:~$ hello, ark_vm`）——那是交互式 tty 回显交错，不是输出差异。
+
+**LA64 上踩到的一个坑**：该板既有 ELF 演示（`elf_demo.c`）往 `/mnt/ram/hello`
+写 6 392 B 的 ELF，与 VM 示例同名。先写 `.arkvm` 再被 ELF 覆盖后，
+`vm run /mnt/ram/hello` 报 `[VM] not a valid .arkvm (rc=-2, 6392 B)`。
+处理方式是 LA64 档把镜像落到 `/mnt/ram/hello.arkvm`，不去改别人的 ELF 演示；
+已用临时回读诊断确认 boot 时写后立即读 9 608 B 全对（`first_bad=4294967295 bad=0`）。
+
 ## 6. 构建
 
 ```bash
 # 全功能档（同时开了 ELF / mini / 软总线等）
 make -f example/qemu_riscv32/Makefile USE_ARKVM=1 -j8
 make -f example/qemu_riscv32/Makefile USE_ARKVM=1 run
+
+# LoongArch64 档（同一份 hello.arkvm，验证跨架构）
+make -f example/qemu_loongarch64/Makefile USE_ARKVM=1 -j8
 ```
+
+`example/qemu_loongarch64/Makefile` 的追加块必须放在 `SRCS_C` / `INCLUDES`
+的 `:=` 定义**之后**——这两处是立即赋值，之前 `+=` 的内容会被整体覆盖
+（实现时踩过一次，表现为链接期凭空少符号）。
 
 `USE_ARKVM=1` 时 Makefile 做三件事：加 `-Ikernelsrc/components/arkvm`、
 把两个源文件追加到 `SRCS_C`、给 `main.o` 挂上 `.arkvm` blob 头依赖。
@@ -165,7 +205,8 @@ MinGW make 3.82 对"没有 shell 元字符"的命令走 CreateProcess 快路径�
 
 | 项 | 状态 |
 |---|---|
-| `qemu_loongarch64` 上输出逐字节一致 | **未测**：该目标尚未接 `USE_ARKVM` |
+| `qemu_loongarch64` 上输出一致 | **已验**：`USE_ARKVM=1` 实跑得到同一份 guest 输出（`hello, ark_vm` / `[VM] exit 0`）与三条负对照；差异只有任务 id 与镜像路径（`/mnt/ram/hello.arkvm`）。逐字节比对需剔除这两项与 `__DATE__/__TIME__` |
+| `qemu_loongarch64` 关闭档（`USE_ARKVM=0`）仍可构建 | **已验**：干净构建通过，`arkvm` 源不进编译 |
 | F427 / F401 实机（含 16 KB arena 档） | **未测**：手边无板 |
 | 100 次启停无栈/arena 泄漏 | **未做**：本轮只做了单次启停与空态核对 |
 | `ci_gate` 131 项全量门禁 | **未跑**：本轮只跑局部构建 + QEMU 取证 |

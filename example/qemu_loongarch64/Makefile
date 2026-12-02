@@ -33,6 +33,16 @@ USE_CPP       ?= 0
 CPP_HEAP      ?= 4096
 CPP_ATEXITMAX ?= 8
 
+# ark_vm 虚拟化应用（RV32I 解释器）：默认关，关档时下面的变量全为空、
+# components/arkvm 不进编译，镜像与改动前逐字节一致（除构建时间戳）。
+# 用法：make -f example/qemu_loongarch64/Makefile USE_ARKVM=1
+# 与 rv32 档共用同一份 hello.arkvm（.arkvm 是跨架构的，这正是要证的）。
+USE_ARKVM ?= 0
+ARKVM_FLAGS :=
+ifeq ($(USE_ARKVM),1)
+ARKVM_FLAGS := -DARKRTOS_USE_ARKVM=1 -DARKRTOS_ARKVM_SHELL=1
+endif
+
 ARCH_FLAGS := -march=loongarch64 -mabi=lp64d -mstrict-align
 
 BUILD := build/qemu_loongarch64
@@ -140,14 +150,14 @@ CFLAGS := $(ARCH_FLAGS) -g -O2 -ffreestanding -fno-common -nostdlib -nostartfile
           -DLFS_NO_MALLOC -DLFS_NO_ASSERT -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR \
           -DMDK_TRACE_ENABLE=1 -DMDK_TRACE_BACKEND_BUFF=1 -DMDK_TRACE_CPU_HZ=100000000u \
           $(ARK_BUS_FLAGS) -DARKRTOS_SIGN_KEY_LOCAL=1 $(ARK_AUTH_FLAGS) \
-          $(WIN_VA_DEF) $(EXTRA_CFLAGS)$(CPP_FLAGS)
+          $(WIN_VA_DEF) $(EXTRA_CFLAGS)$(CPP_FLAGS) $(ARKVM_FLAGS)
 # 汇编走预处理器（.S 的大写后缀已经打开了 cpp），所以板级宏在 .S 里也可见 ——
 # 按需缺页要按开关决定「refill 入口是否保存通用寄存器」，只能这样做。
 # 「默认关时体积与行为零变化」已经实测过：把构建时间戳固定（SOURCE_DATE_EPOCH），
 # 关掉这一档之后与改动前的镜像**逐字节相同**（测试只比剔除调试信息后的镜像，
 # 因为 DWARF 行表会随源文件改动而变化）。这条 -include 本身不改任何默认档代码。
 ASFLAGS := $(ARCH_FLAGS) -g -DARKRTOS_BOARD_CONFIG='"arkrtos_board_config.h"' \
-           -include arkrtos_board_config.h $(WIN_VA_DEF) $(EXTRA_CFLAGS)
+           -include arkrtos_board_config.h $(WIN_VA_DEF) $(EXTRA_CFLAGS) $(ARKVM_FLAGS)
 
 # 通配全部内核源，再剔除本平台没有任何介质/驱动依赖的模块：
 # 它们即使功能开关为 0 也在文件头无条件包含硬件头（drvflash.h / lfs.h），
@@ -213,6 +223,23 @@ SRCS_C := $(KERNEL_SRCS) \
 	example/qemu_loongarch64/elf_demo.c \
 	example/qemu_loongarch64/mod_demo.c \
 	example/qemu_loongarch64/libc_shim.c
+
+# ark_vm：源表与头路径必须在 SRCS_C / INCLUDES 定义之后再追加 —— 上面那两处是
+# `:=`，在这之前 += 的会被整体覆盖（实现时踩过一次，表现为链接期凭空少符号）。
+ifeq ($(USE_ARKVM),1)
+INCLUDES += -Ikernelsrc/components/arkvm
+SRCS_C += kernelsrc/components/arkvm/arkrtos_arkvm.c \
+          kernelsrc/components/arkvm/arkvm_amalgam.c
+ARKVM_IMG  := example/qemu_riscv32/arkvm/hello.arkvm
+ARKVM_BLOB := $(BUILD)/hello_arkvm_blob.h
+# 末尾分号必需：MinGW make 3.82 对无 shell 元字符的命令走 CreateProcess 快路径，
+# 本机 python 在含非 ASCII 字符的目录里时快路径定位不到，交给 sh 才按 PATH 解析。
+$(ARKVM_BLOB): $(ARKVM_IMG) example/qemu_loongarch64/elf_blob.py
+	@mkdir -p $(BUILD)
+	python example/qemu_loongarch64/elf_blob.py --input $(ARKVM_IMG) \
+	       --output $@ --name ark_example_hello_arkvm ;
+$(BUILD)/example/qemu_loongarch64/main.o: $(ARKVM_BLOB)
+endif
 
 # --- 真实以太网网卡（virtio-net over PCI，默认关）--------------------------
 # 只有 EXTRA_CFLAGS 里显式写了 ARKRTOS_USE_NET_VIRTIO=1 才把板级驱动与 lwIP
