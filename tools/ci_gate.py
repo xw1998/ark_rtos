@@ -3506,15 +3506,20 @@ def check_linux_abi_host():
       * reset: fd/pipe/signal tables cleared, the caller's context is the
         caller's business (reset does not touch registers).
 
-    Host is 32-bit MinGW (ILP32, unsigned long == 4 bytes). Three things
-    this check explicitly does not claim to prove:
+    Host is 32-bit MinGW (ILP32, unsigned long == 4 bytes), which is also
+    why both layouts of the signal structures get exercised here: the
+    default tiers build the ILP32 shape (16-byte header, 232-byte
+    ucontext, 84-byte ARM sigcontext, 20-byte ARM struct sigaction), and
+    the linuxabi64 tier builds with -DARKRTOS_LX_ABI_FORCE64=1 to lay the
+    same fields out at the LP64 offsets (32-byte header, 432-byte
+    ucontext) so a wrong offset in either shape fails on the host. Two
+    things this check explicitly does not claim to prove:
       1) the user window is simulated (copy_from_user/to_user are stubs),
          so the real paging backend's window test is not exercised;
-      2) the 64-bit signal-frame layout (32-byte header, payload at 32) is
-         not reproduced here -- only the 32-bit shape (16-byte header);
-      3) a >4GB user address cannot be expressed, so argv slots are read
-         as 8-byte slots with the high half forced to zero.
-    The QEMU LoongArch64 run in linux-abi covers (1) and (2).
+      2) a >4GB user address cannot be expressed, so argv slots are read
+         as 8-byte slots with the high half forced to zero (and the
+         FORCE64 tier's 8-byte writes only carry the low half).
+    The QEMU LoongArch64 run in linux-abi covers (1) with real registers.
 
     The FUTEX tier (-DARKRTOS_USE_LINUX_FUTEX=1) drives all six futex ops
     (WAIT / WAKE / REQUEUE / CMP_REQUEUE / WAIT_BITSET / WAKE_BITSET, plus
@@ -3563,15 +3568,15 @@ def check_linux_abi_host():
     picks = {}
     for case in CASES:
         name, test, mods, defs, markers, incs, _argv = _case(case)
-        if name in ("linuxabi", "linuxabioff", "linuxabifutex",
-                    "linuxabiselect", "linuxabisocket",
+        if name in ("linuxabi", "linuxabi64", "linuxabioff",
+                    "linuxabifutex", "linuxabiselect", "linuxabisocket",
                     "linuxabiarm", "linuxabiarmfilemap"):
             extra = case[5] if len(case) > 5 else {}
             picks[name] = (test, mods, defs, incs, markers,
                            list(extra.get("link", [])),
                            list(extra.get("ldflags", [])))
-    for name in ("linuxabi", "linuxabioff", "linuxabifutex",
-                 "linuxabiselect", "linuxabisocket",
+    for name in ("linuxabi", "linuxabi64", "linuxabioff",
+                 "linuxabifutex", "linuxabiselect", "linuxabisocket",
                  "linuxabiarm", "linuxabiarmfilemap"):
         if name not in picks:
             fail("linux-abi-host",
@@ -3580,8 +3585,8 @@ def check_linux_abi_host():
 
     with TempDir() as td:
         lines = []
-        for name in ("linuxabi", "linuxabioff", "linuxabifutex",
-                     "linuxabiselect", "linuxabisocket",
+        for name in ("linuxabi", "linuxabi64", "linuxabioff",
+                     "linuxabifutex", "linuxabiselect", "linuxabisocket",
                      "linuxabiarm", "linuxabiarmfilemap"):
             test, mods, defs, incs, markers, link, ldflags = picks[name]
             exe = os.path.join(td, name + (".exe" if os.name == "nt" else ""))

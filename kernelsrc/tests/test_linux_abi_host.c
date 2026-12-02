@@ -339,12 +339,53 @@ int main(void)
 /* 宿主上 magic 被截成 32 位：0x53494746524D4532 & 0xFFFFFFFF。 */
 #define T_SIGFRAME_MAGIC32  (0x524D4532u)
 #define T_FRAME_BYTES       (256u)
-/* U-31：帧 = 头（4 个字，32 位宿主上 16 字节）+ siginfo 128 + ucontext 432
- * + 快照。头的字节数按字宽算，siginfo/ucontext 从它后面开始。 */
+/* U-31：帧 = 头（4 个字，32 位宿主上 16 字节）+ siginfo 128 + ucontext
+ * + 快照。头的字节数按字宽算，siginfo/ucontext 从它后面开始。
+ *
+ * ucontext 的字节数与内部偏移跟着**指针宽度**走，与
+ * kernelsrc/src/arkrtos_linux_abi.c 的 LX_ABI_ILP32 同一判据：
+ *   - ILP32（本宿主就是 32 位 MinGW）：232 字节，sigcontext 84 字节，
+ *     `long` 字段 4 字节 ⇒ si_pid@12 / si_fd@16 / ss_flags@12 / pc@92；
+ *   - LP64（LA64）：432 字节，si_pid@16 / si_fd@24 / ss_flags@24 / pc@168。
+ * 判据在这里是第二份，靠下面信号用例里「reserve_bytes == T_FRAME_TOTAL」
+ * 与内核读数互锁：哪边算错，帧长断言立刻红。 */
+#if (defined(ARKRTOS_LX_ABI_FORCE32) && (ARKRTOS_LX_ABI_FORCE32 == 1))
+#define T_ABI_ILP32         (1)
+#elif (defined(ARKRTOS_LX_ABI_FORCE64) && (ARKRTOS_LX_ABI_FORCE64 == 1))
+#define T_ABI_ILP32         (0)
+#elif (defined(__SIZEOF_POINTER__) && (__SIZEOF_POINTER__ == 4))
+#define T_ABI_ILP32         (1)
+#else
+#define T_ABI_ILP32         (0)
+#endif
 #define T_HDR_BYTES         (4u * (unsigned)sizeof(unsigned long))
 #define T_SI_OFF            (T_HDR_BYTES)
 #define T_UC_OFF            (T_SI_OFF + 128u)
-#define T_FIX_OFF           (T_UC_OFF + 432u)
+#if (T_ABI_ILP32 == 1)
+#define T_UC_BYTES          (232u)
+#define T_SI_PID            (12u)
+#define T_SI_UID            (16u)
+#define T_SI_BAND           (12u)
+#define T_SI_FD             (16u)
+#define T_UC_SS_FLAGS       (12u)
+#define T_UC_MC_SP          (84u)   /* sigcontext.arm_sp */
+#define T_UC_MC_PC          (92u)   /* sigcontext.arm_pc */
+#define T_UC_SIGMASK        (104u)
+/* ILP32 的寄存器槽是 4 字节（ARM EABI 的 sigcontext 就这么多）。 */
+#define T_UC_GET_PTR(off)   ((unsigned long)u_get32(off))
+#else
+#define T_UC_BYTES          (432u)
+#define T_SI_PID            (16u)
+#define T_SI_UID            (20u)
+#define T_SI_BAND           (16u)
+#define T_SI_FD             (24u)
+#define T_UC_SS_FLAGS       (24u)
+#define T_UC_MC_SP          (176u + 3u * 8u)    /* regs[3] = sp */
+#define T_UC_MC_PC          (168u)
+#define T_UC_SIGMASK        (40u)
+#define T_UC_GET_PTR(off)   ((unsigned long)u_get64(off))
+#endif
+#define T_FIX_OFF           (T_UC_OFF + T_UC_BYTES)
 #define T_FRAME_TOTAL       (T_FIX_OFF + T_FRAME_BYTES)
 
 /* 用户内存里的固定偏移（都在窗口内，离堆区很远）。 */
@@ -1501,6 +1542,21 @@ static int32 sig_install_act(t_ctx *c, uint32 sig, unsigned long handler,
 }
 
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
+
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+/* ARM EABI 的 `struct sigaction`：{ handler(4), sa_mask(8), sa_flags(4),
+ * sa_restorer(4) }，共 20 字节 —— 掩码排在 flags **前面**。内核侧按这套
+ * 偏移读写（`LX_ACT_*`），这里按同样的形状喂料，才能验出「读错一个字」。 */
+static void arm_sig_put_act(unsigned long handler, unsigned long mask,
+                            unsigned long flags, unsigned long restorer)
+{
+    u_put32(T_ACT_OFF + 0u,  (uint32)handler);
+    u_put32(T_ACT_OFF + 4u,  (uint32)mask);
+    u_put32(T_ACT_OFF + 8u,  0u);           /* sa_mask 的高 4 字节 */
+    u_put32(T_ACT_OFF + 12u, (uint32)flags);
+    u_put32(T_ACT_OFF + 16u, (uint32)restorer);
+}
+#endif /* ARKRTOS_LINUX_ABI_ARM_EABI == 1 */
 
 /* ------------------------------------------------------------------ */
 
@@ -8006,15 +8062,16 @@ static void t_siginfo(t_ctx *c)
     ck_u(u_get32(T_FSP_OFF + T_SI_OFF + 0u), 10u, "si_signo = 10");
     ck_u(u_get32(T_FSP_OFF + T_SI_OFF + 4u), 0u, "si_errno = 0");
     ck_u(u_get32(T_FSP_OFF + T_SI_OFF + 8u), 0u, "si_code = SI_USER（kill）");
-    ck_u(u_get32(T_FSP_OFF + T_SI_OFF + 16u), 7u, "si_pid = 发送者任务号");
-    ck_u(u_get32(T_FSP_OFF + T_SI_OFF + 20u), 0u, "si_uid = 0（本层无 uid）");
-    ck_u(u_get32(T_FSP_OFF + T_UC_OFF + 40u), 1u << 9u,
+    ck_u(u_get32(T_FSP_OFF + T_SI_OFF + T_SI_PID), 7u,
+         "si_pid = 发送者任务号");
+    ck_u(u_get32(T_FSP_OFF + T_SI_OFF + T_SI_UID), 0u, "si_uid = 0（本层无 uid）");
+    ck_u(u_get32(T_FSP_OFF + T_UC_OFF + T_UC_SIGMASK), 1u << 9u,
          "uc_sigmask 含本信号位");
-    ck_u((unsigned long)u_get64(T_FSP_OFF + T_UC_OFF + 168u), 0x1234UL,
+    ck_u(T_UC_GET_PTR(T_FSP_OFF + T_UC_OFF + T_UC_MC_PC), 0x1234UL,
          "mcontext.pc = 被打断的 pc");
-    ck_u((unsigned long)u_get64(T_FSP_OFF + T_UC_OFF + 176u + 3u * 8u),
-         0x5000UL, "mcontext.regs[3] = 被打断的 sp");
-    ck_u(u_get32(T_FSP_OFF + T_UC_OFF + 24u), 2u,
+    ck_u(T_UC_GET_PTR(T_FSP_OFF + T_UC_OFF + T_UC_MC_SP),
+         0x5000UL, "mcontext.sp = 被打断的 sp");
+    ck_u(u_get32(T_FSP_OFF + T_UC_OFF + T_UC_SS_FLAGS), 2u,
          "uc_stack.ss_flags = SS_DISABLE（无 altstack）");
 
     /* --- 2) 没装 SA_SIGINFO：a1/a2 保持原值，帧里的 siginfo 仍存在 --- */
@@ -8038,7 +8095,8 @@ static void t_siginfo(t_ctx *c)
     ck_u(c->ret, 10u, "tkill 投递");
     ck_u(u_get32(T_FSP_OFF + T_SI_OFF + 8u), 0xFFFFFFFAu,
          "si_code = SI_TKILL(-6)");
-    ck_u(u_get32(T_FSP_OFF + T_SI_OFF + 16u), 7u, "si_pid = 发送者任务号");
+    ck_u(u_get32(T_FSP_OFF + T_SI_OFF + T_SI_PID), 7u,
+         "si_pid = 发送者任务号");
 
     /* --- 4) SIGPIPE（读端全关）走 SI_USER --- */
     fresh(c);
@@ -8056,7 +8114,8 @@ static void t_siginfo(t_ctx *c)
     ck_u(u_get32(T_FSP_OFF + T_SI_OFF + 0u), 13u, "si_signo = 13");
     ck_u(u_get32(T_FSP_OFF + T_SI_OFF + 8u), 0u,
          "si_code = SI_USER（内核代发）");
-    ck_u(u_get32(T_FSP_OFF + T_SI_OFF + 16u), 7u, "si_pid = 自身进程号");
+    ck_u(u_get32(T_FSP_OFF + T_SI_OFF + T_SI_PID), 7u,
+         "si_pid = 自身进程号");
     (void)call(c, T_NR_CLOSE, (unsigned long)wr, 0UL, 0UL, 0UL);
 
 #if (ARKRTOS_USE_LINUX_SIGIO == 1)
@@ -8079,9 +8138,10 @@ static void t_siginfo(t_ctx *c)
     ck_u(u_get32(T_FSP_OFF + T_SI_OFF + 0u), 29u, "si_signo = 29");
     ck_u(u_get32(T_FSP_OFF + T_SI_OFF + 8u), 1u,
          "si_code = POLL_IN（_sigpoll）");
-    ck_u(u_get32(T_FSP_OFF + T_SI_OFF + 16u), 0x41u,
+    ck_u(u_get32(T_FSP_OFF + T_SI_OFF + T_SI_BAND), 0x41u,
          "si_band = POLLIN|POLLRDNORM");
-    ck_u(u_get32(T_FSP_OFF + T_SI_OFF + 24u), (uint32)rd, "si_fd = 读端号");
+    ck_u(u_get32(T_FSP_OFF + T_SI_OFF + T_SI_FD), (uint32)rd,
+         "si_fd = 读端号");
     (void)call(c, T_NR_CLOSE, (unsigned long)wr, 0UL, 0UL, 0UL);
     (void)call(c, T_NR_CLOSE, (unsigned long)rd, 0UL, 0UL, 0UL);
 #endif
@@ -10170,6 +10230,37 @@ static void t_arm_nr(t_ctx *c)
         }
     }
     ck(seen == 1u, "ARM 直方图记到硬件号 20（getpid）");
+
+    /* --- ARM `struct sigaction` 的 20 字节布局 ---
+     * 这一节是「ARM 档 rt_sigaction 只能回 -ENOSYS」那条欠账的验收：字段顺序
+     * 与 asm-generic 不同（掩码在 flags 前），读错一个字要么装上一个空动作、
+     * 要么把 restorer 读成 0 而误拒。三个方向都钉住：装进去（返回 0）、
+     * 读回来（每个字段都在它该在的偏移）、越界探针（只写 20 字节）。 */
+    fresh(c);
+    arm_sig_put_act(T_HANDLER, 1UL << 28, T_SA_SIGINFO, T_RESTORER);
+    (void)call(c, A_NR_RT_SIGACTION, 29UL, u_ptr(T_ACT_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "ARM rt_sigaction(174) 按 20 字节布局装入 SIGIO");
+
+    u_put32(T_OLD_OFF + 20u, 0xDEADBEEFu);      /* 越界写探针 */
+    (void)call(c, A_NR_RT_SIGACTION, 29UL, 0UL, u_ptr(T_OLD_OFF),
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "ARM rt_sigaction(174) 读回旧动作");
+    ck_u(u_get32(T_OLD_OFF + 0u), (uint32)T_HANDLER,
+         "ARM sa_handler 在偏移 0");
+    ck_u(u_get32(T_OLD_OFF + 4u), 1u << 28u, "ARM sa_mask 在偏移 4");
+    ck_u(u_get32(T_OLD_OFF + 8u), 0u, "ARM sa_mask 高 4 字节写 0");
+    ck_u(u_get32(T_OLD_OFF + 12u), T_SA_SIGINFO, "ARM sa_flags 在偏移 12");
+    ck_u(u_get32(T_OLD_OFF + 16u), (uint32)T_RESTORER,
+         "ARM sa_restorer 在偏移 16");
+    ck_u(u_get32(T_OLD_OFF + 20u), 0xDEADBEEFu, "ARM 读回只写 20 字节");
+
+    /* 反证：restorer 落在偏移 16，清掉它必须 -EINVAL；若内核按 asm-generic
+     * 的顺序去偏移 16 读 flags，这条会返回 0（flags=0 不是 restorer）。 */
+    arm_sig_put_act(T_HANDLER, 0UL, 0UL, 0UL);
+    (void)call(c, A_NR_RT_SIGACTION, 29UL, u_ptr(T_ACT_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, -T_EINVAL, "ARM restorer 在偏移 16：为空则拒");
 }
 
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI == 1 */

@@ -674,18 +674,30 @@ static uint32 lx_nr_norm(uint32 nr)
  * 端口报出比它还大的帧时**不投递**并把 pending 位留着，绝不截断快照。 */
 #define LX_SIGFRAME_MAX_WORDS       (130u)
 
-/* U-31：帧里头的后面跟着两块真 ABI 结构——`siginfo_t`（128 字节，LP64）与
- * `ucontext_t`（本层按 LA64 的 432 字节形状铺）。handler 的第二个、第三个
- * 参数分别指向它们，`&frame->info` / `&frame->uc` 的地址就是
- * 「帧基址 + 32」与「帧基址 + 160」，与 Linux 的 rt_sigframe 一致。
+/* U-31：帧里头的后面跟着两块真 ABI 结构——`siginfo_t`（128 字节）与
+ * `ucontext_t`。handler 的第二个、第三个参数分别指向它们，
+ * `&frame->info` / `&frame->uc` 的地址就是「帧基址 + 头长」与
+ * 「帧基址 + 头长 + 128」，与 Linux 的 rt_sigframe 一致。
  *
  * 只填本层真知道的字段：`si_signo` / `si_errno` / `si_code`，`_kill` 情形
  * 的 `si_pid` / `si_uid`，`_sigpoll`（SIGIO）情形的 `si_band` / `si_fd`；
- * `ucontext` 里填 `uc_sigmask` 与 `uc_mcontext` 的 pc / ra / tp / sp。
- * 其余字段（浮点现场、altstack、uc_link）如实是 0，理由写在已知限制里 ——
- * 不编造读不出来的寄存器值。 */
+ * `ucontext` 里填 `uc_sigmask` 与 `uc_mcontext` 的 pc / lr / sp（LA64 还有
+ * tp）。其余字段（浮点现场、altstack、uc_link）如实是 0，理由写在已知限制
+ * 里 —— 不编造读不出来的寄存器值。
+ *
+ * 两块结构有两种布局，选哪种只看**指针宽度**（结构里所有指针/长整型字段都
+ * 跟着它走），不看「哪个端口」：
+ *   - ILP32（32 位端口、32 位宿主）：siginfo 的 _kill 在 12/16、_sigpoll 在
+ *     12/16；ucontext 232 字节 = flags@0 / link@4 / stack@8（ss_sp、ss_flags、
+ *     ss_size）/ sigcontext@20（84 字节：trapno@20 err@24 oldmask@28
+ *     r0..r10@32..72 fp@76 ip@80 sp@84 lr@88 pc@92 cpsr@96
+ *     fault_address@100）/ sigmask@104。
+ *   - LP64（LA64 与 64 位宿主）：ucontext 432 字节 = flags@0 link@8
+ *     stack@16 sigmask@40 mcontext@168（regs[0..31]，r1=ra r2=tp r3=sp）。
+ * 早先这份代码只按 LP64 铺，32 位端口上 handler 读到的 si_pid 与
+ * uc_mcontext 位置全是错的 —— 那就是「ARM32 sigcontext」这条欠账。 */
 #define LX_SIGINFO_BYTES            (128u)
-/* 头的字节数随字宽变（LA64 四字 = 32，32 位宿主四字 = 16）：头是按字写的，
+/* 头的字节数随字宽变（LA64 四字 = 32，32 位四字 = 16）：头是按字写的，
  * 所以 siginfo / ucontext 的起点必须由 `sizeof(unsigned long)` 算出来。 */
 #define LX_SIGFRAME_HDR_OFF         ((uint32)LX_SIGFRAME_HDR_WORDS * \
                                      (uint32)sizeof(unsigned long))
@@ -693,17 +705,57 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_SI_OFF_SIGNO             (0u)
 #define LX_SI_OFF_ERRNO             (4u)
 #define LX_SI_OFF_CODE              (8u)
+
+/* 布局选择：指针宽度 4 字节 ⇒ ILP32。两个开关让宿主把**另一套**布局也编
+ * 一遍（宿主是 32 位 MinGW，默认只能造 ILP32 读数）：
+ *   - `ARKRTOS_LX_ABI_FORCE32=1`：64 位宿主上强行按 32 位布局；
+ *   - `ARKRTOS_LX_ABI_FORCE64=1`：32 位宿主上强行按 64 位布局（写 8 字节
+ *     字段，高 32 位恒 0，偏移与 LA64 一致）。
+ * 两套偏移都在宿主上被断言过，LA64 的真实寄存器值由 QEMU 那档保证。 */
+#if defined(ARKRTOS_LX_ABI_FORCE32)
+#define LX_ABI_ILP32                (1)
+#elif defined(ARKRTOS_LX_ABI_FORCE64)
+#define LX_ABI_ILP32                (0)
+#elif (defined(__SIZEOF_POINTER__) && (__SIZEOF_POINTER__ == 4))
+#define LX_ABI_ILP32                (1)
+#else
+#define LX_ABI_ILP32                (0)
+#endif
+
+#if (LX_ABI_ILP32 == 1)
+#define LX_SI_OFF_PID               (12u)
+#define LX_SI_OFF_UID               (16u)
+#define LX_SI_OFF_BAND              (12u)
+#define LX_SI_OFF_FD                (16u)
+#else
 #define LX_SI_OFF_PID               (16u)
 #define LX_SI_OFF_UID               (20u)
 #define LX_SI_OFF_BAND              (16u)
 #define LX_SI_OFF_FD                (24u)
+#endif
 #define LX_SI_USER                  (0)     /* SI_USER */
 #define LX_SI_TKILL                 (-6)    /* SI_TKILL */
 #define LX_SI_POLL_IN               (1)     /* POLL_IN：Linux 的 SIGIO 用 band 当 si_code */
 #define LX_SI_BAND_IN               (0x41UL)/* POLLIN | POLLRDNORM */
 
-#define LX_UCONTEXT_BYTES           (432u)
 #define LX_SHDR_UC                  (LX_SHDR_SI + LX_SIGINFO_BYTES)
+#if (LX_ABI_ILP32 == 1)
+/* ARM EABI 的 ucontext_t：232 字节。sigcontext 是 84 字节，紧跟 128 字节的
+ * sigset_t。TP 不在这块结构里（ARM 的线程指针走 CP15 TPIDRURO），所以这里
+ * 没有 MC_REGS 数组，只给三个具名槽。 */
+#define LX_UCONTEXT_BYTES           (232u)
+#define LX_UC_OFF_FLAGS             (0u)
+#define LX_UC_OFF_LINK              (4u)
+#define LX_UC_OFF_STACK_SP          (8u)
+#define LX_UC_OFF_STACK_FLAGS       (12u)
+#define LX_UC_OFF_STACK_SIZE        (16u)
+#define LX_UC_OFF_MCONTEXT          (20u)
+#define LX_UC_OFF_MC_PC             (92u)   /* sigcontext.arm_pc */
+#define LX_UC_OFF_MC_SP             (84u)   /* sigcontext.arm_sp */
+#define LX_UC_OFF_MC_LR             (88u)   /* sigcontext.arm_lr */
+#define LX_UC_OFF_SIGMASK           (104u)  /* 128 字节的 sigset_t */
+#else
+#define LX_UCONTEXT_BYTES           (432u)
 #define LX_UC_OFF_FLAGS             (0u)
 #define LX_UC_OFF_LINK              (8u)
 #define LX_UC_OFF_STACK_SP          (16u)
@@ -713,13 +765,14 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_UC_OFF_MCONTEXT          (168u)
 #define LX_UC_OFF_MC_PC             (168u)
 #define LX_UC_OFF_MC_REGS           (176u)  /* regs[0..31]：r1=ra r2=tp r3=sp */
+#endif
 #define LX_UC_SS_DISABLE            (2u)    /* 没有 altstack：如实报「禁用」 */
 
 /* 固定区 = 头 + siginfo + ucontext；快照跟在这后面，三者都是字节偏移。
  * 缓冲按**字节**算大小：头的字宽与快照的字节数在两种端口上不同，只有按
  * 字节描述才不会在 32 位宿主上把缓冲算小（那样 copy_to_user 会读越界）。 */
 #define LX_SIGFRAME_FIX_OFF         (LX_SHDR_UC + LX_UCONTEXT_BYTES)
-#define LX_SIGFRAME_BUF_BYTES       (LX_SIGFRAME_HDR_WORDS * 8u + \
+#define LX_SIGFRAME_BUF_BYTES       (LX_SIGFRAME_HDR_OFF + \
                                      LX_SIGINFO_BYTES + LX_UCONTEXT_BYTES + \
                                      LX_SIGFRAME_MAX_WORDS * 8u)
 
@@ -3407,16 +3460,65 @@ static uint32 lx_sig_default_stops(uint32 sig)
     return 0u;
 }
 
-/* 装/查动作。用户结构按 UAPI loongarch64 的 32 字节布局读：
- * { handler, flags, restorer, mask(8 B) }，sigsetsize 必须是 8。 */
+/* 用户 `struct sigaction` 的内存布局，两套（sigsetsize 两套都是 8 字节）：
+ *   - asm-generic / loongarch64：{ handler, flags, restorer, mask(8 B) }，
+ *     每个字段一个机器字，LP64 共 32 字节；
+ *   - ARM EABI：{ handler(4), sa_mask(8), sa_flags(4), sa_restorer(4) }，
+ *     共 20 字节 —— **掩码排在 flags 前面**，照 loongarch 的顺序读会把
+ *     掩码当 flags、把 restorer 读成掩码高半。这就是「ARM 档 rt_sigaction
+ *     只能回 -ENOSYS」那条欠账的真身（帧布局是另一半，已在 U-31 补上）。
+ * 本层只建模 32 个信号：ARM 掩码是高 8 字节，这里只读低 4 字节、写回时高
+ * 4 字节写 0，并在 docs/已知限制.md 写明。两套布局都在宿主用例里断言：
+ * ARM 那套由 linuxabiarm 档、LP64 那套由 linuxabi 档与 linuxabi64 档。 */
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+#define LX_ACT_WORD                 (4u)
+#define LX_ACT_BYTES                (20u)
+#define LX_ACT_OFF_HANDLER          (0u)
+#define LX_ACT_OFF_MASK             (4u)
+#define LX_ACT_OFF_FLAGS            (12u)
+#define LX_ACT_OFF_RESTORER         (16u)
+#else
+#define LX_ACT_WORD                 ((uint32)sizeof(unsigned long))
+#define LX_ACT_BYTES                (4u * (uint32)sizeof(unsigned long))
+#define LX_ACT_OFF_HANDLER          (0u)
+#define LX_ACT_OFF_FLAGS            (1u * (uint32)sizeof(unsigned long))
+#define LX_ACT_OFF_RESTORER         (2u * (uint32)sizeof(unsigned long))
+#define LX_ACT_OFF_MASK             (3u * (uint32)sizeof(unsigned long))
+#endif
+
+/* 按小端从字节流里取/放一个 LX_ACT_WORD 宽的字。不用 memcpy 强转是因为
+ * ARM 档下字段之间没有对齐保证（掩码在偏移 4，restorer 在 16）。 */
+static unsigned long lx_act_ld(const uint8 *p)
+{
+    unsigned long v = 0UL;
+    uint32 i;
+
+    for(i = 0u; i < LX_ACT_WORD; i++)
+    {
+        v |= ((unsigned long)p[i]) << (8u * i);
+    }
+    return v;
+}
+
+static void lx_act_st(uint8 *p, unsigned long v)
+{
+    uint32 i;
+
+    for(i = 0u; i < LX_ACT_WORD; i++)
+    {
+        p[i] = (uint8)((v >> (8u * i)) & 0xFFUL);
+    }
+}
+
+/* 装/查动作。用户结构的顺序与字节数按上面的 LX_ACT_* 走。 */
 static int32 lx_rt_sigaction(void *p_ctx)
 {
     uint32 sig   = ARKRTOS_SVC_ARG(p_ctx, 0u);
     unsigned long u_act = ARKRTOS_SVC_ARG(p_ctx, 1u);
     unsigned long u_old = ARKRTOS_SVC_ARG(p_ctx, 2u);
     uint32 setsz = ARKRTOS_SVC_ARG(p_ctx, 3u);
-    unsigned long act[4];
-    unsigned long old[4];
+    uint8 act[LX_ACT_BYTES];
+    uint8 old[LX_ACT_BYTES];
 
     if(setsz != (uint32)LX_SIGSET_BYTES)
     {
@@ -3440,11 +3542,13 @@ static int32 lx_rt_sigaction(void *p_ctx)
     if(u_act != 0UL)
     {
         if(arkrtos_copy_from_user(act, (const void *)(unsigned long)u_act,
-                                  (uint32)sizeof(act)) != 0)
+                                  LX_ACT_BYTES) != 0)
         {
             return -LX_EFAULT;
         }
-        if((act[0] != LX_SIG_DFL) && (act[0] != LX_SIG_IGN) && (act[2] == 0UL))
+        if((lx_act_ld(&act[LX_ACT_OFF_HANDLER]) != LX_SIG_DFL) &&
+           (lx_act_ld(&act[LX_ACT_OFF_HANDLER]) != LX_SIG_IGN) &&
+           (lx_act_ld(&act[LX_ACT_OFF_RESTORER]) == 0UL))
         {
             /* 没有 restorer 就没有「处理完回到哪」：拒绝，不猜一个地址。 */
             s_sig_no_restorer++;
@@ -3454,12 +3558,20 @@ static int32 lx_rt_sigaction(void *p_ctx)
 
     if(u_old != 0UL)
     {
-        old[0] = s_sig[sig].handler;
-        old[1] = s_sig[sig].flags;
-        old[2] = s_sig[sig].restorer;
-        old[3] = s_sig[sig].mask;
+        uint32 i;
+
+        /* 先把整块清零：ARM 的 sa_mask 是 8 字节，本层只建模前 32 个信号，
+         * 高 4 字节如实写 0，而不是把栈上的残留交给用户。 */
+        for(i = 0u; i < LX_ACT_BYTES; i++)
+        {
+            old[i] = 0u;
+        }
+        lx_act_st(&old[LX_ACT_OFF_HANDLER],  s_sig[sig].handler);
+        lx_act_st(&old[LX_ACT_OFF_FLAGS],    s_sig[sig].flags);
+        lx_act_st(&old[LX_ACT_OFF_RESTORER], s_sig[sig].restorer);
+        lx_act_st(&old[LX_ACT_OFF_MASK],     s_sig[sig].mask);
         if(arkrtos_copy_to_user((void *)(unsigned long)u_old, old,
-                                (uint32)sizeof(old)) != 0)
+                                LX_ACT_BYTES) != 0)
         {
             return -LX_EFAULT;
         }
@@ -3467,10 +3579,10 @@ static int32 lx_rt_sigaction(void *p_ctx)
 
     if(u_act != 0UL)
     {
-        s_sig[sig].handler  = act[0];
-        s_sig[sig].flags    = act[1];
-        s_sig[sig].restorer = act[2];
-        s_sig[sig].mask     = act[3];
+        s_sig[sig].handler  = lx_act_ld(&act[LX_ACT_OFF_HANDLER]);
+        s_sig[sig].flags    = lx_act_ld(&act[LX_ACT_OFF_FLAGS]);
+        s_sig[sig].restorer = lx_act_ld(&act[LX_ACT_OFF_RESTORER]);
+        s_sig[sig].mask     = lx_act_ld(&act[LX_ACT_OFF_MASK]);
     }
     return 0;
 }
@@ -3711,7 +3823,12 @@ static void lx_sig_fill_info(uint32 sig)
     lx_sig_wr32(base, LX_SI_OFF_CODE, (uint32)(int32)d->code);
     if((int32)d->code == LX_SI_POLL_IN)
     {
+#if (LX_ABI_ILP32 == 1)
+        /* ILP32 的 si_band 是 `long`，宽 4 字节（LP64 才是 8 字节）。 */
+        lx_sig_wr32(base, LX_SI_OFF_BAND, (uint32)LX_SI_BAND_IN);
+#else
         lx_sig_wr64(base, LX_SI_OFF_BAND, LX_SI_BAND_IN);
+#endif
         lx_sig_wr32(base, LX_SI_OFF_FD, (uint32)d->fd);
     }
     else
@@ -3721,8 +3838,9 @@ static void lx_sig_fill_info(uint32 sig)
     }
 }
 
-/* 铺 ucontext_t（432 字节）：uc_sigmask 是 handler 期间生效的屏蔽字，
- * uc_mcontext 只填本层知道的四个寄存器（pc / ra / tp / sp）。
+/* 铺 ucontext_t（ILP32 232 字节 / LP64 432 字节）：uc_sigmask 是 handler
+ * 期间生效的屏蔽字，uc_mcontext 只填本层知道的寄存器——LA64 是 pc / ra /
+ * tp / sp，ARM EABI 的 sigcontext 没有线程指针槽，只填 pc / lr / sp。
  * 没有 altstack，所以 uc_stack 如实写 SS_DISABLE；uc_link 为 0（Linux 在
  * 主上下文上也是 0）。 */
 static void lx_sig_fill_uc(void *p_ctx, uint32 sig, const lx_sigaction_t *sa)
@@ -3734,6 +3852,24 @@ static void lx_sig_fill_uc(void *p_ctx, uint32 sig, const lx_sigaction_t *sa)
     mask &= ~(lx_sig_bit((uint32)LX_SIGKILL) |
               lx_sig_bit((uint32)LX_SIGSTOP));
 
+#if (LX_ABI_ILP32 == 1)
+    lx_sig_wr32(base, LX_UC_OFF_FLAGS, 0u);
+    lx_sig_wr32(base, LX_UC_OFF_LINK, 0u);
+    lx_sig_wr32(base, LX_UC_OFF_STACK_SP, 0u);
+    lx_sig_wr32(base, LX_UC_OFF_STACK_FLAGS, LX_UC_SS_DISABLE);
+    lx_sig_wr32(base, LX_UC_OFF_STACK_SIZE, 0u);
+    lx_sig_wr32(base, LX_UC_OFF_SIGMASK, mask);
+    lx_sig_wr32(base, LX_UC_OFF_MC_PC,
+                (uint32)(unsigned long)arkrtos_port_svc_user_reg(p_ctx,
+                                                                 LX_UREG_ERA));
+    lx_sig_wr32(base, LX_UC_OFF_MC_LR,
+                (uint32)(unsigned long)arkrtos_port_svc_user_reg(p_ctx,
+                                                                 LX_UREG_RA));
+    lx_sig_wr32(base, LX_UC_OFF_MC_SP,
+                (uint32)(unsigned long)arkrtos_port_svc_user_reg(p_ctx,
+                                                                 LX_UREG_SP));
+    /* TP 没有槽：ARM 的 sigcontext 不带它（见上面 ucontext 布局注释）。 */
+#else
     lx_sig_wr64(base, LX_UC_OFF_FLAGS, 0UL);
     lx_sig_wr64(base, LX_UC_OFF_LINK, 0UL);
     lx_sig_wr64(base, LX_UC_OFF_STACK_SP, 0UL);
@@ -3748,6 +3884,7 @@ static void lx_sig_fill_uc(void *p_ctx, uint32 sig, const lx_sigaction_t *sa)
                 arkrtos_port_svc_user_reg(p_ctx, LX_UREG_TP));
     lx_sig_wr64(base, LX_UC_OFF_MC_REGS + 24u,         /* r3 = sp */
                 arkrtos_port_svc_user_reg(p_ctx, LX_UREG_SP));
+#endif
 }
 
 /* 把整帧铺到用户栈上（头 + siginfo + ucontext + 被打断点快照）。

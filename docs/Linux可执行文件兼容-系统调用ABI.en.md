@@ -608,7 +608,7 @@ Landed 2026-11-21, measured on QEMU LA64 (`example/qemu_loongarch64/elf/linux_si
 | delivery point | **before the syscall returns to user mode** (the single exit of the dispatcher). No preemptive delivery: a signal only arrives the next time the program enters the kernel |
 | handler address | must be a fetchable user address (`copy_from_user(..., 4)` probes it first) |
 | restorer | **required** and non-zero, otherwise `rt_sigaction` gives `-EINVAL` and the old action is not installed - there is no "where to return" path and the address is never guessed |
-| signal frame | 32-byte header (`magic` / `signo` / saved `blocked` / frame length) + `siginfo_t` (128 B) + `ucontext_t` (432 B) + **a snapshot of the whole trap frame** (256 / 528 / 1040 B, the port reports the length; 528 on this board's FPU profile); with `SA_SIGINFO`, `a1`/`a2` point at the middle two blocks (U-31, section 8.19) |
+| signal frame | 32-byte header (`magic` / `signo` / saved `blocked` / frame length) + `siginfo_t` (128 B) + `ucontext_t` (432 B on LP64, **232 B on ILP32**; section 8.19) + **a snapshot of the whole trap frame** (256 / 528 / 1040 B, the port reports the length; 528 on this board's FPU profile); with `SA_SIGINFO`, `a1`/`a2` point at the middle two blocks (U-31, section 8.19) |
 | placement | computed by the port: `fsp = (current kernel sp - frame - 128) & ~15`, then checked against the task stack bottom (64 B margin) |
 | `sigreturn` | validates `magic` and frame length, restores the whole frame; **the privilege level in the user frame is ignored** (no privilege escalation) |
 | default actions | ignored {17,18,23,28}; stop-family {19,20,21,22} treated as ignored and counted separately (there is nothing to stop); everything else `exit(128 + signo)` |
@@ -2664,12 +2664,38 @@ the signal, why, and the context that was interrupted (`ucontext_t`). U-31 adds 
 | item | state |
 |---|---|
 | dispatch | with `sa_flags & SA_SIGINFO`, `a1 = fsp + header bytes` (siginfo) and `a2 = a1 + 128` (ucontext); without it `a1`/`a2` are left untouched |
-| frame layout | header (`magic`/`signo`/`blocked`/frame length, 4 words: 32 B on LA64) -> `siginfo_t` 128 B -> `ucontext_t` 432 B -> trap-frame snapshot; the header size is derived from `sizeof(unsigned long)`, so it is 16 B on the 32-bit host |
+| frame layout | header (`magic`/`signo`/`blocked`/frame length, 4 words: 32 B on LA64) -> `siginfo_t` 128 B -> `ucontext_t` (**432 B on LP64 / 232 B on ILP32**, chosen by `__SIZEOF_POINTER__`; see "32-bit layout" below) -> trap-frame snapshot; the header size is derived from `sizeof(unsigned long)`, so it is 16 B on the 32-bit host |
 | siginfo fields | `si_signo` / `si_errno` (always 0) / `si_code`; the `_kill` family fills `si_pid` / `si_uid` (always 0); `_sigpoll` (SIGIO) fills `si_band` / `si_fd` |
 | `si_code` by source | `kill` -> `SI_USER` (0); `tkill` / `tgkill` -> `SI_TKILL` (-6); SIGPIPE (kernel-generated) -> `SI_USER`; SIGIO -> `POLL_IN` (1) |
 | `si_pid` | the sending task id; on the thread profile the group leader (Linux `task_tgid_vnr` semantics) |
 | ucontext | `uc_sigmask` (the mask in effect inside the handler), `uc_mcontext.pc` / `ra` / `tp` / `sp`; `uc_stack.ss_flags = SS_DISABLE` (no altstack), `uc_link = 0` |
 | not filled | FP / vector state, the other GPRs, altstack, and a real `si_uid` (this layer has no uid concept; it is always 0) |
+
+**32-bit layout (2026-12-02, ARM EABI / i.MX6ULL profile).** Every pointer / `long`
+field in these structures widens with `sizeof(void *)`, so `ucontext_t` has two sets of
+sizes and offsets; the discriminator is `__SIZEOF_POINTER__ == 4` (the host-only
+`ARKRTOS_LX_ABI_FORCE32/64` switches force the other layout for a second reading):
+
+| item | LP64 (LA64) | ILP32 (ARM EABI) |
+|---|---|---|
+| `ucontext_t` bytes | 432 | 232 |
+| `uc_flags` / `uc_link` | 0 / 8 | 0 / 4 |
+| `uc_stack.ss_sp` / `ss_flags` / `ss_size` | 16 / 24 / 32 | 8 / 12 / 16 |
+| `uc_mcontext` start | 40 | 20 |
+| `sigcontext` bytes | same block as `mcontext` | **84** |
+| `mcontext.pc` | 168 | 92 (`arm_pc`) |
+| `mcontext.sp` / `ra` | 176+24 / 176+8 | 84 (`arm_sp`) / 88 (`arm_lr`) |
+| `uc_sigmask` | 40 | 104 |
+| `si_pid` / `si_uid` | 16 / 20 | 12 / 16 |
+| `_sigpoll.si_band` / `si_fd` | 16 / 24 | 12 (4-byte `long`) / 16 |
+| user `struct sigaction` | `{handler, flags, restorer, mask(8)}`, 32 B | `{handler, sa_mask(8), sa_flags, sa_restorer}`, **20 B (mask before flags)** |
+| thread pointer | `mcontext.regs[2]` slot holds `tp` | **no TP slot in the ARM `sigcontext`** (CP15 `TPIDRURO`), left 0 |
+
+Both layouts are asserted by the host cases (`linuxabiarm`, 101 checks, covers the ARM
+`sigaction` install / read-back / out-of-bounds probe / "empty restorer is refused"
+counter-case; `linuxabi64` builds with `-DARKRTOS_LX_ABI_FORCE64=1` on the 32-bit host
+and lays out 8-byte fields to assert the LP64 offsets). Still board-only: the
+handler-returns-through-restorer round trip on the A7.
 
 **Why nothing is queued.** Pending is one bit per signal and the source record is a single
 slot (8 bytes: `code` / `pid` / `fd`, 256 B per process for 32 signals). Two deliveries of the

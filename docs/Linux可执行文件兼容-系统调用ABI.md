@@ -529,7 +529,7 @@ handler `rt_sigreturn` 之后 `a0` 仍是 `-EPIPE`。
 | 投递时机 | **系统调用返回用户态之前**（分发器唯一的出口处）。没有抢占式投递：信号只在程序自己下一次进内核时才送到 |
 | 动作地址 | `sa_handler` 必须是一个能取指的用户地址（内核先 `copy_from_user(..., 4)` 探一次） |
 | restorer | **必须有**且非 0，否则 `rt_sigaction` 返 `-EINVAL`、旧动作不装（没有「处理完回哪」的路径，绝不猜地址） |
-| 信号帧 | 头 32 B（`magic` / `signo` / 保存的 `blocked` / 帧长）+ `siginfo_t` 128 B + `ucontext_t` 432 B + **整份 trap 帧快照**（256 / 528 / 1040 B，帧长由端口报，本板 FPU 档 528）；`SA_SIGINFO` 时 `a1`/`a2` 分别指向后两块（U-31，§8.19） |
+| 信号帧 | 头 32 B（`magic` / `signo` / 保存的 `blocked` / 帧长）+ `siginfo_t` 128 B + `ucontext_t`（LP64 432 B / **ILP32 232 B**，见 §8.19）+ **整份 trap 帧快照**（256 / 528 / 1040 B，帧长由端口报，本板 FPU 档 528）；`SA_SIGINFO` 时 `a1`/`a2` 分别指向后两块（U-31，§8.19） |
 | 存放位置 | 端口算：`fsp = (当前内核 sp - 帧长 - 128) & ~15`，再查任务栈底（留 64 B） |
 | `sigreturn` | 校验 `magic` 与帧长后整帧装回；**特权级不认用户帧里那份**（不许抬权） |
 | 默认动作 | 忽略 {17,18,23,28}；挂起类 {19,20,21,22} 按忽略并单独计数（没有可挂起的对象）；其余 `exit(128 + signo)` |
@@ -2271,12 +2271,36 @@ handler 被调到，`rt_sigreturn` 之后 `a0` 仍是被打断的那次调用的
 | 项 | 现状 |
 |---|---|
 | 派发 | `sa_flags & SA_SIGINFO` 时 `a1 = fsp + 头长`（siginfo）、`a2 = a1 + 128`（ucontext）；没装则 `a1`/`a2` 原样不动 |
-| 帧布局 | 头（`magic`/`signo`/`blocked`/帧长，4 字，LA64 32 B）→ `siginfo_t` 128 B → `ucontext_t` 432 B → trap 帧快照；头的字节数按 `sizeof(unsigned long)` 派生，32 位宿主上是 16 B |
+| 帧布局 | 头（`magic`/`signo`/`blocked`/帧长，4 字，LA64 32 B）→ `siginfo_t` 128 B → `ucontext_t`（**LP64 432 B / ILP32 232 B**，按 `__SIZEOF_POINTER__` 选，见下表「32 位布局」）→ trap 帧快照；头的字节数按 `sizeof(unsigned long)` 派生，32 位宿主上是 16 B |
 | siginfo 字段 | `si_signo` / `si_errno`(恒 0) / `si_code`；`_kill` 族填 `si_pid` / `si_uid`(恒 0)；`_sigpoll`（SIGIO）填 `si_band` / `si_fd` |
 | `si_code` 来源 | `kill` → `SI_USER`(0)；`tkill` / `tgkill` → `SI_TKILL`(-6)；SIGPIPE（内核代发）→ `SI_USER`；SIGIO → `POLL_IN`(1) |
 | `si_pid` | 发送者任务号；线程档取组长号（Linux `task_tgid_vnr` 语义） |
 | ucontext | `uc_sigmask`（handler 期间生效的屏蔽字）、`uc_mcontext.pc` / `ra` / `tp` / `sp`；`uc_stack.ss_flags = SS_DISABLE`（没有 altstack）、`uc_link = 0` |
 | 不填的 | 浮点 / 向量现场、其余 GPR、altstack、`si_uid` 的真实 uid（本层没有 uid 概念，恒 0） |
+
+**32 位布局（2026-12-02，ARM EABI / i.MX6ULL 档）：** 结构里的每个指针/`long` 字段
+都随 `sizeof(void *)` 变宽，所以 `ucontext` 有两套字节数与偏移，判据是
+`__SIZEOF_POINTER__ == 4`（`ARKRTOS_LX_ABI_FORCE32/64` 供宿主强制造另一套读数）：
+
+| 项 | LP64（LA64） | ILP32（ARM EABI） |
+|---|---|---|
+| `ucontext_t` 字节 | 432 | 232 |
+| `uc_flags / uc_link` | 0 / 8 | 0 / 4 |
+| `uc_stack.ss_sp / ss_flags / ss_size` | 16 / 24 / 32 | 8 / 12 / 16 |
+| `uc_mcontext` 起点 | 40 | 20 |
+| `sigcontext` 字节 | 与 `mcontext` 同块 | **84** |
+| `mcontext.pc` | 168 | 92（`arm_pc`） |
+| `mcontext.sp` / `ra` | 176+24 / 176+8 | 84（`arm_sp`）/ 88（`arm_lr`） |
+| `uc_sigmask` | 40 | 104 |
+| `si_pid` / `si_uid` | 16 / 20 | 12 / 16 |
+| `_sigpoll.si_band` / `si_fd` | 16 / 24 | 12（`long` 4 字节）/ 16 |
+| 用户 `struct sigaction` | `{handler, flags, restorer, mask(8)}`，32 B | `{handler, sa_mask(8), sa_flags, sa_restorer}`，**20 B（掩码在 flags 前）** |
+| 线程指针 | `mcontext.regs[2]` 有槽，写 `tp` | **sigcontext 无 TP 槽**（ARM 走 CP15 `TPIDRURO`），不写、留 0 |
+
+两套都在宿主用例里断言（`linuxabiarm` 档 101 checks 含 ARM `sigaction` 的装/读回/
+越界写探针与「restorer 为空则拒」反证；`linuxabi64` 档用 `-DARKRTOS_LX_ABI_FORCE64=1`
+在 32 位宿主上铺 8 字节字段验 LP64 偏移）。仍待上板的是 A7 上 handler 返回经
+restorer 回跳的端到端一跳。
 
 **为什么不排队。** pending 每个信号只有一位，来源也只有一格（8 字节：`code` / `pid` /
 `fd`，32 个信号共 256 B/进程）。同一信号连发两次，处理函数读到的是**最后一次**的来源。
@@ -2564,7 +2588,8 @@ U-31 给帧加了 `siginfo` + `ucontext` 两块固定区（560 B）之后，`s_s
 `sizeof(unsigned long) == 8`，两者差 8 倍也够用，所以 QEMU 全绿；32 位宿主上
 `sizeof(unsigned long) == 4`，缓冲只有字节数的一半 ⇒ `copy_to_user` 从缓冲后面读
 出去，行为未定义（这一轮宿主用例抓到的是「帧长 / payload 偏移」两条断言先红）。
-修法：缓冲改用 `LX_SIGFRAME_BUF_BYTES`（头 + 128 + 432 + 快照，全按字节）向上取整
+修法：缓冲改用 `LX_SIGFRAME_BUF_BYTES`（头 + 128 + ucontext（ILP32 232 / LP64 432）
++ 快照，全按字节）向上取整
 到字；头长用 `sizeof(unsigned long)` 派生；固定区按**字节**清零、`export` / `import`
 都从 `(uint8 *)s_sigframe + 固定区偏移` 起算。教训：**只要有一处按字节、一处按字，
 就必须把「字」彻底换成「字节」**——混用在一个 ABI 宽度上能跑，在另一个上直接越界，
