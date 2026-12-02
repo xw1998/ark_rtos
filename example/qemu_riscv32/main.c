@@ -45,6 +45,9 @@
 #if (ARKRTOS_USE_ELF == 1)
 #include "hello32_blob.h"
 #endif
+#if (ARKRTOS_USE_ARKVM == 1)
+#include "hello_arkvm_blob.h"
+#endif
 #include "arkrtos_crash.h"
 #include "arkrtos_guard.h"   /* 心跳窗口守卫（ARKRTOS_USE_KERNEL_GUARD） */
 #include "drvblk.h"
@@ -448,6 +451,25 @@ static void task_fs(void)
         }
         ARKRTOS_CONSOLE_PRINTF("\n");
     }
+
+#if (ARKRTOS_USE_ARKVM == 1)
+    /* ---- 3b3) .arkvm 示例落进 ramfs ----
+     * 与上一段同一个理由：QEMU 没有宿主文件注入通道，数组只是把文件送到
+     * 板子上的手段；`vm run /mnt/ram/hello` 读的还是 VFS 里的这个文件。 */
+    if(ok != 0u)
+    {
+        rc = arkrtos_vfs_write_file("/mnt/ram/hello",
+                                    (const uint8 *)ark_example_hello_arkvm,
+                                    (uint32)ARK_EXAMPLE_HELLO_ARKVM_LEN);
+        ARKRTOS_CONSOLE_PRINTF("[ARKVM] write hello rc=%lu bytes=%lu\n",
+                               (unsigned long)((uint32)rc),
+                               (unsigned long)((uint32)ARK_EXAMPLE_HELLO_ARKVM_LEN));
+        if(rc != 0)
+        {
+            ok = 0u;
+        }
+    }
+#endif
 
 #if (ARKRTOS_USE_ELF == 1)
     /* ---- 3b2) ELF32 示例程序落进 ramfs ----

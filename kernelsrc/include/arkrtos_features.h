@@ -209,6 +209,23 @@
 #define ARKRTOS_USE_ELF                 0
 #endif
 
+/* ark_vm（RV32I 应用级虚拟机）：1 = 编译内核侧的实例管理、端口与 `vm` 命令，
+ * 用解释器跑 .arkvm 镜像；0 = 整目录不参与编译，镜像与本开关引入前逐字节相同。
+ * 由 Kconfig 选择（config ARKRTOS_USE_ARKVM）。要求 VFS（镜像从文件系统读）。
+ *
+ * 隔离强度：逻辑沙箱。guest 只能碰自己的 arena（core 每次访存都查边界），
+ * 但解释器与内核同地址空间 —— 不是 MPU/PMP/页表级隔离，文档里必须这么写。 */
+#ifndef ARKRTOS_USE_ARKVM
+#define ARKRTOS_USE_ARKVM               0
+#endif
+
+/* `vm` shell 命令：与 ARKRTOS_USE_ARKVM 分开，是为了"有核无命令"的构建
+ * （SHELL_ENABLE=0 时命令表不存在，代码里由同一个条件退出）。
+ * 缺省与 Kconfig 的 default y 一致。 */
+#ifndef ARKRTOS_ARKVM_SHELL
+#define ARKRTOS_ARKVM_SHELL             1
+#endif
+
 /* Linux 系统调用 ABI（带 MMU / MPU 目标上的兼容入口，ARKRTOS_USE_LINUX_ABI）。
  * 打开后，ELF 程序可以用 Linux 的调用约定发起请求：RISC-V 上仍是 `ecall`，
  * 但号放在 a7（本移植本来就这么干，因此按号段让位给 Ark 的 0x10..0x22）；

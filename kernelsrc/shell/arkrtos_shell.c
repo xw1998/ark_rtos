@@ -24,6 +24,9 @@
 */
 
 #include "arkrtos_shell_internal.h"
+#if ((ARKRTOS_USE_ARKVM == 1) && (ARKRTOS_ARKVM_SHELL == 1))
+#include "arkrtos_arkvm.h"
+#endif
 #if (SHELL_ENABLE == 1)
 
 /* 控制台实例（含行编辑缓冲与命令历史，放 .bss 而不是任务栈） */
@@ -203,7 +206,8 @@ static int register_kernel_commands(void)
              + ((ARKRTOS_USE_ROLLBACK == 1) ? 1 : 0)
              + ((ARKRTOS_USE_SELFTEST == 1) ? 1 : 0)
              + ((ARKRTOS_USE_DEVICE_ID == 1) ? 1 : 0)
-             + (ARKRTOS_USE_FDT ? 1 : 0);
+             + (ARKRTOS_USE_FDT ? 1 : 0)
+             + ((ARKRTOS_USE_ARKVM == 1) ? 1 : 0);
 
     if((idx + need) > ARK_SHELL_MAX_COMMANDS)
     {
@@ -416,6 +420,13 @@ static int register_kernel_commands(void)
     g_cmd_table[idx++] = ARK_SHELL_CMD("dmesg", cmd_dmesg,
         "Print the kernel log ring: dmesg [-c]", 2);
 #endif /* ARKRTOS_USE_LOG */
+
+#if ((ARKRTOS_USE_ARKVM == 1) && (ARKRTOS_ARKVM_SHELL == 1))
+    /* 虚拟化应用：一条命令、四个子命令。命令表只在 SHELL_ENABLE=1 时存在，
+     * 所以这里再判一次 SHELL_ENABLE 没有意义 —— 整段已经在这个 #if 里面。 */
+    g_cmd_table[idx++] = ARK_SHELL_CMD("vm", arkrtos_arkvm_shell_cmd,
+        "ark_vm: vm run <path> [args] | vm list | vm kill [n] | vm stat", 10);
+#endif
 
 #if (ARKRTOS_USE_ARKVIM == 1)
     /* The editor owns its own port and file backend; all it needs from the

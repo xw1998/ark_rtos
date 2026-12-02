@@ -2252,3 +2252,87 @@ config ARKRTOS_ROLLBACK_USES
 	  a failed install therefore consumes an authorisation.
 
 endmenu
+
+menu "Application VM (ark_vm)"
+
+config ARKRTOS_USE_ARKVM
+	bool "ark_vm RV32I application VM (vm run)"
+	default n
+	depends on ARKRTOS_USE_VFS
+	help
+	  Run RV32I application images (.arkvm) inside an interpreter instead of
+	  as native tasks.  One image runs anywhere ark_vm is ported, which is the
+	  point: the same bytes give the same output on every board.
+
+	  This is a logical sandbox, not a hardware one.  The guest can only touch
+	  its own arena - every load/store goes through the core's bounds check -
+	  but the interpreter shares the kernel's address space.  Isolation is
+	  exactly as strong as the interpreter is correct; it does not replace
+	  MPU / PMP / page tables.
+
+	  Off (the default) compiles nothing: the image is byte-for-byte what it
+	  was before this option existed.
+
+	  The kernel half lives in kernelsrc/components/arkvm/ and is vendored
+	  from the ark_vm repository as a single-file amalgamation
+	  (tools/amalgamate.py there regenerates it; do not edit the copy).
+
+config ARKRTOS_ARKVM_SHELL
+	bool "Shell command 'vm' (run / list / kill / stat)"
+	default y
+	help
+	  Register the one shell command that drives the VM.  Off keeps the
+	  kernel half but removes the command, for builds where applications
+	  are started from a supervisor task instead.  SHELL_ENABLE=0 also
+	  removes it (there is no command table to hang it on).
+
+config ARKRTOS_ARKVM_ARENA_BYTES
+	int "Per-instance arena (bytes)"
+	default 20480
+	range 8192 262144
+	depends on ARKRTOS_USE_ARKVM
+	help
+	  Guest-visible RAM: image + heap + stack guard + stack.  The default
+	  holds a 4 KB image with the default 8 KB stack and 1 KB guard with
+	  room to spare.  This is static RAM in the kernel image; size it from
+	  the board, not from optimism.
+
+config ARKRTOS_ARKVM_STACK_BYTES
+	int "Host task stack for the interpreter (bytes)"
+	default 3072
+	range 1024 16384
+	depends on ARKRTOS_USE_ARKVM
+	help
+	  The interpreter runs on an ordinary kernel task, so this is the
+	  recursion budget of exec + port callbacks, not the guest's stack
+	  (that one lives inside the arena).
+
+config ARKRTOS_ARKVM_IMAGE_MAX
+	int "Largest .arkvm accepted (bytes)"
+	default 24576
+	range 4096 262144
+	depends on ARKRTOS_USE_ARKVM
+	help
+	  Load buffer for the container.  A file larger than this is refused
+	  before it is read into RAM, not after.
+
+config ARKRTOS_ARKVM_TASK_PRIORITY
+	int "VM task priority"
+	default 20
+	range 1 255
+	depends on ARKRTOS_USE_ARKVM
+	help
+	  Priority of the task that runs a guest.  The shell runs at 14, so the
+	  default puts the VM below the console: a guest that spins forever
+	  slows itself down and cannot take the console with it.  Lower is
+	  higher, as everywhere else in this kernel.
+
+config ARKRTOS_ARKVM_MAX
+	int "Concurrent VM instances"
+	default 1
+	range 1 4
+	depends on ARKRTOS_USE_ARKVM
+	help
+	  Each instance costs one arena and one host task stack, both static.
+
+endmenu

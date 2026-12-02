@@ -77,6 +77,17 @@ $(SIGNKEY):
 	@mkdir -p $(BUILD)
 	@printf '#ifndef ARKRTOS_SIGN_KEY_LOCAL_H\n#define ARKRTOS_SIGN_KEY_LOCAL_H\n#define ARKRTOS_IMAGE_SIGN_KEY { 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F }\n#endif\n' > $@ ;
 
+# ark_vm 虚拟化应用档（M2）。默认 0 = 不编 arkvm，产物与改动前逐字节相同。
+# 打开后：内核侧实例管理 + 端口 + `vm` 命令编进镜像，并把一份 hello.arkvm
+# 写进 /mnt/ram，启动后在 shell 里 `vm run /mnt/ram/hello`。
+USE_ARKVM ?= 0
+ifeq ($(USE_ARKVM),1)
+INCLUDES += -Ikernelsrc/components/arkvm
+ARKVM_FLAGS := -DARKRTOS_USE_ARKVM=1 -DARKRTOS_ARKVM_SHELL=1
+else
+ARKVM_FLAGS :=
+endif
+
 # 额外编译选项（缺省为空，基线不变）。与 LA64 那套 Makefile 同名同义：
 # 只在出「功能档」镜像时用，例如
 #   make -f example/qemu_riscv32/Makefile BUILD=build/rv32_elf \
@@ -107,14 +118,14 @@ CFLAGS := $(ARCH_FLAGS) -g -O2 -ffreestanding -fno-common -nostdlib -nostartfile
           $(ARK_BUS_FLAGS) -DARKRTOS_SIGN_KEY_LOCAL=1 \
           -DMDK_TRACE_ENABLE=1 -DMDK_TRACE_BACKEND_BUFF=1 \
           -DMDK_TRACE_USE_RDTIME=1 -DMDK_TRACE_CPU_HZ=10000000u \
-          $(EXTRA_CFLAGS)$(CPP_FLAGS)
+          $(EXTRA_CFLAGS)$(CPP_FLAGS) $(ARKVM_FLAGS)
 # 汇编侧同样收 EXTRA_CFLAGS：.S 里也有按开关分叉的段（SMP 档的次核停靠），
 # 只给 CFLAGS 会让"镜像编出来了但 .S 那一半没变"。
 # .S 也要吃板级配置头：SMP 档的次核停靠段用 #if (ARKRTOS_USE_SMP == 1)
 # 分叉，而 ARKRTOS_SMP_SEC_STACK_SIZE 只在板级头里定义一处（见 LA64 那份
 # Makefile 的同名字段）。与 CFLAGS 一样用 -include，不用 -D 逐个复制。
 ASFLAGS := $(ARCH_FLAGS) -g -DARKRTOS_BOARD_CONFIG='"arkrtos_board_config.h"' \
-           -include arkrtos_board_config.h $(EXTRA_CFLAGS)
+           -include arkrtos_board_config.h $(EXTRA_CFLAGS) $(ARKVM_FLAGS)
 
 # 内核源：显式清单（不用通配，避免默认编入本平台用不到的功能模块）
 # 通配全部内核源，再剔除本平台没有任何介质/驱动依赖的模块：
@@ -131,6 +142,12 @@ SOFTBUS_SRCS := $(wildcard kernelsrc/components/ark_softbus/src/ark_bus_*.c) \
                 kernelsrc/components/ark_softbus/src/transport/transport_loopback.c \
                 kernelsrc/components/ark_softbus/src/transport/transport_uart.c \
                 kernelsrc/components/ark_softbus/port/ark_bus_hal_arkrtos.c
+
+ARKVM_SRCS :=
+ifeq ($(USE_ARKVM),1)
+ARKVM_SRCS := kernelsrc/components/arkvm/arkrtos_arkvm.c \
+              kernelsrc/components/arkvm/arkvm_amalgam.c
+endif
 
 SRCS_C := $(KERNEL_SRCS) \
 	kernelsrc/components/mdk_trace/mdk_trace.c \
@@ -171,7 +188,8 @@ SRCS_C := $(KERNEL_SRCS) \
 	board/qemu_riscv32/drvuart.c \
 	board/qemu_riscv32/arkrtos_bus_port.c \
 	example/qemu_riscv32/main.c \
-	example/qemu_riscv32/libc_shim.c
+	example/qemu_riscv32/libc_shim.c \
+	$(ARKVM_SRCS)
 
 SRCS_S := \
 	kernelsrc/port/riscv/rv32imac/arkrtos_context.S \
@@ -211,6 +229,21 @@ $(HELLO32_H): $(HELLO32_ELF) example/qemu_loongarch64/elf_blob.py
 # ARKRTOS_USE_ELF 包着，不引用它。写成条件依赖，默认档的构建步骤与产物
 # 与改动前完全一致（零变化）。
 $(BUILD)/example/qemu_riscv32/main.o: $(if $(findstring ARKRTOS_USE_ELF=1,$(EXTRA_CFLAGS)),$(HELLO32_H),)
+ifeq ($(USE_ARKVM),1)
+# hello.arkvm 是 ark_vm 仓库 apps/hello 的产物：sdk 编出 ELF，tools/arkv_pack.py
+# 打成容器。这里只负责把它变成内核里的一段只读数组，再由演示任务写进 ramfs
+# （QEMU 没有宿主文件注入通道）。文件已入库，构建不依赖 ark_vm 仓库在场。
+ARKVM_IMG      := example/qemu_riscv32/arkvm/hello.arkvm
+ARKVM_BLOB     := $(BUILD)/hello_arkvm_blob.h
+$(ARKVM_BLOB): $(ARKVM_IMG) example/qemu_loongarch64/elf_blob.py
+	@mkdir -p $(BUILD)
+	# 末尾分号与 LDCONST 规则同理：MinGW make 3.82 对无 shell 元字符的命令走
+	# CreateProcess 快路径，而本机 python 装在含非 ASCII 字符的目录里，快路径
+	# 定位不到；交给 sh 才能按 PATH 正常解析。
+	python example/qemu_loongarch64/elf_blob.py --input $(ARKVM_IMG) \
+	       --output $@ --name ark_example_hello_arkvm ;
+$(BUILD)/example/qemu_riscv32/main.o: $(ARKVM_BLOB)
+endif
 
 OBJS := $(addprefix $(BUILD)/,$(addsuffix .o,$(basename $(SRCS_C) $(SRCS_S) $(SRCS_CXX))))
 

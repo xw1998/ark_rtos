@@ -1,0 +1,193 @@
+# ark_vm Virtualized Applications (RV32I Interpreter)
+
+**[简体中文](ark_vm虚拟化应用接入.md) | English([ark_vm虚拟化应用接入.en.md](ark_vm虚拟化应用接入.en.md))**
+
+This document covers **M2**: integrating [ark_vm](https://gitee.com/xw19981010/ark_vm),
+an application-level RV32I virtual machine, into Ark RTOS as a fifth application form —
+**virtualized applications**.
+
+In one sentence: **one application binary (`.arkvm`) runs on every architecture**;
+the price is interpretation (slower) and a *logical* sandbox (isolation strength equals
+interpreter correctness, not something MPU/PMP/MMU enforces).
+
+## 1. Relation to the other application forms
+
+| Form | Binaries | Isolation | Who writes it |
+|---|---|---|---|
+| Native app (`svcapp`) | one per arch | MPU / PMP | end users |
+| Mini app | one per arch | same as app | lightweight scripted features |
+| Native ELF (`exec`) | one per arch | MMU / PMP windows | end users |
+| Downloadable module (`ld`) | one per arch | none (kernel mode) | kernel/driver developers |
+| **`.arkvm` (this document)** | **one, cross-arch** | **interpreter sandbox** | end users |
+
+It does **not** replace any of the above: `exec` is for performance, `ld` is for calling
+kernel APIs directly, `.arkvm` is for "one build, run anywhere". Each is selected by its
+own Kconfig switch; any combination compiles.
+
+## 2. Enabling it
+
+A `menu "Application VM (ark_vm)"` menu is appended to `config/kconfig/Kconfig.features`:
+
+| Symbol | Default | Meaning |
+|---|---|---|
+| `ARKRTOS_USE_ARKVM` | **n** | master switch; `depends on ARKRTOS_USE_VFS` (images are read from VFS) |
+| `ARKRTOS_ARKVM_SHELL` | y | registers the `vm` command. **Deliberately has no `depends`**: it only gates one shell entry and is not coupled to the VM core; with a `depends` that is not satisfied, Kconfig forces the symbol to n and the command silently disappears |
+| `ARKRTOS_ARKVM_ARENA_BYTES` | 20480 | linear arena per instance (8192..262144) |
+| `ARKRTOS_ARKVM_STACK_BYTES` | 3072 | kernel stack of the VM task (guest stack lives inside the arena) |
+| `ARKRTOS_ARKVM_IMAGE_MAX` | 24576 | maximum `.arkvm` file size (load buffer is static) |
+| `ARKRTOS_ARKVM_TASK_PRIORITY` | 20 | VM task priority (numerically larger than shell's 14, i.e. lower priority) |
+| `ARKRTOS_ARKVM_MAX` | 1 | concurrent instances (1..4) |
+
+Regenerate the autoconf header after changing Kconfig:
+
+```bash
+python tools/kconfig/genconfig.py --defconfig config/arkrtos_defconfig \
+       --out kernelsrc/include/arkrtos_autoconf.h
+```
+
+`kernelsrc/include/arkrtos_features.h` provides fallbacks
+(`#ifndef ARKRTOS_USE_ARKVM → 0`), so projects that skip genconfig still compile.
+
+## 3. Where the code lives
+
+| File | Role |
+|---|---|
+| `kernelsrc/components/arkvm/arkvm_amalgam.{h,c}` | **amalgamated single file** of the ark_vm core (produced by that repo's `tools/amalgamate.py`), copied verbatim, never hand-edited |
+| `kernelsrc/components/arkvm/arkrtos_arkvm.{h,c}` | slot management, static memory, the six `arkvm_port_t` callbacks, the VM task body, four shell commands |
+| `kernelsrc/shell/arkrtos_shell.c` | registers the `vm` command (`need` estimate +1) |
+| `example/qemu_riscv32/{Makefile,main.c}` | `USE_ARKVM=1` switch, `.arkvm`→C array blob rule, demo that writes the sample image into ramfs |
+| `example/qemu_riscv32/arkvm/hello.arkvm` | sample container (9 608 B), checked in so builds do not depend on the ark_vm repo |
+
+`arkrtos_arkvm.c` is entirely wrapped in `#if (ARKRTOS_USE_ARKVM == 1)`; the disabled
+build gets an empty translation unit.
+
+**Why a vendored amalgamation instead of a submodule**: when the two repositories are out
+of sync, a submodule produces the worst kind of bug — "core was changed, the board still
+runs the old one". The generated files are committed with the sources, and
+`tools/gate.py` step 4 of the ark_vm repo (`amalgamate.py --check --self-test`) defends
+against drift: out-of-sync sources, or an amalgamation that fails the unit tests
+(including 41/41 instruction coverage), turns the gate red.
+
+## 4. Port mapping (`arkvm_port_t`)
+
+| Guest request (`a7` service) | Kernel action |
+|---|---|
+| `0x00` EXIT | handled in core: the task body takes the exit code, frees the slot, self-deletes |
+| `0x01` WRITE / `0x02` READ | handled in core (fd=1/2 go through `console_write`) |
+| `0x03` SBRK / `0x04` CLOCK_US / `0x08` VMINFO | handled in core |
+| `0x05` SLEEP_US | `arkrtos_task_wait_internal((us + 999) / 1000)` |
+| `0x06` YIELD | `arkrtos_task_yield_internal()` when `ARKRTOS_USE_LINUX_SCHED` is on, otherwise a no-op |
+| `0x07` LOG | `ARKRTOS_CONSOLE_PRINTF("[vm] %s: %s\n", tag, msg)` |
+| host range `0x10..0x3F` | always `ARKVM_ENOSYS` (time/random/file/network arrive in M3) |
+| fault callback | prints `[VM] pc=… inst=… fault=… addr=… insns=…`, then kills the task |
+
+`console_write` accumulates into a 160-byte static line buffer and calls
+`arkrtos_console_puts` per line, so a guest byte does not enter the kernel log path
+one byte at a time.
+
+## 5. Usage and measured readings
+
+```text
+vm run <path.arkvm> [args...]   start an instance (limit 1 today)
+vm list                         list instances (state / task id / exit code)
+vm kill [n|task id]             kill an instance (default: the first)
+vm stat                         slot and capacity readings
+```
+
+On QEMU `qemu_riscv32` (virt, rv32imac) with `USE_ARKVM=1`:
+
+```text
+[FS] ls /mnt/ram:
+  hello.txt size=17
+  hello size=9608
+[ARKVM] write hello rc=0 bytes=9608
+ark@arkrtos:~$ vm run /mnt/ram/hello
+[VM] running /mnt/ram/hello as task 7, 9480 B image, 20480 B arena
+hello, ark_vm
+[VM] exit 0
+TASK:4738 task 7 exits (self kill)
+ark@arkrtos:~$ vm list
+  no VM instance running (limit 1)
+ark@arkrtos:~$ vm stat
+vm stat: nothing running
+```
+
+Three negative controls:
+
+| Input | Reading | Note |
+|---|---|---|
+| `vm run` | `usage: vm run <path.arkvm> [args...]` | missing argument does not claim a slot |
+| `vm run /mnt/ram/nope` | `[VM] read: /mnt/ram/nope rc=-1` | VFS failure returns before registering a task |
+| `vm kill` (nothing running) | `vm kill: no such instance` | no stray kill |
+
+After a normal exit the slot is released (`vm list` / `vm stat` return to the empty
+state) and the task deletes itself — no zombie VM tasks are left behind.
+
+## 6. Building
+
+```bash
+# full-feature profile (ELF / mini / softbus etc. also enabled)
+make -f example/qemu_riscv32/Makefile USE_ARKVM=1 -j8
+make -f example/qemu_riscv32/Makefile USE_ARKVM=1 run
+```
+
+With `USE_ARKVM=1` the Makefile does three things: adds `-Ikernelsrc/components/arkvm`,
+appends the two sources to `SRCS_C`, and makes `main.o` depend on the `.arkvm` blob header.
+
+**One Windows trap**: the `python ...` line in the blob rule must end with `;`.
+MinGW make 3.82 takes the CreateProcess fast path for commands without shell
+metacharacters, and on machines where python lives in a directory with non-ASCII
+characters the fast path cannot find it, producing
+`process_begin: CreateProcess(NULL, python ...) failed` / `make (e=2)`.
+The trailing semicolon hands the line to sh, which resolves `python` via PATH.
+
+## 7. Be honest about isolation
+
+This is a **logical sandbox**, not a hardware one:
+
+* Every fetch and memory access goes through the interpreter's bound checks
+  (`load-oob` / `store-oob` / `stack-overflow` / `illegal`); an out-of-bounds access only
+  faults the VM itself.
+* But guest and kernel **share one address space**: one hole in the interpreter means a
+  guest can corrupt kernel memory. So it **cannot** replace MPU/PMP/MMU.
+* This is stated here and in ark_vm's README: use `exec`/apps for hardware isolation,
+  use `.arkvm` for "one binary across architectures" and accept its isolation ceiling.
+
+Footprint (Cortex-M, see ark_vm `docs/体积与性能基线.md`): core **4.0 KB**,
+per-instance RAM **480 B** plus arena (20 KB default) and kernel stack (3 KB default).
+
+## 8. Disabled build stays unchanged (measurement basis)
+
+With `ARKRTOS_USE_ARKVM=0` (the default), compared against HEAD `9999830` built on the
+same machine and day:
+
+| Item | Result |
+|---|---|
+| `nm` symbol table (sorted by `type name`) | 1 293 entries, **line-by-line identical** (diff 0 lines) |
+| text / data / bss | 237 280 / 144 / 627 204, **identical** |
+| `.text` bytes | only 12 bytes differ, all inside the `__DATE__`/`__TIME__` string (`22:34:07` vs `22:38:39`) |
+
+The repository does not wire `SOURCE_DATE_EPOCH`, so "byte-identical" can only be claimed
+in the above sense: **no difference except the build timestamp**.
+
+## 9. Untested items and follow-ups
+
+| Item | Status |
+|---|---|
+| Byte-identical output on `qemu_loongarch64` | **untested**: that target does not wire `USE_ARKVM` yet |
+| F427 / F401 hardware (including the 16 KB arena profile) | **untested**: no boards at hand |
+| 100 start/stop cycles without stack/arena leaks | **not done**: only one cycle plus the empty-state check this round |
+| Full 131-item `ci_gate` | **not run**: only a local build and the QEMU readings this round |
+
+Next (M3): host-range services (time/random/file/network), multi-instance concurrency with
+negative controls proving instances cannot touch each other, blocking semantics,
+extended `vm stat` readings, and aligning the last-words format with the existing crash
+parsers.
+
+**Pre-existing defect, not introduced here**: the U-mode task in `example/qemu_riscv32`
+(priority 12) deliberately triggers a PMP rejection; the trap exit restarts it, which
+triggers again — flooding the console and starving the priority-13 `task_fs` and the
+priority-14 shell. It reproduces on the HEAD default build too (2 294 `[PMP] fault` lines
+in 20 s). The QEMU readings above were taken with that task **temporarily** unregistered
+and `task_fs` raised to priority 8; the change was reverted and not committed. The example
+defect is left for a separate fix.
