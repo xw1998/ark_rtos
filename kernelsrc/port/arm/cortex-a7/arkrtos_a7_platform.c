@@ -199,6 +199,7 @@ const uint32_t *a7_mmu_kernel_l1(void)
  *   ----------------------------------------------  ----------------------------
  *   镜像区 [CHIP_FLASH_BASE, +CHIP_FLASH_SIZE)      PL0 只读、可执行（用户代码/常量）
  *   该任务登记的那一页 4 KB                          PL0 可读写
+ *   该任务登记的那一页 4 KB（可选，register_ro）      PL0 只读、不可执行；PL1 仍可写
  *   其它一切（内核 .data/.bss、别的任务的页、       PL1 独占（用户访问 = 权限中止，
  *   外设 MMIO、SLOT_RAM 里别的镜像窗口…）             DABT，fsr=permission）
  *
@@ -233,7 +234,9 @@ const uint32_t *a7_mmu_kernel_l1(void)
 /* 小页描述符（4 KB）的权限位与属性（与上面 a7_section_desc 同一套缓存口径） */
 #define PG_TYPE_SMALL      0x0002u
 #define PG_AP_PL1_ONLY     0x0010u  /* AP[1:0]=0b01（只有 PL1），AP[2]=0 */
+#define PG_AP_PL0_RO       0x0020u  /* AP[1:0]=0b10：PL1 读写、PL0 只读（用户写 = 权限中止） */
 #define PG_AP_FULL         0x0030u  /* AP[1:0]=0b11（PL1+PL0），AP[2]=0 */
+#define PG_XN              0x0001u  /* 不可执行 */
 #define PG_TEX_WBWA        0x0040u  /* TEX=001 */
 #define PG_C               0x0008u
 #define PG_B               0x0004u
@@ -243,8 +246,11 @@ static uint32_t s_a7_l1_task[ARKRTOS_TASK_MAX_NUM][A7_L1_ENTRIES]
     __attribute__((aligned(16384)));
 static uint32_t s_a7_l2_task[ARKRTOS_TASK_MAX_NUM][A7_L2_ENTRIES]
     __attribute__((aligned(1024)));
+static uint32_t s_a7_l2_task_ro[ARKRTOS_TASK_MAX_NUM][A7_L2_ENTRIES]
+    __attribute__((aligned(1024)));
 static uint8_t  s_a7_l1_task_ready[ARKRTOS_TASK_MAX_NUM];
 static uint32_t s_a7_user_page[ARKRTOS_TASK_MAX_NUM];
+static uint32_t s_a7_user_ro_page[ARKRTOS_TASK_MAX_NUM];
 
 /* 当前装的是哪张表：-1 = 内核表，>0 = 该任务号。只在切换函数里改，
  * 用来跳过「已经在这张表上」的重复写 TTBR + TLBIALL。 */
@@ -291,6 +297,39 @@ uint32_t a7_mmu_user_page(int32_t tid)
 }
 
 /**
+* @brief 再给任务登记一页用户**只读**内存（4 KB 对齐，取整页）
+* @param tid  任务号（1..ARKRTOS_TASK_MAX_NUM；其它值忽略）
+* @param page 页基址（低 12 位被忽略）
+* @details 只记账。该页映射成 PL0 只读 / PL1 可读写：用户态能读、写就权限中止
+*          （DABT），内核装载期照样写得进去。不参与用户栈与首入规则，用来在
+*          同一地址空间里同时给出「可写页」和「只读页」两种权限。
+*          与 a7_mmu_per_task_register 登记的可写页相同则按只读页处理。
+*/
+void a7_mmu_per_task_register_ro(int32_t tid, uint32_t page)
+{
+    if ((tid <= 0) || ((uint32_t)tid > (uint32_t)ARKRTOS_TASK_MAX_NUM))
+    {
+        return;
+    }
+    s_a7_user_ro_page[tid - 1] = page & ~(A7_PAGE_BYTES - 1u);
+    s_a7_l1_task_ready[tid - 1] = 0u;
+    s_a7_mmu_warned[tid - 1] = 0u;
+}
+
+/**
+* @brief 该任务登记的只读页基址（0 = 没登记）
+* @details 诊断读数：门禁据此证明「第二条 DABT 的 far 就是这页」。
+*/
+uint32_t a7_mmu_user_ro_page(int32_t tid)
+{
+    if ((tid <= 0) || ((uint32_t)tid > (uint32_t)ARKRTOS_TASK_MAX_NUM))
+    {
+        return 0u;
+    }
+    return s_a7_user_ro_page[tid - 1];
+}
+
+/**
 * @brief 该任务用户栈的栈顶（页尾；0 = 没登记页）
 * @details 用户栈长在用户页尾部（向下生长），与内核帧不再共用生长区：共享
 *          会让用户改写自己 trap 帧里保存的 CPSR，一条 `msr spsr` 就提权。
@@ -305,13 +344,15 @@ uint32_t a7_mmu_user_stack_top(int32_t tid)
 
 /**
 * @brief 建该任务的一级/二级表（幂等）
-* @details 三步：内核表为底收 AP → 镜像区改 PL0 只读 → 用户页那 1 MiB 换小节表
-*          并只把该任务自己那一页打开。全程只写本任务自己的两块表，不碰内核表。
+* @details 四步：内核表为底收 AP → 镜像区改 PL0 只读 → 用户页那 1 MiB 换小节表
+*          并只把该任务自己那一页打开 → （可选）只读页同样按页映射。全程只写
+*          本任务自己的表，不碰内核表。
 */
 static void a7_mmu_task_table_build(int32_t tid)
 {
     uint32_t i;
     uint32_t page = s_a7_user_page[tid - 1];
+    uint32_t ro_page = s_a7_user_ro_page[tid - 1];
     uint32_t *l1 = s_a7_l1_task[tid - 1];
     uint32_t *l2 = s_a7_l2_task[tid - 1];
     uint32_t l1_idx = page >> 20;
@@ -346,6 +387,35 @@ static void a7_mmu_task_table_build(int32_t tid)
     l2[page_off] = (page & 0xFFFFF000u) | PG_ATTR_NORMAL | PG_AP_FULL | PG_TYPE_SMALL;
     /* 一级表项换成「指向二级表的表描述符」：bits[1:0]=0b01、域 0、表基址 1 KB 对齐 */
     l1[l1_idx] = ((uint32_t)(unsigned long)l2 & 0xFFFFFC00u) | 0x1u;
+
+    /* 4) 登记的只读页（可选）：PL1 读写、PL0 只读 + XN。与可写页同段就复用
+     *    同一张二级表，否则给那一 1 MiB 段再建一张（同样先全 PL1 再开一页）。 */
+    if (ro_page != 0u)
+    {
+        uint32_t ro_l1_idx = ro_page >> 20;
+        uint32_t ro_off = (ro_page >> 12) & 0xFFu;
+        uint32_t *ro_l2;
+
+        if (ro_l1_idx == l1_idx)
+        {
+            ro_l2 = l2;
+        }
+        else
+        {
+            ro_l2 = s_a7_l2_task_ro[tid - 1];
+            for (i = 0u; i < A7_L2_ENTRIES; i++)
+            {
+                uint32_t pa = (ro_l1_idx << 20) + (i << 12);
+                ro_l2[i] = (pa & 0xFFFFF000u) | PG_ATTR_NORMAL | PG_AP_PL1_ONLY | PG_TYPE_SMALL;
+            }
+            l1[ro_l1_idx] = ((uint32_t)(unsigned long)ro_l2 & 0xFFFFFC00u) | 0x1u;
+        }
+        if (ro_off != page_off)
+        {
+            ro_l2[ro_off] = (ro_page & 0xFFFFF000u) | PG_ATTR_NORMAL |
+                            PG_AP_PL0_RO | PG_XN | PG_TYPE_SMALL;
+        }
+    }
 
     s_a7_l1_task_ready[tid - 1] = 1u;
 }

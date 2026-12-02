@@ -46,12 +46,16 @@ const uint32_t *a7_mmu_kernel_l1(void);
  * `a7_mmu_per_task_register(tid, page)`：给一个用户任务登记它自己的那一页
  * 4 KB 用户内存（页基址，低 12 位忽略）。表在第一次切到该任务时才建。
  *
+ * `a7_mmu_per_task_register_ro(tid, page)`：再登记一页用户只读（用户态
+ * 可读、写就 DABT；PL1 仍可写，内核要能在装载时写它）。这一页不参与用户栈
+ * 与首入规则，只用于「同一地址空间里两种权限」这条判据（多段权限的第一档）。
+ *
  * `a7_mmu_use_task_table(tid)` / `a7_mmu_use_kernel_table()`：由 port 的两条
  * 出口（任务上下文切换、异常出口结算）按「即将恢复的任务」调用。切表 = 写
  * TTBR0 + TLBIALL + DSB/ISB；已经在该表上时是空操作。
  *
- * `a7_mmu_ttbr0()` / `a7_mmu_user_page(tid)`：诊断读数（门禁证明「用户任务
- * 跑的是自己的表、各有一页」），不参与调度。 */
+ * `a7_mmu_ttbr0()` / `a7_mmu_user_page(tid)` / `a7_mmu_user_ro_page(tid)`：
+ * 诊断读数（门禁证明「用户任务跑的是自己的表、各有一页」），不参与调度。 */
 /* 本头可能先于 arkrtos_features.h 被包含（platform.c 的包含顺序），
  * 所以默认值在这里再护一次；值仍由 features.h / 板级头唯一决定。 */
 #ifndef ARKRTOS_USE_MMU_PER_TASK
@@ -59,7 +63,9 @@ const uint32_t *a7_mmu_kernel_l1(void);
 #endif
 #if (ARKRTOS_USE_MMU_PER_TASK == 1)
 void a7_mmu_per_task_register(int32_t tid, uint32_t page);
+void a7_mmu_per_task_register_ro(int32_t tid, uint32_t page);
 uint32_t a7_mmu_user_page(int32_t tid);
+uint32_t a7_mmu_user_ro_page(int32_t tid);
 uint32_t a7_mmu_user_stack_top(int32_t tid);
 uint32_t a7_mmu_use_task_table(int32_t tid);
 void a7_mmu_use_kernel_table(void);

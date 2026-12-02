@@ -150,6 +150,14 @@ typedef char ark_user_page_size_check[
 static ark_user_page_t s_upage_u __attribute__((section(".userram"), aligned(USER_PAGE_BYTES)));
 #if (ARKRTOS_USE_A7_USER_FAULT == 1)
 static ark_user_page_t s_upage_f __attribute__((section(".userram"), aligned(USER_PAGE_BYTES)));
+
+/* 只读页：与可写页同池，但每任务页表把它映射成 PL0 只读 / PL1 可写。
+ * task_f 先读它拿到 magic（读得到 = 映射对），再写它（写就 DABT，fsr=权限
+ * 中止、far = 这一页）—— 同一地址空间里同时给出两种权限，这是多段权限的
+ * 第一档。内容由内核（PL1）在启动时写入，用户态只能读。 */
+#define RO_PAGE_MAGIC   0x5A5A0002u
+static uint32 s_ro_page[USER_PAGE_BYTES / 4u]
+    __attribute__((section(".userram"), aligned(USER_PAGE_BYTES)));
 #endif
 
 /* 内核 .data 里的标记：task_f 第一趟从用户态读它的地址，期望**权限中止**。
@@ -379,7 +387,7 @@ static void task_u(void)
 #if (ARKRTOS_USE_PRIV == 1) && (ARKRTOS_USE_A7_USER_FAULT == 1)
 
 /**
-* @brief 任务 F：用户态两趟故意踩雷，验证「故障回收而非停机」
+* @brief 任务 F：用户态三趟故意踩雷，验证「故障回收而非停机」与多段权限
 * @details 趟号 **存进本任务那一页**（pg->pass），不存内核静态量：任务重启
 *          会重建栈帧，局部变量回到初值；而页面是静态数据，重启不动它。这也
 *          正好说明「重启只换栈，不换地址空间」。
@@ -390,19 +398,24 @@ static void task_u(void)
 *                      `[A7 FAULT]` 行的 `far` 恰好等于横幅里的 kmark 地址。
 *                      这是「按任务页表把 PL0 挡在内核 RAM 之外」最硬的证据：
 *                      far 对得上说明是那条 ld、而不是别的野指针。
-*          pass=1 → 2：打印 `[F] pass=2 udf`，`udf #0` ⇒ 期望 **UNDEF(kind=1)**。
-*          pass=2 → 3：每 1000 ms 打印 `[F] alive pass=3`：两次回收之后任务
+*          pass=1 → 2：打印 `[F] pass=2 ro`，先读只读页拿到 magic（必须读得
+*                      到、且等于 RO_PAGE_MAGIC），再写同一页 ⇒ 期望第二次
+*                      **DABT(kind=4)**，`far` 等于横幅里的 ro 地址。这一条
+*                      证明同一地址空间里能同时存在「可写页」与「只读页」。
+*          pass=2 → 3：打印 `[F] pass=3 udf`，`udf #0` ⇒ 期望 **UNDEF(kind=1)**。
+*          pass=3 → 4：每 1000 ms 打印 `[F] alive pass=4`：三次回收之后任务
 *                      仍在跑，不是整机 wfi。
 *
 *          若按任务页表没打开（MMU=0/PRIV=0 的构建），第一趟那条读**不会**
-*          fault，任务会打印 `[F] no fault on kmark read` 并直接走到 udf ——
-*          这正是「该档不做隔离」的诚实读数，门禁按横幅有无 `[ark] mmu` 分流。
+*          fault，任务会打印 `[F] no fault on kmark read`、跳过只读页那趟写，
+*          直接走到 udf —— 这正是「该档不做隔离」的诚实读数，门禁按横幅有无
+*          `[ark] mmu` 分流。
 */
 static void task_f(void)
 {
     ark_user_page_t *pg = &s_upage_f;
 
-    while(pg->pass < 2u)
+    for(;;)
     {
         if(pg->pass == 0u)
         {
@@ -417,19 +430,55 @@ static void task_f(void)
             /* 用户态读内核 .data：按任务页表下必 DABT，far == 下面的地址。 */
             (void)*(volatile uint32 *)((unsigned long)pg->kmark);
 
+            /* 没 fault = 隔离没开：只读页那趟写也会静默成功，跳过它，
+             * 但仍走到 udf，保留一次 UNDEF 回收的诚实读数。 */
             p = pg->line;
             p = u_puts(p, "[F] no fault on kmark read (isolation off)\n");
             *p = '\0';
             u_flush(pg);
             pg->pass = 2u;
+            continue;
         }
-        else /* pass == 1：被 DABT 回收后从入口重跑 */
+
+        if(pg->pass == 1u) /* 被「读内核标记」的 DABT 回收后从入口重跑 */
         {
             char *p = pg->line;
+            volatile uint32 *ro = &s_ro_page[0];
 
             pg->pass = 2u;
 
-            p = u_puts(p, "[F] pass=2 udf\n");
+            p = u_puts(p, "[F] pass=2 ro\n");
+            *p = '\0';
+            u_flush(pg);
+
+            /* 先读：只读页对 PL0 可读；读不到 magic 说明映射或权限搭错了。 */
+            if(*ro != RO_PAGE_MAGIC)
+            {
+                p = pg->line;
+                p = u_puts(p, "[F] ro magic BAD\n");
+                *p = '\0';
+                u_flush(pg);
+            }
+
+            /* 再写：PL0 写只读页 ⇒ 权限中止（DABT），far == 这一页。 */
+            *ro = 0xDEAD0002u;
+
+            /* 没 fault：内核表下这页对 PL0 可写，如实记下来。 */
+            p = pg->line;
+            p = u_puts(p, "[F] ro write did not fault (isolation off)\n");
+            *p = '\0';
+            u_flush(pg);
+            pg->pass = 3u;
+            continue;
+        }
+
+        if(pg->pass == 2u) /* 被「写只读页」的 DABT 回收后重跑 */
+        {
+            char *p = pg->line;
+
+            pg->pass = 3u;
+
+            p = u_puts(p, "[F] pass=3 udf\n");
             *p = '\0';
             u_flush(pg);
 
@@ -442,14 +491,22 @@ static void task_f(void)
             p = u_puts(p, "[F] udf did not trap?!\n");
             *p = '\0';
             u_flush(pg);
+            pg->pass = 4u;
+            continue;
         }
+
+        break; /* pass >= 3：三次踩雷全部跑完 */
     }
+
+    /* 进常驻段前把趟号定格在 4：`[K] f_pass` 与 `[F] alive pass=4` 必须
+     * 说同一件事，否则「页面读数」和「串口读数」对不上。 */
+    pg->pass = 4u;
 
     for(;;)
     {
         char *p = pg->line;
 
-        p = u_puts(p, "[F] alive pass=3\n");
+        p = u_puts(p, "[F] alive pass=4\n");
         *p = '\0';
         u_flush(pg);
 
@@ -4577,6 +4634,9 @@ int main(void)
     /* task_f 第一趟要读的「内核地址」由这里发下来：用户页里只存地址，不存
      * 值 —— 值留在内核 .data，用户态越过页表就是 DABT。 */
     s_upage_f.kmark = (uint32)(unsigned long)&s_kernel_marker;
+    /* 只读页的 magic 由内核写（PL1 可写），用户态只读：能读到它证明只读
+     * 映射本身是通的，再去写它才是有意义的一次越权。 */
+    s_ro_page[0] = RO_PAGE_MAGIC;
 #endif
 
 #if (ARKRTOS_USE_MMU_PER_TASK == 1)
@@ -4594,6 +4654,8 @@ int main(void)
         a7_mmu_per_task_register(id_f,
                                  (uint32)(unsigned long)&s_upage_f);
     }
+    /* 同一个任务再登记一页用户只读：多段权限的第一档。 */
+    a7_mmu_per_task_register_ro(id_f, (uint32)(unsigned long)&s_ro_page);
 #endif
 #endif /* ARKRTOS_USE_MMU_PER_TASK */
 #endif /* ARKRTOS_USE_PRIV */
@@ -4676,11 +4738,14 @@ int main(void)
      *   kmark 是 task_f 第一趟要读的地址（期望 DABT 的 far == kmark），
      *   u/f   是两个用户任务各自被授予的那一页（期望落在 SLOT_RAM 池内、
      *         互不相同、4 KB 对齐）。
+     *   ro    是 task_f 额外登记的那一页用户只读页（期望 4 KB 对齐、在池内、
+     *         与 u/f 三者互不相同）：用户态读得到、写就 DABT。
      * MMU 没打开时 u/f 仍是「登记值」，但页表不会用它 —— 门禁按这一行前面
      * 有没有 `[ark] mmu on` 分流判据，不会把「登记了」当成「隔离生效了」。 */
     ARKRTOS_CONSOLE_PRINTF("[ark] mmu on=%lu u=%08lX", (unsigned long)((uint32)ARKRTOS_USE_MMU_PER_TASK), (unsigned long)((uint32)(unsigned long)&s_upage_u));
 #if (ARKRTOS_USE_A7_USER_FAULT == 1)
     ARKRTOS_CONSOLE_PRINTF(" f=%08lX", (unsigned long)((uint32)(unsigned long)&s_upage_f));
+    ARKRTOS_CONSOLE_PRINTF(" ro=%08lX", (unsigned long)((uint32)(unsigned long)&s_ro_page));
 #endif
     ARKRTOS_CONSOLE_PRINTF(" kmark=%08lX slot_base=%08lX slot_total=%08lX\n", (unsigned long)((uint32)(unsigned long)&s_kernel_marker), (unsigned long)((uint32)SLOT_RAM_BASE), (unsigned long)((uint32)SLOT_RAM_TOTAL));
 

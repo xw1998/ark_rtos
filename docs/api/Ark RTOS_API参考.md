@@ -104,7 +104,7 @@
 - [kernelsrc/include/arkrtos_version.h](#kernelsrcincludearkrtos_versionh)（2 项）
 - [kernelsrc/include/arkrtos_vfs.h](#kernelsrcincludearkrtos_vfsh)（49 项）
 - [kernelsrc/port/arm/cortex-a7/arkrtos_a7_paging.c](#kernelsrcportarmcortex-a7arkrtos_a7_pagingc)（13 项）
-- [kernelsrc/port/arm/cortex-a7/arkrtos_a7_platform.c](#kernelsrcportarmcortex-a7arkrtos_a7_platformc)（7 项）
+- [kernelsrc/port/arm/cortex-a7/arkrtos_a7_platform.c](#kernelsrcportarmcortex-a7arkrtos_a7_platformc)（9 项）
 - [kernelsrc/port/arm/cortex-a7/arkrtos_port.c](#kernelsrcportarmcortex-a7arkrtos_portc)（21 项）
 - [kernelsrc/port/arm/cortex-m3/arkrtos_port.c](#kernelsrcportarmcortex-m3arkrtos_portc)（9 项）
 - [kernelsrc/port/arm/cortex-m4/arkrtos_port.c](#kernelsrcportarmcortex-m4arkrtos_portc)（9 项）
@@ -13161,6 +13161,29 @@ uint32_t a7_mmu_user_page(int32_t tid) {
 **该任务登记的用户页基址（0 = 没登记）**
 诊断读数：门禁据此证明「两个用户任务各有一页、地址不同」。
 
+### `void a7_mmu_per_task_register_ro(int32_t tid, uint32_t page) {`
+
+```c
+void a7_mmu_per_task_register_ro(int32_t tid, uint32_t page) {
+```
+
+**再给任务登记一页用户**只读**内存（4 KB 对齐，取整页）**
+- `tid`：任务号（1..ARKRTOS_TASK_MAX_NUM；其它值忽略）
+- `page`：页基址（低 12 位被忽略）
+只记账。该页映射成 PL0 只读 / PL1 可读写：用户态能读、写就权限中止
+（DABT），内核装载期照样写得进去。不参与用户栈与首入规则，用来在
+同一地址空间里同时给出「可写页」和「只读页」两种权限。
+与 a7_mmu_per_task_register 登记的可写页相同则按只读页处理。
+
+### `uint32_t a7_mmu_user_ro_page(int32_t tid) {`
+
+```c
+uint32_t a7_mmu_user_ro_page(int32_t tid) {
+```
+
+**该任务登记的只读页基址（0 = 没登记）**
+诊断读数：门禁据此证明「第二条 DABT 的 far 就是这页」。
+
 ### `uint32_t a7_mmu_user_stack_top(int32_t tid) {`
 
 ```c
@@ -13179,8 +13202,9 @@ static void a7_mmu_task_table_build(int32_t tid) {
 ```
 
 **建该任务的一级/二级表（幂等）**
-三步：内核表为底收 AP → 镜像区改 PL0 只读 → 用户页那 1 MiB 换小节表
-并只把该任务自己那一页打开。全程只写本任务自己的两块表，不碰内核表。
+四步：内核表为底收 AP → 镜像区改 PL0 只读 → 用户页那 1 MiB 换小节表
+并只把该任务自己那一页打开 → （可选）只读页同样按页映射。全程只写
+本任务自己的表，不碰内核表。
 
 ### `static void a7_mmu_load(uint32_t ttbr) {`
 

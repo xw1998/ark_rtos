@@ -286,12 +286,16 @@ def judge_priv(text):
        **本任务** 的 SVC 分桶单调且末值够、异常栈水位线在 (0, 4096) 内、
        页面里的轮次与 `[U]` 行对得上；
     2) 按任务页表（ARKRTOS_USE_MMU_PER_TASK）：`[ark] mmu on=1` 横幅给出两个
-       用户页与内核标记地址 —— 页必须 4 KB 对齐、互不相同、落在 SLOT_RAM 池内；
-       kmark 必须在内核 RAM 且低于 SLOT_RAM 池。task_f 第一趟从用户态读它，
-       必须打出 **DABT(kind=4)** 且 `far == kmark`、`fsr` 是权限中止而不是
-       转换中止（转换中止 = 映射没建，权限中止 = 映射建了但 PL0 无权）；
-    3) 故障回收：两趟踩雷（DABT + UNDEF）各自恰好一条 `[A7 FAULT]`、kind 顺序
-       为 4 → 1、psr 模式位都是 User，任务每次都重跑并最终常驻 `[F] alive pass=3`。
+       用户页、一个用户只读页与内核标记地址 —— 页必须 4 KB 对齐、互不相同、
+       落在 SLOT_RAM 池内；kmark 必须在内核 RAM 且低于 SLOT_RAM 池。task_f 第一
+       趟从用户态读它，必须打出 **DABT(kind=4)** 且 `far == kmark`、`fsr` 是权限
+       中止而不是转换中止（转换中止 = 映射没建，权限中止 = 映射建了但 PL0 无权）；
+       第二趟读只读页必须成功（不许出现 `[F] ro magic BAD`），写同一页必须再打
+       一条 **DABT(kind=4)**、`far == ro`、`fsr` 是**写**权限中止（WnR=1）——
+       这条证明同一地址空间里能同时存在可写页与只读页（多段权限）；
+    3) 故障回收：三趟踩雷（DABT + DABT + UNDEF）各自恰好一条 `[A7 FAULT]`、kind
+       顺序为 4 → 4 → 1、psr 模式位都是 User，任务每次都重跑并最终常驻
+       `[F] alive pass=4`（`[K] f_pass` 同步定格 4）。
 
     4) 浮点现场保存（ARKRTOS_USE_A7_FPU）：`[ark] fpu on=1` 时必须有 `[V] round=N ok`
        至少 MIN_V_ROUNDS 条、**一条 BAD 都不许有**，且 `[W] clobber round=N` 至少
@@ -300,8 +304,8 @@ def judge_priv(text):
        里根本没人写过，那样的 `[V] ok` 是空判。`fpu on=0` 时这两组行都不许出现。
 
     MMU 没打开（`mmu on=0`）时第 2 组按「不隔离」的诚实读数判：必须有且仅有一条
-    `[F] no fault on kmark read (isolation off)`，故障只有 UNDEF 一条。这样
-    两档各自判各自的结论，不会把「没开」当成「开了」。
+    `[F] no fault on kmark read (isolation off)`、不得出现只读页那趟的行，故障
+    只有 UNDEF 一条。这样两档各自判各自的结论，不会把「没开」当成「开了」。
     """
     problems = judge(text)
     tag = "user-task: "
@@ -309,8 +313,10 @@ def judge_priv(text):
     # ---- 横幅：用户页与内核标记 ----
     mmu_on = False
     kmark = None
+    ro_pg = None
     bm = re.search(r"\[ark\] mmu on=(\d+) u=([0-9A-Fa-f]+)"
-                   r"(?: f=([0-9A-Fa-f]+))? kmark=([0-9A-Fa-f]+)"
+                   r"(?: f=([0-9A-Fa-f]+))?(?: ro=([0-9A-Fa-f]+))?"
+                   r" kmark=([0-9A-Fa-f]+)"
                    r" slot_base=([0-9A-Fa-f]+) slot_total=([0-9A-Fa-f]+)", text)
     if not bm:
         problems.append("缺 `[ark] mmu` 横幅（用户页/内核标记地址没有证据）")
@@ -318,12 +324,14 @@ def judge_priv(text):
         mmu_on = bm.group(1) == "1"
         u_pg = int(bm.group(2), 16)
         f_pg = int(bm.group(3), 16) if bm.group(3) else None
-        kmark = int(bm.group(4), 16)
-        sbase = int(bm.group(5), 16)
-        stot = int(bm.group(6), 16)
+        ro_pg = int(bm.group(4), 16) if bm.group(4) else None
+        kmark = int(bm.group(5), 16)
+        sbase = int(bm.group(6), 16)
+        stot = int(bm.group(7), 16)
         if stot == 0:
             problems.append(tag + "slot_total=0（SLOT_RAM 池没有容量）")
-        for name, pg in (("u", u_pg), ("f", f_pg)):
+        seen = {}
+        for name, pg in (("u", u_pg), ("f", f_pg), ("ro", ro_pg)):
             if pg is None:
                 continue
             if pg % 4096 != 0:
@@ -331,8 +339,12 @@ def judge_priv(text):
             if pg < sbase or pg + 4096 > sbase + stot:
                 problems.append(tag + "用户页 %s=%08X 不在 SLOT_RAM 池 "
                                       "[%08X, %08X) 内" % (name, pg, sbase, sbase + stot))
-        if f_pg is not None and f_pg == u_pg:
-            problems.append(tag + "两个用户任务拿到同一页 %08X（页隔离失效）" % u_pg)
+            if pg in seen:
+                problems.append(tag + "用户页 %s 与 %s 是同一页 %08X（页隔离失效）"
+                                % (seen[pg], name, pg))
+            seen[pg] = name
+        if mmu_on and ro_pg is None:
+            problems.append(tag + "横幅缺 ro=（只读页地址没有证据，多段权限判不了）")
         if not (A7_KERNEL_RAM_BASE <= kmark < sbase):
             problems.append(tag + "kmark=%08X 不在内核 RAM [%08X, %08X) 内"
                             "（读它就不是「越权读内核数据」了）"
@@ -412,27 +424,33 @@ def judge_priv(text):
         if faults != sorted(faults):
             problems.append(tag + "[K] faults 计数倒退：%s（回收计数被清零）"
                             % faults[:8])
-        want_faults = 2 if mmu_on else 1
+        want_faults = 3 if mmu_on else 1
         if faults[-1] != want_faults:
             problems.append(tag + "[K] faults 终值 %d != %d（%s）"
                             % (faults[-1], want_faults,
-                               "DABT+UNDEF 两次回收" if mmu_on else "只有 UNDEF 一次"))
-        if fpass[-1] != 2 and fpass[-1] != 3:
-            problems.append(tag + "[K] f_pass=%d（应在 2 = 两次踩雷跑完，或 3 = 常驻）"
+                               "DABT+DABT+UNDEF 三次回收" if mmu_on
+                               else "只有 UNDEF 一次"))
+        if fpass[-1] != 4:
+            problems.append(tag + "[K] f_pass=%d（应在 4 = 三趟踩雷跑完并常驻）"
                             % fpass[-1])
     elif mmu_on:
         problems.append(tag + "[K] 缺 svc_f/tstk_f/faults 列（故障回收用例没编进来）")
 
-    # ---- [F]：两趟踩雷 ----
+    # ---- [F]：三趟踩雷 ----
     if text.count("[F] enter pass=1") != 1:
         problems.append(tag + "`[F] enter pass=1` 出现 %d 次 != 1"
                         % text.count("[F] enter pass=1"))
-    if text.count("[F] pass=2 udf") != 1:
-        problems.append(tag + "`[F] pass=2 udf` 出现 %d 次 != 1"
-                        % text.count("[F] pass=2 udf"))
-    alive = len(re.findall(r"\[F\] alive pass=3", text))
+    ro_lines = text.count("[F] pass=2 ro")
+    want_ro = 1 if mmu_on else 0
+    if ro_lines != want_ro:
+        problems.append(tag + "`[F] pass=2 ro` 出现 %d 次 != %d"
+                        % (ro_lines, want_ro))
+    if text.count("[F] pass=3 udf") != 1:
+        problems.append(tag + "`[F] pass=3 udf` 出现 %d 次 != 1"
+                        % text.count("[F] pass=3 udf"))
+    alive = len(re.findall(r"\[F\] alive pass=4", text))
     if alive < MIN_F_ALIVE:
-        problems.append(tag + "[F] alive pass=3 只有 %d 行 < %d（回收后任务没在跑）"
+        problems.append(tag + "[F] alive pass=4 只有 %d 行 < %d（回收后任务没在跑）"
                         % (alive, MIN_F_ALIVE))
 
     # ---- [A7 FAULT]：两次踩雷各自恰好一条，且是「权限中止 + 正确地址」 ----
@@ -442,7 +460,7 @@ def judge_priv(text):
     faults = re.findall(r"\[A7 FAULT\] task=(\d+) kind=(\d+) pc=" + _hx +
                         r" psr=" + _hx + r" lr=" + _hx + r" usp=" + _hx +
                         r"(?: fsr=" + _hx + r" far=" + _hx + r")?", text)
-    want_kinds = ["4", "1"] if mmu_on else ["1"]
+    want_kinds = ["4", "4", "1"] if mmu_on else ["1"]
     if len(faults) != len(want_kinds):
         problems.append(tag + "[A7 FAULT] 行数为 %d != %d（少了 = 故障被当致命停机，"
                               "多了 = 任务在无限重启）" % (len(faults), len(want_kinds)))
@@ -451,7 +469,8 @@ def judge_priv(text):
         if kinds != want_kinds:
             problems.append(tag + "[A7 FAULT] kind 序列 %s != %s（%s）"
                             % (kinds, want_kinds,
-                               "应先 DABT(4) 再 UNDEF(1)" if mmu_on else "只应 UNDEF(1)"))
+                               "应先 DABT(4)、再 DABT(4)、最后 UNDEF(1)"
+                               if mmu_on else "只应 UNDEF(1)"))
         tids = set(f[0] for f in faults)
         if len(tids) != 1:
             problems.append(tag + "[A7 FAULT] 故障来自多个任务 %s（不是同一个用例）"
@@ -474,6 +493,24 @@ def judge_priv(text):
             if fsr is not None and (fsr & 0x0F) not in (0x0D, 0x0F):
                 problems.append(tag + "[A7 FAULT] fsr=%02X 不是权限中止"
                                       "（0xD/0xF；转换中止 = 页表没建好）" % fsr)
+            # 第二条 DABT 必须是「写只读页」：far == ro，且 WnR(bit11)=1。
+            if len(faults) >= 2:
+                dabt2 = faults[1]
+                fsr2 = int(dabt2[6], 16) if dabt2[6] else None
+                far2 = int(dabt2[7], 16) if dabt2[7] else None
+                if far2 is None:
+                    problems.append(tag + "[A7 FAULT] 第二条 DABT 缺 far"
+                                          "（只读页越权地址没有证据）")
+                elif ro_pg is not None and far2 != ro_pg:
+                    problems.append(tag + "[A7 FAULT] 第二条 DABT far=%08X != "
+                                          "ro=%08X（不是写只读页那一条指令）"
+                                    % (far2, ro_pg))
+                if fsr2 is not None and (fsr2 & 0x0F) not in (0x0D, 0x0F):
+                    problems.append(tag + "[A7 FAULT] 第二条 DABT fsr=%02X 不是"
+                                          "权限中止（0xD/0xF）" % fsr2)
+                if fsr2 is not None and (fsr2 & 0x800) == 0:
+                    problems.append(tag + "[A7 FAULT] 第二条 DABT fsr=%02X 的 WnR=0"
+                                          "（不是写访问，只读权限没被判到）" % fsr2)
 
     if "[A7 FAULT] recover failed" in text:
         problems.append(tag + "出现 recover failed（内核没接住这次故障）")
@@ -485,6 +522,15 @@ def judge_priv(text):
     if (not mmu_on) and nofault != 1:
         problems.append(tag + "MMU 未开时 `no fault on kmark read` 出现 %d 次 != 1"
                         % nofault)
+    if mmu_on:
+        if "[F] ro magic BAD" in text:
+            problems.append(tag + "只读页 magic 读错（读这一页本身就失败，"
+                                  "说明映射或权限搭错，不是越权写）")
+        if "[F] ro write did not fault" in text:
+            problems.append(tag + "写只读页没有 fault（只读权限没生效）")
+    else:
+        if "[F] ro magic BAD" in text or "[F] ro write did not fault" in text:
+            problems.append(tag + "MMU 未开却出现只读页那趟的行（口径串了）")
 
     # ---- 浮点现场保存（[ark] fpu on=） ----
     fm = re.search(r"\[ark\] fpu on=(\d+)(?: v=(\d+) w=(\d+))?", text)
@@ -523,9 +569,11 @@ def judge_priv(text):
 def _synthetic_priv(u_rounds=8, ms_base=12, drop_u=False, drop_k=False,
                     drop_banner=False, ms_desc=False, mmu_on=True,
                     u_page=0x809F1000, f_page=0x809F0000,
+                    ro_page=0x809F2000, ro_far=None, ro_fsr="0000080F",
+                    ro_lines=1, ro_magic_bad=False, ro_nofault=False,
                     kmark=0x80202030, slot_base=0x809F0000, slot_total=0x10000,
                     svc_u_step=3, svc_u_stall=False, tstk_u=188, tstk_f=248,
-                    final_faults=None, final_fpass=2, enter_lines=1,
+                    final_faults=None, final_fpass=4, enter_lines=1,
                     udf_lines=1, alive_lines=8, fault_kinds=None,
                     fault_psr="60000010", far=None, fsr="0000000D",
                     no_fault_line=None, recover_failed=False, fatal=False,
@@ -539,10 +587,11 @@ def _synthetic_priv(u_rounds=8, ms_base=12, drop_u=False, drop_k=False,
     lines.append("[ark] tstack a=%08X b=%08X u=%08X f=%08X idle=%08X"
                  % (0x8020A000, 0x8020B000, 0x8020C000, 0x8020D000, 0x80209000))
     if not drop_banner:
-        lines.append("[ark] mmu on=%d u=%08X f=%08X kmark=%08X slot_base=%08X "
+        lines.append("[ark] mmu on=%d u=%08X f=%08X%s kmark=%08X slot_base=%08X "
                      "slot_total=%08X"
-                     % (1 if mmu_on else 0, u_page, f_page, kmark,
-                        slot_base, slot_total))
+                     % (1 if mmu_on else 0, u_page, f_page,
+                        (" ro=%08X" % ro_page) if (mmu_on and ro_page is not None) else "",
+                        kmark, slot_base, slot_total))
     if not drop_fpu_banner:
         lines.append("[ark] fpu on=%d%s"
                      % (1 if fpu_on else 0,
@@ -556,7 +605,9 @@ def _synthetic_priv(u_rounds=8, ms_base=12, drop_u=False, drop_k=False,
             lines.append("[W] clobber round=%d" % r)
     if mmu_on:
         far = kmark if far is None else far
-        kinds = fault_kinds if fault_kinds is not None else [4, 1]
+        rfar = ro_far if ro_far is not None else (
+            ro_page if ro_page is not None else 0x809F2000)
+        kinds = fault_kinds if fault_kinds is not None else [4, 4, 1]
     else:
         kinds = fault_kinds if fault_kinds is not None else [1]
     want_faults = len(kinds)
@@ -564,26 +615,49 @@ def _synthetic_priv(u_rounds=8, ms_base=12, drop_u=False, drop_k=False,
         final_faults = want_faults
 
     order = []
-    for i, k in enumerate(kinds):
+    dabt_n = 0
+    for k in kinds:
         if k == 4:
-            order.append(("fault", "[A7 FAULT] task=4 kind=4 pc=0x%08x "
-                                  "psr=0x%s lr=0x%08x usp=0x%08x "
-                                  "fsr=0x%s far=0x%08x"
-                          % (0x8000BBC0, fault_psr, 0x8000BBB0,
-                             f_page + 0xFF0, fsr, far)))
+            if dabt_n == 0:
+                order.append(("fault", "[A7 FAULT] task=4 kind=4 pc=0x%08x "
+                                      "psr=0x%s lr=0x%08x usp=0x%08x "
+                                      "fsr=0x%s far=0x%08x"
+                              % (0x8000BBC0, fault_psr, 0x8000BBB0,
+                                 f_page + 0xFF0, fsr, far)))
+            else:
+                order.append(("fault", "[A7 FAULT] task=4 kind=4 pc=0x%08x "
+                                      "psr=0x%s lr=0x%08x usp=0x%08x "
+                                      "fsr=0x%s far=0x%08x"
+                              % (0x8000C21C, fault_psr, 0x8000C210,
+                                 f_page + 0xFF0, ro_fsr, rfar)))
+            dabt_n += 1
         else:
             order.append(("fault", "[A7 FAULT] task=4 kind=1 pc=0x%08x "
                                   "psr=0x%s lr=0x%08x usp=0x%08x"
                           % (0x8000BC98, fault_psr, 0x8000BC98,
                              f_page + 0x1000)))
+    # 只读页那趟的可观测行插在第一条 DABT 之后（真实串口就是这个顺序）。
+    if mmu_on:
+        pos = 0
+        for i, (knd, _) in enumerate(order):
+            if knd == "fault":
+                pos = i + 1
+                break
+        extra = ["[F] pass=2 ro"] * ro_lines
+        if ro_magic_bad:
+            extra.append("[F] ro magic BAD")
+        if ro_nofault:
+            extra.append("[F] ro write did not fault (isolation off)")
+        for j, ln in enumerate(extra):
+            order.insert(pos + j, ("ro", ln))
     for _ in range(enter_lines):
         order.insert(0, ("enter", "[F] enter pass=1"))
     for _ in range(udf_lines if len(kinds) > 1 or not mmu_on else 0):
-        order.append(("udf", "[F] pass=2 udf"))
+        order.append(("udf", "[F] pass=3 udf"))
     if recover_failed:
         order.append(("pfail", "[A7 FAULT] recover failed"))
     for _ in range(alive_lines):
-        order.append(("alive", "[F] alive pass=3"))
+        order.append(("alive", "[F] alive pass=4"))
     nf = (0 if mmu_on else 1) if no_fault_line is None else no_fault_line
     for _ in range(nf):
         order.append(("nofault", "[F] no fault on kmark read (isolation off)"))
@@ -675,10 +749,21 @@ def self_check():
         ("tstk_f 为 0", _synthetic_priv(tstk_f=0)),
         ("faults 终值不足（少一次回收）", _synthetic_priv(final_faults=1)),
         ("正文没有 [F] enter pass=1", _synthetic_priv(enter_lines=0)),
-        ("正文没有 [F] pass=2 udf", _synthetic_priv(udf_lines=0)),
+        ("正文没有 [F] pass=3 udf", _synthetic_priv(udf_lines=0)),
         ("回收后任务没活", _synthetic_priv(alive_lines=0)),
         ("缺 DABT（只有 UNDEF）", _synthetic_priv(fault_kinds=[1])),
         ("kind 顺序反（先 UNDEF 后 DABT）", _synthetic_priv(fault_kinds=[1, 4])),
+        ("只读页那趟没写（少一条 DABT）", _synthetic_priv(fault_kinds=[4, 1])),
+        ("只读页那趟没有 [F] pass=2 ro", _synthetic_priv(ro_lines=0)),
+        ("只读页 magic 读错", _synthetic_priv(ro_magic_bad=True)),
+        ("写只读页没有 fault", _synthetic_priv(ro_nofault=True)),
+        ("第二条 DABT far 不等于 ro", _synthetic_priv(ro_far=0x809F3000)),
+        ("第二条 DABT fsr 的 WnR=0（看着像读）", _synthetic_priv(ro_fsr="0000000D")),
+        ("第二条 DABT fsr 是转换中止", _synthetic_priv(ro_fsr="00000805")),
+        ("只读页未 4 KB 对齐", _synthetic_priv(ro_page=0x809F2800)),
+        ("只读页与可写页同一页", _synthetic_priv(ro_page=0x809F1000)),
+        ("横幅缺 ro=", _synthetic_priv(ro_page=None)),
+        ("f_pass 停在 3", _synthetic_priv(final_fpass=3)),
         ("故障 psr 不是 User", _synthetic_priv(fault_psr="60000013")),
         ("far 不等于 kmark", _synthetic_priv(far=0x80202100)),
         ("fsr 是转换中止而非权限中止", _synthetic_priv(fsr="00000005")),
@@ -916,8 +1001,8 @@ def main(argv):
             print("\nQEMU-A7-KERNEL-GATE FAIL (reading priv)")
             return 1
         ok("[U] round>=%d mode=user, [K] svc_u/tstk ok, per-task page tables "
-           "(DABT far==kmark), 2 faults recovered, [V]>=%d ok / [W]>=%d "
-           "(VFP ctx save), no FATAL/STK on %s"
+           "(DABT far==kmark; 写只读页 DABT far==ro 且 WnR=1), 3 faults "
+           "recovered, [V]>=%d ok / [W]>=%d (VFP ctx save), no FATAL/STK on %s"
            % (MIN_U_ROUNDS, MIN_V_ROUNDS, MIN_W_ROUNDS, MACHINE),
            tag="imx6ul-user")
         # 档 3：IRQ=1，内核中断核心跑在真 GIC 上 —— SGI 真投递、真应答。

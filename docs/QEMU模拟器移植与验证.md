@@ -10490,11 +10490,15 @@ SVC 进内核，但**它照样能读写整个物理空间**：本档（`example/
 | --- | --- |
 | 镜像区 `[CHIP_FLASH_BASE, +CHIP_FLASH_SIZE)` | PL0 只读、可执行（取指 + 常量） |
 | 该任务登记的那一页 4 KB | PL0 可读写（行缓冲、计数、用户栈） |
+| 该任务登记的那一页 4 KB（只读，可选） | PL0 只读、不可执行；PL1 仍可写（多段权限第一档，见 §28） |
 | 内核 `.data`/`.bss`/异常栈/页表 | PL1 独占（PL0 访问 = DABT，fsr = 权限中止） |
 | 别的任务的页、`SLOT_RAM` 里别的窗口 | PL1 独占 |
 | 外设 MMIO（UART/GIC/GPT） | PL1 独占 |
 
 ### 20.4 实测读数（2026-11-30，15 s，PRIV=1 MMU=1，`-icount shift=3`）
+
+> 2026-12-02 起 task_f 扩成三段踩雷（多一段「写用户只读页」），横幅多了 `ro=`，
+> 当前读数与判据见 §28；下面是这次扩展之前的两段读数，保留作为该档的起点。
 
 ```
 [ark] tstack a=80208960 b=80209960 u=8020A960 f=8020B960 idle=80207960
@@ -10554,8 +10558,9 @@ kind 顺序反、`far` 不符、`fsr` 是转换中止、开着页表却有 `no f
    改不了）。真正的「每镜像独立可执行窗口」要等 ELF 装载路径给每个镜像单独
    规划区间。
 3. **4 KB 粒度**：同一 1 MiB 段里别的页默认 PL1 独占，只有登记的那一页给 PL0，
-   所以「同一段里的邻页」是安全的；但一个任务只能登记**一页**，还没有多段
-   权限（`.text`/`.rodata`/`.data`/`.bss` 分别设权）的能力。
+   所以「同一段里的邻页」是安全的。多段权限的**第一档已交付**（2026-12-02，
+   同一任务可登记一页 PL0 可写 + 一页 PL0 只读，见 §28）；仍没有的是按
+   `.text`/`.rodata`/`.data`/`.bss` 逐段设权（那要 ELF 装载给每镜像独立区间）。
 4. **`.userram` 是 QEMU 口径的固定选址**：它落在 `SLOT_RAM` 池头部并由链接
    断言守住上界；真机上由镜像装载器把用户页放进该镜像自己的 `SLOT_RAM` 窗口，
    这一段只负责证明机制成立。
@@ -10568,7 +10573,8 @@ kind 顺序反、`far` 不符、`fsr` 是转换中止、开着页表却有 `no f
 ### 20.7 下一步
 
 - ~~VFP/NEON 现场保存~~ —— **已做**，见 §21；
-- 用户页的多段权限（把 `.text`/`.rodata`/`.data` 分开映射）；
+- ~~用户页的多段权限第一档（可写页 + 只读页同空间）~~ —— **已做**，见 §28；
+  逐段（`.text`/`.rodata`/`.data`）设权仍要等 ELF 装载的可执行窗口；
 - ASID 与 `TLBIASID`，把切表开销从「全 TLB 失效」降到「按 ASID 失效」。
 
 ## 21. Cortex-A7 VFP 现场保存：把「两个任务共用一个寄存器堆」这条补上
@@ -11831,3 +11837,93 @@ GICv2 的 SGI 位在 `GICD_ISENABLER0/ICENABLER0[15:0]` 是 **RAO/WI** —— �
 - 不验共享中断线（`IRQF_SHARED` 明确不支持）、不验 threaded IRQ、不验中断亲和性；
 - 不验优先级抢占（核心不嵌套）；
 - QEMU 的 GIC 是模型，真机的 `ICFGR` 复位值 / 去抖要再核。
+
+## 28. Cortex-A7 用户页多段权限：同一地址空间里两种权限（2026-12-02）
+
+### 28.1 这一节验什么
+
+[欠账盘点](欠账盘点.md) §六 的「仍未做」里有一条「用户页多段权限」：一个用户
+任务只能登记**一页**、且只有一种权限（PL0 可读写），做不到「这页能写、那页只能
+读」。这一节交付第一档：**同一任务的页表里同时存在 PL0 可写页与 PL0 只读页**，
+写只读页必须是权限中止（DABT），而且 `far` 就是那一页、`fsr` 的 `WnR` 位为 1。
+
+### 28.2 机制
+
+- 新增 `a7_mmu_per_task_register_ro(tid, page)`：只记账（`s_a7_user_ro_page[]`），
+  与可写页登记互不影响；
+- 建表时多一步：只读页描述符 = `pa | PG_ATTR_NORMAL | PG_AP_PL0_RO | PG_XN |
+  PG_TYPE_SMALL`。`PG_AP_PL0_RO = 0x0020`（AP[1:0]=0b10：PL1 读写、PL0 只读），
+  `PG_XN = 0x0001`（用户态不可执行）。选 0b10 而不是 0b111：内核装载期（PL1）
+  要能写这一页，0b111 会把内核自己也锁成只读；
+- 只读页与可写页在**同一 1 MiB 段**时复用同一张二级表；不同段时用第二张二级表
+  `s_a7_l2_task_ro[]` 给那一段建表（同样先全 PL1，只开这一页）。多 32×1 KB
+  `.bss`；
+- 页表仍在内核 `.bss`（PL1 独占），用户任务看不到也改不了自己的表。
+
+### 28.3 夹具（`example/qemu_imx6ull_ark/main.c` 的 `task_f`）
+
+三段踩雷，趟号仍存在用户页的 `pass` 字段（重启只换栈，不换地址空间）：
+
+| 趟 | 动作 | 期望 |
+| --- | --- | --- |
+| pass=0 → 1 | 读内核 `.data` 的 `s_kernel_marker` | DABT(kind=4)，`far == kmark` |
+| pass=1 → 2 | 先读只读页拿 magic（`0x5A5A0002`），再写同一页 | 读成功；写 ⇒ DABT(kind=4)，`far == ro`，`fsr` 的 `WnR=1` |
+| pass=2 → 3 | `udf #0` | UNDEF(kind=1) |
+| pass=3 → 4 | 每 1000 ms 打 `[F] alive pass=4` | 三次回收后仍常驻 |
+
+只读页是 `.userram` 里的独立 4 KB（`s_ro_page[]`），magic 由内核在起调度前写入。
+若按任务页表没开（`mmu on=0`），第一趟读不 fault，任务打印
+`[F] no fault on kmark read (isolation off)` 后**跳过**只读页那趟写（内核表下它
+对 PL0 可写，写了也静默成功），直接走 udf —— 两档各判各的结论。
+
+### 28.4 实测读数（2026-12-02，45 s，PRIV=1 MMU=1，`-icount shift=auto`）
+
+```
+[ark] mmu on=1 u=809F2000 f=809F1000 ro=809F0000 kmark=80202030 slot_base=809F0000 slot_total=00010000
+[F] enter pass=1
+[A7 FAULT] task=4 kind=4 pc=0x8000c114 psr=0x60000010 lr=0x8000c104 usp=0x809f1fe8 fsr=0x0000000d far=0x80202030
+[F] pass=2 ro
+[A7 FAULT] task=4 kind=4 pc=0x8000c21c psr=0x60000010 lr=0x8000c210 usp=0x809f1fe8 fsr=0x0000080f far=0x809f0000
+[F] pass=3 udf
+[A7 FAULT] task=4 kind=1 pc=0x8000c18c psr=0x60000010 lr=0x8000c18c usp=0x809f1fe8
+[F] alive pass=4
+[K] svc_user=8 svc_u=3 tstk_u=496 svc_f=5 tstk_f=496 faults=3 f_pass=3 u_round=1
+```
+
+逐条读：
+
+- `u=809F2000` / `f=809F1000` / `ro=809F0000`：三页 4 KB 对齐、互不相同、
+  都在 `SLOT_RAM` 池内；
+- 第二条 `[A7 FAULT]`：`far=809F0000` 恰好是 `ro`，`fsr=0x0000080F` 低 4 位是
+  `0xF`（权限中止）、**bit11 (`WnR`) = 1**（写访问）。这是「只读权限真的生效」的
+  硬证据：同一条页表里可写页（`f=809F1000`）写得进去、只读页写就中止；
+- `faults=3`、`f_pass` 收尾定格 4（`pass=4` 常驻，与串口 `[F] alive pass=4`
+  说的是同一件事）；
+- 三条 `[A7 FAULT]` 的 `psr=0x60000010` 模式位都是 User(0x10)：故障全部来自
+  用户态，不是内核自己踩的。
+
+### 28.5 门禁判据（`judge_priv`）
+
+1. 横幅多一个 `ro=`：三页都必须 4 KB 对齐、互不相同、落在
+   `[slot_base, slot_base+slot_total)` 内；`mmu on=1` 时缺 `ro=` 直接判红；
+2. `[A7 FAULT]` 恰好 3 条、kind 依次 `4 → 4 → 1`、psr 都是 User；
+   第一条 `far == kmark`，第二条 `far == ro`、`fsr` 低 4 位 ∈ {0xD,0xF} 且
+   `WnR` 位 = 1（不是读中止）；`faults` 终值 = 3，`f_pass` 终值 = 4；
+3. `[F] enter pass=1` / `[F] pass=2 ro` / `[F] pass=3 udf` 各恰好 1 条、
+   `[F] alive pass=4` ≥ 门限；不许出现 `[F] ro magic BAD`（读这一页本身就失败）
+   与 `[F] ro write did not fault`（只读权限没生效）；
+4. `mmu on=0` 档：`ro` 那趟的行一条都不许出现，故障只有 UNDEF 一条。
+
+`self_check()` 同步新增 13 类退化：只读页那趟少一条 DABT、缺 `[F] pass=2 ro`、
+magic 读错、写没 fault、第二条 `far` 不符、`WnR=0`、`fsr` 是转换中止、只读页
+未对齐/与可写页同页、横幅缺 `ro=`、`f_pass` 停在 3……每条都必须判红。
+
+### 28.6 边界
+
+- 只读页是 QEMU 夹具口径（`.userram` 固定选址），真机上应由镜像装载器把
+  `.text`/`.rodata` 之类的段映射成只读，位置由各镜像自己的 `SLOT_RAM` 窗口决定；
+- **不是**逐段设权：现在能同时给「一页 RW + 一页 RO」，还不能按
+  `.text`/`.rodata`/`.data`/`.bss` 自动分权（等 ELF 装载的可执行窗口）；
+- 只读页 `XN` 只是写进描述符，本档没有「从用户态跳到只读页取指」的用例，
+  所以「不可执行」这一位没有运行时读数；
+- 仍然每次切表 `TLBIALL`，没有 ASID（同 §20.6）。
