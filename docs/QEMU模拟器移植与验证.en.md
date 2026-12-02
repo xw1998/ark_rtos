@@ -3684,8 +3684,10 @@ count lags by one full period).
 
 **How it was found — code comparison, not a guess**: comparing all three ports against the
 §5.11.3 checklist, la64 and rv32 both have `if(s_in_trap != 0u) return;` in front of the
-`csrxchg`, la32 did not. Counting `s_in_trap` sites: la64 has nine, la32 had four before the fix
-(readers in `in_isr` / `switch_task`, plus the `++` / `--` in `la_trap_c`) — exactly this one missing.
+`csrxchg`, la32 did not. Counting `s_in_trap` sites: la64 has nine (the definition, two gates, the `in_isr`
+read, two assignments on the TLB-refill path, and the `++` / `--` in `la_trap_c`); la32 had only
+five before the fix (the definition, the `in_isr` / `switch_task` reads, and the `++` / `--` in
+`la_trap_c`) — the missing one is exactly this gate.
 
 **Fix**: the same gate, verbatim: return immediately when `s_in_trap != 0`. On the way out,
 `PRMD.PIE` restores the interrupted state and `ertn` re-enables interrupts; doing nothing here is

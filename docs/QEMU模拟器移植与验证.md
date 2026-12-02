@@ -7041,8 +7041,10 @@ Flash 电离与外部中断延迟，也没有 LA32 实板可对照；时序类�
 
 **怎么发现的（代码对照，不是猜）**：按 §5.11.3 的症状清单比三份端口 ——
 la64 与 rv32 的 `enable_irq` 都在 `csrxchg` 之前有 `if(s_in_trap != 0u) return;`，
-la32 的同一函数里没有；再数 `s_in_trap` 的出现处：la64 九处，la32 修复前四处
-（`in_isr` / `switch_task` 读、`la_trap_c` 的 `++` / `--`），正好缺这一处。
+la32 的同一函数里没有；再数 `s_in_trap` 的出现处：la64 共九处（定义、两处
+闸门、`in_isr` 读、TLB refill 路径的两处赋值、`la_trap_c` 的 `++` / `--`），
+la32 修复前只有五处（定义、`in_isr` / `switch_task` 两处读、`la_trap_c` 的
+`++` / `--`），缺的正是这道闸门。
 
 **修法**：与 la64/rv32 逐字同一道闸门 —— `s_in_trap != 0u` 时直接返回。
 异常返回时 `PRMD.PIE` 会按被打断时的状态恢复，该开的中断由 `ertn` 负责开，
