@@ -271,7 +271,7 @@
  * `utest run` / `sec all` / `audit` / `dmesg` 之后 timer daemon 用到
  * 372/384 B = 96%，只剩 12 B。本 port 的陷阱帧压在被中断任务的栈上
  * （一帧 128 B），任何一次中断正好切到它就踩出去。
- * 给 256 字 = 1 KB（与 board/la32_generic 同值），改后同口径复测。 */
+ * 给 256 字 = 1 KB（与 board/qemu_loongarch32 同值），改后同口径复测。 */
 #undef  ARKRTOS_TIMER_TASK_STACK_WORDS
 #define ARKRTOS_TIMER_TASK_STACK_WORDS (256)
 

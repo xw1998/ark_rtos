@@ -619,7 +619,7 @@ U-13 把栈底守卫接上之后，`stack raw` 能同时给两路读数：`fill`
 | 镜像（改后实测） | —— | text 235828 / data 128 / bss 628228；相对改前只多 `.bss`，增量为 160 字 × 4 = **640 B**（算术，未单独重建改前镜像去对） |
 
 改法：`board/qemu_riscv32/arkrtos_board_config.h` 里覆盖
-`ARKRTOS_TIMER_TASK_STACK_WORDS` 为 256（与 `board/la32_generic` 同值），
+`ARKRTOS_TIMER_TASK_STACK_WORDS` 为 256（与 `board/qemu_loongarch32` 同值），
 默认值（96）不动，所以其它板子体积与行为零变化。
 
 **同口径的其它端口读数**（跑同一组 `utest run` / `sec all` / `audit` / `dmesg`）：
@@ -1421,7 +1421,7 @@ uint32 loops = (us > (0xFFFFFFFFu / factor)) ? (0xFFFFFFFFu / factor) : (us * fa
 
 两处一起修：
 
-1. 三个目标（`qemu_loongarch64` / `qemu_riscv32` / `la32_generic`）的链接
+1. 三个目标（`qemu_loongarch64` / `qemu_riscv32` / `qemu_loongarch32`）的链接
    脚本都 `KEEP` 构造段，启动代码按 `__init_array_start..__init_array_end`
    遍历并调用（LA64 还要注意 `-mstrict-align` 下的取指对齐）；
 2. **判据收紧**：`shell_check.py` 改为要求 `N matched, N passed, 0 failed`
@@ -1741,7 +1741,7 @@ ERA=entry / PRMD=4`）。在本例里恰好相反：这一帧**一次都没被�
 ```
 
 `board/qemu_loongarch64/arkrtos_board_config.h` 取 `512`，
-`board/la32_generic/arkrtos_board_config.h` 取 `256`（LA32 帧 128 B）。
+`board/qemu_loongarch32/arkrtos_board_config.h` 取 `256`（LA32 帧 128 B）。
 `nm` 复核 `arkrtos_timer_task_stack` 变为 `0x800`。
 
 **可复用的口径**：**这个移植的陷阱帧落在任务栈上**，所以任何「会跑用户回调的
@@ -6711,9 +6711,9 @@ find D:/env/tools/qemu -name "qemu-system-loongarch32*"
 ```
 kernelsrc/port/loongarch/la32/arkrtos_port.c        # HAL 实现（4 字节槽帧）
 kernelsrc/port/loongarch/la32/arkrtos_context.S     # eentry / 就地切换 / resume / idle
-board/la32_generic/arkrtos_board.{c,h}             # 「通用 LA32 参考目标」
-board/la32_generic/arkrtos_board_config.h          # ARKRTOS_ARCH_CORE = 0x0301（LA32）
-example/la32_generic/{main.c,start.S,link.ld.in,gen_ldconsts.py,libc_shim.c,Makefile}
+board/qemu_loongarch32/arkrtos_board.{c,h}             # 「通用 LA32 参考目标」
+board/qemu_loongarch32/arkrtos_board_config.h          # ARKRTOS_ARCH_CORE = 0x0301（LA32）
+example/qemu_loongarch32/{main.c,start.S,link.ld.in,gen_ldconsts.py,libc_shim.c,Makefile}
 ```
 
 叫 `qemu_loongarch32` 会让人以为有台机器能跑，那是在造证据。
@@ -6876,7 +6876,7 @@ $ wsl -l -v
 
 再补一条正面事实（避免把「跑不了」读成「什么都没有」）：**编译侧是齐的**。
 `D:/LoongIDE/la32-tool/bin/loongarch32-newlib-elf-gcc.exe`（GCC 8.3.0）在，
-`example/la32_generic` 的产物能出；缺的只有执行载体这一件东西。
+`example/qemu_loongarch32` 的产物能出；缺的只有执行载体这一件东西。
 
 **判词不变：`la32_execution_carrier` = `carrier_unavailable_on_this_machine`
 （2026-11-19 复核，无新载体）。** 三条不许读法照旧：不等于 LA32 port 的代码
@@ -6906,11 +6906,11 @@ EXEC_P, HAS_SYMS, D_PAGED
 start address 0x00200000
 
    text    data     bss     dec     hex  filename
-  52280      56   15968   68304   10ad0  build/la32_generic/ark_la32_generic.elf
+  52280      56   15968   68304   10ad0  build/qemu_loongarch32/ark_qemu_loongarch32.elf
 ```
 
 > 上面这一份是**只开调度/同步/阻塞唤醒**的最小档，已经不是当前默认。
-> 现在 `board/la32_generic/arkrtos_board_config.h` 默认打开的是与 la64 对齐的
+> 现在 `board/qemu_loongarch32/arkrtos_board_config.h` 默认打开的是与 la64 对齐的
 > 全功能档（Shell / 日志环 / 块设备 / littlefs / VFS / procfs / UTEST）。
 
 全镜像反汇编中 `st.d|ld.d|addi.d|lu32i.d|lu52i.d|pcalau12i` 匹配数为 **0**。
@@ -6958,7 +6958,7 @@ return lo;
 
 ### 6.6 `run` 目标故意报错
 
-`make -f example/la32_generic/Makefile run` 会打印一段说明并**失败**
+`make -f example/qemu_loongarch32/Makefile run` 会打印一段说明并**失败**
 （recipe 里 `exit 1`，make 自身退出码 2 并打 `make: *** [run] Error 1`）：
 
 ```
@@ -6969,7 +6969,7 @@ ERROR: no runnable LoongArch32 execution target on this host.
     machine ls3a5k32), but its release binaries are Linux-only and this host
     has neither a WSL distro nor MSYS2 -- see docs section 6.1.
   - There is no LA32 board on this machine either.
-  This target only verifies build + link: build/la32_generic/ark_la32_generic.elf
+  This target only verifies build + link: build/qemu_loongarch32/ark_qemu_loongarch32.elf
 ```
 
 这是刻意的：宁可明确报错，也不给一个「看起来跑起来了」的错答案。
@@ -6987,7 +6987,7 @@ ERROR: no runnable LoongArch32 execution target on this host.
 | 地址映射 0x200000 起、UART @0x1FE001E0 | la64 QEMU virt 约定 | 无。接真实芯片必须重写 `.text` 起点与 `.data` LMA |
 | 构建告警 | — | 仅 14 条 `variably modified 'arkrtos_app_off_*_check'`（分区头既有写法，la64 同）+ 1 条 `'p_tsk' may be used uninitialized`（内核既有） |
 
-接上任何 LA32 载体（模拟器或芯片）时，先跑一遍 `example/la32_generic/main.c`
+接上任何 LA32 载体（模拟器或芯片）时，先跑一遍 `example/qemu_loongarch32/main.c`
 的四组读数（500 ms 节拍、A/B 交替、`svc_ok`、无 `[dbg]`），才能把哪一条
 从「搬来的」改成「实测的」。
 
@@ -7005,11 +7005,11 @@ ERROR: no runnable LoongArch32 execution target on this host.
 | 层 | la64 QEMU 目标 | LA32 参考目标 | 差异 |
 |---|---|---|---|
 | 日志 | `LOG` + `LOG_RING` | 同 | 无 |
-| 块设备 | `BLK`，`ram0` = RAM 模拟 NOR（512 KB / 4 KB 擦除） | 同（`board/la32_generic/drvblk.c`） | 无（那一份本身与指针宽度无关） |
+| 块设备 | `BLK`，`ram0` = RAM 模拟 NOR（512 KB / 4 KB 擦除） | 同（`board/qemu_loongarch32/drvblk.c`） | 无（那一份本身与指针宽度无关） |
 | 文件系统 | `FS` + `VFS` + `VFS_LFS` + `PROCFS` | 同 | 无 |
-| 控制台 | `SHELL`，ns16550a 注册为 `ttyS0`，收发轮询 | 同（`board/la32_generic/drvuart.c`） | 无 |
+| 控制台 | `SHELL`，ns16550a 注册为 `ttyS0`，收发轮询 | 同（`board/qemu_loongarch32/drvuart.c`） | 无 |
 | 自检 | `UTEST` | 同 | 无 |
-| 设备树 | `dts/qemu_loongarch64.dts` → `arkrtos_dt.c` | `dts/la32_generic.dts` → `arkrtos_dt.c`（7 节点） | 树内容按参考映射重写，`dt` 命令可查 |
+| 设备树 | `dts/qemu_loongarch64.dts` → `arkrtos_dt.c` | `dts/qemu_loongarch32.dts` → `arkrtos_dt.c`（7 节点） | 树内容按参考映射重写，`dt` 命令可查 |
 | 自检/取证 | 无（la64 实跑那一轮没开） | `AUDIT` + `CRASH_LOG` + `MDK_TRACE` + `SECCHECK` + `SOFTBUS` 全 1 | 这五项在 la64/rv32 上已实跑取证（§8.4）；LA32 这一列是**编译面**对齐，没有运行期读数 |
 | 安全类取证 | 同上五项 | 同左 + `IMAGE_SIGN` / `HW_SAFE` / `KERNEL_GUARD` 全 1 | 这三项在 rv32/la64 上已实跑取证（§8.4.8 ~ §8.4.10）；LA32 这一列仍是编译面 |
 | 仍关 | `MINIAPP` / `POSIX` / `LWIP` / `APPPACK` / `APPRUN` / `FLASHAPP` / `QSPI` / `SMP` | 同 | 无（`FLASHAPP` 两侧都剔除：它无条件 include `drvflash.h`，两个目标都没有 Flash 控制器） |
@@ -7021,14 +7021,14 @@ littlefs 两个源、`drvblk.c` / `drvuart.c` / `arkrtos_dt.c` 全部编进来�
 #### 6.8.2 构建读数（2026-11-16 实测）
 
 ```bash
-rm -rf build/la32_generic
-make -f example/la32_generic/Makefile -j8
-make -f example/la32_generic/Makefile size
+rm -rf build/qemu_loongarch32
+make -f example/qemu_loongarch32/Makefile -j8
+make -f example/qemu_loongarch32/Makefile size
 ```
 
 ```
    text    data     bss     dec     hex  filename
- 284336     216  615956  900508   dbd9c  build/la32_generic/ark_la32_generic.elf
+ 284336     216  615956  900508   dbd9c  build/qemu_loongarch32/ark_qemu_loongarch32.elf
 ```
 
 > 这组数字是「再打开 `AUDIT`/`CRASH_LOG`/`MDK_TRACE`/`SECCHECK`/`SOFTBUS`
@@ -7103,10 +7103,10 @@ lfs.o: undefined reference to `strcspn'
 - 没有接外部中断控制器：UART 仍是轮询（与 la64 同一条边界）。
 - 没有复位机制：`shell reboot` 走 `arkrtos_board_reboot()`，本目标实现为
   打印一句说明后停机。
-- `example/la32_generic/Makefile run` 仍然是一条明确的错误（§6.6）。
+- `example/qemu_loongarch32/Makefile run` 仍然是一条明确的错误（§6.6）。
 - 参考映射的地址/频率常量仍是从 la64 搬来的（§6.7 那张表一条都没变）。
 
-接上任何 LA32 载体后的第一件事，仍然是照 `example/la32_generic/main.c`
+接上任何 LA32 载体后的第一件事，仍然是照 `example/qemu_loongarch32/main.c`
 的六组读数逐条看：500 ms 节拍、A/B 交替、`svc_ok`、`[FS] PASS`、
 `/proc/version` 可读、`utest` 汇总 **`13 matched, 13 passed, 0 failed`**
 （用例数 9 → 10 是 `mtx_pi_chain_contract`，10 → 13 是
@@ -7127,7 +7127,7 @@ LA64/RV32 上真实发生过的假绿（§5.13.3）。LA32 因为没有执行载
 
 ```bash
 D:/LoongIDE/la32-tool/bin/loongarch32-newlib-elf-objdump.exe -d \
-    build/la32_generic/ark_la32_generic.elf | grep -n "rdtime"
+    build/qemu_loongarch32/ark_qemu_loongarch32.elf | grep -n "rdtime"
 ```
 
 这条是**编码合法性**，不是「读到的计数是 100 MHz」——后者要执行才知道。
@@ -7138,8 +7138,8 @@ D:/LoongIDE/la32-tool/bin/loongarch32-newlib-elf-objdump.exe -d \
 
 ```bash
 qemu-system-loongarch32 -machine ls3a5k32 -m 128M -smp 1 \
-    -kernel build/la32_generic/ark_la32_generic.elf \
-    -drive if=sd,file=build/la32_generic/sd.img,format=raw -nographic
+    -kernel build/qemu_loongarch32/ark_qemu_loongarch32.elf \
+    -drive if=sd,file=build/qemu_loongarch32/sd.img,format=raw -nographic
 ```
 
 产物自身的装载面已经核对过：`ELF32` / `Machine: LoongArch` /
@@ -7186,9 +7186,9 @@ RV32 与 LoongArch64 这两个目标都是无限循环，Ctrl-C 或终止进程�
 
 ```bash
 cd "D:/工作/git_project/ark rtos"          # 必须在仓库根目录
-make -f example/la32_generic/Makefile -j4
-make -f example/la32_generic/Makefile size
-make -f example/la32_generic/Makefile run   # **只会报错失败**（exit 1 → make 退出码 2），见 §6.6
+make -f example/qemu_loongarch32/Makefile -j4
+make -f example/qemu_loongarch32/Makefile size
+make -f example/qemu_loongarch32/Makefile run   # **只会报错失败**（exit 1 → make 退出码 2），见 §6.6
 ```
 
 期望体积（全功能档 + `.ctors` + libc 补件 + 五项取证开关 + 签名/遗言/心跳，
@@ -7197,7 +7197,7 @@ make -f example/la32_generic/Makefile run   # **只会报错失败**（exit 1 �
 再开 `AUDIT`/`CRASH_LOG`/`MDK_TRACE`/`SECCHECK`/`SOFTBUS`
 （`267712/216/615956`）→ 再开 `IMAGE_SIGN`/`HW_SAFE`/`KERNEL_GUARD` 后的
 上面这组（差额主要在软总线静态池、trace 环形缓冲与三张安全表，§6.8）。
-改了 `ARCH_FLAGS` 或板级开关后不必再手工 `rm -rf build/la32_generic`：Makefile 按
+改了 `ARCH_FLAGS` 或板级开关后不必再手工 `rm -rf build/qemu_loongarch32`：Makefile 按
 `cksum(CFLAGS|INCLUDES)` 落 `$(BUILD)/.cflags.stamp`，参数一变就全量重编（2026-11-27
 起；此前只能靠手工删构建目录）。
 
@@ -7205,7 +7205,7 @@ make -f example/la32_generic/Makefile run   # **只会报错失败**（exit 1 �
 
 ```bash
 D:/LoongIDE/la32-tool/bin/loongarch32-newlib-elf-objdump.exe -d \
-    build/la32_generic/ark_la32_generic.elf \
+    build/qemu_loongarch32/ark_qemu_loongarch32.elf \
   | grep -cE "\b(st\.d|ld\.d|addi\.d|lu32i\.d|lu52i\.d|pcalau12i)\b"
 # 期望输出 0
 ```
@@ -7500,7 +7500,7 @@ LA32 没有执行载体，所以 `_la_cycles()` 只能到「这指令编码对�
 寄存器（`rdtime.d` 的 rd 最低位保留）。核对方式：
 
 ```
-loongarch32-newlib-elf-objdump -d build/la32_generic/ark_la32_generic.elf
+loongarch32-newlib-elf-objdump -d build/qemu_loongarch32/ark_qemu_loongarch32.elf
 ```
 
 实测出现 `21a050: 0000680c  rdtime.d  $r12,$r0`（rd=`$r12`，偶数），编码
@@ -9573,7 +9573,7 @@ $ qemu-system-arm.exe -accel help      # tcg
 - `sim_machine_matrix_local`（本机 58 个 system 模拟器的机型清单）= **实测**，
   表在 §11.1；
 - `arm_sim_target_missing`（ARM 有 port、无 QEMU 目标）= **实测**：`example/` 下
-  只有 `qemu_riscv32`、`qemu_loongarch64`、`la32_generic` 与三个 stm32 实机板；
+  只有 `qemu_riscv32`、`qemu_loongarch64`、`qemu_loongarch32` 与三个 stm32 实机板；
 - `next_sim_target_is_mps2_an385` = **建议**，不是结论，也不代表已完成。
 
 三条不许读法：
@@ -10781,7 +10781,7 @@ inux_fork rc=0 size=51208
 `demo_lock()`，缺的只是这两处漏掉。
 
 **根因 B（字节级，真硅语义）**：§21.7 的「判定就绪 → 写」竞态**只修了 imx6ull 一块板**
-（`board/imx6ull_100ask`），其余七块（`la32_generic`、`qemu_riscv32`、`qemu_loongarch64`、
+（`board/imx6ull_100ask`），其余七块（`qemu_loongarch32`、`qemu_riscv32`、`qemu_loongarch64`、
 `qemu_mps2_an386`、`stm32f401`、`stm32f427`、`stm32h743`）仍是「轮询就绪 → 裸写」。
 QEMU 上串口永远就绪、又只有一块写者时看不出来；真硅上两个写者会同时看到「空」，
 后写者覆盖前者还没移出的字符 —— 与 §21.7 是同一个根因，只是没修全。
@@ -10842,7 +10842,7 @@ ARKRTOS_CONSOLE_LINE_END(held);      /* held==0（等锁超预算）时不解别
   `elf_demo.c`（`demo_lock()/demo_unlock()` 一对，27 个调用点，改成文件内 `s_demo_held`
   标记 + 控制台锁，调用点不动）；
 - `example/qemu_riscv32/main.c`（`[A]`/`[B]`/`[R]` 两处报告行）；
-- `example/qemu_mps2_an386/main.c`、`example/la32_generic/main.c`（`[A]`/`[B]`）；
+- `example/qemu_mps2_an386/main.c`、`example/qemu_loongarch32/main.c`（`[A]`/`[B]`）；
 - `example/qemu_imx6ull_ark/main.c`（`[A]`/`[B]`/`[V]` 两处/`[W]`）。
 
 SVC 读数一律**先取再锁**：整行锁不横跨一次 `syscall`/`ecall`，否则 ecall 里的
@@ -11052,7 +11052,7 @@ static volatile uint32 g_console_depth = 0u;
 | `example/qemu_loongarch64/main.c` | 125 | 含 `fs_list_cb()` 手工合并 |
 | `example/qemu_imx6ull_ark/main.c` | 131 | 新增 `ldrv_console_line()` 适配 `arkrtos_ldrv_console_set()` |
 | `example/qemu_riscv32/main.c` | 53 | `fs_list_cb()` 手工合并 |
-| `example/la32_generic/main.c` | 32 | 2 个单语句锁对解包 |
+| `example/qemu_loongarch32/main.c` | 32 | 2 个单语句锁对解包 |
 | `example/qemu_loongarch64/net_demo.c` | 10 | — |
 | `example/cpp_demo/cpp_demo.cpp` | 11 | 补 `#include "arkrtos_log.h"` |
 | `example/qemu_mps2_an386/main.c` | 3 | — |
@@ -11078,7 +11078,7 @@ static volatile uint32 g_console_depth = 0u;
 | 板 | 实际输出 | 与契约 |
 | --- | --- | --- |
 | `imx6ull_100ask`、`qemu_mps2_an386` | `00000120`（无 0x，**大写**） | 符合 |
-| `qemu_loongarch64`、`la32_generic`、`qemu_riscv32` | `0x00000120`（**带 0x**，小写） | 不符 |
+| `qemu_loongarch64`、`qemu_loongarch32`、`qemu_riscv32` | `0x00000120`（**带 0x**，小写） | 不符 |
 | `stm32f401/f427/h743` | 未实现该函数 | — |
 
 第一版转换统一成 `0x%08lx`，`ldrv_gate` 立刻判红：它按 `gdir=%08x`（无 0x）
@@ -11172,7 +11172,7 @@ dan。本轮改成按板选格式，**逐字节复现各板现状**，把「统�
 
 | 板 | 当时的实现 | 输出形态 |
 | --- | --- | --- |
-| `qemu_loongarch64` / `la32_generic` / `qemu_riscv32` | `puts("0x")` + 小写表 | `0x00000120` |
+| `qemu_loongarch64` / `qemu_loongarch32` / `qemu_riscv32` | `puts("0x")` + 小写表 | `0x00000120` |
 | `imx6ull_100ask` / `qemu_mps2_an386` | 无前缀 + 大写表 | `0000012A` |
 | `stm32f401` / `stm32f427` / `stm32h743` | **没有实现** | 链接期才报缺符号 |
 

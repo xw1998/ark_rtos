@@ -4,9 +4,9 @@
 # 本文件只为留存历史构建读数与负对照，不再随支持面演进。
 #
 # 用法（在仓库根目录执行）：
-#   make -f example/la32_generic/Makefile        # 构建 build/la32_generic/ark_la32_generic.elf
-#   make -f example/la32_generic/Makefile size   # 打印 text/data/bss
-#   make -f example/la32_generic/Makefile run    # **只会报错**，见下
+#   make -f example/qemu_loongarch32/Makefile        # 构建 build/qemu_loongarch32/ark_qemu_loongarch32.elf
+#   make -f example/qemu_loongarch32/Makefile size   # 打印 text/data/bss
+#   make -f example/qemu_loongarch32/Makefile run    # **只会报错**，见下
 #
 # 功能面：与 la64 的 QEMU 目标对齐 —— Shell（ttyS0）/ 日志环 / 块设备
 #   （RAM 模拟 NOR）/ littlefs / VFS / procfs / UTEST 全部编进来，代码路径与
@@ -35,15 +35,15 @@ SIZE      := $(TOOLCHAIN)/$(CROSS)size$(EXT)
 
 ARCH_FLAGS := -march=loongarch32 -mabi=ilp32d
 
-BUILD := build/la32_generic
-ELF   := $(BUILD)/ark_la32_generic.elf
+BUILD := build/qemu_loongarch32
+ELF   := $(BUILD)/ark_qemu_loongarch32.elf
 LDSCR := $(BUILD)/link.ld
 
 INCLUDES := -Ikernelsrc/include \
             -Iconfig \
-            -Iboard/la32_generic \
+            -Iboard/qemu_loongarch32 \
             -Ikernelsrc/port/loongarch/la32 \
-            -Iexample/la32_generic \
+            -Iexample/qemu_loongarch32 \
             -Ikernelsrc/components/mdk_trace \
             -Ikernelsrc/shell \
             -Ikernelsrc/shell/ark_shell \
@@ -146,17 +146,17 @@ SRCS_C := $(KERNEL_SRCS) \
 	kernelsrc/sdk/app_sdk/arkrtos_oslib.c \
 	kernelsrc/port/loongarch/la32/arkrtos_port.c \
 	$(SOFTBUS_SRCS) \
-	board/la32_generic/arkrtos_board.c \
-	board/la32_generic/arkrtos_dt.c \
-	board/la32_generic/drvblk.c \
-	board/la32_generic/drvuart.c \
-	board/la32_generic/arkrtos_bus_port.c \
-	example/la32_generic/main.c \
-	example/la32_generic/libc_shim.c
+	board/qemu_loongarch32/arkrtos_board.c \
+	board/qemu_loongarch32/arkrtos_dt.c \
+	board/qemu_loongarch32/drvblk.c \
+	board/qemu_loongarch32/drvuart.c \
+	board/qemu_loongarch32/arkrtos_bus_port.c \
+	example/qemu_loongarch32/main.c \
+	example/qemu_loongarch32/libc_shim.c
 
 SRCS_S := \
 	kernelsrc/port/loongarch/la32/arkrtos_context.S \
-	example/la32_generic/start.S
+	example/qemu_loongarch32/start.S
 
 OBJS := $(addprefix $(BUILD)/,$(addsuffix .o,$(basename $(SRCS_C) $(SRCS_S))))
 
@@ -195,14 +195,14 @@ $(BUILD)/%.o: %.S
 
 LDCONST := $(BUILD)/ldconsts.h
 
-$(LDCONST): example/la32_generic/gen_ldconsts.py config/arkrtos_partition.h board/la32_generic/arkrtos_board_config.h
+$(LDCONST): example/qemu_loongarch32/gen_ldconsts.py config/arkrtos_partition.h board/qemu_loongarch32/arkrtos_board_config.h
 	@mkdir -p $(BUILD)
 	# 末尾的分号是必需的：MinGW 版 make 3.82 对"没有 shell 元字符"的命令走
 	# CreateProcess 快路径，而本机 python 装在含非 ASCII 字符的目录里，快路径
 	# 定位不到；交给 sh 才能按 PATH 正常解析。
-	python example/la32_generic/gen_ldconsts.py --output $@ ;
+	python example/qemu_loongarch32/gen_ldconsts.py --output $@ ;
 
-$(LDSCR): example/la32_generic/link.ld.in $(LDCONST)
+$(LDSCR): example/qemu_loongarch32/link.ld.in $(LDCONST)
 	@mkdir -p $(BUILD)
 	$(CC) -E -P -x c -I$(BUILD) $< -o $@
 
@@ -213,7 +213,7 @@ size: $(ELF)
 	$(SIZE) $<
 
 disasm: $(ELF)
-	$(OBJDUMP) -d $< > $(BUILD)/ark_la32_generic.dis
+	$(OBJDUMP) -d $< > $(BUILD)/ark_qemu_loongarch32.dis
 
 # 明确报错，而不是假装运行：没有 LA32 执行载体（见文件头）。
 run: $(ELF)

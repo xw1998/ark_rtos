@@ -124,7 +124,7 @@
 #undef  ARKRTOS_USE_LOG_RING
 #define ARKRTOS_USE_LOG_RING         1
 
-/* 存储栈：没有 NOR / eMMC，介质由 board/la32_generic/drvblk.c 在 RAM 里
+/* 存储栈：没有 NOR / eMMC，介质由 board/qemu_loongarch32/drvblk.c 在 RAM 里
  * 模拟 NOR 语义（擦除 4 KB、写只能 1->0），与 la64 目标同一份约定。 */
 #undef  ARKRTOS_USE_BLK
 #define ARKRTOS_USE_BLK              1

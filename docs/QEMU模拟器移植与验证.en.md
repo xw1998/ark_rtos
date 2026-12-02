@@ -3612,7 +3612,7 @@ whether the upstream world grew a carrier since then. Three facts, all looked up
 
 One positive fact, so that "cannot run" is not read as "nothing exists": the
 **compile side is complete**. `D:/LoongIDE/la32-tool/bin/loongarch32-newlib-elf-gcc.exe`
-(GCC 8.3.0) is present and `example/la32_generic` builds; only the execution carrier
+(GCC 8.3.0) is present and `example/qemu_loongarch32` builds; only the execution carrier
 is missing.
 
 **Verdict unchanged: `la32_execution_carrier` = `carrier_unavailable_on_this_machine`
@@ -3699,7 +3699,7 @@ The monitor session (§5.9) is typed by hand over telnet.
 
 A flag change now forces a full rebuild by itself: the Makefile stores
 `cksum(CFLAGS|INCLUDES)` in `$(BUILD)/.cflags.stamp` and rewrites the stamp whenever the
-signature changes, so every `.o` is older than it. `rm -rf build/la32_generic` is no longer
+signature changes, so every `.o` is older than it. `rm -rf build/qemu_loongarch32` is no longer
 required (belt and braces only).
 
 Then verify no 64-bit instruction slipped in:
@@ -5430,7 +5430,7 @@ Two direct conclusions:
 2. **ARM has by far the densest machine list**, and `kernelsrc/port/arm/` already holds
    cortex-m3 / cortex-m4 / cortex-m7 ports (SysTick, PendSV, SVC, MPU branches) —
    yet `example/` has **no** QEMU ARM target, only `qemu_riscv32`, `qemu_loongarch64`,
-   `la32_generic` and three STM32 hardware boards.
+   `qemu_loongarch32` and three STM32 hardware boards.
 
 ### 11.2 Where MMU and MPU actually live
 
@@ -6667,7 +6667,7 @@ new mechanism: the log side already has `arkrtos_console_lock()`, and `demo_lock
 established kernel-task precedent — these two sites simply missed it.
 
 **Root cause B (byte level, real-silicon semantics)**: the "ready check → write" race fixed
-in 21.7 was fixed on **imx6ull only**. The other seven boards (`la32_generic`,
+in 21.7 was fixed on **imx6ull only**. The other seven boards (`qemu_loongarch32`,
 `qemu_riscv32`, `qemu_loongarch64`, `qemu_mps2_an386`, `stm32f401`, `stm32f427`,
 `stm32h743`) still poll then store bare. QEMU always reports ready and there is usually a
 single writer, so it never shows up there; on real silicon two writers both see "empty" and
@@ -6726,7 +6726,7 @@ expand and behaviour falls back to the old direct write. All five demo boards no
 `qemu_loongarch64` (`task_a`/`task_b` heartbeats, plus `demo_lock()/demo_unlock()` in
 `elf_demo.c` — 27 call sites, implemented with a file-scope `s_demo_held` flag so the call
 sites stay a lock/unlock pair), `qemu_riscv32` (`[A]`/`[B]`/`[R]`), `qemu_mps2_an386` and
-`la32_generic` (`[A]`/`[B]`), `qemu_imx6ull_ark` (`[A]`/`[B]`/both `[V]`/`[W]`).
+`qemu_loongarch32` (`[A]`/`[B]`), `qemu_imx6ull_ark` (`[A]`/`[B]`/both `[V]`/`[W]`).
 
 The SVC reading is always taken **before** the lock: a whole-line lock must not span a
 `syscall`/`ecall`, otherwise the console write inside it hits the lock the task already
@@ -6966,7 +6966,7 @@ Seven files, 364 call sites (mechanical script conversion plus manual review):
 | `example/qemu_loongarch64/main.c` | 125 | includes a hand-merged `fs_list_cb()` |
 | `example/qemu_imx6ull_ark/main.c` | 131 | adds `ldrv_console_line()` for `arkrtos_ldrv_console_set()` |
 | `example/qemu_riscv32/main.c` | 53 | hand-merged `fs_list_cb()` |
-| `example/la32_generic/main.c` | 32 | two single-statement lock pairs unwrapped |
+| `example/qemu_loongarch32/main.c` | 32 | two single-statement lock pairs unwrapped |
 | `example/qemu_loongarch64/net_demo.c` | 10 | — |
 | `example/cpp_demo/cpp_demo.cpp` | 11 | adds `#include "arkrtos_log.h"` |
 | `example/qemu_mps2_an386/main.c` | 3 | — |
@@ -6996,7 +6996,7 @@ fixed width 8". Reality:
 | Board | Actual output | vs. contract |
 | --- | --- | --- |
 | `imx6ull_100ask`, `qemu_mps2_an386` | `00000120` (no 0x, **uppercase**) | conforms |
-| `qemu_loongarch64`, `la32_generic`, `qemu_riscv32` | `0x00000120` (**0x prefix**, lowercase) | does not conform |
+| `qemu_loongarch64`, `qemu_loongarch32`, `qemu_riscv32` | `0x00000120` (**0x prefix**, lowercase) | does not conform |
 | `stm32f401/f427/h743` | not implemented | — |
 
 The first conversion pass normalised everything to `0x%08lx`, and `ldrv_gate` went red
@@ -7104,7 +7104,7 @@ across eight boards.
 
 | Board | Implementation at the time | Shape on the wire |
 | --- | --- | --- |
-| `qemu_loongarch64` / `la32_generic` / `qemu_riscv32` | `puts("0x")` + lowercase table | `0x00000120` |
+| `qemu_loongarch64` / `qemu_loongarch32` / `qemu_riscv32` | `puts("0x")` + lowercase table | `0x00000120` |
 | `imx6ull_100ask` / `qemu_mps2_an386` | no prefix + uppercase table | `0000012A` |
 | `stm32f401` / `stm32f427` / `stm32h743` | **no implementation at all** | missing symbol at link time |
 

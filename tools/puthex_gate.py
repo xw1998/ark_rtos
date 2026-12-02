@@ -7,7 +7,7 @@
 `arkrtos_board_puthex()` 是板级 HAL 的出口之一（控制台读数的地址/掩码/
 错误码都走它）。历史上八块板写了三种：
 
-  * `qemu_loongarch64` / `la32_generic` / `qemu_riscv32`：`puts("0x")` + 小写表；
+  * `qemu_loongarch64` / `qemu_loongarch32` / `qemu_riscv32`：`puts("0x")` + 小写表；
   * `imx6ull_100ask` / `qemu_mps2_an386`：**无** 0x 前缀 + 大写表（注释还写着
     「与其它 QEMU 板级同一约定」——事实相反）；
   * `stm32f401` / `stm32f427` / `stm32h743`：**没有实现**（链接期才发现）。
@@ -54,7 +54,7 @@ BOARDS = [
     "board/qemu_loongarch64/arkrtos_board.c",
     "board/qemu_mps2_an386/arkrtos_board.c",
     "board/qemu_riscv32/arkrtos_board.c",
-    "board/la32_generic/arkrtos_board.c",
+    "board/qemu_loongarch32/arkrtos_board.c",
 ]
 
 SIG = "void arkrtos_board_puthex(uint32 value)"

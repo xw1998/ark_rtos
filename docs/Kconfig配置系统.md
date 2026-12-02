@@ -393,7 +393,7 @@ LoongArch 的地址。所以 `genboard.py` 在内存里把两棵树合起来用�
 | 板 | 档 | 板级头 |
 |---|---|---|
 | `qemu_loongarch64` | MMU（LA64，页表 + PLV3） | **生成**（`Kconfig.qemu_loongarch64` + `qemu_loongarch64_defconfig`） |
-| `la32_generic` | 有分页硬件、无运行载体；**2026-12-02 起剔除支持（代码保留）** | 手写（降级档） |
+| `qemu_loongarch32` | 有分页硬件、无运行载体；**2026-12-02 起剔除支持（代码保留）** | 手写（降级档） |
 | `stm32f401` / `stm32f427` / `stm32h743` | MCU + MPU / MDK | 手写（降级档） |
 | `qemu_riscv32` / `qemu_mps2_an386` | QEMU MCU | 手写（降级档） |
 

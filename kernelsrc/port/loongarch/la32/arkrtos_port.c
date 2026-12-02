@@ -8,7 +8,7 @@
 *          ## 支持状态（必读，2026-12-02）
 *
 *          **LoongArch32 已整体剔除支持**（用户 2026-12-02 裁定）。本目录、
-*          `board/la32_generic` 与 `example/la32_generic` 的代码**保留但不再演进**，
+*          `board/qemu_loongarch32` 与 `example/qemu_loongarch32` 的代码**保留但不再演进**，
 *          不计入支持面；门禁里 LA32 只剩负对照用途（`swap` 开档必须仍被 `#error`
 *          拒、`modld` 的 32 位负向）。重开条件见 `docs/欠账盘点.md` 的 LoongArch32 一行。
 *

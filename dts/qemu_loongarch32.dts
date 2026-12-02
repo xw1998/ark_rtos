@@ -2,7 +2,7 @@
  * Ark RTOS board: generic LoongArch32 reference target, single core.
  *
  * 这张树描述的是**参考映射**，不是任何一台真实机器：地址、定时器频率全部
- * 来自 board/la32_generic/arkrtos_board_config.h —— 而那些常量本身是从
+ * 来自 board/qemu_loongarch32/arkrtos_board_config.h —— 而那些常量本身是从
  * la64 的 QEMU virt 实测值搬过来的（见该文件头部的验证状态说明）。
  * 本目标没有 LA32 执行载体，树里的每一个数字都**未经 LA32 实测**。
  *
@@ -17,7 +17,7 @@
 /dts-v1/;
 
 / {
-	model = "Ark RTOS la32_generic (reference, no execution target)";
+	model = "Ark RTOS qemu_loongarch32 (reference, no execution target)";
 	compatible = "ark,la32-generic";
 
 	chosen {
@@ -60,7 +60,7 @@
 			status = "okay";
 		};
 
-		/* 板级 RAM 介质块设备（board/la32_generic/drvblk.c）：
+		/* 板级 RAM 介质块设备（board/qemu_loongarch32/drvblk.c）：
 		 * 它不是硬件，是替代 NOR 的一块静态缓冲区，擦除单位 4 KB。 */
 		ramdisk@0 {
 			compatible = "ark,ram-blk";

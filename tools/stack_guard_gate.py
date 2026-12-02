@@ -286,7 +286,7 @@ def main():
 
     # ② 的布防必须在 enter_idle 之前（之后这块栈已经在用了，填图案等于自毁）
     for rel in ("example/qemu_loongarch64/main.c",
-                "example/la32_generic/main.c",
+                "example/qemu_loongarch32/main.c",
                 "example/qemu_riscv32/main.c"):
         src = _read(os.path.join(ROOT, rel))
         i_arm = src.find("arkrtos_stack_guard_watch_context")

@@ -17,7 +17,7 @@ Ark RTOS - 为链接脚本生成数值常量头（QEMU 平台通用）
 的头文件，链接脚本再包含它。
 
 用法（仓库根目录）：
-    python example/la32_generic/gen_ldconsts.py --output build/la32_generic/ldconsts.h
+    python example/qemu_loongarch32/gen_ldconsts.py --output build/qemu_loongarch32/ldconsts.h
 """
 
 from __future__ import print_function
@@ -33,7 +33,7 @@ sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
 from gen_scatter import parse_defines, MacroEval  # noqa: E402
 
 PARTITION = os.path.join(REPO_ROOT, "config", "arkrtos_partition.h")
-BOARD = os.path.join(HERE, "..", "..", "board", "la32_generic",
+BOARD = os.path.join(HERE, "..", "..", "board", "qemu_loongarch32",
                      "arkrtos_board_config.h")
 
 # 链接脚本用到的常量。新增脚本常量时在这里加名字即可，数值一律由宏求值得到。
@@ -67,7 +67,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--output", required=True)
     ap.add_argument("--board", default=os.path.normpath(BOARD),
-                    help="板级配置头（默认 board/la32_generic/arkrtos_board_config.h）")
+                    help="板级配置头（默认 board/qemu_loongarch32/arkrtos_board_config.h）")
     args = ap.parse_args()
 
     values = collect(args.board if os.path.exists(args.board) else None)
@@ -77,7 +77,7 @@ def main():
         os.makedirs(out_dir)
 
     lines = [
-        "/* 由 example/la32_generic/gen_ldconsts.py 生成，请勿手工编辑。 */",
+        "/* 由 example/qemu_loongarch32/gen_ldconsts.py 生成，请勿手工编辑。 */",
         "/* 数值来源：config/arkrtos_partition.h + 板级配置头的 CHIP_* 覆盖 */",
     ]
     for name, value in values:

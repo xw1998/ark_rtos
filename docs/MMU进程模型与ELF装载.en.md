@@ -44,7 +44,7 @@ Scope pinned:
 * verified (32-bit): `qemu_riscv32` (RV32IMAC, **no MMU**, PMP + U mode + a separate
   executable RAM window), QEMU runs, see §9 (U-4, 2026-11-17). The same TU picks the
   ELF32/ELF64 field table from the port's `long` width - it is no longer "64-bit only";
-* same origin, never run: `la32_generic` (LA32, 128 B trap frame, loader arithmetic
+* same origin, never run: `qemu_loongarch32` (LA32, 128 B trap frame, loader arithmetic
   sharing RV32; there is no execution carrier - verdict
   `carrier_unavailable_on_this_machine`). **LA32 left the supported scope on
   2026-12-02** (code kept, no longer developed; see "LoongArch32 is not supported"
@@ -260,7 +260,7 @@ hence "crashes on the 2nd exec".
 * counter-check: enlarging that stack 8x (768 words) gave six consecutive `exec` runs
   without a crash (96 words always crashed);
 * fix: the board configs `board/qemu_loongarch64/arkrtos_board_config.h` and
-  `board/la32_generic/arkrtos_board_config.h` override
+  `board/qemu_loongarch32/arkrtos_board_config.h` override
   `ARKRTOS_TIMER_TASK_STACK_WORDS` (LA64 = 512 words = 2 KB, LA32 = 256 words = 1 KB),
   with the criterion "**peak + one whole trap frame + the four-level handler chain
   (4x128 B)** still leaves headroom";

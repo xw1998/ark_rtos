@@ -280,7 +280,7 @@ def main():
     ]
     for cc, arch, board, port, tag in (
         (rv32, RV32_ARCH, "qemu_riscv32", "riscv/rv32imac", "RV32"),
-        (la32, LA32_ARCH, "la32_generic", "loongarch/la32", "LA32"),
+        (la32, LA32_ARCH, "qemu_loongarch32", "loongarch/la32", "LA32"),
     ):
         rc, out = _run(cc, arch + neg_common + _includes(board, port))
         if rc == 0:

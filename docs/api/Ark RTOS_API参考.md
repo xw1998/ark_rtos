@@ -7,8 +7,8 @@
 
 - [board/imx6ull_100ask/drvgpio_mxc.c](#boardimx6ull_100askdrvgpio_mxcc)（2 项）
 - [board/imx6ull_100ask/drvgpiokey.c](#boardimx6ull_100askdrvgpiokeyc)（2 项）
-- [board/la32_generic/arkrtos_board.h](#boardla32_genericarkrtos_boardh)（1 项）
-- [board/la32_generic/drvblk.h](#boardla32_genericdrvblkh)（7 项）
+- [board/qemu_loongarch32/arkrtos_board.h](#boardqemu_loongarch32arkrtos_boardh)（1 项）
+- [board/qemu_loongarch32/drvblk.h](#boardqemu_loongarch32drvblkh)（7 项）
 - [board/qemu_loongarch64/arkrtos_board.c](#boardqemu_loongarch64arkrtos_boardc)（1 项）
 - [board/qemu_loongarch64/arkrtos_board.h](#boardqemu_loongarch64arkrtos_boardh)（3 项）
 - [board/qemu_loongarch64/drvblk.h](#boardqemu_loongarch64drvblkh)（7 项）
@@ -222,7 +222,7 @@ int imx_gpio_key_rearm(void) {
 置，看起来像来了，其实 IMR 一开就是同一次事件的回声）。
 **返回**：0 成功；-ENODEV 还没探测
 
-## board/la32_generic/arkrtos_board.h
+## board/qemu_loongarch32/arkrtos_board.h
 
 **通用 LoongArch32 板级接口（参考目标，未在硬件上运行）**
 只暴露控制台输出与板级初始化。这份板级是从 la64 的 QEMU virt 版
@@ -237,10 +237,10 @@ int32 arkrtos_board_uart_dev_register(void);
 
 **把 ns16550a 注册成设备框架里的 ttyS0（`SHELL_DEV_NAME`）**
 Shell 不直接用板级打印函数，它按**设备**打开控制台，所以板级必须
-先把这个名字注册进去（见 board/la32_generic/drvuart.c）。
+先把这个名字注册进去（见 board/qemu_loongarch32/drvuart.c）。
 **返回**：0 成功；负值失败（同名 / 表满 / 描述符缺项）
 
-## board/la32_generic/drvblk.h
+## board/qemu_loongarch32/drvblk.h
 
 **LA32 参考目标板级块设备注册 - RAM 模拟的 NOR 语义设备**
 与 board/qemu_loongarch64/drvblk.h 同构、逐条语义一致。这一块存储

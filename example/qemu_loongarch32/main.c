@@ -151,7 +151,7 @@ static void task_b(void)
  *          只剩调度器与两个同步原语，"文件系统能挂载、能读写、路径能解析"
  *          全都只是文档上的话。四道读数：
 *
-*          1) 块设备：ram0 注册成功且能起得来（见 board/la32_generic/drvblk.c）；
+*          1) 块设备：ram0 注册成功且能起得来（见 board/qemu_loongarch32/drvblk.c）；
 *          2) littlefs：format 一个 512 KB 的卷，再 mount 上去（挂载不格式化，
 *             所以必须先 format，这是它自己的契约）；
 *          3) VFS：把同一个卷挂到 /mnt/ram，按路径写一个文件再读回来逐字节对比；

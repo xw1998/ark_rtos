@@ -139,7 +139,7 @@ void arkrtos_port_board_init(void)
 {
     arkrtos_board_console_init();
 
-    arkrtos_board_puts("\n[Ark RTOS] board: la32_generic (generic la32, 1 core)\n");
+    arkrtos_board_puts("\n[Ark RTOS] board: qemu_loongarch32 (generic la32, 1 core)\n");
     arkrtos_board_puts("[Ark RTOS] arch=");
     arkrtos_board_puts(ARKRTOS_ARCH_NAME);
     arkrtos_board_puts(" uart=");

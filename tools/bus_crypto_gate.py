@@ -34,7 +34,7 @@
      `ark_bus_sha256` / `ark_bus_hmac_sha256`，目标文件里也不许有 "bus key"
      这个子命令文案；同一份源开档编时必须出现 `ark_bus_crypto_set_key`
      （只测一向的话，"开关写成 1 但代码没包住"和"根本没编"长得一样）。
-  D. 构建侧接线：三个 shared-autoconf 的 Makefile（la32_generic /
+  D. 构建侧接线：三个 shared-autoconf 的 Makefile（qemu_loongarch32 /
      qemu_loongarch64 / qemu_riscv32）必须从 autoconf 取三个值再 -D 下去；
      F427 GCC Makefile 与 Keil 工程必须给出 `ARK_BUS_*_ENABLED`；
      `tools/arkrtos_f427_env.py` 的 Tier 定义里必须三项都为 0。
@@ -341,7 +341,7 @@ def check_symbols(cc, nm, tmp):
 
 # ------------------------------------------------------------------ D
 MAKEFILES = [
-    "example/la32_generic/Makefile",
+    "example/qemu_loongarch32/Makefile",
     "example/qemu_loongarch64/Makefile",
     "example/qemu_riscv32/Makefile",
 ]

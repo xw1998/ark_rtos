@@ -202,7 +202,7 @@ def check_cross_arch():
     cases = [
         ("LA64", la64, la_arch, "qemu_loongarch64", "loongarch/la64", "compile"),
         ("RV32", rv32, rv32_arch, "qemu_riscv32", "riscv/rv32imac", "compile"),
-        ("LA32", la64, la_arch, "la32_generic", "loongarch/la64", "refuse"),
+        ("LA32", la64, la_arch, "qemu_loongarch32", "loongarch/la64", "refuse"),
     ]
     bad = 0
     for name, cc, arch, board, port, want in cases:
