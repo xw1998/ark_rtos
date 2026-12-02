@@ -169,6 +169,27 @@ void arkrtos_port_dmb(void)
 {
 }
 
+/* 控制台整行锁现在会顺手压住任务切换（arkrtos_log.c 的 arkrtos_console_pin），
+ * 所以日志这个被测单元开始依赖调度器锁的三个入口。宿主用例只关心「锁被拿了、
+ * 被放了」，用最小替身记次数而不是搬进整个调度器：真要调度请走 task 的门禁。 */
+volatile uint32 arkrtos_interrupt_nest = 0u;
+static int g_sched_lock_calls = 0;
+static int g_sched_relax_calls = 0;
+
+void arkrtos_sched_lock_internal(void)
+{
+    g_sched_lock_calls++;
+}
+
+void arkrtos_sched_unlock_internal(void)
+{
+}
+
+void arkrtos_sched_relax_internal(void)
+{
+    g_sched_relax_calls++;
+}
+
 uint32 arkrtos_kernel_get_time(void)
 {
     return g_time_ms;
@@ -337,12 +358,25 @@ static void test_emit_filter(void)
 /* 控制台锁：拿到就返回 1；等满预算返回 0 并且计一次「放弃」。 */
 static void test_console_lock(void)
 {
+    int pin0;
+    int relax0;
+
     reset_all();
     g_open_ret = 7;
     arkrtos_log_init();
 
+    /* 前面几组用例也会经过控制台锁，所以这里比的是「这一次多出来的次数」。 */
+    pin0   = g_sched_lock_calls;
+    relax0 = g_sched_relax_calls;
+
     ck_eq_u((unsigned long)(int32)arkrtos_console_lock(), 1ul, "an idle lock is taken");
+    /* 拿到锁就压住任务切换：整行原子不能只靠「挡住别的持锁写者」，还要挡住
+     * 调度器把写者换出去（换出去之后不持锁的写者照样能插进来）。 */
+    ck(g_sched_lock_calls == pin0 + 1, "the lock pins the scheduler while it is held");
     arkrtos_console_unlock();
+    /* 松手只减计数、不补调度：释放点可能正处在调用方的临界区里。 */
+    ck(g_sched_relax_calls == relax0 + 1,
+       "unlocking relaxes (no reschedule) instead of switching");
     ck_eq_u((unsigned long)(int32)arkrtos_console_lock(), 1ul, "and can be taken again");
     arkrtos_console_unlock();
 
@@ -361,6 +395,8 @@ static void test_console_lock(void)
             "a lock held for the whole budget is given up on");
     ck_eq_u((unsigned long)arkrtos_console_busy_count(), 1ul,
             "and the give-up is counted");
+    ck(g_sched_lock_calls == pin0 + 2,
+       "a give-up does not pin (there was nothing to hold)");
     g_cas_fail_budget = 0ul;
 }
 

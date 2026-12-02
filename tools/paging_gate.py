@@ -526,8 +526,11 @@ def main():
                 bad.append("M: exec_space 装载前没有把窗口切到目标空间")
             if "arkrtos_paging_space_activate(prev)" not in body:
                 bad.append("M: exec_space 装完没有把内核任务原来的视图装回去")
-            if "elf_slot_live(space)" not in body:
-                bad.append("M: exec_space 挑空间没有看台账")
+            # 挑空间走只读不消费的那一半：elf_slot_busy() 与 elf_slot_live() 都算
+            # 「看了台账」，但实现必须是只读的那个（见 QEMU…§21.11：消费式挑选会把
+            # 退出码还没被领走的空间当空，下一个装载抢进去，等待方读到别人的码）。
+            if "elf_slot_busy(space)" not in body:
+                bad.append("M: exec_space 挑空间没有看台账（要 elf_slot_busy(space)）")
         if "pmap u2: PASS - two instances, two spaces, neither frame overwritten" not in shell:
             bad.append("M: shell 里没有 pmap u2 的通过判据")
         return bad

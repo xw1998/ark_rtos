@@ -265,8 +265,20 @@ def main():
             bad.append("F: task.c 的 SVC 分派没有接子 4（码从 p[1] 取）")
         if "int32  exit_code;" not in text_elfh or "uint8  exit_code_set;" not in text_elfh:
             bad.append("F: elf info 没有 exit_code / exit_code_set")
-        if "arkrtos_task_exit_code(id, &code)" not in text_elfc:
-            bad.append("F: 装载器没有在任务变 INVALID 时把码取走")
+        # U-8 的取码方式在 2026-12-02 换了一次（见 QEMU…§21.11）：原来是
+        # 「轮询时按任务号回 TCB 读」，而任务号会被复用 —— pipe 的 55 会被后来
+        # 占下同一个号的模块的 3 顶掉。现在唯一来源是退出路径的当场落账
+        # （arkrtos_elf_note_task_exit），读数按实例序号认人。pin 跟着改：
+        # 既要证明退出路径确实落账，也要证明装载器不再拿 TCB 当取码来源。
+        if "arkrtos_elf_note_task_exit(id, code);" not in text_taskc:
+            bad.append("F: task.c 的退出码落地路径没有交给装载台账"
+                       "（arkrtos_elf_note_task_exit）")
+        if "void arkrtos_elf_note_task_exit(int32 task_id, int32 code)" not in text_elfc:
+            bad.append("F: elf.c 没有 arkrtos_elf_note_task_exit 的实现")
+        if "int32 arkrtos_elf_result_info(" not in text_elfc:
+            bad.append("F: elf.c 没有按实例序号取结果的 arkrtos_elf_result_info")
+        if "arkrtos_task_exit_code(id, &code)" in text_elfc:
+            bad.append("F: 装载器又在按任务号回 TCB 取码（任务号会被复用）")
         # 这一串只属于 exec。写宽了（只匹配 "exit code %d"）会让下面的变异
         # 自检失去分辨力：wait 命令里也有同样的格式串，改坏 exec 那处仍能通过。
         if "finished after %u ms (space %u, exit code %d)" not in shell_text:
@@ -384,6 +396,12 @@ def main():
         m = _re.search(r"#define\s+ARKRTOS_ELF_WINDOW_BASE\s+(0x[0-9A-Fa-f]+)u", text)
         return int(m.group(1), 16) if m else None
 
+    def _enter_before(text, pos):
+        """注册点之前最近的那个 ENTER_CRITICAL 的偏移（-1 = 没有）。"""
+        if pos < 0:
+            return -1
+        return text.rfind("ARKRTOS_ENTER_CRITICAL();", 0, pos)
+
     def _func_body(text, name):
         i = text.find(name)
         if i < 0:
@@ -410,14 +428,23 @@ def main():
         if "ARKRTOS_MPU_ELF_WINDOW_BASE" not in _func_body(mpu, "arkrtos_mpu_rom_window("):
             bad.append("G: arkrtos_mpu_rom_window() 里没有 ELF 窗口分支"
                        "（U 模式一取指就 fault，且没有任何报错）")
-        # 装载期竞态：注册 -> 降权 -> MPU 写回 必须在同一个临界区内
-        i_enter = elfc.find("crit = ARKRTOS_ENTER_CRITICAL();")
-        i_reg   = elfc.find("id = arkrtos_task_register(")
+        # 装载期竞态：注册 -> 降权 -> MPU 写回 必须在同一个临界区内。
+        # 判据必须盯住「注册前最近的那个 ENTER」：elf.c 里还有别的临界区
+        # （实例序号分配等），拿文件里第一处 ENTER 去比，等于让判据看着
+        # 一段与装载无关的代码通过（2026-12-02 的自检空转就是这么来的）。
+        i_reg = elfc.find("id = arkrtos_task_register(")
+        i_enter = _enter_before(elfc, i_reg)
+        # 光「前面有个 ENTER」不够：elf.c 里还有别的临界区，变异把装载这一个
+        # 改坏之后，rfind 会退到更早的那个 ENTER 上继续通过。所以再要求
+        # 「i_enter 之后、注册之前不许有 EXIT」——那才是同一个临界区还开着。
+        i_close = elfc.find("ARKRTOS_EXIT_CRITICAL(crit);", i_enter if i_enter > 0 else 0)
+        if (i_enter >= 0) and (i_reg >= 0) and (0 <= i_close < i_reg):
+            bad.append("G: 注册前的 ENTER 与注册之间已经有一处 EXIT"
+                       "（装载不是在同一个临界区里完成的）")
         i_priv  = elfc.find(".is_priv = 0u;", i_reg if i_reg > 0 else 0)
         i_mpu   = elfc.find("arkrtos_mpu_build_task(p_task);", i_reg if i_reg > 0 else 0)
-        # 取最后一处 EXIT：中途「注册失败」那条早退也在临界区内，
-        # 用 find 会命中它，判据就假绿了。
-        i_exit  = elfc.rfind("ARKRTOS_EXIT_CRITICAL(crit);")
+        # 注册失败那条早退也在临界区里，所以取 MPU 写回之后的那个 EXIT。
+        i_exit  = elfc.find("ARKRTOS_EXIT_CRITICAL(crit);", i_mpu if i_mpu > 0 else 0)
         if min(i_enter, i_reg) < 0 or not (i_enter < i_reg < i_priv < i_mpu < i_exit):
             bad.append("G: 装载期竞态修复不成立——注册→降权→MPU 写回 没有整体落在"
                        " ARKRTOS_ENTER/EXIT_CRITICAL 之间")
@@ -441,10 +468,17 @@ def main():
         if not g_pins(text_elfc, text_mpu, text_board, text_mk,
                       text_hello32.replace("params[0] = ARK_THREAD_SUB_EXIT;", "params[0] = 0u;", 1)):
             failures.append("G 自检1：把 hello32 的退出兜底改坏后 pin 仍然通过（空转）")
-        # 变异自检 2：把临界区入口改坏，pin 必须报错
-        if not g_pins(text_elfc.replace("crit = ARKRTOS_ENTER_CRITICAL();", "crit = 0u;", 1),
-                      text_mpu, text_board, text_mk, text_hello32):
-            failures.append("G 自检2：把装载期临界区改坏后 pin 仍然通过（空转）")
+        # 变异自检 2：把装载期那个临界区入口改坏，pin 必须报错。
+        # 变异点必须与判据盯的是同一处，否则自检只证明「别处的临界区有用」。
+        i_reg0 = text_elfc.find("id = arkrtos_task_register(")
+        i_ent0 = _enter_before(text_elfc, i_reg0)
+        if i_ent0 < 0:
+            failures.append("G 自检2：找不到注册前的临界区入口，自检无从下手")
+        else:
+            mut = (text_elfc[:i_ent0] + "crit = 0u;"
+                   + text_elfc[i_ent0 + len("ARKRTOS_ENTER_CRITICAL();"):])
+            if not g_pins(mut, text_mpu, text_board, text_mk, text_hello32):
+                failures.append("G 自检2：把装载期临界区改坏后 pin 仍然通过（空转）")
 
     # --- H. TLS（PT_TLS / set-tp，2026-11-20）------------------------------
     # 开关是 ARKRTOS_USE_ELF_TLS（默认 0）。三处最容易假绿：开着却没编过
