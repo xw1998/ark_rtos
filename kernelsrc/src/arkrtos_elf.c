@@ -1638,7 +1638,8 @@ arkrtos_port_set_boot_user_sp(int32 task_id, unsigned long sp)
  * （5 连跑 2 败的间歇签名，见 §5.25）。返回任务 id 或负错误码。 */
 static int32 elf_start_task(elf_word_t entry, unsigned long stack_bottom,
                             uint32 stack_bytes, uint32 space, unsigned long tp,
-                            unsigned long boot_sp)
+                            unsigned long boot_sp,
+                            arkrtos_elf_info_t *p_info)
 {
     uint32 crit;
     int32 id;
@@ -1713,7 +1714,22 @@ static int32 elf_start_task(elf_word_t entry, unsigned long stack_bottom,
     (void)space;    /* 无分页档只有一个空间，不绑定 */
 #endif
 
-    /* 原子段落在这里收口：此后任务已降权、窗口已写回、帧已绑定，
+    /* 台账必须**在离开临界区之前**落账：任务一进就绪集就可能被 tick 切进
+     * 去，跑完自退，退出路径（arkrtos_elf_note_task_exit）靠 s_elf_task[]
+     * 认人。台账晚一步写，那一次退出码就永远丢了 —— 实测签名是
+     * 「[sig] finished after 0 ms, exit code (not reported)」，而且是否命
+     * 中取决于调度时序，同一份固件时对时错。这里一次写齐，临界区外再也
+     * 没有「任务已可跑、台账还没记」的窗口。 */
+    p_info->task = id;
+#if (ARKRTOS_USE_EXIT_CODE == 1)
+    /* 每一次成功装载是一个新实例：空间与任务号都会被复用，只有序号不回头。 */
+    p_info->seq = elf_result_new_instance(space);
+#endif
+    s_elf_task[space] = id;
+    s_elf_info[space] = *p_info;
+    s_elf_last        = (int32)space;
+
+    /* 原子段落在这里收口：此后任务已降权、窗口已写回、帧已绑定、台账已落，
      * 无论调度器在下一条指令切进来，看到的都是一个完整可跑的上下文。 */
     ARKRTOS_EXIT_CRITICAL(crit);
 
@@ -2267,13 +2283,11 @@ static int32 elf_load_finish(elf_load_state_t *st)
 #endif
 
     id = elf_start_task(st->task_entry, st->stack_bottom, stack_bytes,
-                        st->space, st->tp, sp);
+                        st->space, st->tp, sp, st->p_info);
     if(id <= 0)
     {
         return id;
     }
-
-    st->p_info->task = id;
 
     return ARKRTOS_ELF_OK;
 }
@@ -2507,13 +2521,8 @@ int32 arkrtos_elf_exec_space(const char *path, int32 argc, char *argv[],
         return rc;
     }
 
-    s_elf_task[space] = info.task;
-#if (ARKRTOS_USE_EXIT_CODE == 1)
-    /* 每一次成功装载是一个新实例：空间和任务号都会被复用，只有序号不回头。 */
-    info.seq          = elf_result_new_instance(space);
-#endif
-    s_elf_info[space] = info;
-    s_elf_last        = (int32)space;
+    /* 台账（s_elf_task / s_elf_info / 实例序号）已经在 elf_start_task 的原子
+     * 段里落完了 —— 那里是任务第一次可被调度的位置，晚一步就会丢退出码。 */
 
     if(p_space != 0)
     {
@@ -2671,10 +2680,12 @@ int32 arkrtos_elf_fork(void *p_svc_ctx, int32 *p_child_task,
         (void)arkrtos_paging_bind_task(p_child, space);
     }
 
-    ARKRTOS_EXIT_CRITICAL(crit);
-
     /* 台账：子空间如实登记。s_elf_last **不动** —— 「上一次装载读数」问的
-     * 是装载，不是这次 fork；动它会让装配方读到子进程的信息。 */
+     * 是装载，不是这次 fork；动它会让装配方读到子进程的信息。
+     *
+     * 与 elf_start_task 同一个理由必须写在临界区里：子任务已经进了就绪集，
+     * 一出临界区就可能被切进去跑完自退；退出路径靠 s_elf_task[] 认人，台账
+     * 晚一步写，子进程的退出码就丢了（签名同 exec：exit code (not reported)）。 */
     s_elf_task[space] = id;
     if(s_elf_info[parent_space].task > 0)
     {
@@ -2701,6 +2712,8 @@ int32 arkrtos_elf_fork(void *p_svc_ctx, int32 *p_child_task,
     s_elf_info[space].exit_code     = 0;
     s_elf_info[space].exit_code_set = 0u;
 #endif
+
+    ARKRTOS_EXIT_CRITICAL(crit);
 
     if(p_child_task != 0)
     {

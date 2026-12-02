@@ -11098,6 +11098,61 @@ dan。本轮改成按板选格式，**逐字节复现各板现状**，把「统�
 - `snprintf` 是 libc 依赖，与 `ARKRTOS_LOGI` 一族相同；纯裸机无 libc 档需要
   提供 `snprintf`，或改用 `arkrtos_console_puts()` 直接写字符串。
 
+### 21.13 装载台账必须在任务可被调度之前落账（2026-12-02）
+
+**症状：读数而不是程序丢了**
+
+```
+[sig] exec rc=0
+[sig] finished after 0 ms, exit code (not reported)
+```
+
+同一条 `linux_abi_gate` 前几轮是 14/0 全绿，这一轮 `[linux]` 的 `exit code 7`
+与 `[sig]` 的 `exit code 138` 同时消失，而串口里这两个夹具的 31 条 check
+（以及管道、dup、rseq 各块）**全部 ok**：程序跑完了，是内核侧的**退出码读数**
+没拿到。此前这类间歇被归成「QEMU 时序 flaky」——它不是。
+
+**根因：任务入就绪集与台账落账之间有窗口**
+
+退出码是「谁退出、算在哪个空间上」现场记账的：`arkrtos_elf_note_task_exit()`
+遍历台账，找到 `s_elf_task[space] == task_id` 的那一格才记。而装载路径原来的
+次序是：
+
+1. `elf_start_task()` 里 `arkrtos_task_register()` 把新任务挂进**就绪集** ——
+   从这一条指令起，一次节拍就可能把它切进去；
+2. 返回 `arkrtos_elf_exec_space()` 之后，才写 `s_elf_task[]`、
+   `s_elf_info[]` 与实例序号。
+
+两步之间只要被切走一次，跑得快的小程序（sig 夹具自 kill、dyn 夹具 0 ms 跑完）
+就已经执行到退出路径 —— 那一刻 `s_elf_task[space]` 还是 0，`note_task_exit()`
+认不出「这是谁家的退出」，码直接丢掉。命中与否取决于调度时序，所以同一份
+固件时对时错；这也解释了为什么「重跑一次就好了」的判据会骗人。
+
+**修法：把台账写进同一个临界区，而不是等它、也不是放宽判据**
+
+- `elf_start_task()` 增加 `p_info` 入参，在 `arkrtos_task_register()` 之后、
+  `ARKRTOS_EXIT_CRITICAL()` 之前一次写齐：`p_info->task`、`p_info->seq`
+  （`elf_result_new_instance()`）、`s_elf_task[space]`、`s_elf_info[space]`、
+  `s_elf_last`。临界区内中断是关的，任务没有任何机会跑；一出临界区，台账
+  已经就位。
+- `arkrtos_elf_exec_space()` 尾部那段台账代码随之删除 —— 同一件事只留一处，
+  否则「第二处真相」迟早会和第一处分叉。
+- `fork` 路径同构：子任务同样是「注册完立刻可跑」，台账块整体搬进临界区。
+  `execve`（`arkrtos_elf_exec_replace()`）不需要：它换的是调用者自己的镜像，
+  调用者在函数返回前不可能退出。
+
+**验证**
+
+- `linux_abi_gate`：由 `2 failed` → `14 passed, 0 failed`，读数行
+  `exit code 7 / 55 / 138 / 56 / 57` 全在，parser 自检 16 种坏法仍全判红。
+- 连续复跑同一份固件（`--no-build`）读数不再摆动。
+
+**为什么值得单独记一笔**
+
+这不是「门禁不稳」，而是**退出码通道在特定调度点上会静默丢码**。航空级系统
+的读数通道不能靠运气；凡是「任务已经可跑、台账还没记」的窗口，都必须由临界区
+封死，而不是靠调大等待时间或重跑掩盖。
+
 ## 22. Cortex-A7 Linux ABI 端口面 + ARM 32 位 EABI 号表（2026-11-30）
 
 ### 22.1 为什么先做号表，而不是直接打开板级开关

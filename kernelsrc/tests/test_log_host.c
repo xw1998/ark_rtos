@@ -475,6 +475,34 @@ static void test_console_puts(void)
         arkrtos_current_task_id = 11;
     }
 
+    /* 中断上下文：没有任务号，锁用 ISR 哨兵认「同一个 ISR」。本内核不嵌套
+     * 中断，所以同一上下文再取一次就是重入；而且中断里不压调度器。 */
+    {
+        int    cas1;
+        int    pin2;
+
+        reset_all();
+        g_open_ret = 7;
+        arkrtos_log_init();
+        cas1 = g_cas_calls;
+        pin2 = g_sched_lock_calls;
+
+        arkrtos_interrupt_nest = 1u;
+        ck_eq_u((unsigned long)(int32)arkrtos_console_lock(), 1ul,
+                "an ISR takes the console under its own identity");
+        ck_eq_u((unsigned long)(int32)arkrtos_console_lock(), 1ul,
+                "and re-entering from the same ISR is free");
+        ck(g_cas_calls == cas1 + 1, "the ISR re-entry costs no extra CAS");
+        arkrtos_console_unlock();
+        arkrtos_console_unlock();
+        ck(g_sched_lock_calls == pin2, "an ISR never pins the scheduler");
+        arkrtos_interrupt_nest = 0u;
+
+        ck_eq_u((unsigned long)(int32)arkrtos_console_lock(), 1ul,
+                "a task can still take it after the ISR let go");
+        arkrtos_console_unlock();
+    }
+
     reset_all();
     ck_eq_u((unsigned long)(int32)arkrtos_console_puts(0),
             (unsigned long)(uint32)ARKRTOS_LOG_ERR_PARAM,

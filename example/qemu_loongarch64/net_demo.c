@@ -60,6 +60,7 @@
 #include "arkrtos_cfg.h"
 #include "arkrtos_task.h"
 #include "arkrtos_board.h"
+#include "arkrtos_log.h"       /* ARKRTOS_CONSOLE_PRINTF：一行 = 一次调用 */
 #include "arkrtos_net_dev.h"
 
 /* QEMU 用户态网络的网关（也是宿主）：slirp 固定 10.0.2.2，会应答 echo。 */

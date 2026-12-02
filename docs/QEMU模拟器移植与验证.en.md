@@ -7023,6 +7023,71 @@ commit, or verification cannot be attributed.
   a bare-metal profile without libc must supply `snprintf` or call
   `arkrtos_console_puts()` with a ready-made string.
 
+### 21.13 The load ledger must be written before the task can be scheduled (2026-12-02)
+
+**Symptom: the readout is lost, not the program**
+
+```
+[sig] exec rc=0
+[sig] finished after 0 ms, exit code (not reported)
+```
+
+The same `linux_abi_gate` was 14/0 green a few runs earlier; this run both
+`[linux]`'s `exit code 7` and `[sig]`'s `exit code 138` vanished, while all 31
+checks of those two fixtures (and every check of the pipe, dup and rseq blocks)
+were `ok`. The programs finished; what went missing was the kernel-side **exit
+code readout**. This intermittent used to be filed as "QEMU timing flakiness".
+It is not.
+
+**Root cause: a window between "task is runnable" and "ledger is written"**
+
+Exit codes are booked on the spot, keyed by "who exited, in which space":
+`arkrtos_elf_note_task_exit()` walks the ledger and only records when it finds
+`s_elf_task[space] == task_id`. The loader used to do this in two steps:
+
+1. `elf_start_task()` calls `arkrtos_task_register()`, which puts the new task
+   into the **ready set** — from that instruction on, one tick can switch to it;
+2. only after returning to `arkrtos_elf_exec_space()` were `s_elf_task[]`,
+   `s_elf_info[]` and the instance sequence number written.
+
+A tick landing in between lets a fast program (the sig fixture kills itself, the
+dyn fixture finishes in 0 ms) reach its exit path while `s_elf_task[space]` is
+still 0. `note_task_exit()` cannot tell whose exit it is, so the code is dropped.
+Whether it happens depends purely on scheduling order, which is why the same
+image passes and fails on alternate runs — and why "just rerun it" is a lying
+criterion.
+
+**Fix: write the ledger inside the same critical section — not wait longer, not
+loosen the check**
+
+- `elf_start_task()` takes a `p_info` parameter and, after
+  `arkrtos_task_register()` and before `ARKRTOS_EXIT_CRITICAL()`, writes
+  `p_info->task`, `p_info->seq` (via `elf_result_new_instance()`),
+  `s_elf_task[space]`, `s_elf_info[space]` and `s_elf_last` in one go.
+  Interrupts are off inside that section, so the task cannot run; the moment the
+  section ends the ledger is already in place.
+- The ledger block at the tail of `arkrtos_elf_exec_space()` is deleted — one
+  fact, one place. A "second source of truth" would eventually diverge.
+- The `fork` path is the same shape (the child is runnable right after
+  registration), so its ledger block moves into the critical section too.
+  `execve` (`arkrtos_elf_exec_replace()`) needs no change: it replaces the
+  caller's own image, and the caller cannot exit before the call returns.
+
+**Verification**
+
+- `linux_abi_gate`: `2 failed` → `14 passed, 0 failed`, with
+  `exit code 7 / 55 / 138 / 56 / 57` all present and the parser self-check still
+  rejecting all 16 corrupted samples.
+- Repeated `--no-build` runs of the same image no longer swing.
+
+**Why this deserves its own section**
+
+This was not "an unstable gate" but **an exit-code channel that silently drops
+codes at certain scheduling points**. A flight-grade readout channel cannot rely
+on luck: every window where "the task is runnable but the ledger is not yet
+written" must be closed by a critical section, never papered over by longer
+waits or reruns.
+
 ## 22. Cortex-A7 Linux ABI port surface + ARM 32-bit EABI numbering (2026-11-30)
 
 ### 22.1 Why the numbering table comes before the board switch

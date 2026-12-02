@@ -1358,6 +1358,31 @@ static void test_sched_lock(void)
            "block_in_critical refuses in the kernel context");
 }
 
+/* relax：与 unlock 的唯一差别是「计数归零也不补调度」。
+ * 它是给「释放点可能正处在别人临界区里」的调用方（控制台整行写口）用的：
+ * 在那里进切换路径会带着关中断状态。被推迟的切换交给下一拍节拍。 */
+static void test_sched_relax(void)
+{
+    reset_all();
+    (void)make_task(3u, 0u);
+    use_task(1);
+
+    arkrtos_sched_lock_internal();
+    arkrtos_sched_lock_internal();
+    ck_u32(arkrtos_sched_lock_nest, 2u, "relax: two levels held");
+
+    arkrtos_sched_relax_internal();
+    ck_u32(arkrtos_sched_lock_nest, 1u, "relax drops one level");
+    ck_i32(g_switch_n, 0, "relax never switches on the way down");
+
+    arkrtos_sched_relax_internal();
+    ck_u32(arkrtos_sched_lock_nest, 0u, "relax reaches zero");
+    ck_i32(g_switch_n, 0, "reaching zero does not switch either");
+
+    arkrtos_sched_relax_internal();
+    ck_u32(arkrtos_sched_lock_nest, 0u, "relax is clamped at zero");
+}
+
 /* ------------------------------------------------------------------
  * T5：阻塞接口的每一条返回路径
  *
@@ -3197,6 +3222,7 @@ int main(void)
     RUN(test_ready_bitmap);
     RUN(test_delay_chain);
     RUN(test_sched_lock);
+    RUN(test_sched_relax);
     RUN(test_blocking);
     RUN(test_wakeup_internal);
     RUN(test_thread_lifecycle);

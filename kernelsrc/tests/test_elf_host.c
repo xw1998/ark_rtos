@@ -239,6 +239,15 @@ static int map_window(unsigned long base, unsigned long size)
 
 static uint32 g_crit_depth;
 
+/* 「任务第一次可被调度时，台账落账了没有」的确定性探针：真实的窗口是
+ * 「arkrtos_task_register() 把任务挂进就绪集」→「装载台账落账」，中间只要
+ * 来一次节拍，跑得快的程序（sig 夹具自 kill、dyn 夹具 0 ms）就已经走完
+ * 退出路径了，而退出路径靠 s_elf_task[] 认人 —— 台账晚一步写，退出码就丢。
+ * 宿主没有节拍，所以把探针挂在**最后一个临界区出口**上：那正是「中断刚
+ * 被允许、任务第一次可以被切进去」的那一刻。 */
+static int32 g_probe_first_schedule;      /* 1 = 下次回到临界区外就探一次 */
+static int32 g_ledger_at_first_schedule;  /* 那一刻台账已经在不在 */
+
 uint32 arkrtos_port_enter_critical(void)
 {
     return ++g_crit_depth;
@@ -248,6 +257,12 @@ void arkrtos_port_exit_critical(uint32 state)
 {
     (void)state;
     g_crit_depth--;
+    if((g_crit_depth == 0u) && (g_probe_first_schedule != 0))
+    {
+        g_probe_first_schedule = 0;     /* 只探一次 */
+        g_ledger_at_first_schedule =
+            (arkrtos_elf_last_space() >= 0) ? 1 : 0;
+    }
 }
 
 uint32 arkrtos_kernel_tick = 0u;
@@ -1246,6 +1261,11 @@ static void test_exec_replace(void)
     ck_rc(arkrtos_elf_exec_replace("/prog", 0, 0, &info, 0), ARKRTOS_ELF_ERR_PARAM,
           "exec_replace 要求 tp 出参");
 
+    /* 镜像读不到时，装载器的错误码必须原样交给调用者：execve 靠它决定
+       返回 ENOENT 还是 ENOEXEC，包一层就成了谎报。 */
+    ck_rc(arkrtos_elf_exec_replace("/absent", 0, 0, &info, &tp),
+          ARKRTOS_ELF_ERR_FS, "读不到镜像时原样返回装载器的错误码");
+
     wipe_window();
     build_two_loads((uint32)(win_base() + 0x1000u));
     /* exec_replace 的调用者本来就是活任务：TCB 状态必须先是 READY，
@@ -1260,6 +1280,34 @@ static void test_exec_replace(void)
     release_slot(7);
     arkrtos_current_task_id = 0;
     reset_task_stub();
+}
+
+/* 台账必须写在「任务第一次可调度」之前：否则一个 0 ms 就跑完的程序
+ * （sig 夹具自 kill、dyn 夹具）退出时，note_task_exit 认不出这块空间，
+ * 退出码静默丢掉 —— 串口上就是 exit code (not reported)。 */
+/* 台账必须写在「任务第一次可调度」之前：任务一进就绪集就可能被切进去，
+ * 跑完自退，而退出路径靠 s_elf_task[] 认人。写晚了，那一次退出码静默丢失
+ * （QEMU 上的签名是 exit code (not reported)，且随调度时序时对时错）。 */
+static void test_ledger_before_task_runs(void)
+{
+    uint32 space = 0xFFFFFFFFu;
+
+    wipe_window();
+    build_two_loads((uint32)(win_base() + 0x1000u));
+    reset_task_stub();
+
+    g_ledger_at_first_schedule = 0;
+    g_probe_first_schedule     = 1;
+
+    ck_rc(arkrtos_elf_exec_space("/prog", 0, 0, &space), ARKRTOS_ELF_OK,
+          "装载成功");
+    ck(g_probe_first_schedule == 0, "探针确实落在临界区出口那一刻（用例前提）");
+    ck(g_ledger_at_first_schedule == 1,
+       "任务第一次可被调度时，台账已经落账（不是装载返回之后才写）");
+    ck_rc(arkrtos_elf_last_space(), (int32)space, "最近装载指向这块空间");
+    ck_rc(arkrtos_elf_running_in(space), 1, "台账认这块空间有活实例");
+
+    reset_task_stub();                  /* 全表清成 INVALID，收尾检查由它兜底 */
 }
 
 static void test_error_names(void)
@@ -1297,6 +1345,26 @@ static void test_error_names(void)
     ck(strcmp(arkrtos_elf_error_name(-99), "unknown") == 0, "未知码落到 unknown");
 }
 
+/* 退出码当场落账的入口：真正的台账读数在 ARKRTOS_USE_EXIT_CODE=1 档由 QEMU
+ * 演示覆盖（进程内没有第二个任务会退出）。这里验的是它必须有的两件事：
+ * 非法任务号安静返回、台账里没有这个人时扫完就返回，绝不凭空造一个实例。 */
+static void test_exit_note(void)
+{
+    arkrtos_elf_info_t info;
+
+    arkrtos_elf_note_task_exit(0, 5);      /* 0 = 内核上下文，忽略 */
+    arkrtos_elf_note_task_exit(-3, 5);     /* 负数同样忽略 */
+    arkrtos_elf_note_task_exit(9, 7);      /* 没有哪个空间属于 9 号 */
+    ck_rc(arkrtos_elf_running(), 0, "note_task_exit does not conjure an instance");
+
+    /* 这一档没有「按实例序号取回」的台账（ARKRTOS_USE_EXIT_CODE=0），
+     * 接口必须诚实地报参数错，而不是编一个读数。 */
+    ck_rc(arkrtos_elf_result_info(0u, 9, 1u, &info), ARKRTOS_ELF_ERR_PARAM,
+          "result lookup without the exit-code ledger reports PARAM");
+    ck_rc(arkrtos_elf_result_info(0u, 9, 1u, 0), ARKRTOS_ELF_ERR_PARAM,
+          "and a null out pointer is refused the same way");
+}
+
 int main(void)
 {
     if(map_window(win_base(), (unsigned long)ARKRTOS_ELF_WINDOW_SIZE) != 0)
@@ -1305,6 +1373,10 @@ int main(void)
         return 1;
     }
     g_win = (void *)(uintptr_t)win_base();
+
+    /* 台账还空着的时候先验落账/取回的守卫：这是唯一必然扫到「没有组长」
+     * 那一支的时刻。 */
+    test_exit_note();
 
     test_initial_reads();
     test_params();
@@ -1317,6 +1389,7 @@ int main(void)
     test_max_args();
     test_long_arg_and_nomem();
     test_exec_replace();
+    test_ledger_before_task_runs();
     test_error_names();
 
     ck_rc(arkrtos_elf_running(), 0, "收尾时没有遗留的活实例");
