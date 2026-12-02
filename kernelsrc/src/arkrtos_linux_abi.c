@@ -3803,12 +3803,18 @@ static void lx_sig_wr32(uint8 *p, uint32 off, uint32 v)
     p[off + 3u] = (uint8)((v >> 24) & 0xFFu);
 }
 
+#if (LX_ABI_ILP32 == 0)
+/* 只有 LP64 布局会写到 8 字节字段（`si_band` 的 `long`、ucontext 的各指针）。
+ * ILP32 档整段编不进来——留着它只会让 -Wunused-function 把告警门禁打红，
+ * 而"为了消告警把它标成 used"是拿门禁换噪声，不如让编译器如实知道它不在
+ * 这个档的存在里。 */
 static void lx_sig_wr64(uint8 *p, uint32 off, unsigned long v)
 {
     lx_sig_wr32(p, off, (uint32)(v & 0xFFFFFFFFUL));
     lx_sig_wr32(p, off + 4u,
                 (uint32)(((unsigned long long)v >> 32) & 0xFFFFFFFFull));
 }
+#endif
 
 /* 铺 siginfo_t（128 字节）：只填本层真知道的字段，其余保持 0。
  * 三种来源：_kill（si_pid/si_uid）、_sigpoll（si_band/si_fd）、
