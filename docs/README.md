@@ -125,7 +125,7 @@
 | 想让空白/制表符/行尾这类"风格问题"被机器判而不是靠人 | [格式基线.md](格式基线.md)（只判四条纯字节规则：无制表符、无行尾空白、文件以换行结尾、无 BOM；豁免 vendored 树；`
 \r\n` 让 `__LINE__` 偏移 1143 的实证） |
 | Read the format-baseline page in English | [格式基线.en.md](格式基线.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
-| 手上没有板子，想在 PC 上真跑一遍 port 层（trap 入口/上下文切换/SVC 通路/定时器） | [QEMU模拟器移植与验证.md](QEMU模拟器移植与验证.md)（QEMU 9.2.3 环境与依赖 DLL 补丁、RV32 单 M 模式 port、LA64 单核 port、**LA32 只到编译/链接（载体 `la32r-QEMU` / `loongson-community/qemu:la32-user-exp` 都存在，但只有 Linux 发行包或源码，本机不能执行，见 §6.1.1）**、**SMP 可仿真但内核侧一步未做（§9）**、trap 帧与取号、无 libgcc/libc 约束、**PRMD 位序坑**、串口实录、已知限制、monitor telnet 调试手法、**三目标功能矩阵与逐开关实录（audit / crash_log / mdk_trace / seccheck / softbus / image_sign / hw_safe / kernel_guard）**） |
+| 手上没有板子，想在 PC 上真跑一遍 port 层（trap 入口/上下文切换/SVC 通路/定时器） | [QEMU模拟器移植与验证.md](QEMU模拟器移植与验证.md)（QEMU 9.2.3 环境与依赖 DLL 补丁、RV32 单 M 模式 port、LA64 单核 port、**LA32 的 MCU 档已在本机自建的 `qemu-system-loongarch32`（`ls3a5k32`）上实跑（构建步骤 §6.1.4、读数与门禁 §6.1.5；此前只有 Linux 载体包，见 §6.1.1 的历史记录）**、**SMP 可仿真但内核侧一步未做（§9）**、trap 帧与取号、无 libgcc/libc 约束、**PRMD 位序坑**、串口实录、已知限制、monitor telnet 调试手法、**三目标功能矩阵与逐开关实录（audit / crash_log / mdk_trace / seccheck / softbus / image_sign / hw_safe / kernel_guard）**） |
 | Read the same page in English | [QEMU模拟器移植与验证.en.md](QEMU模拟器移植与验证.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
 | 想知道为什么只做双核并行、不做对称调度与 TLB shootdown | [SMP对称调度与TLB-shootdown-设计裁定.md](SMP对称调度与TLB-shootdown-设计裁定.md)（三台阶与本内核现状四条边界、对称调度五条代价、`invtlb` op 在本 QEMU 上的行为表、三条前置全不成立、重开条件 R1–R5 与最小第一步） |
 | Read the SMP ruling in English | [SMP对称调度与TLB-shootdown-设计裁定.en.md](SMP对称调度与TLB-shootdown-设计裁定.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
@@ -250,7 +250,7 @@ docs/
 ├── 软总线接入.en.md                         # 【English】软总线接入页的浓缩英文版（中文页 normative；不新增主张与读数）
 ├── GCC构建指南.md                           # 【操作手册】GNU Make + arm-none-eabi-gcc 的 F427 例程：工具链、用法、与 Keil 的对应、GCC 侧三个坑、验证状态
 ├── GCC构建指南.en.md                        # 【English】GCC构建指南页的浓缩英文版（中文页 normative；不新增主张与读数）
-├── QEMU模拟器移植与验证.md                  # 【实机记录】QEMU 上的 port 层验证：环境与依赖 DLL 坑、RV32 单 M 模式 port（trap 帧/a7/CLINT）、LA64 单核端口（256 B 帧/就地切换/PRMD 位序/TCFG-RDTIME 标定）、LA32 参考目标（128 B 帧，仅编译/链接；载体现状见 §6.1）、SMP 结论（§9）、构建与链接约束、串口实录、已知限制、monitor telnet 调试
+├── QEMU模拟器移植与验证.md                  # 【实机记录】QEMU 上的 port 层验证：环境与依赖 DLL 坑、RV32 单 M 模式 port（trap 帧/a7/CLINT）、LA64 单核端口（256 B 帧/就地切换/PRMD 位序/TCFG-RDTIME 标定）、LA32 MCU 档目标（128 B 帧；本机自建 Windows 载体已实跑，见 §6.1.4/§6.1.5）、SMP 结论（§9）、构建与链接约束、串口实录、已知限制、monitor telnet 调试
 ├── QEMU模拟器移植与验证.en.md               # 【English】QEMU模拟器移植与验证页的浓缩英文版（中文页 normative；不新增主张与读数）
 ├── SMP对称调度与TLB-shootdown-设计裁定.md   # 【设计说明】为什么不做对称调度与 TLB shootdown：三台阶与现状四条边界、五条代价、invtlb op 表、三条前置与核对命令、R1–R5 重开条件、最小第一步、代价量级
 ├── SMP对称调度与TLB-shootdown-设计裁定.en.md # 【English】SMP 裁定页的浓缩英文版（中文页 normative；不新增主张与读数）

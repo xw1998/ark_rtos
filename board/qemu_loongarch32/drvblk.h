@@ -11,9 +11,10 @@
 *              attempt 覆写已编程的字节返回 -1，不做"读-改-写"的假动作；
 *            - 容量、偏移、擦除对齐全部走 arkrtos_blk 的同一套检查。
 *
-* @note **本文件在 LA32 上只验证到「编译 + 链接」。** QEMU 9.2.3 不含
-*       loongarch32 系统模拟器，本机也没有 LA32 板子，所以下面任何运行期
-*       行为都没有被观察过；介质本身在 la64 上也只有 RAM 模拟。
+* @note **已在自建的 `qemu-system-loongarch32`（`ls3a5k32`）上实跑**：
+*       format/mount/write/read/ls 全部成功，且「不擦除就覆写」被拒
+*       （`overwrite-without-erase rc=-1 rejected=1`），这三条 NOR 语义
+*       都有真实读数。介质本身在 la64 与 la32 上都是 RAM 模拟，不是真 NOR。
 * @author xw
 */
 

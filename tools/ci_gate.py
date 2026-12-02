@@ -2736,6 +2736,34 @@ def check_cpp():
         fail("cpp", txt[-260:])
 
 
+def check_la32_mcu():
+    """LoongArch32 的**MCU 级运行**取证：构建 + 在自建 qemu-system-loongarch32 上真跑。
+
+    2026-12-02 之前 LA32 只有编译面：上游 QEMU 没有 loongarch32 系统模拟器，本机
+    也没有 LA32 板子，六组链路全部只到「出 ELF」。2026-12-02 用户裁定 LA32 市面
+    上只有 MCU 级芯片（没有带 MMU 的 LA32），支持面因此定为 MCU 级（PLV0、无分页、
+    无用户态），执行载体由本机自建的 qemu-system-loongarch32（gitee
+    loongson-edu/la32r-QEMU，机器 ls3a5k32）提供 —— 这一档于是从 L1 升到 L2。
+
+    tools/la32_mcu_gate.py 判三层：源码 pin（板级必须是 MCU 档、构建口径是
+    -march=loongarch32 -mabi=ilp32d、示例的六组读数标记不许少）、载体自证
+    （`-M help` 必须列出 ls3a5k32，防止拿错 qemu）、运行取证（节拍 1000 tick/500 ms、
+    两任务 + 信号量 + 阻塞唤醒轮转、littlefs/VFS/procfs 的 [FS] PASS 与 NOR 负对照、
+    shell 的 version/info/task/stack check 读数）。
+    缺 QEMU 或 LA32 交叉编译器是 FAIL 而不是跳过：没有载体就不能保留 L2 主张。
+    """
+    r = _run_check([sys.executable, os.path.join("tools", "la32_mcu_gate.py")])
+    txt = ((r.stdout or "") + (r.stderr or "")).strip()
+    if r.returncode == 0 and "LA32-MCU-GATE OK" in txt:
+        m = re.search(r"(\d+) passed", txt)
+        n = m.group(1) if m else "?"
+        ok("la32-mcu", "MCU tier pinned (PRIV/MPU/FPU off) / ilp32d build / "
+                       "qemu -M ls3a5k32 self-证 / 20 s run: tick 1000 per 500 ms, "
+                       "A-B-sem-wake rounds, [FS] PASS + NOR negative, shell "
+                       "version/info/task/stack-check (%s criteria)" % n)
+    else:
+        fail("la32-mcu", txt[-320:])
+
 def check_icount_stack():
     """lwIP tcpip 线程的栈预算（LA64 十档低频 INE 停机）必须两头都在。
 
@@ -6794,6 +6822,7 @@ LOCAL_TOOLCHAIN = {
     "payload-sign": "LA64 cross gcc",
     "stack-guard": "LA64 / RV32 cross gcc",
     "icount-stack": "LA64 cross gcc + qemu-system-loongarch64",
+    "la32-mcu": "LA32 cross gcc + qemu-system-loongarch32 (la32r-QEMU fork)",
     "cpp": "LA64 cross gcc/g++ + RV32 cross gcc + make + "
            "qemu-system-loongarch64 + qemu-system-riscv32",
     "svc-wide": "pure python (source assertions)",
@@ -6937,6 +6966,7 @@ CHECK_TABLE = (
     ("sec-crc", check_sec_crc),
     ("icount-stack", check_icount_stack),
     ("cpp", check_cpp),
+    ("la32-mcu", check_la32_mcu),
 )
 
 def _workflow_self_consistent(txt):

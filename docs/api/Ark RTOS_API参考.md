@@ -224,10 +224,10 @@ int imx_gpio_key_rearm(void) {
 
 ## board/qemu_loongarch32/arkrtos_board.h
 
-**通用 LoongArch32 板级接口（参考目标，未在硬件上运行）**
-只暴露控制台输出与板级初始化。这份板级是从 la64 的 QEMU virt 版
-照搬的**参考目标**：地址映射沿用 LoongArch virt 的约定
-（ns16550a @0x1FE001E0、TCFG 定时器），但**没有任何 LA32 机器
+**通用 LoongArch32 板级接口（MCU 级参考目标，已在模拟器上运行）**
+只暴露控制台输出与板级初始化。地址映射沿用 LoongArch virt 的约定
+（ns16550a @0x1FE001E0、TCFG 定时器），自建的
+`qemu-system-loongarch32`（机器 `ls3a5k32`）串口同址，所以这套路径
 
 ### `int32 arkrtos_board_uart_dev_register(void);`
 

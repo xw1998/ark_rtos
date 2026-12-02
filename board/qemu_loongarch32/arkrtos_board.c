@@ -10,9 +10,12 @@
 *
 * @note 异常入口（EENTRY）与 CRMD.IE 的配置留在 port 层的默认实现里：
 *       它是 LoongArch 架构的固定动作，不是板级知识。
- * @warning **本板级没有在真实硬件上运行过**，也没有 LA32 模拟器可用：地址映射
- *          照搬 LoongArch virt 的约定（UART ns16550a @0x1FE001E0）。只能证明
- *          它编译/链接通过，不能证明外设行为。
+ * @warning **本板级在模拟器上跑过，但没有在真实硬件上跑过**：地址映射照搬
+ *          LoongArch virt 的约定（UART ns16550a @0x1FE001E0），而自建的
+ *          `qemu-system-loongarch32`（机器 `ls3a5k32`）恰好也用 0x1FE001E0，
+ *          所以串口/定时器路径已实跑（节拍、Shell、存储栈都有读数）。
+ *          QEMU 不建模总线时序与外部中断延迟，外设时序结论仍不能当坚硬证据。
+ *          换真实芯片时重新标定地址与频率。
 * @author xw
 */
 
@@ -160,7 +163,8 @@ void arkrtos_port_board_init(void)
  *          （SHELL_DEV_NAME = ttyS0）打开，不直接调用板级打印函数。
  *          注册失败要打出来，不能被吞掉 —— 否则 shell 只会报"打不开"，
  *          而根因在板级。没有 LED / 按键 / Flash 控制器，这些不注册。
- * @note **未经运行验证**：本目标没有 LA32 执行载体，这段代码只编译过。
+ * @note 已在 `qemu-system-loongarch32`（`ls3a5k32`）上跑过：Shell 能按 ttyS0
+ *       打开控制台，`version` / `info` / `task` / `stack check` 均有输出。
  * ============================================================ */
 void arkrtos_dev_board_init(void)
 {

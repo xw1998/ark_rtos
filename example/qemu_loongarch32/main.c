@@ -1,20 +1,23 @@
 /**
 * @file main.c
-* @brief Ark RTOS 在 LoongArch32 参考目标上的示例（**只编译/链接，不运行**）
+* @brief Ark RTOS 在 LoongArch32 参考目标上的示例（MCU 级：PLV0 / 无分页）
 * @details 与 la64 的 QEMU 示例同构：功能面、任务划分、自检判据一致，区别只有
-*          架构与「没有执行载体」这一个事实。
+*          架构（LA32）与「支持面到 MCU 级」这一个事实。
 *
 *          ## 验证状态（必读）
 *
-*          **这套代码没有任何 LA32 机器跑过。** QEMU 9.2.3 只提供
-*          qemu-system-loongarch64，上游没有 loongarch32 系统模拟器；本机也
-*          没有 LA32 板子。所以下面六组链路全部只到「编译 + 链接」这一档：
-*          能证明的是「32 位帧布局 / 指令选择 / 参数传递构成一份完整 ELF」，
-*          **不是「能跑」**。保留完整示例而不写成空壳，是为了让编译面与实际
-*          使用面一致：真正接上 LA32 载体时，第一件事就是照 la64 的方式看
-*          这六组读数。
+*          **已在本机自建的 `qemu-system-loongarch32`（源 gitee la32r-QEMU，
+*          机器 `ls3a5k32`）上实跑**，下面六组链路都有读数：节拍 1000 tick /
+*          500 ms（5 轮以上）、[A]/[B] 双向唤醒、`[FS] PASS`（含 NOR 负对照）、
+*          Shell 的 `version` / `info` / `task` / `stack check`（栈水位最差
+*          47%）。门禁 `tools/la32_mcu_gate.py`（ci_gate 项 `la32-mcu`）用同一
+*          载体重跑一遍，所以「跑得起来」不靠手工命令维持。
 *
-*          la64 上已验证、本目标待验证的六条链路：
+*          **边界**：这是模拟器读数，不是硅片读数（QEMU 不建模 cache、总线
+*          时序、Flash 电离与外部中断延迟）；LA32 市面上只有 MCU 级芯片，
+*          没有带 MMU 的 LA32，所以本目标不做分页与特权分离。
+*
+*          六条链路及其判据：
 *
 *          1) **节拍**：TCFG 周期定时器每 500 us 进一次异常，
 *             tick 与 ms 时间必须同步增长（读数不一致就说明节拍换算错了）；
@@ -31,8 +34,7 @@
 *          6) **控制台 Shell**：ttyS0 → ark_shell（行编辑 / 命令分发 / 历史 /
 *             补全），收是 16550 轮询（本移植没接外部中断控制器）；
 *
-*          打印全部走板级轮询 ns16550a，不依赖 libc 的 printf：也就是说,这套
-*          读数只有在真的接上载体时才会第一次出现在串口上。
+*          打印全部走板级轮询 ns16550a，不依赖 libc 的 printf。
 *
 * @note 启动顺序严格照 arkrtos_init.c 文件头的八步：
 *       board_init → cfg_load → irq_init → kernel_module_init →
@@ -62,9 +64,9 @@
  * （帧 128 字节，见 port 文件头），512 字（2 KB）；与 la64 同构留足余量。
  * 栈必须是静态的（本目标同样没有堆分配器可用）。 */
 #define TASK_STACK_WORDS     512u
-/* la32 没有可用的系统模拟器（QEMU 9.2.3 不提供 la32），本目标无法实测，
- * 取与 la64 同一档：la64 实测深度 984 B，1024 字 = 4 KB 留 3 KB 余量
- * （docs/QEMU模拟器移植与验证.md §5.13.4 复核）。 */
+/* 取与 la64 同一档：la64 实测深度 984 B，1024 字 = 4 KB 留 3 KB 余量
+ * （docs/QEMU模拟器移植与验证.md §5.13.4 复核）。LA32 侧的实际水位由 Shell
+ * 的 `stack check` 给出（最差 47%），见串口读数。 */
 #define IDLE_STACK_WORDS     1024u
 #define FS_STACK_WORDS       1024u   /* 存储链路实测最深的栈（见 s_stack_fs） */
 
@@ -72,7 +74,7 @@ static uint32 s_stack_a[TASK_STACK_WORDS];
 static uint32 s_stack_b[TASK_STACK_WORDS];
 /* 存储任务单独给 4 KB：littlefs + VFS 这条链是本示例里最深的调用栈。
  * 栈不够的后果不是"变慢"，是回到别处的一个随机指针；这里按 la64 的实测
- * 留同一份余量（本目标无法实测深度）。 */
+ * 留同一份余量，`stack check` 已确认没有任务接近 90% 线。 */
 static uint32 s_stack_fs[FS_STACK_WORDS];
 static uint32 s_idle_stack[IDLE_STACK_WORDS];
 
@@ -164,8 +166,9 @@ static void task_b(void)
 * @note 本任务跑一次就阻塞到底。它必须在内核模块初始化之后（VFS 与文件系统
 *       的模块状态在那里建），且在调度启动之后（它要用普通阻塞——
 *       这里用 arkrtos_task_wait）。
-* @warning 这一整段在 LA32 上**从未被执行**：判据本身没有被验证过，能证明的
-*          只有「这条调用链在 32 位 ABI 下编得过、链得上」。
+* @note 这一整段已在 `qemu-system-loongarch32`（`ls3a5k32`）上跑过：串口落
+*       `format rc=0` / `mount rc=0` / `write rc=0 read rc=0 len=17 -> match` /
+*       `overwrite-without-erase rc=-1 rejected=1` / `[FS] PASS`，判据本身成立。
  * ============================================================ */
 static volatile uint32 s_fs_ok = 0u;
 

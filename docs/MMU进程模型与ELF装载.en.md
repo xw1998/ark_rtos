@@ -9,7 +9,7 @@
 
 ## 0. In one sentence
 
-The MMU backend (page-table backend; measured on LA64, LA32 shares the arithmetic)
+The MMU backend (page-table backend; measured on LA64; LA32 is MCU-tier with no MMU and is out of scope here)
 can now run
 
 ```
@@ -44,12 +44,11 @@ Scope pinned:
 * verified (32-bit): `qemu_riscv32` (RV32IMAC, **no MMU**, PMP + U mode + a separate
   executable RAM window), QEMU runs, see §9 (U-4, 2026-11-17). The same TU picks the
   ELF32/ELF64 field table from the port's `long` width - it is no longer "64-bit only";
-* same origin, never run: `qemu_loongarch32` (LA32, 128 B trap frame, loader arithmetic
-  sharing RV32; there is no execution carrier - verdict
-  `carrier_unavailable_on_this_machine`). **LA32 left the supported scope on
-  2026-12-02** (code kept, no longer developed; see "LoongArch32 is not supported"
-  in [known limitations](已知限制.en.md)). The `app run` fixed-window path and ELF
-  loading are two different paths; do not mix them.
+* out of scope here: `qemu_loongarch32` (LA32). Its supported scope is the **MCU tier**
+  (ruled 2026-12-02: only MCU-class LA32 silicon exists, none with an MMU), so per-process
+  address spaces, ELF user-process loading and the fixed `app run` window are **not provided**
+  on LA32 by scope, not by defect. The shared loader arithmetic still has build-side meaning
+  but is not a runtime conclusion for LA32.
 
 ## 1. "Running ELF" and "running an executable directly" do not contradict
 

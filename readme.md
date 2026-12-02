@@ -7,8 +7,9 @@
 **简体中文 | [English](readme_en.md)**
 
 Ark RTOS 是一个**多指令集**的安全实时操作系统（RTOS）：ARM Cortex-M3/M4/M7、RISC-V RV32、
-LoongArch64 共用同一份内核（LoongArch32 的移植代码保留，但自 2026-12-02 起**不再支持**，
-见下表与 [docs/已知限制.md](docs/已知限制.md)）。服务入口在 ARM 侧是 SVC，在 RISC-V / LoongArch 侧是 `ecall`
+LoongArch64 共用同一份内核（LoongArch32 支持到 **MCU 级**：市面上只有 MCU 级 LA32 芯片、
+没有带 MMU 的 LA32；执行载体是自建的 `qemu-system-loongarch32`，已实跑，见下表与
+[docs/已知限制.md](docs/已知限制.md)）。服务入口在 ARM 侧是 SVC，在 RISC-V / LoongArch 侧是 `ecall`
 （服务号经 `a7`），服务号表只有一份（`0x10..0x22`，见 [SVC服务号与子命令表](docs/SVC服务号与子命令表.md)）；
 内存保护按硬件能力落地——Cortex-M 用 MPU、RV32 用 PMP + U 模式、LoongArch64 用 MMU 页表 + PLV3；
 之上是多任务分区调度与统一设备驱动框架。
@@ -22,7 +23,7 @@ LoongArch64 共用同一份内核（LoongArch32 的移植代码保留，但自 2
   "内核能收尸 + 有设备所有权台账"这两件内核设施，因此随 `ARKRTOS_HW_SAFE` 打到每个目标上：
   QEMU 上的 RV32 与 LoongArch64 全功能档已实跑自检（`hwsafe_death_neutralizes`、
   `sec: hwsafe.deadman`），Cortex-M 在 STM32F427 真机验证过（`hwsafe` 报
-  `neutralized=6 last_owner=12`，LED 目视由亮转灭）；LA32 目前只到编译档；QEMU 的 Cortex-M4
+  `neutralized=6 last_owner=12`，LED 目视由亮转灭）；LA32 的 MCU 档已在自建 QEMU 上实跑（存储栈/Shell/节拍读数，未跑该自检项）；QEMU 的 Cortex-M4
   最小档为先把启动链跑通而显式关掉（详见 [App崩溃硬件安全与遗言机制](docs/App崩溃硬件安全与遗言机制.md)）。
 
 **正在推进的目标：带 MMU 的目标上直接跑 Linux 可执行文件。** 现状分三档，不要混着读——
@@ -170,7 +171,7 @@ Ark RTOS 把这件事拆成五层，每层各拦一种失败，且每一层的"�
 | Cortex-M7 | 有 | 有 | 已实现（复用 M4 移植层约定） |
 | RISC-V（RV32） | 按核心 | PMP | 已实现（`rv32imac`，QEMU `virt` 实跑）：M 模式内核 + U 模式 PMP 隔离 |
 | LoongArch64 | 按核心 | TLB / 静态条目 | 已实现（QEMU `virt` 实跑）：PLV0 内核 + PLV3 用户态隔离 |
-| LoongArch32 | 按核心 | TLB / 地址窗口 | **不支持（2026-12-02 起暂时剔除）**：移植代码保留、不再演进；本来只到编译/链接，本机从无执行载体（龙芯教育 `la32r-QEMU` 只发 Linux 二进制，见 `docs/QEMU模拟器移植与验证.md` §6.1） |
+| LoongArch32 | 按核心 | TLB / 地址窗口 | **MCU 级**（PLV0、无分页、无用户态；LA32 只有 MCU 芯片）：已在本机自建的 `qemu-system-loongarch32`（机器 `ls3a5k32`）上实跑，见 `docs/QEMU模拟器移植与验证.md` §6.1.4 / §6.1.5 |
 
 > **没有板子时**：RV32 与 LA64 两个移植可以直接在 QEMU 上跑通全功能档（命令与实测读数见
 > [`docs/QEMU模拟器移植与验证.md`](docs/QEMU模拟器移植与验证.md)）。ARM 家族也已上模拟器：
@@ -178,10 +179,11 @@ Ark RTOS 把这件事拆成五层，每层各拦一种失败，且每一层的"�
 > （判词 `arm_cortex_m4_runs_on_qemu`，见该文档 §12），但那是**最小档**——FPU / MPU / 特权级
 > 以及 FS / SHELL / LOG / SMP 全部显式关闭，所以它**不是** MPU 保护机制的验证，也不与 RV32/LA64
 > 的全功能档可比。Cortex-M3 未被验证：它的上下文切换只有 Keil 汇编版，本机这条链路上没有 armclang。
-> **LA32 自 2026-12-02 起剔除支持**：移植、板级与示例代码保留但不再演进，也不再计入支持面；
-> 历史上它只到编译/链接（本机从无执行载体——龙芯教育维护的 LA32 QEMU 分支
-> `https://gitee.com/loongson-edu/la32r-QEMU.git`（machine `ls3a5k32`）只发布 Linux 二进制，
-> 本机既无 WSL 发行版也无 MSYS2），细节与该分支机器参数见该文档 §6.1。
+> **LA32 的支持面是 MCU 级**（2026-12-02 用户裁定）：市面上只有 MCU 级 LA32 芯片，没有带 MMU 的
+> LA32，所以 LA32 跑 PLV0、不开分页、不做特权分离。上游没有 Windows 版 LA32 模拟器，本机已用
+> MSYS2 + mingw64 自建 `qemu-system-loongarch32`（源 gitee `loongson-edu/la32r-QEMU`，机器
+> `ls3a5k32`），节拍 / 唤醒 / 存储栈 / Shell 都有实跑读数；构建步骤与读数见该文档 §6.1.4 / §6.1.5。
+> 仍缺的是 **LA32 实板**对照（时序类结论只在模拟器内成立）。
 >
 > **SMP**：LA64 上 ② 次核启动、③ IPI 通路、④ 调度分核、⑤ AMP 自动负载均衡、⑥ 主核 IPI 接收路径、
 > ⑦ 次核开分页、⑧ 跨核共享 VA、⑨ 跨核 TLB 失效 + 回执

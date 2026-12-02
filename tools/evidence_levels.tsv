@@ -29,6 +29,7 @@ claim	arch	level	carrier	evidence
 实时性：结构	RV32IMAC / QEMU virt	L2	qemu_riscv32	77cc0da CLINT 节拍 + PMP 窗口跑通；仪表见下一行
 实时性：仪表（ARKRTOS_USE_RTSTAT）	RV32IMAC / QEMU virt	L2	qemu_riscv32	4491918 cycles per tick 约 1.55M；频率是模拟器内部量出的名义值（不是硅片频率）；tick.isr N=805 AVG 38us MAX 7714us
 实时性：结构	LA64 / QEMU virt	L2	qemu_loongarch64	2e2ec25 分页 + PLV 用户态跑通；仪表见下一行
+实时性：结构	LA32 / QEMU ls3a5k32	L2	qemu_loongarch32	0ae3f3f 自建 Windows 版 qemu-system-loongarch32（gitee la32r-QEMU / ls3a5k32）实跑：[A] tick=1000 / 500 ms（d_tick 1000、d_ms 500、ms_svc 与 ms 同增 svc_ok）连 5+ 轮、[B] 唤醒逐一对应；[FS] PASS（format/mount/write/read/ls + 「不擦除覆写必须被拒」rc=-1 负对照）；Shell version/info/task/stack check（5 任务，水位最差 47%）。门禁 tools/la32_mcu_gate.py 18 条 = LA32-MCU-GATE OK。边界：模拟器读数、无 LA32 实板对照，QEMU 不建模 cache/总线/电离/中断延迟；MCU 档 PLV0、无分页无用户态（口径，不是缺口）
 实时性：仪表（ARKRTOS_USE_RTSTAT）	LA64 / QEMU virt	L2	qemu_loongarch64	4491918 cycles per tick = 50000（分母是板级常量 1e8 Hz，只作同档相对值）；tick.isr 908 ... 3227；crit.max 571 ... 3563；jitter n=912 min=-34290 max=868110
 tickless（ARKRTOS_USE_TICKLESS）	RV32IMAC / QEMU virt	L2	qemu_riscv32	4491918 tickless isr=557 sleeps=351 skipped=2319 of 2876 tick(s) cap=8（CLINT mtimecmp）
 tickless（ARKRTOS_USE_TICKLESS）	LA64 / QEMU virt	L2	qemu_loongarch64	4491918 tickless isr=381 sleeps=126 skipped=376 of 757 tick(s) cap=8（TCFG）

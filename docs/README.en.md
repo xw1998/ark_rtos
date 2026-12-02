@@ -18,7 +18,7 @@ page. Each row below links both.
 | Ark RTOS应用安装与调试指南 | The operating manual: build and debug an App/driver, install it over serial, boot flow, crash handling, troubleshooting. | [Ark RTOS应用安装与调试指南.en.md](Ark RTOS应用安装与调试指南.en.md) | [Ark RTOS应用安装与调试指南.md](Ark RTOS应用安装与调试指南.md) |
 | 内核Shell控制台使用说明 | Console commands on the target: info / app / drv / task / sched / fault / install / log / pool / trace / cfg. | [内核Shell控制台使用说明.en.md](内核Shell控制台使用说明.en.md) | [内核Shell控制台使用说明.md](内核Shell控制台使用说明.md) |
 | GCC构建指南 | Building the F427 example without Keil: GNU Make + arm-none-eabi-gcc, usage, the Keil mapping, three GCC-side pitfalls, verification status. | [GCC构建指南.en.md](GCC构建指南.en.md) | [GCC构建指南.md](GCC构建指南.md) |
-| QEMU模拟器移植与验证 | Running the port layer on a PC with no board: QEMU 9.2.3 environment and DLL fix, RV32 single-M-mode port, LA64 single-core port, LA32 compile/link only, the SMP conclusion, trap frame and service-number capture, serial transcript, monitor telnet debugging. | [QEMU模拟器移植与验证.en.md](QEMU模拟器移植与验证.en.md) | [QEMU模拟器移植与验证.md](QEMU模拟器移植与验证.md) |
+| QEMU模拟器移植与验证 | Running the port layer on a PC with no board: QEMU 9.2.3 environment and DLL fix, RV32 single-M-mode port, LA64 single-core port, LA32 MCU-tier port on a self-built `qemu-system-loongarch32` (build steps + readings), the SMP conclusion, trap frame and service-number capture, serial transcript, monitor telnet debugging. | [QEMU模拟器移植与验证.en.md](QEMU模拟器移植与验证.en.md) | [QEMU模拟器移植与验证.md](QEMU模拟器移植与验证.md) |
 
 ### Design and internals
 

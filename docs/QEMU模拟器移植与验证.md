@@ -29,9 +29,10 @@
   （同目录另有 `qemu-system-loongarch64.exe`）
 - 安装来源：清华 MSYS2 镜像的 `mingw-w64-x86_64-qemu-9.2.3-2-any.pkg.tar.zst`，
   解压后补齐约 163 个依赖包，最终 `bin/` 下 136+ 个 DLL。
-- **LA32 不在这个环境里**：公版 QEMU 9.2.3 与上游都没有
-  `qemu-system-loongarch32`；龙芯教育的 LA32 分支只有 Linux 发行包，
-  本机无法执行（§6.1）。
+- **LA32 用的是另一个二进制**：公版 QEMU 9.2.3 与上游都没有
+  `qemu-system-loongarch32`。2026-12-02 起本机自建了一份（MSYS2 + mingw64 编
+  龙芯教育的 LA32 分支），装在 `D:/env/tools/qemu/la32/mingw64/bin/`，
+  与本节的 9.2.3 目录并存、互不影响；构建步骤见 §6.1.4。
 
 补齐依赖时踩到的两个坑（换机器复现时会再遇到）：
 
@@ -6693,30 +6694,35 @@ timeout 20 "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-loongarch64.exe" \
 **边界**：读数来自 `qemu-system-loongarch64`，不是真机；峰值随工具链版本与优化档
 变动，换工具链要重新量一遍，不要照抄 8 KB 这个数字。
 
-## 6. LoongArch32 移植（仅编译通过；上游有 LA32 模拟器，本机不能执行；**2026-12-02 起 LA32 已剔除支持，本节保留为历史读数**）
+## 6. LoongArch32 移植（MCU 档；本机自建 Windows 版 `qemu-system-loongarch32` 已实跑）
 
-### 6.1 载体现状：上游有 LA32 模拟器，本机不能执行
+> **结论先行（2026-12-02）**：LA32 的支持面是 **MCU 级**（用户裁定：市面上只有 MCU 级
+> LA32 芯片，没有带 MMU 的 LA32）。执行载体已在本机自建：MSYS2 + mingw64 编
+> `gitee.com/loongson-edu/la32r-QEMU`（分支 `la32_debug`，`VERSION` = 6.2.50），
+> 产出 `qemu-system-loongarch32.exe`（机器 `ls3a5k32`），节拍 / 唤醒 / 存储栈 /
+> Shell 四组链路都实跑过。构建步骤见 §6.1.4，读数与门禁见 §6.1.5。
+> §6.1.1 ～ §6.1.3 是 2026-11-17/11-19 的历史核查记录，原文保留（当时的判词是
+> `carrier_unavailable_on_this_machine`），**已被 §6.1.4 取代**，不要当现状读。
 
-先查本机，再动手：
+### 6.1 载体现状
 
-```bash
-ls D:/env/tools/qemu/qemu9/mingw64/bin/ | grep loongarch
-find D:/env/tools/qemu -name "qemu-system-loongarch32*"
-```
+历史起点（2026-11-17，原文）：本机 QEMU 9.2.3 **只提供 `qemu-system-loongarch64`**，
+上游 QEMU 也没有 loongarch32 系统模拟器；机器上同样没有 LA32 板子。当时的结论是
+**目录故意不用 `qemu_` 前缀**，以免让人以为有台机器能跑。
 
-两条都是空——QEMU 9.2.3 **只提供 `qemu-system-loongarch64`**，
-上游 QEMU 也没有 loongarch32 系统模拟器；机器上同样没有 LA32 板子。
-所以目录命名**故意不用 `qemu_` 前缀**：
+**2026-12-02 这套措辞反过来了**：既然载体已经在本机自建成功，目录就按仓库命名
+惯例改名 `la32_generic` → `qemu_loongarch32`（与 `qemu_loongarch64`、
+`qemu_riscv32` 一致），并让 `tools/evidence_gate.py` 的 L2 规则（载体必须以
+`board/qemu_*` 存在）能真的认它：
 
 ```
 kernelsrc/port/loongarch/la32/arkrtos_port.c        # HAL 实现（4 字节槽帧）
 kernelsrc/port/loongarch/la32/arkrtos_context.S     # eentry / 就地切换 / resume / idle
-board/qemu_loongarch32/arkrtos_board.{c,h}             # 「通用 LA32 参考目标」
-board/qemu_loongarch32/arkrtos_board_config.h          # ARKRTOS_ARCH_CORE = 0x0301（LA32）
+board/qemu_loongarch32/arkrtos_board.{c,h}          # MCU 级参考板（PLV0 / 无分页）
+board/qemu_loongarch32/arkrtos_board_config.h       # ARKRTOS_ARCH_CORE = 0x0301（LA32）
 example/qemu_loongarch32/{main.c,start.S,link.ld.in,gen_ldconsts.py,libc_shim.c,Makefile}
+dts/qemu_loongarch32.dts                            # 参考映射（model 已标 MCU tier）
 ```
-
-叫 `qemu_loongarch32` 会让人以为有台机器能跑，那是在造证据。
 
 **但「上游公版没有」不等于「没有」**：龙芯教育维护了一份支持
 LoongArch32 精简指令集的 QEMU 分支 ——
@@ -6780,13 +6786,19 @@ qemu-system**；内核侧 LA32 基本支持（Huacai Chen，`[PATCH V3 00/14]`�
 
 结论（保持三档分法，不合并）：**有源码可编 2 份**（la32r-QEMU、
 la32-user-exp）、**有 Linux 预编译 1 套**（Yongbao-Embedded 的 qemu-user
-与 qcow2 镜像）、**本机可执行 0 个** —— 本机 `D:/env/tools/qemu/` 只有
+与 qcow2 镜像）、**本机可执行 0 个**（**2026-12-02 更正：la32r-QEMU 已在本机自建成功，见 §6.1.4**；
+下游行文字保留当日口径）—— 本机 `D:/env/tools/qemu/` 只有
 `qemu32`、`qemu9` 两个目录，`find` 到 `loongarch32` 的命中全是
 `D:/LoongIDE/la32-tool/bin/loongarch32-newlib-elf-*` 工具链，没有任何
 `qemu-system-loongarch32*`。要真跑，仍然得先有 Linux（WSL2 发行版或一台
 Linux 机）。
 
 #### 6.1.2 本轮本机核查（2026-11-17）：判 `carrier_unavailable_on_this_machine`
+
+> **历史记录（已被 §6.1.4 取代）**：下面的判词只否证「2026-11-17 那天在这台机器上
+> 执行 LA32」。2026-12-02 用户指出 LA32 只有 MCU 芯片、且 la32r-QEMU 可自编成
+> Windows 版之后，本机已按 §6.1.4 自建出 `qemu-system-loongarch32` 并实跑，
+> 本节保留原文作为「当时为什么没做」的档案，**不要当现状读**。
 
 §6.1.1 回答的是「上游有没有」，这一节回答的是「这台机器上今天能不能跑」。
 两者证据性质不同（读源码/发布页 vs 本机命令输出），所以判词分开写。
@@ -6883,6 +6895,139 @@ $ wsl -l -v
 有问题；不等于上游永远不会有 LA32 目标；不等于「这台机器上跑不了」这件事
 可以用换 RTOS / 换编译器绕过。
 
+> **2026-12-02 结案**：该判词已被自建载体推翻（不是被绕过——是把缺的那件东西
+> 补上了）。见 §6.1.4（构建步骤）与 §6.1.5（读数与门禁）。
+
+#### 6.1.4 自建 Windows 版 `qemu-system-loongarch32`（2026-12-02，本机实做）
+
+上游没有 Windows 二进制，但源码能编。本机没有 WSL 发行版，于是走 MSYS2 的
+mingw64 工具链原生编译（不是交叉编译，产物是原生 PE）。
+
+**① 装环境（MSYS2 一条命令）**
+
+```bash
+winget install --id MSYS2.MSYS2 -e
+C:/msys64/usr/bin/pacman -S --needed --noconfirm \
+    mingw-w64-x86_64-gcc mingw-w64-x86_64-glib2 mingw-w64-x86_64-pixman \
+    mingw-w64-x86_64-ninja mingw-w64-x86_64-meson mingw-w64-x86_64-python \
+    make diffutils git
+```
+
+实测版本：gcc 16.2.0、meson 1.12.1、ninja、python 3.14.10。
+
+**② 取源码并切到 LA32 分支**
+
+```bash
+git clone -b la32_debug https://gitee.com/loongson-edu/la32r-QEMU.git /d/tmp/la32r-qemu
+# HEAD 7a42525，VERSION = 6.2.50
+```
+
+**③ 三处本地补丁（都带 `[ark-rtos local patch]` 注释，便于日后对照上游）**
+
+1. `meson.build`（`version_res` 那一段）→ `version_res = []`：跳过
+   `win.compile_resources('version.rc')`。本机 ninja 下 `windres` 报
+   `can't popen 'gcc -E …': No error`，而同一条命令手工执行 exit=0；
+   版本资源只是 Windows 文件元数据，跳过不影响功能。
+2. `hw/loongarch/la32_soc.c` → `setenv(...)` 改 `g_setenv(..., TRUE)`：
+   Windows 没有 `setenv`，否则链接报 `undefined reference to setenv`。
+3. `hw/loongarch/la32_soc.c` 的 `main_cpu_reset()`：非 BIOS 向量分支原来是
+   `CRMD = 0xb0`（PG=1 页式）+ DMW 窗口，而裸机镜像按**物理地址**链接，导致
+   首条取指在 `0x00200000` 就 `Page invalid exception for fetch`、跳
+   `EENTRY=0` 死循环。改成 `CSR_DMW[0]=0; CSR_DMW[1]=0; CSR_CRMD=0x8`
+   （DA=1 / PG=0，直接地址翻译）——这正是真实 LA32 MCU 的取指语义。
+
+**④ 配置与编译**
+
+```bash
+export TMPDIR=/d/tmp/qtmp; TEMP=TMP='D:\tmp\qtmp'
+./configure --target-list=loongarch32-softmmu --disable-werror --disable-docs \
+  --disable-tools --disable-gtk --disable-sdl --disable-vnc --disable-capstone \
+  --disable-slirp --disable-guest-agent --disable-opengl \
+  --extra-cflags="-Wno-error=implicit-function-declaration -Wno-error=incompatible-pointer-types \
+                  -Wno-error=int-conversion -Wno-error=return-mismatch \
+                  -Wno-error=declaration-missing-parameter-type"
+ninja -j8 qemu-system-loongarch32.exe      # 目标名必须带 .exe
+```
+
+`--extra-cflags` 那五个 `-Wno-error` 是必须的：GCC 16 把
+`implicit-function-declaration` / `incompatible-pointer-types` 等升级成了
+error，而 6.2 时代的代码有大量依赖旧宽松行为的地方。
+
+**⑤ 装到固定位置 + 补齐 DLL**
+
+产物约 47.7 MB，依赖 26 个 mingw64 DLL（glib2/gio/gobject、pixman、intl、
+pcre2、ffi、iconv、ncursesw6、bz2、zstd、gcc_s_seh 等）。用递归
+`objdump -p <exe> | grep "DLL Name"` 把依赖闭包复制到同目录后，单独运行
+`qemu-system-loongarch32.exe` 不再报 exit=127。
+
+固定位置（**二进制不入库**）：
+
+```
+D:/env/tools/qemu/la32/mingw64/bin/qemu-system-loongarch32.exe   # + 26 个 DLL
+```
+
+`-M help` 里有 `ls3a5k32`，`-cpu help` 里有 `la32-loongarch-cpu`。
+
+**⑥ 跑一份 Ark 镜像**
+
+```bash
+make -f example/qemu_loongarch32/Makefile          # 先把 ELF 编出来
+make -f example/qemu_loongarch32/Makefile run      # 调 tools/la32_run.py
+# 等价于：
+qemu-system-loongarch32.exe -M ls3a5k32 -m 128M \
+    -kernel build/qemu_loongarch32/ark_qemu_loongarch32.elf \
+    -display none -serial stdio
+```
+
+`run` 目标没有把 shell 逻辑写在 recipe 里，而是调 `tools/la32_run.py`：
+Windows 版 GNU make（MinGW 3.82）把含中文全角括号/`§`、带 `| && { } >` 的
+整行 recipe 交给 `sh -c` 时会截断引号（`unexpected EOF while looking for
+matching '"'`），同一段命令用 sh 单独执行却完全正常。放到 Python 里既绕开
+这个坑，也让「载体在哪、怎么调」只有一处定义（候选表
+`D:/env/tools/qemu/la32/mingw64/bin/…` → `qemu-system-loongarch32`）。
+
+**输入侧的一个坑**：该 16550 模型没开 FIFO，快发会丢字节。实测只值守
+**0.1 s 一个字符**才不丢；行结束用 `\n`（`\r` 不被接受）。门禁按这个节奏发命令。
+
+#### 6.1.5 实跑读数与门禁（2026-12-02）
+
+`tools/la32_mcu_gate.py`（`ci_gate` 项 `la32-mcu`）做的事：钉住 MCU 档开关
+（`ARKRTOS_USE_PRIV/MPU/FPU` 全 0）、钉住 `-march=loongarch32 -mabi=ilp32d`、
+用 10 个样例自检读数解析器、然后真的构建并起 `-M ls3a5k32` 跑 20 s 抓串口。
+共 18 条判据，末行 `LA32-MCU-GATE OK`。
+
+实测读数（2026-12-02，`-m 128M`，无 `-icount`）：
+
+```
+[Ark RTOS] board: qemu_loongarch32 (generic la32, 1 core)
+[Ark RTOS] arch=loongarch uart=0x1fe001e0 timer=25000000Hz rdtime=100000000Hz
+[boot] ... tick_period_us=500
+[A] round=1 tick=1000 d_tick=1000 ms=500 d_ms=500 ms_svc=500 svc_ok
+[B] woke, round=1
+[FS] blk ram0 found=1 init=1 size=524288 erase=4096
+format rc=0 | mount rc=0 mounts=4 | write rc=0 read rc=0 len=17 -> match
+ls /mnt/ram: hello.txt size=17 | /proc/version: Ark RTOS arkrtos 0.0.3
+overwrite-without-erase rc=4294967295 rejected=1
+[FS] PASS
+Ark Shell v1.0
+version   : 0.0.3
+info      : tasks 5 used / 32 max
+stack: check ok - 5 task(s) measured, worst 47% (task 5), none at/over 90%
+```
+
+判据口径：
+
+- 节拍：`d_tick` 允许 ±5%（未开 `-icount`），`d_ms` 只接受 500/501；
+- `[A]` 与 `[B]` 轮号一一对应，`round=0` 是首帧读数（没有「上一次」）不参与周期判定；
+- `ms_svc` 与 `ms` 差 ≤2；
+- 存储栈必须同时有 `[FS] PASS` 与「不擦除覆写被拒」的负对照；
+- `stack check` 必须出现且 `worst` < 90%。
+
+**不许读成什么**：这是模拟器读数，不是硅片读数。QEMU 不建模 cache、总线时序、
+Flash 电离与外部中断延迟，也没有 LA32 实板可对照；时序类结论只能当「逻辑上成立」，
+不能当「LA32 硬件达到某指标」。UART / rdtime 的频率常量仍沿用 la64 virt 的标定
+（`ls3a5k32` 的串口地址恰好同为 `0x1FE001E0`），换真板必须重新标定。
+
 ### 6.2 工具链与产物
 
 `D:/LoongIDE/la32-tool/bin/loongarch32-newlib-elf-gcc.exe`（GCC 8.3.0）。
@@ -6956,40 +7101,40 @@ return lo;
 四处。若将来有人把 la64 的 `.d` 代码复制过来，只要漏掉槽宽换算，
 汇编和链接都不会报错，只有真机运行才会错——而现在没有真机。
 
-### 6.6 `run` 目标故意报错
+### 6.6 `run` 目标：真跑（2026-12-02 起）
 
-`make -f example/qemu_loongarch32/Makefile run` 会打印一段说明并**失败**
-（recipe 里 `exit 1`，make 自身退出码 2 并打 `make: *** [run] Error 1`）：
+`make -f example/qemu_loongarch32/Makefile run` 现在**真的起 QEMU**，逻辑在
+`tools/la32_run.py`（原因见 §6.1.4 ⑥：MinGW make 处理含中文/引号的 recipe 会
+截断）。行为：
 
-```
-ERROR: no runnable LoongArch32 execution target on this host.
-  - QEMU 9.2.3 ships only qemu-system-loongarch64; upstream QEMU has no
-    loongarch32 system emulator either.
-  - A LoongArch32 QEMU fork does exist (gitee.com/loongson-edu/la32r-QEMU,
-    machine ls3a5k32), but its release binaries are Linux-only and this host
-    has neither a WSL distro nor MSYS2 -- see docs section 6.1.
-  - There is no LA32 board on this machine either.
-  This target only verifies build + link: build/qemu_loongarch32/ark_qemu_loongarch32.elf
-```
+1. 检查 ELF 是否存在，不存在就提示先 `make`；
+2. 按候选表找 `qemu-system-loongarch32`：
+   `D:/env/tools/qemu/la32/mingw64/bin/qemu-system-loongarch32.exe` →
+   PATH 上的 `qemu-system-loongarch32`；也接受 `make … run QEMU=<path>` 覆盖；
+3. 找不到就**明确报错并给构建入口**（指到 §6.1.4），不假装跑起来；
+4. 找到就 `exec` `-M ls3a5k32 -m 128M -kernel <elf> -display none -serial stdio`。
 
-这是刻意的：宁可明确报错，也不给一个「看起来跑起来了」的错答案。
-等某台机器上真的有可执行的 `qemu-system-loongarch32`，`run` 目标才应该
-被补成真命令（命令行写法见 §6.8.5 末尾）。
+历史（2026-11-17 ～ 12-01）：这个目标当时是**故意报错**的，理由是没有可执行的
+LA32 载体，「宁可明确报错，也不给一个看起来跑起来了的错答案」。这个取向本身没错，
+现在只是那个前提不存在了。
 
-### 6.7 哪些结论是从 la64 搬来的（未在 LA32 上验证）
+### 6.7 哪些结论是实跑的、哪些仍是从 la64 搬来的
 
-| 项 | 来源 | LA32 证据 |
+2026-12-02 起本机有了可执行的 `qemu-system-loongarch32`（`ls3a5k32`），下面这张
+表按「是否已有 LA32 运行读数」重排。**「实跑」= 在模拟器上观察到；仍然不是硅片读数。**
+
+| 项 | 来源 | LA32 现状 |
 |---|---|---|
-| PRMD 位序（`PPLV[1:0]` / `PIE=bit2` ⇒ 回 PLV0 且开中断 = 0x4） | la64 QEMU 实测 | 无。`start.S`/`port.c` 按同一 `LA_PRMD_INIT` 写 |
-| 无软件自中断 ⇒ 就地切换 | la64 QEMU 实测（同代硬件语义） | 无 |
-| TIMER_HZ / RDTIME_HZ（100 MHz 计数、25 MHz 定时器） | la64 QEMU 实测 | 无。板级常量照搬，注释已标明 |
-| `rdtime.d` 在 32 位下写寄存器对、`TCFG/TICLR` 定时器语义 | la64 QEMU 实测 + la32r-QEMU 源码（§6.1 那张表） | 无运行读数。若上游 32 位语义与硬件一致，本 port 的写法成立 |
-| 地址映射 0x200000 起、UART @0x1FE001E0 | la64 QEMU virt 约定 | 无。接真实芯片必须重写 `.text` 起点与 `.data` LMA |
+| PRMD 位序（`PPLV[1:0]` / `PIE=bit2` ⇒ 回 PLV0 且开中断 = 0x4） | la64 QEMU 实测 + la32 模拟器实跑 | **实跑**：`[A]` 节拍与 `[B]` 唤醒都成立，若位序错会立刻停摆或不开中断 |
+| 无软件自中断 ⇒ 就地切换 | la64 QEMU 实测（同代硬件语义） | **实跑**：5 个任务轮转、`tick` 连续 5+ 轮无跳变 |
+| TIMER_HZ / RDTIME_HZ（100 MHz 计数、25 MHz 定时器） | la64 QEMU 实测；板级常量照搬 | **实跑（模拟器口径）**：`rdtime=100000000Hz`，`d_ms` 稳定 500/501。真机需重标 |
+| `rdtime.d` 在 32 位下写寄存器对、`TCFG/TICLR` 定时器语义 | la64 QEMU 实测 + la32r-QEMU 源码（§6.1 那张表） | **实跑**：节拍来源就是它；32 位两寄存器写法被验证 |
+| 地址映射 0x200000 起、UART @0x1FE001E0 | la64 QEMU virt 约定 + `ls3a5k32` 同址 | **实跑**：串口有输出、`[FS]` 的 512 KB RAM 块可读写。接真实芯片仍须重写 `.text` 起点与 `.data` LMA |
+| 中断/异常延迟、cache 行为、总线时序、Flash 电离 | — | **无**。QEMU 不建模，也没有 LA32 实板 |
 | 构建告警 | — | 仅 14 条 `variably modified 'arkrtos_app_off_*_check'`（分区头既有写法，la64 同）+ 1 条 `'p_tsk' may be used uninitialized`（内核既有） |
 
-接上任何 LA32 载体（模拟器或芯片）时，先跑一遍 `example/qemu_loongarch32/main.c`
-的四组读数（500 ms 节拍、A/B 交替、`svc_ok`、无 `[dbg]`），才能把哪一条
-从「搬来的」改成「实测的」。
+一句话：**逻辑类结论（切换、定时、存储栈、Shell）已有 LA32 运行读数；时序类与
+硬件行为类结论仍然是「模拟器内成立」，没有硅片对照。**
 
 ### 6.8 全功能档：与 la64 对齐的编译面
 
@@ -7182,14 +7327,17 @@ cd build/qemu_loongarch64
 RV32 与 LoongArch64 这两个目标都是无限循环，Ctrl-C 或终止进程结束，
 然后 `cat out.txt` 看输出。
 
-### 7.3 LoongArch32（只到链接）
+### 7.3 LoongArch32（MCU 档，QEMU 实跑）
 
 ```bash
 cd "D:/工作/git_project/ark rtos"          # 必须在仓库根目录
 make -f example/qemu_loongarch32/Makefile -j4
 make -f example/qemu_loongarch32/Makefile size
-make -f example/qemu_loongarch32/Makefile run   # **只会报错失败**（exit 1 → make 退出码 2），见 §6.6
+make -f example/qemu_loongarch32/Makefile run   # 起 qemu -M ls3a5k32，串口到 stdio，见 §6.6
 ```
+
+载体在 `D:/env/tools/qemu/la32/mingw64/bin/qemu-system-loongarch32.exe`（不入库，
+构建方法见 §6.1.4）；一条命令复验全部读数用 `py -3 tools/la32_mcu_gate.py`。
 
 期望体积（全功能档 + `.ctors` + libc 补件 + 五项取证开关 + 签名/遗言/心跳，
 2026-11-16 实测）：`text 284336 / data 216 / bss 615956`。三个台阶分别是：
@@ -7201,7 +7349,7 @@ make -f example/qemu_loongarch32/Makefile run   # **只会报错失败**（exit 
 `cksum(CFLAGS|INCLUDES)` 落 `$(BUILD)/.cflags.stamp`，参数一变就全量重编（2026-11-27
 起；此前只能靠手工删构建目录）。
 
-没有串口文件可看——这个目标产出 ELF 就结束了。要核对「没有混进 64 位指令」：
+串口读数与判据见 §6.1.5。另要核对「没有混进 64 位指令」：
 
 ```bash
 D:/LoongIDE/la32-tool/bin/loongarch32-newlib-elf-objdump.exe -d \
@@ -7255,7 +7403,7 @@ python tools/qemu_m4_gate.py --no-build # 复用已有 ELF
 | --- | --- | --- |
 | RV32 | `sem=19922944 taskA=1 taskB=2 taskU=3 mpu=1 priv=1 taskRX=4 taskFS=5 blk=1 fs=1 vfs=1 shell=7 log=1 crasharea=0x80101e00 boots=1 tick_period_us=500` | 235800 / 128 / 624132 |
 | LA64 | `sem=19922944 taskA=1 taskB=2 taskFS=3 blk=1 fs=1 vfs=1 shell=6 log=1 taskU=4 app_base=0x02000000 crasharea=0x00301e00 boots=1 utest=1 tick_period_us=500` | 305024 / 416 / 636436 |
-| LA32 | 无（没有执行载体） | 284336 / 216 / 615956 |
+| LA32 | `sem=19922944 taskA=1 taskB=2 taskFS=3 blk=1 fs=1 vfs=1 shell=5 log=1 utest=1 crasharea=0x00301e00 boots=1 tick_period_us=500` | 284336 / 216 / 615956（2026-11-16 全功能档） |
 
 三份板级配置里 `LOG / LOG_RING / BLK / FS / VFS / VFS_LFS / PROCFS / SHELL /
 UTEST / AUDIT / CRASH_LOG / MDK_TRACE / SECCHECK / SOFTBUS / IMAGE_SIGN /
@@ -7268,7 +7416,8 @@ SCHED_STAT / CM_BACKTRACE / SMP` 都是 0。
 所以三份 `Makefile` 都在构建目录里生成 `arkrtos_sign_key_local.h`
 （值 `0x00..0x1F`，与 `tools/sign_host_gate.py` 的 `KEY` 一致，不进仓库）。
 RV32 另有 `MPU=1 PRIV=1`（PMP + U 模式），LA64 是 `MPU=0 PRIV=1`（PLV3 +
-分页），LA32 两者皆 0（无执行载体，只能编译）。
+分页），LA32 两者皆 0——这是 MCU 档口径（PLV0、无分页、无用户态，见 §6.1.5），
+不是「没做」。
 
 两处**刻意不开**的，理由写在 §8.4.6：`RTSTAT` / `SCHED_STAT` 在本 port 上
 `cyccnt` 返的是 -1/0，打开只会得到假读数，不如关着。
@@ -7277,38 +7426,41 @@ RV32 另有 `MPU=1 PRIV=1`（PMP + U 模式），LA64 是 `MPU=0 PRIV=1`（PLV3 
 
 | 功能 | RV32 | LA64 | LA32 |
 | --- | --- | --- | --- |
-| 节拍 / 任务切换 / 抢占 | **实跑**（`taskA/B` 500 ms 交替） | **实跑** | 编译 |
-| 信号量 / 互斥 + 优先级继承 / FIFO / 事件 / 定时器 / mempool / mq | **实跑**（`utest 13/13`） | **实跑**（`utest 13/13`） | 编译 |
-| 阻塞与唤醒（`wait` / `sem_post`） | **实跑** | **实跑** | 编译 |
-| SVC 入口（`syscall 0x11` TASK_CTRL / `0x12` SYS_INFO） | **实跑** | **实跑**（PLV3 App 走同一条） | 编译 |
-| 内核日志（ring）/ 内核 Shell（help/ls/cat/stack/utest/dt） | **实跑**（`shell_check.py`） | **实跑**（`shell_check.py` 10 条判据） | 编译 |
-| blk（RAM 块设备）/ littlefs / VFS / procfs | **实跑**（`[FS] PASS`） | **实跑**（`[FS] PASS`） | 编译 |
-| 任务级内存隔离 | **实跑**：MPU（PMP）+ U 模式，`mpu=1 priv=1 taskRX` | **实跑**：PLV3 + 静态 TLB 条目（§5.12） | **未做**（`priv=0`，无载体） |
-| 越权访问的负对照 | **实跑**（§3.10） | **实跑**（PPI / refill / IPE 三条，§5.12.8） | 未做 |
-| UTEST 全量（13 例 / 133 断言） | **实跑** `13 matched, 13 passed`（连跑 3 次） | **实跑** `13 matched, 13 passed`（连跑 3 次） | 编译 |
-| 结构自检 `ARKRTOS_USE_AUDIT` | **实跑** `structures.audit checks=28 mask=0x0` | **实跑** `checks=27 mask=0x0` | 编译 |
-| 崩溃日志 `ARKRTOS_USE_CRASH_LOG` | **实跑** `crash.journal boots=1 seq=1`、`journal: 0x80101E00 +512 bytes` | **实跑** `boots=1 seq=1`、`journal: 0x00301E00 +512 bytes` | 编译 |
-| 指令追踪 `ARKRTOS_USE_MDK_TRACE` | **实跑** `trace : ARMED, cap=2048 records total=14729 lost=0 wrapped=1` | **实跑** `total=14646 lost=0 wrapped=1` | 编译 |
-| 安全自检 `ARKRTOS_USE_SECCHECK` | **实跑** `12 checks - pass 7, fail 0, finding 2, skip 3`、`gates.kernel bits=0xFF (need 0x3F), iso=1`（MPU）、`sign/hwsafe=0x3` | 同上但 `iso=2`（分页 + PLV） | 编译 |
-| 软总线 `ARKRTOS_USE_SOFTBUS` | **实跑** `bus selftest: ALL PASS`（9 项 / 56 断言）、`bus info` peer online | **实跑** 同上 | 编译 |
+| 节拍 / 任务切换 / 抢占 | **实跑**（`taskA/B` 500 ms 交替） | **实跑** | **实跑**（`[A]` tick 1000 / 500 ms、`[B]` 唤醒、5+ 轮，§6.1.5） |
+| 信号量 / 互斥 + 优先级继承 / FIFO / 事件 / 定时器 / mempool / mq | **实跑**（`utest 13/13`） | **实跑**（`utest 13/13`） | 编译（本批未跑） |
+| 阻塞与唤醒（`wait` / `sem_post`） | **实跑** | **实跑** | **实跑**（`[A]`/`[B]` 靠 wait/sem_post 交替） |
+| SVC 入口（`syscall 0x11` TASK_CTRL / `0x12` SYS_INFO） | **实跑** | **实跑**（PLV3 App 走同一条） | **实跑**（`ms_svc` 与 `ms` 同增、`svc_ok`） |
+| 内核日志（ring）/ 内核 Shell（help/ls/cat/stack/utest/dt） | **实跑**（`shell_check.py`） | **实跑**（`shell_check.py` 10 条判据） | **实跑**（`version` / `info` / `task` / `stack check` 四命令） |
+| blk（RAM 块设备）/ littlefs / VFS / procfs | **实跑**（`[FS] PASS`） | **实跑**（`[FS] PASS`） | **实跑**（`[FS] PASS`，含 NOR 负对照） |
+| 任务级内存隔离 | **实跑**：MPU（PMP）+ U 模式，`mpu=1 priv=1 taskRX` | **实跑**：PLV3 + 静态 TLB 条目（§5.12） | **不提供**（MCU 档：PLV0、无分页/用户态，是口径不是缺口） |
+| 越权访问的负对照 | **实跑**（§3.10） | **实跑**（PPI / refill / IPE 三条，§5.12.8） | **不提供**（同上，无用户态可越权） |
+| UTEST 全量（13 例 / 133 断言） | **实跑** `13 matched, 13 passed`（连跑 3 次） | **实跑** `13 matched, 13 passed`（连跑 3 次） | 编译（本批未跑） |
+| 结构自检 `ARKRTOS_USE_AUDIT` | **实跑** `structures.audit checks=28 mask=0x0` | **实跑** `checks=27 mask=0x0` | 编译（本批未跑） |
+| 崩溃日志 `ARKRTOS_USE_CRASH_LOG` | **实跑** `crash.journal boots=1 seq=1`、`journal: 0x80101E00 +512 bytes` | **实跑** `boots=1 seq=1`、`journal: 0x00301E00 +512 bytes` | 编译（本批未跑） |
+| 指令追踪 `ARKRTOS_USE_MDK_TRACE` | **实跑** `trace : ARMED, cap=2048 records total=14729 lost=0 wrapped=1` | **实跑** `total=14646 lost=0 wrapped=1` | 编译（本批未跑） |
+| 安全自检 `ARKRTOS_USE_SECCHECK` | **实跑** `12 checks - pass 7, fail 0, finding 2, skip 3`、`gates.kernel bits=0xFF (need 0x3F), iso=1`（MPU）、`sign/hwsafe=0x3` | 同上但 `iso=2`（分页 + PLV） | 编译（本批未跑） |
+| 软总线 `ARKRTOS_USE_SOFTBUS` | **实跑** `bus selftest: ALL PASS`（9 项 / 56 断言）、`bus info` peer online | **实跑** 同上 | 编译（本批未跑） |
 | 网络（lwip） | 未做（无网络后端） | 未做（同左） | 未做 |
-| `exec` 原生 ELF（`ARKRTOS_USE_ELF`） | **实跑 ELF32（2026-11-17，U-4）**：PMP 窗口 + U 模式，`[hello32] … bye` 8 行 + `[ELF] … finished`，5 连跑 5 成（§5.25） | **实跑**：`[ELF] ... rc=0` + 程序自报 `argc/argv`，连跑 10 次（[MMU进程模型与ELF装载](MMU进程模型与ELF装载.md) §5）；2026-11-17 起装载器在 `activate` 之前回收该空间的旧窗口（`used` 512→0→512，反复 `exec` 不再吃干帧池，§5.24 有 11 条读数） | 未做（`arkrtos_elf.c` 只支持 64 位 `long`，见 U-4） |
+| `exec` 原生 ELF（`ARKRTOS_USE_ELF`） | **实跑 ELF32（2026-11-17，U-4）**：PMP 窗口 + U 模式，`[hello32] … bye` 8 行 + `[ELF] … finished`，5 连跑 5 成（§5.25） | **实跑**：`[ELF] ... rc=0` + 程序自报 `argc/argv`，连跑 10 次（[MMU进程模型与ELF装载](MMU进程模型与ELF装载.md) §5）；2026-11-17 起装载器在 `activate` 之前回收该空间的旧窗口（`used` 512→0→512，反复 `exec` 不再吃干帧池，§5.24 有 11 条读数） | **不提供**（MCU 档无 MMU/用户态；`arkrtos_elf.c` 另受 64 位 `long` 限制，U-4） |
 | `ld` 可下载模块（`ARKRTOS_USE_MODLOAD`，PLV0） | 未做（32 位被 `#error` 挡住，负向用例在 `tools/modld_gate.py` F 段） | **实跑**：`ld rc=0 [base=... relocs=165 imports=8]`，`lkup/modules/unld` 走通（[MMU平台可下载模块-VxWorks式](MMU平台可下载模块-VxWorks式.md) §5） | 未做（同左） |
 | App 装载族（apppack / miniapp / apprun / flashapp） | 未做（缺 arkc RV32 后端） | 未做（缺 arkc loongarch 后端；板级 `APPRUN/FLASHAPP` 也置 0） | 未做 |
-| 镜像签名 `ARKRTOS_USE_IMAGE_SIGN` | **实跑** `sign_hmac_and_loader_gate`（整块/流式同口径、篡改与 `-18` 装载门） | **实跑** 同左 | 编译 |
-| 硬件安全态 `ARKRTOS_HW_SAFE`（遗言/中和） | **实跑** `hwsafe_death_neutralizes`、`sec: hwsafe.deadman` | **实跑** 同左 | 编译 |
-| 内核守卫 `ARKRTOS_USE_KERNEL_GUARD`（心跳窗口） | **实跑** `guard_heartbeat_contract`、`sec: guard.watchdog`（FINDING：无硬件看门狗） | **实跑** 同左 | 编译 |
-| SMP（多核） | 未做：机器能带多 hart，实测 `-smp 2` 直接崩（所有 hart 跑同一段启动代码，§9.2） | 未做：实测 `-smp 2` 不崩，但只有核 0 在跑；port 层 `cpu_start`/`send_ipi` 都返回 -1（§9.2） | 未做：`ls3a5k32` 支持 `-smp` 且建模 IPI，但本机无法执行（§6.1） |
+| 镜像签名 `ARKRTOS_USE_IMAGE_SIGN` | **实跑** `sign_hmac_and_loader_gate`（整块/流式同口径、篡改与 `-18` 装载门） | **实跑** 同左 | 编译（本批未跑） |
+| 硬件安全态 `ARKRTOS_HW_SAFE`（遗言/中和） | **实跑** `hwsafe_death_neutralizes`、`sec: hwsafe.deadman` | **实跑** 同左 | 编译（本批未跑） |
+| 内核守卫 `ARKRTOS_USE_KERNEL_GUARD`（心跳窗口） | **实跑** `guard_heartbeat_contract`、`sec: guard.watchdog`（FINDING：无硬件看门狗） | **实跑** 同左 | 编译（本批未跑） |
+| SMP（多核） | 未做：机器能带多 hart，实测 `-smp 2` 直接崩（所有 hart 跑同一段启动代码，§9.2） | 未做：实测 `-smp 2` 不崩，但只有核 0 在跑；port 层 `cpu_start`/`send_ipi` 都返回 -1（§9.2） | **未做**：`ls3a5k32` 能带多核，本批只跑 `-smp 1` |
 | tickless / waitq / swap | 编译档核对（`ci_gate`），未实跑 | 同左 | 同左 |
 
 ### 8.3 四条明确缺口（不要读成「等价完成」）
 
-1. **LA32 没有在本机跑过**：公版 QEMU 没有 `qemu-system-loongarch32`，
-   本机也没有 LA32 板子；龙芯教育的 `la32r-QEMU` 是存在的载体，但只发
-   Linux 二进制，本机既无 WSL 发行版也无 MSYS2（§6.1）。所以矩阵里 LA32
-   那一列**全是「编译」**，它连 `MDK_TRACE` 的时间源都只到「反汇编确认
-   `rdtime.d $r12,$r0` 编码合法」这一步（§6.8.5），没有一条运行期读数。
-   接上载体后的第一件事写在 §6.8.5 末尾。
+1. **LA32 只跑过本批这几类，其余仍是编译面**：2026-12-02 起本机有了自建的
+   `qemu-system-loongarch32`（`ls3a5k32`，§6.1.4），所以节拍/切换、阻塞唤醒、
+   SVC、Shell、blk/FS/VFS/procfs 这五类已是**实跑**；但 `UTEST` 全量、
+   `AUDIT` / `CRASH_LOG` / `MDK_TRACE` / `SECCHECK` / `SOFTBUS` / `IMAGE_SIGN` /
+   `HW_SAFE` / `KERNEL_GUARD` 这八项**本批没有在 LA32 上跑**（开关为 1、能编能链，
+   只是没在模拟器上把输出抓下来），矩阵里按「编译（本批未跑）」记。这不是
+   能力缺口，是取证批次还没扩到；扩的方法是照 §6.8.5 的读法逐项收。
+   MMU 类机制（分页、用户态、`exec` ELF）在 LA32 上**不提供**，是 MCU 档口径。
+
 2. **SMP 三处都没有实跑证据**：`arkrtos_smp` 只有宿主侧计数；三份板级
    配置 `ARKRTOS_USE_SMP = 0`；三个 port 的 `cpu_start`/`send_ipi` 一律
    返回 -1。QEMU 侧确实能仿真多核（§9.1），但这是**硬件能仿真**，不是

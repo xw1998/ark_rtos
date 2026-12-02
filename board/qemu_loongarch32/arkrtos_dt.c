@@ -82,7 +82,7 @@ static const arkrtos_dt_node_t dt_nodes[] = {
     { "ramdisk@0", "ark,ram-blk", 0x0u, 0x80000u, 0, 4, 4, 1, 1, dt_p6 },
 };
 
-static const char dt_model[] = "Ark RTOS qemu_loongarch32 (reference, no execution target)";
+static const char dt_model[] = "Ark RTOS qemu_loongarch32 (MCU tier, qemu ls3a5k32)";
 
 int arkrtos_dt_str_eq(const char *a, const char *b)
 {

@@ -1,21 +1,25 @@
-# Ark RTOS —— LoongArch32 示例构建（参考目标，只验证编译/链接）
+# Ark RTOS —— LoongArch32 示例构建（MCU 级：PLV0、无分页、无用户态）
 #
-# **2026-12-02 起 LoongArch32 已整体剔除支持**（代码保留、不再演进，不计入支持面），
-# 本文件只为留存历史构建读数与负对照，不再随支持面演进。
+# **2026-12-02 起 LA32 的支持面是 MCU 级**：市面上只有 MCU 级 LA32 芯片（没有带
+# MMU 的 LA32），所以本目标跑 PLV0、不开分页、不做特权分离；执行载体是本机自建的
+# `qemu-system-loongarch32`（源自 gitee.com/loongson-edu/la32r-QEMU，机器
+# `ls3a5k32`）。构建方法见 `docs/QEMU模拟器移植与验证.md` §6.1。
 #
 # 用法（在仓库根目录执行）：
 #   make -f example/qemu_loongarch32/Makefile        # 构建 build/qemu_loongarch32/ark_qemu_loongarch32.elf
 #   make -f example/qemu_loongarch32/Makefile size   # 打印 text/data/bss
-#   make -f example/qemu_loongarch32/Makefile run    # **只会报错**，见下
+#   make -f example/qemu_loongarch32/Makefile run    # 在 ls3a5k32 上真跑（交互式串口）
 #
 # 功能面：与 la64 的 QEMU 目标对齐 —— Shell（ttyS0）/ 日志环 / 块设备
 #   （RAM 模拟 NOR）/ littlefs / VFS / procfs / UTEST 全部编进来，代码路径与
-#   la64 是同一套。**但只有编译 + 链接这一档**，没有任何运行期读数。
+#   la64 是同一套。
 #
-# 为什么没有真正的 run：
-#   QEMU 9.2.3 只提供 qemu-system-loongarch64，上游没有 loongarch32 系统模拟器；
-#   环境里也没有 LA32 板子。因此本目标只到「链接产出 ELF」这一步。run 目标
-#   故意写成一条明确的错误，而不是假装跑起来或静默成功。
+# `run` 的载体从哪来：上游 QEMU 没有 loongarch32 系统模拟器（9.2.3 只有
+# qemu-system-loongarch64），但 gitee 上的 la32r-QEMU 分支提供 `ls3a5k32` 机器。
+# 本机用 MSYS2 + mingw64 工具链把它编成 Windows 版，放在
+# `D:/env/tools/qemu/la32/mingw64/bin/`（二进制不入库）。门禁
+# `tools/la32_mcu_gate.py` 用同一份载体跑六组读数，所以「跑得起来」不是靠手工
+# 命令维持的。
 #
 # 约束：
 #   1) 工具链 la32-tool（GCC 8.3.0）只认 -march=loongarch32，ABI 用 ilp32d；
@@ -215,17 +219,17 @@ size: $(ELF)
 disasm: $(ELF)
 	$(OBJDUMP) -d $< > $(BUILD)/ark_qemu_loongarch32.dis
 
-# 明确报错，而不是假装运行：没有 LA32 执行载体（见文件头）。
+# 在自建的 qemu-system-loongarch32 上真跑（机器 ls3a5k32）。
+# 找不到载体就明确报错，而不是假装跑起来：没有载体时这份 ELF 只有编译面读数。
+# 用 QEMU=<path> 覆盖搜索路径。
+#
+# 逻辑放在 tools/la32_run.py 里而不是写成 recipe：Windows 版 GNU make（MinGW
+# 3.82）把含中文全角括号/§、带 `| && { } >` 的整行 recipe 交给 sh -c 时会截断
+# 引号（unexpected EOF while looking for matching '"'），同一段命令用 sh 单独执行
+# 却正常。放到 Python 里既绕开这个坑，也让「载体在哪、怎么调」只有一处定义。
+QEMU ?=
 run: $(ELF)
-	@echo "ERROR: no runnable LoongArch32 execution target on this host."
-	@echo "  - QEMU 9.2.3 ships only qemu-system-loongarch64; upstream QEMU has no"
-	@echo "    loongarch32 system emulator either."
-	@echo "  - A LoongArch32 QEMU fork does exist (gitee.com/loongson-edu/la32r-QEMU,"
-	@echo "    machine ls3a5k32), but its release binaries are Linux-only and this"
-	@echo "    host has neither a WSL distro nor MSYS2 -- see docs section 6.1."
-	@echo "  - There is no LA32 board on this machine either."
-	@echo "  This target only verifies build + link: $(ELF)"
-	@exit 1
+	@python tools/la32_run.py $(ELF) $(QEMU)
 
 clean:
 	rm -rf $(BUILD) 2>/dev/null || true

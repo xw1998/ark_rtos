@@ -2,9 +2,9 @@
  * Ark RTOS board: generic LoongArch32 reference target, single core.
  *
  * 这张树描述的是**参考映射**，不是任何一台真实机器：地址、定时器频率全部
- * 来自 board/qemu_loongarch32/arkrtos_board_config.h —— 而那些常量本身是从
- * la64 的 QEMU virt 实测值搬过来的（见该文件头部的验证状态说明）。
- * 本目标没有 LA32 执行载体，树里的每一个数字都**未经 LA32 实测**。
+ * 来自 board/qemu_loongarch32/arkrtos_board_config.h。该映射在自建的
+ * `qemu-system-loongarch32`（机器 `ls3a5k32`）上已实跑（串口地址恰好同为
+ * 0x1FE001E0）；定时器频率仍是 la64 的标定值，真机未测。
  *
  * 为什么这个目标也要有设备树：内核 shell 的 `dt` 命令与驱动的
  * arkrtos_dt_find() 都按这张表工作，缺少表就等于"这台机器没有外设"，
@@ -17,7 +17,7 @@
 /dts-v1/;
 
 / {
-	model = "Ark RTOS qemu_loongarch32 (reference, no execution target)";
+	model = "Ark RTOS qemu_loongarch32 (MCU tier, qemu ls3a5k32)";
 	compatible = "ark,la32-generic";
 
 	chosen {

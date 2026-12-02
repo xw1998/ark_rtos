@@ -7,8 +7,9 @@
 **[简体中文](readme.md) | English**
 
 Ark RTOS is a **multi-ISA** secure real-time operating system (RTOS): ARM Cortex-M3/M4/M7,
-RISC-V RV32 and LoongArch64 share one kernel (the LoongArch32 port is kept in the tree but is
-**no longer supported** since 2026-12-02 - see the table below and [docs/已知限制.en.md](docs/已知限制.en.md)). The service entry is SVC on ARM and `ecall`
+RISC-V RV32 and LoongArch64 share one kernel (LoongArch32 is supported at the **MCU tier**: only
+MCU-class LA32 silicon exists, and the carrier is a self-built `qemu-system-loongarch32` that
+actually runs - see the table below and [docs/已知限制.en.md](docs/已知限制.en.md)). The service entry is SVC on ARM and `ecall`
 (service number in `a7`) on RISC-V / LoongArch, with a single service-number table (`0x10..0x22`,
 see [docs/SVC服务号与子命令表.md](docs/SVC服务号与子命令表.md)). Memory protection follows what the
 hardware offers - MPU on Cortex-M, PMP + U mode on RV32, MMU page tables + PLV3 on LoongArch64 -
@@ -26,7 +27,7 @@ with a partitioned scheduler and a unified device driver framework on top.
   ships with `ARKRTOS_HW_SAFE` on every target. On QEMU it self-tests on the full-feature RV32 and
   LoongArch64 builds (`hwsafe_death_neutralizes`, `sec: hwsafe.deadman`); on Cortex-M it is verified
   on STM32F427 hardware (`hwsafe` reports `neutralized=6 last_owner=12`, the LED visibly goes off);
-  LA32 is build-only for now; the QEMU Cortex-M4 minimal target switches it off explicitly because
+  LA32's MCU tier runs on the self-built QEMU (tick/storage/Shell readings; that self-check was not run); the QEMU Cortex-M4 minimal target switches it off explicitly because
   that target exists to bring up the boot chain first (see
   [docs/App崩溃硬件安全与遗言机制.md](docs/App崩溃硬件安全与遗言机制.md)).
 
@@ -219,7 +220,7 @@ board self-test:
 | Cortex-M7 | Yes | Yes | Implemented (reuses the M4 port conventions) |
 | RISC-V (RV32) | Per core | PMP | Implemented (`rv32imac`, runs on QEMU `virt`): M-mode kernel + U-mode PMP isolation |
 | LoongArch64 | Per core | TLB / static entries | Implemented (runs on QEMU `virt`): PLV0 kernel + PLV3 user mode |
-| LoongArch32 | Per core | TLB / address windows | **Not supported (dropped on 2026-12-02)**: the port code is kept but no longer developed; it never went past compile/link and this host never had a carrier (the Loongson-Edu `la32r-QEMU` fork only ships Linux binaries, see docs/QEMU模拟器移植与验证.md section 6.1) |
+| LoongArch32 | Per core | TLB / address windows | **MCU tier** (PLV0, no paging, no user mode; LA32 ships as MCU silicon only): runs on the locally built `qemu-system-loongarch32` (machine `ls3a5k32`), see docs/QEMU模拟器移植与验证.md section 6.1) |
 
 > **No board at hand?** The RV32 and LA64 ports run the full feature set on QEMU (commands and
 > measured readings: docs/QEMU模拟器移植与验证.md). The ARM family is on a simulator too: `mps2-an386`
@@ -227,10 +228,14 @@ board self-test:
 > `arm_cortex_m4_runs_on_qemu`, section 12 of that document), but that is the **minimal tier** --
 > FPU / MPU / privilege levels and FS / SHELL / LOG / SMP are all explicitly off, so it is **not** a
 > verification of the MPU, and it is not comparable to the RV32/LA64 full builds. Cortex-M3 is not
-> verified: its context switch exists only in Keil assembly and no armclang is involved on that path here. The LA32 port is aligned with LA64 on the build
-> surface, but this host cannot execute it: the Loongson-Edu LA32 QEMU fork
-> https://gitee.com/loongson-edu/la32r-QEMU.git (machine ls3a5k32) ships Linux binaries only, and this
-> host has neither a WSL distro nor MSYS2. Section 6.1 of that document lists the machine parameters.
+> verified: its context switch exists only in Keil assembly and no armclang is involved on that path here.
+>
+> **LA32 is supported at the MCU tier** (ruling 2026-12-02): only MCU-class LA32 silicon exists (none
+> with an MMU), so LA32 runs PLV0 with no paging and no privilege separation. Upstream ships no
+> Windows LA32 emulator, so this machine built one with MSYS2 + mingw64 (`qemu-system-loongarch32`,
+> source gitee `loongson-edu/la32r-QEMU`, machine `ls3a5k32`), and tick / wakeup / storage stack /
+> Shell all have run readings; build steps and readings are in sections 6.1.4 / 6.1.5 of that
+> document. What is still missing is a **real LA32 board** (timing conclusions hold only inside the emulator).
 >
 > **SMP** on LA64 (all measured on QEMU `-smp 2`): secondary bring-up, IPI path, per-core scheduling
 > (AMP - one global scheduler, tasks migrated explicitly by `arkrtos_smp_sched_task_to()`), AMP load
