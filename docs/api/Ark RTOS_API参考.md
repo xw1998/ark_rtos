@@ -48,7 +48,7 @@
 - [kernelsrc/include/arkrtos_devid.h](#kernelsrcincludearkrtos_devidh)（9 项）
 - [kernelsrc/include/arkrtos_dt.h](#kernelsrcincludearkrtos_dth)（11 项）
 - [kernelsrc/include/arkrtos_ed25519.h](#kernelsrcincludearkrtos_ed25519h)（1 项）
-- [kernelsrc/include/arkrtos_elf.h](#kernelsrcincludearkrtos_elfh)（14 项）
+- [kernelsrc/include/arkrtos_elf.h](#kernelsrcincludearkrtos_elfh)（16 项）
 - [kernelsrc/include/arkrtos_export.h](#kernelsrcincludearkrtos_exporth)（3 项）
 - [kernelsrc/include/arkrtos_fdt.h](#kernelsrcincludearkrtos_fdth)（22 项）
 - [kernelsrc/include/arkrtos_fdt_console.h](#kernelsrcincludearkrtos_fdt_consoleh)（4 项）
@@ -94,7 +94,7 @@
 - [kernelsrc/include/arkrtos_svc_abi.h](#kernelsrcincludearkrtos_svc_abih)（4 项）
 - [kernelsrc/include/arkrtos_svc_call.h](#kernelsrcincludearkrtos_svc_callh)（20 项）
 - [kernelsrc/include/arkrtos_swap_rollback.h](#kernelsrcincludearkrtos_swap_rollbackh)（8 项）
-- [kernelsrc/include/arkrtos_task.h](#kernelsrcincludearkrtos_taskh)（11 项）
+- [kernelsrc/include/arkrtos_task.h](#kernelsrcincludearkrtos_taskh)（12 项）
 - [kernelsrc/include/arkrtos_tickless.h](#kernelsrcincludearkrtos_ticklessh)（6 项）
 - [kernelsrc/include/arkrtos_trust.h](#kernelsrcincludearkrtos_trusth)（6 项）
 - [kernelsrc/include/arkrtos_ulog.h](#kernelsrcincludearkrtos_ulogh)（5 项）
@@ -4813,6 +4813,25 @@ int32 arkrtos_elf_info_space(uint32 space, arkrtos_elf_info_t *p_out);
 
 **指定空间的那次装载读数**
 
+### `int32 arkrtos_elf_result_info(uint32 space, int32 task_id, uint32 seq,`
+
+```c
+int32 arkrtos_elf_result_info(uint32 space, int32 task_id, uint32 seq, arkrtos_elf_info_t *p_out);
+```
+
+**取「某一次装载」的结果（按实例序号认人，免疫空间/任务号复用）**
+- `space`：装载时得到的那块空间
+- `task_id`：装载时得到的那次任务号（info.task）
+- `seq`：装载时得到的那次实例序号（info.seq）
+- `p_out`：输出读数
+**返回**：ARKRTOS_ELF_OK = 这次装载已经有退出码；负值 = 还没有结果或参数不对
+空间和任务号都会被后续装载复用，只有 seq 单调加一，所以判断
+「这一次」必须用 seq。台账（s_elf_info[space]）还属于这一次时
+整份交回；已被后来的装载征用时只保证 task/seq/exit_code/
+exit_code_set 四个字段有效，其余字段为 0——不要拿它们当静态读数。
+> 说明：之所以要这条接口：本板实测只有一块可用空间，所有演示程序串行复用
+空间 0 与任务号 11，读数晚一步就必然读到后来者的码（实测 exit 3）。
+
 ### `int32 arkrtos_elf_running_in(uint32 space);`
 
 ```c
@@ -4852,6 +4871,24 @@ const char *arkrtos_elf_error_name(int32 rc);
 ```
 
 **返回码的短名（只用于打印，不参与判定）**
+
+### `void arkrtos_elf_note_task_exit(int32 task_id, int32 code);`
+
+```c
+void arkrtos_elf_note_task_exit(int32 task_id, int32 code);
+```
+
+**任务退出时把退出码当场落进装载台账**
+- `task_id`：退出的任务号（从 1 开始）
+- `code`：该任务上报的退出码
+装载器原来是在下一次 arkrtos_elf_running()/arkrtos_elf_info() 的轮询里
+按任务号回 TCB 读码的。那一步不可靠：**任务号会被复用**，
+轮询窗口只要有一次让出 CPU（QEMU 演示里 20 ms 就够），另一个任务
+就能占下同一个号并在里面退出，晚到的读取把「后来者」的码记成这次
+程序的结果——实测读到模块的返回值 3，而 ELF 夹具的码是 55。
+所以退出路径必须当场落账，和 fork 的 wait4 用 generation 认人同一
+个理由。这个函数就是那条回调，由 arkrtos_task.c 的退出码落地路径调用。
+没开 ARKRTOS_USE_EXIT_CODE 时它只负责释放死掉的槽位，不记码。
 
 ## kernelsrc/include/arkrtos_export.h
 
@@ -11747,6 +11784,19 @@ typedef struct {
 保存一个任务的全部运行信息：内存区域、优先级、栈、状态、调度计时等。
 所有任务的 TCB 排成 arkrtos_task_table 数组。其中 stack_ptr 在任务被切走时
 保存其 PSP，切回时据此恢复现场；mpu 是该任务的 MPU 区域快照。
+
+### `void   arkrtos_sched_relax_internal(void);`
+
+```c
+void   arkrtos_sched_relax_internal(void);
+```
+
+**只把调度器锁嵌套计数减回去，不在这里补调度**
+arkrtos_sched_unlock_internal() 在计数归零时会立刻发起一次任务切换；
+对「释放点可能正处在别人的临界区里」的调用方，那一次切换会带着关中断
+的状态进切换路径。控制台整行输出就是这种调用方（见 arkrtos_log.c 的
+arkrtos_console_unpin）：它持锁期间压住任务切换，释放后把补偿交给
+下一拍节拍，最多推迟 1 ms。
 
 ### `int32 arkrtos_task_block_in_critical(uint32 timeout_ms);`
 

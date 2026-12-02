@@ -165,6 +165,16 @@ extern volatile uint32 arkrtos_sched_lock_nest;
 void   arkrtos_sched_lock_internal(void);
 uint32 arkrtos_sched_unlock_internal(void);
 int32  arkrtos_sched_lock_count_internal(void);
+
+/**
+* @brief 只把调度器锁嵌套计数减回去，不在这里补调度
+* @details arkrtos_sched_unlock_internal() 在计数归零时会立刻发起一次任务切换；
+*          对「释放点可能正处在别人的临界区里」的调用方，那一次切换会带着关中断
+*          的状态进切换路径。控制台整行输出就是这种调用方（见 arkrtos_log.c 的
+*          arkrtos_console_unpin）：它持锁期间压住任务切换，释放后把补偿交给
+*          下一拍节拍，最多推迟 1 ms。
+*/
+void   arkrtos_sched_relax_internal(void);
 #endif
 
 #if (ARKRTOS_USE_STACK_USAGE == 1)

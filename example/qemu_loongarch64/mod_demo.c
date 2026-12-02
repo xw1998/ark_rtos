@@ -25,6 +25,7 @@
 #include "arkrtos_vfs.h"
 #include "arkrtos_modld.h"
 #include "arkrtos_board.h"
+#include "arkrtos_log.h"       /* 整行持锁：控制台多写者共用一个串口 */
 #include "modhello_blob.h"
 #if (ARKRTOS_USE_EXEC_SIGN == 1)
 #include "modhello_bad_blob.h"
@@ -47,14 +48,82 @@
 
 static uint32 s_mod_demo_stack[MOD_DEMO_STACK_WORDS];
 
+/* 演示输出一律整行原子。做法与 elf_demo.c 的 demo_puts() 同一套（那里有
+ * 完整的来龙去脉），理由在这里再说一次最短的版本：
+ *
+ *   arkrtos_board_puts()/putu() 是板级裸字节出口，不加锁。由几段拼出来的一行
+ *   在「写者被换出」时会断成两截——本文件与 elf_demo.c 是**两个任务**，都在
+ *   往同一个串口写，于是 [MOD] 的读数被 [pipe] 的读数劈开过（2026-12-02 的
+ *   `[MOD] tamper check PASS (bad tag refuse[pipe] finished ...`）。门禁按行首
+ *   读，劈开后就判「缺这一行」。
+ *
+ * 所以原子性做进出口本身：先攒进本文件的行缓冲，遇到 '\n' 或缓冲将满才取一次
+ * 控制台锁、整段写出再释放。调用点不需要也不允许再加锁。缓冲是文件静态的：
+ * 本文件只有 task_mod_demo 一个调用者；将来若多一个调用者，必须改成每任务一份。 */
+#define MOD_LINE_BUF    192u
+
+static char   s_mod_line[MOD_LINE_BUF];
+static uint32 s_mod_used = 0u;
+
+static void mod_demo_flush(void)
+{
+    uint32 i;
+    int32  held;
+
+    if(s_mod_used == 0u)
+    {
+        return;
+    }
+
+    held = ARKRTOS_CONSOLE_LINE_BEGIN();
+    for(i = 0u; i < s_mod_used; i++)
+    {
+        arkrtos_board_putc(s_mod_line[i]);
+    }
+    s_mod_used = 0u;
+    ARKRTOS_CONSOLE_LINE_END(held);
+}
+
+static void mod_demo_putc(char c)
+{
+    s_mod_line[s_mod_used] = c;
+    s_mod_used++;
+    if((c == '\n') || (s_mod_used >= (MOD_LINE_BUF - 1u)))
+    {
+        mod_demo_flush();
+    }
+}
+
 static void mod_demo_puts(const char *s)
 {
-    arkrtos_board_puts(s);
+    while(*s != '\0')
+    {
+        mod_demo_putc(*s);
+        s++;
+    }
 }
 
 static void mod_demo_putu(uint32 v)
 {
-    arkrtos_board_putu(v);
+    char   tmp[10];
+    uint32 n = 0u;
+
+    if(v == 0u)
+    {
+        mod_demo_putc('0');
+        return;
+    }
+    while((v != 0u) && (n < (uint32)sizeof(tmp)))
+    {
+        tmp[n] = (char)('0' + (char)(v % 10u));
+        v /= 10u;
+        n++;
+    }
+    while(n != 0u)
+    {
+        n--;
+        mod_demo_putc(tmp[n]);
+    }
 }
 
 static void task_mod_demo(void)

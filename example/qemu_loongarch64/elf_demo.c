@@ -204,6 +204,71 @@ static void demo_putu(uint32 v)
     }
 }
 
+/* 装载读数只认「我这次装进去的那个空间」。
+ *
+ * demo_exec_tracked() 之后用 demo_running()/arkrtos_elf_info() 读，
+ * 读的是**最近一次装载**（s_elf_last）。本文件只有一个演示任务，但 mod_demo
+ * 是另一个任务，它同时在往另一个地址空间里装模块；两个装载交错之后，
+ * s_elf_last 可能已经指向别人的空间——实测 [linux] 段读到模块的返回值 3，
+ * 而这一段的码是 7。所以从 exec 起就把空间号带住，后面只在那个空间上
+ * 等、只从那个空间读。 */
+static uint32 s_tracked_space = 0u;
+
+#if (ARKRTOS_USE_EXIT_CODE == 1)
+/* 这一次装载的实例身份：空间和任务号都会被下一个程序复用，只有 seq 不会。 */
+static int32  s_tracked_task = 0;
+static uint32 s_tracked_seq  = 0u;
+#endif
+
+static int32 demo_exec_tracked(const char *path, int32 argc, char *argv[])
+{
+    uint32 space = 0u;
+    int32  rc;
+
+    s_tracked_space = 0u;
+    rc = arkrtos_elf_exec_space(path, argc, argv, &space);
+    if (rc == ARKRTOS_ELF_OK)
+    {
+        s_tracked_space = space;
+#if (ARKRTOS_USE_EXIT_CODE == 1)
+        {
+            arkrtos_elf_info_t inst;
+
+            s_tracked_task = 0;
+            s_tracked_seq  = 0u;
+            if (arkrtos_elf_info_space(space, &inst) == ARKRTOS_ELF_OK)
+            {
+                s_tracked_task = inst.task;
+                s_tracked_seq  = inst.seq;
+            }
+        }
+#endif
+    }
+    return rc;
+}
+
+static int32 demo_running(void)
+{
+    return arkrtos_elf_running_in(s_tracked_space);
+}
+
+#if (ARKRTOS_USE_DYNLOAD == 1)
+/* 静态读数只在动态装载那一段用（打印 dynamic/interp 字段），换个档就不编。 */
+static int32 demo_info(arkrtos_elf_info_t *out)
+{
+    return arkrtos_elf_info_space(s_tracked_space, out);
+}
+#endif
+
+#if (ARKRTOS_USE_EXIT_CODE == 1)
+/* 只认「我这一次」的结果：台账被后来的装载覆盖了，也能取回自己的码。 */
+static int32 demo_result(arkrtos_elf_info_t *out)
+{
+    return arkrtos_elf_result_info(s_tracked_space, s_tracked_task,
+                                   s_tracked_seq, out);
+}
+#endif
+
 #if (ARKRTOS_USE_DYNLOAD == 1)
 /* 写一个动态链接夹具文件。与 hello 那条路同一个 VFS 写口，同样退让重试，
  * 失败就明确报"没等到"，不静默跳过。 */
@@ -245,7 +310,7 @@ static void dyn_run(const char *path, const char *name)
     argv[0] = (char *)name;
     argv[1] = (char *)0;
 
-    rc = arkrtos_elf_exec(path, 1, argv);
+    rc = demo_exec_tracked(path, 1, argv);
 
     demo_puts("[dyn] exec ");
     demo_puts(name);
@@ -257,7 +322,7 @@ static void dyn_run(const char *path, const char *name)
         return;
     }
 
-    if (arkrtos_elf_info(&info) == ARKRTOS_ELF_OK)
+    if (demo_info(&info) == ARKRTOS_ELF_OK)
     {
         demo_puts("[dyn] info dynamic=");
         demo_putu(info.dynamic);
@@ -268,7 +333,7 @@ static void dyn_run(const char *path, const char *name)
         demo_puts("\n");
     }
 
-    while ((arkrtos_elf_running() != 0) && (waited < DEMO_WAIT_MS))
+    while ((demo_running() != 0) && (waited < DEMO_WAIT_MS))
     {
         arkrtos_task_wait_internal(DEMO_POLL_MS);
         waited += DEMO_POLL_MS;
@@ -278,7 +343,7 @@ static void dyn_run(const char *path, const char *name)
     demo_putu(waited);
     demo_puts(" ms, exit code ");
 #if (ARKRTOS_USE_EXIT_CODE == 1)
-    if ((arkrtos_elf_info(&info) == ARKRTOS_ELF_OK) &&
+    if ((demo_result(&info) == ARKRTOS_ELF_OK) &&
         (info.exit_code_set != 0u))
     {
         demo_putu((uint32)info.exit_code);
@@ -335,7 +400,7 @@ static void ushell_iso_run(void)
     argv[0] = (char *)"ushell_iso";
     argv[1] = (char *)0;
 
-    rc = arkrtos_elf_exec(USHELL_ISO_PATH, 1, argv);
+    rc = demo_exec_tracked(USHELL_ISO_PATH, 1, argv);
     demo_puts("[ushell] exec rc=");
     demo_putu((uint32)rc);
     demo_puts("\n");
@@ -346,7 +411,7 @@ static void ushell_iso_run(void)
 
     /* 只等到它打出注册结果，不当成"跑完"：常驻 App 的 running 一直是 1，
      * 这里必然走超时分支。 */
-    while ((arkrtos_elf_running() != 0) && (waited < USHELL_ISO_SETTLE_MS))
+    while ((demo_running() != 0) && (waited < USHELL_ISO_SETTLE_MS))
     {
         arkrtos_task_wait_internal(DEMO_POLL_MS);
         waited += DEMO_POLL_MS;
@@ -399,7 +464,7 @@ static void task_elf_demo(void)
     argv[1] = "world";
     argv[2] = "42";
 
-    rc = arkrtos_elf_exec(DEMO_PATH, 3, argv);
+    rc = demo_exec_tracked(DEMO_PATH, 3, argv);
 
     demo_puts("[ELF] exec rc=");
     demo_putu((uint32)rc);
@@ -415,7 +480,7 @@ static void task_elf_demo(void)
     }
     demo_puts("\n");
 
-    while (arkrtos_elf_running() != 0)
+    while (demo_running() != 0)
     {
         if (waited >= DEMO_WAIT_MS)
         {
@@ -493,7 +558,7 @@ static void task_elf_demo(void)
         if(rc >= 0)
         {
             argv[0] = "linux_hello";
-            rc = arkrtos_elf_exec(LX_DEMO_PATH, 1, argv);
+            rc = demo_exec_tracked(LX_DEMO_PATH, 1, argv);
 
             demo_puts("[linux] exec rc=");
             demo_putu((uint32)rc);
@@ -502,7 +567,7 @@ static void task_elf_demo(void)
             if(rc == ARKRTOS_ELF_OK)
             {
                 waited = 0u;
-                while((arkrtos_elf_running() != 0) && (waited < DEMO_WAIT_MS))
+                while((demo_running() != 0) && (waited < DEMO_WAIT_MS))
                 {
                     arkrtos_task_wait_internal(DEMO_POLL_MS);
                     waited += DEMO_POLL_MS;
@@ -512,7 +577,7 @@ static void task_elf_demo(void)
                 demo_putu(waited);
                 demo_puts(" ms, exit code ");
                 #if (ARKRTOS_USE_EXIT_CODE == 1)
-                if((arkrtos_elf_info(&info) == ARKRTOS_ELF_OK) &&
+                if((demo_result(&info) == ARKRTOS_ELF_OK) &&
                    (info.exit_code_set != 0u))
                 {
                     demo_putu((uint32)info.exit_code);
@@ -564,7 +629,7 @@ static void task_elf_demo(void)
         {
             /* argv[0] 必须是真路径：夹具用它 openat 拿 fd，也用它 execve 自己。 */
             xargv[0] = (char *)LX_EXEC_PATH;
-            rc = arkrtos_elf_exec(LX_EXEC_PATH, 1, xargv);
+            rc = demo_exec_tracked(LX_EXEC_PATH, 1, xargv);
 
             demo_puts("[execve] exec rc=");
             demo_putu((uint32)rc);
@@ -573,7 +638,7 @@ static void task_elf_demo(void)
             if(rc == ARKRTOS_ELF_OK)
             {
                 waited = 0u;
-                while((arkrtos_elf_running() != 0) && (waited < DEMO_WAIT_MS))
+                while((demo_running() != 0) && (waited < DEMO_WAIT_MS))
                 {
                     arkrtos_task_wait_internal(DEMO_POLL_MS);
                     waited += DEMO_POLL_MS;
@@ -583,7 +648,7 @@ static void task_elf_demo(void)
                 demo_putu(waited);
                 demo_puts(" ms, exit code ");
                 #if (ARKRTOS_USE_EXIT_CODE == 1)
-                if((arkrtos_elf_info(&info) == ARKRTOS_ELF_OK) &&
+                if((demo_result(&info) == ARKRTOS_ELF_OK) &&
                    (info.exit_code_set != 0u))
                 {
                     demo_putu((uint32)info.exit_code);
@@ -630,7 +695,7 @@ static void task_elf_demo(void)
         if(rc >= 0)
         {
             pargv[0] = "linux_pipe";
-            rc = arkrtos_elf_exec(LX_PIPE_PATH, 1, pargv);
+            rc = demo_exec_tracked(LX_PIPE_PATH, 1, pargv);
 
             demo_puts("[pipe] exec rc=");
             demo_putu((uint32)rc);
@@ -639,7 +704,7 @@ static void task_elf_demo(void)
             if(rc == ARKRTOS_ELF_OK)
             {
                 waited = 0u;
-                while((arkrtos_elf_running() != 0) && (waited < DEMO_WAIT_MS))
+                while((demo_running() != 0) && (waited < DEMO_WAIT_MS))
                 {
                     arkrtos_task_wait_internal(DEMO_POLL_MS);
                     waited += DEMO_POLL_MS;
@@ -649,7 +714,7 @@ static void task_elf_demo(void)
                 demo_putu(waited);
                 demo_puts(" ms, exit code ");
                 #if (ARKRTOS_USE_EXIT_CODE == 1)
-                if((arkrtos_elf_info(&info) == ARKRTOS_ELF_OK) &&
+                if((demo_result(&info) == ARKRTOS_ELF_OK) &&
                    (info.exit_code_set != 0u))
                 {
                     demo_putu((uint32)info.exit_code);
@@ -699,7 +764,7 @@ static void task_elf_demo(void)
         if(rc >= 0)
         {
             pargv[0] = "linux_dup";
-            rc = arkrtos_elf_exec(LX_DUP_PATH, 1, pargv);
+            rc = demo_exec_tracked(LX_DUP_PATH, 1, pargv);
 
             demo_puts("[dup] exec rc=");
             demo_putu((uint32)rc);
@@ -708,7 +773,7 @@ static void task_elf_demo(void)
             if(rc == ARKRTOS_ELF_OK)
             {
                 waited = 0u;
-                while((arkrtos_elf_running() != 0) && (waited < DEMO_WAIT_MS))
+                while((demo_running() != 0) && (waited < DEMO_WAIT_MS))
                 {
                     arkrtos_task_wait_internal(DEMO_POLL_MS);
                     waited += DEMO_POLL_MS;
@@ -718,7 +783,7 @@ static void task_elf_demo(void)
                 demo_putu(waited);
                 demo_puts(" ms, exit code ");
                 #if (ARKRTOS_USE_EXIT_CODE == 1)
-                if((arkrtos_elf_info(&info) == ARKRTOS_ELF_OK) &&
+                if((demo_result(&info) == ARKRTOS_ELF_OK) &&
                    (info.exit_code_set != 0u))
                 {
                     demo_putu((uint32)info.exit_code);
@@ -769,7 +834,7 @@ static void task_elf_demo(void)
         if(rc >= 0)
         {
             pargv[0] = "linux_rseq";
-            rc = arkrtos_elf_exec(LX_RSEQ_PATH, 1, pargv);
+            rc = demo_exec_tracked(LX_RSEQ_PATH, 1, pargv);
 
             demo_puts("[rseq] exec rc=");
             demo_putu((uint32)rc);
@@ -778,7 +843,7 @@ static void task_elf_demo(void)
             if(rc == ARKRTOS_ELF_OK)
             {
                 waited = 0u;
-                while((arkrtos_elf_running() != 0) && (waited < DEMO_WAIT_MS))
+                while((demo_running() != 0) && (waited < DEMO_WAIT_MS))
                 {
                     arkrtos_task_wait_internal(DEMO_POLL_MS);
                     waited += DEMO_POLL_MS;
@@ -788,7 +853,7 @@ static void task_elf_demo(void)
                 demo_putu(waited);
                 demo_puts(" ms, exit code ");
                 #if (ARKRTOS_USE_EXIT_CODE == 1)
-                if((arkrtos_elf_info(&info) == ARKRTOS_ELF_OK) &&
+                if((demo_result(&info) == ARKRTOS_ELF_OK) &&
                    (info.exit_code_set != 0u))
                 {
                     demo_putu((uint32)info.exit_code);
@@ -838,7 +903,7 @@ static void task_elf_demo(void)
         if(rc >= 0)
         {
             pargv[0] = "linux_signal";
-            rc = arkrtos_elf_exec(LX_SIG_PATH, 1, pargv);
+            rc = demo_exec_tracked(LX_SIG_PATH, 1, pargv);
 
             demo_puts("[sig] exec rc=");
             demo_putu((uint32)rc);
@@ -847,7 +912,7 @@ static void task_elf_demo(void)
             if(rc == ARKRTOS_ELF_OK)
             {
                 waited = 0u;
-                while((arkrtos_elf_running() != 0) && (waited < DEMO_WAIT_MS))
+                while((demo_running() != 0) && (waited < DEMO_WAIT_MS))
                 {
                     arkrtos_task_wait_internal(DEMO_POLL_MS);
                     waited += DEMO_POLL_MS;
@@ -857,7 +922,7 @@ static void task_elf_demo(void)
                 demo_putu(waited);
                 demo_puts(" ms, exit code ");
                 #if (ARKRTOS_USE_EXIT_CODE == 1)
-                if((arkrtos_elf_info(&info) == ARKRTOS_ELF_OK) &&
+                if((demo_result(&info) == ARKRTOS_ELF_OK) &&
                    (info.exit_code_set != 0u))
                 {
                     demo_putu((uint32)info.exit_code);
@@ -978,7 +1043,7 @@ static void task_elf_demo(void)
                 }
 
                 fargv[0] = "linux_fork";
-                erc = arkrtos_elf_exec(LX_FORK_PATH, 1, fargv);
+                erc = demo_exec_tracked(LX_FORK_PATH, 1, fargv);
 
                 demo_puts("[fork] exec rc=");
                 demo_putu((uint32)erc);
@@ -987,7 +1052,7 @@ static void task_elf_demo(void)
                 if(erc == ARKRTOS_ELF_OK)
                 {
                     waited = 0u;
-                    while((arkrtos_elf_running() != 0) && (waited < DEMO_WAIT_MS))
+                    while((demo_running() != 0) && (waited < DEMO_WAIT_MS))
                     {
                         arkrtos_task_wait_internal(DEMO_POLL_MS);
                         waited += DEMO_POLL_MS;
@@ -997,7 +1062,7 @@ static void task_elf_demo(void)
                     demo_putu(waited);
                     demo_puts(" ms, exit code ");
                     #if (ARKRTOS_USE_EXIT_CODE == 1)
-                    if((arkrtos_elf_info(&info) == ARKRTOS_ELF_OK) &&
+                    if((demo_result(&info) == ARKRTOS_ELF_OK) &&
                        (info.exit_code_set != 0u))
                     {
                         demo_putu((uint32)info.exit_code);
@@ -1054,7 +1119,7 @@ static void task_elf_demo(void)
         if(rc >= 0)
         {
             argv[0] = "tls_main";
-            rc = arkrtos_elf_exec(TLS_DEMO_PATH, 1, argv);
+            rc = demo_exec_tracked(TLS_DEMO_PATH, 1, argv);
 
             demo_puts("[tls] exec rc=");
             demo_putu((uint32)rc);
@@ -1063,7 +1128,7 @@ static void task_elf_demo(void)
             if(rc == ARKRTOS_ELF_OK)
             {
                 waited = 0u;
-                while((arkrtos_elf_running() != 0) && (waited < DEMO_WAIT_MS))
+                while((demo_running() != 0) && (waited < DEMO_WAIT_MS))
                 {
                     arkrtos_task_wait_internal(DEMO_POLL_MS);
                     waited += DEMO_POLL_MS;
@@ -1073,7 +1138,7 @@ static void task_elf_demo(void)
                 demo_putu(waited);
                 demo_puts(" ms, exit code ");
                 #if (ARKRTOS_USE_EXIT_CODE == 1)
-                if((arkrtos_elf_info(&info) == ARKRTOS_ELF_OK) &&
+                if((demo_result(&info) == ARKRTOS_ELF_OK) &&
                    (info.exit_code_set != 0u))
                 {
                     demo_putu((uint32)info.exit_code);

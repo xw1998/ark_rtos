@@ -33,6 +33,7 @@
 #include "arkrtos_ptable.h"
 #include "arkrtos_mpu.h"
 #include "arkrtos_linux_abi.h"
+#include "arkrtos_elf.h"            /* 退出码当场落进装载台账 */
 #include "arkrtos_loader.h"
 #include "arkrtos_kernel_check.h"   /* shared SVC pointer checks */
 #include "arkrtos_fi.h"             /* 故障注入 hook（SEC-G16） */
@@ -379,10 +380,10 @@ void arkrtos_thread_exit_internal(void)
 }
 
 #if (ARKRTOS_USE_EXIT_CODE == 1)
-/* U-8：带退出码的自杀。退出码先落进 TCB 再 kill —— kill 之后这些字段
- * 仍原样保留到该槽被复用为止，装载器只在「status 变成 INVALID 的那一次
- * 观察」把码取走（见 arkrtos_elf.c 的 elf_slot_live），所以退出路径不需要
- * 回调任何人，也就不会在切换路径里引入新的时序依赖。 */
+/* U-8：带退出码的自杀。退出码先落进 TCB 再 kill。TCB 里的字段只是兜底：
+ * 任务号会被复用，任何「事后按号回读」都可能读到后来者的码，所以这里当场
+ * 回调装载台账（arkrtos_elf_note_task_exit）。回调是纯记账，不睡眠不调度，
+ * 不会在切换路径上引入新的时序依赖。 */
 void arkrtos_thread_exit_code_internal(int32 code)
 {
     int32 id = arkrtos_current_task_id;
@@ -391,6 +392,9 @@ void arkrtos_thread_exit_code_internal(int32 code)
     {
         arkrtos_task_table[id - 1].exit_code = code;
         arkrtos_task_table[id - 1].exit_code_set = 1u;
+        /* 当场交给装载台账：任务号会被复用，等下一次轮询再按号去 TCB 读，
+         * 读到的可能是占下这个号的后来者的码（见 arkrtos_elf.h）。 */
+        arkrtos_elf_note_task_exit(id, code);
     }
     arkrtos_thread_exit_internal();
 }
@@ -2927,6 +2931,8 @@ unsigned long arkrtos_cpu_fault_kill(uint32 fault_type)
         arkrtos_task_table[tid - 1].exit_code      = 11;   /* SIGSEGV */
         arkrtos_task_table[tid - 1].exit_by_signal = 1u;
         arkrtos_task_table[tid - 1].exit_code_set  = 1u;
+        /* 故障摘任务同样要当场落账，理由同 arkrtos_thread_exit_code_internal()。 */
+        arkrtos_elf_note_task_exit(tid, 11);
         #endif
         arkrtos_linux_abi_on_task_exit(tid);
 
@@ -5026,6 +5032,21 @@ uint32 arkrtos_sched_unlock_internal(void)
 int32 arkrtos_sched_lock_count_internal(void)
 {
     return (int32)arkrtos_sched_lock_nest;
+}
+
+/* 只减计数、不补调度。给「释放点可能处在别人临界区里」的调用方用：
+ * 在那里 ARKRTOS_SWITCH_TASK() 会带着关中断的状态进切换路径。被推迟的
+ * 切换由下一拍节拍补上（最坏 1 ms）。 */
+void arkrtos_sched_relax_internal(void)
+{
+    uint32 state = ARKRTOS_ENTER_CRITICAL();
+
+    if(arkrtos_sched_lock_nest > 0u)
+    {
+        arkrtos_sched_lock_nest--;
+    }
+
+    ARKRTOS_EXIT_CRITICAL(state);
 }
 #endif /* ARKRTOS_USE_SCHED_LOCK */
 

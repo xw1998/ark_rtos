@@ -69,6 +69,14 @@ static volatile uint32 g_console_tx_drop = 0u;
  * handler never looks hung. */
 #define ARKRTOS_CONSOLE_SPIN_LIMIT  (400000u)
 
+/* 1 = 本次持锁把任务切换也压住了（见 arkrtos_console_pin）。
+ * 串口是整行语义：锁只挡住「别的持锁写者」，挡不住「调度器把这个写者换出、
+ * 另一个不持锁的写者插进来」。实测（docs/QEMU模拟器移植与验证.md §21.11）
+ * 一行在 40 个字节之间被换出，回来时那行已经断成两截，门禁按行读就判缺。
+ * 所以持锁期间同时压住任务切换：只压切换、不关中断——控制台设备靠发送
+ * 中断排空管道，关中断会把写入堵死。 */
+static uint32 g_console_pin = 0u;
+
 
 /* ============================================================
  * 输出通道
@@ -98,6 +106,30 @@ int32 arkrtos_console_is_handle(int32 handle)
     return (handle == arkrtos_log_dev()) ? 1 : 0;
 }
 
+/* 持锁期间压住任务切换。中断上下文里不压：那里没有「当前任务」这回事，
+ * 调度器锁的计数属于任务上下文。（控制台锁本身仍然要拿——中断也会插行。） */
+static void arkrtos_console_pin(void)
+{
+#if (ARKRTOS_USE_SCHED_LOCK == 1)
+    if(arkrtos_interrupt_nest == 0u)
+    {
+        arkrtos_sched_lock_internal();
+        g_console_pin = 1u;
+    }
+#endif
+}
+
+static void arkrtos_console_unpin(void)
+{
+#if (ARKRTOS_USE_SCHED_LOCK == 1)
+    if(g_console_pin != 0u)
+    {
+        g_console_pin = 0u;
+        arkrtos_sched_relax_internal();
+    }
+#endif
+}
+
 int32 arkrtos_console_lock(void)
 {
     uint32 spin = 0u;
@@ -115,6 +147,7 @@ int32 arkrtos_console_lock(void)
     }
 
     ARKRTOS_DMB();
+    arkrtos_console_pin();
     return 1;
 }
 
@@ -122,6 +155,7 @@ void arkrtos_console_unlock(void)
 {
     ARKRTOS_DMB();
     g_console_busy = 0u;
+    arkrtos_console_unpin();
 }
 
 uint32 arkrtos_console_busy_count(void)

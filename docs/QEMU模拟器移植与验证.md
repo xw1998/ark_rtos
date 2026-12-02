@@ -10894,6 +10894,72 @@ rb 演示等）没逐个加锁——打印频度远低于心跳行，但机制�
 栈缓冲→持锁一次写出），把裸拼行一次性消灭；本轮没做，登记在
 `docs/欠账盘点.md`，不当作已解决。
 
+### 21.11 整行原子补齐两处根因：持锁期间压住切换、退出码按实例序号认人（2026-12-02）
+
+§21.10 之后第三轮 `ci_gate`，`linux-abi` 判红，而且不是一行两行：
+`[linux] exec rc=0`、`[dup] exec rc=0`、`[rseq] exec rc=0`、`[sig] exec rc=0` 全缺，
+`[pipe] finished after ... exit code 55` 缺，`[dup] check` 通过条数 55 != 56。
+两条互相独立的根因，都不是「再补一处锁」能解决的。
+
+**（a）整行原子 ≠ 只拿控制台锁**
+
+控制台锁只挡住「另一个持锁写者」，挡不住调度器把写者**换出**。实测一行
+40 个字节之间被换出一次，回来时串口上已经插进了另一个任务的输出：
+
+```
+[MOD] tamper check PASS (bad tag refuse[pipe] finished after 30 ms, exit code 55)
+```
+
+`[pipe] finished after ...` 于是不在行首，门禁按行首读就判「缺这一行」。两处
+写者（`elf_demo.c` 的 `demo_flush()`、`mod_demo.c` 的 `mod_demo_flush()`）都已
+是行缓冲 + 一把锁，按构造整行——缺的是「持锁期间这个任务不会被换出」。
+
+修法（`kernelsrc/src/arkrtos_log.c`）：`arkrtos_console_lock()` 拿到锁之后顺手
+`arkrtos_sched_lock_internal()`，`arkrtos_console_unlock()` 释放前再松开；新增
+`g_console_pin` 记住「这一次是我压的」，中断上下文里不压（那里没有当前任务，
+调度器锁的嵌套计数属于任务）。两个细节值得记：
+
+- **只压切换、不关中断**：控制台设备靠发送中断把 FIFO 排空，关中断会把写入
+  堵死（§21.7 的老坑）。
+- **松手不能补调度**：`arkrtos_sched_unlock_internal()` 在计数归零时会立刻发起
+  一次切换，而释放点可能正处在调用方的临界区里（带着关中断状态进切换路径）。
+  于是新增 `arkrtos_sched_relax_internal()`：只把嵌套计数减回去，被推迟的切换
+  交给下一拍节拍补上，最坏 1 ms。
+
+**（b）退出码不能按任务号回 TCB 读**
+
+`[pipe] finished after 30 ms, exit code 3` —— 3 是 mod 演示模块的返回值，pipe
+夹具的码是 55。根因是**任务号会被复用**：本板只有一块 ELF 空间
+（`elf_space_capacity()` 返回 1），所有演示串行复用空间 0 与任务号 11。pipe
+`exit(55)` 之后，等待方两次 5 ms 轮询之间 mod 演示就占下同一个号并 `exit(3)`，
+晚到的「按号回 TCB 读码」读到的必然是后来者。修法三层：
+
+1. **退出路径当场落账**：`arkrtos_thread_exit_code_internal()` 与
+   `arkrtos_cpu_fault_kill()` 调 `arkrtos_elf_note_task_exit(id, code)`（纯记账：
+   不睡眠、不调度、不碰用户内存）。
+2. **台账加实例序号**：每次成功装载分配一个单调加一的 `seq`
+   （`arkrtos_elf_info_t.seq`），退出时把 `(seq, space, task, code)` 追加进 8 条
+   环形表；读数走新接口 `arkrtos_elf_result_info(space, task_id, seq, out)`，按
+   `seq` 认人，台账被下一次装载覆盖也能取回自己的码。
+3. **挑空间只读不消费**：新增 `elf_slot_busy()`（`elf_slot_live()` 的只读版），
+   有码待领就是忙，宽限 `ELF_RESULT_GRACE_MS`（2 s）之后才允许回收——宁可
+   读不到，也不能读到别人的。
+
+演示侧（`elf_demo.c`）配套把「最近一次装载」换成「我这一次装载」：
+`demo_exec_tracked()` 起就把空间号、任务号、`seq` 带住，此后一律
+`demo_running()` / `demo_result()`，不再用全局的 `arkrtos_elf_running()` /
+`arkrtos_elf_info()`。`mod_demo.c` 同样改成行缓冲——它是第二个写者，
+`[MOD]` 读数被 `[pipe]` 劈开的现场就是它留下的。
+
+**判据**：`python tools/linux_abi_gate.py` → `14 passed, 0 failed`，`qemu-readout`
+报「14 条 check 全 ok、PASS 行与 exit code 7 都在，管道 30 条、信号 31 条、
+dup 56 条、rseq 16 条 check 全 ok（退出码 55 / 138 / 56 / 57）」；
+`tools/fdt_gate.py` → `14 passed, 0 failed`；`tools/format_gate.py` 绿。
+
+**剩余边界**：`seq` 只在 `ARKRTOS_USE_EXIT_CODE=1` 档存在；环形表 8 条按「同时
+在飞的装载 ≤ 2」留 4 倍余量，若将来要支持几十个并发实例需加长或改成按空间分表。
+2 s 宽限期是取舍：调用方永远不来领时，空间最多被占 2 s。
+
 ## 22. Cortex-A7 Linux ABI 端口面 + ARM 32 位 EABI 号表（2026-11-30）
 
 ### 22.1 为什么先做号表，而不是直接打开板级开关

@@ -6789,6 +6789,83 @@ primitive that makes "one line = one call" (`arkrtos_console_printf`: format int
 buffer, then write once under the lock) and eliminates bare fragments wholesale. Not done in
 this round; tracked in `docs/欠账盘点.md`, not claimed as solved.
 
+### 21.11 Two root causes behind whole-line atomicity: pin the task while the lock is held, and identify an exit code by instance sequence (2026-12-02)
+
+The third `ci_gate` round after §21.10 turned `linux-abi` red, and not on one or two
+lines: `[linux] exec rc=0`, `[dup] exec rc=0`, `[rseq] exec rc=0` and `[sig] exec rc=0`
+were all missing, `[pipe] finished after ... exit code 55` was missing, and `[dup]`
+reported 55 passing checks instead of 56. Two independent root causes, neither of them
+fixed by adding one more lock at a call site.
+
+**(a) Whole-line atomicity is not just holding the console lock**
+
+The console lock only excludes another writer that also holds it; it does not stop the
+scheduler from **switching the writer out**. In practice one line was switched out
+between its 40 bytes, and another task's output landed in the middle:
+
+```
+[MOD] tamper check PASS (bad tag refuse[pipe] finished after 30 ms, exit code 55)
+```
+
+`[pipe] finished after ...` is therefore no longer at the start of a line, and a
+line-oriented gate declares it missing. Both writers (`demo_flush()` in `elf_demo.c`,
+`mod_demo_flush()` in `mod_demo.c`) already buffered whole lines under one lock, so they
+were atomic by construction — what was missing was "this task is not switched out while
+it holds the lock".
+
+Fix (`kernelsrc/src/arkrtos_log.c`): after `arkrtos_console_lock()` acquires the lock it
+calls `arkrtos_sched_lock_internal()`, and `arkrtos_console_unlock()` releases it again;
+a new `g_console_pin` flag records "I pinned it", and interrupt context never pins (there
+is no current task there, and the scheduler-lock nesting count belongs to a task). Two
+details matter:
+
+- **Pin the scheduler, do not disable interrupts**: the console drains its FIFO from the
+transmit interrupt, so masking interrupts deadlocks the write (the old trap from §21.7).
+- **Releasing must not trigger a reschedule**: `arkrtos_sched_unlock_internal()` starts a
+  task switch as soon as the count hits zero, and the release point may sit inside the
+  caller's critical section (entering the switch path with interrupts already masked).
+  Hence the new `arkrtos_sched_relax_internal()`, which only decrements the nesting count
+  and lets the next tick make up the deferred switch, at most 1 ms later.
+
+**(b) An exit code must not be read back from the TCB by task id**
+
+`[pipe] finished after 30 ms, exit code 3` — 3 is the return value of the module loaded by
+the mod demo; the pipe fixture's code is 55. The root cause is **task ids are reused**:
+this board has a single ELF space (`elf_space_capacity()` returns 1), so every demo reuses
+space 0 and task id 11. After pipe's `exit(55)`, the mod demo grabbed the same id and
+exited with 3 within the two 5 ms polls the waiter makes; a late "read the TCB by task id"
+then necessarily reads the successor. Three layers of fix:
+
+1. **Record at the exit path**: `arkrtos_thread_exit_code_internal()` and
+   `arkrtos_cpu_fault_kill()` call `arkrtos_elf_note_task_exit(id, code)` (pure bookkeeping:
+   no sleep, no scheduling, no user memory).
+2. **Instance sequence in the ledger**: every successful load gets a monotonically
+   increasing `seq` (`arkrtos_elf_info_t.seq`); on exit `(seq, space, task, code)` is
+   appended to an 8-entry ring, and the new `arkrtos_elf_result_info(space, task_id, seq,
+   out)` identifies the instance by `seq`, so the code can be recovered even after the
+   ledger was overwritten by a later load.
+3. **Space selection is read-only**: the new `elf_slot_busy()` (a read-only neighbour of
+   `elf_slot_live()`) treats "a result nobody has claimed yet" as busy and only frees the
+   space after `ELF_RESULT_GRACE_MS` (2 s) — better to lose a reading than to read someone
+   else's.
+
+On the demo side (`elf_demo.c`) "the most recent load" became "my load":
+`demo_exec_tracked()` captures the space, task id and `seq` at exec time, and everything
+afterwards goes through `demo_running()` / `demo_result()` instead of the global
+`arkrtos_elf_running()` / `arkrtos_elf_info()`. `mod_demo.c` was converted to line
+buffering as well — it is the second writer, and the `[MOD]` line split by `[pipe]` came
+from it.
+
+**Evidence**: `python tools/linux_abi_gate.py` → `14 passed, 0 failed`; `qemu-readout`
+reports "all 14 checks ok, the PASS line and exit code 7 present, pipe 30 / signal 31 /
+dup 56 / rseq 16 checks all ok (exit codes 55 / 138 / 56 / 57)";
+`tools/fdt_gate.py` → `14 passed, 0 failed`; `tools/format_gate.py` clean.
+
+**Remaining boundary**: `seq` only exists in the `ARKRTOS_USE_EXIT_CODE=1` profile. The
+8-entry ring is sized for "at most two loads in flight" with a 4x margin; dozens of
+concurrent instances would need a longer or per-space table. The 2 s grace period is a
+trade-off: a caller that never claims its result holds a space for at most 2 s.
+
 ## 22. Cortex-A7 Linux ABI port surface + ARM 32-bit EABI numbering (2026-11-30)
 
 ### 22.1 Why the numbering table comes before the board switch

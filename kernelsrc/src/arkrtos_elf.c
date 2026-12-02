@@ -406,6 +406,92 @@ static uint32 elf_other_live_in(uint32 space, int32 skip_id)
 }
 #endif
 
+#if (ARKRTOS_USE_EXIT_CODE == 1)
+/* 退出码是什么时候落账的：给 elf_slot_busy() 的宽限期用。 */
+static uint32 s_elf_done_ms[ELF_INST_MAX];
+
+/* ---- 装载结果的实例身份 ------------------------------------------------
+ *
+ * 读数为什么需要「实例序号」：本板实测只有一块可用空间（elf_space_capacity()
+ * 返回 1），所有演示程序串行复用空间 0，任务号也恒为 11（任务号是复用最小
+ * 空闲号）。于是「(空间, 任务号)」不足以区分两次装载：
+ *
+ *   [pipe] 程序 exit(55) -> 记码 -> 下一轮 poll 释放空间
+ *   mod 演示立刻抢到同一块空间，装模块、exit(3)
+ *   [pipe] 的等待循环醒来读码 -> 读到 3（串口上就是 exit code 3）
+ *
+ * 台账 s_elf_info[space] 会被后来者整份覆盖，所以读数不能只看台账。每次成功
+ * 装载分配一个单调加一的序号写进台账，退出时把 (序号, 空间, 任务号, 码) 追加
+ * 到下面这张环形表里；读数按序号取，空间/任务号被复用都不影响判定。
+ *
+ * 表长 8：演示里同时在飞的装载不超过 2 个，留 4 倍余量。整表是静态 RAM，
+ * 只在 ARKRTOS_USE_EXIT_CODE && ARKRTOS_USE_ELF 档存在。 */
+#define ELF_RESULT_HIST   8u
+
+typedef struct
+{
+    uint32 seq;      /* 实例序号；0 = 这条没用过 */
+    uint32 space;
+    int32  task;
+    int32  code;
+} elf_result_rec_t;
+
+static elf_result_rec_t s_results[ELF_RESULT_HIST];
+static uint32 s_result_next;                /* 环形表下一个写入位 */
+static uint32 s_result_seq;                 /* 已发出去的最大序号（0 保留） */
+static uint32 s_elf_seq[ELF_INST_MAX];      /* 每个空间当前实例的序号 */
+
+/* 给刚装载成功的实例分配序号。调用方还没把台账写下去，所以这里只碰
+ * s_result_seq/s_elf_seq 两张表，临界区保证两个空间并发装载时不重号。 */
+static uint32 elf_result_new_instance(uint32 space)
+{
+    uint32 crit;
+    uint32 seq;
+
+    crit = ARKRTOS_ENTER_CRITICAL();
+    s_result_seq++;
+    if(s_result_seq == 0u)
+    {
+        s_result_seq = 1u;              /* 回绕也不能把 0 发出去 */
+    }
+    seq = s_result_seq;
+    if(space < (uint32)ELF_INST_MAX)
+    {
+        s_elf_seq[space] = seq;
+    }
+    ARKRTOS_EXIT_CRITICAL(crit);
+    return seq;
+}
+
+/* 记一条退出结果：台账 + 环形表一起写。
+ *
+ * 跑在退出路径或轮询路径上，只记账：不睡眠、不调度、不碰用户内存。
+ * 台账那份是给 arkrtos_elf_info_space()/arkrtos_elf_running_in() 这些老接口
+ * 用的（它们只看得见「当前这一次」）；环形表那份是给 arkrtos_elf_result_info()
+ * 用的，台账被下一次装载覆盖之后仍能取回这一次的码。 */
+static void elf_result_record(uint32 space, int32 task_id, int32 code)
+{
+    uint32 crit;
+
+    if((space >= (uint32)ELF_INST_MAX) || (task_id <= 0))
+    {
+        return;
+    }
+
+    crit = ARKRTOS_ENTER_CRITICAL();
+    s_elf_info[space].exit_code     = code;
+    s_elf_info[space].exit_code_set = 1u;
+    s_elf_info[space].seq           = s_elf_seq[space];
+    s_elf_done_ms[space]            = arkrtos_kernel_get_time();
+    s_results[s_result_next].seq    = s_elf_seq[space];
+    s_results[s_result_next].space  = space;
+    s_results[s_result_next].task   = task_id;
+    s_results[s_result_next].code   = code;
+    s_result_next = (s_result_next + 1u) % ELF_RESULT_HIST;
+    ARKRTOS_EXIT_CRITICAL(crit);
+}
+#endif /* ARKRTOS_USE_EXIT_CODE */
+
 static int32 elf_slot_live(uint32 space)
 {
     int32 id;
@@ -424,44 +510,85 @@ static int32 elf_slot_live(uint32 space)
     if(arkrtos_task_table[id - 1].status == ARKRTOS_TASK_INVALID)
     {
 #if (ARKRTOS_USE_LINUX_THREAD == 1)
-        /* 组长先退了、同组线程还在跑：这个空间仍是活的，但退出码现在就要
-         * 取走 —— 组长的 TCB 随时会被复用，等最后一个线程退时它已经不在了。
-         * exit_code_set 保证只取一次。 */
+        /* 组长先退了、同组线程还在跑：这个空间仍是活的，返回 1 让等待方继续等。
+         *
+         * 这里**不再按号回读 TCB**。组长的退出码在它退出那一刻已经由
+         * arkrtos_thread_exit_code_internal() 当场交给 note_task_exit 落账了
+         * （见 arkrtos_elf.h）；等到这里再按任务号去 TCB 读，读到的是占下
+         * 这个号的后来者——实测整个演示里所有程序都复用任务号 11，pipe 的
+         * 等待循环因此读到了模块的返回值 3。 */
         if(elf_other_live_in(space, id) != 0u)
         {
-#if (ARKRTOS_USE_EXIT_CODE == 1)
-            if(s_elf_info[space].exit_code_set == 0u)
-            {
-                int32 code0 = 0;
-
-                if(arkrtos_task_exit_code(id, &code0) != 0)
-                {
-                    s_elf_info[space].exit_code = code0;
-                    s_elf_info[space].exit_code_set = 1u;
-                }
-            }
-#endif
             return 1;
         }
 #endif
-#if (ARKRTOS_USE_EXIT_CODE == 1)
-        /* U-8：任务死了但 TCB 还没被复用，这是唯一能安全取退出码的时刻；
-         * 取走之后再清槽位。没上报过就保持 exit_code_set=0，不编 0。 */
-        {
-            int32 code = 0;
-
-            if(arkrtos_task_exit_code(id, &code) != 0)
-            {
-                s_elf_info[space].exit_code = code;
-                s_elf_info[space].exit_code_set = 1u;
-            }
-        }
-#endif
+        /* 任务已经死了：清槽位，让空间可以被下一次装载征用。
+         *
+         * 这里同样**不回读 TCB**。曾经在这里「趁 TCB 还没被复用先把码取走」，
+         * 但本板只有一块空间、任务号又是复用最小空闲号，等待方两次 5 ms 轮询
+         * 之间就足够让模块任务占下同一个 11 号并退出；那时 status 已经是
+         * INVALID，读到的却是模块的 3，且被记进本实例的序号下（实测 q4：
+         * seq=5 先记 55，随后同一 seq 又被记成 3，pipe 的读数变成 3）。
+         * 退出码的唯一来源是退出路径的当场落账；没上报过的就保持
+         * exit_code_set=0，读数回「(not reported)」，绝不编一个别人的码。 */
         s_elf_task[space] = 0;
         return 0;
     }
 
     return 1;
+}
+
+/* 挑空间专用的「这块空间还能不能给别人」：**只读，不消费**。
+ *
+ * 与 elf_slot_live() 的差别只有一条，但这条差别是实测出来的：
+ * 退出码落账之后、调用方来领之前，这块空间不能算空。当初挑空间也走
+ * elf_slot_live()，它读到「任务已死」就顺手把槽位清了，于是下一个装载
+ * （mod 演示）立刻抢到同一块空间并 exit(3)，而等在原地的 pipe 演示醒来
+ * 读到的已经是模块的 3（串口上是 "[pipe] finished after 20 ms, exit code 3"）。
+ * 所以这里不消费：有码待领就是忙。
+ *
+ * 宽限期保证「调用方永远不来领」（比如 shell 里 exec 完就不管了）不会把
+ * 空间永久占死 —— 过了 ELF_RESULT_GRACE_MS 就允许回收，代价是那次读数
+ * 可能读不到（宁可读不到，也不能读到别人的）。 */
+#define ELF_RESULT_GRACE_MS   2000u
+
+static int32 elf_slot_busy(uint32 space)
+{
+    int32 id;
+
+    if(space >= (uint32)ELF_INST_MAX)
+    {
+        return 0;
+    }
+
+    id = s_elf_task[space];
+    if(id <= 0)
+    {
+        return 0;
+    }
+
+    if(arkrtos_task_table[id - 1].status != ARKRTOS_TASK_INVALID)
+    {
+        return 1;                       /* 还在跑 */
+    }
+
+#if (ARKRTOS_USE_LINUX_THREAD == 1)
+    if(elf_other_live_in(space, id) != 0u)
+    {
+        return 1;                       /* 组长退了，组里还有人 */
+    }
+#endif
+
+#if (ARKRTOS_USE_EXIT_CODE == 1)
+    if((s_elf_info[space].exit_code_set != 0u) &&
+       ((uint32)(arkrtos_kernel_get_time() - s_elf_done_ms[space]) <
+        (uint32)ELF_RESULT_GRACE_MS))
+    {
+        return 1;                       /* 结果还没被领走 */
+    }
+#endif
+
+    return 0;
 }
 
 /* 可用空间数 = min(编译期台账长度, 端口真正提供的空间数)。板级把
@@ -2325,7 +2452,7 @@ int32 arkrtos_elf_exec_space(const char *path, int32 argc, char *argv[],
      * 只是判据从"有没有一个实例"变成"还有没有空空间"。 */
     for(space = 0u; space < elf_space_capacity(); space++)
     {
-        if(elf_slot_live(space) == 0)
+        if(elf_slot_busy(space) == 0)
         {
             break;
         }
@@ -2381,6 +2508,10 @@ int32 arkrtos_elf_exec_space(const char *path, int32 argc, char *argv[],
     }
 
     s_elf_task[space] = info.task;
+#if (ARKRTOS_USE_EXIT_CODE == 1)
+    /* 每一次成功装载是一个新实例：空间和任务号都会被复用，只有序号不回头。 */
+    info.seq          = elf_result_new_instance(space);
+#endif
     s_elf_info[space] = info;
     s_elf_last        = (int32)space;
 
@@ -2803,6 +2934,9 @@ int32 arkrtos_elf_exec_replace(const char *path, int32 argc, char *argv[],
 
     /* 台账跟着执行流走：这块空间的活实例还是同一个任务号，只是读数换了。 */
     info.task         = id;
+#if (ARKRTOS_USE_EXIT_CODE == 1)
+    info.seq          = elf_result_new_instance(space);
+#endif
     s_elf_task[space] = id;
     s_elf_info[space] = info;
     s_elf_last        = (int32)space;
@@ -2810,6 +2944,46 @@ int32 arkrtos_elf_exec_replace(const char *path, int32 argc, char *argv[],
     *p_info = info;
     *p_tp   = tp;
     return ARKRTOS_ELF_OK;
+}
+
+/* 退出码当场落账（见 arkrtos_elf.h 里的说明）。必须是纯记账：不许睡眠、
+ * 不许碰用户内存、不许在这里调度——它跑在退出路径上，调用方刚把自己
+ * 从就绪集里摘掉。 */
+void arkrtos_elf_note_task_exit(int32 task_id, int32 code)
+{
+    uint32 space;
+
+    if(task_id <= 0)
+    {
+        return;
+    }
+
+    for(space = 0u; space < (uint32)ELF_INST_MAX; space++)
+    {
+        int32 leader = s_elf_task[space];
+
+        if(leader <= 0)
+        {
+            continue;
+        }
+
+#if (ARKRTOS_USE_EXIT_CODE == 1)
+        /* 退出码只认组长自己上报的那一次；同组其它线程退出不带码。 */
+        if((leader == task_id) && (s_elf_info[space].exit_code_set == 0u))
+        {
+            elf_result_record(space, task_id, code);
+        }
+#else
+        (void)code;
+#endif
+
+        /* 这里**不释放空间**。释放的语义是「读数已经交出去、空间可以给下一个
+         * 程序了」，只有 elf_slot_live() 在调用方轮询时才知道那一刻到了。
+         * 2026-12-02 试过在这里提前释放，实测立刻反噬：pipe 夹具刚 exit(55)，
+         * 空间就被判空，mod 演示抢到同一块空间并 exit(3)，pipe 那边的等待循环
+         * 醒来后读到的已是模块的 3（[pipe] finished after 20 ms, exit code 3）。
+         * 所以这里只记账，不释放。 */
+    }
 }
 
 int32 arkrtos_elf_running_in(uint32 space)
@@ -2857,6 +3031,83 @@ int32 arkrtos_elf_info_space(uint32 space, arkrtos_elf_info_t *p_out)
     }
     *p_out = s_elf_info[space];
     return ARKRTOS_ELF_OK;
+}
+
+#if (ARKRTOS_USE_EXIT_CODE == 1)
+/* 只有「结果」这一层能跨实例回答；静态读数（entry/bytes/...）属于某一次
+ * 装载的窗口，台账被占之后就不能冒充。所以清一份全 0 再填身份和码。 */
+static void elf_info_clear(arkrtos_elf_info_t *p_out)
+{
+    p_out->entry         = 0ul;
+    p_out->bytes         = 0u;
+    p_out->segs          = 0u;
+    p_out->argc          = 0u;
+    p_out->sp            = 0ul;
+    p_out->stack_size    = 0u;
+    p_out->task          = 0;
+    p_out->interp_base   = 0ul;
+    p_out->interp_entry  = 0ul;
+    p_out->dynamic       = 0u;
+    p_out->upcall_base   = 0ul;
+    p_out->stub_va       = 0ul;
+    p_out->upcall_sp     = 0ul;
+    p_out->exit_code     = 0;
+    p_out->exit_code_set = 0u;
+    p_out->seq           = 0u;
+}
+#endif
+
+int32 arkrtos_elf_result_info(uint32 space, int32 task_id, uint32 seq,
+                              arkrtos_elf_info_t *p_out)
+{
+#if (ARKRTOS_USE_EXIT_CODE == 1)
+    uint32 i;
+    uint32 idx;
+
+    if((p_out == 0) || (space >= (uint32)ELF_INST_MAX) || (task_id <= 0))
+    {
+        return ARKRTOS_ELF_ERR_PARAM;
+    }
+
+    /* 台账还属于这一次：整份交回，静态读数也是准的。 */
+    if((s_elf_info[space].task == task_id) &&
+       (s_elf_info[space].seq == seq) &&
+       (s_elf_info[space].exit_code_set != 0u))
+    {
+        *p_out = s_elf_info[space];
+        return ARKRTOS_ELF_OK;
+    }
+
+    if(seq == 0u)
+    {
+        return ARKRTOS_ELF_ERR_PARAM;   /* 没有实例身份，无从认人 */
+    }
+
+    /* 从新往旧找：同一实例只会记一条，找到即是那一条。 */
+    for(i = 0u; i < ELF_RESULT_HIST; i++)
+    {
+        idx = (s_result_next + ELF_RESULT_HIST - 1u - i) % ELF_RESULT_HIST;
+        if((s_results[idx].seq == seq) &&
+           (s_results[idx].space == space) &&
+           (s_results[idx].task == task_id))
+        {
+            elf_info_clear(p_out);
+            p_out->task          = task_id;
+            p_out->seq           = seq;
+            p_out->exit_code     = s_results[idx].code;
+            p_out->exit_code_set = 1u;
+            return ARKRTOS_ELF_OK;
+        }
+    }
+
+    return ARKRTOS_ELF_ERR_PARAM;       /* 还没上报，或已被环形表挤掉 */
+#else
+    (void)space;
+    (void)task_id;
+    (void)seq;
+    (void)p_out;
+    return ARKRTOS_ELF_ERR_PARAM;
+#endif
 }
 
 int32 arkrtos_elf_info(arkrtos_elf_info_t *p_out)
