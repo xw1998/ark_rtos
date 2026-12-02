@@ -350,8 +350,8 @@ def _synthetic(spaces=4, pool=0, pairs=512, act0=0, wr_a=1, act1=0, zero=1,
             lines.append("[B] woke, round=%d tick=%d" % (r + 1, r * dt + 18))
     if fatal:
         lines.append("")
-        lines.append("[A7 FATAL] dabt pc=8000AD8C psr=60000113 lr=8000AD88 "
-                     "r0=00000000 depth=1")
+        lines.append("[A7 FATAL] dabt pc=0x8000AD8C psr=0x60000113 "
+                     "lr=0x8000AD88 r0=0x00000000 depth=1")
     if stk:
         lines.append("[STK] context stack low margin low=0x80204b18 margin=12B")
     return "\n".join(lines) + "\n"

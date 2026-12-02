@@ -270,8 +270,8 @@ def _synthetic(a_rounds=8, b_wakes=7, d_tick=1014, d_ms=507,
             lines.append("[B] woke, round=%d tick=%d" % (r + 1, r * d_tick + 18))
     if fatal:
         lines.append("")
-        lines.append("[A7 FATAL] dabt pc=8000AD8C psr=60000113 lr=8000AD88 "
-                     "r0=00000000 depth=1")
+        lines.append("[A7 FATAL] dabt pc=0x8000AD8C psr=0x60000113 "
+                     "lr=0x8000AD88 r0=0x00000000 depth=1")
     if stk:
         lines.append("[STK] context stack low margin low=0x80204b18 margin=12B")
     return "\n".join(lines) + "\n"
@@ -436,9 +436,12 @@ def judge_priv(text):
                         % (alive, MIN_F_ALIVE))
 
     # ---- [A7 FAULT]：两次踩雷各自恰好一条，且是「权限中止 + 正确地址」 ----
-    faults = re.findall(r"\[A7 FAULT\] task=(\d+) kind=(\d+) pc=([0-9A-Fa-f]+) "
-                        r"psr=([0-9A-Fa-f]+) lr=([0-9A-Fa-f]+) usp=([0-9A-Fa-f]+)"
-                        r"(?: fsr=([0-9A-Fa-f]+) far=([0-9A-Fa-f]+))?", text)
+    # 十六进制字段一律接受可选 `0x` 前缀：`a7_puthex()` 自 702b541 起打印
+    # `0x%08x`（八板一份契约），这里两种形态都认，免得契约变了判据就哑掉。
+    _hx = r"(?:0x)?([0-9A-Fa-f]+)"
+    faults = re.findall(r"\[A7 FAULT\] task=(\d+) kind=(\d+) pc=" + _hx +
+                        r" psr=" + _hx + r" lr=" + _hx + r" usp=" + _hx +
+                        r"(?: fsr=" + _hx + r" far=" + _hx + r")?", text)
     want_kinds = ["4", "1"] if mmu_on else ["1"]
     if len(faults) != len(want_kinds):
         problems.append(tag + "[A7 FAULT] 行数为 %d != %d（少了 = 故障被当致命停机，"
@@ -563,12 +566,16 @@ def _synthetic_priv(u_rounds=8, ms_base=12, drop_u=False, drop_k=False,
     order = []
     for i, k in enumerate(kinds):
         if k == 4:
-            order.append(("fault", "[A7 FAULT] task=4 kind=4 pc=8000BBC0 psr=%s "
-                                  "lr=8000BBB0 usp=%08X fsr=%s far=%08X"
-                          % (fault_psr, f_page + 0xFF0, fsr, far)))
+            order.append(("fault", "[A7 FAULT] task=4 kind=4 pc=0x%08x "
+                                  "psr=0x%s lr=0x%08x usp=0x%08x "
+                                  "fsr=0x%s far=0x%08x"
+                          % (0x8000BBC0, fault_psr, 0x8000BBB0,
+                             f_page + 0xFF0, fsr, far)))
         else:
-            order.append(("fault", "[A7 FAULT] task=4 kind=1 pc=8000BC98 psr=%s "
-                                  "lr=8000BC98 usp=%08X" % (fault_psr, f_page + 0x1000)))
+            order.append(("fault", "[A7 FAULT] task=4 kind=1 pc=0x%08x "
+                                  "psr=0x%s lr=0x%08x usp=0x%08x"
+                          % (0x8000BC98, fault_psr, 0x8000BC98,
+                             f_page + 0x1000)))
     for _ in range(enter_lines):
         order.insert(0, ("enter", "[F] enter pass=1"))
     for _ in range(udf_lines if len(kinds) > 1 or not mmu_on else 0):

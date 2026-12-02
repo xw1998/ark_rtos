@@ -418,11 +418,11 @@ def _synthetic(geo, expect_len, **kw):
                      % (done_rc, running, done_task, nbytes, done_segs,
                         done_spaces, exit_set, exit_code))
     if fault:
-        lines.append("[A7 FAULT] task=9 kind=3 pc=60000010 psr=60000010 "
-                     "lr=0000000F usp=403FC000 fsr=0000000D far=60000010")
+        lines.append("[A7 FAULT] task=9 kind=3 pc=0x60000010 psr=0x60000010 "
+                     "lr=0x0000000f usp=0x403fc000 fsr=0x0000000d far=0x60000010")
     if fatal:
-        lines.append("[A7 FATAL] dabt pc=8000AD8C psr=60000113 lr=8000AD88 "
-                     "r0=00000000 depth=1")
+        lines.append("[A7 FATAL] dabt pc=0x8000AD8C psr=0x60000113 "
+                     "lr=0x8000AD88 r0=0x00000000 depth=1")
     if stk:
         lines.append("[STK] context stack low margin low=0x80204b18 margin=12B")
     return "\n".join(lines) + "\n"
