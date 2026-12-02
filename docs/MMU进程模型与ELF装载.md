@@ -36,8 +36,9 @@ PT_TLS（静态线程指针，U-17）的**静态通路**也于 2026-11-20 补上
   RAM 窗口），QEMU 实跑，见 §9（U-4，2026-11-17）。同一个 TU 按 port 的 `long`
   宽度选 ELF32/ELF64 字段表，不再是「只支持 64 位」。
 * 同源未跑：`la32_generic`（LA32，帧 128 B、装载器算术与 RV32 同源，但没有执行
-  载体——判词 `carrier_unavailable_on_this_machine`）；`app run` 那条固定窗口路径
-  与 ELF 装载是两条路，不要混着说。
+  载体——判词 `carrier_unavailable_on_this_machine`）；**LA32 已于 2026-12-02 整体
+  剔除支持**（代码保留、不再演进，见 [已知限制](已知限制.md)「LoongArch32 不支持」）；
+  `app run` 那条固定窗口路径与 ELF 装载是两条路，不要混着说。
 
 ---
 

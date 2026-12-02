@@ -7,7 +7,8 @@
 **[简体中文](readme.md) | English**
 
 Ark RTOS is a **multi-ISA** secure real-time operating system (RTOS): ARM Cortex-M3/M4/M7,
-RISC-V RV32 and LoongArch32/64 share one kernel. The service entry is SVC on ARM and `ecall`
+RISC-V RV32 and LoongArch64 share one kernel (the LoongArch32 port is kept in the tree but is
+**no longer supported** since 2026-12-02 - see the table below and [docs/已知限制.en.md](docs/已知限制.en.md)). The service entry is SVC on ARM and `ecall`
 (service number in `a7`) on RISC-V / LoongArch, with a single service-number table (`0x10..0x22`,
 see [docs/SVC服务号与子命令表.md](docs/SVC服务号与子命令表.md)). Memory protection follows what the
 hardware offers - MPU on Cortex-M, PMP + U mode on RV32, MMU page tables + PLV3 on LoongArch64 -
@@ -218,7 +219,7 @@ board self-test:
 | Cortex-M7 | Yes | Yes | Implemented (reuses the M4 port conventions) |
 | RISC-V (RV32) | Per core | PMP | Implemented (`rv32imac`, runs on QEMU `virt`): M-mode kernel + U-mode PMP isolation |
 | LoongArch64 | Per core | TLB / static entries | Implemented (runs on QEMU `virt`): PLV0 kernel + PLV3 user mode |
-| LoongArch32 | Per core | TLB / address windows | Implemented (build surface aligned with LA64, **no runnable carrier on this host**: the Loongson-Edu `la32r-QEMU` fork only ships Linux binaries, see docs/QEMU模拟器移植与验证.md section 6.1) |
+| LoongArch32 | Per core | TLB / address windows | **Not supported (dropped on 2026-12-02)**: the port code is kept but no longer developed; it never went past compile/link and this host never had a carrier (the Loongson-Edu `la32r-QEMU` fork only ships Linux binaries, see docs/QEMU模拟器移植与验证.md section 6.1) |
 
 > **No board at hand?** The RV32 and LA64 ports run the full feature set on QEMU (commands and
 > measured readings: docs/QEMU模拟器移植与验证.md). The ARM family is on a simulator too: `mps2-an386`

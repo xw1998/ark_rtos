@@ -46,7 +46,9 @@ Scope pinned:
   ELF32/ELF64 field table from the port's `long` width - it is no longer "64-bit only";
 * same origin, never run: `la32_generic` (LA32, 128 B trap frame, loader arithmetic
   sharing RV32; there is no execution carrier - verdict
-  `carrier_unavailable_on_this_machine`). The `app run` fixed-window path and ELF
+  `carrier_unavailable_on_this_machine`). **LA32 left the supported scope on
+  2026-12-02** (code kept, no longer developed; see "LoongArch32 is not supported"
+  in [known limitations](已知限制.en.md)). The `app run` fixed-window path and ELF
   loading are two different paths; do not mix them.
 
 ## 1. "Running ELF" and "running an executable directly" do not contradict

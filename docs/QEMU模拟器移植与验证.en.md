@@ -3549,7 +3549,7 @@ of `tools/linux_abi_gate.py` now covers this block (53 checks + `exit code 56`),
 `parser-selfcheck` adds four dup-specific mutations (drop the PASS line / change the exit code /
 insert a FAIL / delete one check).
 
-## 6. LoongArch32 port (compiles, never executed)
+## 6. LoongArch32 port (compiles, never executed; **LA32 left the supported scope on 2026-12-02 - this section is kept as history**)
 
 ### 6.1 No carrier on this machine
 

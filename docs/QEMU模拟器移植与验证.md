@@ -6693,7 +6693,7 @@ timeout 20 "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-loongarch64.exe" \
 **边界**：读数来自 `qemu-system-loongarch64`，不是真机；峰值随工具链版本与优化档
 变动，换工具链要重新量一遍，不要照抄 8 KB 这个数字。
 
-## 6. LoongArch32 移植（仅编译通过；上游有 LA32 模拟器，本机不能执行）
+## 6. LoongArch32 移植（仅编译通过；上游有 LA32 模拟器，本机不能执行；**2026-12-02 起 LA32 已剔除支持，本节保留为历史读数**）
 
 ### 6.1 载体现状：上游有 LA32 模拟器，本机不能执行
 

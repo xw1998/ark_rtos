@@ -7,7 +7,8 @@
 **简体中文 | [English](readme_en.md)**
 
 Ark RTOS 是一个**多指令集**的安全实时操作系统（RTOS）：ARM Cortex-M3/M4/M7、RISC-V RV32、
-LoongArch32/64 共用同一份内核。服务入口在 ARM 侧是 SVC，在 RISC-V / LoongArch 侧是 `ecall`
+LoongArch64 共用同一份内核（LoongArch32 的移植代码保留，但自 2026-12-02 起**不再支持**，
+见下表与 [docs/已知限制.md](docs/已知限制.md)）。服务入口在 ARM 侧是 SVC，在 RISC-V / LoongArch 侧是 `ecall`
 （服务号经 `a7`），服务号表只有一份（`0x10..0x22`，见 [SVC服务号与子命令表](docs/SVC服务号与子命令表.md)）；
 内存保护按硬件能力落地——Cortex-M 用 MPU、RV32 用 PMP + U 模式、LoongArch64 用 MMU 页表 + PLV3；
 之上是多任务分区调度与统一设备驱动框架。
@@ -169,17 +170,18 @@ Ark RTOS 把这件事拆成五层，每层各拦一种失败，且每一层的"�
 | Cortex-M7 | 有 | 有 | 已实现（复用 M4 移植层约定） |
 | RISC-V（RV32） | 按核心 | PMP | 已实现（`rv32imac`，QEMU `virt` 实跑）：M 模式内核 + U 模式 PMP 隔离 |
 | LoongArch64 | 按核心 | TLB / 静态条目 | 已实现（QEMU `virt` 实跑）：PLV0 内核 + PLV3 用户态隔离 |
-| LoongArch32 | 按核心 | TLB / 地址窗口 | 已实现（编译面与 LA64 对齐，**本机没有可执行载体**：龙芯教育 `la32r-QEMU` 只发 Linux 二进制，见 `docs/QEMU模拟器移植与验证.md` §6.1） |
+| LoongArch32 | 按核心 | TLB / 地址窗口 | **不支持（2026-12-02 起暂时剔除）**：移植代码保留、不再演进；本来只到编译/链接，本机从无执行载体（龙芯教育 `la32r-QEMU` 只发 Linux 二进制，见 `docs/QEMU模拟器移植与验证.md` §6.1） |
 
 > **没有板子时**：RV32 与 LA64 两个移植可以直接在 QEMU 上跑通全功能档（命令与实测读数见
 > [`docs/QEMU模拟器移植与验证.md`](docs/QEMU模拟器移植与验证.md)）。ARM 家族也已上模拟器：
 > `mps2-an386`（Cortex-M4）能跑出节拍、任务切换、SVC 读数与信号量同步四条链路的读数
 > （判词 `arm_cortex_m4_runs_on_qemu`，见该文档 §12），但那是**最小档**——FPU / MPU / 特权级
 > 以及 FS / SHELL / LOG / SMP 全部显式关闭，所以它**不是** MPU 保护机制的验证，也不与 RV32/LA64
-> 的全功能档可比。Cortex-M3 未被验证：它的上下文切换只有 Keil 汇编版，本机这条链路上没有 armclang。LA32 的移植已与 LA64 对齐编译面，
-> 但本机没有可执行载体——龙芯教育维护的 LA32 QEMU 分支
+> 的全功能档可比。Cortex-M3 未被验证：它的上下文切换只有 Keil 汇编版，本机这条链路上没有 armclang。
+> **LA32 自 2026-12-02 起剔除支持**：移植、板级与示例代码保留但不再演进，也不再计入支持面；
+> 历史上它只到编译/链接（本机从无执行载体——龙芯教育维护的 LA32 QEMU 分支
 > `https://gitee.com/loongson-edu/la32r-QEMU.git`（machine `ls3a5k32`）只发布 Linux 二进制，
-> 本机既无 WSL 发行版也无 MSYS2，细节与该分支机器参数见该文档 §6.1。
+> 本机既无 WSL 发行版也无 MSYS2），细节与该分支机器参数见该文档 §6.1。
 >
 > **SMP**：LA64 上 ② 次核启动、③ IPI 通路、④ 调度分核、⑤ AMP 自动负载均衡、⑥ 主核 IPI 接收路径、
 > ⑦ 次核开分页、⑧ 跨核共享 VA、⑨ 跨核 TLB 失效 + 回执

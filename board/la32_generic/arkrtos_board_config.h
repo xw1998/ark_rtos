@@ -1,6 +1,8 @@
 /**
 * @file arkrtos_board_config.h
 * @brief Ark RTOS 板级配置 - 通用 LoongArch32 参考目标（单核，PLV0）
+* @note  **2026-12-02 起 LoongArch32 整体剔除支持**：本板级文件保留、不再演进，
+*        不计入支持面，只剩负对照用途；理由与重开条件见 `docs/欠账盘点.md`。
 * @details 这一份配置同时承担两件事：
 *
 *          1) **芯片几何**：沿用 LoongArch virt 的约定（DRAM 0x0 起 128 MB、

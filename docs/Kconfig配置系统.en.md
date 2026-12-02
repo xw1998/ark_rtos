@@ -432,7 +432,7 @@ them.
 | Board | Tier | Board header |
 |---|---|---|
 | `qemu_loongarch64` | MMU (LA64, page table + PLV3) | **generated** (`Kconfig.qemu_loongarch64` + `qemu_loongarch64_defconfig`) |
-| `la32_generic` | has paging hardware, no runtime carrier | hand-written (degraded) |
+| `la32_generic` | has paging hardware, no runtime carrier; **not supported since 2026-12-02 (code kept)** | hand-written (degraded) |
 | `stm32f401` / `stm32f427` / `stm32h743` | MCU + MPU / MDK | hand-written (degraded) |
 | `qemu_riscv32` / `qemu_mps2_an386` | QEMU MCU | hand-written (degraded) |
 

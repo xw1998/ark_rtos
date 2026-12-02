@@ -1,5 +1,8 @@
 # Ark RTOS —— LoongArch32 示例构建（参考目标，只验证编译/链接）
 #
+# **2026-12-02 起 LoongArch32 已整体剔除支持**（代码保留、不再演进，不计入支持面），
+# 本文件只为留存历史构建读数与负对照，不再随支持面演进。
+#
 # 用法（在仓库根目录执行）：
 #   make -f example/la32_generic/Makefile        # 构建 build/la32_generic/ark_la32_generic.elf
 #   make -f example/la32_generic/Makefile size   # 打印 text/data/bss
