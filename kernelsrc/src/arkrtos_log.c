@@ -130,9 +130,36 @@ static void arkrtos_console_unpin(void)
 #endif
 }
 
+/* 锁的持有者：同一个上下文再次取锁只加深度，不再抢一次。
+ * 这样「整行写口」可以安全地出现在已经持锁的复合输出里（例如演示侧先用
+ * 手写锁对圈住一段，里面改成一次 ARKRTOS_CONSOLE_PRINTF），不会自旋满
+ * 整个预算后误判「控制台一直忙」。中断上下文没有任务号，统一用哨兵值：
+ * 中断不会重入自己（本内核不嵌套中断），哨兵只用来认「是同一个 ISR」。 */
+#define ARKRTOS_CONSOLE_OWNER_NONE   (0xFFFFFFFFu)
+#define ARKRTOS_CONSOLE_OWNER_ISR    (0xFFFFFFFEu)
+
+static volatile uint32 g_console_owner = ARKRTOS_CONSOLE_OWNER_NONE;
+static volatile uint32 g_console_depth = 0u;
+
+static uint32 arkrtos_console_owner_key(void)
+{
+    if(arkrtos_interrupt_nest != 0u)
+    {
+        return ARKRTOS_CONSOLE_OWNER_ISR;
+    }
+    return (uint32)arkrtos_current_task_id;
+}
+
 int32 arkrtos_console_lock(void)
 {
     uint32 spin = 0u;
+    uint32 key  = arkrtos_console_owner_key();
+
+    if((g_console_busy != 0u) && (g_console_owner == key))
+    {
+        g_console_depth++;
+        return 1;
+    }
 
     while(arkrtos_port_atomic_cas(&g_console_busy, 0u, 1u) == 0u)
     {
@@ -147,14 +174,24 @@ int32 arkrtos_console_lock(void)
     }
 
     ARKRTOS_DMB();
+    g_console_owner = key;
+    g_console_depth = 1u;
     arkrtos_console_pin();
     return 1;
 }
 
 void arkrtos_console_unlock(void)
 {
+    if(g_console_depth > 1u)
+    {
+        g_console_depth--;
+        return;
+    }
+
+    g_console_depth = 0u;
     ARKRTOS_DMB();
-    g_console_busy = 0u;
+    g_console_owner = ARKRTOS_CONSOLE_OWNER_NONE;
+    g_console_busy  = 0u;
     arkrtos_console_unpin();
 }
 
@@ -567,3 +604,41 @@ uint32 arkrtos_log_ring_dump(void (*put)(const char *data, uint32 len, void *arg
     (void)put; (void)arg; return 0u;
 }
 #endif /* ARKRTOS_USE_LOG */
+
+/* ============================================================
+ * 整行写口（不受 ARKRTOS_USE_LOG 开关影响）
+ *
+ * arkrtos_board_puts()/putu() 是裸字节出口，不加锁：一行由几个出口拼
+ * 起来时，任何持控制台锁的任务写者（内核日志行、Shell 输出、用户态 SVC
+ * 转发）都能插进这一行的中间。这里把「一行 = 一次调用」做成接口：
+ * 取一次控制台锁，整串交给板级出口，再放手。
+ *
+ * 走 arkrtos_board_putc() 而不是设备层，是为了与示例里已有的 board_puts
+ * 用法同一个出口，并且在 ARKRTOS_USE_LOG=0（设备层桩返回失败）时仍然出字：
+ * 控制台物理上就接在板级串口上，日志开关只决定「有没有内核日志」，不决定
+ * 「串口还能不能写」。
+ * ============================================================ */
+int32 arkrtos_console_puts(const char *s)
+{
+    int32  held;
+    uint32 n = 0u;
+
+    if(s == 0)
+    {
+        return ARKRTOS_LOG_ERR_PARAM;
+    }
+
+    held = arkrtos_console_lock();
+    while(*s != '\0')
+    {
+        arkrtos_board_putc(*s);     /* 板级出口负责 '\n' -> "\r\n" */
+        s++;
+        n++;
+    }
+    if(held != 0)
+    {
+        arkrtos_console_unlock();
+    }
+
+    return (int32)n;
+}

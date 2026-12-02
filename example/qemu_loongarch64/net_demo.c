@@ -164,28 +164,16 @@ static u8_t net_demo_recv(void *arg, struct raw_pcb *pcb, struct pbuf *p,
     s_replies++;
     s_last_len = (uint16)p->tot_len;
 
-    arkrtos_board_puts("[net] reply from ");
-    arkrtos_board_putu((uint32)ip4_addr1(ip_2_ip4(addr)));
-    arkrtos_board_putc('.');
-    arkrtos_board_putu((uint32)ip4_addr2(ip_2_ip4(addr)));
-    arkrtos_board_putc('.');
-    arkrtos_board_putu((uint32)ip4_addr3(ip_2_ip4(addr)));
-    arkrtos_board_putc('.');
-    arkrtos_board_putu((uint32)ip4_addr4(ip_2_ip4(addr)));
-    arkrtos_board_puts(" seq=");
-    arkrtos_board_putu((uint32)seq);
-    arkrtos_board_puts(" len=");
-    arkrtos_board_putu((uint32)p->tot_len);
-    arkrtos_board_puts(" data=\"");
+    ARKRTOS_CONSOLE_PRINTF("[net] reply from %lu%c%lu%c%lu%c%lu seq=%lu len=%lu data=\"", (unsigned long)((uint32)ip4_addr1(ip_2_ip4(addr))), '.', (unsigned long)((uint32)ip4_addr2(ip_2_ip4(addr))), '.', (unsigned long)((uint32)ip4_addr3(ip_2_ip4(addr))), '.', (unsigned long)((uint32)ip4_addr4(ip_2_ip4(addr))), (unsigned long)((uint32)seq), (unsigned long)((uint32)p->tot_len));
 
     /* 回显内容按"字节值 = 0x40 + i"填的，这里读回来核对：能对上说明
      * 负载真的穿过了两趟网络，而不是某个缓冲里的残值。 */
     off = (uint32)hlen + 8u;
     for(i = 0u; (off < (uint32)p->tot_len) && (i < NET_DEMO_PAYLOAD); i++, off++)
     {
-        arkrtos_board_putc((char)d[off]);
+        ARKRTOS_CONSOLE_PRINTF("%c", (char)d[off]);
     }
-    arkrtos_board_puts("\"\n");
+    ARKRTOS_CONSOLE_PRINTF("\"\n");
 
     pbuf_free(p);
     return 1u;                          /* 吃掉了 */
@@ -200,7 +188,7 @@ static void net_demo_setup(void *arg)
     if(s_pcb == NULL)
     {
         s_setup_state = -1;
-        arkrtos_board_puts("[net] raw_new(ICMP) failed\n");
+        ARKRTOS_CONSOLE_PRINTF("[net] raw_new(ICMP) failed\n");
         return;
     }
 
@@ -230,7 +218,7 @@ static void net_demo_send(void *arg)
     p = pbuf_alloc(PBUF_IP, (u16_t)(8u + NET_DEMO_PAYLOAD), PBUF_RAM);
     if(p == NULL)
     {
-        arkrtos_board_puts("[net] send: pbuf_alloc failed\n");
+        ARKRTOS_CONSOLE_PRINTF("[net] send: pbuf_alloc failed\n");
         return;
     }
 
@@ -256,9 +244,7 @@ static void net_demo_send(void *arg)
 
     if(raw_sendto(s_pcb, p, &s_dst) != ERR_OK)
     {
-        arkrtos_board_puts("[net] send failed seq=");
-        arkrtos_board_putu(seq);
-        arkrtos_board_puts("\n");
+        ARKRTOS_CONSOLE_PRINTF("[net] send failed seq=%lu\n", (unsigned long)(seq));
         pbuf_free(p);
         return;
     }
@@ -267,9 +253,7 @@ static void net_demo_send(void *arg)
     pbuf_free(p);
 
     s_sent++;
-    arkrtos_board_puts("[net] ping seq=");
-    arkrtos_board_putu(seq);
-    arkrtos_board_puts(" -> 10.0.2.2\n");
+    ARKRTOS_CONSOLE_PRINTF("[net] ping seq=%lu -> 10.0.2.2\n", (unsigned long)(seq));
 }
 
 static void net_demo_task(void)
@@ -294,9 +278,7 @@ static void net_demo_task(void)
 
     if(s_setup_state != 1)
     {
-        arkrtos_board_puts("[net] demo: raw pcb setup failed state=");
-        arkrtos_board_putu((uint32)s_setup_state);
-        arkrtos_board_puts("\n");
+        ARKRTOS_CONSOLE_PRINTF("[net] demo: raw pcb setup failed state=%lu\n", (unsigned long)((uint32)s_setup_state));
         for(;;)
         {
             arkrtos_task_wait_period_internal();
@@ -322,24 +304,9 @@ static void net_demo_task(void)
 
     arkrtos_net_dev_stats(&tx_ok, &tx_drop, &rx_ok, &rx_drop);
 
-    arkrtos_board_puts("[net] ping: ");
-    arkrtos_board_putu(s_replies);
-    arkrtos_board_puts("/");
-    arkrtos_board_putu(NET_DEMO_COUNT);
-    arkrtos_board_puts((s_replies >= NET_DEMO_COUNT) ? " ok\n" : " FAIL\n");
+    ARKRTOS_CONSOLE_PRINTF("[net] ping: %lu/%lu%s", (unsigned long)(s_replies), (unsigned long)(NET_DEMO_COUNT), (s_replies >= NET_DEMO_COUNT) ? " ok\n" : " FAIL\n");
 
-    arkrtos_board_puts("[net] stats tx=");
-    arkrtos_board_putu(tx_ok);
-    arkrtos_board_puts(" txdrop=");
-    arkrtos_board_putu(tx_drop);
-    arkrtos_board_puts(" rx=");
-    arkrtos_board_putu(rx_ok);
-    arkrtos_board_puts(" rxdrop=");
-    arkrtos_board_putu(rx_drop);
-    arkrtos_board_puts(" last_len=");
-    arkrtos_board_putu((uint32)s_last_len);
-    arkrtos_board_puts("\n");
-    arkrtos_board_puts("[net] demo: done\n");
+    ARKRTOS_CONSOLE_PRINTF("[net] stats tx=%lu txdrop=%lu rx=%lu rxdrop=%lu last_len=%lu\n[net] demo: done\n", (unsigned long)(tx_ok), (unsigned long)(tx_drop), (unsigned long)(rx_ok), (unsigned long)(rx_drop), (unsigned long)((uint32)s_last_len));
 
     for(;;)
     {

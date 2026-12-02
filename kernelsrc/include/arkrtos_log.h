@@ -190,6 +190,22 @@ void   arkrtos_console_unlock(void);
 #define ARKRTOS_CONSOLE_LINE_END(held)    \
     do { if((held) != 0) { arkrtos_console_unlock(); } } while(0)
 
+/* 整行缓冲：一次性格式化的那一行能写多长（超出截断，不拆行） */
+#ifndef ARKRTOS_CONSOLE_LINE_BUF_SIZE
+#define ARKRTOS_CONSOLE_LINE_BUF_SIZE     (192)
+#endif
+
+/**
+* @brief 写出一整行（取一次控制台锁，整串交给板级出口）
+* @details 「一行 = 一次调用」的推荐写口。与 arkrtos_board_puts() 的区别只有
+*          一点：整串在锁内写完，别人插不进来。示例里的心跳行、报告行都应
+*          走这个入口（或下面的 ARKRTOS_CONSOLE_PRINTF），而不是几次 board
+*          裸写自己拼。
+* @param s NUL 结尾的字符串；板级出口负责 '\n' -> "\r\n"
+* @return 写出的字符数；参数为空返回 ARKRTOS_LOG_ERR_PARAM
+*/
+int32  arkrtos_console_puts(const char *s);
+
 /**
 * @brief How many times a console unit was written without the lock
 * @details Non zero means the console was busy for longer than the bounded
@@ -232,6 +248,25 @@ void   arkrtos_log_ring_clear(void);
 #ifdef __cplusplus
 }
 #endif
+
+/* ============================================================
+ * 整行格式化输出（任务上下文）
+ *
+ * 一次调用 = 一次格式化 + 一次取锁 + 一整行写出，所以任何持锁写者都插不进
+ * 这一行的中间。用法：
+ *
+ *     ARKRTOS_CONSOLE_PRINTF("[sched] r=%u cur1=%08x q=%u\n", round, out[0], out[1]);
+ *
+ * 格式串走的是 libc 的 snprintf（与 ARKRTOS_LOGI 一族同一依赖），加上下面这
+ * 个「一行 = 一次调用」的整行出口——两者合起来是内核与示例的默认写法。
+ * 超长行按 ARKRTOS_CONSOLE_LINE_BUF_SIZE 截断（宁可少字，不劈行）。
+ * ============================================================ */
+#define ARKRTOS_CONSOLE_PRINTF(...)                                          \
+    do {                                                                  \
+        char arkrtos_line_buf_[ARKRTOS_CONSOLE_LINE_BUF_SIZE];                \
+        (void)snprintf(arkrtos_line_buf_, sizeof(arkrtos_line_buf_), __VA_ARGS__); \
+        (void)arkrtos_console_puts(arkrtos_line_buf_);                        \
+    } while(0)
 
 /* ============================================================
  * 内核侧日志宏

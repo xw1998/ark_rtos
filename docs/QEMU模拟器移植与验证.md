@@ -10960,6 +10960,144 @@ dup 56 条、rseq 16 条 check 全 ok（退出码 55 / 138 / 56 / 57）」；
 在飞的装载 ≤ 2」留 4 倍余量，若将来要支持几十个并发实例需加长或改成按空间分表。
 2 s 宽限期是取舍：调用方永远不来领时，空间最多被占 2 s。
 
+### 21.12 整行写口：把「一行 = 一次调用」做成默认写法（2026-12-02）
+
+§21.8～§21.11 一直在修**原子性漏点**：先是控制台锁、再是调度器压切换、
+再是退出码认人。但修完最后一处，欠账盘点里还剩一条更根本的：
+
+> **待做（裸拼行审计）**：演示与示例里大量 `arkrtos_board_puts()` /
+> `putu()` / `puthex()` 连续裸写拼一行。它们**没有**任何锁，靠调用者
+> 自觉。锁只能挡住「另一个持锁写者」，挡不住一个不持锁的裸拼行。
+
+这一轮把这条欠账做成了接口，而不是逐个补锁——补锁只是把纪律抄到 364 个
+调用点，下一个新写的示例还会犯。
+
+**新接口：`arkrtos_console_puts()` + `ARKRTOS_CONSOLE_PRINTF()`**
+
+```c
+int32 arkrtos_console_puts(const char *s);   /* 取一次锁，整串写完；返回字节数 */
+
+#define ARKRTOS_CONSOLE_PRINTF(...)                                          \
+    do {                                                                  \
+        char arkrtos_line_buf_[ARKRTOS_CONSOLE_LINE_BUF_SIZE];                \
+        (void)snprintf(arkrtos_line_buf_, sizeof(arkrtos_line_buf_), __VA_ARGS__); \
+        (void)arkrtos_console_puts(arkrtos_line_buf_);                        \
+    } while(0)
+```
+
+`arkrtos_console_puts()` 放在 `kernelsrc/src/arkrtos_log.c` 的
+`#endif /* ARKRTOS_USE_LOG */` **之后**——日志开关两档都存在。
+
+三个设计点，每个都有代价，逐个说明：
+
+1. **走 `arkrtos_board_putc()` 而不是设备层。** `ARKRTOS_USE_LOG=0` 时设备层
+   是「恒返回失败」的桩（§21.8 的约定：关日志就没有内核日志）。但串口物理
+   上接在板级出口上，示例的读数必须照出。日志开关只决定「有没有内核日志
+   行」，不决定「串口还能不能写」。代价：整行写口绕过了设备层的统计与
+   重定向钩子，只有锁与板级出口。
+2. **超长行截断，不劈行。** 缓冲区 `ARKRTOS_CONSOLE_LINE_BUF_SIZE`（默认
+   192，可按板覆盖）。`snprintf` 截断意味着超长行丢尾部，但**不会**出现
+   「前半行在这里、后半行在别的任务输出之后」。门禁按行首解析，宁可少一
+   行，不要半行。
+3. **锁必须同上下文可重入。** 见下。
+
+**控制台锁的同上下文重入（owner/depth）**
+
+不是所有地方都能干净地「一行一次调用」。有几处是复合输出，必须多段拼
+在一起才成一行——`task_fcsr_b` / `task_lsx_b` 的 FPU/LSX 报告（行首 + 条件
+尾巴）、`qemu_riscv32` 的 `task_rx`（行首 + 逐字节回显 + 换行）、
+`elf_demo.c` / `mod_demo.c` 的行缓冲 flush。它们本来就用手写锁对
+`ARKRTOS_CONSOLE_LINE_BEGIN/END` 圈住。若把里面某几段换成
+`ARKRTOS_CONSOLE_PRINTF`，就会在已持锁的区域里再取一次锁——自旋满整个
+预算，最后把「控制台一直忙」记进 `busy_count`，读数变成噪声。
+
+修法：锁上加持有者与深度。
+
+```c
+#define ARKRTOS_CONSOLE_OWNER_NONE   (0xFFFFFFFFu)
+#define ARKRTOS_CONSOLE_OWNER_ISR    (0xFFFFFFFEu)
+
+static volatile uint32 g_console_owner = ARKRTOS_CONSOLE_OWNER_NONE;
+static volatile uint32 g_console_depth = 0u;
+```
+
+- `arkrtos_console_owner_key()`：中断上下文返回 ISR 哨兵，否则返回当前任务
+  号。本内核不嵌套中断，所以一个哨兵足够认「是同一个 ISR」。
+- `arkrtos_console_lock()`：先判 `g_console_busy != 0 && g_console_owner == key`
+  → `depth++` 直接返回 1，不再 CAS、不再 pin。否则 CAS 成功后写
+  owner / `depth = 1`，再 pin 调度器（§21.11 的 `arkrtos_console_pin()`）。
+- `arkrtos_console_unlock()`：`depth > 1` 只减深度返回；最外层才清 owner、
+  放 `g_console_busy`、unpin。
+
+代价：每次取锁多一次比较、多两个全局字的读写。收益：把「忘记解包」从
+致命（自旋到底 + 误记争用）变成无害，并且让整行写口可以在任何已持锁区块
+里安全出现。宿主用例 `test_log_host.c` 把这三件事钉死：重入只 1 次 CAS、
+只 pin 一次、区域内 `console_write` 不算争用、最外层释放只 relax 一次、
+换另一个任务号也能正常取放。
+
+**示例迁移：364 处裸拼行 → 一条宏**
+
+七个文件、364 个调用点（脚本机械转换 + 人工复核）：
+
+| 文件 | 新 `ARKRTOS_CONSOLE_PRINTF` | 说明 |
+| --- | --- | --- |
+| `example/qemu_loongarch64/main.c` | 125 | 含 `fs_list_cb()` 手工合并 |
+| `example/qemu_imx6ull_ark/main.c` | 131 | 新增 `ldrv_console_line()` 适配 `arkrtos_ldrv_console_set()` |
+| `example/qemu_riscv32/main.c` | 53 | `fs_list_cb()` 手工合并 |
+| `example/la32_generic/main.c` | 32 | 2 个单语句锁对解包 |
+| `example/qemu_loongarch64/net_demo.c` | 10 | — |
+| `example/cpp_demo/cpp_demo.cpp` | 11 | 补 `#include "arkrtos_log.h"` |
+| `example/qemu_mps2_an386/main.c` | 3 | — |
+
+转换纪律：
+
+- `putu(x)` → `%lu` + `(unsigned long)(x)`。这些目标的 newlib 里 `uint32_t`
+  是 `unsigned long`，用 `%u` 会触发 `-Wformat`，而门禁把 warning 当失败。
+- `putc(var)` → `%c`；`puts(var)` → `%s`；`puts("字面量")` → 拼进格式串，
+  转义 `%` 与反斜杠。
+- **`puthex` 按板取格式**（见下）。
+- 只解包 body 仅含一条 PRINTF 的锁对；复合输出的锁对原样保留。
+
+**`puthex` 逐板语义分歧：本轮保持逐字节等价，不顺手统一**
+
+`kernelsrc/include/arkrtos_hal.h` 的契约是「十六进制、**不带 0x 前缀**、
+定宽 8 位」。实际情况：
+
+| 板 | 实际输出 | 与契约 |
+| --- | --- | --- |
+| `imx6ull_100ask`、`qemu_mps2_an386` | `00000120`（无 0x，**大写**） | 符合 |
+| `qemu_loongarch64`、`la32_generic`、`qemu_riscv32` | `0x00000120`（**带 0x**，小写） | 不符 |
+| `stm32f401/f427/h743` | 未实现该函数 | — |
+
+第一版转换统一成 `0x%08lx`，`ldrv_gate` 立刻判红：它按 `gdir=%08x`（无 0x）
+解析 `imx6ull_ark` 的串口，全部对不上。这正说明门禁是把格式当契约在
+dan。本轮改成按板选格式，**逐字节复现各板现状**，把「统一 HAL 语义」
+登记为新欠账：一次性改齐五个板、三个解析门禁、以及文档里的样例输出，
+不能和「整行原子」混在一个提交里，否则验证无法归因。
+
+**判据**
+
+- `tools/format_gate.py` 绿；LA64 / RV32 / M4 / imx6ull_ark / la32 五档示例
+  加 `USE_CPP=1` 的 C++ 档，`-j8` 构建 **0 warning 0 error**。
+- `tools/qemu_m4_gate.py` → 13/0；`tools/qemu_a7_boot_gate.py` /
+  `qemu_a7_kernel_gate.py` → OK；`tools/ldrv_gate.py` → `LDRV-GATE OK`（这条
+  是按行首解析 `[LDRV]`/`[GPIOD]` 读数，任何格式漂移都会红）；
+  `tools/elf_gate.py` 绿；`tools/linux_abi_gate.py` → 13～14/0（带 build 时
+  偶发 QEMU 时序抖动，`--no-build` 重跑即绿，§21.11 已记）。
+- 宿主三档 `LOG-HOST OK 81 checks` / `LOG-HOST NORING OK 61 checks` /
+  `LOG-HOST OFF OK 12 checks`。
+
+**剩余边界**
+
+- 两处裸写**有意保留**：`elf_demo.c:157` 与 `mod_demo.c:81` 的
+  `arkrtos_board_putc(s_*_line[i])`，它们是行缓冲 flush 的逐字节循环，本来
+  就在锁内，逐字节写出口正是设计。
+- 中断上下文的整行输出仍要自行小心：`puts` 在 ISR 里走 ISR 哨兵取锁，若
+  锁被任务持有且任务被压住，ISR 会自旋到预算上限后放弃写入（返回已写字节
+  数），不会死锁。ISR 里的整行输出不是本接口的目标用法。
+- `snprintf` 是 libc 依赖，与 `ARKRTOS_LOGI` 一族相同；纯裸机无 libc 档需要
+  提供 `snprintf`，或改用 `arkrtos_console_puts()` 直接写字符串。
+
 ## 22. Cortex-A7 Linux ABI 端口面 + ARM 32 位 EABI 号表（2026-11-30）
 
 ### 22.1 为什么先做号表，而不是直接打开板级开关

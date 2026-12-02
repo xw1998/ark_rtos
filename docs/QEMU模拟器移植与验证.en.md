@@ -6866,6 +6866,163 @@ dup 56 / rseq 16 checks all ok (exit codes 55 / 138 / 56 / 57)";
 concurrent instances would need a longer or per-space table. The 2 s grace period is a
 trade-off: a caller that never claims its result holds a space for at most 2 s.
 
+### 21.12 A whole-line writer: making "one line = one call" the default (2026-12-02)
+
+§21.8 through §21.11 kept fixing **atomicity leaks**: first the console lock, then pinning
+the scheduler across the lock, then identifying exit codes by instance. With the last of
+those done, one more fundamental item remained on the backlog:
+
+> **TODO (bare-line assembly audit)**: the demos and examples assemble a line from many
+> consecutive bare writes through `arkrtos_board_puts()` / `putu()` / `puthex()`. Those
+> calls take **no** lock and rely on caller discipline. A lock excludes another *lock-
+> holding* writer; it does nothing against a bare line assembled without one.
+
+This round turned that backlog item into an interface rather than sprinkling locks over
+364 call sites — locks would only copy the discipline to every site, and the next new
+demo would break it again.
+
+**New interface: `arkrtos_console_puts()` + `ARKRTOS_CONSOLE_PRINTF()`**
+
+```c
+int32 arkrtos_console_puts(const char *s);   /* takes the lock once, writes the whole string */
+
+#define ARKRTOS_CONSOLE_PRINTF(...)                                          \
+    do {                                                                  \
+        char arkrtos_line_buf_[ARKRTOS_CONSOLE_LINE_BUF_SIZE];                \
+        (void)snprintf(arkrtos_line_buf_, sizeof(arkrtos_line_buf_), __VA_ARGS__); \
+        (void)arkrtos_console_puts(arkrtos_line_buf_);                        \
+    } while(0)
+```
+
+`arkrtos_console_puts()` lives in `kernelsrc/src/arkrtos_log.c` **after**
+`#endif /* ARKRTOS_USE_LOG */`, so it exists in both log profiles.
+
+Three design points, each with a cost:
+
+1. **It goes through `arkrtos_board_putc()`, not the device layer.** With
+   `ARKRTOS_USE_LOG=0` the device layer is a stub that always fails (§21.8: no log switch
+   means no kernel log lines). But the UART is physically wired to the board-level exit,
+   and the demo readouts must still appear. The log switch decides whether *kernel log
+   lines* exist, not whether the UART can be written. Cost: the whole-line writer bypasses
+   the device layer's accounting and redirection hooks, keeping only the lock and the
+   board exit.
+2. **An overlong line is truncated, never split.** The buffer is
+   `ARKRTOS_CONSOLE_LINE_BUF_SIZE` (192 by default, overridable per board). `snprintf`
+   truncation drops the tail of an overlong line but **never** produces "first half here,
+   second half after another task's output". Line-oriented gates would rather miss a line
+   than see half of one.
+3. **The lock must be re-entrant within the same context.** See below.
+
+**Same-context re-entrancy of the console lock (owner/depth)**
+
+Not every site converts cleanly to "one line, one call". A few are composite outputs
+that must be assembled from several pieces to form one line — the FPU/LSX reports in
+`task_fcsr_b` / `task_lsx_b` (head plus conditional tail), `task_rx` in
+`qemu_riscv32` (head, byte echo loop, newline), and the line-buffer flushes in
+`elf_demo.c` / `mod_demo.c`. They already sit inside a hand-written
+`ARKRTOS_CONSOLE_LINE_BEGIN/END` pair. Converting some of their pieces to
+`ARKRTOS_CONSOLE_PRINTF` would take the lock again inside an already-held region — spin
+out the whole budget and then record "console perpetually busy" into `busy_count`,
+turning the readout into noise.
+
+Fix: the lock gains an owner and a depth.
+
+```c
+#define ARKRTOS_CONSOLE_OWNER_NONE   (0xFFFFFFFFu)
+#define ARKRTOS_CONSOLE_OWNER_ISR    (0xFFFFFFFEu)
+
+static volatile uint32 g_console_owner = ARKRTOS_CONSOLE_OWNER_NONE;
+static volatile uint32 g_console_depth = 0u;
+```
+
+- `arkrtos_console_owner_key()` returns the ISR sentinel in interrupt context and the
+  current task id otherwise. This kernel does not nest interrupts, so one sentinel
+  suffices to recognise "the same ISR".
+- `arkrtos_console_lock()`: if `g_console_busy != 0 && g_console_owner == key`, it bumps
+  `depth` and returns 1 without CAS and without pinning. Otherwise, after a successful
+  CAS it stores the owner, sets `depth = 1`, and pins the scheduler (§21.11's
+  `arkrtos_console_pin()`).
+- `arkrtos_console_unlock()`: with `depth > 1` it only decrements; the outermost release
+  clears the owner, releases `g_console_busy` and unpins.
+
+Cost: one extra comparison and two global words per acquisition. Benefit: "forgot to
+unwrap" turns from fatal (spin to the end of the budget plus false contention counts)
+into harmless, and the whole-line writer can appear safely inside any region that
+already holds the lock. The host test `test_log_host.c` pins all of it down: re-entrancy
+uses exactly one CAS, pins once, a `console_write` inside the region is not counted as
+contention, the outermost release relaxes exactly once, and another task id can still
+acquire and release normally.
+
+**Example migration: 364 bare line assemblies → one macro**
+
+Seven files, 364 call sites (mechanical script conversion plus manual review):
+
+| File | New `ARKRTOS_CONSOLE_PRINTF` | Notes |
+| --- | --- | --- |
+| `example/qemu_loongarch64/main.c` | 125 | includes a hand-merged `fs_list_cb()` |
+| `example/qemu_imx6ull_ark/main.c` | 131 | adds `ldrv_console_line()` for `arkrtos_ldrv_console_set()` |
+| `example/qemu_riscv32/main.c` | 53 | hand-merged `fs_list_cb()` |
+| `example/la32_generic/main.c` | 32 | two single-statement lock pairs unwrapped |
+| `example/qemu_loongarch64/net_demo.c` | 10 | — |
+| `example/cpp_demo/cpp_demo.cpp` | 11 | adds `#include "arkrtos_log.h"` |
+| `example/qemu_mps2_an386/main.c` | 3 | — |
+
+Conversion discipline:
+
+- `putu(x)` → `%lu` with `(unsigned long)(x)`. On these targets newlib defines
+  `uint32_t` as `unsigned long`, so `%u` triggers `-Wformat`, and the gates treat a
+  warning as failure.
+- `putc(var)` → `%c`; `puts(var)` → `%s`; `puts("literal")` is folded into the format
+  string, escaping `%` and backslashes.
+- **`puthex` format is chosen per board** (see below).
+- Only lock pairs whose body holds a single PRINTF are unwrapped; composite lock pairs
+  stay as they are.
+
+**`puthex` semantics differ per board: byte-exact preservation this round, no
+opportunistic unification**
+
+The contract in `kernelsrc/include/arkrtos_hal.h` is "hexadecimal, **no 0x prefix**,
+fixed width 8". Reality:
+
+| Board | Actual output | vs. contract |
+| --- | --- | --- |
+| `imx6ull_100ask`, `qemu_mps2_an386` | `00000120` (no 0x, **uppercase**) | conforms |
+| `qemu_loongarch64`, `la32_generic`, `qemu_riscv32` | `0x00000120` (**0x prefix**, lowercase) | does not conform |
+| `stm32f401/f427/h743` | not implemented | — |
+
+The first conversion pass normalised everything to `0x%08lx`, and `ldrv_gate` went red
+immediately: it parses `imx6ull_ark` output by `gdir=%08x` (no 0x), and nothing matched.
+That is exactly the gate treating the format as a contract. The conversion now picks the
+format per board, **reproducing every board's current bytes**, and "unifying the HAL
+semantics" is filed as a new backlog item: change all five boards, three parsing gates
+and the sample output in the docs in one go, not mixed into the whole-line atomicity
+commit, or verification cannot be attributed.
+
+**Evidence**
+
+- `tools/format_gate.py` clean; LA64 / RV32 / M4 / imx6ull_ark / la32 examples plus the
+  `USE_CPP=1` C++ profile build with `-j8` at **0 warnings, 0 errors**.
+- `tools/qemu_m4_gate.py` → 13/0; `tools/qemu_a7_boot_gate.py` /
+  `qemu_a7_kernel_gate.py` → OK; `tools/ldrv_gate.py` → `LDRV-GATE OK` (it parses
+  `[LDRV]`/`[GPIOD]` readouts by line start, so any format drift goes red);
+  `tools/elf_gate.py` clean; `tools/linux_abi_gate.py` → 13–14/0 (an occasional QEMU
+  timing wobble with `build` enabled; `--no-build` rerun is green, recorded in §21.11).
+- Host profiles: `LOG-HOST OK 81 checks` / `LOG-HOST NORING OK 61 checks` /
+  `LOG-HOST OFF OK 12 checks`.
+
+**Remaining boundary**
+
+- Two bare writes are **deliberately kept**: `arkrtos_board_putc(s_*_line[i])` at
+  `elf_demo.c:157` and `mod_demo.c:81`. They are byte-by-byte flushes of a line buffer
+  which already runs under the lock; the bare byte exit is the design there.
+- Whole-line output from interrupt context still needs care: `puts` in an ISR takes the
+  lock with the ISR sentinel, and if a pinned task holds it the ISR spins to its budget
+  and gives up (returning the bytes written) rather than deadlocking. Whole-line output
+  in an ISR is not the intended use of this interface.
+- `snprintf` is a libc dependency, the same one `ARKRTOS_LOGI` and friends already have;
+  a bare-metal profile without libc must supply `snprintf` or call
+  `arkrtos_console_puts()` with a ready-made string.
+
 ## 22. Cortex-A7 Linux ABI port surface + ARM 32-bit EABI numbering (2026-11-30)
 
 ### 22.1 Why the numbering table comes before the board switch

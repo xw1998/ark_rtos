@@ -167,23 +167,8 @@ static void task_a(void)
          * `dt` 节点行也被劈成 `compat` + 半行，fdt 门禁读到错位读数）。
          * 控制台锁把整行变成不可抢占：别的写者要么整段插在前面，要么
          * 整段排在这行之后。 */
-        int32 held = DEMO_LINE_LOCK();
 
-        arkrtos_board_puts("[A] round=");
-        arkrtos_board_putu(round);
-        arkrtos_board_puts(" tick=");
-        arkrtos_board_putu(tick);
-        arkrtos_board_puts(" d_tick=");
-        arkrtos_board_putu(tick - tick_prev);
-        arkrtos_board_puts(" ms=");
-        arkrtos_board_putu(ms);
-        arkrtos_board_puts(" d_ms=");
-        arkrtos_board_putu(ms - ms_prev);
-        arkrtos_board_puts(" ms_svc=");
-        arkrtos_board_putu(ms_svc);
-        arkrtos_board_puts(p_svc);
-        arkrtos_board_puts("\n");
-        DEMO_LINE_UNLOCK(held);
+        ARKRTOS_CONSOLE_PRINTF("[A] round=%lu tick=%lu d_tick=%lu ms=%lu d_ms=%lu ms_svc=%lu%s\n", (unsigned long)(round), (unsigned long)(tick), (unsigned long)(tick - tick_prev), (unsigned long)(ms), (unsigned long)(ms - ms_prev), (unsigned long)(ms_svc), p_svc);
 
         tick_prev = tick;
         ms_prev   = ms;
@@ -217,14 +202,8 @@ static void task_b(void)
 
 #if !defined(ARKRTOS_QEMU_DEMO_QUIET) || (ARKRTOS_QEMU_DEMO_QUIET == 0)
             /* 同任务 A：整行持控制台锁，别处的半行不会插进来。 */
-            int32 held = DEMO_LINE_LOCK();
 
-            arkrtos_board_puts("[B] woke, round=");
-            arkrtos_board_putu(round);
-            arkrtos_board_puts(" tick=");
-            arkrtos_board_putu(arkrtos_kernel_get_tick());
-            arkrtos_board_puts("\n");
-            DEMO_LINE_UNLOCK(held);
+            ARKRTOS_CONSOLE_PRINTF("[B] woke, round=%lu tick=%lu\n", (unsigned long)(round), (unsigned long)(arkrtos_kernel_get_tick()));
 #endif
         }
     }
@@ -330,22 +309,15 @@ static void task_fcsr_b(void)
 
     int32 held = DEMO_LINE_LOCK();
 
-    arkrtos_board_puts("[fcsr] A rm=1 bad=");
-    arkrtos_board_putu(s_fcsr_a_bad);
-    arkrtos_board_puts(" rounds=");
-    arkrtos_board_putu(s_fcsr_a_rounds);
-    arkrtos_board_puts(" | B rm=2 bad=");
-    arkrtos_board_putu(s_fcsr_b_bad);
-    arkrtos_board_puts(" rounds=");
-    arkrtos_board_putu(s_fcsr_b_rounds);
+    ARKRTOS_CONSOLE_PRINTF("[fcsr] A rm=1 bad=%lu rounds=%lu | B rm=2 bad=%lu rounds=%lu", (unsigned long)(s_fcsr_a_bad), (unsigned long)(s_fcsr_a_rounds), (unsigned long)(s_fcsr_b_bad), (unsigned long)(s_fcsr_b_rounds));
     if((s_fcsr_a_bad == 0u) && (s_fcsr_b_bad == 0u) &&
        (s_fcsr_a_rounds == FCSR_ROUNDS) && (s_fcsr_b_rounds == FCSR_ROUNDS))
     {
-        arkrtos_board_puts(" -> PASS (FCSR per task across switches)\n");
+        ARKRTOS_CONSOLE_PRINTF(" -> PASS (FCSR per task across switches)\n");
     }
     else
     {
-        arkrtos_board_puts(" -> FAIL (FCSR leaked between tasks)\n");
+        ARKRTOS_CONSOLE_PRINTF(" -> FAIL (FCSR leaked between tasks)\n");
     }
     DEMO_LINE_UNLOCK(held);
 
@@ -500,20 +472,8 @@ static void lsx_self_loop(const uint32 *pat, uint32 *out,
             diff++;
         }
     }
-    int32 held = DEMO_LINE_LOCK();
 
-    arkrtos_board_puts("[lsx] pre bad=");
-    arkrtos_board_putu(diff);
-    arkrtos_board_puts(" out0=");
-    arkrtos_board_putu((uint32)out[0]);
-    arkrtos_board_puts(" pat0=");
-    arkrtos_board_putu((uint32)pat[0]);
-    arkrtos_board_puts(" out16=");
-    arkrtos_board_putu((uint32)out[16]);
-    arkrtos_board_puts(" pat16=");
-    arkrtos_board_putu((uint32)pat[16]);
-    arkrtos_board_puts("\n");
-    DEMO_LINE_UNLOCK(held);
+    ARKRTOS_CONSOLE_PRINTF("[lsx] pre bad=%lu out0=%lu pat0=%lu out16=%lu pat16=%lu\n", (unsigned long)(diff), (unsigned long)((uint32)out[0]), (unsigned long)((uint32)pat[0]), (unsigned long)((uint32)out[16]), (unsigned long)((uint32)pat[16]));
 
     for(i = 0u; i < LSX_ROUNDS; i++)
     {
@@ -562,22 +522,15 @@ static void task_lsx_b(void)
 
     int32 held = DEMO_LINE_LOCK();
 
-    arkrtos_board_puts("[lsx] A bad=");
-    arkrtos_board_putu(s_lsx_a_bad);
-    arkrtos_board_puts(" rounds=");
-    arkrtos_board_putu(s_lsx_a_rounds);
-    arkrtos_board_puts(" | B bad=");
-    arkrtos_board_putu(s_lsx_b_bad);
-    arkrtos_board_puts(" rounds=");
-    arkrtos_board_putu(s_lsx_b_rounds);
+    ARKRTOS_CONSOLE_PRINTF("[lsx] A bad=%lu rounds=%lu | B bad=%lu rounds=%lu", (unsigned long)(s_lsx_a_bad), (unsigned long)(s_lsx_a_rounds), (unsigned long)(s_lsx_b_bad), (unsigned long)(s_lsx_b_rounds));
     if((s_lsx_a_bad == 0u) && (s_lsx_b_bad == 0u) &&
        (s_lsx_a_rounds == LSX_ROUNDS) && (s_lsx_b_rounds == LSX_ROUNDS))
     {
-        arkrtos_board_puts(" -> PASS (vr0..vr31 per task across switches)\n");
+        ARKRTOS_CONSOLE_PRINTF(" -> PASS (vr0..vr31 per task across switches)\n");
     }
     else
     {
-        arkrtos_board_puts(" -> FAIL (vector regs leaked between tasks)\n");
+        ARKRTOS_CONSOLE_PRINTF(" -> FAIL (vector regs leaked between tasks)\n");
     }
     DEMO_LINE_UNLOCK(held);
 
@@ -614,16 +567,10 @@ static int fs_list_cb(const char *name, const arkrtos_vfs_stat_t *st, void *arg)
 {
     (void)arg;
 
-    int32 held = DEMO_LINE_LOCK();
-
-    arkrtos_board_puts("  ");
-    arkrtos_board_puts(name);
-    arkrtos_board_puts(((st != 0) &&
-                       ((st->mode & ARKRTOS_VFS_S_IFMT) == ARKRTOS_VFS_S_IFDIR)) ? "/" : "");
-    arkrtos_board_puts(" size=");
-    arkrtos_board_putu((st != 0) ? (uint32)st->size : 0u);
-    arkrtos_board_puts("\n");
-    DEMO_LINE_UNLOCK(held);
+    ARKRTOS_CONSOLE_PRINTF("  %s%s size=%lu\n", name,
+                          ((st != 0) &&
+                           ((st->mode & ARKRTOS_VFS_S_IFMT) == ARKRTOS_VFS_S_IFDIR)) ? "/" : "",
+                          (unsigned long)((st != 0) ? (uint32)st->size : 0u));
 
     return 0;
 }
@@ -641,37 +588,25 @@ static void task_fs(void)
 
     /* ---- 1) 块设备 ---- */
     dev = arkrtos_blk_find(ARKRTOS_QEMU_BLK_NAME);
-    arkrtos_board_puts("[FS] blk ");
-    arkrtos_board_puts(ARKRTOS_QEMU_BLK_NAME);
-    arkrtos_board_puts(" found=");
-    arkrtos_board_putu((dev != 0) ? 1u : 0u);
+    ARKRTOS_CONSOLE_PRINTF("[FS] blk %s found=%lu", ARKRTOS_QEMU_BLK_NAME, (unsigned long)((dev != 0) ? 1u : 0u));
     if(dev == 0)
     {
-        arkrtos_board_puts(" -> no storage, skip\n");
+        ARKRTOS_CONSOLE_PRINTF(" -> no storage, skip\n");
         for(;;) { arkrtos_task_wait(1000u); }
     }
 
     rc = arkrtos_blk_init(dev);
-    arkrtos_board_puts(" init=");
-    arkrtos_board_putu((uint32)(rc == 0 ? 1u : 0u));
-    arkrtos_board_puts(" size=");
-    arkrtos_board_putu(arkrtos_blk_size(dev));
-    arkrtos_board_puts(" erase=");
-    arkrtos_board_putu(ARKRTOS_QEMU_BLK_ERASE);
-    arkrtos_board_puts("\n");
+    ARKRTOS_CONSOLE_PRINTF(" init=%lu size=%lu erase=%lu\n", (unsigned long)((uint32)(rc == 0 ? 1u : 0u)), (unsigned long)(arkrtos_blk_size(dev)), (unsigned long)(ARKRTOS_QEMU_BLK_ERASE));
 
     /* ---- 2) littlefs：format 再 mount ---- */
     rc = arkrtos_fs_format(ARKRTOS_QEMU_BLK_NAME, 0u, (uint32)ARKRTOS_QEMU_BLK_SIZE);
-    arkrtos_board_puts("[FS] format rc=");
-    arkrtos_board_putu((uint32)rc);
+    ARKRTOS_CONSOLE_PRINTF("[FS] format rc=%lu", (unsigned long)((uint32)rc));
     if(rc != 0)
     {
-        arkrtos_board_puts(" last_error=");
-        arkrtos_board_putu((uint32)arkrtos_fs_last_error());
-        arkrtos_board_puts(" -> FAIL\n");
+        ARKRTOS_CONSOLE_PRINTF(" last_error=%lu -> FAIL\n", (unsigned long)((uint32)arkrtos_fs_last_error()));
         ok = 0u;
     }
-    arkrtos_board_puts("\n");
+    ARKRTOS_CONSOLE_PRINTF("\n");
 
     /* format 成功时会自己把卷挂上；接下来走 VFS 的挂载点，所以先摘掉，
      * 让 arkrtos_vfs_mount_volume() 按同一窗口重新挂一次（它会把几何对齐核对）。 */
@@ -684,16 +619,11 @@ static void task_fs(void)
     if(ok != 0u)
     {
         rc = arkrtos_vfs_init();
-        arkrtos_board_puts("[FS] vfs_init rc=");
-        arkrtos_board_putu((uint32)rc);
+        ARKRTOS_CONSOLE_PRINTF("[FS] vfs_init rc=%lu", (unsigned long)((uint32)rc));
 
         rc = arkrtos_vfs_mount_volume(ARKRTOS_QEMU_BLK_NAME, 0u,
                                      (uint32)ARKRTOS_QEMU_BLK_SIZE, "/mnt/ram");
-        arkrtos_board_puts(" mount rc=");
-        arkrtos_board_putu((uint32)rc);
-        arkrtos_board_puts(" mounts=");
-        arkrtos_board_putu((uint32)arkrtos_vfs_mount_count());
-        arkrtos_board_puts("\n");
+        ARKRTOS_CONSOLE_PRINTF(" mount rc=%lu mounts=%lu\n", (unsigned long)((uint32)rc), (unsigned long)((uint32)arkrtos_vfs_mount_count()));
         if(rc != 0)
         {
             ok = 0u;
@@ -704,14 +634,10 @@ static void task_fs(void)
     if(ok != 0u)
     {
         rc = arkrtos_vfs_write_file("/mnt/ram/hello.txt", (const uint8 *)msg, 17u);
-        arkrtos_board_puts("[FS] write rc=");
-        arkrtos_board_putu((uint32)rc);
+        ARKRTOS_CONSOLE_PRINTF("[FS] write rc=%lu", (unsigned long)((uint32)rc));
 
         rc = arkrtos_vfs_read_file("/mnt/ram/hello.txt", rbuf, (uint32)sizeof(rbuf), &n);
-        arkrtos_board_puts(" read rc=");
-        arkrtos_board_putu((uint32)rc);
-        arkrtos_board_puts(" len=");
-        arkrtos_board_putu(n);
+        ARKRTOS_CONSOLE_PRINTF(" read rc=%lu len=%lu", (unsigned long)((uint32)rc), (unsigned long)(n));
 
         /* 逐字节对比：长度不对或内容不对都算失败，不给"差不多对"的结论。
          * 自己写循环而不是调 memcmp：本目标 -nostdlib，字符串函数全部来自
@@ -731,13 +657,13 @@ static void task_fs(void)
         if(diff != 0u)
         {
             ok = 0u;
-            arkrtos_board_puts(" -> MISMATCH");
+            ARKRTOS_CONSOLE_PRINTF(" -> MISMATCH");
         }
         else
         {
-            arkrtos_board_puts(" -> match");
+            ARKRTOS_CONSOLE_PRINTF(" -> match");
         }
-        arkrtos_board_puts("\n");
+        ARKRTOS_CONSOLE_PRINTF("\n");
     }
 
     /* ---- 3b2) 容量：写一个比旧整卷还大的文件，读回来逐字节核对 ----
@@ -757,10 +683,7 @@ static void task_fs(void)
         }
         rcw = (uint32)arkrtos_vfs_write_file("/mnt/ram/cap.bin", s_cap_buf,
                                              (uint32)FS_CAP_BYTES);
-        arkrtos_board_puts("[FS] cap write rc=");
-        arkrtos_board_putu(rcw);
-        arkrtos_board_puts(" bytes=");
-        arkrtos_board_putu((uint32)FS_CAP_BYTES);
+        ARKRTOS_CONSOLE_PRINTF("[FS] cap write rc=%lu bytes=%lu", (unsigned long)(rcw), (unsigned long)((uint32)FS_CAP_BYTES));
 
         for(i = 0u; i < FS_CAP_BYTES; i++)
         {
@@ -771,8 +694,7 @@ static void task_fs(void)
             (void)arkrtos_vfs_read_file("/mnt/ram/cap.bin", s_cap_buf,
                                         (uint32)FS_CAP_BYTES, &ncap);
         }
-        arkrtos_board_puts(" read len=");
-        arkrtos_board_putu(ncap);
+        ARKRTOS_CONSOLE_PRINTF(" read len=%lu", (unsigned long)(ncap));
 
         if((rcw != 0u) || (ncap != (uint32)FS_CAP_BYTES))
         {
@@ -792,37 +714,35 @@ static void task_fs(void)
         if(bad != 0u)
         {
             ok = 0u;
-            arkrtos_board_puts(" -> CAP MISMATCH");
+            ARKRTOS_CONSOLE_PRINTF(" -> CAP MISMATCH");
         }
         else
         {
-            arkrtos_board_puts(" -> match");
+            ARKRTOS_CONSOLE_PRINTF(" -> match");
         }
-        arkrtos_board_puts("\n");
+        ARKRTOS_CONSOLE_PRINTF("\n");
     }
 
     /* ---- 3c) 列目录 + 读 procfs ---- */
     if(ok != 0u)
     {
-        arkrtos_board_puts("[FS] ls /mnt/ram:\n");
+        ARKRTOS_CONSOLE_PRINTF("[FS] ls /mnt/ram:\n");
         (void)arkrtos_vfs_list("/mnt/ram", fs_list_cb, 0);
 
         rc = arkrtos_vfs_read_file("/proc/version", rbuf, (uint32)sizeof(rbuf) - 1u, &n);
         if((rc == 0) && (n > 0u))
         {
             if(n > 40u) { n = 40u; }
-            arkrtos_board_puts("[FS] /proc/version: ");
+            ARKRTOS_CONSOLE_PRINTF("[FS] /proc/version: ");
             for(i = 0u; i < n; i++)
             {
-                arkrtos_board_putc((char)(((rbuf[i] >= 0x20u) && (rbuf[i] < 0x7Fu)) ? rbuf[i] : (uint8)'.'));
+                ARKRTOS_CONSOLE_PRINTF("%c", (char)(((rbuf[i] >= 0x20u) && (rbuf[i] < 0x7Fu)) ? rbuf[i] : (uint8)'.'));
             }
-            arkrtos_board_puts("\n");
+            ARKRTOS_CONSOLE_PRINTF("\n");
         }
         else
         {
-            arkrtos_board_puts("[FS] /proc/version rc=");
-            arkrtos_board_putu((uint32)rc);
-            arkrtos_board_puts(" -> FAIL\n");
+            ARKRTOS_CONSOLE_PRINTF("[FS] /proc/version rc=%lu -> FAIL\n", (unsigned long)((uint32)rc));
             ok = 0u;
         }
     }
@@ -834,28 +754,19 @@ static void task_fs(void)
 
         /* 卷的首个 4 字节已经被 littlefs 写过，此刻不可能是 0xFF */
         rc = arkrtos_blk_write(dev, 0u, probe, 4u);
-        arkrtos_board_puts("[FS] overwrite-without-erase rc=");
-        arkrtos_board_putu((uint32)rc);
-        arkrtos_board_puts(" rejected=");
-        arkrtos_board_putu(arkrtos_board_blk_write_rejected() - rej_before);
+        ARKRTOS_CONSOLE_PRINTF("[FS] overwrite-without-erase rc=%lu rejected=%lu", (unsigned long)((uint32)rc), (unsigned long)(arkrtos_board_blk_write_rejected() - rej_before));
         if(rc != -1)
         {
-            arkrtos_board_puts(" -> UNEXPECTED: NOR semantics not enforced");
+            ARKRTOS_CONSOLE_PRINTF(" -> UNEXPECTED: NOR semantics not enforced");
             ok = 0u;
         }
-        arkrtos_board_puts("\n");
+        ARKRTOS_CONSOLE_PRINTF("\n");
     }
 
-    arkrtos_board_puts("[FS] counters written=");
-    arkrtos_board_putu(arkrtos_board_blk_bytes_written());
-    arkrtos_board_puts(" rejected=");
-    arkrtos_board_putu(arkrtos_board_blk_write_rejected());
-    arkrtos_board_puts(" erases=");
-    arkrtos_board_putu(arkrtos_board_blk_erase_count());
-    arkrtos_board_puts("\n");
+    ARKRTOS_CONSOLE_PRINTF("[FS] counters written=%lu rejected=%lu erases=%lu\n", (unsigned long)(arkrtos_board_blk_bytes_written()), (unsigned long)(arkrtos_board_blk_write_rejected()), (unsigned long)(arkrtos_board_blk_erase_count()));
 
     s_fs_ok = ok;
-    arkrtos_board_puts(ok ? "[FS] PASS\n" : "[FS] FAIL\n");
+    ARKRTOS_CONSOLE_PRINTF("%s", ok ? "[FS] PASS\n" : "[FS] FAIL\n");
 
     for(;;)
     {
@@ -1113,9 +1024,7 @@ static void task_stack_guard_demo(void)
      * 演示任务、把健康镜像判成「非演示任务栈底被踩」）。
      * 行里带上自己的任务号：判据改成「标记里的号 == 被报的号」对账，
      * 不再靠行距窗口猜。 */
-    arkrtos_board_puts("[boot] stack guard demo: task ");
-    arkrtos_board_putu((uint32)arkrtos_current_task_id);
-    arkrtos_board_puts(" about to clobber its own bottom guard word\n");
+    ARKRTOS_CONSOLE_PRINTF("[boot] stack guard demo: task %lu about to clobber its own bottom guard word\n", (unsigned long)((uint32)arkrtos_current_task_id));
 
     bottom = (volatile uint32 *)(unsigned long)s_stack_guard_demo;
     *bottom = 0u;                  /* 模拟一次越界写：保护字不再是 0xed01 */
@@ -1150,7 +1059,7 @@ static void arkrtos_smp_self_test(void)
     uint32 spin;
 
 #if (ARKRTOS_CPU_NUM < 2)
-    arkrtos_board_puts("[smp] cores=1 ipi=0 result=skip(no secondary)\n");
+    ARKRTOS_CONSOLE_PRINTF("[smp] cores=1 ipi=0 result=skip(no secondary)\n");
     return;
 #else
     full = ((uint32)1u << (uint32)ARKRTOS_CPU_NUM) - 1u;
@@ -1165,13 +1074,10 @@ static void arkrtos_smp_self_test(void)
         arkrtos_port_spin_hint();
     }
 
-    arkrtos_board_puts("[smp] cores=");
-    arkrtos_board_putu((uint32)ARKRTOS_CPU_NUM);
-    arkrtos_board_puts(" mask=");
-    arkrtos_board_puthex(online);
+    ARKRTOS_CONSOLE_PRINTF("[smp] cores=%lu mask=0x%08lx", (unsigned long)((uint32)ARKRTOS_CPU_NUM), (unsigned long)(online));
     if(online != full)
     {
-        arkrtos_board_puts(" ipi=0 result=FAIL(secondary offline)\n");
+        ARKRTOS_CONSOLE_PRINTF(" ipi=0 result=FAIL(secondary offline)\n");
         return;
     }
 
@@ -1202,14 +1108,10 @@ static void arkrtos_smp_self_test(void)
         }
     }
 
-    arkrtos_board_puts(" sent=");
-    arkrtos_board_putu(sent_ok);
+    ARKRTOS_CONSOLE_PRINTF(" sent=%lu", (unsigned long)(sent_ok));
     for(cpu = 1u; cpu < (uint32)ARKRTOS_CPU_NUM; cpu++)
     {
-        arkrtos_board_puts(" ipi");
-        arkrtos_board_putu(cpu);
-        arkrtos_board_puts("=");
-        arkrtos_board_putu(arkrtos_smp_cpu[cpu].ipi_count);
+        ARKRTOS_CONSOLE_PRINTF(" ipi%lu=%lu", (unsigned long)(cpu), (unsigned long)(arkrtos_smp_cpu[cpu].ipi_count));
     }
 
     if(sent_ok != 0u)
@@ -1226,11 +1128,11 @@ static void arkrtos_smp_self_test(void)
 
     if(sent_ok != 0u)
     {
-        arkrtos_board_puts(" result=ok\n");
+        ARKRTOS_CONSOLE_PRINTF(" result=ok\n");
     }
     else
     {
-        arkrtos_board_puts(" result=FAIL(ipi not received)\n");
+        ARKRTOS_CONSOLE_PRINTF(" result=FAIL(ipi not received)\n");
     }
 #endif
 }
@@ -1254,7 +1156,7 @@ static void arkrtos_smp_ping_self_test(void)
     uint32 base;
 
 #if (ARKRTOS_CPU_NUM < 2)
-    arkrtos_board_puts("[smp] ping result=skip(no secondary)\n");
+    ARKRTOS_CONSOLE_PRINTF("[smp] ping result=skip(no secondary)\n");
     return;
 #else
     base = arkrtos_smp_cpu[0].ipi_count;
@@ -1298,27 +1200,21 @@ static void arkrtos_smp_ping_self_test(void)
         }
     }
 
-    arkrtos_board_puts("[smp] ping ipi0=");
-    arkrtos_board_putu(arkrtos_smp_cpu[0].ipi_count);
-    arkrtos_board_puts(" self=");
-    arkrtos_board_putu(self_ok);
+    ARKRTOS_CONSOLE_PRINTF("[smp] ping ipi0=%lu self=%lu", (unsigned long)(arkrtos_smp_cpu[0].ipi_count), (unsigned long)(self_ok));
     for(cpu = 1u; cpu < (uint32)ARKRTOS_CPU_NUM; cpu++)
     {
-        arkrtos_board_puts(" back");
-        arkrtos_board_putu(cpu);
-        arkrtos_board_puts("=");
-        arkrtos_board_putu(arkrtos_smp_cpu[cpu].ipi_back);
+        ARKRTOS_CONSOLE_PRINTF(" back%lu=%lu", (unsigned long)(cpu), (unsigned long)(arkrtos_smp_cpu[cpu].ipi_back));
     }
 
     /* 判据（逐条都可核）：自投收到 1 次；每个次核都把自己的那一次回执
      * 交上来。任一不成立就是 FAIL，并保留原始计数供判读。 */
     if((self_ok == 1u) && (back_ok == ((uint32)ARKRTOS_CPU_NUM - 1u)))
     {
-        arkrtos_board_puts(" result=ok\n");
+        ARKRTOS_CONSOLE_PRINTF(" result=ok\n");
     }
     else
     {
-        arkrtos_board_puts(" result=FAIL(main ipi path)\n");
+        ARKRTOS_CONSOLE_PRINTF(" result=FAIL(main ipi path)\n");
     }
 #endif
 }
@@ -1341,7 +1237,7 @@ static void arkrtos_smp_paging_self_test(void)
     uint32 ok = 0u;
 
 #if (ARKRTOS_CPU_NUM < 2)
-    arkrtos_board_puts("[smp] pg result=skip(no secondary)\n");
+    ARKRTOS_CONSOLE_PRINTF("[smp] pg result=skip(no secondary)\n");
 #else
     for(cpu = 1u; cpu < (uint32)ARKRTOS_CPU_NUM; cpu++)
     {
@@ -1354,33 +1250,28 @@ static void arkrtos_smp_paging_self_test(void)
             arkrtos_port_spin_hint();
         }
 
-        arkrtos_board_puts("[smp] pg cpu");
-        arkrtos_board_putu(cpu);
-        arkrtos_board_puts(" on=");
-        arkrtos_board_putu(arkrtos_smp_cpu[cpu].pg_on);
-        arkrtos_board_puts(" rc=");
+        ARKRTOS_CONSOLE_PRINTF("[smp] pg cpu%lu on=%lu rc=", (unsigned long)(cpu), (unsigned long)(arkrtos_smp_cpu[cpu].pg_on));
         if(arkrtos_smp_cpu[cpu].pg_rc == 0xFFFFFFFFu)
         {
-            arkrtos_board_puts("(not reported)");
+            ARKRTOS_CONSOLE_PRINTF("(not reported)");
         }
         else if(arkrtos_smp_cpu[cpu].pg_rc == 0u)
         {
-            arkrtos_board_putu(0u);
+            ARKRTOS_CONSOLE_PRINTF("%lu", (unsigned long)(0u));
         }
         else
         {
             /* 负码：先打符号再打绝对值（putu 只认无符号） */
-            arkrtos_board_puts("-");
-            arkrtos_board_putu((uint32)(0u - arkrtos_smp_cpu[cpu].pg_rc));
+            ARKRTOS_CONSOLE_PRINTF("-%lu", (unsigned long)((uint32)(0u - arkrtos_smp_cpu[cpu].pg_rc)));
         }
-        arkrtos_board_puts(" look=");
+        ARKRTOS_CONSOLE_PRINTF(" look=");
         if(arkrtos_smp_cpu[cpu].pg_look == 0xFFFFFFFFu)
         {
-            arkrtos_board_puts("(none)");
+            ARKRTOS_CONSOLE_PRINTF("(none)");
         }
         else
         {
-            arkrtos_board_putu(arkrtos_smp_cpu[cpu].pg_look);
+            ARKRTOS_CONSOLE_PRINTF("%lu", (unsigned long)(arkrtos_smp_cpu[cpu].pg_look));
         }
 
         if((arkrtos_smp_cpu[cpu].pg_on == 1u) &&
@@ -1393,24 +1284,19 @@ static void arkrtos_smp_paging_self_test(void)
         {
             /* 失败时把读回的原始读数一并打出来：hit 分辨「条目没进去」与
              * 「进去了但翻译不对」，ppn/ps 是那条条目的实际内容。 */
-            arkrtos_board_puts(" hit=");
-            arkrtos_board_putu(arkrtos_smp_cpu[cpu].pg_hit);
-            arkrtos_board_puts(" ppn=");
-            arkrtos_board_puthex(arkrtos_smp_cpu[cpu].pg_ppn);
-            arkrtos_board_puts(" ps=");
-            arkrtos_board_putu(arkrtos_smp_cpu[cpu].pg_ps);
+            ARKRTOS_CONSOLE_PRINTF(" hit=%lu ppn=0x%08lx ps=%lu", (unsigned long)(arkrtos_smp_cpu[cpu].pg_hit), (unsigned long)(arkrtos_smp_cpu[cpu].pg_ppn), (unsigned long)(arkrtos_smp_cpu[cpu].pg_ps));
         }
-        arkrtos_board_puts("\n");
+        ARKRTOS_CONSOLE_PRINTF("\n");
     }
 
-    arkrtos_board_puts("[smp] pg result=");
+    ARKRTOS_CONSOLE_PRINTF("[smp] pg result=");
     if(ok == ((uint32)ARKRTOS_CPU_NUM - 1u))
     {
-        arkrtos_board_puts("ok\n");
+        ARKRTOS_CONSOLE_PRINTF("ok\n");
     }
     else
     {
-        arkrtos_board_puts("FAIL(secondary paging)\n");
+        ARKRTOS_CONSOLE_PRINTF("FAIL(secondary paging)\n");
     }
 #endif
 }
@@ -1461,33 +1347,13 @@ static void task_smp_chk(void)
 
         (void)arkrtos_smp_sched_selftest(out);
 
-        arkrtos_board_puts("[sched] r=");
-        arkrtos_board_putu(round);
-        arkrtos_board_puts(" cur1=");
-        arkrtos_board_puthex(out[0]);
-        arkrtos_board_puts(" q=");
-        arkrtos_board_putu(out[1]);
-        arkrtos_board_puts(" sw=");
-        arkrtos_board_putu(out[2]);
-        arkrtos_board_puts(" in=");
-        arkrtos_board_putu(out[3]);
-        arkrtos_board_puts(" out=");
-        arkrtos_board_putu(out[4]);
-        arkrtos_board_puts(" t=");
-        arkrtos_board_putu(out[5]);
-        arkrtos_board_puts(" owned=");
-        arkrtos_board_putu(out[7]);
-        arkrtos_board_puts(" loops=+");
-        arkrtos_board_putu(s_w_loops - prev);
-        arkrtos_board_puts("\n");
+        ARKRTOS_CONSOLE_PRINTF("[sched] r=%lu cur1=0x%08lx q=%lu sw=%lu in=%lu out=%lu t=%lu owned=%lu loops=+%lu\n", (unsigned long)(round), (unsigned long)(out[0]), (unsigned long)(out[1]), (unsigned long)(out[2]), (unsigned long)(out[3]), (unsigned long)(out[4]), (unsigned long)(out[5]), (unsigned long)(out[7]), (unsigned long)(s_w_loops - prev));
 
         if(round == 3u)
         {
             int32 rc = arkrtos_smp_sched_task_back(s_id_w);
 
-            arkrtos_board_puts("[sched] back rc=");
-            arkrtos_board_putu((uint32)rc);
-            arkrtos_board_puts("\n");
+            ARKRTOS_CONSOLE_PRINTF("[sched] back rc=%lu\n", (unsigned long)((uint32)rc));
         }
     }
 }
@@ -1648,27 +1514,7 @@ static void sd_self_test(void)
     i1 = arkrtos_smp_sd_skip;
     t1 = arkrtos_smp_sd_timeout;
 
-    arkrtos_board_puts("[sd] win=");
-    arkrtos_board_putu(wspace);
-    arkrtos_board_puts(" pos rc=");
-    arkrtos_board_putu((uint32)rc_pos);
-    arkrtos_board_puts(" dack=");
-    arkrtos_board_putu(a1 - a0);
-    arkrtos_board_puts(" dinval=");
-    arkrtos_board_putu(k1 - k0);
-    arkrtos_board_puts(" dskip=");
-    arkrtos_board_putu(i1 - i0);
-    arkrtos_board_puts(" dtimeout=");
-    arkrtos_board_putu(t1 - t0);
-    arkrtos_board_puts(" dipi1=");
-    arkrtos_board_putu(i_end - i_ini);
-    arkrtos_board_puts(" seq1=");
-    arkrtos_board_putu(arkrtos_smp_sd_slot[1].seq);
-    arkrtos_board_puts(" ack1=");
-    arkrtos_board_putu(arkrtos_smp_sd_slot[1].ack);
-    arkrtos_board_puts(" rc1=");
-    arkrtos_board_putu(arkrtos_smp_sd_slot[1].last_rc);
-    arkrtos_board_puts("\n");
+    ARKRTOS_CONSOLE_PRINTF("[sd] win=%lu pos rc=%lu dack=%lu dinval=%lu dskip=%lu dtimeout=%lu dipi1=%lu seq1=%lu ack1=%lu rc1=%lu\n", (unsigned long)(wspace), (unsigned long)((uint32)rc_pos), (unsigned long)(a1 - a0), (unsigned long)(k1 - k0), (unsigned long)(i1 - i0), (unsigned long)(t1 - t0), (unsigned long)(i_end - i_ini), (unsigned long)(arkrtos_smp_sd_slot[1].seq), (unsigned long)(arkrtos_smp_sd_slot[1].ack), (unsigned long)(arkrtos_smp_sd_slot[1].last_rc));
 
     /* 负控制：目标核看了请求但不回执 */
     arkrtos_smp_sd_drop = 1u;
@@ -1676,33 +1522,23 @@ static void sd_self_test(void)
     arkrtos_smp_sd_drop = 0u;
     a2 = arkrtos_smp_sd_ack;
     k2 = arkrtos_smp_sd_inval;
-    arkrtos_board_puts("[sd] neg rc=");
-    arkrtos_board_putu((uint32)rc_neg);
-    arkrtos_board_puts(" dack=");
-    arkrtos_board_putu(a2 - a1);
-    arkrtos_board_puts("\n");
+    ARKRTOS_CONSOLE_PRINTF("[sd] neg rc=%lu dack=%lu\n", (unsigned long)((uint32)rc_neg), (unsigned long)(a2 - a1));
 
     rc_rec = arkrtos_smp_tlb_shootdown(0u, (unsigned long)SHVA_STACK_VA, 1u);
-    arkrtos_board_puts("[sd] rec rc=");
-    arkrtos_board_putu((uint32)rc_rec);
-    arkrtos_board_puts(" dack=");
-    arkrtos_board_putu(arkrtos_smp_sd_ack - a2);
-    arkrtos_board_puts(" dinval=");
-    arkrtos_board_putu(arkrtos_smp_sd_inval - k2);
-    arkrtos_board_puts("\n");
+    ARKRTOS_CONSOLE_PRINTF("[sd] rec rc=%lu dack=%lu dinval=%lu\n", (unsigned long)((uint32)rc_rec), (unsigned long)(arkrtos_smp_sd_ack - a2), (unsigned long)(arkrtos_smp_sd_inval - k2));
 
-    arkrtos_board_puts("[sd] result=");
+    ARKRTOS_CONSOLE_PRINTF("[sd] result=");
     if((wspace == 0u) &&
        (rc_pos == 0) && ((a1 - a0) >= 1u) && ((k1 - k0) == 1u) &&
        ((i1 - i0) == 0u) &&
        (rc_neg == -2) && ((a2 - a1) == 0u) &&
        (rc_rec == 0) && ((arkrtos_smp_sd_inval - k2) == 1u))
     {
-        arkrtos_board_puts("ok\n");
+        ARKRTOS_CONSOLE_PRINTF("ok\n");
     }
     else
     {
-        arkrtos_board_puts("FAIL(shootdown ack)\n");
+        ARKRTOS_CONSOLE_PRINTF("FAIL(shootdown ack)\n");
     }
 }
 #endif /* ARKRTOS_USE_SMP_TLB_SD */
@@ -1741,11 +1577,7 @@ static void task_shva_chk(void)
         rc_to = arkrtos_smp_sched_task_to(s_id_shva, 1u);
     }
 
-    arkrtos_board_puts("[shva] id=");
-    arkrtos_board_putu((uint32)s_id_shva);
-    arkrtos_board_puts(" to rc=");
-    arkrtos_board_putu((uint32)rc_to);
-    arkrtos_board_puts("\n");
+    ARKRTOS_CONSOLE_PRINTF("[shva] id=%lu to rc=%lu\n", (unsigned long)((uint32)s_id_shva), (unsigned long)((uint32)rc_to));
 
     for(i = 0u; i < 40u; i++)
     {
@@ -1794,8 +1626,7 @@ static void task_shva_chk(void)
     }
     else
     {
-        arkrtos_board_puts("[sd] skip: core1 task not up\n");
-        arkrtos_board_puts("[sd] result=FAIL(shootdown ack)\n");
+        ARKRTOS_CONSOLE_PRINTF("[sd] skip: core1 task not up\n[sd] result=FAIL(shootdown ack)\n");
     }
 #endif
 
@@ -1817,31 +1648,11 @@ static void task_shva_chk(void)
 
     (void)arkrtos_smp_sched_win_stat(win);
 
-    arkrtos_board_puts("[shva] win inst=");
-    arkrtos_board_putu(win[0]);
-    arkrtos_board_puts(" rc=");
-    arkrtos_board_putu((uint32)win[1]);
-    arkrtos_board_puts(" space=");
-    arkrtos_board_putu(win[2]);
-    arkrtos_board_puts("\n");
+    ARKRTOS_CONSOLE_PRINTF("[shva] win inst=%lu rc=%lu space=%lu\n", (unsigned long)(win[0]), (unsigned long)((uint32)win[1]), (unsigned long)(win[2]));
 
-    arkrtos_board_puts("[shva] ack=");
-    arkrtos_board_putu(ack);
-    arkrtos_board_puts(" core1=");
-    arkrtos_board_putu(core1);
-    arkrtos_board_puts(" data=");
-    arkrtos_board_puthex(data);
-    arkrtos_board_puts(" loops=");
-    arkrtos_board_putu(loops);
-    arkrtos_board_puts("\n");
+    ARKRTOS_CONSOLE_PRINTF("[shva] ack=%lu core1=%lu data=0x%08lx loops=%lu\n", (unsigned long)(ack), (unsigned long)(core1), (unsigned long)(data), (unsigned long)(loops));
 
-    arkrtos_board_puts("[shva] back rc=");
-    arkrtos_board_putu((uint32)rc_back);
-    arkrtos_board_puts(" owned=");
-    arkrtos_board_putu(owned);
-    arkrtos_board_puts(" winrc=");
-    arkrtos_board_putu(win_rc_bad);
-    arkrtos_board_puts("\n");
+    ARKRTOS_CONSOLE_PRINTF("[shva] back rc=%lu owned=%lu winrc=%lu\n", (unsigned long)((uint32)rc_back), (unsigned long)(owned), (unsigned long)(win_rc_bad));
 
     /* 停掉演示任务：它已经是 CPU0 的普通 READY 用户任务，留着只会一直自旋。
      * 摘链 + 降到最低优先级就够（与 [bal] park 同一手法），不删槽位 ——
@@ -1853,17 +1664,17 @@ static void task_shva_chk(void)
         arkrtos_task_table[idx].base_priority = 200u;
     }
 
-    arkrtos_board_puts("[shva] result=");
+    ARKRTOS_CONSOLE_PRINTF("[shva] result=");
     if((rc_to == 0) && (ack == 1u) && (core1 == 1u) &&
        (data == (seed + 1u)) && (loops != 0u) &&
        (rc_back == 0) && (owned == 0u) && (win_rc_bad == 0u) &&
        (win[0] >= 1u) && (win[1] == 0u))
     {
-        arkrtos_board_puts("ok\n");
+        ARKRTOS_CONSOLE_PRINTF("ok\n");
     }
     else
     {
-        arkrtos_board_puts("FAIL(shared va)\n");
+        ARKRTOS_CONSOLE_PRINTF("FAIL(shared va)\n");
     }
 }
 #endif /* R3: SMP_SCHED && !BALANCE && PAGING && PRIV */
@@ -1965,29 +1776,7 @@ static void task_bal_chk(void)
         (void)arkrtos_smp_sched_selftest(out);
         (void)arkrtos_smp_sched_balance_stat(bst);
 
-        arkrtos_board_puts("[bal] r=");
-        arkrtos_board_putu(round);
-        arkrtos_board_puts(" out=");
-        arkrtos_board_putu(bst[0]);
-        arkrtos_board_puts(" back=");
-        arkrtos_board_putu(bst[1]);
-        arkrtos_board_puts(" idle=");
-        arkrtos_board_putu(bst[2]);
-        arkrtos_board_puts(" tick=");
-        arkrtos_board_putu(bst[3]);
-        arkrtos_board_puts(" cur1=");
-        arkrtos_board_putu(out[0]);
-        arkrtos_board_puts(" q1=");
-        arkrtos_board_putu(out[1]);
-        arkrtos_board_puts(" b1=+");
-        arkrtos_board_putu(s_b1_loops - prev1);
-        arkrtos_board_puts(" c1=");
-        arkrtos_board_putu(s_b1_core);
-        arkrtos_board_puts(" b2=+");
-        arkrtos_board_putu(s_b2_loops - prev2);
-        arkrtos_board_puts(" c2=");
-        arkrtos_board_putu(s_b2_core);
-        arkrtos_board_puts("\n");
+        ARKRTOS_CONSOLE_PRINTF("[bal] r=%lu out=%lu back=%lu idle=%lu tick=%lu cur1=%lu q1=%lu b1=+%lu c1=%lu b2=+%lu c2=%lu\n", (unsigned long)(round), (unsigned long)(bst[0]), (unsigned long)(bst[1]), (unsigned long)(bst[2]), (unsigned long)(bst[3]), (unsigned long)(out[0]), (unsigned long)(out[1]), (unsigned long)(s_b1_loops - prev1), (unsigned long)(s_b1_core), (unsigned long)(s_b2_loops - prev2), (unsigned long)(s_b2_core));
     }
 
     /* 收尾：先把两个 worker 从候选表摘掉（策略不再动它们），再降到
@@ -2002,11 +1791,7 @@ static void task_bal_chk(void)
     bal_park(s_id_b2);
     ARKRTOS_ENABLE_IRQ();
 
-    arkrtos_board_puts("[bal] park b1=");
-    arkrtos_board_putu((uint32)s_id_b1);
-    arkrtos_board_puts(" b2=");
-    arkrtos_board_putu((uint32)s_id_b2);
-    arkrtos_board_puts(" done\n");
+    ARKRTOS_CONSOLE_PRINTF("[bal] park b1=%lu b2=%lu done\n", (unsigned long)((uint32)s_id_b1), (unsigned long)((uint32)s_id_b2));
 }
 #endif /* ARKRTOS_USE_SMP_BALANCE == 1 */
 #if (ARKRTOS_DEMO_HWSAFE == 1)
@@ -2040,15 +1825,7 @@ static void task_hw_dead_will(void)
     int32 h = arkrtos_dev_open_internal("led0", 0u);
     int32 rc = arkrtos_hwsafe_set_will("led0", arkrtos_current_task_id, 0, 0);
 
-    arkrtos_board_puts("[hwsafe] task ");
-    arkrtos_board_putu((uint32)arkrtos_current_task_id);
-    arkrtos_board_puts(" opened led0 level=");
-    arkrtos_board_putu(arkrtos_board_hw_demo_level(0u));
-    arkrtos_board_puts(" will_rc=");
-    arkrtos_board_putu((uint32)rc);
-    arkrtos_board_puts(" handle=");
-    arkrtos_board_putu((uint32)h);
-    arkrtos_board_puts(" -> exits normally\n");
+    ARKRTOS_CONSOLE_PRINTF("[hwsafe] task %lu opened led0 level=%lu will_rc=%lu handle=%lu -> exits normally\n", (unsigned long)((uint32)arkrtos_current_task_id), (unsigned long)(arkrtos_board_hw_demo_level(0u)), (unsigned long)((uint32)rc), (unsigned long)((uint32)h));
 
     arkrtos_task_kill_internal();
     for(;;)
@@ -2060,13 +1837,7 @@ static void task_hw_dead_cb(void)
 {
     int32 h = arkrtos_dev_open_internal("led1", 0u);
 
-    arkrtos_board_puts("[hwsafe] task ");
-    arkrtos_board_putu((uint32)arkrtos_current_task_id);
-    arkrtos_board_puts(" opened led1 level=");
-    arkrtos_board_putu(arkrtos_board_hw_demo_level(1u));
-    arkrtos_board_puts(" no will, handle=");
-    arkrtos_board_putu((uint32)h);
-    arkrtos_board_puts(" -> exits normally\n");
+    ARKRTOS_CONSOLE_PRINTF("[hwsafe] task %lu opened led1 level=%lu no will, handle=%lu -> exits normally\n", (unsigned long)((uint32)arkrtos_current_task_id), (unsigned long)(arkrtos_board_hw_demo_level(1u)), (unsigned long)((uint32)h));
 
     arkrtos_task_kill_internal();
     for(;;)
@@ -2078,29 +1849,11 @@ static void task_hw_hold(void)
 {
     int32 h = arkrtos_dev_open_internal("led2", 0u);
 
-    arkrtos_board_puts("[hwsafe] task ");
-    arkrtos_board_putu((uint32)arkrtos_current_task_id);
-    arkrtos_board_puts(" holds led2 (live owner), handle=");
-    arkrtos_board_putu((uint32)h);
-    arkrtos_board_puts("\n");
+    ARKRTOS_CONSOLE_PRINTF("[hwsafe] task %lu holds led2 (live owner), handle=%lu\n", (unsigned long)((uint32)arkrtos_current_task_id), (unsigned long)((uint32)h));
 
     arkrtos_task_wait_internal(500u);
 
-    arkrtos_board_puts("[hwsafe] after deaths: devs=");
-    arkrtos_board_putu((uint32)arkrtos_hwsafe_dev_count());
-    arkrtos_board_puts(" owners=");
-    arkrtos_board_putu((uint32)arkrtos_hwsafe_owner_count());
-    arkrtos_board_puts(" neutralized=");
-    arkrtos_board_putu(arkrtos_hwsafe_neutralized_count());
-    arkrtos_board_puts(" safe_hits=");
-    arkrtos_board_putu(arkrtos_board_hw_demo_safe_hits());
-    arkrtos_board_puts(" led0=");
-    arkrtos_board_putu(arkrtos_board_hw_demo_level(0u));
-    arkrtos_board_puts(" led1=");
-    arkrtos_board_putu(arkrtos_board_hw_demo_level(1u));
-    arkrtos_board_puts(" led2=");
-    arkrtos_board_putu(arkrtos_board_hw_demo_level(2u));
-    arkrtos_board_puts("\n");
+    ARKRTOS_CONSOLE_PRINTF("[hwsafe] after deaths: devs=%lu owners=%lu neutralized=%lu safe_hits=%lu led0=%lu led1=%lu led2=%lu\n", (unsigned long)((uint32)arkrtos_hwsafe_dev_count()), (unsigned long)((uint32)arkrtos_hwsafe_owner_count()), (unsigned long)(arkrtos_hwsafe_neutralized_count()), (unsigned long)(arkrtos_board_hw_demo_safe_hits()), (unsigned long)(arkrtos_board_hw_demo_level(0u)), (unsigned long)(arkrtos_board_hw_demo_level(1u)), (unsigned long)(arkrtos_board_hw_demo_level(2u)));
 
     for(;;)
     {
@@ -2167,11 +1920,7 @@ static void line_on_msg(const char *topic, const uint8 *payload, uint16 len,
     (void)payload;
     (void)user;
     s_line_rx++;
-    arkrtos_board_puts("[line] rx topic=");
-    arkrtos_board_puts((topic != NULL) ? topic : "-");
-    arkrtos_board_puts(" len=");
-    arkrtos_board_putu((uint32)len);
-    arkrtos_board_puts("\n");
+    ARKRTOS_CONSOLE_PRINTF("[line] rx topic=%s len=%lu\n", (topic != NULL) ? topic : "-", (unsigned long)((uint32)len));
 }
 
 /* 回显处理器：每个参数字节 +1。选这个形状是因为它既是"服务真的执行了"的
@@ -2244,9 +1993,7 @@ static void task_bus_line(void)
 #if (ARKRTOS_BUS_LINE_ROLE == 0)
     /* 接线核验：不建总线，只往第二路 UART 写三行。 */
     rc = arkrtos_softbus_line_probe(3u);
-    arkrtos_board_puts("[line] role=probe bytes=");
-    arkrtos_board_putu((rc > 0) ? (uint32)rc : 0u);
-    arkrtos_board_puts((rc > 0) ? " result=ok\n" : " result=fail\n");
+    ARKRTOS_CONSOLE_PRINTF("[line] role=probe bytes=%lu%s", (unsigned long)((rc > 0) ? (uint32)rc : 0u), (rc > 0) ? " result=ok\n" : " result=fail\n");
     for(;;)
     {
         arkrtos_task_wait_internal(1000u);
@@ -2254,16 +2001,10 @@ static void task_bus_line(void)
 #else
     rc = arkrtos_softbus_line_init(ARKRTOS_BUS_LINE_NODE_ID,
                                    (ARKRTOS_BUS_LINE_ROLE == 2) ? 2u : 1u);
-    arkrtos_board_puts("[line] init node=");
-    arkrtos_board_puthex(ARKRTOS_BUS_LINE_NODE_ID);
-    arkrtos_board_puts(" role=");
-    arkrtos_board_putu(ARKRTOS_BUS_LINE_ROLE);
-    arkrtos_board_puts(" rc=");
-    arkrtos_board_putu((uint32)rc);
-    arkrtos_board_puts("\n");
+    ARKRTOS_CONSOLE_PRINTF("[line] init node=0x%08lx role=%lu rc=%lu\n", (unsigned long)(ARKRTOS_BUS_LINE_NODE_ID), (unsigned long)(ARKRTOS_BUS_LINE_ROLE), (unsigned long)((uint32)rc));
     if(rc != 0)
     {
-        arkrtos_board_puts("[line] result=fail (line init failed)\n");
+        ARKRTOS_CONSOLE_PRINTF("[line] result=fail (line init failed)\n");
         for(;;)
         {
             arkrtos_task_wait_internal(1000u);
@@ -2317,29 +2058,12 @@ static void task_bus_line(void)
                               && (s_line_echo[2] == (uint8)'o')
                               && (s_line_echo[3] == (uint8)'h');
 
-                arkrtos_board_puts("[line] node=");
-                arkrtos_board_puthex(ARKRTOS_BUS_LINE_NODE_ID);
-                arkrtos_board_puts(" pubs=");
-                arkrtos_board_putu(n_pub);
-                arkrtos_board_puts(" rpc=");
-                arkrtos_board_putu(n_rpc);
-                arkrtos_board_puts(" reply_len=");
-                arkrtos_board_putu((uint32)s_line_echo_len);
-                arkrtos_board_puts(echo_ok ? " echo=ok" : " echo=BAD");
-                arkrtos_board_puts(echo_ok ? " result=ok\n" : " result=fail\n");
+                ARKRTOS_CONSOLE_PRINTF("[line] node=0x%08lx pubs=%lu rpc=%lu reply_len=%lu%s%s", (unsigned long)(ARKRTOS_BUS_LINE_NODE_ID), (unsigned long)(n_pub), (unsigned long)(n_rpc), (unsigned long)((uint32)s_line_echo_len), echo_ok ? " echo=ok" : " echo=BAD", echo_ok ? " result=ok\n" : " result=fail\n");
                 done = 1u;
             }
             else if((now - t0) >= LINE_GIVE_UP_TICKS)
             {
-                arkrtos_board_puts("[line] node=");
-                arkrtos_board_puthex(ARKRTOS_BUS_LINE_NODE_ID);
-                arkrtos_board_puts(" pubs=");
-                arkrtos_board_putu(n_pub);
-                arkrtos_board_puts(" rpc=");
-                arkrtos_board_putu(n_rpc);
-                arkrtos_board_puts(" rpc_fail=");
-                arkrtos_board_putu(s_line_rpc_fail);
-                arkrtos_board_puts(" result=fail (no reply)\n");
+                ARKRTOS_CONSOLE_PRINTF("[line] node=0x%08lx pubs=%lu rpc=%lu rpc_fail=%lu result=fail (no reply)\n", (unsigned long)(ARKRTOS_BUS_LINE_NODE_ID), (unsigned long)(n_pub), (unsigned long)(n_rpc), (unsigned long)(s_line_rpc_fail));
                 done = 1u;
             }
         }
@@ -2347,13 +2071,7 @@ static void task_bus_line(void)
         /* 应答方：两件事都发生过才打 ok，之后继续 pump（重传要靠它答）。 */
         if((reported == 0u) && (s_line_rx > 0u) && (s_line_served > 0u))
         {
-            arkrtos_board_puts("[line] node=");
-            arkrtos_board_puthex(ARKRTOS_BUS_LINE_NODE_ID);
-            arkrtos_board_puts(" rx=");
-            arkrtos_board_putu(s_line_rx);
-            arkrtos_board_puts(" served=");
-            arkrtos_board_putu(s_line_served);
-            arkrtos_board_puts(" result=ok\n");
+            ARKRTOS_CONSOLE_PRINTF("[line] node=0x%08lx rx=%lu served=%lu result=ok\n", (unsigned long)(ARKRTOS_BUS_LINE_NODE_ID), (unsigned long)(s_line_rx), (unsigned long)(s_line_served));
             reported = 1u;
         }
 #endif
@@ -2426,13 +2144,7 @@ static void task_rb_demo(void)
 
     rc = arkrtos_swap_rollback_arm(my, 0u, 1u);
     (void)arkrtos_swap_rollback_status(&st);
-    arkrtos_board_puts("[swaprb] arm rc=");
-    arkrtos_board_putu((uint32)rc);
-    arkrtos_board_puts(" task=");
-    arkrtos_board_putu((uint32)my);
-    arkrtos_board_puts(" window=");
-    arkrtos_board_putu(st.window_ticks);
-    arkrtos_board_puts("\n");
+    ARKRTOS_CONSOLE_PRINTF("[swaprb] arm rc=%lu task=%lu window=%lu\n", (unsigned long)((uint32)rc), (unsigned long)((uint32)my), (unsigned long)(st.window_ticks));
 
     /* 健康路径：边报到边等窗口过去。100ms 周期下窗口约 600 拍(300ms)，
      * 报到 8 次、每次睡 50ms 就够。 */
@@ -2442,41 +2154,28 @@ static void task_rb_demo(void)
         arkrtos_task_wait_internal(50u);
         (void)arkrtos_swap_rollback_status(&st);
     }
-    arkrtos_board_puts("[swaprb] healthy state=");
-    arkrtos_board_putu(st.state);
-    arkrtos_board_puts(" reason=");
-    arkrtos_board_putu(st.reason);
-    arkrtos_board_puts("\n");
+    ARKRTOS_CONSOLE_PRINTF("[swaprb] healthy state=%lu reason=%lu\n", (unsigned long)(st.state), (unsigned long)(st.reason));
 
     /* 失败路径：重新布防后停止报到，让违约累积到被判 FAILED。 */
     rc = arkrtos_swap_rollback_arm(my, 0u, 1u);
-    arkrtos_board_puts("[swaprb] rearm rc=");
-    arkrtos_board_putu((uint32)rc);
-    arkrtos_board_puts("\n");
+    ARKRTOS_CONSOLE_PRINTF("[swaprb] rearm rc=%lu\n", (unsigned long)((uint32)rc));
     arkrtos_task_wait_internal(200u);
     (void)arkrtos_swap_rollback_status(&st);
-    arkrtos_board_puts("[swaprb] failing state=");
-    arkrtos_board_putu(st.state);
-    arkrtos_board_puts(" misses=");
-    arkrtos_board_putu(st.misses_now);
-    arkrtos_board_puts("\n");
+    ARKRTOS_CONSOLE_PRINTF("[swaprb] failing state=%lu misses=%lu\n", (unsigned long)(st.state), (unsigned long)(st.misses_now));
 
     /* 执行回滚动作（代替 SVC 挂点）。槽里没有真实镜像，应落到 GAVE_UP。 */
     arkrtos_swap_rollback_service();
     (void)arkrtos_swap_rollback_status(&st);
-    arkrtos_board_puts("[swaprb] service state=");
-    arkrtos_board_putu(st.state);
-    arkrtos_board_puts(" last_rc=");
+    ARKRTOS_CONSOLE_PRINTF("[swaprb] service state=%lu last_rc=", (unsigned long)(st.state));
     if(st.last_rc < 0)
     {
-        arkrtos_board_puts("-");
-        arkrtos_board_putu((uint32)(0 - (int32)st.last_rc));
+        ARKRTOS_CONSOLE_PRINTF("-%lu", (unsigned long)((uint32)(0 - (int32)st.last_rc)));
     }
     else
     {
-        arkrtos_board_putu((uint32)st.last_rc);
+        ARKRTOS_CONSOLE_PRINTF("%lu", (unsigned long)((uint32)st.last_rc));
     }
-    arkrtos_board_puts("\n");
+    ARKRTOS_CONSOLE_PRINTF("\n");
 
     for(;;)
     {
@@ -2601,24 +2300,13 @@ int main(void)
     {
         int32 arc = arkrtos_smp_sched_auto_add(s_id_b1);
 
-        arkrtos_board_puts("[bal] id1=");
-        arkrtos_board_putu((uint32)s_id_b1);
-        arkrtos_board_puts(" id2=");
-        arkrtos_board_putu((uint32)s_id_b2);
-        arkrtos_board_puts("\n");
-        arkrtos_board_puts("[bal] add b1 rc=");
-        arkrtos_board_putu((uint32)arc);
-        arkrtos_board_puts("\n");
+        ARKRTOS_CONSOLE_PRINTF("[bal] id1=%lu id2=%lu\n[bal] add b1 rc=%lu\n", (unsigned long)((uint32)s_id_b1), (unsigned long)((uint32)s_id_b2), (unsigned long)((uint32)arc));
     }
     if(s_id_b2 > 0)
     {
         int32 arc = arkrtos_smp_sched_auto_add(s_id_b2);
 
-        arkrtos_board_puts("[bal] add b2 rc=");
-        arkrtos_board_putu((uint32)arc);
-        arkrtos_board_puts(" n=");
-        arkrtos_board_putu(arkrtos_smp_sched_auto_count());
-        arkrtos_board_puts("\n");
+        ARKRTOS_CONSOLE_PRINTF("[bal] add b2 rc=%lu n=%lu\n", (unsigned long)((uint32)arc), (unsigned long)(arkrtos_smp_sched_auto_count()));
     }
     #endif
 
@@ -2652,32 +2340,26 @@ int main(void)
         const void *dtb = arkrtos_board_dtb(&dtb_len);
         int32 rc = arkrtos_fdt_init(dtb, dtb_len);
 
-        arkrtos_board_puts("[fdt] blob=");
-        arkrtos_board_putu(dtb_len);
-        arkrtos_board_puts(" rc=");
+        ARKRTOS_CONSOLE_PRINTF("[fdt] blob=%lu rc=", (unsigned long)(dtb_len));
         if(rc < 0)
         {
-            arkrtos_board_puts("-");
-            arkrtos_board_putu((uint32)(0 - rc));
+            ARKRTOS_CONSOLE_PRINTF("-%lu", (unsigned long)((uint32)(0 - rc)));
         }
         else
         {
-            arkrtos_board_putu((uint32)rc);
+            ARKRTOS_CONSOLE_PRINTF("%lu", (unsigned long)((uint32)rc));
         }
         if(rc == ARKRTOS_FDT_OK)
         {
             const char *model = arkrtos_fdt_model();
 
-            arkrtos_board_puts(" model=");
-            arkrtos_board_puts((model != 0) ? model : "(none)");
-            arkrtos_board_puts(" nodes=");
-            arkrtos_board_putu(arkrtos_fdt_node_count());
+            ARKRTOS_CONSOLE_PRINTF(" model=%s nodes=%lu", (model != 0) ? model : "(none)", (unsigned long)(arkrtos_fdt_node_count()));
         }
         else
         {
-            arkrtos_board_puts(" (blob refused, tree NOT parsed)");
+            ARKRTOS_CONSOLE_PRINTF(" (blob refused, tree NOT parsed)");
         }
-        arkrtos_board_puts("\n");
+        ARKRTOS_CONSOLE_PRINTF("\n");
     }
 #endif
 
@@ -2694,17 +2376,7 @@ int main(void)
         exp.reg_base = ARKRTOS_QEMU_UART_BASE;
         exp.clock_hz = ARKRTOS_QEMU_UART_CLK;
         crc = arkrtos_console_from_fdt(&exp, &bind);
-        arkrtos_board_puts("[fdt] console path=");
-        arkrtos_board_puts((bind.path[0] != 0) ? bind.path : "(none)");
-        arkrtos_board_puts(" baud=");
-        arkrtos_board_putu(bind.baud);
-        arkrtos_board_puts(" clk=");
-        arkrtos_board_putu(bind.clock_hz);
-        arkrtos_board_puts(" reason=");
-        arkrtos_board_puts(arkrtos_console_reason(crc));
-        arkrtos_board_puts(" match=");
-        arkrtos_board_putu((crc == ARKRTOS_CONSOLE_OK) ? 1u : 0u);
-        arkrtos_board_puts("\n");
+        ARKRTOS_CONSOLE_PRINTF("[fdt] console path=%s baud=%lu clk=%lu reason=%s match=%lu\n", (bind.path[0] != 0) ? bind.path : "(none)", (unsigned long)(bind.baud), (unsigned long)(bind.clock_hz), arkrtos_console_reason(crc), (unsigned long)((crc == ARKRTOS_CONSOLE_OK) ? 1u : 0u));
     }
 #endif
 
@@ -2725,15 +2397,7 @@ int main(void)
         rexp.expect_timer_reg = 0u;
         rexp.expect_timer_hz = 0u;
         rrc = arkrtos_fdt_res_check(&rexp, &res);
-        arkrtos_board_puts("[fdt] res timebase=");
-        arkrtos_board_putu(res.timebase);
-        arkrtos_board_puts(" expect=");
-        arkrtos_board_putu(ARKRTOS_PORT_RDTIME_HZ);
-        arkrtos_board_puts(" timer=");
-        arkrtos_board_puts((res.has_timer != 0) ? res.timer_node : "(none described)");
-        arkrtos_board_puts(" rc=");
-        arkrtos_board_puts(arkrtos_fdt_res_reason(rrc));
-        arkrtos_board_puts("\n");
+        ARKRTOS_CONSOLE_PRINTF("[fdt] res timebase=%lu expect=%lu timer=%s rc=%s\n", (unsigned long)(res.timebase), (unsigned long)(ARKRTOS_PORT_RDTIME_HZ), (res.has_timer != 0) ? res.timer_node : "(none described)", arkrtos_fdt_res_reason(rrc));
     }
 #endif
 
@@ -2755,9 +2419,7 @@ int main(void)
     {
         int32 rc = arkrtos_smp_sched_task_to(s_id_w, 1u);
 
-        arkrtos_board_puts("[sched] to cpu1 rc=");
-        arkrtos_board_putu((uint32)rc);
-        arkrtos_board_puts("\n");
+        ARKRTOS_CONSOLE_PRINTF("[sched] to cpu1 rc=%lu\n", (unsigned long)((uint32)rc));
     }
 #endif
 
@@ -2802,7 +2464,7 @@ int main(void)
     s_sem = arkrtos_sem_create_internal("qemu_sem", 0);
     if(s_sem < 0)
     {
-        arkrtos_board_puts("[boot] sem_create FAILED, halted\n");
+        ARKRTOS_CONSOLE_PRINTF("[boot] sem_create FAILED, halted\n");
         for(;;)
         {
             ARKRTOS_WFI();
@@ -2815,50 +2477,22 @@ int main(void)
      * 所以这一步必须在 kernel_module_init() 之后。 */
     id_shell = arkrtos_shell_init();
 
-    arkrtos_board_puts("[boot] sem=");
-    arkrtos_board_putu((uint32)s_sem);
-    arkrtos_board_puts(" taskA=");
-    arkrtos_board_putu((uint32)id_a);
-    arkrtos_board_puts(" taskB=");
-    arkrtos_board_putu((uint32)id_b);
-    arkrtos_board_puts(" taskFS=");
-    arkrtos_board_putu((uint32)id_fs);
-    arkrtos_board_puts(" blk=");
-    arkrtos_board_putu((uint32)ARKRTOS_USE_BLK);
-    arkrtos_board_puts(" fs=");
-    arkrtos_board_putu((uint32)ARKRTOS_USE_FS);
-    arkrtos_board_puts(" vfs=");
-    arkrtos_board_putu((uint32)ARKRTOS_USE_VFS);
-    arkrtos_board_puts(" shell=");
-    arkrtos_board_putu((uint32)id_shell);
-    arkrtos_board_puts(" log=");
-    arkrtos_board_putu((uint32)ARKRTOS_USE_LOG);
+    ARKRTOS_CONSOLE_PRINTF("[boot] sem=%lu taskA=%lu taskB=%lu taskFS=%lu blk=%lu fs=%lu vfs=%lu shell=%lu log=%lu", (unsigned long)((uint32)s_sem), (unsigned long)((uint32)id_a), (unsigned long)((uint32)id_b), (unsigned long)((uint32)id_fs), (unsigned long)((uint32)ARKRTOS_USE_BLK), (unsigned long)((uint32)ARKRTOS_USE_FS), (unsigned long)((uint32)ARKRTOS_USE_VFS), (unsigned long)((uint32)id_shell), (unsigned long)((uint32)ARKRTOS_USE_LOG));
     #if ARK_EXAMPLE_PLV3_PROBE
-    arkrtos_board_puts(" taskU=");
-    arkrtos_board_putu((uint32)id_u);
+    ARKRTOS_CONSOLE_PRINTF(" taskU=%lu", (unsigned long)((uint32)id_u));
     #endif
     #if (ARKRTOS_USE_PRIV == 1)
-    arkrtos_board_puts(" app_base=");
-    arkrtos_board_puthex(ARKRTOS_QEMU_APP_BASE);
-    arkrtos_board_puts(" elf=");
-    arkrtos_board_putu((uint32)ARKRTOS_USE_ELF);
+    ARKRTOS_CONSOLE_PRINTF(" app_base=0x%08lx elf=%lu", (unsigned long)(ARKRTOS_QEMU_APP_BASE), (unsigned long)((uint32)ARKRTOS_USE_ELF));
     #endif
     #if (ARKRTOS_USE_CRASH_LOG == 1)
-    arkrtos_board_puts(" crasharea=");
-    arkrtos_board_puthex(arkrtos_crash_area_base());
-    arkrtos_board_puts(" boots=");
-    arkrtos_board_putu(arkrtos_crash_boots());
+    ARKRTOS_CONSOLE_PRINTF(" crasharea=0x%08lx boots=%lu", (unsigned long)(arkrtos_crash_area_base()), (unsigned long)(arkrtos_crash_boots()));
     #endif
-    arkrtos_board_puts(" utest=");
-    arkrtos_board_putu((uint32)ARKRTOS_USE_UTEST);
-    arkrtos_board_puts(" tick_period_us=");
-    arkrtos_board_putu(ARKRTOS_TICK_PERIOD_US);
-    arkrtos_board_puts("\n");
+    ARKRTOS_CONSOLE_PRINTF(" utest=%lu tick_period_us=%lu\n", (unsigned long)((uint32)ARKRTOS_USE_UTEST), (unsigned long)(ARKRTOS_TICK_PERIOD_US));
 
     #if ARK_EXAMPLE_PLV3_PROBE
     if(id_u < 0)
     {
-        arkrtos_board_puts("[boot] PLV3 probe task register FAILED, halted\n");
+        ARKRTOS_CONSOLE_PRINTF("[boot] PLV3 probe task register FAILED, halted\n");
         for(;;)
         {
             ARKRTOS_WFI();
@@ -2866,13 +2500,13 @@ int main(void)
     }
     #endif
     #if ((ARKRTOS_USE_PRIV == 1) && (ARKRTOS_USE_ELF == 1))
-    arkrtos_board_puts("[PRIV] PLV3 probe task skipped: ARKRTOS_USE_ELF owns "
-                       "the app window\n");
+    ARKRTOS_CONSOLE_PRINTF("[PRIV] PLV3 probe task skipped: ARKRTOS_USE_ELF owns "
+                           "the app window\n");
     #endif
 
     if((id_a < 0) || (id_b < 0) || (id_fs < 0) || (id_shell < 0))
     {
-        arkrtos_board_puts("[boot] task register FAILED, halted\n");
+        ARKRTOS_CONSOLE_PRINTF("[boot] task register FAILED, halted\n");
         for(;;)
         {
             ARKRTOS_WFI();
@@ -2885,12 +2519,9 @@ int main(void)
      *     映射在、是特权级拒绝而不是「没映射」；
      *  b) 读 App 页里的装载魔数 —— 等于定值说明 .appprobe 被 QEMU 按
      *     p_paddr 装进了 0x02000000，App 的代码真的在那里。 */
-    arkrtos_board_puts("[boot] paging on: kernel read 0x00300000=");
-    arkrtos_board_puthex(*(volatile uint32 *)(unsigned long)0x00300000u);
-    arkrtos_board_puts(" app_magic=");
-    arkrtos_board_puthex((uint32)la_app_magic);
-    arkrtos_board_puts((((uint32)la_app_magic) == 0x4C413634u) ? " (probe image loaded)\n"
-                                                             : " -> APP IMAGE NOT LOADED\n");
+    ARKRTOS_CONSOLE_PRINTF("[boot] paging on: kernel read 0x00300000=0x%08lx app_magic=0x%08lx", (unsigned long)(*(volatile uint32 *)(unsigned long)0x00300000u), (unsigned long)((uint32)la_app_magic));
+    ARKRTOS_CONSOLE_PRINTF("%s", (((uint32)la_app_magic) == 0x4C413634u) ? " (probe image loaded)\n"
+                                                                          : " -> APP IMAGE NOT LOADED\n");
     #endif
 
 #if (ARKRTOS_USE_LWIP == 1)
@@ -2901,9 +2532,7 @@ int main(void)
     {
         int32 id_lwip = arkrtos_lwip_start();
 
-        arkrtos_board_puts("[boot] lwip task=");
-        arkrtos_board_putu((uint32)id_lwip);
-        arkrtos_board_puts("\n");
+        ARKRTOS_CONSOLE_PRINTF("[boot] lwip task=%lu\n", (unsigned long)((uint32)id_lwip));
     }
 #endif
 
@@ -2913,9 +2542,7 @@ int main(void)
     {
         int32 id_net = arkrtos_net_demo_register();
 
-        arkrtos_board_puts("[boot] net task=");
-        arkrtos_board_putu((uint32)id_net);
-        arkrtos_board_puts("\n");
+        ARKRTOS_CONSOLE_PRINTF("[boot] net task=%lu\n", (unsigned long)((uint32)id_net));
     }
 #endif
 
@@ -2926,9 +2553,7 @@ int main(void)
         int32 id_line = arkrtos_task_register(task_bus_line, s_stack_line,
                                              sizeof(s_stack_line), 13u, 0u);
 
-        arkrtos_board_puts("[boot] busline task=");
-        arkrtos_board_putu((uint32)id_line);
-        arkrtos_board_puts("\n");
+        ARKRTOS_CONSOLE_PRINTF("[boot] busline task=%lu\n", (unsigned long)((uint32)id_line));
     }
 #endif
 

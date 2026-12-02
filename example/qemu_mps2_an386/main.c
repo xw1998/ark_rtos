@@ -70,23 +70,8 @@ static void task_a(void)
         uint32 ms_svc = arkrtos_get_time_ms();
         const char *p_svc = (ms_svc + 1u < ms_now || ms_now + 1u < ms_svc)
                             ? " SVC_MISMATCH" : " svc_ok";
-        int32  held = ARKRTOS_CONSOLE_LINE_BEGIN();
 
-        arkrtos_board_puts("[A] round=");
-        arkrtos_board_putu(round);
-        arkrtos_board_puts(" tick=");
-        arkrtos_board_putu(tick);
-        arkrtos_board_puts(" d_tick=");
-        arkrtos_board_putu(tick - tick_prev);
-        arkrtos_board_puts(" ms=");
-        arkrtos_board_putu(ms);
-        arkrtos_board_puts(" d_ms=");
-        arkrtos_board_putu(ms - ms_prev);
-        arkrtos_board_puts(" ms_svc=");
-        arkrtos_board_putu(ms_svc);
-        arkrtos_board_puts(p_svc);
-        arkrtos_board_puts("\n");
-        ARKRTOS_CONSOLE_LINE_END(held);
+        ARKRTOS_CONSOLE_PRINTF("[A] round=%lu tick=%lu d_tick=%lu ms=%lu d_ms=%lu ms_svc=%lu%s\n", (unsigned long)(round), (unsigned long)(tick), (unsigned long)(tick - tick_prev), (unsigned long)(ms), (unsigned long)(ms - ms_prev), (unsigned long)(ms_svc), p_svc);
 
         tick_prev = tick;
         ms_prev   = ms;
@@ -115,14 +100,8 @@ static void task_b(void)
             round++;
             s_b_rounds++;
 
-            int32 held = ARKRTOS_CONSOLE_LINE_BEGIN();
 
-            arkrtos_board_puts("[B] woke, round=");
-            arkrtos_board_putu(round);
-            arkrtos_board_puts(" tick=");
-            arkrtos_board_putu(arkrtos_kernel_get_tick());
-            arkrtos_board_puts("\n");
-            ARKRTOS_CONSOLE_LINE_END(held);
+            ARKRTOS_CONSOLE_PRINTF("[B] woke, round=%lu tick=%lu\n", (unsigned long)(round), (unsigned long)(arkrtos_kernel_get_tick()));
         }
     }
 }
@@ -181,18 +160,7 @@ int main(void)
 
     s_sem = arkrtos_sem_create_internal("mps2", 0);
 
-    arkrtos_board_puts("\n[ark] mps2-an386 cortex-m4 bring-up\n");
-    arkrtos_board_puts("[ark] task_a=");
-    arkrtos_board_putu((uint32)id_a);
-    arkrtos_board_puts(" task_b=");
-    arkrtos_board_putu((uint32)id_b);
-    arkrtos_board_puts(" sem=");
-    arkrtos_board_putu((uint32)s_sem);
-    arkrtos_board_puts(" sysclk=");
-    arkrtos_board_putu(arkrtos_port_get_system_clock());
-    arkrtos_board_puts(" tick_us=");
-    arkrtos_board_putu(ARKRTOS_TICK_PERIOD_US);
-    arkrtos_board_puts("\n");
+    ARKRTOS_CONSOLE_PRINTF("\n[ark] mps2-an386 cortex-m4 bring-up\n[ark] task_a=%lu task_b=%lu sem=%lu sysclk=%lu tick_us=%lu\n", (unsigned long)((uint32)id_a), (unsigned long)((uint32)id_b), (unsigned long)((uint32)s_sem), (unsigned long)(arkrtos_port_get_system_clock()), (unsigned long)(ARKRTOS_TICK_PERIOD_US));
 
     arkrtos_start_idle();
 

@@ -169,10 +169,22 @@ void arkrtos_port_dmb(void)
 {
 }
 
+/* 整行写口走板级出口：宿主把它接到同一个 g_out 上，于是「这一行究竟怎么
+ * 出去的」在断言里和走设备层的日志行完全一样可读。 */
+void arkrtos_board_putc(char c)
+{
+    if(g_out_len + 1 < OUT_MAX)
+    {
+        g_out[g_out_len++] = c;
+        g_out[g_out_len] = '\0';
+    }
+}
+
 /* 控制台整行锁现在会顺手压住任务切换（arkrtos_log.c 的 arkrtos_console_pin），
  * 所以日志这个被测单元开始依赖调度器锁的三个入口。宿主用例只关心「锁被拿了、
  * 被放了」，用最小替身记次数而不是搬进整个调度器：真要调度请走 task 的门禁。 */
 volatile uint32 arkrtos_interrupt_nest = 0u;
+int32 arkrtos_current_task_id = 11;   /* 控制台锁按它认持有者 */
 static int g_sched_lock_calls = 0;
 static int g_sched_relax_calls = 0;
 
@@ -403,6 +415,73 @@ static void test_console_lock(void)
     g_cas_fail_budget = 0ul;
 }
 
+/* 整行写口：一行 = 一次取锁 = 一次压调度器。这条断言是「别人插不进来」的
+ * 可测形式——多段裸写各取一次锁，中间就有缝；这里必须只有一次。 */
+static void test_console_puts(void)
+{
+    int pin0;
+    int relax0;
+
+    reset_all();
+    g_open_ret = 7;
+    arkrtos_log_init();
+
+    pin0   = g_sched_lock_calls;
+    relax0 = g_sched_relax_calls;
+
+    ck_eq_u((unsigned long)(int32)arkrtos_console_puts("[a] k=1 t=0002abcd\n"),
+            19ul, "puts reports the bytes it handed to the board");
+    ck_str(g_out, "[a] k=1 t=0002abcd\n", "the whole line left in one piece");
+    ck(g_sched_lock_calls == pin0 + 1,
+       "and it took the console lock exactly once for the whole line");
+    ck(g_sched_relax_calls == relax0 + 1, "releasing the line relaxes the scheduler once");
+
+    /* 同一个上下文重入：整行写口可以出现在已经持锁的复合输出里，不会自旋
+     * 满预算、也不会把「一直忙」记到计数器上。 */
+    {
+        int    cas0;
+        int    pin1;
+        int    relax1;
+        uint32 busy1;
+
+        reset_all();
+        g_open_ret = 7;
+        arkrtos_log_init();
+        pin1   = g_sched_lock_calls;
+        relax1 = g_sched_relax_calls;
+        busy1  = arkrtos_console_busy_count();
+        cas0   = g_cas_calls;
+
+        ck_eq_u((unsigned long)(int32)arkrtos_console_lock(), 1ul, "outer lock taken");
+        ck_eq_u((unsigned long)(int32)arkrtos_console_lock(), 1ul,
+                "the same task may take it again");
+        ck(g_cas_calls == cas0 + 1,
+           "and the re-entry does not fight for the same lock (one CAS only)");
+        ck(g_sched_lock_calls == pin1 + 1, "the scheduler was pinned once, not twice");
+        (void)arkrtos_console_write((const uint8 *)"Q", 1u);
+        ck_eq_u((unsigned long)arkrtos_console_busy_count() - (unsigned long)busy1, 0ul,
+                "a nested writer inside the region does not look like contention");
+        arkrtos_console_unlock();
+        (void)arkrtos_console_write((const uint8 *)"R", 1u);
+        arkrtos_console_unlock();
+        ck_eq_u((unsigned long)g_sched_relax_calls - (unsigned long)relax1, 1ul,
+                "the scheduler is relaxed once, at the outermost release");
+
+        /* 换一个任务来抢：这才是真的「被占着」，而且它拿不到 */
+        arkrtos_current_task_id = 12;
+        ck_eq_u((unsigned long)(int32)arkrtos_console_lock(), 1ul,
+                "another task takes the free console");
+        arkrtos_console_unlock();
+        arkrtos_current_task_id = 11;
+    }
+
+    reset_all();
+    ck_eq_u((unsigned long)(int32)arkrtos_console_puts(0),
+            (unsigned long)(uint32)ARKRTOS_LOG_ERR_PARAM,
+            "a null line is refused, not dereferenced");
+    ck_eq_u((unsigned long)g_out_len, 0ul, "and nothing is written");
+}
+
 /* 字节日志：管道一直满时，等满预算后丢字节并计数，返回值仍是请求的长度。 */
 static void test_tx_drop(void)
 {
@@ -555,6 +634,7 @@ int main(void)
     test_emit_format();
     test_emit_filter();
     test_console_lock();
+    test_console_puts();
     test_tx_drop();
     test_svc();
 #endif

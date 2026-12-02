@@ -38,6 +38,7 @@
  * 那条规则管的是内核 API，板级头属于 port，按 port 的节奏走。 */
 extern "C" {
 #include "arkrtos_board.h"
+#include "arkrtos_log.h"    /* 整行写口：一行 = 一次调用 */
 }
 
 /* ------------------------------------------------------------------------- */
@@ -115,22 +116,14 @@ extern "C" int32 arkrtos_cpp_demo_run(void)
     int32  ran;
 
     /* --- 1. 全局构造器 ------------------------------------------------- */
-    arkrtos_board_puts("[cpp] ctor-runs=");
-    arkrtos_board_putu(s_ctor_runs);
-    arkrtos_board_puts(" tag=");
-    arkrtos_board_puthex(g_global_probe.tag());
-    arkrtos_board_puts("\n");
+    ARKRTOS_CONSOLE_PRINTF("[cpp] ctor-runs=%lu tag=0x%08lx\n", (unsigned long)(s_ctor_runs), (unsigned long)(g_global_probe.tag()));
 
     /* --- 2. 虚调用 ----------------------------------------------------- */
     {
         Rect r(6u, 7u);
         Shape *ps = &r;
 
-        arkrtos_board_puts("[cpp] vcall area=");
-        arkrtos_board_putu(ps->area());
-        arkrtos_board_puts(" kind=");
-        arkrtos_board_putu(ps->kind());
-        arkrtos_board_puts("\n");
+        ARKRTOS_CONSOLE_PRINTF("[cpp] vcall area=%lu kind=%lu\n", (unsigned long)(ps->area()), (unsigned long)(ps->kind()));
     }
 
     /* --- 3. 函数内静态对象 --------------------------------------------- */
@@ -138,45 +131,23 @@ extern "C" int32 arkrtos_cpp_demo_run(void)
         uint32 a = guarded_area();
         uint32 b = guarded_area();
 
-        arkrtos_board_puts("[cpp] guarded area=");
-        arkrtos_board_putu(a + b);
-        arkrtos_board_puts(" calls=");
-        arkrtos_board_putu(s_guarded_calls);
-        arkrtos_board_puts("\n");
+        ARKRTOS_CONSOLE_PRINTF("[cpp] guarded area=%lu calls=%lu\n", (unsigned long)(a + b), (unsigned long)(s_guarded_calls));
     }
 
     /* --- 4. new / delete ----------------------------------------------- */
     rc = arkrtos_cpp_heap_info(&total, &used_before, &max_before);
-    arkrtos_board_puts("[cpp] heap rc=");
-    arkrtos_board_putu((rc == ARKRTOS_CPP_OK) ? 1u : 0u);
-    arkrtos_board_puts(" total=");
-    arkrtos_board_putu(total);
-    arkrtos_board_puts(" used=");
-    arkrtos_board_putu(used_before);
-    arkrtos_board_puts(" maxfree=");
-    arkrtos_board_putu(max_before);
-    arkrtos_board_puts("\n");
+    ARKRTOS_CONSOLE_PRINTF("[cpp] heap rc=%lu total=%lu used=%lu maxfree=%lu\n", (unsigned long)((rc == ARKRTOS_CPP_OK) ? 1u : 0u), (unsigned long)(total), (unsigned long)(used_before), (unsigned long)(max_before));
 
     {
         Rect *p = new Rect(6u, 7u);
 
         ok = (p != 0) ? 1u : 0u;
         (void)arkrtos_cpp_heap_info(&total, &used_after, &max_after);
-        arkrtos_board_puts("[cpp] new ok=");
-        arkrtos_board_putu(ok);
-        arkrtos_board_puts(" area=");
-        arkrtos_board_putu((p != 0) ? p->area() : 0u);
-        arkrtos_board_puts(" used=");
-        arkrtos_board_putu(used_after);
-        arkrtos_board_puts("\n");
+        ARKRTOS_CONSOLE_PRINTF("[cpp] new ok=%lu area=%lu used=%lu\n", (unsigned long)(ok), (unsigned long)((p != 0) ? p->area() : 0u), (unsigned long)(used_after));
 
         delete p;
         (void)arkrtos_cpp_heap_info(&total, &used_freed, &max_freed);
-        arkrtos_board_puts("[cpp] delete used=");
-        arkrtos_board_putu(used_freed);
-        arkrtos_board_puts(" maxfree=");
-        arkrtos_board_putu(max_freed);
-        arkrtos_board_puts("\n");
+        ARKRTOS_CONSOLE_PRINTF("[cpp] delete used=%lu maxfree=%lu\n", (unsigned long)(used_freed), (unsigned long)(max_freed));
     }
 
     /* --- 4b. new[] / delete[] ------------------------------------------ */
@@ -197,34 +168,24 @@ extern "C" int32 arkrtos_cpp_demo_run(void)
                 sum = sum + arr[i];
             }
 
-            arkrtos_board_puts("[cpp] newarr sum=");
-            arkrtos_board_putu(sum);
-            arkrtos_board_puts("\n");
+            ARKRTOS_CONSOLE_PRINTF("[cpp] newarr sum=%lu\n", (unsigned long)(sum));
         }
         else
         {
-            arkrtos_board_puts("[cpp] newarr ok=0\n");
+            ARKRTOS_CONSOLE_PRINTF("[cpp] newarr ok=0\n");
         }
 
         delete[] arr;
     }
 
     /* --- 5. atexit 表 -------------------------------------------------- */
-    arkrtos_board_puts("[cpp] atexit pending=");
-    arkrtos_board_putu(arkrtos_cpp_atexit_pending());
-    arkrtos_board_puts("\n");
+    ARKRTOS_CONSOLE_PRINTF("[cpp] atexit pending=%lu\n", (unsigned long)(arkrtos_cpp_atexit_pending()));
 
     /* run_atexit 的返回值是**实际跑掉的条数**，不是 OK/ERR —— 登记过两条
      * 就得看到 2，看到 0 说明表是空的（或者登记根本没发生）。 */
     ran = arkrtos_cpp_run_atexit();
-    arkrtos_board_puts("[cpp] atexit ran=");
-    arkrtos_board_putu((ran > 0) ? (uint32)ran : 0u);
-    arkrtos_board_puts(" pending=");
-    arkrtos_board_putu(arkrtos_cpp_atexit_pending());
-    arkrtos_board_puts(" dtor-runs=");
-    arkrtos_board_putu(s_dtor_runs);
-    arkrtos_board_puts("\n");
+    ARKRTOS_CONSOLE_PRINTF("[cpp] atexit ran=%lu pending=%lu dtor-runs=%lu\n", (unsigned long)((ran > 0) ? (uint32)ran : 0u), (unsigned long)(arkrtos_cpp_atexit_pending()), (unsigned long)(s_dtor_runs));
 
-    arkrtos_board_puts("[cpp] done\n");
+    ARKRTOS_CONSOLE_PRINTF("[cpp] done\n");
     return ARKRTOS_CPP_OK;
 }

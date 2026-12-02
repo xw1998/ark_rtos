@@ -68,7 +68,7 @@
 - [kernelsrc/include/arkrtos_layout_def.h](#kernelsrcincludearkrtos_layout_defh)（2 项）
 - [kernelsrc/include/arkrtos_linux_abi.h](#kernelsrcincludearkrtos_linux_abih)（8 项）
 - [kernelsrc/include/arkrtos_loader.h](#kernelsrcincludearkrtos_loaderh)（33 项）
-- [kernelsrc/include/arkrtos_log.h](#kernelsrcincludearkrtos_logh)（18 项）
+- [kernelsrc/include/arkrtos_log.h](#kernelsrcincludearkrtos_logh)（19 项）
 - [kernelsrc/include/arkrtos_mempool.h](#kernelsrcincludearkrtos_mempoolh)（13 项）
 - [kernelsrc/include/arkrtos_mini.h](#kernelsrcincludearkrtos_minih)（20 项）
 - [kernelsrc/include/arkrtos_modld.h](#kernelsrcincludearkrtos_modldh)（8 项）
@@ -8616,6 +8616,20 @@ ARKRTOS_USE_LOG=0 时锁退化为「没拿到」，宏照常展开，调用方�
 
 **Release a line taken by ARKRTOS_CONSOLE_LINE_BEGIN()**
 - `held`：ARKRTOS_CONSOLE_LINE_BEGIN() 的返回值
+
+### `int32  arkrtos_console_puts(const char *s);`
+
+```c
+int32  arkrtos_console_puts(const char *s);
+```
+
+**写出一整行（取一次控制台锁，整串交给板级出口）**
+「一行 = 一次调用」的推荐写口。与 arkrtos_board_puts() 的区别只有
+一点：整串在锁内写完，别人插不进来。示例里的心跳行、报告行都应
+走这个入口（或下面的 ARKRTOS_CONSOLE_PRINTF），而不是几次 board
+裸写自己拼。
+- `s`：NUL 结尾的字符串；板级出口负责 '\n' -> "\r\n"
+**返回**：写出的字符数；参数为空返回 ARKRTOS_LOG_ERR_PARAM
 
 ### `uint32 arkrtos_console_busy_count(void);`
 
