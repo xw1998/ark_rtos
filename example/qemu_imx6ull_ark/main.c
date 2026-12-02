@@ -430,14 +430,18 @@ static void task_f(void)
             /* 用户态读内核 .data：按任务页表下必 DABT，far == 下面的地址。 */
             (void)*(volatile uint32 *)((unsigned long)pg->kmark);
 
-            /* 没 fault = 隔离没开：只读页那趟写也会静默成功，跳过它，
-             * 但仍走到 udf，保留一次 UNDEF 回收的诚实读数。 */
+            /* 没 fault = 本档没有按任务页表（例如分页后端 LX=1）：用户页
+             * 与内核 RAM 都是 PL0 可读写，隔离这件事根本没生效。后面两趟
+             * （写只读页、udf）在这里都拿不到「越权被拒」的读数，只会平白
+             * 制造一条 [A7 FAULT] —— 而 Linux 可执行文件档的门禁把「出现
+             * 用户态故障」当红线（那一档不许有故障恢复路径被触发）。所以
+             * 如实停在一条「本档没隔离」上，直接进常驻段。 */
             p = pg->line;
             p = u_puts(p, "[F] no fault on kmark read (isolation off)\n");
             *p = '\0';
             u_flush(pg);
-            pg->pass = 2u;
-            continue;
+            pg->pass = 4u;
+            break;
         }
 
         if(pg->pass == 1u) /* 被「读内核标记」的 DABT 回收后从入口重跑 */

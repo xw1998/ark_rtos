@@ -304,8 +304,10 @@ def judge_priv(text):
        里根本没人写过，那样的 `[V] ok` 是空判。`fpu on=0` 时这两组行都不许出现。
 
     MMU 没打开（`mmu on=0`）时第 2 组按「不隔离」的诚实读数判：必须有且仅有一条
-    `[F] no fault on kmark read (isolation off)`、不得出现只读页那趟的行，故障
-    只有 UNDEF 一条。这样两档各自判各自的结论，不会把「没开」当成「开了」。
+    `[F] no fault on kmark read (isolation off)`、不得出现只读页那趟的行，也不许
+    出现任何 `[A7 FAULT]` —— 后两趟踩雷（写只读页、udf 回收）的前提是「越权会
+    被拒」，不隔离时它们只会白造故障，而 Linux 可执行文件档正是拿「本档没有
+    用户态故障」当红线。这样两档各自判各自的结论，不会把「没开」当成「开了」。
     """
     problems = judge(text)
     tag = "user-task: "
@@ -424,12 +426,12 @@ def judge_priv(text):
         if faults != sorted(faults):
             problems.append(tag + "[K] faults 计数倒退：%s（回收计数被清零）"
                             % faults[:8])
-        want_faults = 3 if mmu_on else 1
+        want_faults = 3 if mmu_on else 0
         if faults[-1] != want_faults:
             problems.append(tag + "[K] faults 终值 %d != %d（%s）"
                             % (faults[-1], want_faults,
                                "DABT+DABT+UNDEF 三次回收" if mmu_on
-                               else "只有 UNDEF 一次"))
+                               else "不隔离档一次都不许造故障"))
         if fpass[-1] != 4:
             problems.append(tag + "[K] f_pass=%d（应在 4 = 三趟踩雷跑完并常驻）"
                             % fpass[-1])
@@ -445,9 +447,10 @@ def judge_priv(text):
     if ro_lines != want_ro:
         problems.append(tag + "`[F] pass=2 ro` 出现 %d 次 != %d"
                         % (ro_lines, want_ro))
-    if text.count("[F] pass=3 udf") != 1:
-        problems.append(tag + "`[F] pass=3 udf` 出现 %d 次 != 1"
-                        % text.count("[F] pass=3 udf"))
+    want_udf = 1 if mmu_on else 0
+    if text.count("[F] pass=3 udf") != want_udf:
+        problems.append(tag + "`[F] pass=3 udf` 出现 %d 次 != %d"
+                        % (text.count("[F] pass=3 udf"), want_udf))
     alive = len(re.findall(r"\[F\] alive pass=4", text))
     if alive < MIN_F_ALIVE:
         problems.append(tag + "[F] alive pass=4 只有 %d 行 < %d（回收后任务没在跑）"
@@ -460,7 +463,7 @@ def judge_priv(text):
     faults = re.findall(r"\[A7 FAULT\] task=(\d+) kind=(\d+) pc=" + _hx +
                         r" psr=" + _hx + r" lr=" + _hx + r" usp=" + _hx +
                         r"(?: fsr=" + _hx + r" far=" + _hx + r")?", text)
-    want_kinds = ["4", "4", "1"] if mmu_on else ["1"]
+    want_kinds = ["4", "4", "1"] if mmu_on else []
     if len(faults) != len(want_kinds):
         problems.append(tag + "[A7 FAULT] 行数为 %d != %d（少了 = 故障被当致命停机，"
                               "多了 = 任务在无限重启）" % (len(faults), len(want_kinds)))
@@ -470,9 +473,9 @@ def judge_priv(text):
             problems.append(tag + "[A7 FAULT] kind 序列 %s != %s（%s）"
                             % (kinds, want_kinds,
                                "应先 DABT(4)、再 DABT(4)、最后 UNDEF(1)"
-                               if mmu_on else "只应 UNDEF(1)"))
+                               if mmu_on else "不隔离档一次都不许有"))
         tids = set(f[0] for f in faults)
-        if len(tids) != 1:
+        if faults and len(tids) != 1:
             problems.append(tag + "[A7 FAULT] 故障来自多个任务 %s（不是同一个用例）"
                             % sorted(tids))
         for f in faults:
@@ -609,7 +612,7 @@ def _synthetic_priv(u_rounds=8, ms_base=12, drop_u=False, drop_k=False,
             ro_page if ro_page is not None else 0x809F2000)
         kinds = fault_kinds if fault_kinds is not None else [4, 4, 1]
     else:
-        kinds = fault_kinds if fault_kinds is not None else [1]
+        kinds = fault_kinds if fault_kinds is not None else []
     want_faults = len(kinds)
     if final_faults is None:
         final_faults = want_faults
@@ -652,7 +655,7 @@ def _synthetic_priv(u_rounds=8, ms_base=12, drop_u=False, drop_k=False,
             order.insert(pos + j, ("ro", ln))
     for _ in range(enter_lines):
         order.insert(0, ("enter", "[F] enter pass=1"))
-    for _ in range(udf_lines if len(kinds) > 1 or not mmu_on else 0):
+    for _ in range(udf_lines if mmu_on else 0):
         order.append(("udf", "[F] pass=3 udf"))
     if recover_failed:
         order.append(("pfail", "[A7 FAULT] recover failed"))

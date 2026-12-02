@@ -6405,7 +6405,11 @@ Reading it line by line:
 4. exactly one `[F] enter pass=1`, one `[F] pass=2 udf`, at least 2 `[F] alive pass=3`;
    with page tables on, `no fault on kmark read` must not appear;
 5. when the MMU is off (`mmu on=0`) the "no isolation" reading is judged honestly:
-   exactly one `no fault on kmark read`, one UNDEF `[A7 FAULT]`, final `faults` = 1.
+   exactly one `no fault on kmark read`, and no `[A7 FAULT]` at all (final `faults` = 0).
+   The last two tripwires (writing the read-only page, the `udf` recovery) only make
+   sense when the access is actually refused; without isolation they would just
+   fabricate faults, and the Linux-executable gate treats "a user fault appeared" as a
+   red line.
 
 Self-check (`self_check()`) gains 25 degradations: missing banner, unaligned/duplicate/
 out-of-pool user page, out-of-range `kmark`, missing `[K]`, stalled `svc_u`, watermark

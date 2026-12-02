@@ -10541,8 +10541,10 @@ SVC 进内核，但**它照样能读写整个物理空间**：本档（`example/
 4. `[F] enter pass=1` 与 `[F] pass=2 udf` 各恰好 1 条、`[F] alive pass=3` ≥ 2 条；
    页表开着时不许出现 `no fault on kmark read`；
 5. MMU 没开（`mmu on=0`）时按「不隔离」的诚实读数判：`no fault on kmark read`
-   恰好 1 条、`[A7 FAULT]` 只有 1 条 UNDEF、`faults` 终值 = 1。
-   两档各判各的结论，不会把「没开」当「开了」。
+   恰好 1 条、`[A7 FAULT]` 一条都不许有、`faults` 终值 = 0。后两趟踩雷（写只读
+   页、udf 回收）的前提是「越权会被拒」，不隔离时它们只会白造故障 —— Linux
+   可执行文件档正是拿「本档没有用户态故障」当红线。两档各判各的结论，不会把
+   「没开」当「开了」。
 
 自检（`self_check()`）新增 25 类退化：缺横幅、用户页未对齐/同一页/越池、`kmark`
 越界、缺 `[K]`、`svc_u` 停滞、水位线为 0/顶满、`faults` 终值不足、缺 DABT、
@@ -11873,8 +11875,15 @@ GICv2 的 SGI 位在 `GICD_ISENABLER0/ICENABLER0[15:0]` 是 **RAO/WI** —— �
 
 只读页是 `.userram` 里的独立 4 KB（`s_ro_page[]`），magic 由内核在起调度前写入。
 若按任务页表没开（`mmu on=0`），第一趟读不 fault，任务打印
-`[F] no fault on kmark read (isolation off)` 后**跳过**只读页那趟写（内核表下它
-对 PL0 可写，写了也静默成功），直接走 udf —— 两档各判各的结论。
+`[F] no fault on kmark read (isolation off)` 后**跳过**后面两趟（只读页那趟写与
+udf 回收：前者在内核表下对 PL0 可写、写了也静默成功，后者只是白造一条
+`[A7 FAULT]`），直接把趟号定格 4 进常驻段 —— 两档各判各的结论。
+
+为什么非隔离档连 udf 都不做：Linux 可执行文件档（`LX=1`，`PRIV=1` 带
+`UFAULT=1` 但 `PAGING=1` 把 `MMU` 顶成 0）把「出现用户态故障」当红线。夹具若在
+那一档造故障，`imx6ul-linux` 会红在「故障恢复路径被触发」上，而那一档要证的
+是「装载 → 用户态 svc → 退出码回收」这条链路。2026-12-02 全量门禁就是这么红的
+（`131 passed, 1 failed`），修法即本条。
 
 ### 28.4 实测读数（2026-12-02，45 s，PRIV=1 MMU=1，`-icount shift=auto`）
 
@@ -11889,6 +11898,11 @@ GICv2 的 SGI 位在 `GICD_ISENABLER0/ICENABLER0[15:0]` 是 **RAO/WI** —— �
 [F] alive pass=4
 [K] svc_user=8 svc_u=3 tstk_u=496 svc_f=5 tstk_f=496 faults=3 f_pass=3 u_round=1
 ```
+
+（上面这份实测里 `f_pass=3`：当时 `task_f` 在 `break` 前没把趟号定格，修法是
+`break` 之后、常驻循环之前写 `pg->pass = 4u;`。修正后同一档实测为
+`f_pass=4`，门禁判 `fpass[-1] == 4`。原样留着这段读数是为了让「为什么要有那一
+行」有据可查。```
 
 逐条读：
 
