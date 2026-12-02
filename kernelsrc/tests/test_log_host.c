@@ -181,8 +181,9 @@ void arkrtos_sched_lock_internal(void)
     g_sched_lock_calls++;
 }
 
-void arkrtos_sched_unlock_internal(void)
+uint32 arkrtos_sched_unlock_internal(void)
 {
+    return 0u;
 }
 
 void arkrtos_sched_relax_internal(void)
@@ -391,11 +392,13 @@ static void test_console_lock(void)
 
     /* 锁一直被占：等满预算后放弃，但记住这一次放弃，且调用方仍然写 */
     g_cas_fail_budget = 1000000ul;
+    /* 中间 console_write 也取过一次锁，所以再取一次基线，只看这一次放弃有没有压。 */
+    pin0 = g_sched_lock_calls;
     ck_eq_u((unsigned long)(int32)arkrtos_console_lock(), 0ul,
             "a lock held for the whole budget is given up on");
     ck_eq_u((unsigned long)arkrtos_console_busy_count(), 1ul,
             "and the give-up is counted");
-    ck(g_sched_lock_calls == pin0 + 2,
+    ck(g_sched_lock_calls == pin0,
        "a give-up does not pin (there was nothing to hold)");
     g_cas_fail_budget = 0ul;
 }
