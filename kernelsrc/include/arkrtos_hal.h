@@ -615,7 +615,12 @@ void arkrtos_board_puts(const char *s);
 void arkrtos_board_putu(uint32 value);
 
 /**
-* @brief 以十六进制发送一个无符号整数（不带 0x 前缀，定宽 8 位）
+* @brief 以十六进制发送一个无符号整数
+* @details 契约（2026-12-02 统一，各板原先三种写法）：
+*          输出恰好 10 个字符 —— "0x" + 8 位定宽**小写**十六进制，
+*          不抑制前导零。与 printf("%08x") 同形，只是多了 0x 前缀：
+*          串口读数里地址、掩码、错误码必须与十进制一眼可分。
+*          零填满 8 位是为了列对齐与定宽判据（门禁按行首解析）。
 */
 void arkrtos_board_puthex(uint32 value);
 

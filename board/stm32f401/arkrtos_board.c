@@ -97,6 +97,22 @@ void arkrtos_board_putu(uint32 value)
     }
 }
 
+void arkrtos_board_puthex(uint32 value)
+{
+    /* 契约见 arkrtos_hal.h：0x 前缀 + 定宽 8 位小写十六进制。
+     * 与 printf 的 %08x 同形，多一个 0x —— 串口读数里地址/掩码必须与
+     * 十进制一眼可分。（历史：imx6ull_100ask / qemu_mps2_an386 曾是不带
+     * 0x 的大写，LA64/LA32/RV32 是带 0x 的小写，STM32 三块板没有实现。） */
+    static const char hex[] = "0123456789abcdef";
+    int32 shift;
+
+    arkrtos_board_puts("0x");
+    for(shift = 28; shift >= 0; shift -= 4)
+    {
+        arkrtos_board_putc(hex[(value >> (uint32)shift) & 0xFu]);
+    }
+}
+
 /* ============================================================
  * 板级初始化 - 实现 port 层板级接口
  * ============================================================ */

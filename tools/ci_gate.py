@@ -1787,6 +1787,36 @@ def check_hw_decoupling():
     else:
         fail("hw-decoupling", txt[-320:])
 
+def check_puthex():
+    """板级十六进制出口：八块板同一契约，且同一份可执行行为。
+
+    `arkrtos_board_puthex()` 在 `arkrtos_hal.h` 里只有一个契约，但历史上八块板
+    写了三种：LA64/LA32/RV32 是 `0x` + 小写；imx6ull/mps2 是**无** 0x + 大写；
+    STM32 三块板根本没有实现。后果是同一行读数在不同板上长得不一样，而门禁按
+    行首解析——换个板子就得改判据，这正是多架构移植最不该有的耦合。
+
+    契约现在钉死：「0x」+ 8 位定宽小写。tools/puthex_gate.py 的四条判据：
+      A. 八块板都有实现，且函数体是小写表 + 先输出 0x + shift 28..0 步 4，
+         不含前导零抑制（那是「看起来能跑」但非定宽）；
+      B. 把每块板的**真实函数体**从源码切出来，配 putc/puts 桩编到宿主上
+         真跑，对 0/1/0xABCDEF12/0xFFFFFFFF/0x0000BEEF 逐字符对 `0x%08x`
+         —— 静态 grep 只能证明「像」，这一条证明「是」；
+      C. 六种坏样式（大写表 / 缺 0x / 抑制前导零 / 7 位 / 写死常量 /
+         函数缺失）必须全判红，防的是「检查器自己写瞎了还全绿」。
+    故意的取舍：不新增公共实现文件。八块板各持一份是刻意的——`putc` 是硬件
+    点，格式逻辑跟着它走，板级文件单独拿出来就能编译，不依赖内核对控制台的
+    任何假设；代价是八份文本必须一致，所以用这道门禁钉住。
+    """
+    r = _run_check([sys.executable, os.path.join("tools", "puthex_gate.py")])
+    txt = ((r.stdout or "") + (r.stderr or "")).strip()
+    if r.returncode == 0 and "PUTHEX-GATE OK" in txt:
+        ok("puthex",
+           "8 boards share one contract (0x + 8 lowercase nibbles); each "
+           "board's own implementation executed on the host + 6/6 bad shapes "
+           "refused")
+    else:
+        fail("puthex", txt[-320:])
+
 ARMGCC_DIR_DEFAULT = "D:/env/tools/gnu_gcc/arm_gcc/bin"
 
 def _find_armgcc():
@@ -6851,6 +6881,7 @@ CHECK_TABLE = (
     ("imx6ul-linux", check_arm_a7_linux),
     ("ldrv", check_ldrv),
     ("hw-decoupling", check_hw_decoupling),
+    ("puthex", check_puthex),
     ("imx6ul-lxabi", check_arm_a7_lxabi),
     ("seccheck", check_seccheck_syntax),
     ("sign-host", check_sign_host),

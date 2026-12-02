@@ -6981,6 +6981,11 @@ Conversion discipline:
 **`puthex` semantics differ per board: byte-exact preservation this round, no
 opportunistic unification**
 
+> **Superseded (2026-12-02)**: all eight boards now follow "`0x` + 8 fixed-width
+> lowercase" and `tools/puthex_gate.py` holds them. The table and the "filed as a
+> new backlog item" text below are the readings of that round, kept as history;
+> the current contract is §21.14.
+
 The contract in `kernelsrc/include/arkrtos_hal.h` is "hexadecimal, **no 0x prefix**,
 fixed width 8". Reality:
 
@@ -7087,6 +7092,91 @@ codes at certain scheduling points**. A flight-grade readout channel cannot rely
 on luck: every window where "the task is runnable but the ledger is not yet
 written" must be closed by a critical section, never papered over by longer
 waits or reruns.
+
+### 21.14 One contract for the board-level hex outlet (2026-12-02)
+
+**Symptom**: the same `arkrtos_board_puthex()` was written three different ways
+across eight boards.
+
+| Board | Implementation at the time | Shape on the wire |
+| --- | --- | --- |
+| `qemu_loongarch64` / `la32_generic` / `qemu_riscv32` | `puts("0x")` + lowercase table | `0x00000120` |
+| `imx6ull_100ask` / `qemu_mps2_an386` | no prefix + uppercase table | `0000012A` |
+| `stm32f401` / `stm32f427` / `stm32h743` | **no implementation at all** | missing symbol at link time |
+
+This was not a style question. (1) The gates parse console readings by line
+prefix, so a different board means a different assertion -- exactly the coupling
+a multi-arch RTOS must not have. (2) The same diagnostic code looked different on
+different boards, so an operations script written against "the reading format"
+works only sometimes. (3) Three STM32 boards had no implementation, i.e. the
+HAL contract lived only in a header with nothing proving it had ever been
+executed. The previous round preserved each board's shape byte for byte so the
+row-buffer migration stayed attributable, and filed the unification as debt;
+this round clears it.
+
+**Contract** (`kernelsrc/include/arkrtos_hal.h`, now fixed):
+exactly 10 characters -- `"0x"` + 8 fixed-width **lowercase** hex digits,
+**no leading-zero suppression**. Same shape as `printf("%08x")` plus the `0x`:
+addresses, masks and error codes on the console must be distinguishable from
+decimal at a glance, and fixed-width matters to line-prefix parsers.
+
+**Why "with 0x" rather than "without"**: the three QEMU boards and every
+historical reading (`FATAL estat=0x... ecode=0x...`, `uart=0x...`) already had
+that shape. Removing the prefix would make hundreds of recorded evidence lines
+disagree with current output -- either rewriting evidence or annotating every
+sample, both far more expensive than touching two boards. The other direction
+touches only `imx6ull_100ask` and `qemu_mps2_an386`, whose `puthex` has **no
+call site on a normal path** (fault reporting only), so the visible surface is
+zero.
+
+**Why not factor out a shared implementation**: `putc` is the only hardware
+point; format logic travels with it, so each board `.c` compiles and runs on its
+own with just its `putc/puts`. Moving the 8-line formatter into a kernel file
+would make every board file depend on "the kernel also compiled thatTU" -- eight
+Makefiles / `sources.mk` (including Keil projects) would need the new file. That
+is eight build couplings for eight lines of formatting. The price of duplication
+is that the eight texts must agree, so a gate holds them.
+
+**Gate**: `tools/puthex_gate.py`, registered in `ci_gate` as `puthex`.
+
+1. **Static (A)**: all eight boards define `arkrtos_board_puthex()`; after
+   stripping comments the body must contain the lowercase table
+   `0123456789abcdef`, call `puts("0x")` first, and loop
+   `for(shift = 28; shift >= 0; shift -= 4)`. Any `ABCDEF`, `started` or
+   `nib == 0` is a failure (leading-zero suppression breaks fixed width).
+2. **Behaviour (B)**: the **real function body** is cut out of each board's
+   source (not copied), compiled on the host behind `putc/puts` stubs, and run
+   against `0 / 1 / 0xABCDEF12 / 0xFFFFFFFF / 0x0000BEEF`, comparing character
+   by character with `0x%08x`. A grep can only show "looks like"; this shows
+   "is" -- eight separate compilations and executions, no shared reference
+   implementation.
+3. **Self-check (C)**: six bad shapes (uppercase table / missing 0x /
+   leading-zero suppression / 7 digits / hardcoded constant / missing function)
+   must all be refused. A checker that goes blind must not stay green.
+4. **QEMU (D, `--qemu`)**: a real LA64 run; the banner's `uart=<value>` must
+   equal `"0x%08x" % ARKRTOS_QEMU_UART_BASE` (read `uart=0x1fe001e0` this
+   round). Off by default -- the full `ci_gate` already has QEMU items; this is
+   the manual evidence port.
+
+**Verification**
+
+- `tools/puthex_gate.py`: `PUTHEX-GATE OK: 8 board(s) share one contract`,
+  `behaviour: 8 board(s) executed on the host`, `self-check: 6 bad shape(s)
+  refused`; `--qemu` read `uart=0x1fe001e0`.
+- `tools/format_gate.py`: `FORMAT-GATE OK: 567 own C/asm file(s) clean on F1-F4`.
+- No gate needed changing: `ldrv_gate` / `linux_abi_gate` / `elf_gate` contain
+  no assertion that depends on "no 0x" ( `puthex` appears only in the boot
+  banner, fault dumps and the virtio-net MAC, none of which are parsed by hex
+  shape). The debt line "sync the three parsers" was a precaution; measured, it
+  needed zero edits.
+- Full `ci_gate`: `131 check(s) passed, 0 failed` (132 items after adding
+  `puthex`).
+
+**One risk noted, not acted on**: `drvnet.c` prints the MAC by calling `puthex()`
+per byte, so it reads `000000ab:000000cd:...` -- ugly but **correct**, and no
+gate depends on it. Making it 2 digits would need a separate "byte hex" outlet;
+out of scope here, to avoid turning "unify the contract" into "change output
+while at it".
 
 ## 22. Cortex-A7 Linux ABI port surface + ARM 32-bit EABI numbering (2026-11-30)
 
