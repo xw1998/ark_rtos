@@ -1493,6 +1493,24 @@ dispatch on the fd kind (the same fd table holds files, pipes and sockets).
 | blocking | a pending kernel result becomes `-EAGAIN` under `O_NONBLOCK`/`MSG_DONTWAIT`, otherwise the call is replayed through `arkrtos_port_svc_restart()`; if replay is unavailable it returns `-EAGAIN` **without sleeping** |
 | identity | `lx_sock_me_ok` checks the task identity before the fd: `task_id==0` yields `-ENOSYS` for every entry and **issues no net request at all** |
 
+**`readv` / `writev` on a socket (2026-12-02).** All four entries (`read`, `write`,
+`readv`, `writev`) share one body, `lx_sock_rw_body(p_ctx, op, me, fd, ubuf, want,
+may_block)`: fd / user address / length are passed as arguments instead of being
+read back out of the register slots in `p_ctx`, so `read`/`write` are thin wrappers
+and `readv`/`writev` apply the same semantics to every iovec. Four boundaries:
+- **Only the first segment may block and replay** (`may_block` is 1 only while
+  `total == 0`). Blocking on every segment would make the replay re-run the whole
+  syscall, overwriting the bytes the first segment already delivered; Linux short-
+  reads a `readv` once data is available, so the two agree.
+- **Replayed arguments come back from the task slot** (`lx_sock_load()`): on the
+  replay pass a0 has already been cleared to 0, and using it would silently read
+  fd 0 from the console. The fd is still validated before the socket dispatch.
+- A segment longer than `INT32_MAX` answers `-EINVAL`; a segment longer than
+  `0xFFFF` answers `-EMSGSIZE` (the net interface carries a 16-bit `want`, the
+  same boundary as `sendto`/`recvfrom`; segments are not chunked).
+- Zero-length segments are skipped (no request is sent), a short read/write stops
+  the walk, delivered bytes are returned, and a mid-walk `-EFAULT` stops there.
+
 **Host readout.** The sixth Linux ABI coverage tier `linuxabisocket`
 (`tools/coverage_gate.py`) runs the socket section of `test_linux_abi_host.c` on the host:
 96.10% on that tier alone, 97.34% union across eight profiles (baseline 97.00%, re-pinned on

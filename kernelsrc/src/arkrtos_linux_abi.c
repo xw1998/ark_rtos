@@ -5482,50 +5482,55 @@ static int32 lx_shutdown(void *p_ctx)
  * glibc 的 read/write 就是 63/64 号系统调用，落在 socket 上时等价于
  * recv(fd,buf,len,0) / send(fd,buf,len,0)。这两条是**阻塞**语义：非阻塞
  * socket 立刻回 -EAGAIN，阻塞 socket 在时间片上重放。 */
-static int32 lx_sock_read(void *p_ctx)
+/* socket 读写的**本体**：fd / 用户地址 / 长度都作为参数给进来，不从
+ * p_ctx 的寄存器格取。抽出它的原因是 readv / writev 要把同一份语义
+ * 作用在 N 个 iovec 上——复刻一份 body 就是养第二份迟早分叉的实现。
+ *
+ * may_block：这一段「可以等」。read/write 传 1；readv 只有第一段传 1
+ * （已经读到字节后再等，会把 Linux 的「有数据就短读返回」变成「凑满整个
+ * iovec 才回」，而且重放会让已填的段被新数据覆盖）。传 0 时遇到 EAGAIN
+ * 直接把它交给调用方。
+ *
+ * 返回：>=0 字节数；-LX_EAGAIN（此刻没有数据，且不允许等）；LX_RET_RETRY
+ * （已登记重放，这次调用还没结束）；其他负数 = Linux errno。 */
+static int32 lx_sock_rw_body(void *p_ctx, uint32 op, int32 me, int32 fd,
+                             unsigned long ubuf, uint32 want, uint32 may_block)
 {
-    int32  me;
-    uint32 r[6];
-    int32  idx;
-    int32  res = 0;
-    int32  rc;
+    int32 idx;
+    int32 res = 0;
+    int32 rc;
 
-    me = lx_sock_me_ok();
-    if(me < 0)
-    {
-        return -LX_ENOSYS;
-    }
-    lx_sock_load(me, p_ctx, r);
-
-    idx = lx_sock_idx((int32)r[0]);
+    idx = lx_sock_idx(fd);
     if(idx < 0)
     {
         return idx;
     }
-    if(r[2] == 0u)
+    if(want == 0u)
     {
-        return 0;
+        return 0;           /* recv/send 0 字节：Linux 回 0，不碰协议栈 */
     }
-    if(r[2] > 0xFFFFu)
+    if(want > 0xFFFFu)
     {
         return -LX_EMSGSIZE;
     }
-    rc = lx_sock_submit(p_ctx, me, ARKRTOS_NET_SUB_RECV,
-                        (uint32)s_fd[idx].net, r[1], r[2], 0u, 0u, &res);
-    if((rc == -LX_EAGAIN) && ((s_fd[idx].sflags & LX_SOCKF_NONBLOCK) == 0u))
+    rc = lx_sock_submit(p_ctx, me, op, (uint32)s_fd[idx].net,
+                        (uint32)ubuf, want, 0u, 0u, &res);
+    if(rc == LX_RET_RETRY)
+    {
+        return LX_RET_RETRY;
+    }
+    if((rc == -LX_EAGAIN) && (may_block != 0u) &&
+       ((s_fd[idx].sflags & LX_SOCKF_NONBLOCK) == 0u))
     {
         return lx_sock_replay(p_ctx, me);
     }
     return (rc == 0) ? res : rc;
 }
 
-static int32 lx_sock_write(void *p_ctx)
+static int32 lx_sock_read(void *p_ctx)
 {
     int32  me;
     uint32 r[6];
-    int32  idx;
-    int32  res = 0;
-    int32  rc;
 
     me = lx_sock_me_ok();
     if(me < 0)
@@ -5533,23 +5538,23 @@ static int32 lx_sock_write(void *p_ctx)
         return -LX_ENOSYS;
     }
     lx_sock_load(me, p_ctx, r);
+    return lx_sock_rw_body(p_ctx, ARKRTOS_NET_SUB_RECV, me, (int32)r[0],
+                           (unsigned long)r[1], r[2], 1u);
+}
 
-    idx = lx_sock_idx((int32)r[0]);
-    if(idx < 0)
+static int32 lx_sock_write(void *p_ctx)
+{
+    int32  me;
+    uint32 r[6];
+
+    me = lx_sock_me_ok();
+    if(me < 0)
     {
-        return idx;
+        return -LX_ENOSYS;
     }
-    if(r[2] > 0xFFFFu)
-    {
-        return -LX_EMSGSIZE;
-    }
-    rc = lx_sock_submit(p_ctx, me, ARKRTOS_NET_SUB_SEND,
-                        (uint32)s_fd[idx].net, r[1], r[2], 0u, 0u, &res);
-    if((rc == -LX_EAGAIN) && ((s_fd[idx].sflags & LX_SOCKF_NONBLOCK) == 0u))
-    {
-        return lx_sock_replay(p_ctx, me);
-    }
-    return (rc == 0) ? res : rc;
+    lx_sock_load(me, p_ctx, r);
+    return lx_sock_rw_body(p_ctx, ARKRTOS_NET_SUB_SEND, me, (int32)r[0],
+                           (unsigned long)r[1], r[2], 1u);
 }
 
 /* ------------------------------ close(2) 落在 socket 上
@@ -6497,6 +6502,13 @@ static int32 lx_write(void *p_ctx)
  *   - 单段长度为 0 时跳过（Linux 也是这样，不把 0 长度段当 EOF）。
  *     「0 长度段跳过」与「短读即停」并不矛盾：前者是本段没数据要传，
  *     后者是内核这一侧给不满了。
+ *
+ * socket 上（2026-12-02）走 lx_readv_sock / lx_writev_sock：逐段落到
+ * recv/send 本体，**只有第一段允许阻塞**。为什么不是「每段都照 read 那样
+ * 阻塞重放」：重放会把整个系统调用从头再跑一遍，第一段已经读走的数据会被
+ * 第二遍的新数据覆盖，用户看到的是静默的数据错乱。已经读到字节后遇到
+ * EAGAIN 就按 Linux 的短读语义直接返回总数——Linux 的 readv 在有数据时
+ * 本来也不等，这条取舍同时把重放的安全性坐实了。
  */
 #define LX_IOV_MAX                  (1024u)
 
@@ -6532,6 +6544,105 @@ static int32 lx_iov_get(unsigned long uvec, uint32 i, unsigned long *p_base,
     return 0;
 }
 
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+/* readv / writev 落在 socket 上：逐段落到 recv / send 的本体。
+ *
+ * 阻塞规则见 lx_readv 的注释块：只有第一段允许阻塞重放。理由复述一遍，
+ * 因为这是整段代码最容易改错的地方——重放会把整个系统调用从头再跑一遍，
+ * 第一段已经读走 / 写出的字节，用户一侧的 iovec 与内核一侧的偏移都会
+ * 前后不一致；Linux 的 readv 在有数据时本来就短读返回，所以「已有字节
+ * 后遇 EAGAIN 就收手」既安全又与 Linux 同语义。
+ *
+ * 任一 iovec 取不到（用户表坏）→ 已传的部分照常返回，否则 -EFAULT；
+ * 单段长度超过 int32 能表达的字节数 → 同理 -EINVAL。 */
+static int32 lx_readv_sock(int32 me, void *p_ctx, int32 fd,
+                           unsigned long uvec, uint32 cnt)
+{
+    int32  total = 0;
+    uint32 i;
+
+    for(i = 0u; i < cnt; i++)
+    {
+        unsigned long base = 0ul;
+        unsigned long len  = 0ul;
+        int32 rc;
+
+        if(lx_iov_get(uvec, i, &base, &len) != 0)
+        {
+            return (total > 0) ? total : -LX_EFAULT;
+        }
+        if(len == 0ul)
+        {
+            continue;       /* 0 长度段跳过，不当 EOF（与 generic 路径同） */
+        }
+        if(len > 0x7FFFFFFFul)
+        {
+            return (total > 0) ? total : -LX_EINVAL;
+        }
+        rc = lx_sock_rw_body(p_ctx, ARKRTOS_NET_SUB_RECV, me, fd, base,
+                             (uint32)len, (total == 0) ? 1u : 0u);
+        if(rc == LX_RET_RETRY)
+        {
+            return LX_RET_RETRY;    /* 第一段已登记重放，整个调用从头再来 */
+        }
+        if(rc < 0)
+        {
+            return (total > 0) ? total : rc;
+        }
+        total += rc;
+        if((uint32)rc < (uint32)len)
+        {
+            break;              /* 短读即停，后面几段不再读 */
+        }
+    }
+    return total;
+}
+
+static int32 lx_writev_sock(int32 me, void *p_ctx, int32 fd,
+                            unsigned long uvec, uint32 cnt)
+{
+    int32  total = 0;
+    uint32 i;
+
+    for(i = 0u; i < cnt; i++)
+    {
+        unsigned long base = 0ul;
+        unsigned long len  = 0ul;
+        int32 rc;
+
+        if(lx_iov_get(uvec, i, &base, &len) != 0)
+        {
+            return (total > 0) ? total : -LX_EFAULT;
+        }
+        if(len == 0ul)
+        {
+            continue;
+        }
+        if(len > 0x7FFFFFFFul)
+        {
+            return (total > 0) ? total : -LX_EINVAL;
+        }
+        rc = lx_sock_rw_body(p_ctx, ARKRTOS_NET_SUB_SEND, me, fd, base,
+                             (uint32)len, (total == 0) ? 1u : 0u);
+        if(rc == LX_RET_RETRY)
+        {
+            return LX_RET_RETRY;
+        }
+        if(rc < 0)
+        {
+            return (total > 0) ? total : rc;
+        }
+        total += rc;
+        if((uint32)rc < (uint32)len)
+        {
+            break;              /* 短写即停 */
+        }
+    }
+    return total;
+}
+
+#endif /* ARKRTOS_USE_LINUX_SOCKET */
+
 static int32 lx_readv(void *p_ctx)
 {
     int32  fd   = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
@@ -6539,6 +6650,24 @@ static int32 lx_readv(void *p_ctx)
     int32  cnt  = (int32)ARKRTOS_SVC_ARG(p_ctx, 2u);
     int32  total = 0;
     int32  i;
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    {
+        int32 me = lx_sock_me_ok();
+
+        if(me >= 0)
+        {
+            uint32 r[6];
+
+            /* 重放时 a0 已被清成 0（见 lx_sock_load），三个参数必须从本任务
+             * 的槽里取回，否则第二次进来会当成「读 fd 0」——静默走控制台。 */
+            lx_sock_load(me, p_ctx, r);
+            fd   = (int32)r[0];
+            uvec = (unsigned long)r[1];
+            cnt  = (int32)r[2];
+        }
+    }
+#endif
 
     if(cnt == 0)
     {
@@ -6560,6 +6689,18 @@ static int32 lx_readv(void *p_ctx)
             return vrc;
         }
     }
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    {
+        int32 me0   = lx_sock_me_ok();
+        int32 idx0  = ((fd >= 0) && (fd <= 2)) ? lx_std_slot(fd)
+                                               : lx_fd_find(fd);
+
+        if((me0 >= 0) && (idx0 >= 0) && (s_fd[idx0].kind == LX_FD_SOCKET))
+        {
+            return lx_readv_sock(me0, p_ctx, fd, uvec, (uint32)cnt);
+        }
+    }
+#endif
     for(i = 0; i < cnt; i++)
     {
         unsigned long base = 0ul;
@@ -6602,6 +6743,22 @@ static int32 lx_writev(void *p_ctx)
     int32  total = 0;
     int32  i;
 
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    {
+        int32 me = lx_sock_me_ok();
+
+        if(me >= 0)
+        {
+            uint32 r[6];
+
+            lx_sock_load(me, p_ctx, r);
+            fd   = (int32)r[0];
+            uvec = (unsigned long)r[1];
+            cnt  = (int32)r[2];
+        }
+    }
+#endif
+
     if(cnt == 0)
     {
         return 0;
@@ -6622,6 +6779,18 @@ static int32 lx_writev(void *p_ctx)
             return vrc;
         }
     }
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    {
+        int32 me0   = lx_sock_me_ok();
+        int32 idx0  = ((fd >= 0) && (fd <= 2)) ? lx_std_slot(fd)
+                                               : lx_fd_find(fd);
+
+        if((me0 >= 0) && (idx0 >= 0) && (s_fd[idx0].kind == LX_FD_SOCKET))
+        {
+            return lx_writev_sock(me0, p_ctx, fd, uvec, (uint32)cnt);
+        }
+    }
+#endif
     for(i = 0; i < cnt; i++)
     {
         unsigned long base = 0ul;

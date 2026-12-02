@@ -64,8 +64,8 @@ PLV3 空间并跳 `e_entry`（见 [MMU进程模型与ELF装载.md](MMU进程模�
 | 62 | `lseek` | 32 位有符号偏移按 `SET`/`CUR`/`END` 定位（`END` 用 open 时记下的文件大小）；`0..2` 无别名、管道、socket 一律 `-ESPIPE`；落到负位置 `-EINVAL`；结果超出 32 位返回值通道 `-EOVERFLOW`（**不截断**，见 §1.2） | 宿主：`SET 10 -> 10`、`CUR -1`（按 32 位符号扩展）、`0x7FFFFFFF` 顶格成功、再往前 `-EOVERFLOW` |
 | 63 | `read` | `arkrtos_vfs_read_at()` 按 fd 的偏移读 | `read 4 bytes -> 4 ok`（读到 ELF magic） |
 | 64 | `write` | 逐 128 字节 `arkrtos_board_putc` | `hello from the Linux syscall ABI` 正文 |
-| 65 | `readv` | 按 iovec 数组逐段调 `lx_read_body()`（与 `read` 完全同一份语义：fd 解析、标准流别名、控制台 EOF、管道阻塞、文件游标）；**先验 fd 再进 iovec**，坏 fd 一律 `-EBADF`；0 长度段跳过、短读即停、已读字节照回；`iovcnt > 1024` 或单段长度超 `INT32_MAX` 回 `-EINVAL`；socket fd 如实 `-ENOSYS`（网络层的 readv 未做） | 宿主：两段 10+20 读满 30、短读 269、`iovcnt 0 -> 0`、坏 fd `-EBADF`、窗口外 iovec `-EFAULT` |
-| 66 | `writev` | 与 `readv` 对称，逐段调 `lx_write_body()`（控制台整行加锁、管道阻塞、文件写 `-ENOSYS`）；短写即停、已写字节照回；socket fd 如实 `-ENOSYS` | 宿主：两段 `abcdefg` 一次写出、0 长度段跳过、第二段地址非法时回第一段已写 200、坏 fd `-EBADF` |
+| 65 | `readv` | 按 iovec 数组逐段调 `lx_read_body()`（与 `read` 完全同一份语义：fd 解析、标准流别名、控制台 EOF、管道阻塞、文件游标）；**先验 fd 再进 iovec**，坏 fd 一律 `-EBADF`；0 长度段跳过、短读即停、已读字节照回；`iovcnt > 1024` 或单段长度超 `INT32_MAX` 回 `-EINVAL`；socket fd 逐段 `recv`（只有第一段允许阻塞重放，见 §8.9） | 宿主：两段 10+20 读满 30、短读 269、`iovcnt 0 -> 0`、坏 fd `-EBADF`、窗口外 iovec `-EFAULT` |
+| 66 | `writev` | 与 `readv` 对称，逐段调 `lx_write_body()`（控制台整行加锁、管道阻塞、文件写 `-ENOSYS`）；短写即停、已写字节照回；socket fd 逐段 `send`（与 `readv` 对称，只有第一段允许阻塞重放） | 宿主：两段 `abcdefg` 一次写出、0 长度段跳过、第二段地址非法时回第一段已写 200、坏 fd `-EBADF`；socket 档另有 25 条（两段读满/短读停当段/`EPENDING` 重放/部分写/超 2GB 段） |
 | 67 | `pread64` | 按 `pos` 直读、**不改 fd 读游标**（`ld.so` 按段表随机访问同一个文件要用） | 无夹具读数（§1.1） |
 | 79 | `newfstatat` | 参数 `(dirfd, path, buf, flags)`；`AT_EMPTY_PATH` + 空路径 → stat 这个 fd；相对路径没有当前目录，先回 `-EBADF`（坏 dirfd）再回 `-ENOSYS`（Linux 的先验顺序）；布局按目标 ABI（LA64 是 128 字节 asm-generic 64 位） | 宿主：LP64 布局逐字段（`st_dev@0`/`st_mode@16`/`st_size@48`/`st_blocks@64`/哨兵@128） |
 | 80 | `fstat` | 文件与目录 fd 现场问一次 VFS（打开后被改长度也能读对）；`0..2` 无别名按字符设备 0666 报；管道/socket 同样按字符设备报（它们是流，编一个 `st_size` 才是假的） | 宿主：文件 `st_size@48`、fd 0 是 `S_IFCHR\|0666` 且 size 0、坏 fd `-EBADF` |
@@ -1268,6 +1268,21 @@ EXTRA_CFLAGS**，所以夹具看不到内核的编译开关。这一段只在 `A
 而 `ARKRTOS_USE_NET_VIRTIO` 未开时只编 `$(LWIP_SRCS)`，不编 `drvnet.c`/`net_demo.c`，
 再把 `ARKRTOS_USE_LINUX_SOCKET=1` 与 lwIP 一起塞进 `LXFORK_DEFS`。这条档是为了让
 「有 lwIP 协议栈、没有网卡」的宿主/仿真构建也能出 ELF。
+
+**`readv` / `writev` 落在 socket 上（2026-12-02）。** 读完写在 `read`/`write`/`readv`/
+`writev` 四个入口上都是同一份语义，所以本体抽成
+`lx_sock_rw_body(p_ctx, op, me, fd, ubuf, want, may_block)`（fd / 用户地址 / 长度
+作参数传，不从 `p_ctx` 的寄存器格取），`read`/`write` 是薄包装，`readv`/`writev`
+逐段把同一份语义作用到每个 iovec 上。四条边界：
+- **只有第一段允许阻塞重放**（`may_block` 只在 `total == 0` 时为 1）。每段都阻塞
+  会让重放把整个系统调用从头再跑一遍，第一段已读走/写出的字节被新数据覆盖；
+  Linux 的 `readv` 在有数据时本来就短读返回，两者一致。
+- **重放时参数从本任务的槽里取回**（`lx_sock_load()`）：重放那一遍 a0 已被清成 0，
+  不取回会当成「读 fd 0」静默走控制台。分派到 socket 前照旧先 `lx_fd_valid()`。
+- 单段长度超 `INT32_MAX` 回 `-EINVAL`；单段超 `0xFFFF` 回 `-EMSGSIZE`（net 接口的
+  `want` 是 16 位，与 `sendto`/`recvfrom` 同一条边界，不做段内切块）。
+- 0 长度段跳过（不发请求）、短读/短写即停、已交付字节照回、跨段的 `-EFAULT`
+  当段停。
 
 **宿主读数。** 第六个 Linux ABI 覆盖率档 `linuxabisocket`（`tools/coverage_gate.py`）
 在宿主上跑 `test_linux_abi_host.c` 的 socket 段：单档 **98.51%**，六档 union **98.84%**

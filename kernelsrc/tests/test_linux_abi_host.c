@@ -5918,6 +5918,23 @@ static void t_pselect6(t_ctx *c)
 }
 #endif /* ARKRTOS_USE_LINUX_SELECT == 1 */
 
+/* iovec 表助手：readv / writev 的通用组与 socket 档共用一份。
+ * iovec 的字段宽度随目标指针宽度（ILP32 8 字节一格 / LP64 16 字节一格）。 */
+struct t_iov
+{
+    unsigned long base;
+    unsigned long len;
+};
+
+static void t_iov_set(uint32 idx, unsigned long base, unsigned long len)
+{
+    struct t_iov v;
+
+    v.base = base;
+    v.len  = len;
+    u_put(T_IOV_OFF + (idx * (uint32)sizeof(v)), &v, (uint32)sizeof(v));
+}
+
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
 /* ===================== socket（U-23）=====================
  * 被测层只链接 linux_abi.c，net.c 不进来：下面是一份按脚本回答的
@@ -5950,6 +5967,13 @@ static int32  g_net_handle;       /* SOCKET / ACCEPT 回的句柄 */
 static uint32 g_net_ip;
 static uint32 g_net_port;
 static int    g_net_bytes;        /* RECV 回的字节数（取完即清零） */
+static int    g_net_full;         /* >0：RECV / SEND 一律吃满请求长度 */
+static int    g_net_fail_after = -1; /* >=0：数这么多次成功调用后改回 EWOULDBLOCK */
+static uint32 g_net_send_len;     /* >0：SEND 回这么多字节（模拟部分写） */
+static const uint8 g_net_fill[16] = {
+    'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h',
+    'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p'
+};
 static const uint8 g_net_payload[8] = { 'h', 'e', 'l', 'l', 'o', 0u, 0u, 0u };
 
 static void net_reset(void)
@@ -5974,6 +5998,9 @@ static void net_reset(void)
     g_net_ip           = 0x0A000001u;
     g_net_port         = 8080u;
     g_net_bytes        = 0;
+    g_net_full         = 0;
+    g_net_fail_after   = -1;
+    g_net_send_len     = 0u;
 }
 
 /* net 的地址输出：ip 写进第一个用户指针、port 写进第二个。顺序是协议的一部分
@@ -6028,6 +6055,16 @@ int32 arkrtos_net_call(uint32 op, uint32 a1, uint32 a2, uint32 a3,
         g_net_pending--;
         return ARKRTOS_NET_EPENDING;
     }
+    /* 「第 N 次之后没空间/没数据」：分段测试要能在中途翻脸，
+     * 才看得见「已交付的字节照样返回、不重放」这条语义。 */
+    if(g_net_fail_after >= 0)
+    {
+        if(g_net_fail_after == 0)
+        {
+            return ARKRTOS_NET_EWOULDBLOCK;
+        }
+        g_net_fail_after--;
+    }
 
     switch(op)
     {
@@ -6048,17 +6085,37 @@ int32 arkrtos_net_call(uint32 op, uint32 a1, uint32 a2, uint32 a3,
         {
             return g_net_rc;
         }
-        n = (uint32)g_net_bytes;
+        n = (g_net_full != 0) ? a3 : (uint32)g_net_bytes;
         if(n > a3)
         {
             n = a3;
         }
         if(n > 0u)
         {
-            (void)host_copy_to((void *)(unsigned long)a2, g_net_payload, n);
+            const uint8 *src = (g_net_full != 0) ? g_net_fill : g_net_payload;
+
+            (void)host_copy_to((void *)(unsigned long)a2, src,
+                               (n > 16u) ? 16u : n);
         }
         g_net_bytes = 0;
         return (int32)n;
+    case ARKRTOS_NET_SUB_SEND:
+        if(g_net_rc < 0)
+        {
+            return g_net_rc;
+        }
+        if(g_net_full != 0)
+        {
+            return (int32)a3;       /* 吃满：writev 用来验「两段都发出去」 */
+        }
+        if(g_net_send_len != 0u)
+        {
+            uint32 m = (g_net_send_len > a3) ? a3 : g_net_send_len;
+
+            g_net_send_len = 0u;
+            return (int32)m;        /* 部分写 */
+        }
+        return 0;
     case ARKRTOS_NET_SUB_GETSOCKOPT:
         /* 结果直接写进用户地址 —— ABI 层因此必须把用户指针交下来。 */
         w = g_net_ip;
@@ -6572,6 +6629,162 @@ static void t_socket(t_ctx *c)
     (void)call(c, T_NR_WRITE, 3UL, iop, 2UL, 0UL);
     ck_ret(c, -T_EAGAIN, "非阻塞 write 遇到没空间立刻回 -EAGAIN");
     ck(g_block_calls == 0, "非阻塞两条路径都不睡");
+
+    /* ---- readv / writev 落在 socket 上（2026-12-02） ----
+     * 逐段落到 recv / send 的本体：一次一段，只有第一段允许阻塞。钉住的
+     * 是三条：短读/短写之后不再碰后面的段；已交付字节之后遇 EAGAIN 照常
+     * 返回总数（不重放，否则重放会把已填的段覆盖成新数据）；重放时
+     * fd / iovec / iovcnt 从本任务的槽里取回（a0 已被清成 0）。 */
+    fresh(c);
+    net_reset();
+    g_restart_rc = 0;
+    g_net_handle = 63;
+    r = sock_run(c, T_NR_SOCKET, T_AF_INET, T_SOCK_STREAM, 0UL, 0UL, 0UL, 0UL);
+    ck(r == 3, "readv/writev 前置：阻塞 socket = fd 3");
+
+    net_reset();
+    g_net_full = 1;
+    t_iov_set(0u, u_ptr(T_IO_OFF), 8UL);
+    t_iov_set(1u, u_ptr(T_IO_OFF + 0x40u), 8UL);
+    r = sock_run(c, T_NR_READV, 3UL, u_ptr(T_IOV_OFF), 2UL, 0UL, 0UL, 0UL);
+    ck(r == 16, "socket 上 readv 把两段读满共 16 字节");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_RECV], 2u, "readv 逐段走 RECV，一段一次");
+    u_get(T_IO_OFF, buf, 4u);
+    ck(buf[0] == (uint8)'a' && buf[3] == (uint8)'d',
+       "第一段的数据落在它自己的用户地址");
+    u_get(T_IO_OFF + 0x40u, buf, 4u);
+    ck(buf[0] == (uint8)'a' && buf[3] == (uint8)'d',
+       "第二段的数据落在它自己的用户地址（不是把 iovec 当一整块写）");
+
+    net_reset();
+    g_net_bytes = 5;
+    t_iov_set(0u, u_ptr(T_IO_OFF), 8UL);
+    t_iov_set(1u, u_ptr(T_IO_OFF + 0x40u), 8UL);
+    r = sock_run(c, T_NR_READV, 3UL, u_ptr(T_IOV_OFF), 2UL, 0UL, 0UL, 0UL);
+    ck(r == 5, "socket 上 readv 短读返回实际字节数");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_RECV], 1u, "短读之后不再碰第二段");
+
+    net_reset();
+    g_net_bytes = 5;
+    t_iov_set(0u, u_ptr(T_IO_OFF), 0UL);
+    t_iov_set(1u, u_ptr(T_IO_OFF + 0x40u), 8UL);
+    r = sock_run(c, T_NR_READV, 3UL, u_ptr(T_IOV_OFF), 2UL, 0UL, 0UL, 0UL);
+    ck(r == 5, "socket 上 readv 跳过 0 长度段继续读下一段");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_RECV], 1u, "0 长度段没有发出 RECV");
+
+    /* 第一段满、第二段 EWOULDBLOCK：已有字节，按短读回 8，不重放不睡 */
+    net_reset();
+    g_net_full = 1;
+    g_net_fail_after = 1;
+    g_block_calls = 0;
+    t_iov_set(0u, u_ptr(T_IO_OFF), 8UL);
+    t_iov_set(1u, u_ptr(T_IO_OFF + 0x40u), 8UL);
+    r = sock_run(c, T_NR_READV, 3UL, u_ptr(T_IOV_OFF), 2UL, 0UL, 0UL, 0UL);
+    ck(r == 8, "socket 上 readv 第二段没数据时返回第一段已读字节数");
+    ck(g_block_calls == 0, "已有字节后遇 EAGAIN 不登记重放（重放会覆盖已填段）");
+
+    /* 第一段就 EWOULDBLOCK：阻塞 socket 登记重放，重放时参数从槽里取回 */
+    net_reset();
+    g_net_rc = ARKRTOS_NET_EWOULDBLOCK;
+    g_block_calls = 0;
+    t_iov_set(0u, u_ptr(T_IO_OFF), 8UL);
+    t_iov_set(1u, u_ptr(T_IO_OFF + 0x40u), 8UL);
+    (void)call(c, T_NR_READV, 3UL, u_ptr(T_IOV_OFF), 2UL, 0UL);
+    ck_pending(c, "socket 上 readv 第一段没数据登记重放（不写 a0）");
+    ck(g_block_calls == 1, "readv 重放时睡一个时间片");
+    g_net_rc = 0;
+    g_net_full = 1;
+    (void)call(c, T_NR_READV, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 16, "readv 重放时 fd / iovec / iovcnt 从本任务的槽里取回");
+    ck_u(g_net_arg[0], 63u, "重放那一遍交的是这个 socket 的句柄");
+
+    /* writev：两段都发出去 */
+    net_reset();
+    g_net_full = 1;
+    t_iov_set(0u, u_ptr(T_IO_OFF), 6UL);
+    t_iov_set(1u, u_ptr(T_IO_OFF + 0x40u), 4UL);
+    r = sock_run(c, T_NR_WRITEV, 3UL, u_ptr(T_IOV_OFF), 2UL, 0UL, 0UL, 0UL);
+    ck(r == 10, "socket 上 writev 两段共 10 字节");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_SEND], 2u, "writev 逐段走 SEND，一段一次");
+
+    /* writev 第二段没空间：已写出的 6 字节照常交付 */
+    net_reset();
+    g_net_full = 1;
+    g_net_fail_after = 1;
+    g_block_calls = 0;
+    t_iov_set(0u, u_ptr(T_IO_OFF), 6UL);
+    t_iov_set(1u, u_ptr(T_IO_OFF + 0x40u), 4UL);
+    r = sock_run(c, T_NR_WRITEV, 3UL, u_ptr(T_IOV_OFF), 2UL, 0UL, 0UL, 0UL);
+    ck(r == 6, "socket 上 writev 第二段没空间时返回已写字节数");
+    ck(g_block_calls == 0, "已有字节后遇 EAGAIN 不登记重放");
+
+    /* EPENDING（请求还在飞）也走重放：这一次不写 a0，第二遍拿到数据。
+     * 这条同时咬住「重放时参数从槽里取回」在 readv 上的完整一遍。 */
+    net_reset();
+    g_net_full = 1;
+    g_net_pending = 1;
+    g_block_calls = 0;
+    t_iov_set(0u, u_ptr(T_IO_OFF), 8UL);
+    t_iov_set(1u, u_ptr(T_IO_OFF + 0x40u), 8UL);
+    r = sock_run(c, T_NR_READV, 3UL, u_ptr(T_IOV_OFF), 2UL, 0UL, 0UL, 0UL);
+    ck(r == 16, "readv 遇到 EPENDING 登记重放，重放后两段都读到");
+    ck(g_block_calls >= 1, "readv 的重放至少睡过一个时间片");
+
+    net_reset();
+    g_net_full = 1;
+    g_net_pending = 1;
+    g_block_calls = 0;
+    t_iov_set(0u, u_ptr(T_IO_OFF), 6UL);
+    t_iov_set(1u, u_ptr(T_IO_OFF + 0x40u), 4UL);
+    r = sock_run(c, T_NR_WRITEV, 3UL, u_ptr(T_IOV_OFF), 2UL, 0UL, 0UL, 0UL);
+    ck(r == 10, "writev 遇到 EPENDING 登记重放，重放后两段都发出");
+    ck(g_block_calls >= 1, "writev 的重放至少睡过一个时间片");
+
+    /* 部分写：SEND 只收下 4 字节（< 本段 6）→ 立刻停，返回 4 */
+    net_reset();
+    g_net_send_len = 4u;
+    t_iov_set(0u, u_ptr(T_IO_OFF), 6UL);
+    t_iov_set(1u, u_ptr(T_IO_OFF + 0x40u), 4UL);
+    r = sock_run(c, T_NR_WRITEV, 3UL, u_ptr(T_IOV_OFF), 2UL, 0UL, 0UL, 0UL);
+    ck(r == 4, "socket 上 writev 部分写返回实际字节数并停在当段");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_SEND], 1u, "部分写之后不再碰第二段");
+
+    /* 单段长度超过 int32 能表达的上限：不截断，直接拒 */
+    net_reset();
+    t_iov_set(0u, u_ptr(T_IO_OFF), 0x80000000UL);
+    (void)call(c, T_NR_READV, 3UL, u_ptr(T_IOV_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "socket 上 readv 单段超过 2GB 回 -EINVAL");
+    (void)call(c, T_NR_WRITEV, 3UL, u_ptr(T_IOV_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "socket 上 writev 单段超过 2GB 回 -EINVAL");
+    ck_u(g_net_calls, 0u, "超限的段一个请求都不发");
+
+    /* writev 的 0 长度段同样跳过 */
+    net_reset();
+    g_net_full = 1;
+    t_iov_set(0u, u_ptr(T_IO_OFF), 0UL);
+    t_iov_set(1u, u_ptr(T_IO_OFF + 0x40u), 4UL);
+    r = sock_run(c, T_NR_WRITEV, 3UL, u_ptr(T_IOV_OFF), 2UL, 0UL, 0UL, 0UL);
+    ck(r == 4, "socket 上 writev 跳过 0 长度段继续写下一段");
+
+    /* 参数校验与通用路径同口径：0 段不发请求、坏 fd -EBADF、
+     * iovec 在窗口外 -EFAULT */
+    net_reset();
+    (void)call(c, T_NR_WRITEV, 3UL, u_ptr(T_IOV_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "socket 上 writev iovcnt 0 回 0");
+    ck_u(g_net_calls, 0u, "iovcnt 0 一个请求都不发");
+    (void)call(c, T_NR_READV, 99UL, u_ptr(T_IOV_OFF), 2UL, 0UL);
+    ck_ret(c, -T_EBADF, "socket 档下 readv 坏 fd 仍 -EBADF");
+    (void)call(c, T_NR_READV, 3UL, 0x40UL, 2UL, 0UL);
+    ck_ret(c, -T_EFAULT, "socket 上 readv iovec 在窗口外 -EFAULT");
+    ck_u(g_net_calls, 0u, "iovec 取不到就一个请求都不发");
+
+    net_reset();
+    (void)call(c, T_NR_READV, 3UL, u_ptr(T_IOV_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "socket 上 readv iovcnt 0 回 0");
+    ck_u(g_net_calls, 0u, "readv iovcnt 0 一个请求都不发");
+
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "关掉 readv/writev 用的 socket");
 
     /* ---- close(2) 落在 socket 上 ---- */
     fresh(c);
@@ -8415,21 +8628,6 @@ static void t_seek_ioctl_rand(t_ctx *c)
  * EOF 提前收工、某段失败时把前面已交付的字节数丢掉、iovec 布局按编译机
  * 字长而不是目标机字长算。这一组的每条读数都钉在其中一条上。
  */
-struct t_iov
-{
-    unsigned long base;
-    unsigned long len;
-};
-
-static void t_iov_set(uint32 idx, unsigned long base, unsigned long len)
-{
-    struct t_iov v;
-
-    v.base = base;
-    v.len  = len;
-    u_put(T_IOV_OFF + (idx * (uint32)sizeof(v)), &v, (uint32)sizeof(v));
-}
-
 static void t_readv_writev(t_ctx *c)
 {
     uint32 i;
