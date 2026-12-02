@@ -38,15 +38,16 @@ not driver-body changes. What a driver actually needs from the kernel is:
 | I2C bus | `i2c_add_adapter` / `i2c_transfer` / `i2c_smbus_*` | adapter/client/driver tables and the SMBus helpers in the core; register timing on the board's `master_xfer` (see 4.17) |
 | IOMMU | `iommu_domain_alloc` / `iommu_map` / `iommu_attach_device` | domains/device bindings/mapping ledger and validation in the core; page tables and TLB on board ops (see 4.18) |
 | GPIO interrupts | `gpiochip_irqchip_add` / `gpio_to_irq` / `irq_set_chained_handler_and_data` | linear `irq_domain` + `irq_chip` + flow handlers + chaining in the core; ICR/IMR/ISR bit layout on the board (see 4.21) |
+| Wake source / affinity | `enable_irq_wake` / `irq_set_wake` / `irq_set_affinity_hint` | refcounting and single-core judgement in the core; the controller refuses "no wake path"; no PM subsystem (see 4.23) |
 
 ## 2 Composition
 
 ```
-kernelsrc/linuxshim/include/linux/      26 thin headers, all self-written (no Linux source)
+kernelsrc/linuxshim/include/linux/      27 thin headers, all self-written (no Linux source)
     types.h errno.h kernel.h io.h printk.h slab.h of.h device.h
     platform_device.h module.h clk.h gpio.h gpio/driver.h gpio/consumer.h
     interrupt.h irq.h irqdomain.h regmap.h pinctrl/consumer.h dma-mapping.h
-    sysfs.h debugfs.h dmaengine.h i2c.h iommu.h spi.h
+    sysfs.h debugfs.h dmaengine.h i2c.h iommu.h spi.h cpumask.h
 kernelsrc/include/arkrtos_ldrv.h        Ark-side ledger and entry points
 kernelsrc/src/arkrtos_ldrv.c            ~8900 lines: arena/devres/DT/platform/gpiolib/gpiod/regmap/pinctrl/dma/clk/irq (incl. the linear domain and chaining)/printf/sysfs/debugfs/dmaengine/i2c/iommu/spi
 board/imx6ull_100ask/drvgpio_mxc.c      first Linux-style driver: i.MX6UL GPIO1..5 (board-level, incl. `irq_chip` and the chained handler)
@@ -161,8 +162,11 @@ board, see 4.11),
 
 **Explicit non-goals:** `.ko` loading / ELF relocation; **irq-domain trees** in
 the interrupt subsystem (`irq_domain_add_tree`/`add_nomap`/`irq_domain_xlate_*`:
-without a phandle there is no translation input), interrupt affinity / priority
-inheritance, and the power-management semantics of `irq_set_wake`; only the
+without a phandle there is no translation input), interrupt **priority
+inheritance**, **real multi-core affinity** (single core only checks for CPU0,
+see 4.23), and the power/wake **hardware** semantics of `irq_set_wake`
+(accounting and callbacks live in the layer; GPC/pinmux wake configuration is
+board business and this kernel has no PM subsystem); only the
 **linear domain** plus chaining is implemented (see 4.21). `gpio_to_irq` on a
 controller with no irqchip returns `-ENOSYS` and never guesses a number;
 **this layer creates no threads** — scheduling a threaded bottom half is a board
@@ -1370,6 +1374,94 @@ compile). They sit next to the i.MX host tier and the QEMU readout tier; any one
 of them red turns the whole gate red.
 
 
+### 4.23 Interrupt wake sources and affinity: single-core semantics + fail-closed (2026-12-02)
+
+In Linux both of these live in the "multi-core + power management" corner, and
+this kernel has neither. But **they show up in driver source all the time**
+(`enable_irq_wake()` is near-mandatory on suspend paths, `irq_set_affinity_hint()`
+is common in receive-path drivers), so this layer's job is not "implement
+scheduling and power" but **let the driver compile and run, and refuse loudly
+when the answer is not ours to give**.
+
+**Four entries, four semantics** (same names, same meanings as Linux):
+
+| Entry | Semantics | Controller has no callback |
+|---|---|---|
+| `enable_irq_wake(irq)` | refcount +1, calls `irq_chip.irq_set_wake(data, 1)` **only on 0->1** | `-EOPNOTSUPP`, **nothing accounted** |
+| `disable_irq_wake(irq)` | refcount -1, calls `irq_set_wake(data, 0)` only on 1->0; already 0 -> `-EINVAL` | controller refusal **rolls the count back** |
+| `irq_set_wake(irq, on)` | no refcount, asks the controller directly (Linux's raw tier) | `-EOPNOTSUPP` |
+| `irq_get_wake_depth(irq)` | current refcount; never-bound line -> `-ENXIO` | - |
+
+Why the refcount only touches hardware at the two ends: when two drivers share a
+line (see 4.2), a second `enable_irq_wake()` that rewrites the register may
+clear pending bits on some chips — that is a **lost event**. Why a refused
+disable rolls back: otherwise the driver believes "it is off" while the hardware
+still wakes, and the next suspend sleeps with a line that should not wake it.
+
+**Affinity only has a single-core answer**:
+
+```c
+irq_set_affinity_hint(irq, cpumask_of(0));   /* 0  */
+irq_set_affinity_hint(irq, NULL);            /* 0  — Linux semantics: clear the hint */
+irq_set_affinity(irq, cpumask_of(1));        /* -EINVAL — there is no CPU1 here */
+```
+
+- A mask containing CPU0 is **accepted**; an empty mask / a mask without CPU0 is
+  **refused** (`-EINVAL`), **never rewritten**. Rewriting is the most dangerous
+  shortcut here: a driver writing `cpumask_of(3)` means "only core 3 meets this
+  line's latency", and quietly moving it to CPU0 lets it believe it is
+  configured while running on the wrong core — a silent error is far worse than
+  an explicit refusal.
+- `struct cpumask` is **one word** (`ARKRTOS_CPU_NUM` capped at 8). A 33rd CPU
+  would be caught by the compiler as a shift overflow in `1UL << cpu`, not
+  silently miscomputed.
+- `cpumask_of(cpu)` is a compound literal (C99): consume it immediately (pass it
+  into the entries above), never store it across functions — this is written in
+  the `linux/cpumask.h` file header.
+
+**Ledger** (five new fields in `arkrtos_ldrv_irq_domain_stats_t`, printed live by
+`[GPIOIRQ]`): `wake_lines` (lines with `wake_depth > 0`), `wake_depth` (summed
+refcounts), `wake_refused`, `affinity_set`, `affinity_refused`. There is also
+`wake_leaked`, which only appears at reset: `arkrtos_ldrv_reset()` does **not**
+undo wakes for the driver (the controller may already be unregistered and those
+registers no longer ours), it leaves the "still armed" line counted — evidence
+that a driver forgot `disable_irq_wake` must be visible, not remembered.
+
+**QEMU readout (`LDRV=1`, `mcimx6ul-evk`, inside the `[GPIOIRQ]` group of 4.21)**:
+
+```
+[GPIOIRQ] wake_rc=-95          # i.MX6UL GPIO has no wake bit (wake is in the GPC) => -EOPNOTSUPP
+[GPIOIRQ] wake_depth=0         # nothing is accounted after a refusal
+[GPIOIRQ] aff_hint_rc=0        # cpumask_of(0) accepted
+[GPIOIRQ] aff_empty_rc=-22     # empty mask refused
+[GPIOIRQ] aff_cpu1_rc=-22      # mask without CPU0 refused, not rewritten
+[GPIOIRQ] wake_lines=0
+[GPIOIRQ] wake_refused=1
+[GPIOIRQ] affinity_set=1
+[GPIOIRQ] affinity_refused=2
+```
+
+These nine lines are **deliberately pointing at failure**: nothing in this
+profile can succeed at wake, because this SoC's GPIO has no wake bit and
+"success" would be a fake reading. The host side uses three fake `irq_chip`s
+(capable / not capable / capable but refusing) to cover the success path,
+refcounting and rollback, in `test_irq_wake_affinity()` of `test_ldrv_host.c`
+(40 assertions).
+
+**Gate**: the `[GPIOIRQ]` block of `tools/ldrv_gate.py` gains nine line-by-line
+reconciliations (including the concrete `-95` / `-22` codes) plus four mutations
+— `wake_rc` 0, "refused but still accounted", `aff_cpu1_rc` 0, empty mask 0 —
+each of which must turn the gate red. The OFF-profile `nm` blacklist also gains
+`irq_set_wake`/`enable_irq_wake`/`irq_set_affinity`.
+
+**Still not done** (stated boundaries, not omissions): real multi-core affinity
+(this kernel is single-core, SMP is skeleton only), per-line priority and
+priority inheritance (priorities are programmed at board level), and the
+**hardware** half of `irq_set_wake` (GPC wake sources, pinmux wake
+configuration, the suspend/resume state machine) — this kernel has no
+power-management subsystem, so this layer only guarantees "a driver gets an
+answer, and the answer is either it or an explicit refusal".
+
 ## 5 Switch and build
 
 `ARKRTOS_USE_LINUX_DRV`, default **0** (`arkrtos_features.h` + `Kconfig.features`).
@@ -1418,7 +1510,7 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [LDRV] to_irq_b1=197
 [LDRV] to_irq_end=319
 [LDRV] regs after-free gdir=00000100 dr=00000000 psr=00000000
-[LDRV] stats devices=9 drivers=5 probed=8 failed=1 chips=5 gpios=160 requests=1 heap_used=688 peak=728 fail=0 devres=12
+[LDRV] stats devices=9 drivers=5 probed=8 failed=1 chips=5 gpios=160 requests=1 heap_used=728 peak=768 fail=0 devres=12
 [LDRV] PASS
 [GPIOD] count_null=1
 [GPIOD] count_reset=1
@@ -1821,6 +1913,15 @@ readable, releases are counted, unregister succeeds and clears the ledger.
 [GPIOIRQ] chained=2
 [GPIOIRQ] bad=0
 [GPIOIRQ] type_missing=0
+[GPIOIRQ] wake_rc=-95
+[GPIOIRQ] wake_depth=0
+[GPIOIRQ] aff_hint_rc=0
+[GPIOIRQ] aff_empty_rc=-22
+[GPIOIRQ] aff_cpu1_rc=-22
+[GPIOIRQ] wake_lines=0
+[GPIOIRQ] wake_refused=1
+[GPIOIRQ] affinity_set=1
+[GPIOIRQ] affinity_refused=2
 [GPIOIRQ] PASS
 ```
 
@@ -1894,18 +1995,20 @@ from `IMX6UL_GPIO_BASE(n)`/`IMX6UL_GPIO_NUM`, lines-per-controller from
 hard-coded constants), with every `gpio_to_irq` expectation recomputed from that
 numbering and the legacy `no interrupt described` degradation asserted absent;
 plus the negative probe `rc=-5`,
-gpiolib readouts, the `heap_used=688 peak=728 devres=12` ledger, 27 `[I2C]` + 15 `[GPIOD]` +
+gpiolib readouts, the `heap_used=728 peak=768 devres=12` ledger (40 bytes above the
+old figure: `struct irq_desc` gained a 4-byte `wake_depth` and exactly 10 descs exist
+at that point, 5 banks x 2 merged parent lines), 27 `[I2C]` + 15 `[GPIOD]` +
 11 `[REGMAP]` + 14 `[PINCTRL]` + 16 `[DMA]` + 17 `[SG]` + 29 `[DMAPOOL]` +
 21 `[DMAMASK]` + 36 `[SPI]` + 9 `[GPIOARR]` + 9 `[DEBOUNCE]` + 10 `[HOG]` + 7 `[IRQSHARE]` +
 11 `[IRQTHREAD]` + 19 `[CLK]` + 49 `[SYSFS]` + 34 `[DBGFS]` + 36 `[DMAENG]` +
-44 `[IOMMU]` + 21 `[GPIOIRQ]`
+44 `[IOMMU]` + 30 `[GPIOIRQ]`
 readouts and all twenty-two `PASS` lines,
 with no
 `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`. The **same kernel is then rebuilt with
 `LDRVFS=1`**, a second QEMU run checks 34 `[LDRVFS]` lines plus `[LDRVFS] PASS`
 line by line (the group above must stay byte-identical), and any `[LDRVFS]` line
 in the `LDRVFS=0` run is a failure. The gate carries a `self_check()` that
-fails if any of 196 bad-log mutations goes uncaught (including a channel handed
+fails if any of 200 bad-log mutations goes uncaught (including a channel handed
 out with no engine, the same channel handed out twice, cookies not starting at 1,
 a submission not in flight, a completion not reported, a memcpy that moved
 nothing, an invented in-flight residue, sg segments overwriting each other, a

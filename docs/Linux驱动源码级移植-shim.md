@@ -34,15 +34,16 @@
 | I2C 总线 | `i2c_add_adapter` / `i2c_transfer` / `i2c_smbus_*` | 适配器/客户端/驱动表与 SMBus 助手在内核层；寄存器时序交板级 `master_xfer`（见 §4.17） |
 | IOMMU | `iommu_domain_alloc` / `iommu_map` / `iommu_attach_device` | 域/设备绑定/映射账本与参数校验在内核层；页表与 TLB 交板级 ops（见 §4.18） |
 | GPIO 中断 | `gpiochip_irqchip_add` / `gpio_to_irq` / `irq_set_chained_handler_and_data` | 线性 `irq_domain` + `irq_chip` + 流处理器 + 级联在内核层；ICR/IMR/ISR 的位序交板级（见 §4.21） |
+| 唤醒源 / 亲和性 | `enable_irq_wake` / `irq_set_wake` / `irq_set_affinity_hint` | 引用计数与单核判定在内核层，控制器直接拒绝「没有唤醒通路」；没有 PM 子系统（见 §4.23） |
 
 ## 2 组成
 
 ```
-kernelsrc/linuxshim/include/linux/      # 26 个薄头文件，全部自研，不含 Linux 源码
+kernelsrc/linuxshim/include/linux/      # 27 个薄头文件，全部自研，不含 Linux 源码
     types.h errno.h kernel.h io.h printk.h slab.h of.h device.h
     platform_device.h module.h clk.h gpio.h gpio/driver.h gpio/consumer.h
-    interrupt.h irq.h irqdomain.h regmap.h pinctrl/consumer.h dma-mapping.h
-    sysfs.h debugfs.h dmaengine.h i2c.h iommu.h spi.h
+    interrupt.h irq.h irqdomain.h cpumask.h regmap.h pinctrl/consumer.h
+    dma-mapping.h sysfs.h debugfs.h dmaengine.h i2c.h iommu.h spi.h
 kernelsrc/include/arkrtos_ldrv.h        # Ark 侧账本与入口（灌 arena、init、stats）
 kernelsrc/src/arkrtos_ldrv.c            # ~8900 行：arena/devres/设备树/platform/gpiolib/gpiod/regmap/pinctrl/dma/clk/中断（含线性域与级联）/printf/sysfs/debugfs/dmaengine/i2c/iommu/spi
 board/imx6ull_100ask/drvgpio_mxc.c      # 首个 Linux 写法驱动：i.MX6UL GPIO1..5（**板级**，含 `irq_chip` 与级联处理器）
@@ -120,7 +121,12 @@ unregister`、`platform_get_resource`、`platform_get_irq`、
 `irq_set_chained_handler_and_data`/`chained_irq_enter`/`chained_irq_exit`、
 **线性中断域** `irq_domain_add_linear`/`irq_domain_remove`/`irq_create_mapping`/
 `irq_find_mapping`、**gpio 中断** `gpiochip_irqchip_add`/
-`gpiochip_set_chained_irqchip`/`gpiochip_irqchip_remove`/`gpiochip_get_data`（见 §4.21）、
+`gpiochip_set_chained_irqchip`/`gpiochip_irqchip_remove`/`gpiochip_get_data`、
+**唤醒源与亲和性** `enable_irq_wake`/`disable_irq_wake`/`irq_set_wake`/
+`irq_get_wake_depth`/`irq_set_affinity_hint`/`irq_set_affinity` 与
+`linux/cpumask.h`（`struct cpumask`/`cpumask_of`/`cpumask_clear`/
+`cpumask_set_cpu`/`cpumask_test_cpu`/`cpumask_empty`/`num_online_cpus`，见 §4.23）、
+
 **`IRQF_SHARED` 共享线**（多条 action 扇出）与 **`IRQF_ONESHOT` 线程化下半部**
 （挂在 `ARKRTOS_USE_IRQ` 的内核中断核心上，见 §4.2/§4.8）、
 `gpiochip_add_data`/`gpiochip_remove`/`gpiochip_get_base`、`gpio_request/free/
@@ -160,8 +166,11 @@ readb/writeb/setbits_le32/clrbits_le32`。
 
 - `.ko` 加载 / ELF 重定位（Ark 自研 ABI，已移出范围）；
 - 中断子系统里的**域树**（`irq_domain_add_tree`/`add_nomap`/`irq_domain_xlate_*`：
-  没有 phandle 就没有翻译输入）、中断亲和性/优先级继承、`irq_set_wake` 的电源
-  语义；只实现**线性域** + 级联（见 §4.21）。`gpio_to_irq` 没接 irqchip 的控制器
+  没有 phandle 就没有翻译输入）、中断**优先级继承**（`irq_set_priority` 那一族，
+  本内核的 NVIC/GIC 优先级由板级直接编程）、**真正的多核亲和性**（单核档只判
+  「掩码里有没有 CPU0」，见 §4.23）、`irq_set_wake` 的**电源/唤醒硬件**语义
+  （记账与回调在层内，GPC/pinmux 的唤醒配置属板级且本内核没有 PM 子系统）；
+  只实现**线性域** + 级联（见 §4.21）。`gpio_to_irq` 没接 irqchip 的控制器
   返回 `-ENOSYS`，不猜编号；
   **本层不创建线程**：线程化下半部的调度由板级调泵（见 §4.8）；
 - IOMMU 的**页表与 TLB 侧**（域/设备绑定/映射账本/参数校验已在框架层落地，见
@@ -1083,6 +1092,8 @@ GIC 收到 GPIO1 的合并中断（INTID 98）
 （没有域、也没有 `irq_chip`），摘处理器时**把那条临时 desc 还回池子**（Linux 的
 desc 表是常驻的，本层是 192 条定长池，反复加载/卸载控制器不回收会耗尽）；没有
 `pinctrl` 的唤醒配置、没有 `IRQF_NO_AUTOEN`、没有 per-line 优先级。
+唤醒源与亲和性另有单独一节（§4.23）：本层做的是**记账与拒绝**，硬件那一半
+（GPC / pinmux / 唤醒位）属于板级。
 
 ### 4.22 第二块板子：STM32F427 GPIO + EXTI（形状完全不同的一份驱动）
 
@@ -1163,6 +1174,80 @@ desc 表是常驻的，本层是 192 条定长池，反复加载/卸载控制器
 QEMU 读数档并列，任何一档红了整道门禁就红。
 
 
+### 4.23 中断线的唤醒源与亲和性：单核语义 + fail-closed（2026-12-02）
+
+这两块在 Linux 里都属于「多核 + 电源管理」的边角，本内核这两样都没有。但**驱动源码
+里它们出现得并不少**（`enable_irq_wake()` 在 suspend 路径里几乎是标配，
+`irq_set_affinity_hint()` 在收包类驱动里也常见），所以这一层的任务不是「实现调度
+和电源」，而是**让驱动编得过、跑得起来，并在说不清的时候明确拒绝**。
+
+**四个入口，四种语义**（与 Linux 同名同义）：
+
+| 入口 | 语义 | 控制器没实现时 |
+|---|---|---|
+| `enable_irq_wake(irq)` | 引用计数 +1，**只在 0→1 时**调 `irq_chip.irq_set_wake(data, 1)` | `-EOPNOTSUPP`，**不记账** |
+| `disable_irq_wake(irq)` | 引用计数 −1，只在 1→0 时调 `irq_chip.irq_set_wake(data, 0)`；本来就是 0 回 `-EINVAL` | 控制器拒绝时**把计数还回去** |
+| `irq_set_wake(irq, on)` | 不计数，直接问控制器（Linux 同名的那一档） | `-EOPNOTSUPP` |
+| `irq_get_wake_depth(irq)` | 读当前引用计数；线没绑过回 `-ENXIO` | — |
+
+为什么引用计数只在两端动硬件：一条线被两个驱动共用时（共享线，见 §4.2），第二个
+`enable_irq_wake()` 若把寄存器再写一遍，某些芯片会顺带清掉挂起位 —— 那是**丢事件**。
+为什么拒绝撤销时要回滚计数：不还回去，驱动会以为「已经关了」，而硬件还在唤醒，
+下一次 suspend 就带着一条不该唤醒的线睡下去。
+
+**亲和性只有「单核答案」**：
+
+```c
+irq_set_affinity_hint(irq, cpumask_of(0));   /* 0  */
+irq_set_affinity_hint(irq, NULL);            /* 0  —— Linux 语义：清除提示 */
+irq_set_affinity(irq, cpumask_of(1));        /* -EINVAL —— 本机没有 CPU1 */
+```
+
+- 带 CPU0 的掩码**接受**，空掩码 / 不含 CPU0 的掩码**拒绝**（`-EINVAL`），**不改写**。
+  改写是这里最危险的偷懒：驱动写 `cpumask_of(3)` 的意图是「这条线的实时性只有 3 号
+  核满足」，悄悄挪到 CPU0 会让它以为自己配好了，而在一个不合适的核上跑 —— 静默的
+  错误远比明确的拒绝糟。
+- `struct cpumask` 是**单字**（`ARKRTOS_CPU_NUM` 上限 8）。真出现第 33 个核时，
+  `1UL << cpu` 会被编译器按位移越界拦住，而不是静默算错。
+- `cpumask_of(cpu)` 是复合字面量（C99）：只能立即消费（传进上面这些入口），不要存
+  起来跨函数用 —— 这一条写在 `linux/cpumask.h` 的文件头里。
+
+**账本**（`arkrtos_ldrv_irq_domain_stats_t` 新增五个字段，`[GPIOIRQ]` 现读现打）：
+`wake_lines`（当前 `wake_depth > 0` 的线数）、`wake_depth`（计数总和）、
+`wake_refused`、`affinity_set`、`affinity_refused`。另有一个只在 reset 时出现的
+`wake_leaked`：`arkrtos_ldrv_reset()` **不**替驱动撤销唤醒（那时控制器可能已经注销，
+那块寄存器不属于我们了），而是把「还开着的线」计数留下 —— 驱动忘 `disable_irq_wake`
+的证据必须能看见，不能靠人回忆。
+
+**QEMU 实测（`LDRV=1`，`mcimx6ul-evk`，接在 §4.21 的 `[GPIOIRQ]` 组里）**：
+
+```
+[GPIOIRQ] wake_rc=-95          # i.MX6UL 的 GPIO 没有唤醒位（唤醒在 GPC）⇒ -EOPNOTSUPP
+[GPIOIRQ] wake_depth=0         # 拒绝之后不记账
+[GPIOIRQ] aff_hint_rc=0        # cpumask_of(0) 接受
+[GPIOIRQ] aff_empty_rc=-22     # 空掩码拒绝
+[GPIOIRQ] aff_cpu1_rc=-22      # 不含 CPU0 的掩码拒绝，不改写
+[GPIOIRQ] wake_lines=0
+[GPIOIRQ] wake_refused=1
+[GPIOIRQ] affinity_set=1
+[GPIOIRQ] affinity_refused=2
+```
+
+这九行的方向是**故意的**：本档没有一条能成功的唤醒 —— 因为这块 SoC 的 GPIO 本来
+就没有唤醒位，写成"成功"才是假读数。宿主侧另用三个假 `irq_chip`（支持 / 不支持 /
+支持但拒绝）验成功路径、引用计数与回滚，见 `test_ldrv_host.c` 的
+`test_irq_wake_affinity()`（40 条断言）。
+
+**门禁**：`tools/ldrv_gate.py` 的 `[GPIOIRQ]` 段新增九条逐行对账（含 `-95` / `-22`
+这两个具体错误码），并加四条变异自检 —— 把 `wake_rc` 改成 0、拒绝却记账、
+`aff_cpu1_rc` 改成 0、空掩码改成 0，四者都必须把这道门禁变红。关档 `nm` 的符号
+黑名单也加了 `irq_set_wake`/`enable_irq_wake`/`irq_set_affinity` 三个。
+
+**仍然不做**（都是明说的边界，不是遗漏）：真正的多核亲和性（本内核单核，SMP 只有
+骨架）、per-line 优先级与优先级继承（优先级由板级直接编程）、`irq_set_wake` 的
+**硬件**一半（GPC 唤醒源、pinmux 唤醒配置、suspend/resume 状态机）—— 本内核没有
+电源管理子系统，这一层只保证"驱动问得到答案，且答案要么是它，要么是明确的拒绝"。
+
 ## 5 开关与构建
 
 - 开关：`ARKRTOS_USE_LINUX_DRV`，**默认 0**（`kernelsrc/include/arkrtos_features.h`
@@ -1203,7 +1288,7 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [LDRV] to_irq_b1=197
 [LDRV] to_irq_end=319
 [LDRV] regs after-free gdir=00000100 dr=00000000 psr=00000000
-[LDRV] stats devices=9 drivers=5 probed=8 failed=1 chips=5 gpios=160 requests=1 heap_used=688 peak=728 fail=0 devres=12
+[LDRV] stats devices=9 drivers=5 probed=8 failed=1 chips=5 gpios=160 requests=1 heap_used=728 peak=768 fail=0 devres=12
 [LDRV] PASS
 [GPIOD] count_null=1
 [GPIOD] count_reset=1
@@ -1493,7 +1578,7 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 | `irq=98 irq_hi=99` … `irq=106 irq_hi=107` | 五路 GPIO 的两个合并中断（低/高）来自板级 IRQ 资源，扁平 INTID **不加 32**；驱动只记到日志，不参与编号 |
 | `to_irq=165` / `to_irq_b1=197` / `to_irq_end=319` | `gpio_to_irq` 走 `irq_domain`：域基址 160 + bank×32 + 线偏移（bank0 线 5、bank1 线 5、bank4 线 31） |
 | `[GPIOD] to_irq=167` | 描述符经自己的 chip 与域解析：bank0 线 7 → 160+7 |
-| `heap_used=688 peak=728 devres=12` | arena 记账；`devres=12` 证明 13 条登记里失败探测的那 1 块已回卷；`requests=1` 是 gpio-key 常驻占的一条线 |
+| `heap_used=728 peak=768 devres=12` | arena 记账；`devres=12` 证明 13 条登记里失败探测的那 1 块已回卷；`requests=1` 是 gpio-key 常驻占的一条线。2026-12-02 起比旧值多 40 字节：`struct irq_desc` 增 4 字节 `wake_depth`，此处恰好 10 条 desc 已分配（5 bank × 2 条合并父线）—— 数值变化本身即「描述符按线真实分配」的旁证 |
 | `regs out1 gdir=00000120` | bit5 是演示自己开的输出；bit8 是 gpio-key 的「片上电平源」（见 §4.21），所以两处读数都带着它 |
 | `lo_active_low=1` | 描述符的极性来自属性第二格（`7,1`），不是驱动猜的 |
 | `out_low_raw=1` / `out_low_logic=0` | active-low 的 OUT_LOW 驱动物理线为高，逻辑读回 0 |
@@ -1624,6 +1709,15 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
 [GPIOIRQ] chained=2
 [GPIOIRQ] bad=0
 [GPIOIRQ] type_missing=0
+[GPIOIRQ] wake_rc=-95
+[GPIOIRQ] wake_depth=0
+[GPIOIRQ] aff_hint_rc=0
+[GPIOIRQ] aff_empty_rc=-22
+[GPIOIRQ] aff_cpu1_rc=-22
+[GPIOIRQ] wake_lines=0
+[GPIOIRQ] wake_refused=1
+[GPIOIRQ] affinity_set=1
+[GPIOIRQ] affinity_refused=2
 [GPIOIRQ] PASS
 ```
 
@@ -1757,18 +1851,18 @@ ark-ldrv-probe-fail.0: intentional failure (negative probe)
    `MXC_GPIO_NR_LINES` 求出、合并中断号从 `IMX6UL_GPIO_IRQ(n)` 求出，不抄常数；
    `gpio_to_irq` 的期望值按这套编号现算，且旧降级行 `no interrupt described`
    断言不得再出现（资源丢了必须响亮）；外加负向探测 `rc=-5`、gpiolib 读数、账本
-   行（`heap_used=688 peak=728 devres=12`）、27 行 `[I2C]`、15 行 `[GPIOD]` + 11 行 `[REGMAP]` +
+   行（`heap_used=728 peak=768 devres=12`）、27 行 `[I2C]`、15 行 `[GPIOD]` + 11 行 `[REGMAP]` +
    14 行 `[PINCTRL]` + 16 行 `[DMA]` + 17 行 `[SG]` + 29 行 `[DMAPOOL]` +
    21 行 `[DMAMASK]` + 36 行 `[SPI]` + 9 行 `[GPIOARR]` + 9 行 `[DEBOUNCE]` + 10 行 `[HOG]` +
    7 行 `[IRQSHARE]` + 11 行 `[IRQTHREAD]` + 19 行 `[CLK]` + 49 行 `[SYSFS]` +
-   34 行 `[DBGFS]` + 36 行 `[DMAENG]` + 44 行 `[IOMMU]` + 21 行 `[GPIOIRQ]`
+   34 行 `[DBGFS]` + 36 行 `[DMAENG]` + 44 行 `[IOMMU]` + 30 行 `[GPIOIRQ]`
    读数与二十二个 `PASS`
    （`[DMA]` 那段多一行 `mask_noptr`），且不得出现
    `FAIL`/`A7 FATAL`/`A7 FAULT`/`STK`。**同一颗内核再建一次 `LDRVFS=1`**，
    跑第二个 QEMU 并逐行核对 34 行 `[LDRVFS]` + `[LDRVFS] PASS`（上面那批行必须
    一字不变）；`LDRVFS=0` 的档里出现任何一行 `[LDRVFS]` 直接判红。
 
-门禁自带 `self_check()`：合成两份好日志（`LDRVFS=0/1`）必须全过；196 类坏日志（缺 `[LDRV] PASS`、
+门禁自带 `self_check()`：合成两份好日志（`LDRVFS=0/1`）必须全过；200 类坏日志（缺 `[LDRV] PASS`、
 基址错、探测数错、devres 未回卷、heap 数错、errno 错、编号边界错、GPIO 中断号丢失、
 bank1 借用 bank0 的合并号、最后一线不加偏移、probe 摘要漏 `irq=`、
 负向 rc 错、漏进 `FAIL`、漏进 `A7 FATAL`、gpiod 中断号映射丢失、gpiod noent 错、

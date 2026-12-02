@@ -19,10 +19,27 @@
 *              的事件送进内核中断核心（GIC 上的 GPIO 就是这条链）。
 *
 *          **边界（写在前面）**：
-*            - 没有 `irq_desc` 树、没有 `irq_set_affinity`、没有 threaded IRQ
-*              的调度（线程化在 `linux/interrupt.h` 那一层，是 action 级的）；
+*            - 没有 `irq_desc` 树（desc 是平表，见实现处的 `ARK_LDRV_IRQ_DESC_MAX`）；
+*              没有 threaded IRQ 的调度（线程化在 `linux/interrupt.h` 那一层，
+*              是 action 级的）；
 *            - `irq_data.chip_data` 由驱动自己管，本层不分配、不释放；
 *            - 流处理器在**关中断上下文**里跑，处理器里不得阻塞。
+*
+*          **亲和性与唤醒（2026-12-02 补）**：两者都只做「单核上说得通」的
+*          那一半，且都是 fail-closed：
+*            - `irq_set_affinity_hint()` / `irq_set_affinity()`：掩码里带 CPU0
+*              就接受（本内核只有一个核，带 CPU0 即「这条线跑得动」），不带
+*              CPU0 的掩码回 `-EINVAL` —— 不是「悄悄改成 CPU0」，那会让驱动
+*              以为自己把一个必须在别的核上处理的线配好了；`NULL` 是 Linux
+*              的「清除提示」语义，只有 `_hint` 接受。
+*            - `enable_irq_wake()` / `disable_irq_wake()`：按 Linux 语义**引用
+*              计数**，只在 0→1 与 1→0 时调 `irq_chip.irq_set_wake()`。控制器
+*              没实现该回调时回 `-EOPNOTSUPP` 且**不记账**（wake_depth 保持 0）
+*              —— 本内核没有电源管理子系统，一条线的唤醒能力只能由控制器
+*              自己回答；本层绝不替它答应。`irq_set_wake()` 是不计数的那一档
+*              （Linux 同名语义）：直接问控制器。
+*            - 唤醒的**硬件**动作（GPC / pinmux / EXTI 唤醒位）属于板级与
+*              具体芯片，本层只提供回调与账本；没有回调 = 如实报不支持。
 *
 *          **共享线与这里的关系**：Linux 的 action chain（一条线挂多个处理器）
 *          在 `linux/interrupt.h` 那一层做；本层一条 virq 只有一个「事件流」，
@@ -36,6 +53,7 @@
 
 #include <linux/types.h>
 #include <linux/errno.h>
+#include <linux/cpumask.h>
 
 /* 硬件中断号：控制器内部的编号（gpio 的线偏移、GIC 的 INTID）。
  * virq（`irq` 参数）是内核账本里的编号，两者可以不同 —— 见 irqdomain.h。 */
@@ -89,6 +107,11 @@ struct irq_chip {
     void (*irq_ack)(struct irq_data *data);
     /* 编程触发类型（电平/边沿、极性）。返回 0 = 成功，负 = 不支持该类型。 */
     int  (*irq_set_type)(struct irq_data *data, unsigned int type);
+
+    /* 把这条线设为/取消为唤醒源。返回 0 = 已编程；-EOPNOTSUPP = 这个控制器
+     * 没有唤醒通路（例如 i.MX6UL 的 GPIO：唤醒由 GPC 管，不在 GPIO 里）。
+     * 为空 = 本层直接回 -EOPNOTSUPP，不记账 —— 见文件头的 fail-closed 说明。 */
+    int  (*irq_set_wake)(struct irq_data *data, unsigned int on);
 };
 
 /* 事件流处理器：在关中断上下文里跑，desc 里有 irq_data 与 handler_data。 */
@@ -103,6 +126,9 @@ struct irq_desc {
     struct irq_data     irq_data;
     irq_flow_handler_t  handle_irq;
     void               *handler_data;
+    /* enable_irq_wake() 的引用计数：只在 0→1 时调 chip，1→0 时撤销。
+     * 控制器不支持时它永远是 0（本层不记账）。 */
+    unsigned int        wake_depth;
 };
 
 /* ------------------------------------------------------------------
@@ -131,6 +157,48 @@ struct irq_data *irq_get_irq_data(unsigned int irq);
 *       不要把它当成「设置成功」。
 */
 int irq_set_irq_type(unsigned int irq, unsigned int type);
+
+/* ------------------------------------------------------------------
+ * 亲和性（单核语义）与唤醒源（引用计数 + 控制器回调）
+ * ------------------------------------------------------------------ */
+
+/**
+* @brief 给一条线提一个「跑在哪些核上」的提示（Linux 同名，提示不是命令）
+* @param m CPU 掩码；NULL = 清除提示（Linux 语义）
+* @return 0 接受；-EINVAL 空掩码或不含 CPU0；-ENXIO 该线没有 desc
+* @details 本内核单核：带 CPU0 的掩码接受，不带 CPU0 的**拒绝**而不是改写。
+*          接受与否都不影响事件流 —— 提示不改变任何硬件状态。
+*/
+int irq_set_affinity_hint(unsigned int irq, const struct cpumask *m);
+
+/**
+* @brief 真正设置一条线的目标核（Linux 同名，这里是单核版）
+* @param m CPU 掩码；NULL 是非法（与 Linux 一致：真设置没有「清除」）
+* @return 0 接受；-EINVAL 空掩码/不含 CPU0/NULL；-ENXIO 该线没有 desc
+*/
+int irq_set_affinity(unsigned int irq, const struct cpumask *m);
+
+/**
+* @brief 直接问控制器：把这条线设为（on=1）/取消（on=0）唤醒源。不计数
+* @return 0 已编程；-EOPNOTSUPP 控制器没有唤醒通路；-ENXIO 该线没有 desc
+* @note 要用引用计数请走 `enable_irq_wake()` / `disable_irq_wake()`。
+*/
+int irq_set_wake(unsigned int irq, unsigned int on);
+
+/**
+* @brief 打开一条线的唤醒源（引用计数，Linux 同名）
+* @return 0 成功；-EOPNOTSUPP 控制器不支持且**未记账**；负 = 控制器拒绝
+*/
+int enable_irq_wake(unsigned int irq);
+
+/**
+* @brief 关掉一条线的唤醒源（引用计数，Linux 同名）
+* @return 0 成功；-EINVAL 本来就没开；负 = 控制器拒绝（计数回滚）
+*/
+int disable_irq_wake(unsigned int irq);
+
+/** @brief 当前引用计数；没有这条线返回 -ENXIO */
+int irq_get_wake_depth(unsigned int irq);
 
 /* ------------------------------------------------------------------
  * 事件流

@@ -5197,6 +5197,133 @@ static void test_gpio_irq_chain(void)
           "parent controller unregistered");
 }
 
+/* ---- 唤醒源与亲和性（2026-12-02）------------------------------------
+ *
+ * 这两块都是「单核上只能说一半」的接口，判据因此不是「配上了」，而是
+ * **答不上来时怎么拒绝**：
+ *   - 没有 desc → -ENXIO（不是 -EINVAL：区别是「线没绑定」还是「参数错」）；
+ *   - 控制器没实现 irq_set_wake → -EOPNOTSUPP，且 wake_depth 保持 0；
+ *   - 控制器编程失败 → 错误原样上报，计数回滚，不让驱动以为已撤销；
+ *   - 亲和性：带 CPU0 接受，空掩码 / 不含 CPU0 拒绝；NULL 只有 hint 接受。
+ */
+
+static unsigned int s_wake_on;      /* 假 chip 的「硬件」状态 */
+static unsigned int s_wake_calls;   /* irq_set_wake 被调次数 */
+
+static int wake_capable_set(struct irq_data *d, unsigned int on)
+{
+    (void)d;
+    s_wake_calls++;
+    s_wake_on = on;
+    return 0;
+}
+
+static int wake_failing_set(struct irq_data *d, unsigned int on)
+{
+    (void)d;
+    (void)on;
+    return -ENOSYS;     /* 「这条线归别的子系统管」那种回答 */
+}
+
+static struct irq_chip s_wake_chip = {
+    .name = "wake-capable",
+    .irq_set_wake = wake_capable_set,
+};
+
+static struct irq_chip s_nowake_chip = {
+    .name = "wake-less",
+};
+
+static struct irq_chip s_wakefail_chip = {
+    .name = "wake-fails",
+    .irq_set_wake = wake_failing_set,
+};
+
+static void test_irq_wake_affinity(void)
+{
+    arkrtos_ldrv_irq_domain_stats_t ds;
+    unsigned int irq = 310u;
+    unsigned int other = 311u;
+    struct cpumask m;
+
+    /* ① 一条没绑定的线：每个入口都必须回 -ENXIO，而不是「默默成功」。 */
+    CK_EQ(irq_set_wake(irq, 1u), -ENXIO, "wake: unbound line -> -ENXIO");
+    CK_EQ(enable_irq_wake(irq), -ENXIO, "enable_irq_wake: unbound -> -ENXIO");
+    CK_EQ(disable_irq_wake(irq), -ENXIO, "disable_irq_wake: unbound -> -ENXIO");
+    CK_EQ(irq_get_wake_depth(irq), -ENXIO, "wake depth: unbound -> -ENXIO");
+    CK_EQ(irq_set_affinity_hint(irq, cpumask_of(0u)), -ENXIO,
+          "affinity hint: unbound -> -ENXIO");
+    CK_EQ(irq_set_affinity(irq, cpumask_of(0u)), -ENXIO,
+          "affinity: unbound -> -ENXIO");
+
+    /* ② 控制器没有唤醒通路：-EOPNOTSUPP 且不记账（fail-closed 的核心）。 */
+    CK_EQ(irq_set_chip_and_handler(irq, &s_nowake_chip, handle_level_irq), 0,
+          "bind a chip without irq_set_wake");
+    CK_EQ(enable_irq_wake(irq), -EOPNOTSUPP,
+          "no irq_set_wake -> -EOPNOTSUPP (not a silent success)");
+    CK_EQ(irq_get_wake_depth(irq), 0, "refused wake leaves depth at 0");
+    CK_EQ(disable_irq_wake(irq), -EINVAL, "nothing to disable -> -EINVAL");
+
+    /* ③ 控制器编程失败：错误原样上报，计数不涨。 */
+    CK_EQ(irq_set_chip_and_handler(other, &s_wakefail_chip, handle_level_irq), 0,
+          "bind a chip whose irq_set_wake fails");
+    CK_EQ(enable_irq_wake(other), -ENOSYS, "chip refusal is propagated verbatim");
+    CK_EQ(irq_get_wake_depth(other), 0, "failed program leaves depth at 0");
+
+    /* ④ 引用计数：只有 0→1 / 1→0 动硬件。 */
+    s_wake_on = 0u;
+    s_wake_calls = 0u;
+    CK_EQ(irq_set_chip_and_handler(irq, &s_wake_chip, handle_level_irq), 0,
+          "rebind a wake-capable chip on the same line");
+    CK_EQ(enable_irq_wake(irq), 0, "first enable accepted");
+    CK_EQ(s_wake_calls, 1, "hardware programmed once");
+    CK_EQ(s_wake_on, 1u, "hardware is armed");
+    CK_EQ(enable_irq_wake(irq), 0, "second enable accepted (shared line)");
+    CK_EQ(s_wake_calls, 1, "second enable does not touch the controller again");
+    CK_EQ(irq_get_wake_depth(irq), 2, "depth counts both users");
+    CK_EQ(disable_irq_wake(irq), 0, "first disable accepted");
+    CK_EQ(s_wake_calls, 1, "still armed while one user remains");
+    CK_EQ(s_wake_on, 1u, "hardware still armed");
+    CK_EQ(disable_irq_wake(irq), 0, "second disable accepted");
+    CK_EQ(s_wake_calls, 2, "last disable turns the controller off");
+    CK_EQ(s_wake_on, 0u, "hardware disarmed");
+    CK_EQ(disable_irq_wake(irq), -EINVAL, "extra disable refused");
+
+    /* ⑤ irq_set_wake() 是不计数的那一档：动硬件，不碰 depth。 */
+    CK_EQ(irq_set_wake(irq, 1u), 0, "raw irq_set_wake accepted");
+    CK_EQ(s_wake_on, 1u, "raw call programmed the controller");
+    CK_EQ(irq_get_wake_depth(irq), 0, "raw call does not bump the refcount");
+    CK_EQ(irq_set_wake(irq, 0u), 0, "raw irq_set_wake off accepted");
+
+    /* ⑥ 亲和性：单核语义。带 CPU0 接受；空掩码 / 不含 CPU0 一律拒绝。 */
+    CK_EQ(irq_set_affinity_hint(irq, cpumask_of(0u)), 0,
+          "hint with CPU0 accepted");
+    CK_EQ(irq_set_affinity(irq, cpumask_of(0u)), 0, "affinity with CPU0 accepted");
+    CK_EQ(irq_set_affinity_hint(irq, (const struct cpumask *)0), 0,
+          "NULL clears a hint (Linux semantics)");
+    CK_EQ(irq_set_affinity(irq, (const struct cpumask *)0), -EINVAL,
+          "NULL is not a valid affinity setting");
+    cpumask_clear(&m);
+    CK_EQ(irq_set_affinity_hint(irq, &m), -EINVAL, "empty mask refused");
+    CK_EQ(irq_set_affinity(irq, cpumask_of(1u)), -EINVAL,
+          "affinity for a CPU we do not have is refused, not rewritten");
+
+    /* ⑦ 账本：wake_lines 反映真实占用，计数把「拒绝」与「成功」分开。 */
+    CK_EQ(arkrtos_ldrv_irq_domain_stats(&ds), 0, "domain stats readable");
+    CK_EQ(ds.wake_lines, 0u, "no line is left armed");
+    CK_EQ(ds.wake_depth, 0u, "refcount total is back to zero");
+    /* 精确值而不是下界：本用例是本层唯一调用这些入口的地方，计数要是对不上
+     * 就说明别处悄悄改了行为（下界断言会把「多了几次」这种退化放过去）。 */
+    if ((ds.wake_refused != 2u) || (ds.affinity_set != 2u) ||
+        (ds.affinity_refused != 3u)) {
+        printf("  FAIL: counters wake_refused=%u affinity_set=%u affinity_refused=%u\n",
+               (unsigned)ds.wake_refused, (unsigned)ds.affinity_set,
+               (unsigned)ds.affinity_refused);
+        g_fails++;
+    }
+    g_checks++;
+}
+
 int main(void)
 {
     /* 输出不缓冲：用例中途崩掉时已经跑过的行不能陪着一块丢 —— 门禁要能
@@ -5225,6 +5352,7 @@ int main(void)
     test_spi();
     test_iommu();
     test_gpio_irq_chain();
+    test_irq_wake_affinity();
     test_printf();
     test_reset_semantics();
     test_irq();

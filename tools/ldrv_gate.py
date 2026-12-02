@@ -361,10 +361,13 @@ def judge(text, geo, ldrvfs=False):
     #     devres=12 证明负向探测的 1 块已回卷（13 条登记 - 1 条失败回卷）。 ---
     # requests=1：gpio-key 常驻占着一条线（其余演示各自回卷干净）；
     # heap_used/peak 仍是定值 —— 证明新加的 key 设备没从 arena 额外要块。
+    # 2026-12-02：`struct irq_desc` 增 4 字节 `wake_depth`，此刻恰好 10 条
+    # desc（5 bank × 2 条合并父线）已分配 ⇒ 688+40 / 728+40。数值变化本身
+    # 就是「描述符表按线真实分配」的旁证，不是随手换了一个魔数。
     need(r"^\[LDRV\] stats devices=%d drivers=%d probed=%d failed=1 chips=%d "
-         r"gpios=%d requests=1 heap_used=688 peak=728 fail=0 devres=12$"
+         r"gpios=%d requests=1 heap_used=728 peak=768 fail=0 devres=12$"
          % (devices, drivers, num + 3, num, total_gpios),
-         "stats line (requests=1 heap_used=688 peak=728 devres=12)")
+         "stats line (requests=1 heap_used=728 peak=768 devres=12)")
 
     need(r"^\[LDRV\] PASS$", "PASS")
 
@@ -944,6 +947,24 @@ def judge(text, geo, ldrvfs=False):
     need(r"^\[GPIOIRQ\] bad=0$", "gpioirq: no bad domain/chip calls")
     need(r"^\[GPIOIRQ\] type_missing=0$",
          "gpioirq: trigger type was programmed for both requests")
+    # 唤醒源与亲和性（2026-12-02）：这两块的价值全在「答不上来时怎么拒绝」，
+    # 所以判据是**具体的拒绝码**而不是「调用过」：
+    #   - 本档 irq_chip 没有 irq_set_wake（i.MX6UL 的唤醒在 GPC）⇒ -EOPNOTSUPP(95)；
+    #   - 拒绝之后 wake_depth 必须还是 0（fail-closed，不替控制器答应）；
+    #   - 亲和性带 CPU0 接受，空掩码 / CPU1 一律 -EINVAL(22)，且不被悄悄改写。
+    need(r"^\[GPIOIRQ\] wake_rc=-95$",
+         "gpioirq: wake on a chip without irq_set_wake must be -EOPNOTSUPP")
+    need(r"^\[GPIOIRQ\] wake_depth=0$",
+         "gpioirq: a refused wake must not be accounted")
+    need(r"^\[GPIOIRQ\] aff_hint_rc=0$", "gpioirq: hint with CPU0 accepted")
+    need(r"^\[GPIOIRQ\] aff_empty_rc=-22$", "gpioirq: empty mask refused")
+    need(r"^\[GPIOIRQ\] aff_cpu1_rc=-22$",
+         "gpioirq: a mask without CPU0 refused, not rewritten")
+    need(r"^\[GPIOIRQ\] wake_lines=0$", "gpioirq: no line left armed")
+    need(r"^\[GPIOIRQ\] wake_refused=1$", "gpioirq: one wake refusal counted")
+    need(r"^\[GPIOIRQ\] affinity_set=1$", "gpioirq: one affinity accepted")
+    need(r"^\[GPIOIRQ\] affinity_refused=2$",
+         "gpioirq: two affinity refusals counted")
     need(r"^\[GPIOIRQ\] PASS$", "GPIOIRQ PASS")
 
     if "wait1_timeout" in text or "wait2_timeout" in text:
@@ -1029,7 +1050,8 @@ def _synthetic(geo, **over):
     num = geo["num"]
     lines = geo["lines"]
     total = num * lines
-    heap_used = over.get("heap_used", 688)
+    heap_used = over.get("heap_used", 728)
+    peak = over.get("peak", 768)
     devres = over.get("devres", 12)
     dbase = geo["domain_base"]
     relay = over.get("relay", 1 << 8)
@@ -1066,9 +1088,9 @@ def _synthetic(geo, **over):
                    dbase + (num - 1) * lines + lines - 1),
         "[LDRV] regs after-free gdir=%08x dr=00000000 psr=00000000" % relay,
         "[LDRV] stats devices=%d drivers=5 probed=%d failed=1 chips=%d "
-        "gpios=%d requests=1 heap_used=%d peak=728 fail=0 devres=%d"
+        "gpios=%d requests=1 heap_used=%d peak=%d fail=0 devres=%d"
         % (over.get("devices", num + 4), over.get("probed", num + 3), num,
-           total, heap_used, devres),
+           total, heap_used, peak, devres),
     ]
     if over.get("pass", True):
         rows.append("[LDRV] PASS")
@@ -1449,6 +1471,15 @@ def _synthetic(geo, **over):
             "[GPIOIRQ] chained=%d" % over.get("gi_chained", 2),
             "[GPIOIRQ] bad=%d" % over.get("gi_bad", 0),
             "[GPIOIRQ] type_missing=%d" % over.get("gi_type", 0),
+            "[GPIOIRQ] wake_rc=%d" % over.get("gi_wake", -95),
+            "[GPIOIRQ] wake_depth=%d" % over.get("gi_wakedepth", 0),
+            "[GPIOIRQ] aff_hint_rc=%d" % over.get("gi_affhint", 0),
+            "[GPIOIRQ] aff_empty_rc=%d" % over.get("gi_affempty", -22),
+            "[GPIOIRQ] aff_cpu1_rc=%d" % over.get("gi_affcpu1", -22),
+            "[GPIOIRQ] wake_lines=%d" % over.get("gi_wakelines", 0),
+            "[GPIOIRQ] wake_refused=%d" % over.get("gi_wakeref", 1),
+            "[GPIOIRQ] affinity_set=%d" % over.get("gi_affset", 1),
+            "[GPIOIRQ] affinity_refused=%d" % over.get("gi_affref", 2),
         ]
         if over.get("gi_pass", True):
             rows.append("[GPIOIRQ] PASS")
@@ -1706,6 +1737,10 @@ def self_check():
         ("domain missing for a controller", {"gi_domains": 4}),
         ("one line never mapped", {"gi_maps": 159}),
         ("handler reports the wrong pin", {"gi_gpio": 9}),
+        ("wake refusal reported as success", {"gi_wake": 0}),
+        ("refused wake still accounted", {"gi_wakedepth": 1, "gi_wakelines": 1}),
+        ("affinity without CPU0 accepted", {"gi_affcpu1": 0}),
+        ("empty affinity mask accepted", {"gi_affempty": 0}),
         ("GPIOIRQ PASS missing", {"gi_pass": False}),
         ("spi jedec read wrong", {"spi_jedec": 0}),
         ("spi sysfs and direct reads disagree", {"spi_rdid": 0xEF4016}),
@@ -1902,7 +1937,8 @@ def check_off_symbols(toolchain):
              if re.search(r"\b(arkrtos_ldrv_\w+|gpio_request|gpiochip_add_data|"
                           r"platform_driver_register|of_property_read_u32|"
                           r"spi_register_controller|spi_new_device|"
-                          r"spi_write_then_read|imx_ecspi_stat)\b", ln)]
+                          r"spi_write_then_read|imx_ecspi_stat|"
+                          r"irq_set_wake|enable_irq_wake|irq_set_affinity)\b", ln)]
     if leaks:
         bad("LDRV=0 still defines shim symbols: %s" % leaks[:5], "off-symbols")
     else:

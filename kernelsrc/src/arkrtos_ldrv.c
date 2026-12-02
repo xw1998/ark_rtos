@@ -4391,6 +4391,10 @@ static u32                  s_irq_generic_calls;      /* generic_handle_irq 次�
 static u32                  s_irq_chained_calls;      /* 级联父线处理器次数 */
 static u32                  s_irq_domain_bad;         /* 域层坏调用（参数/表满） */
 static u32                  s_irq_type_missing;       /* request_irq 声明了触发类型但控制器不支持 */
+static u32                  s_irq_wake_refused;       /* 控制器没有唤醒通路 / 唤醒编程失败次数 */
+static u32                  s_irq_affinity_set;        /* 接受了的亲和性请求次数 */
+static u32                  s_irq_affinity_refused;    /* 被拒的亲和性请求（空掩码 / 不含 CPU0） */
+static u32                  s_irq_wake_leaked;         /* reset 时仍处于唤醒态的线数 */
 
 static ldrv_irq_desc_slot_t *ldrv_desc_find(unsigned int irq)
 {
@@ -4423,6 +4427,7 @@ static ldrv_irq_desc_slot_t *ldrv_desc_ensure(unsigned int irq)
             slot->desc.irq_data.chip_data = (void *)0;
             slot->desc.handle_irq = (irq_flow_handler_t)0;
             slot->desc.handler_data = (void *)0;
+            slot->desc.wake_depth = 0u;
             s_irq_desc_used++;
             return slot;
         }
@@ -4447,6 +4452,7 @@ static void ldrv_desc_release(ldrv_irq_desc_slot_t *slot)
     slot->desc.irq_data.chip_data = (void *)0;
     slot->desc.handle_irq = (irq_flow_handler_t)0;
     slot->desc.handler_data = (void *)0;
+    slot->desc.wake_depth = 0u;
     if (s_irq_desc_used > 0u) {
         s_irq_desc_used--;
     }
@@ -4501,6 +4507,131 @@ int irq_set_irq_type(unsigned int irq, unsigned int type)
         return -ENXIO;
     }
     return slot->desc.irq_data.chip->irq_set_type(&slot->desc.irq_data, type);
+}
+
+/* ---- 亲和性与唤醒源 --------------------------------------------------
+ *
+ * 两块都只做「单核上说得通」的那一半，理由写在 linux/irq.h 的文件头：
+ *   亲和性：带 CPU0 的掩码接受，不带 CPU0 的掩码拒绝（不是悄悄改成 CPU0）；
+ *   唤醒：按引用计数问控制器，控制器没实现就回 -EOPNOTSUPP 且不记账。
+ *
+ * 为什么拒绝而不是改写掩码：驱动写 `irq_set_affinity(irq, cpumask_of(3))`
+ * 的意图是「这条线的实时性要求只有 3 号核能满足」。悄悄挪到 CPU0 会让驱动
+ * 以为约束已经生效，而实际上它在一个不合适的核上跑 —— 这是**静默的错误**，
+ * 比明确 -EINVAL 危险得多。
+ */
+
+int irq_set_affinity_hint(unsigned int irq, const struct cpumask *m)
+{
+    if (ldrv_desc_find(irq) == (ldrv_irq_desc_slot_t *)0) {
+        return -ENXIO;
+    }
+    if (m == (const struct cpumask *)0) {
+        /* Linux 同名语义：NULL = 清除提示。提示本身没被本层保存，这里只是
+         * 「接受」——不要为了「有副作用」去记一个假状态。 */
+        return 0;
+    }
+    if ((cpumask_empty(m) != 0) || (cpumask_test_cpu(0u, m) == 0)) {
+        s_irq_affinity_refused++;
+        return -EINVAL;
+    }
+    s_irq_affinity_set++;
+    return 0;
+}
+
+int irq_set_affinity(unsigned int irq, const struct cpumask *m)
+{
+    if (ldrv_desc_find(irq) == (ldrv_irq_desc_slot_t *)0) {
+        return -ENXIO;
+    }
+    if ((m == (const struct cpumask *)0) || (cpumask_empty(m) != 0) ||
+        (cpumask_test_cpu(0u, m) == 0)) {
+        s_irq_affinity_refused++;
+        return -EINVAL;
+    }
+    s_irq_affinity_set++;
+    return 0;
+}
+
+int irq_set_wake(unsigned int irq, unsigned int on)
+{
+    ldrv_irq_desc_slot_t *slot = ldrv_desc_find(irq);
+
+    if ((slot == (ldrv_irq_desc_slot_t *)0) ||
+        (slot->desc.irq_data.chip == (struct irq_chip *)0)) {
+        return -ENXIO;
+    }
+    if (slot->desc.irq_data.chip->irq_set_wake ==
+        (int (*)(struct irq_data *, unsigned int))0) {
+        /* 控制器没有唤醒通路：如实报，不记账。这是本层最重要的一条纪律 ——
+         * 没有电源管理子系统时，「已设为唤醒源」只能由控制器回答。 */
+        s_irq_wake_refused++;
+        return -EOPNOTSUPP;
+    }
+    return slot->desc.irq_data.chip->irq_set_wake(&slot->desc.irq_data, on);
+}
+
+int enable_irq_wake(unsigned int irq)
+{
+    ldrv_irq_desc_slot_t *slot = ldrv_desc_find(irq);
+    int rc;
+
+    if ((slot == (ldrv_irq_desc_slot_t *)0) ||
+        (slot->desc.irq_data.chip == (struct irq_chip *)0)) {
+        return -ENXIO;
+    }
+    if (slot->desc.irq_data.chip->irq_set_wake ==
+        (int (*)(struct irq_data *, unsigned int))0) {
+        s_irq_wake_refused++;
+        return -EOPNOTSUPP;
+    }
+    if (slot->desc.wake_depth == 0u) {
+        /* 只有 0→1 才动硬件：两个驱动共用一条线时，第二个 enable 不该把
+         * 第一个的配置再写一遍（对某些芯片是「重写中断寄存器」，会丢事件）。 */
+        rc = slot->desc.irq_data.chip->irq_set_wake(&slot->desc.irq_data, 1u);
+        if (rc != 0) {
+            s_irq_wake_refused++;
+            return rc;
+        }
+    }
+    slot->desc.wake_depth++;
+    return 0;
+}
+
+int disable_irq_wake(unsigned int irq)
+{
+    ldrv_irq_desc_slot_t *slot = ldrv_desc_find(irq);
+    int rc;
+
+    if ((slot == (ldrv_irq_desc_slot_t *)0) ||
+        (slot->desc.irq_data.chip == (struct irq_chip *)0)) {
+        return -ENXIO;
+    }
+    if (slot->desc.wake_depth == 0u) {
+        return -EINVAL;     /* 本来就没开：不假装关成功 */
+    }
+    slot->desc.wake_depth--;
+    if (slot->desc.wake_depth == 0u) {
+        rc = slot->desc.irq_data.chip->irq_set_wake(&slot->desc.irq_data, 0u);
+        if (rc != 0) {
+            /* 控制器拒绝撤销：把计数还回去，让下一次 disable 还能重试。
+             * 不还回去的话，驱动会以为「已关」，而硬件仍在唤醒。 */
+            slot->desc.wake_depth++;
+            s_irq_wake_refused++;
+            return rc;
+        }
+    }
+    return 0;
+}
+
+int irq_get_wake_depth(unsigned int irq)
+{
+    ldrv_irq_desc_slot_t *slot = ldrv_desc_find(irq);
+
+    if (slot == (ldrv_irq_desc_slot_t *)0) {
+        return -ENXIO;
+    }
+    return (int)slot->desc.wake_depth;
 }
 
 /* 把 IRQF_TRIGGER_* / IORESOURCE_IRQ_* 翻成 IRQ_TYPE_*。没有触发位返回 0。 */
@@ -5019,6 +5150,22 @@ int32 arkrtos_ldrv_irq_domain_stats(arkrtos_ldrv_irq_domain_stats_t *out)
     out->chained_calls = s_irq_chained_calls;
     out->bad_calls     = s_irq_domain_bad;
     out->type_missing  = s_irq_type_missing;
+    out->wake_lines    = 0u;
+    out->wake_depth    = 0u;
+    out->wake_leaked   = s_irq_wake_leaked;
+    out->affinity_set  = s_irq_affinity_set;
+    out->affinity_refused = s_irq_affinity_refused;
+    {
+        u32 i;
+
+        for (i = 0u; i < ARK_LDRV_IRQ_DESC_MAX; i++) {
+            if ((s_irq_descs[i].used != 0u) && (s_irq_descs[i].desc.wake_depth != 0u)) {
+                out->wake_lines++;
+                out->wake_depth += s_irq_descs[i].desc.wake_depth;
+            }
+        }
+    }
+    out->wake_refused  = s_irq_wake_refused;
     return ARKRTOS_LDRV_OK;
 }
 
@@ -5033,6 +5180,13 @@ static void ldrv_irq_domain_reset(void)
         s_irq_descs[i].desc.irq_data.domain = (struct irq_domain *)0;
         s_irq_descs[i].desc.handle_irq = (irq_flow_handler_t)0;
         s_irq_descs[i].desc.handler_data = (void *)0;
+        /* 唤醒态在这里**不**调 chip 撤销，也不静默丢掉：驱动忘 disable 的，
+         * 计数进 wake_leaked，让 reset 的读数自己说出来。这里调 chip 反而危险
+         * —— reset 可能发生在控制器已注销之后，那块寄存器已经不属于我们。*/
+        if (s_irq_descs[i].desc.wake_depth != 0u) {
+            s_irq_wake_leaked++;
+        }
+        s_irq_descs[i].desc.wake_depth = 0u;
     }
     for (i = 0u; i < ARK_LDRV_IRQ_DOMAIN_MAX; i++) {
         s_irq_domains[i] = (struct irq_domain *)0;
@@ -5047,6 +5201,10 @@ static void ldrv_irq_domain_reset(void)
     s_irq_chained_calls = 0u;
     s_irq_domain_bad = 0u;
     s_irq_type_missing = 0u;
+    s_irq_wake_refused = 0u;
+    s_irq_affinity_set = 0u;
+    s_irq_affinity_refused = 0u;
+    s_irq_wake_leaked = 0u;
 }
 
 /* ============================================================

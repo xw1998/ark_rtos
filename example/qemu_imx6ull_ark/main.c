@@ -3968,6 +3968,34 @@ static void gpio_irq_demo(void)
     }
     gpioirq_regs_line("after2");
 
+    /* 唤醒源与亲和性的读数：这两条刻意选「本档说不出话」的方向 ——
+     * irq_chip 没有实现 irq_set_wake（i.MX6UL 的唤醒在 GPC 里，GPIO 这一层
+     * 本来就没有唤醒位），所以 enable_irq_wake 必须回 -EOPNOTSUPP 且**不记账**；
+     * 亲和性在单核上只接受带 CPU0 的掩码，给一个 CPU1 就回 -EINVAL。三句都
+     * 是 fail-closed：答不上来就明确拒绝，绝不假装配好。 */
+    {
+        struct cpumask empty_mask;
+        int32 wrc = enable_irq_wake((unsigned int)irq);
+        int32 wdp = irq_get_wake_depth((unsigned int)irq);
+        int32 arc = irq_set_affinity_hint((unsigned int)irq, cpumask_of(0u));
+        int32 erc;
+        int32 brc;
+
+        cpumask_clear(&empty_mask);
+        erc = irq_set_affinity_hint((unsigned int)irq, &empty_mask);
+        brc = irq_set_affinity((unsigned int)irq, cpumask_of(1u));
+        gext_kv("GPIOIRQ", "wake_rc", wrc);
+        gext_kv("GPIOIRQ", "wake_depth", wdp);
+        gext_kv("GPIOIRQ", "aff_hint_rc", arc);
+        gext_kv("GPIOIRQ", "aff_empty_rc", erc);
+        gext_kv("GPIOIRQ", "aff_cpu1_rc", brc);
+        if((wrc != -EOPNOTSUPP) || (wdp != 0) || (arc != 0) ||
+           (erc != -EINVAL) || (brc != -EINVAL))
+        {
+            bad = 1;
+        }
+    }
+
     /* 域层读数：5 个域（每路一个）、160 条映射（5×32）、每条真中断一次
      * generic 与一次 chained。bad/type_missing 必须是 0 —— 前者是"域层被
      * 乱调用"，后者是"触发类型没编程上"（本档 chip 实现了 set_type，漏掉
@@ -3981,9 +4009,15 @@ static void gpio_irq_demo(void)
         gext_kv("GPIOIRQ", "chained", (int32)ds.chained_calls);
         gext_kv("GPIOIRQ", "bad", (int32)ds.bad_calls);
         gext_kv("GPIOIRQ", "type_missing", (int32)ds.type_missing);
+        gext_kv("GPIOIRQ", "wake_lines", (int32)ds.wake_lines);
+        gext_kv("GPIOIRQ", "wake_refused", (int32)ds.wake_refused);
+        gext_kv("GPIOIRQ", "affinity_set", (int32)ds.affinity_set);
+        gext_kv("GPIOIRQ", "affinity_refused", (int32)ds.affinity_refused);
         if((ds.domains != 5u) || (ds.maps != 160u) ||
            (ds.generic_calls != 2u) || (ds.chained_calls != 2u) ||
-           (ds.bad_calls != 0u) || (ds.type_missing != 0u))
+           (ds.bad_calls != 0u) || (ds.type_missing != 0u) ||
+           (ds.wake_lines != 0u) || (ds.wake_refused != 1u) ||
+           (ds.affinity_set != 1u) || (ds.affinity_refused != 2u))
         {
             bad = 1;
         }

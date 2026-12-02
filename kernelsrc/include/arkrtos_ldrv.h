@@ -242,6 +242,12 @@ typedef struct {
     uint32 chained_calls;  /* 级联父线处理器真正跑过的次数 */
     uint32 bad_calls;      /* 域层的坏调用（参数非法 / 表满 / 空间不足） */
     uint32 type_missing;   /* request_irq 声明了触发类型、控制器却报 -ENXIO 的次数 */
+    uint32 wake_lines;     /* 当前 wake_depth > 0 的线数 */
+    uint32 wake_depth;     /* 全部线的 wake_depth 之和（引用计数总量） */
+    uint32 wake_refused;   /* 唤醒请求被拒的次数（控制器无通路 + 编程失败） */
+    uint32 wake_leaked;    /* reset 时仍处于唤醒态的线数（驱动忘 disable 的证据） */
+    uint32 affinity_set;   /* 接受了的亲和性请求 */
+    uint32 affinity_refused; /* 拒绝了的亲和性请求（空掩码 / 不含 CPU0） */
 } arkrtos_ldrv_irq_domain_stats_t;
 
 /* 读域层账本；out 为空返回 ARKRTOS_LDRV_ERR_PARAM。 */
