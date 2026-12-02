@@ -28,8 +28,9 @@ B. 载体自证：`-M help` 必须列出 `ls3a5k32`。找不到 qemu 或工具�
    不降级成「跳过」——没有载体就不能保留 L2 主张；
 C. 运行取证（一条 QEMU 进程里跑完）：
    - 启动行 `[Ark RTOS] board: qemu_loongarch32`；
-   - 节拍：`[A] round=` 至少 3 轮，每轮 `d_tick` 落在 1000±5%（500 us ×
-     2 kHz），`d_ms` 与 `ms_svc` 同步增长且每行 `svc_ok`；
+   - 节拍：`[A] round=` 从 round=2 起至少 3 轮，每轮 `d_tick` 落在 1000±5%
+     （500 us × 2 kHz），`d_ms` 落在 500±5%（同一个间隔的另一种量法，必须与
+     `d_tick` 同口径），`ms_svc` 与 `ms` 之差 ≤2 ms 且每行 `svc_ok`；
    - 任务切换 + 信号量 + 阻塞唤醒：`[B] woke, round=` 至少 3 轮；
    - 存储栈：`[FS] PASS`，且负对照 `overwrite-without-erase rc=4294967295`
      （NOR 只能 1→0）必须在；
@@ -133,8 +134,36 @@ TICK_RE = re.compile(r"\[A\] round=(\d+) tick=(\d+) d_tick=(\d+) ms=(\d+) "
 B_RE = re.compile(r"\[B\] woke, round=(\d+)")
 
 
-def judge(txt):
-    """把 QEMU 串口全文变成问题列表（空 = 通过）。"""
+def _line_times(times, offset):
+    """把「字节偏移」换成「该行到达宿主机的时刻」。
+
+    times 是 run_qemu 记下的 (累计偏移, 墙钟) 采样。串口 chunks 的到达时刻
+    就是宿主机看到这一行的时刻——**与客户机内部任何计数器无关**，所以它能
+    当第二路时基用：两轮打印在同一瞬间到达 = 客户机的 500 ms 延时提前返回；
+    相隔约 500 ms 到达而节拍没走 = 节拍中断丢拍。二者在串口文本上一模一样。
+    """
+    if not times:
+        return None
+    for off, t in times:
+        if off > offset:
+            return t
+    return times[-1][1]
+
+
+def judge_tick(txt, times=None):
+    """节拍 / 调度 / 存储栈这一侧的问题列表（空 = 通过）。
+
+    **必须在一轮不向客户机发任何输入**的运行上用（见 run_qemu 的两种用法）。
+    理由是可测的：串口命令的注入会让 shell 任务长时间占住控制台锁与 CPU，
+    任务 A 的「打印→wait 500 ms→打印」闭环被拉长之后，再拿「d_tick 必须是
+    1000」去判它，等于让门禁自己干扰被测对象。2026-12-02 的全量门禁第一次
+    红就是这个形状：整轮里既发命令又判节拍，结果 `[A] round=5` 的读数里混进
+    了 shell 输出造成的调度延迟。
+
+    times 可选：run_qemu 记下的「字节偏移→宿主到达时刻」采样。给了就能给
+    节拍异常定性（客户机延时提前返回 vs 节拍丢拍），没给（解析器自检）就
+    只报数值。
+    """
     bad = []
 
     if "[Ark RTOS] board: qemu_loongarch32" not in txt:
@@ -153,21 +182,41 @@ def judge(txt):
             bad.append("%s：%s" % (why, line[:80]))
 
     # round=0 是任务 A 的第一次打印：它没有「上一次读数」，d_tick/d_ms 天然是 0，
-    # 不是缺陷。周期判据从 round>=1 起算。
-    ticks = [r for r in TICK_RE.findall(txt) if int(r[0]) >= 1]
+    # 不是缺陷。round=1 的间隔里还夹着开机与 [FS] 头一段，节拍器那时未必已经
+    # 按 500 us 起跳（rdtime 会量出比节拍更长的真实时间），所以稳态判据从
+    # round>=2 起算——那时任务已经进入「打印→wait 500 ms→打印」的纯闭环。
+    ticks = [r for r in TICK_RE.findall(txt) if int(r[0]) >= 2]
     if len(ticks) < 3:
         bad.append("`[A] round=` 只有 %d 轮（至少要 3 轮才看得出节拍稳定）"
                    % len(ticks))
+    # 每一轮只报第一条问题就跳下一轮：一条抖动不该被计成三条。
     for r in ticks:
         d_tick = int(r[2])
-        if not (950 <= d_tick <= 1050):
-            bad.append("[A] round=%s 的 d_tick=%d，不在 1000±5%%（500 us 周期）"
-                       % (r[0], d_tick))
-            break
-    for r in ticks:
         ms, d_ms, ms_svc = int(r[3]), int(r[4]), int(r[5])
-        if d_ms not in (500, 501):
-            bad.append("[A] round=%s 的 d_ms=%d，不是 500 ms 周期" % (r[0], d_ms))
+        if not (950 <= d_tick <= 1050):
+            # 用宿主机到达间隔定性：这一轮与上一轮之间真实过了多久。
+            why = ""
+            if times:
+                m_line = re.search(r"\[A\] round=%s " % r[0], txt)
+                m_prev = re.search(r"\[A\] round=%d " % (int(r[0]) - 1), txt)
+                if m_line and m_prev:
+                    dt = _line_times(times, m_line.start()) - _line_times(times, m_prev.start())
+                    if dt < 0.1:
+                        why = ("（宿主机看两轮相隔 %.0f ms：延时几乎立即返回——"
+                               "查延时链/调度，不是定时器）" % (dt * 1000.0))
+                    elif 0.4 <= dt <= 0.6:
+                        why = ("（宿主机看两轮相隔 %.0f ms，节拍却只走了 %d："
+                               "节拍中断丢拍）" % (dt * 1000.0, d_tick))
+            bad.append("[A] round=%s 的 d_tick=%d，不在 1000±5%%（500 us 周期）%s"
+                       % (r[0], d_tick, why))
+            break
+        # d_ms 是同一段间隔的另一种量法：2000 tick = 500 ms，d_tick 抖动
+        # 多少，d_ms 就得跟着抖多少。这里不许比 d_tick 更严——否则
+        # d_tick=1003（+0.3%）会算出 d_ms=502 而判成失败，是自己跟自己打架。
+        # 5% 窗口（475..525）与外层的 d_tick 判据同口径。
+        if not (475 <= d_ms <= 525):
+            bad.append("[A] round=%s 的 d_ms=%d，不在 500±5%%（500 us 周期）"
+                       % (r[0], d_ms))
             break
         if abs(ms_svc - ms) > 2:
             bad.append("[A] round=%s ms=%d 与 ms_svc=%d 差超过 2 ms" % (r[0], ms, ms_svc))
@@ -185,6 +234,12 @@ def judge(txt):
     if "overwrite-without-erase rc=4294967295" not in txt:
         bad.append("缺 NOR 负对照读数（不擦再写必须被拒，rc=-1）")
 
+    return bad
+
+def judge_shell(txt):
+    """控制台 Shell 这一侧的问题列表（空 = 通过）。只用带命令注入的那一轮。"""
+    bad = []
+
     if "Ark Shell v1.0" not in txt:
         bad.append("控制台 Shell 没起来（没有 `Ark Shell v1.0`）")
     if "version   : 0.0.3" not in txt:
@@ -199,6 +254,9 @@ def judge(txt):
 
     return bad
 
+def judge(txt, times=None):
+    """两侧合一：解析器自检与「手工看一份日志」用。"""
+    return judge_tick(txt, times) + judge_shell(txt)
 
 def self_check():
     head = (
@@ -228,8 +286,9 @@ def self_check():
         ("clean", good, 0),
         ("no-board-line",
          good.replace("[Ark RTOS] board: qemu_loongarch32", "[Ark RTOS] board: x"), 1),
+        # 稳态判据从 round>=2 起算，所以抖动样例也打在第 2 轮上
         ("tick-drift",
-         good.replace("round=1 tick=1000 d_tick=1000", "round=1 tick=1000 d_tick=1300"), 1),
+         good.replace("round=2 tick=2000 d_tick=1000", "round=2 tick=2000 d_tick=1300"), 1),
         ("ms-drift",
          good.replace("ms=1000 d_ms=500", "ms=1000 d_ms=700"), 1),
         ("svc-mismatch",
@@ -284,14 +343,45 @@ def build():
     return ""
 
 
-def run_qemu(qemu, log_path, seconds):
-    """TCP 串口起 QEMU，按拍发命令，收 seconds 秒全文。
+PROMPT = b"ark@arkrtos:~$"
 
-    逐字符发（0.1 s 一个）：这台机器的 ns16550a 没开 FIFO，送得快会丢字节，
-    而丢字节在串口上看起来就像「命令没执行」——那不是被测对象的缺陷。
+# (命令, 该命令跑完必须出现的回显标记)
+#
+# 用回显标记做同步而不是「发完就等固定时长”：这台机器的 ns16550a 没开 FIFO，
+# 客户机 shell 任务又是轮询取样，写快了必然丢字节，丢字节在串口上长得和
+# 「命令没执行」一模一样。2026-12-02 的全量门禁就因此红过一次：同样的镜像
+# 同样 20 s窗口，有时四条命令全部落空。灵犀的门禁不能带抖动——所以这里改成
+# 「发完等回显，等不到就降速重发」，把「输入被丢」和「功能坏了」分开。
+COMMANDS = (
+    ("version",     "Ark Shell v1.0"),
+    ("info",        "version   : "),
+    ("task",        "tasks: 5 used / 32 max"),
+    ("stack check", "stack: check ok"),
+)
+# 三次尝试的逐字符节奏。第一次按基线发，后面两次逐次降速。
+PACES = (0.2, 0.35, 0.5)
+
+ROUND_RE = re.compile(rb"\[A\] round=")
+
+def run_qemu(qemu, log_path, seconds, commands=()):
+    """TCP 串口起 QEMU，收全文。
+
+    两种用法，对应门禁里两条互不相干的判据：
+
+      - `commands` 为空（纯观测）：**不向串口写任何字节**，收够 5 轮
+        `[A] round=` 就收工。节拍与调度判据只用这一轮的读数；
+      - `commands` 非空（带注入）：逐条命令带回显确认地发，用来验 Shell。
+
+    为什么必须拆成两轮：shell 执行一条命令会长时间占住控制台锁与 CPU，
+    而任务 A 的 500 ms 闭环夹在同一条控制台上。把两件事塞进同一轮，测出来
+    的「节拍抖动」会有一部分是门禁自己造成的——那不是被测对象的缺陷。两轮
+    各跑一次的成本约一分钟，换来的是「读数只由客户机决定」。
+
     `wait=on`：QEMU 连上之前不启动客户机。开机那几行读数（板级行、[FS] 段）
     都发生在头 500 ms 内，先起机再连就会漏掉它们，而漏掉在判据里长得和
     「没跑」一样。
+
+    seconds 是整轮墙钟上限（含重发）；四组标记都到齐就提前收工。
     """
     f = open(log_path, "wb")
     p = subprocess.Popen(
@@ -300,34 +390,61 @@ def run_qemu(qemu, log_path, seconds):
          "-serial", "tcp:127.0.0.1:%d,server=on,wait=on" % PORT],
         cwd=BUILD_DIR, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT)
     buf = b""
+    times = []                                   # (累计偏移, 到达时刻)
     try:
         s = socket.create_connection(("127.0.0.1", PORT), timeout=10)
-        s.settimeout(0.2)
+        s.settimeout(0.1)
         t0 = time.time()
-        script = ["version", "info", "task", "stack check"]
-        idx = 0
-        next_at = 2.0
-        while time.time() - t0 < seconds:
-            now = time.time() - t0
-            if idx < len(script) and now >= next_at:
-                for ch in script[idx] + "\n":
+
+        def pump(until, sec):
+            """收 sec 秒（不超过整轮上限）；until 出现在 buf 里就提前返回 True。"""
+            nonlocal buf
+            end = min(time.time() + sec, t0 + seconds)
+            while time.time() < end:
+                try:
+                    d = s.recv(65536)
+                    if d:
+                        times.append((len(buf), time.time()))
+                        buf += d
+                except socket.timeout:
+                    pass
+                except OSError:
+                    break
+                if until is not None and until.encode() in buf:
+                    return True
+            return until is not None and until.encode() in buf
+
+        def send(cmd, pace):
+            """逐字符发（边发边收，别把回显堆在 socket 里）。"""
+            for ch in cmd + "\n":
+                try:
                     s.sendall(ch.encode())
-                    time.sleep(0.1)
-                idx += 1
-                next_at = now + 0.8
-            try:
-                d = s.recv(65536)
-                if d:
-                    buf += d
-            except socket.timeout:
-                pass
+                except OSError:
+                    return
+                pump(None, pace)
+
+        if commands:
+            # 先等 prompt：等不到也照发——判据会拿去说话，不在这里替它下结论。
+            pump(PROMPT.decode(), 10.0)
+            for cmd, token in commands:
+                for pace in PACES:
+                    send(cmd, pace)
+                    if pump(token, 3.0):
+                        break
+            pump(None, 3.0)
+        else:
+            # 纯观测：不写串口，收够 5 轮就走（一轮约 1.5 s 墙钟）。
+            while time.time() < t0 + seconds:
+                if len(ROUND_RE.findall(buf)) >= 5:
+                    break
+                pump(None, 1.0)
         s.close()
     finally:
         p.kill()
         p.wait()
         f.write(b"\n===== TAIL =====\n" + buf)
         f.close()
-    return buf.decode("utf-8", "replace")
+    return buf.decode("utf-8", "replace"), times
 
 
 def main(argv):
@@ -370,13 +487,27 @@ def main(argv):
             check("build", False, "", err)
         else:
             check("build", True, "LA32 镜像编得过（%d B）" % os.path.getsize(ELF), "")
-            log = os.path.join(ROOT, "build", "la32_mcu_gate.log")
-            txt = run_qemu(qemu, log, 20.0)
-            problems = judge(txt)
-            check("qemu-run", not problems,
-                  "ls3a5k32 实跑 20 s：节拍/切换/信号量/唤醒/存储栈/Shell 六组读数齐全",
+            log_tick = os.path.join(ROOT, "build", "la32_mcu_gate_tick.log")
+            txt, times = run_qemu(qemu, log_tick, 45.0)
+            problems = judge_tick(txt, times)
+            check("qemu-run-tick", not problems,
+                  "ls3a5k32 纯观测实跑：节拍/切换/信号量/唤醒/存储栈五组读数齐全"
+                  "（整轮不向串口写字节）",
                   "; ".join(problems[:4]))
-            print("     日志 = %s（build*/ 在 .gitignore 里，不会入库）" % log)
+            print("     节拍日志 = %s（build*/ 在 .gitignore 里，不会入库）" % log_tick)
+
+            log_shell = os.path.join(ROOT, "build", "la32_mcu_gate_shell.log")
+            # 预算给 120 s：这台载体上一条命令要 3~6 s（逐字符节奏 + 回显等待），
+            # 四条命令再叠上开机与 [FS] 段，60 s 在宿主忙的时候会不够——那时
+            # 的现象是「Shell 没起来」，而真相只是本轮被时间预算截断。判据宁肯
+            # 多等一分钟，也不要报一个假的「功能没起来」。
+            txt2, _ = run_qemu(qemu, log_shell, 120.0, COMMANDS)
+            problems = judge_shell(txt2)
+            check("qemu-run-shell", not problems,
+                  "ls3a5k32 带命令实跑：version/info/task/stack check 四条全部回显",
+                  ("; ".join(problems[:4]) + "｜串口末尾=" + txt2[-160:].replace("\n", "\\n"))
+                  if problems else "")
+            print("     Shell 日志 = %s" % log_shell)
 
     print("\n%d passed, %d failed" % (len(PASSES), len(FAILS)))
     if not FAILS:
