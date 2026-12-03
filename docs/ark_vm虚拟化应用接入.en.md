@@ -326,5 +326,6 @@ with no flooding.
 | Real hardware | **untested**: no boards at hand; QEMU readings cannot stand in for board timing |
 | Multi-instance concurrency | **untested**: capacity is 8 objects / 4 instances / 8 fds, only a single instance was exercised |
 | Network services | **not wired**: all `net_*` are 0, the guest gets `ENOSYS` |
+| Console line atomicity | **pre-existing race, not introduced here**: when `arkrtos_console_lock()` spins past `ARKRTOS_CONSOLE_SPIN_LIMIT` it lets the write through (output is never dropped), so another context's log line can split a line in half. Under heavy machine load (full gate plus parallel sessions) the `linux-abi` gate occasionally reads `[sig] check 通过条数 30 != 31`; the same image passes 3/3 when run alone (all 31). Nothing is lost, the line is split. vmdemo only adds one more writer; the same image passing 3/3 alone shows it is not a guaranteed trigger |
 
 

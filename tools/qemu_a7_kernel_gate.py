@@ -83,10 +83,14 @@ ROOT = os.path.dirname(HERE)
 MAKEFILE = "example/qemu_imx6ull_ark/Makefile"
 BUILD_REL = os.path.join("build", "qemu_imx6ull_ark")
 ELF_REL = os.path.join(BUILD_REL, "ark_imx6ull_kernel.elf")
-PRIV_BUILD_REL = os.path.join("build", "qemu_imx6ull_ark_priv")
-PRIV_ELF_REL = os.path.join(PRIV_BUILD_REL, "ark_imx6ull_kernel.elf")
-IRQ_ELF_REL = os.path.join("build", "qemu_imx6ull_ark_irq",
-                           "ark_imx6ull_kernel.elf")
+# BUILD 会作为 make 变量传给 sh（$(shell mkdir -p $(BUILD) && printf ... >
+# $(CFG_STAMP))）。若用 os.path.join，Windows 上得到 `build\qemu_...`，
+# sh 把反斜杠当转义，戳文件写到另一个名字上，随后 make 报
+# "No rule to make target 'build\\qemu_.../.cflags.stamp'"。固定用正斜杠，
+# Windows 与 Linux 的 make/sh 都认。
+PRIV_BUILD_REL = "build/qemu_imx6ull_ark_priv"
+PRIV_ELF_REL = PRIV_BUILD_REL + "/ark_imx6ull_kernel.elf"
+IRQ_ELF_REL = "build/qemu_imx6ull_ark_irq/ark_imx6ull_kernel.elf"
 
 DEFAULT_ARMGCC = "D:/env/tools/gnu_gcc/arm_gcc/bin"
 QEMU_CANDIDATES = (
@@ -824,7 +828,7 @@ def self_check():
     return True
 
 
-IRQ_BUILD_REL = os.path.join("build", "qemu_imx6ull_ark_irq")
+IRQ_BUILD_REL = "build/qemu_imx6ull_ark_irq"
 
 # [IRQ] 一档的判据。数字全部写死：它们是**契约**，不是"大概这个量级"。
 # 任何一条对不上，都说明链路上少了一跳（见 example/qemu_imx6ull_ark/main.c
