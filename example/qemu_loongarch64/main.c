@@ -56,6 +56,8 @@
 #include "arkrtos_elf.h"       /* ARKRTOS_USE_ELF：ELF64 装载器（M1） */
 #if (ARKRTOS_USE_ARKVM == 1)
 #include "hello_arkvm_blob.h"   /* 编进镜像的 .arkvm 示例（USE_ARKVM=1 才有） */
+#include "svc_demo_arkvm_blob.h" /* M3 系统服务示例（同上） */
+#include "arkrtos_arkvm.h"       /* arkrtos_arkvm_shell_cmd：开机自检直接调它 */
 #endif
 #include "drvblk.h"
 #include "arkrtos_softbus_line.h"  /* 软总线物理线（第二条 UART，默认关时空头） */
@@ -121,6 +123,11 @@ static uint32 s_stack_b[TASK_STACK_WORDS];
 /* 存储任务单独给 4 KB：littlefs + VFS 这条链是本示例里最深的调用栈。
  * 栈不够的后果不是"变慢"，是回到别处的一个随机指针，所以按实测留余量。 */
 static uint32 s_stack_fs[FS_STACK_WORDS];
+#if (ARKRTOS_USE_ARKVM == 1)
+/* 自检任务只做一次 vm run，但 vm 装载要过 VFS 与控制台格式化：
+ * 实测 2 KB 在 LA64 上会被 [STK] 抓到踩穿，统一按 8 KB 给。 */
+static uint32 s_stack_vmdemo[2048u];   /* 8 KB：LA64 上 2 KB 实测被 [STK] 抓到踩穿 */
+#endif
 
 /* 容量读数用的静态缓冲：640 KiB 正好比**旧整卷**（512 KiB）大，也大于
  * 真实发行版静态 hello 的 623728 B。任务栈只有 4 KB，所以缓冲必须是静态的；
@@ -743,6 +750,22 @@ static void task_fs(void)
         ARKRTOS_CONSOLE_PRINTF("[ARKVM] write hello rc=%lu bytes=%lu\n",
                                (unsigned long)((uint32)rc),
                                (unsigned long)((uint32)ARK_EXAMPLE_HELLO_ARKVM_LEN));
+        if(rc != 0)
+        {
+            ok = 0u;
+        }
+    }
+
+    /* M3 系统服务示例：同样的容器在 rv32 与 LA64 上逐行一致，
+     * 这一份存在的意义是让接入文档的读数是可复现的，不是新增依赖。 */
+    if(ok != 0u)
+    {
+        rc = arkrtos_vfs_write_file("/mnt/ram/svc_demo.arkvm",
+                                    (const uint8 *)ark_example_svc_demo_arkvm,
+                                    (uint32)ARK_EXAMPLE_SVC_DEMO_ARKVM_LEN);
+        ARKRTOS_CONSOLE_PRINTF("[ARKVM] write svc_demo rc=%lu bytes=%lu\n",
+                               (unsigned long)((uint32)rc),
+                               (unsigned long)((uint32)ARK_EXAMPLE_SVC_DEMO_ARKVM_LEN));
         if(rc != 0)
         {
             ok = 0u;
@@ -2109,6 +2132,33 @@ static void task_bus_line(void)
 }
 #endif /* ARKRTOS_BUS_LINE_DEMO */
 
+#if (ARKRTOS_USE_ARKVM == 1)
+/**
+* @brief 开机自检：把 svc_demo 真正跑一遍（不靠操作者敲命令）
+* @details 与本目标上的 hello.arkvm 演示同一思路：镜像里已经带好 blob，
+*          这里只等存储任务写完，再走 `vm` 命令的同一条路径把它跑起来。
+*          guest 是 rv32i 容器，在 LA64 上由 ark_vm 解释执行 —— 这正是
+*          "一次编译、到处运行"要拿读数的地方：两边输出应逐行一致。
+*/
+static void task_vmdemo(void)
+{
+    static char s_arg0[] = "vm";
+    static char s_arg1[] = "run";
+    static char s_arg2[] = "/mnt/ram/svc_demo.arkvm";
+    static char *s_argv[] = { s_arg0, s_arg1, s_arg2 };
+
+    arkrtos_task_wait_internal(2000u);
+
+    ARKRTOS_CONSOLE_PRINTF("[VMDEMO] boot self-test: vm run /mnt/ram/svc_demo.arkvm\n");
+    (void)arkrtos_arkvm_shell_cmd(3, s_argv);
+
+    for(;;)
+    {
+        arkrtos_task_wait_internal(1000u);
+    }
+}
+#endif /* ARKRTOS_USE_ARKVM */
+
 static void arkrtos_start_idle(void)
 {
     uint32 sp = (uint32)(unsigned long)(&s_idle_stack[IDLE_STACK_WORDS]);
@@ -2231,6 +2281,11 @@ int main(void)
     id_b = arkrtos_task_register(task_b, s_stack_b, sizeof(s_stack_b), 11u, 0u);
     /* 存储任务优先级低于 A/B：它是自检，不该抢占节拍/切换观测 */
     id_fs = arkrtos_task_register(task_fs, s_stack_fs, sizeof(s_stack_fs), 13u, 0u);
+#if (ARKRTOS_USE_ARKVM == 1)
+    /* 自检任务优先级最低：演示要等所有业务读数先出完。 */
+    (void)arkrtos_task_register(task_vmdemo, s_stack_vmdemo,
+                                sizeof(s_stack_vmdemo), 14u, 0u);
+#endif
     #if (ARKRTOS_USE_FPU == 1)
     /* FPU 上下文自检（FCSR）：两个任务各占一种舍入模式，切换后必须各归各。
      * 优先级 17：低于存储/ELF 演示，不与它们的读数抢顺序。 */

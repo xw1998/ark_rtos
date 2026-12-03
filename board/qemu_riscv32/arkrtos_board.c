@@ -17,6 +17,7 @@
 #include "arkrtos_config.h"
 #include "arkrtos_board.h"
 #include "arkrtos_task.h"   /* arkrtos_current_task_id（故障现场的任务号） */
+#include "arkrtos_cfg.h"    /* arkrtos_task_table：判当前任务是不是 U 模式 */
 #include "arkrtos_trace.h"  /* arkrtos_trace_init()：追踪随板起来 */
 
 /* 外部中断（PLIC）通路由 port 层提供；头文件在 arkrtos_hal.h 里没开这一类
@@ -221,6 +222,31 @@ void arkrtos_board_console_init(void)
     UART_REG(UART_MCR) = 0x03u;                 /* DTR | RTS */
 }
 
+/**
+* @brief 当前上下文能不能关中断（执行 csrr*）
+* @details RV32 上 U 模式执行任何 CSR 指令都是 mcause=2（非法指令），
+*          而 putc 的临界区用的正是 csrrc。U 模式任务打印时只能跳过它：
+*          那条窗口本来就只是一次 store，U 模式拿不到"真正原子"的代价
+*          是极端抢占下可能丢一个字，这与"打印直接把任务打死"不是一个量级。
+*          判据取任务表的 is_priv —— 与 port 层决定 mstatus.MPP 用的是
+*          同一个字段，不另立一套状态。trap 上下文里 MIE 已经是 0，
+*          本来就不需要临界区，这里也一并跳过。
+* @return 1 = 可以进临界区；0 = 当前是 U 模式任务，必须跳过
+*/
+static uint32 board_putc_can_lock(void)
+{
+#if (ARKRTOS_USE_PRIV == 1)
+    int32 tid = arkrtos_current_task_id;
+
+    if((tid > 0) && (tid <= (int32)ARKRTOS_TASK_MAX_NUM) &&
+       (arkrtos_task_table[tid - 1].is_priv == 0u))
+    {
+        return 0u;
+    }
+#endif
+    return 1u;
+}
+
 void arkrtos_board_putc(char c)
 {
     /* 等发送保持寄存器空。QEMU 的 16550 永远会空出来，这个循环不会挂死；
@@ -231,9 +257,16 @@ void arkrtos_board_putc(char c)
 
     if(c == '\n')
     {
-        uint32 irq_state = arkrtos_port_enter_critical();
-        UART_REG(UART_RBR) = (uint8)'\r';
-        arkrtos_port_exit_critical(irq_state);
+        if(board_putc_can_lock() != 0u)
+        {
+            uint32 irq_state = arkrtos_port_enter_critical();
+            UART_REG(UART_RBR) = (uint8)'\r';
+            arkrtos_port_exit_critical(irq_state);
+        }
+        else
+        {
+            UART_REG(UART_RBR) = (uint8)'\r';
+        }
         while((UART_REG(UART_LSR) & UART_LSR_THRE) == 0u)
         {
         }
@@ -242,10 +275,15 @@ void arkrtos_board_putc(char c)
     /* 就绪判定与写入必须原子：两个写者都可能看到「发送保持寄存器空」，
      * 后写者会把前者还没移出的字符覆盖掉 —— 这就是被抢占时丢字的根因。
      * 窗口只有一条 store，关中断的开销可忽略（同 imx6ull_100ask 板级）。 */
+    if(board_putc_can_lock() != 0u)
     {
         uint32 irq_state = arkrtos_port_enter_critical();
         UART_REG(UART_RBR) = (uint8)c;
         arkrtos_port_exit_critical(irq_state);
+    }
+    else
+    {
+        UART_REG(UART_RBR) = (uint8)c;
     }
 }
 

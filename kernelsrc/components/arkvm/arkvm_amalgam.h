@@ -92,6 +92,24 @@
 #define ARKVM_ERANGE            (-34)
 #define ARKVM_ENOSYS            (-38)
 
+/* M3 服务集用到的追加号段（与 Linux 通用 errno 对齐，便于 port 直传内核值） */
+#define ARKVM_EAGAIN            (-11)   /**< 现在拿不到，稍后重试（core 自动退 pc 重试） */
+#define ARKVM_EBUSY             (-16)   /**< 被占用（trylock 失败 / 有等待者） */
+#define ARKVM_EEXIST            (-17)   /**< 已存在 */
+#define ARKVM_ENOTDIR           (-20)   /**< 不是目录 */
+#define ARKVM_EISDIR            (-21)   /**< 是目录 */
+#define ARKVM_ENOSPC            (-28)   /**< 空间不足 */
+#define ARKVM_EROFS             (-30)   /**< 只读文件系统（写被拒） */
+#define ARKVM_EDEADLK           (-35)   /**< 自己等自己 */
+#define ARKVM_ENAMETOOLONG      (-36)   /**< 名字太长 */
+#define ARKVM_ENOTEMPTY         (-39)   /**< 目录非空 */
+#define ARKVM_ENOTSOCK          (-88)   /**< 不是套接字 */
+#define ARKVM_EOPNOTSUPP        (-95)   /**< 操作不支持 */
+#define ARKVM_EAFNOSUPPORT      (-97)   /**< 地址族不支持 */
+#define ARKVM_ENOTCONN          (-107)  /**< 未连接 */
+#define ARKVM_ETIMEDOUT         (-110)  /**< 超时 */
+#define ARKVM_ECONNREFUSED      (-111)  /**< 连接被拒 */
+
 /* ---------------------------------------------------------------- vminfo */
 
 /** @brief 'A''V''R''M' 小端 */
@@ -125,6 +143,235 @@ typedef struct arkvm_vminfo {
 } arkvm_vminfo_t;
 
 #endif /* ARKVM_ABI_H */
+
+/* ===== include/arkvm_svc.h ===== */
+/**
+* @file arkvm_svc.h
+* @brief ark_vm 系统服务 ABI（M3）：event / sync / mq / timer / mempool / fs / net
+* @details 与 arkvm_abi.h 同一套调用约定（a7 服务号、a6 子命令、a0..a5 参数、
+*          a0 返回 0 或负 errno、a1 附加输出），本文件只把"宿主段"的号段
+*          切成标准服务与厂商自定义两块，并把每个服务的子命令与参数冻结。
+*
+*          号段划分（0x10..0x3F 仍是"core 原样转发给 port"的那一段）：
+*              0x10..0x1F  标准系统服务（event/sync/mq/timer/mempool）
+*              0x20..0x2F  标准服务扩展（fs 占 0x20）
+*              0x30        网络（单号，占用厂商段首号）
+*              0x31..0x3D  厂商自定义
+*              0x3E        厂商 ping（保留演示位）
+*              0x3F        厂商最大号
+*
+*          标准服务号 = 0x10..0x2F 与 0x30；其余 0x31..0x3F 由 port/厂商定义，
+*          core 只做原样转发，不认识其中任何子命令。
+*
+*          冻结纪律（与 0x00..0x08 同）：号只增不改；子命令只增不改；
+*          参数位置只增不改（新增参数只能追加在 a5 之后，即换新子命令）。
+*
+*          句柄是无符号不透明整数（内部是「代数 | 下标」），0 永远非法——
+*          这样"忘了判断失败"的 guest 拿 0 去用会拿到 -EINVAL，而不是操作到
+*          别人刚销毁又重建出来的对象上。
+*
+*          阻塞约定：返回 -ARKVM_EAGAIN 表示"现在拿不到，稍后重试"。
+*          core 看到 -EAGAIN 会把 pc 退回 ecall 并让出一次，guest 无需自己重试；
+*          带 timeout 的接口超时后返回 -ARKVM_ETIMEDOUT，不会永远 -EAGAIN。
+*
+* @note 本文件不依赖任何头文件，可与 arkvm_abi.h 一起在 -nostdinc 下编译。
+* @author xw
+*/
+#ifndef ARKVM_SVC_H
+#define ARKVM_SVC_H
+
+/* ---------------------------------------------------------------- 服务号 */
+
+/** @brief 事件组（位掩码） */
+#define ARKVM_SYS_EVENT         0x10u
+/** @brief 同步原语（信号量 / 互斥量 / 条件变量） */
+#define ARKVM_SYS_SYNC          0x11u
+/** @brief 消息队列 */
+#define ARKVM_SYS_MQ            0x12u
+/** @brief 定时器 */
+#define ARKVM_SYS_TIMER         0x13u
+/** @brief 定长内存池 */
+#define ARKVM_SYS_MEMPOOL       0x14u
+/** @brief 文件系统 */
+#define ARKVM_SYS_FS            0x20u
+/** @brief 网络 */
+#define ARKVM_SYS_NET           0x30u
+/** @brief 厂商 ping（保留演示位） */
+#define ARKVM_SYS_VENDOR_PING   0x3Eu
+
+/** @brief 标准服务号上界（含）：0x10..0x2F 由本文件定义 */
+#define ARKVM_SYS_STD_LAST      0x2Fu
+
+/* 追加的 errno 统一放在 arkvm_abi.h（唯一真源），本文件不再重复定义。 */
+
+/* ---------------------------------------------------------------- 通用标志与句柄 */
+
+/** @brief 句柄 0 非法 */
+#define ARKVM_HANDLE_NONE       0u
+/** @brief 句柄下标位宽：低 8 位是槽位，高 24 位是代数 */
+#define ARKVM_HANDLE_INDEX_MASK 0xFFu
+/** @brief 从句柄取槽位 */
+#define ARKVM_HANDLE_INDEX(h)   ((h) & ARKVM_HANDLE_INDEX_MASK)
+/** @brief 从句柄取代数 */
+#define ARKVM_HANDLE_GEN(h)     ((h) >> 8)
+
+/** @brief 超时：无限等待 */
+#define ARKVM_TIMEOUT_FOREVER   0xFFFFFFFFu
+/** @brief 超时：不等待（只试一次） */
+#define ARKVM_TIMEOUT_NONE      0u
+
+/* ---------------------------------------------------------------- event（0x10） */
+
+#define ARKVM_EVENT_CREATE      0u   /**< a0 = flags，见下；返回句柄 */
+#define ARKVM_EVENT_DESTROY     1u   /**< a0 = 句柄；返回 0 */
+#define ARKVM_EVENT_SET         2u   /**< a0 = 句柄, a1 = bits；返回 0 */
+#define ARKVM_EVENT_CLEAR       3u   /**< a0 = 句柄, a1 = bits；返回 0 */
+#define ARKVM_EVENT_WAIT        4u   /**< a0 = 句柄, a1 = bits, a2 = mode, a3 = timeout_us
+                                         返回 a0=0，a1 = 等待前的位图 */
+#define ARKVM_EVENT_GET         5u   /**< a0 = 句柄；返回 a0=0，a1 = 当前位图 */
+
+/** @brief EVENT_CREATE flags：bit0 = 1 → 关掉"等成功后自动清位" */
+#define ARKVM_EVENT_F_MANUAL_CLEAR  1u
+
+/** @brief EVENT_WAIT mode：任意一位 / 全部位 */
+#define ARKVM_EVENT_ANY         0u
+#define ARKVM_EVENT_ALL         1u
+
+/* ---------------------------------------------------------------- sync（0x11） */
+
+#define ARKVM_SYNC_SEM_CREATE   0u   /**< a0 = 初值, a1 = 上限（0 = 不限）；返回句柄 */
+#define ARKVM_SYNC_SEM_WAIT     1u   /**< a0 = 句柄, a1 = timeout_us；返回 0 */
+#define ARKVM_SYNC_SEM_POST     2u   /**< a0 = 句柄；返回 a1 = post 后计数 */
+#define ARKVM_SYNC_SEM_GET      3u   /**< a0 = 句柄；返回 a1 = 当前计数 */
+#define ARKVM_SYNC_MUTEX_CREATE 4u   /**< 无参；返回句柄 */
+#define ARKVM_SYNC_MUTEX_LOCK   5u   /**< a0 = 句柄, a1 = timeout_us；返回 0 */
+#define ARKVM_SYNC_MUTEX_UNLOCK 6u   /**< a0 = 句柄；返回 0（非持有者 -EPERM） */
+#define ARKVM_SYNC_MUTEX_TRYLOCK 7u  /**< a0 = 句柄；返回 0 或 -EBUSY */
+#define ARKVM_SYNC_COND_CREATE  8u   /**< 无参；返回句柄 */
+#define ARKVM_SYNC_COND_WAIT    9u   /**< a0 = 条件句柄, a1 = 互斥句柄, a2 = timeout_us */
+#define ARKVM_SYNC_COND_SIGNAL  10u  /**< a0 = 条件句柄；唤醒一个 */
+#define ARKVM_SYNC_COND_BCAST   11u  /**< a0 = 条件句柄；唤醒全部 */
+#define ARKVM_SYNC_DESTROY      12u  /**< a0 = 句柄；返回 0（有等待者 -EBUSY） */
+
+/* ---------------------------------------------------------------- mq（0x12） */
+
+#define ARKVM_MQ_CREATE         0u   /**< a0 = 条目数, a1 = 每条字节数；返回句柄 */
+#define ARKVM_MQ_SEND           1u   /**< a0 = 句柄, a1 = 数据指针, a2 = timeout_us */
+#define ARKVM_MQ_RECV           2u   /**< a0 = 句柄, a1 = 缓冲指针, a2 = timeout_us */
+#define ARKVM_MQ_COUNT          3u   /**< a0 = 句柄；返回 a1 = 当前条目数 */
+#define ARKVM_MQ_DESTROY        4u   /**< a0 = 句柄；返回 0（非空 -EBUSY） */
+
+/* ---------------------------------------------------------------- timer（0x13） */
+
+#define ARKVM_TIMER_CREATE      0u   /**< a0 = 周期 us, a1 = 自动重装(0/1)；返回句柄 */
+#define ARKVM_TIMER_START       1u   /**< a0 = 句柄；返回 0 */
+#define ARKVM_TIMER_STOP        2u   /**< a0 = 句柄；返回 a1 = 剩余 us */
+#define ARKVM_TIMER_WAIT        3u   /**< a0 = 句柄, a1 = timeout_us；到期返回 0 */
+#define ARKVM_TIMER_DESTROY     4u   /**< a0 = 句柄；返回 0 */
+
+/* ---------------------------------------------------------------- mempool（0x14） */
+
+#define ARKVM_MEMPOOL_CREATE    0u   /**< a0 = 区域 VA, a1 = 字节数, a2 = 块大小；返回句柄 */
+#define ARKVM_MEMPOOL_ALLOC     1u   /**< a0 = 句柄；返回 a1 = 块 VA（0 = 无空闲） */
+#define ARKVM_MEMPOOL_FREE      2u   /**< a0 = 句柄, a1 = 块 VA；返回 0 */
+#define ARKVM_MEMPOOL_STAT      3u   /**< a0 = 句柄；返回 a1 = 空闲块数(低 16 位) | 总块数(高 16 位) */
+#define ARKVM_MEMPOOL_DESTROY   4u   /**< a0 = 句柄；返回 0（有未归还块 -EBUSY） */
+
+/* ---------------------------------------------------------------- fs（0x20） */
+
+/** @brief open：a0 = 路径 VA, a1 = 标志（ARKVM_O_*）, a2 = 权限位；返回 fd */
+#define ARKVM_FS_OPEN           0u
+/** @brief read：a0 = fd, a1 = 缓冲 VA, a2 = 长度；返回读到字节数 */
+#define ARKVM_FS_READ           1u
+/** @brief write：a0 = fd, a1 = 缓冲 VA, a2 = 长度；返回写入字节数 */
+#define ARKVM_FS_WRITE          2u
+/** @brief close：a0 = fd；返回 0 */
+#define ARKVM_FS_CLOSE          3u
+/** @brief seek：a0 = fd, a1 = 偏移（有符号）, a2 = whence；返回 a1 = 新位置 */
+#define ARKVM_FS_SEEK           4u
+/** @brief stat：a0 = 路径 VA, a1 = 输出结构 VA；返回 0 */
+#define ARKVM_FS_STAT           5u
+/** @brief unlink：a0 = 路径 VA；返回 0 */
+#define ARKVM_FS_UNLINK         6u
+/** @brief mkdir：a0 = 路径 VA；返回 0 */
+#define ARKVM_FS_MKDIR          7u
+
+/** @brief 打开标志（与 POSIX 值一致，便于 port 直传） */
+#define ARKVM_O_RDONLY          0x0000u
+#define ARKVM_O_WRONLY          0x0001u
+#define ARKVM_O_RDWR            0x0002u
+#define ARKVM_O_CREAT           0x0040u
+#define ARKVM_O_EXCL            0x0080u
+#define ARKVM_O_TRUNC           0x0200u
+#define ARKVM_O_APPEND          0x0400u
+
+/** @brief 路径最大长度（不含结尾 0）；超长返回 -ENAMETOOLONG */
+#define ARKVM_PATH_MAX          96u
+
+/** @brief whence */
+#define ARKVM_SEEK_SET          0u
+#define ARKVM_SEEK_CUR          1u
+#define ARKVM_SEEK_END          2u
+
+/**
+* @brief FS_STAT 输出结构（32 字节，全部小端、自然对齐）
+* @note guest 侧缓冲按 a1 长度截断写：短缓冲只拿到前缀，不会踩到缓冲外。
+*/
+typedef struct arkvm_stat {
+    unsigned int  mode;      /**< bit0=1 目录，bit1=1 只读，其余保留 */
+    unsigned int  size;      /**< 字节数（目录为 0） */
+    unsigned int  mtime;     /**< 秒（可 0） */
+    unsigned int  reserved;
+} arkvm_stat_t;
+
+/** @brief stat.mode 位 */
+#define ARKVM_STAT_DIR          0x0001u
+#define ARKVM_STAT_RDONLY       0x0002u
+
+/* ---------------------------------------------------------------- net（0x30） */
+
+/** @brief socket：a0 = 域, a1 = 类型, a2 = 协议；返回 fd */
+#define ARKVM_NET_SOCKET        0u
+/** @brief connect：a0 = fd, a1 = 地址 VA；返回 0 */
+#define ARKVM_NET_CONNECT       1u
+/** @brief send：a0 = fd, a1 = 缓冲 VA, a2 = 长度, a3 = 标志；返回发送字节数 */
+#define ARKVM_NET_SEND          2u
+/** @brief recv：a0 = fd, a1 = 缓冲 VA, a2 = 长度, a3 = 标志；返回收到字节数 */
+#define ARKVM_NET_RECV          3u
+/** @brief close：a0 = fd；返回 0 */
+#define ARKVM_NET_CLOSE         4u
+/** @brief listen：a0 = fd, a1 = backlog；返回 0 */
+#define ARKVM_NET_LISTEN        5u
+/** @brief accept：a0 = fd, a1 = 对端地址输出 VA（可 0）；返回新 fd */
+#define ARKVM_NET_ACCEPT        6u
+/** @brief bind：a0 = fd, a1 = 地址 VA；返回 0 */
+#define ARKVM_NET_BIND          7u
+
+#define ARKVM_AF_INET           2u      /**< IPv4（M3 唯一支持的域） */
+#define ARKVM_SOCK_STREAM       1u
+#define ARKVM_SOCK_DGRAM        2u
+
+/**
+* @brief 网络地址（8 字节）：family + 端口 + IPv4 地址（网络字节序）
+* @note 只支持 IPv4：M3 不做 IPv6/Unix 域；不支持时返回 -EAFNOSUPPORT。
+*/
+typedef struct arkvm_sockaddr {
+    unsigned short family;
+    unsigned short port;     /**< 主机字节序 */
+    unsigned char  addr[4];  /**< IPv4，网络字节序 */
+    unsigned char  pad[0];
+} arkvm_sockaddr_t;
+
+/**
+* @brief 设备信息（预留：M3 只用 stat 结构，设备号查询走 vminfo）
+* @note 保留定义以免后续追加时改结构布局。
+*/
+typedef struct arkvm_devinfo {
+    unsigned int  dev;
+    unsigned int  size;
+} arkvm_devinfo_t;
+
+#endif /* ARKVM_SVC_H */
 
 /* ===== core/arkvm.h ===== */
 /**
@@ -212,6 +459,8 @@ typedef struct arkvm_stats {
     arkvm_u32 traps;
     arkvm_u32 yields;        /**< port->yield 调用次数 */
     arkvm_u32 slices;        /**< arkvm_run 被调用次数 */
+    arkvm_u32 blocks;        /**< 服务返回 -EAGAIN 的次数（阻塞等待重试） */
+    arkvm_u32 wakes;         /**< 阻塞等待后最终成功的次数 */
 } arkvm_stats_t;
 
 /* ---------------------------------------------------------------- 端口 */
@@ -301,6 +550,7 @@ typedef struct arkvm_vm {
     arkvm_u8  name[24];
     arkvm_u32 image_size;
     arkvm_u8  running;
+    arkvm_u8  blocked;        /**< 上一次服务调用返回 -EAGAIN（等待中） */
     arkvm_u8  wx_strict;
     arkvm_u8  strict_align;   /**< 1 = 非对齐访存报陷阱（默认 0：软件模拟） */
 } arkvm_vm;
@@ -434,5 +684,186 @@ arkvm_u32 arkvm_crc32(const void *buf, arkvm_u32 len);
 arkvm_u32 arkvm_strnlen_local(const char *s, arkvm_u32 max);
 
 #endif /* ARKVM_INTERNAL_H */
+
+/* ===== svc/arkvm_svc_hub.h ===== */
+/**
+* @file arkvm_svc_hub.h（宿主侧）
+* @brief 可移植服务中枢：把 include/arkvm_svc.h 里的号段实现成一份与 OS 无关的 C
+* @details 定位
+*
+*          1) 这是**参考实现**，也是 PC 端口与单测用的实体。它自己不做调度：
+*             拿不到资源就回 -ARKVM_EAGAIN，靠 core 退 pc + 让出来重试，
+*             所以同一份代码在裸机（让出 = 空操作）、RTOS（让出 = delay 0）、
+*             PC（让出 = 推进虚拟时钟）上语义一致。
+*          2) 板上若已有内核原语（Ark RTOS 的 sem/mq/event/timer），port 可以
+*             直接映射到内核对象而不使用本文件——号与语义仍以 include/
+*             include/arkvm_svc.h 为准，两套实现必须过同一组 ABI 用例。
+*          3) 内存全部静态：对象表、MQ 环形缓冲、池位图、每实例 fd 表都在
+*             arkvm_svc_t 里，宿主只要给一块结构体（一般放 .bss）。
+*
+*          文件与网络走 host 回调（arkvm_svc_host_t）：这两个子系统在不同宿主上
+*          差异太大，写死一份实现只会挡路。回调为空时一律 -ENOSYS。
+*
+* @note 不 include <string.h>：core 系保持 -nostdinc 可编。
+* @author xw
+*/
+#ifndef ARKVM_SVC_HUB_H
+#define ARKVM_SVC_HUB_H
+
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ---------------------------------------------------------------- 容量（可覆盖） */
+
+/** @brief 同时存在的服务对象数（信号量/互斥/条件/队列/定时器/内存池共用） */
+#ifndef ARKVM_SVC_MAX_OBJECTS
+#define ARKVM_SVC_MAX_OBJECTS  8
+#endif
+/** @brief 同时挂接的 VM 实例数 */
+#ifndef ARKVM_SVC_MAX_INST
+#define ARKVM_SVC_MAX_INST     4
+#endif
+/** @brief 每实例打开的文件/套接字描述符数 */
+#ifndef ARKVM_SVC_MAX_FD
+#define ARKVM_SVC_MAX_FD       8
+#endif
+/** @brief 单个消息队列的环形缓冲字节数（cap*esz 必须 ≤ 它） */
+#ifndef ARKVM_SVC_MQ_BYTES
+#define ARKVM_SVC_MQ_BYTES     256
+#endif
+/** @brief 单个内存池的最大块数（位图容量） */
+#ifndef ARKVM_SVC_POOL_BLOCKS
+#define ARKVM_SVC_POOL_BLOCKS  256
+#endif
+
+/* ---------------------------------------------------------------- 宿主回调 */
+
+/**
+* @brief 文件与网络：由 port 提供，全空 = 这两个服务回 -ENOSYS
+* @note 路径是**宿主 NUL 结尾字符串**（已从 guest 拷进栈上小缓冲，最长 96）；
+*       缓冲是**宿主直指针**（已校验过 arena 范围），port 可以直接读写。
+*/
+typedef struct arkvm_svc_host {
+    void *ctx;
+
+    /* ---- 文件系统 ---- */
+    arkvm_i32 (*fs_open)(void *ctx, const char *path, arkvm_u32 flags, arkvm_u32 mode);
+    arkvm_i32 (*fs_read)(void *ctx, arkvm_i32 fd, void *buf, arkvm_u32 len);
+    arkvm_i32 (*fs_write)(void *ctx, arkvm_i32 fd, const void *buf, arkvm_u32 len);
+    arkvm_i32 (*fs_close)(void *ctx, arkvm_i32 fd);
+    arkvm_i32 (*fs_seek)(void *ctx, arkvm_i32 fd, arkvm_i32 off, arkvm_u32 whence,
+                         arkvm_u32 *pos);
+    arkvm_i32 (*fs_stat)(void *ctx, const char *path, arkvm_stat_t *st);
+    arkvm_i32 (*fs_unlink)(void *ctx, const char *path);
+    arkvm_i32 (*fs_mkdir)(void *ctx, const char *path);
+
+    /* ---- 网络 ---- */
+    arkvm_i32 (*net_socket)(void *ctx, arkvm_u32 domain, arkvm_u32 type, arkvm_u32 proto);
+    arkvm_i32 (*net_connect)(void *ctx, arkvm_i32 fd, const arkvm_sockaddr_t *sa);
+    arkvm_i32 (*net_send)(void *ctx, arkvm_i32 fd, const void *buf, arkvm_u32 len,
+                          arkvm_u32 flags);
+    arkvm_i32 (*net_recv)(void *ctx, arkvm_i32 fd, void *buf, arkvm_u32 len, arkvm_u32 flags);
+    arkvm_i32 (*net_close)(void *ctx, arkvm_i32 fd);
+    arkvm_i32 (*net_bind)(void *ctx, arkvm_i32 fd, const arkvm_sockaddr_t *sa);
+    arkvm_i32 (*net_listen)(void *ctx, arkvm_i32 fd, arkvm_u32 backlog);
+    arkvm_i32 (*net_accept)(void *ctx, arkvm_i32 fd, arkvm_sockaddr_t *sa);
+
+    /** @brief 单调微秒（定时器与超时用）；为空时用内部计数（每次调用 +1000） */
+    arkvm_u32 (*now_us)(void *ctx);
+} arkvm_svc_host_t;
+
+/* ---------------------------------------------------------------- 对象 */
+
+/** @brief 对象类型 */
+enum arkvm_svc_kind {
+    ARKVM_OBJ_FREE = 0,
+    ARKVM_OBJ_EVENT,
+    ARKVM_OBJ_SEM,
+    ARKVM_OBJ_MUTEX,
+    ARKVM_OBJ_COND,
+    ARKVM_OBJ_MQ,
+    ARKVM_OBJ_TIMER,
+    ARKVM_OBJ_POOL
+};
+
+/** @brief 一个服务对象（各类型的字段复用，按 kind 解释） */
+typedef struct arkvm_svc_obj {
+    arkvm_u16 kind;
+    arkvm_u16 gen;            /**< 代数：句柄的高位，防"销毁后又重建"被老句柄命中 */
+    arkvm_u8  manual_clear;   /**< event：不自动清位 */
+    arkvm_u8  reload;         /**< timer：自动重装 */
+    arkvm_u8  armed;          /**< timer：已启动 */
+    arkvm_u8  closed;         /**< 销毁中的占位 */
+
+    arkvm_u32 owner;          /**< mutex：持有者实例号 + 1（0 = 未持有） */
+    arkvm_u32 bits;           /**< event：当前位图 */
+    arkvm_u32 count;          /**< sem 计数 / mq 条目数 / pool 已用块数 */
+    arkvm_u32 cap;            /**< sem 上限 / mq 容量 / pool 块数 */
+    arkvm_u32 esz;            /**< mq 单条字节数 / pool 块大小 */
+    arkvm_u32 va;             /**< pool 区域 VA */
+    arkvm_u32 len;            /**< pool 区域字节数 */
+    arkvm_u32 period_us;      /**< timer 周期 */
+    arkvm_u32 expire_us;      /**< timer 下次到期（0 = 未装载） */
+    arkvm_u32 head;           /**< mq 读位置 */
+    arkvm_u32 tail;           /**< mq 写位置 */
+    arkvm_u32 waiters;        /**< 等待者位图（实例号） */
+
+    arkvm_u32 map[(ARKVM_SVC_POOL_BLOCKS + 31u) / 32u];  /**< pool 位图（1 = 已用） */
+    arkvm_u8  buf[ARKVM_SVC_MQ_BYTES];                   /**< mq 环形缓冲 */
+} arkvm_svc_obj_t;
+
+/** @brief 服务中枢（静态分配，大小与上面几个容量宏成正比） */
+typedef struct arkvm_svc {
+    arkvm_svc_host_t host;
+
+    arkvm_svc_obj_t objs[ARKVM_SVC_MAX_OBJECTS];
+
+    struct {
+        arkvm_vm *vm;
+        arkvm_u8  used;
+        arkvm_i32 fd[ARKVM_SVC_MAX_FD];   /**< guest fd → 宿主 fd（-1 空闲） */
+        arkvm_u8  fd_kind[ARKVM_SVC_MAX_FD]; /**< 0 空闲 / 1 文件 / 2 套接字 */
+        arkvm_u32 wait_handle;            /**< 正在等哪个对象（0 = 不在等） */
+        arkvm_u32 wait_deadline;          /**< 0 = 无限；否则绝对微秒 */
+    } inst[ARKVM_SVC_MAX_INST];
+
+    arkvm_u32 now_us;
+} arkvm_svc_t;
+
+/* ---------------------------------------------------------------- 接口 */
+
+/** @brief 初始化（host 可为 NULL 或全空） */
+int arkvm_svc_init(arkvm_svc_t *s, const arkvm_svc_host_t *host);
+
+/**
+* @brief 挂接一个 VM 实例（分配实例号，清空 fd 表）
+* @return 实例号（>=0）或 -ENOMEM
+*/
+int arkvm_svc_attach(arkvm_svc_t *s, arkvm_vm *vm);
+
+/** @brief 摘下实例：关闭它打开的文件/套接字，撤销等待登记 */
+void arkvm_svc_detach(arkvm_svc_t *s, int inst);
+
+/**
+* @brief 服务分发（port 的 svc 回调里直接转给它）
+* @param inst arkvm_svc_attach 返回的实例号
+* @return 0 / 负 errno；-ARKVM_EAGAIN 表示"稍后重试"，core 会自动退 pc 让出
+*/
+arkvm_i32 arkvm_svc_call(arkvm_svc_t *s, int inst, arkvm_u32 nr, arkvm_u32 sub,
+                         const arkvm_word_t *args, arkvm_u32 *out);
+
+/** @brief 推进时间（定时器到期、超时判定）；now_us = 0 时用内部计数 */
+void arkvm_svc_tick(arkvm_svc_t *s, arkvm_u32 now_us);
+
+/** @brief 服务号是否属于本层（0x10..0x2F） */
+int arkvm_svc_owns(arkvm_u32 nr);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* ARKVM_SVC_HUB_H */
 
 #endif /* ARKVM_AMALGAM_H */

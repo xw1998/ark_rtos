@@ -228,10 +228,103 @@ negative controls proving instances cannot touch each other, blocking semantics,
 extended `vm stat` readings, and aligning the last-words format with the existing crash
 parsers.
 
-**Pre-existing defect, not introduced here**: the U-mode task in `example/qemu_riscv32`
-(priority 12) deliberately triggers a PMP rejection; the trap exit restarts it, which
-triggers again — flooding the console and starving the priority-13 `task_fs` and the
-priority-14 shell. It reproduces on the HEAD default build too (2 294 `[PMP] fault` lines
-in 20 s). The QEMU readings above were taken with that task **temporarily** unregistered
-and `task_fs` raised to priority 8; the change was reverted and not committed. The example
-defect is left for a separate fix.
+~~Pre-existing defect~~ **fixed (2026-12-03, see §10.4)**: the U-mode task in
+`example/qemu_riscv32` (priority 12) used to hit `mcause=2` because
+`arkrtos_board_putc` executed `csrrc mstatus` in U mode; the trap exit restarted it and it
+triggered again — flooding the console and starving `task_fs` and the shell. It reproduced
+on HEAD as well (2 294 `[PMP] fault` lines in 20 s) and was **not** introduced by ark_vm.
+The §10 readings were taken with **no** temporary task removal or priority tweaks.
+
+---
+
+## 10. M3: service wiring and the boot self-test (2026-12-03)
+
+### 10.1 Wiring
+
+| Layer | Landing point | Note |
+|---|---|---|
+| Number range | `arkvm_svc_owns(nr)` | `0x10..0x2F` plus the single number `0x30` go to the hub; the rest still use the port callbacks |
+| Instance | one per VM | `attach` after a successful load, `detach` before exit/kill; objects, fds and wait registrations never leak across instances |
+| Files | `arkrtos_vfs_app_*` | open/read/close/seek/stat/unlink/mkdir; **every write returns `ARKVM_EROFS`** |
+| Network | 8 callbacks set to 0 | no LwIP yet, the guest gets `ENOSYS` and degrades by capability |
+| Clock | `arkrtos_kernel_tick * ARKRTOS_TICK_PERIOD_US` | 500 µs tick, microsecond resolution is enough for service timeouts |
+| Blocking | service returns `-EAGAIN` | core rewinds pc, `blocks++`, sets `blocked`, calls `port->yield`; the host sees `blocked` and really sleeps 1 ms via `arkrtos_task_wait_internal(1)`; a later success counts as `wakes` |
+
+Capacity (`arkvm_amalgam.h`, overridable per board): `MAX_OBJECTS 8`, `MAX_INST 4`,
+`MAX_FD 8`, `MQ_BYTES 256`, `POOL_BLOCKS 256`.
+
+`ark_vfs` has its own errno numbering (`-1 = NOENT`, `-2 = INVAL`, the inverse of Linux);
+`arkvm_fs_err()` translates it into `ARKVM_E*` explicitly. Without that, an application
+would read "file not found" as "invalid argument".
+
+### 10.2 Boot self-test (no terminal input needed)
+
+- `svc_demo.arkvm` (12 192 B container / 12 064 B payload) is compiled into the image and
+  written to `/mnt/ram/svc_demo.arkvm` by `task_fs`;
+- a new `task_vmdemo` (priority 14, 8 KB stack) sleeps 2 s, then calls
+  `arkrtos_arkvm_shell_cmd(3, {"vm","run","/mnt/ram/svc_demo.arkvm"})` — the **same** path
+  as typing `vm run`, not a side door;
+- `[VM]` teardown now prints `[VM] stat insns=… ecalls=… traps=… blocks=… wakes=…`.
+  `vm stat` needs the instance alive, but the demo exits immediately, so this line supplies
+  the post-run picture.
+
+Interactive capture was abandoned here on purpose: this host's QEMU batches piped
+keystrokes into the 16550, whose FIFO is 16 deep, so a 32-character command loses exactly
+half (`rx=16` observed) and never assembles. The boot self-test is deterministic and does
+not depend on a terminal.
+
+### 10.3 Readings from both targets
+
+`qemu_riscv32` (rv32imac):
+
+```text
+[ARKVM] write svc_demo rc=0 bytes=12192
+[VMDEMO] boot self-test: vm run /mnt/ram/svc_demo.arkvm
+[VM] running /mnt/ram/svc_demo.arkvm as task 9, 12064 B image, 20480 B arena
+[event] wait=0 bits=1
+... (25 lines, identical to ark_vm tests/golden/svc_demo.txt)
+[sync] mutex-destroy=0
+[VM] stat insns=36119 ecalls=69 traps=0 blocks=5 wakes=2
+[VM] exit 0
+```
+
+`qemu_loongarch64` (lp64d):
+
+```text
+[ARKVM] write svc_demo rc=0 bytes=12192
+[VMDEMO] boot self-test: vm run /mnt/ram/svc_demo.arkvm
+[VM] running /mnt/ram/svc_demo.arkvm as task 7, 12064 B image, 20480 B arena
+... (the same 25 lines)
+[VM] stat insns=36119 ecalls=69 traps=0 blocks=5 wakes=2
+[VM] exit 0
+```
+
+These readings prove three things at once:
+
+1. **One guest binary** produces line-identical output on rv32 and LA64 (`diff` 0 lines);
+2. **the instruction count is bit-identical** (`insns=36119`, `ecalls=69`), so the
+   interpreter has no target-specific behaviour;
+3. `blocks=5 / wakes=2` are non-zero, i.e. services really returned `EAGAIN` and the VM
+   really yielded and was woken again (`[sem] timeout=-110` and `[timer] wait=0` are the
+   two wait kinds).
+
+### 10.4 Two fixes made along the way
+
+| Problem | Symptom | Fix |
+|---|---|---|
+| U-mode print hitting `csrrc` (**pre-existing**, reproduces on HEAD) | endless `[PMP] fault mcause=2 mtval=0x30053573`, starving FS/shell | `arkrtos_board_putc` now calls `board_putc_can_lock()`: it looks at the task table's `is_priv` (the same field the port uses for `mstatus.MPP`) and skips the critical section in U mode; inside a trap MIE is already off, so it skips there too |
+| Self-test stack too small | on LA64, `[STK] task 4: stack bottom flag overwritten`, then `vm run` printed nothing | 2 KB → 8 KB (loading goes through VFS reads and console formatting) |
+
+After the fix, `[U] round=1..5` and the three PMP negative controls appear one per round
+with no flooding.
+
+### 10.5 Untested and known issues
+
+| Item | Status |
+|---|---|
+| Intermittent FS self-test failure | **known, not introduced here**: `[FS] format rc=-1 last_error=-28` (ENOSPC) about 1 run in 6; reproduced with a pristine HEAD build carrying only the same putc fix. On such a boot the blob is never written and the self-test reports `[VM] read … rc=-1`; a re-run is clean. Root cause not investigated (ram-NOR vs littlefs timing); left for a separate fix |
+| Real hardware | **untested**: no boards at hand; QEMU readings cannot stand in for board timing |
+| Multi-instance concurrency | **untested**: capacity is 8 objects / 4 instances / 8 fds, only a single instance was exercised |
+| Network services | **not wired**: all `net_*` are 0, the guest gets `ENOSYS` |
+
+

@@ -138,6 +138,9 @@ ark@arkrtos:~$ vm run
 usage: vm run <path.arkvm> [args...]
 ```
 
+M3 的系统服务演示（`svc_demo.arkvm`）不再靠手敲命令，改为开机自检，
+读数与接线见 §10。
+
 与 rv32 逐行比对：`[VM] running …` 的**任务 id（11 vs 7）与路径**因平台而异，
 其余（`9480 B image, 20480 B arena`、`hello, ark_vm`、`[VM] exit 0`、
 `TASK:<tick> task <id> exits (self kill)` 的形态、三条负对照原文）完全一致。
@@ -214,8 +217,98 @@ MinGW make 3.82 对"没有 shell 元字符"的命令走 CreateProcess 快路径�
 后续（M3）：宿主段服务（时间/随机/文件/网络）、多实例并发与互相隔离的负对照、
 阻塞语义、`vm stat` 读数扩展、遗言格式与既有崩溃解析工具对齐。
 
-**另记一条既有缺陷（不是本次改动引入）**：`example/qemu_riscv32` 的 U 模式任务
-（优先级 12）故意触发 PMP 拒绝，陷阱出口把任务重启后再次触发，形成刷屏并饿死
-优先级 13 的 `task_fs` 与 14 的 shell。在 HEAD 默认档上同样复现（20 s 内 2 294 条
-`[PMP] fault`）。本文档里的 QEMU 读数是**临时**把该任务从注册表摘掉、并把 `task_fs`
-提到优先级 8 后取得的，取证完已回滚，未入库；该示例缺陷留待单独处理。
+~~另记一条既有缺陷~~ **已修（2026-12-03，见 §10.4）**：`example/qemu_riscv32` 的 U 模式
+任务（优先级 12）会因 `arkrtos_board_putc` 在 U 模式执行 `csrrc mstatus` 而
+`mcause=2`，陷阱出口重启后再次触发，形成刷屏并饿死 `task_fs` 与 shell。
+在 HEAD 上同样复现（20 s 内 2 294 条 `[PMP] fault`），**不是** ark_vm 改动引入的。
+§10 的读数是修复后**未做任何临时摘任务/改优先级**取得的。
+
+---
+
+## 10. M3：系统服务接线与开机自检（2026-12-03）
+
+### 10.1 接线方式
+
+| 层次 | 落点 | 说明 |
+|---|---|---|
+| 号段归属 | `arkvm_svc_owns(nr)` | `0x10..0x2F` 与单号 `0x30` 交中枢；其余仍走 port 回调 |
+| 实例 | 每 VM 一个 | 装载成功后 `attach`，退出/kill 前 `detach`；对象、fd、等待登记不跨实例 |
+| 文件 | `arkrtos_vfs_app_*` | open/read/close/seek/stat/unlink/mkdir；**写一律 `ARKVM_EROFS`** |
+| 网络 | 8 个回调置 0 | 未接 LwIP，guest 得 `ENOSYS`，按能力降级 |
+| 时钟 | `arkrtos_kernel_tick * ARKRTOS_TICK_PERIOD_US` | 500 µs 节拍，微秒级够服务超时用 |
+| 阻塞 | 服务回 `-EAGAIN` | core 退 pc、`blocks++`、置 `blocked`、调 `port->yield`；宿主看到 `blocked` 用 `arkrtos_task_wait_internal(1)` 真睡 1 ms，成功唤醒记 `wakes` |
+
+容量（`arkvm_amalgam.h`，可按板覆盖）：`MAX_OBJECTS 8`、`MAX_INST 4`、
+`MAX_FD 8`、`MQ_BYTES 256`、`POOL_BLOCKS 256`。
+
+`ark_vfs` 的 errno 是自家编号（`-1 = NOENT`、`-2 = INVAL`，与 Linux 相反），
+`arkvm_fs_err()` 显式翻译成 `ARKVM_E*`——不翻的话，应用会把"文件不存在"
+读成"参数非法"。
+
+### 10.2 开机自检（不依赖终端输入）
+
+- `svc_demo.arkvm`（12 192 B 容器 / 12 064 B payload）编进镜像，由 `task_fs` 写
+  `/mnt/ram/svc_demo.arkvm`；
+- 新增 `task_vmdemo`（优先级 14、8 KB 栈）：阻塞 2 s 等 blob 落地，然后调
+  `arkrtos_arkvm_shell_cmd(3, {"vm","run","/mnt/ram/svc_demo.arkvm"})`——
+  与手敲 `vm run` **同一条路径**，不是另开的后门；
+- `[VM]` 收尾新增一行 `[VM] stat insns=… ecalls=… traps=… blocks=… wakes=…`：
+  `vm stat` 要看实例活着，而演示跑完就退出，这行补上"跑完之后的现场"。
+
+之所以不用交互式输入取证：这台机器上 QEMU 会把管道里的按键攒成一批投给
+16550，FIFO 只有 16 深，32 个字符恰好丢一半（实测 `rx=16`），命令拼不完整。
+开机自检是确定性的，读数也不依赖终端。
+
+### 10.3 两目标读数
+
+`qemu_riscv32`（rv32imac）：
+
+```text
+[ARKVM] write svc_demo rc=0 bytes=12192
+[VMDEMO] boot self-test: vm run /mnt/ram/svc_demo.arkvm
+[VM] running /mnt/ram/svc_demo.arkvm as task 9, 12064 B image, 20480 B arena
+[event] wait=0 bits=1
+...（25 行，与 ark_vm tests/golden/svc_demo.txt 完全一致）
+[sync] mutex-destroy=0
+[VM] stat insns=36119 ecalls=69 traps=0 blocks=5 wakes=2
+[VM] exit 0
+```
+
+`qemu_loongarch64`（lp64d）：
+
+```text
+[ARKVM] write svc_demo rc=0 bytes=12192
+[VMDEMO] boot self-test: vm run /mnt/ram/svc_demo.arkvm
+[VM] running /mnt/ram/svc_demo.arkvm as task 7, 12064 B image, 20480 B arena
+...（同一份 25 行）
+[VM] stat insns=36119 ecalls=69 traps=0 blocks=5 wakes=2
+[VM] exit 0
+```
+
+三件事同时被这组读数证明：
+
+1. **同一份 guest 二进制**在 rv32 与 LA64 上输出逐行一致（`diff` 0 行）；
+2. **指令数逐位相同**（`insns=36119`、`ecalls=69`），解释器在两目标上没有
+   "本地实现差异"；
+3. `blocks=5 / wakes=2` 非零 = 服务真的回过 `EAGAIN`、VM 真的让出并再被唤醒
+   （`[sem] timeout=-110`、`[timer] wait=0` 就是这两类等待）。
+
+### 10.4 过程中修的两处
+
+| 问题 | 现象 | 修法 |
+|---|---|---|
+| U 模式任务打印踩 `csrrc`（**先在缺陷**，HEAD 即复现） | `[PMP] fault mcause=2 mtval=0x30053573` 无限刷屏，FS/shell 被饿死 | `arkrtos_board_putc` 增加 `board_putc_can_lock()`：按任务表 `is_priv` 判定（与 port 决定 `mstatus.MPP` 同源），U 模式跳过临界区；trap 上下文 MIE 已关也跳过 |
+| 自检任务栈不够 | LA64 上 `[STK] task 4: stack bottom flag overwritten`，随后 `vm run` 无任何输出 | 2 KB → 8 KB（装载要过 VFS 读 + 控制台格式化） |
+
+修复后 `[U] round=1..5` 与三条 PMP 负对照逐条出现，不再刷屏。
+
+### 10.5 未测与已知
+
+| 项 | 状态 |
+|---|---|
+| FS 自检偶发失败 | **已知，非本次引入**：`[FS] format rc=-1 last_error=-28`（ENOSPC）约 1/6 概率；用 HEAD + 同一 putc 修复的 pristine 构建同样复现。失败那次不写 blob，自检自然报 `[VM] read … rc=-1`，重跑即好。根因未查（ram-NOR 与 littlefs 的时序），留待单独处理 |
+| 真板 | **未测**：手边无板，QEMU 读数不能替代板上时序 |
+| 多实例并发 | **未测**：中枢容量是 8 对象 / 4 实例 / 8 fd，本轮只跑单实例 |
+| 网络服务 | **未接**：`net_*` 全 0，guest 得 `ENOSYS` |
+
+

@@ -13,7 +13,7 @@
 - [board/qemu_loongarch64/arkrtos_board.h](#boardqemu_loongarch64arkrtos_boardh)（3 项）
 - [board/qemu_loongarch64/drvblk.h](#boardqemu_loongarch64drvblkh)（7 项）
 - [board/qemu_mps2_an386/arkrtos_board.h](#boardqemu_mps2_an386arkrtos_boardh)（1 项）
-- [board/qemu_riscv32/arkrtos_board.c](#boardqemu_riscv32arkrtos_boardc)（6 项）
+- [board/qemu_riscv32/arkrtos_board.c](#boardqemu_riscv32arkrtos_boardc)（7 项）
 - [board/qemu_riscv32/arkrtos_board.h](#boardqemu_riscv32arkrtos_boardh)（7 项）
 - [board/qemu_riscv32/drvblk.h](#boardqemu_riscv32drvblkh)（7 项）
 - [board/stm32f401/arkrtos_board.c](#boardstm32f401arkrtos_boardc)（1 项）
@@ -458,7 +458,7 @@ void arkrtos_board_fault_report(const char *name, uint32 cfsr, uint32 hfsr, uint
 ### `#include "arkrtos_hal.h" #include "arkrtos_config.h" #include "arkrtos`
 
 ```c
-#include "arkrtos_hal.h" #include "arkrtos_config.h" #include "arkrtos_board.h" #include "arkrtos_task.h"   /* arkrtos_current_task_id（故障现场的任务号） */ #include "arkrtos_trace.h"  /* arkrtos_trace_init()：追踪随板起来 */
+#include "arkrtos_hal.h" #include "arkrtos_config.h" #include "arkrtos_board.h" #include "arkrtos_task.h"   /* arkrtos_current_task_id（故障现场的任务号） */ #include "arkrtos_cfg.h"    /* arkrtos_task_table：判当前任务是不是 U 模式 */ #include "arkrtos_trace.h"  /* arkrtos_trace_init()：追踪随板起来 */
 ```
 
 **Ark RTOS 板级实现 - QEMU `virt` 机器（RISC-V RV32，单 hart）**
@@ -532,6 +532,22 @@ void arkrtos_port_external_isr(uint32 irq) {
 **外部中断分发（覆盖 port 层弱实现）**
 只认 UART0。其它中断号只计数不处理 —— 不假装处理，也不停机：
 停机会把一个配错的 plic_enable() 变成整机死机。
+
+### `static uint32 board_putc_can_lock(void) {`
+
+```c
+static uint32 board_putc_can_lock(void) {
+```
+
+**当前上下文能不能关中断（执行 csrr*）**
+RV32 上 U 模式执行任何 CSR 指令都是 mcause=2（非法指令），
+而 putc 的临界区用的正是 csrrc。U 模式任务打印时只能跳过它：
+那条窗口本来就只是一次 store，U 模式拿不到"真正原子"的代价
+是极端抢占下可能丢一个字，这与"打印直接把任务打死"不是一个量级。
+判据取任务表的 is_priv —— 与 port 层决定 mstatus.MPP 用的是
+同一个字段，不另立一套状态。trap 上下文里 MIE 已经是 0，
+本来就不需要临界区，这里也一并跳过。
+**返回**：1 = 可以进临界区；0 = 当前是 U 模式任务，必须跳过
 
 ## board/qemu_riscv32/arkrtos_board.h
 

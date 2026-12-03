@@ -47,6 +47,8 @@
 #endif
 #if (ARKRTOS_USE_ARKVM == 1)
 #include "hello_arkvm_blob.h"
+#include "svc_demo_arkvm_blob.h"
+#include "arkrtos_arkvm.h"   /* arkrtos_arkvm_shell_cmd：开机自检直接调它 */
 #endif
 #include "arkrtos_crash.h"
 #include "arkrtos_guard.h"   /* 心跳窗口守卫（ARKRTOS_USE_KERNEL_GUARD） */
@@ -72,6 +74,11 @@ static uint32 s_stack_rx[TASK_STACK_WORDS];
  * "变慢"，是回到别处的一个随机指针（本轮就抓到过一次 memcpy 从 0x100
  * 读的事故），所以这里按实测留一倍余量，不按"看起来够"留。 */
 static uint32 s_stack_fs[FS_STACK_WORDS];
+#if (ARKRTOS_USE_ARKVM == 1)
+/* 开机自检任务要跑一次完整的 vm run（VFS 读 + 控制台格式化），
+ * 单独开栈是为了让它能阻塞 2 s 而不占着 FS 任务的栈。 */
+static uint32 s_stack_vmdemo[2048u];   /* 8 KB：vm run 走到 VFS 读 + 控制台格式化，实测 2 KB 不够 */
+#endif
 static uint32 s_idle_stack[IDLE_STACK_WORDS];
 
 static int32 s_sem = -1;
@@ -469,6 +476,22 @@ static void task_fs(void)
             ok = 0u;
         }
     }
+
+    /* M3 系统服务示例（event/sem/mq/timer/mempool/fs/net 七类）。与 hello 同一
+     * 手法：blob 只负责送进 VFS，真正执行走 `vm run /mnt/ram/svc_demo.arkvm`。 */
+    if(ok != 0u)
+    {
+        rc = arkrtos_vfs_write_file("/mnt/ram/svc_demo.arkvm",
+                                    (const uint8 *)ark_example_svc_demo_arkvm,
+                                    (uint32)ARK_EXAMPLE_SVC_DEMO_ARKVM_LEN);
+        ARKRTOS_CONSOLE_PRINTF("[ARKVM] write svc_demo rc=%lu bytes=%lu\n",
+                               (unsigned long)((uint32)rc),
+                               (unsigned long)((uint32)ARK_EXAMPLE_SVC_DEMO_ARKVM_LEN));
+        if(rc != 0)
+        {
+            ok = 0u;
+        }
+    }
 #endif
 
 #if (ARKRTOS_USE_ELF == 1)
@@ -697,6 +720,37 @@ static void task_hw_hold(void)
 }
 #endif /* ARKRTOS_DEMO_HWSAFE */
 
+#if (ARKRTOS_USE_ARKVM == 1)
+/**
+* @brief 开机自检：把 svc_demo 真正跑一遍（不靠操作者敲命令）
+* @details 存在的意义是让「ark_vm 在 Ark RTOS 上能跑」这件事有可复现的读数：
+*          guest 的 30 行输出与 tests/golden/svc_demo.txt 逐行一致，
+*          收尾的 [VM] stat 给出 blocks/wakes（真阻塞的证据）。
+*          走的就是 `vm` 命令的同一条路径（arkrtos_arkvm_shell_cmd），
+*          所以它证明的是命令能用，而不是另开一条后门。
+*/
+static void task_vmdemo(void)
+{
+    static char s_arg0[] = "vm";
+    static char s_arg1[] = "run";
+    static char s_arg2[] = "/mnt/ram/svc_demo.arkvm";
+    static char *s_argv[] = { s_arg0, s_arg1, s_arg2 };
+
+    /* 存储任务的优先级比本任务高：阻塞 2 s 让它先把 blob 写进 /mnt/ram。
+     * 这里不检查文件存在与否 —— 真要没写进去，vm run 会自己报错，
+     * 那行错误同样是证据。 */
+    arkrtos_task_wait_internal(2000u);
+
+    ARKRTOS_CONSOLE_PRINTF("[VMDEMO] boot self-test: vm run /mnt/ram/svc_demo.arkvm\n");
+    (void)arkrtos_arkvm_shell_cmd(3, s_argv);
+
+    for(;;)
+    {
+        arkrtos_task_wait_internal(1000u);
+    }
+}
+#endif /* ARKRTOS_USE_ARKVM */
+
 static void arkrtos_start_idle(void)
 {
     uint32 sp = (uint32)(&s_idle_stack[IDLE_STACK_WORDS]);
@@ -759,6 +813,11 @@ int main(void)
     id_rx = arkrtos_task_register(task_rx, s_stack_rx, sizeof(s_stack_rx), 9u, 0u);
     /* 存储自检放最低优先级：它跑一次就阻塞，不能跟 A/B 抢节拍读数 */
     id_fs = arkrtos_task_register(task_fs, s_stack_fs, sizeof(s_stack_fs), 13u, 0u);
+#if (ARKRTOS_USE_ARKVM == 1)
+    /* 自检任务优先级最低：它只等 2 s 再跑一次演示，任何业务任务都比它急。 */
+    (void)arkrtos_task_register(task_vmdemo, s_stack_vmdemo,
+                                sizeof(s_stack_vmdemo), 14u, 0u);
+#endif
 
     /* 把它降到 U 模式：内核注册出来的任务默认 is_priv = 1（见 arkrtos_cfg.c），
      * 这里显式改 0 —— 与 loader / apprun 把 App 置 0 是同一处语义，

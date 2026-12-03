@@ -76,6 +76,7 @@ void arkvm_reset(arkvm_vm *vm)
     vm->image_end = 0u;
     vm->slice = 0u;
     vm->running = 0u;
+    vm->blocked = 0u;
 }
 
 int arkvm_step(arkvm_vm *vm)
@@ -832,6 +833,24 @@ int arkvm_syscall(arkvm_vm *vm)
         break;
     }
 
+    if (rc == ARKVM_EAGAIN) {
+        /* 服务说"现在拿不到"：pc 退回这条 ecall，让出一次，下次再来。
+         * guest 看不到 EAGAIN——这是与宿主调度解耦的关键：阻塞语义在 core，
+         * 服务实现只描述"这一瞬间能不能满足"，不描述"怎么等"。 */
+        vm->pc -= 4u;
+        vm->st.blocks++;
+        vm->blocked = 1u;
+        if (vm->port != 0 && vm->port->yield != 0) {
+            vm->st.yields++;
+            vm->port->yield(vm->port_ctx, vm->st.insns);
+        }
+        return ARKVM_OK;
+    }
+    if (vm->blocked != 0u) {
+        vm->blocked = 0u;
+        vm->st.wakes++;
+    }
+
     vm->gpr[ARKVM_REG_A0] = (arkvm_u32)rc;
     vm->gpr[ARKVM_REG_A1] = out;
     vm->gpr[0] = 0u;
@@ -1103,7 +1122,10 @@ int arkvm_load_elf(arkvm_vm *vm, const void *elfp, arkvm_u32 len, const arkvm_bo
         }
     }
 
-    vm->heap_start = (end + 3u) & ~3u;
+    /* 堆起点按 8 对齐：ilp32 的 malloc 直接返回 sbrk 指针，
+       4 对齐会让 double / 64 位量错位（且不同工具链的段尾不同，
+       golden 会随工具链漂移）。 */
+    vm->heap_start = (end + 7u) & ~7u;
     if (vm->heap_start < vm->base_va) {
         vm->heap_start = vm->base_va;
     }
@@ -1269,5 +1291,1236 @@ void arkvm_report_fault(arkvm_vm *vm)
     }
     if (vm->port != 0 && vm->port->fault != 0) {
         vm->port->fault(vm->port_ctx, &vm->fault);
+    }
+}
+
+/* ===== svc/arkvm_svc.c ===== */
+/**
+* @file arkvm_svc.c
+* @brief 可移植服务中枢实现（event / sync / mq / timer / mempool / fs / net）
+* @details 三条实现纪律
+*
+*          1) **不阻塞**：拿不到资源就回 -ARKVM_EAGAIN，由 core 退 pc + 让出后重试。
+*             这样这里没有一行和调度器耦合的代码，裸机/RTOS/PC 同源。
+*             超时用"进入等待时记下的绝对到期时刻"判定，重试时判一次即可。
+*          2) **句柄带代数**：句柄 = 代数<<8 | 槽位。对象销毁后代数 +1，
+*             老句柄再用必然 -EINVAL——这比"复用了同一个槽位，老句柄操作到新对象"
+*             安全，也让负对照用例能写死"销毁后再调用必须失败"。
+*          3) **指针先校验**：guest 指针一律 arkvm_guest_ptr()，路径先拷进栈上
+*             96 字节缓冲再交给 host 回调——绝不把 guest 指针递给文件系统。
+*
+* @author xw
+*/
+
+/* ---------------------------------------------------------------- 小工具 */
+
+static void zero_mem(void *p, arkvm_u32 n)
+{
+    arkvm_u8 *d = (arkvm_u8 *)p;
+    arkvm_u32 i;
+    for (i = 0; i < n; i++) {
+        d[i] = 0u;
+    }
+}
+
+static void copy_mem(void *dst, const void *src, arkvm_u32 n)
+{
+    arkvm_u8 *d = (arkvm_u8 *)dst;
+    const arkvm_u8 *s = (const arkvm_u8 *)src;
+    arkvm_u32 i;
+    for (i = 0; i < n; i++) {
+        d[i] = s[i];
+    }
+}
+
+static arkvm_u32 svc_now(arkvm_svc_t *s)
+{
+    if (s->host.now_us != 0) {
+        return s->host.now_us(s->host.ctx);
+    }
+    s->now_us += 1000u;
+    return s->now_us;
+}
+
+static int inst_ok(const arkvm_svc_t *s, int inst)
+{
+    return inst >= 0 && inst < ARKVM_SVC_MAX_INST && s->inst[inst].used;
+}
+
+/** @brief 当前实例在等某个对象时是否已到期；到期返回 1 并清登记 */
+static int wait_expired(arkvm_svc_t *s, int inst, arkvm_u32 handle, arkvm_u32 now)
+{
+    if (s->inst[inst].wait_handle != handle) {
+        return 0;
+    }
+    if (s->inst[inst].wait_deadline == 0u) {
+        return 0;
+    }
+    if ((arkvm_i32)(now - s->inst[inst].wait_deadline) < 0) {
+        return 0;
+    }
+    s->inst[inst].wait_handle = 0u;
+    s->inst[inst].wait_deadline = 0u;
+    return 1;
+}
+
+/**
+* @brief 进入一次等待
+* @param o 正在等的对象（可为 0）；超时/拒绝时顺手把它上面的等待者位清掉，
+*          否则"等过一次超时"会在对象上留下永久 waiters 位，销毁永远 -EBUSY
+* @return -EAGAIN（稍后重试）或 -ETIMEDOUT（本次到期）或 -EBUSY（timeout=0）
+*/
+static arkvm_i32 wait_enter(arkvm_svc_t *s, int inst, arkvm_svc_obj_t *o,
+                            arkvm_u32 handle, arkvm_u32 timeout_us)
+{
+    arkvm_u32 now = svc_now(s);
+
+    if (timeout_us == ARKVM_TIMEOUT_NONE) {
+        if (o != 0) {
+            o->waiters &= ~(1u << (arkvm_u32)inst);
+        }
+        return ARKVM_EBUSY;      /* 不等待：明确拒绝，避免 core 无休止重试 */
+    }
+    if (wait_expired(s, inst, handle, now)) {
+        if (o != 0) {
+            o->waiters &= ~(1u << (arkvm_u32)inst);
+        }
+        return ARKVM_ETIMEDOUT;
+    }
+    if (s->inst[inst].wait_handle != handle) {
+        s->inst[inst].wait_handle = handle;
+        s->inst[inst].wait_deadline = (timeout_us == ARKVM_TIMEOUT_FOREVER)
+                                        ? 0u : (now + timeout_us);
+    }
+    return ARKVM_EAGAIN;
+}
+
+/** @brief 本次调用成功：撤掉等待登记 */
+static void wait_done(arkvm_svc_t *s, int inst)
+{
+    s->inst[inst].wait_handle = 0u;
+    s->inst[inst].wait_deadline = 0u;
+}
+
+/* ---------------------------------------------------------------- 对象 */
+
+static arkvm_u32 handle_make(arkvm_u32 idx, arkvm_u32 gen)
+{
+    return (gen << 8) | (idx & ARKVM_HANDLE_INDEX_MASK);
+}
+
+static arkvm_svc_obj_t *obj_get(arkvm_svc_t *s, arkvm_u32 h)
+{
+    arkvm_u32 idx;
+    arkvm_svc_obj_t *o;
+
+    if (h == 0u) {
+        return 0;
+    }
+    idx = ARKVM_HANDLE_INDEX(h);
+    if (idx >= ARKVM_SVC_MAX_OBJECTS) {
+        return 0;
+    }
+    o = &s->objs[idx];
+    if (o->kind == ARKVM_OBJ_FREE || o->gen != ARKVM_HANDLE_GEN(h)) {
+        return 0;
+    }
+    return o;
+}
+
+static arkvm_u32 obj_new(arkvm_svc_t *s, arkvm_u32 kind)
+{
+    arkvm_u32 i;
+
+    for (i = 0; i < ARKVM_SVC_MAX_OBJECTS; i++) {
+        arkvm_svc_obj_t *o = &s->objs[i];
+        if (o->kind == ARKVM_OBJ_FREE) {
+            arkvm_u32 gen = (arkvm_u32)o->gen + 1u;
+            zero_mem(o, sizeof(*o));
+            o->gen = (arkvm_u16)(gen & 0xFFFFu);
+            if (o->gen == 0u) {
+                o->gen = 1u;
+            }
+            o->kind = (arkvm_u16)kind;
+            return handle_make(i, o->gen);
+        }
+    }
+    return ARKVM_HANDLE_NONE;
+}
+
+static void obj_free(arkvm_svc_obj_t *o)
+{
+    arkvm_u32 gen = (arkvm_u32)o->gen + 1u;
+    zero_mem(o, sizeof(*o));
+    o->gen = (arkvm_u16)(gen & 0xFFFFu);
+    if (o->gen == 0u) {
+        o->gen = 1u;
+    }
+    o->kind = ARKVM_OBJ_FREE;
+}
+
+static arkvm_u32 popcount32(arkvm_u32 v)
+{
+    arkvm_u32 n = 0;
+    while (v != 0u) {
+        n += (v & 1u);
+        v >>= 1;
+    }
+    return n;
+}
+
+/**
+* @brief 取 guest 路径：拷进 host 缓冲（NUL 结尾）
+* @return 1 成功；0 超长（-ENAMETOOLONG）；-1 指针非法（-EFAULT）
+*/
+static int guest_path(arkvm_vm *vm, arkvm_u32 va, char *dst, arkvm_u32 cap)
+{
+    arkvm_u32 i;
+    arkvm_u8 *p = (arkvm_u8 *)arkvm_guest_ptr(vm, va, 1u);
+
+    if (p == 0) {
+        return -1;
+    }
+    for (i = 0; i + 1u < cap; i++) {
+        if ((arkvm_u32)(va - vm->base_va) + i >= vm->size) {
+            return -1;
+        }
+        if (p[i] == 0u) {
+            dst[i] = 0;
+            return 1;
+        }
+        dst[i] = (char)p[i];
+    }
+    return 0;   /* 超过 cap-1：-ENAMETOOLONG */
+}
+
+/** @brief guest_path 的返回值 → errno */
+static arkvm_i32 path_err(int pr)
+{
+    return pr < 0 ? ARKVM_EFAULT : ARKVM_ENAMETOOLONG;
+}
+
+/* ---------------------------------------------------------------- event */
+
+static arkvm_i32 ev_call(arkvm_svc_t *s, int inst, arkvm_u32 sub,
+                         const arkvm_word_t *a, arkvm_u32 *out)
+{
+    arkvm_svc_obj_t *o;
+
+    switch (sub) {
+    case ARKVM_EVENT_CREATE: {
+        arkvm_u32 h = obj_new(s, ARKVM_OBJ_EVENT);
+        if (h == ARKVM_HANDLE_NONE) {
+            return ARKVM_ENOMEM;
+        }
+        o = obj_get(s, h);
+        o->manual_clear = (arkvm_u8)((a[0] & ARKVM_EVENT_F_MANUAL_CLEAR) != 0u);
+        *out = h;
+        return 0;
+    }
+    case ARKVM_EVENT_DESTROY:
+        o = obj_get(s, (arkvm_u32)a[0]);
+        if (o == 0) {
+            return ARKVM_EINVAL;
+        }
+        if (o->waiters != 0u) {
+            return ARKVM_EBUSY;
+        }
+        obj_free(o);
+        return 0;
+
+    case ARKVM_EVENT_SET:
+        o = obj_get(s, (arkvm_u32)a[0]);
+        if (o == 0) {
+            return ARKVM_EINVAL;
+        }
+        o->bits |= (arkvm_u32)a[1];
+        wait_done(s, inst);       /* 置位方也可能在等：不特殊处理，语义上无影响 */
+        return 0;
+
+    case ARKVM_EVENT_CLEAR:
+        o = obj_get(s, (arkvm_u32)a[0]);
+        if (o == 0) {
+            return ARKVM_EINVAL;
+        }
+        o->bits &= ~(arkvm_u32)a[1];
+        return 0;
+
+    case ARKVM_EVENT_GET:
+        o = obj_get(s, (arkvm_u32)a[0]);
+        if (o == 0) {
+            return ARKVM_EINVAL;
+        }
+        *out = o->bits;
+        return 0;
+
+    case ARKVM_EVENT_WAIT: {
+        arkvm_u32 want = (arkvm_u32)a[1];
+        arkvm_u32 mode = (arkvm_u32)a[2];
+        arkvm_u32 got;
+        arkvm_i32 rc;
+
+        o = obj_get(s, (arkvm_u32)a[0]);
+        if (o == 0 || want == 0u || mode > ARKVM_EVENT_ALL) {
+            return ARKVM_EINVAL;
+        }
+        got = o->bits & want;
+        if ((mode == ARKVM_EVENT_ANY && got != 0u) ||
+            (mode == ARKVM_EVENT_ALL && got == want)) {
+            *out = o->bits;
+            if (!o->manual_clear) {
+                o->bits &= ~want;
+            }
+            o->waiters &= ~(1u << (arkvm_u32)inst);
+            wait_done(s, inst);
+            return 0;
+        }
+        o->waiters |= (1u << (arkvm_u32)inst);
+        rc = wait_enter(s, inst, o, (arkvm_u32)a[0], (arkvm_u32)a[3]);
+        return rc;
+    }
+    default:
+        return ARKVM_ENOSYS;
+    }
+}
+
+/* ---------------------------------------------------------------- sync */
+
+
+/**
+* @brief 互斥量获取：成功 0；自己持有 -EDEADLK；被占 -EAGAIN/-ETIMEDOUT/-EBUSY
+* @note 不实现递归锁：同一实例重复 lock 一律 -EDEADLK，避免"忘了 unlock"
+*       被静默吃掉（那类缺陷在板上表现为随机卡死，最难查）。
+*/
+static arkvm_i32 mutex_lock_common(arkvm_svc_t *s, int inst, arkvm_u32 h,
+                                   arkvm_u32 timeout_us, int try_only)
+{
+    arkvm_svc_obj_t *o = obj_get(s, h);
+
+    if (o == 0 || o->kind != ARKVM_OBJ_MUTEX) {
+        return ARKVM_EINVAL;
+    }
+    if (o->owner == (arkvm_u32)inst + 1u) {
+        return ARKVM_EDEADLK;
+    }
+    if (o->owner == 0u) {
+        o->owner = (arkvm_u32)inst + 1u;
+        o->waiters &= ~(1u << (arkvm_u32)inst);
+        wait_done(s, inst);
+        return 0;
+    }
+    if (try_only) {
+        return ARKVM_EBUSY;
+    }
+    o->waiters |= (1u << (arkvm_u32)inst);
+    return wait_enter(s, inst, o, h, timeout_us);
+}
+
+static arkvm_i32 sync_call(arkvm_svc_t *s, int inst, arkvm_u32 sub,
+                           const arkvm_word_t *a, arkvm_u32 *out)
+{
+    arkvm_svc_obj_t *o;
+
+    switch (sub) {
+    case ARKVM_SYNC_SEM_CREATE: {
+        arkvm_u32 init = (arkvm_u32)a[0];
+        arkvm_u32 max = (arkvm_u32)a[1];
+        arkvm_u32 h;
+        if (max != 0u && init > max) {
+            return ARKVM_EINVAL;
+        }
+        h = obj_new(s, ARKVM_OBJ_SEM);
+        if (h == ARKVM_HANDLE_NONE) {
+            return ARKVM_ENOMEM;
+        }
+        o = obj_get(s, h);
+        o->count = init;
+        o->cap = max;
+        *out = h;
+        return 0;
+    }
+    case ARKVM_SYNC_SEM_WAIT:
+        o = obj_get(s, (arkvm_u32)a[0]);
+        if (o == 0 || o->kind != ARKVM_OBJ_SEM) {
+            return ARKVM_EINVAL;
+        }
+        if (o->count > 0u) {
+            o->count--;
+            o->waiters &= ~(1u << (arkvm_u32)inst);
+            wait_done(s, inst);
+            *out = o->count;
+            return 0;
+        }
+        o->waiters |= (1u << (arkvm_u32)inst);
+        return wait_enter(s, inst, o, (arkvm_u32)a[0], (arkvm_u32)a[1]);
+
+    case ARKVM_SYNC_SEM_POST:
+        o = obj_get(s, (arkvm_u32)a[0]);
+        if (o == 0 || o->kind != ARKVM_OBJ_SEM) {
+            return ARKVM_EINVAL;
+        }
+        if (o->cap != 0u && o->count >= o->cap) {
+            return ARKVM_ERANGE;
+        }
+        o->count++;
+        *out = o->count;
+        return 0;
+
+    case ARKVM_SYNC_SEM_GET:
+        o = obj_get(s, (arkvm_u32)a[0]);
+        if (o == 0 || o->kind != ARKVM_OBJ_SEM) {
+            return ARKVM_EINVAL;
+        }
+        *out = o->count;
+        return 0;
+
+    case ARKVM_SYNC_MUTEX_CREATE: {
+        arkvm_u32 h = obj_new(s, ARKVM_OBJ_MUTEX);
+        if (h == ARKVM_HANDLE_NONE) {
+            return ARKVM_ENOMEM;
+        }
+        *out = h;
+        return 0;
+    }
+    case ARKVM_SYNC_MUTEX_LOCK:
+        return mutex_lock_common(s, inst, (arkvm_u32)a[0], (arkvm_u32)a[1], 0);
+
+    case ARKVM_SYNC_MUTEX_TRYLOCK:
+        return mutex_lock_common(s, inst, (arkvm_u32)a[0], 0u, 1);
+
+    case ARKVM_SYNC_MUTEX_UNLOCK:
+        o = obj_get(s, (arkvm_u32)a[0]);
+        if (o == 0 || o->kind != ARKVM_OBJ_MUTEX) {
+            return ARKVM_EINVAL;
+        }
+        if (o->owner != (arkvm_u32)inst + 1u) {
+            return ARKVM_EPERM;
+        }
+        o->owner = 0u;
+        o->waiters &= ~(1u << (arkvm_u32)inst);
+        return 0;
+
+    case ARKVM_SYNC_COND_CREATE: {
+        arkvm_u32 h = obj_new(s, ARKVM_OBJ_COND);
+        if (h == ARKVM_HANDLE_NONE) {
+            return ARKVM_ENOMEM;
+        }
+        *out = h;
+        return 0;
+    }
+    case ARKVM_SYNC_COND_WAIT: {
+        arkvm_svc_obj_t *c = obj_get(s, (arkvm_u32)a[0]);
+        arkvm_svc_obj_t *m = obj_get(s, (arkvm_u32)a[1]);
+        if (c == 0 || c->kind != ARKVM_OBJ_COND || m == 0 || m->kind != ARKVM_OBJ_MUTEX) {
+            return ARKVM_EINVAL;
+        }
+        if (c->count > 0u) {
+            /* 已有唤醒令牌：消费一个，再重新拿锁 */
+            c->count--;
+            c->waiters &= ~(1u << (arkvm_u32)inst);
+            if (m->owner == 0u) {
+                m->owner = (arkvm_u32)inst + 1u;
+                wait_done(s, inst);
+                return 0;
+            }
+            if (m->owner == (arkvm_u32)inst + 1u) {
+                return ARKVM_EDEADLK;
+            }
+            m->waiters |= (1u << (arkvm_u32)inst);
+            return wait_enter(s, inst, m, (arkvm_u32)a[1], (arkvm_u32)a[2]);
+        }
+        /* 重试路径（core 退 pc 再来）此时锁已经在上一次被自己放掉，
+         * 所以"必须持锁"只对第一次进入成立：位图里已有自己就跳过检查。 */
+        if ((c->waiters & (1u << (arkvm_u32)inst)) == 0u) {
+            if (m->owner != (arkvm_u32)inst + 1u) {
+                return ARKVM_EPERM;   /* 等条件变量必须先持锁 */
+            }
+            m->owner = 0u;            /* 释放互斥量，进入等待 */
+            c->waiters |= (1u << (arkvm_u32)inst);
+        }
+        return wait_enter(s, inst, c, (arkvm_u32)a[0], (arkvm_u32)a[2]);
+    }
+    case ARKVM_SYNC_COND_SIGNAL:
+        o = obj_get(s, (arkvm_u32)a[0]);
+        if (o == 0 || o->kind != ARKVM_OBJ_COND) {
+            return ARKVM_EINVAL;
+        }
+        if (o->waiters != 0u) {
+            arkvm_u32 bit = o->waiters & (0u - o->waiters);   /* 最低位一个等待者 */
+            o->waiters &= ~bit;
+            o->count++;                                        /* 记一个令牌给它 */
+        }
+        return 0;
+
+    case ARKVM_SYNC_COND_BCAST:
+        o = obj_get(s, (arkvm_u32)a[0]);
+        if (o == 0 || o->kind != ARKVM_OBJ_COND) {
+            return ARKVM_EINVAL;
+        }
+        o->count += popcount32(o->waiters);
+        o->waiters = 0u;
+        return 0;
+
+    case ARKVM_SYNC_DESTROY:
+        o = obj_get(s, (arkvm_u32)a[0]);
+        if (o == 0) {
+            return ARKVM_EINVAL;
+        }
+        if (o->waiters != 0u) {
+            return ARKVM_EBUSY;
+        }
+        if (o->kind == ARKVM_OBJ_MUTEX && o->owner != 0u) {
+            return ARKVM_EBUSY;
+        }
+        if (o->kind == ARKVM_OBJ_SEM && o->count > 0u) {
+            /* 计数还有：允许销毁，语义上等价于"丢弃未消费的唤醒" */
+        }
+        obj_free(o);
+        return 0;
+
+    default:
+        return ARKVM_ENOSYS;
+    }
+}
+
+/* ---------------------------------------------------------------- mq */
+
+static arkvm_i32 mq_call(arkvm_svc_t *s, int inst, arkvm_u32 sub,
+                         const arkvm_word_t *a, arkvm_u32 *out)
+{
+    arkvm_svc_obj_t *o;
+
+    switch (sub) {
+    case ARKVM_MQ_CREATE: {
+        arkvm_u32 cap = (arkvm_u32)a[0];
+        arkvm_u32 esz = (arkvm_u32)a[1];
+        arkvm_u32 h;
+        if (cap == 0u || esz == 0u || cap > 0xFFFFu) {
+            return ARKVM_EINVAL;
+        }
+        if (cap * esz > ARKVM_SVC_MQ_BYTES || esz > ARKVM_SVC_MQ_BYTES) {
+            return ARKVM_ENOMEM;      /* 中枢静态缓冲放不下这么大的队列 */
+        }
+        h = obj_new(s, ARKVM_OBJ_MQ);
+        if (h == ARKVM_HANDLE_NONE) {
+            return ARKVM_ENOMEM;
+        }
+        o = obj_get(s, h);
+        o->cap = cap;
+        o->esz = esz;
+        *out = h;
+        return 0;
+    }
+    case ARKVM_MQ_SEND: {
+        arkvm_vm *vm = s->inst[inst].vm;
+        arkvm_u8 *p = (arkvm_u8 *)arkvm_guest_ptr(vm, (arkvm_u32)a[1], 1u);
+        o = obj_get(s, (arkvm_u32)a[0]);
+        if (o == 0 || o->kind != ARKVM_OBJ_MQ) {
+            return ARKVM_EINVAL;
+        }
+        if (p == 0 || arkvm_guest_ptr(vm, (arkvm_u32)a[1], o->esz) == 0) {
+            return ARKVM_EFAULT;
+        }
+        if (o->count < o->cap) {
+            copy_mem(&o->buf[o->tail * o->esz], p, o->esz);
+            o->tail = (o->tail + 1u) % o->cap;
+            o->count++;
+            o->waiters &= ~(1u << (arkvm_u32)inst);
+            wait_done(s, inst);
+            *out = o->count;
+            return 0;
+        }
+        o->waiters |= (1u << (arkvm_u32)inst);
+        return wait_enter(s, inst, o, (arkvm_u32)a[0], (arkvm_u32)a[2]);
+    }
+    case ARKVM_MQ_RECV: {
+        arkvm_vm *vm = s->inst[inst].vm;
+        o = obj_get(s, (arkvm_u32)a[0]);
+        if (o == 0 || o->kind != ARKVM_OBJ_MQ) {
+            return ARKVM_EINVAL;
+        }
+        if (arkvm_guest_ptr(vm, (arkvm_u32)a[1], o->esz) == 0) {
+            return ARKVM_EFAULT;
+        }
+        if (o->count > 0u) {
+            copy_mem(arkvm_guest_ptr(vm, (arkvm_u32)a[1], o->esz),
+                     &o->buf[o->head * o->esz], o->esz);
+            o->head = (o->head + 1u) % o->cap;
+            o->count--;
+            o->waiters &= ~(1u << (arkvm_u32)inst);
+            wait_done(s, inst);
+            *out = o->count;
+            return 0;
+        }
+        o->waiters |= (1u << (arkvm_u32)inst);
+        return wait_enter(s, inst, o, (arkvm_u32)a[0], (arkvm_u32)a[2]);
+    }
+    case ARKVM_MQ_COUNT:
+        o = obj_get(s, (arkvm_u32)a[0]);
+        if (o == 0 || o->kind != ARKVM_OBJ_MQ) {
+            return ARKVM_EINVAL;
+        }
+        *out = o->count;
+        return 0;
+
+    case ARKVM_MQ_DESTROY:
+        o = obj_get(s, (arkvm_u32)a[0]);
+        if (o == 0 || o->kind != ARKVM_OBJ_MQ) {
+            return ARKVM_EINVAL;
+        }
+        if (o->count != 0u || o->waiters != 0u) {
+            return ARKVM_EBUSY;
+        }
+        obj_free(o);
+        return 0;
+
+    default:
+        return ARKVM_ENOSYS;
+    }
+}
+
+/* ---------------------------------------------------------------- timer */
+
+static arkvm_i32 timer_call(arkvm_svc_t *s, int inst, arkvm_u32 sub,
+                            const arkvm_word_t *a, arkvm_u32 *out)
+{
+    arkvm_svc_obj_t *o;
+    arkvm_u32 now = svc_now(s);
+
+    switch (sub) {
+    case ARKVM_TIMER_CREATE: {
+        arkvm_u32 period = (arkvm_u32)a[0];
+        arkvm_u32 h;
+        if (period == 0u) {
+            return ARKVM_EINVAL;
+        }
+        h = obj_new(s, ARKVM_OBJ_TIMER);
+        if (h == ARKVM_HANDLE_NONE) {
+            return ARKVM_ENOMEM;
+        }
+        o = obj_get(s, h);
+        o->period_us = period;
+        o->reload = (arkvm_u8)(a[1] != 0u);
+        *out = h;
+        return 0;
+    }
+    case ARKVM_TIMER_START:
+        o = obj_get(s, (arkvm_u32)a[0]);
+        if (o == 0 || o->kind != ARKVM_OBJ_TIMER) {
+            return ARKVM_EINVAL;
+        }
+        o->armed = 1u;
+        o->expire_us = now + o->period_us;
+        wait_done(s, inst);
+        return 0;
+
+    case ARKVM_TIMER_STOP:
+        o = obj_get(s, (arkvm_u32)a[0]);
+        if (o == 0 || o->kind != ARKVM_OBJ_TIMER) {
+            return ARKVM_EINVAL;
+        }
+        if (o->armed != 0u && (arkvm_i32)(o->expire_us - now) > 0) {
+            *out = o->expire_us - now;
+        } else {
+            *out = 0u;
+        }
+        o->armed = 0u;
+        return 0;
+
+    case ARKVM_TIMER_WAIT:
+        o = obj_get(s, (arkvm_u32)a[0]);
+        if (o == 0 || o->kind != ARKVM_OBJ_TIMER) {
+            return ARKVM_EINVAL;
+        }
+        if (o->armed == 0u) {
+            return ARKVM_EINVAL;
+        }
+        if ((arkvm_i32)(now - o->expire_us) >= 0) {
+            if (o->reload != 0u) {
+                o->expire_us += o->period_us;
+                if ((arkvm_i32)(now - o->expire_us) >= 0) {
+                    o->expire_us = now + o->period_us;   /* 落后太多：重新对齐 */
+                }
+            } else {
+                o->armed = 0u;
+            }
+            o->waiters &= ~(1u << (arkvm_u32)inst);
+            wait_done(s, inst);
+            return 0;
+        }
+        o->waiters |= (1u << (arkvm_u32)inst);
+        return wait_enter(s, inst, o, (arkvm_u32)a[0], (arkvm_u32)a[1]);
+
+    case ARKVM_TIMER_DESTROY:
+        o = obj_get(s, (arkvm_u32)a[0]);
+        if (o == 0 || o->kind != ARKVM_OBJ_TIMER) {
+            return ARKVM_EINVAL;
+        }
+        if (o->waiters != 0u) {
+            return ARKVM_EBUSY;
+        }
+        obj_free(o);
+        return 0;
+
+    default:
+        return ARKVM_ENOSYS;
+    }
+}
+
+/* ---------------------------------------------------------------- mempool */
+
+static arkvm_i32 pool_call(arkvm_svc_t *s, int inst, arkvm_u32 sub,
+                           const arkvm_word_t *a, arkvm_u32 *out)
+{
+    arkvm_svc_obj_t *o;
+
+    switch (sub) {
+    case ARKVM_MEMPOOL_CREATE: {
+        arkvm_vm *vm = s->inst[inst].vm;
+        arkvm_u32 va = (arkvm_u32)a[0];
+        arkvm_u32 len = (arkvm_u32)a[1];
+        arkvm_u32 bsz = (arkvm_u32)a[2];
+        arkvm_u32 blocks;
+        arkvm_u32 h;
+
+        if (bsz < 8u || (bsz & 3u) != 0u) {
+            return ARKVM_EINVAL;          /* 块大小必须 4 字节对齐且不小于 8 */
+        }
+        if (len < bsz || arkvm_guest_ptr(vm, va, len) == 0) {
+            return ARKVM_EFAULT;          /* 区域必须整段落在 arena 内 */
+        }
+        blocks = len / bsz;
+        if (blocks > ARKVM_SVC_POOL_BLOCKS) {
+            return ARKVM_ENOMEM;          /* 位图放不下 */
+        }
+        h = obj_new(s, ARKVM_OBJ_POOL);
+        if (h == ARKVM_HANDLE_NONE) {
+            return ARKVM_ENOMEM;
+        }
+        o = obj_get(s, h);
+        o->va = va;
+        o->len = len;
+        o->esz = bsz;
+        o->cap = blocks;
+        *out = h;
+        return 0;
+    }
+    case ARKVM_MEMPOOL_ALLOC: {
+        arkvm_u32 i;
+        o = obj_get(s, (arkvm_u32)a[0]);
+        if (o == 0 || o->kind != ARKVM_OBJ_POOL) {
+            return ARKVM_EINVAL;
+        }
+        for (i = 0; i < o->cap; i++) {
+            arkvm_u32 w = i >> 5;
+            arkvm_u32 b = 1u << (i & 31u);
+            if ((o->map[w] & b) == 0u) {
+                o->map[w] |= b;
+                o->count++;
+                *out = o->va + i * o->esz;
+                return 0;
+            }
+        }
+        return ARKVM_ENOMEM;
+    }
+    case ARKVM_MEMPOOL_FREE: {
+        arkvm_u32 va = (arkvm_u32)a[1];
+        arkvm_u32 off;
+        arkvm_u32 i;
+        o = obj_get(s, (arkvm_u32)a[0]);
+        if (o == 0 || o->kind != ARKVM_OBJ_POOL) {
+            return ARKVM_EINVAL;
+        }
+        if (va < o->va) {
+            return ARKVM_EINVAL;
+        }
+        off = va - o->va;
+        i = off / o->esz;
+        if ((off % o->esz) != 0u || i >= o->cap) {
+            return ARKVM_EINVAL;
+        }
+        if ((o->map[i >> 5] & (1u << (i & 31u))) == 0u) {
+            return ARKVM_EINVAL;          /* 重复释放：负对照要能看见 */
+        }
+        o->map[i >> 5] &= ~(1u << (i & 31u));
+        o->count--;
+        return 0;
+    }
+    case ARKVM_MEMPOOL_STAT:
+        o = obj_get(s, (arkvm_u32)a[0]);
+        if (o == 0 || o->kind != ARKVM_OBJ_POOL) {
+            return ARKVM_EINVAL;
+        }
+        *out = (o->cap - o->count) | (o->cap << 16);
+        return 0;
+
+    case ARKVM_MEMPOOL_DESTROY:
+        o = obj_get(s, (arkvm_u32)a[0]);
+        if (o == 0 || o->kind != ARKVM_OBJ_POOL) {
+            return ARKVM_EINVAL;
+        }
+        if (o->count != 0u) {
+            return ARKVM_EBUSY;           /* 还有块没还：销毁会造出悬空指针 */
+        }
+        obj_free(o);
+        return 0;
+
+    default:
+        return ARKVM_ENOSYS;
+    }
+}
+
+/* ---------------------------------------------------------------- fs */
+
+static int fd_alloc(arkvm_svc_t *s, int inst, arkvm_i32 hfd, arkvm_u8 kind)
+{
+    arkvm_u32 i;
+    for (i = 0; i < ARKVM_SVC_MAX_FD; i++) {
+        if (s->inst[inst].fd[i] < 0) {
+            s->inst[inst].fd[i] = hfd;
+            s->inst[inst].fd_kind[i] = kind;
+            return (int)(i + 3u);        /* 0..2 留给标准输入输出 */
+        }
+    }
+    return -1;
+}
+
+static arkvm_i32 fd_lookup(arkvm_svc_t *s, int inst, arkvm_u32 gfd, arkvm_u8 kind)
+{
+    arkvm_u32 i;
+    if (gfd < 3u) {
+        return ARKVM_EBADF;
+    }
+    i = gfd - 3u;
+    if (i >= ARKVM_SVC_MAX_FD || s->inst[inst].fd[i] < 0 ||
+        s->inst[inst].fd_kind[i] != kind) {
+        return ARKVM_EBADF;
+    }
+    return s->inst[inst].fd[i];
+}
+
+static void fd_release(arkvm_svc_t *s, int inst, arkvm_u32 gfd)
+{
+    arkvm_u32 i = gfd - 3u;
+    if (i < ARKVM_SVC_MAX_FD) {
+        s->inst[inst].fd[i] = -1;
+        s->inst[inst].fd_kind[i] = 0u;
+    }
+}
+
+static arkvm_i32 fs_call(arkvm_svc_t *s, int inst, arkvm_u32 sub,
+                         const arkvm_word_t *a, arkvm_u32 *out)
+{
+    arkvm_vm *vm = s->inst[inst].vm;
+    const arkvm_svc_host_t *h = &s->host;
+
+    switch (sub) {
+    case ARKVM_FS_OPEN: {
+        char path[ARKVM_PATH_MAX + 1];
+        arkvm_i32 hfd;
+        int gfd;
+        if (h->fs_open == 0) {
+            return ARKVM_ENOSYS;
+        }
+        {
+            int pr = guest_path(vm, (arkvm_u32)a[0], path, sizeof(path));
+            if (pr != 1) {
+                return path_err(pr);
+            }
+        }
+        hfd = h->fs_open(h->ctx, path, (arkvm_u32)a[1], (arkvm_u32)a[2]);
+        if (hfd < 0) {
+            return hfd;
+        }
+        gfd = fd_alloc(s, inst, hfd, 1u);
+        if (gfd < 0) {
+            (void)h->fs_close(h->ctx, hfd);
+            return ARKVM_ENOMEM;
+        }
+        *out = (arkvm_u32)gfd;
+        return 0;
+    }
+    case ARKVM_FS_READ: {
+        arkvm_u32 len = (arkvm_u32)a[2];
+        void *p;
+        arkvm_i32 hfd = fd_lookup(s, inst, (arkvm_u32)a[0], 1u);
+        if (h->fs_read == 0) {
+            return ARKVM_ENOSYS;
+        }
+        if (hfd < 0) {
+            return hfd;
+        }
+        p = arkvm_guest_ptr(vm, (arkvm_u32)a[1], len);
+        if (p == 0 && len != 0u) {
+            return ARKVM_EFAULT;
+        }
+        return h->fs_read(h->ctx, hfd, p, len);
+    }
+    case ARKVM_FS_WRITE: {
+        arkvm_u32 len = (arkvm_u32)a[2];
+        void *p;
+        arkvm_i32 hfd = fd_lookup(s, inst, (arkvm_u32)a[0], 1u);
+        if (h->fs_write == 0) {
+            return ARKVM_ENOSYS;
+        }
+        if (hfd < 0) {
+            return hfd;
+        }
+        p = arkvm_guest_ptr(vm, (arkvm_u32)a[1], len);
+        if (p == 0 && len != 0u) {
+            return ARKVM_EFAULT;
+        }
+        return h->fs_write(h->ctx, hfd, p, len);
+    }
+    case ARKVM_FS_CLOSE: {
+        arkvm_i32 hfd = fd_lookup(s, inst, (arkvm_u32)a[0], 1u);
+        if (h->fs_close == 0) {
+            return ARKVM_ENOSYS;
+        }
+        if (hfd < 0) {
+            return hfd;
+        }
+        fd_release(s, inst, (arkvm_u32)a[0]);
+        return h->fs_close(h->ctx, hfd);
+    }
+    case ARKVM_FS_SEEK: {
+        arkvm_i32 hfd = fd_lookup(s, inst, (arkvm_u32)a[0], 1u);
+        arkvm_u32 pos = 0u;
+        arkvm_i32 rc;
+        if (h->fs_seek == 0) {
+            return ARKVM_ENOSYS;
+        }
+        if (hfd < 0) {
+            return hfd;
+        }
+        rc = h->fs_seek(h->ctx, hfd, (arkvm_i32)a[1], (arkvm_u32)a[2], &pos);
+        if (rc < 0) {
+            return rc;
+        }
+        *out = pos;
+        return 0;
+    }
+    case ARKVM_FS_STAT: {
+        char path[ARKVM_PATH_MAX + 1];
+        arkvm_stat_t st;
+        arkvm_stat_t *dst;
+        if (h->fs_stat == 0) {
+            return ARKVM_ENOSYS;
+        }
+        {
+            int pr = guest_path(vm, (arkvm_u32)a[0], path, sizeof(path));
+            if (pr != 1) {
+                return path_err(pr);
+            }
+        }
+        dst = (arkvm_stat_t *)arkvm_guest_ptr(vm, (arkvm_u32)a[1], sizeof(st));
+        if (dst == 0) {
+            return ARKVM_EFAULT;
+        }
+        zero_mem(&st, sizeof(st));
+        {
+            arkvm_i32 rc = h->fs_stat(h->ctx, path, &st);
+            if (rc < 0) {
+                return rc;
+            }
+        }
+        zero_mem(dst, sizeof(st));
+        copy_mem(dst, &st, sizeof(st));
+        return 0;
+    }
+    case ARKVM_FS_UNLINK: {
+        char path[ARKVM_PATH_MAX + 1];
+        if (h->fs_unlink == 0) {
+            return ARKVM_ENOSYS;
+        }
+        {
+            int pr = guest_path(vm, (arkvm_u32)a[0], path, sizeof(path));
+            if (pr != 1) {
+                return path_err(pr);
+            }
+        }
+        return h->fs_unlink(h->ctx, path);
+    }
+    case ARKVM_FS_MKDIR: {
+        char path[ARKVM_PATH_MAX + 1];
+        if (h->fs_mkdir == 0) {
+            return ARKVM_ENOSYS;
+        }
+        {
+            int pr = guest_path(vm, (arkvm_u32)a[0], path, sizeof(path));
+            if (pr != 1) {
+                return path_err(pr);
+            }
+        }
+        return h->fs_mkdir(h->ctx, path);
+    }
+    default:
+        return ARKVM_ENOSYS;
+    }
+}
+
+/* ---------------------------------------------------------------- net */
+
+static arkvm_i32 net_call(arkvm_svc_t *s, int inst, arkvm_u32 sub,
+                          const arkvm_word_t *a, arkvm_u32 *out)
+{
+    arkvm_vm *vm = s->inst[inst].vm;
+    const arkvm_svc_host_t *h = &s->host;
+    arkvm_i32 hfd;
+
+    switch (sub) {
+    case ARKVM_NET_SOCKET: {
+        int gfd;
+        if (h->net_socket == 0) {
+            return ARKVM_ENOSYS;
+        }
+        if ((arkvm_u32)a[0] != ARKVM_AF_INET) {
+            return ARKVM_EAFNOSUPPORT;   /* M3 只做 IPv4 */
+        }
+        hfd = h->net_socket(h->ctx, (arkvm_u32)a[0], (arkvm_u32)a[1], (arkvm_u32)a[2]);
+        if (hfd < 0) {
+            return hfd;
+        }
+        gfd = fd_alloc(s, inst, hfd, 2u);
+        if (gfd < 0) {
+            (void)h->net_close(h->ctx, hfd);
+            return ARKVM_ENOMEM;
+        }
+        *out = (arkvm_u32)gfd;
+        return 0;
+    }
+    case ARKVM_NET_CONNECT: {
+        arkvm_sockaddr_t *sa;
+        hfd = fd_lookup(s, inst, (arkvm_u32)a[0], 2u);
+        if (h->net_connect == 0) {
+            return ARKVM_ENOSYS;
+        }
+        if (hfd < 0) {
+            return hfd;
+        }
+        sa = (arkvm_sockaddr_t *)arkvm_guest_ptr(vm, (arkvm_u32)a[1], sizeof(*sa));
+        if (sa == 0) {
+            return ARKVM_EFAULT;
+        }
+        if (sa->family != ARKVM_AF_INET) {
+            return ARKVM_EAFNOSUPPORT;
+        }
+        return h->net_connect(h->ctx, hfd, sa);
+    }
+    case ARKVM_NET_SEND: {
+        arkvm_u32 len = (arkvm_u32)a[2];
+        void *p;
+        hfd = fd_lookup(s, inst, (arkvm_u32)a[0], 2u);
+        if (h->net_send == 0) {
+            return ARKVM_ENOSYS;
+        }
+        if (hfd < 0) {
+            return hfd;
+        }
+        p = arkvm_guest_ptr(vm, (arkvm_u32)a[1], len);
+        if (p == 0 && len != 0u) {
+            return ARKVM_EFAULT;
+        }
+        return h->net_send(h->ctx, hfd, p, len, (arkvm_u32)a[3]);
+    }
+    case ARKVM_NET_RECV: {
+        arkvm_u32 len = (arkvm_u32)a[2];
+        void *p;
+        hfd = fd_lookup(s, inst, (arkvm_u32)a[0], 2u);
+        if (h->net_recv == 0) {
+            return ARKVM_ENOSYS;
+        }
+        if (hfd < 0) {
+            return hfd;
+        }
+        p = arkvm_guest_ptr(vm, (arkvm_u32)a[1], len);
+        if (p == 0 && len != 0u) {
+            return ARKVM_EFAULT;
+        }
+        return h->net_recv(h->ctx, hfd, p, len, (arkvm_u32)a[3]);
+    }
+    case ARKVM_NET_CLOSE:
+        hfd = fd_lookup(s, inst, (arkvm_u32)a[0], 2u);
+        if (h->net_close == 0) {
+            return ARKVM_ENOSYS;
+        }
+        if (hfd < 0) {
+            return hfd;
+        }
+        fd_release(s, inst, (arkvm_u32)a[0]);
+        return h->net_close(h->ctx, hfd);
+
+    case ARKVM_NET_BIND: {
+        arkvm_sockaddr_t *sa;
+        hfd = fd_lookup(s, inst, (arkvm_u32)a[0], 2u);
+        if (h->net_bind == 0) {
+            return ARKVM_ENOSYS;
+        }
+        if (hfd < 0) {
+            return hfd;
+        }
+        sa = (arkvm_sockaddr_t *)arkvm_guest_ptr(vm, (arkvm_u32)a[1], sizeof(*sa));
+        if (sa == 0) {
+            return ARKVM_EFAULT;
+        }
+        return h->net_bind(h->ctx, hfd, sa);
+    }
+    case ARKVM_NET_LISTEN:
+        hfd = fd_lookup(s, inst, (arkvm_u32)a[0], 2u);
+        if (h->net_listen == 0) {
+            return ARKVM_ENOSYS;
+        }
+        if (hfd < 0) {
+            return hfd;
+        }
+        return h->net_listen(h->ctx, hfd, (arkvm_u32)a[1]);
+
+    case ARKVM_NET_ACCEPT: {
+        arkvm_sockaddr_t *sa = 0;
+        arkvm_i32 nfd;
+        int gfd;
+        hfd = fd_lookup(s, inst, (arkvm_u32)a[0], 2u);
+        if (h->net_accept == 0) {
+            return ARKVM_ENOSYS;
+        }
+        if (hfd < 0) {
+            return hfd;
+        }
+        if ((arkvm_u32)a[1] != 0u) {
+            sa = (arkvm_sockaddr_t *)arkvm_guest_ptr(vm, (arkvm_u32)a[1], sizeof(*sa));
+            if (sa == 0) {
+                return ARKVM_EFAULT;
+            }
+        }
+        nfd = h->net_accept(h->ctx, hfd, sa);
+        if (nfd < 0) {
+            return nfd;
+        }
+        gfd = fd_alloc(s, inst, nfd, 2u);
+        if (gfd < 0) {
+            (void)h->net_close(h->ctx, nfd);
+            return ARKVM_ENOMEM;
+        }
+        *out = (arkvm_u32)gfd;
+        return 0;
+    }
+    default:
+        return ARKVM_ENOSYS;
+    }
+}
+
+/* ---------------------------------------------------------------- 对外 */
+
+int arkvm_svc_owns(arkvm_u32 nr)
+{
+    /* 标准号段是 0x10..0x2F 加上单号 0x30（net）；0x31..0x3F 留给厂商 */
+    if (nr >= ARKVM_SYS_EVENT && nr <= ARKVM_SYS_STD_LAST) {
+        return 1;
+    }
+    return nr == ARKVM_SYS_NET;
+}
+
+int arkvm_svc_init(arkvm_svc_t *s, const arkvm_svc_host_t *host)
+{
+    arkvm_u32 i;
+    if (s == 0) {
+        return -1;
+    }
+    zero_mem(s, sizeof(*s));
+    if (host != 0) {
+        s->host = *host;
+    }
+    for (i = 0; i < ARKVM_SVC_MAX_INST; i++) {
+        arkvm_u32 k;
+        for (k = 0; k < ARKVM_SVC_MAX_FD; k++) {
+            s->inst[i].fd[k] = -1;
+        }
+    }
+    return 0;
+}
+
+int arkvm_svc_attach(arkvm_svc_t *s, arkvm_vm *vm)
+{
+    arkvm_u32 i;
+    if (s == 0 || vm == 0) {
+        return ARKVM_ENOMEM;
+    }
+    for (i = 0; i < ARKVM_SVC_MAX_INST; i++) {
+        if (!s->inst[i].used) {
+            arkvm_u32 k;
+            s->inst[i].used = 1u;
+            s->inst[i].vm = vm;
+            s->inst[i].wait_handle = 0u;
+            s->inst[i].wait_deadline = 0u;
+            for (k = 0; k < ARKVM_SVC_MAX_FD; k++) {
+                s->inst[i].fd[k] = -1;
+                s->inst[i].fd_kind[k] = 0u;
+            }
+            return (int)i;
+        }
+    }
+    return ARKVM_ENOMEM;
+}
+
+void arkvm_svc_detach(arkvm_svc_t *s, int inst)
+{
+    arkvm_u32 i;
+    if (!inst_ok(s, inst)) {
+        return;
+    }
+    for (i = 0; i < ARKVM_SVC_MAX_FD; i++) {
+        if (s->inst[inst].fd[i] >= 0) {
+            if (s->inst[inst].fd_kind[i] == 1u && s->host.fs_close != 0) {
+                (void)s->host.fs_close(s->host.ctx, s->inst[inst].fd[i]);
+            } else if (s->inst[inst].fd_kind[i] == 2u && s->host.net_close != 0) {
+                (void)s->host.net_close(s->host.ctx, s->inst[inst].fd[i]);
+            }
+            s->inst[inst].fd[i] = -1;
+            s->inst[inst].fd_kind[i] = 0u;
+        }
+    }
+    /* 撤销所有以本实例为持有者/等待者的登记，避免对象表里留下悬空位 */
+    for (i = 0; i < ARKVM_SVC_MAX_OBJECTS; i++) {
+        arkvm_svc_obj_t *o = &s->objs[i];
+        if (o->kind != ARKVM_OBJ_FREE) {
+            o->waiters &= ~(1u << (arkvm_u32)inst);
+            if (o->kind == ARKVM_OBJ_MUTEX && o->owner == (arkvm_u32)inst + 1u) {
+                o->owner = 0u;
+            }
+        }
+    }
+    s->inst[inst].used = 0u;
+    s->inst[inst].vm = 0;
+    s->inst[inst].wait_handle = 0u;
+    s->inst[inst].wait_deadline = 0u;
+}
+
+void arkvm_svc_tick(arkvm_svc_t *s, arkvm_u32 now_us)
+{
+    if (s == 0) {
+        return;
+    }
+    if (now_us != 0u) {
+        s->now_us = now_us;
+    }
+}
+
+arkvm_i32 arkvm_svc_call(arkvm_svc_t *s, int inst, arkvm_u32 nr, arkvm_u32 sub,
+                         const arkvm_word_t *a, arkvm_u32 *out)
+{
+    if (s == 0 || a == 0 || out == 0 || !inst_ok(s, inst)) {
+        return ARKVM_EINVAL;
+    }
+    *out = 0u;
+    switch (nr) {
+    case ARKVM_SYS_EVENT:   return ev_call(s, inst, sub, a, out);
+    case ARKVM_SYS_SYNC:    return sync_call(s, inst, sub, a, out);
+    case ARKVM_SYS_MQ:      return mq_call(s, inst, sub, a, out);
+    case ARKVM_SYS_TIMER:   return timer_call(s, inst, sub, a, out);
+    case ARKVM_SYS_MEMPOOL: return pool_call(s, inst, sub, a, out);
+    case ARKVM_SYS_FS:      return fs_call(s, inst, sub, a, out);
+    case ARKVM_SYS_NET:     return net_call(s, inst, sub, a, out);
+    default:
+        return ARKVM_ENOSYS;
     }
 }

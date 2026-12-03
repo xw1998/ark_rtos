@@ -239,6 +239,17 @@ $(ARKVM_BLOB): $(ARKVM_IMG) example/qemu_loongarch64/elf_blob.py
 	python example/qemu_loongarch64/elf_blob.py --input $(ARKVM_IMG) \
 	       --output $@ --name ark_example_hello_arkvm ;
 $(BUILD)/example/qemu_loongarch64/main.o: $(ARKVM_BLOB)
+
+# svc_demo.arkvm 是 ark_vm 仓库 apps/svc_demo 的产物（M3 系统服务示例：
+# event/sem/mq/timer/mempool/fs/net 七类服务端到端）。同上，编成只读数组，
+# 由演示任务写进 ramfs 后 `vm run /mnt/ram/svc_demo.arkvm` 起。
+ARKVM_SVC_IMG  := example/qemu_riscv32/arkvm/svc_demo.arkvm
+ARKVM_SVC_BLOB := $(BUILD)/svc_demo_arkvm_blob.h
+$(ARKVM_SVC_BLOB): $(ARKVM_SVC_IMG) example/qemu_loongarch64/elf_blob.py
+	@mkdir -p $(BUILD)
+	python example/qemu_loongarch64/elf_blob.py --input $(ARKVM_SVC_IMG) \
+	       --output $@ --name ark_example_svc_demo_arkvm ;
+$(BUILD)/example/qemu_loongarch64/main.o: $(ARKVM_SVC_BLOB)
 endif
 
 # --- 真实以太网网卡（virtio-net over PCI，默认关）--------------------------

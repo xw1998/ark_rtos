@@ -71,6 +71,7 @@ enum {
 typedef struct {
     uint8  state;
     uint8  index;              /* arena / 栈数组下标 */
+    int16  svc_inst;           /* M3 服务中枢里的实例号；-1 = 未挂接 */
     int32  task_id;
     uint32 exit_code;
     uint8  faulted;
@@ -148,6 +149,183 @@ static arkrtos_arkvm_slot_t *arkvm_running_slot(void)
     return 0;
 }
 
+/* ---------------------------------------------------------------- 服务中枢（M3） */
+
+/* 号段 0x10..0x2F 与 0x30 的服务（event/sync/mq/timer/mempool/fs/net）全部由
+ * arkvm_svc 中枢实现，本文件只提供两样东西：时间基准，和文件系统回调。
+ *
+ * 为什么用中枢而不是直接映射到内核 sem/mq：中枢是**服务实现**，内核是**执行载体**。
+ * 映射到内核对象需要为每个服务对象写一遍 glue，而语义（谁算等待者、超时怎么算、
+ * 句柄代数怎么维护）仍要自己保证；用中枢则同一份实现同时服务 PC/裸机/RTOS，
+ * ABI 用例一致。等内核原语成熟，替换的是这 20 行回调，不是一百处调用点。
+ *
+ * fs 回调映射到 arkrtos_vfs_app_*（带 seek/stat 的那一套），只读：
+ * M3 的端口不给 guest 写权限，写一律 -EROFS。 */
+
+/* ark_vfs 的错误码不是 Linux errno（它的 -1 是 NOENT、-2 是 INVAL），
+ * 必须显式翻译——直接把 ark_vfs 的负数透给 guest，应用会按 Linux 语义
+ * 把"文件不存在"读成"参数非法"。值冻结在 components/ark_vfs/include/ark_vfs.h，
+ * 改那边必须同步改这里（arkrtos_vfs.h 有意不 include 它）。 */
+#define ARKV_FS_OK           (0)
+#define ARKV_FS_NOENT        (-1)
+#define ARKV_FS_INVAL        (-2)
+#define ARKV_FS_FULL         (-3)
+#define ARKV_FS_BADF         (-4)
+#define ARKV_FS_ISDIR        (-5)
+#define ARKV_FS_NOTDIR       (-6)
+#define ARKV_FS_EXIST        (-7)
+#define ARKV_FS_NOTEMPTY     (-8)
+#define ARKV_FS_ROFS         (-9)
+#define ARKV_FS_NOSPC        (-10)
+#define ARKV_FS_IO           (-11)
+#define ARKV_FS_NOSYS        (-12)
+#define ARKV_FS_NAMETOOLONG  (-13)
+#define ARKV_FS_LOOP         (-14)
+#define ARKV_FS_BUSY         (-15)
+
+static arkvm_i32 arkvm_fs_err(int32 rc)
+{
+    switch(rc)
+    {
+    case ARKV_FS_OK:          return 0;
+    case ARKV_FS_NOENT:       return ARKVM_ENOENT;
+    case ARKV_FS_INVAL:       return ARKVM_EINVAL;
+    case ARKV_FS_FULL:        return ARKVM_ENOMEM;
+    case ARKV_FS_BADF:        return ARKVM_EBADF;
+    case ARKV_FS_ISDIR:       return ARKVM_EISDIR;
+    case ARKV_FS_NOTDIR:      return ARKVM_ENOTDIR;
+    case ARKV_FS_EXIST:       return ARKVM_EEXIST;
+    case ARKV_FS_NOTEMPTY:    return ARKVM_ENOTEMPTY;
+    case ARKV_FS_ROFS:        return ARKVM_EROFS;
+    case ARKV_FS_NOSPC:       return ARKVM_ENOSPC;
+    case ARKV_FS_IO:          return ARKVM_EIO;
+    case ARKV_FS_NOSYS:       return ARKVM_ENOSYS;
+    case ARKV_FS_NAMETOOLONG: return ARKVM_ENAMETOOLONG;
+    case ARKV_FS_LOOP:        return ARKVM_EINVAL;
+    case ARKV_FS_BUSY:        return ARKVM_EBUSY;
+    default:                  return ARKVM_EIO;
+    }
+}
+
+static arkvm_i32 arkvm_fs_open(void *ctx, const char *path, arkvm_u32 flags, arkvm_u32 mode)
+{
+    int32 h;
+    (void)ctx; (void)mode;
+    if((flags & (ARKVM_O_WRONLY | ARKVM_O_RDWR | ARKVM_O_CREAT | ARKVM_O_TRUNC |
+                 ARKVM_O_APPEND)) != 0u)
+    {
+        return ARKVM_EROFS;          /* 只读挂载：不给 guest 写的能力 */
+    }
+    h = arkrtos_vfs_app_open(path, (uint32)ARKRTOS_VFS_O_RDONLY);
+    if(h < 0) { return arkvm_fs_err(h); }
+    return (arkvm_i32)h;
+}
+
+static arkvm_i32 arkvm_fs_read(void *ctx, arkvm_i32 fd, void *buf, arkvm_u32 len)
+{
+    int32 n;
+    (void)ctx;
+    n = arkrtos_vfs_app_read(fd, (uint8 *)buf, len);
+    if(n < 0) { return arkvm_fs_err(n); }
+    return (arkvm_i32)n;
+}
+
+static arkvm_i32 arkvm_fs_close(void *ctx, arkvm_i32 fd)
+{
+    int32 rc;
+    (void)ctx;
+    rc = arkrtos_vfs_app_close(fd);
+    return (rc < 0) ? arkvm_fs_err(rc) : 0;
+}
+
+static arkvm_i32 arkvm_fs_seek(void *ctx, arkvm_i32 fd, arkvm_i32 off, arkvm_u32 whence,
+                               arkvm_u32 *pos)
+{
+    int32 r;
+    (void)ctx;
+    r = arkrtos_vfs_app_seek(fd, off, whence);
+    if(r < 0) { return arkvm_fs_err(r); }
+    if(pos != 0) { *pos = (arkvm_u32)r; }
+    return 0;
+}
+
+static arkvm_i32 arkvm_fs_stat(void *ctx, const char *path, arkvm_stat_t *st)
+{
+    uint32 size = 0u;
+    uint32 mode = 0u;
+    int32 rc;
+    (void)ctx;
+    rc = arkrtos_vfs_app_stat(path, &size, &mode);
+    if(rc < 0) { return arkvm_fs_err(rc); }
+    if(st != 0)
+    {
+        /* 只翻译两位：guest 的 stat.mode 只有"目录"与"只读"两个定义，
+         * 权限位留空（M3 不做权限模型）。 */
+        st->mode  = ((mode & ARKRTOS_VFS_S_IFMT) == ARKRTOS_VFS_S_IFDIR)
+                    ? ARKVM_STAT_DIR : 0u;
+        st->size  = size;
+        st->mtime = 0u;
+    }
+    return 0;
+}
+
+static arkvm_i32 arkvm_fs_unlink(void *ctx, const char *path)
+{
+    int32 rc;
+    (void)ctx;
+    rc = arkrtos_vfs_app_unlink(path);
+    return (rc < 0) ? arkvm_fs_err(rc) : 0;
+}
+
+static arkvm_i32 arkvm_fs_mkdir(void *ctx, const char *path)
+{
+    int32 rc;
+    (void)ctx;
+    rc = arkrtos_vfs_app_mkdir(path);
+    return (rc < 0) ? arkvm_fs_err(rc) : 0;
+}
+
+/* 时间基准：服务的超时判定要一个单调微秒。这里用内核节拍换算
+ * （500 µs / tick），与 guest 的 clock_us 同源——两处不同源会让
+ * "等了 2 ms 却报超时"这种问题极难查。 */
+static arkvm_u32 arkvm_svc_now(void *ctx)
+{
+    (void)ctx;
+    return (arkvm_u32)((arkvm_u64)arkrtos_kernel_tick *
+                       (arkvm_u64)ARKRTOS_TICK_PERIOD_US);
+}
+
+/* 网络：本构建不接协议栈。回调留空 = 中枢对 net 号段一律回 -ENOSYS，
+ * 应用据此降级（这就是"能力探测"该看到的样子）。
+ * fs_write 留空：中枢在调它之前就用 EROFS 拦掉了写请求，填了也用不到。 */
+static const arkvm_svc_host_t g_arkvm_svc_host = {
+    0,                                        /* ctx */
+    arkvm_fs_open,                            /* fs_open */
+    arkvm_fs_read,                            /* fs_read */
+    0,                                        /* fs_write（只读挂载） */
+    arkvm_fs_close,                           /* fs_close */
+    arkvm_fs_seek,                            /* fs_seek */
+    arkvm_fs_stat,                            /* fs_stat */
+    arkvm_fs_unlink,                          /* fs_unlink */
+    arkvm_fs_mkdir,                           /* fs_mkdir */
+    0, 0, 0, 0, 0, 0, 0, 0,                   /* net_*：本构建无协议栈 */
+    arkvm_svc_now                             /* now_us */
+};
+
+static arkvm_svc_t g_arkvm_svc;
+static uint8 g_arkvm_svc_ready;
+
+static void arkvm_svc_lazy_init(void)
+{
+    if(g_arkvm_svc_ready == 0u)
+    {
+        if(arkvm_svc_init(&g_arkvm_svc, &g_arkvm_svc_host) == 0)
+        {
+            g_arkvm_svc_ready = 1u;
+        }
+    }
+}
+
 /* ---------------------------------------------------------------- 端口 */
 
 /* 控制台写：guest 给的是"字节 + 长度"，内核出口要 NUL 结尾。
@@ -178,8 +356,20 @@ static arkvm_i32 arkvm_console(void *ctx, arkvm_u32 fd, const arkvm_u8 *buf, ark
 static arkvm_i32 arkvm_svc(void *ctx, arkvm_u32 nr, arkvm_u32 sub,
                            const arkvm_word_t *args, arkvm_u32 *out)
 {
-    (void)ctx; (void)sub; (void)args;
+    arkrtos_arkvm_slot_t *slot = (arkrtos_arkvm_slot_t *)ctx;
+
     if(out != 0) { *out = 0u; }
+
+    /* 0x10..0x2F 与 0x30：标准服务，交给中枢。实例号在挂接时分配，
+     * 对象与 fd 都记在这个实例名下，跨实例传句柄必然 -EINVAL。 */
+    if(arkvm_svc_owns(nr))
+    {
+        if((slot == 0) || (slot->svc_inst < 0) || (g_arkvm_svc_ready == 0u))
+        {
+            return ARKVM_ENOSYS;
+        }
+        return arkvm_svc_call(&g_arkvm_svc, (int)slot->svc_inst, nr, sub, args, out);
+    }
 
     switch(nr)
     {
@@ -209,9 +399,25 @@ static arkvm_i32 arkvm_svc(void *ctx, arkvm_u32 nr, arkvm_u32 sub,
 
 static void arkvm_yield(void *ctx, arkvm_u32 insns_done)
 {
-    (void)ctx; (void)insns_done;
+    arkrtos_arkvm_slot_t *slot = (arkrtos_arkvm_slot_t *)ctx;
+    (void)insns_done;
+
+    /* core 的让出有两个来路：分片末尾一次（正常），以及服务回 -EAGAIN
+     * 后退 pc 的那一次（阻塞等待）。两者必须分开处理：
+     *   - 分片末尾：内核节拍本来就会抢占，额外让出只会把同优先级任务
+     *     拖成抖动源（M2 的读数就是这么定的口径），所以什么都不做。
+     *   - 阻塞等待：必须真的把 CPU 交出去，否则 VM 任务在 ecall 上自旋，
+     *     idle 计数不涨、CPU 空转，也就谈不上"真阻塞"。
+     * 判据是 vm.blocked：core 在退 pc 前把它置 1。 */
+    if((slot != 0) && (slot->vm.blocked != 0u))
+    {
+        arkrtos_task_wait_internal(1u);   /* 睡 1 ms：超时判定的粒度就是节拍 */
+    }
 #if (ARKRTOS_USE_LINUX_SCHED == 1)
-    arkrtos_task_yield_internal();
+    else
+    {
+        arkrtos_task_yield_internal();
+    }
 #endif
 }
 
@@ -296,6 +502,18 @@ static void arkvm_task(void)
     }
     else
     {
+        /* 服务实例与 VM 一一对应：对象归属、fd 表、等待登记都记在实例上。
+         * 挂接失败（中枢实例表满）不阻止运行 —— 只是服务号段回 ENOSYS，
+         * 应用按能力探测降级，而不是整个实例跑不起来。 */
+        arkvm_svc_lazy_init();
+        slot->svc_inst = (g_arkvm_svc_ready != 0u)
+                         ? (int16)arkvm_svc_attach(&g_arkvm_svc, &slot->vm) : -1;
+        if(slot->svc_inst < 0)
+        {
+            ARKRTOS_CONSOLE_PRINTF("[VM] no service instance; svc calls -> ENOSYS\n");
+            slot->svc_inst = -1;
+        }
+
         r = arkvm_load_elf(&slot->vm, g_arkvm_image, slot->image_len, &boot);
         if(r != 0)
         {
@@ -310,6 +528,18 @@ static void arkvm_task(void)
     }
 
     slot->exit_code = slot->vm.exit_code;
+
+    /* 退出摘要：`vm stat` 只有实例还活着时才能读，而 svc_demo 这类演示跑完
+     * 就退出，操作者往往来不及敲。把同一组读数在收尾处再打一行，读法与
+     * `vm stat` 完全一致（blocks=服务回过几次 EAGAIN，wakes=等到资源的次数），
+     * 只是补上"跑完之后的现场"。 */
+    ARKRTOS_CONSOLE_PRINTF("[VM] stat insns=%lu ecalls=%lu traps=%lu blocks=%lu wakes=%lu\n",
+                           (unsigned long)slot->vm.st.insns,
+                           (unsigned long)slot->vm.st.ecalls,
+                           (unsigned long)slot->vm.st.traps,
+                           (unsigned long)slot->vm.st.blocks,
+                           (unsigned long)slot->vm.st.wakes);
+
     if((r == ARKVM_EXIT) && (slot->faulted == 0u))
     {
         ARKRTOS_CONSOLE_PRINTF("[VM] exit %lu\n", (unsigned long)slot->exit_code);
@@ -323,6 +553,13 @@ static void arkvm_task(void)
     {
         ARKRTOS_CONSOLE_PRINTF("[VM] stopped rc=%d\n", (int)r);
     }
+
+    /* 摘掉服务实例：关闭它打开的文件、撤销等待登记，对象不跨实例残留。 */
+    if((slot->svc_inst >= 0) && (g_arkvm_svc_ready != 0u))
+    {
+        arkvm_svc_detach(&g_arkvm_svc, (int)slot->svc_inst);
+    }
+    slot->svc_inst = -1;
 
     /* 自己归还槽位再退出：kill 侧看不到这次 teardown，所以两边都要清。 */
     {
@@ -373,6 +610,7 @@ static int32 arkvm_start(const char *path, int argc, char **argv)
     g_arkvm_busy = 1u;
     slot->state     = ARKVM_ST_LOAD;
     slot->index     = idx;
+    slot->svc_inst  = -1;
     slot->task_id   = 0;
     slot->faulted   = 0u;
     slot->exit_code = 0u;
@@ -496,8 +734,9 @@ static int32 arkvm_stop(arkrtos_arkvm_slot_t *slot)
     arkrtos_loader_halt_image((uint32)task_id);
 
     arkrtos_spin_lock_irqsave(&g_arkvm_lock, &irq);
-    slot->state   = ARKVM_ST_FREE;
-    slot->task_id = 0;
+    slot->state    = ARKVM_ST_FREE;
+    slot->task_id  = 0;
+    slot->svc_inst = -1;
     arkrtos_spin_unlock_irqrestore(&g_arkvm_lock, irq);
     return 0;
 }
@@ -592,13 +831,19 @@ static int arkvm_cmd_stat(void)
         ARKRTOS_CONSOLE_PRINTF("vm stat: nothing running\n");
         return 1;
     }
-    ARKRTOS_CONSOLE_PRINTF("  %s: task %d insns=%lu loads=%lu stores=%lu ecalls=%lu traps=%lu\n",
+    /* blocks/wakes 是 M3 阻塞语义的两个读数：blocks = 服务回过几次 EAGAIN
+     * （每次都让出过 CPU），wakes = 其中最终等到资源的次数。
+     * 前者涨而后者不涨 = 一直在等；两者都涨 = 真的等到过。 */
+    ARKRTOS_CONSOLE_PRINTF("  %s: task %d insns=%lu loads=%lu stores=%lu "
+                           "ecalls=%lu traps=%lu blocks=%lu wakes=%lu\n",
                            slot->path, (int)slot->task_id,
                            (unsigned long)slot->vm.st.insns,
                            (unsigned long)slot->vm.st.loads,
                            (unsigned long)slot->vm.st.stores,
                            (unsigned long)slot->vm.st.ecalls,
-                           (unsigned long)slot->vm.st.traps);
+                           (unsigned long)slot->vm.st.traps,
+                           (unsigned long)slot->vm.st.blocks,
+                           (unsigned long)slot->vm.st.wakes);
     return 0;
 }
 
