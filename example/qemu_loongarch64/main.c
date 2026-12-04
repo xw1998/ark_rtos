@@ -57,6 +57,7 @@
 #if (ARKRTOS_USE_ARKVM == 1)
 #include "hello_arkvm_blob.h"   /* 编进镜像的 .arkvm 示例（USE_ARKVM=1 才有） */
 #include "svc_demo_arkvm_blob.h" /* M3 系统服务示例（同上） */
+#include "lx_demo_arkvm_blob.h"  /* M4 Linux 人格用例（同上） */
 #include "arkrtos_arkvm.h"       /* arkrtos_arkvm_shell_cmd：开机自检直接调它 */
 #endif
 #include "drvblk.h"
@@ -766,6 +767,22 @@ static void task_fs(void)
         ARKRTOS_CONSOLE_PRINTF("[ARKVM] write svc_demo rc=%lu bytes=%lu\n",
                                (unsigned long)((uint32)rc),
                                (unsigned long)((uint32)ARK_EXAMPLE_SVC_DEMO_ARKVM_LEN));
+        if(rc != 0)
+        {
+            ok = 0u;
+        }
+    }
+
+    /* M4 Linux 人格用例：同一份 rv32i 容器，`vm run --linux` 交给 Linux 号表。
+     * 与 rv32 档逐行相同的输出就是“一份二进制到处跑”的读数。 */
+    if(ok != 0u)
+    {
+        rc = arkrtos_vfs_write_file("/mnt/ram/lx_demo.arkvm",
+                                    (const uint8 *)ark_example_lx_demo_arkvm,
+                                    (uint32)ARK_EXAMPLE_LX_DEMO_ARKVM_LEN);
+        ARKRTOS_CONSOLE_PRINTF("[ARKVM] write lx_demo rc=%lu bytes=%lu\n",
+                               (unsigned long)((uint32)rc),
+                               (unsigned long)(ARK_EXAMPLE_LX_DEMO_ARKVM_LEN));
         if(rc != 0)
         {
             ok = 0u;
@@ -2146,8 +2163,17 @@ static void task_vmdemo(void)
     static char s_arg1[] = "run";
     static char s_arg2[] = "/mnt/ram/svc_demo.arkvm";
     static char *s_argv[] = { s_arg0, s_arg1, s_arg2 };
+    static char l_arg1[] = "run";
+    static char l_arg2[] = "--linux";
+    static char l_arg3[] = "/mnt/ram/lx_demo.arkvm";
+    static char *l_argv[] = { s_arg0, l_arg1, l_arg2, l_arg3 };
 
     arkrtos_task_wait_internal(2000u);
+
+    /* 先跑小的那个：lx_demo 一次性退出，跑完槽位立刻空出来。 */
+    ARKRTOS_CONSOLE_PRINTF("[VMDEMO] boot self-test: vm run --linux /mnt/ram/lx_demo.arkvm\n");
+    (void)arkrtos_arkvm_shell_cmd(4, l_argv);
+    arkrtos_task_wait_internal(1000u);
 
     ARKRTOS_CONSOLE_PRINTF("[VMDEMO] boot self-test: vm run /mnt/ram/svc_demo.arkvm\n");
     (void)arkrtos_arkvm_shell_cmd(3, s_argv);

@@ -48,6 +48,7 @@
 #if (ARKRTOS_USE_ARKVM == 1)
 #include "hello_arkvm_blob.h"
 #include "svc_demo_arkvm_blob.h"
+#include "lx_demo_arkvm_blob.h"
 #include "arkrtos_arkvm.h"   /* arkrtos_arkvm_shell_cmd：开机自检直接调它 */
 #endif
 #include "arkrtos_crash.h"
@@ -492,6 +493,23 @@ static void task_fs(void)
             ok = 0u;
         }
     }
+
+    /* M4 Linux 人格示例（ark_vm tests/linux/uname01 的容器）：guest 走 Linux
+     * 号表（uname/getpid/gettid/getcwd/sched_yield），装载时 `--linux` 决定人格。
+     * 同样只是把文件送进 VFS，真正执行走 `vm run --linux /mnt/ram/lx_demo.arkvm`。 */
+    if(ok != 0u)
+    {
+        rc = arkrtos_vfs_write_file("/mnt/ram/lx_demo.arkvm",
+                                    (const uint8 *)ark_example_lx_demo_arkvm,
+                                    (uint32)ARK_EXAMPLE_LX_DEMO_ARKVM_LEN);
+        ARKRTOS_CONSOLE_PRINTF("[ARKVM] write lx_demo rc=%lu bytes=%lu\n",
+                               (unsigned long)((uint32)rc),
+                               (unsigned long)(ARK_EXAMPLE_LX_DEMO_ARKVM_LEN));
+        if(rc != 0)
+        {
+            ok = 0u;
+        }
+    }
 #endif
 
 #if (ARKRTOS_USE_ELF == 1)
@@ -735,11 +753,23 @@ static void task_vmdemo(void)
     static char s_arg1[] = "run";
     static char s_arg2[] = "/mnt/ram/svc_demo.arkvm";
     static char *s_argv[] = { s_arg0, s_arg1, s_arg2 };
+    /* M4：同一个 `vm run` 带上 `--linux`，装载期就把 guest 人格换成 Linux 号表。
+     * 选项排在路径之前 —— 应用自己的 `-x` 参数不会被这里吃掉。 */
+    static char l_arg1[] = "run";
+    static char l_arg2[] = "--linux";
+    static char l_arg3[] = "/mnt/ram/lx_demo.arkvm";
+    static char *l_argv[] = { s_arg0, l_arg1, l_arg2, l_arg3 };
 
     /* 存储任务的优先级比本任务高：阻塞 2 s 让它先把 blob 写进 /mnt/ram。
      * 这里不检查文件存在与否 —— 真要没写进去，vm run 会自己报错，
      * 那行错误同样是证据。 */
     arkrtos_task_wait_internal(2000u);
+
+    /* 先跑小的那个：lx_demo 是一次性退出（无阻塞），跑完槽位立刻空出来，
+     * 后面 svc_demo 才拿得到唯一那个槽。 */
+    ARKRTOS_CONSOLE_PRINTF("[VMDEMO] boot self-test: vm run --linux /mnt/ram/lx_demo.arkvm\n");
+    (void)arkrtos_arkvm_shell_cmd(4, l_argv);
+    arkrtos_task_wait_internal(1000u);
 
     ARKRTOS_CONSOLE_PRINTF("[VMDEMO] boot self-test: vm run /mnt/ram/svc_demo.arkvm\n");
     (void)arkrtos_arkvm_shell_cmd(3, s_argv);

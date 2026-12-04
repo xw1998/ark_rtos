@@ -254,6 +254,17 @@ $(ARKVM_SVC_BLOB): $(ARKVM_SVC_IMG) example/qemu_loongarch64/elf_blob.py
 	python example/qemu_loongarch64/elf_blob.py --input $(ARKVM_SVC_IMG) \
 	       --output $@ --name ark_example_svc_demo_arkvm ;
 $(BUILD)/example/qemu_riscv32/main.o: $(ARKVM_SVC_BLOB)
+
+# lx_demo.arkvm 是 ark_vm 仓库 tests/linux/uname01 的产物（M4 Linux 人格用例）：
+# rv32i guest 走 Linux 号表（uname/getpid/getcwd/sched_yield…），2 368 B 容器。
+# 编成只读数组送进 ramfs，自检调 `vm run --linux /mnt/ram/lx_demo.arkvm` 起它。
+ARKVM_LX_IMG   := example/qemu_riscv32/arkvm/lx_demo.arkvm
+ARKVM_LX_BLOB  := $(BUILD)/lx_demo_arkvm_blob.h
+$(ARKVM_LX_BLOB): $(ARKVM_LX_IMG) example/qemu_loongarch64/elf_blob.py
+	@mkdir -p $(BUILD)
+	python example/qemu_loongarch64/elf_blob.py --input $(ARKVM_LX_IMG) \
+	       --output $@ --name ark_example_lx_demo_arkvm ;
+$(BUILD)/example/qemu_riscv32/main.o: $(ARKVM_LX_BLOB)
 endif
 
 OBJS := $(addprefix $(BUILD)/,$(addsuffix .o,$(basename $(SRCS_C) $(SRCS_S) $(SRCS_CXX))))

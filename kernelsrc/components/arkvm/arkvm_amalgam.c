@@ -48,6 +48,7 @@ int arkvm_init(arkvm_vm *vm, const arkvm_port_t *port, void *port_ctx,
     vm->running = 0u;
     vm->strict_align = 0u;
     vm->wx_strict = 0u;
+    vm->abi = ARKVM_ABI_ARKVM;
     return 0;
 }
 
@@ -77,6 +78,12 @@ void arkvm_reset(arkvm_vm *vm)
     vm->slice = 0u;
     vm->running = 0u;
     vm->blocked = 0u;
+    vm->mmap_top = 0u;
+    for (i = 0; i < LX_NOSYS_SLOTS; i++) {
+        vm->lx_nosys_nr[i] = 0u;
+        vm->lx_nosys_cnt[i] = 0u;
+    }
+    vm->lx_nosys_total = 0u;
 }
 
 int arkvm_step(arkvm_vm *vm)
@@ -689,6 +696,10 @@ int arkvm_syscall(arkvm_vm *vm)
     arkvm_i32 rc;
     int i;
 
+    if (vm->abi == ARKVM_ABI_LINUX) {
+        return arkvm_linux_syscall(vm);
+    }
+
     vm->st.ecalls++;
     for (i = 0; i < 6; i++) {
         a[i] = vm->gpr[ARKVM_REG_A0 + (arkvm_u32)i];
@@ -1059,6 +1070,15 @@ int arkvm_load_elf(arkvm_vm *vm, const void *elfp, arkvm_u32 len, const arkvm_bo
     vm->heap_start = vm->base_va;
     vm->heap_limit = vm->guard_lo;
     vm->wx_strict = (boot != 0 && boot->wx_strict != 0u) ? 1u : 0u;
+    vm->abi = (boot != 0 && boot->abi == ARKVM_ABI_LINUX) ? ARKVM_ABI_LINUX : ARKVM_ABI_ARKVM;
+    if (vm->abi == ARKVM_ABI_LINUX) {
+        /* Linux 人格要一个 core 自用的暂存窗口（stat 取数用）：从堆顶切 64 B。
+           默认 ABI 不切，heap_limit 与 M3 逐字节一致。 */
+        /* 从堆顶切 64 B 给 stat 取数当暂存窗口。切完之后 heap_limit 就是窗口
+           起始地址本身，所以不再单独存一个 lx_scratch_va 字段（RAM 紧）。 */
+        vm->heap_limit = (vm->heap_limit - 64u) & ~15u;
+        vm->mmap_top = vm->heap_limit;
+    }
 
     /* 第一遍：只校验 */
     for (i = 0; i < phnum; i++) {
@@ -1250,6 +1270,830 @@ int arkvm_pack_check(const void *imgp, arkvm_u32 len, arkvm_u32 *elf_off)
         *elf_off = hdr_len;
     }
     return 0;
+}
+
+/* ===== core/linux_abi.c ===== */
+/**
+* @file linux_abi.c
+* @brief rv32 Linux 人格：把 a7 = Linux 号 的 ecall 接到 core 与 svc hub 上
+* @details 三条纪律（与 syscall.c 同源，但多一条"人格隔离"）
+*
+*          1) 人格是装载期属性，不是每条 ecall 的判别式。`vm->abi` 一次性定好，
+*             默认 ABI 的路径逐字节不变——已经装机的映像不该因为多了个 Linux
+*             号表就换解释方式。
+*          2) 号不认识就 -ENOSYS 并记账，不陷阱。Linux 的口径本来就是"没有这个
+*             调用"，用错误码表达比崩掉更接近原语义，也让"真二进制到底想要什么"
+*             变成可测量的应收（vm stat 里的 unsupported 表）。
+*          3) 指针先校验：所有入参缓冲都用 arkvm_guest_ptr() 换宿主指针，
+*             越界回 -EFAULT，绝不把 guest 地址直接交给 port。
+*
+*          stat 的取数走"内核暂存窗口"：svc 的 FS_STAT 只会往 guest 地址写，
+*          所以 Linux 人格在装载期从堆顶切出 64 字节专供 core 自己用，
+*          先取回 16 字节的 arkvm_stat_t，再翻译成 rv32 的 80 字节 struct stat。
+*          这块窗口只在 Linux 人格下存在，默认 ABI 的 heap_limit 一个字节都不动。
+* @author xw
+*/
+
+#define LX_SCRATCH_BYTES  64u
+
+/* ---------------------------------------------------------------- 入参/出参 */
+
+static arkvm_u32 a_of(const arkvm_vm *vm, arkvm_u32 i)
+{
+    return vm->gpr[ARKVM_REG_A0 + i];
+}
+
+static void ret(arkvm_vm *vm, arkvm_i32 v)
+{
+    vm->gpr[ARKVM_REG_A0] = (arkvm_u32)v;
+}
+
+static void *gp(arkvm_vm *vm, arkvm_u32 va, arkvm_u32 len)
+{
+    return arkvm_guest_ptr(vm, va, len);
+}
+
+static arkvm_i32 rd_u32(arkvm_vm *vm, arkvm_u32 va, arkvm_u32 *out)
+{
+    void *p = gp(vm, va, 4u);
+    if (p == 0) {
+        return -LX_EFAULT;
+    }
+    *out = (arkvm_u32)((const arkvm_u8 *)p)[0] |
+           ((arkvm_u32)((const arkvm_u8 *)p)[1] << 8) |
+           ((arkvm_u32)((const arkvm_u8 *)p)[2] << 16) |
+           ((arkvm_u32)((const arkvm_u8 *)p)[3] << 24);
+    return 0;
+}
+
+static arkvm_i32 wr_u32(arkvm_vm *vm, arkvm_u32 va, arkvm_u32 v)
+{
+    arkvm_u8 *p = (arkvm_u8 *)gp(vm, va, 4u);
+    if (p == 0) {
+        return -LX_EFAULT;
+    }
+    p[0] = (arkvm_u8)(v & 0xFFu);
+    p[1] = (arkvm_u8)((v >> 8) & 0xFFu);
+    p[2] = (arkvm_u8)((v >> 16) & 0xFFu);
+    p[3] = (arkvm_u8)((v >> 24) & 0xFFu);
+    return 0;
+}
+
+static arkvm_i32 wr_u64(arkvm_vm *vm, arkvm_u32 va, arkvm_u64 v)
+{
+    arkvm_i32 rc = wr_u32(vm, va, (arkvm_u32)v);
+    if (rc != 0) {
+        return rc;
+    }
+    return wr_u32(vm, va + 4u, (arkvm_u32)(v >> 32));
+}
+
+/** @brief 取 guest 字符串（限长，返回宿主指针；不合法返回 0） */
+static const char *cstr(arkvm_vm *vm, arkvm_u32 va, arkvm_u32 max)
+{
+    arkvm_u32 n;
+    const arkvm_u8 *p = (const arkvm_u8 *)gp(vm, va, 1u);
+
+    if (p == 0) {
+        return 0;
+    }
+    for (n = 0; n < max; n++) {
+        if ((arkvm_u32)(va - vm->base_va) + n >= vm->size) {
+            return 0;
+        }
+        if (p[n] == 0u) {
+            return (const char *)p;
+        }
+    }
+    return 0;
+}
+
+/* ---------------------------------------------------------------- svc 转发 */
+
+static arkvm_i32 svc(arkvm_vm *vm, arkvm_u32 nr, arkvm_u32 sub,
+                     arkvm_word_t a0, arkvm_word_t a1, arkvm_word_t a2,
+                     arkvm_word_t a3, arkvm_word_t a4, arkvm_u32 *out)
+{
+    arkvm_word_t args[6];
+    args[0] = a0;
+    args[1] = a1;
+    args[2] = a2;
+    args[3] = a3;
+    args[4] = a4;
+    args[5] = 0;
+    if (vm->port == 0 || vm->port->svc == 0) {
+        return -LX_ENOSYS;
+    }
+    return vm->port->svc(vm->port_ctx, nr, sub, args, out);
+}
+
+static arkvm_i32 fs(arkvm_vm *vm, arkvm_u32 op,
+                    arkvm_word_t a0, arkvm_word_t a1, arkvm_word_t a2, arkvm_u32 *out)
+{
+    return svc(vm, ARKVM_SYS_FS, op, a0, a1, a2, 0, 0, out);
+}
+
+static arkvm_u64 now_us(arkvm_vm *vm)
+{
+    if (vm->port == 0 || vm->port->time_us == 0) {
+        return 0u;
+    }
+    return vm->port->time_us(vm->port_ctx);
+}
+
+/** @brief 64 位除以 32 位，返回商（饱和到 32 位），可选带回余数
+ *  @details core 在板上是 -nostdlib 链接，`u64 / u32` 会拉 __aeabi_uldivmod
+ *          进镜像（ARM 档实测过）。时间换算只需要这一个除法，手写移位减法
+ *          就够了，且不引入任何库依赖。商超过 32 位时饱和在 0xFFFFFFFF ——
+ *          时间换算里那已经是 71 分钟以上，不该出现在 sec 字段。 */
+static arkvm_u32 lx_divmod_u64(arkvm_u64 v, arkvm_u32 d, arkvm_u32 *rem)
+{
+    arkvm_u64 r = 0u;
+    arkvm_u32 q = 0u;
+    int i;
+
+    for (i = 63; i >= 0; i--) {
+        r = (r << 1) | ((v >> (arkvm_u32)i) & 1u);
+        if (r >= (arkvm_u64)d) {
+            r -= (arkvm_u64)d;
+            if (i < 32) {
+                q |= ((arkvm_u32)1u << (arkvm_u32)i);
+            }
+        }
+    }
+    if (rem != 0) {
+        *rem = (arkvm_u32)r;
+    }
+    return q;
+}
+
+/* ---------------------------------------------------------------- 未支持号记账 */
+
+static void note_nosys(arkvm_vm *vm, arkvm_u32 nr)
+{
+    arkvm_u32 i;
+
+    vm->lx_nosys_total++;
+    for (i = 0; i < LX_NOSYS_SLOTS; i++) {
+        if (vm->lx_nosys_cnt[i] != 0u && (arkvm_u32)vm->lx_nosys_nr[i] == nr) {
+            if (vm->lx_nosys_cnt[i] != 0xFFFFu) {
+                vm->lx_nosys_cnt[i]++;
+            }
+            return;
+        }
+    }
+    /* 槽位是 RAM：只留第一次出现的几个号，多出来的只进 total。
+       判据 ③ 的探针只用 3 个号，4 个槽够；真要看全量得自己打点。 */
+    for (i = 0; i < LX_NOSYS_SLOTS; i++) {
+        if (vm->lx_nosys_cnt[i] == 0u) {
+            vm->lx_nosys_nr[i] = (arkvm_u16)nr;
+            vm->lx_nosys_cnt[i] = 1u;
+            return;
+        }
+    }
+}
+
+/* ---------------------------------------------------------------- stat 翻译 */
+
+static arkvm_i32 stat_to_linux(arkvm_vm *vm, const arkvm_stat_t *st, arkvm_u32 out_va)
+{
+    arkvm_u8 *p = (arkvm_u8 *)gp(vm, out_va, LX_ST_SIZE_BYTES);
+    arkvm_u32 mode;
+
+    if (p == 0) {
+        return -LX_EFAULT;
+    }
+    {
+        arkvm_u32 i;
+        for (i = 0; i < LX_ST_SIZE_BYTES; i++) {
+            p[i] = 0u;
+        }
+    }
+    /* mode：目录 vs 普通文件；权限位按只读位给 0555 / 0444（VFS 写一律 EROFS） */
+    if ((st->mode & ARKVM_STAT_DIR) != 0u) {
+        mode = LX_S_IFDIR | 0755u;
+    } else if ((st->mode & ARKVM_STAT_RDONLY) != 0u) {
+        mode = LX_S_IFREG | 0444u;
+    } else {
+        mode = LX_S_IFREG | 0644u;
+    }
+    (void)wr_u32(vm, out_va + LX_ST_DEV, 1u);
+    (void)wr_u32(vm, out_va + LX_ST_INO, 0x100u + (arkvm_u32)st->size);
+    (void)wr_u32(vm, out_va + LX_ST_MODE, mode);
+    (void)wr_u32(vm, out_va + LX_ST_NLINK, (st->mode & ARKVM_STAT_DIR) != 0u ? 2u : 1u);
+    (void)wr_u32(vm, out_va + LX_ST_UID, 0u);
+    (void)wr_u32(vm, out_va + LX_ST_GID, 0u);
+    (void)wr_u32(vm, out_va + LX_ST_SIZE, st->size);
+    (void)wr_u32(vm, out_va + LX_ST_BLKSIZE, 4096u);
+    (void)wr_u32(vm, out_va + LX_ST_BLOCKS, (st->size + 511u) / 512u);
+    (void)wr_u32(vm, out_va + LX_ST_ATIME, st->mtime);
+    (void)wr_u32(vm, out_va + LX_ST_MTIME, st->mtime);
+    (void)wr_u32(vm, out_va + LX_ST_CTIME, st->mtime);
+    return 0;
+}
+
+static arkvm_i32 do_stat(arkvm_vm *vm, arkvm_u32 path_va, arkvm_u32 out_va)
+{
+    arkvm_u32 out = 0;
+    arkvm_i32 rc;
+    const arkvm_u8 *sc;
+    arkvm_stat_t st;
+
+    rc = fs(vm, ARKVM_FS_STAT, (arkvm_word_t)path_va, (arkvm_word_t)vm->heap_limit, 0, &out);
+    if (rc < 0) {
+        return rc;
+    }
+    sc = (const arkvm_u8 *)gp(vm, vm->heap_limit, sizeof(arkvm_stat_t));
+    if (sc == 0) {
+        return -LX_EFAULT;
+    }
+    st.mode = (arkvm_u32)sc[0] | ((arkvm_u32)sc[1] << 8) |
+              ((arkvm_u32)sc[2] << 16) | ((arkvm_u32)sc[3] << 24);
+    st.size = (arkvm_u32)sc[4] | ((arkvm_u32)sc[5] << 8) |
+              ((arkvm_u32)sc[6] << 16) | ((arkvm_u32)sc[7] << 24);
+    st.mtime = (arkvm_u32)sc[8] | ((arkvm_u32)sc[9] << 8) |
+               ((arkvm_u32)sc[10] << 16) | ((arkvm_u32)sc[11] << 24);
+    st.reserved = 0u;
+    return stat_to_linux(vm, &st, out_va);
+}
+
+/* ---------------------------------------------------------------- 内存 */
+
+static arkvm_i32 do_brk(arkvm_vm *vm, arkvm_u32 addr)
+{
+    if (addr == 0u) {
+        return (arkvm_i32)vm->brk;
+    }
+    if (addr < vm->heap_start || addr > vm->heap_limit) {
+        /* Linux 语义：失败时返回当前 brk，而不是 -ENOMEM */
+        return (arkvm_i32)vm->brk;
+    }
+    vm->brk = addr;
+    return (arkvm_i32)vm->brk;
+}
+
+static arkvm_i32 do_mmap(arkvm_vm *vm, arkvm_u32 addr, arkvm_u32 len,
+                         arkvm_u32 prot, arkvm_u32 flags)
+{
+    arkvm_u32 want = (len + 4095u) & ~4095u;
+    arkvm_u32 at;
+    arkvm_u8 *p;
+    arkvm_u32 i;
+
+    (void)prot;
+    if ((flags & LX_MAP_ANONYMOUS) == 0u) {
+        return -LX_ENODEV;      /* 带 fd 的映射：本档不做 */
+    }
+    if (want == 0u || want > vm->size) {
+        return -LX_ENOMEM;
+    }
+    if ((flags & LX_MAP_FIXED) != 0u) {
+        at = addr & ~4095u;
+        if (at < vm->base_va || at > vm->heap_limit ||
+            (arkvm_u32)(at - vm->base_va) > vm->size - want) {
+            return -LX_EINVAL;
+        }
+        if (at + want > vm->stack_top) {
+            return -LX_EINVAL;
+        }
+        p = (arkvm_u8 *)gp(vm, at, want);
+        if (p == 0) {
+            return -LX_EINVAL;
+        }
+        for (i = 0; i < want; i++) {
+            p[i] = 0u;
+        }
+        return (arkvm_i32)at;
+    }
+    if (vm->mmap_top < vm->brk + want || vm->mmap_top - want < vm->brk) {
+        return -LX_ENOMEM;
+    }
+    at = (vm->mmap_top - want) & ~4095u;
+    if (at < vm->brk) {
+        return -LX_ENOMEM;
+    }
+    p = (arkvm_u8 *)gp(vm, at, want);
+    if (p == 0) {
+        return -LX_ENOMEM;
+    }
+    for (i = 0; i < want; i++) {
+        p[i] = 0u;
+    }
+    vm->mmap_top = at;
+    return (arkvm_i32)at;
+}
+
+/* ---------------------------------------------------------------- 主分发 */
+
+int arkvm_linux_syscall(arkvm_vm *vm)
+{
+    arkvm_u32 nr = vm->gpr[ARKVM_REG_A7];
+    arkvm_u32 a0 = a_of(vm, 0);
+    arkvm_u32 a1 = a_of(vm, 1);
+    arkvm_u32 a2 = a_of(vm, 2);
+    arkvm_u32 a3 = a_of(vm, 3);
+    arkvm_u32 out = 0;
+    arkvm_i32 rc;
+
+    vm->st.ecalls++;
+
+    switch (nr) {
+    case LX_NR_EXIT:
+    case LX_NR_EXIT_GROUP:
+        vm->exit_code = a0 & 0xFFu;
+        vm->running = 0;
+        return ARKVM_EXIT;
+
+    case LX_NR_WRITE: {
+        void *p = gp(vm, a1, a2);
+        if (a2 != 0u && p == 0) {
+            rc = -LX_EFAULT;
+            break;
+        }
+        if (a0 == 1u || a0 == 2u) {
+            if (vm->port == 0 || vm->port->console_write == 0) {
+                rc = -LX_ENOSYS;
+                break;
+            }
+            rc = vm->port->console_write(vm->port_ctx, a0, (const arkvm_u8 *)p, a2);
+        } else {
+            rc = fs(vm, ARKVM_FS_WRITE, a0, a1, a2, &out);
+            if (rc == 0) {
+                rc = (arkvm_i32)out;
+            }
+        }
+        break;
+    }
+
+    case LX_NR_READ: {
+        if (a1 != 0u && gp(vm, a1, a2) == 0) {
+            rc = -LX_EFAULT;
+            break;
+        }
+        if (a0 == 0u) {
+            void *p = gp(vm, a1, a2);
+            arkvm_word_t args[6];
+            args[0] = a0;
+            args[1] = (arkvm_word_t)p;
+            args[2] = a2;
+            args[3] = 0;
+            args[4] = 0;
+            args[5] = 0;
+            if (vm->port == 0 || vm->port->svc == 0) {
+                rc = -LX_ENOSYS;
+                break;
+            }
+            rc = vm->port->svc(vm->port_ctx, ARKVM_SYS_READ, 0, args, &out);
+            if (rc == 0) {
+                rc = (arkvm_i32)out;
+            }
+        } else {
+            rc = fs(vm, ARKVM_FS_READ, a0, a1, a2, &out);
+            if (rc == 0) {
+                rc = (arkvm_i32)out;
+            }
+        }
+        break;
+    }
+
+    case LX_NR_OPENAT: {
+        arkvm_u32 lflags = 0u;
+        const char *path = cstr(vm, a1, ARKVM_PATH_MAX + 1u);
+        if (path == 0) {
+            rc = -LX_EFAULT;
+            break;
+        }
+        if ((arkvm_i32)a0 != LX_AT_FDCWD && (a0 & a1) != 0u) {
+            /* 非 AT_FDCWD 的 dirfd：本档没有 fd→目录的能力 */
+            rc = -LX_ENOSYS;
+            break;
+        }
+        if ((a2 & LX_O_WRONLY) != 0u && (a2 & LX_O_RDWR) == 0u) {
+            lflags |= ARKVM_O_WRONLY;
+        } else if ((a2 & LX_O_RDWR) != 0u) {
+            lflags |= ARKVM_O_RDWR;
+        }
+        if ((a2 & LX_O_CREAT) != 0u) {
+            lflags |= ARKVM_O_CREAT;
+        }
+        if ((a2 & LX_O_TRUNC) != 0u) {
+            lflags |= ARKVM_O_TRUNC;
+        }
+        if ((a2 & LX_O_APPEND) != 0u) {
+            lflags |= ARKVM_O_APPEND;
+        }
+        rc = fs(vm, ARKVM_FS_OPEN, a1, lflags, a3 & 0x1FFu, &out);
+        if (rc == 0) {
+            rc = (arkvm_i32)out;
+        }
+        break;
+    }
+
+    case LX_NR_CLOSE:
+        rc = fs(vm, ARKVM_FS_CLOSE, a0, 0, 0, &out);
+        break;
+
+    case LX_NR_LSEEK:
+        rc = fs(vm, ARKVM_FS_SEEK, a0, a1, a2, &out);
+        if (rc == 0) {
+            rc = (arkvm_i32)out;
+        }
+        break;
+
+    case LX_NR_WRITEV: {
+        arkvm_u32 cnt = a2;
+        arkvm_u32 i;
+        arkvm_i32 total = 0;
+        if (cnt > LX_IOV_MAX || gp(vm, a1, cnt * LX_IOV_SIZE) == 0) {
+            rc = -LX_EINVAL;
+            break;
+        }
+        rc = 0;
+        for (i = 0; i < cnt; i++) {
+            arkvm_u32 base, len;
+            if (rd_u32(vm, a1 + i * LX_IOV_SIZE, &base) != 0 ||
+                rd_u32(vm, a1 + i * LX_IOV_SIZE + 4u, &len) != 0) {
+                rc = -LX_EFAULT;
+                break;
+            }
+            if (len == 0u) {
+                continue;
+            }
+            if ((arkvm_u32)total + len > LX_IOV_TOTAL_MAX) {
+                break;      /* docs §2：单次总长上限 4 KB */
+            }
+            if (a0 == 1u || a0 == 2u) {
+                void *p = gp(vm, base, len);
+                if (p == 0) {
+                    rc = -LX_EFAULT;
+                    break;
+                }
+                {
+                    arkvm_i32 n = vm->port->console_write(vm->port_ctx, a0,
+                                                          (const arkvm_u8 *)p, len);
+                    if (n < 0) {
+                        rc = n;
+                        break;
+                    }
+                    total += n;
+                }
+            } else {
+                /* svc 的 FS_WRITE/FS_READ 把"实际字节数"作为返回值给出（out 不用），
+                   这里必须累加返回值：曾经写成累加 out，writev/readv 恒返回 0。 */
+                arkvm_i32 n = fs(vm, ARKVM_FS_WRITE, a0, base, len, &out);
+                if (n < 0) {
+                    rc = n;
+                    break;
+                }
+                total += n;
+                if (n < (arkvm_i32)len) {
+                    break;
+                }
+            }
+        }
+        if (rc == 0) {
+            rc = total;
+        }
+        break;
+    }
+
+    case LX_NR_READV: {
+        arkvm_u32 cnt = a2;
+        arkvm_u32 i;
+        arkvm_i32 total = 0;
+        if (cnt > LX_IOV_MAX || gp(vm, a1, cnt * LX_IOV_SIZE) == 0) {
+            rc = -LX_EINVAL;
+            break;
+        }
+        rc = 0;
+        for (i = 0; i < cnt; i++) {
+            arkvm_u32 base, len;
+            if (rd_u32(vm, a1 + i * LX_IOV_SIZE, &base) != 0 ||
+                rd_u32(vm, a1 + i * LX_IOV_SIZE + 4u, &len) != 0) {
+                rc = -LX_EFAULT;
+                break;
+            }
+            if (len == 0u) {
+                continue;
+            }
+            if ((arkvm_u32)total + len > LX_IOV_TOTAL_MAX) {
+                break;      /* docs §2：单次总长上限 4 KB */
+            }
+            if (a0 == 0u) {
+                break;      /* stdin 在 PC 端口就是 EOF */
+            }
+            {
+                arkvm_i32 n = fs(vm, ARKVM_FS_READ, a0, base, len, &out);
+                if (n < 0) {
+                    rc = n;
+                    break;
+                }
+                total += n;
+                if (n < (arkvm_i32)len) {
+                    break;
+                }
+            }
+        }
+        if (rc == 0) {
+            rc = total;
+        }
+        break;
+    }
+
+    case LX_NR_NEWFSTATAT:
+        rc = do_stat(vm, a1, a2);
+        break;
+
+    case LX_NR_FSTAT: {
+        if (a0 < 3u) {
+            /* 标准流：字符设备。fd >= 3 没有 fd→路径的能力，见 docs §2 说明 */
+            arkvm_stat_t st;
+            if (gp(vm, a1, LX_ST_SIZE_BYTES) == 0) {
+                rc = -LX_EFAULT;
+                break;
+            }
+            st.mode = 0u;
+            st.size = 0u;
+            st.mtime = 0u;
+            st.reserved = 0u;
+            rc = stat_to_linux(vm, &st, a1);
+            if (rc == 0) {
+                (void)wr_u32(vm, a1 + LX_ST_MODE, LX_S_IFCHR | 0620u);
+                (void)wr_u32(vm, a1 + LX_ST_INO, 0u);
+            }
+        } else {
+            rc = -LX_ENOSYS;        /* 没有 fd→路径，见 docs §2 说明 */
+        }
+        break;
+    }
+
+    case LX_NR_BRK:
+        rc = do_brk(vm, a0);
+        break;
+
+    case LX_NR_MMAP:
+        rc = do_mmap(vm, a0, a1, a2, a3);
+        break;
+
+    case LX_NR_MUNMAP: {
+        arkvm_u32 len = (a1 + 4095u) & ~4095u;
+        if (a0 < vm->base_va || len == 0u ||
+            (arkvm_u32)(a0 - vm->base_va) > vm->size ||
+            (arkvm_u32)(a0 - vm->base_va) + len > vm->size) {
+            rc = -LX_EINVAL;
+        } else {
+            rc = 0;     /* 记账式释放：不回收，见 docs §4 */
+        }
+        break;
+    }
+
+    case LX_NR_MPROTECT: {
+        arkvm_u32 len = (a1 + 4095u) & ~4095u;
+        if (a0 < vm->base_va || len == 0u ||
+            (arkvm_u32)(a0 - vm->base_va) > vm->size ||
+            (arkvm_u32)(a0 - vm->base_va) + len > vm->size) {
+            rc = -LX_ENOMEM;
+        } else {
+            rc = 0;     /* 解释器层不做页级保护，假成功（docs §4 已登记）；
+                           真正的越界隔离由宿主 MPU/PMP 窗口提供 */
+        }
+        break;
+    }
+
+    case LX_NR_CLOCK_GETTIME: {
+        arkvm_u64 us = now_us(vm);
+        if (a0 == LX_CLOCK_REALTIME) {
+            rc = -LX_ENOSYS;        /* 无墙上时钟，不编造（与 Ark RTOS 同口径） */
+            break;
+        }
+        if (a0 != LX_CLOCK_MONOTONIC && a0 != LX_CLOCK_MONOTONIC_RAW &&
+            a0 != LX_CLOCK_BOOTTIME) {
+            rc = -LX_EINVAL;
+            break;
+        }
+        {
+            arkvm_u32 rem = 0u;
+            arkvm_u32 sec = lx_divmod_u64(us, 1000000u, &rem);
+            rc = wr_u32(vm, a1, sec);
+            if (rc == 0) {
+                rc = wr_u32(vm, a1 + 4u, rem * 1000u);
+            }
+        }
+        break;
+    }
+
+    case LX_NR_GETTIMEOFDAY: {
+        arkvm_u64 us = now_us(vm);
+        {
+            arkvm_u32 usec = 0u;
+            arkvm_u32 sec = lx_divmod_u64(us, 1000000u, &usec);
+            rc = wr_u32(vm, a0, sec);
+            if (rc == 0) {
+                rc = wr_u32(vm, a0 + 4u, usec);
+            }
+        }
+        break;
+    }
+
+    case LX_NR_NANOSLEEP: {
+        arkvm_u32 sec = 0, nsec = 0;
+        arkvm_u64 us;
+        if (rd_u32(vm, a0, &sec) != 0 || rd_u32(vm, a0 + 4u, &nsec) != 0) {
+            rc = -LX_EFAULT;
+            break;
+        }
+        if (nsec >= 1000000000u) {
+            rc = -LX_EINVAL;
+            break;
+        }
+        us = (arkvm_u64)sec * 1000000u + (arkvm_u64)lx_divmod_u64((arkvm_u64)nsec, 1000u, 0);
+        if (us > 0xFFFFFFFFu) {
+            us = 0xFFFFFFFFu;
+        }
+        rc = svc(vm, ARKVM_SYS_SLEEP_US, 0, (arkvm_word_t)us, 0, 0, 0, 0, &out);
+        if (rc == 0 && a1 != 0u) {
+            (void)wr_u32(vm, a1, 0u);
+            (void)wr_u32(vm, a1 + 4u, 0u);
+        }
+        break;
+    }
+
+    case LX_NR_SCHED_YIELD:
+        rc = svc(vm, ARKVM_SYS_YIELD, 0, 0, 0, 0, 0, 0, &out);
+        break;
+
+    case LX_NR_UNAME: {
+        arkvm_u8 *p = (arkvm_u8 *)gp(vm, a0, LX_UTS_SIZE);
+        static const char *const f[6] = {
+            "Linux", "arkvm", "6.0.0-arkvm", "#1 ark_vm", "riscv32", "(none)"
+        };
+        arkvm_u32 i, k;
+        if (p == 0) {
+            rc = -LX_EFAULT;
+            break;
+        }
+        for (i = 0; i < LX_UTS_SIZE; i++) {
+            p[i] = 0u;
+        }
+        for (i = 0; i < 6u; i++) {
+            for (k = 0; f[i][k] != '\0' && k + 1u < LX_UTS_LEN; k++) {
+                p[i * LX_UTS_LEN + k] = (arkvm_u8)f[i][k];
+            }
+        }
+        rc = 0;
+        break;
+    }
+
+    case LX_NR_GETCWD: {
+        arkvm_u8 *p = (arkvm_u8 *)gp(vm, a0, a1);
+        if (p == 0) {
+            rc = -LX_EFAULT;
+            break;
+        }
+        if (a1 < 2u) {
+            rc = -LX_ERANGE;
+            break;
+        }
+        p[0] = (arkvm_u8)'/';
+        p[1] = 0u;
+        rc = 2;
+        break;
+    }
+
+    case LX_NR_GETPID:
+    case LX_NR_GETTID:
+    case LX_NR_GETEUID:
+    case LX_NR_GETEGID:
+        rc = 1;
+        break;
+    case LX_NR_GETPPID:
+        rc = 0;
+        break;
+    case LX_NR_GETUID:
+    case LX_NR_GETGID:
+        rc = 0;
+        break;
+
+    case LX_NR_SET_TID_ADDRESS:
+        rc = 1;
+        break;
+
+    case LX_NR_RT_SIGACTION:
+    case LX_NR_RT_SIGPROCMASK:
+        rc = 0;     /* 假成功：无信号投递（docs §3） */
+        break;
+
+    case LX_NR_RISCV_FLUSH_ICACHE:
+        rc = 0;
+        break;
+
+    case LX_NR_PRLIMIT64: {
+        if (a3 != 0u) {
+            arkvm_u64 lim = (a1 == LX_RLIMIT_STACK) ? (arkvm_u64)vm->stack_size : 0x40000000u;
+            rc = wr_u64(vm, a3, lim);
+            if (rc == 0) {
+                rc = wr_u64(vm, a3 + 8u, lim);
+            }
+            break;
+        }
+        rc = 0;
+        break;
+    }
+
+    case LX_NR_GETRANDOM: {
+        arkvm_u8 *p = (arkvm_u8 *)gp(vm, a0, a1);
+        arkvm_u32 i;
+        arkvm_u32 s;
+        if (a1 != 0u && p == 0) {
+            rc = -LX_EFAULT;
+            break;
+        }
+        if (vm->port != 0 && vm->port->rng != 0) {
+            for (i = 0; i + 4u <= a1; i += 4u) {
+                arkvm_i32 r = (arkvm_i32)vm->port->rng(vm->port_ctx);
+                p[i] = (arkvm_u8)(r & 0xFF);
+                p[i + 1u] = (arkvm_u8)((r >> 8) & 0xFF);
+                p[i + 2u] = (arkvm_u8)((r >> 16) & 0xFF);
+                p[i + 3u] = (arkvm_u8)((r >> 24) & 0xFF);
+            }
+            rc = (arkvm_i32)a1;
+            break;
+        }
+        s = (arkvm_u32)(now_us(vm) ^ 0x9E3779B9u);
+        if (s == 0u) {
+            s = 0x1234567u;
+        }
+        for (i = 0; i < a1; i++) {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            p[i] = (arkvm_u8)(s & 0xFFu);
+        }
+        rc = (arkvm_i32)a1;
+        break;
+    }
+
+    case LX_NR_IOCTL: {
+        if (a1 == LX_TIOCGWINSZ) {
+            arkvm_u8 *p = (arkvm_u8 *)gp(vm, a2, LX_WINSIZE_SIZE);
+            if (p == 0) {
+                rc = -LX_EFAULT;
+                break;
+            }
+            (void)wr_u32(vm, a2, 24u);
+            (void)wr_u32(vm, a2 + 4u, 80u);
+            rc = 0;
+            break;
+        }
+        if (a1 == LX_FIONBIO) {
+            rc = 0;
+            break;
+        }
+        rc = -LX_ENOTTY;
+        break;
+    }
+
+    case LX_NR_FCNTL: {
+        switch (a1) {
+        case 0u:            /* F_DUPFD */
+        case 2u:            /* F_SETFD */
+        case 4u:            /* F_SETFL */
+            rc = 0;
+            break;
+        case 1u:            /* F_GETFD */
+        case 3u:            /* F_GETFL */
+            rc = 0;
+            break;
+        default:
+            rc = -LX_EINVAL;
+            break;
+        }
+        break;
+    }
+
+    case LX_NR_MKDIRAT:
+        rc = fs(vm, ARKVM_FS_MKDIR, a1, 0, 0, &out);
+        break;
+
+    case LX_NR_UNLINKAT: {
+        arkvm_u32 lflags = 0u;
+        (void)lflags;
+        rc = fs(vm, ARKVM_FS_UNLINK, a1, 0, 0, &out);
+        break;
+    }
+
+    default:
+        note_nosys(vm, nr);
+        rc = -LX_ENOSYS;
+        break;
+    }
+
+    if (rc == ARKVM_EAGAIN) {
+        /* Linux 人格不开阻塞协议：服务说"稍后"就照实回 -EAGAIN */
+        rc = -LX_EAGAIN;
+    }
+    ret(vm, rc);
+    return ARKVM_OK;
 }
 
 /* ===== core/trap.c ===== */

@@ -2,11 +2,14 @@
 
 **[简体中文](ark_vm虚拟化应用接入.md) | English([ark_vm虚拟化应用接入.en.md](ark_vm虚拟化应用接入.en.md))**
 
-本文记录 **M2**：把 [ark_vm](https://gitee.com/xw19981010/ark_vm) 这个 RV32I
-应用级虚拟机接进 Ark RTOS，形成第五种应用形态——**虚拟化应用**。
+本文记录 **M2 起、到 M4b**（`vm run --linux`）的接线过程：把
+[ark_vm](https://gitee.com/xw19981010/ark_vm) 这个 RV32I 应用级虚拟机接进 Ark RTOS，
+形成第五种应用形态——**虚拟化应用**。
 
 一句话：**应用二进制只编一份（`.arkvm`），换个架构不用重编**；代价是解释执行
-（慢）与"逻辑沙箱"（隔离强度 = 解释器正确性，不是 MPU/PMP/MMU 给的）。
+（慢）。隔离是两层的：解释器做语义边界检查（越界只是 VM 自己 fault），
+arena 又是静态数组、落在本任务的内存窗口里，打开 MPU/PMP 后由硬件再圈一层——
+**崩溃不穿透内核**。
 
 ## 1. 与其它应用形态的关系
 
@@ -16,7 +19,7 @@
 | 小程序（mini） | 每架构一份 | 同 App | 轻量脚本式功能 |
 | 原生 ELF（`exec`） | 每架构一份 | MMU / PMP 窗口 | 终端用户 |
 | 可下载模块（`ld`） | 每架构一份 | 无（内核态） | 内核/驱动开发者 |
-| **`.arkvm`（本文）** | **一份，跨架构** | **解释器软件沙箱** | 终端用户 |
+| **`.arkvm`（本文）** | **一份，跨架构** | 解释器语义层 + 宿主 MPU/PMP 窗口 | 终端用户 |
 
 它**不取代**上面任何一种：`exec` 要的是性能，`ld` 要的是直接调内核 API，
 `.arkvm` 要的是"同一份应用到处跑"。三者由各自的 Kconfig 开关选择，可以单开也可以同开。
@@ -83,11 +86,15 @@ submodule 会给出"core 明明改了、板上跑的还是上一版"这种最难
 ## 5. 用法与实跑读数
 
 ```text
-vm run <path.arkvm> [args...]   起一个实例（当前上限 1 个）
-vm list                         列实例（状态 / 任务 id / 退出码）
-vm kill [n|task id]             杀实例（默认第 1 个）
-vm stat                         槽位与容量读数
+vm run [--linux] <path.arkvm> [args...]   起一个实例（当前上限 1 个）
+vm list                                   列实例（状态 / 任务 id / 退出码）
+vm kill [n|task id]                       杀实例（默认第 1 个）
+vm stat                                   槽位与容量读数（含 abi=）
 ```
+
+`--linux` 在**装载期**把 guest 人格换成 Linux 号表（asm-generic rv32，34 个号）；
+不加就是 ark_vm 自己的私有 ABI，默认路径逐字节不变。选项只允许出现在路径之前，
+用 `--` 收尾；路径之后是应用自己的参数，`-x` 不会被 shell 吃掉。
 
 QEMU `qemu_riscv32`（virt, rv32imac）实跑，`USE_ARKVM=1`：
 
@@ -179,17 +186,23 @@ MinGW make 3.82 对"没有 shell 元字符"的命令走 CreateProcess 快路径�
 
 ## 7. 隔离强度说清楚
 
-这是**逻辑沙箱**，不是硬件沙箱：
+隔离是**两层**的，缺一层都不成立：
 
-* guest 的每一次取指、访存都过解释器的边界检查（`load-oob` / `store-oob` /
-  `stack-overflow` / `illegal`），越界只会让 VM 自己 fault 掉。
-* 但 guest 与内核**同在一个地址空间**：解释器有 bug（比如漏判一次写），
-  guest 就能写坏内核内存。所以它**不能**替代 MPU/PMP/MMU。
-* 结论写在这里也写进 ark_vm 的 README：要硬件级隔离用 `exec` / App；
-  要"一份二进制跨架构跑"用 `.arkvm`，同时接受它的隔离上限。
+* **语义层（解释器）**：guest 的每一次取指、访存都过边界检查（`load-oob` /
+  `store-oob` / `stack-overflow` / `illegal`），越界只是 VM 自己 fault 掉。
+  这层的保证强度等于解释器正确性。
+* **硬件层（宿主给的窗口）**：arena / 栈 / 镜像缓冲全是静态数组，落在本任务的
+  内存窗口里。打开 `ARKRTOS_USE_MPU`（后端 MPU/PMP）或 `ARKRTOS_USE_PAGING`
+  （后端 TLB/PLV）后，**解释器自己出内存错误**（漏判一次写、指针算错）时，
+  越界访问会触发 fault，被 trap 收敛成陷阱码，**崩溃不穿透内核**。
+* 所以正确说法是"解释器是逻辑沙箱，宿主再套一层硬件窗口"，而不是"隔离强度
+  只有解释器正确性"：前者是解释器的职责边界，后者把宿主那层抹掉了。
+* 关掉 MPU/PAGING 的构建里只剩语义层，这时才退化成纯逻辑沙箱——这一点在
+  `Kconfig` 里是显式开关，不是隐含默认。
 
-容量账（Cortex-M 口径，见 ark_vm `docs/体积与性能基线.md`）：core **4.0 KB**，
-每实例 RAM **480 B** + arena（默认 20 KB）+ 内核栈（默认 3 KB）。
+容量账（Cortex-M 口径，见 ark_vm `docs/体积与性能基线.md`）：M2/M3 档 core 4.0 KB；
+M4 收 Linux 人格后 core **7 088 B**（+2 892），每实例 `arkvm_vm` **512 B**（+24），
+仍是 arena（默认 20 KB）+ 内核栈（默认 3 KB）。
 
 ## 8. 关闭档零变化（核对口径）
 
@@ -270,7 +283,7 @@ MinGW make 3.82 对"没有 shell 元字符"的命令走 CreateProcess 快路径�
 [event] wait=0 bits=1
 ...（25 行，与 ark_vm tests/golden/svc_demo.txt 完全一致）
 [sync] mutex-destroy=0
-[VM] stat insns=36119 ecalls=69 traps=0 blocks=5 wakes=2
+[VM] stat abi=arkvm insns=36119 ecalls=69 traps=0 blocks=5 wakes=2
 [VM] exit 0
 ```
 
@@ -281,7 +294,7 @@ MinGW make 3.82 对"没有 shell 元字符"的命令走 CreateProcess 快路径�
 [VMDEMO] boot self-test: vm run /mnt/ram/svc_demo.arkvm
 [VM] running /mnt/ram/svc_demo.arkvm as task 7, 12064 B image, 20480 B arena
 ...（同一份 25 行）
-[VM] stat insns=36119 ecalls=69 traps=0 blocks=5 wakes=2
+[VM] stat abi=arkvm insns=36119 ecalls=69 traps=0 blocks=5 wakes=2
 [VM] exit 0
 ```
 
@@ -313,3 +326,69 @@ MinGW make 3.82 对"没有 shell 元字符"的命令走 CreateProcess 快路径�
 | 控制台整行原子性 | **既有竞态，非本次引入**：`arkrtos_console_lock()` 自旋超过 `ARKRTOS_CONSOLE_SPIN_LIMIT` 时按“绝不丢输出”放行，此时另一上下文的一行日志可能插进别的行中间。整机高负载（全量门禁 + 并行会话）时 `linux-abi` 门禁偶发 `[sig] check 通过条数 30 != 31`；同一镜像单跑 3/3 全过（31 条齐全）。读数没丢，是行被劈开。vmdemo 只是又多了一个写者；同一镜像单跑 3/3 全过，说明它并非必然触发 |
 
 
+
+---
+
+## 11. M4b：`vm run --linux`（Linux 人格接线，2026-12-04）
+
+### 11.1 接线方式
+
+| 层次 | 落点 | 说明 |
+|---|---|---|
+| 内核侧 | `arkrtos_arkvm.c` | 槽位多一个 `abi` 字节，装载时塞进 `boot.abi`；**默认 `ARKVM_ABI_ARKVM`**，只有显式 `--linux` 才换人格 |
+| 命令解析 | `arkvm_cmd_run()` | 选项只认路径之前的 `--linux` / `--`；未知选项报 `vm run: unknown option '<opt>'`；路径之后原样透传给应用 |
+| 读数 | `[VM] stat` 与 `vm stat` | 都多一列 `abi=arkvm|linux`，用来区分这次跑的是哪种人格 |
+| 示例 | `example/qemu_riscv32/arkvm/lx_demo.arkvm` | ark_vm `tests/linux/uname01` 的容器（2 368 B，payload 2 240 B），rv32 与 LA64 两档**共用同一份** |
+
+选项解析顺序是刻意的：`vm run --linux app.arkvm -v` 里 `-v` 归应用；
+要给应用一个叫 `--linux` 的参数，用 `vm run -- app.arkvm --linux`。
+
+### 11.2 两目标读数
+
+`qemu_riscv32`（rv32imac），`USE_ARKVM=1`，开机自检：
+
+```text
+[ARKVM] write lx_demo rc=0 bytes=2368
+[VMDEMO] boot self-test: vm run --linux /mnt/ram/lx_demo.arkvm
+[VM] running /mnt/ram/lx_demo.arkvm as task 9, 2240 B image, 20480 B arena
+ok   uname -> 0
+ok   sysname = Linux
+ok   machine = riscv32
+ok   uname(bad ptr) -> -EFAULT
+ok   getpid -> 1
+ok   gettid -> 1
+ok   set_tid_address -> 1
+ok   sched_yield -> 0
+ok   getcwd -> "/"
+ok   getcwd(1-byte buf) -> -ERANGE
+PASS uname01
+[VM] stat abi=linux insns=1762 ecalls=42 traps=0 blocks=0 wakes=0
+[VM] exit 0
+```
+
+同一份容器在 `qemu_loongarch64`（lp64d）上：
+
+```text
+[VMDEMO] boot self-test: vm run --linux /mnt/ram/lx_demo.arkvm
+[VM] running /mnt/ram/lx_demo.arkvm as task 12, 2240 B image, 20480 B arena
+...（同一份 11 行）
+[VM] stat abi=linux insns=1762 ecalls=42 traps=0 blocks=0 wakes=0
+[VM] exit 0
+```
+
+两档逐行 `diff`：**只有任务 id 不同（9 vs 12），其余 0 行差异**；`insns`、
+`ecalls` 逐位相同。guest 输出与 ark_vm 仓库 `tests/golden/linux/uname01.txt`
+**逐字节一致**（11 行，含 `PASS uname01`）。
+
+自检顺序上先跑 `lx_demo` 再跑 `svc_demo`：前者一次性退出，跑完槽位立刻空出来，
+后者才拿得到唯一那个槽。
+
+### 11.3 未测与已知
+
+| 项 | 状态 |
+|---|---|
+| 交互式负对照（`vm run --bogus`、`vm run --linux` 缺路径） | **未测**：QEMU 串口 FIFO 只有 16 深，管道输入会丢一半字符（见 §10.2），命令拼不完整。代码里两条分支都在，但没有实跑读数 |
+| `vm stat` 的 `abi=` 列 | **未单独取证**：`[VM] stat` 收尾行用的是同一个三元表达式，两档已各自打出 `abi=linux` / `abi=arkvm` |
+| 真 musl 静态二进制 | **仍不支持**：本档只有 RV32I(+M)，musl 启动要 `sc.w.aqrl`（A 扩展）与 C 扩展解压，属新判据 |
+| 真板 | **未测**：手边无板 |
+| 应用参数透传（`vm run --linux app a b`） | **未测**：需要一个会读 `argc/argv` 的 guest，本轮示例没带 |

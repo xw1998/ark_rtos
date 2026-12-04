@@ -250,6 +250,17 @@ $(ARKVM_SVC_BLOB): $(ARKVM_SVC_IMG) example/qemu_loongarch64/elf_blob.py
 	python example/qemu_loongarch64/elf_blob.py --input $(ARKVM_SVC_IMG) \
 	       --output $@ --name ark_example_svc_demo_arkvm ;
 $(BUILD)/example/qemu_loongarch64/main.o: $(ARKVM_SVC_BLOB)
+
+# lx_demo.arkvm 是 ark_vm 仓库 tests/linux/uname01 的产物（M4 Linux 人格用例，
+# 2 368 B 容器 / 2 240 B payload）。与 rv32 档共用同一份：同一份 rv32i guest，
+# 在 LA64 上换 `--linux` 人格解释执行，两边输出应逐行一致。
+ARKVM_LX_IMG   := example/qemu_riscv32/arkvm/lx_demo.arkvm
+ARKVM_LX_BLOB  := $(BUILD)/lx_demo_arkvm_blob.h
+$(ARKVM_LX_BLOB): $(ARKVM_LX_IMG) example/qemu_loongarch64/elf_blob.py
+	@mkdir -p $(BUILD)
+	python example/qemu_loongarch64/elf_blob.py --input $(ARKVM_LX_IMG) \
+	       --output $@ --name ark_example_lx_demo_arkvm ;
+$(BUILD)/example/qemu_loongarch64/main.o: $(ARKVM_LX_BLOB)
 endif
 
 # --- 真实以太网网卡（virtio-net over PCI，默认关）--------------------------

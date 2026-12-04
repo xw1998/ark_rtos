@@ -2,13 +2,16 @@
 
 **[简体中文](ark_vm虚拟化应用接入.md) | English([ark_vm虚拟化应用接入.en.md](ark_vm虚拟化应用接入.en.md))**
 
-This document covers **M2**: integrating [ark_vm](https://gitee.com/xw19981010/ark_vm),
-an application-level RV32I virtual machine, into Ark RTOS as a fifth application form —
-**virtualized applications**.
+This document covers the wiring from **M2 through M4b** (`vm run --linux`):
+integrating [ark_vm](https://gitee.com/xw19981010/ark_vm), an application-level RV32I
+virtual machine, into Ark RTOS as a fifth application form — **virtualized
+applications**.
 
 In one sentence: **one application binary (`.arkvm`) runs on every architecture**;
-the price is interpretation (slower) and a *logical* sandbox (isolation strength equals
-interpreter correctness, not something MPU/PMP/MMU enforces).
+the price is interpretation (slower). Isolation comes in two layers: the interpreter
+checks bounds semantically (an out-of-bounds access only faults the VM), and the arena
+is a static array living inside this task's memory window, so with MPU/PMP enabled the
+hardware wraps it again — **a crash does not punch through into the kernel**.
 
 ## 1. Relation to the other application forms
 
@@ -18,7 +21,7 @@ interpreter correctness, not something MPU/PMP/MMU enforces).
 | Mini app | one per arch | same as app | lightweight scripted features |
 | Native ELF (`exec`) | one per arch | MMU / PMP windows | end users |
 | Downloadable module (`ld`) | one per arch | none (kernel mode) | kernel/driver developers |
-| **`.arkvm` (this document)** | **one, cross-arch** | **interpreter sandbox** | end users |
+| **`.arkvm` (this document)** | **one, cross-arch** | interpreter semantics + host MPU/PMP window | end users |
 
 It does **not** replace any of the above: `exec` is for performance, `ld` is for calling
 kernel APIs directly, `.arkvm` is for "one build, run anywhere". Each is selected by its
@@ -89,11 +92,17 @@ one byte at a time.
 ## 5. Usage and measured readings
 
 ```text
-vm run <path.arkvm> [args...]   start an instance (limit 1 today)
-vm list                         list instances (state / task id / exit code)
-vm kill [n|task id]             kill an instance (default: the first)
-vm stat                         slot and capacity readings
+vm run [--linux] <path.arkvm> [args...]   start an instance (limit 1 today)
+vm list                                   list instances (state / task id / exit code)
+vm kill [n|task id]                       kill an instance (default: the first)
+vm stat                                   slot and capacity readings (with abi=)
 ```
+
+`--linux` switches the guest personality to the Linux syscall table (asm-generic rv32,
+34 numbers) **at load time**; without it the guest gets ark_vm's own private ABI and the
+default path stays byte-identical. Options may only appear before the path and `--` ends
+the option list; everything after the path goes to the application untouched, so its own
+`-x` flags are never eaten by the shell.
 
 On QEMU `qemu_riscv32` (virt, rv32imac) with `USE_ARKVM=1`:
 
@@ -186,18 +195,29 @@ The trailing semicolon hands the line to sh, which resolves `python` via PATH.
 
 ## 7. Be honest about isolation
 
-This is a **logical sandbox**, not a hardware one:
+Isolation has **two layers**, and it holds only with both:
 
-* Every fetch and memory access goes through the interpreter's bound checks
-  (`load-oob` / `store-oob` / `stack-overflow` / `illegal`); an out-of-bounds access only
-  faults the VM itself.
-* But guest and kernel **share one address space**: one hole in the interpreter means a
-  guest can corrupt kernel memory. So it **cannot** replace MPU/PMP/MMU.
-* This is stated here and in ark_vm's README: use `exec`/apps for hardware isolation,
-  use `.arkvm` for "one binary across architectures" and accept its isolation ceiling.
+* **Semantic layer (interpreter)**: every fetch and memory access goes through bound
+  checks (`load-oob` / `store-oob` / `stack-overflow` / `illegal`); an out-of-bounds
+  access only faults the VM itself. The guarantee of this layer equals interpreter
+  correctness.
+* **Hardware layer (window provided by the host)**: arena, stack and image buffer are
+  static arrays inside this task's memory window. With `ARKRTOS_USE_MPU` (MPU/PMP
+  backend) or `ARKRTOS_USE_PAGING` (TLB/PLV backend) enabled, **an interpreter bug**
+  (a missed write check, a miscomputed pointer) makes the out-of-bounds access raise a
+  fault, which the trap path turns into a trap code — **the crash does not punch through
+  into the kernel**.
+* So the accurate statement is "the interpreter is a logical sandbox, the host wraps
+  another hardware window around it", not "isolation strength equals interpreter
+  correctness only": the former names the interpreter's responsibility, the latter
+  deletes the host's layer.
+* In builds with MPU/PAGING off only the semantic layer remains and it really does
+  degrade to a pure logical sandbox — that is an explicit Kconfig switch, not a hidden
+  default.
 
-Footprint (Cortex-M, see ark_vm `docs/体积与性能基线.md`): core **4.0 KB**,
-per-instance RAM **480 B** plus arena (20 KB default) and kernel stack (3 KB default).
+Footprint (Cortex-M, see ark_vm `docs/体积与性能基线.md`): core 4.0 KB in M2/M3; after
+M4 adds the Linux personality core is **7 088 B** (+2 892) and each `arkvm_vm` is
+**512 B** (+24), still plus arena (20 KB default) and kernel stack (3 KB default).
 
 ## 8. Disabled build stays unchanged (measurement basis)
 
@@ -264,7 +284,7 @@ would read "file not found" as "invalid argument".
 - a new `task_vmdemo` (priority 14, 8 KB stack) sleeps 2 s, then calls
   `arkrtos_arkvm_shell_cmd(3, {"vm","run","/mnt/ram/svc_demo.arkvm"})` — the **same** path
   as typing `vm run`, not a side door;
-- `[VM]` teardown now prints `[VM] stat insns=… ecalls=… traps=… blocks=… wakes=…`.
+- `[VM]` teardown now prints `[VM] stat abi=… insns=… ecalls=… traps=… blocks=… wakes=…`.
   `vm stat` needs the instance alive, but the demo exits immediately, so this line supplies
   the post-run picture.
 
@@ -284,7 +304,7 @@ not depend on a terminal.
 [event] wait=0 bits=1
 ... (25 lines, identical to ark_vm tests/golden/svc_demo.txt)
 [sync] mutex-destroy=0
-[VM] stat insns=36119 ecalls=69 traps=0 blocks=5 wakes=2
+[VM] stat abi=arkvm insns=36119 ecalls=69 traps=0 blocks=5 wakes=2
 [VM] exit 0
 ```
 
@@ -295,7 +315,7 @@ not depend on a terminal.
 [VMDEMO] boot self-test: vm run /mnt/ram/svc_demo.arkvm
 [VM] running /mnt/ram/svc_demo.arkvm as task 7, 12064 B image, 20480 B arena
 ... (the same 25 lines)
-[VM] stat insns=36119 ecalls=69 traps=0 blocks=5 wakes=2
+[VM] stat abi=arkvm insns=36119 ecalls=69 traps=0 blocks=5 wakes=2
 [VM] exit 0
 ```
 
@@ -329,3 +349,71 @@ with no flooding.
 | Console line atomicity | **pre-existing race, not introduced here**: when `arkrtos_console_lock()` spins past `ARKRTOS_CONSOLE_SPIN_LIMIT` it lets the write through (output is never dropped), so another context's log line can split a line in half. Under heavy machine load (full gate plus parallel sessions) the `linux-abi` gate occasionally reads `[sig] check 通过条数 30 != 31`; the same image passes 3/3 when run alone (all 31). Nothing is lost, the line is split. vmdemo only adds one more writer; the same image passing 3/3 alone shows it is not a guaranteed trigger |
 
 
+
+---
+
+## 11. M4b: `vm run --linux` (Linux personality wiring, 2026-12-04)
+
+### 11.1 How it is wired
+
+| Layer | Location | Note |
+|---|---|---|
+| Kernel side | `arkrtos_arkvm.c` | the slot gains one `abi` byte that is copied into `boot.abi`; **defaults to `ARKVM_ABI_ARKVM`**, and only an explicit `--linux` changes personality |
+| Command parsing | `arkvm_cmd_run()` | only `--linux` / `--` before the path are options; an unknown option prints `vm run: unknown option '<opt>'`; everything after the path is forwarded untouched |
+| Readings | `[VM] stat` and `vm stat` | both gained an `abi=arkvm|linux` column so the personality of a run is visible |
+| Example | `example/qemu_riscv32/arkvm/lx_demo.arkvm` | the container of ark_vm `tests/linux/uname01` (2 368 B, 2 240 B payload), **shared by the rv32 and LA64 targets** |
+
+The option order is deliberate: in `vm run --linux app.arkvm -v` the `-v` belongs to the
+application; to hand an application an argument literally named `--linux`, write
+`vm run -- app.arkvm --linux`.
+
+### 11.2 Readings on both targets
+
+`qemu_riscv32` (rv32imac), `USE_ARKVM=1`, boot self-test:
+
+```text
+[ARKVM] write lx_demo rc=0 bytes=2368
+[VMDEMO] boot self-test: vm run --linux /mnt/ram/lx_demo.arkvm
+[VM] running /mnt/ram/lx_demo.arkvm as task 9, 2240 B image, 20480 B arena
+ok   uname -> 0
+ok   sysname = Linux
+ok   machine = riscv32
+ok   uname(bad ptr) -> -EFAULT
+ok   getpid -> 1
+ok   gettid -> 1
+ok   set_tid_address -> 1
+ok   sched_yield -> 0
+ok   getcwd -> "/"
+ok   getcwd(1-byte buf) -> -ERANGE
+PASS uname01
+[VM] stat abi=linux insns=1762 ecalls=42 traps=0 blocks=0 wakes=0
+[VM] exit 0
+```
+
+The same container on `qemu_loongarch64` (lp64d):
+
+```text
+[VMDEMO] boot self-test: vm run --linux /mnt/ram/lx_demo.arkvm
+[VM] running /mnt/ram/lx_demo.arkvm as task 12, 2240 B image, 20480 B arena
+... (the same 11 lines)
+[VM] stat abi=linux insns=1762 ecalls=42 traps=0 blocks=0 wakes=0
+[VM] exit 0
+```
+
+Line-by-line `diff` between the two targets: **only the task id differs (9 vs 12), 0
+other lines**; `insns` and `ecalls` are bit-identical. The guest output is **byte for
+byte** identical to ark_vm's `tests/golden/linux/uname01.txt` (11 lines including
+`PASS uname01`).
+
+The self-test runs `lx_demo` before `svc_demo` on purpose: the former exits in one shot
+so the slot is free immediately, and the latter can then claim the single slot.
+
+### 11.3 Not tested and known
+
+| Item | Status |
+|---|---|
+| Interactive negative controls (`vm run --bogus`, `vm run --linux` without a path) | **not tested**: the QEMU UART FIFO is only 16 deep and piped input loses half of the characters (see §10.2), so the command never arrives intact. Both branches exist in code but have no run-time reading |
+| The `abi=` column of `vm stat` | **not captured separately**: the `[VM] stat` teardown line uses the same ternary, and both personalities already printed `abi=linux` / `abi=arkvm` |
+| Real musl static binaries | **still unsupported**: this tier is RV32I(+M) only; musl startup needs `sc.w.aqrl` (A extension) and C-extension decompression, which is a new criterion |
+| Real boards | **not tested**: no board at hand |
+| Application argument passthrough (`vm run --linux app a b`) | **not tested**: needs a guest that reads `argc`/`argv`, which this example does not |

@@ -5,17 +5,20 @@
 *
 *             shell 任务               VM 任务（内核任务，非特权由 Kconfig 决定）
 *             ----------               --------------------------------------
-*             vm run <path>  ──读文件──>  装载 .arkvm → 逐片 arkvm_run(4096)
+*             vm run [--linux] <path>
+*                            ──读文件──>  装载 .arkvm → 逐片 arkvm_run(4096)
 *             实例表 slot.state=RUN      每片返回后由节拍抢占，shell 照常可用
 *             vm kill  ──halt_image──>   任务被硬停；slot 由 kill 侧清
 *
 *          arena / 栈 / 镜像缓冲全是静态内存：这套端口的意义是"没有堆也能跑"，
 *          板上 RAM 不够就把 ARKRTOS_ARKVM_ARENA_BYTES 调小或直接关档。
 *
-*          隔离边界（必须写清楚，免得被当成硬件沙箱）：guest 只能碰 arena 里的
-*          base_va..base_va+size；越界由 core 的边界检查报 load-oob/store-oob。
-*          解释器自身没有内存错误时，guest 摸不到内核；有内存错误时，它和内核
-*          在同一个地址空间里 —— 所以这是逻辑沙箱，不是 MMU/MPU 级隔离。
+*          隔离边界（两层，都要写清楚）：guest 只能碰 arena 里的
+*          base_va..base_va+size，越界由 core 的边界检查报 load-oob/store-oob
+*          （语义层）；同时 arena 是静态数组，落在本任务的内存窗口里，打开
+*          ARKRTOS_USE_MPU（或 USE_PAGING）后由 MPU/PMP/TLB 把这层圈起来，
+*          解释器自己出内存错误时越界访问触发 fault，被 trap 收敛成 trap 码，
+*          不会穿透内核（硬件层）。两层都在，不是"只靠解释器"。
 *
 *          零改动纪律：整个文件包在 ARKRTOS_USE_ARKVM=1 里，关档时是空 TU。
 * @author xw
@@ -76,6 +79,7 @@ typedef struct {
     uint32 exit_code;
     uint8  faulted;
     uint8  boot_argc;
+    uint8  abi;                /* ARKVM_ABI_ARKVM（默认）/ ARKVM_ABI_LINUX */
     uint16 boot_off[ARKVM_ARG_MAX + 2u];
     char   path[ARKVM_PATH_MAX];
     char   boot_buf[ARKVM_ARG_BYTES];
@@ -488,6 +492,7 @@ static void arkvm_task(void)
 
     boot.argc       = (int)slot->boot_argc;
     boot.argv       = (slot->boot_argc != 0u) ? (const char *const *)argv : 0;
+    boot.abi        = (arkvm_u32)slot->abi;
     boot.stack_size = 0u;
     boot.guard_size = 0u;
     boot.wx_strict  = 0u;
@@ -533,7 +538,9 @@ static void arkvm_task(void)
      * 就退出，操作者往往来不及敲。把同一组读数在收尾处再打一行，读法与
      * `vm stat` 完全一致（blocks=服务回过几次 EAGAIN，wakes=等到资源的次数），
      * 只是补上"跑完之后的现场"。 */
-    ARKRTOS_CONSOLE_PRINTF("[VM] stat insns=%lu ecalls=%lu traps=%lu blocks=%lu wakes=%lu\n",
+    ARKRTOS_CONSOLE_PRINTF("[VM] stat abi=%s insns=%lu ecalls=%lu traps=%lu "
+                           "blocks=%lu wakes=%lu\n",
+                           (slot->abi == (uint8)ARKVM_ABI_LINUX) ? "linux" : "arkvm",
                            (unsigned long)slot->vm.st.insns,
                            (unsigned long)slot->vm.st.ecalls,
                            (unsigned long)slot->vm.st.traps,
@@ -576,7 +583,7 @@ static void arkvm_task(void)
 
 /* ---------------------------------------------------------------- 运行/停止 */
 
-static int32 arkvm_start(const char *path, int argc, char **argv)
+static int32 arkvm_start(const char *path, uint32 abi, int argc, char **argv)
 {
     arkrtos_arkvm_slot_t *slot = 0;
     uint32 irq;
@@ -615,6 +622,7 @@ static int32 arkvm_start(const char *path, int argc, char **argv)
     slot->faulted   = 0u;
     slot->exit_code = 0u;
     slot->image_len = 0u;
+    slot->abi       = (uint8)abi;
     for(i = 0u; (i + 1u < ARKVM_PATH_MAX) && (path[i] != '\0'); i++)
     {
         slot->path[i] = path[i];
@@ -746,18 +754,38 @@ static int32 arkvm_stop(arkrtos_arkvm_slot_t *slot)
 static int arkvm_cmd_run(int argc, char *argv[])
 {
     static char path[ARKVM_PATH_MAX];
+    uint32 abi = ARKVM_ABI_ARKVM;
+    int i = 2;
 
-    if(argc < 3)
+    /* 选项只允许出现在路径之前，用 "--" 收尾；第一个非选项就是路径，
+     * 之后的全部原样当应用参数（应用自己的 -x 不会被这里吃掉）。 */
+    while((i < argc) && (argv[i][0] == '-'))
     {
-        ARKRTOS_CONSOLE_PRINTF("usage: vm run <path.arkvm> [args...]\n");
+        if(arkvm_str_eq(argv[i], "--linux"))
+        {
+            abi = ARKVM_ABI_LINUX;
+            i++;
+            continue;
+        }
+        if(arkvm_str_eq(argv[i], "--"))
+        {
+            i++;
+            break;
+        }
+        ARKRTOS_CONSOLE_PRINTF("vm run: unknown option '%s'\n", argv[i]);
         return 1;
     }
-    if(arkvm_resolve(argv[2], path, (uint32)sizeof(path)) != 0)
+    if(i >= argc)
     {
-        ARKRTOS_CONSOLE_PRINTF("vm run: %s: path too long\n", argv[2]);
+        ARKRTOS_CONSOLE_PRINTF("usage: vm run [--linux] <path.arkvm> [args...]\n");
         return 1;
     }
-    return (arkvm_start(path, argc - 2, &argv[2]) == 0) ? 0 : 1;
+    if(arkvm_resolve(argv[i], path, (uint32)sizeof(path)) != 0)
+    {
+        ARKRTOS_CONSOLE_PRINTF("vm run: %s: path too long\n", argv[i]);
+        return 1;
+    }
+    return (arkvm_start(path, abi, argc - i, &argv[i]) == 0) ? 0 : 1;
 }
 
 static int arkvm_cmd_list(void)
@@ -834,9 +862,10 @@ static int arkvm_cmd_stat(void)
     /* blocks/wakes 是 M3 阻塞语义的两个读数：blocks = 服务回过几次 EAGAIN
      * （每次都让出过 CPU），wakes = 其中最终等到资源的次数。
      * 前者涨而后者不涨 = 一直在等；两者都涨 = 真的等到过。 */
-    ARKRTOS_CONSOLE_PRINTF("  %s: task %d insns=%lu loads=%lu stores=%lu "
+    ARKRTOS_CONSOLE_PRINTF("  %s: task %d abi=%s insns=%lu loads=%lu stores=%lu "
                            "ecalls=%lu traps=%lu blocks=%lu wakes=%lu\n",
                            slot->path, (int)slot->task_id,
+                           (slot->abi == (uint8)ARKVM_ABI_LINUX) ? "linux" : "arkvm",
                            (unsigned long)slot->vm.st.insns,
                            (unsigned long)slot->vm.st.loads,
                            (unsigned long)slot->vm.st.stores,
@@ -851,7 +880,8 @@ int arkrtos_arkvm_shell_cmd(int argc, char *argv[])
 {
     if(argc < 2)
     {
-        ARKRTOS_CONSOLE_PRINTF("usage: vm run <path> [args] | vm list | vm kill [n] | vm stat\n");
+        ARKRTOS_CONSOLE_PRINTF("usage: vm run [--linux] <path> [args] | vm list "
+                               "| vm kill [n] | vm stat\n");
         return 1;
     }
     if(arkvm_str_eq(argv[1], "run"))  { return arkvm_cmd_run(argc, argv); }

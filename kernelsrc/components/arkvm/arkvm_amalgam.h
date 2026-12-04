@@ -487,6 +487,13 @@ typedef struct arkvm_port {
     arkvm_u32 (*rng)(void *ctx);
 } arkvm_port_t;
 
+/* ---------------------------------------------------------------- 人格 */
+
+/** @brief arkvm 自有 ABI（默认）：a7 = 0x00..0x3F 的服务号 */
+#define ARKVM_ABI_ARKVM 0u
+/** @brief rv32 Linux 人格：a7 = asm-generic 号（见 core/arkvm_linux.h、docs/linux-abi子集.md） */
+#define ARKVM_ABI_LINUX 1u
+
 /* ---------------------------------------------------------------- 可执行段（W^X） */
 
 #define ARKVM_MAX_EXEC_SEG  8
@@ -553,6 +560,13 @@ typedef struct arkvm_vm {
     arkvm_u8  blocked;        /**< 上一次服务调用返回 -EAGAIN（等待中） */
     arkvm_u8  wx_strict;
     arkvm_u8  strict_align;   /**< 1 = 非对齐访存报陷阱（默认 0：软件模拟） */
+
+    /* Linux 人格（ARKVM_ABI_LINUX 才用；默认 ABI 下全部保持 0/不变） */
+    arkvm_u32 abi;            /**< ARKVM_ABI_* */
+    arkvm_u32 mmap_top;       /**< mmap 向下分配的当前顶（guest VA） */
+    arkvm_u16 lx_nosys_nr[3]; /**< 未支持号：首次出现的号（rv32 号最大 278，u16 够） */
+    arkvm_u16 lx_nosys_cnt[3];/**< 未支持号：次数（饱和在 65535） */
+    arkvm_u32 lx_nosys_total; /**< 未支持调用总次数（含没槽位可记的号） */
 } arkvm_vm;
 
 /**
@@ -567,6 +581,7 @@ typedef struct arkvm_boot {
     arkvm_u32 wx_strict;      /**< 1 = 取指必须落在 PT_LOAD 可执行段 */
     arkvm_u32 base_va;        /**< arena 起始 guest VA；0 = 默认 0x00010000
                                    （跑 riscv-tests 这类链接在 0x80000000 的映像时用） */
+    arkvm_u32 abi;            /**< ARKVM_ABI_ARKVM（0，默认）/ ARKVM_ABI_LINUX（1） */
 } arkvm_boot_t;
 
 /* ---------------------------------------------------------------- 接口 */
@@ -678,12 +693,185 @@ int arkvm_step_impl(arkvm_vm *vm);
 /** @brief ecall 分发；返回 ARKVM_OK / EXIT / TRAP */
 int arkvm_syscall(arkvm_vm *vm);
 
+/** @brief Linux 人格的 ecall 分发（a7 = asm-generic 号）；返回 ARKVM_OK/EXIT */
+int arkvm_linux_syscall(arkvm_vm *vm);
+
 /* ---------------------------------------------------------------- 工具 */
 
 arkvm_u32 arkvm_crc32(const void *buf, arkvm_u32 len);
 arkvm_u32 arkvm_strnlen_local(const char *s, arkvm_u32 max);
 
 #endif /* ARKVM_INTERNAL_H */
+
+/* ===== core/arkvm_linux.h ===== */
+/**
+* @file arkvm_linux.h
+* @brief rv32 Linux 人格的号表与结构布局（asm-generic，与 Ark RTOS 同源）
+* @details 号表口径：`asm-generic/unistd.h`（RISC-V / LoongArch / ARM64 共用）。
+*          这里只抄本档真正兑现的那批号，外加 §3 明确不做的号——**抄号不抄语义**，
+*          语义以 docs/linux-abi子集.md §2/§4 为准。
+*
+*          rv32 的特殊之处（与 rv64 不同，抄号时最容易错的一处）：
+*            - `mmap` 是 222（asm-generic 的 `__NR_mmap2`），offset 以 4096 字节为单位；
+*            - `fstat` 是 80、`newfstatat` 是 79，共用一份 80 字节的 `struct stat`；
+*            - 没有 `__NR_open`（56 直接是 openat），也没有单独的 `__NR_stat`。
+* @author xw
+*/
+#ifndef ARKVM_LINUX_H
+#define ARKVM_LINUX_H
+
+/* ---------------------------------------------------------------- 号表 */
+
+#define LX_NR_GETCWD            17u
+#define LX_NR_DUP               23u
+#define LX_NR_FCNTL             25u
+#define LX_NR_IOCTL             29u
+#define LX_NR_MKDIRAT           34u
+#define LX_NR_UNLINKAT          35u
+#define LX_NR_OPENAT            56u
+#define LX_NR_CLOSE             57u
+#define LX_NR_LSEEK             62u
+#define LX_NR_READ              63u
+#define LX_NR_WRITE             64u
+#define LX_NR_READV             65u
+#define LX_NR_WRITEV            66u
+#define LX_NR_NEWFSTATAT        79u
+#define LX_NR_FSTAT             80u
+#define LX_NR_EXIT              93u
+#define LX_NR_EXIT_GROUP        94u
+#define LX_NR_SET_TID_ADDRESS   96u
+#define LX_NR_NANOSLEEP         101u
+#define LX_NR_CLOCK_GETTIME     113u
+#define LX_NR_SCHED_YIELD       124u
+#define LX_NR_RT_SIGACTION      134u
+#define LX_NR_RT_SIGPROCMASK    135u
+#define LX_NR_UNAME             160u
+#define LX_NR_GETTIMEOFDAY      169u
+#define LX_NR_GETPID            172u
+#define LX_NR_GETPPID           173u
+#define LX_NR_GETUID            174u
+#define LX_NR_GETEUID           175u
+#define LX_NR_GETGID            176u
+#define LX_NR_GETEGID           177u
+#define LX_NR_GETTID            178u
+#define LX_NR_BRK               214u
+#define LX_NR_MUNMAP            215u
+#define LX_NR_MMAP              222u
+#define LX_NR_MPROTECT          226u
+#define LX_NR_RISCV_FLUSH_ICACHE 259u
+#define LX_NR_PRLIMIT64         261u
+#define LX_NR_GETRANDOM         278u
+
+/* 明确不做（第一次调用回 -ENOSYS 并记账） */
+#define LX_NR_CLONE             220u
+#define LX_NR_FUTEX             98u
+#define LX_NR_EXECVE            221u
+#define LX_NR_RT_SIGRETURN      139u
+
+/* ---------------------------------------------------------------- errno（Linux 原值） */
+
+#define LX_EPERM                1
+#define LX_ENOENT               2
+#define LX_EIO                  5
+#define LX_EBADF                9
+#define LX_EAGAIN               11
+#define LX_ENOMEM               12
+#define LX_EFAULT               14
+#define LX_EEXIST               17
+#define LX_ENODEV               19
+#define LX_ENOTDIR              20
+#define LX_EISDIR               21
+#define LX_EINVAL               22
+#define LX_ENOTTY               25
+#define LX_ERANGE               34
+#define LX_ENOSYS               38
+#define LX_ENOTEMPTY            39
+#define LX_EOPNOTSUPP           95
+
+/* ---------------------------------------------------------------- open / mmap / clock */
+
+#define LX_O_RDONLY             0x0000u
+#define LX_O_WRONLY             0x0001u
+#define LX_O_RDWR               0x0002u
+#define LX_O_CREAT              0x0040u
+#define LX_O_EXCL               0x0080u
+#define LX_O_TRUNC              0x0200u
+#define LX_O_APPEND             0x0400u
+#define LX_O_NONBLOCK           0x0800u
+#define LX_O_DIRECTORY          0x0020000u
+#define LX_O_CLOEXEC            0x0080000u
+
+#define LX_PROT_READ            0x1u
+#define LX_PROT_WRITE           0x2u
+#define LX_MAP_PRIVATE          0x02u
+#define LX_MAP_FIXED            0x10u
+#define LX_MAP_ANONYMOUS        0x20u
+
+#define LX_CLOCK_REALTIME       0u
+#define LX_CLOCK_MONOTONIC      1u
+#define LX_CLOCK_MONOTONIC_RAW  4u
+#define LX_CLOCK_BOOTTIME       7u
+
+#define LX_TIOCGWINSZ           0x5413u
+#define LX_FIONBIO              0x5421u
+
+#define LX_AT_FDCWD             (-100)
+
+/* ---------------------------------------------------------------- 结构布局（rv32） */
+
+/** @brief `struct utsname`：6 个 65 字节字段，共 390 字节 */
+#define LX_UTS_LEN              65u
+#define LX_UTS_SIZE             390u
+
+/** @brief `struct timespec` / `struct timeval`（rv32：两个 32 位） */
+#define LX_TIMESPEC_SIZE        8u
+#define LX_TIMEVAL_SIZE         8u
+
+/** @brief `struct iovec`（rv32：base/len 各 4 字节） */
+#define LX_IOV_SIZE             8u
+#define LX_IOV_MAX              8u
+#define LX_IOV_TOTAL_MAX        4096u   /* 单次 readv/writev 的总长上限（docs §2） */
+
+/** @brief `struct winsize`：rows/cols/xpixel/ypixel */
+#define LX_WINSIZE_SIZE         8u
+
+/**
+* @brief rv32 `struct stat` 的字节偏移（asm-generic，32 位，共 80 字节）
+* @note 只写 musl 真会读的那几个字段：模式、长度、时间戳与 inode。
+*       其余槽位填 0——比猜测"内核会填什么"更安全。
+*/
+#define LX_ST_DEV               0u
+#define LX_ST_INO               4u
+#define LX_ST_MODE              8u
+#define LX_ST_NLINK             12u
+#define LX_ST_UID               16u
+#define LX_ST_GID               20u
+#define LX_ST_RDEV              24u
+#define LX_ST_SIZE              32u
+#define LX_ST_BLKSIZE           36u
+#define LX_ST_BLOCKS            40u
+#define LX_ST_ATIME             44u
+#define LX_ST_ATIME_NSEC        48u
+#define LX_ST_MTIME             52u
+#define LX_ST_MTIME_NSEC        56u
+#define LX_ST_CTIME             60u
+#define LX_ST_CTIME_NSEC        64u
+#define LX_ST_SIZE_BYTES        80u
+
+/** @brief `struct rlimit64`：cur/max 各 8 字节 */
+#define LX_RLIMIT64_SIZE        16u
+#define LX_RLIMIT_STACK         3u
+
+#define LX_S_IFREG              0x8000u
+#define LX_S_IFDIR              0x4000u
+#define LX_S_IFCHR              0x2000u
+
+/* ---------------------------------------------------------------- 未支持号记账 */
+
+/** @brief 只记前 8 个不同的未支持号，够看"真二进制最想要什么" */
+#define LX_NOSYS_SLOTS          3u
+
+#endif /* ARKVM_LINUX_H */
 
 /* ===== svc/arkvm_svc_hub.h ===== */
 /**
