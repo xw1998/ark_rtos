@@ -126,6 +126,31 @@ def check_source():
           "示例里六组读写数的打印标记都在（节拍/切换/信号量/阻塞唤醒/存储栈/Shell）",
           "示例里少了读数标记：%r（少了哪组就是悄悄删考题）" % (missing,))
 
+    # 2026-12-03：就地切换路径的关中断掩码必须是 0x4（CRMD.IE 是 bit2）。
+    # 写成 1 只清 CRMD.PLV[0]，等于**根本没关中断**：is_switching 决定切给谁
+    # 与 activate 真正切换之间、以及随后的帧恢复序列都能被 2 kHz 节拍打断，
+    # 目标在此期间自行阻塞后仍被强行置 RUNNING，切出即 READY 孤儿
+    # （见 docs/QEMU模拟器移植与验证.md 6.1.7）。la64 同位置一直是 0x4。
+    ctx = read_text(os.path.join(ROOT, "kernelsrc/port/loongarch/la32/arkrtos_context.S"))
+    mask_ok = re.search(r"ori\s+\$t1,\s*\$zero,\s*0x4\b[^\n]*\r?\n\s*"
+                        r"csrxchg\s+\$zero,\s*\$t1,\s*0x0", ctx) is not None
+    mask_bad = re.search(r"ori\s+\$t1,\s*\$zero,\s*1\b[^\n]*\r?\n\s*"
+                         r"csrxchg\s+\$zero,\s*\$t1,\s*0x0", ctx) is not None
+    check("switch-ie-mask",
+          mask_ok and not mask_bad,
+          "就地切换路径的关中断掩码是 0x4（CRMD.IE）：决定与切换之间不会被节拍重排",
+          "就地切换路径的关中断掩码不是 0x4（写成 1 只清 PLV[0]）——会重新引入"
+          "READY 孤儿与恢复序列被节拍打断的间歇停机")
+
+    # 与掩码配套的第二道闸：activate 只接受 READY/RUNNING 的目标。
+    task_src = read_text(os.path.join(ROOT, "kernelsrc/src/arkrtos_task.c"))
+    check("activate-state-gate",
+          "arkrtos_sched_stale_cnt++" in task_src and
+          "arkrtos_sched_stale_id = (uint32)new_task;" in task_src,
+          "arkrtos_sched_activate 在切换前校验目标状态（WAIT/INVALID 拒绝并计数）",
+          "arkrtos_sched_activate 的目标状态闸门不见了——过期切换号会直接把"
+          "已阻塞任务推上 CPU，切出即成孤儿")
+
 
 # ------------------------------------------------------------ B. 解析器自检
 

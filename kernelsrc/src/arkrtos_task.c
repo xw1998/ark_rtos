@@ -2956,6 +2956,9 @@ unsigned long arkrtos_hardfault_handler(void)
  * 调度入口处也要写它们，这里前向声明（同文件内的全局对象）。 */
 extern volatile uint32 arkrtos_ready_heal_cnt;
 extern volatile uint32 arkrtos_ready_heal_head;
+extern volatile uint32 arkrtos_sched_stale_cnt;
+extern volatile uint32 arkrtos_sched_stale_id;
+extern volatile uint32 arkrtos_sched_stale_st;
 extern volatile uint32 arkrtos_sched_probe_pos;
 
 int32 arkrtos_sched_is_switching(void)
@@ -3232,6 +3235,32 @@ unsigned long arkrtos_sched_activate(int32 new_task, unsigned long old_psp)
         return 0;
     }
 
+    /* 目标状态闸门（2026-12-03）：切换号是「决定」的产物，而决定与真正
+     * 切换之间若被异常/中断重排（本目标上的根因是 LA32 就地切换路径的关
+     * 中断掩码写成了 1，只清 CRMD.PLV[0]，已修），这个号就已经过期：目标
+     * 可能在此期间自行阻塞（status=WAIT）并被摘出就绪链。照旧强行置
+     * RUNNING 会让它切出时变成 status=READY 且 ready_next=NIL 的孤儿 ——
+     * 位图里早已没有它，从此再也调度不到，系统只剩 idle 与 shell 在跑
+     * （2026-12-03 在 LA32 上 1 ms 加压复现；修后 16 lane × 60 s 零命中）。
+     * 这里守住唯一合法前提：目标要么在就绪链上（READY），要么就是当前任务
+     * （RUNNING）；否则拒绝本次切换（返回 0 = 调用方保持当前帧），由下一个
+     * 节拍重新决策。计数恒为 0 是健康不变量；非 0 说明还有重排窗口，
+     * 现场留在 arkrtos_sched_stale_* 里（非 static，可从 QEMU monitor 读）。
+     * 与上面越界号的「拒绝但不切换」同一取舍：宁可晚一拍，不可把不可运行
+     * 的任务推上 CPU。 */
+    if((new_task > 0) && (new_task <= (int32)arkrtos_task_count))
+    {
+        uint32 nst = (uint32)arkrtos_task_table[new_task - 1].status;
+
+        if((nst != (uint32)ARKRTOS_TASK_READY) && (nst != (uint32)ARKRTOS_TASK_RUNNING))
+        {
+            arkrtos_sched_stale_cnt++;
+            arkrtos_sched_stale_id = (uint32)new_task;
+            arkrtos_sched_stale_st = nst;
+            return 0;
+        }
+    }
+
     ARKRTOS_SCHED_STAT_BEGIN();
 
     if(arkrtos_current_task_id == 0)
@@ -3481,6 +3510,13 @@ volatile uint32 arkrtos_ready_heal_bit  = 0u;
 volatile uint32 arkrtos_ready_heal_head = 0u;
 volatile uint32 arkrtos_ready_heal_map[8];
 volatile uint32 arkrtos_ready_heal_total = 0u;
+
+/* 「过期切换号」拦截计数（见 arkrtos_sched_activate 内的目标状态闸门）。
+ * 健康系统恒为 0。非 static 便于从 QEMU monitor / nm 直接读，
+ * 与上面 ready_heal 一组同一取舍。 */
+volatile uint32 arkrtos_sched_stale_cnt = 0u;
+volatile uint32 arkrtos_sched_stale_id  = 0u;
+volatile uint32 arkrtos_sched_stale_st  = 0u;
 
 static void arkrtos_ready_heal(uint32 w, uint32 b, uint32 head)
 {

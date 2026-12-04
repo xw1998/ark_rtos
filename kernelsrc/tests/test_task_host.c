@@ -74,6 +74,9 @@ extern volatile uint32 arkrtos_sched_probe[6u * 16u];
 extern volatile uint32 arkrtos_sched_probe_pos;
 extern volatile uint32 arkrtos_ready_heal_cnt;
 extern volatile uint32 arkrtos_ready_heal_head;
+extern volatile uint32 arkrtos_sched_stale_cnt;
+extern volatile uint32 arkrtos_sched_stale_id;
+extern volatile uint32 arkrtos_sched_stale_st;
 extern volatile uint8  arkrtos_dbg_wake_last[ARKRTOS_TASK_MAX_NUM];
 extern volatile uint8  arkrtos_dbg_wake_hits[ARKRTOS_TASK_MAX_NUM];
 extern uint32 arkrtos_kernel_ushell_active;
@@ -1763,6 +1766,48 @@ static void test_sched_activate(void)
     ck_u32(arkrtos_ready_heal_cnt, 1u, "the refusal is counted");
     ck_u32((uint32)arkrtos_sched_activate(99, 0x100u), 0u,
            "a task id past task_count is refused");
+
+    /* 过期切换号：目标已阻塞（WAIT / INVALID）时拒绝切换并计数。
+     *
+     * 现场是「决定与切换之间被节拍重排」（LA32 就地切换路径关中断掩码写错，
+     * 见 docs/QEMU模拟器移植与验证.md §6.1.7）：号还是旧的，目标已经不在就绪
+     * 链上。这里钉住的是**不**把它强行置 RUNNING，而是返回 0 —— 调用方保持
+     * 当前帧，由下一个节拍重新决策；也钉住正常 READY 路径不被闸门误挡。 */
+    reset_all();
+    (void)make_task(5u, 0u);      /* 1 */
+    (void)make_task(5u, 0u);      /* 2 */
+    (void)make_task(5u, 0u);      /* 3 */
+    use_task(1);
+    arkrtos_task_table[0].status = ARKRTOS_TASK_RUNNING;
+    arkrtos_task_table[1].status = ARKRTOS_TASK_WAIT;
+    arkrtos_sched_stale_cnt = 0u;
+    arkrtos_sched_stale_id  = 0u;
+    arkrtos_sched_stale_st  = 0u;
+    ck_u32((uint32)arkrtos_sched_activate(2, 0x3000u), 0u,
+           "a stale id pointing at a blocked task is refused");
+    ck_u32(arkrtos_sched_stale_cnt, 1u, "the refusal is counted");
+    ck_u32(arkrtos_sched_stale_id, 2u, "the refused id is recorded");
+    ck_u32(arkrtos_sched_stale_st, (uint32)ARKRTOS_TASK_WAIT,
+           "the target status is recorded");
+    ck_i32((int)arkrtos_task_table[1].status, ARKRTOS_TASK_WAIT,
+           "the blocked target is not forced RUNNING");
+    ck_i32(arkrtos_current_task_id, 1, "the caller keeps its frame");
+    ck_i32((int)arkrtos_task_table[0].status, ARKRTOS_TASK_RUNNING,
+           "the outgoing task stays RUNNING (no half switch)");
+
+    /* INVALID 同样拒绝：已退出/已摘除的任务不能被推上 CPU */
+    arkrtos_task_table[1].status = ARKRTOS_TASK_INVALID;
+    ck_u32((uint32)arkrtos_sched_activate(2, 0x3000u), 0u,
+           "an invalid target is refused too");
+    ck_u32(arkrtos_sched_stale_cnt, 2u, "and it is counted as well");
+
+    /* READY 正常通过：闸门不许把正常切换一起挡掉 */
+    arkrtos_task_table[1].status = ARKRTOS_TASK_READY;
+    ck_u32((uint32)arkrtos_sched_activate(2, 0x3000u),
+           (uint32)arkrtos_task_table[1].stack_ptr,
+           "a READY target still switches normally");
+    ck_u32(arkrtos_sched_stale_cnt, 2u,
+           "a normal switch does not touch the stale counter");
 }
 
 /* ------------------------------------------------------------------

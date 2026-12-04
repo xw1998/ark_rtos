@@ -218,7 +218,17 @@ arkrtos_port_switch_task_inline:
      * 返回后 ertn 于是落进恢复序列中间，带着半套寄存器继续跑，最终跳到
      * 非法地址（实测表现为 ld.d 拿一个代码地址当帧指针、撞 ADEM 停机）。
      * 关中断不影响语义：ertn 会按 PRMD.PIE（上面已从 CRMD 存好）恢复 IE。 */
-    ori     $t1, $zero, 1
+    /* **掩码必须是 0x4，不是 1。** csrxchg 的掩码取 rj：`1` 只清 CRMD.PLV[0]，
+     * CRMD.IE（bit2）原样保留 —— 这一段于是根本没关中断。2026-12-03 定案：
+     * 正因如此，is_switching 决定切给谁与 activate 真正切换之间、以及下面的
+     * 帧恢复序列，都能被 2000 Hz 节拍打断；嵌套 trap 的出口又自己切一次，
+     * 把决定改写成 idle，外层再拿早已过期的 next 去 activate，于是把已经
+     * 阻塞（WAIT、ready_next=NIL）的任务强行置 RUNNING，切出时成了再也
+     * 调度不到的 READY 孤儿（现场见 docs/QEMU模拟器移植与验证.md 6.1.6）。
+     * 恢复序列被节拍打断还会让硬件改写 ERA/PRMD，ertn 落进恢复中段、
+     * 逐轮把帧读成垃圾 —— 同一根因的另一面。
+     * la64 同位置一直是 `ori $t1,$zero,0x4`，la32 这处是移植笔误。 */
+    ori     $t1, $zero, 0x4         /* CRMD.IE 是 bit2 */
     csrxchg $zero, $t1, 0x0
 
     move    $a0, $s0

@@ -268,6 +268,7 @@ text 54536 / data 80 / bss 18032
 - **Erratum 2026-11-16**: the `utest` criterion used to be a false green (`0 matched, 0 passed, 0 failed`).
 - **Erratum 2026-11-18**: the `stack` criterion was hard-coded at `5 task(s)`. The example later registered ELF/MOD demo tasks, the count became 9, and the script had been failing for a reason unrelated to the object under test. Replaced by three criteria that do not grow with the example: count >= 5, `stack` count == `ps` PID rows (two independent views disagreeing means one of them is inventing numbers), plus `0 unmeasured` and `0 at/over 90%`. Current reading `9 task(s)`, script PASS again.
 - §6.1.6: the LA32 port missed that same gate; unfixed it printed `ecode=0x0d` (INE) after ~4k rounds of the 1 ms SVC stress, fixed runs were clean over ~155k rounds (see §6.1.6).
+- §6.1.7: the freeze that §6.1.6 left open was the in-place switch path masking out `CRMD.PLV` instead of `CRMD.IE` (mask `1` vs `0x4`), letting the tick reorder "decide" and "switch" and turning a blocked task into a READY orphan; mask fixed, plus a target-state gate in `activate`; 8 lanes x 900 s = 2 376 414 rounds with zero orphans, zero FATAL and all counters 0 (see §6.1.7).
 - §5.11.3, the third silent wrong answer: enabling interrupts inside the exception path left `s_in_trap` permanently off by 1, so `d_tick=0` while SVC lagged 500 ms. Fix: `enable_irq` returns immediately when `s_in_trap != 0`. Before the fix, 6 of 14 runs showed it; after, 0 of 18.
 
 ### 5.12 PLV3 + static TLB
@@ -3710,11 +3711,14 @@ from rare into routine:
 That is roughly 155k clean rounds after the fix, against a defect that reproduced within a few thousand rounds in the same
 stress configuration before the fix.
 
-**Open observation (not closed, stated plainly)**: in the 1 ms stress run, 1 of the 8 fixed
-instances froze just as the shell started (`tick` stuck at 29, no output for 150 s, no FATAL).
-The shipping 500 ms configuration (4 instances × 200 s) and the 20 s gate never reproduced it. The
-current reading is that it is a separate, still-unlocated issue on the artificial "1 ms period plus
-shell start" path; this subsection does not count it as fixed.
+**Open observation (closed on 2026-12-03)**: in the 1 ms stress run, 1 of the 8 fixed instances
+froze just as the shell started (`tick` stuck at 29, no output for 150 s, no FATAL). The shipping
+500 ms configuration (4 instances × 200 s) and the 20 s gate never reproduced it. It was then read
+as a separate issue on the artificial "1 ms period plus shell start" path; **this round located and
+fixed it**. The real root cause is the interrupt-disable `csrxchg` mask on the in-place switch path
+being `1` (clearing `CRMD.PLV[0]` while leaving `IE` open), so the tick could reorder between the
+decision and the switch, an already-blocked task was forced `RUNNING`, and it became a READY orphan
+on its next switch-out. Sample, mechanism and post-fix readings are in §6.1.7.
 
 **Example change**: `task_a()` in `example/qemu_loongarch32/main.c` now calls
 `arkrtos_task_wait(500u)` instead of `arkrtos_task_wait_internal(500u)`. Two reasons: the file
@@ -3722,6 +3726,100 @@ header already claimed the blocking path goes through `arkrtos_task_wait()` / sy
 now matches its own documentation; and only the SVC blocking path keeps the gate covering
 "interrupt enabled inside a trap" — an uncovered path is a path nobody can promise stays fixed.
 Gate readings are unchanged (`d_tick=1000`, `d_ms=500`, `ms_svc=500`, `LA32-MCU-GATE OK`).
+
+### 6.1.7 The in-place switch path masked out CRMD.PLV instead of CRMD.IE: READY orphans and the "freeze at shell start" (2026-12-03)
+
+§6.1.6 left an open observation: in the 1 ms stress run one of eight instances froze just as the
+shell started (`tick` stuck at 29, no output for 150 s, no FATAL). This round traced it to the root
+and fixed it. It is not a leftover of the §6.1.6 gate; it is a separate, better-hidden port typo on
+the in-place switch path in `arkrtos_context.S`, and it also explains the family of
+`sp=0x1fe2d000` (device window) FATALs seen in the 500 us stress runs.
+
+**Symptom**: the frozen instance's serial output stops at or after the shell banner, `tick` no longer
+advances, there is no FATAL and no exception frame, HMP shows the CPU still spinning in idle with
+`CRMD.IE=1`, and the ready chain holds only idle and shell. The system did not crash; it **lost a
+task**.
+
+**Evidence chain** (each step eliminates one possibility):
+
+1. First rule out a leftover of the §6.1.6 gate: `s_in_trap` reads 0 on the frozen instance and the
+   tick keeps arriving; `tick` is frozen because there is no task left to switch to, not because
+   interrupts are off.
+2. The event ring cannot be used as evidence: it is written inside a critical section that only
+   clears `IE`, which does not stop nested exceptions, so the ring itself tears. Replaced by
+   **decision-point counters**: the id `activate` actually received versus the id `is_switching`
+   last recorded (recorded as `stale`), plus the target task's `status` at `activate` time
+   (recorded as `actbad`).
+3. Readings on a hit: `stale=1`, `actbad=1` (target `status=WAIT`), `ra=0x238968`. `0x238968` is the
+   return address of `bl arkrtos_sched_is_switching` inside `la_switch_inline` (the function starts
+   at `0x238910`), not the `la_trap_c` exit (`0x238cb8`) — so the stale id came from the
+   **in-place switch path**, not from an exception exit.
+4. The same sample has `crmd=0x0c`: `IE` (bit 2) is 1, while this code is supposed to disable
+   interrupts. The instructions there are `ori $t1,$zero,1` followed by `csrxchg $zero,$t1,0x0`.
+   `csrxchg` takes its mask from `rj`, and `1` only clears `CRMD.PLV[0]`; bit 2 is untouched. la64
+   has always been `ori $t1,$zero,0x4` at the same place. **This is an la32 port typo.**
+
+**Mechanism** (one root cause, two windows):
+
+- **Window one: between deciding and switching.** `la_switch_inline` first calls `is_switching` to
+  record "who to switch to", then a few instructions later calls `activate` to actually switch.
+  With `IE` open, the 2 kHz tick can land between the two: the nested trap's exit runs
+  `is_switching` again and rewrites `g_la_last_next` to idle (0); the outer frame then calls
+  `activate` with the **stale** `next=1`. By then target task A has blocked on its own `wait()` and
+  was unlinked from the ready chain (`ready_next=NIL`); `activate` ignores the status and sets it
+  `RUNNING`, so A's next switch-out leaves it `status=READY` with `ready_next=NIL` — an **orphan**
+  that is not in the bitmap and can never be scheduled. What remains is idle plus shell (blocked
+  reading the UART), i.e. the freeze.
+- **Window two: the frame-restore sequence after `activate` returns.** Those `ld.d`s also run with
+  interrupts open. A tick there rewrites `ERA`/`PRMD` (hardware writes them on trap entry and
+  restores `IE` from `PRMD.PIE` on exit), so `ertn` lands in the middle of the restore sequence,
+  continues with half a register set and reads the frame as garbage. This is the **same defect
+  shape** as the family behind the la64 §5.13.4 closure (cross-reference: the SMP row of
+  `docs/欠账盘点.md`, where changing the la64 mask to `0x4` gave 0/48 fatal). On LA32 it is the
+  `sp=0x1fe2d000` (device window) FATAL family from the 500 us stress runs.
+
+**Fix** (two parts; the second is a defence, not a substitute):
+
+1. Change the mask to `0x4`: `ori $t1,$zero,0x4` / `csrxchg $zero,$t1,0x0`, verbatim as la64.
+   Disabling interrupts changes nothing semantically: `ertn` restores `IE` from `PRMD.PIE`, which
+   was saved from `CRMD` before this section.
+2. Add a **target-state gate** at the top of `arkrtos_sched_activate()`: for an id in
+   1..task_count, `status` must be `READY` or `RUNNING`; otherwise bump
+   `arkrtos_sched_stale_cnt`, record `arkrtos_sched_stale_id/_st` and `return 0` (the caller keeps
+   its current frame and the next tick decides again). Same trade-off as the existing out-of-range
+   rejection: **better one tick late than pushing a non-runnable task onto the CPU** — the stale id
+   may refer to a task that blocked on purpose, and forcing it to run would break its own wait
+   semantics. The three counters are non-static and readable from the QEMU monitor; being zero is
+   the health invariant.
+
+**Readings** (`-M ls3a5k32 -m 128M`, DIAG build, example pressed to `arkrtos_task_wait(1u)`, i.e.
+1 ms SVC blocking; exposure counted in lane-seconds):
+
+| Build | Configuration | Readings |
+| --- | --- | --- |
+| Before (only the §6.1.6 gate) | 16 lanes x 12-15 s | 1-2 READY orphan/freeze hits per lane (`stale=1`, `actbad=1`, `ra=0x238968`, `crmd=0x0c`) |
+| Mask only | 16 lanes x 60 s = 960 lane-s | zero ORPHAN, zero FATAL; `g_la_stale_cnt` / `g_la_actbad_cnt` / `g_la_badnext_cnt` / `g_la_orphan_cnt` all 0; 11k-61k rounds per lane |
+| Mask + state gate | 8 lanes x 900 s = 7200 lane-s | **zero ORPHAN, zero FATAL**; all six counters (including `arkrtos_sched_stale_cnt`) 0; 283 690-312 539 rounds per lane, 2 376 414 rounds total, `d_tick` all 2/3 |
+
+The gate pins two things (`tools/la32_mcu_gate.py`, `--source-only` 15 passed / 0 failed):
+
+- `switch-ie-mask`: the in-place switch path must contain `ori $t1,$zero,0x4` immediately followed
+  by `csrxchg $zero,$t1,0x0`, and must **not** contain the mask-`1` variant;
+- `activate-state-gate`: `arkrtos_sched_activate` must contain `arkrtos_sched_stale_cnt++` and
+  `arkrtos_sched_stale_id = (uint32)new_task;`.
+
+**Criterion correction**: `d_tick=2` under the 1 ms stress says "two ticks (1 ms) elapsed between
+two rounds, the block returned on time", which is exactly what the `s_in_trap` leak needed; but it
+does **not** cover the "reordered between decide and switch" layer, where a tick can slip in one
+beat late and leave the reading at 2 all the same. So the "~155k clean rounds" in the §6.1.6 table
+cannot be passed off as evidence of "no reordering on the switch path". From this section on the
+criteria are three: **zero orphans, zero FATAL, `stale` counters identically zero**.
+
+**Boundary**: still emulator readings with no LA32 board to cross-check; 1 ms / 500 us are
+artificial stress and the shipping 500 ms configuration never reproduced the freeze. And this
+closes one root cause ("the mask was wrong"), not the whole switch path: the second gate exists
+precisely so that a future reordering window shows up as a non-zero `stale` counter instead of as
+an orphan.
 
 ### 6.2 Toolchain
 

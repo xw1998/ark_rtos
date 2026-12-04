@@ -6996,7 +6996,7 @@ matching '"'`），同一段命令用 sh 单独执行却完全正常。放到 Py
 `tools/la32_mcu_gate.py`（`ci_gate` 项 `la32-mcu`）做的事：钉住 MCU 档开关
 （`ARKRTOS_USE_PRIV/MPU/FPU` 全 0）、钉住 `-march=loongarch32 -mabi=ilp32d`、
 用 10 个样例自检读数解析器、然后真的构建并起 `-M ls3a5k32` 跑 20 s 抓串口。
-共 18 条判据，末行 `LA32-MCU-GATE OK`。
+共 20 条判据（2026-12-03 加两条源码 pin：`switch-ie-mask` 与 `activate-state-gate`，见 §6.1.7），末行 `LA32-MCU-GATE OK`。
 
 实测读数（2026-12-02，`-m 128M`，无 `-icount`）：
 
@@ -7065,11 +7065,13 @@ la32 修复前只有五处（定义、`in_isr` / `switch_task` 两处读、`la_t
 
 修复后合计约 15.5 万轮零命中；未修复版在同一加压配置下千轮量级必现。
 
-**残留观察项（未闭环，写在明处）**：修复后的 1 ms 加压档里，8 个实例中有 1 个
+**残留观察项（已于 2026-12-03 闭环）**：修复后的 1 ms 加压档里，8 个实例中有 1 个
 在 shell 启动那一刻停住（`tick` 停在 29，之后 150 s 无输出、也没有 FATAL）。
-出厂 500 ms 配置 4 实例 × 200 s 与门禁 20 s 都没有复现。当前判断是「1 ms 周期
-+ shell 启动」这条**人为加压**路径上的另一个独立问题，尚未定位；本节不把它
-算成已修好。
+出厂 500 ms 配置 4 实例 × 200 s 与门禁 20 s 都没有复现。当时判断是「1 ms 周期
++ shell 启动」这条**人为加压**路径上的另一个独立问题；**本轮已定位并修好**：
+真根因是就地切换路径的关中断 `csrxchg` 掩码写成了 `1`（只清 `CRMD.PLV[0]`，
+`IE` 没关），决定与切换之间被节拍重排 ⇒ 已阻塞任务被强行置 `RUNNING` ⇒
+切出即 READY 孤儿。现场、机制与修后读数见 §6.1.7。
 
 **示例改动**：`example/qemu_loongarch32/main.c` 的 `task_a()` 由
 `arkrtos_task_wait_internal(500u)` 改为 `arkrtos_task_wait(500u)`。理由两条：
@@ -7078,6 +7080,92 @@ la32 修复前只有五处（定义、`in_isr` / `switch_task` 两处读、`la_t
 路径，门禁才会长期覆盖「异常内部开中断」这条路径 —— 潜伏路径没人走，就没人
 能保证它下次不被踩。门禁读数不变（`d_tick=1000`、`d_ms=500`、`ms_svc=500`，
 `LA32-MCU-GATE OK`）。
+
+#### 6.1.7 就地切换路径的关中断掩码写成了 1：READY 孤儿与「shell 启动即停住」（2026-12-03）
+
+§6.1.6 末尾留了一条「未闭环」的观察项：1 ms 加压档 8 个实例里有 1 个在 shell
+启动那一刻停住（`tick` 停在 29，之后 150 s 没有输出、也没有 FATAL）。本轮把它
+追到根并修掉。它不是 §6.1.6 那道闸门的残留，而是 `arkrtos_context.S` 就地切换
+路径上一个独立的、更隐蔽的移植笔误；它同时解释了 500 µs 加压档里那族
+`sp=0x1fe2d000`（设备区）的 FATAL。
+
+**症状**：停住的实例串口停在 shell banner 之后或 shell 读命令时，`tick` 不再涨；
+没有 FATAL、没有异常栈，HMP 看 CPU 还在 idle 里转（`CRMD.IE=1`），就绪链上
+只剩 idle 与 shell 两个任务。也就是说系统没崩，是**把任务弄丢了**。
+
+**取证链**（每一步排除一种可能）：
+
+1. 先排除 §6.1.6 那道闸门的残留：停住实例上 `s_in_trap` 读数为 0，且节拍仍
+   在进（`tick` 停住是因为没有任务可切，不是中断被关）。
+2. 事件环不能当证据：该环写在只关 `IE` 的临界区里，挡不住异常嵌套，环本身
+   会被撕裂写。改用**决策点专用计数器**：`activate` 实际收到的号 vs
+   `is_switching` 最后记录的号（记 `stale`），以及 `activate` 那一刻目标任务
+   的 `status`（记 `actbad`）。
+3. 命中实例读数：`stale=1`、`actbad=1`（目标 `status=WAIT`）、`ra=0x238968`。
+   `0x238968` 是 `la_switch_inline` 里 `bl arkrtos_sched_is_switching` 的返回
+   地址（该函数起点 `0x238910`），而不是 `la_trap_c` 出口（那里是 `0x238cb8`）
+   ⇒ 过期号来自**就地切换路径**，不是异常出口。
+4. 同一现场 `crmd=0x0c`：`IE`（bit2）是 1 —— 而这段代码本意是关中断。反查该处
+   汇编：`ori $t1,$zero,1` 后跟 `csrxchg $zero,$t1,0x0`。`csrxchg` 的掩码取
+   `rj`，`1` 只清 `CRMD.PLV[0]`，`IE` 一位没动。la64 同位置自始就是
+   `ori $t1,$zero,0x4`。**这是 la32 的移植笔误**。
+
+**机制**（一个根因，两个窗口）：
+
+- **窗口一：决定与切换之间。** `la_switch_inline` 先 `bl is_switching` 记下
+  「该切给谁」，隔几条指令再 `bl activate` 真正切。`IE` 没关时，2 kHz 节拍可以
+  插在两者之间：嵌套 trap 的出口自己也走一次 `is_switching`，把
+  `g_la_last_next` 改写成 idle（0）；外层恢复后用**过期的** `next=1` 去
+  `activate`。而目标任务 A 此刻已经因为自己的 `wait()` 进了 `WAIT`、被摘出
+  就绪链（`ready_next=NIL`），`activate` 不看状态把它置成 `RUNNING`；A 下次
+  切出时就成了 `status=READY` 但 `ready_next=NIL` 的**孤儿** —— 位图里没有它，
+  永远轮不到。系统于是只剩 idle 与 shell（shell 阻塞在串口读），表现为「停住」。
+- **窗口二：`activate` 返回后的帧恢复序列。** 那串 `ld.d` 也在未关中断的窗口
+  里。节拍插进来会改写 `ERA`/`PRMD`（硬件进 trap 时改写，出 trap 时按
+  `PRMD.PIE` 恢复），`ertn` 于是落进恢复序列中段，带着半套寄存器往下跑并把帧
+  读花。这与 la64 §5.13.4 收口时那族「恢复序列的关中断掩码写成 1」是**同一个
+  缺陷形状**（旁证见 `docs/欠账盘点.md` 第 46 行 SMP 行：la64 掩码改 `0x4` 后
+  实跑 0/48 fatal）。LA32 上它对应的就是 500 µs 加压档里 `sp=0x1fe2d000`
+  （设备区）那族 FATAL。
+
+**修法**（两道，第二道是防御而不是替代）：
+
+1. 掩码改 `0x4`：`ori $t1,$zero,0x4` / `csrxchg $zero,$t1,0x0`，与 la64 逐字一致。
+   关中断不影响语义：`ertn` 按 `PRMD.PIE`（进这段之前已从 `CRMD` 存好）恢复 `IE`。
+2. `arkrtos_sched_activate()` 入口加**目标状态闸门**：目标号在 1..task_count 内
+   时，`status` 必须是 `READY` 或 `RUNNING`，否则
+   `arkrtos_sched_stale_cnt++`、记下 `arkrtos_sched_stale_id/_st` 并 `return 0`
+   （调用方保持当前帧，由下一个节拍重新决策）。取舍与既有的越界号拒绝一致：
+   **宁可晚一拍，也不把不可运行的任务推上 CPU** —— 过期号对应的任务可能是
+   主动阻塞，强行让它跑会破坏它自己的等待语义。三个计数器非 static，可从
+   QEMU monitor 直接读；恒为 0 是健康不变量。
+
+**读数**（`-M ls3a5k32 -m 128M`，DIAG 版镜像，示例把 `task_a()` 压到
+`arkrtos_task_wait(1u)`，即 1 ms SVC 阻塞加压；能量按 lane·秒计）：
+
+| 版本 | 配置 | 读数 |
+| --- | --- | --- |
+| 修前（仅 §6.1.6 闸门） | 16 lane × 12–15 s | 每 lane 1–2 例 READY 孤儿/停住（`stale=1`、`actbad=1`、`ra=0x238968`、`crmd=0x0c`） |
+| 仅改掩码 | 16 lane × 60 s = 960 lane·s | 零 ORPHAN、零 FATAL；`g_la_stale_cnt` / `g_la_actbad_cnt` / `g_la_badnext_cnt` / `g_la_orphan_cnt` 全 0；各 lane 11k–61k 轮 |
+| 掩码 + 状态闸门 | 8 lane × 900 s = 7200 lane·s | **零 ORPHAN、零 FATAL**；六个计数器（含 `arkrtos_sched_stale_cnt`）全 0；各 lane 283 690–312 539 轮、合计 2 376 414 轮，`d_tick` 全部 2/3 |
+
+门禁侧钉住两件事（`tools/la32_mcu_gate.py`，`--source-only` 15 passed / 0 failed）：
+
+- `switch-ie-mask`：就地切换路径必须出现 `ori $t1,$zero,0x4` 紧跟
+  `csrxchg $zero,$t1,0x0`，且**不得**出现掩码为 `1` 的那一版；
+- `activate-state-gate`：`arkrtos_sched_activate` 必须含
+  `arkrtos_sched_stale_cnt++` 与 `arkrtos_sched_stale_id = (uint32)new_task;`。
+
+**口径订正**：1 ms 加压档上的 `d_tick=2` 说明的是「两轮之间跨了 2 个节拍（1 ms），
+阻塞按时返回」，这对它要测的 `s_in_trap` 漏减是对的；但它**不覆盖**「决定与切换
+之间被重排」这一层——那个窗口里节拍晚落一拍，读数照样是 2。所以 §6.1.6 表里的
+「约 15.5 万轮零命中」不能顺手当成「切换路径无重排」的证据。本节之后判据统一为
+三条：**零孤儿、零 FATAL、`stale` 计数恒 0**。
+
+**边界**：仍是模拟器读数，没有 LA32 实板可对照；1 ms / 500 µs 是人为加压，出厂
+500 ms 配置从未复现过这条停住。另外这是「掩码写错」这一个根因的收口，不等于
+「LA32 切换路径已被穷尽」——第二道闸门存在的意义就是：将来若有别的重排窗口，
+它会以 `stale` 非 0 而不是以孤儿的形式暴露出来。
 
 ### 6.2 工具链与产物
 
