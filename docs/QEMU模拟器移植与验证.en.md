@@ -171,11 +171,13 @@ Two constraints on example tasks: `arkrtos_task_delay` busy-waits and the tick o
 
 Soft-timer stack was 96 words = 384 B, measured 372 B (**96%** by the fill method), raised to 256 words = 1 KB (36%). `utest` stayed 13/13. Image `text 235828 / data 128 / bss 628228`, +640 B.
 
-Same-method numbers on other ports: RV32 1024 B / 372 B = 36%, shell 3072 B / 2172 B = 70%; LA64 4096 B / 2172 B = 53%, shell 8192 B / 2700 B = 33%. **U-14 cannot be read across to RV32.**
+Same-method numbers on other ports: RV32 1024 B / 372 B = 36%, shell 3072 B / 2172 B = 70%; LA64 4096 B / 2172 B = 53%, shell 8192 B / 2700 B = 33%; LA32 (2026-12-04, self-built `qemu-system-loongarch32`) timer 320 B / 1024 B = 31%, shell **2320 B / 3072 B = 75%** over the full command chain (`help` … `log` / `stack raw`; two independent runs, identical numbers).
+
+LA32 trap frames are 128 B on the task stack, so after one nested frame the shell still has 624 B (~4.9 frames): the "< 100% and remaining ≥ one frame" criterion holds, but 2320 B sits exactly on the 75% watch line of `stack check` — one deeper command would warrant a board-level `ARKRTOS_SHELL_STACK_SIZE` raise, as LA64 already does at 8 KB. **U-14 cannot be read across to RV32.**
 
 ## 4. Known limitations
 
-Seventeen rows: no dedicated stack for ordinary traps; traps are not nestable; no task-to-task isolation; `mcause=2` halts on the M side; `mepc += 4`; no FPU; single hart; QEMU does not model peripherals; no IPI; PLV3 relies on static TLB entries; App pages are whole-page RWX; the low 16 MB mapping only holds on virt; serial receive is interrupt-driven on RV32 only; no generic external-interrupt registration API; LA32 has no execution carrier.
+Seventeen rows: no dedicated stack for ordinary traps; traps are not nestable; no task-to-task isolation; `mcause=2` halts on the M side; `mepc += 4`; no FPU; single hart; QEMU does not model peripherals; no IPI; PLV3 relies on static TLB entries; App pages are whole-page RWX; the low 16 MB mapping only holds on virt; serial receive is interrupt-driven on RV32 only; no generic external-interrupt registration API; LA32 has no execution carrier (superseded 2026-12-02 by the self-built `qemu-system-loongarch32`, see §6.1).
 
 ## 5. LoongArch64 port (implemented, QEMU-executed)
 

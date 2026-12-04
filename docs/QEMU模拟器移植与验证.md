@@ -629,18 +629,37 @@ U-13 把栈底守卫接上之后，`stack raw` 能同时给两路读数：`fill`
 |---|---|---|
 | RV32（改后） | 1024 B，372 B（36%） | 3072 B，2172 B（70%） |
 | LA64 | 4096 B（512 字），2172 B（53%） | 8192 B（板级放大的），2700 B（33%） |
+| LA32（2026-12-04，自建 `qemu-system-loongarch32`） | 1024 B（256 字），320 B（31%） | 3072 B，2320 B（**75%**，整条命令链） |
 
 **U-14 在 RV32 上不能照 LA64 的判据读**：LA64 那个「3 KB 被 `ld` 用到
 100%」的用例，在 RV32 上**不存在**——`help` 里没有 `ld` / `modules` /
 `lkup`，`modld` 在 32 位档被 64 位守卫拒绝。所以 RV32 这一格只能给
-「已测命令集内的峰值」，不能读成「3 KB 在 RV32 上够用」。LA32（无载体）
-与 STM32（需上板）仍未测。
+「已测命令集内的峰值」，不能读成「3 KB 在 RV32 上够用」。
+
+**LA32 已于 2026-12-04 在自建 `qemu-system-loongarch32` 上取到读数**：3 KB 栈跑
+`help` / `info` / `task` / `ps` / `free` / `dmesg` / `history` / `which` / `man` /
+`df` / `pwd` / `fault` / `sched` / `guard` / `crash` / `devid` / `selftest` /
+`mpool` / `cfg show` / `blk` / `dt` / `fdt` / `fs ls /` / `utest run` / `sec all` /
+`audit` / `syncinfo` / `pool` / `log` / `stack raw` 的整条命令链，`fill` 与 `psp`
+取大者 **2320 B / 3072 B = 75%**（剩 752 B）；LA32 陷阱帧 128 B ⇒ 深度嵌套一帧
+后仍剩 624 B ≈ 4.9 帧，判据「< 100% 且剩余 ≥ 一帧」成立，但已经压到
+`stack check` 的 75% 提醒线上——再加一条更深的命令就该按 LA64 的做法给板级
+`ARKRTOS_SHELL_STACK_SIZE` 放大。同一镜像的软定时器服务任务
+320 B / 1024 B = 31%（+128 B 帧 = 44%）。两次独立运行（命令链长短不同）读数
+逐位相同，说明 2320 B 是这条命令面下的稳定峰值，不是抖动。**STM32 需上板，仍欠**。
 
 复现手法：RV32 镜像不能用 `tools/qemu_shell_drive.py` 直接驱（它硬编码
 `-machine virt` 却不给 `-cpu rv32` / `-bios none`，RV32 镜像下去 rc=1
 立即退出）。本轮用的是仓库内临时脚本 `build/_rv32_probe.py`（与驱动脚本
 同构：TCP chardev + `\r` + 按时间 pump，只多这两个参数），
 命令序列与读数原文落在 `build/u14_rv32_after.log`。
+
+LA32 的取数手法：`-M ls3a5k32 -m 128M -kernel
+build/qemu_loongarch32/ark_qemu_loongarch32.elf -serial
+tcp:127.0.0.1:<port>,server=on,wait=on`，连上后等 `ark@arkrtos:~$` 提示符、
+逐字符发命令（ns16550a 没有 FIFO，发快了会丢字节，丢字节在串口上长得和
+「命令没执行」一样），最后发 `stack raw`；两次运行的命令链分别 12 条与 31 条，
+`fill` / `psp` 逐位相同。驱动脚本是临时的，不入库。
 
 ## 4. 已知限制（明确不覆盖的部分）
 
@@ -660,7 +679,7 @@ U-13 把栈底守卫接上之后，`stack raw` 能同时给两路读数：`fill`
 | 内核低 16 MB 映射只在 `virt` 的地址布局下成立 | 换真实芯片必须重做 `.text` 起点、`.data` LMA 与 TLB 条目 | 同 LA32，见 §6.7 |
 | 串口接收只在 RV32 上是中断驱动 | LoongArch 侧仍是轮询收（发送均为轮询） | RV32 已接 PLIC，见 §3.11；LA64/LA32 的 PLIC 等价物未接 |
 | 无通用外部中断注册 API | App 侧不能自己装 ISR | `arkrtos_hal.h` 只有 `disable/enable/irq_init`；外部中断目前靠 port 弱钩子 + 板级覆盖 |
-| **LA32 无任何执行载体** | LoongArch32 只有「编译 + 链接」证据，**没有任何运行证据** | QEMU 9.2.3 只有 `qemu-system-loongarch64`（上游无 loongarch32 系统模拟器，已 `ls` + `find` 双证），机器上也没有 LA32 板子 |
+| ~~LA32 无任何执行载体~~ | **已由自建载体取代（2026-12-02）**：`qemu-system-loongarch32`（源 gitee `loongson-edu/la32r-QEMU`，机器 `ls3a5k32`）提供 MCU 级运行取证，见 §6.1 与 §3.13 | 上游 QEMU 9.2.3 仍只有 `qemu-system-loongarch64`；本机载体是自行构建的，仍无 LA32 实板 |
 
 ## 5. LoongArch64 移植（已实现，QEMU 实跑通过）
 
@@ -3707,7 +3726,7 @@ Makefile 的 `hello32` blob 是条件依赖。判据：与同一 `SOURCE_DATE_EP
 - 所有 RV32 实例共用同一块窗口 ⇒ **没有地址空间隔离**，不并发；这条不是 U-4 的
   目标，但别把「跑起来了」读成「RV32 也有进程模型」；
 - ELF 任务出陷阱时 `[FRAME]` 不打（打印范围仍限内核 RAM，见 §9.6）；
-- LA32 侧仍未实跑（无执行载体）。
+- LA32 侧没有 ELF 装载这一档（支持面只到 MCU 级，无用户态 / 分页，见 §6.1）。
 
 ### 5.26 页替换（U-16，2026-11-17）
 

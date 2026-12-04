@@ -9,8 +9,8 @@
 *          **已在本机自建的 `qemu-system-loongarch32`（源 gitee la32r-QEMU，
 *          机器 `ls3a5k32`）上实跑**，下面六组链路都有读数：节拍 1000 tick /
 *          500 ms（5 轮以上）、[A]/[B] 双向唤醒、`[FS] PASS`（含 NOR 负对照）、
-*          Shell 的 `version` / `info` / `task` / `stack check`（栈水位最差
-*          47%）。门禁 `tools/la32_mcu_gate.py`（ci_gate 项 `la32-mcu`）用同一
+*          Shell 的 `version` / `info` / `task` / `stack check`（轻命令链最差
+*          49%，整条命令链 `stack raw` 75%，见 §3.13）。门禁 `tools/la32_mcu_gate.py`（ci_gate 项 `la32-mcu`）用同一
 *          载体重跑一遍，所以「跑得起来」不靠手工命令维持。
 *
 *          **边界**：这是模拟器读数，不是硅片读数（QEMU 不建模 cache、总线
@@ -66,7 +66,7 @@
 #define TASK_STACK_WORDS     512u
 /* 取与 la64 同一档：la64 实测深度 984 B，1024 字 = 4 KB 留 3 KB 余量
  * （docs/QEMU模拟器移植与验证.md §5.13.4 复核）。LA32 侧的实际水位由 Shell
- * 的 `stack check` 给出（最差 47%），见串口读数。 */
+ * 的 `stack raw` 给出（轻命令链 49%、整条命令链 75%），见串口读数与 §3.13。 */
 #define IDLE_STACK_WORDS     1024u
 #define FS_STACK_WORDS       1024u   /* 存储链路实测最深的栈（见 s_stack_fs） */
 
