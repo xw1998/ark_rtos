@@ -44,6 +44,9 @@
 #endif
 #if (ARKRTOS_USE_EXEC_SIGN == 1)
 #include "hello_bad_blob.h"
+#if defined(ARKRTOS_POSIX_RWDEMO) && (ARKRTOS_POSIX_RWDEMO == 1)
+#include "posix_rw_blob.h"
+#endif
 #endif
 #if (ARKRTOS_USE_USHELL_ISO == 1)
 #include "ushell_iso_blob.h"
@@ -68,6 +71,10 @@
 #endif
 
 #define DEMO_PATH           "/mnt/ram/hello"
+#if defined(ARKRTOS_POSIX_RWDEMO) && (ARKRTOS_POSIX_RWDEMO == 1)
+#define POSIX_RW_PATH       "/mnt/ram/posix_rw"
+#define POSIX_RW_WAIT_MS    10000u   /* 20 轮 x (3~6 ms 等待 + 5 ms 间隔) */
+#endif
 #if (ARKRTOS_USE_LINUX_ABI == 1)
 #define LX_DEMO_PATH        "/mnt/ram/linux_hello"
 #define LX_EXEC_PATH        "/mnt/ram/linux_execve"
@@ -498,6 +505,43 @@ static void task_elf_demo(void)
     demo_puts(" ms; try: exec ");
     demo_puts(DEMO_PATH);
     demo_puts(" a b c\n");
+
+#if defined(ARKRTOS_POSIX_RWDEMO) && (ARKRTOS_POSIX_RWDEMO == 1)
+    /* R-20：POSIX 读写锁并发夹具。它是一份 App（PLV3）ELF，走与 hello
+     * 完全相同的装载路径；判据行由程序自己打（[posixrw] ...）。 */
+    for (tries = 0u; tries < 100u; tries++)
+    {
+        rc = arkrtos_vfs_write_file(POSIX_RW_PATH, ark_example_posix_rw,
+                                    (uint32)ARK_EXAMPLE_POSIX_RW_LEN);
+        if (rc >= 0)
+        {
+            break;
+        }
+        arkrtos_task_wait_internal(100u);
+    }
+    demo_puts("[posixrw] write ");
+    demo_puts(POSIX_RW_PATH);
+    demo_puts(" rc=");
+    demo_putu((uint32)rc);
+    demo_puts("\n");
+    if (rc >= 0)
+    {
+        argv[0] = "posix_rw";
+        rc = demo_exec_tracked(POSIX_RW_PATH, 1, argv);
+        demo_puts("[posixrw] exec rc=");
+        demo_putu((uint32)rc);
+        demo_puts("\n");
+        waited = 0u;
+        while ((demo_running() != 0) && (waited < POSIX_RW_WAIT_MS))
+        {
+            arkrtos_task_wait_internal(DEMO_POLL_MS);
+            waited += DEMO_POLL_MS;
+        }
+        demo_puts("[posixrw] joined after ");
+        demo_putu(waited);
+        demo_puts(" ms\n");
+    }
+#endif
 
 #if (ARKRTOS_USE_EXEC_SIGN == 1)
     /* 反假绿：签名门开着这件事必须是**被驱动过的**。

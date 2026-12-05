@@ -214,7 +214,16 @@ OBJS := $(addprefix $(BUILD)/,$(addsuffix .o,$(basename $(SRCS_C) $(SRCS_S))))
 # CFLAGS 而文件时间戳没变时，旧 .o 会被原样复用。这里按 CFLAGS + INCLUDES
 # 的 cksum 落一个戳，戳一变就按当前时间重写它，让所有 .o 都比它旧 = 全量重编。
 CFG_STAMP := $(BUILD)/.cflags.stamp
-CFG_SIG   := $(shell printf '%s' '$(CFLAGS)|$(ASFLAGS)|$(INCLUDES)' | cksum | cut -d' ' -f1)
+CFG_SIG   := $(shell printf '%s' '$(CFLAGS)|$(ASFLAGS)|$(INCLUDES)' | cksum 2>/dev/null | cut -d' ' -f1)
+ifeq ($(strip $(CFG_SIG)),)
+# 本机 Git Bash 没有 cksum（MinGW 套件不带），退 md5sum；都没有用常量。
+# 必须非空：空串时「cat 不存在的戳」也是空串，ifeq 会误判成「同一套参数」
+# 而永不创建 $(CFG_STAMP)，于是所有 .o 报 No rule to make target。
+CFG_SIG   := $(shell printf '%s' '$(CFLAGS)|$(ASFLAGS)|$(INCLUDES)' | md5sum 2>/dev/null | cut -c1-16)
+endif
+ifeq ($(strip $(CFG_SIG)),)
+CFG_SIG   := no-hash-tool
+endif
 ifeq ($(shell cat $(CFG_STAMP) 2>/dev/null),$(CFG_SIG))
 # 同一套参数：不碰戳，增量构建照旧。
 else

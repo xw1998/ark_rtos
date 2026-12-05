@@ -23,6 +23,7 @@
 #include "arkrtos_features.h"  /* feature gates: ARKRTOS_USE_POSIX */
 #include "arkrtos_net_abi.h"   /* wire contract of SVC 0x1E (sockets) */
 #include "arkrtos_svc_call.h"  /* ARKRTOS_SVC_DECL_1 for the call itself */
+#include "arkrtos_svc_abi.h"    /* arkrtos_svc_arg_t：参数块字宽口径 */
 #if ARKRTOS_USE_POSIX
 
 /* ==========================================================================

@@ -40,7 +40,16 @@ OBJS := $(addprefix $(BUILD)/,$(addsuffix .o,$(basename $(SRCS_C) $(SRCS_S))))
 
 # 编译参数指纹：换了开关必须全量重编（.d 只记头文件，不记命令行）
 CFG_STAMP := $(BUILD)/.cflags.stamp
-CFG_SIG   := $(shell printf '%s' '$(CFLAGS)|$(ASFLAGS)|$(INCLUDES)' | cksum | cut -d' ' -f1)
+CFG_SIG   := $(shell printf '%s' '$(CFLAGS)|$(ASFLAGS)|$(INCLUDES)' | cksum 2>/dev/null | cut -d' ' -f1)
+ifeq ($(strip $(CFG_SIG)),)
+# 本机 Git Bash 没有 cksum（MinGW 套件不带），退 md5sum；都没有用常量。
+# 必须非空：空串时「cat 不存在的戳」也是空串，ifeq 会误判成「同一套参数」
+# 而永不创建 $(CFG_STAMP)，于是所有 .o 报 No rule to make target。
+CFG_SIG   := $(shell printf '%s' '$(CFLAGS)|$(ASFLAGS)|$(INCLUDES)' | md5sum 2>/dev/null | cut -c1-16)
+endif
+ifeq ($(strip $(CFG_SIG)),)
+CFG_SIG   := no-hash-tool
+endif
 ifeq ($(shell cat $(CFG_STAMP) 2>/dev/null),$(CFG_SIG))
 else
 $(shell mkdir -p $(BUILD) && printf '%s\n' '$(CFG_SIG)' > $(CFG_STAMP))

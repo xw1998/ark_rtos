@@ -152,7 +152,7 @@ pthread_create(&th, 0, worker, arg);   /* 零属性，栈从 SDK 静态池取 */
 
 - **没有 `pthread_attr_set*` 系列**。属性直接填结构体字段；POSIX 那套 setter 在 32 位小系统上只是额外的间接层。
 - 互斥量**没有优先级继承的对外接口**。内核互斥量确实做了优先级继承，但 POSIX 程序既观察不到也设置不了。
-- **读写锁 / 屏障是用户态组合，不是内核对象**：它们各占内核 `ARKRTOS_MTX_NUM` / `ARKRTOS_COND_NUM` 的名额，表满同样表现成 `ENOMEM`（见 §4.4 的容量预算）。写者优先是刻意选择，`PTHREAD_PREFER_READER_NP` 明确不支持。**已上板验证**（2026-11-14，F427）：`POSIX_DEMO` 自带两段自检——读写锁是单任务状态机（连读两次 → 写者申请应被拒 → 逐次解锁 → 写者拿到 → 读者申请应被拒），屏障是 3 参与者（2 个 worker + main，`count=3`，记录到达数与 `serial` 计数）。板上实测 `rwlock  : PASS (0 violations)`、`barrier : PASS (arrived=2 serial=1 bad=0)`。**这段用例覆盖的是状态机与一次性屏障语义**，没有覆盖「多个读者真并发重叠」「写者优先下不发生写者饿死」这类需要长跑争抢的路径，那两条仍无板级读数。
+- **读写锁 / 屏障是用户态组合，不是内核对象**：它们各占内核 `ARKRTOS_MTX_NUM` / `ARKRTOS_COND_NUM` 的名额，表满同样表现成 `ENOMEM`（见 §4.4 的容量预算）。写者优先是刻意选择，`PTHREAD_PREFER_READER_NP` 明确不支持。**已上板验证**（2026-11-14，F427）：`POSIX_DEMO` 自带两段自检——读写锁是单任务状态机（连读两次 → 写者申请应被拒 → 逐次解锁 → 写者拿到 → 读者申请应被拒），屏障是 3 参与者（2 个 worker + main，`count=3`，记录到达数与 `serial` 计数）。板上实测 `rwlock  : PASS (0 violations)`、`barrier : PASS (arrived=2 serial=1 bad=0)`。**这段用例覆盖的是状态机与一次性屏障语义**，没有覆盖「多个读者真并发重叠」「写者优先下不发生写者饿死」这类需要长跑争抢的路径，那两条仍无板级读数；2026-12-05 起在 QEMU LA64 上用 PLV3 App 取了读数（见 §7.1），板级仍待。
 - `thread == 0` 表示"无此线程"，与 `pthread_t`（`uint32`）同宽。
 
 线程栈的所有权：要么由调用者提供（`stackaddr`），要么取自兼容层的静态池。**内核不会替你分配栈**，也不会接受一个落在内核或别的 App RAM 里的栈指针。
@@ -322,6 +322,33 @@ win.strcpy_s / strcpy_s_bounds / sprintf_s                           OK
 - `heap_reclaim`：`free` 之后空闲字节数回到接近 `malloc` 之前——验证合并真的做了。
 - `sem_empty`：计数为 0 时 `sem_trywait` 必须失败——验证"空即失败"，而不是误报成功。
 - `win.strcpy_s_bounds`：故意用小缓冲，必须返回**负数**——验证边界检查真的拦了。
+
+### 7.1 并发语义的证据：QEMU LA64 App
+
+上面的真机自测只走到「单任务锁状态机」与「一次性 3 参与者屏障」。读写锁真正
+容易写错的两条——**多个读者同时在读锁里**、**读者持续到达时写者不被饿死**——
+需要长跑争抢，板上那套自测走不到。
+
+2026-12-05 起这两条有了机器判据：`tools/posix_rwlock_gate.py`（CI 名
+`posix-rw`）在 QEMU LoongArch64 上跑一份 **PLV3 App** 夹具
+（`example/qemu_loongarch64/elf/posix_rw.c`）：两个读者线程 + 一个写者线程，
+写者 20 轮，读者持锁 3 ms、写者间隔 5 ms。判据全部来自串口读数：
+`overlap_hits >= 1`、`rounds == 20`、`violations == 0`、`lock_rc == 0`、
+`max_wait_ms <= 50`、`destroy_rc == 0`，且 10 s 内退出。实测
+`overlap_hits=61`、`max_wait_ms=4`。门禁自带 5 种日志变异自检，`--mutate`
+还能把 `wait_writers` / `readers` 两处门槛真的拆掉重编重跑（分别让写者饿死、
+让写者与读者重叠），判据必须各自报红。
+
+**这条读数为什么必须在 App 里取**：POSIX 层的每条同步原语都是一次 SVC，
+SVC 的参数块/名字/线程栈必须落在调用者自己的用户窗口里；内核任务与
+`main()` 的栈都在内核 RAM，且 `arkrtos_thread_create_internal()` 还要求调用者
+自带 ram 窗口。把夹具做成内核任务只能靠放宽 SVC 校验或伪造窗口，那会削掉
+「SVC 边界零信任」并让宿主用例 `test_task_host.c::test_pointer_checks` 失去
+意义。**结论：POSIX 层只能作为 App（PLV3）运行，不能做成内核任务**，这与
+`ARKRTOS_USE_LINUX_ABI` 那类内核钩子的差别是本质的。
+
+真板上的 R-20（F427 `POSIX_DEMO` 档）仍然待做：QEMU 证明的是语义与实现一致，
+不证明 F427 上的调度时延与 32 位侧同一套代码。
 
 ---
 

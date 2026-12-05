@@ -2988,6 +2988,39 @@ def check_fork():
     else:
         fail("fork", "%s（完整输出：%s）" % (txt[-320:], _dump_log("fork_gate", txt)))
 
+def check_posix_rw():
+    """POSIX 读写锁并发语义（R-20）：两条只有真并发才走到的语义必须有读数。
+
+    单任务状态机的用例覆盖不到两件事：多个读者同时在读锁里（共享语义），
+    以及读者持续到达时写者不被饿死（写者优先）。tools/posix_rwlock_gate.py
+    把夹具做成一份 **App（PLV3）ELF**（example/qemu_loongarch64/elf/posix_rw.c），
+    经 ramfs -> exec -> 降权任务真实装载（POSIX 层每条原语都是一次 SVC，参数
+    块/线程窗口必须落在用户窗口，内核任务没有这个窗口），判据全落在 QEMU 串口
+    读数上：
+
+      * write/exec rc=0、init rc=0 ok、done destroy_rc=0：装载与生命周期干净；
+      * overlap_hits >= 1：两个读者真的同时在锁里；
+      * rounds == 20 且 violations == 0：写者每轮都拿到锁、持锁期间无读者；
+      * max_wait_ms <= 50：读者持续到达时写者等待有界（写者优先）；
+      * lock_rc == 0，joined 在 10 s 内，全程无 UNEXPECTED / FATAL。
+
+    反假绿：默认用真实日志做 5 种日志变异自检（overlap=0 / violations>0 /
+    rounds=19 / max_wait=51 / 缺 done 行必须各自判红）；`--mutate` 再做两条
+    真实源码变异（rdlock 不看 wait_writers ⇒ 写者饿死；wrlock 不看 readers
+    ⇒ 违例），重编重跑必须判红。
+
+    不覆盖：真板上的优先级反转与跨核读写锁；原始 pthread 语义里的递归读锁
+    （本实现不声明支持）。
+    """
+    r = _run_check([sys.executable, os.path.join("tools", "posix_rwlock_gate.py")])
+    txt = ((r.stdout or "") + (r.stderr or "")).strip()
+    if r.returncode == 0 and "POSIX-RW-GATE OK" in txt:
+        ok("posix-rw",
+           "PLV3 App on QEMU: 2 readers overlap / writer 20/20 rounds bounded wait "
+           "/ zero violations / init+destroy clean / 5 log mutations caught")
+    else:
+        fail("posix-rw", txt[-320:])
+
 def check_bus_crypto():
     """软总线侧信道加密（SEC-G06）：三档矩阵 + 默认档零成本。
 
@@ -6818,6 +6851,7 @@ LOCAL_TOOLCHAIN = {
     "elf": "LA64 / RV32 cross gcc",
     "linux-abi": "LA64 / RV32 cross gcc + qemu-system-loongarch64",
     "fdt": "RV32 cross gcc + LA64 cross gcc + qemu-system-loongarch64",
+    "posix-rw": "LA64 cross gcc + make + qemu-system-loongarch64",
     "modld": "LA64 / RV32 / LA32 cross gcc",
     "payload-sign": "LA64 cross gcc",
     "stack-guard": "LA64 / RV32 cross gcc",
@@ -6926,6 +6960,7 @@ CHECK_TABLE = (
     ("elf", check_elf_loader),
     ("linux-abi", check_linux_abi),
     ("fork", check_fork),
+    ("posix-rw", check_posix_rw),
     ("shell-auth", check_shell_auth),
     ("shellauth-host", check_shellauth_host),
     ("fdtconsole-host", check_fdtconsole_host),

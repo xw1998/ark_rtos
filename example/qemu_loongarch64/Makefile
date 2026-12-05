@@ -134,6 +134,17 @@ WIN_VA_DEF   :=
 WIN_ELF_BASE := 0x02000000
 endif
 
+# POSIX 读写锁并发夹具（R-20）：默认关。开档时额外编出一份独立的 ELF 程序
+# （POSIX 层 + App SDK + 夹具），由 elf_demo 写进 ramfs 再 exec —— 走的是真实
+# 装载路径与降权任务，内核镜像一个字节都不变。为什么不做成内核任务：POSIX
+# 层每一条同步原语都是一次 SVC，而 SVC 的参数块/名字/线程栈都必须落在调用者
+# 自己的用户窗口里，内核任务没有这个窗口。
+# 用法：make -f example/qemu_loongarch64/Makefile USE_POSIX=1
+USE_POSIX ?= 0
+POSIX_RW_ELF    := $(BUILD)/posix_rw.elf
+POSIX_RW_SIGNED := $(BUILD)/posix_rw.signed.elf
+POSIX_RW_H      := $(BUILD)/posix_rw_blob.h
+
 # 必须放在 CFLAGS 之前只是为了读得顺；make 的递归展开不在乎先后。
 # 空值时是空串，CFLAGS 那一行只是少了一个词，不引入多余空格。
 CPP_FLAGS :=
@@ -319,15 +330,27 @@ OBJS := $(addprefix $(BUILD)/,$(addsuffix .o,$(basename $(SRCS_C) $(SRCS_S) $(SR
 # 档（有那句 bl），而 arkrtos_port.c 已经编成关档（没有那个定义）。比这更糟
 # 的情形是两套开关的目标文件混进同一个镜像却链接成功——那种镜像没人验证过。
 #
-# 依赖图救不了这件事：.d 只记头文件，不记命令行。所以这里按 CFLAGS + INCLUDES
-# 的 cksum 落一个戳；戳一变就按当前时间重写它，让所有 .o 都比它旧 = 全部重编。
-# 用 cksum 不用 sha1sum：前者是 POSIX 标准工具，Git Bash 与 Linux 都有。
+# 依赖图救不了这件事：.d 只记头文件，不记命令行。所以这里按 CFLAGS +
+# INCLUDES + USE_POSIX 落一个 cksum 戳；戳一变就按当前时间重写它，让所有
+# .o 都比它旧 = 全部重编。USE_POSIX 必须计入：它只改 elf_demo.o 的
+# CFLAGS（-DARKRTOS_POSIX_RWDEMO=1），不在 $(CFLAGS) 里 —— 2026-12-05
+# 实测翻档后 elf_demo.o 没重编，默认镜像里留下了夹具。
+# 用 cksum 不用 sha1sum：前者是 POSIX 标准工具，Linux 上一定有；
+# 本机 Git Bash 没有，见下面的 md5sum 回退。
 # ASFLAGS 不单独计入：它 = ARCH_FLAGS + 一个固定宏 + EXTRA_CFLAGS，随 CFLAGS
 # 同源变动，而 .S 与 .c 同在一个 $(OBJS) 里，一起重编。
 # 约束：EXTRA_CFLAGS 里不许出现单引号（会打断这条 shell 行）——那时的表现是
 # 本行报错，而不是悄悄复用旧 .o：宁可炸，不要暗。
 CFG_STAMP := $(BUILD)/.cflags.stamp
-CFG_SIG   := $(shell printf '%s' '$(CFLAGS)|$(INCLUDES)' | cksum | cut -d' ' -f1)
+CFG_SIG   := $(shell printf '%s' '$(CFLAGS)|$(INCLUDES)|USE_POSIX=$(USE_POSIX)' | cksum 2>/dev/null | cut -d' ' -f1)
+ifeq ($(strip $(CFG_SIG)),)
+# 本机 Git Bash 的 /usr/bin 里没有 cksum（MinGW 套件不带），退 md5sum；
+# 两者都没有时用常量，至少不阻断构建（代价：换开关不自动重编）。
+CFG_SIG   := $(shell printf '%s' '$(CFLAGS)|$(INCLUDES)|USE_POSIX=$(USE_POSIX)' | md5sum 2>/dev/null | cut -c1-16)
+endif
+ifeq ($(strip $(CFG_SIG)),)
+CFG_SIG   := no-hash-tool
+endif
 ifeq ($(shell cat $(CFG_STAMP) 2>/dev/null),$(CFG_SIG))
 # 同一套参数：不碰戳，增量构建照旧。
 else
@@ -429,6 +452,34 @@ $(OVL_H): $(OVL_DTB) example/qemu_loongarch64/elf_blob.py
 $(BUILD)/board/qemu_loongarch64/arkrtos_fdt_overlay_blob.o: $(OVL_H)
 
 $(BUILD)/example/qemu_loongarch64/elf_demo.o: $(HELLO_H) $(HELLO_BAD_H)
+
+# R-20 夹具：POSIX 层与 App SDK 一起编进一份静态 ELF（-nostdlib、入口 _start），
+# 链接基址就是 App 窗口。三个源里的文件/网络 API 由 --gc-sections 丢掉，不会
+# 引出内核符号；留下的只有 pthread/rwlock 与 oslib 的 SVC 包装。
+ifeq ($(USE_POSIX),1)
+POSIX_RW_SRCS := example/qemu_loongarch64/elf/posix_rw.c \
+                 kernelsrc/sdk/posix/arkrtos_posix.c \
+                 kernelsrc/sdk/app_sdk/arkrtos_oslib.c
+$(POSIX_RW_ELF): $(POSIX_RW_SRCS)
+	@mkdir -p $(BUILD)
+	$(CC) $(ARCH_FLAGS) -O2 -ffreestanding -nostdlib -nostartfiles -fno-builtin \
+	      -ffunction-sections -fdata-sections \
+	      -DARKRTOS_POSIX_THREAD_MAX=4 -DARKRTOS_POSIX_STACK_WORDS=512 \
+	      -Ikernelsrc/include -Ikernelsrc/sdk/posix -Ikernelsrc/sdk/app_sdk \
+	      -Wl,--gc-sections -Wl,-Ttext=$(WIN_ELF_BASE) -Wl,-e,_start \
+	      -Wl,--strip-all -Wl,-z,max-page-size=4096 \
+	      -o $@ $(POSIX_RW_SRCS) ;
+
+$(POSIX_RW_SIGNED): $(POSIX_RW_ELF) tools/sign_payload.py
+	python tools/sign_payload.py sign $(POSIX_RW_ELF) --out $@ ;
+
+$(POSIX_RW_H): $(POSIX_RW_SIGNED) example/qemu_loongarch64/elf_blob.py
+	python example/qemu_loongarch64/elf_blob.py --input $(POSIX_RW_SIGNED) \
+	       --output $@ --name ark_example_posix_rw ;
+
+$(BUILD)/example/qemu_loongarch64/elf_demo.o: $(POSIX_RW_H)
+$(BUILD)/example/qemu_loongarch64/elf_demo.o: CFLAGS += -DARKRTOS_POSIX_RWDEMO=1
+endif
 
 # Linux 系统调用 ABI 示例（linux_hello.elf）：与 hello.elf 走完全相同的
 # 装载路径（写文件 -> exec -> 降权任务），区别只在程序内部：它只发 Linux
