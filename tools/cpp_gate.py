@@ -39,18 +39,22 @@
   E. `host-cases`：宿主两档（堆 512/atexit 4 与 堆 0/atexit 0）跑
      `kernelsrc/tests/test_cpp_host.c`，都要打出 `CPP HOST OK`。
   F. `default-build` / `cpp-build`：QEMU 实跑，见上。`--no-build` 时跳过。
-  G. `abi-guard`：`operator new` 一组必须包在 `__GNUC__ || __clang__` 里
-     （armcc5 不支持 asm 标签，硬塞过去是一个编不过的文件，而不是「不支持
-     的一个功能」），且 new 失败走 `cpp_fatal` 而不是返回空。
+  G. `abi-guard`：`operator new` 一组必须两条落法都在——GCC/clang 用 asm
+     标签改名，armcc5/IAR 直接定义成修饰名标识符（`_Znwj` 等）——且 new
+     失败走 `cpp_fatal` 而不是返回空。
   H. `parser-selfcheck`：把好日志按四种坏法改（少一行、读数改错、关档带
      `[cpp]`、pending 不为 0），每种都必须被判红。
+  I. `symbols-armcc5`：用 ARM Compiler 5 编 `arkrtos_cpp.c`（Cortex-M4），
+     `fromelf -s` 里六个 ILP32 修饰名（`_Znwj` 等）必须在、LP64 名不在；
+     关档同一 TU 零导出。缺 armcc5 是 FAIL，不是 SKIP。
 
 不覆盖
 ------
   * 异常（`-fno-exceptions`）与 RTTI（`-fno-rtti`）：目标上没有 libstdc++，
     要它们等于要整份 EH 运行期。docs/C++支持.md 里写明这是取舍，不是遗漏。
-  * armcc5 / IAR：asm 标签不可用，operator new 一组在那边缺席，只能走
-    `arkrtos_cpp_malloc()`。真机也没跑过（本机只有 QEMU）。
+  * armcc5 / IAR：asm 标签不可用，但 C 标识符可以直接取修饰名（`_Znwj`），
+    所以 operator new 一组在那边**也在**，只是换一种写法给出同一个符号。
+    真机也没跑过（本机只有 QEMU 与 armcc5 的编译/符号读数）。
 
 用法
 ----
@@ -491,25 +495,33 @@ def check_host_cases(cc):
 def check_abi_guard():
     src = read_text("kernelsrc/src/arkrtos_cpp.c")
     problems = []
-    if "_Znwm" not in src:
-        problems.append("找不到 _Znwm（operator new 的 LP64 修饰名没接）")
-    # 条件可以写在同一个 #if 里（HEAP>0 && GNU/clang），也可以是并列的两层；
-    # 只要有一处把 __GNUC__/__clang__ 与 operator new 绑在一起就算过。
+    # 两条 ABI 落地路径都必须在：GCC/clang 用 asm 标签改名，armcc5/IAR 直接
+    # 把函数定义成修饰名。少一条就是某个工具链上 operator new 静默不存在。
+    for sym in ("_Znwm", "_Znwj", "_ZdlPv", "_ZdaPv", "_ZdlPvm", "_ZdlPvj",
+                "_ZdaPvm", "_ZdaPvj"):
+        if sym not in src:
+            problems.append("找不到 %s（某个 size_t 宽度下的修饰名没接）" % sym)
     guard = re.search(r"#if[^\n]*(?:__GNUC__)[^\n]*(?:__clang__)", src)
     if not guard:
-        problems.append("operator new 一组没有包在 __GNUC__ || __clang__ 里"
-                        "（armcc5 不支持 asm 标签，必须显式缺席）")
-    if not re.search(r"ASM|__asm__", src):
-        problems.append("找不到 asm 标签（修饰名是怎么给出的？）")
-    if not re.search(r'cpp_fatal\("operator new', src):
-        problems.append("new 失败没有走 cpp_fatal（返回空 = 让调用者解引用空指针）")
+        problems.append("找不到 __GNUC__ || __clang__ 分支（asm 标签那条路径）")
+    if not re.search(r"__asm__\(\s*CPP_STR", src):
+        problems.append("asm 标签没走两级字符串化（单级 #x 会得到宏名本身）")
+    # 非 GNU 分支：必须真的用 CPP_SYM_* 当函数名定义出来。
+    if not re.search(r"#else[\s\S]{0,400}?CPP_SYM_NEW\s*\(\s*cpp_size_t", src):
+        problems.append("没有 armcc5/IAR 分支（标识符当修饰名的落法）")
+    # 两条路径共用同一个实现体，失败必须走 cpp_fatal。
+    if not re.search(r"cpp_fatal\(\s*what\s*\)", src):
+        problems.append("分配失败没有走 cpp_fatal（返回空 = 让调用者解引用空指针）")
+    if "operator new: out of C++ heap" not in src:
+        problems.append("找不到 operator new 的停机说明字符串")
     if not re.search(r'cpp_fatal\("pure virtual call"', src):
         problems.append("__cxa_pure_virtual 没有走 cpp_fatal")
     if problems:
         bad("abi-guard", "；".join(problems))
     else:
         ok("abi-guard",
-           "new/delete 只在 GNU/clang 下用 asm 标签；new 失败与纯虚调用都记 CPPFAIL 停机")
+           "双路径 ABI：GNU/clang 用 asm 标签、armcc5/IAR 用修饰名标识符；"
+           "new 失败与纯虚调用都记 CPPFAIL 停机")
 
 
 # ------------------------------------------------- C2 RV32 ILP32 ABI 名字
@@ -550,6 +562,97 @@ def check_symbols_rv32(gcc, nm):
             ok("symbols-rv32",
                "ILP32 名字齐：%s；LP64 名（_Znwm 等）一个都没有"
                % ", ".join(RV32_ABI_SYMBOLS[4:]))
+
+# ------------------------------------------- C3 armcc5 修饰名标识符路径
+
+# ARM Compiler 5 不支持 asm 标签，operator new 一组走「把函数直接定义成
+# 修饰名」。这条判据存在的意义：没有它，这段代码只有 GNU 编译器编过，armcc5
+# 那一半永远是「文档里说支持」。
+ARMCC_CANDIDATES = [
+    r"D:\Keil_v5\ARM\ARMCC\bin\armcc.exe",
+    r"C:\Keil_v5\ARM\ARMCC\bin\armcc.exe",
+]
+FROMELF_CANDIDATES = [
+    r"D:\Keil_v5\ARM\ARMCC\bin\fromelf.exe",
+    r"C:\Keil_v5\ARM\ARMCC\bin\fromelf.exe",
+]
+# Cortex-M4 是 ILP32：只该出现 j 结尾的名字，m 结尾一个都不许有。
+ARMCC_ABI_SYMBOLS = ["_Znwj", "_Znaj", "_ZdlPv", "_ZdaPv", "_ZdlPvj", "_ZdaPvj"]
+ARMCC_INCS = ["kernelsrc/include", "kernelsrc/components/mdk_trace",
+              "board/stm32f427", "config"]
+def find_exe(cands, given):
+    if given:
+        return given if os.path.isfile(given) else None
+    for c in cands:
+        if os.path.isfile(c):
+            return c
+    return None
+
+ARMCC_BASE_DEFS = ["-DARKRTOS_USE_CPP=1", "-DARKRTOS_SIGN_KEY_LOCAL=1",
+                   "-DMDK_TRACE_CPU_HZ=100000000"]
+
+def check_symbols_armcc(armcc, fromelf):
+    src = "kernelsrc/src/arkrtos_cpp.c"
+    problems = []
+    with TempDir() as td:
+        with open(os.path.join(td, "arkrtos_sign_key_local.h"), "w",
+                  encoding="utf-8") as f:
+            f.write(SIGN_KEY_HEADER)
+        incs = ["-I" + td.replace("\\", "/")] + \
+               ["-I" + i for i in ARMCC_INCS]
+        base = [armcc, "--c99", "-c", "--cpu=Cortex-M4.fp", "--littleend"]
+        # 开档：六个 ILP32 修饰名都要在，LP64 名一个都不许有。
+        obj_on = os.path.join(td, "cpp_armcc_on.o")
+        rc, out = run(base + ["-o", obj_on] + ARMCC_BASE_DEFS
+                      + ["-DARKRTOS_CPP_HEAP_BYTES=512",
+                         "-DARKRTOS_CPP_ATEXIT_MAX=4"]
+                      + incs + [src])
+        if rc != 0:
+            bad("symbols-armcc5", "armcc5 开档编译失败：%s" % out.strip()[-300:])
+            return
+        rc, out = run([fromelf, "--text", "-s", obj_on])
+        if rc != 0:
+            bad("symbols-armcc5", "fromelf 读不出符号：%s" % out.strip()[-300:])
+            return
+        have = set()
+        for ln in out.splitlines():
+            parts = ln.split()
+            if len(parts) >= 3 and parts[1].startswith("_"):
+                have.add(parts[1])
+        miss = [x for x in ARMCC_ABI_SYMBOLS if x not in have]
+        bad64 = [x for x in ("_Znwm", "_Znam", "_ZdlPvm", "_ZdaPvm") if x in have]
+        if miss:
+            problems.append("armcc5 缺 ILP32 修饰名 %d 个：%s"
+                            % (len(miss), ", ".join(miss)))
+        if bad64:
+            problems.append("armcc5(Cortex-M4) 出现 LP64 名字：%s"
+                            % ", ".join(bad64))
+        # 关档：同一个 TU 编成空，不许再有这些符号（OFF IS OFF）。
+        obj_off = os.path.join(td, "cpp_armcc_off.o")
+        rc, out = run(base + ["-o", obj_off] + ARMCC_BASE_DEFS
+                      + ["-DARKRTOS_CPP_HEAP_BYTES=0",
+                         "-DARKRTOS_CPP_ATEXIT_MAX=0"]
+                      + incs + [src])
+        if rc != 0:
+            problems.append("armcc5 关档编译失败：%s" % out.strip()[-200:])
+        else:
+            rc, out = run([fromelf, "--text", "-s", obj_off])
+            if rc != 0:
+                problems.append("fromelf 读不出关档符号")
+            else:
+                leaked = []
+                for ln in out.splitlines():
+                    parts = ln.split()
+                    if len(parts) >= 3 and parts[1] in ARMCC_ABI_SYMBOLS:
+                        leaked.append(parts[1])
+                if leaked:
+                    problems.append("armcc5 关档仍导出 %s（OFF IS OFF 破了）"
+                                    % ", ".join(leaked))
+    if problems:
+        bad("symbols-armcc5", "；".join(problems))
+    else:
+        ok("symbols-armcc5",
+           "armcc5(Cortex-M4) 开档六个 ILP32 修饰名全在、关档零导出")
 
 # ------------------------------------------------------------- F 构建与实跑
 
@@ -855,6 +958,10 @@ def main():
                     help="RISC-V gcc（默认 D:/Artchip/.../riscv64-unknown-elf-gcc）")
     ap.add_argument("--qemu-rv32", default=None,
                     help="qemu-system-riscv32（默认 D:/env/tools/qemu/...）")
+    ap.add_argument("--armcc", default=None,
+                    help="ARM Compiler 5（默认 D:/Keil_v5/ARM/ARMCC/bin/armcc.exe）")
+    ap.add_argument("--fromelf", default=None,
+                    help="fromelf（默认 D:/Keil_v5/ARM/ARMCC/bin/fromelf.exe）")
     ap.add_argument("--no-build", action="store_true",
                     help="跳过重建，直接用 build/qemu_loongarch64 里现成的镜像")
     ap.add_argument("--no-qemu", action="store_true",
@@ -902,6 +1009,15 @@ def main():
             rv_nm = None
     if rv is not None and rv_nm is not None:
         check_symbols_rv32(rv, rv_nm)
+
+    armcc = find_exe(ARMCC_CANDIDATES, a.armcc)
+    fromelf = find_exe(FROMELF_CANDIDATES, a.fromelf)
+    if armcc is None or fromelf is None:
+        bad("toolchain-armcc5",
+            "找不到 armcc5/fromelf（用 --armcc/--fromelf 指定；"
+            "跳过等于对 armcc5 那半条 ABI 假绿）")
+    else:
+        check_symbols_armcc(armcc, fromelf)
 
     check_abi_guard()
     check_parser_selfcheck()

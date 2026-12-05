@@ -515,70 +515,83 @@ void __cxa_guard_abort(long long *guard)
 
 /* ---- operator new / delete ----
  *
- * 这些名字是 Itanium C++ ABI 的**外部符号名**，不是 C 标识符，所以用 GCC 的
- * asm 标签把 C 函数改名过去：`operator new(size_t)` 在 LP64 上是 `_Znwm`
- * （m = unsigned long），在 ILP32 上是 `_Znwj`（j = unsigned int）。asm 标签
- * 是 GCC/clang 的扩展；ARM Compiler 5（armcc）不支持，那一侧要么用
- * armclang（同为 clang 前端，能用），要么把本节换成 .cpp 编译 —— 这一点
- * 写进 docs/C++支持.md，不在这里假装跨编译器。
+ * 这六个名字是 Itanium C++ ABI 的**外部符号名**，不是普通的 C 标识符，所以
+ * 落地有两条路径，按编译器能力二选一：
+ *
+ *   * GCC / clang（宿主、LA64、RV32、armclang）：用 `__asm__("_Znwm")` 把
+ *     一个 C 函数改名过去。`operator new(size_t)` 在 LP64 上是 `_Znwm`
+ *     （m = unsigned long），在 ILP32 上是 `_Znwj`（j = unsigned int）。
+ *   * ARM Compiler 5（armcc5）/ IAR：不支持 asm 标签，但 C 标识符允许
+ *     前导下划线与大小写混合，于是直接把函数**定义成** `_Znwj` 这样的名字
+ *     ——编出来的外部符号和 asm 标签那条路一模一样。这不是「支持不了所以
+ *     缺席」，是换一种写法给出同一个 ABI。
+ *
+ * 两条路径的实现体是同一份 `cpp_heap_alloc()`，包装层只负责「符号叫什么」，
+ * 语义上没有分叉。
  *
  * 只提供**抛出版本**：-fno-exceptions 下调用方本来就不处理异常，失败停机
  * 是唯一说得通的语义。nothrow 变体（`_ZnwmRKSt9nothrow_t`）需要 std::nothrow
  * 对象，属于 libstdc++；本模块不提供，文档写明。
  */
-#if (ARKRTOS_CPP_HEAP_BYTES > 0) && (defined(__GNUC__) || defined(__clang__))
+#if (ARKRTOS_CPP_HEAP_BYTES > 0)
 
 #if defined(_LP64) || defined(__LP64__) || \
     (defined(__SIZEOF_SIZE_T__) && (__SIZEOF_SIZE_T__ == 8))
 typedef unsigned long cpp_size_t;
-#define CPP_MANGLE_NEW      "_Znwm"
-#define CPP_MANGLE_NEWA     "_Znam"
-#define CPP_MANGLE_DEL      "_ZdlPv"
-#define CPP_MANGLE_DELA     "_ZdaPv"
-#define CPP_MANGLE_DELSZ    "_ZdlPvm"
-#define CPP_MANGLE_DELASZ   "_ZdaPvm"
+#define CPP_SYM_NEW      _Znwm
+#define CPP_SYM_NEWA     _Znam
+#define CPP_SYM_DEL      _ZdlPv
+#define CPP_SYM_DELA     _ZdaPv
+#define CPP_SYM_DELSZ    _ZdlPvm
+#define CPP_SYM_DELASZ   _ZdaPvm
 #else
 typedef unsigned int cpp_size_t;
-#define CPP_MANGLE_NEW      "_Znwj"
-#define CPP_MANGLE_NEWA     "_Znaj"
-#define CPP_MANGLE_DEL      "_ZdlPv"
-#define CPP_MANGLE_DELA     "_ZdaPv"
+#define CPP_SYM_NEW      _Znwj
+#define CPP_SYM_NEWA     _Znaj
+#define CPP_SYM_DEL      _ZdlPv
+#define CPP_SYM_DELA     _ZdaPv
 /* 带尺寸的 delete 在 ILP32 上是 (void*, unsigned int) —— 尺寸形参同样是
  * size_t，所以结尾是 j 不是 m。写错的名字链接期才会暴露（RV32 首次构建
  * 就是这样抓到的：`undefined reference to operator delete(void*, unsigned int)`）。 */
-#define CPP_MANGLE_DELSZ    "_ZdlPvj"
-#define CPP_MANGLE_DELASZ   "_ZdaPvj"
+#define CPP_SYM_DELSZ    _ZdlPvj
+#define CPP_SYM_DELASZ   _ZdaPvj
 #endif
 
-#define CPP_ABI_NAME(name)  __asm__(name)
-
-void *cpp_op_new(cpp_size_t n) CPP_ABI_NAME(CPP_MANGLE_NEW);
-void *cpp_op_new_array(cpp_size_t n) CPP_ABI_NAME(CPP_MANGLE_NEWA);
-void  cpp_op_delete(void *p) CPP_ABI_NAME(CPP_MANGLE_DEL);
-void  cpp_op_delete_array(void *p) CPP_ABI_NAME(CPP_MANGLE_DELA);
-void  cpp_op_delete_sz(void *p, cpp_size_t n) CPP_ABI_NAME(CPP_MANGLE_DELSZ);
-void  cpp_op_delete_array_sz(void *p, cpp_size_t n) CPP_ABI_NAME(CPP_MANGLE_DELASZ);
-
-void *cpp_op_new(cpp_size_t n)
+/* 唯一实现体：分配失败即停机——-fno-exceptions 下没有第二条路可走。 */
+static void *cpp_heap_alloc(cpp_size_t n, const char *what)
 {
     void *p = arkrtos_cpp_malloc((uint32)n);
 
     if(p == 0)
     {
-        cpp_fatal("operator new: out of C++ heap");
+        cpp_fatal(what);
     }
     return p;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+
+/* 两级字符串化：先把 CPP_SYM_NEW 展开成 `_Znwm`，再变成字符串字面量。
+ * 单级 `#x` 会因为 `#` 抑制参数展开而得到 "CPP_SYM_NEW"。 */
+#define CPP_STR_(x)     #x
+#define CPP_STR(x)      CPP_STR_(x)
+#define CPP_ABI_NAME(s) __asm__(CPP_STR(s))
+
+void *cpp_op_new(cpp_size_t n) CPP_ABI_NAME(CPP_SYM_NEW);
+void *cpp_op_new_array(cpp_size_t n) CPP_ABI_NAME(CPP_SYM_NEWA);
+void  cpp_op_delete(void *p) CPP_ABI_NAME(CPP_SYM_DEL);
+void  cpp_op_delete_array(void *p) CPP_ABI_NAME(CPP_SYM_DELA);
+void  cpp_op_delete_sz(void *p, cpp_size_t n) CPP_ABI_NAME(CPP_SYM_DELSZ);
+void  cpp_op_delete_array_sz(void *p, cpp_size_t n) CPP_ABI_NAME(CPP_SYM_DELASZ);
+
+void *cpp_op_new(cpp_size_t n)
+{
+    return cpp_heap_alloc(n, "operator new: out of C++ heap");
+}
+
 void *cpp_op_new_array(cpp_size_t n)
 {
-    void *p = arkrtos_cpp_malloc((uint32)n);
-
-    if(p == 0)
-    {
-        cpp_fatal("operator new[]: out of C++ heap");
-    }
-    return p;
+    return cpp_heap_alloc(n, "operator new[]: out of C++ heap");
 }
 
 void cpp_op_delete(void *p)
@@ -605,6 +618,42 @@ void cpp_op_delete_array_sz(void *p, cpp_size_t n)
     arkrtos_cpp_free(p);
 }
 
-#endif /* heap > 0 && GNU */
+#else /* armcc5 / IAR：不支持 asm 标签，标识符本身就是修饰名 */
+
+void *CPP_SYM_NEW(cpp_size_t n)
+{
+    return cpp_heap_alloc(n, "operator new: out of C++ heap");
+}
+
+void *CPP_SYM_NEWA(cpp_size_t n)
+{
+    return cpp_heap_alloc(n, "operator new[]: out of C++ heap");
+}
+
+void CPP_SYM_DEL(void *p)
+{
+    arkrtos_cpp_free(p);
+}
+
+void CPP_SYM_DELA(void *p)
+{
+    arkrtos_cpp_free(p);
+}
+
+void CPP_SYM_DELSZ(void *p, cpp_size_t n)
+{
+    (void)n;
+    arkrtos_cpp_free(p);
+}
+
+void CPP_SYM_DELASZ(void *p, cpp_size_t n)
+{
+    (void)n;
+    arkrtos_cpp_free(p);
+}
+
+#endif /* __GNUC__ || __clang__ */
+
+#endif /* ARKRTOS_CPP_HEAP_BYTES > 0 */
 
 #endif /* ARKRTOS_USE_CPP */

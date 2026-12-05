@@ -112,22 +112,23 @@ ERR_NOMEM / ERR_FULL`），**不会停机**——停机语义只属于编译器�
 验收判据不看"文档说接了"，看读数：两个 QEMU 目标上的演示都是
 `[cpp] ctor-runs=1 tag=0x55aa0001` ——非 1 就说明构造器没跑或跑了两次。
 
-## 六、`operator new` 的 asm 标签与 armcc / IAR 的限制
+## 六、`operator new` 的两条落法：asm 标签与修饰名标识符
 
 C++ 编译器调用的是**修饰名**：LP64 下 `operator new(size_t)` = `_Znwm`，
 `new[]` = `_Znam`，`delete(void*)` = `_ZdlPv`。本仓库所有构建清单都是显式
-文件列表，新增 `.cpp` 要给每一套构建都加一行，所以这一组用
-**C 函数 + `__asm__("_Znwm")` 改名**实现，一个 `.c` 就够。
+文件列表，新增 `.cpp` 要给每一套构建都加一行，所以这一组用 C 函数实现，
+"符号叫什么"按编译器能力二选一：
 
-代价是"命名"这件事依赖编译器：
-
-* **GCC / clang**：支持 `__asm__` 标签，这一组存在（本仓库 LA64 / RV32 / 宿主
-  GCC 均实测）。
-* **armcc5 / armclang / IAR**：`__asm__` 标签不是同一个东西（armcc5 根本没有）。
-  所以这一组包在 `#if defined(__GNUC__) || defined(__clang__)` 里，**在那几个
-  编译器下是明确缺席**，而不是留一份编不过的文件。那边用 C++ 就调
-  `arkrtos_cpp_malloc()` / `arkrtos_cpp_free()`，或者自己实现 `operator new`
-  转调它们（注意别与 libstdc++ 重复定义）。
+* **GCC / clang（LA64 / RV32 / 宿主 / armclang）**：支持 `__asm__` 标签，于是
+  `void *cpp_op_new(...) __asm__("_Znwm")` 一个 `.c` 就够（本仓库 LA64 / RV32 /
+  宿主 GCC 均实测）。
+* **armcc5 / IAR**：没有 `__asm__` 标签，但 C 标识符允许前导下划线与大小写
+  混合——`_Znwj` 本身就是合法标识符。于是直接把函数**定义成** `_Znwj` 这样的
+  名字，编出来的外部符号与 asm 标签那条路**逐字节相同**。这不是"支持不了所以
+  缺席"，是同一条 ABI 换一种写法（`cpp_gate.py` 的 `symbols-armcc5` 判据用
+  `fromelf -s` 逐个钉住六个名字，且关档零导出）。
+* 两条路径共用同一份 `cpp_heap_alloc()`，包装层只负责符号名，语义没有分叉；
+  `new` 失败一律走 `cpp_fatal()` 停机。
 * 修饰名与指针宽度绑定：LP64 是 `_Znwm` / `_ZdlPvm`，ILP32 是 `_Znwj` /
   `_ZdlPvj`（`j` = `unsigned int` 的 `size_t`，**带尺寸的 delete 结尾也是 `j`
   不是 `m`**）。实现里两组都写了，用 `sizeof` 选，不假设"一定是 LP64"。
@@ -137,6 +138,9 @@ C++ 编译器调用的是**修饰名**：LP64 下 `operator new(size_t)` = `_Znw
   两边错得一样，所以在 32 位宿主上一路自洽、只有真编 ILP32 交叉目标才暴露。
   现在 `cpp_gate.py` 的 `symbols-rv32` 判据把"ILP32 名字齐、LP64 名字一个都
   不许有"钉住了。
+
+> 仍未验的是**真板上的十行读数**（本机只有 QEMU 与 armcc5 的编译/符号读数），
+> 见 [真机验收清单](真机验收清单.md) R-17。
 
 ## 七、不提供的东西（明确取舍，不是遗漏）
 
@@ -210,10 +214,11 @@ atexit 0 档 **18 checks**，`-Wall -Wextra -Werror` 零告警。失败路径（
 | `switch-default` | 三个开关默认值 + Kconfig + defconfig + autoconf 四处一致 |
 | `symbols-off` | 关档 LA64 编译，`nm` 零已定义全局符号 |
 | `symbols-on` | 开档 13 个 ABI 名字逐个查在 |
-| `headers-cxx` | 89 个公共头合成一个 TU，g++（`-std=c++14`）与 gcc（`-std=gnu11`）各编一遍 |
+| `headers-cxx` | 91 个公共头合成一个 TU，g++（`-std=c++14`）与 gcc（`-std=gnu11`）各编一遍 |
 | `host-cases` | 宿主两档用例 |
-| `abi-guard` | `operator new` 一组只在 GNU/clang 下用 asm 标签；new 失败与纯虚调用走 `cpp_fatal` |
+| `abi-guard` | `operator new` 一组两条落法都在（GNU/clang 用 asm 标签、armcc5/IAR 用修饰名标识符）；new 失败与纯虚调用走 `cpp_fatal` |
 | `symbols-rv32` | ILP32 档编译，`nm` 里 `_Znwj` / `_ZdlPvj` 等齐全，LP64 名（`_Znwm` / `_ZdlPvm`）一个都没有 |
+| `symbols-armcc5` | armcc5(Cortex-M4) 编 `arkrtos_cpp.c`，`fromelf -s` 六个 ILP32 修饰名全在、LP64 名不在；关档零导出。缺 armcc5 是 FAIL 不是 SKIP |
 | `default-build` / `cpp-build` | QEMU(la64) 实跑：默认档 0 条 `[cpp]`；开档十行读数**逐项等于预期值** |
 | `rv32-default` / `rv32-cpp` | QEMU(rv32) 同上：默认档 0 条 `[cpp]`，开档十行读数与 LA64 逐字节相同 |
 | `parser-selfcheck` | 好日志判绿；缺行 / 读数错 / atexit 表没清 / 关档混进 `[cpp]` 四种坏法全判红 |
@@ -221,5 +226,5 @@ atexit 0 档 **18 checks**，`-Wall -Wextra -Werror` 零告警。失败路径（
 ## 九、已知限制（摘要）
 
 见 [已知限制](已知限制.md) 第二节。要点：单核语义、无异常/无 RTTI/无 libstdc++、
-armcc5 与 IAR 下 `operator new` 一组缺席、guard 的多核并发首次构造不保证、
-真机未验（本机只有 QEMU）、`CPP_HEAP_BYTES` 里的临界区随大小变长。
+guard 的多核并发首次构造不保证、真机未验（本机只有 QEMU 与 armcc5 的
+编译/符号读数）、`CPP_HEAP_BYTES` 里的临界区随大小变长。
