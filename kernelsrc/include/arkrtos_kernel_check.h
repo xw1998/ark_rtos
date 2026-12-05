@@ -40,6 +40,12 @@ uint8 arkrtos_kernel_user_ro_ok(const void *p, uint32 len);
  * caller's own firmware window (string literals). */
 uint8 arkrtos_kernel_user_name_ok(const void *p, uint32 len);
 
+/* A code pointer (callback / handler entry) that the kernel will branch to:
+ * it must sit inside the CALLER's own firmware window, not kernel flash and
+ * not another App's slot. Used by the App IRQ ABI (SVC 0x24) so an App cannot
+ * register a handler that points at kernel code or a neighbour's image. */
+uint8 arkrtos_kernel_user_code_own_ok(const void *p);
+
 /* 参数块字宽（U-18 剩余项，协议形状见 arkrtos_svc_abi.h）。
  *
  * 宽档（ARKRTOS_SVC_WIDE_ARGS == 1）内核只认带 ARKRTOS_SVC_SUB_WORD 标记的

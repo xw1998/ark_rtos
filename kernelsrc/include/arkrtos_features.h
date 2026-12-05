@@ -310,6 +310,38 @@
 #define ARKRTOS_USE_IRQ                 0
 #endif
 
+/* App 注册中断的 ABI（SVC 0x24，`ARKRTOS_USE_APP_IRQ`）。
+ *
+ * 0 = 关（默认）：arkrtos_irq.c 里的 App 表、服务任务与 SVC 0x24 都不编入，
+ *     `nm` 查不到任何 `arkrtos_app_irq_*`；镜像与本开关引入前逐字节相同。
+ * 1 = 开：未特权 App 可以用 `arkrtos_app_irq_register()` 把自己的一条中断线
+ *     挂上，handler 地址由内核校验落在**调用者自己的代码区**；中断到来时
+ *     内核 ISR 只置挂起位并投递一个信号量，真正的 App handler 由内核服务
+ *     任务通过 SEC-G08 的 upcall 通道在**该 App 的 PLV3 上下文**里执行。
+ *
+ * 为什么需要这条 ABI：内核的 `arkrtos_irq_attach()` 是特权态入口，App 拿不到
+ * 它的调用权；没有这条通道，「未特权 App + handler 态」这一组合在 ABI 层
+ * 根本不存在（32 位事件集的那条验证档位就是卡在这里）。
+ *
+ * 依赖：`ARKRTOS_USE_IRQ=1`（挂线要有账本）、`ARKRTOS_USE_USHELL_ISO=1`
+ * （要 upcall 通道；后者要求 PRIV + PAGING + LA64 port）。依赖不满足时
+ * arkrtos_config.h 直接 #error，不留给链接期。
+ *
+ * 边界（写死，别读成全功能）：
+ *   - 一条线一个 App，**不共享**；已被内核驱动占用的线注册会失败；
+ *   - handler 在 upcall 线程里跑（与 App 本体并发），不是「在 App 原栈上
+ *     插一帧」，所以 ISR 到 handler 之间有一次任务切换与一次线程创建；
+ *   - 同一空间同一时刻只有一条 upcall 在跑，连续中断**合并**（coalesce），
+ *     计数进 `coalesced`；不排队、不丢事件以外的东西（电平型线天然可合并，
+ *     边沿型线请 App 自己读 FIFO 直到空）；
+ *   - handler 不得依赖 TLS（upcall 线程 tp=0），不得长阻塞——这是 SDK 的
+ *     写法约束，不是内核能在运行期挡住的；
+ *   - 不做中断亲和性、不共享、不嵌套（与 ARKRTOS_USE_IRQ 的口径一致）。
+ * 由 Kconfig 选择（config ARKRTOS_USE_APP_IRQ）。 */
+#ifndef ARKRTOS_USE_APP_IRQ
+#define ARKRTOS_USE_APP_IRQ             0
+#endif
+
 /* Linux 驱动源码级移植层（kernelsrc/linuxshim/ + arkrtos_ldrv.c）。
  *
  * 0 = 关：arkrtos_ldrv.c / arkrtos_ldrv_gpio_mxc.c 都编成空 TU，头文件不进

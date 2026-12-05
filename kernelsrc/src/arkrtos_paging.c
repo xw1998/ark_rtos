@@ -86,6 +86,9 @@
 
 #include "arkrtos_partition.h"    /* kernel only: single source of addresses */
 #include "arkrtos_cfg.h"          /* arkrtos_task_table: task -> space binding */
+#if (ARKRTOS_USE_APP_IRQ == 1)
+#include "arkrtos_irq.h"          /* arkrtos_app_irq_release_space：进程退出摘线 */
+#endif
 
 /* ------------------------------------------------------------ audit state */
 
@@ -456,6 +459,12 @@ int32 arkrtos_paging_space_release(uint32 space)
     {
         return -1;
     }
+
+#if (ARKRTOS_USE_APP_IRQ == 1)
+    /* 进程收尸路径：先把该空间注册的 App 中断线全部摘掉，再交 port 释放
+     * 地址空间。顺序不能反——摘线要用到空间里的 upcall 区判据。 */
+    arkrtos_app_irq_release_space(space);
+#endif
 
     return arkrtos_port_paging_space_release(space);
 }

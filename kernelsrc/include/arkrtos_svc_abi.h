@@ -239,4 +239,13 @@ typedef unsigned int arkrtos_svc_arg_t;
 #define ARKRTOS_ESET_SUB_GET                (5u)
 #define ARKRTOS_ESET_SUB_DELETE             (6u)
 
+/* ARKRTOS_SVC_APP_IRQ (0x24) - 未特权 App 注册中断（ARKRTOS_USE_APP_IRQ=1）
+ * 参数块固定 4 个字（16 字节，32 位目标）/ 8 个字（64 位目标）：
+ *   p[0] 子命令；p[1] 线号；p[2] 处理器 VA（REGISTER 用）；p[3] 参数。
+ * 只有 PLV3（未特权）的调用者能注册：内核任务与驱动直接调
+ * arkrtos_irq_attach()，不需要这条 ABI。 */
+#define ARKRTOS_APP_IRQ_SUB_REGISTER     (1u)
+#define ARKRTOS_APP_IRQ_SUB_UNREGISTER   (2u)
+#define ARKRTOS_APP_IRQ_SUB_STATS        (3u)
+
 #endif /* __ARKRTOS_SVC_ABI_H__ */

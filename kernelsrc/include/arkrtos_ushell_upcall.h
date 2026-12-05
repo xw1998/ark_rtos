@@ -116,6 +116,18 @@ int32 arkrtos_ushell_upcall_call(uint32 space, uint32 owner_task,
                                  int argc, char **argv, int32 *p_rc);
 
 /**
+* @brief 同上，但把两个**整数**直接塞进初始帧的 a0/a1（寄存器型入口）
+* @param func 回调 int(*)(int, void *)：a0 = a0，a1 = a1（a1 常是设备参数的
+*             VA，必须落在该 App 窗口内，按普通指针用）
+* @details 用于 App 注册中断：handler 拿到的是线号与设备上下文，而不是一条
+*          命令行。参数不搬家、只走寄存器，因此不需要 argv 那种窗口内副本。
+*          与 call() 共用同一段尾流程（占 busy / 建任务 / 写桩 / 等返回）。
+*/
+int32 arkrtos_ushell_upcall_call_raw(uint32 space, uint32 owner_task,
+                                     int (*func)(int, void *arg),
+                                     uint32 a0, uint32 a1, int32 *p_rc);
+
+/**
 * @brief upcall 线程的返回通道（SVC 0x23）：记账后终止自己
 * @param rc  回调的返回值
 * @param plv 这次 syscall 从哪个特权级发出（trap 帧保存的 PPLV）
@@ -150,6 +162,12 @@ unsigned long arkrtos_port_ushell_start(uint32 space, unsigned long stub_va,
                                         unsigned long upcall_sp,
                                         int (*func)(int, char **argv),
                                         int argc, char **argv);
+/* start_raw：与 start 同构，只是帧里 a0/a1 放两个整数（供寄存器型入口），
+ * a2 仍是 func。用于 App 注册中断的 handler。 */
+unsigned long arkrtos_port_ushell_start_raw(uint32 space, unsigned long stub_va,
+                                            unsigned long upcall_sp,
+                                            int (*func)(int, void *arg),
+                                            uint32 a0, uint32 a1);
 
 #else  /* ARKRTOS_USE_USHELL_ISO == 0 */
 
@@ -158,6 +176,9 @@ unsigned long arkrtos_port_ushell_start(uint32 space, unsigned long stub_va,
 #define arkrtos_ushell_upcall_ready(space)              ((void)(space), (int32)0)
 #define arkrtos_ushell_upcall_call(space, owner, fn, argc, argv, p_rc) \
     ((void)(space), (void)(owner), (void)(fn), (void)(argc), (void)(argv), \
+     (void)(p_rc), (int32)ARKRTOS_USHELL_UP_ERR_NOAREA)
+#define arkrtos_ushell_upcall_call_raw(space, owner, fn, a0, a1, p_rc) \
+    ((void)(space), (void)(owner), (void)(fn), (void)(a0), (void)(a1), \
      (void)(p_rc), (int32)ARKRTOS_USHELL_UP_ERR_NOAREA)
 #define arkrtos_ushell_upcall_ret(rc, plv)              \
     ((void)(rc), (void)(plv), (int32)ARKRTOS_USHELL_UP_ERR_CALLER)

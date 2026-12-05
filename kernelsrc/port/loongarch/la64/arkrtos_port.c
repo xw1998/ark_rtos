@@ -3222,6 +3222,56 @@ unsigned long arkrtos_port_ushell_start(uint32 space, unsigned long stub_va,
     return frame_va;
 }
 
+unsigned long arkrtos_port_ushell_start_raw(uint32 space, unsigned long stub_va,
+                                            unsigned long upcall_sp,
+                                            int (*func)(int, void *arg),
+                                            uint32 a0, uint32 a1)
+{
+    /* 与 start() 同构，唯一差别是初始帧里的 $a0/$a1 是两个整数（供寄存器型
+     * 入口：App 注册中断的 handler 拿到线号与设备参数），而不是 argc/argv。
+     * 静态缓冲、帧落点、窗口边界判据、$a2 = func、$tp = 0 全部一致。 */
+    static unsigned long s_up_frame_raw[LA_FR_WORDS];
+    unsigned long win_top = (unsigned long)ARKRTOS_ELF_WINDOW_BASE +
+                            (unsigned long)ARKRTOS_ELF_WINDOW_SIZE;
+    unsigned long frame_va;
+    uint32 i;
+
+    if((stub_va == 0ul) || (func == 0) ||
+       (upcall_sp < (unsigned long)LA_FR_SIZE))
+    {
+        return 0ul;
+    }
+
+    frame_va = (upcall_sp & ~0xFul) - (unsigned long)LA_FR_SIZE;
+
+    if((frame_va < (stub_va + (unsigned long)ARKRTOS_USHELL_UP_PAGE_SIZE)) ||
+       ((frame_va + (unsigned long)LA_FR_SIZE) > win_top))
+    {
+        return 0ul;
+    }
+
+    for(i = 0u; i < LA_FR_WORDS; i++)
+    {
+        s_up_frame_raw[i] = 0ul;
+    }
+
+    s_up_frame_raw[LA_FR_RA]      = upcall_sp;
+    s_up_frame_raw[LA_FR_SP]      = upcall_sp;
+    s_up_frame_raw[LA_FR_A0]      = (unsigned long)a0;
+    s_up_frame_raw[LA_FR_A0 + 1u] = (unsigned long)a1;
+    s_up_frame_raw[LA_FR_A0 + 2u] = (unsigned long)func;
+    s_up_frame_raw[LA_FR_ERA]     = stub_va;
+    s_up_frame_raw[LA_FR_PRMD]    = LA_PRMD_INIT;
+
+    if(arkrtos_port_paging_write_space(space, frame_va, s_up_frame_raw,
+                                       LA_FR_WORDS) != 0)
+    {
+        return 0ul;
+    }
+
+    return frame_va;
+}
+
 #endif /* ARKRTOS_USE_USHELL_ISO */
 
 #if (ARKRTOS_USE_PAGING_DEMAND == 1)

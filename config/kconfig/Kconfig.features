@@ -625,6 +625,31 @@ config ARKRTOS_USE_IRQ
 	  ports keep their static dispatch, and the image is byte-for-byte
 	  what it was before this option existed.
 
+config ARKRTOS_USE_APP_IRQ
+	bool "Let an unprivileged App register an interrupt handler (SVC 0x24)"
+	depends on ARKRTOS_USE_IRQ && ARKRTOS_USE_PRIV && ARKRTOS_USE_PAGING && \
+	           ARKRTOS_USE_PAGING_PAGES && ARKRTOS_USE_ELF
+	help
+	  Give a PLV3 App a way to hang its own handler on a kernel interrupt
+	  line: arkrtos_app_irq_register() / _unregister() (declared in
+	  arkrtos.h, wrapped over SVC 0x24 in sdk/app_sdk/arkrtos_oslib.c).
+
+	  The handler does not run in interrupt context.  The kernel ISR only
+	  marks the slot pending and wakes one kernel service task; that task
+	  enters the App through the same PLV3 upcall trampoline the ushell
+	  uses (SEC-G08), so a slow handler cannot stretch the interrupt
+	  latency of everyone else, and an App may not touch kernel state by
+	  pretending to be an ISR.
+
+	  Ownership is the page-table space, not the task id: the slot is
+	  dropped automatically when the App's space is released
+	  (arkrtos_paging_space_release -> arkrtos_app_irq_release_space), and
+	  a second App cannot unregister a line it does not own.
+
+	  Off (default) leaves the slot table, the service task and the SVC
+	  handler out of the image entirely: arkrtos_irq.c and arkrtos_task.c
+	  reference no App symbol at all.
+
 config ARKRTOS_USE_LINUX_DRV
 	bool "Source-level port of Linux drivers (platform bus + gpiolib shim)"
 	depends on ARKRTOS_USE_IRQ

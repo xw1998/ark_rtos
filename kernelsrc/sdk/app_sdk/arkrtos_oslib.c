@@ -21,6 +21,9 @@ ARKRTOS_SVC_DECL_1(int32, ARKRTOS_SVC_ESET_CTRL, arkrtos_call_eset_ctrl, arkrtos
 ARKRTOS_SVC_DECL_1(int32, ARKRTOS_SVC_WAITMULTI_CTRL, arkrtos_call_wm_ctrl, arkrtos_svc_arg_t *);
 #endif
 ARKRTOS_SVC_DECL_1(int32, ARKRTOS_SVC_SYNC_CTRL, arkrtos_call_sync_ctrl, arkrtos_svc_arg_t *);
+#if (ARKRTOS_USE_APP_IRQ == 1)
+ARKRTOS_SVC_DECL_1(int32, ARKRTOS_SVC_APP_IRQ, arkrtos_call_app_irq, arkrtos_svc_arg_t *);
+#endif
 
 int32 arkrtos_dev_open(const char *name, uint32 param)
 {
@@ -1338,3 +1341,30 @@ int32 arkrtos_mpool_delete(int32 handle)
     p[0] = ARKRTOS_SVC_SUB(ARKRTOS_MPOOL_SUB_DELETE); p[1] = (uint32)handle; p[2] = 0; p[3] = 0; p[4] = 0; p[5] = 0;
     return arkrtos_call_mpool_ctrl(p);
 }
+
+/* ============================================================
+ * App 注册中断（SVC 0x24，ARKRTOS_USE_APP_IRQ=1）
+ * 参数块 4 个字：p[0] 子命令、p[1] 线号、p[2] 处理器 VA、p[3] 参数。
+ * 内核侧只接受 PLV3 调用者，且处理器/参数必须落在调用者自己的窗口内。
+ * ============================================================ */
+#if (ARKRTOS_USE_APP_IRQ == 1)
+int32 arkrtos_app_irq_register(uint32 irq, int (*handler)(int irq, void *arg), void *arg)
+{
+    arkrtos_svc_arg_t p[4];
+    p[0] = ARKRTOS_SVC_SUB(ARKRTOS_APP_IRQ_SUB_REGISTER);
+    p[1] = irq;
+    p[2] = (arkrtos_svc_arg_t)(arkrtos_uptr_t)handler;
+    p[3] = (arkrtos_svc_arg_t)(arkrtos_uptr_t)arg;
+    return arkrtos_call_app_irq(p);
+}
+
+int32 arkrtos_app_irq_unregister(uint32 irq)
+{
+    arkrtos_svc_arg_t p[4];
+    p[0] = ARKRTOS_SVC_SUB(ARKRTOS_APP_IRQ_SUB_UNREGISTER);
+    p[1] = irq;
+    p[2] = 0;
+    p[3] = 0;
+    return arkrtos_call_app_irq(p);
+}
+#endif /* ARKRTOS_USE_APP_IRQ == 1 */

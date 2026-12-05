@@ -249,6 +249,26 @@ unsigned long arkrtos_port_ushell_start(uint32 space, unsigned long stub_va,
     return g_up_frame;
 }
 
+/* App 注册中断（SVC 0x24）走同一段 upcall 尾流程，只是帧里放两个整数。
+ * 这里记下 a0/a1 与 func，供 App IRQ 用例（若链接进来）断言。 */
+static uint32 g_up_raw_a0;
+static uint32 g_up_raw_a1;
+static int (*g_up_raw_func)(int, void *);
+
+unsigned long arkrtos_port_ushell_start_raw(uint32 space, unsigned long stub_va,
+                                            unsigned long upcall_sp,
+                                            int (*func)(int, void *arg),
+                                            uint32 a0, uint32 a1)
+{
+    g_up_start_space = space;
+    g_up_start_stub_va = stub_va;
+    g_up_start_sp = upcall_sp;
+    g_up_raw_func = func;
+    g_up_raw_a0 = a0;
+    g_up_raw_a1 = a1;
+    return g_up_frame;
+}
+
 /* SEC-G08 M-08-4: before the worker starts, the arguments are copied into the
  * App's own window -- a PLV3 callback cannot read kernel memory, and the
  * shell's argv points at kernel memory. The host has no window, so the words
@@ -1018,6 +1038,9 @@ static void up_reset(void)
     g_up_start_sp = 0ul;
     g_up_start_argc = -1;
     g_up_start_func = NULL;
+    g_up_raw_func = NULL;
+    g_up_raw_a0 = 0u;
+    g_up_raw_a1 = 0u;
     g_up_prev_space = 3u;
     g_up_act_space = 0xFFFFFFFFu;
     g_up_act_calls = 0;
@@ -1346,6 +1369,103 @@ static void t_upcall_iso(void)
     arkrtos_current_task_id = 5;
 }
 
+/* ---- call_raw(): the register-style entry behind App-registered IRQ
+ *      handlers (SVC 0x24). It shares call()'s tail, so this pins its own
+ *      gates plus the one real difference: a0/a1 go straight into the frame
+ *      and nothing is marshaled into the App window. ---- */
+static int32 g_raw_nested_rc;
+
+static int up_raw_cb(int irq, void *arg)
+{
+    (void)irq;
+    (void)arg;
+    return 3;
+}
+
+/* A second raw call on the same space while the first is live must be BUSY
+ * and must not disturb the first one's ledger. */
+static void up_hook_raw_busy(void)
+{
+    int32 r = 0;
+
+    arkrtos_current_task_id = g_up_reg_id;
+    g_raw_nested_rc = arkrtos_ushell_upcall_call_raw(0u, 1u, up_raw_cb, 1u, 2u, &r);
+    (void)arkrtos_ushell_upcall_ret(21, 3u);
+    arkrtos_current_task_id = 5;
+}
+
+static void t_upcall_iso_raw(void)
+{
+    int32 rc = 0;
+    arkrtos_task_t *p_t;
+
+    reset_env();
+    up_reset();
+    g_up_info.upcall_base = UP_BASE;
+    g_up_info.stub_va = UP_BASE;
+    g_up_info.upcall_sp = UP_SP;
+
+    /* ---- parameter gate ---- */
+    CK_I(arkrtos_ushell_upcall_call_raw(0u, 1u, up_raw_cb, 0u, 0u, NULL),
+         ARKRTOS_USHELL_UP_ERR_PARAM);
+    CK_I(arkrtos_ushell_upcall_call_raw(0u, 1u, NULL, 0u, 0u, &rc),
+         ARKRTOS_USHELL_UP_ERR_PARAM);
+    CK_I(arkrtos_ushell_upcall_call_raw(0u, 0u, up_raw_cb, 0u, 0u, &rc),
+         ARKRTOS_USHELL_UP_ERR_PARAM);
+    CK_I(arkrtos_ushell_upcall_call_raw(0u, (uint32)ARKRTOS_TASK_MAX_NUM + 1u,
+                                        up_raw_cb, 0u, 0u, &rc),
+         ARKRTOS_USHELL_UP_ERR_PARAM);
+    CK_I(arkrtos_ushell_upcall_call_raw(ARKRTOS_USHELL_UP_MAX_SPACES, 1u,
+                                        up_raw_cb, 0u, 0u, &rc),
+         ARKRTOS_USHELL_UP_ERR_PARAM);
+    CK_I(g_up_sem_created, 0);
+    CK_I(g_up_reg_entry, 0ul);
+
+    /* ---- no area / no stub / geometry: all refused before allocation ---- */
+    g_up_info.upcall_base = 0ul;
+    CK_I(arkrtos_ushell_upcall_call_raw(0u, 1u, up_raw_cb, 0u, 0u, &rc),
+         ARKRTOS_USHELL_UP_ERR_NOAREA);
+    g_up_info.upcall_base = UP_BASE;
+    g_up_stub_supported = 0;
+    CK_I(arkrtos_ushell_upcall_call_raw(0u, 1u, up_raw_cb, 0u, 0u, &rc),
+         ARKRTOS_USHELL_UP_ERR_NOAREA);
+    g_up_stub_supported = 1;
+    g_up_info.upcall_sp = UP_BASE + (unsigned long)ARKRTOS_USHELL_UP_PAGE_SIZE + 64ul;
+    CK_I(arkrtos_ushell_upcall_call_raw(0u, 1u, up_raw_cb, 0u, 0u, &rc),
+         ARKRTOS_USHELL_UP_ERR_NOAREA);
+    g_up_info.upcall_sp = UP_SP;
+    CK_I(g_up_sem_created, 0);
+
+    /* ---- success: a0/a1 in the frame, no marshaled copy, sp = up_sp ---- */
+    g_up_wait_hook = up_hook_ret;
+    g_up_sem_wait_rc = 0;
+    arkrtos_current_task_id = 5;
+    rc = -1;
+    CK_I(arkrtos_ushell_upcall_call_raw(0u, 1u, up_raw_cb, 37u, 0x1234u, &rc),
+         ARKRTOS_USHELL_UP_OK);
+    CK_I(rc, 77);
+    CK_I(g_up_killed, 1);
+    CK(g_up_raw_func == up_raw_cb);
+    CK_I((int)g_up_raw_a0, 37);
+    CK_I((int)g_up_raw_a1, 0x1234);
+    CK(g_up_start_sp == UP_SP);          /* 不搬参数：帧就在栈顶之下 */
+    CK_I(g_up_ws_bytes, 0u);             /* 窗口一个字节都没写 */
+    p_t = &arkrtos_task_table[0];
+    CK(p_t->stack_top == UP_SP);
+    CK(p_t->stack_ptr == UP_FRAME);
+    CK_I((int)p_t->is_priv, 0);
+    CK_I(g_up_sem_deleted, 1);
+
+    /* ---- busy: second raw call in the same space is refused ---- */
+    g_up_wait_hook = up_hook_raw_busy;
+    rc = 0;
+    CK_I(arkrtos_ushell_upcall_call_raw(0u, 1u, up_raw_cb, 0u, 0u, &rc),
+         ARKRTOS_USHELL_UP_OK);
+    CK_I(g_raw_nested_rc, ARKRTOS_USHELL_UP_ERR_BUSY);
+    CK_I(rc, 21);
+    g_up_wait_hook = NULL;
+}
+
 /* SEC-G08 M-08-4: the trampoline's isolated half. The handler pointer is a
  * genuine window VA -- the fixture never calls it (call() only hands it to the
  * port stub recorder), so "is this handler inside the App's executable region"
@@ -1584,6 +1704,7 @@ int main(void)
     t_trampoline_alive();
     t_print_n();
     t_upcall_iso();
+    t_upcall_iso_raw();
     t_trampoline_isolated();
 
     if (g_failed != 0) {

@@ -43,6 +43,9 @@
 #endif
 #include "arkrtos_eset.h"           /* SVC 0x21 32-bit event set */
 #include "arkrtos_waitmulti.h"      /* SVC 0x22 multi-object probe */
+#if (ARKRTOS_USE_APP_IRQ == 1)
+#include "arkrtos_irq.h"        /* SVC 0x24 App-registered interrupt */
+#endif
 #include "arkrtos_fs.h"    /* SVC 0x1C user file service */
 #include "arkrtos_vfs.h"   /* SVC 0x1C sub 11..17: the VFS namespace face */
 #if ARKRTOS_HW_SAFE
@@ -191,6 +194,15 @@ static uint8 arkrtos_kernel_cb_own_region_ok(const void *p)
 
     /* 内核自身任务没有独立固件区（rom_size==0）：退回“用户可见代码区”判定 */
     return arkrtos_kernel_ptr_flash_ok(p, 2u);
+}
+
+/* 公开版：内核即将跳转执行的代码指针（回调 / 中断处理器入口）必须落在
+ * 调用者自己的固件窗口内。复用上面那条判据，不让「窗口判断」在第二个
+ * 地方被重写、然后慢慢和这里对不上。App 注册中断（SVC 0x24）用它挡
+ * 「处理器指向内核 Flash / 别的 App 槽位」。 */
+uint8 arkrtos_kernel_user_code_own_ok(const void *p)
+{
+    return arkrtos_kernel_cb_own_region_ok(p);
 }
 
 /* 设备读写缓冲区：长度必须为正，且整块落在用户可见 RAM 内。
@@ -766,6 +778,59 @@ static void svc_eset_ctrl(void *p_svc_ctx)
             break;
         case ARKRTOS_ESET_SUB_DELETE:
             ARKRTOS_SVC_RET(p_svc_ctx, (uint32)arkrtos_eset_delete_internal((int32)p[1]));
+            break;
+        default:
+            ARKRTOS_SVC_RET(p_svc_ctx, (uint32)(-1));
+            break;
+    }
+}
+#endif
+
+#if (ARKRTOS_USE_APP_IRQ == 1)
+/* ARKRTOS_SVC_APP_IRQ: 未特权 App 注册中断。参数块固定 4 个字（16 字节，
+ * 32 位口径；宽档按 ARKRTOS_SVC_ARG_BYTES 翻倍）：
+ *   p[0] 子命令；p[1] 线号 / 结果指针；p[2] 处理器 VA；p[3] 参数。
+ * 只有 PLV3 的调用者能注册：特权级证据来自 port 从 trap 帧读出的 PPLV，
+ * 与 SEC-G08 的 upcall 返回同一条证据链。 */
+static void svc_app_irq(void *p_svc_ctx)
+{
+    arkrtos_svc_arg_t *p;
+    unsigned long a0;
+    uint32 plv;
+
+    a0 = ARKRTOS_SVC_ARG(p_svc_ctx, 0);
+    p  = (arkrtos_svc_arg_t *)a0;
+    SVC_WIDE_GUARD(p_svc_ctx, p);
+    if(arkrtos_kernel_svc_args_ok(p, (uint32)ARKRTOS_SVC_ARG_BYTES(16u)) == 0u)
+    {
+        ARKRTOS_SVC_RET(p_svc_ctx, (uint32)(-1));
+        return;
+    }
+    switch(ARKRTOS_SVC_SUB_OF(p[0]))
+    {
+        case ARKRTOS_APP_IRQ_SUB_REGISTER:
+            plv = arkrtos_port_svc_caller_plv(p_svc_ctx);
+            ARKRTOS_SVC_RET(p_svc_ctx,
+                (uint32)arkrtos_app_irq_register_internal(
+                    (uint32)p[1],
+                    (int (*)(int, void *))(arkrtos_uptr_t)p[2],
+                    (void *)(arkrtos_uptr_t)p[3], plv));
+            break;
+        case ARKRTOS_APP_IRQ_SUB_UNREGISTER:
+            ARKRTOS_SVC_RET(p_svc_ctx,
+                (uint32)arkrtos_app_irq_unregister((uint32)p[1]));
+            break;
+        case ARKRTOS_APP_IRQ_SUB_STATS:
+            /* p[1] 是内核要写回的结果指针：必须落在用户可见 RAM 内。 */
+            if(arkrtos_kernel_user_ro_ok((const void *)p[1],
+                    (uint32)sizeof(arkrtos_app_irq_stats_t)) == 0u)
+            {
+                ARKRTOS_SVC_RET(p_svc_ctx, (uint32)(-1));
+                break;
+            }
+            ARKRTOS_SVC_RET(p_svc_ctx,
+                (uint32)arkrtos_app_irq_stats_get(
+                    (arkrtos_app_irq_stats_t *)(arkrtos_uptr_t)p[1]));
             break;
         default:
             ARKRTOS_SVC_RET(p_svc_ctx, (uint32)(-1));
@@ -2823,6 +2888,11 @@ void SVC_Server(void *p_svc_ctx)
     #if (ARKRTOS_USE_USHELL_ISO == 1)
     case ARKRTOS_SVC_USHELL_RET:
         svc_ushell_ret(p_svc_ctx);
+        break;
+    #endif
+    #if (ARKRTOS_USE_APP_IRQ == 1)
+    case ARKRTOS_SVC_APP_IRQ:
+        svc_app_irq(p_svc_ctx);
         break;
     #endif
     default:

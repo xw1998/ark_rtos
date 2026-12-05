@@ -232,6 +232,9 @@
 #ifndef ARKRTOS_USE_APPRUN
 #define ARKRTOS_USE_APPRUN 0
 #endif
+#ifndef ARKRTOS_USE_APP_IRQ
+#define ARKRTOS_USE_APP_IRQ 0
+#endif
 #ifndef ARKRTOS_USE_APP_QUOTA
 #define ARKRTOS_USE_APP_QUOTA 0
 #endif

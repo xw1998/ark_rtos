@@ -279,6 +279,24 @@
 /* Linux 驱动 shim 的 request_irq 一族挂在内核中断账本上（arkrtos_irq.c）。
  * 没有账本时它只能返回 -ENOSYS —— 那是「接口在、语义不在」，不算实现，
  * 所以在这里拦成编译错误，而不是留到链接期或运行期才发现。 */
+/* 宿主用例（ARKRTOS_APP_IRQ_HOST_TEST）在 PC 上验账本状态机，没有页表 /
+ * 特权级硬件，所以这四条前提检查只在真实构建里生效；用例侧用桩顶替
+ * paging / upcall 两个依赖。 */
+#ifndef ARKRTOS_APP_IRQ_HOST_TEST
+#if (ARKRTOS_USE_APP_IRQ == 1) && (ARKRTOS_USE_IRQ != 1)
+#error "ARKRTOS_USE_APP_IRQ=1 requires ARKRTOS_USE_IRQ=1: the App handler has to hang on the kernel interrupt ledger."
+#endif
+#if (ARKRTOS_USE_APP_IRQ == 1) && (ARKRTOS_USE_PRIV != 1)
+#error "ARKRTOS_USE_APP_IRQ=1 requires ARKRTOS_USE_PRIV=1: 'unprivileged App' has to be a real privilege level."
+#endif
+#if (ARKRTOS_USE_APP_IRQ == 1) && (ARKRTOS_USE_PAGING != 1)
+#error "ARKRTOS_USE_APP_IRQ=1 requires ARKRTOS_USE_PAGING=1: delivery runs through the SEC-G08 upcall window, which only paging builds have."
+#endif
+#if (ARKRTOS_USE_APP_IRQ == 1) && \
+    !((ARKRTOS_USE_PAGING_PAGES == 1) && (ARKRTOS_USE_ELF == 1))
+#error "ARKRTOS_USE_APP_IRQ=1 requires ARKRTOS_USE_PAGING_PAGES=1 and ARKRTOS_USE_ELF=1: the SEC-G08 isolated upcall (ARKRTOS_USE_USHELL_ISO) must be built in."
+#endif
+#endif /* ARKRTOS_APP_IRQ_HOST_TEST */
 #if (ARKRTOS_USE_LINUX_DRV == 1) && (ARKRTOS_USE_IRQ != 1)
 #error "ARKRTOS_USE_LINUX_DRV=1 requires ARKRTOS_USE_IRQ=1: request_irq needs the kernel interrupt ledger, and -ENOSYS is not 'implemented'."
 #endif

@@ -645,26 +645,194 @@ static int32 ushell_marshal_args(uint32 space, unsigned long up_sp,
     return ARKRTOS_USHELL_UP_OK;
 }
 
+/* 一次隔离执行的请求，两种入口共用同一段尾流程。差别只在初始帧里的参数
+ * 形态：
+ *   - argv 型（call）：回调 int(*)(int,char**)，参数在起跑前搬进窗口；
+ *   - 寄存器型（call_raw）：回调 int(*)(int,void*)，两个整数直接进 a0/a1。
+ * 复制两份尾段迟早对不上（busy 位、信号量清理、paging 切回），所以集中在
+ * ushell_upcall_run()，两种入口只填不同的字段。 */
+typedef struct {
+    uint32        space;
+    uint32        owner_task;
+    unsigned long stub_va;
+    unsigned long call_sp;
+    unsigned long stack_bottom;
+    int         (*func)(int, char **argv);   /* argv 型入口 */
+    int         (*raw_func)(int, void *arg); /* 寄存器型入口 */
+    int           argc;
+    char        **app_argv;
+    uint32        raw_a0;
+    uint32        raw_a1;
+    int32        *p_rc;
+} ushell_upcall_req_t;
+
+/* 尾段：占 busy、建任务、写桩、落初始帧、等返回。调用方已经验过几何与忙闲，
+ * 这里只做「一旦开始就必须走完或干净回滚」的那一段。 */
+static int32 ushell_upcall_run(const ushell_upcall_req_t *req)
+{
+    arkrtos_task_t *p_task;
+    unsigned long   frame;
+    uint32          stack_bytes;
+    uint32          crit;
+    int32           id;
+    int32           sem;
+    int32           rc = ARKRTOS_USHELL_UP_OK;
+    int32           wrc;
+#if (ARKRTOS_USE_PAGING == 1)
+    uint32          prev_space;
+#endif
+
+    /* 任务栈到 call_sp 为止，**不含**参数区：注册会按「栈顶 = 栈底 + 栈长」
+     * 造一份初始帧（还会按 STACK_USAGE 整段填图案），栈顶若给到 up_sp，
+     * 那份帧正好压到参数区上——实测症状是 argc/argv 指针全对、argv[i] 全 0。
+     * 所以栈顶必须停在 call_sp：参数区在 call_sp 之上，初始帧在其下。 */
+    stack_bytes = (uint32)(req->call_sp - req->stack_bottom);
+
+    sem = arkrtos_sem_create_internal("upcall", 0);
+    if(sem < 0)
+    {
+        return ARKRTOS_USHELL_UP_ERR_TASK;
+    }
+
+    crit = ARKRTOS_ENTER_CRITICAL();
+    /* 登记 busy 与建任务放在同一个临界区：同一空间的两条命令不能同时看到
+     * 「不忙」然后各建一条线程。 */
+    s_up_busy[req->space] = 1u;
+    s_up_rc[req->space]   = 0;
+    s_up_tid[req->space]  = 0;
+    s_up_sem[req->space]  = sem;
+
+#if (ARKRTOS_USE_PAGING == 1)
+    /* 窗口必须指着目标空间：task_register() 会往 upcall 栈底写保护字、建
+     * 一份内核帧，写的是 VA —— 装着别人的帧就写到别人窗口里去了。与装载器
+     * 同一做法（elf_exec_space），退出前一定装回去。 */
+    prev_space = arkrtos_paging_space_current();
+    (void)arkrtos_paging_space_activate(req->space);
+#endif
+
+    id = arkrtos_task_register((void (*)(void))req->stub_va,
+                               (uint32 *)req->stack_bottom, stack_bytes,
+                               (uint8)ARKRTOS_USHELL_UP_TASK_PRIORITY, 0u);
+    if(id <= 0)
+    {
+#if (ARKRTOS_USE_PAGING == 1)
+        (void)arkrtos_paging_space_activate(prev_space);
+#endif
+        s_up_busy[req->space] = 0u;
+        s_up_tid[req->space]  = 0;
+        s_up_sem[req->space]  = -1;
+        ARKRTOS_EXIT_CRITICAL(crit);
+        (void)arkrtos_sem_delete_internal(sem);
+        return ARKRTOS_USHELL_UP_ERR_TASK;
+    }
+
+    p_task = &arkrtos_task_table[id - 1];
+    p_task->is_priv = 0u;
+    /* 代码窗口 = 数据窗口 = 该 App 的窗口：copy_from_user / copy_to_user
+     * 与 MPU 都按这两个区间判，漏写就是「所有 write 都回 -EFAULT」。 */
+    p_task->rom_start = (unsigned long)ARKRTOS_ELF_WINDOW_BASE;
+    p_task->rom_size  = (uint32)ARKRTOS_ELF_WINDOW_SIZE;
+    p_task->ram_start = (unsigned long)ARKRTOS_ELF_WINDOW_BASE;
+    p_task->ram_size  = (uint32)ARKRTOS_ELF_WINDOW_SIZE;
+#if (ARKRTOS_USE_MPU == 1)
+    arkrtos_mpu_build_task(p_task);
+#endif
+#if (ARKRTOS_USE_APP_QUOTA == 1)
+    /* 继承 App 的配额身份（SEC-G07）：不这么做，一个 App 起无限多回调
+     * 线程就能把任务表吃光，绕过分区配额。 */
+    p_task->app_owner = arkrtos_task_table[req->owner_task - 1u].app_owner;
+#endif
+#if (ARKRTOS_USE_PAGING == 1)
+    (void)arkrtos_paging_bind_task(p_task, req->space);
+#endif
+    s_up_tid[req->space] = id;
+
+    if(arkrtos_port_ushell_stub(req->space, req->stub_va) != 0)
+    {
+        rc = ARKRTOS_USHELL_UP_ERR_EXEC;
+    }
+    else
+    {
+        if(req->raw_func != 0)
+        {
+            frame = arkrtos_port_ushell_start_raw(req->space, req->stub_va,
+                                                  req->call_sp, req->raw_func,
+                                                  req->raw_a0, req->raw_a1);
+        }
+        else
+        {
+            frame = arkrtos_port_ushell_start(req->space, req->stub_va,
+                                              req->call_sp, req->func,
+                                              req->argc, req->app_argv);
+        }
+        if(frame == 0ul)
+        {
+            rc = ARKRTOS_USHELL_UP_ERR_EXEC;
+        }
+        else
+        {
+            /* 帧的位置由 port 定（落在 upcall 栈里），这里把它登记成这条
+             * 任务的「栈顶现场」。放在 bind 之后是故意的：SMP 档的绑定会按
+             * 旧 stack_ptr 重造一次帧，我们这份才是最终现场。 */
+            p_task->stack_top = req->call_sp;
+            p_task->stack_ptr = frame;
+        }
+    }
+
+#if (ARKRTOS_USE_PAGING == 1)
+    (void)arkrtos_paging_space_activate(prev_space);
+#endif
+
+    if(rc != ARKRTOS_USHELL_UP_OK)
+    {
+        upcall_abort_task(id);
+        s_up_busy[req->space] = 0u;
+        s_up_tid[req->space]  = 0;
+        s_up_sem[req->space]  = -1;
+        ARKRTOS_EXIT_CRITICAL(crit);
+        (void)arkrtos_sem_delete_internal(sem);
+        return rc;
+    }
+    ARKRTOS_EXIT_CRITICAL(crit);
+
+    /* 等桩返回。超时不强杀（与「内核不擅自杀任务」的口径一致）：把 busy
+     * 位清掉并报错，下一次调用能继续；那条还在跑的回调线程由现有故障/
+     * 退出路径收尸。 */
+    wrc = arkrtos_sem_wait_internal(sem, (int32)ARKRTOS_USHELL_UP_TIMEOUT_MS);
+
+    crit = ARKRTOS_ENTER_CRITICAL();
+    if(s_up_busy[req->space] == 0u)
+    {
+        /* ret() 已经记账：rc 槽有效。它与 post 的顺序是「先写槽、后 post」，
+         * 所以 busy == 0 就意味着值已经在槽里。 */
+        *req->p_rc = s_up_rc[req->space];
+        rc = ARKRTOS_USHELL_UP_OK;
+    }
+    else
+    {
+        s_up_busy[req->space] = 0u;
+        s_up_tid[req->space]  = 0;
+        *req->p_rc = 0;
+        rc = (wrc == ARKRTOS_SYNC_ERR_TIMEOUT) ? ARKRTOS_USHELL_UP_ERR_TIMEOUT
+                                               : ARKRTOS_USHELL_UP_ERR_EXEC;
+    }
+    s_up_sem[req->space] = -1;
+    ARKRTOS_EXIT_CRITICAL(crit);
+
+    (void)arkrtos_sem_delete_internal(sem);
+    return rc;
+}
+
 int32 arkrtos_ushell_upcall_call(uint32 space, uint32 owner_task,
                                  int (*func)(int, char **argv),
                                  int argc, char **argv, int32 *p_rc)
 {
-    arkrtos_task_t *p_task;
+    ushell_upcall_req_t req;
     unsigned long stub_va = 0ul;
     unsigned long up_sp = 0ul;
     unsigned long stack_bottom;
-    unsigned long call_sp = 0ul;    /* 回调真正用的栈顶（参数区之下） */
-    unsigned long frame;
     char **app_argv = 0;            /* 窗口内的 argv；入口帧里传的是它 */
-    uint32 stack_bytes;
-    uint32 crit;
-    int32 id;
-    int32 sem;
-    int32 rc = ARKRTOS_USHELL_UP_OK;
-    int32 wrc;
-#if (ARKRTOS_USE_PAGING == 1)
-    uint32 prev_space;
-#endif
+    int32 rc;
 
     if((p_rc == 0) || (func == 0) || (argc < 0) ||
        ((argc > 0) && (argv == 0)))
@@ -705,140 +873,82 @@ int32 arkrtos_ushell_upcall_call(uint32 space, uint32 owner_task,
      * 一份副本；搬完 sp 下移到参数区之下（栈从那里往下长）。这一步在任何
      * 资源被占用之前做完，失败就干净地回错误码。 */
     rc = ushell_marshal_args(space, up_sp, stack_bottom, argc, argv,
-                             &call_sp, &app_argv);
+                             &req.call_sp, &app_argv);
     if(rc != ARKRTOS_USHELL_UP_OK)
     {
         return rc;
     }
-    /* 任务栈到 call_sp 为止，**不含**参数区：注册会按「栈顶 = 栈底 + 栈长」
-     * 造一份初始帧（还会按 STACK_USAGE 整段填图案），栈顶若给到 up_sp，
-     * 那份帧正好压到参数区上——实测症状是 argc/argv 指针全对、argv[i] 全 0。
-     * 所以栈顶必须停在 call_sp：参数区在 call_sp 之上，初始帧在其下。 */
-    stack_bytes = (uint32)(call_sp - stack_bottom);
 
-    sem = arkrtos_sem_create_internal("upcall", 0);
-    if(sem < 0)
+    req.space        = space;
+    req.owner_task   = owner_task;
+    req.stub_va      = stub_va;
+    req.stack_bottom = stack_bottom;
+    req.func         = func;
+    req.raw_func     = 0;
+    req.argc         = argc;
+    req.app_argv     = app_argv;
+    req.raw_a0       = 0u;
+    req.raw_a1       = 0u;
+    req.p_rc         = p_rc;
+    return ushell_upcall_run(&req);
+}
+
+int32 arkrtos_ushell_upcall_call_raw(uint32 space, uint32 owner_task,
+                                     int (*func)(int, void *arg),
+                                     uint32 a0, uint32 a1, int32 *p_rc)
+{
+    ushell_upcall_req_t req;
+    unsigned long stub_va = 0ul;
+    unsigned long up_sp = 0ul;
+    unsigned long stack_bottom;
+
+    if((p_rc == 0) || (func == 0))
     {
-        return ARKRTOS_USHELL_UP_ERR_TASK;
+        return ARKRTOS_USHELL_UP_ERR_PARAM;
+    }
+    if((owner_task == 0u) || (owner_task > (uint32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return ARKRTOS_USHELL_UP_ERR_PARAM;
+    }
+    if(space >= ARKRTOS_USHELL_UP_MAX_SPACES)
+    {
+        return ARKRTOS_USHELL_UP_ERR_PARAM;
+    }
+    if(upcall_area(space, &stub_va, &up_sp) == 0)
+    {
+        return ARKRTOS_USHELL_UP_ERR_NOAREA;
+    }
+    if(arkrtos_port_ushell_stub_supported() != 1)
+    {
+        return ARKRTOS_USHELL_UP_ERR_NOAREA;
+    }
+    if(s_up_busy[space] != 0u)
+    {
+        return ARKRTOS_USHELL_UP_ERR_BUSY;
     }
 
-    crit = ARKRTOS_ENTER_CRITICAL();
-    /* 登记 busy 与建任务放在同一个临界区：同一空间的两条 shell 命令不能
-     * 同时看到「不忙」然后各建一条线程。 */
-    s_up_busy[space] = 1u;
-    s_up_rc[space]   = 0;
-    s_up_tid[space]  = 0;
-    s_up_sem[space]  = sem;
-
-#if (ARKRTOS_USE_PAGING == 1)
-    /* 窗口必须指着目标空间：task_register() 会往 upcall 栈底写保护字、建
-     * 一份内核帧，写的是 VA —— 装着别人的帧就写到别人窗口里去了。与装载器
-     * 同一做法（elf_exec_space），退出前一定装回去。 */
-    prev_space = arkrtos_paging_space_current();
-    (void)arkrtos_paging_space_activate(space);
-#endif
-
-    id = arkrtos_task_register((void (*)(void))stub_va,
-                               (uint32 *)stack_bottom, stack_bytes,
-                               (uint8)ARKRTOS_USHELL_UP_TASK_PRIORITY, 0u);
-    if(id <= 0)
+    /* 寄存器型不搬参数：初始帧直接落在 up_sp 之下。栈底到栈顶之间至少要
+     * 装得下初始帧（LA64 = 1040 字节）与一小段真栈，几何不成立就一个字节
+     * 都不写。 */
+    stack_bottom = stub_va + (unsigned long)ARKRTOS_USHELL_UP_PAGE_SIZE;
+    if(up_sp < (stack_bottom + 2048ul))
     {
-#if (ARKRTOS_USE_PAGING == 1)
-        (void)arkrtos_paging_space_activate(prev_space);
-#endif
-        s_up_busy[space] = 0u;
-        s_up_tid[space]  = 0;
-        s_up_sem[space]  = -1;
-        ARKRTOS_EXIT_CRITICAL(crit);
-        (void)arkrtos_sem_delete_internal(sem);
-        return ARKRTOS_USHELL_UP_ERR_TASK;
+        return ARKRTOS_USHELL_UP_ERR_NOAREA;
     }
 
-    p_task = &arkrtos_task_table[id - 1];
-    p_task->is_priv = 0u;
-    /* 代码窗口 = 数据窗口 = 该 App 的窗口：copy_from_user / copy_to_user
-     * 与 MPU 都按这两个区间判，漏写就是「所有 write 都回 -EFAULT」。 */
-    p_task->rom_start = (unsigned long)ARKRTOS_ELF_WINDOW_BASE;
-    p_task->rom_size  = (uint32)ARKRTOS_ELF_WINDOW_SIZE;
-    p_task->ram_start = (unsigned long)ARKRTOS_ELF_WINDOW_BASE;
-    p_task->ram_size  = (uint32)ARKRTOS_ELF_WINDOW_SIZE;
-#if (ARKRTOS_USE_MPU == 1)
-    arkrtos_mpu_build_task(p_task);
-#endif
-#if (ARKRTOS_USE_APP_QUOTA == 1)
-    /* 继承 App 的配额身份（SEC-G07）：不这么做，一个 App 起无限多回调
-     * 线程就能把任务表吃光，绕过分区配额。 */
-    p_task->app_owner = arkrtos_task_table[owner_task - 1u].app_owner;
-#endif
-#if (ARKRTOS_USE_PAGING == 1)
-    (void)arkrtos_paging_bind_task(p_task, space);
-#endif
-    s_up_tid[space] = id;
-
-    if(arkrtos_port_ushell_stub(space, stub_va) != 0)
-    {
-        rc = ARKRTOS_USHELL_UP_ERR_EXEC;
-    }
-    else
-    {
-        frame = arkrtos_port_ushell_start(space, stub_va, call_sp, func, argc,
-                                          app_argv);
-        if(frame == 0ul)
-        {
-            rc = ARKRTOS_USHELL_UP_ERR_EXEC;
-        }
-        else
-        {
-            /* 帧的位置由 port 定（落在 upcall 栈里），这里把它登记成这条
-             * 任务的「栈顶现场」。放在 bind 之后是故意的：SMP 档的绑定会按
-             * 旧 stack_ptr 重造一次帧，我们这份才是最终现场。 */
-            p_task->stack_top = call_sp;
-            p_task->stack_ptr = frame;
-        }
-    }
-
-#if (ARKRTOS_USE_PAGING == 1)
-    (void)arkrtos_paging_space_activate(prev_space);
-#endif
-
-    if(rc != ARKRTOS_USHELL_UP_OK)
-    {
-        upcall_abort_task(id);
-        s_up_busy[space] = 0u;
-        s_up_tid[space]  = 0;
-        s_up_sem[space]  = -1;
-        ARKRTOS_EXIT_CRITICAL(crit);
-        (void)arkrtos_sem_delete_internal(sem);
-        return rc;
-    }
-    ARKRTOS_EXIT_CRITICAL(crit);
-
-    /* 等桩返回。超时不强杀（与「内核不擅自杀任务」的口径一致）：把 busy
-     * 位清掉并报错，下一次调用能继续；那条还在跑的回调线程由现有故障/
-     * 退出路径收尸。 */
-    wrc = arkrtos_sem_wait_internal(sem, (int32)ARKRTOS_USHELL_UP_TIMEOUT_MS);
-
-    crit = ARKRTOS_ENTER_CRITICAL();
-    if(s_up_busy[space] == 0u)
-    {
-        /* ret() 已经记账：rc 槽有效。它与 post 的顺序是「先写槽、后 post」，
-         * 所以 busy == 0 就意味着值已经在槽里。 */
-        *p_rc = s_up_rc[space];
-        rc = ARKRTOS_USHELL_UP_OK;
-    }
-    else
-    {
-        s_up_busy[space] = 0u;
-        s_up_tid[space]  = 0;
-        *p_rc = 0;
-        rc = (wrc == ARKRTOS_SYNC_ERR_TIMEOUT) ? ARKRTOS_USHELL_UP_ERR_TIMEOUT
-                                               : ARKRTOS_USHELL_UP_ERR_EXEC;
-    }
-    s_up_sem[space] = -1;
-    ARKRTOS_EXIT_CRITICAL(crit);
-
-    (void)arkrtos_sem_delete_internal(sem);
-    return rc;
+    req.space        = space;
+    req.owner_task   = owner_task;
+    req.stub_va      = stub_va;
+    req.stack_bottom = stack_bottom;
+    req.call_sp      = up_sp;
+    req.func         = 0;
+    req.raw_func     = func;
+    req.argc         = 0;
+    req.app_argv     = 0;
+    req.raw_a0       = a0;
+    req.raw_a1       = a1;
+    req.p_rc         = p_rc;
+    return ushell_upcall_run(&req);
 }
 
 int32 arkrtos_ushell_upcall_ret(int32 rc, uint32 plv)

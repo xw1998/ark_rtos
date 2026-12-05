@@ -35,7 +35,7 @@
 - [board/stm32h743/drvqspi.c](#boardstm32h743drvqspic)（52 项）
 - [board/stm32h743/drvqspi.h](#boardstm32h743drvqspih)（19 项）
 - [board/stm32h743/drvwdg.c](#boardstm32h743drvwdgc)（1 项）
-- [kernelsrc/include/arkrtos.h](#kernelsrcincludearkrtosh)（110 项）
+- [kernelsrc/include/arkrtos.h](#kernelsrcincludearkrtosh)（112 项）
 - [kernelsrc/include/arkrtos_app_image.h](#kernelsrcincludearkrtos_app_imageh)（39 项）
 - [kernelsrc/include/arkrtos_apppack.h](#kernelsrcincludearkrtos_apppackh)（9 项）
 - [kernelsrc/include/arkrtos_apprun.h](#kernelsrcincludearkrtos_apprunh)（6 项）
@@ -63,7 +63,7 @@
 - [kernelsrc/include/arkrtos_hwsafe.h](#kernelsrcincludearkrtos_hwsafeh)（4 项）
 - [kernelsrc/include/arkrtos_init.h](#kernelsrcincludearkrtos_inith)（1 项）
 - [kernelsrc/include/arkrtos_installer.h](#kernelsrcincludearkrtos_installerh)（3 项）
-- [kernelsrc/include/arkrtos_irq.h](#kernelsrcincludearkrtos_irqh)（18 项）
+- [kernelsrc/include/arkrtos_irq.h](#kernelsrcincludearkrtos_irqh)（27 项）
 - [kernelsrc/include/arkrtos_layout.h](#kernelsrcincludearkrtos_layouth)（12 项）
 - [kernelsrc/include/arkrtos_layout_def.h](#kernelsrcincludearkrtos_layout_defh)（2 项）
 - [kernelsrc/include/arkrtos_linux_abi.h](#kernelsrcincludearkrtos_linux_abih)（8 项）
@@ -99,7 +99,7 @@
 - [kernelsrc/include/arkrtos_trust.h](#kernelsrcincludearkrtos_trusth)（6 项）
 - [kernelsrc/include/arkrtos_ulog.h](#kernelsrcincludearkrtos_ulogh)（5 项）
 - [kernelsrc/include/arkrtos_ushell.h](#kernelsrcincludearkrtos_ushellh)（4 项）
-- [kernelsrc/include/arkrtos_ushell_upcall.h](#kernelsrcincludearkrtos_ushell_upcallh)（4 项）
+- [kernelsrc/include/arkrtos_ushell_upcall.h](#kernelsrcincludearkrtos_ushell_upcallh)（5 项）
 - [kernelsrc/include/arkrtos_utest.h](#kernelsrcincludearkrtos_utesth)（22 项）
 - [kernelsrc/include/arkrtos_version.h](#kernelsrcincludearkrtos_versionh)（2 项）
 - [kernelsrc/include/arkrtos_vfs.h](#kernelsrcincludearkrtos_vfsh)（49 项）
@@ -2823,6 +2823,33 @@ int32  arkrtos_mq_recv_from_isr(int32 handle, void *buf, int32 len_words);
 **返回**：>0=实际取到的字数；负值=队列空/参数错（空队列不登记、不等待）
 > 说明：与 send 版对称：唤醒的发送者只置 READY，切换交给下一次调度。
 有了它，ISR 不必再「置标志 -> 唤醒线程 -> 线程 recv」多绕一跳。
+
+### `int32  arkrtos_app_irq_register(uint32 irq, int (*handler)(int irq, vo`
+
+```c
+int32  arkrtos_app_irq_register(uint32 irq, int (*handler)(int irq, void *arg), void *arg);
+```
+
+**为当前 App 注册一条中断线**
+- `irq`：线号（0 .. arkrtos_irq_max()-1）
+- `handler`：App 侧处理器 `int (*)(int irq, void *arg)`，VA 必须落在调用者
+自己的代码窗口内
+- `arg`：传给处理器的参数（设备上下文 VA，落在 App 窗口内）
+**返回**：ARKRTOS_APP_IRQ_OK 或负错误码（见上）
+> 说明：只有 PLV3 调用者能注册。同一空间只有一条 upcall 在跑：处理器正在跑时
+又来中断会被合并（只置 pending、计入 coalesced），不排队、不并发；处理器
+不得依赖 TLS、不得长时间阻塞（占用的是 App 的 upcall 线程）。
+
+### `int32  arkrtos_app_irq_unregister(uint32 irq);`
+
+```c
+int32  arkrtos_app_irq_unregister(uint32 irq);
+```
+
+**注销当前 App 注册的一条中断线**
+- `irq`：线号
+**返回**：ARKRTOS_APP_IRQ_OK 或负错误码
+> 说明：只允许注册它的那个空间调用；进程退出时由内核自动摘线。
 
 ### `void   arkrtos_sched_lock(void);`
 
@@ -7754,6 +7781,87 @@ int32 arkrtos_irq_reset(void);
 宿主用例在每段之间复位；目标上在 irq_init 之前也置位。带守卫是
 因为「清空一半」会让后面的用例看到上一个用例的残账。
 
+### `typedef struct {`
+
+```c
+typedef struct {
+```
+
+**App 中断账本（顺序固定，shell 与门禁按下标读）**
+
+### `int32 arkrtos_app_irq_register_internal(uint32 irq, int (*handler)(int`
+
+```c
+int32 arkrtos_app_irq_register_internal(uint32 irq, int (*handler)(int, void *arg), void *arg, uint32 plv);
+```
+
+**为一个 App 注册一条中断线（SVC 0x24 的内核侧实现）**
+- `irq`：线号
+- `handler`：App 侧的处理器 `int (*)(int irq, void *arg)`，VA 必须落在
+调用者自己的代码窗口内
+- `arg`：传给处理器的参数（设备上下文 VA，落在 App 窗口内）
+- `plv`：发起注册的调用者特权级（port 从 trap 帧读，硬证据）
+**返回**：ARKRTOS_APP_IRQ_OK 或负错误码
+只接受 plv == 3 的调用者。成功即把线挂上并使能（与
+arkrtos_irq_attach 同口径）。
+
+### `int32 arkrtos_app_irq_unregister(uint32 irq);`
+
+```c
+int32 arkrtos_app_irq_unregister(uint32 irq);
+```
+
+**注销一条 App 中断线（只允许注册它的那个空间调用）；0 或负错误码**
+
+### `uint32 arkrtos_app_irq_owner(uint32 irq);`
+
+```c
+uint32 arkrtos_app_irq_owner(uint32 irq);
+```
+
+**这条线注册在哪个空间；没注册返回 0xFFFFFFFF**
+
+### `int32 arkrtos_app_irq_stats_get(arkrtos_app_irq_stats_t *out);`
+
+```c
+int32 arkrtos_app_irq_stats_get(arkrtos_app_irq_stats_t *out);
+```
+
+**读账本；out 为空返回 -1**
+
+### `void arkrtos_app_irq_release_space(uint32 space);`
+
+```c
+void arkrtos_app_irq_release_space(uint32 space);
+```
+
+**空间退出时摘掉它注册的全部线（进程收尸路径调用）**
+
+### `uint32 arkrtos_app_irq_pump(void);`
+
+```c
+uint32 arkrtos_app_irq_pump(void);
+```
+
+**处理一轮 pending（服务任务与宿主用例共用）**
+**返回**：1 = 还有 pending 因 busy 未投递，调用方应稍后重试；0 = 本轮清空
+
+### `int32 arkrtos_app_irq_start(void);`
+
+```c
+int32 arkrtos_app_irq_start(void);
+```
+
+**懒建服务任务与信号量（首次注册时调用）；0 = 就绪，负 = 失败**
+
+### `int32 arkrtos_app_irq_reset(void);`
+
+```c
+int32 arkrtos_app_irq_reset(void);
+```
+
+**复位（只允许在没有任何在册项时调用）；0 或 -5**
+
 ## kernelsrc/include/arkrtos_layout.h
 
 **Kernel-side layout resolution: reads the device-side configuration**
@@ -12286,6 +12394,19 @@ int32 arkrtos_ushell_upcall_call(uint32 space, uint32 owner_task, int (*func)(in
 与指针数组搬进 App 窗口，桩拿到的是窗口内的副本
 - `p_rc`：成功时写回回调的返回值
 **返回**：ARKRTOS_USHELL_UP_*
+
+### `int32 arkrtos_ushell_upcall_call_raw(uint32 space, uint32 owner_task, `
+
+```c
+int32 arkrtos_ushell_upcall_call_raw(uint32 space, uint32 owner_task, int (*func)(int, void *arg), uint32 a0, uint32 a1, int32 *p_rc);
+```
+
+**同上，但把两个**整数**直接塞进初始帧的 a0/a1（寄存器型入口）**
+- `func`：回调 int(*)(int, void *)：a0 = a0，a1 = a1（a1 常是设备参数的
+VA，必须落在该 App 窗口内，按普通指针用）
+用于 App 注册中断：handler 拿到的是线号与设备上下文，而不是一条
+命令行。参数不搬家、只走寄存器，因此不需要 argv 那种窗口内副本。
+与 call() 共用同一段尾流程（占 busy / 建任务 / 写桩 / 等返回）。
 
 ### `int32 arkrtos_ushell_upcall_ret(int32 rc, uint32 plv);`
 

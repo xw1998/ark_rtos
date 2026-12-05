@@ -533,6 +533,428 @@ int32 arkrtos_irq_reset(void)
     return ARKRTOS_IRQ_OK;
 }
 
+/* ============================================================
+ * 二、App 注册中断（SVC 0x24，ARKRTOS_USE_APP_IRQ）
+ *
+ * ISR 只置位 + post，绝不调用 App 处理器；一条内核服务任务被唤醒后，
+ * 用 SEC-G08 的 upcall 通道在 App 的 PLV3 上下文里执行处理器。设计口径见
+ * arkrtos_irq.h 的「App 注册中断」段与 docs/同步原语与令牌守恒.md §5.11。
+ * ============================================================ */
+#if (ARKRTOS_USE_APP_IRQ == 1)
+
+#if defined(ARKRTOS_APP_IRQ_HOST_TEST)
+/* 宿主用例在 PC 上验账本状态机：paging 与 SEC-G08 upcall 两条依赖由用例
+ * 提供桩，这里只给原型，不拉进它们的实现。 */
+uint32 arkrtos_paging_space_current(void);
+int32  arkrtos_ushell_upcall_ready(uint32 space);
+int32  arkrtos_ushell_upcall_call_raw(uint32 space, uint32 owner_task,
+                                      int (*func)(int, void *arg),
+                                      uint32 a0, uint32 a1, int32 *p_rc);
+/* 与 arkrtos_ushell_upcall.h 一致的返回码（用例要按值断言）。 */
+#define ARKRTOS_USHELL_UP_OK          (0)
+#define ARKRTOS_USHELL_UP_ERR_BUSY    (-3)
+#else
+#include "arkrtos_ushell_upcall.h"
+#include "arkrtos_mpu.h"
+#endif
+#include "arkrtos_sync.h"
+#include "arkrtos_cfg.h"
+#include "arkrtos_task.h"
+#include "arkrtos_kernel_check.h"
+
+/* 当前地址空间。宿主用例用桩给出（默认 7），真实构建读页表子系统。 */
+static uint32 app_irq_cur_space(void)
+{
+#if (ARKRTOS_USE_PAGING == 1) || defined(ARKRTOS_APP_IRQ_HOST_TEST)
+    return arkrtos_paging_space_current();
+#else
+    return 0u;
+#endif
+}
+
+typedef struct {
+    uint8   used;          /* 槽在用 */
+    uint32  irq;           /* 线号 */
+    uint32  space;         /* 注册者的地址空间 */
+    uint32  owner_task;    /* 注册者的任务号（upcall 继承配额身份用） */
+    int   (*handler)(int, void *);   /* App 侧处理器（PLV3 执行） */
+    void   *arg;           /* 传给处理器的参数（App 窗口内 VA） */
+    volatile uint32 pending;         /* ISR 置位，pump 清除 */
+} app_irq_slot_t;
+
+static app_irq_slot_t          s_app[ARKRTOS_APP_IRQ_MAX];
+static arkrtos_app_irq_stats_t s_app_stats;
+static int32                   s_app_sem = -1;
+static uint32                  s_app_task_up = 0u;
+static uint32                  s_app_stack[ARKRTOS_APP_IRQ_TASK_STACK_WORDS];
+
+static app_irq_slot_t *app_slot_by_irq(uint32 irq)
+{
+    uint32 i;
+
+    for(i = 0u; i < (uint32)ARKRTOS_APP_IRQ_MAX; i++)
+    {
+        if((s_app[i].used != 0u) && (s_app[i].irq == irq))
+        {
+            return &s_app[i];
+        }
+    }
+    return 0;
+}
+
+/* ISR：只置位 + post。arg = slot 索引 + 1（0 保留为“空”）。返回 0 = 认领。
+ *
+ * 合并语义就在这里：pending 已经是 1 说明上一次的投递还没被服务任务取走
+ * （或正撞在 upcall busy 上），这一次不再 post，只计 coalesced —— 一条
+ * 高频线不会在信号量里堆出一长串 wake，服务任务每次醒来只投递一次。 */
+static int32 app_irq_isr(uint32 irq, void *arg)
+{
+    uint32 idx = (uint32)(unsigned long)arg;
+    app_irq_slot_t *p;
+
+    if((idx == 0u) || (idx > (uint32)ARKRTOS_APP_IRQ_MAX))
+    {
+        return 1;   /* 不是我们的（不该发生）：让 dispatch 记 unclaimed */
+    }
+    p = &s_app[idx - 1u];
+    if((p->used == 0u) || (p->irq != irq))
+    {
+        return 1;
+    }
+    if(p->pending == 0u)
+    {
+        p->pending = 1u;
+        s_app_stats.posts++;
+        if(s_app_sem >= 0)
+        {
+            (void)arkrtos_sem_post_from_isr(s_app_sem);
+        }
+    }
+    else
+    {
+        s_app_stats.coalesced++;
+    }
+    return 0;
+}
+
+/* 服务任务：等信号（或 IDLE_MS 到点防丢），把 pending 全部投递出去；撞上
+ * upcall busy 的槽留到下一轮，隔 RETRY_MS 再试。 */
+static void app_irq_service_task(void)
+{
+    for(;;)
+    {
+        (void)arkrtos_sem_wait_internal(s_app_sem, (int32)ARKRTOS_APP_IRQ_IDLE_MS);
+        while(arkrtos_app_irq_pump() != 0u)
+        {
+            (void)arkrtos_sem_wait_internal(s_app_sem,
+                                            (int32)ARKRTOS_APP_IRQ_RETRY_MS);
+        }
+    }
+}
+
+int32 arkrtos_app_irq_start(void)
+{
+    uint32 crit;
+    int32  sem;
+    int32  id;
+
+    if(s_app_task_up != 0u)
+    {
+        return ARKRTOS_APP_IRQ_OK;
+    }
+    sem = arkrtos_sem_create_internal("app_irq", 0);
+    if(sem < 0)
+    {
+        return ARKRTOS_APP_IRQ_ERR_PARAM;
+    }
+    crit = ARKRTOS_ENTER_CRITICAL();
+    if(s_app_task_up != 0u)   /* 同一拍里另一个核已经建好：丢掉自己这份 */
+    {
+        ARKRTOS_EXIT_CRITICAL(crit);
+        (void)arkrtos_sem_delete_internal(sem);
+        return ARKRTOS_APP_IRQ_OK;
+    }
+    s_app_sem = sem;
+    id = arkrtos_task_register(app_irq_service_task, s_app_stack,
+                               (uint32)sizeof(s_app_stack),
+                               (uint8)ARKRTOS_APP_IRQ_TASK_PRIORITY, 0u);
+    if(id <= 0)
+    {
+        s_app_sem = -1;
+        ARKRTOS_EXIT_CRITICAL(crit);
+        (void)arkrtos_sem_delete_internal(sem);
+        return ARKRTOS_APP_IRQ_ERR_PARAM;
+    }
+    s_app_task_up = 1u;
+    ARKRTOS_EXIT_CRITICAL(crit);
+    return ARKRTOS_APP_IRQ_OK;
+}
+
+int32 arkrtos_app_irq_register_internal(uint32 irq, int (*handler)(int, void *arg),
+                                        void *arg, uint32 plv)
+{
+    app_irq_slot_t *p;
+    uint32 i;
+    uint32 free_idx = (uint32)ARKRTOS_APP_IRQ_MAX;
+    uint32 space;
+    uint32 crit;
+    int32  rc;
+
+    if(handler == 0)
+    {
+        return ARKRTOS_APP_IRQ_ERR_PARAM;
+    }
+    /* PLV3 是硬证据：内核任务 / 驱动不该走这条 ABI（它们直接 attach）。 */
+    if(plv != 3u)
+    {
+        return ARKRTOS_APP_IRQ_ERR_PERM;
+    }
+    if(irq >= arkrtos_irq_max())
+    {
+        return ARKRTOS_APP_IRQ_ERR_RANGE;
+    }
+    space = app_irq_cur_space();
+    if(arkrtos_ushell_upcall_ready(space) != 1)
+    {
+        return ARKRTOS_APP_IRQ_ERR_NOAREA;
+    }
+    /* 处理器必须落在调用者自己的代码窗口内：否则等于让内核在 PLV3 里跳到
+     * 任意地址（内核 Flash / 别的 App 的槽位）。 */
+    if(arkrtos_kernel_user_code_own_ok((const void *)handler) == 0u)
+    {
+        return ARKRTOS_APP_IRQ_ERR_PERM;
+    }
+    if(arkrtos_app_irq_start() != ARKRTOS_APP_IRQ_OK)
+    {
+        return ARKRTOS_APP_IRQ_ERR_PARAM;
+    }
+
+    crit = ARKRTOS_ENTER_CRITICAL();
+    for(i = 0u; i < (uint32)ARKRTOS_APP_IRQ_MAX; i++)
+    {
+        if(s_app[i].used == 0u)
+        {
+            if(free_idx == (uint32)ARKRTOS_APP_IRQ_MAX)
+            {
+                free_idx = i;
+            }
+        }
+        else if(s_app[i].irq == irq)
+        {
+            ARKRTOS_EXIT_CRITICAL(crit);
+            return ARKRTOS_APP_IRQ_ERR_BUSY;
+        }
+        else
+        {
+            /* 别的线，继续 */
+        }
+    }
+    if(free_idx == (uint32)ARKRTOS_APP_IRQ_MAX)
+    {
+        ARKRTOS_EXIT_CRITICAL(crit);
+        return ARKRTOS_APP_IRQ_ERR_NOSLOT;
+    }
+    p = &s_app[free_idx];
+    p->used       = 1u;
+    p->irq        = irq;
+    p->space      = space;
+    p->owner_task = (uint32)arkrtos_current_task_id;
+    p->handler    = handler;
+    p->arg        = arg;
+    p->pending    = 0u;
+    ARKRTOS_EXIT_CRITICAL(crit);
+
+    rc = arkrtos_irq_attach(irq, app_irq_isr,
+                            (void *)(unsigned long)(free_idx + 1u), "app");
+    if(rc != ARKRTOS_IRQ_OK)
+    {
+        crit = ARKRTOS_ENTER_CRITICAL();
+        p->used = 0u;
+        ARKRTOS_EXIT_CRITICAL(crit);
+        return (rc == ARKRTOS_IRQ_ERR_EXIST) ? ARKRTOS_APP_IRQ_ERR_BUSY
+                                             : ARKRTOS_APP_IRQ_ERR_RANGE;
+    }
+
+    crit = ARKRTOS_ENTER_CRITICAL();
+    s_app_stats.slots++;
+    s_app_stats.registered++;
+    ARKRTOS_EXIT_CRITICAL(crit);
+    return ARKRTOS_APP_IRQ_OK;
+}
+
+int32 arkrtos_app_irq_unregister(uint32 irq)
+{
+    app_irq_slot_t *p;
+    uint32 space;
+    uint32 crit;
+
+    space = app_irq_cur_space();
+    crit = ARKRTOS_ENTER_CRITICAL();
+    p = app_slot_by_irq(irq);
+    if(p == 0)
+    {
+        ARKRTOS_EXIT_CRITICAL(crit);
+        return ARKRTOS_APP_IRQ_ERR_RANGE;
+    }
+    if(p->space != space)
+    {
+        ARKRTOS_EXIT_CRITICAL(crit);
+        return ARKRTOS_APP_IRQ_ERR_PERM;
+    }
+    p->used = 0u;
+    p->pending = 0u;
+    s_app_stats.slots--;
+    ARKRTOS_EXIT_CRITICAL(crit);
+
+    (void)arkrtos_irq_detach(irq);
+    return ARKRTOS_APP_IRQ_OK;
+}
+
+uint32 arkrtos_app_irq_owner(uint32 irq)
+{
+    uint32 crit;
+    uint32 r;
+    app_irq_slot_t *p;
+
+    crit = ARKRTOS_ENTER_CRITICAL();
+    p = app_slot_by_irq(irq);
+    r = (p != 0) ? p->space : 0xFFFFFFFFu;
+    ARKRTOS_EXIT_CRITICAL(crit);
+    return r;
+}
+
+int32 arkrtos_app_irq_stats_get(arkrtos_app_irq_stats_t *out)
+{
+    uint32 crit;
+
+    if(out == 0)
+    {
+        return ARKRTOS_APP_IRQ_ERR_PARAM;
+    }
+    crit = ARKRTOS_ENTER_CRITICAL();
+    *out = s_app_stats;
+    ARKRTOS_EXIT_CRITICAL(crit);
+    return ARKRTOS_APP_IRQ_OK;
+}
+
+void arkrtos_app_irq_release_space(uint32 space)
+{
+    uint32 i;
+
+    for(i = 0u; i < (uint32)ARKRTOS_APP_IRQ_MAX; i++)
+    {
+        uint32 irq = 0u;
+        uint32 hit = 0u;
+        uint32 crit = ARKRTOS_ENTER_CRITICAL();
+
+        if((s_app[i].used != 0u) && (s_app[i].space == space))
+        {
+            irq = s_app[i].irq;
+            s_app[i].used = 0u;
+            s_app[i].pending = 0u;
+            s_app_stats.slots--;
+            hit = 1u;
+        }
+        ARKRTOS_EXIT_CRITICAL(crit);
+        if(hit != 0u)
+        {
+            (void)arkrtos_irq_detach(irq);
+        }
+    }
+}
+
+uint32 arkrtos_app_irq_pump(void)
+{
+    uint32 i;
+    uint32 retry = 0u;
+
+    for(i = 0u; i < (uint32)ARKRTOS_APP_IRQ_MAX; i++)
+    {
+        app_irq_slot_t job;
+        uint32 crit;
+        int32  rc;
+        int32  hret = 0;
+        int32  delivered = 0;
+        int32  coalesced = 0;
+        int32  errored = 0;
+
+        crit = ARKRTOS_ENTER_CRITICAL();
+        if((s_app[i].used == 0u) || (s_app[i].pending == 0u))
+        {
+            ARKRTOS_EXIT_CRITICAL(crit);
+            continue;
+        }
+        job = s_app[i];
+        s_app[i].pending = 0u;
+        ARKRTOS_EXIT_CRITICAL(crit);
+
+        /* 在 App 的 PLV3 上下文里跑处理器：a0 = 线号，a1 = 设备参数。 */
+        rc = arkrtos_ushell_upcall_call_raw(job.space, job.owner_task,
+                                            job.handler,
+                                            (uint32)job.irq,
+                                            (uint32)(unsigned long)job.arg,
+                                            &hret);
+        if(rc == ARKRTOS_USHELL_UP_OK)
+        {
+            delivered = 1;
+        }
+        else if(rc == ARKRTOS_USHELL_UP_ERR_BUSY)
+        {
+            /* 同一空间已有 upcall 在跑：把 pending 置回，下一轮再来（这期间
+             * 再来中断只会让 ISR 记一次 coalesce，不会丢）。 */
+            crit = ARKRTOS_ENTER_CRITICAL();
+            if(s_app[i].used != 0u)
+            {
+                s_app[i].pending = 1u;
+            }
+            coalesced = 1;
+            ARKRTOS_EXIT_CRITICAL(crit);
+            retry = 1u;
+        }
+        else
+        {
+            errored = 1;
+        }
+
+        crit = ARKRTOS_ENTER_CRITICAL();
+        s_app_stats.delivered += (uint32)delivered;
+        s_app_stats.coalesced += (uint32)coalesced;
+        s_app_stats.errors    += (uint32)errored;
+        ARKRTOS_EXIT_CRITICAL(crit);
+    }
+    return retry;
+}
+
+int32 arkrtos_app_irq_reset(void)
+{
+    uint32 i;
+    uint32 crit;
+
+    crit = ARKRTOS_ENTER_CRITICAL();
+    for(i = 0u; i < (uint32)ARKRTOS_APP_IRQ_MAX; i++)
+    {
+        if(s_app[i].used != 0u)
+        {
+            ARKRTOS_EXIT_CRITICAL(crit);
+            return ARKRTOS_IRQ_ERR_STATE;
+        }
+    }
+    for(i = 0u; i < (uint32)ARKRTOS_APP_IRQ_MAX; i++)
+    {
+        s_app[i].pending = 0u;
+    }
+    s_app_stats.slots      = 0u;
+    s_app_stats.registered = 0u;
+    s_app_stats.posts      = 0u;
+    s_app_stats.delivered  = 0u;
+    s_app_stats.coalesced  = 0u;
+    s_app_stats.errors     = 0u;
+    ARKRTOS_EXIT_CRITICAL(crit);
+    return ARKRTOS_IRQ_OK;
+}
+
+#endif /* ARKRTOS_USE_APP_IRQ */
+
 #else /* ARKRTOS_USE_IRQ == 0 */
 
 /* 关档：空 TU。头文件里的类型仍然可用（驱动可以声明函数指针），但没有任何

@@ -190,6 +190,13 @@ CASES = [
     # 屏蔽/嵌套在 GICv2 的 SGI 上根本造不出来（SGI 是 RAO/WI）。
     ("irq", "kernelsrc/tests/test_irq_host.c",
      ["kernelsrc/src/arkrtos_irq.c"], ["-DARKRTOS_USE_IRQ=1"], "IRQ-HOST OK"),
+    # 2026-12-05：App 注册中断（SVC 0x24）。同一份 arkrtos_irq.c 再按
+    # APP_IRQ=1 + 宿主桩编一次，验「ISR 只置位 / pump 投递 / busy 合并 /
+    # 退出摘线」这套账本；真投递链路要真实 GIC + App 镜像，属 QEMU / 真板验证项。
+    ("app-irq", "kernelsrc/tests/test_app_irq_host.c",
+     ["kernelsrc/src/arkrtos_irq.c"],
+     ["-DARKRTOS_USE_IRQ=1", "-DARKRTOS_USE_APP_IRQ=1",
+      "-DARKRTOS_APP_IRQ_HOST_TEST"], "APP-IRQ-HOST OK"),
     ("eset", "kernelsrc/tests/test_eset_host.c",
      ["kernelsrc/src/arkrtos_eset.c"],
      ["-DARKRTOS_USE_ESET=1", "-DARKRTOS_ESET_HOST_TEST"], "ESET-HOST OK"),

@@ -60,6 +60,10 @@
  * 更多的「内核自有」号段要保，0x23 紧接着 0x22；Linux ABI 在 LA64 上按
  * 「立即数 == 0」分界，在 RV32 上按 0x10..0x23 让位，两边都不撞。 */
 #define ARKRTOS_SVC_USHELL_RET        (0x23)
+/* App 注册中断的 ABI（SVC 0x24，ARKRTOS_USE_APP_IRQ）。0x22 归多对象探测、
+ * 0x23 归 upcall 返回，紧接着取 0x24；关档时这个号不被分派（走 default，
+ * 与 0x21 关档同一口径：未知服务不静默成功）。 */
+#define ARKRTOS_SVC_APP_IRQ           (0x24)
 
 /* 同步原语（信号量/互斥锁）返回码：0=成功，负值=失败。
  * 超时必须返回负值——调用方据此判断“本次没有拿到资源”；

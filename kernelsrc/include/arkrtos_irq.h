@@ -235,6 +235,135 @@ uint32 arkrtos_irq_max(void);
 */
 int32 arkrtos_irq_reset(void);
 
+/* ------------------------------------------------------------------
+ * App 注册中断（SVC 0x24，ARKRTOS_USE_APP_IRQ）
+ *
+ * 问题：`arkrtos_irq_attach()` 只给特权态（内核任务 / 驱动）用 —— 处理器
+ * 在关中断的 PLV0 上下文里跑。未特权 App 想处理自己那条中断，既不能把
+ * 处理器挂进特权中断上下文（等于给它 PLV0 执行权），也不能在中断里切到它
+ * 的地址空间。
+ *
+ * 做法（= Linux 的 threaded IRQ，只是「线程」跑在 App 自己的空间里）：
+ *   - App 用 SVC 0x24 注册「线号 + 处理器 VA」；内核只接受 PLV3 的调用者，
+ *     并要求处理器落在该 App 自己的代码窗口内；
+ *   - 内核给这条线挂一个**只置位**的 ISR：置 pending、post 服务信号量，
+ *     绝不调用 App 的处理器；
+ *   - 一条内核服务任务被唤醒后，用 SEC-G08 的 upcall 通道在 App 的 PLV3
+ *     上下文里执行那个处理器。于是处理器拿到的特权级就是 3，与普通 App
+ *     代码同权，越权访问照样地址错。
+ *
+ * 边界（写在这里，免得读成「完整 Linux 中断线程化」）：
+ *   - 不共享线；一条线一个 App 处理器；
+ *   - ISR → 处理器之间有一次任务切换与一次 upcall 线程创建，不是「零延迟
+ *     下半部」；高频中断会合并（见下）；
+ *   - 同一空间只有一条 upcall 在跑（SEC-G08 的 busy 约束）。处理器还在跑时
+ *     又来中断 ⇒ 只把 pending 置回、计入 coalesced，不排队、不并发；
+ *   - 处理器不得依赖 TLS（tp=0）、不得长时间阻塞（占用的是 App 的 upcall
+ *     线程）；没有中断亲和性 / 嵌套 / 优先级继承。
+ * ------------------------------------------------------------------ */
+#if (ARKRTOS_USE_APP_IRQ == 1)
+
+/* 返回码（与 arkrtos_irq_* 的 0/负 同口径）。 */
+#ifndef ARKRTOS_APP_IRQ_OK
+#define ARKRTOS_APP_IRQ_OK              0
+#endif
+#ifndef ARKRTOS_APP_IRQ_ERR_PARAM
+#define ARKRTOS_APP_IRQ_ERR_PARAM     (-1)   /* 空处理器 / 非法参数 */
+#endif
+#ifndef ARKRTOS_APP_IRQ_ERR_PERM
+#define ARKRTOS_APP_IRQ_ERR_PERM      (-2)   /* 非 PLV3，或处理器不在自己的代码区 */
+#endif
+#ifndef ARKRTOS_APP_IRQ_ERR_BUSY
+#define ARKRTOS_APP_IRQ_ERR_BUSY      (-3)   /* 这条线已被注册 */
+#endif
+#ifndef ARKRTOS_APP_IRQ_ERR_NOSLOT
+#define ARKRTOS_APP_IRQ_ERR_NOSLOT    (-4)   /* 注册表已满 */
+#endif
+#ifndef ARKRTOS_APP_IRQ_ERR_NOAREA
+#define ARKRTOS_APP_IRQ_ERR_NOAREA    (-5)   /* 该空间没有 upcall 区，无法隔离执行 */
+#endif
+#ifndef ARKRTOS_APP_IRQ_ERR_RANGE
+#define ARKRTOS_APP_IRQ_ERR_RANGE     (-6)   /* 线号越界 */
+#endif
+
+/* 同时在册的 App 中断上限。每条占 ~40 字节静态 RAM + 一条 upcall 服务任务
+ * 的共享代价（服务任务与信号量是懒建、全部槽共用一个）。 */
+#ifndef ARKRTOS_APP_IRQ_MAX
+#define ARKRTOS_APP_IRQ_MAX             8
+#endif
+
+/* 服务任务的栈（字）。它只跑 pump 循环，栈深浅；512 字足够，可按板级裁。 */
+#ifndef ARKRTOS_APP_IRQ_TASK_STACK_WORDS
+#define ARKRTOS_APP_IRQ_TASK_STACK_WORDS 512
+#endif
+
+/* 服务任务的优先级：高于普通 App（默认 12），低于内核关键任务，保证
+ * 下半部不会被饿死，又不抢占节拍/调度等核心任务。 */
+#ifndef ARKRTOS_APP_IRQ_TASK_PRIORITY
+#define ARKRTOS_APP_IRQ_TASK_PRIORITY   10u
+#endif
+
+/* 服务任务等信号的超时（ms）：没有中断时也要定期醒来看一眼 pending，
+ * 防止「post 丢了但 pending 还在」把它永久挂住。 */
+#ifndef ARKRTOS_APP_IRQ_IDLE_MS
+#define ARKRTOS_APP_IRQ_IDLE_MS         1000u
+#endif
+
+/* 投递撞上 upcall busy 后的重试间隔（ms）。 */
+#ifndef ARKRTOS_APP_IRQ_RETRY_MS
+#define ARKRTOS_APP_IRQ_RETRY_MS        2u
+#endif
+
+/** @brief App 中断账本（顺序固定，shell 与门禁按下标读） */
+typedef struct {
+    uint32 slots;       /* 当前在册的 App 中断数 */
+    uint32 registered;  /* 累计成功注册次数 */
+    uint32 posts;       /* ISR 置位并 post 的次数（0→1 的边沿） */
+    uint32 delivered;   /* 成功投递到 App 处理器的次数 */
+    uint32 coalesced;   /* 因 pending 已置位 / upcall 忙而合并掉的次数 */
+    uint32 errors;      /* 投递失败次数（handler 不可用、超时等） */
+} arkrtos_app_irq_stats_t;
+
+/**
+* @brief 为一个 App 注册一条中断线（SVC 0x24 的内核侧实现）
+* @param irq     线号
+* @param handler App 侧的处理器 `int (*)(int irq, void *arg)`，VA 必须落在
+*                调用者自己的代码窗口内
+* @param arg     传给处理器的参数（设备上下文 VA，落在 App 窗口内）
+* @param plv     发起注册的调用者特权级（port 从 trap 帧读，硬证据）
+* @return ARKRTOS_APP_IRQ_OK 或负错误码
+* @details 只接受 plv == 3 的调用者。成功即把线挂上并使能（与
+*          arkrtos_irq_attach 同口径）。
+*/
+int32 arkrtos_app_irq_register_internal(uint32 irq, int (*handler)(int, void *arg),
+                                        void *arg, uint32 plv);
+
+/** @brief 注销一条 App 中断线（只允许注册它的那个空间调用）；0 或负错误码 */
+int32 arkrtos_app_irq_unregister(uint32 irq);
+
+/** @brief 这条线注册在哪个空间；没注册返回 0xFFFFFFFF */
+uint32 arkrtos_app_irq_owner(uint32 irq);
+
+/** @brief 读账本；out 为空返回 -1 */
+int32 arkrtos_app_irq_stats_get(arkrtos_app_irq_stats_t *out);
+
+/** @brief 空间退出时摘掉它注册的全部线（进程收尸路径调用） */
+void arkrtos_app_irq_release_space(uint32 space);
+
+/**
+* @brief 处理一轮 pending（服务任务与宿主用例共用）
+* @return 1 = 还有 pending 因 busy 未投递，调用方应稍后重试；0 = 本轮清空
+*/
+uint32 arkrtos_app_irq_pump(void);
+
+/** @brief 懒建服务任务与信号量（首次注册时调用）；0 = 就绪，负 = 失败 */
+int32 arkrtos_app_irq_start(void);
+
+/** @brief 复位（只允许在没有任何在册项时调用）；0 或 -5 */
+int32 arkrtos_app_irq_reset(void);
+
+#endif /* ARKRTOS_USE_APP_IRQ */
+
 #ifdef __cplusplus
 }
 #endif

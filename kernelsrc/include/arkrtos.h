@@ -671,6 +671,61 @@ int32  arkrtos_mq_send_from_isr(int32 handle, void *buf, int32 len_words);
 int32  arkrtos_mq_recv_from_isr(int32 handle, void *buf, int32 len_words);
 /** @} */
 
+/** @defgroup appirq App 注册中断（ARKRTOS_USE_APP_IRQ=1，默认关）
+ *  @details 未特权 App 用 SVC 0x24 把一条中断线挂到自己的 PLV3 处理器上。
+ *           中断里只置位，另有一条内核服务任务经 SEC-G08 upcall 在 App 的
+ *           PLV3 上下文里执行处理器；处理器与普通 App 代码同权，越权访问
+ *           照样地址错。边界见 docs/同步原语与令牌守恒.md §5.11。
+ *  @{ */
+
+/* 返回码：内核编译单元由 arkrtos_irq.h 定义同名宏，这里 #ifndef 兜一份，
+ * 让只包含 arkrtos.h 的 App 也能拿到这些名字（与同步原语返回码同做法）。 */
+#ifndef ARKRTOS_APP_IRQ_OK
+#define ARKRTOS_APP_IRQ_OK              0
+#endif
+#ifndef ARKRTOS_APP_IRQ_ERR_PARAM
+#define ARKRTOS_APP_IRQ_ERR_PARAM     (-1)   /* 空处理器 / 非法参数 */
+#endif
+#ifndef ARKRTOS_APP_IRQ_ERR_PERM
+#define ARKRTOS_APP_IRQ_ERR_PERM      (-2)   /* 非 PLV3，或处理器不在自己的代码区 */
+#endif
+#ifndef ARKRTOS_APP_IRQ_ERR_BUSY
+#define ARKRTOS_APP_IRQ_ERR_BUSY      (-3)   /* 这条线已被注册 */
+#endif
+#ifndef ARKRTOS_APP_IRQ_ERR_NOSLOT
+#define ARKRTOS_APP_IRQ_ERR_NOSLOT    (-4)   /* 注册表已满 */
+#endif
+#ifndef ARKRTOS_APP_IRQ_ERR_NOAREA
+#define ARKRTOS_APP_IRQ_ERR_NOAREA    (-5)   /* 该空间没有 upcall 区，无法隔离执行 */
+#endif
+#ifndef ARKRTOS_APP_IRQ_ERR_RANGE
+#define ARKRTOS_APP_IRQ_ERR_RANGE     (-6)   /* 线号越界 */
+#endif
+
+#if (ARKRTOS_USE_APP_IRQ == 1)
+/**
+* @brief 为当前 App 注册一条中断线
+* @param irq     线号（0 .. arkrtos_irq_max()-1）
+* @param handler App 侧处理器 `int (*)(int irq, void *arg)`，VA 必须落在调用者
+*                自己的代码窗口内
+* @param arg     传给处理器的参数（设备上下文 VA，落在 App 窗口内）
+* @return ARKRTOS_APP_IRQ_OK 或负错误码（见上）
+* @note 只有 PLV3 调用者能注册。同一空间只有一条 upcall 在跑：处理器正在跑时
+*       又来中断会被合并（只置 pending、计入 coalesced），不排队、不并发；处理器
+*       不得依赖 TLS、不得长时间阻塞（占用的是 App 的 upcall 线程）。
+*/
+int32  arkrtos_app_irq_register(uint32 irq, int (*handler)(int irq, void *arg), void *arg);
+
+/**
+* @brief 注销当前 App 注册的一条中断线
+* @param irq 线号
+* @return ARKRTOS_APP_IRQ_OK 或负错误码
+* @note 只允许注册它的那个空间调用；进程退出时由内核自动摘线。
+*/
+int32  arkrtos_app_irq_unregister(uint32 irq);
+#endif /* ARKRTOS_USE_APP_IRQ == 1 */
+/** @} */
+
 /** @defgroup crit 调度器锁（用户态临界区）
  *  @{ */
 
