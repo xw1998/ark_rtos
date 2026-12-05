@@ -63,7 +63,13 @@
 #include <linux/i2c.h>
 #include <linux/spi.h>
 
-/* 内核中断账本用到的临界区：宿主上是空的（单线程） */
+/* 内核中断账本用到的临界区：宿主上是空的（单线程）。
+ * 桩定义前先声明（-Wmissing-prototypes）：原型在内核侧由 arkrtos_hal.h 给出，
+ * 而这份宿主 TU 不 include 架构端口头，定义点看不见原型。 */
+uint32 arkrtos_port_enter_critical(void);
+void   arkrtos_port_exit_critical(uint32 state);
+void   arkrtos_port_delay_us(uint32 us);
+
 uint32 arkrtos_port_enter_critical(void) { return 0u; }
 void   arkrtos_port_exit_critical(uint32 state) { (void)state; }
 
@@ -3780,12 +3786,12 @@ static int i2c_fake_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num
 
         if (m->flags & I2C_M_RD) {
             for (k = 0u; k < m->len; k++) {
-                m->buf[k] = s_i2c_regs[(s_i2c_ptr + (u8)k) & 7u];
+                m->buf[k] = s_i2c_regs[((u32)s_i2c_ptr + (u32)k) & 7u];
             }
         } else {
             s_i2c_ptr = (u8)(m->buf[0] & 7u);
             for (k = 1u; k < m->len; k++) {
-                s_i2c_regs[(s_i2c_ptr + (u8)(k - 1u)) & 7u] = m->buf[k];
+                s_i2c_regs[((u32)s_i2c_ptr + (u32)(k - 1u)) & 7u] = m->buf[k];
             }
         }
     }
@@ -3842,7 +3848,7 @@ static void test_i2c(void)
         { "fake-temp", 0 },
         { "", 0 },
     };
-    static const struct of_device_id fake_of_match[] = {
+    static const struct of_device_id fake_i2c_of_match[] = {
         { "", "acme,fake-temp", (void *)0 },
         { "", (const char *)0, (void *)0 },
     };
@@ -4128,7 +4134,7 @@ static void test_i2c(void)
     /* ⑭ 复合驱动（of_match_table + 后登记）：客户端已在，驱动晚来也要认领。 */
     memset(&s_i2c_drv2, 0, sizeof(s_i2c_drv2));
     s_i2c_drv2.name = "fake-other";
-    s_i2c_drv2.of_match_table = fake_of_match;
+    s_i2c_drv2.of_match_table = fake_i2c_of_match;
     s_i2c_drv2.probe = i2c_fake_probe2;
     s_i2c_drv2.remove = i2c_fake_remove;
     fake_np.name = "fake@48";
@@ -5056,7 +5062,8 @@ static int chain_set_type(struct irq_data *d, unsigned int type)
 }
 
 static struct irq_chip s_chain_irq_chip = {
-    "gpio-chain", chain_mask, chain_unmask, chain_ack, chain_set_type
+    "gpio-chain", chain_mask, chain_unmask, chain_ack, chain_set_type,
+    0                              /* irq_set_wake：这条级联线没有唤醒通路 */
 };
 
 /* 父线处理器：照 Linux gpio-mxc 的写法读子控制器的挂起位，逐位送进核心。 */

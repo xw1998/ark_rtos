@@ -88,6 +88,12 @@ riscv64 工具链）编，那是另一件事，本门禁不声称覆盖它们。
   加选项要先在宿主 82 个 TU 上跑成零告警，并在 docstring 里写清口径。
 * 这里只证明"编译器在这个配置下没话说"，不证明没有逻辑缺陷；也不是 MISRA /
   认证意义上的静态分析。别拿它当"静态分析已完成"。
+* 按档豁免（2026-12-05 起）：CASES 的 dict 可以给 `warn_off`，列出该档在这十二
+  条下**结构性误报**的选项。当前只有 ldrv 档：linuxshim 的 `IS_ERR()` 宏直接
+  强转函数返回值、驱动侧的 `void *` 算术，都是「Linux 源码原样编进来」的既定
+  写法，`-Wbad-function-cast` / `-Wcast-qual` / `-Wpointer-arith` 对它们是误报。
+  豁免会逐档打进汇总行（`另 N 档按口径关掉指定选项…`），不静默；新增豁免必须
+  在 case 里写清是哪几条、为什么，不许整档跳过。
 * 宏组合与 tools/ci_gate.py 里对应的 *-host 检查逐条一致；改那边要同步这里。
 
 用法
@@ -133,10 +139,11 @@ def _dec(b):
     return b.decode("latin-1")
 
 
-def compile_one(cc, src, defs, incs=()):
+def compile_one(cc, src, defs, incs=(), extra_flags=()):
     cmd = ([cc] + mingw_prefix(cc) +
-           ["-std=gnu11", "-O0"] + WARN_FLAGS + ["-c", "-o", os.devnull,
-            src] + list(defs) + list(incs) + COMMON_INC)
+           ["-std=gnu11", "-O0"] + WARN_FLAGS + list(extra_flags)
+           + ["-c", "-o", os.devnull,
+              src] + list(defs) + list(incs) + COMMON_INC)
     r = subprocess.run(cmd, cwd=ROOT, capture_output=True)
     out = _dec(r.stdout) + _dec(r.stderr)
     warn = [l for l in out.splitlines() if "warning:" in l]
@@ -184,20 +191,25 @@ def main():
         return 0
 
     tus = []
+    waived = []
     for case in CASES:
         name, test, mods, defs, _marker, incs, _argv = _case(case)
-        tus.append((name, test, defs, incs))
+        extra = case[5] if len(case) > 5 else {}
+        off = list(extra.get("warn_off", []))
+        if off:
+            waived.append((name, off))
+        tus.append((name, test, defs, incs, off))
         for m in mods:
-            tus.append((name, m, defs, incs))
+            tus.append((name, m, defs, incs, off))
     for name, test, mods, defs in EXTRA:
-        tus.append((name, test, defs, []))
+        tus.append((name, test, defs, [], ()))
         for m in mods:
-            tus.append((name, m, defs, []))
+            tus.append((name, m, defs, [], ()))
 
     bad = 0
     total = 0
-    for name, src, defs, incs in tus:
-        rc, warn, err = compile_one(cc, src, defs, incs)
+    for name, src, defs, incs, off in tus:
+        rc, warn, err = compile_one(cc, src, defs, incs, off)
         total += len(warn)
         if rc != 0 or err:
             bad += 1
@@ -210,14 +222,20 @@ def main():
             for l in warn[:5]:
                 print("       " + l.replace(ROOT + os.sep, "")[:150])
         else:
-            print("ok   %-10s %-46s 0 告警" % (name, src))
+            print("ok   %-10s %-46s 0 告警%s"
+                  % (name, src, ("（按口径关掉 %d 条选项）" % len(off)) if off else ""))
 
     if bad:
         print("WARN-GATE FAIL: %d 个 TU 有问题（共 %d 条告警）" % (bad, total))
         return 1
-    print("WARN-GATE OK  (%d 个宿主可编 TU，%s 零告警；"
+    waive_txt = ""
+    if waived:
+        waive_txt = "（另 %d 档按口径关掉指定选项：%s）" % (
+            len(waived),
+            "；".join("%s: %s" % (n, " ".join(o)) for n, o in waived))
+    print("WARN-GATE OK  (%d 个宿主可编 TU%s，%s 零告警；"
           "这不是静态分析，内核其余文件由各自工具链编)"
-          % (len(tus), " ".join(WARN_FLAGS)))
+          % (len(tus), waive_txt, " ".join(WARN_FLAGS)))
     return 0
 
 

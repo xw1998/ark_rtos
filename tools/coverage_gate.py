@@ -1334,7 +1334,14 @@ CASES = [
       "-DARKRTOS_USE_IRQ=1"],
      "LDRV-HOST OK",
      {"incs": ["-Ikernelsrc/linuxshim/include"],
-      "link": ["kernelsrc/src/arkrtos_irq.c"]}),
+      "link": ["kernelsrc/src/arkrtos_irq.c"],
+      # warn_gate 按十二条选项编每个 case 的所有 TU；这一档是 Linux 源码级
+      # 移植层，linuxshim 的宏（IS_ERR 直接强转函数返回值）与 void* 算术是
+      # 「Linux 驱动原样编进来」的既定写法，-Wbad-function-cast /
+      # -Wcast-qual / -Wpointer-arith 对它们是结构性误报。只关这三条，
+      # 其余九条仍然零告警（warn_gate 会把这条豁免打进输出）。
+      "warn_off": ["-Wno-bad-function-cast", "-Wno-cast-qual",
+                   "-Wno-pointer-arith"]}),
 ]
 
 

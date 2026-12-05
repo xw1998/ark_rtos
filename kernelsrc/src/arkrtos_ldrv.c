@@ -326,7 +326,7 @@ static void ldrv_vformat(const char *fmt, va_list ap)
                 /* `%lld/%llu/%llx/%llX`：64 位统计量在 32 位目标上是常态
                  * （`debugfs_create_u64` 的读法就是 `%llu\n`）。 */
                 u64 v64;
-                long long s64;
+                long long sv64;
 
                 fmt++;
                 if (!*fmt) {
@@ -336,13 +336,13 @@ static void ldrv_vformat(const char *fmt, va_list ap)
                     return;
                 }
                 if (*fmt == 'd' || *fmt == 'i') {
-                    s64 = va_arg(ap, long long);
-                    if (s64 < 0) {
+                    sv64 = va_arg(ap, long long);
+                    if (sv64 < 0) {
                         sign[0] = '-';
                         ldrv_utoa64(buf, sizeof(buf),
-                                    (u64)(0u - (unsigned long long)s64), 10u, 0);
+                                    (u64)(0u - (unsigned long long)sv64), 10u, 0);
                     } else {
-                        ldrv_utoa64(buf, sizeof(buf), (u64)s64, 10u, 0);
+                        ldrv_utoa64(buf, sizeof(buf), (u64)sv64, 10u, 0);
                     }
                     ldrv_emit_padded(sign, buf, width, zpad, left);
                 } else if (*fmt == 'u') {
