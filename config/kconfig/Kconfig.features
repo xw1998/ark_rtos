@@ -889,6 +889,25 @@ config ARKRTOS_USE_LINUX_THREAD
 	  thread branch and gettid are all absent, so the image is byte-for-byte
 	  what it was before this option existed.
 
+config ARKRTOS_USE_LINUX_SMP_KILL
+	bool "Cross-core exit_group kill protocol (quiesce, bounded spin)"
+	default n
+	depends on ARKRTOS_USE_LINUX_THREAD && ARKRTOS_USE_SMP_SCHED
+	help
+	  让线程组的 exit_group 能安全收掉「可能正在另一颗核上跑」的组员：
+	  摘链之前先把它交接回 CPU0（arkrtos_smp_sched_task_back），再用一个
+	  **迭代上限**自旋等它真的回来。等不到就跳过这一件并打一行
+	  [lxkill] task <n> still off CPU0 after <N> spins; skipped，然后照常
+	  收掉其余组员 —— 少收一个可恢复（泄漏一个有退出码偏差的活任务），
+	  硬摘别人正在踩的栈是不可恢复的崩溃。
+
+	  这不是对称多核：次核不许发 SVC，所以真正发 SVC 的线程根本到不了
+	  次核；这一档只覆盖被显式迁到次核的「纯计算」组员。
+
+	  要求 ARKRTOS_USE_LINUX_THREAD=1、ARKRTOS_USE_SMP_SCHED=1 且
+	  ARKRTOS_CPU_NUM>=2（不满足直接 #error）。默认关，关档下两个函数与
+	  两个计数器都不产生符号。
+
 config ARKRTOS_USE_APP_QUOTA
 	bool "Per-App task quota (SEC-G07)"
 	depends on ARKRTOS_USE_ELF

@@ -152,13 +152,27 @@ a7_vectors:
     ldr     r0, [sp, #A7_OFF_CPSR]
     and     r0, r0, #0x1F
     cmp     r0, #0x10
+    cmpne   r0, #0x1F
     bne     9f
+    /* User/System 现场：r13 与 **r14** 都是 banked 寄存器，必须在 System
+     * 模式下装回去。早先只装了 r13，`ldr lr,[sp,#A7_OFF_LR]` 在 SVC 模式下
+     * 写的是 r14_svc —— 用户态的 lr 一个字节都没变，仍留着上一次 SVC 之前
+     * 的残值。对普通代码无害（lr 是 caller-saved，编译器自己会存），但信号
+     * 返回**就是靠 lr 回到 restorer**：实测 handler 的 `pop {pc}` 跳进了
+     * 0x0a（上一轮 lr 里的信号号 10），`rt_sigreturn` 从未执行，任务随即
+     * 取指中止。这里改成一并装 r14（借道 System 模式，与入口读 r13/r14
+     * 的手法对称）。 */
     ldr     r0, [sp, #A7_OFF_USP]
+    ldr     r1, [sp, #A7_OFF_LR]
     cps     #0x1F
     mov     sp, r0
+    mov     lr, r1
     cps     #0x13
+    b       8f
 9:
+    /* 内核现场：留在 SVC 模式，lr 就是 r14_svc（被打断的内核 lr）。 */
     ldr     lr, [sp, #A7_OFF_LR]
+8:
     ldmia   sp, {r0-r12}
     add     sp, sp, #64
     rfeia   sp!

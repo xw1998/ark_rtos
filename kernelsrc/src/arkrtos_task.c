@@ -399,6 +399,19 @@ void arkrtos_thread_exit_code_internal(int32 code)
     arkrtos_thread_exit_internal();
 }
 
+void arkrtos_thread_exit_signal_internal(int32 sig)
+{
+    int32 id = arkrtos_current_task_id;
+
+    /* 先置标志，再走上面那条「记码 + 落账 + 退出」的路：note_task_exit 会
+     * 从 TCB 读 exit_by_signal 一起记进装载台账，顺序反了就记不到。 */
+    if((id > 0) && (id <= (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        arkrtos_task_table[id - 1].exit_by_signal = 1u;
+    }
+    arkrtos_thread_exit_code_internal((int32)(128 + sig));
+}
+
 int32 arkrtos_task_exit_code(int32 task_id, int32 *p_code)
 {
     if((task_id <= 0) || (task_id > (int32)ARKRTOS_TASK_MAX_NUM))

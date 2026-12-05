@@ -38,7 +38,8 @@ uint32 arkrtos_kernel_tick     = 0u;
 
 void arkrtos_port_disable_irq(void) { }
 void arkrtos_port_enable_irq(void)  { }
-void arkrtos_port_switch_task(void) { }
+static int g_switch_calls = 0;
+void arkrtos_port_switch_task(void) { g_switch_calls++; }
 uint32 arkrtos_port_enter_critical(void) { return 0u; }
 void arkrtos_port_exit_critical(uint32 state) { (void)state; }
 
@@ -59,6 +60,14 @@ static int32  g_block_free_handle = -1;
 static uint8  g_in_handler        = 0u;
 static uint32 g_block_free_out[ARKRTOS_MQ_MSG_WORDS];
 static arkrtos_mq_obj_t *g_block_mq = 0;   /* 重试窗口里要摆等待表的对象 */
+/* mode 13 的就地记录（"ISR 取走一条"那一刻的四个观测点） */
+static int32 g_isr_got    = -99;
+static int32 g_isr_status = -99;
+static int32 g_isr_wake   = -99;
+static int32 g_isr_slot   = -99;
+static int32 g_isr_switch = -99;
+static int32 g_isr_switch2 = -99;
+static uint32 g_isr_out[ARKRTOS_MQ_MSG_WORDS];
 
 arkrtos_task_t *arkrtos_task_get_current(void) { return g_cur_task; }
 
@@ -125,6 +134,20 @@ int32 arkrtos_task_block_in_critical(uint32 timeout_ms)
         {
             g_block_mq->recv_waiters[i] = &arkrtos_task_table[10 + i];
         }
+        return ARKRTOS_WAKE_HANDOFF;
+    }
+    if(g_block_mode == 13)
+    {
+        /* 模拟"发送者在阻塞期间，中断里取走一条消息"：走的是真
+         * arkrtos_mq_recv_from_isr_internal()，它必须（a）拿到数据、
+         * （b）把本发送者置 READY 并让出等待槽、（c）不做上下文切换。
+         * 三条都在这里就地记录，返回后再由外层断言。 */
+        g_isr_switch = g_switch_calls;      /* 进 handler 时的切换次数快照 */
+        g_isr_got    = arkrtos_mq_recv_from_isr_internal(g_block_free_handle, g_isr_out, 1);
+        g_isr_switch2 = g_switch_calls;     /* 出 handler 时再取一次，两次必须相等 */
+        g_isr_status = g_cur_task->status;
+        g_isr_wake   = g_cur_task->wake_reason;
+        g_isr_slot   = (g_block_mq->send_waiters[0] == g_cur_task) ? 1 : 0;
         return ARKRTOS_WAKE_HANDOFF;
     }
     return -1;
@@ -665,6 +688,66 @@ int main(void)
             (void)arkrtos_mq_delete_internal(hs[j]);
         }
     }
+    /* 24. ISR 取走一条消息 ⇒ 唤醒阻塞中的发送者（欠账：此前只有宿主侧
+     *     "ISR 发送/接收的满与不满"，没有"ISR 取走之后唤醒谁"这条组合）。 */
+    {
+        int32 hq;
+        int32 rc;
+        uint32 msg = 0x1111u;
+        arkrtos_mq_obj_t *p_mq;
+
+        hq = arkrtos_mq_create_internal("isrwake");
+        check(hq >= 0, "the ISR-wake queue is created");
+        p_mq = &arkrtos_mqs[hq & (int32)ARKRTOS_HANDLE_RELMASK];
+
+        while((rc = arkrtos_mq_send_internal(hq, &msg, 1, 0)) == 0)
+        {
+            msg++;
+        }
+        check(rc == ARKRTOS_MQ_ERR_FULL, "the queue is filled to its depth");
+        check(p_mq->count == ARKRTOS_MQ_DEPTH, "count matches the depth");
+
+        g_fake_task.status      = ARKRTOS_TASK_RUNNING;
+        g_fake_task.wake_reason = 0u;
+        g_cur_task              = &g_fake_task;
+        g_block_mq              = p_mq;
+        g_block_free_handle     = hq;
+        g_block_mode            = 13;
+        g_block_steps           = 0;
+        g_isr_got = g_isr_status = g_isr_wake = g_isr_slot = -99;
+        g_isr_switch = g_isr_switch2 = -99;
+        msg = 0xBEEFu;
+
+        rc = arkrtos_mq_send_internal(hq, &msg, 1, 100);
+        check(rc == 0, "the blocked sender delivers once an ISR frees a slot");
+        check(g_isr_got == 1, "recv_from_isr inside the handler took exactly one word");
+        check(g_isr_out[0] == 0x1111u, "it took the oldest message, not the new one");
+        check(g_isr_status == ARKRTOS_TASK_READY,
+              "the blocked sender is only made READY inside the handler");
+        check(g_isr_wake == ARKRTOS_WAKE_HANDOFF, "the wake reason is a hand-off");
+        check(g_isr_slot == 0, "the wake-up consumed the sender's waiter registration");
+        check((g_isr_switch >= 0) && (g_isr_switch == g_isr_switch2),
+              "the handler path did not switch tasks (before/after the ISR receive)");
+        check(p_mq->count == ARKRTOS_MQ_DEPTH, "the queue is full again after the send");
+        check(p_mq->send_waiters[0] == 0, "no registration is left behind");
+
+        /* 顺序：被 ISR 取走的是头一条，最后一条是刚投进去的 */
+        rc = arkrtos_mq_recv_internal(hq, g_isr_out, 1, 0);
+        check(rc == 1 && g_isr_out[0] == 0x1112u, "the queue still starts at the second message");
+        for(rc = 0; rc < (int32)ARKRTOS_MQ_DEPTH - 1; rc++)
+        {
+            (void)arkrtos_mq_recv_internal(hq, g_isr_out, 1, 0);
+        }
+        check(g_isr_out[0] == 0xBEEFu, "the message the sender queued is the tail of the queue");
+        check(p_mq->count == 0, "the queue drains completely");
+
+        g_cur_task          = 0;
+        g_block_mode        = 0;
+        g_block_steps       = 0;
+        g_block_free_handle = -1;
+        check(arkrtos_mq_delete_internal(hq) == 0, "the ISR-wake queue deletes cleanly");
+    }
+
     if(g_fail != 0)
     {
         printf("MQ-HOST FAIL: %d of %d checks failed\n", g_fail, g_checks);

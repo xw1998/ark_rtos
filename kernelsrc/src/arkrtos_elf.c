@@ -434,6 +434,7 @@ typedef struct
     uint32 space;
     int32  task;
     int32  code;
+    uint32 by_signal; /* 1 = 被信号杀死（WIFSIGNALED），随 code 一起存 */
 } elf_result_rec_t;
 
 static elf_result_rec_t s_results[ELF_RESULT_HIST];
@@ -469,7 +470,8 @@ static uint32 elf_result_new_instance(uint32 space)
  * 台账那份是给 arkrtos_elf_info_space()/arkrtos_elf_running_in() 这些老接口
  * 用的（它们只看得见「当前这一次」）；环形表那份是给 arkrtos_elf_result_info()
  * 用的，台账被下一次装载覆盖之后仍能取回这一次的码。 */
-static void elf_result_record(uint32 space, int32 task_id, int32 code)
+static void elf_result_record(uint32 space, int32 task_id, int32 code,
+                              uint32 by_signal)
 {
     uint32 crit;
 
@@ -479,14 +481,16 @@ static void elf_result_record(uint32 space, int32 task_id, int32 code)
     }
 
     crit = ARKRTOS_ENTER_CRITICAL();
-    s_elf_info[space].exit_code     = code;
-    s_elf_info[space].exit_code_set = 1u;
-    s_elf_info[space].seq           = s_elf_seq[space];
+    s_elf_info[space].exit_code      = code;
+    s_elf_info[space].exit_code_set  = 1u;
+    s_elf_info[space].exit_by_signal = (uint8)((by_signal != 0u) ? 1u : 0u);
+    s_elf_info[space].seq            = s_elf_seq[space];
     s_elf_done_ms[space]            = arkrtos_kernel_get_time();
     s_results[s_result_next].seq    = s_elf_seq[space];
     s_results[s_result_next].space  = space;
     s_results[s_result_next].task   = task_id;
     s_results[s_result_next].code   = code;
+    s_results[s_result_next].by_signal = (by_signal != 0u) ? 1u : 0u;
     s_result_next = (s_result_next + 1u) % ELF_RESULT_HIST;
     ARKRTOS_EXIT_CRITICAL(crit);
 }
@@ -2492,6 +2496,7 @@ int32 arkrtos_elf_exec_space(const char *path, int32 argc, char *argv[],
 #if (ARKRTOS_USE_EXIT_CODE == 1)
     info.exit_code  = 0;
     info.exit_code_set = 0u;
+    info.exit_by_signal = 0u;
 #endif
 
 #if (ARKRTOS_USE_PAGING == 1)
@@ -2709,8 +2714,9 @@ int32 arkrtos_elf_fork(void *p_svc_ctx, int32 *p_child_task,
     }
     s_elf_info[space].task = id;
 #if (ARKRTOS_USE_EXIT_CODE == 1)
-    s_elf_info[space].exit_code     = 0;
-    s_elf_info[space].exit_code_set = 0u;
+    s_elf_info[space].exit_code      = 0;
+    s_elf_info[space].exit_code_set  = 0u;
+    s_elf_info[space].exit_by_signal = 0u;
 #endif
 
     ARKRTOS_EXIT_CRITICAL(crit);
@@ -2937,6 +2943,7 @@ int32 arkrtos_elf_exec_replace(const char *path, int32 argc, char *argv[],
 #if (ARKRTOS_USE_EXIT_CODE == 1)
     info.exit_code  = 0;
     info.exit_code_set = 0u;
+    info.exit_by_signal = 0u;
 #endif
 
     rc = elf_load(space, path, argc, argv, &info, 0u, &tp);
@@ -2984,7 +2991,10 @@ void arkrtos_elf_note_task_exit(int32 task_id, int32 code)
         /* 退出码只认组长自己上报的那一次；同组其它线程退出不带码。 */
         if((leader == task_id) && (s_elf_info[space].exit_code_set == 0u))
         {
-            elf_result_record(space, task_id, code);
+            /* 「被信号杀死」由 TCB 带进来：调用点（默认动作 / 用户态故障）在
+             * 结束任务前置好 exit_by_signal，这里只搬运，不猜。 */
+            elf_result_record(space, task_id, code,
+                              (uint32)arkrtos_task_table[task_id - 1].exit_by_signal);
         }
 #else
         (void)code;
@@ -3064,9 +3074,10 @@ static void elf_info_clear(arkrtos_elf_info_t *p_out)
     p_out->upcall_base   = 0ul;
     p_out->stub_va       = 0ul;
     p_out->upcall_sp     = 0ul;
-    p_out->exit_code     = 0;
-    p_out->exit_code_set = 0u;
-    p_out->seq           = 0u;
+    p_out->exit_code      = 0;
+    p_out->exit_code_set  = 0u;
+    p_out->exit_by_signal = 0u;
+    p_out->seq            = 0u;
 }
 #endif
 
@@ -3107,8 +3118,9 @@ int32 arkrtos_elf_result_info(uint32 space, int32 task_id, uint32 seq,
             elf_info_clear(p_out);
             p_out->task          = task_id;
             p_out->seq           = seq;
-            p_out->exit_code     = s_results[idx].code;
-            p_out->exit_code_set = 1u;
+            p_out->exit_code      = s_results[idx].code;
+            p_out->exit_code_set  = 1u;
+            p_out->exit_by_signal = (uint8)((s_results[idx].by_signal != 0u) ? 1u : 0u);
             return ARKRTOS_ELF_OK;
         }
     }

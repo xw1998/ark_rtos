@@ -252,6 +252,21 @@
 #error "ARKRTOS_USE_SMP_BALANCE requires ARKRTOS_CPU_NUM >= 2: there is no secondary core to balance onto."
 #endif
 
+/* 跨核 exit_group 强杀（ARKRTOS_USE_LINUX_SMP_KILL）依赖三件事：
+ *   1) 线程档（ARKRTOS_USE_LINUX_THREAD）—— 没有线程组就没有"同组其它任务"；
+ *   2) SMP 地基（每核状态 + 核号）与调度分核（每核运行队列 + 归属）；
+ *   3) 至少两颗核 —— 单核下"别的核正在跑"这个前提不存在。
+ * 四条都在这里拦，因为只有本文件看得到 ARKRTOS_CPU_NUM。 */
+#if (ARKRTOS_USE_LINUX_SMP_KILL == 1) && (ARKRTOS_USE_LINUX_THREAD != 1)
+#error "ARKRTOS_USE_LINUX_SMP_KILL requires ARKRTOS_USE_LINUX_THREAD=1: only a thread group has other tasks to kill."
+#endif
+#if (ARKRTOS_USE_LINUX_SMP_KILL == 1) && (ARKRTOS_USE_SMP_SCHED != 1)
+#error "ARKRTOS_USE_LINUX_SMP_KILL requires ARKRTOS_USE_SMP_SCHED=1: per-core ownership is what the quiesce protocol reads."
+#endif
+#if (ARKRTOS_USE_LINUX_SMP_KILL == 1) && (ARKRTOS_CPU_NUM < 2)
+#error "ARKRTOS_USE_LINUX_SMP_KILL requires ARKRTOS_CPU_NUM >= 2: with one core no victim is ever on another core."
+#endif
+
 /* 跨核 TLB 失效回执（ARKRTOS_USE_SMP_TLB_SD）依赖 IPI 与第二颗核：
  * 没有目标核就没有回执的对象，没有 IPI 就没有通知通路。 */
 #if (ARKRTOS_USE_SMP_TLB_SD == 1) && (ARKRTOS_USE_SMP != 1)

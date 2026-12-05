@@ -94,7 +94,7 @@
 - [kernelsrc/include/arkrtos_svc_abi.h](#kernelsrcincludearkrtos_svc_abih)（4 项）
 - [kernelsrc/include/arkrtos_svc_call.h](#kernelsrcincludearkrtos_svc_callh)（20 项）
 - [kernelsrc/include/arkrtos_swap_rollback.h](#kernelsrcincludearkrtos_swap_rollbackh)（8 项）
-- [kernelsrc/include/arkrtos_task.h](#kernelsrcincludearkrtos_taskh)（12 项）
+- [kernelsrc/include/arkrtos_task.h](#kernelsrcincludearkrtos_taskh)（13 项）
 - [kernelsrc/include/arkrtos_tickless.h](#kernelsrcincludearkrtos_ticklessh)（6 项）
 - [kernelsrc/include/arkrtos_trust.h](#kernelsrcincludearkrtos_trusth)（6 项）
 - [kernelsrc/include/arkrtos_ulog.h](#kernelsrcincludearkrtos_ulogh)（5 项）
@@ -141,7 +141,7 @@
 - [kernelsrc/src/arkrtos_fs.c](#kernelsrcsrcarkrtos_fsc)（1 项）
 - [kernelsrc/src/arkrtos_guard.c](#kernelsrcsrcarkrtos_guardc)（1 项）
 - [kernelsrc/src/arkrtos_installer.c](#kernelsrcsrcarkrtos_installerc)（1 项）
-- [kernelsrc/src/arkrtos_linux_abi.c](#kernelsrcsrcarkrtos_linux_abic)（10 项）
+- [kernelsrc/src/arkrtos_linux_abi.c](#kernelsrcsrcarkrtos_linux_abic)（11 项）
 - [kernelsrc/src/arkrtos_loader.c](#kernelsrcsrcarkrtos_loaderc)（6 项）
 - [kernelsrc/src/arkrtos_log.c](#kernelsrcsrcarkrtos_logc)（1 项）
 - [kernelsrc/src/arkrtos_mempool.c](#kernelsrcsrcarkrtos_mempoolc)（1 项）
@@ -11891,6 +11891,20 @@ void   arkrtos_thread_exit_code_internal(int32 code);
 > 说明：只对「当前任务」有意义；内核线程调用等价于 arkrtos_thread_exit_internal()。
 ARKRTOS_USE_EXIT_CODE=0 时不提供这两个入口（不占一个字节）。
 
+### `void   arkrtos_thread_exit_signal_internal(int32 sig);`
+
+```c
+void   arkrtos_thread_exit_signal_internal(int32 sig);
+```
+
+**以「被信号杀死」结束当前任务（Linux 的默认动作）。**
+- `sig`：信号号（1..63）。退出码仍记 128+sig（shell 口径），但 TCB 的
+exit_by_signal 置 1，wait4 因此报 WIFSIGNALED(sig) 而不是
+WIFEXITED(128+sig)。
+> 说明：两个读数都要有：只改退出码会让父进程把「被 SIGSEGV 打死」读成
+「自己 exit(139)」；只置标志不记码则 shell 侧拿不到 139。见
+arkrtos_cpu_fault_kill() 与 lx_sig_pick() 的默认动作分支。
+
 ### `int32  arkrtos_task_exit_code(int32 task_id, int32 *p_code);`
 
 ```c
@@ -17192,6 +17206,17 @@ CLONE_VM 与 CLONE_THREAD 必须同时给（只给 VM 是「共享内存但独�
 进程状态」，本内核没有这一档）；child_stack 必须非 0 且 16 字节
 对齐（LA64 的 ABI 要求 sp 16 对齐，帧就压在它下面）。
 
+### `static int32 lx_task_quiesce(int32 t) {`
+
+```c
+static int32 lx_task_quiesce(int32 t) {
+```
+
+**让一个受害者先回到 CPU0 手上，再允许调用方摘链**
+**返回**：0 = 现在可以安全摘链（不归次核、不在任何核的 cur 上）
+-1 = 等到上限仍没交还，调用方必须跳过这个任务
+> 说明：只在 CPU0 的 SVC 上下文调用；中断在此处是关着的，次核不受影响。
+
 ### `static void lx_thread_group_exit(int32 code) {`
 
 ```c
@@ -17207,9 +17232,15 @@ static void lx_thread_group_exit(int32 code) {
 socket 的等待登记 + 本线程的 CLEARTID 清零）、再回收资源。
 任务号先收集再动手：收集那一遍在临界区里，动手那一遍不可能在
 临界区里（ABI 钩子要调 VFS / 拷贝用户内存）。
-**SMP 边界**：这里强杀的是「可能正在另一核上跑」的任务。本内核的
-线程档只在单核 QEMU 配置下被验证过；多核要真正的核间停核协议，
-这一版没有，文档里写死。
+**SMP 边界**：这里强杀的是「可能正在另一核上跑」的任务。打开
+ARKRTOS_USE_LINUX_SMP_KILL 时，每个受害者摘链前先过一遍
+lx_task_quiesce()：登记归还 + 有界自旋，等到它不再归次核、也
+不在任何核的 cur 上才动手；等到上限就**跳过**它并留一行诊断 ——
+留一个活的组员是泄漏，硬摘别的核正在踩的栈是崩溃，取前者。
+该开关默认关（关档下强杀路径与单核逐字节相同），且它只覆盖
+「被显式迁移到次核」的任务：次核任务不许发 SVC，所以真正会发
+SVC 的线程在现行 AMP 设计里到不了次核。别把这一档读成「多核
+线程已支持」。
 
 ### `static int32 lx_clone(void *p_ctx) {`
 

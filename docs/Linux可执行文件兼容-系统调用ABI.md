@@ -1448,8 +1448,18 @@ exit code 0`）。这条也进了判据：
 
 **写死的边界（不假装修好了）。**
 
-- **SMP 未验证。** `exit_group` 强杀的是"可能正在另一核上跑"的任务，本内核没有核间
-  停核协议；线程档只在**单核** QEMU 配置下跑过。
+- **SMP：有了协议，但没有"多核线程"。** `exit_group` 强杀的是"可能正在另一核上跑"的
+  任务。2026-12-04 补了开关 `ARKRTOS_USE_LINUX_SMP_KILL`（默认关）：对每个受害者先
+  `arkrtos_smp_sched_task_back()` 登记归还，再在 CPU0 上有界自旋等它"不归次核、也不在
+  任何核的 `cur` 上"，等到了才摘链/置 INVALID/回收；等到上限就**跳过**它并打一行
+  `[lxkill] task <n> still off CPU0 after <N> spins; skipped`。等待是**迭代上限**不是时间
+  上限（SVC 处理期间 CPU0 关中断，`arkrtos_get_time_ms()` 不前进）。门禁读数：线程档
+  第九档单核与 `-smp 2`（`THREAD+SMP+SCHED+CPU_NUM=2+KILL`）的 `[fork]` 读数逐条相同
+  （310 条 `ok`、0 条 FAIL，`[fork] PASS: child ran in its own space, exit 42 reaped`），
+  且与"只开 SMP 不开 KILL"的控制档逐条相同（差异只在 `waited N ms` 这类墙钟数字上），
+  串口无 `[lxkill]`（次核空闲 ⇒ quiesce 立即返回）。**边界**：次核任务不许发 SVC，
+  所以真正会发 SVC 的线程在现行 AMP 设计里到不了次核——这一档是为"将来真迁过去"兜底，
+  不是"多核线程可用"。仍登记在 [已知限制](已知限制.md)。
 - **`execve` 从非组长线程发起一律 `-EINVAL`（取舍，不是缺口）。** Linux 的语义是
   "`execve` 结束整组、只留调用者、tid 变成进程号"；本内核 tid 就是任务号、`exec` 不换
   任务号，做不到这一半。比"收整组却留下旧 tid"（新映像会在 `gettid() != getpid()` 的前提
@@ -2379,6 +2389,12 @@ SS_DISABLE`；② 没装 `SA_SIGINFO` 时 `a1` / `a2` 原样不动，但帧里�
 - `ARKRTOS_USE_LINUX_THREAD`（§8.10），默认 **0**，`depends on ARKRTOS_USE_LINUX_FORK`
   （features.h 有一条 `#error` 顶住）。关档时 `arkrtos_elf_thread` /
   `arkrtos_port_paging_thread_frame` 两个函数与四个 `lx_thread_*` 符号全部不产出。
+- `ARKRTOS_USE_LINUX_SMP_KILL`（§8.10 的 SMP 边界），默认 **0**，`depends on
+  ARKRTOS_USE_LINUX_THREAD && ARKRTOS_USE_SMP_SCHED && ARKRTOS_CPU_NUM >= 2`
+  （arkrtos_config.h 三条 `#error` 顶住）。关档时 `lx_task_quiesce` / `lx_task_off_cpu0`
+  与两个计数器一个符号都不产生（LA64 默认档 `nm` 实测 0 命中）；开档时 `exit_group`
+  对每个受害者先 quiesce（登记归还 + 有界自旋），等到上限就跳过并留一行 `[lxkill]`
+  诊断，绝不硬摘别的核正在跑的栈。
 - `ARKRTOS_USE_LINUX_FORK`（§8），默认 **0**，`depends on ARKRTOS_USE_LINUX_ABI &&
   ARKRTOS_USE_EXIT_CODE` 且 `depends on ARKRTOS_USE_PAGING_PAGES &&
   ARKRTOS_USE_PAGING_DEMAND`；关档时 fork 的四个符号（`arkrtos_elf_fork` 与端口层

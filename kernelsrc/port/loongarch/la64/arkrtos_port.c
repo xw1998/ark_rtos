@@ -3035,7 +3035,14 @@ int32 arkrtos_port_paging_thread_frame(void *p_exc_ctx, uint32 space,
             }
 
             s_pg_pair_pa[space][idx] = pa;
+#if (ARKRTOS_USE_PAGING_COW == 1)
+            /* 帧引用计数只属于 COW 档：关档时 s_pg_frame_ref 表不存在，
+             * la_pg_pair_own() 这个符号也不存在。以前这里无条件调用，于是
+             * 「分页 + 线程、不开 COW」这个组合在链接期就挂掉（THREAD 只要求
+             * FORK，不要求 COW）。没有 COW 就没有「几个实体共享这一对」这回事，
+             * 不记账才是对的。 */
             la_pg_pair_own(pa);
+#endif
             for(w = 0u; w < (0x2000u / 4u); w++)
             {
                 ((uint32 *)(arkrtos_uptr_t)pa)[w] = 0u;

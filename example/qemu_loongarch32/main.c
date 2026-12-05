@@ -70,6 +70,15 @@
 #define IDLE_STACK_WORDS     1024u
 #define FS_STACK_WORDS       1024u   /* 存储链路实测最深的栈（见 s_stack_fs） */
 
+/* 任务 A 的等待周期（毫秒）。默认 500 ms 是出厂档；压测档用
+ * `EXTRA_CFLAGS=-DARK_QEMU_A_WAIT_MS=1` 压到 1 ms，把「异常里改调度状态 →
+ * 异常出口结算切换」这条路径的覆盖率从每秒 2 次提到每秒上千次
+ * （docs/QEMU模拟器移植与验证.md §6.1.6）。做成开关而不是临时改源码：
+ * 压测读数必须能被别人用同一条命令重推。 */
+#ifndef ARK_QEMU_A_WAIT_MS
+#define ARK_QEMU_A_WAIT_MS   500u
+#endif
+
 static uint32 s_stack_a[TASK_STACK_WORDS];
 static uint32 s_stack_b[TASK_STACK_WORDS];
 /* 存储任务单独给 4 KB：littlefs + VFS 这条链是本示例里最深的调用栈。
@@ -121,7 +130,7 @@ static void task_a(void)
         (void)arkrtos_sem_post_internal(s_sem);
 
         /* 阻塞 500 ms：挂进延时链，由节拍唤醒 */
-        arkrtos_task_wait(500u);   /* 走 SVC 阻塞路径：与目录自述一致，并长期覆盖嵌套 trap 回归 */
+        arkrtos_task_wait(ARK_QEMU_A_WAIT_MS);   /* 走 SVC 阻塞路径：与目录自述一致，并长期覆盖嵌套 trap 回归 */
     }
 }
 

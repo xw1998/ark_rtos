@@ -259,7 +259,21 @@ LXHELLO_SRC := example/qemu_imx6ull_ark/elf/linux_hello_arm.c
 LXHELLO_ELF := $(BUILD)/linux_hello_arm.elf
 LXHELLO_H   := $(BUILD)/linux_hello_arm_blob.h
 
+# 第二份夹具：信号端到端（rt_sigaction / kill / 处理函数 / rt_sigreturn /
+# 默认动作）。它单独一个 ELF 而不是塞进 hello：两份夹具各自失败时，串口上
+# 的读数是分开的，谁挂了能立刻分辨；合在一起挂了只能重跑再猜。
+LXSIG_SRC   := example/qemu_imx6ull_ark/elf/linux_signal_arm.c
+LXSIG_ELF   := $(BUILD)/linux_signal_arm.elf
+LXSIG_H     := $(BUILD)/linux_signal_arm_blob.h
+
 $(LXHELLO_ELF): $(LXHELLO_SRC)
+	@mkdir -p $(BUILD)
+	$(CC) $(ARCH_FLAGS) -O2 -ffreestanding -nostdlib -nostartfiles -fno-builtin \
+	      -ffunction-sections -fdata-sections -Wl,--gc-sections \
+	      -Wl,-Ttext=$(LXWIN) -Wl,-e,_start -Wl,--strip-all \
+	      -o $@ $<
+
+$(LXSIG_ELF): $(LXSIG_SRC)
 	@mkdir -p $(BUILD)
 	$(CC) $(ARCH_FLAGS) -O2 -ffreestanding -nostdlib -nostartfiles -fno-builtin \
 	      -ffunction-sections -fdata-sections -Wl,--gc-sections \
@@ -271,8 +285,12 @@ $(LXHELLO_H): $(LXHELLO_ELF) example/qemu_loongarch64/elf_blob.py
 	python example/qemu_loongarch64/elf_blob.py --input $(LXHELLO_ELF) \
 	       --output $@ --name ark_example_linux_hello_arm ;
 
+$(LXSIG_H): $(LXSIG_ELF) example/qemu_loongarch64/elf_blob.py
+	python example/qemu_loongarch64/elf_blob.py --input $(LXSIG_ELF) \
+	       --output $@ --name ark_example_linux_signal_arm ;
+
 ifeq ($(LX),1)
-$(BUILD)/example/qemu_imx6ull_ark/main.o: $(LXHELLO_H)
+$(BUILD)/example/qemu_imx6ull_ark/main.o: $(LXHELLO_H) $(LXSIG_H)
 endif
 
 $(ELF): $(OBJS) $(LDSCR)

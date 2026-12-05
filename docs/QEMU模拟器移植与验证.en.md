@@ -3706,12 +3706,33 @@ from rare into routine:
 | Build | Configuration | Readings |
 | --- | --- | --- |
 | Unfixed | example at 1 ms + SVC blocking, 3 instances × 90 s | **one hit**: that instance printed `FATAL: estat=0x000d0000 ecode=0x0000000d era=0x00000002 crmd=0x00000008` (INE) after round 4054 and halted |
-| Fixed | same, 3 instances × 150 s | 38396 + 37233 rounds, every `d_tick=2`, no FATAL |
-| Fixed | same, 4 instances × 120 s | 39339 + 38717 + 38976 + 39659 rounds, every `d_tick=2`, no FATAL |
+| Fixed | same, 3 instances × 150 s (host wall clock) | 38396 + 37233 rounds, every `d_tick=2`, no FATAL |
+| Fixed | same, 4 instances × 120 s (host wall clock) | 39339 + 38717 + 38976 + 39659 rounds, every `d_tick=2`, no FATAL |
 | Fixed | shipping configuration (SVC blocking + 500 ms), 4 instances × 200 s | 529 rounds, every `d_tick` in {1000, 1001, 1002} and every `d_ms` in {500, 501}, no FATAL |
 
-That is roughly 155k clean rounds after the fix, against a defect that reproduced within a few thousand rounds in the same
-stress configuration before the fix.
+The six fixed instances add up to **232,320 clean rounds** (the earlier "roughly 155k" only summed the first four
+rows and does not match the table; this sentence is authoritative). The unfixed build reproduced within a few
+thousand rounds under the same stress configuration.
+
+**Time base (measured 2026-12-04, must read)**: the "s" in the table above is **host wall clock**, not guest
+time. Without `-icount` the self-built `qemu-system-loongarch32` runs the guest clock at about **1/3** of wall
+clock: the same 1 ms stress image ran **60.26 s of wall clock**, during which task A covered **19,968 ms**
+(`tick=39,936`) and **19,863 rounds** - a ratio of **0.331**, i.e. **994.7 rounds per guest second** (one round
+per ms, exactly the wait period). So the six rows must be read as "about 780 s of wall clock = about 258 s of
+guest time, about 230k block/wake cycles"; never quote the wall-clock seconds as guest time.
+
+Reproduction (the stress tier is a build switch, not a temporary source edit, so anyone can re-derive the same
+reading):
+
+```sh
+make -f example/qemu_loongarch32/Makefile EXTRA_CFLAGS=-DARK_QEMU_A_WAIT_MS=1
+qemu-system-loongarch32 -M ls3a5k32 -m 128M \
+  -kernel build/qemu_loongarch32/ark_qemu_loongarch32.elf \
+  -display none -serial file:D:/tmp/t1_1ms.log
+```
+
+This run: `d_tick` histogram 2 x 19,655 / 3 x 207 (1.5 ms, read jitter without `-icount`), plus one 0 and one 5 on
+the first-round baseline and the boot path (`round=0` has no "previous"), **zero FATAL, zero ORPHAN**.
 
 **Open observation (closed on 2026-12-03)**: in the 1 ms stress run, 1 of the 8 fixed instances
 froze just as the shell started (`tick` stuck at 29, no output for 150 s, no FATAL). The shipping

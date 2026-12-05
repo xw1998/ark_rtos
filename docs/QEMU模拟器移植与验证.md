@@ -7078,11 +7078,32 @@ la32 修复前只有五处（定义、`in_isr` / `switch_task` 两处读、`la_t
 | 版本 | 配置 | 读数 |
 | --- | --- | --- |
 | 未修复 | 示例 1 ms + SVC 阻塞，3 实例 × 90 s | **命中 1 次**：该实例在第 4054 轮后打出 `FATAL: estat=0x000d0000 ecode=0x0000000d era=0x00000002 crmd=0x00000008`（INE）并停机 |
-| 修复后 | 同上，3 实例 × 150 s | 38396 + 37233 轮全部 `d_tick=2`，零 FATAL |
-| 修复后 | 同上，4 实例 × 120 s | 39339 + 38717 + 38976 + 39659 轮全部 `d_tick=2`，零 FATAL |
+| 修复后 | 同上，3 实例 × 150 s（壁钟） | 38396 + 37233 轮全部 `d_tick=2`，零 FATAL |
+| 修复后 | 同上，4 实例 × 120 s（壁钟） | 39339 + 38717 + 38976 + 39659 轮全部 `d_tick=2`，零 FATAL |
 | 修复后 | 出厂配置（SVC 阻塞 + 500 ms），4 实例 × 200 s | 529 轮 `d_tick` 全为 1000/1001/1002、`d_ms` 全为 500/501，零 FATAL |
 
-修复后合计约 15.5 万轮零命中；未修复版在同一加压配置下千轮量级必现。
+修复后六个实例合计 **232 320 轮**零命中（不是早先写的「约 15.5 万」——那个数只
+加了前四行，与表里的六行对不上，以本句为准）；未修复版在同一加压配置下千轮量级
+必现。
+
+**时间口径（2026-12-04 实测，必读）**：上表的「s」是**宿主壁钟**，不是客户机
+时间。自建 `qemu-system-loongarch32` 不开 `-icount` 时，客户机时钟约为宿主壁钟的
+**1/3**：同一条 1 ms 加压镜像跑 **60.26 s 壁钟**，`[A]` 走过 **19 968 ms**
+（`tick=39 936`）、**19 863 轮**，比值 **0.331**，折算 **994.7 轮/客户机秒**
+（1 ms 一轮，正好对上等待周期）。所以上表六行应读作「壁钟合计约 780 s ≈ 客户机
+约 258 s、约 23 万次阻塞唤醒」，不许把壁钟秒数当客户机时间。
+
+复现命令（压测档做成构建开关，不是临时改源码，任何人都能重推同一条读数）：
+
+```sh
+make -f example/qemu_loongarch32/Makefile EXTRA_CFLAGS=-DARK_QEMU_A_WAIT_MS=1
+qemu-system-loongarch32 -M ls3a5k32 -m 128M \
+  -kernel build/qemu_loongarch32/ark_qemu_loongarch32.elf \
+  -display none -serial file:D:/tmp/t1_1ms.log
+```
+
+本次读数：`d_tick` 分布 2 × 19 655 / 3 × 207（1.5 ms，未开 `-icount` 的读取抖动），
+首轮基线与启动路径各 1 次 0 与 5（`round=0` 无「上一次」），**零 FATAL、零 ORPHAN**。
 
 **残留观察项（已于 2026-12-03 闭环）**：修复后的 1 ms 加压档里，8 个实例中有 1 个
 在 shell 启动那一刻停住（`tick` 停在 29，之后 150 s 无输出、也没有 FATAL）。
@@ -11616,9 +11637,10 @@ kernelsrc/port/arm` 为空）。A7 打开 `ARKRTOS_USE_LINUX_ABI` 需要先有�
 - 单编验证用 `-DARKRTOS_USE_LINUX_ABI=1 -DARKRTOS_USE_ELF=1
   -DARKRTOS_ELF_WINDOW_BASE=... -DARKRTOS_ELF_WINDOW_SIZE=...` 编 `arkrtos_port.c`，
   通过；
-- 剩余欠账逐条写在 [欠账盘点](欠账盘点.md) §六「四续」与 [已知限制](已知限制.md)：
-  A7 分页后端、板级翻档、ARM 32 位 `sigcontext` 布局（ABI 层信号帧目前是
-  64 位布局，ARM 档 `rt_sigaction` 只能 -ENOSYS）。
+- 剩余欠账逐条写在 [欠账盘点](欠账盘点.md) §六「四续」与 [已知限制](已知限制.md)。
+  **本节保留的是 2026-11-30 之前的理由**：此后 §26 已把 A7 分页后端与 ELF
+  装载档接上（`LX=1`），§26.10 又补了 ARM 32 位信号帧的端到端读数，所以
+  「`rt_sigaction` 只能 -ENOSYS」不再是现状。
 
 ### 22.6 读数
 
@@ -12069,11 +12091,73 @@ QEMU-A7-LINUX-GATE OK (Linux ELF ABI end-to-end on mcimx6ul-evk)
 ### 26.9 边界（明确不覆盖）
 
 - 夹具是**静态** ELF：无动态链接 / `ld.so` / 重定位、无 `fork`、无 `mmap`
-  真语义、无 ARM `sigcontext`（信号帧格式）。这些在 `docs/欠账盘点.md` 里
-  单列，不在这一档判。
+  真语义。信号帧（ARM 32 位 `sigcontext` 布局）自 2026-12-04 起**已有端到端
+  读数**，见 §26.10；仍不覆盖 `sigaltstack`、实时信号排队、`SA_RESTART`。
+  这些在 `docs/欠账盘点.md` 里单列，不在这一档判。
 - 无按需缺页、`mprotect` 逐页权限、COW、页替换、ASID（每次切表
   `TLBIALL`）。随「MMU 档真语义」一起做。
 - QEMU 是 L2 载体，不是真硅；真机验收见 [真机验收清单](真机验收清单.md)。
+
+### 26.10 信号端到端（2026-12-04）：投递 → handler → restorer → `rt_sigreturn`
+
+§26 原先把「A7 上用户态 handler 执行完经 restorer（`mov r7,#__NR_sigreturn;
+svc 0`）回跳」列为**待验证**。这一节把它收掉：第二份 ELF 夹具
+`example/qemu_imx6ull_ark/elf/linux_signal_arm.c`（`LXSIG` 规则，链接基址同样是
+`0x40000000`）与 hello 夹具**同一任务顺序跑两份**——第一份退出后 `elf_slot_live()`
+已释放槽位，VFS 也已初始化，不需要第二套环境。两份夹具分开而不是塞进 hello，
+因为各自失败时串口读数要能分辨是谁。
+
+夹具的 21 条 check 覆盖：`getpid`、`rt_sigaction` 装/读旧值（旧值必须是
+`SIG_DFL`）、`kill` 自投递后 **`r0` 被保留**（`kill` 的返回值不能盖掉 handler
+看到的 `a0`）、handler 命中与参数、**嵌套投递**（handler 里再 `kill` 一次，深度
+到 2）、`rt_sigprocmask` 屏蔽期间不命中 / 解除后命中、`SIG_IGN` 不命中、
+`SIGKILL` / 无 restorer / `setsize=4` 三条拒绝（`-EINVAL`），最后装回 `SIG_DFL`
+并自投 `SIGUSR1` 走**默认动作结束任务**。
+
+读数（`build/qemu_imx6ull_ark_lx`，`mcimx6ul-evk`，完整串口 381 行无
+`[A7 FAULT]`）：
+
+```
+[SIG] start on Linux ARM EABI
+[SIG] getpid>0 = 1 ok
+...
+[SIG] sigaction setsize=4 = -22 ok
+[SIG] PASS pid=9 depth=2
+[SIG] default action -> terminate
+[SIG] exec rc=0
+[SIG] done waitms=0 running=0 task=9 exit_set=1 exit=138 bysig=1
+```
+
+`exit=138` 是 shell 口径（`128 + SIGUSR1(10)`），`bysig=1` 是 wait4 口径
+（`WIFSIGNALED` 而不是 `WIFEXITED`）——两个读数同时成立才算对。门禁
+`imx6ul-linux` 逐条对账这 21 条 `ok` 行、`PASS pid>0 depth=2`、默认动作行与
+两端口径；夹具字节数同样取构建产物真实值（当前 69 132 B），不抄常数。
+
+**本轮修掉的根因：`A7_EXIT` 只装 `r13_usr`，没装 `r14_usr`。** 症状是 handler
+打印完最后一行后退回 `pc=0x0a`（= `SIGUSR1` 的信号号）取指中止，
+`rt_sigreturn` 从未执行：
+
+```
+[A7 FAULT] task=9 kind=3 pc=0x0000000a psr=0x60000010 lr=0x0000000c usp=0x403fbb70
+```
+
+排查是逐跳打帧做的（`[SVCX]` / `[SVCY]` / `[DBG] umem` 三处临时打印，定位后
+全部删除）：帧字 14 确实是 `0x400001f8`（restorer），但 handler 入口的 `lr` 是
+`0x0a`。原因是 ARM 的 `r13/r14` 在 User/System 与 SVC 之间是**独立 bank**：
+`A7_EXIT` 在 SVC 模式下 `ldr lr,[sp,#A7_OFF_LR]` 写的是 `r14_svc`，用户态
+`r14_usr` 一个字都没被恢复，仍留着上一次 SVC 之前的残值。普通代码无害（`lr`
+是 caller-saved），但信号返回**正是靠 `lr` 回到 restorer**。修法与入口读
+`r13/r14` 的手法对称：User/System 分支借道 `cps #0x1F` 一并写 `sp` 与 `lr`，
+内核分支保持 `ldr lr` 走 `r14_svc`。
+
+`exit_by_signal` 是这一轮同时补的口径：默认动作结束任务时不再只写
+`exit_code = 128 + signo`，而是走 `arkrtos_thread_exit_signal_internal()` 置
+`exit_by_signal=1`，`wait4` 侧才能报 `WIFSIGNALED` 而不是把「被信号打死」说成
+「正常退出 143」。见 [已知限制](已知限制.md) 的 ARM Linux ABI 行。
+
+**边界**：仍是 QEMU（L2 载体）读数，不是真硅；`sigaltstack` / `SA_ONSTACK` /
+实时信号排队 / `SA_RESTART` 未做（与 LA64 同一档边界）；只有单核、只在
+「系统调用返回前投递」这一个投递点。
 
 ## 27. Cortex-A7 中断核心档：GIC 控制器 + SGI 真投递（2026-11-30）
 

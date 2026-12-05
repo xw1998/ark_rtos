@@ -64,6 +64,9 @@
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
 #include "arkrtos_net.h"    /* U-23：内核内的网络调用口 arkrtos_net_call */
 #endif
+#if (ARKRTOS_USE_LINUX_SMP_KILL == 1)
+#include "arkrtos_smp_sched.h"  /* 跨核强杀：读每核归属与 cur */
+#endif
 
 /* ---------------------------------------------------------------- 常量 */
 
@@ -3778,10 +3781,14 @@ static uint32 lx_sig_pick(lx_sigaction_t **p_sa)
             s_sig_stop_ignored++;
             return 0u;
         }
-        /* 其余默认动作是「结束任务」。内核里唯一能表达这件事的是退出码
-         * 128 + signo（Linux 把它写进 wait 状态，这里没有 wait 状态）。 */
+        /* 其余默认动作是「结束任务」。两个读数一起记：
+         *   - exit_code = 128 + signo（shell 侧 $? 的口径，演示与文档都用它）；
+         *   - exit_by_signal = 1（wait4 报 WIFSIGNALED(sig) 而不是 WIFEXITED）。
+         * 2026-12-04 之前只记前者，于是父进程 wait4 一次「被 SIGTERM 打死」
+         * 的孩子会拿到 WIFEXITED + 143 —— 这是兼容层里唯一一处把「信号死亡」
+         * 说成「正常退出」的地方（见 test_linux_abi_host.c 的 wait 状态断言）。 */
         #if (ARKRTOS_USE_EXIT_CODE == 1)
-        arkrtos_thread_exit_code_internal((int32)(128u + sig));
+        arkrtos_thread_exit_signal_internal((int32)sig);
         #else
         arkrtos_thread_exit_internal();
         #endif
@@ -9338,6 +9345,85 @@ static int32 lx_clone_thread(void *p_ctx, uint32 flags, unsigned long child_stac
     return child;
 }
 
+#if (ARKRTOS_USE_LINUX_SMP_KILL == 1)
+/* ---------------------------------------------- 跨核 exit_group（默认关）
+
+ * 这一档只解决一件事：受害者可能正在另一颗核上跑（被 AMP 显式迁移过）。
+ * 协议与边界见 arkrtos_features.h 里 ARKRTOS_USE_LINUX_SMP_KILL 的注释；
+ * 关档下这两个函数与两个计数器都不产生符号。 */
+
+/* 等一次交还最多自旋多少轮。这是**迭代上限**而不是时间上限：SVC 处理期间
+ * CPU0 是关中断的，arkrtos_get_time_ms() 不会前进，用时间做上限会变成死等。
+ * 次核有自己的定时器与节拍，所以它的交接进度不依赖 CPU0；一轮 ≈ 一条
+ * nop/暂停提示，十万数量级足以覆盖多个次核节拍。 */
+#ifndef LX_SMP_KILL_SPINS
+#define LX_SMP_KILL_SPINS           (200000u)
+#endif
+
+static volatile uint32 s_lx_kill_waited;    /* 真的自旋等过的受害者数     */
+static volatile uint32 s_lx_kill_skipped;   /* 等到上限仍归次核的受害者数 */
+
+/* 该任务此刻是否**不在 CPU0 手上**（归次核，或在任一核的 cur 上）。 */
+static int32 lx_task_off_cpu0(int32 t)
+{
+    int32  idx = t - 1;
+    uint32 cpu;
+
+    if(idx < 0)
+    {
+        return 0;
+    }
+    if(arkrtos_smp_sched_owned_by_other(idx) != 0u)
+    {
+        return 1;
+    }
+    for(cpu = 0u; cpu < (uint32)ARKRTOS_CPU_NUM; cpu++)
+    {
+        if(arkrtos_smp_sched_cur(cpu) == idx)
+        {
+            /* CPU0 的 cur 只能是当前任务（我们自己），受害者不会是它；
+             * 真出现就是状态错乱，按「不在 CPU0 手上」处理，宁可跳过。 */
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/**
+* @brief 让一个受害者先回到 CPU0 手上，再允许调用方摘链
+* @return 0 = 现在可以安全摘链（不归次核、不在任何核的 cur 上）
+*         -1 = 等到上限仍没交还，调用方必须跳过这个任务
+* @note 只在 CPU0 的 SVC 上下文调用；中断在此处是关着的，次核不受影响。
+*/
+static int32 lx_task_quiesce(int32 t)
+{
+    uint32 spins;
+
+    if(lx_task_off_cpu0(t) == 0)
+    {
+        return 0;                     /* 常态：本来就在 CPU0，零成本 */
+    }
+
+    s_lx_kill_waited++;
+
+    /* 幂等：已在次核上就登记归还。返回 -4（期间刚被交还）与 -1（坏号）都
+     * 不致命 —— 后面的自旋会把真实状态看清楚，不靠返回值下结论。 */
+    (void)arkrtos_smp_sched_task_back(t);
+
+    for(spins = 0u; spins < (uint32)LX_SMP_KILL_SPINS; spins++)
+    {
+        if(lx_task_off_cpu0(t) == 0)
+        {
+            return 0;
+        }
+        arkrtos_port_spin_hint();
+    }
+
+    s_lx_kill_skipped++;
+    return -1;
+}
+#endif /* ARKRTOS_USE_LINUX_SMP_KILL == 1 */
+
 /**
 * @brief exit_group(2)：把同组全部任务按「正常退出」收掉，退出码记在每人身上
 * @details 为什么不只退自己：Linux 的 exit_group 是「结束整个线程组」，
@@ -9350,9 +9436,15 @@ static int32 lx_clone_thread(void *p_ctx, uint32 flags, unsigned long child_stac
 *          任务号先收集再动手：收集那一遍在临界区里，动手那一遍不可能在
 *          临界区里（ABI 钩子要调 VFS / 拷贝用户内存）。
 *
-*          **SMP 边界**：这里强杀的是「可能正在另一核上跑」的任务。本内核的
-*          线程档只在单核 QEMU 配置下被验证过；多核要真正的核间停核协议，
-*          这一版没有，文档里写死。 */
+*          **SMP 边界**：这里强杀的是「可能正在另一核上跑」的任务。打开
+*          ARKRTOS_USE_LINUX_SMP_KILL 时，每个受害者摘链前先过一遍
+*          lx_task_quiesce()：登记归还 + 有界自旋，等到它不再归次核、也
+*          不在任何核的 cur 上才动手；等到上限就**跳过**它并留一行诊断 ——
+*          留一个活的组员是泄漏，硬摘别的核正在踩的栈是崩溃，取前者。
+*          该开关默认关（关档下强杀路径与单核逐字节相同），且它只覆盖
+*          「被显式迁移到次核」的任务：次核任务不许发 SVC，所以真正会发
+*          SVC 的线程在现行 AMP 设计里到不了次核。别把这一档读成「多核
+*          线程已支持」。 */
 static void lx_thread_group_exit(int32 code)
 {
     int32  me   = (int32)arkrtos_current_task_id;
@@ -9399,6 +9491,20 @@ static void lx_thread_group_exit(int32 code)
         {
             continue;           /* 期间已经被别处收掉了 */
         }
+
+#if (ARKRTOS_USE_LINUX_SMP_KILL == 1)
+        if(lx_task_quiesce(t) != 0)
+        {
+            /* 次核没有在迭代上限内交还：不摘链、不置 INVALID、不回收。
+             * 这件事不能只存在于代码注释里，串口要留痕。 */
+            arkrtos_board_puts("[lxkill] task ");
+            arkrtos_board_putu((uint32)t);
+            arkrtos_board_puts(" still off CPU0 after ");
+            arkrtos_board_putu((uint32)LX_SMP_KILL_SPINS);
+            arkrtos_board_puts(" spins; skipped\n");
+            continue;
+        }
+#endif
 
         {
             uint32 crit = ARKRTOS_ENTER_CRITICAL();

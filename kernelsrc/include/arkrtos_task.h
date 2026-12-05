@@ -296,6 +296,16 @@ void   arkrtos_thread_exit_internal(void);
 */
 void   arkrtos_thread_exit_code_internal(int32 code);
 /**
+* @brief 以「被信号杀死」结束当前任务（Linux 的默认动作）。
+* @param sig 信号号（1..63）。退出码仍记 128+sig（shell 口径），但 TCB 的
+*        exit_by_signal 置 1，wait4 因此报 WIFSIGNALED(sig) 而不是
+*        WIFEXITED(128+sig)。
+* @note 两个读数都要有：只改退出码会让父进程把「被 SIGSEGV 打死」读成
+*       「自己 exit(139)」；只置标志不记码则 shell 侧拿不到 139。见
+*       arkrtos_cpu_fault_kill() 与 lx_sig_pick() 的默认动作分支。
+*/
+void   arkrtos_thread_exit_signal_internal(int32 sig);
+/**
 * @brief 读某个任务上报的退出码。
 * @param task_id 任务号（1 起）
 * @param p_code 可为 0；成功时写回退出码

@@ -971,6 +971,17 @@ void arkrtos_thread_exit_internal(void)
 {
     g_exit_calls++;
 }
+/* 信号死亡：ABI 层改走 arkrtos_thread_exit_signal_internal(sig) —— task.c 里它
+ * 先把 TCB 的 exit_by_signal 置 1 再记 128+sig 的码，于是父进程 wait4 报的是
+ * WIFSIGNALED 而不是 WIFEXITED。宿主用例不链接 task.c，这里给一份同语义的桩，
+ * 并把「是不是信号死亡」单独记下来，让下面那条断言能查到这件事。 */
+static int g_exit_bysig;
+void arkrtos_thread_exit_signal_internal(int32 sig)
+{
+    g_exit_bysig = (int)sig;
+    g_exit_code  = 128 + sig;
+    g_exit_calls++;
+}
 
 void arkrtos_board_putc(char c)
 {
@@ -3921,10 +3932,12 @@ static void t_signal(t_ctx *c)
     fresh(c);
     g_exit_calls = 0;
     g_exit_code = -1;
+    g_exit_bysig = 0;
     (void)call(c, T_NR_KILL, 7UL, 2UL, 0UL, 0UL);
     (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
     ck(g_exit_calls == 1, "默认终止的信号让任务退出");
     ck(g_exit_code == 130, "退出码 = 128 + 信号号");
+    ck(g_exit_bysig == 2, "并记成信号死亡（wait4 报 WIFSIGNALED 而不是 WIFEXITED）");
 
     fresh(c);
     ck(sig_install_act(c, 10u, 1UL, 0UL, 0UL) == 0, "SIG_IGN 不需要 restorer");

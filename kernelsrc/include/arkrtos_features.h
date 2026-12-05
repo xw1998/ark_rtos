@@ -499,6 +499,40 @@
 #endif
 #endif
 
+/* 跨核 exit_group：线程档下把「同组其它任务可能正在另一颗核上跑」这件事
+ * 显式处理掉（默认关）。
+ *
+ * 为什么需要单独一个开关：本内核的调度器是单核设计（全局当前任务号 /
+ * 全局就绪位图 / 全局延时链），线程档也只在单核配置下验证过。只要没有
+ * 把任务迁到次核（ARKRTOS_USE_SMP_SCHED 的显式迁移），exit_group 强杀
+ * 的目标就一定在 CPU0 上，摘链即可；一旦允许 AMP 迁移，强杀就必须先让
+ * 目标核**停下那个任务**，否则摘掉的是另一颗核正在踩的栈。
+ *
+ * 打开后 lx_thread_group_exit() 对每个受害者先做一遍 quiesce：
+ *   1) 若任务归次核（或任一核的 cur 指向它），登记归还请求
+ *      （arkrtos_smp_sched_task_back，幂等）；
+ *   2) 在 CPU0 上有界自旋，等「不归次核且不在任何核的 cur 上」；
+ *   3) 等到了才摘链/置 INVALID/回收；等不到就**跳过**这个任务并打一行
+ *      诊断 + 计数，绝不硬摘别的核正在跑的栈。
+ *
+ * 边界（写死，不当成已解决）：
+ *   - 等待是**迭代上限**而不是时间上限：SVC 处理期间 CPU0 是关中断的，
+ *     arkrtos_get_time_ms() 不会前进，用时间做上限会变成死等。次核有自己
+ *     的定时器与节拍，所以它的交接进度不依赖 CPU0 的节拍；
+ *   - 超时被跳过的任务是**泄漏**（组里留一个活的），比毁栈可控，但它不会
+ *     自己消失，退出码也只记在能收掉的那些任务上；
+ *   - 本协议只覆盖「被显式迁移到次核」的任务。次核任务不许发 SVC、不许调
+ *     内核 API，所以真正会发 SVC 的线程在现行设计里根本到不了次核——这一档
+ *     打开是为了让「将来真的迁过去」时不至于静默毁栈，而不是宣称多核线程。
+ *
+ * 依赖：ARKRTOS_USE_LINUX_THREAD=1 且 ARKRTOS_USE_SMP=1 且
+ * ARKRTOS_USE_SMP_SCHED=1 且 ARKRTOS_CPU_NUM>=2（在 arkrtos_config.h 里
+ * 用 #error 拦，那里才看得到 CPU_NUM）。默认关：关档下不产生任何符号，
+ * 强杀路径与单核逐字节相同。 */
+#ifndef ARKRTOS_USE_LINUX_SMP_KILL
+#define ARKRTOS_USE_LINUX_SMP_KILL      0
+#endif
+
 /* U-28 调度策略：SCHED_DEADLINE 的 EDF 调度类 + Linux sched_* 翻译层。
  *
  * 两个开关分开，是因为「内核里有一个 deadline 类」与「按 Linux 的号说话」

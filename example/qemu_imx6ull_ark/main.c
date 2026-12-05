@@ -43,6 +43,7 @@
 #include "arkrtos_vfs.h"        /* LX 演示：ramfs 落盘 + 按路径装载 */
 #include "arkrtos_elf.h"
 #include "linux_hello_arm_blob.h" /* 夹具由 Makefile 在构建时生成（LX=1 才有） */
+#include "linux_signal_arm_blob.h" /* 第二份夹具：信号端到端 */
 #endif
 #if (ARKRTOS_USE_LINUX_DRV == 1)
 #include "arkrtos_ldrv.h"       /* Linux 驱动源码级移植层：总线/账本入口 */
@@ -738,6 +739,68 @@ static void a7pg_probe(void)
 #define LX_WAIT_MS   20000u
 #define LX_POLL_MS   50u
 
+#define LXSIG_PATH   "/sig.elf"
+
+/* 信号端到端夹具的落地与观察。判据（门禁里逐条对账）：
+ *   [SIG] write rc=0 len=<n>
+ *   [SIG] exec rc=0
+ *   [SIG] start on Linux ARM EABI / 每一条 check 都是 ok
+ *   [SIG] PASS pid=<n> depth=2          （嵌套深度 2 是内核"返回用户态前投递"
+ *                                        这条实现的直接后果）
+ *   [SIG] default action -> terminate   （打完 PASS 之后才做默认动作）
+ *   [SIG] done running=0 exit_set=1 exit=138 bysig=1
+ * 最后一行是本轮补的读数：exit=138 是 shell 口径（128+SIGUSR1），bysig=1 是
+ * wait4 口径（WIFSIGNALED）。两个都要有——只有一个就说明内核把「被信号打死」
+ * 和「自己 exit(138)」混成了同一件事。 */
+static void lx_run_signal(void)
+{
+    arkrtos_elf_info_t info;
+    char *argv[2];
+    int32 rc;
+    uint32 waited = 0u;
+    uint32 running;
+
+    {
+        uint32 c = ARKRTOS_ENTER_CRITICAL();
+        rc = arkrtos_vfs_write_file(LXSIG_PATH, ark_example_linux_signal_arm,
+                                    (uint32)ARK_EXAMPLE_LINUX_SIGNAL_ARM_LEN);
+        ARKRTOS_EXIT_CRITICAL(c);
+    }
+    ARKRTOS_CONSOLE_PRINTF("[SIG] write rc=%lu len=%lu\n", (unsigned long)((uint32)rc), (unsigned long)((uint32)ARK_EXAMPLE_LINUX_SIGNAL_ARM_LEN));
+    if (rc < 0)
+    {
+        return;
+    }
+
+    argv[0] = (char *)"sig.elf";
+    argv[1] = (char *)0;
+    rc = arkrtos_elf_exec(LXSIG_PATH, 1, argv);
+    ARKRTOS_CONSOLE_PRINTF("[SIG] exec rc=%lu\n", (unsigned long)((uint32)rc));
+    if (rc != 0)
+    {
+        return;
+    }
+
+    running = (uint32)arkrtos_elf_running();
+    while ((running != 0u) && (waited < LX_WAIT_MS))
+    {
+        arkrtos_task_wait_internal(LX_POLL_MS);
+        waited += LX_POLL_MS;
+        running = (uint32)arkrtos_elf_running();
+    }
+
+    info.exit_code      = 0;
+    info.exit_code_set  = 0u;
+    info.exit_by_signal = 0u;
+    (void)arkrtos_elf_info(&info);
+
+    ARKRTOS_CONSOLE_PRINTF("[SIG] done waitms=%lu running=%lu task=%lu", (unsigned long)(waited), (unsigned long)(running), (unsigned long)((uint32)((info.task > 0) ? info.task : 0)));
+#if (ARKRTOS_USE_EXIT_CODE == 1)
+    ARKRTOS_CONSOLE_PRINTF(" exit_set=%lu exit=%lu bysig=%lu", (unsigned long)((uint32)info.exit_code_set), (unsigned long)((uint32)info.exit_code), (unsigned long)((uint32)info.exit_by_signal));
+#endif
+    ARKRTOS_CONSOLE_PRINTF("\n");
+}
+
 static void task_lx(void)
 {
     arkrtos_elf_info_t info;
@@ -854,6 +917,14 @@ static void task_lx(void)
 #endif
     ARKRTOS_CONSOLE_PRINTF("\n");
 
+    /* 第二份夹具：信号端到端。放在同一个任务里顺序跑而不是另起一个任务，
+     * 理由有两条：
+     *   1) VFS 已经由上面初始化过，第二个程序不需要再 init 一次（init 会
+     *      重建命名空间，把 /self.elf 抹掉）；
+     *   2) 第一个程序退出后空间已被 elf_slot_live() 释放，第二个程序复用
+     *      同一块空间，`spaces=` 读数仍是 1 —— 读数不受"两个空间同时在飞"
+     *      这件事影响，出问题时不会把两件事混在一起。 */
+    lx_run_signal();
     for (;;)
     {
         arkrtos_task_wait_internal(1000u);

@@ -70,6 +70,12 @@ typedef struct {
 #if (ARKRTOS_USE_EXIT_CODE == 1)
     int32  exit_code;       /* U-8：任务上报过的退出码（exit_code_set=0 时不作数） */
     uint8  exit_code_set;   /* 1 = 该实例用 EXIT_CODE 子命令结束过，exit_code 有效 */
+    /* 1 = 这个实例是**被信号杀死**的（Linux 的 WIFSIGNALED），0 = 自己 exit。
+     * 两个读数必须分开：wait4 的状态编码不一样（信号死亡报信号号，exit 报
+     * code<<8），把「128+signo 的普通退出」当成信号死亡会让 WIFSIGNALED 恒假。
+     * 默认动作（SIG_DFL 且不是 IGN/STOP）结束任务时置 1，见
+     * arkrtos_thread_exit_signal_internal()。 */
+    uint8  exit_by_signal;
     uint32 seq;             /* 实例序号：每次成功装载单调加一，读数靠它认准这一次 */
 #endif
 } arkrtos_elf_info_t;

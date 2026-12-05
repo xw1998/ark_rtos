@@ -1599,6 +1599,19 @@ static void test_thread_lifecycle(void)
                "an out-of-range id has no exit code");
     }
 
+    /* 信号死亡：先把 TCB 的 exit_by_signal 置 1，再记 128+signo 的码。
+     * wait4 靠这个标志报 WIFSIGNALED(sig)，而不是把「被打死」说成「正常退出」。 */
+    reset_all();
+    (void)make_task(1u, 0u);
+    use_task(1);
+    arkrtos_thread_exit_signal_internal(15);
+    ck_i32((int)arkrtos_task_table[0].status, ARKRTOS_TASK_INVALID,
+           "a signal-killed task is marked INVALID");
+    ck_i32((int)arkrtos_task_table[0].exit_code, 143,
+           "a signal-killed task reports 128 + signo");
+    ck_u32(arkrtos_task_table[0].exit_by_signal, 1u,
+           "the TCB keeps the by-signal flag for wait4");
+
     /* 没设过退出码的任务读出 0 */
     reset_all();
     (void)make_task(3u, 0u);

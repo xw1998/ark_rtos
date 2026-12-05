@@ -96,6 +96,12 @@ $(SIGNKEY):
 	@mkdir -p $(BUILD)
 	@printf '#ifndef ARKRTOS_SIGN_KEY_LOCAL_H\n#define ARKRTOS_SIGN_KEY_LOCAL_H\n#define ARKRTOS_IMAGE_SIGN_KEY { 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F }\n#endif\n' > $@ ;
 
+# EXTRA_CFLAGS：外部注入的 -D / -O 开关，默认空。压测档（例：把任务 A 的
+# 等待周期压到 1 ms 复现调度竞态）必须能**重新推导**，不能只在临时脚本里
+# 改源码；同时它必须进下面的参数指纹，否则换开关会复用上一套 .o。
+# 与 example/qemu_loongarch64/Makefile 的同名变量同义。
+EXTRA_CFLAGS ?=
+
 CFLAGS := $(ARCH_FLAGS) -g -O2 -ffreestanding -fno-common -nostdlib -nostartfiles \
           -fno-builtin -ffunction-sections -fdata-sections -Wall -MMD -MP \
           -DARKRTOS_BOARD_CONFIG='"arkrtos_board_config.h"' \
@@ -103,7 +109,8 @@ CFLAGS := $(ARCH_FLAGS) -g -O2 -ffreestanding -fno-common -nostdlib -nostartfile
           -DLFS_NO_MALLOC -DLFS_NO_ASSERT -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR \
           $(ARK_BUS_FLAGS) -DARKRTOS_SIGN_KEY_LOCAL=1 \
           -DMDK_TRACE_ENABLE=1 -DMDK_TRACE_BACKEND_BUFF=1 \
-          -DMDK_TRACE_CPU_HZ=100000000u
+          -DMDK_TRACE_CPU_HZ=100000000u \
+          $(EXTRA_CFLAGS)
 ASFLAGS := $(ARCH_FLAGS) -g
 
 # 通配全部内核源，再剔除本平台没有对应硬件的模块：flashapp 在文件头无条件
@@ -168,12 +175,24 @@ OBJS := $(addprefix $(BUILD)/,$(addsuffix .o,$(basename $(SRCS_C) $(SRCS_S))))
 # 依赖图救不了这件事：.d 只记头文件、不记命令行，所以改了 ARCH_FLAGS 或
 # EXTRA_CFLAGS 而文件时间戳没变时，旧 .o 会被原样复用（两套开关的目标文件
 # 混进同一个镜像，行为没人验证过；链接期还可能报一堆 undefined reference）。
-# 这里按 CFLAGS + INCLUDES 的 cksum 落一个戳，戳一变就按当前时间重写它，
-# 让所有 .o 都比它旧 = 全量重编。用 cksum 不用 sha1sum：POSIX 标准工具，
-# Git Bash 与 Linux 都有。CFLAGS 里的 `-D...='"x.h"'` 是成对引号，拼进
-# 单引号串后仍是合法 shell 词；EXTRA_CFLAGS 里不许出现落单的引号。
+# 这里按 CFLAGS + INCLUDES 的哈希落一个戳，戳一变就按当前时间重写它，
+# 让所有 .o 都比它旧 = 全量重编。CFLAGS 里的 `-D...='"x.h"'` 是成对引号，
+# 拼进单引号串后仍是合法 shell 词；EXTRA_CFLAGS 里不许出现落单的引号。
+#
+# 优先 cksum（POSIX），没有就退 md5sum：本机 Git Bash 的 /usr/bin 里只有
+# md5sum，MinGW 套件不带 cksum。2026-12-04 实测 `cksum: command not found`
+# 会让 $(CFG_SIG) 变成空串，戳永远对不上（每次都全量重编）且同一套开关
+# 也重建 —— 不是致命错，但会让「增量构建」这件事悄悄失效。两者都没有时
+# 回退成常量，至少不阻断构建（代价是换开关不自动重编，已在注释里说明）。
 CFG_STAMP := $(BUILD)/.cflags.stamp
-CFG_SIG   := $(shell printf '%s' '$(CFLAGS)|$(INCLUDES)' | cksum | cut -d' ' -f1)
+CFG_TXT   := $(CFLAGS)|$(INCLUDES)|$(EXTRA_CFLAGS)
+CFG_SIG   := $(shell printf '%s' '$(CFG_TXT)' | cksum 2>/dev/null | cut -d' ' -f1)
+ifeq ($(strip $(CFG_SIG)),)
+CFG_SIG   := $(shell printf '%s' '$(CFG_TXT)' | md5sum 2>/dev/null | cut -c1-16)
+endif
+ifeq ($(strip $(CFG_SIG)),)
+CFG_SIG   := no-hash-tool
+endif
 ifeq ($(shell cat $(CFG_STAMP) 2>/dev/null),$(CFG_SIG))
 # 同一套参数：不碰戳，增量构建照旧。
 else

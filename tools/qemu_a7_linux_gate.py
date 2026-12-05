@@ -82,12 +82,20 @@ MAKEFILE = "example/qemu_imx6ull_ark/Makefile"
 BUILD_REL = os.path.join("build", "qemu_imx6ull_ark_lx")
 ELF_REL = os.path.join(BUILD_REL, "ark_imx6ull_kernel.elf")
 FIXTURE_REL = os.path.join(BUILD_REL, "linux_hello_arm.elf")
+SIG_FIXTURE_REL = os.path.join(BUILD_REL, "linux_signal_arm.elf")
 
 BOARD_HDR = os.path.join("board", "imx6ull_100ask", "arkrtos_board_config.h")
 
 # `arkrtos_elf.c` 的内核默认几何（elf_window_layout）。
 ELF_ARGV_SIZE = 16 * 1024
 ELF_STACK_SIZE = 32 * 1024
+
+# 信号夹具的 check 条数（linux_signal_arm.c 里每个 check() 一行）。
+# 少一条就是有人悄悄删了考题，宁可红也不许它过。
+SIG_CHECKS = 21
+
+# 自检用的信号夹具长度（真实构建后由 main 换成实际字节数；自检只关心「对得上」）。
+SIG_FIXTURE_LEN = 69132
 
 # ELF 头第一段的第一条指令（push {r4,r5,r6,r7,lr}）——ARM EABI 静态镜像的
 # 稳定指纹；比「非 0」更严，能分辨「窗口里是别的东西」。
@@ -191,7 +199,7 @@ def _hex(s):
     return int(s, 16)
 
 
-def judge(text, geo, expect_len):
+def judge(text, geo, expect_len, sig_len=None):
     """判串口文本。返回问题列表（空 = 全中）。被自检复用。
 
     expect_len 为夹具 ELF 的真实字节数（自检用固定值）。
@@ -349,6 +357,74 @@ def judge(text, geo, expect_len):
         if exit_code != 0:
             problems.append("[LX] done exit=%d != 0（程序退出码非 0）" % exit_code)
 
+    # --- 9) 信号夹具（第二份 ELF）：rt_sigaction -> kill -> handler -> sigreturn ---
+    # 这一段判的是**端口面**，不是兼容层：帧铺在用户栈上、handler 经异常返回
+    # 进去、`bx lr` 落到 restorer 的 `svc #0`、rt_sigreturn 把整帧装回去。
+    # 宿主用例只能读字节，这一跳只有真 CPU 能验。
+    if sig_len is None:
+        problems.append("信号夹具长度未提供（调用方漏传 sig_len）")
+    else:
+        m, n = _one(r"\[SIG\] write rc=(-?\d+) len=(\d+)", text)
+        if n != 1:
+            problems.append("`[SIG] write` 行数 %d != 1（信号夹具没写进 ramfs）" % n)
+        else:
+            if int(m[0]) != 0:
+                problems.append("[SIG] write rc=%s != 0" % m[0])
+            if int(m[1]) != sig_len:
+                problems.append("[SIG] write len=%s != %d（信号夹具被截断或变了）"
+                                % (m[1], sig_len))
+
+        m, n = _one(r"\[SIG\] exec rc=(-?\d+)", text)
+        if n != 1:
+            problems.append("`[SIG] exec` 行数 %d != 1" % n)
+        elif int(m) != 0:
+            problems.append("[SIG] exec rc=%s != 0" % m)
+
+        if "[SIG] start on Linux ARM EABI" not in text:
+            problems.append("缺 `[SIG] start on Linux ARM EABI`（第二份夹具没跑起来）")
+
+        n_ok = len(re.findall(r"^\[SIG\] [^\n]* ok$", text, re.M))
+        if n_ok != SIG_CHECKS:
+            problems.append("[SIG] ok 行数 %d != %d（夹具的判据少了或没全过）"
+                            % (n_ok, SIG_CHECKS))
+        if re.search(r"^\[SIG\] [^\n]*FAIL", text, re.M) is not None:
+            mf = re.search(r"^\[SIG\] [^\n]*FAIL[^\n]*", text, re.M)
+            problems.append("信号夹具报了 FAIL：%s" % mf.group(0)[:100])
+
+        m, n = _one(r"\[SIG\] PASS pid=(\d+) depth=(\d+)", text)
+        if n != 1:
+            problems.append("`[SIG] PASS` 行数 %d != 1（信号夹具未全绿或重复）" % n)
+        else:
+            if int(m[0]) <= 0:
+                problems.append("[SIG] PASS pid=%s <= 0" % m[0])
+            if int(m[1]) != 2:
+                problems.append("[SIG] PASS depth=%s != 2（handler 里再投递没有嵌套："
+                                "内核没有在系统调用返回前投递，或屏蔽字没按期望维护）"
+                                % m[1])
+
+        if "[SIG] default action -> terminate" not in text:
+            problems.append("缺 `[SIG] default action -> terminate`")
+
+        # 两个读数必须同时在：exit=138 是 shell 口径（128+SIGUSR1），
+        # bysig=1 是 wait4 口径（WIFSIGNALED）。只有一个说明内核把「被信号
+        # 打死」和「自己 exit(138)」混成了同一件事。
+        m, n = _one(r"\[SIG\] done waitms=(\d+) running=(\d+) task=(\d+) "
+                    r"exit_set=(\d+) exit=(-?\d+) bysig=(\d+)", text)
+        if n != 1:
+            problems.append("`[SIG] done` 行数 %d != 1" % n)
+        else:
+            if int(m[1]) != 0:
+                problems.append("[SIG] done running=%s != 0（信号夹具没退出）" % m[1])
+            if int(m[2]) <= 0:
+                problems.append("[SIG] done task=%s <= 0" % m[2])
+            if int(m[3]) != 1:
+                problems.append("[SIG] done exit_set=0（信号夹具的退出码没被回收）")
+            if int(m[4]) != 138:
+                problems.append("[SIG] done exit=%s != 138（默认动作应记 128+10）" % m[4])
+            if int(m[5]) != 1:
+                problems.append("[SIG] done bysig=%s != 1（默认动作没记「被信号杀死」，"
+                                "wait4 会把它报成 WIFEXITED）" % m[5])
+
     return problems
 
 
@@ -390,6 +466,23 @@ def _synthetic(geo, expect_len, **kw):
     fault = kw.get("fault", False)
     stk = kw.get("stk", False)
     banner = kw.get("banner", True)
+    # 信号夹具（第二份 ELF）
+    sig_len = kw.get("sig_len", SIG_FIXTURE_LEN)
+    sig_write_rc = kw.get("sig_write_rc", 0)
+    sig_exec_rc = kw.get("sig_exec_rc", 0)
+    n_sig_start = kw.get("n_sig_start", 1)
+    n_sig_ok = kw.get("n_sig_ok", SIG_CHECKS)
+    sig_fail = kw.get("sig_fail", False)
+    n_sig_pass = kw.get("n_sig_pass", 1)
+    sig_pass_pid = kw.get("sig_pass_pid", 9)
+    sig_depth = kw.get("sig_depth", 2)
+    n_sig_term = kw.get("n_sig_term", 1)
+    n_sig_done = kw.get("n_sig_done", 1)
+    sig_running = kw.get("sig_running", 0)
+    sig_task = kw.get("sig_task", 9)
+    sig_exit_set = kw.get("sig_exit_set", 1)
+    sig_exit = kw.get("sig_exit", 138)
+    sig_bysig = kw.get("sig_bysig", 1)
 
     lines = []
     if banner:
@@ -425,6 +518,23 @@ def _synthetic(geo, expect_len, **kw):
                      "lr=0x8000AD88 r0=0x00000000 depth=1")
     if stk:
         lines.append("[STK] context stack low margin low=0x80204b18 margin=12B")
+    # 信号夹具：start -> N 条 ok -> PASS -> 默认动作 -> done
+    lines.append("[SIG] write rc=%d len=%d" % (sig_write_rc, sig_len))
+    lines.append("[SIG] exec rc=%d" % sig_exec_rc)
+    for _ in range(n_sig_start):
+        lines.append("[SIG] start on Linux ARM EABI")
+    for _ in range(n_sig_ok):
+        lines.append("[SIG] check-%d = 0 ok" % _)
+    if sig_fail:
+        lines.append("[SIG] check-x = 1 FAIL (want 0)")
+    for _ in range(n_sig_pass):
+        lines.append("[SIG] PASS pid=%d depth=%d" % (sig_pass_pid, sig_depth))
+    for _ in range(n_sig_term):
+        lines.append("[SIG] default action -> terminate")
+    for _ in range(n_sig_done):
+        lines.append("[SIG] done waitms=0 running=%d task=%d exit_set=%d "
+                     "exit=%d bysig=%d" % (sig_running, sig_task, sig_exit_set,
+                                           sig_exit, sig_bysig))
     return "\n".join(lines) + "\n"
 
 
@@ -437,9 +547,9 @@ def self_check():
     expect_len = 67712
 
     good = _synthetic(geo, expect_len)
-    if judge(good, geo, expect_len):
+    if judge(good, geo, expect_len, SIG_FIXTURE_LEN):
         bad("self-check: 好日志被判 FAIL，判定写反了（%s）"
-            % "; ".join(judge(good, geo, expect_len)))
+            % "; ".join(judge(good, geo, expect_len, SIG_FIXTURE_LEN)))
         return False
 
     cases = [
@@ -479,10 +589,24 @@ def self_check():
         ("用户态故障循环", _synthetic(geo, expect_len, fault=True)),
         ("出现致命异常", _synthetic(geo, expect_len, fatal=True)),
         ("栈守卫报警", _synthetic(geo, expect_len, stk=True)),
+        ("缺信号夹具块", _synthetic(geo, expect_len, n_sig_start=0)),
+        ("信号夹具写失败", _synthetic(geo, expect_len, sig_write_rc=-5)),
+        ("信号夹具写截断", _synthetic(geo, expect_len, sig_len=65536)),
+        ("信号夹具装载失败", _synthetic(geo, expect_len, sig_exec_rc=-1)),
+        ("信号 check 少一条", _synthetic(geo, expect_len, n_sig_ok=SIG_CHECKS - 1)),
+        ("信号 check 报 FAIL", _synthetic(geo, expect_len, sig_fail=True)),
+        ("信号没有嵌套", _synthetic(geo, expect_len, sig_depth=1)),
+        ("缺默认动作行", _synthetic(geo, expect_len, n_sig_term=0)),
+        ("信号夹具没退出", _synthetic(geo, expect_len, sig_running=1)),
+        ("信号退出码没回收", _synthetic(geo, expect_len, sig_exit_set=0)),
+        ("信号退出码不是 138", _synthetic(geo, expect_len, sig_exit=10)),
+        ("没记「被信号杀死」", _synthetic(geo, expect_len, sig_bysig=0)),
     ]
-    caught = sum(1 for _, text in cases if judge(text, geo, expect_len))
+    caught = sum(1 for _, text in cases
+                 if judge(text, geo, expect_len, SIG_FIXTURE_LEN))
     if caught != len(cases):
-        missing = [n for n, text in cases if not judge(text, geo, expect_len)]
+        missing = [n for n, text in cases
+                   if not judge(text, geo, expect_len, SIG_FIXTURE_LEN)]
         bad("self-check: 只抓住 %d/%d 类退化，漏：%s"
             % (caught, len(cases), ", ".join(missing)))
         return False
@@ -510,12 +634,23 @@ def build(toolchain, outdir):
         bad("build 没产出夹具 %s" % FIXTURE_REL)
         return None, None
     expect_len = os.path.getsize(fixture)
+    sig_fixture = os.path.join(ROOT, SIG_FIXTURE_REL)
+    if not os.path.isfile(sig_fixture):
+        bad("build 没产出信号夹具 %s" % SIG_FIXTURE_REL)
+        return None, None
+    expect_sig_len = os.path.getsize(sig_fixture)
     # -kernel 只吃裸文件名：含中文的绝对路径 QEMU 打不开，所以拷进临时目录跑。
     name = "ark_imx6ull_kernel_lx.elf"
     dst = os.path.join(outdir, name)
     shutil.copyfile(elf, dst)
-    return dst, expect_len
+    return dst, expect_len, expect_sig_len
 
+
+def _norm(raw):
+    """串口是 CRLF：判据里有 `ok$` 这类行尾锚点，先归一成 LF。
+    （Windows 上 QEMU 的 stdio 串口逐行发 \r\n，不归一化会让 `ok$` 全部失配。）"""
+    txt = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+    return txt.replace("\r\n", "\n").replace("\r", "\n")
 
 def run_qemu(qemu, outdir, elfname="ark_imx6ull_kernel_lx.elf"):
     try:
@@ -524,11 +659,11 @@ def run_qemu(qemu, outdir, elfname="ark_imx6ull_kernel_lx.elf"):
                             "-serial", "stdio", "-kernel", elfname],
                            cwd=outdir, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, timeout=RUN_SECONDS)
-        return r.stdout.decode("utf-8", "replace")
+        return _norm(r.stdout)
     except subprocess.TimeoutExpired as exc:
         # 内核是无限循环，超时是正常路径；收下它已经吐出来的部分。
         raw = exc.output or b""
-        return raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+        return _norm(raw) if isinstance(raw, bytes) else _norm(str(raw))
 
 
 def main(argv):
@@ -560,21 +695,23 @@ def main(argv):
 
     outdir = tempfile.mkdtemp(prefix="imx6ul_a7_linux_")
     try:
-        elf, expect_len = build(toolchain, outdir)
+        elf, expect_len, expect_sig_len = build(toolchain, outdir)
         if not elf:
             print("\nQEMU-A7-LINUX-GATE FAIL (build)")
             return 1
         txt = run_qemu(qemu, outdir)
-        problems = judge(txt, geo, expect_len)
+        problems = judge(txt, geo, expect_len, expect_sig_len)
         if problems:
             bad("serial reading: %s | got: %r"
                 % ("; ".join(problems), txt[-800:]))
             print("\nQEMU-A7-LINUX-GATE FAIL (reading)")
             return 1
         ok("ELF exec (len=%d) -> bind space -> user-mode svc (hello/uname/PASS) "
-           "-> exit reclaimed (exit=0), win VA=0x%08X sp=0x%08X 4K-page walk ok "
-           "on %s"
-           % (expect_len, geo["win_base"], geo["sp_expected"], MACHINE))
+           "-> exit reclaimed (exit=0), win VA=0x%08X sp=0x%08X 4K-page walk ok; "
+           "signal fixture (len=%d): %d checks + nested depth 2 + default action "
+           "(exit=138, bysig=1) on %s"
+           % (expect_len, geo["win_base"], geo["sp_expected"], expect_sig_len,
+              SIG_CHECKS, MACHINE))
     finally:
         if args.keep:
             print("run dir kept: %s" % outdir)

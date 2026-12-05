@@ -1710,9 +1710,21 @@ are not emitted at all; the `off-zero-symbols` gate checks each with `nm`.
    fixture now retries `-EAGAIN` / `-EINTR` / `-ETIMEDOUT` with a 100 ms per-round, 60-round cap
    (it can neither hang nor turn "did not wait" into "waited").
 
-**Boundaries written down.** `exit_group` kills tasks that may be running on another core and
-there is no inter-core stop protocol, so the thread tier was only measured on **single-core**
-QEMU. `execve` from a non-leader thread is refused with **`-EINVAL`** (a deliberate
+**Boundaries written down.** `exit_group` kills tasks that may be running on another core. A
+protocol now exists behind `ARKRTOS_USE_LINUX_SMP_KILL` (off by default, added 2026-12-04):
+each victim is first quiesced — register the hand-back with `arkrtos_smp_sched_task_back()`, then
+spin on CPU0 for a bounded number of iterations (200 000 — an iteration cap, not a time cap,
+because CPU0 runs the SVC with interrupts off and `arkrtos_get_time_ms()` does not advance)
+until the task is neither owned by a secondary core nor on any core's `cur` list; only then is it
+unlinked, marked `INVALID` and reclaimed. On timeout the task is **skipped** with one
+`[lxkill] task <n> still off CPU0 after <N> spins; skipped` line rather than yanking a stack
+another core is running on. Readings: the ninth thread tier gives identical `[fork]` results
+(310 `ok`, 0 FAIL) single-core and with `-smp 2` (`THREAD+SMP+SCHED+CPU_NUM=2+KILL`), matching a
+SMP control build without KILL except for wall-clock numbers; the default image produces none of
+the new symbols. This backstops a future migration — secondary-core tasks may not issue SVCs, so
+no SVC-issuing thread can reach a secondary core today, and neither the "victim running on a
+secondary core" nor the "timeout skip" scene has a reading yet (QEMU `-kernel` boot parks the
+secondary core in pflash). `execve` from a non-leader thread is refused with **`-EINVAL`** (a deliberate
 trade-off, not a gap): Linux ends the whole group, keeps only the caller and renumbers it as the
 process id, which this kernel cannot do because the tid is the task id; "collect the group but
 keep the old tid" would leave the new image running on `gettid() != getpid()` and glibc would
