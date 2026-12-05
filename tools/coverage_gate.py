@@ -1321,6 +1321,20 @@ CASES = [
       "-fno-asynchronous-unwind-tables"],
      "SMP-SD-HOST OK",
      {"incs": ["-Iboard/qemu_loongarch64", "-Ikernelsrc/port/loongarch/la64"]}),
+    # --- 2026-12-05 新增：Linux 驱动源码级移植层（LDRV，默认关）---
+    # 这一档的 1620 条宿主断言一直只在 tools/ldrv_gate.py 里跑，没进行覆盖
+    # 口径：它是「QEMU/板端档的 shim」，宿主上只量内核那一半（arkrtos_ldrv.c）。
+    # 板级驱动（board/*/drvgpio_*.c）、真 MMIO、真中断仍不在口径内，理由见
+    # docs/欠账盘点.md §二 覆盖率行。
+    # request_irq 挂在内核中断账本上，所以 irq.c 必须链进来；它自己有 case，
+    # 这里用 link 只链接、不重复统计。
+    ("ldrv", "kernelsrc/tests/test_ldrv_host.c",
+     ["kernelsrc/src/arkrtos_ldrv.c"],
+     ["-D__USE_MINGW_ANSI_STDIO=1", "-DARKRTOS_USE_LINUX_DRV=1",
+      "-DARKRTOS_USE_IRQ=1"],
+     "LDRV-HOST OK",
+     {"incs": ["-Ikernelsrc/linuxshim/include"],
+      "link": ["kernelsrc/src/arkrtos_irq.c"]}),
 ]
 
 
