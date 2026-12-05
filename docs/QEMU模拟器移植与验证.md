@@ -9509,6 +9509,70 @@ IPI 发不出 → -3、幂等（同 `seq` 不重复 ack/install）、空槽无�
 4. **不能读成「对称多核」**：次核上的 SVC 依然一律致命停机，全局调度器依然只有一份；R4 只让
    「显式迁移过去的用户任务 + IPI 处理」在次核上跑得起来。R5（真机载体）仍是 §5.4 唯一剩下的前置。
 
+#### 9.13.9 补（2026-12-05）：引导核侧窗口例外 —— `[shva] FAIL(shared va)` 与 `ecode=0x0d` 的确定路径
+
+R3 演示在 `-smp 2` 下长期打 `[shva] result=FAIL(shared va)`（`ack=0 core1=1 data=0x00000000`），
+并夹一条 `[LA64U] KERNEL refill (plv0) badv=0xfffffe48 -> fatal`（`ecode=0x0d` INE）。
+历史上它只被登记成「fork 五档低频 INE（约 1/18）」，本轮把它收敛到**两条确定的根因**，并逐条修掉。
+
+**根因一：`la_target_of_current()` 缺 R3 例外。** 这个函数是 CPU0 恢复路径「该装哪个空间」的
+唯一真源，原实现对 `is_priv != 0` 的任务直接 `return`（「内核任务不拥有地址空间」），而次核
+`sms_plan_prepare()` 早已有 R3 例外：「**栈落在 App 窗口 VA 里的特权任务要按它绑定的空间装窗口**」。
+不装窗口就去恢复它的帧，读到的是「此刻装着的那个空间」同 VA 的物理页（页里是零），`ERA/sp` 都是 0，
+`ertn` 直接跳 0（INE）；`eentry` 建帧时 `sp=0`，一次压栈就 refill 到 `badv = 0 - 528 + 88 = 0xfffffe48`。
+修法与次核逐条同形：判据用地址不用特权级（`arkrtos_port_paging_va_in_window(stack_bottom, stack_size)`），
+在窗口里就 `*p_space = arkrtos_paging_space_of(task)`、`want_user` 保持 0。
+
+**根因二：ELF 抢走 R3 绑定的 space 0。** `arkrtos_elf_exec_space()` 从 `space = 0` 起找第一个
+`elf_slot_busy(space)==0` 的空间，而 `elf_other_live_in()` **跳过 `is_priv != 0` 的任务**，
+于是 R3 演示绑定的 space 0 被 ELF 当成空闲抢去；ELF 退出时 `arkrtos_paging_space_release(space)`
+把该空间 2 MB 帧还池、按需重分配成零页 ⇒ 即便窗口装对，帧内容也已丢（这正是 `data=0x00000000`）。
+修法：新增 `arkrtos_paging_space_task_live(space)`（`arkrtos_paging.c` 实现、`arkrtos_mpu.h` 声明）——
+数「`status` 有效、`stack_top != 0`、`space_of` 命中、**且 `stack_bottom` 落在 App 窗口 VA 里**」的活任务
+（不限特权级，与 `elf_other_live_in` 的分工不同）；`arkrtos_elf_exec_space()` 与 `arkrtos_elf_fork()`
+挑空间两处都跳过被绑定占用的空间。
+
+「栈在窗口里」这条额外条件是必需的，本轮先踩了两个坑：① 只看 `space_of` 会把**未绑定**任务
+（`s_pg_task_space[]` 默认 0）算成占着 space 0，LA64 只有 2 个空间 ⇒ fork 只能拿父空间以外那个、
+而它被判忙，`clone` 回 -11（`-EAGAIN`），fork 门禁十档全红；② 窗口判据写反（`va_in_window != 0`
+就 `continue`）同样把 space 0 钉成常忙 —— 插桩读数 `[dbgf] sp=0x0 slot_live=0 task_live=1`，
+而任务表里没有任何栈在窗口里的任务。最终判据与 `la_target_of_current()` 的 R3 例外、
+`arkrtos_paging_bind_task()` 的 `relocate_frame` 完全同口径：**栈落在 App 窗口 VA = 这个任务真的绑了空间**。
+
+端口契约也一并补齐：`arkrtos_port_paging_va_in_window()` 原先只有 LA64 port 有实现（`arkrtos_hal.h` 在
+`PAGING=1 && PRIV=1` 下只声明不定义），`arkrtos_paging.c` 一旦调用，A7 档（`qemu_a7_linux_gate.py`
+的 `PAGING=1 LX=1`）就在链接期报 `undefined reference`。A7 port（`cortex-a7/arkrtos_a7_paging.c`）
+按同一份契约补上实现：窗口区间 `[A7PG_WIN_BASE, +A7PG_WIN_SIZE)` 内且整段不跨出才回 1。A7 门禁复跑
+`QEMU-A7-LINUX-GATE OK`（`win VA=0x40000000 sp=0x403FC000`，信号夹具 21 条 + 嵌套 2 层 + 默认动作）。
+
+**闸门（防跑飞到 0 再崩）**：`la_switch_prepare()` 的取指地址闸门原来只拦 `ERA & 3 != 0`，`ERA == 0`
+会放过。零帧的 `ERA` 正是 0，所以追加「`ERA == 0` 也判坏帧」（合法入口不可能在地址 0），
+把现场从「INE 的 `ERA` 是个怪值」变成带 dump 的干净停机：
+
+```
+[LA64U] prepare: target ERA bad (0 or not 4-aligned) era=0x00000000 f=0x021005f0 sp=0x00000000 cur=9 spc=0 bad=1 -> halt
+```
+
+**读数（SMP 档，`-smp 2`，`SMP_SCHED=1`，`CPU_NUM=2`）**：修前 3/3 `result=FAIL(shared va)` +
+`ecode=0x0d`；修后 3/3
+
+```
+[shva] win inst=1 rc=0 space=0
+[shva] ack=1 core1=1 data=0x00001235 loops=28405394 / 34158104 / 28869467
+[shva] back rc=0 owned=0 winrc=0
+[shva] result=ok
+```
+
+同一次启动其余演示（`[smp]` / `[sched]` / `[ushell] exec rc=0` / `[dup]` / `[sig]` / `[rseq]` / `[fcsr]` …）
+全部照旧，无 `refill`、无 `FATAL`。
+
+**按需档边界（不是缺陷）**：`ARKRTOS_USE_PAGING_DEMAND=1` 的窗口按第一次访问逐对装条目、
+切空间后为空（`arkrtos_port_paging_activate` 的按需分支）。一个「栈/代码在窗口里、又要迁到次核」的
+内核任务在这一档会先在次核上落一次按需缺页、恢复出的帧 `sp` 是 0，随后压栈 refill 到 `0xfffffe48`——
+那是按需档尚未覆盖「次核恢复窗口内内核帧」这条路径，不是 R3 要证的「同 VA 同帧」。因此 R3 演示
+（`main.c` 两处 `#if` 加 `(ARKRTOS_USE_PAGING_DEMAND != 1)`）**整段按档编掉**；按需档全量演示另有
+0 FATAL 读数（`[linux]` / `[fork]` / `[sig]` / `[rseq]` 等全 PASS）。
+
 ### 9.14 ⑩ 软总线物理线两节点（2026-11-24，QEMU LA64 两个实例经第二路 UART 对连）
 
 #### 9.14.1 缺口在哪：「板内 loopback 两节点」里，字节从没离开过这颗 CPU

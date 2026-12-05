@@ -785,6 +785,39 @@ unsigned long arkrtos_port_paging_window_va(void)
     return (unsigned long)A7PG_WIN_BASE;
 }
 
+/**
+* @brief VA 段是否整段落在 App 窗口里（R3）
+*
+* @details 与 LA64 port 同一份契约：目的只有一个——
+*          决定「切到这个任务之前要不要装窗口」，判据是
+*          地址不是特权级。半截在窗口里的段不算：这种栈
+*          不是「装窗口」能解决的问题。
+*
+* @param va  起始 VA
+* @param len 长度（字节）
+* @return 1 = 整段都在窗口里；0 = 不在 / 跨出 / len 为 0
+*/
+int32 arkrtos_port_paging_va_in_window(unsigned long va, uint32 len)
+{
+    unsigned long win_lo = (unsigned long)A7PG_WIN_BASE;
+    unsigned long win_hi = win_lo + (unsigned long)A7PG_WIN_SIZE;
+
+    if (len == 0u)
+    {
+        return 0;
+    }
+    if ((va < win_lo) || (va >= win_hi))
+    {
+        return 0;
+    }
+    if ((va + (unsigned long)len) > win_hi)
+    {
+        return 0;
+    }
+
+    return 1;
+}
+
 /* ============================================================
  * 八、帧池
  * ============================================================ */

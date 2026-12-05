@@ -372,6 +372,52 @@ uint32 arkrtos_paging_space_of(arkrtos_task_t *p_task)
 }
 
 /**
+* @brief Has this space a live task whose stack sits in the App window
+* @param space 0 .. arkrtos_port_paging_space_count()-1
+* @return 1 = yes (a bound task is still running on it), 0 = no
+* @details The loader must not hand a space to a new program while some task
+*          still runs on it: exec/fork release the space when the program
+*          exits, and that recycles the frames of the live task (its next
+*          resume reads a zero page and ertn jumps to address 0).
+*          arkrtos_paging_space_of() alone cannot answer this: an unbound task
+*          reports 0 as well, so "space 0" would look busy forever. A binding
+*          is only real for a task whose stack lives in the App window VA
+*          (that is exactly what the loader and the R3 demo bind), so the
+*          window test is the binding test.
+*          Callers: arkrtos_elf.c, picking a space for exec and for fork.
+*          Cold path only (one walk over the task table while a program loads). */
+uint32 arkrtos_paging_space_task_live(uint32 space)
+{
+    uint32 i;
+
+    for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        arkrtos_task_t *p = &arkrtos_task_table[i];
+
+        if(p->status == ARKRTOS_TASK_INVALID)
+        {
+            continue;
+        }
+        if(p->stack_top == 0ul)
+        {
+            continue;
+        }
+        if(arkrtos_paging_space_of(p) != space)
+        {
+            continue;
+        }
+        if(arkrtos_port_paging_va_in_window((unsigned long)p->stack_bottom,
+                                           p->stack_size) == 0)
+        {
+            continue;   /* 栈不在 App 窗口里：这个任务没绑空间 */
+        }
+        return 1u;
+    }
+
+    return 0u;
+}
+
+/**
 * @brief 把一个地址空间的帧还给帧池（空间回收，U-3 遗留）
 * @param space 0 .. arkrtos_paging_space_count()-1
 * @return 0 = 已归还（本来就没拿过也算 0，幂等）；-1 = 空间号越界；

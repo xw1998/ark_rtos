@@ -4226,7 +4226,20 @@ static void la_target_of_current(uint32 *p_space, uint32 *p_want_user)
     }
     if(arkrtos_task_table[cur - 1u].is_priv != 0u)
     {
-        return;                     /* 内核任务不拥有地址空间 */
+        /* R3 例外：**栈落在 App 窗口 VA 里的特权任务**要按它绑定的空间装窗口。
+         * 判据用地址不用特权级（与次核 sms_plan_prepare 同一口径）。
+         * 不装窗口就去恢复它的帧，读出来的是「此刻装着的那个空间」同 VA 的物理页——
+         * 页里是零，ERA/sp 都是 0，ertn 直接跳到 0（INE，ecode=0x0D）。
+         * 实测：SMP 档把栈在窗口里的演示任务要回 CPU0 后就落在这一条上。 */
+        if(arkrtos_port_paging_va_in_window(
+               (unsigned long)arkrtos_task_table[cur - 1u].stack_bottom,
+               arkrtos_task_table[cur - 1u].stack_size) == 0)
+        {
+            return;                 /* 栈在恒等映射里：窗口不动 */
+        }
+
+        *p_space = arkrtos_paging_space_of(&arkrtos_task_table[cur - 1u]);
+        return;                     /* want_user 保持 0：特权级不变 */
     }
     *p_space = arkrtos_paging_space_of(&arkrtos_task_table[cur - 1u]);
     *p_want_user = 1u;
@@ -4304,11 +4317,15 @@ la_frame_word *la_switch_prepare(la_frame_word *new_frame, la_frame_word *old_fr
      * 闸门失败不停在原任务上继续跑：调度器的 current_task_id 已经指向新
      * 任务了，拿旧帧继续跑等于让两个任务共用一个身份，比停机难查得多。
      * 先把窗口还原成被换下任务的，再把坏帧打全，然后停。 */
-    if((new_frame[LA_FR_ERA] & 3UL) != 0UL)
+    /* ERA == 0 也判坏帧：合法任务的入口不可能在地址 0。零帧意味着帧本身落在
+     * 了错的物理页（窗口没装对），拿它 ertn 出去会先跳到 0 再触发 INE，现场
+     * 就变成「INE 的 ERA 是个怪值」而不是「帧坏了」。这里提前拦下，把坏帧
+     * 打全，比跑飞到 0 再崩更容易定位。 */
+    if(((new_frame[LA_FR_ERA] & 3UL) != 0UL) || (new_frame[LA_FR_ERA] == 0UL))
     {
         s_prep_era_bad++;
         (void)arkrtos_port_paging_activate(prev_space);
-        arkrtos_board_puts("[LA64U] prepare: target ERA not 4-aligned era=");
+        arkrtos_board_puts("[LA64U] prepare: target ERA bad (0 or not 4-aligned) era=");
         arkrtos_board_puthex((uint32)new_frame[LA_FR_ERA]);
         arkrtos_board_puts(" f=");
         arkrtos_board_puthex((uint32)(unsigned long)new_frame);

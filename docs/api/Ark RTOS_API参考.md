@@ -72,7 +72,7 @@
 - [kernelsrc/include/arkrtos_mempool.h](#kernelsrcincludearkrtos_mempoolh)（13 项）
 - [kernelsrc/include/arkrtos_mini.h](#kernelsrcincludearkrtos_minih)（20 项）
 - [kernelsrc/include/arkrtos_modld.h](#kernelsrcincludearkrtos_modldh)（8 项）
-- [kernelsrc/include/arkrtos_mpu.h](#kernelsrcincludearkrtos_mpuh)（23 项）
+- [kernelsrc/include/arkrtos_mpu.h](#kernelsrcincludearkrtos_mpuh)（24 项）
 - [kernelsrc/include/arkrtos_net.h](#kernelsrcincludearkrtos_neth)（14 项）
 - [kernelsrc/include/arkrtos_net_dev.h](#kernelsrcincludearkrtos_net_devh)（7 项）
 - [kernelsrc/include/arkrtos_ptable.h](#kernelsrcincludearkrtos_ptableh)（23 项）
@@ -103,7 +103,7 @@
 - [kernelsrc/include/arkrtos_utest.h](#kernelsrcincludearkrtos_utesth)（22 项）
 - [kernelsrc/include/arkrtos_version.h](#kernelsrcincludearkrtos_versionh)（2 项）
 - [kernelsrc/include/arkrtos_vfs.h](#kernelsrcincludearkrtos_vfsh)（49 项）
-- [kernelsrc/port/arm/cortex-a7/arkrtos_a7_paging.c](#kernelsrcportarmcortex-a7arkrtos_a7_pagingc)（13 项）
+- [kernelsrc/port/arm/cortex-a7/arkrtos_a7_paging.c](#kernelsrcportarmcortex-a7arkrtos_a7_pagingc)（14 项）
 - [kernelsrc/port/arm/cortex-a7/arkrtos_a7_platform.c](#kernelsrcportarmcortex-a7arkrtos_a7_platformc)（9 项）
 - [kernelsrc/port/arm/cortex-a7/arkrtos_port.c](#kernelsrcportarmcortex-a7arkrtos_portc)（21 项）
 - [kernelsrc/port/arm/cortex-m3/arkrtos_port.c](#kernelsrcportarmcortex-m3arkrtos_portc)（9 项）
@@ -148,7 +148,7 @@
 - [kernelsrc/src/arkrtos_mini.c](#kernelsrcsrcarkrtos_minic)（1 项）
 - [kernelsrc/src/arkrtos_modld.c](#kernelsrcsrcarkrtos_modldc)（5 项）
 - [kernelsrc/src/arkrtos_mpu.c](#kernelsrcsrcarkrtos_mpuc)（1 项）
-- [kernelsrc/src/arkrtos_paging.c](#kernelsrcsrcarkrtos_pagingc)（27 项）
+- [kernelsrc/src/arkrtos_paging.c](#kernelsrcsrcarkrtos_pagingc)（28 项）
 - [kernelsrc/src/arkrtos_smp.c](#kernelsrcsrcarkrtos_smpc)（1 项）
 - [kernelsrc/src/arkrtos_smp_sched.c](#kernelsrcsrcarkrtos_smp_schedc)（2 项）
 - [kernelsrc/src/arkrtos_task.c](#kernelsrcsrcarkrtos_taskc)（8 项）
@@ -9333,6 +9333,14 @@ uint32 arkrtos_paging_space_of(arkrtos_task_t *p_task);
 
 **Space a task is bound to (0 when unknown)**
 
+### `uint32 arkrtos_paging_space_task_live(uint32 space);`
+
+```c
+uint32 arkrtos_paging_space_task_live(uint32 space);
+```
+
+**1 = the space has a live task whose stack lives in the App window**
+
 ### `int32 arkrtos_paging_space_clone(uint32 src, uint32 dst);`
 
 ```c
@@ -13167,6 +13175,21 @@ static uint32 a7pg_static_hit(uint32 va) {
 ```
 
 这段 VA 是否落在「不许动态别名」的静态跨度里（窗口 / 镜像 / 数据区）
+
+### `int32 arkrtos_port_paging_va_in_window(unsigned long va, uint32 len) {`
+
+```c
+int32 arkrtos_port_paging_va_in_window(unsigned long va, uint32 len) {
+```
+
+**VA 段是否整段落在 App 窗口里（R3）**
+与 LA64 port 同一份契约：目的只有一个——
+决定「切到这个任务之前要不要装窗口」，判据是
+地址不是特权级。半截在窗口里的段不算：这种栈
+不是「装窗口」能解决的问题。
+- `va`：起始 VA
+- `len`：长度（字节）
+**返回**：1 = 整段都在窗口里；0 = 不在 / 跨出 / len 为 0
 
 ## kernelsrc/port/arm/cortex-a7/arkrtos_a7_platform.c
 
@@ -17651,6 +17674,27 @@ uint32 arkrtos_paging_space_of(arkrtos_task_t *p_task) {
 ```
 
 **Space a task is bound to (0 for unbound / unknown)**
+
+### `uint32 arkrtos_paging_space_task_live(uint32 space) {`
+
+```c
+uint32 arkrtos_paging_space_task_live(uint32 space) {
+```
+
+**Has this space a live task whose stack sits in the App window**
+- `space`：0 .. arkrtos_port_paging_space_count()-1
+**返回**：1 = yes (a bound task is still running on it), 0 = no
+The loader must not hand a space to a new program while some task
+still runs on it: exec/fork release the space when the program
+exits, and that recycles the frames of the live task (its next
+resume reads a zero page and ertn jumps to address 0).
+arkrtos_paging_space_of() alone cannot answer this: an unbound task
+reports 0 as well, so "space 0" would look busy forever. A binding
+is only real for a task whose stack lives in the App window VA
+(that is exactly what the loader and the R3 demo bind), so the
+window test is the binding test.
+Callers: arkrtos_elf.c, picking a space for exec and for fork.
+Cold path only (one walk over the task table while a program loads).
 
 ### `#if (ARKRTOS_USE_LINUX_FORK == 1)`
 

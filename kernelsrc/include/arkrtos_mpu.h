@@ -208,6 +208,9 @@ int32 arkrtos_paging_bind_task(arkrtos_task_t *p_task, uint32 space);
 /** @brief Space a task is bound to (0 when unknown) */
 uint32 arkrtos_paging_space_of(arkrtos_task_t *p_task);
 
+/** @brief 1 = the space has a live task whose stack lives in the App window */
+uint32 arkrtos_paging_space_task_live(uint32 space);
+
 #if (ARKRTOS_USE_LINUX_FORK == 1)
 /** @brief 把一个空间的整份窗口内容复制到另一个空间（U-19 fork 的落地）
  *  @param src 父空间，@param dst 子空间（必须空着）

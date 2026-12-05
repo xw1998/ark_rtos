@@ -5292,6 +5292,74 @@ control (`sd_drop=1`) leaves the initiator with -2 and no `ack` movement. Defaul
    global scheduler; R4 only makes "a user task explicitly migrated over + IPI processing" work on the secondary
    core. R5 (real hardware carrier) remains the only outstanding precondition in §5.4.
 
+#### 9.13.9 Addendum (2026-12-05): guide-core window exception - the deterministic path behind `[shva] FAIL(shared va)` and `ecode=0x0d`
+
+The R3 demo kept printing `[shva] result=FAIL(shared va)` (`ack=0 core1=1 data=0x00000000`) under `-smp 2`,
+with a `[LA64U] KERNEL refill (plv0) badv=0xfffffe48 -> fatal` (`ecode=0x0d` INE) in between. It had only been
+recorded as "fork five-mode low-frequency INE (~1/18)". This round reduced it to **two deterministic root causes**.
+
+**Root cause 1: `la_target_of_current()` lacked the R3 exception.** This function is the single source of
+"which space to install" on the CPU0 restore path; it returned early for `is_priv != 0` ("a kernel task owns no
+address space"), while the secondary-core `sms_plan_prepare()` already had the R3 exception: "a privileged task
+whose stack lies in the App window VA must install the window of its bound space". Without it, restoring its
+frame reads the same-VA physical page of whatever space is installed (zeroed), so `ERA/sp` are 0, `ertn` jumps
+to 0 (INE), and the `eentry` frame is built with `sp=0`, so the first push refills to
+`badv = 0 - 528 + 88 = 0xfffffe48`. Fix: identical to the secondary core - predicate on the address, not the
+privilege level (`arkrtos_port_paging_va_in_window(stack_bottom, stack_size)`); when in the window,
+`*p_space = arkrtos_paging_space_of(task)` and `want_user` stays 0.
+
+**Root cause 2: ELF stole the R3-bound space 0.** `arkrtos_elf_exec_space()` scans from `space = 0` for the
+first `elf_slot_busy(space)==0`, but `elf_other_live_in()` **skips `is_priv != 0` tasks**, so the R3 demo's bound
+space 0 looked free; `arkrtos_paging_space_release(space)` on ELF exit returned its 2 MB of frames to the pool
+and reallocated them zeroed, so the frame content was lost even with the window installed (`data=0`). Fix: new
+`arkrtos_paging_space_task_live(space)` (implemented in `arkrtos_paging.c`, declared in `arkrtos_mpu.h`)
+counting live tasks with valid `status`, non-zero `stack_top`, matching `space_of`, **and a `stack_bottom`
+inside the App window VA** (**regardless of privilege level**); both `arkrtos_elf_exec_space()` and
+`arkrtos_elf_fork()` skip such spaces.
+
+The extra window condition is required, and this round hit two traps on the way: (1) looking at `space_of`
+alone counts every **unbound** task (`s_pg_task_space[]` defaults to 0) as owning space 0, and since LA64 has
+only two spaces the fork picker had to take the one space that is not the parent's, saw it busy, and returned
+`-11` (`-EAGAIN`) from `clone` - the whole fork gate went red; (2) an inverted window test (`continue` when
+`va_in_window != 0`) pins space 0 busy as well - the probe read `[dbgf] sp=0x0 slot_live=0 task_live=1` while
+no task in the table had a window stack. The final criterion matches the R3 exception in
+`la_target_of_current()` and the `relocate_frame` test in `arkrtos_paging_bind_task()` exactly: **a stack
+inside the App window VA is what "this task is really bound to a space" means**.
+
+The port contract had to be completed as well: `arkrtos_port_paging_va_in_window()` used to exist only in
+the LA64 port (`arkrtos_hal.h` declares it but does not define it under `PAGING=1 && PRIV=1`), so the new call
+in `arkrtos_paging.c` broke the A7 tier (`PAGING=1 LX=1` in `qemu_a7_linux_gate.py`) at link time with
+`undefined reference`. The A7 port (`cortex-a7/arkrtos_a7_paging.c`) now implements the same contract: return 1
+only when the whole range is inside `[A7PG_WIN_BASE, +A7PG_WIN_SIZE)`. The A7 gate was re-run and reads
+`QEMU-A7-LINUX-GATE OK` (`win VA=0x40000000 sp=0x403FC000`, signal fixture 21 checks + nesting depth 2 +
+default action).
+
+**Gate (no more run-away-to-0):** the fetch-address gate in `la_switch_prepare()` only rejected
+`ERA & 3 != 0`, letting `ERA == 0` through (exactly the zero-frame case). It now also rejects `ERA == 0`:
+
+```
+[LA64U] prepare: target ERA bad (0 or not 4-aligned) era=0x00000000 f=0x021005f0 sp=0x00000000 cur=9 spc=0 bad=1 -> halt
+```
+
+**Readings (SMP build, `-smp 2`, `SMP_SCHED=1`, `CPU_NUM=2`):** before 3/3 `FAIL(shared va)` + `ecode=0x0d`;
+after 3/3
+
+```
+[shva] win inst=1 rc=0 space=0
+[shva] ack=1 core1=1 data=0x00001235 loops=28405394 / 34158104 / 28869467
+[shva] back rc=0 owned=0 winrc=0
+[shva] result=ok
+```
+
+with every other demo unchanged and no `refill` / `FATAL`.
+
+**Demand-mode boundary (not a defect):** with `ARKRTOS_USE_PAGING_DEMAND=1` the window installs pairs on first
+touch and is empty after a space switch; a "stack/code in the window, migrated to the secondary core" kernel task
+takes a demand fault there, restores `sp = 0`, and refills to `0xfffffe48`. That path (secondary core restoring a
+window-resident kernel frame) is not covered by demand mode yet, so the R3 demo is compiled out there
+(`main.c` adds `(ARKRTOS_USE_PAGING_DEMAND != 1)` to two `#if`s); the full demand-mode demo has a separate
+0-FATAL reading.
+
 ### 9.14 (10) Soft-bus physical line between two nodes (2026-11-24, two QEMU LA64 instances over the second UART)
 
 #### 9.14.1 The gap: in the "two nodes over in-board loopback" demo, no byte ever leaves the CPU

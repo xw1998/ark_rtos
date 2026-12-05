@@ -31,6 +31,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <stdint.h>
 
 #include "arkrtos_mpu.h"
 #include "arkrtos_hal.h"
@@ -306,6 +307,30 @@ unsigned long arkrtos_port_paging_window_va(void)
     return WINDOW_VA;
 }
 
+/* 窗口判据（R3：与 LA64 / A7 port 同一份契约）。
+ * 本例用它钉住「栈在窗口 VA 里才算绑定了空间」这条判据。 */
+static uint32 g_win_calls;
+
+int32 arkrtos_port_paging_va_in_window(unsigned long va, uint32 len)
+{
+    unsigned long hi = WINDOW_VA + 0x200000UL;
+
+    g_win_calls++;
+    if(len == 0u)
+    {
+        return 0;
+    }
+    if((va < WINDOW_VA) || (va >= hi))
+    {
+        return 0;
+    }
+    if((va + (unsigned long)len) > hi)
+    {
+        return 0;
+    }
+    return 1;
+}
+
 /* ------------------------------------------------------------------ */
 /* 复位                                                                */
 /* ------------------------------------------------------------------ */
@@ -334,6 +359,7 @@ static void reset_port(void)
     g_unalias_calls   = 0u;
     g_dyn_used        = 0u;
     g_flush_calls     = 0u;
+    g_win_calls       = 0u;
 #if (ARKRTOS_USE_SMP == 1)
     g_reloc_rc        = 0;
     g_reloc_calls     = 0u;
@@ -875,6 +901,83 @@ static void test_task_helpers(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* 11. 空间是否被活任务占用（fork / exec 挑空间的判据）   */
+/* ------------------------------------------------------------------ */
+static void test_space_task_live(void)
+{
+    arkrtos_task_t *t0 = &arkrtos_task_table[0];
+    arkrtos_task_t *t1 = &arkrtos_task_table[1];
+    arkrtos_task_t *t2 = &arkrtos_task_table[2];
+
+    reset_all();
+
+    /* 空表：没有空间被占；且全 INVALID 时连窗口都不问。 */
+    CK_U(arkrtos_paging_space_task_live(0u), 0u);
+    CK_U(arkrtos_paging_space_task_live(3u), 0u);
+    CK_U(g_win_calls, 0u);
+
+    /* 未绑定的内核任务（space_of 默认 0、栈在恒等映射）不能把 space 0
+     * 算成占用 —— 判据写反时就是这一条把 fork 十档打成全红。 */
+    t0->status       = ARKRTOS_TASK_READY;
+    t0->is_priv      = 1u;
+    t0->stack_bottom = (uint32 *)(uintptr_t)0x008E9030ul;
+    t0->stack_top    = (unsigned long)0x008E9830ul;
+    t0->stack_size   = 0x800u;
+    CK_U(arkrtos_paging_space_task_live(0u), 0u);
+    CK_U(g_win_calls, 1u);
+
+    /* 真绑定：栈在 App 窗口里 + space 2 ⇒ 只有 2 是占用 */
+    t1->status       = ARKRTOS_TASK_READY;
+    t1->is_priv      = 0u;
+    t1->stack_bottom = (uint32 *)(uintptr_t)(WINDOW_VA + 0x1F4000UL);
+    t1->stack_top    = (unsigned long)(WINDOW_VA + 0x1FC000UL);
+    t1->stack_size   = 0x8000u;
+    CK_I(arkrtos_paging_bind_task(t1, 2u), 0);
+    CK_U(arkrtos_paging_space_task_live(0u), 0u);
+    CK_U(arkrtos_paging_space_task_live(1u), 0u);
+    CK_U(arkrtos_paging_space_task_live(2u), 1u);
+    CK_U(arkrtos_paging_space_task_live(3u), 0u);
+
+    /* 已退出的槽（INVALID）立刻不再占用 */
+    t1->status = ARKRTOS_TASK_INVALID;
+    CK_U(arkrtos_paging_space_task_live(2u), 0u);
+    t1->status = ARKRTOS_TASK_READY;
+
+    /* 帧还没建（stack_top == 0）不算活 */
+    t1->stack_top = 0ul;
+    CK_U(arkrtos_paging_space_task_live(2u), 0u);
+    t1->stack_top = (unsigned long)(WINDOW_VA + 0x1FC000UL);
+
+    /* 半截跨出窗口：不算绑定（不是「装窗口」能解决的问题） */
+    t1->stack_bottom = (uint32 *)(uintptr_t)(WINDOW_VA + 0x1FF000UL);
+    t1->stack_size   = 0x2000u;
+    CK_U(arkrtos_paging_space_task_live(2u), 0u);
+
+    /* size 0：没有可绑定的段 */
+    t1->stack_size = 0u;
+    CK_U(arkrtos_paging_space_task_live(2u), 0u);
+
+    /* 多空间同时被占（这正是窗口判据的价值：只看
+     * space_of 时，所有未绑定任务都会把 space 0 点着） */
+    t1->stack_bottom = (uint32 *)(uintptr_t)(WINDOW_VA + 0x1F4000UL);
+    t1->stack_size   = 0x8000u;
+    t2->status       = ARKRTOS_TASK_READY;
+    t2->is_priv      = 0u;
+    t2->stack_bottom = (uint32 *)(uintptr_t)(WINDOW_VA + 0x0F4000UL);
+    t2->stack_top    = (unsigned long)(WINDOW_VA + 0x0FC000UL);
+    t2->stack_size   = 0x8000u;
+    CK_I(arkrtos_paging_bind_task(t2, 3u), 0);
+    CK_U(arkrtos_paging_space_task_live(0u), 0u);
+    CK_U(arkrtos_paging_space_task_live(2u), 1u);
+    CK_U(arkrtos_paging_space_task_live(3u), 1u);
+
+    /* 绑定被改写回 0（重用的槽）：栈还在窗口里但已是别的空间 */
+    CK_I(arkrtos_paging_bind_task(t2, 0u), 0);
+    CK_U(arkrtos_paging_space_task_live(0u), 1u);
+    CK_U(arkrtos_paging_space_task_live(3u), 0u);
+}
+
+/* ------------------------------------------------------------------ */
 int main(void)
 {
     reset_all();
@@ -906,6 +1009,9 @@ int main(void)
 
     reset_all();
     test_task_helpers();
+
+    reset_all();
+    test_space_task_live();
 
     printf("PAGING-HOST OK  %d checks\n", g_checks);
     if(g_fails != 0)

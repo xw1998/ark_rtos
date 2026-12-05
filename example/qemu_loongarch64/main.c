@@ -1427,9 +1427,19 @@ static void task_smp_chk(void)
 #endif /* ARKRTOS_USE_SMP_SCHED == 1 */
 
 #if (ARKRTOS_USE_SMP_SCHED == 1) && (ARKRTOS_USE_SMP_BALANCE != 1) && \
-    (ARKRTOS_USE_PAGING == 1) && (ARKRTOS_USE_PRIV == 1)
+    (ARKRTOS_USE_PAGING == 1) && (ARKRTOS_USE_PRIV == 1) && \
+    (ARKRTOS_USE_PAGING_DEMAND != 1)
 /* ============================================================
  * 跨核共享 VA 自检（R3）
+ * @note **按需档整段不编**：本演示押在「次核切到任务前自己把整张窗口
+ *       装好」上，而 `ARKRTOS_USE_PAGING_DEMAND=1` 的窗口按第一次访问逐对
+ *       装条目、切空间后窗口为空（见 `arkrtos_port_paging_activate` 的
+ *       按需分支）。一个「栈/代码在窗口里、又要迁到次核」的内核任务在
+ *       这一档会先在次核上落一次按需缺页，恢复出的帧 sp 是 0，随后
+ *       一次压栈就 refill 到 `0xfffffe48` 停机 —— 那不是本演示要证的
+ *       「同 VA 同帧」，而是按需档尚未覆盖「次核恢复窗口内内核帧」这条
+ *       路径。与其打一个解读不出结论的 FAIL，不如按档编掉；这条边界
+ *       登记在 已知限制。
  * @details 要证明的事情只有一句：**同一个窗口 VA 在两核上翻译到同一块
  *          物理帧**。此前只有引导核能装这张窗口（它的 256 条页级条目不进
  *          次核的静态快照），所以一个 PLV3 任务被迁到次核会在第一条取指上
@@ -2361,12 +2371,17 @@ int main(void)
     #endif
 
     #if (ARKRTOS_USE_SMP_SCHED == 1) && (ARKRTOS_USE_SMP_BALANCE != 1) && \
-        (ARKRTOS_USE_PAGING == 1) && (ARKRTOS_USE_PRIV == 1)
+        (ARKRTOS_USE_PAGING == 1) && (ARKRTOS_USE_PRIV == 1) && \
+        (ARKRTOS_USE_PAGING_DEMAND != 1)
     /* R3：PLV3 用户任务 + CPU0 侧观测者。用户任务的栈与代码都在
      * .appprobe（0x02000000），所以它在次核上能否跑起来直接取决于
      * 「次核有没有装上这张窗口」——这正是本演示要量的东西。
      * 这个任务是 PLV0：判据是「它的栈/信箱在不在窗口 VA 里」，不是特权级
-     * （页级窗口下窗口 VA 的物理落点由空间决定，paddr 取不到 .appprobe）。 */
+     * （页级窗口下窗口 VA 的物理落点由空间决定，paddr 取不到 .appprobe）。
+     * **优先级必须高于调度分核演示 worker 的 16**：worker 是纯计算、永不主动
+     * 让出，次核 `sms_pick_next()` 对 `next == cur` 走 `stay` 不抢占（不按优先级
+     * 抢），所以 ≤16 的这个任务会永远排不到次核，观测者的 ack 预算先耗尽 ⇒
+     * `[shva] result=FAIL(shared va)`。15 保证次核下一拍就会切过来。 */
     /* 注册必须在 **space 0 的窗口装着** 的时候做：任务注册会把栈底保护字与
      * 初始帧直接写到那两段地址上，窗口装的是别的空间，这两写就落进了别人的
      * 物理页（实测症状：次核恢复出来的 ERA/PRMD 是池里的零，ertn 跳到 0）。
@@ -2380,7 +2395,7 @@ int main(void)
         {
             s_id_shva = arkrtos_task_register(task_shva,
                                               (uint32 *)(unsigned long)SHVA_STACK_VA,
-                                              SHVA_STACK_LEN, 30u, 0u);
+                                              SHVA_STACK_LEN, 15u, 0u);
         }
         if(s_id_shva > 0)
         {

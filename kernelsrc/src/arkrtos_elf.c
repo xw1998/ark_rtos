@@ -2472,7 +2472,14 @@ int32 arkrtos_elf_exec_space(const char *path, int32 argc, char *argv[],
     {
         if(elf_slot_busy(space) == 0)
         {
-            break;
+#if (ARKRTOS_USE_PAGING == 1)
+            /* 被绑定的活任务（例如 R3 演示）占着的空间不算空：
+             * 抢过来会在退出时把它的帧还池，任务下次恢复就落到零页上。 */
+            if(arkrtos_paging_space_task_live(space) == 0u)
+#endif
+            {
+                break;
+            }
         }
     }
     if(space >= elf_space_capacity())
@@ -2610,7 +2617,11 @@ int32 arkrtos_elf_fork(void *p_svc_ctx, int32 *p_child_task,
 
     for(space = 0u; space < elf_space_capacity(); space++)
     {
-        if((space != parent_space) && (elf_slot_live(space) == 0))
+        if((space != parent_space) && (elf_slot_live(space) == 0)
+#if (ARKRTOS_USE_PAGING == 1)
+           && (arkrtos_paging_space_task_live(space) == 0u)
+#endif
+          )
         {
             break;
         }
