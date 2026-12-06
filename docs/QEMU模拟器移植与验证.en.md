@@ -275,7 +275,17 @@ text 54536 / data 80 / bss 18032
 
 ### 5.12 PLV3 + static TLB
 
-Five entries:
+> **Geometry change (2026-12-06).** The App window is now 4 MB
+> (`0x02000000..0x02400000`), laid out over STLB ways 0 and 1; the App UART alias
+> moved to `0x02402000`, the interpreter region is 256 KiB at `+0x100000`, the
+> heap/library span is `[+0x140000, +0x3E0000)` (2.625 MB), and the frame pool is
+> 4096 frames (16 MB, two PS=22 identity pairs). Every 2 MB reading on this page
+> is the measurement of its time and is kept as evidence — it does not describe
+> the current layout. Why: glibc's `libc.so.6` LOAD segments total 1.521 MB, and
+> the 640 KiB of heap left in a 2 MB window cannot hold them. See §5.12.0 of the
+> Chinese page.
+
+Five entries (the 2 MB layout of the time):
 
 | # | Entry |
 |---|---|

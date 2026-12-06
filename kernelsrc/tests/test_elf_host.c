@@ -84,7 +84,7 @@ int main(void)
     {
         fails++;
     }
-    if(arkrtos_elf_exec_replace("/prog", 0, 0, 0, 0) != (int32)(-1))
+    if(arkrtos_elf_exec_replace("/prog", 0, 0, 0, 0, 0, 0) != (int32)(-1))
     {
         fails++;
     }
@@ -1250,20 +1250,20 @@ static void test_exec_replace(void)
     unsigned long tp = 0xDEADBEEFUL;
 
     /* 参数检查在动任何字节之前。 */
-    ck_rc(arkrtos_elf_exec_replace("/prog", 0, 0, 0, &tp), ARKRTOS_ELF_ERR_PARAM,
+    ck_rc(arkrtos_elf_exec_replace("/prog", 0, 0, 0, 0, 0, &tp), ARKRTOS_ELF_ERR_PARAM,
           "exec_replace 要求 info 出参");
 
     arkrtos_current_task_id = 0;
-    ck_rc(arkrtos_elf_exec_replace("/prog", 0, 0, &info, &tp),
+    ck_rc(arkrtos_elf_exec_replace("/prog", 0, 0, 0, 0, &info, &tp),
           ARKRTOS_ELF_ERR_PARAM, "没有当前任务时拒绝");
 
     arkrtos_current_task_id = 7;
-    ck_rc(arkrtos_elf_exec_replace("/prog", 0, 0, &info, 0), ARKRTOS_ELF_ERR_PARAM,
+    ck_rc(arkrtos_elf_exec_replace("/prog", 0, 0, 0, 0, &info, 0), ARKRTOS_ELF_ERR_PARAM,
           "exec_replace 要求 tp 出参");
 
     /* 镜像读不到时，装载器的错误码必须原样交给调用者：execve 靠它决定
        返回 ENOENT 还是 ENOEXEC，包一层就成了谎报。 */
-    ck_rc(arkrtos_elf_exec_replace("/absent", 0, 0, &info, &tp),
+    ck_rc(arkrtos_elf_exec_replace("/absent", 0, 0, 0, 0, &info, &tp),
           ARKRTOS_ELF_ERR_FS, "读不到镜像时原样返回装载器的错误码");
 
     wipe_window();
@@ -1271,12 +1271,75 @@ static void test_exec_replace(void)
     /* exec_replace 的调用者本来就是活任务：TCB 状态必须先是 READY，
        否则台账的懒清理会把它当成已退出（真实路径上这一位由调度器维护）。 */
     arkrtos_task_table[7 - 1].status = ARKRTOS_TASK_READY;
-    ck_rc(arkrtos_elf_exec_replace("/prog", 0, 0, &info, &tp), ARKRTOS_ELF_OK,
+    ck_rc(arkrtos_elf_exec_replace("/prog", 0, 0, 0, 0, &info, &tp), ARKRTOS_ELF_OK,
           "execve 路径装载成功");
     ck_rc(info.task, 7, "任务号沿用调用者，不起新任务");
     ck_u(tp, 0u, "静态档没有预置 TLS 块");
     ck_rc(arkrtos_elf_running_in(0), 1, "台账记的是这个任务");
     ck(g_task_used == 0, "exec_replace 一个任务都没注册");
+    release_slot(7);
+    arkrtos_current_task_id = 0;
+    reset_task_stub();
+}
+
+static void test_exec_replace_env(void)
+{
+    arkrtos_elf_info_t info;
+    unsigned long tp = 0ul;
+    unsigned long sp;
+    unsigned long a0;
+    unsigned long e0;
+    unsigned long e1;
+    static char e_alpha[] = "PATH=/bin";
+    static char e_beta[]  = "TZ=CST-8";
+    static char e_big[T_MAX_ARG_LEN + 8];
+    char *env2[2];
+    char *envbad[1];
+
+    env2[0] = e_alpha;
+    env2[1] = e_beta;
+    envbad[0] = 0;
+
+    /* 环境变量是**栈布局**的一部分，不是装载器的私事：0 个时与没有这一项
+     * 逐字节相同（上一条用例的 "envp 是空表" 守住），n 个时按 Linux 约定
+     * 排在 argv 结束之后、auxv 之前，字符串与 argv 同一套对齐规则。 */
+    arkrtos_current_task_id = 7;
+    arkrtos_task_table[7 - 1].status = ARKRTOS_TASK_READY;
+
+    wipe_window();
+    build_two_loads((uint32)(win_base() + 0x1000u));
+    ck_rc(arkrtos_elf_exec_replace("/prog", 0, 0, 2, env2, &info, &tp),
+          ARKRTOS_ELF_OK, "带两个环境变量可以装载");
+    sp = info.sp;
+    ck_u(rd32(sp), 1u, "argv 缺省补成 1 个，envp 不改变 argc");
+    a0 = rd32(sp + 4UL);
+    ck(strcmp((const char *)(uintptr_t)a0, "/prog") == 0, "argv[0] 仍是路径");
+    ck_u(rd32(sp + 8UL), 0u, "argv 以 NULL 结束");
+    e0 = rd32(sp + 12UL);
+    e1 = rd32(sp + 16UL);
+    ck_u(rd32(sp + 20UL), 0u, "envp 以 NULL 结束");
+    ck(strcmp((const char *)(uintptr_t)e0, "PATH=/bin") == 0, "envp[0] 内容");
+    ck(strcmp((const char *)(uintptr_t)e1, "TZ=CST-8") == 0, "envp[1] 内容");
+    ck(e0 < a0, "环境串排在参数串之下");
+    ck(e1 < e0, "环境串之间也从高到低");
+    ck_u(e0 & 7u, 0u, "envp[0] 8 字节对齐");
+    ck_u(e1 & 7u, 0u, "envp[1] 8 字节对齐");
+    ck(rd32(sp + 24UL) != 0u, "auxv 从 envp 之后开始");
+
+    /* 三条参数纪律，全部在动窗口之前拒绝，因此旧镜像还能继续跑。 */
+    ck_rc(arkrtos_elf_exec_replace("/prog", 0, 0, 17, env2, &info, &tp),
+          ARKRTOS_ELF_ERR_PARAM, "环境变量数超过上限是参数错误");
+    ck_rc(arkrtos_elf_exec_replace("/prog", 0, 0, 1, 0, &info, &tp),
+          ARKRTOS_ELF_ERR_PARAM, "给了个数却没给数组是参数错误");
+    ck_rc(arkrtos_elf_exec_replace("/prog", 0, 0, 1, envbad, &info, &tp),
+          ARKRTOS_ELF_ERR_PARAM, "数组里有空项是参数错误");
+    memset(e_big, 'x', sizeof(e_big) - 1u);
+    e_big[sizeof(e_big) - 1u] = '\0';
+    envbad[0] = e_big;
+    ck_rc(arkrtos_elf_exec_replace("/prog", 0, 0, 1, envbad, &info, &tp),
+          ARKRTOS_ELF_ERR_PARAM, "单个环境串超长是参数错误");
+    ck_rc(arkrtos_elf_running_in(0), 1, "参数错误不破坏已装好的实例");
+
     release_slot(7);
     arkrtos_current_task_id = 0;
     reset_task_stub();
@@ -1389,6 +1452,7 @@ int main(void)
     test_max_args();
     test_long_arg_and_nomem();
     test_exec_replace();
+    test_exec_replace_env();
     test_ledger_before_task_runs();
     test_error_names();
 

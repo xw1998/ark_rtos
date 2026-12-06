@@ -88,7 +88,19 @@
 
 #define ARKRTOS_ELF_MAX_ARGS        (16u)
 #define ARKRTOS_ELF_MAX_ARG_LEN     (256u)
+/* 环境变量：execve 的第三参。数量与单串长度各有上限，超了按 E2BIG 拒绝，
+ * 不静默截断；0 个环境变量是合法输入，与引入这一项之前的栈布局逐字节相同。 */
+#define ARKRTOS_ELF_MAX_ENVS        (16u)
+#define ARKRTOS_ELF_MAX_ENV_LEN     (256u)
 #define ARKRTOS_ELF_MAX_PHNUM       (16u)
+
+/* 解释器的根前缀。PT_INTERP 写的是绝对路径（真发行版是 /lib64/ld.so.1），而
+ * 本内核的文件命名空间里不一定有 /lib64。空串 = 原样使用（默认，逐字节不变）；
+ * 非空时把前缀接到绝对路径前面，语义就是 chroot 的根——只作用于解释器这一个
+ * 文件，不改进程看到的路径，也不改 ld.so 自己的搜索路径。 */
+#ifndef ARKRTOS_ELF_INTERP_ROOT
+#define ARKRTOS_ELF_INTERP_ROOT     ""
+#endif
 
 /* ELF 常量。只用得到的这几个，不引 <elf.h>：内核不依赖宿主头。 */
 #define ELF_EI_CLASS32              (1u)
@@ -1471,11 +1483,13 @@ static void elf_aux_add(elf_aux_t *aux, uint32 *p_n, uint32 type,
 */
 static int32 elf_build_stack(unsigned long win_top, unsigned long argv_start,
                              int32 argc, const char *const argv[],
+                             int32 envn, const char *const envp[],
                              elf_aux_t *aux, uint32 auxn,
                              unsigned long *p_sp, unsigned long *p_execfn)
 {
     unsigned long str_low = win_top;
     unsigned long addrs[ARKRTOS_ELF_MAX_ARGS];
+    unsigned long env_addrs[ARKRTOS_ELF_MAX_ENVS];
     uint32 array_bytes;
     uint32 i;
     uint8 *p_array;
@@ -1501,6 +1515,23 @@ static int32 elf_build_stack(unsigned long win_top, unsigned long argv_start,
         addrs[i] = str_low;
     }
 
+    /* 环境变量：与 argv 逐字节同一套放置规则（NUL 结尾、8 字节对齐），放在
+     * argv 字符串之下。envn == 0 时这一段一个字节都不写。 */
+    for(i = 0u; i < (uint32)envn; i++)
+    {
+        uint32 n = elf_strlen(envp[i]);
+
+        if(n >= ARKRTOS_ELF_MAX_ENV_LEN)
+        {
+            return ARKRTOS_ELF_ERR_PARAM;
+        }
+        str_low -= (n + 1u);
+        str_low &= ~0x7UL;
+        elf_memcpy((uint8 *)(unsigned long)str_low, (const uint8 *)envp[i],
+                   n + 1u);
+        env_addrs[i] = str_low;
+    }
+
     /* AT_RANDOM 的 16 字节：字符串之下、数组之上，16 字节对齐。
      * 不铺它的话 glibc 的 __libc_start_main 会把 NULL 当 _dl_random，
      * 紧接着 ld.bu [NULL+1] 就是 PPI（2026-11-20 QEMU LA64 实测
@@ -1511,10 +1542,10 @@ static int32 elf_build_stack(unsigned long win_top, unsigned long argv_start,
     elf_fill_random((uint8 *)(unsigned long)rand_lo,
                     (uint32)ELF_AT_RANDOM_BYTES);
 
-    /* 数组：argc + argv[argc] + envp[0] + auxv(2*auxn) + AT_NULL(2)。
-     * 按本 class 的字宽算。 */
+    /* 数组：argc + argv[argc] + argv 结束 + envp[envn] + envp 结束 +
+     * auxv(2*auxn) + AT_NULL(2)。按本 class 的字宽算。 */
     array_bytes = (uint32)ELF_WORD_SIZE *
-                  ((uint32)argc + 3u + (2u * auxn) + 2u);
+                  ((uint32)argc + (uint32)envn + 5u + (2u * auxn));
     if((argv_start + array_bytes) > str_low)
     {
         return ARKRTOS_ELF_ERR_LAYOUT;
@@ -1530,6 +1561,11 @@ static int32 elf_build_stack(unsigned long win_top, unsigned long argv_start,
     slot = (uint32)argc + 1u;
     elf_wrword(p_array + (ELF_WORD_SIZE * slot), 0);            /* argv 结束 */
     slot++;
+    for(i = 0u; i < (uint32)envn; i++)
+    {
+        elf_wrword(p_array + (ELF_WORD_SIZE * slot), (elf_word_t)env_addrs[i]);
+        slot++;
+    }
     elf_wrword(p_array + (ELF_WORD_SIZE * slot), 0);            /* envp 结束 */
     slot++;
 
@@ -1903,6 +1939,7 @@ static int32 elf_check_entry(elf_word_t entry, unsigned long win_base,
 static int32 elf_stack_build(uint32 space, unsigned long win_top,
                              unsigned long argv_start,
                              int32 argc, const char *const argv[],
+                             int32 envn, const char *const envp[],
                              elf_aux_t *aux, uint32 auxn,
                              unsigned long *p_sp, unsigned long *p_execfn)
 {
@@ -1916,8 +1953,8 @@ static int32 elf_stack_build(uint32 space, unsigned long win_top,
 #else
     (void)space;
 #endif
-    rc = elf_build_stack(win_top, argv_start, argc, argv, aux, auxn, &sp,
-                         p_execfn);
+    rc = elf_build_stack(win_top, argv_start, argc, argv, envn, envp,
+                         aux, auxn, &sp, p_execfn);
     if(rc != ARKRTOS_ELF_OK)
     {
         return rc;
@@ -1957,11 +1994,65 @@ typedef struct
     unsigned long argv_start;
     int32 argc;
     const char *const *argv;
+    int32 envn;
+    const char *const *envp;
     uint32 start_task;
     unsigned long *p_tp;
 } elf_load_state_t;
 
 #if (ARKRTOS_USE_DYNLOAD == 1)
+/**
+* @brief 把 PT_INTERP 的绝对路径映射成本文件命名空间里的真实路径
+* @param in  PT_INTERP 原样路径（真发行版是 /lib64/ld.so.1）
+* @param out 输出缓冲
+* @param cap 缓冲字节数（含结尾 NUL）
+* @return ARKRTOS_ELF_OK / ARKRTOS_ELF_ERR_INTERP（拼出来放不下）
+* @details `ARKRTOS_ELF_INTERP_ROOT` 为空串时**逐字节原样拷贝**——这是默认档，
+*          行为与引入这一项之前完全一致；非空时把它当 chroot 的根，只作用于
+*          「读解释器这个文件」，不改进程看到的路径，也不改 ld.so 自己的搜索
+*          路径（那是 LD_LIBRARY_PATH / DT_RUNPATH 的事）。重复的斜杠在这里
+*          归一，不做任何其它规范化（不改写 `..`，不解析符号链接）。
+*/
+static int32 elf_interp_path(const char *in, char *out, uint32 cap)
+{
+    const char *root = ARKRTOS_ELF_INTERP_ROOT;
+    uint32 rl = elf_strlen(root);
+    uint32 il = elf_strlen(in);
+    uint32 skip = 0u;
+    uint32 sep = 0u;
+    uint32 need;
+
+    if(rl == 0u)
+    {
+        if((il + 1u) > cap)
+        {
+            return ARKRTOS_ELF_ERR_INTERP;
+        }
+        elf_memcpy((uint8 *)out, (const uint8 *)in, il + 1u);
+        return ARKRTOS_ELF_OK;
+    }
+    if((root[rl - 1u] == '/') && (il > 0u) && (in[0] == '/'))
+    {
+        skip = 1u;
+    }
+    else if((root[rl - 1u] != '/') && ((il == 0u) || (in[0] != '/')))
+    {
+        sep = 1u;
+    }
+    need = rl + il + 1u - skip + sep;
+    if(need > cap)
+    {
+        return ARKRTOS_ELF_ERR_INTERP;
+    }
+    elf_memcpy((uint8 *)out, (const uint8 *)root, rl);
+    if(sep != 0u)
+    {
+        out[rl] = '/';
+    }
+    elf_memcpy((uint8 *)(out + rl + sep), (const uint8 *)(in + skip), il + 1u);
+    return ARKRTOS_ELF_OK;
+}
+
 /**
 * @brief 把解释器（ld.so）装进板级给定的区间，并做完全部越界检查
 * @param st          交接块；只读 space，累加 bytes
@@ -2058,16 +2149,10 @@ static int32 elf_load_dynamic(elf_load_state_t *st, const char *interp_path)
     uint32 tls_placed = 0u;
     int32 rc;
 
-    uint8 ihdr[ELF_EHDR_SIZE];
-    elf_word_t ientry = 0;
-    elf_word_t iphoff = 0;
-    uint16 iphnum = 0u;
-    uint16 iphentsize = 0u;
-    uint16 itype = 0u;
     unsigned long interp_lo = (unsigned long)ARKRTOS_ELF_INTERP_BASE;
     unsigned long interp_hi = interp_lo + (uint32)ARKRTOS_ELF_INTERP_SIZE;
-    unsigned long ibias;
     elf_image_t interp;
+    char ipath[ARKRTOS_ELF_INTERP_PATH_MAX + 128u];
 
     /* ET_DYN 的主程序按窗口基址装载；它的最低 vaddr 必须是 0，
      * 否则"基址"与"vaddr"两个说法就对不上了（明确拒绝，不猜）。 */
@@ -2111,7 +2196,14 @@ static int32 elf_load_dynamic(elf_load_state_t *st, const char *interp_path)
 #endif
     st->segs = st->img.segs;
 
-    rc = elf_load_interp(st, interp_path, interp_lo, interp_hi, &interp);
+    /* PT_INTERP 是绝对路径；本文件命名空间里没有 /lib64 时由 INTERP_ROOT 映射。
+     * 映射失败（拼出来超出缓冲）在动窗口之前就拒绝。 */
+    rc = elf_interp_path(interp_path, ipath, (uint32)sizeof(ipath));
+    if(rc != ARKRTOS_ELF_OK)
+    {
+        return rc;
+    }
+    rc = elf_load_interp(st, ipath, interp_lo, interp_hi, &interp);
     if(rc != ARKRTOS_ELF_OK)
     {
         return rc;
@@ -2238,7 +2330,8 @@ static int32 elf_load_finish(elf_load_state_t *st)
     int32 id;
 
     rc = elf_stack_build(st->space, st->win_top, st->argv_start, st->argc,
-                         st->argv, st->aux, st->auxn, &sp, &execfn);
+                         st->argv, st->envn, st->envp,
+                         st->aux, st->auxn, &sp, &execfn);
     if(rc != ARKRTOS_ELF_OK)
     {
         return rc;
@@ -2321,7 +2414,8 @@ static int32 elf_load_finish(elf_load_state_t *st)
 *          没有解释器文件或解释器路径不合法时返回 ERR_INTERP，不半跑。
 */
 static int32 elf_load(uint32 space, const char *path, int32 argc,
-                      char *argv[], arkrtos_elf_info_t *p_info,
+                      char *argv[], int32 envn, char *envp[],
+                      arkrtos_elf_info_t *p_info,
                       uint32 start_task, unsigned long *p_tp)
 {
     uint8 hdr[ELF_EHDR_SIZE];
@@ -2338,7 +2432,9 @@ static int32 elf_load(uint32 space, const char *path, int32 argc,
     elf_aux_t aux[ARKRTOS_ELF_AUX_MAX];
     elf_load_state_t st;
     int32 rc;
+    int32 i;
     const char *const *pargv = (const char *const *)argv;
+    const char *const *penvp = (const char *const *)envp;
     const char *argv_auto[1];
     char interp_path[ARKRTOS_ELF_INTERP_PATH_MAX];
 #if (ARKRTOS_USE_DYNLOAD == 1)
@@ -2349,6 +2445,26 @@ static int32 elf_load(uint32 space, const char *path, int32 argc,
     if(rc != ARKRTOS_ELF_OK)
     {
         return rc;
+    }
+
+    /* 环境变量：数量/是否给了数组/每项非空，三条都在动窗口之前判。
+     * 0 个是合法输入，此时 penvp 允许为 0（与没有这一项时逐字节相同）。 */
+    if((envn < 0) || (envn > (int32)ARKRTOS_ELF_MAX_ENVS) ||
+       ((envn > 0) && (envp == 0)))
+    {
+        return ARKRTOS_ELF_ERR_PARAM;
+    }
+    /* 单项长度也在这里判：elf_build_stack 里那一条是同一条纪律的第二道
+     * 闸（防御纵深），但它在**段已经写进窗口之后**才跑到——真要在那里才
+     * 拒绝，调用者拿到的就是一个被覆盖掉一半的地址空间。参数错误必须可
+     * 返回，所以长度必须和 argc 的上限一样在动窗口之前判完。 */
+    for(i = 0; i < envn; i++)
+    {
+        if((penvp[i] == 0) ||
+           (elf_strlen(penvp[i]) >= ARKRTOS_ELF_MAX_ENV_LEN))
+        {
+            return ARKRTOS_ELF_ERR_PARAM;
+        }
     }
 
     rc = elf_window_layout(win_base, &win_top, &argv_start, &stack_bottom,
@@ -2419,6 +2535,8 @@ static int32 elf_load(uint32 space, const char *path, int32 argc,
     st.argv_start = argv_start;
     st.argc = argc;
     st.argv = pargv;
+    st.envn = envn;
+    st.envp = penvp;
     st.start_task = start_task;
     st.p_tp = p_tp;
 
@@ -2518,7 +2636,7 @@ int32 arkrtos_elf_exec_space(const char *path, int32 argc, char *argv[],
     (void)arkrtos_paging_space_activate(space);
 #endif
 
-    rc = elf_load(space, path, argc, argv, &info, 1u, 0);
+    rc = elf_load(space, path, argc, argv, 0, 0, &info, 1u, 0);
 
 #if (ARKRTOS_USE_PAGING == 1)
     (void)arkrtos_paging_space_activate(prev);
@@ -2915,6 +3033,7 @@ int32 arkrtos_elf_exec(const char *path, int32 argc, char *argv[])
 *          未动，旧镜像继续跑。
 */
 int32 arkrtos_elf_exec_replace(const char *path, int32 argc, char *argv[],
+                               int32 envn, char *envp[],
                                arkrtos_elf_info_t *p_info,
                                unsigned long *p_tp)
 {
@@ -2957,7 +3076,7 @@ int32 arkrtos_elf_exec_replace(const char *path, int32 argc, char *argv[],
     info.exit_by_signal = 0u;
 #endif
 
-    rc = elf_load(space, path, argc, argv, &info, 0u, &tp);
+    rc = elf_load(space, path, argc, argv, envn, envp, &info, 0u, &tp);
     if(rc != ARKRTOS_ELF_OK)
     {
         return rc;

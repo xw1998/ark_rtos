@@ -9,17 +9,18 @@
 
 ## 1. The one-line conclusion
 
-**A statically linked distribution binary now runs to completion (2026-11-20, under
-QEMU); a dynamically linked one does not.** The latter is not "one more missing
-feature". This page is now a **ledger + an instrument + a first real readout**: the
-ledger and the probe are unchanged, and the new §5.3 is the first time a binary
-**not built on Ark** went from load to exit in one piece.
+**A statically linked distribution binary ran to completion on 2026-11-20; a
+dynamically linked one followed on 2026-12-06** (both under QEMU LA64). What runs is
+a `hello` from the LoongArch glibc toolchain: the static one is 623 728 B (§5.3); the
+dynamic one has `PT_INTERP=/lib64/ld.so.1` + `DT_NEEDED libc.so.6` and uses glibc
+2.28's **real** `ld.so.1` and `libc.so.6`, not a self-written loader. Criteria and
+readings: [Real Linux dynamic linking](真实Linux动态链接-范围与分期.md) §3 (P3) and
+[QEMU emulator port](QEMU模拟器移植与验证.md) §29.
 
-What runs is a **static** `hello` from the LoongArch glibc toolchain (623 728 B,
-`printf` + `fflush` + `write(1,...)` + `return 3`); readings are in §5.3.
-**Dynamic linking still does not work**: the glibc `ld.so` behind `PT_INTERP` needs
-a whole user-space dynamic loader plus a libc compatibility surface, which is a
-project-level effort (§7 explains why it is not on the work list).
+**This is not "distribution programs run now"**: only one minimal
+`printf` + `write` + `return 3` program was verified; `dlopen`, `locale`, `pthread`
+and `malloc` have no fixture readings, it is QEMU only, and real musl dynamic has no
+toolchain yet.
 
 The difference is not size, it is **what the binary asks the kernel for**: which
 virtual address it wants, whether it has `PT_TLS`, whether its dynamic section
@@ -544,6 +545,18 @@ symbol versions). It proves the kernel-side Linux convention and the relocation
 path work; it does **not** prove glibc compatibility. The two must not be read
 as the same thing.
 
+**Update 2026-12-06: this is still "not done", but the conclusion changed from
+"cannot be done" to "does not need to be done".** The three points above are about
+*writing our own `ld.so` to serve glibc*; what happens now is the other route: the
+kernel loads **glibc's own `ld.so`** by the Linux convention and jumps to its entry,
+so relocations, symbol versions, `rseq` and TLS are all done by glibc, and the kernel
+only provides the calls it asks for (`mmap`, `mprotect`, `brk`, `fstat`, ...). A real
+glibc 2.28 dynamic `hello` now runs to completion under QEMU LA64 (four criteria plus
+the reverse check; see [Real Linux dynamic linking](真实Linux动态链接-范围与分期.md) §3 P3).
+The price is that the kernel-side ABI must be honoured as Linux defines it: `MAP_FIXED`,
+file mapping and `mprotect` accounting cannot be faked - faking one brings back a
+single errno sentence.
+
 ---
 
 ## 8. Per-number histogram (`ARKRTOS_USE_LINUX_ABI_SYSSTAT`)
@@ -587,6 +600,44 @@ B5b; the earlier `getrandom`(278) sample became a real syscall in B4 and now
 answers `-EFAULT` for a null buffer — because none of the
 previous 13 checks ever hit an unimplemented number, so "unknown numbers get
 counted" was unproven.
+
+### 8.1 Failure look-back ring (same switch, 2026-12-06)
+
+The histogram answers "what was called"; the ring answers "why it failed". When a real
+binary stalls, glibc prints one errno sentence (e.g. `libc.so.6: failed to map segment
+from shared object`), and without the return value and arguments there is nothing to go
+on. The ring keeps the last 8 calls whose number was implemented but whose handler
+returned a negative value - `nr`, `ret`, `a0..a2` - and `lxstat` reads them out:
+
+```
+ark> lxstat
+lxstat: handled=9 enosys=0 other=4 mprotect=1
+...
+fail: last 4 of 4 negative returns (oldest first)
+  nr  48 faccessat  ret -2  arg ffffff9c 2011c590 00000004
+  nr  56 openat     ret -2  arg ffffff9c 203fabb0 00080000
+  nr  79 newfstatat ret -2  arg ffffff9c 203fabb0 203fac50
+  nr 222 mmap       ret -38 arg 202ba000 00008000 00000003
+```
+
+Those four lines are raw evidence from running a real glibc 2.28 `ld.so.1` under QEMU on
+2026-12-06 (the run before file mapping plus `MAP_FIXED` was fixed): the first three `-2` are `ENOENT` (normal probing of `/etc/ld.so.cache` and the
+library search path); the last one, `nr 222 ret -38`, was the blocker - file mapping plus
+`MAP_FIXED` was not implemented yet. Fix and readings: [Linux ABI](Linux可执行文件兼容-系统调用ABI.en.md)
+section 8.5b. **Without this line, all that is left is `exit code 127` and one errno sentence.**
+
+Three rules:
+
+- **Negative returns only**: successful calls do not enter the ring (the 8 slots would
+  otherwise be flushed by `write`/`brk`). Unknown numbers take the other path - they show
+  up in the histogram's `enosys`/`overflow` and are also recorded once as `0xFFFFFFFF`, so
+  "we do not know this number" can be matched to a `ret` as well.
+- **Ring with overwrite, never silently dropped**: `fail_slots()` is how many are present
+  (<= 8), `fail_count()` is the monotonic total; if they differ the ring has wrapped and
+  `lxstat` prints `last N of M`.
+- **Oldest first**: `fail(0)` is the oldest still present. The host test exercises a full
+  wrap: 12 failures => `slots=8`, `count=12`, oldest `fd=102`, newest `fd=109` - asserted,
+  not eyeballed.
 
 ---
 
@@ -656,8 +707,12 @@ check compiles to 2736 B of text instead of 2792 B. Kernel side 0 B,
 
 ## 10. Boundaries and what is not done
 
-1. **Dynamically linked** stock binaries still do not run (`PT_INTERP` + glibc
-   `ld.so` is a project-level effort). The static path runs, see §5.3.
+1. ~~**Dynamically linked** stock binaries still do not run~~ - **they run since
+   2026-12-06** (QEMU LA64, real glibc 2.28 `ld.so.1` + `libc.so.6`, four criteria
+   plus a reverse check; [Real Linux dynamic linking](真实Linux动态链接-范围与分期.md) §3 P3).
+   The static path has run since 2026-11-20, see §5.3. **Still not done**: real musl
+   dynamic (no toolchain), real hardware, and the `dlopen`/`locale`/`pthread` surfaces
+   of libc that have no fixture readings.
 2. Storage, address width and FPU context are all passed now: 4 MiB volume (§5.1 in
    the Chinese page), 64-bit address width (2026-11-20), `EUEN.FPE` + a 528-byte
    frame (§5.3). **The real static hello has run inside the wide window.** Still
@@ -670,8 +725,10 @@ check compiles to 2736 B of text instead of 2792 B. Kernel side 0 B,
    `RELRO=True` field is descriptive, not a blocker.
 5. The sysroot search covers 7 conventional subdirectories to depth 3; a
    `RUNPATH=$ORIGIN/../lib` from a distribution image is not resolved.
-6. No compatibility testing against a real `ld.so`, and no experiment aimed at
-   satisfying glibc's contract (§7 explains why that is not a work item).
+6. ~~No compatibility testing against a real `ld.so`~~ - **there is since
+   2026-12-06**: a real glibc 2.28 `ld.so.1` + `libc.so.6` + `hello` runs under QEMU
+   LA64, with the reverse check that removing `libc.so.6` must fail explicitly (§7
+   explains the difference between that and writing our own `ld.so` for glibc).
 
 **Done (2026-11-20)**: the loader chain works in **64-bit addresses** and the window
 VA is decoupled from physical frames (the `WIN_VA=` build knob). Wide-window QEMU

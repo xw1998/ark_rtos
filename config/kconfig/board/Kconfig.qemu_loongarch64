@@ -198,17 +198,18 @@ config ARKRTOS_QEMU_APP_BASE
 
 config ARKRTOS_QEMU_APP_SIZE
 	int "PLV3 probe window size in bytes"
-	default 2097152
+	default 4194304
 
 config ARKRTOS_QEMU_APP_UART
 	hex "App-visible UART alias address"
-	default 0x022021E0
+	default 0x024021E0
 	help
 	  App 的 UART 是同页 VA 别名：一页 4 KB 的 PLV3 条目把本页内 0x1E0
-	  偏移映射到 PA 0x1FE001E0。取 0x02202000 而不是 0x02200000 的原因：
-	  STLB 的组号是 (VA >> 13) & 0xFF，0x02200000 与内核 UART
-	  0x1FE00000 算出来是同一组，两条 4 KB 条目挤在一组里靠随机路号
-	  分家（1/8 概率互相覆盖）。挪一页就换到另一组。
+	  偏移映射到 PA 0x1FE001E0。别名必须落在 App 窗口之外（窗口是
+	  [APP_BASE, APP_BASE + APP_SIZE)），且与内核 UART 不同 STLB 组：
+	  组号是 (VA >> 13) & 0xFF，内核 UART 0x1FE00000 是组 0x00，
+	  这里取 0x02402000（组 0x01）—— 2 MB 窗口时代它在窗口上方一页，
+	  窗口扩到 4 MB 后跟着挪到窗口顶端之外。
 
 config ARKRTOS_PAGING_APPS_MAX
 	int "Number of user address spaces (fixed frames)"
@@ -221,16 +222,18 @@ config ARKRTOS_QEMU_FRAME_BASE
 	hex "4 KB frame pool base"
 	default 0x04000000
 	help
-	  避开 App 区 0x02000000~0x02400000、内核 0~0x00C00000，以及
+	  避开 App 区 0x02000000~0x02800000、内核 0~0x00C00000，以及
 	  pmap test 用的 0x03000000 测试 VA。8 MB 对齐（满足 PS=22 条目要求
-	  的 2^(22+1) = 8 MB 对齐），port 会给它单独补一条恒等映射。
+	  的 2^(22+1) = 8 MB 对齐），port 会给它补两条恒等映射（16 MB）。
 
 config ARKRTOS_QEMU_FRAME_COUNT
 	int "4 KB frames in the pool"
-	default 2048
+	default 4096
 	help
-	  2048 帧正好是 ARKRTOS_USE_PAGING_FRAMES 的编译期上限，位图就是
-	  64 个 uint32。
+	  4096 帧正好是 ARKRTOS_USE_PAGING_FRAMES 的编译期上限，位图就是
+	  128 个 uint32。取 16 MB 而不是 8 MB：4 MB 窗口每个地址空间整块
+	  要 1024 帧，两个空间就是 2048 帧，池子若不翻倍 fork 的 COW 一帧
+	  也拿不到。
 
 endmenu
 

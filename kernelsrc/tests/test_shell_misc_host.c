@@ -390,6 +390,31 @@ uint32 arkrtos_linux_abi_nr_slot(uint32 idx, uint32 *p_nr)
     return g_lx_slot_hits[idx];
 }
 
+/* 失败回看环（U-21 起）：与直方图同档、同样在这里打桩。三个口要一起提供，
+ * 否则只编 shell_misc.c 的那一刻会缺符号（链接期才发现，不在编译期）。 */
+static uint32 g_lx_fail_slots;
+static uint32 g_lx_fail_count;
+static uint32 g_lx_fail_valid;
+static uint32 g_lx_fail_nr[4];
+static int32  g_lx_fail_ret[4];
+static uint32 g_lx_fail_arg[4][3];
+
+uint32 arkrtos_linux_abi_fail_slots(void) { return g_lx_fail_slots; }
+uint32 arkrtos_linux_abi_fail_count(void) { return g_lx_fail_count; }
+
+uint32 arkrtos_linux_abi_fail(uint32 idx, uint32 *p_nr, int32 *p_ret, uint32 *p_arg)
+{
+    if (idx >= g_lx_fail_slots || idx >= g_lx_fail_valid) {
+        return 0u;
+    }
+    *p_nr  = g_lx_fail_nr[idx];
+    *p_ret = g_lx_fail_ret[idx];
+    p_arg[0] = g_lx_fail_arg[idx][0];
+    p_arg[1] = g_lx_fail_arg[idx][1];
+    p_arg[2] = g_lx_fail_arg[idx][2];
+    return 1u;
+}
+
 /* ------------------------------------------------------------ helpers */
 
 static int call1(int (*fn)(int, char **), const char *arg)
@@ -981,6 +1006,39 @@ static void test_lxstat(void)
     CK(out_has("nr 222 mmap"));
     CK(out_has("(+5 calls on numbers past the 3-slot table)"));
 
+    /* 失败回看环：谁返回了负值、返回了什么、拿的是什么实参。真实二进制
+     * 卡住时 glibc 只给一句 errno 文案，这四样才是能对上的证据。 */
+    g_lx_fail_count = 2u;
+    g_lx_fail_slots = 2u;
+    g_lx_fail_valid = 2u;
+    g_lx_fail_nr[0] = 222u;     /* mmap */
+    g_lx_fail_ret[0] = -38;
+    g_lx_fail_arg[0][0] = 0x202ba000u;
+    g_lx_fail_arg[0][1] = 0x8000u;
+    g_lx_fail_arg[0][2] = 3u;
+    g_lx_fail_nr[1] = 999u;     /* 名字表里没有 => "?" */
+    g_lx_fail_ret[1] = -2;
+    g_lx_fail_arg[1][0] = 1u;
+    g_lx_fail_arg[1][1] = 0x40u;
+    g_lx_fail_arg[1][2] = 0u;
+
+    cap_reset();
+    CK_I(call1(cmd_lxstat, "lxstat"), 0);
+    CK(out_has("fail: last 2 of 2 negative returns (oldest first)"));
+    CK(out_has("nr 222 mmap"));
+    CK(out_has("ret -38 arg 202ba000 00008000 00000003"));
+    CK(out_has("nr 999 ?"));
+    CK(out_has("ret -2 arg 00000001 00000040 00000000"));
+
+    /* 环报 3 条、但第 2 条读不出来：只打能读到的，且不越界读完 */
+    g_lx_fail_slots = 3u;
+    g_lx_fail_valid = 1u;
+    cap_reset();
+    CK_I(call1(cmd_lxstat, "lxstat"), 0);
+    CK(out_has("fail: last 3 of 2"));
+    CK(out_has("nr 222 mmap"));
+    CK(!out_has("ret -2"));
+
     /* 一个号都没见过：只打计数，并明确说没有读数的原因 */
     g_lx_slots = 0u;
     g_lx_overflow = 0u;
@@ -989,12 +1047,14 @@ static void test_lxstat(void)
     CK(out_has("no Linux syscall seen since the last exec"));
     CK(!out_has("nr "));
 
-    /* 有槽但没有溢出：不打那一行 */
+    /* 有槽但没有溢出、也没有失败记录：那两段都不打 */
     g_lx_slots = 1u;
+    g_lx_fail_count = 0u;
     cap_reset();
     CK_I(call1(cmd_lxstat, "lxstat"), 0);
     CK(out_has("nr  56 openat"));
     CK(!out_has("past the"));
+    CK(!out_has("fail:"));
 }
 
 int main(void)

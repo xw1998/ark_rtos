@@ -68,6 +68,11 @@ int main(void)
     {
         fails++;
     }
+    if(arkrtos_linux_abi_fail_slots() != 0u || arkrtos_linux_abi_fail_count() != 0u ||
+       arkrtos_linux_abi_fail(0u, (uint32 *)0, (int32 *)0, (uint32 *)0) != 0u)
+    {
+        fails++;
+    }
     arkrtos_linux_abi_reset();
 
     if(fails != 0)
@@ -1394,8 +1399,11 @@ static int32 g_exec_rc;
 static int32 g_exec_argc;
 static char  g_exec_path[64];
 static char  g_exec_argv1[64];
+static int32 g_exec_envc;
+static char  g_exec_env1[64];
 
 int32 arkrtos_elf_exec_replace(const char *path, int32 argc, char *argv[],
+                               int32 envn, char *envp[],
                                arkrtos_elf_info_t *p_info,
                                unsigned long *p_tp)
 {
@@ -1408,6 +1416,18 @@ int32 arkrtos_elf_exec_replace(const char *path, int32 argc, char *argv[],
     memcpy(g_exec_path, path, n);
     g_exec_path[n] = 0;
     g_exec_argc = argc;
+    g_exec_envc = envn;
+    g_exec_env1[0] = 0;
+    if((envn > 0) && (envp != 0) && (envp[0] != 0))
+    {
+        n = strlen(envp[0]);
+        if(n >= sizeof(g_exec_env1))
+        {
+            n = sizeof(g_exec_env1) - 1u;
+        }
+        memcpy(g_exec_env1, envp[0], n);
+        g_exec_env1[n] = 0;
+    }
     if(argc > 0)
     {
         n = strlen(argv[0]);
@@ -1654,6 +1674,48 @@ static void t_entry(t_ctx *c)
     }
     ck_u(arkrtos_linux_abi_nr_slots(), 16u, "直方图槽数上限 16");
     ck_u(arkrtos_linux_abi_nr_overflow(), 2u, "超出的号计进 overflow");
+
+    /* 失败回看环：只记负返回，按时间顺序，绕圈时保留最近 8 条。
+     * 判据是「号 + 返回值 + a0..a2」四样都读得出来 —— 真实二进制卡住时
+     * glibc 只给一句 errno 文案，这四样才是能对上的证据。 */
+    fresh(c);
+    {
+        uint32 nr = 0u;
+        int32  ret = 0;
+        uint32 arg[3];
+
+        (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+        ck_u(arkrtos_linux_abi_fail_count(), 0u, "成功调用不进失败环");
+        (void)call(c, T_NR_CLOSE, 99UL, 0UL, 0UL, 0UL);
+        ck_u(arkrtos_linux_abi_fail_count(), 1u, "负返回进环");
+        ck_u(arkrtos_linux_abi_fail_slots(), 1u, "环里有一条");
+        ck(arkrtos_linux_abi_fail(0u, &nr, &ret, arg) == 1u, "第 0 条可读");
+        ck_u(nr, T_NR_CLOSE, "环里记的是系统调用号");
+        ck(ret == -T_EBADF, "环里记的是返回值");
+        ck_u(arg[0], 99u, "环里记了 a0（fd）");
+        ck_u(arkrtos_linux_abi_fail(1u, &nr, &ret, arg), 0u, "越界条目返回 0");
+        ck_u(arkrtos_linux_abi_fail(0u, (uint32 *)0, (int32 *)0, (uint32 *)0),
+             1u, "允许三个出参全空");
+
+        /* 不认识的号也进环（记 0xFFFFFFFF：号本身就是不认识的）。 */
+        (void)call(c, 300u, 0UL, 0UL, 0UL, 0UL);
+        ck_u(arkrtos_linux_abi_fail_count(), 2u, "未知号也进环");
+        (void)arkrtos_linux_abi_fail(1u, &nr, &ret, arg);
+        ck_u(nr, 0xFFFFFFFFu, "未知号在环里记成 0xFFFFFFFF");
+        ck(ret == -T_ENOSYS, "未知号的返回值是 -ENOSYS");
+
+        /* 绕圈：再打 10 次坏 fd，环里永远只有最近 8 条，最老的是第 3 条。 */
+        for(i = 0u; i < 10u; i++)
+        {
+            (void)call(c, T_NR_CLOSE, 100UL + i, 0UL, 0UL, 0UL);
+        }
+        ck_u(arkrtos_linux_abi_fail_slots(), 8u, "环绕圈后只剩 8 条");
+        ck_u(arkrtos_linux_abi_fail_count(), 12u, "累计次数不因绕圈而丢");
+        (void)arkrtos_linux_abi_fail(7u, &nr, &ret, arg);
+        ck_u(arg[0], 109u, "最后一条是最新那次（fd 109）");
+        (void)arkrtos_linux_abi_fail(0u, &nr, &ret, arg);
+        ck_u(arg[0], 102u, "最老一条是 8 条之前的那个（fd 102）");
+    }
 }
 
 /* 分组 2：exit / exit_group */
@@ -3177,10 +3239,19 @@ static void t_mem(t_ctx *c)
         ck_u(c->ret, aligned + 0x1000UL, "mmap 推进了堆游标");
     }
 
-    /* 越界：从当前游标到窗口顶放不下 */
-    (void)call(c, T_NR_MMAP, 0UL, 0x100000UL, 0UL,
-               (unsigned long)(T_MAP_PRIVATE | T_MAP_ANONYMOUS));
-    ck_ret(c, -T_ENOMEM, "mmap 放不下回 -ENOMEM");
+    /* 越界：从当前游标到窗口顶放不下。长度按窗口几何算，不写死 1 MB ——
+     * 窗口从 2 MB 扩到 4 MB 之后，写死的长度就不再越界了（那就是一条会
+     * 随几何静默失效的断言）。 */
+    {
+        unsigned long cur;
+
+        (void)call(c, T_NR_BRK, 0UL, 0UL, 0UL, 0UL);
+        cur = (c->ret + 4095UL) & ~4095UL;
+        (void)call(c, T_NR_MMAP, 0UL,
+                   (unsigned long)(limit - cur) + 0x1000UL, 0UL,
+                   (unsigned long)(T_MAP_PRIVATE | T_MAP_ANONYMOUS));
+        ck_ret(c, -T_ENOMEM, "mmap 放不下回 -ENOMEM");
+    }
 
     /* 32 位加法回绕：len 大到 start + len 绕回低地址，必须仍然回 -ENOMEM */
     (void)call(c, T_NR_MMAP, 0UL, 0xFDE21000UL, 0UL,
@@ -3269,9 +3340,20 @@ static void t_mapfixed(t_ctx *c)
                (unsigned long)(T_MAP_PRIVATE | T_MAP_SHARED |
                                T_MAP_ANONYMOUS | T_MAP_FIXED));
     ck_ret(c, -T_ENOSYS, "MAP_FIXED + MAP_SHARED 回 -ENOSYS");
+    /* 文件映射 + MAP_FIXED：在文件映射档里**不再**是 -ENOSYS（glibc 的
+     * _dl_map_segments 就是用这一种把后续 LOAD 段钉在 l_addr + vaddr 上）。
+     * 这里用一个不存在的 fd 探到它确实走的是文件映射路径 —— 参数校验的
+     * 顺序与返回码由下面 t_filemap 那一组正着验。 */
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    (void)call6(c, T_NR_MMAP, base + 0x7000UL, 0x1000UL,
+                (unsigned long)T_PROT_READ,
+                (unsigned long)(T_MAP_PRIVATE | T_MAP_FIXED), 99UL, 0UL);
+    ck_ret(c, -T_EBADF, "MAP_FIXED + 文件映射走文件路径（坏 fd ⇒ -EBADF）");
+#else
     (void)call(c, T_NR_MMAP, base + 0x7000UL, 0x1000UL, 0UL,
                (unsigned long)(T_MAP_PRIVATE | T_MAP_FIXED));
-    ck_ret(c, -T_ENOSYS, "MAP_FIXED + 文件映射回 -ENOSYS");
+    ck_ret(c, -T_ENOSYS, "MAP_FIXED + 文件映射回 -ENOSYS（无文件映射档）");
+#endif
 }
 #endif /* ARKRTOS_USE_PAGING_DEMAND == 1 */
 
@@ -3444,6 +3526,40 @@ static void t_filemap(t_ctx *c)
         (void)call(c, T_NR_WRITE, (unsigned long)wfd, u_ptr(T_DATA_OFF), 4UL, 0UL);
         ck_ret(c, -T_ENOSYS, "普通文件 write 回 -ENOSYS（内容只走映射写回）");
     }
+
+    /* 10) 文件映射 + MAP_FIXED：glibc 的 _dl_map_segments 先 mmap 第一段，
+     *     其余段用 MAP_FIXED 钉在 l_addr + vaddr 上。这一档必须装到请求的
+     *     地址、内容正确、堆游标推到段尾；装不进去就如实拒绝。 */
+    (void)call6(c, T_NR_MMAP, base + 0x9000UL, 0x1000UL,
+                (unsigned long)T_PROT_READ,
+                (unsigned long)(T_MAP_PRIVATE | T_MAP_FIXED),
+                (unsigned long)fd, 0UL);
+    {
+        uint32 off = (uint32)((base + 0x9000UL) - U_BASE);
+
+        ck_u(c->ret, base + 0x9000UL, "文件 MAP_FIXED 返回的就是请求的那个地址");
+        ck_u(u_get8(off + 1u), 'B', "钉住的地址上就是文件内容（第 2 字节）");
+        ck_u(u_get8(off + 299u), 'A' + (299u % 26u), "钉住段 EOF 前最后一字节正确");
+        ck_u(u_get8(off + 300u), 0u, "钉住段 EOF 之后清零");
+    }
+    (void)call(c, T_NR_BRK, 0UL, 0UL, 0UL, 0UL);
+    ck(c->ret >= (base + 0xA000UL), "文件 MAP_FIXED 之后堆游标在段尾之后");
+
+    (void)call6(c, T_NR_MMAP, base + 0x9001UL, 0x1000UL,
+                (unsigned long)T_PROT_READ,
+                (unsigned long)(T_MAP_PRIVATE | T_MAP_FIXED),
+                (unsigned long)fd, 0UL);
+    ck_ret(c, -T_EINVAL, "文件 MAP_FIXED 未页对齐回 -EINVAL");
+    (void)call6(c, T_NR_MMAP, U_BASE + 0x1000UL, 0x1000UL,
+                (unsigned long)T_PROT_READ,
+                (unsigned long)(T_MAP_PRIVATE | T_MAP_FIXED),
+                (unsigned long)fd, 0UL);
+    ck_ret(c, -T_EINVAL, "文件 MAP_FIXED 落在堆窗口之下回 -EINVAL（不覆盖程序映像）");
+    (void)call6(c, T_NR_MMAP, base + 0x9000UL, 0x1000UL,
+                (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                (unsigned long)(T_MAP_SHARED | T_MAP_FIXED),
+                (unsigned long)fdrd, 0UL);
+    ck_ret(c, -T_ENOSYS, "共享 + MAP_FIXED 仍如实 -ENOSYS（写回与覆盖叠加未验证）");
 }
 #endif /* ARKRTOS_USE_PAGING_FILEMAP == 1 */
 
@@ -3509,9 +3625,19 @@ static void t_filemap_edge(t_ctx *c)
     (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
     fda = (int32)c->ret;
     ck(fda > 0, "越窗测试先拿到只读句柄");
-    (void)call6(c, T_NR_MMAP, 0UL, 0x180000UL, (unsigned long)T_PROT_READ,
-                (unsigned long)T_MAP_PRIVATE, (unsigned long)fda, 0UL);
-    ck_ret(c, -T_ENOMEM, "映射长度越过堆窗口回 -ENOMEM");
+    {
+        /* 长度按窗口几何算：窗口 2 MB→4 MB 之后，写死的 0x180000 不再越界。 */
+        unsigned long cur;
+
+        (void)call(c, T_NR_BRK, 0UL, 0UL, 0UL, 0UL);
+        cur = (c->ret + 4095UL) & ~4095UL;
+        (void)call6(c, T_NR_MMAP, 0UL,
+                    (unsigned long)(U_BASE + (unsigned long)U_SIZE -
+                                    (128UL * 1024UL) - cur) + 0x1000UL,
+                    (unsigned long)T_PROT_READ,
+                    (unsigned long)T_MAP_PRIVATE, (unsigned long)fda, 0UL);
+        ck_ret(c, -T_ENOMEM, "映射长度越过堆窗口回 -ENOMEM");
+    }
 
     /* --- 3) 管道 fd 不能当文件映射 --- */
     fresh(c);
@@ -4070,6 +4196,30 @@ static void t_execve(t_ctx *c)
     (void)call(c, T_NR_EXECVE, u_ptr(T_PATH_OFF), u_ptr(T_ARGV_OFF), 0UL, 0UL);
     ck_ret(c, -T_E2BIG, "execve argc 超过 16 回 -E2BIG");
 
+    /* envp 与 argv 同一套上限：17 条合法环境串也必须回 -E2BIG，且不许
+     * 只看第一条就放行。 */
+    memset(raw, 0, sizeof(raw));
+    for(i = 0u; i < 17u; i++)
+    {
+        ptr8[i] = (unsigned long long)u_ptr(T_STR_OFF);
+        memcpy(&raw[8u * i], &ptr8[i], 8u);
+    }
+    u_put(T_ARGV_OFF + 64u, raw, 8u * 17u);
+    (void)call(c, T_NR_EXECVE, u_ptr(T_PATH_OFF), 0UL,
+               u_ptr(T_ARGV_OFF + 64u), 0UL);
+    ck_ret(c, -T_E2BIG, "execve envp 超过 16 条回 -E2BIG");
+
+    /* envp 数组本身读不到、或元素指向读不到的地址，都是 -EFAULT。 */
+    (void)call(c, T_NR_EXECVE, u_ptr(T_PATH_OFF), 0UL, 0x100UL, 0UL);
+    ck_ret(c, -T_EFAULT, "execve envp 指针非法 -EFAULT");
+    memset(raw, 0, sizeof(raw));
+    ptr8[0] = (unsigned long long)0x100UL;
+    memcpy(raw, ptr8, 8u);
+    u_put(T_ARGV_OFF + 64u, raw, 8u);
+    (void)call(c, T_NR_EXECVE, u_ptr(T_PATH_OFF), 0UL,
+               u_ptr(T_ARGV_OFF + 64u), 0UL);
+    ck_ret(c, -T_EFAULT, "execve envp[0] 非法 -EFAULT");
+
     /* 装载器错误码到 errno 的映射 */
     {
         static const struct
@@ -4115,9 +4265,26 @@ static void t_execve(t_ctx *c)
     memcpy(raw, ptr8, 8u * 3u);
     u_put(T_ARGV_OFF, raw, 8u * 3u);
 
+    /* envp 也是 execve 的数据面：真 ld.so 靠 PATH / LD_* 这些串工作，
+     * 内核不解释它们，但必须原样地拷进内核再交给装载器（旧镜像一被覆盖
+     * 用户内存就没了）。 */
+    u_put_str(T_STR_OFF + 128u, "PATH=/bin");
+    u_put_str(T_STR_OFF + 192u, "LD_LIBRARY_PATH=/lib");
+    memset(raw, 0, sizeof(raw));
+    ptr8[0] = (unsigned long long)u_ptr(T_STR_OFF + 128u);
+    ptr8[1] = (unsigned long long)u_ptr(T_STR_OFF + 192u);
+    ptr8[2] = 0u;
+    memcpy(raw, ptr8, 8u * 3u);
+    u_put(T_ARGV_OFF + 64u, raw, 8u * 3u);
+
     c->exec_frame_rc = 0;
-    ck(call(c, T_NR_EXECVE, u_ptr(T_PATH_OFF), u_ptr(T_ARGV_OFF), 0UL, 0UL) == 1,
+    g_exec_envc = -1;
+    g_exec_env1[0] = 0;
+    ck(call(c, T_NR_EXECVE, u_ptr(T_PATH_OFF), u_ptr(T_ARGV_OFF),
+            u_ptr(T_ARGV_OFF + 64u), 0UL) == 1,
        "execve 成功也返回 1（已处理）");
+    ck(g_exec_envc == 2, "execve 把两个环境变量交给装载器");
+    ck(strcmp(g_exec_env1, "PATH=/bin") == 0, "环境串已先落进内核");
     ck(c->ret_written == 0, "execve 成功不写返回值（Linux 语义：不返回）");
     ck(strcmp(g_exec_path, "/bin/prog") == 0, "execve 把路径交给装载器");
     ck(g_exec_argc == 2, "execve 把两个参数交给装载器");
@@ -4172,8 +4339,10 @@ static void t_reset(t_ctx *c)
     m = u_get32(T_OLDMSK_OFF);
     ck_u(m, 0u, "reset 清掉屏蔽字");
 
-    /* stat 计数器不在 reset 的清理范围里（它是累计读数） */
-    ck(arkrtos_linux_abi_stat(0u) >= s0, "reset 不清 stat 计数器");
+    /* stat 计数器按「本轮」清：exec 换镜像之后，上一轮的读数不该混进来
+     * （否则 lxstat 会把上一个程序的号算到这一个程序头上）。上面那条 kill
+     * 之前攒下的 s0 必须已经不在，只剩这一轮 openat + getpid 两条。 */
+    ck(arkrtos_linux_abi_stat(0u) < s0, "reset 清掉上一轮的 stat 计数器");
 }
 
 /* 分组 13：任务退出钩子，以及「可重启系统调用」的端口降级约定

@@ -599,8 +599,19 @@ int32 arkrtos_port_send_ipi(uint32 cpu)
 #define LA_PG_WIN_PAGES      ((uint32)(ARKRTOS_QEMU_APP_SIZE / 0x1000u))
 #define LA_PG_WIN_ENTRIES    ((uint32)(LA_PG_WIN_PAGES / 2u))
 #define LA_PG_WIN_WAY        0u
+/* 一条 STLB way 的 256 组恰好铺 256 个 8 KB 对 = 2 MB：
+ * 窗口比 2 MB 大就要多占 way（见 LA_PG_PAIR_INDEX）。
+ * way 6/7 留给两条 UART 页，所以窗口最大 6 条 way = 12 MB。 */
+#define LA_PG_WIN_WAYS_N     (((ARKRTOS_QEMU_APP_SIZE) + 0x1FFFFFu) / 0x200000u)
+#define LA_PG_WIN_WAYS       ((uint32)LA_PG_WIN_WAYS_N)
 #define LA_PG_KUART_WAY      7u
 #define LA_PG_AUART_WAY      6u
+#if ((ARKRTOS_QEMU_APP_SIZE % 0x200000u) != 0u)
+#error "窗口 VA 大小必须是 2 MB 的整数倍（一条 STLB way 恰好 2 MB）"
+#endif
+#if (LA_PG_WIN_WAYS_N > 6u)
+#error "窗口最多占 6 条 STLB way（way 6/7 留给两条 UART 页）"
+#endif
 
 /* 页级窗口的组合合法性：它只能长在「分页 + 帧池」之上，缺一个就直接
  * 编不过 —— 那种档跑起来的表现是「窗口一半映射、一半 refill」，最难查。 */
@@ -1132,6 +1143,13 @@ static void la_mmu_fill_static(void)
     la_tlb_fill(ARKRTOS_QEMU_FRAME_BASE, 22u, LA_MTLB_INDEX + 11u,
                 LA_PTE_KERNEL(ARKRTOS_QEMU_FRAME_BASE),
                 LA_PTE_KERNEL(ARKRTOS_QEMU_FRAME_BASE + 0x400000u));
+#if ((ARKRTOS_QEMU_FRAME_COUNT) > 2048u)
+    /* 超过 8 MB 的帧池用第二条 PS=22 接着写（MTLB +14，
+     * +3..+10 动态 alias、+12/+13 UART 避开）。 */
+    la_tlb_fill(ARKRTOS_QEMU_FRAME_BASE + 0x800000u, 22u, LA_MTLB_INDEX + 14u,
+                LA_PTE_KERNEL(ARKRTOS_QEMU_FRAME_BASE + 0x800000u),
+                LA_PTE_KERNEL(ARKRTOS_QEMU_FRAME_BASE + 0xC00000u));
+#endif
 #endif
 
 }
@@ -1486,6 +1504,19 @@ static uint32 s_pg_app_space;       /* 当前装进 App 窗口的空间号 */
 #define LA_PG_DYN_G               (0UL)
 #endif
 
+/* 窗口第 i 对的 STLB 路号与条目索引。
+ * 一条 way 只能放 256 对： i >> 8 就是跨第几条 way。
+ * 注意：ASID 档下每个空间只有一条 way，
+ * 所以那一档不允许窗口超过 2 MB：
+ * 多 way 窗口与每空间一条 way 的 ASID 布局冲突，不做半份。 */
+#define LA_PG_PAIR_WAY(space, idx) \
+    ((uint32)(LA_PG_WIN_WAY_OF(space)) + ((uint32)(idx) >> 8))
+#define LA_PG_PAIR_INDEX(space, va, idx) \
+    LA_STLB_INDEX((va), LA_PG_PAIR_WAY((space), (idx)))
+#if (ARKRTOS_USE_PAGING_ASID == 1) && ((ARKRTOS_QEMU_APP_SIZE) > 0x200000u)
+#error "ASID 档每空间只有一条 STLB way：窗口超过 2 MB 时不能开 ASID"
+#endif
+
 #if (ARKRTOS_USE_PAGING_PAGES == 1)
 /* 页级窗口下每个空间的帧基址：0 = 还没从帧池分配（池基址至少 0x04000000，
  * 所以 0 不会与任何合法帧冲突）。空间一旦拿到帧就不还 —— 空间回收仍欠，
@@ -1672,7 +1703,7 @@ static void la_pg_install_pair(uint32 space, uint32 idx, uint32 pa, uint32 writa
     la_pg_pair_pte(space, idx, pa, writable, &lo0, &lo1);
 
     la_tlb_inval_page(va);
-    la_tlb_write(va, 12u, LA_STLB_INDEX(va, LA_PG_WIN_WAY_OF(space)), lo0, lo1);
+    la_tlb_write(va, 12u, LA_PG_PAIR_INDEX(space, va, idx), lo0, lo1);
 
 #if (ARKRTOS_USE_PAGING_ASID == 1)
     (void)la_asid_swap(saved);
@@ -2112,7 +2143,7 @@ static void la_pg_install_space(uint32 space)
                 lo1 = LA_PTE_APP_RO(pa + 0x1000u);
             }
 #endif
-            la_tlb_write(va, 12u, LA_STLB_INDEX(va, LA_PG_WIN_WAY_OF(space)),
+            la_tlb_write(va, 12u, LA_PG_PAIR_INDEX(space, va, i),
                          lo0, lo1);
         }
     }
@@ -2123,7 +2154,7 @@ static void la_pg_install_space(uint32 space)
     {
         unsigned long va = LA_WIN_VA + (i * 0x2000u);
 
-        la_tlb_write(va, 12u, LA_STLB_INDEX(va, LA_PG_WIN_WAY_OF(space)),
+        la_tlb_write(va, 12u, LA_PG_PAIR_INDEX(space, va, i),
                      LA_PTE_APP(base + (i * 0x2000u)),
                      LA_PTE_APP(base + (i * 0x2000u) + 0x1000u));
     }
@@ -2149,7 +2180,7 @@ static uint32 la_pg_win_entry_ok(uint32 space, uint32 last)
     uint32 base = s_pg_space_base[space];
     uint32 idx  = (last != 0u) ? (LA_PG_WIN_ENTRIES - 1u) : 0u;
     unsigned long va  = LA_WIN_VA + ((unsigned long)idx * 0x2000u);
-    uint32 win  = LA_STLB_INDEX(va, LA_PG_WIN_WAY_OF(space));
+    uint32 win  = LA_PG_PAIR_INDEX(space, va, idx);
     unsigned long ehi = 0ul;
     unsigned long lo0 = 0ul;
     unsigned long lo1 = 0ul;
@@ -5161,8 +5192,8 @@ void arkrtos_port_paging_flush(uint32 base, uint32 size)
 #if ((ARKRTOS_QEMU_FRAME_BASE & 0x7FFFFFu) != 0u)
 #error "frame pool base must be 8 MB aligned (the PS=22 identity entry needs it)"
 #endif
-#if (ARKRTOS_QEMU_FRAME_COUNT == 0u) || (ARKRTOS_QEMU_FRAME_COUNT > 2048u)
-#error "frame pool must hold 1..2048 frames (8 MB, one PS=22 pair)"
+#if (ARKRTOS_QEMU_FRAME_COUNT == 0u) || (ARKRTOS_QEMU_FRAME_COUNT > 4096u)
+#error "frame pool must hold 1..4096 frames (16 MB = two PS=22 pairs)"
 #endif
 
 #define LA_FR_BIT_WORDS     ((ARKRTOS_QEMU_FRAME_COUNT + 31u) / 32u)

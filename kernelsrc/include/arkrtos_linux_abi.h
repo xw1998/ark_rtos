@@ -85,6 +85,32 @@ uint32 arkrtos_linux_abi_nr_slot(uint32 idx, uint32 *p_nr);
 * @brief 槽用满之后未记名的调用次数（不静默丢）
 */
 uint32 arkrtos_linux_abi_nr_overflow(void);
+/* 失败回看环：最近几次「号已实现、处理函数返回负值」的调用。
+ *
+ * 直方图回答「这个二进制调了什么」，环回答「它为什么失败」。真实发行版
+ * 二进制卡住时 glibc 只打印一句 errno 文案（"failed to map segment from
+ * shared object"），没有返回值与实参就只能靠猜；环把号、返回值与 a0..a2
+ * 留在内核里，`lxstat` 读出来就是能对得上的证据。 */
+
+/**
+* @brief 环里现有几条（<= 环长）
+*/
+uint32 arkrtos_linux_abi_fail_slots(void);
+
+/**
+* @brief 累计失败次数（单调，用来判断环有没有绕过圈）
+*/
+uint32 arkrtos_linux_abi_fail_count(void);
+
+/**
+* @brief 读环里第 idx 条（0 = 最老）
+* @param idx   下标
+* @param p_nr  出参：系统调用号（可为 NULL）
+* @param p_ret 出参：返回值（负数，可为 NULL）
+* @param p_arg 出参：a0..a2 三个实参（可为 NULL，指向 >=3 个 uint32）
+* @return 1 = 有效；0 = 越界
+*/
+uint32 arkrtos_linux_abi_fail(uint32 idx, uint32 *p_nr, int32 *p_ret, uint32 *p_arg);
 #endif /* ARKRTOS_LINUX_ABI_SYSSTAT */
 
 /**
@@ -130,6 +156,9 @@ uint32 arkrtos_linux_abi_rseq_preempt(void *p_frame);
 #define arkrtos_linux_abi_nr_slots()     (0u)
 #define arkrtos_linux_abi_nr_slot(i, p)  (0u)
 #define arkrtos_linux_abi_nr_overflow()  (0u)
+#define arkrtos_linux_abi_fail_slots()   (0u)
+#define arkrtos_linux_abi_fail_count()   (0u)
+#define arkrtos_linux_abi_fail(i, n, r, a) (0u)
 #define arkrtos_linux_abi_reset()        ((void)0)
 #define arkrtos_linux_abi_on_task_exit(id) ((void)0)
 #define arkrtos_linux_abi_rseq_preempt(f)  (0u)

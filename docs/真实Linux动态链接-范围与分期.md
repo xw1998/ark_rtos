@@ -105,6 +105,74 @@ TLS 的 `DTPMOD`/`DTPREL` 与 `tcbhead_t`/`dtv` 布局——那是**换一套用
 
 每一期的判据都是**读数**，不是「编得过」。
 
+### 复现步骤：从 sysroot 到 QEMU 读数（P1/P3 通用，2026-12-06 实测走通）
+
+这一节是「换一台机器照着敲就能复现」的最小序列，每一步都标了对应的坑。
+
+**1. 建镜像（动态档）**
+
+```sh
+make -f example/qemu_loongarch64/Makefile clean        # 会 rm -rf build/，连下面那个 probe 头也删掉
+mkdir -p build/qemu_loongarch64
+printf '#define ARKRTOS_ELF_INTERP_ROOT "/mnt/ram"\n' > build/qemu_loongarch64/interp_root_probe.h
+make -f example/qemu_loongarch64/Makefile -j8 WIN_VA=0x120000000 \
+     EXTRA_CFLAGS='-DARKRTOS_USE_DYNLOAD=1 -DARKRTOS_LINUX_ABI_SYSSTAT=1 \
+                   -DARKRTOS_USE_PAGING_FILEMAP=1 -DARKRTOS_USE_PAGING_DEMAND=1 \
+                   -include interp_root_probe.h'
+```
+
+- `interp_root_probe.h` 不是多余的一步：**MSYS 会改写引号里的路径**，
+  `-DARKRTOS_ELF_INTERP_ROOT=\"/mnt/ram\"` 到编译器手里已经是
+  `C:/Program Files/Git/mnt/ram`。把宏写进头文件、再用 `-include` 带进来，
+  路径只在 C 预处理器里展开，不经过命令行改写（`MSYS_NO_PATHCONV=1` 对这类改写无效）。
+  宿主链接脚本里的 `-Wl,-rpath,/mnt/ram`、`-Wl,--dynamic-linker=/lib64/ld.so.1`
+  同理，要走响应文件 `-Wl,@rpath.rsp` / `-Wl,@ldso.rsp`。
+- `ARKRTOS_USE_PAGING_FILEMAP=1` 会联动出 `PAGES=1 && DEMAND=1`（`features.h`），
+  文件映射（`mmap(PROT_*, MAP_PRIVATE, fd, off)`）才不会被 `-ENOSYS` 掉。
+- `ARKRTOS_LINUX_ABI_SYSSTAT=1` 是**诊断档**：8 槽按号直方图 + 8 条失败回看环
+  （号 / 返回值 / a0..a2），默认关时零体积。判据里的「零 `-ENOSYS`、`overflow=0`」
+  全靠它读——glibc 卡住时只给一句 errno 文案，这四样才是能对上的证据。
+
+**2. 宿主交叉编译真样本**
+
+用龙芯官方 sysroot 里的 `loongarch64-linux-gnu-gcc` 链接一个最小动态程序，
+`-Wl,@ldso.rsp`（内容 `--dynamic-linker=/lib64/ld.so.1`）、`-Wl,@rpath.rsp`
+（内容 `-rpath,/mnt/ram`）走响应文件绕开上面的改写；`readelf -d` 应看到
+`INTERP /lib64/ld.so.1`、`NEEDED libc.so.6`、`RPATH /mnt/ram`。
+装进内核的每个文件都要签名（`ARKRTOS_USE_EXEC_SIGN=1` 时 `exec` 校验）：
+
+```sh
+python tools/sign_payload.py sign hello_p3.elf --out signed/hello_p3.signed
+```
+
+尾部 32 字节 HMAC 不在任何段/节里，装载器看不见它，所以 20 464 B 的可执行文件
+签完是 20 496 B（实测值）。
+
+**3. 送进 QEMU 跑**
+
+`fs put` 是**设备侧**命令，宿主侧走 TCP chardev 的驱动是 `tools/realbin_run.py`：
+
+```sh
+python tools/realbin_run.py \
+  --pre "mkdir /mnt/ram/lib64" \
+  --put signed/hello_p3.signed:/hello_p3.elf \
+  --put signed/ld.so.1.signed:/lib64/ld.so.1 \
+  --put signed/libc.so.6.signed:/libc.so.6 \
+  --cmd "ls -l /mnt/ram" \
+  --cmd "exec /mnt/ram/hello_p3.elf" \
+  --cmd "lxstat" --wait 30
+```
+
+两个必须记住的事实：
+
+- **`--put` 的 guest 路径是卷内路径**（卷根 = VFS `/mnt/ram`）。写
+  `/mnt/ram/lib64/ld.so.1` 会得到 `/mnt/ram/mnt/ram/...`，所以 `--put` 里写
+  `/lib64/ld.so.1`，而 `--cmd`/`exec` 里写 `/mnt/ram/...`。
+- **`fs put` 约 1.5–2 KB/s**（256 B 一个分块、每块一个 ACK）。`ld.so.1` 153 280 B
+  + `libc.so.6` 1 571 240 B ⇒ 一次完整的 P3 约 **13 分钟**；而且 `drvblk.c` 的介质是
+  `.bss` 里的 4 MB RAM 数组（`s_ram_nor`），**每次 QEMU 重启都要重传**，不能复用。
+  所以 P3 的每一次跑都要先想清楚「这次要读哪几个读数」，不要靠反复重跑来试错。
+
 ### P0 范围与分期落纸（本轮，2026-12-06）
 
 - 产物：本页 + 口径修订（§〇.2 / §六 / 索引）。
@@ -125,6 +193,13 @@ TLS 的 `DTPMOD`/`DTPREL` 与 `tcbhead_t`/`dtv` 布局——那是**换一套用
 系统调用**，且 `lxstat` 里能看到它发的号（此时允许 `-ENOSYS`）。这条线证明
 「装进去了、跳对了、auxv 对」，**不证明**程序能跑完——那是 P3。
 
+**P1 实测（2026-12-06，QEMU LA64）**：`[ELF] /mnt/ram/hello_p3.elf: 148952 B, 2 segment(s),
+entry 0x0000000120101180, sp 0x00000001203FC000, argc 1, task 6, space 1` —— 入口
+`0x120101180` 正是 153 248 B 的 `ld.so.1` 装进 `INTERP_BASE`（`0x120100000`）之后的
+`e_entry`（`0x1180`），栈顶落在窗口内。同一行证明「主镜像装好了、解释器装进去了、
+入口跳解释器、auxv 铺完」。这一轮之后的 `lxstat` 里出现了 `ld.so` 自己发的号
+（`brk`/`openat`/`newfstatat`/`mmap`/`mprotect`/`close`/`fstat`/`read`），达标。
+
 ### P2 按实测直方图补 syscall 面
 
 - 判据：`[lxstat] overflow=0` 且**没有一条号回 `-ENOSYS`**（`lx_dispatch()` 的
@@ -144,6 +219,50 @@ TLS 的 `DTPMOD`/`DTPREL` 与 `tcbhead_t`/`dtv` 布局——那是**换一套用
   4. `[lxstat]` 零 `-ENOSYS`、`overflow=0`。
 - 再加一条**反向判据**：把 `libc.so.6` 从卷里删掉，必须得到
   `[ldso]`/`[ELF]` 的明确失败（不是挂死、不是静默退出）。
+
+**P3 实测（2026-12-06，QEMU LA64；四条判据逐条对上）**
+
+| 判据 | 读数（串口原文） |
+| --- | --- |
+| ① `printf` 走完 stdio 缓冲 | `hello from real loongarch64 linux binary, argc=1` |
+| ② 直接 `write(1,...)` 也通 | `direct write ok` |
+| ③ 程序自己 `return 3` | `[ELF] /mnt/ram/hello_p3.elf: finished after 0 ms (space 1, exit code 3)` |
+| ④ 零 `-ENOSYS`、`overflow=0` | `lxstat: handled=19 enosys=0 efault=0 other=4 mprotect=4`，槽表 12 个号、无 `overflow` 行 |
+
+`lxstat` 的按号分布（真实发行版二进制，不是合成触发）：
+
+```
+  nr 214 brk x3 / nr 48 faccessat x1 / nr 56 openat x2 / nr 79 newfstatat x1
+  nr  63 read x1 / nr 80 fstat x2 / nr 222 mmap x4 / nr 226 mprotect x4
+  nr  57 close x1 / nr 29 ioctl x1 / nr 64 write x2 / nr 94 exit_group x1
+```
+
+`other=4` 与失败回看环的四条一一对应，逐条都是**正常的失败探测**、不是缺陷：
+
+```
+fail: last 4 of 4 negative returns (oldest first)
+  nr  48 faccessat  ret -2 arg ffffff9c 2011c590 00000004   # ENOENT：探 /etc/ld.so.cache
+  nr  56 openat     ret -2 arg ffffff9c 203fabb0 00080000   # ENOENT：库搜索路径
+  nr  79 newfstatat ret -2 arg ffffff9c 203fabb0 203fac50   # ENOENT：同上
+  nr  29 ioctl      ret -25 arg 00000001 00005401 203fb748  # ENOTTY：libc 探 stdout 窗口大小
+```
+
+**反向判据实测**（同一镜像，只传 `hello_p3.elf` + `ld.so.1`、不传 `libc.so.6`）：
+
+```
+/mnt/ram/hello_p3.elf: error while loading shared libraries: libc.so.6: cannot open
+shared object file: No such file or directory
+[ELF] /mnt/ram/hello_p3.elf: finished after 0 ms (space 1, exit code 127)
+
+lxstat: handled=4 enosys=0 efault=0 other=9 mprotect=0
+fail: last 8 of 9 negative returns (oldest first)
+  nr  56 openat ret -2 ... / nr 79 newfstatat ret -2 ...（交替 8 条，全是 ENOENT）
+```
+
+不是挂死、不是静默退出：`ld.so` 自己打印了缺哪个库、以 127 退出，`lxstat` 里能看到
+它按 5 次 `openat` + 4 次 `newfstatat` 逐条试过搜索路径（`other=9`），且 `enosys=0`
+——内核没有把任何号糊过去。**这一条同时证明「跑通不是靠假成功」**：少一个依赖库，
+立刻回到明确的失败。
 
 ### P4 musl（外部工具链依赖，先记账）
 

@@ -810,6 +810,13 @@ typedef struct
 #define LX_EXEC_ARG_LEN             (256u)
 #define LX_EXEC_ARGV_BYTES          ((uint32)LX_EXEC_ARGV_MAX * (uint32)LX_EXEC_ARG_LEN)
 
+/* 环境变量与 argv 同一套口径：同 16 条 × 256 字节的暂存区，超了回 -E2BIG。
+ * 两侧上限在编译期就能对上（装载器的 ARKRTOS_ELF_MAX_ENVS / MAX_ENV_LEN
+ * 取同一个数），所以这里不额外放宽。 */
+#define LX_EXEC_ENV_MAX             (16u)
+#define LX_EXEC_ENV_LEN             (256u)
+#define LX_EXEC_ENV_BYTES           ((uint32)LX_EXEC_ENV_MAX * (uint32)LX_EXEC_ENV_LEN)
+
 /* openat 标志位（asm-generic） */
 #define LX_O_ACCMODE                (0x3u)
 #define LX_O_CREAT                  (0x40u)
@@ -898,6 +905,12 @@ typedef struct
  * 程序要什么（glibc 的 hello 会用到 10 个上下，动态装载器多几个）；
  * 超出只计溢出，不静默丢。 */
 #define LX_NR_SLOTS                 (16u)
+
+/* 失败回看环的槽数。直方图只回答「调了什么」，环回答「它为什么失败」：
+ * 真实二进制卡住时 glibc 只报一句 errno 文案（"failed to map segment from
+ * shared object"），没有返回值就只能靠猜 —— 而这个环把最近几次负返回的
+ * 号、返回值与实参（a0..a2）留在内核里，`lxstat` 直接读出来。 */
+#define LX_FAIL_RING                (8u)
 #endif
 
 /* ---------------------------------------------------------------- 状态 */
@@ -1385,6 +1398,20 @@ typedef struct
 static lx_nr_slot_t s_nr[LX_NR_SLOTS];
 static uint32       s_nr_used;
 static uint32       s_nr_overflow;
+
+/* 失败回看环：最近 LX_FAIL_RING 次「号已实现、处理函数返回负值」的调用。
+ * s_fail_next 是下一个写入位置，s_fail_count 是累计次数（单调，用来判断
+ * 环有没有绕过圈、以及环里现有几条是这一轮的）。 */
+typedef struct
+{
+    uint32 nr;
+    int32  ret;
+    uint32 arg[3];
+} lx_fail_t;
+
+static lx_fail_t s_fail[LX_FAIL_RING];
+static uint32    s_fail_next;
+static uint32    s_fail_count;
 #endif
 
 /* 堆游标（brk / mmap 共用）。窗口是整块静态映射，所以这里的"分配"只是
@@ -8780,22 +8807,52 @@ static int32 lx_mmap_file(void *p_ctx, uint32 len, uint32 prot, uint32 flags)
     {
         s_heap_cur = base;
     }
-    start = lx_align_up(s_heap_cur);
-    if(start == 0u)
+    if((flags & LX_MAP_FIXED) != 0u)
     {
-        return -LX_ENOMEM;
+        unsigned long want = (unsigned long)ARKRTOS_SVC_ARG(p_ctx, 0u);
+
+        /* MAP_FIXED 就是「就在这个地址」：装不进这个地址就如实拒绝，不挪到
+         * 别处再返回同一个地址（那是 Linux 上最典型的「看似成功」错误）。
+         * 只接受堆窗口里的页对齐地址：窗口外是程序映像、解释器区与栈，
+         * 覆盖它们不是这一层该做的决定。 */
+        if(((want & 0xFFFul) != 0ul) || (want < base) || (want >= limit))
+        {
+            return -LX_EINVAL;
+        }
+        if((len > (limit - want)) || ((want + (unsigned long)len) < want))
+        {
+            return -LX_ENOMEM;
+        }
+        start = want;
+        end = lx_align_up(want + len);
+        if((end == 0u) || (end > limit))
+        {
+            return -LX_ENOMEM;
+        }
+        if(end > s_heap_cur)
+        {
+            s_heap_cur = end;
+        }
     }
-    if((start > limit) || (len > (limit - start)) ||
-       ((start + (unsigned long)len) < start))
+    else
     {
-        return -LX_ENOMEM;
+        start = lx_align_up(s_heap_cur);
+        if(start == 0u)
+        {
+            return -LX_ENOMEM;
+        }
+        if((start > limit) || (len > (limit - start)) ||
+           ((start + (unsigned long)len) < start))
+        {
+            return -LX_ENOMEM;
+        }
+        end = lx_align_up(start + len);
+        if((end == 0u) || (end > limit))
+        {
+            return -LX_ENOMEM;
+        }
+        s_heap_cur = end;
     }
-    end = lx_align_up(start + len);
-    if((end == 0u) || (end > limit))
-    {
-        return -LX_ENOMEM;
-    }
-    s_heap_cur = end;
 
     /* 文件内容：EOF 之前按 LX_IO_CHUNK 分块拷进映射区，EOF 之后清零。
      * 越界读不伪造 SIGBUS（Linux 对超出文件末尾的整页也是零）。 */
@@ -8933,8 +8990,24 @@ static int32 lx_mmap(void *p_ctx)
          *      （对面保持原样），换出过的对连槽一起作废。
          * 成功后游标推到这一段之后，下一次「在哪儿都行」的 mmap 不会又发
          * 一次同一段地址。 */
-        if((((flags & LX_MAP_ANONYMOUS) == 0u)) ||
-           ((flags & LX_MAP_SHARED) != 0u))
+        if((flags & LX_MAP_ANONYMOUS) == 0u)
+        {
+            /* 文件 + MAP_FIXED：动态装载器给「后续 LOAD 段」用的正是这一种
+             * （glibc 的 _dl_map_segments 先把第一段 mmap 到任意地址，其余段
+             *  用 MAP_FIXED 钉在 l_addr + vaddr 上）。交给 lx_mmap_file 按同一
+             *  地址装进去；回 -ENOSYS 的话 ld.so 只会得到一句
+             *  "failed to map segment from shared object"。
+             *  共享 + FIXED 仍如实拒绝：写回记账和「覆盖别处映射」叠加在一起
+             *  还没有验证过，不假装做过。 */
+            #if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+            if((flags & LX_MAP_SHARED) == 0u)
+            {
+                return lx_mmap_file(p_ctx, len, ARKRTOS_SVC_ARG(p_ctx, 2u), flags);
+            }
+            #endif
+            return -LX_ENOSYS;
+        }
+        if((flags & LX_MAP_SHARED) != 0u)
         {
             return -LX_ENOSYS;
         }
@@ -11672,8 +11745,8 @@ static int32 lx_exec_errno(int32 rc)
 * @details 与 Linux 一致的部分：任务号不变、fd 保留、成功不返回、失败
 *          返回负 errno 且旧镜像继续跑。
 *          与 Linux 不一致的部分（都在文档里写死）：
-*            - envp 不消费：这台机器没有环境变量这一层，新镜像拿到的是
-*              和刚起跑时同一张空表；
+*            - envp 照 Linux 约定拷成字符串表交给装载器（真 ld.so / glibc
+*              要读 PATH、LD_*、TZ 这些），但内核自身不解释它们；
 *            - 地址空间不复制（没有 fork），所以没有「父子」这回事；
 *            - 旧镜像的堆游标作废（新镜像的 brk/mmap 从零开始），但**已分配
 *              的地址不做任何回收声明**——旧镜像已经没了，没有谁还在用它们。
@@ -11683,13 +11756,18 @@ static int32 lx_exec_errno(int32 rc)
 static int32 lx_execve(void *p_ctx)
 {
     static char argv_buf[LX_EXEC_ARGV_BYTES];
+    static char env_buf[LX_EXEC_ENV_BYTES];
     char  *argv[LX_EXEC_ARGV_MAX];
+    char  *envp[LX_EXEC_ENV_MAX];
     char   path[LX_PATH_MAX];
     arkrtos_elf_info_t info;
     unsigned long tp = 0ul;
     unsigned long uargv;
+    unsigned long uenvp;
     uint32 used = 0u;
+    uint32 env_used = 0u;
     int32  argc = 0;
+    int32  envc = 0;
     int32  rc;
 
 #if (ARKRTOS_USE_LINUX_THREAD == 1)
@@ -11746,7 +11824,46 @@ static int32 lx_execve(void *p_ctx)
             argc++;
         }
     }
-    rc = arkrtos_elf_exec_replace(path, argc, argv, &info, &tp);
+    /* envp 与 argv 同一条纪律：先落进内核再装载，因为旧镜像一被覆盖，
+     * 用户地址上的环境量就没了。envp == NULL 是合法调用（等价于空表），
+     * 与 Linux 一致。 */
+    uenvp = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    if(uenvp != 0ul)
+    {
+        for(;;)
+        {
+            unsigned long up = 0ul;
+
+            if(envc >= (int32)LX_EXEC_ENV_MAX)
+            {
+                return -LX_E2BIG;
+            }
+            if(arkrtos_copy_from_user(&up,
+                    (const void *)(unsigned long)(uenvp +
+                        (unsigned long)(8u * (uint32)envc)), 8u) != 0)
+            {
+                return -LX_EFAULT;
+            }
+            if(up == 0ul)
+            {
+                break;
+            }
+            if((env_used + LX_EXEC_ENV_LEN) > LX_EXEC_ENV_BYTES)
+            {
+                return -LX_E2BIG;
+            }
+            envp[envc] = &env_buf[env_used];
+            rc = lx_copy_user_str(up, &env_buf[env_used], LX_EXEC_ENV_LEN);
+            if(rc != 0)
+            {
+                return rc;
+            }
+            env_used += LX_EXEC_ENV_LEN;
+            envc++;
+        }
+    }
+
+    rc = arkrtos_elf_exec_replace(path, argc, argv, envc, envp, &info, &tp);
     if(rc != ARKRTOS_ELF_OK)
     {
         /* 校验阶段就拒绝（格式/架构/布局/签名）：窗口一个字节没动，
@@ -12370,6 +12487,24 @@ static void lx_note_nr(uint32 num)
         }
     }
 }
+
+/* 记一次负返回。实参只留 a0..a2：这三格覆盖本层最常见的失败形状
+ * （mmap 的 addr/len/prot、openat 的 dirfd/path/flags、fstat 的 fd/ptr…），
+ * 再多记就是替调用方做假设。 */
+static void lx_note_fail(uint32 num, int32 rc, void *p_ctx)
+{
+    lx_fail_t *p = &s_fail[s_fail_next];
+    uint32 i;
+
+    p->nr  = num;
+    p->ret = rc;
+    for(i = 0u; i < 3u; i++)
+    {
+        p->arg[i] = ARKRTOS_SVC_ARG(p_ctx, i);
+    }
+    s_fail_next = (s_fail_next + 1u) % (uint32)LX_FAIL_RING;
+    s_fail_count++;
+}
 #endif
 
 #if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
@@ -12832,6 +12967,11 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         return 1;
     default:
         s_stat[LX_STAT_ENOSYS]++;
+        #if (ARKRTOS_LINUX_ABI_SYSSTAT == 1)
+        /* 不认识的号是真实二进制最典型的卡点，也进失败环（记 0xFFFFFFFF，
+         * 因为这里没有「规范化之后的号」可记 —— 号本身就是不认识的）。 */
+        lx_note_fail(0xFFFFFFFFu, -LX_ENOSYS, p_svc_ctx);
+        #endif
         lx_ret(p_svc_ctx, -LX_ENOSYS);
         return 1;
     }
@@ -12842,7 +12982,7 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
 
 /* 返回值分类 + 写回 + 信号投递。地址类与 exec 已经在处理函数里按整字宽写回
  * 或换好了帧，这里只补计数、不许再覆盖。 */
-static void lx_finish(void *p_svc_ctx, int32 rc)
+static void lx_finish(void *p_svc_ctx, uint32 num, int32 rc)
 {
     if(rc == LX_RET_PTR_DONE)
     {
@@ -12884,6 +13024,12 @@ static void lx_finish(void *p_svc_ctx, int32 rc)
     {
         s_stat[LX_STAT_HANDLED]++;
     }
+#if (ARKRTOS_LINUX_ABI_SYSSTAT == 1)
+    if(rc < 0)
+    {
+        lx_note_fail(num, rc, p_svc_ctx);
+    }
+#endif
 
     lx_ret(p_svc_ctx, rc);
     /* 投递点：系统调用返回用户态之前。此时 a0 已经是本次调用的返回值，
@@ -12927,6 +13073,9 @@ int32 arkrtos_linux_abi_try(void *p_svc_ctx)
     if(num == 0xFFFFFFFFu)
     {
         s_stat[LX_STAT_OTHER]++;
+        #if (ARKRTOS_LINUX_ABI_SYSSTAT == 1)
+        lx_note_fail(num, -LX_ENOSYS, p_svc_ctx);
+        #endif
         ARKRTOS_SVC_RET(p_svc_ctx, (uint32)(-LX_ENOSYS));
         return 1;
     }
@@ -12936,7 +13085,7 @@ int32 arkrtos_linux_abi_try(void *p_svc_ctx)
         return 1;       /* exit 族 / default：返回码已写、调用已结束 */
     }
 
-    lx_finish(p_svc_ctx, rc);
+    lx_finish(p_svc_ctx, num, rc);
     return 1;
 }
 
@@ -12980,6 +13129,48 @@ uint32 arkrtos_linux_abi_nr_slot(uint32 idx, uint32 *p_nr)
 uint32 arkrtos_linux_abi_nr_overflow(void)
 {
     return s_nr_overflow;
+}
+
+uint32 arkrtos_linux_abi_fail_slots(void)
+{
+    return (s_fail_count < (uint32)LX_FAIL_RING) ? s_fail_count : (uint32)LX_FAIL_RING;
+}
+
+uint32 arkrtos_linux_abi_fail_count(void)
+{
+    return s_fail_count;
+}
+
+uint32 arkrtos_linux_abi_fail(uint32 idx, uint32 *p_nr, int32 *p_ret, uint32 *p_arg)
+{
+    uint32 n = arkrtos_linux_abi_fail_slots();
+    uint32 base;
+    const lx_fail_t *p;
+    uint32 i;
+
+    if(idx >= n)
+    {
+        return 0u;
+    }
+    /* 环里现有 n 条，按时间顺序读：最老一条在 s_fail_next - n（回绕下）。 */
+    base = (s_fail_next + (uint32)LX_FAIL_RING - n) % (uint32)LX_FAIL_RING;
+    p = &s_fail[(base + idx) % (uint32)LX_FAIL_RING];
+    if(p_nr != 0)
+    {
+        *p_nr = p->nr;
+    }
+    if(p_ret != 0)
+    {
+        *p_ret = p->ret;
+    }
+    if(p_arg != 0)
+    {
+        for(i = 0u; i < 3u; i++)
+        {
+            p_arg[i] = p->arg[i];
+        }
+    }
+    return 1u;
 }
 #endif /* ARKRTOS_LINUX_ABI_SYSSTAT */
 
@@ -13173,6 +13364,15 @@ void arkrtos_linux_abi_reset(void)
     uint32 i;
     uint32 slot;
 
+    /* 计数与直方图一起归零。两份读数描述的是「当前这份镜像发了什么」——
+     * 只清直方图会得到一个自相矛盾的 lxstat：直方图是新的（6 个号、9 次），
+     * 而 handled/other/enosys 还是启动以来所有镜像的累计（实测过 980/27/1
+     * 对 9）。那种读数会被当成「本次 exec 里有 1 次 -ENOSYS」，是假读数。 */
+    for(i = 0u; i < (uint32)LX_STAT_MAX; i++)
+    {
+        s_stat[i] = 0u;
+    }
+
 #if (ARKRTOS_LINUX_ABI_SYSSTAT == 1)
     for(i = 0u; i < (uint32)LX_NR_SLOTS; i++)
     {
@@ -13181,6 +13381,8 @@ void arkrtos_linux_abi_reset(void)
     }
     s_nr_used     = 0u;
     s_nr_overflow = 0u;
+    s_fail_next  = 0u;
+    s_fail_count = 0u;
 #endif
     /* 进程状态（fd 表 + 信号动作/屏蔽/pending）逐槽清空。fork 关档时只有
      * 槽 0，等价于历史版本的「清那张全局表」；fork 开档时连槽位与任务号的

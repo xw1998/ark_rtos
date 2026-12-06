@@ -484,29 +484,94 @@ typedef struct
 
 static const lxstat_name_t g_lxstat_names[] =
 {
-    {  56u, "openat"          },
-    {  57u, "close"           },
-    {  63u, "read"            },
-    {  64u, "write"           },
-    {  67u, "pread64"         },
-    {  93u, "exit"            },
-    {  94u, "exit_group"      },
-    {  96u, "set_tid_address" },
-    {  98u, "futex"           },
-    { 113u, "clock_gettime"   },
-    { 160u, "uname"           },
-    { 172u, "getpid"          },
-    { 174u, "getuid"          },
-    { 175u, "geteuid"         },
-    { 178u, "gettid"          },
-    { 214u, "brk"             },
-    { 215u, "munmap"          },
-    { 222u, "mmap"            },
-    { 226u, "mprotect"        },
-    { 233u, "madvise"         },
-    { 261u, "prlimit64"       },
-    { 278u, "getrandom"       },
-    { 293u, "rseq"            },
+    {  23u, "dup               " },
+    {  24u, "dup3              " },
+    {  25u, "fcntl             " },
+    {  29u, "ioctl             " },
+    {  34u, "mkdirat           " },
+    {  35u, "unlinkat          " },
+    {  38u, "renameat          " },
+    {  45u, "truncate          " },
+    {  46u, "ftruncate         " },
+    {  48u, "faccessat         " },
+    {  52u, "fchmod            " },
+    {  53u, "fchmodat          " },
+    {  54u, "fchownat          " },
+    {  55u, "fchown            " },
+    {  56u, "openat            " },
+    {  57u, "close             " },
+    {  59u, "pipe2             " },
+    {  61u, "getdents64        " },
+    {  62u, "lseek             " },
+    {  63u, "read              " },
+    {  64u, "write             " },
+    {  65u, "readv             " },
+    {  66u, "writev            " },
+    {  67u, "pread64           " },
+    {  72u, "pselect6          " },
+    {  79u, "newfstatat        " },
+    {  80u, "fstat             " },
+    {  88u, "utimensat         " },
+    {  93u, "exit              " },
+    {  94u, "exit_group        " },
+    {  96u, "set_tid_address   " },
+    {  98u, "futex             " },
+    {  99u, "set_robust_list   " },
+    { 100u, "get_robust_list   " },
+    { 101u, "nanosleep         " },
+    { 113u, "clock_gettime     " },
+    { 115u, "clock_nanosleep   " },
+    { 118u, "sched_setparam    " },
+    { 119u, "sched_setscheduler" },
+    { 120u, "sched_getscheduler" },
+    { 121u, "sched_getparam    " },
+    { 122u, "sched_setaffinity " },
+    { 123u, "sched_getaffinity " },
+    { 124u, "sched_yield       " },
+    { 125u, "sched_get_priority_max" },
+    { 126u, "sched_get_priority_min" },
+    { 127u, "sched_rr_get_interval" },
+    { 129u, "kill              " },
+    { 130u, "tkill             " },
+    { 131u, "tgkill            " },
+    { 134u, "rt_sigaction      " },
+    { 135u, "rt_sigprocmask    " },
+    { 139u, "rt_sigreturn      " },
+    { 160u, "uname             " },
+    { 166u, "umask             " },
+    { 168u, "getcpu            " },
+    { 172u, "getpid            " },
+    { 174u, "getuid            " },
+    { 175u, "geteuid           " },
+    { 178u, "gettid            " },
+    { 198u, "socket            " },
+    { 200u, "bind              " },
+    { 201u, "listen            " },
+    { 202u, "accept            " },
+    { 203u, "connect           " },
+    { 204u, "getsockname       " },
+    { 205u, "getpeername       " },
+    { 206u, "sendto            " },
+    { 207u, "recvfrom          " },
+    { 208u, "setsockopt        " },
+    { 209u, "getsockopt        " },
+    { 210u, "shutdown          " },
+    { 214u, "brk               " },
+    { 215u, "munmap            " },
+    { 220u, "clone             " },
+    { 221u, "execve            " },
+    { 222u, "mmap              " },
+    { 226u, "mprotect          " },
+    { 227u, "msync             " },
+    { 233u, "madvise           " },
+    { 242u, "accept4           " },
+    { 260u, "wait4             " },
+    { 261u, "prlimit64         " },
+    { 274u, "sched_setattr     " },
+    { 275u, "sched_getattr     " },
+    { 278u, "getrandom         " },
+    { 293u, "rseq              " },
+    { 452u, "fchmodat2         " },
 };
 
 static const char *lxstat_name(uint32 nr)
@@ -557,6 +622,30 @@ int cmd_lxstat(int argc, char *argv[])
         ark_shell_printf("  (+%u calls on numbers past the %u-slot table)\r\n",
                          (unsigned)arkrtos_linux_abi_nr_overflow(),
                          (unsigned)slots);
+    }
+    /* 失败回看环：谁返回了负值、返回了什么、拿的是什么实参。真实二进制
+     * 卡住时 glibc 只给一句 errno 文案，这四样才是能对上的证据。 */
+    if(arkrtos_linux_abi_fail_count() != 0u)
+    {
+        uint32 n = arkrtos_linux_abi_fail_slots();
+
+        ark_shell_printf("fail: last %u of %u negative returns (oldest first)\r\n",
+                         (unsigned)n,
+                         (unsigned)arkrtos_linux_abi_fail_count());
+        for(i = 0u; i < n; i++)
+        {
+            uint32 nr  = 0u;
+            int32  ret = 0;
+            uint32 arg[3];
+
+            if(arkrtos_linux_abi_fail(i, &nr, &ret, arg) == 0u)
+            {
+                break;
+            }
+            ark_shell_printf("  nr %3u %-16s ret %d arg %08x %08x %08x\r\n",
+                             (unsigned)nr, lxstat_name(nr), (int)ret,
+                             (unsigned)arg[0], (unsigned)arg[1], (unsigned)arg[2]);
+        }
     }
     return 0;
 }

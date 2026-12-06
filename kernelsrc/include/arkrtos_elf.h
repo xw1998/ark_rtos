@@ -106,6 +106,8 @@ int32 arkrtos_elf_exec_space(const char *path, int32 argc, char *argv[],
 * @param path   VFS 路径（内核侧命名空间路径）
 * @param argc   参数个数（含 argv[0]）；0 表示补成 path
 * @param argv   已由调用方从**旧镜像**拷出的内核侧字符串数组
+* @param envn   环境变量个数（0 = 没有环境变量；上限 ARKRTOS_ELF_MAX_ENVS）
+* @param envp   内核侧环境变量字符串数组（与 argv 同一套拷贝要求）
 * @param p_info 成功时填装载读数（task 字段是调用者的任务号）
 * @param p_tp   成功时写回新镜像的 TLS 块地址（0 = 这份镜像没有预置 TLS）
 * @return 0 / 负错误码
@@ -121,6 +123,7 @@ int32 arkrtos_elf_exec_space(const char *path, int32 argc, char *argv[],
 *          fork / 地址空间复制**不在**这条接口里。
 */
 int32 arkrtos_elf_exec_replace(const char *path, int32 argc, char *argv[],
+                               int32 envn, char *envp[],
                                arkrtos_elf_info_t *p_info,
                                unsigned long *p_tp);
 
@@ -252,7 +255,7 @@ void arkrtos_elf_note_task_exit(int32 task_id, int32 code);
 #define arkrtos_elf_running_in(space)           ((int32)0)
 #define arkrtos_elf_space_count()               ((int32)1)
 #define arkrtos_elf_last_space()                ((int32)(-1))
-#define arkrtos_elf_exec_replace(p, c, v, i, t)  ((int32)(-1))
+#define arkrtos_elf_exec_replace(p, c, v, en, ev, i, t)  ((int32)(-1))
 #define arkrtos_elf_fork(ctx, t, sp)            ((int32)(-1))
 #define arkrtos_elf_thread(ctx, cs, ct, t)      ((int32)(-1))
 #define arkrtos_elf_info(out)                   ((int32)(-1))

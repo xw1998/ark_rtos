@@ -37,7 +37,7 @@ PLV3 空间并跳 `e_entry`（见 [MMU进程模型与ELF装载.md](MMU进程模�
 
 **「静态程序能跑」≠「支持 Linux」。** 第 3 节列的是明确不支持项，一条不含糊。
 
-## 1 支持的系统调用（79 个；60 个有 QEMU 实跑读数，19 个只有号表与宿主断言（`pread64`、`lseek`、`ioctl`、`madvise`、`getrandom`、`readv`、`writev`、`mkdirat`、`unlinkat`、`renameat`、`truncate`、`ftruncate`、`faccessat`、`getdents64`、`newfstatat`、`fstat`、`umask`、`nanosleep`、`clock_nanosleep`））
+## 1 支持的系统调用（`lx_dispatch()` 里 **112 个不同的号**（113 个 `case` 标签，`exit_group` 占两个），其中下表按号逐个写 **72 个**；socket 13 个号与 `pselect6`/`clone`/`wait4`/`futex` 等按档特性写在 §8 各节。下表里 **19 个只有号表与宿主断言**（`pread64`、`lseek`、`ioctl`、`madvise`、`getrandom`、`readv`、`writev`、`mkdirat`、`unlinkat`、`renameat`、`truncate`、`ftruncate`、`faccessat`、`getdents64`、`newfstatat`、`fstat`、`umask`、`nanosleep`、`clock_nanosleep`），其余 53 个有 QEMU 串口夹具读数）
 
 编号取 `asm-generic`（LoongArch / RISC-V / ARM64 共用这一套）：
 
@@ -1040,7 +1040,7 @@ robust 参数面 / 退出清理的记账），跨进程面留给 QEMU 那 37 条
 
 | 项 | 现状 |
 |---|---|
-| 认哪几种 | 没有 `MAP_ANONYMOUS` 就是文件映射；`MAP_FIXED` + 文件映射仍 `-ENOSYS`（同址丢弃再重读要写回语义），`MAP_PRIVATE` / `MAP_SHARED` 必须且只能给一个；`prot` 必须含 `PROT_READ`，`offset` 必须 4 KB 对齐 |
+| 认哪几种 | 没有 `MAP_ANONYMOUS` 就是文件映射；`MAP_FIXED` 自 2026-12-06 起也认（只接受堆窗口内页对齐的地址：未对齐或窗口外 `-EINVAL`，`len` 放不下或越窗 `-ENOMEM`，落址后 `s_heap_cur` 取 `max(游标, 对齐后末尾)`），语义见 §8.5b；`MAP_SHARED` + `MAP_FIXED` 仍 `-ENOSYS`（写回记账与「覆盖别处映射」叠加未验证）；`MAP_PRIVATE` / `MAP_SHARED` 必须且只能给一个；`prot` 必须含 `PROT_READ`，`offset` 必须 4 KB 对齐 |
 | 装内容 | `mmap` 当场把文件内容按 128 字节分块读进堆窗口（`arkrtos_vfs_read_at` + `arkrtos_copy_to_user`）；`offset` 生效，**EOF 之后清零**（不伪造 SIGBUS）。映射建立之后文件再变，**映射看不见**——这不是按需回读文件页，是一次性装快照 |
 | 地址 | 与匿名 `mmap` 共用同一套堆游标；失败**不回收**游标（回收会让两段映射共用一页，那是静默错答案），这一段地址就地作废 |
 | 写回认哪几种 | 只有「`MAP_SHARED` + `PROT_WRITE` + `O_RDWR` 打开」的映射记账，每进程 **2 条**（`LX_FILEMAP_MAX`）；私有映射的改动不落盘 |
@@ -1077,6 +1077,51 @@ robust 参数面 / 退出清理的记账），跨进程面留给 QEMU 那 37 条
 修法是 LA64 与 RV32 的端口在 `ARKRTOS_USE_LINUX_ABI == 1` 时把取参上界放宽到 6：trap 帧里
 `$a0..$a7` 本来就在（`LA_FR_A0 + 0..7`），不改帧布局；原生 SVC 一侧仍只用 0..3，两侧互不影响。
 RV32 一并放宽，是为了不留下同一个「读成 0」的坑。
+
+### 8.5b 文件映射 + `MAP_FIXED`（2026-12-06，真 `ld.so` 逼出来的）
+
+§8.5 那一版把「`MAP_FIXED` + 文件映射」如实回 `-ENOSYS`，代价写在纸面上：
+**真实发行版的 `ld.so` 用不了**。真跑一次 glibc 2.28 的 `ld.so.1` 就撞在这上面 ——
+`_dl_map_segments()` 先 `mmap` 第一段，**其余段一律用 `MAP_FIXED` 钉在
+`l_addr + vaddr`**，于是内核回 `-38`，glibc 打印 `libc.so.6: failed to map segment
+from shared object`、`exit code 127`。`lxstat` 的失败回看环里那一条是铁证：
+
+```
+fail: last 4 of 4 negative returns (oldest first)
+  nr  48 faccessat  ret -2  arg ffffff9c 2011c590 00000004
+  nr  56 openat     ret -2  arg ffffff9c 203fabb0 00080000
+  nr  79 newfstatat ret -2  arg ffffff9c 203fabb0 203fac50
+  nr 222 mmap       ret -38 arg 202ba000 00008000 00000003
+```
+
+（前三条 `-2` 是 `ENOENT`：`ld.so` 依次试 `/etc/ld.so.cache` 与库搜索路径，属正常探测。）
+
+| 项 | 现状 |
+|---|---|
+| 走哪条路 | `lx_mmap()` 的非匿名分支：`FILEMAP=1` 且非共享 ⇒ `lx_mmap_file()`，带上 `flags`；共享 + `MAP_FIXED` 仍 `-ENOSYS` |
+| 地址校验 | `want` 必须页对齐且 `base <= want < limit`（`lx_heap_base()`..`lx_heap_end()`，即堆窗口）；未对齐或落在程序映像/解释器/栈那一侧 ⇒ `-EINVAL`。`len > limit - want` 或回绕 ⇒ `-ENOMEM`。**不挪到别处再返回同一个地址**——那是 Linux 上最典型的「看似成功」错误 |
+| 装内容 | 与 §8.5 同一条路径：按 `LX_IO_CHUNK` 分块 `arkrtos_vfs_read_at` + `arkrtos_copy_to_user`，`offset` 生效、EOF 之后清零、不伪造 SIGBUS |
+| 不做「丢弃」 | 这一档**不**做 §8.7 的「同址丢弃 + 条目重装」：它假设这段地址还没被映射过（`ld.so` 的用法正是先 `mmap` 预留、再原地逐段铺）。没有旧映射就没有要丢的东西，也不假装有能力把只读旧页就地改回可写 |
+| 游标 | 落址后 `s_heap_cur = max(s_heap_cur, 对齐后的末尾)`（只增不减），下一次「地址随便」的 `mmap` 不会又发同一段 |
+| 关档行为 | `ARKRTOS_USE_PAGING_FILEMAP=0` 时非匿名一律 `-ENOSYS`（与 2026-12-06 之前逐字节相同），宿主用例里两条断言按档分开 |
+
+读数（宿主四档 `linuxabi` / `linuxabi64` / `linuxabioff` / `linuxabifilemap` 全过，
+其中 `linuxabifilemap` 覆盖率 93.95%）：
+
+| 读数 | 钉住什么 |
+|---|---|
+| `t_mapfixed`：`MAP_FIXED` + 文件 + 坏 fd 99 | filemap 档回 `-EBADF`（证明真走进了文件映射路径，而不是被非匿名分支挡掉）；关档回 `-ENOSYS`。同一用例里这条断言按档分开写 |
+| `文件 MAP_FIXED 返回的就是请求的那个地址` | 返回 `want` 本身，不是「别处分配的地址」 |
+| `钉住的地址上就是文件内容（第 2 字节）` / `钉住段 EOF 前最后一字节正确` | 内容真的按文件装进去，不是零页 |
+| `钉住段 EOF 之后清零` | EOF 之后是零（不伪造 SIGBUS） |
+| `文件 MAP_FIXED 之后堆游标在段尾之后` | 游标推进到段尾之后（`brk(0)` 读数） |
+| `文件 MAP_FIXED 未页对齐回 -EINVAL` / `落在堆窗口之下回 -EINVAL（不覆盖程序映像）` | 两条拒绝路径 |
+| `共享 + MAP_FIXED 仍如实 -ENOSYS（写回与覆盖叠加未验证）` | 没做的那一档明确拒绝 |
+
+**为什么不当场做成「丢弃 + 重装」**：那需要把「共享对的整对检查」「帧不还池」
+「swap 槽作废」这一整套在文件路径上重做一遍，而 `ld.so` 的用法根本用不到
+「覆盖已有映射」。宁可先只兑现它真要的那一半，把「共享 + `MAP_FIXED`」留成
+诚实的 `-ENOSYS`。真实二进制卡住的下一层缺口，仍然用失败回看环读出来，不靠猜。
 
 ### 8.6 `mprotect` 页级写保护（`ARKRTOS_USE_PAGING_MPROTECT`，2026-11-23，QEMU LA64 实跑）
 
@@ -1139,10 +1184,11 @@ fork 出的父子共享同一套 VA，返回的帧地址与故障帧地址一模
 丢掉」。`ld.so` 先预留再原地铺、`brk` 收缩后再长，以及任何「先 mmap 占位、再原地
 铺」的写法，靠的都是后者。
 
-**只认匿名私有。** `MAP_SHARED|MAP_FIXED` 与 `MAP_FIXED` + 文件映射一律 `-ENOSYS`：
-共享对只有**整对**落在丢弃区间里才敢丢（见下），文件映射的「同址丢弃再重读」要写回
-语义，本内核不做。**不支持就明确拒绝**，绝不「在别处分配一个再把同一个地址还回去」
-—— 那样程序会以为自己手里就是那块内存，是最难查的假绿。
+**匿名档只认私有。** `MAP_SHARED|MAP_FIXED` 一律 `-ENOSYS`：共享对只有**整对**落在
+丢弃区间里才敢丢（见下）。文件映射 + `MAP_FIXED` 自 2026-12-06 起**也认**，但不走这一节
+的「丢弃」语义——它走 `lx_mmap_file()` 的独立分支（§8.5b），只校验落址再把文件内容铺到
+请求的地址上。**不支持就明确拒绝**，绝不「在别处分配一个再把同一个地址还回去」——
+那样程序会以为自己手里就是那块内存，是最难查的假绿。
 
 | 项 | 现状 |
 |---|---|

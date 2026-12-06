@@ -66,7 +66,7 @@
 - [kernelsrc/include/arkrtos_irq.h](#kernelsrcincludearkrtos_irqh)（27 项）
 - [kernelsrc/include/arkrtos_layout.h](#kernelsrcincludearkrtos_layouth)（12 项）
 - [kernelsrc/include/arkrtos_layout_def.h](#kernelsrcincludearkrtos_layout_defh)（2 项）
-- [kernelsrc/include/arkrtos_linux_abi.h](#kernelsrcincludearkrtos_linux_abih)（8 项）
+- [kernelsrc/include/arkrtos_linux_abi.h](#kernelsrcincludearkrtos_linux_abih)（11 项）
 - [kernelsrc/include/arkrtos_loader.h](#kernelsrcincludearkrtos_loaderh)（33 项）
 - [kernelsrc/include/arkrtos_log.h](#kernelsrcincludearkrtos_logh)（19 项）
 - [kernelsrc/include/arkrtos_mempool.h](#kernelsrcincludearkrtos_mempoolh)（13 项）
@@ -135,7 +135,7 @@
 - [kernelsrc/src/arkrtos_cfg.c](#kernelsrcsrcarkrtos_cfgc)（1 项）
 - [kernelsrc/src/arkrtos_cpp.c](#kernelsrcsrcarkrtos_cppc)（1 项）
 - [kernelsrc/src/arkrtos_dev.c](#kernelsrcsrcarkrtos_devc)（1 项）
-- [kernelsrc/src/arkrtos_elf.c](#kernelsrcsrcarkrtos_elfc)（21 项）
+- [kernelsrc/src/arkrtos_elf.c](#kernelsrcsrcarkrtos_elfc)（22 项）
 - [kernelsrc/src/arkrtos_eset.c](#kernelsrcsrcarkrtos_esetc)（1 项）
 - [kernelsrc/src/arkrtos_exports.c](#kernelsrcsrcarkrtos_exportsc)（1 项）
 - [kernelsrc/src/arkrtos_fs.c](#kernelsrcsrcarkrtos_fsc)（1 项）
@@ -4750,13 +4750,15 @@ int32 arkrtos_elf_exec_space(const char *path, int32 argc, char *argv[], uint32 
 ### `int32 arkrtos_elf_exec_replace(const char *path, int32 argc, char *arg`
 
 ```c
-int32 arkrtos_elf_exec_replace(const char *path, int32 argc, char *argv[], arkrtos_elf_info_t *p_info, unsigned long *p_tp);
+int32 arkrtos_elf_exec_replace(const char *path, int32 argc, char *argv[], int32 envn, char *envp[], arkrtos_elf_info_t *p_info, unsigned long *p_tp);
 ```
 
 **把**当前任务自己**的镜像原地换掉（Linux execve 的内核落地）**
 - `path`：VFS 路径（内核侧命名空间路径）
 - `argc`：参数个数（含 argv[0]）；0 表示补成 path
 - `argv`：已由调用方从**旧镜像**拷出的内核侧字符串数组
+- `envn`：环境变量个数（0 = 没有环境变量；上限 ARKRTOS_ELF_MAX_ENVS）
+- `envp`：内核侧环境变量字符串数组（与 argv 同一套拷贝要求）
 - `p_info`：成功时填装载读数（task 字段是调用者的任务号）
 - `p_tp`：成功时写回新镜像的 TLS 块地址（0 = 这份镜像没有预置 TLS）
 **返回**：0 / 负错误码
@@ -8087,6 +8089,35 @@ uint32 arkrtos_linux_abi_nr_overflow(void);
 ```
 
 **槽用满之后未记名的调用次数（不静默丢）**
+
+### `uint32 arkrtos_linux_abi_fail_slots(void);`
+
+```c
+uint32 arkrtos_linux_abi_fail_slots(void);
+```
+
+**环里现有几条（<= 环长）**
+
+### `uint32 arkrtos_linux_abi_fail_count(void);`
+
+```c
+uint32 arkrtos_linux_abi_fail_count(void);
+```
+
+**累计失败次数（单调，用来判断环有没有绕过圈）**
+
+### `uint32 arkrtos_linux_abi_fail(uint32 idx, uint32 *p_nr, int32 *p_ret, `
+
+```c
+uint32 arkrtos_linux_abi_fail(uint32 idx, uint32 *p_nr, int32 *p_ret, uint32 *p_arg);
+```
+
+**读环里第 idx 条（0 = 最老）**
+- `idx`：下标
+- `p_nr`：出参：系统调用号（可为 NULL）
+- `p_ret`：出参：返回值（负数，可为 NULL）
+- `p_arg`：出参：a0..a2 三个实参（可为 NULL，指向 >=3 个 uint32）
+**返回**：1 = 有效；0 = 越界
 
 ### `void arkrtos_linux_abi_reset(void);`
 
@@ -17013,7 +17044,7 @@ static int32 elf_find_interp(const char *path, elf_word_t phoff, uint16 phnum, u
 ### `static int32 elf_build_stack(unsigned long win_top, unsigned long argv`
 
 ```c
-static int32 elf_build_stack(unsigned long win_top, unsigned long argv_start, int32 argc, const char *const argv[], elf_aux_t *aux, uint32 auxn, unsigned long *p_sp, unsigned long *p_execfn) {
+static int32 elf_build_stack(unsigned long win_top, unsigned long argv_start, int32 argc, const char *const argv[], int32 envn, const char *const envp[], elf_aux_t *aux, uint32 auxn, unsigned long *p_sp, unsigned long *p_execfn) {
 ```
 
 **把 argv 与 auxv 铺成 Linux 的形状，返回初始 sp**
@@ -17039,6 +17070,23 @@ static uint32 elf_app_task_count(uint32 owner) {
 ```
 
 这个 owner 名下的活任务数
+
+### `static int32 elf_interp_path(const char *in, char *out, uint32 cap) {`
+
+```c
+static int32 elf_interp_path(const char *in, char *out, uint32 cap) {
+```
+
+**把 PT_INTERP 的绝对路径映射成本文件命名空间里的真实路径**
+- `in`：PT_INTERP 原样路径（真发行版是 /lib64/ld.so.1）
+- `out`：输出缓冲
+- `cap`：缓冲字节数（含结尾 NUL）
+**返回**：ARKRTOS_ELF_OK / ARKRTOS_ELF_ERR_INTERP（拼出来放不下）
+`ARKRTOS_ELF_INTERP_ROOT` 为空串时**逐字节原样拷贝**——这是默认档，
+行为与引入这一项之前完全一致；非空时把它当 chroot 的根，只作用于
+「读解释器这个文件」，不改进程看到的路径，也不改 ld.so 自己的搜索
+路径（那是 LD_LIBRARY_PATH / DT_RUNPATH 的事）。重复的斜杠在这里
+归一，不做任何其它规范化（不改写 `..`，不解析符号链接）。
 
 ### `static int32 elf_load_interp(elf_load_state_t *st, const char *interp_`
 
@@ -17098,7 +17146,7 @@ execve 档（start_task == 0）一个任务都不起，只把入口 / 栈指针 
 ### `static int32 elf_load(uint32 space, const char *path, int32 argc, char`
 
 ```c
-static int32 elf_load(uint32 space, const char *path, int32 argc, char *argv[], arkrtos_elf_info_t *p_info, uint32 start_task, unsigned long *p_tp) {
+static int32 elf_load(uint32 space, const char *path, int32 argc, char *argv[], int32 envn, char *envp[], arkrtos_elf_info_t *p_info, uint32 start_task, unsigned long *p_tp) {
 ```
 
 **把一份 ELF 装进指定地址空间（可选择顺手起一个降权任务）**
@@ -17182,7 +17230,7 @@ int32 arkrtos_elf_exec(const char *path, int32 argc, char *argv[]) {
 ### `int32 arkrtos_elf_exec_replace(const char *path, int32 argc, char *arg`
 
 ```c
-int32 arkrtos_elf_exec_replace(const char *path, int32 argc, char *argv[], arkrtos_elf_info_t *p_info, unsigned long *p_tp) {
+int32 arkrtos_elf_exec_replace(const char *path, int32 argc, char *argv[], int32 envn, char *envp[], arkrtos_elf_info_t *p_info, unsigned long *p_tp) {
 ```
 
 **把当前任务自己的镜像原地换掉（Linux execve 的内核落地）**
@@ -17442,8 +17490,8 @@ static int32 lx_execve(void *p_ctx) {
 与 Linux 一致的部分：任务号不变、fd 保留、成功不返回、失败
 返回负 errno 且旧镜像继续跑。
 与 Linux 不一致的部分（都在文档里写死）：
-- envp 不消费：这台机器没有环境变量这一层，新镜像拿到的是
-和刚起跑时同一张空表；
+- envp 照 Linux 约定拷成字符串表交给装载器（真 ld.so / glibc
+要读 PATH、LD_*、TZ 这些），但内核自身不解释它们；
 - 地址空间不复制（没有 fork），所以没有「父子」这回事；
 - 旧镜像的堆游标作废（新镜像的 brk/mmap 从零开始），但**已分配
 的地址不做任何回收声明**——旧镜像已经没了，没有谁还在用它们。

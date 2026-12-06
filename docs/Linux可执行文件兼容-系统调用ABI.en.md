@@ -40,7 +40,7 @@ a purely Linux-ABI static binary with its own `_start`):
 **"A static program runs" is not "Linux is supported".** Section 3 lists what is
 explicitly unsupported.
 
-## 1 Supported syscalls (85; 60 measured on QEMU, 25 table-and-host-assertion only: `pread64`, `lseek`, `ioctl`, `madvise`, `getrandom`, `readv`, `writev`, `mkdirat`, `unlinkat`, `renameat`, `truncate`, `ftruncate`, `faccessat`, `getdents64`, `newfstatat`, `fstat`, `umask`, `nanosleep`, `clock_nanosleep`, `fchmod`, `fchmodat`, `fchmodat2`, `fchown`, `fchownat`, `utimensat`)
+## 1 Supported syscalls (**112 distinct numbers** in `lx_dispatch()` - 113 `case` labels because `exit_group` has two; **72 of them** are written out one per row in the table below, while the 13 socket numbers and the per-profile features (`pselect6`, `clone`, `wait4`, `futex`, ...) are documented section by section in §8. **19 of the table rows have only the number table plus host assertions** (`pread64`, `lseek`, `ioctl`, `madvise`, `getrandom`, `readv`, `writev`, `mkdirat`, `unlinkat`, `renameat`, `truncate`, `ftruncate`, `faccessat`, `getdents64`, `newfstatat`, `fstat`, `umask`, `nanosleep`, `clock_nanosleep`); the other 53 have QEMU serial-fixture readings)
 
 Numbers follow `asm-generic` (shared by LoongArch / RISC-V / ARM64):
 

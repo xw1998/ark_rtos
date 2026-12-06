@@ -2934,8 +2934,9 @@ def check_realbin():
       E. 能力表与 ldso.c 的 #define / case 双向对齐（防「文档说支持、实现没做」）；
       F. 重定位名字与条数和 binutils readelf 逐项一致（缺工具则 SKIP 并说原因）。
 
-    不覆盖：真实二进制能不能真跑起来（现在一定跑不起来，地址窗口 2 MB 与
-    glibc 1.5 MB 就是硬墙），也不覆盖 syscall 分布——见
+    不覆盖：真实二进制能不能真跑起来——那一条由 QEMU 侧的真样本实验回答
+    （glibc 动态 hello 已跑通，见 docs/真实Linux动态链接-范围与分期.md §3），
+    探针只判静态可装载性；也不覆盖 syscall 分布——见
     docs/真实Linux二进制-需求清单与差距.md。
     """
     r = _run_check([sys.executable, os.path.join("tools", "realbin_gate.py")])
@@ -4334,7 +4335,7 @@ def check_shell_pmap_host():
 
     Honest limits:
       1) no real MMU: every paging / port / ELF entry point is a stub, and the
-         TLB is modelled by a per-space shadow copy of the 2 MB window, so
+         TLB is modelled by a per-space shadow copy of the configured App window, so
          "same VA, two frames" is a memory model, not hardware translation;
       2) one branch is deliberately left uncovered - ftest's pattern mismatch
          cannot fire on plain host RAM (it reads back what was just written),

@@ -1203,6 +1203,25 @@ PASS: LA64 内核 Shell 端到端通（横幅/help/uname/dt/ls/cat/stack/utest �
 > 这一节回答的是「App 能不能被内核挡住」，不是「多进程内存管理做好了」。
 > 边界写在 §5.12.10，读之前先看那一节。
 
+#### 5.12.0 几何：2 MB → 4 MB（2026-12-06 变更）
+
+> **这一段是给后来人读历史读数用的。** 本节 5.12.2 起的表格、条目号、`0x022…`
+> 读数都是**当时 2 MB 窗口**下的实测，原样保留作为证据；现在的布局是下表的右列。
+
+| 项 | 2 MB 时代（本页历史读数） | 现在 |
+| --- | --- | --- |
+| App 窗口 | `[0x02000000, 0x02200000)` | `[0x02000000, 0x02400000)` |
+| STLB 铺设 | way 0，一个组 | way 0 与 way 1 各一段 2 MB |
+| App UART 别名 | `0x02202000`（组 `0x01`） | `0x02402000`（组 `0x01`，窗口之上第一页） |
+| 解释器区 | 64 KiB | 256 KiB，`[+0x100000, +0x140000)` |
+| 堆 / 库 | 窗口剩余 | `[+0x140000, +0x3E0000)`，2.625 MB |
+| 帧池 | 2048 帧 / 8 MB | 4096 帧 / 16 MB（两条 PS=22 恒等映射） |
+
+为什么改：真 glibc `libc.so.6` 两个 LOAD 段合计 `0x185278` = 1.521 MB，2 MB 窗口
+分给堆的只有 640 KiB，装不下；4 MB 是 2 MB 的整数倍，`LA_PG_WIN_WAYS_N = 2`
+正好用 way 0/1，way 6/7 仍留给两条 UART 页。读数与分步见
+[真实Linux动态链接-范围与分期](真实Linux动态链接-范围与分期.md) §3 的 P1/P3。
+
 #### 5.12.1 为什么是静态条目而不是三级页表
 
 LoongArch 的 MMU 是**软填**式的：TLB 不由硬件遍历页表得到，而是由软件
@@ -12411,3 +12430,100 @@ magic 读错、写没 fault、第二条 `far` 不符、`WnR=0`、`fsr` 是转换
 - 只读页 `XN` 只是写进描述符，本档没有「从用户态跳到只读页取指」的用例，
   所以「不可执行」这一位没有运行时读数；
 - 仍然每次切表 `TLBIALL`，没有 ASID（同 §20.6）。
+
+---
+
+## 29. 真发行版 glibc 动态二进制跑通（LA64，2026-12-06）
+
+前面 §28 为止的「Linux 兼容」都是在 Ark 上编出来的夹具。这一节是第一次让
+**不是在 Ark 上编的**二进制（龙芯 glibc 2.28 工具链产出的 `hello`，`PT_INTERP`
+指向真 `ld.so.1`、`DT_NEEDED libc.so.6`）从装载一路跑到退出。
+范围与分期、复现步骤、判据原文见
+[真实Linux动态链接-范围与分期](真实Linux动态链接-范围与分期.md) §3；这里只放读数与根因。
+
+### 29.1 要打开的三档
+
+```
+make -f example/qemu_loongarch64/Makefile clean
+mkdir -p build/qemu_loongarch64
+printf '#define ARKRTOS_ELF_INTERP_ROOT "/mnt/ram"\n' > build/qemu_loongarch64/interp_root_probe.h
+make -f example/qemu_loongarch64/Makefile -j8 WIN_VA=0x120000000 \
+     EXTRA_CFLAGS='-DARKRTOS_USE_DYNLOAD=1 -DARKRTOS_LINUX_ABI_SYSSTAT=1 \
+                   -DARKRTOS_USE_PAGING_FILEMAP=1 -DARKRTOS_USE_PAGING_DEMAND=1 \
+                   -include interp_root_probe.h'
+```
+
+`ARKRTOS_LINUX_ABI_SYSSTAT=1` 只加诊断（16 槽按号直方图 + 8 条失败回看环），
+默认关时零体积；没有它，现场只剩一句 glibc 的 errno 文案。
+
+### 29.2 读数
+
+`fs put` 三个文件（`hello_p3.elf` 20 496 B、`ld.so.1` 153 280 B、`libc.so.6`
+1 571 240 B，均带尾部 32 B HMAC 签名）之后：
+
+```
+exec /mnt/ram/hello_p3.elf
+hello from real loongarch64 linux binary, argc=1
+direct write ok
+[ELF] /mnt/ram/hello_p3.elf: 148952 B, 2 segment(s), entry 0x0000000120101180,
+      sp 0x00000001203FC000, argc 1, task 6, space 1
+[ELF] /mnt/ram/hello_p3.elf: finished after 0 ms (space 1, exit code 3)
+
+lxstat: handled=19 enosys=0 efault=0 other=4 mprotect=4
+  nr 214 brk x3   nr 48 faccessat x1  nr 56 openat x2   nr 79 newfstatat x1
+  nr  63 read x1  nr 80 fstat x2      nr 222 mmap x4   nr 226 mprotect x4
+  nr  57 close x1 nr 29 ioctl x1      nr 64 write x2   nr 94 exit_group x1
+fail: last 4 of 4 negative returns (oldest first)
+  nr  48 faccessat  ret -2  arg ffffff9c 2011c590 00000004
+  nr  56 openat     ret -2  arg ffffff9c 203fabb0 00080000
+  nr  79 newfstatat ret -2  arg ffffff9c 203fabb0 203fac50
+  nr  29 ioctl      ret -25 arg 00000001 00005401 203fb748
+```
+
+四件事同时成立：`printf` 走完 stdio（第一行）、直接 `write(1,...)` 通（第二行）、
+程序自己 `return 3`（第三行）、`enosys=0` 且槽表未溢出。失败环的四条全是**正常
+探测**：`-2` = `ENOENT`（`ld.so` 依次试 `/etc/ld.so.cache` 与库搜索路径），
+`-25` = `ENOTTY`（libc 探 stdout 是不是终端）。
+
+反向判据（只传 `hello_p3.elf` + `ld.so.1`，不传 `libc.so.6`）：
+
+```
+/mnt/ram/hello_p3.elf: error while loading shared libraries: libc.so.6: cannot open
+shared object file: No such file or directory
+[ELF] /mnt/ram/hello_p3.elf: finished after 0 ms (space 1, exit code 127)
+lxstat: handled=4 enosys=0 efault=0 other=9 mprotect=0
+```
+
+明确失败、不是挂死也不是静默退出；`other=9` 是 5 次 `openat` + 4 次 `newfstatat`
+的搜索尝试，`enosys=0` 说明内核没有糊任何号。**少一个依赖库就立刻塌回真失败**，
+这也证明上面那次「跑通」不是假绿。
+
+### 29.3 定位到的根因：文件映射 + `MAP_FIXED`
+
+第一轮（`p3b4`）卡在 `libc.so.6: failed to map segment from shared object`、
+`exit code 127`。当时只有一句 errno 文案，无法判断是哪个号；加了失败回看环之后
+一次读数就钉住了：
+
+```
+fail: last 4 of 4 negative returns (oldest first)
+  nr 222 mmap ret -38 arg 202ba000 00008000 00000003
+```
+
+`0x202BA000` = 堆基址 `0x20140000` + `0x17A000`，`0x8000` = 32 KiB，`flags=3` =
+`MAP_PRIVATE|MAP_FIXED`。glibc 的 `_dl_map_segments()` 先 `mmap` 一段、其余段
+**一律用 `MAP_FIXED` 钉在 `l_addr + vaddr`**；而 `lx_mmap()` 当时对「非匿名」一律
+回 `-ENOSYS`，于是整条链断在这里。
+
+修法（`arkrtos_linux_abi.c` / `lx_mmap_file()`）与六条边界见
+[Linux可执行文件兼容-系统调用ABI](Linux可执行文件兼容-系统调用ABI.md) §8.5b。
+要点：**同址落址、不挪到别处再返回同一个地址**；只接受堆窗口内页对齐的地址；
+`MAP_SHARED` + `MAP_FIXED` 仍如实 `-ENOSYS`（写回记账与「覆盖别处映射」叠加未验证）。
+
+### 29.4 这一节的边界
+
+- **只跑过 QEMU LA64**，真机（3A5000 一类）未验；`drvblk` 的介质是 `.bss` 里的
+  4 MB RAM 数组，每次重启都要重传，`fs put` 约 1.5–2 KB/s ⇒ 一次完整跑约 13 分钟。
+- **只跑过一个二进制**：glibc 2.28 的 `hello`（`printf` + `write` + `return 3`）。
+  `libc` 里更大的面（`malloc`、`pthread`、`dlopen`、`locale`）没有夹具读数，
+  不能从这一条推出「发行版程序都能跑」。
+- **P4 musl 未开始**：本机没有 LA64 musl 交叉工具链，门禁该档 SKIP 并打印原因。
