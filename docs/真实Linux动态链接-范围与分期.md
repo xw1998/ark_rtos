@@ -185,7 +185,7 @@ python tools/realbin_run.py \
 
 | # | 改什么 | 判据 |
 | --- | --- | --- |
-| 1 | 解释器窗口 64 KiB → 256 KiB（`ARKRTOS_ELF_INTERP_SIZE`，板级；主镜像与解释器区间不重叠这条既有检查仍要过） | `elf_check_range()` 不报重叠；153 248 B 的 `ld.so.1` 全段装进 `[interp_lo, interp_hi)` |
+| 1 | 解释器窗口 64 KiB → 256 KiB（`ARKRTOS_ELF_INTERP_SIZE`，板级；主镜像与解释器区间不重叠这条既有检查仍要过）→ P4 再扩到 **1 MiB**（musl 的那份 794 208 B 装不下 256 KiB） | `elf_check_range()` 不报重叠；153 248 B 的 `ld.so.1`、794 208 B 的 musl `libc.so` 都全段装进 `[interp_lo, interp_hi)` |
 | 2 | `PT_INTERP` 的**根前缀** `ARKRTOS_ELF_INTERP_ROOT`（默认 `""`，空串时与现在逐字节同路径） | 空串档镜像与原来逐字节相同（`size` 三项相等）；非空档 `/lib64/ld.so.1` 解析到卷内文件 |
 | 3 | `execve` 真传 `envp`（现在恒 `NULL`）：读 `envp` 数组、把字符串搬进用户栈、`envp[0..n]` 真填 | 夹具读 `envp` 得到期望值；空 `envp` 与现在逐字节相同 |
 
@@ -264,13 +264,105 @@ fail: last 8 of 9 negative returns (oldest first)
 ——内核没有把任何号糊过去。**这一条同时证明「跑通不是靠假成功」**：少一个依赖库，
 立刻回到明确的失败。
 
-### P4 musl（外部工具链依赖，先记账）
+**堆区缩到 1.875 MB 后的回归（2026-12-06）**：解释器窗口扩到 1 MiB 后，
+窗内堆/库区从 2.625 MB 缩到 1.875 MB（`[+0x200000, +0x3E0000)`），而 glibc
+`libc.so.6` 是 1 571 208 B，只剩 394 872 B 给 `brk`——所以这条必须重跑，不能靠
+「大小算得下」代替。实测读数与扩充前逐条一致：
 
-- **现状**：本机没有 `loongarch64-linux-musl-gcc`（§4 已核，`find` 无命中）。
-- 没有工具链就**不写「已支持 musl」**。P4 的入口判据是「拿到可复现的 musl LA64
-  交叉工具链」，在此之前 P4 记为**外部依赖**，与「欠账」分开。
-- 拿到工具链后的顺序：静态 musl（判据同 §5.3 的四条）→ 动态 musl
-  （`PT_INTERP`/`NEEDED` 递归由 musl 自己的 `ld-musl` 做，内核侧同 P1）。
+```
+direct write ok
+hello from real loongarch64 linux binary, argc=1
+[ELF] /mnt/ram/hello_p3.elf: finished after 0 ms (space 1, exit code 3)
+lxstat: handled=19 enosys=0 efault=0 other=4 mprotect=4
+  nr 214 brk x3  nr 48 faccessat x1  nr 56 openat x2  nr 79 newfstatat x1
+  nr  63 read x1  nr 80 fstat x2  nr 222 mmap x4  nr 226 mprotect x4
+  nr  57 close x1  nr 29 ioctl x1  nr 64 write x2  nr 94 exit_group x1
+```
+
+`brk` 三次都成功、`other=4` 仍是四条正常的失败探测，与旧读数一致。夹具在
+`example/qemu_loongarch64/elf/glibc/hello_glibc.c`（同样不进常规镜像）。
+
+### P4 musl 动态（2026-12-06 跑通，读数如下）
+
+**达标读数**（QEMU LA64，`exec /mnt/ram/hello_musl.elf`）：
+
+```
+hello from musl loongarch64, argc=1
+direct write ok
+[ELF] /mnt/ram/hello_musl.elf: 794369 B, 3 segment(s), entry 0x00000001201C5730,
+      sp 0x00000001203FC000, argc 1, task 6, space 1
+[ELF] /mnt/ram/hello_musl.elf: finished after 0 ms (space 1, exit code 3)
+lxstat: handled=10 enosys=0 efault=0 other=0 mprotect=2
+  nr  96 set_tid_address    x1
+  nr 214 brk                x2
+  nr 222 mmap               x1
+  nr 226 mprotect           x2
+  nr  29 ioctl              x1
+  nr  66 writev             x1
+  nr  64 write              x1
+  nr  94 exit_group         x1
+```
+
+四条判据与 P3 同口径：① 程序自己的两行 stdout 出现；② 退出码是被测源码的
+`return 3`；③ `enosys=0`、`efault=0`——内核没有把任何号糊过去，也没有错误路径；
+④ 入口 `0x1201C5730` = `INTERP_BASE(0x120100000)` + musl `libc.so` 的 `e_entry`
+（`0xc5730`），证明跳的是写进去的那份、不是残帧。`handled=10` 恰好是 musl
+动态 hello 的全部 syscall 面（`set_tid_address/brk/mmap/mprotect/ioctl/writev/
+write/exit_group`），比 glibc 的 4 条更宽——`mprotect` 两次是 musl 装载器把
+自己与 libc 的 RELRO 段改回只读。**没有 `-ENOSYS` 要补**，P2 的 syscall 面
+对 musl 这一档也是够的。
+
+**一个必须记住的几何事实**：musl 的 `libc.so` 就是 `ld-musl-loongarch64.so.1`
+（同一个文件，装两次），本仓自建 + strip 后 **794 208 B**；glibc `ld.so.1` 只有
+153 248 B。原来的 256 KiB 解释器窗口装不下 musl 那一份，`exec` 只回
+`dynamic interpreter missing or unusable (PT_INTERP)`（`rc=-9`），看不出是窗口
+小。**2026-12-06 把 `ARKRTOS_ELF_INTERP_SIZE` 从 256 KiB 改成 1 MiB**（几何见
+[QEMU模拟器移植与验证](QEMU模拟器移植与验证.md) §5.12.0），glibc 与 musl 两档
+在同一个窗口下都复跑过。
+
+**工具链配方（可复现，本机实测）**：机器上没有 `loongarch64-linux-musl-gcc`，
+用 `zig cc -target loongarch64-linux-musl`（zig 0.15.1）+ gitee 镜像的 musl
+源码自建。三处必要修补，全部在**源码树内**、不进内核、不进仓库：
+
+1. `configure --target=loongarch64 CC="zig cc -target loongarch64-linux-musl"
+   AR="zig ar" RANLIB="zig ranlib" --prefix=<out>`；
+2. musl 的 `.s`/`.S` 汇编规则要显式 `-x assembler-with-cpp`（`zig cc` 走 clang，
+   不预处理 `.s` 就不展开 `src/fenv/loongarch64/fenv.S` 里的 `#define FCSR $fcsr0`，
+   报 `invalid operand for instruction`）；
+3. `lib/libc.a` / `lib/libc.so` 的链接命令行在 Windows 上超过 32 KB，
+   改成响应文件：`find obj/src -name '*.o' > libc.a.rsp` + `zig ar rc … @libc.a.rsp`，
+   `libc.so` 同理用 clang 的 `@rsp`；`make LDFLAGS=-s` 顺手把符号表去掉
+   （4 067 272 B → 794 208 B，`fs put` 约 2.3 KB/s，这一条省 25 分钟）。
+
+产物用自己的 musl 头 + crt 交叉编译：
+
+```sh
+zig cc -target loongarch64-linux-musl -O2 -nostdinc -ffreestanding \
+  -I<musl>/arch/loongarch64 -I<musl>/arch/generic -I<musl>/src/include \
+  -I<musl>/src/internal -I<musl>/obj/include -I<musl>/include \
+  -dynamic -L<musl>/lib -Wl,--image-base=0x120000000 hello.c -o hello_musl.elf
+```
+
+`readelf -l/-d` 应看到 `INTERP /lib/ld-musl-loongarch64.so.1`（本仓探针用
+`/lib/libc.so`，两者都指向同一份文件，省一次 794 KB 传输）与 `NEEDED libc.so`。
+装载时 `--put …:/lib/libc.so`，`exec /mnt/ram/hello_musl.elf`。
+
+**门禁**：`tools/realbin_musl_gate.py`（`ci_gate` 里叫 `musl-dyn`）把上面这套
+按五条判据串起来跑——`interp-window`（libc.so ≤ `ARKRTOS_ELF_INTERP_SIZE`，
+打印余量百分比）、`fixture`（用 zig cc 现编仓内夹具，核对 `PT_INTERP` /
+`DT_NEEDED` / 最低 `PT_LOAD` 在窗口内）、`kernel`（动态档镜像构建）、
+`entry`（`e_entry = INTERP_BASE + libc 的 e_entry`）、`exec`（四条串口读数）。
+夹具是 `example/qemu_loongarch64/elf/musl/hello_musl.c`。缺 zig 或缺自建
+musl sysroot（`ARKRTOS_MUSL_LA64`，默认 `D:/tmp/musl-out`）时打印
+`MUSL-DYN-GATE SKIP: <原因>` 并退出 0——不伪造 PASS。
+
+**一个踩过的坑（写夹具时记住）**：musl 的 `stdio.h` 把 `stdout` 展开成隐藏符号
+`__stdout_FILE`（`readelf -s libc.so` 的 `.dynsym` 里只有 `stdout`），所以
+`fflush(stdout)` 会让 lld 报 `undefined hidden symbol: __stdout_FILE`。夹具里
+不调 `fflush`，靠进程退出时 libc 自己 flush；`printf` 本身不引用该符号。
+
+**仍未做**：静态 musl 的独立读数（同工具链能出，本轮只跑了更强的动态那条）、
+ALPINE/Debian 整包（§4 已定不做下载）。
 
 ---
 
@@ -279,7 +371,7 @@ fail: last 8 of 9 negative returns (oldest first)
 | 依赖 | 状态 | 不满足时的处置 |
 | --- | --- | --- |
 | 龙芯 glibc 工具链（含真 `ld.so.1`、`libc.so.6`） | **本机已有**（`D:/tmp/la64linux/…rc1.4`） | — |
-| LA64 musl 交叉工具链 | **没有** | P4 记为外部依赖，不伪装；门禁在缺工具时 SKIP 并打印原因 |
+| LA64 musl 交叉工具链 | **已自建**（2026-12-06，zig cc + gitee musl 镜像，配方见 §3 P4） | 换机器重跑时先按配方构建到同一路径；`.ko`/发行版包仍不做 |
 | 发行版镜像（Debian/Alpine 整包） | 没有，也**不下载** | 用同源工具链产物，路径可控、可离线复现 |
 | 符号版本匹配 / IFUNC / RELRO 保护 | **由 glibc `ld.so` 自己做** | 内核不实现；内核只保证「装进去 + syscall 在」 |
 | `dlopen` 运行期加载 | 不在本期 | 属 `ld.so` + `libc` 的用户态行为，内核不参与 |

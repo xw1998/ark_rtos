@@ -2950,6 +2950,50 @@ def check_realbin():
     else:
         fail("realbin", txt[-320:])
 
+def check_musl_dyn():
+    """真 musl 动态链接（P4）端到端门禁。
+
+    与 realbin 的区别：那一档只判「静态可装载性」，这一档要的是**真的跑起来**。
+    musl 的 libc.so 是 794 208 B 的 DYN 共享对象（BIND_NOW + RELA），比 glibc
+    的 ld.so.1 大 5 倍，它把解释器窗口的容量、PT_INTERP 解析、NEEDED 递归、
+    TLS 与 RELA 重定位、动态 syscall 面全部串起来验一遍。
+
+    假绿形态有三种，tools/realbin_musl_gate.py 逐条挡住：
+      A. 用 zig 缓存里的桩 libc.so（0 字节 .text、entry 0x0）凑数——那样装进去
+         必然 INE，门禁要求的是自建 sysroot 里真编出来的那份；
+      B. 解释器窗口塞得下但几何算错——先单独核对 libc.so <= ARKRTOS_ELF_INTERP_SIZE
+         并打印余量百分比；
+      C. 跑出 hello 但其实是静态路径——四条读数里 `hello from musl ...` 来自
+         libc 的 printf、`direct write ok` 来自裸 syscall、`exit code 3` 来自返回值
+         透传、`lxstat` 的 enosys=0/efault=0 证 syscall 面没有未实现或错翻译。
+
+    缺 zig 或自建 musl sysroot 时打印 `MUSL-DYN-GATE SKIP: <原因>` 并退出 0——
+    这与 docs/真实Linux动态链接-范围与分期.md「门禁在缺工具时 SKIP」一致，
+    不去伪造 PASS。
+
+    不覆盖：整包镜像（示例镜像仍只带 glibc 档）、静态 musl 独立读数（zig 自带
+    crt1.o 与仓内 crt 冲突，静态档证明不了用的是自建 libc.a，故不作判据）。
+    """
+    r = _run_check([sys.executable, os.path.join("tools", "realbin_musl_gate.py")])
+    txt = ((r.stdout or "") + (r.stderr or "")).strip()
+    if "MUSL-DYN-GATE SKIP" in txt:
+        reason = ""
+        for line in txt.splitlines():
+            if "MUSL-DYN-GATE SKIP" in line:
+                reason = line.strip()
+                break
+        skip("musl-dyn", reason)
+        return
+    if r.returncode == 0 and "MUSL-DYN-GATE OK" in txt:
+        ok("musl-dyn",
+           "libc.so 794208 B fits INTERP_SIZE with headroom / zig cc fixture "
+           "(PT_INTERP=/lib/libc.so, DT_NEEDED, in-window PT_LOAD) / dynamic-tier "
+           "kernel build / QEMU readings: hello from musl argc=1 + direct write + "
+           "exit code 3 + lxstat enosys=0 efault=0 + entry = INTERP_BASE + libc "
+           "e_entry")
+    else:
+        fail("musl-dyn", txt[-320:])
+
 def check_fork():
     """Linux fork/clone + wait4（ARKRTOS_USE_LINUX_FORK）必须两头都是读数。
 
@@ -6943,6 +6987,8 @@ LOCAL_TOOLCHAIN = {
     "net-virtio": "LA64 cross gcc + qemu-system-loongarch64",
     "bus-line": "LA64 cross gcc + qemu-system-loongarch64",
     "realbin": "LA64 cross gcc (+ loongarch64-linux-gnu-readelf for one check)",
+    "musl-dyn": "zig cc + self-built musl LA64 sysroot (ARKRTOS_MUSL_LA64) + "
+                "make + qemu-system-loongarch64",
     "sec-crc": "armclang (Keil MDK)",
     "analyzer": "RV32 cross gcc with -fanalyzer (GCC 10+)",
 }
@@ -7079,6 +7125,7 @@ CHECK_TABLE = (
     ("bus-line", check_bus_line),
     ("dynlink", check_dynlink),
     ("realbin", check_realbin),
+    ("musl-dyn", check_musl_dyn),
     ("sec-crc", check_sec_crc),
     ("icount-stack", check_icount_stack),
     ("cpp", check_cpp),

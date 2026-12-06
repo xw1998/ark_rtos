@@ -182,12 +182,14 @@
  *
  * 动态链接（PT_INTERP）的解释器区：4 MB 窗口按下面的界线分——
  *   主程序  [APP_BASE + 0x000000, APP_BASE + 0x100000)  1 MB
- *   解释器  [APP_BASE + 0x100000, APP_BASE + 0x140000)  256 KB
- *   堆/库   [APP_BASE + 0x140000, APP_BASE + 0x3E0000)  2.625 MB（lx_heap_base 起）
+ *   解释器  [APP_BASE + 0x100000, APP_BASE + 0x200000)  1 MB（2026-12-06 由 256 KB 扩）
+ *   堆/库   [APP_BASE + 0x200000, APP_BASE + 0x3E0000)  1.875 MB（lx_heap_base 起）
  *   栈      [.., APP_BASE + 0x3F4000)
  *   argv/auxv 区 [APP_BASE + 0x3F4000, APP_BASE + 0x400000)
- * 堆/库区从 640 KB 扩到 2.625 MB 是为真实 glibc：ld.so 用 mmap 把
- * libc 的 PT_LOAD 整段（约 1.52 MB）放进这块，还要给 brk/malloc 留余量。
+ * 解释器区按「真发行版的解释器」定：glibc `ld.so.1` 153 248 B，musl
+ * `libc.so`（即 ld-musl-loongarch64.so.1）794 208 B，256 KB 两样都装不下
+ * 后一样。堆/库区仍要放 glibc libc.so.6 的 PT_LOAD（约 1.52 MB）与 brk/malloc，
+ * 1.875 MB 实测够（P3/P4 各跑一遍，见 docs/真实Linux动态链接-范围与分期.md）。
  * 解释器区与主程序区不重叠，装载器对两者都做区间判据；这两个宏只在
  * ARKRTOS_USE_DYNLOAD=1 时才被读（关档零变化）。
  * ============================================================ */
@@ -212,8 +214,17 @@
 #ifndef ARKRTOS_ELF_INTERP_BASE
 #define ARKRTOS_ELF_INTERP_BASE      (ARKRTOS_ELF_WINDOW_BASE + 0x00100000u)
 #endif
+/* 解释器窗口按「真发行版的解释器」定，不按自研 ld-ark.so 定：
+ *   - glibc  `ld.so.1`           153 248 B（2026-12-06 实测，见
+ *                                docs/真实Linux动态链接-范围与分期.md §3）
+ *   - musl   `libc.so`（= ld-musl-loongarch64.so.1）
+ *                                794 208 B（同页 P4，本仓自建 + strip 后）
+ * 256 KiB 装不下 musl 那一份，装不下时 exec 只会给一句 ERR_INTERP，看不出
+ * 是「窗口小」还是「文件坏」——所以这里按 1 MiB 留 25% 余量。窗口仍是
+ * ARKRTOS_ELF_WINDOW_SIZE 的一部分，主镜像与解释器区间不许重叠这条检查不变；
+ * 堆基址由 lx_heap_base() 现从 INTERP_BASE + INTERP_SIZE 起算，跟着走。 */
 #ifndef ARKRTOS_ELF_INTERP_SIZE
-#define ARKRTOS_ELF_INTERP_SIZE      (256u * 1024u)
+#define ARKRTOS_ELF_INTERP_SIZE      (1024u * 1024u)
 #endif
 #undef  ARKRTOS_USE_MODLOAD
 #define ARKRTOS_USE_MODLOAD          1

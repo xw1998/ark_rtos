@@ -277,8 +277,9 @@ text 54536 / data 80 / bss 18032
 
 > **Geometry change (2026-12-06).** The App window is now 4 MB
 > (`0x02000000..0x02400000`), laid out over STLB ways 0 and 1; the App UART alias
-> moved to `0x02402000`, the interpreter region is 256 KiB at `+0x100000`, the
-> heap/library span is `[+0x140000, +0x3E0000)` (2.625 MB), and the frame pool is
+> moved to `0x02402000`, the interpreter region is 1 MiB at `+0x100000` (grown
+> from 256 KiB on 2026-12-06: musl's `libc.so` is 794 208 B), the
+> heap/library span is `[+0x200000, +0x3E0000)` (1.875 MB), and the frame pool is
 > 4096 frames (16 MB, two PS=22 identity pairs). Every 2 MB reading on this page
 > is the measurement of its time and is kept as evidence — it does not describe
 > the current layout. Why: glibc's `libc.so.6` LOAD segments total 1.521 MB, and

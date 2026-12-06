@@ -29,9 +29,9 @@
 
 | 宏 | 值 | 含义 |
 | --- | --- | --- |
-| `ARKRTOS_ELF_WINDOW_BASE` / `_SIZE` | `0x02000000` / `0x00200000` | ELF 用户窗口（原有） |
-| `ARKRTOS_ELF_INTERP_BASE` | `0x02100000` | 解释器装载基址（窗口内，主程序区之上） |
-| `ARKRTOS_ELF_INTERP_SIZE` | `64 KB` | 解释器可用区间 |
+| `ARKRTOS_ELF_WINDOW_BASE` / `_SIZE` | `0x02000000` / `0x00400000` | ELF 用户窗口（4 MB，按真 `libc.so.6` 的量级定） |
+| `ARKRTOS_ELF_INTERP_BASE` | `0x02100000` | 解释器装载基址（窗口内，主程序区之上；构建时以 `WIN_VA` 平移） |
+| `ARKRTOS_ELF_INTERP_SIZE` | `1 MiB` | 解释器可用区间（2026-12-06 由 64 KB → 256 KB → 1 MiB；musl `libc.so` 794 208 B） |
 
 两条硬规则：解释器区间必须落在 ELF 窗口内；主程序区与解释器区**不许重叠**
 （重叠即 `ERR_LAYOUT`，不挑一个「能跑就行」的解法）。`lx_heap_base()` 在开档

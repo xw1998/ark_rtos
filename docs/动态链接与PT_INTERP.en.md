@@ -27,9 +27,9 @@ Board layout (`board/qemu_loongarch64/arkrtos_board_config.h`):
 
 | Macro | Value | Meaning |
 | --- | --- | --- |
-| `ARKRTOS_ELF_WINDOW_BASE` / `_SIZE` | `0x02000000` / `2 MB` | ELF user window |
-| `ARKRTOS_ELF_INTERP_BASE` | `0x02100000` | interpreter load base |
-| `ARKRTOS_ELF_INTERP_SIZE` | `64 KB` | interpreter region |
+| `ARKRTOS_ELF_WINDOW_BASE` / `_SIZE` | `0x02000000` / `4 MB` | ELF user window |
+| `ARKRTOS_ELF_INTERP_BASE` | `0x02100000` | interpreter load base (shifted by `WIN_VA` at build time) |
+| `ARKRTOS_ELF_INTERP_SIZE` | `1 MiB` | interpreter region (64 KB -> 256 KB -> 1 MiB on 2026-12-06; musl `libc.so` is 794 208 B) |
 
 Rules: the interpreter region must lie inside the window; main image and
 interpreter must not overlap (`ERR_LAYOUT` otherwise, no "good enough" fallback).
