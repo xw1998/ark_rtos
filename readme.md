@@ -111,6 +111,7 @@ Ark RTOS 把这件事拆成五层，每层各拦一种失败，且每一层的"�
 | 安全基线自检（`sec`，只读 12 项） | F427 上 `sec` 报 **12 checks - pass 8, fail 0, finding 2, skip 2**：机制缺口打到 `FIND`（无签名、控制台无认证），看不见的通路打 `SKIP` 并写原因（开机不复核 CRC、无选项字节读取），不拿 PASS 蒙过去 | [安全基线自检](docs/安全基线自检.md) |
 | App 崩溃的硬件安全态（"遗言"） | F427 上 App 越权崩溃后内核在收尸时执行遗言，`hwsafe` 报 `neutralized=6 last_owner=12`，LED 目视由亮转灭 | [App崩溃硬件安全与遗言机制](docs/App崩溃硬件安全与遗言机制.md) |
 | 跨设备软总线 | F427 板内两节点 `bus selftest` **10 项全 PASS**（`checks 56, failed 0`），`bus info` 报 `ark_softbus 18c6ccf` | [软总线接入](docs/软总线接入.md) |
+| 虚拟化应用（QEMU 双目标） | LA64 与 RV32 各跑同一套：3 个 blob 全部装载、两次 `exit 0`；`lx_demo` **1762 条指令逐次相同**；`svc_demo` `traps=0 wakes=2`（指令数 36117~36119，如实记波动）；**跨目标的 linux stat 行逐字一致** | [ark_vm虚拟化应用接入](docs/ark_vm虚拟化应用接入.md) §12 |
 
 ## 核心特性
 
@@ -139,6 +140,10 @@ Ark RTOS 把这件事拆成五层，每层各拦一种失败，且每一层的"�
 - **运行中升级**：两个小程序之间可以交接控制权（状态记录 + 请求记录两个文件，三条硬规则），旧版让出、新版接手，期间不停机、受控量不回零
 - **App 崩溃的硬件安全态（"遗言"）**：App 控制硬件（电机 / 继电器……）时崩溃，由**内核**在任务收尸时执行驱动注册的"中和"回调或 App 声明过的遗言，把设备带回安全态；无缝升级的"计划内交接"只摘台账、不抖动硬件。默认关
 - **跨设备软总线**：事件 / 远程调用 / 数据平面三层（`ark_softbus` 同步副本），板级三钩子 + `bus` 命令，MCU 档按需裁剪。默认关
+- **虚拟化应用（ark_vm）**：第五种用户态形态——把一份 `.arkvm` 镜像（RV32I 指令）交给内核里的解释器跑，
+  同一份二进制跨架构搬运不用重编；`vm run/list/kill/stat/info` 五条命令，Kconfig `ARKRTOS_USE_ARKVM`
+  默认 n，关闭档这两个源文件都不进构建（命令与 `arkvm_*` 符号都不存在）。上游 `ark_vm` 按版本同步（现 0.1.0 / M5 热路径，`vm info` 自报来源 commit），
+  是**逻辑沙箱不是硬件沙箱**，见 [虚拟化应用接入](docs/ark_vm虚拟化应用接入.md)。默认关
 - **内核与芯片解耦**：采用 RT-Thread 类似的分层架构，内核零芯片依赖，移植只需修改 board/ 目录
 
 ## 例程一览
@@ -174,7 +179,9 @@ Ark RTOS 把这件事拆成五层，每层各拦一种失败，且每一层的"�
 | LoongArch32 | 按核心 | TLB / 地址窗口 | **MCU 级**（PLV0、无分页、无用户态；LA32 只有 MCU 芯片）：已在本机自建的 `qemu-system-loongarch32`（机器 `ls3a5k32`）上实跑，见 `docs/QEMU模拟器移植与验证.md` §6.1.4 / §6.1.5 |
 
 > **没有板子时**：RV32 与 LA64 两个移植可以直接在 QEMU 上跑通全功能档（命令与实测读数见
-> [`docs/QEMU模拟器移植与验证.md`](docs/QEMU模拟器移植与验证.md)）。ARM 家族也已上模拟器：
+> [`docs/QEMU模拟器移植与验证.md`](docs/QEMU模拟器移植与验证.md)）。虚拟化应用也在这两个目标上各有读数
+> （`vm info` 报 `ark_vm 0.1.0 (2f3b41a) guest-abi=1`，见 [接入文档](docs/ark_vm虚拟化应用接入.md) §12）。
+> ARM 家族也已上模拟器：
 > `mps2-an386`（Cortex-M4）能跑出节拍、任务切换、SVC 读数与信号量同步四条链路的读数
 > （判词 `arm_cortex_m4_runs_on_qemu`，见该文档 §12），但那是**最小档**——FPU / MPU / 特权级
 > 以及 FS / SHELL / LOG / SMP 全部显式关闭，所以它**不是** MPU 保护机制的验证，也不与 RV32/LA64
@@ -865,7 +872,7 @@ STM32F427VGTx @96 MHz，DAPLink（SWD 两线，无 SWO）经 mdkdebug 的 SWD tr
 | 看调度器怎么实现、实测代价账怎么算 | [调度器说明](docs/调度器说明.md) |
 | 看内存保护怎么起效、App 越权会怎样 | [内存保护与App越权验证](docs/内存保护与App越权验证.md) |
 | 把 Linux / Windows 上的 C 程序搬过来 | [POSIX与Windows兼容层说明](docs/POSIX与Windows兼容层说明.md) |
-| 在 MMU 档上跑 Linux 的静态可执行文件（只发 Linux 系统调用号） | [Linux可执行文件兼容-系统调用ABI](docs/Linux可执行文件兼容-系统调用ABI.md)（29 个 asm-generic 号的实测读数、两个 ABI 的分界、明确不支持项、syscall 门禁 13 项 + fork 门禁 36 项） |
+| 在 MMU 档上跑 Linux 的静态可执行文件（只发 Linux 系统调用号） | [Linux可执行文件兼容-系统调用ABI](docs/Linux可执行文件兼容-系统调用ABI.md)（29 个 asm-generic 号的实测读数、两个 ABI 的分界、明确不支持项、linux-abi 门禁 14 条 QEMU 读数 + fork 门禁 322 条（十档，2026-12-06 实测）) |
 | 想知道它和 Linux 比还差什么 | [与Linux差距盘点](docs/与Linux差距盘点.md) |
 | 写 socket / select 程序 | [socket与select兼容层](docs/socket与select兼容层.md) |
 | 加一个「放在文件系统里、想跑就跑」的小程序 | [小程序设计](docs/小程序设计.md) |
@@ -888,6 +895,7 @@ STM32F427VGTx @96 MHz，DAPLink（SWD 两线，无 SWO）经 mdkdebug 的 SWD tr
 | [svcrtos_new](https://gitee.com/xw19981010/svcrtos_new) | 前身项目（承上启下）：Ark RTOS 的内核与示例工程来自它 |
 | [ark-shell](https://gitee.com/xw19981010/ark-shell.git) | 内核控制台的上游组件（`kernelsrc/shell/` 为原样引入 + 一个 Ark RTOS 平台适配层） |
 | [ark_vfs](https://gitee.com/xw19981010/ark_vfs) | 零依赖 VFS，文件路径命名空间的上游（`kernelsrc/components/ark_vfs/` 为同步副本） |
+| [ark_vm](https://gitee.com/xw19981010/ark_vm) | RV32I 解释器与虚拟化应用运行时，上游（`kernelsrc/components/arkvm/` 为同步的合并产物，版本由 `tools/sync_arkvm.py` 写入） |
 | [mdk_agent_mcp](https://gitee.com/xw19981010/mdk_agent_mcp.git) | 自动化编译 / 烧录 / 上板调试通道 |
 
 ## 许可与版本

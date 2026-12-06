@@ -37,7 +37,7 @@
 | Read the verification-carrier page in English | [验证载体分级.en.md](验证载体分级.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
 | 想**像 VxWorks 那样把可下载模块装进已跑着的系统**（`ld /mnt/ram/modhello.o a b`、`lkup`、`modules`、`unld`） | [MMU平台可下载模块-VxWorks式.md](MMU平台可下载模块-VxWorks式.md)（`ET_REL` 现场链接、内核符号导出表、支持的重定位类型、PLV0 取舍、**与 ELF 是并列的两种模型不是替代**、装载器要 4 KB 栈这个真 bug） |
 | Read the same page in English | [MMU平台可下载模块-VxWorks式.en.md](MMU平台可下载模块-VxWorks式.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
-| 想让**同一份应用二进制跨架构跑**（`.arkvm` 虚拟化应用，RV32I 解释器） | [ark_vm虚拟化应用接入.md](ark_vm虚拟化应用接入.md)（第五种应用形态；Kconfig `ARKRTOS_USE_ARKVM` 默认 n、`vm run/list/kill/stat` 四条命令、port 六回调映射、arena/栈/镜像/优先级预算、QEMU rv32 实跑 `hello, ark_vm` + `[VM] exit 0` 与三条负对照、**逻辑沙箱不是硬件沙箱**、关闭档零变化的核对口径、未测项） |
+| 想让**同一份应用二进制跨架构跑**（`.arkvm` 虚拟化应用，RV32I 解释器） | [ark_vm虚拟化应用接入.md](ark_vm虚拟化应用接入.md)（第五种应用形态；Kconfig `ARKRTOS_USE_ARKVM` 默认 n、`vm run/list/kill/stat/info` 五条命令、port 六回调映射、arena/栈/镜像/优先级预算、QEMU rv32 实跑 `hello, ark_vm` + `[VM] exit 0` 与三条负对照、**逻辑沙箱不是硬件沙箱**、关闭档零变化的核对口径、未测项；§12 记 0.1.0/M5 的同步三件套（`tools/sync_arkvm.py` + `VENDOR.md` + 生成头）、`vm info` 版本自报、LA64 与 RV32 双目标的门禁读数与口径订正） |
 | Read the ark_vm integration page in English | [ark_vm虚拟化应用接入.en.md](ark_vm虚拟化应用接入.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
 | 搞懂文件路径怎么解析、挂载点怎么设、`/dev` 与 `/mnt` 从哪来 | [VFS路径命名空间.md](VFS路径命名空间.md)（挂载点、路径解析、根目录约定、设备与持久卷的位置） |
 | 用英文读同一份 VFS 命名空间说明 | [VFS路径命名空间.en.md](VFS路径命名空间.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |

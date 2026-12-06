@@ -186,6 +186,13 @@ per item.
 - **Cross-device soft bus**: events, remote calls and a data plane (a synced copy of
   `ark_softbus`), wired up through three board hooks plus the `bus` shell command, trimmed by an MCU
   profile. Off by default
+- **Virtualised apps (ark_vm)**: a fifth user-space form -- a `.arkvm` image (RV32I code) runs on an
+  interpreter inside the kernel, so one binary moves across architectures without a rebuild;
+  `vm run/list/kill/stat/info`. Kconfig `ARKRTOS_USE_ARKVM` defaults to n: with the switch off neither
+  source file is compiled, so neither the command nor any `arkvm_*` symbol exists.
+  Upstream `ark_vm` is synced by version (now 0.1.0, the M5 hot path; `vm info` self-reports the
+  source commit). It is a **logical sandbox, not a hardware one** -- see
+  [the integration page](docs/ark_vm虚拟化应用接入.en.md). Off by default
 - **Kernel decoupled from silicon**: an RT-Thread-style layering where the kernel has zero chip
   dependencies, so a port touches only `board/`
 
@@ -223,7 +230,9 @@ board self-test:
 | LoongArch32 | Per core | TLB / address windows | **MCU tier** (PLV0, no paging, no user mode; LA32 ships as MCU silicon only): runs on the locally built `qemu-system-loongarch32` (machine `ls3a5k32`), see docs/QEMU模拟器移植与验证.md section 6.1) |
 
 > **No board at hand?** The RV32 and LA64 ports run the full feature set on QEMU (commands and
-> measured readings: docs/QEMU模拟器移植与验证.md). The ARM family is on a simulator too: `mps2-an386`
+> measured readings: docs/QEMU模拟器移植与验证.md). The virtualised app also has readings on both targets
+> (`vm info` reports `ark_vm 0.1.0 (2f3b41a) guest-abi=1`, see [the integration page](docs/ark_vm虚拟化应用接入.en.md) section 12).
+> The ARM family is on a simulator too: `mps2-an386`
 > (Cortex-M4) produces readings for tick, task switching, SVC time and semaphore hand-off (verdict
 > `arm_cortex_m4_runs_on_qemu`, section 12 of that document), but that is the **minimal tier** --
 > FPU / MPU / privilege levels and FS / SHELL / LOG / SMP are all explicitly off, so it is **not** a
@@ -969,6 +978,7 @@ Closed on hardware:
 | Placement of `install <slot>` in fixed-slot mode | `install 2` lands at `0x080A0000` and is still there after `reboot` (`RUNNING`); installing slot 1 does not disturb slot 2. Before the fix the boot scan moved the image to `0x08060000` and erased the config slot (see [docs/配置区与安装策略.md](docs/配置区与安装策略.md) section 3.2.1) |
 | Soft bus (two nodes in one firmware) | `bus selftest` on F427 passes all 10 stages (`checks 56, failed 0`); `bus info` reports `ark_softbus 18c6ccf`, matching the synced copy |
 | Soft bus over a physical line (QEMU) | Two QEMU LA64 instances joined over the second UART: A's heartbeat is really received (`rx topic=line/hb len=5`), the RPC reply passes a byte+1 check (`echo=ok`), and with no peer the node must fail (`result=fail (no reply)`). Not verified on real boards | [QEMU port](docs/QEMU模拟器移植与验证.en.md) section 9.14 |
+| Virtualised app (two QEMU targets) | Same suite on LA64 and RV32: all 3 blobs load and both runs `exit 0`; `lx_demo` is **1762 instructions, identical every run**; `svc_demo` reports `traps=0 wakes=2` (instruction count 36117..36119 -- the spread is recorded, not hidden); the **linux stat line is byte-identical across targets** | [ark_vm integration](docs/ark_vm虚拟化应用接入.en.md) section 12 |
 
 Still not verified on hardware, or not closed:
 
@@ -1024,6 +1034,7 @@ The documentation index is [docs/README.md](docs/README.md).
 | [svcrtos_new](https://gitee.com/xw19981010/svcrtos_new) | Predecessor project: Ark RTOS's kernel and examples are derived from it |
 | [ark-shell](https://gitee.com/xw19981010/ark-shell.git) | Upstream of the kernel console (`kernelsrc/shell/` is that component plus a Ark RTOS platform layer) |
 | [ark_vfs](https://gitee.com/xw19981010/ark_vfs) | Zero-dependency VFS, upstream of the file path namespace (`kernelsrc/components/ark_vfs/` is a synced copy) |
+| [ark_vm](https://gitee.com/xw19981010/ark_vm) | RV32I interpreter and virtualised-app runtime, upstream (`kernelsrc/components/arkvm/` holds the synced amalgamated artifact; the version is written by `tools/sync_arkvm.py`) |
 | [mdk_agent_mcp](https://gitee.com/xw19981010/mdk_agent_mcp.git) | Automated build / flash / on-board debug channel |
 
 ## Licence and version
