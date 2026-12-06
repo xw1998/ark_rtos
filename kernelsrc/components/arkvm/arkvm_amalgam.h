@@ -685,10 +685,39 @@ int arkvm_mem_write(arkvm_vm *vm, arkvm_u32 addr, arkvm_u32 len, const void *src
 /** @brief 取指（4 字节；处理对齐、可执行段检查） */
 int arkvm_fetch(arkvm_vm *vm, arkvm_u32 *out);
 
+/**
+* @brief arena 线性范围判定（与 mem.c 判定次序唯一的共享实现）
+* @return 1 在界内
+* @details 只用一次无符号减法：addr 回绕、addr+len 溢出被同一句覆盖。
+*/
+static inline int arkvm_range_ok(const arkvm_vm *vm, arkvm_u32 addr, arkvm_u32 len)
+{
+    if (len > vm->size) {
+        return 0;
+    }
+    return (arkvm_u32)(addr - vm->base_va) <= (vm->size - len);
+}
+
+/** @brief 是否与栈红区 [guard_lo, guard_hi) 相交；1 = 相交 */
+static inline int arkvm_in_guard(const arkvm_vm *vm, arkvm_u32 addr, arkvm_u32 len)
+{
+    if (vm->guard_hi <= vm->guard_lo) {
+        return 0;
+    }
+    return (arkvm_u32)(addr - vm->guard_lo) < (vm->guard_hi - vm->guard_lo) ||
+           (arkvm_u32)(vm->guard_lo - addr) < len;
+}
+
 /* ---------------------------------------------------------------- 服务 */
 
 /** @brief 单步执行本体（exec.c）；对外入口是 arkvm_step（vm.c） */
 int arkvm_step_impl(arkvm_vm *vm);
+
+/**
+* @brief 连续执行 n 条（循环在 exec.c 内，省掉每条一次跨 TU 调用）
+* @return ARKVM_OK 跑满预算；其它值与 arkvm_step 同义
+*/
+int arkvm_run_burst(arkvm_vm *vm, arkvm_u32 n);
 
 /** @brief ecall 分发；返回 ARKVM_OK / EXIT / TRAP */
 int arkvm_syscall(arkvm_vm *vm);

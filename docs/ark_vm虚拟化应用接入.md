@@ -392,3 +392,92 @@ PASS uname01
 | 真 musl 静态二进制 | **仍不支持**：本档只有 RV32I(+M)，musl 启动要 `sc.w.aqrl`（A 扩展）与 C 扩展解压，属新判据 |
 | 真板 | **未测**：手边无板 |
 | 应用参数透传（`vm run --linux app a b`） | **未测**：需要一个会读 `argc/argv` 的 guest，本轮示例没带 |
+
+---
+
+## 12. M5 / ark_vm 0.1.0：同步方式与读数（2026-12-06）
+
+### 12.1 同步不再靠手工拷贝
+
+`kernelsrc/components/arkvm/` 里的 `arkvm_amalgam.h` / `.c` 是 ark_vm
+`tools/amalgamate.py` 的产物。此前没有同步工具、没有 `VENDOR.md`、门禁里
+也没有任何漂移检查——副本和源仓库脱钩了没人知道。现在补齐三件：
+
+| 落点 | 作用 |
+|---|---|
+| `tools/sync_arkvm.py` | `--src` / `--apply` / `--check`（漂移退出码 2）。它在源仓库里**现跑一遍 amalgamate**，只同步两个产物文件；适配层 `arkrtos_arkvm.c/.h` 是 RTOS 自己写的，不在同步范围 |
+| `kernelsrc/components/arkvm/VENDOR.md` | 源路径、版本、guest ABI、commit、工作区是否干净、同步日期、文件数 |
+| `kernelsrc/include/arkrtos_arkvm_sync.h` | 生成头：`ARKRTOS_ARKVM_COMMIT(_FULL)` / `_DIRTY` / `_VERSION` / `_ABI_VERSION`。控制台 `vm info` 打的就这一份，不手工维护 |
+
+`vm info` 是本次新增的子命令：
+
+```text
+ark@arkrtos:~$ vm info
+ark_vm 0.1.0 (2f3b41a) guest-abi=1
+  arena=20480 B stack=3072 B slots=1 image-max=24576 B
+```
+
+为什么版本必须由工具写：softbus 那边已经出过假版本号（组件到 `18c6ccf`、
+控制台还报 `915c4ac`）。手工维护的"权威版本"必然过期。
+
+### 12.2 0.1.0 带来什么（对内核而言）
+
+API 兼容性先核过，才允许替换：`struct arkvm_vm` / `arkvm_port_t` /
+`arkvm_boot_t` 两版**逐字节相同**；头文件真实差异 43 行、**纯新增**
+（`arkvm_range_ok` / `arkvm_in_guard` / `arkvm_run_burst` 与若干公有声明）。
+适配层只用公有 API（含保留的 `arkvm_run(4096)`），因此新产物是 drop-in 替换。
+
+源侧增量（详见 ark_vm `CHANGELOG.md` 0.1.0）：
+
+* **热路径改造**：偏移空间基址、取指快窗口（`fok`）、按需译码
+  （`RD/RS1/RS2/F3/F7`）、对齐整字访存（`ARKVM_NO_ALIGN4`）、
+  `lui/addi + lw/sw` 融合（`ARKVM_NO_FUSE`）、`addi` 快速路径。
+  宿主 PC 读数 133~183 MIPS；相对 M1 1.90×/2.00×/2.10×——**2.0× 未稳定达成，
+  源仓库如实记为未达**；Cortex-M4 core 体积 8 888 B；`sizeof(arkvm_vm)`=512 B。
+* **Linux ABI 子集人格**：`vm run --linux` 背后是 34 个系统调用号 + 9 个
+  golden 用例 + `tools/linux_abi_gate.py`。RTOS 侧本轮没改号表，`lx_demo`
+  的 11 行输出与 `tests/golden/linux/uname01` 仍逐字节一致。
+* **基准套件** `apps/bench` + `tools/bench.py`：四组 950 632 574 条指令。
+  它跑在宿主上，不进内核镜像。
+* 源侧已知限制：预译码缓存档未实现；板级 MIPS 与装载耗时未测（无板）；
+  `-flto` 未打通。
+
+### 12.3 门禁：`tools/arkvm_gate.py`（ci_gate 项 `arkvm`）
+
+双目标（`qemu_loongarch64` / `qemu_riscv32`）各跑一次开机自检，判据全落在
+串口读数上：三份 blob 写入 `rc=0`、`vm info` 与生成头一致、guest 逐行
+sentinel、两次 `[VM] exit 0`、无 `UNEXPECTED`/`FATAL`。另有 `arkvm-vendor`
+项做树内对账（生成头 vs `VENDOR.md`），需要源仓库逐字节比对的
+`sync_arkvm.py --check` 不进 CI。
+
+本次实测（同一棵树上 LA64 3 次、RV32 5 次）：
+
+```text
+LA64  lx_demo   insns=1762  ecalls=42 traps=0 blocks=0 wakes=0   （3/3 相同）
+LA64  svc_demo  insns=36119 ecalls=69 traps=0 blocks=5 wakes=2   （3/3 相同）
+RV32  lx_demo   insns=1762  ecalls=42 traps=0 blocks=0 wakes=0   （5/5 相同）
+RV32  svc_demo  insns=36117~36119 ecalls=67~69 traps=0 blocks=3~5 wakes=2
+```
+
+**口径订正**：§10.3 曾写"指令数逐位相同（36119/69）、解释器在两目标上没有
+本地实现差异"。前半句只在**没有阻塞等待**的 guest 上成立——`lx_demo` 是
+确定量（1762/42，5/5 相同）；`svc_demo` 里 `[sem] timeout` / `[timer] wait`
+的轮数与调度时机有关，实测 insns 会差 2、ecalls 差 2、blocks 差 2。真正
+跨目标恒等的是 **linux 那一行**（门禁按逐字相同判），svc_demo 只钉
+`traps=0`、`wakes=2` 与一个窄区间（见门禁脚本常量）。
+
+反假绿：每次运行做 7 种日志变异（insns 归零 / traps=1 / 删 write 行 /
+PASS 改名 / exit 改 1 / 版本改 9.9.9 / 删 mq 行）必须各自判红，另加一条
+跨目标变异（RV32 的 linux 行 insns+1 必须红）。
+
+已知干扰照旧：ram-NOR 上 littlefs `format` 偶发 `last_error=-28`（ENOSPC，
+约 1/5 启动），那一轮 blob 不落盘；门禁**只对这一种**失败重试 3 次，
+其它任何失败直接红。根因仍留案（见 §10.5）。
+
+### 12.4 未测
+
+| 项 | 状态 |
+|---|---|
+| 板级 MIPS / 装载耗时 | **未测**（无板）；QEMU 的 MIPS 不能替代 |
+| `ARKVM_NO_ALIGN4` / `ARKVM_NO_FUSE` 关掉后的等价性 | 源仓库侧已逐位核对五份镜像；RTOS 侧未单独跑关档对照 |
+| 多实例（`ARKRTOS_ARKVM_MAX>1`） | **未测**，与 §10.5 同一欠账 |

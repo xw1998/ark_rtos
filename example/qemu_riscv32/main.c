@@ -759,12 +759,19 @@ static void task_vmdemo(void)
     static char l_arg2[] = "--linux";
     static char l_arg3[] = "/mnt/ram/lx_demo.arkvm";
     static char *l_argv[] = { s_arg0, l_arg1, l_arg2, l_arg3 };
+    static char i_arg1[] = "info";
+    static char *i_argv[] = { s_arg0, i_arg1 };
 
     /* 存储任务的优先级比本任务高：阻塞 2 s 让它先把 blob 写进 /mnt/ram。
      * 这里不检查文件存在与否 —— 真要没写进去，vm run 会自己报错，
      * 那行错误同样是证据。 */
     arkrtos_task_wait_internal(2000u);
 
+
+    /* 先报来源版本：这条读数回答的是「这一份解释器是哪次同步进来的」，
+     * 门禁把它与 VENDOR.md 对账。 */
+    ARKRTOS_CONSOLE_PRINTF("[VMDEMO] boot self-test: vm info\n");
+    (void)arkrtos_arkvm_shell_cmd(2, i_argv);
     /* 先跑小的那个：lx_demo 是一次性退出（无阻塞），跑完槽位立刻空出来，
      * 后面 svc_demo 才拿得到唯一那个槽。 */
     ARKRTOS_CONSOLE_PRINTF("[VMDEMO] boot self-test: vm run --linux /mnt/ram/lx_demo.arkvm\n");

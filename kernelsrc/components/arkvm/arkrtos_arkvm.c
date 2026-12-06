@@ -37,6 +37,7 @@
 #include "arkrtos_loader.h"
 #include "arkrtos_spin.h"
 #include "arkvm_amalgam.h"
+#include "arkrtos_arkvm_sync.h"   /* 来源版本（由 tools/sync_arkvm.py 生成） */
 
 /* ---------------------------------------------------------------- 容量 */
 
@@ -788,6 +789,28 @@ static int arkvm_cmd_run(int argc, char *argv[])
     return (arkvm_start(path, abi, argc - i, &argv[i]) == 0) ? 0 : 1;
 }
 
+/**
+* @brief `vm info`：这层解释器是从哪份 ark_vm 来的、装的是什么 ABI
+* @details 版本与 commit 由 tools/sync_arkvm.py 写进 arkrtos_arkvm_sync.h，
+*          这里只读——手工维护那串数字必然过期（softbus 已出过一次假版本号）。
+*          guest ABI 与镜像自述的 abi 不是一回事：前者是解释器能执行的容器
+*          格式号，后者是运行期人格（arkvm / linux）。
+*/
+static int arkvm_cmd_info(void)
+{
+    ARKRTOS_CONSOLE_PRINTF("ark_vm %s (%s%s) guest-abi=%d\n",
+                           ARKRTOS_ARKVM_VERSION,
+                           ARKRTOS_ARKVM_COMMIT,
+                           (ARKRTOS_ARKVM_DIRTY != 0) ? "+dirty" : "",
+                           (int)ARKRTOS_ARKVM_ABI_VERSION);
+    ARKRTOS_CONSOLE_PRINTF("  arena=%lu B stack=%lu B slots=%u image-max=%lu B\n",
+                           (unsigned long)ARKRTOS_ARKVM_ARENA_BYTES,
+                           (unsigned long)ARKRTOS_ARKVM_STACK_BYTES,
+                           (unsigned)ARKRTOS_ARKVM_MAX,
+                           (unsigned long)ARKRTOS_ARKVM_IMAGE_MAX);
+    return 0;
+}
+
 static int arkvm_cmd_list(void)
 {
     uint32 i;
@@ -881,13 +904,14 @@ int arkrtos_arkvm_shell_cmd(int argc, char *argv[])
     if(argc < 2)
     {
         ARKRTOS_CONSOLE_PRINTF("usage: vm run [--linux] <path> [args] | vm list "
-                               "| vm kill [n] | vm stat\n");
+                               "| vm kill [n] | vm stat | vm info\n");
         return 1;
     }
     if(arkvm_str_eq(argv[1], "run"))  { return arkvm_cmd_run(argc, argv); }
     if(arkvm_str_eq(argv[1], "list")) { return arkvm_cmd_list(); }
     if(arkvm_str_eq(argv[1], "kill")) { return arkvm_cmd_kill(argc, argv); }
     if(arkvm_str_eq(argv[1], "stat")) { return arkvm_cmd_stat(); }
+    if(arkvm_str_eq(argv[1], "info")) { return arkvm_cmd_info(); }
     ARKRTOS_CONSOLE_PRINTF("vm: unknown subcommand '%s'\n", argv[1]);
     return 1;
 }

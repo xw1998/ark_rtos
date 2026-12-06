@@ -417,3 +417,102 @@ so the slot is free immediately, and the latter can then claim the single slot.
 | Real musl static binaries | **still unsupported**: this tier is RV32I(+M) only; musl startup needs `sc.w.aqrl` (A extension) and C-extension decompression, which is a new criterion |
 | Real boards | **not tested**: no board at hand |
 | Application argument passthrough (`vm run --linux app a b`) | **not tested**: needs a guest that reads `argc`/`argv`, which this example does not |
+
+---
+
+## 12. M5 / ark_vm 0.1.0: how the copy is kept in sync, and the readings (2026-12-06)
+
+### 12.1 Syncing is no longer a manual copy
+
+`kernelsrc/components/arkvm/arkvm_amalgam.h/.c` are outputs of ark_vm's
+`tools/amalgamate.py`. Until now there was no sync tool, no `VENDOR.md`, and no
+drift check in the gate: the copy could fall behind silently. Three pieces close
+that hole:
+
+| Artifact | Purpose |
+|---|---|
+| `tools/sync_arkvm.py` | `--src` / `--apply` / `--check` (drift => exit 2). It runs `amalgamate.py` **in the source repo** and copies only the two product files; the adapter (`arkrtos_arkvm.c/.h`) is RTOS-owned and out of scope |
+| `kernelsrc/components/arkvm/VENDOR.md` | Source path, version, guest ABI, commit, dirty flag, sync date, file count |
+| `kernelsrc/include/arkrtos_arkvm_sync.h` | Generated header: `ARKRTOS_ARKVM_COMMIT(_FULL)` / `_DIRTY` / `_VERSION` / `_ABI_VERSION`. This is what the console's `vm info` prints; nothing is maintained by hand |
+
+`vm info` is new in this round:
+
+```text
+ark@arkrtos:~$ vm info
+ark_vm 0.1.0 (2f3b41a) guest-abi=1
+  arena=20480 B stack=3072 B slots=1 image-max=24576 B
+```
+
+Why the tool must own the version: softbus already shipped a fake one (component
+at `18c6ccf`, console still printing `915c4ac`). A hand-maintained
+"authoritative" version string always goes stale.
+
+### 12.2 What 0.1.0 changes for the kernel
+
+API compatibility was checked before replacing anything: `struct arkvm_vm`,
+`arkvm_port_t` and `arkvm_boot_t` are **byte-identical** across the two
+revisions; the header differs by 43 lines that are **purely additive**
+(`arkvm_range_ok`, `arkvm_in_guard`, `arkvm_run_burst`, a few public
+declarations). The adapter only uses public API (including the retained
+`arkvm_run(4096)`), so the new product is a drop-in replacement.
+
+Source-side additions (see ark_vm `CHANGELOG.md` 0.1.0):
+
+* **Hot-path work**: offset-space base, fetch fast window (`fok`), on-demand
+  decoding (`RD/RS1/RS2/F3/F7`), aligned whole-word access
+  (`ARKVM_NO_ALIGN4`), `lui/addi + lw/sw` fusion (`ARKVM_NO_FUSE`), `addi` fast
+  path. Host PC 133~183 MIPS; 1.90x/2.00x/2.10x over M1 — **2.0x not reliably
+  reached, recorded as not reached by the source repo**; Cortex-M4 core 8 888 B;
+  `sizeof(arkvm_vm)` = 512 B.
+* **Linux ABI subset personality**: 34 syscall numbers behind `vm run --linux`,
+  nine golden cases and `tools/linux_abi_gate.py`. The RTOS-side number table did
+  not change here; `lx_demo`'s 11 output lines still match
+  `tests/golden/linux/uname01` byte for byte.
+* **Bench suite** `apps/bench` + `tools/bench.py`: four groups, 950 632 574
+  instructions. Host-only; not linked into the kernel image.
+* Source-side known limits: the pre-decode cache tier is not implemented; board
+  MIPS and load time unmeasured (no board); `-flto` is not wired up.
+
+### 12.3 Gate: `tools/arkvm_gate.py` (ci_gate item `arkvm`)
+
+Both targets (`qemu_loongarch64` / `qemu_riscv32`) boot once and are judged on
+serial readings only: three blobs written `rc=0`, `vm info` matches the generated
+header, per-line guest sentinels, two `[VM] exit 0`, no `UNEXPECTED`/`FATAL`. A
+second item, `arkvm-vendor`, cross-checks the generated header against
+`VENDOR.md` in-tree; the byte-for-byte comparison with the source repo
+(`sync_arkvm.py --check`) stays out of CI.
+
+Measured this round (LA64 x3, RV32 x5 on one tree):
+
+```text
+LA64  lx_demo   insns=1762  ecalls=42 traps=0 blocks=0 wakes=0   (3/3 identical)
+LA64  svc_demo  insns=36119 ecalls=69 traps=0 blocks=5 wakes=2   (3/3 identical)
+RV32  lx_demo   insns=1762  ecalls=42 traps=0 blocks=0 wakes=0   (5/5 identical)
+RV32  svc_demo  insns=36117~36119 ecalls=67~69 traps=0 blocks=3~5 wakes=2
+```
+
+**Corrected claim**: section 10.3 used to say "instruction counts are bit-identical
+(36119/69) and the interpreter has no local implementation difference across
+targets". The first half only holds for a guest with **no blocking waits**:
+`lx_demo` is deterministic (1762/42, 5/5 identical), while in `svc_demo` the
+number of `[sem] timeout` / `[timer] wait` rounds depends on scheduling — insns
+differ by 2, ecalls by 2, blocks by 2. What is genuinely identical across
+targets is the **linux stat line** (the gate requires it verbatim); svc_demo only
+pins `traps=0`, `wakes=2` and a narrow range (constants in the gate script).
+
+Anti-false-green: every run mutates the log seven ways (insns to zero, traps=1,
+delete write line, rename PASS, exit 1, version 9.9.9, delete mq line) and each
+must go red, plus a cross-target mutation (RV32 linux insns+1 must go red).
+
+Known interference unchanged: littlefs `format` on the RAM-NOR occasionally
+reports `last_error=-28` (ENOSPC, about 1 in 5 boots) and the blobs are never
+written that round; the gate retries **only** that case, up to 3 boots, and goes
+red on anything else. Root cause still open (see 10.5).
+
+### 12.4 Not measured
+
+| Item | Status |
+|---|---|
+| Board MIPS / load time | **Not measured** (no board); QEMU MIPS is no substitute |
+| Equivalence with `ARKVM_NO_ALIGN4` / `ARKVM_NO_FUSE` disabled | Bit-exact over five images on the source side; not run as a separate RTOS build here |
+| Multiple instances (`ARKRTOS_ARKVM_MAX>1`) | **Not measured**, same open item as 10.5 |

@@ -4911,6 +4911,81 @@ def check_softbus_sync_header():
         ok("softbus-sync", "header commit matches VENDOR.md (%s)"
            % h.group(1)[:12])
 
+def check_arkvm_sync():
+    """arkvm 的 vendored 合并产物必须与来源记录一致。
+
+    kernelsrc/components/arkvm/ 里放的是 ark_vm 的 amalgam 产物（两个文件），
+    它和源仓库之间唯一的联系是 tools/sync_arkvm.py。两处记录必须同时更新：
+    生成头 arkrtos_arkvm_sync.h（内核 `vm info` 打的版本/commit/ABI）与
+    VENDOR.md（人看的来源表）。只改一处 = 控制台报一个看起来权威的假版本，
+    softbus 在 2026-10-07 就出过这件事。
+
+    这里只做**在树内可判**的对账（头 vs VENDOR.md vs 产物存在性）；与源仓库
+    的逐字节比对需要 ark_vm 检出，跑 tools/sync_arkvm.py --check，不进 CI。
+    """
+    vpath = os.path.join(ROOT, "kernelsrc/components/arkvm/VENDOR.md")
+    hpath = os.path.join(ROOT, "kernelsrc/include/arkrtos_arkvm_sync.h")
+    hsrc = os.path.join(ROOT, "kernelsrc/components/arkvm/arkvm_amalgam.h")
+    csrc = os.path.join(ROOT, "kernelsrc/components/arkvm/arkvm_amalgam.c")
+    missing = [os.path.relpath(p, ROOT) for p in (vpath, hpath, hsrc, csrc)
+               if not os.path.isfile(p)]
+    if missing:
+        fail("arkvm-vendor", "missing: %s" % ", ".join(missing))
+        return
+    vend = read(vpath).decode("utf-8", "replace")
+    hdr = read(hpath).decode("utf-8", "replace")
+    m = re.search(r"源 commit \|\s*`([0-9a-fA-F]{7,40})`", vend)
+    h = re.search(r'ARKRTOS_ARKVM_COMMIT_FULL\s+"([0-9a-fA-F]+)"', hdr)
+    mv = re.search(r"源版本 \|\s*(\S+?)\s*\|", vend)
+    hv = re.search(r'ARKRTOS_ARKVM_VERSION\s+"([^"]+)"', hdr)
+    ma = re.search(r"guest ABI \|\s*(\d+)\s*\|", vend)
+    ha = re.search(r"ARKRTOS_ARKVM_ABI_VERSION\s+(\d+)", hdr)
+    if not (m and h and mv and hv and ma and ha):
+        fail("arkvm-vendor", "cannot parse commit/version/ABI from VENDOR.md or header")
+        return
+    bad = []
+    if m.group(1) != h.group(1):
+        bad.append("commit header=%s VENDOR.md=%s"
+                   % (h.group(1)[:12], m.group(1)[:12]))
+    if mv.group(1) != hv.group(1):
+        bad.append("version header=%s VENDOR.md=%s" % (hv.group(1), mv.group(1)))
+    if ma.group(1) != ha.group(1):
+        bad.append("ABI header=%s VENDOR.md=%s" % (ha.group(1), ma.group(1)))
+    if bad:
+        fail("arkvm-vendor", "; ".join(bad))
+    else:
+        ok("arkvm-vendor", "header matches VENDOR.md (ark_vm %s / %s / abi %s)"
+           % (hv.group(1), h.group(1)[:7], ha.group(1)))
+
+def check_arkvm():
+    """ark_vm 解释器在内核里的端到端行为（双目标）。
+
+    vendored 合并产物换了版本，只有重编 + 真跑才算数：适配层是否还对得上
+    公有 API、.arkvm 能不能从 ramfs 装进 arena 执行、同一个 rv32i 容器在
+    LA64 与 RV32 上读数是否一致。tools/arkvm_gate.py 的判据落在 QEMU 串口
+    上（详见该脚本文件头）：
+
+      * 三份 blob 写入 rc=0；`vm info` 的版本/commit/ABI 与生成头一致；
+      * lx_demo（Linux 人格）逐行 PASS，且 insns/ecalls/traps/blocks/wakes
+        是确定量 1762/42/0/0/0；
+      * svc_demo 七类系统服务逐行对上，traps=0、wakes=2；
+      * 两个目标的 linux 行逐字相同，arkvm 行 insns 差不超 4；
+      * 两次 exit 0，全程无 UNEXPECTED/FATAL。
+
+    反假绿：每次运行做 7 种日志变异自检 + 1 条跨目标变异自检。
+    已知干扰：ram-NOR 上的 littlefs format 偶发 ENOSPC（约 1/5），那一轮
+    blob 不落盘；门禁只对这一种失败重试，其它一律红。
+    """
+    r = _run_check([sys.executable, os.path.join("tools", "arkvm_gate.py")])
+    txt = ((r.stdout or "") + (r.stderr or "")).strip()
+    if r.returncode == 0 and "ARKVM-GATE OK" in txt:
+        ok("arkvm",
+           "LA64 + RV32 QEMU: 3 blobs loaded / lx_demo 1762 insns deterministic "
+           "/ svc_demo traps=0 wakes=2 / cross-target linux stat identical "
+           "/ 8 log mutations caught")
+    else:
+        fail("arkvm", txt[-320:])
+
 def check_blk_host():
     """Block-device table: registration, guards, and the compiled-out build.
 
@@ -6852,6 +6927,7 @@ LOCAL_TOOLCHAIN = {
     "linux-abi": "LA64 / RV32 cross gcc + qemu-system-loongarch64",
     "fdt": "RV32 cross gcc + LA64 cross gcc + qemu-system-loongarch64",
     "posix-rw": "LA64 cross gcc + make + qemu-system-loongarch64",
+    "arkvm": "LA64 / RV32 cross gcc + make + qemu-system-loongarch64 + qemu-system-riscv32",
     "modld": "LA64 / RV32 / LA32 cross gcc",
     "payload-sign": "LA64 cross gcc",
     "stack-guard": "LA64 / RV32 cross gcc",
@@ -6884,6 +6960,7 @@ CHECK_TABLE = (
     ("config-generated", check_config_generated),
     ("features-switches", check_features_switches),
     ("softbus-sync", check_softbus_sync_header),
+    ("arkvm-vendor", check_arkvm_sync),
     ("devicetree-generated", check_devicetree_generated),
     ("devicetree-dtb", check_devicetree_dtb),
     ("fdt", check_fdt),
@@ -6961,6 +7038,7 @@ CHECK_TABLE = (
     ("linux-abi", check_linux_abi),
     ("fork", check_fork),
     ("posix-rw", check_posix_rw),
+    ("arkvm", check_arkvm),
     ("shell-auth", check_shell_auth),
     ("shellauth-host", check_shellauth_host),
     ("fdtconsole-host", check_fdtconsole_host),

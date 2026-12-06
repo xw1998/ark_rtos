@@ -95,6 +95,7 @@ int arkvm_step(arkvm_vm *vm)
 int arkvm_run(arkvm_vm *vm, arkvm_u32 slice_insns)
 {
     arkvm_u32 n;
+    int rc;
 
     if (vm == 0 || !vm->running) {
         return ARKVM_ERR;
@@ -103,14 +104,13 @@ int arkvm_run(arkvm_vm *vm, arkvm_u32 slice_insns)
         return ARKVM_OK;
     }
     vm->st.slices++;
-    for (n = 0; n < slice_insns; n++) {
-        int rc = arkvm_step_impl(vm);
-        if (rc != ARKVM_OK) {
-            if (rc == ARKVM_TRAP) {
-                arkvm_report_fault(vm);
-            }
-            return rc;
+    (void)n;
+    rc = arkvm_run_burst(vm, slice_insns);
+    if (rc != ARKVM_OK) {
+        if (rc == ARKVM_TRAP) {
+            arkvm_report_fault(vm);
         }
+        return rc;
     }
     if (vm->port != 0 && vm->port->yield != 0) {
         vm->st.yields++;
@@ -122,7 +122,7 @@ int arkvm_run(arkvm_vm *vm, arkvm_u32 slice_insns)
 /* ===== core/exec.c ===== */
 /**
 * @file exec.c
-* @brief RV32I 取指-译码-执行：41 条指令的语义全集
+* @brief RV32I 取指-译码-执行：41 条指令的语义全集 + M5 热路径改造
 * @details 语义纪律（与 docs/指令语义与陷阱表.md 一一对应）
 *
 *          * 全程无符号算术：C 的有符号溢出是 UB，优化器会据此删分支。
@@ -135,6 +135,38 @@ int arkvm_run(arkvm_vm *vm, arkvm_u32 slice_insns)
 *          * fence / fence.i 是 no-op：gcc 的正常序言会发它们，误报非法指令会让
 *            每个函数都崩。
 *          * 未知 opcode / 非法 funct 组合一律 ILLEGAL，并保留指令字供反汇编定位。
+*
+*          M5 改造（判据 docs/M5-判据冻结.md，读数 docs/体积与性能基线.md）：
+*          1) **热循环本地化 + 偏移空间**：循环内不再每步算 `pc - base_va`，改成
+*             维护一个 `off`（= pc 相对 arena 起点的偏移），pc 只在对外可见的
+*             现场（陷阱、服务、退出）才写回。insns / loads / stores 三个计数器
+*             与 arena 指针同样取进局部变量。计数口径与优化前逐位相同
+*             （`traps` 仍是"先计数后判陷阱"）。
+*          2) **取指快窗口**：`fhi` 是"这个窗口内取指一定安全"的上界，`fok` 是
+*             独立的开关位。二者成立时直接 `ld4a(ar + off)`，否则退回
+*             `arkvm_fetch`（陷阱口径与 mem.c 一字不差）。
+*             坑：一开始想用"`fhi = 0xFFFFFFFF` 表示永不命中"，但判据是
+*             `off <= fhi` —— 哨兵方向反了，结果是**永远命中**，三种本该走慢
+*             路径的情况（非 4 对齐起点、`wx_strict` 档、栈红区压到最低地址）
+*             全部被绕过单测才抓到。所以禁用超窗口只能用独立布尔位，不能用
+*             窗口值本身表达。
+*          3) **按需译码**：`RD/RS1/RS2/F3/F7` 都是一次移位+掩码，改成就地取用，
+*             不再每步预先拆出 6 个局部变量（省的是寄存器压力与几条冗余指令）。
+*          4) **对齐整字访存**：仅在 `strict_align == 0` 且地址 4 对齐时走
+*             `ld4a/st4a`（宿主上的普通整字读写），其余仍按字节；边界与红区
+*             判定次序、陷阱码与 mem.c 完全一致。`ARKVM_NO_ALIGN4` 可整档关回。
+*          5) **超指令（融合）**：`lui`/`addi` 之后紧跟"用同一寄存器做基址"的
+*             `lw`/`sw` 合成一次分派。融合时 insns 加 2、两条覆盖命中都记、
+*             陷阱归第二条。`ARKVM_NO_FUSE` 可整档关回。
+*          6) **`addi` 快速路径**：`op == 0x13 && f3 == 0`（最热的一条算术）
+*             在进 40 路跳转表之前就地完成，省掉整张表的比较链。
+*
+*          实测被否掉的三项（读数见 docs/体积与性能基线.md §M5，均按交替 A/B）：
+*          computed-goto 线程化分派 0.998×、后继条件分支就地融合 0.992×、
+*          `-O3` 0.976× —— 都退回原样，不留"也许有用"的死代码。
+*
+*          纪律：快路径只允许"更快地做同一件事"；一旦某个检查不成立，一律退回
+*          mem.c / exec 慢路径，让陷阱码与出错现场跟优化前一致。
 * @author xw
 */
 
@@ -168,7 +200,47 @@ static inline arkvm_u32 imm_j(arkvm_u32 i)
     return sext(v, 21);
 }
 
-/* ---------------------------------------------------------------- 访存辅助 */
+/* ---------------------------------------------------------------- 内存搬运 */
+
+static inline arkvm_u32 ld4p(const arkvm_u8 *p)
+{
+    return (arkvm_u32)p[0] | ((arkvm_u32)p[1] << 8) |
+           ((arkvm_u32)p[2] << 16) | ((arkvm_u32)p[3] << 24);
+}
+
+static inline void st4p(arkvm_u8 *p, arkvm_u32 v)
+{
+    p[0] = (arkvm_u8)(v & 0xFFu);
+    p[1] = (arkvm_u8)((v >> 8) & 0xFFu);
+    p[2] = (arkvm_u8)((v >> 16) & 0xFFu);
+    p[3] = (arkvm_u8)((v >> 24) & 0xFFu);
+}
+
+/*
+ * 对齐整字访问：地址满足 4 字节对齐且宿主是小端时，交给编译器的整字搬运
+ * （x86/ARM 上是单条 mov/ldr），省掉 ld4p/st4p 的 4 次字节访问。
+ * 语义不变：调用点必须自己保证 4 字节对齐（未对齐时仍走 ld4p/st4p）。
+ * 大端宿主没有对应指令语义优势，直接退回逐字节版本。
+ */
+#if defined(__GNUC__) && defined(__BYTE_ORDER__) && \
+    (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) && !defined(ARKVM_NO_ALIGN4)
+static inline arkvm_u32 ld4a(const arkvm_u8 *p)
+{
+    arkvm_u32 v;
+    __builtin_memcpy(&v, p, sizeof v);
+    return v;
+}
+
+static inline void st4a(arkvm_u8 *p, arkvm_u32 v)
+{
+    __builtin_memcpy(p, &v, sizeof v);
+}
+#else
+static inline arkvm_u32 ld4a(const arkvm_u8 *p) { return ld4p(p); }
+static inline void st4a(arkvm_u8 *p, arkvm_u32 v) { st4p(p, v); }
+#endif
+
+/* ---------------------------------------------------------------- 慢路径 */
 
 static int load_u(arkvm_vm *vm, arkvm_u32 addr, arkvm_u32 len, int sign, arkvm_u32 *out)
 {
@@ -203,251 +275,623 @@ static int store_u(arkvm_vm *vm, arkvm_u32 addr, arkvm_u32 len, arkvm_u32 val)
     return arkvm_mem_write(vm, addr, len, b);
 }
 
-/* ---------------------------------------------------------------- 单步 */
+/* ---------------------------------------------------------------- 热循环 */
+
+/**
+* @brief 连续执行 n 条指令
+* @details 循环体是本文件唯一的热点。
+*
+*          **偏移空间**：循环里只有 `off = 当前指令的虚拟地址 - base_va`，
+*          不再每步维护 `pc`。取指、访存、跳转目标全部在偏移空间比较与寻址
+*          （arena 基址固定 4 对齐，见 `ARKVM_DEFAULT_BASE`），`pc` 只在陷阱、
+*          服务、`auipc`、`jal/jalr` 写返回地址这类真正需要虚拟地址的地方用
+*          `PC()` 现算。这样每条指令少一次 `pc - bva`、少一次 `pc = next`。
+*
+*          计数器（insns/loads/stores）留寄存器，只在"要调用会读它们的外部函数"
+*          （陷阱、服务、慢路径）之前写回 vm；`traps` 不进本地，直接写 vm。
+*/
+int arkvm_run_burst(arkvm_vm *vm, arkvm_u32 n)
+{
+    arkvm_u32 *g = vm->gpr;
+    arkvm_u8 *ar = vm->arena;
+    const arkvm_u32 bva = vm->base_va;                  /* 恒 4 对齐 */
+    const arkvm_u32 sz = vm->size;
+    const arkvm_u32 glo = vm->guard_lo - bva;           /* 红区窗口（偏移空间） */
+    const arkvm_u32 gspan = (vm->guard_hi > vm->guard_lo)
+                                ? (vm->guard_hi - vm->guard_lo) : 0u;
+    const arkvm_u32 wx = vm->wx_strict;
+    const arkvm_u32 sa = vm->strict_align;
+    arkvm_u32 off = vm->pc - bva;
+    /*
+     * 取指快窗口：把"在界 + 不在栈红区 + 可执行"这三件事在 burst 入口算成一个
+     * 区间 [0, fhi]，循环里只剩一次无符号比较。红区把窗口从上方截断（红区之上
+     * 的偏移一律走 arkvm_fetch 慢路径）；wx_strict 档同样整体退回慢路径，安全优先。
+     * 起始 pc 不是 4 的倍数时窗口也作废，让 arkvm_fetch 去报 MISALIGN_FETCH。
+     */
+    const arkvm_u32 fhi_lim = vm->size - 4u;
+    const arkvm_u32 early_off = vm->pc - vm->base_va;
+    arkvm_u32 fhi;
+    arkvm_u32 fok = 1u;               /* 0 = 快窗口整体禁用（只走 arkvm_fetch） */
+    arkvm_u32 cnt = vm->st.insns;
+    arkvm_u32 lds = vm->st.loads;
+    arkvm_u32 sts = vm->st.stores;
+    arkvm_u32 k;
+
+    fhi = fhi_lim;
+    if (gspan != 0u) {
+        if (glo < 4u) {
+            fok = 0u;                 /* 红区压到最低地址：整窗作废 */
+            fhi = 0u;
+        } else if ((glo - 4u) < fhi) {
+            fhi = glo - 4u;           /* 红区之上不可取指：窗口上沿截断 */
+        }
+    }
+    if (wx != 0u || (early_off & 3u) != 0u) {
+        fok = 0u;                     /* 必须走 arkvm_fetch 才能报出正确陷阱 */
+        fhi = 0u;
+    }
+
+#define RD  ((inst >> 7) & 0x1Fu)
+#define RS1 ((inst >> 15) & 0x1Fu)
+#define RS2 ((inst >> 20) & 0x1Fu)
+#define F3  ((inst >> 12) & 0x7u)
+#define F7  ((inst >> 25) & 0x7Fu)
+#define PC() (bva + off)
+#define IN_RANGE(t, len) ((arkvm_u32)(t) <= (sz - (len)))
+#define IN_GUARD(t, len)                                                        \
+    (gspan != 0u && (((arkvm_u32)((t) - glo) < gspan) ||                        \
+                     ((arkvm_u32)(glo - (t)) < (len))))
+
+/*
+ * LD4/ST4：偏移 4 字节对齐时走单次整字访问（x86/ARM 一条指令），否则退回
+ * 逐字节版本。语义完全相同，只是把 ld4p/st4p 的 4 次字节访问收成 1 次。
+ */
+#define LD4(o) ((((arkvm_u32)(o) & 3u) == 0u) ? ld4a(ar + (o)) : ld4p(ar + (o)))
+#define ST4(o, v)                                                               \
+    do {                                                                        \
+        if (((arkvm_u32)(o) & 3u) == 0u) {                                       \
+            st4a(ar + (o), (v));                                                \
+        } else {                                                                \
+            st4p(ar + (o), (v));                                                \
+        }                                                                       \
+    } while (0)
+
+#define VM_SYNC()                                                               \
+    do {                                                                        \
+        vm->pc = bva + off;                                                     \
+        vm->st.insns = cnt;                                                     \
+        vm->st.loads = lds;                                                     \
+        vm->st.stores = sts;                                                    \
+    } while (0)
+
+#define VM_RELOAD()                                                             \
+    do {                                                                        \
+        off = vm->pc - bva;                                                     \
+        cnt = vm->st.insns;                                                     \
+        lds = vm->st.loads;                                                     \
+        sts = vm->st.stores;                                                    \
+    } while (0)
+
+/*
+ * 超指令：base 是第一条（lui/addi）算出的值，rd1 是它写的寄存器。
+ * 命中则执行两条、off += 8 并 continue；未命中什么也不做。
+ * 陷阱归第二条：把 fault.inst 置成 i2、vm->pc 置成下一条再走慢路径。
+ */
+#ifdef ARKVM_NO_FUSE
+#define TRY_FUSE(base, rd1) do { } while (0)
+#else
+#define TRY_FUSE(base, rd1)                                                     \
+    do {                                                                        \
+        if (fok != 0u && (off + 4u) <= fhi) {                                  \
+            arkvm_u32 i2 = ld4a(ar + (off + 4u));                               \
+            arkvm_u32 op2 = i2 & 0x7Fu;                                         \
+            if ((i2 & 3u) == 3u && (op2 == 0x03u || op2 == 0x23u) &&            \
+                ((i2 >> 12) & 0x7u) == 2u &&                                    \
+                ((i2 >> 15) & 0x1Fu) == (rd1)) {                                \
+                arkvm_u32 rd2 = (i2 >> 7) & 0x1Fu;                              \
+                arkvm_u32 a2;                                                   \
+                if (op2 == 0x03u) {                                             \
+                    if (rd2 != 0u) {                                            \
+                        a2 = ((base) + sext(i2 >> 20, 12)) - bva;               \
+                        cnt++;                                                  \
+                        arkvm_hit(vm, INS_LW);                                  \
+                        if (!sa && IN_RANGE(a2, 4u) && !IN_GUARD(a2, 4u)) {     \
+                            g[rd2] = LD4(a2);                                   \
+                            lds++;                                              \
+                        } else {                                                \
+                            VM_SYNC();                                          \
+                            vm->fault.inst = i2;                                \
+                            vm->pc = bva + off + 4u;                            \
+                            if (load_u(vm, bva + a2, 4u, 0, &val) != 0) {       \
+                                return ARKVM_TRAP;                              \
+                            }                                                   \
+                            lds = vm->st.loads;                                 \
+                            g[rd2] = val;                                       \
+                        }                                                       \
+                        off += 8u;                                              \
+                        fused = 1u;                                             \
+                    }                                                           \
+                } else {                                                        \
+                    arkvm_u32 v2 = g[(i2 >> 20) & 0x1Fu];                       \
+                    a2 = ((base) + imm_s(i2)) - bva;                            \
+                    cnt++;                                                      \
+                    arkvm_hit(vm, INS_SW);                                      \
+                    if (!sa && IN_RANGE(a2, 4u) && !IN_GUARD(a2, 4u)) {         \
+                        ST4(a2, v2);                                            \
+                        sts++;                                                  \
+                    } else {                                                    \
+                        VM_SYNC();                                              \
+                        vm->fault.inst = i2;                                    \
+                        vm->pc = bva + off + 4u;                                \
+                        if (store_u(vm, bva + a2, 4u, v2) != 0) {               \
+                            return ARKVM_TRAP;                                  \
+                        }                                                       \
+                        sts = vm->st.stores;                                    \
+                    }                                                           \
+                    off += 8u;                                                  \
+                    fused = 1u;                                                 \
+                }                                                               \
+            }                                                                   \
+        }                                                                       \
+    } while (0)
+#endif
+
+    for (k = 0; k < n; k++) {
+        arkvm_u32 inst, op, imm, noff, tmp, val;
+        arkvm_u32 fused = 0u;
+
+        /* ---- 取指：快路径直接拼装，任一检查不成立走 arkvm_fetch（陷阱口径唯一） */
+        if (fok != 0u && off <= fhi) {
+            inst = ld4a(ar + off);
+        } else {
+            VM_SYNC();
+            if (arkvm_fetch(vm, &inst) != 0) {
+                vm->fault.inst = 0u;   /* 取指失败：没有指令字可留 */
+                return ARKVM_TRAP;
+            }
+        }
+        if ((inst & 3u) != 3u) {
+            VM_SYNC();
+            vm->fault.inst = inst;
+            return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL_NOCOMPRESSED, PC());
+        }
+
+        op = inst & 0x7Fu;
+        noff = off + 4u;
+        cnt++;                      /* 陷阱也算"已执行到这条"：与优化前口径相同 */
+
+        if (op == 0x13u && ((inst >> 12) & 7u) == 0u) {   /* ADDI rd, rs1, imm */
+            if (RD != 0u) {
+                g[RD] = g[RS1] + (arkvm_u32)sext(inst >> 20, 12u);
+            }
+            arkvm_hit(vm, INS_ADDI);
+            off = noff;
+            continue;
+        }
+
+        switch (op) {
+        case 0x37: /* LUI */
+            tmp = imm_u(inst);
+            if (RD != 0u) {
+                g[RD] = tmp;
+                arkvm_hit(vm, INS_LUI);
+                TRY_FUSE(tmp, RD);
+                if (fused != 0u) {
+                    continue;
+                }
+            }
+            break;
+
+        case 0x17: /* AUIPC */
+            if (RD != 0u) {
+                g[RD] = PC() + imm_u(inst);
+            }
+            arkvm_hit(vm, INS_AUIPC);
+            break;
+
+        case 0x6F: /* JAL */
+            imm = imm_j(inst);
+            tmp = off + imm;
+            if ((tmp & 3u) != 0u) {
+                VM_SYNC();
+                vm->fault.inst = inst;
+                return (int)arkvm_trap(vm, ARKVM_FAULT_MISALIGN_FETCH, bva + tmp);
+            }
+            if (RD != 0u) {
+                g[RD] = bva + noff;
+            }
+            noff = tmp;
+            arkvm_hit(vm, INS_JAL);
+            break;
+
+        case 0x67: /* JALR */
+            if (F3 != 0u) {
+                VM_SYNC();
+                vm->fault.inst = inst;
+                return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, PC());
+            }
+            imm = imm_i(inst);
+            tmp = (g[RS1] + imm) & ~1u;
+            if ((tmp & 3u) != 0u) {
+                VM_SYNC();
+                vm->fault.inst = inst;
+                return (int)arkvm_trap(vm, ARKVM_FAULT_MISALIGN_FETCH, tmp);
+            }
+            if (RD != 0u) {
+                g[RD] = bva + noff;
+            }
+            noff = tmp - bva;
+            arkvm_hit(vm, INS_JALR);
+            break;
+
+        case 0x63: /* BRANCH */
+            imm = imm_b(inst);
+            switch (F3) {
+            case 0u: tmp = (g[RS1] == g[RS2]); arkvm_hit(vm, INS_BEQ); break;
+            case 1u: tmp = (g[RS1] != g[RS2]); arkvm_hit(vm, INS_BNE); break;
+            case 4u: tmp = ((arkvm_i32)g[RS1] < (arkvm_i32)g[RS2]); arkvm_hit(vm, INS_BLT); break;
+            case 5u: tmp = ((arkvm_i32)g[RS1] >= (arkvm_i32)g[RS2]); arkvm_hit(vm, INS_BGE); break;
+            case 6u: tmp = (g[RS1] < g[RS2]); arkvm_hit(vm, INS_BLTU); break;
+            case 7u: tmp = (g[RS1] >= g[RS2]); arkvm_hit(vm, INS_BGEU); break;
+            default:
+                VM_SYNC();
+                vm->fault.inst = inst;
+                return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, PC());
+            }
+            if (tmp) {
+                tmp = off + imm;
+                if ((tmp & 3u) != 0u) {
+                    VM_SYNC();
+                    vm->fault.inst = inst;
+                    return (int)arkvm_trap(vm, ARKVM_FAULT_MISALIGN_FETCH, bva + tmp);
+                }
+                noff = tmp;
+            }
+            break;
+
+        case 0x03: { /* LOAD */
+            arkvm_u32 toff;
+
+            imm = imm_i(inst);
+            toff = (g[RS1] + imm) - bva;
+            switch (F3) {
+            case 0u: /* LB */
+                if (!sa && IN_RANGE(toff, 4u) && !IN_GUARD(toff, 4u)) {
+                    val = sext(LD4(toff), 8u);
+                    lds++;
+                } else {
+                    VM_SYNC();
+                    vm->fault.inst = inst;
+                    if (load_u(vm, bva + toff, 1u, 1, &val) != 0) { return ARKVM_TRAP; }
+                    lds = vm->st.loads;
+                }
+                if (RD != 0u) { g[RD] = val; }
+                arkvm_hit(vm, INS_LB);
+                break;
+            case 1u: /* LH */
+                if (!sa && IN_RANGE(toff, 4u) && !IN_GUARD(toff, 4u)) {
+                    val = sext(LD4(toff), 16u);
+                    lds++;
+                } else {
+                    VM_SYNC();
+                    vm->fault.inst = inst;
+                    if (load_u(vm, bva + toff, 2u, 1, &val) != 0) { return ARKVM_TRAP; }
+                    lds = vm->st.loads;
+                }
+                if (RD != 0u) { g[RD] = val; }
+                arkvm_hit(vm, INS_LH);
+                break;
+            case 2u: /* LW */
+                if (!sa && IN_RANGE(toff, 4u) && !IN_GUARD(toff, 4u)) {
+                    val = LD4(toff);
+                    lds++;
+                } else {
+                    VM_SYNC();
+                    vm->fault.inst = inst;
+                    if (load_u(vm, bva + toff, 4u, 0, &val) != 0) { return ARKVM_TRAP; }
+                    lds = vm->st.loads;
+                }
+                if (RD != 0u) { g[RD] = val; }
+                arkvm_hit(vm, INS_LW);
+                break;
+            case 4u: /* LBU */
+                if (!sa && IN_RANGE(toff, 4u) && !IN_GUARD(toff, 4u)) {
+                    val = LD4(toff) & 0xFFu;
+                    lds++;
+                } else {
+                    VM_SYNC();
+                    vm->fault.inst = inst;
+                    if (load_u(vm, bva + toff, 1u, 0, &val) != 0) { return ARKVM_TRAP; }
+                    lds = vm->st.loads;
+                }
+                if (RD != 0u) { g[RD] = val; }
+                arkvm_hit(vm, INS_LBU);
+                break;
+            case 5u: /* LHU */
+                if (!sa && IN_RANGE(toff, 4u) && !IN_GUARD(toff, 4u)) {
+                    val = LD4(toff) & 0xFFFFu;
+                    lds++;
+                } else {
+                    VM_SYNC();
+                    vm->fault.inst = inst;
+                    if (load_u(vm, bva + toff, 2u, 0, &val) != 0) { return ARKVM_TRAP; }
+                    lds = vm->st.loads;
+                }
+                if (RD != 0u) { g[RD] = val; }
+                arkvm_hit(vm, INS_LHU);
+                break;
+            default:
+                VM_SYNC();
+                vm->fault.inst = inst;
+                return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, PC());
+            }
+            break;
+        }
+
+        case 0x23: { /* STORE */
+            arkvm_u32 toff;
+
+            imm = imm_s(inst);
+            toff = (g[RS1] + imm) - bva;
+            switch (F3) {
+            case 0u: /* SB */
+                if (!sa && IN_RANGE(toff, 1u) && !IN_GUARD(toff, 1u)) {
+                    ar[toff] = (arkvm_u8)(g[RS2] & 0xFFu);
+                    sts++;
+                } else {
+                    VM_SYNC();
+                    vm->fault.inst = inst;
+                    if (store_u(vm, bva + toff, 1u, g[RS2] & 0xFFu) != 0) { return ARKVM_TRAP; }
+                    sts = vm->st.stores;
+                }
+                arkvm_hit(vm, INS_SB);
+                break;
+            case 1u: /* SH */
+                if (!sa && IN_RANGE(toff, 2u) && !IN_GUARD(toff, 2u)) {
+                    arkvm_u8 *q = (arkvm_u8 *)(ar + toff);
+                    arkvm_u32 v2 = g[RS2];
+                    q[0] = (arkvm_u8)(v2 & 0xFFu);
+                    q[1] = (arkvm_u8)((v2 >> 8) & 0xFFu);
+                    sts++;
+                } else {
+                    VM_SYNC();
+                    vm->fault.inst = inst;
+                    if (store_u(vm, bva + toff, 2u, g[RS2] & 0xFFFFu) != 0) { return ARKVM_TRAP; }
+                    sts = vm->st.stores;
+                }
+                arkvm_hit(vm, INS_SH);
+                break;
+            case 2u: /* SW */
+                if (!sa && IN_RANGE(toff, 4u) && !IN_GUARD(toff, 4u)) {
+                    ST4(toff, g[RS2]);
+                    sts++;
+                } else {
+                    VM_SYNC();
+                    vm->fault.inst = inst;
+                    if (store_u(vm, bva + toff, 4u, g[RS2]) != 0) { return ARKVM_TRAP; }
+                    sts = vm->st.stores;
+                }
+                arkvm_hit(vm, INS_SW);
+                break;
+            default:
+                VM_SYNC();
+                vm->fault.inst = inst;
+                return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, PC());
+            }
+            break;
+        }
+
+        case 0x13: /* OP-IMM */
+            imm = imm_i(inst);
+            switch (F3) {
+            case 0u: /* ADDI */
+                tmp = g[RS1] + imm;
+                if (RD != 0u) {
+                    g[RD] = tmp;
+                    arkvm_hit(vm, INS_ADDI);
+                    TRY_FUSE(tmp, RD);
+                    if (fused != 0u) {
+                        continue;
+                    }
+                }
+                break;
+            case 2u: if (RD != 0u) { g[RD] = ((arkvm_i32)g[RS1] < (arkvm_i32)imm) ? 1u : 0u; } arkvm_hit(vm, INS_SLTI); break;
+            case 3u: if (RD != 0u) { g[RD] = (g[RS1] < imm) ? 1u : 0u; } arkvm_hit(vm, INS_SLTIU); break;
+            case 4u: if (RD != 0u) { g[RD] = g[RS1] ^ imm; } arkvm_hit(vm, INS_XORI); break;
+            case 6u: if (RD != 0u) { g[RD] = g[RS1] | imm; } arkvm_hit(vm, INS_ORI); break;
+            case 7u: if (RD != 0u) { g[RD] = g[RS1] & imm; } arkvm_hit(vm, INS_ANDI); break;
+            case 1u: /* SLLI */
+                if (F7 != 0u) {
+                    VM_SYNC();
+                    vm->fault.inst = inst;
+                    return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, PC());
+                }
+                if (RD != 0u) { g[RD] = g[RS1] << (imm & 0x1Fu); }
+                arkvm_hit(vm, INS_SLLI);
+                break;
+            case 5u:
+                if (F7 == 0u) {
+                    if (RD != 0u) { g[RD] = g[RS1] >> (imm & 0x1Fu); }
+                    arkvm_hit(vm, INS_SRLI);
+                } else if (F7 == 0x20u) {
+                    if (RD != 0u) { g[RD] = (arkvm_u32)((arkvm_i32)g[RS1] >> (imm & 0x1Fu)); }
+                    arkvm_hit(vm, INS_SRAI);
+                } else {
+                    VM_SYNC();
+                    vm->fault.inst = inst;
+                    return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, PC());
+                }
+                break;
+            default:
+                VM_SYNC();
+                vm->fault.inst = inst;
+                return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, PC());
+            }
+            break;
+
+        case 0x33: /* OP */
+            switch (F3) {
+            case 0u:
+                if (F7 == 0u) {
+                    if (RD != 0u) { g[RD] = g[RS1] + g[RS2]; }
+                    arkvm_hit(vm, INS_ADD);
+                } else if (F7 == 0x20u) {
+                    if (RD != 0u) { g[RD] = g[RS1] - g[RS2]; }
+                    arkvm_hit(vm, INS_SUB);
+                } else {
+                    VM_SYNC();
+                    vm->fault.inst = inst;
+                    return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, PC());
+                }
+                break;
+            case 1u:
+                if (F7 != 0u) {
+                    VM_SYNC();
+                    vm->fault.inst = inst;
+                    return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, PC());
+                }
+                if (RD != 0u) { g[RD] = g[RS1] << (g[RS2] & 0x1Fu); }
+                arkvm_hit(vm, INS_SLL);
+                break;
+            case 2u:
+                if (F7 != 0u) {
+                    VM_SYNC();
+                    vm->fault.inst = inst;
+                    return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, PC());
+                }
+                if (RD != 0u) { g[RD] = ((arkvm_i32)g[RS1] < (arkvm_i32)g[RS2]) ? 1u : 0u; }
+                arkvm_hit(vm, INS_SLT);
+                break;
+            case 3u:
+                if (F7 != 0u) {
+                    VM_SYNC();
+                    vm->fault.inst = inst;
+                    return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, PC());
+                }
+                if (RD != 0u) { g[RD] = (g[RS1] < g[RS2]) ? 1u : 0u; }
+                arkvm_hit(vm, INS_SLTU);
+                break;
+            case 4u:
+                if (F7 != 0u) {
+                    VM_SYNC();
+                    vm->fault.inst = inst;
+                    return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, PC());
+                }
+                if (RD != 0u) { g[RD] = g[RS1] ^ g[RS2]; }
+                arkvm_hit(vm, INS_XOR);
+                break;
+            case 5u:
+                if (F7 == 0u) {
+                    if (RD != 0u) { g[RD] = g[RS1] >> (g[RS2] & 0x1Fu); }
+                    arkvm_hit(vm, INS_SRL);
+                } else if (F7 == 0x20u) {
+                    if (RD != 0u) { g[RD] = (arkvm_u32)((arkvm_i32)g[RS1] >> (g[RS2] & 0x1Fu)); }
+                    arkvm_hit(vm, INS_SRA);
+                } else {
+                    VM_SYNC();
+                    vm->fault.inst = inst;
+                    return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, PC());
+                }
+                break;
+            case 6u:
+                if (F7 != 0u) {
+                    VM_SYNC();
+                    vm->fault.inst = inst;
+                    return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, PC());
+                }
+                if (RD != 0u) { g[RD] = g[RS1] | g[RS2]; }
+                arkvm_hit(vm, INS_OR);
+                break;
+            case 7u:
+                if (F7 != 0u) {
+                    VM_SYNC();
+                    vm->fault.inst = inst;
+                    return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, PC());
+                }
+                if (RD != 0u) { g[RD] = g[RS1] & g[RS2]; }
+                arkvm_hit(vm, INS_AND);
+                break;
+            default:
+                VM_SYNC();
+                vm->fault.inst = inst;
+                return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, PC());
+            }
+            break;
+
+        case 0x0F: /* MISC-MEM */
+            if (F3 == 0u) {
+                arkvm_hit(vm, INS_FENCE);
+            } else if (F3 == 1u) {
+                arkvm_hit(vm, INS_FENCE_I);
+            } else {
+                VM_SYNC();
+                vm->fault.inst = inst;
+                return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, PC());
+            }
+            break;
+
+        case 0x73: { /* SYSTEM */
+            int rc;
+
+            imm = inst >> 20;
+            if (imm == 0u) {
+                arkvm_hit(vm, INS_ECALL);
+                off = noff;
+                VM_SYNC();
+                rc = arkvm_syscall(vm);
+                if (rc != ARKVM_OK) {
+                    return rc;
+                }
+                /* 服务可能改 pc（EAGAIN 回退 4 字节）与计数：以服务后的值为准 */
+                VM_RELOAD();
+                continue;
+            }
+            if (imm == 1u) {
+                arkvm_hit(vm, INS_EBREAK);
+                VM_SYNC();
+                vm->fault.inst = inst;
+                return (int)arkvm_trap(vm, ARKVM_FAULT_EBREAK, PC());
+            }
+            VM_SYNC();
+            vm->fault.inst = inst;
+            return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, PC());
+        }
+
+        default:
+            VM_SYNC();
+            vm->fault.inst = inst;
+            return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, PC());
+        }
+
+        off = noff;
+    }
+
+    VM_SYNC();
+    return ARKVM_OK;
+
+#undef PC
+#undef RD
+#undef RS1
+#undef RS2
+#undef F3
+#undef F7
+#undef IN_RANGE
+#undef IN_GUARD
+#undef VM_SYNC
+#undef VM_RELOAD
+#undef TRY_FUSE
+#undef LD4
+#undef ST4
+}
+
+/* ---------------------------------------------------------------- 单步入口 */
 
 int arkvm_step_impl(arkvm_vm *vm)
 {
-    arkvm_u32 inst, op, rd, rs1, rs2, f3, f7, imm, next, tmp;
-
     if (!vm->running) {
         return ARKVM_ERR;
     }
-    if (arkvm_fetch(vm, &inst) != 0) {
-        vm->fault.inst = 0u;   /* 取指就失败：没有指令字可留 */
-        return ARKVM_TRAP;
-    }
-    vm->fault.inst = inst;
-
-    if ((inst & 3u) != 3u) {
-        return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL_NOCOMPRESSED, vm->pc);
-    }
-
-    vm->st.insns++;
-    op = inst & 0x7Fu;
-    rd = (inst >> 7) & 0x1Fu;
-    f3 = (inst >> 12) & 0x7u;
-    rs1 = (inst >> 15) & 0x1Fu;
-    rs2 = (inst >> 20) & 0x1Fu;
-    f7 = (inst >> 25) & 0x7Fu;
-    next = vm->pc + 4u;
-
-    switch (op) {
-    case 0x37: /* LUI */
-        vm->gpr[rd] = imm_u(inst);
-        arkvm_hit(vm, INS_LUI);
-        break;
-
-    case 0x17: /* AUIPC */
-        vm->gpr[rd] = vm->pc + imm_u(inst);
-        arkvm_hit(vm, INS_AUIPC);
-        break;
-
-    case 0x6F: /* JAL */
-        imm = imm_j(inst);
-        tmp = vm->pc + imm;
-        if ((tmp & 3u) != 0u) {
-            return (int)arkvm_trap(vm, ARKVM_FAULT_MISALIGN_FETCH, tmp);
-        }
-        vm->gpr[rd] = next;
-        next = tmp;
-        arkvm_hit(vm, INS_JAL);
-        break;
-
-    case 0x67: /* JALR */
-        if (f3 != 0u) {
-            return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, vm->pc);
-        }
-        imm = imm_i(inst);
-        tmp = (vm->gpr[rs1] + imm) & ~1u;
-        if ((tmp & 3u) != 0u) {
-            return (int)arkvm_trap(vm, ARKVM_FAULT_MISALIGN_FETCH, tmp);
-        }
-        vm->gpr[rd] = next;
-        next = tmp;
-        arkvm_hit(vm, INS_JALR);
-        break;
-
-    case 0x63: /* BRANCH */
-        imm = imm_b(inst);
-        switch (f3) {
-        case 0u: tmp = (vm->gpr[rs1] == vm->gpr[rs2]); arkvm_hit(vm, INS_BEQ); break;
-        case 1u: tmp = (vm->gpr[rs1] != vm->gpr[rs2]); arkvm_hit(vm, INS_BNE); break;
-        case 4u: tmp = ((arkvm_i32)vm->gpr[rs1] < (arkvm_i32)vm->gpr[rs2]); arkvm_hit(vm, INS_BLT); break;
-        case 5u: tmp = ((arkvm_i32)vm->gpr[rs1] >= (arkvm_i32)vm->gpr[rs2]); arkvm_hit(vm, INS_BGE); break;
-        case 6u: tmp = (vm->gpr[rs1] < vm->gpr[rs2]); arkvm_hit(vm, INS_BLTU); break;
-        case 7u: tmp = (vm->gpr[rs1] >= vm->gpr[rs2]); arkvm_hit(vm, INS_BGEU); break;
-        default:
-            return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, vm->pc);
-        }
-        if (tmp) {
-            tmp = vm->pc + imm;
-            if ((tmp & 3u) != 0u) {
-                return (int)arkvm_trap(vm, ARKVM_FAULT_MISALIGN_FETCH, tmp);
-            }
-            next = tmp;
-        }
-        break;
-
-    case 0x03: /* LOAD */
-        imm = imm_i(inst);
-        tmp = vm->gpr[rs1] + imm;
-        switch (f3) {
-        case 0u: if (load_u(vm, tmp, 1u, 1, &tmp) != 0) return ARKVM_TRAP; arkvm_hit(vm, INS_LB); break;
-        case 1u: if (load_u(vm, tmp, 2u, 1, &tmp) != 0) return ARKVM_TRAP; arkvm_hit(vm, INS_LH); break;
-        case 2u: if (load_u(vm, tmp, 4u, 0, &tmp) != 0) return ARKVM_TRAP; arkvm_hit(vm, INS_LW); break;
-        case 4u: if (load_u(vm, tmp, 1u, 0, &tmp) != 0) return ARKVM_TRAP; arkvm_hit(vm, INS_LBU); break;
-        case 5u: if (load_u(vm, tmp, 2u, 0, &tmp) != 0) return ARKVM_TRAP; arkvm_hit(vm, INS_LHU); break;
-        default:
-            return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, vm->pc);
-        }
-        vm->gpr[rd] = tmp;
-        break;
-
-    case 0x23: /* STORE */
-        imm = imm_s(inst);
-        tmp = vm->gpr[rs1] + imm;
-        switch (f3) {
-        case 0u: if (store_u(vm, tmp, 1u, vm->gpr[rs2]) != 0) return ARKVM_TRAP; arkvm_hit(vm, INS_SB); break;
-        case 1u: if (store_u(vm, tmp, 2u, vm->gpr[rs2]) != 0) return ARKVM_TRAP; arkvm_hit(vm, INS_SH); break;
-        case 2u: if (store_u(vm, tmp, 4u, vm->gpr[rs2]) != 0) return ARKVM_TRAP; arkvm_hit(vm, INS_SW); break;
-        default:
-            return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, vm->pc);
-        }
-        break;
-
-    case 0x13: /* OP-IMM */
-        imm = imm_i(inst);
-        switch (f3) {
-        case 0u: vm->gpr[rd] = vm->gpr[rs1] + imm; arkvm_hit(vm, INS_ADDI); break;
-        case 2u: vm->gpr[rd] = ((arkvm_i32)vm->gpr[rs1] < (arkvm_i32)imm) ? 1u : 0u; arkvm_hit(vm, INS_SLTI); break;
-        case 3u: vm->gpr[rd] = (vm->gpr[rs1] < imm) ? 1u : 0u; arkvm_hit(vm, INS_SLTIU); break;
-        case 4u: vm->gpr[rd] = vm->gpr[rs1] ^ imm; arkvm_hit(vm, INS_XORI); break;
-        case 6u: vm->gpr[rd] = vm->gpr[rs1] | imm; arkvm_hit(vm, INS_ORI); break;
-        case 7u: vm->gpr[rd] = vm->gpr[rs1] & imm; arkvm_hit(vm, INS_ANDI); break;
-        case 1u: /* SLLI */
-            if (f7 != 0u) {
-                return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, vm->pc);
-            }
-            vm->gpr[rd] = vm->gpr[rs1] << (imm & 0x1Fu);
-            arkvm_hit(vm, INS_SLLI);
-            break;
-        case 5u:
-            if (f7 == 0u) {
-                vm->gpr[rd] = vm->gpr[rs1] >> (imm & 0x1Fu);
-                arkvm_hit(vm, INS_SRLI);
-            } else if (f7 == 0x20u) {
-                vm->gpr[rd] = (arkvm_u32)((arkvm_i32)vm->gpr[rs1] >> (imm & 0x1Fu));
-                arkvm_hit(vm, INS_SRAI);
-            } else {
-                return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, vm->pc);
-            }
-            break;
-        default:
-            return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, vm->pc);
-        }
-        break;
-
-    case 0x33: /* OP */
-        switch (f3) {
-        case 0u:
-            if (f7 == 0u) {
-                vm->gpr[rd] = vm->gpr[rs1] + vm->gpr[rs2];
-                arkvm_hit(vm, INS_ADD);
-            } else if (f7 == 0x20u) {
-                vm->gpr[rd] = vm->gpr[rs1] - vm->gpr[rs2];
-                arkvm_hit(vm, INS_SUB);
-            } else {
-                return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, vm->pc);
-            }
-            break;
-        case 1u:
-            if (f7 != 0u) {
-                return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, vm->pc);
-            }
-            vm->gpr[rd] = vm->gpr[rs1] << (vm->gpr[rs2] & 0x1Fu);
-            arkvm_hit(vm, INS_SLL);
-            break;
-        case 2u:
-            if (f7 != 0u) {
-                return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, vm->pc);
-            }
-            vm->gpr[rd] = ((arkvm_i32)vm->gpr[rs1] < (arkvm_i32)vm->gpr[rs2]) ? 1u : 0u;
-            arkvm_hit(vm, INS_SLT);
-            break;
-        case 3u:
-            if (f7 != 0u) {
-                return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, vm->pc);
-            }
-            vm->gpr[rd] = (vm->gpr[rs1] < vm->gpr[rs2]) ? 1u : 0u;
-            arkvm_hit(vm, INS_SLTU);
-            break;
-        case 4u:
-            if (f7 != 0u) {
-                return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, vm->pc);
-            }
-            vm->gpr[rd] = vm->gpr[rs1] ^ vm->gpr[rs2];
-            arkvm_hit(vm, INS_XOR);
-            break;
-        case 5u:
-            if (f7 == 0u) {
-                vm->gpr[rd] = vm->gpr[rs1] >> (vm->gpr[rs2] & 0x1Fu);
-                arkvm_hit(vm, INS_SRL);
-            } else if (f7 == 0x20u) {
-                vm->gpr[rd] = (arkvm_u32)((arkvm_i32)vm->gpr[rs1] >> (vm->gpr[rs2] & 0x1Fu));
-                arkvm_hit(vm, INS_SRA);
-            } else {
-                return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, vm->pc);
-            }
-            break;
-        case 6u:
-            if (f7 != 0u) {
-                return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, vm->pc);
-            }
-            vm->gpr[rd] = vm->gpr[rs1] | vm->gpr[rs2];
-            arkvm_hit(vm, INS_OR);
-            break;
-        case 7u:
-            if (f7 != 0u) {
-                return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, vm->pc);
-            }
-            vm->gpr[rd] = vm->gpr[rs1] & vm->gpr[rs2];
-            arkvm_hit(vm, INS_AND);
-            break;
-        default:
-            return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, vm->pc);
-        }
-        break;
-
-    case 0x0F: /* MISC-MEM */
-        if (f3 == 0u) {
-            arkvm_hit(vm, INS_FENCE);
-        } else if (f3 == 1u) {
-            arkvm_hit(vm, INS_FENCE_I);
-        } else {
-            return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, vm->pc);
-        }
-        break;
-
-    case 0x73: /* SYSTEM */
-        imm = inst >> 20;
-        if (imm == 0u) {
-            arkvm_hit(vm, INS_ECALL);
-            vm->pc = next;
-            return arkvm_syscall(vm);
-        }
-        if (imm == 1u) {
-            arkvm_hit(vm, INS_EBREAK);
-            return (int)arkvm_trap(vm, ARKVM_FAULT_EBREAK, vm->pc);
-        }
-        return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, vm->pc);
-
-    default:
-        return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, vm->pc);
-    }
-
-    vm->pc = next;
-    vm->gpr[0] = 0u;   /* x0 恒 0：任何 rd==0 的写在这里被抹掉 */
-    return ARKVM_OK;
+    return arkvm_run_burst(vm, 1);
 }
 
 /* ===== core/mem.c ===== */
@@ -472,28 +916,12 @@ int arkvm_step_impl(arkvm_vm *vm)
 
 /* ---------------------------------------------------------------- 内部 */
 
-static inline int range_ok(const arkvm_vm *vm, arkvm_u32 addr, arkvm_u32 len)
-{
-    if (len > vm->size) {
-        return 0;
-    }
-    return (arkvm_u32)(addr - vm->base_va) <= (vm->size - len);
-}
-
-static inline int in_guard(const arkvm_vm *vm, arkvm_u32 addr, arkvm_u32 len)
-{
-    if (vm->guard_hi <= vm->guard_lo) {
-        return 0;
-    }
-    /* [addr, addr+len) 与 [lo, hi) 相交 ⇔ addr < hi && addr+len > lo
-     * 两个比较都写成无符号减法，addr/lo 相差极大时不会因回绕给出假相交。 */
-    return (arkvm_u32)(addr - vm->guard_lo) < (vm->guard_hi - vm->guard_lo) ||
-           (arkvm_u32)(vm->guard_lo - addr) < len;
-}
+/* 判定函数挪到 arkvm_internal.h 的 arkvm_range_ok / arkvm_in_guard：
+ * exec.c 的取指/访存快路径必须与这里逐字同口径，只能有一份实现。 */
 
 void *arkvm_guest_ptr(arkvm_vm *vm, arkvm_u32 va, arkvm_u32 len)
 {
-    if (!range_ok(vm, va, len) || in_guard(vm, va, len)) {
+    if (!arkvm_range_ok(vm, va, len) || arkvm_in_guard(vm, va, len)) {
         return 0;
     }
     return (void *)(vm->arena + (va - vm->base_va));
@@ -506,10 +934,10 @@ int arkvm_mem_read(arkvm_vm *vm, arkvm_u32 addr, arkvm_u32 len, void *dst)
     arkvm_u8 *p;
 
     vm->st.loads++;
-    if (in_guard(vm, addr, len)) {
+    if (arkvm_in_guard(vm, addr, len)) {
         return (int)arkvm_trap(vm, ARKVM_FAULT_STACK_OVERFLOW, addr);
     }
-    if (!range_ok(vm, addr, len)) {
+    if (!arkvm_range_ok(vm, addr, len)) {
         return (int)arkvm_trap(vm, ARKVM_FAULT_LOAD_OOB, addr);
     }
     if (vm->strict_align && (addr & (len - 1u)) != 0u) {
@@ -537,10 +965,10 @@ int arkvm_mem_write(arkvm_vm *vm, arkvm_u32 addr, arkvm_u32 len, const void *src
     arkvm_u32 i;
 
     vm->st.stores++;
-    if (in_guard(vm, addr, len)) {
+    if (arkvm_in_guard(vm, addr, len)) {
         return (int)arkvm_trap(vm, ARKVM_FAULT_STACK_OVERFLOW, addr);
     }
-    if (!range_ok(vm, addr, len)) {
+    if (!arkvm_range_ok(vm, addr, len)) {
         return (int)arkvm_trap(vm, ARKVM_FAULT_STORE_OOB, addr);
     }
     if (vm->strict_align && (addr & (len - 1u)) != 0u) {
@@ -563,10 +991,10 @@ int arkvm_fetch(arkvm_vm *vm, arkvm_u32 *out)
     if ((vm->pc & 3u) != 0u) {
         return (int)arkvm_trap(vm, ARKVM_FAULT_MISALIGN_FETCH, vm->pc);
     }
-    if (!range_ok(vm, vm->pc, 4u)) {
+    if (!arkvm_range_ok(vm, vm->pc, 4u)) {
         return (int)arkvm_trap(vm, ARKVM_FAULT_FETCH_OOB, vm->pc);
     }
-    if (in_guard(vm, vm->pc, 4u)) {
+    if (arkvm_in_guard(vm, vm->pc, 4u)) {
         return (int)arkvm_trap(vm, ARKVM_FAULT_STACK_OVERFLOW, vm->pc);
     }
     if (vm->wx_strict) {

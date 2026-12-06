@@ -2177,9 +2177,16 @@ static void task_vmdemo(void)
     static char l_arg2[] = "--linux";
     static char l_arg3[] = "/mnt/ram/lx_demo.arkvm";
     static char *l_argv[] = { s_arg0, l_arg1, l_arg2, l_arg3 };
+    static char i_arg1[] = "info";
+    static char *i_argv[] = { s_arg0, i_arg1 };
 
     arkrtos_task_wait_internal(2000u);
 
+
+    /* 先报来源版本：这条读数回答的是「这一份解释器是哪次同步进来的」，
+     * 门禁把它与 VENDOR.md 对账。 */
+    ARKRTOS_CONSOLE_PRINTF("[VMDEMO] boot self-test: vm info\n");
+    (void)arkrtos_arkvm_shell_cmd(2, i_argv);
     /* 先跑小的那个：lx_demo 一次性退出，跑完槽位立刻空出来。 */
     ARKRTOS_CONSOLE_PRINTF("[VMDEMO] boot self-test: vm run --linux /mnt/ram/lx_demo.arkvm\n");
     (void)arkrtos_arkvm_shell_cmd(4, l_argv);
