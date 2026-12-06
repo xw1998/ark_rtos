@@ -4501,7 +4501,11 @@ EXTRA_CFLAGS="-DARKRTOS_USE_SMP=1 -DARKRTOS_CPU_NUM=2 -DARKRTOS_USE_SMP_SCHED=1"
 secondary core. This note is here to correct the earlier inference that "the secondary run
 queue has never actually run a task" — that came from misreading **the QEMU reset entry living
 in pflash firmware** as "the secondary core never reaches our code". What is actually missing
-is a user-side migration entry (no `sched_setaffinity`), not a carrier.
+is a user-side migration entry (no `sched_setaffinity`) and the ability of a secondary core to
+take SVCs (`la_smp_trap_c()` makes any SYS fatal, and a user thread necessarily issues them) —
+not a carrier, and not the address space either: a secondary core installs the space window
+itself before switching to a task (R3) and cross-core invalidation plus ack landed as R4, both
+measured in sections 9.12 / 9.13 of this page.
 
 #### 9.8.5 A reading defect found and fixed in this round: idle→idle counted as a switch
 
