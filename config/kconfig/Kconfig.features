@@ -488,16 +488,21 @@ config ARKRTOS_USE_PAGING_ASID
 	depends on ARKRTOS_USE_PAGING
 	depends on ARKRTOS_USE_PAGING_PAGES
 	help
-	  Give every App address space its own ASID (space s -> ASID s+1) and one
-	  STLB way (way s % 8), so the 256 PS=12 entries that cover the window of
-	  one space stay in the TLB while another space runs.  Switching a space
-	  then costs one CSR.ASID write instead of 512 invtlb plus 256 tlbwr.
+	  Give every App address space its own ASID (space s -> ASID s+1) and a
+	  contiguous block of STLB ways starting at (s * LA_PG_WIN_WAYS) % 8, so
+	  the entries that cover the window of one space stay in the TLB while
+	  another space runs.  One way holds 256 8 KB pairs (2 MB); the default
+	  4 MB window therefore takes two ways per space (space 0 -> ways 0/1,
+	  space 1 -> ways 2/3).  Switching a space then costs one CSR.ASID write
+	  instead of 512 invtlb plus rewriting the whole window.
 
 	  This changes the cost of a switch and which space an entry belongs to,
 	  not the strength of the isolation: entries of another space simply do
 	  not match, so they are misses, not aliases.  Kernel mappings (identity
 	  map, UART pages, dynamic MMIO aliases) are global and stay visible under
-	  every ASID.  Requires ARKRTOS_PAGING_APPS_MAX <= 8.
+	  every ASID.  Requires ARKRTOS_PAGING_APPS_MAX * LA_PG_WIN_WAYS <= 6
+	  (ways 6/7 belong to the two UART pages); with the 4 MB window that
+	  allows at most three spaces, with a 2 MB window six.
 
 	  Off (default) changes nothing.
 

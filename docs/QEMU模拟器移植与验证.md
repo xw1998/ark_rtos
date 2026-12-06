@@ -4043,8 +4043,8 @@ E–K 每条都带「把源改坏必须报错」的自检，报不出错就算 p
 
 ### 5.28 每空间 ASID（U-7，2026-11-17）
 
-前几节留下的最大一条是「切空间 = 逐页 `invtlb 512` 次 + 重写 256 条」。这一节把
-它换成**每空间一个 ASID + 一条独立 STLB way**，切换只写一次 `CSR.ASID`。
+前几节留下的最大一条是「切空间 = 逐页 `invtlb` 512 次 + 重写一批条目」。这一节把
+它换成**每空间一个 ASID + 一段连续 STLB way**，切换只写一次 `CSR.ASID`。
 
 #### 5.28.1 开关与依赖
 
@@ -4052,15 +4052,20 @@ E–K 每条都带「把源改坏必须报错」的自检，报不出错就算 p
 |----|----|
 | 开关 | `ARKRTOS_USE_PAGING_ASID`（缺省 0；`EXTRA_CFLAGS=-DARKRTOS_USE_PAGING_ASID=1` 出独立镜像） |
 | 依赖 | `ARKRTOS_USE_PAGING` + `ARKRTOS_USE_PAGING_PAGES=1` + `ARKRTOS_USE_PRIV=1`（不满足直接 `#error`） |
-| 约束 | `ARKRTOS_PAGING_APPS_MAX <= 8`（每个空间占一条 way） |
+| 约束 | `ARKRTOS_PAGING_APPS_MAX * LA_PG_WIN_WAYS <= 6`（way 6/7 留给两条 UART 页）。默认几何：4 MB 窗口 = 2 条 way，`APPS_MAX = 2` 正好占满 way 0..3 |
 | 关档 | 宏展开回原值（`LA_PG_WIN_WAY_OF(s) → LA_PG_WIN_WAY`、`LA_PG_ASID_OF(s) → 0`、`LA_PG_DYN_G → 0`），`la_asid_*` 整段不编 |
 
-映射关系：空间 `s` → `ASID s+1`（ASID 0 留给内核默认视图）、`way s % 8`。
+映射关系：空间 `s` → `ASID s+1`（ASID 0 留给内核默认视图）、**way 段基址
+`(s * LA_PG_WIN_WAYS) % 8`**。一条 way 装 256 条 8 KB 对 = 2 MB，所以 4 MB 窗口
+每个空间要 2 条 way：space 0 → way 0/1（条目 0..511），space 1 → way 2/3
+（条目 512..1023）。**不能两个空间共用一条 way**：条目号 = `way*256 + 组号`，
+共用时后写的会把先写的顶掉。
 
 #### 5.28.2 实现要点
 
 - **装空间**（`la_pg_install_space`）：先 `la_asid_swap(LA_PG_ASID_OF(space))` 再写
-  256 条 PS=12 条目 —— `tlbwr` 把当时的 `CSR.ASID` 抄进条目，不切就装到别人名下；
+  该窗口的全部 PS=12 条目（4 MB 窗口 = 512 条）—— `tlbwr` 把当时的 `CSR.ASID`
+  抄进条目，不切就装到别人名下；
   装完还原调用者的 ASID。
 - **切换**（`arkrtos_port_paging_activate`）：`la_pg_space_ensure` → 写 `CSR.ASID`
   → **读回校验**首末两对（`la_pg_pair_check` 走 `tlbsrch` + `tlbrd`），缺了就补铺。
@@ -4074,40 +4079,61 @@ E–K 每条都带「把源改坏必须报错」的自检，报不出错就算 p
 
 #### 5.28.3 QEMU 实测读数（`--elf build/qemu_la64_asid/ark_qemu_la64.elf`）
 
+多路布局（4 MB 窗口 = 每空间 2 条 way）后的实测读数。**读数必须写在**同一行
+（用 `;` 串起来）：`activate` 的效果只到下一次调度为止 —— shell 任务是 space 0
+的，命令之间一旦被调度，窗口就被切回 space 0。所以「一条命令一个读数」会让
+`pmap space 1` 之后的下一条 `pmap look` 又读到 space 0 的条目（这曾经被误读成
+「切换没生效」）：
+
 ```
-pmap asid: mode=on current=1 spaces=2
+pmap space 1; pmap asid
+pmap asid: mode=on current=2 spaces=2
   space 0 -> asid 1 way 0 frame 0x04000000
-  space 1 -> asid 2 way 1 frame 0x00000000
-pmap asid: switch 16x 104910 ticks, 65568 ns/switch (clock 100000000 Hz)
+  space 1 -> asid 2 way 2 frame 0x04400000
+pmap asid: refused timing - an ELF program is using the window
 ```
 
 最关键的一条是**同一 VA 在两个空间里命中不同的条目**（这是「条目并存」的直接
-证据，关档下它会命中同一条）：
+证据，关档下它会命中同一条；`tlbsrch` 按 `CSR.ASID` 匹配，见 §5.28.7）：
 
 ```
-pmap look 0x02000000        -> entry=0   ps=12 ppn=0x04000000      (space 0)
-pmap space 1                -> rc=0 (current=1)
-pmap look 0x02000000        -> entry=256 ps=12 ppn=0x04200000      (space 1)
+pmap look 0x02000000                 -> entry=0   ps=12 ppn=0x04000000  (space 0)
+pmap look 0x02100000                 -> entry=128 ps=12 ppn=0x04100000  (space 0)
+pmap space 1; pmap look 0x02000000   -> entry=512 ps=12 ppn=0x04400000  (space 1, way 2 的第 0 条)
+pmap space 1; pmap look 0x02100000   -> entry=640 ps=12 ppn=0x04500000  (space 1, way 2 的第 128 条)
+pmap pairs 1                         -> mapped=512/512 pair(s) of 8 KB (4096 KB)
 ```
 
-`pmap u1` 也换了读法：两次 `look` 的 entry 号是 `128` / `384`（不同 way 的不同条目），
-不再是同一条被重写：
+条目号对得上「way 段基址 + 窗口内第几条」：512 = 2×256 + 0、640 = 2×256 + 128。
+
+**数据面隔离**（读与写都测了；开机 ELF 常驻，`pmap u1` 被 `arkrtos_elf_running()`
+挡住，所以改用同一条行内的 `pmap rd/rb/wrb` 取同一 VA 的读数）：
 
 ```
-pmap u1: look0 entry=128 ps=12 ppn=0x04100000
-pmap u1: look1 entry=384 ps=12 ppn=0x04300000
-pmap u1: PASS - same VA, two frames
-pmap u2: PASS - two instances, two spaces, neither frame overwritten
-utest: 13 matched, 13 passed, 0 failed
+pmap rd 0x02000000                              -> 0x00150064   (space 0 = 运行中的 ELF 头)
+pmap space 1; pmap rd 0x02000000                -> 0x00000000   (space 1 = 新帧)
+pmap space 1; pmap wrb 0x02100000 0xA5; pmap rb 0x02100000 -> 0xA5
+pmap rb 0x02100000                              -> 0x00         (space 0 的同一 VA 没被写)
+pmap space 1; pmap rb 0x02100000                -> 0xA5         (写进了 space 1 自己的帧)
 ```
 
-#### 5.28.4 切换代价：三次读数与它们的分解
+两处差异都不是「PA 数字不同」（那是我们自己说的），而是**同一个 VA 在两个空间
+里读出两个不同的值**，且 space 1 写进去的字节不会出现在 space 0。
+
+#### 5.28.4 切换代价：三次读数与它们的分解（单 way 几何下的历史读数）
+
+**口径说明**：下表是 2026-11-17 的读数，当时的几何是「2 MB 窗口、每空间一条
+way」。现在是 4 MB 窗口、每空间两条 way，`pmap asid` 的计时分支被
+`arkrtos_elf_running()` 挡着（开机 ELF 常驻窗口），本轮没有可对拍的新读数。
+可以推的只有一句：稳态切换不重装条目（`la_pg_pair_check` 只读首末两对，命中
+就不补铺），所以稳态成本与 way 数无关；一次性建窗的成本随条目数（256 → 512）
+翻倍。下表不要当成当前镜像的实测值引用。
 
 同一镜像连续三次 `pmap asid`：
 
 | 次 | ticks / 16 次 | ns/次 | 说明 |
 |----|----|----|----|
-| 1 | 104910 | 65568 | 含 space 1 的**一次性**建窗（取 512 帧 + 装 256 条） |
+| 1 | 104910 | 65568 | 含 space 1 的**一次性**建窗（取 512 帧 + 装 256 条；当期是 2 MB 窗口） |
 | 2 | 97170 | 60731 | 瞬态 |
 | 3 | 54960 | 34350 | 稳态 |
 
@@ -4148,8 +4174,11 @@ shell 的 `pmap asid` 分支与 `ns/switch` 读数。另加一条**真负向**�
 - **`invtlb` 的 ASID 语义**（U-7b 已取证，见 §5.29）：当时正因为不确定，`activate` 用读回校验兜住，
   `space_release` 先切到目标 ASID 再撤 —— 两种语义下都正确，但「QEMU 到底是哪一种」
   本轮没有测出来；
-- **ASID 只有 10 位**：`APPS_MAX <= 8` 的限制来自 way 数（8 条 STLB way），不是 ASID 位宽；
-- **窗口仍固定 2 MB / 512 帧**：这一节只换切换机制，不改变窗口大小与帧账本。
+- **ASID 只有 10 位**：空间数的上限来自 way 数（8 条 STLB way，way 6/7 给 UART），
+  不是 ASID 位宽 —— 4 MB 窗口下每空间 2 条 way，`APPS_MAX` 最多 3；2 MB 窗口下最多 6；
+- **`pmap look` 读的是「此刻装着的」空间**：ASID 档下它按 `CSR.ASID` 匹配
+  （QEMU `loongarch_tlb_search` 就是这么实现的），shell 任务在被调度回来时又把
+  窗口切回自己的空间，所以跨命令看读数必须在同一行里用 `;` 串起来。
 
 ### 5.29 U-7b：按 ASID 定向失效在本载体上不可用（逐 op 取证）
 

@@ -939,10 +939,12 @@
 /* ASID / 空间标签（U-7）：0 = 关（ASID 恒 0，切地址空间靠整段 invtlb +
  * 重铺 256 条 PS=12 条目，与 U-3 第二阶逐字节相同），1 = 每个地址空间一个
  * ASID（空间 s -> ASID s+1，内核默认视图是 space 0 的 ASID），窗口条目按
- * ASID 区分、每个空间独占一路 STLB（空间 s 用 way s % 8），切换空间只剩
- * 一次 CSR.ASID 写入 —— 关档每次切换要 512 次 invtlb + 256 次 tlbwr。
+ * ASID 区分、每个空间独占**一段连续 STLB way**（段基址 (s * LA_PG_WIN_WAYS) % 8，
+ * 一条 way 装 256 条 8 KB 对 = 2 MB），切换空间只剩一次 CSR.ASID 写入 ——
+ * 关档每次切换要 512 次 invtlb + 重铺整窗条目。
  * 要求 ARKRTOS_USE_PAGING_PAGES == 1（PS=20 的静态窗口没有「每空间一组
- * 条目」可复用）且 ARKRTOS_PAGING_APPS_MAX <= 8（一路一个空间）。
+ * 条目」可复用）且 ARKRTOS_PAGING_APPS_MAX * LA_PG_WIN_WAYS <= 6（way 6/7
+ * 留给两条 UART 页）。默认几何 4 MB 窗口 = 2 条 way，APPS_MAX 最多 3。
  * 由 Kconfig 选择（config ARKRTOS_USE_PAGING_ASID）。
  *
  * 这一档改的是**切换的代价与条目的归属**，不是隔离强度：关档下切空间会

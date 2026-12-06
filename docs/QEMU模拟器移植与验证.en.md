@@ -1490,22 +1490,54 @@ Honest boundaries: the password crosses the serial line in the clear; offline br
 
 ### 5.28 Per-space ASID (U-7, 2026-11-17)
 
-`ARKRTOS_USE_PAGING_ASID` defaults to **0**; it requires `PAGES` and `PRIV`, and `APPS_MAX <= 8`.
+`ARKRTOS_USE_PAGING_ASID` defaults to **0**; it requires `PAGES` and `PRIV`, and
+`APPS_MAX * LA_PG_WIN_WAYS <= 6` (ways 6/7 stay with the two UART pages).
 
-Mapping: space `s` gets ASID `s + 1` and way `s % 8`.
+Mapping: space `s` gets ASID `s + 1` and a **contiguous block of STLB ways** starting
+at `(s * LA_PG_WIN_WAYS) % 8`. One way holds 256 entries of 8 KB pairs = 2 MB, so the
+4 MB window takes two ways per space: space 0 -> ways 0/1 (entries 0..511), space 1 ->
+ways 2/3 (entries 512..1023). Two spaces must **not** share a way: the entry number is
+`way*256 + set`, so the later install would evict the earlier one.
 
-Installation order for a space: call `la_asid_swap` first, then write the 256 entries. Switching writes `CSR.ASID` and then **reads the first and last pair back** to verify. Release switches ASID first. Boot sets space 0. Dynamically mapped MMIO entries carry `LA_PTE_G`.
+Installation order for a space: call `la_asid_swap` first, then write the window's entries (512 for the 4 MB window). Switching writes `CSR.ASID` and then **reads the first and last pair back** to verify. Release switches ASID first. Boot sets space 0. Dynamically mapped MMIO entries carry `LA_PTE_G`.
 
-Readings:
+Readings (multi-way layout). **Keep them on one shell line** (joined with `;`): the
+switch lasts only until the next schedule — the shell task owns space 0, so any
+command boundary switches the window back and a following `pmap look` reports
+space 0 again (this was once misread as "the switch did not work").
 
 ```
-pmap asid: mode=on current=1 spaces=2
-entry=0   ppn=0x04000000
-entry=256 ppn=0x04200000
-look0 entry=128   look1 entry=384
+pmap space 1; pmap asid
+  mode=on current=2 spaces=2
+  space 0 -> asid 1 way 0 frame 0x04000000
+  space 1 -> asid 2 way 2 frame 0x04400000
+pmap asid: refused timing - an ELF program is using the window
+
+pmap look 0x02000000              -> entry=0   ppn=0x04000000   (space 0)
+pmap look 0x02100000              -> entry=128 ppn=0x04100000   (space 0)
+pmap space 1; pmap look 0x02000000 -> entry=512 ppn=0x04400000  (space 1, way 2 set 0)
+pmap space 1; pmap look 0x02100000 -> entry=640 ppn=0x04500000  (space 1, way 2 set 128)
+pmap pairs 1                      -> mapped=512/512 pair(s) of 8 KB (4096 KB)
+```
+
+Data-plane isolation, same VA in both spaces (the boot ELF is resident, so `pmap u1`
+is refused by `arkrtos_elf_running()`; `pmap rd/rb/wrb` inside one line gives the same
+evidence):
+
+```
+pmap rd 0x02000000                               -> 0x00150064  (space 0, running ELF)
+pmap space 1; pmap rd 0x02000000                 -> 0x00000000  (space 1, fresh frame)
+pmap space 1; pmap wrb 0x02100000 0xA5; pmap rb 0x02100000 -> 0xA5
+pmap rb 0x02100000                               -> 0x00        (space 0 untouched)
+pmap space 1; pmap rb 0x02100000                 -> 0xA5        (persisted in space 1)
 ```
 
 Switch cost, three runs: **104910 / 97170 / 54960 ticks**, steady state **34.35 us per switch**. This includes the two `tlbsrch` read-back verifications; the CSR write alone has no independent reading.
+These figures are from the 2026-11-17 single-way geometry (2 MB window, one way per
+space). The current 4 MB/two-way build cannot be timed: `pmap asid` refuses the timing
+loop while an ELF program owns the window. Steady-state switching does not reinstall
+entries, so its cost does not depend on the way count; the one-shot window build now
+installs 512 entries instead of 256.
 
 `6859ec53...` was later invalidated by §5.29.4.
 

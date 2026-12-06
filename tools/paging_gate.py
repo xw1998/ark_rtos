@@ -729,9 +729,12 @@ def main():
         body = _body(port, "static void la_pg_install_space(")
         if not body:
             bad.append("S: port 里没有 la_pg_install_space")
-        elif ("la_tlb_write(va, 12u, LA_STLB_INDEX(va, LA_PG_WIN_WAY_OF(space)),"
+        elif ("la_tlb_write(va, 12u, LA_PG_PAIR_INDEX(space, va, i),"
                 not in body):
             bad.append("S: install_space 没有按 PS=12 写窗口条目（或没走该空间自己的 way）")
+        elif ("((uint32)(LA_PG_WIN_WAY_OF(space)) + ((uint32)(idx) >> 8))"
+                not in port):
+            bad.append("S: 窗口条目号不是「该空间的起始 way + 窗口内第几条」")
         body = _body(port, "static void la_pg_drop_window(")
         if not body:
             bad.append("S: port 里没有 la_pg_drop_window")
@@ -960,14 +963,15 @@ def main():
         # --- 组合守卫（三条）---
         for one in ('#error "ARKRTOS_USE_PAGING_ASID=1 requires ARKRTOS_USE_PAGING_PAGES=1"',
                     '#error "ARKRTOS_USE_PAGING_ASID=1 requires ARKRTOS_USE_PRIV=1"',
-                    "ARKRTOS_PAGING_APPS_MAX must be <= 8"):
+                    "((ARKRTOS_PAGING_APPS_MAX * LA_PG_WIN_WAYS_N) > (LA_PG_KUART_WAY - 1u))"):
             if one not in port:
                 bad.append("W: port 里缺组合守卫 %s" % one)
         # --- 映射关系 ---
         if "#define LA_PG_ASID_OF(space)      ((unsigned long)(space) + 1UL)" not in port:
             bad.append("W: 空间 -> ASID 不是 s+1（0 要留给内核默认视图）")
-        if "#define LA_PG_WIN_WAY_OF(space)   ((uint32)(space) % LA_STLB_WAYS)" not in port:
-            bad.append("W: 空间 -> way 不是 s %% 8")
+        if ("#define LA_PG_WIN_WAY_OF(space)   (((uint32)(space) * (uint32)LA_PG_WIN_WAYS) % LA_STLB_WAYS)"
+                not in port):
+            bad.append("W: 空间 -> way 不是「一段连续 way」（s * 窗口路数）")
         if "#define LA_PG_DYN_G               (LA_PTE_G)" not in port:
             bad.append("W: 动态别名在 ASID 档下不是全局（换空间后 MMIO 会看不见）")
         # --- 原语与接线 ---
@@ -979,8 +983,8 @@ def main():
         else:
             if "la_asid_swap(LA_PG_ASID_OF(space))" not in ins:
                 bad.append("W: 装空间时不切到该空间的 ASID（条目会记在别人的名下）")
-            if "LA_STLB_INDEX(va, LA_PG_WIN_WAY_OF(space))" not in ins:
-                bad.append("W: 装空间时不用该空间自己的 way")
+            if "LA_PG_PAIR_INDEX(space, va, i)" not in ins:
+                bad.append("W: 装空间时不用该空间自己的 way（条目号不看 space）")
             if "la_asid_swap(saved_asid)" not in ins:
                 bad.append("W: 装完不还原 ASID（调用者会莫名跑在别人的视图里）")
         act = _body(port, "int32 arkrtos_port_paging_activate(")

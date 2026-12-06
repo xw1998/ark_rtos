@@ -1492,10 +1492,16 @@ static uint32 s_pg_app_space;       /* 当前装进 App 窗口的空间号 */
 #if (ARKRTOS_USE_PRIV != 1)
 #error "ARKRTOS_USE_PAGING_ASID=1 requires ARKRTOS_USE_PRIV=1"
 #endif
-#if (ARKRTOS_PAGING_APPS_MAX > 8u)
-#error "ARKRTOS_USE_PAGING_ASID=1 gives every space one STLB way: ARKRTOS_PAGING_APPS_MAX must be <= 8"
+/* ASID 档下**每个空间占一段连续的 STLB way**，路数就是窗口要的路数
+ * （LA_PG_WIN_WAYS，2 MB 一条）。条目号 = way*256 + 组号，与 ASID 无关 ——
+ * 两个空间共用一条 way 时后写的会把先写的顶掉，所以路必须切开。
+ * way 6/7 留给两条 UART 页（全局条目），窗口只能用 0..5：
+ *   APPS_MAX * LA_PG_WIN_WAYS <= 6
+ * 默认几何（APPS_MAX=2、窗口 4 MB = 2 条 way）正好用满 0..3。 */
+#if ((ARKRTOS_PAGING_APPS_MAX * LA_PG_WIN_WAYS_N) > (LA_PG_KUART_WAY - 1u))
+#error "ASID per-space way block: ARKRTOS_PAGING_APPS_MAX * window ways must be <= 6 (way 6/7 are the UART pages)"
 #endif
-#define LA_PG_WIN_WAY_OF(space)   ((uint32)(space) % LA_STLB_WAYS)
+#define LA_PG_WIN_WAY_OF(space)   (((uint32)(space) * (uint32)LA_PG_WIN_WAYS) % LA_STLB_WAYS)
 #define LA_PG_ASID_OF(space)      ((unsigned long)(space) + 1UL)
 #define LA_PG_DYN_G               (LA_PTE_G)
 #else
@@ -1505,17 +1511,13 @@ static uint32 s_pg_app_space;       /* 当前装进 App 窗口的空间号 */
 #endif
 
 /* 窗口第 i 对的 STLB 路号与条目索引。
- * 一条 way 只能放 256 对： i >> 8 就是跨第几条 way。
- * 注意：ASID 档下每个空间只有一条 way，
- * 所以那一档不允许窗口超过 2 MB：
- * 多 way 窗口与每空间一条 way 的 ASID 布局冲突，不做半份。 */
+ * 一条 way 只能放 256 对： i >> 8 就是跨窗口内的第几条 way。
+ * ASID 档把整段 way 切给一个空间（见 LA_PG_WIN_WAY_OF），所以窗口可以是
+ * 多条 way（4 MB = 2 条），只要「空间数 × 路数」放得下 0..5。 */
 #define LA_PG_PAIR_WAY(space, idx) \
     ((uint32)(LA_PG_WIN_WAY_OF(space)) + ((uint32)(idx) >> 8))
 #define LA_PG_PAIR_INDEX(space, va, idx) \
     LA_STLB_INDEX((va), LA_PG_PAIR_WAY((space), (idx)))
-#if (ARKRTOS_USE_PAGING_ASID == 1) && ((ARKRTOS_QEMU_APP_SIZE) > 0x200000u)
-#error "ASID 档每空间只有一条 STLB way：窗口超过 2 MB 时不能开 ASID"
-#endif
 
 #if (ARKRTOS_USE_PAGING_PAGES == 1)
 /* 页级窗口下每个空间的帧基址：0 = 还没从帧池分配（池基址至少 0x04000000，
