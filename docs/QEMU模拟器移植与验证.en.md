@@ -5459,6 +5459,22 @@ before printing that line, and `rpc_fail` is reported separately.
    been hiding. General rule: **any gate whose criterion reads another process's console must not use a
    buffered file chardev**; otherwise a red run cannot be told apart from a real defect, and a green run does not
    prove no line was dropped.
+8. **Switching to a socket chardev still drops whole lines; the difference is only whether a drop can be
+   recognised.** On 2026-12-06 the full `ci_gate` turned `dynlink` red once, with `qemu-readout` reporting
+   "同一次启动里丢掉了 签名反例自检 的读数": the `[dyn]` PASSes, both `exit 105` and the bad fixture's
+   `exit 127` were all there, but the boot-time `[ELF] tamper check PASS` line was missing; re-running
+   `tools/dynlink_gate.py` alone on the same artifacts printed `13 passed, 0 failed` at once. A dropped line
+   and a self-check that never ran look identical in the log, so "it looks similar" cannot decide it; only
+   **re-opening once and seeing whether it reproduces** can. `dynlink_gate.py` therefore gained a **bounded
+   retry** (`--retries`, default 3 rounds), gated on the previous round failing **only with lost-readout
+   problems** (`should_retry()`). Semantic problems (wrong counts, a bad fixture let through, wrong exit
+   codes) are red on the first attempt and are never retried, otherwise a real defect would be masked by
+   retries. When a retry was needed the readout line says so ("第 N 次启动才收全，前 N-1 次串口丢行"); when
+   retries are exhausted it says "共启动 N 次，每次都红，不是丢行". The classifier has three assertion
+   self-checks (lost readout allowed, semantic problem blocked, empty problem blocked). The other
+   single-readout QEMU checks (`fork` / `linux-abi` / `cpp` / `fdt` / `la32-mcu` / `posix-rw` / `ldrv` /
+   `a7-*` / `m4` / `net-virtio` / `lsx` / `icount-stack`) have no such gate yet; add it the same way when
+   needed.
 
 #### 9.14.6 Measured output (`tools/bus_line_two_nodes.py`, QEMU LA64, PASS)
 

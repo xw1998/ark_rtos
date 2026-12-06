@@ -51,6 +51,10 @@ R_LARCH_64 / JUMP_SLOT / R_LARCH_TLS_TPREL64 四种重定位，再跳回主程�
      `[ldso] FAIL: unresolved PLT symbol no_such_symbol` 且 `exit code 127`，
      并且**一次 PASS 都没有多出来**；`[dyn] info` 里 `interp_base=0x02100000`；
      同一次启动里 `[linux] PASS` / `[FS] PASS` 仍在（新功能不许搞坏别人）。
+     串口偶尔整行丢失（本仓多处门禁都记过）：这一项最多整轮重开 3 次，
+     但**只对「读数丢了」重试**；条数不对、坏夹具被放过、退出码错这类
+     语义问题一次就判红。重试后才收全时，读数行会写明「第 N 次启动才
+     收全」，不把抖动写成常态。
   F. 解析器自检：把好日志按四种坏法改动（删一条 PASS、把 127 改成 105、
      删掉 ldso 的 FAIL 行、删一条 write），每种都必须被判红。
 
@@ -837,6 +841,16 @@ def judge(text):
     return True, ["两条 PASS + exit 105 与坏夹具 exit 127 全对，旁路演示未受影响"]
 
 
+def should_retry(problems):
+    """只有「串口整行丢了」这一类才重试。
+
+    QEMU 的 chardev 偶尔丢一整行（本仓多处门禁都记过这个抖动），表现为
+    judge() 里那几条「同一次启动里丢掉了 X 的读数」。这类问题与代码无关，
+    重开一次就能收全；而语义类问题（条数不对、坏夹具被放过、退出码错）
+    任何时候都必须判红，重试只会把真缺陷多跑几遍。
+    """
+    return bool(problems) and all(p.startswith("同一次启动里丢掉了") for p in problems)
+
 def self_check(good_text):
     good = good_text.replace("\r\n", "\n")
     mutations = {
@@ -873,6 +887,8 @@ def main(argv):
     ap.add_argument("--keep", action="store_true", help="打印串口日志尾部")
     ap.add_argument("--keep-build", action="store_true",
                     help="收尾不恢复默认档（调试用；下次 make 会复用开档 .o）")
+    ap.add_argument("--retries", type=int, default=3,
+                    help="串口丢行时的整轮重试次数（只对丢读数重试，语义错误不重试）")
     a = ap.parse_args(argv)
 
     la64 = _pick(LA64_FALLBACKS, a.la64_gcc, "LoongArch64 交叉编译器")
@@ -880,6 +896,13 @@ def main(argv):
     nm = nm_of(la64) if la64 else None
     if la64 and nm is None:
         bad("toolchain", "找不到与 %s 配套的 nm（符号检查不能跳过）" % os.path.basename(la64))
+
+    # should_retry 的分类自检：只放行「丢读数」，语义问题必须立即判红。
+    assert should_retry(["同一次启动里丢掉了 签名反例自检 的读数"])
+    assert not should_retry(["write rc=0 的条数 4 != 5（ld.so + 库 + 两个主程序 + 坏夹具）"])
+    assert not should_retry(["同一次启动里丢掉了 [FS] PASS 的读数",
+                             "exit code 127 条数 0 != 1（坏夹具必须明确失败）"])
+    assert not should_retry([])
 
     key_dir = tempfile.mkdtemp(prefix="ark_dyn_key_")
     with open(os.path.join(key_dir, "arkrtos_sign_key_local.h"), "w",
@@ -907,24 +930,44 @@ def main(argv):
             check_off_no_blob(la64, nm, key_dir)
         check_fixtures()
         if os.path.isfile(os.path.join(BUILD_DIR, ELF_NAME)):
-            text = run_qemu(qemu, a.seconds)
-            if text is None:
-                bad("qemu-run", "QEMU 没写出串口（%s 秒内）" % a.seconds)
-            else:
-                passed, notes = judge(text)
-                if passed:
-                    ok("qemu-readout", notes[0])
-                    missed = self_check(text)
-                    if missed:
-                        bad("parser-selfcheck", "这些坏样本没被判红：%s" % ", ".join(missed))
-                    else:
-                        ok("parser-selfcheck", "7 种坏法（少 PASS / 坏夹具当成功 / 少 FAIL 行 / 少 write / 少 TLS 检查 / TPREL64 计数被抹 / 少 tls base 行）全被判红")
+            attempts = max(1, a.retries)
+            text = None
+            passed = False
+            notes = []
+            attempt = 0
+            for attempt in range(1, attempts + 1):
+                text = run_qemu(qemu, a.seconds)
+                if text is None:
+                    notes = ["串口一个字也没收到（%s 秒内）" % a.seconds]
+                    retry = True
                 else:
-                    bad("qemu-readout", "；".join(notes))
-                    bad("parser-selfcheck", "读数没过，自检无从谈起")
-                if a.keep:
-                    tail = "\n".join(text.splitlines()[-45:])
-                    print("\n---- 串口末尾 ----\n%s\n------------------" % tail)
+                    passed, notes = judge(text)
+                    if passed:
+                        break
+                    retry = should_retry(notes)
+                if not retry:
+                    break
+                if attempt < attempts:
+                    print("  qemu-readout: %s，整轮重试（%d/%d）"
+                          % ("；".join(notes), attempt, attempts))
+            if passed:
+                got = notes[0] if attempt == 1 else \
+                    "%s（第 %d 次启动才收全，前 %d 次串口丢行）" % (notes[0], attempt, attempt - 1)
+                ok("qemu-readout", got)
+                missed = self_check(text)
+                if missed:
+                    bad("parser-selfcheck", "这些坏样本没被判红：%s" % ", ".join(missed))
+                else:
+                    ok("parser-selfcheck", "7 种坏法（少 PASS / 坏夹具当成功 / 少 FAIL 行 / 少 write / 少 TLS 检查 / TPREL64 计数被抹 / 少 tls base 行）全被判红")
+            else:
+                why = "；".join(notes)
+                if attempt > 1:
+                    why += "（共启动 %d 次，每次都红，不是丢行）" % attempt
+                bad("qemu-readout", why)
+                bad("parser-selfcheck", "读数没过，自检无从谈起")
+            if a.keep and text:
+                tail = "\n".join(text.splitlines()[-45:])
+                print("\n---- 串口末尾 ----\n%s\n------------------" % tail)
         else:
             bad("qemu-run", "找不到 %s（先编一次，或去掉 --no-build）" % ELF_NAME)
         if not a.no_build and not a.keep_build:
