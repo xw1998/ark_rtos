@@ -1,0 +1,194 @@
+# 真实发行版 / musl 动态链接：范围与分期
+
+> 载体：QEMU LoongArch64（`board/qemu_loongarch64`）。**QEMU 算上板，不是真机。**
+> 样本工具链：`loongson-gnu-toolchain-8.3-…-loongarch64-linux-gnu-rc1.4`（glibc 2.27，与发行版同源）。
+> 前置页：[真实Linux二进制-需求清单与差距](真实Linux二进制-需求清单与差距.md)（探针与六道门槛）、
+> [动态链接与PT_INTERP](动态链接与PT_INTERP.md)（自研 `ld-ark.so` 一档）。
+
+---
+
+## 0. 裁定变更（2026-12-06）
+
+2026-11-29 的裁定把「现成发行版二进制」与「真 musl 动态」登记为**口径边界**，
+理由是「`PT_INTERP` 指向的 glibc `ld.so` 不在仓内」。2026-12-06 用户把这条边界
+**打开**：Linux 程序兼容要按「真发行版二进制能跑」验收。
+
+这一页不是把 11-29 的裁定抹掉，而是**在其上追加一条验收线**，并把工程路径写清楚：
+
+| 档 | 内容 | 裁定后状态 |
+| --- | --- | --- |
+| 静态原生 ELF | 仓库自己编的 ELF，无 `PT_INTERP` | 已有读数，不动 |
+| 静态发行版二进制 | 龙芯 glibc 工具链 `-static` 产物 | 已有读数（§5.3），不动 |
+| 自带解释器动态链接 | 内核装**本仓** `ld-ark.so`，四种重定位 | 已有读数（门禁 13 项），不动 |
+| **真发行版动态二进制** | `PT_INTERP=/lib64/ld.so.1` + glibc `libc.so.6` | **本轮打开，分 P1–P3** |
+| **真 musl 动态** | `ld-musl-loongarch64.so.1` + `libc.so` | **本轮打开，分 P4（外部工具链依赖）** |
+
+---
+
+## 1. 路线结论：不是「让 ld-ark.so 去配 glibc」
+
+前一页 §7 论证过「自研 ld.so 配 glibc」走不通，那条结论**不变**，且现在更清楚了：
+把 glibc 的 `ld.so` 换成自研实现，要复刻符号版本匹配（`VERSYM`/`VERNEED`）、
+IFUNC（`IRELATIVE` 装载期跑用户代码）、`RELRO` 保护、`rseq` 注册、`futex` 家族、
+TLS 的 `DTPMOD`/`DTPREL` 与 `tcbhead_t`/`dtv` 布局——那是**换一套用户态契约**，
+不是补缺口。
+
+真发行版走的是**另一条**路，也是 Linux 自己的做法：
+
+> 内核只把 `PT_INTERP` 指向的**真 `ld.so`** 装进用户地址空间，把
+> `AT_PHDR`/`AT_BASE`/`AT_ENTRY` 等 auxv 铺对，然后跳到它的入口。
+> 之后的重定位、符号版本、IFUNC、`RELRO`、依赖链、TLS 建块，全部由**glibc 的
+> `ld.so` 自己**做——它本来就写在用户态。内核要做的只有两件事：
+> **把它装进去**、**让它要得到的系统调用真的存在**。
+
+这也正是本仓「内核与硬件解耦、只提供机制」的一贯做法：内核不重实现用户态装载器，
+只在 ABI 上兑现 Linux 的约定。
+
+---
+
+## 2. 现状盘点（2026-12-06 实测）
+
+### 2.1 真样本的事实（`readelf` 读数，不是估计）
+
+| 对象 | 大小 | 关键事实 |
+| --- | --- | --- |
+| `hello_dyn.elf` | 20 464 B | `ET_EXEC`，`PT_INTERP=/lib64/ld.so.1`，`DT_NEEDED=libc.so.6`，`GLIBC_2.27`，`PT_TLS` 16/144，重定位 5×`R_LARCH_64` + 3×`JUMP_SLOT` |
+| `ld.so.1`（glibc 2.27） | 153 248 B | `ET_DYN`，`PT_LOAD` 从 vaddr 0 起，`GNU_RELRO` 2 048 B，重定位 **57×RELATIVE + 8×JUMP_SLOT + 4×`R_LARCH_64` + 1×IRELATIVE**，动态段含 `VERDEF/VERSYM/RELACOUNT/GNU_HASH/PLTRELSZ` |
+| `libc.so.6` | 1 571 208 B | 1 353 条重定位（`RELATIVE` 1 239、`R_LARCH_64` 68、`IRELATIVE` 20、`TLS_TPREL64` 17、`JUMP_SLOT` 9），`PT_TLS` 16/144 |
+
+三件事直接决定分期：
+
+1. **`ld.so.1` 有 1 条 `IRELATIVE`、8 条 `JUMP_SLOT`**。这些不是内核要做的事——
+   内核把段装进去、跳到入口，`ld.so` 自己重定位自己、自己解析 JUMP_SLOT 到
+   `libc`（它的 JUMP_SLOT 指向的正是 `libc` 里的函数）。这印证了第 1 节的路线。
+2. **`ld.so.1` 153 248 B > 当前解释器窗口 64 KiB**（`ARKRTOS_ELF_INTERP_SIZE`）。
+   这是硬墙，先要改窗口。
+3. **`ld.so` 会自己去找 `libc.so.6`**：查 `DT_RUNPATH` → `LD_LIBRARY_PATH` →
+   `/etc/ld.so.cache` → 默认目录。本仓 VFS 只有 `/mnt/ram` 一个卷，且
+   `execve` 的 `envp` 目前恒为 `NULL`（`elf_build_stack()` 只铺 `NULL` 占位）。
+   不给它 `LD_LIBRARY_PATH`，它找不到 `libc`——这不是能力问题，是**接口没通**。
+
+### 2.2 内核侧已经有 / 还缺
+
+| 项 | 现状 | 证据 |
+| --- | --- | --- |
+| `ET_DYN` + 装载基址（bias） | **已有** | `elf_measure_image(bias)` / `elf_load_interp()`：`ET_DYN` 装到 `ARKRTOS_ELF_INTERP_BASE` |
+| `PT_INTERP` → 跳解释器入口 | **已有** | `elf_load_dynamic()`：`st->task_entry = interp.entry` |
+| auxv | **已有 14 项** | `AT_PHDR/PHENT/PHNUM/PAGESZ/BASE/ENTRY/UID/EUID/GID/EGID/HWCAP/CLKTCK/SECURE/RANDOM/EXECFN`（`AT_RANDOM` 16 B 弱随机） |
+| 解释器窗口 | **64 KiB，装不下 153 KiB** | `board/qemu_loongarch64/arkrtos_board_config.h:209` |
+| `PT_INTERP` 的绝对路径 | **VFS 里不存在 `/lib64`** | 只有 `/mnt/ram` 一个卷，内核按 `PT_INTERP` 原样打开 |
+| `execve` 的 `envp` | **恒 `NULL`**，不能传 `LD_LIBRARY_PATH` | `elf_build_stack()`：`envp[0] = 0` 固定写死 |
+| Linux 系统调用 | 112 个号有 `case`（87 asm-generic + 25 ARM 别名） | `arkrtos_linux_abi.c` 的 `lx_dispatch()` |
+| 按号直方图 | 有（`ARKRTOS_USE_LINUX_ABI_SYSSTAT`，16 槽稀疏表） | 未知号也计数并按 `-ENOSYS` 回 |
+
+### 2.3 缺口不是猜的，是「按号直方图 + `-ENOSYS` 计数」列出来的
+
+`ld.so` 起步要发的号，从 `lxstat` 里直接读，不预先写死一份「猜的清单」。
+已知**候选**（`lx_dispatch()` 里目前没有 `case`，会回 `-ENOSYS`）：
+
+| 号 | 名字 | 为什么 `ld.so`/`libc` 起步会要它 |
+| --- | --- | --- |
+| 78 | `readlinkat` | 解析 `/lib64/…` 符号链接、`/proc/self/exe` 一类 |
+| 17 | `getcwd` | `_dl_*` 里解析相对 `DT_RUNPATH` / `$ORIGIN` |
+| 291 | `statx` | 新 glibc 的 `fstat` 走 `statx` 回退（老 glibc 走 `newfstatat`，已有） |
+| 261 | `prlimit64` | `NPROC`/栈限查询（glibc 自检） |
+| 283 | `membarrier` | 新 glibc 的 `__libc_single_threaded` 维护（不实现也要能回 `-ENOSYS` 并降级） |
+| 216 | `mremap` | `malloc` 大块重映射（`ld.so` 自己用 `mmap`，`libc` 运行期会用） |
+| 98 | `futex` | **已有**，但只有 `WAIT/WAKE`；`ld.so` 用的是 0/1 两个 op，够用；`libc` 的 `pthread_once` 也用 0/1 |
+
+**这张表是候选，不是结论**：P2 的门禁读数要求「未知号计数为 0」，
+以实测直方图为准，缺哪个补哪个，不按估计批量加号。
+
+---
+
+## 3. 分期与判据
+
+每一期的判据都是**读数**，不是「编得过」。
+
+### P0 范围与分期落纸（本轮，2026-12-06）
+
+- 产物：本页 + 口径修订（§〇.2 / §六 / 索引）。
+- 判据：`doc-index` / `encoding` / `format` 三项门禁过；文档内的数字全部能从
+  `readelf` 或源码复算。
+
+### P1 内核把真 `ld.so.1` 装进去（不改 syscall 表）
+
+三件**最小**改动，每件都有独立判据：
+
+| # | 改什么 | 判据 |
+| --- | --- | --- |
+| 1 | 解释器窗口 64 KiB → 256 KiB（`ARKRTOS_ELF_INTERP_SIZE`，板级；主镜像与解释器区间不重叠这条既有检查仍要过） | `elf_check_range()` 不报重叠；153 248 B 的 `ld.so.1` 全段装进 `[interp_lo, interp_hi)` |
+| 2 | `PT_INTERP` 的**根前缀** `ARKRTOS_ELF_INTERP_ROOT`（默认 `""`，空串时与现在逐字节同路径） | 空串档镜像与原来逐字节相同（`size` 三项相等）；非空档 `/lib64/ld.so.1` 解析到卷内文件 |
+| 3 | `execve` 真传 `envp`（现在恒 `NULL`）：读 `envp` 数组、把字符串搬进用户栈、`envp[0..n]` 真填 | 夹具读 `envp` 得到期望值；空 `envp` 与现在逐字节相同 |
+
+**P1 的达标线**：QEMU 上 `exec /mnt/ram/hello_dyn.elf` 能跑到 `ld.so` **自己发第一条
+系统调用**，且 `lxstat` 里能看到它发的号（此时允许 `-ENOSYS`）。这条线证明
+「装进去了、跳对了、auxv 对」，**不证明**程序能跑完——那是 P3。
+
+### P2 按实测直方图补 syscall 面
+
+- 判据：`[lxstat] overflow=0` 且**没有一条号回 `-ENOSYS`**（`lx_dispatch()` 的
+  未知号分支计数为 0），同时每条新增号都有宿主断言（`test_linux_abi_host.c`）
+  与一条 QEMU 读数。
+- 顺序按实测出现顺序，不按 §2.3 的候选表；候选表只用于写测试的起点。
+- 明确不做：`membarrier` 若只是「回 0」就能满足 glibc 的探测，就按**真语义**
+  实现或按 `-ENOSYS` 让 glibc 降级——**不许**回 0 假装做过内存屏障（那是典型的
+  「看似权威的错答案」）。
+
+### P3 真 glibc 动态 hello 跑完
+
+- 判据（四条同时成立，缺一条不算）：
+  1. stdout 出 `hello from dynamic ...`（`printf` 走完 stdio 缓冲）；
+  2. `direct write ok`（直接 `write(1,...)` 也通）；
+  3. `exit code 3`（程序自己 `return 3`，不是被杀）；
+  4. `[lxstat]` 零 `-ENOSYS`、`overflow=0`。
+- 再加一条**反向判据**：把 `libc.so.6` 从卷里删掉，必须得到
+  `[ldso]`/`[ELF]` 的明确失败（不是挂死、不是静默退出）。
+
+### P4 musl（外部工具链依赖，先记账）
+
+- **现状**：本机没有 `loongarch64-linux-musl-gcc`（§4 已核，`find` 无命中）。
+- 没有工具链就**不写「已支持 musl」**。P4 的入口判据是「拿到可复现的 musl LA64
+  交叉工具链」，在此之前 P4 记为**外部依赖**，与「欠账」分开。
+- 拿到工具链后的顺序：静态 musl（判据同 §5.3 的四条）→ 动态 musl
+  （`PT_INTERP`/`NEEDED` 递归由 musl 自己的 `ld-musl` 做，内核侧同 P1）。
+
+---
+
+## 4. 外部依赖与边界
+
+| 依赖 | 状态 | 不满足时的处置 |
+| --- | --- | --- |
+| 龙芯 glibc 工具链（含真 `ld.so.1`、`libc.so.6`） | **本机已有**（`D:/tmp/la64linux/…rc1.4`） | — |
+| LA64 musl 交叉工具链 | **没有** | P4 记为外部依赖，不伪装；门禁在缺工具时 SKIP 并打印原因 |
+| 发行版镜像（Debian/Alpine 整包） | 没有，也**不下载** | 用同源工具链产物，路径可控、可离线复现 |
+| 符号版本匹配 / IFUNC / RELRO 保护 | **由 glibc `ld.so` 自己做** | 内核不实现；内核只保证「装进去 + syscall 在」 |
+| `dlopen` 运行期加载 | 不在本期 | 属 `ld.so` + `libc` 的用户态行为，内核不参与 |
+
+三条**写死的不做**：
+
+1. 不改 glibc 的 `ld.so`，不 patch 发行版二进制（改一个字节就不是「真二进制」了）。
+2. 不用内核去解析符号版本、不用内核跑 IFUNC。
+3. 不在 `ld.so` 还没跑起来的阶段声称「动态链接兼容」——P1 达标线只说明装进去了。
+
+---
+
+## 5. 假绿防护（这条最容易出错）
+
+| 看起来像成功 | 实际是什么 | 怎么防 |
+| --- | --- | --- |
+| `exec` 后串口没输出、任务也没了 | `ld.so` 在第一次 `mmap`/`openat` 上挂了 | 必须看 `[lxstat]`：零号 = 没跑；有号 + `-ENOSYS` = syscall 缺 |
+| 程序退出码 0 但没有 `hello` 行 | `ld.so` 走了 `exit(0)` 的错误分支 | 判据钉死 `exit code 3`（源码 `return 3`） |
+| `[lxstat]` 只有 6–7 个号 | 只跑了 `ld.so` 的自重定位，没进 `main` | 四条判据同时判 |
+| 删掉 `libc.so.6` 仍然「成功」 | 内核把空文件当成功装载 | 反向判据：必须有明确失败 |
+
+---
+
+## 6. 与既有页面的关系
+
+- [真实Linux二进制-需求清单与差距](真实Linux二进制-需求清单与差距.md)：探针与六道门槛的账本；
+  其 §7「为什么不自研 ld.so 配 glibc」**结论不变**，本页是**另一条路线**。
+- [动态链接与PT_INTERP](动态链接与PT_INTERP.md)：自研 `ld-ark.so` 一档（13 项门禁），
+  与真 `ld.so` 是两档，读数不许混读。
+- [欠账盘点](欠账盘点.md) §〇.2 / §六：口径按本页更新。
+- [已知限制](已知限制.md) 第 46 行：Linux ABI 边界按本页更新。

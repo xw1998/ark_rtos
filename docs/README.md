@@ -31,6 +31,7 @@
 | Read the dynamic-linking page in English | [动态链接与PT_INTERP.en.md](动态链接与PT_INTERP.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
 | 想知道**真实发行版的二进制**要什么、我们还差哪几道 | [真实Linux二进制-需求清单与差距.md](真实Linux二进制-需求清单与差距.md)（探针 `tools/elf/realbin_probe.py` 的两份真样本实测读数、六道门槛表、四档目标与代价、为什么不做「自研 ld.so 配 glibc」、按号直方图 `lxstat` 的 QEMU 读数与它的合成触发边界、门禁 7 项；结论是**现在跑不起来**，本轮交付的是清单与仪器） |
 | Read the stock-binary gap page in English | [真实Linux二进制-需求清单与差距.en.md](真实Linux二进制-需求清单与差距.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
+| 想把**真发行版 / musl 的动态二进制**跑起来（`PT_INTERP` → glibc 的 `ld.so`） | [真实Linux动态链接-范围与分期.md](真实Linux动态链接-范围与分期.md)（2026-12-06 打开 11-29 的边界；路线是内核装**真** `ld.so`、不是自研 ld.so 去配 glibc；真样本 `ld.so.1` 153 248 B、1×IRELATIVE + 8×JUMP_SLOT 的事实；P1 装进去 / P2 按实测直方图补 syscall 面 / P3 真 glibc 动态 hello 跑完 / P4 musl 待外部工具链，每期判据与假绿防护） |
 | 想知道遗言 / 无缝衔接 / 实时性在三类硬件上各到了哪一步 | [跨架构机制矩阵.md](跨架构机制矩阵.md)（每格三档：真机/QEMU 读数、编译面、编译期拒绝；M4 真机读数、RV32/LA64 QEMU 台账、非 ARM 无缝衔接自 2026-11-20 起有 QEMU 读数（RV32 5/5、LA64 3/3 次 swap: PASS），只剩 LA32 / RV64GC 是 #error） |
 | Read the cross-architecture matrix in English | [跨架构机制矩阵.en.md](跨架构机制矩阵.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
 | 想分清**一条读数到底是编得过、跑在 QEMU 上、还是真机**（"QEMU 算上板，不是真机"） | [验证载体分级.md](验证载体分级.md)（L0/L1/L2/L3 四档定义、台账 `tools/evidence_levels.tsv` 是唯一来源、QEMU 升不成 L3 的三条实证、每档升到真机最少要做什么、门禁 `evidence-levels`） |
@@ -170,6 +171,7 @@ docs/
 ├── 动态链接与PT_INTERP.en.md               # 【English】动态链接页的浓缩英文版（中文页 normative；不新增主张与读数）
 ├── 真实Linux二进制-需求清单与差距.md        # 【实测清单】真实发行版 LA64 二进制要什么：探针两份真样本读数、六道门槛、四档目标、为何不自研 ld.so 配 glibc、lxstat 直方图与边界
 ├── 真实Linux二进制-需求清单与差距.en.md     # 【English】真实二进制差距页的浓缩英文版（中文页 normative；不新增主张与读数）
+├── 真实Linux动态链接-范围与分期.md         # 【设计说明+分期】真发行版/musl 动态：2026-12-06 打开边界、路线是内核装真 ld.so、P1 装载 / P2 syscall 面 / P3 glibc hello / P4 musl，含判据与假绿防护
 ├── 跨架构机制矩阵.md                        # 【矩阵+证据】遗言 / 无缝衔接 / 实时性 × M3/M7、M4、RV32、LA64、LA32：每格标读数 / 编译面 / 编译期拒绝；非 ARM swap 的帧改写（RV32 mepc / LA64 ERA）已有 QEMU 读数，LA32 / RV64GC 仍 #error；含 cyccnt 不可用
 ├── 跨架构机制矩阵.en.md                     # 【English】跨架构矩阵页的浓缩英文版（中文页 normative；不新增主张与读数）
 ├── 验证载体分级.md                          # 【口径+台账】L0/L1/L2/L3 四档、tools/evidence_levels.tsv 唯一来源、QEMU 升不成 L3 的三条实证、升级到真机的最小动作、门禁 evidence-levels
