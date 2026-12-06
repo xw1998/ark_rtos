@@ -1,16 +1,19 @@
 # 编辑器约定。声明在这里的规则分两类：
 #
 #   * C 源的四条（无制表符 / 无行尾空白 / 文件以换行结尾 / 无 UTF-8 BOM）
-#     由 tools/format_gate.py 强制，接在 ci_gate 里（第 45 项）。加规则请先加判据
+#     由 tools/format_gate.py 强制，接在 ci_gate 里（项名 `format`）。加规则请先加判据
 #     与喂毒自检，再改这里 —— 顺序反了就又回到「风格靠人」。
 #   * 其余（缩进宽度、列宽、markdown 的空白）只是编辑器行为，没有门禁：
-#     本机没有 clang-format，也没法安全重排 22 个 GBK 旧文件。
+#     整树重排已按 docs/格式基线.md 的 2026-12-06 实测明确取舍（61.9% 的行会变），
+#     所以这里只声明约定、不假装能自动格式化。
 #
-# 刻意不写 charset：仓库里 UTF-8（77 个）与 GBK（22 个）并存，任何全局
-# charset = utf-8 都会诱导编辑器把 GBK 旧文件转码 —— 那正是本项目最不能出的事。
-# 编码口径由 ci_gate 的 encoding 项判（能解成 UTF-8 就是 UTF-8，否则 GBK）。
-# 也刻意不写 end_of_line：工作区里 CRLF / LF 混杂是刻意的，全树 eol 规则会改写
-# 一半文件。单个文件内部不许混行尾，由 ci_gate 的 mixed-eol 项负责。
+# 刻意不写 charset：自有源 2026-11-18 起一律 UTF-8，vendored 树仍可能与上游
+# 保持别的编码，任何全局 charset = utf-8 都会诱导编辑器把 vendored 文件转码
+# —— 那正是本项目最不能出的事。编码口径由 ci_gate 的 encoding 项判：
+# 自有源只许 UTF-8，vendored 树两者都收。
+# 也刻意不写 end_of_line：index 里的行尾由 core.autocrlf 与 .gitattributes 里
+# 两个 -text 文件决定，全树 eol 规则会改写一大批文件。单个文件内部不许混行尾，
+# 由 ci_gate 的 mixed-eol 项负责。
 
 root = true
 
