@@ -8824,6 +8824,29 @@ LA64 走的是 IOCSR mailbox，RISC-V 完全另一套：**每 hart 一个 `msip`
 `svc_ok`、`[FS] PASS`、`exec rc=0`、`[MOD] ld rc=0`、两处 tamper check、
 `[STK] task 4: stack bottom flag overwritten`（栈守卫演示，预期）、shell 正常。
 
+**2026-12-06 复核（同一组开关，HEAD 上重建复跑）**：读数仍成立，且这次把两级的读数
+一起抓了下来，作为「次核真能跑任务」的证据：
+
+```
+[smp] cores=2 mask=0x00000003 sent=1 ipi1=5 result=ok
+[smp] ping ipi0=2 self=1 back1=1 result=ok
+[smp] pg cpu1 on=1 rc=0 look=1
+[sched] to cpu1 rc=0
+[sched] r=1 cur1=0x00000006 q=1 sw=3 in=2 out=1 t=2354 owned=1 loops=+5528
+[sched] r=2 cur1=0x00000006 q=1 sw=3 in=2 out=1 t=4406 owned=1 loops=+17069
+[sched] back rc=0
+[sched] r=4 cur1=0xffffffff q=0 sw=4 in=2 out=2 t=8504 owned=0 loops=+8620
+```
+
+命令：`make -f example/qemu_loongarch64/Makefile BUILD=build/qemu_la64_sched
+EXTRA_CFLAGS="-DARKRTOS_USE_SMP=1 -DARKRTOS_CPU_NUM=2 -DARKRTOS_USE_SMP_SCHED=1"`，然后
+`qemu-system-loongarch64 -M virt -m 128M -smp 2 -nographic -display none
+-serial file:build/_sched_run.txt -kernel build/qemu_la64_sched/ark_qemu_la64.elf`。
+`loops` 在 `owned=1` 的三轮里各涨三千到一万七千，说明任务确实在次核执行；把这条读数
+写进文档的目的，是纠正此前「次核运行队列从来没有真的跑起来」的推断——那是把
+**QEMU 复位入口在 pflash 固件里**误读成了「次核到不了我们的代码」。真正缺的是
+用户侧迁移入口（无 `sched_setaffinity`），不是载体。
+
 #### 9.8.5 本轮抓到并修掉的一个读数缺陷：空闲→空闲也被计成一次切换
 
 第一版实跑时 `sw` 在任务交还、次核只剩空闲后从 8 跳到 1010 → 2011 → 3011，

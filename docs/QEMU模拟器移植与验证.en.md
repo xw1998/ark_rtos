@@ -4479,6 +4479,30 @@ functionality is unchanged: `[A]/[B]` ticks with `svc_ok`, `[FS] PASS`, `exec rc
 `[MOD] ld rc=0`, both tamper checks, the expected `[STK] task 4` stack-guard demo, and
 the shell.
 
+**2026-12-06 re-check (same switches, rebuilt on HEAD)**: the readings still hold, and both
+tiers were captured this time as evidence that the secondary core really runs tasks:
+
+```
+[smp] cores=2 mask=0x00000003 sent=1 ipi1=5 result=ok
+[smp] ping ipi0=2 self=1 back1=1 result=ok
+[smp] pg cpu1 on=1 rc=0 look=1
+[sched] to cpu1 rc=0
+[sched] r=1 cur1=0x00000006 q=1 sw=3 in=2 out=1 t=2354 owned=1 loops=+5528
+[sched] r=2 cur1=0x00000006 q=1 sw=3 in=2 out=1 t=4406 owned=1 loops=+17069
+[sched] back rc=0
+[sched] r=4 cur1=0xffffffff q=0 sw=4 in=2 out=2 t=8504 owned=0 loops=+8620
+```
+
+Command: `make -f example/qemu_loongarch64/Makefile BUILD=build/qemu_la64_sched
+EXTRA_CFLAGS="-DARKRTOS_USE_SMP=1 -DARKRTOS_CPU_NUM=2 -DARKRTOS_USE_SMP_SCHED=1"`, then
+`qemu-system-loongarch64 -M virt -m 128M -smp 2 -nographic -display none
+-serial file:build/_sched_run.txt -kernel build/qemu_la64_sched/ark_qemu_la64.elf`.
+`loops` grows by 5,000-17,000 per round while `owned=1`, so the task really executes on the
+secondary core. This note is here to correct the earlier inference that "the secondary run
+queue has never actually run a task" — that came from misreading **the QEMU reset entry living
+in pflash firmware** as "the secondary core never reaches our code". What is actually missing
+is a user-side migration entry (no `sched_setaffinity`), not a carrier.
+
 #### 9.8.5 A reading defect found and fixed in this round: idle→idle counted as a switch
 
 In the first run, `sw` jumped from 8 to 1010 → 2011 → 3011 after the task was handed
