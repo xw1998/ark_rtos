@@ -31,28 +31,42 @@ with a partitioned scheduler and a unified device driver framework on top.
   that target exists to bring up the boot chain first (see
   [docs/App崩溃硬件安全与遗言机制.md](docs/App崩溃硬件安全与遗言机制.md)).
 
-**Goal in progress: run Linux executables directly on MMU-capable targets.** Three states, do not
+**Goal in progress: run Linux executables directly on MMU-capable targets.** Four states, do not
 read them as one - **what already runs** is a statically linked native ELF executable: LoongArch64
 through the page-table + PLV3 window, RV32 through PMP + U mode; the loader maps `PT_LOAD` segments
 and lays out `sp -> argc/argv` per the Linux entry convention, and `exec` has been run repeatedly on
 QEMU ([docs/MMU进程模型与ELF装载.md](docs/MMU进程模型与ELF装载.md)). **What already speaks Linux
-numbers** is the syscall ABI (`ARKRTOS_USE_LINUX_ABI`, default off): 25 asm-generic numbers
-(`openat`/`close`/`pipe2`/`read`/`write`/`pread64`/`exit`/`exit_group`/`set_tid_address`/
-`clock_gettime`/`kill`/`tkill`/`tgkill`/`rt_sigaction`/`rt_sigprocmask`/`rt_sigreturn`/`uname`/
-`getpid`/`getuid`/`geteuid`/`brk`/`munmap`/`execve`/`mmap`/`mprotect`), exercised on QEMU LA64 by a
-static program that issues nothing but `syscall 0`: 14 checks pass and `exit code 7` comes back;
-two more fixtures cover non-blocking pipes (14 checks, `exit code 55`) and signals (29 checks,
-`exit code 138`)
-([docs/Linux可执行文件兼容-系统调用ABI.md](docs/Linux可执行文件兼容-系统调用ABI.md)). **What does
-not run yet** is a binary taken from a Linux distribution: dynamic linking (`PT_INTERP` / `ld.so`)
-is still explicitly rejected by the default profile; `fork`/`clone` exists behind
-`ARKRTOS_USE_LINUX_FORK` (default off) with six tiers - 21 / 26 / 34 / 43 / 63 / 74 checks
-on QEMU - covering copy-on-write, `MAP_SHARED` anonymous pages, futex WAIT/WAKE, file
-mapping write-back and page-level `mprotect`, and cross-task signals plus a per-process fd
-table landed with it. `socket`/`select`, `MAP_FIXED`, threads and the full `mmap` semantics
-(only a one-shot snapshot plus whole-file write-back) do not exist - those are
-*unsupported*, not merely untested. That gap is tracked as an acceptance item in
-[docs/欠账盘点.md](docs/欠账盘点.md); this README never claims "Linux programs are supported".
+numbers** is the syscall ABI (`ARKRTOS_USE_LINUX_ABI`, default off): the table follows asm-generic numbering and the gate checks 42 core
+numbers one-for-one against the Linux UAPI, covering `openat`/`close`/`read`/`write`/
+`pread64`/`pipe2`/`dup`/`dup3`/`fcntl`/`getpid`/`getuid`/`geteuid`/`getcpu`/`uname`/`set_tid_address`/`clock_gettime`/`brk`/
+`mmap`/`munmap`/`mprotect`/`execve`/`exit`/`exit_group`/`kill`/`tkill`/`tgkill`/`rt_sigaction`/
+`rt_sigprocmask`/`rt_sigreturn`/the 12 scheduling numbers/`rseq`); five fixtures run end to end on
+QEMU LA64: hello 14 checks and `exit code 7`, non-blocking plus blocking pipes 30 checks and
+`exit code 55`, signals 31 checks and `exit code 138`, `dup`/`dup3`/`fcntl` 56 checks and
+`exit code 56`, `rseq` 16 checks and `exit code 57`
+([docs/Linux可执行文件兼容-系统调用ABI.md](docs/Linux可执行文件兼容-系统调用ABI.md)). **What
+already runs dynamic executables, but only in the "interpreter supplied by this repo" tier**
+(`ARKRTOS_USE_DYNLOAD`, default off, depends on `ARKRTOS_USE_ELF`; the board must set
+`ARKRTOS_ELF_INTERP_BASE/SIZE`): the kernel loads the `PT_INTERP` interpreter per the Linux
+convention, lays out `auxv` and swaps the entry point to it; the interpreter is this repo's own
+`ldso.c`, which `mmap`s the libraries, builds thread blocks from each object's `PT_TLS`, applies
+RELATIVE / `R_LARCH_64` / JUMP_SLOT / `R_LARCH_TLS_TPREL64` relocations and jumps back to the main
+program. On QEMU LA64 that produced two `[dyn] PASS … TLS all applied` runs and two `exit code 105`;
+a bad fixture (JUMP_SLOT naming a symbol that does not exist) yields
+`[ldso] FAIL: unresolved PLT symbol` and `exit code 127`
+([docs/动态链接与PT_INTERP.md](docs/动态链接与PT_INTERP.md)). `fork`/`clone` now has ten tiers
+(`ARKRTOS_USE_LINUX_FORK`, default off): copy-on-write, `MAP_SHARED` anonymous pages, futex
+(including PI and robust), file-mapping write-back, page-level `mprotect`, `select`, sockets,
+`CLONE_THREAD` threads and a process quota are stacked tier by tier; the last tier prints 322
+`[fork]` checks, and LOCK 32 plus `[sched]` 63, `[sio]` 38 and `[rseq]` 16 (20 with threads) run in
+every tier. Cross-task signals and a per-process fd table landed with the fork tiers, and
+`MAP_FIXED` (real `mmap` semantics) exists in the demand-paging tier. **What still does not run**
+is a binary taken from a Linux distribution: glibc's `ld-linux-loongarch-lp64d.so.1` is not in this
+repo, and it needs a broad slice of futex/rseq/file-mapping syscalls; FIFO and Unix domain sockets,
+`shmget`/`shm_open` and PID namespaces are unsupported, `mmap` is only a one-shot snapshot plus
+whole-file write-back (no concurrent writes to shared file pages), and an SMP `exit_group` kill is
+unverified - those are *unsupported*, not merely untested. That gap is tracked as an acceptance item
+in [docs/欠账盘点.md](docs/欠账盘点.md); this README never claims "Linux programs are supported".
 
 **It makes exactly one promise: an MCU can install, upgrade and uninstall applications and drivers
 the way a phone does.**

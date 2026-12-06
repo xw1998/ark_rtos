@@ -12,6 +12,17 @@
 > [Linux可执行文件兼容-系统调用ABI](Linux可执行文件兼容-系统调用ABI.md)）。现在真正的差距是
 > **「进程」这个对象**（`fork` / `clone` / fd 继承 / 跨任务信号），以及 glibc 那一整条 libc 兼容面。
 
+> **2026-12-06 修订**：号表按 asm-generic 编号，门禁把 42 个核心号与 Linux UAPI 逐条对账相等；
+> 五份夹具 QEMU LA64 实跑（hello 14 条 / `exit code 7`、管道 30 条 / `exit code 55`、信号 31 条 / `exit code 138`、
+> `dup` 56 条 / `exit code 56`、`rseq` 16 条 / `exit code 57`）。**动态链接不再是「明确拒绝」**：
+> `ARKRTOS_USE_DYNLOAD`（默认关）按 Linux 约定装载 `PT_INTERP`、铺 `auxv`、把入口换成解释器，
+> 解释器由本仓自带（`ldso.c`，RELATIVE / `R_LARCH_64` / JUMP_SLOT / `R_LARCH_TLS_TPREL64` 四种
+> 重定位 + `PT_TLS`），QEMU LA64 两次 `[dyn] PASS`、`exit code 105`（见
+> [动态链接与PT_INTERP](动态链接与PT_INTERP.md)）。`fork`/`clone` 已到十档（写时复制、共享匿名页、
+> futex、文件映射、`mprotect`、`select`、socket、线程、进程配额），末档 322 条 check。**仍不做**
+> 的是发行版 glibc 二进制：`ld-linux-loongarch-lp64d.so.1` 不在仓内，且它要 futex/rseq/文件映射
+> 一大片 syscall；`mmap` 只做一次性快照 + 整文件写回。
+
 先说清口径，免得把两种东西的差异当成"缺陷"：
 
 - Ark RTOS 的目标**不是**做一个 Linux，而是让 MCU "像手机一样安装、升级、卸载应用与驱动"。
@@ -62,9 +73,9 @@
 
 | Linux 有 | Ark RTOS | 归类 |
 |---------|---------|------|
-| 进程（独立地址空间）+ `fork` / `exec` / `waitpid` | 没有 fork 语义：**一个 App = 一个地址空间 + 若干线程**，`fork` / `waitpid` 不提供。`exec` **有**两种形态：shell 的 `exec` 是内核命令（装载一个新 ELF 到新任务上跑），`execve`（Linux ABI 号 221，2026-11-21，QEMU LA64 实跑）是**真的替换当前任务映像**（任务号不变、fd 保留、成功不返回）；被装载的程序按 Linux 入口约定拿到 `sp -> argc/argv`。**`fork` 已做**（`ARKRTOS_USE_LINUX_FORK`，默认关，2026-11-23，QEMU LA64 实跑 21 条 check）：每进程 fd 表与继承、跨任务 `SIGCHLD`、真阻塞的 `wait4`（可重启系统调用）都已有读数；写时复制也已做（`ARKRTOS_USE_PAGING_COW`，默认关，2026-11-23，QEMU LA64 实跑 26 条 check：8 KB 对 + 引用计数，栈页强制私有）；线程也已做（`ARKRTOS_USE_LINUX_THREAD`，默认关，2026-11-24，QEMU LA64 第九档 278 条 check：共享地址空间、每线程 trap 帧与用户栈、共用进程槽、`CLONE_SETTLS`/`GETTID`、`exit`/`exit_group` 两条退出语义、`CHILD_CLEARTID` + `FUTEX_WAIT` 的 join 路径）；**边界**：SMP 下的 `exit_group` 强杀未验证；`execve` 从非组长线程发起一律 `-EINVAL`（U-32：本内核 tid 即任务号、`exec` 不换任务号，做不到「tid 变 pid」就不假装） | 已做（静态 ELF 装载、同任务 `execve`、`fork`+`wait4`、写时复制、线程） |
+| 进程（独立地址空间）+ `fork` / `exec` / `waitpid` | `fork` / `waitpid` 已有一档（`ARKRTOS_USE_LINUX_FORK`，默认关，2026-11-23 起，2026-12-06 实测十档）：十档按写时复制、`MAP_SHARED` 匿名共享页、futex（含 PI 与 robust）、文件映射写回、`mprotect` 页级写保护、`select`、socket、`CLONE_THREAD` 线程、进程配额逐档叠进，末档 `[fork]` 322 条 check（另有 LOCK 32、`[sched]` 63、`[sio]` 38、`[rseq]` 16（线程档 20）段每档都跑）；每进程 fd 表与继承、跨任务 `SIGCHLD`、真阻塞的 `wait4`（可重启系统调用）都已有读数。`exec` **有**两种形态：shell 的 `exec` 是内核命令（装载一个新 ELF 到新任务上跑），`execve`（Linux ABI 号 221，2026-11-21，QEMU LA64 实跑）是**真的替换当前任务映像**（任务号不变、fd 保留、成功不返回）；被装载的程序按 Linux 入口约定拿到 `sp -> argc/argv`。**边界**：SMP 下的 `exit_group` 强杀未验证；`execve` 从非组长线程发起一律 `-EINVAL`（U-32：本内核 tid 即任务号、`exec` 不换任务号，做不到「tid 变 pid」就不假装） | 已做（静态 ELF 装载、同任务 `execve`、十档 `fork`+`wait4`、写时复制、线程、进程配额） |
 | `getpid` / `getppid` / PID 命名空间 | 只有内核任务号（任务表索引），`getpid` 只有桩 | 取舍 |
-| 动态链接、`.so` 共享库、ELF 加载器 | 两类输入并存：装应用的 `.svcapp` 容器（整体复制到 RAM），以及**静态链接的原生 ELF**（`exec`/`ld`，LA64 与 RV32 实跑；64 位/32 位字段表按 `__SIZEOF_LONG__` 选）。ELF 装载器只认 `PT_LOAD` + `e_entry`：`PT_INTERP`（动态链接）明确拒绝（`ERR_FORMAT`），**无 `.so`、无重定位后的共享库、无 Linux 系统调用 ABI**（`ecall` 走 Ark 的 `0x10..0x22`） | 取舍（动态链接、共享库）+ 欠账（Linux syscall ABI，见 [欠账盘点](欠账盘点.md)） |
+| 动态链接、`.so` 共享库、ELF 加载器 | 三类输入并存：装应用的 `.svcapp` 容器（整体复制到 RAM）、**静态链接的原生 ELF**（`exec`/`ld`，LA64 与 RV32 实跑；64 位/32 位字段表按 `__SIZEOF_LONG__` 选），以及 **`ARKRTOS_USE_DYNLOAD` 一档**（默认关，依赖 `ARKRTOS_USE_ELF`，板级要给 `ARKRTOS_ELF_INTERP_BASE/SIZE`）：按 Linux 约定装载 `PT_INTERP` 指定的解释器、铺 `auxv`、把入口换成解释器；解释器由本仓自带（`example/qemu_loongarch64/elf/ldso.c`），自己 `mmap` 装库、按各对象 `PT_TLS` 建线程块、做 RELATIVE / `R_LARCH_64` / JUMP_SLOT / `R_LARCH_TLS_TPREL64` 四种重定位后跳回主程序，QEMU LA64 两次 `[dyn] PASS … TLS all applied`、两次 `exit code 105`（[动态链接与PT_INTERP](动态链接与PT_INTERP.md)）。系统调用按 asm-generic 编号，门禁把 42 个核心号与 Linux UAPI 逐条对账相等（[Linux可执行文件兼容-系统调用ABI](Linux可执行文件兼容-系统调用ABI.md)）。**仍不做**：发行版 glibc 二进制（`ld-linux-loongarch-lp64d.so.1` 不在仓内，且要 futex/rseq/文件映射一大片 syscall）、符号版本、发行版提供的 `.so` | 部分已做（自带解释器一档）+ 取舍（发行版二进制与共享库） |
 | `argv` / `argc` / 环境变量 | `.svcapp` 的 App 入口仍是 `main(void)`，没有 argv；**被 `exec` 装载的 ELF 程序按 Linux 入口约定拿到 `sp -> argc/argv`**（实测 `argc=4`、`argv[0..3]` 逐字对上），但**无 `environ`** | 取舍（`.svcapp`）+ 已做（ELF 的 argv） |
 | 信号（`signal` / `sigaction` / `kill`） | Ark 自己的 POSIX 层**没有 signal API**，任务间同步用事件组、信号量、互斥量、消息队列、条件变量。**Linux ABI 档下另有一档**（2026-11-21 落地，2026-11-23 扩跨任务）：`rt_sigaction` / `rt_sigprocmask` / `kill` / `tkill` / `tgkill` / `rt_sigreturn` 六个号，**支持跨任务投递**（按 pid 定位目标进程槽，目标卡在阻塞 `wait4` 时唤醒它），在系统调用返回前投递，无抢占、无实时信号、无 `siginfo`；信号帧 = 32 B 头 + 整份 trap 帧快照 | 部分已做（Linux ABI 一档，含跨任务）+ 取舍（Ark POSIX 层） |
 | `pipe` / `FIFO` / Unix domain socket | `pipe2` 已做（2026-11-21，QEMU LA64 实跑，Linux ABI 号 59）：环形缓冲 + 两端引用计数、**默认阻塞 + `O_NONBLOCK` 档**（U-26，2026-11-27）、跨 `execve` 存活；FIFO 与 Unix domain socket 仍无，等价物是消息队列 + socket（回环） | 部分已做 + 取舍 |
@@ -176,11 +187,12 @@
 | 低 | `/sys` 风格可写内核属性面 | 无（`/proc` 只读） | 有需要再做 |
 
 **不打算做的**（第一类取舍，这里明确写下以免反复被当成"还没做"）：
-动态链接与 `.so` 共享库、多用户 / uid-gid、电源管理、
-ASLR、内核模块、包管理器、共享内存 IPC、`/sys`+热插拔、对称多核自动负载均衡
-（SMP 已有 AMP 分核与显式任务迁移；**静态 ELF 装载、Linux 入口约定、Linux 静态程序的
-系统调用 ABI（含默认阻塞管道（U-26）与最小一档信号）、`fork`/`wait4` 与写时复制都已经做了，
-不在此列**；`fork` 之外仍欠的是线程与抢占式信号投递）。
+发行版 glibc 二进制与发行版提供的 `.so` 共享库（自带解释器一档已做，见上表）、多用户 / uid-gid、
+电源管理、ASLR、内核模块、包管理器、共享内存 IPC、`/sys`+热插拔、对称多核自动负载均衡
+（SMP 已有 AMP 分核与显式任务迁移；**静态 ELF 装载、Linux 入口约定、asm-generic 系统调用 ABI（含默认
+阻塞管道（U-26）、信号、`dup`/`fcntl`、`rseq`）、自带解释器的动态链接、`fork`/`wait4` 十档、
+写时复制、线程与进程配额都已经做了，不在此列**；仍欠的是 SMP 下 `exit_group` 强杀与抢占式
+信号投递）。
 
 ---
 

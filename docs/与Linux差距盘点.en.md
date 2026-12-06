@@ -23,6 +23,20 @@
 > missing now is the **process object** (`fork` / `clone` / fd inheritance / cross-task signals)
 > and the whole glibc compatibility surface.
 
+> **Revised 2026-12-06**: the syscall table follows asm-generic numbering and the gate checks 42 core
+> numbers one-for-one against the Linux UAPI; five fixtures run on QEMU LA64 (hello 14 checks / `exit code 7`, pipes 30 /
+> `exit code 55`, signals 31 / `exit code 138`, `dup` 56 / `exit code 56`, `rseq` 16 / `exit code 57`).
+> **Dynamic linking is no longer rejected**: `ARKRTOS_USE_DYNLOAD` (default off) loads the
+> `PT_INTERP` interpreter per the Linux convention, lays out `auxv` and swaps the entry point to it;
+> the interpreter ships in this repo (`ldso.c`, RELATIVE / `R_LARCH_64` / JUMP_SLOT /
+> `R_LARCH_TLS_TPREL64` relocations plus `PT_TLS`), producing two `[dyn] PASS` runs and
+> `exit code 105` on QEMU LA64 (see [动态链接与PT_INTERP](动态链接与PT_INTERP.en.md)).
+> `fork`/`clone` has reached ten tiers (copy-on-write, shared anonymous pages, futex, file mapping,
+> `mprotect`, `select`, sockets, threads, process quota), the last tier printing 322 checks. **Still
+> not done** is a distribution glibc binary: `ld-linux-loongarch-lp64d.so.1` is not in this repo and
+> needs a broad slice of futex/rseq/file-mapping syscalls; `mmap` remains a one-shot snapshot plus
+> whole-file write-back.
+
 One question: put Ark RTOS and Linux side by side — what is still missing on the App side and on the
 kernel side?
 
@@ -79,9 +93,9 @@ In one line: **the "behaves like Linux" main line works**; what follows is what 
 
 | Linux has | Ark RTOS | Class |
 |---|---|---|
-| Process (own address space) + `fork` / `exec` / `waitpid` | No `fork` semantics: **one App = one address space + several threads**; `fork` / `waitpid` are not provided. `exec` **does** exist in two forms: the shell command (load a new ELF onto a new task) and `execve` (Linux ABI nr 221, 2026-11-21, run under QEMU LA64), which **really replaces the current task's image** (same task id, fds kept, does not return on success); the loaded program receives `sp -> argc/argv` per the Linux entry convention. **`fork` is done** (`ARKRTOS_USE_LINUX_FORK`, default off, 2026-11-23, 21 checks under QEMU LA64): per-process fd tables with inheritance, cross-task `SIGCHLD` and a really blocking `wait4` (restartable syscall) all have readouts; copy-on-write is done as well (`ARKRTOS_USE_PAGING_COW`, default off, 2026-11-23, 26 checks under QEMU LA64: 8 KB pairs with refcounts, stack pages forced private); threads are done as well (`ARKRTOS_USE_LINUX_THREAD`, default off, 2026-11-24, 278 checks under QEMU LA64: shared address space, per-thread trap frame and user stack, shared process slot, `CLONE_SETTLS`/`GETTID`, both `exit` and `exit_group` semantics, and the `CHILD_CLEARTID` + `FUTEX_WAIT` join path); **boundaries**: `exit_group` killing tasks on another core is unverified, and `execve` from a non-leader thread is always refused with `-EINVAL` (U-32: the tid is the task id here and `exec` cannot renumber a task, so rather than pretend, the call is refused) | Done (static ELF loading, same-task `execve`, `fork`+`wait4`, copy-on-write, threads) |
+| Process (own address space) + `fork` / `exec` / `waitpid` | `fork` / `waitpid` exists in one profile (`ARKRTOS_USE_LINUX_FORK`, default off, since 2026-11-23, ten tiers measured on 2026-12-06): the tiers stack copy-on-write, `MAP_SHARED` anonymous pages, futex (including PI and robust), file-mapping write-back, page-level `mprotect`, `select`, sockets, `CLONE_THREAD` threads and a process quota; the last tier prints 322 `[fork]` checks (with LOCK 32, `[sched]` 63, `[sio]` 38 and `[rseq]` 16 - 20 with threads - running in every tier). Per-process fd tables with inheritance, cross-task `SIGCHLD` and a really blocking `wait4` (restartable syscall) all have readouts. `exec` **does** exist in two forms: the shell command (load a new ELF onto a new task) and `execve` (Linux ABI nr 221, 2026-11-21, run under QEMU LA64), which **really replaces the current task image** (same task id, fds kept, does not return on success); the loaded program receives `sp -> argc/argv` per the Linux entry convention. **Boundaries**: `exit_group` killing tasks on another core is unverified, and `execve` from a non-leader thread is always refused with `-EINVAL` (U-32: the tid is the task id here and `exec` cannot renumber a task, so rather than pretend, the call is refused) | Done (static ELF loading, same-task `execve`, ten-tier `fork`+`wait4`, copy-on-write, threads, process quota) |
 | `getpid` / `getppid` / PID namespace | Only a kernel task id (task-table index); `getpid` is a stub only | Trade-off |
-| Dynamic linking, `.so` shared libraries, ELF loader | Two kinds of input coexist: the `.svcapp` container (copied whole into RAM) and a **statically linked native ELF** (`exec` / `ld`, running on LA64 and RV32; 32/64-bit field tables chosen by `__SIZEOF_LONG__`). The ELF loader accepts only `PT_LOAD` + `e_entry`: `PT_INTERP` (dynamic linking) is explicitly rejected (`ERR_FORMAT`); **no `.so`, no relocated shared libraries, no Linux system-call ABI** (`ecall` carries Ark's `0x10..0x22`) | Trade-off (dynamic linking, shared libraries) + debit (Linux syscall ABI, see [欠账盘点](欠账盘点.md)) |
+| Dynamic linking, `.so` shared libraries, ELF loader | Three kinds of input coexist: the `.svcapp` container (copied whole into RAM), a **statically linked native ELF** (`exec` / `ld`, running on LA64 and RV32; 32/64-bit field tables chosen by `__SIZEOF_LONG__`), and an **`ARKRTOS_USE_DYNLOAD` profile** (default off, depends on `ARKRTOS_USE_ELF`; the board must set `ARKRTOS_ELF_INTERP_BASE/SIZE`): it loads the `PT_INTERP` interpreter per the Linux convention, lays out `auxv` and swaps the entry point to it. The interpreter ships in this repo (`example/qemu_loongarch64/elf/ldso.c`): it `mmap`s the libraries, builds thread blocks from each object's `PT_TLS`, applies RELATIVE / `R_LARCH_64` / JUMP_SLOT / `R_LARCH_TLS_TPREL64` relocations and jumps back to the main program, producing two `[dyn] PASS … TLS all applied` runs and two `exit code 105` on QEMU LA64 ([动态链接与PT_INTERP](动态链接与PT_INTERP.en.md)). The syscall table follows asm-generic numbering and the gate checks 42 core numbers one-for-one against it ([Linux可执行文件兼容-系统调用ABI](Linux可执行文件兼容-系统调用ABI.en.md)). **Still not done**: a distribution glibc binary (`ld-linux-loongarch-lp64d.so.1` is not in this repo and needs a broad slice of futex/rseq/file-mapping syscalls), symbol versioning, and `.so` libraries supplied by a distribution | Partly done (the interpreter-supplied tier) + trade-off (distribution binaries and shared libraries) |
 | `argv` / `argc` / environment variables | A `.svcapp` App still enters at `main(void)` with no argv; an **ELF program loaded by `exec` receives `sp -> argc/argv` per the Linux entry convention** (measured `argc=4` and `argv[0..3]` matching exactly), but there is **no `environ`** | Trade-off (`.svcapp`) + done (ELF argv) |
 | Signals (`signal` / `sigaction` / `kill`) | Ark's own POSIX layer has **no signal API**; task synchronisation uses event sets, semaphores, mutexes, message queues, condition variables. **The Linux-ABI profile has a minimal set** (2026-11-21, QEMU LA64): `rt_sigaction` / `rt_sigprocmask` / `kill` / `tkill` / `tgkill` / `rt_sigreturn`, self-delivery **and cross-task delivery** (2026-11-23: the target is resolved by pid and woken if it is parked in a blocking `wait4`), always delivered before a syscall returns, no preemptive delivery, no real-time signals, no `siginfo`; the signal frame is a 32-byte header plus a snapshot of the whole trap frame | Partly done (one Linux-ABI signal tier, cross-task included) + trade-off (Ark POSIX layer) |
 | `pipe` / `FIFO` / Unix domain socket | `pipe2` is done (2026-11-21, QEMU LA64, Linux ABI number 59): ring buffer with per-end reference counts, **blocking by default with an `O_NONBLOCK` mode** (U-26, 2026-11-27), survives `execve`; FIFO and Unix domain sockets are still absent, the equivalents being message queues plus socket (loopback) | Partly done + trade-off |
@@ -195,13 +209,15 @@ whether it is worth fixing:
 | Low | A writable `/sys`-style kernel attribute surface | None (`/proc` is read-only) | Do it when needed |
 
 **Not planned** (class 1 trade-offs, written down so they are not repeatedly mistaken for "not done
-yet"): dynamic linking and `.so` shared libraries,
+yet"): distribution glibc binaries and `.so` shared libraries supplied by a distribution (the
+interpreter-supplied tier is done - see the table above),
 multi-user / uid-gid, power management, ASLR, kernel modules, package manager,
 shared-memory IPC, `/sys` + hotplug, symmetric-multicore automatic load balancing (SMP already has
 AMP core partitioning and explicit task migration; **static ELF loading with the Linux entry
-convention, plus the Linux syscall ABI for static programs (blocking-by-default pipes - U-26 - and the
-minimal signal set included), `fork`/`wait4` and copy-on-write are done and are not on this
-list**; what `fork` still lacks is preemptive signal delivery; threads landed with U-25).
+convention, the asm-generic syscall ABI (blocking-by-default pipes - U-26 - signals, `dup`/`fcntl` and
+`rseq` included), interpreter-supplied dynamic linking, ten-tier `fork`/`wait4`, copy-on-write,
+threads and the process quota are done and are not on this list**; what remains is the SMP
+`exit_group` kill and preemptive signal delivery).
 
 ## 4. One-line conclusion
 

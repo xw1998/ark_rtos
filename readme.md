@@ -26,24 +26,34 @@ LoongArch64 共用同一份内核（LoongArch32 支持到 **MCU 级**：市面�
   `neutralized=6 last_owner=12`，LED 目视由亮转灭）；LA32 的 MCU 档已在自建 QEMU 上实跑（存储栈/Shell/节拍读数，未跑该自检项）；QEMU 的 Cortex-M4
   最小档为先把启动链跑通而显式关掉（详见 [App崩溃硬件安全与遗言机制](docs/App崩溃硬件安全与遗言机制.md)）。
 
-**正在推进的目标：带 MMU 的目标上直接跑 Linux 可执行文件。** 现状分三档，不要混着读——
+**正在推进的目标：带 MMU 的目标上直接跑 Linux 可执行文件。** 现状分四档，不要混着读——
 **已经能跑**的是静态链接的原生 ELF 可执行文件：LoongArch64 走页表 + PLV3 窗口、RV32 走 PMP +
 U 模式，装载器按 `PT_LOAD` 落段、按 Linux 入口约定把 `sp` 指向 `argc/argv`，QEMU 上 `exec`
 反复跑过（[MMU进程模型与ELF装载](docs/MMU进程模型与ELF装载.md)）；**已经能按 Linux 的号说话**
-的是系统调用 ABI（`ARKRTOS_USE_LINUX_ABI`，默认关）：asm-generic 29 个号（`openat`/`close`/
-`pipe2`/`read`/`write`/`pread64`/`exit`/`exit_group`/`set_tid_address`/`clock_gettime`/`kill`/
-`tkill`/`tgkill`/`rt_sigaction`/`rt_sigprocmask`/`rt_sigreturn`/`uname`/`getpid`/`getuid`/
-`geteuid`/`brk`/`munmap`/`execve`/`mmap`/`mprotect`/`msync`），QEMU LA64 上跑通一份只发 `syscall 0` 的
-静态程序，14 条 check 全过、`exit code 7` 被读到；另有两份夹具分别覆盖非阻塞管道（14 条，
-`exit code 55`）与信号（29 条，`exit code 138`）
+的是系统调用 ABI（`ARKRTOS_USE_LINUX_ABI`，默认关）：号表按 asm-generic 编号，门禁把 42 个核心号
+与 Linux UAPI 逐条对账相等，覆盖 `openat`/`close`/`read`/`write`/`pread64`/`pipe2`/`dup`/
+`dup3`/`fcntl`/`getpid`/`getuid`/`geteuid`/`getcpu`/`uname`/`set_tid_address`/`clock_gettime`/`brk`/`mmap`/`munmap`/
+`mprotect`/`execve`/`exit`/`exit_group`/`kill`/`tkill`/`tgkill`/`rt_sigaction`/
+`rt_sigprocmask`/`rt_sigreturn`/调度策略 12 个号/`rseq`），QEMU LA64 上五份夹具全跑通：hello
+14 条 check、`exit code 7`，非阻塞与阻塞管道 30 条、`exit code 55`，信号 31 条、
+`exit code 138`，`dup`/`dup3`/`fcntl` 56 条、`exit code 56`，`rseq` 16 条、`exit code 57`
 （[Linux可执行文件兼容-系统调用ABI](docs/Linux可执行文件兼容-系统调用ABI.md)）；
-**还不能跑**的是现成 Linux 发行版里的二进制：动态链接（`PT_INTERP` / `ld.so`）在默认档仍被
-明确拒绝；`fork`/`clone` 只做到一次分叉一次回收（`ARKRTOS_USE_LINUX_FORK`，默认关，带写时复制、
-`MAP_SHARED` 匿名共享页、futex WAIT/WAKE、文件映射写回、mprotect 页级写保护五档子开关，QEMU 上六档
-27/32/40/49/69/80 条 check），跨任务信号与每进程 fd 表已随 fork 档落地，`MAP_FIXED`
-（真 `mmap` 语义）在按需分页档也做了；仍不支持的是
-`socket`/`select`、线程，以及 `mmap` 的完整语义（只做一次性快照 +
-整文件写回）——这些是**不支持**，不是还没测。这条差距按验收条款登记在
+**已经能跑动态链接程序，但只限「解释器由本仓提供」这一档**（`ARKRTOS_USE_DYNLOAD`，默认关，依赖
+`ARKRTOS_USE_ELF`，板级要给 `ARKRTOS_ELF_INTERP_BASE/SIZE`）：内核按 Linux 约定装载
+`PT_INTERP` 指定的解释器、铺 `auxv`、把入口换成解释器；解释器是本仓自带的 `ldso.c`，自己
+`mmap` 装库、按各对象的 `PT_TLS` 建线程块、做 RELATIVE / `R_LARCH_64` / JUMP_SLOT /
+`R_LARCH_TLS_TPREL64` 四种重定位后跳回主程序，QEMU LA64 上两次 `[dyn] PASS … TLS all
+applied`、两次 `exit code 105`，坏夹具（JUMP_SLOT 指向不存在的符号）
+拿到 `[ldso] FAIL: unresolved PLT symbol` 与 `exit code 127`（[动态链接与PT_INTERP](docs/动态链接与PT_INTERP.md)）。
+`fork`/`clone` 已做到十档（`ARKRTOS_USE_LINUX_FORK`，默认关，写时复制、`MAP_SHARED` 匿名共享页、
+futex（含 PI 与 robust）、文件映射写回、`mprotect` 页级写保护、`select`、socket、
+`CLONE_THREAD` 线程、进程配额逐档叠进），末档 `[fork]` 322 条 check，另有 LOCK 32 条与
+`[sched]` 63 条、`[sio]` 38 条、`[rseq]` 16（线程档 20）条每档都跑；跨任务信号与每进程 fd
+表随 fork 档落地，`MAP_FIXED`（真 `mmap` 语义）在按需分页档也做了；**还不能跑**的是现成
+Linux 发行版里的二进制：glibc 的 `ld-linux-loongarch-lp64d.so.1` 不在仓内，而且它要
+futex/rseq/文件映射一大片 syscall；FIFO 与 Unix domain socket、`shmget`/`shm_open`、PID
+命名空间也不支持，`mmap` 只做一次性快照 + 整文件写回（没有共享文件页的并发写），SMP 下的
+`exit_group` 强杀未验证——这些是**不支持**，不是还没测。这条差距按验收条款登记在
 [欠账盘点](docs/欠账盘点.md)，不写成"已经支持 Linux 程序"。
 
 **它对外的承诺只有一条：让 MCU 像手机一样安装、升级、卸载应用与驱动。**
@@ -872,7 +882,7 @@ STM32F427VGTx @96 MHz，DAPLink（SWD 两线，无 SWO）经 mdkdebug 的 SWD tr
 | 看调度器怎么实现、实测代价账怎么算 | [调度器说明](docs/调度器说明.md) |
 | 看内存保护怎么起效、App 越权会怎样 | [内存保护与App越权验证](docs/内存保护与App越权验证.md) |
 | 把 Linux / Windows 上的 C 程序搬过来 | [POSIX与Windows兼容层说明](docs/POSIX与Windows兼容层说明.md) |
-| 在 MMU 档上跑 Linux 的静态可执行文件（只发 Linux 系统调用号） | [Linux可执行文件兼容-系统调用ABI](docs/Linux可执行文件兼容-系统调用ABI.md)（29 个 asm-generic 号的实测读数、两个 ABI 的分界、明确不支持项、linux-abi 门禁 14 条 QEMU 读数 + fork 门禁 322 条（十档，2026-12-06 实测）) |
+| 在 MMU 档上跑 Linux 的静态可执行文件（只发 Linux 系统调用号） | [Linux可执行文件兼容-系统调用ABI](docs/Linux可执行文件兼容-系统调用ABI.md)（asm-generic 号表实测读数，门禁 42 个核心号逐条对账；两个 ABI 的分界、明确不支持项；linux-abi 门禁 147 条 QEMU 读数〔hello 14 / 管道 30 / 信号 31 / dup 56 / rseq 16〕+ fork 门禁 322 条〔十档，2026-12-06 实测〕) |
 | 想知道它和 Linux 比还差什么 | [与Linux差距盘点](docs/与Linux差距盘点.md) |
 | 写 socket / select 程序 | [socket与select兼容层](docs/socket与select兼容层.md) |
 | 加一个「放在文件系统里、想跑就跑」的小程序 | [小程序设计](docs/小程序设计.md) |

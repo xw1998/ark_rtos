@@ -33,9 +33,11 @@
   C. 开档编得过：LA64 真板级 + `-DARKRTOS_USE_LINUX_FORK=1
      -DARKRTOS_USE_PAGING_DEMAND=1`，五个内核 TU 与夹具本身全编得过；
      再加一档 `-DARKRTOS_USE_PAGING_COW=1` 同样要全编得过。
-  D. QEMU 真读数（六档各跑一遍）：默认 fork 档 `[fork]` 的 27 条 check、
-     fork+COW 档 32 条、fork+COW+SHM 档 40 条、fork+COW+SHM+futex 档 56 条、
-     fork+…+filemap 档 76 条、fork+…+mprotect 档 87 条
+  D. QEMU 真读数（十档各跑一遍）：默认 fork 档 `[fork]` 的 79 条 check、
+     fork+COW 84 条、fork+COW+SHM 92 条、再加 futex 179 条、再加 filemap 199 条、
+     再加 mprotect 210 条、再加 select 226 条、再加 socket 274 条、再加 thread
+     310 条、末档（再叠进程配额）322 条；数字已含十档都编的 LOCK 段 32 条，
+     `[sched]` 63 / `[sio]` 38 / `[rseq]` 16（线程档 20）另计。
      check 全 ` ok`（一条 FAIL 都不许）、
      `PASS: child ran in its own space, exit 42 reaped`、`exit code 0`；
      `[fork] parent pid=` 与 `[fork] child pid=` 两个数必须不同；并且同一次
@@ -2037,11 +2039,12 @@ def main(argv):
                          "fork+…+thread+appq")
 
     if qemu:
-        # 十档各跑一遍：默认 fork（47 条）、fork+COW（52 条 + 内核 COW 日志）、
-        # fork+COW+SHM（60 条 + 内核共享映射日志）、fork+COW+SHM+futex
-        # （147 条 + 跨进程 WAIT/WAKE 配对 + 多时间片重放）、再叠 filemap（167 条）与
-        # mprotect（178 条）、select（194 条）、socket（232 条）、thread（265 条）
-        # 与配额（277 条）。别把 SHM 并进 COW 档、也别把
+        # 十档各跑一遍（括号里是 [fork] 段条数，已含 LOCK 32 条，与
+        # EXPECT_*_CHECKS 一致）：默认 fork（79）、fork+COW（84 + 内核 COW 日志）、
+        # fork+COW+SHM（92 + 内核共享映射日志）、fork+COW+SHM+futex
+        # （179 + 跨进程 WAIT/WAKE 配对 + 多时间片重放）、再叠 filemap（199）与
+        # mprotect（210）、select（226）、socket（274）、thread（310）
+        # 与配额（322）。别把 SHM 并进 COW 档、也别把
         # futex 并进 SHM 档 —— 那样「关档时 mmap(MAP_SHARED) / futex 仍回
         # -ENOSYS」这两条反假绿就永远测不到了。
         # 每次都要先 clean（make 不跟踪 EXTRA_CFLAGS），否则上一次的 .o 会让

@@ -27,7 +27,7 @@
 | 用英文读同一份 Linux 系统调用 ABI 说明 | [Linux可执行文件兼容-系统调用ABI.en.md](Linux可执行文件兼容-系统调用ABI.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
 | 想**把 Linux 写法的驱动源码**原样搬进 Ark 跑（`platform_driver`+`probe`+`gpio_chip`+`readl`+`of_*`） | [Linux驱动源码级移植-shim.md](Linux驱动源码级移植-shim.md)（**源码级**、不收 `.ko`；14 个自研薄头 + 静态 arena + devres + 静态 C 表设备树 + platform 总线 + gpiolib-lite + `request_irq` 接到内核中断核心；首个驱动 i.MX6UL `gpio-mxc` 5 路 160 线；i.MX6UL 无 DR_SET 的实证纠错、QEMU 不回灌 PSR 的实测边界、`heap_used=440 peak=480 devres=10` 账本；开关 `ARKRTOS_USE_LINUX_DRV` 默认 0（关档零符号）；门禁 `ldrv` 227 条宿主断言 + QEMU 逐行对账 + 自检） |
 | Read the Linux-driver-source-port page in English | [Linux驱动源码级移植-shim.en.md](Linux驱动源码级移植-shim.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
-| 想跑**动态链接**的 ELF（`PT_INTERP` + `ld.so`） | [动态链接与PT_INTERP.md](动态链接与PT_INTERP.md)（开关 `ARKRTOS_USE_DYNLOAD` 缺省关、内核按 Linux 约定装载解释器并铺 9 项 auxv、自研 `ld-ark.so` 只做三种重定位、夹具为何不是编 `.so`（ld 2.31.1 不支持 `-shared`）、QEMU 读数 2×`PASS`+`exit 105` 与坏夹具 `exit 127`、门禁 12 项、关档 `+2392 B` 与 8 条不支持项） |
+| 想跑**动态链接**的 ELF（`PT_INTERP` + `ld.so`） | [动态链接与PT_INTERP.md](动态链接与PT_INTERP.md)（开关 `ARKRTOS_USE_DYNLOAD` 缺省关、内核按 Linux 约定装载解释器并铺 9 项 auxv、自研 `ld-ark.so` 只做四种重定位（RELATIVE / `R_LARCH_64` / JUMP_SLOT / TLS TPREL64）、夹具为何不是编 `.so`（ld 2.31.1 不支持 `-shared`）、QEMU 读数 2×`PASS`+`exit 105` 与坏夹具 `exit 127`、门禁 13 项、关档 `+2392 B` 与 8 条不支持项） |
 | Read the dynamic-linking page in English | [动态链接与PT_INTERP.en.md](动态链接与PT_INTERP.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
 | 想知道**真实发行版的二进制**要什么、我们还差哪几道 | [真实Linux二进制-需求清单与差距.md](真实Linux二进制-需求清单与差距.md)（探针 `tools/elf/realbin_probe.py` 的两份真样本实测读数、六道门槛表、四档目标与代价、为什么不做「自研 ld.so 配 glibc」、按号直方图 `lxstat` 的 QEMU 读数与它的合成触发边界、门禁 7 项；结论是**现在跑不起来**，本轮交付的是清单与仪器） |
 | Read the stock-binary gap page in English | [真实Linux二进制-需求清单与差距.en.md](真实Linux二进制-需求清单与差距.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
@@ -166,7 +166,7 @@ docs/
 ├── MMU进程模型与ELF装载.en.md               # 【English】MMU/ELF 装载页的浓缩英文版（中文页 normative；不新增主张与读数）
 ├── Linux可执行文件兼容-系统调用ABI.md       # 【实机记录+设计说明】Linux 系统调用 ABI：asm-generic 号表逐条等于 Linux、两个 ABI 的分界、明确不支持项、降级实现、QEMU 读数与门禁
 ├── Linux可执行文件兼容-系统调用ABI.en.md    # 【English】Linux 系统调用 ABI 页的浓缩英文版（中文页 normative；不新增主张与读数）
-├── 动态链接与PT_INTERP.md                  # 【实机记录+设计说明】Linux 动态链接：内核 PT_INTERP 装载 + 自研 ld.so、三种重定位、坏夹具反假绿、QEMU 读数、门禁 12 项、8 条不支持
+├── 动态链接与PT_INTERP.md                  # 【实机记录+设计说明】Linux 动态链接：内核 PT_INTERP 装载 + 自研 ld.so、四种重定位、坏夹具反假绿、QEMU 读数、门禁 13 项、8 条不支持
 ├── 动态链接与PT_INTERP.en.md               # 【English】动态链接页的浓缩英文版（中文页 normative；不新增主张与读数）
 ├── 真实Linux二进制-需求清单与差距.md        # 【实测清单】真实发行版 LA64 二进制要什么：探针两份真样本读数、六道门槛、四档目标、为何不自研 ld.so 配 glibc、lxstat 直方图与边界
 ├── 真实Linux二进制-需求清单与差距.en.md     # 【English】真实二进制差距页的浓缩英文版（中文页 normative；不新增主张与读数）
