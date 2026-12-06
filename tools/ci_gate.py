@@ -2983,9 +2983,11 @@ def check_fork():
     if r.returncode == 0 and "FORK-GATE OK" in txt:
         ok("fork",
            "default off zero symbols (RV32 abi + LA64 elf/port/paging) / LA64 ON "
-           "4 TU compile / QEMU 27 fork checks (blocking wait4 + per-proc fd table "
-           "+ SIGCHLD + MAP_FIXED) + child pid != parent + exit code 0 with hello/FS "
-           "readings intact / parser self-check 9/9")
+           "compile per tier / ten tiers built and run on QEMU (fork / +cow / +shm / "
+           "+futex / +filemap / +mprotect / +select / +socket / +thread / +appq), "
+           "[fork] checks 79/84/92/179/199/210/226/274/310/322 all ok + child pid != "
+           "parent + exit code 0 with hello/FS readings intact / parser self-check "
+           "per tier (bad shapes incl. COW-only ones judged red)")
     else:
         fail("fork", "%s（完整输出：%s）" % (txt[-320:], _dump_log("fork_gate", txt)))
 

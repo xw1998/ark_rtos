@@ -1673,6 +1673,15 @@ unaffected. Three readings, measured in the ninth tier:
 [fork] execve from the leader passes the group gate (ENOENT) -> -2 ok
 ```
 
+That third check is a **real three-argument call**: `path`, `argv` and `envp` must each be
+supplied explicitly (`lx3(LX_EXECVE, path, 0, 0)`). It used to pass only `a0`/`a1` through `lx2`,
+leaving `a2` holding the previous return value; once the kernel started reading `envp` the Linux
+way (`envp == NULL` is the empty table, nothing else is legal), that leftover became a bogus
+pointer and the reading flipped from `-2` to `-EFAULT`, turning the gate red. That was not a
+kernel defect - Linux answers `-EFAULT` for a garbage `envp` too - it was the fixture leaning on
+an uninitialised register; the fix is to spell out all three arguments, and the `execve` family is
+written that way from now on.
+
 The third one uses a path that does not exist on purpose: with the gate removed it reads the
 loader's `-ENOENT`, which differs from `-EINVAL` and turns red (the fixture therefore never
 swaps its image when the gate is missing and cannot scramble later readings); it also proves the

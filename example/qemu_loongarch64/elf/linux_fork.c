@@ -503,7 +503,9 @@ static volatile lx_long g_ex_ctid;
 
 static void exec_thread_body(void)
 {
-    g_ex_rc = lx2(LX_EXECVE, (lx_long)(unsigned long)"/no/such/prog", 0);
+    /* 三个参数都必须显式给：内核按 Linux 语义读 envp(a2)，a2 不写就是
+     * 上一个返回值留下的垃圾——那会变成 -EFAULT，而不是走装载器。 */
+    g_ex_rc = lx3(LX_EXECVE, (lx_long)(unsigned long)"/no/such/prog", 0, 0);
     (void)lx1(LX_EXIT, 0);
     for (;;)
     {
@@ -4211,8 +4213,9 @@ void linux_main(unsigned long sp)
             check("execve from non-leader thread == -EINVAL", g_ex_rc,
                   -LX_EINVAL);
         }
+        /* envp 显式给 0：见 exec_thread_body 的同一条纪律。 */
         check("execve from the leader passes the group gate (ENOENT)",
-              lx2(LX_EXECVE, (lx_long)(unsigned long)"/no/such/prog", 0),
+              lx3(LX_EXECVE, (lx_long)(unsigned long)"/no/such/prog", 0, 0),
               -LX_ENOENT);
 
         /* 反假绿：参数门槛。这四条在开关打开时也必须逐条拒绝。 */
