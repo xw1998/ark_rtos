@@ -1784,6 +1784,28 @@ def run_la64_smp_balance(cc):
     shutil.rmtree(td, ignore_errors=True)
     return bad == 0
 
+def run_la64_pin_z(cc):
+    """pin Z：对称调度（ARKRTOS_USE_SMP_SYMMETRIC，BKL 路）的静态锚点与
+    对象级符号。
+
+    为什么放在这里而不是再抄一份：锚点集合只有一处真源
+    （tools/smp_sym_gate.py 的 PORT/TASK/SCHED/SYM/CONFIG 列表），本门禁
+    只调它的 pin_static / pin_object 两个函数。端到端的"用户任务真的在次核
+    上跑过"由 tools/smp_sym_gate.py 单独跑 QEMU `-smp 2` 判定（ci_gate 的
+    smp-sym 项），这里不重复编镜像，免得一次 ci_gate 编两份同样的内核。
+    """
+    import smp_sym_gate
+
+    if not smp_sym_gate.pin_static():
+        print("SMP-GATE FAIL: pin Z static anchors are broken")
+        return False
+    if not smp_sym_gate.pin_object(cc):
+        print("SMP-GATE FAIL: pin Z object symbols are wrong")
+        return False
+    print("ok: LA64 pin Z ( symmetrical SMP anchors + on/off symbols )")
+    return True
+
+
 def main():
     ap = argparse.ArgumentParser(description="Host + syntax gate for the SMP scaffolding")
     ap.add_argument("--gcc", default=None)
@@ -1824,6 +1846,8 @@ def main():
         return 1
     if not run_la64_pin_r4(la):
         return 1
+    if not run_la64_pin_z(la):
+        return 1
     if not run_la64_smp_sched(la):
         return 1
     if not run_la64_smp_balance(la):
@@ -1837,7 +1861,7 @@ def main():
         return 1
 
     print("SMP-GATE OK (host accounting + %d ARM ON-path files + LA64 pin "
-          "U/V/R1/R2/R3/R4/W/Y + RV32 pin X, CPU_NUM=4/2)" % len(TARGETS))
+          "U/V/R1/R2/R3/R4/Z/W/Y + RV32 pin X, CPU_NUM=4/2)" % len(TARGETS))
     return 0
 
 if __name__ == "__main__":

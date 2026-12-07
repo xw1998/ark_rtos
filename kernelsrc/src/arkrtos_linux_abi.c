@@ -67,6 +67,9 @@
 #if (ARKRTOS_USE_LINUX_SMP_KILL == 1)
 #include "arkrtos_smp_sched.h"  /* 跨核强杀：读每核归属与 cur */
 #endif
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+#include "arkrtos_smp_symmetric.h"  /* 对称档：CPU 亲和性掩码由本模块持有 */
+#endif
 
 /* ---------------------------------------------------------------- 常量 */
 
@@ -12409,11 +12412,29 @@ static int32 lx_sched_setaffinity(void *p_ctx)
     {
         return -LX_EFAULT;
     }
+
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+    /* 对称档：掩码里每一位对应一颗真实存在的核。空掩码、或含
+     * >= ARKRTOS_CPU_NUM 的位置位，按 Linux 的 EINVAL 拒绝（Linux 同样
+     * 只接受非空且落在在线 CPU 集合内的掩码）。 */
+    if((mask == 0ul) || ((mask & ~((unsigned long)(((uint32)1u << (uint32)ARKRTOS_CPU_NUM) - 1u))) != 0ul))
+    {
+        return -LX_EINVAL;
+    }
+    /* 只改内核自己的亲和性数组，不跨核换帧：若目标任务此刻正跑在一个已
+     * 不被允许的核上，那个核的下一次节拍会把它送回全局就绪集。 */
+    if(arkrtos_smp_sym_set_affinity(id - 1, (uint32)mask) != 0)
+    {
+        return -LX_EINVAL;
+    }
+    return 0;
+#else
     if(((mask & 1ul) == 0ul) || ((mask & ~1ul) != 0ul))
     {
         return -LX_EINVAL;       /* 只有 CPU0；空掩码或别核位都不收 */
     }
     return 0;
+#endif
 }
 
 static int32 lx_sched_getaffinity(void *p_ctx)
@@ -12439,6 +12460,11 @@ static int32 lx_sched_getaffinity(void *p_ctx)
     {
         return rc;
     }
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+    /* 对称档：如实回报内核里的亲和性数组。没设置过的任务回报"全部核允许"，
+     * 而不是假装只有 CPU0 —— 那条断言在对称档上已经不成立了。 */
+    mask = (unsigned long)arkrtos_smp_sym_get_affinity(id - 1);
+#endif
     if(arkrtos_copy_to_user((void *)um, &mask, (uint32)sizeof(mask)) != 0)
     {
         return -LX_EFAULT;

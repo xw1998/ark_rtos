@@ -108,6 +108,19 @@ void arkrtos_smp_sched_poll(void);
 */
 int32 arkrtos_smp_sched_cur(uint32 cpu);
 
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+/**
+* @brief 对称档读数：次核上"用户任务真的跑起来"的证据（给 QEMU 夹具用）
+* @param cpu 次核号（1..CPU_NUM-1；0 号核没有这条读数）
+* @param out 至少 4 个字的数组：[0] 切入 PLV3 任务的次数（>=1 即证据）、
+*            [1] 本核换帧次数、[2] 本核当前任务下标（0xFFFFFFFF=空闲）、
+*            [3] 本核节拍计数
+* @return 0=成功；-1=out 为空 / 核号非法
+* @note 只在 `ARKRTOS_USE_SMP_SYMMETRIC=1` 时存在；关档不声明符号。
+*/
+int32 arkrtos_smp_sched_sym_stat(uint32 cpu, uint32 *out);
+#endif
+
 /**
 * @brief 该任务是否归别的核
 * @param task_idx 任务下标（0 起）

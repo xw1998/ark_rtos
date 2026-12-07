@@ -30,6 +30,9 @@
 #include "arkrtos_tickless.h"
 #include "arkrtos_rt.h"
 #include "arkrtos_fault.h"
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+#include "arkrtos_smp_symmetric.h"   /* BKL 与每核"正在跑谁" */
+#endif
 #include "arkrtos_ptable.h"
 #include "arkrtos_mpu.h"
 #include "arkrtos_linux_abi.h"
@@ -444,7 +447,15 @@ int32 arkrtos_task_exit_code(int32 task_id, int32 *p_code)
 
 volatile uint32 arkrtos_interrupt_nest = 0;
 uint32 arkrtos_kernel_tick = 0;
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+/* 每核一份"当前任务"，见 arkrtos_task.h 的说明。初值全是 0：CPU0 上 0 是
+ * 空闲任务（与本文件的单核语义一致）；次核在跑第一个任务之前会被显式写成
+ * -1（见 arkrtos_smp_symmetric.c 的 idle 初始化），不会把 0 误当成"正在
+ * 跑 CPU0 的空闲任务"。 */
+int32  arkrtos_current_task_id_cpu[ARKRTOS_CPU_NUM] = { 0 };
+#else
 int32  arkrtos_current_task_id = 0;
+#endif
 /* DIAG: number of times a self-killing task came back from
  * ARKRTOS_SWITCH_TASK() (i.e. the switch did not happen and the
  * task entry is about to return into nothing). 0 in healthy runs. */
@@ -460,7 +471,14 @@ uint16 arkrtos_cpu_busy_ticks = 0;   /* busy ticks of the last 1024-tick window 
 uint32 arkrtos_idle_ticks = 0;       /* cumulative ticks the idle task was on the CPU */
 #endif
 
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+/* 每核一份空闲任务的现场：两颗核可以同时各跑各的空闲任务，所以"空闲
+ * 任务的栈指针"不能是一份全局变量。CPU0 仍然用 [0]。 */
+static unsigned long arkrtos_idle_stack_ptr_cpu[ARKRTOS_CPU_NUM];
+#define arkrtos_idle_stack_ptr  (arkrtos_idle_stack_ptr_cpu[arkrtos_port_cpu_id()])
+#else
 static unsigned long arkrtos_idle_stack_ptr = 0;
+#endif
 
 static void arkrtos_sched_tick_sweep(void);
 #if (ARKRTOS_USE_SCHED_DEADLINE == 1)
@@ -3307,6 +3325,11 @@ int32 arkrtos_stack_guard_context_info(uint32 out[4])
 unsigned long arkrtos_sched_activate(int32 new_task, unsigned long old_psp)
 {
     int32 tid = arkrtos_current_task_id - 1;
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+    /* 换下的是谁：下面会把 current 改成 new_task，之后就拿不到旧号了。
+     * 对称档要用它把"放掉几个嵌套层的锁"记到旧任务名下。 */
+    int32 old_id = arkrtos_current_task_id;
+#endif
 
     /* new_task == 0 表示切到空闲任务；1..task_count 是合法任务号。
      * 越界号一律拒绝（返回 0 = 不切换，调用方保持原帧），
@@ -3451,6 +3474,20 @@ unsigned long arkrtos_sched_activate(int32 new_task, unsigned long old_psp)
          * directions while unprivileged code cannot raise its own level. */
         arkrtos_port_set_thread_priv((uint32)arkrtos_task_table[tid].is_priv);
         #endif
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+        /* 先登记"这个核在跑它"（还要在锁里做），再放锁并把深度记给旧任务。
+         * 顺序不能反：放锁之后另一颗核立刻可能进内核，它读到的运行核登记
+         * 必须是新的。 */
+        arkrtos_smp_sym_set_running(arkrtos_port_cpu_id(), arkrtos_current_task_id);
+        arkrtos_smp_sym_switch_out(old_id);
+        /* 引导核第一次真的把任务推上 CPU：此刻次核才被允许参与调度。
+         * 必须晚于 set_running——次序反了，次核会看到一个"全都没在跑"的
+         * 登记表，把本核正要上的任务再选一遍。 */
+        if(arkrtos_port_cpu_id() == 0u)
+        {
+            arkrtos_smp_sym_go();
+        }
+#endif
         ARKRTOS_SCHED_STAT_END();         /* sched_activate: task path */
         return arkrtos_task_table[tid].stack_ptr;
     }
@@ -3465,6 +3502,14 @@ unsigned long arkrtos_sched_activate(int32 new_task, unsigned long old_psp)
         #if (ARKRTOS_USE_PRIV == 1)
         arkrtos_port_set_thread_priv(1u);    /* the idle task is kernel code */
         #endif
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+        arkrtos_smp_sym_set_running(arkrtos_port_cpu_id(), 0);
+        arkrtos_smp_sym_switch_out(old_id);
+        if(arkrtos_port_cpu_id() == 0u)
+        {
+            arkrtos_smp_sym_go();
+        }
+#endif
         ARKRTOS_SCHED_STAT_END();         /* sched_activate: idle path */
         return arkrtos_idle_stack_ptr;
     }
@@ -3918,6 +3963,121 @@ int32 arkrtos_task_dl_get(int32 task_id, uint32 *p_runtime_ns,
     return 1;
 }
 #endif /* ARKRTOS_USE_SCHED_DEADLINE */
+
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+/**
+* @brief 对称档的就绪选择：跳过"正在别的核上跑"的任务
+* @details 与 arkrtos_ready_top() 是同一条两级位图查找，只多两条判据：
+*          1) 同优先级桶要沿环形链表走，找第一个不在别的核上跑的任务；
+*            不能只看桶头——桶头很可能正是次核上跑着的那一个（status 仍是
+*            RUNNING、仍挂在桶里，时间片轮转依赖这一点）。
+*          2) 整个桶都被别的核占了就继续看下一个优先级，而不是返回它。
+*
+*          位图自愈的两条判据与 arkrtos_ready_top() 完全一致（组有位而组内
+*          无位、位有而桶头为空/越界），这里不另立一套。
+*/
+static int32 arkrtos_sym_pick(void)
+{
+    /* 本函数**不改任何全局状态**（唯一的例外是真正检测到桶头损坏时的那次
+     * 自愈）。"桶里这一拍没有本核能拿的任务"只表示本核要让出这一拍，不表示
+     * 那些任务不存在 —— 把全局位图擦掉会让另一个核也选不到它们。
+     *
+     * 2026-12-07 的实测教训：上一版在"桶里都是别的核的任务"时清掉了
+     * arkrtos_ready_map[w] 的位。加入"特权任务钉 CPU0"判据之后，次核每一拍
+     * 都会发现"整个桶都不归我"，于是每拍把整张位图擦一遍，CPU0 随即再也选
+     * 不到任何任务：整机停在 `[boot] paging on` 之后，连一次切换都没有
+     * （串口上一条 [SYMDBG] 都不出）。改用本地副本后，选择过程对全局位图
+     * 只读。 */
+    uint32 lg   = (uint32)arkrtos_ready_group;
+    uint32 lmap[8];
+    uint32 j;
+    uint32 cpu  = arkrtos_port_cpu_id();
+
+    for(j = 0u; j < 8u; j++)
+    {
+        lmap[j] = arkrtos_ready_map[j];
+    }
+
+    for(;;)
+    {
+        uint32 w;
+        uint32 mapw;
+        uint32 b;
+        uint8  prio;
+        uint8  h;
+        uint8  i;
+        uint8  guard;
+
+        if(lg == 0u)
+        {
+            return ARKRTOS_TASK_NONE;
+        }
+
+        w = (uint32)arkrtos_lowbit32(lg);
+        mapw = lmap[w];
+
+        if(mapw == 0u)
+        {
+            /* 组有位而组内无位 = 位图损坏，这一处确实要写回全局。 */
+            arkrtos_ready_heal(w, 0xFFFFFFFFu, 0u);
+            arkrtos_ready_group = (uint8)(arkrtos_ready_group & (uint8)~(1u << w));
+            lg &= ~(1u << w);
+            continue;
+        }
+
+        b = (uint32)arkrtos_lowbit32(mapw);
+        prio = (uint8)((w << 5) | b);
+        h = arkrtos_ready_head[prio];
+
+        if((h == (uint8)ARKRTOS_TASK_NIL) || ((uint32)h >= (uint32)arkrtos_task_count))
+        {
+            /* 位有而桶头为空/越界 = 位图损坏，同样写回全局。 */
+            arkrtos_ready_heal(w, b, (uint32)h);
+            arkrtos_ready_map[w] &= ~(1u << b);
+            if(arkrtos_ready_map[w] == 0u)
+            {
+                arkrtos_ready_group = (uint8)(arkrtos_ready_group & (uint8)~(1u << w));
+            }
+            lmap[w] &= ~(1u << b);
+            if(lmap[w] == 0u)
+            {
+                lg &= ~(1u << w);
+            }
+            continue;
+        }
+
+        /* 沿本桶的环形链表找第一个"本核现在就能跑"的任务。guard 防的是链表
+         * 被写坏成自环以外的形状时死循环：桶内任务数不会超过任务总数。 */
+        i = h;
+        for(guard = 0u; guard <= (uint8)arkrtos_task_count; guard++)
+        {
+            /* 三个条件同时成立才能拿：不在别的核上跑、本核被允许跑它、它不是
+             * 被钉在 CPU0 的特权任务（见 arkrtos_smp_sym_priv_pinned：特权
+             * 任务直接调内核 API，不经过持 BKL 的异常入口）。 */
+            if((arkrtos_smp_sym_busy_elsewhere((int32)i) == 0) &&
+               (arkrtos_smp_sym_cpu_allowed((int32)i, cpu) != 0))
+            {
+                return (int32)i;
+            }
+
+            i = arkrtos_task_table[i].ready_next;
+            if((i == (uint8)ARKRTOS_TASK_NIL) || (i == h))
+            {
+                break;
+            }
+        }
+
+        /* 本优先级这一拍没有本核能拿的任务：只在本地摘位，继续下一个优先级。 */
+        lmap[w] &= ~(1u << b);
+        if(lmap[w] == 0u)
+        {
+            lg &= ~(1u << w);
+        }
+    }
+}
+#else
+/* 删除整段：默认档一个字节都不能变，所以连静态函数都不留。 */
+#endif
 
 int32 arkrtos_ready_top(void)
 {
@@ -4518,7 +4678,14 @@ int32 arkrtos_sched_next(void)
      * 「做出这个决定时位图长什么样」——这是唯一能证明索引与 status
      * 到底有没有脱钩的证据，比事后猜寄存器可靠。 */
     {
+    #if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+        /* 对称档：任一核都可能已经拿走了桶头那个任务，选择时必须跳过
+         * "正在别的核上跑"的（见 arkrtos_sym_pick）。默认档仍是 O(1)
+         * 取桶头，一个字节都不变。 */
+        int32 r = arkrtos_sym_pick();
+    #else
         int32 r = arkrtos_ready_top();
+    #endif
         uint32 i = (arkrtos_sched_probe_pos & 15u) * 6u;
 
         arkrtos_sched_probe[i + 0u] = (uint32)r;

@@ -34,6 +34,12 @@
 #include "arkrtos_hal.h"
 #include "arkrtos_spin.h"
 
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+/* 对称档：次核不再维护自己的小队列，而是和 CPU0 共用全局就绪集；本模块
+ * 里与"每核队列"有关的四段在对称档换成"交给全局调度器"的实现。 */
+#include "arkrtos_smp_symmetric.h"
+#endif
+
 /* R3：次核切到用户任务时，「窗口」与「特权级」两件事都要在**次核自己**
  * 上落地。只有分页与特权级同时开着的镜像才有这条路；其余组合下这一段
  * 整段不编（默认档一个符号都不多）。 */
@@ -93,6 +99,14 @@ static int32  s_win_rc[ARKRTOS_CPU_NUM];
  * **新窗口已经装上**之后才作用于新帧。 */
 static uint32 s_pend_space[ARKRTOS_CPU_NUM];
 static uint8  s_pend_priv[ARKRTOS_CPU_NUM];
+#endif
+
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+/* 对称档读数：次核**真的**把某个非特权（PLV3）任务切上来过几次。
+ * 只数「换帧成功且目标是用户任务」的那一次，不数尝试：这是 QEMU 夹具
+ * 判断"用户任务确实在次核上跑起来了"的唯一硬证据（`[sym]` 行）。
+ * 计数放 .bss，关档不编译。 */
+static uint32 s_user_in[ARKRTOS_CPU_NUM];
 #endif
 
 /* 本核运行队列（数组当 FIFO，长度上限就是任务表大小） */
@@ -177,6 +191,7 @@ static void sms_lazy_init(void)
     s_inited = 1u;
 }
 
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 0)
 static int32 sms_q_find(uint32 cpu, int32 task_idx)
 {
     uint8 i;
@@ -204,6 +219,7 @@ static void sms_q_remove_at(uint32 cpu, uint32 pos)
         s_qn[cpu]--;
     }
 }
+#endif /* ARKRTOS_USE_SMP_SYMMETRIC == 0 */
 
 static int32 sms_q_push(uint32 cpu, int32 task_idx)
 {
@@ -216,6 +232,7 @@ static int32 sms_q_push(uint32 cpu, int32 task_idx)
     return 0;
 }
 
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 0)
 /* 取本核队列里优先级最高的任务（数值最小者；同优先级取队首 = FIFO 轮转） */
 static int32 sms_pick(uint32 cpu)
 {
@@ -253,6 +270,7 @@ static void sms_release_locked(uint32 cpu, int32 idx)
     s_back[cpu]  = idx;                   /* 每核同时只登记一个归还者 */
     s_mig_out[cpu]++;
 }
+#endif /* ARKRTOS_USE_SMP_SYMMETRIC == 0 */
 
 /* ============================================================
  * 次核启动
@@ -274,6 +292,11 @@ void arkrtos_smp_sched_enter(uint32 cpu)
 
     s_cur[cpu]   = ARKRTOS_SMP_SCHED_NIL;
     s_slice[cpu] = (uint32)ARKRTOS_TIME_SLICE_TICKS;
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+    /* 对称档：本核此刻还没跑任何任务（编码 0 = 没跑，见 set_running 的
+     * 约定）。等到第一拍选到任务，sched_activate 会把本核运行登记写成它。 */
+    arkrtos_smp_sym_set_running(cpu, -1);
+#endif
 
     /* 本核节拍：TCFG/TVAL 与 ECFG.LIE[11] 都是每核的，互不影响。
      * 全局 arkrtos_kernel_tick 只由 CPU0 推进，这里起的是"次核自己的表"。 */
@@ -296,6 +319,29 @@ int32 arkrtos_smp_sched_task_to(int32 task_id, uint32 cpu)
     int32 rc;
 
     sms_lazy_init();
+
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+    /* 对称档：没有"每核小队列"这回事，显式迁移改写成亲和性设定——把任务
+     * 钉在目标核上，由目标核自己的下一次调度决策接手。返回码与 AMP 档保持
+     * 同一套含义（-1 参数非法 / -2 目标核是 0），调用方无需分支。 */
+    if(cpu == 0u)
+    {
+        return -2;
+    }
+    if(cpu >= (uint32)ARKRTOS_CPU_NUM)
+    {
+        return -1;
+    }
+    if((task_id <= 0) || (task_id > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return -1;
+    }
+    if((task_id - 1) >= arkrtos_task_count)
+    {
+        return -1;
+    }
+    return (arkrtos_smp_sym_set_affinity(task_id - 1, (uint32)1u << cpu) == 0) ? 0 : -1;
+#endif
 
     if(cpu == 0u)
     {
@@ -360,6 +406,19 @@ int32 arkrtos_smp_sched_task_back(int32 task_id)
     uint32 cpu;
 
     sms_lazy_init();
+
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+    /* 对称档：把亲和性收回 CPU0。幂等——同一个任务重复要回没有副作用。 */
+    if((task_id <= 0) || (task_id > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return -1;
+    }
+    if((task_id - 1) >= arkrtos_task_count)
+    {
+        return -1;
+    }
+    return (arkrtos_smp_sym_set_affinity(task_id - 1, 1u) == 0) ? 0 : -1;
+#endif
 
     if((task_id <= 0) || (task_id > (int32)ARKRTOS_TASK_MAX_NUM))
     {
@@ -588,6 +647,12 @@ void arkrtos_smp_sched_poll(void)
         return;
     }
 
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+    /* 对称档没有"交还请求"这回事：任务本来就在全局就绪集里，迁移靠亲和性
+     * 掩码表达，由各核自己的调度决策直接生效。这里没有任何东西要回收。 */
+    return;
+#endif
+
     for(cpu = 1u; cpu < (uint32)ARKRTOS_CPU_NUM; cpu++)
     {
         int32 idx;
@@ -623,12 +688,133 @@ void arkrtos_smp_sched_poll(void)
 
 void arkrtos_smp_sched_tick(uint32 cpu)
 {
-    if(cpu < (uint32)ARKRTOS_CPU_NUM)
+    if(cpu >= (uint32)ARKRTOS_CPU_NUM)
     {
-        s_tick[cpu]++;
+        return;
     }
+
+    s_tick[cpu]++;
+
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+    /* 对称档：时间片轮转也要在本核做。全局节拍只由 CPU0 推进，CPU0 的
+     * tick 只轮转 CPU0 的当前任务；本核跑着的那一个若不在本核轮转，同
+     * 优先级的两个任务在次核上就会永远一方饿死。这里只碰"本核当前任务"
+     * 这一条链，与 CPU0 对 CPU0 自己做的完全同形。 */
+    #if (ARKRTOS_TIME_SLICE_TICKS > 0)
+    {
+        int32 cur = arkrtos_current_task_id_cpu[cpu];
+
+        if(cur > 0)
+        {
+            arkrtos_task_t *p_cur = &arkrtos_task_table[cur - 1];
+
+            p_cur->slice_tick--;
+            if(p_cur->slice_tick <= 0)
+            {
+                p_cur->slice_tick = (int32)ARKRTOS_TIME_SLICE_TICKS;
+                arkrtos_ready_rotate(cur - 1);
+            }
+        }
+    }
+    #endif
+#endif
 }
 
+#if (ARK_SMP_WIN == 1)
+/* ---- 第 4 段的前置：记下「恢复现场前要做的两件事」 ----------------
+ * 只写本核字段（本核自己的切换路径在跑），不需要跨核锁。
+ *  - 目标是用户任务：窗口按它绑定的空间装；PPLV=3；
+ *  - 目标是内核任务或 idle：不动窗口（内核任务跑在恒等映射上，窗口里
+ *    是什么由上一次用户任务决定）——但 PPLV 必须写回 0，否则一个刚从
+ *    用户任务切下来的核会把内核任务以 PLV3 恢复，第一次碰内核数据就 trap。
+ *  - 例外（R3）：**栈落在 App 窗口 VA 里的特权任务**要按它绑定的空间装窗口。
+ *    它的每一次压栈都要经窗口翻译，不装就是拿别人的物理页当栈（实测：
+ *    恢复出来的 ERA/PRMD 是池里的零）。判决用地址不用特权级。
+ *
+ * **为什么用户任务每次都要重装窗口，不按「上次装的是同一个空间」跳过**：
+ * 窗口是本核 TLB 里的一组条目，不是「装过就一直有效」的状态。跨核
+ * TLB shootdown 会按地址范围清掉本核的条目（`arkrtos_smp_shootdown`），
+ * 页表项的撤除/重装也会让条目过期；而 `s_win_space[cpu]` 只是一句
+ * 「我上次要的是哪个空间」，二者之间没有代际号能比对。跳过安装就等于
+ * 承认「记得就一定还在」——2026-12-07 实测的形态是：命中那条捷径的那
+ * 一次里，目标 App 的帧 VA（0x023fbdf0，落在窗口里）被按恒等映射读出来
+ * 是零，恢复出的 ERA/SP/PRMD 全是 0，ertn 跳到 0 触发 INE 并让该核停机；
+ * 同一镜像其余几次都正常，属于典型的「只在捷径命中时错」的间歇故障。
+ * 代价是一次空间切换要重写几对条目并自证，只在页级窗口档、且只在
+ * 「本来就要换人」的节拍上发生，与一次用户态任务切换相比可以忽略。
+ *
+ * @return 1 = 这个目标现在可以切；0 = 目标是「半配置」的，**这一拍拒绝
+ *         换人**（调用方必须原样返回当前帧）。半配置的定义见下面的判据。 */
+static int32 sms_plan_prepare(uint32 cpu, int32 next)
+{
+    s_pend_space[cpu] = 0xFFFFFFFFu;
+
+    if(next < 0)
+    {
+        s_pend_priv[cpu] = 1u;
+        return 1;
+    }
+
+    /* ---- 消费侧的「半配置任务拒绝切」防御 -------------------------
+     * 装载一个 ELF 任务是「注册（注册内部立刻把它挂进全局就绪集）→ 降权 →
+     * 写窗口 → 绑空间」四步。注册之后、绑空间之前，这个任务对**每一颗核**
+     * 都是可见可选的；而 `arkrtos_task_register()` 里的临界区只关本核中断，
+     * 挡不住另一颗核的 tick。
+     *
+     * 那几微秒里它的栈已经落在 App 窗口 VA 上、`paging_bound` 还是 0，于是
+     * 「按它绑定的空间装窗口」会装成 space 0（恒等映射），从帧里读出的
+     * ERA/SP/PRMD 全是从零页取出来的零 —— ertn 跳 0，INE 停机。实测约 1/4
+     * 命中，且只在对称档（另一颗核会自己进内核选任务）出现。
+     *
+     * 判据用**地址**而不是特权级：栈落在 App 窗口 VA 里、却还没绑定，就
+     * 说明它属于某个空间而我们不知道是哪个，任何一侧的安装都是猜。这一拍
+     * 不切，下一拍它要么已绑好，要么压根不该跑。与此同时把 `s_pend_priv`
+     * 置成 0xFF（无请求），确保这一次不做任何帧改写。
+     *
+     * 这条防御不掩盖根因：真正的修法是让装载流程对其它核也是原子的一段
+     * （`elf_start_task()` 里的跨核内核锁，见 ARKRTOS_SMP_KERNEL_LOCK）。
+     * 两条一起在，才是「锁住正常路径 + 消费侧守门」的完整做法：锁还没拿到
+     * 之前的历史窗口、以及将来别的注册路径漏了锁，都由这里兜住。 */
+    /* 判据两半，任一半成立就拒绝：
+     *  - 非特权任务：对称档一定是分页档，用户任务没有「不绑空间」的合法形态；
+     *  - 栈落在 App 窗口 VA 里：特权任务也可能被绑到某个空间（R3 那个形态）。
+     * 第二半不能只靠自己：**线程**的 TCB 把 stack_bottom/stack_size 记为 0
+     * （"边界未知"，见 arkrtos_elf.c 的 clone 路径），只看地址会漏掉
+     * 「用户线程已进就绪集、还没绑空间」这条 —— 而它恰恰是最常见的那条。 */
+    if((arkrtos_task_table[next].paging_bound == 0u) &&
+       ((arkrtos_task_table[next].is_priv == 0u) ||
+        (arkrtos_port_paging_va_in_window(
+             (unsigned long)arkrtos_task_table[next].stack_bottom,
+             arkrtos_task_table[next].stack_size) != 0)))
+    {
+        s_pend_space[cpu] = 0xFFFFFFFFu;
+        s_pend_priv[cpu]  = 0xFFu;
+        return 0;
+    }
+
+    if(arkrtos_task_table[next].is_priv != 0u)
+    {
+        s_pend_priv[cpu] = 1u;
+
+        if(arkrtos_port_paging_va_in_window(
+               (unsigned long)arkrtos_task_table[next].stack_bottom,
+               arkrtos_task_table[next].stack_size) == 0)
+        {
+            return 1;           /* 栈在恒等映射里：照旧不动窗口 */
+        }
+
+        /* 栈在窗口里的特权任务：同样每次重装，理由见上面那段。 */
+        s_pend_space[cpu] = arkrtos_paging_space_of(&arkrtos_task_table[next]);
+        return 1;
+    }
+
+    s_pend_priv[cpu] = 0u;
+    s_pend_space[cpu] = arkrtos_paging_space_of(&arkrtos_task_table[next]);
+    return 1;
+}
+#endif /* ARK_SMP_WIN */
+
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 0)
 /* ---- 第 1 段：处理交还请求 --------------------------------------
  * s_handoff 是 CPU0 登记的"把这个任务还我"。任务可能正在跑（cur），
  * 也可能只是躺在队列里（还没轮到）。两种都要处理，但处理完不立刻
@@ -765,58 +951,6 @@ static int32 sms_pick_next(uint32 cpu, int32 cur, uint8 handed, uint8 *p_stay)
     return next;
 }
 
-#if (ARK_SMP_WIN == 1)
-/* ---- 第 4 段的前置：记下「恢复现场前要做的两件事」 ----------------
- * 只写本核字段（本核自己的切换路径在跑），不需要跨核锁。
- *  - 目标是用户任务：窗口按它绑定的空间装（已是该空间则跳过）；PPLV=3；
- *  - 目标是内核任务或 idle：不动窗口（内核任务跑在恒等映射上，窗口里
- *    是什么由上一次用户任务决定）——但 PPLV 必须写回 0，否则一个刚从
- *    用户任务切下来的核会把内核任务以 PLV3 恢复，第一次碰内核数据就 trap。
- *  - 例外（R3）：**栈落在 App 窗口 VA 里的特权任务**要按它绑定的空间装窗口。
- *    它的每一次压栈都要经窗口翻译，不装就是拿别人的物理页当栈（实测：
- *    恢复出来的 ERA/PRMD 是池里的零）。判决用地址不用特权级。 */
-static void sms_plan_prepare(uint32 cpu, int32 next)
-{
-    s_pend_space[cpu] = 0xFFFFFFFFu;
-
-    if(next < 0)
-    {
-        s_pend_priv[cpu] = 1u;
-        return;
-    }
-
-    if(arkrtos_task_table[next].is_priv != 0u)
-    {
-        uint32 sp;
-
-        s_pend_priv[cpu] = 1u;
-
-        if(arkrtos_port_paging_va_in_window(
-               (unsigned long)arkrtos_task_table[next].stack_bottom,
-               arkrtos_task_table[next].stack_size) == 0)
-        {
-            return;             /* 栈在恒等映射里：照旧不动窗口 */
-        }
-
-        sp = arkrtos_paging_space_of(&arkrtos_task_table[next]);
-        if(sp != s_win_space[cpu])
-        {
-            s_pend_space[cpu] = sp;
-        }
-        return;
-    }
-
-    s_pend_priv[cpu] = 0u;
-    {
-        uint32 sp = arkrtos_paging_space_of(&arkrtos_task_table[next]);
-
-        if(sp != s_win_space[cpu])
-        {
-            s_pend_space[cpu] = sp;
-        }
-    }
-}
-#endif /* ARK_SMP_WIN */
 
 /* ---- 第 4 段：落地切换（含解锁） -------------------------------- */
 static uint32 sms_apply_next(uint32 cpu, int32 next)
@@ -824,7 +958,15 @@ static uint32 sms_apply_next(uint32 cpu, int32 next)
     uint32 ret;
 
 #if (ARK_SMP_WIN == 1)
-    sms_plan_prepare(cpu, next);
+    if(sms_plan_prepare(cpu, next) == 0)
+    {
+        /* 目标处在「已进全局就绪集、还没绑地址空间」的半配置窗口里：本拍
+         * 不换人。摘队、s_cur、时间片一律不动，返回 0 —— 调用方已有
+         * 「ret == 0 就原样返回当前帧」的防御，与「栈指针为 0」共用一条出口。
+         * 理由与判据见 sms_plan_prepare 的注释。 */
+        arkrtos_spin_unlock(&s_lock[cpu]);
+        return 0u;
+    }
 #endif
 
     if(next >= 0)
@@ -851,14 +993,121 @@ static uint32 sms_apply_next(uint32 cpu, int32 next)
 
     return ret;
 }
+#endif /* ARKRTOS_USE_SMP_SYMMETRIC == 0 */
+
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+/**
+* @brief 对称档的次核切换：完全复用全局调度器，只补两件本核的事
+* @details 与 AMP 档的差别只有"选谁"：AMP 从本核小队列里选，对称档从全局
+*          就绪集里选（`arkrtos_sched_is_switching()` 内部走 `arkrtos_sym_pick`，
+*          会自动跳过"正在别的核上跑"的任务）。保存帧、改状态、换窗口、写
+*          PRMD 全部由 `arkrtos_sched_activate()` 那条既有路径完成——次核
+*          与 CPU0 走同一份实现，这是"对称"二字的实际含义。
+*
+*          两件本核独有的收尾：
+*          1) 装窗口的计划要在换帧**之前**算好（`sms_plan_prepare`），
+*             因为真正的安装发生在 `arkrtos_smp_sched_prepare` 里，那时
+*             sp 已经切到本核静态栈；
+*          2) 换完之后要把内核锁拿回到目标任务被换下时的深度，并登记
+*             "本核在跑它"（`arkrtos_smp_sym_switch_in`）。
+*/
+static uint32 sms_sym_switch(uint32 cpu, uint32 frame)
+{
+    int32 cur;
+    int32 next;
+    uint32 ret;
+
+    cur = arkrtos_current_task_id_cpu[cpu];
+
+    /* 启动门闩：引导核第一次激活任务之前，本核只能原地不切。
+     * 理由见 arkrtos_smp_symmetric.h——那一刻登记表全为零，本核会把引导核
+     * 正要上 CPU 的任务再选一遍，两核拿到同一份栈。 */
+    if(arkrtos_smp_sym_is_go() == 0)
+    {
+        s_cur[cpu] = (cur > 0) ? (cur - 1) : ARKRTOS_SMP_SCHED_NIL;
+        return frame;
+    }
+
+    if(arkrtos_smp_sym_take_migrate(cpu) != 0)
+    {
+        /* 亲和性已经不允许本核当前任务留在这里：无条件让它回全局就绪集，
+         * 本核回到空闲。这里不判断调度器锁——亲和性是一次显式请求，与
+         * "别抢占我"是两件事；但调度器锁期间换人会破坏调用方假设，所以
+         * 仍然尊重它。 */
+        #if (ARKRTOS_USE_SCHED_LOCK == 1)
+        if(arkrtos_sched_lock_nest == 0u)
+        #endif
+        {
+            next = 0;
+            goto sym_activate;
+        }
+    }
+
+    next = arkrtos_sched_is_switching();
+
+    if(next < 0)
+    {
+        s_cur[cpu] = (cur > 0) ? (cur - 1) : ARKRTOS_SMP_SCHED_NIL;
+        return frame;                     /* 不需要换人 */
+    }
+
+sym_activate:
+#if (ARK_SMP_WIN == 1)
+    /* 注意量纲：本函数的 next 是**任务号**（1 起，0 = idle），来自
+     * arkrtos_sched_is_switching() / arkrtos_sched_activate()；而
+     * sms_plan_prepare() 收的是**下标**（0 起，-1 = idle）—— 它与 AMP 档
+     * 共用，AMP 的 sms_pick/sms_apply_next 全程用下标。这里必须显式换算，
+     * 否则计划按"下一个号"的任务算窗口与特权级（2026-12-07 实测：拿
+     * 错位的任务查到未绑定的空间 0，把 App 窗口换成别的物理页，紧接着
+     * 恢复出来的 ERA/SP/PRMD 全是零，ertn 跳到 0 触发 INE）。 */
+    if(sms_plan_prepare(cpu, (next > 0) ? (next - 1) : -1) == 0)
+    {
+        /* 目标还是「半配置」状态（已进就绪集、还没绑空间）：这一拍不换人。
+         * 具体判据与理由见 sms_plan_prepare 里的注释。把本核当前任务登记
+         * 照旧写回，返回原帧 —— 与我们「宁可留在原地，也不跑飞」的取向一致。 */
+        s_cur[cpu] = (cur > 0) ? (cur - 1) : ARKRTOS_SMP_SCHED_NIL;
+        return frame;
+    }
+#endif
+
+    ret = (uint32)arkrtos_sched_activate(next, (unsigned long)frame);
+
+    /* 防御：栈指针为 0 时 ertn 会跳到 0。宁可留在原地（同一帧）也不要
+     * 让核跑飞——与 AMP 档同一条取向。 */
+    if(ret == 0u)
+    {
+        return frame;
+    }
+
+    s_switch_cnt[cpu]++;
+    {
+        int32 now = arkrtos_current_task_id_cpu[cpu];
+
+        s_cur[cpu] = (now > 0) ? (now - 1) : ARKRTOS_SMP_SCHED_NIL;
+
+        /* 「这一次换上来的是用户任务」的硬账：非特权任务在次核上跑，正
+         * 是这个档存在的全部意义；夹具拿它当证据，不拿"看起来在跑"。 */
+        if((now > 0) && (arkrtos_task_table[now - 1].is_priv == 0u))
+        {
+            s_user_in[cpu]++;
+        }
+
+        arkrtos_smp_sym_switch_in(now);
+    }
+
+    return ret;
+}
+#endif /* ARKRTOS_USE_SMP_SYMMETRIC == 1 */
 
 uint32 arkrtos_smp_sched_switch(uint32 cpu, uint32 frame)
 {
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 0)
     int32 cur;
     int32 next;
     uint32 ret;
     uint8 handed = 0u;
     uint8 stay = 0u;
+#endif
 
     if(cpu == 0u || cpu >= (uint32)ARKRTOS_CPU_NUM)
     {
@@ -866,6 +1115,11 @@ uint32 arkrtos_smp_sched_switch(uint32 cpu, uint32 frame)
     }
 
     sms_lazy_init();
+
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+    /* 对称档：本核小队列不参与决策，交给全局调度器（见 sms_sym_switch）。 */
+    return sms_sym_switch(cpu, frame);
+#else
     s_tick[cpu]++;
 
     arkrtos_spin_lock(&s_lock[cpu]);
@@ -890,6 +1144,7 @@ uint32 arkrtos_smp_sched_switch(uint32 cpu, uint32 frame)
         return frame;
     }
     return ret;
+#endif /* ARKRTOS_USE_SMP_SYMMETRIC */
 }
 
 /**
@@ -921,7 +1176,6 @@ void arkrtos_smp_sched_prepare(void *frame)
     if(sp != 0xFFFFFFFFu)
     {
         int32 rc = arkrtos_port_paging_install_space_window(sp);
-
         s_win_rc[cpu] = rc;
         if(rc == 0)
         {
@@ -955,6 +1209,34 @@ void arkrtos_smp_sched_prepare(void *frame)
  * 查询
  * ============================================================ */
 
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+/**
+* @brief 对称档读数：次核上"用户任务真的跑起来"的证据
+* @param cpu 核号（必须是次核；0 号核走引导核自己的统计）
+* @param out 至少 4 个字的数组，依次写：
+*            [0] 切入非特权（PLV3）任务的次数（只数成功换帧的那一次）
+*            [1] 本核换帧次数
+*            [2] 本核当前任务下标（0xFFFFFFFF = 空闲）
+*            [3] 本核节拍计数
+* @return 0=成功；-1=out 为空 / 核号非法 / 该核没有对称调度
+* @note 给 QEMU 夹具用。`out[0] >= 1` 是"用户任务在次核上跑过"的硬证据，
+*       不需要靠串口时序或日志先后去猜。
+*/
+int32 arkrtos_smp_sched_sym_stat(uint32 cpu, uint32 *out)
+{
+    if((out == 0) || (cpu == 0u) || (cpu >= (uint32)ARKRTOS_CPU_NUM))
+    {
+        return -1;
+    }
+
+    out[0] = s_user_in[cpu];
+    out[1] = s_switch_cnt[cpu];
+    out[2] = (s_cur[cpu] < 0) ? 0xFFFFFFFFu : (uint32)s_cur[cpu];
+    out[3] = s_tick[cpu];
+    return 0;
+}
+#endif /* ARKRTOS_USE_SMP_SYMMETRIC == 1 */
+
 int32 arkrtos_smp_sched_cur(uint32 cpu)
 {
     if(cpu >= (uint32)ARKRTOS_CPU_NUM)
@@ -970,7 +1252,19 @@ uint8 arkrtos_smp_sched_owned_by_other(int32 task_idx)
     {
         return 0u;
     }
+
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+    /* 对称档没有"归属某个核"这回事：**所有**任务都在全局就绪集里，某个
+     * 任务此刻正跑在别的核上并不会让位图少一位（位图是"可运行集合"，
+     * 不是"CPU0 队列"）。排除它发生在选择那一刻（arkrtos_sym_pick 里
+     * 逐桶跳过），而不是在索引构建时。在这里返回 1 会让就绪集重建/自检
+     * 把别的核上正在跑的任务从桶里摘掉，而换下时没人再挂回去——那正是
+     * "READY 任务永远排在门外"的那类静默脱钩。 */
+    (void)task_idx;
+    return 0u;
+#else
     return (s_owner[task_idx] != 0u) ? 1u : 0u;
+#endif
 }
 
 uint32 arkrtos_smp_sched_win_space(uint32 cpu)

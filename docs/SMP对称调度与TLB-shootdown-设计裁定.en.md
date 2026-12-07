@@ -1,6 +1,10 @@
 # SMP symmetric scheduling and TLB shootdown: design ruling
 
-> Status: **ruling made, not implemented** (2026-11-23).
+> Status: **ruling made, not implemented** (2026-11-23); **2026-12-07 the user ruled to open R5 and
+> symmetric scheduling landed on the BKL (big-kernel-lock) route** - see §R5.
+> The first part of this page still explains "why not then, and what would reopen it"; §R5 is the
+> implementation record and the measurements of this round. Code behaviour is authoritative in the
+> gates and sources cited by §R5.
 > The English page is a condensed edition. The Chinese page
 > [SMP对称调度与TLB-shootdown-设计裁定.md](SMP对称调度与TLB-shootdown-设计裁定.md)
 > is normative and carries the full wording, the source quotes and the check commands.
@@ -15,9 +19,16 @@
    the same virtual address on two cores, and that premise does not exist here. Implementing it now
    would produce a function that sends an IPI and *assumes* the entry is gone - worse than nothing on
    real silicon.
-3. **Symmetric scheduling is not done either.** It would rewrite the architectural premise of the
+3. ~~**Symmetric scheduling is not done either.** It would rewrite the architectural premise of the
    "kernel core" itself (per-core kernel stack, interrupt path, SVC dispatch, shared ready structure),
-   at a cost out of proportion to what can be verified. The reopening conditions are in §5.
+   at a cost out of proportion to what can be verified. The reopening conditions are in §5.~~
+   **Overturned 2026-12-07**: the user explicitly chose "open R5-level symmetric scheduling".
+   What landed is not "turn every critical section into a fine-grained lock" but a **BKL**: one
+   cross-core spin lock is taken at **kernel entry**, so "two cores inside the kernel at once"
+   degenerates to "only one core inside the kernel at any moment", and thousands of lines of
+   single-core logic are untouched. This is the Linux 2.0->2.6 road, not the VxWorks road;
+   scalability pays for it, but correctness follows directly from the single-kernel invariant.
+   For an aviation-grade delivery that reasoning chain matters more than throughput. See §R5.
 
 ## 1. Three rungs, the kernel stands on the first
 
@@ -134,6 +145,75 @@ of §5.3 and [QEMU emulator port and verification](QEMU模拟器移植与验证.
 | Secondary paging (R2) | secondary boot sequence + its own mapping install + readout |
 | Invalidation protocol (R3/R4) | new module + call sites + real-board verification (highest risk, no local precedent) |
 | Full symmetric scheduling | rewrite clock / ready structure / locks / interrupt surface |
+
+## R5. Symmetric scheduling implementation record (2026-12-07)
+
+### R5.1 Shape: one big kernel lock plus the shared global ready set
+
+| Element | Implementation |
+|---|---|
+| Switch | `ARKRTOS_USE_SMP_SYMMETRIC`, **0 by default** (`arkrtos_features.h`); five `#error` guards in `arkrtos_config.h` require `SMP` / `SMP_SCHED` / `SPINLOCK` / `CPU_NUM >= 2` / `PRIV` all on |
+| Kernel lock | `kernelsrc/src/arkrtos_smp_symmetric.c`: `ARKRTOS_SPINLOCK_DEFINE(s_bkl)`; `arkrtos_smp_bkl_enter()` tries the lock, then falls back to test-and-test-and-set spinning (`arkrtos_port_spin_hint()`); nesting depth is per owner, `s_contended` / `s_spin_rounds` / `s_spin_max` / `s_max_depth` are the readout |
+| Entry points | Main core `la_trap_c()` enters with `bkl_enter()` and leaves with `bkl_leave()`; secondary `la_smp_trap_c()` takes the same lock and funnels every exit through `la_smp_trap_out:`; the in-place switch path `la_switch_inline` accounts separately (it only restores the task's own depth) |
+| Depth semantics per switch | `switch_out` stores `release_all()-1`; the trap path's `switch_in` restores `stored+1` (re-adding the entry level); the in-place `switch_in_task` restores `stored` |
+| Secondary picks a task | `sms_sym_switch()` drops the per-core queue and calls the global `arkrtos_sched_is_switching()` (inside, `arkrtos_sym_pick()` skips tasks running on another core and filters by affinity/privilege boundary) and `arkrtos_sched_activate()` - the same implementation CPU0 uses, which is what "symmetric" actually means here |
+| SVC | The SYS branch of the secondary's `la_smp_trap_c()` is no longer fatal; like the main core it enters `SVC_Server((void *)frame)`, so a PLV3 thread issuing SVCs on a secondary core now works |
+| Affinity | `sched_setaffinity` (122/123) now covers secondary-bit masks; when the running task is moved out of its allowed set, a one-tick-delayed self-migration flag (`arkrtos_smp_sym_take_migrate`) sends it back to the global ready set on the next tick |
+| Switch off | `arkrtos_smp_symmetric.c` is an empty translation unit, the header declares no symbol, the default image is byte-identical and `nm` finds zero symbols |
+
+### R5.2 Gates
+
+`tools/smp_sym_gate.py`, registered as the `smp-sym` item in `tools/ci_gate.py`:
+
+1. **Parser self-check**: six bad samples must be judged red and the good sample green (so a wrong anchor predicate fails loudly);
+2. **Static anchors**: port (two entry lock sites, two exit unlock sites, the main-core exit re-adding the entry level, the in-place switch accounting separately, two sites of the secondary SYS reaching the same `SVC_Server`, the unified exit label), task (two switch-out unlock sites, two latch sites, skipping tasks of another core, affinity filtering), sched (task-id to index conversion, half-configured refusal, readout increments, the `sym_stat` interface, the self-migration flag, secondary online registration), symmetric (running-registration encoding, depth-table size, privileged tasks refused on secondary bits), five `config` prerequisites, `features` defaulting to 0, three cross-core lock sites in `elf.c`;
+3. **Object symbols**: nine exported with the switch on, zero with it off;
+4. **End-to-end QEMU** `-smp 2`: waits for `[sym] cpu1 user_in=`, requires `user_in>=1 && sw>=1 && tick>=1`, and additionally `[FS] PASS`, `[hello] bye`, and no `KERNEL refill` / `FATAL` on the serial line.
+
+### R5.3 The real race fixed this round: a half-configured task taken by the other core
+
+- **Symptom**: the end-to-end gate went red about 1 run in 4. Red serial sample:
+  `[PLAN] cpu=1 next=14 space=0 ...` -> `[WIN] zero-frame cpu=1 win=0 rc=0` ->
+  `KERNEL refill (plv0) badv=0xfffffe48` -> `FATAL estat=d0800 ecode=0x0000000d era=0`.
+  The same line in a clean run says `space=1`. A second form: INE at entry `0x02000000` right after
+  `[hello] entry sp=`. A third: the board goes silent after ~0.33 s and every `exec` returns `-7`
+  (`ARKRTOS_ELF_ERR_BUSY`).
+- **Root cause**: `elf_start_task()` performs "register -> drop privilege -> write window -> bind space"
+  in **task context**, while `arkrtos_task_register()` immediately puts the task into the global ready
+  set; `ARKRTOS_ENTER_CRITICAL()` only masks this core's interrupts and cannot stop the other core's
+  tick. During those microseconds the task is "selectable but unbound", the secondary installs the
+  window of `space_of()==0` (identity map), reads zeros out of the frame, `ertn`s to 0 and halts on INE.
+  In addition `s_pg_task_space[]` was not cleared when a slot was recycled, so `space_of()` could
+  return the previous instance's stale space number.
+- **Fix (two layers, neither sufficient alone)**:
+  1. **Lock at the source**: after masking interrupts, `elf_start_task()` takes the cross-core kernel
+     lock (`ARKRTOS_SMP_KERNEL_LOCK/UNLOCK`; with the switch on it is the BKL, with it off it expands to
+     `(void)0`), so the whole "register -> drop privilege -> bind space -> update ledger" sequence is
+     invisible to the other core; failure paths unlock before re-enabling interrupts.
+  2. **Guard at the consumer**: the TCB gains `uint8 paging_bound` (present only when
+     `ARKRTOS_USE_PAGING` and `ARKRTOS_USE_SMP` are both on); `arkrtos_paging_bind_task()` sets it to 1
+     on success and back to 0 on rollback, `arkrtos_task_register()` clears it on slot reuse;
+     `sms_plan_prepare()` returns `1 = may switch / 0 = refuse`, with the predicate
+     "`paging_bound==0` and (task is unprivileged or its stack lies in the App window VA)" - the address
+     space of such a task is a guess, so this tick does not switch and the caller returns the current
+     frame untouched. The unprivileged half is required because a **thread** records
+     `stack_bottom/stack_size` as 0 ("bounds unknown"), which the address test alone would miss.
+- **Verification**: before the fix 3 of 10 consecutive runs went red; after it 22 of 22 consecutive runs
+  passed (the gate plus an independent loop script, same predicates). The gate pins both the consumer
+  guard and the loader's cross-core lock, so deleting either turns it red.
+
+### R5.4 What is still open
+
+- **Real two-core board**: QEMU (MTTCG) can show "both cores run, and a task really executes SVCs at
+  PLV3 on the secondary core"; it cannot show cache/TLB coherence or bus-level visibility ordering on
+  real silicon - that is R-22 in [真机验收清单](真机验收清单.en.md).
+- **BKL scalability**: one lock means only one core is inside the kernel at any moment; under I/O-heavy
+  load the second core's gain comes mostly from user-mode parallelism. This is a deliberate trade-off
+  (§0 conclusion 3), not a defect; improving it needs per-object fine-grained locks with per-path
+  arguments, i.e. new pre-registered work.
+- **Secondary-core starvation fairness**: `arkrtos_sym_pick()` is "scan the ready set, skip tasks owned
+  by another core"; beyond keeping the two cores on different tasks it guarantees no stronger fairness,
+  and cross-core rotation of equal-priority tasks has only the tick-rotation layer.
 
 ## 6. Relation to existing records
 

@@ -770,7 +770,6 @@ int32 arkrtos_port_paging_activate(uint32 space);
  *           之前补上这一刀（la_switch_prepare）。内核任务的 sp 在恒等映射
  *           里，那种情况立即生效，与 activate() 完全等价。 */
 int32 arkrtos_port_paging_switch_to(uint32 space);
-
 /** @brief 当前装进 App 窗口的空间号 */
 uint32 arkrtos_port_paging_space(void);
 

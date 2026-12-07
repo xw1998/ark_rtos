@@ -477,6 +477,11 @@ static void test_win_path_off(void)
     CK_I(out[2], 0xAAAA0003u);
     CK_I(arkrtos_smp_sched_win_stat(0), -1);
 
+    /* 单核读数口同一条理由：关档时回答「不知道」（0xFFFFFFFF），既不能
+     * 崩，也不能把 .bss 的 0 读成「装着空间 0」——空间 0 是真实空间。 */
+    CK_I(arkrtos_smp_sched_win_space(0), 0xFFFFFFFFu);
+    CK_I(arkrtos_smp_sched_win_space((uint32)ARKRTOS_CPU_NUM), 0xFFFFFFFFu);
+
     /* prepare 关档是空操作：一个字节都不许动帧。帧是即将 ertn 的现场，
      * 在它上面写错一个字段，下一个被恢复的任务就跑到别处去了。 */
     frame[0] = 0x11112222u;

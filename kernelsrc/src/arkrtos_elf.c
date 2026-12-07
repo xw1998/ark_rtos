@@ -34,6 +34,7 @@
 #include "arkrtos_elf.h"
 #include "arkrtos_task.h"
 #include "arkrtos_cfg.h"
+#include "arkrtos_smp_symmetric.h"   /* ARKRTOS_SMP_KERNEL_LOCK：装载段落挡住宿主核 */
 #include "arkrtos_linux_abi.h"
 #include "arkrtos_vfs.h"
 #if (ARKRTOS_USE_EXEC_SIGN == 1)
@@ -1685,12 +1686,22 @@ static int32 elf_start_task(elf_word_t entry, unsigned long stack_bottom,
     int32 id;
 
     crit = ARKRTOS_ENTER_CRITICAL();
+    /* 本段会改全局任务表、全局就绪集与任务的空间绑定，而 ELF 装载是在
+     * **任务上下文**里跑的（不在异常里），ARKRTOS_ENTER_CRITICAL() 只关
+     * 本核中断：对端的 tick 仍然能进内核、把刚注册的任务选走。对称档下
+     * 这就是「任务已进就绪集、还没绑空间」那个间歇性停机（约 1/4 命中，
+     * 见 sms_plan_prepare 的注释）。先关中断再拿跨核内核锁，两件事合起来
+     * 才使「注册→降权→绑空间→落台账」对另一颗核不可见。
+     *
+     * 锁的位置在全段最外层（含提前返回的分支）：失败路径也不能把锁带走。 */
+    ARKRTOS_SMP_KERNEL_LOCK();
     id = arkrtos_task_register((void (*)(void))(unsigned long)entry,
                                (uint32 *)(unsigned long)stack_bottom,
                                stack_bytes,
                                (uint8)ARKRTOS_ELF_TASK_PRIORITY, 0u);
     if(id <= 0)
     {
+        ARKRTOS_SMP_KERNEL_UNLOCK();
         ARKRTOS_EXIT_CRITICAL(crit);
         return ARKRTOS_ELF_ERR_NOMEM;
     }
@@ -1771,6 +1782,7 @@ static int32 elf_start_task(elf_word_t entry, unsigned long stack_bottom,
 
     /* 原子段落在这里收口：此后任务已降权、窗口已写回、帧已绑定、台账已落，
      * 无论调度器在下一条指令切进来，看到的都是一个完整可跑的上下文。 */
+    ARKRTOS_SMP_KERNEL_UNLOCK();
     ARKRTOS_EXIT_CRITICAL(crit);
 
     return id;

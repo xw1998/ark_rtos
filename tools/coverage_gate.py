@@ -781,6 +781,20 @@ CASES = [
       "-fno-asynchronous-unwind-tables"],
      "SMP-SCHED-WIN-HOST OK",
      {"incs": ["-Iboard/qemu_loongarch64", "-Ikernelsrc/port/loongarch/la64"]}),
+    # --- 2026-12-07 新增：对称调度的全局内核锁（BKL，默认关）---
+    # 验的是锁语义本身：重入只加深嵌套、非持有核的 leave 不能替别人放锁、
+    # release_all/restore 对称。真并发自旋只能靠 QEMU `-smp 2`。
+    ("smpsym", "kernelsrc/tests/test_smp_symmetric_host.c",
+     ["kernelsrc/src/arkrtos_smp_symmetric.c"],
+     ["-DARKRTOS_USE_SMP_SYMMETRIC=1", "-DARKRTOS_USE_SMP=1",
+      "-DARKRTOS_CPU_NUM=2", "-DARKRTOS_USE_SMP_SCHED=1",
+      "-DARKRTOS_USE_SPINLOCK=1",
+      "-fno-asynchronous-unwind-tables"],
+     "SMP-SYMMETRIC-HOST OK"),
+    ("smpsymoff", "kernelsrc/tests/test_smp_symmetric_host.c",
+     ["kernelsrc/src/arkrtos_smp_symmetric.c"],
+     ["-fno-asynchronous-unwind-tables"],
+     "SMP-SYMMETRIC-HOST OK"),
     ("softbus", "kernelsrc/tests/test_softbus_host.c",
      ["kernelsrc/src/arkrtos_softbus.c"],
      SOFTBUS_DEFS + ["-fno-asynchronous-unwind-tables"],

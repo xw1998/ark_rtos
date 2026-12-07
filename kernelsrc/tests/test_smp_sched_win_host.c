@@ -255,6 +255,12 @@ static void fixture(void)
         /* 默认栈在恒等映射里（非窗口）：这是绝大多数内核任务的样子。 */
         arkrtos_task_table[i].stack_bottom = (uint32 *)(0x00010000u + (uint32)i * 0x1000u);
         arkrtos_task_table[i].stack_size   = 0x800u;
+        /* 夹具里的任务都当「已绑好地址空间、可以正常被选」的那一态：
+         * 消费侧的「半配置拒绝切」会把 paging_bound == 0 的用户任务挡在
+         * 门外（那是装载流程的中间态，见用例 5）。不置这一位，本文件
+         * 所有用户任务用例都会在第一次 switch 就被拒。
+         * 用例 5 自己把它显式改回 0 来钉拒绝路径。 */
+        arkrtos_task_table[i].paging_bound = 1u;
     }
 
     /* 把次核窗口带回一个已知状态（空间 0）：本模块没有 reset 接口，
@@ -445,6 +451,9 @@ static void test_priv_task(void)
     arkrtos_task_table[4].is_priv = 1u;
     arkrtos_task_table[4].stack_bottom = (uint32 *)(WIN_VA + 0x1000u);
     arkrtos_task_table[4].stack_size   = 0x800u;
+    /* 已绑定：装载器在写回窗口、绑好空间之后才会让它以这个形态被选到。
+     * 不置这一位，消费侧的「半配置拒绝切」会先把这一拍挡下来（见用例 5）。 */
+    arkrtos_task_table[4].paging_bound = 1u;
     g_space[4] = 2u;
 
     CK_I(arkrtos_smp_sched_task_to(5, 1u), 0);
@@ -460,14 +469,23 @@ static void test_priv_task(void)
 }
 
 /* ------------------------------------------------------------
- * 4. 同一个空间不必重复装；核号越界时什么都不做
+ * 4. 同一个空间也每次重装（2026-12-07 改口径）；核号越界时什么都不做
+ *
+ * 这里原本断言「同一空间不必重复装」。QEMU `-smp 2` 实测把那条捷径否了：
+ * s_win_space[cpu] 只记「上次要的是哪个空间」，而 TLB 条目是每核缓存、
+ * 跨核 shootdown 会清掉，两者之间没有代际号可比 —— 跳过安装等于假设
+ * 「记得就一定还在」。实测形态正是帧按恒等映射读出全零、ERA/SP/PRMD=0、
+ * ertn 到 0 触发 INE 停机。所以改成：每次换人节拍都重装（代价可忽略）。
  * ------------------------------------------------------------ */
 
 static void test_same_space_and_bad_cpu(void)
 {
     uint32 frame[4];
+    uint32 base;
 
     fixture();
+
+    base = win_stat(0);        /* 模块计数跨用例累加，只比增量 */
 
     g_space[2] = 1u;
     CK_I(arkrtos_smp_sched_task_to(3, 1u), 0);
@@ -475,19 +493,86 @@ static void test_same_space_and_bad_cpu(void)
     arkrtos_smp_sched_prepare((void *)frame);
     CK_I(g_install_calls, 1u);
 
-    /* 换一个绑定到同一空间的任务：窗口已经是它，不该再装一次。 */
+    /* 换一个绑定到同一空间的任务：照样重装一次 —— 不赌 TLB 条目还在。 */
     g_space[3] = 1u;
     CK_I(arkrtos_smp_sched_task_to(4, 1u), 0);
     CK_I(arkrtos_smp_sched_switch(1u, 0xB000u), 0x4300u);
     arkrtos_smp_sched_prepare((void *)frame);
-    CK_I(g_install_calls, 1u);
+    CK_I(g_install_calls, 2u);
     CK_I(g_priv_calls, 2u);
-    CK_I(win_stat(2), 1u);
+    CK_I(win_stat(0), base + 2u);          /* 成功安装两次（含起点） */
+    CK_I(win_stat(2), 1u);                 /* 装的一直是空间 1 */
 
     /* port 报一个越界核号：prepare 必须直接返回，不许替别的核改窗口。 */
     g_cpu = (uint32)ARKRTOS_CPU_NUM;
     g_install_calls = 0u;
     g_priv_calls    = 0u;
+    arkrtos_smp_sched_prepare((void *)frame);
+    CK_I(g_install_calls, 0u);
+    CK_I(g_priv_calls, 0u);
+}
+
+/* ------------------------------------------------------------
+ * 5. 半配置任务拒绝切（2026-12-07）
+ *
+ * ELF 装载在**任务上下文**里跑：注册（内部立刻进全局就绪集）→ 降权 →
+ * 绑空间之间有几微秒，另一颗核的 tick 能把任务选走。那时它的栈已在 App
+ * 窗口 VA 上、`paging_bound` 还是 0 —— 按它绑定的空间装窗口会装成 space 0，
+ * 帧里读出的 ERA/SP/PRMD 全是零，ertn 跳 0 触发 INE。实测约 1/4 命中。
+ *
+ * 本用例钉的是消费侧第二层防线（第一层是装载段的跨核内核锁）：
+ *   - switch 必须原样返回当前帧（不换人），`cur` 不变；
+ *   - 随后的 prepare 不许装窗口、不许改特权级（pending 已被置成"无请求"）；
+ *   - 同一拍再调一次，结论一样（拒绝是幂等的，不是"下次就好"）。
+ * ------------------------------------------------------------ */
+
+static void test_unbound_refuse(void)
+{
+    uint32 frame[4];
+    uint32 base;
+    int32  cur_before;
+
+    fixture();
+    base    = win_stat(0);
+    cur_before = arkrtos_smp_sched_cur(1u);
+
+    /* 用户任务、栈在 App 窗口 VA 里、paging_bound 仍是 0：装载的半配置态。 */
+    arkrtos_task_table[2].is_priv      = 0u;
+    arkrtos_task_table[2].stack_bottom = (uint32 *)(WIN_VA + 0x1000u);
+    arkrtos_task_table[2].stack_size   = 0x800u;
+    arkrtos_task_table[2].paging_bound = 0u;
+    g_space[2] = 3u;
+
+    CK_I(arkrtos_smp_sched_task_to(3, 1u), 0);
+    CK_I(arkrtos_smp_sched_switch(1u, 0xC000u), 0xC000u);
+    CK_I(arkrtos_smp_sched_cur(1u), cur_before);
+
+    arkrtos_smp_sched_prepare((void *)frame);
+    CK_I(g_install_calls, 0u);
+    CK_I(g_priv_calls, 0u);
+    CK_I(win_stat(0), base);
+    CK_I(win_stat(2), 0u);              /* 仍是夹具归一的空间 0 */
+
+    /* 幂等：同一拍再试一次，仍然拒绝，仍然什么都不做。 */
+    CK_I(arkrtos_smp_sched_switch(1u, 0xC100u), 0xC100u);
+    arkrtos_smp_sched_prepare((void *)frame);
+    CK_I(g_install_calls, 0u);
+    CK_I(g_priv_calls, 0u);
+
+    /* 判据的另一半：**特权**任务、栈落在 App 窗口 VA 里、同样还没绑空间
+     * （R3 那个形态的半配置版）。这一半不能省——线程的 TCB 把栈边界记成 0
+     * （"边界未知"），只看 is_priv 会漏掉"用户线程已进就绪集、还没绑空间"
+     * 这条最常见的形态，所以两半都要在。 */
+    arkrtos_task_table[2].priority     = 9u;   /* 让下一次选人跳过它（它还被拒） */
+    arkrtos_task_table[3].is_priv      = 1u;
+    arkrtos_task_table[3].stack_bottom = (uint32 *)(WIN_VA + 0x2000u);
+    arkrtos_task_table[3].stack_size   = 0x800u;
+    arkrtos_task_table[3].paging_bound = 0u;
+    g_space[3] = 2u;
+
+    CK_I(arkrtos_smp_sched_task_to(4, 1u), 0);
+    CK_I(arkrtos_smp_sched_switch(1u, 0xC200u), 0xC200u);
+    CK_I(arkrtos_smp_sched_cur(1u), cur_before);
     arkrtos_smp_sched_prepare((void *)frame);
     CK_I(g_install_calls, 0u);
     CK_I(g_priv_calls, 0u);
@@ -502,6 +587,7 @@ int main(void)
     test_install_failure();
     test_priv_task();
     test_same_space_and_bad_cpu();
+    test_unbound_refuse();
 
     if (g_fails != 0)
     {

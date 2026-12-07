@@ -124,6 +124,11 @@ int32 arkrtos_task_register(void (*entry)(void), uint32 *stack_bottom, uint32 st
     p_task->app_owner   = 0;
     #endif
     p_task->is_priv     = 1u;   /* kernel-created tasks run privileged */
+#if ((ARKRTOS_USE_PAGING == 1) && (ARKRTOS_USE_SMP == 1))
+    /* 槽位复用不许继承上一个任务的绑定状态：新任务此刻确实还没绑空间，
+     * 说成已绑定就是让对称档的消费侧防御失效（见 arkrtos_task_t 的注释）。 */
+    p_task->paging_bound = 0u;
+#endif
     #if (ARKRTOS_USE_LINUX_SCHED == 1)
     p_task->sched_policy = 0u;  /* U-28：新任务默认 SCHED_OTHER，不吃旧槽位的策略 */
     #endif

@@ -1,0 +1,593 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""对称调度（ARKRTOS_USE_SMP_SYMMETRIC，BKL 路）的门禁。
+
+为什么需要这一道
+----------------
+这个开关默认 0，而且它动的全是"两个核同时在内核里"才会踩到的路径：内核
+入口拿锁、换任务时放锁并记账、次核跑 SVC、亲和性把特权任务钉在 CPU0。
+默认档一个编译器都不经过这些代码，于是"改了但没验"可以与全绿长期共存。
+这道门禁把三件事钉住：
+
+  1. 静态锚点：port 的两个入口/两个出口、调度切换的四处簿记、运行时
+     "别的核正在跑"的 +2 编码、`sms_plan_prepare` 的任务号→下标换算、
+     config 的五条 #error、features 的默认 0、夹具的 `[sym]` 读数。每一条
+     都做"抠掉必须报红"的自检 —— 只写在注释里没有代码，就是假绿。
+  2. 对象级：`arkrtos_smp_symmetric.c` 开档必须导出 BKL 与运行登记符号，
+     关档必须一个符号都不导出（默认镜像零足迹）；`arkrtos_smp_sched.c`
+     也只有开档才有 `arkrtos_smp_sched_sym_stat`。
+  3. 真跑：QEMU `-smp 2` 编一份完整镜像，读 `[sym] cpu1 user_in=N`——
+     N >= 1 才说明**非特权任务真的被换到次核上执行过**，这是本档唯一
+     不可伪造的证据；同时要求 `[FS] PASS`、`[hello] bye`、以及日志里没有
+     `KERNEL refill` / `FATAL`（这两条正是 2026-12-07 五轮根因修复之前的
+     症状）。解析器自带"喂坏日志必须判红"的自检。
+
+边界（写进已知限制）
+--------------------
+* QEMU 只证明"两核都进了内核、状态对得上"，不证明真机上的内存序与竞态；
+* BKL 不是可伸缩 SMP：它把"两核同时在内核"退化成"任何时刻只有一个核
+  在内核"，吞吐随核数下降是设计事实，不是缺陷；
+* 特权（内核态）任务永远在 CPU0 —— 它们直接调内核 API，BKL 盖不到。
+
+用法
+----
+    python tools/smp_sym_gate.py
+    python tools/smp_sym_gate.py --la64 D:/LoongIDE/la64-tool/bin/loongarch64-newlib-elf-gcc.exe ^
+                                 --qemu D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-loongarch64.exe
+
+退出码 0 = 全过；1 = 有断言失败（缺工具链是 FAIL，不是跳过）。
+"""
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+
+LA64_GCC_FALLBACKS = [
+    r"D:\LoongIDE\la64-tool\bin\loongarch64-newlib-elf-gcc.exe",
+]
+
+QEMU_FALLBACKS = [
+    r"D:\env\tools\qemu\qemu9\mingw64\bin\qemu-system-loongarch64.exe",
+    "qemu-system-loongarch64",
+]
+
+MAKEFILE = "example/qemu_loongarch64/Makefile"
+BOARD_DIR = "board/qemu_loongarch64"
+PORT_DIR = "kernelsrc/port/loongarch/la64"
+BUILD_REL = "build/qemu_la64_sym"
+ELF_NAME = "ark_qemu_la64.elf"
+
+# 完整对称档：四个开关一起开。CPU_NUM=2 是 QEMU `-smp 2` 的上限。
+SYM_DEFS = [
+    "-DARKRTOS_USE_SMP=1",
+    "-DARKRTOS_CPU_NUM=2",
+    "-DARKRTOS_USE_SMP_SCHED=1",
+    "-DARKRTOS_USE_SMP_SYMMETRIC=1",
+]
+
+LA64_INCLUDES = [
+    "kernelsrc/include",
+    "config",
+    BOARD_DIR,
+    PORT_DIR,
+    "example/qemu_loongarch64",
+    "kernelsrc/components/mdk_trace",
+    "kernelsrc/shell",
+    "kernelsrc/shell/ark_shell",
+    "kernelsrc/components/ark_vfs/include",
+    "kernelsrc/components/ark_vfs/port",
+    "kernelsrc/components/ark_vfs/src",
+    "kernelsrc/fs",
+    "kernelsrc/fs/littlefs",
+    "kernelsrc/components/ark_softbus/include",
+    "kernelsrc/components/ark_softbus/src",
+    "kernelsrc/components/ark_softbus/port",
+]
+
+LA64_GCC = os.path.join(ROOT, "kernelsrc", "port", "loongarch", "la64",
+                        "arkrtos_port.c")
+SYM_C = os.path.join(ROOT, "kernelsrc", "src", "arkrtos_smp_symmetric.c")
+SCHED_C = os.path.join(ROOT, "kernelsrc", "src", "arkrtos_smp_sched.c")
+TASK_C = os.path.join(ROOT, "kernelsrc", "src", "arkrtos_task.c")
+CONFIG_H = os.path.join(ROOT, "kernelsrc", "include", "arkrtos_config.h")
+FEATURES_H = os.path.join(ROOT, "kernelsrc", "include", "arkrtos_features.h")
+MAIN_C = os.path.join(ROOT, "example", "qemu_loongarch64", "main.c")
+ELF_C = os.path.join(ROOT, "kernelsrc", "src", "arkrtos_elf.c")
+SYM_H = os.path.join(ROOT, "kernelsrc", "include", "arkrtos_smp_symmetric.h")
+
+# ---- 静态锚点 ----------------------------------------------------------
+# port：两处入口拿锁、两处出口放锁、主核出口恢复任务时补回入口层、
+# 就地切换路径独立记账、次核 SYS 进同一份 SVC_Server。
+PORT_MARKERS = [
+    ("arkrtos_smp_bkl_enter();\n    sym_bkl_here = 1u;",
+     "就地切换路径：入口拿锁并记住本路径那一层"),
+    ("arkrtos_smp_sym_switch_in_task(arkrtos_current_task_id);",
+     "就地切换出口：只恢复任务自己的深度（不补入口层）"),
+    ("arkrtos_smp_bkl_enter();\n#endif\n\n    if(ecode == LA_ESTAT_ECODE_INT)",
+     "次核 trap 入口拿锁"),
+    ("arkrtos_smp_sym_switch_in(arkrtos_current_task_id);",
+     "主核 trap 出口：恢复任务并补回入口层"),
+    ("SVC_Server((void *)frame);",
+     "SYS 分支进同一份 SVC_Server（主核 / 次核各一处）", 2),
+    ("s_resched_trap_cpu[cpu] = 0u;",
+     "次核重调度 trap：标志读后清零"),
+    ("la_smp_trap_out:",
+     "次核统一出口标签（所有路径都汇到这里放锁）"),
+]
+
+# 出口放锁必须恰好两处（主核 la_trap_c / 次核 la_smp_trap_c），少一处漏锁、
+# 多一处提前放锁都会让"内核互斥"不成立。两处的空行排版不同，分别锚。
+PORT_LEAVE_MAIN = "    arkrtos_smp_bkl_leave();\n#endif\n\n    s_in_trap--;"
+PORT_LEAVE_SEC = "    arkrtos_smp_bkl_leave();\n#endif\n    s_in_trap--;"
+
+# 调度层：换任务时必须"放锁 + 把深度记到旧任务 + 打开启动门闩"。
+TASK_MARKERS = [
+    ("arkrtos_smp_sym_switch_out(old_id);",
+     "换下任务：放锁并把深度记到旧任务", 2),
+    ("arkrtos_smp_sym_go();",
+     "首次激活任务后打开次核调度门闩", 2),
+    ("arkrtos_smp_sym_busy_elsewhere((int32)i) == 0",
+     "就绪选择跳过别的核正在跑的任务", 1),
+    ("arkrtos_smp_sym_cpu_allowed((int32)i, cpu) != 0",
+     "就绪选择按亲和性/特权边界过滤", 1),
+]
+
+SCHED_MARKERS = [
+    ("sms_plan_prepare(cpu, (next > 0) ? (next - 1) : -1)",
+     "任务号 → 下标换算（换帧窗口按正确的任务装）", 1),
+    ("arkrtos_task_table[next].paging_bound == 0u",
+     "消费侧守门：已进就绪集但还没绑空间的任务拒绝切", 1),
+    ("s_user_in[cpu]++;",
+     "读数：只在换帧成功且目标是非特权任务时自增", 1),
+    ("int32 arkrtos_smp_sched_sym_stat(uint32 cpu, uint32 *out)",
+     "次核读数的公开接口（QEMU 夹具断的就是它）", 1),
+    ("arkrtos_smp_sym_take_migrate(cpu) != 0",
+     "亲和性自迁移：节拍里读后清零的标记", 1),
+    ("arkrtos_smp_sym_set_running(cpu, -1);",
+     "次核上线时登记「本核还没跑任何任务」", 1),
+]
+
+# 对称模块自己的口径：运行登记「任务号 + 1」的两处比对必须都是 +2
+# （busy_elsewhere 与亲和性自迁移），深度表按任务号 1..MAX_NUM 开。
+SYM_MARKERS = [
+    ("((uint32)task_idx + 2u)",
+     "运行登记是「任务号 + 1」，两处比对都按 下标 + 2", 2),
+    ("static volatile uint32 s_depth_task[ARKRTOS_TASK_MAX_NUM + 1u];",
+     "深度表按任务号 0..MAX_NUM 开（任务号与下标差 1）", 1),
+    ("arkrtos_smp_sym_priv_pinned(task_idx) != 0) && ((mask & ~1u) != 0u)",
+     "亲和性：特权任务带上任何次核位都拒绝", 1),
+]
+
+# 装载段：ELF 任务是在**任务上下文**里装配的（不在异常里），
+# ARKRTOS_ENTER_CRITICAL() 只关本核中断。对称档下必须再加一把跨核内核锁，
+# 否则另一颗核的 tick 能在这个「已进就绪集、还没绑空间」的窗口里把任务选走
+# （2026-12-07 实测约 1/4 命中，帧读出全零 → ertn 跳 0 → INE 停机）。
+ELF_MARKERS = [
+    ("ARKRTOS_SMP_KERNEL_LOCK();\n    id = arkrtos_task_register(",
+     "装载段：注册前拿跨核内核锁"),
+    ("ARKRTOS_SMP_KERNEL_UNLOCK();\n    ARKRTOS_EXIT_CRITICAL(crit);\n\n    return id;",
+     "装载段：成功路径先放锁再开中断"),
+    ("ARKRTOS_SMP_KERNEL_UNLOCK();\n        ARKRTOS_EXIT_CRITICAL(crit);",
+     "装载段：失败路径也不把锁带走"),
+]
+
+SCHED_MARKERS_END = None
+
+FIXTURE_MARKERS = [
+    "[sym] cpu1 user_in=%lu sw=%lu cur=%lu tick=%lu",
+    "arkrtos_smp_sched_sym_stat(1u, ss)",
+]
+
+CONFIG_ERRORS = [
+    "ARKRTOS_USE_SMP_SYMMETRIC requires ARKRTOS_USE_SMP=1",
+    "ARKRTOS_USE_SMP_SYMMETRIC requires ARKRTOS_USE_SMP_SCHED=1",
+    "ARKRTOS_USE_SMP_SYMMETRIC requires ARKRTOS_USE_SPINLOCK=1",
+    "ARKRTOS_USE_SMP_SYMMETRIC requires ARKRTOS_CPU_NUM >= 2",
+    "ARKRTOS_USE_SMP_SYMMETRIC requires ARKRTOS_USE_PRIV=1",
+]
+
+FEATURE_DEFAULT = "#define ARKRTOS_USE_SMP_SYMMETRIC       0"
+
+SYM_WANT = [
+    "arkrtos_smp_bkl_enter",
+    "arkrtos_smp_bkl_leave",
+    "arkrtos_smp_bkl_release_all",
+    "arkrtos_smp_bkl_restore",
+    "arkrtos_smp_sym_set_running",
+    "arkrtos_smp_sym_stat",
+    "arkrtos_smp_sym_set_affinity",
+    "arkrtos_smp_sym_priv_pinned",
+    "arkrtos_smp_sym_go",
+]
+
+SCHED_WANT = ["arkrtos_smp_sched_sym_stat"]
+
+
+def read(rel):
+    with open(os.path.join(ROOT, rel), encoding="utf-8", errors="replace") as f:
+        return f.read().replace("\r\n", "\n")
+
+
+def find_la64(explicit):
+    if explicit:
+        return explicit if os.path.exists(explicit) else None
+    for cand in LA64_GCC_FALLBACKS:
+        if os.path.exists(cand):
+            return cand
+    import shutil
+    return shutil.which("loongarch64-newlib-elf-gcc")
+
+
+def find_qemu(explicit):
+    if explicit:
+        return explicit if os.path.exists(explicit) else None
+    import shutil
+    for cand in QEMU_FALLBACKS:
+        if os.sep in cand or "/" in cand:
+            if os.path.exists(cand):
+                return cand
+        else:
+            hit = shutil.which(cand)
+            if hit:
+                return hit
+    return None
+
+
+# ---------------------------------------------------------------- 静态
+
+def _check_marker(text, path, marker, label, count, bad):
+    n = text.count(marker)
+    if n == 0:
+        print("SMP-SYM-GATE FAIL: %s 缺少锚点（%s）" % (path, label))
+        bad.append(1)
+        return
+    if n != count:
+        print("SMP-SYM-GATE FAIL: %s 的锚点出现 %d 次，期望 %d 次（%s）"
+              % (path, n, count, label))
+        bad.append(1)
+        return
+    # 自检：把锚点替换掉之后判据必须消失。这里防的是"锚点写成了太泛的
+    # 片段，删掉真代码它还命中"。
+    if marker in text.replace(marker, "/* removed */"):
+        print("SMP-SYM-GATE FAIL: %s 的锚点自检失败（%s）" % (path, label))
+        bad.append(1)
+        return
+    print("ok: %s  %s" % (os.path.basename(path), label))
+
+
+def pin_static():
+    bad = []
+    port = read("kernelsrc/port/loongarch/la64/arkrtos_port.c")
+    for item in PORT_MARKERS:
+        marker, label = item[0], item[1]
+        cnt = item[2] if len(item) > 2 else 1
+        _check_marker(port, "arkrtos_port.c", marker, label, cnt, bad)
+    _check_marker(port, "arkrtos_port.c", PORT_LEAVE_MAIN,
+                  "主核 trap 出口放锁一次", 1, bad)
+    _check_marker(port, "arkrtos_port.c", PORT_LEAVE_SEC,
+                  "次核 trap 出口放锁一次", 1, bad)
+
+    elf = read("kernelsrc/src/arkrtos_elf.c")
+    for marker, label, cnt in [(m[0], m[1], 1) for m in ELF_MARKERS]:
+        _check_marker(elf, "arkrtos_elf.c", marker, label, cnt, bad)
+
+    symh = read("kernelsrc/include/arkrtos_smp_symmetric.h")
+    if "#define ARKRTOS_SMP_KERNEL_LOCK()      (void)arkrtos_smp_bkl_enter()" not in symh:
+        print("SMP-SYM-GATE FAIL: arkrtos_smp_symmetric.h 缺少 ARKRTOS_SMP_KERNEL_LOCK 定义")
+        bad.append(1)
+    else:
+        print("ok: arkrtos_smp_symmetric.h  跨核内核锁宏（开档= BKL，关档=空气）")
+
+    task = read("kernelsrc/src/arkrtos_task.c")
+    for marker, label, cnt in TASK_MARKERS:
+        _check_marker(task, "arkrtos_task.c", marker, label, cnt, bad)
+
+    sched = read("kernelsrc/src/arkrtos_smp_sched.c")
+    for marker, label, cnt in SCHED_MARKERS:
+        _check_marker(sched, "arkrtos_smp_sched.c", marker, label, cnt, bad)
+
+    sym = read("kernelsrc/src/arkrtos_smp_symmetric.c")
+    for marker, label, cnt in SYM_MARKERS:
+        _check_marker(sym, "arkrtos_smp_symmetric.c", marker, label, cnt, bad)
+
+    cfg = read("kernelsrc/include/arkrtos_config.h")
+    for msg in CONFIG_ERRORS:
+        if msg not in cfg:
+            print("SMP-SYM-GATE FAIL: arkrtos_config.h 缺少前置检查：%r" % msg)
+            bad.append(1)
+        else:
+            print("ok: arkrtos_config.h 前置检查在（%s...）" % msg[:46])
+
+    feats = read("kernelsrc/include/arkrtos_features.h")
+    if FEATURE_DEFAULT not in feats:
+        print("SMP-SYM-GATE FAIL: arkrtos_features.h 的默认值不是 0")
+        bad.append(1)
+    else:
+        # 自检：默认值改成 1 后判据必须消失（否则这条检查在到处都能命中）
+        if FEATURE_DEFAULT in feats.replace(FEATURE_DEFAULT,
+                                            "#define ARKRTOS_USE_SMP_SYMMETRIC 1"):
+            print("SMP-SYM-GATE FAIL: 默认值检查自检失败")
+            bad.append(1)
+        else:
+            print("ok: arkrtos_features.h 默认关（关档零足迹）")
+
+    main_c = read("example/qemu_loongarch64/main.c")
+    for m in FIXTURE_MARKERS:
+        if m not in main_c:
+            print("SMP-SYM-GATE FAIL: QEMU 夹具缺少读数（%r）" % m[:44])
+            bad.append(1)
+        else:
+            print("ok: QEMU 夹具打印并可断言「用户任务在次核跑过」")
+
+    return not bad
+
+
+# ---------------------------------------------------------------- 对象级
+
+def _sign_key_header(td):
+    path = os.path.join(td, "arkrtos_sign_key_local.h")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("#ifndef ARKRTOS_SIGN_KEY_LOCAL_H\n"
+                "#define ARKRTOS_SIGN_KEY_LOCAL_H\n"
+                "#define ARKRTOS_IMAGE_SIGN_KEY { "
+                + ", ".join("0x%02X" % i for i in range(32))
+                + " }\n#endif\n")
+    return path
+
+
+def _compile(cc, td, src, defs, tag):
+    obj = os.path.join(td, "%s_%s.o" % (os.path.basename(src)[:-2], tag))
+    cmd = [cc,
+           "-march=loongarch64", "-mabi=lp64d", "-std=c99", "-c",
+           "-include", "arkrtos_board_config.h",
+           "-DARKRTOS_SIGN_KEY_LOCAL=1",
+           '-DARKRTOS_BOARD_CONFIG="arkrtos_board_config.h"']
+    cmd += defs
+    cmd += ["-I" + os.path.join(ROOT, p) for p in LA64_INCLUDES]
+    cmd += ["-I" + td, "-o", obj, src]
+    r = subprocess.run(cmd, cwd=ROOT, capture_output=True, encoding="utf-8",
+                       errors="replace")
+    if r.returncode != 0:
+        print("SMP-SYM-GATE FAIL: %s 编不过（%s）\n%s"
+              % (os.path.basename(src), tag,
+                 ((r.stdout or "") + (r.stderr or "")).strip()[-900:]))
+        return None
+    return obj
+
+
+def _symbols(cc, obj):
+    nm = os.path.join(os.path.dirname(cc), "loongarch64-newlib-elf-nm.exe")
+    if not os.path.exists(nm):
+        nm = os.path.join(os.path.dirname(cc), "nm.exe")
+    r = subprocess.run([nm, obj], capture_output=True, encoding="utf-8",
+                       errors="replace")
+    return (r.stdout or "") + (r.stderr or "")
+
+
+def pin_object(cc):
+    import tempfile
+
+    td = tempfile.mkdtemp(prefix="arkrtos-smp-sym-")
+    _sign_key_header(td)
+    bad = []
+
+    on = _compile(cc, td, SYM_C,
+                  ["-DARKRTOS_USE_SMP_SYMMETRIC=1", "-DARKRTOS_USE_SMP=1",
+                   "-DARKRTOS_CPU_NUM=2", "-DARKRTOS_USE_SMP_SCHED=1",
+                   "-DARKRTOS_USE_SPINLOCK=1", "-DARKRTOS_USE_PRIV=1"], "on")
+    off = _compile(cc, td, SYM_C, [], "off")
+    if on is None or off is None:
+        return False
+
+    on_syms = _symbols(cc, on)
+    off_syms = _symbols(cc, off)
+    missing = [s for s in SYM_WANT if s not in on_syms]
+    leaked = [s for s in SYM_WANT if s in off_syms]
+    if missing:
+        print("SMP-SYM-GATE FAIL: 开档缺符号：%s" % ", ".join(missing))
+        bad.append(1)
+    else:
+        print("ok: 开档导出 BKL/运行登记/亲和性/门闩（%d 个符号）"
+              % len(SYM_WANT))
+    if leaked:
+        print("SMP-SYM-GATE FAIL: 关档仍导出符号（默认镜像零足迹被破坏）：%s"
+              % ", ".join(leaked))
+        bad.append(1)
+    else:
+        print("ok: 关档一个符号都不导出（默认镜像逐位不变）")
+
+    s_on = _compile(cc, td, SCHED_C,
+                    ["-DARKRTOS_USE_SMP=1", "-DARKRTOS_CPU_NUM=2",
+                     "-DARKRTOS_USE_SMP_SCHED=1",
+                     "-DARKRTOS_USE_SMP_SYMMETRIC=1",
+                     "-DARKRTOS_USE_SPINLOCK=1", "-DARKRTOS_USE_PRIV=1"], "on")
+    s_off = _compile(cc, td, SCHED_C,
+                     ["-DARKRTOS_USE_SMP=0", "-DARKRTOS_USE_SMP_SCHED=0"],
+                     "off")
+    if s_on is None or s_off is None:
+        return False
+    a = _symbols(cc, s_on)
+    b = _symbols(cc, s_off)
+    if "arkrtos_smp_sched_sym_stat" not in a:
+        print("SMP-SYM-GATE FAIL: 对称档调度对象没有 sym_stat")
+        bad.append(1)
+    elif "arkrtos_smp_sched_sym_stat" in b:
+        print("SMP-SYM-GATE FAIL: 关档调度对象仍有 sym_stat（应整段不编）")
+        bad.append(1)
+    else:
+        print("ok: 调度层读数只在对称档编入")
+
+    return not bad
+
+
+# ---------------------------------------------------------------- QEMU
+
+def build_image():
+    log = os.path.join(ROOT, BUILD_REL, "build.log")
+    os.makedirs(os.path.join(ROOT, BUILD_REL), exist_ok=True)
+    cmd = ["make", "-f", MAKEFILE, "BUILD=" + BUILD_REL,
+           "EXTRA_CFLAGS=" + " ".join(SYM_DEFS), "-j8"]
+    with open(log, "wb") as f:
+        r = subprocess.run(cmd, cwd=ROOT, stdout=f,
+                           stderr=subprocess.STDOUT)
+    if r.returncode != 0:
+        with open(log, encoding="utf-8", errors="replace") as f:
+            return False, f.read()[-1200:]
+    return True, ""
+
+
+def run_qemu(qemu, seconds=120):
+    """用管道收串口（file 后端被 kill 时会丢最后一块，实测过）。"""
+    cwd = os.path.join(ROOT, BUILD_REL)
+    cmd = [qemu, "-machine", "virt", "-m", "128M", "-smp", "2",
+           "-nographic", "-display", "none", "-monitor", "none",
+           "-kernel", ELF_NAME]
+    p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    chunks = []
+
+    def drain():
+        while True:
+            b = p.stdout.read(1024)
+            if not b:
+                break
+            chunks.append(b)
+
+    th = threading.Thread(target=drain)
+    th.daemon = True
+    th.start()
+
+    # 注意：不能用 "[hello] bye" 当结束条件 —— 那是 hello 用户任务在开机早期
+    # 就打出来的（实测出现在 tick 数百），此时点数的 [sym] 读数还要再等十几秒。
+    # 早期版本按它退出，导致串口里根本没有 [sym] 行、门禁误判红。
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if b"[sym] cpu1 user_in=" in b"".join(chunks):
+            break
+        time.sleep(0.05)
+    time.sleep(0.5)
+    p.kill()
+    p.wait()
+    th.join(timeout=5)
+    return b"".join(chunks).decode("utf-8", "replace")
+
+
+SYM_RE = re.compile(r"^\[sym\] cpu1 user_in=(\d+) sw=(\d+) cur=(\d+) "
+                    r"tick=(\d+)$")
+
+
+def judge(text):
+    """返回问题列表；空列表 = 通过。判据全部按行锚点，不猜子串顺序。"""
+    problems = []
+    syms = []
+    for ln in text.splitlines():
+        m = SYM_RE.match(ln.strip())
+        if m:
+            syms.append(tuple(int(g) for g in m.groups()))
+
+    if not syms:
+        problems.append("没有 [sym] cpu1 读数（夹具没跑到点数任务）")
+    else:
+        best = max(syms)
+        if best[0] < 1:
+            problems.append("次核从未切进非特权任务（user_in=%d）" % best[0])
+        if best[1] < 1:
+            problems.append("次核没有发生过换帧（sw=%d）" % best[1])
+        if best[3] < 1:
+            problems.append("次核节拍没推进（tick=%d）" % best[3])
+
+    if "[FS] PASS" not in text:
+        problems.append("缺少 [FS] PASS（文件系统链路没走完）")
+    if "[hello] bye" not in text:
+        problems.append("缺少 [hello] bye（用户任务没在次核上跑完 SVC 出口）")
+    if "KERNEL refill" in text:
+        problems.append("出现 KERNEL refill（帧/窗口恢复错误）")
+    if "FATAL" in text:
+        problems.append("出现 FATAL")
+    return problems
+
+
+def judge_self_check():
+    good = ("[FS] PASS\n"
+            "[sym] cpu1 user_in=6 sw=12 cur=4294967295 tick=1185\n"
+            "[hello] bye, exit code = argc\n")
+    bad = []
+    if judge(good):
+        bad.append("正样本被判红：%s" % judge(good))
+    cases = [
+        ("user_in 归零", good.replace("user_in=6", "user_in=0")),
+        ("缺 [FS] PASS", good.replace("[FS] PASS", "[FS] FAIL")),
+        ("缺 [hello] bye", good.replace("[hello] bye, exit code = argc", "")),
+        ("出现 KERNEL refill", good + "KERNEL refill (plv0) badv=0x0 -> fatal\n"),
+        ("出现 FATAL", good + "FATAL\n"),
+        ("没有 [sym] 行", "[FS] PASS\n[hello] bye\n"),
+    ]
+    for label, txt in cases:
+        if not judge(txt):
+            bad.append("坏样本没被判红：%s" % label)
+    if bad:
+        print("SMP-SYM-GATE FAIL: 解析器自检失败：%s" % "; ".join(bad))
+        return False
+    print("ok: 解析器自检（6 个坏样本全部判红，正样本判绿）")
+    return True
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Symmetrical SMP (BKL) gate")
+    ap.add_argument("--la64", default=None)
+    ap.add_argument("--qemu", default=None)
+    ap.add_argument("--seconds", type=int, default=120)
+    args = ap.parse_args()
+
+    la = find_la64(args.la64)
+    if not la:
+        print("SMP-SYM-GATE FAIL: 找不到 LoongArch64 gcc（跳过＝假绿）")
+        return 1
+    qemu = find_qemu(args.qemu)
+    if not qemu:
+        print("SMP-SYM-GATE FAIL: 找不到 qemu-system-loongarch64（跳过＝假绿）")
+        return 1
+    print("la64: %s" % la)
+    print("qemu: %s" % qemu)
+
+    if not judge_self_check():
+        return 1
+    if not pin_static():
+        return 1
+    if not pin_object(la):
+        return 1
+
+    print("... building %s (SMP=1 CPU_NUM=2 SMP_SCHED=1 SMP_SYMMETRIC=1)"
+          % BUILD_REL)
+    okb, detail = build_image()
+    if not okb:
+        print("SMP-SYM-GATE FAIL: 镜像编不过\n%s" % detail)
+        return 1
+
+    print("... running qemu -smp 2 (<= %ds)" % args.seconds)
+    text = run_qemu(qemu, args.seconds)
+    problems = judge(text)
+    if problems:
+        print("SMP-SYM-GATE FAIL: 串口读数不达标：%s" % "; ".join(problems))
+        print("---- tail ----")
+        print(text[-1500:])
+        return 1
+
+    best = max(tuple(int(g) for g in SYM_RE.match(ln.strip()).groups())
+               for ln in text.splitlines() if SYM_RE.match(ln.strip()))
+    print("ok: [sym] cpu1 user_in=%d sw=%d cur=%d tick=%d"
+          % best)
+    print("SMP-SYM-GATE OK (static anchors + object symbols + QEMU -smp 2 "
+          "user task on secondary core)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

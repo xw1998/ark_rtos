@@ -138,6 +138,25 @@ typedef struct {
                                                      * Honoured only when ARKRTOS_USE_PRIV == 1;
                                                      * the switch path writes CONTROL.nPRIV from
                                                      * it, so no task can change it for itself. */
+    #if ((ARKRTOS_USE_PAGING == 1) && (ARKRTOS_USE_SMP == 1))
+    uint8  paging_bound;                            /* 1 = 已由 arkrtos_paging_bind_task() 绑到
+                                                     * 某个地址空间；0 = 还没绑（槽位刚复用、
+                                                     * 或绑定失败回滚）。
+                                                     *
+                                                     * 为什么需要这一位：`arkrtos_paging_space_of()`
+                                                     * 用 0 表示「未绑定」，可 0 同时也是空间号 0
+                                                     * （内核恒等映射空间），两义无法区分。而
+                                                     * 装载流程是「注册（立刻进全局就绪集）→
+                                                     * 降权 → 绑空间」，中间有几微秒的窗口；
+                                                     * 对称档下另一颗核的 tick 正好能在这个窗口
+                                                     * 里把这个任务选走，于是「任务已经在窗口 VA
+                                                     * 里、窗口却按 space 0 装」——实测表现就是
+                                                     * 帧读出全零、ertn 跳 0 触发 INE 停机
+                                                     * （2026-12-07，约 1/4 命中）。
+                                                     * 有了这一位，调度器就能在消费侧拒绝切换
+                                                     * 一个「栈在 App 窗口里、但还没绑定」的任务，
+                                                     * 问题从源头消失而不必把装载流程整段加锁。 */
+    #endif
 } arkrtos_task_t;
 
 #if (ARKRTOS_USE_STACK_CHECK == 1)
@@ -157,7 +176,21 @@ extern uint32 arkrtos_idle_ticks;
 
 extern volatile uint32 arkrtos_interrupt_nest;
 extern uint32 arkrtos_kernel_tick;
+/* 当前任务号。对称调度档下它是**每核一份**：两颗核可以同时在跑不同的
+ * 任务，所以"当前任务"必须按核记，不能是一份全局变量。
+ *
+ * 为什么用宏而不是给每个调用点改成函数调用：全仓 150+ 处引用，逐处改写
+ * 一是噪音大、二是漏一处就是"在次核上读到了 CPU0 的任务"。宏让所有既有
+ * 表达式（读、写、比较）原样成立，语义自动按核解析。
+ *
+ * 默认档仍是原来那个全局变量，符号与布局逐字节不变；`&arkrtos_current_task_id`
+ * 在全仓不存在，所以宏不会破坏取址语义。 */
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+extern int32 arkrtos_current_task_id_cpu[ARKRTOS_CPU_NUM];
+#define arkrtos_current_task_id  (arkrtos_current_task_id_cpu[arkrtos_port_cpu_id()])
+#else
 extern int32  arkrtos_current_task_id;
+#endif
 #if (ARKRTOS_USE_SCHED_LOCK == 1)
 /* 调度器锁：>0 表示当前禁止任务切换（用户任务经 SVC 调用 arkrtos_sched_lock） */
 extern volatile uint32 arkrtos_sched_lock_nest;

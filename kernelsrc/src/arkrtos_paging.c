@@ -324,6 +324,12 @@ int32 arkrtos_paging_bind_task(arkrtos_task_t *p_task, uint32 space)
     }
 
     s_pg_task_space[idx] = (uint8)space;
+#if ((ARKRTOS_USE_PAGING == 1) && (ARKRTOS_USE_SMP == 1))
+    /* 「绑了」这件事必须有独立的标记，不能拿 space_of()==0 来推：0 既是
+     * 「未绑定」也是「空间 0」。详见 arkrtos_task_t::paging_bound 的注释。 */
+    p_task->paging_bound = 1u;
+#endif
+
 
     /* 绑定 = 「这个任务从此属于这个空间」。若它的栈落在 App 窗口 VA 上，
      * 注册那一刻写进去的初始帧可能落在**当时装着的**另一个空间的物理页里
@@ -345,6 +351,7 @@ int32 arkrtos_paging_bind_task(arkrtos_task_t *p_task, uint32 space)
         if(frc < 0)
         {
             s_pg_task_space[idx] = 0u;  /* 不留半绑定的状态 */
+            p_task->paging_bound = 0u;
             return -2;
         }
     }

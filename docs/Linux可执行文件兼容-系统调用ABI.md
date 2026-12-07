@@ -83,8 +83,8 @@ PLV3 空间并跳 `e_entry`（见 [MMU进程模型与ELF装载.md](MMU进程模�
 | 119 | `sched_setscheduler` | `pid`/`policy`/`sched_param*`；FIFO/RR 落 `100-priority`，OTHER/BATCH 落 `128+nice`，IDLE 落 147；`DEADLINE` 无字段承载三元组，回 `-EINVAL`（§8.17） | `getscheduler default -> 0 ok` / `getparam FIFO priority is 88 -> 88 ok` |
 | 120 | `sched_getscheduler` | 读 TCB 里的 `sched_policy`（策略跟随任务槽，不另开私表）（§8.17） | `getattr policy is DEADLINE -> 6 ok`（同一字段回读） |
 | 121 | `sched_getparam` | 由内核优先级反推：FIFO/RR 是 `100-priority`，其余策略一律 0（§8.17） | `getparam FIFO priority is 88 -> 88 ok` |
-| 122 | `sched_setaffinity` | 单核：`len >= sizeof(unsigned long)`、掩码只认 bit0 且必须置位，否则 `-EINVAL`（§8.17） | `setaffinity short len -> EINVAL -> -22 ok` |
-| 123 | `sched_getaffinity` | 同上校验后回写 1（只有 CPU0）（§8.17） | `[sched]` 段回读掩码位为 1 |
+| 122 | `sched_setaffinity` | 默认档（单核语义）：`len >= sizeof(unsigned long)`、掩码只认 bit0 且必须置位，否则 `-EINVAL`；**对称档（`ARKRTOS_USE_SMP_SYMMETRIC=1`，2026-12-07）**：掩码每一位对应一颗真实核，空掩码或含 `>= ARKRTOS_CPU_NUM` 的位回 `-EINVAL`，其余写进内核亲和性数组（`arkrtos_smp_sym_set_affinity`），目标任务正跑在不被允许的核上时由该核下一拍自迁移（§8.17 / [SMP 裁定](SMP对称调度与TLB-shootdown-设计裁定.md) §R5） | `setaffinity short len -> EINVAL -> -22 ok`；对称档另由门禁 `smp-sym` 钉「特权任务带次核位被拒」 |
+| 123 | `sched_getaffinity` | 默认档：同上校验后回写 1（只有 CPU0）；**对称档**：如实回写内核亲和性数组（没设置过的任务回「全部核允许」，不再假装只有 CPU0）（§8.17） | 默认档 `[sched]` 段回读掩码位为 1；对称档由 `smp-sym` 门禁与宿主 633 条覆盖 |
 | 124 | `sched_yield` | 把自己挪到同优先级桶尾再挂一次切换请求（桶里只有自己时是空操作）（§8.17） | `sched_yield -> 0 ok` |
 | 125 | `sched_get_priority_max` | FIFO/RR 是 99；OTHER/BATCH/IDLE/DEADLINE 是 0；未知策略 `-EINVAL`（§8.17） | 宿主 633 条里的上下界断言 |
 | 126 | `sched_get_priority_min` | FIFO/RR 是 1；其余同上（§8.17） | 同上 |
@@ -1517,7 +1517,7 @@ exit code 0`）。这条也进了判据：
   `sched_setaffinity`（122/123）只认 CPU0，PLV3 夹具无法把同组成员放过去。挡住 PLV3
   线程的第二条是次核吃不了 SVC（`la_smp_trap_c()` 对 SYS 一律判致命），**不是**地址空间：
   次核切任务前自己装空间窗口（R3）与跨核失效 + 回执（R4）都已在 QEMU `-smp 2` 实测；
-  要让次核吃 SVC 得把全局对象模型做成跨核互斥（R5 级对称调度）。仍登记在 [已知限制](已知限制.md)。
+  要让次核吃 SVC 得把全局对象模型做成跨核互斥（R5 级对称调度）。**2026-12-07 更新**：用户裁定打开 R5，对称档 `ARKRTOS_USE_SMP_SYMMETRIC`（BKL，默认关）已落地——次核从全局就绪集取任务、`la_smp_trap_c` 的 SYS 分支进同一份 `SVC_Server`、`sched_setaffinity`（122/123）扩到次核位，PLV3 线程在次核发 SVC 的通道因此打通（QEMU `-smp 2` 端到端门禁 `smp-sym`，22 次连跑 22/22 PASS；见 [SMP 裁定](SMP对称调度与TLB-shootdown-设计裁定.md) §R5）。仍未拿到的是「受害者正在次核上跑时被 `exit_group` 强杀」这条真板读数（[真机验收清单](真机验收清单.md) R-22）。仍登记在 [已知限制](已知限制.md)。
 - **`execve` 从非组长线程发起一律 `-EINVAL`（取舍，不是缺口）。** Linux 的语义是
   "`execve` 结束整组、只留调用者、tid 变成进程号"；本内核 tid 就是任务号、`exec` 不换
   任务号，做不到这一半。比"收整组却留下旧 tid"（新映像会在 `gettid() != getpid()` 的前提

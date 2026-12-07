@@ -86,8 +86,9 @@
 - [kernelsrc/include/arkrtos_shell_auth.h](#kernelsrcincludearkrtos_shell_authh)（5 项）
 - [kernelsrc/include/arkrtos_sign.h](#kernelsrcincludearkrtos_signh)（11 项）
 - [kernelsrc/include/arkrtos_smp.h](#kernelsrcincludearkrtos_smph)（12 项）
-- [kernelsrc/include/arkrtos_smp_sched.h](#kernelsrcincludearkrtos_smp_schedh)（18 项）
+- [kernelsrc/include/arkrtos_smp_sched.h](#kernelsrcincludearkrtos_smp_schedh)（19 项）
 - [kernelsrc/include/arkrtos_smp_shootdown.h](#kernelsrcincludearkrtos_smp_shootdownh)（3 项）
+- [kernelsrc/include/arkrtos_smp_symmetric.h](#kernelsrcincludearkrtos_smp_symmetrich)（23 项）
 - [kernelsrc/include/arkrtos_softbus.h](#kernelsrcincludearkrtos_softbush)（8 项）
 - [kernelsrc/include/arkrtos_softbus_line.h](#kernelsrcincludearkrtos_softbus_lineh)（10 项）
 - [kernelsrc/include/arkrtos_spin.h](#kernelsrcincludearkrtos_spinh)（10 项）
@@ -110,7 +111,7 @@
 - [kernelsrc/port/arm/cortex-m4/arkrtos_port.c](#kernelsrcportarmcortex-m4arkrtos_portc)（9 项）
 - [kernelsrc/port/arm/cortex-m7/arkrtos_port.c](#kernelsrcportarmcortex-m7arkrtos_portc)（9 项）
 - [kernelsrc/port/loongarch/la32/arkrtos_port.c](#kernelsrcportloongarchla32arkrtos_portc)（12 项）
-- [kernelsrc/port/loongarch/la64/arkrtos_port.c](#kernelsrcportloongarchla64arkrtos_portc)（121 项）
+- [kernelsrc/port/loongarch/la64/arkrtos_port.c](#kernelsrcportloongarchla64arkrtos_portc)（122 项）
 - [kernelsrc/port/riscv/rv32imac/arkrtos_port.c](#kernelsrcportriscvrv32imacarkrtos_portc)（18 项）
 - [kernelsrc/sdk/app_sdk/arkrtos_app_main.c](#kernelsrcsdkapp_sdkarkrtos_app_mainc)（1 项）
 - [kernelsrc/sdk/app_sdk/arkrtos_stdio.c](#kernelsrcsdkapp_sdkarkrtos_stdioc)（4 项）
@@ -150,8 +151,8 @@
 - [kernelsrc/src/arkrtos_mpu.c](#kernelsrcsrcarkrtos_mpuc)（1 项）
 - [kernelsrc/src/arkrtos_paging.c](#kernelsrcsrcarkrtos_pagingc)（28 项）
 - [kernelsrc/src/arkrtos_smp.c](#kernelsrcsrcarkrtos_smpc)（1 项）
-- [kernelsrc/src/arkrtos_smp_sched.c](#kernelsrcsrcarkrtos_smp_schedc)（2 项）
-- [kernelsrc/src/arkrtos_task.c](#kernelsrcsrcarkrtos_taskc)（8 项）
+- [kernelsrc/src/arkrtos_smp_sched.c](#kernelsrcsrcarkrtos_smp_schedc)（4 项）
+- [kernelsrc/src/arkrtos_task.c](#kernelsrcsrcarkrtos_taskc)（9 项）
 - [kernelsrc/src/arkrtos_tickless.c](#kernelsrcsrcarkrtos_ticklessc)（1 项）
 - [kernelsrc/src/arkrtos_vfs_lfs.c](#kernelsrcsrcarkrtos_vfs_lfsc)（3 项）
 
@@ -11151,6 +11152,20 @@ int32 arkrtos_smp_sched_cur(uint32 cpu);
 **当前在指定核上运行的任务下标**
 **返回**：-1=该核空闲（或核号非法）
 
+### `int32 arkrtos_smp_sched_sym_stat(uint32 cpu, uint32 *out);`
+
+```c
+int32 arkrtos_smp_sched_sym_stat(uint32 cpu, uint32 *out);
+```
+
+**对称档读数：次核上"用户任务真的跑起来"的证据（给 QEMU 夹具用）**
+- `cpu`：次核号（1..CPU_NUM-1；0 号核没有这条读数）
+- `out`：至少 4 个字的数组：[0] 切入 PLV3 任务的次数（>=1 即证据）、
+[1] 本核换帧次数、[2] 本核当前任务下标（0xFFFFFFFF=空闲）、
+[3] 本核节拍计数
+**返回**：0=成功；-1=out 为空 / 核号非法
+> 说明：只在 `ARKRTOS_USE_SMP_SYMMETRIC=1` 时存在；关档不声明符号。
+
 ### `uint8 arkrtos_smp_sched_owned_by_other(int32 task_idx);`
 
 ```c
@@ -11320,6 +11335,260 @@ void arkrtos_smp_sd_target_poll(void);
 **目标侧：在 IPI 处理里处理本核的请求槽（R4）**
 arkrtos_smp_ipi_handler() 在打开本开关后会调用它。幂等：
 同一个 seq 处理过一次就不再处理（ack 已经是它了）。
+
+## kernelsrc/include/arkrtos_smp_symmetric.h
+
+**对称调度的准入锁：全局内核锁（BKL，默认关）**
+本模块只提供一样东西——**所有核的内核入口共用的一把锁**。它不
+调度、不改任务表，也不假装自己让内核变成可伸缩 SMP。
+## 为什么是一把大锁，而不是逐对象的细粒度锁
+
+### `uint32 arkrtos_smp_bkl_enter(void);`
+
+```c
+uint32 arkrtos_smp_bkl_enter(void);
+```
+
+**拿内核锁（可重入：本核已持有时只加深嵌套）**
+**返回**：拿锁之后的嵌套深度（>=1）
+> 说明：只在关中断的异常上下文调用。第一次拿锁会自旋等另一颗核出内核。
+自旋是**无上限**的：另一颗核的内核临界区都是有限长的（没有睡眠、
+没有 IO 等待），所以"自旋到死"只可能出现在纪律被违反时——那时
+机器本来也已经错了，用超时兜住只会把死锁变成静默的数据竞争。
+
+### `void arkrtos_smp_bkl_leave(void);`
+
+```c
+void arkrtos_smp_bkl_leave(void);
+```
+
+**放内核锁（嵌套深度减一，减到 0 才真正释放）**
+> 说明：未持有时调用是空操作（防御性，不破坏锁状态）。
+
+### `uint32 arkrtos_smp_bkl_depth(void);`
+
+```c
+uint32 arkrtos_smp_bkl_depth(void);
+```
+
+**本核当前的嵌套深度**
+**返回**：0=本核没持有
+
+### `uint32 arkrtos_smp_bkl_held(void);`
+
+```c
+uint32 arkrtos_smp_bkl_held(void);
+```
+
+**本核是否持有**
+**返回**：1=持有，0=没持有
+
+### `uint32 arkrtos_smp_bkl_release_all(void);`
+
+```c
+uint32 arkrtos_smp_bkl_release_all(void);
+```
+
+**彻底放锁，返回放之前的深度**
+**返回**：放之前的嵌套深度（0 表示本来就没持有）
+切任务前调用：把深度存进被换下任务的 TCB，等它被恢复时再用
+arkrtos_smp_bkl_restore() 拿回同一深度。
+
+### `void arkrtos_smp_bkl_restore(uint32 depth);`
+
+```c
+void arkrtos_smp_bkl_restore(uint32 depth);
+```
+
+**把锁拿回到指定深度**
+- `depth`：arkrtos_smp_bkl_release_all() 的返回值
+> 说明：只用于恢复被换下任务的现场；depth 为 0 时是空操作。
+
+### `int32 arkrtos_smp_bkl_stat(uint32 *out);`
+
+```c
+int32 arkrtos_smp_bkl_stat(uint32 *out);
+```
+
+**读数快照（自测/串口打印用）**
+- `out`：至少 8 个字的数组，依次写：
+[0] 最外层获取次数（重入不计）  [1] 重入获取次数
+[2] 自旋轮询总数                [3] 单次自旋最大轮询数
+[4] "进来时已被占"的次数        [5] 观察到的最大嵌套深度
+[6] 当前持有者核号（0xFFFFFFFF=空闲）
+[7] 当前持有者的嵌套深度
+**返回**：0=成功；-1=out 为空
+
+### `void arkrtos_smp_sym_set_running(uint32 cpu, int32 task_id);`
+
+```c
+void arkrtos_smp_sym_set_running(uint32 cpu, int32 task_id);
+```
+
+**登记"任务 X 在这个核上跑"**
+- `cpu`：硬件核号
+- `task_id`：任务号（0 = 空闲任务）
+
+### `int32 arkrtos_smp_sym_running(uint32 cpu);`
+
+```c
+int32 arkrtos_smp_sym_running(uint32 cpu);
+```
+
+**该核当前在跑的任务号**
+**返回**：任务号；-2 = 该核没跑任何东西（尚未启动）
+
+### `int32 arkrtos_smp_sym_busy_elsewhere(int32 task_idx);`
+
+```c
+int32 arkrtos_smp_sym_busy_elsewhere(int32 task_idx);
+```
+
+**该任务是否正在**别的**核上跑**
+- `task_idx`：任务下标（0 起）
+**返回**：1 = 正在别的核上跑（本核的就绪选择必须跳过它）
+判据是"登记的运行核不是本核"，不是任务状态：一个 status=RUNNING
+的任务在 CPU0 的模型里仍然挂在就绪桶里（时间片轮转靠这个），
+所以只看 status 会把次核上正在跑的任务再挑一遍。
+
+### `void arkrtos_smp_sym_depth_store(int32 task_id, uint32 depth);`
+
+```c
+void arkrtos_smp_sym_depth_store(int32 task_id, uint32 depth);
+```
+
+**换下任务时：记下它被换下时的内核锁嵌套深度**
+- `task_id`：被换下的任务号（0 = 空闲任务）
+- `depth`：arkrtos_smp_bkl_release_all() 的返回值
+
+### `void arkrtos_smp_sym_depth_restore(int32 task_id);`
+
+```c
+void arkrtos_smp_sym_depth_restore(int32 task_id);
+```
+
+**恢复任务时：把内核锁拿回到它被换下时的深度**
+- `task_id`：即将恢复的任务号（0 = 空闲任务）
+> 说明：新任务从没存过深度，按 0 处理（拿 0 次锁）。
+
+### `void arkrtos_smp_sym_switch_out(int32 old_id);`
+
+```c
+void arkrtos_smp_sym_switch_out(int32 old_id);
+```
+
+**换下任务时的两件事：放掉内核锁、把深度记到该任务名下**
+- `old_id`：被换下的任务号（0 = 空闲任务）
+> 说明：由调度切换路径在**真正 ertn 到新帧之前**调用。此后到新任务恢复
+现场之间，本核不在内核里，另一颗核可以自由进内核。
+
+### `void arkrtos_smp_sym_switch_in(int32 task_id);`
+
+```c
+void arkrtos_smp_sym_switch_in(int32 task_id);
+```
+
+**恢复任务时的两件事：登记"本核在跑它"、把锁拿回同一深度**
+- `task_id`：即将恢复的任务号（0 = 空闲任务）
+> 说明：由端口层的 trap 出口在拿到新帧之后调用——那时本核已经回到
+"内核里"，与 entry 处的 arkrtos_smp_bkl_enter() 严格配对。
+
+### `void arkrtos_smp_sym_switch_in_task(int32 task_id);`
+
+```c
+void arkrtos_smp_sym_switch_in_task(int32 task_id);
+```
+
+**恢复任务的「就地切换路径」版本：只把任务自己的深度拿回来**
+- `task_id`：即将恢复的任务号
+> 说明：与 arkrtos_smp_sym_switch_in() 的差别只有一处：**不加入口那一层**。
+异常路径在入口已经 bkl_enter() 过、出口还会 bkl_leave()，而就地
+切换路径 ertn 之后 C 栈就没了、没有人会再 leave，两层计数口径必须
+分开，否则任务的锁深度会一次比一次深。
+
+### `int32 arkrtos_smp_sym_stat(uint32 *out);`
+
+```c
+int32 arkrtos_smp_sym_stat(uint32 *out);
+```
+
+**读数快照（自测/串口打印用）**
+- `out`：至少 4 个字的数组，依次写：登记的运行核数 / 观察到
+"别的核正在跑"的次数 / 因换任务而放锁的次数 / 恢复拿锁的次数
+**返回**：0=成功；-1=out 为空
+
+### `void arkrtos_smp_sym_go(void);`
+
+```c
+void arkrtos_smp_sym_go(void);
+```
+
+**打开调度启动门闩（只由引导核在首次激活任务后调用）**
+> 说明：幂等；重复调用不改变语义。
+
+### `int32 arkrtos_smp_sym_is_go(void);`
+
+```c
+int32 arkrtos_smp_sym_is_go(void);
+```
+
+**门闩是否已打开**
+**返回**：1=已打开（次核可以参与调度）；0=未打开
+
+### `int32 arkrtos_smp_sym_set_affinity(int32 task_idx, uint32 mask);`
+
+```c
+int32 arkrtos_smp_sym_set_affinity(int32 task_idx, uint32 mask);
+```
+
+**设置任务的 CPU 亲和性掩码**
+- `task_idx`：任务下标（0 起）
+- `mask`：允许运行的核掩码（bit i = 核 i）；空掩码或含
+>= ARKRTOS_CPU_NUM 的位一律 -1
+**返回**：0=成功；-1=下标/掩码非法
+只改掩码位，不跨核换帧：若该任务此刻正跑在一个不被允许的核上，
+给那个核置一次「亲和性自迁移」标记，由它的下一次节拍把它送回
+全局就绪集，再由允许的核接手。自迁移因此是"延后一拍生效"的，
+与 AMP 档"请求 + 轮询"同一取向。
+
+### `uint32 arkrtos_smp_sym_get_affinity(int32 task_idx);`
+
+```c
+uint32 arkrtos_smp_sym_get_affinity(int32 task_idx);
+```
+
+**读任务的 CPU 亲和性掩码**
+**返回**：掩码；下标非法时返回 0
+
+### `int32 arkrtos_smp_sym_priv_pinned(int32 task_idx);`
+
+```c
+int32 arkrtos_smp_sym_priv_pinned(int32 task_idx);
+```
+
+**该任务是否只能留在 CPU0（特权/内核态任务）**
+对称档的适用面是「非特权任务可以上多核」：非特权任务进内核只能
+走异常入口，内核入口持 BKL；而特权任务直接调内核 API，BKL 盖不到
+它们。返回 1 表示该任务被硬边界钉在 CPU0。
+**返回**：1=只能跑 CPU0；0=可以跑任一核（下标非法按 1 处理，宁严不宽）
+
+### `int32 arkrtos_smp_sym_cpu_allowed(int32 task_idx, uint32 cpu);`
+
+```c
+int32 arkrtos_smp_sym_cpu_allowed(int32 task_idx, uint32 cpu);
+```
+
+**该任务是否被允许跑在指定核上**
+**返回**：1=允许；0=不允许（下标/核号非法、或特权任务被问到非 0 号核，都算 0）
+
+### `int32 arkrtos_smp_sym_take_migrate(uint32 cpu);`
+
+```c
+int32 arkrtos_smp_sym_take_migrate(uint32 cpu);
+```
+
+**取走本核的「亲和性自迁移」标记（读后清零）**
+**返回**：1=本核当前任务必须离开（亲和性已不允许它留在这里）；0=不需要
 
 ## kernelsrc/include/arkrtos_softbus.h
 
@@ -15783,6 +16052,19 @@ la_frame_word *la_switch_inline(la_frame_word *frame) {
 > 说明：这里还有一道栈帧合法性闸门：next_sp 必须落在内核 RAM 窗内且按
 16 字节对齐，否则拒绝切换并计数（不拿野指针去 ld.d）。
 
+### `void la_switch_inline_finish(void) {`
+
+```c
+void la_switch_inline_finish(void) {
+```
+
+**就地切换在 ertn 之前的最后一步（由 arkrtos_context.S 调用）**
+就地切换路径的 C 栈在 ertn 之后就被丢弃（ERA 指向
+arkrtos_port_switch_task_inline 的返回地址），所以新任务头上
+"把内核锁拿回它被换下时的深度"必须在这里完成，不能等回到 C。
+只在真的换了帧（s_pg_commit）时调：没换人时本核仍是原任务，
+它的锁深度没动过。
+
 ### `static void la_fatal_dump(la_frame_word *frame) {`
 
 ```c
@@ -18117,6 +18399,25 @@ static int32 sms_balance_step(void) {
 **返回**：本次自动迁出的任务数
 > 说明：只在 CPU0 调用；它读 CPU0 的就绪集、改次核队列，两者都已有锁。
 
+### `static uint32 sms_sym_switch(uint32 cpu, uint32 frame) {`
+
+```c
+static uint32 sms_sym_switch(uint32 cpu, uint32 frame) {
+```
+
+**对称档的次核切换：完全复用全局调度器，只补两件本核的事**
+与 AMP 档的差别只有"选谁"：AMP 从本核小队列里选，对称档从全局
+就绪集里选（`arkrtos_sched_is_switching()` 内部走 `arkrtos_sym_pick`，
+会自动跳过"正在别的核上跑"的任务）。保存帧、改状态、换窗口、写
+PRMD 全部由 `arkrtos_sched_activate()` 那条既有路径完成——次核
+与 CPU0 走同一份实现，这是"对称"二字的实际含义。
+两件本核独有的收尾：
+1) 装窗口的计划要在换帧**之前**算好（`sms_plan_prepare`），
+因为真正的安装发生在 `arkrtos_smp_sched_prepare` 里，那时
+sp 已经切到本核静态栈；
+2) 换完之后要把内核锁拿回到目标任务被换下时的深度，并登记
+"本核在跑它"（`arkrtos_smp_sym_switch_in`）。
+
 ### `void arkrtos_smp_sched_prepare(void *frame) {`
 
 ```c
@@ -18133,6 +18434,23 @@ void arkrtos_smp_sched_prepare(void *frame) {
 装失败时把 s_win_space 复位成「没装过」并把返回码记下来 ——
 下一个用户任务在次核上必然取指失败，读数会如实报 FAIL，
 这里不假装成功。
+
+### `int32 arkrtos_smp_sched_sym_stat(uint32 cpu, uint32 *out) {`
+
+```c
+int32 arkrtos_smp_sched_sym_stat(uint32 cpu, uint32 *out) {
+```
+
+**对称档读数：次核上"用户任务真的跑起来"的证据**
+- `cpu`：核号（必须是次核；0 号核走引导核自己的统计）
+- `out`：至少 4 个字的数组，依次写：
+[0] 切入非特权（PLV3）任务的次数（只数成功换帧的那一次）
+[1] 本核换帧次数
+[2] 本核当前任务下标（0xFFFFFFFF = 空闲）
+[3] 本核节拍计数
+**返回**：0=成功；-1=out 为空 / 核号非法 / 该核没有对称调度
+> 说明：给 QEMU 夹具用。`out[0] >= 1` 是"用户任务在次核上跑过"的硬证据，
+不需要靠串口时序或日志先后去猜。
 
 ## kernelsrc/src/arkrtos_task.c
 
@@ -18192,6 +18510,21 @@ int32 arkrtos_stack_guard_check(int32 slot) {
 DMA 写穿都能让栈底被改写而保存下来的 PSP 仍在上方。
 报一次就置 reported，避免每个节拍都往故障环里塞同一条记录；
 布防位保持不清，这样切换路径仍会据此把任务摘除。
+
+### `static int32 arkrtos_sym_pick(void) {`
+
+```c
+static int32 arkrtos_sym_pick(void) {
+```
+
+**对称档的就绪选择：跳过"正在别的核上跑"的任务**
+与 arkrtos_ready_top() 是同一条两级位图查找，只多两条判据：
+1) 同优先级桶要沿环形链表走，找第一个不在别的核上跑的任务；
+不能只看桶头——桶头很可能正是次核上跑着的那一个（status 仍是
+RUNNING、仍挂在桶里，时间片轮转依赖这一点）。
+2) 整个桶都被别的核占了就继续看下一个优先级，而不是返回它。
+位图自愈的两条判据与 arkrtos_ready_top() 完全一致（组有位而组内
+无位、位有而桶头为空/越界），这里不另立一套。
 
 ### `static int32 arkrtos_sched_lock_blocks(void) {`
 

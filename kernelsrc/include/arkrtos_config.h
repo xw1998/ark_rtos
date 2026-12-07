@@ -267,6 +267,33 @@
 #error "ARKRTOS_USE_LINUX_SMP_KILL requires ARKRTOS_CPU_NUM >= 2: with one core no victim is ever on another core."
 #endif
 
+/* 对称调度（ARKRTOS_USE_SMP_SYMMETRIC）的四条依赖：
+ *   1) SMP 地基（每核状态 + 核号 + IPI）；2) 调度分核（复用次核帧切换与
+ *   窗口安装）；3) 自旋锁（BKL 就是一把跨核自旋锁；关掉 SPINLOCK 后它退化
+ *   成"只关中断"，在第二个核上完全不互斥）；4) 至少两颗核。
+ * 四条都在这里拦，因为只有本文件看得到 ARKRTOS_CPU_NUM。 */
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1) && (ARKRTOS_USE_SMP != 1)
+#error "ARKRTOS_USE_SMP_SYMMETRIC requires ARKRTOS_USE_SMP=1: it is built on per-core state and the IPI path."
+#endif
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1) && (ARKRTOS_USE_SMP_SCHED != 1)
+#error "ARKRTOS_USE_SMP_SYMMETRIC requires ARKRTOS_USE_SMP_SCHED=1: it reuses the secondary frame switch and window install."
+#endif
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1) && (ARKRTOS_USE_SPINLOCK != 1)
+#error "ARKRTOS_USE_SMP_SYMMETRIC requires ARKRTOS_USE_SPINLOCK=1: the kernel lock must be a real cross-core CAS lock."
+#endif
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1) && (ARKRTOS_CPU_NUM < 2)
+#error "ARKRTOS_USE_SMP_SYMMETRIC requires ARKRTOS_CPU_NUM >= 2: with one core there is no second kernel entry."
+#endif
+/* 第五条：特权级必须打开。BKL 只在**异常入口**上拿；非特权（PLV3）任务
+ * 进内核只能发 SVC，必然经过入口；特权任务直接调内核 API，那道锁盖不到
+ * 它们。所以对称档只让非特权任务上多核，特权任务硬钉 CPU0（见
+ * arkrtos_smp_sym_priv_pinned）。关掉 PRIV 后**所有**任务都是 PLV0，
+ * 没有一个能被安全地放到次核上 —— 那种镜像里对称档只能退化成「全钉
+ * CPU0」，不如在这里拦住，免得交付一个名不副实的开关。 */
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1) && (ARKRTOS_USE_PRIV != 1)
+#error "ARKRTOS_USE_SMP_SYMMETRIC requires ARKRTOS_USE_PRIV=1: without user mode every task is a kernel-mode task and the BKL covers none of them."
+#endif
+
 /* 跨核 TLB 失效回执（ARKRTOS_USE_SMP_TLB_SD）依赖 IPI 与第二颗核：
  * 没有目标核就没有回执的对象，没有 IPI 就没有通知通路。 */
 #if (ARKRTOS_USE_SMP_TLB_SD == 1) && (ARKRTOS_USE_SMP != 1)

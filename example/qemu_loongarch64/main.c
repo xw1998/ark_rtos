@@ -1416,6 +1416,20 @@ static void task_smp_chk(void)
 
         ARKRTOS_CONSOLE_PRINTF("[sched] r=%lu cur1=0x%08lx q=%lu sw=%lu in=%lu out=%lu t=%lu owned=%lu loops=+%lu\n", (unsigned long)(round), (unsigned long)(out[0]), (unsigned long)(out[1]), (unsigned long)(out[2]), (unsigned long)(out[3]), (unsigned long)(out[4]), (unsigned long)(out[5]), (unsigned long)(out[7]), (unsigned long)(s_w_loops - prev));
 
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+        /* 对称档：次核上「用户任务真的跑起来」的硬读数。`user_in >= 1` 才
+         * 说明有非特权任务被换到次核上执行过；夹具断这一条，不看日志时序。
+         * 其余三项是同一快照里的换帧/当前任务/节拍计数，供人读。 */
+        {
+            uint32 ss[4];
+
+            if(arkrtos_smp_sched_sym_stat(1u, ss) == 0)
+            {
+                ARKRTOS_CONSOLE_PRINTF("[sym] cpu1 user_in=%lu sw=%lu cur=%lu tick=%lu\n", (unsigned long)(ss[0]), (unsigned long)(ss[1]), (unsigned long)(ss[2]), (unsigned long)(ss[3]));
+            }
+        }
+#endif
+
         if(round == 3u)
         {
             int32 rc = arkrtos_smp_sched_task_back(s_id_w);

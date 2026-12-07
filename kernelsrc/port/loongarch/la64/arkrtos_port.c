@@ -76,6 +76,9 @@ extern void arkrtos_board_puthex(uint32 val);
 #if (ARKRTOS_USE_SMP_SCHED == 1)
 #include "arkrtos_smp_sched.h"
 #endif
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+#include "arkrtos_smp_symmetric.h"   /* BKL：所有核的内核入口共用一把锁 */
+#endif
 
 #if (ARKRTOS_USE_RTSTAT == 1)
 #include "arkrtos_rt.h"
@@ -201,7 +204,22 @@ typedef unsigned long la_frame_word;
 
 /* 是否已经在异常处理程序内部。LoongArch 进异常后没地方读「我在哪一层」，
  * 而内核需要这个判定决定「注册唤醒」还是「就地让出」。 */
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+/* 对称档下两颗核会同时进异常，"在不在异常里"必须按核记。默认档仍是原来
+ * 那个全局变量，逐位不变。 */
+static volatile uint32 s_in_trap_cpu[ARKRTOS_CPU_NUM];
+#define s_in_trap  (s_in_trap_cpu[arkrtos_port_cpu_id()])
+#else
 static volatile uint32 s_in_trap = 0u;
+#endif
+
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+/* 次核「请求一次 resched」标志：次核在**任务上下文**里要换任务时不能走
+ * 就地切换（那条路径的静态栈、窗口状态全是单核形状），改为发一次
+ * `syscall 0` 进异常，由 la_smp_trap_c 的 SYS 分支识别后直接换帧。
+ * 每核一份：一次 syscall 只可能来自本核。 */
+static volatile uint32 s_resched_trap_cpu[ARKRTOS_CPU_NUM];
+#endif
 
 /* 异常内部请求的切换：节拍处理与 SVC 处理都可能发起，由异常出口统一结算。
  * 单核 + trap 不嵌套 ⇒ 一个标志就够。 */
@@ -5798,6 +5816,25 @@ void arkrtos_port_switch_task(void)
         return;
     }
 
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+    {
+        uint32 cpu = arkrtos_port_cpu_id();
+
+        if(cpu != 0u)
+        {
+            /* 次核在任务上下文里要求换任务：绝不能用就地切换那条汇编路。
+             * 它的静态切换栈是**一份**（la_switch_stack_top）、窗口与
+             * s_pg_commit 也是单核状态，两核同时走进去就是互相踩栈。
+             * 改发一次 syscall 进本核异常入口，由 la_smp_trap_c 的 SYS
+             * 分支识别这个标志后直接换帧。代价是一次异常往返，好处是
+             * 从动态栈换到本核静态栈这件事仍然只由那条被验证过的路径做。 */
+            s_resched_trap_cpu[cpu] = 1u;
+            __asm__ volatile("syscall 0" ::: "memory");
+            return;
+        }
+    }
+#endif
+
     {
         /* 声明在 .S 里，避免 C 侧为它生成 prologue/epilogue。 */
         extern void arkrtos_port_switch_task_inline(void);
@@ -6223,6 +6260,18 @@ la_frame_word *la_switch_inline(la_frame_word *frame)
     int32 next;
     unsigned long next_sp;
 
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+    /* 就地切换是「任务上下文里直接换栈」的唯一路径，它同样会读全局就绪
+     * 位图、写任务表，所以必须与 trap 入口那道内核锁互斥——否则两颗核
+     * 会在同一个窗口里选出同一个任务。
+     *
+     * 这一层锁是**路径自己的**，不是任务的内核嵌套深度（任务上下文本来
+     * 就不算在内核里）。切走时 arkrtos_smp_sym_switch_out() 会把它一并记到
+     * 旧任务名下（switch_out 内部已经减掉了这一层，见 arkrtos_smp_symmetric.c），
+     * 所以这里不需要再补偿；恢复任务那一步用 switch_in_task（不加回入口层）。 */
+    uint32 sym_bkl_here = 0u;
+#endif
+
 #if (ARKRTOS_USE_PRIV == 1)
     /* 本任务的 PLV：activate() 会把 s_next_pplv 改成「目标任务」的值，
      * 而不切换（或切换被闸门拦下）时活在 ARM 上的仍然是本任务本身，
@@ -6232,11 +6281,22 @@ la_frame_word *la_switch_inline(la_frame_word *frame)
 
     s_swp_enter++;
 
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+    (void)arkrtos_smp_bkl_enter();
+    sym_bkl_here = 1u;
+#endif
+
     next = arkrtos_sched_is_switching();
     if(next < 0)
     {
         s_swp_exit++;
         s_pg_commit = 0u;
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+        if(sym_bkl_here != 0u)
+        {
+            arkrtos_smp_bkl_leave();
+        }
+#endif
         return frame;
     }
 
@@ -6263,6 +6323,20 @@ la_frame_word *la_switch_inline(la_frame_word *frame)
         s_swp_pos++;
     }
     s_swp_exit++;
+
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+    if(sym_bkl_here != 0u)
+    {
+        if(arkrtos_smp_bkl_depth() != 0u)
+        {
+            /* 没换人：activate 没有走到 switch_out，本路径那一层还拿着 */
+            arkrtos_smp_bkl_leave();
+        }
+        /* 换成了：switch_out 已经放掉全部并把「任务自己的深度」记给旧任务，
+         * 本路径临时那一层它已经减掉了，这里不再补偿。 */
+    }
+#endif
+
     if(next_sp != 0u)
     {
         /* 栈帧合法性闸门：任务的栈全部落在内核 RAM 窗内、且按 16 字节对齐
@@ -6305,6 +6379,24 @@ la_frame_word *la_switch_inline(la_frame_word *frame)
 #endif
     s_pg_commit = 0u;
     return frame;
+}
+
+/**
+* @brief 就地切换在 ertn 之前的最后一步（由 arkrtos_context.S 调用）
+* @details 就地切换路径的 C 栈在 ertn 之后就被丢弃（ERA 指向
+*          arkrtos_port_switch_task_inline 的返回地址），所以新任务头上
+*          "把内核锁拿回它被换下时的深度"必须在这里完成，不能等回到 C。
+*          只在真的换了帧（s_pg_commit）时调：没换人时本核仍是原任务，
+*          它的锁深度没动过。
+*/
+void la_switch_inline_finish(void)
+{
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+    if(s_pg_commit != 0u)
+    {
+        arkrtos_smp_sym_switch_in_task(arkrtos_current_task_id);
+    }
+#endif
 }
 
 /**
@@ -6737,6 +6829,13 @@ la_frame_word *la_trap_c(la_frame_word *frame)
 
     s_in_trap++;
 
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+    /* 内核入口：先拿全局内核锁。此刻硬件已经清掉 CRMD.IE（进异常时），
+     * 所以它是"关中断之上的一把跨核互斥"，不是睡眠锁。另一颗核若正在
+     * 内核里，这里自旋等它出去——它的临界区是有限长的（纪律见头文件）。 */
+    (void)arkrtos_smp_bkl_enter();
+#endif
+
     #if (ARKRTOS_USE_STACK_GUARD == 1)
     /* 本 port 的 trap 帧直接压在被中断任务的栈上：帧写下去之后立刻查一次
      * 栈底保护字，把「帧把栈吃穿」变成一条带任务号的记录，而不是稍后
@@ -6927,11 +7026,20 @@ la_frame_word *la_trap_c(la_frame_word *frame)
             {
                 s_pg_commit = 1u;
                 frame = (la_frame_word *)(unsigned long)next_sp;
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+                /* 恢复被换下的那个任务：登记"本核在跑它"并把内核锁拿回到
+                 * 它被换下时的嵌套深度（与入口的 bkl_enter 配对）。 */
+                arkrtos_smp_sym_switch_in(arkrtos_current_task_id);
+#endif
                 /* 目标帧的特权级由 la_switch_prepare 补：这里窗口还是被换下
                  * 任务的，此刻写 PRMD 会写进别人的页。 */
             }
         }
     }
+
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+    arkrtos_smp_bkl_leave();
+#endif
 
     s_in_trap--;
 
@@ -6960,30 +7068,75 @@ la_frame_word *la_smp_trap_c(la_frame_word *frame, uint32 cpu)
     uint32 estat = la_estat_read();
     uint32 ecode = (estat >> 16) & 0x3Fu;
 
+    /* 与主核 la_trap_c 同形的两件事，缺一不可：
+     * 1) s_in_trap 是每核的（对称档下宏已切到数组），不清零的后果是
+     *    arkrtos_port_switch_task() 会误判"当前在任务上下文"而走就地切换
+     *    那条只属于中断/异常之外的汇编路径；
+     * 2) 内核入口先拿全局内核锁——次核一旦能吃 SVC，两个核就会真的同时
+     *    想进内核，而内核里的全局结构仍是单核形状（见 arkrtos_smp_symmetric.h）。 */
+    s_in_trap++;
+
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+    (void)arkrtos_smp_bkl_enter();
+#endif
+
     if(ecode == LA_ESTAT_ECODE_INT)
     {
         if((estat & LA_ESTAT_IS_TIMER) != 0u)
         {
             la_ticlr_clear();
             arkrtos_smp_sched_tick(cpu);
-            return (la_frame_word *)(unsigned long)
-                   arkrtos_smp_sched_switch(cpu, (uint32)(unsigned long)frame);
+            frame = (la_frame_word *)(unsigned long)
+                    arkrtos_smp_sched_switch(cpu, (uint32)(unsigned long)frame);
+            goto la_smp_trap_out;
         }
 
         la_ipi_clear_pending();
         arkrtos_smp_ipi_handler();
-        return frame;
+        goto la_smp_trap_out;
     }
 
     if(ecode == LA_ESTAT_ECODE_SYS)
     {
-        /* 次核任务的 SYS = 配置错误（次核不许调内核 API）。 */
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+        /* 对称档：次核可以发 SVC。与主核完全同形——ERA 前进 4 字节（硬件
+         * 不会替 syscall 指令前进），再进同一份 SVC_Server，最后走同一套
+         * 出口结算。之所以能这么做，是因为进内核前后都有全局内核锁：
+         * 内核里那几千行单核逻辑面对的仍然是"任何时刻只有一个核在内核"。 */
+        frame[LA_FR_ERA] += 4u;
+
+        /* 本核在任务上下文发起的「请给我换一次」syscall（见
+         * arkrtos_port_switch_task）：不走 SVC 分派，直接进入出口结算。
+         * 标志读后必清——一次 syscall 只对应一次请求。 */
+        if(s_resched_trap_cpu[cpu] != 0u)
+        {
+            s_resched_trap_cpu[cpu] = 0u;
+        }
+        else
+        {
+            SVC_Server((void *)frame);
+        }
+
+        /* s_switch_pending 是两颗核共用的一份（内核锁保证了同一时刻只有
+         * 一个核在内核里，所以共用是安全的）；次核自己结算完必须清掉，
+         * 否则主核下一次节拍会把"别人家的待切换"当成自己的。 */
+        s_switch_pending = 0u;
+
+        /* SVC_Server 只置 s_switch_pending；真正的换帧在出口结算。这里
+         * 直接调用对称档的切换入口：它内部先问 arkrtos_sched_is_switching()，
+         * 不需要换人时原样返回本帧。 */
+        frame = (la_frame_word *)(unsigned long)
+                arkrtos_smp_sched_switch(cpu, (uint32)(unsigned long)frame);
+        goto la_smp_trap_out;
+#else
+        /* 非对称档：次核任务的 SYS = 配置错误（次核不许调内核 API）。 */
         arkrtos_port_fatal_report(estat);
         la_fatal_dump(frame);
         for(;;)
         {
             __asm__ volatile("idle 0" ::: "memory");
         }
+#endif
     }
 
     arkrtos_port_fatal_report(estat);
@@ -6992,6 +7145,16 @@ la_frame_word *la_smp_trap_c(la_frame_word *frame, uint32 cpu)
     {
         __asm__ volatile("idle 0" ::: "memory");
     }
+
+la_smp_trap_out:
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+    /* 出口放掉内核锁。入口拿、出口放，中间所有内核态动作都在锁内；
+     * 深度由 bkl_leave 自己按嵌套计数收，这里不理解层数。 */
+    arkrtos_smp_bkl_leave();
+#endif
+    s_in_trap--;
+
+    return frame;
 }
 #endif /* ARKRTOS_USE_SMP && ARKRTOS_USE_SMP_SCHED */
 

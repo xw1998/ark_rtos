@@ -1532,6 +1532,27 @@ def check_smp():
     else:
         fail("smp", txt[-260:])
 
+def check_smp_sym():
+    """对称调度（ARKRTOS_USE_SMP_SYMMETRIC，BKL 路）必须真在 QEMU `-smp 2`
+    上跑出「非特权任务被换到次核执行过」的读数。
+
+    默认档这四条开关全关，代码一个编译器都不经过 —— 与 eset / waitmulti
+    同源的假绿形态。这道检查做三件事：静态锚点（port 两进两出拿放锁、
+    换任务时的深度簿记、任务号→下标换算、config 五条 #error、默认 0）、
+    对象级符号（开档导出 BKL/运行登记，关档一个符号都没有）、真跑
+    （`[sym] cpu1 user_in >= 1` + `[FS] PASS` + `[hello] bye` + 无
+    `KERNEL refill` / `FATAL`），解析器自带坏样本自检。
+
+    边界：QEMU 只证明两核都进了内核、状态对得上；真机内存序与竞态仍未
+    验证（R5 真机验收）。BKL 不是可伸缩 SMP，内核入口串行化是设计选择。
+    """
+    r = _run_check([sys.executable, os.path.join("tools", "smp_sym_gate.py")])
+    txt = ((r.stdout or "") + (r.stderr or "")).strip()
+    if r.returncode == 0 and "SMP-SYM-GATE OK" in txt:
+        ok("smp-sym", "BKL anchors + on/off symbols + QEMU -smp 2 user task on secondary core")
+    else:
+        fail("smp-sym", txt[-300:])
+
 def check_mps2_m4():
     """MPS2-AN386（Cortex-M4）镜像要真在 QEMU 里跑出读数。
 
@@ -7067,6 +7088,7 @@ CHECK_TABLE = (
     ("waitmulti-syntax", check_waitmulti_syntax),
     ("waitq", check_waitq),
     ("smp", check_smp),
+    ("smp-sym", check_smp_sym),
     ("mps2-m4", check_mps2_m4),
     ("imx6ul-a7", check_arm_a7_probe),
     ("imx6ul-boot", check_arm_a7_boot),

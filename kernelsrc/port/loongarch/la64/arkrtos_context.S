@@ -682,6 +682,11 @@ arkrtos_port_switch_task_inline:
     bl      la_switch_prepare
     move    $s0, $a0                /* prepare 的返回值才是最终要恢复的帧 */
 
+    /* 对称档：把内核锁拿回新任务被换下时的深度。必须用独立 C 助手、且在下面
+     * 恢复 GPR 与 ertn 之前做完 —— ertn 之后本函数的 C 栈就没了（ERA 指向
+     * arkrtos_port_switch_task_inline 的调用者）。关档时它是空函数。 */
+    bl      la_switch_inline_finish
+
     /* 同 eentry：上面那段关中断只覆盖到 la_switch_prepare 为止，它的临界区
      * 退出会把 IE 恢复回来。恢复序列（写 ERA/PRMD + GPR + ertn）必须不可打断：
      * 一旦被 tick 分走，ERA 会被改写成恢复序列里的地址，ertn 反复跳回自己。
