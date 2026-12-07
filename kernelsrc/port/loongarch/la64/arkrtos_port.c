@@ -1482,7 +1482,19 @@ static const la_pg_span_t s_pg_spans[] = {
 #define ARKRTOS_PAGING_APPS_MAX     1u
 #endif
 
+#if ((ARKRTOS_USE_SMP == 1) && (ARKRTOS_USE_PRIV == 1))
+/* R5（对称调度）：**每核**「当前装进 App 窗口的空间号」。
+ * @details TLB 是每核硬件：两颗核可以同时在窗口里跑不同的地址空间。
+ *          BKL 只保证同一时刻一个核在内核里，它无法让一个核的视图替另一个
+ *          核说话 —— 次核切任务时按自己那本账装窗口，主核的 activate 也
+ *          只改自己这一格。用一个数组 + 下面这条宏，既保住所有既有读写的
+ *          写法（读出来就是本核的值），也让单核档的变量与语义逐字不变。
+ *          读 CSR.TID 不需要 TLB、不受 CRMD.DA 影响（见 arkrtos_port_cpu_id）。 */
+static uint32 s_pg_cpu_space[ARKRTOS_CPU_NUM];
+#define s_pg_app_space  (s_pg_cpu_space[arkrtos_port_cpu_id()])
+#else
 static uint32 s_pg_app_space;       /* 当前装进 App 窗口的空间号 */
+#endif
 
 /* ------------------------------------------------------------
  * ASID（U-7）：空间标签，切换只剩一次 CSR 写
@@ -2271,8 +2283,24 @@ int32 arkrtos_port_paging_install_space_window(uint32 space)
     }
 
 #if (ARKRTOS_USE_PAGING_DEMAND == 1)
-    (void)space;
-    return -4;
+    /* 按需档（2026-12-07 R5）：本核切空间 = 丢掉本核窗口里的旧翻译 +
+     * 记下本核现在属于哪个空间；条目一条都不铺，等第一次访问在本核的
+     * refill 里逐对装（与 arkrtos_port_paging_activate 的按需分支同形）。
+     *
+     * 为什么必须真的实现、不能像以前那样回 -4：对称档下任何用户任务都
+     * 可能被次核选中；拒装窗口 = 次核拿上一个空间残留的条目去翻译同一段
+     * VA，读到的是一份「合法但属于别人」的内存，或者 Entry 不在就 refill
+     * 到别的空间。实测形态：fork 出来的子进程在次核上写自己的 COW 页，
+     * 命中旧空间的只读条目 -> PME(4) -> 次核当时没有 COW 分支 -> 停机。
+     *
+     * drop 是硬要求：不 drop 的话旧空间那 256 条还匹配同一段 VA（ASID 关档
+     * 时条目长得一模一样），下一次访问根本不会 refill。 */
+    la_pg_drop_window();
+#if (ARKRTOS_USE_PAGING_ASID == 1)
+    (void)la_asid_swap(LA_PG_ASID_OF(space));
+#endif
+    s_pg_app_space = space;
+    return 0;
 #else
     {
         if(la_pg_space_ensure(space) != 0)
@@ -4270,6 +4298,34 @@ static uint32 la_sp_in_app_window(void)
             (sp <  (LA_WIN_VA + (unsigned long)ARKRTOS_QEMU_APP_SIZE))) ? 1u : 0u;
 }
 
+#if (ARKRTOS_USE_LINUX_ABI == 1) && (ARKRTOS_CPU_NUM > 1)
+/**
+* @brief 真切换之后，把本核核号写回目标任务的 rseq.cpu_id
+* @details 只在「窗口已经装成目标任务的」这一刻调用（la_switch_prepare 的
+*          窗口安装段之后）。rseq 快路径由 glibc 直接读用户内存，迁移之后
+*          不刷新它，per-CPU 变量就会被算到旧的那一核上——这是 Linux 在
+*          上下文切换时做 rseq_update_cpu_id 的同一条理由。
+*          内核任务（含 idle）不写：它们的窗口不一定是自己的，写用户内存
+*          可能落到别人的地址空间里。单核档整段不编（核号恒 0，注册值已对）。
+*/
+static void la_rseq_cpu_fixup(void)
+{
+    extern arkrtos_task_t arkrtos_task_table[];
+    extern int32 arkrtos_task_count;
+    uint32 cur = (uint32)arkrtos_current_task_id;
+
+    if((cur == 0u) || (cur > (uint32)arkrtos_task_count))
+    {
+        return;
+    }
+    if(arkrtos_task_table[cur - 1u].is_priv != 0u)
+    {
+        return;
+    }
+    arkrtos_linux_abi_rseq_cpu_update((int32)cur);
+}
+#endif
+
 /**
 * @brief 调度器换窗口：调用者自己站在窗口里时必须推迟（U-2）
 * @details 详见 arkrtos_hal.h 的声明。判据就是「我此刻的 sp 在不在窗口里」，
@@ -4409,6 +4465,12 @@ la_frame_word *la_switch_prepare(la_frame_word *new_frame, la_frame_word *old_fr
          * 自己的现场，PRMD 一个字节都不要动。 */
         return new_frame;
     }
+
+#if (ARKRTOS_USE_LINUX_ABI == 1) && (ARKRTOS_CPU_NUM > 1)
+    /* 真切换并且窗口已装成目标任务的：刷新它的 rseq.cpu_id。
+     * 必须在这里（窗口之后）而不是更早——那时窗口还是被换下任务的。 */
+    la_rseq_cpu_fixup();
+#endif
 
     /* ② 取指地址闸门：LA64 没有压缩指令，任何一条合法指令都 4 字节对齐，
      * 所以「目标帧的 ERA 不是 4 的倍数」只可能是帧内容坏了。拿这种帧 ertn
@@ -5553,45 +5615,82 @@ unsigned long arkrtos_port_svc_frame_reserve(void *p_exc_ctx, uint32 bytes)
     unsigned long sp_cur;
     unsigned long need = (unsigned long)bytes + 128UL;
     unsigned long fsp;
-    uint32 t;
+    unsigned long rstart = 0UL;
+    unsigned long rsize_u = 0UL;
+    uint32 rsize = 0u;
+    unsigned long base;
+    unsigned long usp;
+    int32 cur;
+    int32 on_user = 0;
+    la_frame_word *fr = (la_frame_word *)p_exc_ctx;
 
     /* 任务表是内核全局对象（arkrtos_cfg.h）；本文件在故障转储处已就
      * 地声明过一份，这里同样就地声明，避免为了一个越界检查调整包含层。 */
     extern arkrtos_task_t arkrtos_task_table[];
     extern int32 arkrtos_task_count;
 
-    (void)p_exc_ctx;
-
-    /* 基准必须是**当前内核 sp**，不是帧里存着的那个用户 sp。
-     * 本 port 没有独立的异常处理栈：系统调用处理链就跑在用户栈下面，
-     * 帧里的 sp 往下 LA_FR_SIZE 是 trap 帧，再往下**正是当下这条调用链
-     * 正在用的栈**。按用户 sp 算出来的位置会把自己（以及本函数调用者）
-     * 的返回地址一起盖掉——实测症状是「复制刚刚走完，PC 就变成 0」，
-     * 报 INE 致命异常，且故障帧里的通用寄存器还是复制循环的中间值。
-     * 128 字节是返回链上剩余几次调用还会往下推的余量。 */
-    __asm__ volatile("move %0, $sp" : "=r"(sp_cur));
-
-    if((sp_cur == 0UL) || (sp_cur <= need))
+    if(fr == 0)
     {
-        return 0UL;     /* 栈上连「这一帧 + 余量」都放不下 */
+        return 0UL;
     }
-    fsp = (sp_cur - need) & ~15UL;
 
-    /* 不越过当前任务栈底：越过去就是踩栈底保护字 / 别人的内存。
-     * 找不到归属（内核栈、静态栈）时不额外限制。 */
-    for(t = 0u; t < (uint32)arkrtos_task_count; t++)
+    usp = (unsigned long)fr[LA_FR_SP];
+    if((usp == 0UL) || (usp <= (unsigned long)LA_FR_SIZE))
     {
-        unsigned long bot = (unsigned long)arkrtos_task_table[t].stack_bottom;
-        unsigned long top = (unsigned long)arkrtos_task_table[t].stack_top;
+        return 0UL;
+    }
 
-        if((sp_cur >= bot) && (sp_cur < top))
-        {
-            if(fsp < (bot + 64UL))
-            {
-                return 0UL;
-            }
-            break;
-        }
+    /* 这块内存必须同时让开两样东西：
+     *
+     *  1) **trap 帧本身**。本 port 的异常入口在换到内核栈之前，就已经在被
+     *     打断的那个栈上开了一整帧（LA_FR_SIZE 字节，见 arkrtos_context.S
+     *     的 `addi.d $sp, $sp, -LA_FRAME_BYTES`），用户任务的这帧就落在它
+     *     自己的用户栈上，即 [usp - LA_FR_SIZE, usp)。信号帧若只按 usp 往下
+     *     让，就会和这帧的后半段叠上：snapshot 里被清零的固定区正好盖掉
+     *     帧的 FPR 槽，处理函数拿到的浮点寄存器全是 0（实测 -smp 2 上
+     *     `[sig] fpu reg seen in handler = 0`，而单核档因为下面的第 2 条
+     *     让得更低，从没暴露）。
+     *  2) **内核自己的返回链**。没有独立异常栈的核（引导核）跑在用户栈
+     *     下面，当前内核 sp 比帧底更低了多少，就得再让多少。判断依据是
+     *     「内核 sp 是否落在当前任务的用户数据窗口里」——用任务自己的
+     *     ram_start/ram_size，不去猜 stack_bottom：clone 出来的线程把
+     *     stack_bottom 记成 0（边界未知），拿它做包含判断会把任意内核 sp
+     *     都算成「在任务栈内」。
+     *
+     * 128 字节是返回链上剩余几次调用还会往下推的余量。 */
+    base = usp - (unsigned long)LA_FR_SIZE;
+
+    __asm__ volatile("move %0, $sp" : "=r"(sp_cur));
+    cur = arkrtos_current_task_id;
+    if((cur > 0) && (cur <= (int32)arkrtos_task_count))
+    {
+        rstart  = (unsigned long)arkrtos_task_table[cur - 1].ram_start;
+        rsize   = (uint32)arkrtos_task_table[cur - 1].ram_size;
+        rsize_u = (unsigned long)rsize;
+    }
+
+    if((rstart != 0UL) && (rsize != 0u) &&
+       (sp_cur >= rstart) && (sp_cur < (rstart + rsize_u)))
+    {
+        on_user = 1;        /* 内核正跑在用户栈上（没有独立异常栈的核） */
+    }
+
+    if((on_user != 0) && (sp_cur != 0UL) && (sp_cur < base))
+    {
+        base = sp_cur;
+    }
+
+    if(base <= need)
+    {
+        return 0UL;
+    }
+    fsp = (base - need) & ~15UL;
+
+    /* 不越过用户数据窗口下界：越过去就是踩到窗口外的内存。窗口未知
+     * （ram_size == 0）时不额外限制——未知边界不假装知道。 */
+    if((rstart != 0UL) && (rsize != 0u) && (fsp < (rstart + 64UL)))
+    {
+        return 0UL;
     }
 
     return fsp;
@@ -6471,7 +6570,8 @@ static void la_fatal_dump(la_frame_word *frame)
     arkrtos_board_puthex(s_swp_exit);
     arkrtos_board_puts(" pos=");
     arkrtos_board_puthex(s_swp_pos);
-    arkrtos_board_puts("\n switch-log (next frame new_sp cur_id st rd target-era target-sp, newest last):\n");
+    arkrtos_board_puts("\n");
+    arkrtos_board_puts(" switch-log (next frame new_sp cur_id st rd target-era target-sp, newest last):\n");
     {
         uint32 k;
 
@@ -6776,10 +6876,35 @@ void la_refill_c(void)
 int32 la_refill_demand_c(void)
 {
     unsigned long tlbrbadv = 0ul;
+    int32 rc;
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+    uint32 took = 0u;
+
+    /* 两核可以同时缺页，而 s_pg_pair_pa 与帧池是**全局**结构：没有互斥就是
+     * 两份 refill 同时改同一张表。内核锁是现成的，且 bkl_depth() 带 owner
+     * 判据 —— 内核里（copy_to_user）出缺页时本核已持锁，这里不会再拿一次，
+     * 因此不会自死锁。 */
+    if(arkrtos_smp_bkl_depth() == 0u)
+    {
+        (void)arkrtos_smp_bkl_enter();
+        took = 1u;
+    }
+#endif
 
     LA_CSRR(LA_CSR_TLBRBADV, tlbrbadv);
 
-    if(la_pg_demand_fault(tlbrbadv) != 0)
+    rc = la_pg_demand_fault(tlbrbadv);
+
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+    /* 先放锁再走原来的报错/杀任务路径：那条路径会改调度状态、打印、甚至
+     * 换帧，不该在锁里做（它自己也可能被别的核要求互斥）。 */
+    if(took != 0u)
+    {
+        arkrtos_smp_bkl_leave();
+    }
+#endif
+
+    if(rc != 0)
     {
         return 1;
     }
@@ -6810,6 +6935,109 @@ static const char *la_ecode_name(uint32 ecode)
     }
 }
 
+#if ((ARKRTOS_USE_PAGING_MPROTECT == 1) || (ARKRTOS_USE_PAGING_COW == 1))
+/**
+* @brief 写类故障（PIS/PME）的统一处置：mprotect 判据在 COW 之前
+* @param ecode   异常码（只有 2 = PIS「写无效页」与 4 = PME「写只读页」归这里管）
+* @param estat   ESTAT 原值（PLV0 致命路径打印用）
+* @param p_frame 入: 当前帧；出: 若已换成别的任务的帧则改写
+* @return 0 = 不归这里管（调用方继续走 App 故障/致命路径）
+*         1 = 已就地处置（COW 已复制 / 任务已被摘掉但帧未换），出口按原帧结算
+*         2 = 任务已被摘掉且帧已换成别的任务
+* @details **引导核与次核共用这一份判据**。次核原来没有 COW 分支，后果是
+*          fork 出来的子进程在次核上写自己的 COW 页时直接致命停机
+*          （2026-12-07 实测 estat=40000 ecode=0x4，badi 解出 st.w）。
+*          一处实现、两份入口 —— 两条 trap 路径各写一份必然慢慢分叉，
+*          而分叉出来的错误只在「任务恰好被分到另一颗核」时出现。
+*
+*          顺带纠正一处易误读的地方：LoongArch 把「写只读页」报成两种码，
+*          V=0 是 PIS(2)、V=1 且 WE=0 是 PME(4)。COW 条目是后者 ——
+*          只认 2 会把它当成越权写打进致命路径。
+*
+*          mprotect 的违规写**必须排在 COW 前面判**：只读条目上的一次写，若
+*          那是 mprotect 要的只读，交给 COW 就等于把一次明确的拒绝变成一次
+*          悄悄成功的复制。处置按 Linux 的默认动作：终止该任务（SIGSEGV 语义），
+*          **不重启** —— 重启会回到同一条违规指令上，成为无限重启。
+*
+* @note 本函数**不碰 s_pg_commit**：那是「引导核 la_switch_prepare 的交接
+*       暗号」，只有引导核的 la_trap_c 出口会消费它；次核走的是
+*       arkrtos_smp_sched_prepare 装窗口。次核若在这里置位，会在自己放锁
+*       之后被引导核的下一次出口误读成「我也换了帧」。由调用方按返回值置位。
+*/
+static int32 la_write_fault_handle(uint32 ecode, uint32 estat, la_frame_word **p_frame)
+{
+    (void)estat;
+    (void)p_frame;
+
+    /* 只认这两种码：PIL/PIF 是取指/读数故障，不归这里。 */
+    if((ecode != 2u) && (ecode != 4u))
+    {
+        return 0;
+    }
+
+#if (ARKRTOS_USE_PAGING_MPROTECT == 1)
+    if(la_pg_mprotect_hit(la_badv_read()) != 0u)
+    {
+        if(((*p_frame)[LA_FR_PRMD] & 3UL) != 0UL)
+        {
+            unsigned long next;
+
+            s_pg_mp_faults++;
+            arkrtos_board_puts("[LA64U] mprotect violation badv=");
+            arkrtos_board_puthex((uint32)la_badv_read());
+            arkrtos_board_puts(" era=");
+            arkrtos_board_puthex((uint32)(*p_frame)[LA_FR_ERA]);
+            arkrtos_board_puts(" tid=");
+            arkrtos_board_putu((uint32)arkrtos_current_task_id);
+            arkrtos_board_puts(" -> kill task\n");
+
+            next = arkrtos_cpu_fault_kill(ARKRTOS_FAULT_MEMFAULT);
+            if(next != 0u)
+            {
+                *p_frame = (la_frame_word *)(unsigned long)next;
+                return 2;
+            }
+            return 1;
+        }
+
+        /* PLV0（内核经窗口写只读页）不适用「终止任务」：那会把一次内核路径
+         * 的越权写变成「用户程序被杀死」。这里明确停机并写清楚，不装作处理过。 */
+        arkrtos_board_puts("[LA64U] mprotect violation from PLV0 badv=");
+        arkrtos_board_puthex((uint32)la_badv_read());
+        arkrtos_board_puts(" -> fatal (kernel wrote a read-only page)\n");
+        arkrtos_port_fatal_report(estat);
+        la_fatal_dump(*p_frame);
+        for(;;)
+        {
+            __asm__ volatile("idle 0" ::: "memory");
+        }
+    }
+#endif
+
+#if (ARKRTOS_USE_PAGING_COW == 1)
+    /* 写时复制：只读条目上的写先交给 COW 复制一次。PLV0 与 PLV3 都走这里 ——
+     * 内核经窗口写（copy_to_user）落在共享页上时是同一条故障，不拦就会停机。
+     * 处理成功后 ERA 没有前进，ertn 自然回到出错的那条指令。 */
+    if(la_pg_cow_fault(la_badv_read()) != 0)
+    {
+        return 1;
+    }
+#endif
+
+    return 0;
+}
+#else
+/* 两个开关都关时给一个恒 0 的空实现：调用点（两条 trap）不分档，免得多一层
+ * #if 把「谁在什么时候返回 0」的语义拆散在两处。 */
+static int32 la_write_fault_handle(uint32 ecode, uint32 estat, la_frame_word **p_frame)
+{
+    (void)ecode;
+    (void)estat;
+    (void)p_frame;
+    return 0;
+}
+#endif /* MPROTECT || COW */
+
 /**
 * @brief 异常帧的统一 C 入口
 * @param frame 当前上下文保存的帧指针（eentry 里由 s0 传入）
@@ -6835,7 +7063,6 @@ la_frame_word *la_trap_c(la_frame_word *frame)
      * 内核里，这里自旋等它出去——它的临界区是有限长的（纪律见头文件）。 */
     (void)arkrtos_smp_bkl_enter();
 #endif
-
     #if (ARKRTOS_USE_STACK_GUARD == 1)
     /* 本 port 的 trap 帧直接压在被中断任务的栈上：帧写下去之后立刻查一次
      * 栈底保护字，把「帧把栈吃穿」变成一条带任务号的记录，而不是稍后
@@ -6899,77 +7126,19 @@ la_frame_word *la_trap_c(la_frame_word *frame)
     }
     else
     {
-#if (ARKRTOS_USE_PAGING_MPROTECT == 1)
-        /* mprotect 的违规写**必须排在 COW 前面判**：只读条目上的一次写，若
-         * 那是 mprotect 要的只读，交给 COW 就等于把一次明确的拒绝变成一次
-         * 悄悄成功的复制。
-         *
-         * 处置按 Linux 的默认动作：终止该任务（SIGSEGV 语义），**不重启** ——
-         * 重启会回到同一条违规指令上，成为无限重启。fork 出来的子任务被摘掉
-         * 后父进程 wait4 照常收尸，这一点是夹具里直接断言的。
-         *
-         * PLV0（内核经窗口写只读页）不适用「终止任务」：那会把一次内核路径
-         * 的越权写变成「用户程序被杀死」。这里明确停机并写清楚，不装作处理过。 */
-        if(((ecode == 2u) || (ecode == 4u)) &&
-           (la_pg_mprotect_hit(la_badv_read()) != 0u))
-        {
-            if((frame[LA_FR_PRMD] & 3UL) != 0UL)
-            {
-                unsigned long next;
+        int32 h = la_write_fault_handle(ecode, estat, &frame);
 
-                s_pg_mp_faults++;
-                arkrtos_board_puts("[LA64U] mprotect violation badv=");
-                arkrtos_board_puthex((uint32)la_badv_read());
-                arkrtos_board_puts(" era=");
-                arkrtos_board_puthex((uint32)frame[LA_FR_ERA]);
-                arkrtos_board_puts(" tid=");
-                arkrtos_board_putu((uint32)arkrtos_current_task_id);
-                arkrtos_board_puts(" -> kill task\n");
-
-                next = arkrtos_cpu_fault_kill(ARKRTOS_FAULT_MEMFAULT);
-                if(next != 0u)
-                {
-                    frame = (la_frame_word *)(unsigned long)next;
-                    /* PRMD 由 la_switch_prepare 在装好窗口之后写（这里窗口
-                     * 还是被换下任务的）。这一次是**真的**换到了别人：
-                     * 必须置 commit，否则
-                     * la_switch_prepare 会以为「调度器把原帧交回来了」而
-                     * 不换窗口 —— fork 出来的父子任务共享同一套 VA，目标帧
-                     * 与故障帧地址往往完全相同（QEMU 实测都是 0x021fbcb0），
-                     * 于是恢复出来的还是子进程那一帧：同一条写指令再执行一次，
-                     * 又把父进程杀了。地址相等在这里什么都不说明。 */
-                    s_pg_commit = 1u;
-                }
-            }
-            else
-            {
-                arkrtos_board_puts("[LA64U] mprotect violation from PLV0 badv=");
-                arkrtos_board_puthex((uint32)la_badv_read());
-                arkrtos_board_puts(" -> fatal (kernel wrote a read-only page)\n");
-                arkrtos_port_fatal_report(estat);
-                la_fatal_dump(frame);
-                for(;;)
-                {
-                    __asm__ volatile("idle 0" ::: "memory");
-                }
-            }
-        }
-        else
-#endif
-#if (ARKRTOS_USE_PAGING_COW == 1)
-        /* 写时复制：只读条目上的写（Ecode=2 PIS）先交给 COW 复制一次。
-         * PLV0 与 PLV3 都走这里 —— 内核经窗口写（copy_to_user）落在共享
-         * 页上时是同一条故障，不拦就会停机。处理成功后落到出口结算，
-         * ERA 没有前进，ertn 自然回到出错的那条指令。 */
-        /* LoongArch 把「写只读页」报成两种码：V=0 是 PIS(2)、V=1 且 WE=0
-         * 是 PME(4)。COW 条目是后者 —— 只认 2 会把它当越权打进致命路径。 */
-        if(((ecode == 2u) || (ecode == 4u)) &&
-           (la_pg_cow_fault(la_badv_read()) != 0))
+        if(h == 2)
         {
-            /* 已复制并装好可写条目：什么都不用改，走出口。 */
+            /* 真的换到了别人：必须置 commit，否则 la_switch_prepare 会以为
+             * 「调度器把原帧交回来了」而不换窗口 —— fork 出来的父子任务共享
+             * 同一套 VA，目标帧与故障帧地址往往完全相同（QEMU 实测都是
+             * 0x021fbcb0），于是恢复出来的还是子进程那一帧：同一条写指令再
+             * 执行一次，又把父进程杀了。地址相等在这里什么都不说明。 */
+            s_pg_commit = 1u;
         }
-        else
-#endif
+
+        if(h == 0)
         {
             #if (ARKRTOS_USE_PRIV == 1)
             /* 从 PLV3 进来的非 syscall 异常 = App 越权或非法指令。
@@ -7068,6 +7237,7 @@ la_frame_word *la_smp_trap_c(la_frame_word *frame, uint32 cpu)
     uint32 estat = la_estat_read();
     uint32 ecode = (estat >> 16) & 0x3Fu;
 
+
     /* 与主核 la_trap_c 同形的两件事，缺一不可：
      * 1) s_in_trap 是每核的（对称档下宏已切到数组），不清零的后果是
      *    arkrtos_port_switch_task() 会误判"当前在任务上下文"而走就地切换
@@ -7139,6 +7309,26 @@ la_frame_word *la_smp_trap_c(la_frame_word *frame, uint32 cpu)
 #endif
     }
 
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+    /* 写类故障（COW / mprotect）：与引导核**同一份判据**。
+     * 次核原来没有这一支 —— fork 的子进程被分到次核、第一次写自己的 COW
+     * 页就直接致命停机（ecode=4 PME）。h==2 表示故障任务已被摘掉、帧已经
+     * 换成别人，这里只需把「本核记账 + 出口装窗口计划」补齐。 */
+    {
+        int32 h = la_write_fault_handle(ecode, estat, &frame);
+
+        if(h != 0)
+        {
+            if(h == 2)
+            {
+                frame = (la_frame_word *)(unsigned long)
+                        arkrtos_smp_sched_resume(cpu, (uint32)(unsigned long)frame);
+            }
+            goto la_smp_trap_out;
+        }
+    }
+#endif
+
     arkrtos_port_fatal_report(estat);
     la_fatal_dump(frame);
     for(;;)
@@ -7152,9 +7342,32 @@ la_smp_trap_out:
      * 深度由 bkl_leave 自己按嵌套计数收，这里不理解层数。 */
     arkrtos_smp_bkl_leave();
 #endif
-    s_in_trap--;
-
+    /* **这里不减 s_in_trap。** 本函数返回之后，汇编还要在「本核静态 trap
+     * 栈」上再跑一段 arkrtos_smp_sched_prepare()（装窗口 + 补 PRMD），
+     * 那一段仍然属于「异常内部」。若在这里减掉，prepare 期间的 s_in_trap
+     * 就是 0，于是：
+     *   1) arkrtos_port_exit_critical() 会把 CRMD.IE 重新打开 —— 节拍在
+     *      trap 栈上重开一帧，把 prepare 的 C 帧整块盖掉；
+     *   2) arkrtos_port_switch_task() 会误以为「当前在任务上下文」而走
+     *      就地切换那条汇编路径，把 prepare 的返回地址换掉。
+     * 实测症状：ertn 跳到 1（ecode=0x0d INE, era=1, ra=1），帧开在本核
+     * trap 栈顶端（frame+528 恰是 sp 槽）。与主核 la_trap_c 的纪律对齐：
+     * 主核从 s_in_trap++ 到 la_switch_prepare() 返回，全程都在异常内部。
+     * 归还动作在 arkrtos_port_smp_trap_leave() 里，由汇编在 prepare 之后、
+     * 换 sp 之前调用。 */
     return frame;
+}
+
+/**
+* @brief 次核异常出口：真正离开本核 trap 栈时归还 s_in_trap
+* @details 与 la_smp_trap_c() 入口的 s_in_trap++ 配对。必须由汇编在
+*          arkrtos_smp_sched_prepare() 之后、`move $sp, $s1` 之前调用 ——
+*          那之前 sp 还在本核静态 trap 栈上，之后 sp 已经是目标任务的帧
+*          （可能落在尚未安装的 App 窗口里）。详见 la_smp_trap_c 出口注释。
+*/
+void arkrtos_port_smp_trap_leave(void)
+{
+    s_in_trap--;
 }
 #endif /* ARKRTOS_USE_SMP && ARKRTOS_USE_SMP_SCHED */
 

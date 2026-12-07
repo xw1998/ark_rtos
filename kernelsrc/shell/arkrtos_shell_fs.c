@@ -1016,6 +1016,17 @@ int cmd_fs(int argc, char *argv[])
 
 
 
+#endif /* ARKRTOS_USE_FS */
+
+/* ------------------------------------------------------------
+ * 下面这一族只依赖命名空间（VFS），不依赖 littlefs 卷门面（FS）。
+ *
+ * 原先它被写在外层 `#if ARKRTOS_USE_FS` 里面，于是「开着 VFS、关着 FS」的
+ * 档（MCU 档的 ark_vm 配置就是这种：镜像是 ramfs 里的内置数组，没有 NOR/
+ * 没有 lfs 卷）拿不到 ls/cat/mount 这些命令，还会因为命令表引用了这些符号
+ * 而链接失败。VFS 自己的 API 在 FS=0 时是真实现，FS 门面只服务于「卷」，
+ * 两者不是同一件事，门控分开才对。
+ * ------------------------------------------------------------ */
 #if ARKRTOS_USE_VFS
 /* ------------------------------------------------------------
  * Linux 风格的路径命令
@@ -2067,7 +2078,6 @@ int cmd_vfs_stat(int argc, char *argv[])
     return 0;
 }
 #endif /* ARKRTOS_USE_VFS */
-#endif /* ARKRTOS_USE_FS */
 #if ARKRTOS_USE_MINIAPP
 /* 小程序：把文件系统里的一份负载按需 load 进 RAM 执行，退出/停止就把那块 RAM 还回池。
  * 它占的是「代码 + RW/ZI + 栈」整块池内存，所以运行期与 App 抢的是同一个池。*/

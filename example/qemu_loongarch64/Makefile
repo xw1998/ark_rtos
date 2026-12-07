@@ -40,7 +40,10 @@ CPP_ATEXITMAX ?= 8
 USE_ARKVM ?= 0
 ARKVM_FLAGS :=
 ifeq ($(USE_ARKVM),1)
-ARKVM_FLAGS := -DARKRTOS_USE_ARKVM=1 -DARKRTOS_ARKVM_SHELL=1
+# 0.2.1 起合并产物自带 memcpy/memset/memmove/memcmp 兜底（给没有 libc 的
+# 裸机工程用）；本示例已经有 libc_shim.c 里的同一组实现，不关掉会重复定义。
+ARKVM_FLAGS := -DARKRTOS_USE_ARKVM=1 -DARKRTOS_ARKVM_SHELL=1 \
+               -DARKVM_LIBC_SKIP_MEM=1
 endif
 
 ARCH_FLAGS := -march=loongarch64 -mabi=lp64d -mstrict-align
@@ -751,6 +754,28 @@ LXFORK_DEFS   += -DARKRTOS_APP_MAX_TASKS=$(if $(ARK_APPQ_N),$(ARK_APPQ_N),8)
 endif
 ifneq ($(ARK_DEMAND_ON),)
 LXFORK_DEFS   += -DARKRTOS_USE_PAGING_DEMAND=1
+endif
+# SMP / 对称调度 / 跨核强杀夹具段：夹具自己用这几个开关决定「跨核
+# exit_group 那段编不编」。内核开关不能从 EXTRA_CFLAGS 漏进来（见上面的
+# 警告），必须逐条镜像；CPU_NUM 也要透传，夹具用它决定「次核存在」的断言
+# 是否生效（单核档整段不编）。
+ARK_SMP_ON      := $(findstring ARKRTOS_USE_SMP=1,$(EXTRA_CFLAGS))
+ARK_SMPSCHED_ON := $(findstring ARKRTOS_USE_SMP_SCHED=1,$(EXTRA_CFLAGS))
+ARK_SYMTK_ON    := $(findstring ARKRTOS_USE_SMP_SYMMETRIC=1,$(EXTRA_CFLAGS))
+ARK_SMPKILL_ON  := $(findstring ARKRTOS_USE_LINUX_SMP_KILL=1,$(EXTRA_CFLAGS))
+ARK_CPU_N       := $(patsubst -DARKRTOS_CPU_NUM=%,%,$(filter -DARKRTOS_CPU_NUM=%,$(EXTRA_CFLAGS)))
+ifneq ($(ARK_SMP_ON),)
+LXFORK_DEFS   += -DARKRTOS_USE_SMP=1
+LXFORK_DEFS   += -DARKRTOS_CPU_NUM=$(if $(ARK_CPU_N),$(ARK_CPU_N),2)
+endif
+ifneq ($(ARK_SMPSCHED_ON),)
+LXFORK_DEFS   += -DARKRTOS_USE_SMP_SCHED=1
+endif
+ifneq ($(ARK_SYMTK_ON),)
+LXFORK_DEFS   += -DARKRTOS_USE_SMP_SYMMETRIC=1
+endif
+ifneq ($(ARK_SMPKILL_ON),)
+LXFORK_DEFS   += -DARKRTOS_USE_LINUX_SMP_KILL=1
 endif
 LXFORK_SRC    := example/qemu_loongarch64/elf/linux_fork.c
 LXFORK_ELF    := $(BUILD)/linux_fork.elf

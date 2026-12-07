@@ -364,6 +364,49 @@ int32 arkrtos_smp_sym_set_affinity(int32 task_idx, uint32 mask)
     return 0;
 }
 
+void arkrtos_smp_sym_affinity_reset(int32 task_idx)
+{
+    if((task_idx < 0) || (task_idx >= (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return;
+    }
+
+    s_affinity[task_idx] = 0u;            /* 0 = 全部核（见 get_affinity 的口径） */
+}
+
+int32 arkrtos_smp_sym_affinity_inherit(int32 child_idx, int32 parent_idx)
+{
+    if((child_idx < 0) || (child_idx >= (int32)ARKRTOS_TASK_MAX_NUM) ||
+       (parent_idx < 0) || (parent_idx >= (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return -1;
+    }
+
+    /* 父的 0 也照抄：0 的语义就是「全部核」，与子任务刚被复位成的值一致；
+     * 显式写一遍的好处是这两条路径在读数上可分（谁都没写 vs 写了 0）。 */
+    s_affinity[child_idx] = s_affinity[parent_idx];
+
+    /* 孩子出生时可能已经被另一颗核取走（注册即入就绪集）。若父的掩码
+     * 不允许它待在那颗核上，把同样的自迁移标记打上，由那颗核自己的
+     * 下一拍把它送回全局就绪集 —— 与 sched_setaffinity 走同一条路。 */
+    if(s_affinity[child_idx] != 0u)
+    {
+        uint32 cpu;
+
+        for(cpu = 0u; cpu < (uint32)ARKRTOS_CPU_NUM; cpu++)
+        {
+            /* s_run_task[] 存的是任务号 + 1 ⇒ 期望 下标 + 2。 */
+            if((s_run_task[cpu] == ((uint32)child_idx + 2u)) &&
+               ((s_affinity[child_idx] & ((uint32)1u << cpu)) == 0u))
+            {
+                s_migrate[cpu] = 1u;
+            }
+        }
+    }
+
+    return 0;
+}
+
 uint32 arkrtos_smp_sym_get_affinity(int32 task_idx)
 {
     uint32 mask;

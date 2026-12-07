@@ -457,27 +457,61 @@ la_smp_trap_entry:
     la.abs  $t2, arkrtos_smp_trap_stacks
     li.d    $t3, ARKRTOS_SMP_TRAP_STACK_SIZE
     mul.d   $t4, $t1, $t3
-    add.d   $t2, $t2, $t4
-    add.d   $sp, $t2, $t3           /* sp = 本核 trap 栈顶 */
+    add.d   $t2, $t2, $t4           /* t2 = 本核 trap 栈基址 */
+    add.d   $t5, $t2, $t3           /* t5 = 本核 trap 栈顶 */
+    /* 嵌套判定：帧本身已落在本核 trap 栈里 ⇒ 这次异常打断的正是
+     * 上一次异常的处理程序。此时**绝不能**再把 sp 重置到栈顶：否则内层这次
+     * C 调用的帧会把外层处理程序的栈区整块盖掉，外层返回后执行的是
+     * 垃圾，实测形态就是 ertn 跳到 1（INE）或 0xfffffffc（kernel refill）
+     * 停机。嵌套时沿用被打断的那个 sp（frame + 帧字节）。
+     * 判定只看地址区间：任务自有栈不可能落在这块静态数组里。 */
+    sltu    $t6, $s1, $t2
+    bnez    $t6, 1f                 /* frame < 基址：普通栈 */
+    sltu    $t6, $s1, $t5
+    beqz    $t6, 1f                 /* frame >= 栈顶：普通栈 */
+    addi.d  $sp, $s1, LA_FRAME_BYTES /* 嵌套：接着被打断的栈往下用 */
+    b       2f
+1:
+    move    $sp, $t5                /* 非嵌套：切到本核 trap 栈顶 */
+2:
+    move    $s2, $sp                /* s2 = 本次异常的 C 栈（跨两次 bl 保持）*/
     move    $a0, $s1                /* a0 = 帧 */
     move    $a1, $t1                /* a1 = 本核号（同上 CSR 0x40）*/
     bl      la_smp_trap_c
     move    $s1, $a0                /* 目标帧可能已被换成另一个任务 */
 
+    /* 与主路径同一条纪律（见 la_trap_c 返回处那段注释）：C 返回后**立即**
+     * 关中断。la_smp_trap_c 的出口会按 s_in_trap 把 CRMD.IE 打开，而从这
+     * 里到 ertn 之间，sp 先落在本核静态 trap 栈（prepare 的 C 帧）、再落到
+     * 目标帧。任何一次嵌套中断都会在同一块静态栈的栈顶重开一帧，把 prepare
+     * 的 C 帧踩掉；进入恢复序列后更会直接在目标帧上开帧、把要恢复的那一帧
+     * 整块盖掉——实测症状是 ertn 跳到 1（era=1 badv=1），或某个任务永远
+     * 不再被选中。ertn 会按 PRMD.PIE 恢复 IE，这里关掉不改变对外语义。 */
+    ori     $t1, $zero, 0x4         /* CRMD.IE 是 bit2 */
+    csrxchg $zero, $t1, 0x0
+
     /* R3：目标帧可能落在另一个 App 的页里，而「装窗口」与「补 PRMD 的
      * PPLV」都必须在新窗口下作用于新帧 —— 所以 prepare 也必须跑在本核
      * 静态栈上。R4 已把换栈提前到进 C 之前，这里是幂等再设一次（不依赖
      * 上面那段是否被编译），s1 此刻是目标帧而非 sp。 */
-    csrrd   $t1, 0x40               /* CPUID */
-    andi    $t1, $t1, 0x3ff
-    la.abs  $sp, arkrtos_smp_trap_stacks
-    li.d    $t2, ARKRTOS_SMP_TRAP_STACK_SIZE
-    mul.d   $t3, $t1, $t2
-    add.d   $sp, $sp, $t3
-    add.d   $sp, $sp, $t2
+    /* 与上面同一块本核 C 栈：嵌套时它低于外层帧，不会盖掉外层处理程序。
+     * 非嵌套时就是本核 trap 栈顶（与原来一致）。 */
+    move    $sp, $s2
     move    $a0, $s1
     bl      arkrtos_smp_sched_prepare
+    /* 归还 s_in_trap：必须在 sp 还停在本核静态 trap 栈上时做。见
+     * arkrtos_port_smp_trap_leave 与 la_smp_trap_c 出口的长注释：prepare
+     * 期间若 s_in_trap 已经归零，exit_critical 会重开 IE、switch_task 会
+     * 走就地切换，把 prepare 的 C 帧整块作废。
+     */
+    bl      arkrtos_port_smp_trap_leave
     move    $sp, $s1
+
+    /* 再关一次（理由同 la_trap_c 出口那条）：prepare 的临界区退出会把
+     * CRMD.IE 恢复成进入时的值，于是上面的关中断只覆盖了「进 prepare 之前」
+     * 这一段；恢复序列本身仍可被 tick 打断，而那时 sp 就是目标帧。 */
+    ori     $t1, $zero, 0x4
+    csrxchg $zero, $t1, 0x0
 #else
     /* 清 IPI 挂起：读 STATUS(0x1000) → 写 CLEAR(0x100C)。
      * 写 1 的位被清；不清的话 ertn 回去立刻再进一次，变成中断风暴。 */

@@ -25,6 +25,8 @@
 #include "arkrtos_audit_log.h"
 #endif
 #include "arkrtos_blk.h"
+#include "arkrtos_hal.h"           /* ARKRTOS_ENTER_CRITICAL / arkrtos_port_cpu_id */
+#include "arkrtos_smp_symmetric.h" /* ARKRTOS_SMP_KERNEL_LOCK：内核门面串行化 */
 #include "arkrtos_layout.h"    /* 默认卷三元组：布局层给，本模块不 include 分区头 */
 
 #include "lfs.h"
@@ -88,10 +90,19 @@ static struct
     uint8                  read_cache[ARKRTOS_FS_CACHE_SIZE];
     uint8                  prog_cache[ARKRTOS_FS_CACHE_SIZE];
     uint8                  lookahead[ARKRTOS_FS_LOOKAHEAD_SIZE];
-    uint8                  file_cache[ARKRTOS_FS_CACHE_SIZE];
+    /* 一次性访问（read_file / write_file / read_at / write_at / truncate）
+     * 自己的缓存。与下面流式访问的那一份**必须分开**：一份缓存在两种访问
+     * 之间共享，等于把「别人正在读写」惩罚成「我这次访问失败」——SMP 上
+     * 一个核往卷里写文件，另一个核读同一个卷就拿到 BUSY，execve 于是间歇
+     * 回 -ENOENT（实测 execve 间歇 -ENOENT）。 */
+    uint8                  oneshot_cache[ARKRTOS_FS_CACHE_SIZE];
+    /* 流式访问（open_read/open_write）自己的缓存。 */
+    uint8                  stream_cache[ARKRTOS_FS_CACHE_SIZE];
 
     uint8                  mounted;
-    int32                  last_error;
+    /* 本核最近一次错误。门面的返回值只有 0/FAIL 两种，具体原因靠这个槽；
+     * 两个核各写各的，否则 A 核刚失败、B 核一次成功就把 A 的原因冲掉了。 */
+    int32                  last_error[ARKRTOS_CPU_NUM];
 
     /* Streaming file (arkrtos_fs_open_read / arkrtos_fs_open_write): littlefs
      * needs the object to stay alive between calls, and the facade allows
@@ -106,7 +117,90 @@ static struct
      * exactly as long as the stream does. */
     struct lfs_file_config stream_cfg;
     uint8                  stream_mode;
+    /* 流正对着哪个文件。只有「动同一个文件」的入口才需要让路（见
+     * fs_path_is_streamed）：别的文件与这条流无关，不该被牵连。 */
+    char                   stream_path[ARKRTOS_FS_PATH_MAX + 1u];
 } g_fs;
+
+/* 两个卷内绝对路径是否同一个名字（本文件不用 libc 的 strcmp：
+ * 内核不带字符串库，且这里只需要"相等/不等"）。 */
+static uint8 fs_same_path(const char *a, const char *b)
+{
+    uint32 i = 0u;
+
+    if((a == 0) || (b == 0))
+    {
+        return 0u;
+    }
+
+    while((a[i] != '\0') && (a[i] == b[i]))
+    {
+        i++;
+    }
+
+    return (a[i] == b[i]) ? 1u : 0u;
+}
+
+/* 该路径上是否正开着一个流。
+ *
+ * 让路的范围必须精确到**同一个文件**：改长度、删掉、改名会让流手里的
+ * 描述块变成半真状态（它记着旧的块链），所以拒；而读别的文件、写别的
+ * 文件与这条流毫无关系，多核上更不该被它连坐——那正是 execve 间歇
+ * -ENOENT 的来源（另一个核在写无关文件，读却被判 BUSY）。 */
+static uint8 fs_path_is_streamed(const char *path)
+{
+    if(g_fs.stream_mode == ARKRTOS_FS_STREAM_NONE)
+    {
+        return 0u;
+    }
+
+    return fs_same_path(g_fs.stream_path, path);
+}
+
+/* 本核编号（越界收敛到 0：宿主用例的端口层桩恒返回 0）。 */
+static uint32 fs_cpu(void)
+{
+    uint32 c = arkrtos_port_cpu_id();
+
+    return (c < (uint32)ARKRTOS_CPU_NUM) ? c : 0u;
+}
+
+/* 本核的错误槽。读侧（arkrtos_fs_last_error 及其兄弟）与写侧必须同一个口径，
+ * 否则错误原因会被另一颗核改掉。 */
+#define FS_ERR   (g_fs.last_error[fs_cpu()])
+
+/* ------------------------------------------------------------
+ * 门面串行化
+ *
+ * littlefs 不是线程安全的，门面里的 lfs_t 与两份缓存都是**唯一**的全局状态。
+ * 单核时代靠「内核里不切任务」隐式成立；对接多核后，内核任务（示例里的
+ * 模块演示）可以在一颗核上调门面，而另一颗核正在系统调用里读同一个卷，
+ * 两边同时进 littlefs 就会互相踩。这里用内核入口那把大锁 + 关中断把整段
+ * 门面调用收成不可分的：先关本核中断（持锁期间本核不得切走），再拿 BKL
+ * （另一颗核进不来）。与 syscall 入口的既有纪律一致：BKL 只允许在关中断
+ * 的上下文里拿，持锁期间不睡眠、不阻塞（块设备是同步口）。
+ *
+ * 回退口径：宏 ARKRTOS_FS_NO_LOCK=1 时锁不参与构建，供宿主用例（单线程、
+ * 没有端口层）使用，语义不变。
+ * ------------------------------------------------------------ */
+#if defined(ARKRTOS_FS_NO_LOCK) && (ARKRTOS_FS_NO_LOCK == 1)
+static uint32 fs_enter(void) { return 0u; }
+static void   fs_exit(uint32 irq) { (void)irq; }
+#else
+static uint32 fs_enter(void)
+{
+    uint32 irq = ARKRTOS_ENTER_CRITICAL();
+
+    ARKRTOS_SMP_KERNEL_LOCK();
+    return irq;
+}
+
+static void fs_exit(uint32 irq)
+{
+    ARKRTOS_SMP_KERNEL_UNLOCK();
+    ARKRTOS_EXIT_CRITICAL(irq);
+}
+#endif
 
 /* Forward declaration: unmount drops a stream before it forgets the
  * volume, and the streaming block is written further down this file. */
@@ -114,17 +208,17 @@ static int32 fs_stream_close(void);
 
 int32 arkrtos_fs_last_error(void)
 {
-    return g_fs.last_error;
+    return FS_ERR;
 }
 
 uint8 arkrtos_fs_last_is_noent(void)
 {
-    return (g_fs.last_error == LFS_ERR_NOENT) ? 1u : 0u;
+    return (FS_ERR == LFS_ERR_NOENT) ? 1u : 0u;
 }
 
 uint8 arkrtos_fs_last_is_nospc(void)
 {
-    return (g_fs.last_error == LFS_ERR_NOSPC) ? 1u : 0u;
+    return (FS_ERR == LFS_ERR_NOSPC) ? 1u : 0u;
 }
 
 uint8 arkrtos_fs_err_is_unformatted(int32 lfs_err)
@@ -193,7 +287,7 @@ static int fs_block_read(const struct lfs_config *c, lfs_block_t block,
 
     if(block >= g_fs.block_count)
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_BLOCK;
+        FS_ERR = ARKRTOS_FS_ERR_BLOCK;
         return LFS_ERR_IO;
     }
 
@@ -201,7 +295,7 @@ static int fs_block_read(const struct lfs_config *c, lfs_block_t block,
 
     if(arkrtos_blk_read(g_fs.dev, addr, (uint8 *)buffer, (uint32)size) != 0)
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_BLOCK;
+        FS_ERR = ARKRTOS_FS_ERR_BLOCK;
         return LFS_ERR_IO;
     }
 
@@ -217,7 +311,7 @@ static int fs_block_prog(const struct lfs_config *c, lfs_block_t block,
 
     if(block >= g_fs.block_count)
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_BLOCK;
+        FS_ERR = ARKRTOS_FS_ERR_BLOCK;
         return LFS_ERR_IO;
     }
 
@@ -228,7 +322,7 @@ static int fs_block_prog(const struct lfs_config *c, lfs_block_t block,
      * refused (range, timeout) and is reported as-is. */
     if(arkrtos_blk_write(g_fs.dev, addr, (const uint8 *)buffer, (uint32)size) != 0)
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_BLOCK;
+        FS_ERR = ARKRTOS_FS_ERR_BLOCK;
         return LFS_ERR_IO;
     }
 
@@ -243,7 +337,7 @@ static int fs_block_erase(const struct lfs_config *c, lfs_block_t block)
 
     if(block >= g_fs.block_count)
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_BLOCK;
+        FS_ERR = ARKRTOS_FS_ERR_BLOCK;
         return LFS_ERR_IO;
     }
 
@@ -251,7 +345,7 @@ static int fs_block_erase(const struct lfs_config *c, lfs_block_t block)
 
     if(arkrtos_blk_erase(g_fs.dev, addr, g_fs.block_size) != 0)
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_BLOCK;
+        FS_ERR = ARKRTOS_FS_ERR_BLOCK;
         return LFS_ERR_IO;
     }
 
@@ -286,13 +380,13 @@ static int32 fs_build_config(const char *dev_name, uint32 offset, uint32 size,
 
     if(dev == 0)
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_NO_DEV;   /* no block device with that name */
+        FS_ERR = ARKRTOS_FS_ERR_NO_DEV;   /* no block device with that name */
         return ARKRTOS_FS_FAIL;
     }
 
     if(arkrtos_blk_init(dev) != 0)
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_BLOCK;
+        FS_ERR = ARKRTOS_FS_ERR_BLOCK;
         return ARKRTOS_FS_FAIL;
     }
 
@@ -307,7 +401,7 @@ static int32 fs_build_config(const char *dev_name, uint32 offset, uint32 size,
        ((offset % dev->erase_unit) != 0u) || ((size % dev->erase_unit) != 0u) ||
        ((offset + size) > dev_size))
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_ARGS;   /* volume does not fit the device */
+        FS_ERR = ARKRTOS_FS_ERR_ARGS;   /* volume does not fit the device */
         return ARKRTOS_FS_FAIL;
     }
 
@@ -336,7 +430,7 @@ static int32 fs_build_config(const char *dev_name, uint32 offset, uint32 size,
        ((cfg->cache_size % cfg->prog_size) != 0) ||
        (cfg->prog_size > cfg->block_size))
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_ARGS;   /* geometry littlefs cannot use */
+        FS_ERR = ARKRTOS_FS_ERR_ARGS;   /* geometry littlefs cannot use */
         return ARKRTOS_FS_FAIL;
     }
 
@@ -360,12 +454,12 @@ static int32 fs_mount_with(struct lfs_config *cfg)
 
     if(err != 0)
     {
-        g_fs.last_error = err;
+        FS_ERR = err;
         return ARKRTOS_FS_FAIL;
     }
 
     g_fs.mounted = 1u;
-    g_fs.last_error = 0;
+    FS_ERR = 0;
 
 #if (ARKRTOS_USE_AUDIT_LOG == 1)
     /* One record per successful mount. It lives here rather than in the
@@ -394,11 +488,11 @@ static int32 fs_mount_with(struct lfs_config *cfg)
     return 0;
 }
 
-int32 arkrtos_fs_mount(const char *dev, uint32 offset, uint32 size)
+static int32 fs_impl_mount(const char *dev, uint32 offset, uint32 size)
 {
     if(dev == 0)
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_ARGS;
+        FS_ERR = ARKRTOS_FS_ERR_ARGS;
         return ARKRTOS_FS_FAIL;
     }
 
@@ -406,7 +500,7 @@ int32 arkrtos_fs_mount(const char *dev, uint32 offset, uint32 size)
      * state; require an explicit unmount so the caller's intent is clear. */
     if(g_fs.mounted != 0u)
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_MOUNTED;   /* unmount first */
+        FS_ERR = ARKRTOS_FS_ERR_MOUNTED;   /* unmount first */
         return ARKRTOS_FS_FAIL;
     }
 
@@ -420,7 +514,7 @@ int32 arkrtos_fs_mount(const char *dev, uint32 offset, uint32 size)
     return fs_mount_with(&g_fs.cfg);
 }
 
-int32 arkrtos_fs_mount_default(void)
+static int32 fs_impl_mount_default(void)
 {
     /* Where the board's default volume lives is a layout fact, not a file
      * system fact: ask the layout layer for the (dev, offset, size) triple and
@@ -435,14 +529,14 @@ int32 arkrtos_fs_mount_default(void)
 
     if(arkrtos_layout_default_volume(&dev, &base, &size) != 0)
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_NO_VOLUME;
+        FS_ERR = ARKRTOS_FS_ERR_NO_VOLUME;
         return ARKRTOS_FS_FAIL;
     }
 
-    return arkrtos_fs_mount(dev, base, size);
+    return fs_impl_mount(dev, base, size);
 }
 
-int32 arkrtos_fs_unmount(void)
+static int32 fs_impl_unmount(void)
 {
     int err;
 
@@ -460,7 +554,7 @@ int32 arkrtos_fs_unmount(void)
 
     if(err != 0)
     {
-        g_fs.last_error = err;   /* report what littlefs said, not "failed" */
+        FS_ERR = err;   /* report what littlefs said, not "failed" */
         return ARKRTOS_FS_FAIL;
     }
 
@@ -488,7 +582,7 @@ int32 arkrtos_fs_volume(const char **dev, uint32 *offset, uint32 *size)
     return 0;
 }
 
-int32 arkrtos_fs_format(const char *dev, uint32 offset, uint32 size)
+static int32 fs_impl_format(const char *dev, uint32 offset, uint32 size)
 {
     struct lfs_config fmt_cfg;
     lfs_t              fmt_lfs;
@@ -496,7 +590,7 @@ int32 arkrtos_fs_format(const char *dev, uint32 offset, uint32 size)
 
     if(dev == 0)
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_ARGS;
+        FS_ERR = ARKRTOS_FS_ERR_ARGS;
         return ARKRTOS_FS_FAIL;
     }
 
@@ -504,7 +598,7 @@ int32 arkrtos_fs_format(const char *dev, uint32 offset, uint32 size)
      * blocks that no longer exist; unmount first. */
     if(g_fs.mounted != 0u)
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_MOUNTED;   /* unmount first */
+        FS_ERR = ARKRTOS_FS_ERR_MOUNTED;   /* unmount first */
         return ARKRTOS_FS_FAIL;
     }
 
@@ -521,14 +615,14 @@ int32 arkrtos_fs_format(const char *dev, uint32 offset, uint32 size)
 
     if(err != 0)
     {
-        g_fs.last_error = err;
+        FS_ERR = err;
         return ARKRTOS_FS_FAIL;
     }
 
     /* A freshly formatted volume is what the caller almost always wants to
      * use next, so mount it - through the normal path, which keeps the
      * g_fs state consistent whether or not this call fails. */
-    return arkrtos_fs_mount(dev, offset, size);
+    return fs_impl_mount(dev, offset, size);
 }
 
 /* ============================================================
@@ -538,20 +632,20 @@ static int32 fs_check_path(const char *path)
 {
     if((path == 0) || (path[0] != '/'))
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_ARGS;
+        FS_ERR = ARKRTOS_FS_ERR_ARGS;
         return ARKRTOS_FS_FAIL;
     }
 
     return 0;
 }
 
-int32 arkrtos_fs_stat(uint32 *total, uint32 *used)
+static int32 fs_impl_stat(uint32 *total, uint32 *used)
 {
     lfs_ssize_t blocks;
 
     if(g_fs.mounted == 0u)
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_NOT_MOUNTED;
+        FS_ERR = ARKRTOS_FS_ERR_NOT_MOUNTED;
         return ARKRTOS_FS_FAIL;
     }
 
@@ -559,7 +653,7 @@ int32 arkrtos_fs_stat(uint32 *total, uint32 *used)
 
     if(blocks < 0)
     {
-        g_fs.last_error = (int32)blocks;
+        FS_ERR = (int32)blocks;
         return ARKRTOS_FS_FAIL;
     }
 
@@ -583,7 +677,7 @@ int32 arkrtos_fs_stat(uint32 *total, uint32 *used)
  * @param is_dir receives 1 for a directory, 0 for a file (may be NULL)
  * @return 0 on success, -1 on failure (nothing mounted, bad path, not found)
  */
-int32 arkrtos_fs_stat_path(const char *path, uint32 *size, uint32 *is_dir)
+static int32 fs_impl_stat_path(const char *path, uint32 *size, uint32 *is_dir)
 {
     struct lfs_info info;
     int             err;
@@ -597,7 +691,7 @@ int32 arkrtos_fs_stat_path(const char *path, uint32 *size, uint32 *is_dir)
 
     if(err != 0)
     {
-        g_fs.last_error = err;
+        FS_ERR = err;
         return ARKRTOS_FS_FAIL;
     }
 
@@ -614,7 +708,7 @@ int32 arkrtos_fs_stat_path(const char *path, uint32 *size, uint32 *is_dir)
     return 0;
 }
 
-int32 arkrtos_fs_write_file(const char *path, const uint8 *data, uint32 len)
+static int32 fs_impl_write_file(const char *path, const uint8 *data, uint32 len)
 {
     struct lfs_file_config fcfg;
     lfs_file_t              file;
@@ -625,15 +719,15 @@ int32 arkrtos_fs_write_file(const char *path, const uint8 *data, uint32 len)
         return ARKRTOS_FS_FAIL;
     }
 
-    /* One file cache, one user at a time: see arkrtos_fs_open_read. */
-    if(g_fs.stream_mode != ARKRTOS_FS_STREAM_NONE)
+    /* 整文件写会建/截这个文件：它正被一条流打开时，流手里的块链就废了。 */
+    if(fs_path_is_streamed(path) != 0u)
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_BUSY;
+        FS_ERR = ARKRTOS_FS_ERR_BUSY;
         return ARKRTOS_FS_FAIL;
     }
 
-    fcfg.buffer = g_fs.file_cache;
-    fcfg.attrs  = 0;
+    fcfg.buffer     = g_fs.oneshot_cache;
+    fcfg.attrs      = 0;
     fcfg.attr_count = 0;
 
     err = lfs_file_opencfg(&g_fs.lfs, &file, path,
@@ -641,13 +735,13 @@ int32 arkrtos_fs_write_file(const char *path, const uint8 *data, uint32 len)
 
     if(err != 0)
     {
-        g_fs.last_error = err;
+        FS_ERR = err;
         return ARKRTOS_FS_FAIL;
     }
 
     if(lfs_file_write(&g_fs.lfs, &file, data, len) != (lfs_ssize_t)len)
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_SHORT;   /* short write */
+        FS_ERR = ARKRTOS_FS_ERR_SHORT;   /* short write */
         (void)lfs_file_close(&g_fs.lfs, &file);
         return ARKRTOS_FS_FAIL;
     }
@@ -656,14 +750,14 @@ int32 arkrtos_fs_write_file(const char *path, const uint8 *data, uint32 len)
 
     if(err != 0)
     {
-        g_fs.last_error = err;
+        FS_ERR = err;
         return ARKRTOS_FS_FAIL;
     }
 
     return 0;
 }
 
-int32 arkrtos_fs_read_file(const char *path, uint8 *buf, uint32 max, uint32 *out_len)
+static int32 fs_impl_read_file(const char *path, uint8 *buf, uint32 max, uint32 *out_len)
 {
     struct lfs_file_config fcfg;
     lfs_file_t              file;
@@ -675,22 +769,15 @@ int32 arkrtos_fs_read_file(const char *path, uint8 *buf, uint32 max, uint32 *out
         return ARKRTOS_FS_FAIL;
     }
 
-    /* A stream in flight owns the file cache: see arkrtos_fs_open_read. */
-    if(g_fs.stream_mode != ARKRTOS_FS_STREAM_NONE)
-    {
-        g_fs.last_error = ARKRTOS_FS_ERR_BUSY;
-        return ARKRTOS_FS_FAIL;
-    }
-
-    fcfg.buffer = g_fs.file_cache;
-    fcfg.attrs  = 0;
+    fcfg.buffer     = g_fs.oneshot_cache;
+    fcfg.attrs      = 0;
     fcfg.attr_count = 0;
 
     err = lfs_file_opencfg(&g_fs.lfs, &file, path, LFS_O_RDONLY, &fcfg);
 
     if(err != 0)
     {
-        g_fs.last_error = err;
+        FS_ERR = err;
         return ARKRTOS_FS_FAIL;
     }
 
@@ -698,7 +785,7 @@ int32 arkrtos_fs_read_file(const char *path, uint8 *buf, uint32 max, uint32 *out
 
     if(n < 0)
     {
-        g_fs.last_error = (int32)n;
+        FS_ERR = (int32)n;
         (void)lfs_file_close(&g_fs.lfs, &file);
         return ARKRTOS_FS_FAIL;
     }
@@ -712,7 +799,7 @@ int32 arkrtos_fs_read_file(const char *path, uint8 *buf, uint32 max, uint32 *out
 
     if(err != 0)
     {
-        g_fs.last_error = err;
+        FS_ERR = err;
         return ARKRTOS_FS_FAIL;
     }
 
@@ -742,10 +829,11 @@ static int32 fs_stream_close(void)
 
     err = lfs_file_close(&g_fs.lfs, &g_fs.stream);
     g_fs.stream_mode = ARKRTOS_FS_STREAM_NONE;
+    g_fs.stream_path[0] = '\0';
 
     if(err != 0)
     {
-        g_fs.last_error = err;
+        FS_ERR = err;
         return ARKRTOS_FS_FAIL;
     }
 
@@ -764,17 +852,17 @@ static int32 fs_stream_open(const char *path, uint32 mode, uint32 flags)
      * judgement lie. */
     if((g_fs.mounted == 0u) || (fs_check_path(path) != 0))
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_ARGS;
+        FS_ERR = ARKRTOS_FS_ERR_ARGS;
         return ARKRTOS_FS_FAIL;
     }
 
     if(g_fs.stream_mode != ARKRTOS_FS_STREAM_NONE)
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_BUSY;   /* close the other one first */
+        FS_ERR = ARKRTOS_FS_ERR_BUSY;   /* close the other one first */
         return ARKRTOS_FS_FAIL;
     }
 
-    fcfg->buffer     = g_fs.file_cache;
+    fcfg->buffer     = g_fs.stream_cache;
     fcfg->attrs      = 0;
     fcfg->attr_count = 0;
 
@@ -782,26 +870,37 @@ static int32 fs_stream_open(const char *path, uint32 mode, uint32 flags)
 
     if(err != 0)
     {
-        g_fs.last_error = err;
+        FS_ERR = err;
         return ARKRTOS_FS_FAIL;
+    }
+
+    {
+        uint32 i = 0u;
+
+        while((path[i] != '\0') && (i < (uint32)ARKRTOS_FS_PATH_MAX))
+        {
+            g_fs.stream_path[i] = path[i];
+            i++;
+        }
+        g_fs.stream_path[i] = '\0';
     }
 
     g_fs.stream_mode = (uint8)mode;
     return 0;
 }
 
-int32 arkrtos_fs_open_read(const char *path)
+static int32 fs_impl_open_read(const char *path)
 {
     return fs_stream_open(path, ARKRTOS_FS_STREAM_READ, LFS_O_RDONLY);
 }
 
-int32 arkrtos_fs_read_next(uint8 *buf, uint32 max)
+static int32 fs_impl_read_next(uint8 *buf, uint32 max)
 {
     lfs_ssize_t n;
 
     if((g_fs.stream_mode != ARKRTOS_FS_STREAM_READ) || (buf == 0) || (max == 0u))
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_ARGS;
+        FS_ERR = ARKRTOS_FS_ERR_ARGS;
         return ARKRTOS_FS_FAIL;
     }
 
@@ -809,14 +908,14 @@ int32 arkrtos_fs_read_next(uint8 *buf, uint32 max)
 
     if(n < 0)
     {
-        g_fs.last_error = (int32)n;   /* pass littlefs's own code through */
+        FS_ERR = (int32)n;   /* pass littlefs's own code through */
         return ARKRTOS_FS_FAIL;
     }
 
     return (int32)n;
 }
 
-int32 arkrtos_fs_close_read(void)
+static int32 fs_impl_close_read(void)
 {
     if(g_fs.stream_mode != ARKRTOS_FS_STREAM_READ)
     {
@@ -826,30 +925,30 @@ int32 arkrtos_fs_close_read(void)
     return fs_stream_close();
 }
 
-int32 arkrtos_fs_open_write(const char *path)
+static int32 fs_impl_open_write(const char *path)
 {
     return fs_stream_open(path, ARKRTOS_FS_STREAM_WRITE,
                           LFS_O_WRONLY | LFS_O_CREAT | LFS_O_TRUNC);
 }
 
-int32 arkrtos_fs_write_next(const uint8 *buf, uint32 len)
+static int32 fs_impl_write_next(const uint8 *buf, uint32 len)
 {
     if((g_fs.stream_mode != ARKRTOS_FS_STREAM_WRITE) || (buf == 0))
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_ARGS;
+        FS_ERR = ARKRTOS_FS_ERR_ARGS;
         return ARKRTOS_FS_FAIL;
     }
 
     if(lfs_file_write(&g_fs.lfs, &g_fs.stream, buf, len) != (lfs_ssize_t)len)
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_SHORT;
+        FS_ERR = ARKRTOS_FS_ERR_SHORT;
         return ARKRTOS_FS_FAIL;
     }
 
     return 0;
 }
 
-int32 arkrtos_fs_close_write(void)
+static int32 fs_impl_close_write(void)
 {
     if(g_fs.stream_mode != ARKRTOS_FS_STREAM_WRITE)
     {
@@ -859,7 +958,7 @@ int32 arkrtos_fs_close_write(void)
     return fs_stream_close();
 }
 
-int32 arkrtos_fs_truncate(const char *path, uint32 size)
+static int32 fs_impl_truncate(const char *path, uint32 size)
 {
     struct lfs_file_config fcfg;
     lfs_file_t              file;
@@ -867,20 +966,18 @@ int32 arkrtos_fs_truncate(const char *path, uint32 size)
 
     if((g_fs.mounted == 0u) || (fs_check_path(path) != 0))
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_ARGS;
+        FS_ERR = ARKRTOS_FS_ERR_ARGS;
         return ARKRTOS_FS_FAIL;
     }
 
-    /* One file cache, one user at a time: the truncate needs the same cache a
-     * stream would be using, and resizing a file underneath an open stream is
-     * exactly the kind of half-true state this facade refuses. */
-    if(g_fs.stream_mode != ARKRTOS_FS_STREAM_NONE)
+    /* 改这个文件的长度会让正打开着它的流记错位置，只拒同一个文件。 */
+    if(fs_path_is_streamed(path) != 0u)
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_BUSY;
+        FS_ERR = ARKRTOS_FS_ERR_BUSY;
         return ARKRTOS_FS_FAIL;
     }
 
-    fcfg.buffer     = g_fs.file_cache;
+    fcfg.buffer     = g_fs.oneshot_cache;
     fcfg.attrs      = 0;
     fcfg.attr_count = 0;
 
@@ -894,7 +991,7 @@ int32 arkrtos_fs_truncate(const char *path, uint32 size)
 
     if(err != 0)
     {
-        g_fs.last_error = err;
+        FS_ERR = err;
         return ARKRTOS_FS_FAIL;
     }
 
@@ -902,7 +999,7 @@ int32 arkrtos_fs_truncate(const char *path, uint32 size)
 
     if(err != 0)
     {
-        g_fs.last_error = err;
+        FS_ERR = err;
         (void)lfs_file_close(&g_fs.lfs, &file);
         return ARKRTOS_FS_FAIL;
     }
@@ -911,14 +1008,14 @@ int32 arkrtos_fs_truncate(const char *path, uint32 size)
 
     if(err != 0)
     {
-        g_fs.last_error = err;
+        FS_ERR = err;
         return ARKRTOS_FS_FAIL;
     }
 
     return 0;
 }
 
-int32 arkrtos_fs_remove(const char *path)
+static int32 fs_impl_remove(const char *path)
 {
     int err;
 
@@ -927,18 +1024,26 @@ int32 arkrtos_fs_remove(const char *path)
         return ARKRTOS_FS_FAIL;
     }
 
+    /* 删掉一个正被流打开的文件：流关闭时会把块链写回去，等于把刚删的
+     * 条目复活。只拒同一个文件。 */
+    if(fs_path_is_streamed(path) != 0u)
+    {
+        FS_ERR = ARKRTOS_FS_ERR_BUSY;
+        return ARKRTOS_FS_FAIL;
+    }
+
     err = lfs_remove(&g_fs.lfs, path);
 
     if(err != 0)
     {
-        g_fs.last_error = err;
+        FS_ERR = err;
         return ARKRTOS_FS_FAIL;
     }
 
     return 0;
 }
 
-int32 arkrtos_fs_mkdir(const char *path)
+static int32 fs_impl_mkdir(const char *path)
 {
     int err;
 
@@ -951,7 +1056,7 @@ int32 arkrtos_fs_mkdir(const char *path)
 
     if(err != 0)
     {
-        g_fs.last_error = err;
+        FS_ERR = err;
         return ARKRTOS_FS_FAIL;
     }
 
@@ -968,7 +1073,7 @@ int32 arkrtos_fs_mkdir(const char *path)
  * arkrtos_fs_list hands out a callback, i.e. a way to run App code from the
  * kernel, so list_names fills a caller buffer instead.
  * ============================================================ */
-int32 arkrtos_fs_read_at(const char *path, uint8 *buf, uint32 len, uint32 off,
+static int32 fs_impl_read_at(const char *path, uint8 *buf, uint32 len, uint32 off,
                       uint32 *out_len)
 {
     struct lfs_file_config fcfg;
@@ -982,14 +1087,7 @@ int32 arkrtos_fs_read_at(const char *path, uint8 *buf, uint32 len, uint32 off,
         return ARKRTOS_FS_FAIL;
     }
 
-    /* Same rule as read_file: the one file cache belongs to a stream. */
-    if(g_fs.stream_mode != ARKRTOS_FS_STREAM_NONE)
-    {
-        g_fs.last_error = ARKRTOS_FS_ERR_BUSY;
-        return ARKRTOS_FS_FAIL;
-    }
-
-    fcfg.buffer     = g_fs.file_cache;
+    fcfg.buffer     = g_fs.oneshot_cache;
     fcfg.attrs      = 0;
     fcfg.attr_count = 0;
 
@@ -997,7 +1095,7 @@ int32 arkrtos_fs_read_at(const char *path, uint8 *buf, uint32 len, uint32 off,
 
     if(err != 0)
     {
-        g_fs.last_error = err;
+        FS_ERR = err;
         return ARKRTOS_FS_FAIL;
     }
 
@@ -1005,7 +1103,7 @@ int32 arkrtos_fs_read_at(const char *path, uint8 *buf, uint32 len, uint32 off,
 
     if(pos < 0)
     {
-        g_fs.last_error = (int32)pos;
+        FS_ERR = (int32)pos;
         (void)lfs_file_close(&g_fs.lfs, &file);
         return ARKRTOS_FS_FAIL;
     }
@@ -1014,7 +1112,7 @@ int32 arkrtos_fs_read_at(const char *path, uint8 *buf, uint32 len, uint32 off,
 
     if(n < 0)
     {
-        g_fs.last_error = (int32)n;
+        FS_ERR = (int32)n;
         (void)lfs_file_close(&g_fs.lfs, &file);
         return ARKRTOS_FS_FAIL;
     }
@@ -1028,14 +1126,14 @@ int32 arkrtos_fs_read_at(const char *path, uint8 *buf, uint32 len, uint32 off,
 
     if(err != 0)
     {
-        g_fs.last_error = err;
+        FS_ERR = err;
         return ARKRTOS_FS_FAIL;
     }
 
     return 0;
 }
 
-int32 arkrtos_fs_write_at(const char *path, const uint8 *buf, uint32 len, uint32 off)
+static int32 fs_impl_write_at(const char *path, const uint8 *buf, uint32 len, uint32 off)
 {
     struct lfs_file_config fcfg;
     lfs_file_t              file;
@@ -1047,24 +1145,25 @@ int32 arkrtos_fs_write_at(const char *path, const uint8 *buf, uint32 len, uint32
      * on a code that says its own arguments are wrong. */
     if(g_fs.mounted == 0u)
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_NOT_MOUNTED;
+        FS_ERR = ARKRTOS_FS_ERR_NOT_MOUNTED;
         return ARKRTOS_FS_FAIL;
     }
 
     if((buf == 0) || (len == 0u) || (fs_check_path(path) != 0))
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_ARGS;
+        FS_ERR = ARKRTOS_FS_ERR_ARGS;
         return ARKRTOS_FS_FAIL;
     }
 
-    /* Same rule as read_at: the one file cache belongs to a stream. */
-    if(g_fs.stream_mode != ARKRTOS_FS_STREAM_NONE)
+    /* 改同一个文件的字节会让流手里的块链与长度对不上：只拒同一个文件，
+     * 写别的文件不受影响。 */
+    if(fs_path_is_streamed(path) != 0u)
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_BUSY;
+        FS_ERR = ARKRTOS_FS_ERR_BUSY;
         return ARKRTOS_FS_FAIL;
     }
 
-    fcfg.buffer     = g_fs.file_cache;
+    fcfg.buffer     = g_fs.oneshot_cache;
     fcfg.attrs      = 0;
     fcfg.attr_count = 0;
 
@@ -1074,7 +1173,7 @@ int32 arkrtos_fs_write_at(const char *path, const uint8 *buf, uint32 len, uint32
 
     if(err != 0)
     {
-        g_fs.last_error = err;
+        FS_ERR = err;
         return ARKRTOS_FS_FAIL;
     }
 
@@ -1082,7 +1181,7 @@ int32 arkrtos_fs_write_at(const char *path, const uint8 *buf, uint32 len, uint32
 
     if(pos < 0)
     {
-        g_fs.last_error = (int32)pos;
+        FS_ERR = (int32)pos;
         (void)lfs_file_close(&g_fs.lfs, &file);
         return ARKRTOS_FS_FAIL;
     }
@@ -1092,7 +1191,7 @@ int32 arkrtos_fs_write_at(const char *path, const uint8 *buf, uint32 len, uint32
      * write is reported as our own SHORT rather than borrowed from littlefs. */
     if(lfs_file_write(&g_fs.lfs, &file, buf, (lfs_size_t)len) != (lfs_ssize_t)len)
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_SHORT;
+        FS_ERR = ARKRTOS_FS_ERR_SHORT;
         (void)lfs_file_close(&g_fs.lfs, &file);
         return ARKRTOS_FS_FAIL;
     }
@@ -1101,14 +1200,14 @@ int32 arkrtos_fs_write_at(const char *path, const uint8 *buf, uint32 len, uint32
 
     if(err != 0)
     {
-        g_fs.last_error = err;
+        FS_ERR = err;
         return ARKRTOS_FS_FAIL;
     }
 
     return 0;
 }
 
-int32 arkrtos_fs_rename(const char *old_path, const char *new_path)
+static int32 fs_impl_rename(const char *old_path, const char *new_path)
 {
     int err;
 
@@ -1118,18 +1217,26 @@ int32 arkrtos_fs_rename(const char *old_path, const char *new_path)
         return ARKRTOS_FS_FAIL;
     }
 
+    /* 改名会把流脚下的名字换掉，改名到流上则会顶掉它。 */
+    if((fs_path_is_streamed(old_path) != 0u) ||
+       (fs_path_is_streamed(new_path) != 0u))
+    {
+        FS_ERR = ARKRTOS_FS_ERR_BUSY;
+        return ARKRTOS_FS_FAIL;
+    }
+
     err = lfs_rename(&g_fs.lfs, old_path, new_path);
 
     if(err != 0)
     {
-        g_fs.last_error = err;
+        FS_ERR = err;
         return ARKRTOS_FS_FAIL;
     }
 
     return 0;
 }
 
-int32 arkrtos_fs_list_names(const char *dir, char *out, uint32 out_size,
+static int32 fs_impl_list_names(const char *dir, char *out, uint32 out_size,
                          uint32 *count)
 {
     lfs_dir_t     ditem;
@@ -1140,7 +1247,7 @@ int32 arkrtos_fs_list_names(const char *dir, char *out, uint32 out_size,
 
     if((g_fs.mounted == 0u) || (out == 0) || (out_size < 2u))
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_NOT_MOUNTED;
+        FS_ERR = ARKRTOS_FS_ERR_NOT_MOUNTED;
         return ARKRTOS_FS_FAIL;
     }
 
@@ -1158,7 +1265,7 @@ int32 arkrtos_fs_list_names(const char *dir, char *out, uint32 out_size,
 
     if(err != 0)
     {
-        g_fs.last_error = err;
+        FS_ERR = err;
         return ARKRTOS_FS_FAIL;
     }
 
@@ -1171,7 +1278,7 @@ int32 arkrtos_fs_list_names(const char *dir, char *out, uint32 out_size,
 
         if(err < 0)
         {
-            g_fs.last_error = err;
+            FS_ERR = err;
             (void)lfs_dir_close(&g_fs.lfs, &ditem);
             return ARKRTOS_FS_FAIL;
         }
@@ -1205,7 +1312,7 @@ int32 arkrtos_fs_list_names(const char *dir, char *out, uint32 out_size,
 
     if(err != 0)
     {
-        g_fs.last_error = err;
+        FS_ERR = err;
         return ARKRTOS_FS_FAIL;
     }
 
@@ -1218,7 +1325,7 @@ int32 arkrtos_fs_list_names(const char *dir, char *out, uint32 out_size,
 
     return 0;
 }
-int32 arkrtos_fs_list(const char *dir, arkrtos_fs_list_cb_t cb, void *arg)
+static int32 fs_impl_list(const char *dir, arkrtos_fs_list_cb_t cb, void *arg)
 {
     lfs_dir_t ditem;
     struct lfs_info info;
@@ -1226,7 +1333,7 @@ int32 arkrtos_fs_list(const char *dir, arkrtos_fs_list_cb_t cb, void *arg)
 
     if((g_fs.mounted == 0u) || (cb == 0))
     {
-        g_fs.last_error = ARKRTOS_FS_ERR_NOT_MOUNTED;
+        FS_ERR = ARKRTOS_FS_ERR_NOT_MOUNTED;
         return ARKRTOS_FS_FAIL;
     }
 
@@ -1244,7 +1351,7 @@ int32 arkrtos_fs_list(const char *dir, arkrtos_fs_list_cb_t cb, void *arg)
 
     if(err != 0)
     {
-        g_fs.last_error = err;
+        FS_ERR = err;
         return ARKRTOS_FS_FAIL;
     }
 
@@ -1254,7 +1361,7 @@ int32 arkrtos_fs_list(const char *dir, arkrtos_fs_list_cb_t cb, void *arg)
 
         if(err < 0)
         {
-            g_fs.last_error = err;
+            FS_ERR = err;
             (void)lfs_dir_close(&g_fs.lfs, &ditem);
             return ARKRTOS_FS_FAIL;
         }
@@ -1275,11 +1382,219 @@ int32 arkrtos_fs_list(const char *dir, arkrtos_fs_list_cb_t cb, void *arg)
 
     if(err != 0)
     {
-        g_fs.last_error = err;
+        FS_ERR = err;
         return ARKRTOS_FS_FAIL;
     }
 
     return 0;
+}
+
+
+/* ============================================================
+ * 公开入口：门面串行化 + 转发
+ *
+ * 每个入口都在「关本核中断 + 跨核内核锁」里跑完整个 littlefs 操作。
+ * 锁在实现里不取：实现之间互相调用时不必重复上锁，也不会因为某个
+ * 提前返回的分支把锁带走。
+ * ============================================================ */
+int32 arkrtos_fs_mount(const char *dev, uint32 offset, uint32 size)
+{
+    uint32 irq = fs_enter();
+    int32  rc  = fs_impl_mount(dev, offset, size);
+
+    fs_exit(irq);
+    return rc;
+}
+
+int32 arkrtos_fs_mount_default(void)
+{
+    uint32 irq = fs_enter();
+    int32  rc  = fs_impl_mount_default();
+
+    fs_exit(irq);
+    return rc;
+}
+
+int32 arkrtos_fs_unmount(void)
+{
+    uint32 irq = fs_enter();
+    int32  rc  = fs_impl_unmount();
+
+    fs_exit(irq);
+    return rc;
+}
+
+int32 arkrtos_fs_format(const char *dev, uint32 offset, uint32 size)
+{
+    uint32 irq = fs_enter();
+    int32  rc  = fs_impl_format(dev, offset, size);
+
+    fs_exit(irq);
+    return rc;
+}
+
+int32 arkrtos_fs_stat(uint32 *total, uint32 *used)
+{
+    uint32 irq = fs_enter();
+    int32  rc  = fs_impl_stat(total, used);
+
+    fs_exit(irq);
+    return rc;
+}
+
+int32 arkrtos_fs_stat_path(const char *path, uint32 *size, uint32 *is_dir)
+{
+    uint32 irq = fs_enter();
+    int32  rc  = fs_impl_stat_path(path, size, is_dir);
+
+    fs_exit(irq);
+    return rc;
+}
+
+int32 arkrtos_fs_write_file(const char *path, const uint8 *data, uint32 len)
+{
+    uint32 irq = fs_enter();
+    int32  rc  = fs_impl_write_file(path, data, len);
+
+    fs_exit(irq);
+    return rc;
+}
+
+int32 arkrtos_fs_read_file(const char *path, uint8 *buf, uint32 max, uint32 *out_len)
+{
+    uint32 irq = fs_enter();
+    int32  rc  = fs_impl_read_file(path, buf, max, out_len);
+
+    fs_exit(irq);
+    return rc;
+}
+
+int32 arkrtos_fs_open_read(const char *path)
+{
+    uint32 irq = fs_enter();
+    int32  rc  = fs_impl_open_read(path);
+
+    fs_exit(irq);
+    return rc;
+}
+
+int32 arkrtos_fs_read_next(uint8 *buf, uint32 max)
+{
+    uint32 irq = fs_enter();
+    int32  rc  = fs_impl_read_next(buf, max);
+
+    fs_exit(irq);
+    return rc;
+}
+
+int32 arkrtos_fs_close_read(void)
+{
+    uint32 irq = fs_enter();
+    int32  rc  = fs_impl_close_read();
+
+    fs_exit(irq);
+    return rc;
+}
+
+int32 arkrtos_fs_open_write(const char *path)
+{
+    uint32 irq = fs_enter();
+    int32  rc  = fs_impl_open_write(path);
+
+    fs_exit(irq);
+    return rc;
+}
+
+int32 arkrtos_fs_write_next(const uint8 *buf, uint32 len)
+{
+    uint32 irq = fs_enter();
+    int32  rc  = fs_impl_write_next(buf, len);
+
+    fs_exit(irq);
+    return rc;
+}
+
+int32 arkrtos_fs_close_write(void)
+{
+    uint32 irq = fs_enter();
+    int32  rc  = fs_impl_close_write();
+
+    fs_exit(irq);
+    return rc;
+}
+
+int32 arkrtos_fs_truncate(const char *path, uint32 size)
+{
+    uint32 irq = fs_enter();
+    int32  rc  = fs_impl_truncate(path, size);
+
+    fs_exit(irq);
+    return rc;
+}
+
+int32 arkrtos_fs_remove(const char *path)
+{
+    uint32 irq = fs_enter();
+    int32  rc  = fs_impl_remove(path);
+
+    fs_exit(irq);
+    return rc;
+}
+
+int32 arkrtos_fs_mkdir(const char *path)
+{
+    uint32 irq = fs_enter();
+    int32  rc  = fs_impl_mkdir(path);
+
+    fs_exit(irq);
+    return rc;
+}
+
+int32 arkrtos_fs_read_at(const char *path, uint8 *buf, uint32 len, uint32 off,
+                      uint32 *out_len)
+{
+    uint32 irq = fs_enter();
+    int32  rc  = fs_impl_read_at(path, buf, len, off, out_len);
+
+    fs_exit(irq);
+    return rc;
+}
+
+int32 arkrtos_fs_write_at(const char *path, const uint8 *buf, uint32 len, uint32 off)
+{
+    uint32 irq = fs_enter();
+    int32  rc  = fs_impl_write_at(path, buf, len, off);
+
+    fs_exit(irq);
+    return rc;
+}
+
+int32 arkrtos_fs_rename(const char *old_path, const char *new_path)
+{
+    uint32 irq = fs_enter();
+    int32  rc  = fs_impl_rename(old_path, new_path);
+
+    fs_exit(irq);
+    return rc;
+}
+
+int32 arkrtos_fs_list_names(const char *dir, char *out, uint32 out_size,
+                           uint32 *count)
+{
+    uint32 irq = fs_enter();
+    int32  rc  = fs_impl_list_names(dir, out, out_size, count);
+
+    fs_exit(irq);
+    return rc;
+}
+
+int32 arkrtos_fs_list(const char *dir, arkrtos_fs_list_cb_t cb, void *arg)
+{
+    uint32 irq = fs_enter();
+    int32  rc  = fs_impl_list(dir, cb, arg);
+
+    fs_exit(irq);
+    return rc;
 }
 
 #else   /* ARKRTOS_USE_FS == 0 */

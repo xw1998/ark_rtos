@@ -248,7 +248,14 @@
  * 由 Kconfig 选择（config ARKRTOS_USE_ARKVM）。要求 VFS（镜像从文件系统读）。
  *
  * 隔离强度：逻辑沙箱。guest 只能碰自己的 arena（core 每次访存都查边界），
- * 但解释器与内核同地址空间 —— 不是 MPU/PMP/页表级隔离，文档里必须这么写。 */
+ * 但解释器与内核同地址空间 —— 不是 MPU/PMP/页表级隔离，文档里必须这么写。
+ *
+ * MCU 档（没有 MMU 的目标，如 Cortex-M4）另有两个构建宏，都在 Makefile 里给：
+ *   ARKVM_LIBC_SKIP_MEM=1  宿主已经提供 memcpy/memset/memmove/memcmp 时
+ *                           必须给（产物自带这四份实现，否则重复定义）；
+ *   ARKVM_NO_LINUX=1       裁掉 Linux 号表（Cortex-M3 -Os 省 2 964 B）：
+ *                           裁后 `vm run --linux` 由适配层明确拒绝，
+ *                           `vm info` 打 linux=off。 */
 #ifndef ARKRTOS_USE_ARKVM
 #define ARKRTOS_USE_ARKVM               0
 #endif

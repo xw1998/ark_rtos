@@ -3995,12 +3995,15 @@ static uint32 lx_sig_build_frame(void *p_ctx, uint32 sig, unsigned long *p_fsp)
     arkrtos_port_svc_frame_export(p_ctx,
                                   (void *)((uint8 *)s_sigframe +
                                            LX_SIGFRAME_FIX_OFF));
-
-    if(arkrtos_copy_to_user((void *)(unsigned long)fsp, s_sigframe,
-                            total) != 0)
     {
-        s_sig_pending |= lx_sig_bit(sig);
-        return 1u;
+        int32 crc = arkrtos_copy_to_user((void *)(unsigned long)fsp, s_sigframe,
+                                         total);
+
+        if(crc != 0)
+        {
+            s_sig_pending |= lx_sig_bit(sig);
+            return 1u;
+        }
     }
 
     *p_fsp = fsp;
@@ -4050,8 +4053,10 @@ static uint32 lx_sig_install(void *p_ctx, uint32 sig, lx_sigaction_t *sa,
  *
  *   1) 注册契约：flags == 0、rseq_len == 32、rseq 32 字节对齐；rseq == NULL
  *      是注销。三条与 Linux 逐条相等（Linux 也只认 32 这个长度）。
- *   2) cpu_id_start / cpu_id 的写回：本内核单核调度，两个字段恒 0。这不是
- *      编造——这台机器没有第二个 CPU 可迁移，0 就是真值。
+ *   2) cpu_id_start / cpu_id 的写回：注册时写当前核号，之后每次把这条任务
+ *      换到某核上跑（含对称档迁到次核）都由 arkrtos_linux_abi_rseq_cpu_update()
+ *      改写。单核档核号恒 0，与以前逐位相同；多核档若仍写 0，快路径就会把
+ *      per-CPU 变量算到错误的那一核上。
  *   3) rseq_cs 的中止：在**真把控制权交给别人**的点上看用户 PC 是否落在
  *      [start_ip, start_ip + post_commit_offset) 里，落在里面就把 PC 改成
  *      abort_ip 并把 rseq_cs 清零。Linux 的 rseq_ip_fixup 做的就是这件事。
@@ -4121,7 +4126,7 @@ static int32 lx_rseq(void *p_ctx)
     unsigned long area  = ARKRTOS_SVC_ARG(p_ctx, 0u);
     uint32        len   = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
     uint32        flags = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
-    uint32        zero  = 0u;
+    uint32        cpu   = (uint32)arkrtos_port_cpu_id();
     int32         slot  = lx_rseq_slot();
 
     if((flags != 0u) || (len != (uint32)LX_RSEQ_BYTES))
@@ -4141,11 +4146,13 @@ static int32 lx_rseq(void *p_ctx)
     {
         return -LX_EINVAL;
     }
-    /* cpu_id_start 与 cpu_id 一起写成 0。写不进去就明确 -EFAULT：注册成功
-     * 却让程序读到一个假 CPU 号，比当场拒绝坏得多。 */
-    if((arkrtos_copy_to_user((void *)area, &zero, 4u) != 0) ||
+    /* cpu_id_start 与 cpu_id 一起写成**当前核号**（Linux 在注册时也是这么写
+     * 的；后续每次把任务换到某核上跑，arkrtos_linux_abi_rseq_cpu_update()
+     * 会把它改成那一核）。写不进去就明确 -EFAULT：注册成功却让程序读到一个
+     * 假 CPU 号，比当场拒绝坏得多。 */
+    if((arkrtos_copy_to_user((void *)area, &cpu, 4u) != 0) ||
        (arkrtos_copy_to_user((void *)(area + (unsigned long)LX_RSEQ_OFF_CPU_ID),
-                             &zero, 4u) != 0))
+                             &cpu, 4u) != 0))
     {
         return -LX_EFAULT;
     }
@@ -4154,19 +4161,23 @@ static int32 lx_rseq(void *p_ctx)
 }
 
 /* getcpu(168)：两个 4 字节出参（任一可为 NULL）加一个 cache 参数（本层不用）。
- * 单核：CPU 号与 NUMA 节点号都是 0，与 rseq 写回的值必须一致——两处给出不同
- * 的号，程序就会在两套快/慢路径上看到两个世界。 */
+ * CPU 号必须是**本核的真实核号**，与 rseq 写回的值同一个口径——两处给出不同
+ * 的号，程序就会在两套快/慢路径上看到两个世界（glibc 的 sched_getcpu 走
+ * rseq 快路径，退回慢路径时调 getcpu，两者不一致会让 per-CPU 变量落错槽）。
+ * 单核档 arkrtos_port_cpu_id() 恒为 0，读数与以前逐位相同。NUMA 节点号仍为 0：
+ * 本内核不做 NUMA，0 就是真值。 */
 static int32 lx_getcpu(void *p_ctx)
 {
     unsigned long pcpu  = ARKRTOS_SVC_ARG(p_ctx, 0u);
     unsigned long pnode = ARKRTOS_SVC_ARG(p_ctx, 1u);
-    uint32        zero  = 0u;
+    uint32        cpu   = (uint32)arkrtos_port_cpu_id();
+    uint32        node  = 0u;
 
-    if((pcpu != 0UL) && (arkrtos_copy_to_user((void *)pcpu, &zero, 4u) != 0))
+    if((pcpu != 0UL) && (arkrtos_copy_to_user((void *)pcpu, &cpu, 4u) != 0))
     {
         return -LX_EFAULT;
     }
-    if((pnode != 0UL) && (arkrtos_copy_to_user((void *)pnode, &zero, 4u) != 0))
+    if((pnode != 0UL) && (arkrtos_copy_to_user((void *)pnode, &node, 4u) != 0))
     {
         return -LX_EFAULT;
     }
@@ -4255,6 +4266,35 @@ static uint32 lx_rseq_fixup(void *p_frame)
 
 /* port 在真正切换任务之前调用（LA64 是 la_trap_c 的出口结算处）。只在被打断
  * 的是用户态时才该调用——内核态被打断时用户 PC 不在临界区里。 */
+/* 把当前核号写回**这条任务**的 rseq.cpu_id（与 cpu_id_start）。
+ *
+ * 调用点：对称调度在"本核开始跑某任务"时调一次（arkrtos_smp_sym_switch_in /
+ * _switch_in_task），此时页表窗口已切到该任务，写用户内存是安全的。任务没注册
+ * rseq、或核号越界时什么都不做——宁可让快路径读到注册时的旧值，也不去动一块
+ * 不认识的用户内存（Linux 在这条路径上同样只认自己登记过的区域）。
+ *
+ * 为什么不在系统调用返回处写：用户态快路径在两次系统调用之间一直读这块内存，
+ * 只有"换了核"这个事件才让它失效；切换点就是唯一知道新核号的位置。 */
+void arkrtos_linux_abi_rseq_cpu_update(int32 task_id)
+{
+    uint32 cpu;
+    int32  slot;
+
+    if((task_id <= 0) || (task_id > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return;
+    }
+    slot = task_id - 1;
+    if(s_rseq_area[(uint32)slot] == 0UL)
+    {
+        return;
+    }
+    cpu = (uint32)arkrtos_port_cpu_id();
+    (void)arkrtos_copy_to_user((void *)s_rseq_area[(uint32)slot], &cpu, 4u);
+    (void)arkrtos_copy_to_user((void *)(s_rseq_area[(uint32)slot] +
+                             (unsigned long)LX_RSEQ_OFF_CPU_ID), &cpu, 4u);
+}
+
 uint32 arkrtos_linux_abi_rseq_preempt(void *p_frame)
 {
     return lx_rseq_fixup(p_frame);
@@ -9486,6 +9526,36 @@ static int32 lx_task_quiesce(int32 t)
      * 不致命 —— 后面的自旋会把真实状态看清楚，不靠返回值下结论。 */
     (void)arkrtos_smp_sched_task_back(t);
 
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+    /* 对称档：自旋期间**必须放掉全局内核锁**。
+     *
+     * 次核要把受害者从自己手上交出来，唯一途径是它自己进一次内核（节拍
+     * trap 或 IPI）——而那一步的第一件事就是拿同一把锁。握着锁等，等于
+     * 让对方永远进不来：等待一定走满上限，然后"跳过"一个本可以杀掉的
+     * 组员。实测（2026-12-07 复核）之前每一次跨核强杀都走了 skipped 那条
+     * 路，串口上是 `[lxkill] task <n> still off CPU0 after N spins; skipped`。
+     *
+     * 放锁的边界是清楚的：本函数此刻只读「受害者还在不在别的核上」，
+     * 读的是每核 cur（单字读），不碰任务表、不摘链、不改状态；真正的
+     * 摘链在调用方拿到结论之后、重新持锁再做。spin_hint 期间锁是开的，
+     * 另一颗核进内核做的任何事都不会看到"半截"的强杀。
+     *
+     * AMP 档没有这把锁（次核的交接不依赖 CPU0），按原样自旋即可。 */
+    {
+        uint32 depth = arkrtos_smp_bkl_release_all();
+
+        for(spins = 0u; spins < (uint32)LX_SMP_KILL_SPINS; spins++)
+        {
+            if(lx_task_off_cpu0(t) == 0)
+            {
+                break;
+            }
+            arkrtos_port_spin_hint();
+        }
+
+        arkrtos_smp_bkl_restore(depth);
+    }
+#else
     for(spins = 0u; spins < (uint32)LX_SMP_KILL_SPINS; spins++)
     {
         if(lx_task_off_cpu0(t) == 0)
@@ -9493,6 +9563,14 @@ static int32 lx_task_quiesce(int32 t)
             return 0;
         }
         arkrtos_port_spin_hint();
+    }
+#endif
+
+    /* 重新持锁后再读一次结论：上面那段自旋是在锁外读的，只是"等待"，
+     * 判定要回到锁内做一次干净的读。 */
+    if(lx_task_off_cpu0(t) == 0)
+    {
+        return 0;
     }
 
     s_lx_kill_skipped++;
@@ -9529,6 +9607,11 @@ static void lx_thread_group_exit(int32 code)
     uint32 n = 0u;
     uint32 i;
     uint32 k;
+#if (ARKRTOS_USE_LINUX_SMP_KILL == 1)
+    /* 本次调用的增量：计数器是全局累计值，读数要按这一组算差值。 */
+    uint32 w0 = s_lx_kill_waited;
+    uint32 k0 = s_lx_kill_skipped;
+#endif
 
     if(slot < 0)
     {
@@ -9603,6 +9686,25 @@ static void lx_thread_group_exit(int32 code)
         arkrtos_linux_abi_on_task_exit(t);
         arkrtos_task_release_resources(t);
     }
+
+#if (ARKRTOS_USE_LINUX_SMP_KILL == 1)
+    /* 正向读数：这一组到底经历了什么，只有内核自己知道。
+     *   victims = 本组除组长外的组员数
+     *   waited  = 其中真的「当时归次核、我们等了它」的个数
+     *   skipped = 等到迭代上限仍没交还、只能跳过的个数
+     * 「跨核强杀成功」的判据是 waited >= 1 && skipped == 0；只打印在
+     * 真有组员（n != 0）时，普通进程退出不会多出一行噪声。 */
+    if(n != 0u)
+    {
+        arkrtos_board_puts("[lxkill] group exit victims=");
+        arkrtos_board_putu(n);
+        arkrtos_board_puts(" waited=");
+        arkrtos_board_putu(s_lx_kill_waited - w0);
+        arkrtos_board_puts(" skipped=");
+        arkrtos_board_putu(s_lx_kill_skipped - k0);
+        arkrtos_board_puts("\n");
+    }
+#endif
 }
 #endif /* ARKRTOS_USE_LINUX_THREAD == 1 */
 
@@ -11758,8 +11860,13 @@ static int32 lx_exec_errno(int32 rc)
 */
 static int32 lx_execve(void *p_ctx)
 {
-    static char argv_buf[LX_EXEC_ARGV_BYTES];
-    static char env_buf[LX_EXEC_ENV_BYTES];
+    /* 每核一份：单核档尺寸与原来相同；多核档两条 execve 并发时，共用一份
+     * 参数暂存会把对方的 argv/envp 字符串盖掉——新映像拿到别人的参数是
+     * 静默错答案，比 -EAGAIN 坏得多（与 elf 装载暂存同一条道理）。 */
+    static char argv_buf_cpu[ARKRTOS_CPU_NUM][LX_EXEC_ARGV_BYTES];
+    static char env_buf_cpu[ARKRTOS_CPU_NUM][LX_EXEC_ENV_BYTES];
+    char  *argv_buf;
+    char  *env_buf;
     char  *argv[LX_EXEC_ARGV_MAX];
     char  *envp[LX_EXEC_ENV_MAX];
     char   path[LX_PATH_MAX];
@@ -11769,9 +11876,17 @@ static int32 lx_execve(void *p_ctx)
     unsigned long uenvp;
     uint32 used = 0u;
     uint32 env_used = 0u;
+    uint32 cpu = arkrtos_port_cpu_id();
     int32  argc = 0;
     int32  envc = 0;
     int32  rc;
+
+    if(cpu >= (uint32)ARKRTOS_CPU_NUM)
+    {
+        cpu = 0u;
+    }
+    argv_buf = argv_buf_cpu[cpu];
+    env_buf  = env_buf_cpu[cpu];
 
 #if (ARKRTOS_USE_LINUX_THREAD == 1)
     /* U-32：Linux 允许从**非组长线程**发起 execve —— 它把整组收掉、调用者
@@ -12383,8 +12498,10 @@ static int32 lx_sched_rr_get_interval(void *p_ctx)
     return 0;
 }
 
-/* sched_setaffinity(122) / getaffinity(123)。本内核只有一个 CPU：掩码里
- * 只允许 bit0，且必须给出 bit0。len 按 Linux 规则至少一个 unsigned long。 */
+/* sched_setaffinity(122) / getaffinity(123)。len 按 Linux 规则至少一个
+ * unsigned long。默认档只有 CPU0：掩码里只允许 bit0，且必须给出 bit0。
+ * 对称档（ARKRTOS_USE_SMP_SYMMETRIC=1）里每一颗真实核一位，只改内核的
+ * 亲和性数组，不跨核换帧——生效是下一拍（见 ARKRTOS_SMP§R5.5）。 */
 static int32 lx_sched_setaffinity(void *p_ctx)
 {
     int32         pid  = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);

@@ -2350,6 +2350,17 @@ config ARKRTOS_USE_ARKVM
 	  from the ark_vm repository as a single-file amalgamation
 	  (tools/amalgamate.py there regenerates it; do not edit the copy).
 
+	  MCU tier (targets without an MMU, e.g. Cortex-M4): the artifact
+	  ships its own memcpy/memset/memmove/memcmp, so a build whose host
+	  already defines them (libc_shim.c) must add
+	  -DARKVM_LIBC_SKIP_MEM=1 or the link reports duplicates.  When flash
+	  is tight, -DARKVM_NO_LINUX=1 drops the Linux syscall table (2964 B
+	  on Cortex-M3 at -Os); `vm run --linux` is then refused explicitly
+	  and `vm info` prints linux=off.  The RAM knobs
+	  (ARKRTOS_ARKVM_ARENA_BYTES / _STACK_BYTES / _IMAGE_MAX, plus the
+	  ramfs per-file cap) are documented in
+	  docs/ark_vm虚拟化应用接入.md section 13.
+
 config ARKRTOS_ARKVM_SHELL
 	bool "Shell command 'vm' (run / list / kill / stat)"
 	default y

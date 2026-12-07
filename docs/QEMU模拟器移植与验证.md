@@ -9646,6 +9646,52 @@ R3 演示在 `-smp 2` 下长期打 `[shva] result=FAIL(shared va)`（`ack=0 core
 （`main.c` 两处 `#if` 加 `(ARKRTOS_USE_PAGING_DEMAND != 1)`）**整段按档编掉**；按需档全量演示另有
 0 FATAL 读数（`[linux]` / `[fork]` / `[sig]` / `[rseq]` 等全 PASS）。
 
+#### 9.13.10 补（2026-12-07）：次核 trap 栈不可重入 —— fork 段 `ecode=0x04` / `0x0d` 低频停机的根因
+
+`-smp 2` 的 SMP 档里，fork 演示长期有约 2/3 的概率在
+`[fork] clone for blocking writer > 0 -> 1 ok` 之后、`[LA64U] pg cow copy idx=16 ref=2` 处停机：
+
+```
+[DIAG] nested-trap depth=1 ecode=0x00000004 era=0x00227694 sp=0x00437460 frame=0x00437250
+[Ark RTOS] FATAL: estat=40800 ecode=0x00000004 era=227694 badv=2020410 badi=29c06085 crmd=8
+[LA64U] KERNEL refill (plv0) badv=0xffffffff era=0xfffffffc -> fatal
+```
+
+`ecode=0x04` 是 PME（页修改），`era=0xfffffffc` 说明「恢复出来的那个上下文」的入口是垃圾——不是缺页本身
+致命，而是**外层被异常打断后恢复出来的现场被写坏了**。`0x00227694` 经 `nm` 定位是
+`arkrtos_paging_user_copy()`；帧地址换算自洽：`0x00437460 - 528 = 0x00437250`（FPU 档 `LA_FRAME_BYTES = 528`），
+且两者都落在 CPU1 的 trap 栈区间 `[0x00435880, 0x00437880)` 内——**同一次异常里又进了一次异常**。
+
+**根因：次核静态 trap 栈不可重入。** 次核异常入口 `la_smp_trap_entry` 原先每次进来都无条件
+`add.d $sp, $t2, $t3`（切到本核 trap 栈顶）。而 SVC 处理链里的 `arkrtos_paging_user_copy()` 就在这块
+trap 栈上执行，它写 COW 页触发 PME ⇒ **同一次异常内再进一次异常**；内层 C 帧（`la_smp_trap_c` 及其
+下层）把外层处理程序的帧整块覆盖。外层恢复时寄存器全被内层改写，`ertn` 跳到垃圾地址（`badv=0xffffffff`
+即 `-1` 作为帧指针；`era=0xfffffffc`）。主核没有这个缺口：主核 `eentry` 在**被打断的那条栈上就地开帧**
+（`arkrtos_context.S:253-265`），嵌套天然安全；只有次核用静态 trap 栈。
+
+**修法一（port，`arkrtos_context.S` 次核入口）：嵌套感知。** 进异常时先 `move $s1, $sp` 留住原 `$sp`，
+读 `csrrd $t1, 0x40` 取 `eid` 算出本核 trap 栈基址 `$t2` 与栈顶 `$t5`，然后**只看地址区间**判定：
+`s1 ∈ [base, top)` 就是嵌套（外层已经在用本核 trap 栈），这次把 C 栈接在原 `$sp + LA_FRAME_BYTES` 往下用；
+否则照旧 `move $sp, $t5`。`$s2`（callee-saved、跨两次 `bl` 保持）承载「本次异常的 C 栈」，后面
+`arkrtos_smp_sched_prepare` 复用同一块，不再重复 `csrrd 0x40 / add.d $sp, $sp, $t2` 再设一次栈顶。
+判据不读 `s_in_trap`：任务自有栈不可能落进这块静态数组，地址区间就足够，也不依赖计数器时序正确。
+
+**修法二（调度器，永久防御）：** `arkrtos_smp_sched.c` 新增两个访问器
+`arkrtos_smp_trap_stack_base()/_end()`（返回 `arkrtos_smp_trap_stacks` 的首尾），`sms_sym_switch()` 入口
+**拒收落在此区间内的帧**——记 `s_nested_skips[cpu]`、`s_cur[cpu]` 回退到 idle（`cur - 1`，`cur == 0` 时置
+`ARKRTOS_SMP_SCHED_NIL`）并原样返回该帧。语义是「任何试图把 trap 栈上的帧当作可切换任务帧的路径都是调用方
+错了」，宁可不切也不写坏。
+
+**读数（SMP 档，`-smp 2`，`SMP_SCHED=1`，`CPU_NUM=2`）**：修前 6 次里 4 次 FATAL（签名逐字一致）；
+修后连跑 14 次（run90–95 六次 + run100–107 八次）**0 FATAL**，每次都有
+`[fork] PASS: child ran in its own space, exit 42 reaped`，13/14 打出
+`[fork] finished after 1360–1620 ms, exit code 0`（run101 被 45 s 超时截断在 finished 行之前，PASS 已在），
+`[xc] cross-core exit_group reaped -> 16 ok` 照旧。
+
+**边界**：本轮只解决「异常嵌套」这一类。入口判定与两个访问器都限定在 LA64 port + 每核静态 trap 栈这条
+既有契约内（`arkrtos_smp_trap_stacks` 本来就是每核一块），不改调度器语义、不新增 `ARKRTOS_USE_*` 开关，
+其他架构（A7 等）用各自的异常栈，不受影响。
+
 ### 9.14 ⑩ 软总线物理线两节点（2026-11-24，QEMU LA64 两个实例经第二路 UART 对连）
 
 #### 9.14.1 缺口在哪：「板内 loopback 两节点」里，字节从没离开过这颗 CPU

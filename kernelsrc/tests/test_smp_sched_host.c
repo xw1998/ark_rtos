@@ -217,6 +217,18 @@ static void test_queries(void)
     CK_I(arkrtos_smp_sched_owned_by_other(-1), 0);
     CK_I(arkrtos_smp_sched_owned_by_other((int32)ARKRTOS_TASK_MAX_NUM), 0);
     CK_I(arkrtos_smp_sched_owned_by_other(0), 0);
+
+    /* trap 栈区间查询：次核异常入口靠它回答「这个帧在不在 trap 栈上」。
+     * 区间必须是「本核每核一段、首尾相接、长度正好是 CPU 数 × 单段大小」。 */
+    {
+        uint32 base = arkrtos_smp_trap_stack_base();
+        uint32 end  = arkrtos_smp_trap_stack_end();
+
+        CK(end > base);
+        CK(((end - base) % (uint32)ARKRTOS_CPU_NUM) == 0u);  /* 每核等长 */
+        CK((base & 15u) == 0u);            /* 数组按 16 字节对齐 */
+        CK((end & 15u) == 0u);             /* 每核段长 2 的幂，尾也对齐 */
+    }
 }
 
 /* ------------------------------------------------------------

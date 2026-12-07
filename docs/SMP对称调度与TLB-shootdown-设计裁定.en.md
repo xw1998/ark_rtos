@@ -158,7 +158,7 @@ of §5.3 and [QEMU emulator port and verification](QEMU模拟器移植与验证.
 | Depth semantics per switch | `switch_out` stores `release_all()-1`; the trap path's `switch_in` restores `stored+1` (re-adding the entry level); the in-place `switch_in_task` restores `stored` |
 | Secondary picks a task | `sms_sym_switch()` drops the per-core queue and calls the global `arkrtos_sched_is_switching()` (inside, `arkrtos_sym_pick()` skips tasks running on another core and filters by affinity/privilege boundary) and `arkrtos_sched_activate()` - the same implementation CPU0 uses, which is what "symmetric" actually means here |
 | SVC | The SYS branch of the secondary's `la_smp_trap_c()` is no longer fatal; like the main core it enters `SVC_Server((void *)frame)`, so a PLV3 thread issuing SVCs on a secondary core now works |
-| Affinity | `sched_setaffinity` (122/123) now covers secondary-bit masks; when the running task is moved out of its allowed set, a one-tick-delayed self-migration flag (`arkrtos_smp_sym_take_migrate`) sends it back to the global ready set on the next tick |
+| Affinity | `sched_setaffinity` (122/123) now covers secondary-bit masks; when the running task is moved out of its allowed set, a one-tick-delayed self-migration flag (`arkrtos_smp_sym_take_migrate`) sends it back to the global ready set on the next tick; the mask is reset when a slot is reused, inherited by `fork`/`clone` and kept across `execve` (see section R5.5) |
 | Switch off | `arkrtos_smp_symmetric.c` is an empty translation unit, the header declares no symbol, the default image is byte-identical and `nm` finds zero symbols |
 
 ### R5.2 Gates
@@ -214,6 +214,80 @@ of §5.3 and [QEMU emulator port and verification](QEMU模拟器移植与验证.
 - **Secondary-core starvation fairness**: `arkrtos_sym_pick()` is "scan the ready set, skip tasks owned
   by another core"; beyond keeping the two cores on different tasks it guarantees no stronger fairness,
   and cross-core rotation of equal-priority tasks has only the tick-rotation layer.
+
+### R5.5 Three corner cases of the affinity array: slot-reuse reset, parent inheritance, next-tick effect (2026-12-07)
+
+**Symptom.** The tick-preemption fixture of `linux_rseq` (both threads `pin_self(1)`, i.e. both
+pinned to CPU0) failed intermittently:
+`[rseq] tick preemption aborted the critical section = 0 FAIL (want 1)`, and the same image
+passed on a rerun.
+
+**Root cause (two layers; the second amplifies the first).**
+
+1. `s_affinity[]` is a static array indexed by **task slot**, and `arkrtos_task_register()` did
+   not reset it when reusing an `INVALID` slot -- a new task inherited the mask of "the task
+   that sat in this slot before". The sibling thread happened to inherit "only CPU1", so
+   `arkrtos_sym_pick()` pinned it to the secondary core for its whole 20-million-iteration
+   spin; the main thread spun alone on the boot core, the tick never had a same-priority peer
+   to switch to, and the rseq critical section was never aborted.
+2. Even with the reset, `clone`/`fork` did not copy the parent mask to the child (Linux
+   semantics: `fork`/`clone` copy it, `execve` keeps it). The fixture clones first and each
+   thread pins itself afterwards, so between birth and its own `setaffinity` the child has a
+   "all cores" mask and can be taken by the secondary core.
+
+**Fix.**
+
+- `arkrtos_task_register()` calls `arkrtos_smp_sym_affinity_reset()` while filling the TCB: a
+  reused slot always goes back to "all cores", the same discipline already applied to
+  `exit_code`, `app_owner` and `paging_bound`;
+- the three loader registration points (`elf_start_task` / `elf_fork` / `elf_thread`) call
+  `arkrtos_smp_sym_affinity_inherit()` inside the **critical section + cross-core lock**:
+  `fork`/`clone` copy the parent mask, a new App inherits the current (loader) task, and
+  `execve` keeps it because the task is not replaced;
+- if the child is already running on a core the inherited mask forbids, inheritance also raises
+  the self-migration flag, i.e. the same "back to the global ready set on the next tick" path as
+  `sched_setaffinity` (`s_affinity[idx] == 0` means "all cores" and needs no migration).
+
+**Verification.** Host: `SMP-SYMMETRIC-HOST OK (90 checks)`, including new assertions for
+"reset", "inherit", "illegal index changes nothing" and "inheritance raises the migration flag
+when the child is already on a forbidden core". QEMU `-smp 2`: three consecutive runs, with
+`[rseq] tick preemption aborted the critical section = 1 ok` stable and zero FAIL in the whole
+serial log.
+
+**Why the kernel and not the fixture.** The fixture asserts "two same-priority threads spin on
+one core, so the tick must switch between them", which is the standard rseq-preemption scenario
+on Linux. It used to work around the defect by having each thread pin itself again, but
+`sched_setaffinity` semantics already include "a reused slot does not keep the old mask" and
+"a child inherits its parent", both of which Linux tests. Changing the fixture would leave the
+kernel gap in place and the next fixture would hit it again.
+
+### R5.6 Reentrancy of the secondary core's exception context: nested trap stacks (2026-12-07)
+
+**Symptom.** The fork segment halted about two times in three with a fixed signature:
+`ecode=0x04` (PME), `[LA64U] KERNEL refill (plv0) badv=0xffffffff era=0xfffffffc -> fatal` - the restored
+entry was garbage.
+
+**Root cause.** The secondary entry `la_smp_trap_entry` unconditionally reset `$sp` to the top of this core's
+static trap stack on every entry, while `arkrtos_paging_user_copy()` - called from the SVC path - runs on
+that very stack. Writing a COW page raises PME, so **the exception re-enters itself**; the inner C frame
+overwrites the outer handler's frame wholesale and every register is clobbered on return.
+
+**Contract: the trap stack must be reentrant.** The entry keeps the original `$sp` and decides by interval
+alone: if it lies in this core's trap-stack range `[base, top)` we are nested and the C stack continues at
+`$sp + LA_FRAME_BYTES`; otherwise the old stack top is used. `$s2` carries "the C stack for this exception"
+and `arkrtos_smp_sched_prepare` reuses it instead of re-setting the stack top. The test reads the interval,
+not `s_in_trap`: a task's own stack can never land in this static array, so no counter ordering is assumed.
+On the scheduler side `sms_sym_switch()` **refuses** any frame inside `arkrtos_smp_trap_stacks` (delimited
+by the `arkrtos_smp_trap_stack_base/_end()` accessors), bumps `s_nested_skips[cpu]`, rolls `s_cur[cpu]` back
+to idle and returns the frame unchanged - a permanent guard, not an assertion.
+
+**Verification.** Before: 4 of 6 runs hit FATAL with byte-identical signatures. After: 14 consecutive runs
+(run90-95 plus run100-107) show **0 FATAL**, with `[fork] PASS` and `exit code 0` in every one.
+
+**Why the port.** The boot core's `eentry` builds its frame in place on the interrupted stack, so nesting is
+inherently safe; only the secondary core uses a static trap stack. The change stays inside the LA64 port and
+the existing "one trap stack per core" contract; other architectures keep their own exception stacks and are
+unaffected. No new switch; the default image is bit-identical.
 
 ## 6. Relation to existing records
 

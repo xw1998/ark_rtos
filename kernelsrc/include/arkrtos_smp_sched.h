@@ -119,6 +119,19 @@ int32 arkrtos_smp_sched_cur(uint32 cpu);
 * @note 只在 `ARKRTOS_USE_SMP_SYMMETRIC=1` 时存在；关档不声明符号。
 */
 int32 arkrtos_smp_sched_sym_stat(uint32 cpu, uint32 *out);
+
+/**
+* @brief 故障摘任务后、次核现场「续上」新任务（对称档专用）
+* @param cpu   本核号（必须是次核）
+* @param frame 已由 arkrtos_cpu_fault_kill() 换成的新任务帧
+* @return 要 ertn 恢复的帧
+* @details 与 arkrtos_smp_sched_switch() 的区别只有「换人」这一步：故障路径里
+*          arkrtos_sched_activate() 已经换过了，这里只补本核记账与出口计划
+*          （装窗口 / 补 PRMD 在次核汇编出口的 arkrtos_smp_sched_prepare 落地）。
+* @note 只能在**次核异常里、且已经换帧之后**调用；调用时本核仍持有 trap
+*       入口那一层内核锁（出口还会 bkl_leave 一次）。
+*/
+uint32 arkrtos_smp_sched_resume(uint32 cpu, uint32 frame);
 #endif
 
 /**
@@ -153,6 +166,16 @@ int32 arkrtos_smp_sched_selftest(uint32 *out);
 *          换掉，调用方的栈可能当场失效。
 */
 void arkrtos_smp_sched_prepare(void *frame);
+
+/**
+* @brief 本核静态 trap 栈的地址区间（含头不含尾）
+* @details 次核异常入口与调度器用它判断「这个帧指针是不是落在 trap 栈上」。
+*          落在上面只说明一件事：这次异常打断的是上一次异常的处理程序
+*          （嵌套异常）。此时帧不能当成任务上下文保存/恢复，栈也要接着被
+*          打断的那一段往下用 —— 详见 arkrtos_context.S 次核入口的注释。
+*/
+uint32 arkrtos_smp_trap_stack_base(void);
+uint32 arkrtos_smp_trap_stack_end(void);
 
 /**
 * @brief 次核窗口读数（R3）

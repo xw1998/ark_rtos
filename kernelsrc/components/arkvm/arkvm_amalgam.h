@@ -295,6 +295,12 @@ typedef struct arkvm_vminfo {
 #define ARKVM_FS_UNLINK         6u
 /** @brief mkdir：a0 = 路径 VA；返回 0 */
 #define ARKVM_FS_MKDIR          7u
+/** @brief getcwd：a0 = 缓冲 VA, a1 = 缓冲长度；返回写入字节数（含结尾 0）
+ *  @note 宿主未提供时回 -ENOSYS，调用方可以自己给一个默认路径。 */
+#define ARKVM_FS_GETCWD         8u
+/** @brief fstat：a0 = fd, a1 = 输出结构 VA（arkvm_stat_t）；返回 0
+ *  @note fd 语义与 open 返回值一致（宿主 fd 由中枢表映射，不直传）。 */
+#define ARKVM_FS_FSTAT          9u
 
 /** @brief 打开标志（与 POSIX 值一致，便于 port 直传） */
 #define ARKVM_O_RDONLY          0x0000u
@@ -407,6 +413,7 @@ typedef int16_t  arkvm_i16;
 typedef uint32_t arkvm_u32;
 typedef int32_t  arkvm_i32;
 typedef uint64_t arkvm_u64;
+typedef int64_t  arkvm_i64;
 /** @brief 宿主侧字宽：= 指针宽度（port 的 svc 参数用它，避免 64 位宿主截断指针） */
 typedef uintptr_t arkvm_word_t;
 
@@ -426,8 +433,8 @@ typedef uintptr_t arkvm_word_t;
 enum arkvm_fault_code {
     ARKVM_FAULT_NONE = 0,
     ARKVM_FAULT_ILLEGAL = 1,             /**< 未知 opcode / 非法 funct 组合 */
-    ARKVM_FAULT_ILLEGAL_NOCOMPRESSED = 2,/**< inst[1:0] != 0b11：本 VM 不收 C 扩展 */
-    ARKVM_FAULT_MISALIGN_FETCH = 3,      /**< pc % 4 != 0 */
+    ARKVM_FAULT_ILLEGAL_NOCOMPRESSED = 2,/**< inst[1:0] != 0b11（只在 ARKVM_NO_COMPRESSED 档出现） */
+    ARKVM_FAULT_MISALIGN_FETCH = 3,      /**< pc 未按 ARKVM_FETCH_ALIGN（2；关 C 时 4）对齐 */
     ARKVM_FAULT_MISALIGN_LOAD = 4,       /**< 严格对齐档下非对齐读 */
     ARKVM_FAULT_MISALIGN_STORE = 5,      /**< 严格对齐档下非对齐写 */
     ARKVM_FAULT_FETCH_OOB = 6,           /**< 取指越出 arena 或越出可执行段（W^X 档） */
@@ -463,10 +470,43 @@ typedef struct arkvm_stats {
     arkvm_u32 wakes;         /**< 阻塞等待后最终成功的次数 */
 } arkvm_stats_t;
 
+/* ---------------------------------------------------------------- 轨迹 */
+
+/** @brief 指令轨迹（编译开关；默认 0 = 热循环里一个字节都不编） */
+#ifndef ARKVM_TRACE
+#define ARKVM_TRACE 0
+#endif
+
+/**
+* @brief Linux 人格编译开关（0 = 保留，1 = 裁掉；默认 0 保留）
+* @details 裁掉的是 a7 = asm-generic 号的整张号表（Cortex-M3 -Os 约 2.9 KB core
+*          + 约 0.5 KB 字符串），给 flash 紧的 MCU 档用。
+*          裁掉后：装载期传入 `boot->abi == ARKVM_ABI_LINUX` 一律 `IMG_ERR_PARAM`
+*          拒装（不会"当 arkvm ABI 悄悄跑错"）；默认档行为逐字节不变。
+*/
+#ifndef ARKVM_NO_LINUX
+#define ARKVM_NO_LINUX 0
+#endif
+
+/**
+* @brief 一条指令轨迹记录（只在 ARKVM_TRACE=1 档存在）
+* @details core 只负责"把发生过的事按条报出来"，格式化与落盘归 port。
+*          记录在**指令执行前**发出：pc/inst 是本条的，寄存器副作用尚未发生。
+*          回调里不要依赖 vm 的统计计数器——分片内它们是延迟写回的局部量。
+*          不含寄存器快照：要寄存器就自己用 arkvm_step + vm.gpr。
+*/
+typedef struct arkvm_trace_rec {
+    arkvm_u32 pc;        /**< 本条指令地址（guest VA） */
+    arkvm_u32 inst;      /**< 解码后的 32 位指令字（压缩指令写解压结果） */
+    arkvm_u32 seq;       /**< 本条之前已完成的指令数（0 起，与 vm.st.insns 同义） */
+    arkvm_u8  len;       /**< 指令字节数：2 或 4 */
+    arkvm_u8  pad[3];    /**< 保留（恒 0），凑成 16 字节记录 */
+} arkvm_trace_rec_t;
+
 /* ---------------------------------------------------------------- 端口 */
 
 /**
-* @brief 宿主端口：core 只经这 6 个回调触碰外界
+* @brief 宿主端口：core 只经这 6 个回调触碰外界（`ARKVM_TRACE=1` 档再多一个可选 trace）
 * @note 指针参数是**已校验过的宿主直指针**（arena + offset），port 可以就地读，
 *       但不得保存到本次调用之后（guest 可能随后改写那块内存）。
 */
@@ -485,6 +525,10 @@ typedef struct arkvm_port {
     void (*fault)(void *ctx, const arkvm_fault_t *f);
     /** 随机数（可空） */
     arkvm_u32 (*rng)(void *ctx);
+#if ARKVM_TRACE
+    /** 指令轨迹（每条执行前一次，可 NULL）。非 NULL 时 arkvm_init 才置 ARKVM_CAP_TRACE */
+    void (*trace)(void *ctx, const arkvm_trace_rec_t *rec);
+#endif
 } arkvm_port_t;
 
 /* ---------------------------------------------------------------- 人格 */
@@ -505,8 +549,8 @@ typedef struct arkvm_exec_seg {
 
 /* ---------------------------------------------------------------- 实例 */
 
-/** @brief 逐指令覆盖计数用：41 条（RV32I 全家桶，fence.i 单列） */
-#define ARKVM_INS_COUNT 41
+/** @brief 逐指令覆盖计数用：52 条（RV32IM 全家桶 + lr/sc/amo 三类，fence.i 单列） */
+#define ARKVM_INS_COUNT 52
 
 /**
 * @brief 逐指令命中计数（仅覆盖门禁用）
@@ -554,7 +598,7 @@ typedef struct arkvm_vm {
     /* 配置 */
     arkvm_u32 arch;           /**< ARKVM_ARCH_* */
     arkvm_u32 flags;          /**< ARKVM_CAP_* 的运行时集合 */
-    arkvm_u8  name[24];
+    arkvm_u8  name[16];           /**< 映像名（basename，NUL 结尾；只用于诊断） */
     arkvm_u32 image_size;
     arkvm_u8  running;
     arkvm_u8  blocked;        /**< 上一次服务调用返回 -EAGAIN（等待中） */
@@ -567,6 +611,9 @@ typedef struct arkvm_vm {
     arkvm_u16 lx_nosys_nr[3]; /**< 未支持号：首次出现的号（rv32 号最大 278，u16 够） */
     arkvm_u16 lx_nosys_cnt[3];/**< 未支持号：次数（饱和在 65535） */
     arkvm_u32 lx_nosys_total; /**< 未支持调用总次数（含没槽位可记的号） */
+
+    /* A 扩展（M4c）：lr/sc 的保留字。0 = 无保留；否则存"地址 + 1"（地址 0 也有效） */
+    arkvm_u32 lx_resv;
 } arkvm_vm;
 
 /**
@@ -637,6 +684,17 @@ void *arkvm_guest_ptr(arkvm_vm *vm, arkvm_u32 va, arkvm_u32 len);
 /** @brief arena 默认起始 guest VA（与 Ark RTOS 用户态 ELF 档一致） */
 #define ARKVM_DEFAULT_BASE   0x00010000u
 
+/**
+* @brief 取指/跳转目标的对齐粒度
+* @details C 扩展（M4c）后 16 位指令合法，对齐要求从 4 降到 2；
+*          `ARKVM_NO_COMPRESSED` 档回到与 M4 一致的 4。
+*/
+#if defined(ARKVM_NO_COMPRESSED)
+#define ARKVM_FETCH_ALIGN    4u
+#else
+#define ARKVM_FETCH_ALIGN    2u
+#endif
+
 /* ---------------------------------------------------------------- 逐指令编号（覆盖门禁） */
 
 enum arkvm_ins_id {
@@ -647,6 +705,8 @@ enum arkvm_ins_id {
     INS_ADDI, INS_SLTI, INS_SLTIU, INS_XORI, INS_ORI, INS_ANDI,
     INS_SLLI, INS_SRLI, INS_SRAI,
     INS_ADD, INS_SUB, INS_SLL, INS_SLT, INS_SLTU, INS_XOR, INS_SRL, INS_SRA, INS_OR, INS_AND,
+    INS_MUL, INS_MULH, INS_MULHSU, INS_MULHU, INS_DIV, INS_DIVU, INS_REM, INS_REMU,
+    INS_LR, INS_SC, INS_AMO,
     INS_FENCE, INS_FENCE_I, INS_ECALL, INS_EBREAK
 };
 
@@ -682,8 +742,13 @@ static inline arkvm_u32 arkvm_trap(arkvm_vm *vm, arkvm_u32 code, arkvm_u32 addr)
 int arkvm_mem_read(arkvm_vm *vm, arkvm_u32 addr, arkvm_u32 len, void *dst);
 /** @brief 写 len(1/2/4) 字节；同上 */
 int arkvm_mem_write(arkvm_vm *vm, arkvm_u32 addr, arkvm_u32 len, const void *src);
-/** @brief 取指（4 字节；处理对齐、可执行段检查） */
-int arkvm_fetch(arkvm_vm *vm, arkvm_u32 *out);
+/**
+* @brief 取指：读出本条指令（16 位压缩指令原样放在低 16 位）与长度
+* @param inst 指令字；16 位指令只填低 16 位，由 exec 解压
+* @param len  2 或 4
+* @details 对齐、边界、红区、W^X 四道检查都在这里；exec 的快路径与它逐字同口径。
+*/
+int arkvm_fetch(arkvm_vm *vm, arkvm_u32 *inst, arkvm_u32 *len);
 
 /**
 * @brief arena 线性范围判定（与 mem.c 判定次序唯一的共享实现）
@@ -708,6 +773,17 @@ static inline int arkvm_in_guard(const arkvm_vm *vm, arkvm_u32 addr, arkvm_u32 l
            (arkvm_u32)(vm->guard_lo - addr) < len;
 }
 
+/* ---------------------------------------------------------------- RVC */
+
+#if !defined(ARKVM_NO_COMPRESSED)
+/**
+* @brief 16 位压缩指令解压成 32 位；返回 0 表示非法/本档未实现
+* @note 装载器用它做 e_flags 的 RVC 位一致性检查（判一条 16 位指令是否
+*       真的可执行），所以不能是 static。
+*/
+arkvm_u32 arkvm_decompress16(arkvm_u32 h);
+#endif
+
 /* ---------------------------------------------------------------- 服务 */
 
 /** @brief 单步执行本体（exec.c）；对外入口是 arkvm_step（vm.c） */
@@ -722,8 +798,10 @@ int arkvm_run_burst(arkvm_vm *vm, arkvm_u32 n);
 /** @brief ecall 分发；返回 ARKVM_OK / EXIT / TRAP */
 int arkvm_syscall(arkvm_vm *vm);
 
+#if !ARKVM_NO_LINUX
 /** @brief Linux 人格的 ecall 分发（a7 = asm-generic 号）；返回 ARKVM_OK/EXIT */
 int arkvm_linux_syscall(arkvm_vm *vm);
+#endif
 
 /* ---------------------------------------------------------------- 工具 */
 
@@ -989,6 +1067,16 @@ typedef struct arkvm_svc_host {
 
     /** @brief 单调微秒（定时器与超时用）；为空时用内部计数（每次调用 +1000） */
     arkvm_u32 (*now_us)(void *ctx);
+
+    /* ---- 0.2.0 追加（一律加在**末尾**，不许插进中间）-------------------------
+       理由：已经接进去的宿主（比如 Ark RTOS）用的是**位置初始化**。新字段插在
+       中间会把人家的 now_us 顶到别的槽位，症状是定时器/超时突然不按节拍走，
+       而且编译期一声不响。追加在末尾时，老代码少给两个值 = 两个回调为 NULL =
+       GETCWD/FSTAT 回 -ENOSYS，行为可预期。 */
+    /** @brief 取当前工作目录；写 NUL 结尾字符串，返回**含结尾 0**的长度；失败回负 errno */
+    arkvm_i32 (*fs_getcwd)(void *ctx, char *buf, arkvm_u32 len);
+    /** @brief 按 fd 取状态（fd 是宿主 fd，已由中枢把 guest fd 映射过来） */
+    arkvm_i32 (*fs_fstat)(void *ctx, arkvm_i32 fd, arkvm_stat_t *st);
 } arkvm_svc_host_t;
 
 /* ---------------------------------------------------------------- 对象 */

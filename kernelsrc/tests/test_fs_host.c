@@ -62,6 +62,17 @@ static int g_fails;
 
 #if ARKRTOS_USE_FS
 
+/* 端口层：本核编号。门面把"最近一次错误"按核分槽（多核上两个核各问各的），
+ * 宿主用例是单线程，恒报 0 号核；锁本身由 -DARKRTOS_FS_NO_LOCK=1 编译掉。
+ * 前置原型：真声明在 arkrtos_hal.h，本用例只编门面、不拉端口头，
+ * 少了这一行 -Wmissing-prototypes 会报（warn-gate 抓到的就是这个）。 */
+uint32 arkrtos_port_cpu_id(void);
+
+uint32 arkrtos_port_cpu_id(void)
+{
+    return 0u;
+}
+
 /* ------------------------------------------------------------
  * RAM 闪存：一块数组 + NOR 的编程规则
  *
@@ -644,13 +655,19 @@ static void test_files(void)
         CK_I(arkrtos_fs_write_at("/w.bin", wbuf, 0u, 0u), -1);
         CK_I(arkrtos_fs_last_error(), -1001);
 
-        /* 流开着的时候共用的那块文件缓存归流，一次性写要让路 */
+        /* 流开着的时候一次性访问有自己的一份缓存：写**别的**文件照常，
+         * 只有动**同一个**文件才让路（改它会拆掉流手里的块链）。 */
         CK_I(arkrtos_fs_open_write("/w2.bin"), 0);
-        CK_I(arkrtos_fs_write_at("/w.bin", wbuf, 1u, 0u), -1);
+        wbuf[0] = 0x5Au;
+        CK_I(arkrtos_fs_write_at("/w.bin", wbuf, 1u, 0u), 0);
+        CK_I(arkrtos_fs_read_at("/w.bin", rbuf, 1u, 0u, &m), 0);
+        CK_I(m, 1);
+        CK_I(rbuf[0], 0x5Au);
+        CK_I(arkrtos_fs_write_at("/w2.bin", wbuf, 1u, 0u), -1);
         CK_I(arkrtos_fs_last_error(), -1008);
         CK_I(arkrtos_fs_close_write(), 0);
         /* 让路之后立刻能用（BUSY 不留残留状态） */
-        CK_I(arkrtos_fs_write_at("/w.bin", wbuf, 1u, 0u), 0);
+        CK_I(arkrtos_fs_write_at("/w2.bin", wbuf, 1u, 0u), 0);
     }
 
     /* 截断：可以缩短，也可以把文件撑长（补 0） */
@@ -712,19 +729,26 @@ static void test_streams(void)
     CK_I(arkrtos_fs_write_next(chunk, sizeof(chunk)), 0);
     CK_I(arkrtos_fs_write_next(chunk, sizeof(chunk)), 0);
 
-    /* 同一个流以外的入口全部 BUSY：它们要用的就是那块文件缓存。 */
+    /* 流只有一条（流式侧共用一份缓存）：第二个 open 仍然 BUSY。 */
     CK_I(arkrtos_fs_open_write("/t.bin"), -1);
     CK_I(arkrtos_fs_last_error(), -1008);
     CK_I(arkrtos_fs_open_read("/s.bin"), -1);
     CK_I(arkrtos_fs_last_error(), -1008);
-    CK_I(arkrtos_fs_write_file("/t.bin", chunk, 4u), -1);
-    CK_I(arkrtos_fs_last_error(), -1008);
-    CK_I(arkrtos_fs_read_file("/s.bin", back, sizeof(back), &n), -1);
-    CK_I(arkrtos_fs_last_error(), -1008);
+
+    /* 一次性访问走另一份缓存：别的文件读写都放行，只有「动同一个文件」
+     * 才让路（整文件写 / 改长 / 随机写都是改它）。 */
+    CK_I(arkrtos_fs_write_file("/t.bin", chunk, 4u), 0);
+    CK_I(arkrtos_fs_read_file("/t.bin", back, sizeof(back), &n), 0);
+    CK_I(n, 4u);
+    CK(memcmp(back, chunk, 4u) == 0);
+    CK_I(arkrtos_fs_read_file("/s.bin", back, sizeof(back), &n), 0);  /* 只读：放行 */
     CK_I(arkrtos_fs_truncate("/s.bin", 4u), -1);
     CK_I(arkrtos_fs_last_error(), -1008);
-    CK_I(arkrtos_fs_read_at("/s.bin", back, 4u, 0u, &n), -1);
+    CK_I(arkrtos_fs_write_file("/s.bin", chunk, 4u), -1);
     CK_I(arkrtos_fs_last_error(), -1008);
+    CK_I(arkrtos_fs_write_at("/s.bin", chunk, 1u, 0u), -1);
+    CK_I(arkrtos_fs_last_error(), -1008);
+    CK_I(arkrtos_fs_read_at("/s.bin", back, 4u, 0u, &n), 0);          /* 只读：放行 */
 
     /* 在写流上调读、在空流上调写都是参数错 */
     CK_I(arkrtos_fs_read_next(back, sizeof(back)), -1);

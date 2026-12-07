@@ -6,12 +6,13 @@
 
 | 项 | 值 |
 |---|---|
-| 来源 | `D:/工作/git_project/ark_vm` |
-| 源版本 | 0.1.0 |
+| 来源 | ark_vm 源仓库（`tools/amalgamate.py` 产物）@ `6356d399cf00` |
+| 同步时检出路径 | `D:/tmp/arkvm022` |
+| 源版本 | 0.2.2 |
 | guest ABI | 1 |
-| 源 commit | `2f3b41ab288743f43134490f834dcfc8447161fd` |
+| 源 commit | `6356d399cf002ef2c53b80b1f250e43aee9b2f87` |
 | 工作区 | 干净 |
-| 同步日期 | 2026-12-06 |
+| 同步日期 | 2026-12-07 |
 | 文件数 | 2 |
 
 复制范围：ark_vm 源仓库里 `python tools/amalgamate.py -o <tmp>`

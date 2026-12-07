@@ -237,6 +237,33 @@ int32 arkrtos_smp_sym_set_affinity(int32 task_idx, uint32 mask);
 uint32 arkrtos_smp_sym_get_affinity(int32 task_idx);
 
 /**
+* @brief 把某个任务槽位的亲和性复位成「全部核」
+* @details 槽位复用不许继承上一个任务的亲和性。任务表是静态表，`INVALID`
+*          的槽位会被下一个任务原样拿走；若不在注册时复位，一个被钉在某颗
+*          核上的老任务退出后，新任务会莫名其妙只能在那颗核上跑。这不是
+*          理论风险：`linux_rseq` 的 tick 抢占夹具（两线程都钉 CPU0）就曾
+*          因此间歇性跑不起来——槽位复用带来的旧掩码把兄弟线程钉在了次核，
+*          主线程在本核上一个人忙等，节拍永远切不到别人。
+*          真正的「从父任务继承」由装载器在注册之后调
+*          `arkrtos_smp_sym_affinity_inherit()` 补上（与 Linux 的 fork 一致：
+*          只继承父的，不继承"上一个占这个坑的"）。
+* @param task_idx 0 起算的任务下标
+*/
+void arkrtos_smp_sym_affinity_reset(int32 task_idx);
+
+/**
+* @brief 子任务继承父任务的 CPU 亲和性（fork/clone/exec 的既有语义）
+* @details Linux 的 fork/clone 让子任务继承父任务的 CPU 掩码；execve 也保留。
+*          注册时掩码已被复位成「全部核」，这里再覆盖成父的那一份。
+*          必须在「新任务对另一颗核可见」之后仍成立：调用点在装载器关中断
+*          并持内核锁的段内，另一颗核进不了内核，看不到中间态。
+* @param child_idx  子任务下标（0 起算）
+* @param parent_idx 父任务下标（0 起算）；非法时子任务保持「全部核」
+* @return 0=已写入；-1=下标非法（不改任何状态）
+*/
+int32 arkrtos_smp_sym_affinity_inherit(int32 child_idx, int32 parent_idx);
+
+/**
 * @brief 该任务是否只能留在 CPU0（特权/内核态任务）
 * @details 对称档的适用面是「非特权任务可以上多核」：非特权任务进内核只能
 *          走异常入口，内核入口持 BKL；而特权任务直接调内核 API，BKL 盖不到

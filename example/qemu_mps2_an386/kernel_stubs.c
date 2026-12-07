@@ -34,9 +34,10 @@
 #if (ARKRTOS_USE_FS != 0)
 #error "kernel_stubs.c: FS 已启用，请改用 kernelsrc/src/arkrtos_fs.c 的真实现"
 #endif
-#if (ARKRTOS_USE_SHELL != 0)
-#error "kernel_stubs.c: SHELL 已启用，请删除 arkrtos_shell_* 桩并写实现"
-#endif
+/* SHELL 不是「不许打开」，而是「打开了就不许再留桩」：
+ * ark_vm 档（USE_ARKVM=1）要 shell 才有 `vm` 命令，这一档把真实现编进
+ * 单里（kernelsrc/shell/*），本文件的 shell 桩整段不参与编译。默认档
+ * （SHELL=0）与改动前逐位相同。 */
 #if (ARKRTOS_USE_FLASHAPP != 0)
 #error "kernel_stubs.c: FLASHAPP 已启用，请删除 arkrtos_port_flash_* 桩并写实现"
 #endif
@@ -71,6 +72,8 @@ int32 arkrtos_port_flash_write(uint32 addr, const uint8 *data, uint32 len)
 void arkrtos_port_wdg_feed(void)
 {
 }
+
+#if (ARKRTOS_USE_SHELL == 0)
 
 /**
  * @brief 用户 shell 扩展命令注册桩
@@ -117,3 +120,5 @@ __attribute__((weak)) int32 arkrtos_shell_print_n(const char *msg, uint32 len)
     (void)len;
     return -1;
 }
+
+#endif /* ARKRTOS_USE_SHELL == 0 */

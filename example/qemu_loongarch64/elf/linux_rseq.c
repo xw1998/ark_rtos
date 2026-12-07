@@ -5,9 +5,12 @@
 *          全部走 `syscall 0` + `$a7` 的 LoongArch Linux 约定。它要证的是
 *          「注册成功后，临界区真的会被打断」——而不是只证「注册号回 0」。
 *
-*            1) getcpu(168) 的两个出参都写成 0（单核），且不是没写；
-*            2) rseq(293) 注册成功，cpu_id_start / cpu_id 被内核写成 0
-*               （进之前先填 0xDEADBEEF，证明是内核真写了）；
+*            1) getcpu(168) 的两个出参都被内核真写：CPU 号落在合法范围
+*               （0..1023），节点号为 0；单核档核号必然是 0；
+*            2) rseq(293) 注册成功，cpu_id_start / cpu_id 被内核写成**当前核号**
+*               （进之前先填 0xDEADBEEF，证明是内核真写了），且与 getcpu 在
+*               同一核上给出一致答案——两处口径不一致时，glibc 的两条路径
+*               （rseq 快路径 / getcpu 慢路径）会把 per-CPU 变量算到两核上；
 *            3) **信号投递点中止**：临界区里就地发 tgkill，被中断的 PC 落在
 *               [start_ip, start_ip + post_commit_offset) 里，于是信号帧里存
 *               的是 abort_ip；handler 跑完之后 sigreturn 从 abort 路径继续，
@@ -38,6 +41,7 @@
 #define LX_EXIT             93
 #define LX_CLONE            220
 #define LX_FUTEX            98
+#define LX_SCHED_SETAFFINITY 122
 #define LX_CLOCK_GETTIME    113
 #define LX_CLOCK_MONOTONIC  1
 #define LX_FUTEX_WAIT       0
@@ -312,12 +316,28 @@ static unsigned char      s_pre_stk[16384] __attribute__((aligned(16)));
 #define PRE_HELPER_SPIN  20000000L
 #define PRE_MAIN_SPIN     6000000L
 
+/* 把调用者钉到某一颗核上（bitN）。对称档（SMP symmetric）下两线程若被
+ * 分到两颗不同的核，各自都拿满时间片、永远不会互切，「tick 抢占中止临界
+ * 区」这条读数就变成了调度器放置的运气——run20 与 run21 的差异正是如此。
+ * 钉在同一个核上，夹具验的就只剩「本核 tick 切换会不会中止 rseq」。 */
+static void pin_self(unsigned long bit)
+{
+    unsigned long m = bit;
+
+    (void)lx3(LX_SCHED_SETAFFINITY, 0, (lx_long)sizeof(m),
+              (lx_long)(unsigned long)&m);
+}
+
 static void preempt_body(void)
 {
     volatile unsigned long spin = 0ul;
     volatile lx_long       i;
 
-    /* 纯用户态循环，一次系统调用都不发：整段都在 RUNNING 状态。 */
+    /* 先把自己钉到 CPU0（父线程同样钉在 CPU0），再进纯用户态忙等。 */
+    pin_self(1ul);
+
+    /* 纯用户态循环：整段都在 RUNNING 状态（这一次 setaffinity 之后不再发
+     * 系统调用，直到跑完）。 */
     for (i = 0; i < PRE_HELPER_SPIN; i++)
     {
         spin = spin + (unsigned long)i;
@@ -431,7 +451,9 @@ void linux_main(unsigned long sp)
     rc = lx3(LX_GETCPU, (lx_long)(unsigned long)&cpu,
              (lx_long)(unsigned long)&node, 0);
     check("getcpu rc", rc, 0);
-    check("getcpu cpu", (lx_long)cpu, 0);
+    /* CPU 号必须是内核真写的合法值。本条不断言它等于 0：对称档下本任务
+     * 可能正跑在次核上（那正是它该报的值）；单核档核号只可能是 0。 */
+    check("getcpu cpu sane", ((cpu <= 1023u) && (cpu != 0xDEADBEEFu)) ? 0 : 1, 0);
     check("getcpu node", (lx_long)node, 0);
 
     /* ---------------- 2：注册 rseq ---------------- */
@@ -440,8 +462,26 @@ void linux_main(unsigned long sp)
     s_rseq.rseq_cs      = 0ul;
     rc = lx4(LX_RSEQ, (lx_long)(unsigned long)&s_rseq, 32, 0, 0);
     check("rseq register rc", rc, 0);
-    check("cpu_id_start written 0", (lx_long)s_rseq.cpu_id_start, 0);
-    check("cpu_id readback 0", (lx_long)s_rseq.cpu_id, 0);
+    /* 注册时内核把两个字段写成**注册那一刻所在核的核号**。要与 getcpu 的
+     * 慢路径对得上；两次调用之间可能被节拍迁到另一核，所以「重试到两处一致」
+     * 再判（Linux 上对账也是这个口径：稳定态下两处必须相等）。 */
+    {
+        int      tries;
+        unsigned int now = 0xDEADBEEFu;
+
+        for (tries = 0; tries < 200; tries++)
+        {
+            if ((lx3(LX_GETCPU, (lx_long)(unsigned long)&now,
+                     (lx_long)(unsigned long)&node, 0) == 0) &&
+                ((lx_long)now == (lx_long)s_rseq.cpu_id))
+            {
+                break;
+            }
+        }
+        check("cpu_id_start == current cpu",
+              (lx_long)s_rseq.cpu_id_start, (lx_long)s_rseq.cpu_id);
+        check("cpu_id readback == current cpu", (lx_long)s_rseq.cpu_id, (lx_long)now);
+    }
 
     /* ---------------- 3：装处理函数 ---------------- */
     act.handler  = (unsigned long)(unsigned long)&on_signal;
@@ -539,6 +579,8 @@ ok_after:
     { lx_long sc = preempt_spawn();
       check("clone for preempt helper rc", (sc > 0) ? 1 : sc, 1); }
     if (s_zero_guard) { goto pre_abort; }
+    /* 主线程也钉到 CPU0：与兄弟线程同核，时间片一到必然互切。 */
+    pin_self(1ul);
     s_cs.version            = 0u;
     s_cs.flags              = 0u;
     s_cs.start_ip           = (unsigned long long)(unsigned long)&&pre_start;

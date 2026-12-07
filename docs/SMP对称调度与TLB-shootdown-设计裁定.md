@@ -163,7 +163,7 @@ R5 的真机载体。
 | 每次切换的深度语义 | `switch_out` 存 `release_all()-1`；trap 路径 `switch_in` 恢复 `stored+1`（入口那层加回去）；就地切换 `switch_in_task` 恢复 `stored` |
 | 次核选任务 | `sms_sym_switch()`：不再用每核小队列，直接调全局 `arkrtos_sched_is_switching()`（内部 `arkrtos_sym_pick()` 跳过「正在别的核上跑」的任务、按亲和性/特权边界过滤）与 `arkrtos_sched_activate()` —— 与 CPU0 同一份实现，这是「对称」的实际含义 |
 | SVC | 次核 `la_smp_trap_c()` 的 SYS 分支不再判致命，与主核一样进 `SVC_Server((void *)frame)`；PLV3 线程在次核发的 SVC 因此能落地 |
-| 亲和性 | `sched_setaffinity`（122/123）扩到次核位；当前任务被移出允许集时置延后一拍的自迁移标记（`arkrtos_smp_sym_take_migrate`），下一次节拍回全局就绪集 |
+| 亲和性 | `sched_setaffinity`（122/123）扩到次核位；当前任务被移出允许集时置延后一拍的自迁移标记（`arkrtos_smp_sym_take_migrate`），下一次节拍回全局就绪集；掩码随槽位复用复位、由 `fork`/`clone` 继承、`execve` 保留（见 §R5.5） |
 | 关档 | `arkrtos_smp_symmetric.c` 是空翻译单元，头文件不声明任何符号，默认镜像逐位不变、`nm` 零符号 |
 
 ### R5.2 门禁
@@ -213,6 +213,64 @@ R5 的真机载体。
   需要逐对象细粒度锁 + 逐路径论证，属于新的预注册工作。
 - **次核的饥饿公平**：`arkrtos_sym_pick()` 是「扫描就绪集 + 跳过别核任务」，不保证两核
   取到不同任务之外的更强公平性；同优先级任务的跨核轮转只有节拍轮转这一层。
+
+### R5.5 亲和性表的三个边角：槽位复用复位、父子继承、下一拍生效（2026-12-07）
+
+**症状。** `linux_rseq` 的 tick 抢占夹具（两线程都 `pin_self(1)`，即都钉 CPU0）间歇判红：
+`[rseq] tick preemption aborted the critical section = 0 FAIL (want 1)`，同镜像复跑又绿。
+
+**根因（两层，第二层是第一层的放大器）。**
+
+1. `s_affinity[]` 是按**任务下标**索引的静态数组，`arkrtos_task_register()` 复用一个
+   `INVALID` 槽位时没有复位它 —— 新任务继承的是「上一个占这个坑的任务」的掩码。兄弟线程
+   恰好拿到「只准 CPU1」的旧掩码，被 `arkrtos_sym_pick()` 钉在次核上跑完自己那 2000 万次
+   忙等；主线程在本核一个人转，节拍永远切不到同优先级的别人，rseq 临界区没有被打断。
+2. 即便复位，`clone`/`fork` 也没有把父任务的掩码复制给孩子（Linux 语义：`fork`/`clone`
+   复制、`execve` 保留）。夹具先 `clone` 再各自 `pin_self`，孩子从出生到自己的
+   `setaffinity` 之间有一段「掩码 = 全部核」，同样可能先被次核取走。
+
+**修法。**
+
+- `arkrtos_task_register()` 填 TCB 时调 `arkrtos_smp_sym_affinity_reset()`：槽位复用一律
+  回到「全部核」，与既有的 `exit_code` / `app_owner` / `paging_bound` 同一条纪律；
+- 装载器三个注册点（`elf_start_task` / `elf_fork` / `elf_thread`）在**临界区 + 跨核锁**
+  段内调 `arkrtos_smp_sym_affinity_inherit()`：`fork`/`clone` 复制父的，新 App 继承当前
+  任务（装载器）的，`execve` 不换任务因而天然保留；
+- 继承时若孩子此刻正跑在不被允许的核上，顺手打自迁移标记，与 `sched_setaffinity` 走同一条
+  「下一拍回全局就绪集」的路（`s_affinity[idx] == 0` 表示「全部核」，不需要迁移）。
+
+**验证。** 宿主 `SMP-SYMMETRIC-HOST OK (90 checks)`（新增「复位 / 继承 / 非法下标不改状态 /
+继承时已在被禁核上则打迁移标记」断言）；QEMU `-smp 2` 连跑 3 次，
+`[rseq] tick preemption aborted the critical section = 1 ok` 稳定出现，全串口 0 FAIL。
+
+**为什么修内核而不是改夹具。** 夹具断的是「同优先级两线程同核忙等，时间片一到必互切」，
+这是 Linux 上 rseq 抢占中止的标准场景；它先前靠「两线程各自再 `pin_self` 一次」绕过缺陷，
+而 `setaffinity` 的语义本来就包含「槽位不继承旧掩码」与「孩子继承父」，这两条在 Linux 上
+是被测过的行为。改夹具只会把内核的语义缺口留在原地，并且下一个夹具还会再踩一次。
+
+### R5.6 次核异常上下文的可重入：trap 栈嵌套（2026-12-07）
+
+**症状。** fork 段约 2/3 的概率停机，签名固定：`ecode=0x04`（PME）、
+`[LA64U] KERNEL refill (plv0) badv=0xffffffff era=0xfffffffc -> fatal`——恢复出来的入口是垃圾。
+
+**根因。** 次核异常入口 `la_smp_trap_entry` 每次进来都无条件把 `$sp` 重置到本核静态 trap 栈顶；
+而 SVC 处理里的 `arkrtos_paging_user_copy()` 就在这块栈上执行，它写 COW 页触发 PME ⇒
+**同一次异常里再进一次异常**，内层 C 帧把外层处理程序的帧整块覆盖，外层恢复后寄存器全被改写。
+
+**契约：trap 栈必须可重入。** 入口先留住原 `$sp`，按「它是否落在本核 trap 栈区间
+`[base, top)`」判定：在区间内就是嵌套，C 栈接在 `$sp + LA_FRAME_BYTES` 往下用；否则照旧用栈顶。
+`$s2` 承载「本次异常的 C 栈」，后面 `arkrtos_smp_sched_prepare` 复用同一块，不再重复设栈顶。
+判据只看地址区间、不读 `s_in_trap`——任务自有栈不可能落进这块静态数组，不依赖计数器时序。
+调度器侧 `sms_sym_switch()` **拒收**落在 `arkrtos_smp_trap_stacks` 区间内的帧
+（`arkrtos_smp_trap_stack_base/_end()` 两个访问器划界），记 `s_nested_skips[cpu]`、
+`s_cur[cpu]` 回退 idle、原样返回帧——这是永久防御，不是断言。
+
+**验证。** 修前 6 次运行 4 次 FATAL（签名逐字一致）；修后 14 次连跑（run90–95 + run100–107）
+**0 FATAL**，`[fork] PASS` 与 `exit code 0` 全在。
+
+**为什么修在 port。** 主核 `eentry` 在被打断的那条栈上就地开帧，嵌套天然安全；只有次核用静态
+trap 栈。改动完全落在 LA64 port + 既有「每核一块 trap 栈」的契约内，其他架构用各自异常栈，
+不受影响；不新增开关，默认档逐位不变。
 
 ## 6. 本页与既有记录的关系
 

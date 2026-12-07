@@ -13,7 +13,9 @@
 *               trap 版 switch_in 连入口层一起恢复、就地切换版不恢复；
 *            8. 亲和性：默认全核、空/越界掩码拒绝、特权任务硬钉 CPU0、
 *               自迁移标记读后清零；
-*            9. 启动门闩 go/is_go 幂等。
+*            9. 槽位复用复位与父子继承（不继承"上一个占这个坑的任务"，只
+*               继承父；继承时若孩子已在被禁的核上，顺手打自迁移标记）；
+*            10. 启动门闩 go/is_go 幂等。
 *
 *          明确没验证：真并发自旋、跨核内存序、持锁期间被换下的**现场**
 *          恢复（帧里的 ERA/SP/PRMD）—— 前两条需要两个真核，第三条需要
@@ -211,7 +213,31 @@ int main(void)
     CK_I(arkrtos_smp_sym_take_migrate(0u), 0);
     arkrtos_smp_sym_set_running(1u, -1);
 
-    /* 13. 启动门闩：复位后不许次核参与调度，go 幂等 */
+    /* 13. 槽位复用复位 / 父子继承（Linux：fork/clone 复制父的掩码，
+     *     execve 保留；但**不**继承"上一个占这个坑的任务"） */
+    CK_I(arkrtos_smp_sym_set_affinity(5, 2u), 0);
+    CK_I(arkrtos_smp_sym_get_affinity(5), 2);
+    arkrtos_smp_sym_affinity_reset(5);
+    CK_I(arkrtos_smp_sym_get_affinity(5), 3);        /* 复位 = 全部核 */
+    arkrtos_smp_sym_affinity_reset(-1);              /* 非法下标：静默不动 */
+    arkrtos_smp_sym_affinity_reset((int32)ARKRTOS_TASK_MAX_NUM);
+
+    CK_I(arkrtos_smp_sym_set_affinity(6, 1u), 0);
+    CK_I(arkrtos_smp_sym_affinity_inherit(7, 6), 0);
+    CK_I(arkrtos_smp_sym_get_affinity(7), 1);        /* 抄父的那一份 */
+    CK_I(arkrtos_smp_sym_affinity_inherit(-1, 6), -1);
+    CK_I(arkrtos_smp_sym_affinity_inherit(7, -1), -1);
+    CK_I(arkrtos_smp_sym_get_affinity(7), 1);        /* 非法调用不改状态 */
+
+    /* 孩子已经跑在次核上、而父的掩码只准 CPU0 ⇒ 继承时顺手打自迁移标记 */
+    arkrtos_smp_sym_set_running(1u, 10);             /* 任务号 10（下标 9）在 cpu1 */
+    CK_I(arkrtos_smp_sym_affinity_inherit(9, 6), 0);
+    CK_I(arkrtos_smp_sym_get_affinity(9), 1);
+    CK_I(arkrtos_smp_sym_take_migrate(1u), 1);
+    CK_I(arkrtos_smp_sym_take_migrate(1u), 0);
+    arkrtos_smp_sym_set_running(1u, -1);
+
+    /* 14. 启动门闩：复位后不许次核参与调度，go 幂等 */
     CK_I(arkrtos_smp_sym_is_go(), 0);
     arkrtos_smp_sym_go();
     CK_I(arkrtos_smp_sym_is_go(), 1);

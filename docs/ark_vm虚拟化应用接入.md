@@ -481,3 +481,143 @@ PASS 改名 / exit 改 1 / 版本改 9.9.9 / 删 mq 行）必须各自判红，�
 | 板级 MIPS / 装载耗时 | **未测**（无板）；QEMU 的 MIPS 不能替代 |
 | `ARKVM_NO_ALIGN4` / `ARKVM_NO_FUSE` 关掉后的等价性 | 源仓库侧已逐位核对五份镜像；RTOS 侧未单独跑关档对照 |
 | 多实例（`ARKRTOS_ARKVM_MAX>1`） | **未测**，与 §10.5 同一欠账 |
+
+## 13. 0.2.2 同步 + MCU 档接入（2026-12-07）
+
+### 13.1 为什么这一步不能只换文件
+
+0.2.2 的产物与仓库里那份 0.1.0（`ARKVM_INS_COUNT` 41）有三处**语义**差异，
+不是"多几条指令"：
+
+| 变化 | 内核侧必须做的事 |
+|---|---|
+| 产物自带 `memcpy/memset/memmove/memcmp` | 宿主已经提供这些符号的档（`libc_shim.c`）必须加 `-DARKVM_LIBC_SKIP_MEM=1`，否则重复定义 |
+| 新增 `ARKVM_NO_LINUX` 裁档 | 裁档后 `--linux` 会被核心判 `IMG_ERR_PARAM`；适配层要在**读镜像之前**明确拒绝并说明原因 |
+| RVC/M/A 扩展使指令数 41→52 | 适配层按新 `arkvm_fetch()`（3 参）与追加的 trace 字段编译；`vm info` 的来源版本取自生成头 |
+
+同步仍走 `tools/sync_arkvm.py`（`--apply` 后 `--check` 必须"一致"）。
+`VENDOR.md` 的「来源」改成**长期可引用**的形式（仓库 + commit），同步时的
+临时检出路径单列一行——临时路径几天后就不存在，拿它当来源会把读者引到空目录。
+
+### 13.2 MCU 档的三件事
+
+**（a）`vm` 是 shell 命令 ⇒ 必须开 SHELL，而 SHELL 依赖 VFS，VFS 依赖 BLK。**
+板级配置在 `board/qemu_mps2_an386/arkrtos_board_config.h` 末尾加了一段
+`#if defined(ARKRTOS_BOARD_WITH_ARKVM)`：打开 BLK / VFS / SHELL / ARKVM，
+关掉 PROCFS（`vm` 不读 `/proc`，开着只花 flash）。默认构构建不定义这个宏，
+整段不生效。
+
+**（b）VFS 命令族原来被 `ARKRTOS_USE_FS` 包着，这是门控错位，本轮修正。**
+`kernelsrc/shell/arkrtos_shell_fs.c` 里 `ls/cat/mount/rm/...` 这些命令走的是
+命名空间（VFS），与"littlefs 卷门面"（FS）不是一回事；原先它们套在
+`#if ARKRTOS_USE_FS` 里面、再套一层 `#if ARKRTOS_USE_VFS`，于是"开 VFS、
+关 FS"的档拿不到这些命令，还会因为命令表引用了这些符号而**链接失败**。
+现在 VFS 那一族只受 `ARKRTOS_USE_VFS` 门控，FS 段只留 `fs` 命令本身。
+MCU 档因此不需要把 littlefs 编进来（省 ~30 KB flash），也没有假卷可挂。
+
+**（c）Cortex-M4 控制台只能轮询。** `start.S` 的向量表只有 16 条内核异常，
+没有外部 IRQ 入口，`board/qemu_mps2_an386/drvuart.c` 按 CMSDK APB UART0 的
+`STATE.RXFULL` 轮询收、按 `STATE.TXFULL` 轮询发，与 LA32 参考目标同一判断。
+已知边界：批量灌入会丢字节（人敲命令不受影响），写进驱动注释。
+
+**（d）设备树。** shell 的 `dt` 命令无条件引用 `arkrtos_dt_count/model/node`，
+缺实现就链接失败，而不是"这台机器没有外设"。新增 `dts/qemu_mps2_an386.dts`
+（两段 SRAM + 一个 CMSDK UART0，没有 NOR/看门狗——写了就是假描述）并由
+`tools/dts/dtc_lite.py` 生成 `board/qemu_mps2_an386/arkrtos_dt.c`，进
+`devicetree-generated` / `devicetree-dtb` 两项门禁。
+
+### 13.3 容量账（RAM，不是 flash）
+
+MCU 档的旋钮全在 `example/qemu_mps2_an386/Makefile` 顶部，默认档是
+"QEMU 上三份示例都跑"的口径：
+
+| 项 | QEMU 默认档 | 说明 |
+|---|---|---|
+| `ARKRTOS_ARKVM_ARENA_BYTES` | 16384 | 每实例 arena |
+| `ARKRTOS_ARKVM_STACK_BYTES` | 3072 | VM 宿主任务栈（2 KB 实测不够） |
+| `ARKRTOS_ARKVM_IMAGE_MAX` | 16384 | 装载缓冲上限（最大示例 12 192 B） |
+| `g_arkvm_svc` | ≈3060 | 系统服务调用帧，随产物固定 |
+| `ARK_RAMFS_FILE_CAP` | 16384 | ramfs 单文件上限（默认 512 B 装不下） |
+| `ARK_RAMFS_MAX_FILES` | 3 | 三份示例同时在场 |
+
+实测（`arm-none-eabi-size`）：
+
+```text
+默认档  text 151 588  data 224  bss 130 560
+裁档    text 144 616  data 224  bss 130 560   （text −6 972 B：lx blob + Linux 号表）
+```
+
+bss 里 VM 自己的部分：arena 16 384 + image 16 384 + stack 3 072 + svc 3 060
+= **38 900 B**；`g_nodes`（ramfs 三份镜像的 RAM 副本）= 49 392 B；其余
+≈42 KB 是内核 + shell + VFS + 演示任务栈。
+
+对 STM32F401（96 KB RAM）的结论要分两句话说清楚：
+
+* **机制放得下**：38.9 KB（VM）+ 12.3 KB（一份镜像的 ramfs 副本）
+  + 内核实测的 ~32 KB（扣掉演示任务栈）≈ 83 KB；
+* **"三份示例同时驻留"放不下**：`ARK_RAMFS_MAX_FILES=3` 的 49 KB 副本是
+  演示脚手架的成本，真机上应把镜像放进 flash/只读区直接装载，而不是先
+  复制进 ramfs——这正是 0.3.0 流式装载要解决的问题，本轮不冒充已解决。
+
+flash 口径：裁档在 Cortex-M4 `-O2` 上省 6 972 B（含 lx blob 与 Linux 号表）；
+源仓库给的 `-Os`/Cortex-M3 单测口径是号表本身 2 964 B，两者基准不同，
+不要互相引用。
+
+### 13.4 实跑读数（`-M mps2-an386 -cpu cortex-m4`）
+
+默认档：
+
+```text
+[FS] vfs_init rc=0
+[ARKVM] write hello    rc=0 bytes=9608
+[ARKVM] write svc_demo rc=0 bytes=12192
+[ARKVM] write lx_demo  rc=0 bytes=2368
+ark_vm 0.2.2 (6356d39) guest-abi=1
+  arena=16384 B stack=3072 B slots=1 image-max=16384 B
+  personalities: arkvm=on linux=on
+[VM] running /tmp/hello.arkvm ... 9480 B image
+[VM] stat abi=arkvm insns=429   ecalls=2  traps=0 blocks=0 wakes=0     → exit 0
+[VM] running /tmp/lx_demo.arkvm ... 2240 B image
+[VM] stat abi=linux insns=1762  ecalls=42 traps=0 blocks=0 wakes=0     → exit 0
+[VM] running /tmp/svc_demo.arkvm ... 12064 B image
+[VM] stat abi=arkvm insns=36118 ecalls=68 traps=0 blocks=4 wakes=2     → exit 0
+```
+
+**同一个 rv32i 容器在三处跑出同一条 `abi=linux insns=1762 ecalls=42`（LA64 /
+RV32 / Cortex-M4）**，这是"一次编译、到处运行"跨架构的证据；svc_demo 那行
+含阻塞等待，读数有 ±1~2 的抖动（见 §12.3 口径订正），门禁只钉区间。
+
+裁档（`ARKVM_NO_LINUX=1`）：
+
+```text
+[ARKVM] write hello    rc=0 …  svc_demo rc=0            （没有 lx_demo）
+  personalities: arkvm=on linux=off (trimmed)
+[VMDEMO] linux personality trimmed …, expecting rejection:
+vm run: --linux not available in this build (ARKVM_NO_LINUX=1)
+[VM] stat abi=arkvm insns=429 … → exit 0
+[VM] stat abi=arkvm insns=36118 … → exit 0
+```
+
+"期望拒绝"那一行是**真的发了一次命令**：拒装路径只有被走过才算验证过。
+裁档里 linux 人格的 guest 输出一行都不许出现，门禁做反向断言。
+
+### 13.5 门禁扩展到四目标
+
+`tools/arkvm_gate.py` 现在默认跑四个目标：`loongarch64`、`riscv32`、
+`mps2_an386`、`mps2_an386_nolinux`。两套 MCU 构建用**独立构建目录**
+（`BUILD=build/qemu_mps2_an386_nolinux`），否则 CFLAGS 指纹会互相顶掉、
+后构建的那套把前一套的镜像覆盖掉，判读就张冠李戴。
+
+判据仍是"喂一份串口日志给纯函数"，档位差异全部写在三个 `PROFILE_*` 数据块里
+（跑几支、人格顺序、哪一行的读数必须逐位相同、裁档该出现哪些固定文本）。
+反假绿照旧 7 条变异，只是按档位替换目标行；裁档多一条反向变异（把
+`linux=off` 改成 `linux=on` 必须判红）。
+
+### 13.6 未测与已知
+
+| 项 | 状态 |
+|---|---|
+| 真板（STM32F401 / 任意 M4 板） | **未测**：只在 QEMU mps2-an386 上跑过；轮询串口的丢字节边界同理 |
+| 三份镜像同时驻留的 F401 配置 | 算下来放不下（§13.3），不是"没试"，是**结论** |
+| `stm32f401` Keil 工程接入 | **未做**：那条工程本机无法编译验证，硬改等于交付未验证的构建 |
+| mps2 上的 `fs` 命令族 | 关档（没有块设备、没有 littlefs），`fs` 命令不存在，这是设计 |

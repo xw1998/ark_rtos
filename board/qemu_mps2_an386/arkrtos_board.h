@@ -19,4 +19,13 @@
 void arkrtos_board_fault_report(const char *name, uint32 cfsr, uint32 hfsr,
                                 uint32 mmfar, uint32 bfar);
 
+/**
+* @brief 把 CMSDK APB UART0 注册成设备框架里的 ttyS0（SHELL_DEV_NAME）
+* @details Shell 不直接用板级打印函数，它按设备打开控制台，所以板级必须先把
+*          名字注册进去。SHELL_ENABLE == 0 时本函数是「不占用名字」的空实现
+*          （返回 0，但没有任何设备被挂上）。
+* @return 0 成功；负值失败（同名 / 表满 / 描述符缺项）
+*/
+int32 arkrtos_board_uart_dev_register(void);
+
 #endif /* __ARKRTOS_BOARD_H__ */

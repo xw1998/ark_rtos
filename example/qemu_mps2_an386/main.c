@@ -33,6 +33,19 @@
 #include "arkrtos_board.h"
 #include "arkrtos_log.h"       /* 整行持锁：控制台是多写者共享的 */
 
+/* ark_vm 档（USE_ARKVM=1）才引入的组件：VFS 命名空间、shell 控制台、
+ * 以及开机自检要直接调用的 `vm` 命令入口。默认档一个都不编。 */
+#if (ARKRTOS_USE_ARKVM == 1)
+#include "arkrtos_vfs.h"
+#include "arkrtos_shell.h"
+#include "arkrtos_arkvm.h"
+#include "hello_arkvm_blob.h"
+#include "svc_demo_arkvm_blob.h"
+#if (ARKVM_NO_LINUX != 1)
+#include "lx_demo_arkvm_blob.h"
+#endif
+#endif
+
 /* Cortex-M 的硬件异常帧只有 32 字节（不带 FPU 扩展帧时），内核侧的软件帧
  * 再存 R4-R11 与 EXC_RETURN，一个任务 1 KB 已经很宽裕；取 2 KB 与其它
  * QEMU 目标同档，避免"换个目标就换一套余量"的口径漂移。 */
@@ -42,6 +55,15 @@
 static uint32 s_stack_a[TASK_STACK_WORDS];
 static uint32 s_stack_b[TASK_STACK_WORDS];
 static uint32 s_idle_stack[IDLE_STACK_WORDS];
+
+#if (ARKRTOS_USE_ARKVM == 1)
+/* 存储自检任务：vfs_init + 把三份 blob 写进 ramfs，跑一次即阻塞。
+ * 1 KB 够用（调用深度只有 vfs_write_file + ramfs 回调），给 2 KB 留余量。 */
+static uint32 s_stack_fsvm[512u];
+/* 自检任务：`vm info` + 两次 `vm run`，中间要过 VFS 读、控制台格式化。
+ * 与 SoC 档同一读数口径：2 KB 实测不够，4 KB（Cortex-M 帧更小）留够余量。 */
+static uint32 s_stack_vmdemo[1024u];
+#endif
 
 static int32 s_sem = -1;
 
@@ -106,6 +128,139 @@ static void task_b(void)
     }
 }
 
+#if (ARKRTOS_USE_ARKVM == 1)
+/**
+* @brief 把 .arkvm 示例落进 ramfs（VFS 命名空间）
+* @details QEMU 没有宿主文件注入通道，数组只是把文件送到板子上的手段；
+*          `vm run /tmp/svc_demo.arkvm` 读的还是 VFS 里的这个文件。
+*          写失败会打出来并停在这里：镜像里少了文件，后面 `vm run` 的报错
+*          会指向「读不到」，把根因藏起来。
+*/
+static void task_fsvm(void)
+{
+    int32 rc;
+    uint32 ok = 1u;
+
+    rc = arkrtos_vfs_init();
+    ARKRTOS_CONSOLE_PRINTF("[FS] vfs_init rc=%d\n", (int)rc);
+    if(rc != 0)
+    {
+        ok = 0u;
+    }
+
+    if(ok != 0u)
+    {
+        rc = arkrtos_vfs_write_file("/tmp/hello.arkvm",
+                                    (const uint8 *)ark_example_hello_arkvm,
+                                    (uint32)ARK_EXAMPLE_HELLO_ARKVM_LEN);
+        ARKRTOS_CONSOLE_PRINTF("[ARKVM] write hello rc=%d bytes=%lu\n",
+                               (int)rc,
+                               (unsigned long)(uint32)ARK_EXAMPLE_HELLO_ARKVM_LEN);
+        if(rc != 0)
+        {
+            ok = 0u;
+        }
+    }
+
+    if(ok != 0u)
+    {
+        rc = arkrtos_vfs_write_file("/tmp/svc_demo.arkvm",
+                                    (const uint8 *)ark_example_svc_demo_arkvm,
+                                    (uint32)ARK_EXAMPLE_SVC_DEMO_ARKVM_LEN);
+        ARKRTOS_CONSOLE_PRINTF("[ARKVM] write svc_demo rc=%d bytes=%lu\n",
+                               (int)rc,
+                               (unsigned long)(uint32)ARK_EXAMPLE_SVC_DEMO_ARKVM_LEN);
+        if(rc != 0)
+        {
+            ok = 0u;
+        }
+    }
+
+#if (ARKVM_NO_LINUX != 1)
+    if(ok != 0u)
+    {
+        rc = arkrtos_vfs_write_file("/tmp/lx_demo.arkvm",
+                                    (const uint8 *)ark_example_lx_demo_arkvm,
+                                    (uint32)ARK_EXAMPLE_LX_DEMO_ARKVM_LEN);
+        ARKRTOS_CONSOLE_PRINTF("[ARKVM] write lx_demo rc=%d bytes=%lu\n",
+                               (int)rc,
+                               (unsigned long)(uint32)ARK_EXAMPLE_LX_DEMO_ARKVM_LEN);
+        if(rc != 0)
+        {
+            ok = 0u;
+        }
+    }
+#endif
+
+    for(;;)
+    {
+        arkrtos_task_wait_internal(1000u);
+    }
+}
+
+/**
+* @brief 开机自检：`vm info` + `vm run`，走的就是操作者敲的同一条命令路径
+* @details 存在的意义是让「ark_vm 在 MCU 档上能跑」这件事有可复现的读数，
+*          而不是只在 SoC 档证明过。`vm info` 会打出解释器来源版本与三个
+*          容量（arena/image/stack）—— 门禁拿它与 Makefile 的容量旋钮对账。
+*/
+static void task_vmdemo(void)
+{
+    static char s_arg0[] = "vm";
+    static char i_arg1[] = "info";
+    static char *i_argv[] = { s_arg0, i_arg1 };
+    static char s_arg1[] = "run";
+    static char s_arg2[] = "/tmp/hello.arkvm";
+    static char *s_argv[] = { s_arg0, s_arg1, s_arg2 };
+    static char v_arg2[] = "/tmp/svc_demo.arkvm";
+    static char *v_argv[] = { s_arg0, s_arg1, v_arg2 };
+#if (ARKVM_NO_LINUX != 1)
+    static char l_arg1[] = "run";
+    static char l_arg2[] = "--linux";
+    static char l_arg3[] = "/tmp/lx_demo.arkvm";
+    static char *l_argv[] = { s_arg0, l_arg1, l_arg2, l_arg3 };
+#endif
+
+    /* 存储任务优先级比本任务高（13 < 14），阻塞 2 s 让它先把 blob 写完。
+     * 真没写进去时 `vm run` 会自己报错，那行错误同样是证据。 */
+    arkrtos_task_wait_internal(2000u);
+
+    ARKRTOS_CONSOLE_PRINTF("[VMDEMO] boot self-test: vm info\n");
+    (void)arkrtos_arkvm_shell_cmd(2, i_argv);
+
+    ARKRTOS_CONSOLE_PRINTF("[VMDEMO] boot self-test: vm run /tmp/hello.arkvm\n");
+    (void)arkrtos_arkvm_shell_cmd(3, s_argv);
+    arkrtos_task_wait_internal(1000u);
+
+#if (ARKVM_NO_LINUX != 1)
+    /* 一次性退出的小例子先跑，槽位立刻空出来，后面 svc_demo 才拿得到。 */
+    ARKRTOS_CONSOLE_PRINTF("[VMDEMO] boot self-test: vm run --linux /tmp/lx_demo.arkvm\n");
+    (void)arkrtos_arkvm_shell_cmd(4, l_argv);
+    arkrtos_task_wait_internal(1000u);
+#else
+    /* 裁档构建里 --linux 必须被明确拒绝（而不是「读不到文件」）。这里故意
+     * 真的发一次命令：拒装路径只有在被走过时才算验证过，光打一句注释不算。
+     * 路径不必存在——适配层在解析路径之前就拦下了。 */
+    static char t_arg2[] = "--linux";
+    static char t_arg3[] = "/tmp/lx_demo.arkvm";
+    static char *t_argv[] = { s_arg0, s_arg1, t_arg2, t_arg3 };
+
+    ARKRTOS_CONSOLE_PRINTF("[VMDEMO] linux personality trimmed (ARKVM_NO_LINUX=1),"
+                           " expecting rejection:\n");
+    (void)arkrtos_arkvm_shell_cmd(4, t_argv);
+    arkrtos_task_wait_internal(200u);
+#endif
+
+    ARKRTOS_CONSOLE_PRINTF("[VMDEMO] boot self-test: vm run /tmp/svc_demo.arkvm\n");
+    (void)arkrtos_arkvm_shell_cmd(3, v_argv);
+
+    for(;;)
+    {
+        arkrtos_task_wait_internal(1000u);
+    }
+}
+#endif /* ARKRTOS_USE_ARKVM */
+
 /**
 * @brief 进入空闲上下文并启动调度
 * @details 顺序不可换：
@@ -144,6 +299,11 @@ int main(void)
 {
     int32 id_a;
     int32 id_b;
+#if (ARKRTOS_USE_ARKVM == 1)
+    int32 id_fsvm;
+    int32 id_vmdemo;
+    int32 id_shell;
+#endif
 
     arkrtos_port_board_init();
 
@@ -153,6 +313,13 @@ int main(void)
      * 那时任务表必须已经就位（顺序见 arkrtos_init.h 文件头 1~8 步）。 */
     id_a = arkrtos_task_register(task_a, s_stack_a, sizeof(s_stack_a), 10u, 0u);
     id_b = arkrtos_task_register(task_b, s_stack_b, sizeof(s_stack_b), 11u, 0u);
+#if (ARKRTOS_USE_ARKVM == 1)
+    /* 存储自检 13、VM 自检 14：都低于 A/B，读数不会被自检挤掉。 */
+    id_fsvm = arkrtos_task_register(task_fsvm, s_stack_fsvm,
+                                    sizeof(s_stack_fsvm), 13u, 0u);
+    id_vmdemo = arkrtos_task_register(task_vmdemo, s_stack_vmdemo,
+                                      sizeof(s_stack_vmdemo), 14u, 0u);
+#endif
 
     arkrtos_port_irq_init();
 
@@ -161,6 +328,16 @@ int main(void)
     s_sem = arkrtos_sem_create_internal("mps2", 0);
 
     ARKRTOS_CONSOLE_PRINTF("\n[ark] mps2-an386 cortex-m4 bring-up\n[ark] task_a=%lu task_b=%lu sem=%lu sysclk=%lu tick_us=%lu\n", (unsigned long)((uint32)id_a), (unsigned long)((uint32)id_b), (unsigned long)((uint32)s_sem), (unsigned long)(arkrtos_port_get_system_clock()), (unsigned long)(ARKRTOS_TICK_PERIOD_US));
+
+#if (ARKRTOS_USE_ARKVM == 1)
+    /* Shell 是 `vm` 命令的命令面：注册它就等于把交互式控制台开起来。
+     * 注册放在调度启动之前（与其它任务同一时点），注册失败要看得见。 */
+    id_shell = arkrtos_shell_init();
+    ARKRTOS_CONSOLE_PRINTF("[ark] arkvm: fsvm=%lu vmdemo=%lu shell=%lu\n",
+                           (unsigned long)((uint32)id_fsvm),
+                           (unsigned long)((uint32)id_vmdemo),
+                           (unsigned long)((uint32)id_shell));
+#endif
 
     arkrtos_start_idle();
 

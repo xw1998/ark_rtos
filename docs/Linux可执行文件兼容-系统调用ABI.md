@@ -2168,6 +2168,26 @@ EOF」，等价上界 `0xFFFFFFFF`；`start + len` 加出溢出也按到 EOF 收
 | 274 | `sched_setattr` | `struct sched_attr` 逐字段按字节读（VER0 48 字节；`size < 48` 回 `-EINVAL`）；系统调用 `flags` 或 `sched_flags` 非 0 一律 `-EINVAL`；`DEADLINE` 走 `arkrtos_task_dl_set()`，准入失败 `-EBUSY`；非 deadline 策略上三个时间参数必须全 0 |
 | 275 | `sched_getattr` | 回写同一布局；`size >= 56` 时把两个 util 字段写成 0（本内核不做利用率跟踪，但字段存在就必须给定值，不能留垃圾） |
 
+**亲和性数组的三条边角（对称档，2026-12-07 补）。** `sched_setaffinity` 写的是
+`arkrtos_smp_sym_set_affinity()` 背后那张按任务下标索引的静态数组，所以「数组是静态表」
+这件事的三种边角必须一并说清，否则读数会时红时绿：
+
+1. **槽位复用要复位。** 任务槽位会被下一个任务原样拿走（`INVALID` 复用），
+   `arkrtos_task_register()` 填 TCB 时把掩码复位成「全部核」
+   （`arkrtos_smp_sym_affinity_reset()`）——与既有的 `exit_code` / `app_owner` /
+   `paging_bound` 同一条纪律。不复位就会出现「新任务莫名只能跑在次核上」：2026-12-07
+   `linux_rseq` 的 tick 抢占夹具（两线程都 `pin_self(1)`，即都钉 CPU0）就是这样间歇判红的
+   ——兄弟线程拿到的是上一个任务留在那个槽位上的掩码，被钉在次核，主线程在本核一个人
+   忙等，节拍永远切不到同优先级的别人。
+2. **继承的是父任务，不是上一个占坑的。** `fork`/`clone` 的孩子复制父的掩码，`execve`
+   保留（`arkrtos_smp_sym_affinity_inherit()`，装载器 `elf_start_task` / `elf_fork` /
+   `elf_thread` 三个注册点各调一次，都在「关中断 + 跨核锁」段内），与 Linux 一致。
+3. **生效是「下一拍」不是「立刻」。** `set_affinity` 发现目标任务正跑在不被允许的核上，
+   只在**那颗核**打一个自迁移标记，由它自己的下一次异常把任务送回全局就绪集；取任务的
+   `arkrtos_sym_pick()` 按 `arkrtos_smp_sym_cpu_allowed()` 过滤，所以被钉住的任务不会再被
+   别的核取走。延后一拍（≤ 500 us）是「换帧只能发生在目标核自己的异常里」的直接结果，
+   与 Linux 用 stop-machine 强迁不同；读数上表现为「设置返回后最多一拍完成迁移」。
+
 策略落格（固定优先级是「数小者高」）：
 
 | policy | Linux 参数 | 内核优先级 |

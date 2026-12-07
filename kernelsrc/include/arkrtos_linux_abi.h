@@ -149,6 +149,15 @@ void arkrtos_linux_abi_on_task_exit(int32 task_id);
 */
 uint32 arkrtos_linux_abi_rseq_preempt(void *p_frame);
 
+/**
+* @brief 把当前核号写回指定任务的 rseq.cpu_id / cpu_id_start（Linux 语义）
+* @param task_id 即将在本核开始运行的任务号；<=0 或不合法时什么都不做
+* @details 调用点在"本核开始跑某任务"处（对称调度 switch_in），那时页表窗口
+*          已切到该任务。任务没注册 rseq 时是空操作。单核档核号恒 0，写回值
+*          与注册时相同，行为不变。
+*/
+void arkrtos_linux_abi_rseq_cpu_update(int32 task_id);
+
 #else
 
 #define arkrtos_linux_abi_try(p_ctx)     (0)
@@ -162,6 +171,7 @@ uint32 arkrtos_linux_abi_rseq_preempt(void *p_frame);
 #define arkrtos_linux_abi_reset()        ((void)0)
 #define arkrtos_linux_abi_on_task_exit(id) ((void)0)
 #define arkrtos_linux_abi_rseq_preempt(f)  (0u)
+#define arkrtos_linux_abi_rseq_cpu_update(t) ((void)0)
 
 #endif /* ARKRTOS_USE_LINUX_ABI */
 

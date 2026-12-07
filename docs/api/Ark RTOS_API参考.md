@@ -12,7 +12,7 @@
 - [board/qemu_loongarch64/arkrtos_board.c](#boardqemu_loongarch64arkrtos_boardc)（1 项）
 - [board/qemu_loongarch64/arkrtos_board.h](#boardqemu_loongarch64arkrtos_boardh)（3 项）
 - [board/qemu_loongarch64/drvblk.h](#boardqemu_loongarch64drvblkh)（7 项）
-- [board/qemu_mps2_an386/arkrtos_board.h](#boardqemu_mps2_an386arkrtos_boardh)（1 项）
+- [board/qemu_mps2_an386/arkrtos_board.h](#boardqemu_mps2_an386arkrtos_boardh)（2 项）
 - [board/qemu_riscv32/arkrtos_board.c](#boardqemu_riscv32arkrtos_boardc)（7 项）
 - [board/qemu_riscv32/arkrtos_board.h](#boardqemu_riscv32arkrtos_boardh)（7 项）
 - [board/qemu_riscv32/drvblk.h](#boardqemu_riscv32drvblkh)（7 项）
@@ -56,7 +56,7 @@
 - [kernelsrc/include/arkrtos_fdt_res.h](#kernelsrcincludearkrtos_fdt_resh)（4 项）
 - [kernelsrc/include/arkrtos_fi.h](#kernelsrcincludearkrtos_fih)（17 项）
 - [kernelsrc/include/arkrtos_flashapp.h](#kernelsrcincludearkrtos_flashapph)（7 项）
-- [kernelsrc/include/arkrtos_fs.h](#kernelsrcincludearkrtos_fsh)（30 项）
+- [kernelsrc/include/arkrtos_fs.h](#kernelsrcincludearkrtos_fsh)（31 项）
 - [kernelsrc/include/arkrtos_gdbstub.h](#kernelsrcincludearkrtos_gdbstubh)（15 项）
 - [kernelsrc/include/arkrtos_guard.h](#kernelsrcincludearkrtos_guardh)（13 项）
 - [kernelsrc/include/arkrtos_hal.h](#kernelsrcincludearkrtos_halh)（102 项）
@@ -66,7 +66,7 @@
 - [kernelsrc/include/arkrtos_irq.h](#kernelsrcincludearkrtos_irqh)（27 项）
 - [kernelsrc/include/arkrtos_layout.h](#kernelsrcincludearkrtos_layouth)（12 项）
 - [kernelsrc/include/arkrtos_layout_def.h](#kernelsrcincludearkrtos_layout_defh)（2 项）
-- [kernelsrc/include/arkrtos_linux_abi.h](#kernelsrcincludearkrtos_linux_abih)（11 项）
+- [kernelsrc/include/arkrtos_linux_abi.h](#kernelsrcincludearkrtos_linux_abih)（12 项）
 - [kernelsrc/include/arkrtos_loader.h](#kernelsrcincludearkrtos_loaderh)（33 项）
 - [kernelsrc/include/arkrtos_log.h](#kernelsrcincludearkrtos_logh)（19 项）
 - [kernelsrc/include/arkrtos_mempool.h](#kernelsrcincludearkrtos_mempoolh)（13 项）
@@ -86,9 +86,9 @@
 - [kernelsrc/include/arkrtos_shell_auth.h](#kernelsrcincludearkrtos_shell_authh)（5 项）
 - [kernelsrc/include/arkrtos_sign.h](#kernelsrcincludearkrtos_signh)（11 项）
 - [kernelsrc/include/arkrtos_smp.h](#kernelsrcincludearkrtos_smph)（12 项）
-- [kernelsrc/include/arkrtos_smp_sched.h](#kernelsrcincludearkrtos_smp_schedh)（19 项）
+- [kernelsrc/include/arkrtos_smp_sched.h](#kernelsrcincludearkrtos_smp_schedh)（21 项）
 - [kernelsrc/include/arkrtos_smp_shootdown.h](#kernelsrcincludearkrtos_smp_shootdownh)（3 项）
-- [kernelsrc/include/arkrtos_smp_symmetric.h](#kernelsrcincludearkrtos_smp_symmetrich)（23 项）
+- [kernelsrc/include/arkrtos_smp_symmetric.h](#kernelsrcincludearkrtos_smp_symmetrich)（25 项）
 - [kernelsrc/include/arkrtos_softbus.h](#kernelsrcincludearkrtos_softbush)（8 项）
 - [kernelsrc/include/arkrtos_softbus_line.h](#kernelsrcincludearkrtos_softbus_lineh)（10 项）
 - [kernelsrc/include/arkrtos_spin.h](#kernelsrcincludearkrtos_spinh)（10 项）
@@ -111,7 +111,7 @@
 - [kernelsrc/port/arm/cortex-m4/arkrtos_port.c](#kernelsrcportarmcortex-m4arkrtos_portc)（9 项）
 - [kernelsrc/port/arm/cortex-m7/arkrtos_port.c](#kernelsrcportarmcortex-m7arkrtos_portc)（9 项）
 - [kernelsrc/port/loongarch/la32/arkrtos_port.c](#kernelsrcportloongarchla32arkrtos_portc)（12 项）
-- [kernelsrc/port/loongarch/la64/arkrtos_port.c](#kernelsrcportloongarchla64arkrtos_portc)（122 项）
+- [kernelsrc/port/loongarch/la64/arkrtos_port.c](#kernelsrcportloongarchla64arkrtos_portc)（125 项）
 - [kernelsrc/port/riscv/rv32imac/arkrtos_port.c](#kernelsrcportriscvrv32imacarkrtos_portc)（18 项）
 - [kernelsrc/sdk/app_sdk/arkrtos_app_main.c](#kernelsrcsdkapp_sdkarkrtos_app_mainc)（1 项）
 - [kernelsrc/sdk/app_sdk/arkrtos_stdio.c](#kernelsrcsdkapp_sdkarkrtos_stdioc)（4 项）
@@ -136,7 +136,7 @@
 - [kernelsrc/src/arkrtos_cfg.c](#kernelsrcsrcarkrtos_cfgc)（1 项）
 - [kernelsrc/src/arkrtos_cpp.c](#kernelsrcsrcarkrtos_cppc)（1 项）
 - [kernelsrc/src/arkrtos_dev.c](#kernelsrcsrcarkrtos_devc)（1 项）
-- [kernelsrc/src/arkrtos_elf.c](#kernelsrcsrcarkrtos_elfc)（22 项）
+- [kernelsrc/src/arkrtos_elf.c](#kernelsrcsrcarkrtos_elfc)（23 项）
 - [kernelsrc/src/arkrtos_eset.c](#kernelsrcsrcarkrtos_esetc)（1 项）
 - [kernelsrc/src/arkrtos_exports.c](#kernelsrcsrcarkrtos_exportsc)（1 项）
 - [kernelsrc/src/arkrtos_fs.c](#kernelsrcsrcarkrtos_fsc)（1 项）
@@ -151,7 +151,7 @@
 - [kernelsrc/src/arkrtos_mpu.c](#kernelsrcsrcarkrtos_mpuc)（1 项）
 - [kernelsrc/src/arkrtos_paging.c](#kernelsrcsrcarkrtos_pagingc)（28 项）
 - [kernelsrc/src/arkrtos_smp.c](#kernelsrcsrcarkrtos_smpc)（1 项）
-- [kernelsrc/src/arkrtos_smp_sched.c](#kernelsrcsrcarkrtos_smp_schedc)（4 项）
+- [kernelsrc/src/arkrtos_smp_sched.c](#kernelsrcsrcarkrtos_smp_schedc)（6 项）
 - [kernelsrc/src/arkrtos_task.c](#kernelsrcsrcarkrtos_taskc)（9 项）
 - [kernelsrc/src/arkrtos_tickless.c](#kernelsrcsrcarkrtos_ticklessc)（1 项）
 - [kernelsrc/src/arkrtos_vfs_lfs.c](#kernelsrcsrcarkrtos_vfs_lfsc)（3 项）
@@ -453,6 +453,18 @@ void arkrtos_board_fault_report(const char *name, uint32 cfsr, uint32 hfsr, uint
 
 **异常现场输出（覆盖 port 层弱钩子，可选）**
 本档没有故障恢复链路，四个 fault body 打印完现场就停机。
+
+### `int32 arkrtos_board_uart_dev_register(void);`
+
+```c
+int32 arkrtos_board_uart_dev_register(void);
+```
+
+**把 CMSDK APB UART0 注册成设备框架里的 ttyS0（SHELL_DEV_NAME）**
+Shell 不直接用板级打印函数，它按设备打开控制台，所以板级必须先把
+名字注册进去。SHELL_ENABLE == 0 时本函数是「不占用名字」的空实现
+（返回 0，但没有任何设备被挂上）。
+**返回**：0 成功；负值失败（同名 / 表满 / 描述符缺项）
 
 ## board/qemu_riscv32/arkrtos_board.c
 
@@ -5659,12 +5671,13 @@ int32 arkrtos_fs_truncate(const char *path, uint32 size);
 **Set the length of one file, leaving its content alone up to @p size.**
 Shrinking drops the tail, growing fills the new bytes with zeros
 (POSIX truncate). The file must already exist: this call never
-creates one. It shares the single file cache with the streaming
-entry points and refuses with ARKRTOS_FS_ERR_BUSY while a stream is
-open, because resizing underneath an open stream is exactly the
-half-true state this facade does not hand out.
+creates one. Resizing *this* file underneath an open stream on the
+same path is the half-true state the facade does not hand out, so
+that case is refused with ARKRTOS_FS_ERR_BUSY. Other files are
+independent: a stream on /a does not block truncating /b.
 **返回**：0 on success, -1 on failure (nothing mounted, bad path, not found,
-or a stream already open); arkrtos_fs_last_error() has the reason.
+or this same file is being streamed); arkrtos_fs_last_error()
+has the reason.
 
 ### `int32 arkrtos_fs_read_file(const char *path, uint8 *buf, uint32 max, u`
 
@@ -5682,11 +5695,11 @@ int32 arkrtos_fs_open_read(const char *path);
 
 **Open one file for chunked (streaming) reading.**
 A 20 KiB image does not fit a fixed scratch buffer, so the file
-stays open across calls and the caller drives it. While a stream
-is open, the one-shot entry points that share the single file cache
-(arkrtos_fs_read_file / arkrtos_fs_write_file) refuse to run instead of
-silently corrupting whichever is in flight - that refusal is
-ARKRTOS_FS_ERR_BUSY.
+stays open across calls and the caller drives it. One-shot access
+and streaming use *separate* file caches, so a stream on /a never
+makes a read or write of /b fail. What does refuse is a whole-file
+replacement / resize / remove / rename of the *same* path while it
+is streamed: that is ARKRTOS_FS_ERR_BUSY.
 **返回**：0 on success, -1 on failure (nothing mounted, bad path, not found,
 a directory, or another stream already open)
 
@@ -5825,6 +5838,19 @@ request against it instead of silently reusing whatever is up.
 - `dev/offset/size`：receive the values the mount actually used; a
 requested size of 0 is already resolved to "to the end of the device".
 **返回**：0 while a volume is mounted, -1 when there is nothing to report.
+
+### `int32 arkrtos_fs_last_error(void);`
+
+```c
+int32 arkrtos_fs_last_error(void);
+```
+
+**Error of the last failed call on *this* core (0 when none)**
+Whatever littlefs returned is passed through unchanged; failures
+raised by this facade itself use codes <= -1000 (ARKRTOS_FS_ERR_*).
+Print the number, and arkrtos_fs_error_name() adds the symbol.
+The slot is per core: on an SMP build another core's failure does
+not overwrite the reason this core just observed.
 
 ### `uint8 arkrtos_fs_last_is_noent(void);`
 
@@ -8164,6 +8190,18 @@ uint32 arkrtos_linux_abi_rseq_preempt(void *p_frame);
 [start_ip, start_ip + post_commit) 里」这一种现场；其余一律不动帧。
 默认档（ARKRTOS_USE_LINUX_ABI=0）编译成 0，port 里的调用点也在
 #if 里，默认镜像不产生符号、不产生费用。
+
+### `void arkrtos_linux_abi_rseq_cpu_update(int32 task_id);`
+
+```c
+void arkrtos_linux_abi_rseq_cpu_update(int32 task_id);
+```
+
+**把当前核号写回指定任务的 rseq.cpu_id / cpu_id_start（Linux 语义）**
+- `task_id`：即将在本核开始运行的任务号；<=0 或不合法时什么都不做
+调用点在"本核开始跑某任务"处（对称调度 switch_in），那时页表窗口
+已切到该任务。任务没注册 rseq 时是空操作。单核档核号恒 0，写回值
+与注册时相同，行为不变。
 
 ## kernelsrc/include/arkrtos_loader.h
 
@@ -11166,6 +11204,22 @@ int32 arkrtos_smp_sched_sym_stat(uint32 cpu, uint32 *out);
 **返回**：0=成功；-1=out 为空 / 核号非法
 > 说明：只在 `ARKRTOS_USE_SMP_SYMMETRIC=1` 时存在；关档不声明符号。
 
+### `uint32 arkrtos_smp_sched_resume(uint32 cpu, uint32 frame);`
+
+```c
+uint32 arkrtos_smp_sched_resume(uint32 cpu, uint32 frame);
+```
+
+**故障摘任务后、次核现场「续上」新任务（对称档专用）**
+- `cpu`：本核号（必须是次核）
+- `frame`：已由 arkrtos_cpu_fault_kill() 换成的新任务帧
+**返回**：要 ertn 恢复的帧
+与 arkrtos_smp_sched_switch() 的区别只有「换人」这一步：故障路径里
+arkrtos_sched_activate() 已经换过了，这里只补本核记账与出口计划
+（装窗口 / 补 PRMD 在次核汇编出口的 arkrtos_smp_sched_prepare 落地）。
+> 说明：只能在**次核异常里、且已经换帧之后**调用；调用时本核仍持有 trap
+入口那一层内核锁（出口还会 bkl_leave 一次）。
+
 ### `uint8 arkrtos_smp_sched_owned_by_other(int32 task_idx);`
 
 ```c
@@ -11207,6 +11261,18 @@ void arkrtos_smp_sched_prepare(void *frame);
 本核静态栈之后（此刻 sp 还指向被打断任务的栈，可能就在旧窗口里，
 就地写栈会改到别人的帧）。其余核/其余上下文调用等于自己把窗口
 换掉，调用方的栈可能当场失效。
+
+### `uint32 arkrtos_smp_trap_stack_base(void);`
+
+```c
+uint32 arkrtos_smp_trap_stack_base(void);
+```
+
+**本核静态 trap 栈的地址区间（含头不含尾）**
+次核异常入口与调度器用它判断「这个帧指针是不是落在 trap 栈上」。
+落在上面只说明一件事：这次异常打断的是上一次异常的处理程序
+（嵌套异常）。此时帧不能当成任务上下文保存/恢复，栈也要接着被
+打断的那一段往下用 —— 详见 arkrtos_context.S 次核入口的注释。
 
 ### `int32 arkrtos_smp_sched_win_stat(uint32 *out);`
 
@@ -11559,6 +11625,39 @@ uint32 arkrtos_smp_sym_get_affinity(int32 task_idx);
 
 **读任务的 CPU 亲和性掩码**
 **返回**：掩码；下标非法时返回 0
+
+### `void arkrtos_smp_sym_affinity_reset(int32 task_idx);`
+
+```c
+void arkrtos_smp_sym_affinity_reset(int32 task_idx);
+```
+
+**把某个任务槽位的亲和性复位成「全部核」**
+槽位复用不许继承上一个任务的亲和性。任务表是静态表，`INVALID`
+的槽位会被下一个任务原样拿走；若不在注册时复位，一个被钉在某颗
+核上的老任务退出后，新任务会莫名其妙只能在那颗核上跑。这不是
+理论风险：`linux_rseq` 的 tick 抢占夹具（两线程都钉 CPU0）就曾
+因此间歇性跑不起来——槽位复用带来的旧掩码把兄弟线程钉在了次核，
+主线程在本核上一个人忙等，节拍永远切不到别人。
+真正的「从父任务继承」由装载器在注册之后调
+`arkrtos_smp_sym_affinity_inherit()` 补上（与 Linux 的 fork 一致：
+只继承父的，不继承"上一个占这个坑的"）。
+- `task_idx`：0 起算的任务下标
+
+### `int32 arkrtos_smp_sym_affinity_inherit(int32 child_idx, int32 parent_i`
+
+```c
+int32 arkrtos_smp_sym_affinity_inherit(int32 child_idx, int32 parent_idx);
+```
+
+**子任务继承父任务的 CPU 亲和性（fork/clone/exec 的既有语义）**
+Linux 的 fork/clone 让子任务继承父任务的 CPU 掩码；execve 也保留。
+注册时掩码已被复位成「全部核」，这里再覆盖成父的那一份。
+必须在「新任务对另一颗核可见」之后仍成立：调用点在装载器关中断
+并持内核锁的段内，另一颗核进不了内核，看不到中间态。
+- `child_idx`：子任务下标（0 起算）
+- `parent_idx`：父任务下标（0 起算）；非法时子任务保持「全部核」
+**返回**：0=已写入；-1=下标非法（不改任何状态）
 
 ### `int32 arkrtos_smp_sym_priv_pinned(int32 task_idx);`
 
@@ -15484,6 +15583,20 @@ static uint32 la_sp_in_app_window(void) {
 
 调用者此刻的 sp 是否落在 App 窗口里
 
+### `static void la_rseq_cpu_fixup(void) {`
+
+```c
+static void la_rseq_cpu_fixup(void) {
+```
+
+**真切换之后，把本核核号写回目标任务的 rseq.cpu_id**
+只在「窗口已经装成目标任务的」这一刻调用（la_switch_prepare 的
+窗口安装段之后）。rseq 快路径由 glibc 直接读用户内存，迁移之后
+不刷新它，per-CPU 变量就会被算到旧的那一核上——这是 Linux 在
+上下文切换时做 rseq_update_cpu_id 的同一条理由。
+内核任务（含 idle）不写：它们的窗口不一定是自己的，写用户内存
+可能落到别人的地址空间里。单核档整段不编（核号恒 0，注册值已对）。
+
 ### `int32 arkrtos_port_paging_switch_to(uint32 space) {`
 
 ```c
@@ -16151,6 +16264,36 @@ static const char *la_ecode_name(uint32 ecode) {
 
 **异常码的短名（只用于打印，不参与判定）**
 
+### `static int32 la_write_fault_handle(uint32 ecode, uint32 estat, la_fram`
+
+```c
+static int32 la_write_fault_handle(uint32 ecode, uint32 estat, la_frame_word **p_frame) {
+```
+
+**写类故障（PIS/PME）的统一处置：mprotect 判据在 COW 之前**
+- `ecode`：异常码（只有 2 = PIS「写无效页」与 4 = PME「写只读页」归这里管）
+- `estat`：ESTAT 原值（PLV0 致命路径打印用）
+- `p_frame`：入: 当前帧；出: 若已换成别的任务的帧则改写
+**返回**：0 = 不归这里管（调用方继续走 App 故障/致命路径）
+1 = 已就地处置（COW 已复制 / 任务已被摘掉但帧未换），出口按原帧结算
+2 = 任务已被摘掉且帧已换成别的任务
+**引导核与次核共用这一份判据**。次核原来没有 COW 分支，后果是
+fork 出来的子进程在次核上写自己的 COW 页时直接致命停机
+（2026-12-07 实测 estat=40000 ecode=0x4，badi 解出 st.w）。
+一处实现、两份入口 —— 两条 trap 路径各写一份必然慢慢分叉，
+而分叉出来的错误只在「任务恰好被分到另一颗核」时出现。
+顺带纠正一处易误读的地方：LoongArch 把「写只读页」报成两种码，
+V=0 是 PIS(2)、V=1 且 WE=0 是 PME(4)。COW 条目是后者 ——
+只认 2 会把它当成越权写打进致命路径。
+mprotect 的违规写**必须排在 COW 前面判**：只读条目上的一次写，若
+那是 mprotect 要的只读，交给 COW 就等于把一次明确的拒绝变成一次
+悄悄成功的复制。处置按 Linux 的默认动作：终止该任务（SIGSEGV 语义），
+**不重启** —— 重启会回到同一条违规指令上，成为无限重启。
+> 说明：本函数**不碰 s_pg_commit**：那是「引导核 la_switch_prepare 的交接
+暗号」，只有引导核的 la_trap_c 出口会消费它；次核走的是
+arkrtos_smp_sched_prepare 装窗口。次核若在这里置位，会在自己放锁
+之后被引导核的下一次出口误读成「我也换了帧」。由调用方按返回值置位。
+
 ### `la_frame_word *la_trap_c(la_frame_word *frame) {`
 
 ```c
@@ -16185,6 +16328,18 @@ la_frame_word *la_smp_trap_c(la_frame_word *frame, uint32 cpu) {
 跨核保护），也不做 App 故障恢复（那套页表与窗口逻辑属于 CPU0）。
 绝不把次核的 SYS 静默放行——放过去就是数据竞争，报错停机是唯一
 诚实的处理。
+
+### `void arkrtos_port_smp_trap_leave(void) {`
+
+```c
+void arkrtos_port_smp_trap_leave(void) {
+```
+
+**次核异常出口：真正离开本核 trap 栈时归还 s_in_trap**
+与 la_smp_trap_c() 入口的 s_in_trap++ 配对。必须由汇编在
+arkrtos_smp_sched_prepare() 之后、`move $sp, $s1` 之前调用 ——
+那之前 sp 还在本核静态 trap 栈上，之后 sp 已经是目标任务的帧
+（可能落在尚未安装的 App 窗口里）。详见 la_smp_trap_c 出口注释。
 
 ### `ARKRTOS_WEAK void arkrtos_port_irq_init(void) {`
 
@@ -17353,6 +17508,23 @@ static uint32 elf_app_task_count(uint32 owner) {
 
 这个 owner 名下的活任务数
 
+### `static void elf_inherit_affinity(int32 child_id, int32 parent_idx) {`
+
+```c
+static void elf_inherit_affinity(int32 child_id, int32 parent_idx) {
+```
+
+**让新任务继承父任务的 CPU 亲和性（fork / clone / exec 的既有语义）**
+注册时 `arkrtos_task_register()` 已把该槽位的掩码复位成「全部核」
+（槽位复用不许继承上一个任务的，见 `arkrtos_smp_sym_affinity_reset`）。
+Linux 的契约是「子任务继承父任务的掩码、execve 保留掩码」，所以
+这里再把父的那一份覆盖上去。
+**必须在调用方的临界区里做**：`arkrtos_task_register()` 返回时新
+任务已经挂进全局就绪集，一放出去另一颗核就可能把它取走；那时再改
+掩码，读数上就成了「先跑在错的核上、下一拍再迁回来」。
+- `child_id`：新任务号（1 起）
+- `parent_idx`：父任务下标（0 起）；非法时保持「全部核」
+
 ### `static int32 elf_interp_path(const char *in, char *out, uint32 cap) {`
 
 ```c
@@ -17575,10 +17747,10 @@ Structure of this file:
 1) the three board callbacks littlefs needs (read/prog/erase),
 each one a translation from "block + offset" into a call on a
 
-### `int32 arkrtos_fs_stat_path(const char *path, uint32 *size, uint32 *is_`
+### `static int32 fs_impl_stat_path(const char *path, uint32 *size, uint32 `
 
 ```c
-int32 arkrtos_fs_stat_path(const char *path, uint32 *size, uint32 *is_dir) {
+static int32 fs_impl_stat_path(const char *path, uint32 *size, uint32 *is_dir) {
 ```
 
 **Size and type of one entry (file or directory).**
@@ -18389,6 +18561,18 @@ static void smp_mask_set(uint32 cpu) {
 - CPU0 任务侧：arkrtos_smp_sched_task_to / _task_back（迁移）；
 - CPU0 节拍侧：arkrtos_smp_sched_poll（收回归还的任务）；
 
+### `uint32 arkrtos_smp_trap_stack_base(void) {`
+
+```c
+uint32 arkrtos_smp_trap_stack_base(void) {
+```
+
+**本核静态 trap 栈的地址区间（含头不含尾）**
+次核异常入口与调度器用它回答一个问题：**这个帧指针是不是落在
+trap 栈上**。落在上面只有一个解释——这次异常打断的是上一次异常的
+处理程序（嵌套异常），此时帧不能当成任务上下文保存/恢复，栈也要
+接着被打断的那一段往下用（见 arkrtos_context.S 次核入口）。
+
 ### `static int32 sms_balance_step(void) {`
 
 ```c
@@ -18417,6 +18601,31 @@ PRMD 全部由 `arkrtos_sched_activate()` 那条既有路径完成——次核
 sp 已经切到本核静态栈；
 2) 换完之后要把内核锁拿回到目标任务被换下时的深度，并登记
 "本核在跑它"（`arkrtos_smp_sym_switch_in`）。
+
+### `uint32 arkrtos_smp_sched_resume(uint32 cpu, uint32 frame) {`
+
+```c
+uint32 arkrtos_smp_sched_resume(uint32 cpu, uint32 frame) {
+```
+
+**故障摘任务后、次核现场「续上」新任务**
+- `cpu`：本核号（必须是次核）
+- `frame`：已由 arkrtos_cpu_fault_kill() 换成的新任务帧
+**返回**：要 ertn 恢复的帧（当前原样返回）
+与 sms_sym_switch 的区别只有「换人」这一步：故障路径里
+arkrtos_sched_activate() 已经把 current 换成别人了，这里只补
+两件本核的事：
+1) 算好装窗口/补 PRMD 的计划（s_pend_space / s_pend_priv）——
+真正的安装在次核汇编出口的 arkrtos_smp_sched_prepare() 里，
+那时 sp 已切到本核静态栈；
+2) 登记「本核在跑它」并把内核锁拿回到目标任务被换下时的深度。
+为什么不直接调 arkrtos_smp_sched_switch：它开口就问
+arkrtos_sched_is_switching()，而故障路径已经换完人，答案必然是
+「不用换」，于是本核的 s_cur / user_in / 窗口计划全部停在旧任务上。
+> 说明：「半配置任务」在这里不做拒绝：sms_plan_prepare 的载荷检查只在
+装载窗口里可能出现，而装载全程持内核锁，本核此刻正处在这条故障
+路径上，天然不可能与它重叠。即便真碰上，也只会退化成「这一拍不装
+窗口」，绝不比停在旧任务上更糟。
 
 ### `void arkrtos_smp_sched_prepare(void *frame) {`
 

@@ -161,6 +161,15 @@ void arkrtos_port_board_init(void)
  * ============================================================ */
 void arkrtos_dev_board_init(void)
 {
+    /* 只有 SHELL_ENABLE == 1 的档（本档 = ark_vm 档）才会把 UART0 注册成
+     * ttyS0：Shell 按设备名打开控制台。SHELL 关的默认档里这个函数返回 0
+     * 但不挂任何设备，默认镜像因此逐位不变。 */
+#if (SHELL_ENABLE == 1)
+    if(arkrtos_board_uart_dev_register() != 0)
+    {
+        arkrtos_board_puts("[board] dev register ttyS0 FAILED\n");
+    }
+#endif
 }
 
 /* ============================================================

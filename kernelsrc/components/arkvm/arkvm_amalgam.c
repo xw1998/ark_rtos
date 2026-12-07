@@ -45,6 +45,13 @@ int arkvm_init(arkvm_vm *vm, const arkvm_port_t *port, void *port_ctx,
     vm->port_ctx = port_ctx;
     vm->arch = ARKVM_ARCH_RV32I;
     vm->flags = ARKVM_CAP_MISALIGNED;
+#if ARKVM_TRACE
+    /* 有轨迹回调才宣称支持轨迹：没有它 CAP_TRACE 是空头支票，guest 读 vminfo 会信。
+       反之 ARKVM_TRACE=0 档整块不编，flags 与 M5 收口完全一致。 */
+    if (port != 0 && port->trace != 0) {
+        vm->flags |= ARKVM_CAP_TRACE;
+    }
+#endif
     vm->running = 0u;
     vm->strict_align = 0u;
     vm->wx_strict = 0u;
@@ -84,6 +91,7 @@ void arkvm_reset(arkvm_vm *vm)
         vm->lx_nosys_cnt[i] = 0u;
     }
     vm->lx_nosys_total = 0u;
+    vm->lx_resv = 0u;
 }
 
 int arkvm_step(arkvm_vm *vm)
@@ -167,6 +175,10 @@ int arkvm_run(arkvm_vm *vm, arkvm_u32 slice_insns)
 *
 *          纪律：快路径只允许"更快地做同一件事"；一旦某个检查不成立，一律退回
 *          mem.c / exec 慢路径，让陷阱码与出错现场跟优化前一致。
+*
+*          M5b（判据 docs/M5b-判据冻结.md）：`ARKVM_TRACE=1` 档在"解码完成、执行之前"
+*          调一次 port->trace。回调指针在分片入口取一次，循环里只剩一次判空；
+*          `ARKVM_TRACE=0` 档整块不编，与 M5 收口的热循环逐字节相同。
 * @author xw
 */
 
@@ -240,6 +252,30 @@ static inline arkvm_u32 ld4a(const arkvm_u8 *p) { return ld4p(p); }
 static inline void st4a(arkvm_u8 *p, arkvm_u32 v) { st4p(p, v); }
 #endif
 
+/* ---------------------------------------------------------------- 保留集 */
+
+/*
+ * 保留集失效（RV32A，M4c 欠账 D 关闭）：规范允许"同 hart 的普通存储不使保留
+ * 失效"，但那样 `lr.w [p]` 之后写同一地址、再 `sc.w [p]` 仍会成功 —— 多 hart /
+ * 多实例下这是错的语义。这里在每次 guest 存储时清掉与目标地址相同的保留
+ * （更保守，规范允许 sc.w 伪失败）。sc.w 自己的存储不会走到这里：它在调用前
+ * 已把保留清了。
+ *
+ * `ARKVM_NO_ATOMIC` 档没有 lr/sc，整块不编，默认档之外零代价。
+ */
+static inline void resv_clear(arkvm_vm *vm, arkvm_u32 addr)
+{
+#if defined(ARKVM_NO_ATOMIC)
+    (void)vm;
+    (void)addr;
+#else
+    /* lx_resv 存的是"地址 + 1"，0 表示无保留；addr 回绕到 0 时不会误清 */
+    if (vm->lx_resv != 0u && (arkvm_u32)(addr + 1u) == vm->lx_resv) {
+        vm->lx_resv = 0u;
+    }
+#endif
+}
+
 /* ---------------------------------------------------------------- 慢路径 */
 
 static int load_u(arkvm_vm *vm, arkvm_u32 addr, arkvm_u32 len, int sign, arkvm_u32 *out)
@@ -272,8 +308,235 @@ static int store_u(arkvm_vm *vm, arkvm_u32 addr, arkvm_u32 len, arkvm_u32 val)
     b[1] = (arkvm_u8)((val >> 8) & 0xFFu);
     b[2] = (arkvm_u8)((val >> 16) & 0xFFu);
     b[3] = (arkvm_u8)((val >> 24) & 0xFFu);
+    resv_clear(vm, addr);
     return arkvm_mem_write(vm, addr, len, b);
 }
+
+#if !defined(ARKVM_NO_COMPRESSED)
+
+/* ---------------------------------------------------------------- RVC 解压 */
+
+/*
+ * 16 位压缩指令 → 等价的 32 位指令（M4c）。
+ *
+ * 纪律：解压只做"换一种写法表达同一条指令"，不引入任何新语义。产物一律落在
+ * RV32IM 既有的 opcode/funct 分支上，因此 exec 里不需要"压缩专用"执行路径 ——
+ * 解压完就当普通 32 位指令跑，陷阱码、访存检查、计数器口径全部复用。
+ *
+ * 编码按规范的象限（inst[1:0]）与 funct3（inst[15:13]）逐格展开。本档没实现的
+ * （F/D 浮点、RV32 下的保留编码、C.EBREAK）返回 0，由调用点报 ILLEGAL ——
+ * 不猜近似语义，也不把不认识的编码当 nop 滑过去。
+ */
+static arkvm_u32 c_i(arkvm_u32 op, arkvm_u32 rd, arkvm_u32 f3, arkvm_u32 rs1, arkvm_u32 imm)
+{
+    return ((imm & 0xFFFu) << 20) | ((rs1 & 31u) << 15) | ((f3 & 7u) << 12) |
+           ((rd & 31u) << 7) | (op & 0x7Fu);
+}
+
+static arkvm_u32 c_r(arkvm_u32 op, arkvm_u32 rd, arkvm_u32 f3, arkvm_u32 rs1,
+                     arkvm_u32 rs2, arkvm_u32 f7)
+{
+    return ((f7 & 0x7Fu) << 25) | ((rs2 & 31u) << 20) | ((rs1 & 31u) << 15) |
+           ((f3 & 7u) << 12) | ((rd & 31u) << 7) | (op & 0x7Fu);
+}
+
+static arkvm_u32 c_s(arkvm_u32 op, arkvm_u32 f3, arkvm_u32 rs1, arkvm_u32 rs2, arkvm_u32 imm)
+{
+    return (((imm >> 5) & 0x7Fu) << 25) | ((rs2 & 31u) << 20) | ((rs1 & 31u) << 15) |
+           ((f3 & 7u) << 12) | ((imm & 0x1Fu) << 7) | (op & 0x7Fu);
+}
+
+static arkvm_u32 c_b(arkvm_u32 f3, arkvm_u32 rs1, arkvm_u32 rs2, arkvm_u32 imm)
+{
+    arkvm_u32 v = imm & 0x1FFFu;
+    return (((v >> 12) & 1u) << 31) | (((v >> 5) & 0x3Fu) << 25) | ((rs2 & 31u) << 20) |
+           ((rs1 & 31u) << 15) | ((f3 & 7u) << 12) | (((v >> 1) & 0xFu) << 8) |
+           (((v >> 11) & 1u) << 7) | 0x63u;
+}
+
+static arkvm_u32 c_j(arkvm_u32 rd, arkvm_u32 imm)
+{
+    arkvm_u32 v = imm & 0x1FFFFFu;
+    return (((v >> 20) & 1u) << 31) | (((v >> 1) & 0x3FFu) << 21) |
+           (((v >> 11) & 1u) << 20) | (((v >> 12) & 0xFFu) << 12) |
+           ((rd & 31u) << 7) | 0x6Fu;
+}
+
+/* C.J / C.JAL 的 12 位立即数（bit0 恒 0） */
+static arkvm_u32 c_imm_j(arkvm_u32 h)
+{
+    arkvm_u32 v = (((h >> 12) & 1u) << 11) | (((h >> 11) & 1u) << 4) |
+                  (((h >> 9) & 3u) << 8) | (((h >> 8) & 1u) << 10) |
+                  (((h >> 7) & 1u) << 6) | (((h >> 6) & 1u) << 7) |
+                  (((h >> 3) & 7u) << 1) | (((h >> 2) & 1u) << 5);
+    return sext(v, 12);
+}
+
+/* C.BEQZ / C.BNEZ 的 9 位立即数 */
+static arkvm_u32 c_imm_b(arkvm_u32 h)
+{
+    arkvm_u32 v = (((h >> 12) & 1u) << 8) | (((h >> 10) & 3u) << 3) |
+                  (((h >> 5) & 3u) << 6) | (((h >> 3) & 3u) << 1) |
+                  (((h >> 2) & 1u) << 5);
+    return sext(v, 9);
+}
+
+/* C.ADDI / C.LI / C.ANDI / C.LUI 共用的 6 位有符号立即数 */
+static arkvm_u32 c_imm6(arkvm_u32 h)
+{
+    return sext((((h >> 12) & 1u) << 5) | ((h >> 2) & 0x1Fu), 6);
+}
+
+/**
+* @brief 16 位压缩指令解压成 32 位；返回 0 表示非法/本档未实现
+* @param h 低 16 位是指令字（高位随便，函数只看低 16 位）
+*/
+arkvm_u32 arkvm_decompress16(arkvm_u32 h)
+{
+    arkvm_u32 q = h & 3u;
+    arkvm_u32 f3 = (h >> 13) & 7u;
+    arkvm_u32 rd = (h >> 7) & 31u;
+    arkvm_u32 rdp = ((h >> 2) & 7u) + 8u;
+    arkvm_u32 rs1p = ((h >> 7) & 7u) + 8u;
+
+    h &= 0xFFFFu;
+
+    if (q == 0u) {
+        /* 象限 0：压栈型（rd' / rs1' 只到 x8..x15），无浮点档 */
+        switch (f3) {
+        case 0u: {              /* C.ADDI4SPN：nzuimm = 0 是保留编码 */
+            arkvm_u32 u = (((h >> 11) & 3u) << 4) | (((h >> 7) & 0xFu) << 6) |
+                          (((h >> 6) & 1u) << 2) | (((h >> 5) & 1u) << 3);
+            if (u == 0u) {
+                return 0u;
+            }
+            return c_i(0x13u, rdp, 0u, 2u, u);
+        }
+        case 2u: {              /* C.LW */
+            arkvm_u32 u = (((h >> 10) & 7u) << 3) | (((h >> 6) & 1u) << 2) |
+                          (((h >> 5) & 1u) << 6);
+            return c_i(0x03u, rdp, 2u, rs1p, u);
+        }
+        case 6u: {              /* C.SW */
+            arkvm_u32 u = (((h >> 10) & 7u) << 3) | (((h >> 6) & 1u) << 2) |
+                          (((h >> 5) & 1u) << 6);
+            return c_s(0x23u, 2u, rs1p, rdp, u);
+        }
+        default:                /* C.FLD/C.FLW/C.FSD/C.FSW 与保留编码 */
+            return 0u;
+        }
+    }
+
+    if (q == 1u) {
+        switch (f3) {
+        case 0u:                /* C.NOP / C.ADDI */
+            return c_i(0x13u, rd, 0u, rd, c_imm6(h));
+        case 1u:                /* C.JAL（RV32） */
+            return c_j(1u, c_imm_j(h));
+        case 2u:                /* C.LI */
+            return c_i(0x13u, rd, 0u, 0u, c_imm6(h));
+        case 3u:
+            if (rd == 2u) {     /* C.ADDI16SP */
+                arkvm_u32 v = (((h >> 12) & 1u) << 9) | (((h >> 6) & 1u) << 4) |
+                              (((h >> 5) & 1u) << 6) | (((h >> 3) & 3u) << 7) |
+                              (((h >> 2) & 1u) << 5);
+                if (v == 0u) {
+                    return 0u;
+                }
+                return c_i(0x13u, 2u, 0u, 2u, sext(v, 10));
+            }
+            {                   /* C.LUI：nzimm = 0 是保留编码 */
+                arkvm_u32 v = (((h >> 12) & 1u) << 5) | ((h >> 2) & 0x1Fu);
+                if (v == 0u) {
+                    return 0u;
+                }
+                return ((sext(v, 6) & 0xFFFFFu) << 12) | ((rd & 31u) << 7) | 0x37u;
+            }
+        case 4u: {
+            /* 象限 1 的 funct3=100 按 inst[11:10] 分两组：
+               00/01/10 = C.SRLI/C.SRAI/C.ANDI（rd' 在 inst[9:7]，
+               inst[4:2] 是 shamt / imm[4:0]）；
+               11       = C.SUB/C.XOR/C.OR/C.AND（bit12 必须为 0，
+               opsel 在 inst[6:5]，rs2' 在 inst[4:2]；bit12=1 是 RV64 档）。
+               注意不要用 rdp：rdp 取的是 inst[4:2]，那是象限 0 的位段。 */
+            arkvm_u32 f2 = (h >> 10) & 3u;
+            if (f2 == 3u) {
+                arkvm_u32 f2b = (h >> 5) & 3u;
+                arkvm_u32 rs2p = ((h >> 2) & 7u) + 8u;
+                if (((h >> 12) & 1u) != 0u) {
+                    return 0u;          /* bit12=1 是 RV64 的 C.SUBW/C.ADDW 档 */
+                }
+                if (f2b == 0u) {        /* C.SUB */
+                    return c_r(0x33u, rs1p, 0u, rs1p, rs2p, 0x20u);
+                }
+                return c_r(0x33u, rs1p, (f2b == 1u) ? 4u : (f2b == 2u) ? 6u : 7u,
+                           rs1p, rs2p, 0u);
+            }
+            if (f2 == 2u) {             /* C.ANDI */
+                return c_i(0x13u, rs1p, 7u, rs1p, c_imm6(h));
+            }
+            if (((h >> 12) & 1u) != 0u) {
+                return 0u;              /* RV32 下 shamt[5]=1 是保留 */
+            }
+            return c_r(0x13u, rs1p, 5u, rs1p, (h >> 2) & 31u,
+                       (f2 == 0u) ? 0x00u : 0x20u);   /* C.SRLI / C.SRAI */
+        }
+        case 5u:                /* C.J */
+            return c_j(0u, c_imm_j(h));
+        case 6u:                /* C.BEQZ */
+            return c_b(0u, rs1p, 0u, c_imm_b(h));
+        default:                /* C.BNEZ */
+            return c_b(1u, rs1p, 0u, c_imm_b(h));
+        }
+    }
+
+    if (q == 2u) {
+        switch (f3) {
+        case 0u:                /* C.SLLI */
+            if (((h >> 12) & 1u) != 0u) {
+                return 0u;
+            }
+            return c_r(0x13u, rd, 1u, rd, (h >> 2) & 31u, 0u);
+        case 2u: {              /* C.LWSP */
+            arkvm_u32 u = (((h >> 12) & 1u) << 5) | (((h >> 4) & 7u) << 2) |
+                          (((h >> 2) & 3u) << 6);
+            if (rd == 0u) {
+                return 0u;
+            }
+            return c_i(0x03u, rd, 2u, 2u, u);
+        }
+        case 4u: {
+            arkvm_u32 rs2 = (h >> 2) & 31u;
+            if (((h >> 12) & 1u) == 0u) {
+                if (rs2 == 0u) {
+                    if (rd == 0u) {
+                        return 0u;
+                    }
+                    return c_i(0x67u, 0u, 0u, rd, 0u);      /* C.JR */
+                }
+                return c_r(0x33u, rd, 0u, 0u, rs2, 0u);    /* C.MV */
+            }
+            if (rs2 == 0u) {
+                if (rd == 0u) {
+                    return 0u;                             /* C.EBREAK：不做 */
+                }
+                return c_i(0x67u, 1u, 0u, rd, 0u);         /* C.JALR */
+            }
+            return c_r(0x33u, rd, 0u, rd, rs2, 0u);        /* C.ADD */
+        }
+        case 6u: {              /* C.SWSP */
+            arkvm_u32 u = (((h >> 9) & 0xFu) << 2) | (((h >> 7) & 3u) << 6);
+            return c_s(0x23u, 2u, 2u, (h >> 2) & 31u, u);
+        }
+        default:                /* C.FLDSP/C.FLWSP/C.FSDSP/C.FSWSP */
+            return 0u;
+        }
+    }
+
+    return 0u;                  /* 象限 3 不存在 */
+}
+
+#endif /* !ARKVM_NO_COMPRESSED：关档时整块解压表不进镜像 */
 
 /* ---------------------------------------------------------------- 热循环 */
 
@@ -316,6 +579,13 @@ int arkvm_run_burst(arkvm_vm *vm, arkvm_u32 n)
     arkvm_u32 lds = vm->st.loads;
     arkvm_u32 sts = vm->st.stores;
     arkvm_u32 k;
+#if ARKVM_TRACE
+    /* 轨迹回调只在本片入口取一次：循环里是一条"指针非空则调用"的判空，
+       TRACE=0 档整块不编（默认档热循环逐字节不变，见 M5b 判据 T6）。 */
+    void (*const trac)(void *, const arkvm_trace_rec_t *) =
+        ((vm->flags & ARKVM_CAP_TRACE) != 0u && vm->port != 0
+         && vm->port->trace != 0) ? vm->port->trace : 0;
+#endif
 
     fhi = fhi_lim;
     if (gspan != 0u) {
@@ -326,7 +596,7 @@ int arkvm_run_burst(arkvm_vm *vm, arkvm_u32 n)
             fhi = glo - 4u;           /* 红区之上不可取指：窗口上沿截断 */
         }
     }
-    if (wx != 0u || (early_off & 3u) != 0u) {
+    if (wx != 0u || (early_off & (ARKVM_FETCH_ALIGN - 1u)) != 0u) {
         fok = 0u;                     /* 必须走 arkvm_fetch 才能报出正确陷阱 */
         fhi = 0u;
     }
@@ -373,6 +643,30 @@ int arkvm_run_burst(arkvm_vm *vm, arkvm_u32 n)
     } while (0)
 
 /*
+ * 轨迹发射（M5b）：一条记录 = 一条指令。超指令融合会一口气执行两条，
+ * 所以融合路径要再补一条，否则"轨迹条数 == insns"这条判据（T2）过不去
+ * —— musl hello 就是这么抓出来的：191 条指令只有 190 条记录。
+ */
+#if ARKVM_TRACE
+#define TRACE_EMIT(pc_off, inst_v, seq_v, len_v)                                \
+    do {                                                                        \
+        if (trac != 0) {                                                        \
+            arkvm_trace_rec_t rec_;                                             \
+            rec_.pc = bva + (pc_off);                                           \
+            rec_.inst = (inst_v);                                               \
+            rec_.seq = (seq_v);                                                 \
+            rec_.len = (arkvm_u8)(len_v);                                       \
+            rec_.pad[0] = 0u;                                                   \
+            rec_.pad[1] = 0u;                                                   \
+            rec_.pad[2] = 0u;                                                   \
+            trac(vm->port_ctx, &rec_);                                          \
+        }                                                                       \
+    } while (0)
+#else
+#define TRACE_EMIT(pc_off, inst_v, seq_v, len_v) do { } while (0)
+#endif
+
+/*
  * 超指令：base 是第一条（lui/addi）算出的值，rd1 是它写的寄存器。
  * 命中则执行两条、off += 8 并 continue；未命中什么也不做。
  * 陷阱归第二条：把 fault.inst 置成 i2、vm->pc 置成下一条再走慢路径。
@@ -382,7 +676,8 @@ int arkvm_run_burst(arkvm_vm *vm, arkvm_u32 n)
 #else
 #define TRY_FUSE(base, rd1)                                                     \
     do {                                                                        \
-        if (fok != 0u && (off + 4u) <= fhi) {                                  \
+        if (ilen == 4u && (off & 3u) == 0u && fok != 0u &&                     \
+            (off + 4u) <= fhi) {                                               \
             arkvm_u32 i2 = ld4a(ar + (off + 4u));                               \
             arkvm_u32 op2 = i2 & 0x7Fu;                                         \
             if ((i2 & 3u) == 3u && (op2 == 0x03u || op2 == 0x23u) &&            \
@@ -393,6 +688,7 @@ int arkvm_run_burst(arkvm_vm *vm, arkvm_u32 n)
                 if (op2 == 0x03u) {                                             \
                     if (rd2 != 0u) {                                            \
                         a2 = ((base) + sext(i2 >> 20, 12)) - bva;               \
+                        TRACE_EMIT(off + 4u, i2, cnt, 4u);                      \
                         cnt++;                                                  \
                         arkvm_hit(vm, INS_LW);                                  \
                         if (!sa && IN_RANGE(a2, 4u) && !IN_GUARD(a2, 4u)) {     \
@@ -414,9 +710,11 @@ int arkvm_run_burst(arkvm_vm *vm, arkvm_u32 n)
                 } else {                                                        \
                     arkvm_u32 v2 = g[(i2 >> 20) & 0x1Fu];                       \
                     a2 = ((base) + imm_s(i2)) - bva;                            \
+                    TRACE_EMIT(off + 4u, i2, cnt, 4u);                          \
                     cnt++;                                                      \
                     arkvm_hit(vm, INS_SW);                                      \
                     if (!sa && IN_RANGE(a2, 4u) && !IN_GUARD(a2, 4u)) {         \
+                        resv_clear(vm, bva + a2);                               \
                         ST4(a2, v2);                                            \
                         sts++;                                                  \
                     } else {                                                    \
@@ -438,26 +736,45 @@ int arkvm_run_burst(arkvm_vm *vm, arkvm_u32 n)
 
     for (k = 0; k < n; k++) {
         arkvm_u32 inst, op, imm, noff, tmp, val;
+        arkvm_u32 ilen;
         arkvm_u32 fused = 0u;
 
         /* ---- 取指：快路径直接拼装，任一检查不成立走 arkvm_fetch（陷阱口径唯一） */
         if (fok != 0u && off <= fhi) {
-            inst = ld4a(ar + off);
+            /* fhi 已经保证 off+4 在界内；2 模 4 的起点只能用逐字节版本 */
+            inst = ((off & 3u) == 0u) ? ld4a(ar + off) : ld4p(ar + off);
         } else {
             VM_SYNC();
-            if (arkvm_fetch(vm, &inst) != 0) {
+            if (arkvm_fetch(vm, &inst, &ilen) != 0) {
                 vm->fault.inst = 0u;   /* 取指失败：没有指令字可留 */
                 return ARKVM_TRAP;
             }
         }
+#if defined(ARKVM_NO_COMPRESSED)
         if ((inst & 3u) != 3u) {
             VM_SYNC();
             vm->fault.inst = inst;
             return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL_NOCOMPRESSED, PC());
         }
+        ilen = 4u;
+#else
+        ilen = 4u;
+        if ((inst & 3u) != 3u) {
+            arkvm_u32 d = arkvm_decompress16(inst);
+            if (d == 0u) {
+                /* 非法/未实现的压缩编码：仍报 ILLEGAL，fault.inst 保留 16 位原文 */
+                VM_SYNC();
+                vm->fault.inst = inst & 0xFFFFu;
+                return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, PC());
+            }
+            inst = d;
+            ilen = 2u;
+        }
+#endif
 
         op = inst & 0x7Fu;
-        noff = off + 4u;
+        noff = off + ilen;
+        TRACE_EMIT(off, inst, cnt, ilen);   /* 解码后、执行前；默认档是空语句 */
         cnt++;                      /* 陷阱也算"已执行到这条"：与优化前口径相同 */
 
         if (op == 0x13u && ((inst >> 12) & 7u) == 0u) {   /* ADDI rd, rs1, imm */
@@ -492,7 +809,7 @@ int arkvm_run_burst(arkvm_vm *vm, arkvm_u32 n)
         case 0x6F: /* JAL */
             imm = imm_j(inst);
             tmp = off + imm;
-            if ((tmp & 3u) != 0u) {
+            if ((tmp & (ARKVM_FETCH_ALIGN - 1u)) != 0u) {
                 VM_SYNC();
                 vm->fault.inst = inst;
                 return (int)arkvm_trap(vm, ARKVM_FAULT_MISALIGN_FETCH, bva + tmp);
@@ -512,7 +829,7 @@ int arkvm_run_burst(arkvm_vm *vm, arkvm_u32 n)
             }
             imm = imm_i(inst);
             tmp = (g[RS1] + imm) & ~1u;
-            if ((tmp & 3u) != 0u) {
+            if ((tmp & (ARKVM_FETCH_ALIGN - 1u)) != 0u) {
                 VM_SYNC();
                 vm->fault.inst = inst;
                 return (int)arkvm_trap(vm, ARKVM_FAULT_MISALIGN_FETCH, tmp);
@@ -540,7 +857,7 @@ int arkvm_run_burst(arkvm_vm *vm, arkvm_u32 n)
             }
             if (tmp) {
                 tmp = off + imm;
-                if ((tmp & 3u) != 0u) {
+                if ((tmp & (ARKVM_FETCH_ALIGN - 1u)) != 0u) {
                     VM_SYNC();
                     vm->fault.inst = inst;
                     return (int)arkvm_trap(vm, ARKVM_FAULT_MISALIGN_FETCH, bva + tmp);
@@ -636,6 +953,7 @@ int arkvm_run_burst(arkvm_vm *vm, arkvm_u32 n)
             switch (F3) {
             case 0u: /* SB */
                 if (!sa && IN_RANGE(toff, 1u) && !IN_GUARD(toff, 1u)) {
+                    resv_clear(vm, bva + toff);
                     ar[toff] = (arkvm_u8)(g[RS2] & 0xFFu);
                     sts++;
                 } else {
@@ -650,6 +968,7 @@ int arkvm_run_burst(arkvm_vm *vm, arkvm_u32 n)
                 if (!sa && IN_RANGE(toff, 2u) && !IN_GUARD(toff, 2u)) {
                     arkvm_u8 *q = (arkvm_u8 *)(ar + toff);
                     arkvm_u32 v2 = g[RS2];
+                    resv_clear(vm, bva + toff);
                     q[0] = (arkvm_u8)(v2 & 0xFFu);
                     q[1] = (arkvm_u8)((v2 >> 8) & 0xFFu);
                     sts++;
@@ -663,6 +982,7 @@ int arkvm_run_burst(arkvm_vm *vm, arkvm_u32 n)
                 break;
             case 2u: /* SW */
                 if (!sa && IN_RANGE(toff, 4u) && !IN_GUARD(toff, 4u)) {
+                    resv_clear(vm, bva + toff);
                     ST4(toff, g[RS2]);
                     sts++;
                 } else {
@@ -730,6 +1050,70 @@ int arkvm_run_burst(arkvm_vm *vm, arkvm_u32 n)
             break;
 
         case 0x33: /* OP */
+            if (F7 == 0x01u) { /* M 扩展（M4c）：真 musl 二进制里乘法/除法是硬件指令 */
+                arkvm_u32 a1 = g[RS1];
+                arkvm_u32 b1 = g[RS2];
+                switch (F3) {
+                case 0u:            /* MUL：低 32 位 */
+                    tmp = (arkvm_u32)((arkvm_u64)a1 * (arkvm_u64)b1);
+                    arkvm_hit(vm, INS_MUL);
+                    break;
+                case 1u:            /* MULH：有符号×有符号的高 32 位 */
+                    tmp = (arkvm_u32)(((arkvm_u64)(arkvm_i64)(arkvm_i32)a1 *
+                                       (arkvm_u64)(arkvm_i64)(arkvm_i32)b1) >> 32);
+                    arkvm_hit(vm, INS_MULH);
+                    break;
+                case 2u:            /* MULHSU：有符号×无符号 */
+                    tmp = (arkvm_u32)(((arkvm_u64)(arkvm_i64)(arkvm_i32)a1 *
+                                       (arkvm_u64)b1) >> 32);
+                    arkvm_hit(vm, INS_MULHSU);
+                    break;
+                case 3u:            /* MULHU：无符号×无符号 */
+                    tmp = (arkvm_u32)(((arkvm_u64)a1 * (arkvm_u64)b1) >> 32);
+                    arkvm_hit(vm, INS_MULHU);
+                    break;
+                case 4u:            /* DIV：除零商 -1；INT_MIN/-1 商 INT_MIN（不触发 UB） */
+                {
+                    arkvm_i32 x = (arkvm_i32)a1;
+                    arkvm_i32 y = (arkvm_i32)b1;
+                    if (y == 0) {
+                        tmp = 0xFFFFFFFFu;
+                    } else if (x == (arkvm_i32)(-2147483647 - 1) && y == -1) {
+                        tmp = 0x80000000u;
+                    } else {
+                        tmp = (arkvm_u32)(x / y);
+                    }
+                    arkvm_hit(vm, INS_DIV);
+                    break;
+                }
+                case 5u:            /* DIVU */
+                    tmp = (b1 == 0u) ? 0xFFFFFFFFu : (a1 / b1);
+                    arkvm_hit(vm, INS_DIVU);
+                    break;
+                case 6u:            /* REM：除零余 = 被除数 */
+                {
+                    arkvm_i32 x = (arkvm_i32)a1;
+                    arkvm_i32 y = (arkvm_i32)b1;
+                    if (y == 0) {
+                        tmp = a1;
+                    } else if (x == (arkvm_i32)(-2147483647 - 1) && y == -1) {
+                        tmp = 0u;
+                    } else {
+                        tmp = (arkvm_u32)(x % y);
+                    }
+                    arkvm_hit(vm, INS_REM);
+                    break;
+                }
+                default:            /* REMU：除零余 = 被除数 */
+                    tmp = (b1 == 0u) ? a1 : (a1 % b1);
+                    arkvm_hit(vm, INS_REMU);
+                    break;
+                }
+                if (RD != 0u) {
+                    g[RD] = tmp;
+                }
+                break;
+            }
             switch (F3) {
             case 0u:
                 if (F7 == 0u) {
@@ -817,6 +1201,89 @@ int arkvm_run_burst(arkvm_vm *vm, arkvm_u32 n)
                 return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, PC());
             }
             break;
+
+        case 0x2F: { /* AMO（A 扩展，M4c）：lr.w / sc.w / 9 条 amo*.w */
+#if defined(ARKVM_NO_ATOMIC)
+            VM_SYNC();
+            vm->fault.inst = inst;
+            return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, PC());
+#else
+            arkvm_u32 f5 = (inst >> 27) & 0x1Fu;
+            arkvm_u32 addr = g[RS1];
+            arkvm_u32 old;
+
+            /* 只有 .W（RV32 下字宽唯一）；aq/rl 两位在单 hart 下没有可观测效果 */
+            /* 合法 funct5：0x00/0x04/0x08/0x0C/0x10/0x14/0x18/0x1C（amo*.w，
+               低 2 位恒 0）+ 0x01（amoswap）+ 0x02（lr）+ 0x03（sc） */
+            if (F3 != 2u || f5 > 0x1Cu ||
+                ((f5 & 3u) != 0u && f5 != 0x01u && f5 != 0x02u && f5 != 0x03u)) {
+                VM_SYNC();
+                vm->fault.inst = inst;
+                return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, PC());
+            }
+            VM_SYNC();
+            vm->fault.inst = inst;
+            if (f5 == 0x02u) {                  /* LR.W：rs2 必须为 0 */
+                if (RS2 != 0u) {
+                    return (int)arkvm_trap(vm, ARKVM_FAULT_ILLEGAL, PC());
+                }
+                if (load_u(vm, addr, 4u, 0, &old) != 0) {
+                    return ARKVM_TRAP;
+                }
+                lds = vm->st.loads;
+                vm->lx_resv = addr + 1u;        /* 存"地址 + 1"：0 = 无保留 */
+                if (RD != 0u) {
+                    g[RD] = old;
+                }
+                arkvm_hit(vm, INS_LR);
+                break;
+            }
+            if (f5 == 0x03u) {                  /* SC.W：无保留则失败且不写内存 */
+                arkvm_u32 ok = (vm->lx_resv == addr + 1u) ? 0u : 1u;
+                vm->lx_resv = 0u;
+                if (ok == 0u) {
+                    if (store_u(vm, addr, 4u, g[RS2]) != 0) {
+                        return ARKVM_TRAP;
+                    }
+                    sts = vm->st.stores;
+                }
+                if (RD != 0u) {
+                    g[RD] = ok;
+                }
+                arkvm_hit(vm, INS_SC);
+                break;
+            }
+            {
+                arkvm_u32 src, nv;
+
+                if (load_u(vm, addr, 4u, 0, &old) != 0) {
+                    return ARKVM_TRAP;
+                }
+                lds = vm->st.loads;
+                src = g[RS2];
+                switch (f5) {
+                case 0x00u: nv = old + src; break;                                /* AMOADD.W */
+                case 0x01u: nv = src; break;                                      /* AMOSWAP.W */
+                case 0x04u: nv = old ^ src; break;                                /* AMOXOR.W */
+                case 0x08u: nv = old | src; break;                                /* AMOOR.W */
+                case 0x0Cu: nv = old & src; break;                                /* AMOAND.W */
+                case 0x10u: nv = ((arkvm_i32)old < (arkvm_i32)src) ? old : src; break; /* AMOMIN.W */
+                case 0x14u: nv = ((arkvm_i32)old > (arkvm_i32)src) ? old : src; break; /* AMOMAX.W */
+                case 0x18u: nv = (old < src) ? old : src; break;                  /* AMOMINU.W */
+                default:    nv = (old > src) ? old : src; break;                  /* AMOMAXU.W */
+                }
+                if (store_u(vm, addr, 4u, nv) != 0) {
+                    return ARKVM_TRAP;
+                }
+                sts = vm->st.stores;
+                if (RD != 0u) {
+                    g[RD] = old;
+                }
+                arkvm_hit(vm, INS_AMO);
+                break;
+            }
+#endif
+        }
 
         case 0x0F: /* MISC-MEM */
             if (F3 == 0u) {
@@ -906,10 +1373,14 @@ int arkvm_step_impl(arkvm_vm *vm)
 *             不会出现"首地址在内、末尾越界"的半通路径。
 *          2) 非对齐访存在这里用字节拆装（RISC-V 允许实现支持非对齐）；
 *             strict_align 档改成报陷阱，用于负对照。
-*          3) 栈红区是 arena 内部的一段"洞"：任何访问落在 [guard_lo, guard_hi)
+*          3) 取指按 C 扩展的两档长度来读：低 2 位不是 0b11 就是 16 位指令，
+*             只读 2 字节、只要 2 字节在界内；32 位指令允许落在 2 模 4 地址上
+*             （RVC 规范允许 16 位对齐的 32 位指令，riscv-tests 的 rvc.S 就是这么考的）。
+*             `ARKVM_NO_COMPRESSED` 档回到"只收 4 对齐的 4 字节指令"。
+*          4) 栈红区是 arena 内部的一段"洞"：任何访问落在 [guard_lo, guard_hi)
 *             都报 STACK_OVERFLOW，而不是 LOAD_OOB——诊断要能一眼分辨"栈溢出"
 *             和"野指针"，否则两类缺陷会被同一句日志吞掉。
-*          4) 取指额外做 W^X 检查（wx_strict 档）：pc 必须落在某个 PT_LOAD
+*          5) 取指额外做 W^X 检查（wx_strict 档）：pc 必须落在某个 PT_LOAD
 *             可执行段里，防止数据区被当代码跑。
 * @author xw
 */
@@ -984,23 +1455,43 @@ int arkvm_mem_write(arkvm_vm *vm, arkvm_u32 addr, arkvm_u32 len, const void *src
 
 /* ---------------------------------------------------------------- 取指 */
 
-int arkvm_fetch(arkvm_vm *vm, arkvm_u32 *out)
+int arkvm_fetch(arkvm_vm *vm, arkvm_u32 *out, arkvm_u32 *len)
 {
-    arkvm_u32 i;
+    arkvm_u32 i, n;
 
-    if ((vm->pc & 3u) != 0u) {
+    /* 对齐：C 扩展下只要求 2 字节对齐；关掉 C 时仍是 4（见 ARKVM_FETCH_ALIGN） */
+    if ((vm->pc & (ARKVM_FETCH_ALIGN - 1u)) != 0u) {
         return (int)arkvm_trap(vm, ARKVM_FAULT_MISALIGN_FETCH, vm->pc);
     }
-    if (!arkvm_range_ok(vm, vm->pc, 4u)) {
+    if (!arkvm_range_ok(vm, vm->pc, 2u)) {
         return (int)arkvm_trap(vm, ARKVM_FAULT_FETCH_OOB, vm->pc);
     }
-    if (arkvm_in_guard(vm, vm->pc, 4u)) {
+    if (arkvm_in_guard(vm, vm->pc, 2u)) {
         return (int)arkvm_trap(vm, ARKVM_FAULT_STACK_OVERFLOW, vm->pc);
+    }
+#if defined(ARKVM_NO_COMPRESSED)
+    n = 4u;
+#else
+    {
+        arkvm_u32 h;
+        const arkvm_u8 *q = vm->arena + (vm->pc - vm->base_va);
+        h = (arkvm_u32)q[0] | ((arkvm_u32)q[1] << 8);
+        /* inst[1:0] != 0b11 = 16 位指令；否则是 32 位（可能跨 2 模 4 地址） */
+        n = ((h & 3u) == 3u) ? 4u : 2u;
+    }
+#endif
+    if (n == 4u) {
+        if (!arkvm_range_ok(vm, vm->pc, 4u)) {
+            return (int)arkvm_trap(vm, ARKVM_FAULT_FETCH_OOB, vm->pc);
+        }
+        if (arkvm_in_guard(vm, vm->pc, 4u)) {
+            return (int)arkvm_trap(vm, ARKVM_FAULT_STACK_OVERFLOW, vm->pc);
+        }
     }
     if (vm->wx_strict) {
         int ok = 0;
         for (i = 0; i < vm->exec_seg_count; i++) {
-            if (vm->pc >= vm->exec_seg[i].lo && vm->pc + 4u <= vm->exec_seg[i].hi) {
+            if (vm->pc >= vm->exec_seg[i].lo && vm->pc + n <= vm->exec_seg[i].hi) {
                 ok = 1;
                 break;
             }
@@ -1011,9 +1502,14 @@ int arkvm_fetch(arkvm_vm *vm, arkvm_u32 *out)
     }
     {
         const arkvm_u8 *p = vm->arena + (vm->pc - vm->base_va);
-        *out = (arkvm_u32)p[0] | ((arkvm_u32)p[1] << 8) |
-               ((arkvm_u32)p[2] << 16) | ((arkvm_u32)p[3] << 24);
+        if (n == 2u) {
+            *out = (arkvm_u32)p[0] | ((arkvm_u32)p[1] << 8);
+        } else {
+            *out = (arkvm_u32)p[0] | ((arkvm_u32)p[1] << 8) |
+                   ((arkvm_u32)p[2] << 16) | ((arkvm_u32)p[3] << 24);
+        }
     }
+    *len = n;
     return 0;
 }
 
@@ -1124,9 +1620,11 @@ int arkvm_syscall(arkvm_vm *vm)
     arkvm_i32 rc;
     int i;
 
+#if !ARKVM_NO_LINUX
     if (vm->abi == ARKVM_ABI_LINUX) {
         return arkvm_linux_syscall(vm);
     }
+#endif
 
     vm->st.ecalls++;
     for (i = 0; i < 6; i++) {
@@ -1237,7 +1735,7 @@ int arkvm_syscall(arkvm_vm *vm)
         info.image_size = vm->image_size;
         info.stack_size = vm->stack_size;
         info.insn_count = vm->st.insns;
-        for (k = 0; k < 24u && vm->name[k] != 0u; k++) {
+        for (k = 0; k < sizeof(vm->name) && vm->name[k] != 0u; k++) {
             info.name[k] = (char)vm->name[k];
         }
         if (n != 0u && copy_out(vm, a[0], &info, n) == 0) {
@@ -1305,7 +1803,8 @@ int arkvm_syscall(arkvm_vm *vm)
 *          比装不上更危险（它会跑，但跑的是两份代码拼起来的东西）。
 *
 *          栈按 Linux 约定构造：
-*              sp → [argc][argv0..argvN-1][0][envp 0][字符串...]
+*              sp → [argc][argv0..argvN-1][0][envp 0][auxv...][AT_RANDOM][字符串...]
+*          默认 ABI 不摆 auxv（argv/envp 之后的第一个字就是 0，与 M0 逐字节一致）。
 *          crt0 只需读 a0/a1 就能拿到 argc/argv，与既有 Ark RTOS ELF 档同源。
 *
 *          栈底与堆顶之间留红区（默认 1 KB）：堆增长被 heap_limit 挡住，
@@ -1352,6 +1851,13 @@ static void wr32(arkvm_u8 *p, arkvm_u32 v)
     p[3] = (arkvm_u8)((v >> 24) & 0xFFu);
 }
 
+/** @brief 写一条 auxv 键值对（u32 type + u32 val，rv32 口径） */
+static void wr_pair(arkvm_u8 *p, arkvm_u32 k, arkvm_u32 v)
+{
+    wr32(p, k);
+    wr32(p + 4u, v);
+}
+
 static void set_name(arkvm_vm *vm, const char *path)
 {
     const char *base = path;
@@ -1371,12 +1877,26 @@ static void set_name(arkvm_vm *vm, const char *path)
 
 /* ---------------------------------------------------------------- 栈 */
 
-static int build_stack(arkvm_vm *vm, const arkvm_boot_t *boot)
+/* Linux 人格 auxv 条目数（13 条 + AT_NULL） */
+#define LXA_PAIRS 14u
+
+/**
+* @brief 往 guest 栈上摆 argv/envp，Linux 人格再加 auxv
+* @note auxv 是 musl 启动期的硬依赖：缺它时 musl 会把 argv 之后的栈顶残留当
+*       auxv 读（实测第一批读数就撞 load-oob，pc=0x111f2）。AT_PHDR 直接指向
+*       已装进 arena 的程序头表（它在第一个 PT_LOAD 里），不额外复制；
+*       AT_RANDOM 只给 16 个 0——__init_ssp 只要求这段可读。
+*       phdr_va 为 0 表示没找到覆盖程序头表的 PT_LOAD，此时 musl 视为无 phdr。
+*/
+static int build_stack(arkvm_vm *vm, const arkvm_boot_t *boot,
+                       arkvm_u32 phdr_va, arkvm_u32 phnum, arkvm_u32 phentsize)
 {
     arkvm_u32 sp = vm->stack_top;
     arkvm_u32 addrs[16];
     arkvm_u32 n = 0;
-    arkvm_u32 i, len;
+    arkvm_u32 i, len, need;
+    arkvm_u32 linux = (vm->abi == ARKVM_ABI_LINUX) ? 1u : 0u;
+    arkvm_u32 rand_va = 0u, auxv_va = 0u;
     arkvm_u8 *node;
 
     if (vm->guard_hi + 256u >= sp) {
@@ -1415,17 +1935,29 @@ static int build_stack(arkvm_vm *vm, const arkvm_boot_t *boot)
 
     /* 对齐到 8，摆 argv 数组与 envp */
     sp &= ~7u;
-    if (sp <= vm->guard_hi + 64u) {
-        return IMG_ERR_STACK;
-    }
     /* 需要 n+3 个字：argc、argv[n]、argv 终止 0、envp 终止 0。
        少算一个会让最后一个字写进最长/最低那串参数的首字节（曾实测
-       argv 最后一个参数变成空串，且是否复现取决于栈指针对齐）。 */
-    if ((n + 3u) * 4u >= sp - vm->guard_hi) {
+       argv 最后一个参数变成空串，且是否复现取决于栈指针对齐）。
+       Linux 人格再往上要 16 B（AT_RANDOM）+ LXA_PAIRS 对 auxv。 */
+    need = (n + 3u) * 4u;
+    if (linux != 0u) {
+        need += 16u + LXA_PAIRS * 8u;
+    }
+    if (sp <= vm->guard_hi + 64u || need >= sp - vm->guard_hi) {
         return IMG_ERR_STACK;
     }
+    if (linux != 0u) {
+        /* 地址从低到高：[argc][argv][0][envp 0][auxv][AT_RANDOM 16 B][字符串] */
+        sp -= 16u;
+        rand_va = sp;
+        for (i = 0; i < 16u; i++) {
+            vm->arena[sp - vm->base_va + i] = 0u;
+        }
+        sp -= LXA_PAIRS * 8u;
+        auxv_va = sp;
+    }
     sp -= (n + 3u) * 4u;
-    /* sp: [argc][argv0..argvN-1][0][envp0=0] */
+    /* sp: [argc][argv0..argvN-1][0][envp0=0][auxv...] */
     wr32(vm->arena + (sp - vm->base_va), n);
     for (i = 0; i < n; i++) {
         wr32(vm->arena + (sp - vm->base_va) + 4u + i * 4u, addrs[i]);
@@ -1433,18 +1965,126 @@ static int build_stack(arkvm_vm *vm, const arkvm_boot_t *boot)
     wr32(vm->arena + (sp - vm->base_va) + 4u + n * 4u, 0u);
     wr32(vm->arena + (sp - vm->base_va) + 8u + n * 4u, 0u);
 
+    if (linux != 0u) {
+        arkvm_u8 *ap = vm->arena + (auxv_va - vm->base_va);
+        wr_pair(ap +   0u,  6u, 4096u);      /* AT_PAGESZ */
+        wr_pair(ap +   8u,  3u, phdr_va);    /* AT_PHDR */
+        wr_pair(ap +  16u,  5u, phnum);      /* AT_PHNUM */
+        wr_pair(ap +  24u,  4u, phentsize);  /* AT_PHENT */
+        wr_pair(ap +  32u,  9u, vm->pc);     /* AT_ENTRY */
+        wr_pair(ap +  40u,  7u, 0u);         /* AT_BASE（无解释器） */
+        wr_pair(ap +  48u, 16u, 0u);         /* AT_HWCAP */
+        wr_pair(ap +  56u, 11u, 0u);         /* AT_UID */
+        wr_pair(ap +  64u, 12u, 0u);         /* AT_EUID */
+        wr_pair(ap +  72u, 13u, 0u);         /* AT_GID */
+        wr_pair(ap +  80u, 14u, 0u);         /* AT_EGID */
+        wr_pair(ap +  88u, 23u, 0u);         /* AT_SECURE */
+        wr_pair(ap +  96u, 25u, rand_va);    /* AT_RANDOM */
+        wr_pair(ap + 104u,  0u, 0u);         /* AT_NULL */
+    }
+
     vm->gpr[ARKVM_REG_SP] = sp;
     vm->gpr[ARKVM_REG_A0] = n;
     vm->gpr[ARKVM_REG_A1] = sp + 4u;
     return 0;
 }
 
+/* ---------------------------------------------------------------- RVC 一致性 */
+
+#if !defined(ARKVM_NO_COMPRESSED)
+/**
+* @brief 线性扫描一段可执行字节，判断里面是否真的有 16 位（压缩）指令
+* @details RISC-V 的 16/32 位编码是自描述的（低 2 位 = 11 即 32 位），
+*          所以从段首按长度线性走一遍就能得到确定的结论；解压器不认识的
+*          16 位编码（如 `.p2align` 补的 0x0000）按填充跳过，不算压缩指令。
+*          只在可执行 PT_LOAD 上跑，且只用于装载期的一致性检查。
+*/
+/* 线性解码一段"确定是指令"的字节，看有没有 16 位压缩指令。
+   规则：低位 11 → 32 位，跳过 4；低位非 11 且能被解压 → 压缩指令，返回 1；
+   0x0000 是 RVC 里的保留编码，实践中只用作对齐填充，跳过 2；其余非法编码
+   说明"已经走出代码区"（例如同一 PT_LOAD 里紧跟的 .rodata），停下返回 0。 */
+static int code_has_compressed(const arkvm_u8 *p, arkvm_u32 n, arkvm_u32 start)
+{
+    arkvm_u32 i = start & ~1u;      /* 指令边界永远是 2 字节对齐 */
+
+    while (i + 2u <= n) {
+        arkvm_u32 h = le16(p + i);
+        if ((h & 3u) == 3u) {
+            i += 4u;                 /* 32 位指令 */
+            continue;
+        }
+        if (h == 0u) {
+            i += 2u;                 /* 对齐填充（RVC 保留编码） */
+            continue;
+        }
+        if (arkvm_decompress16(h) != 0u) {
+            return 1;                /* 真的是一条可执行的 16 位指令 */
+        }
+        return 0;                    /* 非法编码：已离开代码区 */
+    }
+    return 0;
+}
+
+/* e_flags 的 RVC 位核验（M4c 欠账 D 关闭）。
+   优先用节表里带 SHF_EXECINSTR 的 PROGBITS 节 —— 那是"这一段确定是指令"的
+   权威声明，能避开同一 PT_LOAD 里混进来的 .rodata；二进制被剥掉节表时退回
+   "从入口沿着所在 PT_LOAD 线性解码"，并用 code_has_compressed 在走出代码区
+   后自然停下。返回 1 = 真的含压缩指令。 */
+#define EI_SHT_PROGBITS   1u
+#define EI_SHF_EXECINSTR  0x4u
+
+static int elf_has_compressed(const arkvm_u8 *elf, arkvm_u32 len,
+                              arkvm_u32 entry, arkvm_u32 phoff,
+                              arkvm_u32 phentsize, arkvm_u32 phnum)
+{
+    arkvm_u32 shoff = le32(elf + 32);
+    arkvm_u32 shentsize = le16(elf + 46);
+    arkvm_u32 shnum = le16(elf + 48);
+    arkvm_u32 k;
+
+    if (shoff != 0u && shnum != 0u && shentsize >= 40u &&
+        shoff <= len && shnum * shentsize <= len - shoff) {
+        for (k = 0; k < shnum; k++) {
+            const arkvm_u8 *sh = elf + shoff + k * shentsize;
+            arkvm_u32 sh_type = le32(sh + 4);
+            arkvm_u32 sh_flags = le32(sh + 8);
+            arkvm_u32 sh_off = le32(sh + 16);
+            arkvm_u32 sh_size = le32(sh + 20);
+            if (sh_type != EI_SHT_PROGBITS || (sh_flags & EI_SHF_EXECINSTR) == 0u ||
+                sh_size == 0u || sh_off > len || sh_size > len - sh_off) {
+                continue;
+            }
+            if (code_has_compressed(elf + sh_off, sh_size, 0u) != 0) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    /* 没有节表：只看入口所在的 PT_LOAD，从入口开始解码 */
+    for (k = 0; k < phnum; k++) {
+        const arkvm_u8 *ph = elf + phoff + k * phentsize;
+        arkvm_u32 off = le32(ph + 4);
+        arkvm_u32 vaddr = le32(ph + 8);
+        arkvm_u32 filesz = le32(ph + 16);
+        if ((le32(ph + 24) & PF_X) == 0u || filesz == 0u ||
+            off > len || filesz > len - off) {
+            continue;
+        }
+        if (entry >= vaddr && entry < vaddr + filesz) {
+            return code_has_compressed(elf + off, filesz, entry - vaddr);
+        }
+    }
+    return 0;
+}
+#endif
+
 /* ---------------------------------------------------------------- ELF */
 
 int arkvm_load_elf(arkvm_vm *vm, const void *elfp, arkvm_u32 len, const arkvm_boot_t *boot)
 {
     const arkvm_u8 *elf = (const arkvm_u8 *)elfp;
-    arkvm_u32 phoff, phentsize, phnum, entry, entry_flag;
+    arkvm_u32 phoff, phentsize, phnum, entry, entry_flag, phdr_va = 0u;
     arkvm_u32 i, k;
     arkvm_u32 end = 0;
     arkvm_u32 stack_size, guard_size;
@@ -1463,7 +2103,11 @@ int arkvm_load_elf(arkvm_vm *vm, const void *elfp, arkvm_u32 len, const arkvm_bo
         return IMG_ERR_CLASS;
     }
     entry_flag = le32(elf + 36);
-    if ((entry_flag & 0x7u) != 0u) {   /* RVC=1、float ABI 非 0 都拒 */
+    /* e_flags[2:1] 是浮点 ABI、[0] 是 RVC（M4c）。本 VM 认这三种声明：
+       压缩指令由解压前端兑现，浮点 ABI 位只是调用约定声明（没有 FPU，
+       F/D 指令本身仍 ILLEGAL），所以三位置位都不该拒；只拒不认识的高位，
+       否则将来工具链加一位就整盘装载失败。 */
+    if ((entry_flag & ~0x7u) != 0u) {
         return IMG_ERR_FLAGS;
     }
 
@@ -1498,6 +2142,13 @@ int arkvm_load_elf(arkvm_vm *vm, const void *elfp, arkvm_u32 len, const arkvm_bo
     vm->heap_start = vm->base_va;
     vm->heap_limit = vm->guard_lo;
     vm->wx_strict = (boot != 0 && boot->wx_strict != 0u) ? 1u : 0u;
+#if ARKVM_NO_LINUX
+    /* 裁剪档：人格不可用。装载期直接拒，比"当 arkvm ABI 跑错"安全得多。 */
+    if (boot != 0 && boot->abi == ARKVM_ABI_LINUX) {
+        return IMG_ERR_PARAM;
+    }
+    vm->abi = ARKVM_ABI_ARKVM;
+#else
     vm->abi = (boot != 0 && boot->abi == ARKVM_ABI_LINUX) ? ARKVM_ABI_LINUX : ARKVM_ABI_ARKVM;
     if (vm->abi == ARKVM_ABI_LINUX) {
         /* Linux 人格要一个 core 自用的暂存窗口（stat 取数用）：从堆顶切 64 B。
@@ -1507,6 +2158,7 @@ int arkvm_load_elf(arkvm_vm *vm, const void *elfp, arkvm_u32 len, const arkvm_bo
         vm->heap_limit = (vm->heap_limit - 64u) & ~15u;
         vm->mmap_top = vm->heap_limit;
     }
+#endif /* ARKVM_NO_LINUX */
 
     /* 第一遍：只校验 */
     for (i = 0; i < phnum; i++) {
@@ -1523,6 +2175,14 @@ int arkvm_load_elf(arkvm_vm *vm, const void *elfp, arkvm_u32 len, const arkvm_bo
         }
         if (type != PT_LOAD) {
             continue;
+        }
+        /* Linux 人格的 AT_PHDR：程序头表通常就落在第一个 R 段里，直接指过去，
+           不另复制（省 RAM，也让"表在段里"这件事和真实布局一致） */
+        if (phdr_va == 0u && phoff >= off && (phoff - off) < filesz) {
+            arkvm_u32 cand = vaddr + (phoff - off);
+            if (cand >= vm->base_va && cand - vm->base_va < vm->size) {
+                phdr_va = cand;
+            }
         }
         /* memsz == 0：链接器在 .data 为空时仍会吐一个空 PT_LOAD（vaddr 常是 0）。
            它不占任何 guest 地址，跳过校验，否则"没有全局变量的应用"一律 IMG_SEG。 */
@@ -1554,7 +2214,15 @@ int arkvm_load_elf(arkvm_vm *vm, const void *elfp, arkvm_u32 len, const arkvm_bo
             vm->exec_seg_count++;
         }
     }
-    if (entry < vm->base_va || (entry & 3u) != 0u ||
+#if !defined(ARKVM_NO_COMPRESSED)
+    /* 声明"无压缩"却含 16 位指令 → 装载期拒绝。声明即契约：别处可能按
+       RV32I 处理这个映像，运行时才报 illegal 太晚。 */
+    if ((entry_flag & 0x1u) == 0u &&
+        elf_has_compressed(elf, len, entry, phoff, phentsize, phnum) != 0) {
+        return IMG_ERR_FLAGS;
+    }
+#endif
+    if (entry < vm->base_va || (entry & (ARKVM_FETCH_ALIGN - 1u)) != 0u ||
         (arkvm_u32)(entry - vm->base_va) >= vm->size) {
         return IMG_ERR_ENTRY;
     }
@@ -1615,7 +2283,7 @@ int arkvm_load_elf(arkvm_vm *vm, const void *elfp, arkvm_u32 len, const arkvm_bo
         set_name(vm, "app");
     }
 
-    rc = build_stack(vm, boot);
+    rc = build_stack(vm, boot, phdr_va, phnum, phentsize);
     if (rc != 0) {
         vm->running = 0u;
         return rc;
@@ -1721,6 +2389,8 @@ int arkvm_pack_check(const void *imgp, arkvm_u32 len, arkvm_u32 *elf_off)
 *          这块窗口只在 Linux 人格下存在，默认 ABI 的 heap_limit 一个字节都不动。
 * @author xw
 */
+
+#if !ARKVM_NO_LINUX
 
 #define LX_SCRATCH_BYTES  64u
 
@@ -1838,14 +2508,24 @@ static arkvm_u32 lx_divmod_u64(arkvm_u64 v, arkvm_u32 d, arkvm_u32 *rem)
 {
     arkvm_u64 r = 0u;
     arkvm_u32 q = 0u;
+    arkvm_u32 half[2];
+    arkvm_u32 k;
     int i;
 
-    for (i = 63; i >= 0; i--) {
-        r = (r << 1) | ((v >> (arkvm_u32)i) & 1u);
-        if (r >= (arkvm_u64)d) {
-            r -= (arkvm_u64)d;
-            if (i < 32) {
-                q |= ((arkvm_u32)1u << (arkvm_u32)i);
+    /* 只做"常量移位 + 加减比较"：`v >> 32` 是常量移位，不会拉 __lshrdi3；
+       逐位减法只取 32 位半字的位。这样 -O2/-Os 都不引入编译器运行库符号，
+       -nostdlib 且不链 libgcc 的板上（比如 Ark RTOS 的 rv32 档）也能直接编。 */
+    half[0] = (arkvm_u32)(v >> 32);
+    half[1] = (arkvm_u32)v;
+    for (k = 0u; k < 2u; k++) {
+        arkvm_u32 h = half[k];
+        for (i = 31; i >= 0; i--) {
+            r = (r << 1) | (arkvm_u64)((h >> (arkvm_u32)i) & 1u);
+            if (r >= (arkvm_u64)d) {
+                r -= (arkvm_u64)d;
+                if (k == 1u) {
+                    q |= ((arkvm_u32)1u << (arkvm_u32)i);
+                }
             }
         }
     }
@@ -1920,28 +2600,56 @@ static arkvm_i32 stat_to_linux(arkvm_vm *vm, const arkvm_stat_t *st, arkvm_u32 o
     return 0;
 }
 
+/* 从暂存区（heap_limit）读回 arkvm_stat_t。STAT 与 FSTAT 共用同一条路径，
+   保证两者写出的 Linux stat 结构逐字节一致。 */
+static arkvm_i32 stat_from_scratch(arkvm_vm *vm, arkvm_stat_t *st)
+{
+    const arkvm_u8 *sc = (const arkvm_u8 *)gp(vm, vm->heap_limit, sizeof(arkvm_stat_t));
+    if (sc == 0) {
+        return -LX_EFAULT;
+    }
+    st->mode = (arkvm_u32)sc[0] | ((arkvm_u32)sc[1] << 8) |
+               ((arkvm_u32)sc[2] << 16) | ((arkvm_u32)sc[3] << 24);
+    st->size = (arkvm_u32)sc[4] | ((arkvm_u32)sc[5] << 8) |
+               ((arkvm_u32)sc[6] << 16) | ((arkvm_u32)sc[7] << 24);
+    st->mtime = (arkvm_u32)sc[8] | ((arkvm_u32)sc[9] << 8) |
+                ((arkvm_u32)sc[10] << 16) | ((arkvm_u32)sc[11] << 24);
+    st->reserved = 0u;
+    return 0;
+}
+
 static arkvm_i32 do_stat(arkvm_vm *vm, arkvm_u32 path_va, arkvm_u32 out_va)
 {
     arkvm_u32 out = 0;
     arkvm_i32 rc;
-    const arkvm_u8 *sc;
     arkvm_stat_t st;
 
     rc = fs(vm, ARKVM_FS_STAT, (arkvm_word_t)path_va, (arkvm_word_t)vm->heap_limit, 0, &out);
     if (rc < 0) {
         return rc;
     }
-    sc = (const arkvm_u8 *)gp(vm, vm->heap_limit, sizeof(arkvm_stat_t));
-    if (sc == 0) {
-        return -LX_EFAULT;
+    rc = stat_from_scratch(vm, &st);
+    if (rc < 0) {
+        return rc;
     }
-    st.mode = (arkvm_u32)sc[0] | ((arkvm_u32)sc[1] << 8) |
-              ((arkvm_u32)sc[2] << 16) | ((arkvm_u32)sc[3] << 24);
-    st.size = (arkvm_u32)sc[4] | ((arkvm_u32)sc[5] << 8) |
-              ((arkvm_u32)sc[6] << 16) | ((arkvm_u32)sc[7] << 24);
-    st.mtime = (arkvm_u32)sc[8] | ((arkvm_u32)sc[9] << 8) |
-               ((arkvm_u32)sc[10] << 16) | ((arkvm_u32)sc[11] << 24);
-    st.reserved = 0u;
+    return stat_to_linux(vm, &st, out_va);
+}
+
+/* fstat：fd 交给 FS_FSTAT，由中枢把 guest fd 映射成宿主 fd 后取状态。 */
+static arkvm_i32 do_fstat(arkvm_vm *vm, arkvm_u32 gfd, arkvm_u32 out_va)
+{
+    arkvm_u32 out = 0;
+    arkvm_i32 rc;
+    arkvm_stat_t st;
+
+    rc = fs(vm, ARKVM_FS_FSTAT, (arkvm_word_t)gfd, (arkvm_word_t)vm->heap_limit, 0, &out);
+    if (rc < 0) {
+        return rc;
+    }
+    rc = stat_from_scratch(vm, &st);
+    if (rc < 0) {
+        return rc;
+    }
     return stat_to_linux(vm, &st, out_va);
 }
 
@@ -2250,7 +2958,7 @@ int arkvm_linux_syscall(arkvm_vm *vm)
                 (void)wr_u32(vm, a1 + LX_ST_INO, 0u);
             }
         } else {
-            rc = -LX_ENOSYS;        /* 没有 fd→路径，见 docs §2 说明 */
+            rc = do_fstat(vm, (arkvm_u32)a0, (arkvm_u32)a1);
         }
         break;
     }
@@ -2374,6 +3082,8 @@ int arkvm_linux_syscall(arkvm_vm *vm)
 
     case LX_NR_GETCWD: {
         arkvm_u8 *p = (arkvm_u8 *)gp(vm, a0, a1);
+        arkvm_u32 out = 0;
+        arkvm_i32 g;
         if (p == 0) {
             rc = -LX_EFAULT;
             break;
@@ -2382,9 +3092,18 @@ int arkvm_linux_syscall(arkvm_vm *vm)
             rc = -LX_ERANGE;
             break;
         }
-        p[0] = (arkvm_u8)'/';
-        p[1] = 0u;
-        rc = 2;
+        /* 先问宿主：宿主没给（-ENOSYS）才退回固定的 "/"（保留旧行为，
+           让不实现 fs_getcwd 的端口仍能跑通基本的 getcwd 用例）。 */
+        g = fs(vm, ARKVM_FS_GETCWD, a0, a1, 0, &out);
+        if (g == 0) {
+            rc = (arkvm_i32)out;            /* Linux 口径：长度含结尾 0 */
+        } else if (g == -LX_ENOSYS) {
+            p[0] = (arkvm_u8)'/';
+            p[1] = 0u;
+            rc = 2;
+        } else {
+            rc = g;
+        }
         break;
     }
 
@@ -2523,6 +3242,8 @@ int arkvm_linux_syscall(arkvm_vm *vm)
     ret(vm, rc);
     return ARKVM_OK;
 }
+
+#endif /* !ARKVM_NO_LINUX */
 
 /* ===== core/trap.c ===== */
 /**
@@ -3513,6 +4234,55 @@ static arkvm_i32 fs_call(arkvm_svc_t *s, int inst, arkvm_u32 sub,
         }
         return h->fs_unlink(h->ctx, path);
     }
+    case ARKVM_FS_GETCWD: {
+        char cwd[ARKVM_PATH_MAX + 1];
+        arkvm_u8 *dst;
+        arkvm_i32 n;
+        if (h->fs_getcwd == 0) {
+            return ARKVM_ENOSYS;
+        }
+        n = h->fs_getcwd(h->ctx, cwd, (arkvm_u32)sizeof(cwd));
+        if (n < 0) {
+            return n;
+        }
+        /* n 含结尾 0；n <= 0 或超出宿主/guest 缓冲都按 -ERANGE 处理 */
+        if (n == 0 || (arkvm_u32)n > (arkvm_u32)a[1] ||
+            (arkvm_u32)n > (arkvm_u32)sizeof(cwd)) {
+            return ARKVM_ERANGE;
+        }
+        dst = (arkvm_u8 *)arkvm_guest_ptr(vm, (arkvm_u32)a[0], (arkvm_u32)n);
+        if (dst == 0) {
+            return ARKVM_EFAULT;
+        }
+        copy_mem(dst, cwd, (arkvm_u32)n);
+        return n;
+    }
+    case ARKVM_FS_FSTAT: {
+        arkvm_stat_t st;
+        arkvm_stat_t *dst;
+        arkvm_i32 hfd;
+        if (h->fs_fstat == 0) {
+            return ARKVM_ENOSYS;
+        }
+        hfd = fd_lookup(s, inst, (arkvm_u32)a[0], 1u);
+        if (hfd < 0) {
+            return ARKVM_EBADF;
+        }
+        dst = (arkvm_stat_t *)arkvm_guest_ptr(vm, (arkvm_u32)a[1], (arkvm_u32)sizeof(st));
+        if (dst == 0) {
+            return ARKVM_EFAULT;
+        }
+        zero_mem(&st, sizeof(st));
+        {
+            arkvm_i32 rc = h->fs_fstat(h->ctx, hfd, &st);
+            if (rc < 0) {
+                return rc;
+            }
+        }
+        zero_mem(dst, sizeof(st));
+        copy_mem(dst, &st, sizeof(st));
+        return 0;
+    }
     case ARKVM_FS_MKDIR: {
         char path[ARKVM_PATH_MAX + 1];
         if (h->fs_mkdir == 0) {
@@ -3796,3 +4566,103 @@ arkvm_i32 arkvm_svc_call(arkvm_svc_t *s, int inst, arkvm_u32 nr, arkvm_u32 sub,
         return ARKVM_ENOSYS;
     }
 }
+
+/* ===== core/arkvm_libc.c ===== */
+/**
+* @file arkvm_libc.c
+* @brief core 的 freestanding 存储原语：让 core 在 -nostdlib 环境里也不缺符号
+* @details 编译器会把"逐字节拷贝/清零"的循环识别成 memcpy/memset 调用（ARM 的
+*          -Os 上确实发生：svc 的 copy_mem/zero_mem 被折成 memcpy）。core 的
+*          定位是"能被任何宿主直接收录"，所以这里自带一份最小实现。
+*
+*          放到 libarkvm 里是安全的：静态库成员只在真正有未解析引用时才被
+*          拉进来，宿主机上 glibc 自带的那份仍然优先（链接顺序决定），不会
+*          和 libc 打架。注意 GCC 在 -O2 下确实会把 memcpy 自己的字节循环
+*          折成对 memcpy 的尾调用（无限递归，宿主上表现为跑不动），所以
+*          每个函数都挂了 no-tree-loop-distribute-patterns。
+*
+*          并进 core 单文件产物（dist/arkvm_amalgam.c）时若你的工程另外编了
+*          一份 string.c，用 -DARKVM_LIBC_SKIP_MEM=1 编本文件/产物避免重复定义。
+*
+*          都是 byte 级实现：正确性优先，速度靠调用点（core 热路径自己用
+*          整字访问，不走这里）。
+*
+*          参数类型必须是 size_t：在 64 位宿主上 `unsigned long` 是 64 位、
+*          `size_t` 是 `unsigned long long`，与 GCC 内建声明冲突
+*          （-Werror=builtin-declaration-mismatch）。size_t 来自 <stddef.h>，
+*          arkvm.h 已经包含它，仍然零 libc 依赖。
+*
+* @author xw
+*/
+
+/* 这四个名字本身是库函数的实现。开了优化后 GCC 会把"按字节搬/清零"的循环
+   识别成 memcpy/memset 惯用式并发出同名调用，尾调用优化后函数调用自己
+   （-O2 下死循环）。sdk/string.c 已经踩过这个坑，这里用同一道属性兜底。 */
+#if !defined(ARKVM_LIBC_SKIP_MEM)
+
+#if defined(__GNUC__)
+#define ARKVM_NO_LOOP_PATTERN \
+    __attribute__((optimize("no-tree-loop-distribute-patterns")))
+#else
+#define ARKVM_NO_LOOP_PATTERN
+#endif
+
+ARKVM_NO_LOOP_PATTERN
+void *memcpy(void *dst, const void *src, size_t n)
+{
+    unsigned char *d = (unsigned char *)dst;
+    const unsigned char *s = (const unsigned char *)src;
+    size_t i;
+    for (i = 0; i < n; i++) {
+        d[i] = s[i];
+    }
+    return dst;
+}
+
+ARKVM_NO_LOOP_PATTERN
+void *memmove(void *dst, const void *src, size_t n)
+{
+    unsigned char *d = (unsigned char *)dst;
+    const unsigned char *s = (const unsigned char *)src;
+    size_t i;
+    if (d == s || n == 0u) {
+        return dst;
+    }
+    if (d < s) {
+        for (i = 0; i < n; i++) {
+            d[i] = s[i];
+        }
+    } else {
+        for (i = n; i > 0u; i--) {
+            d[i - 1u] = s[i - 1u];
+        }
+    }
+    return dst;
+}
+
+ARKVM_NO_LOOP_PATTERN
+void *memset(void *dst, int c, size_t n)
+{
+    unsigned char *d = (unsigned char *)dst;
+    size_t i;
+    for (i = 0; i < n; i++) {
+        d[i] = (unsigned char)c;
+    }
+    return dst;
+}
+
+ARKVM_NO_LOOP_PATTERN
+int memcmp(const void *a, const void *b, size_t n)
+{
+    const unsigned char *x = (const unsigned char *)a;
+    const unsigned char *y = (const unsigned char *)b;
+    size_t i;
+    for (i = 0; i < n; i++) {
+        if (x[i] != y[i]) {
+            return (int)x[i] - (int)y[i];
+        }
+    }
+    return 0;
+}
+
+#endif /* !ARKVM_LIBC_SKIP_MEM */

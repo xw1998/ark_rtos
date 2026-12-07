@@ -2485,6 +2485,34 @@ because ticks were rounded up and inverting them biases the ratio.
 | 274 | `sched_setattr` | `struct sched_attr` read field by field as bytes (VER0 is 48 bytes; `size < 48` gives `-EINVAL`); any non-zero syscall `flags` or `sched_flags` gives `-EINVAL`; `DEADLINE` goes to `arkrtos_task_dl_set()`, admission failure gives `-EBUSY`; the three time parameters must all be 0 on non-deadline policies |
 | 275 | `sched_getattr` | writes back the same layout; with `size >= 56` the two util fields are written as 0 (this kernel does not track utilisation, but the fields exist and must get a defined value, not garbage) |
 
+**Three corner cases of the affinity array (symmetric profile, added 2026-12-07).**
+`sched_setaffinity` writes the static array behind `arkrtos_smp_sym_set_affinity()`, which is
+indexed by task slot, so "the array is a static table" has three consequences that must be
+stated together, otherwise the readings go red and green at random:
+
+1. **A reused slot must be reset.** A task slot is handed to the next task as-is (an `INVALID`
+   slot is reused), so `arkrtos_task_register()` resets the mask to "all cores" while filling
+   the TCB (`arkrtos_smp_sym_affinity_reset()`) -- the same discipline as `exit_code`,
+   `app_owner` and `paging_bound`. Without the reset a brand-new task can end up pinned to a
+   secondary core for no reason it can see: the tick-preemption fixture of `linux_rseq`
+   (both threads `pin_self(1)`, i.e. both on CPU0) intermittently failed on 2026-12-07 exactly
+   this way -- the sibling thread inherited the mask left in that slot by a previous task, was
+   pinned to the secondary core, and the main thread spun alone on the boot core, so the tick
+   never had a same-priority peer to switch to.
+2. **Inheritance comes from the parent, not from the previous occupant.** `fork`/`clone`
+   children copy the parent mask and `execve` keeps it
+   (`arkrtos_smp_sym_affinity_inherit()`, called at the three loader registration points
+   `elf_start_task` / `elf_fork` / `elf_thread`, all inside the "interrupts off + cross-core
+   lock" section), which is what Linux does.
+3. **It takes effect on the next tick, not immediately.** When `set_affinity` sees the target
+   running on a core it is no longer allowed on, it only raises a self-migration flag on *that
+   core*; that core's own next exception returns the task to the global ready set.
+   `arkrtos_sym_pick()` filters through `arkrtos_smp_sym_cpu_allowed()`, so a pinned task is
+   never picked up by another core. The one-tick delay (<= 500 us) follows from "a frame swap
+   can only happen inside the target core's own exception"; Linux instead forces the move with
+   a stop-machine. The reading is "the migration completes within one tick after
+   `sched_setaffinity` returns".
+
 Policy placement (fixed priority means "smaller number is higher"):
 
 | policy | Linux parameter | kernel priority |

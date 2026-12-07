@@ -11,8 +11,9 @@
 *            - 读用 arkrtos_fs_read_at()，随机访问，可以多个 fd 同时读；
 *            - 写用 arkrtos_fs_open_write/write_next/close_write，同一时刻只
 *              允许一个写句柄，第二个 open 写拿到 ARK_E_BUSY；
-*            - 有写流在进行中时读也拒绝（ARK_E_BUSY），因为读要和写共享
-*              同一份文件缓存，硬读会把在写的内容搅坏。
+*            - 读不再因为「别人正在写」而失败：门面把一次性访问（read_at/
+*              write_file）与流式访问的缓存分开了，读走的是 read_at，
+*              与写流无关；只有「同一个文件」上的改长/删/改名才会让路。
 *          这些都是「说清楚做不到」，不是静默降级。
 *
 *          【错误怎么报】
@@ -245,7 +246,6 @@ static ark_ssize_t lfs_read(struct ark_vfs_file *f, void *buf, ark_size_t n)
     if ((f == NULL) || (f->is_dir != 0u)) { return ARK_E_BADF; }
     if (buf == NULL) { return ARK_E_INVAL; }
     if (f->writable != 0u) { return ARK_E_INVAL; }     /* 写句柄不读 */
-    if (g_writer != 0u) { return ARK_E_BUSY; }         /* 一份缓存，别人在写 */
     if (n == 0u) { return 0; }
 
     rc = arkrtos_fs_read_at(f->path, (uint8 *)buf, n, f->pos, &got);
@@ -465,7 +465,6 @@ static int32_t lfs_truncate(struct ark_vfs_mnt *mnt, struct ark_vfs_file *f,
         /* 写流是顺序的，而且打开那一刻文件已经被清空。 */
         return (size == 0) ? ARK_VFS_OK : ARK_E_NOSYS;
     }
-    if (g_writer != 0u) { return ARK_E_BUSY; }   /* 一份文件缓存，别人在写 */
     if (arkrtos_fs_truncate(f->path, (uint32)size) != 0)
     {
         /* 「太大装不下」是可回答的失败，不是 IO：门面的谓词把

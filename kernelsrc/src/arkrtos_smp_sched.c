@@ -40,6 +40,14 @@
 #include "arkrtos_smp_symmetric.h"
 #endif
 
+#if (ARKRTOS_USE_LINUX_ABI == 1)
+/* 次核节拍抢占的 rseq 中止点要问「被打断的是不是用户态」，用的是端口 HAL
+ * （arkrtos_port_svc_caller_plv，声明在 ushell upcall 契约里）与 ABI 侧的
+ * rseq 修正入口。关档时两处调用点整段不编。 */
+#include "arkrtos_ushell_upcall.h"
+#include "arkrtos_linux_abi.h"
+#endif
+
 /* R3：次核切到用户任务时，「窗口」与「特权级」两件事都要在**次核自己**
  * 上落地。只有分页与特权级同时开着的镜像才有这条路；其余组合下这一段
  * 整段不编（默认档一个符号都不多）。 */
@@ -75,6 +83,10 @@ static uint32 s_tick[ARKRTOS_CPU_NUM];
 
 /* 本核读数：切换次数 / 迁入 / 迁出 */
 static uint32 s_switch_cnt[ARKRTOS_CPU_NUM];
+
+/* 因「帧在 trap 栈上（嵌套异常）」而跳过换人的次数。正常应恒为 0；
+ * 非零说明有异常路径在异常内部要求换人，值得查（见 sms_sym_switch 的防御）。 */
+static uint32 s_nested_skips[ARKRTOS_CPU_NUM];
 static uint32 s_mig_in[ARKRTOS_CPU_NUM];
 static uint32 s_mig_out[ARKRTOS_CPU_NUM];
 
@@ -84,6 +96,24 @@ static uint32 s_mig_out[ARKRTOS_CPU_NUM];
 unsigned long arkrtos_smp_trap_stacks[ARKRTOS_CPU_NUM]
                                      [ARKRTOS_SMP_TRAP_STACK_SIZE / sizeof(unsigned long)]
                                      __attribute__((aligned(16)));
+
+/**
+* @brief 本核静态 trap 栈的地址区间（含头不含尾）
+* @details 次核异常入口与调度器用它回答一个问题：**这个帧指针是不是落在
+*          trap 栈上**。落在上面只有一个解释——这次异常打断的是上一次异常的
+*          处理程序（嵌套异常），此时帧不能当成任务上下文保存/恢复，栈也要
+*          接着被打断的那一段往下用（见 arkrtos_context.S 次核入口）。
+*/
+uint32 arkrtos_smp_trap_stack_base(void)
+{
+    return (uint32)(unsigned long)arkrtos_smp_trap_stacks;
+}
+
+uint32 arkrtos_smp_trap_stack_end(void)
+{
+    return (uint32)(unsigned long)arkrtos_smp_trap_stacks +
+           (uint32)((uint32)ARKRTOS_CPU_NUM * (uint32)ARKRTOS_SMP_TRAP_STACK_SIZE);
+}
 
 #if (ARK_SMP_WIN == 1)
 /* 次核当前装着哪个空间的窗口（0xFFFFFFFF = 还没装过 / 装失败过）。
@@ -157,8 +187,9 @@ static void sms_lazy_init(void)
         s_cur[i]        = ARKRTOS_SMP_SCHED_NIL;
         s_idle_sp[i]    = 0u;
         s_slice[i]      = (uint32)ARKRTOS_TIME_SLICE_TICKS;
-        s_tick[i]       = 0u;
-        s_switch_cnt[i] = 0u;
+        s_tick[i]         = 0u;
+        s_switch_cnt[i]   = 0u;
+        s_nested_skips[i] = 0u;
         s_mig_in[i]     = 0u;
         s_mig_out[i]    = 0u;
 #if (ARK_SMP_WIN == 1)
@@ -1019,6 +1050,23 @@ static uint32 sms_sym_switch(uint32 cpu, uint32 frame)
 
     cur = arkrtos_current_task_id_cpu[cpu];
 
+    /* 防御（2026-12-07 实测根因的守门人）：帧落在本核 trap 栈上 ⇒ 这次异常
+     * 打断的是上一次异常的处理程序（嵌套异常，典型来源是 SVC 的 copy_to_user
+     * 写 COW 页触发的 PME）。这种帧**绝不能**当成任何任务的上下文保存下来：
+     * 那块内存在下一次进异常时会被复用，任务被恢复时执行的是垃圾（实测
+     * ertn 跳到 1 / 0xfffffffc）。
+     *
+     * 嵌套路径本来就走不到这里（tick 不会嵌套——异常内 IE 恒为 0；syscall
+     * 只从用户态发起），这里放一条硬判据是为了「本条不变量被将来的改动
+     * 打破时，宁可这一拍不换人，也不要把 trap 栈上的帧记成任务栈」。 */
+    if((uint32)(unsigned long)frame >= arkrtos_smp_trap_stack_base() &&
+       (uint32)(unsigned long)frame <  arkrtos_smp_trap_stack_end())
+    {
+        s_nested_skips[cpu]++;
+        s_cur[cpu] = (cur > 0) ? (cur - 1) : ARKRTOS_SMP_SCHED_NIL;
+        return frame;
+    }
+
     /* 启动门闩：引导核第一次激活任务之前，本核只能原地不切。
      * 理由见 arkrtos_smp_symmetric.h——那一刻登记表全为零，本核会把引导核
      * 正要上 CPU 的任务再选一遍，两核拿到同一份栈。 */
@@ -1070,6 +1118,25 @@ sym_activate:
     }
 #endif
 
+#if (ARKRTOS_USE_LINUX_ABI == 1)
+    /* rseq_cs 的中止点之三：次核真的要在这一拍把 CPU 交给别人了，而被打断
+     * 的是用户态（PPLV == 3），就看一眼用户 PC 是否落在可重启序列的临界区
+     * 里——与主核 la_trap_c 出口那一处完全同形，判据也共用同一个 HAL
+     * （arkrtos_port_svc_caller_plv，不在这里碰任何架构位）。
+     *
+     * 为什么必须在 arkrtos_sched_activate() **之前**：那一步会换地址空间
+     * 窗口，换完之后再按用户 PC 读写用户内存就是往别人的地址空间里写。
+     *
+     * 为什么次核原来没有这一条：AMP 档下次核不许发 SVC，也不会被用户线程
+     * 选中，节拍抢占只发生在内核任务之间；对称档把用户线程放到次核之后，
+     * 「临界区被 tick 打断」这件事在次核上真的会发生，不记这一笔就是告诉
+     * 用户「没被打断」——那是查不出根因的一类错。 */
+    if(arkrtos_port_svc_caller_plv((void *)(unsigned long)frame) == 3u)
+    {
+        (void)arkrtos_linux_abi_rseq_preempt((void *)(unsigned long)frame);
+    }
+#endif
+
     ret = (uint32)arkrtos_sched_activate(next, (unsigned long)frame);
 
     /* 防御：栈指针为 0 时 ertn 会跳到 0。宁可留在原地（同一帧）也不要
@@ -1096,6 +1163,57 @@ sym_activate:
     }
 
     return ret;
+}
+
+/**
+* @brief 故障摘任务后、次核现场「续上」新任务
+* @param cpu   本核号（必须是次核）
+* @param frame 已由 arkrtos_cpu_fault_kill() 换成的新任务帧
+* @return 要 ertn 恢复的帧（当前原样返回）
+* @details 与 sms_sym_switch 的区别只有「换人」这一步：故障路径里
+*          arkrtos_sched_activate() 已经把 current 换成别人了，这里只补
+*          两件本核的事：
+*          1) 算好装窗口/补 PRMD 的计划（s_pend_space / s_pend_priv）——
+*             真正的安装在次核汇编出口的 arkrtos_smp_sched_prepare() 里，
+*             那时 sp 已切到本核静态栈；
+*          2) 登记「本核在跑它」并把内核锁拿回到目标任务被换下时的深度。
+*
+*          为什么不直接调 arkrtos_smp_sched_switch：它开口就问
+*          arkrtos_sched_is_switching()，而故障路径已经换完人，答案必然是
+*          「不用换」，于是本核的 s_cur / user_in / 窗口计划全部停在旧任务上。
+*
+* @note 「半配置任务」在这里不做拒绝：sms_plan_prepare 的载荷检查只在
+*       装载窗口里可能出现，而装载全程持内核锁，本核此刻正处在这条故障
+*       路径上，天然不可能与它重叠。即便真碰上，也只会退化成「这一拍不装
+*       窗口」，绝不比停在旧任务上更糟。
+*/
+uint32 arkrtos_smp_sched_resume(uint32 cpu, uint32 frame)
+{
+    int32 now;
+
+    if((cpu == 0u) || (cpu >= (uint32)ARKRTOS_CPU_NUM))
+    {
+        return frame;
+    }
+
+    sms_lazy_init();
+
+    now = arkrtos_current_task_id_cpu[cpu];
+
+#if (ARK_SMP_WIN == 1)
+    (void)sms_plan_prepare(cpu, (now > 0) ? (now - 1) : -1);
+#endif
+
+    s_cur[cpu] = (now > 0) ? (now - 1) : ARKRTOS_SMP_SCHED_NIL;
+
+    if((now > 0) && (arkrtos_task_table[now - 1].is_priv == 0u))
+    {
+        s_user_in[cpu]++;
+    }
+
+    arkrtos_smp_sym_switch_in(now);
+
+    return frame;
 }
 #endif /* ARKRTOS_USE_SMP_SYMMETRIC == 1 */
 
@@ -1188,6 +1306,7 @@ void arkrtos_smp_sched_prepare(void *frame)
         }
     }
 
+
     if(s_pend_priv[cpu] != 0xFFu)
     {
         /* 只把「该不该是用户态」这个意图交下去；真正的判据在 port 层：
@@ -1200,6 +1319,26 @@ void arkrtos_smp_sched_prepare(void *frame)
             frame, (s_pend_priv[cpu] == 0u) ? 1u : 0u);
         s_pend_priv[cpu] = 0xFFu;
     }
+
+#if (ARKRTOS_USE_LINUX_ABI == 1) && (ARKRTOS_USE_SMP_SYMMETRIC == 1) && \
+    (ARKRTOS_CPU_NUM > 1)
+    /* 次核这边：窗口已装好（或本来就是这个任务的），把本核核号写回它的
+     * rseq.cpu_id。与主核 la_rseq_cpu_fixup 同一条理由；内核任务不写。
+     *
+     * 门控必须带 SMP_SYMMETRIC：`arkrtos_current_task_id_cpu` 这个每核数组
+     * 只在对称档存在（非对称 AMP 档次核不跑用户任务，也没有每核 current）。
+     * 只写 LINUX_ABI + CPU_NUM > 1 会在「AMP 分核 + Linux ABI」这种组合下
+     * 编出 `undeclared identifier`（2026-12-07 ci_gate 的 smp 项抓到）。 */
+    {
+        int32 cur = arkrtos_current_task_id_cpu[cpu];
+
+        if((cur > 0) && (cur <= arkrtos_task_count) &&
+           (arkrtos_task_table[cur - 1].is_priv == 0u))
+        {
+            arkrtos_linux_abi_rseq_cpu_update(cur);
+        }
+    }
+#endif
 #else
     (void)frame;
 #endif

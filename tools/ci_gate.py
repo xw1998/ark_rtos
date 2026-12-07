@@ -2603,9 +2603,12 @@ def check_fs_host():
         blank medium comes back as CORRUPT with the "unformatted" predicate
         true -- mount never formats silently;
       * format(NULL) and format("nope") fail before a single erase happens;
-      * one stream at a time: the single file cache (256 B) is the reason, so a
-        second open or a truncate while a stream is up is BUSY, and unmount
-        drops an open stream instead of stranding the caller;
+      * one stream at a time on the streaming side (a second open is BUSY,
+        because one stream cache), but one-shot access uses a separate cache:
+        read_file / write_file / read_at of *another* file run alongside an
+        open stream, and only whole-file write / truncate / remove / rename of
+        the *same* path is BUSY.  Unmount drops an open stream instead of
+        stranding the caller;
       * whole-file and streaming writes that do not fit return SHORT (-1007)
         rather than a silently truncated file, while a failed close reports the
         device's own code (the two are different observables and the test keeps

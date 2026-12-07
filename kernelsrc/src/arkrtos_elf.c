@@ -37,6 +37,7 @@
 #include "arkrtos_smp_symmetric.h"   /* ARKRTOS_SMP_KERNEL_LOCK：装载段落挡住宿主核 */
 #include "arkrtos_linux_abi.h"
 #include "arkrtos_vfs.h"
+#include "arkrtos_hal.h"             /* arkrtos_port_cpu_id()：每核暂存按核取 */
 #if (ARKRTOS_USE_EXEC_SIGN == 1)
 #include "arkrtos_sign.h"
 #endif
@@ -365,6 +366,14 @@ static void elf_memcpy(uint8 *dst, const uint8 *src, uint32 n)
 #endif
 
 static int32 s_elf_task[ELF_INST_MAX];              /* 0 = 该空间空着 */
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+/* 任务号会被复用。只记号的话，一个早已退出的实例留下的号一旦被新任务
+ * 拿到，这个槽就又「活」了 —— 实测 fork 夹具有一次 clone 回 -EAGAIN：
+ * 别的空间里那格记着上一个程序的号 6，而调用 clone 的正好也复用了 6，
+ * 于是「那一格有活实例」被误判，两格都算占着（clone 回 -EAGAIN）。
+ * 与 wait4 的做法一致：再记一份注册代次，号对上而代次对不上就不是同一个人。 */
+static uint32 s_elf_gen[ELF_INST_MAX];              /* 该空间记录的实例代次 */
+#endif
 static arkrtos_elf_info_t s_elf_info[ELF_INST_MAX]; /* 该空间最后一次装载的读数 */
 static int32 s_elf_last = -1;                       /* 最近一次装载落在哪个空间 */
 
@@ -509,6 +518,23 @@ static void elf_result_record(uint32 space, int32 task_id, int32 code,
 }
 #endif /* ARKRTOS_USE_EXIT_CODE */
 
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+/* 槽里记的任务号还属于「当初登记的那个实例」吗？
+ *
+ * 只比号不够：号会在任务槽复用，而 ELF 台账不看任务槽的现行 occupant。
+ * 比代次（TCB 的 register 计数）才是身份。号越界同样按「不是它」处理，
+ * 绝不去读别人的 TCB。 */
+static uint32 elf_slot_owns(uint32 space, int32 id)
+{
+    if((id <= 0) || (id > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return 0u;
+    }
+
+    return (arkrtos_task_table[id - 1].generation == s_elf_gen[space]) ? 1u : 0u;
+}
+#endif
+
 static int32 elf_slot_live(uint32 space)
 {
     int32 id;
@@ -523,6 +549,16 @@ static int32 elf_slot_live(uint32 space)
     {
         return 0;
     }
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    /* 号已经被别人拿走了：这一格属于一个早已退出的实例，直接释放。
+     * 不去读那个号的现行 TCB —— 读到的是别人的状态，不是我们的。 */
+    if(elf_slot_owns(space, id) == 0u)
+    {
+        s_elf_task[space] = 0;
+        return 0;
+    }
+#endif
 
     if(arkrtos_task_table[id - 1].status == ARKRTOS_TASK_INVALID)
     {
@@ -584,6 +620,14 @@ static int32 elf_slot_busy(uint32 space)
         return 0;
     }
 
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    /* 同一台戏：号被复用说明这一格是旧实例的，空间不忙（见 elf_slot_live）。 */
+    if(elf_slot_owns(space, id) == 0u)
+    {
+        return 0;
+    }
+#endif
+
     if(arkrtos_task_table[id - 1].status != ARKRTOS_TASK_INVALID)
     {
         return 1;                       /* 还在跑 */
@@ -636,6 +680,8 @@ static int32 elf_read_exact(const char *path, uint8 *buf, uint32 len, uint32 off
     rc = arkrtos_vfs_read_at(path, buf, len, off, &got);
     if(rc < 0)
     {
+        /* 用户态只会看到 -ENOENT：这是 Linux 对「装载失败」的统一回答，
+         * 具体原因（真没有 / fd 用满 / 读出错）在内核侧。 */
         return ARKRTOS_ELF_ERR_FS;
     }
     /* 短读 = 文件比程序头声明的短。这不是「容错一下」的场景：
@@ -656,12 +702,27 @@ static int32 elf_read_exact(const char *path, uint8 *buf, uint32 len, uint32 off
  * 再 memcpy 进去；memcpy 这段没有阻塞调用，中途不会被切走。 */
 #define ELF_COPY_CHUNK              (4096u)
 
-static uint8 s_elf_stage[ELF_COPY_CHUNK];
+/* 暂存必须**每核一份**。
+ *
+ * 单核上的推理（「read 与 memcpy 之间没有阻塞调用，不会被切走」）只在单核
+ * 成立：另一个核可以同时在跑另一条装载路径，共用一份暂存就会把对方的 4KB
+ * 拷进自己的窗口 —— 轻则短读（ERR_FS，用户态看到 -ENOENT），重则把别的
+ * 程序的字节装进这个镜像里（静默错答案，比报错坏得多）。
+ * 单核档 CPU_NUM == 1，尺寸与原来逐字节相同。 */
+static uint8 s_elf_stage_cpu[ARKRTOS_CPU_NUM][ELF_COPY_CHUNK];
 
 static int32 elf_copy_to_window(uint32 space, const char *path,
                                 unsigned long va, uint32 len, uint32 off)
 {
     uint32 done = 0u;
+    uint32 cpu  = arkrtos_port_cpu_id();
+    uint8 *stage;
+
+    if(cpu >= (uint32)ARKRTOS_CPU_NUM)
+    {
+        cpu = 0u;               /* 核号读错不该变成越界写：收敛到核 0 */
+    }
+    stage = s_elf_stage_cpu[cpu];
 
     while(done < len)
     {
@@ -673,14 +734,14 @@ static int32 elf_copy_to_window(uint32 space, const char *path,
             n = (uint32)ELF_COPY_CHUNK;
         }
 
-        rc = elf_read_exact(path, s_elf_stage, n, off + done);
+        rc = elf_read_exact(path, stage, n, off + done);
         if(rc != ARKRTOS_ELF_OK)
         {
             return rc;
         }
 
         (void)arkrtos_paging_space_activate(space);
-        elf_memcpy((uint8 *)(unsigned long)(va + done), s_elf_stage, n);
+        elf_memcpy((uint8 *)(unsigned long)(va + done), stage, n);
         done += n;
     }
 
@@ -1677,6 +1738,30 @@ arkrtos_port_set_boot_user_sp(int32 task_id, unsigned long sp)
 /* 第三阶段：注册任务、降权、写回窗口、绑帧，整段做成原子段。
  * 只在这一处做，是因为这四步之间被 tick 切走就会露出半配置状态
  * （5 连跑 2 败的间歇签名，见 §5.25）。返回任务 id 或负错误码。 */
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+/**
+* @brief 让新任务继承父任务的 CPU 亲和性（fork / clone / exec 的既有语义）
+* @details 注册时 `arkrtos_task_register()` 已把该槽位的掩码复位成「全部核」
+*          （槽位复用不许继承上一个任务的，见 `arkrtos_smp_sym_affinity_reset`）。
+*          Linux 的契约是「子任务继承父任务的掩码、execve 保留掩码」，所以
+*          这里再把父的那一份覆盖上去。
+*
+*          **必须在调用方的临界区里做**：`arkrtos_task_register()` 返回时新
+*          任务已经挂进全局就绪集，一放出去另一颗核就可能把它取走；那时再改
+*          掩码，读数上就成了「先跑在错的核上、下一拍再迁回来」。
+* @param child_id   新任务号（1 起）
+* @param parent_idx 父任务下标（0 起）；非法时保持「全部核」
+*/
+static void elf_inherit_affinity(int32 child_id, int32 parent_idx)
+{
+    if((child_id <= 0) || (child_id > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return;
+    }
+    (void)arkrtos_smp_sym_affinity_inherit(child_id - 1, parent_idx);
+}
+#endif
+
 static int32 elf_start_task(elf_word_t entry, unsigned long stack_bottom,
                             uint32 stack_bytes, uint32 space, unsigned long tp,
                             unsigned long boot_sp,
@@ -1708,6 +1793,11 @@ static int32 elf_start_task(elf_word_t entry, unsigned long stack_bottom,
 
     /* 注册出来的任务默认是特权任务；ELF 程序必须降权，否则隔离为空。 */
     arkrtos_task_table[id - 1].is_priv = 0u;
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+    /* 继承**当前任务**的亲和性：新 App 可能由装载器/父进程 spawn 出来，
+     * 与 Linux 的 fork+exec 一致（execve 保留掩码）。 */
+    elf_inherit_affinity(id, (int32)arkrtos_current_task_id - 1);
+#endif
 
     /* 把 loader 铺好的初始用户 sp（= argv 区起点，sp[0] 就是 argc）交给 port：
      * 有些 port 的异常帧固定在「任务栈顶 - 帧长」，按帧基址起跑会让程序读
@@ -1777,6 +1867,9 @@ static int32 elf_start_task(elf_word_t entry, unsigned long stack_bottom,
     p_info->seq = elf_result_new_instance(space);
 #endif
     s_elf_task[space] = id;
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    s_elf_gen[space] = arkrtos_task_table[id - 1].generation;
+#endif
     s_elf_info[space] = *p_info;
     s_elf_last        = (int32)space;
 
@@ -2794,6 +2887,10 @@ int32 arkrtos_elf_fork(void *p_svc_ctx, int32 *p_child_task,
         arkrtos_task_t *p_child = &arkrtos_task_table[id - 1];
 
         p_child->is_priv      = 0u;
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+        /* fork 的孩子继承父的 CPU 掩码（Linux：fork 复制 sched_affinity）。 */
+        elf_inherit_affinity(id, ARKRTOS_TASK_IDX(p_parent));
+#endif
         p_child->rom_start    = p_parent->rom_start;
         p_child->rom_size     = p_parent->rom_size;
         p_child->ram_start    = p_parent->ram_start;
@@ -2833,6 +2930,9 @@ int32 arkrtos_elf_fork(void *p_svc_ctx, int32 *p_child_task,
      * 一出临界区就可能被切进去跑完自退；退出路径靠 s_elf_task[] 认人，台账
      * 晚一步写，子进程的退出码就丢了（签名同 exec：exit code (not reported)）。 */
     s_elf_task[space] = id;
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    s_elf_gen[space] = arkrtos_task_table[id - 1].generation;
+#endif
     if(s_elf_info[parent_space].task > 0)
     {
         s_elf_info[space] = s_elf_info[parent_space];
@@ -2963,6 +3063,10 @@ int32 arkrtos_elf_thread(void *p_svc_ctx, unsigned long child_stack,
         arkrtos_task_t *p_child = &arkrtos_task_table[id - 1];
 
         p_child->is_priv      = 0u;
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+        /* 线程与父共享同一个进程，CPU 掩码当然也继承（Linux：clone 复制）。 */
+        elf_inherit_affinity(id, ARKRTOS_TASK_IDX(p_parent));
+#endif
         p_child->rom_start    = p_parent->rom_start;
         p_child->rom_size     = p_parent->rom_size;
         p_child->ram_start    = p_parent->ram_start;
@@ -3100,6 +3204,9 @@ int32 arkrtos_elf_exec_replace(const char *path, int32 argc, char *argv[],
     info.seq          = elf_result_new_instance(space);
 #endif
     s_elf_task[space] = id;
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    s_elf_gen[space] = arkrtos_task_table[id - 1].generation;
+#endif
     s_elf_info[space] = info;
     s_elf_last        = (int32)space;
 
@@ -3129,9 +3236,27 @@ void arkrtos_elf_note_task_exit(int32 task_id, int32 code)
             continue;
         }
 
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+        /* 号与代次都对上才是这一格的组长：任务号会被复用，只比号会把
+         * 后来者的退出码记到上一个实例的账上。 */
+        if(elf_slot_owns(space, leader) == 0u)
+        {
+            continue;
+        }
+        if(leader != task_id)
+        {
+            continue;
+        }
+#else
+        if(leader != task_id)
+        {
+            continue;
+        }
+#endif
+
 #if (ARKRTOS_USE_EXIT_CODE == 1)
         /* 退出码只认组长自己上报的那一次；同组其它线程退出不带码。 */
-        if((leader == task_id) && (s_elf_info[space].exit_code_set == 0u))
+        if(s_elf_info[space].exit_code_set == 0u)
         {
             /* 「被信号杀死」由 TCB 带进来：调用点（默认动作 / 用户态故障）在
              * 结束任务前置好 exit_by_signal，这里只搬运，不猜。 */

@@ -623,6 +623,16 @@ int32 arkrtos_port_paging_discard(unsigned long va, unsigned long len)
 
 uint32 g_crit_in;
 
+/* 本核编号：linux_abi.c 的 getcpu / rseq 按核取槽（多核上各核各问各的），
+ * 宿主用例是单线程，恒报 0 号核。前置原型：真声明在 arkrtos_hal.h，
+ * 本用例不拉端口头，少了这一行 -Wmissing-prototypes 会报。 */
+uint32 arkrtos_port_cpu_id(void);
+
+uint32 arkrtos_port_cpu_id(void)
+{
+    return 0u;
+}
+
 uint32 arkrtos_port_enter_critical(void)
 {
     g_crit_in++;
@@ -7724,6 +7734,19 @@ static void t_rseq(t_ctx *c)
     ck_ret(c, 0, "rseq 注册成功");
     ck_u(u_get32(T_RSEQ_OFF), 0u, "注册时 cpu_id_start 被写成 0");
     ck_u(u_get32(T_RSEQ_OFF + 4u), 0u, "注册时 cpu_id 被写成 0");
+    /* 切换点更新：把当前核号写回**这条任务**的 rseq 区。非法任务号、没注册 rseq 的任务都必须安静返回——不去动一块不认识的用户内存。 */
+    {
+        int32 me = (int32)arkrtos_current_task_id;   /* 注册时用的就是它 */
+
+        arkrtos_linux_abi_rseq_cpu_update(0);
+        arkrtos_linux_abi_rseq_cpu_update((int32)ARKRTOS_TASK_MAX_NUM + 1);
+        arkrtos_linux_abi_rseq_cpu_update((me == 1) ? 2 : 1);  /* 没注册的任务 */
+        u_put32(T_RSEQ_OFF, 0xDEADBEEFu);
+        u_put32(T_RSEQ_OFF + 4u, 0xDEADBEEFu);
+        arkrtos_linux_abi_rseq_cpu_update(me);
+    }
+    ck_u(u_get32(T_RSEQ_OFF), 0u, "切换更新 cpu_id_start（单核恒 0）");
+    ck_u(u_get32(T_RSEQ_OFF + 4u), 0u, "切换更新 cpu_id（单核恒 0）");
 
     /* 第二块（cpu_id）写不进去：明确 -EFAULT，且不留半截登记 */
     fresh(c);

@@ -764,9 +764,19 @@ static int arkvm_cmd_run(int argc, char *argv[])
     {
         if(arkvm_str_eq(argv[i], "--linux"))
         {
+#if ARKVM_NO_LINUX
+            /* 裁档构建（-DARKVM_NO_LINUX=1）里 Linux 号表根本没编进来，核心
+             * 会把这种镜像判成 IMG_ERR_PARAM。在这里先拦住，是因为「读完整份
+             * 镜像再报参数错」会让人以为是文件坏了；真正的原因是这份固件不带
+             * Linux 人格。要跑 --linux 就换成不裁档的构建。 */
+            ARKRTOS_CONSOLE_PRINTF("vm run: --linux not available in this build"
+                                   " (ARKVM_NO_LINUX=1)\n");
+            return 1;
+#else
             abi = ARKVM_ABI_LINUX;
             i++;
             continue;
+#endif
         }
         if(arkvm_str_eq(argv[i], "--"))
         {
@@ -808,6 +818,10 @@ static int arkvm_cmd_info(void)
                            (unsigned long)ARKRTOS_ARKVM_STACK_BYTES,
                            (unsigned)ARKRTOS_ARKVM_MAX,
                            (unsigned long)ARKRTOS_ARKVM_IMAGE_MAX);
+    /* 人格位图：这一份固件的解释器能执行哪几种容器自述 ABI。裁档时
+     * --linux 会被拒装，所以必须在这里看见 off，而不是靠试跑才发现。 */
+    ARKRTOS_CONSOLE_PRINTF("  personalities: arkvm=on linux=%s\n",
+                           (ARKVM_NO_LINUX != 0) ? "off (trimmed)" : "on");
     return 0;
 }
 

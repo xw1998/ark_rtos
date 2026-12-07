@@ -104,12 +104,13 @@ int32 arkrtos_fs_write_file(const char *path, const uint8 *data, uint32 len);
  * @brief Set the length of one file, leaving its content alone up to @p size.
  * @details Shrinking drops the tail, growing fills the new bytes with zeros
  *          (POSIX truncate). The file must already exist: this call never
- *          creates one. It shares the single file cache with the streaming
- *          entry points and refuses with ARKRTOS_FS_ERR_BUSY while a stream is
- *          open, because resizing underneath an open stream is exactly the
- *          half-true state this facade does not hand out.
+ *          creates one. Resizing *this* file underneath an open stream on the
+ *          same path is the half-true state the facade does not hand out, so
+ *          that case is refused with ARKRTOS_FS_ERR_BUSY. Other files are
+ *          independent: a stream on /a does not block truncating /b.
  * @return 0 on success, -1 on failure (nothing mounted, bad path, not found,
- *         or a stream already open); arkrtos_fs_last_error() has the reason.
+ *         or this same file is being streamed); arkrtos_fs_last_error()
+ *         has the reason.
  */
 int32 arkrtos_fs_truncate(const char *path, uint32 size);
 
@@ -119,11 +120,11 @@ int32 arkrtos_fs_read_file(const char *path, uint8 *buf, uint32 max, uint32 *out
 /**
  * @brief Open one file for chunked (streaming) reading.
  * @details A 20 KiB image does not fit a fixed scratch buffer, so the file
- *          stays open across calls and the caller drives it. While a stream
- *          is open, the one-shot entry points that share the single file cache
- *          (arkrtos_fs_read_file / arkrtos_fs_write_file) refuse to run instead of
- *          silently corrupting whichever is in flight - that refusal is
- *          ARKRTOS_FS_ERR_BUSY.
+ *          stays open across calls and the caller drives it. One-shot access
+ *          and streaming use *separate* file caches, so a stream on /a never
+ *          makes a read or write of /b fail. What does refuse is a whole-file
+ *          replacement / resize / remove / rename of the *same* path while it
+ *          is streamed: that is ARKRTOS_FS_ERR_BUSY.
  * @return 0 on success, -1 on failure (nothing mounted, bad path, not found,
  *         a directory, or another stream already open)
  */
@@ -170,12 +171,6 @@ typedef int (*arkrtos_fs_list_cb_t)(const char *name, uint32 size, uint8 is_dir,
 /** @brief List one directory ("/" for the root) */
 int32 arkrtos_fs_list(const char *dir, arkrtos_fs_list_cb_t cb, void *arg);
 
-/**
- * @brief Error of the last failed call (0 when none)
- * @details Whatever littlefs returned is passed through unchanged; failures
- *          raised by this facade itself use codes <= -1000 (ARKRTOS_FS_ERR_*).
- *          Print the number, and arkrtos_fs_error_name() adds the symbol.
- */
 /** @brief Read len bytes starting at byte offset off (random access read).
  *  A partial read at end of file returns fewer bytes than len, with that
  *  number in *out_len - never an error. */
@@ -211,6 +206,14 @@ int32 arkrtos_fs_list_names(const char *dir, char *out, uint32 out_size,
  */
 int32 arkrtos_fs_volume(const char **dev, uint32 *offset, uint32 *size);
 
+/**
+ * @brief Error of the last failed call on *this* core (0 when none)
+ * @details Whatever littlefs returned is passed through unchanged; failures
+ *          raised by this facade itself use codes <= -1000 (ARKRTOS_FS_ERR_*).
+ *          Print the number, and arkrtos_fs_error_name() adds the symbol.
+ *          The slot is per core: on an SMP build another core's failure does
+ *          not overwrite the reason this core just observed.
+ */
 int32 arkrtos_fs_last_error(void);
 
 /**

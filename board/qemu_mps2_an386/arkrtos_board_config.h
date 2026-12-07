@@ -179,4 +179,42 @@
 #undef  ARKRTOS_USE_STACK_GUARD
 #define ARKRTOS_USE_STACK_GUARD      1
 
+/* ============================================================
+ * 六、ark_vm 档（默认不开）
+ * @details `make -f example/qemu_mps2_an386/Makefile USE_ARKVM=1` 时由
+ *          Makefile 传 -DARKRTOS_BOARD_WITH_ARKVM=1，本段就把 ark_vm
+ *          跑起来所需的最小功能面打开：
+ *
+ *            BLK    VFS 的门禁依赖（features.h: VFS requires BLK）；本档没有
+ *                   块设备驱动，BLK 只提供 arkrtos_blk 表与 API，不挂任何设备；
+ *            VFS    镜像从命名空间里读；`arkrtos_vfs_init()` 把 ramfs 挂到
+ *                   `/` 并建好 /tmp /mnt 等标准目录；
+ *            SHELL  `vm` 命令是 shell 命令，没有 shell 就没有命令面；
+ *            ARKVM  解释器 + 适配层。
+ *
+ *          PROCFS 不开：它对本档没有新增能力（vm 不读 /proc），只花 flash。
+ *          分区头里 SHELL_TASK_*（14 / 3 KB / 2 ms）与 SHELL_DEV_NAME 是
+ *          板级资源，本段不改；上板预算见 docs/ark_vm虚拟化应用接入.md。
+ *
+ *          关档（默认构建）时这一整段不生效，二进制与改动前逐位相同。
+ * ============================================================ */
+#if defined(ARKRTOS_BOARD_WITH_ARKVM)
+
+#undef  ARKRTOS_USE_BLK
+#define ARKRTOS_USE_BLK              1
+
+#undef  ARKRTOS_USE_VFS
+#define ARKRTOS_USE_VFS              1
+
+#undef  ARKRTOS_USE_PROCFS
+#define ARKRTOS_USE_PROCFS           0
+
+#undef  ARKRTOS_USE_SHELL
+#define ARKRTOS_USE_SHELL            1
+
+#undef  ARKRTOS_USE_ARKVM
+#define ARKRTOS_USE_ARKVM            1
+
+#endif /* ARKRTOS_BOARD_WITH_ARKVM */
+
 #endif /* __ARKRTOS_BOARD_CONFIG_H__ */

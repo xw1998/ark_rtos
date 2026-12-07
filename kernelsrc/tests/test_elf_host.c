@@ -851,6 +851,30 @@ static void test_segments(void)
     ck_rc(arkrtos_elf_exec("/prog", 0, 0), ARKRTOS_ELF_OK,
           "入口恰好在可执行区顶下 4 字节是合法边界");
     reset_task_stub();
+
+    /* 段表里夹一个非 LOAD 段（PT_NOTE）：量映像与装载都必须跳过它，
+     * 既不能当成段拒装，也不能把它算进 info.segs。 */
+    memset(segs, 0, sizeof(segs));
+    segs[0].type = T_ELF_PT_LOAD;
+    segs[0].vaddr = (uint32)win_base();
+    segs[0].filesz = 16u;
+    segs[0].memsz = 16u;
+    segs[0].fill = 0x33u;
+    segs[1].type = T_ELF_PT_NOTE;
+    segs[1].vaddr = (uint32)(win_base() + 0x200u);
+    segs[1].filesz = 8u;
+    segs[1].memsz = 8u;
+    h = ok_hdr((uint32)win_base());
+    build_elf(&h, segs, 2u);
+    {
+        arkrtos_elf_info_t info;
+
+        ck_rc(arkrtos_elf_exec("/prog", 0, 0), ARKRTOS_ELF_OK,
+              "PT_NOTE 与 PT_LOAD 并存可装载");
+        ck_rc(arkrtos_elf_info(&info), ARKRTOS_ELF_OK, "读数可读");
+        ck_u(info.segs, 1u, "PT_NOTE 不计入 info.segs");
+    }
+    reset_task_stub();
 }
 
 static void test_interp(void)
@@ -979,6 +1003,12 @@ static void test_load_and_stack(void)
     ck_u(info.stack_size, (unsigned long)ARKRTOS_ELF_STACK_SIZE,
          "分给任务的栈是 ARKRTOS_ELF_STACK_SIZE");
     ck(info.task > 0, "info.task 是注册出来的任务号");
+
+    /* 退出码台账按「谁是组长」认人：同一个活实例上报一个别的任务号，
+     * 必须扫过去（同组其它线程退出不带码），既不能记账也不能把读数搅乱。 */
+    arkrtos_elf_note_task_exit(info.task + 1, 42);
+    ck_rc(arkrtos_elf_info(&info), ARKRTOS_ELF_OK,
+          "note_task_exit 报错号不改变台账读数");
     ck_u(info.dynamic, 0u, "静态档 dynamic=0");
     ck_u(info.interp_base, 0u, "静态档没有解释器基址");
     ck_u(info.interp_entry, 0u, "静态档没有解释器入口");

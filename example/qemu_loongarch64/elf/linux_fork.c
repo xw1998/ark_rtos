@@ -46,6 +46,7 @@
 #define LX_GETTID           178     /* asm-generic 表：LA64 的 gettid 是 178 */
 #define LX_CLOCK_GETTIME    113
 #define LX_GETPID           172
+#define LX_GETCPU           168     /* asm-generic 表：getcpu 是 168 */
 #define LX_CLONE            220
 #define LX_WAIT4            260
 #define LX_EXECVE           221     /* U-32：非组长线程发起应当被拒 */
@@ -1072,6 +1073,17 @@ static void sched_probe(void)
     (void)lx2(LX_SCHED_GETPARAM, 0, (lx_long)(unsigned long)sp);
     sched_check("setparam took effect", (lx_long)sp[0], 80);
 
+    /* 读完立刻恢复高 RT 优先级。FIFO 80 的内核优先级是 20（100 - prio），
+     * 而 QEMU 夹具里有一个 prio 16 的纯计算自检任务（main.c 的 task_w）；
+     * 本夹具若停在 kp20，下一次节拍就可能被它永久挤下 CPU（2026-12-07
+     * `-smp 2` 实测：fork 演示 3 s 超时，占着的地址空间随后让 clone 拿到
+     * -11）。「低优先级 RT 任务被更高优先级 RT 任务饿死」在 Linux 上是正常
+     * 语义、不是内核缺陷；夹具只是不该把自己留在那个状态。后面的 OTHER /
+     * nice 段同理（kp 123~128），每段结束都恢复。 */
+    sp[0] = 88;
+    (void)lx3(LX_SCHED_SETSCHEDULER, 0, LX_SCHED_FIFO,
+              (lx_long)(unsigned long)sp);
+
     /* ---- RR：轮转量 = 时间片 10 拍 x 500 us = 5 ms ---- */
     sp[0] = 90;
     sched_check("setscheduler RR 90",
@@ -1134,6 +1146,13 @@ static void sched_probe(void)
     sched_check("getattr nice round-trips", sa_get_s32(sa, SA_OFF_NICE), -5);
     sched_check("getattr leaves sched_flags 0",
                 (lx_long)sa_get64(sa, SA_OFF_FLAGS), 0);
+
+    /* OTHER(nice 0) 的内核优先级是 128，这一段跑在最低档；离开 OTHER 段前
+     * 恢复 FIFO 88（理由同上：QEMU 夹具里有 prio 16 的计算任务）。后面
+     * setattr 各段都在结构里显式写 policy，不依赖当前策略，恢复不影响它们。 */
+    sp[0] = 88;
+    (void)lx3(LX_SCHED_SETSCHEDULER, 0, LX_SCHED_FIFO,
+              (lx_long)(unsigned long)sp);
 
     /* VER1：多出来的两个 util 字段必须有确定值（本内核不做利用率跟踪 -> 0） */
     for (i = 0; i < 8; i++)
@@ -4392,6 +4411,110 @@ void linux_main(unsigned long sp)
             check("exit_group-from-leader code 7", (st >> 8) & 0xFF, 7);
         }
     }
+
+#if defined(ARKRTOS_USE_LINUX_SMP_KILL) && (ARKRTOS_USE_LINUX_SMP_KILL == 1) && \
+    defined(ARKRTOS_USE_SMP_SYMMETRIC) && (ARKRTOS_USE_SMP_SYMMETRIC == 1) && \
+    defined(ARKRTOS_USE_LINUX_SCHED) && (ARKRTOS_USE_LINUX_SCHED == 1) && \
+    defined(ARKRTOS_CPU_NUM) && (ARKRTOS_CPU_NUM >= 2)
+    /* ------------------------------------------------------------------
+     * 跨核 exit_group：把一个同组线程真的放到次核上跑，再让组长 exit_group。
+     *
+     * 判据不靠日志时序，靠内核自己统计出来的那一行：
+     *   [lxkill] group exit victims=1 waited=1 skipped=0
+     * `waited >= 1` 证明受害者当时**确实归次核**（本夹具存在的全部意义）；
+     * `skipped == 0` 证明它在有界自旋内被交还、没有被跳过。两个数字任一变
+     * 红，都说明这条链在真实执行里断了，不是"看起来没报错"。
+     * ------------------------------------------------------------------ */
+    {
+        static volatile lx_long s_xc_cpu;   /* 线程最后报到时所在的 CPU */
+        static volatile lx_long s_xc_calls; /* 线程报到次数（区分"没跑"与"只在 CPU0"）*/
+        static volatile lx_long s_xc_on1;   /* 报到时确实在 CPU1 的次数 */
+        static unsigned char    s_xc_stack[8192] __attribute__((aligned(16)));
+        lx_long p = lx3(LX_CLONE, LX_SIGCHLD, 0, 0);
+
+        if (p == 0)
+        {
+            /* 组长：起一个线程，把它钉到 CPU1，等它真在 CPU1 上报到，再整组收掉。 */
+            lx_long t = lx6(LX_CLONE,
+                            (lx_long)(LX_CLONE_VM | LX_CLONE_FS |
+                                      LX_CLONE_FILES | LX_CLONE_SIGHAND |
+                                      LX_CLONE_THREAD),
+                            (lx_long)(unsigned long)(s_xc_stack + sizeof(s_xc_stack)),
+                            0, 0, 0, 0);
+
+            if (t == 0)
+            {
+                /* 线程：用户态空转（不每轮发系统调用，否则时间全花在内核里），
+                 * 每隔一段把 getcpu 的结果写进共享字。被节拍抢占后，全局选取
+                 * 会按亲和性把它交给 CPU1。 */
+                volatile lx_long spin;
+
+                for (;;)
+                {
+                    /* getcpu 的出参是 4 字节的 unsigned int（Linux UAPI），
+                     * 不能拿 8 字节的 lx_long 接：内核只写低 4 字节，高 4 字节
+                     * 会留着初值的 0xFFFFFFFF，读回来就成了 -4294967295，
+                     * 「核号 == 1」这条断言会永远不成立。 */
+                    unsigned int cpu  = 0xFFFFFFFFu;
+                    unsigned int node = 0xFFFFFFFFu;
+
+                    (void)lx3(LX_GETCPU, (lx_long)(unsigned long)&cpu,
+                              (lx_long)(unsigned long)&node, 0);
+                    s_xc_cpu = (lx_long)cpu;
+                    s_xc_calls++;
+                    if (cpu == 1)
+                    {
+                        s_xc_on1++;
+                    }
+                    for (spin = 0; spin < 200000; spin++)
+                    {
+                    }
+                }
+            }
+            if (t > 0)
+            {
+                lx_long mask = 2;      /* 只允许 CPU1 */
+                long    t0;
+
+                check("[xc] setaffinity thread -> cpu1 accepted",
+                      lx3(LX_SCHED_SETAFFINITY, t, 8,
+                          (lx_long)(unsigned long)&mask), 0);
+
+                t0 = mono_ms();
+                while ((s_xc_cpu != 1) && ((mono_ms() - t0) < 2000))
+                {
+                    (void)lx1(LX_SCHED_YIELD, 0);
+                }
+                out_line5("[xc] thread on cpu1 count=", s_xc_on1,
+                          " calls=", s_xc_calls, "\n");
+                check("[xc] thread really ran on cpu1",
+                      (s_xc_cpu == 1) ? 1 : 0, 1);
+
+                (void)lx1(LX_EXIT_GROUP, 8);   /* 线程正在次核上：强杀它 */
+            }
+            (void)lx1(LX_EXIT, 98);
+            for (;;)
+            {
+            }
+        }
+        if (p > 0)
+        {
+            lx_long st = -1;
+            lx_long r;
+
+            for (;;)
+            {
+                r = lx4(LX_WAIT4, p, (lx_long)(unsigned long)&st, 0, 0);
+                if ((r == p) || (r < 0))
+                {
+                    break;
+                }
+            }
+            check("[xc] cross-core exit_group reaped", r, p);
+            check("[xc] cross-core exit_group code 8", (st >> 8) & 0xFF, 8);
+        }
+    }
+#endif
 #endif
 
 #if defined(ARKRTOS_USE_APP_QUOTA) && (ARKRTOS_USE_APP_QUOTA == 1)

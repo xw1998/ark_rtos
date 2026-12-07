@@ -72,6 +72,32 @@ SYM_DEFS = [
     "-DARKRTOS_USE_SMP_SYMMETRIC=1",
 ]
 
+# 第二个 profile：完整演示档（与手工 [symtk] 实验同一组 19 个开关）。
+# 第一档只证"非特权任务能被换到次核"，这一档还要证 Linux ABI 的全部档位
+# 在该配置下仍然全绿，并且跨核 exit_group 拿到了**正向读数**。
+SYMTK_DEFS = [
+    "-DARKRTOS_USE_LINUX_FORK=1",
+    "-DARKRTOS_USE_PAGING_DEMAND=1",
+    "-DARKRTOS_USE_LINUX_SCHED=1",
+    "-DARKRTOS_USE_SCHED_DEADLINE=1",
+    "-DARKRTOS_USE_LINUX_SIGIO=1",
+    "-DARKRTOS_USE_PAGING_COW=1",
+    "-DARKRTOS_USE_PAGING_SHM=1",
+    "-DARKRTOS_USE_LINUX_FUTEX=1",
+    "-DARKRTOS_USE_PAGING_FILEMAP=1",
+    "-DARKRTOS_USE_PAGING_MPROTECT=1",
+    "-DARKRTOS_USE_LINUX_SELECT=1",
+    "-DARKRTOS_USE_LINUX_SOCKET=1",
+    "-DARKRTOS_USE_LWIP=1",
+    "-DARKRTOS_USE_LINUX_THREAD=1",
+    "-DARKRTOS_USE_SMP=1",
+    "-DARKRTOS_CPU_NUM=2",
+    "-DARKRTOS_USE_SMP_SCHED=1",
+    "-DARKRTOS_USE_SMP_SYMMETRIC=1",
+    "-DARKRTOS_USE_LINUX_SMP_KILL=1",
+]
+SYMTK_BUILD_REL = "build/qemu_la64_symtk"
+
 LA64_INCLUDES = [
     "kernelsrc/include",
     "config",
@@ -125,7 +151,14 @@ PORT_MARKERS = [
 # 出口放锁必须恰好两处（主核 la_trap_c / 次核 la_smp_trap_c），少一处漏锁、
 # 多一处提前放锁都会让"内核互斥"不成立。两处的空行排版不同，分别锚。
 PORT_LEAVE_MAIN = "    arkrtos_smp_bkl_leave();\n#endif\n\n    s_in_trap--;"
-PORT_LEAVE_SEC = "    arkrtos_smp_bkl_leave();\n#endif\n    s_in_trap--;"
+# 次核出口自 2026-12-07 起拆成两段：la_smp_trap_c 的 la_smp_trap_out 放锁
+# （此时 sp 还在本核静态 trap 栈上），s_in_trap-- 挪到汇编在 prepare 之后
+# 调用的 arkrtos_port_smp_trap_leave()——prepare 的 C 帧也开在同一块静态栈
+# 上，s_in_trap 提前归零会让 exit_critical 重开 IE、switch_task 走就地切换，
+# 把 prepare 的 C 帧整块作废（实测 ertn 跳 1）。两条锚点各断一半。
+PORT_LEAVE_SEC = "    arkrtos_smp_bkl_leave();\n#endif\n    /* **这里不减 s_in_trap。**"
+PORT_LEAVE_SEC_LEAVE = ("void arkrtos_port_smp_trap_leave(void)\n{\n    s_in_trap--;",
+                        "次核 trap 真正离开时归还 s_in_trap（prepare 之后、换 sp 之前）")
 
 # 调度层：换任务时必须"放锁 + 把深度记到旧任务 + 打开启动门闩"。
 TASK_MARKERS = [
@@ -145,7 +178,7 @@ SCHED_MARKERS = [
     ("arkrtos_task_table[next].paging_bound == 0u",
      "消费侧守门：已进就绪集但还没绑空间的任务拒绝切", 1),
     ("s_user_in[cpu]++;",
-     "读数：只在换帧成功且目标是非特权任务时自增", 1),
+     "读数：换上来的是非特权任务时自增（正常切换 + 故障续上两条路径）", 2),
     ("int32 arkrtos_smp_sched_sym_stat(uint32 cpu, uint32 *out)",
      "次核读数的公开接口（QEMU 夹具断的就是它）", 1),
     ("arkrtos_smp_sym_take_migrate(cpu) != 0",
@@ -273,6 +306,8 @@ def pin_static():
                   "主核 trap 出口放锁一次", 1, bad)
     _check_marker(port, "arkrtos_port.c", PORT_LEAVE_SEC,
                   "次核 trap 出口放锁一次", 1, bad)
+    _check_marker(port, "arkrtos_port.c", PORT_LEAVE_SEC_LEAVE[0],
+                  PORT_LEAVE_SEC_LEAVE[1], 1, bad)
 
     elf = read("kernelsrc/src/arkrtos_elf.c")
     for marker, label, cnt in [(m[0], m[1], 1) for m in ELF_MARKERS]:
@@ -429,11 +464,13 @@ def pin_object(cc):
 
 # ---------------------------------------------------------------- QEMU
 
-def build_image():
-    log = os.path.join(ROOT, BUILD_REL, "build.log")
-    os.makedirs(os.path.join(ROOT, BUILD_REL), exist_ok=True)
-    cmd = ["make", "-f", MAKEFILE, "BUILD=" + BUILD_REL,
-           "EXTRA_CFLAGS=" + " ".join(SYM_DEFS), "-j8"]
+def build_image(build_rel=BUILD_REL, defs=None):
+    if defs is None:
+        defs = SYM_DEFS
+    log = os.path.join(ROOT, build_rel, "build.log")
+    os.makedirs(os.path.join(ROOT, build_rel), exist_ok=True)
+    cmd = ["make", "-f", MAKEFILE, "BUILD=" + build_rel,
+           "EXTRA_CFLAGS=" + " ".join(defs), "-j8"]
     with open(log, "wb") as f:
         r = subprocess.run(cmd, cwd=ROOT, stdout=f,
                            stderr=subprocess.STDOUT)
@@ -443,9 +480,17 @@ def build_image():
     return True, ""
 
 
-def run_qemu(qemu, seconds=120):
-    """用管道收串口（file 后端被 kill 时会丢最后一块，实测过）。"""
-    cwd = os.path.join(ROOT, BUILD_REL)
+def run_qemu(qemu, seconds=120, build_rel=BUILD_REL,
+             stop_token=b"[sym] cpu1 user_in=", stop_all=None):
+    """用管道收串口（file 后端被 kill 时会丢最后一块，实测过）。
+
+    stop_all 给一组 token 时，**全部到齐**才停（2026-12-07 修）：完整档里
+    `[xc] cross-core exit_group ...` 这两行出现在 fork 演示的锁定段之后、
+    但 `[fork] PASS` 还要再跑几十行才打出来——早先按单个 [xc] token 停机会
+    在「0.5 s 尾巴」里把 PASS 行切掉，表现为偶发的「缺少 [fork] PASS」
+    假红（串口里没有任何 FAIL）。
+    """
+    cwd = os.path.join(ROOT, build_rel)
     cmd = [qemu, "-machine", "virt", "-m", "128M", "-smp", "2",
            "-nographic", "-display", "none", "-monitor", "none",
            "-kernel", ELF_NAME]
@@ -467,9 +512,11 @@ def run_qemu(qemu, seconds=120):
     # 注意：不能用 "[hello] bye" 当结束条件 —— 那是 hello 用户任务在开机早期
     # 就打出来的（实测出现在 tick 数百），此时点数的 [sym] 读数还要再等十几秒。
     # 早期版本按它退出，导致串口里根本没有 [sym] 行、门禁误判红。
+    need = [stop_token] if stop_all is None else list(stop_all)
     deadline = time.time() + seconds
     while time.time() < deadline:
-        if b"[sym] cpu1 user_in=" in b"".join(chunks):
+        blob = b"".join(chunks)
+        if all(t in blob for t in need):
             break
         time.sleep(0.05)
     time.sleep(0.5)
@@ -514,6 +561,64 @@ def judge(text):
     return problems
 
 
+SYMTK_LXKILL_RE = re.compile(r"^\[lxkill\] group exit victims=(\d+) "
+                             r"waited=(\d+) skipped=(\d+)$")
+
+# 完整档必须在串口里出现的行：判据（judge_symtk）与停机条件（run_qemu 的
+# stop_all）共用同一份清单——两处各写一份，就会出现「停机等 A、判据要 B」
+# 的错位假红（2026-12-07 实际踩过）。
+SYMTK_REQUIRED = [
+    ("[fork] PASS", "[fork] PASS"),
+    ("[dup] PASS", "[dup] PASS"),
+    ("[rseq] PASS", "[rseq] PASS"),
+    ("[sig] PASS", "[sig] PASS"),
+    ("[xc] thread really ran on cpu1 -> 1 ok",
+     "[xc] 线程真的在次核上跑过"),
+    ("[xc] cross-core exit_group reaped -> 16 ok",
+     "[xc] 跨核 exit_group 回收"),
+    ("[xc] cross-core exit_group code 8 -> 8 ok",
+     "[xc] 跨核 exit_group 退出码"),
+]
+SYMTK_STOP = [t for t, _ in SYMTK_REQUIRED] + ["[lxkill] group exit victims="]
+
+def judge_symtk(text):
+    """第二个 profile：完整演示档的判据。空列表 = 通过。"""
+    problems = []
+    for token, label in SYMTK_REQUIRED:
+        if token not in text:
+            problems.append("缺少 %s" % label)
+
+    if "FAIL" in text:
+        problems.append("串口出现 FAIL")
+    if "FATAL" in text:
+        problems.append("出现 FATAL")
+    if "KERNEL refill" in text:
+        problems.append("出现 KERNEL refill（帧/窗口恢复错误）")
+
+    syms = [tuple(int(g) for g in SYM_RE.match(ln.strip()).groups())
+            for ln in text.splitlines() if SYM_RE.match(ln.strip())]
+    if not syms:
+        problems.append("没有 [sym] cpu1 读数")
+    elif max(syms)[0] < 1:
+        problems.append("次核从未切进非特权任务（user_in=%d）" % max(syms)[0])
+
+    kills = [tuple(int(g) for g in SYMTK_LXKILL_RE.match(ln.strip()).groups())
+             for ln in text.splitlines() if SYMTK_LXKILL_RE.match(ln.strip())]
+    if not kills:
+        problems.append("没有 [lxkill] group exit 读数（跨核强杀没走到）")
+    else:
+        # 一次运行里可能有多条：既有线程档的 exit_group（受害者本来就在
+        # CPU0，waited 可以是 0）与新夹具的跨核 exit_group（waited 必须 >=1）。
+        # 判据是「至少有一条同时满足 victims>=1 / waited>=1 / skipped==0」，
+        # 不能只挑一条看——否则两条顺序一变，结论就跟着变。
+        good = [k for k in kills if (k[0] >= 1) and (k[1] >= 1) and (k[2] == 0)]
+        if not good:
+            v, w, sk = max(kills, key=lambda t: (t[1], t[0]))
+            problems.append("[lxkill] 没有一条满足 victims>=1/waited>=1/"
+                            "skipped==0（最好的一条 victims=%d waited=%d "
+                            "skipped=%d）" % (v, w, sk))
+    return problems
+
 def judge_self_check():
     good = ("[FS] PASS\n"
             "[sym] cpu1 user_in=6 sw=12 cur=4294967295 tick=1185\n"
@@ -532,10 +637,40 @@ def judge_self_check():
     for label, txt in cases:
         if not judge(txt):
             bad.append("坏样本没被判红：%s" % label)
+    tk_good = ("[fork] PASS\n[dup] PASS\n[rseq] PASS\n[sig] PASS\n"
+               "[sym] cpu1 user_in=9 sw=18 cur=4294967295 tick=6308\n"
+               "[xc] thread really ran on cpu1 -> 1 ok\n"
+               "[fork] [xc] cross-core exit_group reaped -> 16 ok\n"
+               "[fork] [xc] cross-core exit_group code 8 -> 8 ok\n"
+               "[lxkill] group exit victims=1 waited=1 skipped=0\n")
+    if judge_symtk(tk_good):
+        bad.append("symtk 正样本被判红：%s" % judge_symtk(tk_good))
+    tk_cases = [
+        ("waited 归零", tk_good.replace("waited=1", "waited=0")),
+        ("skipped 非零", tk_good.replace("skipped=0", "skipped=1")),
+        ("缺 [xc] 次核读数",
+         tk_good.replace("[xc] thread really ran on cpu1 -> 1 ok\n", "")),
+        ("缺 [lxkill]", tk_good.replace(
+            "[lxkill] group exit victims=1 waited=1 skipped=0\n", "")),
+        ("出现 FAIL", tk_good + "[fork] x -> 1 FAIL (want 0)\n"),
+        ("user_in 归零", tk_good.replace("user_in=9", "user_in=0")),
+    ]
+    for label, txt in tk_cases:
+        if not judge_symtk(txt):
+            bad.append("symtk 坏样本没被判红：%s" % label)
+    # 两条 [lxkill]：前一条是既有线程档（waited=0），后一条是跨核（waited=1）。
+    # 判据必须认后一条，不能被前一条的 0 带偏，也不能被「取最大值」蒙对。
+    tk_two = tk_good.replace(
+        "[lxkill] group exit victims=1 waited=1 skipped=0\n",
+        "[lxkill] group exit victims=1 waited=0 skipped=0\n"
+        "[lxkill] group exit victims=1 waited=1 skipped=0\n")
+    if judge_symtk(tk_two):
+        bad.append("symtk 两条 [lxkill]（其一 waited=0）被判红：%s" %
+                   judge_symtk(tk_two))
     if bad:
         print("SMP-SYM-GATE FAIL: 解析器自检失败：%s" % "; ".join(bad))
         return False
-    print("ok: 解析器自检（6 个坏样本全部判红，正样本判绿）")
+    print("ok: 解析器自检（6+6 个坏样本全部判红，两个正样本判绿）")
     return True
 
 
@@ -584,8 +719,29 @@ def main():
                for ln in text.splitlines() if SYM_RE.match(ln.strip()))
     print("ok: [sym] cpu1 user_in=%d sw=%d cur=%d tick=%d"
           % best)
+
+    # ---- profile 2：完整演示档（19 开关）+ 跨核 exit_group 正向读数 ----
+    print("... building %s (19-switch symmetric profile)" % SYMTK_BUILD_REL)
+    okb, detail = build_image(SYMTK_BUILD_REL, SYMTK_DEFS)
+    if not okb:
+        print("SMP-SYM-GATE FAIL: 完整档镜像编不过\n%s" % detail)
+        return 1
+    print("... running qemu -smp 2 (%s, <= %ds)"
+          % (SYMTK_BUILD_REL, max(args.seconds, 220)))
+    text2 = run_qemu(qemu, max(args.seconds, 220), SYMTK_BUILD_REL,
+                     stop_all=[t.encode() for t in SYMTK_STOP])
+    problems = judge_symtk(text2)
+    if problems:
+        print("SMP-SYM-GATE FAIL: 完整档读数不达标：%s" % "; ".join(problems))
+        print("---- tail ----")
+        print(text2[-1500:])
+        return 1
+    km = max(tuple(int(g) for g in SYMTK_LXKILL_RE.match(ln.strip()).groups())
+             for ln in text2.splitlines() if SYMTK_LXKILL_RE.match(ln.strip()))
+    print("ok: [lxkill] group exit victims=%d waited=%d skipped=%d"
+          % km)
     print("SMP-SYM-GATE OK (static anchors + object symbols + QEMU -smp 2 "
-          "user task on secondary core)")
+          "user task on secondary core + cross-core exit_group)")
     return 0
 
 

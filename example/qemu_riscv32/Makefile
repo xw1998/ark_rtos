@@ -83,7 +83,10 @@ $(SIGNKEY):
 USE_ARKVM ?= 0
 ifeq ($(USE_ARKVM),1)
 INCLUDES += -Ikernelsrc/components/arkvm
-ARKVM_FLAGS := -DARKRTOS_USE_ARKVM=1 -DARKRTOS_ARKVM_SHELL=1
+# 合并产物 0.2.1 起自带 mem* 兜底；本示例的 libc_shim.c 已有一份，
+# 不关掉会重复定义（--allow-multiple-definition 是掩盖，不是修法）。
+ARKVM_FLAGS := -DARKRTOS_USE_ARKVM=1 -DARKRTOS_ARKVM_SHELL=1 \
+               -DARKVM_LIBC_SKIP_MEM=1
 else
 ARKVM_FLAGS :=
 endif

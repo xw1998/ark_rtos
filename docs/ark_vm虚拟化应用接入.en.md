@@ -516,3 +516,161 @@ red on anything else. Root cause still open (see 10.5).
 | Board MIPS / load time | **Not measured** (no board); QEMU MIPS is no substitute |
 | Equivalence with `ARKVM_NO_ALIGN4` / `ARKVM_NO_FUSE` disabled | Bit-exact over five images on the source side; not run as a separate RTOS build here |
 | Multiple instances (`ARKRTOS_ARKVM_MAX>1`) | **Not measured**, same open item as 10.5 |
+
+## 13. Sync to 0.2.2 and the MCU tier (2026-12-07)
+
+### 13.1 Why this is not a file swap
+
+The 0.2.2 artifact differs from the 0.1.0 copy in the tree (`ARKVM_INS_COUNT 41`)
+in three **semantic** ways, not just "more instructions":
+
+| Change | What the kernel side must do |
+|---|---|
+| The artifact ships `memcpy/memset/memmove/memcmp` | A host that already defines them (`libc_shim.c`) must build with `-DARKVM_LIBC_SKIP_MEM=1`, or the link sees duplicates |
+| New `ARKVM_NO_LINUX` trim | With the personality trimmed, the core answers `IMG_ERR_PARAM`; the adapter must refuse **before reading the image** and say why |
+| RVC/M/A extensions take the count from 41 to 52 | The adapter compiles against the new 3-argument `arkvm_fetch()` and the appended trace fields; `vm info` takes its provenance from the generated header |
+
+Syncing still goes through `tools/sync_arkvm.py` (`--apply`, then `--check` must
+report "一致"/identical). The "Source" row in `VENDOR.md` now names the
+repository and commit — a long-lived reference — while the temporary checkout
+path at sync time is a separate row: temporary paths vanish within days, and
+citing one as the source sends the reader into an empty directory.
+
+### 13.2 Three things the MCU tier needs
+
+**(a) `vm` is a shell command, so SHELL must be on, and SHELL depends on VFS,
+and VFS depends on BLK.** The board config
+(`board/qemu_mps2_an386/arkrtos_board_config.h`) gains a trailing
+`#if defined(ARKRTOS_BOARD_WITH_ARKVM)` section that turns on BLK / VFS /
+SHELL / ARKVM and leaves PROCFS off (`vm` never reads `/proc`; on is pure flash
+cost). A default build does not define the macro, so the section does not exist
+there.
+
+**(b) The VFS command family used to sit inside `ARKRTOS_USE_FS` — a gating
+mistake, fixed here.** In `kernelsrc/shell/arkrtos_shell_fs.c` the
+`ls/cat/mount/rm/...` commands work on the namespace (VFS) and have nothing to
+do with the littlefs volume facade (FS); they were nested inside
+`#if ARKRTOS_USE_FS` -> `#if ARKRTOS_USE_VFS`, so a "VFS on, FS off" build got
+no such commands **and failed to link** because the command table referenced
+them. The VFS family is now gated by `ARKRTOS_USE_VFS` alone, and the FS block
+keeps only the `fs` command. The MCU tier therefore does not compile littlefs
+in (about 30 KB of flash saved) and has no pretend volume to mount.
+
+**(c) On Cortex-M4 the console can only poll.** The vector table in `start.S`
+holds 16 core exceptions and no external IRQ entry, so
+`board/qemu_mps2_an386/drvuart.c` polls CMSDK APB UART0 on `STATE.RXFULL` and
+`STATE.TXFULL` — the same call as the LA32 reference target. Known boundary:
+pasting a burst of input drops bytes (typing does not); it is documented in the
+driver.
+
+**(d) Device tree.** The shell's `dt` command references
+`arkrtos_dt_count/model/node` unconditionally, so a missing implementation is a
+link error, not "this machine has no peripherals". New
+`dts/qemu_mps2_an386.dts` (two SRAM windows, one CMSDK UART0 — no NOR, no
+watchdog, because writing those would be a false description) is generated into
+`board/qemu_mps2_an386/arkrtos_dt.c` by `tools/dts/dtc_lite.py` and covered by
+the `devicetree-generated` / `devicetree-dtb` gates.
+
+### 13.3 RAM budget
+
+Every knob lives at the top of `example/qemu_mps2_an386/Makefile`; the defaults
+describe "all three demos run on QEMU":
+
+| Item | QEMU default | Note |
+|---|---|---|
+| `ARKRTOS_ARKVM_ARENA_BYTES` | 16384 | per-instance arena |
+| `ARKRTOS_ARKVM_STACK_BYTES` | 3072 | host task stack (2 KB measured insufficient) |
+| `ARKRTOS_ARKVM_IMAGE_MAX` | 16384 | load buffer cap (largest demo is 12 192 B) |
+| `g_arkvm_svc` | ~3060 | service call frame, fixed by the artifact |
+| `ARK_RAMFS_FILE_CAP` | 16384 | per-file ramfs cap (the default 512 B cannot hold a `.arkvm`) |
+| `ARK_RAMFS_MAX_FILES` | 3 | all three demos resident |
+
+Measured (`arm-none-eabi-size`):
+
+```text
+default  text 151 588  data 224  bss 130 560
+trimmed  text 144 616  data 224  bss 130 560   (text -6 972 B: lx blob + Linux table)
+```
+
+Inside bss, the VM's own share is arena 16 384 + image 16 384 + stack 3 072 +
+svc 3 060 = **38 900 B**; `g_nodes` (RAM copies of the three ramfs images) is
+49 392 B; the remaining ~42 KB is kernel + shell + VFS + demo task stacks.
+
+For an STM32F401 (96 KB RAM) the answer has two halves:
+
+* **The mechanism fits**: 38.9 KB (VM) + 12.3 KB (one image's ramfs copy) +
+  ~32 KB of kernel as measured (demo stacks excluded) is about 83 KB;
+* **"three demos resident" does not fit**: the 49 KB of copies behind
+  `ARK_RAMFS_MAX_FILES=3` is demo-harness cost. A real board should load the
+  image straight from flash/read-only memory instead of copying it into ramfs
+  first — that is exactly what the 0.3.0 streaming loader is for, and this round
+  does not pretend otherwise.
+
+Flash: the trimmed build saves 6 972 B at `-O2` on Cortex-M4 (lx blob plus the
+Linux table); the source repository's `-Os`/Cortex-M3 figure of 2 964 B measures
+the table alone. Different baselines — do not quote them against each other.
+
+### 13.4 Measured readings (`-M mps2-an386 -cpu cortex-m4`)
+
+Default build:
+
+```text
+[FS] vfs_init rc=0
+[ARKVM] write hello    rc=0 bytes=9608
+[ARKVM] write svc_demo rc=0 bytes=12192
+[ARKVM] write lx_demo  rc=0 bytes=2368
+ark_vm 0.2.2 (6356d39) guest-abi=1
+  arena=16384 B stack=3072 B slots=1 image-max=16384 B
+  personalities: arkvm=on linux=on
+[VM] running /tmp/hello.arkvm ... 9480 B image
+[VM] stat abi=arkvm insns=429   ecalls=2  traps=0 blocks=0 wakes=0     -> exit 0
+[VM] running /tmp/lx_demo.arkvm ... 2240 B image
+[VM] stat abi=linux insns=1762  ecalls=42 traps=0 blocks=0 wakes=0     -> exit 0
+[VM] running /tmp/svc_demo.arkvm ... 12064 B image
+[VM] stat abi=arkvm insns=36118 ecalls=68 traps=0 blocks=4 wakes=2     -> exit 0
+```
+
+**The same rv32i container produces the same `abi=linux insns=1762 ecalls=42` in
+three places (LA64 / RV32 / Cortex-M4)** — that is the cross-architecture
+"compile once, run anywhere" evidence. The svc_demo line contains blocking waits
+and wobbles by 1–2 (see the corrected claim in 12.3); the gate pins a range.
+
+Trimmed build (`ARKVM_NO_LINUX=1`):
+
+```text
+[ARKVM] write hello    rc=0 ...  svc_demo rc=0            (no lx_demo)
+  personalities: arkvm=on linux=off (trimmed)
+[VMDEMO] linux personality trimmed ..., expecting rejection:
+vm run: --linux not available in this build (ARKVM_NO_LINUX=1)
+[VM] stat abi=arkvm insns=429 ... -> exit 0
+[VM] stat abi=arkvm insns=36118 ... -> exit 0
+```
+
+The "expecting rejection" line comes from **really issuing the command**: a
+refusal path is only verified once it has been walked. In the trimmed build not
+a single line of Linux-personality guest output may appear, and the gate asserts
+that in reverse.
+
+### 13.5 The gate now covers four targets
+
+`tools/arkvm_gate.py` defaults to four targets: `loongarch64`, `riscv32`,
+`mps2_an386`, `mps2_an386_nolinux`. The two MCU builds use **separate build
+directories** (`BUILD=build/qemu_mps2_an386_nolinux`); otherwise their CFLAGS
+fingerprints evict each other and the later build silently replaces the earlier
+image, so the readings would describe the wrong artifact.
+
+The criterion is still a pure function over one serial log; per-tier
+differences live entirely in three `PROFILE_*` data blocks (how many demos run,
+personality order, which line must be bit-identical, which fixed text the trimmed
+build must print). Anti-false-green stays at seven mutations, only retargeted per
+tier; the trimmed tier adds one reverse mutation (`linux=off` -> `linux=on` must
+go red).
+
+### 13.6 Not measured / known
+
+| Item | Status |
+|---|---|
+| Real board (STM32F401 or any M4 board) | **Not measured**: only QEMU mps2-an386; the same holds for the polling-console byte-drop boundary |
+| F401 with three images resident | Does not fit (13.3) — a **conclusion**, not a missing attempt |
+| `stm32f401` Keil project integration | **Not done**: that project cannot be compiled or verified on this machine; editing it would ship an unverified build |
+| `fs` command family on mps2 | Off by design (no block device, no littlefs), so the command does not exist |

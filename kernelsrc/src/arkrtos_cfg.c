@@ -14,6 +14,9 @@
 #include "arkrtos_fault.h"
 #include "arkrtos_mpu.h"
 #include "arkrtos_init.h"
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+#include "arkrtos_smp_symmetric.h"
+#endif
 
 arkrtos_task_t arkrtos_task_table[ARKRTOS_TASK_MAX_NUM];
 int32 arkrtos_task_count = 0;
@@ -131,6 +134,13 @@ int32 arkrtos_task_register(void (*entry)(void), uint32 *stack_bottom, uint32 st
 #endif
     #if (ARKRTOS_USE_LINUX_SCHED == 1)
     p_task->sched_policy = 0u;  /* U-28：新任务默认 SCHED_OTHER，不吃旧槽位的策略 */
+    #endif
+
+    #if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+    /* 槽位复用不许继承上一个任务的 CPU 亲和性（理由见
+     * arkrtos_smp_sym_affinity_reset 的注释）。父任务的继承由装载器在
+     * 注册之后调 arkrtos_smp_sym_affinity_inherit() 补上。 */
+    arkrtos_smp_sym_affinity_reset(free_idx);
     #endif
 
     #if (ARKRTOS_USE_SCHED_DEADLINE == 1)

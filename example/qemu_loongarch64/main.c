@@ -313,7 +313,12 @@ static void task_fcsr_b(void)
     uint32 guard;
 
     fcsr_self_loop(&s_fcsr_b_bad, &s_fcsr_b_rounds, FCSR_RP, 16777218u);
-    for(guard = 0u; (s_fcsr_a_done == 0u) && (guard < 500u); guard++)
+    /* 等 A 收工的上限。原来写 500（≈500 ms），在"整机被 ELF/dup 演示拖慢"
+     * 的那些次里会提前到期，于是打出「A rounds=4 -> FAIL」——那不是 FCSR
+     * 泄漏，是 A **还没跑完**。判据只允许在 A 收工之后下：坏值才是泄漏，
+     * 没收工就是没测完。上限放大到 20000（≈20 s）仍是有界的，真卡住会
+     * 单独报「A never finished」，不冒充泄漏。 */
+    for(guard = 0u; (s_fcsr_a_done == 0u) && (guard < 20000u); guard++)
     {
         arkrtos_task_wait_internal(1u);
     }
@@ -321,8 +326,16 @@ static void task_fcsr_b(void)
     int32 held = DEMO_LINE_LOCK();
 
     ARKRTOS_CONSOLE_PRINTF("[fcsr] A rm=1 bad=%lu rounds=%lu | B rm=2 bad=%lu rounds=%lu", (unsigned long)(s_fcsr_a_bad), (unsigned long)(s_fcsr_a_rounds), (unsigned long)(s_fcsr_b_bad), (unsigned long)(s_fcsr_b_rounds));
-    if((s_fcsr_a_bad == 0u) && (s_fcsr_b_bad == 0u) &&
-       (s_fcsr_a_rounds == FCSR_ROUNDS) && (s_fcsr_b_rounds == FCSR_ROUNDS))
+    if((s_fcsr_a_done == 0u) || (s_fcsr_a_rounds != FCSR_ROUNDS) ||
+       (s_fcsr_b_rounds != FCSR_ROUNDS))
+    {
+        /* 两种"没测完"要能和"泄漏"分开读：没收工 = 本轮没测到；坏值 = 泄漏。 */
+        ARKRTOS_CONSOLE_PRINTF(" -> FAIL (A never finished: done=%lu a_rounds=%lu b_rounds=%lu)\n",
+                               (unsigned long)s_fcsr_a_done,
+                               (unsigned long)s_fcsr_a_rounds,
+                               (unsigned long)s_fcsr_b_rounds);
+    }
+    else if((s_fcsr_a_bad == 0u) && (s_fcsr_b_bad == 0u))
     {
         ARKRTOS_CONSOLE_PRINTF(" -> PASS (FCSR per task across switches)\n");
     }
@@ -2383,11 +2396,18 @@ int main(void)
 
     #if (ARKRTOS_USE_SMP_SCHED == 1) && (ARKRTOS_USE_SMP_BALANCE != 1)
     /* 调度分核演示：一个纯计算任务 + 一个 CPU0 侧的观测任务。
-     * worker 优先级 16（低于 A/B/存储/ELF），迁走之后 CPU0 上谁也不会
-     * 因为它的优先级而受影响。
+     * worker 优先级 200 —— 它是个**后台**自检任务（只累加自己的循环计数，
+     * 不调任何内核 API），唯一职责是把「能不能迁到次核 / 能不能要回来」
+     * 变成可读的读数。它绝不能挡在别人前面：这个任务是纯忙等
+     * （arkrtos_port_delay_us），一旦优先级高于别的任务，它就会在那一拍
+     * 里把对方永久挤下 CPU。2026-12-07 `-smp 2` 实测就是这个后果：
+     * Linux ABI 夹具按 POSIX 语义把自己降到 FIFO 80（内核优先级 20）后，
+     * 被当时优先级 16 的 worker 饿死，fork 演示 3 s 超时、占着的空间
+     * 让后续 clone 拿到 -11。降到最末档（仅高于 idle）后，任何真实任务
+     * 都能随时抢在它前面，迁移读数照旧（空闲拍里它仍在推进）。
      * **均衡档下不编这段**：它和自动均衡演示抢同一个次核，两个演示同时
      * 在次核上挪任务，读数会互相污染。 */
-    s_id_w = arkrtos_task_register(task_w, s_stack_w, sizeof(s_stack_w), 16u, 0u);
+    s_id_w = arkrtos_task_register(task_w, s_stack_w, sizeof(s_stack_w), 200u, 0u);
     (void)arkrtos_task_register(task_smp_chk, s_stack_chk, sizeof(s_stack_chk), 9u, 0u);
     #endif
 
@@ -2563,7 +2583,17 @@ int main(void)
     {
         int32 rc = arkrtos_smp_sched_task_to(s_id_w, 1u);
 
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+        /* 对称档：s_id_w 是内核（特权）任务，按 R5 的亲和性规则被钉在 CPU0——
+         * 掩码里带次核位必须被拒（-EINVAL 语义）。所以这里的 -1 是**预期内
+         * 的拒绝**，不是迁移失败；把它标成 PASS/FAIL 让门禁能直接断言，
+         * 避免读数被误读成「次核迁移坏了」。真正的「用户任务能上次核」证据
+         * 由后面 [sym] cpu1 user_in>=1 提供，那条走的是非特权任务。 */
+        ARKRTOS_CONSOLE_PRINTF("[sched] to cpu1 rc=%lu priv-pinned=%s (expected refusal)\n",
+                               (unsigned long)((uint32)rc), (rc == -1) ? "PASS" : "FAIL");
+#else
         ARKRTOS_CONSOLE_PRINTF("[sched] to cpu1 rc=%lu\n", (unsigned long)((uint32)rc));
+#endif
     }
 #endif
 

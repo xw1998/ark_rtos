@@ -6,7 +6,8 @@
 *          arkrtos_fs_* 桩。被验的是桥本身的三条承诺，不是 littlefs：
 *
 *            1. 读走 read_at（随机访问，可多 fd 同时读），写走单一写流；
-*            2. 同一时刻只允许一个写句柄，有写流时读/截断回 BUSY；
+*            2. 同一时刻只允许一个写句柄（第二个 open 回 BUSY）；读与截断
+*               走另一份缓存，别的文件上并行是允许的；
 *            3. 不做得到的事（写句柄随机 seek、非零 truncate）报 NOSYS，
 *               不静默降级。
 *
@@ -750,11 +751,11 @@ static void test_read(void)
     CK_I(arkrtos_vfs_lfs_fsdrv.read(f, buf, 1u), ARK_E_IO);
     g_f_read_at = 0u;
 
-    /* 有写流时读 -> BUSY */
+    /* 有写流时读别的文件照常：读与写各用一份缓存，读到的就是文件尾 0 */
     rc = arkrtos_vfs_lfs_fsdrv.open(&g_mnt, "w.txt", ARK_O_WRONLY | ARK_O_CREAT,
                                     &w);
     CK_I(rc, ARK_VFS_OK);
-    CK_I(arkrtos_vfs_lfs_fsdrv.read(f, buf, 1u), ARK_E_BUSY);
+    CK_I(arkrtos_vfs_lfs_fsdrv.read(f, buf, 1u), 0);
     if (w != NULL) { CK_I(arkrtos_vfs_lfs_fsdrv.close(&g_mnt, w), ARK_VFS_OK); }
     CK_I(arkrtos_vfs_lfs_fsdrv.read(f, buf, 1u), 0);
 
@@ -1058,10 +1059,10 @@ static void test_truncate(void)
     CK_I(arkrtos_vfs_lfs_fsdrv.truncate(&g_mnt, f, 0), ARK_E_ROFS);
     g_mnt.flags = 0u;
 
-    /* 有别的写流 -> BUSY */
+    /* 写流在别的文件上：截断照常（一次性访问有自己的缓存） */
     CK_I(arkrtos_vfs_lfs_fsdrv.open(&g_mnt, "w.txt",
                                     ARK_O_WRONLY | ARK_O_CREAT, &w), ARK_VFS_OK);
-    CK_I(arkrtos_vfs_lfs_fsdrv.truncate(&g_mnt, f, 4), ARK_E_BUSY);
+    CK_I(arkrtos_vfs_lfs_fsdrv.truncate(&g_mnt, f, 4), ARK_VFS_OK);
     if (w != NULL) { CK_I(arkrtos_vfs_lfs_fsdrv.close(&g_mnt, w), ARK_VFS_OK); }
 
     /* 只读句柄走门面 truncate：内容只剩前 4 字节 */

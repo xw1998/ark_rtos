@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ark_vm 解释器在内核里的端到端门禁（双目标）。
+"""ark_vm 解释器在内核里的端到端门禁（SoC 双目标 + MCU 单目标）。
 
 为什么要有这一层：`kernelsrc/components/arkvm/` 里放的是 vendored 合并产物
 （arkvm_amalgam.h/.c），它与 ark_vm 源仓库之间唯一的联系就是
@@ -42,10 +42,22 @@
 门禁对**这一种**失败最多重试 3 次启动，并在日志里记下重试次数；其它任何
 失败一律直接红。根因另案（docs/ark_vm虚拟化应用接入.md「已知限制」）。
 
+MCU 档（qemu_mps2_an386，Cortex-M4）：`vm` 命令、映像与 VFS 在 MCU 级目标
+上同样要能跑，而且要跑两套构建：
+
+  * 默认档（ARKVM_NO_LINUX=0）：三份 blob 都落盘，linux 人格也照跑；
+  * 裁档（ARKVM_NO_LINUX=1）：lx_demo 不编进镜像，`vm info` 必须打出
+    `linux=off (trimmed)`，且 `vm run --linux` 必须在解析路径之前就被明确
+    拒绝——「读不到文件」不是可接受的替代答案。
+
+同一个 rv32i 容器在 LA64 / RV32 / Cortex-M4 三处跑出同一条 `abi=linux` 读数，
+这是「一次编译、到处运行」跨架构的第三条证据。
+
 跑法（仓库根目录）：
 
-    python tools/arkvm_gate.py            # 双目标各跑一次
-    python tools/arkvm_gate.py --target loongarch64
+    python tools/arkvm_gate.py                       # 四个目标全跑
+    python tools/arkvm_gate.py --target loongarch64  # 只跑一个（可重复）
+    python tools/arkvm_gate.py --target mps2_an386 --target mps2_an386_nolinux
 """
 
 import argparse
@@ -76,7 +88,73 @@ TARGETS = {
         "build": os.path.join(ROOT, "build", "qemu_riscv32"),
         "elf": "ark_qemu_rv32.elf",
     },
+    # MCU 档：同一份 rv32i 容器在 Cortex-M4 上执行，串口是 CMSDK APB UART0
+    # （轮询收发）。-serial chardev:c0 与 SoC 档同一套 socket 夹具。
+    "mps2_an386": {
+        "qemu": os.path.join(QEMU_DIR, "qemu-system-arm.exe"),
+        "machine": ["-M", "mps2-an386", "-cpu", "cortex-m4"],
+        "makefile": "example/qemu_mps2_an386/Makefile",
+        "build": os.path.join(ROOT, "build", "qemu_mps2_an386"),
+        "elf": "ark_qemu_m4.elf",
+        "make_vars": ["USE_ARKVM=1"],
+    },
+    "mps2_an386_nolinux": {
+        "qemu": os.path.join(QEMU_DIR, "qemu-system-arm.exe"),
+        "machine": ["-M", "mps2-an386", "-cpu", "cortex-m4"],
+        "makefile": "example/qemu_mps2_an386/Makefile",
+        # 独立构建目录：两套开关的 .o 不能混（CFLAGS 指纹会互相顶掉，
+        # 后构建的那套会把前一套的镜像覆盖掉，判读就张冠李戴了）。
+        "build": os.path.join(ROOT, "build", "qemu_mps2_an386_nolinux"),
+        "elf": "ark_qemu_m4.elf",
+        "make_vars": ["USE_ARKVM=1", "ARKVM_NO_LINUX=1",
+                      "BUILD=build/qemu_mps2_an386_nolinux"],
+        "trimmed": True,
+    },
 }
+
+# 两套判据口径。差别全部写在数据里，判据函数本身只有一条路径。
+# SoC 档的开机自检跑两支（lx_demo、svc_demo），linux 那条在看板上是第一条。
+PROFILE_SOC = {
+    "writes": ("hello", "svc_demo", "lx_demo"),
+    "abis": ("linux", "arkvm"),
+    "first_stat": (1762, 42, 0, 0, 0),   # lx_demo：无阻塞、无时钟读数
+    "linux_index": 0,
+    "exits": 2,
+    "need": (),
+    "info": (),
+    "mutate_insns": "insns=1762",
+}
+# MCU 档多跑一支最小的 hello（先证明「装载→执行→退出」这条路通，再跑重活）：
+#   hello(arkvm, 429) -> lx_demo(linux, 1762) -> svc_demo(arkvm, ~36118)
+PROFILE_MCU = {
+    "writes": ("hello", "svc_demo", "lx_demo"),
+    "abis": ("arkvm", "linux", "arkvm"),
+    "first_stat": (429, 2, 0, 0, 0),
+    "linux_index": 1,
+    "exits": 3,
+    "need": (),
+    "info": (),
+    "mutate_insns": "insns=429",
+}
+# 裁档：没有 lx_demo，只剩 hello 与 svc_demo，且 --linux 必须被明确拒绝。
+PROFILE_TRIM = {
+    "writes": ("hello", "svc_demo"),
+    "abis": ("arkvm", "arkvm"),
+    "first_stat": (429, 2, 0, 0, 0),      # hello：一次性小程序，读数确定
+    "linux_index": None,
+    "exits": 2,
+    "need": ("vm run: --linux not available in this build",),
+    "info": ("personalities: arkvm=on linux=off (trimmed)",),
+    "mutate_insns": "insns=429",
+}
+
+
+def profile_of(target):
+    """目标 -> 判据口径。三个数据块，判据函数本身不分档。"""
+    t = TARGETS[target]
+    if t.get("trimmed"):
+        return PROFILE_TRIM
+    return PROFILE_MCU if target.startswith("mps2_") else PROFILE_SOC
 
 SYNC_HEADER = os.path.join(ROOT, "kernelsrc", "include",
                            "arkrtos_arkvm_sync.h")
@@ -147,11 +225,11 @@ def _free_port():
 
 def build(target):
     cfg = TARGETS[target]
-    rc = subprocess.call(
-        ["make", "-f", cfg["makefile"], "-j8", "USE_ARKVM=1"],
-        cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    args = ["make", "-f", cfg["makefile"], "-j8"] + cfg.get("make_vars", ["USE_ARKVM=1"])
+    rc = subprocess.call(args, cwd=ROOT,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
     if rc != 0:
-        raise SystemExit("构建失败（make -f %s USE_ARKVM=1）" % cfg["makefile"])
+        raise SystemExit("构建失败（%s）" % " ".join(args))
 
 
 class Console(object):
@@ -230,15 +308,17 @@ def judge(log, target, sync_vals):
     """判据全在这里：喂一份串口日志，返回 (ok, reason)。
 
     抽成纯函数是为了下面那些日志变异能复用同一份判据——变异只改日志，
-    判据不动，这样"变异被抓到"才说明判据真的在看行为。
+    判据不动，这样"变异被抓到"才说明判据真的在看行为。档位差异（跑不跑
+    linux 人格）只体现在 PROFILE_* 的数据里，判据只有一条路径。
     """
     cfg = sync_vals
+    prof = profile_of(target)
 
-    # --- 1) 三份 blob 落盘 ---
+    # --- 1) blob 落盘 ---
     got = {}
     for m in RE_WRITE.finditer(log):
         got[m.group(1)] = (int(m.group(2)), int(m.group(3)))
-    for name in ("hello", "svc_demo", "lx_demo"):
+    for name in prof["writes"]:
         if name not in got:
             if FS_FLAKE in log:
                 return False, "FS-FLAKE: %s 没写进去（[FS] format 报 ENOSPC）" % name
@@ -260,28 +340,56 @@ def judge(log, target, sync_vals):
     if cfg.get("ABI_VERSION") and abi != cfg["ABI_VERSION"]:
         return False, "vm info guest-abi %s != 生成头 %s" % (abi, cfg["ABI_VERSION"])
 
-    # --- 3) guest 输出 ---
-    for s in LX_SENTINELS + SVC_SENTINELS:
+    # --- 3) 档位专属的固定文本 ---
+    # 裁档必须让「不带的那个能力」在日志里**明确说出来**：既要有
+    # personalities 的 off，也要有拒装的原文。少了任何一条，裁剪就成了
+    # 静默降级。
+    for s in prof["info"] + prof["need"]:
+        if s not in log:
+            return False, "缺少档位应有的输出：%s" % s
+
+    # --- 4) guest 输出 ---
+    for s in SVC_SENTINELS:
         if s not in log:
             return False, "guest 输出缺一行：%s" % s
+    if "linux" in prof["abis"]:
+        for s in LX_SENTINELS:
+            if s not in log:
+                return False, "guest 输出缺一行：%s" % s
+    else:
+        # 反向断言：裁档里 linux 人格的 guest 输出一行都不许出现，
+        # 否则说明 --linux 其实跑了（判据就自相矛盾了）。
+        for s in LX_SENTINELS:
+            if s in log:
+                return False, "裁档里出现了 linux guest 输出：%s" % s
 
-    # --- 4) 两次 stat / 两次 exit ---
+    # --- 5) stat 条数与人格顺序 ---
     st = stats(log)
-    if len(st) != 2:
-        return False, "期望 2 条 [VM] stat，实际 %d 条" % len(st)
-    lin, ark = st[0], st[1]
-    if lin["abi"] != "linux":
-        return False, "第一条 stat 的 abi 不是 linux（%s）" % lin["abi"]
-    if ark["abi"] != "arkvm":
-        return False, "第二条 stat 的 abi 不是 arkvm（%s）" % ark["abi"]
+    if len(st) != len(prof["abis"]):
+        return False, "期望 %d 条 [VM] stat，实际 %d 条" % (len(prof["abis"]), len(st))
+    if tuple(x["abi"] for x in st) != prof["abis"]:
+        return False, "stat 人格顺序不是 %s：%s" % (
+            "/".join(prof["abis"]), [x["abi"] for x in st])
+    ark = st[-1]
 
-    # lx_demo：无阻塞、无时钟读数 ⇒ 指令数必须是确定量。
-    if (lin["insns"], lin["ecalls"], lin["traps"], lin["blocks"], lin["wakes"]) \
-            != (1762, 42, 0, 0, 0):
-        return False, ("lx_demo 的读数不是确定值：insns=%d ecalls=%d traps=%d "
-                       "blocks=%d wakes=%d" % (lin["insns"], lin["ecalls"],
-                                               lin["traps"], lin["blocks"],
-                                               lin["wakes"]))
+    # 第一条 stat：无阻塞的那一支，读数是确定量，必须逐位相同。
+    first = st[0]
+    if (first["insns"], first["ecalls"], first["traps"], first["blocks"],
+            first["wakes"]) != prof["first_stat"]:
+        return False, ("第一条 stat 的读数不是确定值：insns=%d ecalls=%d "
+                       "traps=%d blocks=%d wakes=%d" % (
+                           first["insns"], first["ecalls"], first["traps"],
+                           first["blocks"], first["wakes"]))
+
+    # linux 支（lx_demo）：没有阻塞、没有时钟读数 ⇒ 指令数跨架构必须是同一个值。
+    if prof["linux_index"] is not None:
+        lin = st[prof["linux_index"]]
+        if (lin["insns"], lin["ecalls"], lin["traps"], lin["blocks"],
+                lin["wakes"]) != (1762, 42, 0, 0, 0):
+            return False, ("lx_demo 的读数不是确定值：insns=%d ecalls=%d "
+                           "traps=%d blocks=%d wakes=%d" % (
+                               lin["insns"], lin["ecalls"], lin["traps"],
+                               lin["blocks"], lin["wakes"]))
 
     if ark["traps"] != 0:
         return False, "svc_demo traps=%d（guest 触发了未预期陷阱）" % ark["traps"]
@@ -298,8 +406,8 @@ def judge(log, target, sync_vals):
             ark["blocks"], BLOCKS_MIN, BLOCKS_MAX)
 
     exits = [int(x) for x in RE_EXIT.findall(log)]
-    if exits != [0, 0]:
-        return False, "两次 [VM] exit 不是 0/0：%s" % exits
+    if exits != [0] * prof["exits"]:
+        return False, "每次 [VM] exit 不是 0：%s" % exits
 
     for bad in ("UNEXPECTED", "FATAL", "PANIC"):
         if bad in log:
@@ -312,16 +420,17 @@ def judge(log, target, sync_vals):
 def run_target(target, sync_vals, retries=3):
     """跑一次启动并判读；只对已知的 FS ENOSPC 抖动重试。"""
     for attempt in range(1, retries + 1):
+        prof = profile_of(target)
         con = Console(target)
         try:
-            # 两次 exit 都在开机自检里，约 3~6 s 出完；给足 40 s。
-            con.pump_until("[VM] exit 0", 40.0, count=2)
+            # 每次 exit 都在开机自检里，约 3~15 s 出完（MCU 档慢一些）。
+            con.pump_until("[VM] exit 0", 40.0, count=prof["exits"])
             ok, why = judge(con.log, target, sync_vals)
             if ok:
                 print("  %s: PASS（第 %d 次启动）" % (target, attempt))
                 return con.log, None
             if why.startswith("FS-FLAKE") and attempt < retries:
-                print("  %s: 已知 FS 抖动，重试（%d/%d）" % (target, attempt, retries))
+                print("  %s: 已知 FS 抖动，重试（%d/%d）：%s" % (target, attempt, retries, why))
                 continue
             return con.log, why
         finally:
@@ -357,25 +466,36 @@ def cross_check(logs):
 
 def mutate_selftest(log, target, sync_vals):
     """日志变异自检：每条变异都必须被判据抓到。"""
+    prof = profile_of(target)
+    last_write = prof["writes"][-1]
     cases = [
-        ("insns 归零", lambda s: re.sub(r"insns=1762", "insns=1", s, count=1)),
+        ("insns 归零",
+         lambda s: s.replace(prof["mutate_insns"], "insns=1", 1)),
         ("traps 非零", lambda s: re.sub(
             r"(abi=arkvm insns=\d+ ecalls=\d+) traps=0",
             r"\1 traps=1", s, count=1)),
-        ("删 write 行", lambda s: re.sub(r"\[ARKVM\] write lx_demo[^\n]*\n", "",
-                                       s, count=1)),
-        ("删 PASS 行", lambda s: s.replace("PASS uname01", "PASS nope01", 1)),
+        ("删 write 行", lambda s: re.sub(
+            r"\[ARKVM\] write %s[^\n]*\n" % last_write, "", s, count=1)),
         ("exit 改 1", lambda s: s.replace("[VM] exit 0", "[VM] exit 1", 1)),
         ("版本改掉", lambda s: re.sub(r"ark_vm (\S+) \(",
                                     "ark_vm 9.9.9 (", s, count=1)),
         ("删 mq 读数", lambda s: re.sub(r"\[mq\] recv[^\n]*\n", "", s, count=1)),
     ]
+    if "linux" in prof["abis"]:
+        cases.append(("删 PASS 行",
+                      lambda s: s.replace("PASS uname01", "PASS nope01", 1)))
+    else:
+        # 裁档的反向断言也要自证：把拒装那一行先拿出来再放回去之前，
+        # 让 personalities 变成 on —— 判据必须报红，否则 off 行形同虚设。
+        cases.append(("裁档却报 linux=on", lambda s: s.replace(
+            "personalities: arkvm=on linux=off (trimmed)",
+            "personalities: arkvm=on linux=on", 1)))
     bad = []
     for name, fn in cases:
         ok, _ = judge(fn(log), target, sync_vals)
         if ok:
             bad.append(name)
-    return bad
+    return bad, len(cases)
 
 
 def main():
@@ -385,7 +505,8 @@ def main():
     ap.add_argument("--no-build", action="store_true")
     args = ap.parse_args()
 
-    targets = args.target or ["loongarch64", "riscv32"]
+    targets = args.target or ["loongarch64", "riscv32",
+                              "mps2_an386", "mps2_an386_nolinux"]
     sync_vals = sync_header_values()
     if not sync_vals.get("COMMIT"):
         print("FAIL: 读不到 %s（先跑 tools/sync_arkvm.py --apply）"
@@ -404,13 +525,13 @@ def main():
             return fail("%s: %s" % (t, why), log)
 
         # 反假绿：判据自己先过一遍变异。
-        missed = mutate_selftest(log, t, sync_vals)
+        missed, ncases = mutate_selftest(log, t, sync_vals)
         if missed:
             return fail("%s: 判据没抓到这些变异：%s" % (t, ", ".join(missed)), log)
-        print("  日志变异自检 7/7 抓到")
+        print("  日志变异自检 %d/%d 抓到" % (ncases, ncases))
         logs[t] = log
 
-    if len(logs) == 2:
+    if "loongarch64" in logs and "riscv32" in logs:
         ok, why = cross_check(logs)
         print("  跨目标一致性：" + ("PASS" if ok else "FAIL"))
         if not ok:

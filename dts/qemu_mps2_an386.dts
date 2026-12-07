@@ -1,0 +1,67 @@
+/*
+ * Ark RTOS board: QEMU mps2-an386 (Cortex-M4, ARM MPS2 platform).
+ *
+ * 这张树只描述 board/qemu_mps2_an386 这套映射真正有的东西：
+ *   - 两段 SRAM：SSRAM1 0x00000000 起 4 MB（镜像区），SSRAM23 0x20000000
+ *     起 4 MB（数据区）；QEMU hw/arm/mps2.c 的 an386 就这两块；
+ *   - 一个 CMSDK APB UART0 @ 0x40004000，收发都是轮询 —— 本移植没有接
+ *     外部中断控制器（start.S 向量表只有 16 条内核异常），写成中断驱动
+ *     就是假描述；
+ *   - 没有 NOR / 没有看门狗：QEMU 上不存在这些器件，树里不出现。
+ *
+ * 为什么 MCU 档也要有这张表：内核 shell 的 `dt` 命令与驱动的
+ * arkrtos_dt_find() 都按这张表工作。缺表时链接会失败（cmd_dt 无条件
+ * 引用 arkrtos_dt_count/model/node），而不是「这台机器没有外设」。
+ *
+ * 地址宽度：#address-cells = <1>，32 位机器所有窗口都在低 4 GB 内。
+ */
+
+/dts-v1/;
+
+/ {
+	model = "Ark RTOS qemu_mps2_an386 (Cortex-M4, CMSDK APB)";
+	compatible = "arm,mps2-an386";
+
+	chosen {
+		stdout-path = &uart0;
+		bootargs = "console=ttyS0";
+	};
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0x00000000 0x00400000>;
+	};
+
+	memory@20000000 {
+		device_type = "memory";
+		reg = <0x20000000 0x00400000>;
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/* Cortex-M4 没有通用定时器（timebase）属性：tick 由内核的
+		 * SysTick 提供，频率在 board_config 里，不在树里。 */
+		cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,cortex-m4";
+			reg = <0>;
+			status = "okay";
+		};
+	};
+
+	soc {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		compatible = "simple-bus";
+
+		uart0: serial@40004000 {
+			compatible = "arm,cmsdk-uart";
+			reg = <0x40004000 0x00001000>;
+			clock-frequency = <25000000>;
+			current-speed = <115200>;
+			status = "okay";
+		};
+	};
+};

@@ -5431,6 +5431,59 @@ window-resident kernel frame) is not covered by demand mode yet, so the R3 demo 
 (`main.c` adds `(ARKRTOS_USE_PAGING_DEMAND != 1)` to two `#if`s); the full demand-mode demo has a separate
 0-FATAL reading.
 
+#### 9.13.10 Addendum (2026-12-07): the secondary-core trap stack is not reentrant - the root cause of the low-frequency `ecode=0x04` / `0x0d` halts in the fork segment
+
+On the SMP profile (`-smp 2`), the fork demo used to halt about two times out of three, right after
+`[fork] clone for blocking writer > 0 -> 1 ok` and at `[LA64U] pg cow copy idx=16 ref=2`:
+
+```
+[DIAG] nested-trap depth=1 ecode=0x00000004 era=0x00227694 sp=0x00437460 frame=0x00437250
+[Ark RTOS] FATAL: estat=40800 ecode=0x00000004 era=227694 badv=2020410 badi=29c06085 crmd=8
+[LA64U] KERNEL refill (plv0) badv=0xffffffff era=0xfffffffc -> fatal
+```
+
+`ecode=0x04` is PME (page modify), and `era=0xfffffffc` says the *restored* context jumped to garbage: the
+page fault is not what is fatal - **the frame the outer trap restored from had been overwritten**. `nm` maps
+`0x00227694` to `arkrtos_paging_user_copy()`; the frame arithmetic is self-consistent: `0x00437460 - 528 =
+0x00437250` (FPU profile `LA_FRAME_BYTES = 528`), and both addresses fall inside CPU1's trap stack range
+`[0x00435880, 0x00437880)` - **a second exception was taken inside the first**.
+
+**Root cause: the secondary core's static trap stack is not reentrant.** The secondary exception entry
+`la_smp_trap_entry` used to do an unconditional `add.d $sp, $t2, $t3` (jump to the top of this core's trap
+stack) on every entry. But `arkrtos_paging_user_copy()`, called from the SVC path, runs *on that trap stack*;
+writing a COW page raises PME, so **the exception re-enters itself**; the inner C frames (`la_smp_trap_c` and
+below) overwrite the outer handler's frame wholesale. On return every register is clobbered and `ertn` jumps to
+garbage (`badv=0xffffffff`, i.e. `-1` as a frame pointer; `era=0xfffffffc`). The boot core has no such gap: its
+`eentry` builds the frame **in place on the interrupted stack** (`arkrtos_context.S:253-265`), so nesting is
+inherently safe; only the secondary core uses a static trap stack.
+
+**Fix 1 (port, `arkrtos_context.S` secondary entry): nesting awareness.** On entry, `move $s1, $sp` keeps the
+original `$sp`; `csrrd $t1, 0x40` yields the core id, from which the trap-stack base `$t2` and top `$t5` are
+computed. The decision is **purely interval-based**: if `s1` is in `[base, top)` we are nested (the outer
+handler is already using this core's trap stack), so the C stack continues at `$sp + LA_FRAME_BYTES`; otherwise
+we do the old `move $sp, $t5`. `$s2` (callee-saved across both `bl`s) carries "the C stack for this exception",
+and `arkrtos_smp_sched_prepare` reuses it instead of re-reading `0x40` and re-adding the stack top. The test
+does not read `s_in_trap`: a task's own stack can never land inside this static array, so the interval alone is
+sound and does not depend on counter ordering.
+
+**Fix 2 (scheduler, permanent guard):** `arkrtos_smp_sched.c` gains two accessors,
+`arkrtos_smp_trap_stack_base()/_end()` (first and last address of `arkrtos_smp_trap_stacks`), and
+`sms_sym_switch()` **refuses any frame inside that range** - it bumps `s_nested_skips[cpu]`, rolls
+`s_cur[cpu]` back to idle (`cur - 1`, or `ARKRTOS_SMP_SCHED_NIL` when `cur == 0`) and returns the frame
+unchanged. The rule is "any path that treats a trap-stack frame as a switchable task frame is a caller bug";
+better to skip the switch than to corrupt memory.
+
+**Readings (SMP profile, `-smp 2`, `SMP_SCHED=1`, `CPU_NUM=2`)**: before the fix, 4 of 6 runs halted with
+byte-identical signatures; after, 14 consecutive runs (run90-95 plus run100-107) show **0 FATAL**, every run
+prints `[fork] PASS: child ran in its own space, exit 42 reaped`, 13 of 14 print
+`[fork] finished after 1360-1620 ms, exit code 0` (run101 was cut by the 45 s timeout before the finished
+line, but PASS is already there), and `[xc] cross-core exit_group reaped -> 16 ok` is unchanged.
+
+**Boundary**: this closes one class - exception nesting. The entry test and the two accessors stay inside the
+existing contract of the LA64 port plus per-core static trap stacks (`arkrtos_smp_trap_stacks` has always been
+one array per core); no scheduling semantics change, no new `ARKRTOS_USE_*` switch, and other architectures
+(A7 etc.) use their own exception stacks and are unaffected.
+
 ### 9.14 (10) Soft-bus physical line between two nodes (2026-11-24, two QEMU LA64 instances over the second UART)
 
 #### 9.14.1 The gap: in the "two nodes over in-board loopback" demo, no byte ever leaves the CPU
