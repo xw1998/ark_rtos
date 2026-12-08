@@ -628,9 +628,10 @@ uint32 g_crit_in;
  * 本用例不拉端口头，少了这一行 -Wmissing-prototypes 会报。 */
 uint32 arkrtos_port_cpu_id(void);
 
+static uint32 g_cpu_id_val;   /* 用例可设成越界值，验 execve 的铳位 */
 uint32 arkrtos_port_cpu_id(void)
 {
-    return 0u;
+    return g_cpu_id_val;
 }
 
 uint32 arkrtos_port_enter_critical(void)
@@ -10668,6 +10669,232 @@ static void t_arm_nr(t_ctx *c)
 
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI == 1 */
 
+
+
+/* ---------------- 分组 21：失败分支的覆盖率边角 ----------------
+ *
+ * 这一组只做一件事：把「参数坏 / 路径解不出 / 第二段才坏」这类失败分支在
+ * 宿主上真的走一遍，而不是让它们停在「只有目标机才可能」的猜测里。每条都
+ * 对着一个具体的判据：写错了就会得到一个与 Linux 不同的 errno，读数不是
+ * 给覆盖率凑数。
+ *
+ * 不在这里硬造的（已在 docs/欠账盘点.md 的覆盖率行登记）：
+ *   - 跨进程记录锁整族：只有多进程档才可能，由 QEMU LA64 的 [lock] 段覆盖；
+ *   - 32 位字宽才够到的加法回绕（~0UL 判据）：宿主是 ILP32，够不到 64 位；
+ *   - 纯防御：判据已被上游校验挡死，构造性不可达。
+ */
+/* 覆盖率补边用例组：喂的是 asm-generic 号（另加两条 ARM 旧号探针），ARM 档的
+ * 用例由 t_arm_nr 整组替换 —— 在 ARM 档编进来只会得到「定义了没人调」的告警，
+ * 所以与上面分组 1..20 一致：跟着非 ARM 档编。 */
+#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+static void t_cov_edges(t_ctx *c)
+{
+    uint32 fds[2];
+
+    /* ---- 元数据族：路径解不出来的三种失败 ---- */
+    fresh(c);
+    g_meta_rc = 0;
+    (void)call(c, T_NR_FCHMODAT, (unsigned long)-100L, 0x40UL, 0644UL, 0UL);
+    ck_ret(c, -T_EFAULT, "fchmodat 路径指针在窗口外 -EFAULT");
+
+    (void)call(c, T_NR_FCHOWNAT, (unsigned long)-100L, 0x40UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "fchownat 路径指针在窗口外 -EFAULT");
+
+    u_put_str(T_PATH_OFF, "");
+    (void)calln5(c, T_NR_FCHOWNAT, 99UL, u_ptr(T_PATH_OFF), 0UL, 0UL,
+                  (unsigned long)T_AT_EMPTY_PATH);
+    ck_ret(c, -T_EBADF, "fchownat 空名字 + 坏 fd -EBADF");
+
+    u_put_str(T_PATH_OFF, "rel.txt");
+    (void)call(c, T_NR_FCHOWNAT, 99UL, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "fchownat 相对名 + 坏 dirfd -EBADF");
+
+    (void)call(c, T_NR_FCHOWN, 99UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "fchown 坏 fd -EBADF");
+
+    /* ARM 16 位 chown 族：伪号进来验的是实现本身（非 ARM 档也编这条） */
+    (void)call(c, T_PSEUDO_ARM_CHOWN16, 0x40UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "ARM chown16 路径指针在窗口外 -EFAULT");
+    u_put_str(T_PATH_OFF, "");
+    (void)call(c, T_PSEUDO_ARM_CHOWN16, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "ARM chown16 空路径 -ENOENT");
+    (void)call(c, T_PSEUDO_ARM_FCHOWN16, 99UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "ARM fchown16 坏 fd -EBADF");
+
+    /* fchmod：坏 fd 与「没有路径的 fd」（管道读端）两条 */
+    (void)call(c, T_NR_FCHMOD, 99UL, 0644UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "fchmod 坏 fd -EBADF");
+    (void)call(c, T_NR_FCHMOD, (unsigned long)-1L, 0644UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "fchmod 负 fd -EBADF");
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    fds[0] = u_get32(T_DATA_OFF);
+    fds[1] = u_get32(T_DATA_OFF + 4u);
+    (void)call(c, T_NR_FCHMOD, (unsigned long)fds[0], 0644UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "fchmod 管道读端（没有路径）-EBADF");
+
+    /* utimensat：空名字 + 坏 fd、相对名 + 坏 dirfd、两份 timespec 各自坏 */
+    u_put_str(T_PATH_OFF, "");
+    (void)call(c, T_NR_UTIMENSAT, 99UL, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "utimensat 空名字 + 坏 fd -EBADF");
+    u_put_str(T_PATH_OFF, "rel.txt");
+    (void)call(c, T_NR_UTIMENSAT, 99UL, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "utimensat 相对名 + 坏 dirfd -EBADF");
+    u_put_str(T_PATH_OFF, "/t.txt");
+    (void)call(c, T_NR_UTIMENSAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               0x40UL, 0UL);
+    ck_ret(c, -T_EFAULT, "utimensat 第一份 timespec 在窗口外 -EFAULT");
+    (void)call(c, T_NR_UTIMENSAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               u_ptr(U_SIZE - 12u), 0UL);
+    ck_ret(c, -T_EFAULT, "utimensat 第二份 timespec 才坏也 -EFAULT");
+    /* ARM 348 / 412 的两种 timespec 布局：指针坏的判据与本机宽度无关 */
+    (void)call(c, T_PSEUDO_ARM_UTIMENSAT32, (unsigned long)-100L,
+               u_ptr(T_PATH_OFF), 0x40UL, 0UL);
+    ck_ret(c, -T_EFAULT, "ARM utimensat(348, time32) timespec 坏指针 -EFAULT");
+    (void)call(c, T_PSEUDO_ARM_UTIMENSAT64, (unsigned long)-100L,
+               u_ptr(T_PATH_OFF), 0x40UL, 0UL);
+    ck_ret(c, -T_EFAULT, "ARM utimensat(412, time64) timespec 坏指针 -EFAULT");
+
+
+    /* ---- _llseek：结果指针为空、结果指针在窗口外写不进 ---- */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 300u;
+    g_read_rc = 0;
+    g_synth_any = 0;
+    g_file_len = 300u;
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "_llseek 边角：打开 /a.txt");
+    (void)calln5(c, T_NR_LLSEEK, 3UL, 0UL, 0UL, 0UL, (unsigned long)T_SEEK_SET);
+    ck_ret(c, -T_EFAULT, "_llseek 结果指针为空 -EFAULT");
+    (void)calln5(c, T_NR_LLSEEK, 3UL, 0UL, 100UL, 0x40UL, (unsigned long)T_SEEK_SET);
+    ck_ret(c, -T_EFAULT, "_llseek 结果指针在窗口外 -EFAULT");
+    (void)calln5(c, T_NR_LLSEEK, 3UL, 1UL, 0UL, u_ptr(T_DATA_OFF),
+                  (unsigned long)T_SEEK_SET);
+    ck_ret(c, -T_EOVERFLOW, "_llseek 超过 4GB 回 -EOVERFLOW");
+
+    /* ---- dup2 的 oldfd == newfd 捷径（fd 1 是控制台） ---- */
+    (void)call(c, T_NR_DUP2, 1UL, 1UL, 0UL, 0UL);
+    ck_ret(c, 1, "dup2(1,1) 原样返回 1");
+
+    /* ---- getrandom：分块交付与第一块就写不进 ---- */
+    fresh(c);
+    (void)call(c, T_NR_GETRANDOM, u_ptr(T_DATA_OFF), 300UL, 0UL, 0UL);
+    ck_ret(c, 300, "getrandom 300 字节按 256 分块交付");
+    (void)call(c, T_NR_GETRANDOM, u_ptr(U_SIZE - 64u), 128UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "getrandom 第一块就写不进 -EFAULT");
+
+    /* ---- ioctl：两条「输出指针在窗口外」 ---- */
+    (void)call(c, T_NR_IOCTL, 1UL, (unsigned long)T_TIOCGWINSZ, 0x40UL, 0UL);
+    ck_ret(c, -T_EFAULT, "ioctl TIOCGWINSZ 输出在窗口外 -EFAULT");
+    (void)call(c, T_NR_IOCTL, 1UL, (unsigned long)T_FIONREAD, 0x40UL, 0UL);
+    ck_ret(c, -T_EFAULT, "ioctl FIONREAD 输出在窗口外 -EFAULT");
+
+#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+    /* ---- readv / writev：0 长度段、单段超 int32、管道短写 ---- */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 0u;
+    g_read_rc = 0;
+    g_synth_any = 0;
+    g_file_len = 0u;
+    u_put_str(T_PATH_OFF, "/z.txt");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "覆盖率边角：打开 /z.txt 拿到 fd 3");
+
+    t_iov_set(0u, u_ptr(T_DATA_OFF), 0UL);
+    t_iov_set(1u, u_ptr(T_DATA_OFF), 8UL);
+    (void)call(c, T_NR_READV, 3UL, u_ptr(T_IOV_OFF), 2UL, 0UL);
+    ck_ret(c, 0, "readv 跳过 0 长度段后读到 EOF 回 0");
+
+    t_iov_set(0u, u_ptr(T_DATA_OFF), 0x80000000UL);
+    (void)call(c, T_NR_READV, 3UL, u_ptr(T_IOV_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "readv 单段长度超过 int32 -EINVAL");
+
+    t_iov_set(0u, u_ptr(T_DATA_OFF), 0x80000000UL);
+    (void)call(c, T_NR_WRITEV, 1UL, u_ptr(T_IOV_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "writev 单段长度超过 int32 -EINVAL");
+
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    fds[0] = u_get32(T_DATA_OFF);
+    fds[1] = u_get32(T_DATA_OFF + 4u);
+    (void)call(c, T_NR_FCNTL, (unsigned long)fds[1], (unsigned long)T_F_SETFL,
+               (unsigned long)T_O_NONBLOCK, 0UL);
+    t_iov_set(0u, u_ptr(T_DATA_OFF + 0x100u), 300UL);
+    (void)call(c, T_NR_WRITEV, (unsigned long)fds[1], u_ptr(T_IOV_OFF), 1UL, 0UL);
+    ck_ret(c, 256, "writev 写管道满 256 字节后短写停住");
+    /* 文件写：本层没有直接写文件内容的通道，如实 -ENOSYS */
+    u_put_str(T_PATH_OFF, "/w.txt");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_RDWR, 0UL);
+    if((int32)c->ret >= 3)
+    {
+        t_iov_set(0u, u_ptr(T_DATA_OFF), 4UL);
+        (void)call(c, T_NR_WRITEV, (unsigned long)c->ret, u_ptr(T_IOV_OFF), 1UL, 0UL);
+        ck_ret(c, -T_ENOSYS, "writev 写文件 -ENOSYS（不假装空写）");
+    }
+
+#endif
+
+    /* ---- execve：越界 CPU 号必须钳回 0 再继续（不能拿越界值索引每核缓冲） ---- */
+    fresh(c);
+    g_meta_rc = 0;
+    g_exec_rc = 0;
+    c->exec_frame_rc = 0;
+    u_put_str(T_PATH_OFF, "/bin/prog");
+    g_cpu_id_val = 99u;
+    (void)call(c, T_NR_EXECVE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    g_cpu_id_val = 0u;
+    ck(c->ret_written == 0, "execve 在越界 CPU 号上仍走到换帧（不返回）");
+    ck(c->exec_frame_calls == 1, "execve 的换帧真的调了一次");
+
+#if (ARKRTOS_USE_PAGING_DEMAND == 1)
+    /* ---- MAP_FIXED | MAP_SHARED 匿名映射：未验证的组合如实 -ENOSYS ---- */
+    fresh(c);
+    (void)call(c, T_NR_MMAP, u_ptr(0x40000u), 4096UL,
+               (unsigned long)T_PROT_READ,
+               (unsigned long)(T_MAP_FIXED | T_MAP_SHARED | T_MAP_ANONYMOUS));
+    ck_ret(c, -T_ENOSYS, "mmap MAP_FIXED|MAP_SHARED 匿名映射 -ENOSYS");
+#endif
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    /* ---- pselect6：集合里含未打开的 fd 必须 -EBADF（Linux 语义） ---- */
+    fresh(c);
+    u_put32(T_TIME_OFF + 0u, 0u);
+    u_put32(T_TIME_OFF + 4u, 0u);
+    u_put32(T_DATA_OFF, 1u << 9);
+    (void)call6(c, T_NR_PSELECT6, 10UL, u_ptr(T_DATA_OFF), 0UL, 0UL,
+                u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, -T_EBADF, "pselect6 读集含未打开的 fd 回 -EBADF");
+    u_put32(T_DATA_OFF, 1u << 9);
+    (void)call6(c, T_NR_PSELECT6, 10UL, 0UL, u_ptr(T_DATA_OFF), 0UL,
+                u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, -T_EBADF, "pselect6 写集含未打开的 fd 回 -EBADF");
+#endif
+
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1) && (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+    /* ---- 可写 fd（仅 FILEMAP 档）：写文件内容如实 -ENOSYS、ftruncate 失败翻 errno ---- */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 300u;
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    g_vfs_rc = 0;
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_RDWR, 0UL);
+    ck_ret(c, 3, "FILEMAP 边角：O_RDWR 打开已存在文件");
+    t_iov_set(0u, u_ptr(T_DATA_OFF), 4UL);
+    (void)call(c, T_NR_WRITEV, 3UL, u_ptr(T_IOV_OFF), 1UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "writev 写文件内容 -ENOSYS（只有映射写回一条路）");
+    g_vfs_rc = -9;
+    (void)call(c, T_NR_FTRUNCATE, 3UL, 64UL, 0UL, 0UL);
+    ck_ret(c, -T_EROFS, "ftruncate VFS 失败翻 -EROFS");
+    g_vfs_rc = 0;
+#endif
+}
+
+#endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
+
 /* 两档各一个读数：asm-generic 档读 "LINUX-ABI HOST OK"，ARM 档读
  * "LINUX-ABI ARM-HOST OK"。门禁按 marker 分辨跑的是哪一档 —— 同一句话被两档
  * 共用，会让「ARM 档根本没跑起来」看起来和「跑了但没说话」一样。 */
@@ -10739,6 +10966,7 @@ int main(void)
     t_async_io(&c);
 #endif
     t_siginfo(&c);
+    t_cov_edges(&c);
 #if (ARKRTOS_USE_PAGING_FILEMAP == 1)
     t_filemap(&c);
     t_filemap_edge(&c);
