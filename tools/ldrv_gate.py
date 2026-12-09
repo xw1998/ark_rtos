@@ -132,6 +132,12 @@ QEMU_CANDIDATES = (
     "C:/Program Files/qemu/qemu-system-arm.exe",
 )
 GCC_FALLBACKS = [
+    # 显式配置的宿主 gcc 最先：内核宿主档按 ILP32 建模（unsigned long
+    # 与指针同宽），而 PATH 上的 `gcc` 可能是 x86_64 的 ucrt64 —— 那个
+    # 编出来的 unsigned long 只有 4 字节而指针 8 字节，用例里
+    # 「指针存进 uint32」的地方会截断成野地址（2026-12-09 实测：
+    # fi / rollback 的 ON 用例在 64 位宿主上直接段错误）。
+    os.environ.get("ARKRTOS_HOST_CC", ""),
     r"D:\mingw\MinGW\bin\gcc.exe",
     r"C:\mingw64\bin\gcc.exe",
     "gcc",
@@ -290,9 +296,9 @@ def judge(text, geo, ldrvfs=False):
     devices = num + 4       # 5 路 GPIO + I2C1 + ECSPI4 + gpio-key + 负向设备
     drivers = 5             # gpio-mxc + imx_i2c + imx_ecspi + gpio-key + 负向驱动
     dbase = geo["domain_base"]              # 域分配出去的 virq 从这条线起算
-    # gpio 8 是 gpio-key 的「片上可控电平源」（drvgpiokey.c 用输出低造中断），
-    # 所以 bank0 的 GDIR 里除了演示自己开的 bit5，还常驻这一位。
-    relay = 1 << 8
+    # gpio 8 是 gpio-key 的按键线（drvgpiokey.c 按真机写法配成**输入**：
+    # QEMU 输入引脚的 PSR 恒为 0，等于一路常低电平），所以 bank0 的 GDIR
+    # 里只有演示自己开的 bit5 —— 按键线是输入，GDIR bit8 必须是 0。
 
     def need(pattern, what, count=1):
         found = re.findall(pattern, text, re.M)
@@ -347,15 +353,14 @@ def judge(text, geo, ldrvfs=False):
          "last line of the last bank = base + (num-1)*lines + lines-1")
 
     # --- 寄存器读数：输出走 DR 读改写（窗口只有 0x20 字节，没有 DR_SET） ---
-    need(r"^\[LDRV\] regs out1 gdir=%08x dr=%08x psr=00000000$"
-         % (relay | 0x20, 0x20),
-         "regs out1 (gdir=relay|bit5, dr=bit5, psr stays 0 in QEMU)")
-    need(r"^\[LDRV\] regs set0 gdir=%08x dr=00000000 psr=00000000$"
-         % (relay | 0x20),
+    # GDIR 只有演示自己的 bit5：按键线 8 是**输入**（GDIR=0），不再有常驻的
+    # 「片上输出低」占位；PSR 读的是 psr & ~gdir，输出位被掩掉、输入位 psr=0。
+    need(r"^\[LDRV\] regs out1 gdir=00000020 dr=00000020 psr=00000000$",
+         "regs out1 (gdir=bit5 only, dr=bit5, psr stays 0 in QEMU)")
+    need(r"^\[LDRV\] regs set0 gdir=00000020 dr=00000000 psr=00000000$",
          "regs set0 (dr cleared, direction kept)")
-    need(r"^\[LDRV\] regs after-free gdir=%08x dr=00000000 psr=00000000$"
-         % relay,
-         "regs after free (only the long-lived relay line is left)")
+    need(r"^\[LDRV\] regs after-free gdir=00000000 dr=00000000 psr=00000000$",
+         "regs after free (every line handed back resets to input)")
 
     # --- 账本：heap_used/peak 是定值的证明（arena 记账正确才等于这两个数），
     #     devres=12 证明负向探测的 1 块已回卷（13 条登记 - 1 条失败回卷）。 ---
@@ -1054,7 +1059,6 @@ def _synthetic(geo, **over):
     peak = over.get("peak", 768)
     devres = over.get("devres", 12)
     dbase = geo["domain_base"]
-    relay = over.get("relay", 1 << 8)
     rows = []
     for i, base in enumerate(geo["bases"]):
         rows.append("imx6ul-gpio.%d: imx6ul-gpio base=0x%x ngpio=%d irq=%d "
@@ -1072,9 +1076,9 @@ def _synthetic(geo, **over):
         % (lines, total - 1, over.get("valid_total", total)),
         "[LDRV] req=%d" % over.get("req", 0),
         "[LDRV] out1=%d" % over.get("out1", 0),
-        "[LDRV] regs out1 gdir=%08x dr=00000020 psr=00000000" % (relay | 0x20),
+        "[LDRV] regs out1 gdir=%08x dr=00000020 psr=00000000" % 0x20,
         "[LDRV] get1=%d" % over.get("get1", 1),
-        "[LDRV] regs set0 gdir=%08x dr=00000000 psr=00000000" % (relay | 0x20),
+        "[LDRV] regs set0 gdir=%08x dr=00000000 psr=00000000" % 0x20,
         "[LDRV] get0=%d" % over.get("get0", 0),
         "[LDRV] in=0",
         "[LDRV] dir_in=%d" % over.get("dir_in", 1),
@@ -1086,7 +1090,7 @@ def _synthetic(geo, **over):
         "[LDRV] to_irq_end=%d"
         % over.get("to_irq_end",
                    dbase + (num - 1) * lines + lines - 1),
-        "[LDRV] regs after-free gdir=%08x dr=00000000 psr=00000000" % relay,
+        "[LDRV] regs after-free gdir=%08x dr=00000000 psr=00000000" % over.get("relay", 0),
         "[LDRV] stats devices=%d drivers=5 probed=%d failed=1 chips=%d "
         "gpios=%d requests=1 heap_used=%d peak=%d fail=0 devres=%d"
         % (over.get("devices", num + 4), over.get("probed", num + 3), num,
@@ -2218,7 +2222,7 @@ def main(argv):
            "file, a removed device disappears at once, and the whole layer "
            "is compiled out when LDRVFS=0), "
            "gpio irq (irq_chip per bank + one 32-line irq_domain each, a "
-           "level-low line armed as an on-chip relay source, ISR->merge "
+           "level-low line on an input pin (idle-low) armed, ISR->merge "
            "line->chained parent->generic_handle_irq->child handler, the "
            "handler disabling its own line and a rearm re-arming it, while "
            "the shim's desc table is sized from the domain count), "

@@ -7,21 +7,23 @@
 *          `request_irq(..., IRQF_TRIGGER_LOW, ...)`，处理器里计数并
 *          `disable_irq_nosync()` 收敛。
 *
-*          **电平源为什么是片上输出低**：真机按键是外部器件把引脚拉低，驱动
-*          侧只需 `gpio_direction_input()`。但这条板在 EVK 上没有任何器件连
-*          到 GPIO 输入，而且 QEMU 的 `imx_gpio_set_int_line()` 有一处与它
-*          自己的 DR/PSR 读数逻辑**相反**的方向守卫：
-*              `if (!extract32(s->gdir, line, 1)) return;`   <- 注释写的是"不是输入就返回"
-*          而它在 read 侧又用 `DR = (dr & gdir) | (psr & ~gdir)`，即 GDIR=1
-*          是**输出**。两处不可能同时为真 —— 这是 QEMU 模型的缺陷（真硅上
-*          GDIR 1=输出、0=输入，中断评估与方向无关）。
+*          **电平源为什么是「输入引脚 + 常低」**：真机按键是外部器件把引脚
+*          拉低，驱动侧只需 `gpio_direction_input()`，中断由 pad 电平决定。
+*          EVK 上没有任何器件连到 GPIO 输入，但 QEMU 的 `imx_gpio` 模型里
+*          输入引脚没有外部驱动时 PSR 恒为 0 —— 这本身就是一路"常低电平"，
+*          于是 `direction_input()` + ICR=低电平 就构成一条真的电气闭环：
+*          ICR→ISR→IMR→GIC→级联→generic→客户端处理器每一跳都是真的。
 *
-*          所以本档改为 `gpio_direction_output(gpio, 0)`：用**片上可控电平**
-*          做电平源。这不是把驱动写反（真机按键仍应 direction_input），而是
-*          把被测对象收窄到"中断链本身"——ICR→ISR→IMR→GIC→级联→generic→
-*          客户端处理器每一跳都是真的，只有电平从哪里来换成了片上输出。真
-*          硅上输出低电平同样会置 ISR（ICR 只看引脚电平，不看方向），所以
-*          这套在真机上也是成立的电气闭环。
+*          **为什么不再用「片上输出低」**：QEMU ≤9.2 的 `imx_gpio_set_int_line()`
+*          有一处方向守卫写反了（`if (!extract32(s->gdir, line, 1)) return;`
+*          注释说"不是输入就返回"，实际是"不是输出就返回"），只有在引脚被配
+*          成**输出**时才评估中断；QEMU 10/11 把这个缺陷修掉了（现在与真硅
+*          一致：只有输入引脚按 pad 电平评估，输出引脚不回灌 PSR）。依赖旧
+*          行为等于把验收绑在一个已修复的模型缺陷上，所以本档改成真机写法。
+*
+*          代价写清楚：输入引脚在 QEMU 里没法被外部改电平（没有器件连线），
+*          所以"松开再按下"这种边沿事件验不了；本档验的是**电平型**中断链，
+*          重新武装靠「ISR 写清 → 电平仍在 → 立刻重新置起 → IMR 放开」。
 *
 *          **为什么处理器里必须屏蔽自己**：电平一直停在低有效，处理完放开就
 *          立即重入 —— 真硅上按键按住不放也是同一个物理事实。Linux 的
@@ -108,10 +110,12 @@ int imx_gpio_key_stat(u32 *count, int *irq, u32 *gpio, u32 *need_rearm)
 * @brief 重新武装一次（模拟 Linux gpio-keys 的"松开后重新使能"）
 * @details 三步，次序是硬的（理由见 drvgpio_mxc.c 的 set_irq_type）：
 *          ① 换成高电平：ICR 改成 01，旧挂起位被清掉且不会立刻重置；
-*          ② 换回低电平：ICR 改回 00，按当前 PSR=0 立刻置起新挂起；
+*          ② 换回低电平：ICR 改回 00，按当前 PSR=0（输入引脚常低）立刻置起
+*             新挂起；
 *          ③ `enable_irq()`：解除账本屏蔽 → IMR 置位 → 线断言。
-*          把 ① 省掉会得到"第二次永远不来"（旧挂起被 ISR 写清又被电平重
-*          置，看起来像来了，其实 IMR 一开就是同一次事件的回声）。
+*          ①② 之所以还要做，是因为重配触发方式本身必须被证明可用（门禁的
+*          type_missing=0 就盯这一步）；只做③在电平型上也能重来，但那等于
+*          跳过了"重新武装"的真实验径。
 * @return 0 成功；-ENODEV 还没探测
 */
 int imx_gpio_key_rearm(void)
@@ -171,12 +175,12 @@ static int gpio_key_probe(struct platform_device *pdev)
         return rc;
     }
     /* 申请之后失败一律回卷：本层没有 devm_gpio_request，手写配对。 */
-    /* 输出低 = 本档的电平源（见文件头：QEMU 的方向守卫与真硅相反，且 EVK
-     * 上没有器件驱动 GPIO 输入）。真机按键驱动这里是 gpio_direction_input()。 */
-    rc = gpio_direction_output(key->gpio, 0);
+    /* 输入方向 = 真机按键写法（见文件头：QEMU 输入引脚的 PSR 恒为 0，等于
+     * 一路常低电平，所以 direction_input 之后 ICR 配低电平就能真的置 ISR）。 */
+    rc = gpio_direction_input(key->gpio);
     if(rc != 0)
     {
-        dev_err(&pdev->dev, "cannot drive gpio %u low (%d)\n", key->gpio, rc);
+        dev_err(&pdev->dev, "cannot set gpio %u to input (%d)\n", key->gpio, rc);
         gpio_free(key->gpio);
         return rc;
     }
@@ -203,7 +207,7 @@ static int gpio_key_probe(struct platform_device *pdev)
     dev_set_drvdata(&pdev->dev, key);
     s_key = key;
 
-    dev_info(&pdev->dev, "gpio-key gpio=%u virq=%d level=low(片上输出低)\n",
+    dev_info(&pdev->dev, "gpio-key gpio=%u virq=%d level=low(input idle low)\n",
              key->gpio, key->irq);
     return 0;
 }
