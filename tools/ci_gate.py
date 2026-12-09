@@ -128,6 +128,23 @@ def skip(check, detail):
 #
 # 默认仍是串行：CI 上要的是一份稳定日志，本机调环境才需要压满 CPU。
 
+# 有一批检查会往同一棵 `build/<板>` 镜像里 make：它们彼此并不独立（同一个
+# `.cflags.stamp`、同一批 .o），而 icount-stack 那一档还会 clean 掉整棵
+# `build/qemu_loongarch64`。并发跑它们的结果是
+# `No rule to make target 'build/qemu_loongarch64/.cflags.stamp'` 这类假红：
+# 源码与构建都是好的，只是两个 make 在同一棵树里互相踩。2026-12-09 的并行档
+# 就这样凭空多出 6 项红（posix-rw / arkvm / linux-abi / dynlink / icount-stack）。
+#
+# 所以把这批检查放进「互斥泳道」：泳道内同时最多 1 个，泳道外的检查照旧按
+# `--jobs` 打满。判据、计数、退出码、输出顺序都不变，变的只是谁能和谁同时跑。
+EXCLUSIVE_CHECKS = frozenset((
+    "fdt", "smp-sym", "la64-build", "elf", "linux-abi", "fork", "posix-rw",
+    "arkvm", "mps2-m4", "shell-auth", "bus-crypto", "net-virtio", "bus-line",
+    "dynlink", "realbin", "musl-dyn", "icount-stack", "cpp", "stack-guard",
+    "payload-sign", "puthex", "ushell-host", "svc-wide", "svc-args-mini",
+    "imx6ul-lxabi", "modld", "la32-mcu",
+))
+
 def _worker_main(conn, name):
     import contextlib
     import io
@@ -153,12 +170,14 @@ def run_parallel(todo, jobs, timeout=0):
     import multiprocessing
     import time
 
+    excl = [n for n, _ in todo if n in EXCLUSIVE_CHECKS]
     print("[parallel] %d check(s) on %d worker(s)%s; "
+          "其中 %d 项共用 build/ 镜像，走互斥泳道；"
           "每项输出先缓存，再按表序打印\n"
           % (len(todo), jobs,
-             "，单项超时 %d s" % timeout if timeout else ""))
+             "，单项超时 %d s" % timeout if timeout else "", len(excl)))
     ctx = multiprocessing.get_context("spawn")
-    pending = collections.deque(todo)
+    pending = list(todo)   # 按下标摘，便于跳过被泳道挡住的项
     running = {}   # name -> [Process, Connection, start_time]
     results = {}
     slow = []
@@ -176,7 +195,18 @@ def run_parallel(todo, jobs, timeout=0):
 
     while pending or running:
         while pending and len(running) < jobs:
-            name = pending.popleft()[0]
+            # 从队头挑第一个「现在能开」的：互斥泳道里已经有人的时候，就跳过
+            # 泳道内的项去跑普通项，别让一支泳道把整个 worker 池占死。
+            busy_excl = any(n in EXCLUSIVE_CHECKS for n in running)
+            pick = None
+            for i, item in enumerate(pending):
+                if busy_excl and item[0] in EXCLUSIVE_CHECKS:
+                    continue
+                pick = i
+                break
+            if pick is None:
+                break
+            name = pending.pop(pick)[0]
             parent_conn, child_conn = ctx.Pipe(duplex=False)
             proc = ctx.Process(target=_worker_main, args=(child_conn, name),
                                daemon=True)
