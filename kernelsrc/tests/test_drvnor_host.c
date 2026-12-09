@@ -55,14 +55,10 @@
 #include "stm32f4xx_hal.h"
 #include "drvnor.h"
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#else
-#include <sys/mman.h>
-#endif
+/* 按绝对地址映射寄存器窗口：只拿 VirtualAlloc / mmap(MAP_FIXED)。
+ * 不 include <windows.h>——它和 CMSIS 的头两种包含顺序都编不过，
+ * 原因与替代写法见 host_win_mem.h 的文件头。 */
+#include "host_win_mem.h"
 
 /* GPIOB / GPIOE / RCC 都在这一页里（0x40020400 / 0x40021000 / 0x40023800） */
 #define T_GPIO_WIN      (0x40020000ul)
@@ -715,7 +711,7 @@ static int map_page(void)
 {
 #ifdef _WIN32
     void *p = VirtualAlloc((void *)(uintptr_t)T_GPIO_WIN, 0x10000u,
-                           MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                           ARK_MEM_RESERVE | ARK_MEM_COMMIT, ARK_PAGE_READWRITE);
 
     return (p == (void *)(uintptr_t)T_GPIO_WIN) ? 0 : -1;
 #else

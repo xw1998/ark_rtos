@@ -45,11 +45,20 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 BASELINE = os.path.join(HERE, "coverage_baseline.json")
 
+# 宿主 gcc 的选取顺序：**显式配置的最先**。ARKRTOS_HOST_CC 是「这台机器的
+# 宿主编译器」的唯一出处，而 PATH 上的 `gcc` 可能是另一种位宽。内核的宿主档
+# 是按 ILP32 建模的：`unsigned long` 就是指针宽度、静态内存要能被断言成用户
+# 窗口的一部分。两种位宽混用不会报错，只会静默换语义 —— 64 位宿主上
+# arkrtos_exports.c 的 `(unsigned long)(void *)fn` 常量初始化直接变成
+# "initializer element is not constant"；2026-12-09 全量档里 export-host /
+# paging-host / mini-host / net-host / shelldiag-host / linux-abi-host 六项
+# 就是这么红的，换成 32 位宿主后同一份代码全绿。没有设这个变量时仍退回
+# PATH 里的 `gcc`，行为与以前一致。
 GCC_FALLBACKS = [
+    os.environ.get("ARKRTOS_HOST_CC", ""),
     "gcc",
     r"D:\mingw\MinGW\bin\gcc.exe",
     r"C:\mingw64\bin\gcc.exe",
-    os.environ.get("ARKRTOS_HOST_CC", ""),
 ]
 
 COMMON_INC = [

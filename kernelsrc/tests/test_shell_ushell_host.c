@@ -117,7 +117,9 @@ static int out_has(const char *needle)
 
 /* ------------------------------------------------------------ stubs */
 
-arkrtos_ushell_entry_t g_ushell[ARKRTOS_USHELL_MAX_CMDS];
+/* g_ushell 的真定义就在本用例要测的 arkrtos_shell_ushell.c 里（头文件只给
+ * extern）。这里不要再跟一份：gcc 10 起默认 -fno-common，两份强符号立刻
+ * 变成 `multiple definition of g_ushell`，用例链不出来。 */
 ark_shell_cmd_t g_cmd_table[ARK_SHELL_MAX_COMMANDS];
 int g_cmd_count;
 int32 arkrtos_current_task_id;

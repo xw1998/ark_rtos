@@ -55,6 +55,11 @@ typedef __PTRDIFF_TYPE__ ssize_t;
 #define NULL ((void *)0)
 #endif
 
+/* C23 起 true / false / bool 都是关键字，再 typedef / #define 一遍会被判成
+ * "`bool' is a keyword with `-std=c23' onwards"（i.MX6ULL 那套例子就是用
+ * -std=c23 编的）。旧标准下仍按原来的最小定义走，语义不变。 */
+#if !defined(__cplusplus) && !(defined(__STDC_VERSION__) && \
+                              (__STDC_VERSION__ >= 202311L))
 #ifndef true
 #define true  1
 #endif
@@ -62,5 +67,6 @@ typedef __PTRDIFF_TYPE__ ssize_t;
 #define false 0
 #endif
 typedef int bool;
+#endif
 
 #endif /* _LINUX_TYPES_H */

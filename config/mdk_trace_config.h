@@ -37,7 +37,14 @@
  *   一次性读整窗；板子上自己只能答「记了多少 / 丢了多少 / 转过圈没有」。
  * 两边的内核门面（kernelsrc/src/arkrtos_trace.c）都读后端的计数器，
  * 所以换后端不改任何调用点。 */
-#if defined(__arm__) || defined(__ARM_ARCH) || defined(__ARMCC_VERSION) || \
+/* 显式指定的 NONE 优先于按架构选后端。NONE 是「照样编译、哪里都不发」
+ * 那一档（尺寸估算 / 关掉追踪做对照），命令行 -DMDK_TRACE_BACKEND_NONE=1
+ * 就该是最终决定。以前这里无条件按架构写死一个后端，NONE 被覆盖成 BUFF，
+ * arkrtos_trace.c 的 #else 分支永远到不了，trace-none 用例只好去链
+ * mdk_trace_buff_* —— 实测直接 undefined reference。 */
+#if defined(MDK_TRACE_BACKEND_NONE) && MDK_TRACE_BACKEND_NONE
+/* 保持 NONE：不选任何在片后端 */
+#elif defined(__arm__) || defined(__ARM_ARCH) || defined(__ARMCC_VERSION) || \
     defined(__ICCARM__) || defined(__TI_ARM__)
 #define MDK_TRACE_BACKEND_SWD         1
 #else

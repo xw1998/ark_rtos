@@ -47,6 +47,12 @@ extern "C" {
 
 static uint32 s_ctor_runs;
 static uint32 s_dtor_runs;
+/* Rect 的析构必须**有副作用**：只写 `~Rect() {}` 的话它是平凡的（trivial），
+ * 新版 gcc（16.2 实测）对函数内静态对象就省掉 __cxa_atexit 登记了——而这台
+ * 机上的旧工具链会登记，于是同一份源码在两代编译器上会读出 pending=1 与
+ * pending=2 两种读数。模拟的不变式是「登记了就要跑掉」，不该随编译器优化
+ * 漂移，所以这里让析构落一个计数，登记这件事就被语言语义钉死了。 */
+static uint32 s_rect_dtors;
 
 class GlobalProbe {
 public:
@@ -74,7 +80,7 @@ public:
 class Rect : public Shape {
 public:
     Rect(uint32 w, uint32 h) : w_(w), h_(h) { }
-    ~Rect() override { }
+    ~Rect() override { s_rect_dtors = s_rect_dtors + 1u; }
     uint32 area() const override { return w_ * h_; }
     uint32 kind() const override { return 7u; }
 

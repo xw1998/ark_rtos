@@ -56,14 +56,10 @@
 #include "drvflash.h"
 #include "arkrtos_partition.h"
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#else
-#include <sys/mman.h>
-#endif
+/* 按绝对地址映射寄存器窗口：只拿 VirtualAlloc / mmap(MAP_FIXED)。
+ * 不 include <windows.h>——它和 CMSIS 的头两种包含顺序都编不过，
+ * 原因与替代写法见 host_win_mem.h 的文件头。 */
+#include "host_win_mem.h"
 
 /* ---------------- Flash 寄存器窗口 ---------------- */
 
@@ -444,7 +440,7 @@ static int map_window(void)
 {
 #ifdef _WIN32
     void *p = VirtualAlloc((void *)(uintptr_t)T_FLASH_WIN, 64u * 1024u,
-                           MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                           ARK_MEM_COMMIT | ARK_MEM_RESERVE, ARK_PAGE_READWRITE);
     return (p == (void *)(uintptr_t)T_FLASH_WIN) ? 0 : -1;
 #else
     void *p = mmap((void *)(uintptr_t)T_FLASH_WIN, 64u * 1024u,

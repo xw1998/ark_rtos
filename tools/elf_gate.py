@@ -397,10 +397,22 @@ def main():
         return int(m.group(1), 16) if m else None
 
     def _enter_before(text, pos):
-        """注册点之前最近的那个 ENTER_CRITICAL 的偏移（-1 = 没有）。"""
+        """注册点所在函数里、注册之前最近的那个 ENTER_CRITICAL 的偏移（-1 = 没有）。
+
+        为什么不能直接 rfind 全文：elf.c 里有别的临界区（实例序号分配、句柄表），
+        变异把装载这一处改坏之后，rfind 会退到**上一个函数**里的那个 ENTER 上
+        继续通过，自检就成了空转（2026-12-09 实测：把 1807 行的 ENTER 换成
+        `crit = 0u;`，判据退到 787 行那个临界区，仍然判绿）。
+        所以每退一次都要求「这个 ENTER 与注册点之间没有函数结束标记」，
+        即两者确实在同一个函数体内。仓库代码的闭合括号带缩进，函数级 `}` 顶格。
+        """
         if pos < 0:
             return -1
-        return text.rfind("ARKRTOS_ENTER_CRITICAL();", 0, pos)
+        key = "ARKRTOS_ENTER_CRITICAL();"
+        i = text.rfind(key, 0, pos)
+        while (i >= 0) and (text.rfind("\n}\n", i, pos) >= 0):
+            i = text.rfind(key, 0, i)
+        return i
 
     def _func_body(text, name):
         i = text.find(name)

@@ -33,6 +33,20 @@
 
 #include "arkrtos.h"
 
+/* 防御性兜底怎么写：这些位置紧接着一个"不会返回"的调用（任务退出 / 退出链），
+ * 写 `for(;;)` 只是为了让编译器确信本函数没有可达的末尾。但 `-fanalyzer`
+ * 会把这种死循环报成 infinite loop [CWE-835]——那是真的死循环的告警，不该
+ * 被我们的兜底写法消费掉。所以这里用 `__builtin_unreachable()`：它表达的是
+ * "上一步不会返回"，正是本意，静态分析也不会再报。
+ * AC5（__CC_ARM）没有这个内置函数，退回死循环：AC5 侧没有静态分析门禁，
+ * 而且这条路径永远走不到。 */
+#if defined(__GNUC__) || defined(__clang__) || \
+    (defined(__ARMCC_VERSION) && (__ARMCC_VERSION >= 6010050))
+#define ARK_APP_NORETURN_TAIL() __builtin_unreachable()
+#else
+#define ARK_APP_NORETURN_TAIL() do { for(;;) { } } while(0)
+#endif
+
 /**
 * @brief 标准 C 的退出路径：结束当前线程（带退出码）
 * @param code 退出码；ARKRTOS_USE_EXIT_CODE=1 时交给内核（SVC 0x1B/4），
@@ -54,9 +68,7 @@ void arkrtos_app_exit(int code)
 
     /* arkrtos_thread_exit() 不再返回；这一句只是防御性兜底，保证就算退出
      * 路径出了意外也不会跑到别的代码上。 */
-    for(;;)
-    {
-    }
+    ARK_APP_NORETURN_TAIL();
 }
 
 #if defined(__CC_ARM) || defined(__ARMCC_VERSION) || defined(__GNUC__)
@@ -68,9 +80,7 @@ void _sys_exit(int code)
     /* arkrtos_app_exit() 不会返回；这一句只是让编译器确信本函数没有可达的末尾
      * （GCC 把 `_exit` 声明为 noreturn，走到末尾会报
      * "'noreturn' function does return"）。 */
-    for(;;)
-    {
-    }
+    ARK_APP_NORETURN_TAIL();
 }
 
 void _exit(int code)
@@ -80,8 +90,6 @@ void _exit(int code)
     /* arkrtos_app_exit() 不会返回；这一句只是让编译器确信本函数没有可达的末尾
      * （GCC 把 `_exit` 声明为 noreturn，走到末尾会报
      * "'noreturn' function does return"）。 */
-    for(;;)
-    {
-    }
+    ARK_APP_NORETURN_TAIL();
 }
 #endif

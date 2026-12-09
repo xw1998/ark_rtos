@@ -2386,7 +2386,7 @@ int arkrtos_fdt_overlay(void *dst, uint32 cap,
         *out_len = 0u;
     }
     if((dst == 0) || (out_len == 0) ||
-       (((uint32)(unsigned long)dst & 3u) != 0u))
+       (((arkrtos_uptr_t)dst & 3u) != 0u))
     {
         return ARKRTOS_FDT_ERR_ARG;
     }

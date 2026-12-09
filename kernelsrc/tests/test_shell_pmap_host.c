@@ -212,10 +212,15 @@ int parse_u32(const char *s, uint32 *out)
 
 /* ------------------------------------------------------------ low memory */
 
-#define WIN_VA        0x01000000u    /* the App window (pmap u1 / cu poke) */
+/* 为什么不是 0x01000000：32 位 MinGW 的 CRT 堆在进程一启动就落在
+ * 0x00F20000-0x0111D000（实测 VirtualAlloc 返回 ERROR_INVALID_ADDRESS），
+ * 而这块地正好盖住 1 MB 窗口要占的低 16 MB 区。窗口因此上移到 64 MB
+ * 对齐的空地（0x02000000 是芯片 Flash/ROM 基址，0x03000000 是
+ * PMAP_TEST_VA，都不能碰），三块自留地按窗口大小顺序排开。 */
+#define WIN_VA        0x04000000u    /* the App window (pmap u1 / cu poke) */
 #define WIN_SIZE      0x101000u      /* must cover win + 1 MB + 0x800 + 16 */
-#define MEM_VA        0x01200000u    /* rd / rb / wrb scratch */
-#define FRAME_VA      0x01300000u    /* frame pool handed out by ftest */
+#define MEM_VA        0x04110000u    /* rd / rb / wrb scratch */
+#define FRAME_VA      0x04200000u    /* frame pool handed out by ftest */
 #define FRAME_COUNT   64u
 #define TEST_VA       0x03000000u    /* mirrors PMAP_TEST_VA in the module */
 
@@ -1263,13 +1268,13 @@ static void t_pairs_look(void)
 
     reset_all();
     g_lookup_hit = 0u;
-    CK_I(PMAP2("look", "0x01000000"), 1);
+    CK_I(PMAP2("look", "0x04000000"), 1);
     CK(out_has("no entry"));
 
     reset_all();
     g_lookup_hit = 1u;
-    CK_I(PMAP2("look", "0x01000000"), 0);
-    CK(out_has("pmap look: va=0x01000000 entry=0 ps=22 ppn=0x"));
+    CK_I(PMAP2("look", "0x04000000"), 0);
+    CK(out_has("pmap look: va=0x04000000 entry=0 ps=22 ppn=0x"));
 }
 
 static void t_u1(void)
@@ -1286,7 +1291,7 @@ static void t_u1(void)
 
     reset_all();
     CK_I(PMAP1("u1"), 0);
-    CK(out_has("pmap u1: va=0x01100000 space0=0xA5A50001 space1=0xA5A50002"));
+    CK(out_has("pmap u1: va=0x04100000 space0=0xA5A50001 space1=0xA5A50002"));
     CK(out_has("pmap u1: PASS - same VA, two frames"));
     CK_I(g_current, 0u);
 
@@ -1358,7 +1363,7 @@ static void t_u2(void)
     g_exec_space[1] = 0u;
     CK_I(PMAP2("u2", pathbuf), 0);
     CK(out_has("pmap u2: PASS - two instances, two spaces"));
-    CK(out_has("same VA 0x01000000 reads 0xEE000001 / 0xEE000000"));
+    CK(out_has("same VA 0x04000000 reads 0xEE000001 / 0xEE000000"));
     CK_I(g_lock_calls, 1);
     CK_I(g_unlock_calls, 1);
     CK_I(g_lock_depth, 0);

@@ -50,6 +50,10 @@ RT_C = os.path.join(ROOT, "kernelsrc", "sdk", "mini_sdk", "arkc",
                     "arkrtos_mini_rt_arkc.c")
 
 GCC_FALLBACKS = [
+    # 显式配置的宿主 gcc 最先：这一档按 32 位宿主建模（-m32 + i686），
+    # 而 PATH 上的 `gcc` 可能是 x86_64 的 ucrt64 —— 那个 -m32 没有
+    # 32 位运行库，链接阶段直接失败，看起来像用例坏了。
+    os.environ.get("ARKRTOS_HOST_CC", ""),
     "gcc",
     r"D:\mingw\MinGW\bin\gcc.exe",
     r"C:\mingw64\bin\gcc.exe",

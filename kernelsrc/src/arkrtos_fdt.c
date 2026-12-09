@@ -747,7 +747,7 @@ int arkrtos_fdt_load(void *dst, uint32 cap, const void *src, uint32 len)
     uint32 i;
 
     if((d == 0) || (s == 0) || (len == 0u) || (len > cap) ||
-       (((uint32)(unsigned long)d & 3u) != 0u))
+       (((arkrtos_uptr_t)d & 3u) != 0u))
     {
         return ARKRTOS_FDT_ERR_ARG;
     }

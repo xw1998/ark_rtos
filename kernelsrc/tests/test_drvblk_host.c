@@ -25,21 +25,34 @@
 #include <string.h>
 #include <stdint.h>
 
+/* 刻意**不** include <windows.h>：它和 CMSIS 的头互相踩，两种顺序都编不过。
+ *   * windows.h 先到 —— winnt.h 里 `#define ERROR 0`，而 stm32f4xx.h 的枚举
+ *     里正好有 `ERROR = !SUCCESS`，直接 "expected identifier"；
+ *   * CMSIS 先到 —— core_cm4.h 把 `__I` 定义成 `volatile const`，
+ *     winnt.h 拉进来的 xmmintrin.h 拿 `__I` 当参数名，同样编不过。
+ * 用到的只有两个绝对地址映射入口，按 WinBase.h 的签名自己声明一份，
+ * 不把整套 Win32 头拖进内核头的地盘。 */
+#ifdef _WIN32
+__declspec(dllimport) void *__stdcall VirtualAlloc(void *lpAddress,
+                                                   unsigned long dwSize,
+                                                   unsigned long flAllocateType,
+                                                   unsigned long flProtect);
+__declspec(dllimport) int __stdcall VirtualFree(void *lpAddress,
+                                                unsigned long dwSize,
+                                                unsigned long dwFreeType);
+#define ARK_MEM_RESERVE   0x2000u
+#define ARK_MEM_COMMIT    0x1000u
+#define ARK_PAGE_READWRITE 0x04u
+#else
+#include <sys/mman.h>
+#endif
+
 #include "arkrtos_types.h"
 #include "arkrtos_blk.h"
 #include "arkrtos_partition.h"
 #include "arkrtos_hal.h"
 #include "drvblk.h"
 #include "drvnor.h"
-
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#else
-#include <sys/mman.h>
-#endif
 
 /* ---------------- 断言 ---------------- */
 
@@ -71,8 +84,9 @@ static void ck_u(unsigned long got, unsigned long want, const char *what)
 static int map_at(unsigned long base, unsigned long size)
 {
 #ifdef _WIN32
-    void *p = VirtualAlloc((void *)(uintptr_t)base, (SIZE_T)size,
-                           MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    void *p = VirtualAlloc((void *)(uintptr_t)base, (unsigned long)size,
+                           ARK_MEM_RESERVE | ARK_MEM_COMMIT,
+                           ARK_PAGE_READWRITE);
 
     return (p == (void *)(uintptr_t)base) ? 0 : -1;
 #else

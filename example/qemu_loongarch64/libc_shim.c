@@ -700,3 +700,102 @@ int atoi(const char *s)
 
     return sign * v;
 }
+
+/* glibc 的 <stdlib.h> 把 atoi 写成 __extern_inline：编译器展开的是
+ * `(int)strtol(nptr, NULL, 10)`，所以 lwIP 的 netif_find()（netif.c，名称后缀
+ * 转编号）在 -nostdlib 链接时要的是 strtol，而不是本文件里那份 atoi —— 补了
+ * atoi 也照样报 `undefined reference to 'strtol'`。
+ *
+ * 这里给一份最小 strtol / strtoul：跳过空白、可选正负号、base 0 时按 0x/0
+ * 前缀自动判 8/16/10、endptr 停在第一个吃不下的字符上（C 标准的语义），
+ * 溢出不饱和——调用方（netif 名后缀）只喂 0..255。 */
+static int rv_digit_val(char c)
+{
+    if((c >= '0') && (c <= '9'))
+    {
+        return (int)(c - '0');
+    }
+    if((c >= 'a') && (c <= 'z'))
+    {
+        return (int)(c - 'a') + 10;
+    }
+    if((c >= 'A') && (c <= 'Z'))
+    {
+        return (int)(c - 'A') + 10;
+    }
+    return -1;
+}
+
+static unsigned long rv_strtoul_core(const char *s, char **endptr, int base,
+                                     int *neg)
+{
+    unsigned long v = 0;
+    int d;
+
+    *neg = 0;
+    while((*s == ' ') || (*s == '\t') || (*s == '\n') || (*s == '\r') ||
+          (*s == '\f') || (*s == '\v'))
+    {
+        s++;
+    }
+    if((*s == '+') || (*s == '-'))
+    {
+        *neg = (*s == '-');
+        s++;
+    }
+    if((base == 0) || (base == 16))
+    {
+        if((s[0] == '0') && ((s[1] == 'x') || (s[1] == 'X')) &&
+           (rv_digit_val(s[2]) >= 0) && (rv_digit_val(s[2]) < 16))
+        {
+            s += 2;
+            base = 16;
+        }
+        else if(base == 0)
+        {
+            base = (s[0] == '0') ? 8 : 10;
+        }
+    }
+    while(((d = rv_digit_val(*s)) >= 0) && (d < base))
+    {
+        v = (v * (unsigned long)base) + (unsigned long)d;
+        s++;
+    }
+    if(endptr != 0)
+    {
+        *endptr = (char *)s;
+    }
+    return v;
+}
+
+long strtol(const char *s, char **endptr, int base)
+{
+    int neg;
+    unsigned long v;
+
+    if(s == 0)
+    {
+        if(endptr != 0)
+        {
+            *endptr = 0;
+        }
+        return 0;
+    }
+    v = rv_strtoul_core(s, endptr, base, &neg);
+    return neg ? -(long)v : (long)v;
+}
+
+unsigned long strtoul(const char *s, char **endptr, int base)
+{
+    int neg;
+
+    if(s == 0)
+    {
+        if(endptr != 0)
+        {
+            *endptr = 0;
+        }
+        return 0;
+    }
+    return rv_strtoul_core(s, endptr, base, &neg);
+}

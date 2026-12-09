@@ -423,10 +423,11 @@ static int32 arkrtos_installer_fixed_prepare(void)
     /* Compile-time constant: no slot is configured, so nothing can be made
      * safe to receive into. Refusing every frame beats guessing a slot and
      * erasing it once the relocation table is already on the wire. */
+    /* 这条串在编译期就是常量：必须短于 ARKRTOS_LOG_BUF_SIZE(128)，
+     * 否则 -Wformat-truncation 会把 snprintf 截断报成告警。 */
     ARKRTOS_LOGE("INSTALL",
-               "fixed-slot mode but no INSTALLER_FIXED_SLOT configured: "
-               "refusing frames (clearing a slot mid-frame would eat the "
-               "relocation table)");
+               "no INSTALLER_FIXED_SLOT: refusing frames "
+               "(clearing a slot mid-frame would eat the relocation table)");
     return ARKRTOS_INSTALLER_ERR_CONFIG;
 #endif
 }

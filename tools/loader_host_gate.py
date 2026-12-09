@@ -46,6 +46,12 @@ TEST_C = os.path.join(ROOT, "kernelsrc", "tests", "test_loader_host.c")
 LOADER_C = os.path.join(ROOT, "kernelsrc", "src", "arkrtos_loader.c")
 
 GCC_FALLBACKS = [
+    # 显式配置的宿主 gcc 最先：内核宿主档按 ILP32 建模（unsigned long
+    # 与指针同宽），而 PATH 上的 `gcc` 可能是 x86_64 的 ucrt64 —— 那个
+    # 编出来的 unsigned long 只有 4 字节而指针 8 字节，用例里
+    # 「指针存进 uint32」的地方会截断成野地址（2026-12-09 实测：
+    # fi / rollback 的 ON 用例在 64 位宿主上直接段错误）。
+    os.environ.get("ARKRTOS_HOST_CC", ""),
     "gcc",
     r"D:\mingw\MinGW\bin\gcc.exe",
     r"C:\mingw64\bin\gcc.exe",
