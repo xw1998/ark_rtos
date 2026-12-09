@@ -12,6 +12,7 @@
 - [board/qemu_loongarch64/arkrtos_board.c](#boardqemu_loongarch64arkrtos_boardc)（1 项）
 - [board/qemu_loongarch64/arkrtos_board.h](#boardqemu_loongarch64arkrtos_boardh)（3 项）
 - [board/qemu_loongarch64/drvblk.h](#boardqemu_loongarch64drvblkh)（7 项）
+- [board/qemu_mps2_an386/arkrtos_board.c](#boardqemu_mps2_an386arkrtos_boardc)（1 项）
 - [board/qemu_mps2_an386/arkrtos_board.h](#boardqemu_mps2_an386arkrtos_boardh)（2 项）
 - [board/qemu_riscv32/arkrtos_board.c](#boardqemu_riscv32arkrtos_boardc)（7 项）
 - [board/qemu_riscv32/arkrtos_board.h](#boardqemu_riscv32arkrtos_boardh)（7 项）
@@ -217,10 +218,12 @@ int imx_gpio_key_rearm(void) {
 **重新武装一次（模拟 Linux gpio-keys 的"松开后重新使能"）**
 三步，次序是硬的（理由见 drvgpio_mxc.c 的 set_irq_type）：
 ① 换成高电平：ICR 改成 01，旧挂起位被清掉且不会立刻重置；
-② 换回低电平：ICR 改回 00，按当前 PSR=0 立刻置起新挂起；
+② 换回低电平：ICR 改回 00，按当前 PSR=0（输入引脚常低）立刻置起
+新挂起；
 ③ `enable_irq()`：解除账本屏蔽 → IMR 置位 → 线断言。
-把 ① 省掉会得到"第二次永远不来"（旧挂起被 ISR 写清又被电平重
-置，看起来像来了，其实 IMR 一开就是同一次事件的回声）。
+①② 之所以还要做，是因为重配触发方式本身必须被证明可用（门禁的
+type_missing=0 就盯这一步）；只做③在电平型上也能重来，但那等于
+跳过了"重新武装"的真实验径。
 **返回**：0 成功；-ENODEV 还没探测
 
 ## board/qemu_loongarch32/arkrtos_board.h
@@ -437,6 +440,27 @@ uint32 arkrtos_board_blk_erase_count(void);
 ```
 
 **擦除次数**
+
+## board/qemu_mps2_an386/arkrtos_board.c
+
+### `#include "arkrtos_hal.h" #include "arkrtos_task.h"   /* arkrtos_kernel`
+
+```c
+#include "arkrtos_hal.h" #include "arkrtos_task.h"   /* arkrtos_kernel_tick_handler()：SysTick 的节拍体在 task 层 */ #include "arkrtos_config.h" #include "arkrtos_board.h" #include "mps2_an386.h"
+```
+
+**Ark RTOS 板级实现 - QEMU `mps2-an386`（Cortex-M4）**
+这一份板级只做四件事：
+1) 把 CMSDK APB UART0 配成 8N1 并给出轮询输出；
+2) 提供 SystemCoreClock（Cortex-M4 移植层用它换算 SysTick 与 us 延时）；
+3) 接线 Cortex-M 的核内异常：SysTick 交内核 tick、PendSV/SVC 由
+port 层的汇编提供、四个 fault 打印现场后停机；
+4) 满足 port 层要求的板级钩子（board_init / irq_init / set_idle_mpu）。
+QEMU 上没有片子 Flash、没有看门狗、也没有第二块板子，本档的功能
+开关在 arkrtos_board_config.h 里全部关掉，所以这里没有它们的桩。
+> 说明：本档 ARKRTOS_USE_MPU = 0，arkrtos_port_set_idle_mpu() 是明确空桩，
+不是「配了但没生效」。
+`@author xw`
 
 ## board/qemu_mps2_an386/arkrtos_board.h
 
@@ -15164,10 +15188,13 @@ int32 arkrtos_port_paging_install_space_window(uint32 space) {
 -3 = 帧池拒绝（该空间还没拿到 2 MB；半张窗口不许留）
 -4 = 按需档不支持（次核缺页路径未验证，不能假装能跑）
 -5 = 铺完读回对不上（「装上了但映射不对」与「没装」必须分开报）
-与 arkrtos_port_paging_activate() 的分工：那个是**引导核**
-的切换路径，改的是 s_pg_app_space；这个只写 TLB 条目与（ASID 档
-下的）CSR.ASID，**不碰 s_pg_app_space** —— 次核有自己的视图，
-把引导核的记账改成次核眼下跑的空间是错的。
+与 arkrtos_port_paging_activate() 的分工：那个是通用切换路径，
+先看命中捷径再重铺；这个是无条件重铺（给「另一个核要装一个它自己
+从没装过的空间」用）。两个都写**本核**的 TLB 条目、（ASID 档下）
+CSR.ASID 与 s_pg_app_space —— 后者是每核一份的（s_pg_cpu_space[]），
+改的永远只是调用核的那一份。以前这里刻意不改缓存，留下的是
+「硬件装了 A、缓存还写着 B」的不一致窗口（见下方 s_pg_app_space
+赋值处注释）。
 三条硬口径：
 1) 先 drop 再铺：上一个任务可能是别的空间（同一段 VA 上残留的
 旧条目在非 ASID 档下会直接翻译到别人的帧）；
