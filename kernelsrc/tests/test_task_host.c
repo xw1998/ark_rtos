@@ -1072,7 +1072,14 @@ static void test_pointer_checks(void)
     ck(arkrtos_kernel_dev_buf_ok(&g_blk[0], 0) == 0u, "zero length write buffer refused");
     ck(arkrtos_kernel_dev_buf_ok(&g_blk[0], -1) == 0u, "negative write buffer refused");
     ck(arkrtos_kernel_user_ro_ok(&g_blk[0], 0u) == 0u, "zero length read buffer refused");
-    ck(arkrtos_kernel_user_name_ok("abc", 4u) == 0u, "host string literal is not a user window");
+    /* 名字指针不能用 "abc" 这种字面量来试：判定是纯窗口算术，不读内存，
+     * 而 32 位宿主的 PE 默认装到 0x00400000，正好压在 LA64 板的 SHARE_RAM
+     * 窗口 [0x00400000, 0x00402000) 上（2026-12-09 实测：同一份代码在 64 位
+     * 宿主上过、在 32 位宿主上红，且随镜像大小时红时绿）。用例要量的是
+     * 「所有窗口之外的地址一律拒绝」，所以取一个任何板级窗口都覆盖不到的
+     * 低地址，读数与宿主镜像基址无关。 */
+    ck(arkrtos_kernel_user_name_ok((const void *)(arkrtos_uptr_t)0x1000u, 4u) == 0u,
+       "an address outside every user window is refused");
     ck(arkrtos_kernel_user_ro_ok(0, 4u) == 0u, "NULL read buffer refused");
 
     /* App shell 回调期间：调用者栈在内核 RAM，必须放行，否则 print/log/queue

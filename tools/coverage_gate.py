@@ -33,6 +33,7 @@ MinGW gcc 编的，gcc 自带 --coverage + gcov，不需要额外装东西。
 """
 
 import argparse
+import gzip
 import json
 import os
 import shutil
@@ -1079,6 +1080,9 @@ CASES = [
     ("task", "kernelsrc/tests/test_task_host.c",
      ["kernelsrc/src/arkrtos_task.c"],
      ['-DARKRTOS_BOARD_CONFIG="task_test_board.h"',
+      # 宿主档：kill 的「切换没发生 -> WFE 重试环」在桩上永远等不到，必须
+      # 退化成返回，否则这个用例把整条门禁挂死（见 arkrtos_task.c 该处说明）。
+      "-DARKRTOS_TASK_HOST_TEST",
       "-fno-asynchronous-unwind-tables"],
      "TASK HOST OK",
      {"incs": ["-Ikernelsrc/tests", "-Iboard/qemu_loongarch64"]}),
@@ -1089,6 +1093,9 @@ CASES = [
      ["kernelsrc/src/arkrtos_task.c"],
      ['-DARKRTOS_BOARD_CONFIG="task_test_board.h"',
       "-DARKRTOS_USE_SCHED_DEADLINE=1",
+      # 同上：宿主档。EDF 这一档会走同一段 kill 重试环，没有这个宏同样挂死
+      # （2026-12-09 实测 cov_taskdeadline 空转 660 CPU 秒，整条门禁不出账）。
+      "-DARKRTOS_TASK_HOST_TEST",
       "-fno-asynchronous-unwind-tables"],
      "TASK HOST OK",
      {"incs": ["-Ikernelsrc/tests", "-Iboard/qemu_loongarch64"]}),
@@ -1399,57 +1406,34 @@ def _run(cmd, cwd=None):
     return r.returncode, dec(r.stdout), dec(r.stderr)
 
 
-def parse_lines_executed(txt, src_base):
-    """从 gcov 文本里取该源文件的 Lines executed 百分比。"""
-    want = "File '" + src_base + "'"
-    cur = None
-    for line in txt.splitlines():
-        line = line.strip()
-        if line.startswith("File '"):
-            cur = line
-        elif cur and cur.startswith(want) and line.startswith("Lines executed:"):
-            val = line.split("Lines executed:")[1].split("%")[0]
-            return float(val)
-    # gcov 只处理一个源文件时，标题行可能被省略
-    for line in txt.splitlines():
-        line = line.strip()
-        if line.startswith("Lines executed:"):
-            return float(line.split("Lines executed:")[1].split("%")[0])
-    return None
+def _read_gcov_json(path, src_base):
+    """从 gcov -j 的 .gcov.json.gz 里取出某个源文件的那一条。
 
+    为什么不用文本档：文本档要 gcov 自己去读源文件来对齐行，而它打开源文件
+    走本地代码页——仓库放在中文路径下时打不开，.gcov 里只剩表头（2026-12-09
+    实测，所有模块都读成 0.00%）。JSON 档只读 .gcno/.gcda，不碰源文件。
 
-def parse_gcov_sets(path):
-    """从 .gcov 里取两套行号：被执行过的，与该档编进去的。
-
-    gcov 的文本格式：<count>:<行号>:<源行>，count 为数字表示执行过，
-    "#####" 表示没执行，"-" 表示这一行不生成代码。branch / function
-    行不是这种格式，会被两个 try/int 自然过滤掉。
-
-    为什么要行号而不直接拿百分比：同一个 .c 在不同宏档下编出来的是不同的
-    代码（#if 的一半只在某一档存在，blk 就是如此）。单个用例的百分比只回答
-    "这一档走了多少"，而问题问的是"这行代码有没有被跑过"。所以这里把行号
-    集交出去，由 main() 按模块求并集再算百分比。
+    解压后的 JSON 是本地代码页写的（中文路径在里面是 GBK 字节），按
+    utf-8 → gbk → latin-1 的顺序试，与 _run 解命令输出的口径一致。
     """
-    ex   = set()
-    inst = set()
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
-        for line in f:
-            parts = line.split(":", 2)
-            if len(parts) < 3:
-                continue
-            head = parts[0].strip()
-            try:
-                n = int(parts[1])
-            except ValueError:
-                continue
-            if head == "-":
-                continue
-            if head == "#####":
-                inst.add(n)
-            elif head.isdigit() or head.endswith("*"):
-                inst.add(n)
-                ex.add(n)
-    return ex, inst
+    with gzip.open(path, "rb") as f:
+        raw = f.read()
+    data = None
+    for enc in ("utf-8", "gbk", "latin-1"):
+        try:
+            data = json.loads(raw.decode(enc))
+            break
+        except (UnicodeDecodeError, ValueError):
+            continue
+    if not isinstance(data, dict):
+        return None
+    for entry in data.get("files", []):
+        name = str(entry.get("file", "")).replace("\\", "/").rsplit("/", 1)[-1]
+        if name == src_base:
+            return entry
+    # 只测一个源文件时，有些版本不写 files 里的相对名，退化成唯一一条
+    files = data.get("files") or []
+    return files[0] if len(files) == 1 else None
 
 def _object_is_empty(cc, obj):
     """目标里除了 .text/.data/.bss 这类段标记之外还有没有符号。
@@ -1531,10 +1515,33 @@ def measure(cc, name, test, mods, defs, markers, incs=(), argv=(), link=(),
         res = {}
         for m in mods:
             base = os.path.basename(m)[:-2]
+            # 取数走 gcov 的 JSON 档（-j），不走那份要读源文件文本格式：
+            # gcov 打开源文件走的是本地代码页，仓库放在中文路径下时它打不开
+            # （"Cannot open source file D:/工作/..."），于是 .gcov 里只剩表头、
+            # 一行行号都没有，并集永远是空的、所有模块都读成 0.00%（2026-12-09
+            # 实测）。JSON 档只读 .gcno/.gcda 里的计数，不碰源文件，与路径是否
+            # 含非 ASCII 无关；它还在同一个压缩包里给出每行的 count，正好是
+            # 本门禁要的"哪几行跑过"，不用再解析文本。
             # 注意：gcov 不认 gcc 的 -B，传了会 "invalid option -- B"
-            rc, out, err = _run([gcov, "-o", td, os.path.abspath(m)], cwd=td)
+            rc, out, err = _run([gcov, "-j", "-o", td, os.path.abspath(m)], cwd=td)
             txt = out + err
-            pct = parse_lines_executed(txt, os.path.basename(m))
+            jpath = os.path.join(td, os.path.basename(m)[:-2] + ".gcov.json.gz")
+            entry = None
+            if rc == 0 and os.path.isfile(jpath):
+                entry = _read_gcov_json(jpath, os.path.basename(m))
+            pct = None
+            if entry is not None and entry.get("lines"):
+                ex = set()
+                inst = set()
+                for ln in entry["lines"]:
+                    n = ln.get("line_number")
+                    if not isinstance(n, int):
+                        continue
+                    inst.add(n)
+                    if ln.get("count", 0) > 0:
+                        ex.add(n)
+                if inst:
+                    pct = 100.0 * len(ex) / len(inst)
             if pct is None:
                 # 有两种完全不同的原因会让 gcov 说 "no functions found"：
                 # 一是这一档真的把模块编成了空目标（特性关掉、文件里一个函数
@@ -1548,11 +1555,6 @@ def measure(cc, name, test, mods, defs, markers, incs=(), argv=(), link=(),
                                        % (base, txt.strip()[-300:]))
                 res[base] = (None, set(), set())
                 continue
-            gcovfile = os.path.join(td, os.path.basename(m) + ".gcov")
-            if os.path.isfile(gcovfile):
-                ex, inst = parse_gcov_sets(gcovfile)
-            else:
-                ex, inst = set(), set()
             res[base] = (pct, ex, inst)
         return res
 
@@ -1573,11 +1575,86 @@ def save_baseline(data):
         f.write("\n")
 
 
+def _worker(conn, args):
+    """子进程入口：跑一个用例并把结果（或错误文本）回给父进程。
+
+    用 spawn 而不是 fork：Windows 没有 fork，而且每个用例本来就要自己开
+    TempDir 编链接跑，父子之间不共享任何状态才是对的。
+    """
+    try:
+        conn.send(("ok", measure(*args)))
+    except Exception as exc:      # noqa: BLE001 - 错误文本原样回传，父进程照旧打印
+        conn.send(("err", str(exc)))
+    finally:
+        conn.close()
+
+def run_parallel(tasks, jobs, timeout=0):
+    """tasks = [(index, measure 参数元组)]，返回 {index: ("ok", res) / ("err", msg)}。
+
+    为什么不用 ProcessPoolExecutor：本文件的用例里出现过「用例自己空转不出
+    读数」（2026-12-09 cov_taskdeadline 660 CPU 秒），而 Executor 杀不掉单个
+    worker。这里自己管 Process，超时就 terminate 并把这一项记失败，其余用例
+    照跑——一条挂死的用例不该把整条覆盖率门禁拖成没有结论。
+    """
+    import multiprocessing
+    import time as _time
+    ctx = multiprocessing.get_context("spawn")
+    results = {}
+    running = {}          # pid -> (proc, conn, index, started, buf)
+    pending = list(tasks)
+    try:
+        while pending or running:
+            while pending and len(running) < jobs:
+                idx, args = pending.pop(0)
+                parent_conn, child_conn = ctx.Pipe(False)
+                proc = ctx.Process(target=_worker, args=(child_conn, args),
+                                   daemon=True)
+                proc.start()
+                child_conn.close()
+                running[proc.pid] = [proc, parent_conn, idx, _time.time()]
+            for pid in list(running):
+                proc, conn, idx, started = running[pid]
+                if conn.poll(0):
+                    try:
+                        results[idx] = conn.recv()
+                    except EOFError:
+                        results[idx] = ("err", "worker 没有留下读数就退出了")
+                    conn.close()
+                    proc.join(5)
+                    del running[pid]
+                elif timeout and _time.time() - started > timeout:
+                    proc.terminate()
+                    proc.join(10)
+                    conn.close()
+                    results[idx] = ("err", "timeout after %d s (killed；"
+                                    "这条用例既没绿也没红)" % timeout)
+                    del running[pid]
+                elif not proc.is_alive():
+                    conn.close()
+                    results[idx] = ("err", "worker 异常退出（exitcode %s）"
+                                    % proc.exitcode)
+                    del running[pid]
+            if running:
+                _time.sleep(0.05)
+    finally:
+        for proc, conn, _idx, _t in running.values():
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            conn.close()
+    return results
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--gcc", default=None)
     ap.add_argument("--update", action="store_true",
                     help="用实测值重写基线（只在明确理由下用）")
+    ap.add_argument("--jobs", default=None,
+                    help="并行跑几个用例（默认取 ARKRTOS_GATE_JOBS，再缺省 1）；"
+                         "auto/0 = 核数。输出顺序与串行完全一致，结论也一致。")
+    ap.add_argument("--timeout", type=int, default=1800,
+                    help="单个用例的看门狗秒数（0 = 关）。到点杀掉记失败。")
     args = ap.parse_args()
 
     cc = find_cc(args.gcc)
@@ -1585,20 +1662,49 @@ def main():
         print("COVERAGE-GATE FAIL: 没有宿主 C 编译器（设置 ARKRTOS_HOST_CC）")
         return 1
 
+    raw_jobs = args.jobs if args.jobs is not None else os.environ.get("ARKRTOS_GATE_JOBS", "1")
+    if str(raw_jobs).strip().lower() in ("auto", "0"):
+        jobs = os.cpu_count() or 1
+    else:
+        try:
+            jobs = max(1, int(raw_jobs))
+        except ValueError:
+            jobs = 1
+
     baseline = load_baseline()
     merged = {}         # 模块基名 -> [被执行行集, 编进去的行集]
     bad = 0
-    for case in CASES:
+
+    # 先把每个用例的参数摊平，再决定串行还是并行：两条路径给 main 的输入一
+    # 模一样，输出也按 CASES 的表序打印，所以日志与串行逐行可比。
+    tasks = []
+    for idx, case in enumerate(CASES):
         name, test, mods, defs, markers, incs, argv = _case(case)
         extra = case[5] if len(case) > 5 else {}
-        try:
-            res = measure(cc, name, test, mods, defs, markers, incs, argv,
-                          list(extra.get("link", [])),
-                          list(extra.get("ldflags", [])))
-        except RuntimeError as exc:
-            print("FAIL %-10s %s" % (name, exc))
+        tasks.append((idx, (cc, name, test, mods, defs, markers, incs, argv,
+                            list(extra.get("link", [])),
+                            list(extra.get("ldflags", [])))))
+
+    if jobs > 1 and len(tasks) > 1:
+        print("并行：%d 个用例 / %d 个子进程（单项看门狗 %d s）"
+              % (len(tasks), min(jobs, len(tasks)), args.timeout))
+        results = run_parallel(tasks, min(jobs, len(tasks)), args.timeout)
+    else:
+        results = {}
+        for idx, a in tasks:
+            try:
+                results[idx] = ("ok", measure(*a))
+            except RuntimeError as exc:
+                results[idx] = ("err", str(exc))
+
+    for idx, case in enumerate(CASES):
+        name = case[0]
+        status, payload = results.get(idx, ("err", "没有结果"))
+        if status == "err":
+            print("FAIL %-10s %s" % (name, payload))
             bad += 1
             continue
+        res = payload
         for base, (pct, ex, inst) in sorted(res.items()):
             slot = merged.setdefault(base, [set(), set()])
             slot[0] |= ex

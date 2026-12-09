@@ -21,6 +21,8 @@ Usage:
     py -3 tools/ci_gate.py                 # structural checks only
     py -3 tools/ci_gate.py --build         # also compile both kernel projects
     py -3 tools/ci_gate.py --uv4 "D:/Keil_v5/UV4/UV4.exe"
+    py -3 tools/ci_gate.py --jobs 8        # 8 个子进程并行跑检查表（本机压满核用）
+    py -3 tools/ci_gate.py --jobs 8 --timeout 1800   # 单项看门狗（0 = 关）
 """
 import os
 import re
@@ -110,6 +112,127 @@ def skip(check, detail):
     """A check that did not run is not a pass: it is counted on its own."""
     SKIPPED.append(check)
     print("skip %-26s %s" % (check, detail))
+
+
+# ---- 并行执行 ---------------------------------------------------------------
+#
+# 单项检查彼此独立：各自开自己的 TempDir，不共享中间产物，也没有先后依赖。串行
+# 跑只是在等一个个单线程 subprocess，机器再大也只用一个核。`--jobs N` 把检查表
+# 交给 N 个子进程，每个子进程跑一项、把自己的 PASSED / FAILURES / SKIPPED 和完整
+# 输出带回来，父进程按 CHECK_TABLE 的顺序打印——结论、计数、退出码与串行一致。
+#
+# 每项还带一道看门狗（`--timeout`，默认 1200 s）：一个永不返回的检查既给不出绿也
+# 给不出红，只会把整条门禁吊住。2026-12-09 现场就踩到过——task-host 在一个
+# `for(;;)` 里空转，门禁十几分钟没有任何读数，串行档还会连累后面所有检查。超时
+# 一律记成 FAIL，并把那个子进程杀掉，不许静默跳过。
+#
+# 默认仍是串行：CI 上要的是一份稳定日志，本机调环境才需要压满 CPU。
+
+def _worker_main(conn, name):
+    import contextlib
+    import io
+    import time
+    import traceback
+    os.chdir(ROOT)  # 检查里处处用相对 ROOT 的路径
+    fn = dict(CHECK_TABLE)[name]
+    buf = io.StringIO()
+    t0 = time.time()
+    with contextlib.redirect_stdout(buf):
+        try:
+            fn()
+        except Exception:
+            fail(name, "uncaught: %s"
+                 % traceback.format_exc(limit=2).strip().splitlines()[-1])
+    conn.send((name, time.time() - t0, buf.getvalue(),
+               list(PASSED), list(FAILURES), list(SKIPPED)))
+    conn.close()
+
+
+def run_parallel(todo, jobs, timeout=0):
+    import collections
+    import multiprocessing
+    import time
+
+    print("[parallel] %d check(s) on %d worker(s)%s; "
+          "每项输出先缓存，再按表序打印\n"
+          % (len(todo), jobs,
+             "，单项超时 %d s" % timeout if timeout else ""))
+    ctx = multiprocessing.get_context("spawn")
+    pending = collections.deque(todo)
+    running = {}   # name -> [Process, Connection, start_time]
+    results = {}
+    slow = []
+
+    def _collect(name, payload):
+        _n, dt, out, passed, failed, skipped = payload
+        results[name] = payload
+        PASSED.extend(passed)
+        FAILURES.extend(failed)
+        SKIPPED.extend(skipped)
+        slow.append((dt, name))
+        print("[done] %-26s %.1fs%s" % (name, dt,
+                                        "" if not failed else "  (FAIL)"),
+              flush=True)
+
+    while pending or running:
+        while pending and len(running) < jobs:
+            name = pending.popleft()[0]
+            parent_conn, child_conn = ctx.Pipe(duplex=False)
+            proc = ctx.Process(target=_worker_main, args=(child_conn, name),
+                               daemon=True)
+            proc.start()
+            child_conn.close()
+            running[name] = [proc, parent_conn, time.time()]
+
+        time.sleep(0.05)
+        for name in list(running):
+            proc, conn, t0 = running[name]
+            payload = None
+            try:
+                if conn.poll(0):
+                    payload = conn.recv()
+            except EOFError:
+                payload = None
+            if payload is not None:
+                _collect(name, payload)
+                proc.join(5)
+                conn.close()
+                del running[name]
+                continue
+            if timeout and (time.time() - t0 > timeout):
+                proc.terminate()
+                proc.join(10)
+                conn.close()
+                del running[name]
+                dt = time.time() - t0
+                fail(name, "timeout after %d s (killed; 这项检查既没绿也没红)"
+                     % timeout)
+                # fail() 已把这一项写进 FAILURES，这里只补输出与计时
+                slow.append((dt, name))
+                print("[done] %-26s %.1fs  (TIMEOUT)" % (name, dt), flush=True)
+                continue
+            if not proc.is_alive() and payload is None:
+                # 子进程没送回结果就死了（崩溃/被杀）：同样算这一项失败
+                proc.join(5)
+                conn.close()
+                del running[name]
+                fail(name, "worker exited without a reading (exitcode %s)"
+                     % proc.exitcode)
+                slow.append((time.time() - t0, name))
+                print("[done] %-26s (DIED)" % name, flush=True)
+
+    print("\n按表序输出：")
+    for name, _fn in todo:
+        r = results.get(name)
+        if r is None:
+            continue
+        out = r[2]
+        if out:
+            sys.stdout.write(out if out.endswith("\n") else out + "\n")
+    slow.sort(reverse=True)
+    if slow:
+        print("\nslowest: %s" % ", ".join("%s %.1fs" % (n, d)
+                                         for d, n in slow[:10]))
 
 
 def read(path):
@@ -7288,11 +7411,31 @@ def main(argv):
         print("[remote profile] skipping checks that need a local Keil / "
               "LoongArch64 / RISC-V toolchain; skipped != passed\n")
 
+    jobs = 1
+    if "--jobs" in argv:
+        raw = argv[argv.index("--jobs") + 1]
+        jobs = (os.cpu_count() or 1) if raw in ("auto", "0") else max(1, int(raw))
+    timeout = 1200   # 单项看门狗：永不返回的检查只会把整条门禁吊住
+    if "--timeout" in argv:
+        timeout = max(0, int(argv[argv.index("--timeout") + 1]))
+
+    # 子门禁自己也能并行。coverage_gate 要串 50+ 个用例，不把并行度传下去它
+    # 就是整条并行门禁里唯一的长尾（2026-12-09 实测它单独把 CPU 从 12 路压
+    # 回 1 路）。_run_check 从 os.environ 复制环境，所以放在这里就够。
+    os.environ["ARKRTOS_GATE_JOBS"] = str(jobs)
+
+    todo = []
     for name, fn in CHECK_TABLE:
         if remote and name in LOCAL_TOOLCHAIN:
             skip(name, "needs %s (not on the runner)" % LOCAL_TOOLCHAIN[name])
             continue
-        fn()
+        todo.append((name, fn))
+
+    if jobs > 1 and len(todo) > 1:
+        run_parallel(todo, min(jobs, len(todo)), timeout)
+    else:
+        for name, fn in todo:
+            fn()
 
     check_remote_ci()
 

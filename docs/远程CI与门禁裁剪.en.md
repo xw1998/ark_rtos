@@ -53,6 +53,17 @@ Three conventions:
 1. **A `skip` line is not an `ok` line**: skipped checks do not enter `PASSED` and do not change the exit code; a check that never ran can never be read as passing because it "did not fail".
 2. **`remote-ci` is a real check**: it confirms `.workflow/ci.yml` exists, really points at `tools/ci_gate.py` with `--remote`, and that every name in `LOCAL_TOOLCHAIN` appears in `CHECK_TABLE` (a misspelt name would make the local check keep demanding a toolchain on the runner).
 3. The local run is still the **full profile** (`python tools/ci_gate.py`); the remote profile is a supplement, not a replacement.
+4. **The local full profile can run in parallel**: `python tools/ci_gate.py --jobs 12`
+   (`auto` or `0` = core count; the default stays 1, which is what CI uses). Every
+   check is already an independent subprocess with its own temp directory, so
+   concurrency changes no criterion; output is still printed in check-table order
+   (finished checks are buffered) and a trailing `slowest:` line lists the top ten.
+   `--timeout S` (default 1200 s, `0` = off) is a per-check watchdog: on expiry it
+   kills the check and records `FAIL` instead of letting the whole gate hang — on
+   2026-12-09 a spinning WFE retry loop in `task-host` left a serial run with no
+   reading at all. `coverage-host` parallelises too (`--jobs` is passed down via
+   `ARKRTOS_GATE_JOBS`); on 12 cores it dropped from "the only single-threaded tail
+   of the gate" to about 59 s. Serial semantics and exit codes are unchanged.
 
 ## 3. What the remote profile covers (and what it does not)
 
