@@ -17,6 +17,7 @@
 */
 
 #include "arkrtos_hal.h"
+#include "arkrtos_task.h"   /* arkrtos_kernel_tick_handler()：SysTick 的节拍体在 task 层 */
 #include "arkrtos_config.h"
 #include "arkrtos_board.h"
 #include "mps2_an386.h"

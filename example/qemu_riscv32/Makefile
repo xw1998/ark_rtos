@@ -18,7 +18,11 @@ SIZE      := $(TOOLCHAIN)/$(CROSS)size$(EXT)
 
 QEMU      ?= D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-riscv32.exe
 
-ARCH_FLAGS := -march=rv32imac -mabi=ilp32 -mcmodel=medany -mno-relax
+# Zicsr / Zifencei 必须显式声明：mdk_trace 的 rdtime（csrr time）与 port 里的 CSR 访问都
+# 属于 Zicsr 扩展、port 的 fence.i 属于 Zifencei，规范里它们都不属于基础 I。
+# 老 binutils（2.3x）对这两类指令放行，2.4x 起严格校验，只写 rv32imac 会报
+# unrecognized opcode。
+ARCH_FLAGS := -march=rv32imac_zicsr_zifencei -mabi=ilp32 -mcmodel=medany -mno-relax
 
 BUILD := build/qemu_riscv32
 ELF   := $(BUILD)/ark_qemu_rv32.elf

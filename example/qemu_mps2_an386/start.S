@@ -87,9 +87,15 @@ Reset_Handler:
     .global  NMI_Handler
     .global  DebugMon_Handler
     .global  Default_Handler
+    /* .thumb_func 只作用于紧随其后的那一个标签：三个入口各写一次。
+     * 少了它，标签在符号表里就不是 F（Thumb 函数）而是 NOTYPE，
+     * binutils 2.4x 的 as 不再输出 $t/$a 映射符号，ld 于是无从判断
+     * 这条分支是 ARM 还是 Thumb，直接报 Unknown destination type。 */
     .thumb_func
 NMI_Handler:
+    .thumb_func
 DebugMon_Handler:
+    .thumb_func
 Default_Handler:
     b       Default_Handler
     .size   Default_Handler, . - Default_Handler

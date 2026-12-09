@@ -164,7 +164,13 @@ CFLAGS := $(ARCH_FLAGS) -g -O2 -ffreestanding -fno-common -nostdlib -nostartfile
           -DLFS_NO_MALLOC -DLFS_NO_ASSERT -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR \
           -DMDK_TRACE_ENABLE=1 -DMDK_TRACE_BACKEND_BUFF=1 -DMDK_TRACE_CPU_HZ=100000000u \
           $(ARK_BUS_FLAGS) -DARKRTOS_SIGN_KEY_LOCAL=1 $(ARK_AUTH_FLAGS) \
+          -Ulinux -Uunix \
           $(WIN_VA_DEF) $(EXTRA_CFLAGS)$(CPP_FLAGS) $(ARKVM_FLAGS)
+# -Ulinux -Uunix：本机 Loongson 8.3 工具链是为 Linux 目标预置的，它把 linux / unix
+# 当**预定义宏**带着（`gcc -dM -E - </dev/null` 就能看到），而 freestanding 内核构建
+# 里这两个宏没有任何用处，只会把标识符撞成数字——2026-12-09 实测
+# arkvm_amalgam.c 里一个 `arkvm_u32 linux = ...` 就这样编不过（arkvm 档整个构建失败）。
+# 卸载这两个宏不影响任何按 `__linux__` / `__unix__` 做的条件编译。
 # 汇编走预处理器（.S 的大写后缀已经打开了 cpp），所以板级宏在 .S 里也可见 ——
 # 按需缺页要按开关决定「refill 入口是否保存通用寄存器」，只能这样做。
 # 「默认关时体积与行为零变化」已经实测过：把构建时间戳固定（SOURCE_DATE_EPOCH），
