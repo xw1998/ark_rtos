@@ -134,8 +134,12 @@ def measure():
     impl = parse_impl(SRC)
 
     ref_nr = {}
+    alias = {}
     for name, nr in ref.items():
         ref_nr.setdefault(nr, name)
+        # 同一个号在头文件里可能有多个名字（81/84 这类别名），比对时任何一个
+        # 都算对上；否则 lxstat 会用「别名不是规范名」报一次假的不匹配。
+        alias.setdefault(nr, set()).add(_norm(name))
     # 同一号有多个名字时（fcntl/fcntl64 都指 25），优先用不带 64 的规范名
     for name, nr in sorted(ref.items(), key=lambda kv: len(kv[0])):
         if nr in ref_nr and _norm(ref_nr[nr]) == _norm(name):
@@ -152,7 +156,7 @@ def measure():
     # 号一样名字不一样，说明抄错了号：名字对不上但号在表里，是最难抓的一类
     renamed = []
     for nr in done:
-        if _norm(impl_nr[nr]) != _norm(ref_nr[nr]):
+        if _norm(impl_nr[nr]) not in alias.get(nr, set()):
             renamed.append((nr, ref_nr[nr], impl_nr[nr]))
 
     pct = 100.0 * len(done) / len(denom) if denom else 0.0

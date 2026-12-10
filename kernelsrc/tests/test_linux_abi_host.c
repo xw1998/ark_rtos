@@ -162,6 +162,16 @@ int main(void)
 #define T_NR_FCHDIR         (50u)
 #define T_NR_READLINKAT     (78u)
 #define T_NR_OPENAT2        (437u)
+/* T2c 批（2026-12-10）：内务族（刷盘 / 预读建议 / 分配 / 在核查询 / 挂起集）。 */
+#define T_NR_RENAMEAT2      (276u)
+#define T_NR_SYNC           (81u)
+#define T_NR_SYNCFS         (267u)
+#define T_NR_SYNC_FILE_RANGE (84u)
+#define T_NR_RT_SIGPENDING  (136u)
+#define T_NR_FALLOCATE      (47u)
+#define T_NR_READAHEAD      (213u)
+#define T_NR_FADVISE64      (223u)
+#define T_NR_MINCORE        (232u)
 #define T_PR_SET_DUMPABLE   (4u)
 #define T_PR_GET_DUMPABLE   (3u)
 #define T_PR_SET_NAME       (15u)
@@ -316,6 +326,7 @@ int main(void)
 #define T_EINVAL            (22)
 #define T_ENFILE            (23)
 #define T_EROFS             (30)
+#define T_EOPNOTSUPP       (95)
 #define T_EPIPE             (32)
 #define T_ENAMETOOLONG      (36)
 #define T_ERANGE            (34)
@@ -4047,6 +4058,156 @@ static void t_compat_t2b(t_ctx *c)
     }
 }
 
+
+/* 分组 8c：T2c —— 内务族（sync / syncfs / sync_file_range / readahead /
+ * fadvise64 / fallocate / mincore / rt_sigpending / renameat2）
+ *
+ * 这一组的判据是「只读卷 + 无 swap + 无 RTC」这三条事实下的**真实**答复，
+ * 不是「有号就回 0」：刷盘类必须真的没有脏页才算成功，fallocate 只要想改
+ * 长度就必须 -EROFS，mincore 报「在核」是因为本机根本没有换出通路。 */
+static void t_compat_t2c(t_ctx *c)
+{
+    int32  fd;
+    int32  dfd;
+    uint32 i;
+    int32  me;
+    uint32 m = 0u;
+
+    fresh(c);
+
+    /* ---- sync：RAM 卷没有脏页可刷 ---- */
+    (void)call(c, T_NR_SYNC, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "sync 在 RAM 卷上回 0");
+
+    /* ---- 真文件 fd 与目录 fd 各开一个 ---- */
+    g_stat_rc = 0;
+    g_stat_mode = 0u;
+    g_stat_size = 100u;
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_RDONLY, 0UL);
+    fd = (int32)c->ret;
+    ck(fd >= 3, "打开 /a.txt 拿到真 fd");
+    g_stat_mode = ARKRTOS_VFS_S_IFDIR;
+    u_put_str(T_PATH_OFF, "/dir");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_RDONLY, 0UL);
+    dfd = (int32)c->ret;
+    ck(dfd >= 3, "打开 /dir 拿到目录 fd");
+
+    /* ---- syncfs：fd 有效性 ---- */
+    (void)call(c, T_NR_SYNCFS, 99UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "syncfs 坏 fd -EBADF");
+    (void)call(c, T_NR_SYNCFS, (unsigned long)fd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "syncfs 真文件 fd 回 0");
+    (void)call(c, T_NR_SYNCFS, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "syncfs 控制台 fd 也认（本机只有一块卷）");
+
+    /* ---- sync_file_range：flags 只认 0x7 ---- */
+    (void)call(c, T_NR_SYNC_FILE_RANGE, 99UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "sync_file_range 坏 fd -EBADF");
+    (void)call(c, T_NR_SYNC_FILE_RANGE, (unsigned long)fd, 0UL, 4UL, 8UL);
+    ck_ret(c, -T_EINVAL, "sync_file_range 未知 flags -EINVAL");
+    (void)call(c, T_NR_SYNC_FILE_RANGE, (unsigned long)fd, 0UL, 4UL, 7UL);
+    ck_ret(c, 0, "sync_file_range 合法 flags 回 0");
+
+    /* ---- readahead ---- */
+    (void)call(c, T_NR_READAHEAD, 99UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "readahead 坏 fd -EBADF");
+    (void)call(c, T_NR_READAHEAD, (unsigned long)dfd, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EISDIR, "readahead 目录 fd -EISDIR");
+    (void)call(c, T_NR_READAHEAD, (unsigned long)fd, 0UL, 64UL, 0UL);
+    ck_ret(c, 0, "readahead 真文件回 0");
+
+    /* ---- fadvise64：advice 0..5 ---- */
+    (void)call(c, T_NR_FADVISE64, 99UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "fadvise64 坏 fd -EBADF");
+    (void)call(c, T_NR_FADVISE64, (unsigned long)fd, 0UL, 0UL, 6UL);
+    ck_ret(c, -T_EINVAL, "fadvise64 advice 越界 -EINVAL");
+    (void)call(c, T_NR_FADVISE64, (unsigned long)fd, 0UL, 0UL, 4UL);
+    ck_ret(c, 0, "fadvise64 DONTNEED 回 0（不丢页是合法实现）");
+
+    /* ---- fallocate：只读卷上一切合法请求都是 -EROFS ---- */
+    (void)call(c, T_NR_FALLOCATE, 99UL, 0UL, 0UL, 4096UL);
+    ck_ret(c, -T_EBADF, "fallocate 坏 fd -EBADF");
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0x40UL, 0UL, 4096UL);
+    ck_ret(c, -T_EOPNOTSUPP, "fallocate 未知 mode 位 -EOPNOTSUPP");
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0x02UL, 0UL, 4096UL);
+    ck_ret(c, -T_EOPNOTSUPP, "PUNCH_HOLE 缺 KEEP_SIZE -EOPNOTSUPP");
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "fallocate len=0 -EINVAL");
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0UL, 0UL, 4096UL);
+    ck_ret(c, -T_EROFS, "fallocate mode=0 想扩长度 -EROFS（只读卷）");
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0x03UL, 0UL, 4096UL);
+    ck_ret(c, -T_EROFS, "PUNCH_HOLE|KEEP_SIZE 也 -EROFS");
+
+    /* ---- mincore：窗口内逐页报「在核」 ---- */
+    (void)call(c, T_NR_MINCORE, U_BASE + 1UL, 0x1000UL, u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "mincore 非页对齐 -EINVAL");
+    (void)call(c, T_NR_MINCORE, U_BASE, 0UL, u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "mincore 长度 0 -EINVAL");
+    (void)call(c, T_NR_MINCORE, U_BASE, 0x1000UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "mincore vec 空指针 -EFAULT");
+    (void)call(c, T_NR_MINCORE, 0x1000UL, 0x1000UL, u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, -T_ENOMEM, "mincore 窗口外 -ENOMEM");
+    for(i = 0u; i < 4u; i++)
+    {
+        g_user[T_DATA_OFF + i] = 0x5Au;
+    }
+    (void)call(c, T_NR_MINCORE, U_BASE, 3UL * 0x1000UL, u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, 0, "mincore 三页窗口内回 0");
+    ck(g_user[T_DATA_OFF] == 1u && g_user[T_DATA_OFF + 1u] == 1u &&
+       g_user[T_DATA_OFF + 2u] == 1u,
+       "mincore 三页都报 bit0=1（在核）");
+    ck_u((unsigned long)g_user[T_DATA_OFF + 3u], 0x5Au,
+         "mincore 不越过 vec 的页数写");
+    /* 33 页 = 两轮分块：第一轮写满 32 字节，第二轮补最后 1 字节。 */
+    (void)call(c, T_NR_MINCORE, U_BASE, 33UL * 0x1000UL,
+               u_ptr(T_DATA_OFF + 0x100u), 0UL);
+    ck_ret(c, 0, "mincore 33 页分两块都写成功");
+    ck(g_user[T_DATA_OFF + 0x100u + 32u] == 1u, "mincore 第二块第一字节也是 1");
+    /* 第一块就写不进：vec 落在用户缓冲末尾 8 字节。 */
+    (void)call(c, T_NR_MINCORE, U_BASE, 33UL * 0x1000UL,
+               u_ptr((uint32)U_SIZE - 8u), 0UL);
+    ck_ret(c, -T_EFAULT, "mincore vec 末端越界 -EFAULT");
+
+    /* ---- rt_sigpending：pending ∩ blocked ---- */
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    me = (int32)c->ret;
+    (void)call(c, T_NR_RT_SIGPENDING, u_ptr(T_DATA_OFF), 4UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "rt_sigpending sigsetsize 4 -EINVAL");
+    (void)call(c, T_NR_RT_SIGPENDING, 0UL, 8UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "rt_sigpending 空指针 -EFAULT");
+    u_put32(T_SET_OFF, 0x00000200u);        /* SIGUSR1 = 10 → bit9 */
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T_SET_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "屏蔽 SIGUSR1");
+    (void)call(c, T_NR_KILL, (unsigned long)me, 10UL, 0UL, 0UL);
+    ck_ret(c, 0, "给自己投一个被屏蔽的 SIGUSR1");
+    (void)call(c, T_NR_RT_SIGPENDING, u_ptr(T_DATA_OFF), 8UL, 0UL, 0UL);
+    ck_ret(c, 0, "rt_sigpending 回 0");
+    m = u_get32(T_DATA_OFF);
+    ck_u((unsigned long)m, 0x200u, "rt_sigpending 只报被屏蔽且挂起的那一位");
+
+    /* ---- renameat2：flags 只认 0 ---- */
+    u_put_str(T_PATH_OFF, "/a.txt");
+    u_put_str(T_PATH_OFF + 128u, "/b.txt");
+    (void)call5(c, T_NR_RENAMEAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+                99UL, u_ptr(T_PATH_OFF + 128u), 1UL);
+    ck_ret(c, -T_EINVAL, "renameat2 未知 flags -EINVAL");
+    /* 绝对路径不看 dirfd，所以坏 newdirfd 要用**相对**新路径才走到解析层。 */
+    u_put_str(T_PATH_OFF + 128u, "b.txt");
+    (void)call5(c, T_NR_RENAMEAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+                99UL, u_ptr(T_PATH_OFF + 128u), 0UL);
+    ck_ret(c, -T_EBADF, "renameat2 坏 newdirfd -EBADF");
+    u_put_str(T_PATH_OFF, "");
+    (void)call5(c, T_NR_RENAMEAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+                (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF + 128u), 0UL);
+    ck_ret(c, -T_ENOENT, "renameat2 空旧路径 -ENOENT");
+
+    /* 夹具还原：本组把 g_stat_mode 改成过目录，后面的用例会复用它。 */
+    g_stat_mode = 0u;
+}
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 /* 分组 9：mprotect / brk / mmap / munmap */
@@ -11894,6 +12055,7 @@ int main(void)
     t_compat_t1(&c);
     t_compat_t2(&c);
     t_compat_t2b(&c);
+    t_compat_t2c(&c);
     t_mem(&c);
     t_signal(&c);
     t_execve(&c);

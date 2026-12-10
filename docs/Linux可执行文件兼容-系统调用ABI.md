@@ -37,7 +37,7 @@ PLV3 空间并跳 `e_entry`（见 [MMU进程模型与ELF装载.md](MMU进程模�
 
 **「静态程序能跑」≠「支持 Linux」。** 第 3 节列的是明确不支持项，一条不含糊。
 
-## 1 支持的系统调用（`lx_dispatch()` 里 **142 个不同的号**（143 个 `case` 标签，`exit_group`、`fsync`/`fdatasync`、`clock_settime`/`clock_settime64` 各共用一个标签），其中下表按号逐个写 **72 个**；另有 2026-12-10 的 T1 批 12 个号（`clock_getres`/`clock_getres_time64`/`getgroups`/`getrlimit`/`setrlimit`/`getppid`/`getgid`/`getegid`/`sysinfo`/`prlimit64`/`membarrier`/`statx`）与 T2a 批 13 个号（`fsync`/`fdatasync`/`clock_settime`/`clock_settime64`/`times`/`setpgid`/`getpgid`/`getsid`/`setsid`/`getrusage`/`prctl`/`close_range`/`faccessat2`）与 T2b 批 5 个号（`getcwd`/`chdir`/`fchdir`/`readlinkat`/`openat2`，引入 per-proc 当前目录与相对路径归一）只有号表与宿主断言（LA64 与 ARM 两套布局各一份），没有 QEMU 夹具；号表覆盖率记分板见 `docs/Linux二进制100%兼容-口径与路线图.md`；socket 13 个号与 `pselect6`/`clone`/`wait4`/`futex` 等按档特性写在 §8 各节。下表里 **19 个只有号表与宿主断言**（`pread64`、`lseek`、`ioctl`、`madvise`、`getrandom`、`readv`、`writev`、`mkdirat`、`unlinkat`、`renameat`、`truncate`、`ftruncate`、`faccessat`、`getdents64`、`newfstatat`、`fstat`、`umask`、`nanosleep`、`clock_nanosleep`），其余 53 个有 QEMU 串口夹具读数）
+## 1 支持的系统调用（`lx_dispatch()` 里 **151 个不同的号**（152 个 `case` 标签，`exit_group`、`fsync`/`fdatasync`、`clock_settime`/`clock_settime64` 各共用一个标签），其中下表按号逐个写 **72 个**；另有 2026-12-10 的 T1 批 12 个号（`clock_getres`/`clock_getres_time64`/`getgroups`/`getrlimit`/`setrlimit`/`getppid`/`getgid`/`getegid`/`sysinfo`/`prlimit64`/`membarrier`/`statx`）与 T2a 批 13 个号（`fsync`/`fdatasync`/`clock_settime`/`clock_settime64`/`times`/`setpgid`/`getpgid`/`getsid`/`setsid`/`getrusage`/`prctl`/`close_range`/`faccessat2`）与 T2b 批 5 个号（`getcwd`/`chdir`/`fchdir`/`readlinkat`/`openat2`，引入 per-proc 当前目录与相对路径归一）与 T2c 批 9 个号（`sync`/`syncfs`/`sync_file_range`/`readahead`/`fadvise64`/`fallocate`/`mincore`/`rt_sigpending`/`renameat2`，只读卷与无 swap 下的兑现口径见 §3.1）只有号表与宿主断言（LA64 与 ARM 两套布局各一份），没有 QEMU 夹具；号表覆盖率记分板见 `docs/Linux二进制100%兼容-口径与路线图.md`；socket 13 个号与 `pselect6`/`clone`/`wait4`/`futex` 等按档特性写在 §8 各节。下表里 **19 个只有号表与宿主断言**（`pread64`、`lseek`、`ioctl`、`madvise`、`getrandom`、`readv`、`writev`、`mkdirat`、`unlinkat`、`renameat`、`truncate`、`ftruncate`、`faccessat`、`getdents64`、`newfstatat`、`fstat`、`umask`、`nanosleep`、`clock_nanosleep`），其余 53 个有 QEMU 串口夹具读数）
 
 编号取 `asm-generic`（LoongArch / RISC-V / ARM64 共用这一套）：
 
@@ -315,6 +315,47 @@ T2b 引入 per-proc 当前目录 `cwd`（初值 `/`）与唯一的相对路径�
 **明确不做**：`symlinkat`/`linkat`/`mknodat` —— VFS 里没有符号链接、硬链接、
 设备节点这些对象，做不出能兑现的语义，登记为不支持而不是假装成功。
 
+
+### 3.1 T2c 内务/数据号：只读卷与无 swap 下的兑现口径
+
+T2c 批 9 个号（`sync` 81 / `syncfs` 267 / `sync_file_range` 84 / `readahead`
+213 / `fadvise64` 223 / `fallocate` 47 / `mincore` 232 / `rt_sigpending` 136 /
+`renameat2` 276）的共同前提是三条硬事实：**用户态卷只读**、**本机无 swap**、
+**本机无 RTC**。口径由这三条推出来，不是逐号凑返回值：
+
+- `sync`(81) / `syncfs`(267)：没有任何脏页能落盘（写面全部 `-EROFS`，文件映射
+  档的写回也是立即写），调用本身是空操作，回 **0**；`syncfs` 只校验 fd 是打开
+  的文件/控制台，坏 fd `-EBADF`。
+- `sync_file_range`(84)：`flags` 只认 `WAIT_BEFORE|WRITE|WAIT_AFTER`(0x7)，越界
+  `-EINVAL`；合法即 **0**（没有可等待的写回队列）。
+- `readahead`(213) / `fadvise64`(223)：纯建议、无返回值语义。`readahead` 坏 fd
+  `-EBADF`、目录 fd `-EISDIR`、其余 **0**；`fadvise64` 的 `advice` 只认
+  0..5，`POSIX_FADV_NOREUSE`(6) 及更大值 `-EINVAL`，合法 **0**。两者都不改任何
+  状态——写「预读命中」或「丢弃缓存」都是假读数。
+- `fallocate`(47)：只读卷上没有任何一次 `fallocate` 能兑现，**合法请求一律
+  `-EROFS`**。判序对齐 Linux：`mode` 位不在白名单（`0x01|0x02|0x10|0x08|0x20`
+  之外）回 `-EOPNOTSUPP`（不是 `EINVAL`）；`PUNCH_HOLE`(0x02) 缺
+  `KEEP_SIZE`(0x01) 也回 `-EOPNOTSUPP`；`len <= 0` 才 `-EINVAL`；坏 fd 先
+  `-EBADF`。`mode == 0` 且参数合法时同样 `-EROFS`——不允许「零长度申请成功」
+  这种自欺。
+- `mincore`(232)：报「在核」是**事实**而非占位——无 swap，窗口内每页都在物理
+  内存，故窗口内 `vec[i] = 1`、窗口外 `-ENOMEM`。检查顺序：页对齐 `-EINVAL`、
+  `len == 0` `-EINVAL`、`vec` 为空 `-EFAULT`、窗口越界 `-ENOMEM`。写 `vec` 按
+  **32 字节分块**走 `arkrtos_copy_to_user()`，避免给调用方一个「长度可任意大」
+  的隐式上限，也保证 `vec` 末端越界回 `-EFAULT` 而不是写穿。
+- `rt_sigpending`(136)：`s_sig_pending & s_sig_blocked & 0x7FFFFFFF`，对齐 Linux
+  `do_sigpending`（未屏蔽的待决信号不算 pending）。`setsize != 8` 回 `-EINVAL`，
+  空指针 `-EFAULT`。
+- `renameat2`(276)：`flags` 只认 **0**；`RENAME_NOREPLACE`/`EXCHANGE`/
+  `WHITEOUT` 所需的「原子不覆盖」「互换」「白障」在 VFS 层没有对应对象，如实回
+  `-EINVAL` 而不是退化成 `rename`。其余路径检查（dirfd、相对路径归一、目标
+  存在）全部转 `lx_renameat()`。
+
+**明确欠账（不登记为支持）**：墙钟类号（`clock_gettime` 的 `CLOCK_REALTIME` 变体、
+`gettimeofday`、`time`、`clock_settime` 的 `REALTIME` 子分支）在无 RTC 的板子上
+兑现不了真实时间，只登记为实现范围外；`ftruncate`/`openat(O_CREAT|O_TRUNC)` 在
+只读卷上到不了成功路径（§1.3）。这几条不是本批留下的空号，而是需要硬件或写卷
+才能兑现的项。
 
 | 项 | 现状 | 为什么 |
 |---|---|---|

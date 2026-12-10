@@ -169,6 +169,29 @@
 #define LX_SYS_READLINKAT            (78u)   /* readlinkat(dirfd, path, buf, size) */
 #define LX_SYS_OPENAT2               (437u)  /* openat2(dirfd, path, how, size) */
 
+/* T2c（2026-12-10）：数据通路与内务族。挑的都是真实静态二进制（busybox /
+ * coreutils / 自研探针）会调、而本层此前一律 -ENOSYS 的号。返回值口径由三条
+ * 事实决定 —— 文件系统只读、内存没有 swap、没有墙钟 —— 不是「找不到实现就
+ * 先回 0」：
+ *   - sync / syncfs / sync_file_range：RAM 卷里没有脏页可刷，成功 0 是如实
+ *     答复（Linux 在无脏页时同样回 0）；
+ *   - fallocate：要改长度就必须写，只读卷上一律 -EROFS；非法 mode 先判
+ *     -EOPNOTSUPP（与 Linux 的判序一致）；
+ *   - readahead / fadvise64：纯建议，本层不预读也不丢页，参数照验；
+ *   - mincore：窗口内的页都在物理内存里（本机没有 swap），逐页报「在核」；
+ *   - renameat2：flags 只认 0，其余 -EINVAL，合法时落回 renameat 那条路。
+ * 墙钟类（gettimeofday / clock_settime）不在这一批：没有 RTC 就没有真实时间
+ * 可给，登记为欠账，不拿开机时长冒充。 */
+#define LX_SYS_RENAMEAT2            (276u)  /* renameat2(oldfd, old, newfd, new, flags) */
+#define LX_SYS_SYNC                 (81u)   /* sync() */
+#define LX_SYS_SYNCFS               (267u)  /* syncfs(fd) */
+#define LX_SYS_SYNC_FILE_RANGE      (84u)   /* sync_file_range(fd, off, nbytes, flags) */
+#define LX_SYS_RT_SIGPENDING        (136u)  /* rt_sigpending(set, sigsetsize) */
+#define LX_SYS_FALLOCATE            (47u)   /* fallocate(fd, mode, off, len) */
+#define LX_SYS_READAHEAD            (213u)  /* readahead(fd, off, count) */
+#define LX_SYS_FADVISE64            (223u)  /* fadvise64(fd, off, len, advice) */
+#define LX_SYS_MINCORE              (232u)  /* mincore(addr, length, vec) */
+
 /* 文件元数据与目录语义（B5，2026-11-30）。asm-generic 号；ARM EABI 的号
  * 在 s_arm_nr[] 里映射到这些规范号（参数格不同的走 40xx 私有伪号）。 */
 #define LX_SYS_MKDIRAT              (34u)   /* mkdirat(dirfd, path, mode) */
@@ -9834,6 +9857,224 @@ static int32 lx_readlinkat(void *p_ctx)
         return -LX_ENOENT;
     }
     return -LX_EINVAL;              /* VFS 里没有 symlink 这种对象 */
+
+}
+
+/* ------------------------------------------------------------ T2c 内务族 */
+
+/* 0..2 三个标准流没有别名时是控制台本身：合法 fd，但没有 s_fd 槽位。
+ * 返回 -1 = 不是有效 fd，LX_FD_NOSLOT = 控制台，>= 0 = s_fd 下标。 */
+#define LX_FD_NOSLOT                (-2)
+
+static int32 lx_fd_slot_or_console(int32 fd)
+{
+    int32 idx;
+
+    if((fd >= 0) && (fd <= 2))
+    {
+        idx = lx_std_slot(fd);
+        return (idx < 0) ? (int32)LX_FD_NOSLOT : idx;
+    }
+    return lx_fd_find(fd);
+}
+
+/* sync(81)：RAM 卷没有回写队列，sync 没有事可做。 */
+static int32 lx_sync(void *p_ctx)
+{
+    (void)p_ctx;
+    return 0;
+}
+
+/* syncfs(267)：fd 决定的是「哪个文件系统」，本层只有一块 RAM 卷。 */
+static int32 lx_syncfs(void *p_ctx)
+{
+    int32 idx = lx_fd_slot_or_console((int32)ARKRTOS_SVC_ARG(p_ctx, 0u));
+
+    if(idx == -1)
+    {
+        return -LX_EBADF;
+    }
+    return 0;
+}
+
+/* sync_file_range(84)：flags 只认 WAIT_BEFORE/WRITE/WAIT_AFTER 三位。
+ * 本层没有回写队列，three 位全是「建议」，合法就回 0。 */
+static int32 lx_sync_file_range(void *p_ctx)
+{
+    int32  idx   = lx_fd_slot_or_console((int32)ARKRTOS_SVC_ARG(p_ctx, 0u));
+    uint32 flags = (uint32)ARKRTOS_SVC_ARG(p_ctx, 3u);
+
+    if(idx == -1)
+    {
+        return -LX_EBADF;
+    }
+    if((flags & ~(uint32)0x7u) != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    return 0;
+}
+
+/* readahead(213)：预读是建议，本层按需在 VFS 里取页，没有可预读的窗口。 */
+static int32 lx_readahead(void *p_ctx)
+{
+    int32 idx = lx_fd_slot_or_console((int32)ARKRTOS_SVC_ARG(p_ctx, 0u));
+
+    if(idx == -1)
+    {
+        return -LX_EBADF;
+    }
+    if((idx >= 0) && (s_fd[idx].kind == LX_FD_DIR))
+    {
+        return -LX_EISDIR;
+    }
+    return 0;
+}
+
+/* fadvise64(223)：advice 只认 0..5（NORMAL/RANDOM/SEQUENTIAL/WILLNEED/
+ * DONTNEED/NOREUSE）。本层不因为 advice 丢页：DONTNEED 在 Linux 上也只是
+ * 「可以丢」，不丢是合法实现。 */
+static int32 lx_fadvise64(void *p_ctx)
+{
+    int32  idx    = lx_fd_slot_or_console((int32)ARKRTOS_SVC_ARG(p_ctx, 0u));
+    uint32 advice = (uint32)ARKRTOS_SVC_ARG(p_ctx, 3u);
+
+    if(idx == -1)
+    {
+        return -LX_EBADF;
+    }
+    if(advice > 5u)
+    {
+        return -LX_EINVAL;
+    }
+    return 0;
+}
+
+/* fallocate(47)：只读卷上没有一次 fallocate 能兑现，所以合法参数也回
+ * -EROFS —— 这和 Linux 在只读挂载上给的 errno 一模一样。非法 mode 按 Linux
+ * 的判序先回 -EOPNOTSUPP（不是 EINVAL：Linux 对不认识的 FL_* 位用的是
+ * EOPNOTSUPP）。len == 0 与负偏移一律 -EINVAL。 */
+static int32 lx_fallocate(void *p_ctx)
+{
+    int32  idx   = lx_fd_slot_or_console((int32)ARKRTOS_SVC_ARG(p_ctx, 0u));
+    uint32 mode  = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    long   off   = (long)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    long   len   = (long)ARKRTOS_SVC_ARG(p_ctx, 3u);
+
+    if(idx == -1)
+    {
+        return -LX_EBADF;
+    }
+    /* Live 位：KEEP_SIZE 0x01 / PUNCH_HOLE 0x02 / COLLAPSE_RANGE 0x08 /
+     * ZERO_RANGE 0x10 / INSERT_RANGE 0x20。其余位 Linux 回 -EOPNOTSUPP。 */
+    if((mode & ~(uint32)0x3Bu) != 0u)
+    {
+        return -LX_EOPNOTSUPP;
+    }
+    /* PUNCH_HOLE 必须与 KEEP_SIZE 同用（Linux 硬要求）。 */
+    if(((mode & 0x02u) != 0u) && ((mode & 0x01u) == 0u))
+    {
+        return -LX_EOPNOTSUPP;
+    }
+    if((off < 0) || (len <= 0))
+    {
+        return -LX_EINVAL;
+    }
+    return -LX_EROFS;
+}
+
+/* LX_MINCORE_CHUNK：一次写给用户的 vec 字节数。分块是为了「任意大的
+ * length 都能做」，而不是给调用方一个随长度变化的上限。 */
+#define LX_MINCORE_CHUNK            (32u)
+
+/* mincore(232)：窗口内的页都在物理内存里（本机没有 swap），逐页回
+ * bit0=1。vec 的其它位（后续 Linux 加的加密位）如实写 0。 */
+static int32 lx_mincore(void *p_ctx)
+{
+    unsigned long addr = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long len  = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    unsigned long uvec = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    unsigned long win_base = (unsigned long)ARKRTOS_ELF_WINDOW_BASE;
+    unsigned long win_end  = win_base + (uint32)ARKRTOS_ELF_WINDOW_SIZE;
+    uint8  vec[LX_MINCORE_CHUNK];
+    uint32 pages;
+    uint32 done = 0u;
+
+    if((addr & 0xFFFu) != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    if(len == 0u)
+    {
+        return -LX_EINVAL;
+    }
+    if(uvec == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    /* 减法写法：len 很大时加法会回绕。 */
+    if((addr < win_base) || (len > (win_end - addr)))
+    {
+        return -LX_ENOMEM;
+    }
+    pages = (uint32)((len + 0xFFFu) >> 12);
+    while(done < pages)
+    {
+        uint32 n = pages - done;
+        uint32 i;
+
+        if(n > (uint32)LX_MINCORE_CHUNK)
+        {
+            n = (uint32)LX_MINCORE_CHUNK;
+        }
+        for(i = 0u; i < n; i++)
+        {
+            vec[i] = 1u;
+        }
+        if(arkrtos_copy_to_user((void *)(unsigned long)(uvec + done), vec, n) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        done += n;
+    }
+    return 0;
+}
+
+/* rt_sigpending(136)：Linux 的 do_sigpending 交的是 pending ∩ blocked
+ * （同步信号还没被处理掉的那部分），这里同义。sigset 长度只认 8。 */
+static int32 lx_rt_sigpending(void *p_ctx)
+{
+    unsigned long u_set = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32 setsz = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    unsigned long v;
+
+    if(setsz != (uint32)LX_SIGSET_BYTES)
+    {
+        return -LX_EINVAL;
+    }
+    if(u_set == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    v = (unsigned long)(s_sig_pending & s_sig_blocked & 0x7FFFFFFFu);
+    if(arkrtos_copy_to_user((void *)(unsigned long)u_set, &v,
+                            (uint32)sizeof(v)) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    return 0;
+}
+
+/* renameat2(276)：只有 flags == 0 这一档能如实兑现（RENAME_NOREPLACE /
+ * EXCHANGE / WHITEOUT 本层的 VFS 都没有），其余 -EINVAL，与 Linux 对
+ * 「不支持的 flag」的答复一致。 */
+static int32 lx_renameat2(void *p_ctx)
+{
+    if(ARKRTOS_SVC_ARG(p_ctx, 4u) != 0ul)
+    {
+        return -LX_EINVAL;
+    }
+    return lx_renameat(p_ctx);
 }
 
 /* ---------------- utimensat ---------------- */
@@ -14663,6 +14904,33 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         break;
     case LX_SYS_READLINKAT:
         rc = lx_readlinkat(p_svc_ctx);
+        break;
+    case LX_SYS_RENAMEAT2:
+        rc = lx_renameat2(p_svc_ctx);
+        break;
+    case LX_SYS_SYNC:
+        rc = lx_sync(p_svc_ctx);
+        break;
+    case LX_SYS_SYNCFS:
+        rc = lx_syncfs(p_svc_ctx);
+        break;
+    case LX_SYS_SYNC_FILE_RANGE:
+        rc = lx_sync_file_range(p_svc_ctx);
+        break;
+    case LX_SYS_RT_SIGPENDING:
+        rc = lx_rt_sigpending(p_svc_ctx);
+        break;
+    case LX_SYS_FALLOCATE:
+        rc = lx_fallocate(p_svc_ctx);
+        break;
+    case LX_SYS_READAHEAD:
+        rc = lx_readahead(p_svc_ctx);
+        break;
+    case LX_SYS_FADVISE64:
+        rc = lx_fadvise64(p_svc_ctx);
+        break;
+    case LX_SYS_MINCORE:
+        rc = lx_mincore(p_svc_ctx);
         break;
     case LX_SYS_OPENAT2:
         rc = lx_openat2(p_svc_ctx);

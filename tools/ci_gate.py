@@ -3052,17 +3052,17 @@ def check_linux_abi_cov():
     implemented/total 与欠账清单。下限写死在这里且**只许上提**：号表覆盖率是可
     以偷偷下降的（改实现时顺手删一条没人发现），行覆盖率抓不到这种下降。
 
-    阈值 35 是 2026-12-10 T2b 批之后的读数（116/327 = 35.47%）往下留的一点余量；
+    阈值 38 是 2026-12-10 T2c 批之后的读数（125/327 = 38.23%）往下留的一点余量；
     再往后每批做完只许继续抬高，不允许为了让门禁过而降下来。
     """
     r = _run_check([sys.executable, os.path.join("tools", "linux_abi_coverage.py"),
-                    "--check", "35"])
+                    "--check", "38"])
     txt = ((r.stdout or "") + (r.stderr or "")).strip()
     head = [ln.strip() for ln in txt.splitlines()
             if ln.strip().startswith(("implemented", "coverage"))]
     if r.returncode == 0 and "LINUX-ABI-COVERAGE OK" in txt:
         ok("linux-abi-cov",
-           "asm-generic number table: %s >= 35%% floor (floor only goes up); "
+           "asm-generic number table: %s >= 38%% floor (floor only goes up); "
            "see docs/Linux二进制100%%兼容-口径与路线图.md"
            % (" ".join(x.replace("  ", " ") for x in head)))
     else:
