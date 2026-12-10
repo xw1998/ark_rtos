@@ -1,0 +1,98 @@
+# ark_tcp integration (a second TCP/IP stack)
+
+**[简体中文](ark_tcp协议栈接入.md) | English([ark_tcp协议栈接入.en.md](ark_tcp协议栈接入.en.md))**
+
+This is a condensed English edition. The Chinese page is normative and carries
+the numbers and the judgements; no new claims or readings are added here.
+
+## 1. What it is
+
+[ark_tcp](https://gitee.com/xw19981010/ark_tcp) is vendored into
+`kernelsrc/components/ark_tcp/` as a **second** TCP/IP stack, side by side with
+the existing lwIP port. Both sit on the same NIC contract
+(`kernelsrc/include/arkrtos_net_dev.h`); both default to off; they are selected
+by their own switches and must not be enabled together on one board.
+
+| | lwIP (`ARKRTOS_USE_LWIP`) | ark_tcp (`ARKRTOS_USE_ARK_TCP`) |
+|---|---|---|
+| Source | upstream lwIP + this repo's netif layer | in-repo stack, whole `src/` vendored |
+| Glue | `components/lwip/port/lwip_netif_link.c` | `components/ark_tcp/arkrtcp_glue.c` |
+| Default | off | off |
+| Evidence | QEMU virtio pcap gate passes | host full-stack self-test passes; **no QEMU/board run yet** |
+
+## 2. How to enable
+
+`config/kconfig/Kconfig.features` gets a menu with four symbols:
+`ARKRTOS_USE_ARK_TCP` (default n), `ARKRTOS_ARK_TCP_SHELL` (default y),
+`ARKRTOS_ARK_TCP_TICK_MS` (default 1, range 1..50),
+`ARKRTOS_ARK_TCP_PRIO` (default 8). `arkrtos_features.h` carries `#ifndef`
+defaults so an old project without a regenerated autoconf still compiles.
+After editing Kconfig, regenerate `kernelsrc/include/arkrtos_autoconf.h` with
+`tools/kconfig/genconfig.py`, or the `config-generated` check goes red.
+
+## 3. Layout
+
+* `include/` (68 headers), `src/` (75 sources), `port/arktcp_port_arkrtos.c`,
+  `LICENSE`, `VENDOR.md` — **owned by the ark_tcp repo**, only ever written by
+  `tools/sync_ark_tcp.py`.
+* `arkrtos_arktcp.h`, `arkrtcp_glue.c`, `arkrtos_arktcp.c` — **owned by this
+  repo** and exempted in the sync script's `KERNEL_OWNED` set; without that
+  exemption `--apply` deletes them as "removed upstream" (this happened once).
+* `kernelsrc/tests/test_arktcp_host.c` + `tools/arktcp_gate.py` — host gate.
+
+Copy instead of submodule, for the same reason as ark_vm: `VENDOR.md` records the
+source commit and `--check` is the only drift criterion.
+
+## 4. Pumping model
+
+One context, one task. `arkrtos_arktcp_poll()` drains up to
+`ARKRTOS_ARK_TCP_POLL_BUDGET` (16) frames from the NIC, copies each into an
+ark_tcp pbuf and calls `arktcp_netif_input()`, then `arktcp_poll()` and
+`arktcp_tmr()`. Outbound, `linkoutput` flattens the pbuf chain and calls
+`arkrtos_net_dev_tx()`; returning `OK` means the driver consumed the frame (this
+layer frees it), returning `ERR_MEM`/`WOULDBLOCK`/`IF` means **do not free** — the
+stack's tx queue retries it.
+
+## 5. Pitfalls found
+
+* **`arktcp_pbuf_alloc_ram()` then `append()` copies zero bytes.**
+  `alloc_ram(len)` already sets `tot_len/len/size = len`, so `space == 0` and
+  `append()` returns success having copied nothing — the buffer holds junk while
+  packet counters look fine. Receive paths must use `arktcp_pbuf_copy_to(p, 0,
+  buf, len)`; send paths use `arktcp_pbuf_totlen()` +
+  `arktcp_pbuf_copy_partial()`. Two upstream test files
+  (`test/test_netif_extra.c`, `test/test_ppp.c`) have the same misuse and count
+  only packets, so they never noticed; that is still an open item in the ark_tcp
+  repo.
+* **`arktcp_http.c` was missing `#include "arktcp_dns.h"`.** GCC 14+ turns the
+  implicit declaration into a hard error; fixed in the source repo and pushed.
+* **IP header checksum assertion**: the sum over all 20 header bytes including
+  the checksum field must be zero; reading the field itself and expecting 0 is
+  wrong.
+
+## 6. Host gate readings
+
+`tools/arktcp_gate.py` (checks `arktcp-host` and `arktcp-sync` in `ci_gate.py`)
+links the **real stack** against a **fake NIC** and runs 47 assertions: init
+failure/-1 and idempotence, ARP reply fields, ICMP echo reply with both checksums,
+UDP bind + callback reply, TCP listen + SYN → SYN|ACK with `ack = seq + 1`, and
+two drop cases (non-IP ethertype, echo addressed to somebody else — judged on "no
+echo reply", because `ARKTCP_CFG_IP_FORWARD` defaults to 1 and forwarding a packet
+legitimately emits an ARP request). Plus `OFF IS OFF`: with
+`-DARKRTOS_USE_ARK_TCP=0` both glue translation units must compile to empty
+objects (verified with `nm`).
+
+Not covered: a real NIC, timing, whether the board Makefile compiles these two
+units, and two stacks on one board.
+
+## 7. Open items
+
+* QEMU board tier: `board/qemu_loongarch64/drvnet.c` is guarded by
+  `ARKRTOS_USE_NET_VIRTIO`, which forces lwIP on; enabling ark_tcp there needs a
+  guard change plus a demo and a pcap criterion.
+* Mutual exclusion of the two stacks on one board (`#error` or Kconfig
+  `depends`).
+* No board (L3) reading.
+* ark_vm drift: the in-kernel copy is 0.2.2 (52 instructions) while the
+  `ark_vm` repo HEAD only has 0.1.0 and the 0.2.2 commit no longer exists there —
+  **do not run `sync_arkvm.py --apply`**, it would downgrade.

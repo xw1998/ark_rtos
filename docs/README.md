@@ -19,6 +19,8 @@
 | Read the socket/select compatibility page in English | [socket与select兼容层.en.md](socket与select兼容层.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
 | 想知道网络协议栈怎么接进来、现在能验证到什么 | [lwIP协议栈接入.md](lwIP协议栈接入.md)（lwIP 2.1.3 端口层、回环网卡、socket 底座、未接真实以太网的边界） |
 | Read the lwIP integration page in English | [lwIP协议栈接入.en.md](lwIP协议栈接入.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
+| 想知道**第二个 TCP/IP 栈**怎么接进来、宿主演了什么、还差哪些板级证据 | [ark_tcp协议栈接入.md](ark_tcp协议栈接入.md)（vendored 148 文件 + 三件内核自有、四个 Kconfig 符号缺省关、单上下文泵浦与 `linkoutput` 所有权、`append` 拷 0 字节与隐式声明两个真坑、宿主 47 条断言与 `OFF IS OFF`、QEMU/真板/两栈互斥欠账，附 ark_vm 0.1.0/0.2.2 漂移禁令） |
+| Read the ark_tcp integration page in English | [ark_tcp协议栈接入.en.md](ark_tcp协议栈接入.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
 | 搞懂 MPU 怎么隔离 App、越权会怎样 | [内存保护与App越权验证.md](内存保护与App越权验证.md)（逐任务 region 配置 + APP_BAD 越权验证） |
 | 用英文读同一份内存保护说明 | [内存保护与App越权验证.en.md](内存保护与App越权验证.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
 | 带 MMU 的平台上想**像 Linux 那样直接执行可执行文件**（`exec /mnt/ram/hello a b` 或直接敲路径） | [MMU进程模型与ELF装载.md](MMU进程模型与ELF装载.md)（ELF64/ELF32 两遍法装载、`sp→argc` 入口约定、与 PLV3 探针抢同一页的取舍、**M1 只到「文件即程序」不是「进程」**、软定时器栈装不下陷阱帧的完整根因、RV32 无 MMU 档的 PMP 窗口装载（§9）、M2 欠账表） |

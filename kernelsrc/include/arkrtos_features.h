@@ -1397,6 +1397,29 @@
 #define ARKRTOS_USE_LWIP                1
 #endif
 
+/* ark_tcp 协议栈（components/ark_tcp，从 ark_tcp 仓库复制式同步）。
+ *
+ * 和 ARKRTOS_USE_LWIP 是并列的两套协议栈，不是一层包一层：ark_tcp 自己
+ * 有 netif / pbuf / ARP / IP / TCP，接入点在 components/ark_tcp/
+ * arkrtos_arktcp.{h,c}（net 任务 + `net` 命令）与 arkrtcp_glue.c（泵浦）。
+ * 两者可以同时开，但同一个板子只该有一个 net 任务在泵帧——那是板级
+ * 配置的事，这里不做互斥（宿主门禁恰恰要两个档分别跑）。
+ *
+ * 协议栈源码不带条件编译（第三方本来就没有），本开关门控的是接入层与
+ * 组件目录是否参与构建：关档时镜像与开关引入前逐字节相同。
+ *
+ * 体积：源码 ~2.5MB、静态 RAM 数十 KB（pbuf 池 32x1536 + ram 池 24KB，
+ * 都可在编译期用 ARKTCP_CFG_* 覆盖）。不是每个用户都要，默认关闭。 */
+#ifndef ARKRTOS_USE_ARK_TCP
+#define ARKRTOS_USE_ARK_TCP             0
+#endif
+
+/* `net` shell 命令（stat / up）。与 ARKRTOS_USE_ARK_TCP 分开，是为了
+ * "有协议栈、没命令"的构建（命令表由应用自己安排）。 */
+#ifndef ARKRTOS_ARK_TCP_SHELL
+#define ARKRTOS_ARK_TCP_SHELL           0
+#endif
+
 /* MDK trace 采集（components/mdk_trace，依赖 DWT/ITM 调试硬件） */
 #ifndef ARKRTOS_USE_MDK_TRACE
 #define ARKRTOS_USE_MDK_TRACE           1

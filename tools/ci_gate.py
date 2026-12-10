@@ -24,6 +24,7 @@ Usage:
     py -3 tools/ci_gate.py --jobs 8        # 8 个子进程并行跑检查表（本机压满核用）
     py -3 tools/ci_gate.py --jobs 8 --timeout 1800   # 单项看门狗（0 = 关）
 """
+import glob
 import os
 import re
 import subprocess
@@ -3694,6 +3695,74 @@ def check_net_virtio():
     else:
         fail("net-virtio", txt[-360:])
 
+def check_arktcp_sync():
+    """ark_tcp 的 vendored 副本与来源记录、内核自有文件、开关缺省必须自洽。
+
+    `kernelsrc/components/ark_tcp/` 是 tools/sync_ark_tcp.py 复制的整个协议栈。
+    它与源仓库唯一的联系是 VENDOR.md 里的源 commit（--check 需要 ark_tcp 检出，
+    不进 CI）。这里做**在树内可判**的那部分，因为三类错都很难在编译期暴露：
+
+      * VENDOR.md 丢失/没有 commit —— 从此没人知道这是哪一版，升级时无法
+        判断能不能覆盖；
+      * 内核自有三件（arkrtos_arktcp.h / arkrtcp_glue.c / arkrtos_arktcp.c）
+        被一次 --apply 当成"源里已删除"清掉 —— 这一步真的发生过，同步后就
+        少一层泵浦，现象是全套编译不过；
+      * 开关缺省被改成 1 —— 默认镜像会悄悄多出一条协议栈，与 lwIP 抢网卡。
+    """
+    comp = os.path.join(ROOT, "kernelsrc/components/ark_tcp")
+    vend = os.path.join(comp, "VENDOR.md")
+    if not os.path.isdir(comp):
+        fail("arktcp-sync", "kernelsrc/components/ark_tcp/ is missing")
+        return
+    miss = [rel for rel in ("VENDOR.md", "LICENSE", "include", "src", "port",
+                            "arkrtos_arktcp.h", "arkrtcp_glue.c",
+                            "arkrtos_arktcp.c")
+            if not os.path.exists(os.path.join(comp, rel))]
+    if miss:
+        fail("arktcp-sync", "missing in component dir: %s" % ", ".join(miss))
+        return
+    txt = read(vend).decode("utf-8", "replace") if os.path.isfile(vend) else ""
+    m = re.search(r"源 commit \|\s*`([0-9a-fA-F]{7,40})`", txt)
+    if not m:
+        fail("arktcp-sync", "VENDOR.md records no 源 commit")
+        return
+    feat = read(os.path.join(ROOT, "kernelsrc/include/arkrtos_features.h"))
+    feat = feat.decode("utf-8", "replace")
+    d = re.search(r"#define\s+ARKRTOS_USE_ARK_TCP\s+(\d+)", feat)
+    if not d:
+        fail("arktcp-sync", "arkrtos_features.h has no ARKRTOS_USE_ARK_TCP")
+        return
+    if d.group(1) != "0":
+        fail("arktcp-sync",
+             "ARKRTOS_USE_ARK_TCP defaults to %s (must be 0; opt in per build)"
+             % d.group(1))
+        return
+    n_inc = len(glob.glob(os.path.join(comp, "include/arktcp/*.h")))
+    n_src = len(glob.glob(os.path.join(comp, "src/*/*.c")))
+    ok("arktcp-sync",
+       "vendored ark_tcp @%s with kernel glue (3 owned files), %d public "
+       "headers / %d sources, ARKRTOS_USE_ARK_TCP default 0"
+       % (m.group(1)[:7], n_inc, n_src))
+
+def check_arktcp_host():
+    """ark_tcp 整栈在宿主上跑真帧（假网卡 + 真泵浦层）。
+
+    开关默认 0，默认镜像一行都不经过这条链；真板与 QEMU 抓包都还没有，所以
+    退到宿主：kernelsrc/tests/test_arktcp_host.c 用一张假网卡实现
+    `arkrtos_net_dev.h` 契约，把 ARP / ICMP / UDP / TCP 的帧注进真实协议栈，
+    判回帧的字段与校验和，并要求不该回的帧不回。tools/arktcp_gate.py 的判据
+    写在该脚本文件头，另含 `OFF IS OFF`（关档两个 TU 必须是空对象）。
+
+    不覆盖：真网卡、真时序、板级 Makefile 是否把这两个 TU 编进镜像、两个协议栈
+    同板共存。缺宿主编译器是 FAIL，不是跳过。
+    """
+    r = _run_check([sys.executable, os.path.join("tools", "arktcp_gate.py")])
+    txt = ((r.stdout or "") + (r.stderr or "")).strip()
+    if r.returncode == 0 and "ARKTCP-GATE OK" in txt:
+        ok("arktcp-host", txt.splitlines()[-1])
+    else:
+        fail("arktcp-host", txt[-360:])
+
 def check_elf_host():
     """The ELF loader's static path, driven on the host.
 
@@ -7308,6 +7377,8 @@ CHECK_TABLE = (
     ("bus-crypto", check_bus_crypto),
     ("net-host", check_net_host),
     ("net-virtio", check_net_virtio),
+    ("arktcp-sync", check_arktcp_sync),
+    ("arktcp-host", check_arktcp_host),
     ("elf-host", check_elf_host),
     ("linux-abi-host", check_linux_abi_host),
     ("mini-host", check_mini_host),

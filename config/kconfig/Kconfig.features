@@ -2420,3 +2420,60 @@ config ARKRTOS_ARKVM_MAX
 	  Each instance costs one arena and one host task stack, both static.
 
 endmenu
+
+menu "ark_tcp protocol stack (vendored from ark_tcp)"
+
+config ARKRTOS_USE_ARK_TCP
+	bool "ark_tcp IPv4/IPv6 stack (single-context, no heap)"
+	default n
+	help
+	  A second, self-contained TCP/IP stack next to lwIP.  It is vendored
+	  (copied, not a submodule) from the ark_tcp repository by
+	  tools/sync_ark_tcp.py; the kernel half that wires it to the board
+	  NIC contract lives in kernelsrc/components/ark_tcp/
+	  (arkrtos_arktcp.c + arkrtcp_glue.c) and is not touched by the sync.
+
+	  Threading model: the stack is single-context event driven.  One
+	  kernel task (or, on the host, the test main loop) calls
+	  arkrtos_arktcp_poll(), which drains the NIC rx hook, hands frames to
+	  arktcp_netif_input() and advances arktcp_poll()/arktcp_tmr().  There
+	  is no second execution context, so the ARP/TCP tables are only ever
+	  touched by one task.
+
+	  Memory: everything is static.  The defaults (ARKTCP_CFG_* in
+	  include/arktcp/arktcp_cfg.h) reserve a 32 x 1536 B pbuf pool plus a
+	  24 KB RAM pool; override those macros from the board config when the
+	  image has to fit a smaller target.
+
+	  Off (the default) compiles nothing: the image is byte-for-byte what
+	  it was before this option existed.
+
+config ARKRTOS_ARK_TCP_SHELL
+	bool "Shell command 'net' (stat / up)"
+	default y
+	depends on ARKRTOS_USE_ARK_TCP
+	help
+	  Register one command that prints the frame/packet counters and can
+	  bring the stack up on demand.  Off keeps the stack but removes the
+	  command, for builds that start the net task from a supervisor task.
+	  ARKRTOS_USE_SHELL=0 also removes it (no command table to hang it on).
+
+config ARKRTOS_ARK_TCP_TICK_MS
+	int "Net task period (ms)"
+	default 1
+	range 1 50
+	depends on ARKRTOS_USE_ARK_TCP
+	help
+	  How often the net task pumps the stack.  arktcp_tmr() wants a call
+	  every 250 ms at most; 1 ms is about draining the rx hook between
+	  bursts, not about timer resolution.
+
+config ARKRTOS_ARK_TCP_PRIO
+	int "Net task priority"
+	default 8
+	range 1 255
+	depends on ARKRTOS_USE_ARK_TCP
+	help
+	  Same level as the lwIP netif task.  Lower is higher priority.
+
+endmenu
