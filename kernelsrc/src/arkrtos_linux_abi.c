@@ -119,6 +119,28 @@
 #define LX_SYS_MADVISE              (233u)  /* 内存 advice：本层全是空操作 */
 #define LX_SYS_GETRANDOM            (278u)  /* 伪随机填充（非 CSPRNG） */
 
+/* 2026-12-10 兼容面 T1：一个真程序启动时会问的「事实」。这些号不是
+ * 「多认几个数」，而是把 Linux 的语义答对，且**不把不知道的事说成 0**：
+ *   - 身份：本内核没有用户模型，唯一身份是 0（与 getuid 同一条口径）；
+ *   - 资源上限：报真实硬上限（fd 表 / 任务数 / ELF 窗口），不报无穷；
+ *   - 时钟分辨率：按 tick 报 1 ms；没有墙钟的 REALTIME 如实 -ENOSYS；
+ *   - sysinfo：totalram 用 ELF 窗口、freeram 用堆游标、procs 用任务数；
+ *   - membarrier：本内核没有任何跨核屏障原语，QUERY 如实回 0（一条都不支持），
+ *     让 glibc 走它自己的降级路径 —— 回 0 假装做过屏障是典型的「权威的错答案」；
+ *   - statx：只把 stx_mask 声明过的字段写实（其余保持 0），不把没算的算成 0。 */
+#define LX_SYS_CLOCK_GETRES         (114u)  /* clock_getres(clockid, res) */
+#define LX_SYS_CLOCK_GETRES64       (406u)  /* ARM 406：time64 布局 */
+#define LX_SYS_GETGROUPS            (158u)  /* getgroups(size, list) */
+#define LX_SYS_GETRLIMIT            (163u)  /* getrlimit(resource, rlim) */
+#define LX_SYS_SETRLIMIT            (164u)  /* setrlimit(resource, rlim) */
+#define LX_SYS_GETPPID              (173u)  /* getppid() */
+#define LX_SYS_GETGID               (176u)  /* getgid() */
+#define LX_SYS_GETEGID              (177u)  /* getegid() */
+#define LX_SYS_SYSINFO              (179u)  /* sysinfo(struct sysinfo *) */
+#define LX_SYS_PRLIMIT64            (261u)  /* prlimit64(pid, res, new, old) */
+#define LX_SYS_MEMBARRIER           (283u)  /* membarrier(cmd, flags, cpu_id) */
+#define LX_SYS_STATX                (291u)  /* statx(dirfd, path, flags, mask, buf) */
+
 /* 文件元数据与目录语义（B5，2026-11-30）。asm-generic 号；ARM EABI 的号
  * 在 s_arm_nr[] 里映射到这些规范号（参数格不同的走 40xx 私有伪号）。 */
 #define LX_SYS_MKDIRAT              (34u)   /* mkdirat(dirfd, path, mode) */
@@ -287,6 +309,23 @@ static const lx_arm_nr_t s_arm_nr[] =
     { 49u,  LX_SYS_GETEUID },
     { 199u, LX_SYS_GETUID },        /* getuid32 */
     { 201u, LX_SYS_GETEUID },       /* geteuid32 */
+    { 47u,  LX_SYS_GETGID },
+    { 50u,  LX_SYS_GETEGID },
+    { 64u,  LX_SYS_GETPPID },
+    { 205u, LX_SYS_GETGROUPS },
+
+    /* 资源上限（T1）：32 位目标上 struct rlimit 是两格 4 字节，由
+     * LX_RLIM_NATIVE_W 决定宽度 —— 号进表以后，那条 32 位分支才真的被跑到。 */
+    { 75u,  LX_SYS_SETRLIMIT },
+    { 191u, LX_SYS_GETRLIMIT },
+    { 369u, LX_SYS_PRLIMIT64 },
+
+    /* 时钟分辨率 / 系统信息 / 屏障 / statx（T1）。sysinfo 在 32 位目标上是
+     * 64 字节布局，由 lx_sysinfo 里的 ARM 分支铺。 */
+    { 116u, LX_SYS_SYSINFO },
+    { 264u, LX_SYS_CLOCK_GETRES },
+    { 389u, LX_SYS_MEMBARRIER },
+    { 397u, LX_SYS_STATX },
 
     /* 文件 / fd / 内存 */
     { 3u,   LX_SYS_READ },
@@ -1124,6 +1163,9 @@ typedef struct
      * 直接指向源槽：close(源 fd) 之后别名必须仍然有效（Linux 里这是两个独立
      * 描述符），共享槽做不到这一点。 */
     uint8          std_slot[3];
+    /* 父进程号（getppid 的来源）。没有 fork 档时恒 0 —— Linux 的 1 号
+     * 进程也是 0，语义一致；fork 时由 lx_proc_fork_child() 登记。 */
+    int32          ppid;
     lx_sigaction_t sig[LX_NSIG];
     lx_sigdetail_t si[LX_NSIG];     /* U-31：每个信号最近一次的来源 */
     uint32         sig_pending;
@@ -5783,6 +5825,7 @@ static void lx_proc_fork_child(uint32 slot, int32 child, int32 parent)
     uint32 i;
 
     lx_proc_zero(slot);
+    s_proc[slot].ppid = parent;
     if(pslot >= 0)
     {
         for(i = 0u; i < LX_MAX_FD; i++)
@@ -7053,18 +7096,48 @@ static int32 lx_ts_write(unsigned long ua, uint8 layout, uint32 ms)
 {
     long long sec  = (long long)(ms / 1000u);
     long long nsec = (long long)(ms % 1000u) * 1000000LL;
-    uint32    unit = (layout == LX_TS_W32) ? 4u : (uint32)sizeof(long);
-    long long v[2];
 
     if(ua == 0ul)
     {
         return 0;
     }
-    v[0] = sec;
-    v[1] = nsec;
-    if(arkrtos_copy_to_user((void *)ua, v, unit * 2u) != 0)
+    /* 三种布局分开铺：不能只把 long long[2] 按 unit*2 拷一段。
+     * LX_TS_NATIVE 的 unit 在 ILP32 目标（RV32）上是 4，在 LP64（LA64）上是
+     * 8；按「拷 unit*2 字节」的做法会在 32 位上把 sec 的高 4 字节当成 nsec
+     * 写出去（宿主实测：nsec 读成 0），是静默错值而不是失败。所以这里按布局
+     * 各写各的两格。 */
+    if(layout == (uint8)LX_TS_W32)
     {
-        return -LX_EFAULT;
+        int32 v32[2];
+
+        v32[0] = (int32)sec;
+        v32[1] = (int32)nsec;
+        if(arkrtos_copy_to_user((void *)ua, v32, 8u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+    }
+    else if(layout == (uint8)LX_TS_W64)
+    {
+        long long v64[2];
+
+        v64[0] = sec;
+        v64[1] = nsec;
+        if(arkrtos_copy_to_user((void *)ua, v64, 16u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+    }
+    else
+    {
+        long vn[2];
+
+        vn[0] = (long)sec;
+        vn[1] = (long)nsec;
+        if(arkrtos_copy_to_user((void *)ua, vn, (uint32)sizeof(vn)) != 0)
+        {
+            return -LX_EFAULT;
+        }
     }
     return 0;
 }
@@ -8359,6 +8432,512 @@ static int32 lx_arm_fchown16(void *p_ctx)
         return rc;
     }
     return lx_chown_apply(path, uid & LX_UID16_MAX, gid & LX_UID16_MAX);
+}
+
+/* ------------------------------- 兼容面 T1（2026-12-10）
+ * 一个真程序启动时会问的「事实」：资源上限 / 时钟分辨率 / 身份 / 系统信息 /
+ * 内存屏障 / statx。口径见号定义处：只读内核已有的值，答不上来就如实拒绝，
+ * 不为「看起来像 Linux」编一个 0。 */
+
+/* 按字节读 32/64 位（小端），与文件末尾的写辅助同源；rlimit 与 statx 都要
+ * 在**目标布局**上算偏移，不能靠宿主 sizeof。 */
+static uint32 lx_st_get32(const uint8 *p, uint32 off)
+{
+    return (uint32)p[off] | ((uint32)p[off + 1u] << 8) |
+           ((uint32)p[off + 2u] << 16) | ((uint32)p[off + 3u] << 24);
+}
+
+static unsigned long long lx_st_get64(const uint8 *p, uint32 off)
+{
+    unsigned long long lo = (unsigned long long)lx_st_get32(p, off);
+    unsigned long long hi = (unsigned long long)lx_st_get32(p, off + 4u);
+
+    return lo | (hi << 32);
+}
+
+/* ELF 装载器给 Linux 程序的栈默认 32 KB，与 arkrtos_elf.c 里那份默认值同口径。
+ * 本翻译层可能在不带 ELF 的构建里也编进来（如 ARM EABI 档），那时那份宏不可见，
+ * 所以在此处再守一份。 */
+#ifndef ARKRTOS_ELF_STACK_SIZE
+#define ARKRTOS_ELF_STACK_SIZE      (32u * 1024u)
+#endif
+
+/* RLIMIT_* 号（asm-generic）。struct rlimit 是**目标机**字宽的两格，宿主
+ * （MinGW ILP32）不等于目标（LA64 LP64），所以按字节写，不按 sizeof。 */
+#define LX_RLIMIT_CPU               (0u)
+#define LX_RLIMIT_FSIZE             (1u)
+#define LX_RLIMIT_DATA              (2u)
+#define LX_RLIMIT_STACK             (3u)
+#define LX_RLIMIT_CORE              (4u)
+#define LX_RLIMIT_RSS               (5u)
+#define LX_RLIMIT_NPROC             (6u)
+#define LX_RLIMIT_NOFILE            (7u)
+#define LX_RLIMIT_MEMLOCK           (8u)
+#define LX_RLIMIT_AS                (9u)
+#define LX_RLIMIT_LOCKS             (10u)
+#define LX_RLIMIT_SIGPENDING        (11u)
+#define LX_RLIMIT_MSGQUEUE          (12u)
+#define LX_RLIMIT_NICE              (13u)
+#define LX_RLIMIT_RTPRIO            (14u)
+#define LX_RLIMIT_RTTIME            (15u)
+#define LX_RLIM_INFINITY            (0xFFFFFFFFFFFFFFFFull)
+
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+#define LX_RLIM_NATIVE_W            (4u)    /* ARM(32 位)：两格各 4 字节 */
+#else
+#define LX_RLIM_NATIVE_W            (8u)    /* LA64 / RV64：两格各 8 字节 */
+#endif
+
+/* 一个资源的上限对（cur, max）。返回 0 = 认识这个资源；-EINVAL = 本层不实现
+ * （Linux 对超出 RLIM_NLIMITS 的 resource 也是 -EINVAL）。 */
+static int32 lx_rlimit_get(uint32 res, unsigned long long *p_cur,
+                           unsigned long long *p_max)
+{
+    unsigned long long v = 0ull;
+
+    switch(res)
+    {
+    case LX_RLIMIT_NOFILE:
+        v = (unsigned long long)LX_MAX_FD;          /* 真上限：fd 表有几格 */
+        break;
+    case LX_RLIMIT_NPROC:
+        v = (unsigned long long)ARKRTOS_TASK_MAX_NUM;
+        break;
+    case LX_RLIMIT_STACK:
+        v = (unsigned long long)ARKRTOS_ELF_STACK_SIZE;
+        break;
+    case LX_RLIMIT_DATA:
+        /* 堆区间就是这一档真实能用的数据区（窗口一半到顶端减 128 KB）。 */
+        v = (unsigned long long)(lx_heap_end() - lx_heap_base());
+        break;
+    case LX_RLIMIT_AS:
+        v = (unsigned long long)ARKRTOS_ELF_WINDOW_SIZE;
+        break;
+    case LX_RLIMIT_CORE:
+        v = 0ull;       /* 本内核不产生 core：这是没有的能力，不是「上限低」 */
+        break;
+    case LX_RLIMIT_CPU:
+    case LX_RLIMIT_FSIZE:
+    case LX_RLIMIT_RSS:
+    case LX_RLIMIT_MEMLOCK:
+    case LX_RLIMIT_LOCKS:
+    case LX_RLIMIT_SIGPENDING:
+    case LX_RLIMIT_MSGQUEUE:
+    case LX_RLIMIT_RTTIME:
+        /* 这几项本内核根本不度量、也不设限：报「无穷」是事实（没有闸门），
+         * 报一个具体值才是编的。 */
+        v = LX_RLIM_INFINITY;
+        break;
+    case LX_RLIMIT_NICE:
+    case LX_RLIMIT_RTPRIO:
+        v = 0ull;       /* nice 与实时优先级都不经 rlimit 授予 */
+        break;
+    default:
+        return -LX_EINVAL;
+    }
+
+    *p_cur = v;
+    *p_max = v;
+    return 0;
+}
+
+/* 把一对上限写进用户内存。wide=0：两格按目标机字宽（struct rlimit）；
+ * wide=1：两格固定 8 字节（struct rlimit64，prlimit64 用）。 */
+static int32 lx_rlimit_write(unsigned long ubuf, unsigned long long cur,
+                             unsigned long long mx, uint32 wide)
+{
+    uint8 b[32];
+    uint32 i;
+
+    if(ubuf == 0u)
+    {
+        return 0;           /* Linux：new/old 指针为 NULL 表示「不看/不改」 */
+    }
+    for(i = 0u; i < (uint32)sizeof(b); i++)
+    {
+        b[i] = 0u;
+    }
+    if((wide != 0u) || (LX_RLIM_NATIVE_W == 8u))
+    {
+        lx_st_put64(b, 0u,  cur);
+        lx_st_put64(b, 8u,  mx);
+    }
+    else
+    {
+        /* 32 位目标：超过 32 位的值只能截成 RLIM_INFINITY，不能悄悄取低 32 位
+         * ——那会把「无穷」变成一个很小的数，程序会照着那个小数去限自己。 */
+        lx_st_put32(b, 0u, (cur > 0xFFFFFFFFull) ? 0xFFFFFFFFu : (uint32)cur);
+        lx_st_put32(b, 4u, (mx  > 0xFFFFFFFFull) ? 0xFFFFFFFFu : (uint32)mx);
+    }
+    if(arkrtos_copy_to_user((void *)(unsigned long)ubuf, b,
+                            ((wide != 0u) || (LX_RLIM_NATIVE_W == 8u)) ? 16u : 8u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    return 0;
+}
+
+/* 从用户内存读一对上限。返回 0 / -EFAULT。 */
+static int32 lx_rlimit_read(unsigned long ubuf, unsigned long long *p_cur,
+                            unsigned long long *p_mx, uint32 wide)
+{
+    uint8 b[16];
+    uint32 n = ((wide != 0u) || (LX_RLIM_NATIVE_W == 8u)) ? 16u : 8u;
+
+    if(arkrtos_copy_from_user(b, (const void *)(unsigned long)ubuf, n) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    if(n == 16u)
+    {
+        *p_cur = (unsigned long long)lx_st_get64(b, 0u);
+        *p_mx  = (unsigned long long)lx_st_get64(b, 8u);
+    }
+    else
+    {
+        *p_cur = (unsigned long long)lx_st_get32(b, 0u);
+        *p_mx  = (unsigned long long)lx_st_get32(b, 4u);
+    }
+    return 0;
+}
+
+/* setrlimit 的判据：只能**降**到架构上限以内。本内核的上限是硬件事实
+ * （fd 表格数、任务数、窗口大小），uid 0 也不能提上去 —— 所以超过上限时
+ * 回 -EPERM（Linux 里无 CAP_SYS_RESOURCE 提硬上限也是 -EPERM），不假装改成了。 */
+static int32 lx_rlimit_set(uint32 res, unsigned long long cur,
+                           unsigned long long mx)
+{
+    unsigned long long hard = 0ull;
+    int32 rc;
+
+    rc = lx_rlimit_get(res, &hard, &hard);
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(cur > mx)
+    {
+        return -LX_EINVAL;      /* Linux：rlim_cur > rlim_max 是 EINVAL */
+    }
+    if((mx > hard) && (mx != LX_RLIM_INFINITY))
+    {
+        return -LX_EPERM;       /* 想抬到架构上限之上 */
+    }
+    if((cur > hard) && (cur != LX_RLIM_INFINITY))
+    {
+        return -LX_EPERM;
+    }
+    return 0;                   /* 低于上限的「设定」不改变任何事实，也不报错 */
+}
+
+/* getrlimit(163)。 */
+static int32 lx_getrlimit(void *p_ctx)
+{
+    uint32 res = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long long cur = 0ull;
+    unsigned long long mx  = 0ull;
+    int32 rc;
+
+    rc = lx_rlimit_get(res, &cur, &mx);
+    if(rc != 0)
+    {
+        return rc;
+    }
+    return lx_rlimit_write(ARKRTOS_SVC_ARG(p_ctx, 1u), cur, mx, 0u);
+}
+
+/* setrlimit(164)。 */
+static int32 lx_setrlimit(void *p_ctx)
+{
+    uint32 res = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long long cur = 0ull;
+    unsigned long long mx  = 0ull;
+    int32 rc;
+
+    rc = lx_rlimit_read(ARKRTOS_SVC_ARG(p_ctx, 1u), &cur, &mx, 0u);
+    if(rc != 0)
+    {
+        return rc;
+    }
+    return lx_rlimit_set(res, cur, mx);
+}
+
+/* prlimit64(261)：new 非空时先设、再读（Linux 的原子性在单核临界区里等价）。 */
+static int32 lx_prlimit64(void *p_ctx)
+{
+    int32  pid = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32 res = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    unsigned long unew = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    unsigned long uold = ARKRTOS_SVC_ARG(p_ctx, 3u);
+    unsigned long long cur = 0ull;
+    unsigned long long mx  = 0ull;
+    int32 rc;
+
+    /* 只认 0（= 自己）与自己的 pid：跨进程改上限要有权限模型，本内核没有，
+     * 就如实 -EPERM，而不是把「别人的」当成「自己的」改了。 */
+    if((pid != 0) && (pid != (int32)arkrtos_current_task_id))
+    {
+        return -LX_EPERM;
+    }
+    if(unew != 0u)
+    {
+        rc = lx_rlimit_read(unew, &cur, &mx, 1u);
+        if(rc != 0)
+        {
+            return rc;
+        }
+        rc = lx_rlimit_set(res, cur, mx);
+        if(rc != 0)
+        {
+            return rc;
+        }
+    }
+    rc = lx_rlimit_get(res, &cur, &mx);
+    if(rc != 0)
+    {
+        return rc;
+    }
+    return lx_rlimit_write(uold, cur, mx, 1u);
+}
+
+/* clock_getres(114) / ARM 406（time64）。分辨率 = 一个 tick = 1 ms。
+ * CLOCK_REALTIME 与 clock_gettime 同口径：本机没有墙钟，如实 -ENOSYS。 */
+static int32 lx_clock_getres(void *p_ctx, uint8 layout)
+{
+    uint32 clk = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long ures = ARKRTOS_SVC_ARG(p_ctx, 1u);
+
+    if(clk == LX_CLOCK_REALTIME)
+    {
+        return -LX_ENOSYS;
+    }
+    if((clk != LX_CLOCK_MONOTONIC) && (clk != LX_CLOCK_MONOTONIC_RAW))
+    {
+        return -LX_EINVAL;
+    }
+    if(ures == 0u)
+    {
+        return 0;           /* res == NULL 合法：只问「这个时钟有没有」 */
+    }
+    return lx_ts_write(ures, layout, 1u);
+}
+
+/* getgroups(158)：唯一身份 0、没有附加组。Linux 的返回值是**附加组个数**，
+ * 0 是事实（不是「答不上来」）。list 内容一个字节都不写。 */
+static int32 lx_getgroups(void *p_ctx)
+{
+    int32 size = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+
+    if(size < 0)
+    {
+        return -LX_EINVAL;
+    }
+    return 0;
+}
+
+/* getppid(173)：父进程号。fork 档里由 lx_proc_fork_child() 登记；没有 fork
+ * 档时就是 0（Linux 的 1 号进程也是 0，语义一致）。 */
+static int32 lx_getppid(void)
+{
+    return (int32)lx_proc_curp()->ppid;
+}
+
+/* sysinfo(179)：只走 64 位 asm-generic 的目标布局（112 字节）。ARM EABI 那
+ * 一档是 32 位布局（64 字节），没写就是没写 —— 如实 -ENOSYS，不拿 64 位布局
+ * 去填 32 位的缓冲（那会把 mem_unit 写到结构外面）。 */
+#define LX_SYSINFO_BYTES            (112u)   /* 64 位目标布局（asm-generic） */
+#define LX_SYSINFO_BYTES32          (64u)    /* 32 位目标布局（ARM EABI） */
+static int32 lx_sysinfo(void *p_ctx)
+{
+    unsigned long ua = ARKRTOS_SVC_ARG(p_ctx, 0u);
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+    /* 32 位目标（ARM EABI）：struct sysinfo 是 64 字节，字段宽度全按 4 字节。
+     * 布局照 linux/sysinfo.h 的 32 位展开：uptime@0、loads@4/8/12、
+     * totalram@16、freeram@20、sharedram@24、bufferram@28、totalswap@32、
+     * freeswap@36、procs@40、pad@42、totalhigh@44、freehigh@48、
+     * mem_unit@52、_f@56..64。 */
+    uint8  b[LX_SYSINFO_BYTES32];
+#else
+    uint8  b[LX_SYSINFO_BYTES];
+#endif
+    uint32 now = arkrtos_kernel_get_time();
+    unsigned long long total = (unsigned long long)ARKRTOS_ELF_WINDOW_SIZE;
+    unsigned long long used  = 0ull;
+    unsigned long long freeb;
+    uint32 np = 1u;
+    uint32 i;
+
+    if(ua == 0u)
+    {
+        return -LX_EFAULT;
+    }
+    if(s_heap_cur != 0u)
+    {
+        used = (unsigned long long)(s_heap_cur - lx_heap_base());
+    }
+    freeb = (used < total) ? (total - used) : 0ull;
+
+    /* procs：本层自己的进程表里有主的槽位数（就是 Linux 视角的进程数）。
+     * 不用 arkrtos_task_count —— 那是内核任务总数，含内核线程与 shell，而且
+     * 宿主档不链接 arkrtos_task.c（会变成未定义符号）。
+     * 关 fork 档时整张表只有一格且恒有主，就是 1。 */
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    np = 0u;
+    for(i = 0u; i < (uint32)LX_PROC_MAX; i++)
+    {
+        if(s_proc_used[i] != 0u)
+        {
+            np++;
+        }
+    }
+#endif
+
+    for(i = 0u; i < (uint32)sizeof(b); i++)
+    {
+        b[i] = 0u;
+    }
+
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+    lx_st_put32(b, 0u,  now / 1000u);                    /* uptime（秒） */
+    /* loads[3] / sharedram / bufferram / totalswap / freeswap 全 0：内核没有
+     * 这些统计，0 就是「没有这个数」在 Linux 里的表示（刚启动的机器也是 0）。 */
+    lx_st_put32(b, 16u, (uint32)total);
+    lx_st_put32(b, 20u, (uint32)freeb);
+    lx_st_put16(b, 40u, np);                             /* procs */
+    lx_st_put32(b, 44u, 0u);                             /* totalhigh */
+    lx_st_put32(b, 48u, 0u);                             /* freehigh */
+    lx_st_put32(b, 52u, 1u);                             /* mem_unit = 1 字节 */
+#else
+    lx_st_put64(b, 0u,  (unsigned long long)(now / 1000u));  /* uptime（秒） */
+    /* loads[3] 全 0：理由同上。 */
+    lx_st_put64(b, 32u, total);
+    lx_st_put64(b, 40u, freeb);
+    /* sharedram / bufferram / totlap / freeswap 全 0：这一档没有对应配额。 */
+    lx_st_put16(b, 80u, np);                             /* procs */
+    lx_st_put32(b, 104u, 1u);                            /* mem_unit=1 字节 */
+#endif
+    if(arkrtos_copy_to_user((void *)(unsigned long)ua, b,
+                            (uint32)sizeof(b)) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    return 0;
+}
+
+/* membarrier(283)：QUERY 回「支持的命令位图」。本内核没有跨核屏障 / IPI
+ * 广播这条原语（SMP 档只做调度与 TLB shootdown 的既定项），所以位图如实是 0。
+ * glibc 看到 0 会走它自己的降级路径（按单线程/系统调用屏障处理）——这比
+ * 回 0「假装屏障已经生效」安全得多：后者会让 malloc 的 arena 切换拿到
+ * 没真正同步过的内存。 */
+static int32 lx_membarrier(void *p_ctx)
+{
+    uint32 cmd = ARKRTOS_SVC_ARG(p_ctx, 0u);
+
+    if(cmd == 0u)
+    {
+        return 0;           /* MEMBARRIER_CMD_QUERY：0 条命令 */
+    }
+    return -LX_EINVAL;      /* 不认识的 cmd：Linux 同义（不是 ENOSYS） */
+}
+
+/* statx(291)：把 VFS 的元数据按 struct statx（256 字节，64 位布局）摊开。
+ * 规矩是 **stx_mask 声明哪几位有效**，调用方只看这些位；所以 atime/ctime/nlink/
+ * ino 这类**没有来源**的字段保持 0 且不置位 —— 把 nlink 填成 1 会让 tar/find
+ * 的硬链接判断拿到假事实，比「没有这个字段」糟得多。 */
+#define LX_STATX_BYTES              (256u)
+#define LX_STATX_TYPE               (0x00000001u)
+#define LX_STATX_MODE               (0x00000002u)
+#define LX_STATX_UID                (0x00000008u)
+#define LX_STATX_GID                (0x00000010u)
+#define LX_STATX_MTIME              (0x00000040u)
+#define LX_STATX_SIZE               (0x00000200u)
+#define LX_STATX_BLOCKS             (0x00000400u)
+
+static int32 lx_statx(void *p_ctx)
+{
+    int32  dirfd = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    char   path[LX_PATH_MAX];
+    uint32 flags = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    unsigned long ubuf = ARKRTOS_SVC_ARG(p_ctx, 4u);
+    arkrtos_vfs_app_meta_t meta;
+    uint8  b[LX_STATX_BYTES];
+    uint32 mask = (uint32)(LX_STATX_TYPE | LX_STATX_MODE | LX_STATX_UID |
+                           LX_STATX_GID | LX_STATX_MTIME | LX_STATX_SIZE |
+                           LX_STATX_BLOCKS);
+    uint32 i;
+    int32  rc;
+
+    if(ubuf == 0u)
+    {
+        return -LX_EFAULT;
+    }
+    rc = lx_copy_path(p_ctx, 1u, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(path[0] == 0)
+    {
+        int32 idx;
+
+        /* statx(fd, "", AT_EMPTY_PATH, ...)：stat 这个 fd 本身 */
+        if((flags & (uint32)LX_AT_EMPTY_PATH) == 0u)
+        {
+            return -LX_ENOENT;
+        }
+        idx = lx_fd_find(dirfd);
+        if(idx < 0)
+        {
+            if((dirfd < 0) || (dirfd > 2))
+            {
+                return -LX_EBADF;
+            }
+            /* 标准流：与 fstat 同一条口径（字符设备 0666） */
+            meta.mode  = (uint32)(ARKRTOS_VFS_S_IFCHR | 0x1B6u);
+            meta.size  = 0u;
+            meta.uid   = 0u;
+            meta.gid   = 0u;
+            meta.mtime = 0u;
+        }
+        else if(arkrtos_vfs_app_stat_meta(s_fd[idx].path, &meta) < 0)
+        {
+            return -LX_ENOENT;
+        }
+        else
+        {
+            /* 拿到真值，继续往下填 */
+        }
+    }
+    else
+    {
+        rc = lx_dirfd_check(dirfd, path);
+        if(rc != 0)
+        {
+            return rc;
+        }
+        if(arkrtos_vfs_app_stat_meta(path, &meta) < 0)
+        {
+            return -LX_ENOENT;
+        }
+    }
+    for(i = 0u; i < (uint32)sizeof(b); i++)
+    {
+        b[i] = 0u;
+    }
+    lx_st_put32(b, 0u,   mask);
+    lx_st_put32(b, 4u,   4096u);                     /* stx_blksize */
+    lx_st_put32(b, 20u,  meta.uid);
+    lx_st_put32(b, 24u,  meta.gid);
+    lx_st_put16(b, 28u,  (meta.mode & 0xFFFFu));
+    lx_st_put64(b, 40u,  (unsigned long long)meta.size);
+    lx_st_put64(b, 48u,  (unsigned long long)((meta.size + 511u) / 512u));
+    lx_st_put64(b, 112u, (unsigned long long)meta.mtime);   /* stx_mtime.tv_sec */
+    if(arkrtos_copy_to_user((void *)(unsigned long)ubuf, b,
+                            (uint32)sizeof(b)) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    return 0;
 }
 
 /* ---------------- utimensat ---------------- */
@@ -13108,6 +13687,40 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         #endif
         lx_ret(p_svc_ctx, 0);
         return 1;
+    case LX_SYS_CLOCK_GETRES:
+        rc = lx_clock_getres(p_svc_ctx, (uint8)LX_TS_NATIVE);
+        break;
+    case LX_SYS_CLOCK_GETRES64:
+        rc = lx_clock_getres(p_svc_ctx, (uint8)LX_TS_W64);
+        break;
+    case LX_SYS_GETGROUPS:
+        rc = lx_getgroups(p_svc_ctx);
+        break;
+    case LX_SYS_GETRLIMIT:
+        rc = lx_getrlimit(p_svc_ctx);
+        break;
+    case LX_SYS_SETRLIMIT:
+        rc = lx_setrlimit(p_svc_ctx);
+        break;
+    case LX_SYS_PRLIMIT64:
+        rc = lx_prlimit64(p_svc_ctx);
+        break;
+    case LX_SYS_GETPPID:
+        rc = lx_getppid();
+        break;
+    case LX_SYS_GETGID:
+    case LX_SYS_GETEGID:
+        rc = 0;         /* 没有组模型：与 getuid 同口径，唯一身份是 0 */
+        break;
+    case LX_SYS_SYSINFO:
+        rc = lx_sysinfo(p_svc_ctx);
+        break;
+    case LX_SYS_MEMBARRIER:
+        rc = lx_membarrier(p_svc_ctx);
+        break;
+    case LX_SYS_STATX:
+        rc = lx_statx(p_svc_ctx);
+        break;
     default:
         s_stat[LX_STAT_ENOSYS]++;
         #if (ARKRTOS_LINUX_ABI_SYSSTAT == 1)

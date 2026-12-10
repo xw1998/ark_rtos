@@ -37,7 +37,7 @@ PLV3 空间并跳 `e_entry`（见 [MMU进程模型与ELF装载.md](MMU进程模�
 
 **「静态程序能跑」≠「支持 Linux」。** 第 3 节列的是明确不支持项，一条不含糊。
 
-## 1 支持的系统调用（`lx_dispatch()` 里 **112 个不同的号**（113 个 `case` 标签，`exit_group` 占两个），其中下表按号逐个写 **72 个**；socket 13 个号与 `pselect6`/`clone`/`wait4`/`futex` 等按档特性写在 §8 各节。下表里 **19 个只有号表与宿主断言**（`pread64`、`lseek`、`ioctl`、`madvise`、`getrandom`、`readv`、`writev`、`mkdirat`、`unlinkat`、`renameat`、`truncate`、`ftruncate`、`faccessat`、`getdents64`、`newfstatat`、`fstat`、`umask`、`nanosleep`、`clock_nanosleep`），其余 53 个有 QEMU 串口夹具读数）
+## 1 支持的系统调用（`lx_dispatch()` 里 **124 个不同的号**（125 个 `case` 标签，`exit_group` 占两个），其中下表按号逐个写 **72 个**；另有 2026-12-10 的 T1 批 12 个号（`clock_getres`/`clock_getres_time64`/`getgroups`/`getrlimit`/`setrlimit`/`getppid`/`getgid`/`getegid`/`sysinfo`/`prlimit64`/`membarrier`/`statx`）只有号表与宿主断言（LA64 与 ARM 两套布局各一份），没有 QEMU 夹具；号表覆盖率记分板见 `docs/Linux二进制100%兼容-口径与路线图.md`；socket 13 个号与 `pselect6`/`clone`/`wait4`/`futex` 等按档特性写在 §8 各节。下表里 **19 个只有号表与宿主断言**（`pread64`、`lseek`、`ioctl`、`madvise`、`getrandom`、`readv`、`writev`、`mkdirat`、`unlinkat`、`renameat`、`truncate`、`ftruncate`、`faccessat`、`getdents64`、`newfstatat`、`fstat`、`umask`、`nanosleep`、`clock_nanosleep`），其余 53 个有 QEMU 串口夹具读数）
 
 编号取 `asm-generic`（LoongArch / RISC-V / ARM64 共用这一套）：
 

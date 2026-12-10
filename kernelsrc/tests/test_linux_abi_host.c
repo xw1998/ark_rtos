@@ -129,6 +129,41 @@ int main(void)
 #define T_NR_IOCTL          (29u)
 #define T_NR_MADVISE        (233u)
 #define T_NR_GETRANDOM      (278u)
+/* T1 批：身份 / 资源上限 / 时钟分辨率 / sysinfo / membarrier / statx。
+ * 号仍按 asm-generic 另写一份，理由与上面那张号表相同。 */
+#define T_NR_CLOCK_GETRES   (114u)
+#define T_NR_GETGROUPS      (158u)
+#define T_NR_GETRLIMIT      (163u)
+#define T_NR_SETRLIMIT      (164u)
+#define T_NR_GETPPID        (173u)
+#define T_NR_GETGID         (176u)
+#define T_NR_GETEGID        (177u)
+#define T_NR_SYSINFO        (179u)
+#define T_NR_PR             (261u)   /* prlimit64 */
+#define T_NR_MEMBARRIER     (283u)
+#define T_NR_STATX          (291u)
+#define T_NR_CLOCK_GETRES64 (406u)
+/* RLIMIT_* 的号（asm-generic）与 statx 的 mask 位（只写本用例断言到的）。 */
+#define T_RLIMIT_DATA       (2u)
+#define T_RLIMIT_STACK      (3u)
+#define T_RLIMIT_CORE       (4u)
+#define T_RLIMIT_NOFILE     (7u)
+#define T_RLIMIT_AS         (9u)
+#define T_RLIMIT_BOGUS      (99u)
+#define T_RLIMIT_CPU        (0u)
+#define T_RLIMIT_NPROC      (6u)
+#define T_RLIMIT_NICE       (13u)
+#define T_STATX_MODE        (0x00000002u)
+#define T_STATX_UID         (0x00000008u)
+#define T_STATX_GID         (0x00000010u)
+#define T_STATX_MTIME       (0x00000040u)
+#define T_STATX_SIZE        (0x00000200u)
+#define T_STATX_BLOCKS      (0x00000400u)
+#define T_STATX_TYPE        (0x00000001u)
+/* stat 的模式位（与 t_meta_dir 那张表同样的值，另写一份：本用例在它之前定义） */
+#define T_ST1_IFREG         (0x8000u)
+#define T_ST1_IFCHR         (0x2000u)
+#define T_ST1_0644          (0x01A4u)
 /* B5：文件元数据与目录语义（asm-generic 规范号） */
 #define T_NR_MKDIRAT        (34u)
 #define T_NR_UNLINKAT       (35u)
@@ -1517,6 +1552,25 @@ static int call6(t_ctx *c, uint32 nr, unsigned long a0, unsigned long a1,
     return (int)arkrtos_linux_abi_try(c);
 }
 #endif /* 文件映射 / futex / select / socket 档，且非 ARM 档 */
+
+/* 五参调用：statx 是 dirfd / path / flags / mask / buf。四参的 call() 装不下，
+ * 而 call6 只在文件映射 / futex / select / socket 那几档编进来，所以这里单独
+ * 给一个。ARM 档也用它（statx 的结构在 32/64 位目标上都是 256 字节）。 */
+static int call5(t_ctx *c, uint32 nr, unsigned long a0, unsigned long a1,
+                 unsigned long a2, unsigned long a3, unsigned long a4)
+{
+    c->nr = nr;
+    c->is_linux = 1;
+    c->arg[0] = a0;
+    c->arg[1] = a1;
+    c->arg[2] = a2;
+    c->arg[3] = a3;
+    c->arg[4] = a4;
+    c->arg[5] = 0UL;
+    c->ret = 0xDEADBEEFUL;
+    c->ret_written = 0;
+    return (int)arkrtos_linux_abi_try(c);
+}
 
 static void ck_ret(t_ctx *c, int32 want, const char *what)
 {
@@ -3168,6 +3222,296 @@ static void t_meta(t_ctx *c)
     g_to_budget = -1;
     ck_ret(c, -T_EFAULT, "uname 写回失败 -EFAULT");
 }
+
+/* 分组 8b：T1 批 —— 身份 / 资源上限 / 时钟分辨率 / sysinfo / membarrier /
+ * statx。这一组的共同点是**读数就是内核已有的事实**：没有一项需要新机制，
+ * 所以每条断言都能对着「本内核真有什么」核，不需要假装。
+ *
+ * 两条口径在这一组里被钉死，后面几批沿用：
+ *   1) 字宽：struct rlimit 是目标机字宽的两格。宿主是 ILP32，但被测实现按
+ *      **目标**（LA64/RV64）铺 8 字节一格，所以断言用 u_get64 读，16 字节
+ *      整块检查；ARM 档才走 4 字节一格。
+ *   2) 没有的事实就说「没有」：REALTIME 时钟 -ENOSYS、core 上限 0、负载均值
+ *      0、membarrier 位图 0、statx 无来源的字段不置 mask 位。 */
+#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+static void t_compat_t1(t_ctx *c)
+{
+    fresh(c);
+
+    /* ---- 身份 ---- */
+    (void)call(c, T_NR_GETPPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "getppid 无父进程登记时为 0（与 Linux 1 号进程同义）");
+    (void)call(c, T_NR_GETGID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "getgid = 0");
+    (void)call(c, T_NR_GETEGID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "getegid = 0");
+
+    /* getgroups：返回值是**附加组个数**，0 是事实。list 一个字节都不写。 */
+    (void)call(c, T_NR_GETGROUPS, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "getgroups(0, NULL) = 0 个附加组");
+    (void)call(c, T_NR_GETGROUPS, (unsigned long)-1L, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "getgroups 负 size -EINVAL");
+    u_put32(T_DATA_OFF, 0xA5A5A5A5u);
+    (void)call(c, T_NR_GETGROUPS, 2UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "getgroups(2, buf) = 0");
+    ck_u(u_get32(T_DATA_OFF), 0xA5A5A5A5u, "getgroups 不写用户缓冲");
+
+    /* ---- getrlimit：上限就是内核的硬件事实 ---- */
+    (void)call(c, T_NR_GETRLIMIT, T_RLIMIT_NOFILE, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "getrlimit(NOFILE) 成功");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 0u), 8u,
+         "NOFILE.rlim_cur = fd 表格数（LX_MAX_FD）");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 8u), 8u, "NOFILE.rlim_max 同值");
+    (void)call(c, T_NR_GETRLIMIT, T_RLIMIT_STACK, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "getrlimit(STACK) 成功");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 0u), 32u * 1024u,
+         "STACK.rlim_cur = ELF 装载器给的栈");
+    (void)call(c, T_NR_GETRLIMIT, T_RLIMIT_AS, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "getrlimit(AS) 成功");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 0u),
+         (unsigned long)ARKRTOS_ELF_WINDOW_SIZE, "AS.rlim_cur = 用户窗口大小");
+    (void)call(c, T_NR_GETRLIMIT, T_RLIMIT_DATA, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "getrlimit(DATA) 成功");
+    ck((unsigned long long)u_get64(T_DATA_OFF + 0u) > 0ull, "DATA.rlim_cur > 0");
+    (void)call(c, T_NR_GETRLIMIT, T_RLIMIT_CORE, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "getrlimit(CORE) 成功");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 0u), 0u,
+         "CORE.rlim_cur = 0：本内核不产生 core");
+    (void)call(c, T_NR_GETRLIMIT, T_RLIMIT_BOGUS, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "不认识的 resource 回 -EINVAL");
+    (void)call(c, T_NR_GETRLIMIT, T_RLIMIT_NPROC, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "getrlimit(NPROC) 成功");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 0u),
+         (unsigned long)ARKRTOS_TASK_MAX_NUM, "NPROC.rlim_cur = 任务表格数");
+    (void)call(c, T_NR_GETRLIMIT, T_RLIMIT_CPU, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "getrlimit(CPU) 成功");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 0u), 0xFFFFFFFFu,
+         "CPU.rlim_cur = 无穷（低 32 位全 1）");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 4u), 0xFFFFFFFFu,
+         "无穷的高 32 位也是全 1（不是 0，那是 4 GB 而不是无穷）");
+    (void)call(c, T_NR_GETRLIMIT, T_RLIMIT_NICE, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "getrlimit(NICE) 成功");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 0u), 0u,
+         "NICE.rlim_cur = 0：nice 不经 rlimit 授予");
+    (void)call(c, T_NR_GETRLIMIT, T_RLIMIT_NOFILE,
+               u_ptr((uint32)U_SIZE + 0x1000u), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "getrlimit 窗口外缓冲 -EFAULT");
+    (void)call(c, T_NR_GETRLIMIT, T_RLIMIT_NOFILE, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "getrlimit 空缓冲当成「不问」回 0");
+
+    /* ---- setrlimit：只能降，不能抬 ---- */
+    u_put64(T_DATA_OFF + 0u, 4ull);
+    u_put64(T_DATA_OFF + 8u, 4ull);
+    (void)call(c, T_NR_SETRLIMIT, T_RLIMIT_NOFILE, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "setrlimit 降到上限以内回 0");
+    u_put64(T_DATA_OFF + 0u, 4ull);
+    u_put64(T_DATA_OFF + 8u, 100ull);
+    (void)call(c, T_NR_SETRLIMIT, T_RLIMIT_NOFILE, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "setrlimit 抬过架构上限回 -EPERM");
+    u_put64(T_DATA_OFF + 0u, 9ull);
+    u_put64(T_DATA_OFF + 8u, 4ull);
+    (void)call(c, T_NR_SETRLIMIT, T_RLIMIT_NOFILE, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "setrlimit cur > max 回 -EINVAL");
+    u_put64(T_DATA_OFF + 0u, 100ull);
+    u_put64(T_DATA_OFF + 8u, 100ull);
+    (void)call(c, T_NR_SETRLIMIT, T_RLIMIT_NOFILE, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "setrlimit cur 与 max 都超上限仍回 -EPERM");
+    (void)call(c, T_NR_SETRLIMIT, T_RLIMIT_BOGUS, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "setrlimit 不认识的 resource -EINVAL");
+    /* max 报无穷、cur 超架构上限：不走 mx>hard、走 cur>hard 那支 */
+    u_put64(T_DATA_OFF + 0u, 100ull);
+    u_put64(T_DATA_OFF + 8u, 0xFFFFFFFFFFFFFFFFull);
+    (void)call(c, T_NR_SETRLIMIT, T_RLIMIT_NOFILE, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "setrlimit 只有 cur 超上限也回 -EPERM");
+    (void)call(c, T_NR_SETRLIMIT, T_RLIMIT_NOFILE,
+               u_ptr((uint32)U_SIZE + 0x1000u), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "setrlimit 窗口外缓冲回 -EFAULT");
+
+    /* ---- prlimit64：new 先设、再读 old；别人的 pid 无权限模型 → -EPERM ---- */
+    (void)call(c, T_NR_PR, 0UL, T_RLIMIT_NOFILE, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "prlimit64(自己, NOFILE, NULL, old) 成功");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 0u), 8u, "prlimit64 读出 cur");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 8u), 8u, "prlimit64 读出 max");
+    (void)call(c, T_NR_PR, 5UL, T_RLIMIT_NOFILE, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, -T_EPERM, "prlimit64 改别人的回 -EPERM（没有权限模型就不假装）");
+    u_put64(T_DATA_OFF + 0x40u, 2ull);
+    u_put64(T_DATA_OFF + 0x48u, 2ull);
+    (void)call(c, T_NR_PR, 0UL, T_RLIMIT_NOFILE, u_ptr(T_DATA_OFF + 0x40u),
+               u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "prlimit64 带 new 成功");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 0u), 8u,
+         "prlimit64 的 old 仍是架构上限（设定不改变事实）");
+    (void)call(c, T_NR_PR, 0UL, T_RLIMIT_BOGUS, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, -T_EINVAL, "prlimit64 不认识的 resource -EINVAL");
+    (void)call(c, T_NR_PR, 0UL, T_RLIMIT_BOGUS, u_ptr(T_DATA_OFF + 0x40u), 0UL);
+    ck_ret(c, -T_EINVAL, "prlimit64 带 new 且 resource 不认识 -EINVAL");
+    (void)call(c, T_NR_PR, 0UL, T_RLIMIT_NOFILE, 0UL,
+               u_ptr((uint32)U_SIZE + 0x1000u));
+    ck_ret(c, -T_EFAULT, "prlimit64 的 old 指向窗口外 -EFAULT");
+    (void)call(c, T_NR_PR, 0UL, T_RLIMIT_NOFILE,
+               u_ptr((uint32)U_SIZE + 0x1000u), 0UL);
+    ck_ret(c, -T_EFAULT, "prlimit64 的 new 指向窗口外 -EFAULT");
+
+    /* ---- clock_getres：一个 tick = 1 ms；REALTIME 与 clock_gettime 同口径 ---- */
+    (void)call(c, T_NR_CLOCK_GETRES, T_CLOCK_MONOTONIC, u_ptr(T_DATA_OFF),
+               0UL, 0UL);
+    ck_ret(c, 0, "clock_getres(MONOTONIC) 成功");
+    ck_u(u_get32(T_DATA_OFF + 0u), 0u, "getres 秒 = 0");
+    ck_u(u_get32(T_DATA_OFF + 4u), 1000000u, "getres 纳秒 = 1 ms");
+    (void)call(c, T_NR_CLOCK_GETRES64, T_CLOCK_MONOTONIC, u_ptr(T_DATA_OFF),
+               0UL, 0UL);
+    ck_ret(c, 0, "clock_getres64(406) 成功");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 8u), 1000000u,
+         "getres64 纳秒按 8 字节铺");
+    (void)call(c, T_NR_CLOCK_GETRES, T_CLOCK_MONOTONIC, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "getres 空指针 = 只问「有没有」");
+    (void)call(c, T_NR_CLOCK_GETRES, T_CLOCK_REALTIME, u_ptr(T_DATA_OFF),
+               0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "getres(REALTIME) -ENOSYS（没有墙钟）");
+    (void)call(c, T_NR_CLOCK_GETRES, 7UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "getres 不认识的 clockid -EINVAL");
+
+    /* ---- sysinfo：只走 64 位 asm-generic 布局（112 字节） ---- */
+    (void)call(c, T_NR_SYSINFO, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "sysinfo 空指针 -EFAULT");
+    {
+        uint32 i;
+
+        for(i = 0u; i < 112u; i++)
+        {
+            g_user[T_DATA_OFF + i] = 0xFFu;
+        }
+    }
+    (void)call(c, T_NR_SYSINFO, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "sysinfo 成功");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 0u), 1234u,
+         "uptime = 内核毫秒 / 1000（stub 内核时间是 1234567 ms）");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 8u), 0u, "loads[0] = 0（不编负载均值）");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 16u), 0u, "loads[1] = 0");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 24u), 0u, "loads[2] = 0");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 32u),
+         (unsigned long)ARKRTOS_ELF_WINDOW_SIZE, "totalram = 用户窗口大小");
+    ck((unsigned long long)u_get64(T_DATA_OFF + 40u) <=
+       (unsigned long long)ARKRTOS_ELF_WINDOW_SIZE, "freeram 不超过 totalram");
+    ck((unsigned long long)u_get64(T_DATA_OFF + 40u) > 0ull, "freeram > 0");
+    ck((unsigned long)u_get8(T_DATA_OFF + 80u) >= 1u, "procs >= 1");
+    ck_u(u_get32(T_DATA_OFF + 104u), 1u, "mem_unit = 1（字节为单位）");
+    ck_u(u_get32(T_DATA_OFF + 96u), 0u, "totalhigh 如实 0");
+    ck_u(u_get32(T_DATA_OFF + 100u), 0u, "freehigh 如实 0");
+    (void)call(c, T_NR_MMAP, 0UL, 0x1000UL, 0UL,
+               (unsigned long)(T_MAP_PRIVATE | T_MAP_ANONYMOUS));
+    ck(c->ret > 0, "先 mmap 一段匿名内存，把堆游标推起来");
+    (void)call(c, T_NR_SYSINFO, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "堆已起之后 sysinfo 仍成功");
+    ck((unsigned long long)u_get64(T_DATA_OFF + 40u) <
+       (unsigned long long)ARKRTOS_ELF_WINDOW_SIZE,
+       "freeram 扣掉了已用的堆");
+    g_to_budget = 0;
+    (void)call(c, T_NR_SYSINFO, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT, "sysinfo 写回失败 -EFAULT");
+
+    /* ---- membarrier：没有跨核屏障原语就报 0 条命令 ---- */
+    (void)call(c, T_NR_MEMBARRIER, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "membarrier(QUERY) = 0 条命令");
+    (void)call(c, T_NR_MEMBARRIER, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "membarrier 不认识的 cmd -EINVAL（不是 ENOSYS）");
+
+    /* ---- statx：mask 只声明真有来源的字段 ---- */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 300u;
+    g_stat_mode = (uint32)(T_ST1_IFREG | T_ST1_0644);
+    g_stat_uid = 0u;
+    g_stat_gid = 0u;
+    g_stat_mtime = 1700000000u;
+    (void)call5(c, T_NR_STATX, (unsigned long)-100L, u_ptr(T_PATH_OFF), 0UL, 0UL,
+                0UL);
+    ck_ret(c, -T_EFAULT, "statx 空缓冲 -EFAULT");
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call5(c, T_NR_STATX, (unsigned long)-100L, u_ptr(T_PATH_OFF), 0UL, 0UL,
+                u_ptr(T_STAT_OFF));
+    ck_ret(c, 0, "statx 绝对路径成功");
+    ck(strcmp(g_stat_path, "/a.txt") == 0, "statx 把命名空间路径交给 VFS");
+    ck_u(u_get32(T_STAT_OFF + 0u),
+         (unsigned long)(T_STATX_TYPE | T_STATX_MODE | T_STATX_UID |
+                         T_STATX_GID | T_STATX_MTIME | T_STATX_SIZE |
+                         T_STATX_BLOCKS), "statx stx_mask 只声明有来源的位");
+    ck_u(u_get32(T_STAT_OFF + 4u), 4096u, "stx_blksize = 4096");
+    ck_u(u_get32(T_STAT_OFF + 20u), 0u, "stx_uid@20");
+    ck_u(u_get32(T_STAT_OFF + 24u), 0u, "stx_gid@24");
+    ck_u(u_get32(T_STAT_OFF + 28u),
+         (unsigned long)(T_ST1_IFREG | T_ST1_0644), "stx_mode@28");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 40u), 300u, "stx_size@40");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 48u), 1u,
+         "stx_blocks@48 = ceil(size/512)");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 112u), 1700000000u,
+         "stx_mtime.tv_sec@112");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 120u), 0u, "stx_mtime.tv_nsec = 0");
+    /* 没有来源的字段保持 0，且不在 mask 里：ino 与 nlink 是 tar/find 会拿去做
+     * 硬链接判断的两个，填假值比「没有」糟。 */
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 32u), 0u, "stx_ino 如实 0");
+    ck_u(u_get32(T_STAT_OFF + 16u), 0u, "stx_nlink 如实 0（不填 1）");
+    u_put_str(T_PATH_OFF, "rel.txt");
+    (void)call5(c, T_NR_STATX, (unsigned long)-100L, u_ptr(T_PATH_OFF), 0UL, 0UL,
+                u_ptr(T_STAT_OFF));
+    ck_ret(c, -T_ENOSYS, "statx 相对路径 + AT_FDCWD → -ENOSYS（没有当前目录）");
+    u_put_str(T_PATH_OFF, "");
+    (void)call5(c, T_NR_STATX, (unsigned long)-100L, u_ptr(T_PATH_OFF), 0UL, 0UL,
+                u_ptr(T_STAT_OFF));
+    ck_ret(c, -T_ENOENT, "statx 空路径且无 AT_EMPTY_PATH → -ENOENT");
+    g_stat_rc = -1;
+    u_put_str(T_PATH_OFF, "/gone.txt");
+    (void)call5(c, T_NR_STATX, (unsigned long)-100L, u_ptr(T_PATH_OFF), 0UL, 0UL,
+                u_ptr(T_STAT_OFF));
+    ck_ret(c, -T_ENOENT, "statx 不存在 -ENOENT");
+    g_stat_rc = 0;
+
+    /* 路径空指针：整条路径拷贝就失败（不是「空路径」语义） */
+    (void)call5(c, T_NR_STATX, (unsigned long)-100L, 0UL, 0UL, 0UL,
+                u_ptr(T_STAT_OFF));
+    ck_ret(c, -T_EFAULT, "statx 路径空指针 -EFAULT");
+    /* 空路径 + AT_EMPTY_PATH + 不存在的 dirfd（且不是 0/1/2）→ -EBADF */
+    u_put_str(T_PATH_OFF, "");
+    (void)call5(c, T_NR_STATX, 99UL, u_ptr(T_PATH_OFF),
+                (unsigned long)T_AT_EMPTY_PATH, 0UL, u_ptr(T_STAT_OFF));
+    ck_ret(c, -T_EBADF, "statx 空路径 + AT_EMPTY_PATH + 坏 dirfd -EBADF");
+    /* 标准流（0/1/2）用 AT_EMPTY_PATH：按字符设备 0666 报 */
+    u_put_str(T_PATH_OFF, "");
+    (void)call5(c, T_NR_STATX, 0UL, u_ptr(T_PATH_OFF),
+                (unsigned long)T_AT_EMPTY_PATH, 0UL, u_ptr(T_STAT_OFF));
+    ck_ret(c, 0, "statx(0, AT_EMPTY_PATH) 成功");
+    ck_u(u_get32(T_STAT_OFF + 28u),
+         (unsigned long)(T_ST1_IFCHR | 0x1B6u), "标准流按字符设备 0666");
+    /* 写回失败 */
+    u_put_str(T_PATH_OFF, "/a.txt");
+    g_to_budget = 0;
+    (void)call5(c, T_NR_STATX, (unsigned long)-100L, u_ptr(T_PATH_OFF), 0UL, 0UL,
+                u_ptr(T_STAT_OFF));
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT, "statx 写回失败 -EFAULT");
+
+    /* AT_EMPTY_PATH：空路径 + fd → stat 这个 fd 本身（fd 的份在 fd 表里） */
+    fresh(c);
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "statx 用例打开文件 fd 3");
+    /* fd 的路径查不到（文件被删了）→ -ENOENT */
+    g_stat_rc = -1;
+    u_put_str(T_PATH_OFF, "");
+    (void)call5(c, T_NR_STATX, 3UL, u_ptr(T_PATH_OFF),
+                (unsigned long)T_AT_EMPTY_PATH, 0UL, u_ptr(T_STAT_OFF));
+    ck_ret(c, -T_ENOENT, "statx AT_EMPTY_PATH 但 fd 的路径查不到 -ENOENT");
+    g_stat_rc = 0;
+    g_stat_size = 512u;
+    u_put_str(T_PATH_OFF, "");
+    (void)call5(c, T_NR_STATX, 3UL, u_ptr(T_PATH_OFF),
+                (unsigned long)T_AT_EMPTY_PATH, 0UL, u_ptr(T_STAT_OFF));
+    ck_ret(c, 0, "statx(AT_EMPTY_PATH) 空路径 → stat fd 本身");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 40u), 512u,
+         "AT_EMPTY_PATH 的 stx_size 来自 fd 的路径");
+}
+#endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 /* 分组 9：mprotect / brk / mmap / munmap */
 static void t_mem(t_ctx *c)
@@ -10297,7 +10641,17 @@ static void t_nanosleep(t_ctx *c)
  *   90  = ARM mmap（参数是结构指针，不是六参展开，语义装不进同一个入口）；
  *   403 = clock_gettime64、422 = futex_time64（32 位结构装不下 64 位
  *         timespec，直通会把时间算错而不是报错）。 */
+#define A_NR_GETGID         (47u)
+#define A_NR_GETEGID        (50u)
 #define A_NR_RAW_GETPPID    (64u)
+#define A_NR_SETRLIMIT      (75u)
+#define A_NR_SYSINFO        (116u)
+#define A_NR_GETRLIMIT      (191u)
+#define A_NR_GETGROUPS      (205u)
+#define A_NR_CLOCK_GETRES   (264u)
+#define A_NR_PRLIMIT64      (369u)
+#define A_NR_MEMBARRIER     (389u)
+#define A_NR_STATX          (397u)
 #define A_NR_RAW_MMAP       (90u)
 #define A_NR_RAW_CGT64      (403u)
 #define A_NR_RAW_FUTEX64    (422u)
@@ -10449,6 +10803,70 @@ static void t_arm_nr(t_ctx *c)
     (void)call(c, A_NR_MPROTECT, U_BASE + 0x1000UL, 0x1000UL, 0UL, 0UL);
     ck_ret(c, 0, "ARM mprotect(125) 接受");
 
+    /* --- T1 批在 ARM 档的读数：32 位结构与 64 位结构真的不一样 --- */
+    (void)call(c, A_NR_RAW_GETPPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "ARM getppid(64) = 0");
+    (void)call(c, A_NR_GETGID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "ARM getgid(47) = 0");
+    (void)call(c, A_NR_GETEGID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "ARM getegid(50) = 0");
+    (void)call(c, A_NR_GETGROUPS, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "ARM getgroups(205) = 0");
+
+    /* struct rlimit 在 32 位目标上是两格 4 字节：cur@0 / max@4，整块 8 字节。
+     * 若实现按 64 位铺，这里会读到 0 而不是 8（也正是 LA64 那档读到 8 的原因）。 */
+    (void)call(c, A_NR_GETRLIMIT, (unsigned long)T_RLIMIT_NOFILE,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "ARM getrlimit(191) 成功");
+    ck_u(u_get32(T_DATA_OFF + 0u), 8u, "ARM rlim_cur@0 = fd 表格数");
+    ck_u(u_get32(T_DATA_OFF + 4u), 8u, "ARM rlim_max@4 同值");
+    u_put32(T_DATA_OFF + 0u, 4u);
+    u_put32(T_DATA_OFF + 4u, 4u);
+    (void)call(c, A_NR_SETRLIMIT, (unsigned long)T_RLIMIT_NOFILE,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "ARM setrlimit(75) 降上限成功");
+    u_put32(T_DATA_OFF + 0u, 4u);
+    u_put32(T_DATA_OFF + 4u, 100u);
+    (void)call(c, A_NR_SETRLIMIT, (unsigned long)T_RLIMIT_NOFILE,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "ARM setrlimit(75) 抬上限 -EPERM");
+    (void)call(c, A_NR_GETRLIMIT, (unsigned long)T_RLIMIT_BOGUS,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "ARM getrlimit 不认识的 resource -EINVAL");
+    /* prlimit64 的两格固定 8 字节（rlimit64），与 getrlimit 的 4 字节不同。 */
+    (void)call(c, A_NR_PRLIMIT64, 0UL, (unsigned long)T_RLIMIT_NOFILE, 0UL,
+               u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "ARM prlimit64(369) 成功");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 0u), 8u, "ARM prlimit64 cur 是 8 字节格");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 8u), 8u, "ARM prlimit64 max 是 8 字节格");
+
+    /* sysinfo：32 位目标 64 字节，字段宽度全 4 字节。 */
+    (void)call(c, A_NR_SYSINFO, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "ARM sysinfo(116) 成功（64 字节布局）");
+    ck_u(u_get32(T_DATA_OFF + 0u), 1234u, "ARM uptime@0 = 1234 s");
+    ck_u(u_get32(T_DATA_OFF + 16u), (unsigned long)ARKRTOS_ELF_WINDOW_SIZE,
+         "ARM totalram@16 = 窗口大小");
+    ck(u_get32(T_DATA_OFF + 40u) >= 1u, "ARM procs@40 >= 1");
+    ck_u(u_get32(T_DATA_OFF + 52u), 1u, "ARM mem_unit@52 = 1");
+    ck_u(u_get32(T_DATA_OFF + 56u), 0u, "ARM _f 尾巴清零");
+
+    /* 时钟分辨率 / 屏障 / statx 在 32 位目标上同样按 4 字节 long 铺。 */
+    (void)call(c, A_NR_CLOCK_GETRES, (unsigned long)T_CLOCK_MONOTONIC,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "ARM clock_getres(264) 成功");
+    ck_u(u_get32(T_DATA_OFF + 4u), 1000000u, "ARM getres 纳秒 = 1 ms");
+    (void)call(c, A_NR_MEMBARRIER, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "ARM membarrier(389) QUERY = 0");
+    g_stat_rc = 0;
+    g_stat_size = 300u;
+    g_stat_mode = (uint32)(T_ST1_IFREG | T_ST1_0644);
+    g_stat_mtime = 1700000000u;
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call5(c, A_NR_STATX, (unsigned long)-100L, u_ptr(T_PATH_OFF), 0UL, 0UL,
+                u_ptr(T_STAT_OFF));
+    ck_ret(c, 0, "ARM statx(397) 成功");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 40u), 300u, "ARM statx stx_size@40");
+
     /* mmap2(192)：offset 传的是**页号**。
      *   a) 匿名映射成功，游标被推过去；
      *   b) 非匿名 + 坏 fd → -EBADF（说明确实进了文件映射那条路）；
@@ -10501,8 +10919,7 @@ static void t_arm_nr(t_ctx *c)
 
     /* --- 表里没有的号：必须 -ENOSYS，且计进 OTHER（3） --- */
     n0 = arkrtos_linux_abi_stat(3u);
-    (void)call(c, A_NR_RAW_GETPPID, 0UL, 0UL, 0UL, 0UL);
-    ck_ret(c, -T_ENOSYS, "ARM getppid(64) 未映射回 -ENOSYS（不退化成 write 64）");
+    /* getppid(64) 现已进表（T1 批），不再算未映射，见上面的读数。 */
     (void)call(c, A_NR_RAW_MMAP, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_ENOSYS, "ARM mmap(90) 结构参数版明确不支持");
     (void)call(c, A_NR_RAW_CGT64, 1UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
@@ -10513,7 +10930,7 @@ static void t_arm_nr(t_ctx *c)
     ck_ret(c, -T_ENOSYS, "ARM 私有号 0x0F0001 未映射回 -ENOSYS");
     (void)call(c, 0x0F0006u, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_ENOSYS, "ARM 私有号 0x0F0006 未映射回 -ENOSYS");
-    ck_u(arkrtos_linux_abi_stat(3u) - n0, 6u, "六个未映射号都计进 OTHER");
+    ck_u(arkrtos_linux_abi_stat(3u) - n0, 5u, "五个未映射号都计进 OTHER");
 
     /* --- ARM 私有号：set_tls 与 cacheflush ---
      * set_tls 走端口；宿主这一档端口是弱默认（回 -1），所以必须如实 -ENOSYS，
@@ -10938,6 +11355,7 @@ int main(void)
     t_fcntl_lock(&c);
     t_rseq(&c);
     t_meta(&c);
+    t_compat_t1(&c);
     t_mem(&c);
     t_signal(&c);
     t_execve(&c);

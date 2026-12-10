@@ -1,0 +1,171 @@
+# Linux 二进制 100% 兼容：口径与路线图
+
+> 一句话：**"100% 兼容"不是一句话，是一张记分板 + 一条可以被证伪的路线。**
+> 本文只写两样东西——口径（什么算达成了）和读数（今天到底到哪一步），
+> 并把欠账分成能排期的批次。任何"已经 100% 了"的说法，都必须先过本文
+> §2 的判据，否则不算。
+
+## 1. 为什么要把"100% 兼容"拆开
+
+"完全兼容 Linux 程序"至少混着四件难度完全不同的事：
+
+| # | 层次 | 具体是什么 | 难点在哪 |
+|---|------|-----------|---------|
+| L1 | **静态单文件** | 一个不含 `PT_INTERP` 的 ELF，直接发 syscall | 号表对不对、ABI 字宽对不对、用户指针与窗口边界 |
+| L2 | **动态链接** | `ld.so` + `libc.so`，一次装载两个以上 DSO | 解释器装载、重定位、TLS、auxv |
+| L3 | **真实程序的调用面** | glibc/musl 启动时会摸几十个号（含 `prctl`、`getrandom`、`rseq`、`membarrier`、`clock_getres`…） | 号多且"少一条就崩在启动里"，不跑真实样本发现不了 |
+| L4 | **语义** | `fork` 的 COW、信号的可重启、`epoll` 的就绪语义、`io_uring` 的完成顺序 | 已经不是"号表"问题，是子系统 |
+
+现在的做法是：**L1/L2 用真二进制验，L3 用号表覆盖率记分，L4 按批次逐项钉语义**。
+四层都不许用"应该没问题"结账。
+
+## 2. 判据：什么才算达成
+
+下面四条**同时**成立，才允许说"这一档 100% 兼容"：
+
+1. **号表覆盖率**（必要条件，本仓自动读数）：`tools/linux_abi_coverage.py`
+   给出 `implemented / total`，且下限只许上提、不许降（本文 §3 是当前基线）。
+   号表基准是 Linux 内核的 `asm-generic/unistd.h`，快照在
+   `tools/data/linux_abi_asm_generic.json`，随仓库走。
+2. **行覆盖率**：`tools/coverage_gate.py` 里 `arkrtos_linux_abi` 的行覆盖率
+   不低于基线（当前 97.60%），且 11 个 `linuxabi*` 宿主档全绿。这一条防的是
+   "号实现了但分支写错没人走到"。
+3. **真二进制跑通**：目标档里至少一个真实工具链产出的二进制在 QEMU 上跑完并
+   打印预期输出（静态 / 动态各一）。只有源码级夹具不算。
+4. **不知道的就回错误码**：没有实现的号必须 `-ENOSYS`，不能"顺手当别的号处理"。
+   `linuxabi` 的 ARM/RV32 两个号段判据就是为了这条。
+
+> 判据 1、2 是机械的、每轮门禁都跑；判据 3 是手工的、每批交付跑一次并在
+> 本文 §4 留读数；判据 4 已经钉在 `tools/linux_abi_gate.py` 与宿主断言里。
+
+## 3. 当前读数（2026-12-10）
+
+```
+$ python tools/linux_abi_coverage.py
+  total       327      # asm-generic 号表（不含 __NR_syscalls 哨兵）
+  implemented  98      # LX_SYS_* 共 124 条，其中 26 条是自有/私有号
+  missing     229
+  coverage    29.97%
+```
+
+```
+$ python tools/coverage_gate.py --jobs 6
+ok   arkrtos_linux_abi  97.62%  (基线 97.60%)      # 11 个 linuxabi* 宿主档行覆盖并集
+COVERAGE-GATE OK (82 个模块)
+```
+
+读法（很重要，别把 30% 当成"还差 70% 就完事"）：
+
+- 98 条覆盖的是**启动到跑起来那一段最要命的号**：`openat`/`read`/`write`/
+  `mmap`/`brk`/`clone`/`execve`/`wait4`/`clock_gettime`/`rt_sigaction`/
+  `futex`/`select`/`socket`/`getrandom`/`rseq`… 也就是 L1/L2 必需的骨架。
+- 229 条欠账里有**相当一部分永远不该做**（`bpf`/`kexec`/`module`/
+  `swap`/`mount` 这类需要内核子系统或特权模型）；也有**一部分是真实程序
+  一启动就会摸的**（`prctl`、`getrusage`、`epoll_create1`、`clock_gettime64`）。
+  分桶见 §3.1，排期优先级按"真实样本会不会摸"而不是按号大小。
+
+### 3.1 欠账分桶（互斥，合计 229）
+
+| 桶 | 条数 | 内容 | 优先级 |
+|----|-----:|------|-------|
+| K 文件系统/路径 | 49 | `chdir`/`fchdir`/`getcwd`、`openat2`、`faccessat2`、`copy_file_range`、`fallocate`、`fsync`/`fdatasync`、`flock`、`execveat`、`readlinkat`/`symlinkat`/`linkat`/`mknodat`… | **T2 先做**：`cd`、`ls`、`cp` 这类程序一进来就要 |
+| J 身份/权限/系统管理 | 52 | `setuid` 族、`setpgid`/`setsid`、`prctl`、`getrusage`、`times`、`waitid`、`capget`/`capset`、`unshare`/`setns`、`mount`/`swap`/`kexec`/`module` 族 | 拆两份：`prctl`/`getrusage`/`waitid`/`setpgid` **T2**；特权子系统**不做**（明确 -EPERM/-ENOSYS 并登记） |
+| C SysV/POSIX IPC | 21 | `mq_*` 8 条、`msg*`/`sem*`/`shm*` 13 条 | T4：多进程程序才用，且本内核没有第二等公民进程 |
+| B 内核子对象类 | 19 | `bpf`、`seccomp`、`keyctl`、`landlock`、`pidfd_*`、`memfd_*`、`userfaultfd`、`process_vm_*` | 不做（`memfd_create` 可在 T3 给一个最小实现，程序自解压常用） |
+| H 时钟/定时器 | 19 | `gettimeofday`/`settimeofday`、`clock_settime`、`adjtimex`、`timer_create` 族、`*_time64` 变体、`getitimer`/`setitimer`、`times` | **T2**：`_time64` 变体是 32 位目标的必答题 |
+| I 内存高级 | 19 | `mremap`、`mlock` 族、`mincore`、`pkey_*`、`readahead`、`remap_file_pages`、`fadvise64`、NUMA 5 条 | 混合：`mremap`/`mlock` 给最小语义 **T3**；NUMA/pkey 不做 |
+| E 事件/多路复用 | 16 | `epoll_*` 4 条、`eventfd2`、`timerfd_*`、`signalfd4`、`inotify_*`、`fanotify_*` | **T3**：`epoll`/`eventfd`/`timerfd` 是真实程序的高频面；`fanotify` 不做 |
+| D xattr 扩展属性 | 12 | `setxattr`/`getxattr`/`listxattr`/`removexattr` × 3 变体 | T5：`cp -a`/`tar` 才摸，可先回 `-ENOTSUP`（要如实） |
+| A io_uring/AIO | 10 | `io_setup`/`io_submit`/`io_getevents` 6 条 + `io_uring_*` 4 条 | 不做；`io_uring` 的完成语义不是"加个号"能给的 |
+| F 网络补充 | 6 | `sendmsg`/`recvmsg`/`sendmmsg`/`recvmmsg`/`socketpair` | **T3**：现有 socket 档只做了 `sendto`/`recvfrom` |
+| G 信号补充 | 6 | `rt_sigpending`/`rt_sigsuspend`/`rt_sigtimedwait`/`rt_sigqueueinfo`/`sigaltstack` | **T3**：`sigaltstack` 是 glibc 启动路径上的常见项 |
+
+> 分桶是**排期工具**，不是判据。判据永远是 §2 那四条。
+
+## 4. 已完成（有读数的，不是"写了代码"）
+
+| 里程碑 | 读数 | 出处 |
+|--------|------|------|
+| L1 静态 Linux ELF（LA64 + RV32） | QEMU `[linux]` 14 条 check + `exit 7`；`[pipe]` 30、`[sig]` 31、`[dup]` 56 | `tools/linux_abi_gate.py` |
+| L2 自研 `ld-ark.so`（`ARKRTOS_USE_DYNLOAD`） | 2×`PASS` + `exit 105`，坏夹具 `exit 127` | `tools/dynlink_gate.py` |
+| L2 真 musl 1.2.5 动态（LA64，自建工具链） | `hello from musl loongarch64` + 全段装载读数 | `docs/真实Linux动态链接-范围与分期.md` §P4 |
+| 号表批 T1：12 个常用号 | `clock_getres`/`getgroups`/`getrlimit`/`setrlimit`/`getppid`/`getgid`/`getegid`/`sysinfo`/`prlimit64`/`membarrier`/`statx`/`clock_getres64`；宿主 **1108 checks / 0 failed**（LA64 布局）+ **124 / 0**（ARM 32 位布局） | `kernelsrc/tests/test_linux_abi_host.c`、`tools/coverage_gate.py` |
+
+## 5. 路线（按批，每批都要有读数）
+
+### T2：文件系统与"程序能 cd / ls / cp"
+
+- `chdir`/`fchdir`/`getcwd`（cwd 三件套，相对路径的根）、`openat2`（含
+  `RESOLVE_*` 的"只认合法旗标，其余 `-EINVAL`"）、`faccessat2`、
+  `readlinkat`/`symlinkat`/`linkat`/`mknodat`、`fallocate`（最小：`0` 与
+  `FALLOC_FL_KEEP_SIZE`）、`fsync`/`fdatasync`（挂到 VFS 的 flush）、
+  `copy_file_range`、`close_range`、`execveat`。
+- 身份面：`prctl`（只认 `PR_SET_NAME`/`PR_GET_NAME`/`PR_SET_DUMPABLE`，
+  其余 `-EINVAL`）、`getrusage`、`times`、`waitid`（复用 `wait4` 的僵尸回收）、
+  `setpgid`/`getpgid`/`setsid`/`getsid`（进程组 = 任务槽号，如实记）。
+- 时钟面：`gettimeofday`/`settimeofday`（`settimeofday` 无非特权实现 → `-EPERM`）、
+  `clock_settime`（同上）、`timerfd_create`/`timerfd_settime`/`timerfd_gettime`、
+  `*_time64` 变体（32 位目标的布局与 T1 的 `rlimit` 同一套做法）。
+
+**判据**：`linux_abi_coverage.py` 覆盖率 ≥ 45%；`arkrtos_linux_abi` 行覆盖率
+不降；QEMU 上跑一个"`cd` + `ls` + `cp`"的夹具。
+
+### T3：事件面与内存高级
+
+- `epoll_create1`/`epoll_ctl`/`epoll_wait`/`epoll_pwait`（就绪语义按现有
+  `select` 的轮询登记来实现，不假装有回调）、`eventfd2`、`signalfd4`、
+  `inotify_init1`/`inotify_add_watch`/`inotify_rm_watch`、`ppoll`。
+- 网络：`sendmsg`/`recvmsg`（含 `MSG_*` 里已有语义的子集）、`socketpair`
+  （`AF_UNIX` 环回）、`sendmmsg`/`recvmmsg`。
+- 信号：`sigaltstack`、`rt_sigpending`、`rt_sigsuspend`、`rt_sigtimedwait`。
+- 内存：`mremap`（同窗口内搬移 + `MREMAP_MAYMOVE` 的最小语义）、
+  `mlock`/`munlock`/`mlockall`/`munlockall`（本内核全是常驻 → 记"钉住"成功）、
+  `mincore`（按窗口内是否映射回答）、`memfd_create`（匿名内存 + fd 的最小档）。
+
+**判据**：覆盖率 ≥ 60%；`epoll`/`eventfd` 有宿主断言 + QEMU 读数。
+
+### T4：IPC 与多进程面
+
+- `mq_*`（POSIX 消息队列，用内核对象池）、`msg*`/`sem*`/`shm*`（SysV）。
+  这一批的前提是"多进程"这件事本身真（现在 `clone` 只有 fork 一档）。
+
+**判据**：覆盖率 ≥ 75%。
+
+### T5：边角与"如实不承诺"
+
+- xattr 12 条：先如实 `-ENOTSUP`（VFS 无属性存储），登记为**明确不支持**；
+  `cp -a` 的降级行为写进文档。
+- 剩余号做一次"逐条表态"：每条要么实现、要么在
+  `docs/Linux可执行文件兼容-系统调用ABI.md` 的"明确不支持"表里出现，
+  **不允许存在"没表态"的号**。这一条是"100%"这个词唯一诚实的收尾方式。
+
+### 不做（并且要写明为什么）
+
+`bpf`、`seccomp`、`kexec`、`init_module`/`finit_module`/`delete_module`、
+`swapon`/`swapoff`、`mount`/`umount2`/`pivot_root`/`fsopen` 族、
+`io_uring_*`、`userfaultfd`、`ptrace`、`process_vm_readv/writev`、
+NUMA（`mbind`/`set_mempolicy` 等）、`perf_event_open`、`fanotify`、
+`lookup_dcookie`、`nfsservctl`、`quotactl`、`vhangup`、`syslog`。
+
+理由统一是**缺子系统**而不是"懒得做"：这些号要么要求内核里存在一个对应的
+机制（模块加载器、块设备层、调度域），要么要求一个特权/审计模型。给它们
+写个返回 0 的壳会让程序**以为成功了然后走错路**，比 `-ENOSYS` 危险得多。
+
+## 6. 仪器（谁产生这些读数）
+
+| 工具 | 作用 |
+|------|------|
+| `tools/linux_abi_coverage.py` | 号表记分板：`--update` 刷快照、`--check PC` 卡下限、`--all` 打全欠账、`--json` 出机器可读 |
+| `tools/data/linux_abi_asm_generic.json` | 号表快照（Linux UAPI，随仓库走，不依赖 `/d/AItools` 路径） |
+| `tools/coverage_gate.py` | `arkrtos_linux_abi` 行覆盖率（11 个 `linuxabi*` 宿主档并集），基线只升不降 |
+| `tools/linux_abi_gate.py` | 开关/号表/ABI 分界/QEMU 读数（14 check + exit 7） |
+| `kernelsrc/tests/test_linux_abi_host.c` | 布局与语义的宿主断言（LA64 64 位布局 + ARM 32 位布局两套） |
+
+## 7. 本文不声称的东西
+
+- 不声称已经 100% 兼容：覆盖率 29.97%，229 条欠账在 §3.1 里逐桶列着。
+- 不声称"号表 100% = 程序 100%"：号是必要条件，语义是另一回事（L4）。
+- 不声称服从 LTP 全量：还没有接 LTP，接的时候要另写一个"跑哪一子集、多少
+  条通过"的读数，不接受"跑起来了"这种说法。
+- 不声称真板已验：所有读数都来自 QEMU/宿主，真板一项未做，见
+  `docs/欠账盘点.md`。
