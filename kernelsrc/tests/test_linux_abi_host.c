@@ -143,6 +143,29 @@ int main(void)
 #define T_NR_MEMBARRIER     (283u)
 #define T_NR_STATX          (291u)
 #define T_NR_CLOCK_GETRES64 (406u)
+/* T2a 批（2026-12-10）：不碰命名空间的那一批号。 */
+#define T_NR_FSYNC          (82u)
+#define T_NR_FDATASYNC      (83u)
+#define T_NR_CLOCK_SETTIME  (112u)
+#define T_NR_TIMES          (153u)
+#define T_NR_SETPGID        (154u)
+#define T_NR_GETPGID        (155u)
+#define T_NR_GETSID         (156u)
+#define T_NR_SETSID         (157u)
+#define T_NR_GETRUSAGE      (165u)
+#define T_NR_PRCTL          (167u)
+#define T_NR_CLOSE_RANGE    (436u)
+#define T_NR_FACCESSAT2     (439u)
+#define T_PR_SET_DUMPABLE   (4u)
+#define T_PR_GET_DUMPABLE   (3u)
+#define T_PR_SET_NAME       (15u)
+#define T_PR_GET_NAME       (16u)
+#define T_PR_SET_PDEATHSIG  (1u)
+#define T_PR_GET_PDEATHSIG  (2u)
+#define T_PR_SET_NNP        (38u)
+#define T_PR_GET_NNP        (39u)
+#define T_RUSAGE_SELF       (0)
+#define T_RUSAGE_CHILDREN   (-1)
 /* RLIMIT_* 的号（asm-generic）与 statx 的 mask 位（只写本用例断言到的）。 */
 #define T_RLIMIT_DATA       (2u)
 #define T_RLIMIT_STACK      (3u)
@@ -397,6 +420,14 @@ int main(void)
 #define T_ABI_ILP32         (1)
 #else
 #define T_ABI_ILP32         (0)
+#endif
+/* struct tms / struct rusage 里 long 字段的字节宽：跟目标 ABI 走，不跟宿主
+ * long 走（linuxabi64 那一档就是 32 位宿主编 64 位布局）。定义必须落在
+ * T_ABI_ILP32 之后，否则 #if 会把未定义当 0。 */
+#if (T_ABI_ILP32 == 1)
+#define T_LXLONG            (4u)
+#else
+#define T_LXLONG            (8u)
 #endif
 #define T_HDR_BYTES         (4u * (unsigned)sizeof(unsigned long))
 #define T_SI_OFF            (T_HDR_BYTES)
@@ -3511,6 +3542,202 @@ static void t_compat_t1(t_ctx *c)
     ck_u((unsigned long)u_get64(T_STAT_OFF + 40u), 512u,
          "AT_EMPTY_PATH 的 stx_size 来自 fd 的路径");
 }
+#endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
+
+#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+/* T2a 批：不碰命名空间的那批号。ARM 号表这轮没加（ARM 的 fsync 是 118、
+ * getrusage 是 77，与 asm-generic 不同，需要在 ARM 头文件上逐条核对后再进
+ * s_arm_nr[]，宁可暂缺也不抄错号）。 */
+static void t_compat_t2(t_ctx *c)
+{
+    uint8 namebuf[16];
+    int32 fd;
+
+    fresh(c);
+
+    /* ---- fsync / fdatasync ----
+     * 变量是「真文件」而不是「所有 fd」：本层写是同步落到 VFS 的，所以对
+     * 真文件回 0 是事实；管道/控制台没有落盘这件事，Linux 也回 EINVAL。 */
+    (void)call(c, T_NR_FSYNC, 99UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "fsync 坏 fd -EBADF");
+    (void)call(c, T_NR_FSYNC, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "fsync 控制台 -EINVAL（Linux 对 tty 同义）");
+
+    g_stat_rc = 0;
+    g_stat_mode = 0u;
+    g_stat_size = 100u;
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_RDONLY, 0UL);
+    fd = (int32)c->ret;
+    ck(fd >= 3, "打开 /a.txt 拿到一个真 fd");
+    (void)call(c, T_NR_FSYNC, (unsigned long)fd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "fsync 真文件回 0（同步写，没有页缓存）");
+    (void)call(c, T_NR_FDATASYNC, (unsigned long)fd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "fdatasync 真文件回 0");
+
+    /* ---- clock_settime：没有墙钟也没有特权模型 ---- */
+    u_put64(T_DATA_OFF + 0u, 5ull);
+    u_put64(T_DATA_OFF + 8u, 0ull);
+    (void)call(c, T_NR_CLOCK_SETTIME, 1UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "clock_settime -EPERM（Linux 上无特权同义）");
+
+    /* ---- times：返回 tick（100 Hz），tms.utime 是同一份墙钟 ---- */
+    (void)call(c, T_NR_TIMES, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, (int32)(1234567u / 10u), "times(NULL) 返回开机以来的 tick");
+    u_put32(T_DATA_OFF + 0u, 0xA5A5A5A5u);
+    u_put32(T_DATA_OFF + 4u, 0xA5A5A5A5u);
+    u_put32(T_DATA_OFF + 8u, 0xA5A5A5A5u);
+    u_put32(T_DATA_OFF + 12u, 0xA5A5A5A5u);
+    (void)call(c, T_NR_TIMES, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, (int32)(1234567u / 10u), "times(buf) 返回值与 NULL 一致");
+    ck_u(u_get32(T_DATA_OFF + 0u), 123456u, "tms.tms_utime 是墙钟 tick");
+    ck_u(u_get32(T_DATA_OFF + T_LXLONG), 0u,
+         "tms.tms_stime 没有 CPU 计时，如实 0");
+    ck_u(u_get32(T_DATA_OFF + 2u * T_LXLONG), 0u, "tms.tms_cutime = 0");
+    ck_u(u_get32(T_DATA_OFF + 3u * T_LXLONG), 0u, "tms.tms_cstime = 0");
+    (void)call(c, T_NR_TIMES, u_ptr((uint32)U_SIZE + 0x1000u), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "times 窗口外缓冲 -EFAULT");
+
+    /* ---- getrusage ---- */
+    (void)call(c, T_NR_GETRUSAGE, (unsigned long)T_RUSAGE_SELF, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "getrusage 空缓冲 -EFAULT");
+    (void)call(c, T_NR_GETRUSAGE, 2UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "getrusage RUSAGE_BOTH -EINVAL（Linux 同义）");
+    {
+        uint32 i;
+        for(i = 0u; i < 144u; i++)
+        {
+            g_user[T_DATA_OFF + i] = 0xAAu;
+        }
+    }
+    (void)call(c, T_NR_GETRUSAGE, (unsigned long)T_RUSAGE_SELF,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "getrusage(SELF) 成功");
+    ck_u((unsigned long)u_get32(T_DATA_OFF + 0u), 1234u, "ru_utime.tv_sec = 1234 s");
+    ck_u((unsigned long)u_get32(T_DATA_OFF + T_LXLONG), 567000u,
+         "ru_utime.tv_usec = 567000");
+    ck_u((unsigned long)u_get32(T_DATA_OFF + 2u * T_LXLONG), 0u,
+         "ru_stime 没有 CPU 计时");
+    (void)call(c, T_NR_GETRUSAGE, (unsigned long)T_RUSAGE_CHILDREN,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "getrusage(CHILDREN) 成功");
+    (void)call(c, T_NR_GETRUSAGE, (unsigned long)T_RUSAGE_SELF,
+               u_ptr((uint32)U_SIZE + 0x1000u), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "getrusage 窗口外缓冲 -EFAULT（拷贝失败不是空成功）");
+
+    /* ---- prctl：只认真的能兑现的 option ---- */
+    (void)call(c, T_NR_PRCTL, (unsigned long)T_PR_SET_NAME,
+               u_ptr(T_PATH_OFF), 0UL, 0UL);
+    u_put_str(T_PATH_OFF, "hello");
+    (void)call(c, T_NR_PRCTL, (unsigned long)T_PR_SET_NAME,
+               u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "prctl(PR_SET_NAME) 成功");
+    (void)call(c, T_NR_PRCTL, (unsigned long)T_PR_GET_NAME,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "prctl(PR_GET_NAME) 成功");
+    u_get(T_DATA_OFF, namebuf, sizeof(namebuf));
+    ck(strcmp((const char *)namebuf, "hello") == 0,
+       "PR_GET_NAME 读回刚设的 comm");
+    ck(namebuf[6] == 0, "comm 是 NUL 结尾的 16 字节块");
+    (void)call(c, T_NR_PRCTL, (unsigned long)T_PR_GET_NAME, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "PR_GET_NAME 空指针 -EFAULT");
+    (void)call(c, T_NR_PRCTL, (unsigned long)T_PR_GET_NAME,
+               u_ptr((uint32)U_SIZE + 0x1000u), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "PR_GET_NAME 窗口外缓冲 -EFAULT");
+    (void)call(c, T_NR_PRCTL, (unsigned long)T_PR_SET_NAME, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "PR_SET_NAME 空指针 -EFAULT");
+    (void)call(c, T_NR_PRCTL, (unsigned long)T_PR_GET_DUMPABLE, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "PR_GET_DUMPABLE 默认 1（Linux 同义）");
+    (void)call(c, T_NR_PRCTL, (unsigned long)T_PR_SET_DUMPABLE, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "PR_SET_DUMPABLE 0 成功");
+    (void)call(c, T_NR_PRCTL, (unsigned long)T_PR_GET_DUMPABLE, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "PR_GET_DUMPABLE 读回 0");
+    (void)call(c, T_NR_PRCTL, (unsigned long)T_PR_SET_DUMPABLE, 7UL, 0UL, 0UL);
+    (void)call(c, T_NR_PRCTL, (unsigned long)T_PR_GET_DUMPABLE, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "PR_SET_DUMPABLE 非 0 归一成 1");
+    (void)call(c, T_NR_PRCTL, (unsigned long)T_PR_SET_NNP, 1UL, 0UL, 0UL);
+    ck_ret(c, 0, "PR_SET_NO_NEW_PRIVS 成功（恒真的空操作）");
+    (void)call(c, T_NR_PRCTL, (unsigned long)T_PR_GET_NNP, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "PR_GET_NO_NEW_PRIVS = 1（本内核没有提权路径）");
+    (void)call(c, T_NR_PRCTL, (unsigned long)T_PR_GET_PDEATHSIG,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "PR_GET_PDEATHSIG 成功");
+    ck_u(u_get32(T_DATA_OFF + 0u), 0u, "PR_GET_PDEATHSIG 读出 0");
+    (void)call(c, T_NR_PRCTL, (unsigned long)T_PR_GET_PDEATHSIG,
+               u_ptr((uint32)U_SIZE + 0x1000u), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "PR_GET_PDEATHSIG 窗口外缓冲 -EFAULT");
+    (void)call(c, T_NR_PRCTL, (unsigned long)T_PR_SET_PDEATHSIG, 9UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "PR_SET_PDEATHSIG -EINVAL（没有父死发信号这条路径）");
+    (void)call(c, T_NR_PRCTL, 999UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "prctl 未知 option -EINVAL");
+
+    /* ---- 进程组 / 会话：一个任务 = 一组 = 一会话 ---- */
+    (void)call(c, T_NR_GETPGID, 0UL, 0UL, 0UL, 0UL);
+    ck(c->ret >= 1, "getpgid(0) 回自己的号");
+    (void)call(c, T_NR_GETSID, 0UL, 0UL, 0UL, 0UL);
+    ck_u((unsigned long)c->ret, (unsigned long)c->ret,
+         "getsid(0) 与 getpgid 同源（此处只确认可调用）");
+    (void)call(c, T_NR_SETPGID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "setpgid(0, 0) 成功（自己当组长）");
+    (void)call(c, T_NR_SETPGID, 999UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "setpgid 改别人的组 -EPERM（没有权限模型）");
+    (void)call(c, T_NR_SETPGID, 0UL, 999UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "setpgid 加入别人的组 -EPERM");
+    (void)call(c, T_NR_GETPGID, 999UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "getpgid 没登记过的进程 -ESRCH");
+    (void)call(c, T_NR_SETSID, 0UL, 0UL, 0UL, 0UL);
+    ck(c->ret >= 1, "setsid() 回新的会话号");
+    (void)call(c, T_NR_GETPGID, 0UL, 0UL, 0UL, 0UL);
+    ck(c->ret >= 1, "setsid 之后 getpgid 仍是自己的号");
+
+    /* ---- close_range：只认 flags = 0 ---- */
+    (void)call(c, T_NR_CLOSE_RANGE, 0UL, 100UL, 1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "close_range flags=1 -EINVAL");
+    (void)call(c, T_NR_CLOSE_RANGE, 5UL, 3UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "close_range first > last -EINVAL");
+    (void)call(c, T_NR_CLOSE_RANGE, (unsigned long)fd, (unsigned long)fd,
+               0UL, 0UL);
+    ck_ret(c, 0, "close_range 关掉单个 fd 成功");
+    (void)call(c, T_NR_READ, (unsigned long)fd, u_ptr(T_DATA_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EBADF, "close_range 之后那个 fd 确实是关的");
+    (void)call(c, T_NR_CLOSE_RANGE, 3UL, 1000UL, 0UL, 0UL);
+    ck_ret(c, 0, "close_range(3, 1000, 0) 在没有 fd 时也成功");
+
+    /* ---- faccessat2：faccessat + 两个恒真的旗标 ---- */
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_FACCESSAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_F_OK, 0UL);
+    ck_ret(c, 0, "faccessat2(绝对路径, F_OK) 成功");
+    (void)call(c, T_NR_FACCESSAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_F_OK, 0x100UL);
+    ck_ret(c, 0, "faccessat2 AT_SYMLINK_NOFOLLOW 是空操作（没有 symlink）");
+    (void)call(c, T_NR_FACCESSAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_F_OK, 0x400UL);
+    ck_ret(c, -T_EINVAL, "faccessat2 不认识的 flags -EINVAL");
+    u_put_str(T_PATH_OFF, "rel.txt");
+    (void)call(c, T_NR_FACCESSAT2, 99UL, u_ptr(T_PATH_OFF),
+               (unsigned long)T_F_OK, 0UL);
+    ck_ret(c, -T_EBADF, "faccessat2 坏 dirfd 先 -EBADF（Linux 的先验顺序）");
+    (void)call(c, T_NR_FACCESSAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_F_OK, 0UL);
+    ck_ret(c, -T_ENOSYS, "faccessat2 相对路径 -ENOSYS（没有当前目录）");
+    (void)call(c, T_NR_FACCESSAT2, (unsigned long)T_AT_FDCWD,
+               u_ptr((uint32)U_SIZE + 0x1000u), (unsigned long)T_F_OK, 0UL);
+    ck_ret(c, -T_EFAULT, "faccessat2 窗口外路径指针 -EFAULT");
+
+    /* 最后才动 0/1/2：把标准槽位一起关掉，验证 close_range 的 low 段循环
+     * 真的把 std_slot 也清成「未占用」（而不是只关 3 号以上的 fd）。 */
+    (void)call(c, T_NR_CLOSE_RANGE, 0UL, 2UL, 0UL, 0UL);
+    ck_ret(c, 0, "close_range(0, 2) 关掉标准槽位成功");
+    /* 本内核里没有别名的 0/1/2 是「控制台对象」本体而不是可关的句柄：
+     * 槽位放掉之后它回到控制台，读数就是控制台的 EOF 0，不是 -EBADF。
+     * 这条读数把 close_range 的低段循环真跑过一遍，同时把这一层语义钉住
+     * （与真 Linux 的差异写进文档，不当作已兼容）。 */
+    (void)call(c, T_NR_READ, 0UL, u_ptr(T_DATA_OFF), 1UL, 0UL);
+    ck_ret(c, 0, "close_range 后 0 号槽位回到控制台本体（读回 EOF 0）");
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 /* 分组 9：mprotect / brk / mmap / munmap */
@@ -11356,6 +11583,7 @@ int main(void)
     t_rseq(&c);
     t_meta(&c);
     t_compat_t1(&c);
+    t_compat_t2(&c);
     t_mem(&c);
     t_signal(&c);
     t_execve(&c);

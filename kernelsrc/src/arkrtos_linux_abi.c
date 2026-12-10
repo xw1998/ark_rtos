@@ -141,6 +141,26 @@
 #define LX_SYS_MEMBARRIER           (283u)  /* membarrier(cmd, flags, cpu_id) */
 #define LX_SYS_STATX                (291u)  /* statx(dirfd, path, flags, mask, buf) */
 
+/* 2026-12-10 兼容面 T2a：**不影响命名空间语义**的那一批。
+ * 有意不放进这一批的：chdir/fchdir/getcwd（要引入「当前目录 + 相对路径
+ * 解析」，是一次命名空间级改动），gettimeofday/settimeofday（本内核没有
+ * 墙钟，如实 -ENOSYS / -EPERM，见 §3 明确不支持表）。 */
+#define LX_SYS_FSYNC                (82u)   /* fsync(fd) */
+#define LX_SYS_FDATASYNC            (83u)   /* fdatasync(fd) */
+#define LX_SYS_CLOCK_SETTIME        (112u)  /* clock_settime：没有墙钟 + 无特权 */
+#define LX_SYS_TIMES                (153u)  /* times(struct tms *) */
+#define LX_SYS_SETPGID              (154u)  /* setpgid(pid, pgid) */
+#define LX_SYS_GETPGID              (155u)  /* getpgid(pid) */
+#define LX_SYS_GETSID               (156u)  /* getsid(pid) */
+#define LX_SYS_SETSID               (157u)  /* setsid() */
+#define LX_SYS_GETRUSAGE            (165u)  /* getrusage(who, struct rusage *) */
+#define LX_SYS_PRCTL                (167u)  /* prctl(option, ...) */
+#define LX_SYS_CLOCK_SETTIME64      (404u)  /* ARM time64 布局：同 -EPERM
+                                             * （407 是 clock_nanosleep_time64，
+                                             *  两个号不能同用） */
+#define LX_SYS_CLOSE_RANGE          (436u)  /* close_range(first, last, flags) */
+#define LX_SYS_FACCESSAT2           (439u)  /* faccessat2(dirfd, path, mode, flags) */
+
 /* 文件元数据与目录语义（B5，2026-11-30）。asm-generic 号；ARM EABI 的号
  * 在 s_arm_nr[] 里映射到这些规范号（参数格不同的走 40xx 私有伪号）。 */
 #define LX_SYS_MKDIRAT              (34u)   /* mkdirat(dirfd, path, mode) */
@@ -1154,6 +1174,8 @@ typedef struct
 #define LX_PROC_MAX   (1u)
 #endif
 
+#define LX_COMM_MAX                 (16u)
+
 typedef struct
 {
     lx_fd_t        fd[LX_MAX_FD];
@@ -1166,6 +1188,16 @@ typedef struct
     /* 父进程号（getppid 的来源）。没有 fork 档时恒 0 —— Linux 的 1 号
      * 进程也是 0，语义一致；fork 时由 lx_proc_fork_child() 登记。 */
     int32          ppid;
+    /* T2a：进程组 / 会话。本内核没有「组」这个对象，pgid 只是一个记住的数，
+     * 0 表示「就是自己」（getpgid/getsid 读它时换成当前号返回）。不用 1 号
+     * 当默认值：那会假装存在一个 init 进程组。 */
+    int32          pgid;
+    /* prctl(PR_SET_NAME)：Linux 里 comm 是 16 字节（含 NUL）。全 0 表示
+     * 「没设过」，PR_GET_NAME 就回空串而不是编一个任务名出来。 */
+    char           comm[LX_COMM_MAX];
+    /* prctl(PR_SET_DUMPABLE)：Linux 默认 1。本内核没有 core dump，但
+     * PR_GET_DUMPABLE 问的是「这个旗标」，如实存一个值比编 0/1 都强。 */
+    uint8          dumpable;
     lx_sigaction_t sig[LX_NSIG];
     lx_sigdetail_t si[LX_NSIG];     /* U-31：每个信号最近一次的来源 */
     uint32         sig_pending;
@@ -1306,6 +1338,14 @@ static void lx_proc_zero(uint32 slot)
     }
     s_proc[slot].sig_pending = 0u;
     s_proc[slot].sig_blocked = 0u;
+    /* T2a：换程序 = 新进程，comm / 进程组 / dumpable 都回到默认。pgid = 0
+     * 在 getpgid 里读作「自己」，dumpable 默认 1（Linux 同义）。 */
+    s_proc[slot].pgid     = 0;
+    s_proc[slot].dumpable = 1u;
+    for(i = 0u; i < (uint32)LX_COMM_MAX; i++)
+    {
+        s_proc[slot].comm[i] = 0;
+    }
 #if (ARKRTOS_USE_LINUX_THREAD == 1)
     s_proc[slot].tgid     = 0;
     s_proc[slot].tgid_gen = 0u;
@@ -8940,6 +8980,398 @@ static int32 lx_statx(void *p_ctx)
     return 0;
 }
 
+/* ============================================================
+ * T2a：不碰命名空间的那批号（2026-12-10）
+ *
+ * 这一批的共同点是「不需要引入当前目录 / 相对路径解析」，因此可以在既有的
+ * 「只有绝对路径」边界之内把语义答对：
+ *   - fsync/fdatasync：本层没有页缓存，写是同步落到 VFS 的，所以对真文件
+ *     回 0 是**事实**而不是敷衍；管道/socket/控制台没有「落盘」，回 -EINVAL
+ *     （Linux 对管道同义）。
+ *   - prctl：只认真的能兑现的四五个 option（comm、dumpable、no_new_privs），
+ *     其余 -EINVAL。PR_SET_PDEATHSIG 不在里面：本内核没有「父死发信号」这条
+ *     路径，认下来就是一个永远不生效的承诺。
+ *   - 进程组 / 会话：内核里没有「组」这个对象，pgid 只记住一个数（0 = 自己）。
+ *     getpgid/getsid 对别人的号回 -ESRCH —— 没有登记过的进程就是不存在。
+ *   - getrusage/times：**没有 CPU 计时**，所以报的是开机以来的墙钟毫秒，
+ *     并在返回值里如实体现；不是把「不知道」写成 0。
+ *   - clock_settime：既没有墙钟、也没有特权模型，-EPERM（Linux 上无特权
+ *     设置时间也是 EPERM，语义一致）。
+ * ============================================================ */
+
+#define LX_RUSAGE_BYTES             (144u)  /* 64 位目标：2×timeval(16)+14×long */
+#define LX_RUSAGE_BYTES32           (72u)   /* 32 位目标：2×timeval(8)+14×long */
+
+/* fd 是否指向一个真实文件（含被 dup 到 0/1/2 的别名）。管道 / socket /
+ * 控制台一律不算：它们没有「已经落盘」这件事可以说。 */
+static int32 lx_fd_is_file(int32 fd)
+{
+    int32 idx;
+
+    if(fd < 0)
+    {
+        return 0;
+    }
+    idx = lx_fd_find(fd);
+    if(idx < 0)
+    {
+        idx = lx_std_slot(fd);      /* dup2(file, 1) 之后 fsync(1) 必须能成 */
+    }
+    if(idx < 0)
+    {
+        return 0;
+    }
+    return (s_fd[idx].kind == (uint8)LX_FD_FILE) ? 1 : 0;
+}
+
+static int32 lx_fd_exists(int32 fd)
+{
+    if((fd >= 0) && (fd <= 2))
+    {
+        return 1;                   /* 标准流总在（没有别名时是控制台） */
+    }
+    return (lx_fd_find(fd) >= 0) ? 1 : 0;
+}
+
+/* fsync(82) / fdatasync(83)：同一份实现 —— 本层没有区分「元数据」与「数据」
+ * 落盘的层次，两者都只能是「假设 VFS 已经写完」。 */
+static int32 lx_fsync(void *p_ctx)
+{
+    int32 fd = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+
+    if(lx_fd_exists(fd) == 0)
+    {
+        return -LX_EBADF;
+    }
+    if(lx_fd_is_file(fd) != 0)
+    {
+        return 0;                   /* 同步写，没有待刷的缓存 */
+    }
+    return -LX_EINVAL;              /* 管道 / socket / 控制台：Linux 同义 */
+}
+
+/* clock_settime(112) / clock_settime64(407)。没有墙钟，也没有特权模型：
+ * 两个都给 -EPERM，与 Linux 上非特权调用一致，不假装设过。 */
+static int32 lx_clock_settime(void *p_ctx)
+{
+    (void)p_ctx;
+    return -LX_EPERM;
+}
+
+/* times(153)：返回开机以来的 tick 数，并回填 struct tms。
+ * CLK_TCK 按 100 定（Linux 的常见值），所以 tick = ms / 10；结构里四项都是
+ * long（32 位目标 4 字节、64 位目标 8 字节）。**没有 CPU 计时**：utime 就是
+ * 墙钟，stime/cutime/cstime 没有来源，如实 0 并在文档里写明。 */
+#define LX_CLK_TCK                  (100u)
+
+static int32 lx_times(void *p_ctx)
+{
+    unsigned long utms = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long long ms = (unsigned long long)arkrtos_kernel_get_time();
+    unsigned long long ticks = ms / (1000ull / (unsigned long long)LX_CLK_TCK);
+    long v[4];
+    /* 宽度跟**目标 ABI** 走，不跟宿主 long 走：宿主上 ARKRTOS_LX_ABI_FORCE64
+     * 会让 32 位宿主编出 64 位布局的那一档。 */
+    uint32 w = (uint32)((LX_ABI_ILP32 == 1) ? 4u : 8u);
+
+    if(utms != 0ul)
+    {
+        uint8 b[32];
+        uint32 i;
+
+        v[0] = (long)ticks;
+        v[1] = 0;
+        v[2] = 0;
+        v[3] = 0;
+        for(i = 0u; i < (uint32)sizeof(b); i++)
+        {
+            b[i] = 0u;
+        }
+        for(i = 0u; i < 4u; i++)
+        {
+            uint32 off = i * w;
+            if(w == 4u)
+            {
+                uint32 x = (uint32)v[i];
+                b[off + 0u] = (uint8)(x & 0xFFu);
+                b[off + 1u] = (uint8)((x >> 8) & 0xFFu);
+                b[off + 2u] = (uint8)((x >> 16) & 0xFFu);
+                b[off + 3u] = (uint8)((x >> 24) & 0xFFu);
+            }
+            else
+            {
+                unsigned long long x = (unsigned long long)v[i];
+                uint32 k;
+                for(k = 0u; k < 8u; k++)
+                {
+                    b[off + k] = (uint8)((x >> (8u * k)) & 0xFFull);
+                }
+            }
+        }
+        if(arkrtos_copy_to_user((void *)utms, b, 4u * w) != 0)
+        {
+            return -LX_EFAULT;
+        }
+    }
+    return (int32)(ticks & 0x7FFFFFFFull);
+}
+
+/* getrusage(165)：who 只认 SELF(0) / CHILDREN(-1) / THREAD(1)。结构里
+ * ru_utime 报开机以来毫秒（**墙钟，不是 CPU 时间**），其余 0；ru_maxrss 与
+ * 页面账本无关，保持 0 并在文档里写明。 */
+static int32 lx_getrusage(void *p_ctx)
+{
+    int32 who = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long ubuf = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    unsigned long long ms;
+    uint8  b[LX_RUSAGE_BYTES];
+    /* 同上：struct rusage 的 long 宽度由目标 ABI 决定（见 LX_ABI_ILP32）。 */
+    uint32 w = (uint32)((LX_ABI_ILP32 == 1) ? 4u : 8u);
+    uint32 bytes = (w == 4u) ? LX_RUSAGE_BYTES32 : LX_RUSAGE_BYTES;
+    uint32 i;
+
+    if((who != 0) && (who != (int32)-1) && (who != 1))
+    {
+        return -LX_EINVAL;          /* Linux：RUSAGE_BOTH(2) 也是 EINVAL */
+    }
+    if(ubuf == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    ms = (unsigned long long)arkrtos_kernel_get_time();
+    for(i = 0u; i < (uint32)sizeof(b); i++)
+    {
+        b[i] = 0u;
+    }
+    /* ru_utime = {tv_sec, tv_usec}：毫秒拆成秒 + 微秒 */
+    {
+        unsigned long long sec  = ms / 1000ull;
+        unsigned long long usec = (ms % 1000ull) * 1000ull;
+        if(w == 4u)
+        {
+            lx_st_put32(b, 0u,  (uint32)sec);
+            lx_st_put32(b, 4u,  (uint32)usec);
+        }
+        else
+        {
+            lx_st_put64(b, 0u,  sec);
+            lx_st_put64(b, 8u,  usec);
+        }
+    }
+    if(arkrtos_copy_to_user((void *)ubuf, b, bytes) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    return 0;
+}
+
+/* prctl(167)：只认能兑现的 option，其余 -EINVAL（Linux 对未知 option 同义）。 */
+#define LX_PR_SET_PDEATHSIG         (1u)
+#define LX_PR_GET_PDEATHSIG         (2u)
+#define LX_PR_GET_DUMPABLE          (3u)
+#define LX_PR_SET_DUMPABLE          (4u)
+#define LX_PR_SET_NAME              (15u)
+#define LX_PR_GET_NAME              (16u)
+#define LX_PR_SET_NO_NEW_PRIVS      (38u)
+#define LX_PR_GET_NO_NEW_PRIVS      (39u)
+
+static int32 lx_prctl(void *p_ctx)
+{
+    uint32 opt = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long a2 = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    char name[LX_COMM_MAX];
+
+    switch(opt)
+    {
+    case LX_PR_SET_NAME:
+    {
+        uint32 i;
+
+        /* Linux 的 comm 是 16 字节定长块，串尾之后必须清零；lx_copy_user_str
+         * 只读到 NUL 就停，不碰 name 的尾巴，所以这里先整块抹 0 再拷。 */
+        for(i = 0u; i < (uint32)LX_COMM_MAX; i++)
+        {
+            name[i] = 0;
+        }
+        if(lx_copy_user_str(a2, name, (uint32)sizeof(name)) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        for(i = 0u; i < (uint32)LX_COMM_MAX; i++)
+        {
+            lx_proc_curp()->comm[i] = name[i];
+        }
+        return 0;
+    }
+    case LX_PR_GET_NAME:
+        if(a2 == 0ul)
+        {
+            return -LX_EFAULT;
+        }
+        if(arkrtos_copy_to_user((void *)a2, lx_proc_curp()->comm,
+                                (uint32)LX_COMM_MAX) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        return 0;
+    case LX_PR_SET_DUMPABLE:
+        lx_proc_curp()->dumpable = (uint8)((a2 == 0ul) ? 0u : 1u);
+        return 0;
+    case LX_PR_GET_DUMPABLE:
+        return (int32)lx_proc_curp()->dumpable;
+    case LX_PR_SET_NO_NEW_PRIVS:
+        /* 本内核没有「执行时涨权限」这件事（谁调用谁就是 root），所以这条是
+         * 恒真的空操作；Linux 也允许重复设置。 */
+        return 0;
+    case LX_PR_GET_NO_NEW_PRIVS:
+        return 1;       /* 没有提权路径 = 永远已经是「不可再涨权」 */
+    case LX_PR_GET_PDEATHSIG:
+        if(a2 == 0ul)
+        {
+            return -LX_EFAULT;
+        }
+        {
+            int32 zero = 0;
+            if(arkrtos_copy_to_user((void *)a2, &zero, 4u) != 0)
+            {
+                return -LX_EFAULT;
+            }
+        }
+        return 0;
+    case LX_PR_SET_PDEATHSIG:
+        /* 没有「父进程退出时发信号」这条路径：认下来就是永远不生效的承诺。 */
+        return -LX_EINVAL;
+    default:
+        return -LX_EINVAL;
+    }
+}
+
+/* setpgid(154) / getpgid(155) / getsid(156) / setsid(157)。
+ *
+ * 内核里没有「进程组」和「会话」这两个对象，只有任务号。这里的取舍是把
+ * pgid 当成一个记住的数（0 = 自己），于是：
+ *   - getpgid(0|自己) / getsid(0|自己) 回自己的号；
+ *   - getpgid(别人的号) 回 -ESRCH（没登记过的进程就是不存在）；
+ *   - setpgid 只接受 pid 0/自己 且 pgid 0/自己，其余 -EPERM（Linux 上改别人
+ *     的组也要权限）；
+ *   - setsid 把自己放进新会话（pgid = 自己），返回自己的号。
+ * 不这么做的话，daemon 化的程序第一步就死在 setsid 上；这么做至少让「一个
+ * 任务就是一组一会话」这件事前后自洽。 */
+static int32 lx_setpgid(void *p_ctx)
+{
+    int32 pid  = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    int32 pgid = (int32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    int32 self = (int32)arkrtos_current_task_id;
+
+    if((pid != 0) && (pid != self))
+    {
+        return -LX_EPERM;           /* 没有权限模型：不去改别人 */
+    }
+    if((pgid != 0) && (pgid != self))
+    {
+        return -LX_EPERM;           /* 只能自成一组的组长 */
+    }
+    lx_proc_curp()->pgid = 0;       /* 0 = 自己 */
+    return 0;
+}
+
+static int32 lx_getpgid(void *p_ctx)
+{
+    int32 pid  = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    int32 self = (int32)arkrtos_current_task_id;
+    int32 pg;
+
+    if((pid != 0) && (pid != self))
+    {
+        return -LX_ESRCH;
+    }
+    pg = lx_proc_curp()->pgid;
+    return (pg == 0) ? self : pg;
+}
+
+static int32 lx_getsid(void *p_ctx)
+{
+    /* 会话号在这个模型里与组号同源（一个任务 = 一组 = 一会话）。 */
+    return lx_getpgid(p_ctx);
+}
+
+static int32 lx_setsid(void *p_ctx)
+{
+    (void)p_ctx;
+    lx_proc_curp()->pgid = 0;       /* 新会话：自己当组长 */
+    return (int32)arkrtos_current_task_id;
+}
+
+/* close_range(436)：只认 flags = 0。CLOSE_RANGE_UNSHARE(2) 需要「共享 fd 表」
+ * 这个前提（本层没有），CLOSE_RANGE_CLOEXEC(4) 需要 execve 时扫描 cloexec
+ * —— 两者都如实 -EINVAL 而不是静默按 0 处理。 */
+static int32 lx_close_range(void *p_ctx)
+{
+    uint32 first = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32 last  = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32 flags = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    uint32 fd;
+
+    if(flags != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    if(first > last)
+    {
+        return -LX_EINVAL;          /* Linux：first > last 是 EINVAL */
+    }
+    if(first <= 2u)
+    {
+        uint32 k;
+        for(k = first; (k <= 2u) && (k <= last); k++)
+        {
+            int32 a = lx_std_slot((int32)k);
+            if(a >= 0)
+            {
+                (void)lx_fd_release((uint32)a, 0u);
+            }
+            lx_proc_curp()->std_slot[k] = 0u;
+        }
+    }
+    for(fd = (first < 3u) ? 3u : first;
+        ((uint32)(fd - 3u) < LX_MAX_FD) && (fd <= last); fd++)
+    {
+        int32 idx = lx_fd_find((int32)fd);
+        if(idx >= 0)
+        {
+            (void)lx_fd_release((uint32)idx, 0u);
+        }
+    }
+    return 0;
+}
+
+/* faccessat2(439)：faccessat + flags。只认 AT_EACCESS(0x200) 与
+ * AT_SYMLINK_NOFOLLOW(0x100)：本层没有 euid 差异（唯一身份 0），也没有
+ * symlink，所以这两个旗标是**恒真的空操作**；其余位如实 -EINVAL。 */
+static int32 lx_faccessat2(void *p_ctx)
+{
+    char  path[LX_PATH_MAX];
+    uint32 amode = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    uint32 flags = ARKRTOS_SVC_ARG(p_ctx, 3u);
+    int32 rc;
+
+    if((flags & ~(0x100u | 0x200u)) != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    rc = lx_copy_path(p_ctx, 1u, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    rc = lx_dirfd_check((int32)ARKRTOS_SVC_ARG(p_ctx, 0u), path);
+    if(rc != 0)
+    {
+        return rc;
+    }
+    return lx_access_core(path, amode);
+}
+
 /* ---------------- utimensat ---------------- */
 
 /* timespec 里 nsec 的两个哨兵值（Linux 的 UTIME_NOW / UTIME_OMIT）。它们不是
@@ -13720,6 +14152,41 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         break;
     case LX_SYS_STATX:
         rc = lx_statx(p_svc_ctx);
+        break;
+    case LX_SYS_FSYNC:
+    case LX_SYS_FDATASYNC:
+        rc = lx_fsync(p_svc_ctx);
+        break;
+    case LX_SYS_CLOCK_SETTIME:
+    case LX_SYS_CLOCK_SETTIME64:
+        rc = lx_clock_settime(p_svc_ctx);
+        break;
+    case LX_SYS_TIMES:
+        rc = lx_times(p_svc_ctx);
+        break;
+    case LX_SYS_GETRUSAGE:
+        rc = lx_getrusage(p_svc_ctx);
+        break;
+    case LX_SYS_PRCTL:
+        rc = lx_prctl(p_svc_ctx);
+        break;
+    case LX_SYS_SETPGID:
+        rc = lx_setpgid(p_svc_ctx);
+        break;
+    case LX_SYS_GETPGID:
+        rc = lx_getpgid(p_svc_ctx);
+        break;
+    case LX_SYS_GETSID:
+        rc = lx_getsid(p_svc_ctx);
+        break;
+    case LX_SYS_SETSID:
+        rc = lx_setsid(p_svc_ctx);
+        break;
+    case LX_SYS_CLOSE_RANGE:
+        rc = lx_close_range(p_svc_ctx);
+        break;
+    case LX_SYS_FACCESSAT2:
+        rc = lx_faccessat2(p_svc_ctx);
         break;
     default:
         s_stat[LX_STAT_ENOSYS]++;
