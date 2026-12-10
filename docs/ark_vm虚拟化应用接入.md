@@ -621,3 +621,57 @@ vm run: --linux not available in this build (ARKVM_NO_LINUX=1)
 | 三份镜像同时驻留的 F401 配置 | 算下来放不下（§13.3），不是"没试"，是**结论** |
 | `stm32f401` Keil 工程接入 | **未做**：那条工程本机无法编译验证，硬改等于交付未验证的构建 |
 | mps2 上的 `fs` 命令族 | 关档（没有块设备、没有 littlefs），`fs` 命令不存在，这是设计 |
+
+## 14. 0.4.0 同步（2026-12-11）
+
+内核 vendored 副本从 0.2.2 升到 **0.4.0（源 `ee7bba4`）**，走的仍是唯一入口
+`tools/sync_arkvm.py --src <ark_vm> --apply`；`kernelsrc/components/arkvm/VENDOR.md`
+与 `kernelsrc/include/arkrtos_arkvm_sync.h` 一同更新版本 / commit / ABI，`ci_gate`
+的 `arkvm-vendor` 项逐字校验这三处一致。
+
+### 14.1 为什么不是「回填 0.2.2」
+
+本页 §12/§13 与 `ark_tcp协议栈接入.md` 都曾记过「源仓库 HEAD 只有 0.1.0，0.2.2
+的 commit 已不存在」。**那条是误判**：本地 `ark_vm` 仓库没 `git fetch`，工作区停在
+0.1.0；远端 `origin/master` 早已推进到 0.4.0，历史
+`2f3b41a(0.1.0) → 8059924(0.2.1) → 6356d39(0.2.2) → 16de1e0(0.3.0) →
+e3e8cdd(0.3.1) → c98de78 → 5f16f08(0.3.2) → 986217d(0.3.3) → ee7bba4(0.4.0)`
+完整。取证：`6356d39` 的 `dist/arkvm_amalgam.{h,c}` 与内核 vendored 的 0.2.2
+副本归一化后**字节相同**，证明两者本来就是同一份历史。
+
+本机确实做过一次反向重建（把内核两份 amalgam 拆回源码），它只留在 `ark_vm`
+的本地分支 `backfill-022`，**未推送**，也已无用：那条分支基于 0.1.0 树，缺
+0.3.x/0.4.0 的测试与工具，严格劣于上游。
+
+### 14.2 0.4.0 对内核的接口面
+
+`arkvm_port_t`（`ctx` / `svc` / `console_write` / `yield` / `time_us` / `fault`
+/ `rng` / `#if ARKVM_TRACE trace`）**未变**，`ARKVM_INS_COUNT` 仍 52，guest ABI
+仍 1 —— 所以适配层 `arkrtos_arkvm.c` 与 `.arkvm` 容器格式都不用改，风险只落在
+读数上。源侧增量主要是 `sdk/u64.c`、`tests/test_multi.c`、`tests/test_stream.c`、
+`tools/arkdev.py`、`tools/stream_gate.py`，以及 `svc/arkvm_svc.c` 与
+`tests/baremetal_qemu/*`（新增 `arm-cm3/board.c`）。
+
+### 14.3 读数（`tools/arkvm_gate.py` 四目标，2026-12-11）
+
+```
+== loongarch64 ==          PASS（第 1 次启动）  日志变异自检 7/7
+== riscv32 ==              PASS（第 1 次启动）  日志变异自检 7/7
+== mps2_an386 ==           PASS（第 1 次启动）  日志变异自检 7/7
+== mps2_an386_nolinux ==   PASS（第 1 次启动）  日志变异自检 7/7
+跨目标一致性：PASS        跨目标判据变异自检 1/1
+ARKVM-GATE OK
+```
+
+linux 人格那条 `[VM] stat abi=linux insns=1762 ecalls=42 traps=0 blocks=0 wakes=0`
+在 0.4.0 下**逐字未变** —— 这条判据本来就是拿来钉死解释器行为的，升级没动它，
+所以「门禁还是绿的」这件事本身是有效读数，不是放宽阈值换来的。
+
+### 14.4 门禁自身的构建环境
+
+`arkvm_gate.py` 的 `build()` 现在自己注入环境：把 `ucrt64/bin` 与 msys2
+`usr/bin` 前置进子进程 `PATH`、`TMP`/`TEMP`/`TMPDIR` 钉到 `D:/AItools/tmp`、
+`make` 用绝对路径调用。根因见 [远程CI与门禁裁剪](远程CI与门禁裁剪.md) §2
+「本机跑法的环境」：`riscv64-unknown-elf-gcc` 是 MSYS2 ucrt64 构建，`cc1` / `as`
+依赖同目录 DLL，Git Bash 默认 `PATH` 里没有它时 gcc 会静默 rc=1，而且报错是
+误导性的「Cannot create temporary file in C:\Windows\: Permission denied」。

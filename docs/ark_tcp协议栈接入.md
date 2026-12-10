@@ -187,5 +187,5 @@ net up         → 打印当前地址与链路状态
 | **两个栈同板互斥未做** | 同开时两个任务抢同一张网卡的 rx | 开档时 `#error` 或 Kconfig `depends` 互斥 |
 | **真板未接** | 无 L3 读数 | 需要一块真网卡板 |
 | **`drvnet.c` 守卫未改** | 见上 | 同上 |
-| **ark_vm 源仓库落后一版** | 内核 `kernelsrc/components/arkvm/` 已是 0.2.2（52 指令），源仓库 `ark_vm` HEAD 只有 0.1.0，0.2.2 的 commit 在源仓库已不存在 | **禁止 `sync_arkvm.py --apply`**（会降级）；要恢复只能从内核两份 amalgam 反向重建 |
+| ~~ark_vm 源仓库落后一版~~（**2026-12-11 订正：误判**） | 当时看到本地 `ark_vm` 停在 0.1.0 就判定「0.2.2 的 commit 已不存在」。真实原因是本地仓库没 `git fetch`：远端 `origin/master` 早已到 0.4.0（`ee7bba4`），0.2.2（`6356d39`）一直在，且其 `dist/arkvm_amalgam.{h,c}` 与内核 vendored 副本归一化后**字节相同** | 已按正常路径 `sync_arkvm.py --apply` 把内核升到 0.4.0（见 `kernelsrc/components/arkvm/VENDOR.md`），不需要反向重建 |
 | **ark_tcp 源仓库 `make test` 在本机跑不起来** | `make` 链路里 cc1 的临时 `.s` 落在 `C:\Windows`（不可写），报 `can't open ...` | 绕过 make、直接 `gcc` 编 139 个 `.c` 已验证通过（46506 checks / 0 fail）；make 的环境问题待查 |

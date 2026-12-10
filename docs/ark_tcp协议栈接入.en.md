@@ -101,6 +101,10 @@ units, and two stacks on one board.
 * Mutual exclusion of the two stacks on one board (`#error` or Kconfig
   `depends`).
 * No board (L3) reading.
-* ark_vm drift: the in-kernel copy is 0.2.2 (52 instructions) while the
-  `ark_vm` repo HEAD only has 0.1.0 and the 0.2.2 commit no longer exists there —
-  **do not run `sync_arkvm.py --apply`**, it would downgrade.
+* ~~ark_vm drift~~ (**corrected 2026-12-11: that was a misreading**). The local
+  `ark_vm` clone sat at 0.1.0 only because it had never been fetched; the remote
+  `origin/master` was already at 0.4.0 (`ee7bba4`) with the full history, and
+  0.2.2 (`6356d39`) is still there — its `dist/arkvm_amalgam.{h,c}` are
+  byte-identical (after line-ending normalisation) to the copy vendored here.
+  The kernel copy has since been upgraded to 0.4.0 through `sync_arkvm.py
+  --apply`; no reverse rebuild was or is needed.
