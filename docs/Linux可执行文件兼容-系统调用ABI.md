@@ -37,7 +37,7 @@ PLV3 空间并跳 `e_entry`（见 [MMU进程模型与ELF装载.md](MMU进程模�
 
 **「静态程序能跑」≠「支持 Linux」。** 第 3 节列的是明确不支持项，一条不含糊。
 
-## 1 支持的系统调用（`lx_dispatch()` 里 **137 个不同的号**（138 个 `case` 标签，`exit_group`、`fsync`/`fdatasync`、`clock_settime`/`clock_settime64` 各共用一个标签），其中下表按号逐个写 **72 个**；另有 2026-12-10 的 T1 批 12 个号（`clock_getres`/`clock_getres_time64`/`getgroups`/`getrlimit`/`setrlimit`/`getppid`/`getgid`/`getegid`/`sysinfo`/`prlimit64`/`membarrier`/`statx`）与 T2a 批 13 个号（`fsync`/`fdatasync`/`clock_settime`/`clock_settime64`/`times`/`setpgid`/`getpgid`/`getsid`/`setsid`/`getrusage`/`prctl`/`close_range`/`faccessat2`）只有号表与宿主断言（LA64 与 ARM 两套布局各一份），没有 QEMU 夹具；号表覆盖率记分板见 `docs/Linux二进制100%兼容-口径与路线图.md`；socket 13 个号与 `pselect6`/`clone`/`wait4`/`futex` 等按档特性写在 §8 各节。下表里 **19 个只有号表与宿主断言**（`pread64`、`lseek`、`ioctl`、`madvise`、`getrandom`、`readv`、`writev`、`mkdirat`、`unlinkat`、`renameat`、`truncate`、`ftruncate`、`faccessat`、`getdents64`、`newfstatat`、`fstat`、`umask`、`nanosleep`、`clock_nanosleep`），其余 53 个有 QEMU 串口夹具读数）
+## 1 支持的系统调用（`lx_dispatch()` 里 **142 个不同的号**（143 个 `case` 标签，`exit_group`、`fsync`/`fdatasync`、`clock_settime`/`clock_settime64` 各共用一个标签），其中下表按号逐个写 **72 个**；另有 2026-12-10 的 T1 批 12 个号（`clock_getres`/`clock_getres_time64`/`getgroups`/`getrlimit`/`setrlimit`/`getppid`/`getgid`/`getegid`/`sysinfo`/`prlimit64`/`membarrier`/`statx`）与 T2a 批 13 个号（`fsync`/`fdatasync`/`clock_settime`/`clock_settime64`/`times`/`setpgid`/`getpgid`/`getsid`/`setsid`/`getrusage`/`prctl`/`close_range`/`faccessat2`）与 T2b 批 5 个号（`getcwd`/`chdir`/`fchdir`/`readlinkat`/`openat2`，引入 per-proc 当前目录与相对路径归一）只有号表与宿主断言（LA64 与 ARM 两套布局各一份），没有 QEMU 夹具；号表覆盖率记分板见 `docs/Linux二进制100%兼容-口径与路线图.md`；socket 13 个号与 `pselect6`/`clone`/`wait4`/`futex` 等按档特性写在 §8 各节。下表里 **19 个只有号表与宿主断言**（`pread64`、`lseek`、`ioctl`、`madvise`、`getrandom`、`readv`、`writev`、`mkdirat`、`unlinkat`、`renameat`、`truncate`、`ftruncate`、`faccessat`、`getdents64`、`newfstatat`、`fstat`、`umask`、`nanosleep`、`clock_nanosleep`），其余 53 个有 QEMU 串口夹具读数）
 
 编号取 `asm-generic`（LoongArch / RISC-V / ARM64 共用这一套）：
 
@@ -47,14 +47,14 @@ PLV3 空间并跳 `e_entry`（见 [MMU进程模型与ELF装载.md](MMU进程模�
 | 24 | `dup3` | 复制到指定号（源是 socket 也照抄句柄；目标槽或 `0..2` 别名指向 socket 仍拒）；`fd 0..2` 走别名（不共享槽）；`O_CLOEXEC` **接受并记账**，`old==new` 明确拒（§8.12） | `dup3(writer, 1) returns 1 -> 1 ok` / `dup3(1, 6, O_CLOEXEC) returns 6 -> 6 ok` / `dup3(reader, writer) overwrites -> 4 ok` |
 | 25 | `fcntl` | 六条 cmd：`F_DUPFD` / `F_GETFD` / `F_SETFD` / `F_GETFL` / `F_SETFL` / `F_DUPFD_CLOEXEC`（最后一条就是 `F_DUPFD` 顺带置 `FD_CLOEXEC`）；其余 cmd 一律 `-EINVAL`（§8.13） | `F_GETFD reads FD_CLOEXEC back -> 1 ok` / `F_GETFL(reader) = O_RDONLY\|O_NONBLOCK = 2048 ok` / `F_DUPFD_CLOEXEC(9) -> 9 = 9 ok` |
 | 29 | `ioctl` | 只认四件事：`FIOCLEX`/`FIONCLEX`（与 `fcntl(F_SETFD)` 落同一格）、`FIONBIO`（与 `F_SETFL(O_NONBLOCK)` 落同一格）、`TIOCGWINSZ`（固定 24x80）、`FIONREAD`（管道读端剩余字节，其余回 0）；`TCGETS`/`TCSETS` 一族与其余一律 `-ENOTTY`（**不伪造 termios**） | 宿主：`FIOCLEX` 与 `fcntl(F_GETFD)` 同值、`winsize = 24x80`、`TCGETS -> -ENOTTY` |
-| 34 | `mkdirat` | 落到 `arkrtos_vfs_app_mkdir()`；`mode` 与 `umask` 都记下但不下传（VFS 的 `mkdir` 固定 0755），见 §1.3；相对路径 + 无当前目录回 `-ENOSYS` | 宿主：`mkdirat -> 0`、撞名 `-EEXIST`、空路径 `-ENOENT` |
+| 34 | `mkdirat` | 落到 `arkrtos_vfs_app_mkdir()`；`mode` 与 `umask` 都记下但不下传（VFS 的 `mkdir` 固定 0755），见 §1.3；相对路径按 cwd（默认 `/`）或目录 fd 解析（T2b） | 宿主：`mkdirat -> 0`、撞名 `-EEXIST`、空路径 `-ENOENT` |
 | 35 | `unlinkat` | `AT_REMOVEDIR` 走 `app_rmdir()`，否则走 `app_unlink()`；VFS 错误码逐个翻成 errno（-7 → `-EEXIST`、-8 → `-ENOTEMPTY`、-9 → `-EROFS`、-10 → `-ENOSPC`、-14 → `-ELOOP`） | 宿主：普通删除 / `AT_REMOVEDIR` / 七种 VFS 错误码映射 |
 | 38 | `renameat` | 两对 `(dirfd, path)`，两个路径都要过 dirfd 前置检查；跨挂载点由 VFS 拒绝 | 宿主：两对路径原样交给 VFS |
 | 45 | `truncate` | 落到 `app_truncate_path(path, len)`；本档可在只读文件系统上失败为 `-EROFS` | 宿主：`truncate(path,128) -> 0`、只读 `-EROFS`、空路径 `-ENOENT` |
 | 46 | `ftruncate` | 先按 fd 找路径，再做 POSIX 的两条前置检查（不是文件 `-EINVAL`、只读打开 `-EINVAL`、目录 `-EISDIR`）；**本档拿不到可写 fd**，见 §1.3 | 宿主：坏 fd `-EBADF`、只读 fd `-EINVAL`、目录 `-EISDIR`、管道 `-EINVAL` |
 | 48 | `faccessat` | 三条判据：`W_OK` 恒 `-EACCES`（VFS 写一律 `-EROFS`，说可写就是撒谎）、`X_OK` 看任一执行位（root 语义）、`R_OK`/`F_OK` 只看存在 | 宿主：`R_OK/F_OK -> 0`、`W_OK -> -EACCES`、0644 上 `X_OK -> -EACCES`、0755 上 `X_OK -> 0` |
 | 52 | `fchmod` | 先按 fd 找路径，再调 `app_chmod()`（不做权限检查，谁调谁就是 root），见 §1.5 | 宿主：`fchmod(3, 0755) -> 0`、stat 读回 0755、坏 fd `-EBADF` |
-| 53 | `fchmodat` | `(dirfd, path, mode, flags)`；普通入口不认 flags（非 0 回 `-EINVAL`），路径过 dirfd 前置检查 | 宿主：绝对路径改 0755 并读回、相对路径 + 坏 dirfd `-EBADF`、相对 + `AT_FDCWD` `-ENOSYS`、空路径 `-ENOENT` |
+| 53 | `fchmodat` | `(dirfd, path, mode, flags)`；普通入口不认 flags（非 0 回 `-EINVAL`），路径过 dirfd 前置检查 | 宿主：绝对路径改 0755 并读回、相对路径 + 坏 dirfd `-EBADF`、相对 + `AT_FDCWD` 按 cwd 解析、空路径 `-ENOENT` |
 | 54 | `fchownat` | `(dirfd, path, uid, gid, flags)`；认 `AT_EMPTY_PATH`（空名走 fd），其余位 `-EINVAL`；`uid`/`gid` 给 `-1` 表示不改 | 宿主：落 uid/gid 并 stat 读回 `st_uid@24`/`st_gid@28`、未知 flags `-EINVAL`、空名无 `AT_EMPTY_PATH` `-ENOENT`、`AT_EMPTY_PATH` 走 fd |
 | 55 | `fchown` | 按 fd 找路径后调 `app_chown()` | 宿主：`fchown(3, 13, 14) -> 0`、`st_gid` 读回 14 |
 | 56 | `openat` | `arkrtos_vfs_app_stat()` 查命名空间；目录返 `-EISDIR` | `openat>0 -> 1 ok` |
@@ -67,7 +67,7 @@ PLV3 空间并跳 `e_entry`（见 [MMU进程模型与ELF装载.md](MMU进程模�
 | 65 | `readv` | 按 iovec 数组逐段调 `lx_read_body()`（与 `read` 完全同一份语义：fd 解析、标准流别名、控制台 EOF、管道阻塞、文件游标）；**先验 fd 再进 iovec**，坏 fd 一律 `-EBADF`；0 长度段跳过、短读即停、已读字节照回；`iovcnt > 1024` 或单段长度超 `INT32_MAX` 回 `-EINVAL`；socket fd 逐段 `recv`（只有第一段允许阻塞重放，见 §8.9） | 宿主：两段 10+20 读满 30、短读 269、`iovcnt 0 -> 0`、坏 fd `-EBADF`、窗口外 iovec `-EFAULT` |
 | 66 | `writev` | 与 `readv` 对称，逐段调 `lx_write_body()`（控制台整行加锁、管道阻塞、文件写 `-ENOSYS`）；短写即停、已写字节照回；socket fd 逐段 `send`（与 `readv` 对称，只有第一段允许阻塞重放） | 宿主：两段 `abcdefg` 一次写出、0 长度段跳过、第二段地址非法时回第一段已写 200、坏 fd `-EBADF`；socket 档另有 25 条（两段读满/短读停当段/`EPENDING` 重放/部分写/超 2GB 段） |
 | 67 | `pread64` | 按 `pos` 直读、**不改 fd 读游标**（`ld.so` 按段表随机访问同一个文件要用） | 无夹具读数（§1.1） |
-| 79 | `newfstatat` | 参数 `(dirfd, path, buf, flags)`；`AT_EMPTY_PATH` + 空路径 → stat 这个 fd；相对路径没有当前目录，先回 `-EBADF`（坏 dirfd）再回 `-ENOSYS`（Linux 的先验顺序）；布局按目标 ABI（LA64 是 128 字节 asm-generic 64 位） | 宿主：LP64 布局逐字段（`st_dev@0`/`st_mode@16`/`st_size@48`/`st_blocks@64`/哨兵@128） |
+| 79 | `newfstatat` | 参数 `(dirfd, path, buf, flags)`；`AT_EMPTY_PATH` + 空路径 → stat 这个 fd；相对路径先验 `-EBADF`（坏 dirfd），再按 cwd/目录 fd 解析（T2b）；布局按目标 ABI（LA64 是 128 字节 asm-generic 64 位） | 宿主：LP64 布局逐字段（`st_dev@0`/`st_mode@16`/`st_size@48`/`st_blocks@64`/哨兵@128） |
 | 80 | `fstat` | 文件与目录 fd 现场问一次 VFS（打开后被改长度也能读对）；`0..2` 无别名按字符设备 0666 报；管道/socket 同样按字符设备报（它们是流，编一个 `st_size` 才是假的） | 宿主：文件 `st_size@48`、fd 0 是 `S_IFCHR\|0666` 且 size 0、坏 fd `-EBADF` |
 | 88 | `utimensat` | `(dirfd, path, times, flags)`：`times == NULL` 用当前时刻；`UTIME_NOW` 取当前、`UTIME_OMIT` 只确认路径存在；两份 timespec 都做范围校验（`tv_nsec >= 1e9`、负秒 `-EINVAL`）；空名字 ≡ `futimens`（走 fd 路径）；VFS 只存 mtime，atime 校验后丢弃（§1.5） | 宿主：15 条，含 `times=NULL`/明确时刻/`UTIME_OMIT`/`UTIME_NOW`/nsec 越界/flags 非 0 `-EINVAL`/空指针 `-EFAULT`/空名字走 fd/`-ENOSYS`/`-EROFS` 映射，以及 ARM 348/412 两种 timespec 布局 |
 | 93 | `exit` | `arkrtos_thread_exit_code_internal()` | `exit code 7` |
@@ -294,6 +294,27 @@ VFS 的同一个节点：`arkrtos_vfs_app_chmod()` / `app_chown()` / `app_utimes
 `-errno`，用无符号写回的话 `-2` 会变成 `4294967294`，程序读到的是天文数字。
 
 ## 3 明确不支持（不是欠账，是不支持）
+
+### 3.0 T2b 命名空间语义与 VFS 缺失对象
+
+T2b 引入 per-proc 当前目录 `cwd`（初值 `/`）与唯一的相对路径归一入口
+`lx_path_resolve()`：绝对路径不查 dirfd、`AT_FDCWD` 用 cwd、目录 fd 用其
+打开时的路径；`.`/`..` 归一（越过根停在根），拼接过长回 `-ENAMETOOLONG`。
+于是 `openat`/`newfstatat`/`fchmodat`/`statx`/`faccessat2`/`mkdirat` 等一批
+入口都支持相对路径，不再回 `-ENOSYS`。
+
+- `getcwd` 回长度（含 NUL），缓冲不够 `-ERANGE`（不截断）；
+- `chdir` 必须是已存在的目录（VFS `st_mode & S_IFDIR`），否则 `-ENOENT`/`-ENOTDIR`；
+- `fchdir` 只认目录 fd，文件/管道/socket/控制台 fd 回 `-ENOTDIR`；
+- `readlinkat`：VFS 没有 symlink 对象，存在但非链接回 `-EINVAL`（Linux 同义）、
+  不存在 `-ENOENT`；
+- `openat2`：`struct open_how` 只认 VER0(24)，`size>24` 的多余字节必须全 0
+  （否则 `-E2BIG`）；`resolve` 只认 `RESOLVE_NO_MAGICLINKS|RESOLVE_NO_SYMLINKS`，
+  `NO_XDEV`/`BENEATH`/`IN_ROOT` 兑现不了回 `-EINVAL`。
+
+**明确不做**：`symlinkat`/`linkat`/`mknodat` —— VFS 里没有符号链接、硬链接、
+设备节点这些对象，做不出能兑现的语义，登记为不支持而不是假装成功。
+
 
 | 项 | 现状 | 为什么 |
 |---|---|---|

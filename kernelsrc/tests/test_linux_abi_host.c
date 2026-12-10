@@ -156,6 +156,12 @@ int main(void)
 #define T_NR_PRCTL          (167u)
 #define T_NR_CLOSE_RANGE    (436u)
 #define T_NR_FACCESSAT2     (439u)
+/* T2b 批（2026-12-10）：命名空间级（当前目录 / 相对路径解析 / 链接）。 */
+#define T_NR_GETCWD         (17u)
+#define T_NR_CHDIR          (49u)
+#define T_NR_FCHDIR         (50u)
+#define T_NR_READLINKAT     (78u)
+#define T_NR_OPENAT2        (437u)
 #define T_PR_SET_DUMPABLE   (4u)
 #define T_PR_GET_DUMPABLE   (3u)
 #define T_PR_SET_NAME       (15u)
@@ -312,6 +318,7 @@ int main(void)
 #define T_EROFS             (30)
 #define T_EPIPE             (32)
 #define T_ENAMETOOLONG      (36)
+#define T_ERANGE            (34)
 #define T_ENOSYS            (38)
 #define T_ENOTTY            (25)
 #define T_ESPIPE            (29)
@@ -3486,7 +3493,7 @@ static void t_compat_t1(t_ctx *c)
     u_put_str(T_PATH_OFF, "rel.txt");
     (void)call5(c, T_NR_STATX, (unsigned long)-100L, u_ptr(T_PATH_OFF), 0UL, 0UL,
                 u_ptr(T_STAT_OFF));
-    ck_ret(c, -T_ENOSYS, "statx 相对路径 + AT_FDCWD → -ENOSYS（没有当前目录）");
+    ck_ret(c, 0, "statx 相对路径 + AT_FDCWD 按 cwd=\"/\" 解析成 /rel.txt");
     u_put_str(T_PATH_OFF, "");
     (void)call5(c, T_NR_STATX, (unsigned long)-100L, u_ptr(T_PATH_OFF), 0UL, 0UL,
                 u_ptr(T_STAT_OFF));
@@ -3721,7 +3728,7 @@ static void t_compat_t2(t_ctx *c)
     ck_ret(c, -T_EBADF, "faccessat2 坏 dirfd 先 -EBADF（Linux 的先验顺序）");
     (void)call(c, T_NR_FACCESSAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
                (unsigned long)T_F_OK, 0UL);
-    ck_ret(c, -T_ENOSYS, "faccessat2 相对路径 -ENOSYS（没有当前目录）");
+    ck_ret(c, 0, "faccessat2 相对路径按 cwd=\"/\" 解析成 /rel.txt");
     (void)call(c, T_NR_FACCESSAT2, (unsigned long)T_AT_FDCWD,
                u_ptr((uint32)U_SIZE + 0x1000u), (unsigned long)T_F_OK, 0UL);
     ck_ret(c, -T_EFAULT, "faccessat2 窗口外路径指针 -EFAULT");
@@ -3736,6 +3743,308 @@ static void t_compat_t2(t_ctx *c)
      * （与真 Linux 的差异写进文档，不当作已兼容）。 */
     (void)call(c, T_NR_READ, 0UL, u_ptr(T_DATA_OFF), 1UL, 0UL);
     ck_ret(c, 0, "close_range 后 0 号槽位回到控制台本体（读回 EOF 0）");
+}
+
+/* 分组 8b：T2b —— 命名空间级（getcwd / chdir / fchdir / readlinkat / openat2）
+ *
+ * 这几个号的共同前提是「进程有一个当前目录」，而 T1/T2a 之前的实现里
+ * 相对路径一律 -ENOSYS。这一组把 cwd 的存在、相对路径的归一（含 ".."）、
+ * 目录 fd 的身份（fchdir）、以及 openat2 的 open_how 解析逐个钉住。 */
+static void t_compat_t2b(t_ctx *c)
+{
+    uint32 i;
+
+    /* ---- getcwd：复位后 cwd = "/" ---- */
+    fresh(c);
+    (void)call(c, T_NR_GETCWD, 0UL, 64UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "getcwd 空缓冲 -EFAULT");
+    (void)call(c, T_NR_GETCWD, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "getcwd size=0 -EINVAL");
+    (void)call(c, T_NR_GETCWD, u_ptr(T_DATA_OFF), 1UL, 0UL, 0UL);
+    ck_ret(c, -T_ERANGE, "getcwd 缓冲只够 1 字节 -ERANGE（不截断）");
+    for(i = 0u; i < 8u; i++)
+    {
+        g_user[T_DATA_OFF + i] = 0x5Au;
+    }
+    (void)call(c, T_NR_GETCWD, u_ptr(T_DATA_OFF), 64UL, 0UL, 0UL);
+    ck_ret(c, 2, "getcwd 复位后返回长度 2（\"/\" + NUL）");
+    ck((g_user[T_DATA_OFF] == (uint8)'/') && (g_user[T_DATA_OFF + 1u] == 0u),
+       "getcwd 写回 \"/\"（含 NUL）");
+
+    /* ---- chdir：必须存在且是目录 ---- */
+    g_stat_rc = -1;
+    u_put_str(T_PATH_OFF, "/dir");
+    (void)call(c, T_NR_CHDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "chdir 不存在 -ENOENT");
+    g_stat_rc = 0;
+    g_stat_mode = 0u;           /* 普通文件 */
+    (void)call(c, T_NR_CHDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOTDIR, "chdir 非目录 -ENOTDIR");
+    g_stat_mode = ARKRTOS_VFS_S_IFDIR;
+    (void)call(c, T_NR_CHDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "chdir 到已存在目录成功");
+    ck(strcmp(g_stat_path, "/dir") == 0, "chdir 把 \"/dir\" 交给 VFS");
+    (void)call(c, T_NR_GETCWD, u_ptr(T_DATA_OFF), 64UL, 0UL, 0UL);
+    ck_ret(c, 5, "chdir 后 getcwd 返回长度 5");
+    ck(strcmp((const char *)&g_user[T_DATA_OFF], "/dir") == 0,
+       "chdir 后 cwd = \"/dir\"");
+
+    /* 相对路径：/dir 下 chdir("sub") → /dir/sub；再 chdir("..") → /dir；
+     * chdir(".") 原地；chdir("/") 回根，根上 ".." 仍停在根。 */
+    u_put_str(T_PATH_OFF, "sub");
+    (void)call(c, T_NR_CHDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "chdir 相对路径按 cwd 解析成功");
+    ck(strcmp(g_stat_path, "/dir/sub") == 0,
+       "相对 \"sub\" 拼成绝对 /dir/sub 交给 VFS");
+    (void)call(c, T_NR_GETCWD, u_ptr(T_DATA_OFF), 64UL, 0UL, 0UL);
+    ck_ret(c, 9, "chdir 相对后 getcwd 返回长度 9");
+    ck(strcmp((const char *)&g_user[T_DATA_OFF], "/dir/sub") == 0,
+       "chdir 相对后 cwd = \"/dir/sub\"");
+    u_put_str(T_PATH_OFF, "..");
+    (void)call(c, T_NR_CHDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "chdir(\"..\") 回上一级成功");
+    ck(strcmp(g_stat_path, "/dir") == 0, "\"..\" 归一成 /dir");
+    u_put_str(T_PATH_OFF, ".");
+    (void)call(c, T_NR_CHDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "chdir(\".\") 原地成功");
+    ck(strcmp(g_stat_path, "/dir") == 0, "\".\" 归一成 /dir（不掉级）");
+    u_put_str(T_PATH_OFF, "/");
+    (void)call(c, T_NR_CHDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "chdir(\"/\") 回根成功");
+    u_put_str(T_PATH_OFF, "..");
+    (void)call(c, T_NR_CHDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "根上 chdir(\"..\") 仍成功（停在根）");
+    ck(strcmp(g_stat_path, "/") == 0, "根上 \"..\" 归一成 /");
+
+    /* ---- fchdir：目录 fd 的身份就是它打开时的路径 ---- */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_mode = ARKRTOS_VFS_S_IFDIR;
+    u_put_str(T_PATH_OFF, "/mnt/ram");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               0UL, 0UL);
+    ck_ret(c, 3, "只读打开目录拿到 fd 3");
+    u_put_str(T_PATH_OFF, "/dir");           /* 先走开 */
+    (void)call(c, T_NR_CHDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "先 chdir 到 /dir");
+    (void)call(c, T_NR_FCHDIR, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "fchdir(目录 fd) 成功");
+    (void)call(c, T_NR_GETCWD, u_ptr(T_DATA_OFF), 64UL, 0UL, 0UL);
+    ck(strcmp((const char *)&g_user[T_DATA_OFF], "/mnt/ram") == 0,
+       "fchdir 把 cwd 换成该目录 fd 打开时的路径");
+    (void)call(c, T_NR_FCHDIR, 99UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "fchdir 坏 fd -EBADF");
+    g_stat_mode = 0u;                        /* 普通文件 fd 不是目录 */
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               0UL, 0UL);
+    ck_ret(c, 4, "打开普通文件拿到 fd 4");
+    (void)call(c, T_NR_FCHDIR, 4UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOTDIR, "fchdir 普通文件 fd -ENOTDIR");
+
+    /* ---- readlinkat：VFS 里没有 symlink 这种对象 ---- */
+    fresh(c);
+    g_stat_rc = 0;
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_READLINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_DATA_OFF), 64UL);
+    ck_ret(c, -T_EINVAL, "readlinkat 存在但非链接 -EINVAL（Linux 同义）");
+    g_stat_rc = -1;
+    (void)call(c, T_NR_READLINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_DATA_OFF), 64UL);
+    ck_ret(c, -T_ENOENT, "readlinkat 不存在 -ENOENT");
+    g_stat_rc = 0;
+    (void)call(c, T_NR_READLINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               0UL, 64UL);
+    ck_ret(c, -T_EFAULT, "readlinkat 空缓冲 -EFAULT");
+    (void)call(c, T_NR_READLINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "readlinkat bufsiz=0 -EINVAL");
+    u_put_str(T_PATH_OFF, "a.txt");          /* 相对路径按 cwd 解析 */
+    (void)call(c, T_NR_READLINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_DATA_OFF), 64UL);
+    ck_ret(c, -T_EINVAL, "readlinkat 相对路径按 cwd 解析后仍 -EINVAL");
+    ck(strcmp(g_stat_path, "/a.txt") == 0, "readlinkat 相对路径拼成 /a.txt");
+
+    /* ---- openat2：openat + struct open_how（flags/mode/resolve 三个 u64） ---- */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_mode = 0u;
+    g_stat_size = 64u;
+    u_put_str(T_PATH_OFF, "/a.txt");
+    u_put64(T_DATA_OFF + 0u, 0ull);   /* flags = O_RDONLY */
+    u_put64(T_DATA_OFF + 8u, 0ull);   /* mode */
+    u_put64(T_DATA_OFF + 16u, 0ull);  /* resolve */
+    (void)call(c, T_NR_OPENAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_DATA_OFF), 24UL);
+    ck_ret(c, 3, "openat2 只读打开成功给 fd 3");
+    ck(strcmp(g_stat_path, "/a.txt") == 0, "openat2 已解析成绝对路径");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "关掉 openat2 拿到的 fd");
+
+    /* flags 白名单：不认识的位 -EINVAL */
+    u_put64(T_DATA_OFF + 0u, 0x80000000ull);
+    (void)call(c, T_NR_OPENAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_DATA_OFF), 24UL);
+    ck_ret(c, -T_EINVAL, "openat2 不认识的 flags 位 -EINVAL");
+
+    /* resolve：NO_SYMLINKS/NO_MAGICLINKS 可兑现；NO_XDEV 兑现不了 */
+    u_put64(T_DATA_OFF + 0u, 0ull);
+    u_put64(T_DATA_OFF + 16u, 0x06ull);   /* NO_MAGICLINKS | NO_SYMLINKS */
+    (void)call(c, T_NR_OPENAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_DATA_OFF), 24UL);
+    ck_ret(c, 3, "openat2 RESOLVE_NO_{SYM,MAGIC}LINKS 成立，打开成功");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    u_put64(T_DATA_OFF + 16u, 0x01ull);   /* NO_XDEV */
+    (void)call(c, T_NR_OPENAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_DATA_OFF), 24UL);
+    ck_ret(c, -T_EINVAL, "openat2 RESOLVE_NO_XDEV 兑现不了 -EINVAL");
+    u_put64(T_DATA_OFF + 16u, 0ull);
+
+    /* size：<24 -EINVAL；==24 主路径；>24 尾部必须全 0，否则 -E2BIG */
+    (void)call(c, T_NR_OPENAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_DATA_OFF), 16UL);
+    ck_ret(c, -T_EINVAL, "openat2 size<24 -EINVAL");
+    for(i = 0u; i < 8u; i++)
+    {
+        g_user[T_DATA_OFF + 24u + i] = 0u;
+    }
+    (void)call(c, T_NR_OPENAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_DATA_OFF), 32UL);
+    ck_ret(c, 3, "openat2 size>24 且尾部全 0 → 打开成功（前向兼容）");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    g_user[T_DATA_OFF + 24u] = 1u;
+    (void)call(c, T_NR_OPENAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_DATA_OFF), 32UL);
+    ck_ret(c, -T_E2BIG, "openat2 size>24 但尾部非 0 → -E2BIG");
+
+    /* 相对路径 + AT_FDCWD：cwd 是 "/" → /a.txt */
+    g_user[T_DATA_OFF + 24u] = 0u;
+    u_put_str(T_PATH_OFF, "a.txt");
+    (void)call(c, T_NR_OPENAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_DATA_OFF), 24UL);
+    ck_ret(c, 3, "openat2 相对路径按 cwd 解析后打开成功");
+    ck(strcmp(g_stat_path, "/a.txt") == 0, "openat2 相对路径拼成 /a.txt");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+
+    /* 坏 dirfd：相对路径先 -EBADF */
+    (void)call(c, T_NR_OPENAT2, 99UL, u_ptr(T_PATH_OFF), u_ptr(T_DATA_OFF), 24UL);
+    ck_ret(c, -T_EBADF, "openat2 坏 dirfd 相对路径 -EBADF");
+
+    /* ---- 目录 fd 当 dirfd：最常用的 openat 形态 ---- */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_mode = ARKRTOS_VFS_S_IFDIR;
+    g_stat_size = 0u;
+    u_put_str(T_PATH_OFF, "/mnt/ram");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               0UL, 0UL);
+    ck_ret(c, 3, "打开目录 /mnt/ram 得 fd 3");
+    g_stat_mode = 0u;                        /* 目标文件 */
+    g_stat_size = 32u;
+    u_put_str(T_PATH_OFF, "inner.txt");
+    (void)call(c, T_NR_OPENAT, 3UL, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 4, "openat(目录 fd, \"inner.txt\") 成功");
+    ck(strcmp(g_stat_path, "/mnt/ram/inner.txt") == 0,
+       "相对名按目录 fd 的路径拼成 /mnt/ram/inner.txt");
+
+    /* ---- 解析层的错误分支：坏 dirfd / 非目录 fd / 空指针 / 超长 ---- */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_mode = 0u;
+    g_stat_size = 64u;
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               0UL, 0UL);
+    ck_ret(c, 3, "打开 /a.txt 得 fd 3（下面当「非目录 fd」用）");
+    u_put_str(T_PATH_OFF, "rel");
+    (void)call(c, T_NR_OPENAT, 99UL, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "openat 坏 dirfd + 相对路径 -EBADF");
+    (void)call(c, T_NR_OPENAT, 3UL, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ENOTDIR, "openat 拿普通文件 fd 当目录 -ENOTDIR");
+    (void)call5(c, T_NR_STATX, 99UL, u_ptr(T_PATH_OFF), 0UL, 0UL,
+                u_ptr(T_STAT_OFF));
+    ck_ret(c, -T_EBADF, "statx 坏 dirfd + 相对路径 -EBADF");
+    (void)call(c, T_NR_READLINKAT, 99UL, u_ptr(T_PATH_OFF),
+               u_ptr(T_DATA_OFF), 64UL);
+    ck_ret(c, -T_EBADF, "readlinkat 坏 dirfd + 相对路径 -EBADF");
+    (void)call(c, T_NR_READLINKAT, (unsigned long)T_AT_FDCWD, 0UL,
+               u_ptr(T_DATA_OFF), 64UL);
+    ck_ret(c, -T_EFAULT, "readlinkat 路径空指针 -EFAULT");
+
+    /* chdir：空指针 / 空路径 / 拼上 cwd 后越界 */
+    (void)call(c, T_NR_CHDIR, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "chdir 空指针 -EFAULT");
+    u_put_str(T_PATH_OFF, "");
+    (void)call(c, T_NR_CHDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "chdir 空路径 -ENOENT");
+    {
+        char longname[63];
+        uint32 j;
+        for(j = 0u; j < 62u; j++)
+        {
+            longname[j] = 'n';
+        }
+        longname[62] = 0;
+        u_put_str(T_PATH_OFF, longname);
+    }
+    (void)call(c, T_NR_CHDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENAMETOOLONG, "chdir 相对路径拼上 cwd 后越界 -ENAMETOOLONG");
+
+    /* fchdir(0)：复位后标准流没有别名，不是目录 */
+    (void)call(c, T_NR_FCHDIR, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "fchdir(0) 没有别名时 -EBADF");
+
+    /* getcwd：写回越界 */
+    (void)call(c, T_NR_GETCWD, u_ptr((uint32)U_SIZE + 0x1000u), 64UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "getcwd 用户缓冲越界 -EFAULT");
+
+    /* openat2 的 open_how 指针 / 长度 / 尾部错误分支 */
+    u_put_str(T_PATH_OFF, "/a.txt");
+    u_put64(T_DATA_OFF + 0u, 0ull);
+    u_put64(T_DATA_OFF + 8u, 0ull);
+    u_put64(T_DATA_OFF + 16u, 0ull);
+    (void)call(c, T_NR_OPENAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               0UL, 24UL);
+    ck_ret(c, -T_EFAULT, "openat2 open_how 空指针 -EFAULT");
+    (void)call(c, T_NR_OPENAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr((uint32)U_SIZE + 0x1000u), 24UL);
+    ck_ret(c, -T_EFAULT, "openat2 open_how 越界 -EFAULT");
+    /* size=32、how 落在窗口末尾 16 字节内：尾部 8 字节已经越界 */
+    (void)call(c, T_NR_OPENAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr((uint32)U_SIZE - 16u), 32UL);
+    ck_ret(c, -T_EFAULT, "openat2 扩展尾部越界 -EFAULT");
+    /* size 比 VER0 多出超过 16 字节：结构体放不下，直接 -E2BIG */
+    (void)call(c, T_NR_OPENAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               u_ptr(T_DATA_OFF), 48UL);
+    ck_ret(c, -T_E2BIG, "openat2 size 超过 24+16 -E2BIG");
+    (void)call(c, T_NR_OPENAT2, (unsigned long)T_AT_FDCWD, 0UL,
+               u_ptr(T_DATA_OFF), 24UL);
+    ck_ret(c, -T_EFAULT, "openat2 路径空指针 -EFAULT");
+
+    /* prctl(PR_GET_PDEATHSIG, NULL)：缓冲判空 */
+    (void)call(c, T_NR_PRCTL, (unsigned long)T_PR_GET_PDEATHSIG, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "prctl(PR_GET_PDEATHSIG, NULL) -EFAULT");
+
+    /* dup(0) 出来的控制台副本：fcntl 必须认它是 console 对象，
+     * 顺带用一个「占了标准槽位」的 fd 把 close_range 的低段循环跑过一遍。 */
+    {
+        int32 cfd;
+        (void)call(c, T_NR_DUP, 0UL, 0UL, 0UL, 0UL);
+        cfd = (int32)c->ret;
+        ck(cfd >= 3, "dup(0) 给一个新的控制台 fd");
+        (void)call(c, T_NR_FCNTL, (unsigned long)cfd, (unsigned long)T_F_GETFL,
+                   0UL, 0UL);
+        ck_ret(c, (int32)(T_O_RDWR | T_O_NONBLOCK),
+               "控制台副本 F_GETFL 报 RDWR|NONBLOCK");
+        /* dup3 到 0：把 0 号标准槽位变成别名槽 */
+        (void)call(c, T_NR_DUP3, (unsigned long)cfd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "dup3 把控制台副本落到 0 号标准槽位");
+        (void)call(c, T_NR_CLOSE_RANGE, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "close_range(0, 0) 释放被占用的标准槽位成功");
+        (void)call(c, T_NR_READ, 0UL, u_ptr(T_DATA_OFF), 1UL, 0UL);
+        ck_ret(c, 0, "释放后 0 号回到控制台本体（读回 EOF 0）");
+    }
 }
 
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
@@ -9598,7 +9907,7 @@ static void t_meta_dir(t_ctx *c)
     u_put_str(T_PATH_OFF, "rel.txt");
     (void)call(c, T_NR_NEWFSTATAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
                u_ptr(T_STAT_OFF), 0UL);
-    ck_ret(c, -T_ENOSYS, "相对路径 + AT_FDCWD 没有当前目录 → -ENOSYS");
+    ck_ret(c, 0, "newfstatat 相对路径按 cwd=\"/\" 解析成 /rel.txt");
     (void)call(c, T_NR_NEWFSTATAT, 99UL, u_ptr(T_PATH_OFF),
                u_ptr(T_STAT_OFF), 0UL);
     ck_ret(c, -T_EBADF, "相对路径 + 坏 dirfd 先回 -EBADF");
@@ -10272,7 +10581,7 @@ static void t_meta_edit(t_ctx *c)
     ck_ret(c, -T_EBADF, "fchmodat 相对路径 + 坏 dirfd -EBADF");
     (void)call(c, T_NR_FCHMODAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
                (unsigned long)T_ST_0755, 0UL);
-    ck_ret(c, -T_ENOSYS, "fchmodat 相对路径 + AT_FDCWD -ENOSYS（没有 cwd）");
+    ck_ret(c, 0, "fchmodat 相对路径按 cwd=\"/\" 解析成 /rel.txt");
     u_put_str(T_PATH_OFF, "");
     (void)call(c, T_NR_FCHMODAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
                (unsigned long)T_ST_0755, 0UL);
@@ -11584,6 +11893,7 @@ int main(void)
     t_meta(&c);
     t_compat_t1(&c);
     t_compat_t2(&c);
+    t_compat_t2b(&c);
     t_mem(&c);
     t_signal(&c);
     t_execve(&c);

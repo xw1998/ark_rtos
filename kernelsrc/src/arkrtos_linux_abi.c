@@ -160,6 +160,14 @@
                                              *  两个号不能同用） */
 #define LX_SYS_CLOSE_RANGE          (436u)  /* close_range(first, last, flags) */
 #define LX_SYS_FACCESSAT2           (439u)  /* faccessat2(dirfd, path, mode, flags) */
+/* T2b（2026-12-10）：命名空间级 —— 当前目录与相对路径。
+ * 这一批的引入让「相对路径」第一次有意义；符号链接那一族（symlinkat /
+ * linkat / mknodat）VFS 里没有对应对象，不在这批里假装支持。 */
+#define LX_SYS_GETCWD                (17u)   /* getcwd(buf, size) */
+#define LX_SYS_CHDIR                 (49u)   /* chdir(path) */
+#define LX_SYS_FCHDIR                (50u)   /* fchdir(fd) */
+#define LX_SYS_READLINKAT            (78u)   /* readlinkat(dirfd, path, buf, size) */
+#define LX_SYS_OPENAT2               (437u)  /* openat2(dirfd, path, how, size) */
 
 /* 文件元数据与目录语义（B5，2026-11-30）。asm-generic 号；ARM EABI 的号
  * 在 s_arm_nr[] 里映射到这些规范号（参数格不同的走 40xx 私有伪号）。 */
@@ -887,6 +895,9 @@ typedef struct
 #define LX_O_NONBLOCK               (0x800u)
 #define LX_O_ASYNC                  (0x2000u)   /* U-29：SIGIO 通知开关位（F_SETFL 认它） */
 #define LX_O_CLOEXEC                (0x80000u)   /* openat / dup3 / pipe2 / socket 都记，exec 时据此还槽 */
+#define LX_O_EXCL                   (0x80u)     /* T2b：openat2 的旗标白名单里认它 */
+#define LX_O_DIRECTORY              (0x10000u)  /* 目录打开（本层由来 open 自己判，旗标只做白名单） */
+#define LX_O_NOFOLLOW               (0x20000u)  /* 本层没有 symlink，认下来是空操作 */
 /* U-21 唯一放开的访问模式：打开**已存在**的文件时 O_RDWR 合法（可写共享映射
  * 的前提）。O_WRONLY 不放开：只写映射的语义要整文件回填，本档没有。 */
 #define LX_O_RDWR                   (0x2u)
@@ -1198,6 +1209,10 @@ typedef struct
     /* prctl(PR_SET_DUMPABLE)：Linux 默认 1。本内核没有 core dump，但
      * PR_GET_DUMPABLE 问的是「这个旗标」，如实存一个值比编 0/1 都强。 */
     uint8          dumpable;
+    /* T2b：当前目录（绝对路径、已归一，根是 "/"）。命名空间里只有一棵树，
+     * 所以「当前目录」就是一个字符串；相对路径 = cwd + "/" + 名字，再过一遍
+     * 归一（吃掉 "." 与 ".."）。新装载的程序回到 "/"。 */
+    char           cwd[LX_PATH_MAX];
     lx_sigaction_t sig[LX_NSIG];
     lx_sigdetail_t si[LX_NSIG];     /* U-31：每个信号最近一次的来源 */
     uint32         sig_pending;
@@ -1346,6 +1361,10 @@ static void lx_proc_zero(uint32 slot)
     {
         s_proc[slot].comm[i] = 0;
     }
+    /* T2b：新程序槽的当前目录是根。exec 保留 cwd 由 fork/exec 路径不动
+     * 这个字段实现（这里只在「新建进程槽」时复位）。 */
+    s_proc[slot].cwd[0] = '/';
+    s_proc[slot].cwd[1] = 0;
 #if (ARKRTOS_USE_LINUX_THREAD == 1)
     s_proc[slot].tgid     = 0;
     s_proc[slot].tgid_gen = 0u;
@@ -4450,22 +4469,17 @@ static int32 lx_rt_sigreturn(void *p_ctx)
 
 /* ---------------------------------------------------------------- 调用 */
 
-static int32 lx_openat(void *p_ctx)
+/* 前置声明：路径解析（lx_dirfd_check 实现在本文件中段）先于 lx_openat 被用到。 */
+static int32 lx_dirfd_check(int32 dirfd, char *path, uint32 cap);
+
+/* 打开一个**已经解析成绝对路径**的名字。openat / openat2 共用这一段。 */
+static int32 lx_open_core(char *path, uint32 flags)
 {
-    char   path[LX_PATH_MAX];
-    uint32 flags = ARKRTOS_SVC_ARG(p_ctx, 2u);
     uint32 size  = 0u;
     uint32 mode  = 0u;
     uint32 isdir = 0u;      /* 1 = 打开的是目录（只能只读，给 LX_FD_DIR 句柄） */
     uint32 wr    = 0u;      /* 1 = 本次以 O_RDWR 打开（只有 FILEMAP 档会给 1） */
-    int32  rc;
     uint32 i;
-
-    rc = lx_copy_path(p_ctx, 1u, path, (uint32)sizeof(path));
-    if(rc != 0)
-    {
-        return rc;
-    }
 
     /* 路径是**命名空间**路径（/mnt/ram/xxx 是挂载点），必须走 VFS 门面；
      * arkrtos_fs_stat_path() 解的是卷内路径，拿错一层问就会把一个存在
@@ -4542,6 +4556,26 @@ static int32 lx_openat(void *p_ctx)
     s_fd[i].used = 1u;
 
     return (int32)(3u + i);
+}
+
+/* openat(56)：目录 fd + 路径 + 旗标。相对路径按当前目录（或目录 fd）解。 */
+static int32 lx_openat(void *p_ctx)
+{
+    char  path[LX_PATH_MAX];
+    int32 rc;
+
+    rc = lx_copy_path(p_ctx, 1u, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    rc = lx_dirfd_check((int32)ARKRTOS_SVC_ARG(p_ctx, 0u), path,
+                        (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    return lx_open_core(path, ARKRTOS_SVC_ARG(p_ctx, 2u));
 }
 
 /* 关掉一个 fd 槽（含管道引用计数）。参数是**显式槽位**：任务退出时收尸
@@ -7645,22 +7679,194 @@ static int32 lx_vfs_to_errno(int32 arc)
     }
 }
 
-/* 相对路径 + 目录 fd 的组合本层解析不了（命名空间只有绝对路径）。但 Linux
- * 的**先验顺序**要照抄：坏 dirfd 先回 -EBADF，再看路径能不能解。 */
-static int32 lx_dirfd_check(int32 dirfd, const char *path)
+/* ---------------- 路径解析：绝对路径 / 相对路径 + 当前目录 ---------------- */
+
+/* 归一化：吃掉连续的 '/'、"." 段，".." 回退一级（到根就不再退），产出一个
+ * 绝对路径。in 必须以 '/' 开头（相对路径先在外面拼成绝对路径）。放不下回
+ * -ENAMETOOLONG；正常时 out 总以 '/' 开头（根是 "/"）。 */
+static int32 lx_path_normalize(const char *in, char *out, uint32 cap)
 {
+    uint32 olen = 0u;
+    uint32 i = 0u;
+
+    if((in == 0) || (out == 0) || (cap < 2u) || (in[0] != '/'))
+    {
+        return -LX_EINVAL;
+    }
+    out[0] = 0;
+    while(in[i] != 0)
+    {
+        uint32 start;
+        uint32 clen;
+        uint32 k;
+
+        while(in[i] == '/')
+        {
+            i++;
+        }
+        start = i;
+        while((in[i] != 0) && (in[i] != '/'))
+        {
+            i++;
+        }
+        clen = i - start;
+        if(clen == 0u)
+        {
+            continue;
+        }
+        if((clen == 1u) && (in[start] == '.'))
+        {
+            continue;
+        }
+        if((clen == 2u) && (in[start] == '.') && (in[start + 1u] == '.'))
+        {
+            while((olen > 0u) && (out[olen - 1u] != '/'))
+            {
+                olen--;
+            }
+            if(olen > 0u)
+            {
+                olen--;             /* 去掉上一级后面那个 '/' */
+            }
+            out[olen] = 0;
+            continue;
+        }
+        if((olen + 1u + clen + 1u) > cap)
+        {
+            return -LX_ENAMETOOLONG;
+        }
+        out[olen] = '/';
+        olen++;
+        for(k = 0u; k < clen; k++)
+        {
+            out[olen + k] = in[start + k];
+        }
+        olen += clen;
+        out[olen] = 0;
+    }
+    if(olen == 0u)
+    {
+        out[0] = '/';
+        out[1] = 0;
+    }
+    return 0;
+}
+
+/* dirfd + 路径 → 归一后的绝对路径，**就地写回** path（调用方的缓冲是
+ * LX_PATH_MAX，与这里的临时缓冲同宽）。
+ *
+ * 先验顺序照抄 Linux：坏 dirfd 先 -EBADF（绝对路径不看 dirfd），目录 fd 上
+ * 没有路径（不是目录）回 -ENOTDIR，空路径回 -ENOENT。相对路径的基准是
+ * 「当前目录」（AT_FDCWD）或那个目录 fd 打开时的路径。 */
+static int32 lx_path_resolve(int32 dirfd, char *path, uint32 cap)
+{
+    char   joined[LX_PATH_MAX];
+    char   out[LX_PATH_MAX];
+    const char *base;
+    uint32 blen = 0u;
+    uint32 plen = 0u;
+    uint32 k;
+    int32  rc;
+
+    if((path == 0) || (cap == 0u))
+    {
+        return -LX_EINVAL;
+    }
     if(path[0] == '/')
     {
-        return 0;           /* 绝对路径：dirfd 被忽略（Linux 同义） */
-    }
-    if(dirfd != LX_AT_FDCWD)
-    {
-        if(lx_fd_valid(dirfd) != 0)
+        rc = lx_path_normalize(path, out, (uint32)sizeof(out));
+        if(rc != 0)
         {
-            return -LX_EBADF;
+            return rc;
         }
     }
-    return -LX_ENOSYS;      /* 没有「当前目录」，也没有按目录 fd 解相对名的实现 */
+    else
+    {
+        if(path[0] == 0)
+        {
+            return -LX_ENOENT;
+        }
+        if(dirfd == LX_AT_FDCWD)
+        {
+            base = lx_proc_curp()->cwd;
+        }
+        else
+        {
+            int32 idx = lx_fd_find(dirfd);
+
+            if(idx < 0)
+            {
+                return -LX_EBADF;
+            }
+            if(s_fd[idx].kind != (uint8)LX_FD_DIR)
+            {
+                return -LX_ENOTDIR;     /* 文件/管道 fd 不能当目录用 */
+            }
+            base = s_fd[idx].path;
+            if(base[0] != '/')
+            {
+                return -LX_ENOTDIR;
+            }
+        }
+        while(base[blen] != 0)
+        {
+            blen++;
+        }
+        while(path[plen] != 0)
+        {
+            plen++;
+        }
+        if((blen + 1u + plen + 1u) > (uint32)sizeof(joined))
+        {
+            return -LX_ENAMETOOLONG;
+        }
+        for(k = 0u; k < blen; k++)
+        {
+            joined[k] = base[k];
+        }
+        if((blen == 0u) || (joined[blen - 1u] != '/'))
+        {
+            joined[blen] = '/';
+            blen++;
+        }
+        for(k = 0u; k < plen; k++)
+        {
+            joined[blen + k] = path[k];
+        }
+        joined[blen + plen] = 0;
+        rc = lx_path_normalize(joined, out, (uint32)sizeof(out));
+        if(rc != 0)
+        {
+            return rc;
+        }
+    }
+
+    /* 写回调用方的缓冲 */
+    {
+        uint32 n = 0u;
+
+        while((out[n] != 0) && ((n + 1u) < cap))
+        {
+            n++;
+        }
+        if(out[n] != 0)
+        {
+            return -LX_ENAMETOOLONG;
+        }
+        for(k = 0u; k <= n; k++)
+        {
+            path[k] = out[k];
+        }
+    }
+    return 0;
+}
+
+/* 老的入口名保留：绝对路径 → 就地归一（幂等），相对路径 → 解成绝对路径。
+ * 每个以路径为参数的调用点都在此之后才碰 VFS，于是「相对路径」这件事只在这
+ * 一处定义。 */
+static int32 lx_dirfd_check(int32 dirfd, char *path, uint32 cap)
+{
+    return lx_path_resolve(dirfd, path, cap);
 }
 
 static int32 lx_stat_path_buf(const char *path, unsigned long ubuf,
@@ -7771,7 +7977,7 @@ static int32 lx_newfstatat(void *p_ctx)
         }
         return lx_stat_fd(dirfd, ubuf, (uint8)LX_ST_NATIVE);
     }
-    rc = lx_dirfd_check(dirfd, path);
+    rc = lx_dirfd_check(dirfd, path, (uint32)sizeof(path));
     if(rc != 0)
     {
         return rc;
@@ -7936,7 +8142,7 @@ static int32 lx_unlinkat(void *p_ctx)
     {
         return -LX_ENOENT;
     }
-    rc = lx_dirfd_check(dirfd, path);
+    rc = lx_dirfd_check(dirfd, path, (uint32)sizeof(path));
     if(rc != 0)
     {
         return rc;
@@ -7969,7 +8175,7 @@ static int32 lx_mkdirat(void *p_ctx)
     {
         return -LX_ENOENT;
     }
-    rc = lx_dirfd_check(dirfd, path);
+    rc = lx_dirfd_check(dirfd, path, (uint32)sizeof(path));
     if(rc != 0)
     {
         return rc;
@@ -8001,12 +8207,12 @@ static int32 lx_renameat(void *p_ctx)
     {
         return -LX_ENOENT;
     }
-    rc = lx_dirfd_check(oldfd, opath);
+    rc = lx_dirfd_check(oldfd, opath, (uint32)sizeof(opath));
     if(rc != 0)
     {
         return rc;
     }
-    rc = lx_dirfd_check(newfd, npath);
+    rc = lx_dirfd_check(newfd, npath, (uint32)sizeof(npath));
     if(rc != 0)
     {
         return rc;
@@ -8190,7 +8396,8 @@ static int32 lx_faccessat(void *p_ctx)
     {
         return rc;
     }
-    rc = lx_dirfd_check((int32)ARKRTOS_SVC_ARG(p_ctx, 0u), path);
+    rc = lx_dirfd_check((int32)ARKRTOS_SVC_ARG(p_ctx, 0u), path,
+                        (uint32)sizeof(path));
     if(rc != 0)
     {
         return rc;
@@ -8307,7 +8514,7 @@ static int32 lx_chmod_path(void *p_ctx, uint32 dirfd, uint32 path_idx,
     {
         return -LX_ENOENT;
     }
-    rc = lx_dirfd_check((int32)dirfd, path);
+    rc = lx_dirfd_check((int32)dirfd, path, (uint32)sizeof(path));
     if(rc != 0)
     {
         return rc;
@@ -8399,7 +8606,7 @@ static int32 lx_fchownat(void *p_ctx)
         }
         return lx_chown_apply(path, uid, gid);
     }
-    rc = lx_dirfd_check(dirfd, path);
+    rc = lx_dirfd_check(dirfd, path, (uint32)sizeof(path));
     if(rc != 0)
     {
         return rc;
@@ -8950,7 +9157,7 @@ static int32 lx_statx(void *p_ctx)
     }
     else
     {
-        rc = lx_dirfd_check(dirfd, path);
+        rc = lx_dirfd_check(dirfd, path, (uint32)sizeof(path));
         if(rc != 0)
         {
             return rc;
@@ -9364,12 +9571,269 @@ static int32 lx_faccessat2(void *p_ctx)
     {
         return rc;
     }
-    rc = lx_dirfd_check((int32)ARKRTOS_SVC_ARG(p_ctx, 0u), path);
+    rc = lx_dirfd_check((int32)ARKRTOS_SVC_ARG(p_ctx, 0u), path,
+                        (uint32)sizeof(path));
     if(rc != 0)
     {
         return rc;
     }
     return lx_access_core(path, amode);
+}
+
+/* ============================================================
+ * T2b：命名空间级的那批号（当前目录 / 相对路径 / openat2）
+ * ============================================================ */
+
+/* chdir(49) / fchdir(50) / getcwd(17)。
+ *
+ * 「当前目录」是本层第一次引入的**命名空间状态**：在此之前所有路径都必须是
+ * 绝对路径。这里把它做成每个进程槽里的一个归一的绝对路径字符串，于是
+ *   - chdir：解析 → 必须是已存在的目录（VFS 的 stat_meta 说它是），才落盘；
+ *   - fchdir：目录 fd 打开时记下的路径就是它的身份，非目录 fd 回 -ENOTDIR；
+ *   - getcwd：把这个字符串整份拷回去（含 NUL），缓冲不够是 -ERANGE ——
+ *     与 Linux 一样，不截断、不部分成功。
+ * 「..」越过根的处理在 lx_path_normalize 里（停在根），与 Linux 同义。 */
+
+/* 把一个绝对路径写进进程槽的 cwd。太长就 -ENAMETOOLONG（不动旧值）。 */
+static int32 lx_cwd_set(const char *path)
+{
+    char  *cwd = lx_proc_curp()->cwd;
+    uint32 n = 0u;
+    uint32 k;
+
+    while((path[n] != 0) && ((n + 1u) < (uint32)LX_PATH_MAX))
+    {
+        n++;
+    }
+    if(path[n] != 0)
+    {
+        return -LX_ENAMETOOLONG;
+    }
+    for(k = 0u; k <= n; k++)
+    {
+        cwd[k] = path[k];
+    }
+    return 0;
+}
+
+static int32 lx_chdir(void *p_ctx)
+{
+    char  path[LX_PATH_MAX];
+    arkrtos_vfs_app_meta_t meta;
+    int32 rc;
+
+    rc = lx_copy_path(p_ctx, 0u, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    rc = lx_dirfd_check((int32)LX_AT_FDCWD, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(arkrtos_vfs_app_stat_meta(path, &meta) < 0)
+    {
+        return -LX_ENOENT;
+    }
+    if((meta.mode & (uint32)ARKRTOS_VFS_S_IFDIR) == 0u)
+    {
+        return -LX_ENOTDIR;
+    }
+    return lx_cwd_set(path);
+}
+
+static int32 lx_fchdir(void *p_ctx)
+{
+    int32 fd = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    int32 idx;
+
+    if((fd >= 0) && (fd <= 2))
+    {
+        idx = lx_std_slot(fd);
+    }
+    else
+    {
+        idx = lx_fd_find(fd);
+    }
+    if(idx < 0)
+    {
+        return -LX_EBADF;
+    }
+    if(s_fd[idx].kind != (uint8)LX_FD_DIR)
+    {
+        return -LX_ENOTDIR;         /* 文件 / 管道 / socket / 控制台都不是目录 */
+    }
+    if(s_fd[idx].path[0] != '/')
+    {
+        return -LX_ENOTDIR;
+    }
+    {
+        char tmp[LX_PATH_MAX];
+        uint32 k = 0u;
+
+        while(s_fd[idx].path[k] != 0)
+        {
+            tmp[k] = s_fd[idx].path[k];
+            k++;
+        }
+        tmp[k] = 0;
+        return lx_cwd_set(tmp);
+    }
+}
+
+static int32 lx_getcwd(void *p_ctx)
+{
+    unsigned long ubuf = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32 size = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    const char *cwd = lx_proc_curp()->cwd;
+    uint32 n = 0u;
+
+    if(ubuf == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    if(size == 0u)
+    {
+        return -LX_EINVAL;
+    }
+    while(cwd[n] != 0)
+    {
+        n++;
+    }
+    if(size < (n + 1u))
+    {
+        return -LX_ERANGE;
+    }
+    if(arkrtos_copy_to_user((void *)ubuf, cwd, n + 1u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    return (int32)(n + 1u);         /* Linux 回的是长度（含 NUL），不是 0 */
+}
+
+/* openat2(437)：openat + 一个显式的 struct open_how。
+ *
+ * 只认**本层真能兑现**的那几个 resolve 位：
+ *   - RESOLVE_NO_SYMLINKS(0x04) / RESOLVE_NO_MAGICLINKS(0x02)：本层没有
+ *     symlink，自然成立；
+ *   - RESOLVE_NO_XDEV / RESOLVE_BENEATH / RESOLVE_IN_ROOT：都要求「跨没跨
+ *     挂载点」「相对某个根」这种本层没有的记账，如实 -EINVAL。
+ * size 只认 VER0(24)。更大只接受「多出来的字节全 0」，否则 -E2BIG。 */
+#define LX_OPEN_HOW_VER0            (24u)
+#define LX_RESOLVE_NO_MAGICLINKS    (0x02ul)
+#define LX_RESOLVE_NO_SYMLINKS      (0x04ul)
+
+static int32 lx_openat2(void *p_ctx)
+{
+    int32  dirfd = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    char   path[LX_PATH_MAX];
+    unsigned long uhow = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    uint32 size = ARKRTOS_SVC_ARG(p_ctx, 3u);
+    unsigned long long how[3];
+    uint32 i;
+    uint32 flags;
+    uint32 resolve;
+    int32  rc;
+
+    if(uhow == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    if(size < (uint32)LX_OPEN_HOW_VER0)
+    {
+        return -LX_EINVAL;
+    }
+    if(size > (uint32)sizeof(how))
+    {
+        uint8  tail[16];
+        uint32 extra = size - (uint32)sizeof(how);
+
+        if(extra > (uint32)sizeof(tail))
+        {
+            return -LX_E2BIG;
+        }
+        for(i = 0u; i < extra; i++)
+        {
+            tail[i] = 0u;
+        }
+        if(arkrtos_copy_from_user(tail,
+                (const void *)(unsigned long)(uhow + sizeof(how)), extra) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        for(i = 0u; i < extra; i++)
+        {
+            if(tail[i] != 0u)
+            {
+                return -LX_E2BIG;   /* 扩展字段必须是 0（Linux 同义） */
+            }
+        }
+    }
+    if(arkrtos_copy_from_user(how, (const void *)uhow,
+                              (uint32)sizeof(how)) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    flags   = (uint32)how[0];
+    resolve = (uint32)how[2];
+    if((resolve & ~(uint32)(LX_RESOLVE_NO_MAGICLINKS |
+                            LX_RESOLVE_NO_SYMLINKS)) != 0u)
+    {
+        return -LX_EINVAL;          /* 其余 resolve 位本层兑现不了 */
+    }
+    if((flags & ~(uint32)(LX_O_ACCMODE | LX_O_CREAT | LX_O_EXCL | LX_O_TRUNC |
+                          LX_O_APPEND | LX_O_NONBLOCK | LX_O_DIRECTORY |
+                          LX_O_NOFOLLOW | LX_O_CLOEXEC)) != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    rc = lx_copy_path(p_ctx, 1u, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    rc = lx_dirfd_check(dirfd, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    return lx_open_core(path, flags);
+}
+
+/* readlinkat(78)：本层没有 symlink。存在但不是链接 → -EINVAL（Linux 对
+ * 「不是符号链接」就是这个）；不存在 → -ENOENT。不假装读出一段内容。 */
+static int32 lx_readlinkat(void *p_ctx)
+{
+    int32  dirfd = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    char   path[LX_PATH_MAX];
+    uint32 bufsiz = ARKRTOS_SVC_ARG(p_ctx, 3u);
+    arkrtos_vfs_app_meta_t meta;
+    int32  rc;
+
+    if(ARKRTOS_SVC_ARG(p_ctx, 2u) == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    if(bufsiz == 0u)
+    {
+        return -LX_EINVAL;
+    }
+    rc = lx_copy_path(p_ctx, 1u, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    rc = lx_dirfd_check(dirfd, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(arkrtos_vfs_app_stat_meta(path, &meta) < 0)
+    {
+        return -LX_ENOENT;
+    }
+    return -LX_EINVAL;              /* VFS 里没有 symlink 这种对象 */
 }
 
 /* ---------------- utimensat ---------------- */
@@ -9499,7 +9963,7 @@ static int32 lx_utimensat(void *p_ctx, uint8 layout)
     }
     else
     {
-        rc = lx_dirfd_check(dirfd, path);
+        rc = lx_dirfd_check(dirfd, path, (uint32)sizeof(path));
         if(rc != 0)
         {
             return rc;
@@ -14187,6 +14651,21 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         break;
     case LX_SYS_FACCESSAT2:
         rc = lx_faccessat2(p_svc_ctx);
+        break;
+    case LX_SYS_GETCWD:
+        rc = lx_getcwd(p_svc_ctx);
+        break;
+    case LX_SYS_CHDIR:
+        rc = lx_chdir(p_svc_ctx);
+        break;
+    case LX_SYS_FCHDIR:
+        rc = lx_fchdir(p_svc_ctx);
+        break;
+    case LX_SYS_READLINKAT:
+        rc = lx_readlinkat(p_svc_ctx);
+        break;
+    case LX_SYS_OPENAT2:
+        rc = lx_openat2(p_svc_ctx);
         break;
     default:
         s_stat[LX_STAT_ENOSYS]++;
