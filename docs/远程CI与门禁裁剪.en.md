@@ -65,6 +65,40 @@ Three conventions:
    `ARKRTOS_GATE_JOBS`); on 12 cores it dropped from "the only single-threaded tail
    of the gate" to about 59 s. Serial semantics and exit codes are unchanged.
 
+### Host environment for the local full run (pinned 2026-12-11)
+
+Run the full profile from **MSYS2 bash** (`D:/AItools/msys2/msys64/usr/bin/bash`),
+not Git Bash, and set these before starting (each entry is a false red already seen,
+not a precaution):
+
+```bash
+export PATH="D:/AItools/msys2/msys64/ucrt64/bin:D:/AItools/msys2/msys64/mingw32/bin:D:/AItools/msys2/msys64/usr/bin:$PATH"
+export TMP=/d/AItools/tmp TEMP=/d/AItools/tmp TMPDIR=/d/AItools/tmp
+export CC="D:/AItools/msys2/msys64/mingw32/bin/gcc.exe"
+export ZIG_GLOBAL_CACHE_DIR='D:/AItools/tmp/zig-cache' ZIG_LOCAL_CACHE_DIR='D:/AItools/tmp/zig-cache'
+```
+
+1. **bash must be the MSYS2 one.** `fdt`'s host self-test links `.exe` files under
+the repo path, which is not ASCII; started from Git Bash, msys2 `ld` reads the path
+as GBK, produces `cannot open output file D:\<mojibake>\...: No such file or
+directory`, and all 7 boards go red. The same script passes 7/7 under MSYS2 bash.
+2. **`ucrt64/bin` belongs on PATH**: `qemu-system-*` and `arm-none-eabi-gcc` live
+there, and `smp` / `imx6ul-*` / `paging` / `elf` / `smp-sym` locate them with
+`which`; without it they degrade to "qemu not found (skip = fake green)".
+3. **`TMP` / `TEMP` / `TMPDIR` must point at `/d/AItools/tmp` (MSYS form)**: with
+the Git-Bash default, msys2 `cc1` / `as` fall back to `C:\Windows` and fail with
+`Fatal error: can't create C:\Windows\ccXXXX.o`. Temp files never go to C: here.
+4. **`CC` must be the mingw32 gcc**: with `ucrt64/bin` first on PATH, `which gcc`
+picks the ucrt64 one, whose binutils report the same `cannot open output file` on
+non-ASCII paths. `test_fdt.py`'s `find_gcc()` reads `CC` first, so pinning it is enough.
+5. **zig needs an explicit cache**: `musl-dyn` builds its fixture with `zig cc`, and
+under MSYS2's `HOME` zig reports `unable to resolve zig cache directory:
+AppDataDirUnavailable`; point both `ZIG_*_CACHE_DIR` at a writable directory.
+
+`tools/arkvm_gate.py` handles items 2 and 3 itself: `build()` prepends `ucrt64/bin`
+and `usr/bin` to the child `PATH`, pins `TMP*` to `D:/AItools/tmp`, and calls `make`
+by absolute path, so running it alone needs none of the exports above.
+
 ## 3. What the remote profile covers (and what it does not)
 
 **Really runs on the runner**: structural checks (partition twins, single address source, encoding/line endings, doc index, API freshness, layout, no partition header, Kconfig output, DTS output, release consistency, softbus sync header) + host build and run checks (utest/sdk-stdio/sbuf/mempool/mq/sync/eset/waitmulti/loader/fifo/fault/coverage/warn-clean/sign-host) + `remote-ci` itself.

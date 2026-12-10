@@ -77,6 +77,39 @@ payload-sign, stack-guard, sec-crc
    `coverage-host` 自己也并行（`--jobs` 经 `ARKRTOS_GATE_JOBS` 传下去），12 核下
    它从「整条门禁唯一的单线程长尾」降到 59 s 量级。串行语义与退出码一字不变。
 
+### 本机跑法的环境（2026-12-11 钉死）
+
+全量档要在 **MSYS2 的 bash**（`D:/AItools/msys2/msys64/usr/bin/bash`）里跑，
+不要在 Git Bash 里跑；启动前把下面几项摆正（每条都是踩过的假红，不是预防性建议）：
+
+```bash
+export PATH="D:/AItools/msys2/msys64/ucrt64/bin:D:/AItools/msys2/msys64/mingw32/bin:D:/AItools/msys2/msys64/usr/bin:$PATH"
+export TMP=/d/AItools/tmp TEMP=/d/AItools/tmp TMPDIR=/d/AItools/tmp
+export CC="D:/AItools/msys2/msys64/mingw32/bin/gcc.exe"
+export ZIG_GLOBAL_CACHE_DIR='D:/AItools/tmp/zig-cache' ZIG_LOCAL_CACHE_DIR='D:/AItools/tmp/zig-cache'
+```
+
+1. **bash 必须是 MSYS2 那一份**。`fdt` 的宿主自检（`tools/dts/test_fdt.py`）要在
+   含中文的仓库路径下链接 `.exe`；从 Git Bash 启动时 msys2 的 `ld` 把路径按 GBK
+   解释成乱码，7 个板子全报 `cannot open output file D:\<乱码>\...: No such file
+   or directory`。同一份脚本换到 MSYS2 bash 下 7/7 全过。
+2. **`ucrt64/bin` 要在 PATH 里**：`qemu-system-*` 与 `arm-none-eabi-gcc` 都在那儿，
+   `smp` / `imx6ul-*` / `paging` / `elf` / `smp-sym` 靠 `which` 找它们，缺了就变成
+   「找不到 qemu（跳过＝假绿）」。
+3. **`TMP` / `TEMP` / `TMPDIR` 指到 `/d/AItools/tmp`（MSYS 路径）**：不设时 MSYS2
+   的 `cc1` / `as` 回退到 `C:\Windows`，报 `Fatal error: can't create
+   C:\Windows\ccXXXX.o`。这同时是本机红线——临时文件不许落 C 盘。
+4. **`CC` 指到 mingw32 的 gcc**：`ucrt64/bin` 摆在 PATH 最前时 `which gcc` 会选中
+   ucrt64 那份，它的 binutils 在非 ASCII 路径下同样报上面那条 `cannot open output
+   file`。`test_fdt.py` 的 `find_gcc()` 优先读 `CC`，把 `CC` 钉到 mingw32 即可。
+5. **zig 的 cache 要显式给**：`musl-dyn` 用 `zig cc` 编夹具，MSYS2 的 `HOME` 下
+   `AppData` 不可解析，zig 报 `unable to resolve zig cache directory:
+   AppDataDirUnavailable`；把两个 `ZIG_*_CACHE_DIR` 指到一个可写目录即可。
+
+`tools/arkvm_gate.py` 自己解决了第 2、3 条：它在 `build()` 里把 `ucrt64/bin` 与
+`usr/bin` 前置进子进程 `PATH`、把 `TMP*` 钉到 `D:/AItools/tmp`，所以单独跑它不
+依赖上面这套 export；它另外把 `make` 用绝对路径调（Git Bash 的默认 PATH 没有 make）。
+
 ## 3. 远程档覆盖到什么（以及不覆盖什么）
 
 **在 runner 上真跑的**：结构类（分区孪生、单一地址源、编码/行尾、文档索引、
