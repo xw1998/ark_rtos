@@ -813,10 +813,12 @@ def check_builds(uv4):
         if not os.path.exists(full):
             fail("build:%s" % name, "missing project")
             continue
-        # UV4 needs an absolute -o path that actually exists; C:\tmp is the
-        # convention in this repo (D:\tmp does not exist and UV4 then silently
-        # writes no log at all).
-        logdir = "C:/tmp" if os.path.isdir("C:/tmp") else os.environ.get("TEMP", ".")
+        # UV4 needs an absolute -o path that actually exists (D:\tmp does not
+        # exist and UV4 then silently writes no log at all).
+        # 目录选择顺序：D:\AItools\tmp（本机统一临时区，禁止往 C 盘落文件）
+        # -> 进程 TEMP -> 当前目录。不再优先 C:\tmp。
+        logdir = next((d for d in ("D:/AItools/tmp", os.environ.get("TEMP", ""))
+                       if d and os.path.isdir(d)), ".")
         log = os.path.join(logdir, "ci_gate_%s.log" % name)
         env = dict(os.environ)
         env.pop("PYTHONHOME", None)
