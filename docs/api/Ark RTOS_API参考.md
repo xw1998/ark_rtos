@@ -17942,10 +17942,10 @@ static int32 lx_wait4(void *p_ctx) {
 3) 槽位被复用后回 -ECHILD（靠注册代次认出来），不把新任务当儿子。
 rusage 指针忽略、一个字节都不写。
 
-### `static int32 lx_pselect6(void *p_ctx) {`
+### `static int32 lx_pselect6(void *p_ctx, uint8 layout) {`
 
 ```c
-static int32 lx_pselect6(void *p_ctx) {
+static int32 lx_pselect6(void *p_ctx, uint8 layout) {
 ```
 
 **pselect6(2)：对文件/管道描述符做就绪等待**
@@ -17961,10 +17961,10 @@ timeout=NULL 是无限等待（本内核按时间片重放）；timeout 是相�
 可写；没有任何对象支撑的描述符被选中回 -EBADF；
 - 没有可重放端口时阻塞路径回 -EAGAIN，不假装睡过。
 
-### `static int32 lx_execve(void *p_ctx) {`
+### `static int32 lx_execve_core(void *p_ctx, uint32 path_arg, uint32 argv_`
 
 ```c
-static int32 lx_execve(void *p_ctx) {
+static int32 lx_execve_core(void *p_ctx, uint32 path_arg, uint32 argv_arg, uint32 envp_arg, const char *pre_path) {
 ```
 
 **execve(path, argv, envp)：把**当前任务自己**的镜像换掉**

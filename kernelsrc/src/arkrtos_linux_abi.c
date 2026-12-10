@@ -183,6 +183,24 @@
  * 墙钟类（gettimeofday / clock_settime）不在这一批：没有 RTC 就没有真实时间
  * 可给，登记为欠账，不拿开机时长冒充。 */
 #define LX_SYS_RENAMEAT2            (276u)  /* renameat2(oldfd, old, newfd, new, flags) */
+
+/* T2d（2026-12-10）：time64 变体与两个"同族但不同号"的入口。
+ *
+ * time64 的含义只有一件事：timespec 是**两个 int64**，与目标字长无关。
+ * 32 位目标（ARM EABI）上 libc 会优先产生这些号（2038 问题），64 位目标
+ * 上也可能出现（源码里显式 _time64 的调用）。所以它们不是"ARM 专属"，
+ * 而是 asm-generic 号表里的正式号 —— 按正式号登记，不再借 ARM 伪号。
+ *
+ * 407 / 412 与 ARM 表里 407 / 412 的映射是同一个号：ARM 档把 407 改成
+ * 4023 再进分发器（避免与 asm-generic 的 407 语义歧义），非 ARM 档原样
+ * 走 407。两条路最终都落到 LX_TS_W64 的实现上。 */
+#define LX_SYS_CLOCK_GETTIME64      (403u)  /* clock_gettime64(clockid, ts) */
+#define LX_SYS_CLOCK_NANOSLEEP64    (407u)  /* clock_nanosleep_time64(clock, flags, rqtp, rmtp) */
+#define LX_SYS_UTIMENSAT64          (412u)  /* utimensat_time64(dirfd, path, times, flags) */
+#define LX_SYS_PSELECT6_TIME64      (413u)  /* pselect6_time64(n, r, w, e, ts, sig) */
+#define LX_SYS_FUTEX64              (422u)  /* futex_time64(uaddr, op, val, ts, ...) */
+#define LX_SYS_EXECVEAT             (281u)  /* execveat(dirfd, path, argv, envp, flags) */
+#define LX_SYS_COPY_FILE_RANGE      (285u)  /* copy_file_range(fd_in, off_in, fd_out, off_out, len, flags) */
 #define LX_SYS_SYNC                 (81u)   /* sync() */
 #define LX_SYS_SYNCFS               (267u)  /* syncfs(fd) */
 #define LX_SYS_SYNC_FILE_RANGE      (84u)   /* sync_file_range(fd, off, nbytes, flags) */
@@ -7046,7 +7064,11 @@ static int32 lx_writev(void *p_ctx)
     return total;
 }
 
-static int32 lx_clock_gettime(void *p_ctx)
+/* 先声明：lx_clock_gettime() 落在 LX_TS_* 与 lx_ts_write() 之前，而它现在
+ * 要按调用号的布局写回（403 clock_gettime64 是 time64、113 是目标自然宽度）。 */
+static int32 lx_ts_write(unsigned long ua, uint8 layout, uint32 ms);
+
+static int32 lx_clock_gettime(void *p_ctx, uint8 layout)
 {
     uint32 clk = ARKRTOS_SVC_ARG(p_ctx, 0u);
     unsigned long ua = ARKRTOS_SVC_ARG(p_ctx, 1u);
@@ -7070,21 +7092,10 @@ static int32 lx_clock_gettime(void *p_ctx)
 
     ms = arkrtos_kernel_get_time();     /* 内核毫秒计数 */
 
-    {
-        /* Linux ABI 的 timespec 用 long：LA64 上是两个 8 字节，RV32 上是
-         * 两个 4 字节。这里用 long 而不是固定宽度类型，才和 UAPI 对齐。 */
-        long ts[2];
-
-        ts[0] = (long)(ms / 1000u);
-        ts[1] = (long)((ms % 1000u) * 1000000u);
-        if(arkrtos_copy_to_user((void *)(unsigned long)ua, ts,
-                                (uint32)sizeof(ts)) != 0)
-        {
-            return -LX_EFAULT;
-        }
-    }
-
-    return 0;
+    /* 落点按调用号的布局铺：113 是「目标自然宽度」（LA64 两个 8 字节、RV32
+     * 两个 4 字节），403 是 time64（两个 8 字节，与目标字长无关）。绝不按
+     * 「拷 unit*2 字节」写——在 32 位目标上那会把 sec 的高 4 字节当成 nsec。 */
+    return lx_ts_write(ua, layout, ms);
 }
 
 /* -------------------------------------------------- 睡眠（B6，nanosleep） */
@@ -11831,33 +11842,39 @@ static uint8 lx_futex_sig_pending(void)
  * 第一次进入算起，每次时间片醒来重新加一遍的话永远也到不了期。
  * 绝对时刻用 32 位毫秒表示时只保留「从现在起 2^31-1 ms 以内」的部分，
  * 更远的按上限处理；这样到期判定可以用 int32 差值，不受计数回绕影响。 */
-static int32 lx_futex_timeout(void *p_ctx, uint32 abs_flag, uint32 *p_dl)
+static int32 lx_futex_timeout(void *p_ctx, uint32 abs_flag, uint8 layout,
+                             uint32 *p_dl)
 {
     unsigned long ua = ARKRTOS_SVC_ARG(p_ctx, 3u);
-    long          ts[2];
+    long long     sec;
+    long long     nsec;
     uint32        ms;
     uint32        now;
+    int32         rc;
 
     if(ua == 0ul)
     {
         return 0;
     }
-    if(arkrtos_copy_from_user(ts, (const void *)ua, (uint32)sizeof(ts)) != 0)
+    /* 布局跟调用号走：98 futex 是目标自然宽度，422 futex_time64 是两个
+     * int64。宽度算术只留 lx_tspec_read() 一处。 */
+    rc = lx_tspec_read(ua, layout, &sec, &nsec);
+    if(rc != 0)
     {
-        return -LX_EFAULT;
+        return rc;
     }
-    if((ts[0] < 0) || (ts[1] < 0) || (ts[1] >= 1000000000L))
+    if((sec < 0) || (nsec < 0) || (nsec >= 1000000000LL))
     {
         return -LX_EINVAL;
     }
-    if(ts[0] > 2147483L)
+    if(sec > 2147483LL)
     {
         /* 2^31-1 ms 约 24.8 天；再长的时长按上限算，避免 32 位乘加溢出。 */
         ms = 0x7FFFFFFFu;
     }
     else
     {
-        ms = ((uint32)ts[0] * 1000u) + (uint32)(ts[1] / 1000000L);
+        ms = ((uint32)sec * 1000u) + (uint32)(nsec / 1000000LL);
     }
     now = arkrtos_kernel_get_time();
     if(abs_flag != 0u)
@@ -12081,8 +12098,8 @@ static int32 lx_futex_pi_unlock(unsigned long key, unsigned long uaddr,
  * 只确认所有权，不再读字（用户可能已经改了它）。
  * 与 Linux 不同的边界：timeout 按相对时长解释（与 WAIT/LOCK_PI 同口径），
  * 不是绝对时刻；本内核没有无限睡眠，等待按 LX_WAIT_SLICE_MS 时间片重放。 */
-static int32 lx_futex_wait_requeue_pi(void *p_ctx, unsigned long uaddr,
-                                      uint32 val, int32 me)
+static int32 lx_futex_wait_requeue_pi(void *p_ctx, uint8 layout,
+                                      unsigned long uaddr, uint32 val, int32 me)
 {
     unsigned long key  = 0ul;
     unsigned long key2 = 0ul;
@@ -12158,7 +12175,7 @@ static int32 lx_futex_wait_requeue_pi(void *p_ctx, unsigned long uaddr,
                 return rc;
             }
         }
-        rc = lx_futex_timeout(p_ctx, 0u, &dl);
+        rc = lx_futex_timeout(p_ctx, 0u, layout, &dl);
         if(rc < 0)
         {
             return rc;
@@ -12377,8 +12394,8 @@ static int32 lx_futex_cmp_requeue_pi(void *p_ctx, int32 me)
  *   - WAIT_REQUEUE_PI(11) / CMP_REQUEUE_PI(12) 有独立实现（见上）：这里只管
  *     LOCK_PI / UNLOCK_PI / TRYLOCK_PI 三档。
  */
-static int32 lx_futex_pi(void *p_ctx, uint32 op, unsigned long uaddr,
-                         uint32 val, int32 me)
+static int32 lx_futex_pi(void *p_ctx, uint8 layout, uint32 op,
+                         unsigned long uaddr, uint32 val, int32 me)
 {
     unsigned long key = 0ul;
     uint32 word = 0u;
@@ -12459,7 +12476,7 @@ static int32 lx_futex_pi(void *p_ctx, uint32 op, unsigned long uaddr,
                 return rc;
             }
         }
-        rc = lx_futex_timeout(p_ctx, 0u, &dl);
+        rc = lx_futex_timeout(p_ctx, 0u, layout, &dl);
         if(rc < 0)
         {
             return rc;
@@ -12557,7 +12574,7 @@ static int32 lx_futex_pi(void *p_ctx, uint32 op, unsigned long uaddr,
     return 0;
 }
 
-static int32 lx_futex(void *p_ctx)
+static int32 lx_futex(void *p_ctx, uint8 layout)
 {
     unsigned long uaddr = ARKRTOS_SVC_ARG(p_ctx, 0u);
     uint32 op_full = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
@@ -12592,7 +12609,7 @@ static int32 lx_futex(void *p_ctx)
      * WAIT_REQUEUE_PI 重放时 a0 已被返回值清成 0（不能拿它算键）。 */
     if(op == (uint32)LX_FUTEX_WAIT_REQUEUE_PI)
     {
-        return lx_futex_wait_requeue_pi(p_ctx, uaddr, val, me);
+        return lx_futex_wait_requeue_pi(p_ctx, layout, uaddr, val, me);
     }
     if(op == (uint32)LX_FUTEX_CMP_REQUEUE_PI)
     {
@@ -12603,7 +12620,7 @@ static int32 lx_futex(void *p_ctx)
     if((op == (uint32)LX_FUTEX_LOCK_PI) || (op == (uint32)LX_FUTEX_TRYLOCK_PI) ||
        (op == (uint32)LX_FUTEX_UNLOCK_PI))
     {
-        return lx_futex_pi(p_ctx, op, uaddr, val, me);
+        return lx_futex_pi(p_ctx, layout, op, uaddr, val, me);
     }
 
     key = lx_futex_key(uaddr);
@@ -12800,7 +12817,7 @@ static int32 lx_futex(void *p_ctx)
         }
         trc = lx_futex_timeout(p_ctx,
                                (op == (uint32)LX_FUTEX_WAIT_BITSET) ? 1u : 0u,
-                               &dl);
+                               layout, &dl);
         if(trc < 0)
         {
             return trc;
@@ -13224,26 +13241,38 @@ static uint8 lx_sel_wr_ready(int32 fd)
 }
 
 /* 读用户 timespec，算出「从现在起多少毫秒」。pselect6 的 timeout 是相对时长
- * 且不被写回（这是 pselect 与 select 的区别）。返回负数 errno。 */
-static int32 lx_sel_rel_ms(unsigned long ua, uint32 *p_ms)
+ * 且不被写回（这是 pselect 与 select 的区别）。返回负数 errno。
+ *
+ * 布局跟着**调用号**走：72 pselect6 是目标自然宽度，413 pselect6_time64 是
+ * 两个 int64。复用 lx_tspec_read() 之后，这份宽度算术只剩一处定义。 */
+static int32 lx_sel_rel_ms(unsigned long ua, uint8 layout, uint32 *p_ms)
 {
-    long ts[2];
+    long long sec;
+    long long nsec;
+    int32     rc;
 
-    if(arkrtos_copy_from_user(ts, (const void *)ua, (uint32)sizeof(ts)) != 0)
+    if(ua == 0ul)
     {
         return -LX_EFAULT;
     }
-    if((ts[0] < 0) || (ts[1] < 0) || (ts[1] >= 1000000000L))
+    rc = lx_tspec_read(ua, layout, &sec, &nsec);
+    if(rc != 0)
     {
+        return rc;
+    }
+    if((sec < 0) || (nsec < 0) || (nsec >= 1000000000LL))
+    {
+        /* 这里**不认** UTIME_NOW/UTIME_OMIT：那是 utimensat 的哨兵，拿它当
+         * 超时会得到一个荒诞的等待时长，Linux 同样回 -EINVAL。 */
         return -LX_EINVAL;
     }
-    if(ts[0] > 2147483L)
+    if(sec > 2147483LL)
     {
         *p_ms = 0x7FFFFFFFu;                    /* 约 24.8 天，够用且不溢出 */
     }
     else
     {
-        *p_ms = ((uint32)ts[0] * 1000u) + (uint32)(ts[1] / 1000000L);
+        *p_ms = ((uint32)sec * 1000u) + (uint32)(nsec / 1000000LL);
     }
     return 0;
 }
@@ -13372,7 +13401,7 @@ static void lx_sel_forget(int32 task_id)
 *              可写；没有任何对象支撑的描述符被选中回 -EBADF；
 *            - 没有可重放端口时阻塞路径回 -EAGAIN，不假装睡过。
 */
-static int32 lx_pselect6(void *p_ctx)
+static int32 lx_pselect6(void *p_ctx, uint8 layout)
 {
     uint32 nfds = (uint32)ARKRTOS_SVC_ARG(p_ctx, 0u);
     unsigned long rptr = ARKRTOS_SVC_ARG(p_ctx, 1u);
@@ -13436,7 +13465,7 @@ static int32 lx_pselect6(void *p_ctx)
         {
             uint32 ms = 0u;
 
-            rc = lx_sel_rel_ms(tptr, &ms);
+            rc = lx_sel_rel_ms(tptr, layout, &ms);
             if(rc < 0)
             {
                 lx_sel_forget(me);
@@ -13561,6 +13590,11 @@ static int32 lx_exec_errno(int32 rc)
     }
 }
 
+/* execve 与 execveat 共用一份本体。两者的差别只有三处：路径落在第几格
+ * （execve 0、execveat 1）、argv/envp 的格号（1/2 或 2/3）、以及路径可能
+ * 已经由调用方解成内核串（execveat 的 dirfd 相对路径与 AT_EMPTY_PATH）。
+ * 参数格号做形参而不是在体内改宏：把 0/1/2 写死再在 execveat 里"借用"，
+ * 数组下标错一格就是读到别人的指针，那是静默错答案。 */
 /**
 * @brief execve(path, argv, envp)：把**当前任务自己**的镜像换掉
 * @details 与 Linux 一致的部分：任务号不变、fd 保留、成功不返回、失败
@@ -13574,7 +13608,8 @@ static int32 lx_exec_errno(int32 rc)
 *          参数纪律：path 与 argv 都在用户内存里，且马上要被新镜像覆盖，
 *          所以全部先拷进内核再装载。
 */
-static int32 lx_execve(void *p_ctx)
+static int32 lx_execve_core(void *p_ctx, uint32 path_arg, uint32 argv_arg,
+                            uint32 envp_arg, const char *pre_path)
 {
     /* 每核一份：单核档尺寸与原来相同；多核档两条 execve 并发时，共用一份
      * 参数暂存会把对方的 argv/envp 字符串盖掉——新映像拿到别人的参数是
@@ -13617,13 +13652,34 @@ static int32 lx_execve(void *p_ctx)
     }
 #endif
 
-    rc = lx_copy_path(p_ctx, 0u, path, (uint32)sizeof(path));
+    if(pre_path != 0)
+    {
+        /* 已经是内核串（execveat 解出来的）。仍然在这里转存一份：下面
+         * elf 装载会覆盖旧镜像，调用方那块串所属的地址空间已经不在了。 */
+        uint32 n = 0u;
+
+        while((pre_path[n] != 0) && ((n + 1u) < (uint32)sizeof(path)))
+        {
+            path[n] = pre_path[n];
+            n++;
+        }
+        if(pre_path[n] != 0)
+        {
+            return -LX_ENAMETOOLONG;
+        }
+        path[n] = 0;
+        rc = 0;
+    }
+    else
+    {
+        rc = lx_copy_path(p_ctx, path_arg, path, (uint32)sizeof(path));
+    }
     if(rc != 0)
     {
         return rc;
     }
 
-    uargv = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uargv = ARKRTOS_SVC_ARG(p_ctx, argv_arg);
     if(uargv != 0u)
     {
         for(;;)
@@ -13661,7 +13717,7 @@ static int32 lx_execve(void *p_ctx)
     /* envp 与 argv 同一条纪律：先落进内核再装载，因为旧镜像一被覆盖，
      * 用户地址上的环境量就没了。envp == NULL 是合法调用（等价于空表），
      * 与 Linux 一致。 */
-    uenvp = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    uenvp = ARKRTOS_SVC_ARG(p_ctx, envp_arg);
     if(uenvp != 0ul)
     {
         for(;;)
@@ -13722,6 +13778,146 @@ static int32 lx_execve(void *p_ctx)
     lx_fd_close_cloexec();
 
     return LX_RET_EXEC_DONE;
+}
+
+/* execve(221)：路径在第 0 格，argv/envp 在 1/2。 */
+static int32 lx_execve(void *p_ctx)
+{
+    return lx_execve_core(p_ctx, 0u, 1u, 2u, 0);
+}
+
+/* execveat(281)：execveat(dirfd, path, argv, envp, flags)。
+ *
+ * 三件事必须显式做对：
+ *   1) 空路径**只在**带 AT_EMPTY_PATH 时才合法，此时执行的是 dirfd 那个
+ *      已打开的文件（VFS 的 fd 记着打开时的路径，就是它本身）；不带这个
+ *      旗位时 Linux 回 -ENOENT，不是 -EINVAL；
+ *   2) 相对路径按 dirfd / cwd 归一（与 T2b 的 lx_path_resolve 同一入口），
+ *      绝对路径不看 dirfd；
+ *   3) flags 只认 AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW —— VFS 没有符号链接
+ *      对象，NOFOLLOW 在这里等于"什么都不用做"，但**认**这个位（Linux 的
+ *      execveat 允许它），其余位回 -EINVAL。
+ *
+ * argv/envp 落在 2/3 格，与 execve 错开一格，所以本体按格号取参数。 */
+static int32 lx_execveat(void *p_ctx)
+{
+    int32         dirfd = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32        flags = (uint32)ARKRTOS_SVC_ARG(p_ctx, 4u);
+    char          path[LX_PATH_MAX];
+    int32         rc;
+
+    if((flags & ~((uint32)LX_AT_SYMLINK_NOFOLLOW |
+                  (uint32)LX_AT_EMPTY_PATH)) != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    rc = lx_copy_path(p_ctx, 1u, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(path[0] == 0)
+    {
+        if((flags & (uint32)LX_AT_EMPTY_PATH) == 0u)
+        {
+            return -LX_ENOENT;
+        }
+        rc = lx_fd_path(dirfd, path, (uint32)sizeof(path));
+        if(rc != 0)
+        {
+            return rc;
+        }
+    }
+    else
+    {
+        rc = lx_dirfd_check(dirfd, path, (uint32)sizeof(path));
+        if(rc != 0)
+        {
+            return rc;
+        }
+    }
+    return lx_execve_core(p_ctx, 0u, 2u, 3u, path);
+}
+
+/* copy_file_range(285)：copy_file_range(fd_in, off_in, fd_out, off_out,
+ * len, flags)。
+ *
+ * 这个号的兑现口径由「用户卷只读 + 文件内容只有映射写回一条写路」推出来，
+ * 不是逐条凑返回值：
+ *   - 两个 fd 都必须是打开的文件（管道/控制台/socket 在 Linux 也是
+ *     -EINVAL，这里同义）；坏 fd 先 -EBADF；
+ *   - 同一个 fd 既读又写回 -EINVAL（Linux 同义，避免自我覆盖）；
+ *   - flags 只有 0 合法；
+ *   - len == 0 是**真空操作**：Linux 不碰文件系统就回 0，这里照做——不能
+ *     拿 -EROFS 去否掉一个根本没打算写任何字节的调用；
+ *   - 其余合法请求一律 -EROFS：目标卷写不了，给出 0 会让调用方以为复制
+ *     成功而目标文件其实是旧的，那是静默错答案。
+ * off_in / off_out 非空时按 int64 读一遍（越界 -EFAULT），但**不写回**：
+ * 一个字节都没复制过去，把偏移推进了就是对调用方撒谎。 */
+#define LX_CFR_OFF_LEN              (8u)
+
+static int32 lx_copy_file_range(void *p_ctx)
+{
+    int32         fd_in  = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long uin    = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    int32         fd_out = (int32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    unsigned long uout   = ARKRTOS_SVC_ARG(p_ctx, 3u);
+    uint32        len    = ARKRTOS_SVC_ARG(p_ctx, 4u);
+    uint32        flags  = ARKRTOS_SVC_ARG(p_ctx, 5u);
+    long long     off;
+    int32         iin;
+    int32         iout;
+
+    iin = lx_fd_find(fd_in);
+    if(iin < 0)
+    {
+        return -LX_EBADF;
+    }
+    iout = lx_fd_find(fd_out);
+    if(iout < 0)
+    {
+        return -LX_EBADF;
+    }
+    if(flags != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    if(iin == iout)
+    {
+        return -LX_EINVAL;
+    }
+    if((s_fd[iin].kind != LX_FD_FILE) || (s_fd[iout].kind != LX_FD_FILE))
+    {
+        return -LX_EINVAL;
+    }
+    if(uin != 0ul)
+    {
+        if(arkrtos_copy_from_user(&off, (const void *)uin, LX_CFR_OFF_LEN) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        if(off < 0)
+        {
+            return -LX_EINVAL;
+        }
+    }
+    if(uout != 0ul)
+    {
+        if(arkrtos_copy_from_user(&off, (const void *)uout,
+                                  LX_CFR_OFF_LEN) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        if(off < 0)
+        {
+            return -LX_EINVAL;
+        }
+    }
+    if(len == 0u)
+    {
+        return 0;                       /* 真空操作，与 Linux 一致 */
+    }
+    return -LX_EROFS;
 }
 
 #if (ARKRTOS_USE_LINUX_SCHED == 1)
@@ -14506,6 +14702,9 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
     case LX_SYS_UTIMENSAT:
         rc = lx_utimensat(p_svc_ctx, (uint8)LX_TS_NATIVE);
         break;
+    case LX_SYS_UTIMENSAT64:
+        rc = lx_utimensat(p_svc_ctx, (uint8)LX_TS_W64);
+        break;
     /* ARM 私有伪号（参数格与 asm-generic 不同的那些）。与 LLSEEK 同一条
      * 口径放在 ARM 档 #if 之外：不带 ARM 号表时没人会产生这些号，但用例
      * 可以直接拿伪号进来，实现也就不会变成「定义了没人调」。 */
@@ -14581,13 +14780,19 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         rc = lx_mprotect(p_svc_ctx);
         break;
     case LX_SYS_CLOCK_GETTIME:
-        rc = lx_clock_gettime(p_svc_ctx);
+        rc = lx_clock_gettime(p_svc_ctx, LX_TS_NATIVE);
+        break;
+    case LX_SYS_CLOCK_GETTIME64:
+        rc = lx_clock_gettime(p_svc_ctx, LX_TS_W64);
         break;
     case LX_SYS_NANOSLEEP:
         rc = lx_nanosleep(p_svc_ctx, LX_TS_NATIVE);
         break;
     case LX_SYS_CLOCK_NANOSLEEP:
         rc = lx_clock_nanosleep(p_svc_ctx, LX_TS_NATIVE);
+        break;
+    case LX_SYS_CLOCK_NANOSLEEP64:
+        rc = lx_clock_nanosleep(p_svc_ctx, LX_TS_W64);
         break;
     /* ARM EABI 的三个睡眠号：162/265 是 time32，407 是 time64。放在 ARM 档
      * 的 #if 之外（与 LLSEEK 同一条口径）：不带 ARM 号表时没人会产生这些
@@ -14610,6 +14815,12 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         break;
     case LX_SYS_EXECVE:
         rc = lx_execve(p_svc_ctx);
+        break;
+    case LX_SYS_EXECVEAT:
+        rc = lx_execveat(p_svc_ctx);
+        break;
+    case LX_SYS_COPY_FILE_RANGE:
+        rc = lx_copy_file_range(p_svc_ctx);
         break;
     case LX_SYS_MMAP:
         rc = lx_mmap(p_svc_ctx);
@@ -14657,12 +14868,18 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
     #endif
     #if (ARKRTOS_USE_LINUX_FUTEX == 1)
     case LX_SYS_FUTEX:
-        rc = lx_futex(p_svc_ctx);
+        rc = lx_futex(p_svc_ctx, LX_TS_NATIVE);
+        break;
+    case LX_SYS_FUTEX64:
+        rc = lx_futex(p_svc_ctx, LX_TS_W64);
         break;
     #endif
     #if (ARKRTOS_USE_LINUX_SELECT == 1)
     case LX_SYS_PSELECT6:
-        rc = lx_pselect6(p_svc_ctx);
+        rc = lx_pselect6(p_svc_ctx, LX_TS_NATIVE);
+        break;
+    case LX_SYS_PSELECT6_TIME64:
+        rc = lx_pselect6(p_svc_ctx, LX_TS_W64);
         break;
     #endif
     #if (ARKRTOS_USE_LINUX_SOCKET == 1)

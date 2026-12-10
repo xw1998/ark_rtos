@@ -37,7 +37,7 @@ PLV3 空间并跳 `e_entry`（见 [MMU进程模型与ELF装载.md](MMU进程模�
 
 **「静态程序能跑」≠「支持 Linux」。** 第 3 节列的是明确不支持项，一条不含糊。
 
-## 1 支持的系统调用（`lx_dispatch()` 里 **151 个不同的号**（152 个 `case` 标签，`exit_group`、`fsync`/`fdatasync`、`clock_settime`/`clock_settime64` 各共用一个标签），其中下表按号逐个写 **72 个**；另有 2026-12-10 的 T1 批 12 个号（`clock_getres`/`clock_getres_time64`/`getgroups`/`getrlimit`/`setrlimit`/`getppid`/`getgid`/`getegid`/`sysinfo`/`prlimit64`/`membarrier`/`statx`）与 T2a 批 13 个号（`fsync`/`fdatasync`/`clock_settime`/`clock_settime64`/`times`/`setpgid`/`getpgid`/`getsid`/`setsid`/`getrusage`/`prctl`/`close_range`/`faccessat2`）与 T2b 批 5 个号（`getcwd`/`chdir`/`fchdir`/`readlinkat`/`openat2`，引入 per-proc 当前目录与相对路径归一）与 T2c 批 9 个号（`sync`/`syncfs`/`sync_file_range`/`readahead`/`fadvise64`/`fallocate`/`mincore`/`rt_sigpending`/`renameat2`，只读卷与无 swap 下的兑现口径见 §3.1）只有号表与宿主断言（LA64 与 ARM 两套布局各一份），没有 QEMU 夹具；号表覆盖率记分板见 `docs/Linux二进制100%兼容-口径与路线图.md`；socket 13 个号与 `pselect6`/`clone`/`wait4`/`futex` 等按档特性写在 §8 各节。下表里 **19 个只有号表与宿主断言**（`pread64`、`lseek`、`ioctl`、`madvise`、`getrandom`、`readv`、`writev`、`mkdirat`、`unlinkat`、`renameat`、`truncate`、`ftruncate`、`faccessat`、`getdents64`、`newfstatat`、`fstat`、`umask`、`nanosleep`、`clock_nanosleep`），其余 53 个有 QEMU 串口夹具读数）
+## 1 支持的系统调用（`lx_dispatch()` 里 **158 个不同的号**（159 个 `case` 标签，`exit_group`、`fsync`/`fdatasync`、`clock_settime`/`clock_settime64` 各共用一个标签），其中下表按号逐个写 **72 个**；另有 2026-12-10 的 T1 批 12 个号（`clock_getres`/`clock_getres_time64`/`getgroups`/`getrlimit`/`setrlimit`/`getppid`/`getgid`/`getegid`/`sysinfo`/`prlimit64`/`membarrier`/`statx`）与 T2a 批 13 个号（`fsync`/`fdatasync`/`clock_settime`/`clock_settime64`/`times`/`setpgid`/`getpgid`/`getsid`/`setsid`/`getrusage`/`prctl`/`close_range`/`faccessat2`）与 T2b 批 5 个号（`getcwd`/`chdir`/`fchdir`/`readlinkat`/`openat2`，引入 per-proc 当前目录与相对路径归一）与 T2c 批 9 个号（`sync`/`syncfs`/`sync_file_range`/`readahead`/`fadvise64`/`fallocate`/`mincore`/`rt_sigpending`/`renameat2`，只读卷与无 swap 下的兑现口径见 §3.1）与 T2d 批 7 个号（`clock_gettime64`/`clock_nanosleep64`/`utimensat_time64`/`pselect6_time64`/`futex64`/`execveat`/`copy_file_range`，time64 宽度与只读卷口径见 §3.2）只有号表与宿主断言（LA64 与 ARM 两套布局各一份），没有 QEMU 夹具；号表覆盖率记分板见 `docs/Linux二进制100%兼容-口径与路线图.md`；socket 13 个号与 `pselect6`/`clone`/`wait4`/`futex` 等按档特性写在 §8 各节。下表里 **19 个只有号表与宿主断言**（`pread64`、`lseek`、`ioctl`、`madvise`、`getrandom`、`readv`、`writev`、`mkdirat`、`unlinkat`、`renameat`、`truncate`、`ftruncate`、`faccessat`、`getdents64`、`newfstatat`、`fstat`、`umask`、`nanosleep`、`clock_nanosleep`），其余 53 个有 QEMU 串口夹具读数）
 
 编号取 `asm-generic`（LoongArch / RISC-V / ARM64 共用这一套）：
 
@@ -350,6 +350,35 @@ T2c 批 9 个号（`sync` 81 / `syncfs` 267 / `sync_file_range` 84 / `readahead`
   `WHITEOUT` 所需的「原子不覆盖」「互换」「白障」在 VFS 层没有对应对象，如实回
   `-EINVAL` 而不是退化成 `rename`。其余路径检查（dirfd、相对路径归一、目标
   存在）全部转 `lx_renameat()`。
+
+### 3.2 T2d time64 宽度、execveat 与 copy_file_range
+
+T2d 批补的 7 个号分两组：**五个 time64 变体**（`clock_gettime64` 403 /
+`clock_nanosleep64` 407 / `utimensat_time64` 412 / `pselect6_time64` 413 /
+`futex64` 422）与**两个同族不同号**的入口（`execveat` 281 / `copy_file_range` 285）。
+
+- **time64 的宽度跟着号走，不跟目标字长猜**：三个布局常数
+  `LX_TS_NATIVE(0)` / `LX_TS_W32(1)` / `LX_TS_W64(2)`；旧号（`clock_gettime`、
+  `clock_nanosleep`、`utimensat`、`pselect6`、`futex`）传 `NATIVE`（`unit =
+  sizeof(long)`），`*_time64` 号一律传 `W64`（两个 8 字节格）。读入口收敛到
+  一处 `lx_tspec_read(ua, layout, &sec, &nsec)`，写入口收敛到
+  `lx_ts_write(ua, layout, ms)`——**不再有第二段按字节直写的代码**，宽度写错
+  只可能错在这两处，而这两处有差分断言钉着。
+- **判据是差分而不是「回 0」**：同一块用户内存，time32 号把 offset 4 读成
+  `tv_nsec`（填 1e9 时 `-EINVAL`），time64 号读 offset 0..8 当 `tv_sec`，结果
+  必然不同。只验成功的话，实现里把宽度写错也照样绿。
+- `utimensat_time64`(412) 的 `UTIME_NOW`/`UTIME_OMIT` 也是 **8 字节哨兵**：只比较
+  32 位低半部会把高位垃圾当成「普通时刻」。
+- `execveat`(281)：`flags` 只认 `AT_SYMLINK_NOFOLLOW|AT_EMPTY_PATH`，其余
+  `-EINVAL`；空路径**不带** `AT_EMPTY_PATH` 回 `-ENOENT`（Linux 同义，不是
+  `EINVAL`），带了则用 fd 打开时的路径执行；非空路径走与 `execve` 相同的
+  dirfd / 相对路径归一。参数格号与 `execve` 错开一格（`execveat` 的 argv 在
+  第 2 格），实现共用 `lx_execve_core()`，路径由调用方先解好再传内核串。
+- `copy_file_range`(285)：**用户态卷只读，合法请求一律 `-EROFS`**；但
+  `len == 0` 是不碰文件系统的真空操作，回 **0**（拿 `EROFS` 否掉它是对调用方
+  撒谎）；一个字节都没复制时**不写回** `off_in`/`off_out`（推进偏移就是撒谎）。
+  判序：坏 fd `-EBADF` → `flags != 0` `-EINVAL` → 同 fd `-EINVAL` → 任一非普通
+  文件（管道/socket/控制台）`-EINVAL` → 偏移指针 `-EFAULT`、负偏移 `-EINVAL`。
 
 **明确欠账（不登记为支持）**：墙钟类号（`clock_gettime` 的 `CLOCK_REALTIME` 变体、
 `gettimeofday`、`time`、`clock_settime` 的 `REALTIME` 子分支）在无 RTC 的板子上

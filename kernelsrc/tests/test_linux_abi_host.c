@@ -172,6 +172,16 @@ int main(void)
 #define T_NR_READAHEAD      (213u)
 #define T_NR_FADVISE64      (223u)
 #define T_NR_MINCORE        (232u)
+/* T2d 批（2026-12-10）：time64 变体 + execveat / copy_file_range。
+ * time64 的含义只有「timespec 是两个 int64」，与目标字长无关，所以这些号
+ * 在 LA64 档也要验——它们不是 ARM 专属。 */
+#define T_NR_CLOCK_GETTIME64   (403u)
+#define T_NR_CLOCK_NANOSLEEP64 (407u)
+#define T_NR_UTIMENSAT64       (412u)
+#define T_NR_PSELECT6_TIME64   (413u)
+#define T_NR_FUTEX64           (422u)
+#define T_NR_EXECVEAT          (281u)
+#define T_NR_COPY_FILE_RANGE   (285u)
 #define T_PR_SET_DUMPABLE   (4u)
 #define T_PR_GET_DUMPABLE   (3u)
 #define T_PR_SET_NAME       (15u)
@@ -12007,6 +12017,293 @@ static void t_cov_edges(t_ctx *c)
 #endif
 }
 
+/* T2d 批（2026-12-10）：time64 变体与两个"同族不同号"的入口。
+ *
+ * time64 这一族的判据**不能只验"回 0"**：time32 与 time64 读的是同一块
+ * 用户内存的不同字节，只验成功的话，实现里把宽度写错了也照样绿。所以这一组
+ * 用**差分读数**：同一份字节，time32 号读出来是 -EINVAL（它把 offset 4 当
+ * nsec，正好填 1e9），time64 号读出来必须是另一条路径的结果。宽度错一个
+ * 字节，这两条断言就不可能同时成立。 */
+/* six-arg call helper for this group: call6() above is compiled only in
+ * filemap / futex / select / socket builds, and this group needs six
+ * arguments (pselect6, copy_file_range) in every build. Unused-function
+ * cannot happen: the copy_file_range cases below call it unconditionally. */
+static int call6x(t_ctx *c, uint32 nr, unsigned long a0, unsigned long a1,
+                  unsigned long a2, unsigned long a3, unsigned long a4,
+                  unsigned long a5)
+{
+    c->nr = nr;
+    c->is_linux = 1;
+    c->arg[0] = a0;
+    c->arg[1] = a1;
+    c->arg[2] = a2;
+    c->arg[3] = a3;
+    c->arg[4] = a4;
+    c->arg[5] = a5;
+    c->ret = 0xDEADBEEFUL;
+    c->ret_written = 0;
+    return (int)arkrtos_linux_abi_try(c);
+}
+
+static void t_compat_t2d(t_ctx *c)
+{
+    uint32 ms_now;
+    int32  fd = 0;
+    int32  fd2 = 0;
+    int32  base_utimes;
+
+    /* ---- 403 clock_gettime64：两个 8 字节落点 ---- */
+    fresh(c);
+    ms_now = (uint32)g_ms;
+    u_put64(T_DATA_OFF + 0u,  0xA5A5A5A5A5A5A5A5ull);
+    u_put64(T_DATA_OFF + 8u,  0xA5A5A5A5A5A5A5A5ull);
+    u_put64(T_DATA_OFF + 16u, 0x5A5A5A5A5A5A5A5Aull);   /* 哨兵：不许写到这里 */
+    (void)call(c, T_NR_CLOCK_GETTIME64, (unsigned long)T_CLOCK_MONOTONIC,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "clock_gettime64 单调时钟回 0");
+    ck((unsigned long long)u_get64(T_DATA_OFF) ==
+       (unsigned long long)(ms_now / 1000u),
+       "clock_gettime64 的 sec 落在 offset 0..8（等于毫秒/1000）");
+    ck((unsigned long long)u_get64(T_DATA_OFF + 8u) ==
+       (unsigned long long)((ms_now % 1000u) * 1000000u),
+       "clock_gettime64 的 nsec 落在 offset 8..16（等于余数 × 1e6）");
+    ck(u_get64(T_DATA_OFF + 16u) == 0x5A5A5A5A5A5A5A5Aull,
+       "clock_gettime64 只写 16 字节，不越过 time64 的边界");
+    (void)call(c, T_NR_CLOCK_GETTIME64, (unsigned long)T_CLOCK_REALTIME,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "clock_gettime64 的 CLOCK_REALTIME 仍 -ENOSYS（无墙钟）");
+    (void)call(c, T_NR_CLOCK_GETTIME64, (unsigned long)T_CLOCK_MONOTONIC,
+               0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "clock_gettime64 空指针 -EFAULT");
+
+    /* ---- 407 clock_nanosleep_time64：差分读数 ---- */
+    fresh(c);
+    /* 同一份字节：offset 0..4 = 0，4..8 = 1e9，8..16 = 0。
+     *   time32 读法：sec = 0、nsec = 1e9 → -EINVAL（参数非法）
+     *   time64 读法：sec = 1e9×2^32（约 4.3e18 秒）、nsec = 0 → 合法请求，
+     *   被夹到 24.8 天，端口不能重放 → -ENOSYS
+     * 两条结果不同，说明宽度确实按号走。 */
+    u_put32(T_DATA_OFF + 0u, 0u);
+    u_put32(T_DATA_OFF + 4u, 1000000000u);
+    u_put64(T_DATA_OFF + 8u, 0ull);
+    (void)call(c, T_NR_CLOCK_NANOSLEEP, (unsigned long)T_CLOCK_MONOTONIC, 0UL,
+               u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, -T_EINVAL,
+           "time32 布局把 offset 4 的 1e9 当 tv_nsec → -EINVAL");
+    (void)call(c, T_NR_CLOCK_NANOSLEEP64, (unsigned long)T_CLOCK_MONOTONIC, 0UL,
+               u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, -T_ENOSYS,
+           "time64 布局把 offset 0..8 当 tv_sec（合法）→ 端口不重放回 -ENOSYS");
+    /* nsec 在 offset 8..16 上：1e9 必须被看见 */
+    u_put64(T_DATA_OFF + 0u, 0ull);
+    u_put64(T_DATA_OFF + 8u, 1000000000ull);
+    (void)call(c, T_NR_CLOCK_NANOSLEEP64, (unsigned long)T_CLOCK_MONOTONIC, 0UL,
+               u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "time64 布局的 tv_nsec = 1e9 → -EINVAL（读的是 8..16）");
+    (void)call(c, T_NR_CLOCK_NANOSLEEP64, (unsigned long)T_CLOCK_MONOTONIC, 0UL,
+               0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "clock_nanosleep_time64 空 rqtp -EFAULT");
+
+    /* ---- 412 utimensat_time64 ---- */
+    fresh(c);
+    g_meta_rc   = 0;
+    g_stat_rc   = 0;
+    g_stat_size = 0u;
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    g_ms = 5000u;
+    u_put_str(T_PATH_OFF, "/t.txt");
+    u_put64(T_TIME_OFF + 0u,  100ull);
+    u_put64(T_TIME_OFF + 8u,  0ull);
+    u_put64(T_TIME_OFF + 16u, 200ull);
+    u_put64(T_TIME_OFF + 24u, 0ull);
+    (void)call(c, T_NR_UTIMENSAT64, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, 0, "utimensat_time64 两个明确时刻回 0");
+    ck_u(g_meta_mtime, 200u, "utimensat_time64 的 mtime 取自 offset 16..24");
+    /* atime 的 nsec 在 offset 8..16：1e9 → EINVAL */
+    u_put64(T_TIME_OFF + 8u, 1000000000ull);
+    (void)call(c, T_NR_UTIMENSAT64, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "utimensat_time64 的 atime tv_nsec=1e9 在 offset 8 上被看到");
+    u_put64(T_TIME_OFF + 8u, 0ull);
+    /* mtime 的 nsec 在 offset 24..32 */
+    u_put64(T_TIME_OFF + 24u, 1000000000ull);
+    (void)call(c, T_NR_UTIMENSAT64, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "utimensat_time64 的 mtime tv_nsec=1e9 在 offset 24 上被看到");
+    /* UTIME_OMIT 也必须是 8 字节的哨兵：放在 offset 24..32 */
+    u_put64(T_TIME_OFF + 24u, (unsigned long long)T_UTIME_OMIT);
+    base_utimes = g_utimes_calls;
+    (void)call(c, T_NR_UTIMENSAT64, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, 0, "utimensat_time64 的 mtime=UTIME_OMIT 回 0");
+    ck(g_utimes_calls == base_utimes, "UTIME_OMIT 在 time64 布局上同样不调用 utimes");
+    (void)call(c, T_NR_UTIMENSAT64, (unsigned long)-100L, 0UL,
+               u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, -T_EFAULT, "utimensat_time64 路径拷贝失败 -EFAULT");
+
+    /* ---- 413 pselect6_time64 / 422 futex_time64：差分读数 ---- */
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    fresh(c);
+    /* 同一份 16 字节：offset 0..8 = 0，8..16 = 1e9
+     *   time32 读法：tv_sec=0、tv_nsec=0 → 纯轮询，回 0
+     *   time64 读法：tv_nsec=1e9 → -EINVAL */
+    u_put64(T_DATA_OFF + 0u, 0ull);
+    u_put64(T_DATA_OFF + 8u, 1000000000ull);
+    (void)call6x(c, T_NR_PSELECT6, 0UL, 0UL, 0UL, 0UL,
+                u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, 0, "pselect6(time32) 把 nsec 读在 offset 4（这里是 0）→ 回 0");
+    (void)call6x(c, T_NR_PSELECT6_TIME64, 0UL, 0UL, 0UL, 0UL,
+                u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, -T_EINVAL,
+           "pselect6_time64 把 nsec 读在 offset 8（1e9）→ -EINVAL");
+#endif
+
+#if (ARKRTOS_USE_LINUX_FUTEX == 1)
+    fresh(c);
+    u_put32(0x10u, 5u);
+    /* 同一份 16 字节：offset 0..8 = 0，8..16 = 1e9
+     *   time32 读法：时长 0 → 立刻到期 → -ETIMEDOUT
+     *   time64 读法：nsec=1e9 → -EINVAL */
+    u_put64(T_DATA_OFF + 0u, 0ull);
+    u_put64(T_DATA_OFF + 8u, 1000000000ull);
+    (void)call(c, T_NR_FUTEX, u_ptr(0x10u), (unsigned long)T_FUTEX_WAIT, 5UL,
+               u_ptr(T_DATA_OFF));
+    ck_ret(c, -T_ETIMEDOUT,
+           "futex(time32) 把时长读成 0 → 立刻到期 -ETIMEDOUT");
+    (void)call(c, T_NR_FUTEX64, u_ptr(0x10u), (unsigned long)T_FUTEX_WAIT, 5UL,
+               u_ptr(T_DATA_OFF));
+    ck_ret(c, -T_EINVAL, "futex_time64 的 tv_nsec=1e9 在 offset 8 上被看到");
+#endif
+
+    /* ---- 281 execveat：路径格、argv 格号与 AT_EMPTY_PATH ---- */
+    fresh(c);
+    g_exec_rc    = ARKRTOS_ELF_OK;
+    g_exec_argc  = -1;
+    g_exec_path[0] = 0;
+    c->exec_frame_rc = 0;
+    u_put_str(T_PATH_OFF, "/bin/prog");
+    (void)call5(c, T_NR_EXECVEAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               0UL, 0UL, 0x8UL);
+    ck_ret(c, -T_EINVAL, "execveat 未知 flags 位 -EINVAL（不忽略）");
+    u_put_str(T_PATH_OFF, "");
+    (void)call5(c, T_NR_EXECVEAT, 3UL, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "execveat 空路径且没有 AT_EMPTY_PATH -ENOENT");
+    (void)call5(c, T_NR_EXECVEAT, 99UL, u_ptr(T_PATH_OFF), 0UL, 0UL,
+               T_AT_EMPTY_PATH);
+    ck_ret(c, -T_EBADF, "execveat 空路径 + 坏 fd -EBADF");
+
+    /* AT_EMPTY_PATH：执行 fd 打开时的那个文件 */
+    g_stat_rc = 0;
+    g_stat_size = 100u;
+    g_stat_mode = 0u;
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_RDONLY, 0UL);
+    fd = (int32)c->ret;
+    ck(fd >= 3, "execveat 前先打开 /a.txt");
+    g_exec_path[0] = 0;
+    u_put_str(T_PATH_OFF, "");
+    ck(call5(c, T_NR_EXECVEAT, (unsigned long)fd, u_ptr(T_PATH_OFF), 0UL, 0UL,
+            T_AT_EMPTY_PATH) == 1,
+       "execveat(fd, \"\", AT_EMPTY_PATH) 成功换帧");
+    ck(strcmp(g_exec_path, "/a.txt") == 0,
+       "AT_EMPTY_PATH 执行的是 fd 打开时的路径");
+
+    /* argv 落在第 2 格（与 execve 的 1 格错开）：造一个一元素的 argv */
+    fresh(c);
+    g_exec_rc    = ARKRTOS_ELF_OK;
+    g_exec_argc  = -1;
+    g_exec_path[0] = 0;
+    c->exec_frame_rc = 0;
+    u_put_str(T_STR_OFF, "prog");
+    u_put64(T_ARGV_OFF + 0u, (unsigned long long)u_ptr(T_STR_OFF));
+    u_put64(T_ARGV_OFF + 8u, 0ull);
+    u_put_str(T_PATH_OFF, "bin/prog");     /* 相对路径：cwd 复位后是 "/" */
+    ck(call5(c, T_NR_EXECVEAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+            u_ptr(T_ARGV_OFF), 0UL, 0UL) == 1,
+       "execveat 相对路径 + 第 2 格 argv 成功");
+    ck(g_exec_argc == 1, "execveat 的 argv 确实取自第 2 格（argc=1）");
+    ck(strcmp(g_exec_path, "/bin/prog") == 0,
+       "execveat 的相对路径按 cwd 归一成 /bin/prog");
+    u_put_str(T_PATH_OFF, "/abs");
+    ck(call5(c, T_NR_EXECVEAT, 99UL, u_ptr(T_PATH_OFF), u_ptr(T_ARGV_OFF), 0UL,
+            0UL) == 1,
+       "execveat 的绝对路径不看 dirfd（dirfd=99 也照常执行）");
+
+    /* ---- 285 copy_file_range ---- */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 100u;
+    g_stat_mode = 0u;
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_RDONLY, 0UL);
+    fd = (int32)c->ret;
+    u_put_str(T_PATH_OFF, "/b.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_RDONLY, 0UL);
+    fd2 = (int32)c->ret;
+    ck((fd >= 3) && (fd2 >= 3), "copy_file_range 前先打开两个文件");
+    (void)call6x(c, T_NR_COPY_FILE_RANGE, (unsigned long)fd, 0UL, 99UL, 0UL,
+                4UL, 0UL);
+    ck_ret(c, -T_EBADF, "copy_file_range 坏 fd_out -EBADF");
+    (void)call6x(c, T_NR_COPY_FILE_RANGE, 99UL, 0UL, (unsigned long)fd2, 0UL,
+                4UL, 0UL);
+    ck_ret(c, -T_EBADF, "copy_file_range 坏 fd_in -EBADF");
+    (void)call6x(c, T_NR_COPY_FILE_RANGE, (unsigned long)fd, 0UL,
+                (unsigned long)fd2, 0UL, 4UL, 1UL);
+    ck_ret(c, -T_EINVAL, "copy_file_range flags != 0 -EINVAL");
+    (void)call6x(c, T_NR_COPY_FILE_RANGE, (unsigned long)fd, 0UL,
+                (unsigned long)fd, 0UL, 4UL, 0UL);
+    ck_ret(c, -T_EINVAL, "copy_file_range 同一个 fd -EINVAL");
+    (void)call6x(c, T_NR_COPY_FILE_RANGE, (unsigned long)fd, 0UL,
+                (unsigned long)fd2, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "copy_file_range len=0 是真空操作，回 0（不拿 EROFS 否掉它）");
+    (void)call6x(c, T_NR_COPY_FILE_RANGE, (unsigned long)fd, 0UL,
+                (unsigned long)fd2, 0UL, 4UL, 0UL);
+    ck_ret(c, -T_EROFS, "copy_file_range 只读卷 -EROFS");
+    (void)call6x(c, T_NR_COPY_FILE_RANGE, (unsigned long)fd, U_BASE - 8UL,
+                (unsigned long)fd2, 0UL, 4UL, 0UL);
+    ck_ret(c, -T_EFAULT, "copy_file_range 坏的 off_in 指针 -EFAULT");
+    (void)call6x(c, T_NR_COPY_FILE_RANGE, (unsigned long)fd, 0UL,
+                (unsigned long)fd2, U_BASE - 8UL, 4UL, 0UL);
+    ck_ret(c, -T_EFAULT, "copy_file_range 坏的 off_out 指针 -EFAULT");
+    /* 管道不是「文件」：Linux 回 -EINVAL */
+    fresh(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "copy_file_range 前建一个管道");
+    {
+        int32 pp[2];
+
+        u_get(T_DATA_OFF, pp, 8u);
+        (void)call6x(c, T_NR_COPY_FILE_RANGE, (unsigned long)pp[0], 0UL,
+                    (unsigned long)pp[1], 0UL, 4UL, 0UL);
+        ck_ret(c, -T_EINVAL, "copy_file_range 管道 fd -EINVAL（不是普通文件）");
+    }
+    /* 负偏移：Linux 回 -EINVAL */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 100u;
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_RDONLY, 0UL);
+    fd = (int32)c->ret;
+    u_put_str(T_PATH_OFF, "/b.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_RDONLY, 0UL);
+    fd2 = (int32)c->ret;
+    u_put64(T_DATA_OFF, 0xFFFFFFFFFFFFFFFFull);
+    (void)call6x(c, T_NR_COPY_FILE_RANGE, (unsigned long)fd, u_ptr(T_DATA_OFF),
+                (unsigned long)fd2, 0UL, 4UL, 0UL);
+    ck_ret(c, -T_EINVAL, "copy_file_range 负的 off_in -EINVAL");
+    (void)call6x(c, T_NR_COPY_FILE_RANGE, (unsigned long)fd, 0UL,
+                (unsigned long)fd2, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, -T_EINVAL, "copy_file_range 负的 off_out -EINVAL");
+
+    g_stat_mode = 0u;
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 /* 两档各一个读数：asm-generic 档读 "LINUX-ABI HOST OK"，ARM 档读
@@ -12056,6 +12353,7 @@ int main(void)
     t_compat_t2(&c);
     t_compat_t2b(&c);
     t_compat_t2c(&c);
+    t_compat_t2d(&c);
     t_mem(&c);
     t_signal(&c);
     t_execve(&c);

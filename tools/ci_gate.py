@@ -1993,7 +1993,7 @@ def check_puthex():
     else:
         fail("puthex", txt[-320:])
 
-ARMGCC_DIR_DEFAULT = "D:/env/tools/gnu_gcc/arm_gcc/bin"
+ARMGCC_DIR_DEFAULT = "D:/AItools/msys2/msys64/ucrt64/bin"
 
 def _find_armgcc():
     """arm-none-eabi-gcc 的绝对路径；找不到回 None（由调用方 skip）。"""
@@ -3052,17 +3052,17 @@ def check_linux_abi_cov():
     implemented/total 与欠账清单。下限写死在这里且**只许上提**：号表覆盖率是可
     以偷偷下降的（改实现时顺手删一条没人发现），行覆盖率抓不到这种下降。
 
-    阈值 38 是 2026-12-10 T2c 批之后的读数（125/327 = 38.23%）往下留的一点余量；
+    阈值 40 是 2026-12-10 T2d 批之后的读数（132/327 = 40.37%）往下留的一点余量；
     再往后每批做完只许继续抬高，不允许为了让门禁过而降下来。
     """
     r = _run_check([sys.executable, os.path.join("tools", "linux_abi_coverage.py"),
-                    "--check", "38"])
+                    "--check", "40"])
     txt = ((r.stdout or "") + (r.stderr or "")).strip()
     head = [ln.strip() for ln in txt.splitlines()
             if ln.strip().startswith(("implemented", "coverage"))]
     if r.returncode == 0 and "LINUX-ABI-COVERAGE OK" in txt:
         ok("linux-abi-cov",
-           "asm-generic number table: %s >= 38%% floor (floor only goes up); "
+           "asm-generic number table: %s >= 40%% floor (floor only goes up); "
            "see docs/Linux二进制100%%兼容-口径与路线图.md"
            % (" ".join(x.replace("  ", " ") for x in head)))
     else:

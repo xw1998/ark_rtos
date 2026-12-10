@@ -43,36 +43,36 @@
 ```
 $ python tools/linux_abi_coverage.py
   total       327      # asm-generic 号表（不含 __NR_syscalls 哨兵）
-  implemented 125      # LX_SYS_* 共 151 条，其中 26 条是自有/私有号
-  missing     202
-  coverage    38.23%
+  implemented 132      # LX_SYS_* 共 158 条，其中 26 条是自有/私有号
+  missing     195
+  coverage    40.37%
 ```
 
 ```
 $ python tools/coverage_gate.py --jobs 6
-ok   arkrtos_linux_abi  97.66%  (基线 97.60%)      # 11 个 linuxabi* 宿主档行覆盖并集
+ok   arkrtos_linux_abi  97.62%  (基线 97.60%)      # 11 个 linuxabi* 宿主档行覆盖并集
 COVERAGE-GATE OK (82 个模块)
 ```
 
 读法（很重要，别把 38% 当成"还差 62% 就完事"）：
 
-- 125 条覆盖的是**启动到跑起来那一段最要命的号**：`openat`/`read`/`write`/
+- 132 条覆盖的是**启动到跑起来那一段最要命的号**：`openat`/`read`/`write`/
   `mmap`/`brk`/`clone`/`execve`/`wait4`/`clock_gettime`/`rt_sigaction`/
   `futex`/`select`/`socket`/`getrandom`/`rseq`… 也就是 L1/L2 必需的骨架。
-- 202 条欠账里有**相当一部分永远不该做**（`bpf`/`kexec`/`module`/
+- 195 条欠账里有**相当一部分永远不该做**（`bpf`/`kexec`/`module`/
   `swap`/`mount` 这类需要内核子系统或特权模型）；也有**一部分是真实程序
   一启动就会摸的**（`prctl`、`getrusage`、`epoll_create1`、`clock_gettime64`）。
   分桶见 §3.1，排期优先级按"真实样本会不会摸"而不是按号大小。
 
-### 3.1 欠账分桶（互斥，合计 202）
+### 3.1 欠账分桶（互斥，合计 195）
 
 | 桶 | 条数 | 内容 | 优先级 |
 |----|-----:|------|-------|
-| K 文件系统/路径 | 35 | `symlinkat`/`linkat`/`mknodat`（VFS 无 symlink/硬链接/设备节点，明确不做）、`copy_file_range`、`flock`、`execveat`（T2c）；`fallocate`/`renameat2`/`sync`/`syncfs`/`sync_file_range` **T2c 已交**；`chdir`/`fchdir`/`getcwd`/`openat2`/`faccessat2`/`fsync`/`fdatasync`/`readlinkat` **T2a/T2b 已交** | **T2 先做**：`cd`、`ls`、`cp` 这类程序一进来就要 |
+| K 文件系统/路径 | 33 | `symlinkat`/`linkat`/`mknodat`（VFS 无 symlink/硬链接/设备节点，明确不做）、`flock`（T2e 未做）；`copy_file_range`/`execveat` **T2d 已交**；`fallocate`/`renameat2`/`sync`/`syncfs`/`sync_file_range` **T2c 已交**；`chdir`/`fchdir`/`getcwd`/`openat2`/`faccessat2`/`fsync`/`fdatasync`/`readlinkat` **T2a/T2b 已交** | **T2 先做**：`cd`、`ls`、`cp` 这类程序一进来就要 |
 | J 身份/权限/系统管理 | 45 | `setuid` 族、`setpgid`/`setsid`、`prctl`、`getrusage`、`times`、`waitid`、`capget`/`capset`、`unshare`/`setns`、`mount`/`swap`/`kexec`/`module` 族 | 拆两份：`prctl`/`getrusage`/`waitid`/`setpgid` **T2**；特权子系统**不做**（明确 -EPERM/-ENOSYS 并登记） |
 | C SysV/POSIX IPC | 21 | `mq_*` 8 条、`msg*`/`sem*`/`shm*` 13 条 | T4：多进程程序才用，且本内核没有第二等公民进程 |
 | B 内核子对象类 | 19 | `bpf`、`seccomp`、`keyctl`、`landlock`、`pidfd_*`、`memfd_*`、`userfaultfd`、`process_vm_*` | 不做（`memfd_create` 可在 T3 给一个最小实现，程序自解压常用） |
-| H 时钟/定时器 | 17 | `gettimeofday`/`settimeofday`、`clock_settime`、`adjtimex`、`timer_create` 族、`*_time64` 变体、`getitimer`/`setitimer`、`times` | **T2**：`_time64` 变体是 32 位目标的必答题 |
+| H 时钟/定时器 | 12 | `gettimeofday`/`settimeofday`、`clock_settime`、`adjtimex`、`timer_create` 族、`getitimer`/`setitimer`、`times`（`clock_gettime64`/`clock_nanosleep64`/`utimensat_time64`/`pselect6_time64`/`futex64` **T2d 已交**） | **T2**：剩余 `gettimeofday`/`settimeofday` 族；`_time64` 变体是 32 位目标的必答题 |
 | I 内存高级 | 16 | `mremap`、`mlock` 族、`pkey_*`、`remap_file_pages`、NUMA 5 条（`mincore`/`readahead`/`fadvise64` **T2c 已交**） | 混合：`mremap`/`mlock` 给最小语义 **T3**；NUMA/pkey 不做 |
 | E 事件/多路复用 | 16 | `epoll_*` 4 条、`eventfd2`、`timerfd_*`、`signalfd4`、`inotify_*`、`fanotify_*` | **T3**：`epoll`/`eventfd`/`timerfd` 是真实程序的高频面；`fanotify` 不做 |
 | D xattr 扩展属性 | 12 | `setxattr`/`getxattr`/`listxattr`/`removexattr` × 3 变体 | T5：`cp -a`/`tar` 才摸，可先回 `-ENOTSUP`（要如实） |
@@ -90,6 +90,7 @@ COVERAGE-GATE OK (82 个模块)
 | L2 自研 `ld-ark.so`（`ARKRTOS_USE_DYNLOAD`） | 2×`PASS` + `exit 105`，坏夹具 `exit 127` | `tools/dynlink_gate.py` |
 | L2 真 musl 1.2.5 动态（LA64，自建工具链） | `hello from musl loongarch64` + 全段装载读数 | `docs/真实Linux动态链接-范围与分期.md` §P4 |
 | 号表批 T1：12 个常用号 | `clock_getres`/`getgroups`/`getrlimit`/`setrlimit`/`getppid`/`getgid`/`getegid`/`sysinfo`/`prlimit64`/`membarrier`/`statx`/`clock_getres64`；宿主 **1108 checks / 0 failed**（LA64 布局）+ **124 / 0**（ARM 32 位布局） | `kernelsrc/tests/test_linux_abi_host.c`、`tools/coverage_gate.py` |
+| 号表批 T2d：7 个 time64 / 两个同族入口 | `clock_gettime64`/`clock_nanosleep64`/`utimensat_time64`/`pselect6_time64`/`futex64`（time64 宽度由 `lx_tspec_read`/`lx_ts_write` 的 layout 参数按号铺开，判据是「同一块内存、两个号、两个不同结果」的差分读数）、`execveat`（含 `AT_EMPTY_PATH`）、`copy_file_range`（只读卷 `-EROFS`，`len==0` 回 0，不写回偏移）；宿主 **1319 checks / 0 failed**（LA64 布局）、**1369 / 0**（FORCE64）、**1427 / 0**（filemap）、**1675 / 0**（futex）、**1464 / 0**（select）、**1823 / 0**（socket）、**124 / 0**（ARM 32 位）；行覆盖 **97.62%**（基线 97.60%）；号表 **132/327 = 40.37%** | `kernelsrc/src/arkrtos_linux_abi.c`、`kernelsrc/tests/test_linux_abi_host.c` |
 | 号表批 T2c：9 个内务/数据号 | `sync`/`syncfs`/`sync_file_range`/`readahead`/`fadvise64`/`fallocate`/`mincore`/`rt_sigpending`/`renameat2`；判据是「只读卷 + 无 swap + 无 RTC」下的真实答复（fallocate 一律 `-EROFS`、mincore 逐页报在核、rt_sigpending = pending ∩ blocked）；宿主 **1280 checks / 0 failed**（LA64 布局）、**1330 / 0**（FORCE64）、**124 / 0**（ARM 32 位）；行覆盖 **97.66%**（基线 97.60%）；号表 **125/327 = 38.23%** | `kernelsrc/tests/test_linux_abi_host.c`、`tools/coverage_gate.py` |
 | 号表批 T2b：5 个命名空间级号 | `getcwd`/`chdir`/`fchdir`/`readlinkat`/`openat2`；引入 per-proc 当前目录与统一相对路径归一（`.`/`..`/越界 `-ENAMETOOLONG`）；`openat` 因此支持相对路径；宿主 **1240 checks / 0 failed**（LA64 布局）、**1290 / 0**（FORCE64）、**124 / 0**（ARM 32 位）；行覆盖 **97.63%**（基线 97.60%）；号表 **116/327 = 35.47%** | 同上 |
 | 号表批 T2a：13 个"不碰命名空间"的号 | `fsync`/`fdatasync`/`clock_settime`/`clock_settime64`/`times`/`setpgid`/`getpgid`/`getsid`/`setsid`/`getrusage`/`prctl`/`close_range`/`faccessat2`；宿主 **1168 checks / 0 failed**（LA64 布局）、**1218 / 0**（FORCE64 布局）、**124 / 0**（ARM 32 位布局）；行覆盖 **97.65%**（基线 97.60%）；号表 **111/327 = 33.94%** | 同上 |
@@ -116,7 +117,10 @@ COVERAGE-GATE OK (82 个模块)
   per-proc cwd 与相对路径归一已落在 `lx_path_resolve` 一处。
 - T2c 已交：`sync`/`syncfs`/`sync_file_range`、`readahead`/`fadvise64`、`mincore`、
   `rt_sigpending`、`fallocate`（只读卷上一律 `-EROFS`）、`renameat2`（flags 只认 0）。
-- 留 T2d：`copy_file_range`、`execveat`、`flock`、`*_time64` 变体、`ppoll`、`rt_sigsuspend`；
+- T2d 已交：`execveat`、`copy_file_range`、`clock_gettime64`/`clock_nanosleep64`/
+  `utimensat_time64`/`pselect6_time64`/`futex64`（time64 宽度按号走，改由
+  `lx_tspec_read`/`lx_ts_write` 的 layout 参数统一铺开）。
+- 留 T2e：`flock`、`ppoll`、`ppoll_time64`、`rt_sigsuspend`；
   `symlinkat`/`linkat`/`mknodat` 因 VFS 无对应对象（无 symlink、硬链接、
   设备节点）明确不做，在“明确不支持”表里登记，不假装成功。
 
@@ -176,7 +180,7 @@ NUMA（`mbind`/`set_mempolicy` 等）、`perf_event_open`、`fanotify`、
 
 ## 7. 本文不声称的东西
 
-- 不声称已经 100% 兼容：覆盖率 38.23%，202 条欠账在 §3.1 里逐桶列着。
+- 不声称已经 100% 兼容：覆盖率 40.37%，195 条欠账在 §3.1 里逐桶列着。
 - 不声称"号表 100% = 程序 100%"：号是必要条件，语义是另一回事（L4）。
 - 不声称服从 LTP 全量：还没有接 LTP，接的时候要另写一个"跑哪一子集、多少
   条通过"的读数，不接受"跑起来了"这种说法。
