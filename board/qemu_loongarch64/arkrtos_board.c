@@ -47,13 +47,24 @@
 
 #define UART_LCR_8N1        0x03u
 #define UART_FCR_ENABLE     0x01u
+/* 接收触发档位（FCR[7:6]）：0=1 字节、1=4、2=8、3=14。
+ *
+ * 这一位不是“随手取最大”：QEMU 的 16550 用 serial_can_receive() 决定一次
+ * 往接收 FIFO 里塞多少字节，判据是 “num <= itl ? itl - num : 1”。
+ * 只写 FCR=0x01（使能、档位 0）时 itl=1，于是**每次只推 1 字节**；
+ * 本板是轮询收（不收中断），每轮询一次只拿到 1 字节，控制台吞吐
+ * 就被钉在约 300 B/s——实测 870 KB 的 libc.so 走 fs put 要 80 分钟。
+ * 档位拉到 14 后每次推 14 字节，同一份文件缩到几分钟。
+ * 真 16550 上这个档位也是标准用法，不依赖 QEMU 实现。 */
+#define UART_FCR_ITL_14     0xC0u
+#define UART_FCR_INIT       (UART_FCR_ENABLE | UART_FCR_ITL_14)
 #define UART_LSR_THRE       0x20u
 
 void arkrtos_board_console_init(void)
 {
     UART_REG(UART_IER) = 0x00u;                 /* 全部关掉：输出走轮询，不收中断 */
     UART_REG(UART_LCR) = UART_LCR_8N1;
-    UART_REG(UART_FCR) = UART_FCR_ENABLE;       /* 打开并清空 FIFO */
+    UART_REG(UART_FCR) = UART_FCR_INIT;         /* 打开 FIFO，接收触发档位 14 字节 */
     UART_REG(UART_MCR) = 0x03u;                 /* DTR | RTS */
 }
 

@@ -46,13 +46,19 @@
 
 #define UART_LCR_8N1        0x03u
 #define UART_FCR_ENABLE     0x01u
+/* FCR[7:6] 接收触发档位：0=1 字节、3=14 字节。QEMU 的 16550 用
+ * "num <= itl ? itl - num : 1" 决定一次推多少字节，只写 0x01 时 itl=1，
+ * 轮询收每轮只能拿到 1 字节（实测控制台约 300 B/s，870 KB 要走 80 分钟）。
+ * 档位拉到 14 后同一份数据缩到几分钟；真 16550 上也是标准用法。 */
+#define UART_FCR_ITL_14     0xC0u
+#define UART_FCR_INIT       (UART_FCR_ENABLE | UART_FCR_ITL_14)
 #define UART_LSR_THRE       0x20u
 
 void arkrtos_board_console_init(void)
 {
     UART_REG(UART_IER) = 0x00u;                 /* 全部关掉：输出走轮询，不收中断 */
     UART_REG(UART_LCR) = UART_LCR_8N1;
-    UART_REG(UART_FCR) = UART_FCR_ENABLE;       /* 打开并清空 FIFO */
+    UART_REG(UART_FCR) = UART_FCR_INIT;         /* 打开 FIFO，接收触发档位 14 字节 */
     UART_REG(UART_MCR) = 0x03u;                 /* DTR | RTS */
 }
 

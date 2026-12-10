@@ -334,6 +334,33 @@ write/exit_group`），比 glibc 的 4 条更宽——`mprotect` 两次是 musl 
    `libc.so` 同理用 clang 的 `@rsp`；`make LDFLAGS=-s` 顺手把符号表去掉
    （4 067 272 B → 794 208 B，`fs put` 约 2.3 KB/s，这一条省 25 分钟）。
 
+**2026-12-10 本机改走原生 gcc 8.3 交叉（更直接，推荐复现）**：`D:\AItools`
+已有 `loongarch64-linux-gnu-gcc` 8.3（龙芯 GNU 工具链），不必再用 zig 自举：
+
+```sh
+cd /d/AItools/src/musl-1.2.5
+CROSS_COMPILE=loongarch64-linux-gnu- CC=loongarch64-linux-gnu-gcc \
+  ./configure --target=loongarch64-linux-musl --prefix=/d/AItools/musl/loongarch64
+make CC=/d/AItools/tmp/ldwrap.sh AR=/d/AItools/tmp/arwrap.sh -j8   # 见下两条
+type make install
+```
+
+两处必须的 `@rsp` 包装（根因与 zig 那套一样，只是换成本地 gcc/ar）：
+
+1. `libc.so` 要链接 1340+ 个 `.o`，命令行超过 Windows 32 KiB：`ldwrap.sh` 把
+   `"$@"` 逐行写进 `D:/AItools/tmp/gccargs.rsp` 再 `exec loongarch64-linux-gnu-gcc @rsp`；
+2. `ar` 同样超长：`arwrap.sh` 把操作符（`rc`）留在命令行、其余进 `arargs.rsp`，
+   再 `exec loongarch64-linux-gnu-ar "$OP" @rsp`；
+3. `PATH` 里要能找到 MSYS2 的 `make`（`/d/AItools/msys2/msys64/usr/bin`），并把
+   `TEMP/TMP/TMPDIR` 指到 `D:/AItools/tmp`（MSYS2 make 会把继承来的
+   `TEMP/TMP` 从子进程环境里剥掉，从 bash 直接跑 make 时 gcc 会退到
+   `C:\Windows` 建临时文件失败；直接用 `python -c "subprocess.call([...])"`
+   或给 make 传 `TEMP=... TMP=...` 命令行变量即可）。
+
+产物：`lib/libc.so` **870 032 B**、`lib/libc.a` 4 726 384 B、`bin/musl-gcc`，安装落点
+`D:/AItools/musl/loongarch64`；`env.sh` 已导出 `ARKRTOS_MUSL_LA64` 指向它，门禁脚本
+的候选列表也加了这一路径。
+
 产物用自己的 musl 头 + crt 交叉编译：
 
 ```sh
@@ -347,13 +374,25 @@ zig cc -target loongarch64-linux-musl -O2 -nostdinc -ffreestanding \
 `/lib/libc.so`，两者都指向同一份文件，省一次 794 KB 传输）与 `NEEDED libc.so`。
 装载时 `--put …:/lib/libc.so`，`exec /mnt/ram/hello_musl.elf`。
 
+**吞吐根因：QEMU 16550 的 FCR 接收触发档位（2026-12-10 修）**：这套门禁要把
+870 KB 的 `libc.so` 用 `fs put` 塞进 guest，原来实测只有 **约 300 B/s**（256 B 一块
+耗时 1.43 s），光上传就要 80 分钟。板子本身不慢（boot→prompt 0.1 s、prompt 往返
+2–14 ms），慢在**收方向**：QEMU `hw/char/serial.c` 的 `serial_can_receive()` 在
+FIFO 打开时按 `s->fcr & 0xC0` 取接收触发档位（`0x00→1`、`0x40→4`、`0x80→8`、
+`0xC0→14` 字节），而 QEMU 四块板原来只写 `FCR=0x01`（只开 FIFO）⇒ itl=1 ⇒
+**每次只推 1 字节**；本板是轮询收（IER=0），接收速率被钉死。改成
+`FCR = 0x01 | 0xC0`（开 FIFO + 档位 14）后同一测试 **7 426 B/s（24×）**，870 KB
+从 ~80 分钟降到 ~2 分钟。`board/qemu_loongarch64|loongarch32|riscv32` 三块板同步
+修正（同一 QEMU 串口模型、同样轮询收）。
+
 **门禁**：`tools/realbin_musl_gate.py`（`ci_gate` 里叫 `musl-dyn`）把上面这套
 按五条判据串起来跑——`interp-window`（libc.so ≤ `ARKRTOS_ELF_INTERP_SIZE`，
 打印余量百分比）、`fixture`（用 zig cc 现编仓内夹具，核对 `PT_INTERP` /
 `DT_NEEDED` / 最低 `PT_LOAD` 在窗口内）、`kernel`（动态档镜像构建）、
 `entry`（`e_entry = INTERP_BASE + libc 的 e_entry`）、`exec`（四条串口读数）。
 夹具是 `example/qemu_loongarch64/elf/musl/hello_musl.c`。缺 zig 或缺自建
-musl sysroot（`ARKRTOS_MUSL_LA64`，默认 `D:/tmp/musl-out`）时打印
+musl sysroot（`ARKRTOS_MUSL_LA64`，本机 `D:/AItools/musl/loongarch64`，也认
+`D:/tmp/musl-out`）时打印
 `MUSL-DYN-GATE SKIP: <原因>` 并退出 0——不伪造 PASS。
 
 **一个踩过的坑（写夹具时记住）**：musl 的 `stdio.h` 把 `stdout` 展开成隐藏符号
@@ -371,7 +410,7 @@ ALPINE/Debian 整包（§4 已定不做下载）。
 | 依赖 | 状态 | 不满足时的处置 |
 | --- | --- | --- |
 | 龙芯 glibc 工具链（含真 `ld.so.1`、`libc.so.6`） | **本机已有**（`D:/tmp/la64linux/…rc1.4`） | — |
-| LA64 musl 交叉工具链 | **已自建**（2026-12-06，zig cc + gitee musl 镜像，配方见 §3 P4） | 换机器重跑时先按配方构建到同一路径；`.ko`/发行版包仍不做 |
+| LA64 musl 交叉工具链 | **已自建**（2026-12-06 zig cc / 2026-12-10 原生 gcc 8.3，两条配方见 §3 P4；本机落点 `D:/AItools/musl/loongarch64`） | 换机器重跑时先按配方构建到同一落点；`.ko`/发行版包仍不做 |
 | 发行版镜像（Debian/Alpine 整包） | 没有，也**不下载** | 用同源工具链产物，路径可控、可离线复现 |
 | 符号版本匹配 / IFUNC / RELRO 保护 | **由 glibc `ld.so` 自己做** | 内核不实现；内核只保证「装进去 + syscall 在」 |
 | `dlopen` 运行期加载 | 不在本期 | 属 `ld.so` + `libc` 的用户态行为，内核不参与 |

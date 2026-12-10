@@ -65,10 +65,13 @@ WINDOW_BASE = 0x120000000
 
 MUSL_CANDIDATES = [
     os.environ.get("ARKRTOS_MUSL_LA64") or "",
+    # 本机统一落点（见 docs/真实Linux动态链接-范围与分期.md §环境）
+    "D:/AItools/musl/loongarch64",
     "D:/tmp/musl-out",
 ]
 ZIG_CANDIDATES = [
     os.environ.get("ZIG") or "",
+    "D:/AItools/zig/ziglang/zig.exe",
     "D:/env/tools/zig-x86_64-windows-0.15.1/zig.exe",
     "zig",
 ]
