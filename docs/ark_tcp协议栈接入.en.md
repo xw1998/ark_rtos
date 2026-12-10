@@ -70,6 +70,13 @@ stack's tx queue retries it.
 * **IP header checksum assertion**: the sum over all 20 header bytes including
   the checksum field must be zero; reading the field itself and expecting 0 is
   wrong.
+* **`format` gate F3 (no EOF newline)**: the first full run was 140 passed /
+  1 failed and the only red was `format` on
+  `kernelsrc/components/ark_tcp/{include/arktcp/arktcp_6lowpan.h,src/net/arktcp_6lowpan.c}`.
+  The sync script normalises EOLs but does not add a missing trailing newline, so
+  it came straight from the source repo. Fixed upstream
+  (`2d1085e`), then `--apply` + `--check` and `VENDOR.md` follows the new source
+  commit — never patch the vendored copy alone, or `--check` stays drifted.
 
 ## 6. Host gate readings
 

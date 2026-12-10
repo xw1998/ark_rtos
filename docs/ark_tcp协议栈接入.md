@@ -127,7 +127,18 @@ arkrtcp_net_task()            (周期 = ARKRTOS_ARK_TCP_TICK_MS)
 把隐式函数声明当**错误**，整个组件编不过。已在源仓库修复并推送
 （`fix(http): 补 arktcp_dns.h，修 GCC 14+ 隐式声明硬错误`），随后重新同步。
 
-### 5.3 IP 头校验和的判据
+### 5.3 验收：`format` 门禁的 F3（文件末尾无换行）
+
+第一次全量门禁 140 passed / 1 failed，唯一红的是 `format`，报
+`kernelsrc/components/ark_tcp/{include/arktcp/arktcp_6lowpan.h,src/net/arktcp_6lowpan.c}`
+是 F3（`no-eof-newline`）。同步脚本只归一 EOL（`\r\n` → `\n`），不补末尾换行，
+所以源仓库缺换行就直接带进内核。
+
+修法在**源仓库**（`style: 两个 6lowpan 文件补文件末尾换行（格式基线 F3）`，
+`2d1085e`），再 `--apply` 重同步、`--check` 一致，`VENDOR.md` 源 commit 跟着走。
+不在内核副本上单独补 `\n`——那样 `--check` 会一直漂移。
+
+### 5.4 IP 头校验和的判据
 
 "对含 cksum 字段的整个 20 字节头求和 == 0"才对；读 cksum 字段本身等于 0 是
 错的（合法报文的 cksum 字段几乎不会恰好为 0）。写测试时踩过一次。
