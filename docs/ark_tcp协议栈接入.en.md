@@ -60,10 +60,11 @@ stack's tx queue retries it.
   `append()` returns success having copied nothing — the buffer holds junk while
   packet counters look fine. Receive paths must use `arktcp_pbuf_copy_to(p, 0,
   buf, len)`; send paths use `arktcp_pbuf_totlen()` +
-  `arktcp_pbuf_copy_partial()`. Two upstream test files
-  (`test/test_netif_extra.c`, `test/test_ppp.c`) have the same misuse and count
-  only packets, so they never noticed; that is still an open item in the ark_tcp
-  repo.
+  `arktcp_pbuf_copy_partial()`. The pcap case in upstream
+  `test/test_netif_extra.c` had the same misuse and counted only packets, so it
+  never noticed; it now uses `copy_to()` and asserts the copied byte count.
+  `test/test_ppp.c` looks similar but actually `memcpy`s into `p->payload` and
+  sets `len` by hand, which is correct, so it was not touched.
 * **`arktcp_http.c` was missing `#include "arktcp_dns.h"`.** GCC 14+ turns the
   implicit declaration into a hard error; fixed in the source repo and pushed.
 * **IP header checksum assertion**: the sum over all 20 header bytes including

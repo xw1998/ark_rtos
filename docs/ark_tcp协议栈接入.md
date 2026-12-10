@@ -115,8 +115,11 @@ arkrtcp_net_task()            (周期 = ARKRTOS_ARK_TCP_TICK_MS)
 正确写法：**收帧用 `arktcp_pbuf_copy_to(p, 0, buf, len)`**，发送侧用
 `arktcp_pbuf_totlen()` + `arktcp_pbuf_copy_partial()`。
 
-源仓库 `test/test_netif_extra.c:174`、`test/test_ppp.c:327` 也踩在这上面（只看
-包数不看内容，所以一直没暴露）——这是欠账，留给 ark_tcp 仓库自己修。
+源仓库 `test/test_netif_extra.c` 的 pcap 用例也踩在这上面（只看包数不看内容，
+所以一直没暴露）；已在 ark_tcp 仓改为 `copy_to()` 并断言拷贝字节数
+（`test: 修 5 处宿主测试的 GCC 14+ 硬错误与 pbuf 误用`）。
+`test/test_ppp.c` 看着像同一处，实际是 `alloc_ram` 之后自己
+`memcpy(p->payload, …)` 再手工设 `len`，写法是对的，**没有**改。
 
 ### 5.2 `arktcp_http.c` 缺 `#include "arktcp_dns.h"`
 
@@ -147,6 +150,11 @@ arkrtcp_net_task()            (周期 = ARKRTOS_ARK_TCP_TICK_MS)
 `arkrtos_arktcp.c` 编出来必须是空对象（`nm` 里没有 `arktcp_*` /
 `arkrtos_arktcp_*` 定义）。
 
+另有一份**源仓库自己的**宿主套件（`test/*.c` 共 139 个 `.c` 一起编，含
+fuzz/soak/PPP/6LoWPAN/DNS 等），不走本仓门禁，只用来验协议栈内部：
+GCC 16 下 46506 checks / 0 failures。它不进内核构建路径（`test/` 不随同步
+复制），所以这里只当旁证，不当板级证据。
+
 **这条门禁不证明的事**：真网卡与真时序、板级 Makefile 是否把这两个 TU 编进
 镜像、两个协议栈同板共存、以及下面第 8 节的每一项。
 
@@ -169,4 +177,4 @@ net up         → 打印当前地址与链路状态
 | **真板未接** | 无 L3 读数 | 需要一块真网卡板 |
 | **`drvnet.c` 守卫未改** | 见上 | 同上 |
 | **ark_vm 源仓库落后一版** | 内核 `kernelsrc/components/arkvm/` 已是 0.2.2（52 指令），源仓库 `ark_vm` HEAD 只有 0.1.0，0.2.2 的 commit 在源仓库已不存在 | **禁止 `sync_arkvm.py --apply`**（会降级）；要恢复只能从内核两份 amalgam 反向重建 |
-| **ark_tcp 源仓库两处 `append` 误用** | 见 5.1 | 在 ark_tcp 仓修 `test/test_netif_extra.c`、`test/test_ppp.c` |
+| **ark_tcp 源仓库 `make test` 在本机跑不起来** | `make` 链路里 cc1 的临时 `.s` 落在 `C:\Windows`（不可写），报 `can't open ...` | 绕过 make、直接 `gcc` 编 139 个 `.c` 已验证通过（46506 checks / 0 fail）；make 的环境问题待查 |
