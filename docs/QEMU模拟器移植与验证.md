@@ -81,7 +81,71 @@ Git Bash 下缺 DLL 的表现是 **exit 127 且零输出**，看起来像「命�
   0xC000007B / cc1 静默失败**（编译器主程序能打印版本，实际编译却没有任何输出）。
 - LoongArch32 用另一套工具链：`D:/LoongIDE/la32-tool/bin/loongarch32-newlib-elf-gcc.exe`
   （同为 GCC 8.3.0），必须用 `-march=loongarch32 -mabi=ilp32d`。
-  它**没有可运行的 QEMU 目标**（见 §6），只用于编译/链接验证。
+  原先它没有可运行的 QEMU 目标，只用于编译/链接验证；2026-12-10 起自建了
+  `qemu-system-loongarch32`，LA32 已是实测档（见 §2.4）。
+
+### 2.4 本机新落点：全部收进 `D:/AItools`（2026-12-10）
+
+旧文档里的 `D:/env/tools/qemu/...`、`D:/LoongIDE/la32-tool` 是历史路径，本机现役
+落点为（`/d/AItools/env.sh` 中已导出对应变量）：
+
+| 组件 | 现役路径 | 变量 |
+|---|---|---|
+| LA32 gcc（GCC 8.3.0，i686-mingw，`la32r-linux-gnusf`） | `D:/AItools/loongarch/loongson-gnu-toolchain-8.3-i686-mingw-loongarch32r-linux-gnusf-v2.0/bin/` | `ARKRTOS_LA32_CC` |
+| LA32 QEMU（自建 6.2.50） | `D:/AItools/qemu/la32/mingw64/bin/qemu-system-loongarch32.exe` | `ARKRTOS_LA32_QEMU` |
+| LA32 QEMU 源码 | `D:/AItools/src/la32r-qemu`（gitee `loongson-edu/la32r-QEMU`，分支 `la32_debug`） | `QEMU_LA32_SRC` |
+
+LA32 gcc 选型：`loongnix` 官方仓库只发 la64，龙芯教育 `la32r-toolchains` 的
+v0.0.3 release 里带 i686-mingw 的 `la32r-linux-gnusf` 包；实测 `-march=loongarch32`
+下 `-mabi=ilp32d`/`ilp32f`/`ilp32s` 都能编，`lp64d` 被拒
+（`unable to implement ABI 'lp64d' with instruction set 'la32/nofpu'`），
+正好满足 MCU 档要的 `ilp32d`。`example/qemu_loongarch32/Makefile` 用 `CROSS`
+成对切换前缀，旧机的 `loongarch32-newlib-elf-` 仍可用。
+
+**自建 LA32 QEMU 的四个坑（复现时一定会再遇到）：**
+
+1. **`configure` 必须用 Git 的 `sh`/`bash` 跑，不能用 MSYS2 的。** MSYS2 的
+   `sh.exe`/`bash.exe` 会把 `TEMP`/`TMP`/`TMPDIR` 从子进程环境里清空，于是 gcc 报
+   `Cannot create temporary file in C:\Windows\: Permission denied`，configure
+   最终误报 `"cc" either does not exist or does not work`。可用 PATH 顺序避开：
+   `PATH=/d/AItools/msys2/msys64/ucrt64/bin:/usr/bin:/bin:/d/AItools/msys2/msys64/usr/bin`
+   （`make` 从末尾的 MSYS2 `usr/bin` 拿，`sh`/`bash` 仍解析到 Git 的）。
+   另外宿主的 `PYTHONHOME` 必须清掉（`unset PYTHONHOME PYTHONPATH`），否则
+   meson 内的 python 先崩在 `No module named 'encodings'`，把真正的编译错误盖住。
+2. **`--disable-libnfs`**：本机 libnfs 头文件的 `nfs_pread_async` 是 7 参版，
+   QEMU 6.2 按 6 参调用，`block/nfs.c` 必挂（`too few arguments`）。LA32 档不需要
+   NFS 块设备，直接关。
+3. **Windows 分支跳过 `version.rc`**：`meson.build` 里 windows 分支若继续用
+   windres 编译 `version.rc`，缺 `windows.h` 资源工具链会失败；改为 `version_res = []`。
+4. **`hw/loongarch/la32_soc.c` 两处本地补丁**（均带 `[ark-rtos local patch]` 注释）：
+   `setenv` → `g_setenv(..., TRUE)`（Windows 上无 `setenv`）；`main_cpu_reset()` 的
+   非 BIOS 分支把 `CSR_DMW/CRMD` 改成直址翻译（`CSR_DMW=0`、`CRMD=0x8`），
+   否则 `-kernel` 裸 ELF 进不了 DA 模式。
+
+`configure` 口径（成功命令）：
+
+```
+./configure --target-list=loongarch32-softmmu --disable-werror --disable-docs \
+  --disable-tools --disable-gtk --disable-sdl --disable-vnc --disable-capstone \
+  --disable-slirp --disable-guest-agent --disable-opengl --disable-libnfs \
+  --with-git-submodules=ignore \
+  --extra-cflags="-Wno-error=implicit-function-declaration -Wno-error=incompatible-pointer-types \
+                  -Wno-error=int-conversion -Wno-error=return-mismatch \
+                  -Wno-error=declaration-missing-parameter-type"
+```
+
+需先 `git submodule update --init --depth 1 ui/keycodemapdb`（configure 硬性检查
+`ui/keycodemapdb/README`）。产物 1257 个编译目标、约 49 MB exe；DLL 闭包用
+`objdump -p` 递归取（86 个 DLL，`api-ms-win-*` 是系统 API set，不需要复制），
+整目录 119 MB。
+
+运行口径（`-M ls3a5k32`，串口 16550 无 FIFO，0.1 s 一个字符）：
+
+```
+qemu-system-loongarch32 -M ls3a5k32 -m 128M \
+  -kernel build/qemu_loongarch32/ark_qemu_loongarch32.elf \
+  -display none -serial stdio
+```
 
 ## 3. RISC-V RV32 移植（已实现，QEMU 实跑通过）
 

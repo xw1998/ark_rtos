@@ -66,10 +66,14 @@ ELF = os.path.join(BUILD_DIR, "ark_qemu_loongarch32.elf")
 MAIN_C = os.path.join(ROOT, "example", "qemu_loongarch32", "main.c")
 
 QEMU_CANDIDATES = [
+    os.environ.get("ARKRTOS_LA32_QEMU", ""),
+    "D:/AItools/qemu/la32/mingw64/bin/qemu-system-loongarch32.exe",
     "D:/env/tools/qemu/la32/mingw64/bin/qemu-system-loongarch32.exe",
     "qemu-system-loongarch32",
 ]
 GCC_CANDIDATES = [
+    os.environ.get("ARKRTOS_LA32_CC", ""),
+    "D:/AItools/loongarch/loongson-gnu-toolchain-8.3-i686-mingw-loongarch32r-linux-gnusf-v2.0/bin/loongarch32r-linux-gnusf-gcc.exe",
     "D:/LoongIDE/la32-tool/bin/loongarch32-newlib-elf-gcc.exe",
     "loongarch32-newlib-elf-gcc",
 ]
@@ -492,7 +496,7 @@ def main(argv):
     gcc = pick(GCC_CANDIDATES, "", "la32 gcc")
     check("toolchain-present", gcc is not None,
           "找到 LoongArch32 交叉编译器：%s" % gcc,
-          "找不到 loongarch32-newlib-elf-gcc（缺工具链是 FAIL：没有编译面就"
+          "找不到 LoongArch32 gcc（缺工具链是 FAIL：没有编译面就"
           "没有运行面）")
 
     qemu = pick(QEMU_CANDIDATES, a.qemu, "qemu-system-loongarch32")

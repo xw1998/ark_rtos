@@ -22,15 +22,27 @@
 # 命令维持的。
 #
 # 约束：
-#   1) 工具链 la32-tool（GCC 8.3.0）只认 -march=loongarch32，ABI 用 ilp32d；
+#   1) 工具链（GCC 8.3.0，本机用 D:/AItools 下的 la32r-linux-gnusf v2.0）只认
+#      -march=loongarch32，ABI 用 ilp32d；
 #      ABI 允许值实测为 ilp32d/ilp32f/ilp32s + lp64*，其中 lp64* 不可用（超集）；
 #   2) 全程 -nostdlib，不链 newlib（内核不用 libc，示例用自带的 libc_shim.c）；
 #   3) 该工具链在 -march=loongarch32 下**不拒绝** .d 形式的指令（st.d/ld.d/
 #      addi.d 都能过汇编），所以「汇编通过」不能证明代码是 32 位合法的——
 #      本目录所有汇编一律只用 .w 形式，评审时按这条查。
 
-TOOLCHAIN ?= D:/LoongIDE/la32-tool/bin
+# 工具链定位（2026-12-10）：优先本机 D:/AItools 下的 la32r-linux-gnusf v2.0
+# （GCC 8.3，i686 mingw 版；实测 -march=loongarch32 + -mabi=ilp32d 可编、lp64* 被拒），
+# 找不到再退回旧机的 D:/LoongIDE/la32-tool（loongarch32-newlib-elf）。两者的
+# 可执行前缀不同，所以 TOOLCHAIN 与 CROSS 必须成对切换；都用环境变量覆盖。
+LA32_BIN_AITOOLS := D:/AItools/loongarch/loongson-gnu-toolchain-8.3-i686-mingw-loongarch32r-linux-gnusf-v2.0/bin
+LA32_BIN_LONGIDE := D:/LoongIDE/la32-tool/bin
+ifneq ($(wildcard $(LA32_BIN_LONGIDE)/loongarch32-newlib-elf-gcc.exe),)
+TOOLCHAIN ?= $(LA32_BIN_LONGIDE)
 CROSS     ?= loongarch32-newlib-elf-
+else
+TOOLCHAIN ?= $(LA32_BIN_AITOOLS)
+CROSS     ?= loongarch32r-linux-gnusf-
+endif
 EXT       ?= .exe
 CC        := $(TOOLCHAIN)/$(CROSS)gcc$(EXT)
 OBJCOPY   := $(TOOLCHAIN)/$(CROSS)objcopy$(EXT)

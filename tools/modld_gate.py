@@ -61,6 +61,8 @@ LA64_FALLBACKS = [
     "D:/LoongIDE/la64-tool/bin/loongarch64-newlib-elf-gcc.exe",
 ]
 LA32_FALLBACKS = [
+    os.environ.get("ARKRTOS_LA32_CC", ""),
+    "D:/AItools/loongarch/loongson-gnu-toolchain-8.3-i686-mingw-loongarch32r-linux-gnusf-v2.0/bin/loongarch32r-linux-gnusf-gcc.exe",
     "D:/LoongIDE/la32-tool/bin/loongarch32-newlib-elf-gcc.exe",
 ]
 RV32_FALLBACKS = [

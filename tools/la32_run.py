@@ -25,6 +25,8 @@ import sys
 
 # 与 example/qemu_loongarch32/Makefile 的 QEMU_CANDIDATES 保持一致。
 QEMU_CANDIDATES = [
+    os.environ.get("ARKRTOS_LA32_QEMU", ""),
+    "D:/AItools/qemu/la32/mingw64/bin/qemu-system-loongarch32.exe",
     "D:/env/tools/qemu/la32/mingw64/bin/qemu-system-loongarch32.exe",
     "qemu-system-loongarch32",
 ]

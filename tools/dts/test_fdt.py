@@ -118,6 +118,11 @@ def main():
               "-DARKRTOS_USE_FDT=1", "-DARKRTOS_USE_FDT_CONSOLE=1",
               "-DARKRTOS_USE_FDT_OVERLAY=1",
               "-I", HOST_INC, "-I", KINC]
+        # 目录在 main() 开头建过，但 build/ 是整套门禁共用的目录：并行跑
+        # （tools/ci_gate.py --jobs N）时别的闸门可能整片清掉 build/，于是
+        # ld 报 "cannot open output file .../build/dtb_selftest/x.exe"。
+        # 每次编译前重建一次，代价是一次 mkdir，换来并行下不再假红。
+        os.makedirs(os.path.join(ROOT, BUILD), exist_ok=True)
         r = run(cc + ["-o", exe, "tools/dts/test_fdt.c",
                       "kernelsrc/src/arkrtos_fdt.c",
                       "kernelsrc/src/arkrtos_fdt_console.c",
