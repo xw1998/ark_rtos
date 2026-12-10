@@ -1820,17 +1820,18 @@ int arkvm_syscall(arkvm_vm *vm)
 #define PT_INTERP       3u
 #define PF_X            1u
 
-enum arkvm_image_err {
-    IMG_ERR_PARAM = -1,
-    IMG_ERR_FORMAT = -2,
-    IMG_ERR_CLASS = -3,
-    IMG_ERR_FLAGS = -4,
-    IMG_ERR_SEG = -5,
-    IMG_ERR_ENTRY = -6,
-    IMG_ERR_INTERP = -7,
-    IMG_ERR_SIZE = -8,
-    IMG_ERR_STACK = -9
-};
+/* 错误码只有一份定义（arkvm.h 的 arkvm_image_err_t），这里用短名转接，
+   免得两处枚举漂移。 */
+#define IMG_ERR_PARAM   ARKVM_IMG_ERR_PARAM
+#define IMG_ERR_FORMAT  ARKVM_IMG_ERR_FORMAT
+#define IMG_ERR_CLASS   ARKVM_IMG_ERR_CLASS
+#define IMG_ERR_FLAGS   ARKVM_IMG_ERR_FLAGS
+#define IMG_ERR_SEG     ARKVM_IMG_ERR_SEG
+#define IMG_ERR_ENTRY   ARKVM_IMG_ERR_ENTRY
+#define IMG_ERR_INTERP  ARKVM_IMG_ERR_INTERP
+#define IMG_ERR_SIZE    ARKVM_IMG_ERR_SIZE
+#define IMG_ERR_STACK   ARKVM_IMG_ERR_STACK
+#define IMG_ERR_IO      ARKVM_IMG_ERR_IO
 
 static arkvm_u32 le32(const arkvm_u8 *p)
 {
@@ -1989,6 +1990,39 @@ static int build_stack(arkvm_vm *vm, const arkvm_boot_t *boot,
     return 0;
 }
 
+/* ---------------------------------------------------------------- ELF */
+
+/* 分块读窗口：装载期的所有文件字节都经这一个尺寸的缓冲进来。
+   64 B 是"读请求上限"，不是"存储扇区"——底层 VFS 可以自己攒成大块读；
+   取小值是为了让栈占用与请求长度都可控（判据 S2）。 */
+#define IMG_CHUNK 64u
+
+/** @brief 装载字节的来源：整块内存（旧路径）或分块回调（新路径） */
+typedef struct img_src {
+    const arkvm_u8 *base;    /* 非空 = 整块在内存 */
+    arkvm_u32 total;         /* 映像总字节数 */
+    arkvm_read_fn rd;
+    void *ctx;
+} img_src;
+
+/** @brief 从源里读 [off, off+n)；越界或回调失败返回非 0 */
+static int src_read(const img_src *s, arkvm_u32 off, void *dst, arkvm_u32 n)
+{
+    arkvm_u8 *d = (arkvm_u8 *)dst;
+    arkvm_u32 i;
+
+    if (off > s->total || n > s->total - off) {
+        return -1;
+    }
+    if (s->base != 0) {
+        for (i = 0; i < n; i++) {
+            d[i] = s->base[off + i];
+        }
+        return 0;
+    }
+    return (s->rd(s->ctx, off, dst, n) == 0) ? 0 : -1;
+}
+
 /* ---------------------------------------------------------------- RVC 一致性 */
 
 #if !defined(ARKVM_NO_COMPRESSED)
@@ -1997,30 +2031,48 @@ static int build_stack(arkvm_vm *vm, const arkvm_boot_t *boot,
 * @details RISC-V 的 16/32 位编码是自描述的（低 2 位 = 11 即 32 位），
 *          所以从段首按长度线性走一遍就能得到确定的结论；解压器不认识的
 *          16 位编码（如 `.p2align` 补的 0x0000）按填充跳过，不算压缩指令。
-*          只在可执行 PT_LOAD 上跑，且只用于装载期的一致性检查。
+*          分块版：每轮只取 ≤ IMG_CHUNK 字节，遇到 32 位指令跨块就退回到
+*          这条指令的起点重读（最多退 62 字节，摊到整段上仍是线性）。
+* @return 1 含压缩指令 / 0 不含 / -1 读失败
 */
-/* 线性解码一段"确定是指令"的字节，看有没有 16 位压缩指令。
-   规则：低位 11 → 32 位，跳过 4；低位非 11 且能被解压 → 压缩指令，返回 1；
-   0x0000 是 RVC 里的保留编码，实践中只用作对齐填充，跳过 2；其余非法编码
-   说明"已经走出代码区"（例如同一 PT_LOAD 里紧跟的 .rodata），停下返回 0。 */
-static int code_has_compressed(const arkvm_u8 *p, arkvm_u32 n, arkvm_u32 start)
+static int scan_compressed(const img_src *s, arkvm_u32 off, arkvm_u32 size,
+                           arkvm_u32 start)
 {
+    arkvm_u8 buf[IMG_CHUNK];
     arkvm_u32 i = start & ~1u;      /* 指令边界永远是 2 字节对齐 */
 
-    while (i + 2u <= n) {
-        arkvm_u32 h = le16(p + i);
-        if ((h & 3u) == 3u) {
-            i += 4u;                 /* 32 位指令 */
-            continue;
+    while (i + 2u <= size) {
+        arkvm_u32 chunk = size - i;
+        arkvm_u32 j = 0u;
+
+        if (chunk > IMG_CHUNK) {
+            chunk = IMG_CHUNK;
         }
-        if (h == 0u) {
-            i += 2u;                 /* 对齐填充（RVC 保留编码） */
-            continue;
+        if (src_read(s, off + i, buf, chunk) != 0) {
+            return -1;
         }
-        if (arkvm_decompress16(h) != 0u) {
-            return 1;                /* 真的是一条可执行的 16 位指令 */
+        while (j + 2u <= chunk) {
+            arkvm_u32 h = le16(buf + j);
+            if ((h & 3u) == 3u) {
+                if (j + 4u > chunk) {
+                    break;          /* 32 位指令跨块：退回去，下一轮重读 */
+                }
+                j += 4u;            /* 32 位指令 */
+                continue;
+            }
+            if (h == 0u) {
+                j += 2u;            /* 对齐填充（RVC 保留编码） */
+                continue;
+            }
+            if (arkvm_decompress16(h) != 0u) {
+                return 1;           /* 真的是一条可执行的 16 位指令 */
+            }
+            return 0;               /* 非法编码：已离开代码区 */
         }
-        return 0;                    /* 非法编码：已离开代码区 */
+        if (j == 0u) {
+            return 0;               /* 末尾不足 4 B，当作代码区结束 */
+        }
+        i += j;
     }
     return 0;
 }
@@ -2028,34 +2080,42 @@ static int code_has_compressed(const arkvm_u8 *p, arkvm_u32 n, arkvm_u32 start)
 /* e_flags 的 RVC 位核验（M4c 欠账 D 关闭）。
    优先用节表里带 SHF_EXECINSTR 的 PROGBITS 节 —— 那是"这一段确定是指令"的
    权威声明，能避开同一 PT_LOAD 里混进来的 .rodata；二进制被剥掉节表时退回
-   "从入口沿着所在 PT_LOAD 线性解码"，并用 code_has_compressed 在走出代码区
-   后自然停下。返回 1 = 真的含压缩指令。 */
+   "从入口沿着所在 PT_LOAD 线性解码"，并用 scan_compressed 在走出代码区
+   后自然停下。返回 1 = 真的含压缩指令，0 = 不含，-1 = 读失败。 */
 #define EI_SHT_PROGBITS   1u
 #define EI_SHF_EXECINSTR  0x4u
 
-static int elf_has_compressed(const arkvm_u8 *elf, arkvm_u32 len,
-                              arkvm_u32 entry, arkvm_u32 phoff,
-                              arkvm_u32 phentsize, arkvm_u32 phnum)
+static int elf_has_compressed_src(const img_src *s, const arkvm_u8 *eh,
+                                  arkvm_u32 entry, arkvm_u32 phoff,
+                                  arkvm_u32 phentsize, arkvm_u32 phnum)
 {
-    arkvm_u32 shoff = le32(elf + 32);
-    arkvm_u32 shentsize = le16(elf + 46);
-    arkvm_u32 shnum = le16(elf + 48);
+    arkvm_u32 shoff = le32(eh + 32);
+    arkvm_u32 shentsize = le16(eh + 46);
+    arkvm_u32 shnum = le16(eh + 48);
+    arkvm_u8 sh[40];
+    arkvm_u8 ph[ELF_PHDR_SIZE];
     arkvm_u32 k;
 
     if (shoff != 0u && shnum != 0u && shentsize >= 40u &&
-        shoff <= len && shnum * shentsize <= len - shoff) {
+        shoff <= s->total && shnum * shentsize <= s->total - shoff) {
         for (k = 0; k < shnum; k++) {
-            const arkvm_u8 *sh = elf + shoff + k * shentsize;
-            arkvm_u32 sh_type = le32(sh + 4);
-            arkvm_u32 sh_flags = le32(sh + 8);
-            arkvm_u32 sh_off = le32(sh + 16);
-            arkvm_u32 sh_size = le32(sh + 20);
+            arkvm_u32 sh_type, sh_flags, sh_off, sh_size;
+            if (src_read(s, shoff + k * shentsize, sh, 40u) != 0) {
+                return -1;
+            }
+            sh_type = le32(sh + 4);
+            sh_flags = le32(sh + 8);
+            sh_off = le32(sh + 16);
+            sh_size = le32(sh + 20);
             if (sh_type != EI_SHT_PROGBITS || (sh_flags & EI_SHF_EXECINSTR) == 0u ||
-                sh_size == 0u || sh_off > len || sh_size > len - sh_off) {
+                sh_size == 0u || sh_off > s->total || sh_size > s->total - sh_off) {
                 continue;
             }
-            if (code_has_compressed(elf + sh_off, sh_size, 0u) != 0) {
-                return 1;
+            {
+                int r = scan_compressed(s, sh_off, sh_size, 0u);
+                if (r != 0) {
+                    return r;
+                }
             }
         }
         return 0;
@@ -2063,46 +2123,53 @@ static int elf_has_compressed(const arkvm_u8 *elf, arkvm_u32 len,
 
     /* 没有节表：只看入口所在的 PT_LOAD，从入口开始解码 */
     for (k = 0; k < phnum; k++) {
-        const arkvm_u8 *ph = elf + phoff + k * phentsize;
-        arkvm_u32 off = le32(ph + 4);
-        arkvm_u32 vaddr = le32(ph + 8);
-        arkvm_u32 filesz = le32(ph + 16);
+        arkvm_u32 off, vaddr, filesz;
+        if (src_read(s, phoff + k * phentsize, ph, ELF_PHDR_SIZE) != 0) {
+            return -1;
+        }
+        off = le32(ph + 4);
+        vaddr = le32(ph + 8);
+        filesz = le32(ph + 16);
         if ((le32(ph + 24) & PF_X) == 0u || filesz == 0u ||
-            off > len || filesz > len - off) {
+            off > s->total || filesz > s->total - off) {
             continue;
         }
         if (entry >= vaddr && entry < vaddr + filesz) {
-            return code_has_compressed(elf + off, filesz, entry - vaddr);
+            return scan_compressed(s, off, filesz, entry - vaddr);
         }
     }
     return 0;
 }
 #endif
 
-/* ---------------------------------------------------------------- ELF */
-
-int arkvm_load_elf(arkvm_vm *vm, const void *elfp, arkvm_u32 len, const arkvm_boot_t *boot)
+/**
+* @brief 装载主体：所有映像字节都经 img_src 拿，不假设整块在内存
+* @details 两遍法不变：第一遍只校验（含 RVC 一致性），第二遍才真写。
+*          中途读失败会留下 `running == 0` 的未装载状态，不会"半个程序"跑起来。
+*/
+static int load_elf_src(arkvm_vm *vm, img_src *s, const arkvm_boot_t *boot)
 {
-    const arkvm_u8 *elf = (const arkvm_u8 *)elfp;
+    arkvm_u8 eh[ELF_EHDR_SIZE];
+    arkvm_u8 ph[ELF_PHDR_SIZE];
     arkvm_u32 phoff, phentsize, phnum, entry, entry_flag, phdr_va = 0u;
     arkvm_u32 i, k;
-    arkvm_u32 end = 0;
+    arkvm_u32 end = 0u;
     arkvm_u32 stack_size, guard_size;
     int rc;
 
-    if (vm == 0 || elf == 0 || len < ELF_EHDR_SIZE) {
-        return IMG_ERR_PARAM;
+    if (src_read(s, 0u, eh, ELF_EHDR_SIZE) != 0) {
+        return IMG_ERR_IO;
     }
-    if (le32(elf) != 0x464C457Fu) {              /* \x7fELF */
+    if (le32(eh) != 0x464C457Fu) {               /* \x7fELF */
         return IMG_ERR_FORMAT;
     }
-    if (elf[4] != 1u || elf[5] != 1u || elf[6] != 1u) {  /* ELFCLASS32 / LE / ver1 */
+    if (eh[4] != 1u || eh[5] != 1u || eh[6] != 1u) {  /* ELFCLASS32 / LE / ver1 */
         return IMG_ERR_CLASS;
     }
-    if (le16(elf + 16) != ELF_E_TYPE_EXEC || le16(elf + 18) != ELF_E_MACH_RV) {
+    if (le16(eh + 16) != ELF_E_TYPE_EXEC || le16(eh + 18) != ELF_E_MACH_RV) {
         return IMG_ERR_CLASS;
     }
-    entry_flag = le32(elf + 36);
+    entry_flag = le32(eh + 36);
     /* e_flags[2:1] 是浮点 ABI、[0] 是 RVC（M4c）。本 VM 认这三种声明：
        压缩指令由解压前端兑现，浮点 ABI 位只是调用约定声明（没有 FPU，
        F/D 指令本身仍 ILLEGAL），所以三位置位都不该拒；只拒不认识的高位，
@@ -2111,14 +2178,14 @@ int arkvm_load_elf(arkvm_vm *vm, const void *elfp, arkvm_u32 len, const arkvm_bo
         return IMG_ERR_FLAGS;
     }
 
-    entry = le32(elf + 24);
-    phoff = le32(elf + 28);
-    phentsize = le16(elf + 42);
-    phnum = le16(elf + 44);
+    entry = le32(eh + 24);
+    phoff = le32(eh + 28);
+    phentsize = le16(eh + 42);
+    phnum = le16(eh + 44);
     if (phentsize != ELF_PHDR_SIZE || phnum == 0u || phnum > 16u) {
         return IMG_ERR_FORMAT;
     }
-    if (phoff > len || phnum * ELF_PHDR_SIZE > len - phoff) {
+    if (phoff > s->total || phnum * ELF_PHDR_SIZE > s->total - phoff) {
         return IMG_ERR_FORMAT;
     }
 
@@ -2151,8 +2218,6 @@ int arkvm_load_elf(arkvm_vm *vm, const void *elfp, arkvm_u32 len, const arkvm_bo
 #else
     vm->abi = (boot != 0 && boot->abi == ARKVM_ABI_LINUX) ? ARKVM_ABI_LINUX : ARKVM_ABI_ARKVM;
     if (vm->abi == ARKVM_ABI_LINUX) {
-        /* Linux 人格要一个 core 自用的暂存窗口（stat 取数用）：从堆顶切 64 B。
-           默认 ABI 不切，heap_limit 与 M3 逐字节一致。 */
         /* 从堆顶切 64 B 给 stat 取数当暂存窗口。切完之后 heap_limit 就是窗口
            起始地址本身，所以不再单独存一个 lx_scratch_va 字段（RAM 紧）。 */
         vm->heap_limit = (vm->heap_limit - 64u) & ~15u;
@@ -2162,13 +2227,16 @@ int arkvm_load_elf(arkvm_vm *vm, const void *elfp, arkvm_u32 len, const arkvm_bo
 
     /* 第一遍：只校验 */
     for (i = 0; i < phnum; i++) {
-        const arkvm_u8 *ph = elf + phoff + i * ELF_PHDR_SIZE;
-        arkvm_u32 type = le32(ph);
-        arkvm_u32 off = le32(ph + 4);
-        arkvm_u32 vaddr = le32(ph + 8);
-        arkvm_u32 filesz = le32(ph + 16);
-        arkvm_u32 memsz = le32(ph + 20);
-        arkvm_u32 wend;
+        arkvm_u32 type, off, vaddr, filesz, memsz, wend;
+
+        if (src_read(s, phoff + i * ELF_PHDR_SIZE, ph, ELF_PHDR_SIZE) != 0) {
+            return IMG_ERR_IO;
+        }
+        type = le32(ph);
+        off = le32(ph + 4);
+        vaddr = le32(ph + 8);
+        filesz = le32(ph + 16);
+        memsz = le32(ph + 20);
 
         if (type == PT_INTERP) {
             return IMG_ERR_INTERP;
@@ -2189,7 +2257,7 @@ int arkvm_load_elf(arkvm_vm *vm, const void *elfp, arkvm_u32 len, const arkvm_bo
         if (memsz == 0u) {
             continue;
         }
-        if (filesz > memsz || off > len || filesz > len - off) {
+        if (filesz > memsz || off > s->total || filesz > s->total - off) {
             return IMG_ERR_FORMAT;
         }
         if (vaddr < vm->base_va || memsz > vm->size) {
@@ -2217,9 +2285,14 @@ int arkvm_load_elf(arkvm_vm *vm, const void *elfp, arkvm_u32 len, const arkvm_bo
 #if !defined(ARKVM_NO_COMPRESSED)
     /* 声明"无压缩"却含 16 位指令 → 装载期拒绝。声明即契约：别处可能按
        RV32I 处理这个映像，运行时才报 illegal 太晚。 */
-    if ((entry_flag & 0x1u) == 0u &&
-        elf_has_compressed(elf, len, entry, phoff, phentsize, phnum) != 0) {
-        return IMG_ERR_FLAGS;
+    if ((entry_flag & 0x1u) == 0u) {
+        int rv = elf_has_compressed_src(s, eh, entry, phoff, phentsize, phnum);
+        if (rv < 0) {
+            return IMG_ERR_IO;
+        }
+        if (rv != 0) {
+            return IMG_ERR_FLAGS;
+        }
     }
 #endif
     if (entry < vm->base_va || (entry & (ARKVM_FETCH_ALIGN - 1u)) != 0u ||
@@ -2250,16 +2323,19 @@ int arkvm_load_elf(arkvm_vm *vm, const void *elfp, arkvm_u32 len, const arkvm_bo
     }
     vm->brk = vm->heap_start;
 
-    /* 第二遍：真写（先清 bss，再拷 filesz） */
+    /* 第二遍：真写（先清 bss，再按 64 B 分块拷 filesz） */
     for (i = 0; i < phnum; i++) {
-        const arkvm_u8 *ph = elf + phoff + i * ELF_PHDR_SIZE;
-        arkvm_u32 off = le32(ph + 4);
-        arkvm_u32 vaddr = le32(ph + 8);
-        arkvm_u32 filesz = le32(ph + 16);
-        arkvm_u32 memsz = le32(ph + 20);
+        arkvm_u32 off, vaddr, filesz, memsz, j;
         arkvm_u8 *dst;
-        arkvm_u32 j;
+        arkvm_u8 buf[IMG_CHUNK];
 
+        if (src_read(s, phoff + i * ELF_PHDR_SIZE, ph, ELF_PHDR_SIZE) != 0) {
+            return IMG_ERR_IO;
+        }
+        off = le32(ph + 4);
+        vaddr = le32(ph + 8);
+        filesz = le32(ph + 16);
+        memsz = le32(ph + 20);
         if (le32(ph) != PT_LOAD || memsz == 0u) {
             continue;
         }
@@ -2267,8 +2343,17 @@ int arkvm_load_elf(arkvm_vm *vm, const void *elfp, arkvm_u32 len, const arkvm_bo
         for (j = 0; j < memsz; j++) {
             dst[j] = 0u;
         }
-        for (j = 0; j < filesz; j++) {
-            dst[j] = elf[off + j];
+        for (j = 0; j < filesz; j += IMG_CHUNK) {
+            arkvm_u32 n = filesz - j;
+            if (n > IMG_CHUNK) {
+                n = IMG_CHUNK;
+            }
+            if (src_read(s, off + j, buf, n) != 0) {
+                return IMG_ERR_IO;
+            }
+            for (k = 0; k < n; k++) {
+                dst[j + k] = buf[k];
+            }
         }
     }
 
@@ -2291,12 +2376,42 @@ int arkvm_load_elf(arkvm_vm *vm, const void *elfp, arkvm_u32 len, const arkvm_bo
     return 0;
 }
 
+int arkvm_load_elf(arkvm_vm *vm, const void *elfp, arkvm_u32 len, const arkvm_boot_t *boot)
+{
+    img_src s;
+
+    if (vm == 0 || elfp == 0 || len < ELF_EHDR_SIZE) {
+        return IMG_ERR_PARAM;
+    }
+    s.base = (const arkvm_u8 *)elfp;
+    s.total = len;
+    s.rd = 0;
+    s.ctx = 0;
+    return load_elf_src(vm, &s, boot);
+}
+
+int arkvm_load_elf_stream(arkvm_vm *vm, arkvm_u32 total_len,
+                          arkvm_read_fn rd, void *ctx, const arkvm_boot_t *boot)
+{
+    img_src s;
+
+    if (vm == 0 || rd == 0 || total_len < ELF_EHDR_SIZE) {
+        return IMG_ERR_PARAM;
+    }
+    s.base = 0;
+    s.total = total_len;
+    s.rd = rd;
+    s.ctx = ctx;
+    return load_elf_src(vm, &s, boot);
+}
+
 /* ---------------------------------------------------------------- .arkvm 容器 */
 
 #define ARKV_MAGIC  0x564B5241u   /* 'A''R''K''V' 小端 */
 #define ARKV_HDR_CRC_OFF 60u      /* 头部自校验字段偏移 */
+#define ARKV_HDR_MIN     128u     /* 头部最小长度（字段只用到前 28 B） */
 
-/** @brief CRC-32 的增量步进（与 arkvm_crc32 同一多项式，供分段计算头部用） */
+/** @brief CRC-32 的增量步进（与 arkvm_crc32 同一多项式，供分段计算用） */
 static arkvm_u32 crc32_step(arkvm_u32 crc, const arkvm_u8 *p, arkvm_u32 n)
 {
     arkvm_u32 i, b;
@@ -2310,45 +2425,83 @@ static arkvm_u32 crc32_step(arkvm_u32 crc, const arkvm_u8 *p, arkvm_u32 n)
     return crc;
 }
 
-int arkvm_pack_check(const void *imgp, arkvm_u32 len, arkvm_u32 *elf_off)
+/** @brief 对源的 [off, off+n) 做增量 CRC；crc 传入初值/接续值。成功 0，读失败 -1 */
+static int crc_src(const img_src *s, arkvm_u32 off, arkvm_u32 n, arkvm_u32 *crc)
 {
-    const arkvm_u8 *img = (const arkvm_u8 *)imgp;
-    arkvm_u32 elf_len, crc, arch, abi_min, ram_kb, hdr_len;
+    arkvm_u8 buf[IMG_CHUNK];
+    arkvm_u32 done = 0u;
 
-    if (img == 0 || len < 128u) {
+    while (done < n) {
+        arkvm_u32 k = n - done;
+        if (k > IMG_CHUNK) {
+            k = IMG_CHUNK;
+        }
+        if (src_read(s, off + done, buf, k) != 0) {
+            return -1;
+        }
+        *crc = crc32_step(*crc, buf, k);
+        done += k;
+    }
+    return 0;
+}
+
+/**
+* @brief 容器校验主体（整块与流式共用，判据 S5 靠"同一份实现"保证一致）
+* @details 头部自校验覆盖 hdr_len 个字节（其中 hdr_crc 字段按 0 参与），
+*          载荷 CRC 覆盖 hdr_len 之后的 elf_len 个字节；两者都分块算，
+*          所以校验不需要把映像放进 RAM。
+*/
+static int pack_check_src(const img_src *s, arkvm_u32 *elf_off)
+{
+    arkvm_u8 hdr[ARKV_HDR_MIN];
+    arkvm_u32 elf_len, crc, arch, abi_min, ram_kb, hdr_len, done;
+    static const arkvm_u8 zero4[4] = { 0u, 0u, 0u, 0u };
+
+    if (s->total < ARKV_HDR_MIN) {
         return IMG_ERR_PARAM;
     }
-    if (le32(img) != ARKV_MAGIC || le16(img + 4) != 1u) {
+    /* 头也只能按 IMG_CHUNK 读：判据 S2 说的是"core 任何一次请求 ≤ 64 B"，
+       128 字节的头部不是例外（两轮 64 B 拿到的字节完全相同）。 */
+    for (done = 0u; done < ARKV_HDR_MIN; done += IMG_CHUNK) {
+        if (src_read(s, done, hdr + done, IMG_CHUNK) != 0) {
+            return IMG_ERR_IO;
+        }
+    }
+    if (le32(hdr) != ARKV_MAGIC || le16(hdr + 4) != 1u) {
         return IMG_ERR_FORMAT;
     }
-    hdr_len = le16(img + 6);
-    if (hdr_len < 128u || hdr_len > len) {
+    hdr_len = le16(hdr + 6);
+    if (hdr_len < ARKV_HDR_MIN || hdr_len > s->total) {
         return IMG_ERR_FORMAT;
     }
     /* 头部自校验：hdr_crc 字段本身按 0 参与计算，覆盖整个 hdr_len。
        有了它，头部任何一个字节被改（含 name/保留区）都会在装载前被拒；
        只靠"逐字段范围检查"是挡不住 ram_kb 改成另一个合法值的。 */
-    {
-        static const arkvm_u8 zero4[4] = { 0u, 0u, 0u, 0u };
-        arkvm_u32 crc = 0xFFFFFFFFu;
-        crc = crc32_step(crc, img, ARKV_HDR_CRC_OFF);
-        crc = crc32_step(crc, zero4, 4u);
-        crc = crc32_step(crc, img + ARKV_HDR_CRC_OFF + 4u,
-                         hdr_len - ARKV_HDR_CRC_OFF - 4u);
-        if (~crc != le32(img + ARKV_HDR_CRC_OFF)) {
-            return IMG_ERR_FORMAT;
-        }
+    crc = 0xFFFFFFFFu;
+    if (crc_src(s, 0u, ARKV_HDR_CRC_OFF, &crc) != 0) {
+        return IMG_ERR_IO;
     }
-    elf_len = le32(img + 8);
-    if (elf_len == 0u || elf_len > len - hdr_len) {
-        return IMG_ERR_SIZE;
+    crc = crc32_step(crc, zero4, 4u);
+    if (crc_src(s, ARKV_HDR_CRC_OFF + 4u,
+                hdr_len - ARKV_HDR_CRC_OFF - 4u, &crc) != 0) {
+        return IMG_ERR_IO;
     }
-    crc = le32(img + 12);
-    if (arkvm_crc32(img + hdr_len, elf_len) != crc) {
+    if (~crc != le32(hdr + ARKV_HDR_CRC_OFF)) {
         return IMG_ERR_FORMAT;
     }
-    arch = le32(img + 16);
-    abi_min = le32(img + 20);
+    elf_len = le32(hdr + 8);
+    if (elf_len == 0u || elf_len > s->total - hdr_len) {
+        return IMG_ERR_SIZE;
+    }
+    crc = 0xFFFFFFFFu;
+    if (crc_src(s, hdr_len, elf_len, &crc) != 0) {
+        return IMG_ERR_IO;
+    }
+    if (~crc != le32(hdr + 12)) {
+        return IMG_ERR_FORMAT;
+    }
+    arch = le32(hdr + 16);
+    abi_min = le32(hdr + 20);
     if (arch != ARKVM_ARCH_RV32I && arch != ARKVM_ARCH_RV32IM) {
         return IMG_ERR_FLAGS;
     }
@@ -2358,7 +2511,7 @@ int arkvm_pack_check(const void *imgp, arkvm_u32 len, arkvm_u32 *elf_off)
     /* ram_kb：应用声明的最低 RAM 需求（KB）。0 = 未声明。
        合理性区间 4 KB..4 MB —— 低于 4 KB 装不下任何带栈的映像，
        高于 4 MB 已经超出本 VM 的 arena 设计目标，两者都按"头部损坏"拒。 */
-    ram_kb = le32(img + 24);
+    ram_kb = le32(hdr + 24);
     if (ram_kb != 0u && (ram_kb < 4u || ram_kb > 4096u)) {
         return IMG_ERR_FLAGS;
     }
@@ -2366,6 +2519,35 @@ int arkvm_pack_check(const void *imgp, arkvm_u32 len, arkvm_u32 *elf_off)
         *elf_off = hdr_len;
     }
     return 0;
+}
+
+int arkvm_pack_check(const void *imgp, arkvm_u32 len, arkvm_u32 *elf_off)
+{
+    img_src s;
+
+    if (imgp == 0) {
+        return IMG_ERR_PARAM;
+    }
+    s.base = (const arkvm_u8 *)imgp;
+    s.total = len;
+    s.rd = 0;
+    s.ctx = 0;
+    return pack_check_src(&s, elf_off);
+}
+
+int arkvm_pack_check_stream(arkvm_u32 total_len, arkvm_read_fn rd, void *ctx,
+                            arkvm_u32 *elf_off)
+{
+    img_src s;
+
+    if (rd == 0) {
+        return IMG_ERR_PARAM;
+    }
+    s.base = 0;
+    s.total = total_len;
+    s.rd = rd;
+    s.ctx = ctx;
+    return pack_check_src(&s, elf_off);
 }
 
 /* ===== core/linux_abi.c ===== */
@@ -4295,6 +4477,37 @@ static arkvm_i32 fs_call(arkvm_svc_t *s, int inst, arkvm_u32 sub,
             }
         }
         return h->fs_mkdir(h->ctx, path);
+    }
+    case ARKVM_FS_RMDIR: {
+        char path[ARKVM_PATH_MAX + 1];
+        if (h->fs_rmdir == 0) {
+            return ARKVM_ENOSYS;
+        }
+        {
+            int pr = guest_path(vm, (arkvm_u32)a[0], path, sizeof(path));
+            if (pr != 1) {
+                return path_err(pr);
+            }
+        }
+        return h->fs_rmdir(h->ctx, path);
+    }
+    case ARKVM_FS_RENAME: {
+        char src[ARKVM_PATH_MAX + 1];
+        char dst[ARKVM_PATH_MAX + 1];
+        if (h->fs_rename == 0) {
+            return ARKVM_ENOSYS;
+        }
+        {
+            int pr = guest_path(vm, (arkvm_u32)a[0], src, sizeof(src));
+            if (pr != 1) {
+                return path_err(pr);
+            }
+            pr = guest_path(vm, (arkvm_u32)a[1], dst, sizeof(dst));
+            if (pr != 1) {
+                return path_err(pr);
+            }
+        }
+        return h->fs_rename(h->ctx, src, dst);
     }
     default:
         return ARKVM_ENOSYS;

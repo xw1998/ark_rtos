@@ -72,6 +72,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, ".."))
 
 QEMU_DIR = os.environ.get("QEMU_DIR", r"D:/AItools/msys2/msys64/ucrt64/bin")
+# GNU make 在 msys2 的 usr/bin（Git Bash 自带的 PATH 里没有它）。
+MSYS2_USR_BIN = os.environ.get("MSYS2_USR_BIN", r"D:/AItools/msys2/msys64/usr/bin")
 
 TARGETS = {
     "loongarch64": {
@@ -225,8 +227,26 @@ def _free_port():
 
 def build(target):
     cfg = TARGETS[target]
-    args = ["make", "-f", cfg["makefile"], "-j8"] + cfg.get("make_vars", ["USE_ARKVM=1"])
-    rc = subprocess.call(args, cwd=ROOT,
+    mk = os.path.join(MSYS2_USR_BIN, "make.exe" if os.name == "nt" else "make")
+    if not os.path.isfile(mk):
+        mk = "make"
+    args = [mk, "-f", cfg["makefile"], "-j8"] + cfg.get("make_vars", ["USE_ARKVM=1"])
+    # 交叉 gcc（riscv64-unknown-elf / arm-none-eabi）是 MSYS2 ucrt64 构建，
+    # cc1.exe / as.exe 依赖同目录的 DLL；这些工具链的 bin 目录不在 ucrt64/bin
+    # 里时必须把 ucrt64/bin 显式前置，否则 gcc 会 rc=1 静默失败——而且错误
+    # 信息会错报成「Cannot create temporary file in C:\Windows\: Permission
+    # denied」，看起来像临时目录问题，实际是 cc1 起不来。
+    env = dict(os.environ)
+    path = env.get("PATH", "")
+    parts = [p for p in (QEMU_DIR, MSYS2_USR_BIN,
+                         os.path.dirname(QEMU_DIR)) if p]
+    have = path.split(os.pathsep)
+    env["PATH"] = os.pathsep.join([p for p in parts if p not in have] + [path])
+    # 临时文件一律落 D:/AItools/tmp（不允许往 C 盘写）。
+    tmp = env.get("ARKRTOS_TMP") or r"D:/AItools/tmp"
+    for k in ("TMP", "TEMP", "TMPDIR"):
+        env[k] = tmp
+    rc = subprocess.call(args, cwd=ROOT, env=env,
                          stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
     if rc != 0:
         raise SystemExit("构建失败（%s）" % " ".join(args))

@@ -301,6 +301,13 @@ typedef struct arkvm_vminfo {
 /** @brief fstat：a0 = fd, a1 = 输出结构 VA（arkvm_stat_t）；返回 0
  *  @note fd 语义与 open 返回值一致（宿主 fd 由中枢表映射，不直传）。 */
 #define ARKVM_FS_FSTAT          9u
+/** @brief rmdir：a0 = 路径 VA；返回 0
+ *  @note 与 MKDIR 成对：UNLINK 只删文件，目录必须走这里。宿主未提供时回 -ENOSYS。 */
+#define ARKVM_FS_RMDIR          10u
+/** @brief rename：a0 = 源路径 VA, a1 = 目标路径 VA；返回 0
+ *  @note 0.3.3 追加。语义按 POSIX rename()：同目录改名/覆盖普通文件；跨设备不支持。
+ *        宿主未提供回调时回 -ENOSYS。 */
+#define ARKVM_FS_RENAME         11u
 
 /** @brief 打开标志（与 POSIX 值一致，便于 port 直传） */
 #define ARKVM_O_RDONLY          0x0000u
@@ -416,6 +423,16 @@ typedef uint64_t arkvm_u64;
 typedef int64_t  arkvm_i64;
 /** @brief 宿主侧字宽：= 指针宽度（port 的 svc 参数用它，避免 64 位宿主截断指针） */
 typedef uintptr_t arkvm_word_t;
+
+/**
+* @brief 分块读源：把映像的 [off, off+len) 读进 dst
+* @details 流式装载（arkvm_load_elf_stream）用的就是它。约束：
+*          - 只允许在 **装载期** 调用；返回 0 = 成功，非 0 = 失败（短读/越界/IO 错）；
+*          - core 一次最多要 64 B（判据 S2），实现里别假设 len 很大；
+*          - off 是**映像内偏移**（不是文件偏移），用容器时由调用方加上 elf_off。
+*          这样 MCU 上不必为映像预留整块 RAM：给一个读窗口就能装大映像。
+*/
+typedef int (*arkvm_read_fn)(void *ctx, arkvm_u32 off, void *dst, arkvm_u32 len);
 
 /* ---------------------------------------------------------------- 返回值 */
 
@@ -641,13 +658,47 @@ int arkvm_init(arkvm_vm *vm, const arkvm_port_t *port, void *port_ctx,
 void arkvm_reset(arkvm_vm *vm);
 
 /**
+* @brief 装载错误码（`arkvm_load_elf` / `arkvm_load_elf_stream` 的负返回值）
+* @note 错误码是 ABI 的一部分：同一个坏映像，两条装载路径必须返回同一个值。
+*/
+typedef enum arkvm_image_err {
+    ARKVM_IMG_ERR_PARAM  = -1,  /**< 参数非法（空指针、长度不足） */
+    ARKVM_IMG_ERR_FORMAT = -2,  /**< ELF 结构不成形（magic/phdr 越界/CRC 不符） */
+    ARKVM_IMG_ERR_CLASS  = -3,  /**< 不是 32 位小端 EXEC / 不是 RISC-V */
+    ARKVM_IMG_ERR_FLAGS  = -4,  /**< e_flags 不认识、声明无压缩却含压缩指令 */
+    ARKVM_IMG_ERR_SEG    = -5,  /**< 段越出 arena 或落进栈红区 */
+    ARKVM_IMG_ERR_ENTRY  = -6,  /**< 入口越界/未对齐/不在可执行段 */
+    ARKVM_IMG_ERR_INTERP = -7,  /**< 带 PT_INTERP（动态链接，本 VM 不支持） */
+    ARKVM_IMG_ERR_SIZE   = -8,  /**< 映像占满 arena，堆放不下 */
+    ARKVM_IMG_ERR_STACK  = -9,  /**< 栈 + 红区放不进 arena */
+    ARKVM_IMG_ERR_IO     = -10  /**< 分块读源失败（只有流式装载会返回） */
+} arkvm_image_err_t;
+
+/**
 * @brief 装载 ELF32(RISC-V) 并按 Linux 约定构造栈
 * @return 0 成功；负值为装载错误（见 arkvm_image_err_t）
 */
 int arkvm_load_elf(arkvm_vm *vm, const void *elf, arkvm_u32 len, const arkvm_boot_t *boot);
 
+/**
+* @brief 同一套装载逻辑的**流式**入口：映像不必整块进 RAM
+* @details core 只按需向 rd 要字节（每次 ≤ 64 B），校验与写入分两遍：
+*          第一遍全部校验完才动 arena，所以读失败不会留下"半个程序"。
+*          MCU/VFS 场景：rd 里 open/read 自己的文件，off 是映像内偏移。
+* @param total_len 映像总字节数（ELF 的 e_shoff/段偏移都按它做边界检查）
+*/
+int arkvm_load_elf_stream(arkvm_vm *vm, arkvm_u32 total_len,
+                          arkvm_read_fn rd, void *ctx, const arkvm_boot_t *boot);
+
 /** @brief 校验 .arkvm 容器头（不含签名策略）。成功 0，失败负值 */
 int arkvm_pack_check(const void *img, arkvm_u32 len, arkvm_u32 *elf_off);
+
+/**
+* @brief 容器校验的流式版本：头部与载荷 CRC 都分块算，不需要整块 RAM
+* @param elf_off 成功时输出 ELF 载荷在容器内的起始偏移（语义同 arkvm_pack_check）
+*/
+int arkvm_pack_check_stream(arkvm_u32 total_len, arkvm_read_fn rd, void *ctx,
+                            arkvm_u32 *elf_off);
 
 /** @brief 执行至多 slice_insns 条指令：ARKVM_OK / EXIT / TRAP / ERR */
 int arkvm_run(arkvm_vm *vm, arkvm_u32 slice_insns);
@@ -1077,6 +1128,10 @@ typedef struct arkvm_svc_host {
     arkvm_i32 (*fs_getcwd)(void *ctx, char *buf, arkvm_u32 len);
     /** @brief 按 fd 取状态（fd 是宿主 fd，已由中枢把 guest fd 映射过来） */
     arkvm_i32 (*fs_fstat)(void *ctx, arkvm_i32 fd, arkvm_stat_t *st);
+    /** @brief 删目录（0.3.2 追加，与 fs_mkdir 成对）；为空时 RMDIR 回 -ENOSYS */
+    arkvm_i32 (*fs_rmdir)(void *ctx, const char *path);
+    /** @brief 改名/移动（0.3.3 追加）；为空时 RENAME 回 -ENOSYS */
+    arkvm_i32 (*fs_rename)(void *ctx, const char *from, const char *to);
 } arkvm_svc_host_t;
 
 /* ---------------------------------------------------------------- 对象 */
