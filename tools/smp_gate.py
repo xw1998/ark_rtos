@@ -62,6 +62,35 @@ from arkrtos_f427_env import EXTRA_INCLUDES, SOFTBUS_TIER_DEFS
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
+def rv32_march(cc):
+    """这个 RISC-V gcc 认哪一档 `-march` 才编得过 CSR 指令。
+
+    GCC 13 起默认 ISA 规范（20191213）把 zicsr / zifencei 从 I 里拆了出去：
+    同样是 `-march=rv32imac`，老工具链编 `csrr/csrw` 没事，新的就报
+    "extension `zicsr' required"。SMP 的次核启动路径（start.S 里 csrw mtvec /
+    csrs mie / csrsi mstatus）必须用 CSR，所以这里先探一次，别把门禁写死在
+    某一代 gcc 的默认值上（2026-12-10 实测 D:/Artchip 那份 riscv64-unknown-elf-gcc
+    属于后者）。探测失败就退回老写法，让报错照原样露出来。
+    """
+    def _try(march):
+        d = tempfile.mkdtemp(prefix="smp_rv32_")
+        try:
+            src = os.path.join(d, "probe.S")
+            obj = os.path.join(d, "probe.o")
+            with open(src, "w", encoding="ascii", newline="") as f:
+                f.write("    .text\n    csrr t0, mhartid\n")
+            r = subprocess.run([cc, "-march=" + march, "-mabi=ilp32",
+                                "-c", src, "-o", obj],
+                               capture_output=True, encoding="utf-8",
+                               errors="replace")
+            return r.returncode == 0
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+    for march in ("rv32imac_zicsr_zifencei", "rv32imac"):
+        if _try(march):
+            return "-march=" + march
+    return "-march=rv32imac"
+
 
 TEST_C = os.path.join(ROOT, "kernelsrc", "tests", "test_smp_host.c")
 SMP_C  = os.path.join(ROOT, "kernelsrc", "src", "arkrtos_smp.c")
@@ -87,6 +116,8 @@ RV32_GCC_FALLBACKS = [
 ]
 
 ARMCLANG_FALLBACKS = [
+    r"D:\MDK\core\ARM\ARMCLANG\bin\armclang.exe",
+    os.environ.get("ARKRTOS_ARMCLANG", ""),
     r"D:\Keil_v5\ARM\ARMCLANG\bin\armclang.exe",
     r"C:\Keil_v5\ARM\ARMCLANG\bin\armclang.exe",
 ]
@@ -1513,7 +1544,7 @@ def run_rv32_smp(cc):
 
     # 真汇编（SMP=1）
     obj = os.path.join(td, "start.o")
-    r = subprocess.run([cc, "-march=rv32imac", "-mabi=ilp32",
+    r = subprocess.run([cc, rv32_march(cc), "-mabi=ilp32",
                         "-mcmodel=medany", "-mno-relax", "-c", src, "-o", obj] +
                        defs + inc + ["-DARKRTOS_USE_SMP=1",
                                      "-DARKRTOS_CPU_NUM=2"],
@@ -1549,7 +1580,7 @@ def run_rv32_smp(cc):
         print("ok: RV32 port keeps the msip writer and the two bring-up hooks")
 
     # 真语法检查（SMP=1 的 port.c）
-    r = subprocess.run([cc, "-march=rv32imac", "-mabi=ilp32",
+    r = subprocess.run([cc, rv32_march(cc), "-mabi=ilp32",
                         "-mcmodel=medany", "-mno-relax", "-std=c99",
                         "-fsyntax-only", os.path.join(ROOT, RV32_PORT)] +
                        defs + inc + ["-DARKRTOS_USE_SMP=1",

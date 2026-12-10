@@ -60,6 +60,8 @@ GCC_FALLBACKS = [
     r"C:\mingw64\bin\gcc.exe",
 ]
 ARMCLANG_FALLBACKS = [
+    r"D:\MDK\core\ARM\ARMCLANG\bin\armclang.exe",
+    os.environ.get("ARKRTOS_ARMCLANG", ""),
     r"D:\Keil_v5\ARM\ARMCLANG\bin\armclang.exe",
     r"C:\Keil_v5\ARM\ARMCLANG\bin\armclang.exe",
 ]

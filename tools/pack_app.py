@@ -238,8 +238,10 @@ def apply_reloc_entry(buf, pos, kind, delta):
 FLAG_AUTOSTART = 1 << 0
 FLAG_KNOWN_MASK = FLAG_AUTOSTART
 
-DEFAULT_UV4 = r"D:\Keil_v5\UV4\UV4.exe"
-FROMELF_CANDIDATES = [r"D:\Keil_v5\ARM\ARMCC\bin\fromelf.exe",
+DEFAULT_UV4 = r"D:\MDK\core\UV4\UV4.exe" if os.path.exists(r"D:\MDK\core\UV4\UV4.exe") else r"D:\Keil_v5\UV4\UV4.exe"
+FROMELF_CANDIDATES = [r"D:\MDK\core\ARM\ARMCC\bin\fromelf.exe",
+                      r"D:\MDK\core\ARM\ARMCLANG\bin\fromelf.exe",
+                      r"D:\Keil_v5\ARM\ARMCC\bin\fromelf.exe",
                       r"D:\Keil_v5\ARM\ARMCLANG\bin\fromelf.exe"]
 
 

@@ -569,10 +569,14 @@ def check_symbols_rv32(gcc, nm):
 # 修饰名」。这条判据存在的意义：没有它，这段代码只有 GNU 编译器编过，armcc5
 # 那一半永远是「文档里说支持」。
 ARMCC_CANDIDATES = [
+    r"D:\MDK\core\ARM\ARMCC\bin\armcc.exe",
+    os.environ.get("ARKRTOS_ARMCC", ""),
     r"D:\Keil_v5\ARM\ARMCC\bin\armcc.exe",
     r"C:\Keil_v5\ARM\ARMCC\bin\armcc.exe",
 ]
 FROMELF_CANDIDATES = [
+    r"D:\MDK\core\ARM\ARMCC\bin\fromelf.exe",
+    os.environ.get("ARKRTOS_FROMELF", ""),
     r"D:\Keil_v5\ARM\ARMCC\bin\fromelf.exe",
     r"C:\Keil_v5\ARM\ARMCC\bin\fromelf.exe",
 ]

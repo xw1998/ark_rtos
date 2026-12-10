@@ -7432,7 +7432,8 @@ def main(argv):
     if "--uv4" in argv:
         uv4 = argv[argv.index("--uv4") + 1]
     else:
-        for cand in ("D:/Keil_v5/UV4/UV4.exe", "C:/Keil_v5/UV4/UV4.exe"):
+        for cand in ("D:/MDK/core/UV4/UV4.exe", "D:/Keil_v5/UV4/UV4.exe",
+                     "C:/Keil_v5/UV4/UV4.exe"):
             if os.path.exists(cand):
                 uv4 = cand
                 break
