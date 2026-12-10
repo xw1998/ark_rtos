@@ -108,3 +108,11 @@ units, and two stacks on one board.
   byte-identical (after line-ending normalisation) to the copy vendored here.
   The kernel copy has since been upgraded to 0.4.0 through `sync_arkvm.py
   --apply`; no reverse rebuild was or is needed.
+* ~~`make test` does not run on this machine~~ (**fixed 2026-12-11**). The
+  symptom was `cc1` writing its temporary `.s` into `C:\Windows`; the cause was
+  how it was invoked — `mingw32/bin` missing from `PATH` (`cc1.exe` needs the
+  DLLs next to it, and when it fails to start gcc exits rc=1 quietly with a
+  misleading temp-file message) plus a `TMP` that was not a writable MSYS path.
+  From MSYS2 bash with `mingw32/bin:usr/bin` first on `PATH` and
+  `TMP/TEMP/TMPDIR` pointed at `/d/AItools/tmp`, `make -j8` reports **46506
+  checks / 0 failures**; the recipe is now in the ark_tcp repo README.

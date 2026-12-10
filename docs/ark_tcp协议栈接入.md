@@ -188,4 +188,4 @@ net up         → 打印当前地址与链路状态
 | **真板未接** | 无 L3 读数 | 需要一块真网卡板 |
 | **`drvnet.c` 守卫未改** | 见上 | 同上 |
 | ~~ark_vm 源仓库落后一版~~（**2026-12-11 订正：误判**） | 当时看到本地 `ark_vm` 停在 0.1.0 就判定「0.2.2 的 commit 已不存在」。真实原因是本地仓库没 `git fetch`：远端 `origin/master` 早已到 0.4.0（`ee7bba4`），0.2.2（`6356d39`）一直在，且其 `dist/arkvm_amalgam.{h,c}` 与内核 vendored 副本归一化后**字节相同** | 已按正常路径 `sync_arkvm.py --apply` 把内核升到 0.4.0（见 `kernelsrc/components/arkvm/VENDOR.md`），不需要反向重建 |
-| **ark_tcp 源仓库 `make test` 在本机跑不起来** | `make` 链路里 cc1 的临时 `.s` 落在 `C:\Windows`（不可写），报 `can't open ...` | 绕过 make、直接 `gcc` 编 139 个 `.c` 已验证通过（46506 checks / 0 fail）；make 的环境问题待查 |
+| ~~ark_tcp 源仓库 `make test` 在本机跑不起来~~（**2026-12-11 解决**） | 表象是 cc1 的临时 `.s` 落在 `C:\Windows`；真实原因是跑法：`PATH` 里没有 `mingw32/bin`（`cc1.exe` 依赖同目录 DLL，起不来时 gcc 静默 rc=1，报错却指向临时文件），`TMP` 也不是可写的 MSYS 路径 | MSYS2 bash + `PATH` 前置 `mingw32/bin:usr/bin` + `TMP/TEMP/TMPDIR` 指到 `/d/AItools/tmp`，`make -j8` 实测 **46506 checks / 0 fail**；跑法已写进 ark_tcp 仓的 README |
