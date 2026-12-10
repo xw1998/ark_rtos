@@ -2547,6 +2547,102 @@ SS_DISABLE`；② 没装 `SA_SIGINFO` 时 `a1` / `a2` 原样不动，但帧里�
 也没有 `uc_link`；④ 改 `ucontext` 不生效（要改上下文得走别的接口）；⑤ 帧头的字节数
 按字宽派生、缓冲按**字节**算——这一条是 U-31 踩出来的真 bug，见 §11 ⑪；⑥ 递给 `SA_SIGINFO` handler 的 `siginfo_t` / `ucontext_t` 铺在**内核搭的那层用户栈**上，与 Linux 一致**只在 handler 内部有效**：handler 一返回，那块用户栈马上会被后续调用链复用，此时再顺着指针读已属未定义（B5b 收尾时 QEMU 上直接观测到覆盖，`si_signo` 每次不同、`si_fd` 变成无关值）。**要在 handler 里把字段拷走再判**；QEMU 夹具 `linux_fork.c` 的 `on_sigio` / `on_sigpipe` 就改成进场即快照，`si_band` 恒对而其余错，正是「部分重叠覆盖」的指纹。
 
+### 8.20 `flock`(32) / `ppoll`(73) / `ppoll_time64`(414) / `rt_sigsuspend`(133)（T2e，2026-12-10，宿主 8 档 + 宿主 select 档重放）
+
+**为什么这四个号一批。** 它们的共同点不是"文件"或"IO"，而是**都要在系统调用内部挂起、
+靠时间片重放**——这正是本层前几批一直绕开的那条路。`pselect6`(§8.8) 与 `F_SETLKW`(§8.16)
+已经把「登记 → 睡一个时间片 → `LX_RET_RETRY` 重放」这套机制铺好，本批只在它上面加三个
+新消费方，不新造调度通路。
+
+**`flock`：按打开文件描述记账，不是按进程。** 与 §8.16 的记录锁是两套东西，别混：
+记录锁属于**进程**、按字节区间；`flock` 属于**打开文件描述**（ofd）、锁整份文件。
+所以三条语义反过来：
+
+* 同一 ofd 上重复 `flock` 只是改型（`SH` ↔ `EX`），不算冲突；
+* `dup` 出来的 fd 共用一份 ofd、共用一把锁——**先关的那个 fd 不放锁**，最后一个关掉才放
+  （`lx_flock_ofd_closed()` 在 `lx_fd_release()` 里查"还有没有同 ofd 的副本"）；
+* 两把 `SH` 互不冲突；「我要写或它要写」才冲突；冲突且带 `LOCK_NB` 回 `-EAGAIN`
+  （Linux 的 `EWOULDBLOCK` 就是 `EAGAIN`），不带 `LOCK_NB` 就挂起等。
+
+表 `s_flock[LX_FLOCK_MAX]`（6 格）每格 `{used, type, ofd, slot, path[LX_PATH_MAX]}`，
+身份 **ofd + 进程槽 + 路径**——ofd 保证 `dup` 共用，进程槽保证 `fork` 后是两份（子进程是
+新槽），路径保证跨进程能认出"同一个文件"。表满回 `-ENOLCK`，不淘汰别人的锁。管道 / 套接字
+没有路径可作身份、控制台本体没有槽，两者回 `-EINVAL`——不假装锁上了一把谁也看不见的锁。
+不认识的 op 位一律 `-EINVAL`（`LOCK_UN` 之外既不要 `SH` 也不要 `EX` 也是 `-EINVAL`）；
+`LOCK_UN` 本来就没锁也回 0（Linux 同）。
+
+**`ppoll` / `ppoll_time64`：`pselect6` 的 pollfd 版 + 临时信号掩码。** 复用
+`s_sel_armed` / `s_sel_deadline`（与 `pselect6` 同两张表，同一个任务号不能同时挂两个），
+差别只有三处：
+
+1. 入参是 `struct pollfd[8]`（`fd@0`、`events@2`、`revents@4`，逐格 8 字节、逐格拷贝），
+   `revents` 由 `lx_poll_revents()` 按 `events` 算——`POLLIN`/`POLLOUT` 只看 `events`，
+   `POLLHUP` / `POLLERR` **不受 `events` 约束**（内核认为错的 fd 就是错的）；
+   `POLLPRI` / `POLLRDBAND` / `POLLWRBAND` 本层永远不置位。
+2. 第 4 参是**临时掩码**：`sptr != 0` 时要求 `sigsetsize == 8`（否则 `-EINVAL`）、
+   从用户窗口拷 8 字节（拷不动 `-EFAULT`），`lx_ss_arm()` 装进任务掩码表，
+   **每条退出路径都 `lx_ss_restore()` 复原**——包括 `-EINVAL` / `-EFAULT` / 就绪 /
+   超时 / `-EINTR` / `-EAGAIN` 六种。少复原一处，"进一次 ppoll 就永久改了这个任务的
+   屏蔽字"，那是能一路骗过后续所有信号用例的假绿。
+3. `ppoll_time64` 只是 `layout = LX_TS_W64`（`struct timespec` 的 `tv_nsec@8`），
+   超时单位仍毫秒；32 位布局 `tv_nsec@4`。两者共用 `lx_sel_rel_ms()`（与
+   `pselect6`/`pselect6_time64` 同一个换算，越界一律 `-EINVAL`）。
+
+超时语义与 §8.8 一字不差：`timeout=0` 纯轮询回 0 不睡；截止时刻**只在第一轮记一次**，
+重放不重启时钟；就绪优先于未到期的截止时刻；任务退出清 `s_sel_armed` 防止复用任务号继承
+旧截止；端口不能重放（`arkrtos_port_svc_restart() != 0`）回 `-EAGAIN`，不假装等。
+
+**`rt_sigsuspend`：换掩码 → 等一个信号 → 永不正常返回。** 语义上它"成功不返回"：进了就
+换成 `set` 给的那张掩码、挂起，等到一个**未被新掩码屏蔽**的信号，`-EINTR` 返回并恢复旧掩码
+（`lx_ss_restore()` 在返回路径之前做，否则信号在返回路径上就被旧掩码挡住，永远投递不了）。
+`setsz != 8` → `-EINVAL`；`set == 0` → `-EFAULT`；没有任务身份（内核上下文 / 任务号越界）
+→ `-ENOSYS`（没有可挂起的信号身份，不假装睡）；端口不能重放 → `-ENOSYS`。
+
+**实测读数（宿主；`tools/coverage_gate.py` 的 `linuxabi*` 八档）**
+
+| 档 | 断言 | 本批新增 |
+|----|-----:|---------|
+| `linuxabi`（LA64 布局） | 1361 checks / 0 failed | flock 参数/表满/管道/控制台/未识别位 + ppoll 参数 + sigsuspend 参数 |
+| `linuxabi64`（FORCE64 布局） | 1411 / 0 | `ppoll_time64` 的 64 位 `timespec` 读数 |
+| `linuxabifilemap` | 1469 / 0 | 同上 |
+| `linuxabifutex` | 1717 / 0 | 同上 |
+| `linuxabiselect`（`NO_PORT_RESTART=1`） | 1564 / 0 | **阻塞/重放/临时掩码/EINTR 全部在这一档**（只有这档 `g_restart_rc` 可控） |
+| `linuxabisocket` | 1923 / 0 | 同上 |
+| `linuxabisched` / `linuxabisigio` | 1478 / 0 / 1411 / 0 | — |
+| `linuxabiarm` / `linuxabiarmfilemap` | 124 / 0 各 | ARM 号段不映射这四个号，只验 `-ENOSYS` |
+
+行覆盖并集 **97.68%**（`ex=5886 / inst=6026`，基线 97.60% 未降）；号表 **136/327 =
+41.59%**。
+
+**判据（本批真正证了什么，逐条对得上断言的）**
+
+* `flock` 同 ofd 改型不冲突、两把 `SH` 兼容、`EX` 冲突 `-EAGAIN`、`LOCK_UN` 幂等；
+* `flock` 表 6 格满回 `-ENOLCK`；关掉持有锁的 fd 触发 `lx_flock_release_ofd()`；
+  关管道 fd 走 `ofd == 0` 早退、不碰锁表；
+* `ppoll` 就绪计数、`revents` 回写、`POLLOUT` 只认 `events`、`nfds > 64` `-EINVAL`、
+  `ufds == 0 && nfds > 0` `-EFAULT`、pollfd 越窗 `-EFAULT`、掩码指针不可读 `-EFAULT`、
+  掩码尺寸不对 `-EINVAL`；
+* `ppoll` 阻塞：端口不能重放 `-EAGAIN`；能重放时登记截止并 `LX_RET_RETRY`，
+  重放期间 `g_ms` 未到期继续睡、到期回 0；
+* `ppoll` 遇未屏蔽 pending 信号回 `-EINTR` 且不睡；**临时掩码先屏蔽再挂信号**时，
+  进入 ppoll 才把信号放开 → `-EINTR`（这一条是"临时掩码真的换上了"的唯一硬证据）；
+* `rt_sigsuspend` 重放登记、无任务身份 `-ENOSYS`、`set` 不可读 `-EFAULT`。
+
+**边界（如实登记的不可达与未跑）**
+
+1. **`flock` 的 `-EINTR` 分支宿主不可达**：它没有掩码参数，无法在"pending 且未屏蔽"的
+   状态进系统调用——`lx_sig_pick()` 在 `kill` 返回路径上就把 pending 收走并执行默认动作。
+   这条分支留 QEMU fork 档（`linux_fork.c`），**本批未跑 QEMU**，记欠账。
+2. **记录锁（§8.16）跨槽冲突同样不可达**：宿主 `ARKRTOS_USE_LINUX_FORK=0` 时
+   `lx_proc_cur()` 恒 0、owner 全相同，冲突扫描主体走不到；同样留 fork 档。
+3. `flock` 文件身份只有路径（无 inode），硬链接 / 绑定挂载分不出来；全表 6 格；
+   无 `F_OFD_*` 那套 cmd（那是记录锁的 `fcntl` 面）；无 `/proc/locks`。
+4. `ppoll` 单表 64 格 fd；`POLLPRI` / `POLLRDBAND` / `POLLWRBAND` 永不置位；
+   `exceptfds` 这类语义本层没有对应物。
+5. `rt_sigsuspend` 只做"换掩码 + 等"，没有 `sigsuspend` 的返回后掩码恢复之外的任何附加语义；
+   `rt_sigtimedwait` / `rt_sigqueueinfo` / `sigaltstack` 仍在 T3。
+
+
 ## 9 开关与零体积
 
 - `ARKRTOS_USE_LINUX_ABI`（`kernelsrc/include/arkrtos_features.h`、

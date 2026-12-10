@@ -182,6 +182,22 @@ int main(void)
 #define T_NR_FUTEX64           (422u)
 #define T_NR_EXECVEAT          (281u)
 #define T_NR_COPY_FILE_RANGE   (285u)
+/* T2e 批：flock / ppoll / ppoll_time64 / rt_sigsuspend */
+#define T_NR_FLOCK             (32u)
+#define T_NR_PPOLL             (73u)
+#define T_NR_RT_SIGSUSPEND     (133u)
+#define T_NR_PPOLL64           (414u)
+/* flock 的 op 位（Linux 值） */
+#define T_LOCK_SH              (1u)
+#define T_LOCK_EX              (2u)
+#define T_LOCK_NB              (4u)
+#define T_LOCK_UN              (8u)
+/* pollfd 的事件位（Linux 值） */
+#define T_POLLIN               (0x0001u)
+#define T_POLLOUT              (0x0004u)
+#define T_POLLERR              (0x0008u)
+#define T_POLLHUP              (0x0010u)
+#define T_POLLNVAL             (0x0020u)
 #define T_PR_SET_DUMPABLE   (4u)
 #define T_PR_GET_DUMPABLE   (3u)
 #define T_PR_SET_NAME       (15u)
@@ -4258,6 +4274,9 @@ static void t_mem(t_ctx *c)
     /* mmap */
     (void)call(c, T_NR_MMAP, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "mmap 长度 0 回 -EINVAL");
+    (void)call(c, T_NR_MMAP, 0UL, 0xFFFFFF00UL, 0UL,
+               (unsigned long)(T_MAP_PRIVATE | T_MAP_ANONYMOUS));
+    ck_ret(c, -T_ENOMEM, "mmap 长度超过窗口余量回 -ENOMEM（不截成小映射）");
     (void)call(c, T_NR_MMAP, 0UL, 0x1000UL, 0UL, (unsigned long)T_MAP_ANONYMOUS);
     ck_ret(c, -T_ENOSYS, "mmap 缺 MAP_PRIVATE 回 -ENOSYS");
     (void)call(c, T_NR_MMAP, 0UL, 0x1000UL, 0UL, (unsigned long)T_MAP_PRIVATE);
@@ -12304,6 +12323,471 @@ static void t_compat_t2d(t_ctx *c)
     g_stat_mode = 0u;
 }
 
+/* T2e 批（2026-12-10）：flock / ppoll / rt_sigsuspend。
+ *
+ * 每组都有可证伪的读数，不靠「回 0」糊过去：
+ *   - flock 属于**打开文件描述**：dup 出来的两份共用一把锁，同一进程另 open
+ *     一次则是另一把、会冲突 —— 这一条把 flock 与按进程记账的记录锁区分开；
+ *   - ppoll 的 HUP/ERR 不受 events 约束，POLLNVAL 落在未打开的 fd 上；
+ *   - rt_sigsuspend 换掩码后，一个「不在这份掩码里」的 pending 信号必须打断它。 */
+static void t_flock(t_ctx *c)
+{
+    int32 fd_a;
+    int32 fd_b;
+    uint32 i;
+    static const char *const names[7] = {
+        "/l0.id", "/l1.id", "/l2.id", "/l3.id", "/l4.id", "/l5.id", "/l6.id"
+    };
+
+    /* ---- 1) 同一路径开两次 = 两个打开文件描述：EX 冲突 ---- */
+    fresh(c);
+    fd_a = open_as(c, 5, "/f.id", 100u);
+    fd_b = open_as(c, 5, "/f.id", 100u);
+    ck(fd_a == 3 && fd_b == 4, "flock 用例：同一路径开两次拿到 fd 3 / 4");
+    (void)call(c, T_NR_FLOCK, (unsigned long)fd_a, (unsigned long)T_LOCK_EX,
+               0UL, 0UL);
+    ck_ret(c, 0, "flock EX 成功");
+    (void)call(c, T_NR_FLOCK, (unsigned long)fd_b,
+               (unsigned long)(T_LOCK_EX | T_LOCK_NB), 0UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "另一个 ofd 的 EX|NB 冲突 -EAGAIN");
+    (void)call(c, T_NR_FLOCK, (unsigned long)fd_b,
+               (unsigned long)(T_LOCK_SH | T_LOCK_NB), 0UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "EX 在时 SH|NB 也冲突 -EAGAIN");
+    (void)call(c, T_NR_FLOCK, (unsigned long)fd_a, (unsigned long)T_LOCK_EX,
+               0UL, 0UL);
+    ck_ret(c, 0, "同一 ofd 重复 EX 回 0（改型不冲突）");
+    (void)call(c, T_NR_DUP, (unsigned long)fd_a, 0UL, 0UL, 0UL);
+    ck_ret(c, 5, "dup(fd_a) 拿到 fd 5");
+    (void)call(c, T_NR_FLOCK, 5UL, (unsigned long)T_LOCK_SH, 0UL, 0UL);
+    ck_ret(c, 0, "dup 副本是同一 ofd，改型 SH 回 0");
+    (void)call(c, T_NR_CLOSE, 5UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "关掉 dup 副本");
+    (void)call(c, T_NR_FLOCK, (unsigned long)fd_b,
+               (unsigned long)(T_LOCK_EX | T_LOCK_NB), 0UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "副本关了但 fd_a 还在 → 锁未释放，仍冲突");
+    (void)call(c, T_NR_FLOCK, (unsigned long)fd_a, (unsigned long)T_LOCK_UN,
+               0UL, 0UL);
+    ck_ret(c, 0, "LOCK_UN 放下锁回 0");
+    (void)call(c, T_NR_FLOCK, (unsigned long)fd_a, (unsigned long)T_LOCK_UN,
+               0UL, 0UL);
+    ck_ret(c, 0, "本来没锁再 LOCK_UN 仍回 0");
+    (void)call(c, T_NR_FLOCK, (unsigned long)fd_b,
+               (unsigned long)(T_LOCK_EX | T_LOCK_NB), 0UL, 0UL);
+    ck_ret(c, 0, "锁放掉后另一个 ofd 能拿到 EX");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fd_b, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "关掉持有锁的 ofd");
+    (void)call(c, T_NR_FLOCK, (unsigned long)fd_a, (unsigned long)T_LOCK_EX,
+               0UL, 0UL);
+    ck_ret(c, 0, "关掉持有锁的 ofd 后另一个 ofd 可加锁");
+
+    /* ---- 2) 参数面 ---- */
+    fresh(c);
+    fd_a = open_as(c, 5, "/f.id", 100u);
+    (void)call(c, T_NR_FLOCK, (unsigned long)fd_a, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "flock op=0（既不解锁也不要锁）回 -EINVAL");
+    (void)call(c, T_NR_FLOCK, (unsigned long)fd_a, 0x100UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "flock op 带未知位回 -EINVAL");
+    (void)call(c, T_NR_FLOCK, 99UL, (unsigned long)T_LOCK_EX, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "flock 未打开的 fd 回 -EBADF");
+    (void)call(c, T_NR_FLOCK, 1UL, (unsigned long)T_LOCK_EX, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "flock 控制台本体（无别名）回 -EINVAL");
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "flock 用例：pipe2 建管道");
+    {
+        uint32 pf[2];
+
+        u_get(T_DATA_OFF, pf, 8u);
+        (void)call(c, T_NR_FLOCK, (unsigned long)pf[0],
+                   (unsigned long)T_LOCK_EX, 0UL, 0UL);
+        ck_ret(c, -T_EINVAL, "flock 管道读端没有路径身份回 -EINVAL");
+    }
+
+    /* ---- 3) 锁表满：6 把不同文件的 SH 之后第 7 把 -ENOLCK ---- */
+    fresh(c);
+    for(i = 0u; i < 7u; i++)
+    {
+        int32 fd = open_as(c, 5, names[i], 100u);
+
+        ck(fd > 0, "锁表满用例：打开一个不同文件");
+        (void)call(c, T_NR_FLOCK, (unsigned long)fd, (unsigned long)T_LOCK_SH,
+                   0UL, 0UL);
+        if(i < 6u)
+        {
+            ck_ret(c, 0, "前 6 把 SH 锁都成功");
+        }
+        else
+        {
+            ck_ret(c, -T_ENOLCK, "第 7 把 SH 锁表满 -ENOLCK");
+        }
+    }
+
+    /* open_as 把当前任务号改成 5 来演「单进程开两次」；用完恢复默认的 7，
+     * 否则后面的信号用例会以为发送者进程号是 5。 */
+    arkrtos_current_task_id = 7;
+}
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+static void t_ppoll(t_ctx *c)
+{
+    uint32 fds[2];
+    int32  me;
+
+    /* ---- 参数面 ---- */
+    fresh(c);
+    (void)call5(c, T_NR_PPOLL, u_ptr(T_DATA_OFF), 65UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "ppoll nfds>64 回 -EINVAL");
+    (void)call5(c, T_NR_PPOLL, 0UL, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "ppoll ufds=0 且 nfds>0 → -EFAULT");
+    (void)call5(c, T_NR_PPOLL, u_ptr(T_DATA_OFF), 0UL, 0UL,
+                u_ptr(T_SET_OFF), 4UL);
+    ck_ret(c, -T_EINVAL, "ppoll sigmask 非空但 sigsetsize!=8 → -EINVAL");
+
+    /* ---- 空管道：超时 0 立即回 0，revents 清 0 ---- */
+    fresh(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    u_get(T_DATA_OFF, fds, 8u);
+    u_put32(T_IOV_OFF + 0u, fds[0]);
+    u_put32(T_IOV_OFF + 4u, (uint32)T_POLLIN);
+    u_put32(T_TIME_OFF + 0u, 0u);
+    u_put32(T_TIME_OFF + 4u, 0u);
+    (void)call5(c, T_NR_PPOLL, u_ptr(T_IOV_OFF), 1UL, u_ptr(T_TIME_OFF), 0UL,
+                0UL);
+    ck_ret(c, 0, "ppoll 空管道读端 + 超时 0 → 回 0");
+    ck((u_get32(T_IOV_OFF + 4u) >> 16) == 0u, "ppoll 未就绪 revents 清 0");
+
+    /* ---- 有数据：回 1，revents=POLLIN ---- */
+    u_put_str(T_STR_OFF, "abc");
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T_STR_OFF), 3UL,
+               0UL);
+    u_put32(T_IOV_OFF + 0u, fds[0]);
+    u_put32(T_IOV_OFF + 4u, (uint32)T_POLLIN);
+    (void)call5(c, T_NR_PPOLL, u_ptr(T_IOV_OFF), 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "ppoll 管道有数据 → 回 1");
+    ck((u_get32(T_IOV_OFF + 4u) >> 16) == (uint32)T_POLLIN,
+       "ppoll revents=POLLIN");
+
+    /* ---- 读端写者全关 → POLLHUP（events=0 也报） ---- */
+    fresh(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    u_get(T_DATA_OFF, fds, 8u);
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[1], 0UL, 0UL, 0UL);
+    u_put32(T_IOV_OFF + 0u, fds[0]);
+    u_put32(T_IOV_OFF + 4u, 0u);
+    (void)call5(c, T_NR_PPOLL, u_ptr(T_IOV_OFF), 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "ppoll 读端写者全关 → 回 1");
+    ck((u_get32(T_IOV_OFF + 4u) >> 16) == (uint32)T_POLLHUP,
+       "ppoll revents=POLLHUP（events=0 也报）");
+
+    /* ---- 写端读者全关 → POLLERR ---- */
+    fresh(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    u_get(T_DATA_OFF, fds, 8u);
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+    u_put32(T_IOV_OFF + 0u, fds[1]);
+    u_put32(T_IOV_OFF + 4u, 0u);
+    (void)call5(c, T_NR_PPOLL, u_ptr(T_IOV_OFF), 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "ppoll 写端读者全关 → 回 1");
+    ck((u_get32(T_IOV_OFF + 4u) >> 16) == (uint32)T_POLLERR,
+       "ppoll revents=POLLERR");
+
+    /* ---- 未打开 fd → POLLNVAL ---- */
+    fresh(c);
+    u_put32(T_IOV_OFF + 0u, 3u);
+    u_put32(T_IOV_OFF + 4u, (uint32)T_POLLIN);
+    (void)call5(c, T_NR_PPOLL, u_ptr(T_IOV_OFF), 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "ppoll 未打开 fd → 回 1");
+    ck((u_get32(T_IOV_OFF + 4u) >> 16) == (uint32)T_POLLNVAL,
+       "ppoll revents=POLLNVAL");
+
+    /* ---- 只有一个负 fd、无限等：端口不重放 → -EAGAIN ---- */
+    fresh(c);
+    u_put32(T_IOV_OFF + 0u, 0xFFFFFFFFu);
+    u_put32(T_IOV_OFF + 4u, (uint32)T_POLLIN);
+    (void)call5(c, T_NR_PPOLL, u_ptr(T_IOV_OFF), 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "ppoll 只有负 fd、无限等 → 端口不重放 -EAGAIN");
+
+    /* ---- time32 / time64 差分：nsec 在 offset 4 / 8 ---- */
+    fresh(c);
+    u_put64(T_TIME_OFF + 0u, 0ull);
+    u_put64(T_TIME_OFF + 8u, 1000000000ull);
+    (void)call5(c, T_NR_PPOLL, 0UL, 0UL, u_ptr(T_TIME_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "ppoll(time32) nsec 读在 offset 4（这里 0）→ 超时 0 回 0");
+    (void)call5(c, T_NR_PPOLL64, 0UL, 0UL, u_ptr(T_TIME_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "ppoll_time64 nsec 读在 offset 8（1e9）→ -EINVAL");
+
+    /* ---- POLLOUT：空管道写端可写 ---- */
+    fresh(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    u_get(T_DATA_OFF, fds, 8u);
+    u_put32(T_IOV_OFF + 0u, fds[1]);
+    u_put32(T_IOV_OFF + 4u, (uint32)T_POLLOUT);
+    (void)call5(c, T_NR_PPOLL, u_ptr(T_IOV_OFF), 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "ppoll 空管道写端 POLLOUT → 回 1");
+    ck((u_get32(T_IOV_OFF + 4u) >> 16) == (uint32)T_POLLOUT,
+       "ppoll revents=POLLOUT");
+
+    /* ---- 临时信号掩码：每一条返回路径都要把旧掩码装回去 ----
+     * 掩码是「这次调用期间换成这一份」，所以成功、EINVAL、EFAULT、EINTR、
+     * EAGAIN 都得复原；漏一条就等于把调用者的屏蔽字永久改掉了。 */
+    fresh(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "ppoll 掩码档：建管道");
+    u_get(T_DATA_OFF, fds, 8u);
+    g_restart_rc  = -1;
+    g_block_calls = 0;
+    g_ms          = 1000u;
+    u_put32(T_SET_OFF, 0u);
+    u_put32(T_SET_OFF + 4u, 0u);
+
+    (void)call5(c, T_NR_PPOLL, 0UL, 0UL, 0UL, U_BASE - 8UL,
+                (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, -T_EFAULT, "ppoll sigmask 指针不可读 → -EFAULT");
+
+    (void)call5(c, T_NR_PPOLL, u_ptr(T_IOV_OFF), 65UL, 0UL,
+                u_ptr(T_SET_OFF), (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, -T_EINVAL, "ppoll nfds>64 带掩码 → -EINVAL（掩码已装回）");
+
+    (void)call5(c, T_NR_PPOLL, 0UL, 1UL, 0UL, u_ptr(T_SET_OFF),
+                (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, -T_EFAULT, "ppoll ufds=0 带掩码 → -EFAULT（掩码已装回）");
+
+    /* pollfd 落在模拟窗口之外：8 字节读不过去 */
+    (void)call5(c, T_NR_PPOLL, U_BASE + U_SIZE - 4UL, 1UL, 0UL,
+                u_ptr(T_SET_OFF), (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, -T_EFAULT, "ppoll pollfd 越窗 → -EFAULT（掩码已装回）");
+
+    /* 有就绪：先装回掩码再回计数 */
+    u_put_str(T_STR_OFF, "q");
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T_STR_OFF), 1UL,
+               0UL);
+    ck_ret(c, 1, "ppoll 掩码档：写 1 字节进管道");
+    u_put32(T_IOV_OFF + 0u, fds[0]);
+    u_put32(T_IOV_OFF + 4u, (uint32)T_POLLIN);
+    (void)call5(c, T_NR_PPOLL, u_ptr(T_IOV_OFF), 1UL, 0UL, u_ptr(T_SET_OFF),
+                (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 1, "ppoll 就绪 + 带掩码 → 回 1（掩码已装回）");
+    (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T_STR_OFF), 1UL,
+               0UL);
+    ck_ret(c, 1, "ppoll 掩码档：排空 1 字节");
+
+    /* 没有任务身份：按纯轮询回 0，掩码照样装回 */
+    arkrtos_current_task_id = 0;
+    u_put32(T_IOV_OFF + 0u, 0xFFFFFFFFu);
+    u_put32(T_IOV_OFF + 4u, (uint32)T_POLLIN);
+    (void)call5(c, T_NR_PPOLL, u_ptr(T_IOV_OFF), 1UL, 0UL, u_ptr(T_SET_OFF),
+                (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "ppoll 无任务身份 + 带掩码 → 回 0（掩码已装回）");
+    arkrtos_current_task_id = 7;
+
+    /* 时长越界：先装回掩码再回 -EINVAL */
+    u_put32(T_TIME_OFF + 0u, 0u);
+    u_put32(T_TIME_OFF + 4u, 1000000000u);
+    (void)call5(c, T_NR_PPOLL, u_ptr(T_IOV_OFF), 1UL, u_ptr(T_TIME_OFF),
+                u_ptr(T_SET_OFF), (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, -T_EINVAL, "ppoll 时长越界 + 带掩码 → -EINVAL（掩码已装回）");
+
+    /* 超时 0：纯轮询立即回 0 */
+    u_put32(T_TIME_OFF + 0u, 0u);
+    u_put32(T_TIME_OFF + 4u, 0u);
+    (void)call5(c, T_NR_PPOLL, u_ptr(T_IOV_OFF), 1UL, u_ptr(T_TIME_OFF),
+                u_ptr(T_SET_OFF), (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "ppoll 超时 0 + 带掩码 → 回 0（掩码已装回）");
+
+    /* 没就绪、端口能重放：登记 + 睡，截止时刻记在册 */
+    g_restart_rc  = 0;
+    g_block_calls = 0;
+    g_ms          = 2000u;
+    u_put32(T_IOV_OFF + 0u, fds[0]);
+    u_put32(T_IOV_OFF + 4u, (uint32)T_POLLIN);
+    u_put32(T_TIME_OFF + 0u, 5u);
+    u_put32(T_TIME_OFF + 4u, 0u);
+    (void)call5(c, T_NR_PPOLL, u_ptr(T_IOV_OFF), 1UL, u_ptr(T_TIME_OFF),
+                u_ptr(T_SET_OFF), (unsigned long)T_SIGSET_BYTES);
+    ck_pending(c, "ppoll 登记重放（不写 a0）");
+    ck(g_block_calls == 1, "ppoll 阻塞走 block_in_critical 一次");
+
+    /* 重放一轮：截止时刻没到，继续睡 */
+    g_ms = 2500u;
+    (void)call5(c, T_NR_PPOLL, u_ptr(T_IOV_OFF), 1UL, u_ptr(T_TIME_OFF),
+                u_ptr(T_SET_OFF), (unsigned long)T_SIGSET_BYTES);
+    ck_pending(c, "ppoll 截止未到继续睡（不写 a0）");
+    ck(g_block_calls == 2, "ppoll 继续睡也走一次 block_in_critical");
+
+    /* 重放到点：回 0，掩码装回 */
+    g_ms = 8000u;
+    (void)call5(c, T_NR_PPOLL, u_ptr(T_IOV_OFF), 1UL, u_ptr(T_TIME_OFF),
+                u_ptr(T_SET_OFF), (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "ppoll 到点 + 带掩码 → 回 0（掩码已装回）");
+
+    /* 未屏蔽的 pending 信号：-EINTR，掩码先装回（否则信号永远投递不了）。
+     * 先把它屏蔽掉再挂：不屏蔽的话默认动作就在 kill 返回时把 pending 收走了，
+     * 进来时一个待投递信号都没有。 */
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    me = (int32)c->ret;
+    u_put32(T_SET_OFF, 0x00000200u);
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T_SET_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "ppoll 掩码档：先屏蔽 SIGUSR1");
+    (void)call(c, T_NR_KILL, (unsigned long)me, 10UL, 0UL, 0UL);
+    ck_ret(c, 0, "ppoll 掩码档：挂一个被屏蔽的 SIGUSR1");
+    u_put32(T_SET_OFF, 0u);
+    u_put32(T_SET_OFF + 4u, 0u);
+    g_block_calls = 0;
+    (void)call5(c, T_NR_PPOLL, u_ptr(T_IOV_OFF), 1UL, 0UL, u_ptr(T_SET_OFF),
+                (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, -T_EINTR, "ppoll 遇未屏蔽 pending 信号 → -EINTR");
+    ck(g_block_calls == 0, "ppoll -EINTR 时不睡");
+
+    /* 把 SIGUSR1 屏蔽掉：pending 不再打断，落到「端口没有重放能力」-EAGAIN */
+    u_put32(T_SET_OFF, 0x00000200u);        /* SIGUSR1 = 10 → bit9 */
+    g_restart_rc = -1;
+    (void)call5(c, T_NR_PPOLL, u_ptr(T_IOV_OFF), 1UL, 0UL, u_ptr(T_SET_OFF),
+                (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, -T_EAGAIN, "ppoll 无重放端口 + 带掩码 → -EAGAIN（掩码已装回）");
+
+    (void)arkrtos_linux_abi_on_task_exit(7);
+    arkrtos_current_task_id = 7;
+    g_restart_rc  = -1;
+    g_block_calls = 0;
+}
+/* flock 的阻塞 / 信号打断路径只有在「端口能重放」的档里才走得到：本档的
+ * arkrtos_port_svc_restart 由 g_restart_rc 控制（与 pselect6 共用那一套）。
+ * flock 本身没有开关，所以这段跟着 select 档编进来，和被量的代码无关。 */
+static void t_flock_block(t_ctx *c)
+{
+    int32  fd_a;
+    int32  fd_b;
+    uint32 pf[2];
+
+    /* ---- 两把 SH 兼容；EX 才算冲突 ---- */
+    fresh(c);
+    g_restart_rc  = -1;
+    g_block_calls = 0;
+    fd_a = open_as(c, 5, "/fb.id", 100u);
+    fd_b = open_as(c, 5, "/fb.id", 100u);
+    ck(fd_a == 3 && fd_b == 4, "flock 阻塞档：同一路径开两次拿到 fd 3 / 4");
+    (void)call(c, T_NR_FLOCK, (unsigned long)fd_a, (unsigned long)T_LOCK_SH,
+               0UL, 0UL);
+    ck_ret(c, 0, "flock 阻塞档：第一把 SH 成功");
+    (void)call(c, T_NR_FLOCK, (unsigned long)fd_b, (unsigned long)T_LOCK_SH,
+               0UL, 0UL);
+    ck_ret(c, 0, "两把 SH 兼容，第二个 ofd 也拿到锁");
+
+    /* ---- 端口不能重放：如实 -ENOSYS，不假装睡过 ---- */
+    g_block_calls = 0;
+    (void)call(c, T_NR_FLOCK, (unsigned long)fd_b, (unsigned long)T_LOCK_EX,
+               0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "端口不能重放时阻塞 flock 回 -ENOSYS");
+    ck(g_block_calls == 0, "flock -ENOSYS 时不登记、不睡");
+
+    /* ---- 能重放：登记 + 睡一个时间片，参数留给重放那一轮 ---- */
+    g_restart_rc  = 0;
+    g_block_calls = 0;
+    (void)call(c, T_NR_FLOCK, (unsigned long)fd_b, (unsigned long)T_LOCK_EX,
+               0UL, 0UL);
+    ck_pending(c, "阻塞 flock 登记重放（不写 a0）");
+    ck(g_block_calls == 1, "阻塞 flock 走 block_in_critical 一次");
+    (void)call(c, T_NR_FLOCK, (unsigned long)fd_a, (unsigned long)T_LOCK_UN,
+               0UL, 0UL);
+    ck_ret(c, 0, "放开第一把 SH");
+    (void)call(c, T_NR_FLOCK, (unsigned long)fd_b, (unsigned long)T_LOCK_EX,
+               0UL, 0UL);
+    ck_ret(c, 0, "重放这一轮能拿到 EX");
+
+    /* ---- 关掉持有锁的 fd：撤锁并叫醒等着的那个任务 ---- */
+    (void)call(c, T_NR_FLOCK, (unsigned long)fd_b, (unsigned long)T_LOCK_UN,
+               0UL, 0UL);
+    ck_ret(c, 0, "放开 EX");
+    (void)call(c, T_NR_FLOCK, (unsigned long)fd_a, (unsigned long)T_LOCK_SH,
+               0UL, 0UL);
+    ck_ret(c, 0, "再拿回第一把 SH");
+    g_block_calls = 0;
+    (void)call(c, T_NR_FLOCK, (unsigned long)fd_b, (unsigned long)T_LOCK_EX,
+               0UL, 0UL);
+    ck_pending(c, "冲突时再挂一次");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fd_a, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "关掉持有锁的 fd（撤锁并叫醒等待者）");
+
+    /* ---- 关掉没有 ofd 的 fd（管道）：不碰锁表 ---- */
+    fresh(c);
+    g_restart_rc  = -1;
+    g_block_calls = 0;
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "flock 阻塞档：建管道");
+    u_get(T_DATA_OFF, pf, 8u);
+    (void)call(c, T_NR_CLOSE, (unsigned long)pf[0], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "关管道读端（ofd=0，不碰锁表）");
+
+    (void)arkrtos_linux_abi_on_task_exit(5);
+    arkrtos_current_task_id = 7;
+    g_restart_rc  = -1;
+    g_block_calls = 0;
+}
+#endif /* ARKRTOS_USE_LINUX_SELECT == 1 */
+
+static void t_sigsuspend(t_ctx *c)
+{
+    int32 me;
+
+    /* ---- 参数面 ---- */
+    fresh(c);
+    (void)call(c, T_NR_RT_SIGSUSPEND, u_ptr(T_SET_OFF), 4UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "rt_sigsuspend setsz!=8 → -EINVAL");
+    (void)call(c, T_NR_RT_SIGSUSPEND, 0UL, (unsigned long)T_SIGSET_BYTES,
+               0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "rt_sigsuspend 空 set → -EFAULT");
+    /* 无 pending 信号：端口不重放 → -ENOSYS（不假装睡过） */
+    u_put32(T_SET_OFF + 0u, 0u);
+    u_put32(T_SET_OFF + 4u, 0u);
+    (void)call(c, T_NR_RT_SIGSUSPEND, u_ptr(T_SET_OFF),
+               (unsigned long)T_SIGSET_BYTES, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "rt_sigsuspend 无 pending、端口不重放 → -ENOSYS");
+
+    /* ---- 换掩码后被一个未屏蔽的 pending 信号打断 → -EINTR ---- */
+    fresh(c);
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    me = (int32)c->ret;
+    u_put32(T_SET_OFF, 0x00000200u);        /* SIGUSR1 = 10 → bit9 */
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T_SET_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "sigsuspend 用例：先屏蔽 SIGUSR1");
+    (void)call(c, T_NR_KILL, (unsigned long)me, 10UL, 0UL, 0UL);
+    ck_ret(c, 0, "给自己挂一个被屏蔽的 SIGUSR1");
+    u_put32(T_SET_OFF + 0u, 0u);
+    u_put32(T_SET_OFF + 4u, 0u);            /* 掩码不屏蔽 SIGUSR1 */
+    (void)call(c, T_NR_RT_SIGSUSPEND, u_ptr(T_SET_OFF),
+               (unsigned long)T_SIGSET_BYTES, 0UL, 0UL);
+    ck_ret(c, -T_EINTR, "rt_sigsuspend 遇未屏蔽的 pending 信号 → -EINTR");
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    /* ---- 端口能重放：没有 pending 信号就登记 + 睡一个时间片 ---- */
+    fresh(c);
+    g_restart_rc  = 0;
+    g_block_calls = 0;
+    u_put32(T_SET_OFF, 0u);
+    u_put32(T_SET_OFF + 4u, 0u);
+    (void)call(c, T_NR_RT_SIGSUSPEND, u_ptr(T_SET_OFF),
+               (unsigned long)T_SIGSET_BYTES, 0UL, 0UL);
+    ck_pending(c, "rt_sigsuspend 登记重放（不写 a0）");
+    ck(g_block_calls == 1, "rt_sigsuspend 没信号时睡一个时间片");
+    g_restart_rc = -1;
+
+    /* 没有任务身份：没有可挂起的信号身份，如实 -ENOSYS */
+    arkrtos_current_task_id = 0;
+    (void)call(c, T_NR_RT_SIGSUSPEND, u_ptr(T_SET_OFF),
+               (unsigned long)T_SIGSET_BYTES, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "rt_sigsuspend 无任务身份 → -ENOSYS");
+    arkrtos_current_task_id = 7;
+
+    /* set 指针不可读 */
+    (void)call(c, T_NR_RT_SIGSUSPEND, U_BASE - 8UL,
+               (unsigned long)T_SIGSET_BYTES, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "rt_sigsuspend set 指针不可读 → -EFAULT");
+#endif
+
+    arkrtos_current_task_id = 7;
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 /* 两档各一个读数：asm-generic 档读 "LINUX-ABI HOST OK"，ARM 档读
@@ -12354,6 +12838,8 @@ int main(void)
     t_compat_t2b(&c);
     t_compat_t2c(&c);
     t_compat_t2d(&c);
+    t_flock(&c);
+    t_sigsuspend(&c);
     t_mem(&c);
     t_signal(&c);
     t_execve(&c);
@@ -12368,6 +12854,8 @@ int main(void)
 #endif
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     t_pselect6(&c);
+    t_ppoll(&c);
+    t_flock_block(&c);
 #endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     t_socket(&c);

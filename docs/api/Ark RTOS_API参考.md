@@ -143,7 +143,7 @@
 - [kernelsrc/src/arkrtos_fs.c](#kernelsrcsrcarkrtos_fsc)（1 项）
 - [kernelsrc/src/arkrtos_guard.c](#kernelsrcsrcarkrtos_guardc)（1 项）
 - [kernelsrc/src/arkrtos_installer.c](#kernelsrcsrcarkrtos_installerc)（1 项）
-- [kernelsrc/src/arkrtos_linux_abi.c](#kernelsrcsrcarkrtos_linux_abic)（11 项）
+- [kernelsrc/src/arkrtos_linux_abi.c](#kernelsrcsrcarkrtos_linux_abic)（14 项）
 - [kernelsrc/src/arkrtos_loader.c](#kernelsrcsrcarkrtos_loaderc)（6 项）
 - [kernelsrc/src/arkrtos_log.c](#kernelsrcsrcarkrtos_logc)（1 项）
 - [kernelsrc/src/arkrtos_mempool.c](#kernelsrcsrcarkrtos_mempoolc)（1 项）
@@ -17858,6 +17858,37 @@ static int32 lx_copy_user_str(unsigned long uaddr, char *out, uint32 cap) {
 **把用户地址上的 NUL 结尾串拷进内核缓冲**
 **返回**：0 成功；-EFAULT 指针非法；-ENAMETOOLONG 在 cap 内没有 NUL
 
+### `static int32 lx_flock(void *p_ctx) {`
+
+```c
+static int32 lx_flock(void *p_ctx) {
+```
+
+**flock(2)：整文件（按打开文件描述记账的）建议锁**
+与 Linux 一致的部分：同一份打开文件描述上重复加锁只是改型，不和
+自己冲突；不同打开文件描述之间「同一个路径 + 我要写或它要写」才算
+冲突；LOCK_NB 冲突回 -EAGAIN（Linux 的 EWOULDBLOCK 就是 EAGAIN），
+不带 LOCK_NB 就挂起等；LOCK_UN 放下自己那把锁，没有锁也回 0。
+边界：文件身份只有路径（无 inode）；表 6 格，满回 -ENOLCK；
+管道 / 套接字没有路径可作身份、控制台本体没有槽，三者回 -EINVAL。
+- `p_ctx`：系统调用上下文（a0 = fd，a1 = op）
+**返回**：0 成功；负数 errno；LX_RET_RETRY 表示挂起后重放
+
+### `static int32 lx_rt_sigsuspend(void *p_ctx) {`
+
+```c
+static int32 lx_rt_sigsuspend(void *p_ctx) {
+```
+
+**rt_sigsuspend(2)：换一份信号掩码并挂起，直到有信号到达**
+语义：原子地把当前屏蔽字换成 set 指定的那份并挂起；一个「不在这份
+掩码里、且真会打断系统调用」的信号到达时返回 -EINTR，并把屏蔽字装
+回调用前的那一份（POSIX：sigsuspend 返回时掩码复原）。SIGKILL/SIGSTOP
+永远屏蔽不掉。本内核没有在 SVC 内真睡的通路，靠时间片重放；没有可
+重放的端口就如实回 -ENOSYS。
+- `p_ctx`：系统调用上下文（a0 = set 指针，a1 = sigsetsize）
+**返回**：成功不会返回（总被信号打断）；负数 errno；LX_RET_RETRY 表示挂起重放
+
 ### `static int32 lx_clone_thread(void *p_ctx, uint32 flags, unsigned long `
 
 ```c
@@ -17960,6 +17991,24 @@ timeout=NULL 是无限等待（本内核按时间片重放）；timeout 是相�
 有空间或读端全关、普通文件永远就绪、stdin 可读、stdout/stderr
 可写；没有任何对象支撑的描述符被选中回 -EBADF；
 - 没有可重放端口时阻塞路径回 -EAGAIN，不假装睡过。
+
+### `static int32 lx_ppoll(void *p_ctx, uint8 layout) {`
+
+```c
+static int32 lx_ppoll(void *p_ctx, uint8 layout) {
+```
+
+**ppoll(2)：poll 版就绪等待**
+与 Linux 一致的部分：逐个 pollfd 判就绪、把 revents 写回用户表，返回
+就绪 fd 个数；负 fd 忽略、未打开 fd 报 POLLNVAL；管道读端写者全关报
+POLLHUP、写端读者全关报 POLLERR（不受 events 约束）；第 4 个参数是
+「这次调用期间的临时信号掩码」，语义与 rt_sigsuspend 相同。
+边界：POLLPRI/RDBAND/WRBAND 永不置位；nfds>64 回 -EINVAL；sigmask 非空
+但 sigsetsize!=8 回 -EINVAL；timeout=0 是纯轮询立即回 0，timeout=NULL
+按时间片重放（没有可重放端口就回 -EAGAIN，不假装睡过）。
+- `p_ctx`：系统调用上下文（a0=fds a1=nfds a2=timespec a3=sigmask a4=setsz）
+- `layout`：时间结构布局（73 自然宽度，414 两个 int64）
+**返回**：就绪个数；负数 errno；LX_RET_RETRY 表示挂起后重放
 
 ### `static int32 lx_execve_core(void *p_ctx, uint32 path_arg, uint32 argv_`
 

@@ -77,6 +77,7 @@
 #define LX_SYS_DUP                  (23u)   /* dup：复制一个 fd 到最小的空号 */
 #define LX_SYS_DUP3                 (24u)   /* dup3：复制到一个指定号（可选 O_CLOEXEC） */
 #define LX_SYS_FCNTL                (25u)   /* fcntl：F_DUPFD / F_GETFD / F_SETFD / F_GETFL / F_SETFL */
+#define LX_SYS_FLOCK                (32u)   /* flock(fd, op)：整文件锁（BSD 语义，与 fcntl 记录锁独立） */
 #define LX_SYS_OPENAT               (56u)
 #define LX_SYS_CLOSE                (57u)
 #define LX_SYS_PIPE2                (59u)
@@ -198,6 +199,8 @@
 #define LX_SYS_CLOCK_NANOSLEEP64    (407u)  /* clock_nanosleep_time64(clock, flags, rqtp, rmtp) */
 #define LX_SYS_UTIMENSAT64          (412u)  /* utimensat_time64(dirfd, path, times, flags) */
 #define LX_SYS_PSELECT6_TIME64      (413u)  /* pselect6_time64(n, r, w, e, ts, sig) */
+#define LX_SYS_PPOLL                (73u)   /* ppoll(fds, nfds, ts, sigmask, sigsetsize) */
+#define LX_SYS_PPOLL64              (414u)  /* ppoll_time64：同一段代码 + time64 布局 */
 #define LX_SYS_FUTEX64              (422u)  /* futex_time64(uaddr, op, val, ts, ...) */
 #define LX_SYS_EXECVEAT             (281u)  /* execveat(dirfd, path, argv, envp, flags) */
 #define LX_SYS_COPY_FILE_RANGE      (285u)  /* copy_file_range(fd_in, off_in, fd_out, off_out, len, flags) */
@@ -248,6 +251,7 @@
 #define LX_SYS_RT_SIGACTION         (134u)
 #define LX_SYS_RT_SIGPROCMASK       (135u)
 #define LX_SYS_RT_SIGRETURN         (139u)
+#define LX_SYS_RT_SIGSUSPEND        (133u)  /* rt_sigsuspend(set, sigsetsize) */
 
 /* futex：asm-generic 98。落 WAIT / WAKE / REQUEUE / CMP_REQUEUE /
  * WAIT_BITSET / WAKE_BITSET 六档；PI 与 FD 类 op 如实 -ENOSYS。 */
@@ -415,6 +419,7 @@ static const lx_arm_nr_t s_arm_nr[] =
     { 180u, LX_SYS_PREAD64 },
     { 192u, LX_SYS_MMAP2_PG },
     { 220u, LX_SYS_MADVISE },
+    { 143u, LX_SYS_FLOCK },         /* flock：ARM 143，asm-generic 32 */
     { 221u, LX_SYS_FCNTL },         /* fcntl64：cmd 语义同 fcntl */
     { 322u, LX_SYS_OPENAT },
     { 358u, LX_SYS_DUP3 },
@@ -464,6 +469,7 @@ static const lx_arm_nr_t s_arm_nr[] =
 
     /* 信号 */
     { 37u,  LX_SYS_KILL },
+    { 72u,  LX_SYS_RT_SIGSUSPEND },     /* ARM 72：asm-generic 是 133 */
     { 173u, LX_SYS_RT_SIGRETURN },
     { 174u, LX_SYS_RT_SIGACTION },
     { 175u, LX_SYS_RT_SIGPROCMASK },
@@ -473,6 +479,8 @@ static const lx_arm_nr_t s_arm_nr[] =
     /* IPC / 等待 */
     { 240u, LX_SYS_FUTEX },
     { 335u, LX_SYS_PSELECT6 },
+    { 336u, LX_SYS_PPOLL },             /* ARM 336 = ppoll（time32 布局） */
+    { 414u, LX_SYS_PPOLL64 },           /* ppoll_time64：time64 布局 */
 
     /* 调度（号只在 ARKRTOS_USE_LINUX_SCHED 档存在） */
 #if (ARKRTOS_USE_LINUX_SCHED == 1)
@@ -1037,6 +1045,10 @@ typedef struct
     uint8  pipe;        /* kind 是管道时，s_pipe 的下标 */
     uint8  wr;          /* 1 = 以 O_RDWR 打开（U-21 可写共享映射的前提） */
     uint8  cloexec;     /* FD_CLOEXEC：execve 换镜像之后这一槽要还回去 */
+    uint16 ofd;         /* 打开文件描述号（flock 的锁身份）。每次 open / pipe /
+                         * socket 分配一个新号，dup 原样复制 —— 这正是 Linux 的
+                         * 「两个描述符共享同一份 open file description」。
+                         * 0 只出现在空槽上（lx_ofd_next 跳过 0）。 */
     uint16 fl;          /* 文件状态标志：O_ACCMODE + O_APPEND + O_NONBLOCK。
                          * F_GETFL 回的就是它，F_SETFL 只改后两位 */
     uint32 size;
@@ -1333,11 +1345,65 @@ static uint8 lx_sig_pending_unblocked(void)
     return 0u;
 }
 
+/* 临时信号屏蔽：ppoll 的第 4 个参数（sigmask）与 rt_sigsuspend 干的是同一件事
+ * ——「这段时间里换成这一份掩码」。两处共用这一对函数，免得两次实现两次写错。
+ *
+ * armed 标志是必需的：调用会被重放，第二次进来时 s_sig_blocked 已经是新的那份，
+ * 再存一遍就把旧掩码弄丢了，返回前也就装不回去。
+ *
+ * 装回旧掩码必须发生在**返回 -EINTR 之前**：信号要在返回路径上可投递，否则
+ * 调用者永远等不到那个把它叫醒的信号。 */
+static uint8  s_ss_armed[ARKRTOS_TASK_MAX_NUM];
+static uint32 s_ss_old[ARKRTOS_TASK_MAX_NUM];
+
+static void lx_ss_arm(int32 me, uint32 mask)
+{
+    if((me <= 0) || (me > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return;
+    }
+    if(s_ss_armed[me - 1] == 0u)
+    {
+        s_ss_old[me - 1]   = s_sig_blocked;
+        s_ss_armed[me - 1] = 1u;
+    }
+    /* SIGKILL / SIGSTOP 永远屏蔽不了（与 rt_sigprocmask 同一条口径）。 */
+    s_sig_blocked = mask & ~(lx_sig_bit((uint32)LX_SIGKILL) |
+                             lx_sig_bit((uint32)LX_SIGSTOP));
+}
+
+static void lx_ss_restore(int32 me)
+{
+    if((me <= 0) || (me > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return;
+    }
+    if(s_ss_armed[me - 1] != 0u)
+    {
+        s_sig_blocked      = s_ss_old[me - 1];
+        s_ss_armed[me - 1] = 0u;
+    }
+}
+
+/* 任务号会被复用：留着 armed 会让新任务第一次进 ppoll 就以为「上一次的掩码
+ * 已经换出去了」，装回一份不属于它的旧掩码。 */
+static void lx_ss_forget(int32 me)
+{
+    if((me <= 0) || (me > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return;
+    }
+    s_ss_armed[me - 1] = 0u;
+    s_ss_old[me - 1]   = 0u;
+}
+
 /* 记录锁的回收钩子（定义在 fcntl 那一节）：进程槽被重置、或这个文件的任意
  * 一个 fd 被关掉，锁都必须跟着消失 —— 留着就是「谁也拿不到、谁也没见过」的
  * 幽灵锁。放在这里是因为两个调用点都在下面的结构体清理里。 */
 static void lx_rslk_release_owner(uint32 slot);
 static void lx_rslk_release_path(uint32 slot, const char *path);
+/* flock 的锁表回收（定义在 fcntl 记录锁那一节后面）：进程槽重置时要清掉。 */
+static void lx_flock_release_owner(uint32 slot);
 
 static void lx_proc_zero(uint32 slot)
 {
@@ -1346,6 +1412,7 @@ static void lx_proc_zero(uint32 slot)
     /* 槽位被重置（退出、复用、全量 reset）：这个槽名下的记录锁必须跟着
      * 消失，否则下一次复用会让新进程"继承"一堆谁也解不开的锁。 */
     lx_rslk_release_owner(slot);
+    lx_flock_release_owner(slot);
     for(i = 0u; i < LX_MAX_FD; i++)
     {
         s_proc[slot].fd[i].used = 0u;
@@ -1782,6 +1849,21 @@ static void lx_std_set(int32 fd, int32 idx)
     lx_proc_curp()->std_slot[fd] = (idx < 0) ? 0u : (uint8)(idx + 1);
 }
 
+/* 打开文件描述号的分配器。单调递增、跳 0（0 = 空槽）。60416 次之后回绕不影响
+ * 正确性：同一时刻在用的描述最多 LX_MAX_FD 个，撞号要有 6 万次 open 之后
+ * 才可能，而那时旧的那个早被 close 掉了（close 会先摘锁）。 */
+static uint16 s_ofd_seq;
+
+static uint16 lx_ofd_next(void)
+{
+    s_ofd_seq++;
+    if(s_ofd_seq == 0u)
+    {
+        s_ofd_seq = 1u;
+    }
+    return s_ofd_seq;
+}
+
 /* 一个控制台引用占的空槽：读回 EOF、写回控制台、关掉什么也不做。 */
 static void lx_fd_console_fill(uint32 idx)
 {
@@ -1805,6 +1887,7 @@ static void lx_fd_console_fill(uint32 idx)
     s_fd[idx].pok     = 0u;
     s_fd[idx].pbits   = 0u;
 #endif
+    s_fd[idx].ofd     = lx_ofd_next();
     s_fd[idx].used    = 1u;
 }
 
@@ -1838,6 +1921,8 @@ static void lx_fd_clone(uint32 dst, uint32 src)
 #endif
     s_fd[dst].size    = s_fd[src].size;
     s_fd[dst].off     = s_fd[src].off;
+    /* dup 出来的是**同一份打开文件描述**：ofd 原样复制，flock 因此共享一把锁。 */
+    s_fd[dst].ofd     = s_fd[src].ofd;
     lx_copy_str(s_fd[dst].path, (uint32)sizeof(s_fd[dst].path), s_fd[src].path);
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     s_fd[dst].net     = s_fd[src].net;
@@ -2345,6 +2430,7 @@ static int32 lx_pipe2(void *p_ctx)
 
     s_fd[i0].kind     = LX_FD_PIPE_R;
     s_fd[i0].pipe     = (uint8)pi;
+    s_fd[i0].ofd      = lx_ofd_next();
     s_fd[i0].size     = 0u;
     s_fd[i0].off      = 0u;
     s_fd[i0].path[0]  = 0;
@@ -2352,6 +2438,7 @@ static int32 lx_pipe2(void *p_ctx)
     s_fd[i1].used     = 1u;
     s_fd[i1].kind     = LX_FD_PIPE_W;
     s_fd[i1].pipe     = (uint8)pi;
+    s_fd[i1].ofd      = lx_ofd_next();
     s_fd[i1].size     = 0u;
     s_fd[i1].off      = 0u;
     s_fd[i1].path[0]  = 0;
@@ -3411,6 +3498,348 @@ static int32 lx_fcntl_lock(void *p_ctx, int32 slot, int32 idx, uint32 cmd,
     return rc;
 }
 
+/* ---------------------------------------- flock（BSD 整文件锁，T2e） */
+
+/* flock 与 fcntl 记录锁是**两套独立**的锁：Linux 里互不冲突，这里也是各自
+ * 一张表、互不查询。真正的差别在身份：
+ *   - 记录锁属于**进程**：close 掉这个文件的任意一个 fd，进程在这个文件上的锁
+ *     就全放（见上一节）；
+ *   - flock 属于**打开文件描述**（ofd）：dup 出来的两个 fd 共用一把锁，而同一
+ *     进程另外 open 一次拿到的描述与它是两把锁（会冲突，Linux 也如此）。
+ * 所以表里记的是 (进程槽, ofd)，不是 (进程槽, 路径)。
+ *
+ * 文件身份仍然只有路径（本层没有 inode），硬链接 / 绑定挂载那种「不同路径、
+ * 同一个文件」分不出来 —— 与记录锁写在同一处已知限制里。
+ *
+ * 6 格是「一个进程同时持有 6 把整文件锁」的预算：本层 LX_MAX_FD=8，最多 8 个
+ * 打开文件描述，所以满表那条分支在宿主上真的能走到（第 7 把回 -ENOLCK）。
+ * 满表不淘汰别人的锁：静默丢掉一把正被别人靠着的锁，比如实拒绝糟得多。 */
+#define LX_FLOCK_MAX        (6u)
+#define LX_FLOCK_SH         (1u)
+#define LX_FLOCK_EX         (2u)
+#define LX_FLOCK_NB         (4u)
+#define LX_FLOCK_UN         (8u)
+
+typedef struct
+{
+    uint8  used;
+    uint8  type;        /* LX_FLOCK_SH / LX_FLOCK_EX */
+    uint16 ofd;         /* 打开文件描述号（非 0） */
+    uint16 slot;        /* 进程槽 + 1（0 = 空条目，与记录锁表同一约定） */
+    char   path[LX_PATH_MAX];
+} lx_flock_t;
+
+typedef struct
+{
+    uint8  used;
+    uint16 slot;        /* 在等哪个 (进程槽, ofd)；唤醒按「全叫一遍」做 */
+    uint16 ofd;
+} lx_flock_wait_t;
+
+static lx_flock_t      s_flock[LX_FLOCK_MAX];
+static lx_flock_wait_t s_flock_wait[ARKRTOS_TASK_MAX_NUM];
+
+/* 这个 (进程槽, ofd) 有没有锁，返回条目下标或 -1。 */
+static int32 lx_flock_find(uint32 slot, uint16 ofd)
+{
+    uint32 i;
+
+    for(i = 0u; i < LX_FLOCK_MAX; i++)
+    {
+        if((s_flock[i].used != 0u) && (s_flock[i].ofd == ofd) &&
+           ((uint32)s_flock[i].slot == (slot + 1u)))
+        {
+            return (int32)i;
+        }
+    }
+    return -1;
+}
+
+/* 有没有跟这次请求冲突的条目。冲突 = 同一个路径 + 不是同一个打开文件描述 +
+ * 「我要写或它要写」；两把读锁永远兼容。 */
+static int32 lx_flock_conflict(uint32 slot, uint16 ofd, uint8 type,
+                               const char *path)
+{
+    uint32 i;
+
+    for(i = 0u; i < LX_FLOCK_MAX; i++)
+    {
+        if(s_flock[i].used == 0u)
+        {
+            continue;
+        }
+        if((s_flock[i].ofd == ofd) && ((uint32)s_flock[i].slot == (slot + 1u)))
+        {
+            continue;                   /* 自己那把：改型不是冲突 */
+        }
+        if(lx_rslk_same_path(s_flock[i].path, path) == 0u)
+        {
+            continue;
+        }
+        if((type == (uint8)LX_FLOCK_SH) &&
+           (s_flock[i].type == (uint8)LX_FLOCK_SH))
+        {
+            continue;                   /* 两把读锁兼容 */
+        }
+        return (int32)i;
+    }
+    return -1;
+}
+
+/* 找一格空锁。全满回 -1（调用方翻成 -ENOLCK）。 */
+static int32 lx_flock_alloc(void)
+{
+    uint32 i;
+
+    for(i = 0u; i < LX_FLOCK_MAX; i++)
+    {
+        if(s_flock[i].used == 0u)
+        {
+            return (int32)i;
+        }
+    }
+    return -1;
+}
+
+/* 唤醒所有挂在 flock 上的任务。判定留在重放那一轮做：条件可能在「叫醒」与
+ * 「重放」之间被别人改掉，伪唤醒无害。 */
+static void lx_flock_wake_all(void)
+{
+    int32  i;
+    uint32 crit = ARKRTOS_ENTER_CRITICAL();
+
+    for(i = 1; i <= (int32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        if(s_flock_wait[i - 1].used != 0u)
+        {
+            (void)arkrtos_task_wakeup_internal(i);
+        }
+    }
+    ARKRTOS_EXIT_CRITICAL(crit);
+}
+
+/* 释放某个打开文件描述上的锁。只有指向它的**最后一份** fd 退槽时才调用
+ * （见 lx_fd_release 里的 lx_flock_ofd_closed）。 */
+static void lx_flock_release_ofd(uint32 slot, uint16 ofd)
+{
+    uint32 i;
+    uint32 n = 0u;
+    uint32 crit;
+
+    crit = ARKRTOS_ENTER_CRITICAL();
+    for(i = 0u; i < LX_FLOCK_MAX; i++)
+    {
+        if((s_flock[i].used != 0u) && (s_flock[i].ofd == ofd) &&
+           ((uint32)s_flock[i].slot == (slot + 1u)))
+        {
+            s_flock[i].used = 0u;
+            n++;
+        }
+    }
+    ARKRTOS_EXIT_CRITICAL(crit);
+    if(n != 0u)
+    {
+        lx_flock_wake_all();
+    }
+}
+
+/* 进程槽被重置：这个槽名下的锁全部消失。不清的话槽位复用时新进程会莫名其妙
+ * 地「继承」一堆谁也解不开的锁。 */
+static void lx_flock_release_owner(uint32 slot)
+{
+    uint32 i;
+    uint32 n = 0u;
+    uint32 crit;
+
+    crit = ARKRTOS_ENTER_CRITICAL();
+    for(i = 0u; i < LX_FLOCK_MAX; i++)
+    {
+        if((s_flock[i].used != 0u) && ((uint32)s_flock[i].slot == (slot + 1u)))
+        {
+            s_flock[i].used = 0u;
+            n++;
+        }
+    }
+    ARKRTOS_EXIT_CRITICAL(crit);
+    if(n != 0u)
+    {
+        lx_flock_wake_all();
+    }
+}
+
+/* 撤掉当前任务的等待登记。每一次「这次调用真的结束了」都要走一遍，否则下一次
+ * 系统调用会被误认成重放。 */
+static void lx_flock_forget(int32 me)
+{
+    uint32 crit;
+
+    /* 任务号会被复用，退出收尸那条路上也可能拿到越界的号（on_task_exit 对
+     * 0 与 >MAX 都要能安静返回），所以先挡住再索引。 */
+    if((me <= 0) || (me > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return;
+    }
+    crit = ARKRTOS_ENTER_CRITICAL();
+    s_flock_wait[me - 1].used = 0u;
+    ARKRTOS_EXIT_CRITICAL(crit);
+}
+
+/* 挂起一个时间片，返回 LX_RET_RETRY（与记录锁的 F_SETLKW 同一条约定：参数
+ * 寄存器原样留给重放的那一次）。 */
+static int32 lx_flock_sleep(void *p_ctx, int32 me, uint32 slot, uint16 ofd)
+{
+    uint32 crit;
+
+    if(arkrtos_port_svc_restart(p_ctx) != 0)
+    {
+        return -LX_ENOSYS;          /* 端口不能重放：如实拒绝 */
+    }
+    crit = ARKRTOS_ENTER_CRITICAL();
+    s_flock_wait[me - 1].used = 1u;
+    s_flock_wait[me - 1].slot = (uint16)(slot + 1u);
+    s_flock_wait[me - 1].ofd  = ofd;
+    ARKRTOS_EXIT_CRITICAL(crit);
+    (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
+    return LX_RET_RETRY;
+}
+
+/**
+* @brief flock(2)：整文件（按打开文件描述记账的）建议锁
+* @details 与 Linux 一致的部分：同一份打开文件描述上重复加锁只是改型，不和
+*          自己冲突；不同打开文件描述之间「同一个路径 + 我要写或它要写」才算
+*          冲突；LOCK_NB 冲突回 -EAGAIN（Linux 的 EWOULDBLOCK 就是 EAGAIN），
+*          不带 LOCK_NB 就挂起等；LOCK_UN 放下自己那把锁，没有锁也回 0。
+*          边界：文件身份只有路径（无 inode）；表 6 格，满回 -ENOLCK；
+*          管道 / 套接字没有路径可作身份、控制台本体没有槽，三者回 -EINVAL。
+* @param p_ctx 系统调用上下文（a0 = fd，a1 = op）
+* @return 0 成功；负数 errno；LX_RET_RETRY 表示挂起后重放
+*/
+static int32 lx_flock(void *p_ctx)
+{
+    int32    fd = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32   op = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    int32    me = (int32)arkrtos_current_task_id;
+    uint32   slot = lx_proc_cur();
+    lx_fd_t *p_fd;
+    int32    idx;
+    int32    hit;
+    uint8    type;
+
+    /* 不认识的位一律拒绝，不装作只认其中认得的几位。 */
+    if((op & ~(uint32)(LX_FLOCK_SH | LX_FLOCK_EX | LX_FLOCK_NB |
+                       LX_FLOCK_UN)) != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    if(slot >= (uint32)LX_PROC_MAX)
+    {
+        return -LX_ENOMEM;
+    }
+    if((fd >= 0) && (fd <= 2))
+    {
+        idx = lx_std_slot(fd);      /* -1 = 没有别名的标准流（控制台本体） */
+        if(idx < 0)
+        {
+            /* 控制台本体没有可锁的文件身份：如实拒绝，不假装锁上了一把
+             * 谁也看不见的锁。 */
+            return -LX_EINVAL;
+        }
+    }
+    else
+    {
+        idx = lx_fd_find(fd);
+        if(idx < 0)
+        {
+            return -LX_EBADF;
+        }
+    }
+    p_fd = &s_proc[slot].fd[(uint32)idx];
+    if(p_fd->path[0] == 0)
+    {
+        return -LX_EINVAL;          /* 管道 / 套接字：没有路径可作身份 */
+    }
+
+    if((op & (uint32)LX_FLOCK_UN) != 0u)
+    {
+        hit = lx_flock_find(slot, p_fd->ofd);
+        if(hit >= 0)
+        {
+            s_flock[hit].used = 0u;
+            lx_flock_forget(me);
+            lx_flock_wake_all();
+            return 0;
+        }
+        lx_flock_forget(me);
+        return 0;                   /* 本来就没锁：Linux 也回 0 */
+    }
+    if((op & (uint32)(LX_FLOCK_SH | LX_FLOCK_EX)) == 0u)
+    {
+        lx_flock_forget(me);
+        return -LX_EINVAL;          /* 既不解锁也不要锁 */
+    }
+    type = ((op & (uint32)LX_FLOCK_EX) != 0u) ? (uint8)LX_FLOCK_EX
+                                              : (uint8)LX_FLOCK_SH;
+    hit = lx_flock_conflict(slot, p_fd->ofd, type, p_fd->path);
+    if(hit < 0)
+    {
+        hit = lx_flock_find(slot, p_fd->ofd);       /* 自己有锁：改型 */
+        if(hit >= 0)
+        {
+            s_flock[hit].type = type;
+        }
+        else
+        {
+            hit = lx_flock_alloc();
+            if(hit < 0)
+            {
+                lx_flock_forget(me);
+                return -LX_ENOLCK;
+            }
+            s_flock[hit].used = 1u;
+            s_flock[hit].type = type;
+            s_flock[hit].ofd  = p_fd->ofd;
+            s_flock[hit].slot = (uint16)(slot + 1u);
+            lx_copy_str(s_flock[hit].path, (uint32)sizeof(s_flock[hit].path),
+                        p_fd->path);
+        }
+        lx_flock_forget(me);
+        return 0;
+    }
+    if((op & (uint32)LX_FLOCK_NB) != 0u)
+    {
+        lx_flock_forget(me);
+        return -LX_EAGAIN;          /* 非阻塞：立刻告诉它拿不到 */
+    }
+    if(lx_sig_pending_unblocked() != 0u)
+    {
+        lx_flock_forget(me);
+        return -LX_EINTR;
+    }
+    return lx_flock_sleep(p_ctx, me, slot, p_fd->ofd);
+}
+
+/* 一个 fd 退槽之前问一句：它是不是指向这份打开文件描述的最后一个 fd？
+ * 是就把锁放掉（dup 出来的副本共用一把锁，先关的那个不动它）。 */
+static void lx_flock_ofd_closed(uint32 slot, uint32 idx)
+{
+    uint16 ofd = s_proc[slot].fd[idx].ofd;
+    uint32 i;
+
+    if(ofd == 0u)
+    {
+        return;
+    }
+    for(i = 0u; i < LX_MAX_FD; i++)
+    {
+        if((i != idx) && (s_proc[slot].fd[i].used != 0u) &&
+           (s_proc[slot].fd[i].ofd == ofd))
+        {
+            return;                 /* 还有副本指着它 */
+        }
+    }
+    lx_flock_release_ofd(slot, ofd);
+}
+
 #if (ARKRTOS_USE_LINUX_SIGIO == 1)
 /* U-29 的两条 cmd。语义写死在这里，不靠读者从行为里猜：
  *   F_SETOWN(fd, 0)     主人是调用者自己（Linux 同义）；
@@ -3816,6 +4245,56 @@ static int32 lx_rt_sigprocmask(void *p_ctx)
                            lx_sig_bit((uint32)LX_SIGSTOP));
     }
     return 0;
+}
+
+/**
+* @brief rt_sigsuspend(2)：换一份信号掩码并挂起，直到有信号到达
+* @details 语义：原子地把当前屏蔽字换成 set 指定的那份并挂起；一个「不在这份
+*          掩码里、且真会打断系统调用」的信号到达时返回 -EINTR，并把屏蔽字装
+*          回调用前的那一份（POSIX：sigsuspend 返回时掩码复原）。SIGKILL/SIGSTOP
+*          永远屏蔽不掉。本内核没有在 SVC 内真睡的通路，靠时间片重放；没有可
+*          重放的端口就如实回 -ENOSYS。
+* @param p_ctx 系统调用上下文（a0 = set 指针，a1 = sigsetsize）
+* @return 成功不会返回（总被信号打断）；负数 errno；LX_RET_RETRY 表示挂起重放
+*/
+static int32 lx_rt_sigsuspend(void *p_ctx)
+{
+    unsigned long uset = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32 setsz = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    int32  me = (int32)arkrtos_current_task_id;
+    unsigned long long mask;
+
+    if(setsz != (uint32)LX_SIGSET_BYTES)
+    {
+        return -LX_EINVAL;
+    }
+    if(uset == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    if((me <= 0) || (me > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return -LX_ENOSYS;          /* 内核上下文没有可挂起的信号身份 */
+    }
+    if(arkrtos_copy_from_user(&mask, (const void *)uset,
+                              LX_SIGSET_BYTES) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    /* 换掩码（重放时 armed 已置，不会把旧掩码覆盖掉）。 */
+    lx_ss_arm(me, (uint32)mask);
+    if(lx_sig_pending_unblocked() != 0u)
+    {
+        lx_ss_restore(me);          /* 返回前复原，信号才能在返回路径投递 */
+        return -LX_EINTR;
+    }
+    if(arkrtos_port_svc_restart(p_ctx) != 0)
+    {
+        lx_ss_restore(me);
+        return -LX_ENOSYS;
+    }
+    (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
+    return LX_RET_RETRY;
 }
 
 /* kill / tkill / tgkill 共用一个实体。code 是 siginfo 的 si_code：
@@ -4594,6 +5073,7 @@ static int32 lx_open_core(char *path, uint32 flags)
     {
         s_fd[i].fl |= (uint16)LX_O_NONBLOCK;
     }
+    s_fd[i].ofd  = lx_ofd_next();       /* 每次 open 都是新的打开文件描述 */
     s_fd[i].used = 1u;
 
     return (int32)(3u + i);
@@ -4710,6 +5190,9 @@ static uint32 lx_fd_release(uint32 slot, uint32 idx)
     /* close 掉这个文件的任意一个 fd：本进程在这个文件上的记录锁全部
      * 释放（POSIX 语义，锁属于进程而不属于 fd）。必须赶在清 path 之前，
      * 因为文件身份就是路径。 */
+    /* flock 属于打开文件描述：只有指向它的最后一份 fd 退槽时才放锁（dup 副本
+     * 先关的那个不动它）。也必须赶在清 path 之前 —— 表里记的路径就是身份。 */
+    lx_flock_ofd_closed(slot, idx);
     if(s_proc[slot].fd[idx].path[0] != 0)
     {
         lx_rslk_release_path(slot, s_proc[slot].fd[idx].path);
@@ -4717,6 +5200,7 @@ static uint32 lx_fd_release(uint32 slot, uint32 idx)
     s_proc[slot].fd[idx].path[0] = 0;
     s_proc[slot].fd[idx].wr = 0u;
     s_proc[slot].fd[idx].cloexec = 0u;
+    s_proc[slot].fd[idx].ofd = 0u;
     s_proc[slot].fd[idx].fl = 0u;
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     s_proc[slot].fd[idx].net    = 0u;
@@ -4943,6 +5427,7 @@ static void lx_sock_fill(uint32 idx, int32 handle, uint32 stype, uint32 sflags)
         (((sflags & (uint32)LX_SOCKF_NONBLOCK) != 0u) ? LX_O_NONBLOCK : 0u));
     s_fd[idx].pok     = 0u;
     s_fd[idx].pbits   = 0u;
+    s_fd[idx].ofd     = lx_ofd_next();
     s_fd[idx].used    = 1u;
 }
 
@@ -13502,6 +13987,236 @@ static int32 lx_pselect6(void *p_ctx, uint8 layout)
      * 一圈描述符。和 socket 一样走 RETRY 哨兵。 */
     return LX_RET_RETRY;
 }
+
+/* ------------------------------- ppoll（T2e）：glibc 的 poll() 在 64 位 ABI
+ * 上走的就是这里。复用 pselect6 的就绪判定与时间片重放，只把「表」从 fd_set
+ * 换成 pollfd 数组。 */
+
+/* pollfd 的事件位（与 Linux 一致）。POLLPRI / POLLRDBAND / POLLWRBAND 本层
+ * 永不置位（没有带外数据，也没有优先带），写进文档边界。 */
+#define LX_POLLIN       (0x0001u)
+#define LX_POLLOUT      (0x0004u)
+#define LX_POLLERR      (0x0008u)
+#define LX_POLLHUP      (0x0010u)
+#define LX_POLLNVAL     (0x0020u)
+
+/* 一条 ppoll 最多看这么多描述符。本层 LX_MAX_FD=8，这条上界只为「不按用户
+ * 给的 nfds 去读一大片内存」而存在；超过按 Linux 的口径回 -EINVAL。 */
+#define LX_PPOLL_MAX    (64u)
+
+typedef struct
+{
+    int32 fd;
+    int16 events;
+    int16 revents;
+} lx_pollfd_t;
+
+/* 按 fd 与关注的事件算出 revents。fd<0 直接忽略（返回 0）；没有落地对象报
+ * POLLNVAL；管道读端写者全关报 POLLHUP、管道写端读者全关报 POLLERR —— 后两者
+ * 不受 events 约束（Linux 也总报）。 */
+static uint16 lx_poll_revents(int32 fd, uint16 events)
+{
+    int32  idx;
+    uint16 rev = 0u;
+
+    if(fd < 0)
+    {
+        return 0u;
+    }
+    if(lx_sel_open(fd) == 0u)
+    {
+        return (uint16)LX_POLLNVAL;
+    }
+    if(((events & (uint16)LX_POLLIN) != 0u) && (lx_sel_rd_ready(fd) != 0u))
+    {
+        rev |= (uint16)LX_POLLIN;
+    }
+    if(((events & (uint16)LX_POLLOUT) != 0u) && (lx_sel_wr_ready(fd) != 0u))
+    {
+        rev |= (uint16)LX_POLLOUT;
+    }
+    idx = (fd <= 2) ? lx_std_slot(fd) : lx_fd_find(fd);
+    if(idx >= 0)
+    {
+        if(s_fd[idx].kind == LX_FD_PIPE_R)
+        {
+            int32 pi = (int32)s_fd[idx].pipe;
+
+            if((pi >= 0) && (pi < (int32)LX_PIPE_MAX) &&
+               (s_pipe[pi].used != 0u) && (s_pipe[pi].writers == 0u))
+            {
+                rev |= (uint16)LX_POLLHUP;
+            }
+        }
+        else if(s_fd[idx].kind == LX_FD_PIPE_W)
+        {
+            int32 pi = (int32)s_fd[idx].pipe;
+
+            if((pi >= 0) && (pi < (int32)LX_PIPE_MAX) &&
+               (s_pipe[pi].used != 0u) && (s_pipe[pi].readers == 0u))
+            {
+                rev |= (uint16)LX_POLLERR;
+            }
+        }
+    }
+    return rev;
+}
+
+/**
+* @brief ppoll(2)：poll 版就绪等待
+* @details 与 Linux 一致的部分：逐个 pollfd 判就绪、把 revents 写回用户表，返回
+*          就绪 fd 个数；负 fd 忽略、未打开 fd 报 POLLNVAL；管道读端写者全关报
+*          POLLHUP、写端读者全关报 POLLERR（不受 events 约束）；第 4 个参数是
+*          「这次调用期间的临时信号掩码」，语义与 rt_sigsuspend 相同。
+*          边界：POLLPRI/RDBAND/WRBAND 永不置位；nfds>64 回 -EINVAL；sigmask 非空
+*          但 sigsetsize!=8 回 -EINVAL；timeout=0 是纯轮询立即回 0，timeout=NULL
+*          按时间片重放（没有可重放端口就回 -EAGAIN，不假装睡过）。
+* @param p_ctx 系统调用上下文（a0=fds a1=nfds a2=timespec a3=sigmask a4=setsz）
+* @param layout 时间结构布局（73 自然宽度，414 两个 int64）
+* @return 就绪个数；负数 errno；LX_RET_RETRY 表示挂起后重放
+*/
+static int32 lx_ppoll(void *p_ctx, uint8 layout)
+{
+    unsigned long ufds = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32 nfds = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    unsigned long tptr = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    unsigned long sptr = ARKRTOS_SVC_ARG(p_ctx, 3u);
+    uint32 setsz = (uint32)ARKRTOS_SVC_ARG(p_ctx, 4u);
+    int32  me = (int32)arkrtos_current_task_id;
+    uint32 i;
+    uint32 cnt = 0u;
+    int32  rc;
+
+    if(sptr != 0ul)
+    {
+        unsigned long long mask;
+
+        if(setsz != (uint32)LX_SIGSET_BYTES)
+        {
+            return -LX_EINVAL;
+        }
+        if(arkrtos_copy_from_user(&mask, (const void *)sptr,
+                                  LX_SIGSET_BYTES) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        lx_ss_arm(me, (uint32)mask);
+    }
+    if(nfds > (uint32)LX_PPOLL_MAX)
+    {
+        if(sptr != 0ul)
+        {
+            lx_ss_restore(me);
+        }
+        return -LX_EINVAL;
+    }
+    if((nfds > 0u) && (ufds == 0ul))
+    {
+        if(sptr != 0ul)
+        {
+            lx_ss_restore(me);
+        }
+        return -LX_EFAULT;
+    }
+
+    for(i = 0u; i < nfds; i++)
+    {
+        lx_pollfd_t pfd;
+
+        if(arkrtos_copy_from_user(&pfd, (const void *)(ufds + (i * 8u)),
+                                  8u) != 0)
+        {
+            if(sptr != 0ul)
+            {
+                lx_ss_restore(me);
+            }
+            return -LX_EFAULT;
+        }
+        pfd.revents = (int16)lx_poll_revents(pfd.fd, (uint16)pfd.events);
+        (void)arkrtos_copy_to_user((void *)(ufds + (i * 8u)), &pfd, 8u);
+        if((pfd.fd >= 0) && (pfd.revents != 0))
+        {
+            cnt++;
+        }
+    }
+
+    if(cnt > 0u)
+    {
+        if(sptr != 0ul)
+        {
+            lx_ss_restore(me);
+        }
+        lx_sel_forget(me);
+        return (int32)cnt;
+    }
+    if((me <= 0) || (me > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        if(sptr != 0ul)
+        {
+            lx_ss_restore(me);
+        }
+        return 0;
+    }
+    if(tptr != 0ul)
+    {
+        if(s_sel_armed[me - 1] == 0u)
+        {
+            uint32 ms = 0u;
+
+            rc = lx_sel_rel_ms(tptr, layout, &ms);
+            if(rc < 0)
+            {
+                if(sptr != 0ul)
+                {
+                    lx_ss_restore(me);
+                }
+                lx_sel_forget(me);
+                return rc;
+            }
+            if(ms == 0u)
+            {
+                /* timeout=0：纯轮询，立即回 0，不睡。 */
+                if(sptr != 0ul)
+                {
+                    lx_ss_restore(me);
+                }
+                lx_sel_forget(me);
+                return 0;
+            }
+            s_sel_deadline[me - 1] = arkrtos_kernel_get_time() + ms;
+            s_sel_armed[me - 1]    = 1u;
+        }
+        else if((int32)(arkrtos_kernel_get_time() - s_sel_deadline[me - 1]) >= 0)
+        {
+            if(sptr != 0ul)
+            {
+                lx_ss_restore(me);
+            }
+            lx_sel_forget(me);
+            return 0;
+        }
+    }
+    if(lx_sig_pending_unblocked() != 0u)
+    {
+        if(sptr != 0ul)
+        {
+            lx_ss_restore(me);
+        }
+        lx_sel_forget(me);
+        return -LX_EINTR;
+    }
+    if(arkrtos_port_svc_restart(p_ctx) != 0)
+    {
+        if(sptr != 0ul)
+        {
+            lx_ss_restore(me);
+        }
+        lx_sel_forget(me);
+        return -LX_EAGAIN;
+    }
+    (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
+    return LX_RET_RETRY;
+}
 #endif /* ARKRTOS_USE_LINUX_SELECT == 1 */
 /* ------------------------------------------------ execve（同任务换镜像） */
 
@@ -14776,6 +15491,12 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
     case LX_SYS_RT_SIGRETURN:
         rc = lx_rt_sigreturn(p_svc_ctx);
         break;
+    case LX_SYS_RT_SIGSUSPEND:
+        rc = lx_rt_sigsuspend(p_svc_ctx);
+        break;
+    case LX_SYS_FLOCK:
+        rc = lx_flock(p_svc_ctx);
+        break;
     case LX_SYS_MPROTECT:
         rc = lx_mprotect(p_svc_ctx);
         break;
@@ -14880,6 +15601,12 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         break;
     case LX_SYS_PSELECT6_TIME64:
         rc = lx_pselect6(p_svc_ctx, LX_TS_W64);
+        break;
+    case LX_SYS_PPOLL:
+        rc = lx_ppoll(p_svc_ctx, LX_TS_NATIVE);
+        break;
+    case LX_SYS_PPOLL64:
+        rc = lx_ppoll(p_svc_ctx, LX_TS_W64);
         break;
     #endif
     #if (ARKRTOS_USE_LINUX_SOCKET == 1)
@@ -15413,6 +16140,10 @@ void arkrtos_linux_abi_on_task_exit(int32 task_id)
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     lx_sel_forget(task_id);
 #endif
+    /* flock 等待登记与临时信号屏蔽要跟着任务号一起撤：留着会让复用的任务号
+     * 误认「重放」，或装回一份不属于它的旧掩码。 */
+    lx_flock_forget(task_id);
+    lx_ss_forget(task_id);
     /* 任务号会被复用：不清的话新任务第一次碰管道就走了「重放」分支，
      * 参数从上一个已死任务的登记里取。 */
     lx_pipe_forget(task_id);
@@ -15524,6 +16255,10 @@ void arkrtos_linux_abi_on_task_exit(int32 task_id)
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     lx_sel_forget(task_id);
 #endif
+    /* flock 等待登记与临时信号屏蔽要跟着任务号一起撤：留着会让复用的任务号
+     * 误认「重放」，或装回一份不属于它的旧掩码。 */
+    lx_flock_forget(task_id);
+    lx_ss_forget(task_id);
     /* 任务号会被复用：不清的话新任务第一次碰管道就走了「重放」分支，
      * 参数从上一个已死任务的登记里取。 */
     lx_pipe_forget(task_id);
@@ -15613,6 +16348,19 @@ void arkrtos_linux_abi_reset(void)
         s_sel_deadline[i] = 0u;
     }
 #endif
+    /* flock 锁表、等待登记与临时信号屏蔽一起清：这是「内核复位」口径，留着
+     * 旧锁会让复位后的第一个进程莫名其妙地拿不到文件。 */
+    for(i = 0u; i < LX_FLOCK_MAX; i++)
+    {
+        s_flock[i].used    = 0u;
+        s_flock[i].path[0] = 0;
+    }
+    for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        s_flock_wait[i].used = 0u;
+        s_ss_armed[i]        = 0u;
+        s_ss_old[i]          = 0u;
+    }
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
     {

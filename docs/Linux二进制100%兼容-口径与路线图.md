@@ -43,14 +43,14 @@
 ```
 $ python tools/linux_abi_coverage.py
   total       327      # asm-generic 号表（不含 __NR_syscalls 哨兵）
-  implemented 132      # LX_SYS_* 共 158 条，其中 26 条是自有/私有号
-  missing     195
-  coverage    40.37%
+  implemented 136      # LX_SYS_* 共 162 条，其中 26 条是自有/私有号
+  missing     191
+  coverage    41.59%
 ```
 
 ```
 $ python tools/coverage_gate.py --jobs 6
-ok   arkrtos_linux_abi  97.62%  (基线 97.60%)      # 11 个 linuxabi* 宿主档行覆盖并集
+ok   arkrtos_linux_abi  97.68%  (基线 97.60%)      # 11 个 linuxabi* 宿主档行覆盖并集
 COVERAGE-GATE OK (82 个模块)
 ```
 
@@ -64,21 +64,21 @@ COVERAGE-GATE OK (82 个模块)
   一启动就会摸的**（`prctl`、`getrusage`、`epoll_create1`、`clock_gettime64`）。
   分桶见 §3.1，排期优先级按"真实样本会不会摸"而不是按号大小。
 
-### 3.1 欠账分桶（互斥，合计 195）
+### 3.1 欠账分桶（互斥，合计 191）
 
 | 桶 | 条数 | 内容 | 优先级 |
 |----|-----:|------|-------|
-| K 文件系统/路径 | 33 | `symlinkat`/`linkat`/`mknodat`（VFS 无 symlink/硬链接/设备节点，明确不做）、`flock`（T2e 未做）；`copy_file_range`/`execveat` **T2d 已交**；`fallocate`/`renameat2`/`sync`/`syncfs`/`sync_file_range` **T2c 已交**；`chdir`/`fchdir`/`getcwd`/`openat2`/`faccessat2`/`fsync`/`fdatasync`/`readlinkat` **T2a/T2b 已交** | **T2 先做**：`cd`、`ls`、`cp` 这类程序一进来就要 |
+| K 文件系统/路径 | 32 | `symlinkat`/`linkat`/`mknodat`（VFS 无 symlink/硬链接/设备节点，明确不做）、`flock` **T2e 已交**；`copy_file_range`/`execveat` **T2d 已交**；`fallocate`/`renameat2`/`sync`/`syncfs`/`sync_file_range` **T2c 已交**；`chdir`/`fchdir`/`getcwd`/`openat2`/`faccessat2`/`fsync`/`fdatasync`/`readlinkat` **T2a/T2b 已交** | **T2 先做**：`cd`、`ls`、`cp` 这类程序一进来就要 |
 | J 身份/权限/系统管理 | 45 | `setuid` 族、`setpgid`/`setsid`、`prctl`、`getrusage`、`times`、`waitid`、`capget`/`capset`、`unshare`/`setns`、`mount`/`swap`/`kexec`/`module` 族 | 拆两份：`prctl`/`getrusage`/`waitid`/`setpgid` **T2**；特权子系统**不做**（明确 -EPERM/-ENOSYS 并登记） |
 | C SysV/POSIX IPC | 21 | `mq_*` 8 条、`msg*`/`sem*`/`shm*` 13 条 | T4：多进程程序才用，且本内核没有第二等公民进程 |
 | B 内核子对象类 | 19 | `bpf`、`seccomp`、`keyctl`、`landlock`、`pidfd_*`、`memfd_*`、`userfaultfd`、`process_vm_*` | 不做（`memfd_create` 可在 T3 给一个最小实现，程序自解压常用） |
 | H 时钟/定时器 | 12 | `gettimeofday`/`settimeofday`、`clock_settime`、`adjtimex`、`timer_create` 族、`getitimer`/`setitimer`、`times`（`clock_gettime64`/`clock_nanosleep64`/`utimensat_time64`/`pselect6_time64`/`futex64` **T2d 已交**） | **T2**：剩余 `gettimeofday`/`settimeofday` 族；`_time64` 变体是 32 位目标的必答题 |
 | I 内存高级 | 16 | `mremap`、`mlock` 族、`pkey_*`、`remap_file_pages`、NUMA 5 条（`mincore`/`readahead`/`fadvise64` **T2c 已交**） | 混合：`mremap`/`mlock` 给最小语义 **T3**；NUMA/pkey 不做 |
-| E 事件/多路复用 | 16 | `epoll_*` 4 条、`eventfd2`、`timerfd_*`、`signalfd4`、`inotify_*`、`fanotify_*` | **T3**：`epoll`/`eventfd`/`timerfd` 是真实程序的高频面；`fanotify` 不做 |
+| E 事件/多路复用 | 14 | `epoll_*` 4 条、`eventfd2`、`timerfd_*`、`signalfd4`、`inotify_*`、`fanotify_*`（`ppoll`/`ppoll_time64` **T2e 已交**） | **T3**：`epoll`/`eventfd`/`timerfd` 是真实程序的高频面；`fanotify` 不做 |
 | D xattr 扩展属性 | 12 | `setxattr`/`getxattr`/`listxattr`/`removexattr` × 3 变体 | T5：`cp -a`/`tar` 才摸，可先回 `-ENOTSUP`（要如实） |
 | A io_uring/AIO | 10 | `io_setup`/`io_submit`/`io_getevents` 6 条 + `io_uring_*` 4 条 | 不做；`io_uring` 的完成语义不是"加个号"能给的 |
 | F 网络补充 | 6 | `sendmsg`/`recvmsg`/`sendmmsg`/`recvmmsg`/`socketpair` | **T3**：现有 socket 档只做了 `sendto`/`recvfrom` |
-| G 信号补充 | 5 | `rt_sigsuspend`/`rt_sigtimedwait`/`rt_sigqueueinfo`/`sigaltstack`（`rt_sigpending` **T2c 已交**） | **T3**：`sigaltstack` 是 glibc 启动路径上的常见项 |
+| G 信号补充 | 4 | `rt_sigtimedwait`/`rt_sigqueueinfo`/`sigaltstack`（`rt_sigpending` **T2c 已交**、`rt_sigsuspend` **T2e 已交**） | **T3**：`sigaltstack` 是 glibc 启动路径上的常见项 |
 
 > 分桶是**排期工具**，不是判据。判据永远是 §2 那四条。
 
@@ -90,6 +90,7 @@ COVERAGE-GATE OK (82 个模块)
 | L2 自研 `ld-ark.so`（`ARKRTOS_USE_DYNLOAD`） | 2×`PASS` + `exit 105`，坏夹具 `exit 127` | `tools/dynlink_gate.py` |
 | L2 真 musl 1.2.5 动态（LA64，自建工具链） | `hello from musl loongarch64` + 全段装载读数 | `docs/真实Linux动态链接-范围与分期.md` §P4 |
 | 号表批 T1：12 个常用号 | `clock_getres`/`getgroups`/`getrlimit`/`setrlimit`/`getppid`/`getgid`/`getegid`/`sysinfo`/`prlimit64`/`membarrier`/`statx`/`clock_getres64`；宿主 **1108 checks / 0 failed**（LA64 布局）+ **124 / 0**（ARM 32 位布局） | `kernelsrc/tests/test_linux_abi_host.c`、`tools/coverage_gate.py` |
+| 号表批 T2e：`flock` / `ppoll` / `ppoll_time64` / `rt_sigsuspend` | `flock`（按**打开文件描述**记账：`dup` 共用一把、先关不放、最后一个关才放；两把 `SH` 兼容；`LOCK_NB` 冲突 `-EAGAIN`；表 6 格满 `-ENOLCK`；管道/控制台 `-EINVAL`）、`ppoll`/`ppoll_time64`（复用 `pselect6` 的登记表与截止时刻，`pollfd` 逐格 8 字节；`POLLHUP`/`POLLERR` 不受 `events` 约束；**临时信号掩码** `lx_ss_arm`/`lx_ss_restore` 六条退出路径全复原）、`rt_sigsuspend`（换掩码→等一个未屏蔽信号→`-EINTR` 前复原旧掩码；无任务身份 `-ENOSYS`）；宿主 **1361 / 0**（LA64）、**1411 / 0**（FORCE64）、**1469 / 0**（filemap）、**1717 / 0**（futex）、**1564 / 0**（select，阻塞/重放/EINTR 全在这档）、**1923 / 0**（socket）、**1478 / 0**（sched）、**1411 / 0**（sigio）、**124 / 0**（ARM 32 位）；行覆盖并集 **97.68%**（基线 97.60%）；号表 **136/327 = 41.59%**；欠账：`flock` 的 `-EINTR` 与记录锁跨槽冲突在宿主原理不可达（留 QEMU fork 档，本批未跑） | `kernelsrc/src/arkrtos_linux_abi.c`、`kernelsrc/tests/test_linux_abi_host.c` |
 | 号表批 T2d：7 个 time64 / 两个同族入口 | `clock_gettime64`/`clock_nanosleep64`/`utimensat_time64`/`pselect6_time64`/`futex64`（time64 宽度由 `lx_tspec_read`/`lx_ts_write` 的 layout 参数按号铺开，判据是「同一块内存、两个号、两个不同结果」的差分读数）、`execveat`（含 `AT_EMPTY_PATH`）、`copy_file_range`（只读卷 `-EROFS`，`len==0` 回 0，不写回偏移）；宿主 **1319 checks / 0 failed**（LA64 布局）、**1369 / 0**（FORCE64）、**1427 / 0**（filemap）、**1675 / 0**（futex）、**1464 / 0**（select）、**1823 / 0**（socket）、**124 / 0**（ARM 32 位）；行覆盖 **97.62%**（基线 97.60%）；号表 **132/327 = 40.37%** | `kernelsrc/src/arkrtos_linux_abi.c`、`kernelsrc/tests/test_linux_abi_host.c` |
 | 号表批 T2c：9 个内务/数据号 | `sync`/`syncfs`/`sync_file_range`/`readahead`/`fadvise64`/`fallocate`/`mincore`/`rt_sigpending`/`renameat2`；判据是「只读卷 + 无 swap + 无 RTC」下的真实答复（fallocate 一律 `-EROFS`、mincore 逐页报在核、rt_sigpending = pending ∩ blocked）；宿主 **1280 checks / 0 failed**（LA64 布局）、**1330 / 0**（FORCE64）、**124 / 0**（ARM 32 位）；行覆盖 **97.66%**（基线 97.60%）；号表 **125/327 = 38.23%** | `kernelsrc/tests/test_linux_abi_host.c`、`tools/coverage_gate.py` |
 | 号表批 T2b：5 个命名空间级号 | `getcwd`/`chdir`/`fchdir`/`readlinkat`/`openat2`；引入 per-proc 当前目录与统一相对路径归一（`.`/`..`/越界 `-ENAMETOOLONG`）；`openat` 因此支持相对路径；宿主 **1240 checks / 0 failed**（LA64 布局）、**1290 / 0**（FORCE64）、**124 / 0**（ARM 32 位）；行覆盖 **97.63%**（基线 97.60%）；号表 **116/327 = 35.47%** | 同上 |
@@ -120,7 +121,7 @@ COVERAGE-GATE OK (82 个模块)
 - T2d 已交：`execveat`、`copy_file_range`、`clock_gettime64`/`clock_nanosleep64`/
   `utimensat_time64`/`pselect6_time64`/`futex64`（time64 宽度按号走，改由
   `lx_tspec_read`/`lx_ts_write` 的 layout 参数统一铺开）。
-- 留 T2e：`flock`、`ppoll`、`ppoll_time64`、`rt_sigsuspend`；
+- T2e 已交：`flock`、`ppoll`、`ppoll_time64`、`rt_sigsuspend`（读数见 §4；`flock` 的 `-EINTR` 与记录锁跨槽冲突留 QEMU fork 档）；
   `symlinkat`/`linkat`/`mknodat` 因 VFS 无对应对象（无 symlink、硬链接、
   设备节点）明确不做，在“明确不支持”表里登记，不假装成功。
 
@@ -131,10 +132,10 @@ COVERAGE-GATE OK (82 个模块)
 
 - `epoll_create1`/`epoll_ctl`/`epoll_wait`/`epoll_pwait`（就绪语义按现有
   `select` 的轮询登记来实现，不假装有回调）、`eventfd2`、`signalfd4`、
-  `inotify_init1`/`inotify_add_watch`/`inotify_rm_watch`、`ppoll`。
+  `inotify_init1`/`inotify_add_watch`/`inotify_rm_watch`。
 - 网络：`sendmsg`/`recvmsg`（含 `MSG_*` 里已有语义的子集）、`socketpair`
   （`AF_UNIX` 环回）、`sendmmsg`/`recvmmsg`。
-- 信号：`sigaltstack`、`rt_sigpending`、`rt_sigsuspend`、`rt_sigtimedwait`。
+- 信号：`sigaltstack`、`rt_sigtimedwait`、`rt_sigqueueinfo`。
 - 内存：`mremap`（同窗口内搬移 + `MREMAP_MAYMOVE` 的最小语义）、
   `mlock`/`munlock`/`mlockall`/`munlockall`（本内核全是常驻 → 记"钉住"成功）、
   `mincore`（按窗口内是否映射回答）、`memfd_create`（匿名内存 + fd 的最小档）。
