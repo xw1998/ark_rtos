@@ -17,7 +17,7 @@ OBJCOPY   := $(TOOLCHAIN)/$(CROSS)objcopy$(EXT)
 OBJDUMP   := $(TOOLCHAIN)/$(CROSS)objdump$(EXT)
 SIZE      := $(TOOLCHAIN)/$(CROSS)size$(EXT)
 
-QEMU      ?= D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-loongarch64.exe
+QEMU      ?= D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-loongarch64.exe
 
 # -mstrict-align：LA64 的普通 ld/st 要求自然对齐。内核与 VFS/littlefs 里
 # 有 u8 后面跟 u16/u32 的结构（例如 ark_ramfs_dir），GCC 默认会把相邻的

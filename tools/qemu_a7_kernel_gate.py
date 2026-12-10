@@ -62,8 +62,8 @@ d_tick 越界、B 唤醒次数不够，四种坏法都必须判 FAIL。
 用法
 ----
     py -3 tools/qemu_a7_kernel_gate.py
-    py -3 tools/qemu_a7_kernel_gate.py --qemu "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-arm.exe"
-    py -3 tools/qemu_a7_kernel_gate.py --toolchain "D:/env/tools/gnu_gcc/arm_gcc/bin" --keep
+    py -3 tools/qemu_a7_kernel_gate.py --qemu "D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-arm.exe"
+    py -3 tools/qemu_a7_kernel_gate.py --toolchain "D:/AItools/msys2/msys64/ucrt64/bin" --keep
 
 退出码 0 = 全过；1 = 缺工具链、编译失败、读数不符、自检没抓住坏日志。
 缺工具链或 QEMU 一律 FAIL，不跳过 —— 跳过会把「没验」写成「通过」。
@@ -92,9 +92,9 @@ PRIV_BUILD_REL = "build/qemu_imx6ull_ark_priv"
 PRIV_ELF_REL = PRIV_BUILD_REL + "/ark_imx6ull_kernel.elf"
 IRQ_ELF_REL = "build/qemu_imx6ull_ark_irq/ark_imx6ull_kernel.elf"
 
-DEFAULT_ARMGCC = "D:/env/tools/gnu_gcc/arm_gcc/bin"
+DEFAULT_ARMGCC = "D:/AItools/msys2/msys64/ucrt64/bin"
 QEMU_CANDIDATES = (
-    "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-arm.exe",
+    "D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-arm.exe",
     "C:/Program Files/qemu/qemu-system-arm.exe",
 )
 

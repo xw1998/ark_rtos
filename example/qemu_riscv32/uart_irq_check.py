@@ -39,7 +39,7 @@ ELF = os.path.join(BUILD, "ark_qemu_rv32.elf")
 
 QEMU = os.environ.get(
     "QEMU_RV32",
-    r"D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-riscv32.exe",
+    r"D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-riscv32.exe",
 )
 def _free_port():
     """先把端口抢一下再放掉。

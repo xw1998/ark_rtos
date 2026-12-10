@@ -288,7 +288,7 @@ def check_qemu():
         bad("qemu", "读不到 ARKRTOS_QEMU_UART_BASE")
         return
     want = "uart=0x%08x" % int(m.group(1), 16)
-    qemu = r"D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-loongarch64.exe"
+    qemu = r"D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-loongarch64.exe"
     # -kernel 只吃相对名：仓库路径含非 ASCII 字符，QEMU 在该参数上用窄字符
     # API 打开绝对路径会直接失败（linux_abi_gate 同一个坑）。
     build_dir = os.path.join(ROOT, "build", "qemu_loongarch64")

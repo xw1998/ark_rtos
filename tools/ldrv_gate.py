@@ -55,8 +55,8 @@ QEMU 串口逐行对账（5 路 GPIO 探测 + 负向探测 + gpiolib 读数 + �
 用法
 ----
     py -3 tools/ldrv_gate.py
-    py -3 tools/ldrv_gate.py --qemu "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-arm.exe"
-    py -3 tools/ldrv_gate.py --toolchain "D:/env/tools/gnu_gcc/arm_gcc/bin" --keep
+    py -3 tools/ldrv_gate.py --qemu "D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-arm.exe"
+    py -3 tools/ldrv_gate.py --toolchain "D:/AItools/msys2/msys64/ucrt64/bin" --keep
 
 退出码 0 = 全过；1 = 缺工具链 / 编译失败 / 关档漏符号 / 宿主用例失败 /
 读数不符 / 自检没抓住坏日志。缺工具链一律 FAIL，不跳过。
@@ -126,9 +126,9 @@ HOST_CFLAGS = [
     "-Wall", "-Wextra", "-Werror", "-Wno-missing-field-initializers",
 ]
 
-DEFAULT_ARMGCC = "D:/env/tools/gnu_gcc/arm_gcc/bin"
+DEFAULT_ARMGCC = "D:/AItools/msys2/msys64/ucrt64/bin"
 QEMU_CANDIDATES = (
-    "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-arm.exe",
+    "D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-arm.exe",
     "C:/Program Files/qemu/qemu-system-arm.exe",
 )
 GCC_FALLBACKS = [

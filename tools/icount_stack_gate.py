@@ -94,7 +94,7 @@ TIER_FLAGS = [
 ]
 
 QEMU_CANDIDATES = [
-    "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-loongarch64.exe",
+    "D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-loongarch64.exe",
     "qemu-system-loongarch64",
 ]
 

@@ -16,7 +16,7 @@ OBJCOPY   := $(TOOLCHAIN)/$(CROSS)objcopy$(EXT)
 OBJDUMP   := $(TOOLCHAIN)/$(CROSS)objdump$(EXT)
 SIZE      := $(TOOLCHAIN)/$(CROSS)size$(EXT)
 
-QEMU      ?= D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-riscv32.exe
+QEMU      ?= D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-riscv32.exe
 
 # Zicsr / Zifencei 必须显式声明：mdk_trace 的 rdtime（csrr time）与 port 里的 CSR 访问都
 # 属于 Zicsr 扩展、port 的 fence.i 属于 Zifencei，规范里它们都不属于基础 I。

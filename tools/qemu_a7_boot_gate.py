@@ -38,7 +38,7 @@ FAIL。没有这一段，判定写松了（比如只 grep `IMX6ULL-BOOT OK`）�
 用法
 ----
     py -3 tools/qemu_a7_boot_gate.py
-    py -3 tools/qemu_a7_boot_gate.py --qemu "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-arm.exe"
+    py -3 tools/qemu_a7_boot_gate.py --qemu "D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-arm.exe"
     py -3 tools/qemu_a7_boot_gate.py --keep
 
 退出码 0 = 全过；1 = 缺工具链、编译失败、读数不符、自检没抓住坏日志。
@@ -65,9 +65,9 @@ SOURCES = (
     os.path.join(SRC_DIR, "start.S"),
 )
 
-DEFAULT_ARMGCC = "D:/env/tools/gnu_gcc/arm_gcc/bin"
+DEFAULT_ARMGCC = "D:/AItools/msys2/msys64/ucrt64/bin"
 QEMU_CANDIDATES = (
-    "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-arm.exe",
+    "D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-arm.exe",
     "C:/Program Files/qemu/qemu-system-arm.exe",
 )
 

@@ -7,7 +7,7 @@
 # 约束：工具链没有 libc，全程 -nostdlib；只链接 -lgcc（整数除法等助手）。
 # 浮点：-mfloat-abi=soft，与板级 ARKRTOS_USE_FPU = 0 一致。
 
-TOOLCHAIN ?= D:/env/tools/gnu_gcc/arm_gcc/bin
+TOOLCHAIN ?= D:/AItools/msys2/msys64/ucrt64/bin
 CROSS     ?= arm-none-eabi-
 EXT       ?= .exe
 CC        := $(TOOLCHAIN)/$(CROSS)gcc$(EXT)
@@ -15,7 +15,7 @@ OBJCOPY   := $(TOOLCHAIN)/$(CROSS)objcopy$(EXT)
 OBJDUMP   := $(TOOLCHAIN)/$(CROSS)objdump$(EXT)
 SIZE      := $(TOOLCHAIN)/$(CROSS)size$(EXT)
 
-QEMU      ?= D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-arm.exe
+QEMU      ?= D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-arm.exe
 
 # CMSIS 核心头（core_cm4.h / cmsis_gcc.h）。取仓库里已有的 STM32F427 工程
 # 那份，避免再复制一份进仓库。

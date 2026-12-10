@@ -20,9 +20,9 @@ So this line is positioned as **execution-level checking of the port layer**, no
 ### 2.1 QEMU
 
 - Version **QEMU 9.2.3** (MSYS2 mingw-w64 build).
-- Path `D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-riscv32.exe` (same directory holds `qemu-system-loongarch64.exe`).
+- Path `D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-riscv32.exe` (same directory holds `qemu-system-loongarch64.exe`).
 - Source: Tsinghua MSYS2 mirror package `mingw-w64-x86_64-qemu-9.2.3-2-any.pkg.tar.zst`, about 163 dependency packages unpacked, 136+ DLLs in `bin/` at the end.
-- **LA32 uses a separate binary**: neither stock QEMU 9.2.3 nor upstream ships `qemu-system-loongarch32`. Since 2026-12-02 this machine has a self-built copy (MSYS2 + mingw64 build of the Loongson-education LA32 fork) installed at `D:/env/tools/qemu/la32/mingw64/bin/`, living alongside the 9.2.3 tree; build steps are in §6.1.4.
+- **LA32 uses a separate binary**: neither stock QEMU 9.2.3 nor upstream ships `qemu-system-loongarch32`. Since 2026-12-02 this machine has a self-built copy (MSYS2 + mingw64 build of the Loongson-education LA32 fork) installed at `D:/AItools/qemu/la32/mingw64/bin/`, living alongside the 9.2.3 tree; build steps are in §6.1.4.
 
 Two pitfalls while filling dependencies (you will hit them again on another machine):
 
@@ -3687,7 +3687,7 @@ mingw64 toolchain in MSYS2 compiles it natively (a real PE, not a cross build).
    - `hw/loongarch/la32_soc.c`: `setenv(...)` -> `g_setenv(..., TRUE)` (no `setenv` on Windows);
    - `hw/loongarch/la32_soc.c`, `main_cpu_reset()`: the non-BIOS branch now sets `CSR_DMW[0]=0; CSR_DMW[1]=0; CSR_CRMD=0x8` (DA=1 / PG=0, direct address translation) instead of `CRMD=0xb0` (paging). A bare-metal image is linked at physical addresses, so the old value faulted on the very first fetch at `0x00200000` (`Page invalid exception for fetch`). DA mode matches real LA32 MCU fetch semantics.
 4. `./configure --target-list=loongarch32-softmmu --disable-werror --disable-docs --disable-tools --disable-gtk --disable-sdl --disable-vnc --disable-capstone --disable-slirp --disable-guest-agent --disable-opengl --extra-cflags="-Wno-error=implicit-function-declaration -Wno-error=incompatible-pointer-types -Wno-error=int-conversion -Wno-error=return-mismatch -Wno-error=declaration-missing-parameter-type"`, then `ninja -j8 qemu-system-loongarch32.exe` (the `.exe` suffix is required). The five `-Wno-error` flags are needed because GCC 16 promotes those diagnostics to errors while 6.2-era code relies on the old lenient behaviour.
-5. Copy the 26-DLL dependency closure (found with recursive `objdump -p | grep "DLL Name"`) next to the exe; otherwise it exits 127 with no output. Installed at `D:/env/tools/qemu/la32/mingw64/bin/` (not committed).
+5. Copy the 26-DLL dependency closure (found with recursive `objdump -p | grep "DLL Name"`) next to the exe; otherwise it exits 127 with no output. Installed at `D:/AItools/qemu/la32/mingw64/bin/` (not committed).
 6. `make -f example/qemu_loongarch32/Makefile run` calls `tools/la32_run.py` instead of writing shell logic into the recipe: MinGW make 3.82 truncates a single-line recipe containing CJK full-width brackets/`§` and `| && { } >` when it hands it to `sh -c` (`unexpected EOF while looking for matching '"'`), while the same text runs fine under `sh` directly.
 
 Input caveat: the ns16550a model has no FIFO, so commands must be sent one character per 0.1 s, with `\n` as the line terminator.
@@ -3964,7 +3964,7 @@ The monitor session (§5.9) is typed by hand over telnet.
 
 `make -f example/qemu_loongarch32/Makefile run` starts `qemu -M ls3a5k32` with the serial on
 stdio (via `tools/la32_run.py`, see §6.1.4-6). The carrier lives at
-`D:/env/tools/qemu/la32/mingw64/bin/qemu-system-loongarch32.exe` (not committed).
+`D:/AItools/qemu/la32/mingw64/bin/qemu-system-loongarch32.exe` (not committed).
 
 A flag change now forces a full rebuild by itself: the Makefile stores
 `cksum(CFLAGS|INCLUDES)` in `$(BUILD)/.cflags.stamp` and rewrites the stamp whenever the
@@ -3987,7 +3987,7 @@ Windows quirk: file locks during parallel builds surface as `Invalid argument`.
 make -f example/qemu_mps2_an386/Makefile -j4
 
 cd build/qemu_mps2_an386
-"D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-arm.exe" \
+"D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-arm.exe" \
   -M mps2-an386 -cpu cortex-m4 -nographic \
   -kernel ark_qemu_m4.elf -serial file:out.txt
 ```
@@ -5838,7 +5838,7 @@ which machines can *this Windows box* start today, and what does it cost to run 
 ### 11.1 Local measurement: what QEMU 9.2.3 can start
 
 ```bash
-$ ls D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-*.exe | wc -l
+$ ls D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-*.exe | wc -l
 58
 $ qemu-system-arm.exe -M help
 lm3s6965evb / lm3s811evb   Stellaris boards (Cortex-M3)
@@ -6071,7 +6071,7 @@ ambiguous between "port is wrong" and "carrier is wrong".
 | Does it work here? | **Yes** — same machine, `cortex-a7` CPU present | `qemu-system-arm -M help` and `-cpu help` both match |
 
 So this round introduces no Ubuntu VM and copies no QEMU binary: it uses the
-QEMU 9.2.3 already on this machine (`D:/env/tools/qemu/qemu9/mingw64/bin`).
+QEMU 9.2.3 already on this machine (`D:/AItools/msys2/msys64/ucrt64/bin`).
 The unified local layout and launchers (`bin/ark-qemu-selfcheck.sh`,
 `bin/ark-qemu-arm-imx6ull.sh`, `bin/ark-qemu-loongarch64.sh`) are documented in
 that directory's `README.md`; that is a **host toolchain fact**, not repo content.

@@ -72,7 +72,7 @@ MUSL_CANDIDATES = [
 ZIG_CANDIDATES = [
     os.environ.get("ZIG") or "",
     "D:/AItools/zig/ziglang/zig.exe",
-    "D:/env/tools/zig-x86_64-windows-0.15.1/zig.exe",
+    "D:/AItools/zig/ziglang/zig.exe",
     "zig",
 ]
 

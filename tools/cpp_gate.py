@@ -91,7 +91,7 @@ HOST_CC_FALLBACKS = [
     r"C:\mingw64\bin\gcc.exe",
 ]
 QEMU_CANDIDATES = (
-    "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-loongarch64.exe",
+    "D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-loongarch64.exe",
 )
 
 LA64_ARCH = ["-march=loongarch64", "-mabi=lp64d", "-mstrict-align"]
@@ -110,7 +110,7 @@ RV32_FALLBACKS = [
     "D:/Artchip/luban-lite-master/toolchain/bin/riscv64-unknown-elf-gcc.exe",
 ]
 RV32_QEMU_CANDIDATES = (
-    "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-riscv32.exe",
+    "D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-riscv32.exe",
 )
 RV32_ARCH = ["-march=rv32imac", "-mabi=ilp32", "-mcmodel=medany", "-mno-relax"]
 # 与 example/qemu_riscv32/Makefile 的 INCLUDES 同源（本条只编 arkrtos_cpp.c，
@@ -961,7 +961,7 @@ def main():
     ap.add_argument("--rv32", default=None,
                     help="RISC-V gcc（默认 D:/Artchip/.../riscv64-unknown-elf-gcc）")
     ap.add_argument("--qemu-rv32", default=None,
-                    help="qemu-system-riscv32（默认 D:/env/tools/qemu/...）")
+                    help="qemu-system-riscv32（默认 D:/AItools/msys2/msys64/ucrt64/bin/...）")
     ap.add_argument("--armcc", default=None,
                     help="ARM Compiler 5（默认 D:/Keil_v5/ARM/ARMCC/bin/armcc.exe）")
     ap.add_argument("--fromelf", default=None,

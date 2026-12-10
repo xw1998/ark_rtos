@@ -52,8 +52,8 @@ port 的每一处都容易「看起来没崩、其实翻译错了」：
 用法
 ----
     py -3 tools/qemu_a7_paging_gate.py
-    py -3 tools/qemu_a7_paging_gate.py --qemu "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-arm.exe"
-    py -3 tools/qemu_a7_paging_gate.py --toolchain "D:/env/tools/gnu_gcc/arm_gcc/bin" --keep
+    py -3 tools/qemu_a7_paging_gate.py --qemu "D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-arm.exe"
+    py -3 tools/qemu_a7_paging_gate.py --toolchain "D:/AItools/msys2/msys64/ucrt64/bin" --keep
 
 退出码 0 = 全过；1 = 缺工具链、编译失败、读数不符、自检没抓住坏日志。
 缺工具链或 QEMU 一律 FAIL，不跳过 —— 跳过会把「没验」写成「通过」。
@@ -78,9 +78,9 @@ BOARD_HDR = os.path.join("board", "imx6ull_100ask", "arkrtos_board_config.h")
 PAGE_BYTES = 4096           # A7PG_PAGE_SIZE
 PAIR_BYTES = 2 * PAGE_BYTES # 一对 = ROM 页 + RAM 页
 
-DEFAULT_ARMGCC = "D:/env/tools/gnu_gcc/arm_gcc/bin"
+DEFAULT_ARMGCC = "D:/AItools/msys2/msys64/ucrt64/bin"
 QEMU_CANDIDATES = (
-    "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-arm.exe",
+    "D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-arm.exe",
     "C:/Program Files/qemu/qemu-system-arm.exe",
 )
 

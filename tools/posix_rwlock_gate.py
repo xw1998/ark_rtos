@@ -63,7 +63,7 @@ POSIX_IMPL = os.path.join("kernelsrc", "sdk", "posix", "arkrtos_posix.c")
 
 QEMU = os.environ.get(
     "QEMU_LA64",
-    r"D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-loongarch64.exe",
+    r"D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-loongarch64.exe",
 )
 
 # 与夹具里的 RWDEMO_* 同一个口径；改夹具要同步改这里（反之亦然）。

@@ -71,7 +71,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, ".."))
 
-QEMU_DIR = os.environ.get("QEMU_DIR", r"D:/env/tools/qemu/qemu9/mingw64/bin")
+QEMU_DIR = os.environ.get("QEMU_DIR", r"D:/AItools/msys2/msys64/ucrt64/bin")
 
 TARGETS = {
     "loongarch64": {

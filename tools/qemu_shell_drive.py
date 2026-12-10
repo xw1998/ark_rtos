@@ -37,13 +37,13 @@ import sys
 import time
 
 QEMU_FALLBACKS = [
-    "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-loongarch64.exe",
+    "D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-loongarch64.exe",
 ]
 
 # 多架构：同一套「TCP 串口 + 敲回车」的驱动手法对每个 qemu-system-* 都成立，
 # 差别只在机器名、CPU 型号与是否需要 -bios none。缺省仍是 loongarch64，
 # 所以不带 --arch 的老命令行逐字不变。
-_QEMU_BIN = "D:/env/tools/qemu/qemu9/mingw64/bin/"
+_QEMU_BIN = "D:/AItools/msys2/msys64/ucrt64/bin/"
 ARCH_QEMU = {
     "loongarch64": QEMU_FALLBACKS,
     "riscv32": [_QEMU_BIN + "qemu-system-riscv32.exe"],

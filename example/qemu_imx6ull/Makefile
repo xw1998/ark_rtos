@@ -8,14 +8,14 @@
 # 它存在的意义是「把平台 bug 和调度 bug 分开」，读数见
 # docs/QEMU模拟器移植与验证.md §15。
 
-TOOLCHAIN ?= D:/env/tools/gnu_gcc/arm_gcc/bin
+TOOLCHAIN ?= D:/AItools/msys2/msys64/ucrt64/bin
 CROSS     ?= arm-none-eabi-
 EXT       ?= .exe
 CC        := $(TOOLCHAIN)/$(CROSS)gcc$(EXT)
 OBJDUMP   := $(TOOLCHAIN)/$(CROSS)objdump$(EXT)
 SIZE      := $(TOOLCHAIN)/$(CROSS)size$(EXT)
 
-QEMU      ?= D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-arm.exe
+QEMU      ?= D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-arm.exe
 
 # cortex-a7 + ARM 状态（A-profile；不是 thumb 不是 mthumb）
 ARCH_FLAGS := -mcpu=cortex-a7 -marm -mfloat-abi=soft

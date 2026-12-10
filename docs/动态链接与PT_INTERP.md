@@ -298,7 +298,7 @@ make -f example/qemu_loongarch64/Makefile \
      EXTRA_CFLAGS="-DARKRTOS_USE_DYNLOAD=1" -j8
 # 2) 跑（-kernel 只吃相对名：仓库路径含非 ASCII，绝对路径 QEMU 打不开）
 cd build/qemu_loongarch64
-timeout 90 "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-loongarch64.exe" \
+timeout 90 "D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-loongarch64.exe" \
         -m 512M -kernel ark_qemu_la64.elf -serial stdio -display none
 # 3) 一条命令做完上面所有判据（含关档符号、夹具形状、日志判读与自检）
 cd "/d/工作/git_project/ark rtos"

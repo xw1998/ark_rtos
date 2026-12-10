@@ -68,7 +68,7 @@ MAIN_C = os.path.join(ROOT, "example", "qemu_loongarch32", "main.c")
 QEMU_CANDIDATES = [
     os.environ.get("ARKRTOS_LA32_QEMU", ""),
     "D:/AItools/qemu/la32/mingw64/bin/qemu-system-loongarch32.exe",
-    "D:/env/tools/qemu/la32/mingw64/bin/qemu-system-loongarch32.exe",
+    "D:/AItools/qemu/la32/mingw64/bin/qemu-system-loongarch32.exe",
     "qemu-system-loongarch32",
 ]
 GCC_CANDIDATES = [

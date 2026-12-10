@@ -357,13 +357,13 @@ against "it starts":
 # LA64 (paging backend, iso=2)
 make -f example/qemu_loongarch64/Makefile -j8
 cd build/qemu_loongarch64 && (sleep 6; printf 'utest\n'; sleep 22) | \
-  timeout 36 "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-loongarch64.exe" \
+  timeout 36 "D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-loongarch64.exe" \
   -machine virt -kernel ark_qemu_la64.elf -nographic
 
 # RV32 (default, MPU backend, iso=1)
 make -f example/qemu_riscv32/Makefile -j8
 cd build/qemu_riscv32 && (sleep 6; printf 'utest\n'; sleep 14) | \
-  timeout 24 "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-riscv32.exe" \
+  timeout 24 "D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-riscv32.exe" \
   -machine virt -cpu rv32 -bios none -kernel ark_qemu_rv32.elf -nographic
 
 # Gate: default 0 / LA64 builds with it on / RV32 must be refused / both-on must be refused

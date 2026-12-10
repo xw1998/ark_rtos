@@ -52,7 +52,7 @@ ELF = os.path.join(BUILD, "ark_qemu_la64.elf")
 
 QEMU = os.environ.get(
     "QEMU_LA64",
-    r"D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-loongarch64.exe",
+    r"D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-loongarch64.exe",
 )
 
 

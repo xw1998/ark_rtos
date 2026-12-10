@@ -16,9 +16,9 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 KEEP=0
 [ "${1:-}" = "--keep" ] && KEEP=1
 
-GCC=${ARM_GCC:-/d/env/tools/gnu_gcc/arm_gcc/bin/arm-none-eabi-gcc.exe}
-QEMU=${QEMU_ARM:-/d/env/tools/qemu/qemu9/mingw64/bin/qemu-system-arm.exe}
-[ -x "$QEMU" ] || QEMU=/d/env/tools/qemu/qemu32/qemu-system-arm.exe
+GCC=${ARM_GCC:-/d/AItools/msys2/msys64/ucrt64/bin/arm-none-eabi-gcc.exe}
+QEMU=${QEMU_ARM:-/d/AItools/msys2/msys64/ucrt64/bin/qemu-system-arm.exe}
+[ -x "$QEMU" ] || QEMU=/d/AItools/msys2/msys64/ucrt64/bin/qemu-system-arm.exe
 TIMEOUT_SEC=${TIMEOUT_SEC:-8}
 
 missing=0

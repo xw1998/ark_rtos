@@ -31,7 +31,7 @@ FAIL。没有这一段，解析器写松了（比如把 `>=5` 写成 `>=0`）也
 用法
 ----
     py -3 tools/qemu_m4_gate.py
-    py -3 tools/qemu_m4_gate.py --qemu "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-arm.exe"
+    py -3 tools/qemu_m4_gate.py --qemu "D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-arm.exe"
     py -3 tools/qemu_m4_gate.py --no-build        # 只跑已有的 ELF
 
 退出码 0 = 全过；1 = 编译失败 / 镜像头不对 / 读数不自洽 / 自检没抓住坏日志。
@@ -53,9 +53,9 @@ MAKEFILE = "example/qemu_mps2_an386/Makefile"
 BUILD_DIR = os.path.join(ROOT, "build", "qemu_mps2_an386")
 ELF = os.path.join(BUILD_DIR, "ark_qemu_m4.elf")
 
-DEFAULT_ARMGCC = "D:/env/tools/gnu_gcc/arm_gcc/bin"
+DEFAULT_ARMGCC = "D:/AItools/msys2/msys64/ucrt64/bin"
 QEMU_CANDIDATES = (
-    "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-arm.exe",
+    "D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-arm.exe",
     "C:/Program Files/qemu/qemu-system-arm.exe",
 )
 

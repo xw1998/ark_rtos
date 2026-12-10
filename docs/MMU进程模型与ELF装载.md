@@ -355,7 +355,7 @@ ls -l build/qemu_loongarch64/ark_qemu_la64.elf
 #    hello.elf 是靠 elf_blob.py 变成数组编进镜像、由演示任务写进 ramfs 的）
 python - <<'PY'
 import subprocess, time
-qemu = r"D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-loongarch64.exe"
+qemu = r"D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-loongarch64.exe"
 p = subprocess.Popen([qemu, "-machine", "virt", "-kernel",
                       "build/qemu_loongarch64/ark_qemu_la64.elf", "-nographic"],
                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)

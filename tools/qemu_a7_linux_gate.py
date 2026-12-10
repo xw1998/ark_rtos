@@ -60,8 +60,8 @@ Linux 系统调用 → 退出码回收」这条整链路跑通。这一档（`LX
 用法
 ----
     py -3 tools/qemu_a7_linux_gate.py
-    py -3 tools/qemu_a7_linux_gate.py --qemu "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-arm.exe"
-    py -3 tools/qemu_a7_linux_gate.py --toolchain "D:/env/tools/gnu_gcc/arm_gcc/bin" --keep
+    py -3 tools/qemu_a7_linux_gate.py --qemu "D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-arm.exe"
+    py -3 tools/qemu_a7_linux_gate.py --toolchain "D:/AItools/msys2/msys64/ucrt64/bin" --keep
 
 退出码 0 = 全过；1 = 缺工具链、编译失败、读数不符、自检没抓住坏日志。
 缺工具链或 QEMU 一律 FAIL，不跳过 —— 跳过会把「没验」写成「通过」。
@@ -103,9 +103,9 @@ ELX_FIRST_INSN = 0xE92D40F0
 # 4 KB 小页的 page-size 编码（A7PG 里 PS_4K）。
 PS_4K = 0x0C
 
-DEFAULT_ARMGCC = "D:/env/tools/gnu_gcc/arm_gcc/bin"
+DEFAULT_ARMGCC = "D:/AItools/msys2/msys64/ucrt64/bin"
 QEMU_CANDIDATES = (
-    "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-arm.exe",
+    "D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-arm.exe",
     "C:/Program Files/qemu/qemu-system-arm.exe",
 )
 

@@ -13,7 +13,7 @@
 # 无关（前者是字符串/内存函数替代，后者是「本档明确不支持」的失败桩），
 # 复制第三份只会让「改了其中一份」变成三处对齐的老问题。
 
-TOOLCHAIN ?= D:/env/tools/gnu_gcc/arm_gcc/bin
+TOOLCHAIN ?= D:/AItools/msys2/msys64/ucrt64/bin
 CROSS     ?= arm-none-eabi-
 EXT       ?= .exe
 CC        := $(TOOLCHAIN)/$(CROSS)gcc$(EXT)
@@ -21,7 +21,7 @@ OBJCOPY   := $(TOOLCHAIN)/$(CROSS)objcopy$(EXT)
 OBJDUMP   := $(TOOLCHAIN)/$(CROSS)objdump$(EXT)
 SIZE      := $(TOOLCHAIN)/$(CROSS)size$(EXT)
 
-QEMU      ?= D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-arm.exe
+QEMU      ?= D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-arm.exe
 
 # cortex-a7 + ARM 状态（A-profile；不是 thumb 不是 mthumb）
 ARCH_FLAGS := -mcpu=cortex-a7 -marm -mfloat-abi=soft

@@ -17,7 +17,7 @@
 # `run` 的载体从哪来：上游 QEMU 没有 loongarch32 系统模拟器（9.2.3 只有
 # qemu-system-loongarch64），但 gitee 上的 la32r-QEMU 分支提供 `ls3a5k32` 机器。
 # 本机用 MSYS2 + mingw64 工具链把它编成 Windows 版，放在
-# `D:/env/tools/qemu/la32/mingw64/bin/`（二进制不入库）。门禁
+# `D:/AItools/qemu/la32/mingw64/bin/`（二进制不入库）。门禁
 # `tools/la32_mcu_gate.py` 用同一份载体跑六组读数，所以「跑得起来」不是靠手工
 # 命令维持的。
 #

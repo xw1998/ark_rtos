@@ -25,13 +25,13 @@
 ### 2.1 QEMU
 
 - 版本：**QEMU 9.2.3**（MSYS2 mingw-w64 构建）
-- 路径：`D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-riscv32.exe`
+- 路径：`D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-riscv32.exe`
   （同目录另有 `qemu-system-loongarch64.exe`）
 - 安装来源：清华 MSYS2 镜像的 `mingw-w64-x86_64-qemu-9.2.3-2-any.pkg.tar.zst`，
   解压后补齐约 163 个依赖包，最终 `bin/` 下 136+ 个 DLL。
 - **LA32 用的是另一个二进制**：公版 QEMU 9.2.3 与上游都没有
   `qemu-system-loongarch32`。2026-12-02 起本机自建了一份（MSYS2 + mingw64 编
-  龙芯教育的 LA32 分支），装在 `D:/env/tools/qemu/la32/mingw64/bin/`，
+  龙芯教育的 LA32 分支），装在 `D:/AItools/qemu/la32/mingw64/bin/`，
   与本节的 9.2.3 目录并存、互不影响；构建步骤见 §6.1.4。
 
 补齐依赖时踩到的两个坑（换机器复现时会再遇到）：
@@ -332,7 +332,7 @@ SVC 通路另用 `arkrtos_get_time_ms()` 每轮自检：把它返回的毫秒与
 
 ```bash
 cd build/qemu_riscv32
-"D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-riscv32.exe" \
+"D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-riscv32.exe" \
   -machine virt -cpu rv32 -bios none -kernel ark_qemu_rv32.elf \
   -nographic -serial file:out.txt
 ```
@@ -920,7 +920,7 @@ make -f example/qemu_loongarch64/Makefile run
 
 ```bash
 cd build/qemu_loongarch64
-"D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-loongarch64.exe" \
+"D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-loongarch64.exe" \
   -M virt -m 128M -nographic -display none \
   -serial file:outfinal.txt -kernel ark_qemu_la64.elf
 ```
@@ -6730,7 +6730,7 @@ PROP 跳 `fdt_pad4(len)` 并查越界、BEGIN_NODE 查 `MAX_DEPTH + 1`——全�
 make -f example/qemu_loongarch64/Makefile clean
 EXTRA_CFLAGS="-DARKRTOS_USE_LSX=1" make -f example/qemu_loongarch64/Makefile -j8
 cd build/qemu_loongarch64
-timeout 20 "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-loongarch64.exe" \
+timeout 20 "D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-loongarch64.exe" \
     -machine virt -kernel ark_qemu_la64.elf -nographic -monitor none -serial file:out.txt
 ```
 
@@ -6951,9 +6951,9 @@ Linux 机）。
 五条命令，原样输出（2026-11-17）：
 
 ```bash
-$ ls D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-*.exe | wc -l
+$ ls D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-*.exe | wc -l
 58                       # 含 loongarch64 / riscv32 / riscv64，无 loongarch32
-$ cat D:/env/tools/qemu/qemu32/VERSION
+$ cat D:/AItools/msys2/msys64/ucrt64/bin/VERSION
 3.0.0                    # 老版本，整目录 13 个 exe 全是 arm/mips/riscv，无 loongarch
 $ find D:/env -name "qemu-system-loongarch32*"
                          # 空
@@ -7108,7 +7108,7 @@ pcre2、ffi、iconv、ncursesw6、bz2、zstd、gcc_s_seh 等）。用递归
 固定位置（**二进制不入库**）：
 
 ```
-D:/env/tools/qemu/la32/mingw64/bin/qemu-system-loongarch32.exe   # + 26 个 DLL
+D:/AItools/qemu/la32/mingw64/bin/qemu-system-loongarch32.exe   # + 26 个 DLL
 ```
 
 `-M help` 里有 `ls3a5k32`，`-cpu help` 里有 `la32-loongarch-cpu`。
@@ -7129,7 +7129,7 @@ Windows 版 GNU make（MinGW 3.82）把含中文全角括号/`§`、带 `| && { 
 整行 recipe 交给 `sh -c` 时会截断引号（`unexpected EOF while looking for
 matching '"'`），同一段命令用 sh 单独执行却完全正常。放到 Python 里既绕开
 这个坑，也让「载体在哪、怎么调」只有一处定义（候选表
-`D:/env/tools/qemu/la32/mingw64/bin/…` → `qemu-system-loongarch32`）。
+`D:/AItools/qemu/la32/mingw64/bin/…` → `qemu-system-loongarch32`）。
 
 **输入侧的一个坑**：该 16550 模型没开 FIFO，快发会丢字节。实测只值守
 **0.1 s 一个字符**才不丢；行结束用 `\n`（`\r` 不被接受）。门禁按这个节奏发命令。
@@ -7412,7 +7412,7 @@ return lo;
 
 1. 检查 ELF 是否存在，不存在就提示先 `make`；
 2. 按候选表找 `qemu-system-loongarch32`：
-   `D:/env/tools/qemu/la32/mingw64/bin/qemu-system-loongarch32.exe` →
+   `D:/AItools/qemu/la32/mingw64/bin/qemu-system-loongarch32.exe` →
    PATH 上的 `qemu-system-loongarch32`；也接受 `make … run QEMU=<path>` 覆盖；
 3. 找不到就**明确报错并给构建入口**（指到 §6.1.4），不假装跑起来；
 4. 找到就 `exec` `-M ls3a5k32 -m 128M -kernel <elf> -display none -serial stdio`。
@@ -7621,7 +7621,7 @@ python example/qemu_loongarch64/shell_check.py  # 双向 shell 端到端检查�
 
 ```bash
 cd build/qemu_loongarch64
-"D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-loongarch64.exe" \
+"D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-loongarch64.exe" \
   -M virt -m 128M -nographic -display none \
   -serial file:out.txt -monitor telnet:127.0.0.1:4567,server,nowait \
   -kernel ark_qemu_la64.elf
@@ -7639,7 +7639,7 @@ make -f example/qemu_loongarch32/Makefile size
 make -f example/qemu_loongarch32/Makefile run   # 起 qemu -M ls3a5k32，串口到 stdio，见 §6.6
 ```
 
-载体在 `D:/env/tools/qemu/la32/mingw64/bin/qemu-system-loongarch32.exe`（不入库，
+载体在 `D:/AItools/qemu/la32/mingw64/bin/qemu-system-loongarch32.exe`（不入库，
 构建方法见 §6.1.4）；一条命令复验全部读数用 `py -3 tools/la32_mcu_gate.py`。
 
 期望体积（全功能档 + `.ctors` + libc 补件 + 五项取证开关 + 签名/遗言/心跳，
@@ -7672,7 +7672,7 @@ make -f example/qemu_mps2_an386/Makefile -j4
 make -f example/qemu_mps2_an386/Makefile size
 
 cd build/qemu_mps2_an386
-"D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-arm.exe" \
+"D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-arm.exe" \
   -M mps2-an386 -cpu cortex-m4 -nographic \
   -kernel ark_qemu_m4.elf -serial file:out.txt
 ```
@@ -8119,12 +8119,12 @@ tick=21018 d_tick=1000` 等），日志里没有第二个核的任何痕迹。**
 
 ```bash
 cd build/qemu_riscv32 && (sleep 6; printf 'utest\n'; sleep 20) | timeout 34 \
-  "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-riscv32.exe" \
+  "D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-riscv32.exe" \
   -machine virt -cpu rv32 -smp 2 -bios none -kernel ark_qemu_rv32.elf -nographic
 # 期望：两路启动打印交错 -> [Ark RTOS] FATAL -> halted（exit 124）
 
 cd build/qemu_loongarch64 && (sleep 6; printf 'utest\n'; sleep 20) | timeout 34 \
-  "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-loongarch64.exe" \
+  "D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-loongarch64.exe" \
   -machine virt -smp 2 -nographic -kernel ark_qemu_la64.elf
 # 期望：与单核完全一致的 13/13 通过（次核未参与，不代表 SMP 可用）
 ```
@@ -8428,7 +8428,7 @@ make -f example/qemu_loongarch64/Makefile BUILD=build/qemu_la64_smp \
 运行（必须 `-nographic`，否则 `-serial file:` 与 `-D` 会莫名失败，见 §9.6.9 附注）：
 
 ```bash
-timeout 25 "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-loongarch64.exe" \
+timeout 25 "D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-loongarch64.exe" \
   -M virt -m 128M -smp 2 -nographic -display none \
   -serial file:build/_smp_run9.txt -kernel build/qemu_la64_smp/ark_qemu_la64.elf
 ```
@@ -10087,9 +10087,9 @@ LoongArch 的 `CRMD` 位序是 `PLV[1:0]`（bit0/1）、**`IE`（bit2）**、`DA
 ### 11.1 本机实测：QEMU 9.2.3 能开什么
 
 ```bash
-$ ls D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-*.exe | wc -l
+$ ls D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-*.exe | wc -l
 58
-$ D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-arm.exe -M help
+$ D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-arm.exe -M help
 lm3s6965evb          Stellaris LM3S6965EVB (Cortex-M3)
 lm3s811evb           Stellaris LM3S811EVB (Cortex-M3)
 microbit             BBC micro:bit (Cortex-M0)
@@ -10456,7 +10456,7 @@ pcap 四类帧 / 无网卡档必须失败 / 十种坏日志坏 pcap 变异自检
 | 本机能不能用 | **能**，同一机型 + `cortex-a7` CPU 都有 | `qemu-system-arm -M help \| grep mcimx6ul-evk`、`-cpu help \| grep cortex-a7` 均命中 |
 
 于是本轮不引入 Ubuntu 虚拟机，也**不复制任何 QEMU 二进制**：直接在本机已有的
-QEMU 9.2.3（`D:/env/tools/qemu/qemu9/mingw64/bin`）上起 `mcimx6ul-evk`。
+QEMU 9.2.3（`D:/AItools/msys2/msys64/ucrt64/bin`）上起 `mcimx6ul-evk`。
 
 本机 QEMU 目录的统一布局与入口脚本（`bin/ark-qemu-selfcheck.sh`、
 `bin/ark-qemu-arm-imx6ull.sh`、`bin/ark-qemu-loongarch64.sh`）记在该目录的

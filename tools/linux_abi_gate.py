@@ -88,7 +88,7 @@ RV32_FALLBACKS = [
     "D:/Artchip/luban-lite-master/toolchain/bin/riscv64-unknown-elf-gcc.exe",
 ]
 QEMU_CANDIDATES = (
-    "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-loongarch64.exe",
+    "D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-loongarch64.exe",
 )
 
 LA64_ARCH = ["-march=loongarch64", "-mabi=lp64d", "-mstrict-align"]

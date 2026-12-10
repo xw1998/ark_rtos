@@ -356,7 +356,7 @@ ls -l build/qemu_loongarch64/ark_qemu_la64.elf
 #    by the demo task)
 python - <<'PY'
 import subprocess, time
-qemu = r"D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-loongarch64.exe"
+qemu = r"D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-loongarch64.exe"
 p = subprocess.Popen([qemu, "-machine", "virt", "-kernel",
                       "build/qemu_loongarch64/ark_qemu_la64.elf", "-nographic"],
                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)

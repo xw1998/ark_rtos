@@ -28,8 +28,8 @@ bash tools/imx6ul_probe/probe.sh          # 编→跑→判，构建目录跑完
 bash tools/imx6ul_probe/probe.sh --keep   # 保留构建目录（看反汇编时用）
 ```
 
-环境变量覆盖：`ARM_GCC`（默认 `D:/env/tools/gnu_gcc/arm_gcc/bin/arm-none-eabi-gcc.exe`）、
-`QEMU_ARM`（默认 `D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-arm.exe`，缺则回退 qemu32）、
+环境变量覆盖：`ARM_GCC`（默认 `D:/AItools/msys2/msys64/ucrt64/bin/arm-none-eabi-gcc.exe`）、
+`QEMU_ARM`（默认 `D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-arm.exe`，缺则回退 qemu32）、
 `TIMEOUT_SEC`（默认 8 秒）。
 
 退出码：`0` PASS / `1` FAIL / `2` 环境缺件（SKIP，会打印缺什么）。

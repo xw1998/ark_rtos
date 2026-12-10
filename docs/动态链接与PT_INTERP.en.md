@@ -182,7 +182,7 @@ Not supported (do not read this as "Linux binaries run now"):
 ```bash
 make -f example/qemu_loongarch64/Makefile EXTRA_CFLAGS="-DARKRTOS_USE_DYNLOAD=1" -j8
 cd build/qemu_loongarch64 && timeout 90 \
-  "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-loongarch64.exe" \
+  "D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-loongarch64.exe" \
   -m 512M -kernel ark_qemu_la64.elf -serial stdio -display none
 py -3 tools/dynlink_gate.py     # runs every check above and restores the default build
 ```
