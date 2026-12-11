@@ -8767,6 +8767,562 @@ static int32 lx_writev_sock(int32 me, void *p_ctx, int32 fd,
     return total;
 }
 
+/* ------------------------------ sendmsg(2) / recvmsg(2)
+ *
+ * 只认 AF_INET（与本层其它 socket 号同一条边界）。两条如实边界：
+ *   - 控制消息：sendmsg 带非空 control **一律** -EOPNOTSUPP（本层不生成
+ *     SCM_RIGHTS/SCM_CREDENTIALS，也不会假装把它们丢掉再报成功）；recvmsg
+ *     的 control 缓冲不报错，只是回「没有控制数据」。
+ *   - 单条消息必须先拼成一段连续内核缓冲才能交给 net —— net 服务的接口只有
+ *     「地址 + 长度」，没有 scatter/gather。缓冲是内核静态的 LX_MSG_BUF_MAX
+ *     一块，超过它就是 -EMSGSIZE（Linux 对 UDP 也这么答）。阻塞重放会从用户
+ *     iovec 重新拼一遍，所以这块不必按任务分片。
+ */
+#define LX_MSG_IOV_MAX              (16u)   /* 一条消息最多 16 段（UIO_MAXIOV 的缩小档） */
+#define LX_MSG_BUF_MAX              (2048u)
+
+static uint8 s_msg_buf[LX_MSG_BUF_MAX];
+
+/* 定义在下面的时钟段（本段的 recvmmsg 只借它读一个 timespec）。 */
+static int32 lx_tspec_read(unsigned long ua, uint8 layout, long long *p_sec,
+                           long long *p_nsec);
+
+/* msghdr 的两种布局。ILP32：name/namelen/iov/iovlen/control/controllen/flags
+ * 顺序紧凑排开共 28 字节；LP64：namelen 与 flags 后面各带 4 字节对齐填充，
+ * 共 56 字节。两套偏移都在宿主机上被断言过（FORCE32/FORCE64 两档）。 */
+#if (LX_ABI_ILP32 == 1)
+#define LX_MSG_OFF_NAMELEN          (4u)
+#define LX_MSG_OFF_IOV              (8u)
+#define LX_MSG_OFF_IOVLEN           (12u)
+#define LX_MSG_OFF_CONTROL          (16u)
+#define LX_MSG_OFF_CONTROLLEN       (20u)
+#define LX_MSG_OFF_FLAGS            (24u)
+#define LX_MSG_SIZE                 (28u)
+#define LX_MMSG_STRIDE              (32u)   /* mmsghdr = msghdr + u32 msg_len */
+#define LX_MMSG_OFF_LEN             (28u)
+#else
+#define LX_MSG_OFF_NAMELEN          (8u)
+#define LX_MSG_OFF_IOV              (16u)
+#define LX_MSG_OFF_IOVLEN           (24u)
+#define LX_MSG_OFF_CONTROL          (32u)
+#define LX_MSG_OFF_CONTROLLEN       (40u)
+#define LX_MSG_OFF_FLAGS            (48u)
+#define LX_MSG_SIZE                 (56u)
+#define LX_MMSG_STRIDE              (64u)
+#define LX_MMSG_OFF_LEN             (56u)
+#endif
+
+typedef struct
+{
+    unsigned long name;
+    unsigned long namelen;
+    unsigned long iov;
+    unsigned long iovlen;
+    unsigned long control;
+    unsigned long controllen;
+    uint32        flags;
+} lx_msg_t;
+
+/* 从用户表取一个「指针宽度」的整数。失败 -1（调用方翻成 -EFAULT）。 */
+static int32 lx_ulong_get(unsigned long ua, unsigned long *p_val)
+{
+    if(arkrtos_copy_from_user(p_val, (const void *)ua,
+                              (uint32)sizeof(unsigned long)) != 0)
+    {
+        return -1;
+    }
+    return 0;
+}
+
+static int32 lx_msg_read(unsigned long umsg, lx_msg_t *p)
+{
+    uint32 w32 = 0u;
+
+    if(lx_ulong_get(umsg, &p->name) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    if(arkrtos_copy_from_user(&w32, (const void *)(umsg + LX_MSG_OFF_NAMELEN), 4u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    p->namelen = (unsigned long)w32;
+    if(lx_ulong_get(umsg + LX_MSG_OFF_IOV, &p->iov) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    if(lx_ulong_get(umsg + LX_MSG_OFF_IOVLEN, &p->iovlen) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    if(lx_ulong_get(umsg + LX_MSG_OFF_CONTROL, &p->control) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    if(lx_ulong_get(umsg + LX_MSG_OFF_CONTROLLEN, &p->controllen) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    if(arkrtos_copy_from_user(&w32, (const void *)(umsg + LX_MSG_OFF_FLAGS), 4u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    p->flags = w32;
+    return 0;
+}
+
+/* iovec 段数上限与总长度：只累加，不碰数据（recvmsg 先量后收）。 */
+static int32 lx_msg_sum(lx_msg_t *p, uint32 *p_total)
+{
+    uint32 i;
+    uint32 off = 0u;
+
+    if(p->iovlen > (unsigned long)LX_MSG_IOV_MAX)
+    {
+        return -LX_EINVAL;
+    }
+    for(i = 0u; i < (uint32)p->iovlen; i++)
+    {
+        unsigned long base = 0ul;
+        unsigned long len  = 0ul;
+
+        if(lx_iov_get(p->iov, i, &base, &len) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        (void)base;
+        if((len > 0x7FFFFFFFul) || ((off + (uint32)len) > LX_MSG_BUF_MAX))
+        {
+            return -LX_EMSGSIZE;
+        }
+        off += (uint32)len;
+    }
+    *p_total = off;
+    return 0;
+}
+
+/* 把 iovec 里的数据拼进 s_msg_buf（send 用）。 */
+static int32 lx_msg_gather(lx_msg_t *p, uint32 total)
+{
+    uint32 i;
+    uint32 off = 0u;
+
+    for(i = 0u; (i < (uint32)p->iovlen) && (off < total); i++)
+    {
+        unsigned long base = 0ul;
+        unsigned long len  = 0ul;
+
+        if(lx_iov_get(p->iov, i, &base, &len) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        if(len > (unsigned long)(total - off))
+        {
+            len = (unsigned long)(total - off);
+        }
+        if((len != 0ul) &&
+           (arkrtos_copy_from_user(s_msg_buf + off, (const void *)base,
+                                   (uint32)len) != 0))
+        {
+            return -LX_EFAULT;
+        }
+        off += (uint32)len;
+    }
+    return 0;
+}
+
+/* 把 s_msg_buf 前 n 字节散回 iovec（recv 用）。前面 lx_msg_sum 已经逐段取过
+ * 地址，这里不会失败；真失败也只是少拷一段，返回值仍是 net 给的字节数。 */
+static void lx_msg_scatter(lx_msg_t *p, uint32 n)
+{
+    uint32 i;
+    uint32 off = 0u;
+
+    for(i = 0u; (i < (uint32)p->iovlen) && (off < n); i++)
+    {
+        unsigned long base = 0ul;
+        unsigned long len  = 0ul;
+
+        (void)lx_iov_get(p->iov, i, &base, &len);
+        if(len > (unsigned long)(n - off))
+        {
+            len = (unsigned long)(n - off);
+        }
+        if(len != 0ul)
+        {
+            (void)arkrtos_copy_to_user((void *)base, s_msg_buf + off, (uint32)len);
+        }
+        off += (uint32)len;
+    }
+}
+
+/* Linux sockaddr_in 铺回用户表并写 namelen=16；namelen 缓冲按调用方给的
+ * 容量截断（Linux 也只在 namelen 里写实际长度，缓冲本身不动）。 */
+static int32 lx_msg_addr_out(unsigned long ua, unsigned long ulenp,
+                             uint32 ip, uint32 port)
+{
+    uint8  sa[16];
+    uint32 len = 16u;
+    uint32 cap;
+    uint32 i;
+    uint32 n;
+
+    if(arkrtos_copy_from_user(&cap, (const void *)ulenp, 4u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    for(i = 0u; i < 16u; i++)
+    {
+        sa[i] = 0u;
+    }
+    sa[0] = (uint8)((uint32)LX_AF_INET & 0xFFu);
+    sa[1] = (uint8)(((uint32)LX_AF_INET >> 8) & 0xFFu);
+    sa[2] = (uint8)((port >> 8) & 0xFFu);
+    sa[3] = (uint8)(port & 0xFFu);
+    sa[4] = (uint8)((ip >> 24) & 0xFFu);
+    sa[5] = (uint8)((ip >> 16) & 0xFFu);
+    sa[6] = (uint8)((ip >> 8) & 0xFFu);
+    sa[7] = (uint8)(ip & 0xFFu);
+    n = (cap < 16u) ? cap : 16u;
+    if((ua != 0ul) && (n != 0u) &&
+       (arkrtos_copy_to_user((void *)ua, sa, n) != 0))
+    {
+        return -LX_EFAULT;
+    }
+    if(arkrtos_copy_to_user((void *)ulenp, &len, 4u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    return 0;
+}
+
+static int32 lx_sendmsg_core(void *p_ctx, int32 me, int32 fd, unsigned long umsg,
+                             uint32 flags, uint32 may_block)
+{
+    lx_msg_t m;
+    uint32 total = 0u;
+    uint32 ip = 0u;
+    uint32 port = 0u;
+    int32  idx;
+    int32  has_to;
+    int32  rc;
+    int32  res = 0;
+
+    idx = lx_sock_idx(fd);
+    if(idx < 0)
+    {
+        return idx;
+    }
+    rc = lx_msg_read(umsg, &m);
+    if(rc < 0)
+    {
+        return rc;
+    }
+    if((m.control != 0ul) && (m.controllen != 0ul))
+    {
+        return -LX_EOPNOTSUPP;      /* 不生成控制消息，也不假装丢掉 */
+    }
+    has_to = ((m.name != 0ul) && (m.namelen != 0ul)) ? 1 : 0;
+    if(has_to != 0)
+    {
+        rc = lx_sock_addr_in(m.name, (uint32)m.namelen, &ip, &port);
+        if(rc < 0)
+        {
+            return rc;
+        }
+    }
+    rc = lx_msg_sum(&m, &total);
+    if(rc < 0)
+    {
+        return rc;
+    }
+    if(total == 0u)
+    {
+        return 0;                   /* 零字节 send：Linux 直接回 0 */
+    }
+    rc = lx_msg_gather(&m, total);
+    if(rc < 0)
+    {
+        return rc;
+    }
+    if(has_to != 0)
+    {
+        rc = lx_sock_submit(p_ctx, me, ARKRTOS_NET_SUB_SENDTO,
+                            (uint32)s_fd[idx].net,
+                            (uint32)(arkrtos_uptr_t)s_msg_buf, total, ip, port,
+                            &res);
+    }
+    else
+    {
+        rc = lx_sock_submit(p_ctx, me, ARKRTOS_NET_SUB_SEND,
+                            (uint32)s_fd[idx].net,
+                            (uint32)(arkrtos_uptr_t)s_msg_buf, total, 0u, 0u,
+                            &res);
+    }
+    if(rc == -LX_EAGAIN)
+    {
+        if(((flags & LX_MSG_DONTWAIT) != 0u) ||
+           ((s_fd[idx].sflags & LX_SOCKF_NONBLOCK) != 0u) || (may_block == 0u))
+        {
+            return rc;
+        }
+        return lx_sock_replay(p_ctx, me);
+    }
+    return (rc == 0) ? res : rc;
+}
+
+static int32 lx_recvmsg_core(void *p_ctx, int32 me, int32 fd, unsigned long umsg,
+                             uint32 flags, uint32 may_block)
+{
+    lx_msg_t m;
+    uint32 total = 0u;
+    uint32 want;
+    uint32 ip = 0u;
+    uint32 port = 0u;
+    int32  idx;
+    int32  has_from;
+    int32  rc;
+    int32  res = 0;
+
+    idx = lx_sock_idx(fd);
+    if(idx < 0)
+    {
+        return idx;
+    }
+    rc = lx_msg_read(umsg, &m);
+    if(rc < 0)
+    {
+        return rc;
+    }
+    rc = lx_msg_sum(&m, &total);
+    if(rc < 0)
+    {
+        return rc;
+    }
+    if(total == 0u)
+    {
+        return 0;
+    }
+    want = (total > LX_MSG_BUF_MAX) ? LX_MSG_BUF_MAX : total;
+    has_from = ((m.name != 0ul) && (m.namelen != 0ul)) ? 1 : 0;
+    if(has_from != 0)
+    {
+        /* 来源地址/端口直接落在用户给的 sockaddr 缓冲里（ip 在 +4、port 在 +0），
+         * 与 getsockname/getpeername 走的同一条路：net 服务是裸指针写，内核栈
+         * 地址在板子上不属于可校验的用户范围。namelen 的截断由后面的
+         * lx_msg_addr_out 按调用方给的容量做（net 只会写这 8 字节）。 */
+        rc = lx_sock_submit(p_ctx, me, ARKRTOS_NET_SUB_RECVFROM,
+                            (uint32)s_fd[idx].net,
+                            (uint32)(arkrtos_uptr_t)s_msg_buf, want,
+                            (uint32)(arkrtos_uptr_t)(m.name + 4ul),
+                            (uint32)(arkrtos_uptr_t)m.name, &res);
+    }
+    else
+    {
+        rc = lx_sock_submit(p_ctx, me, ARKRTOS_NET_SUB_RECV,
+                            (uint32)s_fd[idx].net,
+                            (uint32)(arkrtos_uptr_t)s_msg_buf, want, 0u, 0u,
+                            &res);
+    }
+    if(rc == -LX_EAGAIN)
+    {
+        if(((flags & LX_MSG_DONTWAIT) != 0u) ||
+           ((s_fd[idx].sflags & LX_SOCKF_NONBLOCK) != 0u) || (may_block == 0u))
+        {
+            return rc;
+        }
+        return lx_sock_replay(p_ctx, me);
+    }
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(res > 0)
+    {
+        lx_msg_scatter(&m, (uint32)res);
+    }
+    if(has_from != 0)
+    {
+        rc = lx_sock_addr_fetch(m.name, &ip, &port);
+        if(rc < 0)
+        {
+            return rc;
+        }
+        rc = lx_msg_addr_out(m.name, umsg + LX_MSG_OFF_NAMELEN, ip, port);
+        if(rc < 0)
+        {
+            return rc;
+        }
+    }
+    /* msg_flags 回写：本层不产生控制消息，也不做 MSG_TRUNC 判定，一律写 0
+     * （Linux 同样会把这一格覆盖掉，程序侧读到的是本次调用的事实）。 */
+    {
+        uint32 zero = 0u;
+
+        (void)arkrtos_copy_to_user((void *)(umsg + LX_MSG_OFF_FLAGS), &zero, 4u);
+    }
+    return res;
+}
+
+/* sendmsg(211) / recvmsg(212) */
+static int32 lx_sendmsg(void *p_ctx)
+{
+    int32  me;
+    uint32 r[6];
+    int32  rc;
+
+    me = lx_sock_me_ok();
+    if(me < 0)
+    {
+        return -LX_ENOSYS;
+    }
+    lx_sock_load(me, p_ctx, r);
+    rc = lx_sendmsg_core(p_ctx, me, (int32)r[0], (unsigned long)r[1], r[2], 1u);
+    return rc;
+}
+
+static int32 lx_recvmsg(void *p_ctx)
+{
+    int32  me;
+    uint32 r[6];
+    int32  rc;
+
+    me = lx_sock_me_ok();
+    if(me < 0)
+    {
+        return -LX_ENOSYS;
+    }
+    lx_sock_load(me, p_ctx, r);
+    rc = lx_recvmsg_core(p_ctx, me, (int32)r[0], (unsigned long)r[1], r[2], 1u);
+    return rc;
+}
+
+/* sendmmsg(269)：逐条发，遇到错误就停；已发条数照常返回（Linux 同）。
+ * msg_len 逐条写回实际发出的字节数。 */
+static int32 lx_sendmmsg(void *p_ctx)
+{
+    int32  me;
+    uint32 r[6];
+    uint32 i;
+    int32  rc;
+    int32  sent = 0;
+    uint32 n;
+
+    me = lx_sock_me_ok();
+    if(me < 0)
+    {
+        return -LX_ENOSYS;
+    }
+    lx_sock_load(me, p_ctx, r);
+    if(r[2] == 0u)
+    {
+        return 0;
+    }
+    if(r[2] > 0x400u)
+    {
+        return -LX_EINVAL;
+    }
+    for(i = 0u; i < r[2]; i++)
+    {
+        unsigned long umsg = (unsigned long)r[1] + ((unsigned long)i * LX_MMSG_STRIDE);
+
+        /* 第一条允许阻塞重放；后续一旦没有数据就收手。 */
+        rc = lx_sendmsg_core(p_ctx, me, (int32)r[0], umsg, r[3],
+                             (i == 0u) ? 1u : 0u);
+        if(rc == LX_RET_RETRY)
+        {
+            return rc;
+        }
+        if(rc < 0)
+        {
+            return (sent > 0) ? sent : rc;
+        }
+        n = (uint32)rc;
+        if(arkrtos_copy_to_user((void *)(umsg + LX_MMSG_OFF_LEN), &n, 4u) != 0)
+        {
+            return (sent > 0) ? sent : -LX_EFAULT;
+        }
+        sent++;
+    }
+    return sent;
+}
+
+/* recvmmsg(243) / recvmmsg_time64(417)：timeout 只接受 NULL 或零值——
+ * 本层没有「等到超时就收手」的截止时刻，非零超时如实 -ENOSYS，不假装。 */
+static int32 lx_recvmmsg(void *p_ctx, uint32 layout)
+{
+    int32  me;
+    uint32 r[6];
+    uint32 i;
+    int32  rc;
+    int32  got = 0;
+    uint32 n;
+    unsigned long to = 0ul;
+
+    me = lx_sock_me_ok();
+    if(me < 0)
+    {
+        return -LX_ENOSYS;
+    }
+    lx_sock_load(me, p_ctx, r);
+    to = (unsigned long)r[4];
+    if(to != 0ul)
+    {
+        long long ts_sec  = 0ll;
+        long long ts_nsec = 0ll;
+        int32     trc = lx_tspec_read(to,
+                                      /* 0 = LX_TS_NATIVE，2 = LX_TS_W64（定义见时钟段） */
+                                      (layout != 0u) ? (uint8)2u : (uint8)0u,
+                                      &ts_sec, &ts_nsec);
+
+        if(trc < 0)
+        {
+            return trc;
+        }
+        if((ts_sec != 0ll) || (ts_nsec != 0ll))
+        {
+            return -LX_ENOSYS;      /* 非零超时：本层不做截止时刻 */
+        }
+    }
+    if(r[2] == 0u)
+    {
+        return 0;
+    }
+    if(r[2] > 0x400u)
+    {
+        return -LX_EINVAL;
+    }
+    for(i = 0u; i < r[2]; i++)
+    {
+        unsigned long umsg = (unsigned long)r[1] + ((unsigned long)i * LX_MMSG_STRIDE);
+
+        rc = lx_recvmsg_core(p_ctx, me, (int32)r[0], umsg, r[3],
+                             (i == 0u) ? 1u : 0u);
+        if(rc == LX_RET_RETRY)
+        {
+            return rc;
+        }
+        if(rc < 0)
+        {
+            return (got > 0) ? got : rc;
+        }
+        n = (uint32)rc;
+        if(arkrtos_copy_to_user((void *)(umsg + LX_MMSG_OFF_LEN), &n, 4u) != 0)
+        {
+            return (got > 0) ? got : -LX_EFAULT;
+        }
+        got++;
+        /* 只有「这条没收到任何字节」才收手（流式 socket 的 EOF / 队列空）。
+         * MSG_DONTWAIT 表示「不要等」，不是「只收一条」：Linux 对 DONTWAIT
+         * 的 recvmmsg 仍会一直收到 vlen 或收到 EAGAIN 为止。 */
+        if(rc == 0)
+        {
+            break;
+        }
+    }
+    return got;
+}
+
 #endif /* ARKRTOS_USE_LINUX_SOCKET */
 
 static int32 lx_readv(void *p_ctx)
@@ -19900,8 +20456,6 @@ static const lx_unsup_t s_lx_unsup[] =
     {  196u, -LX_ENOSYS },   /* shmat */
     {  197u, -LX_ENOSYS },   /* shmdt */
     {  199u, -LX_ENOSYS },   /* socketpair */
-    {  211u, -LX_ENOSYS },   /* sendmsg */
-    {  212u, -LX_ENOSYS },   /* recvmsg */
     {  217u, -LX_ENOSYS },   /* add_key */
     {  218u, -LX_ENOSYS },   /* request_key */
     {  219u, -LX_ENOSYS },   /* keyctl */
@@ -19912,14 +20466,12 @@ static const lx_unsup_t s_lx_unsup[] =
     {  238u, -LX_ENOSYS },   /* migrate_pages */
     {  239u, -LX_ENOSYS },   /* move_pages */
     {  241u, -LX_ENOSYS },   /* perf_event_open */
-    {  243u, -LX_ENOSYS },   /* recvmmsg */
     {  244u, -LX_ENOSYS },   /* arch_specific_syscall */
     {  262u, -LX_ENOSYS },   /* fanotify_init */
     {  263u, -LX_ENOSYS },   /* fanotify_mark */
     {  264u, -LX_ENOSYS },   /* name_to_handle_at */
     {  265u, -LX_ENOSYS },   /* open_by_handle_at */
     {  266u, -LX_ENOSYS },   /* clock_adjtime */
-    {  269u, -LX_ENOSYS },   /* sendmmsg */
     {  272u, -LX_ENOSYS },   /* kcmp */
     {  277u, -LX_ENOSYS },   /* seccomp */
     {  280u, -LX_ENOSYS },   /* bpf */
@@ -19930,7 +20482,6 @@ static const lx_unsup_t s_lx_unsup[] =
     {  292u, -LX_ENOSYS },   /* io_pgetevents */
     {  405u, -LX_ENOSYS },   /* clock_adjtime64 */
     {  416u, -LX_ENOSYS },   /* io_pgetevents_time64 */
-    {  417u, -LX_ENOSYS },   /* recvmmsg_time64 */
     {  418u, -LX_ENOSYS },   /* mq_timedsend_time64 */
     {  419u, -LX_ENOSYS },   /* mq_timedreceive_time64 */
     {  420u, -LX_ENOSYS },   /* semtimedop_time64 */
@@ -20349,6 +20900,21 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         break;
     case LX_SYS_SHUTDOWN:
         rc = lx_shutdown(p_svc_ctx);
+        break;
+    case LX_SYS_SENDMSG:
+        rc = lx_sendmsg(p_svc_ctx);
+        break;
+    case LX_SYS_RECVMSG:
+        rc = lx_recvmsg(p_svc_ctx);
+        break;
+    case LX_SYS_SENDMMSG:
+        rc = lx_sendmmsg(p_svc_ctx);
+        break;
+    case LX_SYS_RECVMMSG:
+        rc = lx_recvmmsg(p_svc_ctx, 0u);
+        break;
+    case LX_SYS_RECVMMSG_TIME64:
+        rc = lx_recvmmsg(p_svc_ctx, 1u);
         break;
     #endif
     #if (ARKRTOS_USE_LINUX_SCHED == 1)

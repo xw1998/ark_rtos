@@ -375,6 +375,11 @@ int main(void)
 #define T_NR_SETSOCKOPT     (208u)
 #define T_NR_GETSOCKOPT     (209u)
 #define T_NR_SHUTDOWN       (210u)
+#define T_NR_SENDMSG        (211u)
+#define T_NR_RECVMSG        (212u)
+#define T_NR_RECVMMSG       (243u)
+#define T_NR_SENDMMSG       (269u)
+#define T_NR_RECVMMSG_TIME64 (417u)
 #define T_NR_ACCEPT4        (242u)
 #endif
 
@@ -8893,6 +8898,472 @@ static void t_socket(t_ctx *c)
     g_restart_rc = -1;
     g_block_calls = 0;
 }
+
+/* ===================== sendmsg 族（T5）=====================
+ * msghdr 的两套布局与 linux_abi.c 的 LX_MSG_* 同源，判据同样是 T_ABI_ILP32。
+ * 这里显式铺 4 字节的 namelen/controllen：内核侧就是按 4 字节读的（Linux
+ * 的 msg_namelen/msg_controllen 是 socklen_t/size_t，ILP32 上都是 4）。 */
+#define T_MSG_A_OFF         (0x2D00u)   /* 单条 msghdr */
+#define T_MMSG_A_OFF        (0x2E00u)   /* mmsghdr[2] */
+#define T_SEC2_OFF          (0x2F00u)   /* recvmmsg 的 timespec */
+#if (T_ABI_ILP32 == 1)
+#define T_MSG_OFF_NAMELEN   (4u)
+#define T_MSG_OFF_IOV       (8u)
+#define T_MSG_OFF_IOVLEN    (12u)
+#define T_MSG_OFF_CONTROL   (16u)
+#define T_MSG_OFF_CONTROLLEN (20u)
+#define T_MSG_OFF_FLAGS     (24u)
+#define T_MMSG_STRIDE       (32u)
+#define T_MMSG_OFF_LEN      (28u)
+#else
+#define T_MSG_OFF_NAMELEN   (8u)
+#define T_MSG_OFF_IOV       (16u)
+#define T_MSG_OFF_IOVLEN    (24u)
+#define T_MSG_OFF_CONTROL   (32u)
+#define T_MSG_OFF_CONTROLLEN (40u)
+#define T_MSG_OFF_FLAGS     (48u)
+#define T_MMSG_STRIDE       (64u)
+#define T_MMSG_OFF_LEN      (56u)
+#endif
+
+/* 指针宽度的字段按目标 ABI 铺（LP64 档高 4 字节必须是 0）。 */
+static void msg_field_put(uint32 off, unsigned long v)
+{
+#if (T_ABI_ILP32 == 1)
+    u_put32(off, (uint32)v);
+#else
+    u_put64(off, (unsigned long long)v);
+#endif
+}
+
+static void msg_build(uint32 base, unsigned long name, unsigned long namelen,
+                      unsigned long iov, unsigned long iovlen,
+                      unsigned long control, unsigned long controllen,
+                      uint32 flags)
+{
+    msg_field_put(base, name);
+    u_put32(base + T_MSG_OFF_NAMELEN, (uint32)namelen);
+    msg_field_put(base + T_MSG_OFF_IOV, iov);
+    msg_field_put(base + T_MSG_OFF_IOVLEN, iovlen);
+    msg_field_put(base + T_MSG_OFF_CONTROL, control);
+    msg_field_put(base + T_MSG_OFF_CONTROLLEN, controllen);
+    u_put32(base + T_MSG_OFF_FLAGS, flags);
+}
+
+static void t_sendmsg(t_ctx *c)
+{
+    unsigned long iop    = u_ptr(T_IO_OFF);
+    unsigned long iov    = u_ptr(T_IOV_OFF);
+    unsigned long sa     = u_ptr(T_SA_OFF);
+    unsigned long umsg   = u_ptr(T_MSG_A_OFF);
+    unsigned long umsg2  = u_ptr(T_MMSG_A_OFF);
+    unsigned long badmsg = u_ptr((uint32)U_SIZE + 0x1000u);
+    uint32 fds[2];
+    uint8  buf[8];
+    int32  r;
+
+    fresh(c);
+    net_reset();
+    g_restart_rc  = 0;
+    g_block_calls = 0;
+    g_net_handle  = 61;
+    r = sock_run(c, T_NR_SOCKET, T_AF_INET, T_SOCK_STREAM, 0UL, 0UL, 0UL, 0UL);
+    ck(r == 3, "sendmsg 前置：socket = fd 3");
+    net_reset();
+
+    /* ---- fd / msghdr 参数校验：一条都不能发到 net 去 ---- */
+    t_iov_set(0u, iop, 2u);
+    msg_build(T_MSG_A_OFF, 0UL, 0UL, iov, 1UL, 0UL, 0UL, 0u);
+    (void)call(c, T_NR_SENDMSG, 99UL, umsg, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "sendmsg 未打开的 fd 回 -EBADF");
+    (void)call(c, T_NR_PIPE2, u_ptr(T_PIPE_OFF), 0UL, 0UL, 0UL);
+    u_get(T_PIPE_OFF, fds, 8u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], umsg, 0UL, 0UL);
+    ck_ret(c, -T_ENOTSOCK, "sendmsg 一个管道 fd 回 -ENOTSOCK");
+    (void)call(c, T_NR_SENDMSG, 3UL, badmsg, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "msghdr 落在用户窗口外回 -EFAULT");
+
+    msg_build(T_MSG_A_OFF, 0UL, 0UL, iov, 1UL, iop, 4UL, 0u);
+    (void)call(c, T_NR_SENDMSG, 3UL, umsg, 0UL, 0UL);
+    ck_ret(c, -T_EOPNOTSUPP, "带控制消息的 sendmsg 如实回 -EOPNOTSUPP");
+
+    msg_build(T_MSG_A_OFF, 0UL, 0UL, iov, 17UL, 0UL, 0UL, 0u);
+    (void)call(c, T_NR_SENDMSG, 3UL, umsg, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "iovec 段数超过 16 回 -EINVAL");
+
+    t_iov_set(0u, iop, 2049u);
+    msg_build(T_MSG_A_OFF, 0UL, 0UL, iov, 1UL, 0UL, 0UL, 0u);
+    (void)call(c, T_NR_SENDMSG, 3UL, umsg, 0UL, 0UL);
+    ck_ret(c, -T_EMSGSIZE, "单条消息总长超过 2048 回 -EMSGSIZE");
+
+    msg_build(T_MSG_A_OFF, 0UL, 0UL, badmsg, 1UL, 0UL, 0UL, 0u);
+    (void)call(c, T_NR_SENDMSG, 3UL, umsg, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "iovec 数组落在窗口外回 -EFAULT");
+
+    t_iov_set(0u, iop, 0u);
+    msg_build(T_MSG_A_OFF, 0UL, 0UL, iov, 1UL, 0UL, 0UL, 0u);
+    (void)call(c, T_NR_SENDMSG, 3UL, umsg, 0UL, 0UL);
+    ck_ret(c, 0, "零字节 sendmsg 直接回 0");
+    msg_build(T_MSG_A_OFF, 0UL, 0UL, iov, 0UL, 0UL, 0UL, 0u);
+    (void)call(c, T_NR_SENDMSG, 3UL, umsg, 0UL, 0UL);
+    ck_ret(c, 0, "iovec 段数 0 回 0");
+    ck_u(g_net_calls, 0u, "以上参数错误一条请求都不发");
+
+    /* ---- 正常发送：两段拼成一条消息，走 SEND ---- */
+    u_put_str(T_IO_OFF, "hello");
+    t_iov_set(0u, iop, 2u);
+    t_iov_set(1u, iop + 2u, 3u);
+    msg_build(T_MSG_A_OFF, 0UL, 0UL, iov, 2UL, 0UL, 0UL, 0u);
+    net_reset();
+    g_net_full = 1;
+    r = sock_run(c, T_NR_SENDMSG, 3UL, umsg, 0UL, 0UL, 0UL, 0UL);
+    ck(r == 5, "sendmsg 两段共 5 字节全部发出");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_SEND], 1u, "无地址的 sendmsg 走 SEND");
+    ck_u(g_net_arg[0], 61u, "SEND 带的是 net 句柄");
+    ck_u(g_net_arg[2], 5u, "SEND 的长度是两段之和");
+    g_net_full = 0;
+
+    /* ---- 带地址：走 SENDTO，地址换成 host order ---- */
+    sa_put(T_SA_OFF, 0x0A000002u, 8081u);
+    msg_build(T_MSG_A_OFF, sa, 16UL, iov, 2UL, 0UL, 0UL, 0u);
+    net_reset();
+    g_net_full = 1;
+    r = sock_run(c, T_NR_SENDMSG, 3UL, umsg, 0UL, 0UL, 0UL, 0UL);
+    ck(r == 0, "带地址的 sendmsg 成功（SENDTO 的回复字节数由服务给）");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_SENDTO], 1u, "带 name 的 sendmsg 走 SENDTO");
+    ck_u(g_net_arg[3], 0x0A000002u, "SENDTO 的地址是 host order");
+    ck_u(g_net_arg[4], 8081u, "SENDTO 的端口是 host order");
+    g_net_full = 0;
+
+    /* ---- 阻塞语义：DONTWAIT 立刻回，阻塞登记重放 ---- */
+    net_reset();
+    g_net_rc = ARKRTOS_NET_EWOULDBLOCK;
+    (void)call(c, T_NR_SENDMSG, 3UL, umsg, T_MSG_DONTWAIT, 0UL);
+    ck_ret(c, -T_EAGAIN, "MSG_DONTWAIT 的 sendmsg 没空间立刻回 -EAGAIN");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_SENDTO], 1u, "不重放：只问了一次");
+
+    /* 换回不带地址的 msghdr：这一段验阻塞重放走 SEND（带地址那条上一段已验过） */
+    msg_build(T_MSG_A_OFF, 0UL, 0UL, iov, 2UL, 0UL, 0UL, 0u);
+    net_reset();
+    g_net_rc = ARKRTOS_NET_EWOULDBLOCK;
+    g_block_calls = 0;
+    (void)call(c, T_NR_SENDMSG, 3UL, umsg, 0UL, 0UL);
+    ck_pending(c, "阻塞 sendmsg 遇到没空间登记重放（不写 a0）");
+    ck(g_block_calls == 1, "阻塞 sendmsg 重放时睡一个时间片");
+    g_net_rc = 0;
+    g_net_full = 1;
+    (void)call(c, T_NR_SENDMSG, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 5, "阻塞 sendmsg 重放后发出 5 字节");
+    g_net_full = 0;
+
+    /* ---- recvmsg：两段散开，msg_flags 回写 ---- */
+    net_reset();
+    g_net_bytes = 5;
+    t_iov_set(0u, iop, 2u);
+    t_iov_set(1u, iop + 0x20u, 3u);
+    msg_build(T_MSG_A_OFF, 0UL, 0UL, iov, 2UL, 0UL, 0UL, 0xFFFFFFFFu);
+    r = sock_run(c, T_NR_RECVMSG, 3UL, umsg, 0UL, 0UL, 0UL, 0UL);
+    ck(r == 5, "recvmsg 回收到 5 字节");
+    u_get(T_IO_OFF, buf, 2u);
+    ck(memcmp(buf, "he", 2) == 0, "recvmsg 第一段落「he」");
+    u_get(T_IO_OFF + 0x20u, buf, 3u);
+    ck(memcmp(buf, "llo", 3) == 0, "recvmsg 第二段落「llo」");
+    ck_u(u_get32(T_MSG_A_OFF + T_MSG_OFF_FLAGS), 0u, "recvmsg 把 msg_flags 写成 0");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_RECV], 1u, "无 name 的 recvmsg 走 RECV");
+
+    net_reset();
+    g_net_bytes = 5;
+    sa_put(T_SA_OFF, 0u, 0u);
+    msg_build(T_MSG_A_OFF, sa, 16UL, iov, 2UL, 0UL, 0UL, 0u);
+    r = sock_run(c, T_NR_RECVMSG, 3UL, umsg, 0UL, 0UL, 0UL, 0UL);
+    ck(r == 5, "带 name 的 recvmsg 回收到 5 字节");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_RECVFROM], 1u, "带 name 的 recvmsg 走 RECVFROM");
+    ck_u(sa_ip(T_SA_OFF), 0x0A000001u, "recvmsg 回填来源地址");
+    ck_u(sa_port(T_SA_OFF), 8080u, "recvmsg 回填来源端口");
+    ck_u(u_get32(T_MSG_A_OFF + T_MSG_OFF_NAMELEN), 16u, "recvmsg 把 namelen 写成 16");
+
+    /* namelen 容量只有 8：只写 8 字节，namelen 仍报 16 */
+    net_reset();
+    g_net_bytes = 5;
+    sa_put(T_SA_OFF, 0u, 0u);
+    u_put32(T_SA_OFF + 184u, 0x5Au);   /* sockaddr 16 字节之后的哨兵 */
+    msg_build(T_MSG_A_OFF, sa, 8UL, iov, 2UL, 0UL, 0UL, 0u);
+    r = sock_run(c, T_NR_RECVMSG, 3UL, umsg, 0UL, 0UL, 0UL, 0UL);
+    ck(r == 5, "namelen=8 的 recvmsg 照常收到数据");
+    ck_u(u_get32(T_MSG_A_OFF + T_MSG_OFF_NAMELEN), 16u, "namelen 仍回写真实长度 16");
+    ck_u(u_get8(T_SA_OFF + 184u), 0x5Au, "容量之外一个字节都不写");
+
+    net_reset();
+    t_iov_set(0u, iop, 0u);
+    msg_build(T_MSG_A_OFF, 0UL, 0UL, iov, 1UL, 0UL, 0UL, 0u);
+    (void)call(c, T_NR_RECVMSG, 3UL, umsg, 0UL, 0UL);
+    ck_ret(c, 0, "零字节 recvmsg 直接回 0");
+    msg_build(T_MSG_A_OFF, 0UL, 0UL, iov, 17UL, 0UL, 0UL, 0u);
+    (void)call(c, T_NR_RECVMSG, 3UL, umsg, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "recvmsg 段数超过 16 回 -EINVAL");
+    msg_build(T_MSG_A_OFF, 0UL, 0UL, badmsg, 1UL, 0UL, 0UL, 0u);
+    (void)call(c, T_NR_RECVMSG, 3UL, umsg, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "recvmsg 的 iovec 取不到回 -EFAULT");
+    ck_u(g_net_calls, 0u, "recvmsg 的参数错误一条请求都不发");
+
+    /* ---- recvmmsg：两条，第二条没数据就收手 ---- */
+    net_reset();
+    g_net_bytes = 5;
+    u_put_str(T_IO_OFF, "hello");
+    t_iov_set(0u, iop, 4u);
+    msg_build(T_MMSG_A_OFF, 0UL, 0UL, iov, 1UL, 0UL, 0UL, 0u);
+    msg_build(T_MMSG_A_OFF + T_MMSG_STRIDE, 0UL, 0UL, iov, 1UL, 0UL, 0UL, 0u);
+    r = sock_run(c, T_NR_RECVMMSG, 3UL, umsg2, 2UL,
+                 T_MSG_DONTWAIT, 0UL, 0UL);
+    ck(r == 2, "recvmmsg 交回两条（第二条 0 字节也计数）");
+    ck_u(u_get32(T_MMSG_A_OFF + T_MMSG_OFF_LEN), 4u, "第一条的 msg_len = 4");
+    ck_u(u_get32(T_MMSG_A_OFF + T_MMSG_STRIDE + T_MMSG_OFF_LEN), 0u,
+         "第二条的 msg_len = 0");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_RECV], 2u, "两条各问一次 RECV");
+
+    net_reset();
+    g_net_bytes = 5;
+    u_put32(T_SEC2_OFF + 0u, 1u);
+    u_put32(T_SEC2_OFF + 4u, 0u);
+    (void)call6(c, T_NR_RECVMMSG, 3UL, umsg2, 2UL, 0UL,
+                u_ptr(T_SEC2_OFF), 0UL);
+    ck_ret(c, -T_ENOSYS, "recvmmsg 非零超时如实回 -ENOSYS");
+    ck_u(g_net_calls, 0u, "超时不支持时一条请求都不发");
+
+    u_put64(T_SEC2_OFF, 1ull);
+    (void)call6(c, T_NR_RECVMMSG_TIME64, 3UL, umsg2, 2UL, 0UL,
+                u_ptr(T_SEC2_OFF), 0UL);
+    ck_ret(c, -T_ENOSYS, "recvmmsg_time64 非零超时同样回 -ENOSYS");
+
+    net_reset();
+    (void)call(c, T_NR_RECVMMSG, 3UL, umsg2, 0UL, 0UL);
+    ck_ret(c, 0, "recvmmsg vlen 0 回 0");
+    (void)call(c, T_NR_RECVMMSG, 3UL, umsg2, 0x401UL, 0UL);
+    ck_ret(c, -T_EINVAL, "recvmmsg vlen 超过 1024 回 -EINVAL");
+    ck_u(g_net_calls, 0u, "vlen 错误一条请求都不发");
+
+    /* recvmmsg_time64 的零超时正常收两条 */
+    net_reset();
+    g_net_bytes = 5;
+    u_put64(T_SEC2_OFF, 0ull);
+    u_put64(T_SEC2_OFF + 8u, 0ull);
+    r = sock_run(c, T_NR_RECVMMSG_TIME64, 3UL, umsg2, 2UL,
+                 T_MSG_DONTWAIT, u_ptr(T_SEC2_OFF), 0UL);
+    ck(r == 2, "recvmmsg_time64 零超时能收满两条");
+    ck_u(u_get32(T_MMSG_A_OFF + T_MMSG_OFF_LEN), 4u,
+         "recvmmsg_time64 的 msg_len 照常回写");
+
+    /* ---- sendmmsg：逐条发，msg_len 回写 ---- */
+    net_reset();
+    (void)call(c, T_NR_SENDMMSG, 3UL, umsg2, 0UL, 0UL);
+    ck_ret(c, 0, "sendmmsg vlen 0 回 0");
+    (void)call(c, T_NR_SENDMMSG, 3UL, umsg2, 0x401UL, 0UL);
+    ck_ret(c, -T_EINVAL, "sendmmsg vlen 超过 1024 回 -EINVAL");
+    ck_u(g_net_calls, 0u, "vlen 错误一条请求都不发");
+
+    net_reset();
+    u_put_str(T_IO_OFF, "hi");
+    t_iov_set(0u, iop, 2u);
+    t_iov_set(1u, iop + 0x10u, 3u);
+    msg_build(T_MMSG_A_OFF, 0UL, 0UL, iov, 1UL, 0UL, 0UL, 0u);
+    msg_build(T_MMSG_A_OFF + T_MMSG_STRIDE, 0UL, 0UL,
+              iov + (unsigned long)sizeof(struct t_iov), 1UL, 0UL, 0UL, 0u);
+    g_net_full = 1;
+    r = sock_run(c, T_NR_SENDMMSG, 3UL, umsg2, 2UL, 0UL, 0UL, 0UL);
+    ck(r == 2, "sendmmsg 两条都发出");
+    ck_u(u_get32(T_MMSG_A_OFF + T_MMSG_OFF_LEN), 2u, "第一条 msg_len = 2");
+    ck_u(u_get32(T_MMSG_A_OFF + T_MMSG_STRIDE + T_MMSG_OFF_LEN), 3u,
+         "第二条 msg_len = 3（第二段的 iovec 指向 3 字节那段）");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_SEND], 2u, "两条各发一次 SEND");
+
+    /* 第二条碰到没空间：已发的一条照常返回，错误不吞 */
+    net_reset();
+    g_net_full = 1;
+    g_net_fail_after = 1;
+    (void)call(c, T_NR_SENDMMSG, 3UL, umsg2, 2UL, T_MSG_DONTWAIT);
+    g_net_full = 0;
+    ck_ret(c, 1, "sendmmsg 第二条失败时返回已发出的 1 条");
+    ck_u(u_get32(T_MMSG_A_OFF + T_MMSG_OFF_LEN), 2u, "已发出的 msg_len 仍然写回");
+
+    /* ================= T5 收尾：错误出口逐条走一遍 ================= */
+
+    /* ---- 1) msghdr 逐字段刚好越界：lx_msg_read 是逐字段取的，五个字段
+     *        各有一条 EFAULT 出口，只有「刚好把那个字挤到窗口外」的摆位
+     *        才走得到。窗口尾是空闲区（本用例只拿它造边界，别处不写）。 ---- */
+    {
+        uint32 i;
+
+        for(i = 0u; i < 5u; i++)
+        {
+            uint32 cut = 8u + (i * 4u);     /* 8/12/16/20/24：iov 到 flags */
+
+            net_reset();
+            (void)call(c, T_NR_SENDMSG, 3UL, u_ptr((uint32)U_SIZE - cut), 0UL, 0UL);
+            ck_ret(c, -T_EFAULT, "msghdr 的字刚好越界回 -EFAULT");
+            ck_u(g_net_calls, 0u, "msghdr 读不全时一条请求都不发");
+        }
+    }
+
+    /* ---- 2) name 指向窗口外：sockaddr 解析失败，不发请求 ---- */
+    net_reset();
+    u_put_str(T_IO_OFF, "hello");
+    t_iov_set(0u, iop, 2u);
+    msg_build(T_MSG_A_OFF, badmsg, 16UL, iov, 1UL, 0UL, 0UL, 0u);
+    (void)call(c, T_NR_SENDMSG, 3UL, umsg, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "sendmsg 的 name 落在窗口外回 -EFAULT");
+    ck_u(g_net_calls, 0u, "地址解析失败不发请求");
+
+    /* ---- 3) iovec 表读得到、数据读不到：gather 的 EFAULT ---- */
+    t_iov_set(0u, badmsg, 2u);
+    msg_build(T_MSG_A_OFF, 0UL, 0UL, iov, 1UL, 0UL, 0UL, 0u);
+    (void)call(c, T_NR_SENDMSG, 3UL, umsg, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "sendmsg 的数据段落在窗口外回 -EFAULT");
+    ck_u(g_net_calls, 0u, "数据拷不出来不发请求");
+
+    /* ---- 4) recvmsg 的 fd / msghdr 参数闸门 ---- */
+    net_reset();
+    t_iov_set(0u, iop, 2u);
+    msg_build(T_MSG_A_OFF, 0UL, 0UL, iov, 1UL, 0UL, 0UL, 0u);
+    (void)call(c, T_NR_RECVMSG, 99UL, umsg, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "recvmsg 未打开的 fd 回 -EBADF");
+    (void)call(c, T_NR_RECVMSG, 3UL, badmsg, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "recvmsg 的 msghdr 落在窗口外回 -EFAULT");
+    ck_u(g_net_calls, 0u, "recvmsg 的参数错误一条请求都不发");
+
+    /* ---- 5) recvmsg 阻塞语义：DONTWAIT 立刻回 / 阻塞登记重放 ---- */
+    t_iov_set(0u, iop, 2u);
+    t_iov_set(1u, iop + 0x20u, 3u);
+    msg_build(T_MSG_A_OFF, 0UL, 0UL, iov, 2UL, 0UL, 0UL, 0u);
+    net_reset();
+    g_net_rc = ARKRTOS_NET_EWOULDBLOCK;
+    (void)call(c, T_NR_RECVMSG, 3UL, umsg, T_MSG_DONTWAIT, 0UL);
+    ck_ret(c, -T_EAGAIN, "MSG_DONTWAIT 的 recvmsg 没数据立刻回 -EAGAIN");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_RECV], 1u, "DONTWAIT 不重放：只问了一次");
+
+    net_reset();
+    g_net_rc = ARKRTOS_NET_EWOULDBLOCK;
+    g_block_calls = 0;
+    (void)call(c, T_NR_RECVMSG, 3UL, umsg, 0UL, 0UL);
+    ck_pending(c, "阻塞 recvmsg 遇到没数据登记重放（不写 a0）");
+    ck(g_block_calls == 1, "阻塞 recvmsg 重放时睡一个时间片");
+    g_net_rc = 0;
+    g_net_bytes = 5;
+    (void)call(c, T_NR_RECVMSG, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 5, "阻塞 recvmsg 重放后收到 5 字节");
+
+    /* ---- 6) recvmsg 的 net 侧真错误（不是没数据）：原样向上 ---- */
+    net_reset();
+    g_net_rc = ARKRTOS_NET_ECONNRESET;
+    (void)call(c, T_NR_RECVMSG, 3UL, umsg, 0UL, 0UL);
+    ck_ret(c, -T_ECONNRESET, "recvmsg 的 ECONNRESET 原样回给程序");
+
+    /* ---- 7) 带 name 的 recvmsg，name 落在窗口外：net 写不进、读回失败 ---- */
+    net_reset();
+    msg_build(T_MSG_A_OFF, badmsg, 16UL, iov, 2UL, 0UL, 0UL, 0u);
+    (void)call(c, T_NR_RECVMSG, 3UL, umsg, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "recvmsg 的 name 落在窗口外回 -EFAULT");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_RECVFROM], 1u, "带 name 的 recvmsg 确实问了 net");
+
+    /* ---- 8) 回填地址时拷贝失败：sockaddr 写不进 / namelen 写不进 ---- */
+    net_reset();
+    sa_put(T_SA_OFF, 0u, 0u);
+    msg_build(T_MSG_A_OFF, sa, 16UL, iov, 2UL, 0UL, 0UL, 0u);
+    g_to_budget = 0;
+    (void)call(c, T_NR_RECVMSG, 3UL, umsg, 0UL, 0UL);
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT, "recvmsg 回填 sockaddr 失败回 -EFAULT");
+
+    net_reset();
+    sa_put(T_SA_OFF, 0u, 0u);
+    msg_build(T_MSG_A_OFF, sa, 16UL, iov, 2UL, 0UL, 0UL, 0u);
+    g_to_budget = 3;    /* 2 次是假 net 写 ip/port，第 3 次才是 sockaddr */
+    (void)call(c, T_NR_RECVMSG, 3UL, umsg, 0UL, 0UL);
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT, "recvmsg 回写 namelen 失败回 -EFAULT");
+
+    /* ---- 9) 没有任务身份（内核上下文）：四个号一律 -ENOSYS ---- */
+    arkrtos_current_task_id = 0;
+    (void)call(c, T_NR_SENDMSG, 3UL, umsg, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "没有任务身份时 sendmsg 回 -ENOSYS");
+    (void)call(c, T_NR_RECVMSG, 3UL, umsg, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "没有任务身份时 recvmsg 回 -ENOSYS");
+    (void)call(c, T_NR_SENDMMSG, 3UL, umsg2, 1UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "没有任务身份时 sendmmsg 回 -ENOSYS");
+    (void)call(c, T_NR_RECVMMSG, 3UL, umsg2, 1UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "没有任务身份时 recvmmsg 回 -ENOSYS");
+    arkrtos_current_task_id = 7;
+
+    /* ---- 10) 批量号的第一条就阻塞：登记重放，重放后照常收 ---- */
+    net_reset();
+    u_put_str(T_IO_OFF, "hi");
+    t_iov_set(0u, iop, 2u);
+    msg_build(T_MMSG_A_OFF, 0UL, 0UL, iov, 1UL, 0UL, 0UL, 0u);
+    g_net_rc = ARKRTOS_NET_EWOULDBLOCK;
+    g_block_calls = 0;
+    (void)call(c, T_NR_SENDMMSG, 3UL, umsg2, 1UL, 0UL);
+    ck_pending(c, "sendmmsg 第一条阻塞时登记重放（不写 a0）");
+    ck(g_block_calls == 1, "sendmmsg 重放时睡一个时间片");
+    g_net_rc = 0;
+    g_net_full = 1;
+    (void)call(c, T_NR_SENDMMSG, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "sendmmsg 重放后发出 1 条");
+    g_net_full = 0;
+
+    net_reset();
+    g_net_bytes = 5;
+    t_iov_set(0u, iop, 4u);
+    msg_build(T_MMSG_A_OFF, 0UL, 0UL, iov, 1UL, 0UL, 0UL, 0u);
+    g_net_rc = ARKRTOS_NET_EWOULDBLOCK;
+    g_block_calls = 0;
+    (void)call(c, T_NR_RECVMMSG, 3UL, umsg2, 1UL, 0UL);
+    ck_pending(c, "recvmmsg 第一条阻塞时登记重放（不写 a0）");
+    g_net_rc = 0;
+    g_net_bytes = 5;
+    (void)call(c, T_NR_RECVMMSG, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "recvmmsg 重放后收到 1 条");
+
+    /* ---- 11) recvmmsg 第二条出错：已收的那条照常返回条数 ---- */
+    net_reset();
+    g_net_bytes = 5;
+    t_iov_set(0u, iop, 4u);
+    msg_build(T_MMSG_A_OFF, 0UL, 0UL, iov, 1UL, 0UL, 0UL, 0u);
+    msg_build(T_MMSG_A_OFF + T_MMSG_STRIDE, 0UL, 0UL, badmsg, 1UL, 0UL, 0UL, 0u);
+    r = sock_run(c, T_NR_RECVMMSG, 3UL, umsg2, 2UL, T_MSG_DONTWAIT, 0UL, 0UL);
+    ck(r == 1, "recvmmsg 第二条出错时返回已收到的 1 条");
+
+    /* ---- 12) mmsghdr 摆在窗口尾：msghdr 刚好在窗内、msg_len 越界 ---- */
+    net_reset();
+    u_put_str(T_IO_OFF, "hi");
+    t_iov_set(0u, iop, 2u);
+    msg_build(T_MSG_A_OFF, 0UL, 0UL, iov, 1UL, 0UL, 0UL, 0u);
+    {
+        uint8 mh[28];
+
+        u_get(T_MSG_A_OFF, mh, 28u);
+        u_put((uint32)U_SIZE - 28u, mh, 28u);
+    }
+    g_net_full = 1;
+    (void)call(c, T_NR_SENDMMSG, 3UL, u_ptr((uint32)U_SIZE - 28u), 1UL, 0UL);
+    g_net_full = 0;
+    ck_ret(c, -T_EFAULT, "sendmmsg 的 msg_len 越界回 -EFAULT");
+
+    net_reset();
+    g_net_bytes = 5;
+    t_iov_set(0u, iop, 4u);
+    msg_build(T_MSG_A_OFF, 0UL, 0UL, iov, 1UL, 0UL, 0UL, 0u);
+    {
+        uint8 mh[28];
+
+        u_get(T_MSG_A_OFF, mh, 28u);
+        u_put((uint32)U_SIZE - 28u, mh, 28u);
+    }
+    (void)call(c, T_NR_RECVMMSG, 3UL, u_ptr((uint32)U_SIZE - 28u), 1UL, 0UL);
+    ck_ret(c, -T_EFAULT, "recvmmsg 的 msg_len 越界回 -EFAULT");
+
+    (void)arkrtos_linux_abi_on_task_exit(7);
+    g_restart_rc = -1;
+    g_block_calls = 0;
+}
 #endif /* ARKRTOS_USE_LINUX_SOCKET == 1 */
 
 /* 分组：rseq(293) 注册契约 / getcpu(168) 慢路径 / rseq_cs 的两个中止点。
@@ -15750,6 +16221,7 @@ int main(void)
 #endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     t_socket(&c);
+    t_sendmsg(&c);
 #endif
 #if (ARKRTOS_USE_PAGING_DEMAND == 1)
     t_mapfixed(&c);
