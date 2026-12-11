@@ -6,9 +6,9 @@
 | 项 | 值 |
 |---|---|
 | 来源 | `D:/工作/git_project/ark_tcp` |
-| 源 commit | `2d1085e86392e41640c037211656857e754ed587` |
+| 源 commit | `2ff51fe7a6f90ef71ae926fcb4bb8a821eaa31ad` |
 | 工作区 | 干净 |
-| 同步日期 | 2026-12-10 |
+| 同步日期 | 2026-12-11 |
 | 文件数 | 148 |
 
 复制范围：`include/` → `include/`（含 `include/arktcp/`）、
