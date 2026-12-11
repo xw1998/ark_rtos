@@ -36,6 +36,9 @@
 #include "arkrtos_vfs.h"
 #include "arkrtos_loader.h"
 #include "arkrtos_spin.h"
+#if (ARKRTOS_USE_CRYPTO == 1)
+#include "arkrtos_crypto.h"
+#endif
 #include "arkvm_amalgam.h"
 #include "arkrtos_arkvm_sync.h"   /* 来源版本（由 tools/sync_arkvm.py 生成） */
 
@@ -93,6 +96,84 @@ static arkrtos_spinlock_t   g_arkvm_lock = ARKRTOS_SPINLOCK_INIT;
 static uint8  g_arkvm_arena[ARKRTOS_ARKVM_MAX][ARKRTOS_ARKVM_ARENA_BYTES];
 static uint32 g_arkvm_stack[ARKRTOS_ARKVM_MAX][ARKRTOS_ARKVM_STACK_BYTES / 4u];
 static uint8  g_arkvm_image[ARKRTOS_ARKVM_IMAGE_MAX];
+
+#if (ARKRTOS_USE_CRYPTO == 1)
+/* 加密 .arkvm：先按信封读 48B 头，密文按 inner_len 分块解密进 g_arkvm_image，
+ * 读完校 tag。明文 .arkvm 仍走原整份读的路径（crypto_open 返回 enc=0）。 */
+static int32 arkvm_crypto_reader(void *rd_ctx, const char *path,
+                                 uint8 *buf, uint32 len, uint32 off)
+{
+    uint32 got = 0u;
+    int32  rc;
+
+    (void)rd_ctx;
+    rc = arkrtos_vfs_read_at(path, buf, len, off, &got);
+    if((rc != 0) || (got != len))
+    {
+        return -1;
+    }
+    return 0;
+}
+
+/* 返回 0 时 *p_n 已填。crypto 失败时内部打明细、返回 -1；明文回落到原路径。 */
+static int32 arkvm_read_image(const char *path, uint8 *buf, uint32 cap, uint32 *p_n)
+{
+    arkrtos_crypto_ctx_t ctx;
+    uint32 inner_len = 0u;
+    uint8  enc = 0u;
+    uint32 n = 0u;
+    int32  rc;
+
+    rc = arkrtos_crypto_open(&ctx, path, arkvm_crypto_reader, 0, &inner_len, &enc);
+    if(rc == ARKRTOS_CRYPTO_OK)
+    {
+        if(enc != 0u)
+        {
+            if(inner_len > cap)
+            {
+                arkrtos_crypto_close(&ctx);
+                ARKRTOS_CONSOLE_PRINTF("[VM] crypto: image too large (%lu > %lu)\n",
+                                       (unsigned long)inner_len, (unsigned long)cap);
+                return -1;
+            }
+            rc = arkrtos_crypto_read(&ctx, buf, inner_len, 0u);
+            if(rc == ARKRTOS_CRYPTO_OK)
+            {
+                rc = arkrtos_crypto_verify(&ctx);
+            }
+            arkrtos_crypto_close(&ctx);
+            if(rc != ARKRTOS_CRYPTO_OK)
+            {
+                ARKRTOS_CONSOLE_PRINTF("[VM] crypto: verify failed rc=%d\n", (int)rc);
+                return -1;
+            }
+            *p_n = inner_len;
+            return 0;
+        }
+        /* enc==0：明文镜像，关掉上下文，下面走原整份读 */
+        arkrtos_crypto_close(&ctx);
+    }
+    else if(rc == ARKRTOS_CRYPTO_ERR_PLAIN)
+    {
+        ARKRTOS_CONSOLE_PRINTF("[VM] crypto: plaintext image refused (REQUIRE_ENC)\n");
+        return -1;
+    }
+    else if(rc != ARKRTOS_CRYPTO_ERR_FORMAT)
+    {
+        /* 不是信封也不像明文头：可能是文件不存在/读失败的回声，统一报错。 */
+        ARKRTOS_CONSOLE_PRINTF("[VM] crypto: open failed rc=%d\n", (int)rc);
+        return -1;
+    }
+
+    rc = arkrtos_vfs_read_file(path, buf, cap, &n);
+    if(rc != 0)
+    {
+        return rc;
+    }
+    *p_n = n;
+    return 0;
+}
+#endif /* ARKRTOS_USE_CRYPTO */
 static uint8  g_arkvm_busy;             /* 装载串行闸门：一次只装一个 */
 
 /* ---------------------------------------------------------------- 小工具 */
@@ -673,8 +754,13 @@ static int32 arkvm_start(const char *path, uint32 abi, int argc, char **argv)
 
     arkrtos_spin_unlock_irqrestore(&g_arkvm_lock, irq);
 
+#if (ARKRTOS_USE_CRYPTO == 1)
+    rc = arkvm_read_image(slot->path, g_arkvm_image,
+                          (uint32)ARKRTOS_ARKVM_IMAGE_MAX, &n);
+#else
     rc = arkrtos_vfs_read_file(slot->path, g_arkvm_image,
                                (uint32)ARKRTOS_ARKVM_IMAGE_MAX, &n);
+#endif
     if(rc != 0)
     {
         ARKRTOS_CONSOLE_PRINTF("[VM] read: %s rc=%d\n", slot->path, (int)rc);

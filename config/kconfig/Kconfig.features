@@ -2477,3 +2477,86 @@ config ARKRTOS_ARK_TCP_PRIO
 	  Same level as the lwIP netif task.  Lower is higher priority.
 
 endmenu
+
+menu "Program encryption at rest (.svcm / .arkvm envelope)"
+
+config ARKRTOS_USE_CRYPTO
+	bool "Encrypt MiniApp / ark_vm images at rest"
+	default n
+	depends on ARKRTOS_USE_VFS
+	help
+	  Wrap .svcm and .arkvm images in an authenticated envelope
+	  (magic "ARKX", ChaCha20 + HMAC-SHA256, see
+	  docs/程序加密存储与内存解密.md).  The loader opens the file,
+	  decrypts it into RAM block by block, verifies the tag, and runs
+	  from RAM; the file system only ever holds ciphertext.
+
+	  Off (the default) compiles nothing: both load paths are
+	  byte-for-byte what they were before this option existed.
+	  Plaintext images still load when this is on (no envelope means
+	  pass-through) unless ARKRTOS_CRYPTO_REQUIRE_ENC is set.
+
+	  Threat model: defeats "dump the flash / NOR and read the
+	  algorithm".  It does not defeat "dump the firmware too", because
+	  on an MCU without a secure element the key lives in the image.
+	  See the doc for the full boundary.
+
+config ARKRTOS_CRYPTO_KEY_SLOTS
+	int "Key slots (1..8)"
+	default 4
+	range 1 8
+	depends on ARKRTOS_USE_CRYPTO
+	help
+	  Number of 32-byte master keys held in RAM.  Each slot is 32 B of
+	  .bss.  The envelope header carries a key_id that picks the slot;
+	  the key_id is authenticated, so flipping it fails the tag check.
+
+config ARKRTOS_CRYPTO_REQUIRE_ENC
+	bool "Refuse plaintext images"
+	default n
+	depends on ARKRTOS_USE_CRYPTO
+	help
+	  When set, an image without an envelope is rejected instead of
+	  being loaded as plaintext.  Use it once every image on the device
+	  has been sealed.  Left off, turning the feature on does not break
+	  images that were never encrypted.
+
+config ARKRTOS_CRYPTO_ALLOW_SHELL_KEY
+	bool "Allow 'crypto key add' at runtime"
+	default n
+	depends on ARKRTOS_USE_CRYPTO
+	help
+	  Lets the shell inject a master key at runtime.  Off by default:
+	  the serial console is plaintext, so a key typed there is a key
+	  leaked.  On a board, bake the key in with
+	  ARKRTOS_CRYPTO_DEFAULT_KEY_HEX instead.
+
+config ARKRTOS_CRYPTO_SHELL
+	bool "Shell command 'crypto'"
+	default y
+	depends on ARKRTOS_USE_CRYPTO
+	help
+	  Register one command: info / key add / key del / verify.
+	  ARKRTOS_USE_SHELL=0 also removes it (no command table to hang it
+	  on).  'key add' obeys ARKRTOS_CRYPTO_ALLOW_SHELL_KEY.
+
+config ARKRTOS_CRYPTO_DEFAULT_KEY_HEX
+	string "Compile-time master key (64 hex chars, empty = none)"
+	default ""
+	depends on ARKRTOS_USE_CRYPTO
+	help
+	  Optional 64-hex-character (32-byte) master key parsed into slot
+	  ARKRTOS_CRYPTO_DEFAULT_KEY_ID at init.  This is how a board gets
+	  its key without a secure element: it is part of the image.  Leave
+	  empty (the default) and provision the key another way.
+
+config ARKRTOS_CRYPTO_DEFAULT_KEY_ID
+	int "Default key slot id"
+	default 0
+	range 0 7
+	depends on ARKRTOS_USE_CRYPTO
+	help
+	  Slot that ARKRTOS_CRYPTO_DEFAULT_KEY_HEX is parsed into.  Must be
+	  less than ARKRTOS_CRYPTO_KEY_SLOTS (checked at compile time).
+
+endmenu

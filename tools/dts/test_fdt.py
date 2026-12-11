@@ -114,6 +114,11 @@ def main():
             continue
 
         exe = os.path.join(ROOT, BUILD, "%s.exe" % b)
+        # -o 必须给相对 ROOT 的路径，不能给绝对路径：本仓落在中文目录下，
+        # msys2 的 mingw32 gcc 在 UTF-8 locale 里把绝对路径转 ANSI 时会把
+        # 中文段变成 '?'，ld 于是报 ``cannot open output file D:\????\...``。
+        # 相对路径在中文 cwd 下走得通（cwd 由 CreateProcess 用宽字符设置）。
+        exe_out = os.path.join(BUILD, "%s.exe" % b)
         cc = [gcc, "-std=c99", "-Wall", "-Wextra", "-Werror",
               "-DARKRTOS_USE_FDT=1", "-DARKRTOS_USE_FDT_CONSOLE=1",
               "-DARKRTOS_USE_FDT_OVERLAY=1",
@@ -123,7 +128,7 @@ def main():
         # ld 报 "cannot open output file .../build/dtb_selftest/x.exe"。
         # 每次编译前重建一次，代价是一次 mkdir，换来并行下不再假红。
         os.makedirs(os.path.join(ROOT, BUILD), exist_ok=True)
-        r = run(cc + ["-o", exe, "tools/dts/test_fdt.c",
+        r = run(cc + ["-o", exe_out, "tools/dts/test_fdt.c",
                       "kernelsrc/src/arkrtos_fdt.c",
                       "kernelsrc/src/arkrtos_fdt_console.c",
                       "kernelsrc/src/arkrtos_fdt_overlay.c",

@@ -52,6 +52,9 @@
 #include "arkrtos_crash.h"
 #include "arkrtos_log.h"
 #include "arkrtos_spin.h"
+#if (ARKRTOS_USE_CRYPTO == 1)
+#include "arkrtos_crypto.h"
+#endif
 
 #if (ARKRTOS_USE_MINIAPP == 1)
 
@@ -263,6 +266,55 @@ static int32 arkrtos_mini_read_exact(const char *path, uint8 *buf, uint32 len, u
     return 0;
 }
 
+/* ---- 静态加密镜像（.svcm 加密为信封格式，见 arkrtos_crypto.h）----------
+ * 装载路径原本三处读点都走 arkrtos_mini_read_exact。开启加密后，先把文件当
+ * 信封打开（明文镜像会被识别为 enc=0 而直通），之后同样的三处读点改走
+ * mini_crypto_read；MAC 的校验放在装载完毕、CRC 比较之前。关闭加密时本段
+ * 完全不编译，三处读点仍是原函数，行为零变化。 */
+#if (ARKRTOS_USE_CRYPTO == 1)
+/* 装载是串行的（受调度器锁保护），一份静态上下文就够；active=0 时表示走明文。 */
+static arkrtos_crypto_ctx_t g_mini_crypto;
+static uint8 g_mini_crypto_active = 0u;
+
+static int32 mini_crypto_reader(void *rd_ctx, const char *path,
+                                uint8 *buf, uint32 len, uint32 off)
+{
+    (void)rd_ctx;
+    return (arkrtos_mini_read_exact(path, buf, len, off) == 0) ? 0 : -1;
+}
+
+static int32 mini_crypto_read(const char *path, uint8 *buf, uint32 len, uint32 off)
+{
+    int32 rc;
+
+    /* 只在 open 成功之后被调用：装载器的三处读点都夹在 crypto_open 与
+     * crypto_verify/close 之间，所以这里不再判 active（判了也是一条死分支）。 */
+    (void)path;
+    rc = arkrtos_crypto_read(&g_mini_crypto, buf, len, off);
+    if(rc != ARKRTOS_CRYPTO_OK)
+    {
+#if (ARKRTOS_MINI_READ_VFS == 1)
+        g_mini_read_err = rc;
+#endif
+        return ARKRTOS_MINI_ERR_READ;
+    }
+    return 0;
+}
+
+#define MINI_READ(path, buf, len, off) mini_crypto_read((path), (buf), (len), (off))
+#define MINI_CRYPTO_CLOSE()                                            \
+    do {                                                               \
+        if(g_mini_crypto_active != 0u)                                 \
+        {                                                              \
+            arkrtos_crypto_close(&g_mini_crypto);                      \
+            g_mini_crypto_active = 0u;                                 \
+        }                                                              \
+    } while(0)
+#else
+#define MINI_READ(path, buf, len, off) arkrtos_mini_read_exact((path), (buf), (len), (off))
+#define MINI_CRYPTO_CLOSE() do { } while(0)
+#endif
+
 /* 一次「只装载、不起任务」的结果：一对新块 + 打完补丁的入口 + CRC。
  * arkrtos_mini_run() 与 arkrtos_mini_swap_at() 共用这一份装载实现——两者
  * 的差别只在装载完成之后做什么（起任务 / 就地热切换）。装载过程各写一份，
@@ -300,7 +352,7 @@ static int32 mini_load_stage(const char *path, uint32 max_block,
     uint32 ram_block = 0u;
     int32  ret;
 
-    if(arkrtos_mini_read_exact(path, (uint8 *)(void *)g_mini_hdr,
+    if(MINI_READ(path, (uint8 *)(void *)g_mini_hdr,
                              ARKRTOS_APP_HEADER_SIZE, 0u) != 0)
     {
         return ARKRTOS_MINI_ERR_FS;
@@ -315,7 +367,7 @@ static int32 mini_load_stage(const char *path, uint32 max_block,
     return ret;
     }
 
-    if(arkrtos_mini_read_exact(path, (uint8 *)(void *)g_mini_reloc,
+    if(MINI_READ(path, (uint8 *)(void *)g_mini_reloc,
                              p_hdr->reloc_count * ARKRTOS_APP_RELOC_SIZE,
                              ARKRTOS_APP_RELOC_OFFSET) != 0)
     {
@@ -415,7 +467,7 @@ static int32 mini_load_stream(const char *path, arkrtos_app_header_t *p_hdr,
 
         /* 负载直接读进它在块里的最终位置（镜像偏移 X 的字节 = 块地址
          * code_base + (X - payload_offset)），因此没有中转缓冲。 */
-        if(arkrtos_mini_read_exact(path,
+        if(MINI_READ(path,
                                  (uint8 *)(void *)(p_img->code_base + (cur - p_hdr->payload_offset)),
                                  n, cur) != 0)
         {
@@ -501,6 +553,25 @@ static int32 arkrtos_mini_load_image(const char *path, uint32 max_block,
      * 与 SVC 层访问文件系统用同一套约定（调度器锁）。 */
     arkrtos_sched_lock_internal();
 
+#if (ARKRTOS_USE_CRYPTO == 1)
+    /* 把文件当信封打开：明文镜像 crypto_open 会识别 enc=0 并直通，所以打开
+     * 加密开关不会让未加密的老镜像失效；ARKRTOS_CRYPTO_REQUIRE_ENC=1 时
+     * 明文会被拒绝（返回 ERR_PLAIN），这条路也归到 ERR_FS 报出去。 */
+    {
+        uint32 inner_len = 0u;
+        uint8  enc = 0u;
+        int32  crc_ret = arkrtos_crypto_open(&g_mini_crypto, path,
+                                             mini_crypto_reader, 0,
+                                             &inner_len, &enc);
+        if(crc_ret != ARKRTOS_CRYPTO_OK)
+        {
+            ret = ARKRTOS_MINI_ERR_FS;
+            goto unlock_out;
+        }
+        g_mini_crypto_active = 1u;
+    }
+#endif
+
     ret = mini_load_stage(path, max_block, p_hdr, p_img);
     if(ret != 0)
     {
@@ -512,6 +583,19 @@ static int32 arkrtos_mini_load_image(const char *path, uint32 max_block,
     {
         goto free_out;
     }
+
+#if (ARKRTOS_USE_CRYPTO == 1)
+    /* 认证必须早于 CRC：tag 挂了说明整份镜像被动过，这时再比内层 CRC 没有
+     * 意义，统一报成 CRC 类错（调用方只看"镜像不可信"这一个语义）。 */
+    if(g_mini_crypto_active != 0u)
+    {
+        if(arkrtos_crypto_verify(&g_mini_crypto) != ARKRTOS_CRYPTO_OK)
+        {
+            ret = ARKRTOS_LOADER_ERR_CRC;
+            goto free_out;
+        }
+    }
+#endif
 
     if(crc != p_hdr->crc32)
     {
@@ -526,6 +610,7 @@ static int32 arkrtos_mini_load_image(const char *path, uint32 max_block,
 
     /* 调度器锁必须在返回之前放开：调用者随后可能起任务 / 挂热切换，
      * 那两步都不该在锁里做。 */
+    MINI_CRYPTO_CLOSE();
     arkrtos_sched_unlock_internal();
 
     p_img->entry      = entry;
@@ -535,6 +620,7 @@ static int32 arkrtos_mini_load_image(const char *path, uint32 max_block,
 free_out:
     (void)arkrtos_ptable_mini_free(p_img->pt_index);     /* 两块还在我们手里，原样还回去 */
 unlock_out:
+    MINI_CRYPTO_CLOSE();
     arkrtos_sched_unlock_internal();
     return ret;
 }

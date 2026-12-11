@@ -1374,6 +1374,33 @@ CASES = [
       # 其余九条仍然零告警（warn_gate 会把这条豁免打进输出）。
       "warn_off": ["-Wno-bad-function-cast", "-Wno-cast-qual",
                    "-Wno-pointer-arith"]}),
+
+    # --- 2026-12-11：程序静态加密（arkrtos_crypto）----------------------
+    # 宿主用例自带 VFS/console 桩，链接它自己的 main，被量的只有
+    # arkrtos_crypto.c。原语金值 + 信封往返 + 篡改/错钥拒绝全在这一条里。
+    ("crypto", "kernelsrc/tests/test_crypto_host.c",
+     ["kernelsrc/src/arkrtos_crypto.c"],
+     ["-DARKRTOS_USE_CRYPTO=1"],
+     "CRYPTO HOST OK",
+     {"incs": ["-Ikernelsrc/components/ark_vfs/include"]}),
+    # 第 2 档：REQUIRE_ENC=1，用例走"明文被拒"分支，仍须全绿。
+    ("cryptoreq", "kernelsrc/tests/test_crypto_host.c",
+     ["kernelsrc/src/arkrtos_crypto.c"],
+     ["-DARKRTOS_USE_CRYPTO=1", "-DARKRTOS_CRYPTO_REQUIRE_ENC=1"],
+     "CRYPTO HOST OK",
+     {"incs": ["-Ikernelsrc/components/ark_vfs/include"]}),
+    # 加密开启后 mini 装载路径要带加密分支一起编、一起跑（测试镜像是明文，
+    # 这一步顺带证明文直通没坏）。板级开关走包装头，-D 只补加密那几项。
+    ("minicrypto", "kernelsrc/tests/test_mini_host.c",
+     ["kernelsrc/src/arkrtos_mini.c"],
+     ['-DARKRTOS_BOARD_CONFIG="mini_test_board.h"',
+      "-DARKRTOS_USE_CRYPTO=1",
+      "-DARKRTOS_CRYPTO_SHELL=0",
+      "-fno-asynchronous-unwind-tables"],
+     "MINI HOST OK",
+     {"incs": ["-Ikernelsrc/tests", "-Iboard/qemu_loongarch64",
+               "-Ikernelsrc/components/ark_vfs/include"],
+      "link": ["kernelsrc/src/arkrtos_crypto.c"]}),
 ]
 
 

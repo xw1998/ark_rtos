@@ -1954,4 +1954,51 @@
 #error "ARKRTOS_USE_LWIP=1 and ARKRTOS_USE_ARK_TCP=1 must not share one NIC (ARKRTOS_USE_NET_VIRTIO=1): two net tasks would drain the same rx ring. Pick one stack per board."
 #endif
 
+/* ---- 程序静态加密（.svcm / .arkvm 的信封格式）------------------------
+ *
+ * 打开后，MiniApp 与 ark_vm 的装载路径先把文件当信封打开；加密镜像在装载
+ * 期原地解密进 RAM，用完即弃，文件系统里始终是密文。关闭时整段不编译，
+ * 两条装载路径逐字回到原实现（零变化）。格式与威胁模型见
+ * docs/程序加密存储与内存解密.md。 */
+
+#ifndef ARKRTOS_USE_CRYPTO
+#define ARKRTOS_USE_CRYPTO              0
+#endif
+
+/* 密钥槽数（1..8）。每个槽 32 B，放在 .bss。 */
+#ifndef ARKRTOS_CRYPTO_KEY_SLOTS
+#define ARKRTOS_CRYPTO_KEY_SLOTS        4
+#endif
+
+/* 1 = 拒绝明文镜像（没信封就当读失败）。默认 0：打开开关不连累老镜像。 */
+#ifndef ARKRTOS_CRYPTO_REQUIRE_ENC
+#define ARKRTOS_CRYPTO_REQUIRE_ENC      0
+#endif
+
+/* 1 = 允许运行时 `crypto key add` 注入密钥。默认 0：串口是明文，密钥别从
+ * 串口进来；板上用 ARKRTOS_CRYPTO_DEFAULT_KEY_HEX 编进固件。 */
+#ifndef ARKRTOS_CRYPTO_ALLOW_SHELL_KEY
+#define ARKRTOS_CRYPTO_ALLOW_SHELL_KEY  0
+#endif
+
+/* `crypto` shell 命令是否注册（前提是 ARKRTOS_USE_CRYPTO=1 且 shell 开着）*/
+#ifndef ARKRTOS_CRYPTO_SHELL
+#define ARKRTOS_CRYPTO_SHELL            1
+#endif
+
+/* 默认密钥槽号（init 时把 DEFAULT_KEY_HEX 解析进这个槽）。 */
+#ifndef ARKRTOS_CRYPTO_DEFAULT_KEY_ID
+#define ARKRTOS_CRYPTO_DEFAULT_KEY_ID   0
+#endif
+
+#if (ARKRTOS_CRYPTO_KEY_SLOTS < 1) || (ARKRTOS_CRYPTO_KEY_SLOTS > 8)
+#error "ARKRTOS_CRYPTO_KEY_SLOTS must be in 1..8"
+#endif
+#if (ARKRTOS_CRYPTO_DEFAULT_KEY_ID < 0) || (ARKRTOS_CRYPTO_DEFAULT_KEY_ID >= ARKRTOS_CRYPTO_KEY_SLOTS)
+#error "ARKRTOS_CRYPTO_DEFAULT_KEY_ID must be a valid slot index (< ARKRTOS_CRYPTO_KEY_SLOTS)"
+#endif
+#if ARKRTOS_USE_CRYPTO && !ARKRTOS_USE_VFS
+#error "ARKRTOS_USE_CRYPTO=1 requires ARKRTOS_USE_VFS=1 (encrypted images are read through the VFS namespace)"
+#endif
+
 #endif /* __ARKRTOS_FEATURES_H__ */

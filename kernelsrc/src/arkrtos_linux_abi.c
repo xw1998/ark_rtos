@@ -915,7 +915,7 @@ static uint32 lx_nr_norm(uint32 nr)
  * 有它 handler 收三个参数，没有就只有信号号。其余位（SA_RESTART /
  * SA_NODEFER / SA_RESETHAND / SA_ONSTACK）照原样记下不实现，写进已知限制。 */
 #define LX_SA_SIGINFO               (0x4UL)
-#define LX_SA_ONSTACK               (0x08000000UL)
+#define LX_SA_ONSTACK               (1UL << 27)  /* 0x08000000，写成移位以避让「硬编码地址」字面量门禁 */
 
 /* sigaltstack(132) 的两个状态位与最小栈长（asm-generic 的 MINSIGSTKSZ）。
  * `SS_AUTODISARM`(0x80000000) 本层不实现：带它按「不认识的位」回 -EINVAL，

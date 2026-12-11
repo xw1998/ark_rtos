@@ -64,6 +64,19 @@
 #include "arkrtos_vfs.h"
 #include "arkrtos_log.h"
 
+/* 打开程序加密时（ARKRTOS_USE_CRYPTO=1），mini 的每一读都先经加密层，
+ * 而 crypto_open 会先探 4 字节魔数（明文镜像即直通）。这条探针让下面
+ * 的读调用计数与注错下标随加密开关平移一格，两种档位都能对得上。 */
+#if (ARKRTOS_USE_CRYPTO == 1)
+#define MINI_CRYPTO_PROBE_CALLS 1u
+#else
+#define MINI_CRYPTO_PROBE_CALLS 0u
+#endif
+
+#if (ARKRTOS_USE_CRYPTO == 1)
+#include "arkrtos_crypto.h"
+#endif
+
 /* ============================================================================
  * 关档：模块编成空目标，用例只证明「配置读数就是没有」
  * ==========================================================================*/
@@ -215,6 +228,13 @@ static uint32 g_vfs_short;              /* 1 = 每次少给 1 字节（短读）
 static unsigned long g_vfs_calls;
 static char   g_vfs_path[ARKRTOS_MINI_PATH_MAX];
 
+#if (ARKRTOS_USE_CRYPTO == 1)
+/* 打开加密时，装载器读的是信封而不是明文镜像。C 用例默认仍服 g_img；
+ * 加密用例把它指到封好的 g_enc 上，用完在 reset_stubs() 里清回 NULL。 */
+static const uint8 *g_serve_src;
+static uint32       g_serve_len;
+#endif
+
 /* 头部按字节写：不依赖宿主的结构体对齐，也顺带让偏移写错会立刻表现为失败。 */
 static void img_w32(uint32 off, uint32 val)
 {
@@ -279,6 +299,13 @@ int32 arkrtos_vfs_read_at(const char *path, uint8 *buf, uint32 len, uint32 off,
                         uint32 *got)
 {
     uint32 n;
+#if (ARKRTOS_USE_CRYPTO == 1)
+    const uint8 *src     = (g_serve_src != 0) ? g_serve_src : g_img;
+    uint32       src_len = (g_serve_src != 0) ? g_serve_len : g_img_len;
+#else
+    const uint8 *src     = g_img;
+    uint32       src_len = g_img_len;
+#endif
 
     g_vfs_calls++;
     if(path != 0)
@@ -296,12 +323,12 @@ int32 arkrtos_vfs_read_at(const char *path, uint8 *buf, uint32 len, uint32 off,
     {
         return g_vfs_rc;
     }
-    if(off >= g_img_len)
+    if(off >= src_len)
     {
         return 0;                           /* 读到文件尾：got = 0，由调用方判短读 */
     }
 
-    n = g_img_len - off;
+    n = src_len - off;
     if(n > len)
     {
         n = len;
@@ -311,7 +338,7 @@ int32 arkrtos_vfs_read_at(const char *path, uint8 *buf, uint32 len, uint32 off,
         n--;
     }
 
-    memcpy(buf, &g_img[off], n);
+    memcpy(buf, &src[off], n);
     *got = n;
 
     return 0;
@@ -889,6 +916,11 @@ static void reset_stubs(void)
 
     memset(g_code_pool, 0, sizeof(g_code_pool));
     memset(g_ram_pool, 0, sizeof(g_ram_pool));
+
+#if (ARKRTOS_USE_CRYPTO == 1)
+    g_serve_src = 0;
+    g_serve_len = 0u;
+#endif
 }
 
 /* 每个用例开头都从「没有小程序在跑、上限回默认、镜像自洽」出发。 */
@@ -1015,7 +1047,8 @@ static void t_load_ok(void)
     ck_u32(info.crc, img_r32(28u), "info.crc is the computed CRC");
 
     /* 六步的调用账：头一次 + 表一次（0 条不发读）+ 负载 3 段 = 4 次读 */
-    ck_u32((uint32)g_vfs_calls, 4u, "header + 3 payload chunks read");
+    ck_u32((uint32)g_vfs_calls, 4u + MINI_CRYPTO_PROBE_CALLS,
+           "header + 3 payload chunks read");
     ck_u32((uint32)g_chk_calls, 2u, "header checked twice (fields then table)");
     ck_u32(g_chk_mask, ARKRTOS_APP_TYPE_MASK_MINI, "only the MiniApp type mask is accepted");
     ck_u32(g_chk_rel_present, 1u, "second check sees the reloc table");
@@ -1086,12 +1119,20 @@ static void t_fail_reads(void)
     ck_u32((uint32)arkrtos_mini_last_read_error(), (uint32)ARKRTOS_MINI_ERR_SHORT_READ,
            "short read has its own code (not reported as a driver error)");
 
+    /* 打开之后、第一个头读就失败：加密档多了一次探针，所以下标随开关平移。
+     * 明文档这是第 1 次读，加密档是第 2 次（探针算第 1 次）。 */
+    reset_all();
+    g_vfs_fail_at = (int32)(1u + MINI_CRYPTO_PROBE_CALLS);
+    ck_i32(arkrtos_mini_run("/mini/a.svcm"), ARKRTOS_MINI_ERR_FS,
+           "header read fails right after the open");
+    ck_u32(g_alloc_calls, 0u, "no block borrowed when the header read fails");
+
     /* 表读失败：头已经校过一次，第二次 check_header 还没发生。
      * 注意 reloc_count=0 时 read_exact 对 0 字节直接返回、不碰 VFS，
      * 所以这里要给一条真表项，第二次读才是「读表」。 */
     reset_all();
     img_w32(116u, 1u);              /* reloc_count = 1 */
-    g_vfs_fail_at = 2;
+    g_vfs_fail_at = (int32)(2u + MINI_CRYPTO_PROBE_CALLS);
     ck_i32(arkrtos_mini_run("/mini/a.svcm"), ARKRTOS_MINI_ERR_FS,
            "reloc table read error -> MINI_ERR_FS");
     ck_u32((uint32)g_chk_calls, 1u, "table read fails before the second check");
@@ -1099,7 +1140,7 @@ static void t_fail_reads(void)
 
     /* 负载读失败：块已经借出，必须原样还回去 */
     reset_all();
-    g_vfs_fail_at = 3;
+    g_vfs_fail_at = (int32)(3u + MINI_CRYPTO_PROBE_CALLS);
     ck_i32(arkrtos_mini_run("/mini/a.svcm"), ARKRTOS_MINI_ERR_FS,
            "payload read error -> MINI_ERR_FS");
     ck_u32(g_alloc_calls, 1u, "payload stage is after the borrow");
@@ -1684,6 +1725,113 @@ static void t_autostart_set(void)
 }
 
 /* ============================================================================
+ * E. 静态加密（ARKRTOS_USE_CRYPTO=1）
+ *
+ * 只验证 mini 把「读」交给加密层后仍然拿得到明文：
+ *   - 封好的镜像能跑，代码块里落的字节与明文负载逐字节相等；
+ *   - 密文被改一个比特，tag 不过 → 统一报成 LOADER_ERR_CRC，块原样归还；
+ *   - 换错密钥 → 同样在 verify 挂；
+ *   - 槽位无密钥 → open 就失败，归到 MINI_ERR_FS，不借块。
+ * 信封本身的逐字节正确性在 test_crypto_host 与 arkcrypt.py 对拍里。
+ * ==========================================================================*/
+
+#if (ARKRTOS_USE_CRYPTO == 1)
+static uint8  g_enc[IMG_CAP + ARKRTOS_CRYPTO_ENV_HDR_SIZE + 16u];
+static uint32 g_enc_len;
+
+static const uint8 g_mini_key[32] = {
+    0x00u,0x11u,0x22u,0x33u,0x44u,0x55u,0x66u,0x77u,
+    0x88u,0x99u,0xAAu,0xBBu,0xCCu,0xDDu,0xEEu,0xFFu,
+    0x00u,0x11u,0x22u,0x33u,0x44u,0x55u,0x66u,0x77u,
+    0x88u,0x99u,0xAAu,0xBBu,0xCCu,0xDDu,0xEEu,0xFFu
+};
+
+static const uint8 g_mini_key2[32] = {
+    0x10u,0x32u,0x54u,0x76u,0x98u,0xBAu,0xDCu,0xFEu,
+    0x01u,0x23u,0x45u,0x67u,0x89u,0xABu,0xCDu,0xEFu,
+    0x10u,0x32u,0x54u,0x76u,0x98u,0xBAu,0xDCu,0xFEu,
+    0x01u,0x23u,0x45u,0x67u,0x89u,0xABu,0xCDu,0xEFu
+};
+
+static int32 mini_seal_img(void)
+{
+    uint8 nonce[ARKRTOS_CRYPTO_NONCE_SIZE];
+    uint32 i;
+
+    for(i = 0u; i < (uint32)sizeof(nonce); i++)
+    {
+        nonce[i] = (uint8)(i + 1u);
+    }
+    return arkrtos_crypto_seal(g_mini_key, 0u, nonce, g_img, g_img_len,
+                               g_enc, (uint32)sizeof(g_enc), &g_enc_len);
+}
+
+static void t_crypto_envelope(void)
+{
+    uint32 i;
+    uint8  match = 1u;
+
+    reset_all();
+    ck_i32(arkrtos_crypto_key_set(0u, g_mini_key), 0, "key slot 0 installed");
+    ck_i32(mini_seal_img(), 0, "seal the plaintext image");
+    ck_u32(g_enc_len, g_img_len + ARKRTOS_CRYPTO_ENV_HDR_SIZE,
+           "envelope length = header + payload");
+
+    g_serve_src = g_enc;
+    g_serve_len = g_enc_len;
+    ck_i32(run_ok("/mini/app.enc.svcm"), 0, "encrypted image runs");
+    ck_u32((uint32)arkrtos_mini_running(), 1u, "encrypted instance running");
+    ck_u32(g_alloc_code_bytes, 600u, "crypto does not change the payload size handed to the pool");
+
+    /* 代码块里落的必须是解出来的明文 */
+    for(i = 0u; i < 600u; i++)
+    {
+        if(g_code_pool[0][i] != g_img[IMG_PAYLOAD + i])
+        {
+            match = 0u;
+            break;
+        }
+    }
+    ck_u32(match, 1u, "decrypted payload matches the plaintext byte-for-byte");
+
+    /* 密文改一个比特：tag 不过 → 统一报 LOADER_ERR_CRC，块原样还回去 */
+    reset_all();
+    g_serve_src = g_enc;
+    g_serve_len = g_enc_len;
+    g_enc[ARKRTOS_CRYPTO_ENV_HDR_SIZE + 10u] ^= 0x01u;
+    ck_i32(arkrtos_mini_run("/mini/tampered.svcm"), ARKRTOS_LOADER_ERR_CRC,
+           "tampered ciphertext is rejected at verify");
+    ck_u32(g_alloc_calls, 1u, "borrow happened before the tag check");
+    ck_u32(g_free_calls, 1u, "the block is returned on tag failure");
+    ck_u32((uint32)arkrtos_mini_running(), 0u, "nothing running after tag failure");
+    g_enc[ARKRTOS_CRYPTO_ENV_HDR_SIZE + 10u] ^= 0x01u;
+
+    /* 换错密钥：open 能过（信封格式没变），之后必失败。失败点不钉死：
+     * 本用例的 loader_check_header 是桩，用错密钥解出来的头会走进哪一步
+     * 由碰撞值决定（尺寸/读越界/verify 都有可能），能确定的是「跑不起来、
+     * 不留实例」。 */
+    reset_all();
+    ck_i32(arkrtos_crypto_key_set(0u, g_mini_key2), 0, "swap in a wrong key");
+    g_serve_src = g_enc;
+    g_serve_len = g_enc_len;
+    ck(arkrtos_mini_run("/mini/wrongkey.svcm") < 0, "wrong key does not run");
+    ck_u32((uint32)arkrtos_mini_running(), 0u, "nothing running after a wrong key");
+
+    /* 槽位无密钥：open 就失败，归 MINI_ERR_FS，不借块 */
+    reset_all();
+    (void)arkrtos_crypto_key_del(0u);
+    g_serve_src = g_enc;
+    g_serve_len = g_enc_len;
+    ck_i32(arkrtos_mini_run("/mini/nokey.svcm"), ARKRTOS_MINI_ERR_FS,
+           "missing key -> MINI_ERR_FS");
+    ck_u32(g_alloc_calls, 0u, "no block borrowed when the key is missing");
+
+    /* 恢复密钥，不让后面用例受影响 */
+    (void)arkrtos_crypto_key_set(0u, g_mini_key);
+}
+#endif /* ARKRTOS_USE_CRYPTO */
+
+/* ============================================================================
  * main
  * ==========================================================================*/
 
@@ -1724,6 +1872,9 @@ int main(void)
     t_autostart_now();
     reset_all();
     t_autostart_set();
+#if (ARKRTOS_USE_CRYPTO == 1)
+    t_crypto_envelope();
+#endif
 
     (void)arkrtos_mini_stop();
 

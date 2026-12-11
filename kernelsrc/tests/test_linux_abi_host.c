@@ -547,7 +547,7 @@ int main(void)
 #define T_TS_OFF            (0x02500u)   /* 相对 timespec */
 #define T_ALT_OFF           (0x300000u)  /* 备用栈低端（相对窗口） */
 #define T_ALT_SIZE          (0x8000u)    /* 32 KB */
-#define T_SA_ONSTACK        (0x08000000UL)/* asm-generic 的 SA_ONSTACK */
+#define T_SA_ONSTACK        (1UL << 27)  /* 0x08000000，asm-generic 的 SA_ONSTACK */
 #if (T_ABI_ILP32 == 1)
 #define T_STK_OFF_FLAGS     (4u)
 #define T_STK_OFF_SIZE      (8u)

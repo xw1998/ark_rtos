@@ -44,6 +44,8 @@
 | Read the same page in English | [MMU平台可下载模块-VxWorks式.en.md](MMU平台可下载模块-VxWorks式.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
 | 想让**同一份应用二进制跨架构跑**（`.arkvm` 虚拟化应用，RV32I 解释器） | [ark_vm虚拟化应用接入.md](ark_vm虚拟化应用接入.md)（第五种应用形态；Kconfig `ARKRTOS_USE_ARKVM` 默认 n、`vm run/list/kill/stat/info` 五条命令、port 六回调映射、arena/栈/镜像/优先级预算、QEMU rv32 实跑 `hello, ark_vm` + `[VM] exit 0` 与三条负对照、**逻辑沙箱不是硬件沙箱**、关闭档零变化的核对口径、未测项；§12 记 0.1.0/M5 的同步三件套（`tools/sync_arkvm.py` + `VENDOR.md` + 生成头）、`vm info` 版本自报、LA64 与 RV32 双目标的门禁读数与口径订正） |
 | Read the ark_vm integration page in English | [ark_vm虚拟化应用接入.en.md](ark_vm虚拟化应用接入.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
+| 想把**程序以密文存在文件系统里、只在内存里解密执行**（保护算法资产，`.svcm` 与 `.arkvm` 通吃） | [程序加密存储与内存解密.md](程序加密存储与内存解密.md)（威胁模型与上限、信封逐字节表、六条开关、两条装载接线与错误码映射、流式原地解密与短读契约、`tools/arkcrypt.py` 与 C 层跨语言对拍、宿主 73 checks / Python 12 checks / QEMU LA64 `seal hello rc=0 inner=9608 env=9656` 与篡改件停在 verify、关档零符号） |
+| 用英文读同一份程序加密说明 | [程序加密存储与内存解密.en.md](程序加密存储与内存解密.en.md)（condensed English edition；中文页 normative） |
 | 搞懂文件路径怎么解析、挂载点怎么设、`/dev` 与 `/mnt` 从哪来 | [VFS路径命名空间.md](VFS路径命名空间.md)（挂载点、路径解析、根目录约定、设备与持久卷的位置） |
 | 用英文读同一份 VFS 命名空间说明 | [VFS路径命名空间.en.md](VFS路径命名空间.en.md)（condensed English edition；中文页 normative，不新增主张与读数） |
 | 查调度策略、这一轮调度器改了什么、还剩什么 | [调度器说明.md](调度器说明.md)（位图+链的 O(1) 就绪集、三种调度触发点、实测代价账与未做项） |

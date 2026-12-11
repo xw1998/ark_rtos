@@ -140,7 +140,8 @@ def skip(check, detail):
 # `--jobs` 打满。判据、计数、退出码、输出顺序都不变，变的只是谁能和谁同时跑。
 EXCLUSIVE_CHECKS = frozenset((
     "fdt", "smp-sym", "la64-build", "elf", "linux-abi", "fork", "posix-rw",
-    "arkvm", "mps2-m4", "shell-auth", "bus-crypto", "net-virtio", "bus-line",
+    "arkvm", "crypto", "mps2-m4", "shell-auth", "bus-crypto", "net-virtio",
+    "bus-line",
     "arktcp-qemu",
     "dynlink", "realbin", "musl-dyn", "icount-stack", "cpp", "stack-guard",
     "payload-sign", "puthex", "ushell-host", "svc-wide", "svc-args-mini",
@@ -5328,6 +5329,37 @@ def check_arkvm():
     else:
         fail("arkvm", txt[-320:])
 
+def check_crypto():
+    """程序静态加密（arkrtos_crypto）的四层门禁。
+
+    镜像在文件系统里是密文、只在内存里解密执行，这条链路横跨 C 内核实现与
+    Python 封壳工具，任何一侧单独自测都证明不了「合起来读得出来」。所以
+    tools/crypto_gate.py 一次钉住四层：
+
+      * 宿主用例：ChaCha20/HMAC 金值 + 信封往返 + 篡改/错钥/明文拒绝，
+        `CRYPTO HOST OK`、0 fails；REQUIRE_ENC=1 再跑一遍；
+      * Python 工具：arkcrypt.py selftest 12 checks / 0 fails；
+      * 跨语言对拍：C 封壳 → Python 拆壳、Python 封壳 → C 拆壳，明文逐
+        字节相同，两端信封头一致，篡改字节两边都拒；
+      * QEMU LA64 端到端：hello.arkvm 就地封成 hello.arkvm.enc 写进 ramfs，
+        `vm run` 走「读盘 → 解密 → 验 tag → 执行」，guest 读数与明文 hello
+        同一组金值（insns=429 ecalls=2 traps=0 blocks=0 wakes=0）；篡改件
+        必须停在 verify failed rc=-3，显式断言它没进执行、没有 guest 输出。
+
+    另有两条自证：关档（USE_CRYPTO=0）编出的目标文件必须零符号（开关是
+    整块裁掉，不是编进来没人调）；日志变异 5 种必须全被抓到（判据不是看见
+    关键字就绿）。密钥不落盘：演示用运行时 key_set + 内存缓冲。
+    """
+    r = _run_check([sys.executable, os.path.join("tools", "crypto_gate.py")])
+    txt = ((r.stdout or "") + (r.stderr or "")).strip()
+    if r.returncode == 0 and "CRYPTO-GATE OK" in txt:
+        ok("crypto",
+           "host 2 configs / python selftest 12 / C<->Python both ways / "
+           "QEMU LA64 seal+run same stat as plain / tampered stopped at "
+           "verify / off-build zero symbols / 5 log mutations caught")
+    else:
+        fail("crypto", txt[-320:])
+
 def check_blk_host():
     """Block-device table: registration, guards, and the compiled-out build.
 
@@ -7270,6 +7302,7 @@ LOCAL_TOOLCHAIN = {
     "fdt": "RV32 cross gcc + LA64 cross gcc + qemu-system-loongarch64",
     "posix-rw": "LA64 cross gcc + make + qemu-system-loongarch64",
     "arkvm": "LA64 / RV32 cross gcc + make + qemu-system-loongarch64 + qemu-system-riscv32",
+    "crypto": "host gcc + LA64 cross gcc + make + qemu-system-loongarch64",
     "modld": "LA64 / RV32 / LA32 cross gcc",
     "payload-sign": "LA64 cross gcc",
     "stack-guard": "LA64 / RV32 cross gcc",
@@ -7386,6 +7419,7 @@ CHECK_TABLE = (
     ("fork", check_fork),
     ("posix-rw", check_posix_rw),
     ("arkvm", check_arkvm),
+    ("crypto", check_crypto),
     ("shell-auth", check_shell_auth),
     ("shellauth-host", check_shellauth_host),
     ("fdtconsole-host", check_fdtconsole_host),

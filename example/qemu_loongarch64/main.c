@@ -54,6 +54,9 @@
 #include "arkrtos_fs.h"
 #include "arkrtos_vfs.h"
 #include "arkrtos_elf.h"       /* ARKRTOS_USE_ELF：ELF64 装载器（M1） */
+#if (ARKRTOS_USE_CRYPTO == 1)
+#include "arkrtos_crypto.h"     /* 静态加密：信封封装与校验（USE_CRYPTO=1 才有） */
+#endif
 #if (ARKRTOS_USE_ARKVM == 1)
 #include "hello_arkvm_blob.h"   /* 编进镜像的 .arkvm 示例（USE_ARKVM=1 才有） */
 #include "svc_demo_arkvm_blob.h" /* M3 系统服务示例（同上） */
@@ -808,6 +811,52 @@ static void task_fs(void)
         }
     }
 #endif
+#if (ARKRTOS_USE_CRYPTO == 1) && (ARKRTOS_USE_ARKVM == 1)
+    /* 静态加密演示：把同一份 hello.arkvm 现场封成信封写进 ramfs，再写一份
+     * 篡改副本。密钥只在内存里装上，不落盘。门禁读的是 `vm run` 对两份文件
+     * 的差别：封装件跑出 guest 输出，篡改件被 tag 拦住。 */
+    if(ok != 0u)
+    {
+        static const uint8 crypto_demo_key[32] =
+        {
+            0x00u,0x11u,0x22u,0x33u,0x44u,0x55u,0x66u,0x77u,
+            0x88u,0x99u,0xAAu,0xBBu,0xCCu,0xDDu,0xEEu,0xFFu,
+            0x00u,0x11u,0x22u,0x33u,0x44u,0x55u,0x66u,0x77u,
+            0x88u,0x99u,0xAAu,0xBBu,0xCCu,0xDDu,0xEEu,0xFFu
+        };
+        static const uint8 crypto_demo_nonce[12] =
+        { 0xA1u,0xA2u,0xA3u,0xA4u,0xA5u,0xA6u,0xA7u,0xA8u,0xA9u,0xAAu,0xABu,0xACu };
+        static uint8 s_env[ARKRTOS_CRYPTO_ENV_HDR_SIZE + 16384u];
+        uint32 env_len = 0u;
+
+        (void)arkrtos_crypto_key_set(0u, crypto_demo_key);
+        rc = arkrtos_crypto_seal(crypto_demo_key, 0u, crypto_demo_nonce,
+                                 (const uint8 *)ark_example_hello_arkvm,
+                                 (uint32)ARK_EXAMPLE_HELLO_ARKVM_LEN,
+                                 s_env, (uint32)sizeof(s_env), &env_len);
+        ARKRTOS_CONSOLE_PRINTF("[CRYPTO] seal hello rc=%lu inner=%lu env=%lu\n",
+                               (unsigned long)((uint32)rc),
+                               (unsigned long)((uint32)ARK_EXAMPLE_HELLO_ARKVM_LEN),
+                               (unsigned long)env_len);
+        if(rc == 0)
+        {
+            rc = arkrtos_vfs_write_file("/mnt/ram/hello_arkvm.enc", s_env, env_len);
+            ARKRTOS_CONSOLE_PRINTF("[CRYPTO] write hello.enc rc=%lu\n",
+                                   (unsigned long)((uint32)rc));
+
+            /* 篡改副本：翻信封密文区第一个字节，tag 必不过。 */
+            s_env[ARKRTOS_CRYPTO_ENV_HDR_SIZE + 0u] ^= 0x01u;
+            rc = arkrtos_vfs_write_file("/mnt/ram/hello_arkvm.bad", s_env, env_len);
+            ARKRTOS_CONSOLE_PRINTF("[CRYPTO] write hello.bad rc=%lu\n",
+                                   (unsigned long)((uint32)rc));
+            s_env[ARKRTOS_CRYPTO_ENV_HDR_SIZE + 0u] ^= 0x01u;
+        }
+        else
+        {
+            ok = 0u;
+        }
+    }
+#endif /* ARKRTOS_USE_CRYPTO */
 
     /* ---- 3c) 列目录 + 读 procfs ---- */
     if(ok != 0u)
@@ -2224,6 +2273,26 @@ static void task_vmdemo(void)
     ARKRTOS_CONSOLE_PRINTF("[VMDEMO] boot self-test: vm run --linux /mnt/ram/lx_demo.arkvm\n");
     (void)arkrtos_arkvm_shell_cmd(4, l_argv);
     arkrtos_task_wait_internal(1000u);
+
+#if (ARKRTOS_USE_CRYPTO == 1)
+    {
+        static char c_arg1[] = "run";
+        static char c_enc[]  = "/mnt/ram/hello_arkvm.enc";
+        static char c_bad[]  = "/mnt/ram/hello_arkvm.bad";
+        static char *c_enc_argv[] = { s_arg0, c_arg1, c_enc };
+        static char *c_bad_argv[] = { s_arg0, c_arg1, c_bad };
+
+        /* 封装件必须与明文 hello 跑出同一行 guest 输出；篡改件必须被 tag
+         * 拦在 execute 之前（只出现 verify failed，没有 guest 输出）。 */
+        ARKRTOS_CONSOLE_PRINTF("[VMDEMO] crypto self-test: vm run /mnt/ram/hello_arkvm.enc\n");
+        (void)arkrtos_arkvm_shell_cmd(3, c_enc_argv);
+        arkrtos_task_wait_internal(1000u);
+
+        ARKRTOS_CONSOLE_PRINTF("[VMDEMO] crypto self-test: vm run /mnt/ram/hello_arkvm.bad\n");
+        (void)arkrtos_arkvm_shell_cmd(3, c_bad_argv);
+        arkrtos_task_wait_internal(1000u);
+    }
+#endif
 
     ARKRTOS_CONSOLE_PRINTF("[VMDEMO] boot self-test: vm run /mnt/ram/svc_demo.arkvm\n");
     (void)arkrtos_arkvm_shell_cmd(3, s_argv);
