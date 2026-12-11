@@ -38,33 +38,33 @@
 > 判据 1、2 是机械的、每轮门禁都跑；判据 3 是手工的、每批交付跑一次并在
 > 本文 §4 留读数；判据 4 已经钉在 `tools/linux_abi_gate.py` 与宿主断言里。
 
-## 3. 当前读数（2026-12-10）
+## 3. 当前读数（2026-12-11，T3 之后）
 
 ```
 $ python tools/linux_abi_coverage.py
   total       327      # asm-generic 号表（不含 __NR_syscalls 哨兵）
-  implemented 136      # LX_SYS_* 共 162 条，其中 26 条是自有/私有号
-  missing     191
-  coverage    41.59%
+  implemented 141      # LX_SYS_* 共 167 条，其中 26 条是自有/私有号
+  missing     186
+  coverage    43.12%
 ```
 
 ```
 $ python tools/coverage_gate.py --jobs 6
-ok   arkrtos_linux_abi  97.68%  (基线 97.60%)      # 11 个 linuxabi* 宿主档行覆盖并集
+ok   arkrtos_linux_abi  97.66%  (基线 97.60%)      # 11 个 linuxabi* 宿主档行覆盖并集
 COVERAGE-GATE OK (82 个模块)
 ```
 
-读法（很重要，别把 38% 当成"还差 62% 就完事"）：
+读法（很重要，别把 43% 当成"还差 57% 就完事"）：
 
-- 132 条覆盖的是**启动到跑起来那一段最要命的号**：`openat`/`read`/`write`/
+- 141 条覆盖的是**启动到跑起来那一段最要命的号**：`openat`/`read`/`write`/
   `mmap`/`brk`/`clone`/`execve`/`wait4`/`clock_gettime`/`rt_sigaction`/
   `futex`/`select`/`socket`/`getrandom`/`rseq`… 也就是 L1/L2 必需的骨架。
-- 195 条欠账里有**相当一部分永远不该做**（`bpf`/`kexec`/`module`/
+- 186 条欠账里有**相当一部分永远不该做**（`bpf`/`kexec`/`module`/
   `swap`/`mount` 这类需要内核子系统或特权模型）；也有**一部分是真实程序
   一启动就会摸的**（`prctl`、`getrusage`、`epoll_create1`、`clock_gettime64`）。
   分桶见 §3.1，排期优先级按"真实样本会不会摸"而不是按号大小。
 
-### 3.1 欠账分桶（互斥，合计 191）
+### 3.1 欠账分桶（互斥；下表是 2026-12-10 快照，合计 191；T3 交掉 G 桶 4 条后为 186）
 
 | 桶 | 条数 | 内容 | 优先级 |
 |----|-----:|------|-------|
@@ -90,6 +90,7 @@ COVERAGE-GATE OK (82 个模块)
 | L2 自研 `ld-ark.so`（`ARKRTOS_USE_DYNLOAD`） | 2×`PASS` + `exit 105`，坏夹具 `exit 127` | `tools/dynlink_gate.py` |
 | L2 真 musl 1.2.5 动态（LA64，自建工具链） | `hello from musl loongarch64` + 全段装载读数 | `docs/真实Linux动态链接-范围与分期.md` §P4 |
 | 号表批 T1：12 个常用号 | `clock_getres`/`getgroups`/`getrlimit`/`setrlimit`/`getppid`/`getgid`/`getegid`/`sysinfo`/`prlimit64`/`membarrier`/`statx`/`clock_getres64`；宿主 **1108 checks / 0 failed**（LA64 布局）+ **124 / 0**（ARM 32 位布局） | `kernelsrc/tests/test_linux_abi_host.c`、`tools/coverage_gate.py` |
+| 号表批 T3：4 个信号号 | `sigaltstack`（`SS_DISABLE`/`SS_ONSTACK`、两向 `-EFAULT`、`-EINVAL`/`-ENOMEM`/`-EPERM`）、`rt_sigtimedwait`(137/421)（从 pending 取号并回填 `siginfo`、`timeout=0` → `-EAGAIN`、到期 re-pend、纳秒越界 `-EINVAL`）、`rt_sigqueueinfo`(138)/`rt_tgsigqueueinfo`(240)（`si_code>0` 拒绝、载荷 `-EFAULT`、`tgid!=tid` → `-ESRCH`）、`SA_ONSTACK` 帧址在 ABI 层按 atop-total 自算；宿主 **6093/6239 行 = 97.66%**（11 档并集，基线 97.60）；QEMU `[linux]` **15 条 check** 全 ok；号表 **141/327 = 43.12%**；全量门禁 **142 passed / 0 failed / 0 skipped** | `kernelsrc/src/arkrtos_linux_abi.c`、`kernelsrc/tests/test_linux_abi_host.c`、`tools/linux_abi_gate.py` |
 | 号表批 T2e：`flock` / `ppoll` / `ppoll_time64` / `rt_sigsuspend` | `flock`（按**打开文件描述**记账：`dup` 共用一把、先关不放、最后一个关才放；两把 `SH` 兼容；`LOCK_NB` 冲突 `-EAGAIN`；表 6 格满 `-ENOLCK`；管道/控制台 `-EINVAL`）、`ppoll`/`ppoll_time64`（复用 `pselect6` 的登记表与截止时刻，`pollfd` 逐格 8 字节；`POLLHUP`/`POLLERR` 不受 `events` 约束；**临时信号掩码** `lx_ss_arm`/`lx_ss_restore` 六条退出路径全复原）、`rt_sigsuspend`（换掩码→等一个未屏蔽信号→`-EINTR` 前复原旧掩码；无任务身份 `-ENOSYS`）；宿主 **1361 / 0**（LA64）、**1411 / 0**（FORCE64）、**1469 / 0**（filemap）、**1717 / 0**（futex）、**1564 / 0**（select，阻塞/重放/EINTR 全在这档）、**1923 / 0**（socket）、**1478 / 0**（sched）、**1411 / 0**（sigio）、**124 / 0**（ARM 32 位）；行覆盖并集 **97.68%**（基线 97.60%）；号表 **136/327 = 41.59%**；欠账：`flock` 的 `-EINTR` 与记录锁跨槽冲突在宿主原理不可达（留 QEMU fork 档，本批未跑） | `kernelsrc/src/arkrtos_linux_abi.c`、`kernelsrc/tests/test_linux_abi_host.c` |
 | 号表批 T2d：7 个 time64 / 两个同族入口 | `clock_gettime64`/`clock_nanosleep64`/`utimensat_time64`/`pselect6_time64`/`futex64`（time64 宽度由 `lx_tspec_read`/`lx_ts_write` 的 layout 参数按号铺开，判据是「同一块内存、两个号、两个不同结果」的差分读数）、`execveat`（含 `AT_EMPTY_PATH`）、`copy_file_range`（只读卷 `-EROFS`，`len==0` 回 0，不写回偏移）；宿主 **1319 checks / 0 failed**（LA64 布局）、**1369 / 0**（FORCE64）、**1427 / 0**（filemap）、**1675 / 0**（futex）、**1464 / 0**（select）、**1823 / 0**（socket）、**124 / 0**（ARM 32 位）；行覆盖 **97.62%**（基线 97.60%）；号表 **132/327 = 40.37%** | `kernelsrc/src/arkrtos_linux_abi.c`、`kernelsrc/tests/test_linux_abi_host.c` |
 | 号表批 T2c：9 个内务/数据号 | `sync`/`syncfs`/`sync_file_range`/`readahead`/`fadvise64`/`fallocate`/`mincore`/`rt_sigpending`/`renameat2`；判据是「只读卷 + 无 swap + 无 RTC」下的真实答复（fallocate 一律 `-EROFS`、mincore 逐页报在核、rt_sigpending = pending ∩ blocked）；宿主 **1280 checks / 0 failed**（LA64 布局）、**1330 / 0**（FORCE64）、**124 / 0**（ARM 32 位）；行覆盖 **97.66%**（基线 97.60%）；号表 **125/327 = 38.23%** | `kernelsrc/tests/test_linux_abi_host.c`、`tools/coverage_gate.py` |
