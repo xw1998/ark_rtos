@@ -690,8 +690,12 @@ LSX 档只验 `$vr0`：它的 128 位图案已经把低 64 位那一份（`$f0`�
   同任务自我投递仍走同一条路（pid == 自己）。
 - **无抢占式投递**：只在系统调用返回点送。程序若一直不调系统调用，信号就一直
   pending（`kill` 返 0 但 handler 不跑）。
-- 无实时信号（1..31 之外一律 `-EINVAL`）、无 `sigaltstack`、无 `SA_RESTART`
-  语义（被信号打断的系统调用不会自动重试）。`siginfo` 与三参派发已有（U-31，
+- 无实时信号（1..31 之外一律 `-EINVAL`）、无 `SA_RESTART` 语义（被信号打断的
+  系统调用不会自动重试）。**备用信号栈 `sigaltstack`(132/ARM 186) 与 `SA_ONSTACK`
+  已支持**（2026-12-11，T3）：装备用栈后带 `SA_ONSTACK` 的 handler 帧真铺在
+  `ss_sp..ss_sp+ss_size` 上，`uc_stack` 如实写栈区间并在处理期间带 `SS_ONSTACK`；
+  `rt_sigtimedwait`(137/421) 与 `rt_sigqueueinfo`(138) / `rt_tgsigqueueinfo`(240)
+  同批实现（见 §8.19 末与 §11）。`siginfo` 与三参派发已有（U-31，
   §8.19）：`SA_SIGINFO` 时 handler 收 `(signo, siginfo_t *, ucontext_t *)`，
   `si_code` / `si_pid` / `si_band` / `si_fd` 按来源填；同一信号**不排队**（只留
   最后一次来源），`si_uid` 恒 0。
@@ -2469,7 +2473,7 @@ handler 被调到，`rt_sigreturn` 之后 `a0` 仍是被打断的那次调用的
 | siginfo 字段 | `si_signo` / `si_errno`(恒 0) / `si_code`；`_kill` 族填 `si_pid` / `si_uid`(恒 0)；`_sigpoll`（SIGIO）填 `si_band` / `si_fd` |
 | `si_code` 来源 | `kill` → `SI_USER`(0)；`tkill` / `tgkill` → `SI_TKILL`(-6)；SIGPIPE（内核代发）→ `SI_USER`；SIGIO → `POLL_IN`(1) |
 | `si_pid` | 发送者任务号；线程档取组长号（Linux `task_tgid_vnr` 语义） |
-| ucontext | `uc_sigmask`（handler 期间生效的屏蔽字）、`uc_mcontext.pc` / `ra` / `tp` / `sp`；`uc_stack.ss_flags = SS_DISABLE`（没有 altstack）、`uc_link = 0` |
+| ucontext | `uc_sigmask`（handler 期间生效的屏蔽字）、`uc_mcontext.pc` / `ra` / `tp` / `sp`；`uc_stack` 如实写「handler 跑在哪个栈上」——没装备用栈时 `ss_flags = SS_DISABLE`、`ss_sp/ss_size = 0`，装了则写真区间、帧真铺在备用栈上时带 `SS_ONSTACK`（2026-12-11）；`uc_link = 0` |
 | 不填的 | 浮点 / 向量现场、其余 GPR、altstack、`si_uid` 的真实 uid（本层没有 uid 概念，恒 0） |
 
 **32 位布局（2026-12-02，ARM EABI / i.MX6ULL 档）：** 结构里的每个指针/`long` 字段
@@ -2639,8 +2643,16 @@ SS_DISABLE`；② 没装 `SA_SIGINFO` 时 `a1` / `a2` 原样不动，但帧里�
    无 `F_OFD_*` 那套 cmd（那是记录锁的 `fcntl` 面）；无 `/proc/locks`。
 4. `ppoll` 单表 64 格 fd；`POLLPRI` / `POLLRDBAND` / `POLLWRBAND` 永不置位；
    `exceptfds` 这类语义本层没有对应物。
-5. `rt_sigsuspend` 只做"换掩码 + 等"，没有 `sigsuspend` 的返回后掩码恢复之外的任何附加语义；
-   `rt_sigtimedwait` / `rt_sigqueueinfo` / `sigaltstack` 仍在 T3。
+5. `rt_sigsuspend` 只做"换掩码 + 等"，没有 `sigsuspend` 的返回后掩码恢复之外的任何附加语义。
+6. **T3 信号面（2026-12-11）：`sigaltstack`(132)/`SA_ONSTACK`、`rt_sigtimedwait`
+   (137/421)、`rt_sigqueueinfo`(138)、`rt_tgsigqueueinfo`(240) 已交**，取舍如实登记：
+   ① pending 只有一位、**同一信号不排队**，`rt_sigqueueinfo` 的 `si_value` 不带、只留
+   最后一次来源；② 无实时信号 32..64；③ `SS_AUTODISARM` 不支持（带它按未知位
+   `-EINVAL`）；④ `ss_on` 是「本层铺过一帧到备用栈」的近似标记，`rt_sigreturn` 时按
+   装回的 sp 是否仍在备用栈区间清掉——嵌套投递时可能与 Linux 的 `on_sig_stack()` 有
+   细微出入；⑤ `rt_sigtimedwait` 的阻塞复用临时掩码 + `LX_RET_RETRY`，端口不能重放时
+   如实 `-EAGAIN`（不假装睡过），截止时刻是**存**的（重放不重算）；⑥ 仍然没有
+   `SA_RESTART`。
 
 
 ## 9 开关与零体积

@@ -687,8 +687,14 @@ target's `sig_pending`; if the target is parked in a blocking `wait4`,
 out of its next syscall. Self-delivery still goes through the same path.
 - **No preemptive delivery**: only at the syscall return point. A program that
   never enters the kernel keeps the signal pending (`kill` returns 0, no handler).
-- No real-time signals, no `sigaltstack`, no `SA_RESTART` semantics (an
-  interrupted syscall is not retried). `siginfo` and three-argument dispatch
+- No real-time signals and no `SA_RESTART` semantics (an interrupted syscall is
+  not retried). **The alternate signal stack `sigaltstack`(132 / ARM 186) and
+  `SA_ONSTACK` are supported** (2026-12-11, T3): once a stack is armed, a frame
+  for an `SA_ONSTACK` handler really lands on `ss_sp..ss_sp+ss_size`, and
+  `uc_stack` reports that range (with `SS_ONSTACK` while the handler runs);
+  `rt_sigtimedwait`(137/421) and `rt_sigqueueinfo`(138) / `rt_tgsigqueueinfo`(240)
+  landed in the same batch (see the end of section 8.19 and section 11).
+  `siginfo` and three-argument dispatch
   exist (U-31, section 8.19): with `SA_SIGINFO` the handler receives
   `(signo, siginfo_t *, ucontext_t *)`, with `si_code` / `si_pid` / `si_band` /
   `si_fd` filled by source; the same signal is **not queued** (only its latest
@@ -2734,7 +2740,7 @@ the signal, why, and the context that was interrupted (`ucontext_t`). U-31 adds 
 | siginfo fields | `si_signo` / `si_errno` (always 0) / `si_code`; the `_kill` family fills `si_pid` / `si_uid` (always 0); `_sigpoll` (SIGIO) fills `si_band` / `si_fd` |
 | `si_code` by source | `kill` -> `SI_USER` (0); `tkill` / `tgkill` -> `SI_TKILL` (-6); SIGPIPE (kernel-generated) -> `SI_USER`; SIGIO -> `POLL_IN` (1) |
 | `si_pid` | the sending task id; on the thread profile the group leader (Linux `task_tgid_vnr` semantics) |
-| ucontext | `uc_sigmask` (the mask in effect inside the handler), `uc_mcontext.pc` / `ra` / `tp` / `sp`; `uc_stack.ss_flags = SS_DISABLE` (no altstack), `uc_link = 0` |
+| ucontext | `uc_sigmask` (the mask in effect inside the handler), `uc_mcontext.pc` / `ra` / `tp` / `sp`; `uc_stack` reports which stack the handler runs on — `ss_flags = SS_DISABLE` and `ss_sp/ss_size = 0` when no altstack is armed, or the real range (with `SS_ONSTACK` when the frame actually landed there, 2026-12-11); `uc_link = 0` |
 | not filled | FP / vector state, the other GPRs, altstack, and a real `si_uid` (this layer has no uid concept; it is always 0) |
 
 **32-bit layout (2026-12-02, ARM EABI / i.MX6ULL profile).** Every pointer / `long`
@@ -2816,7 +2822,14 @@ the frame still carries a siginfo; (3) `tkill` -> `si_code = SI_TKILL`; (4) SIGP
 
 **Boundaries.** (1) The same signal is not queued; only its latest source is kept. (2)
 `si_uid` is always 0 (no uid concept here). (3) `ucontext` fills only `uc_sigmask` and
-pc / ra / tp / sp: no FP / vector state, no altstack, no `uc_link`. (4) Writing the
+pc / ra / tp / sp: no FP / vector state, no `uc_link`. (4) As of 2026-12-11 an
+`SA_ONSTACK` frame really lands on the armed alternate stack (`ss_on` is an
+approximation of "this layer laid a frame on the altstack", cleared at
+`rt_sigreturn` by whether the restored sp is still inside the range; nested
+delivery may differ slightly from Linux's `on_sig_stack()`); pending is still a
+single bit (no queueing, no `si_value`), `SS_AUTODISARM` is unsupported, and
+`rt_sigtimedwait` answers `-EAGAIN` honestly when the port cannot replay the
+syscall. (4b) Writing the
 `ucontext` has no effect. (5) The header size is derived from the machine word and the frame
 buffer is sized in **bytes** - that one is a real bug U-31 uncovered, see section 11 (11th
 entry). (6) The `siginfo_t` / `ucontext_t` handed to a `SA_SIGINFO` handler live on the

@@ -12363,7 +12363,8 @@ QEMU-A7-LINUX-GATE OK (Linux ELF ABI end-to-end on mcimx6ul-evk)
 
 - 夹具是**静态** ELF：无动态链接 / `ld.so` / 重定位、无 `fork`、无 `mmap`
   真语义。信号帧（ARM 32 位 `sigcontext` 布局）自 2026-12-04 起**已有端到端
-  读数**，见 §26.10；仍不覆盖 `sigaltstack`、实时信号排队、`SA_RESTART`。
+  读数**，见 §26.10；`sigaltstack`/`SA_ONSTACK` 自 T3（2026-12-11）已实现，
+  仍不覆盖实时信号排队、`SA_RESTART`。
   这些在 `docs/欠账盘点.md` 里单列，不在这一档判。
 - 无按需缺页、`mprotect` 逐页权限、COW、页替换、ASID（每次切表
   `TLBIALL`）。随「MMU 档真语义」一起做。
@@ -12426,9 +12427,9 @@ svc 0`）回跳」列为**待验证**。这一节把它收掉：第二份 ELF �
 `exit_by_signal=1`，`wait4` 侧才能报 `WIFSIGNALED` 而不是把「被信号打死」说成
 「正常退出 143」。见 [已知限制](已知限制.md) 的 ARM Linux ABI 行。
 
-**边界**：仍是 QEMU（L2 载体）读数，不是真硅；`sigaltstack` / `SA_ONSTACK` /
-实时信号排队 / `SA_RESTART` 未做（与 LA64 同一档边界）；只有单核、只在
-「系统调用返回前投递」这一个投递点。
+**边界**：仍是 QEMU（L2 载体）读数，不是真硅；`sigaltstack` / `SA_ONSTACK` 自
+T3（2026-12-11）已实现，实时信号排队 / `SA_RESTART` 未做（与 LA64 同一档边界）；
+只有单核、只在「系统调用返回前投递」这一个投递点。
 
 ## 27. Cortex-A7 中断核心档：GIC 控制器 + SGI 真投递（2026-11-30）
 

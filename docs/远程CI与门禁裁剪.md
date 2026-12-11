@@ -84,7 +84,7 @@ payload-sign, stack-guard, sec-crc
 
 ```bash
 export PATH="D:/AItools/msys2/msys64/mingw32/bin:D:/AItools/msys2/msys64/ucrt64/bin:D:/AItools/msys2/msys64/usr/bin:/d/PortableGit/cmd:$PATH"
-export TMP=/d/AItools/tmp TEMP=/d/AItools/tmp TMPDIR=/d/AItools/tmp
+export TMP='D:/AItools/tmp' TEMP='D:/AItools/tmp' TMPDIR='D:/AItools/tmp'
 export CC="D:/AItools/msys2/msys64/mingw32/bin/gcc.exe"
 export ARKRTOS_HOST_CC="D:/AItools/msys2/msys64/mingw32/bin/gcc.exe"
 export ZIG_GLOBAL_CACHE_DIR='D:/AItools/tmp/zig-cache' ZIG_LOCAL_CACHE_DIR='D:/AItools/tmp/zig-cache'
@@ -98,9 +98,15 @@ export PYTHONUTF8=1 PYTHONIOENCODING=utf-8
 2. **`ucrt64/bin` 要在 PATH 里**：`qemu-system-*` 与 `arm-none-eabi-gcc` 都在那儿，
    `smp` / `imx6ul-*` / `paging` / `elf` / `smp-sym` 靠 `which` 找它们，缺了就变成
    「找不到 qemu（跳过＝假绿）」。
-3. **`TMP` / `TEMP` / `TMPDIR` 指到 `/d/AItools/tmp`（MSYS 路径）**：不设时 MSYS2
-   的 `cc1` / `as` 回退到 `C:\Windows`，报 `Fatal error: can't create
+3. **`TMP` / `TEMP` / `TMPDIR` 要给 `D:/AItools/tmp`（Windows 路径）**：不设时
+   MSYS2 的 `cc1` / `as` 回退到 `C:\Windows`，报 `Fatal error: can't create
    C:\Windows\ccXXXX.o`。这同时是本机红线——临时文件不许落 C 盘。
+   写 MSYS 风格的 `/d/AItools/tmp` 也「看起来能过」：登录 bash（`bash -l`）启动原生
+   进程时会把 `/d/...` 转成 `D:\...`。但那条转换只在 `-l` 下成立，且**不登录的
+   bash 根本不把 `TMP` 传给原生子进程**——2026-12-11 实跑时，原生 python 的
+   `tempfile.gettempdir()` 直接回 `C:\Windows\Temp`，`format` / `encoding` /
+   `api-doc` / `layout-check` 等用临时文件的检查 0.1 s 集体假红。要 Windows 路径，
+   不要依赖转换。
 4. **`CC` 与 `ARKRTOS_HOST_CC` 都指到 mingw32 的 gcc，且 `mingw32/bin` 排在
    `ucrt64/bin` 之前**：`ucrt64/bin` 摆在最前时 `which gcc` 会选中 ucrt64 那份
    （x86_64，不是 i686/ILP32），它的 binutils 在非 ASCII 路径下同样报上面那条
@@ -120,6 +126,15 @@ export PYTHONUTF8=1 PYTHONIOENCODING=utf-8
    的输出会触发 `UnicodeEncodeError: 'gbk' codec can't encode '\u03f5'`，进程直接崩。
    Python 自身也要用 `env -u PYTHONHOME -u PYTHONPATH` 起（宿主 `PYTHONHOME` 指向
    C 盘 3.12，会 `SRE module mismatch`）。
+
+8. **一轮门禁被中途 kill 后，不要直接接着跑下一轮**：并行档把 28 项共用
+   `build/<板>` 的检查放进互斥泳道，但那只是「彼此不并发」。上一轮被杀掉时，
+   它起过的 `make` / `qemu-system-*` 子进程可能还在改同一棵树，下一轮的
+   `linux-abi` 就会用一个别人正在重编的镜像，跑出 `[rseq] 17 != 16`、
+   4 条 FAIL 这种「代码没坏、读数对不上」的红（2026-12-11 实跑过一次：
+   单独复跑 `tools/linux_abi_gate.py` 全绿，清掉 `build/qemu_loongarch64`
+   再跑全量也全绿）。收场办法：先确认没有残留 `qemu-system-*` / `make`，
+   再清 `build/qemu_loongarch64`，然后重跑。
 
 `tools/arkvm_gate.py` 自己解决了第 2、3 条：它在 `build()` 里把 `ucrt64/bin` 与
 `usr/bin` 前置进子进程 `PATH`、把 `TMP*` 钉到 `D:/AItools/tmp`，所以单独跑它不

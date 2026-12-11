@@ -35,7 +35,7 @@
      `arkrtos_elf.c` / la64 port / `elf/linux_hello.c` 全编得过。
   E. 号表对账：源里的 `LX_SYS_*` 与 asm-generic 的 Linux UAPI 号逐条相等；
      LA64 的分界是「`syscall` 立即数 == 0」，RV32 的分界是 0x10..0x22 留给 Ark。
-  F. QEMU 真读数：`[linux]` 的 14 条 check 全 ` ok`（一条 FAIL 都不许）、
+  F. QEMU 真读数：`[linux]` 的 15 条 check 全 ` ok`（一条 FAIL 都不许）、
      `PASS: every syscall answered as specified`、`exit code 7`；`[pipe]` 的
      30 条、`[sig]` 的 31 条、`[dup]` 的 56 条同理（PASS 行 + 退出码
      55 / 138 / 56）；并且同一次启动里 hello/modhello/FS 的读数仍在（兼容层
@@ -162,7 +162,7 @@ EXPECT_SYS = {
 }
 
 # 程序自己打印的检查条数（linux_hello.c 里每一个 check() 一行）
-EXPECT_CHECKS = 14
+EXPECT_CHECKS = 15
 # 管道夹具（linux_pipe.c）的 check 条数：O_NONBLOCK 档 16 条（pipe2 rc /
 # 两个 fd / 写 5 字节 / 读 5 字节 / 内容逐字节 / 空读 -EAGAIN / 关写端 /
 # 读回 EOF / O_CLOEXEC 被接受的两条 / 第二条 pipe2 / 满时短写 / 读回 256 /

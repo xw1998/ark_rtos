@@ -35,7 +35,7 @@
 | --- | --- | --- |
 | 「真实二进制要什么」的可复算清单 | **已交付** | 探针两份真样本实测，见 §4 |
 | 探针自身不会把坏输入判绿、不会和能力表各说各话 | **已交付** | 门禁 7 项全过，见 §9 |
-| 内核侧「哪些号真的被发出来」的按号直方图 | **已交付（开关默认关）** | QEMU 读数 11 个号，见 §8 |
+| 内核侧「哪些号真的被发出来」的按号直方图 | **已交付（开关默认关）** | QEMU 读数见 §8 |
 | 真实发行版二进制**能跑起来** | **静态档与动态档都跑通了（2026-12-06）** | §5.3：glibc 静态 hello；动态档：真 glibc 2.28 `ld.so.1` + `libc.so.6` + `hello`，四条判据 + 反向判据全过（[真实Linux动态链接-范围与分期](真实Linux动态链接-范围与分期.md) §3 P3） |
 | 某个具体发行版镜像的完整 syscall 分布 | **没有** | 二进制跑不起来就采不到，见 §8 边界 |
 
@@ -560,27 +560,27 @@ make -f example/qemu_loongarch64/Makefile -j8 \
      EXTRA_CFLAGS="-DARKRTOS_USE_DYNLOAD=1 -DARKRTOS_LINUX_ABI_SYSSTAT=1"
 ```
 
-QEMU 实测（`elf_demo.c` 在 linux demo 之后直接打印，因为这块板没有交互式输入，
-不落串口就等于没人验过）：
+QEMU 实测（`elf_demo.c` 在一串演示跑完后打印；这块板没有交互式输入，不落串口就
+等于没人验过）。注意兼容层状态是**每次 exec 重置**的（`arkrtos_elf.c` 在新任务挂进
+就绪集前调 `arkrtos_linux_abi_reset()`），所以直方图始终属于**最近一次 exec 的程序**
+——这里是打印前最后跑的信号演示：
 
 ```
-[lxstat] slots=11 overflow=0
-[lxstat] nr 64 x102    (write)
-[lxstat] nr 160 x1     (uname)
-[lxstat] nr 113 x2     (clock_gettime)
-[lxstat] nr 132 x1     (sigaltstack：未实现号，回 -38)
-[lxstat] nr 172 x1     (getpid)
-[lxstat] nr 214 x2     (brk)
-[lxstat] nr 222 x1     (mmap)
-[lxstat] nr 56 x2      (openat)
-[lxstat] nr 63 x1      (read)
-[lxstat] nr 57 x1      (close)
-[lxstat] nr 93 x1      (exit)
+[lxstat] slots=7 overflow=0
+[lxstat] nr 172 x1      (getpid)
+[lxstat] nr 64 x168     (write)
+[lxstat] nr 134 x8      (rt_sigaction)
+[lxstat] nr 129 x7      (kill)
+[lxstat] nr 139 x3      (rt_sigreturn)
+[lxstat] nr 135 x3      (rt_sigprocmask)
+[lxstat] nr 131 x1      (tgkill)
 ```
 
-同一次启动里 `[linux] sigaltstack(unknown nr) -> -38 ok`、`PASS: every syscall
-answered as specified`、`finished after 0 ms, exit code 7` 都在，
-`[ELF]`/`[FS]` 旁路读数也在——**兼容层不许把别人的演示搞坏**。
+同一次启动里 linux 演示的逐号读数直接以 `[linux] ...` 行落串口：`[linux]
+sigaltstack(NULL,NULL) -> 0 ok`（T3 起 132 已实现）、`[linux] unknown nr 103
+-> -38 ok`（未实现号回 `-ENOSYS`）、`PASS: every syscall answered as specified`、
+`finished after 0 ms, exit code 7` 都在，`[ELF]`/`[FS]` 旁路读数也在——
+**兼容层不许把别人的演示搞坏**。
 
 交互式使用时：
 
@@ -591,16 +591,16 @@ nr  64 write           x102
 ...
 ```
 
-**边界（必须写死）**：这 11 个号来自 `example/qemu_loongarch64/elf/linux_hello.c`
-的**合成触发**，不是真实发行版二进制的分布。真实分布要等 §5 第 1 条（地址空间）
-放开、二进制真能跑到 `main` 之后才采得到。`lxstat` 的 shell 命令本身只有
+**边界（必须写死）**：这些号来自各演示程序的**合成触发**（这里恰好是信号演示的
+kill/rt_sigprocmask/rt_sigaction/rt_sigreturn；linux 演示自己的号见上面的 `[linux]`
+行），不是真实发行版二进制的分布。真实分布要等 §5 第 1 条（地址空间）放开、
+二进制真能跑到 `main` 之后才采得到。`lxstat` 的 shell 命令本身只有
 「编译 + 注册」级证据（QEMU 没有交互式输入），串口证据来自上面的直方图打印。
 
-另外，`linux_hello.c` 有一条负例 `<未实现的号> -> -ENOSYS`（B5b 起用
-`sigaltstack`(132)；早前用的 `getrandom`(278) 自 B4 已实现，传空缓冲回的是
-`-EFAULT`，不能再当「未知号」）：原来的 13 条 check **没有一条**打到
-「未实现的号」，没有它就证明不了「未知号被计数」。这也是直方图存在的理由
-——总数会算 `-ENOSYS`，直方图才回答「是哪个号」。
+另外，`linux_hello.c` 现有的正负例：`sigaltstack(NULL,NULL) -> 0`（T3 起 132 已
+实现）与 `<未实现的号 103> -> -ENOSYS`（早前用 `getrandom`(278)，B4 实现后传空
+缓冲回 `-EFAULT`，改回私有号 103）。到这个版本是 15 条 check，其中「未实现的号被
+计数」由 nr 103 这条负例覆盖——总数会算 `-ENOSYS`，直方图才回答「是哪个号」。
 
 ### 8.1 失败回看环（同一个开关，2026-12-06）
 
@@ -713,7 +713,7 @@ py -3 tools/realbin_gate.py        # 7 项，全过打印 REALBIN-GATE OK
    glibc 形态的 TCB（`tcbhead_t`/`dtv`）、`R_LARCH_TLS_TPREL64` 重定位。
    静态 TLS 落位（§5.4）、FCSR（§5.5）与 LSX 向量寄存器（§5.7）都已有读数；
    只剩 LASX（`$xr0..$xr31`）不保存，用到落 `Ecode=13 INE`。
-3. `[lxstat]` 的读数是**合成触发**的 11 个号，不是真实分布（见 §8）。
+3. `[lxstat]` 的读数是**合成触发**的少量号（当前是信号演示的 7 个），不是真实分布（见 §8）。
 4. 探针不解析 `PT_NOTE`、不读 `.gnu.attributes`（ABI 标记）、不判 `RELRO`
    到「能否强制」这一层——`RELRO=True` 只是描述，不构成 blocker。
 5. 探针的 sysroot 搜索只覆盖 7 个常见子目录，深度 3；发行版镜像里那种

@@ -187,6 +187,12 @@ int main(void)
 #define T_NR_PPOLL             (73u)
 #define T_NR_RT_SIGSUSPEND     (133u)
 #define T_NR_PPOLL64           (414u)
+/* T3 信号面（2026-12-11）：sigaltstack / rt_sigtimedwait / rt_sigqueueinfo。 */
+#define T_NR_SIGALTSTACK       (132u)
+#define T_NR_RT_SIGTIMEDWAIT   (137u)
+#define T_NR_RT_SIGQUEUEINFO   (138u)
+#define T_NR_RT_TGSIGQUEUEINFO (240u)
+#define T_NR_RT_SIGTIMEDWAIT64 (421u)
 /* flock 的 op 位（Linux 值） */
 #define T_LOCK_SH              (1u)
 #define T_LOCK_EX              (2u)
@@ -532,6 +538,28 @@ int main(void)
 #define T_HANDLER           (0x02000800UL)
 #define T_RESTORER          (0x02000C00UL)
 
+/* T3 信号面（2026-12-11）：备用栈 / stack_t / timespec / siginfo 的小缓冲。
+ * 都落在用户窗口里、离既有夹具的偏移很远；备用栈放在 0x300000 起 32 KB，
+ * 窗口到 0x400000，够铺任何一帧。 */
+#define T_STK_IN_OFF        (0x02100u)   /* 入参 struct stack_t */
+#define T_STK_OUT_OFF       (0x02200u)   /* 出参 struct stack_t */
+#define T_SIQ_OFF           (0x02300u)   /* siginfo_t：queueinfo 入参 / timedwait 回填 */
+#define T_TS_OFF            (0x02500u)   /* 相对 timespec */
+#define T_ALT_OFF           (0x300000u)  /* 备用栈低端（相对窗口） */
+#define T_ALT_SIZE          (0x8000u)    /* 32 KB */
+#define T_SA_ONSTACK        (0x08000000UL)/* asm-generic 的 SA_ONSTACK */
+#if (T_ABI_ILP32 == 1)
+#define T_STK_OFF_FLAGS     (4u)
+#define T_STK_OFF_SIZE      (8u)
+#define T_UC_SS_SP          (8u)
+#define T_UC_SS_SIZE        (16u)
+#else
+#define T_STK_OFF_FLAGS     (8u)
+#define T_STK_OFF_SIZE      (16u)
+#define T_UC_SS_SP          (16u)
+#define T_UC_SS_SIZE        (32u)
+#endif
+
 /* ---------------- 断言 ---------------- */
 
 static int g_checks;
@@ -620,6 +648,23 @@ static unsigned long long u_get64(uint32 off)
         v |= ((unsigned long long)g_user[off + i]) << (8u * i);
     }
     return v;
+}
+
+/* 按目标 ABI 的 struct stack_t 布局写一份（sp/flags/size 三字段）。ILP32
+ * 是 {sp@0,flags@4,size@8}，LP64 是 {sp@0,flags@8,size@16}——与内核侧
+ * LX_STK_OFF_* 同一套判据。 */
+static void __attribute__((unused)) sig_stk_put(uint32 off, unsigned long sp, uint32 flags,
+                        unsigned long size)
+{
+#if (T_ABI_ILP32 == 1)
+    u_put32(off + 0u, (uint32)sp);
+    u_put32(off + 4u, flags);
+    u_put32(off + 8u, (uint32)size);
+#else
+    u_put64(off + 0u, (unsigned long long)sp);
+    u_put32(off + 8u, flags);
+    u_put64(off + 16u, (unsigned long long)size);
+#endif
 }
 
 /* 单字节读数：断言「第 N 个字节的值」时必须用这个，不能拿 u_get32 去读
@@ -12788,6 +12833,340 @@ static void t_sigsuspend(t_ctx *c)
     arkrtos_current_task_id = 7;
 }
 
+/* T3 信号面（2026-12-11）：sigaltstack(132) / rt_sigtimedwait(137,421) /
+ * rt_sigqueueinfo(138) / rt_tgsigqueueinfo(240)。
+ *
+ * 三件事各有各的读数：
+ *   - sigaltstack：EINVAL / ENOMEM / EFAULT / EPERM 的参数面，启用—查询—关闭
+ *     的状态往返，以及「带 SA_ONSTACK 的帧真铺在备用栈上」——判据是 sp 落进
+ *     [ss_sp, ss_sp+ss_size)、整帧不越顶、uc_stack 带 SS_ONSTACK、端口没被叫去
+ *     算普通栈地址（reserve_calls 保持 0）；
+ *   - rt_sigqueueinfo：si_signo 不符 / 内核专用 si_code(>0) / info 空 / 目标不在
+ *     / 正常投递（帧里的 si_code 如实是 -1、si_pid 是发送者）；
+ *   - rt_sigtimedwait：把 pending 取走并回填 siginfo、timeout=0 立即 EAGAIN、
+ *     端口不重放回 EAGAIN、能重放时登记 + 睡一个时间片，且截止时刻是**存**的
+ *     而不是每次重放重算。
+ *
+ * 备用栈当「一块没人用的高地址」放在窗口里（T_ALT_OFF 起 32 KB）。用户内存
+ * 是模拟的，帧能不能落进去由 copy_to_user 的窗口判据兜底。 */
+static void t_sig_extra(t_ctx *c)
+{
+    uint32 foff;
+    int32  me;
+    uint32 saved_ms = g_ms;
+
+    /* ================= sigaltstack 参数面 ================= */
+    fresh(c);
+
+    /* 只有 oss：查询一个没装备用栈的进程 → flags=SS_DISABLE、sp/size=0。 */
+    sig_stk_put(T_STK_OUT_OFF, 0UL, 0u, 0UL);
+    (void)call(c, T_NR_SIGALTSTACK, 0UL, u_ptr(T_STK_OUT_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "sigaltstack(NULL,oss) 查询成功");
+    ck_u(u_get32(T_STK_OUT_OFF + T_STK_OFF_FLAGS), 2u,
+         "未装备用栈：oss.flags = SS_DISABLE");
+    ck_u(u_get32(T_STK_OUT_OFF + 0u), 0u, "未装备用栈：oss.ss_sp = 0");
+    ck_u(u_get32(T_STK_OUT_OFF + T_STK_OFF_SIZE), 0u,
+         "未装备用栈：oss.ss_size = 0");
+
+    /* 认不出的 flag 位 → -EINVAL */
+    sig_stk_put(T_STK_IN_OFF, u_ptr(T_ALT_OFF), 8u, (unsigned long)T_ALT_SIZE);
+    (void)call(c, T_NR_SIGALTSTACK, u_ptr(T_STK_IN_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "sigaltstack 未知 flag 位 → -EINVAL");
+
+    /* sp=0 且不是 DISABLE → -EINVAL */
+    sig_stk_put(T_STK_IN_OFF, 0UL, 0u, (unsigned long)T_ALT_SIZE);
+    (void)call(c, T_NR_SIGALTSTACK, u_ptr(T_STK_IN_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "sigaltstack sp=0 且未 DISABLE → -EINVAL");
+
+    /* 栈短于 MINSIGSTKSZ(2048) → -ENOMEM */
+    sig_stk_put(T_STK_IN_OFF, u_ptr(T_ALT_OFF), 0u, 1024UL);
+    (void)call(c, T_NR_SIGALTSTACK, u_ptr(T_STK_IN_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOMEM, "sigaltstack size<MINSIGSTKSZ → -ENOMEM");
+
+    /* 入参指针不可读 → -EFAULT */
+    (void)call(c, T_NR_SIGALTSTACK, U_BASE - 8UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "sigaltstack ss 指针不可读 → -EFAULT");
+
+    /* oss 指针不可写 → -EFAULT（查询侧写回失败那一行） */
+    (void)call(c, T_NR_SIGALTSTACK, 0UL, U_BASE - 8UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "sigaltstack oss 指针不可写 → -EFAULT");
+
+    /* 正常启用，并查询回来 */
+    sig_stk_put(T_STK_IN_OFF, u_ptr(T_ALT_OFF), 0u, (unsigned long)T_ALT_SIZE);
+    (void)call(c, T_NR_SIGALTSTACK, u_ptr(T_STK_IN_OFF), u_ptr(T_STK_OUT_OFF),
+               0UL, 0UL);
+    ck_ret(c, 0, "sigaltstack 装备用栈");
+    ck_u(u_get32(T_STK_OUT_OFF + T_STK_OFF_FLAGS), 0u,
+         "刚装备用栈：oss.flags = 0");
+    ck_u(u_get32(T_STK_OUT_OFF + 0u), (uint32)u_ptr(T_ALT_OFF),
+         "查询回来的 ss_sp 是装进去的那个");
+    ck_u(u_get32(T_STK_OUT_OFF + T_STK_OFF_SIZE), (uint32)T_ALT_SIZE,
+         "查询回来的 ss_size 是装进去的那个");
+
+    /* 关掉 → 查询是 SS_DISABLE */
+    sig_stk_put(T_STK_IN_OFF, 0UL, 2u, 0UL);
+    (void)call(c, T_NR_SIGALTSTACK, u_ptr(T_STK_IN_OFF), u_ptr(T_STK_OUT_OFF),
+               0UL, 0UL);
+    ck_ret(c, 0, "sigaltstack SS_DISABLE 关闭");
+    ck_u(u_get32(T_STK_OUT_OFF + T_STK_OFF_FLAGS), 2u,
+         "关闭后查询 = SS_DISABLE");
+
+    /* ============ 带 SA_ONSTACK 的投递真铺在备用栈上 ============ */
+    fresh(c);
+    ck(sig_install_flags(c, 12u, T_HANDLER, T_RESTORER, 0UL, T_SA_ONSTACK) == 0,
+       "安装带 SA_ONSTACK 的 SIGUSR2");
+    sig_stk_put(T_STK_IN_OFF, u_ptr(T_ALT_OFF), 0u, (unsigned long)T_ALT_SIZE);
+    (void)call(c, T_NR_SIGALTSTACK, u_ptr(T_STK_IN_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "SA_ONSTACK 用例：装备用栈");
+    c->reserve_calls = 0;
+    (void)call(c, T_NR_KILL, 7UL, 12UL, 0UL, 0UL);
+
+    ck_u(c->ret, 12u, "SA_ONSTACK 投递后 a0 = 信号号");
+    ck_u(c->reg[T_UREG_ERA], T_HANDLER, "SA_ONSTACK：era 指向处理函数");
+    ck(c->reserve_calls == 0u, "SA_ONSTACK：没让端口算普通栈地址");
+    foff = (uint32)((((unsigned long)T_ALT_OFF + (unsigned long)T_ALT_SIZE) -
+                     (unsigned long)T_FRAME_TOTAL) & ~0xFUL);
+    ck_u(c->reg[T_UREG_SP], u_ptr(foff), "SA_ONSTACK：sp 在备用栈顶往下");
+    ck((c->reg[T_UREG_SP] >= u_ptr(T_ALT_OFF)) &&
+       ((c->reg[T_UREG_SP] + (unsigned long)T_FRAME_TOTAL) <=
+        u_ptr(T_ALT_OFF + T_ALT_SIZE)),
+       "SA_ONSTACK：整帧在备用栈区间内");
+    ck_u(u_get32(foff + 0u), T_SIGFRAME_MAGIC32, "SA_ONSTACK 帧头 magic");
+    ck_u(u_get32(foff + 4u), 12u, "SA_ONSTACK 帧头记信号号");
+    ck_u(u_get32(foff + T_UC_OFF + T_UC_SS_SP), (uint32)u_ptr(T_ALT_OFF),
+         "uc_stack.ss_sp = 备用栈");
+    ck_u(u_get32(foff + T_UC_OFF + T_UC_SS_SIZE), (uint32)T_ALT_SIZE,
+         "uc_stack.ss_size = 备用栈长");
+    ck_u(u_get32(foff + T_UC_OFF + T_UC_SS_FLAGS), 1u,
+         "uc_stack.ss_flags 带 SS_ONSTACK");
+
+    /* 在备用栈上：查询要报 SS_ONSTACK，换栈/关栈一律 -EPERM */
+    (void)call(c, T_NR_SIGALTSTACK, 0UL, u_ptr(T_STK_OUT_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "在栈上查询 sigaltstack");
+    ck_u(u_get32(T_STK_OUT_OFF + T_STK_OFF_FLAGS), 1u,
+         "在栈上：flags = SS_ONSTACK");
+    sig_stk_put(T_STK_IN_OFF, u_ptr(T_ALT_OFF), 0u, (unsigned long)T_ALT_SIZE);
+    (void)call(c, T_NR_SIGALTSTACK, u_ptr(T_STK_IN_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "在栈上换备用栈 → -EPERM");
+    sig_stk_put(T_STK_IN_OFF, 0UL, 2u, 0UL);
+    (void)call(c, T_NR_SIGALTSTACK, u_ptr(T_STK_IN_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "在栈上关备用栈 → -EPERM");
+
+    /* rt_sigreturn 把快照装回（host 桩只拷缓冲、不改寄存器），帧仍在备用栈上，
+     * 本层保持 ss_on。这里只断言快照被装回，不断言 ss_on 的清除——host 没有
+     * 真实寄存器恢复，那条判据由真机负责。 */
+    c->reg[T_UREG_SP] = u_ptr(foff);
+    (void)call(c, T_NR_RT_SIGRETURN, 0UL, 0UL, 0UL, 0UL);
+    ck(c->import_calls == 1, "SA_ONSTACK：rt_sigreturn 装回快照");
+
+    /* ================= rt_sigqueueinfo ================= */
+    fresh(c);
+    me = 7;
+
+    /* si_signo 与 sig 不一致 → -EINVAL */
+    u_put32(T_SIQ_OFF + 0u, 10u);
+    u_put32(T_SIQ_OFF + 4u, 0u);
+    u_put32(T_SIQ_OFF + 8u, 0u);
+    (void)call(c, T_NR_RT_SIGQUEUEINFO, (unsigned long)me, 11UL,
+               u_ptr(T_SIQ_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "rt_sigqueueinfo si_signo != sig → -EINVAL");
+
+    /* sig=0 → -EINVAL */
+    (void)call(c, T_NR_RT_SIGQUEUEINFO, (unsigned long)me, 0UL,
+               u_ptr(T_SIQ_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "rt_sigqueueinfo sig=0 → -EINVAL");
+
+    /* info 空 → -EFAULT */
+    (void)call(c, T_NR_RT_SIGQUEUEINFO, (unsigned long)me, 10UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "rt_sigqueueinfo info=NULL → -EFAULT");
+
+    /* info 指针非空但不可读 → -EFAULT（copy_from_user 失败那一行） */
+    (void)call(c, T_NR_RT_SIGQUEUEINFO, (unsigned long)me, 10UL,
+               U_BASE - 8UL, 0UL);
+    ck_ret(c, -T_EFAULT, "rt_sigqueueinfo info 指针不可读 → -EFAULT");
+
+    /* 内核专用 si_code(>0) → -EPERM */
+    u_put32(T_SIQ_OFF + 0u, 10u);
+    u_put32(T_SIQ_OFF + 8u, 1u);
+    (void)call(c, T_NR_RT_SIGQUEUEINFO, (unsigned long)me, 10UL,
+               u_ptr(T_SIQ_OFF), 0UL);
+    ck_ret(c, -T_EPERM, "rt_sigqueueinfo si_code>0 → -EPERM");
+
+    /* 目标不是自己 → -ESRCH */
+    u_put32(T_SIQ_OFF + 8u, 0xFFFFFFFFu);   /* si_code = -1 放行 */
+    (void)call(c, T_NR_RT_SIGQUEUEINFO, 43UL, 10UL, u_ptr(T_SIQ_OFF), 0UL);
+    ck_ret(c, -T_ESRCH, "rt_sigqueueinfo 目标不在 → -ESRCH");
+
+    /* 正常投递：帧里的 si_code 如实是 -1、si_pid 是发送者 */
+    fresh(c);
+    me = 7;
+    ck(sig_install_act(c, 10u, T_HANDLER, T_RESTORER, 0UL) == 0,
+       "安装 SIGUSR1 以观测 rt_sigqueueinfo 的载荷");
+    u_put32(T_SIQ_OFF + 0u, 10u);
+    u_put32(T_SIQ_OFF + 4u, 0u);
+    u_put32(T_SIQ_OFF + 8u, 0xFFFFFFFFu);
+    (void)call(c, T_NR_RT_SIGQUEUEINFO, (unsigned long)me, 10UL,
+               u_ptr(T_SIQ_OFF), 0UL);
+    ck_u(c->ret, 10u, "rt_sigqueueinfo 正常投递后 a0 = 信号号");
+    ck_u(u_get32(T_FSP_OFF + T_SI_OFF + 0u), 10u, "帧 siginfo.si_signo = 10");
+    ck_u(u_get32(T_FSP_OFF + T_SI_OFF + 8u), 0xFFFFFFFFu,
+         "帧 siginfo.si_code = -1（SI_QUEUE）");
+    ck_u(u_get32(T_FSP_OFF + T_SI_OFF + T_SI_PID), (uint32)me,
+         "帧 siginfo.si_pid = 发送者");
+
+    /* ================= rt_tgsigqueueinfo ================= */
+    fresh(c);
+    u_put32(T_SIQ_OFF + 0u, 10u);
+    u_put32(T_SIQ_OFF + 8u, 0xFFFFFFFFu);
+    (void)call(c, T_NR_RT_TGSIGQUEUEINFO, 1UL, 2UL, 10UL, u_ptr(T_SIQ_OFF));
+    ck_ret(c, -T_ESRCH, "rt_tgsigqueueinfo tgid != tid → -ESRCH");
+
+    /* tgid == tid，但载荷指针不可读 → -EFAULT（校验失败原样回传那一行） */
+    (void)call(c, T_NR_RT_TGSIGQUEUEINFO, 7UL, 7UL, 10UL, U_BASE - 8UL);
+    ck_ret(c, -T_EFAULT, "rt_tgsigqueueinfo 载荷指针不可读 → -EFAULT");
+
+    fresh(c);
+    me = 7;
+    ck(sig_install_act(c, 10u, T_HANDLER, T_RESTORER, 0UL) == 0,
+       "安装 SIGUSR1 以验 rt_tgsigqueueinfo");
+    u_put32(T_SIQ_OFF + 0u, 10u);
+    u_put32(T_SIQ_OFF + 8u, 0xFFFFFFFFu);
+    (void)call(c, T_NR_RT_TGSIGQUEUEINFO, (unsigned long)me, (unsigned long)me,
+               10UL, u_ptr(T_SIQ_OFF));
+    ck_u(c->ret, 10u, "rt_tgsigqueueinfo 正常投递后 a0 = 信号号");
+
+    /* ================= rt_sigtimedwait ================= */
+    /* 参数面：setsz 必须 8、these 不能空 */
+    fresh(c);
+    u_put32(T_STK_OUT_OFF + 0u, 0u);
+    u_put32(T_STK_OUT_OFF + 4u, 0u);
+    (void)call(c, T_NR_RT_SIGTIMEDWAIT, u_ptr(T_STK_OUT_OFF), u_ptr(T_SIQ_OFF),
+               0UL, 4UL);
+    ck_ret(c, -T_EINVAL, "rt_sigtimedwait setsz!=8 → -EINVAL");
+    (void)call(c, T_NR_RT_SIGTIMEDWAIT, 0UL, u_ptr(T_SIQ_OFF), 0UL, 8UL);
+    ck_ret(c, -T_EFAULT, "rt_sigtimedwait these=NULL → -EFAULT");
+
+    /* these 指针非空但不可读 → -EFAULT（copy_from_user 失败那一行） */
+    (void)call(c, T_NR_RT_SIGTIMEDWAIT, U_BASE - 8UL, u_ptr(T_SIQ_OFF),
+               0UL, 8UL);
+    ck_ret(c, -T_EFAULT, "rt_sigtimedwait these 指针不可读 → -EFAULT");
+    u_put32(T_TS_OFF + 0u, 0u);
+    u_put32(T_TS_OFF + 4u, 0u);
+    (void)call(c, T_NR_RT_SIGTIMEDWAIT, u_ptr(T_STK_OUT_OFF), u_ptr(T_SIQ_OFF),
+               u_ptr(T_TS_OFF), 8UL);
+    ck_ret(c, -T_EAGAIN, "rt_sigtimedwait 无信号 + timeout=0 → -EAGAIN");
+
+    /* timespec 指针不可读：非零超时且无信号，读超时失败 → -EFAULT */
+    (void)call(c, T_NR_RT_SIGTIMEDWAIT, u_ptr(T_STK_OUT_OFF), u_ptr(T_SIQ_OFF),
+               U_BASE - 8UL, 8UL);
+    ck_ret(c, -T_EFAULT, "rt_sigtimedwait timespec 指针不可读 → -EFAULT");
+    /* timespec 里 nsec 越界（>= 1e9）→ -EINVAL */
+    u_put32(T_TS_OFF + 0u, 0u);
+    u_put32(T_TS_OFF + 4u, 1000000000u);
+    (void)call(c, T_NR_RT_SIGTIMEDWAIT, u_ptr(T_STK_OUT_OFF), u_ptr(T_SIQ_OFF),
+               u_ptr(T_TS_OFF), 8UL);
+    ck_ret(c, -T_EINVAL, "rt_sigtimedwait nsec 越界 → -EINVAL");
+
+    /* 取走一个被屏蔽的 pending 信号：返回号、回填 siginfo、pending 清掉 */
+    fresh(c);
+    me = 7;
+    u_put32(T_SET_OFF + 0u, 0x00000200u);   /* 屏蔽 SIGUSR1 = 10 → bit9 */
+    u_put32(T_SET_OFF + 4u, 0u);
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T_SET_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "timedwait 用例：先屏蔽 SIGUSR1");
+    (void)call(c, T_NR_KILL, (unsigned long)me, 10UL, 0UL, 0UL);
+    ck_ret(c, 0, "给自己挂一个被屏蔽的 SIGUSR1");
+    u_put32(T_STK_OUT_OFF + 0u, 0u);        /* these = 不屏蔽任何信号 */
+    u_put32(T_STK_OUT_OFF + 4u, 0u);
+    u_put32(T_SIQ_OFF + 0u, 0xAAAA5555u);   /* 涂脏，验证确实被回填 */
+    u_put32(T_SIQ_OFF + 8u, 0xAAAA5555u);
+    (void)call(c, T_NR_RT_SIGTIMEDWAIT, u_ptr(T_STK_OUT_OFF), u_ptr(T_SIQ_OFF),
+               0UL, 8UL);
+    ck_ret(c, 10, "rt_sigtimedwait 取到 SIGUSR1");
+    ck_u(u_get32(T_SIQ_OFF + 0u), 10u, "回填 siginfo.si_signo = 10");
+    ck_u(u_get32(T_SIQ_OFF + 8u), 0u, "回填 siginfo.si_code = SI_USER(0)");
+    ck_u(u_get32(T_SIQ_OFF + T_SI_PID), (uint32)me,
+         "回填 siginfo.si_pid = 自己");
+    /* pending 已被取走：再等一次 timeout=0 就是 -EAGAIN */
+    u_put32(T_TS_OFF + 0u, 0u);
+    u_put32(T_TS_OFF + 4u, 0u);
+    (void)call(c, T_NR_RT_SIGTIMEDWAIT, u_ptr(T_STK_OUT_OFF), u_ptr(T_SIQ_OFF),
+               u_ptr(T_TS_OFF), 8UL);
+    ck_ret(c, -T_EAGAIN, "取走后 pending 已清：再等 → -EAGAIN");
+
+    /* 取到信号但 siginfo 写不回去：信号还给调用者，回 -EFAULT（不凭空丢） */
+    fresh(c);
+    me = 7;
+    u_put32(T_SET_OFF + 0u, 0x00000200u);   /* 屏蔽 SIGUSR1 = 10 */
+    u_put32(T_SET_OFF + 4u, 0u);
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T_SET_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "timedwait 写回失败用例：先屏蔽 SIGUSR1");
+    (void)call(c, T_NR_KILL, (unsigned long)me, 10UL, 0UL, 0UL);
+    ck_ret(c, 0, "给自己挂一个被屏蔽的 SIGUSR1");
+    u_put32(T_STK_OUT_OFF + 0u, 0u);        /* these = 不屏蔽任何信号 */
+    u_put32(T_STK_OUT_OFF + 4u, 0u);
+    (void)call(c, T_NR_RT_SIGTIMEDWAIT, u_ptr(T_STK_OUT_OFF), U_BASE - 8UL,
+               0UL, 8UL);
+    ck_ret(c, -T_EFAULT, "rt_sigtimedwait 回填 siginfo 不可写 → -EFAULT");
+
+    /* 421 = rt_sigtimedwait_time64：timespec 换成两个 int64；timeout=0 → -EAGAIN */
+    fresh(c);
+    u_put32(T_STK_OUT_OFF + 0u, 0u);
+    u_put32(T_STK_OUT_OFF + 4u, 0u);
+    u_put64(T_TS_OFF + 0u, 0ull);
+    u_put64(T_TS_OFF + 8u, 0ull);
+    (void)call(c, T_NR_RT_SIGTIMEDWAIT64, u_ptr(T_STK_OUT_OFF),
+               u_ptr(T_SIQ_OFF), u_ptr(T_TS_OFF), 8UL);
+    ck_ret(c, -T_EAGAIN, "rt_sigtimedwait_time64 timeout=0 → -EAGAIN");
+
+#if (ARKRTOS_USE_LINUX_FUTEX == 1) || (ARKRTOS_USE_LINUX_SELECT == 1) || \
+    (ARKRTOS_USE_LINUX_SOCKET == 1)
+    /* 端口能重放：截止时刻是**存**的，不是每次重放重算。
+     * 第一次 ts=1s、g_ms=1000 → deadline=2000；未到期重放继续睡；把 g_ms 推到
+     * 2100 再重放必须 -EAGAIN（若每次重算 deadline 会变成 3100，就会继续睡）。 */
+    fresh(c);
+    u_put32(T_STK_OUT_OFF + 0u, 0u);
+    u_put32(T_STK_OUT_OFF + 4u, 0u);
+    u_put32(T_TS_OFF + 0u, 1u);             /* sec = 1 */
+    u_put32(T_TS_OFF + 4u, 0u);             /* nsec = 0 */
+    g_ms          = 1000u;
+    g_restart_rc  = 0;
+    g_block_calls = 0;
+    (void)call(c, T_NR_RT_SIGTIMEDWAIT, u_ptr(T_STK_OUT_OFF), u_ptr(T_SIQ_OFF),
+               u_ptr(T_TS_OFF), 8UL);
+    ck_pending(c, "rt_sigtimedwait 无信号：登记重放（不写 a0）");
+    ck(g_block_calls == 1, "rt_sigtimedwait 睡一个时间片");
+    (void)call(c, T_NR_RT_SIGTIMEDWAIT, u_ptr(T_STK_OUT_OFF), u_ptr(T_SIQ_OFF),
+               u_ptr(T_TS_OFF), 8UL);
+    ck_pending(c, "rt_sigtimedwait 未到期重放仍挂起");
+    g_ms = 2100u;
+    (void)call(c, T_NR_RT_SIGTIMEDWAIT, u_ptr(T_STK_OUT_OFF), u_ptr(T_SIQ_OFF),
+               u_ptr(T_TS_OFF), 8UL);
+    ck_ret(c, -T_EAGAIN, "rt_sigtimedwait 截止后重放 → -EAGAIN（截止是存的）");
+    ck(g_block_calls == 2, "到期那次没有再睡");
+#endif
+
+    /* 端口不重放 + ts>0：如实 -EAGAIN，不假装睡过（各档都验） */
+    fresh(c);
+    u_put32(T_STK_OUT_OFF + 0u, 0u);
+    u_put32(T_STK_OUT_OFF + 4u, 0u);
+    u_put32(T_TS_OFF + 0u, 1u);
+    u_put32(T_TS_OFF + 4u, 0u);
+    g_restart_rc  = -1;
+    g_block_calls = 0;
+    (void)call(c, T_NR_RT_SIGTIMEDWAIT, u_ptr(T_STK_OUT_OFF), u_ptr(T_SIQ_OFF),
+               u_ptr(T_TS_OFF), 8UL);
+    ck_ret(c, -T_EAGAIN, "rt_sigtimedwait 端口不重放 → -EAGAIN");
+    ck(g_block_calls == 0, "端口不重放时一个时间片都不睡");
+
+    g_ms          = saved_ms;
+    g_restart_rc  = -1;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 7;
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 /* 两档各一个读数：asm-generic 档读 "LINUX-ABI HOST OK"，ARM 档读
@@ -12840,6 +13219,7 @@ int main(void)
     t_compat_t2d(&c);
     t_flock(&c);
     t_sigsuspend(&c);
+    t_sig_extra(&c);
     t_mem(&c);
     t_signal(&c);
     t_execve(&c);

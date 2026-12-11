@@ -73,7 +73,7 @@ not a precaution):
 
 ```bash
 export PATH="D:/AItools/msys2/msys64/mingw32/bin:D:/AItools/msys2/msys64/ucrt64/bin:D:/AItools/msys2/msys64/usr/bin:/d/PortableGit/cmd:$PATH"
-export TMP=/d/AItools/tmp TEMP=/d/AItools/tmp TMPDIR=/d/AItools/tmp
+export TMP='D:/AItools/tmp' TEMP='D:/AItools/tmp' TMPDIR='D:/AItools/tmp'
 export CC="D:/AItools/msys2/msys64/mingw32/bin/gcc.exe"
 export ARKRTOS_HOST_CC="D:/AItools/msys2/msys64/mingw32/bin/gcc.exe"
 export ZIG_GLOBAL_CACHE_DIR='D:/AItools/tmp/zig-cache' ZIG_LOCAL_CACHE_DIR='D:/AItools/tmp/zig-cache'
@@ -87,9 +87,16 @@ directory`, and all 7 boards go red. The same script passes 7/7 under MSYS2 bash
 2. **`ucrt64/bin` belongs on PATH**: `qemu-system-*` and `arm-none-eabi-gcc` live
 there, and `smp` / `imx6ul-*` / `paging` / `elf` / `smp-sym` locate them with
 `which`; without it they degrade to "qemu not found (skip = fake green)".
-3. **`TMP` / `TEMP` / `TMPDIR` must point at `/d/AItools/tmp` (MSYS form)**: with
-the Git-Bash default, msys2 `cc1` / `as` fall back to `C:\Windows` and fail with
+3. **`TMP` / `TEMP` / `TMPDIR` must be set to `D:/AItools/tmp` (Windows form)**:
+with no setting, msys2 `cc1` / `as` fall back to `C:\Windows` and fail with
 `Fatal error: can't create C:\Windows\ccXXXX.o`. Temp files never go to C: here.
+The MSYS form `/d/AItools/tmp` also looks like it works: a login bash (`bash -l`)
+rewrites `/d/...` to `D:\...` when it starts native children. That rewrite only
+happens under `-l`, and a non-login bash does not pass `TMP` to native children
+at all — on 2026-12-11 a native python saw `tempfile.gettempdir()` return
+`C:\Windows\Temp`, and every check that uses temp files (`format`, `encoding`,
+`api-doc`, `layout-check`, ...) went red in 0.1 s. Use the Windows form; do not
+rely on the rewrite.
 4. **`CC` and `ARKRTOS_HOST_CC` must both be the mingw32 gcc, with `mingw32/bin`
 ahead of `ucrt64/bin` on PATH**: with `ucrt64/bin` first, `which gcc` picks the
 ucrt64 one (x86_64, not i686/ILP32), whose binutils report the same `cannot open
@@ -110,6 +117,17 @@ spawns children that call `git` immediately; without it they die with
 Greek letter (`:η`) raises `UnicodeEncodeError: 'gbk' codec can't encode '\u03f5'`
 and the run dies. Start Python itself with `env -u PYTHONHOME -u PYTHONPATH` (the
 host `PYTHONHOME` points at C:\ 3.12 and yields `SRE module mismatch`).
+
+8. **Do not start a new round right after killing one**: the parallel profile
+puts the 28 checks that share `build/<board>` on a mutex lane, but that only
+keeps them from overlapping. When a round is killed, the `make` /
+`qemu-system-*` children it started can still be rewriting the same tree, and
+the next round's `linux-abi` reads an image someone else is rebuilding: red
+readings like `[rseq] 17 != 16` plus four FAILs even though the code is fine
+(seen on 2026-12-11: `tools/linux_abi_gate.py` alone was green, and the full
+run was green again after dropping `build/qemu_loongarch64`). To recover:
+confirm no `qemu-system-*` / `make` is left, delete `build/qemu_loongarch64`,
+then rerun.
 
 `tools/arkvm_gate.py` handles items 2 and 3 itself: `build()` prepends `ucrt64/bin`
 and `usr/bin` to the child `PATH`, pins `TMP*` to `D:/AItools/tmp`, and calls `make`

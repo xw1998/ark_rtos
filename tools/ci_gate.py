@@ -3027,7 +3027,7 @@ def check_linux_abi():
     arkrtos_linux_abi.c 整文件、port 里的号判定、内核钩子一个编译器都不经过，
     写错了也全绿。tools/linux_abi_gate.py 双向编（关档 .o 符号表必须全空 /
     开档五个 TU 必须编过）、逐条对 15 个 asm-generic 号、钉两个 ABI 的分界，
-    并在 QEMU 上真跑一份纯 Linux ABI 的静态程序（14 条 check + PASS + exit 7），
+    并在 QEMU 上真跑一份纯 Linux ABI 的静态程序（15 条 check + PASS + exit 7），
     而且解析器要能把自己喂进去的四种坏日志判红。
 
     不覆盖：动态链接（PT_INTERP）、信号、socket、futex——这些是**不支持**，
@@ -3040,7 +3040,7 @@ def check_linux_abi():
         ok("linux-abi",
            "default off zero symbols / LA64 ON 5 TU compile / 15 syscall numbers "
            "match asm-generic / LA64 instr!=0 is Ark, RV32 0x10..0x23 is Ark / "
-           "QEMU 14 checks + exit 7 / parser self-check 4/4")
+           "QEMU 15 checks + exit 7 / parser self-check 4/4")
     else:
         fail("linux-abi", txt[-320:])
 
@@ -3054,17 +3054,17 @@ def check_linux_abi_cov():
     implemented/total 与欠账清单。下限写死在这里且**只许上提**：号表覆盖率是可
     以偷偷下降的（改实现时顺手删一条没人发现），行覆盖率抓不到这种下降。
 
-    阈值 40 是 2026-12-10 T2d 批之后的读数（132/327 = 40.37%）往下留的一点余量；
+    阈值 43 是 2026-12-11 T3 信号批之后的读数（141/327 = 43.12%）往下留的一点余量；
     再往后每批做完只许继续抬高，不允许为了让门禁过而降下来。
     """
     r = _run_check([sys.executable, os.path.join("tools", "linux_abi_coverage.py"),
-                    "--check", "40"])
+                    "--check", "43"])
     txt = ((r.stdout or "") + (r.stderr or "")).strip()
     head = [ln.strip() for ln in txt.splitlines()
             if ln.strip().startswith(("implemented", "coverage"))]
     if r.returncode == 0 and "LINUX-ABI-COVERAGE OK" in txt:
         ok("linux-abi-cov",
-           "asm-generic number table: %s >= 40%% floor (floor only goes up); "
+           "asm-generic number table: %s >= 43%% floor (floor only goes up); "
            "see docs/Linux二进制100%%兼容-口径与路线图.md"
            % (" ".join(x.replace("  ", " ") for x in head)))
     else:

@@ -78,7 +78,7 @@ COVERAGE-GATE OK (82 个模块)
 | D xattr 扩展属性 | 12 | `setxattr`/`getxattr`/`listxattr`/`removexattr` × 3 变体 | T5：`cp -a`/`tar` 才摸，可先回 `-ENOTSUP`（要如实） |
 | A io_uring/AIO | 10 | `io_setup`/`io_submit`/`io_getevents` 6 条 + `io_uring_*` 4 条 | 不做；`io_uring` 的完成语义不是"加个号"能给的 |
 | F 网络补充 | 6 | `sendmsg`/`recvmsg`/`sendmmsg`/`recvmmsg`/`socketpair` | **T3**：现有 socket 档只做了 `sendto`/`recvfrom` |
-| G 信号补充 | 4 | `rt_sigtimedwait`/`rt_sigqueueinfo`/`sigaltstack`（`rt_sigpending` **T2c 已交**、`rt_sigsuspend` **T2e 已交**） | **T3**：`sigaltstack` 是 glibc 启动路径上的常见项 |
+| G 信号补充 | 4 | `rt_sigtimedwait`/`rt_sigqueueinfo`/`rt_tgsigqueueinfo`/`sigaltstack`（`rt_sigpending` **T2c 已交**、`rt_sigsuspend` **T2e 已交**） | **T3 已交（2026-12-11）**：`sigaltstack`+`SA_ONSTACK` 真铺帧、`rt_sigtimedwait`(137/421)、`rt_sigqueueinfo`(138)、`rt_tgsigqueueinfo`(240) |
 
 > 分桶是**排期工具**，不是判据。判据永远是 §2 那四条。
 
@@ -135,7 +135,7 @@ COVERAGE-GATE OK (82 个模块)
   `inotify_init1`/`inotify_add_watch`/`inotify_rm_watch`。
 - 网络：`sendmsg`/`recvmsg`（含 `MSG_*` 里已有语义的子集）、`socketpair`
   （`AF_UNIX` 环回）、`sendmmsg`/`recvmmsg`。
-- 信号：`sigaltstack`、`rt_sigtimedwait`、`rt_sigqueueinfo`。
+- 信号：`sigaltstack`、`rt_sigtimedwait`、`rt_sigqueueinfo`。（**2026-12-11 T3 已交**）
 - 内存：`mremap`（同窗口内搬移 + `MREMAP_MAYMOVE` 的最小语义）、
   `mlock`/`munlock`/`mlockall`/`munlockall`（本内核全是常驻 → 记"钉住"成功）、
   `mincore`（按窗口内是否映射回答）、`memfd_create`（匿名内存 + fd 的最小档）。

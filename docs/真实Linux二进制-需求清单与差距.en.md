@@ -572,34 +572,41 @@ make -f example/qemu_loongarch64/Makefile -j8 \
      EXTRA_CFLAGS="-DARKRTOS_USE_DYNLOAD=1 -DARKRTOS_LINUX_ABI_SYSSTAT=1"
 ```
 
-QEMU readout (`elf_demo.c` prints it right after the Linux demo, because this
-board has no interactive input — an unprinted table is an unverified function):
+QEMU readout (`elf_demo.c` prints it after the demo battery, because this board has
+no interactive input — an unprinted table is an unverified function). Note the ABI
+state is **reset on every exec** (`arkrtos_elf.c` calls `arkrtos_linux_abi_reset()`
+before the new task joins the ready set), so the histogram always belongs to the
+**most recently exec'd program** — here the signal demo that ran last before the
+print:
 
 ```
-[lxstat] slots=11 overflow=0
-[lxstat] nr 64 x102   (write)      [lxstat] nr 160 x1  (uname)
-[lxstat] nr 113 x2    (clock_gettime)
-[lxstat] nr 132 x1    (sigaltstack: unknown number, returns -38)
-[lxstat] nr 172 x1    (getpid)     [lxstat] nr 214 x2  (brk)
-[lxstat] nr 222 x1    (mmap)       [lxstat] nr 56 x2   (openat)
-[lxstat] nr 63 x1     (read)       [lxstat] nr 57 x1   (close)
-[lxstat] nr 93 x1     (exit)
+[lxstat] slots=7 overflow=0
+[lxstat] nr 172 x1      (getpid)
+[lxstat] nr 64 x168     (write)
+[lxstat] nr 134 x8      (rt_sigaction)
+[lxstat] nr 129 x7      (kill)
+[lxstat] nr 139 x3      (rt_sigreturn)
+[lxstat] nr 135 x3      (rt_sigprocmask)
+[lxstat] nr 131 x1      (tgkill)
 ```
 
-`sigaltstack(unknown nr) -> -38 ok`, `PASS: every syscall answered as specified`
-and `exit code 7` all stay in the same boot, and the `[ELF]`/`[FS]` readouts are
-untouched.
+The Linux demo's own per-number readout lands on the serial as `[linux] ...` lines:
+`[linux] sigaltstack(NULL,NULL) -> 0 ok` (132 implemented since T3), `[linux] unknown
+nr 103 -> -38 ok` (unimplemented number returns `-ENOSYS`), `PASS: every syscall
+answered as specified` and `exit code 7` all stay in the same boot, and the
+`[ELF]`/`[FS]` readouts are untouched.
 
-**Boundary, stated plainly**: those 11 numbers come from the **synthetic** traffic
-of `example/qemu_loongarch64/elf/linux_hello.c`, not from a real distribution
-binary. The real profile needs gate 1 solved first. The `lxstat` shell command
-itself has compile-and-register evidence only (no interactive stdin under QEMU);
-the serial evidence is the demo printout above. `linux_hello.c` also gained a
-negative case — `<unimplemented number> -> -ENOSYS`, `sigaltstack`(132) since
-B5b; the earlier `getrandom`(278) sample became a real syscall in B4 and now
-answers `-EFAULT` for a null buffer — because none of the
-previous 13 checks ever hit an unimplemented number, so "unknown numbers get
-counted" was unproven.
+**Boundary, stated plainly**: these numbers come from the **synthetic** traffic of
+the demo programs (here the signal demo's kill/rt_sigprocmask/rt_sigaction/rt_sigreturn;
+the Linux demo's own numbers are the `[linux]` lines above), not from a real
+distribution binary. The real profile needs gate 1 solved first. The `lxstat` shell
+command itself has compile-and-register evidence only (no interactive stdin under
+QEMU); the serial evidence is the demo printout above. `linux_hello.c` now carries
+`sigaltstack(NULL,NULL) -> 0` (132 implemented since T3) and an unimplemented-number
+negative case `<nr 103> -> -ENOSYS` (earlier `getrandom`(278) became a real syscall in
+B4 and answers `-EFAULT` for a null buffer, so a private number 103 is used instead).
+This version has 15 checks, and the "unknown number gets counted" property is covered
+by the nr 103 case.
 
 ### 8.1 Failure look-back ring (same switch, 2026-12-06)
 
@@ -720,7 +727,7 @@ check compiles to 2736 B of text instead of 2792 B. Kernel side 0 B,
    block (still `uint32[]`), the TCB and `R_LARCH_TLS_TPREL64` relocations.
    Static TLS placement (§5.4), FCSR (§5.5) and LSX vector registers (§5.7) all have
    readings now; only LASX (`$xr0..$xr31`) is still unsaved, raising `Ecode=13 INE`.
-3. The `[lxstat]` numbers are **synthetic** (11 numbers), not a real profile.
+3. The `[lxstat]` numbers are **synthetic** (currently the signal demo's 7), not a real profile.
 4. The probe does not parse `PT_NOTE` or `.gnu.attributes` (ABI flags), and the
    `RELRO=True` field is descriptive, not a blocker.
 5. The sysroot search covers 7 conventional subdirectories to depth 3; a

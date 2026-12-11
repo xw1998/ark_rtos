@@ -265,7 +265,19 @@ def main(argv):
             "-dynamic", "-L" + os.path.join(musl, "lib").replace("\\", "/"),
             "-Wl,--image-base=0x%x" % WINDOW_BASE,
             FIXTURE, "-o", exe]
-        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        # zig 默认缓存目录要从 AppData 解析，MSYS2/并发子进程下会报
+        # AppDataDirUnavailable；这里显式钉到仓内 build/ 下（已被 gitignore），
+        # 调用方显式给了就尊重调用方。
+        zenv = dict(os.environ)
+        zcache = os.path.join(ROOT, "build", "zig-cache").replace("\\", "/")
+        try:
+            os.makedirs(zcache, exist_ok=True)
+        except OSError:
+            pass
+        zenv.setdefault("ZIG_GLOBAL_CACHE_DIR", zcache)
+        zenv.setdefault("ZIG_LOCAL_CACHE_DIR", zcache)
+        r = subprocess.run(cmd, env=zenv, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT)
         if r.returncode != 0 or not os.path.isfile(exe):
             bad("fixture", "zig cc failed: %s" % r.stdout.decode("utf-8", "replace")[-300:])
             return 1
