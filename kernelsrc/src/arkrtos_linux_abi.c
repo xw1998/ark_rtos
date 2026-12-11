@@ -143,6 +143,18 @@
 #define LX_SYS_MEMBARRIER           (283u)  /* membarrier(cmd, flags, cpu_id) */
 #define LX_SYS_STATX                (291u)  /* statx(dirfd, path, flags, mask, buf) */
 
+/* T2 身份/优先级收尾：uid/gid 只有 0 号身份（与 getuid/getgid 同口径），
+ * nice 只记录不参与调度权重（本内核线程调度不按 nice 加权，如实记、如实回）。 */
+#define LX_SYS_SETPRIORITY          (140u)  /* setpriority(which, who, nice) */
+#define LX_SYS_GETPRIORITY          (141u)  /* getpriority(which, who) */
+#define LX_SYS_SETRESUID            (147u)  /* setresuid(ruid, euid, suid) */
+#define LX_SYS_GETRESUID            (148u)  /* getresuid(ruid, euid, suid) */
+#define LX_SYS_SETRESGID            (149u)  /* setresgid(rgid, egid, sgid) */
+#define LX_SYS_GETRESGID            (150u)  /* getresgid(rgid, egid, sgid) */
+/* getpriority/setpriority 的 which（Linux：PRIO_PROCESS=0 PGRP=1 USER=2）。
+ * 只有 PROCESS 有意义：本内核没有进程组/用户的 nice 这一说。 */
+#define LX_PRIO_PROCESS             (0)
+
 /* 2026-12-10 兼容面 T2a：**不影响命名空间语义**的那一批。
  * 有意不放进这一批的：chdir/fchdir/getcwd（要引入「当前目录 + 相对路径
  * 解析」，是一次命名空间级改动），gettimeofday/settimeofday（本内核没有
@@ -1331,6 +1343,9 @@ typedef struct
     /* prctl(PR_SET_DUMPABLE)：Linux 默认 1。本内核没有 core dump，但
      * PR_GET_DUMPABLE 问的是「这个旗标」，如实存一个值比编 0/1 都强。 */
     uint8          dumpable;
+    /* T2 收尾：setpriority 记下的 nice 值（-20..19，默认 0）。只记录，
+     * 不参与调度权重 —— getpriority 如实回它，不假装影响了 CPU 分配。 */
+    int8           nice;
     /* T2b：当前目录（绝对路径、已归一，根是 "/"）。命名空间里只有一棵树，
      * 所以「当前目录」就是一个字符串；相对路径 = cwd + "/" + 名字，再过一遍
      * 归一（吃掉 "." 与 ".."）。新装载的程序回到 "/"。 */
@@ -1554,6 +1569,7 @@ static void lx_proc_zero(uint32 slot)
      * 在 getpgid 里读作「自己」，dumpable 默认 1（Linux 同义）。 */
     s_proc[slot].pgid     = 0;
     s_proc[slot].dumpable = 1u;
+    s_proc[slot].nice     = 0;
     for(i = 0u; i < (uint32)LX_COMM_MAX; i++)
     {
         s_proc[slot].comm[i] = 0;
@@ -10392,6 +10408,92 @@ static int32 lx_setsid(void *p_ctx)
     lx_proc_curp()->pgid = 0;       /* 新会话：自己当组长 */
     return (int32)arkrtos_current_task_id;
 }
+/* getresuid(148) / getresgid(150)：本内核只有 0 号身份，三个出参都写 0。
+ * Linux 允许任一指针为 NULL（只问其中几个），非 NULL 的写 0；坏指针 -EFAULT。 */
+static int32 lx_getresugid(void *p_ctx)
+{
+    uint32 i;
+
+    for(i = 0u; i < 3u; i++)
+    {
+        unsigned long p = ARKRTOS_SVC_ARG(p_ctx, i);
+
+        if(p != 0ul)
+        {
+            uint32 zero = 0u;
+
+            if(arkrtos_copy_to_user((void *)(unsigned long)p, &zero, 4u) != 0)
+            {
+                return -LX_EFAULT;
+            }
+        }
+    }
+    return 0;
+}
+
+/* setresuid(147) / setresgid(149)：只存在 0 号身份。三个入参各自取 0（保持）
+ * 或 -1（不改）都成功；要把身份设成非 0 一律 -EPERM（没有特权能这么做）。 */
+static int32 lx_setresugid(void *p_ctx)
+{
+    uint32 i;
+
+    for(i = 0u; i < 3u; i++)
+    {
+        int32 v = (int32)ARKRTOS_SVC_ARG(p_ctx, i);
+
+        if((v != 0) && (v != -1))
+        {
+            return -LX_EPERM;
+        }
+    }
+    return 0;
+}
+
+/* getpriority(141)：Linux 把 nice 编码成 `20 - nice` 返回（避开负值）。
+ * 只认 PRIO_PROCESS；who 0/自己以外的号本内核里没有对象 → -ESRCH。 */
+static int32 lx_getpriority(void *p_ctx)
+{
+    int32 which = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    int32 who   = (int32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    int32 self  = (int32)arkrtos_current_task_id;
+    int32 nice;
+
+    if(which != (int32)LX_PRIO_PROCESS)
+    {
+        return -LX_EINVAL;          /* 没有进程组/用户对象 */
+    }
+    if((who != 0) && (who != self))
+    {
+        return -LX_ESRCH;
+    }
+    /* setpriority 已把值钳在 -20..19，这里直接回，不再重复钳（重复钳是
+     * 走不到的死分支）。 */
+    nice = (int32)lx_proc_curp()->nice;
+    return 20 - nice;
+}
+
+/* setpriority(140)：记下 nice（钳到 -20..19）。**不影响调度**——本内核线程
+ * 调度不按 nice 加权，这里只保证 getpriority 前后自洽，不假装改了 CPU 份额。 */
+static int32 lx_setpriority(void *p_ctx)
+{
+    int32 which = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    int32 who   = (int32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    int32 nice  = (int32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    int32 self  = (int32)arkrtos_current_task_id;
+
+    if(which != (int32)LX_PRIO_PROCESS)
+    {
+        return -LX_EINVAL;
+    }
+    if((who != 0) && (who != self))
+    {
+        return -LX_ESRCH;
+    }
+    if(nice < -20) { nice = -20; }
+    if(nice > 19)  { nice = 19;  }
+    lx_proc_curp()->nice = (int8)nice;
+    return 0;
+}
 
 /* close_range(436)：只认 flags = 0。CLOSE_RANGE_UNSHARE(2) 需要「共享 fd 表」
  * 这个前提（本层没有），CLOSE_RANGE_CLOEXEC(4) 需要 execve 时扫描 cloexec
@@ -16617,6 +16719,20 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
     case LX_SYS_GETGID:
     case LX_SYS_GETEGID:
         rc = 0;         /* 没有组模型：与 getuid 同口径，唯一身份是 0 */
+        break;
+    case LX_SYS_GETRESUID:
+    case LX_SYS_GETRESGID:
+        rc = lx_getresugid(p_svc_ctx);
+        break;
+    case LX_SYS_SETRESUID:
+    case LX_SYS_SETRESGID:
+        rc = lx_setresugid(p_svc_ctx);
+        break;
+    case LX_SYS_GETPRIORITY:
+        rc = lx_getpriority(p_svc_ctx);
+        break;
+    case LX_SYS_SETPRIORITY:
+        rc = lx_setpriority(p_svc_ctx);
         break;
     case LX_SYS_SYSINFO:
         rc = lx_sysinfo(p_svc_ctx);

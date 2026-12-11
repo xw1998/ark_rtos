@@ -145,6 +145,12 @@ int main(void)
 #define T_NR_GETPPID        (173u)
 #define T_NR_GETGID         (176u)
 #define T_NR_GETEGID        (177u)
+#define T_NR_SETPRIORITY    (140u)
+#define T_NR_GETPRIORITY    (141u)
+#define T_NR_SETRESUID      (147u)
+#define T_NR_GETRESUID      (148u)
+#define T_NR_SETRESGID      (149u)
+#define T_NR_GETRESGID      (150u)
 #define T_NR_SYSINFO        (179u)
 #define T_NR_PR             (261u)   /* prlimit64 */
 #define T_NR_MEMBARRIER     (283u)
@@ -3372,6 +3378,59 @@ static void t_compat_t1(t_ctx *c)
     ck_ret(c, 0, "getgid = 0");
     (void)call(c, T_NR_GETEGID, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, 0, "getegid = 0");
+
+    /* getresuid / getresgid：唯一身份是 0，三个出参都写 0，任一 NULL 允许 */
+    u_put32(T_DATA_OFF, 0xA5A5A5A5u);
+    u_put32(T_DATA_OFF + 4u, 0xA5A5A5A5u);
+    u_put32(T_DATA_OFF + 8u, 0xA5A5A5A5u);
+    (void)call(c, T_NR_GETRESUID, u_ptr(T_DATA_OFF), u_ptr(T_DATA_OFF + 4u),
+               u_ptr(T_DATA_OFF + 8u), 0UL);
+    ck_ret(c, 0, "getresuid 成功");
+    ck_u(u_get32(T_DATA_OFF), 0u, "getresuid ruid=0");
+    ck_u(u_get32(T_DATA_OFF + 4u), 0u, "getresuid euid=0");
+    ck_u(u_get32(T_DATA_OFF + 8u), 0u, "getresuid suid=0");
+    (void)call(c, T_NR_GETRESUID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "getresuid 三个 NULL 也成功");
+    (void)call(c, T_NR_GETRESUID, u_ptr((uint32)U_SIZE + 0x1000u), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "getresuid 坏指针 -EFAULT");
+    (void)call(c, T_NR_GETRESGID, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "getresgid 成功");
+    ck_u(u_get32(T_DATA_OFF), 0u, "getresgid rgid=0");
+
+    /* setresuid / setresgid：只存在 0 号身份；设非 0 一律 -EPERM */
+    (void)call(c, T_NR_SETRESUID, (unsigned long)-1L, (unsigned long)-1L,
+               (unsigned long)-1L, 0UL);
+    ck_ret(c, 0, "setresuid(-1,-1,-1) 不改，成功");
+    (void)call(c, T_NR_SETRESUID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "setresuid(0,0,0) 成功");
+    (void)call(c, T_NR_SETRESUID, 1000UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "setresuid 设非 0 身份 -EPERM");
+    (void)call(c, T_NR_SETRESGID, 0UL, (unsigned long)-1L, 0UL, 0UL);
+    ck_ret(c, 0, "setresgid(0,-1,0) 成功");
+    (void)call(c, T_NR_SETRESGID, 5UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "setresgid 设非 0 组 -EPERM");
+
+    /* getpriority / setpriority：只认 PRIO_PROCESS(0)，Linux 编码 20-nice */
+    (void)call(c, T_NR_GETPRIORITY, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 20, "getpriority 默认 nice=0 → 20");
+    (void)call(c, T_NR_SETPRIORITY, 0UL, 0UL, 5UL, 0UL);
+    ck_ret(c, 0, "setpriority nice=5 成功");
+    (void)call(c, T_NR_GETPRIORITY, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 15, "getpriority 读回 20-5=15");
+    (void)call(c, T_NR_SETPRIORITY, 0UL, 0UL, 99UL, 0UL);
+    ck_ret(c, 0, "setpriority 越界 nice 被钳住仍成功");
+    (void)call(c, T_NR_GETPRIORITY, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "getpriority 钳到 19 → 20-19=1");
+    (void)call(c, T_NR_SETPRIORITY, 0UL, 0UL, (unsigned long)-99L, 0UL);
+    ck_ret(c, 0, "setpriority 负向越界 nice 被钳住仍成功");
+    (void)call(c, T_NR_GETPRIORITY, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 40, "getpriority 钳到 -20 → 20-(-20)=40");
+    (void)call(c, T_NR_GETPRIORITY, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "getpriority PRIO_PGRP -EINVAL");
+    (void)call(c, T_NR_GETPRIORITY, 0UL, 999UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "getpriority 未知 who -ESRCH");
+    (void)call(c, T_NR_SETPRIORITY, 0UL, 999UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "setpriority 未知 who -ESRCH");
 
     /* getgroups：返回值是**附加组个数**，0 是事实。list 一个字节都不写。 */
     (void)call(c, T_NR_GETGROUPS, 0UL, 0UL, 0UL, 0UL);
