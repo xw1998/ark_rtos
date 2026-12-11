@@ -20735,6 +20735,37 @@ static int32 lx_sched_rr_get_interval(void *p_ctx)
     return 0;
 }
 
+/* sched_rr_get_interval_time64(423)：与 127 同值，但 timespec 是两个 int64
+ * （__kernel_timespec）。RR 轮转量就是内核时间片。 */
+static int32 lx_sched_rr_get_interval64(void *p_ctx)
+{
+    int32              pid = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long      up  = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    long long          v[2];
+    unsigned long long ns;
+    int32              id;
+    int32              rc = lx_sched_target(pid, &id);
+    (void)id;
+
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(up == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    ns   = ((unsigned long long)ARKRTOS_TIME_SLICE_TICKS) *
+           ((unsigned long long)ARKRTOS_TICK_PERIOD_US) * 1000ull;
+    v[0] = (long long)(ns / 1000000000ull);
+    v[1] = (long long)(ns % 1000000000ull);
+    if(arkrtos_copy_to_user((void *)up, v, 16u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    return 0;
+}
+
 /* sched_setaffinity(122) / getaffinity(123)。len 按 Linux 规则至少一个
  * unsigned long。默认档只有 CPU0：掩码里只允许 bit0，且必须给出 bit0。
  * 对称档（ARKRTOS_USE_SMP_SYMMETRIC=1）里每一颗真实核一位，只改内核的
@@ -20942,7 +20973,6 @@ static const lx_unsup_t s_lx_unsup[] =
     {   58u, -LX_EPERM  },   /* vhangup */
     {   60u, -LX_EPERM  },   /* quotactl */
     {   89u, -LX_EPERM  },   /* acct */
-    {   91u, -LX_EPERM  },   /* capset */
     {   97u, -LX_EPERM  },   /* unshare */
     {  104u, -LX_EPERM  },   /* kexec_load */
     {  105u, -LX_EPERM  },   /* init_module */
@@ -20963,8 +20993,6 @@ static const lx_unsup_t s_lx_unsup[] =
     {   75u, -LX_ENOSYS },   /* vmsplice */
     {   76u, -LX_ENOSYS },   /* splice */
     {   77u, -LX_ENOSYS },   /* tee */
-    {   90u, -LX_ENOSYS },   /* capget */
-    {   92u, -LX_ENOSYS },   /* personality */
     {  116u, -LX_ENOSYS },   /* syslog */
     {  117u, -LX_ENOSYS },   /* ptrace */
     {  128u, -LX_ENOSYS },   /* restart_syscall */
@@ -20991,11 +21019,6 @@ static const lx_unsup_t s_lx_unsup[] =
     {  218u, -LX_ENOSYS },   /* request_key */
     {  219u, -LX_ENOSYS },   /* keyctl */
     {  234u, -LX_ENOSYS },   /* remap_file_pages */
-    {  235u, -LX_ENOSYS },   /* mbind */
-    {  236u, -LX_ENOSYS },   /* get_mempolicy */
-    {  237u, -LX_ENOSYS },   /* set_mempolicy */
-    {  238u, -LX_ENOSYS },   /* migrate_pages */
-    {  239u, -LX_ENOSYS },   /* move_pages */
     {  241u, -LX_ENOSYS },   /* perf_event_open */
     {  244u, -LX_ENOSYS },   /* arch_specific_syscall */
     {  262u, -LX_ENOSYS },   /* fanotify_init */
@@ -21016,7 +21039,6 @@ static const lx_unsup_t s_lx_unsup[] =
     {  418u, -LX_ENOSYS },   /* mq_timedsend_time64 */
     {  419u, -LX_ENOSYS },   /* mq_timedreceive_time64 */
     {  420u, -LX_ENOSYS },   /* semtimedop_time64 */
-    {  423u, -LX_ENOSYS },   /* sched_rr_get_interval_time64 */
     {  425u, -LX_ENOSYS },   /* io_uring_setup */
     {  426u, -LX_ENOSYS },   /* io_uring_enter */
     {  427u, -LX_ENOSYS },   /* io_uring_register */
@@ -21035,7 +21057,6 @@ static const lx_unsup_t s_lx_unsup[] =
     {  447u, -LX_ENOSYS },   /* memfd_secret */
     {  448u, -LX_ENOSYS },   /* process_mrelease */
     {  449u, -LX_ENOSYS },   /* futex_waitv */
-    {  450u, -LX_ENOSYS },   /* set_mempolicy_home_node */
 };
 
 /* 返回该号表态的 errno（负值）；0 = 这张表里没有它 —— 那才是真正的
@@ -21061,6 +21082,263 @@ static int32 lx_unsup_lookup(uint32 num)
 /* 号表分派。返回非 0 表示「这次调用已经结束、调用方直接 return 1」——只有
  * exit 族（帧已交还）与 default（回了 -ENOSYS）这两条路会这样；其余都写
  * *p_rc 交给调用方做返回值分类。 */
+/* ---- T7：personality / capget/capset / 单节点 NUMA ---- */
+
+/* 本层单程序一条执行流，只按 pid 自查（0=自己）。不依赖 sched 档。 */
+static int32 lx_pid_alive(int32 pid)
+{
+    int32 id = (pid == 0) ? (int32)arkrtos_current_task_id : pid;
+
+    if(id <= 0)
+    {
+        return -LX_EINVAL;
+    }
+    /* 本层只有一条执行流，无法观测别的 pid 的真实存活；这里只做 pid 号域
+     * 自查（不 deref 任务表，宿主各档都能链接）。 */
+    if(id > (int32)ARKRTOS_TASK_MAX_NUM)
+    {
+        return -LX_ESRCH;
+    }
+    return 0;
+}
+
+/* personality(92)。原样记住并回旧值，低字节 PER_* 的语义交给用户态；内核
+ * 不做执行域切换。0xFFFFFFFF = 只查询不改。 */
+static uint32 s_personality = 0u;
+
+static int32 lx_personality(void *p_ctx)
+{
+    uint32 want = (uint32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32 old  = s_personality;
+
+    if(want != 0xFFFFFFFFu)
+    {
+        s_personality = want;
+    }
+    return (int32)old;
+}
+
+/* 能力模型：单用户、无特权，可读能力全 0，任何置位都 -EPERM，不假装授予。
+ * hdr={u32 version; int pid;}；data={u32 effective,permitted,inheritable;}×字。 */
+static int32 lx_cap_words(uint32 version)
+{
+    if(version == 0x19980330u)
+    {
+        return 1;
+    }
+    if((version == 0x20071026u) || (version == 0x20080522u))
+    {
+        return 2;
+    }
+    return -1;
+}
+
+static int32 lx_capget(void *p_ctx)
+{
+    unsigned long uhdr = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long udat = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32        hdr[2];
+    uint32        caps[6];
+    int32         words;
+    int32         rc;
+    uint32        i;
+
+    if(uhdr == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    if(arkrtos_copy_from_user(hdr, (const void *)uhdr, 8u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    words = lx_cap_words(hdr[0]);
+    if(words < 0)
+    {
+        return -LX_EINVAL;
+    }
+    rc = lx_pid_alive((int32)hdr[1]);
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(arkrtos_copy_to_user((void *)uhdr, &hdr[0], 4u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    if(udat == 0ul)
+    {
+        return 0;
+    }
+    for(i = 0u; i < (uint32)words * 3u; i++)
+    {
+        caps[i] = 0u;
+    }
+    if(arkrtos_copy_to_user((void *)udat, caps, (uint32)words * 12u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    return 0;
+}
+
+static int32 lx_capset(void *p_ctx)
+{
+    unsigned long uhdr = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long udat = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32        hdr[2];
+    uint32        caps[6];
+    int32         words;
+    int32         rc;
+    uint32        i;
+
+    if((uhdr == 0ul) || (udat == 0ul))
+    {
+        return -LX_EFAULT;
+    }
+    if(arkrtos_copy_from_user(hdr, (const void *)uhdr, 8u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    words = lx_cap_words(hdr[0]);
+    if(words < 0)
+    {
+        return -LX_EINVAL;
+    }
+    rc = lx_pid_alive((int32)hdr[1]);
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(arkrtos_copy_from_user(caps, (const void *)udat, (uint32)words * 12u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    for(i = 0u; i < (uint32)words * 3u; i++)
+    {
+        if(caps[i] != 0u)
+        {
+            return -LX_EPERM;      /* 无能力可授予 */
+        }
+    }
+    return 0;
+}
+
+/* 单节点 NUMA：机器只有一个内存节点 node 0。策略一律接受为「默认」，
+ * 绑定/迁移到 node 0 成功——这是真实拓扑下的正确答复，不是空实现。 */
+static int32 lx_numa_check_mode(uint32 mode)
+{
+    if((mode == 0u) || (mode == 1u) || (mode == 2u) || (mode == 3u) ||
+       (mode == 4u) || (mode == 5u))
+    {
+        return 0;
+    }
+    return -LX_EINVAL;
+}
+
+static int32 lx_mbind(void *p_ctx)
+{
+    unsigned long addr = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long len  = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32        mode = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    int32         rc   = lx_numa_check_mode(mode);
+
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if((len > 0ul) && ((addr & 0xFFFul) != 0ul))
+    {
+        return -LX_EINVAL;
+    }
+    return 0;
+}
+
+static int32 lx_get_mempolicy(void *p_ctx)
+{
+    unsigned long pmode = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long pmask = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    unsigned long maxn  = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    uint32        mode  = 0u;      /* MPOL_DEFAULT */
+    uint32        zero  = 0u;
+
+    if((pmode == 0ul) && (pmask == 0ul))
+    {
+        return -LX_EINVAL;
+    }
+    if(pmode != 0ul)
+    {
+        if(arkrtos_copy_to_user((void *)pmode, &mode, 4u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+    }
+    if((pmask != 0ul) && (maxn > 0ul))
+    {
+        if(arkrtos_copy_to_user((void *)pmask, &zero, 4u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+    }
+    return 0;
+}
+
+static int32 lx_set_mempolicy(void *p_ctx)
+{
+    return lx_numa_check_mode((uint32)ARKRTOS_SVC_ARG(p_ctx, 0u));
+}
+
+static int32 lx_migrate_pages(void *p_ctx)
+{
+    return lx_pid_alive((int32)ARKRTOS_SVC_ARG(p_ctx, 0u));
+}
+
+static int32 lx_move_pages(void *p_ctx)
+{
+    int32         pid   = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long count = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    unsigned long pages = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    unsigned long pstat = ARKRTOS_SVC_ARG(p_ctx, 4u);
+    int32         rc;
+    uint32        i;
+
+    rc = lx_pid_alive(pid);
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(count == 0ul)
+    {
+        return 0;
+    }
+    if(pages == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    if(pstat != 0ul)
+    {
+        uint32 zero = 0u;
+        for(i = 0u; i < (uint32)count; i++)
+        {
+            if(arkrtos_copy_to_user((void *)(pstat + (unsigned long)i * 4ul), &zero, 4u) != 0)
+            {
+                return -LX_EFAULT;
+            }
+        }
+    }
+    return 0;      /* 全部落在 node 0，0 页迁移失败 */
+}
+
+static int32 lx_set_mempolicy_home_node(void *p_ctx)
+{
+    unsigned long start = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long len   = ARKRTOS_SVC_ARG(p_ctx, 1u);
+
+    if((len > 0ul) && ((start & 0xFFFul) != 0ul))
+    {
+        return -LX_EINVAL;
+    }
+    return 0;
+}
+
 static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
 {
     int32 rc = 0;
@@ -21078,6 +21356,33 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         break;
     case LX_SYS_SOCKETPAIR:
         rc = lx_socketpair(p_svc_ctx);
+        break;
+    case LX_SYS_PERSONALITY:
+        rc = lx_personality(p_svc_ctx);
+        break;
+    case LX_SYS_CAPGET:
+        rc = lx_capget(p_svc_ctx);
+        break;
+    case LX_SYS_CAPSET:
+        rc = lx_capset(p_svc_ctx);
+        break;
+    case LX_SYS_MBIND:
+        rc = lx_mbind(p_svc_ctx);
+        break;
+    case LX_SYS_GET_MEMPOLICY:
+        rc = lx_get_mempolicy(p_svc_ctx);
+        break;
+    case LX_SYS_SET_MEMPOLICY:
+        rc = lx_set_mempolicy(p_svc_ctx);
+        break;
+    case LX_SYS_MIGRATE_PAGES:
+        rc = lx_migrate_pages(p_svc_ctx);
+        break;
+    case LX_SYS_MOVE_PAGES:
+        rc = lx_move_pages(p_svc_ctx);
+        break;
+    case LX_SYS_SET_MEMPOLICY_HOME_NODE:
+        rc = lx_set_mempolicy_home_node(p_svc_ctx);
         break;
     case LX_SYS_DUP:
         rc = lx_dup(p_svc_ctx);
@@ -21490,6 +21795,9 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         break;
     case LX_SYS_SCHED_RR_GET_INTERVAL:
         rc = lx_sched_rr_get_interval(p_svc_ctx);
+        break;
+    case LX_SYS_SCHED_RR_GET_INTERVAL_TIME64:
+        rc = lx_sched_rr_get_interval64(p_svc_ctx);
         break;
     case LX_SYS_SCHED_SETATTR:
         rc = lx_sched_setattr(p_svc_ctx);
@@ -22442,6 +22750,9 @@ void arkrtos_linux_abi_reset(void)
 
     /* umask 是进程属性：换程序就回到初始值（0，且本层不施用于任何地方）。 */
     s_umask = 0u;
+
+    /* personality 同样是进程属性：换程序回到 PER_LINUX(0)。 */
+    s_personality = 0u;
 
     /* rseq 注册是任务自己的：换程序就该视为没注册。上一个程序留下的地址在
      * 新镜像里可能已经不可读，切换点上拿它去做 rseq_cs 判定只会读到垃圾。 */

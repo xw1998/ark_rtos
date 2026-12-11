@@ -38,7 +38,7 @@
 > 判据 1、2 是机械的、每轮门禁都跑；判据 3 是手工的、每批交付跑一次并在
 > 本文 §4 留读数；判据 4 已经钉在 `tools/linux_abi_gate.py` 与宿主断言里。
 
-## 3. 当前读数（2026-12-11，T2f 号表表态批之后）
+## 3. 当前读数（2026-12-11，T7 真实现批之后）
 
 ```
 $ python tools/linux_abi_coverage.py
@@ -55,27 +55,28 @@ $ python tools/linux_abi_coverage.py
 
 ```
 $ python tools/coverage_gate.py --jobs 6
-ok   arkrtos_linux_abi  97.64%  (基线 97.60%)      # 11 个 linuxabi* 宿主档行覆盖并集（T5 之后，5 个批量号 62+ 条断言计入）
+ok   arkrtos_linux_abi  97.63%  (基线 97.60%)      # 11 个 linuxabi* 宿主档行覆盖并集（T7 之后，10 个真实现号断言计入）
 COVERAGE-GATE OK (83 个模块)
 ```
 
 读法（很重要，别把 100% 当成"Linux 程序在本内核上 100% 能跑"）：
 
-- 327 条里有 **225 条真实现**：`openat`/`read`/`write`/`mmap`/`brk`/`clone`/
+- 327 条里有 **235 条真实现**：`openat`/`read`/`write`/`mmap`/`brk`/`clone`/
   `execve`/`wait4`/`clock_gettime`/`rt_sigaction`/`futex`/`select`/`socket`/
   `getrandom`/`rseq`… 以及 T2 各批补的路径/身份/时钟/内务号，给的是 Linux 同义答复。
 - 剩余号的表态分成**四档 errno**，判据是"本机上对同类对象 Linux 会怎么答"：
   - `-EROFS` / `-EOPNOTSUPP`：对象在本机真的是这样（只读卷、无 xattr 的文件系统），
     Linux 在同样对象上也答这个号，程序走向正确分支。
   - `-EPERM`：功能要特权或要内核子系统（`mount`/`reboot`/`kexec`/`setuid` 非 0/
-    `bpf`/`ptrace`/NUMA 绑定…）。
-  - `-ENOSYS`：整块功能不存在（io_uring/AIO/SysV IPC/POSIX mq/epoll/inotify/
-    fanotify/timerfd/pidfd/memfd/userfaultfd/landlock/seccomp/process_vm…）。
-  - 实现方式：`lx_dispatch` 的 `default:` 先查一张 102 行的表态表
+    `bpf`/`ptrace`/`capset` 置位…）。
+  - `-ENOSYS`：整块功能不存在（io_uring/AIO/SysV IPC/POSIX mq/fanotify/
+    userfaultfd/landlock/seccomp/bpf/keyctl/pkey/`splice` 族…）。
+  - 实现方式：`lx_dispatch` 的 `default:` 先查一张 92 行的表态表
     `s_lx_unsup[]`（不产生可执行代码、不虚降行覆盖、可整表 diff）。
 - 语义层做不到的号**不粉饰**：T6 批把 `statfs64`/`fstatfs64`/`sendfile64`/`socketpair`
-  做成了**受限真实现**（边界见 §3.2），`splice`/`tee`/`vmsplice` 仍落 `-ENOSYS`，
-  登记在 §3.2 欠账里。
+  做成了**受限真实现**，T7 批把 `personality`/`capget`/`capset`/单节点 NUMA 5 条/
+  `sched_rr_get_interval_time64` 做成真实现（边界见 §3.2），`splice`/`tee`/`vmsplice`
+  仍落 `-ENOSYS`，登记在 §3.2 欠账里。
 
 ### 3.1 欠账分桶（互斥；下表是 2026-12-10 快照，合计 191；T2f 后已全部有表态，剩语义欠账见 §3.2）
 
@@ -86,7 +87,7 @@ COVERAGE-GATE OK (83 个模块)
 | C SysV/POSIX IPC | 21 | `mq_*` 8 条、`msg*`/`sem*`/`shm*` 13 条 | T4：多进程程序才用，且本内核没有第二等公民进程 |
 | B 内核子对象类 | 19 | `bpf`、`seccomp`、`keyctl`、`landlock`、`pidfd_*`、`memfd_*`、`userfaultfd`、`process_vm_*` | 不做（`memfd_create` 可在 T3 给一个最小实现，程序自解压常用） |
 | H 时钟/定时器 | 12 | `gettimeofday`/`settimeofday`、`clock_settime`、`adjtimex`、`timer_create` 族、`getitimer`/`setitimer`、`times`（`clock_gettime64`/`clock_nanosleep64`/`utimensat_time64`/`pselect6_time64`/`futex64` **T2d 已交**） | **T2**：剩余 `gettimeofday`/`settimeofday` 族；`_time64` 变体是 32 位目标的必答题 |
-| I 内存高级 | 16 | `mremap`、`mlock` 族、`pkey_*`、`remap_file_pages`、NUMA 5 条（`mincore`/`readahead`/`fadvise64` **T2c 已交**） | 混合：`mremap`/`mlock` 给最小语义 **T3**；NUMA/pkey 不做 |
+| I 内存高级 | 16 | `mremap`、`mlock` 族、`pkey_*`、`remap_file_pages`、NUMA 5 条（`mincore`/`readahead`/`fadvise64` **T2c 已交**） | 混合：`mremap`/`mlock` 给最小语义 **T3**；NUMA 5 条 **T7 已交（单节点）**；pkey 不做 |
 | E 事件/多路复用 | 14 | `epoll_*` 4 条、`eventfd2`、`timerfd_*`、`signalfd4`、`inotify_*`、`fanotify_*`（`ppoll`/`ppoll_time64` **T2e 已交**） | **T3**：`epoll`/`eventfd`/`timerfd` 是真实程序的高频面；`fanotify` 不做 |
 | D xattr 扩展属性 | 12 | `setxattr`/`getxattr`/`listxattr`/`removexattr` × 3 变体 | T5：`cp -a`/`tar` 才摸，可先回 `-ENOTSUP`（要如实） |
 | A io_uring/AIO | 10 | `io_setup`/`io_submit`/`io_getevents` 6 条 + `io_uring_*` 4 条 | 不做；`io_uring` 的完成语义不是"加个号"能给的 |
@@ -110,9 +111,10 @@ COVERAGE-GATE OK (83 个模块)
 | 内核子对象 | `bpf`、`seccomp`、`keyctl`、`landlock`、`userfaultfd` | `memfd_create`（≤4KB×2、进程退出即丢）、`pidfd_open/getfd/send_signal`（`getfd` 如实 `-EPERM`，不提供跨进程句柄窃取）、`process_vm_readv/writev`（仅自身进程，`pid!=self` → `-ESRCH`）**T3/T4 已实现**；其余仍 `-ENOSYS` |
 | 特权/系统管理 | `mount`/`umount2`、`reboot`、`kexec_*`、`init_module`/`finit_module`/`delete_module`、`swapon`/`swapoff`、`sethostname` 之外的特权号、`unshare`/`setns` | 需要根/特权模型；本内核单地址空间，无命名空间切分 |
 | 时钟高级 | `adjtimex`/`clock_adjtime` | `timer_create/settime/gettime`（进程级 POSIX 定时器，clockid∈{REALTIME,MONOTONIC}，到期在系统调用入口懒算、迟到 ≤1 时间片）、`getitimer`/`setitimer`（记账并触发对应信号）**T4 已实现**；`adjtimex`/`clock_adjtime` 仍 `-ENOSYS`：无可调时钟 |
-| 内存高级 | `pkey_*`、`remap_file_pages`、NUMA 5 条（`mbind`/`set_mempolicy`/`get_mempolicy`/`move_pages`/`migrate_pages`） | `mremap` **T3 已实现**（缩小原址回；增长须 `MREMAP_MAYMOVE`，另划一段拷旧区分块 + 清零新增段；旧区不回还、`MREMAP_FIXED` 拒绝）；其余无 NUMA 拓扑/页表接口 |
+| 内存高级 | `pkey_*`、`remap_file_pages` | `mremap` **T3 已实现**（缩小原址回；增长须 `MREMAP_MAYMOVE`，另划一段拷旧区分块 + 清零新增段；旧区不回还、`MREMAP_FIXED` 拒绝）；NUMA 5 条（`mbind`/`set_mempolicy`/`get_mempolicy`/`move_pages`/`migrate_pages`）**T7 已实现——单节点诚实语义**：本机只有一个内存节点 node 0，绑/迁到 node 0 返回成功、`get_mempolicy` 如实回 `MPOL_DEFAULT`、`move_pages` 的 status 全 0（没有页面需要跨节点迁移），未知 mode `-EINVAL`、非对齐地址 `-EINVAL`；`pkey_*` 仍 `-ENOSYS`：没有保护键硬件 |
 | xattr 扩展属性 | —（**T4 已实现，进程内对象表**） | `setxattr`/`getxattr`/`listxattr`/`removexattr` × 3 变体（path/fd/lpath）：`LX_XATTR_MAX=8`、名 ≤32、值 ≤64；**不落文件系统、进程退出（reset/换镜像）即丢**；`fsetxattr(memfd)` 如实 `-EOPNOTSUPP`（匿名对象无 fs 属性） |
 | 遗留逃逸 | `splice`/`tee`/`vmsplice` | 需要"零拷贝内核缓冲中转任意 fd"通路，`splice` 还要两段 fd 的管道中间层；本批不做，保持 `-ENOSYS`，不做假读数 |
+| 能力/个性化/调度时间片（T7） | `personality`、`capget`/`capset`、`sched_rr_get_interval_time64`、`set_mempolicy_home_node` | `personality`(92)：记住并回旧值，`0xFFFFFFFF` 只查询，不做执行域切换（本层无 32/64 位执行域）；`capget`(90)：版本 1/2 字长（`0x19980330`→1 字、`0x20071026`/`0x20080522`→2 字），有效/允许/可继承能力一律全 0（单用户无特权是**真实**能力集，不是空实现）；`capset`(91)：全 0 通过，任何置位 `-EPERM`（无能力可授予）；`sched_rr_get_interval_time64`(423)：与 127 同值（内核时间片），把 `timespec` 换成两个 int64；`set_mempolicy_home_node`(450)：单节点下对齐即成功 | 
 | 受限真实现（T6） | `sendfile64`、`statfs64`/`fstatfs64`、`socketpair` | `sendfile64`：in∈{文件, memfd}、out∈{memfd, 管道写端}，经 `LX_IO_CHUNK` 内核缓冲分块搬运，其余种类 `-EINVAL`，目标管道无读者 `-EPIPE`；`statfs64`/`fstatfs64`：经 VFS 门面取后端真实卷容量（`blocks`）与块大小（`bsize`/`frsize`），`bfree` 如实 0（无空闲统计），`namelen=32`；均按 ILP32/LP64 两套布局写 |
 
 ## 4. 已完成（有读数的，不是"写了代码"）
@@ -127,6 +129,7 @@ COVERAGE-GATE OK (83 个模块)
 | 语义层批 T3/T4（2026-12-11）：事件族 + xattr + 内存/子对象/定时器 | `eventfd2`/`timerfd_create/settime/gettime`/`signalfd4`/`inotify_init1/add_watch/rm_watch`/`epoll_create1/ctl/wait/pwait`（水平触发就绪 + 时间片重放；`epoll_pwait` 按 native timespec；inotify 只登记 watch、无事件源）；xattr 12 条（进程内表，见 §3.2）；`memfd_create`/`pidfd_open/getfd/send_signal`/`process_vm_readv/writev`/`mremap`/`timer_create/settime/gettime`/`getitimer`/`setitimer`；容量 `LX_MAX_FD=8`/`LX_PIPE_MAX=2`/`LX_EVFD_MAX=4`/`LX_TFD_MAX=4`/`LX_SFD_MAX=2`/`LX_INO_MAX=1`/`LX_EP_MAX=2`/`LX_MEMFD_MAX=2`/`LX_PIDFD_MAX=2`/`LX_PTIMER_MAX=2`；修 `arkrtos_linux_abi_reset` 未清 `s_xattr[]` 的槽位泄漏（进程间串味）；宿主默认档 **1757 checks / 0 failed**、SELECT 档 **2259 / 0 failed**；`arkrtos_linux_abi` 行覆盖 **97.61%**（基线 97.60）；`ci_gate`/`coverage_gate` 全绿 | `kernelsrc/src/arkrtos_linux_abi.c`、`kernelsrc/tests/test_linux_abi_host.c` |
 | socket 补充面批 T5（2026-12-11）：`sendmsg`/`recvmsg`/`sendmmsg`/`recvmmsg`/`recvmmsg_time64` | 五个号真实现：`sendmsg`(211)/`recvmsg`(212)/`sendmmsg`(269)/`recvmmsg`(243)/`recvmmsg_time64`(417)。msghdr 两套布局（ILP32 28B / LP64 56B，`LX_ABI_ILP32` 判据）；iovec 逐段拼进内核静态 2KB `s_msg_buf`（>16 段 `-EINVAL`、总长 >2048 `-EMSGSIZE`）；带 name 走 SENDTO/RECVFROM，来源地址按 `getsockname` 同一条路裸写用户 sockaddr、再按 `namelen` 容量截断、回写真实长度 16；`msg_flags` 每次回写 0（不产生控制消息/截断标记）；`sendmsg` 带非空 control 一律 `-EOPNOTSUPP`；`recvmmsg` 非零超时如实 `-ENOSYS`，`MSG_DONTWAIT` 按 Linux 语义「不等」而非「只收一条」（收满 vlen 或撞 EAGAIN 才停）；批量号第一条允许阻塞重放、后续没有进度就收手，已交付条数照常返回；无任务身份（内核上下文）四个号一律 `-ENOSYS`；从表态表删掉 5 行、分发表接线；宿主 **1757 / 2259 / 2719 checks、0 failed**（default / select / socket 三档），12 条告警 flag 四档（含 FORCE64）零告警；`arkrtos_linux_abi` 行覆盖并集 **97.64%**（基线 97.60，新增 62+39 条断言把新增段顶回去）；`ci_gate`/`coverage_gate` 全绿 | `kernelsrc/src/arkrtos_linux_abi.c`、`kernelsrc/tests/test_linux_abi_host.c` |
 | 号表批 T6（2026-12-11）：`statfs64`/`fstatfs64`/`sendfile64`/`socketpair` | 四个号真实现（受限，边界见 §3.2）：`statfs64`(43)/`fstatfs64`(44) 经 VFS 门面 `arkrtos_vfs_app_statfs` 取后端真实卷容量（`blocks`/`bsize`/`frsize`，`bfree` 如实 0），ILP32 84B / LP64 120B 两套布局；`sendfile64`(71) in∈{文件,memfd} out∈{memfd,管道写端}，`LX_IO_CHUNK` 内核缓冲分块搬运、短写即停、目标管道无读者 `-EPIPE`、显式 `*uoff` 搬运后越窗返回已搬量；`socketpair`(199) `AF_UNIX` 双向管道对（新 fd 种类 `LX_FD_SOCKPAIR`，一对占 2 管道 + 2 fd 槽，dup 复用同一对、关一端对侧 EOF/-EPIPE，就绪并入 select/poll 判据）；`LX_PIPE_MAX 2→8`、新增 `LX_SP_MAX=4`/`LX_FD=8`；`splice`/`tee`/`vmsplice` 保持 `-ENOSYS` 并登记；宿主 **1855 / 2361 / 2821 checks、0 failed**（default / select / socket 三档）、FORCE64 **1902 / 0**；`arkrtos_linux_abi` 行覆盖并集 **97.64%**（基线 97.60）、vfs **98.87%**（基线 98.79）；`warn_gate` 零告警、`coverage_gate` 全绿 | `kernelsrc/src/arkrtos_linux_abi.c`、`kernelsrc/tests/test_linux_abi_host.c`、`kernelsrc/src/arkrtos_vfs.c`、`kernelsrc/include/arkrtos_vfs.h`、`kernelsrc/tests/test_vfs_host.c` |
+| 号表批 T7（2026-12-11）：`personality`/`capget`/`capset`/单节点 NUMA/`sched_rr_get_interval_time64` | 十个号真实现（边界见 §3.2）：`personality`(92) 记值回旧值、`0xFFFFFFFF` 只查询，`arkrtos_linux_abi_reset` 一并归零（进程属性不跨 exec）；`capget`(90) 三种版本字长（`0x19980330`→1 字、`0x20071026`/`0x20080522`→2 字）、能力全 0（单用户无特权是真实能力集）、data 可空、hdr 回写版本；`capset`(91) 全 0 通过、置位一律 `-EPERM`；单节点 NUMA：`mbind`(235)/`set_mempolicy`(237)/`set_mempolicy_home_node`(450) 对齐即成功、未知 mode 与非对齐地址 `-EINVAL`，`get_mempolicy`(236) 回 `MPOL_DEFAULT` 且 nodemask 清 0，`migrate_pages`(238) 回 0（无页可迁），`move_pages`(239) 逐页 status 全 0，坏 pid `-ESRCH`；`sched_rr_get_interval_time64`(423) 与 127 同值（内核时间片），`timespec` 换成两个 int64；从表态表删 10 行（102→92）、分发表接线；宿主 **1903 / 2409 / 2869 checks、0 failed**（default / select / socket 三档）、FORCE64 **1903 / 0**、SCHED 档 **2025 / 0**；`arkrtos_linux_abi` 行覆盖并集 **97.63%**（基线 97.60）；`warn_gate`/`coverage_gate`/`ci_gate` 全绿 | `kernelsrc/src/arkrtos_linux_abi.c`、`kernelsrc/tests/test_linux_abi_host.c` |
 | 号表批 T3：4 个信号号 | `sigaltstack`（`SS_DISABLE`/`SS_ONSTACK`、两向 `-EFAULT`、`-EINVAL`/`-ENOMEM`/`-EPERM`）、`rt_sigtimedwait`(137/421)（从 pending 取号并回填 `siginfo`、`timeout=0` → `-EAGAIN`、到期 re-pend、纳秒越界 `-EINVAL`）、`rt_sigqueueinfo`(138)/`rt_tgsigqueueinfo`(240)（`si_code>0` 拒绝、载荷 `-EFAULT`、`tgid!=tid` → `-ESRCH`）、`SA_ONSTACK` 帧址在 ABI 层按 atop-total 自算；宿主 **6093/6239 行 = 97.66%**（11 档并集，基线 97.60）；QEMU `[linux]` **15 条 check** 全 ok；号表 **141/327 = 43.12%**；全量门禁 **142 passed / 0 failed / 0 skipped** | `kernelsrc/src/arkrtos_linux_abi.c`、`kernelsrc/tests/test_linux_abi_host.c`、`tools/linux_abi_gate.py` |
 | 号表批 T2 收尾：`gettimeofday`/`settimeofday` + `mlock` 族 + `waitid` | `gettimeofday`(169) 如实 `-ENOSYS`（无墙钟，与 `clock_gettime(CLOCK_REALTIME)` 同口径）、`settimeofday`(170) `-EPERM`；`mlock`(228)/`munlock`(229)/`mlockall`(230)/`munlockall`(231)/`mlock2`(284)（无 swap → 常驻语义，仍按窗口校验：越界/窗口外 `-ENOMEM`、`len=0` 回 0、`mlockall` 只认 `MCL_CURRENT|MCL_FUTURE`、`mlock2` 只认 `MLOCK_ONFAULT`）；`waitid`(95) 只认 `WEXITED|WNOHANG|WNOWAIT` + `P_ALL`/`P_PID`，写 128B `siginfo`（`si_pid`/`si_uid`/`si_status`、`si_code=CLD_EXITED`/`CLD_KILLED`），成功回 **0**，`WNOWAIT` 不回收、`WNOHANG` 清零 infop 回 0、无子 `-ECHILD`，复用 `wait4` 记账与「置 WAIT + 重放」阻塞；宿主 **1443 checks / 0 failed**（LA64 布局）；fork 十档 QEMU 全绿（`waitid` 编入 fork=1 档）；号表 **149/327 = 45.57%**；欠账：`waitid` 的宿主运行时断言留 QEMU fork 夹具（fork 档宿主不编），本批只保证 fork=1 编过与 `wait4` 路径不回归 | `kernelsrc/src/arkrtos_linux_abi.c` |
 | 号表批 T2 身份/优先级收尾：`getpriority`/`setpriority` + `getresuid`/`getresgid`/`setresuid`/`setresgid` | `getresuid`(148)/`getresgid`(150)：唯一身份是 0，三个出参各写 0、任一 `NULL` 允许、坏指针 `-EFAULT`；`setresuid`(147)/`setresgid`(149)：只接受 0（保持）或 `-1`（不改），设非 0 一律 `-EPERM`；`getpriority`(141)/`setpriority`(140)：只认 `PRIO_PROCESS`（其余 `-EINVAL`），who 非 0/自己 `-ESRCH`，nice 记进 `lx_proc_t` 并钳到 `-20..19`，`getpriority` 按 Linux 编码回 `20-nice`，**只记录不参与调度权重**（如实，不假装改 CPU 份额）；宿主 **1466 checks / 0 failed**（LA64 布局）；`arkrtos_linux_abi` 行覆盖 **97.68%**（基线 97.60）；号表 **155/327 = 47.40%** | `kernelsrc/src/arkrtos_linux_abi.c`、`kernelsrc/tests/test_linux_abi_host.c` |

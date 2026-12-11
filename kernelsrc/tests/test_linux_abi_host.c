@@ -360,6 +360,7 @@ int main(void)
 #define T_NR_SCHED_PRIO_MAX         (125u)
 #define T_NR_SCHED_PRIO_MIN         (126u)
 #define T_NR_SCHED_RR_INTERVAL      (127u)
+#define T_NR_SCHED_RR_INTERVAL64    (423u)
 #define T_NR_SCHED_SETATTR          (274u)
 #define T_NR_SCHED_GETATTR          (275u)
 /* socket 族号（asm-generic）。send/recv 没有独立号：glibc 走 sendto/recvfrom。 */
@@ -9847,6 +9848,17 @@ static void t_sched(t_ctx *c)
     ck_u(u_get32(T_DATA_OFF), 0UL, "tv_sec = 0（时间片不足 1 秒）");
     ck_u(u_get32(T_DATA_OFF + 4u), (unsigned long)p, "tv_nsec = 时间片");
 
+    /* rr_get_interval_time64(423)：同一轮转量，timespec 换成两个 int64。 */
+    (void)call(c, T_NR_SCHED_RR_INTERVAL64, 99L, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "rr_interval64 坏 pid = -ESRCH");
+    (void)call(c, T_NR_SCHED_RR_INTERVAL64, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "rr_interval64 空指针 = -EFAULT");
+    (void)call(c, T_NR_SCHED_RR_INTERVAL64, 0UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "rr_interval64 成功");
+    ck_u((unsigned long)u_get64(T_DATA_OFF), 0UL, "tv_sec64 = 0");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 8u), (unsigned long)p,
+         "tv_nsec64 = 时间片");
+
     /* sched_yield：挪到队尾并请求切换。 */
     (void)call(c, T_NR_SCHED_YIELD, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, 0, "sched_yield 成功");
@@ -13037,6 +13049,170 @@ static int call6x(t_ctx *c, uint32 nr, unsigned long a0, unsigned long a1,
     c->ret = 0xDEADBEEFUL;
     c->ret_written = 0;
     return (int)arkrtos_linux_abi_try(c);
+}
+
+/* ============================================================ T7 批
+ * personality(92) / capget(90)/capset(91) / 单节点 NUMA（mbind 235、
+ * get_mempolicy 236、set_mempolicy 237、migrate_pages 238、move_pages 239、
+ * set_mempolicy_home_node 450）。personality 只记值、不做执行域切换；能力
+ * 模型是单用户无特权：读全 0，敢置位回 -EPERM；NUMA 只有 node 0，绑/迁到
+ * node 0 是真实拓扑下的正确答复。 */
+#define T_NR_CAPGET         (90u)
+#define T_NR_CAPSET         (91u)
+#define T_NR_PERSONALITY    (92u)
+#define T_NR_MBIND          (235u)
+#define T_NR_GET_MEMPOLICY  (236u)
+#define T_NR_SET_MEMPOLICY  (237u)
+#define T_NR_MIGRATE_PAGES  (238u)
+#define T_NR_MOVE_PAGES     (239u)
+#define T_NR_HOME_NODE      (450u)
+#define T_CAP_VER1          (0x19980330u)
+#define T_CAP_VER2          (0x20071026u)
+
+static void t_t7(t_ctx *c)
+{
+    /* ---- personality：记值、回旧值、0xFFFFFFFF 只查询 ---- */
+    fresh(c);
+    (void)call(c, T_NR_PERSONALITY, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "personality 初值 PER_LINUX(0)");
+    (void)call(c, T_NR_PERSONALITY, 8UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "personality 改 PER_LINUX32 回旧值 0");
+    (void)call(c, T_NR_PERSONALITY, 0xFFFFFFFFUL, 0UL, 0UL, 0UL);
+    ck_ret(c, 8, "personality 只查询回当前值 8");
+    (void)call(c, T_NR_PERSONALITY, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 8, "personality 复位回 0（回旧值 8）");
+
+    /* ---- capget：版本字长 / 全 0 能力 / 坏版本 / 坏 pid / 越窗 ---- */
+    fresh(c);
+    u_put32(T_ARGV_OFF, T_CAP_VER1);
+    u_put32(T_ARGV_OFF + 4u, 0u);
+    (void)call(c, T_NR_CAPGET, u_ptr(T_ARGV_OFF), u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "capget VER1 成功");
+    ck_u(u_get32(T_DATA_OFF), 0UL, "capget VER1 effective 全 0");
+    ck_u(u_get32(T_DATA_OFF + 4u), 0UL, "capget VER1 permitted 全 0");
+    ck_u(u_get32(T_DATA_OFF + 8u), 0UL, "capget VER1 inheritable 全 0");
+
+    u_put32(T_ARGV_OFF, T_CAP_VER2);
+    u_put32(T_DATA_OFF, 0xFFFFFFFFu);
+    u_put32(T_DATA_OFF + 4u, 0xFFFFFFFFu);
+    u_put32(T_DATA_OFF + 8u, 0xFFFFFFFFu);
+    (void)call(c, T_NR_CAPGET, u_ptr(T_ARGV_OFF), u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "capget VER2 成功");
+    ck_u(u_get32(T_DATA_OFF), 0UL, "capget VER2 第一字被清 0");
+    ck_u(u_get32(T_DATA_OFF + 12u), 0UL, "capget VER2 第二字起点被清 0");
+    ck_u(u_get32(T_DATA_OFF + 20u), 0UL, "capget VER2 inheritable 第二字 0");
+
+    u_put32(T_ARGV_OFF, 0x12345678u);
+    (void)call(c, T_NR_CAPGET, u_ptr(T_ARGV_OFF), u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "capget 未知版本 = -EINVAL");
+    u_put32(T_ARGV_OFF, T_CAP_VER1);
+    u_put32(T_ARGV_OFF + 4u, 999u);
+    (void)call(c, T_NR_CAPGET, u_ptr(T_ARGV_OFF), u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "capget 坏 pid = -ESRCH");
+    (void)call(c, T_NR_CAPGET, 0UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "capget hdr 空指针 = -EFAULT");
+    u_put32(T_ARGV_OFF + 4u, 0u);
+    (void)call(c, T_NR_CAPGET, u_ptr(T_ARGV_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "capget data 可空，只要 hdr");
+    g_to_budget = 0;
+    (void)call(c, T_NR_CAPGET, u_ptr(T_ARGV_OFF), u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "capget 能力回写越窗 = -EFAULT");
+    g_to_budget = -1;
+
+    /* ---- capset：全 0 成功、置位一律 -EPERM ---- */
+    fresh(c);
+    u_put32(T_ARGV_OFF, T_CAP_VER1);
+    u_put32(T_ARGV_OFF + 4u, 0u);
+    u_put32(T_DATA_OFF, 0u);
+    u_put32(T_DATA_OFF + 4u, 0u);
+    u_put32(T_DATA_OFF + 8u, 0u);
+    (void)call(c, T_NR_CAPSET, u_ptr(T_ARGV_OFF), u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "capset 全 0 = 0（不改任何能力）");
+    u_put32(T_DATA_OFF + 4u, 1u);
+    (void)call(c, T_NR_CAPSET, u_ptr(T_ARGV_OFF), u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "capset 置位 = -EPERM（无能力可授予）");
+    (void)call(c, T_NR_CAPSET, 0UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "capset hdr 空 = -EFAULT");
+    (void)call(c, T_NR_CAPSET, u_ptr(T_ARGV_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "capset data 空 = -EFAULT");
+    u_put32(T_ARGV_OFF, 0x12345678u);
+    (void)call(c, T_NR_CAPSET, u_ptr(T_ARGV_OFF), u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "capset 未知版本 = -EINVAL");
+    u_put32(T_ARGV_OFF, T_CAP_VER1);
+    u_put32(T_ARGV_OFF + 4u, 999u);
+    (void)call(c, T_NR_CAPSET, u_ptr(T_ARGV_OFF), u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "capset 坏 pid = -ESRCH");
+    u_put32(T_ARGV_OFF + 4u, 0u);
+    g_from_budget = 0;
+    (void)call(c, T_NR_CAPSET, u_ptr(T_ARGV_OFF), u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "capset 读能力越窗 = -EFAULT");
+    g_from_budget = -1;
+
+    /* ---- 单节点 NUMA ---- */
+    fresh(c);
+    (void)call(c, T_NR_MBIND, 0x1000UL, 0x1000UL, 0UL, 0UL);
+    ck_ret(c, 0, "mbind 对齐地址绑 node0 = 0");
+    (void)call(c, T_NR_MBIND, 0x1000UL, 0x1000UL, 6UL, 0UL);
+    ck_ret(c, -T_EINVAL, "mbind 未知 mode = -EINVAL");
+    (void)call(c, T_NR_MBIND, 0x1004UL, 0x1000UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "mbind 非对齐地址 = -EINVAL");
+
+    u_put32(T_DATA_OFF, 0xFFFFFFFFu);
+    u_put32(T_DATA_OFF + 4u, 0xFFFFFFFFu);
+    (void)call(c, T_NR_GET_MEMPOLICY, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "get_mempolicy 只取 mode = 0");
+    ck_u(u_get32(T_DATA_OFF), 0UL, "get_mempolicy mode = MPOL_DEFAULT(0)");
+    u_put32(T_DATA_OFF + 8u, 0xFFFFFFFFu);
+    (void)call(c, T_NR_GET_MEMPOLICY, u_ptr(T_DATA_OFF), u_ptr(T_DATA_OFF + 8u),
+               1UL, 0UL);
+    ck_ret(c, 0, "get_mempolicy 取 mode + nodemask = 0");
+    ck_u(u_get32(T_DATA_OFF + 8u), 0UL, "nodemask 首字清 0");
+    (void)call(c, T_NR_GET_MEMPOLICY, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "get_mempolicy mode/nodemask 都空 = -EINVAL");
+    g_to_budget = 0;
+    (void)call(c, T_NR_GET_MEMPOLICY, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "get_mempolicy mode 回写越窗 = -EFAULT");
+    g_to_budget = -1;
+    g_to_budget = 0;
+    (void)call(c, T_NR_GET_MEMPOLICY, 0UL, u_ptr(T_DATA_OFF + 8u), 1UL, 0UL);
+    ck_ret(c, -T_EFAULT, "get_mempolicy nodemask 回写越窗 = -EFAULT");
+    g_to_budget = -1;
+
+    (void)call(c, T_NR_SET_MEMPOLICY, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "set_mempolicy MPOL_DEFAULT = 0");
+    (void)call(c, T_NR_SET_MEMPOLICY, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "set_mempolicy MPOL_PREFERRED = 0");
+    (void)call(c, T_NR_SET_MEMPOLICY, 9UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "set_mempolicy 未知 mode = -EINVAL");
+
+    (void)call(c, T_NR_MIGRATE_PAGES, 0UL, 1UL, 1UL, 1UL);
+    ck_ret(c, 0, "migrate_pages 自身 = 0（单节点无页要迁）");
+    (void)call(c, T_NR_MIGRATE_PAGES, 999UL, 1UL, 1UL, 1UL);
+    ck_ret(c, -T_ESRCH, "migrate_pages 坏 pid = -ESRCH");
+
+    (void)call5(c, T_NR_MOVE_PAGES, 0UL, 0UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "move_pages count=0 = 0");
+    (void)call5(c, T_NR_MOVE_PAGES, 0UL, 2UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "move_pages pages 空 = -EFAULT");
+    u_put32(T_DATA_OFF + 32u, 0xFFFFFFFFu);
+    u_put32(T_DATA_OFF + 36u, 0xFFFFFFFFu);
+    (void)call5(c, T_NR_MOVE_PAGES, 0UL, 3UL, u_ptr(T_DATA_OFF), 0UL,
+               u_ptr(T_DATA_OFF + 32u));
+    ck_ret(c, 0, "move_pages 全在 node0 = 0");
+    ck_u(u_get32(T_DATA_OFF + 32u), 0UL, "move_pages status[0] = 0（已在 node0）");
+    ck_u(u_get32(T_DATA_OFF + 36u), 0UL, "move_pages status[1] = 0");
+    (void)call5(c, T_NR_MOVE_PAGES, 999UL, 1UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "move_pages 坏 pid = -ESRCH");
+    g_to_budget = 0;
+    (void)call5(c, T_NR_MOVE_PAGES, 0UL, 1UL, u_ptr(T_DATA_OFF), 0UL,
+               u_ptr(T_DATA_OFF + 32u));
+    ck_ret(c, -T_EFAULT, "move_pages status 回写越窗 = -EFAULT");
+    g_to_budget = -1;
+
+    (void)call(c, T_NR_HOME_NODE, 0x1000UL, 0x1000UL, 0UL, 0UL);
+    ck_ret(c, 0, "set_mempolicy_home_node 对齐地址 = 0");
+    (void)call(c, T_NR_HOME_NODE, 0x1004UL, 0x1000UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "set_mempolicy_home_node 非对齐 = -EINVAL");
 }
 
 static void t_compat_t2d(t_ctx *c)
@@ -16634,6 +16810,7 @@ int main(void)
     t_t5(&c);
     t_t6(&c);
     t_t6b(&c);
+    t_t7(&c);
     t_compat_t2d(&c);
     t_flock(&c);
     t_sigsuspend(&c);
