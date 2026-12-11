@@ -200,6 +200,30 @@ int main(void)
 #define T_NR_PPOLL             (73u)
 #define T_NR_RT_SIGSUSPEND     (133u)
 #define T_NR_PPOLL64           (414u)
+/* T2f 批（2026-12-11）：号表收口 —— 真做的那批号 + 表态表四档 errno 的抽样。 */
+#define T_NR_PWRITE64      (68u)
+#define T_NR_PREADV        (69u)
+#define T_NR_PWRITEV       (70u)
+#define T_NR_PREADV2       (286u)
+#define T_NR_PWRITEV2      (287u)
+#define T_NR_MKNODAT       (33u)
+#define T_NR_SYMLINKAT     (36u)
+#define T_NR_LINKAT        (37u)
+#define T_NR_SETREGID      (143u)
+#define T_NR_SETGID        (144u)
+#define T_NR_SETREUID      (145u)
+#define T_NR_SETUID        (146u)
+#define T_NR_SETFSUID      (151u)
+#define T_NR_SETFSGID      (152u)
+#define T_NR_SETGROUPS     (159u)
+#define T_NR_IOPRIO_SET    (30u)
+#define T_NR_IOPRIO_GET    (31u)
+#define T_NR_SETHOSTNAME   (161u)
+#define T_NR_SETDOMAINNAME (162u)
+#define T_NR_EPOLL_CREATE1 (20u)
+#define T_NR_GETXATTR      (8u)
+#define T_NR_MOUNT         (40u)
+#define T_NR_REBOOT        (142u)
 /* T3 信号面（2026-12-11）：sigaltstack / rt_sigtimedwait / rt_sigqueueinfo。 */
 #define T_NR_SIGALTSTACK       (132u)
 #define T_NR_RT_SIGTIMEDWAIT   (137u)
@@ -10194,6 +10218,270 @@ static void t_readv_writev(t_ctx *c)
 #define T_ST_0644           (0x01A4u)
 #define T_ST_0755           (0x01EDu)
 
+/* T2f（2026-12-11）：号表收口那一批「真做」的语义 + 表态表的四档 errno。
+ *
+ * 这一组要钉住两件事，否则「100%」会变成一句口号：
+ *   1) 真做的号在宿主上给出与 Linux 同义的返回值（只读卷 EROFS、管道 ESPIPE、
+ *      单用户身份 EPERM、ioprio 记-读自洽、sethostname 真进 uname）；
+ *   2) 表态表不是一律 -ENOSYS：xattr 是 -EOPNOTSUPP、mount/reboot 是 -EPERM，
+ *      程序按 errno 走的分支才会对。 */
+static void t_compat_t2f(t_ctx *c)
+{
+    uint32 fds[2];
+    uint8  buf[16];
+    int32  fd;
+    int32  dirfd;
+    uint32 i;
+
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_mode = T_ST1_IFREG;
+    g_stat_size = 300u;
+    g_file_len = 300u;
+    g_read_rc = 0;
+    g_synth_any = 0;
+    for(i = 0u; i < g_file_len; i++)
+    {
+        g_file[i] = (uint8)(i & 0xFFu);
+    }
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_RDONLY, 0UL);
+    fd = (int32)c->ret;
+    ck(fd >= 3, "T2f：打开 /a.txt 拿到真 fd");
+
+    /* ---------------- pwrite64：只读卷 / 管道 / 坏 fd ---------------- */
+    (void)call(c, T_NR_PWRITE64, 99UL, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, -T_EBADF, "pwrite64 坏 fd → -EBADF");
+    (void)call(c, T_NR_PWRITE64, (unsigned long)fd, 0UL, 4UL, 0UL);
+    ck_ret(c, -T_EFAULT, "pwrite64 空缓冲 → -EFAULT");
+    (void)call(c, T_NR_PWRITE64, (unsigned long)fd, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, -T_EROFS, "pwrite64 只读卷 → -EROFS（Linux 同义）");
+
+    /* ---------------- preadv：两段按偏移读 ---------------- */
+    t_iov_set(0u, u_ptr(T_DATA_OFF), 8UL);
+    t_iov_set(1u, u_ptr(T_DATA_OFF + 0x40u), 8UL);
+    (void)call(c, T_NR_PREADV, (unsigned long)fd, u_ptr(T_IOV_OFF), 2UL, 100UL);
+    ck_ret(c, 16, "preadv 两段共 16 字节");
+    ck_u(u_get8(T_DATA_OFF + 0u), 100u, "preadv 第一段从指定偏移读");
+    ck_u(u_get8(T_DATA_OFF + 0x40u), 108u, "preadv 第二段偏移接着算");
+    (void)call(c, T_NR_PREADV, (unsigned long)fd, u_ptr(T_IOV_OFF), 1025UL, 0UL);
+    ck_ret(c, -T_EINVAL, "preadv iovcnt > 1024 → -EINVAL");
+    (void)call(c, T_NR_PREADV, (unsigned long)fd, 0x40UL, 1UL, 0UL);
+    ck_ret(c, -T_EFAULT, "preadv iovec 在窗口外 → -EFAULT");
+    (void)call(c, T_NR_PREADV, 99UL, u_ptr(T_IOV_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EBADF, "preadv 坏 fd → -EBADF");
+    (void)call(c, T_NR_PREADV, (unsigned long)fd, u_ptr(T_IOV_OFF), 2UL, 295UL);
+    ck_ret(c, 5, "preadv 到文件尾短读 → 返回 5（不报错）");
+
+    /* ---------------- pwritev / pwritev2 ---------------- */
+    (void)call(c, T_NR_PWRITEV, (unsigned long)fd, u_ptr(T_IOV_OFF), 2UL, 0UL);
+    ck_ret(c, -T_EROFS, "pwritev 只读卷 → -EROFS");
+    (void)call(c, T_NR_PWRITEV, (unsigned long)fd, 0x40UL, 2UL, 0UL);
+    ck_ret(c, -T_EFAULT, "pwritev 坏 iovec → -EFAULT");
+    (void)call(c, T_NR_PWRITEV, (unsigned long)fd, u_ptr(T_IOV_OFF), 1025UL, 0UL);
+    ck_ret(c, -T_EINVAL, "pwritev iovcnt 越界 → -EINVAL");
+    (void)call5(c, T_NR_PREADV2, (unsigned long)fd, u_ptr(T_IOV_OFF), 2UL, 100UL, 8UL);
+    ck_ret(c, -T_EOPNOTSUPP, "preadv2 RWF_NOWAIT → -EOPNOTSUPP");
+    (void)call5(c, T_NR_PREADV2, (unsigned long)fd, u_ptr(T_IOV_OFF), 2UL, 100UL, 0UL);
+    ck_ret(c, 16, "preadv2 flags=0 退回 v1 语义");
+    (void)call5(c, T_NR_PWRITEV2, (unsigned long)fd, u_ptr(T_IOV_OFF), 2UL, 0UL, 1UL);
+    ck_ret(c, -T_EOPNOTSUPP, "pwritev2 RWF_HIPRI → -EOPNOTSUPP");
+
+    /* ---------------- 管道上不可定位：ESPIPE ---------------- */
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), (unsigned long)T_O_NONBLOCK,
+               0UL, 0UL);
+    ck_ret(c, 0, "T2f：建一对管道");
+    u_get(T_DATA_OFF, fds, 8u);
+    (void)call(c, T_NR_PREADV, (unsigned long)fds[0], u_ptr(T_IOV_OFF), 1UL, 0UL);
+    ck_ret(c, -T_ESPIPE, "preadv 管道 → -ESPIPE");
+    (void)call(c, T_NR_PWRITE64, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, -T_ESPIPE, "pwrite64 管道 → -ESPIPE");
+
+    /* ---------------- 单用户身份族 ---------------- */
+    (void)call(c, T_NR_SETUID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "setuid(0) 成功（本来就是 0 号身份）");
+    (void)call(c, T_NR_SETUID, 5UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "setuid(5) → -EPERM");
+    (void)call(c, T_NR_SETGID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "setgid(0) 成功");
+    (void)call(c, T_NR_SETGID, 5UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "setgid(5) → -EPERM");
+    (void)call(c, T_NR_SETREUID, (unsigned long)-1, (unsigned long)-1, 0UL, 0UL);
+    ck_ret(c, 0, "setreuid(-1,-1) 成功（都不改）");
+    (void)call(c, T_NR_SETREUID, 0UL, 7UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "setreuid(0,7) → -EPERM");
+    (void)call(c, T_NR_SETREGID, 0UL, (unsigned long)-1, 0UL, 0UL);
+    ck_ret(c, 0, "setregid(0,-1) 成功");
+    (void)call(c, T_NR_SETREGID, 9UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "setregid(9,0) → -EPERM");
+    (void)call(c, T_NR_SETFSUID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "setfsuid(0) 返回旧值 0");
+    (void)call(c, T_NR_SETFSGID, (unsigned long)-1, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "setfsgid(-1) 返回旧值 0");
+    (void)call(c, T_NR_SETGROUPS, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "setgroups(0,NULL) 成功（清空附加组）");
+    (void)call(c, T_NR_SETGROUPS, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "setgroups(1,NULL) → -EFAULT");
+    (void)call(c, T_NR_SETGROUPS, 1UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "setgroups(1,list) → -EPERM（没有组表）");
+
+    /* ---------------- ioprio：记-读自洽 ---------------- */
+    (void)call(c, T_NR_IOPRIO_GET, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "ioprio_get 默认 0（none 类）");
+    (void)call(c, T_NR_IOPRIO_SET, 1UL, 0UL, 0x4000UL, 0UL);
+    ck_ret(c, 0, "ioprio_set 记下 CLASS_BE/0");
+    (void)call(c, T_NR_IOPRIO_GET, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0x4000, "ioprio_get 读回刚设的值");
+    (void)call(c, T_NR_IOPRIO_SET, 1UL, 99UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "ioprio_set 未知 who → -ESRCH");
+    (void)call(c, T_NR_IOPRIO_GET, 2UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "ioprio_get PRIO_PGRP → -EINVAL（没有组对象）");
+
+    /* ---------------- sethostname / setdomainname 真进 uname ---------------- */
+    u_put_str(T_DATA_OFF, "arkhost12");
+    (void)call(c, T_NR_SETHOSTNAME, 9UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "sethostname 成功");
+    (void)call(c, T_NR_UNAME, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "uname 成功");
+    u_get(T_DATA_OFF + 65u, buf, 10u);
+    ck(memcmp(buf, "arkhost12", 10u) == 0,
+       "uname.nodename 就是 sethostname 存的那份");
+    u_put_str(T_DATA_OFF, "ark.lan");
+    (void)call(c, T_NR_SETDOMAINNAME, 7UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "setdomainname 成功");
+    (void)call(c, T_NR_UNAME, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    u_get(T_DATA_OFF + 325u, buf, 8u);
+    ck(memcmp(buf, "ark.lan", 8u) == 0, "uname.domainname 就是存的那份");
+    (void)call(c, T_NR_SETHOSTNAME, 65UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "sethostname 超 64 字节 → -EINVAL");
+    (void)call(c, T_NR_SETHOSTNAME, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "sethostname 空指针 → -EFAULT");
+    /* 复位：后面的用例要看到默认 nodename */
+    (void)call(c, T_NR_SETHOSTNAME, 0UL, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_SETDOMAINNAME, 0UL, 0UL, 0UL, 0UL);
+
+    /* ---------------- 只读卷上的建节点 ---------------- */
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_MKNODAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               0x2000UL, 0UL);
+    ck_ret(c, -T_EEXIST, "mknodat 目标已存在 → -EEXIST（先于 EROFS）");
+    g_stat_rc = -1;
+    (void)call(c, T_NR_MKNODAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               0x2000UL, 0UL);
+    ck_ret(c, -T_EROFS, "mknodat 新名字 → -EROFS");
+    u_put_str(T_PATH_OFF, "tgt");
+    (void)call(c, T_NR_SYMLINKAT, u_ptr(T_PATH_OFF), (unsigned long)T_AT_FDCWD,
+               u_ptr(T_PATH_OFF), 0UL);
+    ck_ret(c, -T_EROFS, "symlinkat 新名字 → -EROFS");
+    (void)call(c, T_NR_SYMLINKAT, 0UL, (unsigned long)T_AT_FDCWD,
+               u_ptr(T_PATH_OFF), 0UL);
+    ck_ret(c, -T_EFAULT, "symlinkat 空目标 → -EFAULT");
+    (void)call5(c, T_NR_LINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+                (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF), 0UL);
+    ck_ret(c, -T_EROFS, "linkat 新名字 → -EROFS");
+    (void)call5(c, T_NR_LINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+                (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF), 0x2UL);
+    ck_ret(c, -T_EINVAL, "linkat 未知 flags → -EINVAL");
+    g_stat_rc = 0;
+
+    /* ------------- T2f 补：目录 fd 上的定位写（Linux 判序 EISDIR） -------- */
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+    g_stat_size = 0u;
+    u_put_str(T_PATH_OFF, "/d");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_RDONLY, 0UL);
+    dirfd = (int32)c->ret;
+    ck(dirfd >= 3, "T2f：只读打开目录拿到 LX_FD_DIR 句柄");
+    (void)call(c, T_NR_PWRITE64, (unsigned long)dirfd, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, -T_EISDIR, "pwrite64 目录 fd → -EISDIR（先于 EROFS）");
+    t_iov_set(0u, u_ptr(T_DATA_OFF), 4UL);
+    (void)call(c, T_NR_PWRITEV, (unsigned long)dirfd, u_ptr(T_IOV_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EISDIR, "pwritev 目录 fd → -EISDIR");
+    (void)call(c, T_NR_CLOSE, (unsigned long)dirfd, 0UL, 0UL, 0UL);
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    g_stat_size = 300u;
+
+    /* pwritev 剩余判序：坏 fd / 管道 / pwritev2 flags=0 退 v1 */
+    (void)call(c, T_NR_PWRITEV, 99UL, u_ptr(T_IOV_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EBADF, "pwritev 坏 fd → -EBADF");
+    (void)call(c, T_NR_PWRITEV, (unsigned long)fds[1], u_ptr(T_IOV_OFF), 1UL, 0UL);
+    ck_ret(c, -T_ESPIPE, "pwritev 管道 → -ESPIPE");
+    (void)call5(c, T_NR_PWRITEV2, (unsigned long)fd, u_ptr(T_IOV_OFF), 1UL, 0UL, 0UL);
+    ck_ret(c, -T_EROFS, "pwritev2 flags=0 退回 pwritev（只读卷 -EROFS）");
+
+    /* ------------- T2f 补：preadv 的短读/跨段/坏指针口径 ------------- */
+    g_file_len = 300u;
+    t_iov_set(0u, u_ptr(T_DATA_OFF), 300UL);
+    t_iov_set(1u, u_ptr(T_DATA_OFF + 0x400u), 8UL);
+    (void)call(c, T_NR_PREADV, (unsigned long)fd, u_ptr(T_IOV_OFF), 2UL, 0UL);
+    ck_ret(c, 300, "preadv 第二段落在 EOF → 返回第一段已读总数");
+    t_iov_set(0u, u_ptr(T_DATA_OFF), 8UL);
+    t_iov_set(1u, 0x40UL, 8UL);
+    (void)call(c, T_NR_PREADV, (unsigned long)fd, u_ptr(T_IOV_OFF), 2UL, 0UL);
+    ck_ret(c, 8, "preadv 第二段坏 iovec → 返回已读 8 字节");
+    t_iov_set(0u, u_ptr(T_DATA_OFF), 0x80000000UL);
+    (void)call(c, T_NR_PREADV, (unsigned long)fd, u_ptr(T_IOV_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "preadv 单段长度 > INT_MAX → -EINVAL");
+    t_iov_set(0u, u_ptr(T_DATA_OFF), 70000UL);
+    (void)call(c, T_NR_PREADV, (unsigned long)fd, u_ptr(T_IOV_OFF), 1UL, 0UL);
+    ck_ret(c, 300, "preadv 单段 > LX_IO_CHUNK：分块读、短读即停");
+    g_read_rc = -1;
+    (void)call(c, T_NR_PREADV, (unsigned long)fd, u_ptr(T_IOV_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EIO, "preadv 底层读失败 → -EIO");
+    g_read_rc = 0;
+    t_iov_set(0u, u_ptr(U_SIZE), 8UL);
+    (void)call(c, T_NR_PREADV, (unsigned long)fd, u_ptr(T_IOV_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EFAULT, "preadv 目标在用户窗口外 → -EFAULT");
+
+    /* ------------- T2f 补：身份/主机名/建节点的前置判序 ------------- */
+    (void)call(c, T_NR_IOPRIO_SET, 2UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "ioprio_set PRIO_PGRP → -EINVAL（没有组对象）");
+    (void)call(c, T_NR_IOPRIO_GET, 1UL, 99UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "ioprio_get 未知 who → -ESRCH");
+    (void)call(c, T_NR_SETHOSTNAME, 3UL, u_ptr(U_SIZE), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "sethostname 源在窗口外 → -EFAULT");
+    (void)call(c, T_NR_SETDOMAINNAME, 65UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "setdomainname 超 64 字节 → -EINVAL");
+    (void)call(c, T_NR_SETDOMAINNAME, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "setdomainname 空指针 → -EFAULT");
+    (void)call(c, T_NR_SETDOMAINNAME, 3UL, u_ptr(U_SIZE), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "setdomainname 源在窗口外 → -EFAULT");
+    u_put_str(T_PATH_OFF, "rel");
+    (void)call(c, T_NR_MKNODAT, 99UL, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "mknodat 相对名 + 坏 dirfd → -EBADF");
+    u_put_str(T_PATH_OFF, "");
+    (void)call(c, T_NR_MKNODAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "mknodat 空路径 → -ENOENT");
+    (void)call(c, T_NR_MKNODAT, (unsigned long)T_AT_FDCWD, u_ptr(U_SIZE),
+               0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "mknodat 路径指针在窗口外 → -EFAULT");
+    u_put_str(T_PATH_OFF, "");
+    (void)call(c, T_NR_SYMLINKAT, u_ptr(T_PATH_OFF), (unsigned long)T_AT_FDCWD,
+               u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, -T_ENOENT, "symlinkat 目标串为空 → -ENOENT");
+    (void)call5(c, T_NR_LINKAT, (unsigned long)T_AT_FDCWD, u_ptr(U_SIZE),
+                (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF), 0UL);
+    ck_ret(c, -T_EFAULT, "linkat 旧路径在窗口外 → -EFAULT");
+    (void)call5(c, T_NR_LINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+                (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF), 0UL);
+    ck_ret(c, -T_ENOENT, "linkat 旧路径为空 → -ENOENT");
+
+    /* ---------------- 表态表：四档 errno 各验一个 ---------------- */
+    (void)call(c, T_NR_GETXATTR, u_ptr(T_PATH_OFF), u_ptr(T_DATA_OFF),
+               u_ptr(T_DATA_OFF), 16UL);
+    ck_ret(c, -T_EOPNOTSUPP, "getxattr → -EOPNOTSUPP（无 xattr 的 fs 同义）");
+    (void)call(c, T_NR_MOUNT, 0UL, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL);
+    ck_ret(c, -T_EPERM, "mount → -EPERM（特权/子系统）");
+    (void)call(c, T_NR_REBOOT, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "reboot → -EPERM");
+    (void)call(c, T_NR_EPOLL_CREATE1, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "epoll_create1 → -ENOSYS（子系统整块不存在）");
+    (void)call(c, 9999UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "表里没有的号仍是 -ENOSYS");
+}
+
 static void t_meta_dir(t_ctx *c)
 {
     char  name[64];
@@ -13322,6 +13610,7 @@ int main(void)
     t_compat_t2(&c);
     t_compat_t2b(&c);
     t_compat_t2c(&c);
+    t_compat_t2f(&c);
     t_compat_t2d(&c);
     t_flock(&c);
     t_sigsuspend(&c);

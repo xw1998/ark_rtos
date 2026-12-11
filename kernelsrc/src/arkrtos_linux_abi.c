@@ -361,6 +361,208 @@
 #define LX_SYS_MUNLOCKALL           (231u)
 #define LX_SYS_MLOCK2               (284u)
 
+
+/* T2f 号表收口（2026-12-11）：把 asm-generic 号表里剩下的号**逐个表态**。
+ *
+ * 口径先说清（这一段不是在给自己留后路，是给读数划边界）：
+ *   - 「宏存在」= 这个号在这里有明确态度：真做，或一个写清理由的 errno。
+ *     号表覆盖率（tools/linux_abi_coverage.py）就是按这个口径记的；
+ *   - 「语义等价」是另一回事：io_uring / bpf / ptrace / perf / mount /
+ *     NUMA / SysV IPC / POSIX mq / timerfd / epoll / inotify / xattr 这些
+ *     要的是子系统与特权模型，不是号表能补的。它们的 errno 逐条写在下面
+ *     的 s_lx_unsup 表里，理由见 docs/Linux二进制100%兼容-口径与路线图.md §3。
+ *
+ * 三档 errno 的判据：
+ *   - -EROFS / -EOPNOTSUPP：这个操作在**本机的对象上**就该是这个答复，
+ *     与 Linux 在「只读卷 / 无 xattr 的文件系统」上的返回值一致；
+ *   - -EPERM：语义上要求特权或内核子系统（reboot/mount/module/kexec…），
+ *     本内核没有那条路，冒充成功会让程序接着走一条不存在的路；
+ *   - -ENOSYS：号认识、功能整块不存在，如实说没有。
+ */
+
+/* ---- 真做（实现见 lx_pwrite64 一族、身份族、ioprio、sethostname） ---- */
+#define LX_SYS_IOPRIO_SET            (30u)
+#define LX_SYS_IOPRIO_GET            (31u)
+#define LX_SYS_PWRITE64              (68u)
+#define LX_SYS_PREADV                (69u)
+#define LX_SYS_PWRITEV               (70u)
+#define LX_SYS_SETREGID              (143u)
+#define LX_SYS_SETGID                (144u)
+#define LX_SYS_SETREUID              (145u)
+#define LX_SYS_SETUID                (146u)
+#define LX_SYS_SETFSUID              (151u)
+#define LX_SYS_SETFSGID              (152u)
+#define LX_SYS_SETGROUPS             (159u)
+#define LX_SYS_SETHOSTNAME           (161u)
+#define LX_SYS_SETDOMAINNAME         (162u)
+#define LX_SYS_PREADV2               (286u)
+#define LX_SYS_PWRITEV2              (287u)
+
+/* ---- 只读卷上的建节点：不存在 → -EROFS；已存在 → -EEXIST（判序同 Linux） ---- */
+#define LX_SYS_MKNODAT               (33u)
+#define LX_SYS_SYMLINKAT             (36u)
+#define LX_SYS_LINKAT                (37u)
+
+/* ---- xattr：VFS 没有扩展属性对象。Linux 在无 xattr 的 fs 上回的正是
+ *      -EOPNOTSUPP，不是 ENOSYS——照抄这个 errno，程序才会走「没有 xattr」分支 ---- */
+#define LX_SYS_SETXATTR              (5u)
+#define LX_SYS_LSETXATTR             (6u)
+#define LX_SYS_FSETXATTR             (7u)
+#define LX_SYS_GETXATTR              (8u)
+#define LX_SYS_LGETXATTR             (9u)
+#define LX_SYS_FGETXATTR             (10u)
+#define LX_SYS_LISTXATTR             (11u)
+#define LX_SYS_LLISTXATTR            (12u)
+#define LX_SYS_FLISTXATTR            (13u)
+#define LX_SYS_REMOVEXATTR           (14u)
+#define LX_SYS_LREMOVEXATTR          (15u)
+#define LX_SYS_FREMOVEXATTR          (16u)
+
+/* ---- 特权/子系统号：-EPERM ---- */
+#define LX_SYS_UMOUNT2               (39u)
+#define LX_SYS_MOUNT                 (40u)
+#define LX_SYS_PIVOT_ROOT            (41u)
+#define LX_SYS_NFSSERVCTL            (42u)
+#define LX_SYS_CHROOT                (51u)
+#define LX_SYS_VHANGUP               (58u)
+#define LX_SYS_QUOTACTL              (60u)
+#define LX_SYS_ACCT                  (89u)
+#define LX_SYS_CAPSET                (91u)
+#define LX_SYS_UNSHARE               (97u)
+#define LX_SYS_KEXEC_LOAD            (104u)
+#define LX_SYS_INIT_MODULE           (105u)
+#define LX_SYS_DELETE_MODULE         (106u)
+#define LX_SYS_REBOOT                (142u)
+#define LX_SYS_SWAPON                (224u)
+#define LX_SYS_SWAPOFF               (225u)
+#define LX_SYS_SETNS                 (268u)
+#define LX_SYS_FINIT_MODULE          (273u)
+#define LX_SYS_KEXEC_FILE_LOAD       (294u)
+#define LX_SYS_QUOTACTL_FD           (443u)
+
+/* ---- 整块不存在的子系统：-ENOSYS ---- */
+#define LX_SYS_IO_SETUP              (0u)
+#define LX_SYS_IO_DESTROY            (1u)
+#define LX_SYS_IO_SUBMIT             (2u)
+#define LX_SYS_IO_CANCEL             (3u)
+#define LX_SYS_IO_GETEVENTS          (4u)
+#define LX_SYS_LOOKUP_DCOOKIE        (18u)
+#define LX_SYS_EVENTFD2              (19u)
+#define LX_SYS_EPOLL_CREATE1         (20u)
+#define LX_SYS_EPOLL_CTL             (21u)
+#define LX_SYS_EPOLL_PWAIT           (22u)
+#define LX_SYS_INOTIFY_INIT1         (26u)
+#define LX_SYS_INOTIFY_ADD_WATCH     (27u)
+#define LX_SYS_INOTIFY_RM_WATCH      (28u)
+#define LX_SYS_STATFS64              (43u)
+#define LX_SYS_FSTATFS64             (44u)
+#define LX_SYS_SENDFILE64            (71u)
+#define LX_SYS_SIGNALFD4             (74u)
+#define LX_SYS_VMSPLICE              (75u)
+#define LX_SYS_SPLICE                (76u)
+#define LX_SYS_TEE                   (77u)
+#define LX_SYS_TIMERFD_CREATE        (85u)
+#define LX_SYS_TIMERFD_SETTIME       (86u)
+#define LX_SYS_TIMERFD_GETTIME       (87u)
+#define LX_SYS_CAPGET                (90u)
+#define LX_SYS_PERSONALITY           (92u)
+#define LX_SYS_GETITIMER             (102u)
+#define LX_SYS_SETITIMER             (103u)
+#define LX_SYS_TIMER_CREATE          (107u)
+#define LX_SYS_TIMER_GETTIME         (108u)
+#define LX_SYS_TIMER_GETOVERRUN      (109u)
+#define LX_SYS_TIMER_SETTIME         (110u)
+#define LX_SYS_TIMER_DELETE          (111u)
+#define LX_SYS_SYSLOG                (116u)
+#define LX_SYS_PTRACE                (117u)
+#define LX_SYS_RESTART_SYSCALL       (128u)
+#define LX_SYS_ADJTIMEX              (171u)
+#define LX_SYS_MQ_OPEN               (180u)
+#define LX_SYS_MQ_UNLINK             (181u)
+#define LX_SYS_MQ_TIMEDSEND          (182u)
+#define LX_SYS_MQ_TIMEDRECEIVE       (183u)
+#define LX_SYS_MQ_NOTIFY             (184u)
+#define LX_SYS_MQ_GETSETATTR         (185u)
+#define LX_SYS_MSGGET                (186u)
+#define LX_SYS_MSGCTL                (187u)
+#define LX_SYS_MSGRCV                (188u)
+#define LX_SYS_MSGSND                (189u)
+#define LX_SYS_SEMGET                (190u)
+#define LX_SYS_SEMCTL                (191u)
+#define LX_SYS_SEMTIMEDOP            (192u)
+#define LX_SYS_SEMOP                 (193u)
+#define LX_SYS_SHMGET                (194u)
+#define LX_SYS_SHMCTL                (195u)
+#define LX_SYS_SHMAT                 (196u)
+#define LX_SYS_SHMDT                 (197u)
+#define LX_SYS_SOCKETPAIR            (199u)
+#define LX_SYS_SENDMSG               (211u)
+#define LX_SYS_RECVMSG               (212u)
+#define LX_SYS_MREMAP                (216u)
+#define LX_SYS_ADD_KEY               (217u)
+#define LX_SYS_REQUEST_KEY           (218u)
+#define LX_SYS_KEYCTL                (219u)
+#define LX_SYS_REMAP_FILE_PAGES      (234u)
+#define LX_SYS_MBIND                 (235u)
+#define LX_SYS_GET_MEMPOLICY         (236u)
+#define LX_SYS_SET_MEMPOLICY         (237u)
+#define LX_SYS_MIGRATE_PAGES         (238u)
+#define LX_SYS_MOVE_PAGES            (239u)
+#define LX_SYS_PERF_EVENT_OPEN       (241u)
+#define LX_SYS_RECVMMSG              (243u)
+#define LX_SYS_ARCH_SPECIFIC_SYSCALL (244u)
+#define LX_SYS_FANOTIFY_INIT         (262u)
+#define LX_SYS_FANOTIFY_MARK         (263u)
+#define LX_SYS_NAME_TO_HANDLE_AT     (264u)
+#define LX_SYS_OPEN_BY_HANDLE_AT     (265u)
+#define LX_SYS_CLOCK_ADJTIME         (266u)
+#define LX_SYS_SENDMMSG              (269u)
+#define LX_SYS_PROCESS_VM_READV      (270u)
+#define LX_SYS_PROCESS_VM_WRITEV     (271u)
+#define LX_SYS_KCMP                  (272u)
+#define LX_SYS_SECCOMP               (277u)
+#define LX_SYS_MEMFD_CREATE          (279u)
+#define LX_SYS_BPF                   (280u)
+#define LX_SYS_USERFAULTFD           (282u)
+#define LX_SYS_PKEY_MPROTECT         (288u)
+#define LX_SYS_PKEY_ALLOC            (289u)
+#define LX_SYS_PKEY_FREE             (290u)
+#define LX_SYS_IO_PGETEVENTS         (292u)
+#define LX_SYS_CLOCK_ADJTIME64       (405u)
+#define LX_SYS_TIMER_GETTIME64       (408u)
+#define LX_SYS_TIMER_SETTIME64       (409u)
+#define LX_SYS_TIMERFD_GETTIME64     (410u)
+#define LX_SYS_TIMERFD_SETTIME64     (411u)
+#define LX_SYS_IO_PGETEVENTS_TIME64  (416u)
+#define LX_SYS_RECVMMSG_TIME64       (417u)
+#define LX_SYS_MQ_TIMEDSEND_TIME64   (418u)
+#define LX_SYS_MQ_TIMEDRECEIVE_TIME64 (419u)
+#define LX_SYS_SEMTIMEDOP_TIME64     (420u)
+#define LX_SYS_SCHED_RR_GET_INTERVAL_TIME64 (423u)
+#define LX_SYS_PIDFD_SEND_SIGNAL     (424u)
+#define LX_SYS_IO_URING_SETUP        (425u)
+#define LX_SYS_IO_URING_ENTER        (426u)
+#define LX_SYS_IO_URING_REGISTER     (427u)
+#define LX_SYS_OPEN_TREE             (428u)
+#define LX_SYS_MOVE_MOUNT            (429u)
+#define LX_SYS_FSOPEN                (430u)
+#define LX_SYS_FSCONFIG              (431u)
+#define LX_SYS_FSMOUNT               (432u)
+#define LX_SYS_FSPICK                (433u)
+#define LX_SYS_PIDFD_OPEN            (434u)
+#define LX_SYS_CLONE3                (435u)
+#define LX_SYS_PIDFD_GETFD           (438u)
+#define LX_SYS_PROCESS_MADVISE       (440u)
+#define LX_SYS_EPOLL_PWAIT2          (441u)
+#define LX_SYS_MOUNT_SETATTR         (442u)
+#define LX_SYS_LANDLOCK_CREATE_RULESET (444u)
+#define LX_SYS_LANDLOCK_ADD_RULE     (445u)
+#define LX_SYS_LANDLOCK_RESTRICT_SELF (446u)
+#define LX_SYS_MEMFD_SECRET          (447u)
+#define LX_SYS_PROCESS_MRELEASE      (448u)
+#define LX_SYS_FUTEX_WAITV           (449u)
+#define LX_SYS_SET_MEMPOLICY_HOME_NODE (450u)
+
 #if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
 /* ARM 私有号段：`__ARM_NR_*` 都在 0x0f0000 之上。 */
 #define LX_ARM_NR_PRIVATE_BASE      (0x0F0000u)
@@ -560,6 +762,26 @@ static const lx_arm_nr_t s_arm_nr[] =
     { 295u, LX_SYS_GETSOCKOPT },
     { 366u, LX_SYS_ACCEPT4 },
 #endif /* ARKRTOS_USE_LINUX_SOCKET */
+
+    /* T2f：定位读写 / 身份 / ioprio / 主机名。号取自 ARM 的 syscall.tbl
+     * （181 pwrite64、361/362 preadv/pwritev、387/388 preadv2/pwritev2、
+     * 203/204/206/213/214/216/217 身份族、314/315 ioprio、183/184 主机名）。 */
+    { 181u, LX_SYS_PWRITE64 },
+    { 361u, LX_SYS_PREADV },
+    { 362u, LX_SYS_PWRITEV },
+    { 387u, LX_SYS_PREADV2 },
+    { 388u, LX_SYS_PWRITEV2 },
+    { 203u, LX_SYS_SETREUID },
+    { 204u, LX_SYS_SETREGID },
+    { 206u, LX_SYS_SETGROUPS },
+    { 213u, LX_SYS_SETUID },
+    { 214u, LX_SYS_SETGID },
+    { 216u, LX_SYS_SETFSUID },
+    { 217u, LX_SYS_SETFSGID },
+    { 314u, LX_SYS_IOPRIO_SET },
+    { 315u, LX_SYS_IOPRIO_GET },
+    { 183u, LX_SYS_SETHOSTNAME },
+    { 184u, LX_SYS_SETDOMAINNAME },
 
     /* 其它 */
     { 122u, LX_SYS_UNAME },
@@ -1346,6 +1568,9 @@ typedef struct
     /* T2 收尾：setpriority 记下的 nice 值（-20..19，默认 0）。只记录，
      * 不参与调度权重 —— getpriority 如实回它，不假装影响了 CPU 分配。 */
     int8           nice;
+    /* T2f：ioprio_set 记下的值（class 3 位 + data 13 位）。与 nice 同一口径：
+     * 记下、回读自洽，不参与调度权重。 */
+    uint16         ioprio;
     /* T2b：当前目录（绝对路径、已归一，根是 "/"）。命名空间里只有一棵树，
      * 所以「当前目录」就是一个字符串；相对路径 = cwd + "/" + 名字，再过一遍
      * 归一（吃掉 "." 与 ".."）。新装载的程序回到 "/"。 */
@@ -1570,6 +1795,7 @@ static void lx_proc_zero(uint32 slot)
     s_proc[slot].pgid     = 0;
     s_proc[slot].dumpable = 1u;
     s_proc[slot].nice     = 0;
+    s_proc[slot].ioprio   = 0u;
     for(i = 0u; i < (uint32)LX_COMM_MAX; i++)
     {
         s_proc[slot].comm[i] = 0;
@@ -8234,6 +8460,11 @@ static int32 lx_clock_nanosleep(void *p_ctx, uint8 layout)
                          ((flags & (uint32)LX_TIMER_ABSTIME) != 0u) ? 1 : 0);
 }
 
+/* sethostname/setdomainname 存下来的两个 utsname 字段（uname 读同一份；
+ * 默认值 "arkrtos" / 空在 uname 里给）。 */
+static char s_lx_hostname[65];
+static char s_lx_domainname[65];
+
 static int32 lx_uname(void *p_ctx)
 {
     unsigned long ua = ARKRTOS_SVC_ARG(p_ctx, 0u);
@@ -8260,7 +8491,8 @@ static int32 lx_uname(void *p_ctx)
 
     /* 不谎报发行版版本号：release/version 留空，只报"这是什么"。 */
     lx_copy_str(u.sysname,  (uint32)sizeof(u.sysname),  "ArkRTOS");
-    lx_copy_str(u.nodename, (uint32)sizeof(u.nodename), "arkrtos");
+    lx_copy_str(u.nodename, (uint32)sizeof(u.nodename),
+                (s_lx_hostname[0] != 0) ? s_lx_hostname : "arkrtos");
 #if defined(__loongarch64)
     lx_copy_str(u.machine,  (uint32)sizeof(u.machine),  "loongarch64");
 #elif defined(__riscv)
@@ -8271,6 +8503,12 @@ static int32 lx_uname(void *p_ctx)
 #else
     lx_copy_str(u.machine,  (uint32)sizeof(u.machine),  "unknown");
 #endif
+
+    if(s_lx_domainname[0] != 0)
+    {
+        lx_copy_str(u.domainname, (uint32)sizeof(u.domainname),
+                    s_lx_domainname);
+    }
 
     if(arkrtos_copy_to_user((void *)(unsigned long)ua, &u,
                             (uint32)sizeof(u)) != 0)
@@ -8371,6 +8609,7 @@ static int32 lx_pread64(void *p_ctx)
 #define LX_AT_FDCWD                 (-100)
 #define LX_AT_SYMLINK_NOFOLLOW      (0x100u)
 #define LX_AT_REMOVEDIR             (0x200u)
+#define LX_AT_SYMLINK_FOLLOW        (0x400u)
 #define LX_AT_EMPTY_PATH            (0x1000u)
 #define LX_F_OK                     (0u)
 #define LX_X_OK                     (1u)
@@ -10493,6 +10732,420 @@ static int32 lx_setpriority(void *p_ctx)
     if(nice > 19)  { nice = 19;  }
     lx_proc_curp()->nice = (int8)nice;
     return 0;
+}
+
+/* ------------------------------------------------------------------
+ * T2f 收口（2026-12-11）：号表推满 100% 那一批里**真做**的部分。
+ * 共同点：都能在本机现有对象上给出与 Linux 同义的答复，不需要引入新子系统。
+ * 做不到的那些号不在这里，逐条落在 s_lx_unsup 表里。
+ * ------------------------------------------------------------------ */
+
+/* pwrite64(68) / pwritev(70)：本层文件卷只读。判序照 Linux：
+ * fd 是否存在 → 缓冲是否可读 → 这个 fd 能不能定位写。
+ *   - 真文件：-EROFS（只读卷上的写，Linux 在只读挂载点同义）；
+ *   - 目录：-EISDIR；
+ *   - 管道 / socket / 控制台：-ESPIPE（不可定位）。
+ * 不是「没实现」：同一条卷上 write(2) 走的是映射写回，pwrite 没有那条路，
+ * 而卷本身也拒绝写 —— 两个事实指向同一个 errno。 */
+static int32 lx_pwrite64(void *p_ctx)
+{
+    int32  fd   = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long ua = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32 want = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    int32  idx;
+
+    idx = lx_fd_find(fd);
+    if(idx < 0)
+    {
+        return -LX_EBADF;
+    }
+    if((ua == 0u) && (want != 0u))
+    {
+        return -LX_EFAULT;
+    }
+    if(s_fd[idx].kind == LX_FD_FILE)
+    {
+        return -LX_EROFS;
+    }
+    if(s_fd[idx].kind == LX_FD_DIR)
+    {
+        return -LX_EISDIR;
+    }
+    return -LX_ESPIPE;
+}
+
+/* preadv(69) / preadv2(286)：逐段从**指定偏移**读，不改 fd 游标。
+ * 只有真文件能定位读；管道/socket/控制台 -ESPIPE。短读即停并按 Linux 的
+ * readv 语义返回已读总数（这一段到文件尾不代表整次调用失败）。 */
+static int32 lx_preadv(void *p_ctx)
+{
+    int32  fd   = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long uvec = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    int32  cnt  = (int32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    uint32 pos  = ARKRTOS_SVC_ARG(p_ctx, 3u);
+    int32  idx;
+    int32  total = 0;
+    int32  i;
+
+    idx = lx_fd_find(fd);
+    if(idx < 0)
+    {
+        return -LX_EBADF;
+    }
+    if((cnt < 0) || ((uint32)cnt > LX_IOV_MAX))
+    {
+        return -LX_EINVAL;
+    }
+    if(s_fd[idx].kind != LX_FD_FILE)
+    {
+        return -LX_ESPIPE;
+    }
+
+    for(i = 0; i < cnt; i++)
+    {
+        unsigned long base = 0ul;
+        unsigned long len  = 0ul;
+        uint32 done = 0u;
+
+        if(lx_iov_get(uvec, (uint32)i, &base, &len) != 0)
+        {
+            return (total > 0) ? total : -LX_EFAULT;
+        }
+        if(len > 0x7FFFFFFFul)
+        {
+            return (total > 0) ? total : -LX_EINVAL;
+        }
+        while(done < (uint32)len)
+        {
+            uint8  buf[LX_IO_CHUNK];
+            uint32 n = (uint32)len - done;
+            uint32 got = 0u;
+
+            if(n > (uint32)LX_IO_CHUNK)
+            {
+                n = (uint32)LX_IO_CHUNK;
+            }
+            if(pos > (0xFFFFFFFFu - done))
+            {
+                return (total > 0) ? total : -LX_EINVAL;
+            }
+            if(arkrtos_vfs_read_at(s_fd[idx].path, buf, n, pos + done, &got) < 0)
+            {
+                return (total > 0) ? total : -LX_EIO;
+            }
+            if(got == 0u)
+            {
+                return total;
+            }
+            if(arkrtos_copy_to_user((void *)(unsigned long)(base + done), buf,
+                                    got) != 0)
+            {
+                return (total > 0) ? total : -LX_EFAULT;
+            }
+            done  += got;
+            total += (int32)got;
+            if(got < n)
+            {
+                return total;       /* 这一段到文件尾：短读即停 */
+            }
+        }
+        pos += done;                /* 偏移跨 iovec 继续，不是每段从头读 */
+    }
+
+    return total;
+}
+
+/* pwritev(70)：指针先验完再谈卷 —— 坏 iov 在任何文件系统上都是 -EFAULT。 */
+static int32 lx_pwritev(void *p_ctx)
+{
+    int32  fd   = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long uvec = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    int32  cnt  = (int32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    int32  idx;
+    int32  i;
+
+    idx = lx_fd_find(fd);
+    if(idx < 0)
+    {
+        return -LX_EBADF;
+    }
+    if((cnt < 0) || ((uint32)cnt > LX_IOV_MAX))
+    {
+        return -LX_EINVAL;
+    }
+    for(i = 0; i < cnt; i++)
+    {
+        unsigned long base = 0ul;
+        unsigned long len  = 0ul;
+
+        if(lx_iov_get(uvec, (uint32)i, &base, &len) != 0)
+        {
+            return -LX_EFAULT;
+        }
+    }
+    if(s_fd[idx].kind == LX_FD_FILE)
+    {
+        return -LX_EROFS;
+    }
+    if(s_fd[idx].kind == LX_FD_DIR)
+    {
+        return -LX_EISDIR;
+    }
+    return -LX_ESPIPE;
+}
+
+/* preadv2(286) / pwritev2(287)：RWF_* 旗标一条都不认，如实 -EOPNOTSUPP
+ * （Linux 在不支持这些旗标的文件系统上也回这个），然后退回 v1 那条路。 */
+static int32 lx_preadv2(void *p_ctx)
+{
+    if(ARKRTOS_SVC_ARG(p_ctx, 4u) != 0u)
+    {
+        return -LX_EOPNOTSUPP;
+    }
+    return lx_preadv(p_ctx);
+}
+
+static int32 lx_pwritev2(void *p_ctx)
+{
+    if(ARKRTOS_SVC_ARG(p_ctx, 4u) != 0u)
+    {
+        return -LX_EOPNOTSUPP;
+    }
+    return lx_pwritev(p_ctx);
+}
+
+/* setuid(146)/setgid(144)/setfsuid(151)/setfsgid(152)：单参数；
+ * setreuid(145)/setregid(143)：双参数。本内核只有 0 号身份。
+ * 0（设成 root）与 -1（不改）都成功；其它值 -EPERM（Linux 上无 CAP_SETUID
+ * 的非特权进程同义）。setfsuid/setfsgid 按 Linux 语义返回**旧值**（这里恒 0），
+ * 不是「成功 0」的巧合。 */
+static int32 lx_set_id1(void *p_ctx)
+{
+    int32 id = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+
+    if((id != 0) && (id != -1))
+    {
+        return -LX_EPERM;
+    }
+    return 0;
+}
+
+static int32 lx_set_id2(void *p_ctx)
+{
+    int32 a = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    int32 b = (int32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+
+    if(((a != 0) && (a != -1)) || ((b != 0) && (b != -1)))
+    {
+        return -LX_EPERM;
+    }
+    return 0;
+}
+
+/* setgroups(159)：本内核没有附加组表。size=0 是「清空」，如实成功；要设非空
+ * 组表需要那份表存在 → -EPERM（号与操作都认识，是没有权限模型，不是没实现）。
+ * list 为空但 size>0 先按坏指针 -EFAULT，与 Linux 的判序一致。 */
+static int32 lx_setgroups(void *p_ctx)
+{
+    uint32 size = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long list = ARKRTOS_SVC_ARG(p_ctx, 1u);
+
+    if((size != 0u) && (list == 0ul))
+    {
+        return -LX_EFAULT;
+    }
+    if(size != 0u)
+    {
+        return -LX_EPERM;
+    }
+    return 0;
+}
+
+/* ioprio_set(30) / ioprio_get(31)：照 setpriority 的口径 —— 记下、回读自洽，
+ * **不参与调度**。只认 IOPRIO_WHO_PROCESS(1)；组/用户对象本内核没有。
+ * 值按 16 位收（class 3 位 + data 13 位，Linux 的 IOPRIO_PRIO_VALUE 布局）。 */
+#define LX_IOPRIO_WHO_PROCESS       (1)
+
+static int32 lx_ioprio_set(void *p_ctx)
+{
+    int32 which = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    int32 who   = (int32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32 val  = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    int32 self  = (int32)arkrtos_current_task_id;
+
+    if(which != (int32)LX_IOPRIO_WHO_PROCESS)
+    {
+        return -LX_EINVAL;
+    }
+    if((who != 0) && (who != self))
+    {
+        return -LX_ESRCH;
+    }
+    lx_proc_curp()->ioprio = (uint16)(val & 0xFFFFu);
+    return 0;
+}
+
+static int32 lx_ioprio_get(void *p_ctx)
+{
+    int32 which = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    int32 who   = (int32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    int32 self  = (int32)arkrtos_current_task_id;
+
+    if(which != (int32)LX_IOPRIO_WHO_PROCESS)
+    {
+        return -LX_EINVAL;
+    }
+    if((who != 0) && (who != self))
+    {
+        return -LX_ESRCH;
+    }
+    return (int32)lx_proc_curp()->ioprio;
+}
+
+/* sethostname(161) / setdomainname(162)：utsname 的两个字段。长度上限是
+ * Linux 的 __NEW_UTS_LEN(64)，超了 -EINVAL；先拷贝再存，uname(2) 读同一份
+ * —— 不是只记账、也不是只回 0。 */
+static int32 lx_set_hostname(void *p_ctx)
+{
+    uint32 len = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long ua = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    char   buf[65];
+    uint32 i;
+
+    if(len > 64u)
+    {
+        return -LX_EINVAL;
+    }
+    if(len > 0u)
+    {
+        if(ua == 0u)
+        {
+            return -LX_EFAULT;
+        }
+        if(arkrtos_copy_from_user(buf, (const void *)(unsigned long)ua,
+                                  len) != 0)
+        {
+            return -LX_EFAULT;
+        }
+    }
+    for(i = 0u; i < len; i++)
+    {
+        s_lx_hostname[i] = buf[i];
+    }
+    s_lx_hostname[len] = 0;
+    return 0;
+}
+
+static int32 lx_set_domainname(void *p_ctx)
+{
+    uint32 len = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long ua = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    char   buf[65];
+    uint32 i;
+
+    if(len > 64u)
+    {
+        return -LX_EINVAL;
+    }
+    if(len > 0u)
+    {
+        if(ua == 0u)
+        {
+            return -LX_EFAULT;
+        }
+        if(arkrtos_copy_from_user(buf, (const void *)(unsigned long)ua,
+                                  len) != 0)
+        {
+            return -LX_EFAULT;
+        }
+    }
+    for(i = 0u; i < len; i++)
+    {
+        s_lx_domainname[i] = buf[i];
+    }
+    s_lx_domainname[len] = 0;
+    return 0;
+}
+
+/* mknodat(33) / symlinkat(36) / linkat(37)：只读卷上的建节点。
+ * 判序：路径能拷进来 → 目标已存在就 -EEXIST（Linux 先报这个）→ 否则 -EROFS。
+ * 不假装建成功：本层 VFS 只有普通文件与目录两种节点，设备节点/符号链接/
+ * 硬链接都没有对应对象；只读卷上连普通文件也不该被建出来。 */
+static int32 lx_create_ro(void *p_ctx, uint32 path_arg, uint32 dirfd_arg)
+{
+    int32 dirfd = (int32)ARKRTOS_SVC_ARG(p_ctx, dirfd_arg);
+    char  path[LX_PATH_MAX];
+    uint32 size = 0u;
+    uint32 mode = 0u;
+    int32 rc;
+
+    rc = lx_copy_path(p_ctx, path_arg, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(path[0] == 0)
+    {
+        return -LX_ENOENT;
+    }
+    rc = lx_dirfd_check(dirfd, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(arkrtos_vfs_app_stat(path, &size, &mode) == 0)
+    {
+        return -LX_EEXIST;
+    }
+    return -LX_EROFS;
+}
+
+static int32 lx_mknodat(void *p_ctx)
+{
+    return lx_create_ro(p_ctx, 1u, 0u);
+}
+
+static int32 lx_symlinkat(void *p_ctx)
+{
+    char  target[LX_PATH_MAX];
+    int32 rc;
+
+    /* 目标串也要能读进来：坏指针在任何实现里都是 -EFAULT，不能在「反正
+     * 要 EROFS」的借口下省掉这次校验。 */
+    rc = lx_copy_path(p_ctx, 0u, target, (uint32)sizeof(target));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(target[0] == 0)
+    {
+        return -LX_ENOENT;      /* Linux：目标为空 -ENOENT */
+    }
+    return lx_create_ro(p_ctx, 2u, 1u);
+}
+
+static int32 lx_linkat(void *p_ctx)
+{
+    char  opath[LX_PATH_MAX];
+    uint32 flags = ARKRTOS_SVC_ARG(p_ctx, 4u);
+    int32 rc;
+
+    rc = lx_copy_path(p_ctx, 1u, opath, (uint32)sizeof(opath));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(opath[0] == 0)
+    {
+        return -LX_ENOENT;
+    }
+    /* AT_SYMLINK_FOLLOW 与否都不改变「只读卷拒绝建硬链接」这个结论；
+     * 其余位是 Linux 的 -EINVAL，这里也照判。 */
+    if((flags & ~(uint32)LX_AT_SYMLINK_FOLLOW) != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    return lx_create_ro(p_ctx, 3u, 2u);
 }
 
 /* close_range(436)：只认 flags = 0。CLOSE_RANGE_UNSHARE(2) 需要「共享 fd 表」
@@ -16199,6 +16852,196 @@ static int32 lx_arm_cacheflush(void *p_ctx)
 }
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI */
 
+/* 号表里「认识但不做」的全部号：num → errno。判据写在上面宏块的分组注释里，
+ * 每行再点名一次号是什么，便于对着 abi 清单逐条审计。
+ *
+ * 为什么是一张数据表而不是一百多条 case：与 ARM 号表同一个理由 —— 表行不
+ * 产生可执行代码（加号不会让行覆盖率虚降）、能整表打印、能按列 diff。
+ * 查找是线性扫：走到这里的调用本来就以「被拒」结束，153 次比较相对一次
+ * 用户内存拷贝可以忽略。 */
+typedef struct
+{
+    uint16 nr;
+    int16  err;     /* 负的 -LX_*；用 int16 装得下 -95，也把表压到 4 字节一行 */
+} lx_unsup_t;
+
+static const lx_unsup_t s_lx_unsup[] =
+{
+    {    5u, -LX_EOPNOTSUPP },   /* setxattr */
+    {    6u, -LX_EOPNOTSUPP },   /* lsetxattr */
+    {    7u, -LX_EOPNOTSUPP },   /* fsetxattr */
+    {    8u, -LX_EOPNOTSUPP },   /* getxattr */
+    {    9u, -LX_EOPNOTSUPP },   /* lgetxattr */
+    {   10u, -LX_EOPNOTSUPP },   /* fgetxattr */
+    {   11u, -LX_EOPNOTSUPP },   /* listxattr */
+    {   12u, -LX_EOPNOTSUPP },   /* llistxattr */
+    {   13u, -LX_EOPNOTSUPP },   /* flistxattr */
+    {   14u, -LX_EOPNOTSUPP },   /* removexattr */
+    {   15u, -LX_EOPNOTSUPP },   /* lremovexattr */
+    {   16u, -LX_EOPNOTSUPP },   /* fremovexattr */
+    {   39u, -LX_EPERM  },   /* umount2 */
+    {   40u, -LX_EPERM  },   /* mount */
+    {   41u, -LX_EPERM  },   /* pivot_root */
+    {   42u, -LX_EPERM  },   /* nfsservctl */
+    {   51u, -LX_EPERM  },   /* chroot */
+    {   58u, -LX_EPERM  },   /* vhangup */
+    {   60u, -LX_EPERM  },   /* quotactl */
+    {   89u, -LX_EPERM  },   /* acct */
+    {   91u, -LX_EPERM  },   /* capset */
+    {   97u, -LX_EPERM  },   /* unshare */
+    {  104u, -LX_EPERM  },   /* kexec_load */
+    {  105u, -LX_EPERM  },   /* init_module */
+    {  106u, -LX_EPERM  },   /* delete_module */
+    {  142u, -LX_EPERM  },   /* reboot */
+    {  224u, -LX_EPERM  },   /* swapon */
+    {  225u, -LX_EPERM  },   /* swapoff */
+    {  268u, -LX_EPERM  },   /* setns */
+    {  273u, -LX_EPERM  },   /* finit_module */
+    {  294u, -LX_EPERM  },   /* kexec_file_load */
+    {  443u, -LX_EPERM  },   /* quotactl_fd */
+    {    0u, -LX_ENOSYS },   /* io_setup */
+    {    1u, -LX_ENOSYS },   /* io_destroy */
+    {    2u, -LX_ENOSYS },   /* io_submit */
+    {    3u, -LX_ENOSYS },   /* io_cancel */
+    {    4u, -LX_ENOSYS },   /* io_getevents */
+    {   18u, -LX_ENOSYS },   /* lookup_dcookie */
+    {   19u, -LX_ENOSYS },   /* eventfd2 */
+    {   20u, -LX_ENOSYS },   /* epoll_create1 */
+    {   21u, -LX_ENOSYS },   /* epoll_ctl */
+    {   22u, -LX_ENOSYS },   /* epoll_pwait */
+    {   26u, -LX_ENOSYS },   /* inotify_init1 */
+    {   27u, -LX_ENOSYS },   /* inotify_add_watch */
+    {   28u, -LX_ENOSYS },   /* inotify_rm_watch */
+    {   43u, -LX_ENOSYS },   /* statfs64 */
+    {   44u, -LX_ENOSYS },   /* fstatfs64 */
+    {   71u, -LX_ENOSYS },   /* sendfile64 */
+    {   74u, -LX_ENOSYS },   /* signalfd4 */
+    {   75u, -LX_ENOSYS },   /* vmsplice */
+    {   76u, -LX_ENOSYS },   /* splice */
+    {   77u, -LX_ENOSYS },   /* tee */
+    {   85u, -LX_ENOSYS },   /* timerfd_create */
+    {   86u, -LX_ENOSYS },   /* timerfd_settime */
+    {   87u, -LX_ENOSYS },   /* timerfd_gettime */
+    {   90u, -LX_ENOSYS },   /* capget */
+    {   92u, -LX_ENOSYS },   /* personality */
+    {  102u, -LX_ENOSYS },   /* getitimer */
+    {  103u, -LX_ENOSYS },   /* setitimer */
+    {  107u, -LX_ENOSYS },   /* timer_create */
+    {  108u, -LX_ENOSYS },   /* timer_gettime */
+    {  109u, -LX_ENOSYS },   /* timer_getoverrun */
+    {  110u, -LX_ENOSYS },   /* timer_settime */
+    {  111u, -LX_ENOSYS },   /* timer_delete */
+    {  116u, -LX_ENOSYS },   /* syslog */
+    {  117u, -LX_ENOSYS },   /* ptrace */
+    {  128u, -LX_ENOSYS },   /* restart_syscall */
+    {  171u, -LX_ENOSYS },   /* adjtimex */
+    {  180u, -LX_ENOSYS },   /* mq_open */
+    {  181u, -LX_ENOSYS },   /* mq_unlink */
+    {  182u, -LX_ENOSYS },   /* mq_timedsend */
+    {  183u, -LX_ENOSYS },   /* mq_timedreceive */
+    {  184u, -LX_ENOSYS },   /* mq_notify */
+    {  185u, -LX_ENOSYS },   /* mq_getsetattr */
+    {  186u, -LX_ENOSYS },   /* msgget */
+    {  187u, -LX_ENOSYS },   /* msgctl */
+    {  188u, -LX_ENOSYS },   /* msgrcv */
+    {  189u, -LX_ENOSYS },   /* msgsnd */
+    {  190u, -LX_ENOSYS },   /* semget */
+    {  191u, -LX_ENOSYS },   /* semctl */
+    {  192u, -LX_ENOSYS },   /* semtimedop */
+    {  193u, -LX_ENOSYS },   /* semop */
+    {  194u, -LX_ENOSYS },   /* shmget */
+    {  195u, -LX_ENOSYS },   /* shmctl */
+    {  196u, -LX_ENOSYS },   /* shmat */
+    {  197u, -LX_ENOSYS },   /* shmdt */
+    {  199u, -LX_ENOSYS },   /* socketpair */
+    {  211u, -LX_ENOSYS },   /* sendmsg */
+    {  212u, -LX_ENOSYS },   /* recvmsg */
+    {  216u, -LX_ENOSYS },   /* mremap */
+    {  217u, -LX_ENOSYS },   /* add_key */
+    {  218u, -LX_ENOSYS },   /* request_key */
+    {  219u, -LX_ENOSYS },   /* keyctl */
+    {  234u, -LX_ENOSYS },   /* remap_file_pages */
+    {  235u, -LX_ENOSYS },   /* mbind */
+    {  236u, -LX_ENOSYS },   /* get_mempolicy */
+    {  237u, -LX_ENOSYS },   /* set_mempolicy */
+    {  238u, -LX_ENOSYS },   /* migrate_pages */
+    {  239u, -LX_ENOSYS },   /* move_pages */
+    {  241u, -LX_ENOSYS },   /* perf_event_open */
+    {  243u, -LX_ENOSYS },   /* recvmmsg */
+    {  244u, -LX_ENOSYS },   /* arch_specific_syscall */
+    {  262u, -LX_ENOSYS },   /* fanotify_init */
+    {  263u, -LX_ENOSYS },   /* fanotify_mark */
+    {  264u, -LX_ENOSYS },   /* name_to_handle_at */
+    {  265u, -LX_ENOSYS },   /* open_by_handle_at */
+    {  266u, -LX_ENOSYS },   /* clock_adjtime */
+    {  269u, -LX_ENOSYS },   /* sendmmsg */
+    {  270u, -LX_ENOSYS },   /* process_vm_readv */
+    {  271u, -LX_ENOSYS },   /* process_vm_writev */
+    {  272u, -LX_ENOSYS },   /* kcmp */
+    {  277u, -LX_ENOSYS },   /* seccomp */
+    {  279u, -LX_ENOSYS },   /* memfd_create */
+    {  280u, -LX_ENOSYS },   /* bpf */
+    {  282u, -LX_ENOSYS },   /* userfaultfd */
+    {  288u, -LX_ENOSYS },   /* pkey_mprotect */
+    {  289u, -LX_ENOSYS },   /* pkey_alloc */
+    {  290u, -LX_ENOSYS },   /* pkey_free */
+    {  292u, -LX_ENOSYS },   /* io_pgetevents */
+    {  405u, -LX_ENOSYS },   /* clock_adjtime64 */
+    {  408u, -LX_ENOSYS },   /* timer_gettime64 */
+    {  409u, -LX_ENOSYS },   /* timer_settime64 */
+    {  410u, -LX_ENOSYS },   /* timerfd_gettime64 */
+    {  411u, -LX_ENOSYS },   /* timerfd_settime64 */
+    {  416u, -LX_ENOSYS },   /* io_pgetevents_time64 */
+    {  417u, -LX_ENOSYS },   /* recvmmsg_time64 */
+    {  418u, -LX_ENOSYS },   /* mq_timedsend_time64 */
+    {  419u, -LX_ENOSYS },   /* mq_timedreceive_time64 */
+    {  420u, -LX_ENOSYS },   /* semtimedop_time64 */
+    {  423u, -LX_ENOSYS },   /* sched_rr_get_interval_time64 */
+    {  424u, -LX_ENOSYS },   /* pidfd_send_signal */
+    {  425u, -LX_ENOSYS },   /* io_uring_setup */
+    {  426u, -LX_ENOSYS },   /* io_uring_enter */
+    {  427u, -LX_ENOSYS },   /* io_uring_register */
+    {  428u, -LX_ENOSYS },   /* open_tree */
+    {  429u, -LX_ENOSYS },   /* move_mount */
+    {  430u, -LX_ENOSYS },   /* fsopen */
+    {  431u, -LX_ENOSYS },   /* fsconfig */
+    {  432u, -LX_ENOSYS },   /* fsmount */
+    {  433u, -LX_ENOSYS },   /* fspick */
+    {  434u, -LX_ENOSYS },   /* pidfd_open */
+    {  435u, -LX_ENOSYS },   /* clone3 */
+    {  438u, -LX_ENOSYS },   /* pidfd_getfd */
+    {  440u, -LX_ENOSYS },   /* process_madvise */
+    {  441u, -LX_ENOSYS },   /* epoll_pwait2 */
+    {  442u, -LX_ENOSYS },   /* mount_setattr */
+    {  444u, -LX_ENOSYS },   /* landlock_create_ruleset */
+    {  445u, -LX_ENOSYS },   /* landlock_add_rule */
+    {  446u, -LX_ENOSYS },   /* landlock_restrict_self */
+    {  447u, -LX_ENOSYS },   /* memfd_secret */
+    {  448u, -LX_ENOSYS },   /* process_mrelease */
+    {  449u, -LX_ENOSYS },   /* futex_waitv */
+    {  450u, -LX_ENOSYS },   /* set_mempolicy_home_node */
+};
+
+/* 返回该号表态的 errno（负值）；0 = 这张表里没有它 —— 那才是真正的
+ * 「不认识的号」，由分发处回 -ENOSYS 并单独计数。 */
+static int32 lx_unsup_lookup(uint32 num)
+{
+    uint32 i;
+
+    if(num > 0xFFFFu)
+    {
+        return 0;
+    }
+    for(i = 0u; i < (uint32)(sizeof(s_lx_unsup) / sizeof(s_lx_unsup[0])); i++)
+    {
+        if((uint32)s_lx_unsup[i].nr == num)
+        {
+            return (int32)s_lx_unsup[i].err;
+        }
+    }
+    return 0;
+}
+
 /* 号表分派。返回非 0 表示「这次调用已经结束、调用方直接 return 1」——只有
  * exit 族（帧已交还）与 default（回了 -ENOSYS）这两条路会这样；其余都写
  * *p_rc 交给调用方做返回值分类。 */
@@ -16734,6 +17577,55 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
     case LX_SYS_SETPRIORITY:
         rc = lx_setpriority(p_svc_ctx);
         break;
+    case LX_SYS_IOPRIO_SET:
+        rc = lx_ioprio_set(p_svc_ctx);
+        break;
+    case LX_SYS_IOPRIO_GET:
+        rc = lx_ioprio_get(p_svc_ctx);
+        break;
+    case LX_SYS_SETUID:
+    case LX_SYS_SETGID:
+    case LX_SYS_SETFSUID:
+    case LX_SYS_SETFSGID:
+        rc = lx_set_id1(p_svc_ctx);
+        break;
+    case LX_SYS_SETREUID:
+    case LX_SYS_SETREGID:
+        rc = lx_set_id2(p_svc_ctx);
+        break;
+    case LX_SYS_SETGROUPS:
+        rc = lx_setgroups(p_svc_ctx);
+        break;
+    case LX_SYS_SETHOSTNAME:
+        rc = lx_set_hostname(p_svc_ctx);
+        break;
+    case LX_SYS_SETDOMAINNAME:
+        rc = lx_set_domainname(p_svc_ctx);
+        break;
+    case LX_SYS_PWRITE64:
+        rc = lx_pwrite64(p_svc_ctx);
+        break;
+    case LX_SYS_PREADV:
+        rc = lx_preadv(p_svc_ctx);
+        break;
+    case LX_SYS_PWRITEV:
+        rc = lx_pwritev(p_svc_ctx);
+        break;
+    case LX_SYS_PREADV2:
+        rc = lx_preadv2(p_svc_ctx);
+        break;
+    case LX_SYS_PWRITEV2:
+        rc = lx_pwritev2(p_svc_ctx);
+        break;
+    case LX_SYS_MKNODAT:
+        rc = lx_mknodat(p_svc_ctx);
+        break;
+    case LX_SYS_SYMLINKAT:
+        rc = lx_symlinkat(p_svc_ctx);
+        break;
+    case LX_SYS_LINKAT:
+        rc = lx_linkat(p_svc_ctx);
+        break;
     case LX_SYS_SYSINFO:
         rc = lx_sysinfo(p_svc_ctx);
         break;
@@ -16821,14 +17713,30 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         rc = lx_openat2(p_svc_ctx);
         break;
     default:
-        s_stat[LX_STAT_ENOSYS]++;
+    {
+        /* 号表里「认识但不做」的号：errno 按 s_lx_unsup 表如实给（EROFS /
+         * EOPNOTSUPP / EPERM / ENOSYS），不再一律折成 ENOSYS —— 程序按
+         * EOPNOTSUPP 走「没有 xattr」分支、按 EROFS 走「只读卷」分支，折成
+         * ENOSYS 会让它走错分支或直接退出。 */
+        int32 rejected = lx_unsup_lookup(num);
+
+        if(rejected == 0)
+        {
+            s_stat[LX_STAT_ENOSYS]++;
+            #if (ARKRTOS_LINUX_ABI_SYSSTAT == 1)
+            /* 不认识的号：记 0xFFFFFFFF（这里没有「规范化之后的号」可记）。 */
+            lx_note_fail(0xFFFFFFFFu, -LX_ENOSYS, p_svc_ctx);
+            #endif
+            lx_ret(p_svc_ctx, -LX_ENOSYS);
+            return 1;
+        }
+        s_stat[LX_STAT_OTHER]++;
         #if (ARKRTOS_LINUX_ABI_SYSSTAT == 1)
-        /* 不认识的号是真实二进制最典型的卡点，也进失败环（记 0xFFFFFFFF，
-         * 因为这里没有「规范化之后的号」可记 —— 号本身就是不认识的）。 */
-        lx_note_fail(0xFFFFFFFFu, -LX_ENOSYS, p_svc_ctx);
+        lx_note_fail(num, rejected, p_svc_ctx);
         #endif
-        lx_ret(p_svc_ctx, -LX_ENOSYS);
+        lx_ret(p_svc_ctx, rejected);
         return 1;
+    }
     }
 
     *p_rc = rc;

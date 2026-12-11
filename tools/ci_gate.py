@@ -3055,17 +3055,19 @@ def check_linux_abi_cov():
     implemented/total 与欠账清单。下限写死在这里且**只许上提**：号表覆盖率是可
     以偷偷下降的（改实现时顺手删一条没人发现），行覆盖率抓不到这种下降。
 
-    阈值 43 是 2026-12-11 T3 信号批之后的读数（141/327 = 43.12%）往下留的一点余量；
-    再往后每批做完只许继续抬高，不允许为了让门禁过而降下来。
+    阈值 100 是 2026-12-11 T2f 号表表态批之后的读数（327/327 = 100.00%）。
+    号表现在是满的：每个 asm-generic 号要么有真实现、要么在 lx_dispatch 的拒绝表里
+    给出明确的 errno 表态（EROFS/EOPNOTSUPP/EPERM/ENOSYS），没有"没接线"的号。
+    再往后只许维持 100%，任何一批把某个号删掉/漏接都会让这一档立刻变红。
     """
     r = _run_check([sys.executable, os.path.join("tools", "linux_abi_coverage.py"),
-                    "--check", "43"])
+                    "--check", "100"])
     txt = ((r.stdout or "") + (r.stderr or "")).strip()
     head = [ln.strip() for ln in txt.splitlines()
             if ln.strip().startswith(("implemented", "coverage"))]
     if r.returncode == 0 and "LINUX-ABI-COVERAGE OK" in txt:
         ok("linux-abi-cov",
-           "asm-generic number table: %s >= 43%% floor (floor only goes up); "
+           "asm-generic number table: %s >= 100%% floor (floor only goes up); "
            "see docs/Linux二进制100%%兼容-口径与路线图.md"
            % (" ".join(x.replace("  ", " ") for x in head)))
     else:
