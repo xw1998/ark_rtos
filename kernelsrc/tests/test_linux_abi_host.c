@@ -16767,6 +16767,478 @@ static void t_t6b(t_ctx *c)
 #define T_TIER_NAME     "HOST"
 #endif
 
+/* ============================================================ T8 批
+ * splice(76)/tee(77)/vmsplice(75)：内核缓冲中转为实现（不是零拷贝），
+ * 语义按 Linux：splice 至少一端是管道、管道端不许带显式偏移、源空/目标满
+ * 按 NONBLOCK 回 -EAGAIN、目标管道无读者 -EPIPE、真文件目标 -EROFS。 */
+#define T_NR_VMSPLICE       (75u)
+#define T_NR_SPLICE         (76u)
+#define T_NR_TEE            (77u)
+#define T_SPLICE_F_MOVE     (1u)
+#define T_SPLICE_F_NONBLOCK (2u)
+#define T_SPLICE_F_MORE     (4u)
+#define T_SPLICE_F_GIFT     (8u)
+
+#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+static void t_t8(t_ctx *c)
+{
+    int32 fds[2];
+    int32 fds2[2];
+    int32 mfd;
+    uint8 src[8];
+    uint8 big[256];
+    unsigned long long t64;
+
+    /* ---- splice：管道 → 管道 ---- */
+    fresh(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "建源管道");
+    u_get(T_IOV_OFF, fds, 8u);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "建目标管道");
+    u_get(T_IOV_OFF, fds2, 8u);
+    memcpy(src, "12345678", 8u);
+    u_put(T_DATA_OFF, src, 8u);
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 8UL, 0UL);
+    ck_ret(c, 8, "源管道写 8 字节");
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[0], 0UL,
+                 (unsigned long)fds2[1], 0UL, 5UL, 0UL);
+    ck_ret(c, 5, "splice 管道→管道 搬 5 字节");
+    (void)call(c, T_NR_READ, (unsigned long)fds2[0], u_ptr(T_DATA_OFF), 16UL, 0UL);
+    ck_ret(c, 5, "目标管道读到 5 字节");
+    ck_u(u_get8(T_DATA_OFF), (unsigned long)'1', "splice 内容正确");
+    (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T_DATA_OFF), 16UL, 0UL);
+    ck_ret(c, 3, "源管道剩余 3 字节");
+
+    /* NONBLOCK 空源 → -EAGAIN；len=0 → 0 */
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[0], 0UL,
+                 (unsigned long)fds2[1], 0UL, 4UL, (unsigned long)T_SPLICE_F_NONBLOCK);
+    ck_ret(c, -T_EAGAIN, "splice 空源 + NONBLOCK = -EAGAIN");
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[0], 0UL,
+                 (unsigned long)fds2[1], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "splice len=0 → 0");
+
+    /* ---- splice：memfd → 管道 与 管道 → memfd ---- */
+    fresh(c);
+    u_put_str(T_PATH_OFF, "s8");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    mfd = (int32)c->ret;
+    ck(mfd >= 3, "splice 源 memfd");
+    memcpy(src, "abcdef", 6u);
+    u_put(T_DATA_OFF, src, 6u);
+    (void)call(c, T_NR_WRITE, (unsigned long)mfd, u_ptr(T_DATA_OFF), 6UL, 0UL);
+    ck_ret(c, 6, "memfd 写 6 字节");
+    (void)call(c, T_NR_LSEEK, (unsigned long)mfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "memfd 回开头");
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "建目标管道");
+    u_get(T_IOV_OFF, fds, 8u);
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)mfd, 0UL,
+                 (unsigned long)fds[1], 0UL, 100UL, 0UL);
+    ck_ret(c, 6, "splice memfd→管道 搬 6 字节");
+    (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T_DATA_OFF), 16UL, 0UL);
+    ck_ret(c, 6, "从管道读回 6 字节");
+    ck_u(u_get8(T_DATA_OFF), (unsigned long)'a', "memfd→管道 内容正确");
+
+    /* 显式偏移：从源偏移 2 搬 3 字节，回写 *off_in = 5 */
+    u_put64(T_TIME_OFF, 2ull);
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)mfd, u_ptr(T_TIME_OFF),
+                 (unsigned long)fds[1], 0UL, 3UL, 0UL);
+    ck_ret(c, 3, "splice 显式偏移搬 3 字节");
+    t64 = u_get64(T_TIME_OFF);
+    ck_u((unsigned long)t64, 5UL, "显式偏移写回 2+3=5");
+    (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T_DATA_OFF), 16UL, 0UL);
+    ck_ret(c, 3, "读回偏移搬的 3 字节");
+    ck_u(u_get8(T_DATA_OFF), (unsigned long)'c', "偏移搬的内容是 c");
+
+    /* 管道 → memfd */
+    u_put_str(T_PATH_OFF, "d8");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    {
+        int32 omfd = (int32)c->ret;
+
+        ck(omfd >= 3, "目标 memfd");
+        (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "建源管道");
+        u_get(T_IOV_OFF, fds2, 8u);
+        u_put_str(T_DATA_OFF, "xyz");
+        (void)call(c, T_NR_WRITE, (unsigned long)fds2[1], u_ptr(T_DATA_OFF), 3UL, 0UL);
+        ck_ret(c, 3, "源管道写 3 字节");
+        (void)call6x(c, T_NR_SPLICE, (unsigned long)fds2[0], 0UL,
+                     (unsigned long)omfd, 0UL, 10UL, 0UL);
+        ck_ret(c, 3, "splice 管道→memfd 搬 3 字节");
+        (void)call(c, T_NR_LSEEK, (unsigned long)omfd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "目标 memfd 回开头");
+        (void)call(c, T_NR_READ, (unsigned long)omfd, u_ptr(T_DATA_OFF), 8UL, 0UL);
+        ck_ret(c, 3, "memfd 读回 3 字节");
+        ck_u(u_get8(T_DATA_OFF), (unsigned long)'x', "管道→memfd 内容正确");
+
+        /* 坏 fd / 两端都不是管道 / 管道带偏移 / 未知 flags */
+        (void)call6x(c, T_NR_SPLICE, 99UL, 0UL, (unsigned long)omfd, 0UL, 1UL, 0UL);
+        ck_ret(c, -T_EBADF, "splice in 坏 fd = -EBADF");
+        (void)call6x(c, T_NR_SPLICE, (unsigned long)fds2[0], 0UL, 99UL, 0UL,
+                     1UL, 0UL);
+        ck_ret(c, -T_EBADF, "splice out 坏 fd = -EBADF");
+        (void)call6x(c, T_NR_SPLICE, (unsigned long)mfd, 0UL, (unsigned long)omfd,
+                     0UL, 1UL, 0UL);
+        ck_ret(c, -T_EINVAL, "splice 两端都不是管道 = -EINVAL");
+        (void)call6x(c, T_NR_SPLICE, (unsigned long)fds2[0], u_ptr(T_TIME_OFF),
+                     (unsigned long)omfd, 0UL, 1UL, 0UL);
+        ck_ret(c, -T_EINVAL, "splice 管道端带显式偏移 = -EINVAL");
+        (void)call6x(c, T_NR_SPLICE, (unsigned long)fds2[0], 0UL,
+                     (unsigned long)omfd, 0UL, 1UL, 0x100UL);
+        ck_ret(c, -T_EINVAL, "splice 未知 flags = -EINVAL");
+    }
+
+    /* 真文件当目标 → -EROFS（卷只读） */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 10u;
+    g_read_rc = 0;
+    g_synth_any = 0;
+    u_put_str(T_PATH_OFF, "/f");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    {
+        int32 ffd = (int32)c->ret;
+
+        ck(ffd >= 3, "打开只读文件");
+        (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "建源管道");
+        u_get(T_IOV_OFF, fds, 8u);
+        (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[0], 0UL,
+                     (unsigned long)ffd, 0UL, 4UL, 0UL);
+        ck_ret(c, -T_EROFS, "splice 目标为真文件 = -EROFS");
+    }
+
+    /* ---- tee：复制不消费 ---- */
+    fresh(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "tee 源管道");
+    u_get(T_IOV_OFF, fds, 8u);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "tee 目标管道");
+    u_get(T_IOV_OFF, fds2, 8u);
+    memcpy(src, "ABCDEF", 6u);
+    u_put(T_DATA_OFF, src, 6u);
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 6UL, 0UL);
+    ck_ret(c, 6, "源管道写 6 字节");
+    (void)call(c, T_NR_TEE, (unsigned long)fds[0], (unsigned long)fds2[1], 4UL, 0UL);
+    ck_ret(c, 4, "tee 复制 4 字节");
+    (void)call(c, T_NR_READ, (unsigned long)fds2[0], u_ptr(T_DATA_OFF), 16UL, 0UL);
+    ck_ret(c, 4, "目标管道读到 4 字节");
+    ck_u(u_get8(T_DATA_OFF), (unsigned long)'A', "tee 内容正确");
+    (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T_DATA_OFF), 16UL, 0UL);
+    ck_ret(c, 6, "源管道仍是 6 字节（tee 不消费）");
+    (void)call(c, T_NR_TEE, (unsigned long)fds[0], (unsigned long)fds2[1], 0UL, 0UL);
+    ck_ret(c, 0, "tee len=0 → 0");
+    (void)call(c, T_NR_TEE, (unsigned long)fds[1], (unsigned long)fds2[1], 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "tee 源不是读端 = -EINVAL");
+    (void)call(c, T_NR_TEE, (unsigned long)fds[0], (unsigned long)fds2[0], 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "tee 目标不是写端 = -EINVAL");
+
+    /* ---- vmsplice：用户 iovec → 管道 ---- */
+    fresh(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "vmsplice 管道");
+    u_get(T_IOV_OFF, fds, 8u);
+    u_put_str(T_DATA_OFF, "hello");
+    u_put_str(T_DATA_OFF + 8u, "world");
+    t_iov_set(0u, u_ptr(T_DATA_OFF), 5u);
+    t_iov_set(1u, u_ptr(T_DATA_OFF + 8u), 5u);
+    (void)call(c, T_NR_VMSPLICE, (unsigned long)fds[1], u_ptr(T_IOV_OFF),
+               2UL, 0UL);
+    ck_ret(c, 10, "vmsplice 两段共 10 字节");
+    (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T_DATA_OFF), 16UL, 0UL);
+    ck_ret(c, 10, "从管道读回 10 字节");
+    ck_u(u_get8(T_DATA_OFF), (unsigned long)'h', "vmsplice 首段内容正确");
+    ck_u(u_get8(T_DATA_OFF + 4u), (unsigned long)'o', "vmsplice 首段末字节正确");
+    ck_u(u_get8(T_DATA_OFF + 5u), (unsigned long)'w', "vmsplice 次段紧跟其后");
+
+    (void)call(c, T_NR_VMSPLICE, (unsigned long)fds[0], u_ptr(T_IOV_OFF),
+               2UL, 0UL);
+    ck_ret(c, -T_EBADF, "vmsplice 读端 = -EBADF");
+    (void)call(c, T_NR_VMSPLICE, 99UL, u_ptr(T_IOV_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EBADF, "vmsplice 坏 fd = -EBADF");
+    (void)call(c, T_NR_VMSPLICE, (unsigned long)fds[1], u_ptr(T_IOV_OFF),
+               (unsigned long)0xFFFFFFFFu, 0UL);
+    ck_ret(c, -T_EINVAL, "vmsplice vlen<0 = -EINVAL");
+    (void)call(c, T_NR_VMSPLICE, (unsigned long)fds[1], u_ptr(T_IOV_OFF),
+               1UL, 0x100UL);
+    ck_ret(c, -T_EINVAL, "vmsplice 未知 flags = -EINVAL");
+
+    /* ---- 边界分支：类型/偏移/错误流 ---- */
+    fresh(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    u_get(T_IOV_OFF, fds, 8u);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    u_get(T_IOV_OFF, fds2, 8u);
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                 (unsigned long)fds2[1], 0UL, 1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "splice 入端是写端 = -EINVAL");
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[0], 0UL,
+                 (unsigned long)fds2[0], 0UL, 1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "splice 出端是读端 = -EINVAL");
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[0], u_ptr(T_DATA_OFF),
+                 (unsigned long)fds2[1], 0UL, 1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "splice 源管道带偏移 = -EINVAL");
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[0], 0UL,
+                 (unsigned long)fds2[1], u_ptr(T_DATA_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "splice 目标管道带偏移 = -EINVAL");
+
+    /* 偏移指针坏 -> -EFAULT（源端 / 目标端各一条） */
+    fresh(c);
+    u_put_str(T_PATH_OFF, "s8");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    mfd = (int32)c->ret;
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    u_get(T_IOV_OFF, fds, 8u);
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)mfd, 0x70000000UL,
+                 (unsigned long)fds[1], 0UL, 1UL, 0UL);
+    ck_ret(c, -T_EFAULT, "splice 源偏移指针坏 = -EFAULT");
+    memcpy(src, "ab", 2u);
+    u_put(T_DATA_OFF, src, 2u);
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 2UL, 0UL);
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[0], 0UL,
+                 (unsigned long)mfd, 0x70000000UL, 1UL, 0UL);
+    ck_ret(c, -T_EFAULT, "splice 目标偏移指针坏 = -EFAULT");
+
+    /* 目标管道无读者 -> -EPIPE（并投 SIGPIPE） */
+    fresh(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    u_get(T_IOV_OFF, fds, 8u);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    u_get(T_IOV_OFF, fds2, 8u);
+    memcpy(src, "xyz", 3u);
+    u_put(T_DATA_OFF, src, 3u);
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 3UL, 0UL);
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds2[0], 0UL, 0UL, 0UL);
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[0], 0UL,
+                 (unsigned long)fds2[1], 0UL, 3UL, 0UL);
+    ck_ret(c, -T_EPIPE, "splice 目标无读者 = -EPIPE");
+
+    /* 源管道写端全关 -> 0（EOF） */
+    fresh(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    u_get(T_IOV_OFF, fds, 8u);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    u_get(T_IOV_OFF, fds2, 8u);
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[1], 0UL, 0UL, 0UL);
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[0], 0UL,
+                 (unsigned long)fds2[1], 0UL, 3UL, 0UL);
+    ck_ret(c, 0, "splice 源 EOF = 0");
+
+    /* memfd 源读到尾 -> 0 */
+    fresh(c);
+    u_put_str(T_PATH_OFF, "s8");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    mfd = (int32)c->ret;
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    u_get(T_IOV_OFF, fds, 8u);
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)mfd, 0UL,
+                 (unsigned long)fds[1], 0UL, 4UL, 0UL);
+    ck_ret(c, 0, "splice memfd 空 -> 0");
+
+    /* 真文件源：VFS 出错 -> -EIO；无数据 -> 0 */
+    fresh(c);
+    g_stat_rc   = 0;
+    g_stat_size = 16u;
+    g_file_len  = 16u;
+    g_read_rc   = 0;
+    u_put_str(T_PATH_OFF, "/src");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck((int32)c->ret >= 3, "打开源文件");
+    fds[0] = (int32)c->ret;
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    u_get(T_IOV_OFF, fds2, 8u);
+    g_read_rc = -1;
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[0], 0UL,
+                 (unsigned long)fds2[1], 0UL, 4UL, 0UL);
+    ck_ret(c, -T_EIO, "splice 文件源 VFS 出错 = -EIO");
+    g_read_rc  = 0;
+    g_file_len = 0u;
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[0], 0UL,
+                 (unsigned long)fds2[1], 0UL, 4UL, 0UL);
+    ck_ret(c, 0, "splice 文件源无数据 = 0");
+    g_read_rc  = 0;
+
+    /* ---- tee 边界 ---- */
+    fresh(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    u_get(T_IOV_OFF, fds, 8u);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    u_get(T_IOV_OFF, fds2, 8u);
+    (void)call(c, T_NR_TEE, (unsigned long)fds[0], (unsigned long)fds2[1], 1UL, 0x100UL);
+    ck_ret(c, -T_EINVAL, "tee 未知 flags = -EINVAL");
+    memcpy(src, "qrs", 3u);
+    u_put(T_DATA_OFF, src, 3u);
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 3UL, 0UL);
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds2[0], 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_TEE, (unsigned long)fds[0], (unsigned long)fds2[1], 3UL, 0UL);
+    ck_ret(c, -T_EPIPE, "tee 目标无读者 = -EPIPE");
+
+    fresh(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    u_get(T_IOV_OFF, fds, 8u);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    u_get(T_IOV_OFF, fds2, 8u);
+    (void)call(c, T_NR_TEE, (unsigned long)fds[0], (unsigned long)fds2[1], 4UL,
+               (unsigned long)T_SPLICE_F_NONBLOCK);
+    ck_ret(c, -T_EAGAIN, "tee 空源 + NONBLOCK = -EAGAIN");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[1], 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_TEE, (unsigned long)fds[0], (unsigned long)fds2[1], 4UL, 0UL);
+    ck_ret(c, 0, "tee 源 EOF = 0");
+
+    /* ---- vmsplice 边界 ---- */
+    fresh(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    u_get(T_IOV_OFF, fds, 8u);
+    (void)call(c, T_NR_VMSPLICE, (unsigned long)fds[1], 0x70000000UL, 1UL, 0UL);
+    ck_ret(c, -T_EFAULT, "vmsplice iovec 指针坏 = -EFAULT");
+    t_iov_set(0u, u_ptr(T_DATA_OFF), 0x80000000UL);
+    (void)call(c, T_NR_VMSPLICE, (unsigned long)fds[1], u_ptr(T_IOV_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "vmsplice 单段超 2G = -EINVAL");
+    t_iov_set(0u, 0x70000000UL, 4UL);
+    (void)call(c, T_NR_VMSPLICE, (unsigned long)fds[1], u_ptr(T_IOV_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EFAULT, "vmsplice 数据指针坏 = -EFAULT");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+    t_iov_set(0u, u_ptr(T_DATA_OFF), 4UL);
+    (void)call(c, T_NR_VMSPLICE, (unsigned long)fds[1], u_ptr(T_IOV_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EPIPE, "vmsplice 管道无读者 = -EPIPE");
+
+    /* 管道写满：短写 + NONBLOCK -> -EAGAIN */
+    fresh(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    u_get(T_IOV_OFF, fds, 8u);
+    memset(big, 0x5A, sizeof(big));
+    u_put(T_DATA_OFF, big, (uint32)sizeof(big));
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 256UL, 0UL);
+    t_iov_set(0u, u_ptr(T_DATA_OFF), 4UL);
+    (void)call(c, T_NR_VMSPLICE, (unsigned long)fds[1], u_ptr(T_IOV_OFF), 1UL,
+               (unsigned long)T_SPLICE_F_NONBLOCK);
+    ck_ret(c, -T_EAGAIN, "vmsplice 管道满 + NONBLOCK = -EAGAIN");
+
+    /* ---- 待投递信号：不睡，直接 -EINTR ---- */
+    fresh(c);
+    ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0,
+       "给 SIGUSR1 装投递不到的处理函数");
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    u_get(T_IOV_OFF, fds, 8u);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    u_get(T_IOV_OFF, fds2, 8u);
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    g_block_calls = 0;
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[0], 0UL,
+                 (unsigned long)fds2[1], 0UL, 4UL, 0UL);
+    ck_ret(c, -T_EINTR, "splice 源空 + 待投递信号 = -EINTR");
+    ck(g_block_calls == 0, "splice 有信号不睡");
+    g_block_calls = 0;
+    (void)call(c, T_NR_TEE, (unsigned long)fds[0], (unsigned long)fds2[1], 4UL, 0UL);
+    ck_ret(c, -T_EINTR, "tee 源空 + 待投递信号 = -EINTR");
+    ck(g_block_calls == 0, "tee 有信号不睡");
+
+    /* memfd 源有数据 + 目标管道满 + 待投递信号 → 非管道源的 EINTR 分支 */
+    u_put_str(T_PATH_OFF, "sa");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    mfd = (int32)c->ret;
+    memcpy(src, "wxyz", 4u);
+    u_put(T_DATA_OFF, src, 4u);
+    (void)call(c, T_NR_WRITE, (unsigned long)mfd, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    (void)call(c, T_NR_LSEEK, (unsigned long)mfd, 0UL, 0UL, 0UL);
+    u_put(T_DATA_OFF, big, (uint32)sizeof(big));
+    (void)call(c, T_NR_WRITE, (unsigned long)fds2[1], u_ptr(T_DATA_OFF), 256UL, 0UL);
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)mfd, 0UL,
+                 (unsigned long)fds2[1], 0UL, 4UL, 0UL);
+    ck_ret(c, -T_EINTR, "splice 目标满 + 待投递信号 = -EINTR");
+    t_iov_set(0u, u_ptr(T_DATA_OFF), 4UL);
+    (void)call(c, T_NR_VMSPLICE, (unsigned long)fds2[1], u_ptr(T_IOV_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EINTR, "vmsplice 管道满 + 待投递信号 = -EINTR");
+    ck(sig_install_act(c, 10u, 1UL, 0UL, 0u) == 0, "SIGUSR1 改 SIG_IGN");
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+
+    /* memfd 目标 + 显式偏移指针：成功后把新偏移写回用户内存 */
+    fresh(c);
+    u_put_str(T_PATH_OFF, "sc");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    mfd = (int32)c->ret;
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    u_get(T_IOV_OFF, fds, 8u);
+    memcpy(src, "gh", 2u);
+    u_put(T_DATA_OFF, src, 2u);
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 2UL, 0UL);
+    u_put64(T_DATA_OFF + 0x40u, 0ULL);
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[0], 0UL,
+                 (unsigned long)mfd, u_ptr(T_DATA_OFF + 0x40u), 2UL, 0UL);
+    ck_ret(c, 2, "splice 管道→memfd 带偏移指针 = 2");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 0x40u), 2UL, "splice 回写目标偏移");
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    /* 阻塞路径：空源 + 无 NONBLOCK → 挂起重放；不搬字节才挂，重放不重复 */
+    fresh(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "阻塞 splice 源管道");
+    u_get(T_IOV_OFF, fds, 8u);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "阻塞 splice 目标管道");
+    u_get(T_IOV_OFF, fds2, 8u);
+    g_restart_rc  = 0;
+    g_block_calls = 0;
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[0], 0UL,
+                 (unsigned long)fds2[1], 0UL, 4UL, 0UL);
+    ck_pending(c, "splice 空源阻塞 → 登记重放");
+    ck(g_block_calls == 1, "splice 空源睡一个时间片");
+
+    /* 目标管道满：memfd 源有数据也搬不动 → 挂走目标满分支 */
+    fresh(c);
+    u_put_str(T_PATH_OFF, "s9");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    mfd = (int32)c->ret;
+    memcpy(src, "wxyz", 4u);
+    u_put(T_DATA_OFF, src, 4u);
+    (void)call(c, T_NR_WRITE, (unsigned long)mfd, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    (void)call(c, T_NR_LSEEK, (unsigned long)mfd, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    u_get(T_IOV_OFF, fds2, 8u);
+    memset(big, 0x33, sizeof(big));
+    u_put(T_DATA_OFF, big, (uint32)sizeof(big));
+    (void)call(c, T_NR_WRITE, (unsigned long)fds2[1], u_ptr(T_DATA_OFF), 256UL, 0UL);
+    g_block_calls = 0;
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)mfd, 0UL,
+                 (unsigned long)fds2[1], 0UL, 4UL, 0UL);
+    ck_pending(c, "splice 目标满 → 挂起重放");
+    ck(g_block_calls == 1, "splice 目标满睡一个时间片");
+
+    /* tee：空源（写端还在）挂起；目标满（源有数据）挂起 */
+    fresh(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    u_get(T_IOV_OFF, fds, 8u);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    u_get(T_IOV_OFF, fds2, 8u);
+    g_block_calls = 0;
+    (void)call(c, T_NR_TEE, (unsigned long)fds[0], (unsigned long)fds2[1], 4UL, 0UL);
+    ck_pending(c, "tee 空源 → 挂起重放");
+    ck(g_block_calls == 1, "tee 空源睡一个时间片");
+    memcpy(src, "ttt", 3u);
+    u_put(T_DATA_OFF, src, 3u);
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 3UL, 0UL);
+    u_put(T_DATA_OFF, big, (uint32)sizeof(big));
+    (void)call(c, T_NR_WRITE, (unsigned long)fds2[1], u_ptr(T_DATA_OFF), 256UL, 0UL);
+    g_block_calls = 0;
+    (void)call(c, T_NR_TEE, (unsigned long)fds[0], (unsigned long)fds2[1], 3UL, 0UL);
+    ck_pending(c, "tee 目标满 → 挂起重放");
+    ck(g_block_calls == 1, "tee 目标满睡一个时间片");
+
+    /* vmsplice：写满的管道 → 挂起 */
+    g_block_calls = 0;
+    t_iov_set(0u, u_ptr(T_DATA_OFF), 4UL);
+    (void)call(c, T_NR_VMSPLICE, (unsigned long)fds2[1], u_ptr(T_IOV_OFF), 1UL, 0UL);
+    ck_pending(c, "vmsplice 管道满 → 挂起重放");
+    ck(g_block_calls == 1, "vmsplice 管道满睡一个时间片");
+    g_restart_rc = -1;
+#endif
+}
+#endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
+
 int main(void)
 {
     t_ctx c;
@@ -16811,6 +17283,9 @@ int main(void)
     t_t6(&c);
     t_t6b(&c);
     t_t7(&c);
+#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+    t_t8(&c);
+#endif
     t_compat_t2d(&c);
     t_flock(&c);
     t_sigsuspend(&c);

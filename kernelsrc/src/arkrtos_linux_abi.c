@@ -20990,9 +20990,6 @@ static const lx_unsup_t s_lx_unsup[] =
     {    3u, -LX_ENOSYS },   /* io_cancel */
     {    4u, -LX_ENOSYS },   /* io_getevents */
     {   18u, -LX_ENOSYS },   /* lookup_dcookie */
-    {   75u, -LX_ENOSYS },   /* vmsplice */
-    {   76u, -LX_ENOSYS },   /* splice */
-    {   77u, -LX_ENOSYS },   /* tee */
     {  116u, -LX_ENOSYS },   /* syslog */
     {  117u, -LX_ENOSYS },   /* ptrace */
     {  128u, -LX_ENOSYS },   /* restart_syscall */
@@ -21339,6 +21336,486 @@ static int32 lx_set_mempolicy_home_node(void *p_ctx)
     return 0;
 }
 
+/* ---- T8：splice(76) / tee(77) / vmsplice(75) ----
+ * 三个号都是「内核缓冲中转」，本层用 LX_IO_CHUNK 的泵实现 —— 不是零拷贝：
+ * 单地址空间里没有可借的 DMA 通道，硬说零拷贝才是假绿。语义按 Linux：
+ *   * splice 至少一端是管道；管道那一端不许带显式偏移（管道不可定位）；
+ *   * 源空 / 目标满时按 SPLICE_F_NONBLOCK 回 -EAGAIN，否则挂起一个时间片
+ *     重放（复用管道等待登记，没搬动任何字节才挂，重放不会重复拷）；
+ *   * 目标管道无读者 -EPIPE（并置 SIGPIPE 待投递位）；
+ *   * 真文件当目标 -EROFS（卷只读；write(2) 走映射写回，splice 没有那条路）。
+ */
+#define LX_SPLICE_F_MOVE        (1u)
+#define LX_SPLICE_F_NONBLOCK    (2u)
+#define LX_SPLICE_F_MORE        (4u)
+#define LX_SPLICE_F_GIFT        (8u)
+
+/* splice(76)。签名：fd_in, off_in, fd_out, off_out, len, flags（6 参）。 */
+static int32 lx_splice(void *p_ctx)
+{
+    int32         in_fd   = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long uin_off = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    int32         out_fd  = (int32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    unsigned long uout_off = ARKRTOS_SVC_ARG(p_ctx, 3u);
+    uint32        len     = (uint32)ARKRTOS_SVC_ARG(p_ctx, 4u);
+    uint32        flags   = (uint32)ARKRTOS_SVC_ARG(p_ctx, 5u);
+    uint8         kbuf[LX_IO_CHUNK];
+    int32         in_idx;
+    int32         out_idx;
+    uint8         in_kind;
+    uint8         out_kind;
+    int32         in_pi  = -1;
+    int32         out_pi = -1;
+    uint32        off_in  = 0u;
+    uint32        off_out = 0u;
+    unsigned long long t64 = 0ull;
+    uint32        done = 0u;
+    int32         me = (int32)arkrtos_current_task_id;
+    int32         rc = 0;
+
+    if((flags & ~(LX_SPLICE_F_MOVE | LX_SPLICE_F_NONBLOCK |
+                  LX_SPLICE_F_MORE | LX_SPLICE_F_GIFT)) != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    in_idx = lx_fd_find(in_fd);
+    if(in_idx < 0) { return -LX_EBADF; }
+    out_idx = lx_fd_find(out_fd);
+    if(out_idx < 0) { return -LX_EBADF; }
+
+    in_kind  = s_fd[in_idx].kind;
+    out_kind = s_fd[out_idx].kind;
+    /* Linux 第一条：至少一端是管道 */
+    if((in_kind != LX_FD_PIPE_R) && (out_kind != LX_FD_PIPE_W))
+    {
+        return -LX_EINVAL;
+    }
+    if((in_kind != LX_FD_PIPE_R) && (in_kind != LX_FD_FILE) &&
+       (in_kind != LX_FD_MEMFD))
+    {
+        return -LX_EINVAL;
+    }
+    if((out_kind != LX_FD_PIPE_W) && (out_kind != LX_FD_MEMFD) &&
+       (out_kind != LX_FD_FILE))
+    {
+        return -LX_EINVAL;
+    }
+    if((in_kind == LX_FD_PIPE_R) && (uin_off != 0ul))
+    {
+        return -LX_EINVAL;
+    }
+    if((out_kind == LX_FD_PIPE_W) && (uout_off != 0ul))
+    {
+        return -LX_EINVAL;
+    }
+    if(out_kind == LX_FD_FILE)
+    {
+        return -LX_EROFS;
+    }
+    in_pi  = (int32)s_fd[in_idx].pipe;
+    out_pi = (int32)s_fd[out_idx].pipe;
+
+    if(uin_off != 0ul)
+    {
+        if(arkrtos_copy_from_user(&t64, (const void *)uin_off, 8u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        off_in = (uint32)t64;
+    }
+    else if(in_kind != LX_FD_PIPE_R)
+    {
+        off_in = s_fd[in_idx].off;
+    }
+    if(uout_off != 0ul)
+    {
+        if(arkrtos_copy_from_user(&t64, (const void *)uout_off, 8u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        off_out = (uint32)t64;
+    }
+    else if(out_kind == LX_FD_MEMFD)
+    {
+        off_out = s_fd[out_idx].off;
+    }
+    if(len == 0u)
+    {
+        return 0;
+    }
+
+    for(;;)
+    {
+        uint32 want = len - done;
+        uint32 got  = 0u;
+
+        if(want > (uint32)LX_IO_CHUNK) { want = (uint32)LX_IO_CHUNK; }
+
+        if(out_kind == LX_FD_PIPE_W)
+        {
+            uint32 space = (uint32)LX_PIPE_BUF - (uint32)s_pipe[out_pi].count;
+
+            if(s_pipe[out_pi].readers == 0u)
+            {
+                if(done > 0u) { break; }
+                lx_sig_raise(13u);
+                rc = -LX_EPIPE;
+                goto out;
+            }
+            if(space == 0u) { break; }
+            if(want > space) { want = space; }
+        }
+        else /* LX_FD_MEMFD 目标 */
+        {
+            uint32 space = (off_out >= (uint32)LX_MEMFD_BYTES) ?
+                           0u : ((uint32)LX_MEMFD_BYTES - off_out);
+
+            if(space == 0u) { break; }
+            if(want > space) { want = space; }
+        }
+
+        /* 读源 */
+        if(in_kind == LX_FD_PIPE_R)
+        {
+            uint16 tail = s_pipe[in_pi].tail;
+            uint32 k;
+
+            got = (uint32)s_pipe[in_pi].count;
+            if(got > want) { got = want; }
+            for(k = 0u; k < got; k++)
+            {
+                kbuf[k] = s_pipe[in_pi].buf[tail];
+                tail = (uint16)(((uint32)tail + 1u) % (uint32)LX_PIPE_BUF);
+            }
+            if(got > 0u)
+            {
+                s_pipe[in_pi].tail  = tail;
+                s_pipe[in_pi].count = (uint16)((uint32)s_pipe[in_pi].count - got);
+            }
+        }
+        else if(in_kind == LX_FD_MEMFD)
+        {
+            uint32 sz = s_memfd[in_pi].size;
+            uint32 k;
+
+            if(off_in >= sz) { break; }
+            got = sz - off_in;
+            if(got > want) { got = want; }
+            for(k = 0u; k < got; k++)
+            {
+                kbuf[k] = s_memfd[in_pi].buf[off_in + k];
+            }
+        }
+        else /* LX_FD_FILE */
+        {
+            if(arkrtos_vfs_read_at(s_fd[in_idx].path, kbuf, want, off_in, &got) < 0)
+            {
+                if(done > 0u) { break; }
+                rc = -LX_EIO;
+                goto out;
+            }
+        }
+        if(got == 0u) { break; }
+
+        /* 写目标 */
+        if(out_kind == LX_FD_PIPE_W)
+        {
+            uint32 k;
+
+            for(k = 0u; k < got; k++)
+            {
+                s_pipe[out_pi].buf[s_pipe[out_pi].head] = kbuf[k];
+                s_pipe[out_pi].head =
+                    (uint16)(((uint32)s_pipe[out_pi].head + 1u) %
+                             (uint32)LX_PIPE_BUF);
+                s_pipe[out_pi].count++;
+            }
+            lx_pipe_wake(out_pi, 0u);
+        }
+        else /* LX_FD_MEMFD */
+        {
+            uint32 pos = off_out;
+            uint32 k;
+
+            for(k = 0u; k < got; k++)
+            {
+                s_memfd[out_pi].buf[pos + k] = kbuf[k];
+            }
+            if((pos + got) > s_memfd[out_pi].size)
+            {
+                s_memfd[out_pi].size = pos + got;
+            }
+            off_out = pos + got;
+        }
+        done += got;
+        if(in_kind != LX_FD_PIPE_R) { off_in += got; }
+        if(got < want) { break; }
+        if(done >= len) { break; }
+    }
+
+    if(done > 0u)
+    {
+        if(in_kind == LX_FD_PIPE_R)
+        {
+            lx_pipe_wake(in_pi, 1u);        /* 腾出空间：叫醒等着的写端 */
+        }
+        else if(uin_off != 0ul)
+        {
+            t64 = (unsigned long long)off_in;
+            if(arkrtos_copy_to_user((void *)uin_off, &t64, 8u) != 0)
+            {
+                rc = -LX_EFAULT;
+                goto out;
+            }
+        }
+        else
+        {
+            s_fd[in_idx].off = off_in;
+        }
+        if(out_kind == LX_FD_MEMFD)
+        {
+            if(uout_off != 0ul)
+            {
+                t64 = (unsigned long long)off_out;
+                if(arkrtos_copy_to_user((void *)uout_off, &t64, 8u) != 0)
+                {
+                    rc = -LX_EFAULT;
+                    goto out;
+                }
+            }
+            else
+            {
+                s_fd[out_idx].off = off_out;
+            }
+        }
+        rc = (int32)done;
+        goto out;
+    }
+
+    /* 一字节都没搬动：判 EAGAIN / EOF / 信号 / 挂起 */
+    if((flags & LX_SPLICE_F_NONBLOCK) != 0u)
+    {
+        rc = -LX_EAGAIN;
+        goto out;
+    }
+    if(in_kind == LX_FD_PIPE_R)
+    {
+        if(s_pipe[in_pi].writers == 0u)
+        {
+            rc = 0;                         /* 源 EOF */
+            goto out;
+        }
+        if(lx_sig_pending_unblocked() != 0u)
+        {
+            rc = -LX_EINTR;
+            goto out;
+        }
+        rc = lx_pipe_sleep(p_ctx, me, in_pi, 0u, 0u);
+        goto out;
+    }
+    if(in_kind != LX_FD_PIPE_R)
+    {
+        if(off_in >= s_memfd[in_pi].size && in_kind == LX_FD_MEMFD)
+        {
+            rc = 0;                         /* 源到尾 */
+            goto out;
+        }
+        if(in_kind == LX_FD_FILE)
+        {
+            rc = 0;                         /* 无更多数据（vfs 短读） */
+            goto out;
+        }
+    }
+    /* 走到这里：源有数据但目标管道满 */
+    if(lx_sig_pending_unblocked() != 0u)
+    {
+        rc = -LX_EINTR;
+        goto out;
+    }
+    rc = lx_pipe_sleep(p_ctx, me, out_pi, 1u, 0u);
+
+out:
+    lx_pipe_forget(me);
+    return rc;
+}
+
+/* tee(77)：把源管道里的数据复制到目标管道，**不消费源**。 */
+static int32 lx_tee(void *p_ctx)
+{
+    int32   in_fd  = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    int32   out_fd = (int32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32  len    = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    uint32  flags  = (uint32)ARKRTOS_SVC_ARG(p_ctx, 3u);
+    int32   in_idx;
+    int32   out_idx;
+    int32   in_pi;
+    int32   out_pi;
+    uint32  space;
+    uint32  n;
+    uint16  tail;
+    uint32  k;
+    int32   me = (int32)arkrtos_current_task_id;
+
+    if((flags & ~LX_SPLICE_F_NONBLOCK) != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    in_idx = lx_fd_find(in_fd);
+    if(in_idx < 0) { return -LX_EBADF; }
+    out_idx = lx_fd_find(out_fd);
+    if(out_idx < 0) { return -LX_EBADF; }
+    if((s_fd[in_idx].kind != LX_FD_PIPE_R) ||
+       (s_fd[out_idx].kind != LX_FD_PIPE_W))
+    {
+        return -LX_EINVAL;
+    }
+    in_pi  = (int32)s_fd[in_idx].pipe;
+    out_pi = (int32)s_fd[out_idx].pipe;
+    if(len == 0u)
+    {
+        return 0;
+    }
+    if(s_pipe[out_pi].readers == 0u)
+    {
+        lx_sig_raise(13u);
+        return -LX_EPIPE;
+    }
+    space = (uint32)LX_PIPE_BUF - (uint32)s_pipe[out_pi].count;
+    n = (uint32)s_pipe[in_pi].count;
+    if(n > space) { n = space; }
+    if(n > len)   { n = len; }
+    if(n == 0u)
+    {
+        /* 没有可复制的（源空或目标满）：按 Linux 挂起或 EAGAIN */
+        if((flags & LX_SPLICE_F_NONBLOCK) != 0u)
+        {
+            return -LX_EAGAIN;
+        }
+        if(s_pipe[in_pi].writers == 0u)
+        {
+            return 0;                       /* 源 EOF */
+        }
+        if(lx_sig_pending_unblocked() != 0u)
+        {
+            return -LX_EINTR;
+        }
+        if(s_pipe[in_pi].count == 0u)
+        {
+            return lx_pipe_sleep(p_ctx, me, in_pi, 0u, 0u);
+        }
+        return lx_pipe_sleep(p_ctx, me, out_pi, 1u, 0u);
+    }
+    tail = s_pipe[in_pi].tail;
+    for(k = 0u; k < n; k++)
+    {
+        s_pipe[out_pi].buf[s_pipe[out_pi].head] = s_pipe[in_pi].buf[tail];
+        s_pipe[out_pi].head = (uint16)(((uint32)s_pipe[out_pi].head + 1u) %
+                                       (uint32)LX_PIPE_BUF);
+        s_pipe[out_pi].count++;
+        tail = (uint16)(((uint32)tail + 1u) % (uint32)LX_PIPE_BUF);
+    }
+    lx_pipe_wake(out_pi, 0u);
+    return (int32)n;
+}
+
+/* vmsplice(75)：把用户 iovec 里的数据写进管道。SPLICE_F_GIFT 是优化提示
+ * （本层本来就要拷贝，忽略它不改变语义）。 */
+static int32 lx_vmsplice(void *p_ctx)
+{
+    int32         fd   = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long uvec = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    int32         vlen = (int32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    uint32        flags = (uint32)ARKRTOS_SVC_ARG(p_ctx, 3u);
+    int32         idx;
+    int32         pi;
+    uint8         kbuf[LX_IO_CHUNK];
+    uint32        total = 0u;
+    int32         i;
+    int32         me = (int32)arkrtos_current_task_id;
+
+    if((flags & ~(LX_SPLICE_F_NONBLOCK | LX_SPLICE_F_GIFT |
+                  LX_SPLICE_F_MORE)) != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    idx = lx_fd_find(fd);
+    if(idx < 0) { return -LX_EBADF; }
+    if(s_fd[idx].kind != LX_FD_PIPE_W)
+    {
+        return -LX_EBADF;                   /* 只有管道写端能收页 */
+    }
+    if((vlen < 0) || ((uint32)vlen > LX_IOV_MAX))
+    {
+        return -LX_EINVAL;
+    }
+    pi = (int32)s_fd[idx].pipe;
+    if(s_pipe[pi].readers == 0u)
+    {
+        lx_sig_raise(13u);
+        return -LX_EPIPE;
+    }
+
+    for(i = 0; i < vlen; i++)
+    {
+        unsigned long base = 0ul;
+        unsigned long len  = 0ul;
+        uint32 done = 0u;
+
+        if(lx_iov_get(uvec, (uint32)i, &base, &len) != 0)
+        {
+            return (total > 0u) ? (int32)total : -LX_EFAULT;
+        }
+        if(len > 0x7FFFFFFFul)
+        {
+            return (total > 0u) ? (int32)total : -LX_EINVAL;
+        }
+        while(done < (uint32)len)
+        {
+            uint32 space = (uint32)LX_PIPE_BUF - (uint32)s_pipe[pi].count;
+            uint32 n = (uint32)len - done;
+            uint32 k;
+
+            if(space == 0u) { break; }
+            if(n > (uint32)LX_IO_CHUNK) { n = (uint32)LX_IO_CHUNK; }
+            if(n > space) { n = space; }
+            if(arkrtos_copy_from_user(kbuf,
+                                      (const void *)(unsigned long)(base + done),
+                                      n) != 0)
+            {
+                return (total > 0u) ? (int32)total : -LX_EFAULT;
+            }
+            for(k = 0u; k < n; k++)
+            {
+                s_pipe[pi].buf[s_pipe[pi].head] = kbuf[k];
+                s_pipe[pi].head = (uint16)(((uint32)s_pipe[pi].head + 1u) %
+                                           (uint32)LX_PIPE_BUF);
+                s_pipe[pi].count++;
+            }
+            done  += n;
+            total += n;
+        }
+        if(done < (uint32)len)
+        {
+            break;                          /* 管道满：短写 */
+        }
+    }
+
+    if(total > 0u)
+    {
+        lx_pipe_wake(pi, 0u);
+        return (int32)total;
+    }
+    if((flags & LX_SPLICE_F_NONBLOCK) != 0u)
+    {
+        return -LX_EAGAIN;
+    }
+    if(lx_sig_pending_unblocked() != 0u)
+    {
+        return -LX_EINTR;
+    }
+    return lx_pipe_sleep(p_ctx, me, pi, 1u, 0u);
+}
+
 static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
 {
     int32 rc = 0;
@@ -21356,6 +21833,15 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         break;
     case LX_SYS_SOCKETPAIR:
         rc = lx_socketpair(p_svc_ctx);
+        break;
+    case LX_SYS_VMSPLICE:
+        rc = lx_vmsplice(p_svc_ctx);
+        break;
+    case LX_SYS_SPLICE:
+        rc = lx_splice(p_svc_ctx);
+        break;
+    case LX_SYS_TEE:
+        rc = lx_tee(p_svc_ctx);
         break;
     case LX_SYS_PERSONALITY:
         rc = lx_personality(p_svc_ctx);
