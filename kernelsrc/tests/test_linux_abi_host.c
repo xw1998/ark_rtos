@@ -37,6 +37,7 @@
 
 #include "arkrtos_config.h"
 #include "arkrtos_linux_abi.h"
+#include "arkrtos_vfs.h"
 
 extern int32 arkrtos_port_svc_restart(void *p_exc_ctx);
 
@@ -1450,6 +1451,42 @@ int32 arkrtos_vfs_write_file(const char *path, const uint8 *buf, uint32 len)
     return 0;
 }
 
+/* ---------------- 假 statfs（T6） ----------------
+ * ABI 层的 statfs64/fstatfs64 走门面 arkrtos_vfs_app_statfs。用例摆几何与
+ * 返回码，断言「哪条路被调到」与「字段摆得对不对」。 */
+static int32  g_statfs_rc;
+static uint32 g_statfs_bsize  = 4096u;
+static uint32 g_statfs_blocks = 2048u;
+static uint32 g_statfs_type   = 0x858458F6u;
+static uint32 g_statfs_namelen = 32u;
+static char   g_statfs_path[64];
+
+int32 arkrtos_vfs_app_statfs(const char *path, arkrtos_vfs_space_t *out)
+{
+    size_t n = strlen(path);
+
+    if(n >= sizeof(g_statfs_path))
+    {
+        n = sizeof(g_statfs_path) - 1u;
+    }
+    memcpy(g_statfs_path, path, n);
+    g_statfs_path[n] = 0;
+    if(out == NULL)
+    {
+        return -2;
+    }
+    if(g_statfs_rc != 0)
+    {
+        return g_statfs_rc;
+    }
+    out->bsize   = g_statfs_bsize;
+    out->blocks  = g_statfs_blocks;
+    out->bfree   = 0u;
+    out->namelen = g_statfs_namelen;
+    out->type    = g_statfs_type;
+    return 0;
+}
+
 /* ---------------- 假 VFS 元数据 / 目录门面（B5） ----------------
  *
  * B5 把 stat 结构族、目录语义与元数据改动的门面接进 ABI 层，链接期就需要
@@ -2294,17 +2331,19 @@ static void t_pipe(t_ctx *c)
     ck_ret(c, 128, "剩下的 128 字节仍在管道里（失败不丢数据）");
     ck_u(u_get8(T_DATA_OFF), 128u, "续读内容从第 128 字节开始");
 
-    /* 管道条数上限 2 */
+    /* 管道条数上限：fd 表 8 槽、每条管道占 2 槽，
+     * 故最多 4 条；LX_PIPE_MAX 抬到 8 是给 socketpair（一对占 2 条）用，
+     * 普通 pipe2 仍由 fd 槽位先收口。 */
     fresh(c);
+    for(i = 0u; i < 4u; i++)
+    {
+        (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF),
+                   (unsigned long)T_O_NONBLOCK, 0UL, 0UL);
+        ck_ret(c, 0, "fd 槽位够时管道建成");
+    }
     (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF),
                (unsigned long)T_O_NONBLOCK, 0UL, 0UL);
-    ck_ret(c, 0, "第一条管道");
-    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF),
-               (unsigned long)T_O_NONBLOCK, 0UL, 0UL);
-    ck_ret(c, 0, "第二条管道");
-    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF),
-               (unsigned long)T_O_NONBLOCK, 0UL, 0UL);
-    ck_ret(c, -T_ENFILE, "第三条管道回 -ENFILE");
+    ck_ret(c, -T_ENFILE, "fd 槽位用尽后管道回 -ENFILE");
 
     /* fd 只剩一个空位时 pipe2 要整条回滚 */
     fresh(c);
@@ -7315,6 +7354,24 @@ static void t_pselect6(t_ctx *c)
     (void)call6(c, T_NR_PSELECT6, 4UL, R0, 0UL, 0UL, TP, 0UL);
     ck_pending(c, "pselect6 任务退出后重新登记");
     ck(g_block_calls == 2, "pselect6 任务退出清掉了旧的截止时刻");
+
+    /* ---- socketpair：select 就绪判据走 SOCKPAIR 分支（读/写各一路） ---- */
+    fresh(c);
+    (void)call(c, 199UL, 1UL, 1UL, 0UL, u_ptr(T_DATA_OFF));   /* socketpair(AF_UNIX,STREAM) */
+    ck_ret(c, 0, "pselect6 前置：socketpair");
+    u_get(T_DATA_OFF, fds, 8u);
+    u_put_str(T_DATA_OFF + 0x500u, "q");
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[0],
+               u_ptr(T_DATA_OFF + 0x500u), 1UL, 0UL);
+    ck_ret(c, 1, "pselect6 前置：socketpair A 端写 1 字节");
+    u_put32(T_DATA_OFF, (uint32)1u << fds[1]);          /* 读集选 B 端：有数据即可读 */
+    (void)call6(c, T_NR_PSELECT6, (unsigned long)(fds[1] + 1u), R0, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "pselect6 socketpair 读端有数据就绪回 1");
+    u_put32(T_DATA_OFF + 0x100u, (uint32)1u << fds[0]); /* 写集选 A 端：有空间即可写 */
+    (void)call6(c, T_NR_PSELECT6, (unsigned long)(fds[0] + 1u), 0UL, W0, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "pselect6 socketpair 写端有空间就绪回 1");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[1], 0UL, 0UL, 0UL);
 
     /* 收尾：清掉挂着的记录，恢复端口能力 */
     (void)arkrtos_linux_abi_on_task_exit(7);
@@ -16144,6 +16201,385 @@ static void t_t6(t_ctx *c)
     arkrtos_current_task_id = 7;
 }
 
+/* ============================================================ T6b 批
+ * statfs64 / fstatfs64 / sendfile64 / socketpair。socketpair 复用两条单向
+ * 管道（ab/ba）实现，所以这里既验数据通路，也验「关一端触发对侧 EOF/EPIPE」
+ * 与 dup 引用计数；sendfile 只支持 in={file,memfd}、out={memfd,pipe_w}，
+ * 其余如实 -EINVAL；statfs 空闲块如实报 0（本层无卷级空闲会计）。 */
+#define T_NR_STATFS64       (43u)
+#define T_NR_FSTATFS64      (44u)
+#define T_NR_SENDFILE64     (71u)
+#define T_NR_SOCKETPAIR     (199u)
+#define T_AF_UNIX           (1u)
+#define T_AF_INET           (2u)
+#define T_SOCK_STREAM       (1u)
+#define T_SOCK_DGRAM        (2u)
+#define T_SOCK_NONBLOCK     (0x800u)
+/* 这几个 errno 只在 socket 档定义，default/select 档 socketpair 也要用，
+ * 另写一份兜底（值与 Linux 一致）。 */
+#ifndef T_EAFNOSUPPORT
+#define T_EAFNOSUPPORT      (97)
+#endif
+#ifndef T_ESOCKTNOSUPPORT
+#define T_ESOCKTNOSUPPORT   (94)
+#endif
+#ifndef T_EPROTONOSUPPORT
+#define T_EPROTONOSUPPORT   (93)
+#endif
+
+static void t_t6b(t_ctx *c)
+{
+    int32 fds[2];
+    int32 mfd;
+    int32 out;
+    int32 d;
+    uint8 src[8];
+
+    /* ---- socketpair：双向数据通路 ---- */
+    fresh(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "socketpair(AF_UNIX,STREAM) → 0");
+    u_get(T_DATA_OFF, fds, 8u);
+    ck(fds[0] >= 3 && fds[1] >= 3 && fds[0] != fds[1], "socketpair 两个不同 fd");
+    u_put_str(T_STR_OFF, "hello");
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 5UL, 0UL);
+    ck_ret(c, 5, "socketpair A 端写 5 字节");
+    (void)call(c, T_NR_READ, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 16UL, 0UL);
+    ck_ret(c, 5, "socketpair B 端读到 5 字节");
+    ck_u(u_get8(T_DATA_OFF), (unsigned long)'h', "socketpair 转发内容正确");
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T_STR_OFF), 3UL, 0UL);
+    ck_ret(c, 3, "socketpair B 端写 3 字节");
+    (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T_DATA_OFF), 16UL, 0UL);
+    ck_ret(c, 3, "socketpair A 端读到 3 字节");
+
+    /* 关一端 → 对侧读 EOF、写 EPIPE */
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[1], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "关闭 socketpair B 端");
+    (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T_DATA_OFF), 16UL, 0UL);
+    ck_ret(c, 0, "对端关闭后 A 读得 EOF(0)");
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 3UL, 0UL);
+    ck_ret(c, -T_EPIPE, "对端关闭后 A 写回 -EPIPE");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "关闭 socketpair A 端");
+
+    /* 非阻塞空读 → -EAGAIN */
+    fresh(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)(T_SOCK_STREAM | T_SOCK_NONBLOCK), 0UL,
+               u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "socketpair NONBLOCK → 0");
+    u_get(T_DATA_OFF, fds, 8u);
+    (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T_DATA_OFF), 16UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "非阻塞 socketpair 空读 -EAGAIN");
+
+    /* dup 副本：关原 fd 不触发对侧 EOF */
+    fresh(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "socketpair → 0");
+    u_get(T_DATA_OFF, fds, 8u);
+    (void)call(c, T_NR_DUP, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+    d = (int32)c->ret;
+    ck(d >= 3 && d != fds[0] && d != fds[1], "socketpair dup → 新 fd");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "关闭 socketpair A 原 fd");
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T_STR_OFF), 2UL, 0UL);
+    ck_ret(c, 2, "B 端仍可写（A 的 dup 副本还活着）");
+    (void)call(c, T_NR_READ, (unsigned long)d, u_ptr(T_DATA_OFF), 8UL, 0UL);
+    ck_ret(c, 2, "dup 副本读到数据，未因原 fd 关闭而 EOF");
+
+    /* 参数拒绝分支 */
+    fresh(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_INET,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, -T_EAFNOSUPPORT, "socketpair 非 AF_UNIX -EAFNOSUPPORT");
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX, 99UL, 0UL,
+               u_ptr(T_DATA_OFF));
+    ck_ret(c, -T_EINVAL, "socketpair type >= MAX -EINVAL");
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX, 3UL, 0UL,
+               u_ptr(T_DATA_OFF));
+    ck_ret(c, -T_ESOCKTNOSUPPORT, "socketpair 未知 type -ESOCKTNOSUPPORT");
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 6UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, -T_EPROTONOSUPPORT, "socketpair proto!=0 -EPROTONOSUPPORT");
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "socketpair usv=NULL -EFAULT");
+
+    /* 资源耗尽：socketpair 一对要两条管道 + 两个 fd 槽。
+     * ① fd 槽全占满（8 个）→ 拿到第一条管道后 i0 就失败，回 -ENFILE；
+     * ② 只留一个 fd 槽（7 个已占）→ i1 失败，回 -ENFILE 并把 i0 还回去。 */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 10u;
+    g_read_rc = 0;
+    g_synth_any = 0;
+    u_put_str(T_PATH_OFF, "/f");
+    for(d = 0; d < 8; d++)
+    {
+        (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+        ck((int32)c->ret >= 3, "填充 fd 槽");
+    }
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, -T_ENFILE, "socketpair fd 槽全满 -ENFILE");
+
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 10u;
+    g_read_rc = 0;
+    g_synth_any = 0;
+    u_put_str(T_PATH_OFF, "/f");
+    for(d = 0; d < 7; d++)
+    {
+        (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+        ck((int32)c->ret >= 3, "填充 fd 槽(7)");
+    }
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, -T_ENFILE, "socketpair 只剩一个 fd 槽 -ENFILE");
+
+    /* 回写 sv[2] 越窗 → -EFAULT，且已占的管道/sp/fd 必须全部还回去 */
+    fresh(c);
+    g_to_budget = 0;
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT, "socketpair 回写 sv 越窗 -EFAULT");
+
+    /* ---- sendfile64：memfd → memfd ---- */
+    fresh(c);
+    u_put_str(T_PATH_OFF, "s");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    mfd = (int32)c->ret;
+    ck(mfd >= 3, "sendfile 源 memfd");
+    u_put_str(T_PATH_OFF, "d");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    out = (int32)c->ret;
+    ck(out >= 3 && out != mfd, "sendfile 目标 memfd");
+    memcpy(src, "abcdef", 6u);
+    u_put(T_DATA_OFF, src, 6u);
+    (void)call(c, T_NR_WRITE, (unsigned long)mfd, u_ptr(T_DATA_OFF), 6UL, 0UL);
+    ck_ret(c, 6, "源 memfd 写 6 字节");
+    (void)call(c, T_NR_LSEEK, (unsigned long)mfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "源 memfd 回到开头");
+    (void)call(c, T_NR_SENDFILE64, (unsigned long)out, (unsigned long)mfd,
+               0UL, 100UL);
+    ck_ret(c, 6, "sendfile memfd->memfd 搬 6 字节");
+    (void)call(c, T_NR_LSEEK, (unsigned long)out, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "目标 memfd 回到开头");
+    (void)call(c, T_NR_READ, (unsigned long)out, u_ptr(T_DATA_OFF), 16UL, 0UL);
+    ck_ret(c, 6, "读回 6 字节");
+    ck_u(u_get8(T_DATA_OFF), (unsigned long)'a', "sendfile 搬运内容正确");
+
+    /* 显式偏移路径：从源偏移 2 搬 3 字节，回写 *uoff = 5 */
+    (void)call(c, T_NR_LSEEK, (unsigned long)out, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "目标 memfd 再回到开头");
+    u_put64(T_TIME_OFF, 2ull);
+    (void)call(c, T_NR_SENDFILE64, (unsigned long)out, (unsigned long)mfd,
+               u_ptr(T_TIME_OFF), 3UL);
+    ck_ret(c, 3, "sendfile 显式偏移搬 3 字节");
+    ck_u((unsigned long)u_get64(T_TIME_OFF), 5UL, "显式偏移写回 2+3=5");
+
+    /* count=0 → 0 */
+    (void)call(c, T_NR_SENDFILE64, (unsigned long)out, (unsigned long)mfd,
+               0UL, 0UL);
+    ck_ret(c, 0, "sendfile count=0 → 0");
+
+    /* 坏 fd */
+    (void)call(c, T_NR_SENDFILE64, (unsigned long)out, 99UL, 0UL, 4UL);
+    ck_ret(c, -T_EBADF, "sendfile in 坏 fd -EBADF");
+    (void)call(c, T_NR_SENDFILE64, 99UL, (unsigned long)mfd, 0UL, 4UL);
+    ck_ret(c, -T_EBADF, "sendfile out 坏 fd -EBADF");
+
+    /* ---- sendfile64：memfd → pipe + 种类拒绝 + uoff 越窗 ---- */
+    fresh(c);
+    u_put_str(T_PATH_OFF, "m");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    mfd = (int32)c->ret;
+    u_put(T_DATA_OFF, src, 6u);
+    (void)call(c, T_NR_WRITE, (unsigned long)mfd, u_ptr(T_DATA_OFF), 6UL, 0UL);
+    ck_ret(c, 6, "源 memfd 写 6 字节");
+    (void)call(c, T_NR_LSEEK, (unsigned long)mfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "源 memfd 回开头");
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), (unsigned long)T_O_NONBLOCK, 0UL, 0UL);
+    ck_ret(c, 0, "建管道");
+    u_get(T_IOV_OFF, fds, 8u);
+    (void)call(c, T_NR_SENDFILE64, (unsigned long)fds[1], (unsigned long)mfd,
+               0UL, 100UL);
+    ck_ret(c, 6, "sendfile memfd->pipe 搬 6 字节");
+    (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T_DATA_OFF), 16UL, 0UL);
+    ck_ret(c, 6, "从管道读回 6 字节");
+    ck_u(u_get8(T_DATA_OFF), (unsigned long)'a', "memfd->pipe 内容正确");
+
+    /* in 是管道写端 → -EINVAL；out 是管道读端 → -EINVAL */
+    (void)call(c, T_NR_SENDFILE64, (unsigned long)mfd, (unsigned long)fds[1],
+               0UL, 4UL);
+    ck_ret(c, -T_EINVAL, "sendfile in 非文件(memfd/file) -EINVAL");
+    (void)call(c, T_NR_SENDFILE64, (unsigned long)fds[0], (unsigned long)mfd,
+               0UL, 4UL);
+    ck_ret(c, -T_EINVAL, "sendfile out 非 memfd/pipe_w -EINVAL");
+
+    /* uoff 指针越窗 → -EFAULT（还没搬任何字节；uoff 走 copy_from_user） */
+    g_from_budget = 0;
+    (void)call(c, T_NR_SENDFILE64, (unsigned long)mfd, (unsigned long)mfd,
+               u_ptr(T_TIME_OFF), 4UL);
+    g_from_budget = -1;
+    ck_ret(c, -T_EFAULT, "sendfile 读显式偏移越窗 -EFAULT");
+
+    /* ---- sendfile64：file → pipe（源读经由 VFS read_at） ---- */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 200u;
+    g_stat_mode = 0u;
+    g_read_rc = 0;
+    g_synth_any = 0;
+    g_file_len = 200u;
+    {
+        uint32 i;
+        for(i = 0u; i < g_file_len; i++)
+        {
+            g_file[i] = (uint8)(i & 0xFFu);
+        }
+    }
+    u_put_str(T_PATH_OFF, "/f");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "打开源文件");
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), (unsigned long)T_O_NONBLOCK, 0UL, 0UL);
+    ck_ret(c, 0, "建管道");
+    u_get(T_IOV_OFF, fds, 8u);
+    (void)call(c, T_NR_SENDFILE64, (unsigned long)fds[1], 3UL, 0UL, 100UL);
+    ck_ret(c, 100, "sendfile file->pipe 搬 100 字节");
+    (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T_DATA_OFF), 128UL, 0UL);
+    ck_ret(c, 100, "从管道读回 100 字节");
+    ck_u(u_get8(T_DATA_OFF), 0UL, "file->pipe 首字节为 0");
+
+    /* in_fd 落到标准流（0..2）：走 lx_std_slot 那条别名查找，控制台未重定向
+     * 时返回 -EBADF（不是崩溃）。 */
+    fresh(c);
+    u_put_str(T_PATH_OFF, "o");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    out = (int32)c->ret;
+    (void)call(c, T_NR_SENDFILE64, (unsigned long)out, 0UL, 0UL, 8UL);
+    ck_ret(c, -T_EBADF, "sendfile in_fd=0（标准流别名）→ -EBADF");
+
+    /* 源读失败（还没搬运任何字节）→ -EIO */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 10u;
+    u_put_str(T_PATH_OFF, "/ferr");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "打开待读文件");
+    u_put_str(T_PATH_OFF, "o2");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    out = (int32)c->ret;
+    g_read_rc = -1;
+    (void)call(c, T_NR_SENDFILE64, (unsigned long)out, 3UL, 0UL, 10UL);
+    g_read_rc = 0;
+    ck_ret(c, -T_EIO, "sendfile 源读失败 -EIO");
+
+    /* 已搬运若干字节后，回写 *uoff 越窗：Linux 语义是返回已搬运的量，
+     * 不是 -EFAULT（数据已经在目标端了）。 */
+    fresh(c);
+    u_put_str(T_PATH_OFF, "s2");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    mfd = (int32)c->ret;
+    u_put_str(T_PATH_OFF, "d2");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    out = (int32)c->ret;
+    u_put(T_DATA_OFF, src, 5u);
+    (void)call(c, T_NR_WRITE, (unsigned long)mfd, u_ptr(T_DATA_OFF), 5UL, 0UL);
+    ck_ret(c, 5, "uoff 部分用例源写 5 字节");
+    u_put64(T_TIME_OFF, 0ull);
+    g_to_budget = 0;      /* 让结尾写回 uoff 失败 */
+    (void)call(c, T_NR_SENDFILE64, (unsigned long)out, (unsigned long)mfd,
+               u_ptr(T_TIME_OFF), 100UL);
+    g_to_budget = -1;
+    ck_ret(c, 5, "已搬运后写回 uoff 越窗 → 返回已搬运量 5");
+
+    /* 目标管道无人读（读端已关）→ -EPIPE */
+    fresh(c);
+    u_put_str(T_PATH_OFF, "sp");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    mfd = (int32)c->ret;
+    u_put(T_DATA_OFF, src, 4u);
+    (void)call(c, T_NR_WRITE, (unsigned long)mfd, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "建管道(无读者)");
+    u_get(T_IOV_OFF, fds, 8u);
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "关闭管道读端");
+    (void)call(c, T_NR_SENDFILE64, (unsigned long)fds[1], (unsigned long)mfd,
+               0UL, 4UL);
+    ck_ret(c, -T_EPIPE, "sendfile 目标管道无读者 -EPIPE");
+
+    /* ---- statfs64 ---- */
+    fresh(c);
+    g_statfs_rc = 0;
+    g_statfs_bsize = 4096u;
+    g_statfs_blocks = 2048u;
+    g_statfs_type = 0x858458F6u;
+    g_statfs_namelen = 32u;
+    u_put_str(T_PATH_OFF, "/x");
+    (void)call(c, T_NR_STATFS64, u_ptr(T_PATH_OFF), u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "statfs64 正常 → 0");
+#if (T_ABI_ILP32 == 1)
+    /* ILP32：type@0 u32 / bsize@4 u32 / blocks@8 u64 / bfree@16 u64 /
+     * namelen@56 u32 / frsize@60 u32，共 84 字节。 */
+    ck_u(u_get32(T_DATA_OFF + 0u), 0x858458F6u, "statfs type");
+    ck_u(u_get32(T_DATA_OFF + 4u), 4096u, "statfs bsize");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 8u), 2048u, "statfs blocks");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 16u), 0u, "statfs bfree 如实 0");
+    ck_u(u_get32(T_DATA_OFF + 56u), 32u, "statfs namelen");
+    ck_u(u_get32(T_DATA_OFF + 60u), 4096u, "statfs frsize=bsize");
+#else
+    /* LP64：字段全 u64，type@0 / bsize@8 / blocks@16 / bfree@24 /
+     * namelen@64 / frsize@72，共 120 字节。 */
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 0u), 0x858458F6ul, "statfs type");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 8u), 4096ul, "statfs bsize");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 16u), 2048ul, "statfs blocks");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 24u), 0ul, "statfs bfree 如实 0");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 64u), 32ul, "statfs namelen");
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 72u), 4096ul, "statfs frsize=bsize");
+#endif
+    (void)call(c, T_NR_STATFS64, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "statfs64 ubuf=NULL -EFAULT");
+    (void)call(c, T_NR_STATFS64, 0UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "statfs64 path=NULL -EFAULT");
+    g_statfs_rc = -11;      /* ARKRTOS_VFS_EIO */
+    (void)call(c, T_NR_STATFS64, u_ptr(T_PATH_OFF), u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EIO, "statfs64 门面返错 -> -EIO");
+    g_statfs_rc = 0;
+
+    /* ---- fstatfs64：文件走自身路径；非文件用根 "/" ---- */
+    g_stat_rc = 0;
+    g_stat_size = 10u;
+    u_put_str(T_PATH_OFF, "/f2");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "打开文件用于 fstatfs64");
+    g_statfs_path[0] = 0;
+    (void)call(c, T_NR_FSTATFS64, 3UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "fstatfs64 文件 fd → 0");
+    ck(strcmp(g_statfs_path, "/f2") == 0, "fstatfs64 用文件自身路径");
+#if (T_ABI_ILP32 == 1)
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 8u), 2048u, "fstatfs64 blocks");
+#else
+    ck_u((unsigned long)u_get64(T_DATA_OFF + 16u), 2048ul, "fstatfs64 blocks");
+#endif
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), (unsigned long)T_O_NONBLOCK, 0UL, 0UL);
+    ck_ret(c, 0, "建管道");
+    u_get(T_IOV_OFF, fds, 8u);
+    g_statfs_path[0] = 0;
+    (void)call(c, T_NR_FSTATFS64, (unsigned long)fds[0], u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "fstatfs64 管道 fd → 0");
+    ck(strcmp(g_statfs_path, "/") == 0, "fstatfs64 非文件对象用根路径");
+    (void)call(c, T_NR_FSTATFS64, 99UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "fstatfs64 坏 fd -EBADF");
+    (void)call(c, T_NR_FSTATFS64, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "fstatfs64 ubuf=NULL -EFAULT");
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 /* 两档各一个读数：asm-generic 档读 "LINUX-ABI HOST OK"，ARM 档读
@@ -16197,6 +16633,7 @@ int main(void)
     t_t4(&c);
     t_t5(&c);
     t_t6(&c);
+    t_t6b(&c);
     t_compat_t2d(&c);
     t_flock(&c);
     t_sigsuspend(&c);

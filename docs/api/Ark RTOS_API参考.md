@@ -105,7 +105,7 @@
 - [kernelsrc/include/arkrtos_ushell_upcall.h](#kernelsrcincludearkrtos_ushell_upcallh)（5 项）
 - [kernelsrc/include/arkrtos_utest.h](#kernelsrcincludearkrtos_utesth)（22 项）
 - [kernelsrc/include/arkrtos_version.h](#kernelsrcincludearkrtos_versionh)（2 项）
-- [kernelsrc/include/arkrtos_vfs.h](#kernelsrcincludearkrtos_vfsh)（49 项）
+- [kernelsrc/include/arkrtos_vfs.h](#kernelsrcincludearkrtos_vfsh)（51 项）
 - [kernelsrc/port/arm/cortex-a7/arkrtos_a7_paging.c](#kernelsrcportarmcortex-a7arkrtos_a7_pagingc)（14 项）
 - [kernelsrc/port/arm/cortex-a7/arkrtos_a7_platform.c](#kernelsrcportarmcortex-a7arkrtos_a7_platformc)（9 项）
 - [kernelsrc/port/arm/cortex-a7/arkrtos_port.c](#kernelsrcportarmcortex-a7arkrtos_portc)（21 项）
@@ -13757,6 +13757,26 @@ int32 arkrtos_vfs_app_stat(const char *path, uint32 *size, uint32 *mode);
 **加上** S_I* 权限位——chmod 之后 stat 必须看得见，只回类型位
 会让 `ls -l` 把每个文件都印成 `----------`。
 > 说明：只要大小和类型的老调用方可以继续用它，按位与 S_IFMT 即可。
+
+### `typedef struct {`
+
+```c
+typedef struct {
+```
+
+**文件系统几何（statfs/fstatfs 用）。**
+> 说明：bfree 恒为 0：本层没有卷级空闲块会计，如实报 0 而不是编一个
+「空闲=总量」。blocks 由挂载后端容量按 bsize 归一得到，后端没有
+容量（be==NULL）时为 0。type 由文件系统名映射。
+
+### `int32 arkrtos_vfs_app_statfs(const char *path, arkrtos_vfs_space_t *ou`
+
+```c
+int32 arkrtos_vfs_app_statfs(const char *path, arkrtos_vfs_space_t *out);
+```
+
+**取 @p path 所在挂载的文件系统几何。**
+**返回**：0=成功；负值为 ark_vfs 错误码（路径不在任何挂载之下为 -ENOENT）。
 
 ### `typedef struct {`
 

@@ -198,6 +198,17 @@ int32 arkrtos_vfs_app_stat(const char *path, uint32 *size, uint32 *mode)
     return ARKRTOS_VFS_ENOSYS;
 }
 
+int32 arkrtos_vfs_app_statfs(const char *path, arkrtos_vfs_space_t *out)
+{
+    (void)path;
+    if (out != NULL)
+    {
+        out->bsize = 0u; out->blocks = 0u; out->bfree = 0u;
+        out->namelen = 0u; out->type = 0u;
+    }
+    return ARKRTOS_VFS_ENOSYS;
+}
+
 int32 arkrtos_vfs_app_stat_meta(const char *path, arkrtos_vfs_app_meta_t *out)
 {
     (void)path;
@@ -1124,6 +1135,63 @@ int32 arkrtos_vfs_app_stat(const char *path, uint32 *size, uint32 *mode)
     /* 类型位与权限位一起回：少了权限位，chmod 之后 stat 读不出变化，
      * `ls -l` 会把每个文件都印成 `----------`。 */
     if (mode != NULL) { *mode = (uint32)st.mode & (ARKRTOS_VFS_S_IFMT | ARKRTOS_VFS_S_PERM); }
+    return ARK_VFS_OK;
+}
+
+/* 文件系统名 -> f_type magic。只映射本机出现的几种，未知的按内存文件系统
+ * （TMPFS_MAGIC）兜底——比回一个随机数安全。 */
+static uint32 ark_p_fs_type_of(const char *name)
+{
+    static const struct { const char *n; uint32 m; } map[] = {
+        { "ramfs",    0x858458F6u },
+        { "littlefs", 0x0A8912F4u },
+        { "devfs",    0x1373u },
+        { "procfs",   0x9FA0u },
+    };
+    uint32 i;
+
+    for (i = 0u; i < (uint32)(sizeof(map) / sizeof(map[0])); i++)
+    {
+        const char *a = name;
+        const char *b = map[i].n;
+
+        while ((*a != '\0') && (*a == *b)) { a++; b++; }
+        if ((*a == '\0') && (*b == '\0')) { return map[i].m; }
+    }
+    return 0x01021994u;         /* TMPFS_MAGIC：内存文件系统兜底 */
+}
+
+int32 arkrtos_vfs_app_statfs(const char *path, arkrtos_vfs_space_t *out)
+{
+    struct ark_vfs_mnt *mnt = NULL;
+    uint32 bsize = 4096u;
+    uint32 total = 0u;
+    uint32 type  = 0x01021994u;
+    int32  rc;
+
+    if (out == NULL) { return ARK_E_INVAL; }
+    out->bsize = 0u; out->blocks = 0u; out->bfree = 0u;
+    out->namelen = 0u; out->type = 0u;
+    if ((g_vfs_ready == 0u) || (path == NULL) || (path[0] == '\0'))
+    {
+        return ARK_E_INVAL;
+    }
+    rc = ark_vfs_resolve(path, &mnt, NULL);
+    if (rc != ARK_VFS_OK) { return rc; }
+    if ((mnt != NULL) && (mnt->be != NULL))
+    {
+        total = mnt->be->size;
+        bsize = (mnt->be->erase_size > 512u) ? mnt->be->erase_size : 4096u;
+    }
+    if ((mnt != NULL) && (mnt->fs != NULL) && (mnt->fs->name != NULL))
+    {
+        type = ark_p_fs_type_of(mnt->fs->name);
+    }
+    out->bsize   = bsize;
+    out->blocks  = (bsize != 0u) ? (total / bsize) : 0u;
+    out->bfree   = 0u;          /* 无卷级空闲会计，如实 0（见头文件说明） */
+    out->namelen = (uint32)ARK_VFS_NAME_MAX;
+    out->type    = type;
     return ARK_VFS_OK;
 }
 

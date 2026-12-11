@@ -519,6 +519,11 @@ static void test_not_ready(void)
     CK_I(arkrtos_vfs_app_unlink("/tmp/f"), ARK_E_INVAL);
     CK_I(arkrtos_vfs_app_rename("/a", "/b"), ARK_E_INVAL);
     CK_I(arkrtos_vfs_app_truncate_path("/tmp/f", 0u), ARK_E_INVAL);
+    {
+        arkrtos_vfs_space_t sp;
+        CK_I(arkrtos_vfs_app_statfs("/tmp/x", &sp), ARK_E_INVAL);
+        CK_I(arkrtos_vfs_app_statfs("/tmp/x", NULL), ARK_E_INVAL);
+    }
 }
 
 /* ============================================================
@@ -643,6 +648,15 @@ static void test_mount_volume(void)
     CK_I(arkrtos_vfs_mount_info(2u, &mi), 0);
     CK(strcmp(mi.target, "/mnt/lfs") == 0);
     CK(strcmp(mi.fs, "lfs") == 0);
+    {
+        /* 持久卷 be != NULL：blocks 用后端真实容量算，bsize 取擦除块；
+         * "lfs" 不在类型映射表里 → 走 TMPFS 兜底。 */
+        arkrtos_vfs_space_t sp;
+        memset(&sp, 0, sizeof(sp));
+        CK_I(arkrtos_vfs_app_statfs("/mnt/lfs", &sp), 0);
+        CK_I(sp.type, 0x01021994u);
+        CK(sp.bsize != 0u);
+    }
 
     /* 第二个卷：arkrtos_fs 只有一个卷，直接 EXIST（早于块层） */
     CK_I(arkrtos_vfs_mount_volume("nor0", 1024u, 0u, "/mnt/lfs"), ARK_E_EXIST);
@@ -878,6 +892,79 @@ static void test_facade_io(void)
         /* 目录节点同样带 perm/uid/gid/mtime */
         CK_I(arkrtos_vfs_app_chmod("/tmp", 0750u), 0);
         CK_I(arkrtos_vfs_app_utimes("/tmp", 4321u), 0);
+    }
+}
+
+/* ============================================================
+ * 4b. 空间几何：arkrtos_vfs_app_statfs 门面
+ *     —— 覆盖后端 NULL / 非 NULL、各文件系统类型映射与失败通路。
+ * ============================================================ */
+static void test_app_statfs(void)
+{
+    arkrtos_vfs_space_t sp;
+    /* 仅用于触发类型映射分支：mount 只存指针，app_statfs 只读 name，
+     * 不调用任何驱动操作，因此带一个名字的空 fsdrv 就够。 */
+    static const ark_vfs_fsdrv_t fake_lfs  = { .name = "littlefs" };
+    static const ark_vfs_fsdrv_t fake_proc = { .name = "procfs" };
+    static const ark_vfs_fsdrv_t fake_dev  = { .name = "devfs" };
+    static const ark_vfs_fsdrv_t fake_ram  = { .name = "ramfs" };
+    /* 带真实后端的挂载：app_statfs 的 be != NULL 分支（blocks 用后端容量、
+     * bsize 取擦除块）只有这里会走到。open/close 留 NULL，mount 不碰它们。 */
+    static ark_vfs_backend_t fake_be = { .name = "blk0", .size = 8192u, .erase_size = 2048u };
+
+    env_reset();
+
+    /* 参数面：out/路径空一律 INVAL（不得假装成功） */
+    CK_I(arkrtos_vfs_app_statfs("/tmp", NULL), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_app_statfs(NULL, &sp), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_app_statfs("", &sp), ARK_E_INVAL);
+
+    /* 根挂载：ramfs 无后端（be==NULL）→ blocks=0；type 命中 ramfs 映射 */
+    memset(&sp, 0xFF, sizeof(sp));
+    CK_I(arkrtos_vfs_app_statfs("/", &sp), 0);
+    CK_I(sp.type, 0x858458F6u);
+    CK_I(sp.bsize, 4096u);
+    CK_I(sp.blocks, 0u);          /* 无卷级容量，如实 0 */
+    CK_I(sp.bfree, 0u);           /* 无空闲会计，如实 0 */
+    CK_I(sp.namelen, 32u);
+
+    /* devfs 映射分支：同样挂一个空驱动（不碰任何 IO） */
+    CK_I(ark_vfs_mount("x", "/devx", &fake_dev, NULL, 0u, NULL), ARK_VFS_OK);
+    memset(&sp, 0, sizeof(sp));
+    CK_I(arkrtos_vfs_app_statfs("/devx", &sp), 0);
+    CK_I(sp.type, 0x1373u);
+    CK_I(arkrtos_vfs_umount("/devx"), 0);
+
+    /* littlefs / procfs 映射分支：挂两个空驱动即可命中（不碰任何 IO） */
+    CK_I(ark_vfs_mount("x", "/lt", &fake_lfs, NULL, 0u, NULL), ARK_VFS_OK);
+    memset(&sp, 0, sizeof(sp));
+    CK_I(arkrtos_vfs_app_statfs("/lt", &sp), 0);
+    CK_I(sp.type, 0x0A8912F4u);
+    CK_I(arkrtos_vfs_umount("/lt"), 0);
+
+    CK_I(ark_vfs_mount("x", "/procx", &fake_proc, NULL, 0u, NULL), ARK_VFS_OK);
+    memset(&sp, 0, sizeof(sp));
+    CK_I(arkrtos_vfs_app_statfs("/procx", &sp), 0);
+    CK_I(sp.type, 0x9FA0u);
+    CK_I(arkrtos_vfs_umount("/procx"), 0);
+
+    /* 有后端：blocks 由容量/擦除块算出来，bsize 取擦除块大小 */
+    CK_I(ark_vfs_mount("blk0", "/vol", &fake_ram, &fake_be, 0u, NULL), ARK_VFS_OK);
+    memset(&sp, 0, sizeof(sp));
+    CK_I(arkrtos_vfs_app_statfs("/vol", &sp), 0);
+    CK_I(sp.type, 0x858458F6u);
+    CK_I(sp.bsize, 2048u);
+    CK_I(sp.blocks, 4u);          /* 8192 / 2048 */
+    CK_I(arkrtos_vfs_umount("/vol"), 0);
+
+    /* 路径过长：normalize 拒绝，resolve 的失败要如实透出 */
+    {
+        char longp[80];
+        uint32 i;
+        for (i = 0u; i < (uint32)sizeof(longp) - 1u; i++) { longp[i] = 'a'; }
+        longp[0] = '/';
+        longp[sizeof(longp) - 1u] = '\0';
+        CK_I(arkrtos_vfs_app_statfs(longp, &sp), ARK_E_NAMETOOLONG);
     }
 }
 
@@ -1243,6 +1330,7 @@ int main(void)
     test_mount_info();
     test_mount_volume();
     test_facade_io();
+    test_app_statfs();
     test_app_open();
     test_app_seek();
     test_app_dirs();

@@ -335,6 +335,23 @@ int32 arkrtos_vfs_app_close(int32 handle);
  * @note  只要大小和类型的老调用方可以继续用它，按位与 S_IFMT 即可。 */
 int32 arkrtos_vfs_app_stat(const char *path, uint32 *size, uint32 *mode);
 
+/** @brief 文件系统几何（statfs/fstatfs 用）。
+ * @note  bfree 恒为 0：本层没有卷级空闲块会计，如实报 0 而不是编一个
+ *        「空闲=总量」。blocks 由挂载后端容量按 bsize 归一得到，后端没有
+ *        容量（be==NULL）时为 0。type 由文件系统名映射。 */
+typedef struct
+{
+    uint32 bsize;       /**< 块大小            */
+    uint32 blocks;      /**< 卷内块总数        */
+    uint32 bfree;       /**< 空闲块数（恒 0）  */
+    uint32 namelen;     /**< 文件名最大长度    */
+    uint32 type;        /**< 文件系统 magic    */
+} arkrtos_vfs_space_t;
+
+/** @brief 取 @p path 所在挂载的文件系统几何。
+ * @return 0=成功；负值为 ark_vfs 错误码（路径不在任何挂载之下为 -ENOENT）。 */
+int32 arkrtos_vfs_app_statfs(const char *path, arkrtos_vfs_space_t *out);
+
 /**
 * @brief 一个路径的完整元数据，字段与 POSIX stat 对齐（缺 inode 与 atime）。
 * @note  mtime 的口径是「开机以来的秒数」，不是墙钟：本机没有 RTC 也没有
