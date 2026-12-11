@@ -20984,11 +20984,6 @@ static const lx_unsup_t s_lx_unsup[] =
     {  273u, -LX_EPERM  },   /* finit_module */
     {  294u, -LX_EPERM  },   /* kexec_file_load */
     {  443u, -LX_EPERM  },   /* quotactl_fd */
-    {    0u, -LX_ENOSYS },   /* io_setup */
-    {    1u, -LX_ENOSYS },   /* io_destroy */
-    {    2u, -LX_ENOSYS },   /* io_submit */
-    {    3u, -LX_ENOSYS },   /* io_cancel */
-    {    4u, -LX_ENOSYS },   /* io_getevents */
     {   18u, -LX_ENOSYS },   /* lookup_dcookie */
     {  116u, -LX_ENOSYS },   /* syslog */
     {  117u, -LX_ENOSYS },   /* ptrace */
@@ -21030,9 +21025,7 @@ static const lx_unsup_t s_lx_unsup[] =
     {  288u, -LX_ENOSYS },   /* pkey_mprotect */
     {  289u, -LX_ENOSYS },   /* pkey_alloc */
     {  290u, -LX_ENOSYS },   /* pkey_free */
-    {  292u, -LX_ENOSYS },   /* io_pgetevents */
     {  405u, -LX_ENOSYS },   /* clock_adjtime64 */
-    {  416u, -LX_ENOSYS },   /* io_pgetevents_time64 */
     {  418u, -LX_ENOSYS },   /* mq_timedsend_time64 */
     {  419u, -LX_ENOSYS },   /* mq_timedreceive_time64 */
     {  420u, -LX_ENOSYS },   /* semtimedop_time64 */
@@ -21816,6 +21809,525 @@ static int32 lx_vmsplice(void *p_ctx)
     return lx_pipe_sleep(p_ctx, me, pi, 1u, 0u);
 }
 
+/* ---------------------------------------- T9：POSIX AIO（0-4 / 292 / 416）
+ *
+ * 本层没有异步 I/O 引擎，也没有内核线程池。**如实做「提交即同步完成、完成
+ * 事件进队列、getevents 取走」这一条**：io_submit 当场把数据搬完（pread /
+ * pwrite / fsync / fdsync / noop / preadv / pwritev），把一条 io_event 压进
+ * 该上下文的环形队列；io_getevents 从队列里取走。没有「后台正在跑」的状态，
+ * 也就没有 io_cancel 能取消的东西 —— 真内核在无事可取消时同样回 -EINVAL。
+ *
+ * 明确不做、并且如实报错的：
+ *   - IOCB_CMD_POLL：要内核里的等待队列，与「提交即完成」模型冲突 → -EINVAL；
+ *   - IOCB_FLAG_RESFD：要往 eventfd 里写通知，本层 eventfd 没有内核侧入口
+ *     → -EINVAL（不是假装完成）。
+ * 真文件写一律 -EROFS（本层只读卷，写走映射写回，与 pwrite64 同口径）；
+ * 管道 / socket 上的 pread 回 -ESPIPE；目录回 -EISDIR。
+ *
+ * `struct iocb` 是**固定宽度**布局（u64/u32/u32/u16/s16/u32/u64/u64/s64/
+ * u64/u32/u32，共 64 字节），ILP32 与 LP64 一致；`struct io_event` 是 4 个
+ * 64 位格（32 字节），也一致。字段偏移这里硬编码，宿主 FORCE32/FORCE64
+ * 两档都断言过。
+ */
+#define LX_AIO_CTX_MAX      (2u)    /* 同时存在的 aio 上下文数 */
+#define LX_AIO_RING_MAX     (8u)    /* 每个上下文的完成事件环容量 */
+#define LX_AIO_CTX_COOKIE   (0x41524B41u)    /* 'ARKA'：aio_context_t 是 unsigned long，
+                                             * ILP32 上只有 32 位，cookie 不许超过 32 位 */
+
+/* struct iocb 字段偏移（uapi/linux/aio_abi.h，64 字节固定布局） */
+#define LX_IOCB_DATA        (0u)
+#define LX_IOCB_LIO         (16u)
+#define LX_IOCB_FILDES      (20u)
+#define LX_IOCB_BUF         (24u)
+#define LX_IOCB_NBYTES      (32u)
+#define LX_IOCB_OFFSET      (40u)
+#define LX_IOCB_FLAGS       (56u)
+#define LX_IOCB_BYTES       (64u)
+
+/* struct io_event：data / obj / res / res2，四个 64 位格 */
+#define LX_IOEV_DATA        (0u)
+#define LX_IOEV_OBJ         (8u)
+#define LX_IOEV_RES         (16u)
+#define LX_IOEV_RES2        (24u)
+#define LX_IOEV_BYTES       (32u)
+
+#define LX_IOCB_CMD_PREAD   (0)
+#define LX_IOCB_CMD_PWRITE  (1)
+#define LX_IOCB_CMD_FSYNC   (2)
+#define LX_IOCB_CMD_FDSYNC  (3)
+#define LX_IOCB_CMD_POLL    (5)
+#define LX_IOCB_CMD_NOOP    (6)
+#define LX_IOCB_CMD_PREADV  (7)
+#define LX_IOCB_CMD_PWRITEV (8)
+#define LX_IOCB_FLAG_RESFD  (1u)
+#define LX_IOCB_FLAG_IOPRIO (2u)
+
+typedef struct
+{
+    uint8                 used;
+    unsigned long long    cookie;
+    uint32                nr_events;
+    uint32                head;
+    uint32                tail;
+    uint32                count;
+    /* 环里每条事件就是 struct io_event 的原样 32 字节，取的时候整块拷给用户 */
+    uint8                 ring[LX_AIO_RING_MAX][LX_IOEV_BYTES];
+} lx_aio_ctx_t;
+
+static lx_aio_ctx_t s_aio[LX_AIO_CTX_MAX];
+
+static unsigned long long lx_aio_ld64(const uint8 *p)
+{
+    unsigned long long v = 0ull;
+    uint32 i;
+
+    for(i = 0u; i < 8u; i++)
+    {
+        v |= ((unsigned long long)p[i]) << (8u * i);
+    }
+    return v;
+}
+
+static uint32 lx_aio_ld32(const uint8 *p)
+{
+    uint32 v = 0u;
+    uint32 i;
+
+    for(i = 0u; i < 4u; i++)
+    {
+        v |= ((uint32)p[i]) << (8u * i);
+    }
+    return v;
+}
+
+static uint16 lx_aio_ld16(const uint8 *p)
+{
+    return (uint16)((uint16)p[0] | ((uint16)p[1] << 8));
+}
+
+static int32 lx_aio_find(unsigned long long cookie)
+{
+    uint32 i;
+
+    if(cookie == 0ull)
+    {
+        return -1;
+    }
+    for(i = 0u; i < LX_AIO_CTX_MAX; i++)
+    {
+        if((s_aio[i].used != 0u) && (s_aio[i].cookie == cookie))
+        {
+            return (int32)i;
+        }
+    }
+    return -1;
+}
+
+static void lx_aio_push(lx_aio_ctx_t *c, const uint8 *ev)
+{
+    uint32 k;
+
+    for(k = 0u; k < LX_IOEV_BYTES; k++)
+    {
+        c->ring[c->tail][k] = ev[k];
+    }
+    c->tail = (c->tail + 1u) % LX_AIO_RING_MAX;
+    c->count++;
+}
+
+/* 单段带偏移读写：返回字节数或负 errno。off 已由调用方保证非负。 */
+static long long lx_aio_rw(int32 idx, int32 wr, unsigned long ua,
+                           unsigned long long n, long long off)
+{
+    if(s_fd[idx].kind == LX_FD_MEMFD)
+    {
+        if(off > 0xFFFFFFFFll)
+        {
+            return 0;                       /* 越过 memfd 末尾：EOF */
+        }
+        if(wr != 0)
+        {
+            return (long long)lx_memfd_write_at(idx, ua, (uint32)n,
+                                               (uint32)off, 0u);
+        }
+        return (long long)lx_memfd_read_at(idx, ua, (uint32)n,
+                                          (uint32)off, 0u);
+    }
+    if(s_fd[idx].kind == LX_FD_DIR)
+    {
+        return -LX_EISDIR;
+    }
+    if(s_fd[idx].kind != LX_FD_FILE)
+    {
+        return -LX_ESPIPE;                  /* 管道 / socket 上没有 pread 语义 */
+    }
+    if(wr != 0)
+    {
+        return -LX_EROFS;                   /* 只读卷：写走映射写回 */
+    }
+    {
+        uint8  kbuf[LX_IO_CHUNK];
+        uint32 want = (uint32)n;
+        uint32 done = 0u;
+
+        while(done < want)
+        {
+            uint32 m = want - done;
+            uint32 got = 0u;
+
+            if(m > (uint32)LX_IO_CHUNK)
+            {
+                m = (uint32)LX_IO_CHUNK;
+            }
+            if((off + (long long)done) > 0xFFFFFFFFll)
+            {
+                break;
+            }
+            if(arkrtos_vfs_read_at(s_fd[idx].path, kbuf, m,
+                                   (uint32)(off + (long long)done),
+                                   &got) < 0)
+            {
+                return (done > 0u) ? (long long)done : -LX_EIO;
+            }
+            if(got == 0u)
+            {
+                break;
+            }
+            if(arkrtos_copy_to_user((void *)(unsigned long)(ua + done),
+                                    kbuf, got) != 0)
+            {
+                return (done > 0u) ? (long long)done : -LX_EFAULT;
+            }
+            done += got;
+            if(got < m)
+            {
+                break;
+            }
+        }
+        return (long long)done;
+    }
+}
+
+/* iovec 一段一段落到 lx_aio_rw 上。iovec 的元素宽跟**目标 ABI** 走
+ * （ILP32 每段 8 字节、LP64 每段 16 字节），与宿主 long 宽无关。 */
+static long long lx_aio_run_vec(int32 idx, int32 wr, unsigned long uvec,
+                                uint32 cnt, long long off)
+{
+    uint32             i;
+    unsigned long long done = 0ull;
+    uint32             pair = (LX_ABI_ILP32 == 1) ? 4u : 8u;
+
+    for(i = 0u; i < cnt; i++)
+    {
+        uint8              pb[16];
+        unsigned long long base = 0ull;
+        unsigned long long len  = 0ull;
+        long long          r;
+        uint32             k;
+
+        if(arkrtos_copy_from_user(
+               pb,
+               (const void *)(unsigned long)(uvec +
+                   ((unsigned long)i * 2ul * (unsigned long)pair)),
+               pair * 2u) != 0)
+        {
+            return (done > 0ull) ? (long long)done : -LX_EFAULT;
+        }
+        for(k = 0u; k < pair; k++)
+        {
+            base |= ((unsigned long long)pb[k]) << (8u * k);
+            len  |= ((unsigned long long)pb[pair + k]) << (8u * k);
+        }
+        if(len == 0ull)
+        {
+            continue;
+        }
+        if((len > 0x7FFFFFFFull) || ((done + len) > 0x7FFFFFFFull))
+        {
+            return (done > 0ull) ? (long long)done : -LX_EINVAL;
+        }
+        r = lx_aio_rw(idx, wr, (unsigned long)base, len,
+                      off + (long long)done);
+        if(r < 0)
+        {
+            return (done > 0ull) ? (long long)done : r;
+        }
+        done += (unsigned long long)r;
+        if((unsigned long long)r < len)
+        {
+            break;
+        }
+    }
+    return (long long)done;
+}
+
+/* 跑一条 iocb：返回字节数（>=0）或负 errno。 */
+static long long lx_aio_run(const uint8 *iocb)
+{
+    uint16             op  = lx_aio_ld16(iocb + LX_IOCB_LIO);
+    uint32             fd  = lx_aio_ld32(iocb + LX_IOCB_FILDES);
+    unsigned long long buf = lx_aio_ld64(iocb + LX_IOCB_BUF);
+    unsigned long long nb  = lx_aio_ld64(iocb + LX_IOCB_NBYTES);
+    long long          off = (long long)lx_aio_ld64(iocb + LX_IOCB_OFFSET);
+    uint32             fl  = lx_aio_ld32(iocb + LX_IOCB_FLAGS);
+    int32              idx;
+
+    if((fl & ~(LX_IOCB_FLAG_RESFD | LX_IOCB_FLAG_IOPRIO)) != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    if((fl & LX_IOCB_FLAG_RESFD) != 0u)
+    {
+        return -LX_EINVAL;          /* 见文件头：eventfd 通知不做，如实拒绝 */
+    }
+    if(op == LX_IOCB_CMD_NOOP)
+    {
+        return 0;
+    }
+    if((op == LX_IOCB_CMD_POLL) || (op > LX_IOCB_CMD_PWRITEV))
+    {
+        return -LX_EINVAL;
+    }
+    if(off < 0)
+    {
+        return -LX_EINVAL;
+    }
+    idx = lx_fd_find((int32)fd);
+    if(idx < 0)
+    {
+        return -LX_EBADF;
+    }
+    if((op == LX_IOCB_CMD_FSYNC) || (op == LX_IOCB_CMD_FDSYNC))
+    {
+        return 0;                   /* 只读卷上没有待刷数据 */
+    }
+    if((op != LX_IOCB_CMD_PREAD) && (op != LX_IOCB_CMD_PWRITE) &&
+       (op != LX_IOCB_CMD_PREADV) && (op != LX_IOCB_CMD_PWRITEV))
+    {
+        return -LX_EINVAL;
+    }
+    if(nb == 0ull)
+    {
+        return 0;
+    }
+    if(buf == 0ull)
+    {
+        return -LX_EFAULT;
+    }
+    if((op == LX_IOCB_CMD_PREADV) || (op == LX_IOCB_CMD_PWRITEV))
+    {
+        if(nb > (unsigned long long)LX_IOV_MAX)
+        {
+            return -LX_EINVAL;
+        }
+        return lx_aio_run_vec(idx, (op == LX_IOCB_CMD_PWRITEV),
+                              (unsigned long)buf, (uint32)nb, off);
+    }
+    if(nb > 0x7FFFFFFFull)
+    {
+        return -LX_EINVAL;
+    }
+    return lx_aio_rw(idx, (op == LX_IOCB_CMD_PWRITE), (unsigned long)buf,
+                     nb, off);
+}
+
+/* io_setup(nr_events, aio_context_t *ctx)：建一个上下文，回一个不透明的
+ * cookie。nr_events 就是环容量：超过本层能给的容量如实回 -EAGAIN（内核在
+ * 分不出资源时也是这个号），不悄悄按小容量建好却报告「已建 nr 条」。 */
+static int32 lx_io_setup(void *p_ctx)
+{
+    uint32             nr   = (uint32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long      uctx = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    unsigned long long cookie;
+    uint32             i;
+
+    if(nr == 0u)
+    {
+        return -LX_EINVAL;
+    }
+    if(nr > LX_AIO_RING_MAX)
+    {
+        return -LX_EAGAIN;
+    }
+    for(i = 0u; i < LX_AIO_CTX_MAX; i++)
+    {
+        if(s_aio[i].used == 0u)
+        {
+            break;
+        }
+    }
+    if(i >= LX_AIO_CTX_MAX)
+    {
+        return -LX_EAGAIN;
+    }
+    cookie = (unsigned long long)LX_AIO_CTX_COOKIE +
+             (unsigned long long)i;
+    s_aio[i].used      = 1u;
+    s_aio[i].cookie    = cookie;
+    s_aio[i].nr_events = nr;
+    s_aio[i].head      = 0u;
+    s_aio[i].tail      = 0u;
+    s_aio[i].count     = 0u;
+    if(arkrtos_copy_to_user((void *)(unsigned long)uctx, &cookie, 8u) != 0)
+    {
+        s_aio[i].used = 0u;
+        return -LX_EFAULT;
+    }
+    return 0;
+}
+
+static int32 lx_io_destroy(void *p_ctx)
+{
+    unsigned long long cookie = (unsigned long long)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    int32              ci     = lx_aio_find(cookie);
+
+    if(ci < 0)
+    {
+        return -LX_EINVAL;
+    }
+    s_aio[ci].used = 0u;
+    return 0;
+}
+
+static int32 lx_io_submit(void *p_ctx)
+{
+    unsigned long long cookie = (unsigned long long)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    int32              nr     = (int32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    unsigned long      uarr   = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    int32              ci     = lx_aio_find(cookie);
+    int32              i;
+    int32              submitted = 0;
+    uint32             psz = (LX_ABI_ILP32 == 1) ? 4u : 8u;
+
+    if(ci < 0)
+    {
+        return -LX_EINVAL;
+    }
+    if(nr < 0)
+    {
+        return -LX_EINVAL;
+    }
+    if(nr == 0)
+    {
+        return 0;
+    }
+    if(uarr == 0u)
+    {
+        return -LX_EFAULT;
+    }
+    for(i = 0; i < nr; i++)
+    {
+        uint8              pb[8];
+        unsigned long long iocbp = 0ull;
+        uint8              iocb[LX_IOCB_BYTES];
+        uint8              ev[LX_IOEV_BYTES];
+        long long          res;
+        uint32             k;
+
+        if(s_aio[ci].count >= LX_AIO_RING_MAX)
+        {
+            break;                      /* 环满：短提交（内核也是短提交） */
+        }
+        if(arkrtos_copy_from_user(
+               pb,
+               (const void *)(unsigned long)(uarr +
+                   ((unsigned long)i * (unsigned long)psz)),
+               psz) != 0)
+        {
+            return (submitted > 0) ? submitted : -LX_EFAULT;
+        }
+        for(k = 0u; k < psz; k++)
+        {
+            iocbp |= ((unsigned long long)pb[k]) << (8u * k);
+        }
+        if(iocbp == 0ull)
+        {
+            return (submitted > 0) ? submitted : -LX_EFAULT;
+        }
+        if(arkrtos_copy_from_user(iocb,
+                                  (const void *)(unsigned long)iocbp,
+                                  LX_IOCB_BYTES) != 0)
+        {
+            return (submitted > 0) ? submitted : -LX_EFAULT;
+        }
+        res = lx_aio_run(iocb);
+        lx_st_zero(ev, LX_IOEV_BYTES);
+        lx_st_put64(ev, LX_IOEV_DATA, lx_aio_ld64(iocb + LX_IOCB_DATA));
+        lx_st_put64(ev, LX_IOEV_OBJ, iocbp);
+        lx_st_put64(ev, LX_IOEV_RES, (unsigned long long)res);
+        /* res2 保持 0：本层没有「部分完成 + 次结果」的两段式返回 */
+        lx_aio_push(&s_aio[ci], ev);
+        submitted++;
+    }
+    return submitted;
+}
+
+/* io_cancel：本层所有 I/O 都在 submit 里做完了，没有在飞的东西可取消。
+ * 内核找不到可取消的 iocb 时回 -EINVAL，这里同样是 -EINVAL —— 不是不实现，
+ * 是确实没有可取消的对象。 */
+static int32 lx_io_cancel(void *p_ctx)
+{
+    unsigned long long cookie = (unsigned long long)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long      uiocb  = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    unsigned long      ures   = ARKRTOS_SVC_ARG(p_ctx, 2u);
+
+    if(lx_aio_find(cookie) < 0)
+    {
+        return -LX_EINVAL;
+    }
+    if((uiocb == 0u) || (ures == 0u))
+    {
+        return -LX_EFAULT;
+    }
+    return -LX_EINVAL;
+}
+
+/* io_getevents(ctx, min_nr, nr, events, timeout) / io_pgetevents(...+ usig)：
+ * 取走已完成的 io_event。本层的事件在 submit 时就全部就绪，所以**从不阻塞**
+ * ——timeout 与 usig 只做形状校验不做等待。可取的条数少于 min_nr 时如实
+ * 返回实际条数（真内核会睡到够数或超时；本层没有「稍后才有」的事件，
+ * 假装睡到超时就是假绿，见文档 §3.2）。 */
+static int32 lx_io_getevents(void *p_ctx)
+{
+    unsigned long long cookie = (unsigned long long)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    int32              min_nr = (int32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    int32              nr     = (int32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    unsigned long      uev    = ARKRTOS_SVC_ARG(p_ctx, 3u);
+    int32              ci     = lx_aio_find(cookie);
+    int32              got    = 0;
+
+    if(ci < 0)
+    {
+        return -LX_EINVAL;
+    }
+    if((min_nr < 0) || (nr < 0) || (min_nr > nr))
+    {
+        return -LX_EINVAL;
+    }
+    if(nr == 0)
+    {
+        return 0;
+    }
+    if(uev == 0u)
+    {
+        return -LX_EFAULT;
+    }
+    while((got < nr) && (s_aio[ci].count > 0u))
+    {
+        if(arkrtos_copy_to_user(
+               (void *)(unsigned long)(uev +
+                   ((unsigned long)got * LX_IOEV_BYTES)),
+               s_aio[ci].ring[s_aio[ci].head], LX_IOEV_BYTES) != 0)
+        {
+            return (got > 0) ? got : -LX_EFAULT;
+        }
+        s_aio[ci].head = (s_aio[ci].head + 1u) % LX_AIO_RING_MAX;
+        s_aio[ci].count--;
+        got++;
+    }
+    return got;
+}
+
 static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
 {
     int32 rc = 0;
@@ -21842,6 +22354,27 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         break;
     case LX_SYS_TEE:
         rc = lx_tee(p_svc_ctx);
+        break;
+    case LX_SYS_IO_SETUP:
+        rc = lx_io_setup(p_svc_ctx);
+        break;
+    case LX_SYS_IO_DESTROY:
+        rc = lx_io_destroy(p_svc_ctx);
+        break;
+    case LX_SYS_IO_SUBMIT:
+        rc = lx_io_submit(p_svc_ctx);
+        break;
+    case LX_SYS_IO_CANCEL:
+        rc = lx_io_cancel(p_svc_ctx);
+        break;
+    case LX_SYS_IO_GETEVENTS:
+        rc = lx_io_getevents(p_svc_ctx);
+        break;
+    case LX_SYS_IO_PGETEVENTS:
+        rc = lx_io_getevents(p_svc_ctx);
+        break;
+    case LX_SYS_IO_PGETEVENTS_TIME64:
+        rc = lx_io_getevents(p_svc_ctx);
         break;
     case LX_SYS_PERSONALITY:
         rc = lx_personality(p_svc_ctx);
@@ -23230,6 +23763,19 @@ void arkrtos_linux_abi_reset(void)
         s_xattr[i].path[0] = 0;
         s_xattr[i].name[0] = 0;
         s_xattr[i].vlen    = 0u;
+    }
+
+    /* aio 上下文是「不挂在 fd 上」的另一种对象池：换镜像时连 cookie 一起
+     * 作废（上一个程序的 aio_context_t 在新程序里只是一个无效数字，留着槽位
+     * 会让它撞上同一个 cookie 拿到别人的完成事件）。 */
+    for(i = 0u; i < (uint32)LX_AIO_CTX_MAX; i++)
+    {
+        s_aio[i].used      = 0u;
+        s_aio[i].cookie    = 0ull;
+        s_aio[i].nr_events = 0u;
+        s_aio[i].head      = 0u;
+        s_aio[i].tail      = 0u;
+        s_aio[i].count     = 0u;
     }
 
     s_heap_cur = 0u;
