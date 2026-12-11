@@ -3455,6 +3455,8 @@ static void t_compat_t1(t_ctx *c)
     ck_ret(c, -T_ESRCH, "getpriority 未知 who -ESRCH");
     (void)call(c, T_NR_SETPRIORITY, 0UL, 999UL, 0UL, 0UL);
     ck_ret(c, -T_ESRCH, "setpriority 未知 who -ESRCH");
+    (void)call(c, T_NR_SETPRIORITY, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "setpriority PRIO_PGRP -EINVAL");
 
     /* getgroups：返回值是**附加组个数**，0 是事实。list 一个字节都不写。 */
     (void)call(c, T_NR_GETGROUPS, 0UL, 0UL, 0UL, 0UL);
@@ -10471,13 +10473,19 @@ static void t_compat_t2f(t_ctx *c)
     /* ---------------- 表态表：四档 errno 各验一个 ---------------- */
     (void)call(c, T_NR_GETXATTR, u_ptr(T_PATH_OFF), u_ptr(T_DATA_OFF),
                u_ptr(T_DATA_OFF), 16UL);
-    ck_ret(c, -T_EOPNOTSUPP, "getxattr → -EOPNOTSUPP（无 xattr 的 fs 同义）");
+    ck_ret(c, -T_ENOENT, "getxattr 空路径 → -ENOENT（路径先解析）");
     (void)call(c, T_NR_MOUNT, 0UL, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL);
     ck_ret(c, -T_EPERM, "mount → -EPERM（特权/子系统）");
     (void)call(c, T_NR_REBOOT, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_EPERM, "reboot → -EPERM");
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    (void)call(c, T_NR_EPOLL_CREATE1, 0UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "epoll_create1 事件族档 → fd");
+    (void)call(c, T_NR_CLOSE, (unsigned long)(int32)c->ret, 0UL, 0UL, 0UL);
+#else
     (void)call(c, T_NR_EPOLL_CREATE1, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_ENOSYS, "epoll_create1 → -ENOSYS（子系统整块不存在）");
+#endif
     (void)call(c, 9999UL, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_ENOSYS, "表里没有的号仍是 -ENOSYS");
 }
@@ -13561,6 +13569,2110 @@ static void t_sig_extra(t_ctx *c)
     arkrtos_current_task_id = 7;
 }
 
+/* ================================================================ T3 事件族
+ * （SELECT 档）：eventfd / timerfd / signalfd / inotify / epoll。全部复用
+ * lx_sel_* 就绪判定与「置 armed + 重放 + 时间片」阻塞，所以只在 SELECT 档
+ * 编进来；其它档这些号走 default 的 -ENOSYS（已在 t_compat_t2f 验过）。 */
+#define T_NR_EVENTFD2          (19u)
+#define T_NR_EPOLL_CTL         (21u)
+#define T_NR_EPOLL_PWAIT       (22u)
+#define T_NR_EPOLL_PWAIT2      (441u)
+#define T_NR_INOTIFY_INIT1     (26u)
+#define T_NR_INOTIFY_ADD_WATCH (27u)
+#define T_NR_INOTIFY_RM_WATCH  (28u)
+#define T_NR_SIGNALFD4         (74u)
+#define T_NR_TIMERFD_CREATE    (85u)
+#define T_NR_TIMERFD_SETTIME   (86u)
+#define T_NR_TIMERFD_GETTIME   (87u)
+#define T_EFD_SEMAPHORE        (1u)
+#define T_EFD_NONBLOCK         (0x800u)
+#define T_TFD_NONBLOCK         (0x800u)
+#define T_IN_NONBLOCK          (0x800u)
+#define T_SFD_NONBLOCK         (0x800u)
+#define T_EPOLL_CTL_ADD        (1u)
+#define T_EPOLL_CTL_DEL        (2u)
+#define T_EPOLL_CTL_MOD        (3u)
+#define T_EPOLLIN              (0x001u)
+#define T_EPOLLOUT             (0x004u)
+#define T_SFD_BYTES            (128u)
+/* 用户内存偏移：都在 0x2800..0x2E00 之间，避开既有夹具。 */
+#define T_OBJ_OFF              (0x2800u)   /* eventfd 计数 / 通用 8 字节 */
+#define T_OBJ2_OFF             (0x2820u)   /* 8 字节信号掩码 */
+#define T_TMS_OFF              (0x2860u)   /* itimerspec[16]（ILP32 native） */
+#define T_TMS2_OFF             (0x28A0u)   /* gettime 回读 */
+#define T_EPIN_OFF             (0x2900u)   /* 单个 epoll_event(12) */
+#define T_EPOUT_OFF            (0x2940u)   /* 结果数组（最多 8*12） */
+#define T_SFD_OFF              (0x2D40u)   /* signalfd_siginfo(128) */
+#define T_MEM_OFF              (0x40000u)  /* memfd 数据 4 KB */
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+static void t_events(t_ctx *c)
+{
+    uint32 saved_ms = g_ms;
+    int32  efd;
+    int32  efd2;
+    int32  tfd;
+    int32  sfd;
+    int32  ino;
+    int32  ep;
+    int32  efdn;
+
+    fresh(c);
+    g_restart_rc  = -1;
+    g_block_calls = 0;
+
+    /* ---------------- eventfd ---------------- */
+    (void)call(c, T_NR_EVENTFD2, 5UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "eventfd2(5) 落 fd");
+    efd = (int32)c->ret;
+    (void)call(c, T_NR_EVENTFD2, 0UL, 0x10UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "eventfd2 未知 flag → -EINVAL");
+
+    u_put64(T_OBJ_OFF, 7ull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efd, u_ptr(T_OBJ_OFF), 8UL, 0UL);
+    ck_ret(c, 8, "eventfd 写 7 → 8 字节");
+    (void)call(c, T_NR_WRITE, (unsigned long)efd, u_ptr(T_OBJ_OFF), 4UL, 0UL);
+    ck_ret(c, -T_EINVAL, "eventfd 写短于 8 → -EINVAL");
+    (void)call(c, T_NR_READ, (unsigned long)efd, u_ptr(T_OBJ_OFF), 4UL, 0UL);
+    ck_ret(c, -T_EINVAL, "eventfd 读短于 8 → -EINVAL");
+    (void)call(c, T_NR_READ, (unsigned long)efd, u_ptr(T_DATA_OFF), 8UL, 0UL);
+    ck_ret(c, 8, "eventfd 读 → 8 字节");
+    ck_u((unsigned long)u_get64(T_DATA_OFF), 12UL, "eventfd 计数 = 5+7");
+    /* 读走即清零：再写 1 后读到的是 1 而不是 13 */
+    u_put64(T_OBJ_OFF, 1ull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efd, u_ptr(T_OBJ_OFF), 8UL, 0UL);
+    (void)call(c, T_NR_READ, (unsigned long)efd, u_ptr(T_DATA_OFF), 8UL, 0UL);
+    ck_ret(c, 8, "读清零后再写 1 → 读 8");
+    ck_u((unsigned long)u_get64(T_DATA_OFF), 1UL, "读后计数已清零（1 而非 13）");
+    /* 计数为 0 的阻塞读：本内核靠端口重放，宿主桩恒 -1 → 如实回 -EAGAIN */
+    (void)call(c, T_NR_READ, (unsigned long)efd, u_ptr(T_DATA_OFF), 8UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "空 eventfd 阻塞读（无重放端口）→ -EAGAIN");
+
+    /* SEMAPHORE + NONBLOCK：每次读 1，3 次后空 -EAGAIN */
+    (void)call(c, T_NR_EVENTFD2, 3UL,
+               (unsigned long)(T_EFD_SEMAPHORE | T_EFD_NONBLOCK), 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "eventfd2 SEMAPHORE 落 fd");
+    efdn = (int32)c->ret;
+    (void)call(c, T_NR_READ, (unsigned long)efdn, u_ptr(T_DATA_OFF), 8UL, 0UL);
+    ck_ret(c, 8, "sem 读 1");
+    ck_u((unsigned long)u_get64(T_DATA_OFF), 1UL, "sem 计数 3→读 1");
+    (void)call(c, T_NR_READ, (unsigned long)efdn, u_ptr(T_DATA_OFF), 8UL, 0UL);
+    (void)call(c, T_NR_READ, (unsigned long)efdn, u_ptr(T_DATA_OFF), 8UL, 0UL);
+    ck_ret(c, 8, "sem 第 3 次读");
+    (void)call(c, T_NR_READ, (unsigned long)efdn, u_ptr(T_DATA_OFF), 8UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "sem 耗尽 → -EAGAIN");
+
+    /* 计数顶到 64 位上限：非阻塞再加立刻 -EAGAIN；同一个满计数在 select 的
+     * 写集里也必须报「不可写」——这是唯一能把计数写满的路径。 */
+    (void)call(c, T_NR_EVENTFD2, 0UL, (unsigned long)T_EFD_NONBLOCK, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "eventfd2 满计数用例落 fd");
+    efdn = (int32)c->ret;
+    u_put64(T_OBJ_OFF, 0xFFFFFFFFFFFFFFFEull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efdn, u_ptr(T_OBJ_OFF), 8UL, 0UL);
+    ck_ret(c, 8, "eventfd 写近上限 → 8 字节");
+    u_put64(T_OBJ_OFF, 1ull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efdn, u_ptr(T_OBJ_OFF), 8UL, 0UL);
+    ck_ret(c, 8, "eventfd 补 1 到顶 → 8 字节");
+    u_put64(T_OBJ_OFF, 1ull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efdn, u_ptr(T_OBJ_OFF), 8UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "eventfd 满计数再加（非阻塞）→ -EAGAIN");
+    u_put32(T_TMS2_OFF + 0u, 0u);
+    u_put32(T_TMS2_OFF + 4u, 0u);
+    u_put32(T_OBJ2_OFF + 0u, (uint32)(1UL << (uint32)efdn));
+    (void)call6(c, T_NR_PSELECT6, (unsigned long)(efdn + 1), 0UL,
+                u_ptr(T_OBJ2_OFF), 0UL, u_ptr(T_TMS2_OFF), 0UL);
+    ck_ret(c, 0, "满计数 eventfd 在写集里不可写 → 0");
+
+    /* ---------------- timerfd ---------------- */
+    (void)call(c, T_NR_TIMERFD_CREATE, 9UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "timerfd_create 未知 clockid → -EINVAL");
+    (void)call(c, T_NR_TIMERFD_CREATE, 1UL, (unsigned long)T_TFD_NONBLOCK,
+               0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "timerfd_create MONOTONIC 落 fd");
+    tfd = (int32)c->ret;
+    (void)call(c, T_NR_TIMERFD_CREATE, 1UL, 0x80UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "timerfd_create 未知 flag bit7 → -EINVAL");
+
+    g_ms = 1000u;
+    /* interval 100ms，value 5ms */
+    u_put32(T_TMS_OFF + 0u, 0u);
+    u_put32(T_TMS_OFF + 4u, 100000000u);
+    u_put32(T_TMS_OFF + 8u, 0u);
+    u_put32(T_TMS_OFF + 12u, 5000000u);
+    (void)call(c, T_NR_TIMERFD_SETTIME, (unsigned long)tfd, 0UL,
+               u_ptr(T_TMS_OFF), 0UL);
+    ck_ret(c, 0, "timerfd_settime → 0");
+    (void)call(c, T_NR_TIMERFD_GETTIME, (unsigned long)tfd,
+               u_ptr(T_TMS2_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "timerfd_gettime → 0");
+    ck_u((unsigned long)u_get32(T_TMS2_OFF + 4u), 100000000UL,
+         "timerfd interval nsec = 100ms");
+    ck_u((unsigned long)u_get32(T_TMS2_OFF + 12u), 5000000UL,
+         "timerfd value nsec = 5ms（未到期）");
+    (void)call(c, T_NR_READ, (unsigned long)tfd, u_ptr(T_OBJ_OFF), 8UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "timerfd 未到期 → -EAGAIN");
+    g_ms = 1006u;
+    (void)call(c, T_NR_READ, (unsigned long)tfd, u_ptr(T_OBJ_OFF), 8UL, 0UL);
+    ck_ret(c, 8, "timerfd 到期读 → 8 字节");
+    ck_u((unsigned long)u_get64(T_OBJ_OFF), 1UL, "timerfd 到期次数 = 1");
+    g_ms = 1256u;
+    (void)call(c, T_NR_READ, (unsigned long)tfd, u_ptr(T_OBJ_OFF), 8UL, 0UL);
+    ck_ret(c, 8, "timerfd 第二次读");
+    ck_u((unsigned long)u_get64(T_OBJ_OFF), 2UL, "timerfd 期间又到期 2 次");
+    (void)call(c, T_NR_TIMERFD_SETTIME, (unsigned long)efd, 0UL,
+               u_ptr(T_TMS_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "timerfd_settime 对非 timerfd → -EINVAL");
+    (void)call(c, T_NR_TIMERFD_GETTIME, (unsigned long)efd,
+               u_ptr(T_TMS2_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "timerfd_gettime 对非 timerfd → -EINVAL");
+
+    /* ---------------- signalfd ---------------- */
+    /* 先屏蔽 SIGUSR1(10)（bit9=0x200），使 pending 可读可留 */
+    u_put32(T_SET_OFF, 0x200u);
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T_SET_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "屏蔽 SIGUSR1");
+    u_put32(T_OBJ2_OFF, 0x200u);
+    u_put32(T_OBJ2_OFF + 4u, 0u);
+    (void)call(c, T_NR_SIGNALFD4, (unsigned long)-1, u_ptr(T_OBJ2_OFF),
+               (unsigned long)T_SIGSET_BYTES, (unsigned long)T_SFD_NONBLOCK);
+    ck(c->ret_written && ((int32)c->ret >= 3), "signalfd4 → fd");
+    sfd = (int32)c->ret;
+    (void)call(c, T_NR_READ, (unsigned long)sfd, u_ptr(T_SFD_OFF),
+               (unsigned long)T_SFD_BYTES, 0UL);
+    ck_ret(c, -T_EAGAIN, "signalfd 无信号 → -EAGAIN");
+    (void)call(c, T_NR_READ, (unsigned long)sfd, u_ptr(T_SFD_OFF), 100UL, 0UL);
+    ck_ret(c, -T_EINVAL, "signalfd 读短于 128 → -EINVAL");
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    ck_ret(c, 0, "kill 自己 SIGUSR1");
+    (void)call(c, T_NR_READ, (unsigned long)sfd, u_ptr(T_SFD_OFF),
+               (unsigned long)T_SFD_BYTES, 0UL);
+    ck_ret(c, (int32)T_SFD_BYTES, "signalfd 读走 SIGUSR1");
+    ck_u((unsigned long)u_get32(T_SFD_OFF), 10UL, "signalfd_siginfo signo = 10");
+    (void)call(c, T_NR_SIGNALFD4, (unsigned long)sfd, u_ptr(T_OBJ2_OFF),
+               7UL, 0UL);
+    ck_ret(c, -T_EINVAL, "signalfd4 改 mask 时 setsz != 8 → -EINVAL");
+    (void)call(c, T_NR_SIGNALFD4, (unsigned long)sfd, u_ptr(T_OBJ2_OFF),
+               (unsigned long)T_SIGSET_BYTES, 0UL);
+    ck_ret(c, sfd, "signalfd4 改 mask 返回同 fd");
+
+    /* ---------------- inotify ---------------- */
+    (void)call(c, T_NR_INOTIFY_INIT1, (unsigned long)T_IN_NONBLOCK, 0UL,
+               0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "inotify_init1 → fd");
+    ino = (int32)c->ret;
+    g_stat_rc = 0;
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_INOTIFY_ADD_WATCH, (unsigned long)ino,
+               u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 1, "add_watch /a.txt → wd 1");
+    u_put_str(T_PATH_OFF, "/b.txt");
+    (void)call(c, T_NR_INOTIFY_ADD_WATCH, (unsigned long)ino,
+               u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 2, "add_watch /b.txt → wd 2");
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_INOTIFY_ADD_WATCH, (unsigned long)ino,
+               u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 1, "add_watch 复用 /a.txt → wd 1");
+    (void)call(c, T_NR_INOTIFY_RM_WATCH, (unsigned long)ino, 2UL, 0UL, 0UL);
+    ck_ret(c, 0, "rm_watch 2 → 0");
+    (void)call(c, T_NR_INOTIFY_RM_WATCH, (unsigned long)ino, 2UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "rm_watch 已删项 → -EINVAL");
+    (void)call(c, T_NR_READ, (unsigned long)ino, u_ptr(T_OBJ_OFF), 16UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "inotify 无事件 → -EAGAIN");
+    g_stat_rc = -1;
+    u_put_str(T_PATH_OFF, "/c.txt");
+    (void)call(c, T_NR_INOTIFY_ADD_WATCH, (unsigned long)ino,
+               u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "add_watch 不存在路径 → -ENOENT");
+    g_stat_rc = 0;
+
+    /* ---------------- epoll ---------------- */
+    fresh(c);
+    g_restart_rc  = -1;
+    g_block_calls = 0;
+    (void)call(c, T_NR_EPOLL_CREATE1, 0UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "epoll_create1 → fd");
+    ep = (int32)c->ret;
+    (void)call(c, T_NR_EVENTFD2, 0UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "epoll 用的 eventfd → fd");
+    efd2 = (int32)c->ret;
+    u_put32(T_EPIN_OFF + 0u, T_EPOLLIN);
+    u_put64(T_EPIN_OFF + 4u, 0x55667788ull);
+    (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep,
+               (unsigned long)T_EPOLL_CTL_ADD, (unsigned long)efd2,
+               u_ptr(T_EPIN_OFF));
+    ck_ret(c, 0, "epoll_ctl ADD → 0");
+    (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep,
+               (unsigned long)T_EPOLL_CTL_ADD, (unsigned long)efd2,
+               u_ptr(T_EPIN_OFF));
+    ck_ret(c, -T_EEXIST, "epoll_ctl 重复 ADD → -EEXIST");
+    (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep,
+               (unsigned long)T_EPOLL_CTL_MOD, (unsigned long)efd2,
+               u_ptr(T_EPIN_OFF));
+    ck_ret(c, 0, "epoll_ctl MOD → 0");
+    (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep,
+               (unsigned long)T_EPOLL_CTL_DEL, (unsigned long)ep, 0UL);
+    ck_ret(c, -T_EINVAL, "epoll_ctl fd==epfd → -EINVAL");
+    (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep,
+               (unsigned long)T_EPOLL_CTL_DEL, (unsigned long)efd2, 0UL);
+    ck_ret(c, 0, "epoll_ctl DEL → 0");
+    (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep,
+               (unsigned long)T_EPOLL_CTL_DEL, (unsigned long)efd2, 0UL);
+    ck_ret(c, -T_ENOENT, "epoll_ctl DEL 缺项 → -ENOENT");
+
+    /* 重新挂上，测就绪与超时 */
+    (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep,
+               (unsigned long)T_EPOLL_CTL_ADD, (unsigned long)efd2,
+               u_ptr(T_EPIN_OFF));
+    ck_ret(c, 0, "重新 ADD eventfd");
+    (void)call(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, u_ptr(T_EPOUT_OFF),
+               4UL, 0UL);
+    ck_ret(c, 0, "epoll_pwait 超时 0 无事件 → 0");
+    u_put32(T_TMS_OFF + 0u, 0u);
+    u_put32(T_TMS_OFF + 4u, 0u);
+    (void)call5(c, T_NR_EPOLL_PWAIT2, (unsigned long)ep, u_ptr(T_EPOUT_OFF),
+                4UL, u_ptr(T_TMS_OFF), 0UL);
+    ck_ret(c, 0, "epoll_pwait2 timespec 0 无事件 → 0");
+    (void)call5(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, u_ptr(T_EPOUT_OFF),
+                4UL, 0UL, (unsigned long)T_OBJ_OFF);
+    ck_ret(c, -T_ENOSYS, "epoll_pwait sigmask != 0 → -ENOSYS");
+    (void)call(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, u_ptr(T_EPOUT_OFF),
+               0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "epoll_pwait maxev 0 → -EINVAL");
+
+    u_put64(T_OBJ_OFF, 1ull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efd2, u_ptr(T_OBJ_OFF), 8UL, 0UL);
+    ck_ret(c, 8, "向被监视 eventfd 写 1");
+    (void)call(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, u_ptr(T_EPOUT_OFF),
+               4UL, 0UL);
+    ck_ret(c, 1, "epoll_pwait 就绪 → 1");
+    ck_u((unsigned long)u_get32(T_EPOUT_OFF + 0u), T_EPOLLIN, "事件 = EPOLLIN");
+    ck_u((unsigned long)u_get64(T_EPOUT_OFF + 4u), 0x55667788UL,
+         "epoll data 原样回填");
+
+    /* 阻塞重放：清空 eventfd 计数、清 watch，再挂一个 count=0 的 */
+    (void)call(c, T_NR_READ, (unsigned long)efd2, u_ptr(T_DATA_OFF), 8UL, 0UL);
+    (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep,
+               (unsigned long)T_EPOLL_CTL_DEL, (unsigned long)efd2, 0UL);
+    (void)call(c, T_NR_EVENTFD2, 0UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "阻塞测试 eventfd → fd");
+    efdn = (int32)c->ret;
+    (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep,
+               (unsigned long)T_EPOLL_CTL_ADD, (unsigned long)efdn,
+               u_ptr(T_EPIN_OFF));
+    ck_ret(c, 0, "挂 count=0 的 eventfd");
+    g_restart_rc  = 0;
+    g_block_calls = 0;
+    (void)call(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, u_ptr(T_EPOUT_OFF),
+               4UL, (unsigned long)-1);
+    ck_pending(c, "epoll_pwait 阻塞 → 登记重放");
+    ck_u((unsigned long)g_block_calls, 1UL, "epoll_pwait 阻塞睡一个时间片");
+
+    g_ms          = saved_ms;
+    g_restart_rc  = -1;
+    g_block_calls = 0;
+}
+#endif /* ARKRTOS_USE_LINUX_SELECT == 1 */
+
+/* ================================================================= T4 常开
+ * xattr / memfd / pidfd / process_vm / mremap / itimer / POSIX 定时器。这些
+ * 在 ABI 层内常开（不依赖 SELECT），所以所有非 ARM 档都跑这一组。 */
+#define T_NR_SETXATTR          (5u)
+#define T_NR_FSETXATTR         (7u)
+#define T_NR_GETXATTR2         (8u)
+#define T_NR_FGETXATTR         (10u)
+#define T_NR_LISTXATTR         (11u)
+#define T_NR_FLISTXATTR        (13u)
+#define T_NR_REMOVEXATTR       (14u)
+#define T_NR_FREMOVEXATTR      (16u)
+#define T_NR_GETITIMER         (102u)
+#define T_NR_SETITIMER         (103u)
+#define T_NR_TIMER_CREATE      (107u)
+#define T_NR_TIMER_GETTIME     (108u)
+#define T_NR_TIMER_GETOVERRUN  (109u)
+#define T_NR_TIMER_SETTIME     (110u)
+#define T_NR_TIMER_DELETE      (111u)
+#define T_NR_MREMAP            (216u)
+#define T_NR_PROCESS_VM_READV  (270u)
+#define T_NR_PROCESS_VM_WRITEV (271u)
+#define T_NR_MEMFD_CREATE      (279u)
+#define T_NR_PIDFD_SEND_SIGNAL (424u)
+#define T_NR_PIDFD_OPEN        (434u)
+#define T_NR_PIDFD_GETFD       (438u)
+#define T_ENODATA              (61)
+#define T_XATTR_CREATE         (1u)
+#define T_XATTR_REPLACE        (2u)
+#define T_MREMAP_MAYMOVE       (1u)
+#define T_MREMAP_FIXED         (2u)
+#define T_XNAM_OFF             (0x2B00u)
+#define T_XVAL_OFF             (0x2B40u)
+#define T_XLST_OFF             (0x2B80u)
+#define T_SEV_OFF              (0x2BC0u)   /* sigevent(12) */
+#define T_TID_OFF              (0x2C00u)   /* timer_t */
+#define T_IOVL_OFF             (0x2C40u)   /* iovec[2] 本地 */
+#define T_IOVR_OFF             (0x2C80u)   /* iovec[2] 远端 */
+
+static void iov_put(uint32 off, unsigned long base, uint32 len)
+{
+    u_put32(off + 0u, (uint32)base);
+    u_put32(off + 4u, len);
+}
+
+static void t_t4(t_ctx *c)
+{
+    uint32 saved_ms = g_ms;
+    int32  mfd;
+    int32  pfd;
+    unsigned long olda = 0UL;
+
+    (void)olda;
+
+    /* ---------------- xattr（路径族） ---------------- */
+    fresh(c);
+    g_restart_rc  = -1;
+    g_block_calls = 0;
+    g_stat_rc = 0;
+    u_put_str(T_PATH_OFF, "/x/f.txt");
+    u_put_str(T_XNAM_OFF, "user.k");
+    u_put_str(T_XVAL_OFF, "hello");
+    (void)call5(c, T_NR_SETXATTR, u_ptr(T_PATH_OFF), u_ptr(T_XNAM_OFF),
+                u_ptr(T_XVAL_OFF), 5UL, 0UL);
+    ck_ret(c, 0, "setxattr user.k=hello → 0");
+    (void)call5(c, T_NR_GETXATTR2, u_ptr(T_PATH_OFF), u_ptr(T_XNAM_OFF),
+                u_ptr(T_DATA_OFF), 5UL, 0UL);
+    ck_ret(c, 5, "getxattr → 5 字节");
+    ck(u_get32(T_DATA_OFF) == 0x6C6C6568u, "getxattr 内容 = hell");
+    (void)call5(c, T_NR_GETXATTR2, u_ptr(T_PATH_OFF), u_ptr(T_XNAM_OFF),
+                u_ptr(T_DATA_OFF), 3UL, 0UL);
+    ck_ret(c, -T_ERANGE, "getxattr 缓冲不足 → -ERANGE");
+    u_put_str(T_XNAM_OFF, "user.nope");
+    (void)call5(c, T_NR_GETXATTR2, u_ptr(T_PATH_OFF), u_ptr(T_XNAM_OFF),
+                u_ptr(T_DATA_OFF), 5UL, 0UL);
+    ck_ret(c, -T_ENODATA, "getxattr 不存在名字 → -ENODATA");
+    u_put_str(T_XNAM_OFF, "user.k");
+    (void)call(c, T_NR_LISTXATTR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "listxattr 探测总量 = len(user.k)+1");
+    (void)call(c, T_NR_LISTXATTR, u_ptr(T_PATH_OFF), u_ptr(T_XLST_OFF), 7UL, 0UL);
+    ck_ret(c, 7, "listxattr 写列表 → 7");
+    ck(u_get32(T_XLST_OFF) == 0x72657375u, "listxattr 首名 = user");
+    (void)call5(c, T_NR_SETXATTR, u_ptr(T_PATH_OFF), u_ptr(T_XNAM_OFF),
+                u_ptr(T_XVAL_OFF), 5UL, (unsigned long)T_XATTR_CREATE);
+    ck_ret(c, -T_EEXIST, "setxattr CREATE 已存在 → -EEXIST");
+    u_put_str(T_XNAM_OFF, "user.absent");
+    (void)call5(c, T_NR_SETXATTR, u_ptr(T_PATH_OFF), u_ptr(T_XNAM_OFF),
+                u_ptr(T_XVAL_OFF), 5UL, (unsigned long)T_XATTR_REPLACE);
+    ck_ret(c, -T_ENODATA, "setxattr REPLACE 不存在 → -ENODATA");
+    (void)call5(c, T_NR_SETXATTR, u_ptr(T_PATH_OFF), u_ptr(T_XNAM_OFF),
+                u_ptr(T_XVAL_OFF), 5UL,
+                (unsigned long)(T_XATTR_CREATE | T_XATTR_REPLACE));
+    ck_ret(c, -T_EINVAL, "setxattr CREATE|REPLACE → -EINVAL");
+    u_put_str(T_XNAM_OFF, "user.k");
+    (void)call(c, T_NR_REMOVEXATTR, u_ptr(T_PATH_OFF), u_ptr(T_XNAM_OFF),
+               0UL, 0UL);
+    ck_ret(c, 0, "removexattr → 0");
+    (void)call5(c, T_NR_GETXATTR2, u_ptr(T_PATH_OFF), u_ptr(T_XNAM_OFF),
+                u_ptr(T_DATA_OFF), 5UL, 0UL);
+    ck_ret(c, -T_ENODATA, "remove 后 getxattr → -ENODATA");
+    (void)call(c, T_NR_REMOVEXATTR, u_ptr(T_PATH_OFF), u_ptr(T_XNAM_OFF),
+               0UL, 0UL);
+    ck_ret(c, -T_ENODATA, "重复 remove → -ENODATA");
+
+    /* ---------------- memfd ---------------- */
+    u_put_str(T_PATH_OFF, "mem");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "memfd_create → fd");
+    mfd = (int32)c->ret;
+    u_put_str(T_DATA_OFF, "abcd");
+    (void)call(c, T_NR_WRITE, (unsigned long)mfd, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, 4, "memfd 写 4 字节");
+    (void)call(c, T_NR_LSEEK, (unsigned long)mfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "memfd lseek 0");
+    memset(&g_user[T_MEM_OFF], 0, 8);
+    (void)call(c, T_NR_READ, (unsigned long)mfd, u_ptr(T_MEM_OFF), 4UL, 0UL);
+    ck_ret(c, 4, "memfd 读回 4");
+    ck(u_get32(T_MEM_OFF) == 0x64636261u, "memfd 内容 = abcd");
+    memset(&g_user[T_MEM_OFF], 0, 8);
+    (void)call(c, T_NR_PREAD64, (unsigned long)mfd, u_ptr(T_MEM_OFF), 2UL, 1UL);
+    ck_ret(c, 2, "memfd pread@1 → 2");
+    ck(u_get32(T_MEM_OFF) == 0x00006362u, "memfd pread 内容 = bc");
+    (void)call(c, T_NR_PWRITE64, (unsigned long)mfd, u_ptr(T_XVAL_OFF), 2UL, 0UL);
+    ck_ret(c, 2, "memfd pwrite@0 写 2 字节");
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)mfd, 2UL, 0UL, 0UL);
+    ck_ret(c, 0, "memfd ftruncate 2 → 0");
+    memset(&g_user[T_STAT_OFF], 0, 128);
+    (void)call(c, T_NR_FSTAT, (unsigned long)mfd, u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "memfd fstat → 0");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 48u), 2UL, "memfd fstat st_size = 2");
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)mfd, 5000UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "memfd ftruncate 超容量 → -EINVAL");
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)mfd, 100UL, 0UL, 0UL);
+    ck_ret(c, 0, "memfd ftruncate 增长到 100 → 0（新增段清零）");
+    (void)call(c, T_NR_LSEEK, (unsigned long)mfd, 4090UL, 0UL, 0UL);
+    ck_ret(c, 4090, "memfd lseek 4090");
+    (void)call(c, T_NR_WRITE, (unsigned long)mfd, u_ptr(T_DATA_OFF), 10UL, 0UL);
+    ck_ret(c, 6, "memfd 尾端短写 → 6");
+    /* memfd 上的 fd 版 xattr → -EOPNOTSUPP（匿名对象无 fs xattr） */
+    (void)call5(c, T_NR_FSETXATTR, (unsigned long)mfd, u_ptr(T_XNAM_OFF),
+                u_ptr(T_XVAL_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EOPNOTSUPP, "fsetxattr(memfd) → -EOPNOTSUPP");
+
+    /* ---------------- pidfd ---------------- */
+    (void)call(c, T_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "pidfd_open(self) → fd");
+    pfd = (int32)c->ret;
+    (void)call(c, T_NR_PIDFD_OPEN, (unsigned long)(ARKRTOS_TASK_MAX_NUM + 1u),
+               0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "pidfd_open 越界 pid → -ESRCH");
+    (void)call(c, T_NR_PIDFD_OPEN, 7UL, 1UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "pidfd_open flags != 0 → -EINVAL");
+    (void)call(c, T_NR_PIDFD_SEND_SIGNAL, (unsigned long)pfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "pidfd_send_signal 0（探测）→ 0");
+    u_put32(T_SET_OFF, 0x200u);
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T_SET_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    (void)call(c, T_NR_PIDFD_SEND_SIGNAL, (unsigned long)pfd, 10UL, 0UL, 0UL);
+    ck_ret(c, 0, "pidfd_send_signal SIGUSR1 → 0");
+    (void)call(c, T_NR_RT_SIGPENDING, u_ptr(T_OBJ_OFF),
+               (unsigned long)T_SIGSET_BYTES, 0UL, 0UL);
+    ck_ret(c, 0, "rt_sigpending → 0");
+    ck((u_get32(T_OBJ_OFF) & 0x200u) != 0u, "pending 含 SIGUSR1(bit9)");
+    (void)call(c, T_NR_RT_SIGPENDING, u_ptr(U_SIZE - 2u),
+               (unsigned long)T_SIGSET_BYTES, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "rt_sigpending 写集越窗 → -EFAULT");
+    (void)call(c, T_NR_PIDFD_GETFD, (unsigned long)pfd, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "pidfd_getfd → -EPERM");
+    /* 控制台本体被 dup 到 >=3 的号上：ioctl 看到的是「控制台引用」而不是
+     * 标准流别名，FIONBIO 按空操作成功，不许当成一般 fd 去改标志。 */
+    (void)call(c, T_NR_DUP3, 0UL, 7UL, 0UL, 0UL);
+    ck_ret(c, 7, "dup3(0,7) 造控制台引用");
+    u_put32(T_DATA_OFF, 1u);
+    (void)call(c, T_NR_IOCTL, 7UL, (unsigned long)T_FIONBIO, u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, 0, "ioctl 控制台引用 FIONBIO → 0");
+    (void)call(c, T_NR_CLOSE, 7UL, 0UL, 0UL, 0UL);
+
+    /* ---------------- process_vm_readv/writev ---------------- */
+    fresh(c);
+    g_stat_rc = 0;
+    u_put_str(T_XVAL_OFF, "XY");
+    memset(&g_user[T_XLST_OFF], 0, 8);
+    iov_put(T_IOVL_OFF, u_ptr(T_XVAL_OFF), 2UL);
+    iov_put(T_IOVR_OFF, u_ptr(T_XLST_OFF), 2UL);
+    (void)call5(c, T_NR_PROCESS_VM_WRITEV, 7UL, u_ptr(T_IOVL_OFF), 1UL,
+                u_ptr(T_IOVR_OFF), 1UL);
+    ck_ret(c, 2, "process_vm_writev 自写 2 字节");
+    ck_u((unsigned long)u_get32(T_XLST_OFF), 0x00005958UL, "writev 远端内容 = XY");
+    memset(&g_user[T_DATA_OFF], 0, 8);
+    iov_put(T_IOVL_OFF, u_ptr(T_DATA_OFF), 2UL);
+    iov_put(T_IOVR_OFF, u_ptr(T_XLST_OFF), 2UL);
+    (void)call5(c, T_NR_PROCESS_VM_READV, 7UL, u_ptr(T_IOVL_OFF), 1UL,
+                u_ptr(T_IOVR_OFF), 1UL);
+    ck_ret(c, 2, "process_vm_readv 自读 2 字节");
+    ck_u((unsigned long)u_get32(T_DATA_OFF), 0x00005958UL, "readv 本地内容 = XY");
+    (void)call5(c, T_NR_PROCESS_VM_READV, 8UL, u_ptr(T_IOVL_OFF), 1UL,
+                u_ptr(T_IOVR_OFF), 1UL);
+    ck_ret(c, -T_ESRCH, "process_vm pid != self → -ESRCH");
+
+    /* ---------------- mremap ---------------- */
+#if (ARKRTOS_USE_DYNLOAD != 1)
+    olda = U_BASE + (unsigned long)(U_SIZE / 2u) + 0x20000UL;
+    (void)call(c, T_NR_MREMAP, olda + 1UL, 0x1000UL, 0x2000UL, 0UL);
+    ck_ret(c, -T_EINVAL, "mremap 未对齐 → -EINVAL");
+    (void)call(c, T_NR_MREMAP, olda, 0x1000UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "mremap new_size 0 → -EINVAL");
+    (void)call(c, T_NR_MREMAP, 0x01000000UL, 0x1000UL, 0x2000UL, 0UL);
+    ck_ret(c, -T_EINVAL, "mremap 窗口外 → -EINVAL");
+    (void)call(c, T_NR_MREMAP, olda, 0x1000UL, 0x2000UL,
+               (unsigned long)T_MREMAP_FIXED);
+    ck_ret(c, -T_EINVAL, "mremap FIXED → -EINVAL");
+    (void)call(c, T_NR_MREMAP, olda, 0x2000UL, 0x1000UL, 0UL);
+    ck(c->ret_written && ((unsigned long)c->ret == olda),
+       "mremap 缩小原址返回");
+    (void)call(c, T_NR_MREMAP, olda, 0x1000UL, 0x3000UL, 0UL);
+    ck_ret(c, -T_ENOMEM, "mremap 增长无 MAYMOVE → -ENOMEM");
+    (void)call(c, T_NR_MREMAP, olda, 0x1000UL, 0x2000UL,
+               (unsigned long)T_MREMAP_MAYMOVE);
+    ck(c->ret_written && ((unsigned long)c->ret != olda) &&
+       (((unsigned long)c->ret & 0xFFFUL) == 0UL), "mremap MAYMOVE 换新对齐地址");
+#endif
+
+    /* ---------------- itimer ---------------- */
+    fresh(c);
+    u_put32(T_SET_OFF, 0x2000u | 0x200u);   /* SIGALRM + SIGUSR1 */
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T_SET_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "屏蔽 SIGALRM/SIGUSR1");
+    g_ms = 1000u;
+    u_put32(T_TMS_OFF + 0u, 0u);
+    u_put32(T_TMS_OFF + 4u, 0u);
+    u_put32(T_TMS_OFF + 8u, 1u);
+    u_put32(T_TMS_OFF + 12u, 0u);
+    (void)call(c, T_NR_SETITIMER, 0UL, u_ptr(T_TMS_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "setitimer 1s → 0");
+    (void)call(c, T_NR_GETITIMER, 0UL, u_ptr(T_TMS2_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "getitimer → 0");
+    ck_u((unsigned long)u_get32(T_TMS2_OFF + 8u), 1UL, "itimer 剩余 sec = 1");
+    g_ms = 2500u;
+    (void)call(c, T_NR_GETITIMER, 0UL, u_ptr(T_TMS2_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "到期后 getitimer → 0");
+    ck_u((unsigned long)u_get32(T_TMS2_OFF + 8u), 0UL, "itimer 到期 value = 0");
+    (void)call(c, T_NR_RT_SIGPENDING, u_ptr(T_OBJ_OFF),
+               (unsigned long)T_SIGSET_BYTES, 0UL, 0UL);
+    ck_ret(c, 0, "rt_sigpending(itimer) → 0");
+    ck((u_get32(T_OBJ_OFF) & 0x2000u) != 0u, "pending 含 SIGALRM(bit13)");
+    (void)call(c, T_NR_SETITIMER, 3UL, u_ptr(T_TMS_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "setitimer which 3 → -EINVAL");
+
+    /* ---------------- POSIX 定时器 ---------------- */
+    fresh(c);
+    u_put32(T_SET_OFF, 0x200u);
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T_SET_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "屏蔽 SIGUSR1（POSIX timer）");
+    u_put32(T_SEV_OFF + 0u, 0u);
+    u_put32(T_SEV_OFF + 4u, 10u);     /* signo = SIGUSR1 */
+    u_put32(T_SEV_OFF + 8u, 0u);      /* notify = SIGEV_SIGNAL */
+    (void)call(c, T_NR_TIMER_CREATE, 1UL, u_ptr(T_SEV_OFF), u_ptr(T_TID_OFF), 0UL);
+    ck_ret(c, 0, "timer_create → 0");
+    ck_u((unsigned long)u_get32(T_TID_OFF), 1UL, "timer id = 1");
+    (void)call(c, T_NR_TIMER_CREATE, 9UL, u_ptr(T_SEV_OFF), u_ptr(T_TID_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "timer_create clockid 9 → -EINVAL");
+    g_ms = 1000u;
+    u_put32(T_TMS_OFF + 0u, 0u);
+    u_put32(T_TMS_OFF + 4u, 0u);
+    u_put32(T_TMS_OFF + 8u, 1u);
+    u_put32(T_TMS_OFF + 12u, 0u);
+    (void)call(c, T_NR_TIMER_SETTIME, 1UL, 0UL, u_ptr(T_TMS_OFF), 0UL);
+    ck_ret(c, 0, "timer_settime 1s → 0");
+    (void)call(c, T_NR_TIMER_GETTIME, 1UL, u_ptr(T_TMS2_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "timer_gettime → 0");
+    ck_u((unsigned long)u_get32(T_TMS2_OFF + 8u), 1UL, "timer 剩余 sec = 1");
+    g_ms = 2500u;
+    (void)call(c, T_NR_TIMER_GETTIME, 1UL, u_ptr(T_TMS2_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "到期后 timer_gettime → 0");
+    ck_u((unsigned long)u_get32(T_TMS2_OFF + 8u), 0UL, "timer 到期 value = 0");
+    (void)call(c, T_NR_RT_SIGPENDING, u_ptr(T_OBJ_OFF),
+               (unsigned long)T_SIGSET_BYTES, 0UL, 0UL);
+    ck_ret(c, 0, "rt_sigpending(timer) → 0");
+    ck((u_get32(T_OBJ_OFF) & 0x200u) != 0u, "pending 含 SIGUSR1(bit9)");
+    (void)call(c, T_NR_TIMER_GETOVERRUN, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "timer_getoverrun → 0");
+    (void)call(c, T_NR_TIMER_DELETE, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "timer_delete → 0");
+    (void)call(c, T_NR_TIMER_GETTIME, 1UL, u_ptr(T_TMS2_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "删后 timer_gettime → -EINVAL");
+
+    g_ms          = saved_ms;
+    g_restart_rc  = -1;
+    g_block_calls = 0;
+}
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+/* pselect6 的 fd_set 落点（远离既有夹具；一个 word 就够本组用例的低位 fd） */
+#define T5S_R               (0x2E00u)
+#define T5S_W               (0x2E40u)
+
+/* ------------------------------------------------------------ T5-select
+ * T3 对象族在 SELECT 档才真正有「本体」：这里把每条 errno 表态、表满、
+ * 缓冲越窗、阻塞重放/被信号打断，以及 pselect6 的每种就绪判定都各跑一遍。
+ * 就绪判定用 pselect6 而不是 epoll 当探针——它是对象族之外的一层，能同时
+ * 验证 lx_sel_rd_ready / lx_sel_wr_ready 与 lx_ep_any_ready 的嵌套。 */
+static void t_t5_select(t_ctx *c)
+{
+    uint32 saved_ms = g_ms;
+    int32  efd[6];
+    int32  tfd;
+    int32  sfd;
+    int32  mfd[2];
+    int32  pfd;
+    int32  ino;
+    int32  ep;
+    int32  i;
+
+    g_restart_rc  = -1;
+    g_block_calls = 0;
+
+    /* ---------------------- A. eventfd：表满 / 越窗 / 溢出 ------------ */
+    fresh(c);
+    for(i = 0; i < 4; i++)
+    {
+        (void)call(c, T_NR_EVENTFD2, 0UL, 0UL, 0UL, 0UL);
+        ck(c->ret_written && ((int32)c->ret >= 3), "eventfd 建满 4 个");
+        efd[i] = (int32)c->ret;
+    }
+    (void)call(c, T_NR_EVENTFD2, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "eventfd 第 5 个 → -ENFILE");
+    u_put64(T_OBJ_OFF, 1ull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efd[0], u_ptr(T_OBJ_OFF), 8UL, 0UL);
+    ck_ret(c, 8, "eventfd 写 1");
+    (void)call(c, T_NR_READ, (unsigned long)efd[0], u_ptr(U_SIZE + 0x100u),
+               8UL, 0UL);
+    ck_ret(c, -T_EFAULT, "eventfd 读缓冲越窗 → -EFAULT");
+    (void)call(c, T_NR_READ, (unsigned long)efd[0], 0UL, 8UL, 0UL);
+    ck_ret(c, -T_EFAULT, "eventfd 读缓冲为 0 → -EFAULT");
+    (void)call(c, T_NR_WRITE, (unsigned long)efd[0], 0UL, 8UL, 0UL);
+    ck_ret(c, -T_EFAULT, "eventfd 写缓冲为 0 → -EFAULT");
+    (void)call(c, T_NR_WRITE, (unsigned long)efd[0], u_ptr(U_SIZE + 0x100u),
+               8UL, 0UL);
+    ck_ret(c, -T_EFAULT, "eventfd 写缓冲越窗 → -EFAULT");
+    u_put64(T_OBJ_OFF, 0xFFFFFFFFFFFFFFFFull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efd[0], u_ptr(T_OBJ_OFF), 8UL, 0UL);
+    ck_ret(c, -T_EINVAL, "eventfd 写全 1 → -EINVAL");
+    /* 计数 1 + 0xFFFF...FE = 上限；再写 1 就是溢出 */
+    u_put64(T_OBJ_OFF, 0xFFFFFFFFFFFFFFFEull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efd[0], u_ptr(T_OBJ_OFF), 8UL, 0UL);
+    ck_ret(c, 8, "eventfd 计数推到上限");
+    u_put64(T_OBJ_OFF, 1ull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efd[0], u_ptr(T_OBJ_OFF), 8UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "eventfd 溢出且端口不重放 → -EAGAIN");
+    g_restart_rc  = 0;
+    g_block_calls = 0;
+    (void)call(c, T_NR_WRITE, (unsigned long)efd[0], u_ptr(T_OBJ_OFF), 8UL, 0UL);
+    ck_pending(c, "eventfd 溢出阻塞 → 登记重放");
+    ck(g_block_calls == 1, "eventfd 溢出阻塞睡一个时间片");
+    g_restart_rc = -1;
+    /* 读空：阻塞且端口不重放 → -EAGAIN；端口重放 → RETRY */
+    (void)call(c, T_NR_READ, (unsigned long)efd[1], u_ptr(T_DATA_OFF), 8UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "空 eventfd 阻塞读无端口 → -EAGAIN");
+    g_restart_rc  = 0;
+    g_block_calls = 0;
+    (void)call(c, T_NR_READ, (unsigned long)efd[1], u_ptr(T_DATA_OFF), 8UL, 0UL);
+    ck_pending(c, "空 eventfd 阻塞读 → 登记重放");
+    ck(g_block_calls == 1, "空 eventfd 读睡一个时间片");
+    g_restart_rc = -1;
+
+    /* ---------------------- B. timerfd：参数 / 回写 / disarm -------- */
+    fresh(c);
+    for(i = 0; i < 4; i++)
+    {
+        (void)call(c, T_NR_TIMERFD_CREATE, 1UL, (unsigned long)T_TFD_NONBLOCK,
+                   0UL, 0UL);
+        ck(c->ret_written && ((int32)c->ret >= 3), "timerfd 建满 4 个");
+        efd[i] = (int32)c->ret;
+    }
+    (void)call(c, T_NR_TIMERFD_CREATE, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "timerfd 第 5 个 → -ENFILE");
+    tfd = efd[0];
+    u_put32(T_TMS_OFF + 0u, 0u);
+    u_put32(T_TMS_OFF + 4u, 0u);
+    u_put32(T_TMS_OFF + 8u, 0u);
+    u_put32(T_TMS_OFF + 12u, 1000000u);
+    (void)call(c, T_NR_TIMERFD_SETTIME, 999UL, 0UL, u_ptr(T_TMS_OFF), 0UL);
+    ck_ret(c, -T_EBADF, "timerfd_settime 坏 fd → -EBADF");
+    (void)call(c, T_NR_TIMERFD_SETTIME, (unsigned long)tfd, 2UL,
+               u_ptr(T_TMS_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "timerfd_settime CANCEL_ON_SET → -EINVAL");
+    (void)call(c, T_NR_TIMERFD_SETTIME, (unsigned long)tfd, 8UL,
+               u_ptr(T_TMS_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "timerfd_settime 未知 flags 8 → -EINVAL");
+    (void)call(c, T_NR_TIMERFD_SETTIME, (unsigned long)tfd, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "timerfd_settime unew=0 → -EFAULT");
+    (void)call(c, T_NR_TIMERFD_SETTIME, (unsigned long)tfd, 0UL,
+               u_ptr(U_SIZE + 0x100u), 0UL);
+    ck_ret(c, -T_EFAULT, "timerfd_settime 新值越窗 → -EFAULT");
+    g_ms = 5000u;
+    (void)call(c, T_NR_TIMERFD_SETTIME, (unsigned long)tfd, 0UL,
+               u_ptr(T_TMS_OFF), u_ptr(T_TMS2_OFF));
+    ck_ret(c, 0, "timerfd_settime 旧值回写 → 0");
+    ck_u((unsigned long)u_get32(T_TMS2_OFF + 12u), 0UL,
+         "原先未装：旧 value = 0");
+    (void)call(c, T_NR_TIMERFD_GETTIME, 999UL, u_ptr(T_TMS2_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "timerfd_gettime 坏 fd → -EBADF");
+    (void)call(c, T_NR_TIMERFD_SETTIME, (unsigned long)tfd, 0UL,
+               u_ptr(T_TMS_OFF), u_ptr(T_TMS2_OFF));
+    ck_ret(c, 0, "timerfd_settime 再装一次（旧值已 armed）");
+    ck_u((unsigned long)u_get32(T_TMS2_OFF + 12u), 1000000UL,
+         "回写的旧 value = 1ms");
+    /* disarm：value=0 */
+    u_put32(T_TMS_OFF + 12u, 0u);
+    (void)call(c, T_NR_TIMERFD_SETTIME, (unsigned long)tfd, 0UL,
+               u_ptr(T_TMS_OFF), 0UL);
+    ck_ret(c, 0, "timerfd_settime value=0 → disarm");
+    (void)call(c, T_NR_TIMERFD_GETTIME, (unsigned long)tfd,
+               u_ptr(T_TMS2_OFF), 0UL, 0UL);
+    ck_u((unsigned long)u_get32(T_TMS2_OFF + 12u), 0UL, "disarm 后 value = 0");
+    /* ABSTIME：绝对 6s，now=5000ms → 剩余 1s */
+    u_put32(T_TMS_OFF + 8u, 6u);
+    u_put32(T_TMS_OFF + 12u, 0u);
+    (void)call(c, T_NR_TIMERFD_SETTIME, (unsigned long)tfd,
+               (unsigned long)1UL, u_ptr(T_TMS_OFF), 0UL);
+    ck_ret(c, 0, "timerfd_settime ABSTIME → 0");
+    (void)call(c, T_NR_TIMERFD_GETTIME, (unsigned long)tfd,
+               u_ptr(T_TMS2_OFF), 0UL, 0UL);
+    ck_u((unsigned long)u_get32(T_TMS2_OFF + 8u), 1UL, "ABSTIME 剩余 sec = 1");
+    ck_u((unsigned long)u_get32(T_TMS2_OFF + 12u), 0UL,
+         "ABSTIME 剩余 nsec = 0");
+    /* 到期后读缓冲越窗 */
+    g_ms = 6001u;
+    (void)call(c, T_NR_READ, (unsigned long)tfd, u_ptr(U_SIZE + 0x100u),
+               8UL, 0UL);
+    ck_ret(c, -T_EFAULT, "timerfd 到期但缓冲越窗 → -EFAULT");
+    (void)call(c, T_NR_READ, (unsigned long)tfd, 0UL, 8UL, 0UL);
+    ck_ret(c, -T_EFAULT, "timerfd 读缓冲为 0 → -EFAULT");
+
+    /* ---------------------- C. signalfd：参数 / 表满 / 读越窗 -------- */
+    fresh(c);
+    u_put32(T_OBJ2_OFF + 0u, 0x200u);
+    u_put32(T_OBJ2_OFF + 4u, 0u);
+    (void)call(c, T_NR_SIGNALFD4, (unsigned long)-1, 0UL,
+               (unsigned long)T_SIGSET_BYTES, 0UL);
+    ck_ret(c, -T_EFAULT, "signalfd4 掩码指针 0 → -EFAULT");
+    (void)call(c, T_NR_SIGNALFD4, (unsigned long)-1, u_ptr(U_SIZE + 0x100u),
+               (unsigned long)T_SIGSET_BYTES, 0UL);
+    ck_ret(c, -T_EFAULT, "signalfd4 掩码越窗 → -EFAULT");
+    (void)call(c, T_NR_SIGNALFD4, (unsigned long)-1, u_ptr(T_OBJ2_OFF),
+               (unsigned long)T_SIGSET_BYTES, 0x10UL);
+    ck_ret(c, -T_EINVAL, "signalfd4 新建 flags 越界 → -EINVAL");
+    (void)call(c, T_NR_SIGNALFD4, (unsigned long)-1, u_ptr(T_OBJ2_OFF),
+               (unsigned long)T_SIGSET_BYTES, (unsigned long)T_SFD_NONBLOCK);
+    ck(c->ret_written && ((int32)c->ret >= 3), "signalfd4 建第 1 个");
+    sfd = (int32)c->ret;
+    (void)call(c, T_NR_SIGNALFD4, (unsigned long)-1, u_ptr(T_OBJ2_OFF),
+               (unsigned long)T_SIGSET_BYTES, (unsigned long)T_SFD_NONBLOCK);
+    ck(c->ret_written && ((int32)c->ret >= 3), "signalfd4 建第 2 个");
+    (void)call(c, T_NR_SIGNALFD4, (unsigned long)-1, u_ptr(T_OBJ2_OFF),
+               (unsigned long)T_SIGSET_BYTES, (unsigned long)T_SFD_NONBLOCK);
+    ck_ret(c, -T_ENFILE, "signalfd4 第 3 个 → -ENFILE");
+    (void)call(c, T_NR_SIGNALFD4, (unsigned long)sfd, u_ptr(T_OBJ2_OFF),
+               (unsigned long)T_SIGSET_BYTES, 1UL);
+    ck_ret(c, -T_EINVAL, "signalfd4 改掩码带 flags → -EINVAL");
+    (void)call(c, T_NR_SIGNALFD4, 999UL, u_ptr(T_OBJ2_OFF),
+               (unsigned long)T_SIGSET_BYTES, 0UL);
+    ck_ret(c, -T_EBADF, "signalfd4 改掩码坏 fd → -EBADF");
+    (void)call(c, T_NR_EVENTFD2, 0UL, 0UL, 0UL, 0UL);
+    efd[0] = (int32)c->ret;
+    ck(efd[0] >= 3, "非 signalfd 目标（eventfd）落地");
+    (void)call(c, T_NR_SIGNALFD4, (unsigned long)efd[0], u_ptr(T_OBJ2_OFF),
+               (unsigned long)T_SIGSET_BYTES, 0UL);
+    ck_ret(c, -T_EINVAL, "signalfd4 改掩码但目标非 signalfd → -EINVAL");
+    /* 有 pending 时读缓冲越窗：信号必须还回 pending（不凭空丢） */
+    u_put32(T_SET_OFF + 0u, 0x200u);
+    u_put32(T_SET_OFF + 4u, 0u);
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T_SET_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    (void)call(c, T_NR_READ, (unsigned long)sfd, u_ptr(U_SIZE + 0x100u),
+               (unsigned long)T_SFD_BYTES, 0UL);
+    ck_ret(c, -T_EFAULT, "signalfd 读缓冲越窗 → -EFAULT");
+    (void)call(c, T_NR_READ, (unsigned long)sfd, u_ptr(T_SFD_OFF),
+               (unsigned long)T_SFD_BYTES, 0UL);
+    ck_ret(c, (int32)T_SFD_BYTES, "越窗失败后信号仍在 → 正常读走");
+
+    /* ---------------------- D. inotify：表满 / watch 满 / rm 边界 ---- */
+    fresh(c);
+    (void)call(c, T_NR_INOTIFY_INIT1, 0x10UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "inotify_init1 flags 越界 → -EINVAL");
+    (void)call(c, T_NR_INOTIFY_INIT1, 0UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "inotify_init1 建第 1 个");
+    ino = (int32)c->ret;
+    (void)call(c, T_NR_INOTIFY_INIT1, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "inotify_init1 第 2 个 → -ENFILE");
+    (void)call(c, T_NR_INOTIFY_ADD_WATCH, 999UL, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "add_watch 坏 fd → -EBADF");
+    (void)call(c, T_NR_INOTIFY_ADD_WATCH, (unsigned long)ino, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "add_watch 路径指针 0 → -EFAULT");
+    (void)call(c, T_NR_INOTIFY_ADD_WATCH, (unsigned long)ino,
+               u_ptr(U_SIZE + 0x100u), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "add_watch 路径越窗 → -EFAULT");
+    g_stat_rc = 0;
+    for(i = 0; i < 4; i++)
+    {
+        char nm[8];
+
+        snprintf(nm, sizeof(nm), "/w%d", (int)i);
+        u_put_str(T_PATH_OFF, nm);
+        (void)call(c, T_NR_INOTIFY_ADD_WATCH, (unsigned long)ino,
+                   u_ptr(T_PATH_OFF), 0UL, 0UL);
+        ck_ret(c, i + 1, "add_watch 建满 4 条 watch");
+    }
+    u_put_str(T_PATH_OFF, "/w9");
+    (void)call(c, T_NR_INOTIFY_ADD_WATCH, (unsigned long)ino,
+               u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ENOSPC, "add_watch 第 5 条 → -ENOSPC");
+    (void)call(c, T_NR_INOTIFY_RM_WATCH, 999UL, 1UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "rm_watch 坏 fd → -EBADF");
+    (void)call(c, T_NR_EVENTFD2, 0UL, 0UL, 0UL, 0UL);
+    efd[0] = (int32)c->ret;
+    ck(efd[0] >= 3, "rm_watch 用例 eventfd 落地");
+    (void)call(c, T_NR_INOTIFY_RM_WATCH, (unsigned long)efd[0], 1UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "rm_watch 目标非 inotify → -EINVAL");
+    (void)call(c, T_NR_INOTIFY_RM_WATCH, (unsigned long)ino, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "rm_watch wd=0 → -EINVAL");
+    (void)call(c, T_NR_INOTIFY_RM_WATCH, (unsigned long)ino, 9UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "rm_watch wd 越界 → -EINVAL");
+    (void)call(c, T_NR_READ, (unsigned long)ino, 0UL, 16UL, 0UL);
+    ck_ret(c, -T_EFAULT, "inotify 读缓冲为 0 → -EFAULT");
+
+    /* ---------------------- E. epoll：表满 / ctl 边界 / wait 边界 ---- */
+    fresh(c);
+    (void)call(c, T_NR_EPOLL_CREATE1, 0x10UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "epoll_create1 flags 越界 → -EINVAL");
+    (void)call(c, T_NR_EPOLL_CREATE1, 0UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "epoll_create1 建第 1 个");
+    ep = (int32)c->ret;
+    (void)call(c, T_NR_EPOLL_CREATE1, 0UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "epoll_create1 建第 2 个");
+    (void)call(c, T_NR_EPOLL_CREATE1, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "epoll_create1 第 3 个 → -ENFILE");
+    u_put32(T_EPIN_OFF + 0u, T_EPOLLIN);
+    u_put64(T_EPIN_OFF + 4u, 0x1ull);
+    (void)call(c, T_NR_EPOLL_CTL, 999UL, (unsigned long)T_EPOLL_CTL_ADD, 0UL,
+               u_ptr(T_EPIN_OFF));
+    ck_ret(c, -T_EBADF, "epoll_ctl 坏 epfd → -EBADF");
+    (void)call(c, T_NR_EVENTFD2, 0UL, 0UL, 0UL, 0UL);
+    efd[0] = (int32)c->ret;
+    ck(efd[0] >= 3, "非 epoll 目标（eventfd）落地");
+    (void)call(c, T_NR_EPOLL_CTL, (unsigned long)efd[0],
+               (unsigned long)T_EPOLL_CTL_ADD, 0UL, u_ptr(T_EPIN_OFF));
+    ck_ret(c, -T_EINVAL, "epoll_ctl 目标非 epoll → -EINVAL");
+    (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep, 4UL, 0UL,
+               u_ptr(T_EPIN_OFF));
+    ck_ret(c, -T_EINVAL, "epoll_ctl op=4 → -EINVAL");
+    (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep,
+               (unsigned long)T_EPOLL_CTL_ADD, (unsigned long)-1L,
+               u_ptr(T_EPIN_OFF));
+    ck_ret(c, -T_EBADF, "epoll_ctl fd=-1 → -EBADF");
+    (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep,
+               (unsigned long)T_EPOLL_CTL_ADD, 999UL, u_ptr(T_EPIN_OFF));
+    ck_ret(c, -T_EBADF, "epoll_ctl 目标 fd 未打开 → -EBADF");
+    (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep,
+               (unsigned long)T_EPOLL_CTL_ADD, 1UL, 0UL);
+    ck_ret(c, -T_EFAULT, "epoll_ctl 事件指针 0 → -EFAULT");
+    (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep,
+               (unsigned long)T_EPOLL_CTL_ADD, 1UL,
+               u_ptr(U_SIZE + 0x100u));
+    ck_ret(c, -T_EFAULT, "epoll_ctl 事件指针越窗 → -EFAULT");
+    (void)call(c, T_NR_EPOLL_PWAIT, 999UL, u_ptr(T_EPOUT_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EBADF, "epoll_pwait 坏 epfd → -EBADF");
+    (void)call(c, T_NR_EPOLL_PWAIT, (unsigned long)efd[0], u_ptr(T_EPOUT_OFF),
+               1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "epoll_pwait 目标非 epoll → -EINVAL");
+    (void)call(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, u_ptr(T_EPOUT_OFF),
+               9UL, 0UL);
+    ck_ret(c, -T_EINVAL, "epoll_pwait maxev 9 → -EINVAL");
+    (void)call(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, 0UL, 1UL, 0UL);
+    ck_ret(c, -T_EFAULT, "epoll_pwait 事件数组为 0 → -EFAULT");
+
+    /* watch 满 8 条：4 eventfd + 2 memfd + 标准流 0/1。fd 表只有 8 格
+     * （3..10），所以用 0/1 这两个永远“已打开”的描述符补到 8 条。 */
+    fresh(c);
+    (void)call(c, T_NR_EPOLL_CREATE1, 0UL, 0UL, 0UL, 0UL);
+    ep = (int32)c->ret;
+    for(i = 0; i < 4; i++)
+    {
+        (void)call(c, T_NR_EVENTFD2, 0UL, 0UL, 0UL, 0UL);
+        efd[i] = (int32)c->ret;
+    }
+    u_put_str(T_XNAM_OFF, "m1");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_XNAM_OFF), 0UL, 0UL, 0UL);
+    mfd[0] = (int32)c->ret;
+    u_put_str(T_XNAM_OFF, "m2");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_XNAM_OFF), 0UL, 0UL, 0UL);
+    mfd[1] = (int32)c->ret;
+    ck((mfd[0] >= 3) && (mfd[1] >= 3), "两个 memfd 各落一个 fd");
+    for(i = 0; i < 4; i++)
+    {
+        (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep,
+                   (unsigned long)T_EPOLL_CTL_ADD, (unsigned long)efd[i],
+                   u_ptr(T_EPIN_OFF));
+        ck_ret(c, 0, "epoll 挂 eventfd");
+    }
+    for(i = 0; i < 2; i++)
+    {
+        (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep,
+                   (unsigned long)T_EPOLL_CTL_ADD, (unsigned long)mfd[i],
+                   u_ptr(T_EPIN_OFF));
+        ck_ret(c, 0, "epoll 挂 memfd");
+    }
+    for(i = 0; i < 2; i++)
+    {
+        (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep,
+                   (unsigned long)T_EPOLL_CTL_ADD, (unsigned long)i,
+                   u_ptr(T_EPIN_OFF));
+        ck_ret(c, 0, "epoll 挂标准流");
+    }
+    (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep,
+               (unsigned long)T_EPOLL_CTL_ADD, 2UL, u_ptr(T_EPIN_OFF));
+    ck_ret(c, -T_ENOSPC, "epoll 第 9 条 watch → -ENOSPC");
+
+    /* ---------------------- F. epoll 就绪 / 超时 / 重放 ------------- */
+    fresh(c);
+    (void)call(c, T_NR_EPOLL_CREATE1, 0UL, 0UL, 0UL, 0UL);
+    ep = (int32)c->ret;
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_XNAM_OFF), 0UL, 0UL, 0UL);
+    mfd[0] = (int32)c->ret;
+    ck(mfd[0] >= 3, "memfd 落地");
+    u_put32(T_EPIN_OFF + 0u, T_EPOLLOUT);
+    u_put64(T_EPIN_OFF + 4u, 0xAABBCCDDull);
+    (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep,
+               (unsigned long)T_EPOLL_CTL_ADD, (unsigned long)mfd[0],
+               u_ptr(T_EPIN_OFF));
+    ck_ret(c, 0, "epoll 挂 memfd 的 EPOLLOUT");
+    (void)call(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, u_ptr(T_EPOUT_OFF),
+               4UL, 0UL);
+    ck_ret(c, 1, "memfd EPOLLOUT 恒就绪 → 1");
+    ck_u((unsigned long)u_get32(T_EPOUT_OFF + 0u), T_EPOLLOUT,
+         "事件位 = EPOLLOUT");
+    /* timeout>0：装载截止 + 重放，到点回 0 */
+    (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep,
+               (unsigned long)T_EPOLL_CTL_DEL, (unsigned long)mfd[0], 0UL);
+    (void)call(c, T_NR_EVENTFD2, 0UL, 0UL, 0UL, 0UL);
+    efd[0] = (int32)c->ret;
+    u_put32(T_EPIN_OFF + 0u, T_EPOLLIN);
+    (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep,
+               (unsigned long)T_EPOLL_CTL_ADD, (unsigned long)efd[0],
+               u_ptr(T_EPIN_OFF));
+    g_ms          = 2000u;
+    g_restart_rc  = 0;
+    g_block_calls = 0;
+    (void)call(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, u_ptr(T_EPOUT_OFF),
+               4UL, 100UL);
+    ck_pending(c, "epoll_pwait 无事件 → 登记重放");
+    ck(g_block_calls == 1, "epoll_pwait 睡一个时间片");
+    g_ms = 2200u;
+    (void)call(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, u_ptr(T_EPOUT_OFF),
+               4UL, 100UL);
+    ck_ret(c, 0, "epoll_pwait 截止后重放 → 0");
+    /* 有未屏蔽 pending 信号 → -EINTR。处理函数装到投递不到的地址，
+     * pending 位才会留到下一个入口（装合法地址会被当场投递走）。 */
+    g_restart_rc = 0;
+    ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0,
+       "epoll_pwait 打断用例安装投递不到的 SIGUSR1 处理函数");
+    u_put32(T_SET_OFF + 0u, 0u);
+    u_put32(T_SET_OFF + 4u, 0u);
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T_SET_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    (void)call(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, u_ptr(T_EPOUT_OFF),
+               4UL, (unsigned long)-1L);
+    ck_ret(c, -T_EINTR, "epoll_pwait 被 pending 信号打断 → -EINTR");
+    fresh(c);
+    /* 无重放端口 → -EAGAIN */
+    (void)call(c, T_NR_EPOLL_CREATE1, 0UL, 0UL, 0UL, 0UL);
+    ep = (int32)c->ret;
+    (void)call(c, T_NR_EVENTFD2, 0UL, 0UL, 0UL, 0UL);
+    efd[0] = (int32)c->ret;
+    u_put32(T_EPIN_OFF + 0u, T_EPOLLIN);
+    (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep,
+               (unsigned long)T_EPOLL_CTL_ADD, (unsigned long)efd[0],
+               u_ptr(T_EPIN_OFF));
+    g_restart_rc = -1;
+    (void)call(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, u_ptr(T_EPOUT_OFF),
+               4UL, (unsigned long)-1L);
+    ck_ret(c, -T_EAGAIN, "epoll_pwait 阻塞且无重放端口 → -EAGAIN");
+
+    /* ---------------------- G. pselect6 的每个就绪判定 --------------- */
+    fresh(c);
+    u_put32(T_TS_OFF + 0u, 0u);
+    u_put32(T_TS_OFF + 4u, 0u);
+    /* 一个 memfd：读、写都恒就绪 */
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_XNAM_OFF), 0UL, 0UL, 0UL);
+    mfd[0] = (int32)c->ret;
+    ck(mfd[0] >= 3, "pselect 用例 memfd 落地");
+    u_put32(T5S_R, 1u << (uint32)mfd[0]);
+    (void)call6(c, T_NR_PSELECT6, (unsigned long)(mfd[0] + 1), u_ptr(T5S_R),
+                0UL, 0UL, u_ptr(T_TS_OFF), 0UL);
+    ck_ret(c, 1, "pselect：memfd 读恒就绪 → 1");
+    ck(((u_get32(T5S_R) >> (uint32)mfd[0]) & 1u) != 0u, "读集回写含 memfd");
+    u_put32(T5S_W, 1u << (uint32)mfd[0]);
+    (void)call6(c, T_NR_PSELECT6, (unsigned long)(mfd[0] + 1), 0UL,
+                u_ptr(T5S_W), 0UL, u_ptr(T_TS_OFF), 0UL);
+    ck_ret(c, 1, "pselect：memfd 写恒就绪 → 1");
+    /* eventfd：计数 0 不就绪、计数 >0 就绪；写侧恒就绪 */
+    (void)call(c, T_NR_EVENTFD2, 0UL, 0UL, 0UL, 0UL);
+    efd[0] = (int32)c->ret;
+    ck(efd[0] >= 3, "pselect 用例 eventfd 落地");
+    u_put32(T5S_R, 1u << (uint32)efd[0]);
+    (void)call6(c, T_NR_PSELECT6, (unsigned long)(efd[0] + 1), u_ptr(T5S_R),
+                0UL, 0UL, u_ptr(T_TS_OFF), 0UL);
+    ck_ret(c, 0, "pselect：空 eventfd 不就绪 → 0");
+    u_put64(T_OBJ_OFF, 3ull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efd[0], u_ptr(T_OBJ_OFF), 8UL, 0UL);
+    u_put32(T5S_R, 1u << (uint32)efd[0]);
+    (void)call6(c, T_NR_PSELECT6, (unsigned long)(efd[0] + 1), u_ptr(T5S_R),
+                0UL, 0UL, u_ptr(T_TS_OFF), 0UL);
+    ck_ret(c, 1, "pselect：eventfd 计数 >0 就绪 → 1");
+    u_put32(T5S_W, 1u << (uint32)efd[0]);
+    (void)call6(c, T_NR_PSELECT6, (unsigned long)(efd[0] + 1), 0UL,
+                u_ptr(T5S_W), 0UL, u_ptr(T_TS_OFF), 0UL);
+    ck_ret(c, 1, "pselect：eventfd 写就绪 → 1");
+    /* eventfd 计数到顶：写侧不再就绪 */
+    u_put64(T_OBJ_OFF, 0xFFFFFFFFFFFFFFFFull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efd[0], u_ptr(T_OBJ_OFF), 8UL, 0UL);
+    ck_ret(c, -T_EINVAL, "全 1 写入被拒");
+    u_put32(T5S_W, 1u << (uint32)efd[0]);
+    (void)call6(c, T_NR_PSELECT6, (unsigned long)(efd[0] + 1), 0UL,
+                u_ptr(T5S_W), 0UL, u_ptr(T_TS_OFF), 0UL);
+    ck_ret(c, 1, "pselect：eventfd 未满 → 写就绪 1");
+    /* timerfd：未到期读不就绪，到期读就绪，写永不就绪 */
+    (void)call(c, T_NR_TIMERFD_CREATE, 1UL, 0UL, 0UL, 0UL);
+    tfd = (int32)c->ret;
+    ck(tfd >= 3, "pselect 用例 timerfd 落地");
+    g_ms = 3000u;
+    u_put32(T_TMS_OFF + 0u, 0u);
+    u_put32(T_TMS_OFF + 4u, 0u);
+    u_put32(T_TMS_OFF + 8u, 0u);
+    u_put32(T_TMS_OFF + 12u, 5000000u);
+    (void)call(c, T_NR_TIMERFD_SETTIME, (unsigned long)tfd, 0UL,
+               u_ptr(T_TMS_OFF), 0UL);
+    ck_ret(c, 0, "pselect 用例 timerfd 装 5ms");
+    u_put32(T5S_R, 1u << (uint32)tfd);
+    (void)call6(c, T_NR_PSELECT6, (unsigned long)(tfd + 1), u_ptr(T5S_R),
+                0UL, 0UL, u_ptr(T_TS_OFF), 0UL);
+    ck_ret(c, 0, "pselect：timerfd 未到期 → 0");
+    g_ms = 3006u;
+    u_put32(T5S_R, 1u << (uint32)tfd);
+    (void)call6(c, T_NR_PSELECT6, (unsigned long)(tfd + 1), u_ptr(T5S_R),
+                0UL, 0UL, u_ptr(T_TS_OFF), 0UL);
+    ck_ret(c, 1, "pselect：timerfd 到期 → 1");
+    u_put32(T5S_W, 1u << (uint32)tfd);
+    (void)call6(c, T_NR_PSELECT6, (unsigned long)(tfd + 1), 0UL,
+                u_ptr(T5S_W), 0UL, u_ptr(T_TS_OFF), 0UL);
+    ck_ret(c, 0, "pselect：timerfd 只读不可写 → 0");
+    /* signalfd：掩码命中 pending 才就绪。同样先装投递不到的 handler。 */
+    ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0,
+       "pselect 用例安装投递不到的 SIGUSR1 处理函数");
+    u_put32(T_OBJ2_OFF + 0u, 0x200u);
+    u_put32(T_OBJ2_OFF + 4u, 0u);
+    (void)call(c, T_NR_SIGNALFD4, (unsigned long)-1, u_ptr(T_OBJ2_OFF),
+               (unsigned long)T_SIGSET_BYTES, (unsigned long)T_SFD_NONBLOCK);
+    sfd = (int32)c->ret;
+    ck(sfd >= 3, "pselect 用例 signalfd 落地");
+    u_put32(T5S_R, 1u << (uint32)sfd);
+    (void)call6(c, T_NR_PSELECT6, (unsigned long)(sfd + 1), u_ptr(T5S_R),
+                0UL, 0UL, u_ptr(T_TS_OFF), 0UL);
+    ck_ret(c, 0, "pselect：signalfd 无 pending → 0");
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    u_put32(T5S_R, 1u << (uint32)sfd);
+    (void)call6(c, T_NR_PSELECT6, (unsigned long)(sfd + 1), u_ptr(T5S_R),
+                0UL, 0UL, u_ptr(T_TS_OFF), 0UL);
+    ck_ret(c, 1, "pselect：signalfd 命中 pending → 1");
+    /* inotify / pidfd 永不就绪 */
+    (void)call(c, T_NR_INOTIFY_INIT1, 0UL, 0UL, 0UL, 0UL);
+    ino = (int32)c->ret;
+    (void)call(c, T_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
+    pfd = (int32)c->ret;
+    ck((ino >= 3) && (pfd >= 3), "pselect 用例 inotify/pidfd 落地");
+    u_put32(T5S_R, (1u << (uint32)ino) | (1u << (uint32)pfd));
+    (void)call6(c, T_NR_PSELECT6, (unsigned long)(pfd + 1), u_ptr(T5S_R),
+                0UL, 0UL, u_ptr(T_TS_OFF), 0UL);
+    ck_ret(c, 0, "pselect：inotify/pidfd 永不就绪 → 0");
+    /* epoll 嵌套：里面挂空 eventfd 时不就绪，挂 memfd EPOLLOUT 时就绪 */
+    (void)call(c, T_NR_EPOLL_CREATE1, 0UL, 0UL, 0UL, 0UL);
+    ep = (int32)c->ret;
+    (void)call(c, T_NR_EVENTFD2, 0UL, 0UL, 0UL, 0UL);
+    efd[1] = (int32)c->ret;
+    u_put32(T_EPIN_OFF + 0u, T_EPOLLIN);
+    u_put64(T_EPIN_OFF + 4u, 0x1234ull);
+    (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep,
+               (unsigned long)T_EPOLL_CTL_ADD, (unsigned long)efd[1],
+               u_ptr(T_EPIN_OFF));
+    ck_ret(c, 0, "嵌套 epoll 挂空 eventfd");
+    u_put32(T5S_R, 1u << (uint32)ep);
+    (void)call6(c, T_NR_PSELECT6, (unsigned long)(ep + 1), u_ptr(T5S_R),
+                0UL, 0UL, u_ptr(T_TS_OFF), 0UL);
+    ck_ret(c, 0, "pselect：嵌套 epoll 无就绪 → 0");
+    u_put32(T_EPIN_OFF + 0u, T_EPOLLOUT);
+    (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep,
+               (unsigned long)T_EPOLL_CTL_ADD, (unsigned long)mfd[0],
+               u_ptr(T_EPIN_OFF));
+    ck_ret(c, 0, "嵌套 epoll 再挂 memfd EPOLLOUT");
+    u_put32(T5S_R, 1u << (uint32)ep);
+    (void)call6(c, T_NR_PSELECT6, (unsigned long)(ep + 1), u_ptr(T5S_R),
+                0UL, 0UL, u_ptr(T_TS_OFF), 0UL);
+    ck_ret(c, 1, "pselect：嵌套 epoll 由 memfd 就绪 → 1");
+
+    /* ---------------------- H. 被信号打断的阻塞读 -------------------- */
+    fresh(c);
+    /* 处理函数装在一个投递不到的地址上：信号层铺不了帧，pending 位留着，
+     * 下一个系统调用入口仍看得见它。装在合法地址上会被真的投递走。 */
+    ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0,
+       "给 SIGUSR1 装一个投递不到的处理函数");
+    u_put32(T_SET_OFF + 0u, 0u);            /* 不屏蔽任何信号 */
+    u_put32(T_SET_OFF + 4u, 0u);
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T_SET_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    (void)call(c, T_NR_EVENTFD2, 0UL, 0UL, 0UL, 0UL);
+    efd[0] = (int32)c->ret;
+    g_restart_rc = 0;
+    (void)call(c, T_NR_READ, (unsigned long)efd[0], u_ptr(T_DATA_OFF), 8UL, 0UL);
+    ck_ret(c, -T_EINTR, "空 eventfd 阻塞读被 pending 信号打断 → -EINTR");
+    u_put64(T_OBJ_OFF, 0xFFFFFFFFFFFFFFFFull);
+    g_restart_rc = 0;
+    (void)call(c, T_NR_WRITE, (unsigned long)efd[0], u_ptr(T_OBJ_OFF), 8UL, 0UL);
+    ck_ret(c, -T_EINVAL, "全 1 写入不受 pending 影响 → -EINVAL");
+    /* 计数溢出的阻塞写被信号打断 */
+    u_put64(T_OBJ_OFF, 0xFFFFFFFFFFFFFFFEull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efd[0], u_ptr(T_OBJ_OFF), 8UL, 0UL);
+    u_put64(T_OBJ_OFF, 1ull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efd[0], u_ptr(T_OBJ_OFF), 8UL, 0UL);
+    ck_ret(c, 8, "eventfd 计数补到上限");
+    (void)call(c, T_NR_WRITE, (unsigned long)efd[0], u_ptr(T_OBJ_OFF), 8UL, 0UL);
+    ck_ret(c, -T_EINTR, "eventfd 溢出阻塞写被 pending 信号打断 → -EINTR");
+    /* timerfd / signalfd / inotify 的阻塞读。未屏蔽的 pending 在返回 EINTR
+     * 之后会被真的投递（默认动作清掉任务状态），所以每个用例前重新挂一个。 */
+    g_restart_rc = 0;
+    (void)call(c, T_NR_TIMERFD_CREATE, 1UL, 0UL, 0UL, 0UL);
+    tfd = (int32)c->ret;
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    (void)call(c, T_NR_READ, (unsigned long)tfd, u_ptr(T_DATA_OFF), 8UL, 0UL);
+    ck_ret(c, -T_EINTR, "timerfd 未到期阻塞读被信号打断 → -EINTR");
+    (void)call(c, T_NR_SIGNALFD4, (unsigned long)-1, u_ptr(T_OBJ2_OFF),
+               (unsigned long)T_SIGSET_BYTES, 0UL);
+    sfd = (int32)c->ret;
+    ck(sfd >= 3, "打断用例 signalfd 落地");
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    (void)call(c, T_NR_READ, (unsigned long)sfd, u_ptr(T_SFD_OFF),
+               (unsigned long)T_SFD_BYTES, 0UL);
+    ck_ret(c, (int32)T_SFD_BYTES, "pending 在掩码内：signalfd 直接交走");
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    u_put32(T_OBJ2_OFF + 0u, 0x100u);       /* 只剩 SIGINT，不命中 SIGUSR1 */
+    (void)call(c, T_NR_SIGNALFD4, (unsigned long)sfd, u_ptr(T_OBJ2_OFF),
+               (unsigned long)T_SIGSET_BYTES, 0UL);
+    (void)call(c, T_NR_READ, (unsigned long)sfd, u_ptr(T_SFD_OFF),
+               (unsigned long)T_SFD_BYTES, 0UL);
+    ck_ret(c, -T_EINTR, "signalfd 掩码不命中但有待投递 → -EINTR");
+    (void)call(c, T_NR_INOTIFY_INIT1, 0UL, 0UL, 0UL, 0UL);
+    ino = (int32)c->ret;
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    (void)call(c, T_NR_READ, (unsigned long)ino, u_ptr(T_DATA_OFF), 16UL, 0UL);
+    ck_ret(c, -T_EINTR, "inotify 阻塞读被信号打断 → -EINTR");
+
+    /* -------------------- I. fd 表满时 eventfd2 的对象回滚 ---------- */
+    /* 先把 fd 表用管道/内存文件/pidfd 填满（四类各自有独立对象池，事件 fd
+     * 的表还是空的）：eventfd2 能找到对象槽，但装不进 fd 表，必须把刚占的
+     * 事件槽回滚掉，否则下一次建 eventfd 会撞上一个半初始化对象。 */
+    fresh(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T5S_R), 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_PIPE2, u_ptr(T5S_R), 0UL, 0UL, 0UL);
+    u_put_str(T_PATH_OFF, "m1");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    u_put_str(T_PATH_OFF, "m2");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_EVENTFD2, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "fd 表满时 eventfd2 装不进 → -ENFILE（对象槽回滚）");
+
+    g_ms          = saved_ms;
+    g_restart_rc  = -1;
+    g_block_calls = 0;
+    fresh(c);
+}
+#endif /* ARKRTOS_USE_LINUX_SELECT == 1 */
+
+/* ============================================================ T5 错误矩阵
+ * T3/T4 新增对象族的错误分支与边界：xattr 参数/表满、memfd 容量、pidfd
+ * 表满、process_vm 分段、mremap 越窗、itimer/POSIX 定时器的非法参数与旧值
+ * 回写；SELECT 档再补 eventfd/timerfd/signalfd/inotify/epoll 的表满、阻塞
+ * 重放与就绪判定。每组自立 fresh()，不依赖 t_events / t_t4 留下的状态。
+ * 目的只有一个：让每个 errno 表态和每条回写路径都被真跑过一次。 */
+static void t_t5(t_ctx *c)
+{
+    uint32 saved_ms = g_ms;
+    char   nm[16];
+    uint32 i;
+    int32  fd;
+    int32  mfd1;
+    int32  mfd2;
+    int32  pfd1;
+    int32  pfd2;
+
+    g_restart_rc  = -1;
+    g_block_calls = 0;
+
+    /* ------------------------- A. xattr 路径族：参数与表满 ------------ */
+    fresh(c);
+    g_stat_rc   = 0;
+    g_stat_mode = 0u;
+    g_stat_size = 100u;
+    u_put_str(T_PATH_OFF, "/y/g.txt");
+    u_put_str(T_XNAM_OFF, "user.a");
+    u_put_str(T_XVAL_OFF, "v");
+    (void)call5(c, T_NR_SETXATTR, u_ptr(T_PATH_OFF), u_ptr(T_XNAM_OFF),
+                u_ptr(T_XVAL_OFF), 1UL, 4UL);
+    ck_ret(c, -T_EINVAL, "setxattr 未知 flags bit2 → -EINVAL");
+    (void)call5(c, T_NR_SETXATTR, u_ptr(T_PATH_OFF), u_ptr(T_XNAM_OFF),
+                u_ptr(T_XVAL_OFF), 65UL, 0UL);
+    ck_ret(c, -T_E2BIG, "setxattr size 65 > VAL_MAX → -E2BIG");
+    (void)call5(c, T_NR_SETXATTR, u_ptr(T_PATH_OFF), u_ptr(T_XNAM_OFF),
+                0UL, 2UL, 0UL);
+    ck_ret(c, -T_EFAULT, "setxattr size>0 但值指针 0 → -EFAULT");
+    (void)call5(c, T_NR_SETXATTR, u_ptr(T_PATH_OFF), u_ptr(T_XNAM_OFF),
+                u_ptr(U_SIZE + 0x100u), 2UL, 0UL);
+    ck_ret(c, -T_EFAULT, "setxattr 值越窗 → -EFAULT");
+    (void)call5(c, T_NR_SETXATTR, u_ptr(U_SIZE + 0x100u), u_ptr(T_XNAM_OFF),
+                u_ptr(T_XVAL_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EFAULT, "setxattr 路径越窗 → -EFAULT");
+    (void)call5(c, T_NR_SETXATTR, u_ptr(T_PATH_OFF),
+                u_ptr(U_SIZE + 0x100u), u_ptr(T_XVAL_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EFAULT, "setxattr 名字越窗 → -EFAULT");
+    u_put_str(T_XNAM_OFF, "");
+    (void)call5(c, T_NR_SETXATTR, u_ptr(T_PATH_OFF), u_ptr(T_XNAM_OFF),
+                u_ptr(T_XVAL_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "setxattr 空名字 → -EINVAL");
+    for(i = 0u; i < 8u; i++)
+    {
+        snprintf(nm, sizeof(nm), "u%u", (unsigned)i);
+        u_put_str(T_XNAM_OFF, nm);
+        (void)call5(c, T_NR_SETXATTR, u_ptr(T_PATH_OFF),
+                    u_ptr(T_XNAM_OFF), u_ptr(T_XVAL_OFF), 1UL, 0UL);
+    }
+    ck_ret(c, 0, "setxattr 第 8 条（表刚满）→ 0");
+    u_put_str(T_XNAM_OFF, "u8");
+    (void)call5(c, T_NR_SETXATTR, u_ptr(T_PATH_OFF), u_ptr(T_XNAM_OFF),
+                u_ptr(T_XVAL_OFF), 1UL, 0UL);
+    ck_ret(c, -T_ENOSPC, "setxattr 第 9 条 → -ENOSPC");
+
+    u_put_str(T_XNAM_OFF, "u0");
+    (void)call5(c, T_NR_GETXATTR2, u_ptr(T_PATH_OFF), u_ptr(T_XNAM_OFF),
+                0UL, 1UL, 0UL);
+    ck_ret(c, -T_EFAULT, "getxattr 有值但缓冲指针 0 → -EFAULT");
+    (void)call5(c, T_NR_GETXATTR2, u_ptr(T_PATH_OFF), u_ptr(T_XNAM_OFF),
+                u_ptr(U_SIZE + 0x100u), 1UL, 0UL);
+    ck_ret(c, -T_EFAULT, "getxattr 缓冲越窗 → -EFAULT");
+    (void)call5(c, T_NR_GETXATTR2, u_ptr(T_PATH_OFF), u_ptr(T_XNAM_OFF),
+                u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ERANGE, "getxattr size 0 < vlen → -ERANGE");
+
+    (void)call(c, T_NR_LISTXATTR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 24, "listxattr 8 条 × (len+1) = 24");
+    (void)call(c, T_NR_LISTXATTR, u_ptr(T_PATH_OFF), 0UL, 24UL, 0UL);
+    ck_ret(c, -T_EFAULT, "listxattr size>0 但列表指针 0 → -EFAULT");
+    (void)call(c, T_NR_LISTXATTR, u_ptr(T_PATH_OFF), u_ptr(T_XLST_OFF),
+               8UL, 0UL);
+    ck_ret(c, -T_ERANGE, "listxattr size < total → -ERANGE");
+    (void)call(c, T_NR_LISTXATTR, u_ptr(T_PATH_OFF),
+               u_ptr(U_SIZE + 0x100u), 100UL, 0UL);
+    ck_ret(c, -T_EFAULT, "listxattr 列表越窗 → -EFAULT");
+    (void)call(c, T_NR_LISTXATTR, u_ptr(T_PATH_OFF), u_ptr(T_XLST_OFF),
+               24UL, 0UL);
+    ck_ret(c, 24, "listxattr 写满 24 字节");
+
+    u_put_str(T_XNAM_OFF, "");
+    (void)call(c, T_NR_REMOVEXATTR, u_ptr(T_PATH_OFF), u_ptr(T_XNAM_OFF),
+               0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "removexattr 空名字 → -EINVAL");
+    (void)call(c, T_NR_REMOVEXATTR, u_ptr(T_PATH_OFF),
+               u_ptr(U_SIZE + 0x100u), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "removexattr 名字越窗 → -EFAULT");
+    u_put_str(T_XNAM_OFF, "u0");
+    (void)call(c, T_NR_REMOVEXATTR, u_ptr(T_PATH_OFF), u_ptr(T_XNAM_OFF),
+               0UL, 0UL);
+    ck_ret(c, 0, "removexattr u0 → 0");
+
+    /* ------------------ B. xattr fd 变体与 l* 变体 ------------------- */
+    fresh(c);
+    g_stat_rc   = 0;
+    g_stat_mode = 0u;
+    g_stat_size = 100u;
+    u_put_str(T_PATH_OFF, "/z/h.txt");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF),
+               0UL, 0UL);
+    ck_ret(c, 3, "openat 拿文件 fd = 3");
+    fd = 3;
+    u_put_str(T_XNAM_OFF, "user.f");
+    u_put_str(T_XVAL_OFF, "AB");
+    (void)call5(c, T_NR_FSETXATTR, (unsigned long)fd, u_ptr(T_XNAM_OFF),
+                u_ptr(T_XVAL_OFF), 2UL, 0UL);
+    ck_ret(c, 0, "fsetxattr 文件 fd → 0");
+    (void)call5(c, T_NR_FGETXATTR, (unsigned long)fd, u_ptr(T_XNAM_OFF),
+                u_ptr(T_DATA_OFF), 2UL, 0UL);
+    ck_ret(c, 2, "fgetxattr → 2");
+    (void)call(c, T_NR_FLISTXATTR, (unsigned long)fd, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "flistxattr 探测 = len(user.f)+1");
+    (void)call(c, T_NR_FLISTXATTR, (unsigned long)fd, u_ptr(T_XLST_OFF),
+               7UL, 0UL);
+    ck_ret(c, 7, "flistxattr 写列表 → 7");
+    (void)call(c, T_NR_FREMOVEXATTR, (unsigned long)fd, u_ptr(T_XNAM_OFF),
+               0UL, 0UL);
+    ck_ret(c, 0, "fremovexattr → 0");
+    (void)call5(c, T_NR_FSETXATTR, 99UL, u_ptr(T_XNAM_OFF),
+                u_ptr(T_XVAL_OFF), 2UL, 0UL);
+    ck_ret(c, -T_EBADF, "fsetxattr 坏 fd → -EBADF");
+    (void)call5(c, T_NR_FGETXATTR, 99UL, u_ptr(T_XNAM_OFF),
+                u_ptr(T_DATA_OFF), 2UL, 0UL);
+    ck_ret(c, -T_EBADF, "fgetxattr 坏 fd → -EBADF");
+    (void)call(c, T_NR_FLISTXATTR, 99UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "flistxattr 坏 fd → -EBADF");
+    (void)call(c, T_NR_FREMOVEXATTR, 99UL, u_ptr(T_XNAM_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "fremovexattr 坏 fd → -EBADF");
+    u_put_str(T_PATH_OFF, "/z/h.txt");
+    u_put_str(T_XNAM_OFF, "user.l");
+    u_put_str(T_XVAL_OFF, "C");
+    (void)call5(c, 6u, u_ptr(T_PATH_OFF), u_ptr(T_XNAM_OFF),
+                u_ptr(T_XVAL_OFF), 1UL, 0UL);
+    ck_ret(c, 0, "lsetxattr(6) → 0");
+    (void)call5(c, 9u, u_ptr(T_PATH_OFF), u_ptr(T_XNAM_OFF),
+                u_ptr(T_DATA_OFF), 1UL, 0UL);
+    ck_ret(c, 1, "lgetxattr(9) → 1");
+    (void)call(c, 12u, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "llistxattr(12) 探测 = len(user.l)+1");
+    (void)call(c, 15u, u_ptr(T_PATH_OFF), u_ptr(T_XNAM_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "lremovexattr(15) → 0");
+
+    /* ------------------------- C. memfd 容量与越界 ------------------- */
+    fresh(c);
+    u_put_str(T_PATH_OFF, "m");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 4UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "memfd_create flags bit2 → -EINVAL");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(U_SIZE + 0x100u), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "memfd_create 名字越窗 → -EFAULT");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "memfd 第 1 个 → fd");
+    mfd1 = (int32)c->ret;
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "memfd 第 2 个 → fd");
+    mfd2 = (int32)c->ret;
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "memfd 第 3 个 → -ENFILE");
+    (void)mfd2;
+
+    u_put_str(T_DATA_OFF, "abcd");
+    (void)call(c, T_NR_WRITE, (unsigned long)mfd1, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, 4, "memfd 写 4 字节");
+    (void)call(c, T_NR_WRITE, (unsigned long)mfd1, 0UL, 4UL, 0UL);
+    ck_ret(c, -T_EFAULT, "memfd 写值指针 0 → -EFAULT");
+    (void)call(c, T_NR_WRITE, (unsigned long)mfd1, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "memfd 写 0 字节 → 0");
+    (void)call(c, T_NR_LSEEK, (unsigned long)mfd1, 5000UL, 0UL, 0UL);
+    ck_ret(c, 5000, "memfd lseek 5000");
+    (void)call(c, T_NR_WRITE, (unsigned long)mfd1, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, -T_ENOSPC, "memfd 写越容量 → -ENOSPC");
+    (void)call(c, T_NR_LSEEK, (unsigned long)mfd1, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_READ, (unsigned long)mfd1, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "memfd 读 0 字节 → 0");
+    (void)call(c, T_NR_READ, (unsigned long)mfd1, 0UL, 4UL, 0UL);
+    ck_ret(c, -T_EFAULT, "memfd 读缓冲 0 → -EFAULT");
+    (void)call(c, T_NR_LSEEK, (unsigned long)mfd1, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_READ, (unsigned long)mfd1, u_ptr(U_SIZE + 0x100u),
+               4UL, 0UL);
+    ck_ret(c, -T_EFAULT, "memfd 读缓冲越窗 → -EFAULT");
+    (void)call(c, T_NR_PREAD64, (unsigned long)mfd1, u_ptr(T_DATA_OFF),
+               2UL, 1UL);
+    ck_ret(c, 2, "memfd pread@1 → 2");
+
+    /* ------------------------- D. pidfd 表满与参数 ------------------- */
+    fresh(c);
+    (void)call(c, T_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "pidfd 第 1 个 → fd");
+    pfd1 = (int32)c->ret;
+    (void)call(c, T_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "pidfd 第 2 个 → fd");
+    pfd2 = (int32)c->ret;
+    (void)call(c, T_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "pidfd 第 3 个 → -ENFILE");
+    (void)pfd2;
+    (void)call(c, T_NR_PIDFD_SEND_SIGNAL, 99UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "pidfd_send_signal 坏 fd → -EBADF");
+    u_put_str(T_PATH_OFF, "m");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "memfd（冒充非 pidfd）→ fd");
+    mfd1 = (int32)c->ret;
+    (void)call(c, T_NR_PIDFD_SEND_SIGNAL, (unsigned long)mfd1, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "pidfd_send_signal 非 pidfd → -EINVAL");
+    (void)call(c, T_NR_PIDFD_SEND_SIGNAL, (unsigned long)pfd1, 0UL, 0UL, 1UL);
+    ck_ret(c, -T_EINVAL, "pidfd_send_signal flags != 0 → -EINVAL");
+    (void)call(c, T_NR_PIDFD_SEND_SIGNAL, (unsigned long)pfd1, 10UL,
+               u_ptr(T_OBJ_OFF), 0UL);
+    ck_ret(c, -T_ENOSYS, "pidfd_send_signal 自定义 siginfo → -ENOSYS");
+    (void)call(c, T_NR_PIDFD_SEND_SIGNAL, (unsigned long)pfd1, 32UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "pidfd_send_signal sig 32 → -EINVAL");
+
+    /* --------------------- E. process_vm 分段与越界 ------------------ */
+    fresh(c);
+    memset(&g_user[T_XLST_OFF], 0, 16);
+    memset(&g_user[T_MEM_OFF], 0, 8);
+    iov_put(T_IOVL_OFF, u_ptr(T_DATA_OFF), 8UL);
+    iov_put(T_IOVR_OFF, u_ptr(T_XLST_OFF), 8UL);
+    (void)call5(c, T_NR_PROCESS_VM_READV, 7UL, u_ptr(T_IOVL_OFF), 1025UL,
+                u_ptr(T_IOVR_OFF), 1UL);
+    ck_ret(c, -T_EINVAL, "process_vm lcnt 1025 > IOV_MAX → -EINVAL");
+    (void)call5(c, T_NR_PROCESS_VM_READV, 7UL, u_ptr(U_SIZE + 0x100u), 1UL,
+                u_ptr(T_IOVR_OFF), 1UL);
+    ck_ret(c, -T_EFAULT, "process_vm 本地 iovec 越窗 → -EFAULT");
+    (void)call5(c, T_NR_PROCESS_VM_READV, 7UL, u_ptr(T_IOVL_OFF), 1UL,
+                u_ptr(U_SIZE + 0x100u), 1UL);
+    ck_ret(c, -T_EFAULT, "process_vm 远端 iovec 越窗 → -EFAULT");
+    /* 远端只有 200 字节：先耗尽远端再收尾 */
+    iov_put(T_IOVL_OFF, u_ptr(T_DATA_OFF), 300UL);
+    iov_put(T_IOVR_OFF, u_ptr(T_MEM_OFF), 200UL);
+    (void)call5(c, T_NR_PROCESS_VM_READV, 7UL, u_ptr(T_IOVL_OFF), 1UL,
+                u_ptr(T_IOVR_OFF), 1UL);
+    ck_ret(c, 200, "process_vm 远端先耗尽 → 200");
+    /* 两侧各 300：搬运按 128 字节分块 */
+    iov_put(T_IOVL_OFF, u_ptr(T_DATA_OFF), 300UL);
+    iov_put(T_IOVR_OFF, u_ptr(T_MEM_OFF), 300UL);
+    (void)call5(c, T_NR_PROCESS_VM_READV, 7UL, u_ptr(T_IOVL_OFF), 1UL,
+                u_ptr(T_IOVR_OFF), 1UL);
+    ck_ret(c, 300, "process_vm 300 字节按 128 分块 → 300");
+
+    /* ------------------------- F. mremap 越窗与耗尽 ------------------ */
+#if (ARKRTOS_USE_DYNLOAD != 1)
+    fresh(c);
+    (void)call(c, T_NR_MREMAP, U_BASE + (unsigned long)(U_SIZE / 2u) + 0x20000UL,
+               0x1000UL, 0x7FFFFFFFUL, (unsigned long)T_MREMAP_MAYMOVE);
+    ck_ret(c, -T_ENOMEM, "mremap 巨大 new_size → -ENOMEM");
+    /* 旧区跨出用户窗口：拷贝到一半 copy_from_user 失败 */
+    (void)call(c, T_NR_MREMAP, U_BASE + (unsigned long)(U_SIZE - 0x20000u),
+               0x30000UL, 0x40000UL, (unsigned long)T_MREMAP_MAYMOVE);
+    ck_ret(c, -T_EINVAL, "mremap 旧区起点在堆外 → -EINVAL");
+#endif
+
+    /* ------------------------- G. itimer 参数与回写 ------------------ */
+    fresh(c);
+    g_ms = 1000u;
+    u_put32(T_SET_OFF, 0x2000u);
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T_SET_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "屏蔽 SIGALRM");
+    (void)call(c, T_NR_GETITIMER, 1UL, u_ptr(T_TMS2_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "getitimer which 1 → -EINVAL");
+    (void)call(c, T_NR_GETITIMER, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "getitimer 未 arm 且 uold 0 → 0");
+    u_put32(T_TMS_OFF + 0u, 0u);
+    u_put32(T_TMS_OFF + 4u, 0u);
+    u_put32(T_TMS_OFF + 8u, 0u);
+    u_put32(T_TMS_OFF + 12u, 1000000u);
+    (void)call(c, T_NR_SETITIMER, 0UL, u_ptr(T_TMS_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "setitimer usec 1000000 → -EINVAL");
+    (void)call(c, T_NR_SETITIMER, 0UL, u_ptr(U_SIZE + 0x100u), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "setitimer unew 越窗 → -EFAULT");
+    /* 第二段 timeval 越窗：第一段在窗口内、第二段跨出去 */
+    (void)call(c, T_NR_SETITIMER, 0UL, u_ptr(U_SIZE - 4u), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "setitimer 第二段 itimerval 越窗 → -EFAULT");
+    /* 正常 arm：interval 300ms / value 1s */
+    u_put32(T_TMS_OFF + 0u, 0u);
+    u_put32(T_TMS_OFF + 4u, 300000u);
+    u_put32(T_TMS_OFF + 8u, 1u);
+    u_put32(T_TMS_OFF + 12u, 0u);
+    (void)call(c, T_NR_SETITIMER, 0UL, u_ptr(T_TMS_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "setitimer 1s / iv300ms → 0");
+    g_ms = 1400u;
+    u_put32(T_TMS_OFF + 0u, 0u);
+    u_put32(T_TMS_OFF + 4u, 300000u);
+    u_put32(T_TMS_OFF + 8u, 2u);
+    u_put32(T_TMS_OFF + 12u, 0u);
+    (void)call(c, T_NR_SETITIMER, 0UL, u_ptr(T_TMS_OFF),
+               u_ptr(T_TMS2_OFF), 0UL);
+    ck_ret(c, 0, "setitimer 再 arm（回写旧值）→ 0");
+    ck_u((unsigned long)u_get32(T_TMS2_OFF + 4u), 300000UL,
+         "旧 interval = 300ms");
+    ck_u((unsigned long)u_get32(T_TMS2_OFF + 12u), 600000UL,
+         "旧 value 剩余 = 600ms");
+    /* 回写目标越窗 → -EFAULT */
+    (void)call(c, T_NR_SETITIMER, 0UL, u_ptr(T_TMS_OFF),
+               u_ptr(U_SIZE + 0x100u), 0UL);
+    ck_ret(c, -T_EFAULT, "setitimer uold 越窗 → -EFAULT");
+    /* 让周期 tick 真的 +iv 一次（18698） */
+    g_ms = 3800u;
+    (void)call(c, T_NR_GETITIMER, 0UL, u_ptr(T_TMS2_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "跨多个周期后 getitimer → 0");
+    (void)call(c, T_NR_SETITIMER, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "setitimer value 0 → disarm");
+
+    /* --------------------- H. POSIX 定时器参数与回写 ---------------- */
+    fresh(c);
+    g_ms = 1000u;
+    u_put32(T_SEV_OFF + 0u, 0u);
+    u_put32(T_SEV_OFF + 4u, 10u);
+    u_put32(T_SEV_OFF + 8u, 0u);
+    (void)call(c, T_NR_TIMER_CREATE, 1UL, u_ptr(T_SEV_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "timer_create uid 0 → -EFAULT");
+    (void)call(c, T_NR_TIMER_CREATE, 1UL, u_ptr(U_SIZE + 0x100u),
+               u_ptr(T_TID_OFF), 0UL);
+    ck_ret(c, -T_EFAULT, "timer_create sigevent 越窗 → -EFAULT");
+    u_put32(T_SEV_OFF + 4u, 0u);
+    u_put32(T_SEV_OFF + 8u, 2u);
+    (void)call(c, T_NR_TIMER_CREATE, 1UL, u_ptr(T_SEV_OFF),
+               u_ptr(T_TID_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "timer_create notify 2 → -EINVAL");
+    u_put32(T_SEV_OFF + 8u, 0u);
+    (void)call(c, T_NR_TIMER_CREATE, 1UL, u_ptr(T_SEV_OFF),
+               u_ptr(T_TID_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "timer_create signo 0 → -EINVAL");
+    u_put32(T_SEV_OFF + 4u, 0u);
+    u_put32(T_SEV_OFF + 8u, 1u);
+    (void)call(c, T_NR_TIMER_CREATE, 0UL, u_ptr(T_SEV_OFF),
+               u_ptr(T_TID_OFF), 0UL);
+    ck_ret(c, 0, "timer_create SIGEV_NONE → 0");
+    ck_u((unsigned long)u_get32(T_TID_OFF), 1UL, "SIGEV_NONE timer id = 1");
+    u_put32(T_SEV_OFF + 4u, 10u);
+    u_put32(T_SEV_OFF + 8u, 0u);
+    (void)call(c, T_NR_TIMER_CREATE, 1UL, u_ptr(T_SEV_OFF),
+               u_ptr(U_SIZE + 0x100u), 0UL);
+    ck_ret(c, -T_EFAULT, "timer_create 回写 id 越窗 → -EFAULT（已回滚）");
+    (void)call(c, T_NR_TIMER_CREATE, 1UL, u_ptr(T_SEV_OFF),
+               u_ptr(T_TID_OFF), 0UL);
+    ck_ret(c, 0, "timer_create 第 2 个 → 0");
+    (void)call(c, T_NR_TIMER_CREATE, 1UL, u_ptr(T_SEV_OFF),
+               u_ptr(T_TID_OFF), 0UL);
+    ck_ret(c, -T_ENOMEM, "timer_create 第 3 个 → -ENOMEM");
+
+    (void)call(c, T_NR_TIMER_SETTIME, 1UL, 2UL, u_ptr(T_TMS_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "timer_settime flags 2 → -EINVAL");
+    (void)call(c, T_NR_TIMER_SETTIME, 0UL, 0UL, u_ptr(T_TMS_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "timer_settime tid 0 → -EINVAL");
+    (void)call(c, T_NR_TIMER_SETTIME, 3UL, 0UL, u_ptr(T_TMS_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "timer_settime tid 越界 → -EINVAL");
+    (void)call(c, T_NR_TIMER_SETTIME, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "timer_settime unew 0 → -EFAULT");
+    (void)call(c, T_NR_TIMER_SETTIME, 1UL, 0UL, u_ptr(U_SIZE + 0x100u), 0UL);
+    ck_ret(c, -T_EFAULT, "timer_settime unew 越窗 → -EFAULT");
+    u_put32(T_TMS_OFF + 0u, 0u);
+    u_put32(T_TMS_OFF + 4u, 0u);
+    u_put32(T_TMS_OFF + 8u, 1u);
+    u_put32(T_TMS_OFF + 12u, 0u);
+    (void)call(c, T_NR_TIMER_SETTIME, 1UL, 0UL, u_ptr(T_TMS_OFF),
+               u_ptr(T_TMS2_OFF));
+    ck_ret(c, 0, "timer_settime 1s（带 uold）→ 0");
+    g_ms = 1200u;
+    (void)call(c, T_NR_TIMER_SETTIME, 1UL, 0UL, u_ptr(T_TMS_OFF),
+               u_ptr(T_TMS2_OFF));
+    ck_ret(c, 0, "timer_settime 再设（回写剩余）→ 0");
+    ck_u((unsigned long)u_get32(T_TMS2_OFF + 12u), 800000000UL,
+         "旧 value 剩余 = 800ms（nsec）");
+    u_put32(T_TMS_OFF + 0u, 0u);
+    u_put32(T_TMS_OFF + 4u, 0u);
+    u_put32(T_TMS_OFF + 8u, 0u);
+    u_put32(T_TMS_OFF + 12u, 0u);
+    (void)call(c, T_NR_TIMER_SETTIME, 1UL, 0UL, u_ptr(T_TMS_OFF), 0UL);
+    ck_ret(c, 0, "timer_settime value 0 → disarm");
+    u_put32(T_TMS_OFF + 8u, 1500u);
+    (void)call(c, T_NR_TIMER_SETTIME, 1UL, 1UL, u_ptr(T_TMS_OFF), 0UL);
+    ck_ret(c, 0, "timer_settime ABSTIME 1500ms → 0");
+    /* 周期 100ms：跨 150ms 后一次补两次（18723-18725） */
+    u_put32(T_TMS_OFF + 0u, 0u);
+    u_put32(T_TMS_OFF + 4u, 100000000u);
+    u_put32(T_TMS_OFF + 8u, 0u);
+    u_put32(T_TMS_OFF + 12u, 100000000u);
+    g_ms = 1450u;
+    (void)call(c, T_NR_TIMER_SETTIME, 1UL, 0UL, u_ptr(T_TMS_OFF), 0UL);
+    ck_ret(c, 0, "timer_settime 周期 100ms → 0");
+    g_ms = 1700u;
+    (void)call(c, T_NR_TIMER_GETTIME, 1UL, u_ptr(T_TMS2_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "跨周期后 timer_gettime → 0");
+    ck_u((unsigned long)u_get32(T_TMS2_OFF + 12u), 50000000UL,
+         "补两次后剩余 = 50ms（nsec）");
+
+    (void)call(c, T_NR_TIMER_GETTIME, 0UL, u_ptr(T_TMS2_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "timer_gettime tid 0 → -EINVAL");
+    (void)call(c, T_NR_TIMER_GETOVERRUN, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "timer_getoverrun tid 0 → -EINVAL");
+    (void)call(c, T_NR_TIMER_DELETE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "timer_delete tid 越界 → -EINVAL");
+    (void)call(c, T_NR_TIMER_DELETE, 2UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "timer_delete 2 → 0");
+    (void)call(c, T_NR_TIMER_GETOVERRUN, 2UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "删除后 getoverrun → -EINVAL");
+    (void)call(c, T_NR_TIMER_SETTIME, 2UL, 0UL, u_ptr(T_TMS_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "删除后 settime → -EINVAL");
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    t_t5_select(c);
+#endif
+
+    g_ms          = saved_ms;
+    g_restart_rc  = -1;
+    g_block_calls = 0;
+}
+
+/* ============================================================ T6 反向覆盖
+ * t_t5 跑「正常路径 + 主要错误」，这里专挑各对象/子系统的**拒绝分支、回滚
+ * 路径与阻塞重放**：fd 表满时各对象的 ENFILE 与已分配槽位的回滚、对象 dup
+ * 的引用计数、memfd 分块裁剪、eventfd semaphore 的 EFAULT 复原、只读对象上
+ * 的 read/write、inotify wd 复用、epoll 的 DEL/空集/越窗、嵌套 epoll 在
+ * select 里的就绪、xattr 名字窗口尾、process_vm 四个出口、mremap 拷旧区
+ * 失败、itimer/POSIX 定时器的非法参数与删除、*_time64 的 W64 布局分发，以及
+ * timerfd/signalfd/inotify 的阻塞三段与「被忽略的 pending 不打断」。每组自立
+ * fresh()。目的只有一个：让还没被执行到的行被真跑过一次。 */
+static void t_t6(t_ctx *c)
+{
+    uint32 saved_ms = g_ms;
+    int32  fd2;
+    int32  mfd;
+    int32  pfd;
+
+    g_restart_rc  = -1;
+    g_block_calls = 0;
+
+    /* ================================================================ C
+     * memfd 分块裁剪与 SEEK_END（常开，任何档都跑）。 */
+    fresh(c);
+    u_put_str(T_PATH_OFF, "m");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "memfd_create → fd");
+    mfd = (int32)c->ret;
+    memset(&g_user[T_MEM_OFF], 0x41, 3000u);
+    (void)call(c, T_NR_WRITE, (unsigned long)mfd, u_ptr(T_MEM_OFF), 3000UL, 0UL);
+    ck_ret(c, 3000, "memfd 写 3000 字节");
+    (void)call(c, T_NR_LSEEK, (unsigned long)mfd, 0UL, 2UL, 0UL);
+    ck_ret(c, 3000, "memfd lseek SEEK_END = 3000");
+    (void)call(c, T_NR_LSEEK, (unsigned long)mfd, 2950UL, 0UL, 0UL);
+    ck_ret(c, 2950, "memfd lseek SET 2950");
+    (void)call(c, T_NR_READ, (unsigned long)mfd, u_ptr(T_DATA_OFF), 300UL, 0UL);
+    ck_ret(c, 50, "memfd 尾部读被裁剪到 50");
+
+    /* ================================================================ B2
+     * memfd / pidfd 的 dup 引用计数（常开）。 */
+    fresh(c);
+    u_put_str(T_PATH_OFF, "m");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    mfd = (int32)c->ret;
+    (void)call(c, T_NR_DUP, (unsigned long)mfd, 0UL, 0UL, 0UL);
+    fd2 = (int32)c->ret;
+    ck(fd2 >= 3 && fd2 != mfd, "memfd dup → 新 fd");
+    (void)call(c, T_NR_CLOSE, (unsigned long)mfd, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_CLOSE, (unsigned long)fd2, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "memfd 两个 fd 都关掉");
+    (void)call(c, T_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
+    pfd = (int32)c->ret;
+    ck(pfd >= 3, "pidfd_open(7) → fd");
+    (void)call(c, T_NR_DUP, (unsigned long)pfd, 0UL, 0UL, 0UL);
+    fd2 = (int32)c->ret;
+    ck(fd2 >= 3 && fd2 != pfd, "pidfd dup → 新 fd");
+    (void)call(c, T_NR_CLOSE, (unsigned long)pfd, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_CLOSE, (unsigned long)fd2, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "pidfd 两个 fd 都关掉");
+
+    /* ================================================================ I
+     * xattr：名字窗口尾 / 空名字 / listxattr 名字写满但 NUL 越界。 */
+    fresh(c);
+    g_stat_rc   = 0;
+    g_stat_mode = 0u;
+    g_stat_size = 100u;
+    u_put_str(T_PATH_OFF, "/q/z.txt");
+    (void)call(c, T_NR_GETXATTR2, u_ptr(T_PATH_OFF), u_ptr(U_SIZE + 0x100u),
+               u_ptr(T_XVAL_OFF), 8UL);
+    ck_ret(c, -T_EFAULT, "getxattr 名字越窗 → -EFAULT");
+    u_put_str(T_XNAM_OFF, "");
+    (void)call(c, T_NR_GETXATTR2, u_ptr(T_PATH_OFF), u_ptr(T_XNAM_OFF),
+               u_ptr(T_XVAL_OFF), 8UL);
+    ck_ret(c, -T_EINVAL, "getxattr 空名字 → -EINVAL");
+    u_put_str(T_XNAM_OFF, "user.p");
+    u_put_str(T_XVAL_OFF, "v");
+    (void)call5(c, T_NR_SETXATTR, u_ptr(T_PATH_OFF), u_ptr(T_XNAM_OFF),
+                u_ptr(T_XVAL_OFF), 1UL, 0UL);
+    ck_ret(c, 0, "setxattr user.p → 0");
+    (void)call(c, T_NR_LISTXATTR, u_ptr(T_PATH_OFF), u_ptr(U_SIZE - 6u), 7UL, 0UL);
+    ck_ret(c, -T_EFAULT, "listxattr 名字写得下但 NUL 越界 → -EFAULT");
+
+#if (ARKRTOS_USE_DYNLOAD != 1)
+    /* ================================================================ K
+     * mremap：拷旧区跨窗口末尾 → -EFAULT。 */
+    fresh(c);
+    (void)call(c, T_NR_MREMAP, U_BASE + 0x3D0000UL, 0x30080UL, 0x40000UL,
+               T_MREMAP_MAYMOVE);
+    ck_ret(c, -T_EFAULT, "mremap 拷旧区跨窗 → -EFAULT");
+#endif
+
+    /* ================================================================ M
+     * POSIX 定时器：create / 坏 sigevent / settime 旧值越窗 / gettime /
+     * getitimer / setitimer 越窗 / delete 两次。 */
+    fresh(c);
+    (void)call(c, T_NR_TIMER_CREATE, 1UL, 0UL, u_ptr(T_TID_OFF), 0UL);
+    ck_ret(c, 0, "timer_create(1, NULL) → 0");
+    ck_u((unsigned long)u_get32(T_TID_OFF), 1UL, "回写 timer id = 1");
+    (void)call(c, T_NR_TIMER_CREATE, 1UL, u_ptr(U_SIZE - 8u), u_ptr(T_TID_OFF), 0UL);
+    ck_ret(c, -T_EFAULT, "timer_create sigevent 越窗 → -EFAULT");
+    u_put32(T_TMS_OFF + 0u, 0u);
+    u_put32(T_TMS_OFF + 4u, 0u);
+    u_put32(T_TMS_OFF + 8u, 0u);
+    u_put32(T_TMS_OFF + 12u, 10000000u);
+    (void)call(c, T_NR_TIMER_SETTIME, 1UL, 0UL, u_ptr(T_TMS_OFF),
+               u_ptr(U_SIZE - 4u));
+    ck_ret(c, -T_EFAULT, "timer_settime 旧值越窗 → -EFAULT");
+    (void)call(c, T_NR_TIMER_SETTIME, 1UL, 0UL, u_ptr(T_TMS_OFF), 0UL);
+    ck_ret(c, 0, "timer_settime → 0");
+    (void)call(c, T_NR_TIMER_GETTIME, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "timer_gettime old=0 → 0");
+    (void)call(c, T_NR_GETITIMER, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "getitimer old=0 → 0");
+    (void)call(c, T_NR_SETITIMER, 0UL, u_ptr(U_SIZE - 12u), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "setitimer 新值越窗 → -EFAULT");
+    (void)call(c, T_NR_TIMER_DELETE, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "timer_delete 1 → 0");
+    (void)call(c, T_NR_TIMER_DELETE, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "再次 timer_delete → -EINVAL");
+
+    /* ================================================================ N
+     * *_time64 的 W64 布局分发（POSIX 定时器部分，常开；timerfd 那两个
+     * 号只挂在 SELECT 档，见下面的 N2）。 */
+    fresh(c);
+    g_ms = 1000u;
+    (void)call(c, T_NR_TIMER_CREATE, 1UL, 0UL, u_ptr(T_TID_OFF), 0UL);
+    ck_ret(c, 0, "timer_create → 0");
+    memset(&g_user[T_TMS_OFF], 0, 32u);
+    u_put64(T_TMS_OFF + 24u, 5000000ull);
+    (void)call(c, 409u, 1UL, 0UL, u_ptr(T_TMS_OFF), 0UL);
+    ck_ret(c, 0, "timer_settime64(W64) → 0");
+    memset(&g_user[T_TMS2_OFF], 0, 32u);
+    (void)call(c, 408u, 1UL, u_ptr(T_TMS2_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "timer_gettime64(W64) → 0");
+    ck_u((unsigned long)u_get64(T_TMS2_OFF + 24u), 5000000UL,
+         "timer_gettime64 W64 value.nsec = 5ms");
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    {
+        int32 i;
+        int32 efd;
+        int32 tfd;
+        int32 sfd;
+        int32 ep;
+        int32 ino;
+
+        /* ============================================================ N2
+         * timerfd_settime64/gettime64 的 W64 布局分发（SELECT 档才有 timerfd）。 */
+        fresh(c);
+        g_ms = 1000u;
+        (void)call(c, T_NR_TIMERFD_CREATE, 1UL, 0UL, 0UL, 0UL);
+        tfd = (int32)c->ret;
+        ck(tfd >= 3, "timerfd_create → fd");
+        memset(&g_user[T_TMS_OFF], 0, 32u);
+        u_put64(T_TMS_OFF + 24u, 5000000ull);
+        (void)call(c, 411u, (unsigned long)tfd, 0UL, u_ptr(T_TMS_OFF), 0UL);
+        ck_ret(c, 0, "timerfd_settime64(W64) → 0");
+        memset(&g_user[T_TMS2_OFF], 0, 32u);
+        (void)call(c, 410u, (unsigned long)tfd, u_ptr(T_TMS2_OFF), 0UL, 0UL);
+        ck_ret(c, 0, "timerfd_gettime64(W64) → 0");
+        ck_u((unsigned long)u_get64(T_TMS2_OFF + 24u), 5000000UL,
+             "timerfd gettime64 W64 value.nsec = 5ms");
+
+        /* ============================================================ A
+         * fd 表满（2 条 pipe2 + 4 个 eventfd 凑满 8 格；LX_PIPE_MAX 只 2）
+         * 时各对象的 ENFILE 与「已分配对象槽位在 fd 安装失败后回滚」。 */
+        fresh(c);
+        for(i = 0; i < 2; i++)
+        {
+            (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF + (uint32)i * 8u),
+                       0UL, 0UL, 0UL);
+            ck_ret(c, 0, "pipe2 占两格");
+        }
+        for(i = 0; i < 4; i++)
+        {
+            (void)call(c, T_NR_EVENTFD2, 0UL, 0UL, 0UL, 0UL);
+            ck(c->ret_written && ((int32)c->ret >= 3),
+               "eventfd2 填满余下四格");
+        }
+        (void)call(c, T_NR_TIMERFD_CREATE, 1UL, 0UL, 0UL, 0UL);
+        ck_ret(c, -T_ENFILE, "表满 timerfd_create → -ENFILE");
+        memset(&g_user[T_OBJ2_OFF], 0, 8u);
+        (void)call(c, T_NR_SIGNALFD4, (unsigned long)(-1), u_ptr(T_OBJ2_OFF),
+                   8UL, 0UL);
+        ck_ret(c, -T_ENFILE, "表满 signalfd4 → -ENFILE");
+        (void)call(c, T_NR_INOTIFY_INIT1, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, -T_ENFILE, "表满 inotify_init1 → -ENFILE");
+        (void)call(c, T_NR_EPOLL_CREATE1, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, -T_ENFILE, "表满 epoll_create1 → -ENFILE");
+        u_put_str(T_PATH_OFF, "m");
+        (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+        ck_ret(c, -T_ENFILE, "表满 memfd_create → -ENFILE");
+        (void)call(c, T_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
+        ck_ret(c, -T_ENFILE, "表满 pidfd_open → -ENFILE");
+
+        /* ============================================================ B1
+         * eventfd/timerfd/signalfd/epoll/inotify 的 dup 引用计数。 */
+        fresh(c);
+        (void)call(c, T_NR_EVENTFD2, 0UL, 0UL, 0UL, 0UL);
+        efd = (int32)c->ret;
+        (void)call(c, T_NR_DUP, (unsigned long)efd, 0UL, 0UL, 0UL);
+        fd2 = (int32)c->ret;
+        ck(fd2 >= 3 && fd2 != efd, "eventfd dup → 新 fd");
+        (void)call(c, T_NR_CLOSE, (unsigned long)efd, 0UL, 0UL, 0UL);
+        (void)call(c, T_NR_CLOSE, (unsigned long)fd2, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "eventfd 两 fd 关闭");
+        (void)call(c, T_NR_TIMERFD_CREATE, 1UL, 0UL, 0UL, 0UL);
+        tfd = (int32)c->ret;
+        (void)call(c, T_NR_DUP, (unsigned long)tfd, 0UL, 0UL, 0UL);
+        fd2 = (int32)c->ret;
+        ck(fd2 >= 3 && fd2 != tfd, "timerfd dup → 新 fd");
+        (void)call(c, T_NR_CLOSE, (unsigned long)tfd, 0UL, 0UL, 0UL);
+        (void)call(c, T_NR_CLOSE, (unsigned long)fd2, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "timerfd 两 fd 关闭");
+        memset(&g_user[T_OBJ2_OFF], 0, 8u);
+        (void)call(c, T_NR_SIGNALFD4, (unsigned long)(-1), u_ptr(T_OBJ2_OFF),
+                   8UL, 0UL);
+        sfd = (int32)c->ret;
+        ck(sfd >= 3, "signalfd 建成");
+        (void)call(c, T_NR_DUP, (unsigned long)sfd, 0UL, 0UL, 0UL);
+        fd2 = (int32)c->ret;
+        ck(fd2 >= 3 && fd2 != sfd, "signalfd dup → 新 fd");
+        (void)call(c, T_NR_CLOSE, (unsigned long)sfd, 0UL, 0UL, 0UL);
+        (void)call(c, T_NR_CLOSE, (unsigned long)fd2, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "signalfd 两 fd 关闭");
+        (void)call(c, T_NR_EPOLL_CREATE1, 0UL, 0UL, 0UL, 0UL);
+        ep = (int32)c->ret;
+        (void)call(c, T_NR_DUP, (unsigned long)ep, 0UL, 0UL, 0UL);
+        fd2 = (int32)c->ret;
+        ck(fd2 >= 3 && fd2 != ep, "epoll dup → 新 fd");
+        (void)call(c, T_NR_CLOSE, (unsigned long)ep, 0UL, 0UL, 0UL);
+        (void)call(c, T_NR_CLOSE, (unsigned long)fd2, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "epoll 两 fd 关闭");
+        (void)call(c, T_NR_INOTIFY_INIT1, 0UL, 0UL, 0UL, 0UL);
+        ino = (int32)c->ret;
+        (void)call(c, T_NR_DUP, (unsigned long)ino, 0UL, 0UL, 0UL);
+        fd2 = (int32)c->ret;
+        ck(fd2 >= 3 && fd2 != ino, "inotify dup → 新 fd");
+        (void)call(c, T_NR_CLOSE, (unsigned long)ino, 0UL, 0UL, 0UL);
+        (void)call(c, T_NR_CLOSE, (unsigned long)fd2, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "inotify 两 fd 关闭");
+
+        /* ============================================================ D
+         * eventfd semaphore 读越窗后计数复原。 */
+        fresh(c);
+        (void)call(c, T_NR_EVENTFD2, 0UL, T_EFD_SEMAPHORE, 0UL, 0UL);
+        efd = (int32)c->ret;
+        ck(efd >= 3, "semaphore eventfd 建成");
+        u_put64(T_OBJ_OFF, 2ull);
+        (void)call(c, T_NR_WRITE, (unsigned long)efd, u_ptr(T_OBJ_OFF), 8UL, 0UL);
+        ck_ret(c, 8, "写 2 进 semaphore eventfd");
+        (void)call(c, T_NR_READ, (unsigned long)efd, u_ptr(U_SIZE + 0x100u),
+                   8UL, 0UL);
+        ck_ret(c, -T_EFAULT, "semaphore 读越窗 → -EFAULT（计数复原）");
+        (void)call(c, T_NR_READ, (unsigned long)efd, u_ptr(T_OBJ_OFF), 8UL, 0UL);
+        ck_ret(c, 8, "再读成功");
+        ck_u((unsigned long)u_get64(T_OBJ_OFF), 1UL, "semaphore 取 1，剩 1");
+
+        /* ============================================================ E
+         * 只读对象上的 read/write → -EINVAL。 */
+        fresh(c);
+        (void)call(c, T_NR_EPOLL_CREATE1, 0UL, 0UL, 0UL, 0UL);
+        ep = (int32)c->ret;
+        (void)call(c, T_NR_READ, (unsigned long)ep, u_ptr(T_DATA_OFF), 8UL, 0UL);
+        ck_ret(c, -T_EINVAL, "read(epoll) → -EINVAL");
+        (void)call(c, T_NR_TIMERFD_CREATE, 1UL, 0UL, 0UL, 0UL);
+        tfd = (int32)c->ret;
+        (void)call(c, T_NR_WRITE, (unsigned long)tfd, u_ptr(T_DATA_OFF), 8UL, 0UL);
+        ck_ret(c, -T_EINVAL, "write(timerfd) → -EINVAL");
+        (void)call(c, T_NR_INOTIFY_INIT1, 0UL, 0UL, 0UL, 0UL);
+        ino = (int32)c->ret;
+        (void)call(c, T_NR_WRITE, (unsigned long)ino, u_ptr(T_DATA_OFF), 8UL, 0UL);
+        ck_ret(c, -T_EINVAL, "write(inotify) → -EINVAL");
+        (void)call(c, T_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
+        pfd = (int32)c->ret;
+        (void)call(c, T_NR_READ, (unsigned long)pfd, u_ptr(T_DATA_OFF), 8UL, 0UL);
+        ck_ret(c, -T_EINVAL, "read(pidfd) → -EINVAL");
+
+        /* ============================================================ F
+         * inotify：非 inotify fd 上 add → -EINVAL；wd 删除后复用。 */
+        fresh(c);
+        g_stat_rc   = 0;
+        g_stat_mode = 0u;
+        g_stat_size = 100u;
+        (void)call(c, T_NR_EVENTFD2, 0UL, 0UL, 0UL, 0UL);
+        efd = (int32)c->ret;
+        u_put_str(T_PATH_OFF, "/w/a");
+        (void)call(c, T_NR_INOTIFY_ADD_WATCH, (unsigned long)efd,
+                   u_ptr(T_PATH_OFF), 0UL, 0UL);
+        ck_ret(c, -T_EINVAL, "eventfd 上 inotify_add_watch → -EINVAL");
+        (void)call(c, T_NR_INOTIFY_INIT1, 0UL, 0UL, 0UL, 0UL);
+        ino = (int32)c->ret;
+        ck(ino >= 3, "inotify 建成");
+        u_put_str(T_PATH_OFF, "/w/a");
+        (void)call(c, T_NR_INOTIFY_ADD_WATCH, (unsigned long)ino,
+                   u_ptr(T_PATH_OFF), 0UL, 0UL);
+        ck_ret(c, 1, "add /w/a → wd 1");
+        (void)call(c, T_NR_INOTIFY_RM_WATCH, (unsigned long)ino, 1UL, 0UL, 0UL);
+        ck_ret(c, 0, "rm_watch(1) → 0");
+        u_put_str(T_PATH_OFF, "/w/b");
+        (void)call(c, T_NR_INOTIFY_ADD_WATCH, (unsigned long)ino,
+                   u_ptr(T_PATH_OFF), 0UL, 0UL);
+        ck_ret(c, 1, "add /w/b 复用 wd 1");
+
+        /* ============================================================ G
+         * epoll：DEL 后只剩 memfd；越窗 uev；空 ep + task_id 0；pwait2 时窗
+         * 越界。 */
+        fresh(c);
+        (void)call(c, T_NR_EPOLL_CREATE1, 0UL, 0UL, 0UL, 0UL);
+        ep = (int32)c->ret;
+        (void)call(c, T_NR_EVENTFD2, 0UL, 0UL, 0UL, 0UL);
+        efd = (int32)c->ret;
+        u_put_str(T_PATH_OFF, "m");
+        (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+        mfd = (int32)c->ret;
+        ck(ep >= 3 && efd >= 3 && mfd >= 3, "epoll/eventfd/memfd 建成");
+        u_put32(T_EPIN_OFF + 0u, T_EPOLLIN);
+        u_put32(T_EPIN_OFF + 4u, 0u);
+        u_put32(T_EPIN_OFF + 8u, 0u);
+        (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep, T_EPOLL_CTL_ADD,
+                   (unsigned long)efd, u_ptr(T_EPIN_OFF));
+        ck_ret(c, 0, "epoll_ctl ADD eventfd");
+        (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep, T_EPOLL_CTL_ADD,
+                   (unsigned long)mfd, u_ptr(T_EPIN_OFF));
+        ck_ret(c, 0, "epoll_ctl ADD memfd");
+        (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep, T_EPOLL_CTL_DEL,
+                   (unsigned long)efd, 0UL);
+        ck_ret(c, 0, "epoll_ctl DEL eventfd");
+        (void)call(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, u_ptr(T_EPOUT_OFF),
+                   4UL, 0UL);
+        ck_ret(c, 1, "DEL 后只剩 memfd 就绪 → 1");
+        (void)call(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, u_ptr(U_SIZE - 4u),
+                   4UL, 0UL);
+        ck_ret(c, -T_EFAULT, "epoll 结果数组越窗 → -EFAULT");
+        (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep, T_EPOLL_CTL_DEL,
+                   (unsigned long)mfd, 0UL);
+        ck_ret(c, 0, "epoll_ctl DEL memfd");
+        arkrtos_current_task_id = 0;
+        (void)call(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, u_ptr(T_EPOUT_OFF),
+                   4UL, 0UL);
+        ck_ret(c, 0, "空 ep + task_id 0 → 0");
+        arkrtos_current_task_id = 7;
+        u_put32(T_TS_OFF + 0u, 0xFFFFFFFFu);
+        u_put32(T_TS_OFF + 4u, 0u);
+        (void)call5(c, T_NR_EPOLL_PWAIT2, (unsigned long)ep,
+                    u_ptr(T_EPOUT_OFF), 4UL, u_ptr(T_TS_OFF), 0UL);
+        ck_ret(c, -T_EINVAL, "pwait2 时窗 sec=-1 → -EINVAL");
+
+        /* ============================================================ H
+         * 嵌套 epoll：pselect6 读集合里放 epoll，memfd 就绪 → 1。 */
+        fresh(c);
+        (void)call(c, T_NR_EPOLL_CREATE1, 0UL, 0UL, 0UL, 0UL);
+        ep = (int32)c->ret;
+        u_put_str(T_PATH_OFF, "m");
+        (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+        mfd = (int32)c->ret;
+        u_put32(T_EPIN_OFF + 0u, T_EPOLLIN);
+        u_put32(T_EPIN_OFF + 4u, 0u);
+        u_put32(T_EPIN_OFF + 8u, 0u);
+        (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep, T_EPOLL_CTL_ADD,
+                   (unsigned long)mfd, u_ptr(T_EPIN_OFF));
+        ck_ret(c, 0, "epoll_ctl ADD memfd");
+        u_put32(T5S_R + 0u, 1u << (uint32)ep);
+        u_put32(T5S_R + 4u, 0u);
+        (void)call6(c, T_NR_PSELECT6, (unsigned long)(ep + 1), u_ptr(T5S_R),
+                    0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 1, "pselect6 读集合含 epoll（memfd 就绪）→ 1");
+
+        /* ============================================================ J
+         * process_vm：flags≠0；writev/readv 的本地与远端越窗四出口。 */
+        fresh(c);
+        (void)call6(c, T_NR_PROCESS_VM_WRITEV, 7UL, u_ptr(T_IOVL_OFF), 0UL,
+                    u_ptr(T_IOVR_OFF), 0UL, 1UL);
+        ck_ret(c, -T_EINVAL, "process_vm flags≠0 → -EINVAL");
+        iov_put(T_IOVL_OFF, U_BASE + U_SIZE - 4u, 8u);
+        iov_put(T_IOVR_OFF, u_ptr(T_DATA_OFF), 8u);
+        (void)call6(c, T_NR_PROCESS_VM_WRITEV, 7UL, u_ptr(T_IOVL_OFF), 1UL,
+                    u_ptr(T_IOVR_OFF), 1UL, 0UL);
+        ck_ret(c, -T_EFAULT, "writev 本地越窗 → -EFAULT");
+        iov_put(T_IOVL_OFF, u_ptr(T_DATA_OFF), 8u);
+        iov_put(T_IOVR_OFF, U_BASE + U_SIZE - 4u, 8u);
+        (void)call6(c, T_NR_PROCESS_VM_WRITEV, 7UL, u_ptr(T_IOVL_OFF), 1UL,
+                    u_ptr(T_IOVR_OFF), 1UL, 0UL);
+        ck_ret(c, -T_EFAULT, "writev 远端越窗 → -EFAULT");
+        iov_put(T_IOVL_OFF, u_ptr(T_DATA_OFF), 8u);
+        iov_put(T_IOVR_OFF, U_BASE + U_SIZE - 4u, 8u);
+        (void)call6(c, T_NR_PROCESS_VM_READV, 7UL, u_ptr(T_IOVL_OFF), 1UL,
+                    u_ptr(T_IOVR_OFF), 1UL, 0UL);
+        ck_ret(c, -T_EFAULT, "readv 远端越窗 → -EFAULT");
+        iov_put(T_IOVL_OFF, U_BASE + U_SIZE - 4u, 8u);
+        iov_put(T_IOVR_OFF, u_ptr(T_DATA_OFF), 8u);
+        (void)call6(c, T_NR_PROCESS_VM_READV, 7UL, u_ptr(T_IOVL_OFF), 1UL,
+                    u_ptr(T_IOVR_OFF), 1UL, 0UL);
+        ck_ret(c, -T_EFAULT, "readv 本地越窗 → -EFAULT");
+
+        /* ============================================================ L
+         * timerfd_settime：value.nsec 越界 → -EINVAL；旧值越窗 → -EFAULT。 */
+        fresh(c);
+        (void)call(c, T_NR_TIMERFD_CREATE, 1UL, 0UL, 0UL, 0UL);
+        tfd = (int32)c->ret;
+        ck(tfd >= 3, "timerfd 建成");
+        u_put32(T_TMS_OFF + 0u, 0u);
+        u_put32(T_TMS_OFF + 4u, 0u);
+        u_put32(T_TMS_OFF + 8u, 0u);
+        u_put32(T_TMS_OFF + 12u, 2000000000u);
+        (void)call(c, T_NR_TIMERFD_SETTIME, (unsigned long)tfd, 0UL,
+                   u_ptr(T_TMS_OFF), 0UL);
+        ck_ret(c, -T_EINVAL, "timerfd_settime nsec=2e9 → -EINVAL");
+        u_put32(T_TMS_OFF + 12u, 1000000u);
+        (void)call(c, T_NR_TIMERFD_SETTIME, (unsigned long)tfd, 0UL,
+                   u_ptr(T_TMS_OFF), u_ptr(U_SIZE - 4u));
+        ck_ret(c, -T_EFAULT, "timerfd_settime 旧值越窗 → -EFAULT");
+
+        /* ============================================================ O
+         * timerfd/signalfd/inotify 的阻塞三段与参数边界。 */
+        fresh(c);
+        g_ms = 1000u;
+        (void)call(c, T_NR_TIMERFD_CREATE, 1UL, 0UL, 0UL, 0UL);
+        tfd = (int32)c->ret;
+        ck(tfd >= 3, "timerfd 建成");
+        u_put32(T_TMS_OFF + 0u, 0u);
+        u_put32(T_TMS_OFF + 4u, 0u);
+        u_put32(T_TMS_OFF + 8u, 0u);
+        u_put32(T_TMS_OFF + 12u, 100000000u);
+        (void)call(c, T_NR_TIMERFD_SETTIME, (unsigned long)tfd, 0UL,
+                   u_ptr(T_TMS_OFF), 0UL);
+        ck_ret(c, 0, "timerfd 装 100ms");
+        (void)call(c, T_NR_READ, (unsigned long)tfd, u_ptr(T_DATA_OFF), 4UL, 0UL);
+        ck_ret(c, -T_EINVAL, "timerfd 读 want<8 → -EINVAL");
+        g_restart_rc = -1;
+        (void)call(c, T_NR_READ, (unsigned long)tfd, u_ptr(T_DATA_OFF), 8UL, 0UL);
+        ck_ret(c, -T_EAGAIN, "timerfd 未到期读无端口 → -EAGAIN");
+        g_restart_rc  = 0;
+        g_block_calls = 0;
+        (void)call(c, T_NR_READ, (unsigned long)tfd, u_ptr(T_DATA_OFF), 8UL, 0UL);
+        ck_pending(c, "timerfd 未到期读 → 登记重放");
+        ck(g_block_calls == 1, "timerfd 未到期读睡一个时间片");
+        g_restart_rc = -1;
+        memset(&g_user[T_OBJ2_OFF], 0, 8u);
+        (void)call(c, T_NR_SIGNALFD4, (unsigned long)(-1), u_ptr(T_OBJ2_OFF),
+                   8UL, 0UL);
+        sfd = (int32)c->ret;
+        ck(sfd >= 3, "signalfd 建成");
+        (void)call(c, T_NR_READ, (unsigned long)sfd, 0UL, 128UL, 0UL);
+        ck_ret(c, -T_EFAULT, "signalfd 读 ua=0 → -EFAULT");
+        (void)call(c, T_NR_READ, (unsigned long)sfd, u_ptr(T_SFD_OFF), 128UL, 0UL);
+        ck_ret(c, -T_EAGAIN, "signalfd 无命中读无端口 → -EAGAIN");
+        g_restart_rc  = 0;
+        g_block_calls = 0;
+        (void)call(c, T_NR_READ, (unsigned long)sfd, u_ptr(T_SFD_OFF), 128UL, 0UL);
+        ck_pending(c, "signalfd 无命中读 → 登记重放");
+        ck(g_block_calls == 1, "signalfd 读睡一个时间片");
+        g_restart_rc = -1;
+        (void)call(c, T_NR_INOTIFY_INIT1, 0UL, 0UL, 0UL, 0UL);
+        ino = (int32)c->ret;
+        ck(ino >= 3, "inotify 建成");
+        (void)call(c, T_NR_READ, (unsigned long)ino, u_ptr(T_DATA_OFF), 8UL, 0UL);
+        ck_ret(c, -T_EINVAL, "inotify 读 want<16 → -EINVAL");
+        (void)call(c, T_NR_READ, (unsigned long)ino, u_ptr(T_DATA_OFF), 16UL, 0UL);
+        ck_ret(c, -T_EAGAIN, "inotify 无事件读无端口 → -EAGAIN");
+        g_restart_rc  = 0;
+        g_block_calls = 0;
+        (void)call(c, T_NR_READ, (unsigned long)ino, u_ptr(T_DATA_OFF), 16UL, 0UL);
+        ck_pending(c, "inotify 无事件读 → 登记重放");
+        ck(g_block_calls == 1, "inotify 读睡一个时间片");
+        g_restart_rc = -1;
+
+        /* ============================================================ P
+         * 被忽略的 pending 不打断阻塞读。 */
+        fresh(c);
+        ck(sig_install_act(c, 10u, 1UL, 0UL, 0UL) == 0, "SIGUSR1 设 SIG_IGN");
+        (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+        (void)call(c, T_NR_EVENTFD2, 0UL, 0UL, 0UL, 0UL);
+        efd = (int32)c->ret;
+        g_restart_rc  = 0;
+        g_block_calls = 0;
+        (void)call(c, T_NR_READ, (unsigned long)efd, u_ptr(T_DATA_OFF), 8UL, 0UL);
+        ck_pending(c, "忽略的 SIGUSR1 不打断 eventfd 读");
+        ck(g_block_calls == 1, "eventfd 读仍睡一个时间片");
+        fresh(c);
+        (void)call(c, T_NR_KILL, 7UL, 17UL, 0UL, 0UL);
+        (void)call(c, T_NR_EVENTFD2, 0UL, 0UL, 0UL, 0UL);
+        efd = (int32)c->ret;
+        g_restart_rc  = 0;
+        g_block_calls = 0;
+        (void)call(c, T_NR_READ, (unsigned long)efd, u_ptr(T_DATA_OFF), 8UL, 0UL);
+        ck_pending(c, "默认忽略的 SIGCHLD 不打断 eventfd 读");
+        ck(g_block_calls == 1, "eventfd 读仍睡一个时间片");
+    }
+#endif /* ARKRTOS_USE_LINUX_SELECT == 1 */
+
+    g_ms          = saved_ms;
+    g_restart_rc  = -1;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 7;
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 /* 两档各一个读数：asm-generic 档读 "LINUX-ABI HOST OK"，ARM 档读
@@ -13611,6 +15723,9 @@ int main(void)
     t_compat_t2b(&c);
     t_compat_t2c(&c);
     t_compat_t2f(&c);
+    t_t4(&c);
+    t_t5(&c);
+    t_t6(&c);
     t_compat_t2d(&c);
     t_flock(&c);
     t_sigsuspend(&c);
@@ -13631,6 +15746,7 @@ int main(void)
     t_pselect6(&c);
     t_ppoll(&c);
     t_flock_block(&c);
+    t_events(&c);
 #endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     t_socket(&c);
