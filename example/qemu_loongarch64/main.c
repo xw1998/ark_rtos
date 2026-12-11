@@ -108,6 +108,12 @@ extern int32 arkrtos_cpp_demo_run(void);
 #if defined(ARKRTOS_NET_DEMO) && (ARKRTOS_NET_DEMO == 1)
 extern int32 arkrtos_net_demo_register(void);
 #endif
+/* ark_tcp 的同一套演示（见 arktcp_demo.c）：自己 `arkrtos_arktcp_init()` + 在
+ * 自己的循环里泵帧（ark_tcp 单上下文），不调 arkrtos_arktcp_start()——那是给
+ * "命令到才上线"的板子用的，与演示同时存在就会变成两条任务各泵一次这张卡。 */
+#if defined(ARKRTOS_ARKTCP_DEMO) && (ARKRTOS_ARKTCP_DEMO == 1)
+extern int32 arkrtos_arktcp_demo_register(void);
+#endif
 
 /* 任务栈：LoongArch 没有硬件压栈，只有软件帧，512 字（4 KB）很宽裕。
  * 栈必须是静态的（QEMU 上也没有堆分配器可用）。 */
@@ -2717,6 +2723,16 @@ int main(void)
         int32 id_net = arkrtos_net_demo_register();
 
         ARKRTOS_CONSOLE_PRINTF("[boot] net task=%lu\n", (unsigned long)((uint32)id_net));
+    }
+#endif
+
+#if defined(ARKRTOS_ARKTCP_DEMO) && (ARKRTOS_ARKTCP_DEMO == 1)
+    /* ark_tcp 演示任务：优先级 13、1 ms 一拍。它在自己的循环里既泵帧又发
+     * ping（ark_tcp 单上下文），见 arktcp_demo.c 顶部那条约束。 */
+    {
+        int32 id_arktcp = arkrtos_arktcp_demo_register();
+
+        ARKRTOS_CONSOLE_PRINTF("[boot] arktcp task=%lu\n", (unsigned long)((uint32)id_arktcp));
     }
 #endif
 

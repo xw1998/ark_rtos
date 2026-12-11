@@ -198,6 +198,49 @@ char *strchr(const char *s, int c)
         s++;
     }
 }
+char *strcat(char *dst, const char *src)
+{
+    char *d = dst;
+
+    while(*d != '\0')
+    {
+        d++;
+    }
+
+    while(*src != '\0')
+    {
+        *d = *src;
+        d++;
+        src++;
+    }
+    *d = '\0';
+
+    return dst;
+}
+
+char *strstr(const char *hay, const char *needle)
+{
+    unsigned long n;
+
+    if(*needle == '\0')
+    {
+        return (char *)hay;
+    }
+
+    n = strlen(needle);
+
+    while(*hay != '\0')
+    {
+        if((*hay == *needle) && (strncmp(hay, needle, n) == 0))
+        {
+            return (char *)hay;
+        }
+        hay++;
+    }
+
+    return 0;
+}
+
 
 /* ============================================================
  * 格式化输出：vsnprintf / snprintf

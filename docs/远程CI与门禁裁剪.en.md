@@ -72,10 +72,12 @@ not Git Bash, and set these before starting (each entry is a false red already s
 not a precaution):
 
 ```bash
-export PATH="D:/AItools/msys2/msys64/ucrt64/bin:D:/AItools/msys2/msys64/mingw32/bin:D:/AItools/msys2/msys64/usr/bin:$PATH"
+export PATH="D:/AItools/msys2/msys64/mingw32/bin:D:/AItools/msys2/msys64/ucrt64/bin:D:/AItools/msys2/msys64/usr/bin:/d/PortableGit/cmd:$PATH"
 export TMP=/d/AItools/tmp TEMP=/d/AItools/tmp TMPDIR=/d/AItools/tmp
 export CC="D:/AItools/msys2/msys64/mingw32/bin/gcc.exe"
+export ARKRTOS_HOST_CC="D:/AItools/msys2/msys64/mingw32/bin/gcc.exe"
 export ZIG_GLOBAL_CACHE_DIR='D:/AItools/tmp/zig-cache' ZIG_LOCAL_CACHE_DIR='D:/AItools/tmp/zig-cache'
+export PYTHONUTF8=1 PYTHONIOENCODING=utf-8
 ```
 
 1. **bash must be the MSYS2 one.** `fdt`'s host self-test links `.exe` files under
@@ -88,12 +90,26 @@ there, and `smp` / `imx6ul-*` / `paging` / `elf` / `smp-sym` locate them with
 3. **`TMP` / `TEMP` / `TMPDIR` must point at `/d/AItools/tmp` (MSYS form)**: with
 the Git-Bash default, msys2 `cc1` / `as` fall back to `C:\Windows` and fail with
 `Fatal error: can't create C:\Windows\ccXXXX.o`. Temp files never go to C: here.
-4. **`CC` must be the mingw32 gcc**: with `ucrt64/bin` first on PATH, `which gcc`
-picks the ucrt64 one, whose binutils report the same `cannot open output file` on
-non-ASCII paths. `test_fdt.py`'s `find_gcc()` reads `CC` first, so pinning it is enough.
+4. **`CC` and `ARKRTOS_HOST_CC` must both be the mingw32 gcc, with `mingw32/bin`
+ahead of `ucrt64/bin` on PATH**: with `ucrt64/bin` first, `which gcc` picks the
+ucrt64 one (x86_64, not i686/ILP32), whose binutils report the same `cannot open
+output file` on non-ASCII paths. Worse, `ci_gate._find_host_cc()` only honours
+`ARKRTOS_HOST_CC` and `HOST_CC_CANDIDATES`, then falls back to `which gcc`; landing
+on the ucrt64 x86_64 gcc makes 16 host checks fail together (`warn-clean` 72 TU /
+1175 warnings, `linux-abi-host` futex want 0x3 got 0x4, ...) and looks like broken
+code. So pin `CC` (read first by `test_fdt.py`'s `find_gcc()`) **and**
+`ARKRTOS_HOST_CC`, and fix the PATH order too.
 5. **zig needs an explicit cache**: `musl-dyn` builds its fixture with `zig cc`, and
 under MSYS2's `HOME` zig reports `unable to resolve zig cache directory:
 AppDataDirUnavailable`; point both `ZIG_*_CACHE_DIR` at a writable directory.
+6. **`git` must be on PATH**: MSYS2 bash ships no git, and `ci_gate._run_check()`
+spawns children that call `git` immediately; without it they die with
+`FileNotFoundError: 'git'` and every git-dependent check fails. Add
+`/d/PortableGit/cmd` (or your PortableGit `cmd` dir) to PATH.
+7. **`PYTHONUTF8=1 PYTHONIOENCODING=utf-8`**: otherwise a gate line containing a
+Greek letter (`:η`) raises `UnicodeEncodeError: 'gbk' codec can't encode '\u03f5'`
+and the run dies. Start Python itself with `env -u PYTHONHOME -u PYTHONPATH` (the
+host `PYTHONHOME` points at C:\ 3.12 and yields `SRE module mismatch`).
 
 `tools/arkvm_gate.py` handles items 2 and 3 itself: `build()` prepends `ucrt64/bin`
 and `usr/bin` to the child `PATH`, pins `TMP*` to `D:/AItools/tmp`, and calls `make`

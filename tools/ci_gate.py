@@ -141,6 +141,7 @@ def skip(check, detail):
 EXCLUSIVE_CHECKS = frozenset((
     "fdt", "smp-sym", "la64-build", "elf", "linux-abi", "fork", "posix-rw",
     "arkvm", "mps2-m4", "shell-auth", "bus-crypto", "net-virtio", "bus-line",
+    "arktcp-qemu",
     "dynlink", "realbin", "musl-dyn", "icount-stack", "cpp", "stack-guard",
     "payload-sign", "puthex", "ushell-host", "svc-wide", "svc-args-mini",
     "imx6ul-lxabi", "modld", "la32-mcu",
@@ -3763,6 +3764,27 @@ def check_arktcp_host():
     else:
         fail("arktcp-host", txt[-360:])
 
+def check_arktcp_qemu():
+    """ark_tcp 上 QEMU 真网卡（LA64 virtio-net）并抓包核对。
+
+    arktcp-host 只证明协议栈在宿主上处理合成帧是对的；板级那一层（板级
+    Makefile 是否把 ark_tcp 编进去了、init 能否挂上真网卡、帧能否出到 PCIe
+    再回来）它一概不覆盖。而这一层恰恰是最容易「长得像通过」的地方：回环
+    netif 能让回调跑，日志里的一句 reply 也证明不了帧出过芯片。
+
+    所以 tools/arktcp_qemu_gate.py 的判据落在 QEMU filter-dump 的 pcap 上
+    （ARP 一来一回 + 三条 echo 往返，MAC / id=16722 / seq / 32 字节负载全对），
+    并带一档 `-net none` 必须失败的反假绿，外加十种坏日志/坏 pcap 的变异自检。
+    它会 clean 重编两档（make 不跟踪 EXTRA_CFLAGS），所以放进互斥泳道；
+    缺工具链是 FAIL，不是跳过。
+    """
+    r = _run_check([sys.executable, os.path.join("tools", "arktcp_qemu_gate.py")])
+    txt = ((r.stdout or "") + (r.stderr or "")).strip()
+    if r.returncode == 0 and "ARKTCP-QEMU-GATE OK" in txt:
+        ok("arktcp-qemu", txt.splitlines()[-1])
+    else:
+        fail("arktcp-qemu", txt[-360:])
+
 def check_elf_host():
     """The ELF loader's static path, driven on the host.
 
@@ -7258,6 +7280,7 @@ LOCAL_TOOLCHAIN = {
     "svc-wide": "pure python (source assertions)",
     "dynlink": "LA64 cross gcc + qemu-system-loongarch64",
     "net-virtio": "LA64 cross gcc + qemu-system-loongarch64",
+    "arktcp-qemu": "LA64 cross gcc + qemu-system-loongarch64",
     "bus-line": "LA64 cross gcc + qemu-system-loongarch64",
     "realbin": "LA64 cross gcc (+ loongarch64-linux-gnu-readelf for one check)",
     "musl-dyn": "zig cc + self-built musl LA64 sysroot (ARKRTOS_MUSL_LA64) + "
@@ -7379,6 +7402,7 @@ CHECK_TABLE = (
     ("net-virtio", check_net_virtio),
     ("arktcp-sync", check_arktcp_sync),
     ("arktcp-host", check_arktcp_host),
+    ("arktcp-qemu", check_arktcp_qemu),
     ("elf-host", check_elf_host),
     ("linux-abi-host", check_linux_abi_host),
     ("mini-host", check_mini_host),

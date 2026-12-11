@@ -18,12 +18,21 @@
 | 网卡 | `arkrtos_net_dev.h` 契约 | **同一条契约**（复用同一个驱动） |
 | 接入层 | `kernelsrc/components/lwip/port/lwip_netif_link.c` | `kernelsrc/components/ark_tcp/arkrtcp_glue.c` |
 | 缺省 | 关 | 关 |
-| 现状 | QEMU virtio 抓包档已过 | 宿主全栈自检已过，**QEMU/真板档未跑** |
+| 现状 | QEMU virtio 抓包档已过 | 宿主全栈自检 + **QEMU virtio 抓包档已过**（真板未接） |
 
-两者**不要同时打开**：同一块板上两个栈各自泵同一张网卡，会互抢 rx 帧
-（见第 8 节的欠账）。当前 `board/qemu_loongarch64/drvnet.c` 的守卫是
-`#if (ARKRTOS_USE_NET_VIRTIO == 1)`，而 `ARKRTOS_USE_NET_VIRTIO` 会强制
-`ARKRTOS_USE_LWIP=1`，所以默认组合下 ark_tcp 拿不到这块网卡。
+两者在**接了真网卡时不要同时打开**：同一块板上两个 net 任务各自抽同一张
+网卡的 rx 环，帧会被一方抢走（症状是两边都「偶尔丢包」）。这条互斥已经
+钉死在 `kernelsrc/include/arkrtos_features.h` 里唯一的 `#error`：
+`ARKRTOS_USE_NET_VIRTIO && ARKRTOS_USE_LWIP && ARKRTOS_USE_ARK_TCP` 同时
+为 1 直接编译失败。没有网卡时两套栈各自只走回环，不算冲突——宿主门禁要
+的就是两个档分别跑，不挡。
+
+网卡驱动 `board/qemu_loongarch64/drvnet.c` 本身**一行没改**：它只认
+`arkrtos_net_dev.h` 四条契约，跟哪个栈消费无关。为了让 ark_tcp 也能挂上
+同一张卡，改的是「依赖」这一侧：`ARKRTOS_USE_NET_VIRTIO` 的 Kconfig 依赖
+从「只认 lwIP」放宽成「lwIP **或** ark_tcp」，`features.h` 里「网卡开着就
+强抬 lwIP」的默认也改成「选了 ark_tcp 就不再强抬」（否则会多挂一条 lwIP
+服务任务、链接期缺 `arkrtos_lwip_start`）。
 
 ## 2. 怎么开
 
@@ -169,6 +178,28 @@ GCC 16 下 46506 checks / 0 failures。它不进内核构建路径（`test/` 不
 **这条门禁不证明的事**：真网卡与真时序、板级 Makefile 是否把这两个 TU 编进
 镜像、两个协议栈同板共存、以及下面第 8 节的每一项。
 
+### 6.1 QEMU 板级档（`tools/arktcp_qemu_gate.py`）
+
+上面宿主那一层之外，`tools/arktcp_qemu_gate.py`（ci_gate 里的 `arktcp-qemu`
+一项）在 QEMU loongarch64 virt 上接**真 virtio-net** 跑一遍，判据落在
+`filter-dump` 抓的 pcap 上，共 10 项：
+
+- A 默认关 / Kconfig 依赖 / features 守卫 / Makefile 分支 四条静态断言；
+- B `clean` + 带 `-DARKRTOS_USE_ARK_TCP=1 -DARKRTOS_USE_NET_VIRTIO=1
+  -DARKRTOS_ARKTCP_DEMO=1` 全量重编；
+- C QEMU 串口读数：`netif up: virtio-net ip 10.0.2.15/24 gw 10.0.2.2`、
+  `mac 52:54:00:12:34:56`、`ping: 3/3 ok`、`stats tx=4 rx=4 last_len=32`、
+  `demo: done`；
+- D pcap 逐帧核对：ARP request(op1)+ARP reply(op2) + 3×(echo request
+  type8 + echo reply type0)，MAC / ICMP id=16722 / seq / 32 字节负载全对；
+- E 反假绿：`-net none` 档必须只报 `no net device (init rc=1)`；外加十种
+  坏日志/坏 pcap 的变异自检，证明判据不是「只会判绿」。
+
+演示（`example/qemu_loongarch64/arktcp_demo.c`）**自己** `arkrtos_arktcp_init()`
+并在自己的循环里泵帧（ark_tcp 是单上下文模型），不调 `arkrtos_arktcp_start()`
+（那是「命令到才上线」的板子用的，与演示同时存在会让两条任务各泵一次这张卡）。
+栈用 8 KB：ARP / IPv6 解析的局部缓冲都在栈上，4 KB 不够。
+
 ## 7. Shell
 
 `net` 命令（`ARKRTOS_ARK_TCP_SHELL=1` 且 `SHELL_ENABLE=1`）：
@@ -183,9 +214,9 @@ net up         → 打印当前地址与链路状态
 
 | 欠账 | 症状 | 下一步 |
 |---|---|---|
-| **QEMU 板级档未跑** | 只有宿主读数，没有抓包证据 | `board/qemu_loongarch64/drvnet.c` 的守卫要改成 `ARKRTOS_USE_ARK_TCP == 1` 也能编；再写演示（`arktcp_icmp_echo_request` + 回显回调）与 pcap 判据 |
-| **两个栈同板互斥未做** | 同开时两个任务抢同一张网卡的 rx | 开档时 `#error` 或 Kconfig `depends` 互斥 |
+| ~~QEMU 板级档未跑~~（**2026-12-11 已解决**） | ~~只有宿主读数，没有抓包证据~~ | 已写 `tools/arktcp_qemu_gate.py`（10 项：静态断言 + clean 重编 + 串口读数 + pcap 逐帧 + `-net none` 反假绿 + 变异自检）并接入 ci_gate 的 `arktcp-qemu`（互斥泳道），见 6.1 |
+| ~~两个栈同板互斥未做~~（**2026-12-11 已解决**） | ~~同开时两个任务抢同一张网卡的 rx~~ | `arkrtos_features.h` 里唯一的 `#error`：有网卡时两栈同开直接编译失败（无网卡不挡，宿主门禁要两档分别跑） |
 | **真板未接** | 无 L3 读数 | 需要一块真网卡板 |
-| **`drvnet.c` 守卫未改** | 见上 | 同上 |
+| ~~`drvnet.c` 守卫未改~~（**2026-12-11 改法订正**） | ~~见上~~ | 实际**没改 `drvnet.c`**：它只认 `arkrtos_net_dev.h` 契约。改的是依赖侧——`Kconfig.net` 的 `ARKRTOS_USE_NET_VIRTIO` 依赖放宽为 `LWIP \|\| ARK_TCP`，`features.h` 里「网卡强抬 lwIP」改成「选了 ark_tcp 不再强抬」 |
 | ~~ark_vm 源仓库落后一版~~（**2026-12-11 订正：误判**） | 当时看到本地 `ark_vm` 停在 0.1.0 就判定「0.2.2 的 commit 已不存在」。真实原因是本地仓库没 `git fetch`：远端 `origin/master` 早已到 0.4.0（`ee7bba4`），0.2.2（`6356d39`）一直在，且其 `dist/arkvm_amalgam.{h,c}` 与内核 vendored 副本归一化后**字节相同** | 已按正常路径 `sync_arkvm.py --apply` 把内核升到 0.4.0（见 `kernelsrc/components/arkvm/VENDOR.md`），不需要反向重建 |
 | ~~ark_tcp 源仓库 `make test` 在本机跑不起来~~（**2026-12-11 解决**） | 表象是 cc1 的临时 `.s` 落在 `C:\Windows`；真实原因是跑法：`PATH` 里没有 `mingw32/bin`（`cc1.exe` 依赖同目录 DLL，起不来时 gcc 静默 rc=1，报错却指向临时文件），`TMP` 也不是可写的 MSYS 路径 | MSYS2 bash + `PATH` 前置 `mingw32/bin:usr/bin` + `TMP/TEMP/TMPDIR` 指到 `/d/AItools/tmp`，`make -j8` 实测 **46506 checks / 0 fail**；跑法已写进 ark_tcp 仓的 README |

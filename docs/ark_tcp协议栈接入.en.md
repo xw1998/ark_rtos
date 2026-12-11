@@ -11,14 +11,17 @@ the numbers and the judgements; no new claims or readings are added here.
 `kernelsrc/components/ark_tcp/` as a **second** TCP/IP stack, side by side with
 the existing lwIP port. Both sit on the same NIC contract
 (`kernelsrc/include/arkrtos_net_dev.h`); both default to off; they are selected
-by their own switches and must not be enabled together on one board.
+by their own switches and must not be enabled together **on a board with a real
+NIC** (that case is a hard `#error` in `arkrtos_features.h`; without a NIC both
+stacks only run over loopback, which the host gate relies on to run each tier
+separately).
 
 | | lwIP (`ARKRTOS_USE_LWIP`) | ark_tcp (`ARKRTOS_USE_ARK_TCP`) |
 |---|---|---|
 | Source | upstream lwIP + this repo's netif layer | in-repo stack, whole `src/` vendored |
 | Glue | `components/lwip/port/lwip_netif_link.c` | `components/ark_tcp/arkrtcp_glue.c` |
 | Default | off | off |
-| Evidence | QEMU virtio pcap gate passes | host full-stack self-test passes; **no QEMU/board run yet** |
+| Evidence | QEMU virtio pcap gate passes | host full-stack self-test **and QEMU virtio pcap gate pass** (no real board yet) |
 
 ## 2. How to enable
 
@@ -93,13 +96,32 @@ objects (verified with `nm`).
 Not covered: a real NIC, timing, whether the board Makefile compiles these two
 units, and two stacks on one board.
 
+### 6.1 QEMU board tier (`tools/arktcp_qemu_gate.py`)
+
+The `arktcp-qemu` check closes the board-level gap on QEMU loongarch64 virt with
+**real virtio-net**, judging on the `filter-dump` pcap (10 criteria): four static
+assertions (default-off / Kconfig / features guard / Makefile branch); a `clean`
+rebuild with `-DARKRTOS_USE_ARK_TCP=1 -DARKRTOS_USE_NET_VIRTIO=1
+-DARKRTOS_ARKTCP_DEMO=1`; serial readings (`netif up: virtio-net ip
+10.0.2.15/24 gw 10.0.2.2`, `mac 52:54:00:12:34:56`, `ping: 3/3 ok`, `stats tx=4
+rx=4 last_len=32`, `demo: done`); per-frame pcap checks (ARP request/reply +
+3× echo request/reply, all with the right MAC / ICMP id=16722 / seq / 32-byte
+payload); and a `-net none` anti-false-green plus ten mutation self-checks. The
+demo (`example/qemu_loongarch64/arktcp_demo.c`) drives `arkrtos_arktcp_init()`
+and pumps frames in its own loop (ark_tcp is single-context) — it does not call
+`arkrtos_arktcp_start()`. Its stack is 8 KB because ARP/IPv6 parsing keeps locals
+on the stack.
+
 ## 7. Open items
 
-* QEMU board tier: `board/qemu_loongarch64/drvnet.c` is guarded by
-  `ARKRTOS_USE_NET_VIRTIO`, which forces lwIP on; enabling ark_tcp there needs a
-  guard change plus a demo and a pcap criterion.
-* Mutual exclusion of the two stacks on one board (`#error` or Kconfig
-  `depends`).
+* ~~QEMU board tier~~ (**done 2026-12-11**): `tools/arktcp_qemu_gate.py`
+  (`arktcp-qemu`, exclusive lane) — see 6.1. Note `drvnet.c` was **not** touched:
+  it only knows the `arkrtos_net_dev.h` contract; the change is on the dependency
+  side (`Kconfig.net` relaxes `ARKRTOS_USE_NET_VIRTIO` to `LWIP || ARK_TCP`, and
+  `features.h` no longer force-raises lwIP once ark_tcp is chosen).
+* ~~Mutual exclusion of the two stacks on one board~~ (**done 2026-12-11**): a
+  single `#error` in `arkrtos_features.h` fails the build when both stacks share
+  `ARKRTOS_USE_NET_VIRTIO`; without a NIC it is not triggered.
 * No board (L3) reading.
 * ~~ark_vm drift~~ (**corrected 2026-12-11: that was a misreading**). The local
   `ark_vm` clone sat at 0.1.0 only because it had never been fetched; the remote

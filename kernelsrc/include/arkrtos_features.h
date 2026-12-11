@@ -1373,8 +1373,10 @@
  * loongarch64 virt）。为什么它和 ARKRTOS_USE_LWIP 分开：协议栈是协议栈，
  * 网卡是网卡；关掉这一档时 lwIP 仍是一张回环网卡，一个字节都不变。
  *
- * 依赖 ARKRTOS_USE_LWIP=1（没有协议栈就没有 netif 可接），单独打开会被
- * 下面的一致性检查挡住。
+ * 依赖**一套协议栈**：lwIP（`ARKRTOS_USE_LWIP=1`）或 ark_tcp
+ * （`ARKRTOS_USE_ARK_TCP=1`），二者之一必须打开；两个都不开时下面的一致性
+ * 检查会挡住。网卡与协议栈是两件事：这张驱动只认 `arkrtos_net_dev.h`
+ * 四条契约，跟哪个栈消费它无关（2026-12-11 起 ark_tcp 也能挂上去）。
  *
  * 诚实边界：这是 QEMU 的虚拟网卡，不是真 PHY。它证明的是内核能驱动一张
  * 真的以太网控制器并把帧收发出去；PHY / MDIO / RMII 那条路仍欠账。 */
@@ -1382,28 +1384,14 @@
 #define ARKRTOS_USE_NET_VIRTIO          0
 #endif
 
-/* 网卡开着就必须有协议栈。这里不是"顺手开一个开关"，而是把一条真实的
- * 依赖定死在唯一的地方：驱动的唯一消费者是 lwIP 的 netif，单独打开网卡
- * 只会在链接期缺 netif_add / ethernet_input 一整串符号。反过来不成立
- * （协议栈可以只有回环网卡），所以只在这一侧强制。
- *
- * 为什么必须写在这里而不是让调用方同时给两个 -D：板级配置头是由
- * tools/kconfig/genboard.py 生成的，它对 ARKRTOS_USE_LWIP 用的是
- * #undef + #define 0（生成值必须压过命令行），而 -D 无论排在 -include
- * 前后都会被 gcc 提前处理，所以命令行 root 不掉它。ARKRTOS_USE_NET_VIRTIO
- * 是这一版新加的符号、板级头里没有它，于是它是这条依赖唯一可靠的入口。 */
-#if ARKRTOS_USE_NET_VIRTIO
-#undef  ARKRTOS_USE_LWIP
-#define ARKRTOS_USE_LWIP                1
-#endif
-
 /* ark_tcp 协议栈（components/ark_tcp，从 ark_tcp 仓库复制式同步）。
  *
  * 和 ARKRTOS_USE_LWIP 是并列的两套协议栈，不是一层包一层：ark_tcp 自己
  * 有 netif / pbuf / ARP / IP / TCP，接入点在 components/ark_tcp/
  * arkrtos_arktcp.{h,c}（net 任务 + `net` 命令）与 arkrtcp_glue.c（泵浦）。
- * 两者可以同时开，但同一个板子只该有一个 net 任务在泵帧——那是板级
- * 配置的事，这里不做互斥（宿主门禁恰恰要两个档分别跑）。
+ * 两者可以同时开（宿主门禁恰恰要两个档分别跑），但**接了真网卡时不许**：
+ * 两个栈各有一个 net 任务去抽同一张卡的 rx 环，帧会被一方抢走，症状是
+ * 两边都"偶尔丢包"。这条互斥写在下面的 `#error` 里，唯一的地方。
  *
  * 协议栈源码不带条件编译（第三方本来就没有），本开关门控的是接入层与
  * 组件目录是否参与构建：关档时镜像与开关引入前逐字节相同。
@@ -1412,6 +1400,25 @@
  * 都可在编译期用 ARKTCP_CFG_* 覆盖）。不是每个用户都要，默认关闭。 */
 #ifndef ARKRTOS_USE_ARK_TCP
 #define ARKRTOS_USE_ARK_TCP             0
+#endif
+
+/* 网卡开着就必须有协议栈。这里不是"顺手开一个开关"，而是把一条真实的
+ * 依赖定死在唯一的地方：驱动的唯一消费者是 netif，单独打开网卡只会在链接
+ * 期缺 netif_add / ethernet_input / arktcp_netif_add 一整串符号。反过来不
+ * 成立（协议栈可以只有回环网卡），所以只在这一侧强制。
+ *
+ * 默认给 lwIP（历史行为不变），但**选了 ark_tcp 就不再强抬 lwIP**：那样会
+ * 在 main() 里多挂一条 lwIP 服务任务，而 Makefile 只编了 arktcp 那半边，
+ * 链接期缺 arkrtos_lwip_start。
+ *
+ * 为什么必须写在这里而不是让调用方同时给两个 -D：板级配置头是由
+ * tools/kconfig/genboard.py 生成的，它对 ARKRTOS_USE_LWIP 用的是
+ * #undef + #define 0（生成值必须压过命令行），而 -D 无论排在 -include
+ * 前后都会被 gcc 提前处理，所以命令行 root 不掉它。ARKRTOS_USE_NET_VIRTIO
+ * 是这一版新加的符号、板级头里没有它，于是它是这条依赖唯一可靠的入口。 */
+#if ARKRTOS_USE_NET_VIRTIO && (ARKRTOS_USE_ARK_TCP == 0)
+#undef  ARKRTOS_USE_LWIP
+#define ARKRTOS_USE_LWIP                1
 #endif
 
 /* `net` shell 命令（stat / up）。与 ARKRTOS_USE_ARK_TCP 分开，是为了
@@ -1934,10 +1941,17 @@
 #error "ARKRTOS_USE_LWIP=1 requires ARKRTOS_USE_MQ=1 (sys_arch.c maps lwIP mailboxes onto arkrtos_mq)"
 #endif
 
-/* 网卡驱动接在 lwIP 的 netif 上，没有协议栈就没有可接的东西：单独打开
- * 会在链接期缺 netif_add 一群符号。 */
-#if ARKRTOS_USE_NET_VIRTIO && !ARKRTOS_USE_LWIP
-#error "ARKRTOS_USE_NET_VIRTIO=1 requires ARKRTOS_USE_LWIP=1 (the driver only feeds a lwIP netif)"
+/* 网卡驱动只认 `arkrtos_net_dev.h`，但没有协议栈就没有 netif 可接：单独
+ * 打开会在链接期缺 netif_add / arktcp_netif_add 一群符号。两套栈任选一套。 */
+#if ARKRTOS_USE_NET_VIRTIO && !ARKRTOS_USE_LWIP && !ARKRTOS_USE_ARK_TCP
+#error "ARKRTOS_USE_NET_VIRTIO=1 requires a stack: ARKRTOS_USE_LWIP=1 or ARKRTOS_USE_ARK_TCP=1 (the driver only feeds a netif)"
+#endif
+
+/* 两栈同板互斥（仅当接了真网卡）：两个 net 任务各抽一次同一条 rx 环，帧会
+ * 被一方抢走。没有网卡时两套栈各自只走回环，不算冲突，所以只在有网卡时挡。
+ * 宿主门禁要的就是"两个档分别跑"，不冲突。—— 见 docs/ark_tcp协议栈接入.md §1。 */
+#if ARKRTOS_USE_NET_VIRTIO && ARKRTOS_USE_LWIP && ARKRTOS_USE_ARK_TCP
+#error "ARKRTOS_USE_LWIP=1 and ARKRTOS_USE_ARK_TCP=1 must not share one NIC (ARKRTOS_USE_NET_VIRTIO=1): two net tasks would drain the same rx ring. Pick one stack per board."
 #endif
 
 #endif /* __ARKRTOS_FEATURES_H__ */

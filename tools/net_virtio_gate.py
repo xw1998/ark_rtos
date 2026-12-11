@@ -152,6 +152,8 @@ def check_default_off():
     kn = read_text(os.path.join(ROOT, "config/kconfig/Kconfig.net"))
     if "config ARKRTOS_USE_NET_VIRTIO" not in kn:
         bad("kconfig-wired", "Kconfig.net 里没有 config ARKRTOS_USE_NET_VIRTIO")
+    # 依赖从「只认 lwIP」放宽成「任一协议栈」（ark_tcp 也要能用同一张网卡），
+    # 所以这里断言的是「lwIP 在依赖里」，不是「依赖恰好等于 lwIP」。
     elif not re.search(r"\bdepends on ARKRTOS_USE_LWIP\b", kn.split("config ARKRTOS_USE_NET_VIRTIO", 1)[1]):
         bad("kconfig-wired", "Kconfig.net 的 ARKRTOS_USE_NET_VIRTIO 没有 depends on ARKRTOS_USE_LWIP")
     else:

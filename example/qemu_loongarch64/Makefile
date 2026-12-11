@@ -295,7 +295,26 @@ ARK_NET_ON := $(findstring ARKRTOS_USE_NET_VIRTIO=1,$(EXTRA_CFLAGS))
 # 但回环之外的收发在 QEMU 里没有硬件。只开 LWIP（不开 NET_VIRTIO）时编协议栈
 # 与 port 层，不编板级网卡驱动与 net_demo —— 后者会去注册 virtio 网卡。
 ARK_LWIP_ON := $(findstring ARKRTOS_USE_LWIP=1,$(EXTRA_CFLAGS))
+# ark_tcp 档（2026-12-11）：与 lwIP 那两档**互斥地**选分支 —— 两套栈同时开是
+# features.h 的 #error，但这里也不能把两边的源都编进来。源清单同样用显式目录
+# 通配 + $(sort)，理由同上：编译顺序要跟开关无关，镜像才可复现。
+ARK_TCP_ON := $(findstring ARKRTOS_USE_ARK_TCP=1,$(EXTRA_CFLAGS))
+ifneq ($(ARK_TCP_ON),)
+ARKTCP_DIR := kernelsrc/components/ark_tcp
+ARKTCP_SRCS := $(sort $(wildcard $(ARKTCP_DIR)/src/*/*.c)) \
+               $(ARKTCP_DIR)/port/arktcp_port_arkrtos.c \
+               $(ARKTCP_DIR)/arkrtcp_glue.c \
+               $(ARKTCP_DIR)/arkrtos_arktcp.c
+SRCS_C += $(ARKTCP_SRCS)
+INCLUDES += -I$(ARKTCP_DIR) -I$(ARKTCP_DIR)/include \
+            -I$(ARKTCP_DIR)/include/arktcp -I$(ARKTCP_DIR)/src
+# 有网卡才编驱动与演示：只开栈（没有 NET_VIRTIO）时没有可接的网卡，
+# arkrtos_arktcp_start() 自己报 "no net device" 并且不建任务。
 ifneq ($(ARK_NET_ON),)
+SRCS_C += board/qemu_loongarch64/drvnet.c \
+          example/qemu_loongarch64/arktcp_demo.c
+endif
+else ifneq ($(ARK_NET_ON),)
 LWIP_DIR := kernelsrc/components/lwip
 LWIP_SRCS := $(sort $(wildcard $(LWIP_DIR)/src/core/*.c) \
                     $(wildcard $(LWIP_DIR)/src/core/ipv4/*.c) \

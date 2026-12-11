@@ -83,10 +83,12 @@ payload-sign, stack-guard, sec-crc
 不要在 Git Bash 里跑；启动前把下面几项摆正（每条都是踩过的假红，不是预防性建议）：
 
 ```bash
-export PATH="D:/AItools/msys2/msys64/ucrt64/bin:D:/AItools/msys2/msys64/mingw32/bin:D:/AItools/msys2/msys64/usr/bin:$PATH"
+export PATH="D:/AItools/msys2/msys64/mingw32/bin:D:/AItools/msys2/msys64/ucrt64/bin:D:/AItools/msys2/msys64/usr/bin:/d/PortableGit/cmd:$PATH"
 export TMP=/d/AItools/tmp TEMP=/d/AItools/tmp TMPDIR=/d/AItools/tmp
 export CC="D:/AItools/msys2/msys64/mingw32/bin/gcc.exe"
+export ARKRTOS_HOST_CC="D:/AItools/msys2/msys64/mingw32/bin/gcc.exe"
 export ZIG_GLOBAL_CACHE_DIR='D:/AItools/tmp/zig-cache' ZIG_LOCAL_CACHE_DIR='D:/AItools/tmp/zig-cache'
+export PYTHONUTF8=1 PYTHONIOENCODING=utf-8
 ```
 
 1. **bash 必须是 MSYS2 那一份**。`fdt` 的宿主自检（`tools/dts/test_fdt.py`）要在
@@ -99,12 +101,25 @@ export ZIG_GLOBAL_CACHE_DIR='D:/AItools/tmp/zig-cache' ZIG_LOCAL_CACHE_DIR='D:/A
 3. **`TMP` / `TEMP` / `TMPDIR` 指到 `/d/AItools/tmp`（MSYS 路径）**：不设时 MSYS2
    的 `cc1` / `as` 回退到 `C:\Windows`，报 `Fatal error: can't create
    C:\Windows\ccXXXX.o`。这同时是本机红线——临时文件不许落 C 盘。
-4. **`CC` 指到 mingw32 的 gcc**：`ucrt64/bin` 摆在 PATH 最前时 `which gcc` 会选中
-   ucrt64 那份，它的 binutils 在非 ASCII 路径下同样报上面那条 `cannot open output
-   file`。`test_fdt.py` 的 `find_gcc()` 优先读 `CC`，把 `CC` 钉到 mingw32 即可。
+4. **`CC` 与 `ARKRTOS_HOST_CC` 都指到 mingw32 的 gcc，且 `mingw32/bin` 排在
+   `ucrt64/bin` 之前**：`ucrt64/bin` 摆在最前时 `which gcc` 会选中 ucrt64 那份
+   （x86_64，不是 i686/ILP32），它的 binutils 在非 ASCII 路径下同样报上面那条
+   `cannot open output file`；更隐蔽的是 `ci_gate._find_host_cc()`——它只认
+   `ARKRTOS_HOST_CC` 和 `HOST_CC_CANDIDATES`，都没有时回退 `which gcc`，一旦落到
+   ucrt64 的 x86_64 gcc，会有 16 项 host 检查集体假红（`warn-clean` 报 72 TU /
+   1175 告警、`linux-abi-host` futex want 0x3 got 0x4 等），看着像代码坏了。
+   所以除了 `CC`（`test_fdt.py` 的 `find_gcc()` 优先读它）外，`ARKRTOS_HOST_CC`
+   也要钉到 mingw32，把 PATH 顺序一并摆正。
 5. **zig 的 cache 要显式给**：`musl-dyn` 用 `zig cc` 编夹具，MSYS2 的 `HOME` 下
    `AppData` 不可解析，zig 报 `unable to resolve zig cache directory:
    AppDataDirUnavailable`；把两个 `ZIG_*_CACHE_DIR` 指到一个可写目录即可。
+6. **PATH 里要有 `git`**：MSYS2 bash 自身不带 git，`ci_gate._run_check()` 起子进程
+   第一件事就是 `git`，没有会报 `FileNotFoundError: 'git'`，一堆依赖 git 的检查
+   集体 FAIL。把 `/d/PortableGit/cmd`（或本机 PortableGit 的 `cmd` 目录）放进 PATH。
+7. **`PYTHONUTF8=1 PYTHONIOENCODING=utf-8`**：不加时，门禁里含希腊字母（`:η`）
+   的输出会触发 `UnicodeEncodeError: 'gbk' codec can't encode '\u03f5'`，进程直接崩。
+   Python 自身也要用 `env -u PYTHONHOME -u PYTHONPATH` 起（宿主 `PYTHONHOME` 指向
+   C 盘 3.12，会 `SRE module mismatch`）。
 
 `tools/arkvm_gate.py` 自己解决了第 2、3 条：它在 `build()` 里把 `ucrt64/bin` 与
 `usr/bin` 前置进子进程 `PATH`、把 `TMP*` 钉到 `D:/AItools/tmp`，所以单独跑它不
