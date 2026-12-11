@@ -111,6 +111,7 @@
 #define LX_SYS_MSYNC                (227u)  /* U-21：只在 ARKRTOS_USE_PAGING_FILEMAP */
 #define LX_SYS_CLONE                (220u)  /* U-19：只在 ARKRTOS_USE_LINUX_FORK */
 #define LX_SYS_WAIT4                (260u)  /* U-19：同上 */
+#define LX_SYS_WAITID               (95u)   /* waitid(idtype,id,infop,options) */
 
 /* 2026-11-30 补的号面：都不需要重构既有的读写路径，各自只碰 fd 表的
  * 游标或标志位。asm-generic 号表（RISC-V / LoongArch 共用）。 */
@@ -335,6 +336,18 @@
 #define LX_SYS_ARM_CHOWN16          (4027u)  /* ARM 182：chown，uid/gid 是 16 位 */
 #define LX_SYS_ARM_CHOWN32          (4028u)  /* ARM 212：chown32，无 dirfd 格 */
 #define LX_SYS_ARM_FCHOWN16         (4029u)  /* ARM 95：fchown，uid/gid 是 16 位 */
+/* T2 时间面收尾：gettimeofday 族（没有墙钟，gettimeofday 如实 -ENOSYS，
+ * settimeofday 与 clock_settime 一样 -EPERM，理由写在实现处）。 */
+#define LX_SYS_GETTIMEOFDAY         (169u)
+#define LX_SYS_SETTIMEOFDAY         (170u)
+
+/* T3 内存高级的第一档：mlock 族。本内核没有 swap，页本来常驻，语义天然
+ * 成立；仍按窗口校验范围，未映射/越界如实 -ENOMEM。 */
+#define LX_SYS_MLOCK                (228u)
+#define LX_SYS_MUNLOCK              (229u)
+#define LX_SYS_MLOCKALL             (230u)
+#define LX_SYS_MUNLOCKALL           (231u)
+#define LX_SYS_MLOCK2               (284u)
 
 #if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
 /* ARM 私有号段：`__ARM_NR_*` 都在 0x0f0000 之上。 */
@@ -376,6 +389,7 @@ static const lx_arm_nr_t s_arm_nr[] =
     { 11u,  LX_SYS_EXECVE },
     { 20u,  LX_SYS_GETPID },
     { 114u, LX_SYS_WAIT4 },
+    { 280u, LX_SYS_WAITID },
     { 120u, LX_SYS_CLONE },
     { 224u, LX_SYS_GETTID },
     { 248u, LX_SYS_EXIT_GROUP },
@@ -427,6 +441,13 @@ static const lx_arm_nr_t s_arm_nr[] =
     { 180u, LX_SYS_PREAD64 },
     { 192u, LX_SYS_MMAP2_PG },
     { 220u, LX_SYS_MADVISE },
+    { 78u,  LX_SYS_GETTIMEOFDAY },  /* gettimeofday：ARM 78 */
+    { 79u,  LX_SYS_SETTIMEOFDAY },  /* settimeofday：ARM 79 */
+    { 150u, LX_SYS_MLOCK },         /* mlock：ARM 150 */
+    { 151u, LX_SYS_MUNLOCK },       /* munlock：ARM 151 */
+    { 152u, LX_SYS_MLOCKALL },      /* mlockall：ARM 152 */
+    { 153u, LX_SYS_MUNLOCKALL },    /* munlockall：ARM 153 */
+    { 390u, LX_SYS_MLOCK2 },        /* mlock2：ARM 390 */
     { 143u, LX_SYS_FLOCK },         /* flock：ARM 143，asm-generic 32 */
     { 221u, LX_SYS_FCNTL },         /* fcntl64：cmd 语义同 fcntl */
     { 322u, LX_SYS_OPENAT },
@@ -675,6 +696,14 @@ static uint32 lx_nr_norm(uint32 nr)
                              LX_CLONE_SETTLS | LX_CLONE_PARENT_SETTID | \
                              LX_CLONE_CHILD_SETTID | LX_CLONE_CHILD_CLEARTID)
 #define LX_WNOHANG                  (1u)
+#define LX_WEXITED                  (4u)        /* 只等「退出」这一种事件 */
+#define LX_WNOWAIT                  (0x01000000u) /* 只读不回收 */
+/* waitid 的 idtype（Linux：P_ALL=0 P_PID=1 P_PGID=2）。只实现前两个。 */
+#define LX_P_ALL                    (0)
+#define LX_P_PID                    (1)
+/* siginfo.si_code 里 SIGCHLD 的两种终态（Linux linux/sched.h）。 */
+#define LX_CLD_EXITED               (1u)
+#define LX_CLD_KILLED               (2u)
 #endif
 #if (ARKRTOS_USE_LINUX_FUTEX == 1)
 /* futex 落的六档 op。FUTEX_PRIVATE_FLAG 接受但本实现不区分（键已经落在
@@ -867,6 +896,11 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_SI_OFF_UID               (20u)
 #define LX_SI_OFF_BAND              (16u)
 #define LX_SI_OFF_FD                (24u)
+#endif
+#if (LX_ABI_ILP32 == 1)
+#define LX_SI_OFF_STATUS            (20u)   /* si_status 紧跟 si_uid */
+#else
+#define LX_SI_OFF_STATUS            (24u)
 #endif
 #define LX_SI_USER                  (0)     /* SI_USER */
 #define LX_SI_TKILL                 (-6)    /* SI_TKILL */
@@ -10098,6 +10132,23 @@ static int32 lx_clock_settime(void *p_ctx)
     return -LX_EPERM;
 }
 
+/* gettimeofday(169)：这台机器没有墙钟（与 clock_gettime(CLOCK_REALTIME) 同一条
+ * 口径），如实 -ENOSYS，不拿开机时长冒充「现在几点」。tz 参数 Linux 早已
+ * 忽略，这里连读都不读它 —— 读了只会多一条走不到的 EFAULT 分支。 */
+static int32 lx_gettimeofday(void *p_ctx)
+{
+    (void)p_ctx;
+    return -LX_ENOSYS;
+}
+
+/* settimeofday(170)：没有墙钟可设、也没有特权模型；与 clock_settime 回同一个
+ * -EPERM（Linux 上非特权调用就是这个），不假装设过。 */
+static int32 lx_settimeofday(void *p_ctx)
+{
+    (void)p_ctx;
+    return -LX_EPERM;
+}
+
 /* times(153)：返回开机以来的 tick 数，并回填 struct tms。
  * CLK_TCK 按 100 定（Linux 的常见值），所以 tick = ms / 10；结构里四项都是
  * long（32 位目标 4 字节、64 位目标 8 字节）。**没有 CPU 计时**：utime 就是
@@ -11662,6 +11713,65 @@ fail:
 }
 #endif /* ARKRTOS_USE_PAGING_FILEMAP == 1 */
 
+/* mlock(228) / munlock(229) / mlockall(230) / munlockall(231) / mlock2(284)。
+ *
+ * 本内核没有 swap：页一旦映射就是常驻的，mlock 想保证的那件事在这里天然成立，
+ * 所以成功就是如实回报「已经钉住」。但仍然校验范围真的是本进程的映射窗口：
+ * 窗口外、长度越界或回绕一律 -ENOMEM（Linux 对未映射范围同样这么回），不假装
+ * 钉过别人的内存。mlock2 只认 MLOCK_ONFAULT，其余旗标 -EINVAL；常驻语义下
+ * ONFAULT 与普通 mlock 等价，不另立一条假路径。 */
+static int32 lx_mlock_range(void *p_ctx)
+{
+    unsigned long addr     = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32        len      = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    unsigned long win_base = (unsigned long)ARKRTOS_ELF_WINDOW_BASE;
+    unsigned long win_size = (unsigned long)ARKRTOS_ELF_WINDOW_SIZE;
+    unsigned long win_end  = win_base + win_size;
+
+    if(len == 0u)
+    {
+        return 0;               /* POSIX：len=0 成功，什么都不做 */
+    }
+    if((addr < win_base) || ((unsigned long)len > win_size))
+    {
+        return -LX_ENOMEM;
+    }
+    if(addr > (win_end - (unsigned long)len))
+    {
+        return -LX_ENOMEM;      /* 越出窗口 / 回绕 */
+    }
+    return 0;
+}
+
+static int32 lx_mlockall(void *p_ctx)
+{
+    uint32 flags = (uint32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+
+    /* MCL_CURRENT=1 / MCL_FUTURE=2；0 或未知位按 Linux 回 -EINVAL。 */
+    if((flags == 0u) || ((flags & ~(uint32)3u) != 0u))
+    {
+        return -LX_EINVAL;
+    }
+    return 0;
+}
+
+static int32 lx_munlockall(void *p_ctx)
+{
+    (void)p_ctx;
+    return 0;
+}
+
+static int32 lx_mlock2(void *p_ctx)
+{
+    uint32 flags = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+
+    if((flags & ~(uint32)1u) != 0u)     /* 只认 MLOCK_ONFAULT(1) */
+    {
+        return -LX_EINVAL;
+    }
+    return lx_mlock_range(p_ctx);
+}
+
 static int32 lx_mmap(void *p_ctx)
 {
     uint32 len   = ARKRTOS_SVC_ARG(p_ctx, 1u);
@@ -12638,6 +12748,219 @@ static int32 lx_wait4(void *p_ctx)
         ARKRTOS_EXIT_CRITICAL(crit);
         /* 这次调用的返回值会被重放的那一次覆盖，写什么都无所谓。 */
         return 0;
+    }
+}
+/* waitid(95)：只认「子进程退出」这一种事件（WEXITED）。
+ *
+ * 与 wait4 共用同一张子进程记账 s_child[] 和同一条「置 WAIT + 重放」阻塞
+ * 通路（本内核在 SVC 里不能真正睡下），差别只在**出参形态**与**语义**：
+ *   1) 成功返回 0（不是 pid），结果写进 128 字节的 siginfo_t；
+ *   2) idtype 只认 P_ALL(0) 与 P_PID(1)；P_PGID / P_PIDFD 一律 -EINVAL
+ *      （本内核没有进程组与 pidfd 这套对象，不拿「差不多」放过去）；
+ *   3) options 只认 WEXITED / WNOHANG / WNOWAIT；WUNTRACED/WCONTINUED/
+ *      WSTOPPED 一旦出现就 -EINVAL —— 本内核没有作业控制，假装能等「停止/
+ *      继续」会让程序卡在一条永远不来的事件上。WEXITED 必须给（Linux 要求
+ *      WEXITED/WSTOPPED/WCONTINUED 里至少一个，这里只有 WEXITED 能被满足）；
+ *   4) WNOWAIT 只读不回收：退出码留在记账里，还能再读一次；
+ *   5) WNOHANG 且没有已退出的儿子、但有活着的：把 infop 清零（si_pid=0）
+ *      回 0，与 Linux「什么都没发生」同形；一个儿子都没有才 -ECHILD。
+ *
+ * si_code 用 CLD_EXITED / CLD_KILLED 如实区分正常退出与被信号终止；
+ * si_uid 恒 0（本内核无 uid 模型）。字段按字节偏移写，布局跟随
+ * LX_ABI_ILP32 选定的那一套。 */
+static int32 lx_waitid(void *p_ctx)
+{
+    int32  idtype   = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    int32  id       = (int32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    unsigned long uinfo = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    uint32 options  = (uint32)ARKRTOS_SVC_ARG(p_ctx, 3u);
+    int32  me       = (int32)arkrtos_current_task_id;
+    uint32 want_pid = 0u;
+
+    if((options & ~(uint32)(LX_WNOHANG | LX_WEXITED | LX_WNOWAIT)) != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    if((options & (uint32)LX_WEXITED) == 0u)
+    {
+        return -LX_EINVAL;
+    }
+
+    if(idtype == (int32)LX_P_ALL)
+    {
+        /* id 忽略 */
+    }
+    else if(idtype == (int32)LX_P_PID)
+    {
+        if(id <= 0)
+        {
+            return -LX_EINVAL;
+        }
+        want_pid = (uint32)id;
+    }
+    else
+    {
+        return -LX_EINVAL;          /* P_PGID / P_PIDFD 未实现 */
+    }
+
+    if(me <= 0)
+    {
+        return -LX_ECHILD;          /* 内核上下文不可能有儿子 */
+    }
+
+    {
+        /* 上一次睡下时登记的标记到此作废，理由同 wait4。 */
+        uint32 crit0 = ARKRTOS_ENTER_CRITICAL();
+
+        s_lx_wait[me - 1] = 0u;
+        ARKRTOS_EXIT_CRITICAL(crit0);
+    }
+
+    for(;;)
+    {
+        uint32 crit;
+        uint32 i;
+        int32  any_child   = 0;
+        int32  found_slot  = -1;
+        int32  found_pid   = 0;
+        int32  found_killed = 0;
+        uint32 found_status = 0u;
+
+        crit = ARKRTOS_ENTER_CRITICAL();
+        for(i = 0u; i < (uint32)LX_MAX_CHILD; i++)
+        {
+            arkrtos_task_t *p_task;
+
+            if(s_child[i].used == 0u)
+            {
+                continue;
+            }
+            if(s_child[i].parent != me)
+            {
+                continue;           /* 别人的儿子：不认 */
+            }
+            if((want_pid != 0u) && ((uint32)s_child[i].pid != want_pid))
+            {
+                continue;
+            }
+
+            if((s_child[i].pid <= 0) || (s_child[i].pid > (int32)ARKRTOS_TASK_MAX_NUM))
+            {
+                s_child[i].used = 0u;
+                continue;
+            }
+
+            p_task = &arkrtos_task_table[s_child[i].pid - 1];
+            if(p_task->generation != s_child[i].generation)
+            {
+                s_child[i].used = 0u;   /* 槽位被复用，旧实例没了 */
+                continue;
+            }
+
+            any_child = 1;
+
+            if(p_task->status != ARKRTOS_TASK_INVALID)
+            {
+                continue;               /* 还活着，没有可报的退出 */
+            }
+
+            #if (ARKRTOS_USE_EXIT_CODE == 1)
+            if(p_task->exit_code_set == 0u)
+            {
+                if((options & (uint32)LX_WNOWAIT) == 0u)
+                {
+                    s_child[i].used = 0u;
+                }
+                ARKRTOS_EXIT_CRITICAL(crit);
+                return -LX_EIO;         /* 退出码没上报：不编 0 */
+            }
+            #endif
+
+            found_slot = (int32)i;
+            found_pid  = s_child[i].pid;
+            #if (ARKRTOS_USE_EXIT_CODE == 1)
+            found_killed = (p_task->exit_by_signal != 0u) ? 1 : 0;
+            found_status = (uint32)p_task->exit_code & 0xFFu;
+            #endif
+            break;
+        }
+        ARKRTOS_EXIT_CRITICAL(crit);
+
+        if(found_slot >= 0)
+        {
+            if(uinfo != 0ul)
+            {
+                uint8  info[LX_SIGINFO_BYTES];
+                uint32 k;
+
+                for(k = 0u; k < LX_SIGINFO_BYTES; k++)
+                {
+                    info[k] = 0u;
+                }
+                lx_sig_wr32(info, LX_SI_OFF_SIGNO, (uint32)LX_SIGCHLD_FLAG);
+                lx_sig_wr32(info, LX_SI_OFF_ERRNO, 0u);
+                lx_sig_wr32(info, LX_SI_OFF_CODE,
+                            (found_killed != 0) ? (uint32)LX_CLD_KILLED
+                                                : (uint32)LX_CLD_EXITED);
+                lx_sig_wr32(info, LX_SI_OFF_PID, (uint32)found_pid);
+                lx_sig_wr32(info, LX_SI_OFF_UID, 0u);
+                lx_sig_wr32(info, LX_SI_OFF_STATUS, found_status);
+                /* 拷在临界区外做（copy_to_user 可能触发缺页）。写不进去就
+                 * 不回收：调用者改好指针再来一次，这一次的退出码还在。 */
+                if(arkrtos_copy_to_user((void *)(unsigned long)uinfo,
+                                        info, LX_SIGINFO_BYTES) != 0)
+                {
+                    return -LX_EFAULT;
+                }
+            }
+            if((options & (uint32)LX_WNOWAIT) == 0u)
+            {
+                crit = ARKRTOS_ENTER_CRITICAL();
+                s_child[(uint32)found_slot].used = 0u;
+                ARKRTOS_EXIT_CRITICAL(crit);
+            }
+            return 0;                   /* waitid 成功回 0，不是 pid */
+        }
+
+        if(any_child == 0)
+        {
+            return -LX_ECHILD;
+        }
+
+        if((options & (uint32)LX_WNOHANG) != 0u)
+        {
+            /* 有活着的儿子，但没有可报的退出：清零 infop 回 0。 */
+            if(uinfo != 0ul)
+            {
+                uint8  zero[LX_SIGINFO_BYTES];
+                uint32 k;
+
+                for(k = 0u; k < LX_SIGINFO_BYTES; k++)
+                {
+                    zero[k] = 0u;
+                }
+                if(arkrtos_copy_to_user((void *)(unsigned long)uinfo,
+                                        zero, LX_SIGINFO_BYTES) != 0)
+                {
+                    return -LX_EFAULT;
+                }
+            }
+            return 0;
+        }
+
+        /* 阻塞：与 wait4 同一条通路。置 WAIT + 武装 LX_WAIT_SLICE_MS 超时
+         * + 请求切换；重放的那一次再扫一遍记账。 */
+        crit = ARKRTOS_ENTER_CRITICAL();
+        s_lx_wait[me - 1] = 1u;
+        if(arkrtos_port_svc_restart(p_ctx) != 0)
+        {
+            s_lx_wait[me - 1] = 0u;
+            ARKRTOS_EXIT_CRITICAL(crit);
+            return -LX_EAGAIN;          /* 端口不给重放能力：如实回 */
+        }
+        (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
+        ARKRTOS_EXIT_CRITICAL(crit);
+        return 0;                       /* 被重放的那一次覆盖 */
     }
 }
 #endif /* ARKRTOS_USE_LINUX_FORK == 1 */
@@ -15834,6 +16157,25 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
     case LX_SYS_MADVISE:
         rc = lx_madvise(p_svc_ctx);
         break;
+    case LX_SYS_GETTIMEOFDAY:
+        rc = lx_gettimeofday(p_svc_ctx);
+        break;
+    case LX_SYS_SETTIMEOFDAY:
+        rc = lx_settimeofday(p_svc_ctx);
+        break;
+    case LX_SYS_MLOCK:
+    case LX_SYS_MUNLOCK:
+        rc = lx_mlock_range(p_svc_ctx);
+        break;
+    case LX_SYS_MLOCK2:
+        rc = lx_mlock2(p_svc_ctx);
+        break;
+    case LX_SYS_MLOCKALL:
+        rc = lx_mlockall(p_svc_ctx);
+        break;
+    case LX_SYS_MUNLOCKALL:
+        rc = lx_munlockall(p_svc_ctx);
+        break;
     case LX_SYS_GETDENTS64:
         rc = lx_getdents64(p_svc_ctx);
         break;
@@ -16174,6 +16516,9 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         break;
     case LX_SYS_WAIT4:
         rc = lx_wait4(p_svc_ctx);
+        break;
+    case LX_SYS_WAITID:
+        rc = lx_waitid(p_svc_ctx);
         break;
     #endif
     case LX_SYS_GETPID:

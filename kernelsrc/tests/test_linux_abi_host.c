@@ -128,6 +128,13 @@ int main(void)
 #define T_NR_LSEEK          (62u)
 #define T_NR_IOCTL          (29u)
 #define T_NR_MADVISE        (233u)
+#define T_NR_GETTIMEOFDAY   (169u)
+#define T_NR_SETTIMEOFDAY   (170u)
+#define T_NR_MLOCK          (228u)
+#define T_NR_MUNLOCK        (229u)
+#define T_NR_MLOCKALL       (230u)
+#define T_NR_MUNLOCKALL     (231u)
+#define T_NR_MLOCK2         (284u)
 #define T_NR_GETRANDOM      (278u)
 /* T1 批：身份 / 资源上限 / 时钟分辨率 / sysinfo / membarrier / statx。
  * 号仍按 asm-generic 另写一份，理由与上面那张号表相同。 */
@@ -9940,6 +9947,46 @@ static void t_seek_ioctl_rand(t_ctx *c)
     ck_ret(c, -T_EINVAL, "madvise 不认的 advice -EINVAL");
     (void)call(c, T_NR_MADVISE, u_ptr(T_DATA_OFF), 0x1000UL, 99UL, 0UL);
     ck_ret(c, -T_EINVAL, "madvise(MADV_HWPOISON=99 类外的值) -EINVAL");
+
+    /* ------------------------------------- T2 时间面收尾：gettimeofday 族 */
+    fresh(c);
+    (void)call(c, T_NR_GETTIMEOFDAY, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS,
+           "gettimeofday 没有墙钟 -ENOSYS（与 clock_gettime(REALTIME) 同一口径）");
+    (void)call(c, T_NR_GETTIMEOFDAY, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS,
+           "gettimeofday(NULL) 也 -ENOSYS：不读缓冲、不造时间");
+    (void)call(c, T_NR_SETTIMEOFDAY, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "settimeofday -EPERM（与 clock_settime 一致）");
+
+    /* --------------------------------------------- mlock 族（常驻内存语义） */
+    fresh(c);
+    (void)call(c, T_NR_MLOCK, u_ptr(T_DATA_OFF), 0x1000UL, 0UL, 0UL);
+    ck_ret(c, 0, "mlock 窗口内范围回 0（本内核没有 swap，页本来就常驻）");
+    (void)call(c, T_NR_MLOCK, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "mlock len=0 成功（POSIX）");
+    (void)call(c, T_NR_MLOCK, 0x1000UL, 0x1000UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOMEM, "mlock 窗口外地址 -ENOMEM（不假装钉过别人的内存）");
+    (void)call(c, T_NR_MLOCK, u_ptr(T_DATA_OFF), (unsigned long)U_SIZE, 0UL, 0UL);
+    ck_ret(c, -T_ENOMEM, "mlock 长度跨出窗口 -ENOMEM");
+    (void)call(c, T_NR_MUNLOCK, u_ptr(T_DATA_OFF), 0x1000UL, 0UL, 0UL);
+    ck_ret(c, 0, "munlock 同一范围回 0");
+    (void)call(c, T_NR_MUNLOCK, 0x1000UL, 0x1000UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOMEM, "munlock 窗口外 -ENOMEM");
+    (void)call(c, T_NR_MLOCKALL, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "mlockall(MCL_CURRENT|MCL_FUTURE) 回 0");
+    (void)call(c, T_NR_MLOCKALL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "mlockall(0) -EINVAL");
+    (void)call(c, T_NR_MLOCKALL, 4UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "mlockall 未知位 -EINVAL");
+    (void)call(c, T_NR_MUNLOCKALL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "munlockall 回 0");
+    (void)call(c, T_NR_MLOCK2, u_ptr(T_DATA_OFF), 0x1000UL, 1UL, 0UL);
+    ck_ret(c, 0, "mlock2(MLOCK_ONFAULT) 回 0");
+    (void)call(c, T_NR_MLOCK2, u_ptr(T_DATA_OFF), 0x1000UL, 2UL, 0UL);
+    ck_ret(c, -T_EINVAL, "mlock2 未知旗标 -EINVAL");
+    (void)call(c, T_NR_MLOCK2, 0x1000UL, 0x1000UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOMEM, "mlock2 窗口外 -ENOMEM");
 }
 
 /* ---------------- 分组 19b：readv / writev（65/66）
