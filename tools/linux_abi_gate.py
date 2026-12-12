@@ -711,6 +711,17 @@ def judge(text):
                      EXPECT_DUP_CHECKS, EXPECT_RSEQ_CHECKS)]
 
 
+def should_retry(problems):
+    """只有「串口整行丢了」这一类才重开一次 QEMU。
+
+    QEMU 的 chardev 偶发丢整行（本仓 dynlink_gate 已按同一口径处理过，
+    2026-12-12 在 ci_gate --jobs 1 上实测到一次：`[ELF] tamper check PASS`
+    整行没上串口，其余 15 条 check 与三块 PASS 都在）。这类问题与固件语义
+    无关，重开一次就能收全；而条数不对、退出码错、坏夹具被放过这些语义类
+    问题任何时候都必须判红 —— 重试只会把真缺陷多跑几遍，不会变绿。
+    """
+    return bool(problems) and all(p.startswith("同一次启动里丢掉了") for p in problems)
+
 def self_check(good_text):
     """把好日志的四种坏法喂回判据，每一种都必须被判红，否则解析器是空转。"""
     # 串口是 CRLF，坏样本按 \n 写，不归一化就一条都改不到（判红会变成假绿）。
@@ -808,6 +819,12 @@ def main(argv):
                 bad("qemu-run", "QEMU 没写出串口文件（%s 秒内）" % a.seconds)
             else:
                 passed, notes = judge(text)
+                if not passed and should_retry(notes):
+                    # 丢行类抖动：重开一次，判据不变（新一次启动必须自己收全）。
+                    again = run_qemu(qemu, a.seconds)
+                    if again is not None:
+                        p2, n2 = judge(again)
+                        text, passed, notes = again, p2, n2
                 if passed:
                     ok("qemu-readout", notes[0])
                     missed = self_check(text)
