@@ -17865,6 +17865,710 @@ static void t_t9(t_ctx *c)
 
     fresh(c);
 }
+
+/* ============================================================ T10 批
+ * POSIX 消息队列（mq_open 180 / mq_unlink 181 / mq_timedsend 182 /
+ * mq_timedreceive 183 / mq_notify 184 / mq_getsetattr 185 /
+ * mq_timedsend_time64 418 / mq_timedreceive_time64 419）。
+ *
+ * 这一批的判据刻意不只看系统调用返回值：
+ *   - 队列是**内核常驻对象**，跨进程靠同名 mq_open 落到同一条队列。用例用
+ *     两个 fd 指向同名队列，一条发的另一条**必须**收得到——只看 fd 数值会
+ *     把「每条路径各自新建了一条私有队列」这种错法漏过去；
+ *   - 出队顺序是「优先级降序、同优先级 FIFO」：三条消息的接收顺序就是判据；
+ *   - struct mq_attr 的 long 宽度跟目标 ABI 走（ILP32 32 字节 / LP64 64
+ *     字节），所以容量字段按 T_LXLONG 铺，取回值再按同一套宽度判；
+ *   - 阻塞路径分两档验：端口不能重放时如实 -ENOSYS（不假装睡过），能重放
+ *     时登记 LX_RET_RETRY（不写 a0）、对侧一动重放即成功。
+ */
+#define T_NR_MQ_OPEN          (180u)
+#define T_NR_MQ_UNLINK        (181u)
+#define T_NR_MQ_TIMEDSEND     (182u)
+#define T_NR_MQ_TIMEDRECEIVE  (183u)
+#define T_NR_MQ_NOTIFY        (184u)
+#define T_NR_MQ_GETSETATTR    (185u)
+#define T_NR_MQ_TIMEDSEND64   (418u)
+#define T_NR_MQ_TIMEDRECV64   (419u)
+
+#define T10_O_EXCL     (0x80u)
+#define T10_EMSGSIZE   (90)
+#define T10_NAME_OFF   (0x3400u)   /* 名字缓冲（64 字节，够铺超长名） */
+#define T10_NAME2_OFF  (0x3440u)
+#define T10_ATTR_IN    (0x3480u)   /* struct mq_attr 入参（LP64 也只要 64 字节） */
+#define T10_ATTR_OUT   (0x34C0u)
+#define T10_SEV_OFF    (0x3500u)   /* struct sigevent（用到的字段在前 16 字节） */
+#define T10_TS_OFF     (0x3540u)   /* struct timespec（原生 long 宽） */
+#define T10_TS64_OFF   (0x3560u)   /* time64：两个 8 字节字段 */
+#define T10_MSG_OFF    (0x3580u)   /* 消息缓冲 128 字节 */
+#define T10_MSG2_OFF   (0x3600u)
+#define T10_PRIO_OFF   (0x3680u)   /* int 型 prio 出参 */
+
+/* 按目标 ABI 的 long 宽写字/读字（mq_attr 与 timespec 的字段宽）。 */
+static void t10_wlong(uint32 off, unsigned long long v)
+{
+    if(T_ABI_ILP32 == 1)
+    {
+        u_put32(off, (uint32)v);
+    }
+    else
+    {
+        u_put64(off, v);
+    }
+}
+
+static unsigned long long t10_rlong(uint32 off)
+{
+    if(T_ABI_ILP32 == 1)
+    {
+        return (unsigned long long)u_get32(off);
+    }
+    return u_get64(off);
+}
+
+/* struct mq_attr：{long mq_flags; long mq_maxmsg; long mq_msgsize;
+ * long mq_curmsgs; long __reserved[4]}。 */
+static void t10_attr(uint32 off, uint32 flags, uint32 maxmsg, uint32 msgsize)
+{
+    uint32 w = (uint32)T_LXLONG;
+    uint32 k;
+
+    for(k = 0u; k < (w * 8u); k++)
+    {
+        g_user[off + k] = 0u;
+    }
+    t10_wlong(off, (unsigned long long)flags);
+    t10_wlong(off + w, (unsigned long long)maxmsg);
+    t10_wlong(off + (2u * w), (unsigned long long)msgsize);
+}
+
+static void t10_ts(uint32 off, long long sec, long long nsec)
+{
+    t10_wlong(off, (unsigned long long)sec);
+    t10_wlong(off + (uint32)T_LXLONG, (unsigned long long)nsec);
+}
+
+static void t10_ts64(uint32 off, unsigned long long sec, unsigned long long nsec)
+{
+    u_put64(off, sec);
+    u_put64(off + 8u, nsec);
+}
+
+static void t_t10(t_ctx *c)
+{
+    int32  qfd;
+    int32  qfd2;
+    int32  qfd3;
+    uint32 pfds[2];
+    uint32 i;
+
+    /* ---------------- 名字校验与 O_CREAT / O_EXCL ---------------- */
+    fresh(c);
+    u_put_str(T10_NAME_OFF, "mq10");              /* 不以 / 开头 */
+    (void)call(c, T_NR_MQ_OPEN, u_ptr(T10_NAME_OFF),
+               (unsigned long)(T_O_CREAT | T_O_RDWR), 0600UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T10: 名字不以 / 开头 → -EINVAL");
+
+    u_put_str(T10_NAME_OFF, "/mq10");
+    (void)call(c, T_NR_MQ_OPEN, u_ptr(T10_NAME_OFF),
+               (unsigned long)(T_O_CREAT | T_O_RDWR), 0600UL, 0UL);
+    qfd = (int32)c->ret;
+    ck(qfd >= 3, "T10: mq_open 建队列回 fd");
+
+    (void)call(c, T_NR_MQ_OPEN, u_ptr(T10_NAME_OFF),
+               (unsigned long)(T_O_CREAT | T10_O_EXCL | T_O_RDWR), 0600UL, 0UL);
+    ck_ret(c, -T_EEXIST, "T10: O_CREAT|O_EXCL 已存在 → -EEXIST");
+
+    /* 同名再开一份（不带 O_CREAT）：另一个 fd，指向同一条队列 */
+    (void)call(c, T_NR_MQ_OPEN, u_ptr(T10_NAME_OFF), (unsigned long)T_O_RDWR,
+               0UL, 0UL);
+    qfd2 = (int32)c->ret;
+    ck(qfd2 >= 3, "T10: 同名再开一份拿到 fd");
+    ck(qfd2 != qfd, "T10: 两份 fd 不同号");
+
+    u_put_str(T10_NAME2_OFF, "/nope10");
+    (void)call(c, T_NR_MQ_OPEN, u_ptr(T10_NAME2_OFF), (unsigned long)T_O_RDWR,
+               0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "T10: 不存在且无 O_CREAT → -ENOENT");
+
+    /* 名字超长：铺 40 个字符再补 NUL，超过 32 字节的名字上限 */
+    for(i = 0u; i < 40u; i++)
+    {
+        g_user[T10_NAME_OFF + i] = (uint8)'a';
+    }
+    g_user[T10_NAME_OFF] = (uint8)'/';
+    g_user[T10_NAME_OFF + 40u] = 0u;
+    (void)call(c, T_NR_MQ_OPEN, u_ptr(T10_NAME_OFF),
+               (unsigned long)(T_O_CREAT | T_O_RDWR), 0600UL, 0UL);
+    ck_ret(c, -T_ENAMETOOLONG, "T10: 名字超长 → -ENAMETOOLONG");
+
+    (void)call(c, T_NR_MQ_UNLINK, u_ptr(T10_NAME2_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "T10: unlink 不存在的名字 → -ENOENT");
+    u_put_str(T10_NAME2_OFF, "nope10");
+    (void)call(c, T_NR_MQ_UNLINK, u_ptr(T10_NAME2_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T10: unlink 名字不以 / 开头 → -EINVAL");
+
+    /* 一条 fd 发的，另一条 fd 必须收得到（同名即同队列） */
+    memcpy(&g_user[T10_MSG_OFF], "ab", 2u);
+    (void)call5(c, T_NR_MQ_TIMEDSEND, (unsigned long)qfd, u_ptr(T10_MSG_OFF),
+                2UL, 0UL, 0UL);
+    ck_ret(c, 0, "T10: fd1 发 2 字节");
+    (void)call5(c, T_NR_MQ_TIMEDRECEIVE, (unsigned long)qfd2,
+                u_ptr(T10_MSG2_OFF), 64UL, 0UL, 0UL);
+    ck_ret(c, 2, "T10: fd2 收同名队列的 2 字节");
+    ck_u(u_get8(T10_MSG2_OFF + 0u), (unsigned long)'a', "T10: 收到内容一致");
+
+    /* ---------------- 容量 attr：越界如实 -EINVAL ---------------- */
+    fresh(c);
+    u_put_str(T10_NAME_OFF, "/bad10");
+    t10_attr(T10_ATTR_IN, 0u, 100u, 16u);         /* maxmsg 超内核容量 */
+    (void)call(c, T_NR_MQ_OPEN, u_ptr(T10_NAME_OFF),
+               (unsigned long)(T_O_CREAT | T_O_RDWR), 0600UL, u_ptr(T10_ATTR_IN));
+    ck_ret(c, -T_EINVAL, "T10: maxmsg 超容量 → -EINVAL");
+    t10_attr(T10_ATTR_IN, 0u, 4u, 200u);          /* msgsize 超内核容量 */
+    (void)call(c, T_NR_MQ_OPEN, u_ptr(T10_NAME_OFF),
+               (unsigned long)(T_O_CREAT | T_O_RDWR), 0600UL, u_ptr(T10_ATTR_IN));
+    ck_ret(c, -T_EINVAL, "T10: msgsize 超容量 → -EINVAL");
+    t10_attr(T10_ATTR_IN, 0u, 0u, 16u);           /* maxmsg 0 */
+    (void)call(c, T_NR_MQ_OPEN, u_ptr(T10_NAME_OFF),
+               (unsigned long)(T_O_CREAT | T_O_RDWR), 0600UL, u_ptr(T10_ATTR_IN));
+    ck_ret(c, -T_EINVAL, "T10: maxmsg 0 → -EINVAL");
+
+    /* ---------------- 优先级排序、FIFO、容量、-EAGAIN ---------------- */
+    t10_attr(T10_ATTR_IN, 0u, 4u, 8u);
+    u_put_str(T10_NAME_OFF, "/sort10");
+    (void)call(c, T_NR_MQ_OPEN, u_ptr(T10_NAME_OFF),
+               (unsigned long)(T_O_CREAT | T_O_RDWR | T_O_NONBLOCK), 0600UL,
+               u_ptr(T10_ATTR_IN));
+    qfd = (int32)c->ret;
+    ck(qfd >= 3, "T10: 建 4×8 队列（非阻塞）");
+
+    memcpy(&g_user[T10_MSG_OFF], "L", 1u);
+    (void)call5(c, T_NR_MQ_TIMEDSEND, (unsigned long)qfd, u_ptr(T10_MSG_OFF),
+                1UL, 1UL, 0UL);
+    ck_ret(c, 0, "T10: 发 L(prio1)");
+    memcpy(&g_user[T10_MSG_OFF], "HH", 2u);
+    (void)call5(c, T_NR_MQ_TIMEDSEND, (unsigned long)qfd, u_ptr(T10_MSG_OFF),
+                2UL, 9UL, 0UL);
+    ck_ret(c, 0, "T10: 发 HH(prio9)");
+    memcpy(&g_user[T10_MSG_OFF], "M", 1u);
+    (void)call5(c, T_NR_MQ_TIMEDSEND, (unsigned long)qfd, u_ptr(T10_MSG_OFF),
+                1UL, 5UL, 0UL);
+    ck_ret(c, 0, "T10: 发 M(prio5)");
+    memcpy(&g_user[T10_MSG_OFF], "M2", 2u);
+    (void)call5(c, T_NR_MQ_TIMEDSEND, (unsigned long)qfd, u_ptr(T10_MSG_OFF),
+                2UL, 5UL, 0UL);
+    ck_ret(c, 0, "T10: 发 M2(prio5)");
+
+    /* 队列已满（4/4）：非阻塞发如实 -EAGAIN */
+    memcpy(&g_user[T10_MSG_OFF], "X", 1u);
+    (void)call5(c, T_NR_MQ_TIMEDSEND, (unsigned long)qfd, u_ptr(T10_MSG_OFF),
+                1UL, 0UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T10: 满队列非阻塞发 → -EAGAIN");
+    /* 超长消息与非法优先级 */
+    (void)call5(c, T_NR_MQ_TIMEDSEND, (unsigned long)qfd, u_ptr(T10_MSG_OFF),
+                9UL, 0UL, 0UL);
+    ck_ret(c, -T10_EMSGSIZE, "T10: msglen > msgsize → -EMSGSIZE");
+    (void)call5(c, T_NR_MQ_TIMEDSEND, (unsigned long)qfd, u_ptr(T10_MSG_OFF),
+                1UL, 40000UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T10: prio 超 MQ_PRIO_MAX → -EINVAL");
+    /* 收缓冲区短于 msgsize */
+    (void)call5(c, T_NR_MQ_TIMEDRECEIVE, (unsigned long)qfd,
+                u_ptr(T10_MSG2_OFF), 4UL, 0UL, 0UL);
+    ck_ret(c, -T10_EMSGSIZE, "T10: 接收缓冲 < msgsize → -EMSGSIZE");
+
+    /* 出队顺序：prio9 → prio5(FIFO 先 M) → prio5(M2) → prio1(L) */
+    (void)call5(c, T_NR_MQ_TIMEDRECEIVE, (unsigned long)qfd,
+                u_ptr(T10_MSG2_OFF), 8UL, u_ptr(T10_PRIO_OFF), 0UL);
+    ck_ret(c, 2, "T10: 先出 prio9 的 2 字节");
+    ck_u(u_get8(T10_MSG2_OFF + 0u), (unsigned long)'H', "T10: 出的是 HH");
+    ck_u((unsigned long)u_get32(T10_PRIO_OFF), 9u, "T10: prio 回填 9");
+
+    (void)call5(c, T_NR_MQ_TIMEDRECEIVE, (unsigned long)qfd,
+                u_ptr(T10_MSG2_OFF), 8UL, u_ptr(T10_PRIO_OFF), 0UL);
+    ck_ret(c, 1, "T10: 再出同优先级里先来的 M");
+    ck_u(u_get8(T10_MSG2_OFF + 0u), (unsigned long)'M', "T10: 出的是 M");
+    ck_u(u_get32(T10_PRIO_OFF), 5u, "T10: prio 回填 5");
+
+    (void)call5(c, T_NR_MQ_TIMEDRECEIVE, (unsigned long)qfd,
+                u_ptr(T10_MSG2_OFF), 8UL, u_ptr(T10_PRIO_OFF), 0UL);
+    ck_ret(c, 2, "T10: 再出 M2");
+    ck_u(u_get8(T10_MSG2_OFF + 1u), (unsigned long)'2', "T10: 出的是 M2");
+
+    (void)call5(c, T_NR_MQ_TIMEDRECEIVE, (unsigned long)qfd,
+                u_ptr(T10_MSG2_OFF), 8UL, u_ptr(T10_PRIO_OFF), 0UL);
+    ck_ret(c, 1, "T10: 最后出 prio1 的 L");
+    ck_u(u_get32(T10_PRIO_OFF), 1u, "T10: prio 回填 1");
+
+    (void)call5(c, T_NR_MQ_TIMEDRECEIVE, (unsigned long)qfd,
+                u_ptr(T10_MSG2_OFF), 8UL, 0UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T10: 空队列非阻塞收 → -EAGAIN");
+
+    /* ---------------- getsetattr：容量读回 + 只改 O_NONBLOCK ---------------- */
+    (void)call(c, T_NR_MQ_GETSETATTR, (unsigned long)qfd, 0UL,
+               u_ptr(T10_ATTR_OUT), 0UL);
+    ck_ret(c, 0, "T10: getsetattr(new=NULL) 回 0");
+    ck_u((unsigned long)t10_rlong(T10_ATTR_OUT),
+         (unsigned long)T_O_NONBLOCK, "T10: mq_flags 报 NONBLOCK");
+    ck_u((unsigned long)t10_rlong(T10_ATTR_OUT + (1u * (uint32)T_LXLONG)),
+         4UL, "T10: maxmsg 回 4");
+    ck_u((unsigned long)t10_rlong(T10_ATTR_OUT + (2u * (uint32)T_LXLONG)),
+         8UL, "T10: msgsize 回 8");
+    ck_u((unsigned long)t10_rlong(T10_ATTR_OUT + (3u * (uint32)T_LXLONG)),
+         0UL, "T10: curmsgs 回 0");
+
+    t10_attr(T10_ATTR_IN, 0u, 4u, 8u);            /* flags=0：清 NONBLOCK */
+    (void)call(c, T_NR_MQ_GETSETATTR, (unsigned long)qfd, u_ptr(T10_ATTR_IN),
+               u_ptr(T10_ATTR_OUT), 0UL);
+    ck_ret(c, 0, "T10: newattr 清 NONBLOCK 回 0");
+    /* oldattr 是「改之前」的快照（Linux 也是先拷回再落新值） */
+    ck_u((unsigned long)t10_rlong(T10_ATTR_OUT),
+         (unsigned long)T_O_NONBLOCK, "T10: oldattr 快照仍是改前的 NONBLOCK");
+    (void)call(c, T_NR_MQ_GETSETATTR, (unsigned long)qfd, 0UL,
+               u_ptr(T10_ATTR_OUT), 0UL);
+    ck_u((unsigned long)t10_rlong(T10_ATTR_OUT), 0UL,
+         "T10: 再查 mq_flags 已无 NONBLOCK");
+    t10_attr(T10_ATTR_IN, T_O_NONBLOCK, 4u, 8u);
+    (void)call(c, T_NR_MQ_GETSETATTR, (unsigned long)qfd, u_ptr(T10_ATTR_IN),
+               0UL, 0UL);
+    ck_ret(c, 0, "T10: newattr 开回 NONBLOCK 回 0");
+    (void)call(c, T_NR_MQ_GETSETATTR, (unsigned long)qfd, 0UL,
+               u_ptr(T10_ATTR_OUT), 0UL);
+    ck_u((unsigned long)t10_rlong(T10_ATTR_OUT),
+         (unsigned long)T_O_NONBLOCK, "T10: NONBLOCK 又回来了");
+
+    /* ---------------- 只写 / 只读 fd 的权限 ---------------- */
+    u_put_str(T10_NAME_OFF, "/ro10");
+    (void)call(c, T_NR_MQ_OPEN, u_ptr(T10_NAME_OFF),
+               (unsigned long)(T_O_CREAT | T_O_RDONLY | T_O_NONBLOCK), 0600UL,
+               0UL);
+    qfd3 = (int32)c->ret;
+    ck(qfd3 >= 3, "T10: 建只读队列");
+    memcpy(&g_user[T10_MSG_OFF], "q", 1u);
+    (void)call5(c, T_NR_MQ_TIMEDSEND, (unsigned long)qfd3, u_ptr(T10_MSG_OFF),
+                1UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T10: 只读 fd 发送 → -EBADF");
+    (void)call5(c, T_NR_MQ_TIMEDRECEIVE, (unsigned long)qfd3,
+                u_ptr(T10_MSG2_OFF), 64UL, 0UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T10: 只读 fd 空收 → -EAGAIN");
+    (void)call5(c, T_NR_MQ_TIMEDSEND, 99UL, u_ptr(T10_MSG_OFF), 1UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T10: 非 mq 的 fd 号 → -EBADF");
+
+    /* ---------------- mq_notify：SIGEV_SIGNAL 武装 / 一发即撤 ---------------- */
+    u_put_str(T10_NAME_OFF, "/n10");
+    (void)call(c, T_NR_MQ_OPEN, u_ptr(T10_NAME_OFF),
+               (unsigned long)(T_O_CREAT | T_O_RDWR | T_O_NONBLOCK), 0600UL, 0UL);
+    qfd3 = (int32)c->ret;
+    ck(qfd3 >= 3, "T10: 建通知用队列");
+
+    (void)call(c, T_NR_MQ_NOTIFY, (unsigned long)qfd3, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T10: mq_notify(NULL) 撤销回 0");
+
+    for(i = 0u; i < 16u; i++)
+    {
+        g_user[T10_SEV_OFF + i] = 0u;
+    }
+    /* sigevent：sigev_signo@long 宽处，sigev_notify 紧随其后 4 字节 */
+    t10_wlong(T10_SEV_OFF + (uint32)T_LXLONG, 10ull);      /* SIGUSR1 */
+    (void)call(c, T_NR_MQ_NOTIFY, (unsigned long)qfd3, u_ptr(T10_SEV_OFF),
+               0UL, 0UL);
+    ck_ret(c, 0, "T10: 武装 SIGEV_SIGNAL 回 0");
+    (void)call(c, T_NR_MQ_NOTIFY, (unsigned long)qfd3, u_ptr(T10_SEV_OFF),
+               0UL, 0UL);
+    ck_ret(c, -T_EBUSY, "T10: 重复登记 → -EBUSY");
+
+    /* 空→非空这一跳触发通知，并撤销登记 */
+    memcpy(&g_user[T10_MSG_OFF], "z", 1u);
+    (void)call5(c, T_NR_MQ_TIMEDSEND, (unsigned long)qfd3, u_ptr(T10_MSG_OFF),
+                1UL, 0UL, 0UL);
+    ck_ret(c, 0, "T10: 发一条触发通知");
+    (void)call(c, T_NR_MQ_NOTIFY, (unsigned long)qfd3, u_ptr(T10_SEV_OFF),
+               0UL, 0UL);
+    ck_ret(c, 0, "T10: 到达后登记已被撤销（再武装回 0）");
+    (void)call(c, T_NR_MQ_NOTIFY, (unsigned long)qfd3, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T10: 收尾撤销回 0");
+
+    /* 只认 SIGEV_SIGNAL(0)：notify=1（THREAD）如实 -EINVAL */
+    t10_wlong(T10_SEV_OFF + (uint32)T_LXLONG + 4u, 1ull);
+    (void)call(c, T_NR_MQ_NOTIFY, (unsigned long)qfd3, u_ptr(T10_SEV_OFF),
+               0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T10: notify=SIGEV_THREAD → -EINVAL");
+    t10_wlong(T10_SEV_OFF + (uint32)T_LXLONG + 4u, 0ull);
+    t10_wlong(T10_SEV_OFF + (uint32)T_LXLONG, 0ull);       /* signo 0 */
+    (void)call(c, T_NR_MQ_NOTIFY, (unsigned long)qfd3, u_ptr(T10_SEV_OFF),
+               0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T10: signo 0 → -EINVAL");
+
+    (void)call5(c, T_NR_MQ_TIMEDRECEIVE, (unsigned long)qfd3,
+                u_ptr(T10_MSG2_OFF), 64UL, u_ptr(T10_PRIO_OFF), 0UL);
+    ck_ret(c, 1, "T10: 收走触发通知的那条");
+    ck_u(u_get8(T10_MSG2_OFF), (unsigned long)'z', "T10: 内容是 z");
+
+    /* ---------------- time64 变体（418 / 419） ---------------- */
+    u_put_str(T10_NAME_OFF, "/t6410");
+    (void)call(c, T_NR_MQ_OPEN, u_ptr(T10_NAME_OFF),
+               (unsigned long)(T_O_CREAT | T_O_RDWR | T_O_NONBLOCK), 0600UL, 0UL);
+    qfd = (int32)c->ret;
+    ck(qfd >= 3, "T10: 建 time64 用队列");
+    memcpy(&g_user[T10_MSG_OFF], "time64", 6u);
+    (void)call5(c, T_NR_MQ_TIMEDSEND64, (unsigned long)qfd, u_ptr(T10_MSG_OFF),
+                6UL, 3UL, 0UL);
+    ck_ret(c, 0, "T10: time64 发 6 字节");
+    (void)call5(c, T_NR_MQ_TIMEDRECV64, (unsigned long)qfd,
+                u_ptr(T10_MSG2_OFF), 64UL, u_ptr(T10_PRIO_OFF), 0UL);
+    ck_ret(c, 6, "T10: time64 收 6 字节");
+    ck_u(u_get8(T10_MSG2_OFF + 0u), (unsigned long)'t', "T10: 内容以 t 开头");
+    ck_u(u_get32(T10_PRIO_OFF), 3u, "T10: time64 变体 prio 回填 3");
+
+    /* ---------------- 阻塞 / 超时 ---------------- */
+    /* 容量 1×8、默认阻塞的队列：先验「绝对超时已过」这条不需要重放能力的路。
+     * 前面已经占满 4 条队列槽，这里换一张干净的表。 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    t10_attr(T10_ATTR_IN, 0u, 1u, 8u);
+    u_put_str(T10_NAME_OFF, "/blk10");
+    (void)call(c, T_NR_MQ_OPEN, u_ptr(T10_NAME_OFF),
+               (unsigned long)(T_O_CREAT | T_O_RDWR), 0600UL, u_ptr(T10_ATTR_IN));
+    qfd = (int32)c->ret;
+    ck(qfd >= 3, "T10: 建阻塞队列（容量 1×8）");
+
+    arkrtos_current_task_id = 7;
+    t10_ts(T10_TS_OFF, 0, 0);
+    (void)call5(c, T_NR_MQ_TIMEDRECEIVE, (unsigned long)qfd,
+                u_ptr(T10_MSG2_OFF), 8UL, 0UL, u_ptr(T10_TS_OFF));
+    ck_ret(c, -T_ETIMEDOUT, "T10: 已经过去的 abs_timeout → -ETIMEDOUT");
+    t10_ts64(T10_TS64_OFF, 0ull, 0ull);
+    (void)call5(c, T_NR_MQ_TIMEDRECV64, (unsigned long)qfd,
+                u_ptr(T10_MSG2_OFF), 8UL, 0UL, u_ptr(T10_TS64_OFF));
+    ck_ret(c, -T_ETIMEDOUT, "T10: time64 变体同样认超时");
+    t10_ts(T10_TS_OFF, 0, 1000000000LL);           /* nsec 越界 */
+    (void)call5(c, T_NR_MQ_TIMEDRECEIVE, (unsigned long)qfd,
+                u_ptr(T10_MSG2_OFF), 8UL, 0UL, u_ptr(T10_TS_OFF));
+    ck_ret(c, -T_EINVAL, "T10: nsec ≥ 1e9 的 timespec → -EINVAL");
+
+    g_block_calls = 0;
+#if !defined(ARKRTOS_HOST_NO_PORT_RESTART)
+    /* 端口不能重放：空收/满发都如实 -ENOSYS，不登记、不假装睡过 */
+    (void)call5(c, T_NR_MQ_TIMEDRECEIVE, (unsigned long)qfd,
+                u_ptr(T10_MSG2_OFF), 8UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T10: 端口不能重放时空收 → -ENOSYS");
+    ck_u((unsigned long)g_block_calls, 0u, "T10: -ENOSYS 时不登记、不睡");
+    memcpy(&g_user[T10_MSG_OFF], "X", 1u);
+    (void)call5(c, T_NR_MQ_TIMEDSEND, (unsigned long)qfd, u_ptr(T10_MSG_OFF),
+                1UL, 0UL, 0UL);
+    ck_ret(c, 0, "T10: 塞满容量 1 的队列");
+    (void)call5(c, T_NR_MQ_TIMEDSEND, (unsigned long)qfd, u_ptr(T10_MSG_OFF),
+                1UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T10: 端口不能重放时满发 → -ENOSYS");
+    ck_u((unsigned long)g_block_calls, 0u, "T10: 满发 -ENOSYS 也不睡");
+#else
+    g_restart_rc = 0;
+    (void)call5(c, T_NR_MQ_TIMEDRECEIVE, (unsigned long)qfd,
+                u_ptr(T10_MSG2_OFF), 8UL, u_ptr(T10_PRIO_OFF), 0UL);
+    ck_pending(c, "T10: 空收登记重放（不写 a0）");
+    ck_u((unsigned long)g_block_calls, 1u, "T10: 空收睡一次");
+    ck_u((unsigned long)g_block_ms, 100u, "T10: 等待粒度 100 ms");
+
+    /* 另一个执行流发进去 → 重放即取到 */
+    arkrtos_current_task_id = 5;
+    memcpy(&g_user[T10_MSG_OFF], "B", 1u);
+    (void)call5(c, T_NR_MQ_TIMEDSEND, (unsigned long)qfd, u_ptr(T10_MSG_OFF),
+                1UL, 2UL, 0UL);
+    ck_ret(c, 0, "T10: 另一执行流发进 1 条");
+    arkrtos_current_task_id = 7;
+    (void)call5(c, T_NR_MQ_TIMEDRECEIVE, (unsigned long)qfd,
+                u_ptr(T10_MSG2_OFF), 8UL, u_ptr(T10_PRIO_OFF), 0UL);
+    ck_ret(c, 1, "T10: 重放取到 1 字节");
+    ck_u(u_get8(T10_MSG2_OFF), (unsigned long)'B', "T10: 内容一致");
+    ck_u(u_get32(T10_PRIO_OFF), 2u, "T10: prio 回填 2");
+
+    /* 满时阻塞发：登记 → 另一执行流收 → 重放写进 */
+    memcpy(&g_user[T10_MSG_OFF], "Y", 1u);
+    (void)call5(c, T_NR_MQ_TIMEDSEND, (unsigned long)qfd, u_ptr(T10_MSG_OFF),
+                1UL, 0UL, 0UL);
+    ck_ret(c, 0, "T10: 再塞满容量 1 的队列");
+    g_block_calls = 0;
+    memcpy(&g_user[T10_MSG_OFF + 8u], "Z", 1u);
+    (void)call5(c, T_NR_MQ_TIMEDSEND, (unsigned long)qfd,
+                u_ptr(T10_MSG_OFF + 8u), 1UL, 0UL, 0UL);
+    ck_pending(c, "T10: 满发登记重放（不写 a0）");
+    ck_u((unsigned long)g_block_calls, 1u, "T10: 满发睡一次");
+
+    arkrtos_current_task_id = 5;
+    (void)call5(c, T_NR_MQ_TIMEDRECEIVE, (unsigned long)qfd,
+                u_ptr(T10_MSG2_OFF), 8UL, 0UL, 0UL);
+    ck_ret(c, 1, "T10: 另一执行流收走 1 条");
+    arkrtos_current_task_id = 7;
+    (void)call5(c, T_NR_MQ_TIMEDSEND, (unsigned long)qfd,
+                u_ptr(T10_MSG_OFF + 8u), 1UL, 0UL, 0UL);
+    ck_ret(c, 0, "T10: 重放后发成功");
+    (void)call5(c, T_NR_MQ_TIMEDRECEIVE, (unsigned long)qfd,
+                u_ptr(T10_MSG2_OFF), 8UL, 0UL, 0UL);
+    ck_ret(c, 1, "T10: 取回重放发进去的那条");
+    ck_u(u_get8(T10_MSG2_OFF), (unsigned long)'Z', "T10: 内容是 Z");
+    g_restart_rc = -1;
+#endif
+
+    /* ---------------- unlink：名字消失、旧 fd 仍可用 ---------------- */
+    fresh(c);
+    u_put_str(T10_NAME_OFF, "/u10");
+    (void)call(c, T_NR_MQ_OPEN, u_ptr(T10_NAME_OFF),
+               (unsigned long)(T_O_CREAT | T_O_RDWR | T_O_NONBLOCK), 0600UL, 0UL);
+    qfd = (int32)c->ret;
+    ck(qfd >= 3, "T10: 建用于 unlink 的队列");
+    (void)call(c, T_NR_MQ_UNLINK, u_ptr(T10_NAME_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T10: unlink 已存在的名字回 0");
+    (void)call(c, T_NR_MQ_OPEN, u_ptr(T10_NAME_OFF), (unsigned long)T_O_RDWR,
+               0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "T10: unlink 后不能再按名字打开");
+    (void)call(c, T_NR_MQ_UNLINK, u_ptr(T10_NAME_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "T10: 再 unlink 一次 → -ENOENT");
+
+    memcpy(&g_user[T10_MSG_OFF], "kk", 2u);
+    (void)call5(c, T_NR_MQ_TIMEDSEND, (unsigned long)qfd, u_ptr(T10_MSG_OFF),
+                2UL, 0UL, 0UL);
+    ck_ret(c, 0, "T10: unlink 后旧 fd 仍能发");
+    (void)call5(c, T_NR_MQ_TIMEDRECEIVE, (unsigned long)qfd,
+                u_ptr(T10_MSG2_OFF), 64UL, 0UL, 0UL);
+    ck_ret(c, 2, "T10: unlink 后旧 fd 仍能收");
+    ck_u(u_get8(T10_MSG2_OFF + 1u), (unsigned long)'k', "T10: 内容一致");
+
+    /* ---------------- 队列槽位上限 ---------------- */
+    fresh(c);
+    for(i = 0u; i < 4u; i++)
+    {
+        char nm[8];
+
+        nm[0] = '/';
+        nm[1] = 'a';
+        nm[2] = (char)('0' + (char)i);
+        nm[3] = '\0';
+        u_put_str(T10_NAME_OFF, nm);
+        (void)call(c, T_NR_MQ_OPEN, u_ptr(T10_NAME_OFF),
+                   (unsigned long)(T_O_CREAT | T_O_RDWR | T_O_NONBLOCK), 0600UL,
+                   0UL);
+        ck((int32)c->ret >= 3, "T10: 建第 i 条队列（上限 4）");
+    }
+    u_put_str(T10_NAME_OFF, "/a4");
+    (void)call(c, T_NR_MQ_OPEN, u_ptr(T10_NAME_OFF),
+               (unsigned long)(T_O_CREAT | T_O_RDWR | T_O_NONBLOCK), 0600UL, 0UL);
+    ck_ret(c, -T_ENFILE, "T10: 第 5 条队列 → -ENFILE");
+
+    /* ---------------- 错误路径：坏 fd、坏指针、拷贝失败 ---------------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_from_budget = -1;
+    g_to_budget   = -1;
+
+    u_put_str(T10_NAME_OFF, "/e10");
+    (void)call(c, T_NR_MQ_OPEN, u_ptr(T10_NAME_OFF),
+               (unsigned long)(T_O_CREAT | T_O_RDWR | T_O_NONBLOCK), 0600UL, 0UL);
+    qfd = (int32)c->ret;
+    ck(qfd >= 3, "T10: 建错误路径用队列");
+    u_put_str(T10_NAME_OFF, "/e10w");
+    (void)call(c, T_NR_MQ_OPEN, u_ptr(T10_NAME_OFF),
+               (unsigned long)(T_O_CREAT | T_O_WRONLY | T_O_NONBLOCK), 0600UL, 0UL);
+    qfd2 = (int32)c->ret;
+    ck(qfd2 >= 3, "T10: 建只写队列");
+
+    /* 不是 mq 的 fd（管道两端）→ -EBADF */
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T10: 建管道");
+    u_get(T_DATA_OFF, pfds, 8u);
+    memcpy(&g_user[T10_MSG_OFF], "p", 1u);
+    (void)call5(c, T_NR_MQ_TIMEDSEND, (unsigned long)pfds[1],
+                u_ptr(T10_MSG_OFF), 1UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T10: 管道写端当 mq 发 → -EBADF");
+    (void)call5(c, T_NR_MQ_TIMEDRECEIVE, (unsigned long)pfds[0],
+                u_ptr(T10_MSG2_OFF), 64UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T10: 管道读端当 mq 收 → -EBADF");
+    (void)call(c, T_NR_MQ_NOTIFY, (unsigned long)pfds[0], 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T10: 非 mq fd 的 notify → -EBADF");
+    (void)call(c, T_NR_MQ_GETSETATTR, (unsigned long)pfds[0], 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T10: 非 mq fd 的 getsetattr → -EBADF");
+    (void)call5(c, T_NR_MQ_TIMEDRECEIVE, 99UL, u_ptr(T10_MSG2_OFF), 64UL,
+                0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T10: 越界 fd 号的收 → -EBADF");
+    (void)call5(c, T_NR_MQ_TIMEDSEND, 99UL, u_ptr(T10_MSG_OFF), 1UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T10: 越界 fd 号的发 → -EBADF");
+
+    /* 只写队列不能收 */
+    (void)call5(c, T_NR_MQ_TIMEDRECEIVE, (unsigned long)qfd2,
+                u_ptr(T10_MSG2_OFF), 64UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T10: 只写 fd 收 → -EBADF");
+
+    /* 发送侧：buf=NULL 且长度非 0 / 拷用户内存失败 */
+    (void)call5(c, T_NR_MQ_TIMEDSEND, (unsigned long)qfd, 0UL, 1UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T10: 发送 buf=NULL 且长度非 0 → -EFAULT");
+    g_from_budget = 0;
+    (void)call5(c, T_NR_MQ_TIMEDSEND, (unsigned long)qfd, u_ptr(T10_MSG_OFF),
+                1UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T10: 发送拷用户内存失败 → -EFAULT");
+    g_from_budget = -1;
+
+    /* 接收侧：buf=NULL / 数据拷贝失败 / prio 出参拷贝失败 */
+    memcpy(&g_user[T10_MSG_OFF], "qq", 2u);
+    (void)call5(c, T_NR_MQ_TIMEDSEND, (unsigned long)qfd, u_ptr(T10_MSG_OFF),
+                2UL, 0UL, 0UL);
+    ck_ret(c, 0, "T10: 放一条 2 字节");
+    (void)call5(c, T_NR_MQ_TIMEDRECEIVE, (unsigned long)qfd, 0UL, 64UL, 0UL,
+                0UL);
+    ck_ret(c, -T_EFAULT, "T10: 收 buf=NULL 且消息非空 → -EFAULT");
+    g_to_budget = 0;
+    (void)call5(c, T_NR_MQ_TIMEDRECEIVE, (unsigned long)qfd,
+                u_ptr(T10_MSG2_OFF), 64UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T10: 收拷到用户内存失败 → -EFAULT");
+    g_to_budget = 1;
+    (void)call5(c, T_NR_MQ_TIMEDRECEIVE, (unsigned long)qfd,
+                u_ptr(T10_MSG2_OFF), 64UL, u_ptr(T10_PRIO_OFF), 0UL);
+    ck_ret(c, -T_EFAULT, "T10: prio 出参拷失败 → -EFAULT");
+    g_to_budget = -1;
+    /* 两次失败都没动队头：这条消息还收得到 */
+    (void)call5(c, T_NR_MQ_TIMEDRECEIVE, (unsigned long)qfd,
+                u_ptr(T10_MSG2_OFF), 64UL, 0UL, 0UL);
+    ck_ret(c, 2, "T10: 拷贝失败不动队头，仍能收到 2 字节");
+
+    /* unlink 名字拷贝失败 / getsetattr 两侧拷贝失败 */
+    g_from_budget = 0;
+    (void)call(c, T_NR_MQ_UNLINK, u_ptr(T10_NAME_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T10: unlink 名字拷贝失败 → -EFAULT");
+    g_from_budget = -1;
+    g_to_budget = 0;
+    (void)call(c, T_NR_MQ_GETSETATTR, (unsigned long)qfd, 0UL,
+               u_ptr(T10_ATTR_OUT), 0UL);
+    ck_ret(c, -T_EFAULT, "T10: oldattr 拷不出去 → -EFAULT");
+    g_to_budget = -1;
+    t10_attr(T10_ATTR_IN, 0u, 4u, 8u);
+    g_from_budget = 0;
+    (void)call(c, T_NR_MQ_GETSETATTR, (unsigned long)qfd, u_ptr(T10_ATTR_IN),
+               0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T10: newattr 读不进来 → -EFAULT");
+    g_from_budget = -1;
+
+    /* mq_open：名字拷成功、attr 拷失败（名字 6 次单字节拷贝 → 预算 6） */
+    u_put_str(T10_NAME_OFF, "/ef10");
+    t10_attr(T10_ATTR_IN, 0u, 4u, 8u);
+    g_from_budget = 6;
+    (void)call(c, T_NR_MQ_OPEN, u_ptr(T10_NAME_OFF),
+               (unsigned long)(T_O_CREAT | T_O_RDWR), 0600UL, u_ptr(T10_ATTR_IN));
+    ck_ret(c, -T_EFAULT, "T10: mq_open 的 attr 结构读失败 → -EFAULT");
+    g_from_budget = -1;
+
+    /* 绝对超时：坏指针 / 负秒 / 超大秒（钳到 32 位毫秒坐标的近端）。
+     * 这几条都要走到「等待」那段，所以必须用阻塞 fd——非阻塞空收在那之前
+     * 就回 -EAGAIN 了。 */
+    u_put_str(T10_NAME_OFF, "/tm10");
+    (void)call(c, T_NR_MQ_OPEN, u_ptr(T10_NAME_OFF),
+               (unsigned long)(T_O_CREAT | T_O_RDWR), 0600UL, u_ptr(T10_ATTR_IN));
+    qfd3 = (int32)c->ret;
+    ck(qfd3 >= 3, "T10: 建阻塞队列（超时用例）");
+    (void)call5(c, T_NR_MQ_TIMEDRECEIVE, (unsigned long)qfd3,
+                u_ptr(T10_MSG2_OFF), 64UL, 0UL, U_BASE - 8UL);
+    ck_ret(c, -T_EFAULT, "T10: abs_timeout 坏指针 → -EFAULT");
+    t10_ts(T10_TS_OFF, -1, 0);
+    (void)call5(c, T_NR_MQ_TIMEDRECEIVE, (unsigned long)qfd3,
+                u_ptr(T10_MSG2_OFF), 64UL, 0UL, u_ptr(T10_TS_OFF));
+    ck_ret(c, -T_EINVAL, "T10: 负的秒 → -EINVAL");
+    /* 500 万秒 ≈ 57.8 天：超过回绕比较的安全跨度，按「远期」钳位后仍走等待 */
+    t10_ts(T10_TS_OFF, 5000000, 0);
+#if !defined(ARKRTOS_HOST_NO_PORT_RESTART)
+    (void)call5(c, T_NR_MQ_TIMEDRECEIVE, (unsigned long)qfd3,
+                u_ptr(T10_MSG2_OFF), 64UL, 0UL, u_ptr(T10_TS_OFF));
+    ck_ret(c, -T_ENOSYS, "T10: 远期超时钳位后走等待（本档 -ENOSYS）");
+#else
+    g_restart_rc = 0;
+    (void)call5(c, T_NR_MQ_TIMEDRECEIVE, (unsigned long)qfd3,
+                u_ptr(T10_MSG2_OFF), 64UL, 0UL, u_ptr(T10_TS_OFF));
+    ck_pending(c, "T10: 远期超时钳位后登记等待");
+    g_restart_rc = -1;
+#endif
+
+    /* 任务号非法（0）：登记不了，如实 -EAGAIN，不假装睡过 */
+    arkrtos_current_task_id = 0;
+    g_block_calls = 0;
+    (void)call5(c, T_NR_MQ_TIMEDRECEIVE, (unsigned long)qfd3,
+                u_ptr(T10_MSG2_OFF), 64UL, 0UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T10: 任务号 0 的阻塞收 → -EAGAIN");
+    (void)call5(c, T_NR_MQ_TIMEDSEND, 99UL, u_ptr(T10_MSG_OFF), 1UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T10: 任务号 0 的坏 fd 发 → -EBADF");
+    ck_u((unsigned long)g_block_calls, 0u, "T10: 非法任务号不睡");
+    arkrtos_current_task_id = 7;
+
+    /* ---------------- unlink 掉一条已经没有 fd 的队列 ---------------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    u_put_str(T10_NAME_OFF, "/g10");
+    (void)call(c, T_NR_MQ_OPEN, u_ptr(T10_NAME_OFF),
+               (unsigned long)(T_O_CREAT | T_O_RDWR | T_O_NONBLOCK), 0600UL, 0UL);
+    qfd = (int32)c->ret;
+    ck(qfd >= 3, "T10: 建最后一条引用队列");
+    (void)call(c, T_NR_CLOSE, (unsigned long)qfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T10: 关掉唯一的 fd（refs 归零）");
+    (void)call(c, T_NR_MQ_UNLINK, u_ptr(T10_NAME_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T10: 无引用时 unlink 直接回收队列");
+
+    /* ---------------- fd 表满时 mq_open 回滚队列槽 ---------------- */
+    fresh(c);
+    for(i = 0u; i < 4u; i++)
+    {
+        (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T10: 占满 fd 表的管道");
+    }
+    u_put_str(T10_NAME_OFF, "/full10");
+    (void)call(c, T_NR_MQ_OPEN, u_ptr(T10_NAME_OFF),
+               (unsigned long)(T_O_CREAT | T_O_RDWR | T_O_NONBLOCK), 0600UL, 0UL);
+    ck_ret(c, -T_ENFILE, "T10: fd 表满 → -ENFILE");
+    /* 腾一个 fd 出来：队列槽必须已经回滚，同一次重试能建出来 */
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_MQ_OPEN, u_ptr(T10_NAME_OFF),
+               (unsigned long)(T_O_CREAT | T_O_RDWR | T_O_NONBLOCK), 0600UL, 0UL);
+    ck((int32)c->ret >= 3, "T10: 回滚后重试能建出队列");
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    /* ---------------- pselect6 对 mq fd 的就绪判据 ---------------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    t10_attr(T10_ATTR_IN, 0u, 1u, 8u);
+    u_put_str(T10_NAME_OFF, "/sel10");
+    (void)call(c, T_NR_MQ_OPEN, u_ptr(T10_NAME_OFF),
+               (unsigned long)(T_O_CREAT | T_O_RDWR | T_O_NONBLOCK), 0600UL,
+               u_ptr(T10_ATTR_IN));
+    qfd = (int32)c->ret;
+    ck(qfd >= 3, "T10: 建 select 用队列（容量 1×8）");
+    {
+        unsigned long R  = u_ptr(T_DATA_OFF);
+        unsigned long W  = u_ptr(T_DATA_OFF + 0x100u);
+        unsigned long TP = u_ptr(T_DATA_OFF + 0x300u);
+        uint32        bit = 1u << (uint32)qfd;
+
+        u_put32(T_DATA_OFF + 0x300u, 0u);        /* 轮询：timeout = 0 */
+        u_put32(T_DATA_OFF + 0x304u, 0u);
+        u_put32(T_DATA_OFF, bit);
+        (void)call6(c, T_NR_PSELECT6, (unsigned long)qfd + 1UL, R, 0UL, 0UL,
+                    TP, 0UL);
+        ck_ret(c, 0, "T10: 空队列读侧不就绪");
+        u_put32(T_DATA_OFF + 0x100u, bit);
+        (void)call6(c, T_NR_PSELECT6, (unsigned long)qfd + 1UL, 0UL, W, 0UL,
+                    TP, 0UL);
+        ck_ret(c, 1, "T10: 空队列写侧就绪");
+
+        memcpy(&g_user[T10_MSG_OFF], "s", 1u);
+        (void)call5(c, T_NR_MQ_TIMEDSEND, (unsigned long)qfd,
+                    u_ptr(T10_MSG_OFF), 1UL, 0UL, 0UL);
+        ck_ret(c, 0, "T10: 塞满容量 1 的队列");
+        u_put32(T_DATA_OFF, bit);
+        (void)call6(c, T_NR_PSELECT6, (unsigned long)qfd + 1UL, R, 0UL, 0UL,
+                    TP, 0UL);
+        ck_ret(c, 1, "T10: 有消息时读侧就绪");
+        ck_u(u_get32(T_DATA_OFF) & bit, (unsigned long)bit, "T10: 就绪位保留");
+        u_put32(T_DATA_OFF + 0x100u, bit);
+        (void)call6(c, T_NR_PSELECT6, (unsigned long)qfd + 1UL, 0UL, W, 0UL,
+                    TP, 0UL);
+        ck_ret(c, 0, "T10: 满队列写侧不就绪");
+    }
+#endif
+
+    fresh(c);
+}
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 int main(void)
@@ -17914,6 +18618,7 @@ int main(void)
 #if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
     t_t8(&c);
     t_t9(&c);
+    t_t10(&c);
 #endif
     t_compat_t2d(&c);
     t_flock(&c);

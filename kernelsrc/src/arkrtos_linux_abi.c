@@ -1048,6 +1048,8 @@ static uint32 lx_nr_norm(uint32 nr)
 /* socketpair 的端点（199）。内部是两条单向管道（见 lx_sp_end_*）；
  * kind 只决定 read/write/poll 的方向，不依赖 ARKRTOS_USE_LINUX_SOCKET。 */
 #define LX_FD_SOCKPAIR              (13u)
+/* T10：POSIX 消息队列的端点（180-185/418/419）。pipe 一格装 s_mq 的下标。 */
+#define LX_FD_MQ                    (14u)
 /* socketpair 的地址族：只做本机域，与套接字档无关，永远可用。 */
 #define LX_AF_UNIX                  (1)
 /* socketpair 也用到 type/flags 这几个常量；套接字档关掉时它们不在 LX_AF_INET
@@ -1230,6 +1232,7 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_SI_OFF_STATUS            (24u)
 #endif
 #define LX_SI_USER                  (0)     /* SI_USER */
+#define LX_SI_MESGQ                 (-3)    /* SI_MESGQ：mq_notify 到达通知的来源 */
 #define LX_SI_TKILL                 (-6)    /* SI_TKILL */
 #define LX_SI_POLL_IN               (1)     /* POLL_IN：Linux 的 SIGIO 用 band 当 si_code */
 #define LX_SI_BAND_IN               (0x41UL)/* POLLIN | POLLRDNORM */
@@ -1885,6 +1888,57 @@ static lx_memfd_t s_memfd[LX_MEMFD_MAX];
 static lx_pidfd_t s_pidfd[LX_PIDFD_MAX];
 static lx_xattr_t s_xattr[LX_XATTR_MAX];
 
+/* ---- T10：POSIX 消息队列对象（180-185 / 418 / 419） ----
+ * 队列是**内核常驻对象**：消息是纯字节串，收进内核缓冲、按名字共享，不同
+ * 任务/进程各自 mq_open 同一个名字就落到同一条队列上 —— 这是真正的跨进程
+ * 通道（不是每进程私有表）。边界（都写进文档 §3.2）：
+ *   - 常驻内核内存，arkrtos_linux_abi_reset / 换镜像即全部作废，不落盘；
+ *   - 名字是平坦表（没有 mqueue 目录树），必须 '/' 开头、≤31 字节；
+ *   - abs_timeout 按本机**单调时钟**解释（本机没有实时钟，CLOCK_REALTIME
+ *     本身回 -ENOSYS），拿实时纪元算出来的截止时刻没有意义；
+ *   - 容量上限 LX_MQ_MSGS 条、每条 ≤ LX_MQ_MSGSZ 字节，超过按真实 errno 拒；
+ *   - mq_notify 只认 SIGEV_SIGNAL（Linux 内核也只认这个），一次通知一发即撤。 */
+#define LX_MQ_MAX                   (4u)
+#define LX_MQ_MSGS                  (8u)
+#define LX_MQ_MSGSZ                 (64u)
+#define LX_MQ_NAME_MAX              (32u)
+#define LX_MQ_PRIO_MAX              (32768u)
+
+typedef struct
+{
+    uint16 len;
+    uint32 prio;
+    uint8  data[LX_MQ_MSGSZ];
+} lx_mq_ent_t;
+
+typedef struct
+{
+    uint8  used;
+    uint8  unlinked;
+    uint8  refs;
+    char   name[LX_MQ_NAME_MAX];
+    uint32 maxmsg;
+    uint32 msgsize;
+    uint32 count;
+    int32  notify_task;         /* 0 = 没武装 */
+    int32  notify_signo;
+    lx_mq_ent_t ent[LX_MQ_MSGS];
+} lx_mq_t;
+
+static lx_mq_t s_mq[LX_MQ_MAX];
+
+/* 每任务一处阻塞登记（与管道 / select 同一条「按任务号索引」的约定）。 */
+typedef struct
+{
+    uint8  used;
+    uint8  qi;
+    uint8  dir;                 /* 0 = 收端在等，1 = 发端在等 */
+    uint8  timed;
+    uint32 deadline;            /* 单调毫秒坐标上的绝对时刻 */
+} lx_mq_wait_t;
+
+static lx_mq_wait_t s_mq_wait[ARKRTOS_TASK_MAX_NUM];
+
 static uint8 lx_sig_pending_unblocked(void);
 
 /* kind 是不是「对象类」（6..12）。fork 复制 fd 表时这些槽不进子进程：净层
@@ -1908,6 +1962,7 @@ static void lx_obj_inc(uint8 kind, uint8 idx)
 #endif
     case LX_FD_MEMFD: if((idx < LX_MEMFD_MAX) && (s_memfd[idx].used != 0u)) { s_memfd[idx].refs++; } return;
     case LX_FD_PIDFD: if((idx < LX_PIDFD_MAX) && (s_pidfd[idx].used != 0u)) { s_pidfd[idx].refs++; } return;
+    case LX_FD_MQ: if((idx < LX_MQ_MAX) && (s_mq[idx].used != 0u)) { s_mq[idx].refs++; } return;
     default: return;
     }
 }
@@ -1966,6 +2021,21 @@ static void lx_obj_dec(uint8 kind, uint8 idx)
         {
             s_pidfd[idx].refs--;
             if(s_pidfd[idx].refs == 0u) { s_pidfd[idx].used = 0u; s_pidfd[idx].pid = 0; }
+        }
+        return;
+    case LX_FD_MQ:
+        if((idx < LX_MQ_MAX) && (s_mq[idx].used != 0u) && (s_mq[idx].refs > 0u))
+        {
+            s_mq[idx].refs--;
+            /* 名字还挂在命名表上时**不回收**：Linux 里 mq 是 mqueue 下的
+             * 一个命名对象，关掉最后一个 fd 不等于 mq_unlink，别的进程还能
+             * 按名字再开。只有 unlink 过的（已无名可寻）才随最后一个引用消失。 */
+            if((s_mq[idx].refs == 0u) && (s_mq[idx].unlinked != 0u))
+            {
+                s_mq[idx].used = 0u;
+                s_mq[idx].count = 0u;
+                s_mq[idx].name[0] = 0;
+            }
         }
         return;
     default:
@@ -17190,6 +17260,15 @@ static uint8 lx_sel_rd_ready(int32 fd)
             }
             return 0u;
         }
+    case LX_FD_MQ:
+        {
+            uint8 oi = s_fd[idx].pipe;
+            if((oi < LX_MQ_MAX) && (s_mq[oi].used != 0u) && (s_mq[oi].count > 0u))
+            {
+                return 1u;
+            }
+            return 0u;
+        }
     case LX_FD_INOTIFY:
     case LX_FD_PIDFD:
         return 0u;          /* 没有事件源：永不就绪，不做假就绪 */
@@ -17274,6 +17353,15 @@ static uint8 lx_sel_wr_ready(int32 fd)
             {
                 return ((s_pipe[wpi].readers == 0u) ||
                         (s_pipe[wpi].count < (uint16)LX_PIPE_BUF)) ? 1u : 0u;
+            }
+            return 0u;
+        }
+    case LX_FD_MQ:
+        {
+            uint8 oi = s_fd[idx].pipe;
+            if((oi < LX_MQ_MAX) && (s_mq[oi].used != 0u) && (s_mq[oi].count < s_mq[oi].maxmsg))
+            {
+                return 1u;
             }
             return 0u;
         }
@@ -20989,12 +21077,6 @@ static const lx_unsup_t s_lx_unsup[] =
     {  117u, -LX_ENOSYS },   /* ptrace */
     {  128u, -LX_ENOSYS },   /* restart_syscall */
     {  171u, -LX_ENOSYS },   /* adjtimex */
-    {  180u, -LX_ENOSYS },   /* mq_open */
-    {  181u, -LX_ENOSYS },   /* mq_unlink */
-    {  182u, -LX_ENOSYS },   /* mq_timedsend */
-    {  183u, -LX_ENOSYS },   /* mq_timedreceive */
-    {  184u, -LX_ENOSYS },   /* mq_notify */
-    {  185u, -LX_ENOSYS },   /* mq_getsetattr */
     {  186u, -LX_ENOSYS },   /* msgget */
     {  187u, -LX_ENOSYS },   /* msgctl */
     {  188u, -LX_ENOSYS },   /* msgrcv */
@@ -21026,8 +21108,6 @@ static const lx_unsup_t s_lx_unsup[] =
     {  289u, -LX_ENOSYS },   /* pkey_alloc */
     {  290u, -LX_ENOSYS },   /* pkey_free */
     {  405u, -LX_ENOSYS },   /* clock_adjtime64 */
-    {  418u, -LX_ENOSYS },   /* mq_timedsend_time64 */
-    {  419u, -LX_ENOSYS },   /* mq_timedreceive_time64 */
     {  420u, -LX_ENOSYS },   /* semtimedop_time64 */
     {  425u, -LX_ENOSYS },   /* io_uring_setup */
     {  426u, -LX_ENOSYS },   /* io_uring_enter */
@@ -22328,6 +22408,670 @@ static int32 lx_io_getevents(void *p_ctx)
     return got;
 }
 
+
+/* ================================ T10：POSIX 消息队列 ================================
+ * 8 个号：mq_open(180) mq_unlink(181) mq_timedsend(182) mq_timedreceive(183)
+ * mq_notify(184) mq_getsetattr(185) mq_timedsend_time64(418)
+ * mq_timedreceive_time64(419)。实现在下面，边界见数组定义处注释。 */
+
+/* 目标 ABI 的 long 宽度（mq_attr 的字段是 long）。 */
+static uint32 lx_mq_longw(void)
+{
+    return (LX_ABI_ILP32 == 1) ? 4u : 8u;
+}
+
+/* 小端取/放一个 n 字节无符号整数（不依赖目标字节序以外的假设：本层所有目标
+ * 都是小端）。 */
+static lx_u64 lx_mq_ld(const uint8 *p, uint32 n)
+{
+    lx_u64 v = 0ull;
+    uint32 i;
+
+    for(i = 0u; i < n; i++)
+    {
+        v |= ((lx_u64)p[i]) << (8u * i);
+    }
+    return v;
+}
+
+static void lx_mq_st(uint8 *p, uint32 n, lx_u64 v)
+{
+    uint32 i;
+
+    for(i = 0u; i < n; i++)
+    {
+        p[i] = (uint8)(v >> (8u * i));
+    }
+}
+
+/* 带符号读：timespec 的 sec/nsec 是 signed long。 */
+static long long lx_mq_lds(const uint8 *p, uint32 n)
+{
+    lx_u64 v = lx_mq_ld(p, n);
+
+    if(n == 4u)
+    {
+        return (long long)(int32)(uint32)v;
+    }
+    return (long long)v;
+}
+
+/* 按名字找一条**未 unlink** 的队列。返回下标，找不到 -1。 */
+static int32 lx_mq_find(const char *name)
+{
+    uint32 i;
+    uint32 k;
+
+    for(i = 0u; i < LX_MQ_MAX; i++)
+    {
+        if((s_mq[i].used == 0u) || (s_mq[i].unlinked != 0u))
+        {
+            continue;
+        }
+        for(k = 0u; k < LX_MQ_NAME_MAX; k++)
+        {
+            if(s_mq[i].name[k] != name[k])
+            {
+                break;
+            }
+            if(name[k] == '\0')
+            {
+                return (int32)i;
+            }
+        }
+    }
+    return -1;
+}
+
+/* 解出 fd 对应的队列下标；不是消息队列 fd 一律 -EBADF。 */
+static int32 lx_mq_fd(int32 fd, uint8 *p_qi)
+{
+    int32 idx = lx_fd_find(fd);
+    uint8 qi;
+
+    if(idx < 0)
+    {
+        return -LX_EBADF;
+    }
+    if(s_fd[idx].kind != (uint8)LX_FD_MQ)
+    {
+        return -LX_EBADF;
+    }
+    qi = s_fd[idx].pipe;
+    if((qi >= LX_MQ_MAX) || (s_mq[qi].used == 0u))
+    {
+        return -LX_EBADF;
+    }
+    *p_qi = qi;
+    return idx;
+}
+
+/* struct mq_attr：4 个 long + 4 个 long __reserved（ILP32 32B / LP64 64B）。 */
+static int32 lx_mq_attr_get(unsigned long ua, uint32 *p_max, uint32 *p_size,
+                            uint32 *p_flags)
+{
+    uint8  raw[64];
+    uint32 w    = lx_mq_longw();
+    uint32 need = w * 8u;
+
+    if(ua == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    if(arkrtos_copy_from_user(raw, (const void *)ua, need) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    *p_flags = (uint32)lx_mq_ld(raw, w);
+    *p_max   = (uint32)lx_mq_ld(raw + w, w);
+    *p_size  = (uint32)lx_mq_ld(raw + (2u * w), w);
+    return 0;
+}
+
+static int32 lx_mq_attr_put(unsigned long ua, const lx_mq_t *q, uint32 flags)
+{
+    uint8  raw[64];
+    uint32 w     = lx_mq_longw();
+    uint32 total = w * 8u;
+    uint32 i;
+
+    for(i = 0u; i < total; i++)
+    {
+        raw[i] = 0u;
+    }
+    lx_mq_st(raw, w, flags);
+    lx_mq_st(raw + w, w, q->maxmsg);
+    lx_mq_st(raw + (2u * w), w, q->msgsize);
+    lx_mq_st(raw + (3u * w), w, q->count);
+    if(arkrtos_copy_to_user((void *)ua, raw, total) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    return 0;
+}
+
+/* 把「绝对 timespec」换算成内核单调毫秒坐标上的截止时刻。过去值钳到 0。 */
+static int32 lx_mq_abs_ms(unsigned long ua, uint8 layout, uint32 *p_ms)
+{
+    uint8     raw[16];
+    uint32    w = (layout == (uint8)LX_TS_W64) ? 8u : lx_mq_longw();
+    long long sec;
+    long long nsec;
+    long long ms;
+
+    if(ua == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    if(arkrtos_copy_from_user(raw, (const void *)ua, w * 2u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    sec  = lx_mq_lds(raw, w);
+    nsec = lx_mq_lds(raw + w, w);
+    if((sec < 0LL) || (nsec < 0LL) || (nsec >= 1000000000LL))
+    {
+        return -LX_EINVAL;
+    }
+    /* sec / nsec 都已验过非负，毫秒数不会为负；只剩「远期」要处理。 */
+    ms = (sec * 1000LL) + (nsec / 1000000LL);
+    /* 截止时刻要能和 now 做回绕比较，可安全区只有不到 2^31 毫秒（约 24.8
+     * 天）。更远的超时按「远期」钳到 now + 0x7FFFFEFF：钳到 0xFFFFFFFF 会
+     * 在回绕比较下被读成早就过期，直接误报 -ETIMEDOUT。 */
+    if(ms > ((long long)arkrtos_kernel_get_time() + 2147483000LL))
+    {
+        ms = (long long)arkrtos_kernel_get_time() + 2147483000LL;
+    }
+    *p_ms = (uint32)ms;
+    return 0;
+}
+
+static void lx_mq_forget(int32 me)
+{
+    uint32 crit;
+
+    if((me <= 0) || (me > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return;
+    }
+    crit = ARKRTOS_ENTER_CRITICAL();
+    s_mq_wait[me - 1].used = 0u;
+    ARKRTOS_EXIT_CRITICAL(crit);
+}
+
+static uint8 lx_mq_is_retry(int32 me, uint8 qi, uint8 dir)
+{
+    if((me <= 0) || (me > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return 0u;
+    }
+    if((s_mq_wait[me - 1].used == 0u) || (s_mq_wait[me - 1].qi != qi) ||
+       (s_mq_wait[me - 1].dir != dir))
+    {
+        return 0u;
+    }
+    return 1u;
+}
+
+/* 挂起一个时间片，返回 LX_RET_RETRY（参数寄存器原样留给重放那一轮）。 */
+static int32 lx_mq_sleep(void *p_ctx, int32 me, uint8 qi, uint8 dir,
+                         uint8 timed, uint32 deadline)
+{
+    uint32 crit;
+
+    if((me <= 0) || (me > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return -LX_EAGAIN;
+    }
+    if(arkrtos_port_svc_restart(p_ctx) != 0)
+    {
+        return -LX_ENOSYS;
+    }
+    crit = ARKRTOS_ENTER_CRITICAL();
+    s_mq_wait[me - 1].used     = 1u;
+    s_mq_wait[me - 1].qi       = qi;
+    s_mq_wait[me - 1].dir      = dir;
+    s_mq_wait[me - 1].timed    = timed;
+    s_mq_wait[me - 1].deadline = deadline;
+    ARKRTOS_EXIT_CRITICAL(crit);
+    (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
+    return LX_RET_RETRY;
+}
+
+/* 队列满/空时的共用阻塞路径：重放时按登记，不重算截止时刻。返回
+ * LX_RET_RETRY（还在等）或负数 errno（超时/不可重放）。 */
+static int32 lx_mq_wait_or_timeout(void *p_ctx, int32 me, uint8 qi, uint8 dir,
+                                   unsigned long uabs, uint8 layout)
+{
+    uint8  timed    = 0u;
+    uint32 deadline = 0u;
+    int32  rc;
+
+    if((me > 0) && (me <= (int32)ARKRTOS_TASK_MAX_NUM) &&
+       (lx_mq_is_retry(me, qi, dir) != 0u))
+    {
+        if((s_mq_wait[me - 1].timed != 0u) &&
+           ((int32)(arkrtos_kernel_get_time() - s_mq_wait[me - 1].deadline) >= 0))
+        {
+            lx_mq_forget(me);
+            return -LX_ETIMEDOUT;
+        }
+        return lx_mq_sleep(p_ctx, me, qi, dir,
+                           s_mq_wait[me - 1].timed, s_mq_wait[me - 1].deadline);
+    }
+    if(uabs != 0ul)
+    {
+        rc = lx_mq_abs_ms(uabs, layout, &deadline);
+        if(rc != 0)
+        {
+            lx_mq_forget(me);
+            return rc;
+        }
+        timed = 1u;
+        if((int32)(arkrtos_kernel_get_time() - deadline) >= 0)
+        {
+            lx_mq_forget(me);
+            return -LX_ETIMEDOUT;
+        }
+    }
+    return lx_mq_sleep(p_ctx, me, qi, dir, timed, deadline);
+}
+
+/* mq_open(name, oflag, mode, attr)。mode 本层不施用（无权限模型），只读
+ * attr 的两条容量字段。 */
+static int32 lx_mq_open(void *p_ctx)
+{
+    unsigned long uname = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32        oflag = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    unsigned long uattr = ARKRTOS_SVC_ARG(p_ctx, 3u);
+    char          name[LX_MQ_NAME_MAX];
+    uint32        acc   = oflag & (uint32)LX_O_ACCMODE;
+    uint8         created = 0u;
+    int32         qi;
+    int32         slot;
+    int32         idx;
+    int32         rc;
+
+    rc = lx_copy_user_str(uname, name, (uint32)sizeof(name));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(name[0] != '/')
+    {
+        return -LX_EINVAL;
+    }
+
+    qi = lx_mq_find(name);
+    if(qi >= 0)
+    {
+        if(((oflag & (uint32)LX_O_CREAT) != 0u) && ((oflag & (uint32)LX_O_EXCL) != 0u))
+        {
+            return -LX_EEXIST;
+        }
+    }
+    else
+    {
+        uint32 i;
+        uint32 maxmsg  = LX_MQ_MSGS;
+        uint32 msgsize = LX_MQ_MSGSZ;
+        uint32 aflags  = 0u;
+
+        if((oflag & (uint32)LX_O_CREAT) == 0u)
+        {
+            return -LX_ENOENT;
+        }
+        if(uattr != 0ul)
+        {
+            rc = lx_mq_attr_get(uattr, &maxmsg, &msgsize, &aflags);
+            if(rc != 0)
+            {
+                return rc;
+            }
+        }
+        if((maxmsg == 0u) || (maxmsg > LX_MQ_MSGS) ||
+           (msgsize == 0u) || (msgsize > LX_MQ_MSGSZ))
+        {
+            /* 超出本内核能给的容量：如实 -EINVAL，不建一条装不下的队列。 */
+            return -LX_EINVAL;
+        }
+        for(i = 0u; i < LX_MQ_MAX; i++)
+        {
+            if(s_mq[i].used == 0u)
+            {
+                break;
+            }
+        }
+        if(i >= LX_MQ_MAX)
+        {
+            return -LX_ENFILE;
+        }
+        qi = (int32)i;
+        s_mq[i].used         = 1u;
+        s_mq[i].unlinked     = 0u;
+        s_mq[i].refs         = 0u;
+        lx_copy_str(s_mq[i].name, (uint32)sizeof(s_mq[i].name), name);
+        s_mq[i].maxmsg       = maxmsg;
+        s_mq[i].msgsize      = msgsize;
+        s_mq[i].count        = 0u;
+        s_mq[i].notify_task  = 0;
+        s_mq[i].notify_signo = 0;
+        created = 1u;
+    }
+
+    slot = lx_fd_install((uint8)LX_FD_MQ, (uint8)qi,
+                         oflag & ((uint32)LX_FOBJ_NONBLOCK | (uint32)LX_FOBJ_CLOEXEC));
+    if(slot < 0)
+    {
+        if((created != 0u) && (s_mq[qi].refs == 0u))
+        {
+            s_mq[qi].used = 0u;
+            s_mq[qi].name[0] = 0;
+        }
+        return slot;
+    }
+    idx = lx_fd_find(slot);
+    if(idx >= 0)
+    {
+        uint32 nf = ((uint32)s_fd[idx].fl & ~(uint32)LX_O_ACCMODE) | acc;
+
+        s_fd[idx].fl = (uint16)nf;
+    }
+    lx_obj_inc((uint8)LX_FD_MQ, (uint8)qi);
+    return slot;
+}
+
+static int32 lx_mq_unlink(void *p_ctx)
+{
+    unsigned long uname = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    char          name[LX_MQ_NAME_MAX];
+    int32         qi;
+    int32         rc;
+
+    rc = lx_copy_user_str(uname, name, (uint32)sizeof(name));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(name[0] != '/')
+    {
+        return -LX_EINVAL;
+    }
+    qi = lx_mq_find(name);
+    if(qi < 0)
+    {
+        return -LX_ENOENT;
+    }
+    s_mq[qi].unlinked = 1u;
+    s_mq[qi].name[0]  = 0;
+    if(s_mq[qi].refs == 0u)
+    {
+        s_mq[qi].used = 0u;
+    }
+    return 0;
+}
+
+static int32 lx_mq_timedsend(void *p_ctx, uint8 layout)
+{
+    int32         fd     = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long up     = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32        msglen = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    uint32        prio   = (uint32)ARKRTOS_SVC_ARG(p_ctx, 3u);
+    unsigned long uabs   = ARKRTOS_SVC_ARG(p_ctx, 4u);
+    int32         me     = (int32)arkrtos_current_task_id;
+    uint8         qi     = 0u;
+    int32         idx;
+    lx_mq_t      *q;
+    lx_mq_ent_t   e;
+
+    idx = lx_mq_fd(fd, &qi);
+    if(idx < 0)
+    {
+        lx_mq_forget(me);
+        return -LX_EBADF;
+    }
+    if((s_fd[idx].fl & (uint16)LX_O_ACCMODE) == (uint16)LX_O_RDONLY)
+    {
+        lx_mq_forget(me);
+        return -LX_EBADF;
+    }
+    q = &s_mq[qi];
+    if(msglen > q->msgsize)
+    {
+        lx_mq_forget(me);
+        return -LX_EMSGSIZE;
+    }
+    if(prio > LX_MQ_PRIO_MAX)
+    {
+        lx_mq_forget(me);
+        return -LX_EINVAL;
+    }
+    if((msglen != 0u) && (up == 0ul))
+    {
+        lx_mq_forget(me);
+        return -LX_EFAULT;
+    }
+    if(msglen != 0u)
+    {
+        if(arkrtos_copy_from_user(e.data, (const void *)up, msglen) != 0)
+        {
+            lx_mq_forget(me);
+            return -LX_EFAULT;
+        }
+    }
+    e.len  = (uint16)msglen;
+    e.prio = prio;
+
+    if(q->count >= q->maxmsg)
+    {
+        if((s_fd[idx].fl & (uint16)LX_O_NONBLOCK) != 0u)
+        {
+            lx_mq_forget(me);
+            return -LX_EAGAIN;
+        }
+        return lx_mq_wait_or_timeout(p_ctx, me, qi, 1u, uabs, layout);
+    }
+    {
+        uint32 pos      = q->count;
+        uint8  was_empty = (q->count == 0u) ? 1u : 0u;
+
+        while((pos > 0u) && (q->ent[pos - 1u].prio < e.prio))
+        {
+            q->ent[pos] = q->ent[pos - 1u];
+            pos--;
+        }
+        q->ent[pos] = e;
+        q->count++;
+        if((was_empty != 0u) && (q->notify_task != 0))
+        {
+            (void)lx_sig_send(q->notify_task, (uint32)q->notify_signo, LX_SI_MESGQ);
+            q->notify_task  = 0;
+            q->notify_signo = 0;
+        }
+    }
+    lx_mq_forget(me);
+    return 0;
+}
+
+static int32 lx_mq_timedreceive(void *p_ctx, uint8 layout)
+{
+    int32         fd    = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long up    = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32        len   = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    unsigned long uprio = ARKRTOS_SVC_ARG(p_ctx, 3u);
+    unsigned long uabs  = ARKRTOS_SVC_ARG(p_ctx, 4u);
+    int32         me    = (int32)arkrtos_current_task_id;
+    uint8         qi    = 0u;
+    int32         idx;
+    lx_mq_t      *q;
+
+    idx = lx_mq_fd(fd, &qi);
+    if(idx < 0)
+    {
+        lx_mq_forget(me);
+        return -LX_EBADF;
+    }
+    if((s_fd[idx].fl & (uint16)LX_O_ACCMODE) == (uint16)LX_O_WRONLY)
+    {
+        lx_mq_forget(me);
+        return -LX_EBADF;
+    }
+    q = &s_mq[qi];
+    if(len < q->msgsize)
+    {
+        lx_mq_forget(me);
+        return -LX_EMSGSIZE;
+    }
+
+    if(q->count == 0u)
+    {
+        if((s_fd[idx].fl & (uint16)LX_O_NONBLOCK) != 0u)
+        {
+            lx_mq_forget(me);
+            return -LX_EAGAIN;
+        }
+        return lx_mq_wait_or_timeout(p_ctx, me, qi, 0u, uabs, layout);
+    }
+
+    {
+        lx_mq_ent_t *e = &q->ent[0];
+        uint32       n = (uint32)e->len;
+        uint32       i;
+
+        if((n != 0u) && (up == 0ul))
+        {
+            lx_mq_forget(me);
+            return -LX_EFAULT;
+        }
+        if(n != 0u)
+        {
+            if(arkrtos_copy_to_user((void *)up, e->data, n) != 0)
+            {
+                lx_mq_forget(me);
+                return -LX_EFAULT;
+            }
+        }
+        if(uprio != 0ul)
+        {
+            uint8 pb[4];
+
+            lx_mq_st(pb, 4u, (lx_u64)e->prio);
+            if(arkrtos_copy_to_user((void *)uprio, pb, 4u) != 0)
+            {
+                lx_mq_forget(me);
+                return -LX_EFAULT;
+            }
+        }
+        for(i = 1u; i < q->count; i++)
+        {
+            q->ent[i - 1u] = q->ent[i];
+        }
+        q->count--;
+        lx_mq_forget(me);
+        /* 返回长度必须用**出队前**存下的 n：前移之后 ent[0] 已经是下一条
+         * 消息，回头读 e->len 会把「本次收到多少字节」说成下一条的长度。 */
+        return (int32)n;
+    }
+}
+
+/* mq_notify(mqdes, sigevent)：NULL = 撤销；只认 SIGEV_SIGNAL（内核也只认它，
+ * SIGEV_THREAD 由 glibc 在用户态另走一路）。一次通知一发即撤（到达时清）。 */
+static int32 lx_mq_notify(void *p_ctx)
+{
+    int32         fd   = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long usev = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint8         qi   = 0u;
+    int32         idx;
+
+    idx = lx_mq_fd(fd, &qi);
+    if(idx < 0)
+    {
+        return -LX_EBADF;
+    }
+    if(usev == 0ul)
+    {
+        s_mq[qi].notify_task  = 0;
+        s_mq[qi].notify_signo = 0;
+        return 0;
+    }
+    {
+        uint8  b[8];
+        uint32 w     = lx_mq_longw();
+        int32  signo;
+        int32  notify;
+
+        if(arkrtos_copy_from_user(b, (const void *)(usev + (unsigned long)w), 8u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        signo  = (int32)lx_mq_ld(b, 4u);
+        notify = (int32)lx_mq_ld(b + 4u, 4u);
+        if(notify != 0)
+        {
+            return -LX_EINVAL;          /* 只认 SIGEV_SIGNAL(0) */
+        }
+        if((signo <= 0) || (signo >= (int32)LX_NSIG))
+        {
+            return -LX_EINVAL;
+        }
+        if(s_mq[qi].notify_task != 0)
+        {
+            return -LX_EBUSY;           /* 已有登记：Linux 同 -EBUSY */
+        }
+        s_mq[qi].notify_task  = (int32)arkrtos_current_task_id;
+        s_mq[qi].notify_signo = signo;
+    }
+    return 0;
+}
+
+/* mq_getsetattr(mqdes, newattr, oldattr)：oldattr 先回当前，newattr 只改
+ * O_NONBLOCK（Linux 也只在这里落这一位），其余字段忽略。 */
+static int32 lx_mq_getsetattr(void *p_ctx)
+{
+    int32         fd   = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long unew = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    unsigned long uold = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    uint8         qi   = 0u;
+    int32         idx;
+    int32         rc;
+
+    idx = lx_mq_fd(fd, &qi);
+    if(idx < 0)
+    {
+        return -LX_EBADF;
+    }
+    if(uold != 0ul)
+    {
+        rc = lx_mq_attr_put(uold, &s_mq[qi],
+                            (uint32)s_fd[idx].fl & (uint32)LX_O_NONBLOCK);
+        if(rc != 0)
+        {
+            return rc;
+        }
+    }
+    if(unew != 0ul)
+    {
+        uint32 nm = 0u;
+        uint32 ns = 0u;
+        uint32 nf = 0u;
+
+        rc = lx_mq_attr_get(unew, &nm, &ns, &nf);
+        if(rc != 0)
+        {
+            return rc;
+        }
+        if((nf & (uint32)LX_O_NONBLOCK) != 0u)
+        {
+            s_fd[idx].fl |= (uint16)LX_O_NONBLOCK;
+        }
+        else
+        {
+            s_fd[idx].fl = (uint16)((uint32)s_fd[idx].fl & ~(uint32)LX_O_NONBLOCK);
+        }
+    }
+    return 0;
+}
+
 static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
 {
     int32 rc = 0;
@@ -22375,6 +23119,30 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         break;
     case LX_SYS_IO_PGETEVENTS_TIME64:
         rc = lx_io_getevents(p_svc_ctx);
+        break;
+    case LX_SYS_MQ_OPEN:
+        rc = lx_mq_open(p_svc_ctx);
+        break;
+    case LX_SYS_MQ_UNLINK:
+        rc = lx_mq_unlink(p_svc_ctx);
+        break;
+    case LX_SYS_MQ_TIMEDSEND:
+        rc = lx_mq_timedsend(p_svc_ctx, (uint8)LX_TS_NATIVE);
+        break;
+    case LX_SYS_MQ_TIMEDRECEIVE:
+        rc = lx_mq_timedreceive(p_svc_ctx, (uint8)LX_TS_NATIVE);
+        break;
+    case LX_SYS_MQ_TIMEDSEND_TIME64:
+        rc = lx_mq_timedsend(p_svc_ctx, (uint8)LX_TS_W64);
+        break;
+    case LX_SYS_MQ_TIMEDRECEIVE_TIME64:
+        rc = lx_mq_timedreceive(p_svc_ctx, (uint8)LX_TS_W64);
+        break;
+    case LX_SYS_MQ_NOTIFY:
+        rc = lx_mq_notify(p_svc_ctx);
+        break;
+    case LX_SYS_MQ_GETSETATTR:
+        rc = lx_mq_getsetattr(p_svc_ctx);
         break;
     case LX_SYS_PERSONALITY:
         rc = lx_personality(p_svc_ctx);
@@ -23776,6 +24544,25 @@ void arkrtos_linux_abi_reset(void)
         s_aio[i].head      = 0u;
         s_aio[i].tail      = 0u;
         s_aio[i].count     = 0u;
+    }
+
+    /* 消息队列同样是不挂在 fd 上的对象池：换镜像时连名字一起作废（上一个
+     * 程序的队列名在新程序里不该被继承，消息内容也不该串过去）。 */
+    for(i = 0u; i < (uint32)LX_MQ_MAX; i++)
+    {
+        s_mq[i].used        = 0u;
+        s_mq[i].unlinked    = 0u;
+        s_mq[i].refs        = 0u;
+        s_mq[i].name[0]     = 0;
+        s_mq[i].maxmsg      = 0u;
+        s_mq[i].msgsize     = 0u;
+        s_mq[i].count       = 0u;
+        s_mq[i].notify_task = 0;
+        s_mq[i].notify_signo = 0;
+    }
+    for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        s_mq_wait[i].used = 0u;
     }
 
     s_heap_cur = 0u;
