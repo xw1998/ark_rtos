@@ -21134,6 +21134,177 @@ static void t_t15f(t_ctx *c)
 }
 #endif /* ARKRTOS_USE_LINUX_FUTEX == 1 */
 
+/* ---------------- T16：adjtimex / clock_adjtime(64) / lookup_dcookie ----------------
+ * 三个 adjtimex 入口共用一份实现：只读查询要回 TIME_ERROR + STA_UNSYNC
+ * （这是「本机时钟从未同步过」的如实答复），任何要求调钟的 modes 位回 -EPERM
+ * （与 clock_settime / settimeofday 同口径），未知位先判 -EINVAL。
+ * lookup_dcookie 在本层没有可登记的 cookie，任何查询都是 -ENOENT（Linux 对
+ * 未登记 cookie 的返回），参数校验顺序是 len 上限 → 空指针。
+ * 偏移 0x5200 起是本批专用块（窗口内、不与既有用例重叠）。 */
+#define T16_TX_OFF             (0x5200u)   /* struct timex */
+#define T16_DC_OFF             (0x5300u)   /* dcookie 缓冲区 */
+
+#define T_NR_LOOKUP_DCOOKIE    (18u)
+#define T_NR_ADJTIMEX          (171u)
+#define T_NR_CLOCK_ADJTIME     (266u)
+#define T_NR_CLOCK_ADJTIME64   (405u)
+
+#if (T_ABI_ILP32 == 1)
+#define T16_TX_BYTES           (100u)
+#define T16_TX_OFF_STATUS      (20u)
+#else
+#define T16_TX_BYTES           (184u)
+#define T16_TX_OFF_STATUS      (40u)
+#endif
+#define T16_STA_UNSYNC         (0x40u)
+#define T16_TIME_ERROR         (5)
+
+static void t16_tx_fill(uint8 pat)
+{
+    uint32 i;
+
+    for(i = 0u; i < (uint32)T16_TX_BYTES; i++)
+    {
+        g_user[T16_TX_OFF + i] = pat;
+    }
+}
+
+static void t_t16(t_ctx *c)
+{
+    uint32 i;
+    uint32 nonzero;
+
+    /* ===== adjtimex：只读查询 ===== */
+    fresh(c);
+    t16_tx_fill(0xEEu);
+    u_put32(T16_TX_OFF + 0u, 0u);
+    (void)call(c, T_NR_ADJTIMEX, u_ptr(T16_TX_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, T16_TIME_ERROR, "T16: adjtimex(modes=0) → TIME_ERROR");
+    ck_u(u_get32(T16_TX_OFF + T16_TX_OFF_STATUS), T16_STA_UNSYNC,
+         "T16: adjtimex status = STA_UNSYNC");
+    ck_u(u_get32(T16_TX_OFF + 0u), 0u, "T16: adjtimex 回写 modes = 0");
+    /* 除 status 之外整块归零：tick / constant / precision 这些「像样的数」
+     * 一个都不该有（本机没有 PLL，填数就是编）。 */
+    nonzero = 0u;
+    for(i = 0u; i < (uint32)T16_TX_BYTES; i++)
+    {
+        if((i >= (uint32)T16_TX_OFF_STATUS) &&
+           (i < ((uint32)T16_TX_OFF_STATUS + 4u)))
+        {
+            continue;
+        }
+        if(g_user[T16_TX_OFF + i] != 0u)
+        {
+            nonzero++;
+        }
+    }
+    ck_u(nonzero, 0u, "T16: adjtimex 其余字段如实 0");
+
+    /* timex 指针为 NULL：Linux 用一份全 0 的 timex 继续，照样回状态 */
+    (void)call(c, T_NR_ADJTIMEX, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, T16_TIME_ERROR, "T16: adjtimex(NULL) → TIME_ERROR");
+
+    /* 调钟位 → -EPERM（无 CAP_SYS_TIME） */
+    t16_tx_fill(0u);
+    u_put32(T16_TX_OFF + 0u, 0x0001u);          /* ADJ_OFFSET */
+    (void)call(c, T_NR_ADJTIMEX, u_ptr(T16_TX_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T16: adjtimex(ADJ_OFFSET) → -EPERM");
+    u_put32(T16_TX_OFF + 0u, 0x4000u);          /* ADJ_TICK */
+    (void)call(c, T_NR_ADJTIMEX, u_ptr(T16_TX_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T16: adjtimex(ADJ_TICK) → -EPERM");
+    /* ADJ_OFFSET_SS_READ 是读，不是写 */
+    u_put32(T16_TX_OFF + 0u, 0xA001u);
+    (void)call(c, T_NR_ADJTIMEX, u_ptr(T16_TX_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, T16_TIME_ERROR, "T16: adjtimex(ADJ_OFFSET_SS_READ) 走只读");
+    ck_u(u_get32(T16_TX_OFF + 0u), 0xA001u, "T16: SS_READ 的 modes 原样回写");
+    /* 未知位 → -EINVAL，且先于权限判 */
+    u_put32(T16_TX_OFF + 0u, 0x10000u);
+    (void)call(c, T_NR_ADJTIMEX, u_ptr(T16_TX_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T16: adjtimex 未知 modes 位 → -EINVAL");
+    u_put32(T16_TX_OFF + 0u, 0x10001u);
+    (void)call(c, T_NR_ADJTIMEX, u_ptr(T16_TX_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T16: adjtimex 未知位 + ADJ_OFFSET → -EINVAL");
+
+    /* 读不出 timex：按全 0 查询继续，且一个字节都不回写 */
+    t16_tx_fill(0xEEu);
+    g_from_budget = 0;
+    (void)call(c, T_NR_ADJTIMEX, u_ptr(T16_TX_OFF), 0UL, 0UL, 0UL);
+    g_from_budget = -1;
+    ck_ret(c, T16_TIME_ERROR, "T16: adjtimex 读不到 timex → TIME_ERROR");
+    ck_u(u_get32(T16_TX_OFF + 0u), 0xEEEEEEEEu, "T16: 读不到时不回写");
+
+    /* 写回失败 → -EFAULT */
+    t16_tx_fill(0u);
+    g_to_budget = 0;
+    (void)call(c, T_NR_ADJTIMEX, u_ptr(T16_TX_OFF), 0UL, 0UL, 0UL);
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT, "T16: adjtimex 写回失败 → -EFAULT");
+
+    /* ===== clock_adjtime / clock_adjtime64 ===== */
+    fresh(c);
+    t16_tx_fill(0u);
+    (void)call(c, T_NR_CLOCK_ADJTIME, 0UL, u_ptr(T16_TX_OFF), 0UL, 0UL);
+    ck_ret(c, T16_TIME_ERROR, "T16: clock_adjtime(CLOCK_REALTIME) → TIME_ERROR");
+    ck_u(u_get32(T16_TX_OFF + T16_TX_OFF_STATUS), T16_STA_UNSYNC,
+         "T16: clock_adjtime status = STA_UNSYNC");
+    (void)call(c, T_NR_CLOCK_ADJTIME64, 0UL, u_ptr(T16_TX_OFF), 0UL, 0UL);
+    ck_ret(c, T16_TIME_ERROR, "T16: clock_adjtime64(CLOCK_REALTIME) → TIME_ERROR");
+    (void)call(c, T_NR_CLOCK_ADJTIME, 11UL, u_ptr(T16_TX_OFF), 0UL, 0UL);
+    ck_ret(c, T16_TIME_ERROR, "T16: clock_adjtime(CLOCK_TAI) → TIME_ERROR");
+    (void)call(c, T_NR_CLOCK_ADJTIME, 1UL, u_ptr(T16_TX_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T16: clock_adjtime(CLOCK_MONOTONIC) → -EINVAL");
+    (void)call(c, T_NR_CLOCK_ADJTIME64, 4UL, u_ptr(T16_TX_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T16: clock_adjtime64(CLOCK_MONOTONIC_RAW) → -EINVAL");
+    /* 坏 clockid 与调钟位同时出现：先判 clockid */
+    u_put32(T16_TX_OFF + 0u, 0x0001u);
+    (void)call(c, T_NR_CLOCK_ADJTIME, 1UL, u_ptr(T16_TX_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T16: 坏 clockid 先于 modes 判");
+    (void)call(c, T_NR_CLOCK_ADJTIME, 0UL, u_ptr(T16_TX_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T16: clock_adjtime(ADJ_OFFSET) → -EPERM");
+    (void)call(c, T_NR_CLOCK_ADJTIME64, 0UL, u_ptr(T16_TX_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T16: clock_adjtime64(ADJ_OFFSET) → -EPERM");
+    /* NULL timex + 正确 clockid（Linux 也是先判 clockid 再读结构） */
+    (void)call(c, T_NR_CLOCK_ADJTIME, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, T16_TIME_ERROR, "T16: clock_adjtime(NULL timex) → TIME_ERROR");
+    (void)call(c, T_NR_CLOCK_ADJTIME, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T16: 坏 clockid + NULL timex → -EINVAL");
+
+    /* ===== lookup_dcookie ===== */
+    fresh(c);
+    for(i = 0u; i < 16u; i++)
+    {
+        g_user[T16_DC_OFF + i] = 0x5Au;
+    }
+#if (T_ABI_ILP32 == 1)
+    /* compat 入口：64 位 cookie 拆成 (lo, hi, buf, len) 两格 */
+    (void)call(c, T_NR_LOOKUP_DCOOKIE, 0x1234UL, 0UL, u_ptr(T16_DC_OFF), 64UL);
+#else
+    (void)call(c, T_NR_LOOKUP_DCOOKIE, 0x1234UL, u_ptr(T16_DC_OFF), 64UL, 0UL);
+#endif
+    ck_ret(c, -T_ENOENT, "T16: lookup_dcookie 未登记 cookie → -ENOENT");
+    ck((g_user[T16_DC_OFF] == 0x5Au) && (g_user[T16_DC_OFF + 15u] == 0x5Au),
+       "T16: lookup_dcookie 查不到时不动用户内存");
+#if (T_ABI_ILP32 == 1)
+    (void)call(c, T_NR_LOOKUP_DCOOKIE, 0UL, 0UL, u_ptr(T16_DC_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "T16: lookup_dcookie len=0 → -EINVAL");
+    (void)call(c, T_NR_LOOKUP_DCOOKIE, 0UL, 0UL, u_ptr(T16_DC_OFF), 4097UL);
+    ck_ret(c, -T_EINVAL, "T16: lookup_dcookie len>PATH_MAX → -EINVAL");
+    (void)call(c, T_NR_LOOKUP_DCOOKIE, 0UL, 0UL, 0UL, 8UL);
+    ck_ret(c, -T_EFAULT, "T16: lookup_dcookie buf=NULL → -EFAULT");
+    (void)call(c, T_NR_LOOKUP_DCOOKIE, 0UL, 0UL, u_ptr(T16_DC_OFF), 4096UL);
+    ck_ret(c, -T_ENOENT, "T16: lookup_dcookie len=PATH_MAX 合法");
+#else
+    (void)call(c, T_NR_LOOKUP_DCOOKIE, 0UL, u_ptr(T16_DC_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T16: lookup_dcookie len=0 → -EINVAL");
+    (void)call(c, T_NR_LOOKUP_DCOOKIE, 0UL, u_ptr(T16_DC_OFF), 4097UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T16: lookup_dcookie len>PATH_MAX → -EINVAL");
+    (void)call(c, T_NR_LOOKUP_DCOOKIE, 0UL, 0UL, 8UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T16: lookup_dcookie buf=NULL → -EFAULT");
+    (void)call(c, T_NR_LOOKUP_DCOOKIE, 0UL, u_ptr(T16_DC_OFF), 4096UL, 0UL);
+    ck_ret(c, -T_ENOENT, "T16: lookup_dcookie len=PATH_MAX 合法");
+#endif
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 int main(void)
@@ -21189,6 +21360,7 @@ int main(void)
     t_t13(&c);
     t_t14(&c);
     t_t15(&c);
+    t_t16(&c);
 #endif
     t_compat_t2d(&c);
     t_flock(&c);

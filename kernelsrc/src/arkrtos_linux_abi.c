@@ -12455,6 +12455,186 @@ static int32 lx_settimeofday(void *p_ctx)
     return -LX_EPERM;
 }
 
+/* ---------------------------------------------------------------------------
+ * T16：从「认识但不做」的表里搬出来的四个号
+ *
+ * 共同理由只有一条：它们在本机上有**确定且可兑现**的答复，而 -ENOSYS 会把
+ * 「这台机器没有这个状态」说成「内核没有这个接口」—— 后者会让调用方走
+ * 「老内核」分支，前者才会让它按真实情况办事。
+ *   - adjtimex / clock_adjtime / clock_adjtime64：只做只读查询，如实回
+ *     「时钟未同步」（TIME_ERROR + STA_UNSYNC）；要调钟的 modes 回 -EPERM，
+ *     与本层 clock_settime / settimeofday 同一口径。
+ *   - lookup_dcookie：本层的 getdents64 从不登记 dcookie，所以任何 cookie
+ *     都查不到 —— Linux 对未登记 cookie 回的正是 -ENOENT。
+ * ------------------------------------------------------------------------- */
+
+/* struct timex（asm-generic）。除 modes / status / shift / tai 是 int，其余都是
+ * __kernel_long_t，宽度跟**目标 ABI** 走（不是跟宿主 long 走），所以偏移有两套：
+ *   ILP32（100 字节）：modes@0 offset@4 freq@8 maxerror@12 esterror@16
+ *                      status@20 constant@24 precision@28 tolerance@32
+ *                      time@36（tv_sec@36 tv_usec@40）tick@44 ppsfreq@48
+ *                      jitter@52 shift@56 stabil@60 jitcnt@64 calcnt@68
+ *                      errcnt@72 stbcnt@76 tai@80，随后 4 个 int 填充
+ *   LP64（184 字节）：上面每个 long 占 8 字节并在需要时补对齐，status@40、
+ *                      time@72、shift@112、tai@160，随后 4 个 int 填充 + 对齐
+ * 本层只写 modes 与 status 两个字段（其余全 0，见下面「为什么不填像样的数」），
+ * 所以只把这两个偏移摘成宏；字节数要用于整块写出与用例断言。 */
+#if (LX_ABI_ILP32 == 1)
+#define LX_TX_BYTES                 (100u)
+#define LX_TX_OFF_MODES             (0u)
+#define LX_TX_OFF_STATUS            (20u)
+#else
+#define LX_TX_BYTES                 (184u)
+#define LX_TX_OFF_MODES             (0u)
+#define LX_TX_OFF_STATUS            (40u)
+#endif
+
+/* modes 位（include/uapi/linux/timex.h）。内核只认这几位，别的一律 -EINVAL。 */
+#define LX_ADJ_OFFSET               (0x0001u)
+#define LX_ADJ_FREQUENCY            (0x0002u)
+#define LX_ADJ_MAXERROR             (0x0004u)
+#define LX_ADJ_ESTERROR             (0x0008u)
+#define LX_ADJ_STATUS               (0x0010u)
+#define LX_ADJ_TIMECONST            (0x0020u)
+#define LX_ADJ_TAI                  (0x0080u)
+#define LX_ADJ_SETOFFSET            (0x0100u)
+#define LX_ADJ_MICRO                (0x1000u)
+#define LX_ADJ_NANO                 (0x2000u)
+#define LX_ADJ_TICK                 (0x4000u)
+#define LX_ADJ_OFFSET_SINGLESHOT    (0x8001u)
+#define LX_ADJ_OFFSET_SS_READ       (0xA001u)
+
+#define LX_ADJ_MODE_MASK            ((uint32)LX_ADJ_OFFSET          | \
+                                     (uint32)LX_ADJ_FREQUENCY       | \
+                                     (uint32)LX_ADJ_MAXERROR        | \
+                                     (uint32)LX_ADJ_ESTERROR        | \
+                                     (uint32)LX_ADJ_STATUS          | \
+                                     (uint32)LX_ADJ_TIMECONST       | \
+                                     (uint32)LX_ADJ_TAI             | \
+                                     (uint32)LX_ADJ_SETOFFSET       | \
+                                     (uint32)LX_ADJ_MICRO           | \
+                                     (uint32)LX_ADJ_NANO            | \
+                                     (uint32)LX_ADJ_TICK            | \
+                                     (uint32)LX_ADJ_OFFSET_SINGLESHOT | \
+                                     (uint32)LX_ADJ_OFFSET_SS_READ)
+
+#define LX_TIME_ERROR               (5)     /* include/linux/timex.h：PLL 未同步 */
+#define LX_STA_UNSYNC               (0x0040)
+#define LX_CLOCK_TAI_ID             (11u)   /* include/uapi/linux/time.h */
+
+/*
+ * adjtimex / clock_adjtime 的共同实现。
+ *
+ * 真话是这样：本机的 timekeeping 只有一个开机以来的单调毫秒计数，没有实时钟
+ * （clock_settime / settimeofday 一直如实 -EPERM），也没有 NTP 驯服环路。
+ * 于是：
+ *   - modes == 0 或 ADJ_OFFSET_SS_READ（两者的本义都是「读」）：把 struct
+ *     timex 整块写 0、status 置 STA_UNSYNC，返回 TIME_ERROR。Linux 在一台
+ *     从未同步过的机器上给的正是这一对（state = TIME_ERROR 当且仅当 PLL 未
+ *     锁定），chrony / ntpd / timedatectl 拿到的是「时钟未同步」这句真话，
+ *     而不是「内核没有这个接口」。
+ *   - 其他 modes：-EPERM。它们全都是「改时钟」，而无 CAP_SYS_TIME 时 Linux
+ *     回的就是 -EPERM（先把不认识的位判 -EINVAL，再判权限，顺序同 Linux）。
+ *   - utxc 读不出来：Linux 把整块当 0 继续（utxc = NULL，不回写），照抄；
+ *     写回去失败才是 -EFAULT。
+ *
+ * 为什么不填 tick / constant / precision 之类的「像样」数：那要挑一个 USER_HZ
+ * 与一组 PLL 参数去冒充，而本机既不按 tick 记账也不跑 PLL。填 0 是「没有这个
+ * 参数」的如实说法 —— 调用方看 status 的 STA_UNSYNC 就知道这些值无意义。
+ */
+static int32 lx_adjtimex_core(unsigned long utx, uint8 has_clock, uint32 clockid)
+{
+    uint8  b[LX_TX_BYTES];
+    uint32 modes = 0u;
+    uint8  writable = 1u;
+    uint32 i;
+
+    if(has_clock != 0u)
+    {
+        /* clock_adjtime 只认 CLOCK_REALTIME 与 CLOCK_TAI：Linux 同义
+         * （单调时钟没有可调频率，问它要 timex 是无意义请求）。 */
+        if((clockid != LX_CLOCK_REALTIME) && (clockid != (uint32)LX_CLOCK_TAI_ID))
+        {
+            return -LX_EINVAL;
+        }
+    }
+    if(utx != 0ul)
+    {
+        if(arkrtos_copy_from_user(&modes, (const void *)utx,
+                                  (uint32)sizeof(modes)) != 0)
+        {
+            /* Linux：读不出来就按「全 0 的只读查询」继续，且不回写。 */
+            modes = 0u;
+            writable = 0u;
+        }
+        if((modes & ~LX_ADJ_MODE_MASK) != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if((modes != 0u) && (modes != (uint32)LX_ADJ_OFFSET_SS_READ))
+        {
+            return -LX_EPERM;
+        }
+    }
+    for(i = 0u; i < (uint32)LX_TX_BYTES; i++)
+    {
+        b[i] = 0u;
+    }
+    lx_st_put32(b, (uint32)LX_TX_OFF_MODES,  modes);
+    lx_st_put32(b, (uint32)LX_TX_OFF_STATUS, (uint32)LX_STA_UNSYNC);
+    if((utx != 0ul) && (writable != 0u))
+    {
+        if(arkrtos_copy_to_user((void *)utx, b, (uint32)LX_TX_BYTES) != 0)
+        {
+            return -LX_EFAULT;
+        }
+    }
+    return (int32)LX_TIME_ERROR;
+}
+
+static int32 lx_adjtimex(void *p_ctx)
+{
+    return lx_adjtimex_core(ARKRTOS_SVC_ARG(p_ctx, 0u), 0u, 0u);
+}
+
+static int32 lx_clock_adjtime(void *p_ctx)
+{
+    return lx_adjtimex_core(ARKRTOS_SVC_ARG(p_ctx, 1u), 1u,
+                            (uint32)ARKRTOS_SVC_ARG(p_ctx, 0u));
+}
+
+/* lookup_dcookie(18)：cookie 由 getdents64 的 DCACHE 位登记，本层的 getdents64
+ * 从不置那一位、也没有 dcookie 注册表，所以**任何** cookie 都查不到。Linux 对
+ * 未登记的 cookie 回的正是 -ENOENT（do_lookup_dcookie → dcookie_lookup 未命中），
+ * 照抄这个 errno，程序才会走「cookie 失效，重新读目录」那条路；回 -ENOSYS 则
+ * 是「内核没有这个接口」，与事实相反。
+ *
+ * 参数格按 Linux 走：LP64 是 (cookie, buf, len)，ILP32 的 compat 入口把 64 位
+ * cookie 拆成两格 (lo, hi, buf, len) —— 后者不是「多一个无用参数」，搬错一格
+ * 就会把长度当缓冲区指针去读。 */
+#define LX_DCOOKIE_MAX              (4096ul)    /* PATH_MAX */
+
+static int32 lx_lookup_dcookie(void *p_ctx)
+{
+#if (LX_ABI_ILP32 == 1)
+    unsigned long ubuf = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    unsigned long ulen = ARKRTOS_SVC_ARG(p_ctx, 3u);
+#else
+    unsigned long ubuf = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    unsigned long ulen = ARKRTOS_SVC_ARG(p_ctx, 2u);
+#endif
+
+    if((ulen == 0ul) || (ulen > LX_DCOOKIE_MAX))
+    {
+        return -LX_EINVAL;
+    }
+    if(ubuf == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    return -LX_ENOENT;
+}
+
 /* times(153)：返回开机以来的 tick 数，并回填 struct tms。
  * CLK_TCK 按 100 定（Linux 的常见值），所以 tick = ms / 10；结构里四项都是
  * long（32 位目标 4 字节、64 位目标 8 字节）。**没有 CPU 计时**：utime 就是
@@ -21776,9 +21956,7 @@ static const lx_unsup_t s_lx_unsup[] =
     {  273u, -LX_EPERM  },   /* finit_module */
     {  294u, -LX_EPERM  },   /* kexec_file_load */
     {  443u, -LX_EPERM  },   /* quotactl_fd */
-    {   18u, -LX_ENOSYS },   /* lookup_dcookie */
     {  117u, -LX_ENOSYS },   /* ptrace */
-    {  171u, -LX_ENOSYS },   /* adjtimex */
     {  194u, -LX_ENOSYS },   /* shmget */
     {  195u, -LX_ENOSYS },   /* shmctl */
     {  196u, -LX_ENOSYS },   /* shmat */
@@ -21787,14 +21965,12 @@ static const lx_unsup_t s_lx_unsup[] =
     {  244u, -LX_ENOSYS },   /* arch_specific_syscall */
     {  262u, -LX_ENOSYS },   /* fanotify_init */
     {  263u, -LX_ENOSYS },   /* fanotify_mark */
-    {  266u, -LX_ENOSYS },   /* clock_adjtime */
     {  277u, -LX_ENOSYS },   /* seccomp */
     {  280u, -LX_ENOSYS },   /* bpf */
     {  282u, -LX_ENOSYS },   /* userfaultfd */
     {  288u, -LX_ENOSYS },   /* pkey_mprotect */
     {  289u, -LX_ENOSYS },   /* pkey_alloc */
     {  290u, -LX_ENOSYS },   /* pkey_free */
-    {  405u, -LX_ENOSYS },   /* clock_adjtime64 */
     {  425u, -LX_ENOSYS },   /* io_uring_setup */
     {  426u, -LX_ENOSYS },   /* io_uring_enter */
     {  427u, -LX_ENOSYS },   /* io_uring_register */
@@ -26761,6 +26937,16 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
     case LX_SYS_CLOCK_SETTIME:
     case LX_SYS_CLOCK_SETTIME64:
         rc = lx_clock_settime(p_svc_ctx);
+        break;
+    case LX_SYS_ADJTIMEX:
+        rc = lx_adjtimex(p_svc_ctx);
+        break;
+    case LX_SYS_CLOCK_ADJTIME:
+    case LX_SYS_CLOCK_ADJTIME64:
+        rc = lx_clock_adjtime(p_svc_ctx);
+        break;
+    case LX_SYS_LOOKUP_DCOOKIE:
+        rc = lx_lookup_dcookie(p_svc_ctx);
         break;
     case LX_SYS_TIMES:
         rc = lx_times(p_svc_ctx);
