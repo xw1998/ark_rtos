@@ -14897,11 +14897,10 @@ static void lx_thread_bind_hook(int32 parent, int32 child)
 *          进程状态」，本内核没有这一档）；child_stack 必须非 0 且 16 字节
 *          对齐（LA64 的 ABI 要求 sp 16 对齐，帧就压在它下面）。
 */
-static int32 lx_clone_thread(void *p_ctx, uint32 flags, unsigned long child_stack)
+static int32 lx_clone_thread(void *p_ctx, uint32 flags, unsigned long child_stack,
+                             unsigned long ptid, unsigned long ctid,
+                             unsigned long tls)
 {
-    unsigned long ptid = ARKRTOS_SVC_ARG(p_ctx, 2u);   /* parent_tid */
-    unsigned long ctid = ARKRTOS_SVC_ARG(p_ctx, 3u);   /* child_tid  */
-    unsigned long tls  = ARKRTOS_SVC_ARG(p_ctx, 4u);   /* tls        */
     uint32 zero = 0u;
     int32  me   = (int32)arkrtos_current_task_id;
     int32  slot;
@@ -15243,10 +15242,10 @@ static void lx_thread_group_exit(int32 code)
 *          -EINVAL —— 本内核没有共享地址空间的线程，也没有线程组。
 *          成功时父返回子 pid（任务号），子返回 0（那一格已经在子帧里改好）。
 */
-static int32 lx_clone(void *p_ctx)
+static int32 lx_clone_core(void *p_ctx, uint32 flags, unsigned long child_stack,
+                          unsigned long ptid, unsigned long ctid,
+                          unsigned long tls)
 {
-    uint32 flags = (uint32)ARKRTOS_SVC_ARG(p_ctx, 0u);
-    unsigned long child_stack = ARKRTOS_SVC_ARG(p_ctx, 1u);
     uint32 space = 0u;
     int32  child = 0;
     int32  slot;
@@ -15255,12 +15254,20 @@ static int32 lx_clone(void *p_ctx)
 #endif
     int32  rc;
 
+#if (ARKRTOS_USE_LINUX_THREAD != 1)
+    /* 线程分支被裁掉时，这三个参数只有 clone3/clone 的外壳传进来、没人读；
+     * 显式吃掉，别让 FORK 档的告警门禁多出三条无用参数。 */
+    (void)ptid;
+    (void)ctid;
+    (void)tls;
+#endif
+
 #if (ARKRTOS_USE_LINUX_THREAD == 1)
     /* 线程分支先分流：它要 CLONE_VM|CLONE_THREAD 与一条自己的栈，
      * 与 fork 的判据正好相反（fork 要求 child_stack == 0）。 */
     if((flags & (uint32)LX_CLONE_THREAD) != 0u)
     {
-        return lx_clone_thread(p_ctx, flags, child_stack);
+        return lx_clone_thread(p_ctx, flags, child_stack, ptid, ctid, tls);
     }
 #endif
     if((child_stack != 0ul) ||
@@ -15320,6 +15327,139 @@ static int32 lx_clone(void *p_ctx)
     s_child[slot].parent     = (int32)arkrtos_current_task_id;
 
     return child;
+}
+
+/* clone(220) 的外壳：把 a0..a4 原样交给 lx_clone_core。clone3 走同一条内核
+ * 路径（见下面的 lx_clone3），两者的边界因此只有一套。 */
+static int32 lx_clone(void *p_ctx)
+{
+    return lx_clone_core(p_ctx, (uint32)ARKRTOS_SVC_ARG(p_ctx, 0u),
+                         ARKRTOS_SVC_ARG(p_ctx, 1u),
+                         ARKRTOS_SVC_ARG(p_ctx, 2u),
+                         ARKRTOS_SVC_ARG(p_ctx, 3u),
+                         ARKRTOS_SVC_ARG(p_ctx, 4u));
+}
+
+/* ---- T12：clone3(435) ----
+ * struct clone_args 的 11 个 __aligned_u64；VER0 = 前 8 个字段（64 字节），
+ * 本层只读到 cgroup（88 字节）。语义与 clone(220) 完全一致，区别只在参数的
+ * 摆放方式：exit_signal 是独立字段（不是 flags 里的一位）、栈是「基址 + 长度」。
+ * 支持：size ≥ 64（短读按 -EINVAL 拒，与 Linux 同）、flags 只认低 32 位与
+ *       lx_clone_core 认得的那几个位、exit_signal 只认 0 / SIGCHLD、
+ *       stack + stack_size（线程形态）、tls、child_tid/parent_tid。
+ * 如实拒绝（-EINVAL）：size < 64、flags 高 32 位非 0、CLONE_PIDFD（本层没有
+ *       pidfd 与 clone 的联动）、set_tid / set_tid_size、cgroup、
+ *       非线程形态下 stack/stack_size 非 0。
+ * ------------------------------------------------------------------------- */
+#define LX_CLONE_ARGS_VER0              (64u)
+#define LX_CLONE_ARGS_MAX               (88u)
+#define LX_CLONE_ARGS_OFF_FLAGS         (0u)
+#define LX_CLONE_ARGS_OFF_CHILD_TID     (16u)
+#define LX_CLONE_ARGS_OFF_PARENT_TID    (24u)
+#define LX_CLONE_ARGS_OFF_EXIT_SIGNAL   (32u)
+#define LX_CLONE_ARGS_OFF_STACK         (40u)
+#define LX_CLONE_ARGS_OFF_STACK_SIZE    (48u)
+#define LX_CLONE_ARGS_OFF_TLS           (56u)
+#define LX_CLONE_ARGS_OFF_SET_TID       (64u)
+#define LX_CLONE_ARGS_OFF_SET_TID_SIZE  (72u)
+#define LX_CLONE_ARGS_OFF_CGROUP        (80u)
+
+/* lx_mq_ld 的实现在 mq 那一批（文件后面）才定义，clone3 先用到它；这里补
+ * 一条前置声明。仅有 FORK 档会编到这一段（非 FORK 档整段在 #if 之外不存在）。 */
+static lx_u64 lx_mq_ld(const uint8 *p, uint32 n);
+
+static lx_u64 lx_clone3_u64(const uint8 *raw, uint32 off)
+{
+    return lx_mq_ld(raw + off, 8u);
+}
+
+static int32 lx_clone3(void *p_ctx)
+{
+    unsigned long uargs = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32        size  = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint8         raw[LX_CLONE_ARGS_MAX];
+    lx_u64        flags;
+    lx_u64        stack;
+    lx_u64        stack_size;
+    lx_u64        exit_signal;
+    unsigned long child_stack = 0ul;
+    uint32        f;
+    uint32        i;
+
+    if(uargs == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    if(size < (uint32)LX_CLONE_ARGS_VER0)
+    {
+        return -LX_EINVAL;
+    }
+    if(size > (uint32)LX_CLONE_ARGS_MAX)
+    {
+        size = (uint32)LX_CLONE_ARGS_MAX;
+    }
+    for(i = 0u; i < (uint32)sizeof(raw); i++)
+    {
+        raw[i] = 0u;
+    }
+    if(arkrtos_copy_from_user(raw, (const void *)uargs, size) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    flags       = lx_clone3_u64(raw, (uint32)LX_CLONE_ARGS_OFF_FLAGS);
+    stack       = lx_clone3_u64(raw, (uint32)LX_CLONE_ARGS_OFF_STACK);
+    stack_size  = lx_clone3_u64(raw, (uint32)LX_CLONE_ARGS_OFF_STACK_SIZE);
+    exit_signal = lx_clone3_u64(raw, (uint32)LX_CLONE_ARGS_OFF_EXIT_SIGNAL);
+
+    /* 低 32 位之外全是没定义的位：Linux 的 CLONE_* 都落在一个 u32 里，出现
+     * 高 32 位只能说明调用方给了垃圾（或未来才有的位），不猜。 */
+    if((flags >> 32) != 0ull)
+    {
+        return -LX_EINVAL;
+    }
+    if(exit_signal > 0xFFull)
+    {
+        return -LX_EINVAL;
+    }
+    if((exit_signal != 0ull) && (exit_signal != (lx_u64)LX_SIGCHLD_FLAG))
+    {
+        return -LX_EINVAL;
+    }
+    if((lx_clone3_u64(raw, (uint32)LX_CLONE_ARGS_OFF_SET_TID) != 0ull) ||
+       (lx_clone3_u64(raw, (uint32)LX_CLONE_ARGS_OFF_SET_TID_SIZE) != 0ull) ||
+       (lx_clone3_u64(raw, (uint32)LX_CLONE_ARGS_OFF_CGROUP) != 0ull))
+    {
+        return -LX_EINVAL;
+    }
+
+    f = (uint32)flags;
+    if((f & (uint32)LX_CLONE_THREAD) != 0u)
+    {
+        if((stack == 0ull) || (stack_size == 0ull))
+        {
+            return -LX_EINVAL;      /* 线程必须有自己的一段栈 */
+        }
+        child_stack = (unsigned long)(stack + stack_size);
+        f &= ~(uint32)LX_SIGCHLD_FLAG;
+    }
+    else
+    {
+        /* 非线程形态（fork 那一档）：clone3 要求栈是 0 —— 子进程继承父的
+         * 全部映射，没有「另给一条栈」这回事。 */
+        if((stack != 0ull) || (stack_size != 0ull))
+        {
+            return -LX_EINVAL;
+        }
+        if(exit_signal == (lx_u64)LX_SIGCHLD_FLAG)
+        {
+            f |= (uint32)LX_SIGCHLD_FLAG;
+        }
+    }
+
+    return lx_clone_core(p_ctx, f, child_stack,
+                         (unsigned long)lx_clone3_u64(raw, (uint32)LX_CLONE_ARGS_OFF_PARENT_TID),
+                         (unsigned long)lx_clone3_u64(raw, (uint32)LX_CLONE_ARGS_OFF_CHILD_TID),
+                         (unsigned long)lx_clone3_u64(raw, (uint32)LX_CLONE_ARGS_OFF_TLS));
 }
 
 /**
@@ -21076,14 +21216,6 @@ static const lx_unsup_t s_lx_unsup[] =
     {  117u, -LX_ENOSYS },   /* ptrace */
     {  128u, -LX_ENOSYS },   /* restart_syscall */
     {  171u, -LX_ENOSYS },   /* adjtimex */
-    {  186u, -LX_ENOSYS },   /* msgget */
-    {  187u, -LX_ENOSYS },   /* msgctl */
-    {  188u, -LX_ENOSYS },   /* msgrcv */
-    {  189u, -LX_ENOSYS },   /* msgsnd */
-    {  190u, -LX_ENOSYS },   /* semget */
-    {  191u, -LX_ENOSYS },   /* semctl */
-    {  192u, -LX_ENOSYS },   /* semtimedop */
-    {  193u, -LX_ENOSYS },   /* semop */
     {  194u, -LX_ENOSYS },   /* shmget */
     {  195u, -LX_ENOSYS },   /* shmctl */
     {  196u, -LX_ENOSYS },   /* shmat */
@@ -21099,7 +21231,6 @@ static const lx_unsup_t s_lx_unsup[] =
     {  264u, -LX_ENOSYS },   /* name_to_handle_at */
     {  265u, -LX_ENOSYS },   /* open_by_handle_at */
     {  266u, -LX_ENOSYS },   /* clock_adjtime */
-    {  272u, -LX_ENOSYS },   /* kcmp */
     {  277u, -LX_ENOSYS },   /* seccomp */
     {  280u, -LX_ENOSYS },   /* bpf */
     {  282u, -LX_ENOSYS },   /* userfaultfd */
@@ -21107,7 +21238,6 @@ static const lx_unsup_t s_lx_unsup[] =
     {  289u, -LX_ENOSYS },   /* pkey_alloc */
     {  290u, -LX_ENOSYS },   /* pkey_free */
     {  405u, -LX_ENOSYS },   /* clock_adjtime64 */
-    {  420u, -LX_ENOSYS },   /* semtimedop_time64 */
     {  425u, -LX_ENOSYS },   /* io_uring_setup */
     {  426u, -LX_ENOSYS },   /* io_uring_enter */
     {  427u, -LX_ENOSYS },   /* io_uring_register */
@@ -21117,7 +21247,6 @@ static const lx_unsup_t s_lx_unsup[] =
     {  431u, -LX_ENOSYS },   /* fsconfig */
     {  432u, -LX_ENOSYS },   /* fsmount */
     {  433u, -LX_ENOSYS },   /* fspick */
-    {  435u, -LX_ENOSYS },   /* clone3 */
     {  440u, -LX_ENOSYS },   /* process_madvise */
     {  442u, -LX_ENOSYS },   /* mount_setattr */
     {  444u, -LX_ENOSYS },   /* landlock_create_ruleset */
@@ -23071,6 +23200,1422 @@ static int32 lx_mq_getsetattr(void *p_ctx)
     return 0;
 }
 
+/* ================================ T12：SysV IPC 与 kcmp ================================
+ * 本批真实现三段号表：
+ *   - SysV 消息队列 msgget(186) msgsnd(189) msgrcv(188) msgctl(187)
+ *   - SysV 信号量   semget(190) semop(193) semtimedop(192/420) semctl(191)
+ *   - kcmp(272)
+ * SysV 共享内存 shmget/shmctl/shmat/shmdt(194-197) **仍回 -ENOSYS**：本档没有
+ * 「把内核物理帧映射进用户地址空间」的 ABI 通路（ARKRTOS_USE_PAGING_SHM 只在
+ * fork 门禁的显式档里编），硬做出来的所谓共享内存只是各进程自己的一份拷贝。
+ *
+ * 共同边界（都写进 docs/Linux二进制100%兼容-口径与路线图.md §3.2）：
+ *   - 对象是内核常驻表（LX_MSQ_MAX / LX_SEM_MAX 条），换镜像（reset）即作废、
+ *     不落盘；
+ *   - id 用 Linux 的 `(下标 + 1) << 15 | 序号` 编码，序号用来认出「同一格被
+ *     回收后重建」的对象 —— 老 id 撞上新对象，等于把两条队列/两个信号量集
+ *     静默串在一起；
+ *   - 容量是写死的上限（消息 ≤ LX_MSQ_MSGSZ 字节/条、队列 ≤ LX_MSQ_QBYTES
+ *     字节；信号量 ≤ LX_SEM_NSEMS 个/集、值域 0..32767），超限按真实 errno
+ *     拒，不悄悄截断；
+ *   - 阻塞是「登记 + 睡一个时间片 + 重放」那一条（与 mq 完全相同）：没有等待
+ *     队列唤醒，超时按单调毫秒算，到点回 -ETIMEDOUT（msg）/ -EAGAIN（sem，
+ *     与 Linux semtimedop 的返回值一致）；
+ *   - 没有 uid/gid 模型：perm 的 uid/cuid/gid/cgid 一律 0，权限位只**记住**
+ *     不施用（与 capget 的「不假装有权限」同一口径）。
+ * ------------------------------------------------------------------------------ */
+
+/* msgflg / semflg */
+#define LX_IPC_CREAT                (01000u)
+#define LX_IPC_EXCL                 (02000u)
+#define LX_IPC_NOWAIT               (04000u)
+/* msgrcv 的 flg */
+#define LX_MSG_NOERROR              (010000u)
+#define LX_MSG_EXCEPT               (020000u)
+#define LX_MSG_COPY                 (040000u)
+/* msgctl / semctl 的 cmd（Linux 号） */
+#define LX_IPC_RMID                 (0u)
+#define LX_IPC_SET                  (1u)
+#define LX_IPC_STAT                 (2u)
+/* semctl 的 cmd（Linux 号） */
+#define LX_SEM_GETPID               (11u)
+#define LX_SEM_GETVAL               (12u)
+#define LX_SEM_GETALL               (13u)
+#define LX_SEM_GETNCNT              (14u)
+#define LX_SEM_GETZCNT              (15u)
+#define LX_SEM_SETVAL               (16u)
+#define LX_SEM_SETALL               (17u)
+/* semop 的 flg */
+#define LX_SEM_UNDO                 (0x10u)
+/* 本批新增的两个 errno（Linux 号） */
+#define LX_ENOMSG                   (42)
+#define LX_EIDRM                    (43)
+
+/* ---------------- SysV 消息队列 ---------------- */
+
+#define LX_MSQ_MAX                  (4u)
+#define LX_MSQ_MSGMAX               (8u)        /* 每条队列最多几条消息 */
+#define LX_MSQ_MSGSZ                (64u)       /* 单条消息最大字节数 */
+#define LX_MSQ_QBYTES               (512u)      /* 每条队列最多攒多少字节 */
+#define LX_MSQ_ID_SHIFT             (15u)
+#define LX_MSQ_SEQ_MASK             (0x7FFFu)
+
+typedef struct
+{
+    uint16 len;
+    uint32 type;
+    uint8  data[LX_MSQ_MSGSZ];
+} lx_msq_ent_t;
+
+typedef struct
+{
+    uint8  used;
+    uint32 key;
+    uint32 seq;                                 /* id 里的序号（1..0x7FFF） */
+    uint32 mode;
+    uint32 qnum;
+    uint32 cbytes;
+    uint32 qbytes;
+    uint32 stime;
+    uint32 rtime;
+    uint32 ctime;
+    int32  lspid;
+    int32  lrpid;
+    lx_msq_ent_t ent[LX_MSQ_MSGMAX];
+} lx_msq_t;
+
+static lx_msq_t s_msq[LX_MSQ_MAX];
+
+/* 每任务一处等待登记。dir 复用给两套：msg 里 0 = 收端在等、1 = 发端在等；
+ * sem 里不用它（sem 只等「某个 semnum 变成某个条件」）。 */
+typedef struct
+{
+    uint8  used;
+    uint8  qi;
+    uint8  dir;
+    uint8  timed;
+    uint32 deadline;
+} lx_msq_wait2_t;
+
+static lx_msq_wait2_t s_msq_wait[ARKRTOS_TASK_MAX_NUM];
+
+/* id 编码：Linux 用 (下标 + 1) << 15 | seq。seq 保持非 0，比较时按位与。 */
+static uint32 lx_msq_id(uint32 qi)
+{
+    return (((qi + 1u) << LX_MSQ_ID_SHIFT) |
+            (s_msq[qi].seq & (uint32)LX_MSQ_SEQ_MASK));
+}
+
+/* id → 表下标。返回 -1 = 不认识（不存在的号 / 序号对不上）。 */
+static int32 lx_msq_lookup(uint32 id)
+{
+    uint32 qi;
+    uint32 seq;
+
+    qi = id >> LX_MSQ_ID_SHIFT;
+    if(qi == 0u)
+    {
+        return -1;
+    }
+    qi--;
+    if(qi >= LX_MSQ_MAX)
+    {
+        return -1;
+    }
+    if(s_msq[qi].used == 0u)
+    {
+        return -1;
+    }
+    seq = id & (uint32)LX_MSQ_SEQ_MASK;
+    if((seq != 0u) && (seq != (s_msq[qi].seq & (uint32)LX_MSQ_SEQ_MASK)))
+    {
+        return -1;
+    }
+    return (int32)qi;
+}
+
+/* 队列清空（RMID 用）。seq 特意**不清**：下一次在这格上建的对象要换一个新
+ * 序号，老 id 才不会被当成新对象。 */
+static void lx_msq_wipe(uint32 qi)
+{
+    s_msq[qi].used   = 0u;
+    s_msq[qi].key    = 0u;
+    s_msq[qi].mode   = 0u;
+    s_msq[qi].qnum   = 0u;
+    s_msq[qi].cbytes = 0u;
+    s_msq[qi].qbytes = 0u;
+    s_msq[qi].stime  = 0u;
+    s_msq[qi].rtime  = 0u;
+    s_msq[qi].ctime  = 0u;
+    s_msq[qi].lspid  = 0;
+    s_msq[qi].lrpid  = 0;
+}
+
+static void lx_msq_wait_forget(int32 me)
+{
+    uint32 crit;
+
+    if((me <= 0) || (me > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return;
+    }
+    crit = ARKRTOS_ENTER_CRITICAL();
+    s_msq_wait[me - 1].used = 0u;
+    ARKRTOS_EXIT_CRITICAL(crit);
+}
+
+/* 这一轮是「同一个任务在重放上次的阻塞调用」吗？判据是登记还在、且队列下标
+ * 与方向都对得上 —— 参数没变，所以用登记里的截止时刻，不重新按 ABS 算。 */
+static uint8 lx_msq_is_retry(int32 me, uint32 qi, uint8 dir)
+{
+    if((me <= 0) || (me > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return 0u;
+    }
+    if((s_msq_wait[me - 1].used == 0u) || (s_msq_wait[me - 1].qi != (uint8)qi) ||
+       (s_msq_wait[me - 1].dir != dir))
+    {
+        return 0u;
+    }
+    return 1u;
+}
+
+/* 登记 + 睡一个时间片。返回 LX_RET_RETRY，参数寄存器原样留给重放那一轮。 */
+static int32 lx_msq_sleep(void *p_ctx, int32 me, uint32 qi, uint8 dir,
+                          uint8 timed, uint32 deadline)
+{
+    uint32 crit;
+
+    if((me <= 0) || (me > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return -LX_EAGAIN;
+    }
+    if(arkrtos_port_svc_restart(p_ctx) != 0)
+    {
+        return -LX_ENOSYS;
+    }
+    crit = ARKRTOS_ENTER_CRITICAL();
+    s_msq_wait[me - 1].used     = 1u;
+    s_msq_wait[me - 1].qi       = (uint8)qi;
+    s_msq_wait[me - 1].dir      = dir;
+    s_msq_wait[me - 1].timed    = timed;
+    s_msq_wait[me - 1].deadline = deadline;
+    ARKRTOS_EXIT_CRITICAL(crit);
+    (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
+    return LX_RET_RETRY;
+}
+
+/* 满/空时的共用阻塞路径。重放时按登记（不重算截止时刻）；第一次进来时把
+ * 绝对 timespec 换算成单调毫秒截止时刻。 */
+static int32 lx_msq_wait2(void *p_ctx, int32 me, uint32 qi, uint8 dir,
+                          unsigned long uabs, uint8 layout)
+{
+    uint8  timed    = 0u;
+    uint32 deadline = 0u;
+    int32  rc;
+
+    if(lx_msq_is_retry(me, qi, dir) != 0u)
+    {
+        if((s_msq_wait[me - 1].timed != 0u) &&
+           ((int32)(arkrtos_kernel_get_time() - s_msq_wait[me - 1].deadline) >= 0))
+        {
+            lx_msq_wait_forget(me);
+            return -LX_ETIMEDOUT;
+        }
+        return lx_msq_sleep(p_ctx, me, qi, dir, s_msq_wait[me - 1].timed,
+                            s_msq_wait[me - 1].deadline);
+    }
+    if(uabs != 0ul)
+    {
+        rc = lx_mq_abs_ms(uabs, layout, &deadline);
+        if(rc != 0)
+        {
+            lx_msq_wait_forget(me);
+            return rc;
+        }
+        timed = 1u;
+        if((int32)(arkrtos_kernel_get_time() - deadline) >= 0)
+        {
+            lx_msq_wait_forget(me);
+            return -LX_ETIMEDOUT;
+        }
+    }
+    return lx_msq_sleep(p_ctx, me, qi, dir, timed, deadline);
+}
+
+/* msgget(key, msgflg) */
+static int32 lx_msgget(void *p_ctx)
+{
+    uint32 key = (uint32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32 flg = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32 i;
+
+    if(key != 0u)
+    {
+        for(i = 0u; i < LX_MSQ_MAX; i++)
+        {
+            if((s_msq[i].used != 0u) && (s_msq[i].key == key))
+            {
+                if(((flg & (uint32)LX_IPC_CREAT) != 0u) &&
+                   ((flg & (uint32)LX_IPC_EXCL) != 0u))
+                {
+                    return -LX_EEXIST;
+                }
+                if((flg & 0777u) != 0u)
+                {
+                    s_msq[i].mode = flg & 0777u;
+                }
+                return (int32)lx_msq_id(i);
+            }
+        }
+        if((flg & (uint32)LX_IPC_CREAT) == 0u)
+        {
+            return -LX_ENOENT;
+        }
+    }
+    for(i = 0u; i < LX_MSQ_MAX; i++)
+    {
+        if(s_msq[i].used == 0u)
+        {
+            break;
+        }
+    }
+    if(i >= LX_MSQ_MAX)
+    {
+        return -LX_ENOSPC;
+    }
+    lx_msq_wipe(i);
+    s_msq[i].seq = (s_msq[i].seq + 1u) & (uint32)LX_MSQ_SEQ_MASK;
+    if(s_msq[i].seq == 0u)
+    {
+        s_msq[i].seq = 1u;
+    }
+    s_msq[i].used   = 1u;
+    s_msq[i].key    = key;
+    s_msq[i].mode   = flg & 0777u;
+    s_msq[i].qbytes = (uint32)LX_MSQ_QBYTES;
+    s_msq[i].ctime  = (uint32)arkrtos_kernel_get_time();
+    return (int32)lx_msq_id(i);
+}
+
+/* 消息头是目标 ABI 的 long：64 位时高 32 位必须为 0（负数类型/dev_t 垃圾都
+ * 从这里拒），且类型号 0 非法。返回 0 表示取到值。 */
+static int32 lx_msq_read_type(unsigned long up, uint32 *p_type)
+{
+    uint8  raw[8];
+    uint32 wl = lx_mq_longw();
+    lx_u64 v;
+
+    if(arkrtos_copy_from_user(raw, (const void *)up, wl) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    v = lx_mq_ld(raw, wl);
+    if((wl == 8u) && (lx_mq_ld(raw + 4u, 4u) != 0u))
+    {
+        return -LX_EINVAL;
+    }
+    if((wl == 8u) && ((uint32)v == 0u))
+    {
+        return -LX_EINVAL;
+    }
+    if(v == 0ull)
+    {
+        return -LX_EINVAL;
+    }
+    *p_type = (uint32)v;
+    return 0;
+}
+
+static void lx_msq_put_type(uint8 *raw, uint32 type)
+{
+    uint32 wl = lx_mq_longw();
+
+    lx_mq_st(raw, wl, (lx_u64)type);
+}
+
+/* msgsnd(msqid, msgp, msgsz, msgflg)：FIFO 尾插（SysV 队列没有 mq 的优先级），
+ * 空间不够且没给 IPC_NOWAIT 时按整条消息阻塞重放。 */
+static int32 lx_msgsnd(void *p_ctx)
+{
+    uint32        id  = (uint32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long up  = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32        len = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    uint32        flg = (uint32)ARKRTOS_SVC_ARG(p_ctx, 3u);
+    int32         me  = (int32)arkrtos_current_task_id;
+    lx_msq_t     *q;
+    int32         qi;
+    uint32        type = 0u;
+    lx_msq_ent_t  e;
+    int32         rc;
+
+    qi = lx_msq_lookup(id);
+    if(qi < 0)
+    {
+        lx_msq_wait_forget(me);
+        return -LX_EINVAL;
+    }
+    if(len > (uint32)LX_MSQ_MSGSZ)
+    {
+        lx_msq_wait_forget(me);
+        return -LX_EINVAL;
+    }
+    if(up == 0ul)
+    {
+        lx_msq_wait_forget(me);
+        return -LX_EFAULT;
+    }
+    q = &s_msq[qi];
+    rc = lx_msq_read_type(up, &type);
+    if(rc != 0)
+    {
+        lx_msq_wait_forget(me);
+        return rc;
+    }
+    if((q->qnum >= (uint32)LX_MSQ_MSGMAX) || ((q->cbytes + len) > q->qbytes))
+    {
+        if((flg & (uint32)LX_IPC_NOWAIT) != 0u)
+        {
+            lx_msq_wait_forget(me);
+            return -LX_EAGAIN;
+        }
+        return lx_msq_wait2(p_ctx, me, (uint32)qi, 1u, 0ul, (uint8)LX_TS_NATIVE);
+    }
+    if(len != 0u)
+    {
+        if(arkrtos_copy_from_user(e.data,
+                                  (const void *)(up + (unsigned long)lx_mq_longw()),
+                                  len) != 0)
+        {
+            lx_msq_wait_forget(me);
+            return -LX_EFAULT;
+        }
+    }
+    e.len  = (uint16)len;
+    e.type = type;
+    q->ent[q->qnum] = e;
+    q->qnum++;
+    q->cbytes += len;
+    q->stime   = (uint32)arkrtos_kernel_get_time();
+    q->lspid   = me;
+    lx_msq_wait_forget(me);
+    return 0;
+}
+
+/* 按 msgtyp 选一条：0 = 第一条；正 = 第一条该类型的（MSG_EXCEPT 取反）；
+ * 负 = 类型值 ≤ |msgtyp| 里最小的那一条（同值取最先入队的）。返回 −1 = 没
+ * 有符合条件的消息。 */
+static int32 lx_msq_pick(const lx_msq_t *q, int32 typ, uint32 flg)
+{
+    uint32 i;
+
+    if(q->qnum == 0u)
+    {
+        return -1;
+    }
+    if(typ == 0)
+    {
+        return 0;
+    }
+    if(typ > 0)
+    {
+        uint32 want  = (uint32)typ;
+        uint8  think = (((flg & (uint32)LX_MSG_EXCEPT) != 0u) ? 1u : 0u);
+
+        for(i = 0u; i < q->qnum; i++)
+        {
+            uint8 hit = (uint8)((q->ent[i].type == want) ? 0u : 1u);
+
+            if(hit == think)
+            {
+                return (int32)i;
+            }
+        }
+        return -1;
+    }
+    {
+        uint32 limit = (uint32)(-typ);
+        uint32 best  = 0u;
+        int32  sel   = -1;
+
+        for(i = 0u; i < q->qnum; i++)
+        {
+            if(q->ent[i].type > limit)
+            {
+                continue;
+            }
+            if((sel < 0) || (q->ent[i].type < best))
+            {
+                sel  = (int32)i;
+                best = q->ent[i].type;
+            }
+        }
+        return sel;
+    }
+}
+
+/* msgrcv(msqid, msgp, msgsz, msgtyp, msgflg) */
+static int32 lx_msgrcv(void *p_ctx)
+{
+    uint32        id  = (uint32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long up  = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32        len = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    int32         typ = (int32)ARKRTOS_SVC_ARG(p_ctx, 3u);
+    uint32        flg = (uint32)ARKRTOS_SVC_ARG(p_ctx, 4u);
+    int32         me  = (int32)arkrtos_current_task_id;
+    lx_msq_t     *q;
+    int32         qi;
+    int32         sel;
+    uint32        n;
+    uint8         hdr[8];
+    uint32        i;
+
+    qi = lx_msq_lookup(id);
+    if(qi < 0)
+    {
+        lx_msq_wait_forget(me);
+        return -LX_EINVAL;
+    }
+    if((flg & (uint32)LX_MSG_COPY) != 0u)
+    {
+        /* MSG_COPY 是「按序号偷看一条、不出队」，语义与这里的选型/阻塞都不同，
+         * 硬按普通收来实现就是错答案。如实拒。 */
+        lx_msq_wait_forget(me);
+        return -LX_EINVAL;
+    }
+    if(up == 0ul)
+    {
+        lx_msq_wait_forget(me);
+        return -LX_EFAULT;
+    }
+    q   = &s_msq[qi];
+    sel = lx_msq_pick(q, typ, flg);
+    if(sel < 0)
+    {
+        if((flg & (uint32)LX_IPC_NOWAIT) != 0u)
+        {
+            lx_msq_wait_forget(me);
+            return -LX_ENOMSG;
+        }
+        return lx_msq_wait2(p_ctx, me, (uint32)qi, 0u, 0ul, (uint8)LX_TS_NATIVE);
+    }
+    n = (uint32)q->ent[sel].len;
+    if(n > len)
+    {
+        if((flg & (uint32)LX_MSG_NOERROR) == 0u)
+        {
+            lx_msq_wait_forget(me);
+            return -LX_E2BIG;
+        }
+        n = len;                    /* MSG_NOERROR：截断，回截断后的字节数 */
+    }
+    lx_msq_put_type(hdr, q->ent[sel].type);
+    if(arkrtos_copy_to_user((void *)up, hdr, lx_mq_longw()) != 0)
+    {
+        lx_msq_wait_forget(me);
+        return -LX_EFAULT;
+    }
+    if(n != 0u)
+    {
+        if(arkrtos_copy_to_user((void *)(up + (unsigned long)lx_mq_longw()),
+                                q->ent[sel].data, n) != 0)
+        {
+            lx_msq_wait_forget(me);
+            return -LX_EFAULT;
+        }
+    }
+    for(i = (uint32)sel; (i + 1u) < q->qnum; i++)
+    {
+        q->ent[i] = q->ent[i + 1u];
+    }
+    q->qnum--;
+    q->cbytes -= (uint32)q->ent[sel].len;
+    q->rtime = (uint32)arkrtos_kernel_get_time();
+    q->lrpid = me;
+    lx_msq_wait_forget(me);
+    return (int32)n;
+}
+
+/* struct msqid_ds：ipc_perm + 三个旧式时间 + cbytes/qnum/qbytes + 两个 pid。
+ * 时间字段按 `__kernel_old_time_t`（= long）排，`__kernel_ulong_t` 按目标字宽；
+ * 32 位档就是 Linux 老 32 位 ABI 那一份（宿主用例断言的正是这一套）。 */
+static uint32 lx_sysv_perm_bytes(void)
+{
+    return (LX_ABI_ILP32 == 1) ? 32u : 40u;
+}
+
+static uint32 lx_sysv_time_bytes(void)
+{
+    return (LX_ABI_ILP32 == 1) ? 4u : 8u;
+}
+
+/* 写 ipc_perm（perm 区共 32/40 字节，末尾的 __unused 全 0）。 */
+static void lx_sysv_perm_put(uint8 *raw, uint32 key, uint32 mode, uint32 seq)
+{
+    lx_mq_st(raw + 0u, 4u, (lx_u64)key);
+    lx_mq_st(raw + 4u, 4u, 0ull);       /* uid  */
+    lx_mq_st(raw + 8u, 4u, 0ull);       /* gid  */
+    lx_mq_st(raw + 12u, 4u, 0ull);      /* cuid */
+    lx_mq_st(raw + 16u, 4u, 0ull);      /* cgid */
+    lx_mq_st(raw + 20u, 2u, (lx_u64)(mode & 0xFFFFu));
+    lx_mq_st(raw + 22u, 2u, (lx_u64)(seq & 0xFFFFu));
+}
+
+static int32 lx_msgctl(void *p_ctx)
+{
+    uint32        id   = (uint32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32        cmd  = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    unsigned long ubuf = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    int32         qi;
+    lx_msq_t     *q;
+
+    qi = lx_msq_lookup(id);
+    if(qi < 0)
+    {
+        return -LX_EINVAL;
+    }
+    q = &s_msq[qi];
+    if(cmd == (uint32)LX_IPC_RMID)
+    {
+        lx_msq_wipe((uint32)qi);
+        return 0;
+    }
+    if(ubuf == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    if(cmd == (uint32)LX_IPC_STAT)
+    {
+        uint8  raw[128];
+        uint32 w    = lx_mq_longw();
+        uint32 perm = lx_sysv_perm_bytes();
+        uint32 tw   = lx_sysv_time_bytes();
+        uint32 off;
+        uint32 i;
+
+        for(i = 0u; i < (uint32)sizeof(raw); i++)
+        {
+            raw[i] = 0u;
+        }
+        lx_sysv_perm_put(raw, q->key, q->mode, q->seq);
+        off = perm;
+        lx_mq_st(raw + off, tw, (lx_u64)q->stime);
+        off += tw;
+        lx_mq_st(raw + off, tw, (lx_u64)q->rtime);
+        off += tw;
+        lx_mq_st(raw + off, tw, (lx_u64)q->ctime);
+        off += tw;
+        lx_mq_st(raw + off, w, (lx_u64)q->cbytes);
+        off += w;
+        lx_mq_st(raw + off, w, (lx_u64)q->qnum);
+        off += w;
+        lx_mq_st(raw + off, w, (lx_u64)q->qbytes);
+        off += w;
+        lx_mq_st(raw + off, 4u, (lx_u64)(uint32)q->lspid);
+        lx_mq_st(raw + off + 4u, 4u, (lx_u64)(uint32)q->lrpid);
+        if(arkrtos_copy_to_user((void *)ubuf, raw, off + 8u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        return 0;
+    }
+    if(cmd == (uint32)LX_IPC_SET)
+    {
+        uint8  raw[64];
+        uint32 w    = lx_mq_longw();
+        uint32 perm = lx_sysv_perm_bytes();
+        uint32 tw   = lx_sysv_time_bytes();
+        uint32 qb;
+
+        /* 只认 qbytes（Linux 里也允许往下调容量）与 mode；uid/gid 没有模型，
+         * 读进来也不施用 —— 不假装改了权限。 */
+        if(arkrtos_copy_from_user(raw, (const void *)ubuf, perm) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        q->mode = lx_mq_ld(raw + 20u, 2u) & 0xFFFFu;
+        if(arkrtos_copy_from_user(raw, (const void *)ubuf,
+                                  perm + (tw * 3u) + (w * 3u)) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        qb = (uint32)lx_mq_ld(raw + perm + (tw * 3u) + (w * 2u), w);
+        if(qb == 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if(qb > (uint32)LX_MSQ_QBYTES)
+        {
+            qb = (uint32)LX_MSQ_QBYTES;
+        }
+        q->qbytes = qb;
+        q->ctime  = (uint32)arkrtos_kernel_get_time();
+        return 0;
+    }
+    return -LX_EINVAL;
+}
+
+/* ---------------- SysV 信号量 ---------------- */
+
+#define LX_SEM_MAX                  (4u)
+#define LX_SEM_NSEMS                (16u)       /* 每个集最多几个信号量 */
+#define LX_SEMOPM                   (32u)       /* 一次 semop 最多几条操作 */
+#define LX_SEM_VMAX                 (32767)     /* Linux 的 SEMVMX */
+#define LX_SEM_UNDO_MAX             (32u)       /* 全局 undo 记账条数上限 */
+#define LX_SEM_ID_SHIFT             (15u)
+#define LX_SEM_SEQ_MASK             (0x7FFFu)
+
+typedef struct
+{
+    uint16 val;
+    uint16 ncnt;                                /* 等「>0」的任务数（记账用） */
+    uint16 zcnt;                                /* 等「==0」的任务数 */
+    int32  lastpid;
+} lx_sem_t;
+
+typedef struct
+{
+    uint8  used;
+    uint32 key;
+    uint32 seq;
+    uint32 mode;
+    uint32 nsems;
+    uint32 otime;
+    lx_sem_t sem[LX_SEM_NSEMS];
+} lx_sem_set_t;
+
+static lx_sem_set_t s_sem[LX_SEM_MAX];
+
+/* 每任务一处阻塞登记。dir：0 = 等「val > 0」（P 被卡住），1 = 等「val == 0」。
+ * id 用来认出「还是同一次 semop」—— 任务号复用后的第一次调用不该被当成重放。 */
+typedef struct
+{
+    uint8  used;
+    uint8  si;
+    uint8  snum;
+    uint8  dir;
+    uint32 id;
+    uint32 deadline;
+} lx_sem_wait_t;
+
+static lx_sem_wait_t s_sem_wait[ARKRTOS_TASK_MAX_NUM];
+
+/* SEM_UNDO 记账：一条记录 = 「某任务对 (集, 号) 欠下的调整量」。POSIX 的
+ * semadj 口径：P 操作 (−1) 记 +1，V 操作 (+1) 记 −1，退出时整体加回去。 */
+typedef struct
+{
+    uint8  used;
+    uint8  si;
+    uint8  snum;
+    uint32 gen;                                 /* 任务代次：号被复用不能串账 */
+    int32  pid;
+    int32  adj;
+} lx_sem_undo_t;
+
+static lx_sem_undo_t s_sem_undo[LX_SEM_UNDO_MAX];
+
+static uint32 lx_sem_id(uint32 si)
+{
+    return (((si + 1u) << LX_SEM_ID_SHIFT) |
+            (s_sem[si].seq & (uint32)LX_SEM_SEQ_MASK));
+}
+
+static int32 lx_sem_lookup(uint32 id)
+{
+    uint32 si;
+    uint32 seq;
+
+    si = id >> LX_SEM_ID_SHIFT;
+    if(si == 0u)
+    {
+        return -1;
+    }
+    si--;
+    if(si >= LX_SEM_MAX)
+    {
+        return -1;
+    }
+    if(s_sem[si].used == 0u)
+    {
+        return -1;
+    }
+    seq = id & (uint32)LX_SEM_SEQ_MASK;
+    if((seq != 0u) && (seq != (s_sem[si].seq & (uint32)LX_SEM_SEQ_MASK)))
+    {
+        return -1;
+    }
+    return (int32)si;
+}
+
+static uint32 lx_task_gen(int32 task_id)
+{
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    return arkrtos_task_table[task_id - 1].generation;
+#else
+    (void)task_id;
+    return 0u;
+#endif
+}
+
+static void lx_sem_undo_apply(uint32 si, uint32 snum, int32 adj)
+{
+    int32 v;
+
+    if((si >= LX_SEM_MAX) || (s_sem[si].used == 0u))
+    {
+        return;
+    }
+    if(snum >= s_sem[si].nsems)
+    {
+        return;
+    }
+    v = (int32)s_sem[si].sem[snum].val + adj;
+    if(v < 0)
+    {
+        v = 0;
+    }
+    if(v > (int32)LX_SEM_VMAX)
+    {
+        v = (int32)LX_SEM_VMAX;
+    }
+    s_sem[si].sem[snum].val = (uint16)v;
+}
+
+/* 记一笔 undo。表满时**不记**并如实返回 0：调用方（semop）已经成功，这里
+ * 编不出错误返回码；边界写进文档（每个镜像最多 LX_SEM_UNDO_MAX 条）。 */
+static void lx_sem_undo_add(uint32 si, uint32 snum, int32 delta)
+{
+    int32  pid = (int32)arkrtos_current_task_id;
+    uint32 gen;
+    uint32 i;
+    int32  slot = -1;
+
+    if((pid <= 0) || (pid > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return;
+    }
+    gen = lx_task_gen(pid);
+    for(i = 0u; i < LX_SEM_UNDO_MAX; i++)
+    {
+        if(s_sem_undo[i].used == 0u)
+        {
+            if(slot < 0)
+            {
+                slot = (int32)i;
+            }
+            continue;
+        }
+        if((s_sem_undo[i].pid == pid) && (s_sem_undo[i].gen == gen) &&
+           (s_sem_undo[i].si == (uint8)si) && (s_sem_undo[i].snum == (uint8)snum))
+        {
+            s_sem_undo[i].adj += delta;
+            return;
+        }
+    }
+    if(slot < 0)
+    {
+        return;
+    }
+    s_sem_undo[slot].used = 1u;
+    s_sem_undo[slot].si   = (uint8)si;
+    s_sem_undo[slot].snum = (uint8)snum;
+    s_sem_undo[slot].gen  = gen;
+    s_sem_undo[slot].pid  = pid;
+    s_sem_undo[slot].adj  = delta;
+}
+
+static void lx_sem_set_wipe(uint32 si)
+{
+    uint32 k;
+
+    for(k = 0u; k < LX_SEM_NSEMS; k++)
+    {
+        s_sem[si].sem[k].val      = 0u;
+        s_sem[si].sem[k].ncnt     = 0u;
+        s_sem[si].sem[k].zcnt     = 0u;
+        s_sem[si].sem[k].lastpid  = 0;
+    }
+    s_sem[si].used  = 0u;
+    s_sem[si].key   = 0u;
+    s_sem[si].mode  = 0u;
+    s_sem[si].nsems = 0u;
+    s_sem[si].otime = 0u;
+}
+
+/* semget(key, nsems, semflg) */
+static int32 lx_semget(void *p_ctx)
+{
+    uint32 key   = (uint32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32 nsems = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32 flg   = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    uint32 i;
+
+    if(key != 0u)
+    {
+        for(i = 0u; i < LX_SEM_MAX; i++)
+        {
+            if((s_sem[i].used != 0u) && (s_sem[i].key == key))
+            {
+                if(((flg & (uint32)LX_IPC_CREAT) != 0u) &&
+                   ((flg & (uint32)LX_IPC_EXCL) != 0u))
+                {
+                    return -LX_EEXIST;
+                }
+                if(nsems > s_sem[i].nsems)
+                {
+                    return -LX_EINVAL;
+                }
+                if((flg & 0777u) != 0u)
+                {
+                    s_sem[i].mode = flg & 0777u;
+                }
+                return (int32)lx_sem_id(i);
+            }
+        }
+        if((flg & (uint32)LX_IPC_CREAT) == 0u)
+        {
+            return -LX_ENOENT;
+        }
+    }
+    if(nsems > (uint32)LX_SEM_NSEMS)
+    {
+        return -LX_EINVAL;
+    }
+    for(i = 0u; i < LX_SEM_MAX; i++)
+    {
+        if(s_sem[i].used == 0u)
+        {
+            break;
+        }
+    }
+    if(i >= LX_SEM_MAX)
+    {
+        return -LX_ENOSPC;
+    }
+    lx_sem_set_wipe(i);
+    s_sem[i].seq = (s_sem[i].seq + 1u) & (uint32)LX_SEM_SEQ_MASK;
+    if(s_sem[i].seq == 0u)
+    {
+        s_sem[i].seq = 1u;
+    }
+    s_sem[i].used  = 1u;
+    s_sem[i].key   = key;
+    s_sem[i].mode  = flg & 0777u;
+    s_sem[i].nsems = nsems;
+    s_sem[i].otime = (uint32)arkrtos_kernel_get_time();
+    return (int32)lx_sem_id(i);
+}
+
+/* struct semid_ds：ipc_perm + sem_otime + sem_ctime + sem_nsems（ulong）。 */
+static int32 lx_sem_stat_put(unsigned long ubuf, const lx_sem_set_t *s)
+{
+    uint8  raw[80];
+    uint32 perm = lx_sysv_perm_bytes();
+    uint32 tw   = lx_sysv_time_bytes();
+    uint32 w    = lx_mq_longw();
+    uint32 off  = perm;
+    uint32 i;
+
+    for(i = 0u; i < (uint32)sizeof(raw); i++)
+    {
+        raw[i] = 0u;
+    }
+    lx_sysv_perm_put(raw, s->key, s->mode, s->seq);
+    lx_mq_st(raw + off, tw, (lx_u64)s->otime);
+    off += tw;
+    lx_mq_st(raw + off, tw, (lx_u64)s->otime);
+    off += tw;
+    lx_mq_st(raw + off, w, (lx_u64)s->nsems);
+    off += w;
+    if(arkrtos_copy_to_user((void *)ubuf, raw, off) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    return 0;
+}
+
+/* semctl(semid, semnum, cmd, arg) */
+static int32 lx_semctl(void *p_ctx)
+{
+    uint32        id   = (uint32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32        snum = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32        cmd  = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    unsigned long uarg = ARKRTOS_SVC_ARG(p_ctx, 3u);
+    int32         si;
+
+    si = lx_sem_lookup(id);
+    if(si < 0)
+    {
+        return -LX_EINVAL;
+    }
+    if(cmd == (uint32)LX_IPC_RMID)
+    {
+        uint32 k;
+
+        for(k = 0u; k < LX_SEM_UNDO_MAX; k++)
+        {
+            if((s_sem_undo[k].used != 0u) && (s_sem_undo[k].si == (uint8)si))
+            {
+                s_sem_undo[k].used = 0u;
+                s_sem_undo[k].adj  = 0;
+            }
+        }
+        lx_sem_set_wipe((uint32)si);
+        return 0;
+    }
+    if(cmd == (uint32)LX_IPC_SET)
+    {
+        uint8 raw[64];
+
+        /* 只接受、只记 mode；uid/gid 没有模型，读进来也不施用。 */
+        if((uarg == 0ul) ||
+           (arkrtos_copy_from_user(raw, (const void *)uarg,
+                                   lx_sysv_perm_bytes()) != 0))
+        {
+            return -LX_EFAULT;
+        }
+        s_sem[si].mode = lx_mq_ld(raw + 20u, 2u) & 0xFFFFu;
+        return 0;
+    }
+    if(cmd == (uint32)LX_IPC_STAT)
+    {
+        if(uarg == 0ul)
+        {
+            return -LX_EFAULT;
+        }
+        return lx_sem_stat_put(uarg, &s_sem[si]);
+    }
+    if((cmd == (uint32)LX_SEM_GETALL) || (cmd == (uint32)LX_SEM_SETALL))
+    {
+        uint32 n = s_sem[si].nsems;
+        uint8  raw[LX_SEM_NSEMS * 2u];
+        uint32 k;
+
+        if(uarg == 0ul)
+        {
+            return -LX_EFAULT;
+        }
+        if(n == 0u)
+        {
+            return 0;
+        }
+        if(cmd == (uint32)LX_SEM_GETALL)
+        {
+            for(k = 0u; k < n; k++)
+            {
+                lx_mq_st(raw + (k * 2u), 2u, (lx_u64)s_sem[si].sem[k].val);
+            }
+            if(arkrtos_copy_to_user((void *)uarg, raw, n * 2u) != 0)
+            {
+                return -LX_EFAULT;
+            }
+            return 0;
+        }
+        if(arkrtos_copy_from_user(raw, (const void *)uarg, n * 2u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        for(k = 0u; k < n; k++)
+        {
+            uint32 v = (uint32)lx_mq_ld(raw + (k * 2u), 2u);
+
+            if(v > (uint32)LX_SEM_VMAX)
+            {
+                return -LX_ERANGE;
+            }
+        }
+        for(k = 0u; k < n; k++)
+        {
+            s_sem[si].sem[k].val = (uint16)lx_mq_ld(raw + (k * 2u), 2u);
+        }
+        s_sem[si].otime = (uint32)arkrtos_kernel_get_time();
+        return 0;
+    }
+    if(snum >= s_sem[si].nsems)
+    {
+        return -LX_EINVAL;
+    }
+    switch(cmd)
+    {
+    case LX_SEM_GETVAL:
+        return (int32)s_sem[si].sem[snum].val;
+
+    case LX_SEM_GETPID:
+        return s_sem[si].sem[snum].lastpid;
+
+    case LX_SEM_GETNCNT:
+        return (int32)s_sem[si].sem[snum].ncnt;
+
+    case LX_SEM_GETZCNT:
+        return (int32)s_sem[si].sem[snum].zcnt;
+
+    case LX_SEM_SETVAL:
+        if((uint32)uarg > (uint32)LX_SEM_VMAX)
+        {
+            return -LX_ERANGE;
+        }
+        s_sem[si].sem[snum].val     = (uint16)((uint32)uarg & 0xFFFFu);
+        s_sem[si].sem[snum].lastpid = (int32)arkrtos_current_task_id;
+        s_sem[si].otime             = (uint32)arkrtos_kernel_get_time();
+        return 0;
+
+    default:
+        return -LX_EINVAL;
+    }
+}
+
+/* semop 的一条操作（struct sembuf 在目标 ABI 上都是 6 字节：u16 + i16 + i16）。 */
+#define LX_SEMOP_BYTES              (6u)
+
+static void lx_sem_wait_forget(int32 me)
+{
+    uint32 crit;
+
+    if((me <= 0) || (me > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return;
+    }
+    crit = ARKRTOS_ENTER_CRITICAL();
+    if(s_sem_wait[me - 1].used != 0u)
+    {
+        uint32 si = s_sem_wait[me - 1].si;
+
+        if((si < LX_SEM_MAX) && (s_sem_wait[me - 1].snum < s_sem[si].nsems))
+        {
+            if(s_sem_wait[me - 1].dir == 0u)
+            {
+                if(s_sem[si].sem[s_sem_wait[me - 1].snum].ncnt > 0u)
+                {
+                    s_sem[si].sem[s_sem_wait[me - 1].snum].ncnt--;
+                }
+            }
+            else if(s_sem[si].sem[s_sem_wait[me - 1].snum].zcnt > 0u)
+            {
+                s_sem[si].sem[s_sem_wait[me - 1].snum].zcnt--;
+            }
+        }
+    }
+    s_sem_wait[me - 1].used = 0u;
+    ARKRTOS_EXIT_CRITICAL(crit);
+}
+
+/* 是不是「同一次 semop 的重放」：登记在、id 对得上。 */
+static uint8 lx_sem_is_retry(int32 me, uint32 id, uint32 si, uint32 snum, uint8 dir)
+{
+    if((me <= 0) || (me > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return 0u;
+    }
+    if(s_sem_wait[me - 1].used == 0u)
+    {
+        return 0u;
+    }
+    if((s_sem_wait[me - 1].id != id) || (s_sem_wait[me - 1].si != (uint8)si) ||
+       (s_sem_wait[me - 1].snum != (uint8)snum) || (s_sem_wait[me - 1].dir != dir))
+    {
+        return 0u;
+    }
+    return 1u;
+}
+
+/* 登记 + 睡一个时间片。sem 的重放判据比 msg 多两个字段（id 与 semnum），
+ * 所以单独一条，不复用 lx_msq_sleep。 */
+static int32 lx_sem_sleep(void *p_ctx, int32 me, uint32 si, uint32 snum,
+                          uint8 dir, uint32 id, uint32 deadline)
+{
+    uint32 crit;
+
+    if((me <= 0) || (me > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return -LX_EAGAIN;
+    }
+    if(arkrtos_port_svc_restart(p_ctx) != 0)
+    {
+        return -LX_ENOSYS;
+    }
+    crit = ARKRTOS_ENTER_CRITICAL();
+    s_sem_wait[me - 1].used     = 1u;
+    s_sem_wait[me - 1].si       = (uint8)si;
+    s_sem_wait[me - 1].snum     = (uint8)snum;
+    s_sem_wait[me - 1].dir      = dir;
+    s_sem_wait[me - 1].id       = id;
+    s_sem_wait[me - 1].deadline = deadline;
+    if((si < LX_SEM_MAX) && (snum < s_sem[si].nsems))
+    {
+        if(dir == 0u)
+        {
+            if(s_sem[si].sem[snum].ncnt < 0xFFFFu)
+            {
+                s_sem[si].sem[snum].ncnt++;
+            }
+        }
+        else if(s_sem[si].sem[snum].zcnt < 0xFFFFu)
+        {
+            s_sem[si].sem[snum].zcnt++;
+        }
+    }
+    ARKRTOS_EXIT_CRITICAL(crit);
+    (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
+    return LX_RET_RETRY;
+}
+
+/* semop(193) / semtimedop(192) / semtimedop_time64(420) 的共同实现。
+ * has_timeout 单独一个开关：原生 timespec 的 layout 恰好是 0（LX_TS_NATIVE），
+ * 拿 layout 当「有没有超时」会把 semtimedop 当成 semop（永远等下去）。 */
+static int32 lx_semop_common(void *p_ctx, uint8 layout, uint8 has_timeout)
+{
+    uint32        id   = (uint32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long usop = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32        nops = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    unsigned long uabs = (has_timeout != 0u) ? ARKRTOS_SVC_ARG(p_ctx, 3u) : 0ul;
+    int32         me   = (int32)arkrtos_current_task_id;
+    uint8         raw[LX_SEMOPM * LX_SEMOP_BYTES];
+    int32         tv[LX_SEM_NSEMS];
+    uint32        snum[LX_SEMOPM];
+    int32         sop[LX_SEMOPM];
+    uint16        sflg[LX_SEMOPM];
+    uint32        deadline = 0u;
+    int32         si;
+    uint32        i;
+    int32         block_at = -1;
+    uint8         nowait   = 0u;
+
+    si = lx_sem_lookup(id);
+    if(si < 0)
+    {
+        lx_sem_wait_forget(me);
+        return -LX_EINVAL;
+    }
+    if(nops == 0u)
+    {
+        lx_sem_wait_forget(me);
+        return -LX_EINVAL;
+    }
+    if(nops > (uint32)LX_SEMOPM)
+    {
+        lx_sem_wait_forget(me);
+        return -LX_E2BIG;
+    }
+    if(usop == 0ul)
+    {
+        lx_sem_wait_forget(me);
+        return -LX_EFAULT;
+    }
+    if(arkrtos_copy_from_user(raw, (const void *)usop, nops * (uint32)LX_SEMOP_BYTES) != 0)
+    {
+        lx_sem_wait_forget(me);
+        return -LX_EFAULT;
+    }
+    for(i = 0u; i < nops; i++)
+    {
+        uint32 b = i * (uint32)LX_SEMOP_BYTES;
+        int32  v;
+
+        snum[i] = (uint32)lx_mq_ld(raw + b, 2u);
+        v       = (int32)(int16)(uint16)lx_mq_ld(raw + b + 2u, 2u);
+        sflg[i] = (uint16)lx_mq_ld(raw + b + 4u, 2u);
+        sop[i]  = v;
+        if(snum[i] >= s_sem[si].nsems)
+        {
+            lx_sem_wait_forget(me);
+            return -LX_EINVAL;
+        }
+        if((sflg[i] & (uint16)(~((uint16)LX_SEM_UNDO | (uint16)LX_IPC_NOWAIT))) != 0u)
+        {
+            lx_sem_wait_forget(me);
+            return -LX_EINVAL;
+        }
+        if((sflg[i] & (uint16)LX_IPC_NOWAIT) != 0u)
+        {
+            nowait = 1u;
+        }
+    }
+
+    /* 先在副本上试一遍：全满足才动真对象（semop 是原子的，不做「做一半」）。 */
+    for(i = 0u; i < s_sem[si].nsems; i++)
+    {
+        tv[i] = (int32)s_sem[si].sem[i].val;
+    }
+    for(i = 0u; i < nops; i++)
+    {
+        uint32 k = snum[i];
+
+        if(sop[i] > 0)
+        {
+            if((tv[k] + sop[i]) > (int32)LX_SEM_VMAX)
+            {
+                lx_sem_wait_forget(me);
+                return -LX_ERANGE;
+            }
+            tv[k] += sop[i];
+            continue;
+        }
+        if(sop[i] == 0)
+        {
+            if(tv[k] != 0)
+            {
+                block_at = (int32)i;
+                break;
+            }
+            continue;
+        }
+        if(tv[k] < (-sop[i]))
+        {
+            block_at = (int32)i;
+            break;
+        }
+        tv[k] += sop[i];
+    }
+
+    if(block_at >= 0)
+    {
+        uint32 bs = snum[block_at];
+        uint8  dir = (sop[block_at] == 0) ? 1u : 0u;
+
+        if(nowait != 0u)
+        {
+            lx_sem_wait_forget(me);
+            return -LX_EAGAIN;
+        }
+        if(lx_sem_is_retry(me, id, (uint32)si, bs, dir) != 0u)
+        {
+            if((s_sem_wait[me - 1].deadline != 0u) &&
+               ((int32)(arkrtos_kernel_get_time() - s_sem_wait[me - 1].deadline) >= 0))
+            {
+                lx_sem_wait_forget(me);
+                /* Linux semtimedop 超时也回 EAGAIN（不是 ETIMEDOUT）。 */
+                return -LX_EAGAIN;
+            }
+            return lx_sem_sleep(p_ctx, me, (uint32)si, bs, dir, id,
+                                s_sem_wait[me - 1].deadline);
+        }
+        if(uabs != 0ul)
+        {
+            int32 rc = lx_mq_abs_ms(uabs, layout, &deadline);
+
+            if(rc != 0)
+            {
+                lx_sem_wait_forget(me);
+                return rc;
+            }
+            if((int32)(arkrtos_kernel_get_time() - deadline) >= 0)
+            {
+                lx_sem_wait_forget(me);
+                return -LX_EAGAIN;
+            }
+        }
+        return lx_sem_sleep(p_ctx, me, (uint32)si, bs, dir, id, deadline);
+    }
+
+    /* 全满足：落地 + 记 undo。 */
+    for(i = 0u; i < nops; i++)
+    {
+        uint32 k = snum[i];
+
+        s_sem[si].sem[k].val     = (uint16)tv[k];
+        s_sem[si].sem[k].lastpid = me;
+        if((sflg[i] & (uint16)LX_SEM_UNDO) != 0u)
+        {
+            lx_sem_undo_add((uint32)si, k, -sop[i]);
+        }
+    }
+    s_sem[si].otime = (uint32)arkrtos_kernel_get_time();
+    lx_sem_wait_forget(me);
+    return 0;
+}
+
+/* ---------------- kcmp（272） ---------------- */
+
+#define LX_KCMP_FILE                (0u)
+#define LX_KCMP_FILES               (1u)
+#define LX_KCMP_VM                  (2u)
+#define LX_KCMP_FS                  (3u)
+#define LX_KCMP_SIGHAND             (4u)
+#define LX_KCMP_IO                  (5u)
+#define LX_KCMP_SYSVSEM             (6u)
+
+/* kcmp(pid1, pid2, type, idx1, idx2)。
+ * 边界：本层只有「一个任务一个地址空间」，没有任何跨进程比较的权限模型
+ * （Linux 这个号要靠 ptrace_may_access 才允许比别人的 fd/内存），所以只允许
+ * 「两个 pid 都是自己」（含 0 = 自己），其余如实 -EPERM；KCMP_FILE 比较的是
+ * open file description 号（dup 出来的两条 fd 共享同一个 ofd ⇒ 相等）。
+ * KCMP_EPOLL_TFD(7) 没有实现（要拿 epoll 项去比目标 fd），如实 -EINVAL。 */
+static int32 lx_kcmp(void *p_ctx)
+{
+    int32  pid1 = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    int32  pid2 = (int32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32 type = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    unsigned long idx1 = ARKRTOS_SVC_ARG(p_ctx, 3u);
+    unsigned long idx2 = ARKRTOS_SVC_ARG(p_ctx, 4u);
+    int32  me = (int32)arkrtos_current_task_id;
+    int32  p1 = (pid1 == 0) ? me : pid1;
+    int32  p2 = (pid2 == 0) ? me : pid2;
+
+    if((p1 <= 0) || (p2 <= 0) ||
+       (p1 > (int32)ARKRTOS_TASK_MAX_NUM) || (p2 > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return -LX_ESRCH;
+    }
+    if((p1 != me) || (p2 != me))
+    {
+        return -LX_EPERM;
+    }
+    if(type == (uint32)LX_KCMP_FILE)
+    {
+        int32 i1 = lx_fd_find((int32)idx1);
+        int32 i2 = lx_fd_find((int32)idx2);
+
+        if((i1 < 0) || (i2 < 0))
+        {
+            return -LX_EBADF;
+        }
+        return (s_fd[i1].ofd == s_fd[i2].ofd) ? 0 : 1;
+    }
+    switch(type)
+    {
+    case LX_KCMP_FILES:
+    case LX_KCMP_VM:
+    case LX_KCMP_FS:
+    case LX_KCMP_SIGHAND:
+    case LX_KCMP_IO:
+    case LX_KCMP_SYSVSEM:
+        return 0;                   /* 同一个任务 ⇒ 必然是同一份 */
+
+    default:
+        return -LX_EINVAL;
+    }
+}
+
+/* 任务退出：把欠下的 SEM_UNDO 还回去，并撤掉两套等待登记（任务号会被复用）。 */
+static void lx_sysv_task_exit(int32 task_id)
+{
+    uint32 i;
+    uint32 gen;
+
+    if((task_id <= 0) || (task_id > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return;
+    }
+    s_msq_wait[(uint32)task_id - 1u].used = 0u;
+    lx_sem_wait_forget(task_id);
+    gen = lx_task_gen(task_id);
+    for(i = 0u; i < LX_SEM_UNDO_MAX; i++)
+    {
+        if((s_sem_undo[i].used == 0u) || (s_sem_undo[i].pid != task_id))
+        {
+            continue;
+        }
+        if(s_sem_undo[i].gen != gen)
+        {
+            continue;
+        }
+        lx_sem_undo_apply((uint32)s_sem_undo[i].si, (uint32)s_sem_undo[i].snum,
+                          s_sem_undo[i].adj);
+        s_sem_undo[i].used = 0u;
+        s_sem_undo[i].adj  = 0;
+    }
+}
+
 /* ------------------------------------------------------------------
  * syslog(2) —— 内核 dmesg 日志环 / 控制台级别的用户态入口（T11 受限真实现）
  *
@@ -23303,6 +24848,36 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         break;
     case LX_SYS_SYSLOG:
         rc = lx_syslog(p_svc_ctx);
+        break;
+    case LX_SYS_MSGGET:
+        rc = lx_msgget(p_svc_ctx);
+        break;
+    case LX_SYS_MSGCTL:
+        rc = lx_msgctl(p_svc_ctx);
+        break;
+    case LX_SYS_MSGSND:
+        rc = lx_msgsnd(p_svc_ctx);
+        break;
+    case LX_SYS_MSGRCV:
+        rc = lx_msgrcv(p_svc_ctx);
+        break;
+    case LX_SYS_SEMGET:
+        rc = lx_semget(p_svc_ctx);
+        break;
+    case LX_SYS_SEMCTL:
+        rc = lx_semctl(p_svc_ctx);
+        break;
+    case LX_SYS_SEMOP:
+        rc = lx_semop_common(p_svc_ctx, (uint8)LX_TS_NATIVE, 0u);
+        break;
+    case LX_SYS_SEMTIMEDOP:
+        rc = lx_semop_common(p_svc_ctx, (uint8)LX_TS_NATIVE, 1u);
+        break;
+    case LX_SYS_SEMTIMEDOP_TIME64:
+        rc = lx_semop_common(p_svc_ctx, (uint8)LX_TS_W64, 1u);
+        break;
+    case LX_SYS_KCMP:
+        rc = lx_kcmp(p_svc_ctx);
         break;
     case LX_SYS_PERSONALITY:
         rc = lx_personality(p_svc_ctx);
@@ -23756,6 +25331,9 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
 #if (ARKRTOS_USE_LINUX_FORK == 1)
     case LX_SYS_CLONE:
         rc = lx_clone(p_svc_ctx);
+        break;
+    case LX_SYS_CLONE3:
+        rc = lx_clone3(p_svc_ctx);
         break;
     case LX_SYS_WAIT4:
         rc = lx_wait4(p_svc_ctx);
@@ -24425,6 +26003,9 @@ void arkrtos_linux_abi_on_task_exit(int32 task_id)
     /* 任务号会被复用：不清的话新任务第一次 socket 调用就走了重放分支。 */
     lx_sock_ctx_clear(task_id);
 #endif
+    /* T12：SEM_UNDO 要在这个任务真正消失前还回去（Linux 在 exit 里做同一件
+     * 事）；两套等待登记也跟着任务号撤掉。 */
+    lx_sysv_task_exit(task_id);
 
     for(i = 0u; i < (uint32)LX_MAX_CHILD; i++)
     {
@@ -24540,6 +26121,8 @@ void arkrtos_linux_abi_on_task_exit(int32 task_id)
     /* 任务号会被复用：不清的话新任务第一次 socket 调用就走了重放分支。 */
     lx_sock_ctx_clear(task_id);
 #endif
+    /* T12：SEM_UNDO 与两套等待登记（fork 关档也走这条路）。 */
+    lx_sysv_task_exit(task_id);
 #if (ARKRTOS_USE_PAGING_FILEMAP == 1)
     /* 关 fork 档只有槽 0：退出即写回，与开档那条路同一口径。 */
     {
@@ -24723,6 +26306,31 @@ void arkrtos_linux_abi_reset(void)
     for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
     {
         s_mq_wait[i].used = 0u;
+    }
+
+    /* SysV 消息队列 / 信号量 / undo / 等待登记：与 mq 同一口径，换镜像即
+     * 全部作废（队列与信号量是不挂在 fd 上的对象池，序号也一起清）。 */
+    for(i = 0u; i < (uint32)LX_MSQ_MAX; i++)
+    {
+        lx_msq_wipe(i);
+        s_msq[i].seq = 0u;
+    }
+    for(i = 0u; i < (uint32)LX_SEM_MAX; i++)
+    {
+        lx_sem_set_wipe(i);
+        s_sem[i].seq = 0u;
+    }
+    for(i = 0u; i < (uint32)LX_SEM_UNDO_MAX; i++)
+    {
+        s_sem_undo[i].used = 0u;
+        s_sem_undo[i].adj  = 0;
+        s_sem_undo[i].pid  = 0;
+        s_sem_undo[i].gen  = 0u;
+    }
+    for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        s_msq_wait[i].used = 0u;
+        s_sem_wait[i].used = 0u;
     }
 
     s_heap_cur = 0u;

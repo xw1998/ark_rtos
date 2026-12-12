@@ -18205,7 +18205,7 @@ static int32 lx_rt_sigsuspend(void *p_ctx) {
 ### `static int32 lx_clone_thread(void *p_ctx, uint32 flags, unsigned long `
 
 ```c
-static int32 lx_clone_thread(void *p_ctx, uint32 flags, unsigned long child_stack) {
+static int32 lx_clone_thread(void *p_ctx, uint32 flags, unsigned long child_stack, unsigned long ptid, unsigned long ctid, unsigned long tls) {
 ```
 
 **clone(2) 的线程分支：共享地址空间 + 共享进程状态槽**
@@ -18259,10 +18259,10 @@ lx_task_quiesce()：登记归还 + 有界自旋，等到它不再归次核、也
 SVC 的线程在现行 AMP 设计里到不了次核。别把这一档读成「多核
 线程已支持」。
 
-### `static int32 lx_clone(void *p_ctx) {`
+### `static int32 lx_clone_core(void *p_ctx, uint32 flags, unsigned long ch`
 
 ```c
-static int32 lx_clone(void *p_ctx) {
+static int32 lx_clone_core(void *p_ctx, uint32 flags, unsigned long child_stack, unsigned long ptid, unsigned long ctid, unsigned long tls) {
 ```
 
 **clone(2)：只做 fork，不做线程**

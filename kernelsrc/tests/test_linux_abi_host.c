@@ -949,6 +949,41 @@ int32 arkrtos_port_svc_restart(void *p_exc_ctx)
 }
 #endif
 
+#if (ARKRTOS_USE_LINUX_FORK == 1) && (ARKRTOS_USE_LINUX_FUTEX != 1) && \
+    (ARKRTOS_USE_LINUX_SELECT != 1) && (ARKRTOS_USE_LINUX_SOCKET != 1)
+/* ---------------- fork / clone3 的前提桩（T12） ----------------
+ * FORK 档只链接 linux_abi.c：任务表与「真正 fork 一份地址空间」的装载器
+ * 都由用例给。clone 的落点只是 plumb 一个子任务号 + 一个空间号，子进程
+ * 现场由装载器在真机上改；这里断言的是「翻译层把 clone3 的字段摆对了」，
+ * 不是「真 fork 能跑」。 */
+arkrtos_task_t arkrtos_task_table[ARKRTOS_TASK_MAX_NUM];
+
+int32  g_elf_fork_calls;
+int32  g_elf_fork_rc = ARKRTOS_ELF_OK;
+int32  g_elf_fork_child = 2;
+uint32 g_elf_fork_space;
+
+int32 arkrtos_elf_fork(void *p_svc_ctx, int32 *p_child_task,
+                       uint32 *p_child_space)
+{
+    (void)p_svc_ctx;
+    g_elf_fork_calls++;
+    if(g_elf_fork_rc != ARKRTOS_ELF_OK)
+    {
+        return g_elf_fork_rc;
+    }
+    if(p_child_task != 0)
+    {
+        *p_child_task = g_elf_fork_child;
+    }
+    if(p_child_space != 0)
+    {
+        *p_child_space = g_elf_fork_space;
+    }
+    return ARKRTOS_ELF_OK;
+}
+#endif
+
 #if (ARKRTOS_USE_LINUX_SCHED == 1)
 /* ---------------- sched_* 的前提桩 ----------------
  * 本档只链接 linux_abi.c：任务表、就绪队列、内核 deadline 类都由用例给。
@@ -18519,12 +18554,19 @@ static void t_t10(t_ctx *c)
     g_restart_rc = -1;
 #endif
 
-    /* 任务号非法（0）：登记不了，如实 -EAGAIN，不假装睡过 */
+    /* 任务号非法（0）：登记不了，如实 -EAGAIN，不假装睡过。
+     * FORK 档 fd 表是每进程一份：任务号 0 会惰性分到一个空槽、看不到别的
+     * 任务建的队列 fd，于是在更早的 fd 查找处就 -EBADF 了 —— 同样是「没有
+     * 登记、没有假睡」，只是拒绝点更靠前。 */
     arkrtos_current_task_id = 0;
     g_block_calls = 0;
     (void)call5(c, T_NR_MQ_TIMEDRECEIVE, (unsigned long)qfd3,
                 u_ptr(T10_MSG2_OFF), 64UL, 0UL, 0UL);
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    ck_ret(c, -T_EBADF, "T10: 任务号 0 的阻塞收（FORK 档 fd 不可见）→ -EBADF");
+#else
     ck_ret(c, -T_EAGAIN, "T10: 任务号 0 的阻塞收 → -EAGAIN");
+#endif
     (void)call5(c, T_NR_MQ_TIMEDSEND, 99UL, u_ptr(T10_MSG_OFF), 1UL, 0UL, 0UL);
     ck_ret(c, -T_EBADF, "T10: 任务号 0 的坏 fd 发 → -EBADF");
     ck_u((unsigned long)g_block_calls, 0u, "T10: 非法任务号不睡");
@@ -18703,6 +18745,1465 @@ static void t_t11(t_ctx *c)
     g_ring_len = 0u;
     fresh(c);
 }
+/* ================================ T12：SysV IPC / kcmp / clone3 ================================
+ * 号表与实现在 arkrtos_linux_abi.c 的「T12」段。这里断言的是翻译层自己的
+ * 边界（编号编码、容量上限、errno、结构体布局、阻塞登记），不是「Linux 上
+ * 真程序能不能跑」—— 那件事由 QEMU 档的 ELF 用例回答。 */
+#define T_NR_MSGGET          (186u)
+#define T_NR_MSGCTL          (187u)
+#define T_NR_MSGRCV          (188u)
+#define T_NR_MSGSND          (189u)
+#define T_NR_SEMGET          (190u)
+#define T_NR_SEMCTL          (191u)
+#define T_NR_SEMTIMEDOP      (192u)
+#define T_NR_SEMOP           (193u)
+#define T_NR_KCMP            (272u)
+#define T_NR_SEMTIMEDOP64    (420u)
+#define T_NR_CLONE3          (435u)
+
+#define T_IPC_CREAT          (01000u)
+#define T_IPC_EXCL           (02000u)
+#define T_IPC_NOWAIT         (04000u)
+#define T_MSG_NOERROR        (010000u)
+#define T_MSG_EXCEPT         (020000u)
+#define T_MSG_COPY           (040000u)
+#define T_IPC_RMID           (0u)
+#define T_IPC_SET            (1u)
+#define T_IPC_STAT           (2u)
+#define T_SEM_GETPID         (11u)
+#define T_SEM_GETVAL         (12u)
+#define T_SEM_GETALL         (13u)
+#define T_SEM_GETNCNT        (14u)
+#define T_SEM_GETZCNT        (15u)
+#define T_SEM_SETVAL         (16u)
+#define T_SEM_SETALL         (17u)
+#define T_SEM_UNDO           (0x10u)
+#define T_ENOMSG             (42)
+#define T_KCMP_FILE          (0u)
+#define T_KCMP_FILES         (1u)
+
+#define T12_MSG_OFF          (0x3A80u)   /* struct msgbuf（long 头 + 64 字节正文） */
+#define T12_BUF_OFF          (0x3B00u)   /* 收消息落到这里（128 字节） */
+#define T12_SOPS_OFF         (0x3C00u)   /* struct sembuf 数组（6 字节一条） */
+#define T12_DS_OFF           (0x3D00u)   /* msqid_ds / semid_ds（128 字节） */
+#define T12_TS_OFF           (0x3E00u)   /* 原生 timespec */
+#define T12_TS64_OFF         (0x3E20u)   /* time64 timespec（两个 8 字节字段） */
+#define T12_SEMV_OFF         (0x3E40u)   /* unsigned short 信号量值数组 */
+#define T12_CLONE3_OFF       (0x3F00u)   /* struct clone_args（88 字节） */
+
+/* msqid_ds / semid_ds 里的偏移跟着目标 ABI 走（linuxabi64 档也要对得上）。 */
+#define T12_PERM_BYTES       ((T_ABI_ILP32 == 1) ? 32u : 40u)
+#define T12_TIME_BYTES       ((T_ABI_ILP32 == 1) ? 4u : 8u)
+#define T12_DS_CBYTES        (T12_PERM_BYTES + (3u * T12_TIME_BYTES))
+#define T12_DS_QNUM          (T12_DS_CBYTES + (uint32)T_LXLONG)
+#define T12_DS_QBYTES        (T12_DS_QNUM + (uint32)T_LXLONG)
+#define T12_SD_NSEMS         (T12_PERM_BYTES + (2u * T12_TIME_BYTES))
+
+static void t12_put16(uint32 off, uint32 v)
+{
+    g_user[off]      = (uint8)(v & 0xFFu);
+    g_user[off + 1u] = (uint8)((v >> 8) & 0xFFu);
+}
+
+static uint32 t12_get16(uint32 off)
+{
+    return (uint32)g_user[off] | ((uint32)g_user[off + 1u] << 8);
+}
+
+/* struct msgbuf：先是目标 ABI 的 long mtype，紧跟正文。 */
+static void t12_msg(uint32 off, uint32 type, const char *s, uint32 n)
+{
+    t10_wlong(off, (unsigned long long)type);
+    if(n != 0u)
+    {
+        memcpy(&g_user[off + (uint32)T_LXLONG], s, n);
+    }
+}
+
+/* struct sembuf：u16 sem_num + i16 sem_op + i16 sem_flg，共 6 字节。 */
+static void t12_sembuf(uint32 off, uint32 idx, uint32 num, int32 op, uint32 flg)
+{
+    uint32 b = off + (idx * 6u);
+
+    t12_put16(b, num);
+    t12_put16(b + 2u, (uint32)(uint16)(int16)op);
+    t12_put16(b + 4u, flg);
+}
+
+static void t_t12(t_ctx *c)
+{
+    int32  q1;
+    int32  q2;
+    int32  sid;
+    uint32 fds[2];
+    int32  d;
+    uint32 i;
+
+    /* ================= SysV 消息队列 ================= */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+
+    (void)call(c, T_NR_MSGGET, 0x1234UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "T12: msgget 无 CREAT 且无此 key -> ENOENT");
+    (void)call(c, T_NR_MSGGET, 0x1234UL,
+               (unsigned long)(T_IPC_CREAT | 0600u), 0UL, 0UL);
+    q1 = (int32)c->ret;
+    ck(q1 > 0, "T12: msgget 建队列给正 id");
+    (void)call(c, T_NR_MSGGET, 0x1234UL, (unsigned long)T_IPC_CREAT, 0UL, 0UL);
+    ck_ret(c, q1, "T12: 同 key 再取回同一个 id");
+    (void)call(c, T_NR_MSGGET, 0x1234UL,
+               (unsigned long)(T_IPC_CREAT | T_IPC_EXCL), 0UL, 0UL);
+    ck_ret(c, -T_EEXIST, "T12: CREAT|EXCL 已存在 -> EEXIST");
+    (void)call(c, T_NR_MSGGET, 0UL,
+               (unsigned long)(T_IPC_CREAT | 0600u), 0UL, 0UL);
+    q2 = (int32)c->ret;
+    ck(q2 > 0, "T12: IPC_PRIVATE 建一条");
+    ck(q2 != q1, "T12: IPC_PRIVATE 的 id 与具名队列不同");
+
+    /* 4 条上限：还剩 2 格，建满第 4 条后第 5 条 ENOSPC */
+    (void)call(c, T_NR_MSGGET, 0x2222UL, (unsigned long)T_IPC_CREAT, 0UL, 0UL);
+    (void)call(c, T_NR_MSGGET, 0x3333UL, (unsigned long)T_IPC_CREAT, 0UL, 0UL);
+    (void)call(c, T_NR_MSGGET, 0x4444UL, (unsigned long)T_IPC_CREAT, 0UL, 0UL);
+    ck_ret(c, -T_ENOSPC, "T12: 第 5 条队列 -> ENOSPC");
+    (void)call(c, T_NR_MSGCTL, (unsigned long)q2, (unsigned long)T_IPC_RMID, 0UL, 0UL);
+    (void)call(c, T_NR_MSGGET, 0x2222UL, 0UL, 0UL, 0UL);
+    q2 = (int32)c->ret;
+    (void)call(c, T_NR_MSGCTL, (unsigned long)q2, (unsigned long)T_IPC_RMID, 0UL, 0UL);
+    (void)call(c, T_NR_MSGGET, 0x3333UL, 0UL, 0UL, 0UL);
+    q2 = (int32)c->ret;
+    (void)call(c, T_NR_MSGCTL, (unsigned long)q2, (unsigned long)T_IPC_RMID, 0UL, 0UL);
+
+    /* 发送 A(type1,"a") B(type2,"bb") C(type1,"c") */
+    t12_msg(T12_MSG_OFF, 1u, "a", 1u);
+    (void)call(c, T_NR_MSGSND, (unsigned long)q1, u_ptr(T12_MSG_OFF), 1UL, 0UL);
+    ck_ret(c, 0, "T12: msgsnd 第一条回 0");
+    t12_msg(T12_MSG_OFF, 2u, "bb", 2u);
+    (void)call(c, T_NR_MSGSND, (unsigned long)q1, u_ptr(T12_MSG_OFF), 2UL, 0UL);
+    ck_ret(c, 0, "T12: msgsnd 第二条回 0");
+    t12_msg(T12_MSG_OFF, 1u, "c", 1u);
+    (void)call(c, T_NR_MSGSND, (unsigned long)q1, u_ptr(T12_MSG_OFF), 1UL, 0UL);
+    ck_ret(c, 0, "T12: msgsnd 第三条回 0");
+
+    /* msgtyp 选型：0 = 第一条；正 = 该类型；负 = ≤|t| 最小类型 */
+    (void)call5(c, T_NR_MSGRCV, (unsigned long)q1, u_ptr(T12_BUF_OFF),
+               64UL, 0UL, 0UL);
+    ck_ret(c, 1, "T12: msgrcv typ0 收第一条 1 字节");
+    ck_u((uint32)t10_rlong(T12_BUF_OFF), 1u, "T12: typ0 收的是 type1");
+    ck_u((uint32)g_user[T12_BUF_OFF + (uint32)T_LXLONG], (uint32)'a',
+         "T12: typ0 收的是 A");
+    (void)call5(c, T_NR_MSGRCV, (unsigned long)q1, u_ptr(T12_BUF_OFF),
+               64UL, 2UL, 0UL);
+    ck_ret(c, 2, "T12: msgrcv typ=2 收 B 两字节");
+    ck_u((uint32)t10_rlong(T12_BUF_OFF), 2u, "T12: type 回填 2");
+    (void)call5(c, T_NR_MSGRCV, (unsigned long)q1, u_ptr(T12_BUF_OFF),
+               64UL, (unsigned long)(uint32)(int32)-2, 0UL);
+    ck_ret(c, 1, "T12: msgrcv typ=-2 收 ≤2 里最小的 type1");
+    ck_u((uint32)g_user[T12_BUF_OFF + (uint32)T_LXLONG], (uint32)'c',
+         "T12: typ=-2 收到 C");
+
+    /* MSG_EXCEPT：跳过 type1，取第一条非 1 */
+    t12_msg(T12_MSG_OFF, 1u, "x", 1u);
+    (void)call(c, T_NR_MSGSND, (unsigned long)q1, u_ptr(T12_MSG_OFF), 1UL, 0UL);
+    t12_msg(T12_MSG_OFF, 3u, "yyy", 3u);
+    (void)call(c, T_NR_MSGSND, (unsigned long)q1, u_ptr(T12_MSG_OFF), 3UL, 0UL);
+    (void)call5(c, T_NR_MSGRCV, (unsigned long)q1, u_ptr(T12_BUF_OFF),
+               64UL, 1UL, (unsigned long)T_MSG_EXCEPT);
+    ck_ret(c, 3, "T12: EXCEPT 跳过 type1 收 type3");
+    ck_u((uint32)t10_rlong(T12_BUF_OFF), 3u, "T12: EXCEPT 收回 type3");
+    (void)call5(c, T_NR_MSGRCV, (unsigned long)q1, u_ptr(T12_BUF_OFF),
+               64UL, 1UL, 0UL);
+    ck_ret(c, 1, "T12: 余下 type1 正常收");
+    (void)call5(c, T_NR_MSGRCV, (unsigned long)q1, u_ptr(T12_BUF_OFF),
+               64UL, 0UL, (unsigned long)T_IPC_NOWAIT);
+    ck_ret(c, -T_ENOMSG, "T12: 空队列 NOWAIT -> ENOMSG");
+
+    /* MSG_NOERROR 截断 / E2BIG 不截断 */
+    t12_msg(T12_MSG_OFF, 5u, "hello", 5u);
+    (void)call(c, T_NR_MSGSND, (unsigned long)q1, u_ptr(T12_MSG_OFF), 5UL, 0UL);
+    (void)call5(c, T_NR_MSGRCV, (unsigned long)q1, u_ptr(T12_BUF_OFF),
+               2UL, 0UL, (unsigned long)T_MSG_NOERROR);
+    ck_ret(c, 2, "T12: NOERROR 截到 2 字节");
+    ck_u((uint32)g_user[T12_BUF_OFF + (uint32)T_LXLONG], (uint32)'h',
+         "T12: 截断后正文是 h");
+    ck_u((uint32)g_user[T12_BUF_OFF + (uint32)T_LXLONG + 1u], (uint32)'e',
+         "T12: 截断后第二个字节 e");
+    t12_msg(T12_MSG_OFF, 5u, "hello", 5u);
+    (void)call(c, T_NR_MSGSND, (unsigned long)q1, u_ptr(T12_MSG_OFF), 5UL, 0UL);
+    (void)call5(c, T_NR_MSGRCV, (unsigned long)q1, u_ptr(T12_BUF_OFF),
+               2UL, 0UL, 0UL);
+    ck_ret(c, -T_E2BIG, "T12: 不给 NOERROR 且装不下 -> E2BIG");
+    (void)call5(c, T_NR_MSGRCV, (unsigned long)q1, u_ptr(T12_BUF_OFF),
+               5UL, 0UL, 0UL);
+    ck_ret(c, 5, "T12: E2BIG 后消息没被吃掉，完整收出 5 字节");
+
+    /* 参数错误面 */
+    t12_msg(T12_MSG_OFF, 0u, "z", 1u);
+    (void)call(c, T_NR_MSGSND, (unsigned long)q1, u_ptr(T12_MSG_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T12: msgsnd type=0 -> EINVAL");
+    t12_msg(T12_MSG_OFF, 1u, "z", 1u);
+    (void)call(c, T_NR_MSGSND, (unsigned long)q1, u_ptr(T12_MSG_OFF), 65UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T12: msgsnd 超过 64 字节 -> EINVAL");
+    (void)call(c, T_NR_MSGSND, (unsigned long)q1, 0UL, 1UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T12: msgsnd msgp=NULL -> EFAULT");
+    (void)call5(c, T_NR_MSGRCV, (unsigned long)q1, u_ptr(T12_BUF_OFF),
+               64UL, 0UL, (unsigned long)T_MSG_COPY);
+    ck_ret(c, -T_EINVAL, "T12: MSG_COPY 未实现如实 -> EINVAL");
+    (void)call5(c, T_NR_MSGRCV, (unsigned long)q1, 0UL, 64UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T12: msgrcv msgp=NULL -> EFAULT");
+    (void)call(c, T_NR_MSGSND, 999999UL, u_ptr(T12_MSG_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T12: 不认识的 msqid -> EINVAL");
+
+    /* IPC_STAT 布局：key@0，cbytes/qnum/qbytes 依次在 perm + 3*time 之后 */
+    t12_msg(T12_MSG_OFF, 1u, "z", 1u);
+    (void)call(c, T_NR_MSGSND, (unsigned long)q1, u_ptr(T12_MSG_OFF), 1UL, 0UL);
+    ck_ret(c, 0, "T12: STAT 前留一条 1 字节消息");
+    (void)call(c, T_NR_MSGCTL, (unsigned long)q1, (unsigned long)T_IPC_STAT,
+               u_ptr(T12_DS_OFF), 0UL);
+    ck_ret(c, 0, "T12: msgctl IPC_STAT 回 0");
+    ck_u(u_get32(T12_DS_OFF), 0x1234u, "T12: ds.perm.key 回 0x1234");
+    ck_u(u_get32(T12_DS_OFF + T12_DS_CBYTES), 1u, "T12: ds.__msg_cbytes=1");
+    ck_u(u_get32(T12_DS_OFF + T12_DS_QNUM), 1u, "T12: ds.msg_qnum=1");
+    ck_u(u_get32(T12_DS_OFF + T12_DS_QBYTES), 512u, "T12: ds.msg_qbytes=512");
+
+    /* IPC_SET 只认 mode 与 qbytes：把容量压到 8 字节 */
+    for(i = 0u; i < 128u; i++)
+    {
+        g_user[T12_DS_OFF + i] = 0u;
+    }
+    t12_put16(T12_DS_OFF + 20u, 0600u);
+    t10_wlong(T12_DS_OFF + T12_DS_QBYTES, 8ull);
+    (void)call(c, T_NR_MSGCTL, (unsigned long)q1, (unsigned long)T_IPC_SET,
+               u_ptr(T12_DS_OFF), 0UL);
+    ck_ret(c, 0, "T12: msgctl IPC_SET 回 0");
+    (void)call(c, T_NR_MSGCTL, (unsigned long)q1, (unsigned long)T_IPC_STAT,
+               u_ptr(T12_DS_OFF), 0UL);
+    ck_u(u_get32(T12_DS_OFF + T12_DS_QBYTES), 8u, "T12: qbytes 已调到 8");
+    t12_msg(T12_MSG_OFF, 1u, "12345678", 8u);
+    (void)call(c, T_NR_MSGSND, (unsigned long)q1, u_ptr(T12_MSG_OFF), 8UL,
+               (unsigned long)T_IPC_NOWAIT);
+    ck_ret(c, -T_EAGAIN, "T12: 1+8 超 qbytes=8 NOWAIT -> EAGAIN");
+    t10_wlong(T12_DS_OFF + T12_DS_QBYTES, 0ull);
+    (void)call(c, T_NR_MSGCTL, (unsigned long)q1, (unsigned long)T_IPC_SET,
+               u_ptr(T12_DS_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "T12: IPC_SET qbytes=0 -> EINVAL");
+    (void)call(c, T_NR_MSGCTL, (unsigned long)q1, (unsigned long)T_IPC_STAT, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T12: IPC_STAT buf=NULL -> EFAULT");
+    (void)call(c, T_NR_MSGCTL, (unsigned long)q1, 99UL, u_ptr(T12_DS_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "T12: msgctl 未知 cmd -> EINVAL");
+
+    /* 阻塞：队列空收 / 队列满发（两种端口档各一条读数） */
+    (void)call5(c, T_NR_MSGRCV, (unsigned long)q1, u_ptr(T12_BUF_OFF),
+               64UL, 0UL, 0UL);          /* 先清空那条 1 字节 */
+    g_block_calls = 0;
+#if !defined(ARKRTOS_HOST_NO_PORT_RESTART)
+    (void)call5(c, T_NR_MSGRCV, (unsigned long)q1, u_ptr(T12_BUF_OFF),
+               64UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T12: 空队列收阻塞（本档无重放）-> ENOSYS");
+    ck_u((unsigned long)g_block_calls, 0u, "T12: 无重放时不睡");
+#else
+    g_restart_rc = 0;
+    (void)call5(c, T_NR_MSGRCV, (unsigned long)q1, u_ptr(T12_BUF_OFF),
+               64UL, 0UL, 0UL);
+    ck_pending(c, "T12: 空队列收登记等待");
+    ck_u((unsigned long)g_block_calls, 1u, "T12: 登记后睡一次");
+    ck_u((unsigned long)g_block_ms, 100u, "T12: 睡一个 100ms 时间片");
+    g_restart_rc = -1;
+#endif
+    /* 满队发：qbytes 现在是 8，塞 8 字节已满，再发 1 字节走阻塞 */
+    t12_msg(T12_MSG_OFF, 1u, "12345678", 8u);
+    (void)call(c, T_NR_MSGSND, (unsigned long)q1, u_ptr(T12_MSG_OFF), 8UL, 0UL);
+    ck_ret(c, 0, "T12: 塞满 qbytes=8 的队列");
+    g_block_calls = 0;
+    t12_msg(T12_MSG_OFF, 1u, "q", 1u);
+#if !defined(ARKRTOS_HOST_NO_PORT_RESTART)
+    (void)call(c, T_NR_MSGSND, (unsigned long)q1, u_ptr(T12_MSG_OFF), 1UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T12: 满队列发阻塞（本档无重放）-> ENOSYS");
+#else
+    g_restart_rc = 0;
+    (void)call(c, T_NR_MSGSND, (unsigned long)q1, u_ptr(T12_MSG_OFF), 1UL, 0UL);
+    ck_pending(c, "T12: 满队列发登记等待");
+    g_restart_rc = -1;
+#endif
+
+    /* RMID：老 id 立刻不认，同 key 重建换新序号 */
+    (void)call(c, T_NR_MSGCTL, (unsigned long)q1, (unsigned long)T_IPC_RMID, 0UL, 0UL);
+    ck_ret(c, 0, "T12: IPC_RMID 回 0");
+    (void)call(c, T_NR_MSGCTL, (unsigned long)q1, (unsigned long)T_IPC_STAT,
+               u_ptr(T12_DS_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "T12: RMID 后老 id 的 msgctl -> EINVAL");
+    (void)call(c, T_NR_MSGSND, (unsigned long)q1, u_ptr(T12_MSG_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T12: RMID 后老 id 的 msgsnd -> EINVAL");
+    (void)call(c, T_NR_MSGGET, 0x1234UL, (unsigned long)T_IPC_CREAT, 0UL, 0UL);
+    q2 = (int32)c->ret;
+    ck(q2 > 0, "T12: 同 key 重建");
+    ck(q2 != q1, "T12: 重建后序号变了，id 不撞老号");
+    (void)call(c, T_NR_MSGCTL, (unsigned long)q2, (unsigned long)T_IPC_RMID, 0UL, 0UL);
+
+    /* ================= SysV 信号量 ================= */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+
+    (void)call(c, T_NR_SEMGET, 0x51UL, 3UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "T12: semget 无 CREAT 且无此 key -> ENOENT");
+    (void)call(c, T_NR_SEMGET, 0x51UL, 3UL,
+               (unsigned long)(T_IPC_CREAT | 0600u), 0UL);
+    sid = (int32)c->ret;
+    ck(sid > 0, "T12: semget 建集给正 id");
+    (void)call(c, T_NR_SEMGET, 0x51UL, 2UL, (unsigned long)T_IPC_CREAT, 0UL);
+    ck_ret(c, sid, "T12: 同 key 少要几个也取回同一个集");
+    (void)call(c, T_NR_SEMGET, 0x51UL, 4UL, (unsigned long)T_IPC_CREAT, 0UL);
+    ck_ret(c, -T_EINVAL, "T12: 同 key 多要 nsems -> EINVAL");
+    (void)call(c, T_NR_SEMGET, 0x51UL, 3UL,
+               (unsigned long)(T_IPC_CREAT | T_IPC_EXCL), 0UL);
+    ck_ret(c, -T_EEXIST, "T12: CREAT|EXCL 已存在 -> EEXIST");
+    (void)call(c, T_NR_SEMGET, 0UL, 17UL, (unsigned long)T_IPC_CREAT, 0UL);
+    ck_ret(c, -T_EINVAL, "T12: nsems>16 -> EINVAL");
+
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_GETVAL, 0UL);
+    ck_ret(c, 0, "T12: semctl GETVAL 初值 0");
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_SETVAL, 1UL);
+    ck_ret(c, 0, "T12: SETVAL 1 回 0");
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_GETVAL, 0UL);
+    ck_ret(c, 1, "T12: GETVAL 读回 1");
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_GETPID, 0UL);
+    ck_ret(c, 7, "T12: GETPID 是最近一次操作的 7 号任务");
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_SETVAL, 32768UL);
+    ck_ret(c, -T_ERANGE, "T12: SETVAL 32768 -> ERANGE");
+
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_GETALL, u_ptr(T12_SEMV_OFF));
+    ck_ret(c, 0, "T12: GETALL 回 0");
+    ck_u(t12_get16(T12_SEMV_OFF + 0u), 1u, "T12: GETALL[0]=1");
+    ck_u(t12_get16(T12_SEMV_OFF + 2u), 0u, "T12: GETALL[1]=0");
+    t12_put16(T12_SEMV_OFF + 0u, 3u);
+    t12_put16(T12_SEMV_OFF + 2u, 4u);
+    t12_put16(T12_SEMV_OFF + 4u, 5u);
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_SETALL, u_ptr(T12_SEMV_OFF));
+    ck_ret(c, 0, "T12: SETALL 回 0");
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 2UL,
+               (unsigned long)T_SEM_GETVAL, 0UL);
+    ck_ret(c, 5, "T12: SETALL 后 [2]=5");
+    t12_put16(T12_SEMV_OFF + 0u, 1u);
+    t12_put16(T12_SEMV_OFF + 2u, 32768u);
+    t12_put16(T12_SEMV_OFF + 4u, 1u);
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_SETALL, u_ptr(T12_SEMV_OFF));
+    ck_ret(c, -T_ERANGE, "T12: SETALL 有值越界 -> ERANGE");
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_GETVAL, 0UL);
+    ck_ret(c, 3, "T12: ERANGE 的 SETALL 一个都没改");
+
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_GETNCNT, 0UL);
+    ck_ret(c, 0, "T12: GETNCNT 初值 0");
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_GETZCNT, 0UL);
+    ck_ret(c, 0, "T12: GETZCNT 初值 0");
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 9UL,
+               (unsigned long)T_SEM_GETVAL, 0UL);
+    ck_ret(c, -T_EINVAL, "T12: 越界 semnum -> EINVAL");
+
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_IPC_STAT, u_ptr(T12_DS_OFF));
+    ck_ret(c, 0, "T12: semctl IPC_STAT 回 0");
+    ck_u(u_get32(T12_DS_OFF), 0x51u, "T12: semid_ds.perm.key=0x51");
+    ck_u(u_get32(T12_DS_OFF + T12_SD_NSEMS), 3u, "T12: semid_ds.sem_nsems=3");
+    for(i = 0u; i < 64u; i++)
+    {
+        g_user[T12_DS_OFF + i] = 0u;
+    }
+    t12_put16(T12_DS_OFF + 20u, 0644u);
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_IPC_SET, u_ptr(T12_DS_OFF));
+    ck_ret(c, 0, "T12: semctl IPC_SET 回 0");
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_IPC_STAT, u_ptr(T12_DS_OFF));
+    ck_u(u_get32(T12_DS_OFF + 20u) & 0xFFFFu, 0644u, "T12: mode 已设为 0644");
+
+    /* semop：加减 / 原子性 / 范围 / 零值语义 */
+    (void)call(c, T_NR_SEMOP, 0UL, 0UL, 1UL, 0UL);   /* id 0 */
+    ck_ret(c, -T_EINVAL, "T12: semop 坏 id -> EINVAL");
+
+    t12_put16(T12_SEMV_OFF + 0u, 0u);
+    t12_put16(T12_SEMV_OFF + 2u, 0u);
+    t12_put16(T12_SEMV_OFF + 4u, 0u);
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_SETALL, u_ptr(T12_SEMV_OFF));
+
+    t12_sembuf(T12_SOPS_OFF, 0u, 0u, 1, 0u);
+    (void)call(c, T_NR_SEMOP, (unsigned long)sid, u_ptr(T12_SOPS_OFF), 1UL, 0UL);
+    ck_ret(c, 0, "T12: semop +1 回 0");
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_GETVAL, 0UL);
+    ck_ret(c, 1, "T12: sem0 已是 1");
+    t12_sembuf(T12_SOPS_OFF, 0u, 0u, -1, 0u);
+    (void)call(c, T_NR_SEMOP, (unsigned long)sid, u_ptr(T12_SOPS_OFF), 1UL, 0UL);
+    ck_ret(c, 0, "T12: semop -1 回 0");
+    t12_sembuf(T12_SOPS_OFF, 0u, 0u, -1, (unsigned long)T_IPC_NOWAIT);
+    (void)call(c, T_NR_SEMOP, (unsigned long)sid, u_ptr(T12_SOPS_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T12: 值 0 再 -1 NOWAIT -> EAGAIN");
+    t12_sembuf(T12_SOPS_OFF, 0u, 0u, 0, (unsigned long)T_IPC_NOWAIT);
+    (void)call(c, T_NR_SEMOP, (unsigned long)sid, u_ptr(T12_SOPS_OFF), 1UL, 0UL);
+    ck_ret(c, 0, "T12: 值 0 时 op==0 立即成功");
+
+    /* 原子性：第二条不满足则整条 EAGAIN，第一条也不生效 */
+    t12_put16(T12_SEMV_OFF + 0u, 1u);
+    t12_put16(T12_SEMV_OFF + 2u, 0u);
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_SETALL, u_ptr(T12_SEMV_OFF));
+    t12_sembuf(T12_SOPS_OFF, 0u, 0u, -1, (unsigned long)T_IPC_NOWAIT);
+    t12_sembuf(T12_SOPS_OFF, 1u, 1u, -1, (unsigned long)T_IPC_NOWAIT);
+    (void)call(c, T_NR_SEMOP, (unsigned long)sid, u_ptr(T12_SOPS_OFF), 2UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T12: 多 op 有一条不满足 -> EAGAIN");
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_GETVAL, 0UL);
+    ck_ret(c, 1, "T12: 原子性：sem0 没被减");
+
+    /* 上限 32767 */
+    t12_put16(T12_SEMV_OFF + 0u, 32766u);
+    t12_put16(T12_SEMV_OFF + 2u, 0u);
+    t12_put16(T12_SEMV_OFF + 4u, 0u);
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_SETALL, u_ptr(T12_SEMV_OFF));
+    t12_sembuf(T12_SOPS_OFF, 0u, 0u, 1, 0u);
+    (void)call(c, T_NR_SEMOP, (unsigned long)sid, u_ptr(T12_SOPS_OFF), 1UL, 0UL);
+    ck_ret(c, 0, "T12: +1 到 32767 成功");
+    (void)call(c, T_NR_SEMOP, (unsigned long)sid, u_ptr(T12_SOPS_OFF), 1UL, 0UL);
+    ck_ret(c, -T_ERANGE, "T12: 再加就超 32767 -> ERANGE");
+
+    /* 参数面 */
+    (void)call(c, T_NR_SEMOP, (unsigned long)sid, u_ptr(T12_SOPS_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T12: nops=0 -> EINVAL");
+    (void)call(c, T_NR_SEMOP, (unsigned long)sid, 0UL, 1UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T12: sops=NULL -> EFAULT");
+    (void)call(c, T_NR_SEMOP, (unsigned long)sid, u_ptr(T12_SOPS_OFF), 33UL, 0UL);
+    ck_ret(c, -T_E2BIG, "T12: nops=33 -> E2BIG");
+    t12_sembuf(T12_SOPS_OFF, 0u, 16u, 1, 0u);
+    (void)call(c, T_NR_SEMOP, (unsigned long)sid, u_ptr(T12_SOPS_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T12: op 里 semnum 越界 -> EINVAL");
+    t12_sembuf(T12_SOPS_OFF, 0u, 0u, 1, 0x40u);
+    (void)call(c, T_NR_SEMOP, (unsigned long)sid, u_ptr(T12_SOPS_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T12: 未知 sem_flg 位 -> EINVAL");
+
+    /* SEM_UNDO：欠账在任务退出时还回去 */
+    t12_put16(T12_SEMV_OFF + 0u, 1u);
+    t12_put16(T12_SEMV_OFF + 2u, 0u);
+    t12_put16(T12_SEMV_OFF + 4u, 0u);
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_SETALL, u_ptr(T12_SEMV_OFF));
+    t12_sembuf(T12_SOPS_OFF, 0u, 0u, -1,
+               (unsigned long)(T_IPC_NOWAIT | T_SEM_UNDO));
+    (void)call(c, T_NR_SEMOP, (unsigned long)sid, u_ptr(T12_SOPS_OFF), 1UL, 0UL);
+    ck_ret(c, 0, "T12: SEM_UNDO 的 -1 成功");
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_GETVAL, 0UL);
+    ck_ret(c, 0, "T12: 值已减到 0");
+    arkrtos_linux_abi_on_task_exit(7);
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_GETVAL, 0UL);
+    ck_ret(c, 1, "T12: 任务退出把 SEM_UNDO 还回去（值回 1）");
+
+    /* semtimedop：过期绝对时刻立即 EAGAIN；负秒 EINVAL；远期走等待 */
+    t12_put16(T12_SEMV_OFF + 0u, 0u);
+    t12_put16(T12_SEMV_OFF + 2u, 0u);
+    t12_put16(T12_SEMV_OFF + 4u, 0u);
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_SETALL, u_ptr(T12_SEMV_OFF));
+    t12_sembuf(T12_SOPS_OFF, 0u, 0u, -1, 0u);
+    g_block_calls = 0;
+    t10_ts(T12_TS_OFF, 0, 0);
+    (void)call(c, T_NR_SEMTIMEDOP, (unsigned long)sid, u_ptr(T12_SOPS_OFF),
+               1UL, u_ptr(T12_TS_OFF));
+    ck_ret(c, -T_EAGAIN, "T12: semtimedop 过期时刻立即 -> EAGAIN");
+    ck_u((unsigned long)g_block_calls, 0u, "T12: 过期超时不登记");
+    t10_ts(T12_TS_OFF, -1, 0);
+    (void)call(c, T_NR_SEMTIMEDOP, (unsigned long)sid, u_ptr(T12_SOPS_OFF),
+               1UL, u_ptr(T12_TS_OFF));
+    ck_ret(c, -T_EINVAL, "T12: semtimedop 负秒 -> EINVAL");
+    (void)call(c, T_NR_SEMTIMEDOP, (unsigned long)sid, u_ptr(T12_SOPS_OFF),
+               1UL, U_BASE - 8UL);
+    ck_ret(c, -T_EFAULT, "T12: semtimedop timeout 坏指针 -> EFAULT");
+    t10_ts(T12_TS_OFF, 5000000, 0);
+    g_block_calls = 0;
+#if !defined(ARKRTOS_HOST_NO_PORT_RESTART)
+    (void)call(c, T_NR_SEMTIMEDOP, (unsigned long)sid, u_ptr(T12_SOPS_OFF),
+               1UL, u_ptr(T12_TS_OFF));
+    ck_ret(c, -T_ENOSYS, "T12: semtimedop 远期（本档无重放）-> ENOSYS");
+#else
+    g_restart_rc = 0;
+    (void)call(c, T_NR_SEMTIMEDOP, (unsigned long)sid, u_ptr(T12_SOPS_OFF),
+               1UL, u_ptr(T12_TS_OFF));
+    ck_pending(c, "T12: semtimedop 远期登记等待");
+    ck_u((unsigned long)g_block_calls, 1u, "T12: semtimedop 睡一次");
+    g_restart_rc = -1;
+#endif
+    /* semtimedop_time64：time64 布局走同一条路。换 sem1 来测，避免被上一条
+     * 「远期阻塞」留下的登记当成重放（那会读到那个远期截止时刻）。 */
+    t12_sembuf(T12_SOPS_OFF, 0u, 1u, -1, 0u);
+    t10_ts64(T12_TS64_OFF, 0ull, 0ull);
+    (void)call(c, T_NR_SEMTIMEDOP64, (unsigned long)sid, u_ptr(T12_SOPS_OFF),
+               1UL, u_ptr(T12_TS64_OFF));
+    ck_ret(c, -T_EAGAIN, "T12: semtimedop_time64 过期 -> EAGAIN");
+
+    /* IPC_RMID 之后 id 作废 */
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_IPC_RMID, 0UL);
+    ck_ret(c, 0, "T12: semctl IPC_RMID 回 0");
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_GETVAL, 0UL);
+    ck_ret(c, -T_EINVAL, "T12: RMID 后老 semid -> EINVAL");
+    (void)call(c, T_NR_SEMOP, (unsigned long)sid, u_ptr(T12_SOPS_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T12: RMID 后老 semid 的 semop -> EINVAL");
+
+    /* ================= kcmp ================= */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    u_get(T_DATA_OFF, fds, 8u);
+    (void)call(c, T_NR_DUP, (unsigned long)fds[1], 0UL, 0UL, 0UL);
+    d = (int32)c->ret;
+    ck(d >= 3, "T12: dup 写端拿到新 fd");
+
+    (void)call5(c, T_NR_KCMP, 0UL, 0UL, (unsigned long)T_KCMP_FILE,
+                (unsigned long)fds[1], (unsigned long)d);
+    ck_ret(c, 0, "T12: kcmp FILE dup 出的两个 fd 同 ofd -> 0");
+    (void)call5(c, T_NR_KCMP, 7UL, 7UL, (unsigned long)T_KCMP_FILE,
+                (unsigned long)fds[0], (unsigned long)fds[1]);
+    ck_ret(c, 1, "T12: kcmp FILE 读写端 ofd 不同 -> 1");
+    (void)call5(c, T_NR_KCMP, 0UL, 0UL, (unsigned long)T_KCMP_FILE,
+                99UL, (unsigned long)d);
+    ck_ret(c, -T_EBADF, "T12: kcmp FILE 坏 fd -> EBADF");
+    (void)call5(c, T_NR_KCMP, 2UL, 7UL, (unsigned long)T_KCMP_FILE,
+                (unsigned long)fds[1], (unsigned long)d);
+    ck_ret(c, -T_EPERM, "T12: 比别人的 fd -> EPERM");
+    (void)call5(c, T_NR_KCMP, 9999UL, 0UL, (unsigned long)T_KCMP_FILES, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T12: pid 越界 -> ESRCH");
+    (void)call5(c, T_NR_KCMP, 0UL, 0UL, (unsigned long)T_KCMP_FILES, 0UL, 0UL);
+    ck_ret(c, 0, "T12: kcmp FILES 自己与自己 -> 0");
+    (void)call5(c, T_NR_KCMP, 0UL, 0UL, 99UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T12: 未知 kcmp type -> EINVAL");
+    (void)call(c, T_NR_CLOSE, (unsigned long)d, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[1], 0UL, 0UL, 0UL);
+
+    /* ================= clone3（仅 FORK 档编入） ================= */
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+    g_elf_fork_calls = 0;
+    g_elf_fork_rc    = ARKRTOS_ELF_OK;
+    g_elf_fork_child = 2;
+
+    for(i = 0u; i < 88u; i++)
+    {
+        g_user[T12_CLONE3_OFF + i] = 0u;
+    }
+    (void)call(c, T_NR_CLONE3, 0UL, 64UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T12: clone3 args=NULL -> EFAULT");
+    (void)call(c, T_NR_CLONE3, u_ptr(T12_CLONE3_OFF), 32UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T12: clone3 size<64 -> EINVAL");
+
+    /* 正常 fork 形态：flags=0 / exit_signal=SIGCHLD(17) */
+    u_put64(T12_CLONE3_OFF + 32u, 17ull);
+    (void)call(c, T_NR_CLONE3, u_ptr(T12_CLONE3_OFF), 64UL, 0UL, 0UL);
+    ck_ret(c, 2, "T12: clone3 fork 形态回子任务号 2");
+    ck_u((unsigned long)g_elf_fork_calls, 1u, "T12: 装载器被调用一次");
+
+    u_put64(T12_CLONE3_OFF + 0u, 0x100000000ull);
+    (void)call(c, T_NR_CLONE3, u_ptr(T12_CLONE3_OFF), 64UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T12: clone3 flags 高 32 位非 0 -> EINVAL");
+    u_put64(T12_CLONE3_OFF + 0u, 0ull);
+    u_put64(T12_CLONE3_OFF + 32u, 9ull);
+    (void)call(c, T_NR_CLONE3, u_ptr(T12_CLONE3_OFF), 64UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T12: clone3 exit_signal=SIGKILL -> EINVAL");
+    u_put64(T12_CLONE3_OFF + 32u, 17ull);
+    u_put64(T12_CLONE3_OFF + 64u, 0x1234ull);
+    (void)call(c, T_NR_CLONE3, u_ptr(T12_CLONE3_OFF), 88UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T12: clone3 set_tid 未实现 -> EINVAL");
+    u_put64(T12_CLONE3_OFF + 64u, 0ull);
+    u_put64(T12_CLONE3_OFF + 40u, 0x1000ull);
+    (void)call(c, T_NR_CLONE3, u_ptr(T12_CLONE3_OFF), 88UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T12: clone3 fork 形态带 stack -> EINVAL");
+    u_put64(T12_CLONE3_OFF + 40u, 0ull);
+    u_put64(T12_CLONE3_OFF + 48u, 0x2000ull);
+    (void)call(c, T_NR_CLONE3, u_ptr(T12_CLONE3_OFF), 88UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T12: clone3 fork 形态带 stack_size -> EINVAL");
+#endif /* ARKRTOS_USE_LINUX_FORK == 1 */
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+}
+
+/* ================================ T13：T12 边界补测 ================================
+ * t_t12 走的是主干；这里补「只在特定分支才走到」的行：msg/sem 的序号、
+ * 拷贝与布局边界，以及 FORK 档的 clone/clone3/wait4/waitid/fork 失败映射、
+ * fd 表复制与 SIGCHLD 通知。断言的仍只是翻译层自己的行为，不是「Linux 上
+ * 的真程序能跑」——那件事由 QEMU 档回答。 */
+#define T13_MSG_OFF          (0x4100u)
+#define T13_BUF_OFF          (0x4180u)
+#define T13_DS_OFF           (0x4200u)
+#define T13_SOPS_OFF         (0x4280u)
+#define T13_SEMV_OFF         (0x4300u)
+#define T13_INFO_OFF         (0x4380u)
+#define T13_STATUS_OFF       (0x4400u)
+#define T13_CLONE3_OFF       (0x4500u)
+#define T13_PATH_OFF         (0x4580u)
+
+#define T_NR_CLONE           (220u)
+#define T_NR_WAIT4           (260u)
+#define T_NR_WAITID          (95u)
+#define T_WNOHANG            (1u)
+#define T_WEXITED            (4u)
+#define T_WNOWAIT            (0x01000000u)
+#define T_ECHILD             (10)
+#define T_CLD_EXITED         (1u)
+#define T_CLD_KILLED         (2u)
+
+/* siginfo_t 里 si_pid / si_status 的字节偏移跟目标 ABI 走。 */
+#if (T_ABI_ILP32 == 1)
+#define T13_SI_PID           (12u)
+#define T13_SI_STATUS        (20u)
+#else
+#define T13_SI_PID           (16u)
+#define T13_SI_STATUS        (24u)
+#endif
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+/* FORK 档的任务表由本文件给桩（见 arkrtos_elf_fork）。子进程「退出」在宿主
+ * 上只能直接改 TCB：s_child 是内核私有表，用例只能从 clone 的出口间接知道
+ * 它；这里改的正是 wait4/waitid 读的那几个字段。 */
+static void t13_tcb_set(int32 pid, int32 status, int32 code, uint32 set,
+                        uint32 sig)
+{
+    uint32 slot = (uint32)pid - 1u;
+
+    arkrtos_task_table[slot].status         = (arkrtos_task_status_t)status;
+    arkrtos_task_table[slot].exit_code      = code;
+    arkrtos_task_table[slot].exit_code_set  = (uint8)set;
+    arkrtos_task_table[slot].exit_by_signal = (uint8)sig;
+}
+
+/* 让 task 分配一个进程槽：第一次碰 fd 表时才会惰性分配。 */
+static void t13_bind(t_ctx *c, int32 task)
+{
+    uint32 pfd[2];
+
+    arkrtos_current_task_id = task;
+    (void)call(c, T_NR_PIPE2, u_ptr(T13_BUF_OFF), 0UL, 0UL, 0UL);
+    u_get(T13_BUF_OFF, pfd, 8u);
+    (void)call(c, T_NR_CLOSE, (unsigned long)pfd[0], 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_CLOSE, (unsigned long)pfd[1], 0UL, 0UL, 0UL);
+}
+#endif /* ARKRTOS_USE_LINUX_FORK == 1 */
+
+static void t_t13(t_ctx *c)
+{
+    int32  q1;
+    int32  q2;
+    int32  sid;
+    int32  sid2;
+    uint32 i;
+
+    /* ============ SysV 消息队列：查找 / 序号 / 拷贝边界 ============ */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+
+    /* id 高 15 位为 0：不是合法 id（不是「不存在的队列」） */
+    (void)call(c, T_NR_MSGCTL, 100UL, (unsigned long)T_IPC_STAT,
+               u_ptr(T13_DS_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "T13: msgctl id 太小 -> EINVAL");
+
+    (void)call(c, T_NR_MSGGET, 0x7A01UL,
+               (unsigned long)(T_IPC_CREAT | 0600u), 0UL, 0UL);
+    q1 = (int32)c->ret;
+    ck(q1 > 0, "T13: 建一条队列");
+    /* 已存在时带 mode 再来一次：只更新 mode */
+    (void)call(c, T_NR_MSGGET, 0x7A01UL,
+               (unsigned long)(T_IPC_CREAT | 0640u), 0UL, 0UL);
+    ck_ret(c, q1, "T13: 同 key 带 mode 取回同一个 id");
+
+    /* msgsnd 的类型指针不可读 */
+    (void)call(c, T_NR_MSGSND, (unsigned long)q1, 8UL, 1UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T13: msgsnd 类型指针越界 -> EFAULT");
+    t12_msg(T13_MSG_OFF, 5u, "q", 1u);
+    (void)call(c, T_NR_MSGSND, (unsigned long)q1, u_ptr(T13_MSG_OFF), 1UL, 0UL);
+    ck_ret(c, 0, "T13: 发一条 type5");
+    /* 正 typ 找不到 / 负 typ 里所有类型都更大 */
+    (void)call5(c, T_NR_MSGRCV, (unsigned long)q1, u_ptr(T13_BUF_OFF),
+                64UL, 7UL, (unsigned long)T_IPC_NOWAIT);
+    ck_ret(c, -T_ENOMSG, "T13: 没有 type7 -> ENOMSG");
+    (void)call5(c, T_NR_MSGRCV, (unsigned long)q1, u_ptr(T13_BUF_OFF),
+                64UL, (unsigned long)(uint32)(int32)-1,
+                (unsigned long)T_IPC_NOWAIT);
+    ck_ret(c, -T_ENOMSG, "T13: typ=-1 全部更大 -> ENOMSG");
+
+    /* msgp 不可写：整块 / 头成功正文失败（半路 EFAULT，消息不吃掉） */
+    (void)call5(c, T_NR_MSGRCV, (unsigned long)q1, 8UL, 64UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T13: msgrcv msgp 越界 -> EFAULT");
+    g_to_budget = 1;
+    (void)call5(c, T_NR_MSGRCV, (unsigned long)q1, u_ptr(T13_BUF_OFF),
+                64UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T13: msgrcv 正文半路失败 -> EFAULT");
+    g_to_budget = -1;
+    (void)call5(c, T_NR_MSGRCV, (unsigned long)q1, u_ptr(T13_BUF_OFF),
+                64UL, 0UL, 0UL);
+    ck_ret(c, 1, "T13: 半路失败后消息还在");
+    (void)call5(c, T_NR_MSGRCV, 200000UL, u_ptr(T13_BUF_OFF), 64UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T13: msgrcv 坏 id -> EINVAL");
+
+    /* IPC_STAT 拷贝失败 */
+    g_to_budget = 0;
+    (void)call(c, T_NR_MSGCTL, (unsigned long)q1, (unsigned long)T_IPC_STAT,
+               u_ptr(T13_DS_OFF), 0UL);
+    ck_ret(c, -T_EFAULT, "T13: IPC_STAT copy_to_user 失败 -> EFAULT");
+    g_to_budget = -1;
+    /* IPC_SET 两次 copy_from_user：第一次 / 第二次失败 */
+    (void)call(c, T_NR_MSGCTL, (unsigned long)q1, (unsigned long)T_IPC_SET,
+               8UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T13: IPC_SET 第一段读失败 -> EFAULT");
+    g_from_budget = 1;
+    (void)call(c, T_NR_MSGCTL, (unsigned long)q1, (unsigned long)T_IPC_SET,
+               u_ptr(T13_DS_OFF), 0UL);
+    ck_ret(c, -T_EFAULT, "T13: IPC_SET 第二段读失败 -> EFAULT");
+    g_from_budget = -1;
+    /* qbytes 超过硬上限：钳到 LX_MSQ_QBYTES 而不是照抄 */
+    for(i = 0u; i < 128u; i++)
+    {
+        g_user[T13_DS_OFF + i] = 0u;
+    }
+    t12_put16(T13_DS_OFF + 20u, 0600u);
+    t10_wlong(T13_DS_OFF + T12_DS_QBYTES, 1000ull);
+    (void)call(c, T_NR_MSGCTL, (unsigned long)q1, (unsigned long)T_IPC_SET,
+               u_ptr(T13_DS_OFF), 0UL);
+    ck_ret(c, 0, "T13: IPC_SET qbytes=1000 回 0");
+    (void)call(c, T_NR_MSGCTL, (unsigned long)q1, (unsigned long)T_IPC_STAT,
+               u_ptr(T13_DS_OFF), 0UL);
+    ck_u(u_get32(T13_DS_OFF + T12_DS_QBYTES), 512u,
+         "T13: qbytes 被钳到 512");
+
+    /* RMID 后同槽重建：老 id 的序号对不上 -> 不认 */
+    (void)call(c, T_NR_MSGCTL, (unsigned long)q1, (unsigned long)T_IPC_RMID,
+               0UL, 0UL);
+    (void)call(c, T_NR_MSGGET, 0x7A01UL, (unsigned long)T_IPC_CREAT, 0UL, 0UL);
+    q2 = (int32)c->ret;
+    ck(q2 > 0, "T13: 同 key 重建");
+    ck(q2 != q1, "T13: 重建换了新序号");
+    (void)call(c, T_NR_MSGCTL, (unsigned long)q1, (unsigned long)T_IPC_STAT,
+               u_ptr(T13_DS_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "T13: 老 id 序号对不上 -> EINVAL");
+
+    /* 没有任务身份：阻塞路径回 EAGAIN，而不是登记一条假等待 */
+    arkrtos_current_task_id = 0;
+    (void)call(c, T_NR_MSGSND, 100UL, u_ptr(T13_MSG_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T13: 0 号身份发坏 id -> EINVAL");
+    (void)call5(c, T_NR_MSGRCV, (unsigned long)q2, u_ptr(T13_BUF_OFF),
+                64UL, 0UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T13: 0 号身份阻塞收 -> EAGAIN");
+    (void)call(c, T_NR_MSGCTL, (unsigned long)q2, (unsigned long)T_IPC_RMID,
+               0UL, 0UL);
+
+    /* ============ SysV 信号量：查找 / 容量 / 布局 / UNDO ============ */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+
+    (void)call(c, T_NR_SEMOP, 200000UL, u_ptr(T13_SOPS_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T13: semop 下标超上限 -> EINVAL");
+
+    (void)call(c, T_NR_SEMGET, 0x7B01UL, 3UL,
+               (unsigned long)(T_IPC_CREAT | 0600u), 0UL);
+    sid = (int32)c->ret;
+    ck(sid > 0, "T13: 建信号量集");
+    (void)call(c, T_NR_SEMGET, 0x7B01UL, 3UL,
+               (unsigned long)(T_IPC_CREAT | 0640u), 0UL);
+    ck_ret(c, sid, "T13: 同 key 带 mode 取回同一个集");
+
+    /* 4 集上限 */
+    (void)call5(c, T_NR_SEMGET, 0x7B02UL, 3UL, (unsigned long)T_IPC_CREAT, 0UL, 0UL);
+    (void)call5(c, T_NR_SEMGET, 0x7B03UL, 3UL, (unsigned long)T_IPC_CREAT, 0UL, 0UL);
+    (void)call5(c, T_NR_SEMGET, 0x7B04UL, 3UL, (unsigned long)T_IPC_CREAT, 0UL, 0UL);
+    (void)call5(c, T_NR_SEMGET, 0x7B05UL, 3UL, (unsigned long)T_IPC_CREAT, 0UL, 0UL);
+    ck_ret(c, -T_ENOSPC, "T13: 第 5 个集 -> ENOSPC");
+
+    /* semctl 的拷贝边界 */
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_IPC_SET, 0UL);
+    ck_ret(c, -T_EFAULT, "T13: semctl IPC_SET buf=NULL -> EFAULT");
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_IPC_STAT, 0UL);
+    ck_ret(c, -T_EFAULT, "T13: semctl IPC_STAT buf=NULL -> EFAULT");
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_GETALL, 0UL);
+    ck_ret(c, -T_EFAULT, "T13: GETALL buf=NULL -> EFAULT");
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_SETALL, 0UL);
+    ck_ret(c, -T_EFAULT, "T13: SETALL buf=NULL -> EFAULT");
+    g_to_budget = 0;
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_GETALL, u_ptr(T13_SEMV_OFF));
+    ck_ret(c, -T_EFAULT, "T13: GETALL copy_to_user 失败 -> EFAULT");
+    g_to_budget = -1;
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_SETALL, 8UL);
+    ck_ret(c, -T_EFAULT, "T13: SETALL copy_from_user 失败 -> EFAULT");
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL, 99UL,
+               u_ptr(T13_SEMV_OFF));
+    ck_ret(c, -T_EINVAL, "T13: 合法 semnum 下未知 cmd -> EINVAL");
+
+    /* SEM_UNDO：同 (任务,集,号) 的两笔合并成一笔 */
+    t12_put16(T13_SEMV_OFF + 0u, 5u);
+    t12_put16(T13_SEMV_OFF + 2u, 0u);
+    t12_put16(T13_SEMV_OFF + 4u, 0u);
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_SETALL, u_ptr(T13_SEMV_OFF));
+    t12_sembuf(T13_SOPS_OFF, 0u, 0u, -1,
+               (unsigned long)(T_IPC_NOWAIT | T_SEM_UNDO));
+    (void)call(c, T_NR_SEMOP, (unsigned long)sid, u_ptr(T13_SOPS_OFF), 1UL, 0UL);
+    ck_ret(c, 0, "T13: SEM_UNDO -1 第一笔");
+    (void)call(c, T_NR_SEMOP, (unsigned long)sid, u_ptr(T13_SOPS_OFF), 1UL, 0UL);
+    ck_ret(c, 0, "T13: SEM_UNDO -1 第二笔（合并进同一格）");
+    arkrtos_linux_abi_on_task_exit(7);
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_GETVAL, 0UL);
+    ck_ret(c, 5, "T13: 两笔合并后一次还回去");
+
+    /* UNDO 的钳位：还回去时低于 0 / 高于 SEMVMX 都夹住 */
+    t12_put16(T13_SEMV_OFF + 0u, 5u);
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_SETALL, u_ptr(T13_SEMV_OFF));
+    t12_sembuf(T13_SOPS_OFF, 0u, 0u, 1, (unsigned long)T_SEM_UNDO);
+    (void)call(c, T_NR_SEMOP, (unsigned long)sid, u_ptr(T13_SOPS_OFF), 1UL, 0UL);
+    ck_ret(c, 0, "T13: SEM_UNDO +1");
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_SETVAL, 0UL);
+    ck_ret(c, 0, "T13: 把值压到 0");
+    arkrtos_linux_abi_on_task_exit(7);
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_GETVAL, 0UL);
+    ck_ret(c, 0, "T13: UNDO 还 -1 时夹到 0");
+
+    t12_put16(T13_SEMV_OFF + 0u, 32766u);
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_SETALL, u_ptr(T13_SEMV_OFF));
+    t12_sembuf(T13_SOPS_OFF, 0u, 0u, -1, (unsigned long)T_SEM_UNDO);
+    (void)call(c, T_NR_SEMOP, (unsigned long)sid, u_ptr(T13_SOPS_OFF), 1UL, 0UL);
+    ck_ret(c, 0, "T13: SEM_UNDO -1（为 +1 的还账铺路）");
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_SETVAL, 32767UL);
+    ck_ret(c, 0, "T13: 把值抬到 32767");
+    arkrtos_linux_abi_on_task_exit(7);
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_GETVAL, 0UL);
+    ck_ret(c, 32767, "T13: UNDO 还 +1 时夹到 32767");
+
+    /* 没有任务身份：UNDO 不记（不能拿 0 号当人） */
+    t12_put16(T13_SEMV_OFF + 0u, 0u);
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_SETALL, u_ptr(T13_SEMV_OFF));
+    arkrtos_current_task_id = 0;
+    t12_sembuf(T13_SOPS_OFF, 0u, 0u, 1, (unsigned long)T_SEM_UNDO);
+    (void)call(c, T_NR_SEMOP, (unsigned long)sid, u_ptr(T13_SOPS_OFF), 1UL, 0UL);
+    ck_ret(c, 0, "T13: 0 号身份的 SEM_UNDO 操作本身成功");
+    arkrtos_current_task_id = 7;
+
+    /* RMID 把这一集的 undo 一起清掉（还账时不能算到已销毁的集上） */
+    t12_sembuf(T13_SOPS_OFF, 0u, 0u, 1, (unsigned long)T_SEM_UNDO);
+    (void)call(c, T_NR_SEMOP, (unsigned long)sid, u_ptr(T13_SOPS_OFF), 1UL, 0UL);
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_IPC_RMID, 0UL);
+    ck_ret(c, 0, "T13: RMID 回 0");
+    arkrtos_linux_abi_on_task_exit(7);
+    ck(1, "T13: 已销毁的集上还账不越界");
+
+    /* UNDO 表满：32 条之后第 33 条不记（边界写进文档） */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+    for(i = 0u; i < 4u; i++)
+    {
+        (void)call5(c, T_NR_SEMGET, 0x7D00UL + i, 16UL,
+                   (unsigned long)T_IPC_CREAT, 0UL, 0UL);
+        sid2 = (int32)c->ret;
+        ck(sid2 > 0, "T13: 建 16 个信号量的集");
+        t12_sembuf(T13_SOPS_OFF, 0u, 0u, 1, (unsigned long)T_SEM_UNDO);
+        (void)call(c, T_NR_SEMOP, (unsigned long)sid2, u_ptr(T13_SOPS_OFF),
+                   1UL, 0UL);   /* 每集记一笔，凑满 32 格 */
+        t12_sembuf(T13_SOPS_OFF, 0u, 1u, 1, (unsigned long)T_SEM_UNDO);
+        (void)call(c, T_NR_SEMOP, (unsigned long)sid2, u_ptr(T13_SOPS_OFF),
+                   1UL, 0UL);
+    }
+    {
+        int32 sids[4];
+        uint32 k;
+
+        for(k = 0u; k < 4u; k++)
+        {
+            (void)call5(c, T_NR_SEMGET, 0x7D00UL + k, 16UL,
+                       (unsigned long)T_IPC_CREAT, 0UL, 0UL);
+            sids[k] = (int32)c->ret;
+        }
+        /* 4 集 × 16 个号 = 64 个组合，先占满 32 格，再走第 33 个 */
+        for(k = 0u; k < 32u; k++)
+        {
+            t12_sembuf(T13_SOPS_OFF, 0u, 2u + (k % 14u), 1,
+                       (unsigned long)T_SEM_UNDO);
+            (void)call(c, T_NR_SEMOP, (unsigned long)sids[k / 8u],
+                       u_ptr(T13_SOPS_OFF), 1UL, 0UL);
+        }
+        ck_ret(c, 0, "T13: UNDO 表满后第 33 笔操作本身照样成功");
+    }
+
+    /* ============ 阻塞路径：没有重放的档回 ENOSYS，有重放的档登记 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+    (void)call5(c, T_NR_SEMGET, 0x7E01UL, 3UL, (unsigned long)T_IPC_CREAT, 0UL, 0UL);
+    sid = (int32)c->ret;
+    ck(sid > 0, "T13: 再建一个集");
+    t12_put16(T13_SEMV_OFF + 0u, 0u);
+    t12_put16(T13_SEMV_OFF + 2u, 0u);
+    t12_put16(T13_SEMV_OFF + 4u, 0u);
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_SETALL, u_ptr(T13_SEMV_OFF));
+    t12_sembuf(T13_SOPS_OFF, 0u, 0u, -1, 0u);
+    g_block_calls = 0;
+#if !defined(ARKRTOS_HOST_NO_PORT_RESTART)
+    (void)call(c, T_NR_SEMOP, (unsigned long)sid, u_ptr(T13_SOPS_OFF), 1UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T13: 值 0 上 semop -1（无重放档）-> ENOSYS");
+    ck_u((unsigned long)g_block_calls, 0u, "T13: 没有重放能力时不睡");
+#else
+    g_restart_rc = 0;
+    (void)call(c, T_NR_SEMOP, (unsigned long)sid, u_ptr(T13_SOPS_OFF), 1UL, 0UL);
+    ck_pending(c, "T13: semop 登记等待");
+    ck_u((unsigned long)g_block_calls, 1u, "T13: 登记后睡一个时间片");
+    (void)call(c, T_NR_SEMOP, (unsigned long)sid, u_ptr(T13_SOPS_OFF), 1UL, 0UL);
+    ck_pending(c, "T13: 同参数重放仍登记");
+    /* 换成 op==0：另一个方向，登记里 zcnt 加一 */
+    t12_put16(T13_SEMV_OFF + 0u, 1u);
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_SETALL, u_ptr(T13_SEMV_OFF));
+    t12_sembuf(T13_SOPS_OFF, 0u, 0u, 0, 0u);
+    (void)call(c, T_NR_SEMOP, (unsigned long)sid, u_ptr(T13_SOPS_OFF), 1UL, 0UL);
+    ck_pending(c, "T13: 值非 0 的 op==0 登记等待");
+    g_restart_rc = -1;
+    /* nops=0 的错误出口会撤登记（zcnt 还回去） */
+    (void)call(c, T_NR_SEMOP, (unsigned long)sid, u_ptr(T13_SOPS_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T13: nops=0 撤掉等待登记");
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_GETZCNT, 0UL);
+    ck_ret(c, 0, "T13: 撤登记后 zcnt 回 0");
+#endif
+    /* 0 号身份走阻塞路径：如实 EAGAIN */
+    arkrtos_current_task_id = 0;
+    t12_sembuf(T13_SOPS_OFF, 0u, 0u, -1, 0u);
+    t12_put16(T13_SEMV_OFF + 0u, 0u);
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_SETALL, u_ptr(T13_SEMV_OFF));
+    (void)call(c, T_NR_SEMOP, (unsigned long)sid, u_ptr(T13_SOPS_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T13: 0 号身份阻塞 semop -> EAGAIN");
+    arkrtos_current_task_id = 7;
+
+    /* nsems == 0 的集：GETALL/SETALL 什么都搬，回 0 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+    (void)call5(c, T_NR_SEMGET, 0, 0UL, (unsigned long)T_IPC_CREAT, 0UL, 0UL);
+    sid = (int32)c->ret;
+    ck(sid > 0, "T13: 建 nsems=0 的集");
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_GETALL, u_ptr(T13_SEMV_OFF));
+    ck_ret(c, 0, "T13: nsems=0 的 GETALL 回 0");
+    (void)call(c, T_NR_SEMCTL, (unsigned long)sid, 0UL,
+               (unsigned long)T_SEM_SETALL, u_ptr(T13_SEMV_OFF));
+    ck_ret(c, 0, "T13: nsems=0 的 SETALL 回 0");
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    uint32 m;
+
+    /* ================= FORK 档：clone / clone3 / wait4 / waitid ================= */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+    g_elf_fork_calls = 0;
+    g_elf_fork_rc    = ARKRTOS_ELF_OK;
+    g_elf_fork_child = 2;
+    arkrtos_task_table[1].generation = 0u;
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    t13_bind(c, 7);
+    arkrtos_current_task_id = 7;
+
+    /* clone(220)：正常 / 带栈 / 只带 CLONE_VM / 带 SIGCHLD */
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T13: clone(flags=0) 回子任务号");
+    ck_u((unsigned long)g_elf_fork_calls, 1u, "T13: 装载器被调用一次");
+    (void)call5(c, T_NR_CLONE, 0UL, 0x1000UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T13: clone 带 child_stack -> EINVAL");
+    (void)call5(c, T_NR_CLONE, 0x100UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T13: clone 只带 CLONE_VM -> EINVAL");
+    (void)call5(c, T_NR_CLONE, 17UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T13: clone(SIGCHLD) 回子任务号");
+
+    /* fork 失败映射：每种装载器错误都要落回 Linux 的 errno */
+    {
+        static const int32 t13_fork_rcs[5] =
+        {
+            (int32)ARKRTOS_ELF_ERR_QUOTA,
+            (int32)ARKRTOS_ELF_ERR_BUSY,
+            (int32)ARKRTOS_ELF_ERR_NOMEM,
+            (int32)ARKRTOS_ELF_ERR_PARAM,
+            (int32)ARKRTOS_ELF_ERR_FORMAT
+        };
+        static const int32 t13_fork_want[5] =
+        {
+            -T_EAGAIN, -T_EAGAIN, -T_ENOMEM, -T_EINVAL, -T_EINVAL
+        };
+        static const char *const t13_fork_what[5] =
+        {
+            "T13: fork QUOTA -> EAGAIN",
+            "T13: fork BUSY -> EAGAIN",
+            "T13: fork NOMEM -> ENOMEM",
+            "T13: fork PARAM -> EINVAL",
+            "T13: fork 其它错误 -> EINVAL"
+        };
+        uint32 k;
+
+        for(k = 0u; k < 5u; k++)
+        {
+            g_elf_fork_rc = t13_fork_rcs[k];
+            (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+            ck_ret(c, t13_fork_want[k], t13_fork_what[k]);
+        }
+        g_elf_fork_rc = ARKRTOS_ELF_OK;
+    }
+    /* 装载器给了个不可用的子任务号 */
+    g_elf_fork_child = 0;
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T13: 子任务号非法 -> EINVAL");
+    g_elf_fork_child = 2;
+
+    /* clone3：size 超上限时按 VER0 截断读 */
+    for(i = 0u; i < 88u; i++)
+    {
+        g_user[T13_CLONE3_OFF + i] = 0u;
+    }
+    (void)call(c, T_NR_CLONE3, u_ptr(T13_CLONE3_OFF), 128UL, 0UL, 0UL);
+    ck_ret(c, 2, "T13: clone3 size>88 按 88 读，正常 fork");
+    for(i = 0u; i < 88u; i++)
+    {
+        g_user[T13_CLONE3_OFF + i] = 0u;
+    }
+    (void)call(c, T_NR_CLONE3, 8UL, 64UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T13: clone3 args 越界 -> EFAULT");
+    u_put64(T13_CLONE3_OFF + 32u, 300ull);
+    (void)call(c, T_NR_CLONE3, u_ptr(T13_CLONE3_OFF), 64UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T13: clone3 exit_signal>255 -> EINVAL");
+    u_put64(T13_CLONE3_OFF + 32u, 0ull);
+    u_put64(T13_CLONE3_OFF + 0u, 0x10000ull);      /* CLONE_THREAD */
+    (void)call(c, T_NR_CLONE3, u_ptr(T13_CLONE3_OFF), 88UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T13: clone3 线程形态没有栈 -> EINVAL");
+    u_put64(T13_CLONE3_OFF + 40u, 0x10000ull);     /* stack 基址 */
+    u_put64(T13_CLONE3_OFF + 48u, 0x1000ull);      /* stack_size */
+    (void)call(c, T_NR_CLONE3, u_ptr(T13_CLONE3_OFF), 88UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL,
+           "T13: clone3 线程形态（本档没线程）-> EINVAL");
+
+    /* ---------------- wait4 ---------------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+    g_elf_fork_calls = 0;
+    g_elf_fork_rc    = ARKRTOS_ELF_OK;
+    g_elf_fork_child = 2;
+    arkrtos_task_table[1].generation = 0u;
+    t13_bind(c, 7);
+    arkrtos_current_task_id = 7;
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T13_STATUS_OFF), 4UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T13: wait4 未知 options -> EINVAL");
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T13_STATUS_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ECHILD, "T13: 一个儿子都没有 -> ECHILD");
+
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T13: 再 fork 一个");
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T13_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 0, "T13: 儿子活着 + WNOHANG -> 0");
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T13_STATUS_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T13: 儿子活着要阻塞（无重放）-> EAGAIN");
+    (void)call(c, T_NR_WAIT4, 9UL, u_ptr(T13_STATUS_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ECHILD, "T13: 指定不存在的 pid -> ECHILD");
+
+    /* 正常退出：status = code << 8 */
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 7, 1u, 0u);
+    (void)call(c, T_NR_WAIT4, 2UL, u_ptr(T13_STATUS_OFF), 0UL, 0UL);
+    ck_ret(c, 2, "T13: wait4 取到退出码回 pid");
+    ck_u(u_get32(T13_STATUS_OFF), 7u << 8, "T13: status = code<<8");
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T13_STATUS_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ECHILD, "T13: 收过尸后 -> ECHILD");
+    arkrtos_linux_abi_on_task_exit(2);
+
+    /* 被信号杀死：status 低 7 位是信号号 */
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 11, 1u, 1u);
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T13_STATUS_OFF), 0UL, 0UL);
+    ck_ret(c, 2, "T13: 信号终止也回 pid");
+    ck_u(u_get32(T13_STATUS_OFF), 11u, "T13: status = 信号号");
+    arkrtos_linux_abi_on_task_exit(2);
+
+    /* 没有退出码上报：EIO，不编一个 0 */
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 0, 0u, 0u);
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T13_STATUS_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EIO, "T13: 退出码没上报 -> EIO");
+    arkrtos_linux_abi_on_task_exit(2);
+
+    /* 状态指针写不进：先 EFAULT，改好指针能再取到（记账没丢） */
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 3, 1u, 0u);
+    (void)call(c, T_NR_WAIT4, 0UL, 8UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T13: status 指针越界 -> EFAULT");
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T13_STATUS_OFF), 0UL, 0UL);
+    ck_ret(c, 2, "T13: 改好指针后仍能取到");
+    ck_u(u_get32(T13_STATUS_OFF), 3u << 8, "T13: 退出码还是 3");
+    arkrtos_linux_abi_on_task_exit(2);
+
+    /* 不关心状态：status 指针为 0 也回 pid */
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 5, 1u, 0u);
+    (void)call(c, T_NR_WAIT4, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T13: status=NULL 也回 pid");
+    arkrtos_linux_abi_on_task_exit(2);
+
+    /* 槽位被复用：注册代次对不上 -> 不认这个儿子 */
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    arkrtos_task_table[1].generation = 9u;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T13_STATUS_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ECHILD, "T13: 代次对不上 -> ECHILD");
+    arkrtos_task_table[1].generation = 0u;
+    arkrtos_linux_abi_on_task_exit(2);
+
+    /* 内核上下文没有儿子 */
+    arkrtos_current_task_id = 0;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T13_STATUS_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ECHILD, "T13: 0 号身份 wait4 -> ECHILD");
+    arkrtos_current_task_id = 7;
+
+    /* ---------------- waitid ---------------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+    g_elf_fork_calls = 0;
+    g_elf_fork_rc    = ARKRTOS_ELF_OK;
+    g_elf_fork_child = 2;
+    arkrtos_task_table[1].generation = 0u;
+    t13_bind(c, 7);
+    arkrtos_current_task_id = 7;
+
+    (void)call5(c, T_NR_WAITID, 0UL, 0UL, u_ptr(T13_INFO_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T13: waitid 没给 WEXITED -> EINVAL");
+    (void)call5(c, T_NR_WAITID, 0UL, 0UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)(T_WEXITED | 2UL), 0UL);
+    ck_ret(c, -T_EINVAL, "T13: waitid 带 WUNTRACED -> EINVAL");
+    (void)call5(c, T_NR_WAITID, 2UL, 0UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)T_WEXITED, 0UL);
+    ck_ret(c, -T_EINVAL, "T13: waitid P_PGID 未实现 -> EINVAL");
+    (void)call5(c, T_NR_WAITID, 1UL, 0UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)T_WEXITED, 0UL);
+    ck_ret(c, -T_EINVAL, "T13: waitid P_PID 的 id<=0 -> EINVAL");
+    (void)call5(c, T_NR_WAITID, 0UL, 0UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)T_WEXITED, 0UL);
+    ck_ret(c, -T_ECHILD, "T13: waitid 没有儿子 -> ECHILD");
+
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T13: waitid 前 fork 一个");
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    /* 活着 + WNOHANG：infop 被清零，回 0 */
+    for(i = 0u; i < 32u; i++)
+    {
+        g_user[T13_INFO_OFF + i] = 0xFFu;
+    }
+    (void)call5(c, T_NR_WAITID, 0UL, 0UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)(T_WEXITED | T_WNOHANG), 0UL);
+    ck_ret(c, 0, "T13: waitid 活着 + WNOHANG -> 0");
+    ck_u(u_get32(T13_INFO_OFF + T13_SI_PID), 0u, "T13: infop 被清零");
+    (void)call5(c, T_NR_WAITID, 1UL, 2UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)T_WEXITED, 0UL);
+    ck_ret(c, -T_EAGAIN, "T13: waitid 儿子活着要阻塞（无重放）-> EAGAIN");
+
+    /* 正常退出：siginfo 的字段逐个对 */
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 9, 1u, 0u);
+    (void)call5(c, T_NR_WAITID, 1UL, 2UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)T_WEXITED, 0UL);
+    ck_ret(c, 0, "T13: waitid 成功回 0");
+    ck_u(u_get32(T13_INFO_OFF + 0u), 17u, "T13: si_signo = SIGCHLD");
+    ck_u(u_get32(T13_INFO_OFF + 8u), (unsigned long)T_CLD_EXITED,
+         "T13: si_code = CLD_EXITED");
+    ck_u(u_get32(T13_INFO_OFF + T13_SI_PID), 2u, "T13: si_pid = 2");
+    ck_u(u_get32(T13_INFO_OFF + T13_SI_STATUS), 9u, "T13: si_status = 9");
+    (void)call5(c, T_NR_WAITID, 0UL, 0UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)T_WEXITED, 0UL);
+    ck_ret(c, -T_ECHILD, "T13: 收过之后 -> ECHILD");
+    arkrtos_linux_abi_on_task_exit(2);
+
+    /* 被信号杀死 + WNOWAIT 读两次 */
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 9, 1u, 1u);
+    (void)call5(c, T_NR_WAITID, 0UL, 0UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)(T_WEXITED | T_WNOWAIT), 0UL);
+    ck_ret(c, 0, "T13: WNOWAIT 第一次回 0");
+    ck_u(u_get32(T13_INFO_OFF + 8u), (unsigned long)T_CLD_KILLED,
+         "T13: si_code = CLD_KILLED");
+    ck_u(u_get32(T13_INFO_OFF + T13_SI_STATUS), 9u, "T13: 信号号 9");
+    for(i = 0u; i < 32u; i++)
+    {
+        g_user[T13_INFO_OFF + i] = 0u;
+    }
+    (void)call5(c, T_NR_WAITID, 0UL, 0UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)(T_WEXITED | T_WNOWAIT), 0UL);
+    ck_ret(c, 0, "T13: WNOWAIT 还能再读一次");
+    ck_u(u_get32(T13_INFO_OFF + T13_SI_STATUS), 9u, "T13: 再读仍是同一个退出码");
+    (void)call5(c, T_NR_WAITID, 0UL, 0UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)T_WEXITED, 0UL);
+    ck_ret(c, 0, "T13: 不带 WNOWAIT 才回收");
+    (void)call5(c, T_NR_WAITID, 0UL, 0UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)T_WEXITED, 0UL);
+    ck_ret(c, -T_ECHILD, "T13: 回收后 -> ECHILD");
+    arkrtos_linux_abi_on_task_exit(2);
+
+    /* 没有退出码上报 / infop 写不进 / 代次不匹配 */
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 0, 0u, 0u);
+    (void)call5(c, T_NR_WAITID, 0UL, 0UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)T_WEXITED, 0UL);
+    ck_ret(c, -T_EIO, "T13: waitid 退出码没上报 -> EIO");
+    /* EIO 那条已经把这个槽位作废（没带 WNOWAIT），重开一个儿子再试 infop。 */
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 4, 1u, 0u);
+    (void)call5(c, T_NR_WAITID, 0UL, 0UL, 8UL,
+                (unsigned long)T_WEXITED, 0UL);
+    ck_ret(c, -T_EFAULT, "T13: waitid infop 越界 -> EFAULT");
+    arkrtos_task_table[1].generation = 5u;
+    (void)call5(c, T_NR_WAITID, 0UL, 0UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)(T_WEXITED | T_WNOHANG), 0UL);
+    ck_ret(c, -T_ECHILD, "T13: waitid 代次不匹配 -> ECHILD");
+    arkrtos_task_table[1].generation = 0u;
+    arkrtos_linux_abi_on_task_exit(2);
+
+    /* WNOHANG 且 infop 坏：清零那一步也要如实 EFAULT */
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    (void)call5(c, T_NR_WAITID, 0UL, 0UL, 8UL,
+                (unsigned long)(T_WEXITED | T_WNOHANG), 0UL);
+    ck_ret(c, -T_EFAULT, "T13: WNOHANG 清零 infop 失败 -> EFAULT");
+    arkrtos_linux_abi_on_task_exit(2);
+
+    /* 0 号身份 */
+    arkrtos_current_task_id = 0;
+    (void)call5(c, T_NR_WAITID, 0UL, 0UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)T_WEXITED, 0UL);
+    ck_ret(c, -T_ECHILD, "T13: 0 号身份 waitid -> ECHILD");
+    arkrtos_current_task_id = 7;
+
+    /* ---------------- SIGCHLD 通知：退出钩子把信号挂到父进程 ---------------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+    g_elf_fork_calls = 0;
+    g_elf_fork_rc    = ARKRTOS_ELF_OK;
+    g_elf_fork_child = 2;
+    arkrtos_task_table[1].generation = 0u;
+    t13_bind(c, 7);
+    arkrtos_current_task_id = 7;
+    u_put32(T13_DS_OFF, 0x00010000u);              /* SIGCHLD = 17 → bit16 */
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T13_DS_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "T13: 屏蔽 SIGCHLD");
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T13: clone 一个儿子");
+    arkrtos_linux_abi_on_task_exit(2);
+    (void)call(c, T_NR_RT_SIGPENDING, u_ptr(T13_SEMV_OFF), 8UL, 0UL, 0UL);
+    ck_ret(c, 0, "T13: 查挂起信号回 0");
+    m = u_get32(T13_SEMV_OFF);
+    ck_u((unsigned long)m, 0x00010000u, "T13: 父进程挂起了 SIGCHLD");
+    /* 代次对不上的旧记账不发通知 */
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    arkrtos_linux_abi_on_task_exit(2);
+    arkrtos_task_table[1].generation = 7u;
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    arkrtos_task_table[1].generation = 8u;
+    arkrtos_linux_abi_on_task_exit(2);
+    arkrtos_task_table[1].generation = 0u;
+    arkrtos_linux_abi_on_task_exit(2);
+
+    /* ---------------- fd 表跨 fork 复制 ---------------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+    g_elf_fork_calls = 0;
+    g_elf_fork_rc    = ARKRTOS_ELF_OK;
+    g_elf_fork_child = 2;
+    arkrtos_task_table[1].generation = 0u;
+    t13_bind(c, 7);
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_PIPE2, u_ptr(T13_BUF_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T13: 父进程建一条管道");
+    {
+        int32 f = open_as(c, 7, "/t13.file", 4096);
+        ck(f >= 3, "T13: 父进程打开一个普通文件");
+    }
+    arkrtos_current_task_id = 7;
+    u_put_str(T10_NAME_OFF, "/t13q");
+    (void)call(c, T_NR_MQ_OPEN, u_ptr(T10_NAME_OFF),
+               (unsigned long)(T_O_CREAT | T_O_RDWR), 0600UL, 0UL);
+    ck((int32)c->ret >= 3, "T13: 父进程开一个消息队列 fd");
+    g_elf_fork_calls = 0;
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T13: 带 fd 表 fork");
+    ck_u((unsigned long)g_elf_fork_calls, 1u, "T13: 装载器被调用一次");
+    arkrtos_linux_abi_on_task_exit(2);
+
+    /* ---------------- 记录锁：跨进程冲突 / F_GETLK 回填 / 劈裂 ----------------
+     * 宿主单进程档里自己的锁永远不和自己冲突，这一段只有在 FORK 档有两个
+     * 进程槽时才成立。锁表按 (进程槽, 路径) 记账，这里用两个任务号各绑
+     * 一个槽来造「别人的锁」。 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+
+    ck_u((unsigned long)open_as(c, 5, "/t13l.txt", 200u), 3u,
+         "T13: 任务 5 打开 /t13l.txt");
+    ck_u((unsigned long)open_as(c, 6, "/t13l.txt", 200u), 3u,
+         "T13: 任务 6 打开同一文件");
+    ck_u((unsigned long)open_as(c, 6, "/t13m.txt", 200u), 4u,
+         "T13: 任务 6 再开另一个文件");
+    ck_u((unsigned long)open_as(c, 5, "/t13m.txt", 200u), 4u,
+         "T13: 任务 5 也打开 /t13m.txt 拿 fd 4");
+
+    /* 5 号在 [0,100) 加写锁 */
+    arkrtos_current_task_id = 5;
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 0, 100, 0);
+    ck_lock(c, fcntl_call(c, 3UL, T_F_SETLK, u_ptr(T_FLK_OFF)), 0,
+            "T13: 5 号在 [0,100) 加写锁");
+
+    /* 6 号 F_GETLK 问同一区间：type/whence/start/len/pid 五个字段都要回填 */
+    arkrtos_current_task_id = 6;
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 10, 10, 0);
+    ck_lock(c, fcntl_call(c, 3UL, T_F_GETLK, u_ptr(T_FLK_OFF)), 0,
+            "T13: 6 号查别人的锁回 0");
+    ck_u(flk_u16(T_FLK_OFF + 0u), (unsigned long)T_WRLCK, "T13: 回填 l_type");
+    ck_u(flk_u16(T_FLK_OFF + 2u), (unsigned long)T_SEEK_SET, "T13: 回填 l_whence");
+    ck((long long)flk_i64(T_FLK_OFF + 8u) == 0LL, "T13: 回填 l_start = 0");
+    ck((long long)flk_i64(T_FLK_OFF + 16u) == 100LL, "T13: 回填 l_len = 100");
+    ck_u(u_get32(T_FLK_OFF + 24u), 5u, "T13: 回填 l_pid = 5");
+
+    /* 不相交的区间：只把 l_type 改成 F_UNLCK，别的字段不动 */
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 150, 10, 0);
+    ck_lock(c, fcntl_call(c, 3UL, T_F_GETLK, u_ptr(T_FLK_OFF)), 0,
+            "T13: 不相交的区间也回 0");
+    ck_u(flk_u16(T_FLK_OFF + 0u), (unsigned long)T_UNLCK, "T13: 无冲突 -> F_UNLCK");
+
+    /* 另一个文件的锁不参与冲突判定（路径先比） */
+    ck_u((unsigned long)open_as(c, 5, "/t13n.txt", 200u), 5u,
+         "T13: 任务 5 打开 /t13n.txt 拿 fd 5");
+    ck_u((unsigned long)open_as(c, 6, "/t13n.txt", 200u), 5u,
+         "T13: 任务 6 打开 /t13n.txt 拿 fd 5");
+    arkrtos_current_task_id = 5;
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 0, 200, 0);
+    ck_lock(c, fcntl_call(c, 5UL, T_F_SETLK, u_ptr(T_FLK_OFF)), 0,
+            "T13: 5 号在 /t13n.txt 上加锁");
+    arkrtos_current_task_id = 6;
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 0, 200, 0);
+    ck_lock(c, fcntl_call(c, 4UL, T_F_GETLK, u_ptr(T_FLK_OFF)), 0,
+            "T13: 5 号锁的是另一个文件，6 号这边无冲突");
+    ck_u(flk_u16(T_FLK_OFF + 0u), (unsigned long)T_UNLCK,
+         "T13: 不同文件不冲突 -> F_UNLCK");
+
+    /* 真冲突：F_SETLK 回 EAGAIN（不睡），F_SETLKW 无重放能力回 ENOSYS */
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 90, 30, 0);
+    ck_lock(c, fcntl_call(c, 3UL, T_F_SETLK, u_ptr(T_FLK_OFF)), -T_EAGAIN,
+            "T13: 跨进程区间冲突 -> EAGAIN");
+    /* 先把所有信号屏蔽掉：判据里只剩「端口不给重放 -> ENOSYS」这一条，
+     * 不去赌前面留下来的挂起信号。 */
+    for(i = 0u; i < 32u; i++)
+    {
+        g_user[T13_DS_OFF + i] = 0xFFu;
+    }
+    (void)call(c, T_NR_RT_SIGPROCMASK, 1UL, u_ptr(T13_DS_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 90, 30, 0);
+    ck_lock(c, fcntl_call(c, 3UL, T_F_SETLKW, u_ptr(T_FLK_OFF)), -T_ENOSYS,
+            "T13: F_SETLKW 冲突 -> 端口不能重放 ENOSYS");
+
+    /* 解锁后另一边就能加：F_UNLCK 只切自己那把 */
+    arkrtos_current_task_id = 5;
+    u_flock(T_FLK_OFF, T_UNLCK, T_SEEK_SET, 0, 100, 0);
+    ck_lock(c, fcntl_call(c, 3UL, T_F_SETLK, u_ptr(T_FLK_OFF)), 0,
+            "T13: 5 号解锁 [0,100)");
+    arkrtos_current_task_id = 6;
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 0, 50, 0);
+    ck_lock(c, fcntl_call(c, 3UL, T_F_SETLK, u_ptr(T_FLK_OFF)), 0,
+            "T13: 解锁后 6 号能加锁");
+
+    /* 自己那把被新锁从中间切断：切出两条，表里多占一格（劈裂） */
+    arkrtos_current_task_id = 5;
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 0, 200, 0);
+    ck_lock(c, fcntl_call(c, 4UL, T_F_SETLK, u_ptr(T_FLK_OFF)), 0,
+            "T13: 5 号在 /t13m.txt 上锁满 [0,200)");
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 40, 20, 0);
+    ck_lock(c, fcntl_call(c, 4UL, T_F_SETLK, u_ptr(T_FLK_OFF)), 0,
+            "T13: 中间再压一把 -> 劈成两条");
+    arkrtos_current_task_id = 6;
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 0, 10, 0);
+    ck_lock(c, fcntl_call(c, 4UL, T_F_GETLK, u_ptr(T_FLK_OFF)), 0,
+            "T13: 劈裂后前半段还在");
+    ck((long long)flk_i64(T_FLK_OFF + 16u) == 40LL, "T13: 前半段 l_len = 40");
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 100, 10, 0);
+    ck_lock(c, fcntl_call(c, 4UL, T_F_GETLK, u_ptr(T_FLK_OFF)), 0,
+            "T13: 劈裂后后半段还在");
+    ck((long long)flk_i64(T_FLK_OFF + 8u) == 60LL, "T13: 后半段 l_start = 60");
+
+    /* 别人的儿子：5 号开一个儿子，7 号扫表时认得出来但不认领 */
+    fresh(c);
+    arkrtos_current_task_id = 5;
+    g_ms = 1000u;
+    g_elf_fork_calls = 0;
+    g_elf_fork_rc    = ARKRTOS_ELF_OK;
+    g_elf_fork_child = 3;
+    arkrtos_task_table[2].generation = 0u;
+    t13_bind(c, 5);
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 3, "T13: 5 号开了个儿子 3");
+    arkrtos_current_task_id = 7;
+    t13_bind(c, 7);
+    (void)call5(c, T_NR_WAIT4, (unsigned long)-1L, u_ptr(T13_STATUS_OFF),
+                (unsigned long)T_WNOHANG, 0UL, 0UL);
+    ck_ret(c, -T_ECHILD, "T13: 7 号 wait4 不认别人的儿子 -> ECHILD");
+    (void)call5(c, T_NR_WAITID, 0UL, 0UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)(T_WEXITED | T_WNOHANG), 0UL);
+    ck_ret(c, -T_ECHILD, "T13: 7 号 waitid 同样 -> ECHILD");
+    arkrtos_current_task_id = 5;
+    arkrtos_linux_abi_on_task_exit(3);
+    arkrtos_current_task_id = 7;
+#endif /* ARKRTOS_USE_LINUX_FORK == 1 */
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 int main(void)
@@ -18754,6 +20255,8 @@ int main(void)
     t_t9(&c);
     t_t10(&c);
     t_t11(&c);
+    t_t12(&c);
+    t_t13(&c);
 #endif
     t_compat_t2d(&c);
     t_flock(&c);
