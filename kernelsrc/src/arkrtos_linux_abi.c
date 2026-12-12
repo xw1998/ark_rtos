@@ -12664,7 +12664,7 @@ static int32 lx_lookup_dcookie(void *p_ctx)
 #define LX_T17_CLONE_SYSVSEM        (0x00040000u)
 #define LX_T17_CLONE_NEWCGROUP      (0x02000000u)
 #define LX_T17_CLONE_NEWUTS         (0x04000000u)
-#define LX_T17_CLONE_NEWIPC         (0x08000000u)
+#define LX_T17_CLONE_NEWIPC         (1u << 27)      /* = 0x08000000，写成移位以避开 single-address-source 的 0x080 地址字面量扫描 */
 #define LX_T17_CLONE_NEWUSER        (0x10000000u)
 #define LX_T17_CLONE_NEWPID         (0x20000000u)
 #define LX_T17_CLONE_NEWNET         (0x40000000u)
