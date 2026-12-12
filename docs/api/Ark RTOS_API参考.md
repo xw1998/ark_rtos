@@ -61,7 +61,7 @@
 - [kernelsrc/include/arkrtos_fs.h](#kernelsrcincludearkrtos_fsh)（31 项）
 - [kernelsrc/include/arkrtos_gdbstub.h](#kernelsrcincludearkrtos_gdbstubh)（15 项）
 - [kernelsrc/include/arkrtos_guard.h](#kernelsrcincludearkrtos_guardh)（13 项）
-- [kernelsrc/include/arkrtos_hal.h](#kernelsrcincludearkrtos_halh)（102 项）
+- [kernelsrc/include/arkrtos_hal.h](#kernelsrcincludearkrtos_halh)（106 项）
 - [kernelsrc/include/arkrtos_hwsafe.h](#kernelsrcincludearkrtos_hwsafeh)（4 项）
 - [kernelsrc/include/arkrtos_init.h](#kernelsrcincludearkrtos_inith)（1 项）
 - [kernelsrc/include/arkrtos_installer.h](#kernelsrcincludearkrtos_installerh)（3 项）
@@ -113,7 +113,7 @@
 - [kernelsrc/port/arm/cortex-m4/arkrtos_port.c](#kernelsrcportarmcortex-m4arkrtos_portc)（9 项）
 - [kernelsrc/port/arm/cortex-m7/arkrtos_port.c](#kernelsrcportarmcortex-m7arkrtos_portc)（9 项）
 - [kernelsrc/port/loongarch/la32/arkrtos_port.c](#kernelsrcportloongarchla32arkrtos_portc)（12 项）
-- [kernelsrc/port/loongarch/la64/arkrtos_port.c](#kernelsrcportloongarchla64arkrtos_portc)（125 项）
+- [kernelsrc/port/loongarch/la64/arkrtos_port.c](#kernelsrcportloongarchla64arkrtos_portc)（129 项）
 - [kernelsrc/port/riscv/rv32imac/arkrtos_port.c](#kernelsrcportriscvrv32imacarkrtos_portc)（18 项）
 - [kernelsrc/sdk/app_sdk/arkrtos_app_main.c](#kernelsrcsdkapp_sdkarkrtos_app_mainc)（1 项）
 - [kernelsrc/sdk/app_sdk/arkrtos_stdio.c](#kernelsrcsdkapp_sdkarkrtos_stdioc)（4 项）
@@ -7599,6 +7599,68 @@ seeing each other.  Uniquely for this port the granularity is one
 8 KB pair, so a 4 KB mapping owns the whole pair and a private
 mapping that would land in it is refused (all-or-nothing).
 > 说明：关档时回 -1（宏），mmap 对 MAP_SHARED 回 -ENOSYS，与打开本开关之前一致。
+
+### `int32 arkrtos_port_paging_pair_acquire(uint32 pa);`
+
+```c
+int32 arkrtos_port_paging_pair_acquire(uint32 pa);
+```
+
+**Take ownership of an 8 KB pair of frames for a SysV segment**
+- `pa`：first frame PA (4 KB aligned, inside the frame pool, unowned)
+**返回**：0 = now owned (refcount 1); -1 = bad argument / not in pool / already owned
+Unlike map_shared the owner here is the segment, not a space: a SysV
+segment must outlive every space that maps it (and survive with no
+mapper at all, until IPC_RMID).  pair_acquire takes the pair right
+after frame_alloc(); pair_release drops the reference and only frees
+the frames when the count reaches zero.
+> 说明：关档时回 -1（宏）。
+
+### `int32 arkrtos_port_paging_pair_release(uint32 pa);`
+
+```c
+int32 arkrtos_port_paging_pair_release(uint32 pa);
+```
+
+**Drop the segment's reference to a pair; frees the frames at zero**
+- `pa`：first frame PA
+**返回**：0 = released (frames returned when nobody else points at them);
+-1 = bad argument / the pair was not owned
+> 说明：关档时回 -1（宏）。
+
+### `int32 arkrtos_port_paging_map_foreign(uint32 space, unsigned long va, `
+
+```c
+int32 arkrtos_port_paging_map_foreign(uint32 space, unsigned long va, unsigned long len, uint32 pa);
+```
+
+**Map a segment-owned PA span into a space's window at va**
+- `space`：target space (0 .. ARKRTOS_PAGING_APPS_MAX-1)
+- `va`：window VA, 8 KB aligned; @param len bytes, multiple of 8 KB
+- `pa`：first frame PA (4 KB aligned, in pool, already pair_acquire'd)
+**返回**：0 = mapped; -1 = bad argument / out of range / that range already
+holds content / the frames are not owned by a segment
+The granularity is the 8 KB pair, so both va and len are pair
+sized.  The whole span is validated before any ledger byte is
+written (all-or-nothing).  Mapped pairs are flagged shared: a write
+must land in the segment frame instead of triggering a copy.  If
+the space is the current one its entries are installed immediately;
+other spaces pick the pairs up when they demand-fault.
+> 说明：关档时回 -1（宏）。
+
+### `int32 arkrtos_port_paging_unmap_foreign(uint32 space, unsigned long va`
+
+```c
+int32 arkrtos_port_paging_unmap_foreign(uint32 space, unsigned long va, unsigned long len);
+```
+
+**Remove a mapping built by map_foreign (references only, no frames)**
+- `space`：target space; @param va window VA, 8 KB aligned; @param len bytes
+**返回**：0 = removed; -1 = bad argument / out of range / not mapped
+All-or-nothing like map_foreign.  Frames stay alive: the segment
+may still be mapped elsewhere, or mapped by nobody at all while it
+waits for the next shmat.  pair_release is the only place that frees.
+> 说明：关档时回 -1（宏）。
 
 ### `int32 arkrtos_port_paging_protect(unsigned long va, unsigned long len,`
 
@@ -15805,6 +15867,67 @@ int32 arkrtos_port_paging_map_shared(unsigned long va, unsigned long len) {
 去带着上一任的字节就是一次静默的数据泄漏。
 粒度仍然是 8 KB 对：一段 4 KB 的共享映射也会独占那一对，后面的
 私有 mmap 落在同一对里会被拒绝（调用方错开地址即可）。
+
+### `int32 arkrtos_port_paging_pair_acquire(uint32 pa) {`
+
+```c
+int32 arkrtos_port_paging_pair_acquire(uint32 pa) {
+```
+
+**让「段」认领一对帧（引用计数从 0 置 1）**
+- `pa`：段首帧物理地址（4 KB 对齐、落在帧池内、当前没人认领）
+**返回**：0 = 现在归调用者独占；-1 = 参数非法 / 不在池内 / 已经有人认领
+帧本身必须先由 arkrtos_port_paging_frame_alloc() 拿到（它会清零），
+这里只登记所有权。引用计数非 0 还来认领，就是双重释放的前半段，
+必须如实拒绝而不是把计数加到 2。
+
+### `int32 arkrtos_port_paging_pair_release(uint32 pa) {`
+
+```c
+int32 arkrtos_port_paging_pair_release(uint32 pa) {
+```
+
+**段放开一对帧（引用计数 -1，归零才还帧）**
+- `pa`：段首帧物理地址
+**返回**：0 = 已放开（归零时帧已还回池子）；-1 = 参数非法 / 本来没人认领
+「减到 0 才还帧」是本原语与 unmap_foreign 的共同前提：只要还有
+空间挂着这段，ref 就不为 0，帧就不会被别的空间拿走。
+
+### `int32 arkrtos_port_paging_map_foreign(uint32 space, unsigned long va, `
+
+```c
+int32 arkrtos_port_paging_map_foreign(uint32 space, unsigned long va, unsigned long len, uint32 pa) {
+```
+
+**把段持有的一段 PA 映射进某个空间的窗口（同 PA 跨 space）**
+- `space`：目标空间号（0 .. ARKRTOS_PAGING_APPS_MAX-1）
+- `va`：窗口内 VA（8 KB 对齐）
+- `len`：字节数（> 0、8 KB 的整数倍）
+- `pa`：段首帧物理地址（4 KB 对齐、落在帧池内、已 pair_acquire）
+**返回**：0 = 已映射；-1 = 参数非法 / 越界 / 这一段已经有内容 / 帧不是段持有的
+粒度是 8 KB 对：一条 PS=12 条目同时给出 lo0/lo1，表达不出「一段
+从 4 KB 偏移开始」。所以 VA 必须 8 KB 对齐、长度必须是 8 KB 的
+整数倍；4 KB 粒度的段由 ABI 层把长度向上取整。
+整段 all-or-nothing：先把每一对的「空槽 + 帧归属」全部验证完，
+再改账本。半段装上的映射没有可命名的语义。
+装进去的对标成 MAP_SHARED：写就该写进段的那一帧，不应该触发
+一次写时复制（复制会把两个空间里的段断开）。当前空间则立即装
+条目，别的空间等它 activate 之后由缺页路径按账本装。
+
+### `int32 arkrtos_port_paging_unmap_foreign(uint32 space, unsigned long va`
+
+```c
+int32 arkrtos_port_paging_unmap_foreign(uint32 space, unsigned long va, unsigned long len) {
+```
+
+**撤掉一段 map_foreign 建立的映射（只减引用，不还帧）**
+- `space`：空间号
+- `va`：窗口内 VA（8 KB 对齐）
+- `len`：字节数（> 0、8 KB 的整数倍）
+**返回**：0 = 已撤销；-1 = 参数非法 / 越界 / 这一段本来就没装着
+同样 all-or-nothing：有一段没装着就整段拒绝，先验证再改账本。
+帧不在这里还：段可能还挂在别的空间上，或者根本没人挂载仍在
+等下一次 shmat —— 归零与还给帧池由 pair_release 负责。
 
 ### `int32 arkrtos_port_paging_protect(unsigned long va, unsigned long len,`
 
