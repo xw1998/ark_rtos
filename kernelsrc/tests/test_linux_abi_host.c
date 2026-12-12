@@ -417,6 +417,9 @@ int main(void)
 #define T_ENOSPC            (28)
 #define T_ENOTEMPTY         (39)
 #define T_ELOOP             (40)
+#define T_EDQUOT            (122)
+#define T_ENOKEY            (126)
+#define T_EKEYREVOKED       (128)
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
 #define T_EMFILE            (24)
 #define T_ENOTSOCK          (88)
@@ -18760,6 +18763,13 @@ static void t_t11(t_ctx *c)
 #define T_NR_KCMP            (272u)
 #define T_NR_SEMTIMEDOP64    (420u)
 #define T_NR_CLONE3          (435u)
+#define T_NR_RESTART_SYSCALL (128u)
+#define T_NR_ADD_KEY         (217u)
+#define T_NR_REQUEST_KEY     (218u)
+#define T_NR_KEYCTL          (219u)
+#define T_NR_REMAP_FILE_PAGES (234u)
+#define T_NR_NAME_TO_HANDLE_AT (264u)
+#define T_NR_OPEN_BY_HANDLE_AT (265u)
 
 #define T_IPC_CREAT          (01000u)
 #define T_IPC_EXCL           (02000u)
@@ -19359,6 +19369,32 @@ static void t_t12(t_ctx *c)
 #define T13_STATUS_OFF       (0x4400u)
 #define T13_CLONE3_OFF       (0x4500u)
 #define T13_PATH_OFF         (0x4580u)
+
+/* ---- T14：内核密钥环 ---- */
+#define T14_TYPE_OFF         (0x4700u)
+#define T14_DESC_OFF         (0x4740u)
+#define T14_PAY_OFF          (0x4780u)
+#define T14_OUT_OFF          (0x4800u)
+#define T14_TYPE2_OFF        (0x4880u)
+#define T14_DESC2_OFF        (0x48C0u)
+
+#define T14_K_GET_KEYRING_ID (0u)
+#define T14_K_JOIN_SESSION   (1u)
+#define T14_K_UPDATE         (2u)
+#define T14_K_REVOKE         (3u)
+#define T14_K_CHOWN          (4u)
+#define T14_K_SETPERM        (5u)
+#define T14_K_DESCRIBE       (6u)
+#define T14_K_CLEAR          (7u)
+#define T14_K_LINK           (8u)
+#define T14_K_UNLINK         (9u)
+#define T14_K_SEARCH         (10u)
+#define T14_K_READ           (11u)
+#define T14_K_INVALIDATE     (14u)
+#define T14_K_SET_REQKEY     (15u)
+#define T14_K_SESSION_TO_PARENT (18u)
+#define T14_K_BOGUS          (99u)
+#define T14_SESSION_ID       (0x40000001u)
 
 #define T_NR_CLONE           (220u)
 #define T_NR_WAIT4           (260u)
@@ -20204,6 +20240,396 @@ static void t_t13(t_ctx *c)
     g_ms = 1000u;
 }
 
+static void t_t14(t_ctx *c)
+{
+    int32 k1 = 0;
+    int32 k2 = 0;
+    int32 k3 = 0;
+    int32 i;
+    char  buf[80];
+
+    g_from_budget = -1;
+    g_to_budget   = -1;
+
+    /* ============ 三个「内核认识、本层只能如实回错」的号 ============ */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+    (void)call(c, T_NR_RESTART_SYSCALL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINTR, "T14: restart_syscall -> EINTR");
+    (void)call(c, T_NR_REMAP_FILE_PAGES, u_ptr(T14_OUT_OFF), 8UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T14: remap_file_pages -> EINVAL");
+    (void)call(c, T_NR_NAME_TO_HANDLE_AT, u_ptr(T14_OUT_OFF), u_ptr(T14_OUT_OFF),
+               (unsigned long)(uint32)(int32)-1, 0UL);
+    ck_ret(c, -T_EOPNOTSUPP, "T14: name_to_handle_at -> EOPNOTSUPP");
+    (void)call(c, T_NR_OPEN_BY_HANDLE_AT, (unsigned long)(uint32)(int32)-1,
+               4UL, 0UL, 0UL);
+    ck_ret(c, -T_EOPNOTSUPP, "T14: open_by_handle_at -> EOPNOTSUPP");
+
+    /* ============ add_key：名称 / 载荷 / 环号 的边界 ============ */
+    fresh(c);
+    u_put_str(T14_TYPE_OFF, "user");
+    u_put_str(T14_DESC_OFF, "k1");
+    u_put(T14_PAY_OFF, "secret", 7u);
+
+    (void)call5(c, T_NR_ADD_KEY, 8UL, u_ptr(T14_DESC_OFF),
+                u_ptr(T14_PAY_OFF), 7UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T14: add_key type 指针越界 -> EFAULT");
+
+    u_put_str(T14_TYPE_OFF, "");
+    (void)call5(c, T_NR_ADD_KEY, u_ptr(T14_TYPE_OFF), u_ptr(T14_DESC_OFF),
+                u_ptr(T14_PAY_OFF), 7UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T14: 空 type -> EINVAL");
+
+    for(i = 0; i < 16; i++)
+    {
+        g_user[T14_TYPE_OFF + (uint32)i] = (uint8)'A';
+    }
+    (void)call5(c, T_NR_ADD_KEY, u_ptr(T14_TYPE_OFF), u_ptr(T14_DESC_OFF),
+                u_ptr(T14_PAY_OFF), 7UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T14: type 无 NUL -> EINVAL");
+    u_put_str(T14_TYPE_OFF, "user");
+
+    (void)call5(c, T_NR_ADD_KEY, u_ptr(T14_TYPE_OFF), u_ptr(T14_DESC_OFF),
+                u_ptr(T14_PAY_OFF), 65UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T14: payload 65 字节 -> EINVAL");
+
+    (void)call5(c, T_NR_ADD_KEY, u_ptr(T14_TYPE_OFF), u_ptr(T14_DESC_OFF),
+                u_ptr(T14_PAY_OFF), 7UL, (unsigned long)(uint32)(int32)-6);
+    ck_ret(c, -T_ENOKEY, "T14: 坏环号 -6 -> ENOKEY");
+
+    g_from_budget = 0;
+    (void)call5(c, T_NR_ADD_KEY, u_ptr(T14_TYPE_OFF), u_ptr(T14_DESC_OFF),
+                u_ptr(T14_PAY_OFF), 7UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T14: 名称/载荷读失败 -> EFAULT");
+    g_from_budget = -1;
+
+    /* ============ 建钥匙 + 幂等 + 读回 ============ */
+    (void)call5(c, T_NR_ADD_KEY, u_ptr(T14_TYPE_OFF), u_ptr(T14_DESC_OFF),
+                u_ptr(T14_PAY_OFF), 7UL, (unsigned long)(uint32)(int32)-3);
+    k1 = (int32)c->ret;
+    ck(k1 > 0, "T14: add_key 建钥匙");
+    ck(((uint32)k1 & 0x7FFFu) != 0u, "T14: 序列号带非零序号");
+
+    (void)call5(c, T_NR_ADD_KEY, u_ptr(T14_TYPE_OFF), u_ptr(T14_DESC_OFF),
+                u_ptr(T14_PAY_OFF), 7UL, (unsigned long)(uint32)(int32)-3);
+    ck_ret(c, k1, "T14: 同 type/desc 取回同一把");
+
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_READ, (unsigned long)k1,
+                u_ptr(T14_OUT_OFF), 80UL, 0UL);
+    ck_ret(c, 7, "T14: READ 返回载荷长度");
+    u_get(T14_OUT_OFF, buf, 7u);
+    ck(memcmp(buf, "secret", 7u) == 0, "T14: READ 内容一致");
+
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_READ, (unsigned long)k1,
+                0UL, 0UL, 0UL);
+    ck_ret(c, 7, "T14: READ buf=NULL 只回长度");
+
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_DESCRIBE, (unsigned long)k1,
+                u_ptr(T14_OUT_OFF), 80UL, 0UL);
+    ck_ret(c, 2, "T14: DESCRIBE 返回描述长度");
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_DESCRIBE, (unsigned long)k1,
+                u_ptr(T14_OUT_OFF), 1UL, 0UL);
+    ck_ret(c, -T_ERANGE, "T14: DESCRIBE 缓冲不够 -> ERANGE");
+
+    u_put(T14_PAY_OFF, "XYZ", 3u);
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_UPDATE, (unsigned long)k1,
+                u_ptr(T14_PAY_OFF), 3UL, 0UL);
+    ck_ret(c, 0, "T14: UPDATE 回 0");
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_READ, (unsigned long)k1,
+                u_ptr(T14_OUT_OFF), 80UL, 0UL);
+    ck_ret(c, 3, "T14: UPDATE 后长度 3");
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_UPDATE, (unsigned long)k1,
+                u_ptr(T14_PAY_OFF), 65UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T14: UPDATE 超长 -> EINVAL");
+
+    /* ============ keyctl：环号 / 查找 / 链接 / 权限 ============ */
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_GET_KEYRING_ID,
+                (unsigned long)(uint32)(int32)-3, 0UL, 0UL, 0UL);
+    ck_ret(c, (int32)T14_SESSION_ID, "T14: GET_KEYRING_ID(-3) -> 会话环");
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_GET_KEYRING_ID,
+                (unsigned long)k1, 0UL, 0UL, 0UL);
+    ck_ret(c, k1, "T14: GET_KEYRING_ID(现存) -> 本身");
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_GET_KEYRING_ID,
+                200000UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOKEY, "T14: GET_KEYRING_ID(不存在) -> ENOKEY");
+
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_JOIN_SESSION,
+                0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, (int32)T14_SESSION_ID, "T14: JOIN(NULL) -> 会话环");
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_JOIN_SESSION,
+                u_ptr(T14_TYPE_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, (int32)T14_SESSION_ID, "T14: JOIN(具名) -> 同一会话环");
+
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_SEARCH, 0UL,
+                u_ptr(T14_TYPE_OFF), u_ptr(T14_DESC_OFF), 0UL);
+    ck_ret(c, k1, "T14: SEARCH 找到同一把");
+    u_put_str(T14_DESC2_OFF, "missing");
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_SEARCH, 0UL,
+                u_ptr(T14_TYPE_OFF), u_ptr(T14_DESC2_OFF), 0UL);
+    ck_ret(c, -T_ENOKEY, "T14: SEARCH 未命中 -> ENOKEY");
+
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_LINK,
+                (unsigned long)(uint32)(int32)-3, (unsigned long)k1, 0UL, 0UL);
+    ck_ret(c, 0, "T14: LINK 现存密钥 -> 0");
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_LINK,
+                (unsigned long)(uint32)(int32)-3, 200000UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOKEY, "T14: LINK 不存在 -> ENOKEY");
+
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_CHOWN, (unsigned long)k1,
+                100UL, 200UL, 0UL);
+    ck_ret(c, 0, "T14: CHOWN 回 0");
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_SETPERM, (unsigned long)k1,
+                0x1F1F0000UL, 0UL, 0UL);
+    ck_ret(c, 0, "T14: SETPERM 回 0");
+
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_SET_REQKEY,
+                2UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T14: SET_REQKEY_KEYRING(2) -> 0");
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_SET_REQKEY,
+                4UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T14: SET_REQKEY_KEYRING(4) -> EINVAL");
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_SESSION_TO_PARENT,
+                0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, (int32)T14_SESSION_ID, "T14: SESSION_TO_PARENT -> 会话环");
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_BOGUS, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EOPNOTSUPP, "T14: 未知 keyctl 命令 -> EOPNOTSUPP");
+
+    /* ============ 吊销 / 失效后的如实表态 ============ */
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_REVOKE, (unsigned long)k1,
+                0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T14: REVOKE 回 0");
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_READ, (unsigned long)k1,
+                u_ptr(T14_OUT_OFF), 80UL, 0UL);
+    ck_ret(c, -T_EKEYREVOKED, "T14: 吊销后 READ -> EKEYREVOKED");
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_DESCRIBE, (unsigned long)k1,
+                u_ptr(T14_OUT_OFF), 80UL, 0UL);
+    ck_ret(c, -T_EKEYREVOKED, "T14: 吊销后 DESCRIBE -> EKEYREVOKED");
+    u_put_str(T14_DESC_OFF, "k1");
+    (void)call(c, T_NR_REQUEST_KEY, u_ptr(T14_TYPE_OFF), u_ptr(T14_DESC_OFF), 0UL,
+               (unsigned long)(uint32)(int32)-3);
+    ck_ret(c, -T_EKEYREVOKED, "T14: request_key 已吊销 -> EKEYREVOKED");
+    (void)call(c, T_NR_REQUEST_KEY, u_ptr(T14_TYPE_OFF), u_ptr(T14_DESC2_OFF), 0UL,
+               (unsigned long)(uint32)(int32)-3);
+    ck_ret(c, -T_ENOKEY, "T14: request_key 未命中 -> ENOKEY");
+
+    /* ============ 容量 / CLEAR / 序号复用 ============ */
+    fresh(c);
+    u_put_str(T14_TYPE_OFF, "user");
+    for(i = 0; i < 8; i++)
+    {
+        char d[3];
+
+        d[0] = 'q';
+        d[1] = (char)('0' + i);
+        d[2] = 0;
+        u_put_str(T14_DESC_OFF, d);
+        (void)call5(c, T_NR_ADD_KEY, u_ptr(T14_TYPE_OFF), u_ptr(T14_DESC_OFF),
+                    u_ptr(T14_PAY_OFF), 0UL, 0UL);
+        ck((int32)c->ret > 0, "T14: 批量建钥匙");
+        if(i == 0)
+        {
+            k1 = (int32)c->ret;
+        }
+        if(i == 7)
+        {
+            k2 = (int32)c->ret;
+        }
+    }
+    u_put_str(T14_DESC_OFF, "q8");
+    (void)call5(c, T_NR_ADD_KEY, u_ptr(T14_TYPE_OFF), u_ptr(T14_DESC_OFF),
+                u_ptr(T14_PAY_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EDQUOT, "T14: 第 9 把 -> EDQUOT");
+
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_CLEAR, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T14: CLEAR 回 0");
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_READ, (unsigned long)k2,
+                u_ptr(T14_OUT_OFF), 80UL, 0UL);
+    ck_ret(c, -T_ENOKEY, "T14: CLEAR 后老序列号 -> ENOKEY");
+
+    u_put_str(T14_DESC_OFF, "q0");
+    (void)call5(c, T_NR_ADD_KEY, u_ptr(T14_TYPE_OFF), u_ptr(T14_DESC_OFF),
+                u_ptr(T14_PAY_OFF), 0UL, 0UL);
+    k3 = (int32)c->ret;
+    ck(k3 > 0, "T14: CLEAR 后重建");
+    ck(k3 != k1, "T14: 重建换了新序号");
+
+    /* ============ UNLINK ============ */
+    fresh(c);
+    u_put_str(T14_TYPE_OFF, "user");
+    u_put_str(T14_DESC_OFF, "u1");
+    u_put(T14_PAY_OFF, "abc", 4u);
+    (void)call5(c, T_NR_ADD_KEY, u_ptr(T14_TYPE_OFF), u_ptr(T14_DESC_OFF),
+                u_ptr(T14_PAY_OFF), 3UL, 0UL);
+    k1 = (int32)c->ret;
+    ck(k1 > 0, "T14: UNLINK 前建钥匙");
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_UNLINK,
+                (unsigned long)(uint32)(int32)-3, (unsigned long)k1, 0UL, 0UL);
+    ck_ret(c, 0, "T14: UNLINK 回 0");
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_READ, (unsigned long)k1,
+                u_ptr(T14_OUT_OFF), 80UL, 0UL);
+    ck_ret(c, -T_ENOKEY, "T14: UNLINK 后 READ -> ENOKEY");
+
+    /* ============ 换镜像：序列号全部作废 ============ */
+    (void)call5(c, T_NR_ADD_KEY, u_ptr(T14_TYPE_OFF), u_ptr(T14_DESC_OFF),
+                u_ptr(T14_PAY_OFF), 3UL, 0UL);
+    k2 = (int32)c->ret;
+    ck(k2 > 0, "T14: 再建一把用于复位");
+    arkrtos_linux_abi_reset();
+    ctx_init(c);
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_READ, (unsigned long)k2,
+                u_ptr(T14_OUT_OFF), 80UL, 0UL);
+    ck_ret(c, -T_ENOKEY, "T14: 复位后老序列号 -> ENOKEY");
+
+    /* ============ 错误分支：lookup / find / ring / 各命令坏入参 / 拷贝失败 ============ */
+    fresh(c);
+    u_put_str(T14_TYPE_OFF, "user");
+    u_put_str(T14_DESC_OFF, "k1");
+    u_put(T14_PAY_OFF, "abc", 4u);
+    (void)call5(c, T_NR_ADD_KEY, u_ptr(T14_TYPE_OFF), u_ptr(T14_DESC_OFF),
+                u_ptr(T14_PAY_OFF), 3UL, 0UL);
+    k1 = (int32)c->ret;
+    ck(k1 > 0, "T14e: 建基准钥匙");
+
+    /* lookup 的三条 -1 分支：id=0 / 槽号越界 / 序号对不上 */
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_READ, 0UL,
+                u_ptr(T14_OUT_OFF), 80UL, 0UL);
+    ck_ret(c, -T_ENOKEY, "T14e: READ id=0 -> ENOKEY");
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_READ, 0x48001UL,
+                u_ptr(T14_OUT_OFF), 80UL, 0UL);
+    ck_ret(c, -T_ENOKEY, "T14e: READ 槽号越界 -> ENOKEY");
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_READ,
+                (unsigned long)((uint32)k1 ^ 2u), u_ptr(T14_OUT_OFF), 80UL, 0UL);
+    ck_ret(c, -T_ENOKEY, "T14e: READ 序号对不上 -> ENOKEY");
+
+    /* find 的 type 不匹配 continue */
+    u_put_str(T14_TYPE2_OFF, "kern");
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_SEARCH, 0UL,
+                u_ptr(T14_TYPE2_OFF), u_ptr(T14_DESC_OFF), 0UL);
+    ck_ret(c, -T_ENOKEY, "T14e: SEARCH 别的 type -> ENOKEY");
+
+    /* add_key 的 desc 读失败（type 读成功后预算用尽） */
+    g_from_budget = 5;
+    (void)call5(c, T_NR_ADD_KEY, u_ptr(T14_TYPE_OFF), u_ptr(T14_DESC_OFF),
+                u_ptr(T14_PAY_OFF), 3UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T14e: add_key desc 读失败 -> EFAULT");
+    g_from_budget = -1;
+
+    /* 环号：正数且存在 -> 可加；正数但不存在 -> ENOKEY */
+    u_put_str(T14_DESC_OFF, "r1");
+    (void)call5(c, T_NR_ADD_KEY, u_ptr(T14_TYPE_OFF), u_ptr(T14_DESC_OFF),
+                u_ptr(T14_PAY_OFF), 3UL, (unsigned long)k1);
+    ck((int32)c->ret > 0, "T14e: 正数存在的环可加");
+    (void)call5(c, T_NR_ADD_KEY, u_ptr(T14_TYPE_OFF), u_ptr(T14_DESC_OFF),
+                u_ptr(T14_PAY_OFF), 3UL, 200000UL);
+    ck_ret(c, -T_ENOKEY, "T14e: 正数不存在的环 -> ENOKEY");
+    u_put_str(T14_DESC_OFF, "k1");
+
+    /* 更新现存钥匙时载荷读失败（plen 归零并回 EFAULT） */
+    g_from_budget = 8;
+    (void)call5(c, T_NR_ADD_KEY, u_ptr(T14_TYPE_OFF), u_ptr(T14_DESC_OFF),
+                u_ptr(T14_PAY_OFF), 3UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T14e: 更新载荷读失败 -> EFAULT");
+    g_from_budget = -1;
+
+    /* 新建钥匙时载荷读失败（擦掉半条） */
+    u_put_str(T14_DESC_OFF, "f9");
+    g_from_budget = 8;
+    (void)call5(c, T_NR_ADD_KEY, u_ptr(T14_TYPE_OFF), u_ptr(T14_DESC_OFF),
+                u_ptr(T14_PAY_OFF), 3UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T14e: 新建载荷读失败 -> EFAULT");
+    g_from_budget = -1;
+    u_put_str(T14_DESC_OFF, "k1");
+
+    /* request_key：命中 / 两段读失败 / 坏环 */
+    (void)call(c, T_NR_REQUEST_KEY, u_ptr(T14_TYPE_OFF), u_ptr(T14_DESC_OFF), 0UL, 0UL);
+    ck_ret(c, k1, "T14e: request_key 命中 -> 同一把");
+    g_from_budget = 0;
+    (void)call(c, T_NR_REQUEST_KEY, u_ptr(T14_TYPE_OFF), u_ptr(T14_DESC_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T14e: request_key type 读失败 -> EFAULT");
+    g_from_budget = 5;
+    (void)call(c, T_NR_REQUEST_KEY, u_ptr(T14_TYPE_OFF), u_ptr(T14_DESC_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T14e: request_key desc 读失败 -> EFAULT");
+    g_from_budget = -1;
+    (void)call(c, T_NR_REQUEST_KEY, u_ptr(T14_TYPE_OFF), u_ptr(T14_DESC_OFF), 0UL, 200000UL);
+    ck_ret(c, -T_ENOKEY, "T14e: request_key 坏环 -> ENOKEY");
+
+    /* GET_KEYRING_ID：坏负号 / 0 且请求创建 */
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_GET_KEYRING_ID,
+                (unsigned long)(uint32)(int32)-6, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOKEY, "T14e: GET_KEYRING_ID(-6) -> ENOKEY");
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_GET_KEYRING_ID,
+                0UL, 1UL, 0UL, 0UL);
+    ck_ret(c, (int32)T14_SESSION_ID, "T14e: GET_KEYRING_ID(0,创建) -> 会话环");
+
+    /* JOIN 具名读失败 */
+    g_from_budget = 0;
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_JOIN_SESSION,
+                u_ptr(T14_TYPE_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T14e: JOIN 名字读失败 -> EFAULT");
+    g_from_budget = -1;
+
+    /* UPDATE / DESCRIBE / READ 的坏 id 与拷贝失败 */
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_UPDATE, 200000UL,
+                u_ptr(T14_PAY_OFF), 3UL, 0UL);
+    ck_ret(c, -T_ENOKEY, "T14e: UPDATE 坏 id -> ENOKEY");
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_DESCRIBE, 200000UL,
+                u_ptr(T14_OUT_OFF), 80UL, 0UL);
+    ck_ret(c, -T_ENOKEY, "T14e: DESCRIBE 坏 id -> ENOKEY");
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_DESCRIBE, (unsigned long)k1,
+                0UL, 80UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T14e: DESCRIBE buf=NULL -> EFAULT");
+    g_to_budget = 0;
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_DESCRIBE, (unsigned long)k1,
+                u_ptr(T14_OUT_OFF), 80UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T14e: DESCRIBE 拷贝失败 -> EFAULT");
+    g_to_budget = -1;
+    /* 前面的更新失败把 plen 归零了，这里先恢复载荷，才能让 READ 真正走到拷贝。 */
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_UPDATE, (unsigned long)k1,
+                u_ptr(T14_PAY_OFF), 3UL, 0UL);
+    ck_ret(c, 0, "T14e: 恢复载荷回 0");
+    g_to_budget = 0;
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_READ, (unsigned long)k1,
+                u_ptr(T14_OUT_OFF), 80UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T14e: READ 拷贝失败 -> EFAULT");
+    g_to_budget = -1;
+
+    /* REVOKE / CHOWN / SETPERM / UNLINK 的坏 id */
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_REVOKE, 200000UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOKEY, "T14e: REVOKE 坏 id -> ENOKEY");
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_CHOWN, 200000UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOKEY, "T14e: CHOWN 坏 id -> ENOKEY");
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_SETPERM, 200000UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOKEY, "T14e: SETPERM 坏 id -> ENOKEY");
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_UNLINK,
+                (unsigned long)(uint32)(int32)-3, 200000UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOKEY, "T14e: UNLINK 坏 id -> ENOKEY");
+
+    /* INVALIDATE：坏 id / 有效 / 失效后 UPDATE、LINK 回 EKEYREVOKED */
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_INVALIDATE, 200000UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOKEY, "T14e: INVALIDATE 坏 id -> ENOKEY");
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_INVALIDATE, (unsigned long)k1,
+                0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T14e: INVALIDATE 回 0");
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_UPDATE, (unsigned long)k1,
+                u_ptr(T14_PAY_OFF), 3UL, 0UL);
+    ck_ret(c, -T_EKEYREVOKED, "T14e: 失效后 UPDATE -> EKEYREVOKED");
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_LINK,
+                (unsigned long)(uint32)(int32)-3, (unsigned long)k1, 0UL, 0UL);
+    ck_ret(c, -T_EKEYREVOKED, "T14e: 失效后 LINK -> EKEYREVOKED");
+
+    /* SEARCH 的两段名称读失败 */
+    g_from_budget = 0;
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_SEARCH, 0UL,
+                u_ptr(T14_TYPE_OFF), u_ptr(T14_DESC_OFF), 0UL);
+    ck_ret(c, -T_EFAULT, "T14e: SEARCH type 读失败 -> EFAULT");
+    g_from_budget = 5;
+    (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_SEARCH, 0UL,
+                u_ptr(T14_TYPE_OFF), u_ptr(T14_DESC_OFF), 0UL);
+    ck_ret(c, -T_EFAULT, "T14e: SEARCH desc 读失败 -> EFAULT");
+    g_from_budget = -1;
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 int main(void)
@@ -20257,6 +20683,7 @@ int main(void)
     t_t11(&c);
     t_t12(&c);
     t_t13(&c);
+    t_t14(&c);
 #endif
     t_compat_t2d(&c);
     t_flock(&c);

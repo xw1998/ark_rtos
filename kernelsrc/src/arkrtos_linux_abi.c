@@ -891,6 +891,10 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_EHOSTUNREACH             (113)
 #define LX_EINPROGRESS              (115)
 #define LX_EALREADY                 (114)
+#define LX_EDQUOT                  (122)   /* 内核对象池满（密钥环） */
+#define LX_ENOKEY                  (126)   /* 没有这把钥匙 */
+#define LX_EKEYEXPIRED             (127)
+#define LX_EKEYREVOKED             (128)
 
 /* 每个任务可见的 fd 上限；0/1/2 是标准流，不占表项。 */
 #define LX_MAX_FD                   (8u)
@@ -21214,22 +21218,15 @@ static const lx_unsup_t s_lx_unsup[] =
     {  443u, -LX_EPERM  },   /* quotactl_fd */
     {   18u, -LX_ENOSYS },   /* lookup_dcookie */
     {  117u, -LX_ENOSYS },   /* ptrace */
-    {  128u, -LX_ENOSYS },   /* restart_syscall */
     {  171u, -LX_ENOSYS },   /* adjtimex */
     {  194u, -LX_ENOSYS },   /* shmget */
     {  195u, -LX_ENOSYS },   /* shmctl */
     {  196u, -LX_ENOSYS },   /* shmat */
     {  197u, -LX_ENOSYS },   /* shmdt */
-    {  217u, -LX_ENOSYS },   /* add_key */
-    {  218u, -LX_ENOSYS },   /* request_key */
-    {  219u, -LX_ENOSYS },   /* keyctl */
-    {  234u, -LX_ENOSYS },   /* remap_file_pages */
     {  241u, -LX_ENOSYS },   /* perf_event_open */
     {  244u, -LX_ENOSYS },   /* arch_specific_syscall */
     {  262u, -LX_ENOSYS },   /* fanotify_init */
     {  263u, -LX_ENOSYS },   /* fanotify_mark */
-    {  264u, -LX_ENOSYS },   /* name_to_handle_at */
-    {  265u, -LX_ENOSYS },   /* open_by_handle_at */
     {  266u, -LX_ENOSYS },   /* clock_adjtime */
     {  277u, -LX_ENOSYS },   /* seccomp */
     {  280u, -LX_ENOSYS },   /* bpf */
@@ -24586,6 +24583,673 @@ static int32 lx_kcmp(void *p_ctx)
     }
 }
 
+/* ================================ T14：内核密钥环（add_key / request_key / keyctl） ================================
+ * 本批真实现三个号：add_key(217)、request_key(218)、keyctl(219)。
+ *
+ * 边界（逐条写进 docs/Linux二进制100%兼容-口径与路线图.md §3.2）：
+ *   - 密钥是内核常驻表（LX_KEY_MAX 条），换镜像（reset）即作废、不落盘；
+ *   - 序列号 = (槽 + 1) << 15 | 序号；序号认出「同一格被回收后重建」——
+ *     老序列号撞上新密钥，等于把两把钥匙静默串在一起；
+ *   - payload 上限 LX_KEY_PAYLOAD_MAX 字节（Linux 是 32 KB），超限 -EINVAL，
+ *     不悄悄截断；type/desc 同理各有长度上限；
+ *   - 只有**一张环**：四个 KEY_SPEC_*KEYRING 负号（thread/process/session/
+ *     user）都映射到同一个固定序列号 LX_KEY_SESSION_ID。本层一个进程只有
+ *     一组凭证，编出四张环没有可命名的差别，多编只会让「清环」出现四个
+ *     对不上的答案；
+ *   - perm 与 uid/gid **记住并回读**，但不施用（本层只有 0 号用户，与
+ *     capget 的「不假装有权限」同一口径）；
+ *   - 被 revoke / invalidate 的密钥对 READ / UPDATE / DESCRIBE / LINK 如实
+ *     回 -EKEYREVOKED（Linux 对 INVALIDATED 也回 EKEYREVOKED）；
+ *   - 没有请求钥匙的 callout：request_key 找不到就 -ENOKEY，不假装去跑
+ *     /sbin/request-key —— 那需要用户态助手进程，本层没有；
+ *   - 不认识的 keyctl 命令如实 -EOPNOTSUPP：内核认识这个号、只是这个命令
+ *     不支持，与「不认识的号」不是同一件事。
+ * ------------------------------------------------------------------------------ */
+
+#define LX_KEY_MAX                  (8u)
+#define LX_KEY_TYPE_MAX             (16u)
+#define LX_KEY_DESC_MAX             (32u)
+#define LX_KEY_PAYLOAD_MAX          (64u)
+#define LX_KEY_ID_SHIFT             (15u)
+#define LX_KEY_SEQ_MASK             (0x7FFFu)
+/* 唯一那张环的序列号：显式避开「槽号 + 1」编码（最高位置 1 且有固定槽）。 */
+#define LX_KEY_SESSION_ID           (0x40000001u)
+#define LX_KEY_SPEC_THREAD          (-1)
+#define LX_KEY_SPEC_PROCESS         (-2)
+#define LX_KEY_SPEC_SESSION         (-3)
+#define LX_KEY_SPEC_USER            (-4)
+#define LX_KEY_SPEC_USER_SESSION    (-5)
+
+/* keyctl 命令号（Linux 号）。14 之前是我们真实现的，其余按边界回 -EOPNOTSUPP。 */
+#define LX_KEYCTL_GET_KEYRING_ID    (0u)
+#define LX_KEYCTL_JOIN_SESSION_KEYRING (1u)
+#define LX_KEYCTL_UPDATE            (2u)
+#define LX_KEYCTL_REVOKE            (3u)
+#define LX_KEYCTL_CHOWN             (4u)
+#define LX_KEYCTL_SETPERM           (5u)
+#define LX_KEYCTL_DESCRIBE          (6u)
+#define LX_KEYCTL_CLEAR             (7u)
+#define LX_KEYCTL_LINK              (8u)
+#define LX_KEYCTL_UNLINK            (9u)
+#define LX_KEYCTL_SEARCH            (10u)
+#define LX_KEYCTL_READ              (11u)
+#define LX_KEYCTL_INSTANTIATE       (12u)
+#define LX_KEYCTL_NEGATE            (13u)
+#define LX_KEYCTL_INVALIDATE        (14u)
+#define LX_KEYCTL_SET_REQKEY_KEYRING (15u)
+#define LX_KEYCTL_SESSION_TO_PARENT (18u)
+#define LX_KEYCTL_REPLACE_SESSION_KEYRING (19u)
+#define LX_KEYCTL_ASSUME_AUTHORITY  (21u)
+
+#define LX_KEY_STATE_OK             (0u)
+#define LX_KEY_STATE_REVOKED        (1u)
+#define LX_KEY_STATE_INVALID        (2u)
+
+typedef struct
+{
+    uint8  used;
+    uint8  state;
+    uint32 serial;
+    uint32 seq;
+    uint32 perm;
+    uint32 uid;
+    uint32 gid;
+    uint32 plen;
+    char   type[LX_KEY_TYPE_MAX];
+    char   desc[LX_KEY_DESC_MAX];
+    uint8  payload[LX_KEY_PAYLOAD_MAX];
+} lx_key_t;
+
+static lx_key_t s_key[LX_KEY_MAX];
+
+static void lx_key_wipe(uint32 i)
+{
+    uint32 k;
+
+    s_key[i].used   = 0u;
+    s_key[i].state  = (uint8)LX_KEY_STATE_OK;
+    s_key[i].serial = 0u;
+    s_key[i].perm   = 0u;
+    s_key[i].uid    = 0u;
+    s_key[i].gid    = 0u;
+    s_key[i].plen   = 0u;
+    for(k = 0u; k < (uint32)LX_KEY_TYPE_MAX; k++)
+    {
+        s_key[i].type[k] = 0;
+    }
+    for(k = 0u; k < (uint32)LX_KEY_DESC_MAX; k++)
+    {
+        s_key[i].desc[k] = 0;
+    }
+    for(k = 0u; k < (uint32)LX_KEY_PAYLOAD_MAX; k++)
+    {
+        s_key[i].payload[k] = 0u;
+    }
+}
+
+/* 序列号编码与 msg/sem 同一条：槽号进高位、序号进低位。 */
+static uint32 lx_key_id(uint32 i)
+{
+    return (((i + 1u) << LX_KEY_ID_SHIFT) |
+            (s_key[i].seq & (uint32)LX_KEY_SEQ_MASK));
+}
+
+/* 序列号 → 表下标；-1 = 不认识（不存在 / 序号对不上 / 那是环不是密钥）。 */
+static int32 lx_key_lookup(uint32 id)
+{
+    uint32 i;
+    uint32 seq;
+
+    if((id == 0u) || (id == (uint32)LX_KEY_SESSION_ID))
+    {
+        return -1;
+    }
+    seq = id & (uint32)LX_KEY_SEQ_MASK;
+    i   = (id >> LX_KEY_ID_SHIFT);
+    if((i == 0u) || (i > (uint32)LX_KEY_MAX))
+    {
+        return -1;
+    }
+    i--;
+    if(s_key[i].used == 0u)
+    {
+        return -1;
+    }
+    if((seq != 0u) && (seq != (s_key[i].seq & (uint32)LX_KEY_SEQ_MASK)))
+    {
+        return -1;
+    }
+    return (int32)i;
+}
+
+static int32 lx_key_find(const char *type, const char *desc)
+{
+    uint32 i;
+    uint32 k;
+
+    for(i = 0u; i < (uint32)LX_KEY_MAX; i++)
+    {
+        if(s_key[i].used == 0u)
+        {
+            continue;
+        }
+        for(k = 0u; (k < (uint32)LX_KEY_TYPE_MAX) &&
+                    (s_key[i].type[k] == type[k]); k++)
+        {
+            if(type[k] == 0)
+            {
+                break;
+            }
+        }
+        if((k >= (uint32)LX_KEY_TYPE_MAX) || (s_key[i].type[k] != type[k]))
+        {
+            continue;
+        }
+        for(k = 0u; (k < (uint32)LX_KEY_DESC_MAX) &&
+                    (s_key[i].desc[k] == desc[k]); k++)
+        {
+            if(desc[k] == 0)
+            {
+                break;
+            }
+        }
+        if((k >= (uint32)LX_KEY_DESC_MAX) || (s_key[i].desc[k] != desc[k]))
+        {
+            continue;
+        }
+        return (int32)i;
+    }
+    return -1;
+}
+
+/* 环号是否合法：四个负号都算，正数必须是现存的密钥（Linux 允许把任意密钥
+ * 当环 join，本层没有成员关系，只核存在性）。 */
+static int32 lx_key_ring_ok(int32 ring)
+{
+    if(ring < 0)
+    {
+        if((ring == LX_KEY_SPEC_THREAD) || (ring == LX_KEY_SPEC_PROCESS) ||
+           (ring == LX_KEY_SPEC_SESSION) || (ring == LX_KEY_SPEC_USER) ||
+           (ring == LX_KEY_SPEC_USER_SESSION))
+        {
+            return 0;
+        }
+        return -LX_ENOKEY;
+    }
+    if(ring == 0)
+    {
+        return 0;
+    }
+    if(lx_key_lookup((uint32)ring) < 0)
+    {
+        return -LX_ENOKEY;
+    }
+    return 0;
+}
+
+/* type/desc 从用户地址读进定长数组：超长按 Linux 的口径回 -EINVAL（不是
+ * ENAMETOOLONG —— 那只会出现在路径上），空串同样 EINVAL。 */
+static int32 lx_key_read_name(unsigned long ua, char *out, uint32 cap)
+{
+    int32 rc = lx_copy_user_str(ua, out, cap);
+
+    if(rc == -LX_ENAMETOOLONG)
+    {
+        return -LX_EINVAL;
+    }
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(out[0] == 0)
+    {
+        return -LX_EINVAL;
+    }
+    return 0;
+}
+
+/* add_key(type, description, payload, plen, ringid) */
+static int32 lx_add_key(void *p_ctx)
+{
+    char   type[LX_KEY_TYPE_MAX];
+    char   desc[LX_KEY_DESC_MAX];
+    uint32 plen = (uint32)ARKRTOS_SVC_ARG(p_ctx, 3u);
+    int32  ring = (int32)ARKRTOS_SVC_ARG(p_ctx, 4u);
+    unsigned long upay = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    uint32 i;
+    uint32 k;
+    int32  hit;
+    int32  rc;
+
+    rc = lx_key_read_name(ARKRTOS_SVC_ARG(p_ctx, 0u), type, (uint32)sizeof(type));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    rc = lx_key_read_name(ARKRTOS_SVC_ARG(p_ctx, 1u), desc, (uint32)sizeof(desc));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(plen > (uint32)LX_KEY_PAYLOAD_MAX)
+    {
+        return -LX_EINVAL;
+    }
+    rc = lx_key_ring_ok(ring);
+    if(rc != 0)
+    {
+        return rc;
+    }
+
+    hit = lx_key_find(type, desc);
+    if(hit >= 0)
+    {
+        i = (uint32)hit;
+        if(s_key[i].plen != 0u)
+        {
+            for(k = 0u; k < s_key[i].plen; k++)
+            {
+                s_key[i].payload[k] = 0u;
+            }
+        }
+        s_key[i].plen  = plen;
+        s_key[i].state = (uint8)LX_KEY_STATE_OK;
+        if(plen != 0u)
+        {
+            if(arkrtos_copy_from_user(s_key[i].payload,
+                                      (const void *)upay,
+                                      plen) != 0)
+            {
+                s_key[i].plen = 0u;
+                return -LX_EFAULT;
+            }
+        }
+        return (int32)s_key[i].serial;
+    }
+
+    for(i = 0u; i < (uint32)LX_KEY_MAX; i++)
+    {
+        if(s_key[i].used == 0u)
+        {
+            break;
+        }
+    }
+    if(i >= (uint32)LX_KEY_MAX)
+    {
+        return -LX_EDQUOT;
+    }
+
+    lx_key_wipe(i);
+    s_key[i].used  = 1u;
+    s_key[i].seq   = (s_key[i].seq + 1u) & (uint32)LX_KEY_SEQ_MASK;
+    if(s_key[i].seq == 0u)
+    {
+        s_key[i].seq = 1u;      /* 序号 0 留给「不校验」，不能下发 */
+    }
+    s_key[i].serial = lx_key_id(i);
+    /* 默认权限位：possessor 全给、user 全给。只记住不施用（见段首边界）。 */
+    s_key[i].perm = 0x3F3F0000u;
+    s_key[i].plen = plen;
+    for(k = 0u; k < (uint32)LX_KEY_TYPE_MAX; k++)
+    {
+        s_key[i].type[k] = type[k];
+        if(type[k] == 0)
+        {
+            break;
+        }
+    }
+    for(k = 0u; k < (uint32)LX_KEY_DESC_MAX; k++)
+    {
+        s_key[i].desc[k] = desc[k];
+        if(desc[k] == 0)
+        {
+            break;
+        }
+    }
+    if(plen != 0u)
+    {
+        if(arkrtos_copy_from_user(s_key[i].payload,
+                                  (const void *)upay,
+                                  plen) != 0)
+        {
+            lx_key_wipe(i);
+            return -LX_EFAULT;
+        }
+    }
+    return (int32)s_key[i].serial;
+}
+
+/* request_key(type, description, callout_info, dest_ringid)
+ * 没有 callout：找不到就 -ENOKEY，绝不假装去跑用户态助手。 */
+static int32 lx_request_key(void *p_ctx)
+{
+    char  type[LX_KEY_TYPE_MAX];
+    char  desc[LX_KEY_DESC_MAX];
+    int32 rc;
+
+    rc = lx_key_read_name(ARKRTOS_SVC_ARG(p_ctx, 0u), type, (uint32)sizeof(type));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    rc = lx_key_read_name(ARKRTOS_SVC_ARG(p_ctx, 1u), desc, (uint32)sizeof(desc));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    rc = lx_key_ring_ok((int32)ARKRTOS_SVC_ARG(p_ctx, 3u));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    rc = lx_key_find(type, desc);
+    if(rc < 0)
+    {
+        return -LX_ENOKEY;
+    }
+    if(s_key[rc].state != (uint8)LX_KEY_STATE_OK)
+    {
+        return -LX_EKEYREVOKED;
+    }
+    return (int32)s_key[rc].serial;
+}
+
+/* keyctl(cmd, a2, a3, a4, a5) */
+static int32 lx_keyctl(void *p_ctx)
+{
+    uint32 cmd = (uint32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long a2 = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    unsigned long a3 = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    unsigned long a4 = ARKRTOS_SVC_ARG(p_ctx, 3u);
+    int32  idx;
+    uint32 i;
+
+    switch(cmd)
+    {
+    case LX_KEYCTL_GET_KEYRING_ID:
+    {
+        int32 id = (int32)a2;
+
+        if(id < 0)
+        {
+            if(lx_key_ring_ok(id) != 0)
+            {
+                return -LX_ENOKEY;
+            }
+            return (int32)LX_KEY_SESSION_ID;
+        }
+        if((id == 0) && (a3 != 0ul))
+        {
+            return (int32)LX_KEY_SESSION_ID;
+        }
+        idx = lx_key_lookup((uint32)id);
+        if(idx < 0)
+        {
+            return -LX_ENOKEY;
+        }
+        return (int32)s_key[idx].serial;
+    }
+
+    case LX_KEYCTL_JOIN_SESSION_KEYRING:
+    {
+        char name[LX_KEY_DESC_MAX];
+        int32 rc;
+
+        if(a2 == 0ul)
+        {
+            return (int32)LX_KEY_SESSION_ID;   /* NULL = 默认环 */
+        }
+        rc = lx_key_read_name(a2, name, (uint32)sizeof(name));
+        if(rc != 0)
+        {
+            return rc;
+        }
+        /* 具名环就是同一张环：本层没有第二张，名字只校验合法性。 */
+        return (int32)LX_KEY_SESSION_ID;
+    }
+
+    case LX_KEYCTL_UPDATE:
+    {
+        uint32 plen = (uint32)a4;
+
+        idx = lx_key_lookup((uint32)a2);
+        if(idx < 0)
+        {
+            return -LX_ENOKEY;
+        }
+        if(s_key[idx].state != (uint8)LX_KEY_STATE_OK)
+        {
+            return -LX_EKEYREVOKED;
+        }
+        if(plen > (uint32)LX_KEY_PAYLOAD_MAX)
+        {
+            return -LX_EINVAL;
+        }
+        if(plen != 0u)
+        {
+            uint8 tmp[LX_KEY_PAYLOAD_MAX];
+
+            if(arkrtos_copy_from_user(tmp, (const void *)a3, plen) != 0)
+            {
+                return -LX_EFAULT;
+            }
+            for(i = 0u; i < plen; i++)
+            {
+                s_key[idx].payload[i] = tmp[i];
+            }
+        }
+        for(i = plen; i < s_key[idx].plen; i++)
+        {
+            s_key[idx].payload[i] = 0u;
+        }
+        s_key[idx].plen = plen;
+        return 0;
+    }
+
+    case LX_KEYCTL_REVOKE:
+        idx = lx_key_lookup((uint32)a2);
+        if(idx < 0)
+        {
+            return -LX_ENOKEY;
+        }
+        s_key[idx].state = (uint8)LX_KEY_STATE_REVOKED;
+        return 0;
+
+    case LX_KEYCTL_INVALIDATE:
+        idx = lx_key_lookup((uint32)a2);
+        if(idx < 0)
+        {
+            return -LX_ENOKEY;
+        }
+        s_key[idx].state = (uint8)LX_KEY_STATE_INVALID;
+        return 0;
+
+    case LX_KEYCTL_CHOWN:
+        idx = lx_key_lookup((uint32)a2);
+        if(idx < 0)
+        {
+            return -LX_ENOKEY;
+        }
+        if(a3 != ~0UL)
+        {
+            s_key[idx].uid = (uint32)a3;
+        }
+        if(a4 != ~0UL)
+        {
+            s_key[idx].gid = (uint32)a4;
+        }
+        return 0;
+
+    case LX_KEYCTL_SETPERM:
+        idx = lx_key_lookup((uint32)a2);
+        if(idx < 0)
+        {
+            return -LX_ENOKEY;
+        }
+        s_key[idx].perm = (uint32)a3;
+        return 0;
+
+    case LX_KEYCTL_DESCRIBE:
+    {
+        uint32 n = 0u;
+
+        idx = lx_key_lookup((uint32)a2);
+        if(idx < 0)
+        {
+            return -LX_ENOKEY;
+        }
+        if(s_key[idx].state != (uint8)LX_KEY_STATE_OK)
+        {
+            return -LX_EKEYREVOKED;
+        }
+        if((a3 == 0ul) || (a4 == 0ul))
+        {
+            return -LX_EFAULT;
+        }
+        while(s_key[idx].desc[n] != 0)
+        {
+            n++;
+        }
+        if(a4 < ((unsigned long)n + 1ul))
+        {
+            return -LX_ERANGE;
+        }
+        if(arkrtos_copy_to_user((void *)a3, s_key[idx].desc, n + 1u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        return (int32)n;
+    }
+
+    case LX_KEYCTL_CLEAR:
+        for(i = 0u; i < (uint32)LX_KEY_MAX; i++)
+        {
+            if(s_key[i].used != 0u)
+            {
+                lx_key_wipe(i);
+            }
+        }
+        return 0;
+
+    case LX_KEYCTL_LINK:
+        idx = lx_key_lookup((uint32)a3);
+        if(idx < 0)
+        {
+            return -LX_ENOKEY;
+        }
+        if(s_key[idx].state != (uint8)LX_KEY_STATE_OK)
+        {
+            return -LX_EKEYREVOKED;
+        }
+        /* 本层没有环成员表：链接就是把「这把钥匙存在」这个事实认下来。 */
+        return 0;
+
+    case LX_KEYCTL_UNLINK:
+        idx = lx_key_lookup((uint32)a3);
+        if(idx < 0)
+        {
+            return -LX_ENOKEY;
+        }
+        lx_key_wipe((uint32)idx);
+        return 0;
+
+    case LX_KEYCTL_SEARCH:
+    {
+        char  type[LX_KEY_TYPE_MAX];
+        char  desc[LX_KEY_DESC_MAX];
+        int32 rc;
+
+        rc = lx_key_read_name(a3, type, (uint32)sizeof(type));
+        if(rc != 0)
+        {
+            return rc;
+        }
+        rc = lx_key_read_name(a4, desc, (uint32)sizeof(desc));
+        if(rc != 0)
+        {
+            return rc;
+        }
+        idx = lx_key_find(type, desc);
+        if(idx < 0)
+        {
+            return -LX_ENOKEY;
+        }
+        return (int32)s_key[idx].serial;
+    }
+
+    case LX_KEYCTL_READ:
+    {
+        uint32 n = (uint32)a4;
+
+        idx = lx_key_lookup((uint32)a2);
+        if(idx < 0)
+        {
+            return -LX_ENOKEY;
+        }
+        if(s_key[idx].state != (uint8)LX_KEY_STATE_OK)
+        {
+            return -LX_EKEYREVOKED;
+        }
+        if((a3 == 0ul) || (n == 0u))
+        {
+            return (int32)s_key[idx].plen;      /* 只问长度 */
+        }
+        if(n > s_key[idx].plen)
+        {
+            n = s_key[idx].plen;
+        }
+        if((n != 0u) &&
+           (arkrtos_copy_to_user((void *)a3, s_key[idx].payload, n) != 0))
+        {
+            return -LX_EFAULT;
+        }
+        return (int32)s_key[idx].plen;
+    }
+
+    case LX_KEYCTL_SET_REQKEY_KEYRING:
+        /* 0..3 = 默认/线程/进程/会话环；本层都落到同一张环上。 */
+        return ((uint32)a2 <= 3u) ? 0 : -LX_EINVAL;
+
+    case LX_KEYCTL_SESSION_TO_PARENT:
+    case LX_KEYCTL_REPLACE_SESSION_KEYRING:
+        return (int32)LX_KEY_SESSION_ID;
+
+    case LX_KEYCTL_INSTANTIATE:
+    case LX_KEYCTL_NEGATE:
+    case LX_KEYCTL_ASSUME_AUTHORITY:
+    default:
+        /* 内核认识这些号、只是这个命令不支持；与「不认识的号」分开表态。 */
+        return -LX_EOPNOTSUPP;
+    }
+}
+
+/* restart_syscall(128)：本层没有「被信号打断后可重启」的登记表（阻塞走的是
+ * 时间片重放，重放不经过这个号），Linux 在没有待重启块时也正是回 -EINTR，
+ * 所以这里如实回 -EINTR，而不是编一个「重启成功」。 */
+static int32 lx_restart_syscall(void *p_ctx)
+{
+    (void)p_ctx;
+    return -LX_EINTR;
+}
+
+/* remap_file_pages(234)：本层没有「文件映射的 MAP_SHARED 段」——mmap 只支持
+ * 匿名私有与匿名共享，共享段也不是按文件偏移分页的。Linux 对非共享文件映射
+ * 正是回 -EINVAL，所以这里如实回 -EINVAL，不编一个「重映射成功」。 */
+static int32 lx_remap_file_pages(void *p_ctx)
+{
+    (void)p_ctx;
+    return -LX_EINVAL;
+}
+
+/* name_to_handle_at(264) / open_by_handle_at(265)：VFS 不导出文件句柄
+ * （没有 exportfs 那一层），Linux 在不支持导出的文件系统上也正是回
+ * -EOPNOTSUPP。这里不编句柄，如实表态。 */
+static int32 lx_file_handle_ns(void *p_ctx)
+{
+    (void)p_ctx;
+    return -LX_EOPNOTSUPP;
+}
+
 /* 任务退出：把欠下的 SEM_UNDO 还回去，并撤掉两套等待登记（任务号会被复用）。 */
 static void lx_sysv_task_exit(int32 task_id)
 {
@@ -24854,6 +25518,25 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         break;
     case LX_SYS_MSGCTL:
         rc = lx_msgctl(p_svc_ctx);
+        break;
+    case LX_SYS_ADD_KEY:
+        rc = lx_add_key(p_svc_ctx);
+        break;
+    case LX_SYS_REQUEST_KEY:
+        rc = lx_request_key(p_svc_ctx);
+        break;
+    case LX_SYS_KEYCTL:
+        rc = lx_keyctl(p_svc_ctx);
+        break;
+    case LX_SYS_RESTART_SYSCALL:
+        rc = lx_restart_syscall(p_svc_ctx);
+        break;
+    case LX_SYS_REMAP_FILE_PAGES:
+        rc = lx_remap_file_pages(p_svc_ctx);
+        break;
+    case LX_SYS_NAME_TO_HANDLE_AT:
+    case LX_SYS_OPEN_BY_HANDLE_AT:
+        rc = lx_file_handle_ns(p_svc_ctx);
         break;
     case LX_SYS_MSGSND:
         rc = lx_msgsnd(p_svc_ctx);
@@ -26331,6 +27014,14 @@ void arkrtos_linux_abi_reset(void)
     {
         s_msq_wait[i].used = 0u;
         s_sem_wait[i].used = 0u;
+    }
+
+    /* 密钥环同样是不挂在 fd 上的对象池：换镜像即全部作废，序号也一起清
+     * （上一个程序的序列号在新程序里不该还认得）。 */
+    for(i = 0u; i < (uint32)LX_KEY_MAX; i++)
+    {
+        lx_key_wipe(i);
+        s_key[i].seq = 0u;
     }
 
     s_heap_cur = 0u;
