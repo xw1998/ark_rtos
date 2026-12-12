@@ -1103,6 +1103,48 @@ def judge(text, expect_checks=EXPECT_FORK_CHECKS, cow=False, shm=False,
             "父进程看不到子进程对共享页的写（这根本不是共享）或者看到的不是 300"
         req["shm child saw parent post-fork write (bits=1) -> 1 ok"] = \
             "子进程看不到父进程 fork 之后对共享页的写（共享对被当私有复制了）"
+        # SysV shm 第一步：la64「同 PA 跨 space 映射」原语的现场读数。这一段
+        # 是内核 main 里的 [SX] 自检（前缀不是 [fork]，不能走上面的 req 表），
+        # 逐条在串口原文上钉。最要紧的是 see0==see1 且 see0b!=see0：在同一份
+        # 物理负上一个空间写、另一个空间读到，才是「同 PA」的唯一证据。
+        nl2 = text.replace("\r\n", "\n")
+        sx_alloc = re.findall(
+            r"^\[SX\] alloc pa=0x[0-9a-f]{8} acq=0 acq2=-1$", nl2, re.M)
+        sx_map = re.findall(r"^\[SX\] map s0=0 s1=0 neg=255$", nl2, re.M)
+        sx_see = re.findall(
+            r"^\[SX\] see0=(0x[0-9a-f]{8}) see1=(0x[0-9a-f]{8})"
+            r" see0b=(0x[0-9a-f]{8})$", nl2, re.M)
+        sx_unmap = re.findall(
+            r"^\[SX\] unmap1=0 unmap0=0 unmap-again=-1$", nl2, re.M)
+        sx_rel = re.findall(
+            r"^\[SX\] release=0 release-again=-1 realloc=0 free=0$", nl2, re.M)
+        sx_ok = re.findall(r"^\[SX\] result=ok$", nl2, re.M)
+        if len(sx_alloc) != 1:
+            problems.append("缺/多 `[SX] alloc pa=<hex> acq=0 acq2=-1`"
+                            "（认领原语没接线，或重复认领没回 -1）")
+        if len(sx_map) != 1:
+            problems.append("缺 `[SX] map s0=0 s1=0 neg=255`"
+                            "（跨 space 映射失败，或八种坏参数里有一条被放过）")
+        if len(sx_see) != 1:
+            problems.append("缺 `[SX] see0=<hex> see1=<hex> see0b=<hex>`")
+        else:
+            a, b, c = sx_see[0]
+            if a != "0x53483041" or b != "0x53483041":
+                problems.append("[SX] 两个空间没看到同一个字"
+                                "（see0=%s see1=%s，同 PA 共享不成立）" % (a, b))
+            if c == a:
+                problems.append("[SX] 另一个空间写进去的字没被第一个空间看到"
+                                "（see0b == see0，写入没落到同一帧）")
+            if c != "0x53483042":
+                problems.append("[SX] 反向写回的字不是另一个 seed（see0b=%s）" % c)
+        if len(sx_unmap) != 1:
+            problems.append("缺 `[SX] unmap1=0 unmap0=0 unmap-again=-1`"
+                            "（撤销没减引用，或重复撤销没回 -1）")
+        if len(sx_rel) != 1:
+            problems.append("缺 `[SX] release=0 release-again=-1 realloc=0 free=0`"
+                            "（段持有帧没归零，或帧没还回池）")
+        if len(sx_ok) != 1:
+            problems.append("缺 `[SX] result=ok`（同 PA 跨 space 映射自检没过）")
     if futex:
         req["futex mmap shared page > 0 -> 1 ok"] = "futex 用的共享页没建起来"
         req["futex(WAKE) with no waiter == 0 -> 0 ok"] = \
@@ -1752,6 +1794,14 @@ def self_check(good_text, cow=False, shm=False, futex=False, filemap=False,
                 "[fork] shared page starts zeroed -> 7 FAIL (want 0)"),
             "缺共享映射成功读数": lambda s: s.replace(
                 "[fork] mmap(MAP_SHARED|ANON) > 0 -> 1 ok\n", ""),
+            # SysV shm 第一步：[SX] 自检段的三种坏法。少了结论行、两个
+            # 空间看到的不是同一个字、八种坏参数被放过了一条，都必须判红。
+            "缺 SX 结论行": lambda s: re.sub(
+                r"^\[SX\] result=.*$\n", "", s, flags=re.M),
+            "SX 两空间看到不同字": lambda s: s.replace(
+                "see1=0x53483041", "see1=0x53483040", 1),
+            "SX 坏参数被放过": lambda s: s.replace(
+                "[SX] map s0=0 s1=0 neg=255", "[SX] map s0=0 s1=0 neg=0", 1),
         })
     if futex:
         mutations.update({

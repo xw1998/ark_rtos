@@ -1438,6 +1438,147 @@ static void arkrtos_smp_paging_self_test(void)
 #endif /* ARKRTOS_USE_PAGING && ARKRTOS_USE_PRIV */
 #endif /* ARKRTOS_USE_SMP == 1 */
 
+#if ((ARKRTOS_USE_PAGING_SHM == 1) && (ARKRTOS_USE_PAGING_DEMAND == 1))
+/* ============================================================
+ * SysV shm 第一步：[SX] 同 PA 跨 space 映射原语的 QEMU 自检
+ * @details 被测对象是 port 层四个新原语：pair_acquire / pair_release /
+ *          map_foreign / unmap_foreign —— 「段持有帧、空间只挂载」这套
+ *          所有权模型的最小可证形态。判据全部是串口上的原始读数：
+ *            1) 同一对帧同时映射进 space 0 / space 1 的两个不同 VA，
+ *               在 space 0 写、到 space 1 读得到，反向亦然：看到对方的字
+ *               是「同一个物理页」的唯一证据；
+ *            2) 八种坏参数（重复认领、空间越界、VA 未 8 KB 对齐、长度非
+ *               8 KB 倍数、PA 未对齐、VA 越窗、PA 越池、重复映射）逐条必须
+ *               回 -1 —— 全回则 neg=255；
+ *            3) 撤销是「减引用不还帧」：两个空间都撤之后 release 才归零，
+ *               再 release 必须回 -1（帧已经不在段手里），随后帧池可再分
+ *               配到帧（池账是对的）。
+ *
+ *          窗口是每核一份、随空间漂移的状态：每次窗口 VA 访问都按
+ *          「关中断 -> activate(space) -> 读写 -> 恢复」做（与 [shva] 同范式）。
+ *          本函数在 main 初始化里、调度器起来之前跑，不睡眠、不等外部事件。
+ * ============================================================ */
+#define SX_VA0       ((unsigned long)ARKRTOS_QEMU_APP_BASE + 0x180000ul)
+#define SX_VA1       ((unsigned long)ARKRTOS_QEMU_APP_BASE + 0x182000ul)
+#define SX_LEN       0x2000ul
+#define SX_SEED_A    0x53483041u        /* "SH0A" */
+#define SX_SEED_B    0x53483042u        /* "SH0B" */
+
+static uint32 s_sx_irq = 0u;
+
+static int32 sx_win(uint32 space)
+{
+    s_sx_irq = ARKRTOS_ENTER_CRITICAL();
+    return arkrtos_port_paging_activate(space);
+}
+
+static void sx_leave(void)
+{
+    ARKRTOS_EXIT_CRITICAL(s_sx_irq);
+}
+
+static void arkrtos_sysv_shm_prim_self_test(void)
+{
+    uint32 pa = 0u;
+    uint32 pa2 = 0u;
+    uint32 neg = 0u;
+    uint32 see0 = 0u;
+    uint32 see1 = 0u;
+    uint32 see0b = 0u;
+    int32  acq  = -2;
+    int32  acq2 = -2;
+    int32  m0 = -2;
+    int32  m1 = -2;
+    int32  u1 = -2;
+    int32  u0 = -2;
+    int32  u1b = -2;
+    int32  rel = -2;
+    int32  rel2 = -2;
+    int32  ra = -2;
+    int32  rf = -2;
+
+    if(arkrtos_port_paging_frame_alloc(2u, &pa) != 0)
+    {
+        ARKRTOS_CONSOLE_PRINTF("[SX] result=FAIL(no frames)\n");
+        return;
+    }
+
+    acq  = arkrtos_port_paging_pair_acquire(pa);
+    acq2 = arkrtos_port_paging_pair_acquire(pa);    /* 重复认领必须 -1 */
+    neg |= (acq2 == -1) ? 1u : 0u;
+
+    m0 = arkrtos_port_paging_map_foreign(0u, SX_VA0, SX_LEN, pa);
+    m1 = arkrtos_port_paging_map_foreign(1u, SX_VA1, SX_LEN, pa);
+
+    neg |= (arkrtos_port_paging_map_foreign(2u, SX_VA0, SX_LEN, pa) == -1) ? 2u : 0u;
+    neg |= (arkrtos_port_paging_map_foreign(0u, SX_VA0 + 0x1000ul, SX_LEN, pa) == -1) ? 4u : 0u;
+    neg |= (arkrtos_port_paging_map_foreign(0u, SX_VA0, 0x1000ul, pa) == -1) ? 8u : 0u;
+    neg |= (arkrtos_port_paging_map_foreign(0u, SX_VA0, SX_LEN, pa + 4u) == -1) ? 16u : 0u;
+    neg |= (arkrtos_port_paging_map_foreign(0u,
+                                            (unsigned long)ARKRTOS_QEMU_APP_BASE - 0x2000ul,
+                                            SX_LEN, pa) == -1) ? 32u : 0u;
+    neg |= (arkrtos_port_paging_map_foreign(0u, SX_VA0, SX_LEN,
+                                            pa + 0x01000000u) == -1) ? 64u : 0u;
+    neg |= (arkrtos_port_paging_map_foreign(0u, SX_VA0, SX_LEN, pa) == -1) ? 128u : 0u;
+
+    if(sx_win(0u) == 0)
+    {
+        *(volatile uint32 *)(unsigned long)SX_VA0 = SX_SEED_A;
+        see0 = *(volatile uint32 *)(unsigned long)SX_VA0;
+    }
+    sx_leave();
+
+    if(sx_win(1u) == 0)
+    {
+        see1 = *(volatile uint32 *)(unsigned long)SX_VA1;
+        *(volatile uint32 *)(unsigned long)SX_VA1 = SX_SEED_B;
+    }
+    sx_leave();
+
+    if(sx_win(0u) == 0)
+    {
+        see0b = *(volatile uint32 *)(unsigned long)SX_VA0;
+    }
+    sx_leave();
+
+    u1  = arkrtos_port_paging_unmap_foreign(1u, SX_VA1, SX_LEN);
+    u0  = arkrtos_port_paging_unmap_foreign(0u, SX_VA0, SX_LEN);
+    u1b = arkrtos_port_paging_unmap_foreign(1u, SX_VA1, SX_LEN);   /* 已撤：-1 */
+    rel  = arkrtos_port_paging_pair_release(pa);
+    rel2 = arkrtos_port_paging_pair_release(pa);    /* ref 已 0：-1 */
+    ra   = arkrtos_port_paging_frame_alloc(2u, &pa2);
+    if(ra == 0)
+    {
+        rf = arkrtos_port_paging_frame_free(pa2, 2u);
+    }
+
+    ARKRTOS_CONSOLE_PRINTF("[SX] alloc pa=0x%08lx acq=%d acq2=%d\n",
+                           (unsigned long)pa, (int)acq, (int)acq2);
+    ARKRTOS_CONSOLE_PRINTF("[SX] map s0=%d s1=%d neg=%lu\n",
+                           (int)m0, (int)m1, (unsigned long)neg);
+    ARKRTOS_CONSOLE_PRINTF("[SX] see0=0x%08lx see1=0x%08lx see0b=0x%08lx\n",
+                           (unsigned long)see0, (unsigned long)see1,
+                           (unsigned long)see0b);
+    ARKRTOS_CONSOLE_PRINTF("[SX] unmap1=%d unmap0=%d unmap-again=%d\n",
+                           (int)u1, (int)u0, (int)u1b);
+    ARKRTOS_CONSOLE_PRINTF("[SX] release=%d release-again=%d realloc=%d free=%d\n",
+                           (int)rel, (int)rel2, (int)ra, (int)rf);
+    ARKRTOS_CONSOLE_PRINTF("[SX] result=");
+    if((acq == 0) && (m0 == 0) && (m1 == 0) &&
+       (see0 == SX_SEED_A) && (see1 == SX_SEED_A) && (see0b == SX_SEED_B) &&
+       (neg == 255u) && (u1 == 0) && (u0 == 0) && (u1b == -1) &&
+       (rel == 0) && (rel2 == -1) && (ra == 0) && (rf == 0))
+    {
+        ARKRTOS_CONSOLE_PRINTF("ok\n");
+    }
+    else
+    {
+        ARKRTOS_CONSOLE_PRINTF("FAIL(same-pa)\n");
+    }
+}
+#endif /* PAGING_SHM && PAGING_DEMAND */
+
+
 #if (ARKRTOS_USE_SMP_SCHED == 1) && (ARKRTOS_USE_SMP_BALANCE != 1)
 /* ============================================================
  * 调度分核自检（只在 ARKRTOS_USE_SMP_SCHED=1 的镜像里编进来）
@@ -2560,6 +2701,12 @@ int main(void)
     #endif
 
     arkrtos_port_irq_init();
+
+#if ((ARKRTOS_USE_PAGING_SHM == 1) && (ARKRTOS_USE_PAGING_DEMAND == 1))
+    /* SysV shm 第一步：同 PA 跨 space 映射原语自检（[SX]）。放在分页已
+     * 打开、调度器还没起来的位置：窗口访问全部在临界区里同步做完。 */
+    arkrtos_sysv_shm_prim_self_test();
+#endif
 
     arkrtos_kernel_module_init();
 

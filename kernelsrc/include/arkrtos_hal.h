@@ -1016,8 +1016,56 @@ int32 arkrtos_port_paging_thread_frame(void *p_exc_ctx, uint32 space,
  *           mapping that would land in it is refused (all-or-nothing).
  *  @note 关档时回 -1（宏），mmap 对 MAP_SHARED 回 -ENOSYS，与打开本开关之前一致。 */
 int32 arkrtos_port_paging_map_shared(unsigned long va, unsigned long len);
+
+/** @brief Take ownership of an 8 KB pair of frames for a SysV segment
+ *  @param pa first frame PA (4 KB aligned, inside the frame pool, unowned)
+ *  @return 0 = now owned (refcount 1); -1 = bad argument / not in pool / already owned
+ *  @details Unlike map_shared the owner here is the segment, not a space: a SysV
+ *           segment must outlive every space that maps it (and survive with no
+ *           mapper at all, until IPC_RMID).  pair_acquire takes the pair right
+ *           after frame_alloc(); pair_release drops the reference and only frees
+ *           the frames when the count reaches zero.
+ *  @note 关档时回 -1（宏）。 */
+int32 arkrtos_port_paging_pair_acquire(uint32 pa);
+
+/** @brief Drop the segment's reference to a pair; frees the frames at zero
+ *  @param pa first frame PA
+ *  @return 0 = released (frames returned when nobody else points at them);
+ *          -1 = bad argument / the pair was not owned
+ *  @note 关档时回 -1（宏）。 */
+int32 arkrtos_port_paging_pair_release(uint32 pa);
+
+/** @brief Map a segment-owned PA span into a space's window at va
+ *  @param space target space (0 .. ARKRTOS_PAGING_APPS_MAX-1)
+ *  @param va    window VA, 8 KB aligned; @param len bytes, multiple of 8 KB
+ *  @param pa    first frame PA (4 KB aligned, in pool, already pair_acquire'd)
+ *  @return 0 = mapped; -1 = bad argument / out of range / that range already
+ *          holds content / the frames are not owned by a segment
+ *  @details The granularity is the 8 KB pair, so both va and len are pair
+ *           sized.  The whole span is validated before any ledger byte is
+ *           written (all-or-nothing).  Mapped pairs are flagged shared: a write
+ *           must land in the segment frame instead of triggering a copy.  If
+ *           the space is the current one its entries are installed immediately;
+ *           other spaces pick the pairs up when they demand-fault.
+ *  @note 关档时回 -1（宏）。 */
+int32 arkrtos_port_paging_map_foreign(uint32 space, unsigned long va,
+                                      unsigned long len, uint32 pa);
+
+/** @brief Remove a mapping built by map_foreign (references only, no frames)
+ *  @param space target space; @param va window VA, 8 KB aligned; @param len bytes
+ *  @return 0 = removed; -1 = bad argument / out of range / not mapped
+ *  @details All-or-nothing like map_foreign.  Frames stay alive: the segment
+ *           may still be mapped elsewhere, or mapped by nobody at all while it
+ *           waits for the next shmat.  pair_release is the only place that frees.
+ *  @note 关档时回 -1（宏）。 */
+int32 arkrtos_port_paging_unmap_foreign(uint32 space, unsigned long va,
+                                        unsigned long len);
 #else
 #define arkrtos_port_paging_map_shared(va, len)        (-1)
+#define arkrtos_port_paging_pair_acquire(pa)           (-1)
+#define arkrtos_port_paging_pair_release(pa)           (-1)
+#define arkrtos_port_paging_map_foreign(space, va, len, pa)  (-1)
+#define arkrtos_port_paging_unmap_foreign(space, va, len)    (-1)
 #endif
 
 #if (ARKRTOS_USE_PAGING_MPROTECT == 1)

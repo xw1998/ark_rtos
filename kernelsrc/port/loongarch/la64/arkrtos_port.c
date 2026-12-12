@@ -3760,6 +3760,247 @@ int32 arkrtos_port_paging_map_shared(unsigned long va, unsigned long len)
 }
 #endif /* ARKRTOS_USE_PAGING_SHM == 1 */
 
+#if (ARKRTOS_USE_PAGING_SHM == 1)
+/* ------------------------------------------------------------
+ * SysV shm 的第一块积木：让「段」持有帧，并把同一批 PA 按同一个物理地址
+ * 映射进任意空间的窗口。与 map_shared 的分工：
+ *   - map_shared：空间自己拿帧、自己持有，段与空间同一条命；
+ *   - 这四个原语：段的帧由 pair_acquire 认领，空间只是**挂载**它
+ *     （map_foreign 加一次引用、unmap_foreign 减一次，谁都不还帧）。
+ * 这样「IPC_RMID 之后已挂载的进程还能继续用、没人挂载时段仍然存在」才
+ * 有地方落地 —— 帧的所有权不在任何一个地址空间上。
+ * ------------------------------------------------------------ */
+
+/**
+* @brief 让「段」认领一对帧（引用计数从 0 置 1）
+* @param pa 段首帧物理地址（4 KB 对齐、落在帧池内、当前没人认领）
+* @return 0 = 现在归调用者独占；-1 = 参数非法 / 不在池内 / 已经有人认领
+* @details 帧本身必须先由 arkrtos_port_paging_frame_alloc() 拿到（它会清零），
+*          这里只登记所有权。引用计数非 0 还来认领，就是双重释放的前半段，
+*          必须如实拒绝而不是把计数加到 2。
+*/
+int32 arkrtos_port_paging_pair_acquire(uint32 pa)
+{
+    if(((pa & 0xFFFu) != 0u) ||
+       (la_pg_frame_slot(pa) == LA_PG_COW_SLOT_NONE) ||
+       (la_pg_frame_slot(pa + 0x1000u) == LA_PG_COW_SLOT_NONE))
+    {
+        return -1;
+    }
+    if(la_pg_ref_get(pa) != 0u)
+    {
+        return -1;                  /* 已经有持有者 */
+    }
+
+    la_pg_pair_own(pa);
+    return 0;
+}
+
+/**
+* @brief 段放开一对帧（引用计数 -1，归零才还帧）
+* @param pa 段首帧物理地址
+* @return 0 = 已放开（归零时帧已还回池子）；-1 = 参数非法 / 本来没人认领
+* @details 「减到 0 才还帧」是本原语与 unmap_foreign 的共同前提：只要还有
+*          空间挂着这段，ref 就不为 0，帧就不会被别的空间拿走。
+*/
+int32 arkrtos_port_paging_pair_release(uint32 pa)
+{
+    if(((pa & 0xFFFu) != 0u) ||
+       (la_pg_frame_slot(pa) == LA_PG_COW_SLOT_NONE))
+    {
+        return -1;
+    }
+    if(la_pg_ref_get(pa) == 0u)
+    {
+        return -1;                  /* 没人认领：没有可放的东西 */
+    }
+    if(la_pg_pair_ref_down(pa) != 0u)
+    {
+        return 0;                   /* 还有空间指着它：帧留在池子里 */
+    }
+    if(arkrtos_port_paging_frame_free(pa, 2u) != 0)
+    {
+        return -1;
+    }
+    return 0;
+}
+
+/**
+* @brief 把段持有的一段 PA 映射进某个空间的窗口（同 PA 跨 space）
+* @param space 目标空间号（0 .. ARKRTOS_PAGING_APPS_MAX-1）
+* @param va    窗口内 VA（8 KB 对齐）
+* @param len   字节数（> 0、8 KB 的整数倍）
+* @param pa    段首帧物理地址（4 KB 对齐、落在帧池内、已 pair_acquire）
+* @return 0 = 已映射；-1 = 参数非法 / 越界 / 这一段已经有内容 / 帧不是段持有的
+* @details 粒度是 8 KB 对：一条 PS=12 条目同时给出 lo0/lo1，表达不出「一段
+*          从 4 KB 偏移开始」。所以 VA 必须 8 KB 对齐、长度必须是 8 KB 的
+*          整数倍；4 KB 粒度的段由 ABI 层把长度向上取整。
+*
+*          整段 all-or-nothing：先把每一对的「空槽 + 帧归属」全部验证完，
+*          再改账本。半段装上的映射没有可命名的语义。
+*
+*          装进去的对标成 MAP_SHARED：写就该写进段的那一帧，不应该触发
+*          一次写时复制（复制会把两个空间里的段断开）。当前空间则立即装
+*          条目，别的空间等它 activate 之后由缺页路径按账本装。
+*/
+int32 arkrtos_port_paging_map_foreign(uint32 space, unsigned long va,
+                                      unsigned long len, uint32 pa)
+{
+    uint32 first;
+    uint32 last;
+    uint32 i;
+    uint32 np;
+
+    if((len == 0ul) || ((va & 0x1FFFul) != 0ul) || ((len & 0x1FFFul) != 0ul) ||
+       ((pa & 0xFFFu) != 0u))
+    {
+        return -1;
+    }
+    if((space >= (uint32)ARKRTOS_PAGING_APPS_MAX) ||
+       (va < LA_WIN_VA) || ((va + len) < va) ||
+       ((va + len) > (LA_WIN_VA + (unsigned long)ARKRTOS_QEMU_APP_SIZE)))
+    {
+        return -1;
+    }
+    if(((pa + len) < pa) ||
+       (pa < (uint32)ARKRTOS_QEMU_FRAME_BASE) ||
+       ((pa + len) > ((uint32)ARKRTOS_QEMU_FRAME_BASE +
+                      ((uint32)ARKRTOS_QEMU_FRAME_COUNT * 0x1000u))))
+    {
+        return -1;
+    }
+
+    first = (uint32)((va - LA_WIN_VA) / 0x2000u);
+    last  = (uint32)(((va + len) - 1ul - LA_WIN_VA) / 0x2000u);
+    if((first >= LA_PG_WIN_ENTRIES) || (last >= LA_PG_WIN_ENTRIES) ||
+       (last < first) ||
+       ((last - first + 1u) != (uint32)(len / 0x2000u)))
+    {
+        return -1;
+    }
+
+    for(i = first, np = pa; i <= last; i++, np += 0x2000u)
+    {
+        if((s_pg_pair_pa[space][i] != 0u) ||
+           (la_pg_frame_slot(np) == LA_PG_COW_SLOT_NONE) ||
+           (la_pg_ref_get(np) == 0u))
+        {
+            return -1;
+        }
+#if (ARKRTOS_USE_PAGING_SWAP == 1)
+        if(s_pg_pair_slot[space][i] != 0u)
+        {
+            return -1;
+        }
+#endif
+    }
+
+    for(i = first, np = pa; i <= last; i++, np += 0x2000u)
+    {
+        s_pg_pair_pa[space][i] = np;
+        la_pg_pair_ref_up(np);
+        la_pg_pair_shr_set(space, i, 1u);
+    }
+
+    if(space == s_pg_app_space)
+    {
+        for(i = first, np = pa; i <= last; i++, np += 0x2000u)
+        {
+            la_pg_install_pair(space, i, np, 1u);
+        }
+    }
+
+    arkrtos_board_puts("[LA64U] pg foreign map space=");
+    arkrtos_board_putu(space);
+    arkrtos_board_puts(" va=");
+    arkrtos_board_puthex((uint32)va);
+    arkrtos_board_puts(" pairs=");
+    arkrtos_board_putu(last - first + 1u);
+    arkrtos_board_puts("\n");
+    return 0;
+}
+
+/**
+* @brief 撤掉一段 map_foreign 建立的映射（只减引用，不还帧）
+* @param space 空间号
+* @param va    窗口内 VA（8 KB 对齐）
+* @param len   字节数（> 0、8 KB 的整数倍）
+* @return 0 = 已撤销；-1 = 参数非法 / 越界 / 这一段本来就没装着
+* @details 同样 all-or-nothing：有一段没装着就整段拒绝，先验证再改账本。
+*          帧不在这里还：段可能还挂在别的空间上，或者根本没人挂载仍在
+*          等下一次 shmat —— 归零与还给帧池由 pair_release 负责。
+*/
+int32 arkrtos_port_paging_unmap_foreign(uint32 space, unsigned long va,
+                                        unsigned long len)
+{
+    uint32 first;
+    uint32 last;
+    uint32 i;
+
+    if((len == 0ul) || ((va & 0x1FFFul) != 0ul) || ((len & 0x1FFFul) != 0ul))
+    {
+        return -1;
+    }
+    if((space >= (uint32)ARKRTOS_PAGING_APPS_MAX) ||
+       (va < LA_WIN_VA) || ((va + len) < va) ||
+       ((va + len) > (LA_WIN_VA + (unsigned long)ARKRTOS_QEMU_APP_SIZE)))
+    {
+        return -1;
+    }
+
+    first = (uint32)((va - LA_WIN_VA) / 0x2000u);
+    last  = (uint32)(((va + len) - 1ul - LA_WIN_VA) / 0x2000u);
+    if((first >= LA_PG_WIN_ENTRIES) || (last >= LA_PG_WIN_ENTRIES) ||
+       (last < first) ||
+       ((last - first + 1u) != (uint32)(len / 0x2000u)))
+    {
+        return -1;
+    }
+
+    for(i = first; i <= last; i++)
+    {
+        if(s_pg_pair_pa[space][i] == 0u)
+        {
+            return -1;
+        }
+    }
+
+    for(i = first; i <= last; i++)
+    {
+        uint32 pa = s_pg_pair_pa[space][i];
+
+        s_pg_pair_pa[space][i] = 0u;
+        la_pg_pair_shr_set(space, i, 0u);
+        (void)la_pg_pair_ref_down(pa);      /* 段的帧不在这里还 */
+
+#if (ARKRTOS_USE_PAGING_ASID == 1)
+        {
+            unsigned long saved = la_asid_swap(LA_PG_ASID_OF(space));
+
+            la_tlb_inval_page(LA_WIN_VA + (i * 0x2000u));
+            la_tlb_inval_page(LA_WIN_VA + (i * 0x2000u) + 0x1000u);
+            (void)la_asid_swap(saved);
+        }
+#else
+        if(space == s_pg_app_space)
+        {
+            la_tlb_inval_page(LA_WIN_VA + (i * 0x2000u));
+            la_tlb_inval_page(LA_WIN_VA + (i * 0x2000u) + 0x1000u);
+        }
+#endif
+    }
+
+    arkrtos_board_puts("[LA64U] pg foreign unmap space=");
+    arkrtos_board_putu(space);
+    arkrtos_board_puts(" va=");
+    arkrtos_board_puthex((uint32)va);
+    arkrtos_board_puts(" pairs=");
+    arkrtos_board_putu(last - first + 1u);
+    arkrtos_board_puts("\n");
+    return 0;
+}
+#endif /* ARKRTOS_USE_PAGING_SHM == 1 */
+
 #if ((ARKRTOS_USE_PAGING_MPROTECT == 1) && (ARKRTOS_USE_PAGING_DEMAND == 1))
 /**
 * @brief 把一个窗口范围内的 4 KB 页设成只读或可写（U-22）
