@@ -21620,6 +21620,524 @@ static void t_t18(t_ctx *c)
            "T18: fsconfig 打开着的普通 fd -> -EINVAL（不是 fs_context）");
 }
 
+
+/* ============================================================ T19：io_uring
+ * setup(425) / enter(426) / register(427) 三个号的真实现：环放在 mmap 出来的
+ * 用户窗口里，内核经 copy_from/to_user 读写；enter 内**同步内联完成**（一个
+ * SQE 取走、执行、立刻写回 CQE）。不覆盖：SQPOLL/IOPOLL、register、
+ * pipe/socket op、阻塞 GETEVENTS —— 这些边界都写进 docs §3.2。 */
+#define T19_P_OFF       (0x300000u)
+#define T19_DATA_OFF    (0x301000u)
+#define T19_VEC_OFF     (0x302000u)
+#define T19_NAME_OFF    (0x303000u)
+#define T_NR_IO_URING_SETUP     (425u)
+#define T_NR_IO_URING_ENTER     (426u)
+#define T_NR_IO_URING_REGISTER  (427u)
+#define T19_OP_READV            (1u)
+#define T19_OP_WRITEV           (2u)
+#define T19_OP_FSYNC            (3u)
+#define T19_OP_CLOSE            (19u)
+#define T19_OP_READ             (22u)
+#define T19_OP_WRITE            (23u)
+#define T19_OP_NOP              (0u)
+#define T19_OFF_SQ_RING         (0u)
+#define T19_OFF_CQ_RING         (1ul << 27)
+#define T19_OFF_SQES            (1ul << 28)
+#define T19_GI(va)              ((uint32)((va) - U_BASE))
+
+static void t19_sqe(unsigned long sqe_va, uint32 slot, uint8 opcode,
+                    int32 fd, unsigned long long off, unsigned long long addr,
+                    uint32 len, unsigned long long user_data)
+{
+    uint32 base = T19_GI(sqe_va) + (slot * 64u);
+    uint32 i;
+
+    for(i = 0u; i < 64u; i++) { g_user[base + i] = 0u; }
+    g_user[base + 0u] = opcode;
+    u_put32(base + 4u, (uint32)fd);
+    u_put64(base + 8u, off);
+    u_put64(base + 16u, addr);
+    u_put32(base + 24u, len);
+    u_put64(base + 32u, user_data);
+}
+
+static void t19_sq_arr(unsigned long sq_va, uint32 mask, uint32 pos, uint32 slot)
+{
+    u_put32(T19_GI(sq_va) + 32u + ((pos & mask) * 4u), slot);
+}
+
+static void t19_sq_tail(unsigned long sq_va, uint32 v)
+{
+    u_put32(T19_GI(sq_va) + 4u, v);
+}
+
+static uint32 t19_sq_head(unsigned long sq_va)
+{
+    return u_get32(T19_GI(sq_va) + 0u);
+}
+
+static uint32 t19_cq_tail(unsigned long cq_va)
+{
+    return u_get32(T19_GI(cq_va) + 4u);
+}
+
+static uint32 t19_cq_ovf(unsigned long cq_va)
+{
+    return u_get32(T19_GI(cq_va) + 16u);
+}
+
+static uint32 t19_cqe_res(unsigned long cq_va, uint32 idx)
+{
+    return u_get32(T19_GI(cq_va) + 64u + (idx * 16u) + 8u);
+}
+
+static unsigned long long t19_cqe_ud(unsigned long cq_va, uint32 idx)
+{
+    return u_get64(T19_GI(cq_va) + 64u + (idx * 16u));
+}
+
+/* 消费掉已完成的 CQE：把 CQ head 追到 tail（真实调用方就是这么收完成事件
+ * 的），返回追赶前的 tail —— 下一次 enter 写回的 CQE 就落在 tail & 15 上。 */
+static uint32 t19_cq_drain(unsigned long cq_va)
+{
+    uint32 ct = t19_cq_tail(cq_va);
+
+    u_put32(T19_GI(cq_va) + 0u, ct);
+    return ct;
+}
+
+/* 提交一个 SQE：按当前 SQ head 落数组项、推 tail、enter 1 个，返回 CQE.res。
+ * T19 第二轮的边界用例多，统一走这一条，免得每处都手摆四个环字段。 */
+static uint32 t19_one(t_ctx *c, int fd, unsigned long sq_va,
+                      unsigned long cq_va, unsigned long sqe_va, uint8 opcode,
+                      int32 f, unsigned long long off,
+                      unsigned long long addr, uint32 len,
+                      unsigned long long ud, uint32 slot)
+{
+    uint32 pos = t19_sq_head(sq_va);
+    uint32 ct  = t19_cq_drain(cq_va);
+
+    t19_sqe(sqe_va, slot, opcode, f, off, addr, len, ud);
+    t19_sq_arr(sq_va, 7u, pos, slot);
+    t19_sq_tail(sq_va, pos + 1u);
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)fd, 1UL, 0UL, 0UL, 0UL);
+    return t19_cqe_res(cq_va, ct & 15u);
+}
+
+static void t_t19(t_ctx *c)
+{
+    unsigned long params = u_ptr(T19_P_OFF);
+    unsigned long data   = u_ptr(T19_DATA_OFF);
+    unsigned long pflags = (unsigned long)(T_PROT_READ | T_PROT_WRITE);
+    unsigned long sq_va;
+    unsigned long cq_va;
+    unsigned long sqe_va;
+    uint32 pipefds[2];
+    uint32 i;
+    uint32 k;
+    int fd;
+    int mfd;
+    int ffd;
+    int pfd;
+
+    /* ===== setup：参数判序 ===== */
+    fresh(c);
+    memset(&g_user[T19_P_OFF], 0, 128u);
+    (void)call(c, T_NR_IO_URING_SETUP, 0UL, params, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T19: setup entries=0 -> -EINVAL");
+    (void)call(c, T_NR_IO_URING_SETUP, 65UL, params, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T19: setup entries>64 -> -EINVAL");
+    (void)call(c, T_NR_IO_URING_SETUP, 8UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T19: setup params=NULL -> -EFAULT");
+    u_put32(T19_P_OFF + 8u, 0x1u);
+    (void)call(c, T_NR_IO_URING_SETUP, 8UL, params, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T19: setup flags!=0 -> -EINVAL");
+
+    memset(&g_user[T19_P_OFF], 0, 128u);
+    (void)call(c, T_NR_IO_URING_SETUP, 8UL, params, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T19: setup(8) -> fd");
+    fd = (int)(int32)c->ret;
+    ck_u(u_get32(T19_P_OFF + 0u), 8u, "T19: params.sq_entries=8");
+    ck_u(u_get32(T19_P_OFF + 4u), 16u, "T19: params.cq_entries=16");
+    ck_u(u_get32(T19_P_OFF + 40u), 0u, "T19: sq_off.head=0");
+    ck_u(u_get32(T19_P_OFF + 48u), 8u, "T19: sq_off.ring_mask=8");
+    ck_u(u_get32(T19_P_OFF + 64u), 32u, "T19: sq_off.array=32");
+    ck_u(u_get32(T19_P_OFF + 80u), 0u, "T19: cq_off.head=0");
+    ck_u(u_get32(T19_P_OFF + 100u), 20u, "T19: cq_off.cqes=20");
+
+    /* ===== enter：环未 mmap ===== */
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)fd, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T19: enter 环未 mmap -> -EFAULT");
+
+    /* ===== mmap 三个环 ===== */
+    (void)call6x(c, T_NR_MMAP, 0UL, 0x1000UL, pflags, (unsigned long)T_MAP_SHARED,
+                 (unsigned long)fd, 5UL);
+    ck_ret(c, -T_EINVAL, "T19: mmap 未知偏移 -> -EINVAL");
+    (void)call6x(c, T_NR_MMAP, 0UL, 8UL, pflags, (unsigned long)T_MAP_SHARED,
+                 (unsigned long)fd, T19_OFF_SQ_RING);
+    ck_ret(c, -T_EINVAL, "T19: mmap len 太短 -> -EINVAL");
+    (void)call6x(c, T_NR_MMAP, 0UL, 0x1000UL, pflags, (unsigned long)T_MAP_SHARED,
+                 (unsigned long)fd, T19_OFF_SQ_RING);
+    ck(c->ret_written && (c->ret > 0), "T19: mmap SQ ring -> 地址");
+    sq_va = (unsigned long)c->ret;
+    (void)call6x(c, T_NR_MMAP, 0UL, 0x1000UL, pflags, (unsigned long)T_MAP_SHARED,
+                 (unsigned long)fd, T19_OFF_SQ_RING);
+    ck_ret(c, -T_EINVAL, "T19: mmap SQ 重复 -> -EINVAL");
+    (void)call6x(c, T_NR_MMAP, 0UL, 0x1000UL, pflags, (unsigned long)T_MAP_SHARED,
+                 (unsigned long)fd, T19_OFF_CQ_RING);
+    ck(c->ret_written && (c->ret > 0), "T19: mmap CQ ring -> 地址");
+    cq_va = (unsigned long)c->ret;
+    (void)call6x(c, T_NR_MMAP, 0UL, 0x1000UL, pflags, (unsigned long)T_MAP_SHARED,
+                 (unsigned long)fd, T19_OFF_SQES);
+    ck(c->ret_written && (c->ret > 0), "T19: mmap SQE 数组 -> 地址");
+    sqe_va = (unsigned long)c->ret;
+    ck_u(u_get32(T19_GI(sq_va) + 8u), 7u, "T19: SQ ring_mask=7");
+    ck_u(u_get32(T19_GI(cq_va) + 12u), 16u, "T19: CQ ring_entries=16");
+
+    /* ===== enter：坏参数 ===== */
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)fd, 0UL, 0UL, 0x8UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T19: enter 未知 flags -> -EINVAL");
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)fd, 9UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T19: enter to_submit>entries -> -EINVAL");
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)fd, 0UL, 17UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T19: enter min_complete>cq_entries -> -EINVAL");
+    (void)call5(c, T_NR_IO_URING_ENTER, 99UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T19: enter 坏 fd -> -EBADF");
+
+    /* ===== NOP ===== */
+    t19_sqe(sqe_va, 0u, T19_OP_NOP, 0, 0ull, 0ull, 0u, 0xAAull);
+    t19_sq_arr(sq_va, 7u, 0u, 0u);
+    t19_sq_tail(sq_va, 1u);
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)fd, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "T19: enter 提交 1 个 NOP -> 返回 1");
+    ck_u(t19_sq_head(sq_va), 1u, "T19: SQ head 推进到 1");
+    ck_u(t19_cq_tail(cq_va), 1u, "T19: CQ tail=1");
+    ck_u(t19_cqe_res(cq_va, 0u), 0u, "T19: NOP res=0");
+    ck(t19_cqe_ud(cq_va, 0u) == 0xAAull, "T19: NOP user_data 原样回来");
+
+    /* ===== memfd WRITE / READ（off=当前偏移 与 显式偏移两种语义） ===== */
+    u_put_str(T19_NAME_OFF, "t19ring");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T19_NAME_OFF), 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T19: memfd_create -> fd");
+    mfd = (int)(int32)c->ret;
+    u_put32(T19_DATA_OFF, 0x64636261u);                 /* "abcd" */
+    /* WRITE，off = ~0ull（走 fd 当前偏移并推进） */
+    t19_sqe(sqe_va, 1u, T19_OP_WRITE, mfd, 0xFFFFFFFFFFFFFFFFull, data, 4u, 0xBBull);
+    t19_sq_arr(sq_va, 7u, 1u, 1u);
+    t19_sq_tail(sq_va, 2u);
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)fd, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "T19: enter 提交 WRITE");
+    ck_u(t19_cqe_res(cq_va, 1u), 4u, "T19: WRITE res=4");
+    /* READ，显式 off=0 */
+    memset(&g_user[T19_DATA_OFF], 0, 16u);
+    t19_sqe(sqe_va, 2u, T19_OP_READ, mfd, 0ull, data, 4u, 0xCCull);
+    t19_sq_arr(sq_va, 7u, 2u, 2u);
+    t19_sq_tail(sq_va, 3u);
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)fd, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "T19: enter 提交 READ");
+    ck_u(t19_cqe_res(cq_va, 2u), 4u, "T19: READ res=4");
+    ck_u(u_get32(T19_DATA_OFF), 0x64636261u, "T19: READ 内容 = abcd");
+    /* READV，两个 iovec 各 2 字节 */
+    u_put32(T19_VEC_OFF + 0u, (uint32)u_ptr(T19_DATA_OFF));
+    u_put32(T19_VEC_OFF + 4u, 2u);
+    u_put32(T19_VEC_OFF + 8u, (uint32)u_ptr(T19_DATA_OFF + 2u));
+    u_put32(T19_VEC_OFF + 12u, 2u);
+    memset(&g_user[T19_DATA_OFF], 0, 16u);
+    t19_sqe(sqe_va, 3u, T19_OP_READV, mfd, 0ull, u_ptr(T19_VEC_OFF), 2u, 0xDDull);
+    t19_sq_arr(sq_va, 7u, 3u, 3u);
+    t19_sq_tail(sq_va, 4u);
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)fd, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "T19: enter 提交 READV");
+    ck_u(t19_cqe_res(cq_va, 3u), 4u, "T19: READV res=4");
+    ck_u(u_get32(T19_DATA_OFF), 0x64636261u, "T19: READV 内容 = abcd");
+
+    /* ===== FSYNC（memfd 成功 / 坏 fd 报错） ===== */
+    t19_sqe(sqe_va, 4u, T19_OP_FSYNC, mfd, 0ull, 0ull, 0u, 0xE1ull);
+    t19_sq_arr(sq_va, 7u, 4u, 4u);
+    t19_sq_tail(sq_va, 5u);
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)fd, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "T19: enter 提交 FSYNC");
+    ck_u(t19_cqe_res(cq_va, 4u), 0u, "T19: FSYNC(memfd) res=0");
+    t19_sqe(sqe_va, 5u, T19_OP_FSYNC, 99, 0ull, 0ull, 0u, 0xE2ull);
+    t19_sq_arr(sq_va, 7u, 5u, 5u);
+    t19_sq_tail(sq_va, 6u);
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)fd, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "T19: enter 提交 FSYNC 坏 fd");
+    ck_u(t19_cqe_res(cq_va, 5u), (uint32)(-T_EBADF), "T19: FSYNC 坏 fd res=-EBADF");
+
+    /* ===== 未知 opcode -> CQE res = -EINVAL ===== */
+    t19_sqe(sqe_va, 6u, 100u, 0, 0ull, 0ull, 0u, 0xEEull);
+    t19_sq_arr(sq_va, 7u, 6u, 6u);
+    t19_sq_tail(sq_va, 7u);
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)fd, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "T19: enter 提交未知 opcode");
+    ck_u(t19_cqe_res(cq_va, 6u), (uint32)(-T_EINVAL), "T19: 未知 opcode res=-EINVAL");
+
+    /* ===== CLOSE 一个 memfd，再关一次 -> -EBADF ===== */
+    u_put_str(T19_NAME_OFF, "t19close");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T19_NAME_OFF), 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T19: memfd_create #2 -> fd");
+    {
+        int cfd = (int)(int32)c->ret;
+
+        t19_sqe(sqe_va, 7u, T19_OP_CLOSE, cfd, 0ull, 0ull, 0u, 0xF1ull);
+        t19_sq_arr(sq_va, 7u, 7u, 7u);
+        t19_sq_tail(sq_va, 8u);
+        (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)fd, 1UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 1, "T19: enter 提交 CLOSE");
+        ck_u(t19_cqe_res(cq_va, 7u), 0u, "T19: CLOSE res=0");
+        (void)call(c, T_NR_CLOSE, (unsigned long)cfd, 0UL, 0UL, 0UL);
+        ck_ret(c, -T_EBADF, "T19: uring CLOSE 之后普通 close -> -EBADF");
+    }
+
+    /* ===== register：不做任何注册，一律 -EINVAL；坏 fd -EBADF ===== */
+    (void)call(c, T_NR_IO_URING_REGISTER, (unsigned long)fd, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T19: register -> -EINVAL（不支持任何 op）");
+    (void)call(c, T_NR_IO_URING_REGISTER, 99UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T19: register 坏 fd -> -EBADF");
+    (void)call(c, T_NR_IO_URING_REGISTER, (unsigned long)mfd, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T19: register 非 uring fd -> -EINVAL");
+
+    (void)call(c, T_NR_CLOSE, (unsigned long)mfd, 0UL, 0UL, 0UL);
+
+    /* ===== 第二轮：环映射/参数面/READ-WRITE 的类型与错误面 =====
+     * 第一轮只验「正常段」；这里把 rw/rwv 的每条判据和 setup/mmap/enter 的
+     * 错误出口都走一遍，覆盖率与语义一起钉住。 */
+    fresh(c);
+    memset(&g_user[T19_P_OFF], 0, 128u);
+    (void)call(c, T_NR_IO_URING_SETUP, 8UL, params, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T19b: setup(8) -> fd");
+    fd = (int)(int32)c->ret;
+    /* 环还没映射，先拿一个越过堆顶的长度：长度守卫要优先于映射状态报错 */
+    (void)call6x(c, T_NR_MMAP, 0UL, 0x20000000UL, pflags,
+                 (unsigned long)T_MAP_SHARED, (unsigned long)fd, T19_OFF_SQ_RING);
+    ck_ret(c, -T_ENOMEM, "T19b: mmap 长度越界 -> -ENOMEM");
+    (void)call6x(c, T_NR_MMAP, 0UL, 0x1000UL, pflags,
+                 (unsigned long)T_MAP_SHARED, (unsigned long)fd, T19_OFF_SQ_RING);
+    ck(c->ret_written && (c->ret > 0), "T19b: mmap SQ ring");
+    sq_va = (unsigned long)c->ret;
+    (void)call6x(c, T_NR_MMAP, 0UL, 0x1000UL, pflags,
+                 (unsigned long)T_MAP_SHARED, (unsigned long)fd, T19_OFF_CQ_RING);
+    ck(c->ret_written && (c->ret > 0), "T19b: mmap CQ ring");
+    cq_va = (unsigned long)c->ret;
+    (void)call6x(c, T_NR_MMAP, 0UL, 0x1000UL, pflags,
+                 (unsigned long)T_MAP_SHARED, (unsigned long)fd, T19_OFF_CQ_RING);
+    ck_ret(c, -T_EINVAL, "T19b: mmap CQ 重复 -> -EINVAL");
+    (void)call6x(c, T_NR_MMAP, 0UL, 0x1000UL, pflags,
+                 (unsigned long)T_MAP_SHARED, (unsigned long)fd, T19_OFF_SQES);
+    ck(c->ret_written && (c->ret > 0), "T19b: mmap SQE");
+    sqe_va = (unsigned long)c->ret;
+    (void)call6x(c, T_NR_MMAP, 0UL, 0x1000UL, pflags,
+                 (unsigned long)T_MAP_SHARED, (unsigned long)fd, T19_OFF_SQES);
+    ck_ret(c, -T_EINVAL, "T19b: mmap SQE 重复 -> -EINVAL");
+
+    u_put_str(T19_NAME_OFF, "t19b");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T19_NAME_OFF), 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T19b: memfd -> fd");
+    mfd = (int)(int32)c->ret;
+
+    /* 普通文件与管道：给 rw/rwv 的「文件只读」「非文件类型」两条判据当靶子 */
+    g_stat_rc = 0;
+    g_stat_size = 64u;
+    g_stat_mode = 0u;
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T19b: open 普通文件 -> fd");
+    ffd = (int)(int32)c->ret;
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T19b: pipe2 成功");
+    u_get(T_DATA_OFF, pipefds, 8u);
+    pfd = (int)pipefds[0];
+
+    /* --- READ 的类型/参数面 --- */
+    ck_u(t19_one(c, fd, sq_va, cq_va, sqe_va, T19_OP_READ, 99, 0ull, data,
+                 4u, 0x101ull, 0u),
+         (unsigned long)(-T_EBADF), "T19b: READ 坏 fd -> -EBADF");
+    ck_u(t19_one(c, fd, sq_va, cq_va, sqe_va, T19_OP_READ, pfd, 0ull, data,
+                 4u, 0x102ull, 1u),
+         (unsigned long)(-T_EOPNOTSUPP), "T19b: READ 管道 -> -EOPNOTSUPP");
+    ck_u(t19_one(c, fd, sq_va, cq_va, sqe_va, T19_OP_WRITE, ffd, 0ull, data,
+                 4u, 0x103ull, 2u),
+         (unsigned long)(-T_EOPNOTSUPP), "T19b: WRITE 普通文件 -> -EOPNOTSUPP");
+    ck_u(t19_one(c, fd, sq_va, cq_va, sqe_va, T19_OP_READ, mfd, 0x100000000ull,
+                 data, 4u, 0x104ull, 3u),
+         (unsigned long)(-T_EINVAL), "T19b: READ off 超 32 位 -> -EINVAL");
+    ck_u(t19_one(c, fd, sq_va, cq_va, sqe_va, T19_OP_READ, mfd, 0ull, data,
+                 0u, 0x105ull, 4u),
+         0u, "T19b: READ len=0 -> 0");
+    ck_u(t19_one(c, fd, sq_va, cq_va, sqe_va, T19_OP_READ, mfd, 0ull, 0ull,
+                 4u, 0x106ull, 5u),
+         (unsigned long)(-T_EFAULT), "T19b: READ addr=0 -> -EFAULT");
+
+    /* --- READ 落普通文件：三块 / 短读 / EOF / 读错 / 回拷失败 --- */
+    g_file_len = 300u;
+    for(i = 0u; i < g_file_len; i++)
+    {
+        g_file[i] = (uint8)(i & 0xFFu);
+    }
+    memset(&g_user[T19_DATA_OFF], 0, 400u);
+    ck_u(t19_one(c, fd, sq_va, cq_va, sqe_va, T19_OP_READ, ffd,
+                 0xFFFFFFFFFFFFFFFFull, data, 300u, 0x110ull, 6u),
+         300u, "T19b: READ 文件 300 字节（off=当前偏移，跨三个 128 块）");
+    ck_u(t19_one(c, fd, sq_va, cq_va, sqe_va, T19_OP_READ, ffd, 300ull, data,
+                 4u, 0x111ull, 7u),
+         0u, "T19b: READ 文件已到 EOF -> 0");
+    ck_u(t19_one(c, fd, sq_va, cq_va, sqe_va, T19_OP_READ, ffd, 0ull, data,
+                 1000u, 0x112ull, 0u),
+         300u, "T19b: READ 文件短读 -> 300");
+    g_read_rc = -1;
+    ck_u(t19_one(c, fd, sq_va, cq_va, sqe_va, T19_OP_READ, ffd, 0ull, data,
+                 8u, 0x113ull, 1u),
+         (unsigned long)(-T_EIO), "T19b: READ 文件读错 -> -EIO");
+    g_read_rc = 0;
+    ck_u(t19_one(c, fd, sq_va, cq_va, sqe_va, T19_OP_READ, ffd, 0ull,
+                 u_ptr((uint32)U_SIZE - 2u), 8u, 0x114ull, 2u),
+         (unsigned long)(-T_EFAULT), "T19b: READ 回拷越过窗口 -> -EFAULT");
+
+    /* --- READV / WRITEV --- */
+    ck_u(t19_one(c, fd, sq_va, cq_va, sqe_va, T19_OP_READV, 99, 0ull,
+                 u_ptr(T19_VEC_OFF), 1u, 0x120ull, 3u),
+         (unsigned long)(-T_EBADF), "T19b: READV 坏 fd -> -EBADF");
+    ck_u(t19_one(c, fd, sq_va, cq_va, sqe_va, T19_OP_READV, pfd, 0ull,
+                 u_ptr(T19_VEC_OFF), 1u, 0x121ull, 4u),
+         (unsigned long)(-T_EOPNOTSUPP), "T19b: READV 管道 -> -EOPNOTSUPP");
+    ck_u(t19_one(c, fd, sq_va, cq_va, sqe_va, T19_OP_READV, mfd, 0ull,
+                 u_ptr(T19_VEC_OFF), 1025u, 0x122ull, 5u),
+         (unsigned long)(-T_EINVAL), "T19b: READV 段数超上限 -> -EINVAL");
+    ck_u(t19_one(c, fd, sq_va, cq_va, sqe_va, T19_OP_READV, mfd, 0ull,
+                 u_ptr(T19_VEC_OFF), 0u, 0x123ull, 6u),
+         0u, "T19b: READV 段数 0 -> 0");
+    ck_u(t19_one(c, fd, sq_va, cq_va, sqe_va, T19_OP_READV, mfd, 0ull,
+                 u_ptr((uint32)U_SIZE), 1u, 0x124ull, 7u),
+         (unsigned long)(-T_EFAULT), "T19b: READV iovec 读不出 -> -EFAULT");
+    ck_u(t19_one(c, fd, sq_va, cq_va, sqe_va, T19_OP_READV, mfd,
+                 0x100000000ull, u_ptr(T19_VEC_OFF), 1u, 0x125ull, 0u),
+         (unsigned long)(-T_EINVAL), "T19b: READV off 超 32 位 -> -EINVAL");
+    /* 单段长度为 0 的 iovec：跳过，整体 0 */
+    u_put32(T19_VEC_OFF + 0u, (uint32)u_ptr(T19_DATA_OFF));
+    u_put32(T19_VEC_OFF + 4u, 0u);
+    ck_u(t19_one(c, fd, sq_va, cq_va, sqe_va, T19_OP_READV, mfd, 0ull,
+                 u_ptr(T19_VEC_OFF), 1u, 0x126ull, 1u),
+         0u, "T19b: READV 空 iov 段 -> 0");
+    /* WRITEV 两段各 2 字节：off=~0，走 rwv 的 advance 分支 */
+    u_put32(T19_DATA_OFF, 0x64636261u);
+    u_put32(T19_VEC_OFF + 0u, (uint32)u_ptr(T19_DATA_OFF));
+    u_put32(T19_VEC_OFF + 4u, 2u);
+    u_put32(T19_VEC_OFF + 8u, (uint32)u_ptr(T19_DATA_OFF + 2u));
+    u_put32(T19_VEC_OFF + 12u, 2u);
+    ck_u(t19_one(c, fd, sq_va, cq_va, sqe_va, T19_OP_WRITEV, mfd,
+                 0xFFFFFFFFFFFFFFFFull, u_ptr(T19_VEC_OFF), 2u, 0x127ull, 2u),
+         4u, "T19b: WRITEV 两段 -> 4");
+    /* WRITEV 落普通文件：rw 先回 -EOPNOTSUPP，rwv 原样透出 */
+    u_put32(T19_VEC_OFF + 4u, 2u);
+    ck_u(t19_one(c, fd, sq_va, cq_va, sqe_va, T19_OP_WRITEV, ffd, 0ull,
+                 u_ptr(T19_VEC_OFF), 1u, 0x128ull, 3u),
+         (unsigned long)(-T_EOPNOTSUPP), "T19b: WRITEV 普通文件 -> -EOPNOTSUPP");
+    /* READV 落普通文件，段长大于文件：短段即停 */
+    u_put32(T19_VEC_OFF + 4u, 1000u);
+    ck_u(t19_one(c, fd, sq_va, cq_va, sqe_va, T19_OP_READV, ffd, 0ull,
+                 u_ptr(T19_VEC_OFF), 1u, 0x129ull, 4u),
+         300u, "T19b: READV 文件短段 -> 300");
+
+    /* --- FSYNC / CLOSE 的类型面 --- */
+    ck_u(t19_one(c, fd, sq_va, cq_va, sqe_va, T19_OP_FSYNC, pfd, 0ull, 0ull,
+                 0u, 0x12Aull, 5u),
+         (unsigned long)(-T_EINVAL), "T19b: FSYNC 管道 -> -EINVAL");
+    ck_u(t19_one(c, fd, sq_va, cq_va, sqe_va, T19_OP_CLOSE, 99, 0ull, 0ull,
+                 0u, 0x12Bull, 6u),
+         (unsigned long)(-T_EBADF), "T19b: CLOSE 坏 fd -> -EBADF");
+
+    /* --- enter 环自身的一致性：tail < head，数组项指向越界 slot --- */
+    t19_sq_tail(sq_va, 0u);
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)fd, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T19b: enter tail<head -> -EINVAL");
+    {
+        uint32 pos = t19_sq_head(sq_va);
+        uint32 ct  = t19_cq_drain(cq_va);
+
+        t19_sqe(sqe_va, 0u, T19_OP_NOP, 0, 0ull, 0ull, 0u, 0x77ull);
+        t19_sq_arr(sq_va, 7u, pos, 9u);     /* slot 9 >= entries(8) */
+        t19_sq_tail(sq_va, pos + 1u);
+        (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)fd, 1UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 1, "T19b: 提交越界 slot");
+        ck_u(t19_cqe_res(cq_va, ct & 15u), (unsigned long)(-T_EINVAL),
+             "T19b: 越界 slot res=-EINVAL");
+        ck(t19_cqe_ud(cq_va, ct & 15u) == 0ull, "T19b: 越界 slot user_data=0");
+    }
+
+    /* --- setup 的三条失败面 --- */
+    fresh(c);
+    memset(&g_user[T19_P_OFF], 0, 128u);
+    /* params 尾部：+8 处的 flags 都读不出来 */
+    (void)call(c, T_NR_IO_URING_SETUP, 8UL, u_ptr((uint32)U_SIZE - 4u), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T19b: setup params 尾越界（读 flags）-> -EFAULT");
+    /* params 头部：flags 读得出、112 字节回填写不下 */
+    (void)call(c, T_NR_IO_URING_SETUP, 8UL, u_ptr((uint32)U_SIZE - 100u), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T19b: setup params 回填越界 -> -EFAULT");
+    (void)call(c, T_NR_IO_URING_SETUP, 8UL, params, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3),
+       "T19b: 回填失败后 setup 仍可用（对象槽已归还）");
+
+    /* 连续 5 个 setup：第 5 个撞 LX_URING_MAX=4 -> -ENFILE */
+    fresh(c);
+    memset(&g_user[T19_P_OFF], 0, 128u);
+    for(k = 0u; k < 4u; k++)
+    {
+        (void)call(c, T_NR_IO_URING_SETUP, 8UL, params, 0UL, 0UL);
+        ck(c->ret_written && ((int32)c->ret >= 3), "T19b: 连续 setup 前 4 个成功");
+    }
+    (void)call(c, T_NR_IO_URING_SETUP, 8UL, params, 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "T19b: 第 5 个 setup -> -ENFILE（uring 对象槽满）");
+
+    /* fd 表满时 setup 装不上 fd：对象槽要回滚 */
+    fresh(c);
+    memset(&g_user[T19_P_OFF], 0, 128u);
+    g_stat_rc = 0;
+    g_stat_size = 64u;
+    g_stat_mode = 0u;
+    u_put_str(T_PATH_OFF, "/a.txt");
+    for(k = 0u; k < 8u; k++)
+    {
+        (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+                   u_ptr(T_PATH_OFF), 0UL, 0UL);
+        ck(c->ret_written && ((int32)c->ret >= 3), "T19b: 占满 fd 表");
+    }
+    (void)call(c, T_NR_IO_URING_SETUP, 8UL, params, 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "T19b: fd 表满 -> setup -ENFILE");
+
+    /* ===== CQ 溢出计数：entries=2 -> cq=4，连交 6 个 NOP，后 2 个溢出 ===== */
+    fresh(c);
+    memset(&g_user[T19_P_OFF], 0, 128u);
+    (void)call(c, T_NR_IO_URING_SETUP, 2UL, params, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T19: setup(2) -> fd");
+    fd = (int)(int32)c->ret;
+    (void)call6x(c, T_NR_MMAP, 0UL, 0x1000UL, pflags, (unsigned long)T_MAP_SHARED,
+                 (unsigned long)fd, T19_OFF_SQ_RING);
+    sq_va = (unsigned long)c->ret;
+    (void)call6x(c, T_NR_MMAP, 0UL, 0x1000UL, pflags, (unsigned long)T_MAP_SHARED,
+                 (unsigned long)fd, T19_OFF_CQ_RING);
+    cq_va = (unsigned long)c->ret;
+    (void)call6x(c, T_NR_MMAP, 0UL, 0x1000UL, pflags, (unsigned long)T_MAP_SHARED,
+                 (unsigned long)fd, T19_OFF_SQES);
+    sqe_va = (unsigned long)c->ret;
+    t19_sqe(sqe_va, 0u, T19_OP_NOP, 0, 0ull, 0ull, 0u, 0x01ull);
+    t19_sqe(sqe_va, 1u, T19_OP_NOP, 0, 0ull, 0ull, 0u, 0x02ull);
+    t19_sq_arr(sq_va, 1u, 0u, 0u);
+    t19_sq_arr(sq_va, 1u, 1u, 1u);
+    t19_sq_tail(sq_va, 2u);
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)fd, 2UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T19: 提交第 1 批 2 个");
+    t19_sq_tail(sq_va, 4u);
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)fd, 2UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T19: 提交第 2 批 2 个（CQ 满）");
+    ck_u(t19_cq_tail(cq_va), 4u, "T19: CQ tail 停在 4（满）");
+    t19_sq_tail(sq_va, 6u);
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)fd, 2UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T19: 提交第 3 批 2 个（溢出）");
+    ck_u(t19_cq_tail(cq_va), 4u, "T19: CQ tail 仍为 4");
+    ck_u(t19_cq_ovf(cq_va), 2u, "T19: overflow 计数=2");
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 int main(void)
@@ -21678,6 +22196,7 @@ int main(void)
     t_t16(&c);
     t_t17(&c);
     t_t18(&c);
+    t_t19(&c);
 #endif
     t_compat_t2d(&c);
     t_flock(&c);
