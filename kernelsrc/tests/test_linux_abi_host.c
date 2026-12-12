@@ -21305,6 +21305,159 @@ static void t_t16(t_ctx *c)
 #endif
 }
 
+/* =================================================  T17：unshare / setns /
+ * quotactl(_fd) 真语义 + nfsservctl 改 ENOSYS。偏移 0x5400 起是本批专用字符串
+ * 块（窗口内、不与既有用例重叠）。分支判据全部对齐内核源：unshare 的未知位
+ * EINVAL 先于命名空间 EPERM；setns 的 fd_empty→EBADF 先于 flags 校验；quotactl
+ * 的 type 先于 special；quotactl_fd 的 fd 先于 type。 */
+#define T17_STR_OFF            (0x5400u)
+
+#define T_ENOTBLK              (15)
+#define T_ENODEV               (19)
+
+#define T_NR_NFSSERVCTL        (42u)
+#define T_NR_QUOTACTL          (60u)
+#define T_NR_UNSHARE           (97u)
+#define T_NR_SETNS             (268u)
+#define T_NR_QUOTACTL_FD       (443u)
+
+/* CLONE_*（asm-generic linux/sched.h） */
+#define T17_CLONE_VM           (0x00000100u)
+#define T17_CLONE_FS           (0x00000200u)
+#define T17_CLONE_FILES        (0x00000400u)
+#define T17_CLONE_SIGHAND      (0x00000800u)
+#define T17_CLONE_THREAD       (0x00010000u)
+#define T17_CLONE_NEWNS        (0x00020000u)
+#define T17_CLONE_SYSVSEM      (0x00040000u)
+#define T17_CLONE_NEWUSER      (0x10000000u)
+#define T17_CLONE_NEWPID       (0x20000000u)
+#define T17_CLONE_IO           (0x80000000u)
+#define T17_EMPTY_MNTNS        (0x00100000u)   /* = CLONE_PARENT_SETTID 别名 */
+
+/* Q_* 命令，已 <<8 编码成完整 cmd（type 在低 8 位） */
+#define T17_Q_SYNC             (0x80000100u)
+#define T17_Q_QUOTAON          (0x80000200u)
+#define T17_Q_GETFMT           (0x80000400u)
+#define T17_Q_SETQUOTA         (0x80000800u)
+#define T17_CMD_TYPE3          (0x00000003u)   /* cmd=3 → type=3 → EINVAL */
+
+static void t_t17(t_ctx *c)
+{
+    int32 pfd;
+
+    /* ===== nfsservctl(42)：asm-generic sys_ni_syscall → ENOSYS ===== */
+    fresh(c);
+    (void)call(c, T_NR_NFSSERVCTL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T17: nfsservctl -> -ENOSYS");
+
+    /* ========================= unshare(97) ========================= */
+    fresh(c);
+    (void)call(c, T_NR_UNSHARE, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T17: unshare(0) -> 0");
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_FILES, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T17: unshare(CLONE_FILES) -> 0 (shared no-op)");
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_FS, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T17: unshare(CLONE_FS) -> 0");
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_SYSVSEM, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T17: unshare(CLONE_SYSVSEM) -> 0");
+    (void)call(c, T_NR_UNSHARE,
+               (unsigned long)(T17_CLONE_VM | T17_CLONE_THREAD | T17_CLONE_SIGHAND),
+               0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T17: unshare(VM|THREAD|SIGHAND) single-task -> 0");
+
+    /* 未知位 → EINVAL（0x1000 = CLONE_PIDFD，unshare 不接受） */
+    (void)call(c, T_NR_UNSHARE, 0x1000UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T17: unshare(0x1000) -> -EINVAL (unknown bit)");
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_IO, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T17: unshare(CLONE_IO) -> -EINVAL");
+
+    /* 命名空间位 → EPERM（无 ns 对象 / 无 CAP_SYS_ADMIN） */
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_NEWNS, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T17: unshare(NEWNS) -> -EPERM");
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_CLONE_NEWUSER, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T17: unshare(NEWUSER) -> -EPERM");
+    (void)call(c, T_NR_UNSHARE, (unsigned long)T17_EMPTY_MNTNS, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T17: unshare(EMPTY_MNTNS) -> -EPERM (alias -> NEWNS)");
+    /* 未知位优先于命名空间：NEWNS|CLONE_IO → EINVAL 而非 EPERM */
+    (void)call(c, T_NR_UNSHARE,
+               (unsigned long)(T17_CLONE_NEWNS | T17_CLONE_IO), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T17: unshare(NEWNS|IO) -> -EINVAL (unknown bit first)");
+
+    /* ========================== setns(268) ========================== */
+    fresh(c);
+    (void)call(c, T_NR_SETNS, 99UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T17: setns(bad fd) -> -EBADF");
+    (void)call(c, T_NR_SETNS, (unsigned long)-1, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T17: setns(-1) -> -EBADF");
+    (void)call(c, T_NR_SETNS, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T17: setns(std fd) -> -EINVAL");
+
+    (void)call(c, T_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T17: pidfd_open(self) -> fd");
+    pfd = (int32)c->ret;
+    (void)call(c, T_NR_SETNS, (unsigned long)pfd, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T17: setns(pidfd, flags=0) -> -EINVAL");
+    (void)call(c, T_NR_SETNS, (unsigned long)pfd, 0x1000UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T17: setns(pidfd, 0x1000) -> -EINVAL (outside NS_ALL)");
+    (void)call(c, T_NR_SETNS, (unsigned long)pfd, (unsigned long)T17_CLONE_NEWNS,
+               0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T17: setns(pidfd, NEWNS) -> -EPERM");
+    (void)call(c, T_NR_SETNS, (unsigned long)pfd, (unsigned long)T17_CLONE_NEWPID,
+               0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T17: setns(pidfd, NEWPID) -> -EPERM");
+
+    /* ========================= quotactl(60) ========================= */
+    fresh(c);
+    (void)call(c, T_NR_QUOTACTL, (unsigned long)T17_CMD_TYPE3, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T17: quotactl(type=3) -> -EINVAL");
+    (void)call(c, T_NR_QUOTACTL, (unsigned long)T17_Q_SYNC, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T17: quotactl(Q_SYNC, NULL) -> 0 (no quota volume)");
+    (void)call(c, T_NR_QUOTACTL, (unsigned long)T17_Q_GETFMT, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENODEV, "T17: quotactl(Q_GETFMT, NULL) -> -ENODEV");
+    (void)call(c, T_NR_QUOTACTL, (unsigned long)T17_Q_GETFMT, 0xDEADBEEFUL,
+               0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T17: quotactl(special bad ptr) -> -EFAULT");
+    u_put_str(T17_STR_OFF, "/dev/sda");
+    (void)call(c, T_NR_QUOTACTL, (unsigned long)T17_Q_GETFMT,
+               u_ptr(T17_STR_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ENOTBLK, "T17: quotactl(special=/dev/sda) -> -ENOTBLK");
+    /* Q_QUOTAON 的 addr 配额文件在 sb 失败后不会用到：addr 坏也回 ENOTBLK */
+    (void)call(c, T_NR_QUOTACTL, (unsigned long)T17_Q_QUOTAON,
+               u_ptr(T17_STR_OFF), 0UL, 0xDEADBEEFUL);
+    ck_ret(c, -T_ENOTBLK, "T17: quotactl(Q_QUOTAON, bad addr) -> -ENOTBLK (addr unused)");
+
+    /* ======================== quotactl_fd(443) ======================== */
+    fresh(c);
+    (void)call(c, T_NR_QUOTACTL_FD, 99UL, (unsigned long)T17_Q_GETFMT, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T17: quotactl_fd(bad fd) -> -EBADF");
+
+    /* 打开一个只读卷上的普通文件，得 LX_FD_FILE */
+    g_stat_rc = 0;
+    g_stat_mode = 0u;
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "T17: open file -> fd=3");
+
+    (void)call(c, T_NR_QUOTACTL_FD, 3UL, (unsigned long)T17_CMD_TYPE3, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T17: quotactl_fd(fd3, type=3) -> -EINVAL");
+    (void)call(c, T_NR_QUOTACTL_FD, 3UL, (unsigned long)T17_Q_SETQUOTA, 0UL, 0UL);
+    ck_ret(c, -T_EROFS, "T17: quotactl_fd(fd3, write cmd) -> -EROFS");
+    (void)call(c, T_NR_QUOTACTL_FD, 3UL, (unsigned long)T17_Q_GETFMT, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T17: quotactl_fd(fd3, read cmd) -> -ENOSYS");
+
+    /* memfd：匿名对象，mnt_want_write 成功但 sb 无 s_qcop → 读写都 ENOSYS */
+    u_put_str(T_PATH_OFF, "mem");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T17: memfd_create -> fd");
+    pfd = (int32)c->ret;
+    (void)call(c, T_NR_QUOTACTL_FD, (unsigned long)pfd,
+               (unsigned long)T17_Q_SETQUOTA, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T17: quotactl_fd(memfd, write cmd) -> -ENOSYS");
+    (void)call(c, T_NR_QUOTACTL_FD, (unsigned long)pfd,
+               (unsigned long)T17_Q_GETFMT, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T17: quotactl_fd(memfd, read cmd) -> -ENOSYS");
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 int main(void)
@@ -21361,6 +21514,7 @@ int main(void)
     t_t14(&c);
     t_t15(&c);
     t_t16(&c);
+    t_t17(&c);
 #endif
     t_compat_t2d(&c);
     t_flock(&c);

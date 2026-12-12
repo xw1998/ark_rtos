@@ -851,6 +851,8 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_EACCES                   (13)
 #define LX_ENOMEM                   (12)
 #define LX_EFAULT                   (14)
+#define LX_ENOTBLK                  (15)    /* quotactl：没有块设备节点 */
+#define LX_ENODEV                   (19)    /* quotactl：没有挂载该特殊设备 */
 #define LX_EBUSY                    (16)
 #define LX_EISDIR                   (21)
 #define LX_EINVAL                   (22)
@@ -12635,6 +12637,276 @@ static int32 lx_lookup_dcookie(void *p_ctx)
     return -LX_ENOENT;
 }
 
+/* ------------------------------------------------- T17：进程 / 命名空间 / 配额
+ *
+ * unshare(97) / setns(268) / quotactl(60) / quotactl_fd(443) 四个号按 Linux
+ * 真实分支判别落地；nfsservctl(42) 的事实是 asm-generic 的 sys_ni_syscall，
+ * 表态表里从 -EPERM 改成 -ENOSYS。
+ *
+ * 本内核没有命名空间对象（没有 mnt/uts/ipc/user/pid/net/cgroup ns），也没有
+ * 任何带配额的卷或块设备节点；这些边界一律如实返回 Linux 会最先撞到的
+ * errno，不假装成功：命名空间位 → -EPERM（ns_capable / CAP_SYS_ADMIN 失败），
+ * 配额设备路径 → -ENOTBLK（lookup_bdev 找不到块设备），只读卷上的写命令 →
+ * -EROFS（mnt_want_write 先撞），本层没有任何文件系统带 s_qcop → 其余读
+ * 命令 -ENOSYS。分支顺序与内核源逐条对齐（check_unshare_flags 的 EINVAL 在
+ * 前，ns_capable 的 EPERM 在后；quotactl 先判 type 再判 special）。
+ *
+ * 这里的 CLONE_* 位用 T17 前缀单独定义：本文件线程档(FORK) 里另有一套
+ * LX_CLONE_* 只在 FORK==1 时存在，而 unshare/setns 要在所有档都能编。 */
+
+/* clone(2)/unshare(2) 的旗标位（asm-generic 的 linux/sched.h）。 */
+#define LX_T17_CLONE_VM             (0x00000100u)
+#define LX_T17_CLONE_FS             (0x00000200u)
+#define LX_T17_CLONE_FILES          (0x00000400u)
+#define LX_T17_CLONE_SIGHAND        (0x00000800u)
+#define LX_T17_CLONE_THREAD         (0x00010000u)
+#define LX_T17_CLONE_NEWNS          (0x00020000u)
+#define LX_T17_CLONE_SYSVSEM        (0x00040000u)
+#define LX_T17_CLONE_NEWCGROUP      (0x02000000u)
+#define LX_T17_CLONE_NEWUTS         (0x04000000u)
+#define LX_T17_CLONE_NEWIPC         (0x08000000u)
+#define LX_T17_CLONE_NEWUSER        (0x10000000u)
+#define LX_T17_CLONE_NEWPID         (0x20000000u)
+#define LX_T17_CLONE_NEWNET         (0x40000000u)
+/* UNSHARE_EMPTY_MNTNS 在 32 位上别名 CLONE_PARENT_SETTID（0x00100000）：内核
+ * 用它把「共享 mntns 的空懒拷贝」当 NEWNS 处理，最终同样撞 ns_capable。这里
+ * 照搬别名值，让 0x00100000 也走命名空间 EPERM 分支，与内核一致。 */
+#define LX_T17_EMPTY_MNTNS          (0x00100000u)
+
+/* CLONE_NS_ALL = 全部命名空间位（不含内核内部的 NEWTIME）。 */
+#define LX_T17_NS_ALL  (LX_T17_CLONE_NEWNS | LX_T17_CLONE_NEWCGROUP | \
+                        LX_T17_CLONE_NEWUTS | LX_T17_CLONE_NEWIPC | \
+                        LX_T17_CLONE_NEWUSER | LX_T17_CLONE_NEWPID | \
+                        LX_T17_CLONE_NEWNET)
+
+/* check_unshare_flags 接受的全部位：线程组/fs/文件/sighand/vm/sysvsem + 全部
+ * 命名空间 + UNSHARE_EMPTY_MNTNS。不在其中的位一律 -EINVAL。 */
+#define LX_T17_UNSHARE_OK  (LX_T17_CLONE_THREAD | LX_T17_CLONE_FS | \
+                            LX_T17_CLONE_SIGHAND | LX_T17_CLONE_VM | \
+                            LX_T17_CLONE_FILES | LX_T17_CLONE_SYSVSEM | \
+                            LX_T17_NS_ALL | LX_T17_EMPTY_MNTNS)
+
+/* 当前线程组里除我之外还有几个活着的任务（复用于 unshare 的
+ * thread_group_empty / single_threaded 判定）。非线程档恒 0。 */
+#if (ARKRTOS_USE_LINUX_FORK == 1) && (ARKRTOS_USE_LINUX_THREAD == 1)
+static uint32 lx_proc_others_live(uint32 slot, int32 task_id);
+#endif
+
+static uint32 lx_t17_group_extra(void)
+{
+#if (ARKRTOS_USE_LINUX_FORK == 1) && (ARKRTOS_USE_LINUX_THREAD == 1)
+    int32 slot = lx_proc_find((int32)arkrtos_current_task_id);
+
+    if(slot < 0)
+    {
+        return 0u;
+    }
+    return lx_proc_others_live((uint32)slot, (int32)arkrtos_current_task_id);
+#else
+    return 0u;
+#endif
+}
+
+/* 一个 fd 是否「打开着」：0..2 恒视为打开（标准流可以是未绑定的黑洞），其余
+ * 查打开表。与 setns / quotactl_fd 的 fd_empty 判据对齐。 */
+static int32 lx_t17_fd_open(int32 fd)
+{
+    if((fd >= 0) && (fd <= 2))
+    {
+        return 1;
+    }
+    return (lx_fd_find(fd) >= 0) ? 1 : 0;
+}
+
+/* unshare(97)：按 ksys_unshare 的顺序落地。 */
+static int32 lx_unshare(void *p_ctx)
+{
+    unsigned long flags = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32 f;
+
+    /* 用户态 flags 是 32 位；上界清零，避免 64 位 port 上把高位垃圾当位。 */
+    flags &= 0xFFFFFFFFul;
+    /* 隐含位：与内核逐条一致。 */
+    if((flags & LX_T17_CLONE_NEWUSER) != 0ul)
+    {
+        flags |= (LX_T17_CLONE_THREAD | LX_T17_CLONE_FS);
+    }
+    if((flags & LX_T17_CLONE_VM) != 0ul)
+    {
+        flags |= LX_T17_CLONE_SIGHAND;
+    }
+    if((flags & LX_T17_CLONE_SIGHAND) != 0ul)
+    {
+        flags |= LX_T17_CLONE_THREAD;
+    }
+    if((flags & LX_T17_EMPTY_MNTNS) != 0ul)
+    {
+        flags |= LX_T17_CLONE_NEWNS;
+    }
+    if((flags & LX_T17_CLONE_NEWNS) != 0ul)
+    {
+        flags |= LX_T17_CLONE_FS;
+    }
+    f = (uint32)flags;
+
+    /* check_unshare_flags：先拦未知位，再拦「组内还有别的任务」。
+     * thread_group_empty / single_threaded 在本内核里是同一件事：组里是否
+     * 只剩当前任务。 */
+    if((f & ~(uint32)LX_T17_UNSHARE_OK) != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    if((f & (LX_T17_CLONE_THREAD | LX_T17_CLONE_SIGHAND | LX_T17_CLONE_VM)) != 0u)
+    {
+        if(lx_t17_group_extra() > 0u)
+        {
+            return -LX_EINVAL;
+        }
+    }
+    /* 命名空间：本内核没有任何命名空间对象，ns_capable 一律失败 → EPERM。
+     * NEWUSER 走 unshare_userns，本层同样没有 user ns → EPERM。 */
+    if((f & (uint32)(LX_T17_NS_ALL & ~LX_T17_CLONE_NEWUSER)) != 0u)
+    {
+        return -LX_EPERM;
+    }
+    if((f & LX_T17_CLONE_NEWUSER) != 0u)
+    {
+        return -LX_EPERM;
+    }
+    /* 剩下的共享位（FILES/FS/SYSVSEM，单任务下的 VM/THREAD/SIGHAND）：本内核
+     * 进程状态槽只有一份，按「真·空操作」成功。 */
+    return 0;
+}
+
+/* setns(268)：按 SYSCALL_DEFINE2(setns) 的分支落地。 */
+static int32 lx_setns(void *p_ctx)
+{
+    int32 fd = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long flags = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    int32 idx;
+    uint8 kind;
+
+    if(lx_t17_fd_open(fd) == 0)
+    {
+        return -LX_EBADF;
+    }
+    if((fd >= 0) && (fd <= 2))
+    {
+        /* 标准流既不是命名空间句柄，也不是 pidfd → 内核走最后的 else →
+         * EINVAL。 */
+        return -LX_EINVAL;
+    }
+    idx  = lx_fd_find(fd);
+    kind = s_fd[idx].kind;
+    if(kind == (uint8)LX_FD_PIDFD)
+    {
+        /* check_setns_flags：flags == 0 或含 NS_ALL 之外的位 → EINVAL；合法
+         * 子集则进 validate_nsset，本机无命名空间且无 CAP_SYS_ADMIN →
+         * ptrace_may_access / ns_capable 失败 → EPERM。 */
+        if((flags == 0ul) ||
+           ((flags & ~(unsigned long)(uint32)LX_T17_NS_ALL) != 0ul))
+        {
+            return -LX_EINVAL;
+        }
+        return -LX_EPERM;
+    }
+    /* 既不是 proc 的命名空间句柄、也不是 pidfd：本层不提供 ns 文件，一律按
+     * 内核最后的 else 回 EINVAL。 */
+    return -LX_EINVAL;
+}
+
+/* quotactl(60)：按 SYSCALL_DEFINE4(quotactl) 落地。 */
+static int32 lx_quotactl(void *p_ctx)
+{
+    uint32 cmd = (uint32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long special = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32 cmds;
+    uint32 type;
+    char   buf[LX_PATH_MAX];
+    int32  rc;
+
+    cmds = cmd >> 8;
+    type = cmd & 0xFFu;
+    if(type >= 3u)                       /* MAXQUOTAS */
+    {
+        return -LX_EINVAL;
+    }
+    if(special == 0ul)
+    {
+        /* 无设备：Q_SYNC 遍历所有配额卷同步 —— 本机无启用配额的卷，同步无事
+         * 可做，如实回 0；其它命令没有设备 → ENODEV。 */
+        if(cmds == 0x800001u)            /* Q_SYNC */
+        {
+            return 0;
+        }
+        return -LX_ENODEV;
+    }
+    /* 有设备：先解析 special 路径（坏指针 → EFAULT），再查块设备。本层 VFS
+     * 没有任何 S_IFBLK 节点，lookup_bdev 对一切可解析路径必回 ENOTBLK。
+     * （Q_QUOTAON 的 addr 配额文件要等 sb 解析成功后才会被用到，而 sb 在这里
+     * 已先失败，故 addr 不参与返回。） */
+    rc = lx_copy_user_str(special, buf, (uint32)sizeof(buf));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    return -LX_ENOTBLK;
+}
+
+/* quotactl 读类命令判定（quotactl_cmd_write 的补集）：白名单里的回 1，其余全
+ * 当写命令。与内核逐条一致 —— 注意 Q_GETQUOTA / Q_GETNEXTQUOTA 也不在白名单
+ * 里，内核同样按写处理。 */
+static int32 lx_t17_quotactl_is_read(uint32 cmds)
+{
+    switch(cmds)
+    {
+    case 0x800001u:                      /* Q_SYNC */
+    case 0x800004u:                      /* Q_GETFMT */
+    case 0x800005u:                      /* Q_GETINFO */
+    case 0x5803u:                        /* Q_XGETQUOTA */
+    case 0x5805u:                        /* Q_XGETQSTAT */
+    case 0x5807u:                        /* Q_XQUOTASYNC */
+    case 0x5808u:                        /* Q_XGETQSTATV */
+    case 0x5809u:                        /* Q_XGETNEXTQUOTA */
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* quotactl_fd(443)：按 SYSCALL_DEFINE4(quotactl_fd) 落地。 */
+static int32 lx_quotactl_fd(void *p_ctx)
+{
+    int32  fd = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32 cmd = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32 cmds;
+    uint32 type;
+    int32  idx;
+    uint8  kind;
+
+    if(lx_t17_fd_open(fd) == 0)
+    {
+        return -LX_EBADF;
+    }
+    cmds = cmd >> 8;
+    type = cmd & 0xFFu;
+    if(type >= 3u)                       /* MAXQUOTAS */
+    {
+        return -LX_EINVAL;
+    }
+    idx  = lx_any_idx(fd);
+    kind = (idx >= 0) ? s_fd[idx].kind : (uint8)0xFFu;
+    if(((kind == (uint8)LX_FD_FILE) || (kind == (uint8)LX_FD_DIR)) &&
+       (lx_t17_quotactl_is_read(cmds) == 0))
+    {
+        /* 普通文件/目录在本层挂在只读卷上，mnt_want_write 先撞 EROFS。 */
+        return -LX_EROFS;
+    }
+    /* 其余（含 memfd/管道/匿名对象，或只读命令本身）：本层没有任何带 s_qcop
+     * 的文件系统 → do_quotactl 第一条就回 ENOSYS。 */
+    return -LX_ENOSYS;
+}
+
 /* times(153)：返回开机以来的 tick 数，并回填 struct tms。
  * CLK_TCK 按 100 定（Linux 的常见值），所以 tick = ms / 10；结构里四项都是
  * long（32 位目标 4 字节、64 位目标 8 字节）。**没有 CPU 计时**：utime 就是
@@ -21940,22 +22212,18 @@ static const lx_unsup_t s_lx_unsup[] =
     {   39u, -LX_EPERM  },   /* umount2 */
     {   40u, -LX_EPERM  },   /* mount */
     {   41u, -LX_EPERM  },   /* pivot_root */
-    {   42u, -LX_EPERM  },   /* nfsservctl */
+    {   42u, -LX_ENOSYS },   /* nfsservctl */
     {   51u, -LX_EPERM  },   /* chroot */
     {   58u, -LX_EPERM  },   /* vhangup */
-    {   60u, -LX_EPERM  },   /* quotactl */
     {   89u, -LX_EPERM  },   /* acct */
-    {   97u, -LX_EPERM  },   /* unshare */
     {  104u, -LX_EPERM  },   /* kexec_load */
     {  105u, -LX_EPERM  },   /* init_module */
     {  106u, -LX_EPERM  },   /* delete_module */
     {  142u, -LX_EPERM  },   /* reboot */
     {  224u, -LX_EPERM  },   /* swapon */
     {  225u, -LX_EPERM  },   /* swapoff */
-    {  268u, -LX_EPERM  },   /* setns */
     {  273u, -LX_EPERM  },   /* finit_module */
     {  294u, -LX_EPERM  },   /* kexec_file_load */
-    {  443u, -LX_EPERM  },   /* quotactl_fd */
     {  117u, -LX_ENOSYS },   /* ptrace */
     {  194u, -LX_ENOSYS },   /* shmget */
     {  195u, -LX_ENOSYS },   /* shmctl */
@@ -26947,6 +27215,18 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         break;
     case LX_SYS_LOOKUP_DCOOKIE:
         rc = lx_lookup_dcookie(p_svc_ctx);
+        break;
+    case LX_SYS_UNSHARE:
+        rc = lx_unshare(p_svc_ctx);
+        break;
+    case LX_SYS_SETNS:
+        rc = lx_setns(p_svc_ctx);
+        break;
+    case LX_SYS_QUOTACTL:
+        rc = lx_quotactl(p_svc_ctx);
+        break;
+    case LX_SYS_QUOTACTL_FD:
+        rc = lx_quotactl_fd(p_svc_ctx);
         break;
     case LX_SYS_TIMES:
         rc = lx_times(p_svc_ctx);
