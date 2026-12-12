@@ -733,6 +733,11 @@ static void u_put_str(uint32 off, const char *s)
 static int g_from_budget = -1;
 static int g_to_budget = -1;
 
+/* T15：process_mrelease 要按 pidfd 找目标任务的「空间号」。用例把
+ * arkrtos_paging_space_of 的输出做成变量，默认 0 = 从没占过帧（与真机
+ * 上没跑过 App 的任务一致），个别用例把它改成非零去验归还路径。 */
+int32 g_space_of_val;
+
 static int32 host_copy_from(void *dst, const void *usrc, uint32 len)
 {
     unsigned long a = (unsigned long)(uintptr_t)usrc;
@@ -929,7 +934,7 @@ uint32 arkrtos_paging_pair_total(void)
 uint32 arkrtos_paging_space_of(arkrtos_task_t *p_task)
 {
     (void)p_task;
-    return 0u;
+    return (uint32)g_space_of_val;
 }
 
 uint32 arkrtos_paging_pair_pa(uint32 space, uint32 idx)
@@ -949,6 +954,40 @@ int32 arkrtos_port_svc_restart(void *p_exc_ctx)
 {
     (void)p_exc_ctx;
     return g_restart_rc;
+}
+#endif
+
+#if (ARKRTOS_USE_PAGING == 1)
+/* ---------------- T15：process_mrelease 的归还桩 ----------------
+ * 只记账。返回 -3 表示「调用者正站在这个窗口里」（真机 arkrtos_paging_
+ * space_release 用它表达），别的负数由实现翻成 -EINVAL。 */
+int32  g_release_calls;
+uint32 g_release_space;
+int32  g_release_rc;
+
+int32 arkrtos_paging_space_release(uint32 space)
+{
+    g_release_calls++;
+    g_release_space = space;
+    return g_release_rc;
+}
+#endif
+
+#if ((ARKRTOS_USE_LINUX_FUTEX != 1) && (ARKRTOS_USE_LINUX_SELECT != 1) && \
+     (ARKRTOS_USE_LINUX_SOCKET != 1) && (ARKRTOS_USE_LINUX_FORK != 1) && \
+     (ARKRTOS_USE_LINUX_SCHED != 1))
+/* 默认 / sigio / off 档没有上面那组 futex 桩，但 T15 的 process_mrelease
+ * 要读任务表。给一份空的任务表与空间号查询：状态全是 ARKRTOS_TASK_INVALID
+ * （0），代次全 0 —— 正是「任务已经退出」的那一档。 */
+arkrtos_task_t arkrtos_task_table[ARKRTOS_TASK_MAX_NUM];
+#endif
+
+#if (ARKRTOS_USE_PAGING == 1) && (ARKRTOS_USE_LINUX_FUTEX != 1) && \
+    (ARKRTOS_USE_LINUX_SELECT != 1) && (ARKRTOS_USE_LINUX_SOCKET != 1)
+uint32 arkrtos_paging_space_of(arkrtos_task_t *p_task)
+{
+    (void)p_task;
+    return (uint32)g_space_of_val;
 }
 #endif
 
@@ -20630,6 +20669,471 @@ static void t_t14(t_ctx *c)
     g_from_budget = -1;
 }
 
+/* ---------------- T15：process_madvise / process_mrelease ----------------
+ * 两个号都是 pidfd 入口：坏 fd / 非 pidfd / pid 越界 / 代次不符的判断与
+ * pidfd_send_signal 同一口径。madvise 的 DONTNEED 必须**真的清零**（Linux
+ * 对匿名页的效果就是丢弃内容，做成 no-op 就是假语义）；mrelease 对还活着
+ * 的进程如实 -EBUSY。
+ * 偏移：0x5000 起是本批专用块（窗口内、不与既有用例重叠）。 */
+#define T15_BUF_OFF            (0x5000u)   /* 8 字节被 madvise 处置的段 */
+#define T15_IOV_OFF            (0x5040u)   /* iovec[2] */
+#define T15_WV_OFF             (0x5080u)   /* futex_waitv 的 3 项（24B/项） */
+#define T15_TS_OFF             (0x5100u)   /* __kernel_timespec(16) */
+
+#define T_NR_PROCESS_MADVISE   (440u)
+#define T_NR_PROCESS_MRELEASE  (448u)
+#define T_NR_FUTEX_WAITV       (449u)
+
+static void t_t15(t_ctx *c)
+{
+    int32  pfd;
+    int32  other;
+    int32  mfd;
+    uint32 i;
+
+    g_from_budget = -1;
+    g_to_budget   = -1;
+#if (ARKRTOS_USE_PAGING == 1)
+    g_space_of_val  = 0;
+    g_release_calls = 0;
+    g_release_rc    = 0;
+#endif
+
+    /* ============ process_madvise：真处置 + 各类边界 ============ */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    arkrtos_task_table[6].status = ARKRTOS_TASK_RUNNING;   /* 我自己是活着的 */
+    (void)call(c, T_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T15: pidfd_open(self) → fd");
+    pfd = (int32)c->ret;
+
+    for(i = 0u; i < 8u; i++)
+    {
+        g_user[T15_BUF_OFF + i] = 0xAAu;
+    }
+    iov_put(T15_IOV_OFF, u_ptr(T15_BUF_OFF), 8UL);
+    (void)call5(c, T_NR_PROCESS_MADVISE, (unsigned long)pfd,
+                u_ptr(T15_IOV_OFF), 1UL, 4UL, 0UL);
+    ck_ret(c, 8, "T15: process_madvise DONTNEED 回处理字节数 8");
+    ck((g_user[T15_BUF_OFF] == 0u) && (g_user[T15_BUF_OFF + 7u] == 0u),
+       "T15: DONTNEED 真的把这段清零");
+
+    for(i = 0u; i < 8u; i++)
+    {
+        g_user[T15_BUF_OFF + i] = 0x55u;
+    }
+    (void)call5(c, T_NR_PROCESS_MADVISE, (unsigned long)pfd,
+                u_ptr(T15_IOV_OFF), 1UL, 0UL, 0UL);
+    ck_ret(c, 8, "T15: process_madvise NORMAL 回 8");
+    ck(g_user[T15_BUF_OFF] == 0x55u, "T15: NORMAL 不改内容（成功无操作）");
+
+    (void)call5(c, T_NR_PROCESS_MADVISE, (unsigned long)pfd,
+                u_ptr(T15_IOV_OFF), 1UL, 99UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T15: process_madvise 不认识的 advice → -EINVAL");
+    (void)call5(c, T_NR_PROCESS_MADVISE, (unsigned long)pfd,
+                u_ptr(T15_IOV_OFF), 1UL, 100UL, 0UL);
+    ck_ret(c, -T_EPERM, "T15: process_madvise HWPOISON → -EPERM");
+    (void)call5(c, T_NR_PROCESS_MADVISE, (unsigned long)pfd,
+                u_ptr(T15_IOV_OFF), 1UL, 4UL, 1UL);
+    ck_ret(c, -T_EINVAL, "T15: process_madvise flags != 0 → -EINVAL");
+    (void)call5(c, T_NR_PROCESS_MADVISE, (unsigned long)pfd,
+                u_ptr(T15_IOV_OFF), 0UL, 4UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T15: process_madvise vlen 0 → -EINVAL");
+    (void)call5(c, T_NR_PROCESS_MADVISE, (unsigned long)pfd,
+                u_ptr(T15_IOV_OFF), 1025UL, 4UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T15: process_madvise vlen 1025 → -EINVAL");
+    (void)call5(c, T_NR_PROCESS_MADVISE, 99UL,
+                u_ptr(T15_IOV_OFF), 1UL, 4UL, 0UL);
+    ck_ret(c, -T_EBADF, "T15: process_madvise 坏 fd → -EBADF");
+
+    u_put_str(T_PATH_OFF, "m");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T15: memfd_create → fd");
+    mfd = (int32)c->ret;
+    (void)call5(c, T_NR_PROCESS_MADVISE, (unsigned long)mfd,
+                u_ptr(T15_IOV_OFF), 1UL, 4UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T15: process_madvise 非 pidfd → -EINVAL");
+
+    /* 目标 pid 越界 / 代次不符（任务槽已退出）→ -ESRCH */
+    (void)call(c, T_NR_PIDFD_OPEN, 5UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T15: pidfd_open(5) → fd");
+    other = (int32)c->ret;
+    (void)call5(c, T_NR_PROCESS_MADVISE, (unsigned long)other,
+                u_ptr(T15_IOV_OFF), 1UL, 4UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T15: process_madvise 目标任务已退出 → -ESRCH");
+
+    /* 目标还活着但不是自己：本层没有 ptrace，如实 -EPERM */
+    arkrtos_task_table[4].status = ARKRTOS_TASK_RUNNING;
+    (void)call5(c, T_NR_PROCESS_MADVISE, (unsigned long)other,
+                u_ptr(T15_IOV_OFF), 1UL, 4UL, 0UL);
+    ck_ret(c, -T_EPERM, "T15: process_madvise 跨进程 → -EPERM");
+    arkrtos_task_table[4].status = ARKRTOS_TASK_INVALID;
+
+    /* 全 0 长度段：什么也没处置，Linux 回 -EINVAL */
+    iov_put(T15_IOV_OFF, u_ptr(T15_BUF_OFF), 0UL);
+    (void)call5(c, T_NR_PROCESS_MADVISE, (unsigned long)pfd,
+                u_ptr(T15_IOV_OFF), 1UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T15: process_madvise 0 长度段 → -EINVAL");
+    iov_put(T15_IOV_OFF, u_ptr(T15_BUF_OFF), 8UL);
+
+    /* iovec 表读不出来 / 清零写不进去：-EFAULT */
+    g_from_budget = 0;
+    (void)call5(c, T_NR_PROCESS_MADVISE, (unsigned long)pfd,
+                u_ptr(T15_IOV_OFF), 1UL, 4UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T15: process_madvise iovec 读失败 → -EFAULT");
+    g_from_budget = -1;
+    g_to_budget = 0;
+    (void)call5(c, T_NR_PROCESS_MADVISE, (unsigned long)pfd,
+                u_ptr(T15_IOV_OFF), 1UL, 4UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T15: process_madvise 清零写失败 → -EFAULT");
+    g_to_budget = -1;
+
+    /* 两段合计超过 2^31-1：Linux 也拒 */
+    iov_put(T15_IOV_OFF, u_ptr(T15_BUF_OFF), 0x40000000UL);
+    iov_put(T15_IOV_OFF + 8u, u_ptr(T15_BUF_OFF), 0x40000000UL);
+    (void)call5(c, T_NR_PROCESS_MADVISE, (unsigned long)pfd,
+                u_ptr(T15_IOV_OFF), 2UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T15: process_madvise 总长溢出 → -EINVAL");
+
+    /* 单段长 200 > LX_IO_CHUNK(128)：分块清零，回处理字节数 200 */
+    for(i = 0u; i < 200u; i++)
+    {
+        g_user[T15_BUF_OFF + i] = 0xCCu;
+    }
+    iov_put(T15_IOV_OFF, u_ptr(T15_BUF_OFF), 200UL);
+    (void)call5(c, T_NR_PROCESS_MADVISE, (unsigned long)pfd,
+                u_ptr(T15_IOV_OFF), 1UL, 4UL, 0UL);
+    ck_ret(c, 200, "T15: process_madvise 长段回 200");
+    ck((g_user[T15_BUF_OFF] == 0u) && (g_user[T15_BUF_OFF + 199u] == 0u),
+       "T15: 分块清零把首尾都清了");
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    /* 代次不符：pidfd 指向的那个实例已经换人了 */
+    arkrtos_task_table[6].generation++;
+    (void)call5(c, T_NR_PROCESS_MADVISE, (unsigned long)pfd,
+                u_ptr(T15_IOV_OFF), 1UL, 4UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T15: process_madvise 代次不符 → -ESRCH");
+    (void)call(c, T_NR_CLOSE, (unsigned long)pfd, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T15: 重开 pidfd(7)");
+    pfd = (int32)c->ret;
+#endif
+
+    /* ============ process_mrelease：归还已退出进程的地址空间 ============ */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    u_put_str(T_PATH_OFF, "m2");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T15: 重开一个 memfd");
+    mfd = (int32)c->ret;
+    (void)call(c, T_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T15: pidfd_open(self) 再来一次");
+    pfd = (int32)c->ret;
+
+    /* 自己这个任务槽是 INVALID（已退出），但不是自己指自己？这里就是自己，
+     * 但「已退出」优先：先按 pid 判，再按状态判，活着才 -EBUSY。 */
+    arkrtos_task_table[6].status = ARKRTOS_TASK_RUNNING;
+    (void)call(c, T_NR_PROCESS_MRELEASE, (unsigned long)pfd, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBUSY, "T15: process_mrelease 目标还活着 → -EBUSY");
+
+    arkrtos_task_table[6].status = ARKRTOS_TASK_INVALID;
+#if (ARKRTOS_USE_PAGING == 1)
+    g_space_of_val = 0x55;
+    g_release_calls = 0;
+    g_release_rc = 0;
+#endif
+    (void)call(c, T_NR_PROCESS_MRELEASE, (unsigned long)pfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T15: process_mrelease 已退出进程 → 0");
+#if (ARKRTOS_USE_PAGING == 1)
+    ck(g_release_calls == 1, "T15: process_mrelease 真的调了一次归还");
+    ck_u((unsigned long)g_release_space, 0x55UL, "T15: 归还的是目标任务的空间号");
+    g_space_of_val = 0;
+    g_release_calls = 0;
+    /* 没占过帧：没有可归还的，直接 0，也不去调归还接口 */
+    (void)call(c, T_NR_PROCESS_MRELEASE, (unsigned long)pfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T15: process_mrelease 没有空间 → 0");
+    ck(g_release_calls == 0, "T15: 没有空间时不调归还接口");
+    /* 调用者正站在窗口里：如实 -EBUSY */
+    g_space_of_val = 0x66;
+    g_release_rc = -3;
+    (void)call(c, T_NR_PROCESS_MRELEASE, (unsigned long)pfd, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBUSY, "T15: process_mrelease 归还被窗口挡住 → -EBUSY");
+    g_release_rc = -1;
+    (void)call(c, T_NR_PROCESS_MRELEASE, (unsigned long)pfd, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T15: process_mrelease 归还失败 → -EINVAL");
+    g_release_rc = 0;
+    g_space_of_val = 0;
+#endif
+
+    (void)call(c, T_NR_PROCESS_MRELEASE, (unsigned long)pfd, 1UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T15: process_mrelease flags != 0 → -EINVAL");
+    (void)call(c, T_NR_PROCESS_MRELEASE, 99UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T15: process_mrelease 坏 fd → -EBADF");
+    (void)call(c, T_NR_PROCESS_MRELEASE, (unsigned long)mfd, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T15: process_mrelease 非 pidfd → -EINVAL");
+
+    (void)call(c, T_NR_PIDFD_OPEN, 5UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T15: pidfd_open(5) 再来一次");
+    other = (int32)c->ret;
+    (void)call(c, T_NR_PROCESS_MRELEASE, (unsigned long)other, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T15: process_mrelease 另一个已退出进程 → 0");
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    arkrtos_task_table[4].generation++;
+    (void)call(c, T_NR_PROCESS_MRELEASE, (unsigned long)other, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T15: process_mrelease 代次不符 → -ESRCH");
+#endif
+}
+
+#if (ARKRTOS_USE_LINUX_FUTEX == 1)
+/* ---------------- T15：futex_waitv 多键等待 ----------------
+ * 一条 waitv 登记只占一个槽（槽里存 num 个键），重放按槽认领；唤醒走
+ * lx_futex_wake_key 的 waitv 分支，和普通 WAIT 共用「同一个键就醒」的口径。 */
+#define T_FUTEX2_32            (2u)
+#define T_FUTEX_PRIVATE_FLAG   (128u)
+
+static void wv_put(uint32 off, uint32 idx, unsigned long long val,
+                   unsigned long long uaddr, uint32 flags, uint32 resv)
+{
+    u_put64(off + (idx * 24u) + 0u, val);
+    u_put64(off + (idx * 24u) + 8u, uaddr);
+    u_put32(off + (idx * 24u) + 16u, flags);
+    u_put32(off + (idx * 24u) + 20u, resv);
+}
+
+static void t_t15f(t_ctx *c)
+{
+    unsigned long w0 = u_ptr(0x10u);
+    unsigned long w1 = u_ptr(0x2010u);
+    unsigned long wnf = u_ptr(0xE000u);   /* idx 7：pair_pa 回 0 */
+    uint32 dl;
+
+    u_put32(0x10u, 9u);
+    u_put32(0x2010u, 9u);
+    u_put32(0xE000u, 9u);     /* 未驻留的那一对里也放一个匹配的字 */
+    g_restart_rc  = -1;
+    g_block_calls = 0;
+    g_ms = 1000u;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+
+    /* ---- 校验边界（都在「第一次进入」里）---- */
+    wv_put(T15_WV_OFF, 0u, 9u, (unsigned long long)w0, (uint32)T_FUTEX2_32, 0u);
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 0UL, 0UL, 0UL, 1UL);
+    ck_ret(c, -T_EINVAL, "T15f: waitv nr 0 → -EINVAL");
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 129UL, 0UL, 0UL, 1UL);
+    ck_ret(c, -T_EINVAL, "T15f: waitv nr 129 → -EINVAL");
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 1UL, 0UL, 1UL);
+    ck_ret(c, -T_EINVAL, "T15f: waitv flags != 0 → -EINVAL");
+    (void)call5(c, T_NR_FUTEX_WAITV, 0UL, 1UL, 0UL, 0UL, 1UL);
+    ck_ret(c, -T_EINVAL, "T15f: waitv waiters = NULL → -EINVAL");
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL, 0UL, 3UL);
+    ck_ret(c, -T_EINVAL, "T15f: waitv clockid 不认识 → -EINVAL");
+
+    wv_put(T15_WV_OFF, 0u, 9u, (unsigned long long)w0, 0u, 0u);
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL, 0UL, 1UL);
+    ck_ret(c, -T_EINVAL, "T15f: waitv 没带 FUTEX_32 → -EINVAL");
+    wv_put(T15_WV_OFF, 0u, 9u, (unsigned long long)w0,
+           (uint32)(T_FUTEX2_32 | 0x4u), 0u);
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL, 0UL, 1UL);
+    ck_ret(c, -T_EINVAL, "T15f: waitv 未知 size 位 → -EINVAL");
+    wv_put(T15_WV_OFF, 0u, 9u, (unsigned long long)w0,
+           (uint32)T_FUTEX2_32, 1u);
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL, 0UL, 1UL);
+    ck_ret(c, -T_EINVAL, "T15f: waitv reserved != 0 → -EINVAL");
+    wv_put(T15_WV_OFF, 0u, 9u, (unsigned long long)(w0 + 1ul),
+           (uint32)T_FUTEX2_32, 0u);
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL, 0UL, 1UL);
+    ck_ret(c, -T_EINVAL, "T15f: waitv uaddr 未 4 对齐 → -EINVAL");
+    wv_put(T15_WV_OFF, 0u, 10u, (unsigned long long)w0,
+           (uint32)T_FUTEX2_32, 0u);
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL, 0UL, 1UL);
+    ck_ret(c, -T_EAGAIN, "T15f: waitv 值不等 → -EAGAIN");
+    wv_put(T15_WV_OFF, 0u, 9u, (unsigned long long)U_BASE - 8ul,
+           (uint32)T_FUTEX2_32, 0u);
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL, 0UL, 1UL);
+    ck_ret(c, -T_EFAULT, "T15f: waitv 窗口外的字读不到 → -EFAULT");
+    wv_put(T15_WV_OFF, 0u, 9u, (unsigned long long)wnf,
+           (uint32)T_FUTEX2_32, 0u);
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL, 0UL, 1UL);
+    ck_ret(c, -T_ENOSYS, "T15f: waitv 未驻留页（键无效）→ -ENOSYS");
+
+    /* 两段同一个地址：Linux 也拒 */
+    wv_put(T15_WV_OFF, 0u, 9u, (unsigned long long)w0, (uint32)T_FUTEX2_32, 0u);
+    wv_put(T15_WV_OFF, 1u, 9u, (unsigned long long)w0, (uint32)T_FUTEX2_32, 0u);
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 2UL, 0UL, 0UL, 1UL);
+    ck_ret(c, -T_EINVAL, "T15f: waitv 同一 uaddr 出现两次 → -EINVAL");
+
+    /* REALTIME 带 timeout：本机没墙钟，如实 -ENOSYS */
+    u_put64(T15_TS_OFF, 0ull);
+    u_put64(T15_TS_OFF + 8u, 0ull);
+    wv_put(T15_WV_OFF, 0u, 9u, (unsigned long long)w0, (uint32)T_FUTEX2_32, 0u);
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL,
+                u_ptr(T15_TS_OFF), 0UL);
+    ck_ret(c, -T_ENOSYS, "T15f: waitv CLOCK_REALTIME 带 timeout → -ENOSYS");
+
+    /* 绝对时刻已经过去：当场 -ETIMEDOUT，一次也不睡 */
+    g_block_calls = 0;
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL,
+                u_ptr(T15_TS_OFF), 1UL);
+    ck_ret(c, -T_ETIMEDOUT, "T15f: waitv 过去的绝对时刻 → -ETIMEDOUT");
+    ck(g_block_calls == 0, "T15f: 到点不睡就直接回");
+
+    /* timeout 的 nsec 越界 → -EINVAL */
+    u_put64(T15_TS_OFF, 0ull);
+    u_put64(T15_TS_OFF + 8u, 1000000000ull);
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL,
+                u_ptr(T15_TS_OFF), 1UL);
+    ck_ret(c, -T_EINVAL, "T15f: waitv timeout nsec 越界 → -EINVAL");
+    g_from_budget = 0;
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL,
+                u_ptr(T15_TS_OFF), 1UL);
+    ck_ret(c, -T_EFAULT, "T15f: waitv timeout 读失败 → -EFAULT");
+    g_from_budget = -1;
+
+    /* 端口不能重放：登记前就如实 -ENOSYS，不睡，也不留槽 */
+    g_restart_rc = -1;
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL, 0UL, 1UL);
+    ck_ret(c, -T_ENOSYS, "T15f: waitv 端口无重放能力 → -ENOSYS");
+    ck(g_block_calls == 0, "T15f: 没有重放能力时一次也没睡");
+    (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAKE, 1UL, 0UL);
+    ck_ret(c, 0, "T15f: -ENOSYS 之后没有留下等待登记");
+
+    /* ---- 真等待 / 唤醒 / 重放 ---- */
+    g_restart_rc = 0;
+    wv_put(T15_WV_OFF, 0u, 9u, (unsigned long long)w0, (uint32)T_FUTEX2_32, 0u);
+    wv_put(T15_WV_OFF, 1u, 9u, (unsigned long long)w1, (uint32)T_FUTEX2_32, 0u);
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 2UL, 0UL, 0UL, 1UL);
+    ck_ret(c, 0, "T15f: waitv 登记两个键后回 0");
+    ck(g_block_calls == 1, "T15f: waitv 真的阻塞了一次");
+    ck_u((unsigned long)g_block_ms, 100UL, "T15f: 用的是同一个时间片");
+
+    /* 重放：值都没变 ⇒ 继续睡 */
+    (void)call5(c, T_NR_FUTEX_WAITV, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T15f: waitv 时间片醒来值没变，继续睡");
+    ck(g_block_calls == 2, "T15f: 继续睡又阻塞了一次");
+
+    /* 重放期间某个地址的值变了 ⇒ 当被叫醒回 0 并销账 */
+    u_put32(0x2010u, 10u);
+    (void)call5(c, T_NR_FUTEX_WAITV, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T15f: waitv 等待期间值变了，重放回 0");
+    (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAKE, 1UL, 0UL);
+    ck_ret(c, 0, "T15f: 值变销账之后没有等待者");
+    u_put32(0x2010u, 9u);
+
+    /* 另一个键的 WAKE 叫不醒它；同一个键的 WAKE 唤醒 1 个 */
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 2UL, 0UL, 0UL, 1UL);
+    ck_ret(c, 0, "T15f: waitv 再登记两个键");
+    (void)call(c, T_NR_FUTEX, u_ptr(0x3000u), (unsigned long)T_FUTEX_WAKE,
+               1UL, 0UL);
+    ck_ret(c, 0, "T15f: 无关键的 WAKE 叫不醒 waitv");
+    (void)call(c, T_NR_FUTEX, w1, (unsigned long)T_FUTEX_WAKE, 1UL, 0UL);
+    ck_ret(c, 1, "T15f: 命中的键 WAKE 回 1");
+    ck(g_wake_last == 7, "T15f: 叫的是等 waitv 的那个任务");
+    (void)call5(c, T_NR_FUTEX_WAITV, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T15f: 被 WAKE 叫醒后重放回 0");
+    (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAKE, 1UL, 0UL);
+    ck_ret(c, 0, "T15f: 醒来之后不再有等待者");
+
+    /* 超时：绝对未来时刻登记，时间推进后重放回 -ETIMEDOUT */
+    g_ms = 1000u;
+    dl = 1200u;
+    u_put64(T15_TS_OFF, (unsigned long long)(dl / 1000u));
+    u_put64(T15_TS_OFF + 8u,
+            (unsigned long long)((dl % 1000u) * 1000000u));
+    wv_put(T15_WV_OFF, 0u, 9u, (unsigned long long)w0, (uint32)T_FUTEX2_32, 0u);
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL,
+                u_ptr(T15_TS_OFF), 1UL);
+    ck_ret(c, 0, "T15f: waitv 带未来绝对时刻登记");
+    g_ms = 1500u;
+    (void)call5(c, T_NR_FUTEX_WAITV, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ETIMEDOUT, "T15f: waitv 到点重放回 -ETIMEDOUT");
+    (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAKE, 1UL, 0UL);
+    ck_ret(c, 0, "T15f: 超时销账之后没有等待者");
+
+    /* ---- 槽容量：只有 2 个，第三个并发 waitv 如实 -ENOMEM ---- */
+    g_ms = 1000u;
+    wv_put(T15_WV_OFF, 0u, 9u, (unsigned long long)w0, (uint32)T_FUTEX2_32, 0u);
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL, 0UL, 1UL);
+    ck_ret(c, 0, "T15f: 槽 1 被任务 7 占住");
+    arkrtos_current_task_id = 5;
+    u_put32(0x10u, 9u);
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL, 0UL, 1UL);
+    ck_ret(c, 0, "T15f: 槽 2 被任务 5 占住");
+    arkrtos_current_task_id = 6;
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL, 0UL, 1UL);
+    ck_ret(c, -T_ENOMEM, "T15f: 第 3 个并发 waitv → -ENOMEM");
+
+    /* 两个槽都清掉：WAKE 2 个，再各自重放一次销账 */
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAKE, 2UL, 0UL);
+    ck_ret(c, 2, "T15f: 一次 WAKE 叫醒两个 waitv 等待者");
+    (void)call5(c, T_NR_FUTEX_WAITV, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T15f: 任务 7 重放销账");
+    arkrtos_current_task_id = 5;
+    (void)call5(c, T_NR_FUTEX_WAITV, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T15f: 任务 5 重放销账");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAKE, 1UL, 0UL);
+    ck_ret(c, 0, "T15f: 两个槽清空后没有等待者");
+
+    /* ---- 重放路径的错误分支 ---- */
+    g_ms = 1000u;
+    /* 重放中地址读失败 → -EFAULT，并销账 */
+    wv_put(T15_WV_OFF, 0u, 9u, (unsigned long long)w0, (uint32)T_FUTEX2_32, 0u);
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL, 0UL, 1UL);
+    ck_ret(c, 0, "T15f: 重放读失败用例先登记");
+    g_from_budget = 0;
+    (void)call5(c, T_NR_FUTEX_WAITV, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T15f: 重放中地址读失败 → -EFAULT");
+    g_from_budget = -1;
+    (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAKE, 1UL, 0UL);
+    ck_ret(c, 0, "T15f: 重放 EFAULT 销账后没有等待者");
+
+    /* 重放中端口重放失败 → -ENOSYS，并销账 */
+    wv_put(T15_WV_OFF, 0u, 9u, (unsigned long long)w0, (uint32)T_FUTEX2_32, 0u);
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL, 0UL, 1UL);
+    ck_ret(c, 0, "T15f: 重放 ENOSYS 用例先登记");
+    g_restart_rc = -1;
+    (void)call5(c, T_NR_FUTEX_WAITV, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T15f: 重放才失败 → -ENOSYS");
+    g_restart_rc = 0;
+    (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAKE, 1UL, 0UL);
+    ck_ret(c, 0, "T15f: 重放 ENOSYS 销账后没有等待者");
+
+    /* 超大 timeout（sec > 2147483）：饱和到 2^31-1 ms 上限，仍能登记 */
+    u_put64(T15_TS_OFF, 2147484ull);
+    u_put64(T15_TS_OFF + 8u, 0ull);
+    wv_put(T15_WV_OFF, 0u, 9u, (unsigned long long)w0, (uint32)T_FUTEX2_32, 0u);
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL,
+                u_ptr(T15_TS_OFF), 1UL);
+    ck_ret(c, 0, "T15f: 超大 timeout 饱和后登记成功");
+    ck(g_block_calls >= 1, "T15f: 超大 timeout 也睡了一次");
+    (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAKE, 1UL, 0UL);
+    ck_ret(c, 1, "T15f: 超大 timeout 等待者被叫醒");
+    (void)call5(c, T_NR_FUTEX_WAITV, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T15f: 超大 timeout 销账");
+
+    /* waiters 表逐项读失败：把数组顶到窗口边界，分别在 8/8/4/4 处读不到 */
+    wv_put(T15_WV_OFF, 0u, 9u, (unsigned long long)w0, (uint32)T_FUTEX2_32, 0u);
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(U_SIZE - 4u), 1UL, 0UL, 0UL, 1UL);
+    ck_ret(c, -T_EFAULT, "T15f: waiters 首 8 字节读不到 → -EFAULT");
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(U_SIZE - 8u), 1UL, 0UL, 0UL, 1UL);
+    ck_ret(c, -T_EFAULT, "T15f: waiters 次 8 字节读不到 → -EFAULT");
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(U_SIZE - 16u), 1UL, 0UL, 0UL, 1UL);
+    ck_ret(c, -T_EFAULT, "T15f: waiters flags 读不到 → -EFAULT");
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(U_SIZE - 20u), 1UL, 0UL, 0UL, 1UL);
+    ck_ret(c, -T_EFAULT, "T15f: waiters reserved 读不到 → -EFAULT");
+
+    /* 任务号越界：入口先判号 */
+    arkrtos_current_task_id = 0;
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL, 0UL, 1UL);
+    ck_ret(c, -T_EFAULT, "T15f: waitv 任务号为 0 → -EFAULT");
+    arkrtos_current_task_id = 7;
+}
+#endif /* ARKRTOS_USE_LINUX_FUTEX == 1 */
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 int main(void)
@@ -20684,6 +21188,7 @@ int main(void)
     t_t12(&c);
     t_t13(&c);
     t_t14(&c);
+    t_t15(&c);
 #endif
     t_compat_t2d(&c);
     t_flock(&c);
@@ -20700,6 +21205,7 @@ int main(void)
     t_futex_pi_edge(&c);
     t_futex_requeue_pi(&c);
     t_robust_edge(&c);
+    t_t15f(&c);
 #endif
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     t_pselect6(&c);

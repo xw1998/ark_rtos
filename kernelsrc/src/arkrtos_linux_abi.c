@@ -955,6 +955,9 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_FUTEX_WAIT_BITSET        (9u)
 #define LX_FUTEX_WAKE_BITSET        (10u)
 #define LX_FUTEX_PRIVATE_FLAG       (128u)
+/* futex_waitv(449) 每项等待的 size 旗：本层只认 4 字节字（FUTEX_32），
+ * 8 字节字没有对应实现，没带这一位就如实 -EINVAL。 */
+#define LX_FUTEX2_32                (2u)
 #define LX_FUTEX_CLOCK_REALTIME     (256u)
 /* 「不按位筛选」：普通 WAIT 登记的就是这档，普通 WAKE 也等于全选。 */
 #define LX_FUTEX_BITSET_ALL         (0xFFFFFFFFu)
@@ -1592,6 +1595,60 @@ static int32   s_futex_pi_owner[ARKRTOS_TASK_MAX_NUM];
  * CMP_REQUEUE_PI 整队搬走；反过来，CMP_REQUEUE_PI 也不许搬 LOCK_PI 的人
  * ——那会把一个正等互斥锁的任务塞进另一个锁的队列里。 */
 static uint8   s_futex_rqpi[ARKRTOS_TASK_MAX_NUM];
+/* futex_waitv(449) 的等待者槽。一个调用最多等 128 个键，若按任务各开一份
+ * 128 键的大数组，静态内存是「任务数 × 128 × 12B」，MCU 上吃不起。这里只留
+ * 2 个槽：第 3 个并发 waitv 如实 -ENOMEM（与 LX_KEY_MAX 同风格的小容量表态，
+ * 不假装排得下）。槽按任务号认领，一个任务同时只可能有一次在飞的 waitv。 */
+#define LX_FW_MAX                   (128u)
+#define LX_FW_SLOTS                 (2u)
+typedef struct
+{
+    uint8  used;
+    int32  task;
+    uint32 num;
+    uint8  woke;
+    uint8  timed;
+    uint32 deadline;
+    unsigned long addr[LX_FW_MAX];
+    uint32 val[LX_FW_MAX];
+} lx_fw_t;
+static lx_fw_t s_fw[LX_FW_SLOTS];
+
+/* 任务在等 waitv 就返回它占的槽，否则 -1。重放识别只认这张表：阻塞返回时
+ * 分派器把 0 写进 a0，第一个参数寄存器（waiters 指针）已经被打掉，按参数
+ * 认不出「这是我自己那次重放」。 */
+static int32 lx_fw_slot_of(int32 task_id)
+{
+    int32 i;
+
+    if((task_id <= 0) || (task_id > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return -1;
+    }
+    for(i = 0; i < (int32)LX_FW_SLOTS; i++)
+    {
+        if((s_fw[i].used != 0u) && (s_fw[i].task == task_id))
+        {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* 退掉一槽。退出清理、超时、唤醒、信号、复位都走这一处，避免漏清 cause
+ * 「新任务继承旧等待」的假唤醒。 */
+static void lx_fw_release(int32 slot)
+{
+    if((slot >= 0) && (slot < (int32)LX_FW_SLOTS))
+    {
+        s_fw[slot].used     = 0u;
+        s_fw[slot].task     = 0;
+        s_fw[slot].num      = 0u;
+        s_fw[slot].woke     = 0u;
+        s_fw[slot].timed    = 0u;
+        s_fw[slot].deadline = 0u;
+    }
+}
 /* robust list：每个任务自己那一份（链头 + 调用方报的长度）。任务号会被
  * 复用，退出时必须清掉，否则新任务会拿别人的链去改别人的字。 */
 static unsigned long s_robust_head[ARKRTOS_TASK_MAX_NUM];
@@ -1877,6 +1934,10 @@ typedef struct
     uint8  used;
     uint8  refs;
     int32  pid;
+    /* 任务号会被复用：只比 pid 会把「上一位同号任务」认成目标。开了 fork
+     * 时记下 pidfd_open 时的注册代次（与 s_child[] 同一口径），三个入口都
+     * 按代次核对；不开 fork 时任务表没有 generation 字段，按 pid 判即可。 */
+    uint32 generation;
 } lx_pidfd_t;
 
 typedef struct
@@ -2024,7 +2085,12 @@ static void lx_obj_dec(uint8 kind, uint8 idx)
         if((idx < LX_PIDFD_MAX) && (s_pidfd[idx].used != 0u) && (s_pidfd[idx].refs > 0u))
         {
             s_pidfd[idx].refs--;
-            if(s_pidfd[idx].refs == 0u) { s_pidfd[idx].used = 0u; s_pidfd[idx].pid = 0; }
+            if(s_pidfd[idx].refs == 0u)
+            {
+                s_pidfd[idx].used = 0u;
+                s_pidfd[idx].pid = 0;
+                s_pidfd[idx].generation = 0u;
+            }
         }
         return;
     case LX_FD_MQ:
@@ -15905,6 +15971,7 @@ static void lx_futex_forget(int32 task_id)
     {
         int32 owner = s_futex_pi_owner[task_id - 1];
 
+        lx_fw_release(lx_fw_slot_of(task_id));
         s_futex_used[task_id - 1]     = 0u;
         s_futex_woke[task_id - 1]     = 0u;
         s_futex_key[task_id - 1]      = ~0UL;
@@ -16087,6 +16154,42 @@ static int32 lx_futex_timeout(void *p_ctx, uint32 abs_flag, uint8 layout,
 *            - 重放识别按「任务自己那一槽还在用」判定，不按地址比对：键在
 *              requeue 时已经搬到 uaddr2，按地址会比不出自己。
 */
+/* 唤醒挂在 key 上的 waitv 等待者（每个等待者只叫一次）。键在这里现算：
+ * 分页后端下物理帧可能已经被换窗，登记时抄下来的键会过期，只有等待者的
+ * 任务号 + 地址是稳定的。调用方已经拿着临界区，本函数不再自己进。 */
+static int32 lx_fw_wake_key(unsigned long key, int32 want)
+{
+    int32  woke = 0;
+    int32  s;
+    uint32 i;
+    uint32 crit;
+
+    if((want <= 0) || (key == ~0UL))
+    {
+        return 0;
+    }
+    crit = ARKRTOS_ENTER_CRITICAL();
+    for(s = 0; (s < (int32)LX_FW_SLOTS) && (woke < want); s++)
+    {
+        if(s_fw[s].used == 0u)
+        {
+            continue;
+        }
+        for(i = 0u; i < s_fw[s].num; i++)
+        {
+            if(lx_futex_key_task(s_fw[s].task, s_fw[s].addr[i]) == key)
+            {
+                s_fw[s].woke = 1u;
+                (void)arkrtos_task_wakeup_internal(s_fw[s].task);
+                woke++;
+                break;      /* 一个等待者只叫一次，哪怕它等了同一个键两遍 */
+            }
+        }
+    }
+    ARKRTOS_EXIT_CRITICAL(crit);
+    return woke;
+}
+
 /* 按键唤醒至多 want 个等待者（位掩码过滤）。抽出来是因为 CLONE_CHILD_CLEARTID
  * 的退出路径也要走同一套判据：两处各写一遍，迟早在「唤醒谁」上分叉。 */
 static int32 lx_futex_wake_key(unsigned long key, int32 want, uint32 mask)
@@ -16110,6 +16213,12 @@ static int32 lx_futex_wake_key(unsigned long key, int32 want, uint32 mask)
             (void)arkrtos_task_wakeup_internal(i);
             woke++;
         }
+    }
+    /* 普通 WAIT 的额度没用完，再看 waitv 的等待者：两条队列都在同一个键上，
+     * 谁先登记谁先醒（普通 WAIT 扫在前，与既有行为一致）。 */
+    if(woke < want)
+    {
+        woke += lx_fw_wake_key(key, want - woke);
     }
     ARKRTOS_EXIT_CRITICAL(crit);
     return woke;
@@ -17023,6 +17132,243 @@ static int32 lx_futex(void *p_ctx, uint8 layout)
         (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
         return 0;
     }
+}
+
+/* futex_waitv(449)：一次等多个键（glibc 的 pthread_cond_wait 批处理、
+ * Wine/futex_waitv 用户都用它）。语义与 Linux 一致：
+ *   1) 每项 24 字节：u64 val / u64 uaddr / u32 flags / u32 __reserved；
+ *   2) flags 必须带 FUTEX_32（4 字节字），只允许再带 FUTEX_PRIVATE_FLAG；
+ *      __reserved 必须为 0；uaddr 必须 4 字节对齐；同一 uaddr 不许重复；
+ *   3) 依次核对每个字 == 期望值，任一不等立刻 -EAGAIN（不登记）；
+ *   4) 键无效（窗口外 / 未驻留）如实 -ENOSYS —— 不拿 VA 当键；
+ *   5) 槽满 -ENOMEM；到点 -ETIMEDOUT；有未屏蔽信号 -EINTR。
+ * 与 Linux 不同的边界（写进文档）：REQUEUE 不搬 waitv 的等待者（它们等的
+ * 是一组键而不是单键队列）；本机没有无限睡眠，按 LX_WAIT_SLICE_MS 时间片
+ * 重放，任一地址上的值变了就按「被叫醒」交回用户态重判。 */
+static int32 lx_futex_waitv(void *p_ctx)
+{
+    unsigned long uwaiters = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32 nr      = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32 flags   = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    unsigned long utimeout = ARKRTOS_SVC_ARG(p_ctx, 3u);
+    uint32 clockid = (uint32)ARKRTOS_SVC_ARG(p_ctx, 4u);
+    int32  me      = (int32)arkrtos_current_task_id;
+    int32  slot;
+    uint32 i;
+    uint32 j;
+    uint32 dl    = 0u;
+    uint8  timed = 0u;
+    uint32 word  = 0u;
+    uint32 crit;
+    uint8  woke;
+    uint8  timed0;
+    uint32 dl0;
+    long long sec  = 0;
+    long long nsec = 0;
+    unsigned long long uval;
+    unsigned long long uaddr;
+    uint32 eflags;
+    uint32 eresv;
+
+    if((me <= 0) || (me > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return -LX_EFAULT;
+    }
+
+    /* ---- 重放：a0 已被返回值清成 0，参数不可信，只认自己那一槽 ---- */
+    slot = lx_fw_slot_of(me);
+    if(slot >= 0)
+    {
+        crit = ARKRTOS_ENTER_CRITICAL();
+        woke   = s_fw[slot].woke;
+        timed0 = s_fw[slot].timed;
+        dl0    = s_fw[slot].deadline;
+        ARKRTOS_EXIT_CRITICAL(crit);
+        if(woke != 0u)
+        {
+            lx_fw_release(slot);
+            return 0;                   /* 真被 WAKE 叫醒 */
+        }
+        if((timed0 != 0u) && ((int32)(arkrtos_kernel_get_time() - dl0) >= 0))
+        {
+            lx_fw_release(slot);
+            return -LX_ETIMEDOUT;
+        }
+        /* 时间片兜底：任一地址上的字变了就当被叫醒，交回用户态重判。 */
+        for(j = 0u; j < s_fw[slot].num; j++)
+        {
+            if(arkrtos_copy_from_user(&word,
+                                      (const void *)s_fw[slot].addr[j], 4u) != 0)
+            {
+                lx_fw_release(slot);
+                return -LX_EFAULT;
+            }
+            if(word != s_fw[slot].val[j])
+            {
+                lx_fw_release(slot);
+                return 0;
+            }
+        }
+        if(lx_futex_sig_pending() != 0u)
+        {
+            lx_fw_release(slot);
+            return -LX_EINTR;
+        }
+        if(arkrtos_port_svc_restart(p_ctx) != 0)
+        {
+            lx_fw_release(slot);
+            return -LX_ENOSYS;
+        }
+        (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
+        return 0;
+    }
+
+    /* ---- 第一次进入：校验 ---- */
+    if((nr == 0u) || (nr > (uint32)LX_FW_MAX) || (flags != 0u) ||
+       (uwaiters == 0ul))
+    {
+        return -LX_EINVAL;
+    }
+    if((clockid != (uint32)LX_CLOCK_MONOTONIC) &&
+       (clockid != (uint32)LX_CLOCK_MONOTONIC_RAW))
+    {
+        if(clockid != (uint32)LX_CLOCK_REALTIME)
+        {
+            return -LX_EINVAL;
+        }
+        if(utimeout != 0ul)
+        {
+            return -LX_ENOSYS;      /* 本机没有墙钟，不拿开机时长冒充绝对时刻 */
+        }
+    }
+    if(utimeout != 0ul)
+    {
+        if(lx_tspec_read(utimeout, (uint8)LX_TS_W64, &sec, &nsec) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        if((sec < 0) || (nsec < 0) || (nsec >= 1000000000LL))
+        {
+            return -LX_EINVAL;
+        }
+        if(sec > 2147483LL)
+        {
+            dl = 0x7FFFFFFFu;       /* 2^31-1 ms 上限，约 24.8 天 */
+        }
+        else
+        {
+            dl = ((uint32)sec * 1000u) + (uint32)(nsec / 1000000LL);
+        }
+        /* timeout 是**绝对**时刻；已经过去就当场 -ETIMEDOUT，不白睡一个片。 */
+        if((int32)(dl - arkrtos_kernel_get_time()) <= 0)
+        {
+            return -LX_ETIMEDOUT;
+        }
+        timed = 1u;
+    }
+
+    slot = -1;
+    for(i = 0; i < (uint32)LX_FW_SLOTS; i++)
+    {
+        if(s_fw[i].used == 0u)
+        {
+            slot = (int32)i;
+            break;
+        }
+    }
+    if(slot < 0)
+    {
+        return -LX_ENOMEM;
+    }
+
+    for(i = 0u; i < nr; i++)
+    {
+        if(arkrtos_copy_from_user(&uval,
+                                  (const void *)(unsigned long)
+                                      (uwaiters + ((unsigned long)i * 24ul)),
+                                  8u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        if(arkrtos_copy_from_user(&uaddr,
+                                  (const void *)(unsigned long)
+                                      (uwaiters + ((unsigned long)i * 24ul) + 8ul),
+                                  8u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        if(arkrtos_copy_from_user(&eflags,
+                                  (const void *)(unsigned long)
+                                      (uwaiters + ((unsigned long)i * 24ul) + 16ul),
+                                  4u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        if(arkrtos_copy_from_user(&eresv,
+                                  (const void *)(unsigned long)
+                                      (uwaiters + ((unsigned long)i * 24ul) + 20ul),
+                                  4u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        if((eflags & ~(uint32)(LX_FUTEX2_32 | LX_FUTEX_PRIVATE_FLAG)) != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if((eflags & (uint32)LX_FUTEX2_32) == 0u)
+        {
+            return -LX_EINVAL;      /* 只支持 4 字节字 */
+        }
+        if(eresv != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if(((uint32)(uaddr & 3ull)) != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        for(j = 0u; j < i; j++)
+        {
+            if(s_fw[slot].addr[j] == (unsigned long)uaddr)
+            {
+                return -LX_EINVAL;  /* 同一个字等两遍，Linux 也拒 */
+            }
+        }
+        if(arkrtos_copy_from_user(&word, (const void *)(unsigned long)uaddr,
+                                  4u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        if(word != (uint32)uval)
+        {
+            return -LX_EAGAIN;
+        }
+        if(lx_futex_key_task(me, (unsigned long)uaddr) == ~0UL)
+        {
+            return -LX_ENOSYS;
+        }
+        s_fw[slot].addr[i] = (unsigned long)uaddr;
+        s_fw[slot].val[i]  = (uint32)uval;
+    }
+
+    if(lx_futex_sig_pending() != 0u)
+    {
+        return -LX_EINTR;
+    }
+    if(arkrtos_port_svc_restart(p_ctx) != 0)
+    {
+        return -LX_ENOSYS;
+    }
+    crit = ARKRTOS_ENTER_CRITICAL();
+    s_fw[slot].used     = 1u;
+    s_fw[slot].task     = me;
+    s_fw[slot].num      = nr;
+    s_fw[slot].woke     = 0u;
+    s_fw[slot].timed    = timed;
+    s_fw[slot].deadline = dl;
+    ARKRTOS_EXIT_CRITICAL(crit);
+    (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
+    return 0;
 }
 
 /* --------------------------- robust list（99 / 100 + 退出清理） */
@@ -19239,6 +19585,9 @@ static int32 lx_pidfd_open(void *p_ctx)
     s_pidfd[oi].used = 1u;
     s_pidfd[oi].refs = 1u;
     s_pidfd[oi].pid  = pid;
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    s_pidfd[oi].generation = arkrtos_task_table[pid - 1].generation;
+#endif
     fd = lx_fd_install((uint8)LX_FD_PIDFD, (uint8)oi, 0u);
     if(fd < 0)
     {
@@ -19282,6 +19631,16 @@ static int32 lx_pidfd_send_signal(void *p_ctx)
     if((oi < 0) || (oi >= (int32)LX_PIDFD_MAX) || (s_pidfd[oi].used == 0u))
     {
         return -LX_EBADF;
+    }
+    /* 代次不符 = 这个 pidfd 指向的那个任务实例已经不在了。 */
+    if((s_pidfd[oi].pid <= 0)
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+       || (arkrtos_task_table[s_pidfd[oi].pid - 1].generation !=
+           s_pidfd[oi].generation)
+#endif
+      )
+    {
+        return -LX_ESRCH;
     }
     if(sig == 0u)
     {
@@ -19398,6 +19757,207 @@ static int32 lx_process_vm(void *p_ctx, uint8 write_dir)
         total += (int32)n;
     }
     return total;
+}
+
+/* ------------------------------------------------- process_madvise(440)
+ * pidfd 指向的进程的一段（多段）用户内存下 advice。本层只有一个地址空间：
+ * 目标是别的进程时如实 -EPERM（没有 ptrace 就够不到别人的页表，Linux 在该
+ * 权限不足场景下回的也是 EPERM，与 pidfd_getfd 同口径）；pid 越界 / 代次
+ * 不符才是 -ESRCH。
+ * advice 的落地：
+ *   - NORMAL/RANDOM/SEQUENTIAL/WILLNEED(0..3) 与 COLD/PAGEOUT(20/21)：
+ *     本层没有回收分级与 swap，「成功无操作」就是与 Linux 等价的效果；
+ *   - DONTNEED/FREE(4/8)：**真的把那一段清零**（Linux 对匿名页的效果就是
+ *     丢弃内容，做成 no-op 就是假语义）；
+ *   - HWPOISON(100)：-EPERM；其余不认识的值 -EINVAL。
+ * 返回值是处理过的字节数（与 Linux 一致，不是 0）。 */
+static int32 lx_process_madvise(void *p_ctx)
+{
+    int32  fd     = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long iov = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    int32  vlen   = (int32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    int32  advice = (int32)ARKRTOS_SVC_ARG(p_ctx, 3u);
+    uint32 flags  = (uint32)ARKRTOS_SVC_ARG(p_ctx, 4u);
+    int32  me     = (int32)arkrtos_current_task_id;
+    int32  idx;
+    int32  oi;
+    int32  pid;
+    uint32 i;
+    uint32 j;
+    uint32 total = 0u;
+    unsigned long base = 0ul;
+    unsigned long len  = 0ul;
+    uint8  clr = 0u;
+    uint8  zero[LX_IO_CHUNK];
+
+    if(flags != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    if((vlen <= 0) || ((uint32)vlen > (uint32)LX_IOV_MAX))
+    {
+        return -LX_EINVAL;
+    }
+    idx = lx_fd_find(fd);
+    if(idx < 0)
+    {
+        return -LX_EBADF;
+    }
+    if(s_fd[idx].kind != LX_FD_PIDFD)
+    {
+        return -LX_EINVAL;
+    }
+    oi = (int32)s_fd[idx].pipe;
+    if((oi < 0) || (oi >= (int32)LX_PIDFD_MAX) || (s_pidfd[oi].used == 0u))
+    {
+        return -LX_EBADF;
+    }
+    pid = s_pidfd[oi].pid;
+    if((pid <= 0) || (pid > (int32)ARKRTOS_TASK_MAX_NUM) ||
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+       (arkrtos_task_table[pid - 1].generation != s_pidfd[oi].generation) ||
+#endif
+       (arkrtos_task_table[pid - 1].status == ARKRTOS_TASK_INVALID))
+    {
+        return -LX_ESRCH;
+    }
+    if(pid != me)
+    {
+        return -LX_EPERM;
+    }
+
+    switch(advice)
+    {
+    case 0:
+    case 1:
+    case 2:
+    case 3:
+    case 20:
+    case 21:
+        clr = 0u;
+        break;
+    case 4:
+    case 8:
+        clr = 1u;
+        break;
+    case 100:
+        return -LX_EPERM;
+    default:
+        return -LX_EINVAL;
+    }
+
+    for(j = 0u; j < (uint32)sizeof(zero); j++)
+    {
+        zero[j] = 0u;
+    }
+    for(i = 0u; i < (uint32)vlen; i++)
+    {
+        if(lx_iov_get(iov, i, &base, &len) != 0)
+        {
+            return (total > 0u) ? (int32)total : -LX_EFAULT;
+        }
+        if(len == 0ul)
+        {
+            continue;
+        }
+        if((total + (uint32)len) > 0x7FFFFFFFu)
+        {
+            return -LX_EINVAL;
+        }
+        if(clr != 0u)
+        {
+            uint32 done = 0u;
+
+            while(done < (uint32)len)
+            {
+                uint32 n = (uint32)len - done;
+
+                if(n > (uint32)LX_IO_CHUNK)
+                {
+                    n = (uint32)LX_IO_CHUNK;
+                }
+                if(arkrtos_copy_to_user((void *)(base + done), zero, n) != 0)
+                {
+                    return (total > 0u) ? (int32)total : -LX_EFAULT;
+                }
+                done += n;
+            }
+        }
+        total += (uint32)len;
+    }
+    if(total == 0u)
+    {
+        return -LX_EINVAL;          /* 全是 0 长度段：什么也没处置 */
+    }
+    return (int32)total;
+}
+
+/* ------------------------------------------------- process_mrelease(448)
+ * pidfd 指向一个**已经退出**的进程时，提前归还它的地址空间。本内核在退出
+ * 路径上已经释放过一次，这里是幂等的第二次（arkrtos_paging_space_release
+ * 从没占过帧也回 0）。进程还活着 -EBUSY（与 Linux 一致）；不占分页后端时
+ * 没有「地址空间」可归还，直接 0。
+ * 与 Linux 的差异：重复调用仍回 0（Linux 第二次是 -ESRCH），文档写死。 */
+static int32 lx_process_mrelease(void *p_ctx)
+{
+    int32  fd    = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32 flags = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    int32  idx;
+    int32  oi;
+    int32  pid;
+
+    if(flags != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    idx = lx_fd_find(fd);
+    if(idx < 0)
+    {
+        return -LX_EBADF;
+    }
+    if(s_fd[idx].kind != LX_FD_PIDFD)
+    {
+        return -LX_EINVAL;
+    }
+    oi = (int32)s_fd[idx].pipe;
+    if((oi < 0) || (oi >= (int32)LX_PIDFD_MAX) || (s_pidfd[oi].used == 0u))
+    {
+        return -LX_EBADF;
+    }
+    pid = s_pidfd[oi].pid;
+    if((pid <= 0) || (pid > (int32)ARKRTOS_TASK_MAX_NUM)
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+       || (arkrtos_task_table[pid - 1].generation != s_pidfd[oi].generation)
+#endif
+      )
+    {
+        return -LX_ESRCH;
+    }
+    if(arkrtos_task_table[pid - 1].status != ARKRTOS_TASK_INVALID)
+    {
+        return -LX_EBUSY;           /* 还活着，轮不到提前归还 */
+    }
+#if (ARKRTOS_USE_PAGING == 1)
+    {
+        uint32 space = arkrtos_paging_space_of(&arkrtos_task_table[pid - 1]);
+        int32  rc;
+
+        if(space == 0u)
+        {
+            return 0;               /* 从没占过帧 */
+        }
+        rc = arkrtos_paging_space_release(space);
+        if(rc == -3)
+        {
+            return -LX_EBUSY;       /* 调用者正站在这个窗口里 */
+        }
+        if(rc < 0)
+        {
+            return -LX_EINVAL;
+        }
+    }
+#endif
+    return 0;
 }
 
 /* -------------------------------------------------------------- mremap(216)
@@ -21244,14 +21804,11 @@ static const lx_unsup_t s_lx_unsup[] =
     {  431u, -LX_ENOSYS },   /* fsconfig */
     {  432u, -LX_ENOSYS },   /* fsmount */
     {  433u, -LX_ENOSYS },   /* fspick */
-    {  440u, -LX_ENOSYS },   /* process_madvise */
     {  442u, -LX_ENOSYS },   /* mount_setattr */
     {  444u, -LX_ENOSYS },   /* landlock_create_ruleset */
     {  445u, -LX_ENOSYS },   /* landlock_add_rule */
     {  446u, -LX_ENOSYS },   /* landlock_restrict_self */
     {  447u, -LX_ENOSYS },   /* memfd_secret */
-    {  448u, -LX_ENOSYS },   /* process_mrelease */
-    {  449u, -LX_ENOSYS },   /* futex_waitv */
 };
 
 /* 返回该号表态的 errno（负值）；0 = 这张表里没有它 —— 那才是真正的
@@ -25899,6 +26456,9 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
     case LX_SYS_FUTEX64:
         rc = lx_futex(p_svc_ctx, LX_TS_W64);
         break;
+    case LX_SYS_FUTEX_WAITV:
+        rc = lx_futex_waitv(p_svc_ctx);
+        break;
     #endif
     #if (ARKRTOS_USE_LINUX_SELECT == 1)
     case LX_SYS_PSELECT6:
@@ -26362,6 +26922,12 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         break;
     case LX_SYS_PROCESS_VM_WRITEV:
         rc = lx_process_vm(p_svc_ctx, 1u);
+        break;
+    case LX_SYS_PROCESS_MADVISE:
+        rc = lx_process_madvise(p_svc_ctx);
+        break;
+    case LX_SYS_PROCESS_MRELEASE:
+        rc = lx_process_mrelease(p_svc_ctx);
         break;
     case LX_SYS_MREMAP:
         rc = lx_mremap(p_svc_ctx);
@@ -26879,6 +27445,10 @@ void arkrtos_linux_abi_reset(void)
         s_futex_pi_owner[i] = 0;
         s_robust_head[i]    = 0ul;
         s_robust_len[i]     = 0u;
+    }
+    for(i = 0u; i < (uint32)LX_FW_SLOTS; i++)
+    {
+        lx_fw_release((int32)i);
     }
 #endif
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
