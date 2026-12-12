@@ -21458,6 +21458,168 @@ static void t_t17(t_ctx *c)
     ck_ret(c, -T_ENOSYS, "T17: quotactl_fd(memfd, read cmd) -> -ENOSYS");
 }
 
+
+/* =================================================  T18：mount API 族
+ * open_tree(428) / move_mount(429) / fsopen(430) / fsconfig(431) /
+ * fsmount(432) / fspick(433) / mount_setattr(442)。七个号按内核真实判序落地：
+ * 先问 may_mount 的四个（move_mount/fsopen/fsmount/fspick）恒 -EPERM；
+ * mount_setattr 先 flags/-EINVAL、usize/-E2BIG 再 -EPERM；fsconfig 不问权限
+ * （坏 fd -EBADF、普通 fd -EINVAL、未知 cmd -EOPNOTSUPP）；open_tree 只有
+ * detached 分支要权限。字符串块沿用 T17 的 0x5400（T17 用例已跑完）。 */
+#define T18_STR_OFF             (0x5400u)
+#define T_NR_OPEN_TREE          (428u)
+#define T_NR_MOVE_MOUNT         (429u)
+#define T_NR_FSOPEN             (430u)
+#define T_NR_FSCONFIG           (431u)
+#define T_NR_FSMOUNT            (432u)
+#define T_NR_FSPICK             (433u)
+#define T_NR_MOUNT_SETATTR      (442u)
+
+#define T18_AT_EMPTY_PATH       (0x1000u)
+#define T18_AT_RECURSIVE        (0x8000u)
+#define T18_OPEN_TREE_CLONE     (0x00000001u)
+#define T18_OPEN_TREE_CLOEXEC   (0x00080000u)
+#define T18_BAD_FLAG            (0x00000002u)
+
+static void t_t18(t_ctx *c)
+{
+    /* ===== 先问 may_mount 的四个：任何参数都没走到就先 -EPERM ===== */
+    fresh(c);
+    (void)call6x(c, T_NR_MOVE_MOUNT, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T18: move_mount -> -EPERM (may_mount 先行)");
+    (void)call(c, T_NR_FSOPEN, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T18: fsopen -> -EPERM");
+    (void)call(c, T_NR_FSMOUNT, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T18: fsmount -> -EPERM");
+    (void)call(c, T_NR_FSPICK, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T18: fspick -> -EPERM");
+
+    /* ===== mount_setattr(442)：flags → usize → 权限 ===== */
+    fresh(c);
+    (void)call5(c, T_NR_MOUNT_SETATTR, 0UL, 0UL, 0x2UL, 0UL, 32UL);
+    ck_ret(c, -T_EINVAL, "T18: mount_setattr 未知 flags -> -EINVAL");
+    (void)call5(c, T_NR_MOUNT_SETATTR, 0UL, 0UL, 0UL, 0UL, 5000UL);
+    ck_ret(c, -T_E2BIG, "T18: mount_setattr usize>PAGE_SIZE -> -E2BIG");
+    (void)call5(c, T_NR_MOUNT_SETATTR, 0UL, 0UL, 0UL, 0UL, 16UL);
+    ck_ret(c, -T_EINVAL, "T18: mount_setattr usize<MOUNT_ATTR_SIZE_VER0 -> -EINVAL");
+    (void)call5(c, T_NR_MOUNT_SETATTR, 0UL, 0UL, 0UL, 0UL, 32UL);
+    ck_ret(c, -T_EPERM, "T18: mount_setattr 参数合法 -> -EPERM (无 CAP_SYS_ADMIN)");
+
+    /* ===== open_tree(428) ===== */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 64u;
+    g_stat_mode = 0u;
+    u_put_str(T18_STR_OFF, "/a.txt");
+    (void)call(c, T_NR_OPEN_TREE, (unsigned long)T_AT_FDCWD,
+               u_ptr(T18_STR_OFF), T18_BAD_FLAG, 0UL);
+    ck_ret(c, -T_EINVAL, "T18: open_tree 未知 flags -> -EINVAL");
+    (void)call(c, T_NR_OPEN_TREE, (unsigned long)T_AT_FDCWD,
+               u_ptr(T18_STR_OFF), T18_AT_RECURSIVE, 0UL);
+    ck_ret(c, -T_EINVAL, "T18: open_tree RECURSIVE 没带 CLONE -> -EINVAL");
+    (void)call(c, T_NR_OPEN_TREE, (unsigned long)T_AT_FDCWD,
+               u_ptr(T18_STR_OFF), T18_OPEN_TREE_CLONE, 0UL);
+    ck_ret(c, -T_EPERM, "T18: open_tree detached(CLONE) -> -EPERM");
+    (void)call(c, T_NR_OPEN_TREE, (unsigned long)T_AT_FDCWD, 0x100UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T18: open_tree 坏路径指针 -> -EFAULT");
+    u_put_str(T18_STR_OFF, "");
+    (void)call(c, T_NR_OPEN_TREE, (unsigned long)T_AT_FDCWD,
+               u_ptr(T18_STR_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "T18: open_tree 空路径且无 AT_EMPTY_PATH -> -ENOENT");
+    (void)call(c, T_NR_OPEN_TREE, 99UL, u_ptr(T18_STR_OFF),
+               T18_AT_EMPTY_PATH, 0UL);
+    ck_ret(c, -T_EBADF, "T18: open_tree AT_EMPTY_PATH + 坏 dfd -> -EBADF");
+    u_put_str(T18_STR_OFF, "rel.txt");
+    (void)call(c, T_NR_OPEN_TREE, 99UL, u_ptr(T18_STR_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T18: open_tree 相对路径 + 坏 dfd -> -EBADF");
+    u_put_str(T18_STR_OFF, "/a.txt");
+    g_stat_rc = -1;
+    (void)call(c, T_NR_OPEN_TREE, (unsigned long)T_AT_FDCWD,
+               u_ptr(T18_STR_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "T18: open_tree 不存在的路径 -> -ENOENT");
+    g_stat_rc = 0;
+    (void)call(c, T_NR_OPEN_TREE, (unsigned long)T_AT_FDCWD,
+               u_ptr(T18_STR_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "T18: open_tree 非 detached 给一个只读句柄 fd=3");
+    (void)call(c, T_NR_OPEN_TREE, (unsigned long)T_AT_FDCWD,
+               u_ptr(T18_STR_OFF), T18_OPEN_TREE_CLOEXEC, 0UL);
+    ck_ret(c, 4, "T18: open_tree OPEN_TREE_CLOEXEC -> fd=4");
+
+    /* AT_EMPTY_PATH：对象就是 dfd 自己（目录 fd → 再开一个句柄） */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 0u;
+    g_stat_mode = ARKRTOS_VFS_S_IFDIR;
+    u_put_str(T_PATH_OFF, "/dir");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "T18: 打开目录 -> fd=3");
+    u_put_str(T18_STR_OFF, "");
+    (void)call(c, T_NR_OPEN_TREE, 3UL, u_ptr(T18_STR_OFF), T18_AT_EMPTY_PATH, 0UL);
+    ck_ret(c, 4, "T18: open_tree(3, \"\", AT_EMPTY_PATH) -> fd=4");
+
+    /* ===== fsconfig(431)：不问权限，按 cmd 形状 → fd 判别 ===== */
+    fresh(c);
+    (void)call5(c, T_NR_FSCONFIG, (unsigned long)-1L, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T18: fsconfig fd<0 -> -EINVAL");
+    (void)call5(c, T_NR_FSCONFIG, 3UL, 99UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EOPNOTSUPP, "T18: fsconfig 未知 cmd -> -EOPNOTSUPP");
+    u_put_str(T18_STR_OFF, "key");
+    (void)call5(c, T_NR_FSCONFIG, 3UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T18: fsconfig SET_FLAG 没 key -> -EINVAL");
+    (void)call5(c, T_NR_FSCONFIG, 3UL, 0UL, u_ptr(T18_STR_OFF),
+                u_ptr(T18_STR_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "T18: fsconfig SET_FLAG 带了 value -> -EINVAL");
+    (void)call5(c, T_NR_FSCONFIG, 3UL, 1UL, u_ptr(T18_STR_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T18: fsconfig SET_STRING 没 value -> -EINVAL");
+    (void)call5(c, T_NR_FSCONFIG, 3UL, 2UL, u_ptr(T18_STR_OFF),
+                u_ptr(T18_STR_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "T18: fsconfig SET_BINARY aux=0 -> -EINVAL");
+    (void)call5(c, T_NR_FSCONFIG, 3UL, 3UL, u_ptr(T18_STR_OFF),
+                u_ptr(T18_STR_OFF), (unsigned long)-1L);
+    ck_ret(c, -T_EINVAL, "T18: fsconfig SET_PATH aux<0 且非 AT_FDCWD -> -EINVAL");
+    (void)call5(c, T_NR_FSCONFIG, 3UL, 5UL, u_ptr(T18_STR_OFF),
+                u_ptr(T18_STR_OFF), 4UL);
+    ck_ret(c, -T_EINVAL, "T18: fsconfig SET_FD 带了 value -> -EINVAL");
+    (void)call5(c, T_NR_FSCONFIG, 3UL, 6UL, u_ptr(T18_STR_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T18: fsconfig CMD_CREATE 带了 key -> -EINVAL");
+    (void)call5(c, T_NR_FSCONFIG, 99UL, 0UL, u_ptr(T18_STR_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T18: fsconfig 形状合法 + 未打开 fd -> -EBADF");
+    /* 每个 cmd 的「形状合法」都要走一遍：否则 switch 里的 break 一行都跑不到，
+     * 覆盖率会掉，而掉的那几行正是「校验通过之后」的路径。 */
+    (void)call5(c, T_NR_FSCONFIG, 99UL, 1UL, u_ptr(T18_STR_OFF),
+                u_ptr(T18_STR_OFF), 0UL);
+    ck_ret(c, -T_EBADF, "T18: fsconfig SET_STRING 形状合法 -> -EBADF");
+    (void)call5(c, T_NR_FSCONFIG, 99UL, 2UL, u_ptr(T18_STR_OFF),
+                u_ptr(T18_STR_OFF), 8UL);
+    ck_ret(c, -T_EBADF, "T18: fsconfig SET_BINARY 形状合法 -> -EBADF");
+    (void)call5(c, T_NR_FSCONFIG, 99UL, 3UL, u_ptr(T18_STR_OFF),
+                u_ptr(T18_STR_OFF), (unsigned long)T_AT_FDCWD);
+    ck_ret(c, -T_EBADF, "T18: fsconfig SET_PATH + AT_FDCWD -> -EBADF");
+    (void)call5(c, T_NR_FSCONFIG, 99UL, 4UL, u_ptr(T18_STR_OFF),
+                u_ptr(T18_STR_OFF), (unsigned long)T_AT_FDCWD);
+    ck_ret(c, -T_EBADF, "T18: fsconfig SET_PATH_EMPTY + AT_FDCWD -> -EBADF");
+    (void)call5(c, T_NR_FSCONFIG, 99UL, 5UL, u_ptr(T18_STR_OFF), 0UL, 4UL);
+    ck_ret(c, -T_EBADF, "T18: fsconfig SET_FD 形状合法 -> -EBADF");
+    (void)call5(c, T_NR_FSCONFIG, 99UL, 6UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T18: fsconfig CMD_CREATE 形状合法 -> -EBADF");
+    (void)call5(c, T_NR_FSCONFIG, 99UL, 7UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T18: fsconfig CMD_RECONFIGURE 形状合法 -> -EBADF");
+    (void)call5(c, T_NR_FSCONFIG, 99UL, 8UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T18: fsconfig CMD_CREATE_EXCL 形状合法 -> -EBADF");
+
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 64u;
+    g_stat_mode = 0u;
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "T18: 打开文件 -> fd=3");
+    u_put_str(T18_STR_OFF, "key");
+    (void)call5(c, T_NR_FSCONFIG, 3UL, 0UL, u_ptr(T18_STR_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL,
+           "T18: fsconfig 打开着的普通 fd -> -EINVAL（不是 fs_context）");
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 int main(void)
@@ -21515,6 +21677,7 @@ int main(void)
     t_t15(&c);
     t_t16(&c);
     t_t17(&c);
+    t_t18(&c);
 #endif
     t_compat_t2d(&c);
     t_flock(&c);

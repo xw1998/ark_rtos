@@ -12907,6 +12907,241 @@ static int32 lx_quotactl_fd(void *p_ctx)
     return -LX_ENOSYS;
 }
 
+/* ------------------------------------------------- T18：mount API 族
+ *
+ * open_tree(428) / move_mount(429) / fsopen(430) / fsconfig(431) /
+ * fsmount(432) / fspick(433) / mount_setattr(442) 七个号按内核源码（v6.6）的
+ * 真实判序落地。它们原来在表态表里一律 -ENOSYS，那是**错的**：这七个号在
+ * 所有架构上都编进了内核（fs/namespace.c、fs/fsopen.c），内核永远不会对它们
+ * 回 ENOSYS。
+ *
+ * 真正的边界是本层没有挂载命名空间、能力模型里也没有 CAP_SYS_ADMIN
+ * （lx_capget 全 0）—— may_mount() 恒假。于是：
+ *   - move_mount / fsopen / fsmount / fspick 的内核第一条就是 may_mount()，
+ *     任何参数都还没被看过就先 -EPERM，这里照抄这个事实；
+ *   - mount_setattr 先查 flags（-EINVAL）、usize（>PAGE_SIZE -E2BIG、<
+ *     MOUNT_ATTR_SIZE_VER0 -EINVAL），再 may_mount → -EPERM；
+ *   - fsconfig **不问权限**（内核靠 fd 上的 f_op 判别）：坏 fd -EBADF、打开着
+ *     的普通 fd -EINVAL、未知 cmd -EOPNOTSUPP，参数形状错误 -EINVAL；
+ *   - open_tree 只有 detached（OPEN_TREE_CLONE）分支才问权限；非 detached 就是
+ *     「给这个路径开一个句柄」，旗标/路径错误各有其 errno。
+ *
+ * 不假装挂载：这一批里没有任何一条会真的造出 super block 或搬动挂载点。 */
+
+/* AT_* / OPEN_TREE_* / MOUNT_ATTR 相关常量。AT_SYMLINK_NOFOLLOW(0x100) 与
+ * AT_EMPTY_PATH(0x1000) 已在上面 AT 族里定义，这里只补没定义过的那几个。 */
+#define LX_T18_AT_NO_AUTOMOUNT      (0x800u)
+#define LX_T18_AT_RECURSIVE         (0x8000u)
+#define LX_T18_OPEN_TREE_CLONE      (0x00000001u)
+#define LX_T18_OPEN_TREE_CLOEXEC    (LX_O_CLOEXEC)   /* = 0x00080000 */
+#define LX_T18_OPEN_TREE_FLAGS      ((uint32)LX_AT_EMPTY_PATH | (uint32)LX_T18_AT_NO_AUTOMOUNT | \
+                                     (uint32)LX_T18_AT_RECURSIVE | (uint32)LX_AT_SYMLINK_NOFOLLOW | \
+                                     (uint32)LX_T18_OPEN_TREE_CLONE | (uint32)LX_T18_OPEN_TREE_CLOEXEC)
+/* struct mount_attr 的 v0 尺寸与 mount_setattr 的 PAGE_SIZE 上限。 */
+#define LX_T18_MOUNT_ATTR_SIZE_VER0 (32u)
+#define LX_T18_PAGE_SIZE            (4096u)
+
+/* fsconfig(2) 的 cmd（linux/mount.h，值就是枚举序号）。 */
+#define LX_T18_FSCONFIG_SET_FLAG       (0u)
+#define LX_T18_FSCONFIG_SET_STRING     (1u)
+#define LX_T18_FSCONFIG_SET_BINARY     (2u)
+#define LX_T18_FSCONFIG_SET_PATH       (3u)
+#define LX_T18_FSCONFIG_SET_PATH_EMPTY (4u)
+#define LX_T18_FSCONFIG_SET_FD         (5u)
+#define LX_T18_FSCONFIG_CMD_CREATE     (6u)
+#define LX_T18_FSCONFIG_CMD_RECONFIGURE (7u)
+#define LX_T18_FSCONFIG_CMD_CREATE_EXCL (8u)
+
+/* may_mount() = ns_capable(mnt_ns->user_ns, CAP_SYS_ADMIN)：本层没有 mnt 命名
+ * 空间，capget 又如实回全 0，所以它恒假。留成函数是为了让「为什么恒假」写在
+ * 一处，而不是在每个系统调用里重复一遍能力模型的解释。 */
+static int32 lx_t18_may_mount(void)
+{
+    return 0;
+}
+
+/* open_tree(428)：按 SYSCALL_DEFINE3(open_tree) 的顺序落地。
+ * 判序：旗标白名单 → 有 RECURSIVE 没 CLONE → detached 才要权限 → 解析路径。
+ * 非 detached 分支在 Linux 上给一个 O_PATH 句柄；本层的 fd 表没有 O_PATH
+ * 语义，退化为**只读句柄**（指向同一条路径），差别写在文档 §3.2 的 T18 行。 */
+static int32 lx_open_tree(void *p_ctx)
+{
+    int32  dfd   = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long ufn = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32 flags = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    char   path[LX_PATH_MAX];
+    int32  rc;
+
+    if((flags & ~LX_T18_OPEN_TREE_FLAGS) != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    if((flags & ((uint32)LX_T18_AT_RECURSIVE | (uint32)LX_T18_OPEN_TREE_CLONE)) ==
+       (uint32)LX_T18_AT_RECURSIVE)
+    {
+        return -LX_EINVAL;          /* RECURSIVE 只能和 CLONE 一起用 */
+    }
+    if(((flags & (uint32)LX_T18_OPEN_TREE_CLONE) != 0u) &&
+       (lx_t18_may_mount() == 0))
+    {
+        return -LX_EPERM;           /* open_detached_copy 前先撞 CAP_SYS_ADMIN */
+    }
+    /* 路径串先搬（坏指针 → EFAULT，Linux 的 getname 也在这之前）。 */
+    rc = lx_copy_user_str(ufn, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(path[0] == 0)
+    {
+        int32 idx;
+
+        if((flags & (uint32)LX_AT_EMPTY_PATH) == 0u)
+        {
+            return -LX_ENOENT;      /* 空路径又没有 AT_EMPTY_PATH */
+        }
+        idx = lx_fd_find(dfd);      /* AT_EMPTY_PATH：对象就是 dfd 自己 */
+        if(idx < 0)
+        {
+            return -LX_EBADF;
+        }
+        /* 打开的 fd 一定有路径（0..2 标准流根本不在打开表里，上面已 -EBADF）。 */
+        lx_copy_str(path, (uint32)sizeof(path), s_fd[idx].path);
+    }
+    else
+    {
+        rc = lx_path_resolve(dfd, path, (uint32)sizeof(path));
+        if(rc != 0)
+        {
+            return rc;
+        }
+    }
+    return lx_open_core(path, (uint32)(((flags & (uint32)LX_T18_OPEN_TREE_CLOEXEC) != 0u) ?
+                                       (uint32)LX_O_CLOEXEC : 0u));
+}
+
+/* move_mount(429)：内核第一条就是 may_mount()，参数的 EINVAL 全在它之后。 */
+static int32 lx_move_mount(void *p_ctx)
+{
+    (void)p_ctx;
+    /* may_mount() 恒假 —— 不写「将来可能有权限」的分支，因为那会在本层造成
+     * 一次假的成功（真的搬动挂载点这件事这里没有）。 */
+    return -LX_EPERM;
+}
+
+/* fsopen(430)：内核第一条是 may_mount()（FSOPEN_CLOEXEC 的 EINVAL 在它之后）。 */
+static int32 lx_fsopen(void *p_ctx)
+{
+    (void)p_ctx;
+    return -LX_EPERM;
+}
+
+/* fsmount(432)：内核第一条是 may_mount()。 */
+static int32 lx_fsmount(void *p_ctx)
+{
+    (void)p_ctx;
+    return -LX_EPERM;
+}
+
+/* fspick(433)：内核第一条是 may_mount()。 */
+static int32 lx_fspick(void *p_ctx)
+{
+    (void)p_ctx;
+    return -LX_EPERM;
+}
+
+/* mount_setattr(442)：判序 flags → usize → 权限，逐条对齐内核。 */
+static int32 lx_mount_setattr(void *p_ctx)
+{
+    uint32 flags = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    unsigned long usize = ARKRTOS_SVC_ARG(p_ctx, 4u);
+
+    if((flags & ~(uint32)((uint32)LX_AT_EMPTY_PATH | (uint32)LX_T18_AT_RECURSIVE |
+                          (uint32)LX_AT_SYMLINK_NOFOLLOW |
+                          (uint32)LX_T18_AT_NO_AUTOMOUNT)) != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    if(usize > (unsigned long)LX_T18_PAGE_SIZE)
+    {
+        return -LX_E2BIG;
+    }
+    if(usize < (unsigned long)LX_T18_MOUNT_ATTR_SIZE_VER0)
+    {
+        return -LX_EINVAL;
+    }
+    /* 参数合法了才轮到权限：本层没有 CAP_SYS_ADMIN → EPERM。 */
+    return -LX_EPERM;
+}
+
+/* fsconfig(431)：**不问权限**。内核按 fd 上的 f_op 判别「这是不是 fs_context」，
+ * 所以坏 fd 是 -EBADF、打开着的普通 fd 是 -EINVAL。cmd 的形状校验在 fdget 之前，
+ * 判序照抄内核 switch。 */
+static int32 lx_fsconfig(void *p_ctx)
+{
+    int32  fd   = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32 cmd  = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    unsigned long key = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    unsigned long val = ARKRTOS_SVC_ARG(p_ctx, 3u);
+    int32  aux  = (int32)ARKRTOS_SVC_ARG(p_ctx, 4u);
+
+    if(fd < 0)
+    {
+        return -LX_EINVAL;
+    }
+    switch(cmd)
+    {
+    case LX_T18_FSCONFIG_SET_FLAG:
+        if((key == 0ul) || (val != 0ul) || (aux != 0))
+        {
+            return -LX_EINVAL;
+        }
+        break;
+    case LX_T18_FSCONFIG_SET_STRING:
+        if((key == 0ul) || (val == 0ul) || (aux != 0))
+        {
+            return -LX_EINVAL;
+        }
+        break;
+    case LX_T18_FSCONFIG_SET_BINARY:
+        if((key == 0ul) || (val == 0ul) || (aux <= 0) || (aux > (1024 * 1024)))
+        {
+            return -LX_EINVAL;
+        }
+        break;
+    case LX_T18_FSCONFIG_SET_PATH:
+    case LX_T18_FSCONFIG_SET_PATH_EMPTY:
+        if((key == 0ul) || (val == 0ul) || ((aux != (int32)LX_AT_FDCWD) && (aux < 0)))
+        {
+            return -LX_EINVAL;
+        }
+        break;
+    case LX_T18_FSCONFIG_SET_FD:
+        if((key == 0ul) || (val != 0ul) || (aux < 0))
+        {
+            return -LX_EINVAL;
+        }
+        break;
+    case LX_T18_FSCONFIG_CMD_CREATE:
+    case LX_T18_FSCONFIG_CMD_CREATE_EXCL:
+    case LX_T18_FSCONFIG_CMD_RECONFIGURE:
+        if((key != 0ul) || (val != 0ul) || (aux != 0))
+        {
+            return -LX_EINVAL;
+        }
+        break;
+    default:
+        return -LX_EOPNOTSUPP;      /* 内核也回 EOPNOTSUPP */
+    }
+    if(lx_t17_fd_open(fd) == 0)
+    {
+        return -LX_EBADF;
+    }
+    /* 打开着的 fd 在这台机器上永远不是 fs_context fd（本层没有这种对象），
+     * 内核在这一步判别 f_op 失败同样回 -EINVAL。 */
+    return -LX_EINVAL;
+}
+
 /* times(153)：返回开机以来的 tick 数，并回填 struct tms。
  * CLK_TCK 按 100 定（Linux 的常见值），所以 tick = ms / 10；结构里四项都是
  * long（32 位目标 4 字节、64 位目标 8 字节）。**没有 CPU 计时**：utime 就是
@@ -22242,13 +22477,6 @@ static const lx_unsup_t s_lx_unsup[] =
     {  425u, -LX_ENOSYS },   /* io_uring_setup */
     {  426u, -LX_ENOSYS },   /* io_uring_enter */
     {  427u, -LX_ENOSYS },   /* io_uring_register */
-    {  428u, -LX_ENOSYS },   /* open_tree */
-    {  429u, -LX_ENOSYS },   /* move_mount */
-    {  430u, -LX_ENOSYS },   /* fsopen */
-    {  431u, -LX_ENOSYS },   /* fsconfig */
-    {  432u, -LX_ENOSYS },   /* fsmount */
-    {  433u, -LX_ENOSYS },   /* fspick */
-    {  442u, -LX_ENOSYS },   /* mount_setattr */
     {  444u, -LX_ENOSYS },   /* landlock_create_ruleset */
     {  445u, -LX_ENOSYS },   /* landlock_add_rule */
     {  446u, -LX_ENOSYS },   /* landlock_restrict_self */
@@ -27227,6 +27455,27 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         break;
     case LX_SYS_QUOTACTL_FD:
         rc = lx_quotactl_fd(p_svc_ctx);
+        break;
+    case LX_SYS_OPEN_TREE:
+        rc = lx_open_tree(p_svc_ctx);
+        break;
+    case LX_SYS_MOVE_MOUNT:
+        rc = lx_move_mount(p_svc_ctx);
+        break;
+    case LX_SYS_FSOPEN:
+        rc = lx_fsopen(p_svc_ctx);
+        break;
+    case LX_SYS_FSCONFIG:
+        rc = lx_fsconfig(p_svc_ctx);
+        break;
+    case LX_SYS_FSMOUNT:
+        rc = lx_fsmount(p_svc_ctx);
+        break;
+    case LX_SYS_FSPICK:
+        rc = lx_fspick(p_svc_ctx);
+        break;
+    case LX_SYS_MOUNT_SETATTR:
+        rc = lx_mount_setattr(p_svc_ctx);
         break;
     case LX_SYS_TIMES:
         rc = lx_times(p_svc_ctx);
