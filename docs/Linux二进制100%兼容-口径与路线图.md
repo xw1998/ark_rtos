@@ -38,7 +38,7 @@
 > 判据 1、2 是机械的、每轮门禁都跑；判据 3 是手工的、每批交付跑一次并在
 > 本文 §4 留读数；判据 4 已经钉在 `tools/linux_abi_gate.py` 与宿主断言里。
 
-## 3. 当前读数（2026-12-12，T10 真实现批之后）
+## 3. 当前读数（2026-12-12，T11 真实现批之后）
 
 ```
 $ python tools/linux_abi_coverage.py
@@ -55,13 +55,13 @@ $ python tools/linux_abi_coverage.py
 
 ```
 $ python tools/coverage_gate.py --jobs 6
-ok   arkrtos_linux_abi  97.64%  (基线 97.60%)      # 11 个 linuxabi* 宿主档行覆盖并集（T10 之后，8 个 mq 号断言计入）
+ok   arkrtos_linux_abi  97.63%  (基线 97.60%)      # 11 个 linuxabi* 宿主档行覆盖并集（T11 之后，1 个 syslog 号断言计入）
 COVERAGE-GATE OK (83 个模块)
 ```
 
 读法（很重要，别把 100% 当成"Linux 程序在本内核上 100% 能跑"）：
 
-- 327 条里有 **253 条真实现**：`openat`/`read`/`write`/`mmap`/`brk`/`clone`/
+- 327 条里有 **254 条真实现**：`openat`/`read`/`write`/`mmap`/`brk`/`clone`/
   `execve`/`wait4`/`clock_gettime`/`rt_sigaction`/`futex`/`select`/`socket`/
   `getrandom`/`rseq`… 以及 T2 各批补的路径/身份/时钟/内务号，给的是 Linux 同义答复。
 - 剩余号的表态分成**四档 errno**，判据是"本机上对同类对象 Linux 会怎么答"：
@@ -71,7 +71,7 @@ COVERAGE-GATE OK (83 个模块)
     `bpf`/`ptrace`/`capset` 置位…）。
   - `-ENOSYS`：整块功能不存在（io_uring/SysV IPC/fanotify/
     userfaultfd/landlock/seccomp/bpf/keyctl/pkey…）。
-  - 实现方式：`lx_dispatch` 的 `default:` 先查一张 74 行的表态表
+  - 实现方式：`lx_dispatch` 的 `default:` 先查一张 73 行的表态表
     `s_lx_unsup[]`（不产生可执行代码、不虚降行覆盖、可整表 diff）。
 - 语义层做不到的号**不粉饰**：T6 批把 `statfs64`/`fstatfs64`/`sendfile64`/`socketpair`
   做成了**受限真实现**，T7 批把 `personality`/`capget`/`capset`/单节点 NUMA 5 条/
@@ -118,6 +118,7 @@ COVERAGE-GATE OK (83 个模块)
 | 遗留逃逸（T8 已实现） | `splice`/`tee`/`vmsplice` | T8 做成**受限真实现**：用 `LX_IO_CHUNK` 内核缓冲在 fd 之间搬运（**不是零拷贝**——单地址空间没有 DMA 通道，硬说零拷贝就是假读数）。`splice`(76) 至少一端必须是管道，入端 ∈ {管道读端、真文件、memfd}、出端 ∈ {管道写端、memfd、真文件→`-EROFS`}，管道端不许带显式偏移（`-EINVAL`），memfd/文件端可按 `*off` 定位并在搬运后把新偏移写回用户内存；源空/目标满在无 `SPLICE_F_NONBLOCK` 时挂起重放、带 NONBLOCK 回 `-EAGAIN`，源管道写端全关回 0（EOF），目标管道无读者投 `SIGPIPE` 回 `-EPIPE`，有未屏蔽待投递信号回 `-EINTR`；`tee`(77) 从源管道 **peek 不消费**拷进另一管道，两端必须读/写端，方向错 `-EINVAL`；`vmsplice`(75) 把用户 iovec 逐段拷进管道（`SPLICE_F_GIFT` 只当提示、不消费用户页），管道满短写、一字节没写时按 NONBLOCK/信号/挂起处理，非管道写端 `-EBADF`。真文件当目标是只读卷的 `-EROFS`，不是"没实现" |
 | 能力/个性化/调度时间片（T7） | `personality`、`capget`/`capset`、`sched_rr_get_interval_time64`、`set_mempolicy_home_node` | `personality`(92)：记住并回旧值，`0xFFFFFFFF` 只查询，不做执行域切换（本层无 32/64 位执行域）；`capget`(90)：版本 1/2 字长（`0x19980330`→1 字、`0x20071026`/`0x20080522`→2 字），有效/允许/可继承能力一律全 0（单用户无特权是**真实**能力集，不是空实现）；`capset`(91)：全 0 通过，任何置位 `-EPERM`（无能力可授予）；`sched_rr_get_interval_time64`(423)：与 127 同值（内核时间片），把 `timespec` 换成两个 int64；`set_mempolicy_home_node`(450)：单节点下对齐即成功 | 
 | 受限真实现（T6） | `sendfile64`、`statfs64`/`fstatfs64`、`socketpair` | `sendfile64`：in∈{文件, memfd}、out∈{memfd, 管道写端}，经 `LX_IO_CHUNK` 内核缓冲分块搬运，其余种类 `-EINVAL`，目标管道无读者 `-EPIPE`；`statfs64`/`fstatfs64`：经 VFS 门面取后端真实卷容量（`blocks`）与块大小（`bsize`/`frsize`），`bfree` 如实 0（无空闲统计），`namelen=32`；均按 ILP32/LP64 两套布局写 |
+| 日志/诊断（T11 已实现） | `syslog`(116) | T11 做成**受限真实现**：数据源是内核 dmesg 日志环（`ARKRTOS_USE_LOG_RING`），只读快照、不落盘，环被裁掉时 capacity/used 如实回 0；READ(2)/READ_ALL(3)/READ_CLEAR(4) 都是当场取快照——无日志唤醒队列、不做「等新日志」的阻塞（Linux 的 READ 会阻塞），空环回 0；用户 len 小于快照时按 Linux 口径回**尾部** len 字节（保留最新）；CLEAR(5) 清空；SIZE_UNREAD(9)/SIZE_BUFFER(10) 回环用量/容量；OPEN(1)/CLOSE(0) 无副作用；CONSOLE_OFF/ON/LEVEL(6/7/8) 只记一个控制台级别并可回读（type 8 返回旧值），本构建没有「按级别门控控制台输出」的通路，故只记账不生效；未知 type 与 READ 系列空 buf/负 len 一律 `-EINVAL`，拷贝失败 `-EFAULT` |
 
 ## 4. 已完成（有读数的，不是"写了代码"）
 
@@ -135,6 +136,7 @@ COVERAGE-GATE OK (83 个模块)
 | 号表批 T8（2026-12-11）：`splice`/`tee`/`vmsplice` | 三个号受限真实现（边界见 §3.2）：`splice`(76) 6 参（fd_in/off_in/fd_out/off_out/len/flags），至少一端是管道，入端 ∈ {管道读端、真文件、memfd}、出端 ∈ {管道写端、memfd、真文件→`-EROFS`}，管道端带偏移 `-EINVAL`、未知 flags `-EINVAL`，memfd/文件端按 `*uoff` 定位并在搬运后回写新偏移（坏指针 `-EFAULT`），`LX_IO_CHUNK` 分块搬运、短写即停；源空/目标满无 NONBLOCK 时 `lx_pipe_sleep` 挂起重放、带 NONBLOCK `-EAGAIN`、源管道写端全关回 0、目标无读者 `-EPIPE`+`SIGPIPE`、待投递信号 `-EINTR`；`tee`(77) 从源管道 peek 不消费拷入目标管道，两端方向校验、未知 flags `-EINVAL`；`vmsplice`(75) 用户 iovec 逐段拷进管道写端，`vlen<0`/`>LX_IOV_MAX` `-EINVAL`、非写端 `-EBADF`、管道满短写、一字节没写时按 NONBLOCK/信号/挂起；从表态表删 3 行（92→89）、分发表接线；宿主 **1989 / 2507 / 2967 checks、0 failed**（default / select / socket 三档）、FORCE64 **1989 / 0**、SCHED 档 **2080 / 0**、ARM 两档各 **124 / 0**；`arkrtos_linux_abi` 行覆盖并集 **97.64%**（基线 97.60）；`warn_gate`/`coverage_gate` 全绿 | `kernelsrc/src/arkrtos_linux_abi.c`、`kernelsrc/tests/test_linux_abi_host.c` |
 | 号表批 T9（2026-12-12）：POSIX AIO 7 条 | `io_setup`/`io_destroy`/`io_submit`/`io_cancel`/`io_getevents`/`io_pgetevents`/`io_pgetevents_time64` 受限真实现（受限语义见 §3.2）：提交即同步完成 + 固定事件环（`LX_AIO_RING_MAX=8`、`LX_AIO_CTX_MAX=2`），cookie 32 位，`io_getevents` 从不阻塞、不足 `min_nr` 如实回实际条数；iocb 固定 64B（ILP32/LP64 一致），支持 PREAD/PWRITE/FSYNC/FDSYNC/NOOP/PREADV/PWRITEV，POLL/RESFD `-EINVAL`；从表态表删 7 行（89→82）、分发表接线、`reset` 清 `s_aio[]`；宿主 **2083 / 2601 / 3061 checks、0 failed**（default / select / socket 三档）、ARM 两档各 **124 / 0**；`arkrtos_linux_abi` 行覆盖并集 **97.67%**（基线 97.60）；`warn_gate`/`coverage_gate` 全绿 | `kernelsrc/src/arkrtos_linux_abi.c`、`kernelsrc/tests/test_linux_abi_host.c` |
 | 号表批 T10（2026-12-12）：POSIX mq 8 条 | `mq_open`(180)/`mq_unlink`(181)/`mq_timedsend`(182)/`mq_timedreceive`(183)/`mq_notify`(184)/`mq_getsetattr`(185)/`mq_timedsend_time64`(418)/`mq_timedreceive_time64`(419) 受限真实现（边界见 §3.2）：内核常驻队列 + 名字平坦表 + 优先级降序 FIFO + 时间片重放阻塞；从表态表删 8 行（82→74）、分发表接线、`reset` 清 `s_mq[]`/`s_mq_wait[]`；修 3 个真 bug（`mq_timedreceive` 出队返回长度错用已前移的 `e->len`、`lx_obj_dec` 关最后一个 fd 就回收命名队列、`lx_mq_abs_ms` 钳到 `0xFFFFFFFF` 回绕致远期超时误判过期）；宿主 **2206 / 2740 / 3200 checks、0 failed**（default / select / socket 三档）、ARM 两档各 **124 / 0**；`arkrtos_linux_abi` 行覆盖并集 **97.64%**（基线 97.60）；`warn_gate`/`coverage_gate`/`ci_gate` 全绿 | `kernelsrc/src/arkrtos_linux_abi.c`、`kernelsrc/tests/test_linux_abi_host.c` |
+| 号表批 T11（2026-12-12）：`syslog`(116) | `syslog`(116) 受限真实现（边界见 §3.2）：接内核 dmesg 日志环做快照读，覆盖 READ/READ_ALL/READ_CLEAR + CLEAR + SIZE_UNREAD/SIZE_BUFFER + OPEN/CLOSE + CONSOLE_OFF/ON/LEVEL；从表态表删 1 行（74→73）、分发表接线、`reset` 恢复控制台级别为 7；宿主用例给四个环函数同名强定义驱动本号（产物构建由 arkrtos_log.c 真实实现顶掉），`-Wmissing-prototypes` 前置声明消警；宿主 **2232 / 2766 / 3226 checks、0 failed**（default / select / socket 三档）、ARM 两档不变；`arkrtos_linux_abi` 行覆盖并集 **97.63%**（基线 97.60）；`warn_gate`(318 TU 0 告警)/`coverage_gate`/`ci_gate` 全绿；开档后原以 116 当「未知号」样本的 `example/qemu_loongarch64/elf/linux_hello.c` 3c) 格改用 425（`io_uring_setup`，仍在表态表里回 `-ENOSYS`）——116 已真实现，再拿它验「未知号」就是假判据 | `kernelsrc/src/arkrtos_linux_abi.c`、`kernelsrc/tests/test_linux_abi_host.c`、`example/qemu_loongarch64/elf/linux_hello.c` |
 | 号表批 T3：4 个信号号 | `sigaltstack`（`SS_DISABLE`/`SS_ONSTACK`、两向 `-EFAULT`、`-EINVAL`/`-ENOMEM`/`-EPERM`）、`rt_sigtimedwait`(137/421)（从 pending 取号并回填 `siginfo`、`timeout=0` → `-EAGAIN`、到期 re-pend、纳秒越界 `-EINVAL`）、`rt_sigqueueinfo`(138)/`rt_tgsigqueueinfo`(240)（`si_code>0` 拒绝、载荷 `-EFAULT`、`tgid!=tid` → `-ESRCH`）、`SA_ONSTACK` 帧址在 ABI 层按 atop-total 自算；宿主 **6093/6239 行 = 97.66%**（11 档并集，基线 97.60）；QEMU `[linux]` **15 条 check** 全 ok；号表 **141/327 = 43.12%**；全量门禁 **142 passed / 0 failed / 0 skipped** | `kernelsrc/src/arkrtos_linux_abi.c`、`kernelsrc/tests/test_linux_abi_host.c`、`tools/linux_abi_gate.py` |
 | 号表批 T2 收尾：`gettimeofday`/`settimeofday` + `mlock` 族 + `waitid` | `gettimeofday`(169) 如实 `-ENOSYS`（无墙钟，与 `clock_gettime(CLOCK_REALTIME)` 同口径）、`settimeofday`(170) `-EPERM`；`mlock`(228)/`munlock`(229)/`mlockall`(230)/`munlockall`(231)/`mlock2`(284)（无 swap → 常驻语义，仍按窗口校验：越界/窗口外 `-ENOMEM`、`len=0` 回 0、`mlockall` 只认 `MCL_CURRENT|MCL_FUTURE`、`mlock2` 只认 `MLOCK_ONFAULT`）；`waitid`(95) 只认 `WEXITED|WNOHANG|WNOWAIT` + `P_ALL`/`P_PID`，写 128B `siginfo`（`si_pid`/`si_uid`/`si_status`、`si_code=CLD_EXITED`/`CLD_KILLED`），成功回 **0**，`WNOWAIT` 不回收、`WNOHANG` 清零 infop 回 0、无子 `-ECHILD`，复用 `wait4` 记账与「置 WAIT + 重放」阻塞；宿主 **1443 checks / 0 failed**（LA64 布局）；fork 十档 QEMU 全绿（`waitid` 编入 fork=1 档）；号表 **149/327 = 45.57%**；欠账：`waitid` 的宿主运行时断言留 QEMU fork 夹具（fork 档宿主不编），本批只保证 fork=1 编过与 `wait4` 路径不回归 | `kernelsrc/src/arkrtos_linux_abi.c` |
 | 号表批 T2 身份/优先级收尾：`getpriority`/`setpriority` + `getresuid`/`getresgid`/`setresuid`/`setresgid` | `getresuid`(148)/`getresgid`(150)：唯一身份是 0，三个出参各写 0、任一 `NULL` 允许、坏指针 `-EFAULT`；`setresuid`(147)/`setresgid`(149)：只接受 0（保持）或 `-1`（不改），设非 0 一律 `-EPERM`；`getpriority`(141)/`setpriority`(140)：只认 `PRIO_PROCESS`（其余 `-EINVAL`），who 非 0/自己 `-ESRCH`，nice 记进 `lx_proc_t` 并钳到 `-20..19`，`getpriority` 按 Linux 编码回 `20-nice`，**只记录不参与调度权重**（如实，不假装改 CPU 份额）；宿主 **1466 checks / 0 failed**（LA64 布局）；`arkrtos_linux_abi` 行覆盖 **97.68%**（基线 97.60）；号表 **155/327 = 47.40%** | `kernelsrc/src/arkrtos_linux_abi.c`、`kernelsrc/tests/test_linux_abi_host.c` |
@@ -219,7 +221,7 @@ COVERAGE-GATE OK (83 个模块)
 `swapon`/`swapoff`、`mount`/`umount2`/`pivot_root`/`fsopen` 族、
 `io_uring_*`、`userfaultfd`、`ptrace`、`process_vm_readv/writev`、
 NUMA（`mbind`/`set_mempolicy` 等）、`perf_event_open`、`fanotify`、
-`lookup_dcookie`、`nfsservctl`、`quotactl`、`vhangup`、`syslog`。
+`lookup_dcookie`、`nfsservctl`、`quotactl`、`vhangup`。（`syslog` **T11 已实现**，见 §3.2）
 
 理由统一是**缺子系统**而不是"懒得做"：这些号要么要求内核里存在一个对应的
 机制（模块加载器、块设备层、调度域），要么要求一个特权/审计模型。给它们

@@ -21073,7 +21073,6 @@ static const lx_unsup_t s_lx_unsup[] =
     {  294u, -LX_EPERM  },   /* kexec_file_load */
     {  443u, -LX_EPERM  },   /* quotactl_fd */
     {   18u, -LX_ENOSYS },   /* lookup_dcookie */
-    {  116u, -LX_ENOSYS },   /* syslog */
     {  117u, -LX_ENOSYS },   /* ptrace */
     {  128u, -LX_ENOSYS },   /* restart_syscall */
     {  171u, -LX_ENOSYS },   /* adjtimex */
@@ -23072,6 +23071,164 @@ static int32 lx_mq_getsetattr(void *p_ctx)
     return 0;
 }
 
+/* ------------------------------------------------------------------
+ * syslog(2) —— 内核 dmesg 日志环 / 控制台级别的用户态入口（T11 受限真实现）
+ *
+ * 边界（同时写进 docs/Linux二进制100%兼容-口径与路线图.md §3.2）：
+ *   - 数据源是 arkrtos_log.c 的 dmesg 日志环（ARKRTOS_USE_LOG_RING），只读
+ *     快照、不落盘；环被编译裁掉时 capacity()/used() 如实回 0。
+ *   - READ/READ_ALL/READ_CLEAR 都是「当场取快照」——本内核没有日志唤醒队列，
+ *     不做「等新日志」的阻塞（Linux 的 READ 会阻塞），空环返回 0。
+ *   - 用户 len 小于快照字节数时，按 Linux 取值口径回**尾部** len 字节（保留
+ *     最新），不是从头截断。
+ *   - CONSOLE_OFF/ON/LEVEL（6/7/8）只记一个控制台级别并可回读（type 8 返回
+ *     旧值）；本构建没有「按级别门控控制台输出」的通路，故只记账不生效。
+ *   - 未知 type 一律 -EINVAL；READ 系列 bufp 为空或 len<0 回 -EINVAL。
+ *
+ * 环函数由 arkrtos_log.c 提供（产物构建）；宿主用例给同名强定义以驱动本号，
+ * 所以这里只声明、不定义 —— 避免在宿主档出现重复符号。
+ * ---------------------------------------------------------------- */
+
+extern uint32 arkrtos_log_ring_capacity(void);
+extern uint32 arkrtos_log_ring_used(void);
+extern void   arkrtos_log_ring_clear(void);
+extern uint32 arkrtos_log_ring_dump(void (*put)(const char *data, uint32 len,
+                                                void *arg), void *arg);
+
+#define LX_SYSLOG_SNAP_MAX             (4096u)
+#define LX_SYSLOG_ACTION_CLOSE         (0u)
+#define LX_SYSLOG_ACTION_OPEN          (1u)
+#define LX_SYSLOG_ACTION_READ          (2u)
+#define LX_SYSLOG_ACTION_READ_ALL      (3u)
+#define LX_SYSLOG_ACTION_READ_CLEAR    (4u)
+#define LX_SYSLOG_ACTION_CLEAR         (5u)
+#define LX_SYSLOG_ACTION_CONSOLE_OFF   (6u)
+#define LX_SYSLOG_ACTION_CONSOLE_ON    (7u)
+#define LX_SYSLOG_ACTION_CONSOLE_LEVEL (8u)
+#define LX_SYSLOG_ACTION_SIZE_UNREAD   (9u)
+#define LX_SYSLOG_ACTION_SIZE_BUFFER   (10u)
+
+static char   s_syslog_snap[LX_SYSLOG_SNAP_MAX];
+static uint32 s_syslog_console_lvl = 7u;
+
+typedef struct
+{
+    char  *dst;
+    uint32 cap;
+    uint32 off;
+} lx_syslog_ctx_t;
+
+static void lx_syslog_snap_put(const char *data, uint32 len, void *arg)
+{
+    lx_syslog_ctx_t *c = (lx_syslog_ctx_t *)arg;
+    uint32 room = (c->cap > c->off) ? (c->cap - c->off) : 0u;
+    uint32 i;
+
+    if(len > room)
+    {
+        len = room;
+    }
+    for(i = 0u; i < len; i++)
+    {
+        c->dst[c->off + i] = data[i];
+    }
+    c->off += len;
+}
+
+static int32 lx_syslog(void *p_ctx)
+{
+    uint32        type = (uint32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long ubuf = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    int32         len  = (int32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+
+    switch(type)
+    {
+    case LX_SYSLOG_ACTION_CLOSE:
+    case LX_SYSLOG_ACTION_OPEN:
+        return 0;
+
+    case LX_SYSLOG_ACTION_CONSOLE_OFF:
+        s_syslog_console_lvl = 1u;
+        return 0;
+
+    case LX_SYSLOG_ACTION_CONSOLE_ON:
+        s_syslog_console_lvl = 7u;
+        return 0;
+
+    case LX_SYSLOG_ACTION_CONSOLE_LEVEL:
+    {
+        uint32 old = s_syslog_console_lvl;
+
+        if(len >= 0)
+        {
+            s_syslog_console_lvl = (uint32)len;
+        }
+        return (int32)old;
+    }
+
+    case LX_SYSLOG_ACTION_SIZE_UNREAD:
+        return (int32)arkrtos_log_ring_used();
+
+    case LX_SYSLOG_ACTION_SIZE_BUFFER:
+        return (int32)arkrtos_log_ring_capacity();
+
+    case LX_SYSLOG_ACTION_CLEAR:
+        arkrtos_log_ring_clear();
+        return 0;
+
+    case LX_SYSLOG_ACTION_READ:
+    case LX_SYSLOG_ACTION_READ_ALL:
+    case LX_SYSLOG_ACTION_READ_CLEAR:
+    {
+        lx_syslog_ctx_t ctx;
+        uint32          cap;
+        uint32          got;
+
+        if((ubuf == 0ul) || (len < 0))
+        {
+            return -LX_EINVAL;
+        }
+        cap = arkrtos_log_ring_capacity();
+        if(cap > (uint32)LX_SYSLOG_SNAP_MAX)
+        {
+            cap = (uint32)LX_SYSLOG_SNAP_MAX;
+        }
+        ctx.dst = s_syslog_snap;
+        ctx.cap = cap;
+        ctx.off = 0u;
+        (void)arkrtos_log_ring_dump(lx_syslog_snap_put, &ctx);
+        got = ctx.off;
+        if(type == LX_SYSLOG_ACTION_READ_CLEAR)
+        {
+            arkrtos_log_ring_clear();
+        }
+        if(len == 0)
+        {
+            return 0;
+        }
+        if(got > (uint32)len)
+        {
+            /* 尾部 len 字节：保留最新，与 Linux READ_ALL 取值口径一致。 */
+            if(arkrtos_copy_to_user((void *)ubuf,
+                                    s_syslog_snap + (got - (uint32)len),
+                                    (uint32)len) != 0)
+            {
+                return -LX_EFAULT;
+            }
+            return len;
+        }
+        if(arkrtos_copy_to_user((void *)ubuf, s_syslog_snap, got) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        return (int32)got;
+    }
+
+    default:
+        return -LX_EINVAL;
+    }
+}
+
 static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
 {
     int32 rc = 0;
@@ -23143,6 +23300,9 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         break;
     case LX_SYS_MQ_GETSETATTR:
         rc = lx_mq_getsetattr(p_svc_ctx);
+        break;
+    case LX_SYS_SYSLOG:
+        rc = lx_syslog(p_svc_ctx);
         break;
     case LX_SYS_PERSONALITY:
         rc = lx_personality(p_svc_ctx);
@@ -24569,6 +24729,9 @@ void arkrtos_linux_abi_reset(void)
 
     /* umask 是进程属性：换程序就回到初始值（0，且本层不施用于任何地方）。 */
     s_umask = 0u;
+
+    /* syslog 控制台级别同样是进程属性：换程序回到默认 7。 */
+    s_syslog_console_lvl = 7u;
 
     /* personality 同样是进程属性：换程序回到 PER_LINUX(0)。 */
     s_personality = 0u;

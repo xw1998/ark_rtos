@@ -1813,6 +1813,43 @@ static void fresh(t_ctx *c)
     ctx_init(c);
 }
 
+/* 显式前置声明：-Wmissing-prototypes 要求全局函数定义前有原型。 */
+uint32 arkrtos_log_ring_capacity(void);
+uint32 arkrtos_log_ring_used(void);
+void   arkrtos_log_ring_clear(void);
+uint32 arkrtos_log_ring_dump(void (*put)(const char *data, uint32 len, void *arg), void *arg);
+
+/* ---- syslog(2) 的日志环桩（T11） ----
+ * 宿主不链接 arkrtos_log.c，这里给四个环函数同名强定义，驱动 syslog 号。
+ * 产物构建里 arkrtos_log.c 的真实实现会顶掉它们（本文件只在宿主用例里编译）。 */
+static char   g_ring_buf[256];
+static uint32 g_ring_len;
+
+uint32 arkrtos_log_ring_capacity(void)
+{
+    return (uint32)sizeof(g_ring_buf);
+}
+
+uint32 arkrtos_log_ring_used(void)
+{
+    return g_ring_len;
+}
+
+void arkrtos_log_ring_clear(void)
+{
+    g_ring_len = 0u;
+}
+
+uint32 arkrtos_log_ring_dump(void (*put)(const char *data, uint32 len, void *arg),
+                             void *arg)
+{
+    if((put != 0) && (g_ring_len != 0u))
+    {
+        put(g_ring_buf, g_ring_len, arg);
+    }
+    return g_ring_len;
+}
+
 #if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
 
 /* 往用户内存里放一个 rt_sigaction 结构并按需安装。返回该次调用的返回码。
@@ -18569,6 +18606,103 @@ static void t_t10(t_ctx *c)
 
     fresh(c);
 }
+
+#define T_NR_SYSLOG     (116u)
+#define T11_BUF_OFF     (0x3A00u)
+
+static void t_t11(t_ctx *c)
+{
+    char out[64];
+
+    /* 环容量 / 空环读数 */
+    g_ring_len = 0u;
+    (void)call(c, T_NR_SYSLOG, 10u, 0UL, 0UL, 0UL);
+    ck_ret(c, (int32)sizeof(g_ring_buf), "T11: SIZE_BUFFER=环容量");
+    (void)call(c, T_NR_SYSLOG, 9u, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T11: 空环 SIZE_UNREAD=0");
+
+    /* OPEN/CLOSE 无副作用回 0 */
+    (void)call(c, T_NR_SYSLOG, 0u, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T11: CLOSE 回 0");
+    (void)call(c, T_NR_SYSLOG, 1u, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T11: OPEN 回 0");
+
+    /* 空环 READ_ALL 回 0 */
+    (void)call(c, T_NR_SYSLOG, 3u, u_ptr(T11_BUF_OFF), 64UL, 0UL);
+    ck_ret(c, 0, "T11: 空环 READ_ALL=0");
+
+    /* 填环并读全部 */
+    memcpy(g_ring_buf, "hello", 5u);
+    g_ring_len = 5u;
+    memset(out, 0, sizeof(out));
+    (void)call(c, T_NR_SYSLOG, 3u, u_ptr(T11_BUF_OFF), 64UL, 0UL);
+    ck_ret(c, 5, "T11: READ_ALL 读 5 字节");
+    u_get(T11_BUF_OFF, out, 5u);
+    ck(memcmp(out, "hello", 5u) == 0, "T11: READ_ALL 内容一致");
+    (void)call(c, T_NR_SYSLOG, 9u, 0UL, 0UL, 0UL);
+    ck_ret(c, 5, "T11: SIZE_UNREAD=5");
+
+    /* 尾部截断：len=2 取最新 2 字节 "lo" */
+    memset(out, 0, sizeof(out));
+    (void)call(c, T_NR_SYSLOG, 3u, u_ptr(T11_BUF_OFF), 2UL, 0UL);
+    ck_ret(c, 2, "T11: len<used 时回 len");
+    u_get(T11_BUF_OFF, out, 2u);
+    ck(memcmp(out, "lo", 2u) == 0, "T11: 尾部截断取最新字节");
+
+    /* len==0 不拷贝回 0 */
+    (void)call(c, T_NR_SYSLOG, 3u, u_ptr(T11_BUF_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T11: len=0 回 0");
+
+    /* READ_CLEAR 读后清空 */
+    memset(out, 0, sizeof(out));
+    (void)call(c, T_NR_SYSLOG, 4u, u_ptr(T11_BUF_OFF), 64UL, 0UL);
+    ck_ret(c, 5, "T11: READ_CLEAR 读 5");
+    (void)call(c, T_NR_SYSLOG, 9u, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T11: READ_CLEAR 后 SIZE_UNREAD=0");
+
+    /* CLEAR */
+    memcpy(g_ring_buf, "abc", 3u);
+    g_ring_len = 3u;
+    (void)call(c, T_NR_SYSLOG, 5u, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T11: CLEAR 回 0");
+    (void)call(c, T_NR_SYSLOG, 9u, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T11: CLEAR 后空");
+
+    /* CONSOLE_LEVEL / OFF / ON */
+    (void)call(c, T_NR_SYSLOG, 8u, 0UL, 3UL, 0UL);
+    ck_ret(c, 7, "T11: CONSOLE_LEVEL 回默认旧值 7");
+    (void)call(c, T_NR_SYSLOG, 8u, 0UL, 3UL, 0UL);
+    ck_ret(c, 3, "T11: CONSOLE_LEVEL 回上次设置 3");
+    (void)call(c, T_NR_SYSLOG, 6u, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T11: CONSOLE_OFF 回 0");
+    (void)call(c, T_NR_SYSLOG, 8u, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "T11: CONSOLE_OFF 后级别=1");
+    (void)call(c, T_NR_SYSLOG, 7u, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T11: CONSOLE_ON 回 0");
+    (void)call(c, T_NR_SYSLOG, 8u, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "T11: CONSOLE_ON 后级别=7");
+
+    /* 错误路径 */
+    (void)call(c, T_NR_SYSLOG, 3u, 0UL, 64UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T11: READ_ALL buf 空 -> EINVAL");
+    (void)call(c, T_NR_SYSLOG, 3u, u_ptr(T11_BUF_OFF), (unsigned long)-1, 0UL);
+    ck_ret(c, -T_EINVAL, "T11: READ_ALL len<0 -> EINVAL");
+    (void)call(c, T_NR_SYSLOG, 2u, 0UL, 16UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T11: READ buf 空 -> EINVAL");
+    (void)call(c, T_NR_SYSLOG, 99u, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T11: 未知 type -> EINVAL");
+
+    /* 拷贝失败 -EFAULT（环里有数据，注入 to_budget=0） */
+    memcpy(g_ring_buf, "xyz", 3u);
+    g_ring_len = 3u;
+    g_to_budget = 0;
+    (void)call(c, T_NR_SYSLOG, 3u, u_ptr(T11_BUF_OFF), 64UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T11: copy_to_user 失败 -> EFAULT");
+    g_to_budget = -1;
+
+    g_ring_len = 0u;
+    fresh(c);
+}
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 int main(void)
@@ -18619,6 +18753,7 @@ int main(void)
     t_t8(&c);
     t_t9(&c);
     t_t10(&c);
+    t_t11(&c);
 #endif
     t_compat_t2d(&c);
     t_flock(&c);
