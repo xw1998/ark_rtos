@@ -12509,6 +12509,148 @@ static int32 t25_call(t_ctx *c, uint32 cmd, uint32 size)
                  (unsigned long)size, 0UL, 0UL);
 }
 
+/* ============================================================ T26：memfd_secret(447)
+ * 判据（先冻结、后实现）：flags 只放行 O_CLOEXEC/O_RDWR、其余 -EINVAL；
+ * read/write -EINVAL；lseek -ESPIPE（该对象无 llseek）；mmap 只接 MAP_SHARED、
+ * 长度须页对齐且不超过 ftruncate 定的长度；ftruncate 上限 LX_SECMEM_BYTES；
+ * 对象池 2 槽、第 3 个 -ENFILE；dup 后引用计数生效；已映射对象不再加长。 */
+#define T_NR_MEMFD_SECRET      (447u)
+#define T_SEC_FLAG_RDWR        (0x2u)
+#define T_SEC_FLAG_CLOEXEC     (0x80000u)
+#define T_SEC_OFF              (0x201000u)
+
+static int t26_mmap(t_ctx *c, unsigned long addr, unsigned long len,
+                    unsigned long prot, unsigned long flags,
+                    unsigned long fd, unsigned long off)
+{
+    c->nr = T_NR_MMAP;
+    c->is_linux = 1;
+    c->arg[0] = addr;
+    c->arg[1] = len;
+    c->arg[2] = prot;
+    c->arg[3] = flags;
+    c->arg[4] = fd;
+    c->arg[5] = off;
+    c->ret = 0xDEADBEEFUL;
+    c->ret_written = 0;
+    return (int)arkrtos_linux_abi_try(c);
+}
+
+static void t_t26(t_ctx *c)
+{
+    int32  sfd;
+    int32  sfd2;
+    uint32 va_off;
+    uint32 i;
+    unsigned long va;
+    unsigned long prot = (unsigned long)(T_PROT_READ | T_PROT_WRITE);
+
+    /* ---- A: flags 与 fd ---- */
+    fresh(c);
+    (void)call(c, T_NR_MEMFD_SECRET, 0x100UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T26 flags 含未知位 -EINVAL");
+    (void)call(c, T_NR_MEMFD_SECRET, (unsigned long)T_SEC_FLAG_CLOEXEC, 0UL, 0UL, 0UL);
+    sfd = (int32)c->ret;
+    ck(sfd >= 3, "T26 memfd_secret(O_CLOEXEC) 建 fd");
+    ck((int32)fcntl_call(c, (unsigned long)sfd, T_F_GETFD, 0UL) == 1,
+       "T26 FD_CLOEXEC 记下来了");
+
+    (void)call(c, T_NR_READ, (unsigned long)sfd, u_ptr(T_SEC_OFF), 8UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T26 read(secret fd) -EINVAL");
+    (void)call(c, T_NR_WRITE, (unsigned long)sfd, u_ptr(T_SEC_OFF), 8UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T26 write(secret fd) -EINVAL");
+    (void)call(c, T_NR_LSEEK, (unsigned long)sfd, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESPIPE, "T26 lseek(secret fd) -ESPIPE（该对象无 llseek）");
+
+    /* ---- B: mmap 参数面 ---- */
+    (void)t26_mmap(c, 0UL, 4096UL, prot, (unsigned long)T_MAP_PRIVATE, (unsigned long)sfd, 0UL);
+    ck_ret(c, -T_EINVAL, "T26 MAP_PRIVATE -EINVAL（只接 MAP_SHARED）");
+    (void)t26_mmap(c, 0UL, 4096UL, prot, (unsigned long)T_MAP_SHARED, (unsigned long)sfd, 0UL);
+    ck_ret(c, -T_EINVAL, "T26 未 ftruncate 就映射 -EINVAL（len > size）");
+
+    /* ---- C: ftruncate 与页对齐 ---- */
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)sfd, 4096UL, 0UL, 0UL);
+    ck_ret(c, 0, "T26 ftruncate(4096) → 0");
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)sfd, 8192UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T26 ftruncate 超 LX_SECMEM_BYTES -EINVAL");
+    (void)t26_mmap(c, 0UL, 1000UL, prot, (unsigned long)T_MAP_SHARED, (unsigned long)sfd, 0UL);
+    ck_ret(c, -T_EINVAL, "T26 映射长度非页对齐 -EINVAL");
+    (void)t26_mmap(c, 0UL, 4096UL, prot, (unsigned long)T_MAP_SHARED, (unsigned long)sfd, 4096UL);
+    ck_ret(c, -T_EINVAL, "T26 映射偏移非 0 -EINVAL（单页对象）");
+    (void)t26_mmap(c, 0UL, 4096UL, prot,
+                   (unsigned long)(T_MAP_SHARED | T_MAP_FIXED), (unsigned long)sfd, 0UL);
+    ck_ret(c, -T_ENOSYS, "T26 MAP_FIXED -ENOSYS（本层无就地安装路）");
+
+    /* ---- D: 成功映射与内容语义 ---- */
+    (void)t26_mmap(c, 0UL, 4096UL, prot, (unsigned long)T_MAP_SHARED, (unsigned long)sfd, 0UL);
+    va = c->ret;
+    ck((va >= U_BASE) && (va < (U_BASE + (unsigned long)U_SIZE)),
+       "T26 mmap 返回窗口内地址");
+    ck_u(va & 0xFFFul, 0UL, "T26 映射地址页对齐");
+    va_off = (uint32)(va - U_BASE);
+    ck_u((unsigned long)g_user[va_off], 0UL, "T26 新映射首字节为 0");
+    ck_u((unsigned long)g_user[va_off + 4095u], 0UL, "T26 新映射末字节为 0");
+    g_user[va_off + 0u] = (uint8)0xABu;
+    (void)t26_mmap(c, 0UL, 4096UL, prot, (unsigned long)T_MAP_SHARED, (unsigned long)sfd, 0UL);
+    ck_ret(c, -T_ENOMEM, "T26 一对象只能映射一次，第二次 -ENOMEM");
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)sfd, 2048UL, 0UL, 0UL);
+    ck_ret(c, 0, "T26 映射后缩短成功");
+    ck_u((unsigned long)g_user[va_off + 0u], 0xABUL, "T26 缩短不动前半段");
+    ck_u((unsigned long)g_user[va_off + 2048u], 0UL, "T26 缩短后尾部清零");
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)sfd, 4096UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T26 已映射对象不再加长 -EINVAL");
+
+    /* ---- E: dup / close 引用计数 ---- */
+    (void)call(c, T_NR_DUP, (unsigned long)sfd, 0UL, 0UL, 0UL);
+    sfd2 = (int32)c->ret;
+    ck((sfd2 >= 3) && (sfd2 != sfd), "T26 dup 得到新 fd");
+    (void)call(c, T_NR_CLOSE, (unsigned long)sfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T26 关原 fd → 0");
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)sfd2, 1024UL, 0UL, 0UL);
+    ck_ret(c, 0, "T26 原 fd 关掉后副本仍可 ftruncate");
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)sfd, 1024UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T26 关掉的 fd -EBADF");
+    (void)call(c, T_NR_CLOSE, (unsigned long)sfd2, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T26 关副本 → 0");
+
+    /* ---- F: 对象池上限与复用 ---- */
+    (void)call(c, T_NR_MEMFD_SECRET, (unsigned long)T_SEC_FLAG_RDWR, 0UL, 0UL, 0UL);
+    sfd = (int32)c->ret;
+    ck(sfd >= 3, "T26 再建一个 secret fd");
+    (void)call(c, T_NR_MEMFD_SECRET, (unsigned long)T_SEC_FLAG_RDWR, 0UL, 0UL, 0UL);
+    sfd2 = (int32)c->ret;
+    ck(sfd2 >= 3, "T26 建满 2 槽");
+    (void)call(c, T_NR_MEMFD_SECRET, (unsigned long)T_SEC_FLAG_RDWR, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "T26 第 3 个 -ENFILE（池只有 2 槽）");
+    (void)call(c, T_NR_CLOSE, (unsigned long)sfd, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_CLOSE, (unsigned long)sfd2, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_MEMFD_SECRET, (unsigned long)T_SEC_FLAG_RDWR, 0UL, 0UL, 0UL);
+    ck((int32)c->ret >= 3, "T26 关掉后槽位可复用");
+
+    /* ---- G: 失败面（fd 表满 / 映射清零拷贝失败） ---- */
+    fresh(c);
+    for(i = 0u; i < 8u; i++)
+    {
+        (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    }
+    (void)call(c, T_NR_MEMFD_SECRET, (unsigned long)T_SEC_FLAG_RDWR, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "T26 fd 表满 -ENFILE（对象槽要还回去）");
+
+    fresh(c);
+    (void)call(c, T_NR_MEMFD_SECRET, (unsigned long)T_SEC_FLAG_RDWR, 0UL, 0UL, 0UL);
+    sfd = (int32)c->ret;
+    ck(sfd >= 3, "T26 fd 满之后 fresh 能再建");
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)sfd, 4096UL, 0UL, 0UL);
+    ck_ret(c, 0, "T26 为 EFAULT 用例 ftruncate");
+    g_to_budget = 0;
+    (void)t26_mmap(c, 0UL, 4096UL, prot, (unsigned long)T_MAP_SHARED, (unsigned long)sfd, 0UL);
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT, "T26 映射前清零拷贝失败 -EFAULT");
+    (void)t26_mmap(c, 0UL, 4096UL, prot, (unsigned long)T_MAP_SHARED, (unsigned long)sfd, 0UL);
+    ck(((unsigned long)c->ret >= U_BASE) && ((unsigned long)c->ret < (U_BASE + (unsigned long)U_SIZE)),
+       "T26 失败不留半截映射，重试成功");
+}
+
 static void t_t25(t_ctx *c)
 {
     int32 mfd;
@@ -24741,6 +24883,7 @@ int main(void)
     t_t23b(&c);
     t_t24(&c);
     t_t25(&c);
+    t_t26(&c);
     t_t7(&c);
 #if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
     t_t8(&c);

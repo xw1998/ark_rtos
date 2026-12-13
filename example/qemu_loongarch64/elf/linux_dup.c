@@ -125,6 +125,19 @@
 #define LX_BPF_MAP_TYPE_ARRAY  2
 #define LX_BPF_PROG_TYPE_SOCKFLT 1
 
+/* T26：memfd_secret(447) 夹具用到的号与常量 */
+#define LX_FTRUNCATE        46
+#define LX_MMAP             222
+#define LX_LSEEK            62
+#define LX_MEMFD_SECRET     447
+#define LX_MAP_SHARED       0x1
+#define LX_MAP_PRIVATE      0x2
+#define LX_PROT_READ        0x1
+#define LX_PROT_WRITE       0x2
+#define LX_ENOMEM           12
+#define LX_ENFILE           23
+#define LX_ESPIPE           29
+
 #define LX_ENOENT           2
 #define LX_E2BIG            7
 
@@ -347,6 +360,25 @@ static void sec_check(const char *name, lx_long got, lx_long want)
 static void bpf_check(const char *name, lx_long got, lx_long want)
 {
     out("[bpf] ");
+    out(name);
+    out(" = ");
+    out_num(got);
+    if (got != want)
+    {
+        out(" FAIL (want ");
+        out_num(want);
+        out(")\n");
+        s_fail++;
+    }
+    else
+    {
+        out(" ok\n");
+    }
+}
+
+static void sm_check(const char *name, lx_long got, lx_long want)
+{
+    out("[secmem] ");
     out(name);
     out(" = ");
     out_num(got);
@@ -972,6 +1004,75 @@ void linux_main(unsigned long sp)
         /* map fd 不是字节流：read 回 -EINVAL */
         rc = lx3(LX_READ, mfd, (lx_long)(unsigned long)s_bpf_val, 4);
         bpf_check("read(map fd) -EINVAL", rc, -LX_EINVAL);
+    }
+
+    /* ------------- 第 10 组：memfd_secret(447) T26 ------------- */
+    {
+        lx_long      sfd;
+        lx_long      sdup;
+        unsigned long saddr;
+
+        /* flags 白名单只有 O_CLOEXEC / O_RDWR，O_CREAT(0x40) 之类给 -EINVAL */
+        rc = lx1(LX_MEMFD_SECRET, 0x40);
+        sm_check("bad flags -EINVAL", rc, -LX_EINVAL);
+
+        sfd = lx1(LX_MEMFD_SECRET, LX_O_CLOEXEC);
+        sm_check("create rc>=0", (sfd >= 0) ? 1 : 0, 1);
+
+        /* 内核 secretmem fops 没有 read/write，也不支持 llseek */
+        rc = lx3(LX_READ, sfd, (lx_long)(unsigned long)s_buf, 4);
+        sm_check("read -EINVAL", rc, -LX_EINVAL);
+        rc = lx3(LX_WRITE, sfd, (lx_long)(unsigned long)"abcd", 4);
+        sm_check("write -EINVAL", rc, -LX_EINVAL);
+        rc = lx3(LX_LSEEK, sfd, 0, 0);
+        sm_check("lseek -ESPIPE", rc, -LX_ESPIPE);
+
+        /* 只接 MAP_SHARED；未 ftruncate 的对象长度为 0，映射必 -EINVAL */
+        rc = lx6(LX_MMAP, 0, 4096, LX_PROT_READ | LX_PROT_WRITE,
+                 LX_MAP_PRIVATE, sfd, 0);
+        sm_check("MAP_PRIVATE -EINVAL", rc, -LX_EINVAL);
+        rc = lx6(LX_MMAP, 0, 4096, LX_PROT_READ | LX_PROT_WRITE,
+                 LX_MAP_SHARED, sfd, 0);
+        sm_check("未 ftruncate 映射 -EINVAL", rc, -LX_EINVAL);
+
+        rc = lx2(LX_FTRUNCATE, sfd, 4096);
+        sm_check("ftruncate 4096 = 0", rc, 0);
+        rc = lx2(LX_FTRUNCATE, sfd, 8192);
+        sm_check("ftruncate 8192 -EINVAL", rc, -LX_EINVAL);
+
+        rc = lx6(LX_MMAP, 0, 4096, LX_PROT_READ | LX_PROT_WRITE,
+                 LX_MAP_SHARED, sfd, 0);
+        sm_check("MAP_SHARED rc>=0", (rc >= 0) ? 1 : 0, 1);
+        saddr = (unsigned long)rc;
+        sm_check("首字节零", (lx_long)(unsigned char)*(volatile char *)saddr, 0);
+
+        *(volatile char *)saddr = (char)0x5A;
+        sm_check("写后读回 0x5A", (lx_long)(unsigned char)*(volatile char *)saddr, 0x5A);
+
+        /* 长度不是 4 KB 整数倍：内核按页对齐硬判则回 -EINVAL */
+        rc = lx6(LX_MMAP, 0, 2048, LX_PROT_READ, LX_MAP_SHARED, sfd, 0);
+        sm_check("未对齐长度 -EINVAL", rc, -LX_EINVAL);
+
+        /* 一对象一映射，二次映射如实 -ENOMEM（长度要页对齐，否则先撞 -EINVAL） */
+        rc = lx6(LX_MMAP, 0, 4096, LX_PROT_READ, LX_MAP_SHARED, sfd, 0);
+        sm_check("二次映射 -ENOMEM", rc, -LX_ENOMEM);
+
+        /* 已映射时缩短允许，[new, old) 必须清零 */
+        rc = lx2(LX_FTRUNCATE, sfd, 2048);
+        sm_check("已映射缩短 = 0", rc, 0);
+        sm_check("头部保留 0x5A", (lx_long)(unsigned char)*(volatile char *)saddr, 0x5A);
+        sm_check("尾部清零", (lx_long)(unsigned char)*(volatile char *)(saddr + 2048ul), 0);
+
+        /* 已映射再加长：不能悄悄扩大既有映射 */
+        rc = lx2(LX_FTRUNCATE, sfd, 4096);
+        sm_check("已映射加长 -EINVAL", rc, -LX_EINVAL);
+
+        /* dup 出来的副本持有同一对象，原 fd 关掉后仍可用 */
+        sdup = lx1(LX_DUP, sfd);
+        rc = lx1(LX_CLOSE, sfd);
+        sm_check("dup 跨 close 存活", ((sdup >= 0) && (rc == 0) &&
+                 (lx2(LX_FTRUNCATE, sdup, 1024) == 0)) ? 1 : 0, 1);
+        (void)lx1(LX_CLOSE, sdup);
     }
 
     if (s_fail == 0)

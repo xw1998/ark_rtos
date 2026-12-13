@@ -1069,6 +1069,7 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_FD_URING                 (15u)
 #define LX_FD_BPF_MAP               (16u)   /* T25：bpf map 对象 fd */
 #define LX_FD_BPF_PROG              (17u)   /* T25：bpf 程序对象 fd */
+#define LX_FD_SECMEM                (18u)   /* T26：memfd_secret 对象 fd */
 /* socketpair 的地址族：只做本机域，与套接字档无关，永远可用。 */
 #define LX_AF_UNIX                  (1)
 /* socketpair 也用到 type/flags 这几个常量；套接字档关掉时它们不在 LX_AF_INET
@@ -1124,6 +1125,9 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_INO_WATCH_MAX            (4u)
 #define LX_MEMFD_MAX                (2u)
 #define LX_MEMFD_BYTES              (4096u)
+/* T26：memfd_secret 对象池与容量上限（同 memfd 一条取舍：宁可 -ENFILE，不铺大 .bss） */
+#define LX_SECMEM_MAX               (2u)
+#define LX_SECMEM_BYTES             (4096u)
 #define LX_PIDFD_MAX                (2u)
 /* socketpair 对象池：每个占两条管道（ab/ba），上限 4 对。 */
 #define LX_SP_MAX                   (4u)
@@ -1145,6 +1149,9 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_IN_ALL_EVENTS            (0xFFFu)
 #define LX_MFD_CLOEXEC              (1u)
 #define LX_MFD_ALLOW_SEALING        (2u)
+/* memfd_secret 的 flags 是 O_* 值（不是 MFD_*）：内核只放行这两位 */
+#define LX_SEC_FLAG_RDWR            (0x2u)
+#define LX_SEC_FLAG_CLOEXEC         (0x80000u)
 
 /* epoll 的三个 op 与事件位。EPOLLET(0x80000000) 接受，但本层按水平触发
  * 实现（见文档边界：不会漏事件，可能多报）。 */
@@ -2102,6 +2109,18 @@ typedef struct
     uint8  buf[LX_MEMFD_BYTES];
 } lx_memfd_t;
 
+/* T26：memfd_secret 对象。内核 secretmem 的页是 inode 自己的页，多次 mmap 映射同一份页；
+ * 本层的「映射」就是堆窗口里一段裸内存，一个对象只接受一次映射
+ * （多重映射本层无法让两段 VA 同时指向同一页），见文档边界。 */
+typedef struct
+{
+    uint8         used;
+    uint8         refs;
+    uint32        size;     /* ftruncate 定的逻辑长度 */
+    unsigned long map_va;   /* 唯一一次映射的窗口地址，0 = 未映射 */
+    uint32        map_len;  /* 映射长度 */
+} lx_secmem_t;
+
 typedef struct
 {
     uint8  used;
@@ -2123,6 +2142,7 @@ typedef struct
 } lx_xattr_t;
 
 static lx_memfd_t s_memfd[LX_MEMFD_MAX];
+static lx_secmem_t s_secmem[LX_SECMEM_MAX];
 static lx_pidfd_t s_pidfd[LX_PIDFD_MAX];
 static lx_xattr_t s_xattr[LX_XATTR_MAX];
 
@@ -2332,6 +2352,7 @@ static void lx_obj_inc(uint8 kind, uint8 idx)
     case LX_FD_URING: if((idx < LX_URING_MAX) && (s_uring[idx].used != 0u)) { s_uring[idx].refs++; } return;
     case LX_FD_BPF_MAP: if((idx < LX_BPF_MAP_MAX) && (s_bpf_map[idx].used != 0u)) { s_bpf_map[idx].refs++; } return;
     case LX_FD_BPF_PROG: if((idx < LX_BPF_PROG_MAX) && (s_bpf_prog[idx].used != 0u)) { s_bpf_prog[idx].refs++; } return;
+    case LX_FD_SECMEM: if((idx < LX_SECMEM_MAX) && (s_secmem[idx].used != 0u)) { s_secmem[idx].refs++; } return;
     default: return;
     }
 }
@@ -2445,6 +2466,19 @@ static void lx_obj_dec(uint8 kind, uint8 idx)
             if(s_bpf_prog[idx].refs == 0u)
             {
                 s_bpf_prog[idx].used = 0u;
+            }
+        }
+        return;
+    case LX_FD_SECMEM:
+        if((idx < LX_SECMEM_MAX) && (s_secmem[idx].used != 0u) && (s_secmem[idx].refs > 0u))
+        {
+            s_secmem[idx].refs--;
+            if(s_secmem[idx].refs == 0u)
+            {
+                s_secmem[idx].used    = 0u;
+                s_secmem[idx].size    = 0u;
+                s_secmem[idx].map_va  = 0ul;
+                s_secmem[idx].map_len = 0u;
             }
         }
         return;
@@ -9839,6 +9873,7 @@ static int32 lx_read_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
     case LX_FD_PIDFD:
     case LX_FD_BPF_MAP:
     case LX_FD_BPF_PROG:
+    case LX_FD_SECMEM:
         return -LX_EINVAL;
     default:
         break;
@@ -10016,6 +10051,7 @@ static int32 lx_write_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
     case LX_FD_PIDFD:
     case LX_FD_BPF_MAP:
     case LX_FD_BPF_PROG:
+    case LX_FD_SECMEM:
         return -LX_EINVAL;
     default:
         break;
@@ -12394,6 +12430,48 @@ static int32 lx_ftruncate(void *p_ctx)
             s_memfd[oi].size++;
         }
         s_memfd[oi].size = len;
+        return 0;
+    }
+    if(s_fd[idx].kind == LX_FD_SECMEM)
+    {
+        uint8 oi = s_fd[idx].pipe;
+
+        if((oi >= LX_SECMEM_MAX) || (s_secmem[oi].used == 0u))
+        {
+            return -LX_EBADF;
+        }
+        if(len > (uint32)LX_SECMEM_BYTES)
+        {
+            return -LX_EINVAL;
+        }
+        if((s_secmem[oi].map_len != 0u) && (len > s_secmem[oi].size))
+        {
+            return -LX_EINVAL;  /* 已映射的对象不再加长（一对象一映射） */
+        }
+        if((s_secmem[oi].map_len != 0u) && (s_secmem[oi].size > len))
+        {
+            uint8  zb[64];
+            uint32 zo = len;
+            uint32 zk;
+
+            for(zk = 0u; zk < (uint32)sizeof(zb); zk++)
+            {
+                zb[zk] = 0u;
+            }
+            while(zo < s_secmem[oi].size)
+            {
+                uint32 zn = s_secmem[oi].size - zo;
+
+                if(zn > (uint32)sizeof(zb))
+                {
+                    zn = (uint32)sizeof(zb);
+                }
+                (void)arkrtos_copy_to_user((void *)(unsigned long)
+                        (s_secmem[oi].map_va + (unsigned long)zo), zb, zn);
+                zo += zn;
+            }
+        }
+        s_secmem[oi].size = len;
         return 0;
     }
     if(s_fd[idx].kind != LX_FD_FILE)
@@ -16153,6 +16231,9 @@ static int32 lx_mlock2(void *p_ctx)
     return lx_mlock_range(p_ctx);
 }
 
+/* T26：memfd_secret 的映射体（定义在 memfd_secret 本体之后，这里先声明） */
+static int32 lx_secmem_mmap(void *p_ctx, int32 idx, uint32 len, uint32 flags);
+
 static int32 lx_mmap(void *p_ctx)
 {
     uint32 len   = ARKRTOS_SVC_ARG(p_ctx, 1u);
@@ -16190,6 +16271,15 @@ static int32 lx_mmap(void *p_ctx)
         {
             return lx_uring_mmap_ring(p_ctx, uidx, len,
                                       (uint32)ARKRTOS_SVC_ARG(p_ctx, 5u));
+        }
+    }
+    if((flags & LX_MAP_ANONYMOUS) == 0u)
+    {
+        int32 sidx = lx_fd_find((int32)ARKRTOS_SVC_ARG(p_ctx, 4u));
+
+        if((sidx >= 0) && (s_fd[sidx].kind == LX_FD_SECMEM))
+        {
+            return lx_secmem_mmap(p_ctx, sidx, len, flags);
         }
     }
 #if (ARKRTOS_USE_PAGING_DEMAND != 1)
@@ -21115,6 +21205,137 @@ static int32 lx_memfd_create(void *p_ctx)
     return fd;
 }
 
+/* --------------------------------------------------- memfd_secret(447) T26
+ * 内核 secretmem 的核心承诺是「这些页从内核线性映射里摘掉」——
+ * 本层没有 MMU 隔离、没有第二个地址空间与页表隐藏，这一条做不到，
+ * 所以这里兑现的是其余全部可兑现的语义：私有 fd
+ * 生命周期、只接受 MAP_SHARED 映射、映射长度不超对象长度、
+ * read/write 与非内核 no_llseek 同义（-EINVAL / -ESPIPE）。
+ * 诚实边界：本段与普通匿名段一样对同一地址空间可见，
+ * 不声称有硬件级保密隔离。 */
+static int32 lx_memfd_secret(void *p_ctx)
+{
+    uint32 flags = (uint32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    int32  oi;
+    int32  fd;
+    uint32 k;
+
+    /* 内核口径：flags 只放行 O_CLOEXEC / O_RDWR，其余 -EINVAL。 */
+    if((flags & ~(uint32)(LX_SEC_FLAG_RDWR | LX_SEC_FLAG_CLOEXEC)) != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    for(oi = 0; oi < (int32)LX_SECMEM_MAX; oi++)
+    {
+        if(s_secmem[oi].used == 0u)
+        {
+            break;
+        }
+    }
+    if(oi >= (int32)LX_SECMEM_MAX)
+    {
+        return -LX_ENFILE;      /* 对象池满，诚实拒绝，不偷装成功 */
+    }
+    for(k = 0u; k < (uint32)sizeof(s_secmem[oi]); k++)
+    {
+        ((uint8 *)&s_secmem[oi])[k] = 0u;
+    }
+    s_secmem[oi].used = 1u;
+    s_secmem[oi].refs = 1u;
+    fd = lx_fd_install((uint8)LX_FD_SECMEM, (uint8)oi,
+                       ((flags & (uint32)LX_SEC_FLAG_CLOEXEC) != 0u)
+                       ? (uint32)LX_FOBJ_CLOEXEC : 0u);
+    if(fd < 0)
+    {
+        s_secmem[oi].used = 0u;
+        return fd;
+    }
+    s_fd[fd - 3].path[0] = 0;
+    return fd;
+}
+
+/* memfd_secret 的 mmap（只走 MAP_SHARED）。
+ * 内核判则：MAP_PRIVATE -EINVAL；映射长度 > inode 长度 -EINVAL；
+ * 偏移/长度非页对齐 -EINVAL。 */
+static int32 lx_secmem_mmap(void *p_ctx, int32 idx, uint32 len, uint32 flags)
+{
+    unsigned long base  = lx_heap_base();
+    unsigned long limit = lx_heap_end();
+    unsigned long start;
+    unsigned long end;
+    uint32 uoff = (uint32)ARKRTOS_SVC_ARG(p_ctx, 5u);
+    uint8  oi   = s_fd[idx].pipe;
+    uint32 done = 0u;
+    uint8  zbuf[64];
+    uint32 zk;
+
+    if((oi >= LX_SECMEM_MAX) || (s_secmem[oi].used == 0u))
+    {
+        return -LX_EBADF;
+    }
+    if((flags & LX_MAP_SHARED) == 0u)
+    {
+        return -LX_EINVAL;      /* 内核：VM_SHARED 没置位就 -EINVAL */
+    }
+    if((flags & LX_MAP_FIXED) != 0u)
+    {
+        return -LX_ENOSYS;      /* 本层没有「就在指定地址」的安装路 */
+    }
+    if(((uoff & 0xFFFu) != 0u) || ((len & 0xFFFu) != 0u) || (uoff != 0u))
+    {
+        return -LX_EINVAL;
+    }
+    if(len > s_secmem[oi].size)
+    {
+        return -LX_EINVAL;      /* 映射不能超对象长度 */
+    }
+    if(s_secmem[oi].map_len != 0u)
+    {
+        return -LX_ENOMEM;      /* 本层一对象一映射，见文档边界 */
+    }
+    if(s_heap_cur == 0u)
+    {
+        s_heap_cur = base;
+    }
+    start = lx_align_up(s_heap_cur);
+    if((start == 0u) || (start > limit) ||
+       (len > (limit - start)) ||
+       ((start + (unsigned long)len) < start))
+    {
+        return -LX_ENOMEM;
+    }
+    end = lx_align_up(start + (unsigned long)len);
+    if((end == 0u) || (end > limit))
+    {
+        return -LX_ENOMEM;
+    }
+    /* secretmem 的页在语义上是刚分配的零页：把窗口里复用的旧内容清掉。 */
+    for(zk = 0u; zk < (uint32)sizeof(zbuf); zk++)
+    {
+        zbuf[zk] = 0u;
+    }
+    while(done < len)
+    {
+        uint32 n = len - done;
+
+        if(n > (uint32)sizeof(zbuf))
+        {
+            n = (uint32)sizeof(zbuf);
+        }
+        if(arkrtos_copy_to_user((void *)(unsigned long)(start + (unsigned long)done),
+                                zbuf, n) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        done += n;
+    }
+    s_heap_cur = end;
+    s_secmem[oi].map_va  = start;
+    s_secmem[oi].map_len = len;
+    lx_ret_ptr(p_ctx, start);
+    return LX_RET_PTR_DONE;
+}
+
 
 /* ==================================================== T19：io_uring 本体
  * 环布局与 io_uring_params 偏移都按 UAPI 写死（LP64 与 ILP32 上字段偏移一致，
@@ -23963,7 +24184,6 @@ static const lx_unsup_t s_lx_unsup[] =
     {  444u, -LX_ENOSYS },   /* landlock_create_ruleset */
     {  445u, -LX_ENOSYS },   /* landlock_add_rule */
     {  446u, -LX_ENOSYS },   /* landlock_restrict_self */
-    {  447u, -LX_ENOSYS },   /* memfd_secret */
 };
 
 /* 返回该号表态的 errno（负值）；0 = 这张表里没有它 —— 那才是真正的
@@ -31520,6 +31740,9 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
     case LX_SYS_MEMFD_CREATE:
         rc = lx_memfd_create(p_svc_ctx);
         break;
+    case LX_SYS_MEMFD_SECRET:
+        rc = lx_memfd_secret(p_svc_ctx);
+        break;
     case LX_SYS_PIDFD_OPEN:
         rc = lx_pidfd_open(p_svc_ctx);
         break;
@@ -32185,6 +32408,18 @@ void arkrtos_linux_abi_reset(void)
         }
     }
     s_bpf_seq = 0u;
+
+    /* T26：memfd_secret 对象池也随镜像作废：fd 表已被 lx_proc_zero 清掉，但对象池的 refs 还挂着，
+     * 不清就会让下一个程序撞上 -ENFILE。 */
+    for(i = 0u; i < (uint32)LX_SECMEM_MAX; i++)
+    {
+        uint32 k;
+
+        for(k = 0u; k < (uint32)sizeof(s_secmem[i]); k++)
+        {
+            ((uint8 *)&s_secmem[i])[k] = 0u;
+        }
+    }
 
     /* aio 上下文是「不挂在 fd 上」的另一种对象池：换镜像时连 cookie 一起
      * 作废（上一个程序的 aio_context_t 在新程序里只是一个无效数字，留着槽位

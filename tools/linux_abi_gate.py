@@ -216,6 +216,13 @@ EXPECT_SEC_CHECKS = 16
 # attr 尾巴非 0 -E2BIG / read(map fd) -EINVAL = 20 条。与 [dup] 共用夹具
 # （同一次执行流、退出码 58）。
 EXPECT_BPF_CHECKS = 20
+# memfd_secret(447) 夹具（linux_dup.c 第 10 组，T26）的 check 条数：flags
+# 白名单外的 -EINVAL / 建出来有 fd / read、write -EINVAL、lseek -ESPIPE /
+# MAP_PRIVATE 与未 ftruncate 映射 -EINVAL / ftruncate 4096 成、8192 -EINVAL /
+# MAP_SHARED 成功且首字节零 / 写后读回 0x5A / 未对齐长度 -EINVAL / 二次映射
+# -ENOMEM / 已映射缩短并清零尾部 / 已映射加长 -EINVAL / dup 跨 close 存活
+# = 19 条。与 [dup] 共用夹具（同一次执行流、退出码 58）。
+EXPECT_SECMEM_CHECKS = 19
 
 FAILS = []
 PASSES = []
@@ -642,6 +649,8 @@ def judge(text):
     sec_ok = count(lambda s: s.startswith("[sec] ") and s.rstrip().endswith(" ok"))
     bpf_fail = count(lambda s: s.startswith("[bpf] ") and "FAIL" in s)
     bpf_ok = count(lambda s: s.startswith("[bpf] ") and s.rstrip().endswith(" ok"))
+    secmem_fail = count(lambda s: s.startswith("[secmem] ") and "FAIL" in s)
+    secmem_ok = count(lambda s: s.startswith("[secmem] ") and s.rstrip().endswith(" ok"))
     rseq_pass = count(lambda s: s.startswith("[rseq] PASS: getcpu both outputs zero"))
     rseq_exit = count(lambda s: re.search(
         r"^\[rseq\] finished after \d+ ms, exit code 57$", s) is not None)
@@ -710,6 +719,12 @@ def judge(text):
     if bpf_ok != EXPECT_BPF_CHECKS:
         problems.append("[bpf] check 通过条数 %d != %d" % (bpf_ok, EXPECT_BPF_CHECKS))
 
+    # memfd_secret 那一块（与 dup 同夹具，T26）：19 条 check，一条 FAIL 都不许。
+    if secmem_fail != 0:
+        problems.append("memfd_secret 夹具里有 %d 条 FAIL" % secmem_fail)
+    if secmem_ok != EXPECT_SECMEM_CHECKS:
+        problems.append("[secmem] check 通过条数 %d != %d" % (secmem_ok, EXPECT_SECMEM_CHECKS))
+
     # rseq/getcpu 那一块：16 条 check 一条 FAIL 都不许，PASS 行与退出码 57。
     if rseq_werr != 1:
         problems.append("缺 `[rseq] write /mnt/ram/linux_rseq rc=0`（rseq 夹具没送进去）")
@@ -752,10 +767,10 @@ def judge(text):
         for p in problems:
             notes.append(p)
         return False, notes
-    return True, ["%d 条 check 全 ok、PASS 行与 exit code 7 都在，管道 %d 条、信号 %d 条、dup %d 条、rseq %d 条、socketpair 端点 %d 条、seccomp %d 条、bpf %d 条 check 全 ok（退出码 55 / 138 / 58 / 57 / 58），旁路演示未受影响"
+    return True, ["%d 条 check 全 ok、PASS 行与 exit code 7 都在，管道 %d 条、信号 %d 条、dup %d 条、rseq %d 条、socketpair 端点 %d 条、seccomp %d 条、bpf %d 条、memfd_secret %d 条 check 全 ok（退出码 55 / 138 / 58 / 57 / 58），旁路演示未受影响"
                   % (EXPECT_CHECKS, EXPECT_PIPE_CHECKS, EXPECT_SIG_CHECKS,
                      EXPECT_DUP_CHECKS, EXPECT_RSEQ_CHECKS, EXPECT_SPAIR_CHECKS,
-                     EXPECT_SEC_CHECKS, EXPECT_BPF_CHECKS)]
+                     EXPECT_SEC_CHECKS, EXPECT_BPF_CHECKS, EXPECT_SECMEM_CHECKS)]
 
 
 def should_retry(problems):
@@ -822,6 +837,11 @@ def self_check(good_text):
             "[bpf] 未知 cmd -EINVAL = -22 ok\n[bpf] bogus = 1 FAIL"),
         "少一条 bpf check": lambda s: s.replace(
             "[bpf] info.key_size = 4 = 4 ok\n", ""),
+        "插一条 secmem FAIL": lambda s: s.replace(
+            "[secmem] bad flags -EINVAL = -22 ok",
+            "[secmem] bad flags -EINVAL = -22 ok\n[secmem] bogus = 1 FAIL"),
+        "少一条 secmem check": lambda s: s.replace(
+            "[secmem] lseek -ESPIPE = -29 ok\n", ""),
     }
     missed = []
     for name, fn in mutations.items():
@@ -897,7 +917,8 @@ def main(argv):
                            "%d 种坏法（Linux 块缺 PASS / 错退出码 / 多 FAIL / 少 check，"
                            "管道与信号块各去 PASS 行 / 各改退出码，dup 块去 PASS / "
                            "改退出码 / 插 FAIL / 少 check，rseq 块去 PASS / 改退出码 / "
-                           "插 FAIL / 少 check，spair 块插 FAIL / 少 check，sec 块插 FAIL / 少 check）全被判红" % 20)
+                           "插 FAIL / 少 check，spair 块插 FAIL / 少 check，sec 块插 FAIL / 少 check，"
+                           "bpf 块插 FAIL / 少 check，secmem 块插 FAIL / 少 check）全被判红" % 22)
                 else:
                     bad("qemu-readout", "；".join(notes))
                     bad("parser-selfcheck", "读数没过，自检无从谈起")
