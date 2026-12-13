@@ -27199,6 +27199,17 @@ static int32 lx_file_handle_ns(void *p_ctx)
 #define LX_SHM_ID_SHIFT             (15u)
 #define LX_SHM_SEQ_MASK             (0x7FFFu)
 
+/* shmctl 的 cmd（Linux ipc.h）：IPC_INFO=3 / SHM_STAT=13 / SHM_INFO=14。
+ * 前三个 IPC_* 已经有了，这里只补缺的三个。 */
+#define LX_IPC_INFO                 (3u)
+#define LX_SHM_STAT                 (13u)
+#define LX_SHM_INFO                 (14u)
+
+/* 本层的 SHMLBA 是 8 KB：端口按「对」挂载共享页（见 lx_pair_up），4 KB
+ * 对齐的固定地址挂不进去。收下再失败只会把「对齐问题」装成「内存不够」，
+ * 所以固定地址一律按 8 KB 判，SHM_RND 也按 8 KB 下取整。 */
+#define LX_SHM_LBA                  (0x2000ul)
+
 /* shmat 的 shmflg 位（asm-generic） */
 #define LX_SHM_RDONLY               (0x1000u)
 #define LX_SHM_RND                  (0x2000u)
@@ -27461,7 +27472,14 @@ static int32 lx_shmget(void *p_ctx)
     return (int32)lx_shm_id(i);
 }
 
-/* shmat(shmid, shmaddr, shmflg) */
+/* shmat(shmid, shmaddr, shmflg)
+ * 两种地址来源：shmaddr==0 由内核在堆窗口里挑（整对边界）；shmaddr!=0 是
+ * 调用方指定（跨进程约定同一地址时用），本层要求 8 KB 对齐，带 SHM_RND 时
+ * 按 8 KB 下取整。指定地址必须整个落在堆窗口内、且这一段还没有映射
+ * （端口 map_foreign 对已占用的对整段拒绝）—— 不满足回 -EINVAL，与 Linux
+ * 「地址非法 / 没带 SHM_REMAP 就想覆盖已有映射」同口径；窗口外没有别的编号
+ * 可用，也不该假装挂上了。映射成功就把堆游标推到该段之上，免得之后的
+ * mmap/brk 从同一条对里长出来。 */
 static int32 lx_shmat(void *p_ctx)
 {
     uint32 id           = (uint32)ARKRTOS_SVC_ARG(p_ctx, 0u);
@@ -27483,9 +27501,11 @@ static int32 lx_shmat(void *p_ctx)
     {
         return -LX_EIDRM;
     }
-    if((uaddr != 0ul) ||
-       ((flg & ((uint32)LX_SHM_RDONLY | (uint32)LX_SHM_RND |
-                (uint32)LX_SHM_REMAP | (uint32)LX_SHM_EXEC)) != 0u))
+    /* 只读共享 / 就地重映射 / 可执行共享这一版都没做：收下旗标会让程序以为
+     * 拿到「只读段」其实可写，比 -EINVAL 危险得多。SHM_RND 是纯地址对齐，
+     * 本层能如实做（见下）。 */
+    if((flg & ((uint32)LX_SHM_RDONLY | (uint32)LX_SHM_REMAP |
+               (uint32)LX_SHM_EXEC)) != 0u)
     {
         return -LX_EINVAL;
     }
@@ -27506,28 +27526,60 @@ static int32 lx_shmat(void *p_ctx)
     }
     base  = lx_heap_base();
     limit = lx_heap_end();
-    if(s_heap_cur == 0u)
-    {
-        s_heap_cur = base;
-    }
-    va = lx_pair_up(s_heap_cur);
-    if(va == 0ul)
-    {
-        return -LX_ENOMEM;
-    }
-    len = s_shm[qi].len;
-    if((va > limit) || ((unsigned long)len > (limit - va)) ||
-       ((va + (unsigned long)len) < va))
-    {
-        return -LX_ENOMEM;
-    }
+    len   = s_shm[qi].len;
     space = arkrtos_port_paging_space();
-    if(arkrtos_port_paging_map_foreign(space, va, (unsigned long)len,
-                                       s_shm[qi].pa) != 0)
+    if(uaddr != 0ul)
     {
-        return -LX_ENOMEM;
+        if((flg & (uint32)LX_SHM_RND) != 0u)
+        {
+            va = uaddr & ~(LX_SHM_LBA - 1ul);
+        }
+        else
+        {
+            va = uaddr;
+            if((va & (LX_SHM_LBA - 1ul)) != 0ul)
+            {
+                return -LX_EINVAL;
+            }
+        }
+        if((va < base) || (va > limit) ||
+           ((unsigned long)len > (limit - va)))
+        {
+            return -LX_EINVAL;
+        }
+        if(arkrtos_port_paging_map_foreign(space, va, (unsigned long)len,
+                                           s_shm[qi].pa) != 0)
+        {
+            return -LX_EINVAL;
+        }
+        if((va + (unsigned long)len) > s_heap_cur)
+        {
+            s_heap_cur = va + (unsigned long)len;
+        }
     }
-    s_heap_cur = va + (unsigned long)len;
+    else
+    {
+        if(s_heap_cur == 0u)
+        {
+            s_heap_cur = base;
+        }
+        va = lx_pair_up(s_heap_cur);
+        if(va == 0ul)
+        {
+            return -LX_ENOMEM;
+        }
+        if((va > limit) || ((unsigned long)len > (limit - va)) ||
+           ((va + (unsigned long)len) < va))
+        {
+            return -LX_ENOMEM;
+        }
+        if(arkrtos_port_paging_map_foreign(space, va, (unsigned long)len,
+                                           s_shm[qi].pa) != 0)
+        {
+            return -LX_ENOMEM;
+        }
+        s_heap_cur = va + (unsigned long)len;
+    }
     s_shm_att[qi][a].used  = 1u;
     s_shm_att[qi][a].space = space;
     s_shm_att[qi][a].va    = va;
@@ -27580,14 +27632,101 @@ static int32 lx_shmdt(void *p_ctx)
     return -LX_EINVAL;
 }
 
-/* shmctl(shmid, cmd, buf) */
+/* struct shminfo（LP64，72 字节）：shmmax/shmmin/shmmni/shmseg/shmall 五个
+ * unsigned long，外加 __unused[4]。这里填的全是本层真正执行的约束：
+ * 单段上限是帧池总量（一页 4 KB）、最少 1 字节、槽数 LX_SHM_MAX、每段挂载
+ * 上限 LX_SHM_ATT_MAX、共享页总量是帧池页数。不填「>= 实际」的吹牛数字。 */
+#define LX_SHM_INFO_SHMINFO_BYTES   (72u)
+#define LX_SHM_INFO_SHM_INFO_BYTES  (48u)
+#define LX_SHM_INFO_PAGE            (4096ull)
+
+/* shmctl(shmid, cmd, buf)
+ * IPC_INFO / SHM_INFO 的第一个参数不是 id（Linux 忽略它），所以这两条必须
+ * 在段查找之前处理；SHM_STAT 反过来是「第一参数当索引」，返回该槽的 id。 */
 static int32 lx_shmctl(void *p_ctx)
 {
     uint32 id         = (uint32)ARKRTOS_SVC_ARG(p_ctx, 0u);
     uint32 cmd        = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
     unsigned long ubuf = ARKRTOS_SVC_ARG(p_ctx, 2u);
     int32  qi         = lx_shm_lookup(id);
+    uint32 i;
 
+    if(cmd == (uint32)LX_IPC_INFO)
+    {
+        uint8 info[LX_SHM_INFO_SHMINFO_BYTES];
+        unsigned long long pages =
+            (unsigned long long)arkrtos_port_paging_frame_total();
+
+        for(i = 0u; i < (uint32)LX_SHM_INFO_SHMINFO_BYTES; i++)
+        {
+            info[i] = 0u;
+        }
+        lx_shm_wr64(info, 0u, pages * LX_SHM_INFO_PAGE);   /* shmmax */
+        lx_shm_wr64(info, 8u, 1ull);                       /* shmmin */
+        lx_shm_wr64(info, 16u, (unsigned long long)LX_SHM_MAX);    /* shmmni */
+        lx_shm_wr64(info, 24u, (unsigned long long)LX_SHM_ATT_MAX); /* shmseg */
+        lx_shm_wr64(info, 32u, pages);                     /* shmall */
+        if(arkrtos_copy_to_user((void *)ubuf, info,
+                                (uint32)LX_SHM_INFO_SHMINFO_BYTES) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        return 0;
+    }
+    if(cmd == (uint32)LX_SHM_INFO)
+    {
+        uint8 info[LX_SHM_INFO_SHM_INFO_BYTES];
+        unsigned long long tot = 0ull;
+        uint32 used = 0u;
+        uint32 q;
+
+        for(i = 0u; i < (uint32)LX_SHM_INFO_SHM_INFO_BYTES; i++)
+        {
+            info[i] = 0u;
+        }
+        for(q = 0u; q < LX_SHM_MAX; q++)
+        {
+            if(s_shm[q].used == 0u)
+            {
+                continue;
+            }
+            used++;
+            tot += (unsigned long long)(s_shm[q].len / 4096u);
+        }
+        /* used_ids / shm_tot / shm_rss / shm_swp / swap_attempts /
+         * swap_successes。没有 swap，五个统计量里与换出有关的三项恒 0。 */
+        lx_shm_wr32(info, 0u, used);
+        lx_shm_wr64(info, 8u, tot);
+        lx_shm_wr64(info, 16u, tot);
+        lx_shm_wr64(info, 24u, 0ull);
+        lx_shm_wr64(info, 32u, 0ull);
+        lx_shm_wr64(info, 40u, 0ull);
+        if(arkrtos_copy_to_user((void *)ubuf, info,
+                                (uint32)LX_SHM_INFO_SHM_INFO_BYTES) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        return 0;
+    }
+    if(cmd == (uint32)LX_SHM_STAT)
+    {
+        uint8 ds[LX_SHM_DS_BYTES];
+
+        if((id >= (uint32)LX_SHM_MAX) || (s_shm[id].used == 0u))
+        {
+            return -LX_EINVAL;
+        }
+        for(i = 0u; i < (uint32)LX_SHM_DS_BYTES; i++)
+        {
+            ds[i] = 0u;
+        }
+        lx_shm_ds_fill((int32)id, ds);
+        if(arkrtos_copy_to_user((void *)ubuf, ds, (uint32)LX_SHM_DS_BYTES) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        return (int32)lx_shm_id(id);
+    }
     if(qi < 0)
     {
         return -LX_EINVAL;
@@ -27608,7 +27747,6 @@ static int32 lx_shmctl(void *p_ctx)
     if(cmd == (uint32)LX_IPC_STAT)
     {
         uint8 ds[LX_SHM_DS_BYTES];
-        uint32 i;
 
         for(i = 0u; i < (uint32)LX_SHM_DS_BYTES; i++)
         {

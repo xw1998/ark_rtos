@@ -299,7 +299,10 @@ EXPECT_SHM_CHECKS = 60 + LOCK_CHECKS
 # 双向可见（3 条）、IPC_STAT 的 segsz / nattch、RMID 之后 shmat 回 -EIDRM、
 # shmdt 与重复 shmdt、key 那一路的复用 / 同 id / IPC_EXCL 回 -EEXIST。
 # 非 SHM 档一条 [shm] 都不许出现：出现即判红（反假绿）。
-SHM_SEC_CHECKS = 17
+# T22 再补 14 条：固定地址挂载（落位 / 未对齐 -EINVAL / 已被占 -EINVAL）、
+# SHM_RND 按 8 KB 下取整、按地址 shmdt、SHM_STAT 按索引回 id 且 segsz 对账、
+# IPC_INFO 的 shmmni / shmseg、SHM_INFO 的 used_ids / shm_tot。17 + 14 = 31 条。
+SHM_SEC_CHECKS = 31
 # FUTEX 段多 9 条：共享页映射、无等待者 WAKE==0、值不等 WAIT==-EAGAIN、
 # 未知 op==-ENOSYS、clone>0、被叫醒的 WAIT==0、父看到新值、子被 reap、
 # 唤醒者位掩码 3（看到 1 且 WAKE 回 1）。
@@ -1180,7 +1183,41 @@ def judge(text, expect_checks=EXPECT_FORK_CHECKS, cow=False, shm=False,
             "shmdt twice == -EINVAL -> -22 ok": "重复 shmdt 没被拒绝",
             "shmget(key) again same id -> 1 ok": "同一个 key 再要一次拿到了别的 id",
             "shmget(key, EXCL) == -EEXIST -> -17 ok": "IPC_EXCL 没回 -EEXIST",
+            # T22：值固定的十三锚点逐字钉死；SHM_RND 那条的返回值等于夹具算出来
+            # 的地址（随窗口变），只能按「8 KB 对齐」这个语义判，见下面单独的检查。
+            "T22 shmget(private, 8192) > 0 -> 1 ok":
+                "T22 的段没建出来",
+            "T22 shmat fixed addr lands on it -> 1 ok":
+                "shmat 收了地址却没落在指定位置（固定地址挂载没生效）",
+            "T22 shmat fixed addr unaligned == -EINVAL -> -22 ok":
+                "未按 8 KB 对齐的固定地址被收下了（应该 -EINVAL）",
+            "T22 shmat fixed addr over mapped == -EINVAL -> -22 ok":
+                "同一段在同一地址重复挂载被收下了（端口应拒绝已占用帧）",
+            "T22 SHM_STAT returns the id + segsz 8192 -> 1 ok":
+                "SHM_STAT 没按索引回 id，或回填的 segsz 不是 8192",
+            "T22 IPC_INFO rc -> 0 ok": "IPC_INFO 没回 0",
+            "T22 IPC_INFO shmmni == 4 -> 4 ok":
+                "IPC_INFO 的 shmmni 与 LX_SHM_MAX 不一致（吹了不存在的槽数）",
+            "T22 IPC_INFO shmseg == 4 -> 4 ok":
+                "IPC_INFO 的 shmseg 与 LX_SHM_ATT_MAX 不一致",
+            "T22 SHM_INFO rc -> 0 ok": "SHM_INFO 没回 0",
+            "T22 SHM_INFO used_ids == 1 -> 1 ok":
+                "SHM_INFO 的 used_ids 与实际活着的段数不一致",
+            "T22 SHM_INFO shm_tot == 2 pages -> 2 ok":
+                "SHM_INFO 的 shm_tot 不是 8192 字节折成的 2 页",
+            "T22 shmdt fixed == 0 -> 0 ok":
+                "按指定地址挂上去的段撤不掉",
+            "T22 shmdt rnd == 0 -> 0 ok":
+                "SHM_RND 下取整后挂上去的段撤不掉",
         }
+        m_rnd = re.search(
+            r"^\[shm\] T22 shmat SHM_RND rounds down to 8K -> (\d+) ok$",
+            text.replace("\r\n", "\n"), re.M)
+        if m_rnd is None:
+            problems.append("缺 `[shm] T22 shmat SHM_RND rounds down to 8K -> <addr> ok`")
+        elif int(m_rnd.group(1)) % 8192 != 0:
+            problems.append("SHM_RND 回来的地址不是 8 KB 对齐（%s），下取整没做对"
+                            % m_rnd.group(1))
         for line, why in shmsec_req.items():
             if count(lambda s2, t=line: s2.strip() == "[shm] " + t) != 1:
                 problems.append("缺 `[shm] %s` —— %s" % (line, why))
@@ -1844,6 +1881,22 @@ def self_check(good_text, cow=False, shm=False, futex=False, filemap=False,
             "shm IPC_STAT 段长被改": lambda s: s.replace(
                 "[shm] IPC_STAT segsz == 8192 -> 8192 ok",
                 "[shm] IPC_STAT segsz == 8192 -> 4096 ok"),
+            # T22：少一条读数、固定地址没落位（带 FAIL）、SHM_RND 回来的地址
+            # 没对齐（不带 FAIL，只有 8 KB 语义检查能判红）、信息类数字被改。
+            "T22 少一条读数": lambda s: s.replace(
+                "[shm] T22 shmdt rnd == 0 -> 0 ok\n", ""),
+            "T22 固定地址没落位": lambda s: s.replace(
+                "[shm] T22 shmat fixed addr lands on it -> 1 ok",
+                "[shm] T22 shmat fixed addr lands on it -> 0 FAIL (want 1)"),
+            "T22 SHM_RND 没按 8K 下取整": lambda s: re.sub(
+                r"(\[shm\] T22 shmat SHM_RND rounds down to 8K -> )\d+( ok)",
+                r"\g<1>12345\g<2>", s),
+            "T22 IPC_INFO shmmni 被改": lambda s: s.replace(
+                "[shm] T22 IPC_INFO shmmni == 4 -> 4 ok",
+                "[shm] T22 IPC_INFO shmmni == 4 -> 3 ok"),
+            "T22 SHM_INFO used_ids 被改": lambda s: s.replace(
+                "[shm] T22 SHM_INFO used_ids == 1 -> 1 ok",
+                "[shm] T22 SHM_INFO used_ids == 1 -> 2 ok"),
             # SysV shm 第一步：[SX] 自检段的三种坏法。少了结论行、两个
             # 空间看到的不是同一个字、八种坏参数被放过了一条，都必须判红。
             "缺 SX 结论行": lambda s: re.sub(

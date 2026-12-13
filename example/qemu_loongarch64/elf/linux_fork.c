@@ -182,6 +182,10 @@
 #define LX_EIDRM            43
 #define LX_EEXIST           17
 #define LX_SHM_RDONLY       0x1000      /* shmat 旗标：本层还不支持只读共享 */
+#define LX_SHM_RND          0x2000      /* shmat 旗标：地址按 SHMLBA（本层 8 KB）下取整 */
+#define LX_SHM_STAT         13
+#define LX_IPC_INFO         3
+#define LX_SHM_INFO         14
 #define LX_SHM_KEY_TEST     0x5348      /* 'SH'：key 那一路用的固定键 */
 
 /* 记录锁（fcntl 25，U-27）。asm-generic 的 F_* 与 l_type 取值，与内核
@@ -2407,6 +2411,76 @@ void linux_main(unsigned long sp)
                      lx3(LX_SHMGET, LX_SHM_KEY_TEST, 4096,
                          LX_IPC_CREAT | LX_IPC_EXCL | 0600), -LX_EEXIST);
             (void)lx3(LX_SHMCTL, k1, LX_IPC_RMID, 0);
+        }
+        /* ---- T22：固定地址挂载 / SHM_RND / SHM_STAT / IPC_INFO / SHM_INFO ----
+         * 三条独立的事：调用方指定地址必须落在指定位置、必须能按地址撤掉；
+         * 对齐不合格必须 -EINVAL（不假装「帮你挪一下」）；三个信息类命令填
+         * 出来的数字要与本层真正执行的约束一致（槽数 / 每段挂载上限 / 页口径）。
+         * 地址挑在「第一个内核挑的段之上 128 KB」：那一段之外还空着，也远低于
+         * 窗口顶端留给栈与参数的那 128 KB。 */
+        {
+            lx_long       f1;
+            lx_long       fva;
+            lx_long       fix;
+            lx_long       rnd;
+            lx_long       sidx;
+            unsigned char ib[72];
+            unsigned char sb[48];
+            unsigned char sds[80];
+            int           k;
+
+            f1 = lx3(LX_SHMGET, 0, 8192, LX_IPC_CREAT | 0600);
+            shmcheck("T22 shmget(private, 8192) > 0", (f1 > 0) ? 1 : 0, 1);
+
+            fix = ((sva + 0x20000) + 0x1FFF) & ~0x1FFF;
+            fva = lx3(LX_SHMAT, f1, fix, 0);
+            shmcheck("T22 shmat fixed addr lands on it", (fva == fix) ? 1 : 0, 1);
+            shmcheck("T22 shmat fixed addr unaligned == -EINVAL",
+                     lx3(LX_SHMAT, f1, fix + 0x1000, 0), -LX_EINVAL);
+            rnd = fix + 0x8000;
+            shmcheck("T22 shmat SHM_RND rounds down to 8K",
+                     lx3(LX_SHMAT, f1, rnd + 0x1000, LX_SHM_RND), rnd);
+            shmcheck("T22 shmat fixed addr over mapped == -EINVAL",
+                     lx3(LX_SHMAT, f1, fix, 0), -LX_EINVAL);
+
+            /* SHM_STAT 的第一参数是「索引」不是 id（Linux 同口径）：算出来
+             * 必须是这条段的槽号，返回值和 buf 里的 segsz 一起对账。 */
+            for (k = 0; k < 80; k++)
+            {
+                sds[k] = 0u;
+            }
+            sidx = (f1 >> 15) - 1;
+            shmcheck("T22 SHM_STAT returns the id + segsz 8192",
+                     (((lx3(LX_SHMCTL, sidx, LX_SHM_STAT,
+                            (lx_long)(unsigned long)sds)) == f1) &&
+                      (shm_rd64(sds, 32) == 8192ul)) ? 1 : 0, 1);
+
+            for (k = 0; k < 72; k++)
+            {
+                ib[k] = 0u;
+            }
+            shmcheck("T22 IPC_INFO rc",
+                     lx3(LX_SHMCTL, 0, LX_IPC_INFO,
+                         (lx_long)(unsigned long)ib), 0);
+            shmcheck("T22 IPC_INFO shmmni == 4", (lx_long)shm_rd64(ib, 16), 4);
+            shmcheck("T22 IPC_INFO shmseg == 4", (lx_long)shm_rd64(ib, 24), 4);
+
+            for (k = 0; k < 48; k++)
+            {
+                sb[k] = 0u;
+            }
+            shmcheck("T22 SHM_INFO rc",
+                     lx3(LX_SHMCTL, 0, LX_SHM_INFO,
+                         (lx_long)(unsigned long)sb), 0);
+            shmcheck("T22 SHM_INFO used_ids == 1",
+                     (lx_long)(unsigned int)(sb[0] | (sb[1] << 8)), 1);
+            shmcheck("T22 SHM_INFO shm_tot == 2 pages",
+                     (lx_long)shm_rd64(sb, 8), 2);
+
+            /* 固定地址挂上去的两份都要能按地址撤掉；撤完再 RMID 才还帧。 */
+            shmcheck("T22 shmdt fixed == 0", lx1(LX_SHMDT, fix), 0);
+            shmcheck("T22 shmdt rnd == 0", lx1(LX_SHMDT, rnd), 0);
+            (void)lx3(LX_SHMCTL, f1, LX_IPC_RMID, 0);
         }
     }
 #endif
