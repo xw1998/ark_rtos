@@ -288,6 +288,10 @@
 #define LX_SYS_LISTEN               (201u)
 #define LX_SYS_ACCEPT               (202u)
 #define LX_SYS_CONNECT              (203u)
+#define LX_SYS_ACCEPT4              (242u)
+#endif
+/* T23：200/204-210 这些端点操作号在 socketpair 语义下与套接字档无关，默认档
+ * 也要能编、能答（socketpair 端点本地处理，AF_INET 套接字档关时如实表态）。 */
 #define LX_SYS_GETSOCKNAME          (204u)
 #define LX_SYS_GETPEERNAME          (205u)
 #define LX_SYS_SENDTO               (206u)
@@ -295,8 +299,6 @@
 #define LX_SYS_SETSOCKOPT           (208u)
 #define LX_SYS_GETSOCKOPT           (209u)
 #define LX_SYS_SHUTDOWN             (210u)
-#define LX_SYS_ACCEPT4              (242u)
-#endif
 
 
 /* U-28 调度策略：asm-generic 号表，LoongArch 与 RISC-V 共用。
@@ -753,6 +755,9 @@ static const lx_arm_nr_t s_arm_nr[] =
     { 283u, LX_SYS_CONNECT },
     { 284u, LX_SYS_LISTEN },
     { 285u, LX_SYS_ACCEPT },
+    { 366u, LX_SYS_ACCEPT4 },
+#endif /* ARKRTOS_USE_LINUX_SOCKET */
+    /* T23：socketpair 端点操作（默认档也认，见 lx_sockop）。 */
     { 286u, LX_SYS_GETSOCKNAME },
     { 287u, LX_SYS_GETPEERNAME },
     { 290u, LX_SYS_SENDTO },
@@ -760,8 +765,6 @@ static const lx_arm_nr_t s_arm_nr[] =
     { 293u, LX_SYS_SHUTDOWN },
     { 294u, LX_SYS_SETSOCKOPT },
     { 295u, LX_SYS_GETSOCKOPT },
-    { 366u, LX_SYS_ACCEPT4 },
-#endif /* ARKRTOS_USE_LINUX_SOCKET */
 
     /* T2f：定位读写 / 身份 / ioprio / 主机名。号取自 ARM 的 syscall.tbl
      * （181 pwrite64、361/362 preadv/pwritev、387/388 preadv2/pwritev2、
@@ -1073,6 +1076,38 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_SOCK_CLOEXEC             (0x80000u)
 #define LX_SOCK_MAX                 (15)
 #endif
+/* T23：socketpair 报文与端点操作所需常量。SOCK_SEQPACKET 与套接字档无关，
+ * 永远可用；MSG_* / SOL_SOCKET / SO_* 在套接字档已定义时走兜底，不重复。 */
+#define LX_SOCK_SEQPACKET           (5)
+/* MSG_* 在套接字档只预置了 DONTWAIT，PEEK/TRUNC/NOSIGNAL 仍要逐条兜底；
+ * 分开 #ifndef，避免「DONTWAIT 已定义」把整块连带跳过。 */
+#ifndef LX_MSG_DONTWAIT
+#define LX_MSG_DONTWAIT             (0x40u)
+#endif
+#ifndef LX_MSG_PEEK
+#define LX_MSG_PEEK                 (0x2u)
+#endif
+#ifndef LX_MSG_TRUNC
+#define LX_MSG_TRUNC                (0x20u)
+#endif
+#ifndef LX_MSG_NOSIGNAL
+#define LX_MSG_NOSIGNAL             (0x4000u)
+#endif
+#ifndef LX_SOL_SOCKET
+#define LX_SOL_SOCKET               (1)
+#endif
+#ifndef LX_SO_TYPE
+#define LX_SO_TYPE                  (3)
+#define LX_SO_ERROR                 (4)
+#define LX_SO_DOMAIN                (39)
+#endif
+/* shutdown(2) 的 how 取值（asm-generic 与 Linux 一致）。 */
+#define LX_SHUT_RD                  (0)
+#define LX_SHUT_WR                  (1)
+#define LX_SHUT_RDWR                (2)
+/* 一条 socketpair 管道最多排队多少条报文（SOCK_DGRAM/SEQPACKET）。字节总量
+ * 仍受 LX_PIPE_BUF 约束；超限按「缓冲满」阻塞或 -EAGAIN，不假装大缓冲。 */
+#define LX_SP_DG_MAX                (4u)
 
 /* 对象池上限。数量按「一个程序同时用几条」给，与 LX_PIPE_MAX 同一条取舍：
  * 宁可如实 -ENFILE，也不把 .bss 铺大。 */
@@ -1492,6 +1527,12 @@ typedef struct
     uint16 tail;
     uint16 count;
     uint8  buf[LX_PIPE_BUF];
+    /* socketpair 报文边界（SOCK_DGRAM/SEQPACKET）：这条管道里排队的报文
+     * 长度按环形递增；字节本体仍连续存放在 buf 里，条数受 LX_SP_DG_MAX 约束。
+     * 字节流（SOCK_STREAM/普通 pipe）永远不碰这三个字段。 */
+    uint8  dg_head;
+    uint8  dg_n;
+    uint16 dg_len[LX_SP_DG_MAX];
 } lx_pipe_t;
 
 /* 阻塞等待登记（每个任务最多一处，U-26）。**不放任务自己的进程槽里**：
@@ -1550,6 +1591,9 @@ typedef struct
     uint8 used;
     uint8 ab;
     uint8 ba;
+    uint8 stype;    /* LX_SOCK_STREAM / SOCK_DGRAM / SOCK_SEQPACKET */
+    uint8 shut_rd;  /* bit0=端点A、bit1=端点B：该端点已 shutdown(SHUT_RD) */
+    uint8 shut_wr;  /* bit0=端点A、bit1=端点B：该端点已 shutdown(SHUT_WR) */
 } lx_sp_t;
 static lx_sp_t s_sp[LX_SP_MAX];
 /* 定义在管道段：socketpair 复用管道的唤醒与读写本体。 */
@@ -3323,6 +3367,8 @@ static int32 lx_pipe_alloc(void)
     {
         if(s_pipe[i].used == 0u)
         {
+            s_pipe[i].dg_head = 0u;
+            s_pipe[i].dg_n = 0u;
             return (int32)i;
         }
     }
@@ -3908,7 +3954,8 @@ static int32 lx_socketpair(void *p_ctx)
     if(domain != (uint32)LX_AF_UNIX) { return -LX_EAFNOSUPPORT; }
     stype = type & ~(uint32)(LX_SOCK_NONBLOCK | LX_SOCK_CLOEXEC);
     if(stype >= (uint32)LX_SOCK_MAX) { return -LX_EINVAL; }
-    if((stype != (uint32)LX_SOCK_STREAM) && (stype != (uint32)LX_SOCK_DGRAM))
+    if((stype != (uint32)LX_SOCK_STREAM) && (stype != (uint32)LX_SOCK_DGRAM) &&
+       (stype != (uint32)LX_SOCK_SEQPACKET))
     {
         return -LX_ESOCKTNOSUPPORT;
     }
@@ -3930,12 +3977,17 @@ static int32 lx_socketpair(void *p_ctx)
      * ba：B 写 / A 读 → writers=1(B)、readers=1(A) */
     s_pipe[ab].used = 1u; s_pipe[ab].readers = 1u; s_pipe[ab].writers = 1u;
     s_pipe[ab].head = 0u; s_pipe[ab].tail = 0u; s_pipe[ab].count = 0u;
+    s_pipe[ab].dg_head = 0u; s_pipe[ab].dg_n = 0u;
     s_pipe[ba].used = 1u; s_pipe[ba].readers = 1u; s_pipe[ba].writers = 1u;
     s_pipe[ba].head = 0u; s_pipe[ba].tail = 0u; s_pipe[ba].count = 0u;
+    s_pipe[ba].dg_head = 0u; s_pipe[ba].dg_n = 0u;
 
     s_sp[sp].used = 1u;
     s_sp[sp].ab = (uint8)ab;
     s_sp[sp].ba = (uint8)ba;
+    s_sp[sp].stype = (uint8)stype;
+    s_sp[sp].shut_rd = 0u;
+    s_sp[sp].shut_wr = 0u;
 
     i0 = lx_fd_free_idx();
     if(i0 < 0)
@@ -3976,6 +4028,504 @@ static int32 lx_socketpair(void *p_ctx)
         return -LX_EFAULT;
     }
     return 0;
+}
+
+/* ------------------------------------------------- socketpair 语义补齐（T23）
+ * T6 的 socketpair 只是一对双向字节管道。T23 把 Linux 上 AF_UNIX socketpair
+ * 真正的端点语义补上：
+ *   * SOCK_DGRAM / SOCK_SEQPACKET 的报文边界与截断（字节仍存在管道的环形缓冲
+ *     里，边界用每条管道的小长度环记）；
+ *   * shutdown(2) 的 SHUT_RD/WR/RDWR（只在本机这一对上生效，靠 per-端点位记，
+ *     close 与 dup 的引用计数不受影响）；
+ *   * getsockname(2)/getpeername(2) 对 AF_UNIX 空地址回 sa_family + len=2；
+ *   * sendto(2)/recvfrom(2) 的 MSG_DONTWAIT/MSG_PEEK/MSG_TRUNC/MSG_NOSIGNAL；
+ *   * getsockopt(2) 的 SO_TYPE/SO_DOMAIN/SO_ERROR，其余 -ENOPROTOOPT；
+ *   * 以上七个号在默认档（无套接字服务）下对 socketpair 端点也生效。
+ * 诚实边界（docs §3.2）：报文总量受 LX_PIPE_BUF(256B) × LX_SP_DG_MAX 约束；
+ * 没有 SCM_RIGHTS；AF_INET 路径未改；命名 socket 未做（只 socketpair 匿名对）。 */
+
+/* fd -> socketpair 端点。成功返回 fd 表下标（>=0）；否则 -EBADF（fd 不存在）
+ * 或 -ENOTSOCK（fd 合法但不是 socketpair 端点，或是无别名的标准流）。 */
+static int32 lx_sp_fd(int32 fd, uint8 *sp, uint8 *ep)
+{
+    int32 idx;
+
+    if(fd < 0) { return -LX_EBADF; }
+    if(fd <= 2)
+    {
+        idx = lx_std_slot(fd);
+        if(idx < 0) { return -LX_ENOTSOCK; }
+    }
+    else
+    {
+        idx = lx_fd_find(fd);
+        if(idx < 0) { return -LX_EBADF; }
+    }
+    if(s_fd[idx].kind != LX_FD_SOCKPAIR) { return -LX_ENOTSOCK; }
+    if((s_fd[idx].pipe >= LX_SP_MAX) || (s_sp[s_fd[idx].pipe].used == 0u))
+    {
+        return -LX_EBADF;
+    }
+    *sp = s_fd[idx].pipe;
+    *ep = s_fd[idx].wr;
+    return idx;
+}
+
+/* 本端点读/写的管道下标。端点 A（ep==0）读 ba、写 ab；端点 B 反过来。 */
+static int32 lx_sp_rch(uint8 sp, uint8 ep)
+{
+    return (ep != 0u) ? (int32)s_sp[sp].ab : (int32)s_sp[sp].ba;
+}
+static int32 lx_sp_wch(uint8 sp, uint8 ep)
+{
+    return (ep != 0u) ? (int32)s_sp[sp].ba : (int32)s_sp[sp].ab;
+}
+/* 端点在这对里的位：A=bit0、B=bit1（用于 shut_rd/shut_wr）。 */
+static uint8 lx_sp_epbit(uint8 ep)
+{
+    return (ep != 0u) ? (uint8)2u : (uint8)1u;
+}
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+/* 读侧就绪：shutdown(SHUT_RD) 或 EOF 都算可读（读会立刻回 0）；报文模式
+ * 有排队的报文即就绪。原则与套接字层一致——谓词只判「读会不会立刻有结果」，
+ * 不阻塞。 */
+static uint8 lx_sp_rd_ready(int32 idx)
+{
+    uint8 sp = s_fd[idx].pipe;
+    uint8 ep = s_fd[idx].wr;
+    int32 rpi;
+
+    if((sp >= LX_SP_MAX) || (s_sp[sp].used == 0u)) { return 0u; }
+    if((s_sp[sp].shut_rd & lx_sp_epbit(ep)) != 0u) { return 1u; }
+    rpi = lx_sp_rch(sp, ep);
+    if((rpi < 0) || (rpi >= (int32)LX_PIPE_MAX) || (s_pipe[rpi].used == 0u)) { return 0u; }
+    if(s_sp[sp].stype == (uint8)LX_SOCK_STREAM)
+    {
+        return ((s_pipe[rpi].count > 0u) || (s_pipe[rpi].writers == 0u) ||
+                ((s_sp[sp].shut_wr & lx_sp_epbit((uint8)(ep ^ 1u))) != 0u)) ? 1u : 0u;
+    }
+    return ((s_pipe[rpi].dg_n > 0u) || (s_pipe[rpi].writers == 0u) ||
+            ((s_sp[sp].shut_wr & lx_sp_epbit((uint8)(ep ^ 1u))) != 0u)) ? 1u : 0u;
+}
+
+/* 写侧就绪：对侧不再收（shutdown SHUT_RD 或已关）也算可写——写会立刻回
+ * -EPIPE/-ECONNREFUSED，不能假装「不可写」把程序挂死在 poll 上。 */
+static uint8 lx_sp_wr_ready(int32 idx)
+{
+    uint8 sp = s_fd[idx].pipe;
+    uint8 ep = s_fd[idx].wr;
+    uint8 peerbit;
+    int32 wpi;
+
+    if((sp >= LX_SP_MAX) || (s_sp[sp].used == 0u)) { return 0u; }
+    if((s_sp[sp].shut_wr & lx_sp_epbit(ep)) != 0u) { return 1u; }
+    peerbit = lx_sp_epbit((uint8)(ep ^ 1u));
+    if((s_sp[sp].shut_rd & peerbit) != 0u) { return 1u; }
+    wpi = lx_sp_wch(sp, ep);
+    if((wpi < 0) || (wpi >= (int32)LX_PIPE_MAX) || (s_pipe[wpi].used == 0u)) { return 0u; }
+    if(s_pipe[wpi].readers == 0u) { return 1u; }
+    if(s_sp[sp].stype == (uint8)LX_SOCK_STREAM)
+    {
+        return (s_pipe[wpi].count < (uint16)LX_PIPE_BUF) ? 1u : 0u;
+    }
+    return ((s_pipe[wpi].dg_n < LX_SP_DG_MAX) &&
+            (s_pipe[wpi].count < (uint16)LX_PIPE_BUF)) ? 1u : 0u;
+}
+
+#endif /* ARKRTOS_USE_LINUX_SELECT == 1（poll 就绪谓词） */
+
+/* socketpair 读。flags 认 MSG_PEEK / MSG_TRUNC / MSG_DONTWAIT。
+ * 返回 >=0 字节数；-EAGAIN/-EINTR/-EFAULT/-ECONNREFUSED；或 LX_RET_RETRY
+ * （阻塞登记后挂起，下一轮重放）。 */
+static int32 lx_sp_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want,
+                        uint32 flags)
+{
+    int32  me = (int32)arkrtos_current_task_id;
+    uint8  sp = s_fd[idx].pipe;
+    uint8  ep = s_fd[idx].wr;
+    uint8  epbit = lx_sp_epbit(ep);
+    uint8  peerbit = lx_sp_epbit((uint8)(ep ^ 1u));
+    int32  rpi;
+    uint8  nb;
+
+    if((sp >= LX_SP_MAX) || (s_sp[sp].used == 0u)) { lx_pipe_forget(me); return -LX_EBADF; }
+    rpi = lx_sp_rch(sp, ep);
+    if((rpi < 0) || (rpi >= (int32)LX_PIPE_MAX) || (s_pipe[rpi].used == 0u))
+    {
+        lx_pipe_forget(me);
+        return -LX_EBADF;
+    }
+    if((s_sp[sp].shut_rd & epbit) != 0u) { lx_pipe_forget(me); return 0; }
+    if(want == 0u) { lx_pipe_forget(me); return 0; }
+    if(ua == 0u) { lx_pipe_forget(me); return -LX_EFAULT; }
+    nb = (uint8)((((s_fd[idx].fl & (uint16)LX_O_NONBLOCK) != 0u) ||
+                  ((flags & (uint32)LX_MSG_DONTWAIT) != 0u)) ? 1u : 0u);
+
+    if(s_sp[sp].stype == (uint8)LX_SOCK_STREAM)
+    {
+        uint32 done = 0u;
+        uint8  buf[LX_IO_CHUNK];
+
+        while((done < want) && (s_pipe[rpi].count > 0u))
+        {
+            uint32 n = want - done;
+            uint32 k;
+            uint16 tail = s_pipe[rpi].tail;
+
+            if(n > (uint32)LX_IO_CHUNK) { n = (uint32)LX_IO_CHUNK; }
+            if(n > (uint32)s_pipe[rpi].count) { n = (uint32)s_pipe[rpi].count; }
+            for(k = 0u; k < n; k++)
+            {
+                buf[k] = s_pipe[rpi].buf[tail];
+                tail = (uint16)(((uint32)tail + 1u) % (uint32)LX_PIPE_BUF);
+            }
+            if(arkrtos_copy_to_user((void *)(unsigned long)(ua + done), buf, n) != 0)
+            {
+                lx_pipe_forget(me);
+                if(done > 0u) { lx_pipe_wake(rpi, 1u); return (int32)done; }
+                return -LX_EFAULT;
+            }
+            s_pipe[rpi].tail  = tail;
+            s_pipe[rpi].count = (uint16)((uint32)s_pipe[rpi].count - n);
+            done += n;
+        }
+        if(done > 0u) { lx_pipe_forget(me); lx_pipe_wake(rpi, 1u); return (int32)done; }
+        if((s_pipe[rpi].writers == 0u) || ((s_sp[sp].shut_wr & peerbit) != 0u))
+        {
+            lx_pipe_forget(me);
+            return 0;           /* EOF：对侧关掉或 SHUT_WR */
+        }
+        if(nb != 0u) { lx_pipe_forget(me); return -LX_EAGAIN; }
+        if(lx_sig_pending_unblocked() != 0u) { lx_pipe_forget(me); return -LX_EINTR; }
+        return lx_pipe_sleep(p_ctx, me, rpi, 0u, 0u);
+    }
+
+    /* SOCK_DGRAM / SOCK_SEQPACKET：按报文边界收发。 */
+    if(s_pipe[rpi].dg_n > 0u)
+    {
+        uint8  head = s_pipe[rpi].dg_head;
+        uint32 mlen = (uint32)s_pipe[rpi].dg_len[head];
+        uint32 take = (want < mlen) ? want : mlen;
+        uint8  buf[LX_IO_CHUNK];
+
+        if(take > 0u)
+        {
+            uint32 off = 0u;
+            uint16 tail = s_pipe[rpi].tail;
+
+            while(off < take)
+            {
+                uint32 k = take - off;
+                uint32 j;
+
+                if(k > (uint32)LX_IO_CHUNK) { k = (uint32)LX_IO_CHUNK; }
+                for(j = 0u; j < k; j++)
+                {
+                    buf[j] = s_pipe[rpi].buf[tail];
+                    tail = (uint16)(((uint32)tail + 1u) % (uint32)LX_PIPE_BUF);
+                }
+                if(arkrtos_copy_to_user((void *)(unsigned long)(ua + off), buf, k) != 0)
+                {
+                    lx_pipe_forget(me);
+                    return -LX_EFAULT;
+                }
+                off += k;
+            }
+        }
+        if((flags & (uint32)LX_MSG_PEEK) == 0u)
+        {
+            /* 整条报文出队：不管 want 比它长还是短，多余的字节都丢弃。 */
+            uint16 tail = (uint16)(((uint32)s_pipe[rpi].tail + mlen) %
+                                    (uint32)LX_PIPE_BUF);
+
+            s_pipe[rpi].tail = tail;
+            s_pipe[rpi].count = (uint16)((uint32)s_pipe[rpi].count - mlen);
+            s_pipe[rpi].dg_head = (uint8)(((uint32)head + 1u) % (uint32)LX_SP_DG_MAX);
+            s_pipe[rpi].dg_n--;
+            lx_pipe_wake(rpi, 1u);
+        }
+        if(want < mlen)
+        {
+            return ((flags & (uint32)LX_MSG_TRUNC) != 0u) ? (int32)mlen : (int32)want;
+        }
+        return (int32)mlen;
+    }
+
+    /* 队列空：EOF / ECONNREFUSED / 阻塞。 */
+    if(s_pipe[rpi].writers == 0u)
+    {
+        lx_pipe_forget(me);
+        if(s_sp[sp].stype == (uint8)LX_SOCK_DGRAM) { return -LX_ECONNREFUSED; }
+        return 0;               /* SEQPACKET：对端全关 -> EOF */
+    }
+    if((s_sp[sp].shut_wr & peerbit) != 0u) { lx_pipe_forget(me); return 0; }
+    if(nb != 0u) { lx_pipe_forget(me); return -LX_EAGAIN; }
+    if(lx_sig_pending_unblocked() != 0u) { lx_pipe_forget(me); return -LX_EINTR; }
+    return lx_pipe_sleep(p_ctx, me, rpi, 0u, 0u);
+}
+
+/* socketpair 写。flags 认 MSG_DONTWAIT / MSG_NOSIGNAL。STREAM 是写全的字节流
+ * （超过一段时阻塞等空间、重放续写）；DGRAM/SEQPACKET 整条报文要么全进、要么
+ * 阻塞/短回，不拆分。 */
+static int32 lx_sp_write(void *p_ctx, int32 idx, unsigned long ua, uint32 want,
+                         uint32 flags)
+{
+    int32  me = (int32)arkrtos_current_task_id;
+    uint8  sp = s_fd[idx].pipe;
+    uint8  ep = s_fd[idx].wr;
+    uint8  epbit = lx_sp_epbit(ep);
+    uint8  peerbit = lx_sp_epbit((uint8)(ep ^ 1u));
+    int32  wpi;
+    uint8  nb;
+    uint8  nosig;
+
+    if((sp >= LX_SP_MAX) || (s_sp[sp].used == 0u)) { lx_pipe_forget(me); return -LX_EBADF; }
+    wpi = lx_sp_wch(sp, ep);
+    if((wpi < 0) || (wpi >= (int32)LX_PIPE_MAX) || (s_pipe[wpi].used == 0u))
+    {
+        lx_pipe_forget(me);
+        return -LX_EBADF;
+    }
+    nb = (uint8)((((s_fd[idx].fl & (uint16)LX_O_NONBLOCK) != 0u) ||
+                  ((flags & (uint32)LX_MSG_DONTWAIT) != 0u)) ? 1u : 0u);
+    nosig = ((flags & (uint32)LX_MSG_NOSIGNAL) != 0u) ? 1u : 0u;
+
+    /* 本端 SHUT_WR：再也写不出去。 */
+    if((s_sp[sp].shut_wr & epbit) != 0u)
+    {
+        lx_pipe_forget(me);
+        if(nosig == 0u) { lx_sig_raise(13u); }
+        return -LX_EPIPE;
+    }
+    /* 对侧 SHUT_RD 或整对端关闭：写不出去。 */
+    if(((s_sp[sp].shut_rd & peerbit) != 0u) || (s_pipe[wpi].readers == 0u))
+    {
+        lx_pipe_forget(me);
+        if(s_sp[sp].stype == (uint8)LX_SOCK_DGRAM)
+        {
+            return -LX_ECONNREFUSED;    /* unix dgram 对端没了：ECONNREFUSED */
+        }
+        if(nosig == 0u) { lx_sig_raise(13u); }
+        return -LX_EPIPE;
+    }
+
+    if(s_sp[sp].stype == (uint8)LX_SOCK_STREAM)
+    {
+        uint32 done = 0u;
+        uint8  buf[LX_IO_CHUNK];
+
+        if(want == 0u) { lx_pipe_forget(me); return 0; }
+        if(ua == 0u) { lx_pipe_forget(me); return -LX_EFAULT; }
+        done = lx_pipe_resume(me, wpi, 1u);
+        for(;;)
+        {
+            while((done < want) && (s_pipe[wpi].count < (uint16)LX_PIPE_BUF))
+            {
+                uint32 space = (uint32)LX_PIPE_BUF - (uint32)s_pipe[wpi].count;
+                uint32 n = want - done;
+                uint32 k;
+
+                if(n > (uint32)LX_IO_CHUNK) { n = (uint32)LX_IO_CHUNK; }
+                if(n > space) { n = space; }
+                if(arkrtos_copy_from_user(buf, (const void *)(unsigned long)(ua + done), n) != 0)
+                {
+                    lx_pipe_forget(me);
+                    if(done > 0u) { lx_pipe_wake(wpi, 0u); return (int32)done; }
+                    return -LX_EFAULT;
+                }
+                for(k = 0u; k < n; k++)
+                {
+                    s_pipe[wpi].buf[s_pipe[wpi].head] = buf[k];
+                    s_pipe[wpi].head = (uint16)(((uint32)s_pipe[wpi].head + 1u) % (uint32)LX_PIPE_BUF);
+                    s_pipe[wpi].count++;
+                }
+                done += n;
+            }
+            if(done == want) { lx_pipe_forget(me); lx_pipe_wake(wpi, 0u); return (int32)done; }
+            /* 对侧中途消失：已写部分照实交付，下一次再 EPIPE。 */
+            if(((s_sp[sp].shut_rd & peerbit) != 0u) || (s_pipe[wpi].readers == 0u))
+            {
+                lx_pipe_forget(me);
+                if(done > 0u) { return (int32)done; }
+                if(nosig == 0u) { lx_sig_raise(13u); }
+                return -LX_EPIPE;
+            }
+            if(nb != 0u) { lx_pipe_forget(me); return (done > 0u) ? (int32)done : -LX_EAGAIN; }
+            if(lx_sig_pending_unblocked() != 0u) { lx_pipe_forget(me); return (done > 0u) ? (int32)done : -LX_EINTR; }
+            {
+                int32 rc = lx_pipe_sleep(p_ctx, me, wpi, 1u, done);
+
+                if((rc < 0) && (done > 0u)) { return (int32)done; }
+                return rc;
+            }
+        }
+    }
+
+    /* SOCK_DGRAM / SOCK_SEQPACKET：整条报文入队，要么全进要么阻塞。 */
+    if(want > (uint32)LX_PIPE_BUF)
+    {
+        lx_pipe_forget(me);
+        return -LX_EMSGSIZE;    /* 单条报文超出一条管道缓冲 */
+    }
+    if((ua == 0u) && (want != 0u)) { lx_pipe_forget(me); return -LX_EFAULT; }
+    if((s_pipe[wpi].dg_n >= LX_SP_DG_MAX) ||
+       ((uint32)s_pipe[wpi].count + want > (uint32)LX_PIPE_BUF))
+    {
+        if(nb != 0u) { lx_pipe_forget(me); return -LX_EAGAIN; }
+        if(lx_sig_pending_unblocked() != 0u) { lx_pipe_forget(me); return -LX_EINTR; }
+        return lx_pipe_sleep(p_ctx, me, wpi, 1u, 0u);
+    }
+    if(want > 0u)
+    {
+        uint8  tmp[LX_PIPE_BUF];
+        uint32 j;
+
+        /* 先把整条报文读进内核缓冲，拷贝失败时环形缓冲一字未动，不产生
+         * 「写了一半的报文」。 */
+        if(arkrtos_copy_from_user(tmp, (const void *)(unsigned long)ua, want) != 0)
+        {
+            lx_pipe_forget(me);
+            return -LX_EFAULT;
+        }
+        for(j = 0u; j < want; j++)
+        {
+            s_pipe[wpi].buf[s_pipe[wpi].head] = tmp[j];
+            s_pipe[wpi].head = (uint16)(((uint32)s_pipe[wpi].head + 1u) % (uint32)LX_PIPE_BUF);
+            s_pipe[wpi].count++;
+        }
+    }
+    {
+        uint32 slot = ((uint32)s_pipe[wpi].dg_head + (uint32)s_pipe[wpi].dg_n) % (uint32)LX_SP_DG_MAX;
+
+        s_pipe[wpi].dg_len[slot] = (uint16)want;
+        s_pipe[wpi].dg_n++;
+    }
+    lx_pipe_forget(me);
+    lx_pipe_wake(wpi, 0u);
+    return (int32)want;
+}
+
+/* sockaddr_un 写回：AF_UNIX 的 socketpair 两端都是无名地址，addrlen=2（只装
+ * 一个 sa_family_t）。addr 为 0 时按 -EFAULT（getsockname 不收 NULL 地址）。 */
+static int32 lx_sp_addr_out(unsigned long addr, unsigned long lenp)
+{
+    uint16 fam = (uint16)LX_AF_UNIX;
+    uint32 n = 2u;
+
+    if((addr == 0ul) || (lenp == 0ul)) { return -LX_EFAULT; }
+    if(arkrtos_copy_to_user((void *)(unsigned long)addr, &fam, 2u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    if(arkrtos_copy_to_user((void *)(unsigned long)lenp, &n, 4u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    return 0;
+}
+
+/* socketpair 端点上的 getsockname/getpeername/sendto/recvfrom/setsockopt/
+ * getsockopt/shutdown 的本地实现。op 编码见 lx_sockop。 */
+static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
+{
+    uint8 sp = s_fd[idx].pipe;
+    uint8 ep = s_fd[idx].wr;
+    uint8 peerbit = lx_sp_epbit((uint8)(ep ^ 1u));
+    int32 rpi = lx_sp_rch(sp, ep);
+    int32 wpi = lx_sp_wch(sp, ep);
+
+    switch(op)
+    {
+    case 0u: /* getsockname */
+    case 1u: /* getpeername */
+        {
+            unsigned long addr = ARKRTOS_SVC_ARG(p_ctx, 1u);
+            unsigned long lenp = ARKRTOS_SVC_ARG(p_ctx, 2u);
+
+            if(op == 1u)
+            {
+                /* 对端两向都没人了 -> 没有 peer。 */
+                if((s_pipe[wpi].readers == 0u) && (s_pipe[rpi].writers == 0u))
+                {
+                    return -LX_ENOTCONN;
+                }
+            }
+            return lx_sp_addr_out(addr, lenp);
+        }
+    case 2u: /* sendto */
+        {
+            unsigned long ubuf = ARKRTOS_SVC_ARG(p_ctx, 1u);
+            uint32 len = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+            uint32 flags = (uint32)ARKRTOS_SVC_ARG(p_ctx, 3u);
+            unsigned long addr = ARKRTOS_SVC_ARG(p_ctx, 4u);
+
+            if(addr != 0ul) { return -LX_EISCONN; }   /* 已连接，不再收目的地址 */
+            return lx_sp_write(p_ctx, idx, ubuf, len, flags);
+        }
+    case 3u: /* recvfrom */
+        {
+            unsigned long ubuf = ARKRTOS_SVC_ARG(p_ctx, 1u);
+            uint32 len = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+            uint32 flags = (uint32)ARKRTOS_SVC_ARG(p_ctx, 3u);
+            unsigned long addr = ARKRTOS_SVC_ARG(p_ctx, 4u);
+            unsigned long lenp = ARKRTOS_SVC_ARG(p_ctx, 5u);
+            int32 rc = lx_sp_read(p_ctx, idx, ubuf, len, flags);
+
+            if((rc < 0) || (addr == 0ul)) { return rc; }
+            (void)lx_sp_addr_out(addr, lenp);
+            return rc;
+        }
+    case 4u: /* setsockopt：socketpair 没有可设置项 */
+        return -LX_ENOPROTOOPT;
+    case 5u: /* getsockopt */
+        {
+            uint32 level = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+            uint32 opt   = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+            unsigned long val = ARKRTOS_SVC_ARG(p_ctx, 3u);
+            unsigned long lenp = ARKRTOS_SVC_ARG(p_ctx, 4u);
+            uint32 v;
+            uint32 four = 4u;
+
+            if(level != (uint32)LX_SOL_SOCKET) { return -LX_ENOPROTOOPT; }
+            if(val == 0ul) { return -LX_EFAULT; }
+            if(opt == (uint32)LX_SO_TYPE) { v = (uint32)s_sp[sp].stype; }
+            else if(opt == (uint32)LX_SO_DOMAIN) { v = (uint32)LX_AF_UNIX; }
+            else if(opt == (uint32)LX_SO_ERROR) { v = 0u; }
+            else { return -LX_ENOPROTOOPT; }
+            if(arkrtos_copy_to_user((void *)(unsigned long)val, &v, 4u) != 0)
+            {
+                return -LX_EFAULT;
+            }
+            if((lenp != 0ul) &&
+               (arkrtos_copy_to_user((void *)(unsigned long)lenp, &four, 4u) != 0))
+            {
+                return -LX_EFAULT;
+            }
+            return 0;
+        }
+    case 6u: /* shutdown */
+        {
+            uint32 how = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+
+            if(how > (uint32)LX_SHUT_RDWR) { return -LX_EINVAL; }
+            if((how == (uint32)LX_SHUT_RD) || (how == (uint32)LX_SHUT_RDWR))
+            {
+                s_sp[sp].shut_rd |= lx_sp_epbit(ep);
+                lx_pipe_wake(rpi, 1u);   /* 挂在本端读侧的写者（对端）醒来走 EPIPE */
+            }
+            if((how == (uint32)LX_SHUT_WR) || (how == (uint32)LX_SHUT_RDWR))
+            {
+                s_sp[sp].shut_wr |= lx_sp_epbit(ep);
+                lx_pipe_wake(wpi, 0u);   /* 读本端写侧的对端读者醒来看 EOF */
+            }
+            (void)peerbit;
+            return 0;
+        }
+    default:
+        break;
+    }
+    return -LX_EINVAL;
 }
 
 /* fd 号 -> 表下标（标准流落到别名那一格）。失败返回 -1。 */
@@ -8364,6 +8914,41 @@ static void lx_sock_close_all(uint32 slot)
 }
 #endif /* ARKRTOS_USE_LINUX_FORK == 1 */
 #endif /* ARKRTOS_USE_LINUX_SOCKET == 1 */
+/* T23：socket 端点操作的统一入口。204/205/206/207/208/209/210 七个号在默认档
+ * 也走这里：先按 socketpair 端点本地处理（不依赖套接字服务），否则在套接字档
+ * 开时转给 net 层；两者都不是时如实 -ENOTSOCK / -EBADF。 */
+static int32 lx_sockop(void *p_ctx, uint32 op)
+{
+    int32 fd = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint8 sp = 0u;
+    uint8 ep = 0u;
+    int32 idx = lx_sp_fd(fd, &sp, &ep);
+
+    if(idx >= 0) { return lx_sp_op_local(p_ctx, idx, op); }
+    if(idx == -LX_EBADF) { return -LX_EBADF; }
+    (void)sp; (void)ep;
+    /* 不是 socketpair 端点：交给 net 层。这里**不**再按 live 的 a0 预先判
+     * 断 fd 好不好——阻塞 socket 的重放轮里，分发下来的 a0 已被写成上一轮的
+     * 返回值（测试里是 0），真正的 fd 存在 net 重放槽里，由 lx_sock_load 取回。
+     * 所以直接交给 net 函数，让它们自己按保存的参数校验 -EBADF/-ENOTSOCK。 */
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    switch(op)
+    {
+    case 0u: return lx_sock_name(p_ctx, 0u);
+    case 1u: return lx_sock_name(p_ctx, 1u);
+    case 2u: return lx_sendto(p_ctx);
+    case 3u: return lx_recvfrom(p_ctx);
+    case 4u: return lx_setsockopt(p_ctx);
+    case 5u: return lx_getsockopt(p_ctx);
+    case 6u: return lx_shutdown(p_ctx);
+    default: break;
+    }
+    return -LX_EINVAL;
+#else
+    return -LX_ENOTSOCK;
+#endif
+}
+
 #if (ARKRTOS_USE_LINUX_FORK == 1)
 /* 把父进程的状态复制进刚 fork 出来的子槽：fd 表逐项照抄（管道对象的读写端
  * 引用计数各加一 —— fd 被复制了一份，管道还是同一条，与 Linux 的 dup 语义
@@ -9008,13 +9593,7 @@ static int32 lx_read_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
         return lx_ino_read(p_ctx, idx, ua, want);
 #endif
     case LX_FD_SOCKPAIR:
-        {
-            uint8 sp = s_fd[idx].pipe;
-            int32 rpi;
-            if((sp >= LX_SP_MAX) || (s_sp[sp].used == 0u)) { return -LX_EBADF; }
-            rpi = (s_fd[idx].wr != 0u) ? (int32)s_sp[sp].ab : (int32)s_sp[sp].ba;
-            return lx_pipe_read_pi(p_ctx, idx, rpi, ua, want);
-        }
+        return lx_sp_read(p_ctx, idx, ua, want, 0u);
     case LX_FD_EPOLL:
     case LX_FD_PIDFD:
         return -LX_EINVAL;
@@ -9182,13 +9761,7 @@ static int32 lx_write_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
     case LX_FD_MEMFD:
         return lx_memfd_write_at(idx, ua, want, s_fd[idx].off, 1u);
     case LX_FD_SOCKPAIR:
-        {
-            uint8 sp = s_fd[idx].pipe;
-            int32 wpi;
-            if((sp >= LX_SP_MAX) || (s_sp[sp].used == 0u)) { return -LX_EBADF; }
-            wpi = (s_fd[idx].wr != 0u) ? (int32)s_sp[sp].ba : (int32)s_sp[sp].ab;
-            return lx_pipe_write_pi(p_ctx, idx, wpi, ua, want);
-        }
+        return lx_sp_write(p_ctx, idx, ua, want, 0u);
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     case LX_FD_EVENTFD:
         return lx_evfd_write(p_ctx, idx, ua, want);
@@ -18504,17 +19077,7 @@ static uint8 lx_sel_rd_ready(int32 fd)
         }
 #endif
     case LX_FD_SOCKPAIR:
-        {
-            uint8 sp = s_fd[idx].pipe;
-            int32 rpi;
-            if((sp >= LX_SP_MAX) || (s_sp[sp].used == 0u)) { return 0u; }
-            rpi = (s_fd[idx].wr != 0u) ? (int32)s_sp[sp].ab : (int32)s_sp[sp].ba;
-            if((rpi >= 0) && (rpi < (int32)LX_PIPE_MAX) && (s_pipe[rpi].used != 0u))
-            {
-                return ((s_pipe[rpi].count > 0u) || (s_pipe[rpi].writers == 0u)) ? 1u : 0u;
-            }
-            return 0u;
-        }
+        return lx_sp_rd_ready(idx);
     case LX_FD_MQ:
         {
             uint8 oi = s_fd[idx].pipe;
@@ -18599,18 +19162,7 @@ static uint8 lx_sel_wr_ready(int32 fd)
         }
 #endif
     case LX_FD_SOCKPAIR:
-        {
-            uint8 sp = s_fd[idx].pipe;
-            int32 wpi;
-            if((sp >= LX_SP_MAX) || (s_sp[sp].used == 0u)) { return 0u; }
-            wpi = (s_fd[idx].wr != 0u) ? (int32)s_sp[sp].ba : (int32)s_sp[sp].ab;
-            if((wpi >= 0) && (wpi < (int32)LX_PIPE_MAX) && (s_pipe[wpi].used != 0u))
-            {
-                return ((s_pipe[wpi].readers == 0u) ||
-                        (s_pipe[wpi].count < (uint16)LX_PIPE_BUF)) ? 1u : 0u;
-            }
-            return 0u;
-        }
+        return lx_sp_wr_ready(idx);
     case LX_FD_MQ:
         {
             uint8 oi = s_fd[idx].pipe;
@@ -28529,6 +29081,28 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         rc = lx_ppoll(p_svc_ctx, LX_TS_W64);
         break;
     #endif
+    /* T23：socketpair 端点操作在默认档也认（lx_sockop 先本地后 net）。 */
+    case LX_SYS_GETSOCKNAME:
+        rc = lx_sockop(p_svc_ctx, 0u);
+        break;
+    case LX_SYS_GETPEERNAME:
+        rc = lx_sockop(p_svc_ctx, 1u);
+        break;
+    case LX_SYS_SENDTO:
+        rc = lx_sockop(p_svc_ctx, 2u);
+        break;
+    case LX_SYS_RECVFROM:
+        rc = lx_sockop(p_svc_ctx, 3u);
+        break;
+    case LX_SYS_SETSOCKOPT:
+        rc = lx_sockop(p_svc_ctx, 4u);
+        break;
+    case LX_SYS_GETSOCKOPT:
+        rc = lx_sockop(p_svc_ctx, 5u);
+        break;
+    case LX_SYS_SHUTDOWN:
+        rc = lx_sockop(p_svc_ctx, 6u);
+        break;
     #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     case LX_SYS_SOCKET:
         rc = lx_socket(p_svc_ctx);
@@ -28547,27 +29121,6 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         break;
     case LX_SYS_CONNECT:
         rc = lx_connect(p_svc_ctx);
-        break;
-    case LX_SYS_GETSOCKNAME:
-        rc = lx_sock_name(p_svc_ctx, 0u);
-        break;
-    case LX_SYS_GETPEERNAME:
-        rc = lx_sock_name(p_svc_ctx, 1u);
-        break;
-    case LX_SYS_SENDTO:
-        rc = lx_sendto(p_svc_ctx);
-        break;
-    case LX_SYS_RECVFROM:
-        rc = lx_recvfrom(p_svc_ctx);
-        break;
-    case LX_SYS_SETSOCKOPT:
-        rc = lx_setsockopt(p_svc_ctx);
-        break;
-    case LX_SYS_GETSOCKOPT:
-        rc = lx_getsockopt(p_svc_ctx);
-        break;
-    case LX_SYS_SHUTDOWN:
-        rc = lx_shutdown(p_svc_ctx);
         break;
     case LX_SYS_SENDMSG:
         rc = lx_sendmsg(p_svc_ctx);

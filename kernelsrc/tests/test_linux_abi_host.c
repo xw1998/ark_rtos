@@ -16870,6 +16870,676 @@ static void t_t6b(t_ctx *c)
     ck_ret(c, -T_EFAULT, "fstatfs64 ubuf=NULL -EFAULT");
 }
 
+/* ============================================================ T23 批
+ * socketpair 端点语义补齐（204–210 七号）：get{sock,peer}name（无名 AF_UNIX
+ * 地址，addrlen=2）、sendto/recvfrom（已连接：sendto 目的地址必须为空，否则
+ * -EISCONN；recvfrom 回填源地址）、setsockopt（一律 -ENOPROTOOPT）、getsockopt
+ * （只认 SO_TYPE/SO_DOMAIN/SO_ERROR）、shutdown（只动本对端点位）。报文边界：
+ * DGRAM/SEQPACKET 用长度环记报文，SEQPACKET 未读部分不丢、DGRAM 满则阻塞；
+ * 报文受 LX_PIPE_BUF×LX_SP_DG_MAX（256B×4 条）限制，超限如实 -EMSGSIZE，不
+ * 假装大缓冲。AF_INET / SCM_RIGHTS 未做。 */
+#ifndef T_NR_GETSOCKNAME
+#define T_NR_GETSOCKNAME    (204u)
+#endif
+#ifndef T_NR_GETPEERNAME
+#define T_NR_GETPEERNAME    (205u)
+#endif
+#ifndef T_NR_SENDTO
+#define T_NR_SENDTO         (206u)
+#endif
+#ifndef T_NR_RECVFROM
+#define T_NR_RECVFROM       (207u)
+#endif
+#ifndef T_NR_SETSOCKOPT
+#define T_NR_SETSOCKOPT     (208u)
+#endif
+#ifndef T_NR_GETSOCKOPT
+#define T_NR_GETSOCKOPT     (209u)
+#endif
+#ifndef T_NR_SHUTDOWN
+#define T_NR_SHUTDOWN       (210u)
+#endif
+#ifndef T_SOCK_SEQPACKET
+#define T_SOCK_SEQPACKET    (5u)
+#endif
+#ifndef T_SOL_SOCKET
+#define T_SOL_SOCKET        (1u)
+#endif
+#ifndef T_SO_TYPE
+#define T_SO_TYPE           (3u)
+#endif
+#ifndef T_SO_ERROR
+#define T_SO_ERROR          (4u)
+#endif
+#ifndef T_SO_DOMAIN
+#define T_SO_DOMAIN         (39u)
+#endif
+#ifndef T_MSG_PEEK
+#define T_MSG_PEEK          (0x2u)
+#endif
+#ifndef T_MSG_TRUNC
+#define T_MSG_TRUNC         (0x20u)
+#endif
+#ifndef T_MSG_DONTWAIT
+#define T_MSG_DONTWAIT      (0x40u)
+#endif
+#ifndef T_SHUT_RD
+#define T_SHUT_RD           (0u)
+#endif
+#ifndef T_SHUT_WR
+#define T_SHUT_WR           (1u)
+#endif
+#ifndef T_SHUT_RDWR
+#define T_SHUT_RDWR         (2u)
+#endif
+#ifndef T_ENOTSOCK
+#define T_ENOTSOCK          (88)
+#endif
+#ifndef T_EMSGSIZE
+#define T_EMSGSIZE          (90)
+#endif
+#ifndef T_ENOPROTOOPT
+#define T_ENOPROTOOPT       (92)
+#endif
+#ifndef T_EISCONN
+#define T_EISCONN           (106)
+#endif
+#ifndef T_ENOTCONN
+#define T_ENOTCONN          (107)
+#endif
+#ifndef T_ECONNREFUSED
+#define T_ECONNREFUSED      (111)
+#endif
+
+static void t_t23(t_ctx *c)
+{
+    int32 fds[2];
+    uint32 i;
+    uint8 buf[8];
+
+    /* ---- A: SEQPACKET 报文边界不粘连 ---- */
+    fresh(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)(T_SOCK_SEQPACKET | T_SOCK_NONBLOCK), 0UL,
+               u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23 socketpair(SEQPACKET|NONBLOCK) → 0");
+    u_get(T_DATA_OFF, fds, 8u);
+    u_put_str(T_STR_OFF, "ABCD");
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 4UL, 0UL);
+    ck_ret(c, 4, "T23 SEQPACKET 第一条报文 4 字节");
+    u_put_str(T_STR_OFF, "EF");
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 2UL, 0UL);
+    ck_ret(c, 2, "T23 SEQPACKET 第二条报文 2 字节");
+    (void)call(c, T_NR_READ, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 8UL, 0UL);
+    ck_ret(c, 4, "T23 SEQPACKET 读回第一条 4 字节（不与第二条粘包）");
+    ck_u(u_get8(T_DATA_OFF), (unsigned long)'A', "T23 SEQPACKET 第一条首字节 A");
+    (void)call(c, T_NR_READ, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 8UL, 0UL);
+    ck_ret(c, 2, "T23 SEQPACKET 读回第二条 2 字节");
+    ck_u(u_get8(T_DATA_OFF), (unsigned long)'E', "T23 SEQPACKET 第二条首字节 E");
+    (void)call(c, T_NR_READ, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 8UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T23 SEQPACKET 队列空再读 -EAGAIN");
+
+    /* ---- B: DGRAM 截断 / MSG_TRUNC / MSG_PEEK / EMSGSIZE ---- */
+    fresh(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)(T_SOCK_DGRAM | T_SOCK_NONBLOCK), 0UL,
+               u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23 socketpair(DGRAM|NONBLOCK) → 0");
+    u_get(T_DATA_OFF, fds, 8u);
+    for(i = 0u; i < 10u; i++) { g_user[T_STR_OFF + i] = (uint8)i; }
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 10UL, 0UL);
+    ck_ret(c, 10, "T23 DGRAM 写整条 10 字节");
+    (void)call(c, T_NR_READ, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, 4, "T23 DGRAM 读 want<报文 回 want(4)（整条已丢弃）");
+    (void)call(c, T_NR_READ, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T23 DGRAM 截断读后报文已消费 -EAGAIN");
+
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 10UL, 0UL);
+    ck_ret(c, 10, "T23 DGRAM 再写 10 字节");
+    (void)call(c, T_NR_RECVFROM, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 4UL,
+               (unsigned long)T_MSG_TRUNC);
+    ck_ret(c, 10, "T23 recvfrom(MSG_TRUNC) 回整条报文长度 10");
+
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 10UL, 0UL);
+    ck_ret(c, 10, "T23 DGRAM 三写 10 字节");
+    (void)call(c, T_NR_RECVFROM, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 16UL,
+               (unsigned long)T_MSG_PEEK);
+    ck_ret(c, 10, "T23 recvfrom(MSG_PEEK) 回 10 且不消费");
+    (void)call(c, T_NR_RECVFROM, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 16UL, 0UL);
+    ck_ret(c, 10, "T23 recvfrom 再读回同一条 10（PEEK 后才真消费）");
+    (void)call(c, T_NR_RECVFROM, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 16UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T23 DGRAM 消费后再 recvfrom -EAGAIN");
+    for(i = 0u; i < 300u; i++) { g_user[T_STR_OFF + i] = (uint8)i; }
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 300UL, 0UL);
+    ck_ret(c, -T_EMSGSIZE, "T23 DGRAM 单条报文超缓冲 -EMSGSIZE");
+
+    /* ---- C: 零长报文 ---- */
+    fresh(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)(T_SOCK_DGRAM | T_SOCK_NONBLOCK), 0UL,
+               u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23 socketpair(DGRAM) 建对（零长）");
+    u_get(T_DATA_OFF, fds, 8u);
+    (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T_STR_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T23 sendto 零长报文 回 0");
+    (void)call(c, T_NR_RECVFROM, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 16UL, 0UL);
+    ck_ret(c, 0, "T23 recvfrom 收到零长报文 回 0（消费）");
+    (void)call(c, T_NR_RECVFROM, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 16UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T23 零长报文消费后 -EAGAIN");
+
+    /* ---- D: DGRAM 对端关闭 → ECONNREFUSED ---- */
+    fresh(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_DGRAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23 socketpair(DGRAM) 建对");
+    u_get(T_DATA_OFF, fds, 8u);
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[1], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T23 关 DGRAM 对端");
+    (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T_DATA_OFF), 8UL, 0UL);
+    ck_ret(c, -T_ECONNREFUSED, "T23 DGRAM 对端关后读 -ECONNREFUSED");
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 1UL, 0UL);
+    ck_ret(c, -T_ECONNREFUSED, "T23 DGRAM 对端关后写 -ECONNREFUSED");
+
+    /* ---- E: SEQPACKET 对端关闭 → 读 0 / 写 EPIPE ---- */
+    fresh(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_SEQPACKET, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23 socketpair(SEQPACKET) 建对");
+    u_get(T_DATA_OFF, fds, 8u);
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[1], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T23 关 SEQPACKET 对端");
+    (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T_DATA_OFF), 8UL, 0UL);
+    ck_ret(c, 0, "T23 SEQPACKET 对端关后读 EOF(0)");
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EPIPE, "T23 SEQPACKET 对端关后写 -EPIPE");
+
+    /* ---- F/G: STREAM sendto/recvfrom + MSG_DONTWAIT ---- */
+    fresh(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23 socketpair(STREAM) 建对");
+    u_get(T_DATA_OFF, fds, 8u);
+    u_put_str(T_STR_OFF, "abc");
+    (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T_STR_OFF), 3UL, 0UL);
+    ck_ret(c, 3, "T23 STREAM sendto(目的地址 NULL) 3 字节");
+    (void)call(c, T_NR_RECVFROM, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 16UL, 0UL);
+    ck_ret(c, 3, "T23 STREAM recvfrom 读回 3 字节");
+    ck_u(u_get8(T_DATA_OFF), (unsigned long)'a', "T23 STREAM recvfrom 内容 a");
+    (void)call(c, T_NR_RECVFROM, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 16UL,
+               (unsigned long)T_MSG_DONTWAIT);
+    ck_ret(c, -T_EAGAIN, "T23 STREAM 空 recvfrom(MSG_DONTWAIT) -EAGAIN");
+
+    /* ---- H: getsockname / getpeername ---- */
+    fresh(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23 socketpair(STREAM) 建对（地址）");
+    u_get(T_DATA_OFF, fds, 8u);
+    u_put32(T_TIME_OFF, 128u);
+    (void)call(c, T_NR_GETSOCKNAME, (unsigned long)fds[0], u_ptr(T_DATA_OFF),
+               u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, 0, "T23 getsockname → 0");
+    u_get(T_DATA_OFF, buf, 2u);
+    ck_u((unsigned long)buf[0], 1u, "T23 getsockname sa_family 低字节=AF_UNIX(1)");
+    ck_u((unsigned long)buf[1], 0u, "T23 getsockname sa_family 高字节=0");
+    ck_u((unsigned long)u_get32(T_TIME_OFF), 2u, "T23 getsockname 回写 addrlen=2");
+    (void)call(c, T_NR_GETSOCKNAME, (unsigned long)fds[0], 0UL,
+               u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, -T_EFAULT, "T23 getsockname addr=NULL -EFAULT");
+    (void)call(c, T_NR_GETPEERNAME, (unsigned long)fds[0], u_ptr(T_DATA_OFF),
+               u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, 0, "T23 getpeername 对端在 → 0");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[1], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T23 关对端后 getpeername");
+    (void)call(c, T_NR_GETPEERNAME, (unsigned long)fds[0], u_ptr(T_DATA_OFF),
+               u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, -T_ENOTCONN, "T23 对端关后 getpeername -ENOTCONN");
+
+    /* ---- I: shutdown ---- */
+    fresh(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23 socketpair(STREAM) 建对（shutdown）");
+    u_get(T_DATA_OFF, fds, 8u);
+    (void)call(c, T_NR_SHUTDOWN, (unsigned long)fds[0],
+               (unsigned long)T_SHUT_WR, 0UL, 0UL);
+    ck_ret(c, 0, "T23 A shutdown(SHUT_WR) → 0");
+    (void)call(c, T_NR_READ, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 8UL, 0UL);
+    ck_ret(c, 0, "T23 A SHUT_WR 后 B 读 EOF(0)");
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 3UL, 0UL);
+    ck_ret(c, -T_EPIPE, "T23 A SHUT_WR 后 A 写 -EPIPE");
+    (void)call(c, T_NR_SHUTDOWN, (unsigned long)fds[0], 3UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T23 shutdown how=3 -EINVAL");
+
+    fresh(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23 socketpair(STREAM) 建对（SHUT_RD）");
+    u_get(T_DATA_OFF, fds, 8u);
+    (void)call(c, T_NR_SHUTDOWN, (unsigned long)fds[0],
+               (unsigned long)T_SHUT_RD, 0UL, 0UL);
+    ck_ret(c, 0, "T23 A shutdown(SHUT_RD) → 0");
+    (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T_DATA_OFF), 8UL, 0UL);
+    ck_ret(c, 0, "T23 A SHUT_RD 后 A 读 EOF(0)");
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T_STR_OFF), 3UL, 0UL);
+    ck_ret(c, -T_EPIPE, "T23 A SHUT_RD 后 B 写 -EPIPE");
+
+    /* ---- J: getsockopt / setsockopt ---- */
+    fresh(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23 socketpair(STREAM) 建对（opt）");
+    u_get(T_DATA_OFF, fds, 8u);
+    u_put32(T_DATA_OFF, 0u);
+    (void)call(c, T_NR_GETSOCKOPT, (unsigned long)fds[0], (unsigned long)T_SOL_SOCKET,
+               (unsigned long)T_SO_TYPE, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23 getsockopt(SO_TYPE) → 0");
+    ck_u((unsigned long)u_get32(T_DATA_OFF), 1u, "T23 SO_TYPE STREAM=1");
+    (void)call(c, T_NR_GETSOCKOPT, (unsigned long)fds[0], (unsigned long)T_SOL_SOCKET,
+               (unsigned long)T_SO_DOMAIN, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23 getsockopt(SO_DOMAIN) → 0");
+    ck_u((unsigned long)u_get32(T_DATA_OFF), 1u, "T23 SO_DOMAIN AF_UNIX=1");
+    (void)call(c, T_NR_GETSOCKOPT, (unsigned long)fds[0], (unsigned long)T_SOL_SOCKET,
+               (unsigned long)T_SO_ERROR, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23 getsockopt(SO_ERROR) → 0");
+    ck_u((unsigned long)u_get32(T_DATA_OFF), 0u, "T23 SO_ERROR=0");
+    (void)call(c, T_NR_GETSOCKOPT, (unsigned long)fds[0], (unsigned long)T_SOL_SOCKET,
+               99UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, -T_ENOPROTOOPT, "T23 getsockopt 未知 opt -ENOPROTOOPT");
+    (void)call(c, T_NR_GETSOCKOPT, (unsigned long)fds[0], 2UL,
+               (unsigned long)T_SO_TYPE, u_ptr(T_DATA_OFF));
+    ck_ret(c, -T_ENOPROTOOPT, "T23 getsockopt level!=SOL_SOCKET -ENOPROTOOPT");
+    (void)call(c, T_NR_SETSOCKOPT, (unsigned long)fds[0], (unsigned long)T_SOL_SOCKET,
+               (unsigned long)T_SO_TYPE, u_ptr(T_DATA_OFF));
+    ck_ret(c, -T_ENOPROTOOPT, "T23 setsockopt 一律 -ENOPROTOOPT");
+
+    fresh(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_DGRAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23 socketpair(DGRAM) 建对（SO_TYPE）");
+    u_get(T_DATA_OFF, fds, 8u);
+    u_put32(T_DATA_OFF, 0u);
+    (void)call(c, T_NR_GETSOCKOPT, (unsigned long)fds[0], (unsigned long)T_SOL_SOCKET,
+               (unsigned long)T_SO_TYPE, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23 getsockopt(DGRAM SO_TYPE) → 0");
+    ck_u((unsigned long)u_get32(T_DATA_OFF), 2u, "T23 SO_TYPE DGRAM=2");
+
+    fresh(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_SEQPACKET, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23 socketpair(SEQPACKET) 建对（SO_TYPE）");
+    u_get(T_DATA_OFF, fds, 8u);
+    u_put32(T_DATA_OFF, 0u);
+    (void)call(c, T_NR_GETSOCKOPT, (unsigned long)fds[0], (unsigned long)T_SOL_SOCKET,
+               (unsigned long)T_SO_TYPE, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23 getsockopt(SEQPACKET SO_TYPE) → 0");
+    ck_u((unsigned long)u_get32(T_DATA_OFF), 5u, "T23 SO_TYPE SEQPACKET=5");
+
+    /* ---- K: 非 socketpair fd ---- */
+    fresh(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T23 建管道");
+    u_get(T_DATA_OFF, fds, 8u);
+    (void)call(c, T_NR_GETSOCKNAME, (unsigned long)fds[0], u_ptr(T_DATA_OFF),
+               u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, -T_ENOTSOCK, "T23 管道 fd getsockname -ENOTSOCK");
+    (void)call(c, T_NR_GETSOCKNAME, 999UL, u_ptr(T_DATA_OFF),
+               u_ptr(T_TIME_OFF), 0UL);
+    ck_ret(c, -T_EBADF, "T23 坏 fd getsockname -EBADF");
+}
+
+/* T23b：socketpair 端点的 EFAULT / EAGAIN / EINTR / 阻塞降级分支覆盖。
+ * t_t23 只走了「正常语义」那几条主干；这里把拷贝失败（预算桩）、有未屏蔽
+ * 待投递信号、以及「端口不能重放」的降级分支逐条叫起来——不新增任何被测
+ * 代码，只把已有分支覆盖到门禁要求的行。 */
+static void t_t23b(t_ctx *c)
+{
+    int32 fds[2];
+    uint32 i;
+
+    /* ---- 1) STREAM 读：拷贝失败 done>0 短读 / done==0 -EFAULT ---- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23b socketpair(STREAM) 建对（读 EFAULT）");
+    u_get(T_DATA_OFF, fds, 8u);
+    for(i = 0u; i < 200u; i++) { g_user[T_STR_OFF + i] = (uint8)i; }
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 200UL, 0UL);
+    ck_ret(c, 200, "T23b STREAM 写 200 字节");
+    g_to_budget = 1;
+    (void)call(c, T_NR_READ, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 200UL, 0UL);
+    g_to_budget = -1;
+    ck_ret(c, 128, "T23b STREAM 读第一块 128 后拷贝失败回已读 128（短读）");
+    g_to_budget = 0;
+    (void)call(c, T_NR_READ, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 72UL, 0UL);
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT, "T23b STREAM 一字节没读到拷贝失败回 -EFAULT");
+    (void)call(c, T_NR_READ, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 72UL, 0UL);
+    ck_ret(c, 72, "T23b STREAM 收尾读回剩余 72 字节");
+
+    /* ---- 2) STREAM 读：空阻塞 + 未屏蔽待投递信号 → -EINTR ---- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23b socketpair(STREAM) 建对（读 EINTR）");
+    u_get(T_DATA_OFF, fds, 8u);
+    ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0,
+       "T23b 给 SIGUSR1 装投递不到的处理函数");
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    g_block_calls = 0;
+    (void)call(c, T_NR_READ, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 8UL, 0UL);
+    ck_ret(c, -T_EINTR, "T23b STREAM 空阻塞读遇未屏蔽信号 -EINTR");
+    ck(g_block_calls == 0, "T23b 有信号要处理时读不睡");
+    ck(sig_install_act(c, 10u, 1UL, 0UL, 0UL) == 0, "T23b SIGUSR1 改 SIG_IGN 销账");
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+
+    /* ---- 3) STREAM 读：空阻塞且端口不能重放 → -ENOSYS（不假装睡过） ---- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23b socketpair(STREAM) 建对（读降级）");
+    u_get(T_DATA_OFF, fds, 8u);
+    g_block_calls = 0;
+    (void)call(c, T_NR_READ, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 8UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T23b STREAM 空阻塞读无重放端口回 -ENOSYS");
+    ck(g_block_calls == 0, "T23b 降级时不睡");
+
+    /* ---- 4) DGRAM 读：拷贝失败 -EFAULT ---- */
+    fresh(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_DGRAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23b socketpair(DGRAM) 建对（读 EFAULT）");
+    u_get(T_DATA_OFF, fds, 8u);
+    u_put_str(T_STR_OFF, "hello");
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 5UL, 0UL);
+    ck_ret(c, 5, "T23b DGRAM 写 5 字节报文");
+    g_to_budget = 0;
+    (void)call(c, T_NR_READ, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 16UL, 0UL);
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT, "T23b DGRAM 读拷贝失败回 -EFAULT");
+
+    /* ---- 5) DGRAM 读：空阻塞 + 未屏蔽信号 → -EINTR ---- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_DGRAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23b socketpair(DGRAM) 建对（读 EINTR）");
+    u_get(T_DATA_OFF, fds, 8u);
+    ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0,
+       "T23b DGRAM 给 SIGUSR1 装投递不到的处理函数");
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    g_block_calls = 0;
+    (void)call(c, T_NR_READ, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 8UL, 0UL);
+    ck_ret(c, -T_EINTR, "T23b DGRAM 空阻塞读遇未屏蔽信号 -EINTR");
+    ck(g_block_calls == 0, "T23b DGRAM 有信号要处理时读不睡");
+    ck(sig_install_act(c, 10u, 1UL, 0UL, 0UL) == 0, "T23b DGRAM SIGUSR1 改 SIG_IGN 销账");
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+
+    /* ---- 6) DGRAM 读：空阻塞且端口不能重放 → -ENOSYS ---- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_DGRAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23b socketpair(DGRAM) 建对（读降级）");
+    u_get(T_DATA_OFF, fds, 8u);
+    g_block_calls = 0;
+    (void)call(c, T_NR_READ, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 8UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T23b DGRAM 空阻塞读无重放端口回 -ENOSYS");
+    ck(g_block_calls == 0, "T23b DGRAM 降级时不睡");
+
+    /* ---- 7) STREAM 写：拷贝失败 done>0 短写 / done==0 -EFAULT ---- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23b socketpair(STREAM) 建对（写 EFAULT）");
+    u_get(T_DATA_OFF, fds, 8u);
+    for(i = 0u; i < 200u; i++) { g_user[T_STR_OFF + i] = (uint8)i; }
+    g_from_budget = 1;
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 200UL, 0UL);
+    g_from_budget = -1;
+    ck_ret(c, 128, "T23b STREAM 写第一块 128 后拷贝失败回已写 128（短写）");
+    g_from_budget = 0;
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 10UL, 0UL);
+    g_from_budget = -1;
+    ck_ret(c, -T_EFAULT, "T23b STREAM 一字节没写进拷贝失败回 -EFAULT");
+
+    /* ---- 8) STREAM 写：NONBLOCK 满缓冲 → -EAGAIN ---- */
+    fresh(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)(T_SOCK_STREAM | T_SOCK_NONBLOCK), 0UL,
+               u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23b socketpair(STREAM|NONBLOCK) 建对（写 EAGAIN）");
+    u_get(T_DATA_OFF, fds, 8u);
+    for(i = 0u; i < 256u; i++) { g_user[T_STR_OFF + i] = (uint8)0x41u; }
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 256UL, 0UL);
+    ck_ret(c, 256, "T23b STREAM NONBLOCK 写满 256");
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T23b STREAM NONBLOCK 满缓冲再写 -EAGAIN");
+
+    /* ---- 9) STREAM 写：满缓冲 + 未屏蔽信号 → -EINTR ---- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23b socketpair(STREAM) 建对（写 EINTR）");
+    u_get(T_DATA_OFF, fds, 8u);
+    for(i = 0u; i < 256u; i++) { g_user[T_STR_OFF + i] = (uint8)0x41u; }
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 256UL, 0UL);
+    ck_ret(c, 256, "T23b STREAM 写满 256（写 EINTR 前置）");
+    ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0,
+       "T23b STREAM 写侧给 SIGUSR1 装投递不到的处理函数");
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    g_block_calls = 0;
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EINTR, "T23b STREAM 满缓冲写遇未屏蔽信号 -EINTR");
+    ck(g_block_calls == 0, "T23b STREAM 写侧有信号要处理时不睡");
+    ck(sig_install_act(c, 10u, 1UL, 0UL, 0UL) == 0, "T23b STREAM 写侧 SIGUSR1 改 SIG_IGN 销账");
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+
+    /* ---- 10) STREAM 写：阻塞且端口不能重放 → 已写部分照实回（短写） ---- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23b socketpair(STREAM) 建对（写降级 done>0）");
+    u_get(T_DATA_OFF, fds, 8u);
+    for(i = 0u; i < 300u; i++) { g_user[T_STR_OFF + i] = (uint8)(i & 0xFFu); }
+    g_block_calls = 0;
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 300UL, 0UL);
+    ck_ret(c, 256, "T23b STREAM 300 字节写满 256 后无重放端口：回已写 256（短写）");
+    ck(g_block_calls == 0, "T23b 写降级时不睡");
+
+    /* ---- 11) STREAM 写：满缓冲 + 降级（done==0）→ -ENOSYS ---- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23b socketpair(STREAM) 建对（写降级 done==0）");
+    u_get(T_DATA_OFF, fds, 8u);
+    for(i = 0u; i < 256u; i++) { g_user[T_STR_OFF + i] = (uint8)0x41u; }
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 256UL, 0UL);
+    ck_ret(c, 256, "T23b STREAM 写满 256（写降级 done==0 前置）");
+    g_block_calls = 0;
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 1UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T23b STREAM 满缓冲写无重放端口回 -ENOSYS");
+    ck(g_block_calls == 0, "T23b 满缓冲写降级时不睡");
+
+    /* ---- 12) DGRAM 写：拷贝失败 -EFAULT ---- */
+    fresh(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_DGRAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23b socketpair(DGRAM) 建对（写 EFAULT）");
+    u_get(T_DATA_OFF, fds, 8u);
+    u_put_str(T_STR_OFF, "0123456789");
+    g_from_budget = 0;
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 10UL, 0UL);
+    g_from_budget = -1;
+    ck_ret(c, -T_EFAULT, "T23b DGRAM 写拷贝失败回 -EFAULT");
+
+    /* ---- 13) DGRAM 写：NONBLOCK 满队列 → -EAGAIN ---- */
+    fresh(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)(T_SOCK_DGRAM | T_SOCK_NONBLOCK), 0UL,
+               u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23b socketpair(DGRAM|NONBLOCK) 建对（写 EAGAIN）");
+    u_get(T_DATA_OFF, fds, 8u);
+    u_put_str(T_STR_OFF, "x");
+    for(i = 0u; i < 4u; i++)
+    {
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 1UL, 0UL);
+        ck_ret(c, 1, "T23b DGRAM NONBLOCK 写一条 1 字节报文");
+    }
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T23b DGRAM NONBLOCK 满队列再写 -EAGAIN");
+
+    /* ---- 14) DGRAM 写：满队列 + 未屏蔽信号 → -EINTR ---- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_DGRAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23b socketpair(DGRAM) 建对（写 EINTR）");
+    u_get(T_DATA_OFF, fds, 8u);
+    u_put_str(T_STR_OFF, "x");
+    for(i = 0u; i < 4u; i++)
+    {
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 1UL, 0UL);
+    }
+    ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0,
+       "T23b DGRAM 写侧给 SIGUSR1 装投递不到的处理函数");
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    g_block_calls = 0;
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EINTR, "T23b DGRAM 满队列写遇未屏蔽信号 -EINTR");
+    ck(g_block_calls == 0, "T23b DGRAM 写侧有信号要处理时不睡");
+    ck(sig_install_act(c, 10u, 1UL, 0UL, 0UL) == 0, "T23b DGRAM 写侧 SIGUSR1 改 SIG_IGN 销账");
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+
+    /* ---- 15) DGRAM 写：满队列 + 降级 → -ENOSYS ---- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_DGRAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23b socketpair(DGRAM) 建对（写降级）");
+    u_get(T_DATA_OFF, fds, 8u);
+    u_put_str(T_STR_OFF, "x");
+    for(i = 0u; i < 4u; i++)
+    {
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 1UL, 0UL);
+    }
+    g_block_calls = 0;
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 1UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T23b DGRAM 满队列写无重放端口回 -ENOSYS");
+    ck(g_block_calls == 0, "T23b DGRAM 写降级时不睡");
+
+    /* ---- 16) getsockname：地址写回拷贝失败（fam / addrlen 两处） ---- */
+    fresh(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23b socketpair(STREAM) 建对（地址写回 EFAULT）");
+    u_get(T_DATA_OFF, fds, 8u);
+    u_put32(T_TIME_OFF, 128u);
+    g_to_budget = 0;
+    (void)call(c, T_NR_GETSOCKNAME, (unsigned long)fds[0], u_ptr(T_DATA_OFF),
+               u_ptr(T_TIME_OFF), 0UL);
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT, "T23b getsockname 写地址拷贝失败回 -EFAULT");
+    u_put32(T_TIME_OFF, 128u);
+    g_to_budget = 1;
+    (void)call(c, T_NR_GETSOCKNAME, (unsigned long)fds[0], u_ptr(T_DATA_OFF),
+               u_ptr(T_TIME_OFF), 0UL);
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT, "T23b getsockname 写 addrlen 拷贝失败回 -EFAULT");
+
+    /* ---- 17) recvfrom：目的地址非空 → 回读到的字节数（地址写回为附赠） ---- */
+    fresh(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23b socketpair(STREAM) 建对（recvfrom 带地址）");
+    u_get(T_DATA_OFF, fds, 8u);
+    u_put_str(T_STR_OFF, "abc");
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 3UL, 0UL);
+    ck_ret(c, 3, "T23b STREAM 写 3 字节（recvfrom 前置）");
+    (void)call5(c, T_NR_RECVFROM, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 16UL,
+                0UL, u_ptr(T_TIME_OFF));
+    ck_ret(c, 3, "T23b recvfrom 带地址回 3 字节（lenp=0 不影响返回）");
+
+    /* ---- 18) getsockopt：val 拷贝失败 / lenp 拷贝失败 ---- */
+    fresh(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T23b socketpair(STREAM) 建对（getsockopt EFAULT）");
+    u_get(T_DATA_OFF, fds, 8u);
+    g_to_budget = 0;
+    (void)call(c, T_NR_GETSOCKOPT, (unsigned long)fds[0], (unsigned long)T_SOL_SOCKET,
+               (unsigned long)T_SO_TYPE, u_ptr(T_DATA_OFF));
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT, "T23b getsockopt 写值拷贝失败回 -EFAULT");
+    g_to_budget = 1;
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0], (unsigned long)T_SOL_SOCKET,
+                (unsigned long)T_SO_TYPE, u_ptr(T_DATA_OFF), u_ptr(T_TIME_OFF));
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT, "T23b getsockopt 写 lenp 拷贝失败回 -EFAULT");
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    /* ---- 19) pselect6 在 socketpair 端点上的就绪判据（STREAM / DGRAM） ----
+     * 只用来覆盖 lx_sp_rd_ready / lx_sp_wr_ready 的报文分支；这两条谓词只在
+     * 选择档编进来，放进同一档的守卫里，别的档不引用 call6。 */
+    {
+        uint32 spfd;
+
+        /* STREAM 读端空：不可读（走 STREAM 分支） */
+        fresh(c);
+        (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+                   (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+        ck_ret(c, 0, "T23b socketpair(STREAM) 建对（select 读就绪）");
+        u_get(T_DATA_OFF, fds, 8u);
+        spfd = (uint32)fds[1];
+        u_put32(T_DATA_OFF, (uint32)(1u << spfd));
+        u_put32(T_TIME_OFF, 0u);
+        u_put32(T_TIME_OFF + 4u, 0u);
+        u_put32(T_TIME_OFF + 8u, 0u);
+        u_put32(T_TIME_OFF + 12u, 0u);
+        (void)call6(c, T_NR_PSELECT6, (unsigned long)(spfd + 1u),
+                    u_ptr(T_DATA_OFF), 0UL, 0UL, u_ptr(T_TIME_OFF), 0UL);
+        ck_ret(c, 0, "T23b select 空 STREAM 读端不可读回 0");
+
+        /* DGRAM 读端空：不可读（走报文分支） */
+        fresh(c);
+        (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+                   (unsigned long)T_SOCK_DGRAM, 0UL, u_ptr(T_DATA_OFF));
+        ck_ret(c, 0, "T23b socketpair(DGRAM) 建对（select 读就绪）");
+        u_get(T_DATA_OFF, fds, 8u);
+        spfd = (uint32)fds[1];
+        u_put32(T_DATA_OFF, (uint32)(1u << spfd));
+        u_put32(T_TIME_OFF, 0u);
+        u_put32(T_TIME_OFF + 4u, 0u);
+        u_put32(T_TIME_OFF + 8u, 0u);
+        u_put32(T_TIME_OFF + 12u, 0u);
+        (void)call6(c, T_NR_PSELECT6, (unsigned long)(spfd + 1u),
+                    u_ptr(T_DATA_OFF), 0UL, 0UL, u_ptr(T_TIME_OFF), 0UL);
+        ck_ret(c, 0, "T23b select 空 DGRAM 读端不可读回 0");
+
+        /* DGRAM 写端：队列不满可写（走报文写分支） */
+        spfd = (uint32)fds[0];
+        u_put32(T_DATA_OFF, 0u);
+        u_put32(T_DATA_OFF + 0x100u, (uint32)(1u << spfd));
+        u_put32(T_TIME_OFF, 0u);
+        u_put32(T_TIME_OFF + 4u, 0u);
+        u_put32(T_TIME_OFF + 8u, 0u);
+        u_put32(T_TIME_OFF + 12u, 0u);
+        (void)call6(c, T_NR_PSELECT6, (unsigned long)(spfd + 1u),
+                    0UL, u_ptr(T_DATA_OFF + 0x100u), 0UL, u_ptr(T_TIME_OFF), 0UL);
+        ck_ret(c, 1, "T23b select DGRAM 写端可写回 1");
+    }
+#endif /* ARKRTOS_USE_LINUX_SELECT == 1 */
+
+    arkrtos_current_task_id = 7;
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 /* 两档各一个读数：asm-generic 档读 "LINUX-ABI HOST OK"，ARM 档读
@@ -22183,6 +22853,8 @@ int main(void)
     t_t5(&c);
     t_t6(&c);
     t_t6b(&c);
+    t_t23(&c);
+    t_t23b(&c);
     t_t7(&c);
 #if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
     t_t8(&c);

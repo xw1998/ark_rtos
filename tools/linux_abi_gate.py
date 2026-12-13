@@ -194,6 +194,15 @@ EXPECT_DUP_CHECKS = 56
 # （正常提交、没被误中止、提交后 rseq_cs 被清）；注册契约与注销三条
 # （len != 32、flags != 0、NULL 注销）= 16 条。
 EXPECT_RSEQ_CHECKS = 16
+# socketpair 端点夹具（linux_dup.c 第 7 组）的 check 条数：SEQPACKET 报文边界
+# （两条不粘连）/ DGRAM 截断回 want、MSG_TRUNC 回整条、MSG_PEEK 不消费 /
+# 零长报文 / DGRAM 对端关 -ECONNREFUSED / SEQPACKET 对端关读 0 写 -EPIPE /
+# STREAM sendto/recvfrom + MSG_DONTWAIT / getsockname/getpeername（AF_UNIX 空
+# 地址 sa_family=1、addrlen=2）/ shutdown SHUT_WR（对端读 EOF、本端 NOSIGNAL
+# 写 -EPIPE、how=3 -EINVAL）/ getsockopt SO_TYPE/SO_DOMAIN/SO_ERROR/未知与
+# setsockopt -ENOPROTOOPT / 非端点 fd 的 -ENOTSOCK = 38 条。与 [dup] 共用一个
+# 夹具（同一次执行流、共 s_fail 与退出码 56）。
+EXPECT_SPAIR_CHECKS = 38
 
 FAILS = []
 PASSES = []
@@ -614,6 +623,8 @@ def judge(text):
         r"^\[dup\] finished after \d+ ms, exit code 56$", s) is not None)
     rseq_fail = count(lambda s: s.startswith("[rseq] ") and "FAIL" in s)
     rseq_ok = count(lambda s: s.startswith("[rseq] ") and s.rstrip().endswith(" ok"))
+    spair_fail = count(lambda s: s.startswith("[spair] ") and "FAIL" in s)
+    spair_ok = count(lambda s: s.startswith("[spair] ") and s.rstrip().endswith(" ok"))
     rseq_pass = count(lambda s: s.startswith("[rseq] PASS: getcpu both outputs zero"))
     rseq_exit = count(lambda s: re.search(
         r"^\[rseq\] finished after \d+ ms, exit code 57$", s) is not None)
@@ -664,6 +675,12 @@ def judge(text):
     if dup_exit != 1:
         problems.append("缺 `[dup] finished after <ms>, exit code 56`（dup 夹具没跑到底）")
 
+    # socketpair 端点那一块（与 dup 同夹具）：38 条 check，一条 FAIL 都不许。
+    if spair_fail != 0:
+        problems.append("socketpair 端点夹具里有 %d 条 FAIL" % spair_fail)
+    if spair_ok != EXPECT_SPAIR_CHECKS:
+        problems.append("[spair] check 通过条数 %d != %d" % (spair_ok, EXPECT_SPAIR_CHECKS))
+
     # rseq/getcpu 那一块：16 条 check 一条 FAIL 都不许，PASS 行与退出码 57。
     if rseq_werr != 1:
         problems.append("缺 `[rseq] write /mnt/ram/linux_rseq rc=0`（rseq 夹具没送进去）")
@@ -706,9 +723,9 @@ def judge(text):
         for p in problems:
             notes.append(p)
         return False, notes
-    return True, ["%d 条 check 全 ok、PASS 行与 exit code 7 都在，管道 %d 条、信号 %d 条、dup %d 条、rseq %d 条 check 全 ok（退出码 55 / 138 / 56 / 57），旁路演示未受影响"
+    return True, ["%d 条 check 全 ok、PASS 行与 exit code 7 都在，管道 %d 条、信号 %d 条、dup %d 条、rseq %d 条、socketpair 端点 %d 条 check 全 ok（退出码 55 / 138 / 56 / 57 / 56），旁路演示未受影响"
                   % (EXPECT_CHECKS, EXPECT_PIPE_CHECKS, EXPECT_SIG_CHECKS,
-                     EXPECT_DUP_CHECKS, EXPECT_RSEQ_CHECKS)]
+                     EXPECT_DUP_CHECKS, EXPECT_RSEQ_CHECKS, EXPECT_SPAIR_CHECKS)]
 
 
 def should_retry(problems):
@@ -760,6 +777,11 @@ def self_check(good_text):
             "[rseq] rseq(NULL) deregisters = 0 ok\n[rseq] bogus = 1 FAIL"),
         "少一条 rseq check": lambda s: s.replace(
             "[rseq] getcpu node = 0 ok\n", ""),
+        "插一条 spair FAIL": lambda s: s.replace(
+            "[spair] socketpair(SEQPACKET) rc = 0 ok",
+            "[spair] socketpair(SEQPACKET) rc = 0 ok\n[spair] bogus = 1 FAIL"),
+        "少一条 spair check": lambda s: s.replace(
+            "[spair] getsockname pipe -ENOTSOCK = -88 ok\n", ""),
     }
     missed = []
     for name, fn in mutations.items():
@@ -835,7 +857,7 @@ def main(argv):
                            "%d 种坏法（Linux 块缺 PASS / 错退出码 / 多 FAIL / 少 check，"
                            "管道与信号块各去 PASS 行 / 各改退出码，dup 块去 PASS / "
                            "改退出码 / 插 FAIL / 少 check，rseq 块去 PASS / 改退出码 / "
-                           "插 FAIL / 少 check）全被判红" % 16)
+                           "插 FAIL / 少 check，spair 块插 FAIL / 少 check）全被判红" % 18)
                 else:
                     bad("qemu-readout", "；".join(notes))
                     bad("parser-selfcheck", "读数没过，自检无从谈起")

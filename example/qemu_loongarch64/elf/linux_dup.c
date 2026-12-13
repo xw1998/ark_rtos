@@ -55,6 +55,38 @@
 #define LX_F_DUPFD_CLOEXEC  1030
 #define LX_FD_CLOEXEC       1
 
+/* T23：socketpair 端点语义用到的号与常量 */
+#define LX_SOCKETPAIR       199
+#define LX_GETSOCKNAME      204
+#define LX_GETPEERNAME      205
+#define LX_SENDTO           206
+#define LX_RECVFROM         207
+#define LX_SETSOCKOPT       208
+#define LX_GETSOCKOPT       209
+#define LX_SHUTDOWN         210
+
+#define LX_AF_UNIX          1
+#define LX_SOCK_STREAM      1
+#define LX_SOCK_DGRAM       2
+#define LX_SOCK_SEQPACKET   5
+#define LX_SOCK_NONBLOCK    0x800
+
+#define LX_SOL_SOCKET       1
+#define LX_SO_TYPE          3
+#define LX_SO_DOMAIN        39
+#define LX_MSG_PEEK         0x2
+#define LX_MSG_TRUNC        0x20
+#define LX_MSG_DONTWAIT     0x40
+#define LX_MSG_NOSIGNAL     0x4000
+#define LX_SHUT_RD          0
+#define LX_SHUT_WR          1
+#define LX_SHUT_RDWR        2
+
+#define LX_EPIPE            32
+#define LX_ECONNREFUSED     111
+#define LX_ENOTSOCK         88
+#define LX_ENOPROTOOPT      92
+
 typedef long lx_long;
 
 /* ------------------------------------------------------------------
@@ -92,6 +124,56 @@ static lx_long lx3(lx_long n, lx_long a0v, lx_long a1v, lx_long a2v)
     __asm__ volatile("syscall 0"
                      : "+r"(r_a0)
                      : "r"(r_a1), "r"(r_a2), "r"(r_a7)
+                     : "memory");
+    return r_a0;
+}
+
+static lx_long lx4(lx_long n, lx_long a0v, lx_long a1v, lx_long a2v, lx_long a3v)
+{
+    register lx_long r_a0 __asm__("a0") = a0v;
+    register lx_long r_a1 __asm__("a1") = a1v;
+    register lx_long r_a2 __asm__("a2") = a2v;
+    register lx_long r_a3 __asm__("a3") = a3v;
+    register lx_long r_a7 __asm__("a7") = n;
+
+    __asm__ volatile("syscall 0"
+                     : "+r"(r_a0)
+                     : "r"(r_a1), "r"(r_a2), "r"(r_a3), "r"(r_a7)
+                     : "memory");
+    return r_a0;
+}
+
+static lx_long lx5(lx_long n, lx_long a0v, lx_long a1v, lx_long a2v, lx_long a3v,
+                   lx_long a4v)
+{
+    register lx_long r_a0 __asm__("a0") = a0v;
+    register lx_long r_a1 __asm__("a1") = a1v;
+    register lx_long r_a2 __asm__("a2") = a2v;
+    register lx_long r_a3 __asm__("a3") = a3v;
+    register lx_long r_a4 __asm__("a4") = a4v;
+    register lx_long r_a7 __asm__("a7") = n;
+
+    __asm__ volatile("syscall 0"
+                     : "+r"(r_a0)
+                     : "r"(r_a1), "r"(r_a2), "r"(r_a3), "r"(r_a4), "r"(r_a7)
+                     : "memory");
+    return r_a0;
+}
+
+static lx_long lx6(lx_long n, lx_long a0v, lx_long a1v, lx_long a2v, lx_long a3v,
+                   lx_long a4v, lx_long a5v)
+{
+    register lx_long r_a0 __asm__("a0") = a0v;
+    register lx_long r_a1 __asm__("a1") = a1v;
+    register lx_long r_a2 __asm__("a2") = a2v;
+    register lx_long r_a3 __asm__("a3") = a3v;
+    register lx_long r_a4 __asm__("a4") = a4v;
+    register lx_long r_a5 __asm__("a5") = a5v;
+    register lx_long r_a7 __asm__("a7") = n;
+
+    __asm__ volatile("syscall 0"
+                     : "+r"(r_a0)
+                     : "r"(r_a1), "r"(r_a2), "r"(r_a3), "r"(r_a4), "r"(r_a5), "r"(r_a7)
                      : "memory");
     return r_a0;
 }
@@ -178,6 +260,25 @@ static void check(const char *name, lx_long got, lx_long want)
     }
 }
 
+static void spair_check(const char *name, lx_long got, lx_long want)
+{
+    out("[spair] ");
+    out(name);
+    out(" = ");
+    out_num(got);
+    if (got != want)
+    {
+        out(" FAIL (want ");
+        out_num(want);
+        out(")\n");
+        s_fail++;
+    }
+    else
+    {
+        out(" ok\n");
+    }
+}
+
 static lx_long match(const char *a, const char *b, lx_long n)
 {
     lx_long i;
@@ -196,6 +297,8 @@ static lx_long match(const char *a, const char *b, lx_long n)
  * 静态数据
  * ------------------------------------------------------------------ */
 static char s_buf[64];
+static char s_ss[80];
+static long s_sv[4];
 
 /* ------------------------------------------------------------------
  * 入口
@@ -366,6 +469,117 @@ void linux_main(unsigned long sp)
     check("close the writer", rc, 0);
     rc = lx1(LX_CLOSE, fds[0]);
     check("close the reader", rc, 0);
+
+    /* ------------------ 第 7 组：socketpair 端点语义（T23） ------------------ */
+    {
+        int sp[2];
+
+        /* SEQPACKET：两条报文不粘连，整条边界保留 */
+        rc = lx4(LX_SOCKETPAIR, LX_AF_UNIX, LX_SOCK_SEQPACKET | LX_SOCK_NONBLOCK, 0,
+                 (lx_long)(unsigned long)sp);
+        spair_check("socketpair(SEQPACKET) rc", rc, 0);
+        s_ss[0] = 'A'; s_ss[1] = 'B'; s_ss[2] = 'C'; s_ss[3] = 'D';
+        rc = lx3(LX_WRITE, sp[0], (lx_long)(unsigned long)s_ss, 4);
+        spair_check("seqpkt write msg1 4", rc, 4);
+        s_ss[0] = 'E'; s_ss[1] = 'F';
+        rc = lx3(LX_WRITE, sp[0], (lx_long)(unsigned long)s_ss, 2);
+        spair_check("seqpkt write msg2 2", rc, 2);
+        rc = lx3(LX_READ, sp[1], (lx_long)(unsigned long)s_ss, 8);
+        spair_check("seqpkt read msg1 4", rc, 4);
+        spair_check("seqpkt msg1 byte0 A", (s_ss[0] == 'A') ? 1 : 0, 1);
+        rc = lx3(LX_READ, sp[1], (lx_long)(unsigned long)s_ss, 8);
+        spair_check("seqpkt read msg2 2", rc, 2);
+        spair_check("seqpkt msg2 byte0 E", (s_ss[0] == 'E') ? 1 : 0, 1);
+        rc = lx3(LX_READ, sp[1], (lx_long)(unsigned long)s_ss, 8);
+        spair_check("seqpkt empty read -EAGAIN", rc, -LX_EAGAIN);
+        (void)lx1(LX_CLOSE, sp[0]);
+        (void)lx1(LX_CLOSE, sp[1]);
+
+        /* DGRAM：截断回 want、MSG_TRUNC 回整条、MSG_PEEK 不消费 */
+        rc = lx4(LX_SOCKETPAIR, LX_AF_UNIX, LX_SOCK_DGRAM | LX_SOCK_NONBLOCK, 0,
+                 (lx_long)(unsigned long)sp);
+        spair_check("socketpair(DGRAM) rc", rc, 0);
+        for (i = 0; i < 10; i++) { s_ss[i] = (char)i; }
+        rc = lx3(LX_WRITE, sp[0], (lx_long)(unsigned long)s_ss, 10);
+        spair_check("dgram write 10", rc, 10);
+        rc = lx3(LX_READ, sp[1], (lx_long)(unsigned long)s_ss, 4);
+        spair_check("dgram read want4 -> 4", rc, 4);
+        rc = lx3(LX_READ, sp[1], (lx_long)(unsigned long)s_ss, 4);
+        spair_check("dgram truncated msg gone -EAGAIN", rc, -LX_EAGAIN);
+        rc = lx3(LX_WRITE, sp[0], (lx_long)(unsigned long)s_ss, 10);
+        spair_check("dgram re-write 10", rc, 10);
+        rc = lx6(LX_RECVFROM, sp[1], (lx_long)(unsigned long)s_ss, 4, LX_MSG_TRUNC, 0, 0);
+        spair_check("recvfrom MSG_TRUNC -> 10", rc, 10);
+        rc = lx3(LX_WRITE, sp[0], (lx_long)(unsigned long)s_ss, 10);
+        spair_check("dgram write for peek 10", rc, 10);
+        rc = lx6(LX_RECVFROM, sp[1], (lx_long)(unsigned long)s_ss, 16, LX_MSG_PEEK, 0, 0);
+        spair_check("recvfrom MSG_PEEK -> 10", rc, 10);
+        rc = lx6(LX_RECVFROM, sp[1], (lx_long)(unsigned long)s_ss, 16, 0, 0, 0);
+        spair_check("recvfrom after peek -> 10", rc, 10);
+        rc = lx6(LX_RECVFROM, sp[1], (lx_long)(unsigned long)s_ss, 16, 0, 0, 0);
+        spair_check("recvfrom drained -EAGAIN", rc, -LX_EAGAIN);
+        (void)lx1(LX_CLOSE, sp[0]);
+        (void)lx1(LX_CLOSE, sp[1]);
+
+        /* STREAM：地址 / sendto / recvfrom / shutdown */
+        rc = lx4(LX_SOCKETPAIR, LX_AF_UNIX, LX_SOCK_STREAM, 0,
+                 (lx_long)(unsigned long)sp);
+        spair_check("socketpair(STREAM) rc", rc, 0);
+        s_sv[0] = 0;
+        rc = lx3(LX_GETSOCKNAME, sp[0], (lx_long)(unsigned long)s_ss,
+                 (lx_long)(unsigned long)&s_sv[0]);
+        spair_check("getsockname rc", rc, 0);
+        spair_check("getsockname sa_family AF_UNIX", (lx_long)((unsigned char)s_ss[0]), 1);
+        spair_check("getsockname addrlen 2", s_sv[0], 2);
+        rc = lx3(LX_GETPEERNAME, sp[0], (lx_long)(unsigned long)s_ss,
+                 (lx_long)(unsigned long)&s_sv[0]);
+        spair_check("getpeername rc", rc, 0);
+        s_ss[0] = 'a'; s_ss[1] = 'b'; s_ss[2] = 'c';
+        rc = lx6(LX_SENDTO, sp[0], (lx_long)(unsigned long)s_ss, 3, 0, 0, 0);
+        spair_check("sendto 3", rc, 3);
+        rc = lx6(LX_RECVFROM, sp[1], (lx_long)(unsigned long)s_ss, 16, 0, 0, 0);
+        spair_check("recvfrom 3", rc, 3);
+        rc = lx6(LX_RECVFROM, sp[1], (lx_long)(unsigned long)s_ss, 16, LX_MSG_DONTWAIT, 0, 0);
+        spair_check("empty recvfrom MSG_DONTWAIT -EAGAIN", rc, -LX_EAGAIN);
+        rc = lx2(LX_SHUTDOWN, sp[0], LX_SHUT_WR);
+        spair_check("shutdown A SHUT_WR rc", rc, 0);
+        rc = lx3(LX_READ, sp[1], (lx_long)(unsigned long)s_ss, 8);
+        spair_check("SHUT_WR peer read EOF 0", rc, 0);
+        rc = lx6(LX_SENDTO, sp[0], (lx_long)(unsigned long)s_ss, 3, LX_MSG_NOSIGNAL, 0, 0);
+        spair_check("SHUT_WR sendto(MSG_NOSIGNAL) -EPIPE", rc, -LX_EPIPE);
+        rc = lx2(LX_SHUTDOWN, sp[0], 3);
+        spair_check("shutdown how=3 -EINVAL", rc, -LX_EINVAL);
+        (void)lx1(LX_CLOSE, sp[0]);
+        (void)lx1(LX_CLOSE, sp[1]);
+
+        /* getsockopt / setsockopt */
+        rc = lx4(LX_SOCKETPAIR, LX_AF_UNIX, LX_SOCK_STREAM, 0,
+                 (lx_long)(unsigned long)sp);
+        spair_check("socketpair(STREAM) rc(opt)", rc, 0);
+        s_sv[0] = 0; s_sv[1] = 0;
+        rc = lx5(LX_GETSOCKOPT, sp[0], LX_SOL_SOCKET, LX_SO_TYPE,
+                 (lx_long)(unsigned long)&s_sv[0], (lx_long)(unsigned long)&s_sv[1]);
+        spair_check("getsockopt SO_TYPE rc", rc, 0);
+        spair_check("SO_TYPE STREAM=1", s_sv[0], 1);
+        spair_check("SO_TYPE out len=4", s_sv[1], 4);
+        rc = lx5(LX_GETSOCKOPT, sp[0], LX_SOL_SOCKET, 99,
+                 (lx_long)(unsigned long)&s_sv[0], 0);
+        spair_check("getsockopt unknown -ENOPROTOOPT", rc, -LX_ENOPROTOOPT);
+        rc = lx5(LX_SETSOCKOPT, sp[0], LX_SOL_SOCKET, LX_SO_TYPE,
+                 (lx_long)(unsigned long)&s_sv[0], 0);
+        spair_check("setsockopt -ENOPROTOOPT", rc, -LX_ENOPROTOOPT);
+        (void)lx1(LX_CLOSE, sp[0]);
+        (void)lx1(LX_CLOSE, sp[1]);
+
+        /* 非 socketpair fd：管道上 getsockname 回 -ENOTSOCK */
+        rc = lx2(LX_PIPE2, (lx_long)(unsigned long)sp, 0);
+        spair_check("pipe2 for ENOTSOCK rc", rc, 0);
+        rc = lx3(LX_GETSOCKNAME, sp[0], (lx_long)(unsigned long)s_ss,
+                 (lx_long)(unsigned long)&s_sv[0]);
+        spair_check("getsockname pipe -ENOTSOCK", rc, -LX_ENOTSOCK);
+        (void)lx1(LX_CLOSE, sp[0]);
+        (void)lx1(LX_CLOSE, sp[1]);
+    }
 
     if (s_fail == 0)
     {
