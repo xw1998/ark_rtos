@@ -29954,6 +29954,7 @@ static int32 lx_bpf_map_delete(const uint8 *a, uint32 size)
     int32  mi;
     lx_bpf_map_t *m;
     uint8  k[LX_BPF_KEY_MAX];
+    unsigned long ukey;
     uint32 idx;
 
     if(size < 24u)
@@ -29970,11 +29971,12 @@ static int32 lx_bpf_map_delete(const uint8 *a, uint32 size)
     {
         return -LX_EINVAL;                  /* 内核：array 不能删元素 */
     }
-    if(lx_bpf_uptr(a, 8u) == 0ul)
+    ukey = lx_bpf_uptr(a, 8u);
+    if(ukey == 0ul)
     {
         return -LX_EFAULT;
     }
-    if(arkrtos_copy_from_user(k, (const void *)lx_bpf_uptr(a, 8u),
+    if(arkrtos_copy_from_user(k, (const void *)ukey,
                               (uint32)m->key_size) != 0)
     {
         return -LX_EFAULT;

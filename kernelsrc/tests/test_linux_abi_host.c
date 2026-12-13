@@ -12752,8 +12752,8 @@ static void t_t25(t_ctx *c)
     /* 满表：插 3 个键，第 4 个 -E2BIG */
     for(i = 0; i < 4; i++)
     {
-        u_put32(T25_KEY, (uint32)(0x30u + i));
-        u_put32(T25_VAL, (uint32)(0xC0u + i));
+        u_put32(T25_KEY, 0x30u + (uint32)i);
+        u_put32(T25_VAL, 0xC0u + (uint32)i);
         t25_zero(T25_ATTR, 128u);
         t25_au32(0u, (uint32)hfd);
         t25_aptr(8u, u_ptr(T25_KEY));
@@ -12811,7 +12811,7 @@ static void t_t25(t_ctx *c)
     ck(hfd >= 3, "T25 遍历用 HASH map");
     for(i = 0; i < 3; i++)
     {
-        u_put32(T25_KEY, (uint32)(0x50u + i));
+        u_put32(T25_KEY, 0x50u + (uint32)i);
         u_put32(T25_VAL, (uint32)i);
         t25_zero(T25_ATTR, 128u);
         t25_au32(0u, (uint32)hfd);
