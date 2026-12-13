@@ -82,6 +82,35 @@
 #define LX_SHUT_WR          1
 #define LX_SHUT_RDWR        2
 
+/* T24：seccomp(277) 过滤器用到的号与常量 */
+#define LX_SECCOMP          277
+#define LX_GETPID           172
+#define LX_GETPPID          173
+#define LX_GETUID           174
+
+#define LX_SEC_STRICT       0
+#define LX_SEC_FILTER       1
+#define LX_SEC_ACTION_AVAIL 2
+#define LX_SEC_NOTIF_SIZES  3
+
+#define LX_SEC_ERRNO        0x00050000
+#define LX_SEC_ALLOW        0x7fff0000
+
+#define LX_BPF_LD           0x00
+#define LX_BPF_LDX          0x01
+#define LX_BPF_ST           0x02
+#define LX_BPF_ALU          0x04
+#define LX_BPF_JMP          0x05
+#define LX_BPF_RET          0x06
+#define LX_BPF_MISC         0x07
+#define LX_BPF_W            0x00
+#define LX_BPF_ABS          0x20
+#define LX_BPF_JEQ          0x10
+#define LX_BPF_K            0x00
+
+#define LX_EFAULT           14
+#define LX_EOPNOTSUPP       95
+
 #define LX_EPIPE            32
 #define LX_ECONNREFUSED     111
 #define LX_ENOTSOCK         88
@@ -279,6 +308,63 @@ static void spair_check(const char *name, lx_long got, lx_long want)
     }
 }
 
+static void sec_check(const char *name, lx_long got, lx_long want)
+{
+    out("[sec] ");
+    out(name);
+    out(" = ");
+    out_num(got);
+    if (got != want)
+    {
+        out(" FAIL (want ");
+        out_num(want);
+        out(")\n");
+        s_fail++;
+    }
+    else
+    {
+        out(" ok\n");
+    }
+}
+
+/* struct sock_filter 是 8 字节：code(u16) / jt(u8) / jf(u8) / k(u32)，小端。 */
+static void sec_insn(char *p, int idx, unsigned int code, unsigned char jt,
+                     unsigned char jf, unsigned int k)
+{
+    char *q = p + (idx * 8);
+
+    q[0] = (char)(code & 0xFFu);
+    q[1] = (char)((code >> 8) & 0xFFu);
+    q[2] = (char)jt;
+    q[3] = (char)jf;
+    q[4] = (char)(k & 0xFFu);
+    q[5] = (char)((k >> 8) & 0xFFu);
+    q[6] = (char)((k >> 16) & 0xFFu);
+    q[7] = (char)((k >> 24) & 0xFFu);
+}
+
+/* struct sock_fprog（LP64）：len(u16) 在偏移 0，指针在偏移 8（中间是 padding）。 */
+static void sec_fprog(char *f, unsigned int len, char *prog)
+{
+    unsigned long pv = (unsigned long)prog;
+    int i;
+
+    for (i = 0; i < 16; i++)
+    {
+        f[i] = 0;
+    }
+    f[0] = (char)(len & 0xFFu);
+    f[1] = (char)((len >> 8) & 0xFFu);
+    f[8] = (char)(pv & 0xFFu);
+    f[9] = (char)((pv >> 8) & 0xFFu);
+    f[10] = (char)((pv >> 16) & 0xFFu);
+    f[11] = (char)((pv >> 24) & 0xFFu);
+    f[12] = (char)((pv >> 32) & 0xFFu);
+    f[13] = (char)((pv >> 40) & 0xFFu);
+    f[14] = (char)((pv >> 48) & 0xFFu);
+    f[15] = (char)((pv >> 56) & 0xFFu);
+}
+
 static lx_long match(const char *a, const char *b, lx_long n)
 {
     lx_long i;
@@ -299,6 +385,9 @@ static lx_long match(const char *a, const char *b, lx_long n)
 static char s_buf[64];
 static char s_ss[80];
 static long s_sv[4];
+static char s_sec_prog[4 * 8];
+static char s_sec_prog2[4 * 8];
+static char s_sec_fprog[16];
 
 /* ------------------------------------------------------------------
  * 入口
@@ -579,6 +668,77 @@ void linux_main(unsigned long sp)
         spair_check("getsockname pipe -ENOTSOCK", rc, -LX_ENOTSOCK);
         (void)lx1(LX_CLOSE, sp[0]);
         (void)lx1(LX_CLOSE, sp[1]);
+    }
+
+    /* ------------------- 第 8 组：seccomp(277) 过滤器（T24） -------------------
+     * 装一只「getpid → errno 123」的 BPF 滤镜，用**真 syscall** 验证：
+     *   1) GET_ACTION_AVAIL / GET_NOTIF_SIZES 两个查询面；
+     *   2) 滤镜真的改了 getpid 的返回值，别的号（getuid）不受影响；
+     *   3) 叠第二只滤镜（getppid → errno 124）后，先装的那只仍然生效；
+     *   4) 失败面：len=0 / fprog=NULL / STRICT 带 flags / 未知 op。
+     * 边界：本层只拦 Linux ABI 入口，Ark 号不经过这里、不叫沙箱（docs §3.2）。 */
+    {
+        unsigned int avail;
+        unsigned short sz[3];
+
+        avail = LX_SEC_ERRNO;
+        rc = lx4(LX_SECCOMP, LX_SEC_ACTION_AVAIL, 0,
+                 (lx_long)(unsigned long)&avail, 0);
+        sec_check("GET_ACTION_AVAIL(ERRNO)", rc, 0);
+        avail = 0x00070000u;
+        rc = lx4(LX_SECCOMP, LX_SEC_ACTION_AVAIL, 0,
+                 (lx_long)(unsigned long)&avail, 0);
+        sec_check("GET_ACTION_AVAIL(unknown) -EOPNOTSUPP", rc, -LX_EOPNOTSUPP);
+
+        sz[0] = 0; sz[1] = 0; sz[2] = 0;
+        rc = lx4(LX_SECCOMP, LX_SEC_NOTIF_SIZES, 0,
+                 (lx_long)(unsigned long)sz, 0);
+        sec_check("GET_NOTIF_SIZES rc", rc, 0);
+        sec_check("notif size 80", (lx_long)sz[0], 80);
+        sec_check("resp size 24", (lx_long)sz[1], 24);
+        sec_check("data size 64", (lx_long)sz[2], 64);
+
+        /* 滤镜 1：A = syscall nr；nr == getpid → errno 123，否则放行 */
+        sec_insn(s_sec_prog, 0, LX_BPF_LD | LX_BPF_W | LX_BPF_ABS, 0, 0, 0);
+        sec_insn(s_sec_prog, 1, LX_BPF_JMP | LX_BPF_JEQ | LX_BPF_K, 0, 1,
+                 LX_GETPID);
+        sec_insn(s_sec_prog, 2, LX_BPF_RET | LX_BPF_K, 0, 0, LX_SEC_ERRNO | 123u);
+        sec_insn(s_sec_prog, 3, LX_BPF_RET | LX_BPF_K, 0, 0, LX_SEC_ALLOW);
+        sec_fprog(s_sec_fprog, 4, s_sec_prog);
+        rc = lx4(LX_SECCOMP, LX_SEC_FILTER, 0,
+                 (lx_long)(unsigned long)s_sec_fprog, 0);
+        sec_check("FILTER(getpid->errno123) rc", rc, 0);
+        rc = lx1(LX_GETPID, 0);
+        sec_check("getpid filtered -> -123", rc, -123);
+        rc = lx1(LX_GETUID, 0);
+        sec_check("getuid passes -> 0", rc, 0);
+
+        /* 滤镜 2：getppid → errno 124；先装的那只仍然生效 */
+        sec_insn(s_sec_prog2, 0, LX_BPF_LD | LX_BPF_W | LX_BPF_ABS, 0, 0, 0);
+        sec_insn(s_sec_prog2, 1, LX_BPF_JMP | LX_BPF_JEQ | LX_BPF_K, 0, 1,
+                 LX_GETPPID);
+        sec_insn(s_sec_prog2, 2, LX_BPF_RET | LX_BPF_K, 0, 0, LX_SEC_ERRNO | 124u);
+        sec_insn(s_sec_prog2, 3, LX_BPF_RET | LX_BPF_K, 0, 0, LX_SEC_ALLOW);
+        sec_fprog(s_sec_fprog, 4, s_sec_prog2);
+        rc = lx4(LX_SECCOMP, LX_SEC_FILTER, 0,
+                 (lx_long)(unsigned long)s_sec_fprog, 0);
+        sec_check("FILTER(getppid->errno124) rc", rc, 0);
+        rc = lx1(LX_GETPPID, 0);
+        sec_check("getppid filtered -> -124", rc, -124);
+        rc = lx1(LX_GETPID, 0);
+        sec_check("getpid still -123 after 2nd filter", rc, -123);
+
+        /* 失败面 */
+        sec_fprog(s_sec_fprog, 0, s_sec_prog);
+        rc = lx4(LX_SECCOMP, LX_SEC_FILTER, 0,
+                 (lx_long)(unsigned long)s_sec_fprog, 0);
+        sec_check("FILTER len=0 -EINVAL", rc, -LX_EINVAL);
+        rc = lx4(LX_SECCOMP, LX_SEC_FILTER, 0, 0, 0);
+        sec_check("FILTER fprog=NULL -EFAULT", rc, -LX_EFAULT);
+        rc = lx4(LX_SECCOMP, LX_SEC_STRICT, 1, 0, 0);
+        sec_check("STRICT with flags -EINVAL", rc, -LX_EINVAL);
+        rc = lx4(LX_SECCOMP, 9, 0, 0, 0);
+        sec_check("unknown op -EINVAL", rc, -LX_EINVAL);
     }
 
     if (s_fail == 0)

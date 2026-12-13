@@ -1779,6 +1779,116 @@ typedef struct
     uint32 interval_ms;
 } lx_ptimer_t;
 
+/* ------------------------------------------------ T24：seccomp（277，2026-12-13）
+ * 过滤器装在内核常驻池里，在 Linux ABI 的**唯一入口**（arkrtos_linux_abi_try）
+ * 求值，于是每一个走 Linux ABI 的系统调用都先过这一关。诚实的边界（docs §3.2）：
+ *   - 只管 Linux ABI 这一条入口；Ark 号表入口不经过这里，装了过滤器也拦不住
+ *     从 Ark 入口进来的调用 —— 所以这里不叫「沙箱」，只说「Linux ABI 过滤器」；
+ *   - 指令池是内核常驻静态表（LX_SEC_POOL_INSNS 条），每个滤镜上限
+ *     LX_SEC_MAX_INSNS 条（内核是 4096，这里小一档，超出如实 -EINVAL）；
+ *   - 滤镜随 fork 继承、随 execve 保留（与 Linux 同），reset / 换镜像作废；
+ *   - NEW_LISTENER / SPEC_ALLOW / LOG 三个 flag 需要的能力或监听器本层没有，
+ *     分别如实 -EINVAL / -EACCES / -EACCES；
+ *   - RET_TRACE 无 tracer → -ENOSYS，RET_USER_NOTIF 无监听器 → 放行（都是
+ *     Linux 在自己没有 tracer/listener 时的答复），RET_TRAP 投 SIGSYS 并让本次
+ *     调用返回 -ENOSYS；
+ *   - seccomp_data.instruction_pointer 如实填 0（本层拿不到用户 PC），只用
+ *     nr / arch / args 的过滤器不受影响。 */
+#define LX_SEC_MODE_OFF             (0u)
+#define LX_SEC_MODE_STRICT          (1u)
+#define LX_SEC_MODE_FILTER          (2u)
+
+#define LX_SECCOMP_SET_MODE_STRICT      (0u)
+#define LX_SECCOMP_SET_MODE_FILTER      (1u)
+#define LX_SECCOMP_GET_ACTION_AVAIL     (2u)
+#define LX_SECCOMP_GET_NOTIF_SIZES      (3u)
+
+#define LX_SECCOMP_FLAG_TSYNC           (1u << 0)
+#define LX_SECCOMP_FLAG_LOG             (1u << 1)
+#define LX_SECCOMP_FLAG_SPEC_ALLOW      (1u << 2)
+#define LX_SECCOMP_FLAG_NEW_LISTENER    (1u << 3)
+#define LX_SECCOMP_FLAG_TSYNC_ESRCH     (1u << 4)
+#define LX_SECCOMP_FLAG_WAIT_KILLABLE   (1u << 5)
+
+#define LX_SECCOMP_RET_KILL_THREAD      (0x00000000u)
+#define LX_SECCOMP_RET_KILL_PROCESS     (0x80000000u)
+#define LX_SECCOMP_RET_TRAP             (0x00030000u)
+#define LX_SECCOMP_RET_ERRNO            (0x00050000u)
+#define LX_SECCOMP_RET_USER_NOTIF       (0x7FC00000u)
+#define LX_SECCOMP_RET_TRACE            (0x7FF00000u)
+#define LX_SECCOMP_RET_LOG              (0x7FFC0000u)
+#define LX_SECCOMP_RET_ALLOW            (0x7FFF0000u)
+#define LX_SECCOMP_RET_ACTION           (0xFFFF0000u)
+#define LX_SECCOMP_RET_DATA             (0x0000FFFFu)
+
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+#define LX_SECCOMP_AUDIT_ARCH           (0x40000028u)   /* AUDIT_ARCH_ARM */
+#else
+#define LX_SECCOMP_AUDIT_ARCH           (0xC0000102u)   /* AUDIT_ARCH_LOONGARCH64 */
+#endif
+
+#define LX_SEC_MAX_FILTER               (3u)
+#define LX_SEC_MAX_INSNS                (512u)
+#define LX_SEC_POOL_INSNS               (LX_SEC_MAX_INSNS * 2u)
+#define LX_SEC_DATA_BYTES               (64u)
+
+/* classic BPF 指令（linux/filter.h 的布局）：code/jt/jf/k，8 字节一条。 */
+typedef struct
+{
+    uint16 code;
+    uint8  jt;
+    uint8  jf;
+    uint32 k;
+} lx_bpf_insn_t;
+
+/* classic BPF 的类别 / 模式 / 操作码（值取自 linux/bpf_common.h 与 filter.h）。
+ * 用 LX_BPF_ 前缀而不是 BPF_ ：宿主工具链的系统头里可能已有 BPF_* 宏，
+ * 重名会是一个静默的字典误伤。 */
+#define LX_BPF_LD                   (0x00u)
+#define LX_BPF_LDX                  (0x01u)
+#define LX_BPF_ST                   (0x02u)
+#define LX_BPF_STX                  (0x03u)
+#define LX_BPF_ALU                  (0x04u)
+#define LX_BPF_JMP                  (0x05u)
+#define LX_BPF_RET                  (0x06u)
+#define LX_BPF_MISC                 (0x07u)
+
+#define LX_BPF_W                    (0x00u)
+#define LX_BPF_H                    (0x08u)
+#define LX_BPF_B                    (0x10u)
+
+#define LX_BPF_IMM                  (0x00u)
+#define LX_BPF_ABS                  (0x20u)
+#define LX_BPF_IND                  (0x40u)
+#define LX_BPF_MEM                  (0x60u)
+#define LX_BPF_LEN                  (0x80u)
+#define LX_BPF_MSH                  (0xa0u)
+
+#define LX_BPF_ADD                  (0x00u)
+#define LX_BPF_SUB                  (0x10u)
+#define LX_BPF_MUL                  (0x20u)
+#define LX_BPF_DIV                  (0x30u)
+#define LX_BPF_OR                   (0x40u)
+#define LX_BPF_AND                  (0x50u)
+#define LX_BPF_LSH                  (0x60u)
+#define LX_BPF_RSH                  (0x70u)
+#define LX_BPF_NEG                  (0x80u)
+#define LX_BPF_MOD                  (0x90u)
+#define LX_BPF_XOR                  (0xa0u)
+
+#define LX_BPF_JA                   (0x00u)
+#define LX_BPF_JEQ                  (0x10u)
+#define LX_BPF_JGT                  (0x20u)
+#define LX_BPF_JGE                  (0x30u)
+#define LX_BPF_JSET                 (0x40u)
+
+#define LX_BPF_K                    (0x00u)
+#define LX_BPF_A                    (0x10u)
+#define LX_BPF_X                    (0x08u)
+
+#define LX_BPF_TAX                  (0x00u)
+#define LX_BPF_TXA                  (0x80u)
+
 typedef struct
 {
     lx_fd_t        fd[LX_MAX_FD];
@@ -1838,10 +1948,20 @@ typedef struct
     uint8          itimer_armed;
     uint32         itimer_next;
     uint32         itimer_iv;
+    /* T24：seccomp。mode: 0 = 未装，1 = STRICT，2 = FILTER；滤镜体在内核
+     * 常驻池 s_sec_pool 里，这里只记切片（off/len）。fork 继承、exec 保留。 */
+    uint8          sec_mode;
+    uint8          sec_n;
+    uint16         sec_len[LX_SEC_MAX_FILTER];
+    uint32         sec_off[LX_SEC_MAX_FILTER];
     lx_ptimer_t    timer[LX_PTIMER_MAX];
 } lx_proc_t;
 
 static lx_proc_t s_proc[LX_PROC_MAX];
+
+/* T24：seccomp 指令池（内核常驻静态表，清 reset 即作废）。 */
+static lx_bpf_insn_t s_sec_pool[LX_SEC_POOL_INSNS];
+static uint32        s_sec_pool_used;
 #if (ARKRTOS_USE_LINUX_FORK == 1)
 static uint8 s_proc_used[LX_PROC_MAX];               /* 1 = 该槽已有主 */
 static uint8 s_proc_of_task[ARKRTOS_TASK_MAX_NUM];   /* 0 = 未绑定；n = 槽 n-1 */
@@ -2785,6 +2905,9 @@ static void lx_proc_zero(uint32 slot)
     s_proc[slot].itimer_armed = 0u;
     s_proc[slot].itimer_next  = 0u;
     s_proc[slot].itimer_iv    = 0u;
+    /* T24：seccomp 状态随槽复用清零；指令池在全量 reset 里整块回收。 */
+    s_proc[slot].sec_mode = LX_SEC_MODE_OFF;
+    s_proc[slot].sec_n    = 0u;
     for(i = 0u; i < (uint32)LX_PTIMER_MAX; i++)
     {
         s_proc[slot].timer[i].used    = 0u;
@@ -8963,6 +9086,15 @@ static void lx_proc_fork_child(uint32 slot, int32 child, int32 parent)
     s_proc[slot].ppid = parent;
     if(pslot >= 0)
     {
+        /* T24：seccomp 滤镜随 fork 继承（Linux 同义：子进程不能用 fork
+         * 把自己洗白）。切片指向同一块只读指令池。 */
+        s_proc[slot].sec_mode = s_proc[(uint32)pslot].sec_mode;
+        s_proc[slot].sec_n    = s_proc[(uint32)pslot].sec_n;
+        for(i = 0u; i < (uint32)LX_SEC_MAX_FILTER; i++)
+        {
+            s_proc[slot].sec_off[i] = s_proc[(uint32)pslot].sec_off[i];
+            s_proc[slot].sec_len[i] = s_proc[(uint32)pslot].sec_len[i];
+        }
         for(i = 0u; i < LX_MAX_FD; i++)
         {
             s_proc[slot].fd[i] = s_proc[(uint32)pslot].fd[i];
@@ -23711,7 +23843,6 @@ static const lx_unsup_t s_lx_unsup[] =
     {  244u, -LX_ENOSYS },   /* arch_specific_syscall */
     {  262u, -LX_ENOSYS },   /* fanotify_init */
     {  263u, -LX_ENOSYS },   /* fanotify_mark */
-    {  277u, -LX_ENOSYS },   /* seccomp */
     {  280u, -LX_ENOSYS },   /* bpf */
     {  282u, -LX_ENOSYS },   /* userfaultfd */
     {  288u, -LX_ENOSYS },   /* pkey_mprotect */
@@ -28588,6 +28719,520 @@ static int32 lx_syslog(void *p_ctx)
     }
 }
 
+/* ------------------------------------------------ T24：seccomp 实现（277）
+ *
+ * 三段：校验（装滤镜前，逐条对齐内核 seccomp_check_filter 与
+ * bpf_check_classic 的判据）、解释执行（A/X 两个 32 位寄存器、只有
+ * seccomp_data 的定长取数）、入口闸门（在 arkrtos_linux_abi_try 里求值）。
+ */
+static uint32 lx_sec_load(const uint8 *p, uint32 off)
+{
+    return (uint32)p[off] |
+           ((uint32)p[off + 1u] << 8) |
+           ((uint32)p[off + 2u] << 16) |
+           ((uint32)p[off + 3u] << 24);
+}
+
+static void lx_sec_store32(uint8 *p, uint32 off, uint32 v)
+{
+    p[off]      = (uint8)(v & 0xFFu);
+    p[off + 1u] = (uint8)((v >> 8) & 0xFFu);
+    p[off + 2u] = (uint8)((v >> 16) & 0xFFu);
+    p[off + 3u] = (uint8)((v >> 24) & 0xFFu);
+}
+
+/* 取数只允许 seccomp_data 里 4 字节对齐的字段：nr(0) / arch(4) /
+ * instruction_pointer(8,12) / args[0..5](16,24,32,40,48,56)。 */
+static uint32 lx_sec_off_ok(uint32 k)
+{
+    switch(k)
+    {
+    case 0u: case 4u: case 8u: case 12u:
+    case 16u: case 24u: case 32u: case 40u: case 48u: case 56u:
+        return 1u;
+    default:
+        return 0u;
+    }
+}
+
+/* 返回 0 = 接受；-EINVAL = 拒绝（与内核装滤镜时的答复一致）。 */
+static int32 lx_sec_verify(const lx_bpf_insn_t *p, uint32 len)
+{
+    uint32 i;
+
+    for(i = 0u; i < len; i++)
+    {
+        uint16 code = p[i].code;
+
+        switch(code)
+        {
+        case (LX_BPF_LD  | LX_BPF_W | LX_BPF_ABS):       /* 0x20 */
+            if(lx_sec_off_ok(p[i].k) == 0u)
+            {
+                return -LX_EINVAL;
+            }
+            break;
+        case (LX_BPF_LD  | LX_BPF_W | LX_BPF_LEN):       /* 0x80 */
+        case (LX_BPF_LD  | LX_BPF_IMM):               /* 0x00 */
+        case (LX_BPF_LDX | LX_BPF_W | LX_BPF_IMM):       /* 0x01 */
+        case (LX_BPF_LDX | LX_BPF_W | LX_BPF_LEN):       /* 0x81 */
+        case (LX_BPF_LDX | LX_BPF_B | LX_BPF_MSH):       /* 0xb1 */
+            break;
+        case (LX_BPF_ALU | LX_BPF_ADD | LX_BPF_K):       /* 0x04 */
+        case (LX_BPF_ALU | LX_BPF_SUB | LX_BPF_K):
+        case (LX_BPF_ALU | LX_BPF_MUL | LX_BPF_K):
+        case (LX_BPF_ALU | LX_BPF_OR  | LX_BPF_K):
+        case (LX_BPF_ALU | LX_BPF_AND | LX_BPF_K):
+        case (LX_BPF_ALU | LX_BPF_LSH | LX_BPF_K):
+        case (LX_BPF_ALU | LX_BPF_RSH | LX_BPF_K):
+        case (LX_BPF_ALU | LX_BPF_XOR | LX_BPF_K):
+        case (LX_BPF_ALU | LX_BPF_NEG | LX_BPF_K):
+        case (LX_BPF_ALU | LX_BPF_ADD | LX_BPF_X):
+        case (LX_BPF_ALU | LX_BPF_SUB | LX_BPF_X):
+        case (LX_BPF_ALU | LX_BPF_MUL | LX_BPF_X):
+        case (LX_BPF_ALU | LX_BPF_OR  | LX_BPF_X):
+        case (LX_BPF_ALU | LX_BPF_AND | LX_BPF_X):
+        case (LX_BPF_ALU | LX_BPF_LSH | LX_BPF_X):
+        case (LX_BPF_ALU | LX_BPF_RSH | LX_BPF_X):
+        case (LX_BPF_ALU | LX_BPF_XOR | LX_BPF_X):
+            break;
+        case (LX_BPF_ALU | LX_BPF_DIV | LX_BPF_K):       /* 0x34：k 为 0 拒绝 */
+        case (LX_BPF_ALU | LX_BPF_MOD | LX_BPF_K):       /* 0x94 */
+            if(p[i].k == 0u)
+            {
+                return -LX_EINVAL;
+            }
+            break;
+        case (LX_BPF_ALU | LX_BPF_DIV | LX_BPF_X):       /* 运行时除零由解释器兜 */
+        case (LX_BPF_ALU | LX_BPF_MOD | LX_BPF_X):
+            break;
+        case (LX_BPF_MISC | LX_BPF_TAX):              /* 0x07 */
+        case (LX_BPF_MISC | LX_BPF_TXA):              /* 0x87 */
+            break;
+        case (LX_BPF_RET | LX_BPF_K):                 /* 0x06 */
+        case (LX_BPF_RET | LX_BPF_A):                 /* 0x16 */
+            break;
+        case (LX_BPF_JMP | LX_BPF_JA):                /* 0x05：k 是相对跳距 */
+            if((i + 1u + p[i].k) >= len)
+            {
+                return -LX_EINVAL;
+            }
+            break;
+        case (LX_BPF_JMP | LX_BPF_JEQ | LX_BPF_K):       /* 0x15 */
+        case (LX_BPF_JMP | LX_BPF_JGT | LX_BPF_K):
+        case (LX_BPF_JMP | LX_BPF_JGE | LX_BPF_K):
+        case (LX_BPF_JMP | LX_BPF_JSET| LX_BPF_K):
+        case (LX_BPF_JMP | LX_BPF_JEQ | LX_BPF_X):
+        case (LX_BPF_JMP | LX_BPF_JGT | LX_BPF_X):
+        case (LX_BPF_JMP | LX_BPF_JGE | LX_BPF_X):
+        case (LX_BPF_JMP | LX_BPF_JSET| LX_BPF_X):
+            if(((i + 1u + p[i].jt) >= len) ||
+               ((i + 1u + p[i].jf) >= len))
+            {
+                return -LX_EINVAL;
+            }
+            break;
+        default:
+            /* 其余一律拒绝：ST/STX、LD|IND、LD|MEM、LDX 变体、未知类。 */
+            return -LX_EINVAL;
+        }
+    }
+    return 0;
+}
+
+/* 解释执行：返回滤镜给出的 32 位动作（高 16 位动作、低 16 位数据）。 */
+static uint32 lx_sec_run(const lx_bpf_insn_t *prog, uint32 len, const uint8 *sd)
+{
+    uint32 a = 0u;
+    uint32 x = 0u;
+    uint32 pc = 0u;
+
+    while(pc < len)
+    {
+        const lx_bpf_insn_t *in = &prog[pc];
+        uint16 code = in->code;
+
+        pc++;
+        switch(code)
+        {
+        case (LX_BPF_LD  | LX_BPF_W | LX_BPF_ABS):
+            a = lx_sec_load(sd, in->k);
+            break;
+        case (LX_BPF_LD  | LX_BPF_W | LX_BPF_LEN):
+            a = (uint32)LX_SEC_DATA_BYTES;
+            break;
+        case (LX_BPF_LD  | LX_BPF_IMM):
+            a = in->k;
+            break;
+        case (LX_BPF_LDX | LX_BPF_W | LX_BPF_IMM):
+            x = in->k;
+            break;
+        case (LX_BPF_LDX | LX_BPF_W | LX_BPF_LEN):
+            x = (uint32)LX_SEC_DATA_BYTES;
+            break;
+        case (LX_BPF_LDX | LX_BPF_B | LX_BPF_MSH):
+            x = (lx_sec_load(sd, in->k) & 0x0Fu) << 2;
+            break;
+        case (LX_BPF_ALU | LX_BPF_ADD | LX_BPF_K):  a += in->k; break;
+        case (LX_BPF_ALU | LX_BPF_SUB | LX_BPF_K):  a -= in->k; break;
+        case (LX_BPF_ALU | LX_BPF_MUL | LX_BPF_K):  a *= in->k; break;
+        case (LX_BPF_ALU | LX_BPF_DIV | LX_BPF_K):  a = (in->k == 0u) ? 0u : (a / in->k); break;
+        case (LX_BPF_ALU | LX_BPF_MOD | LX_BPF_K):  a = (in->k == 0u) ? 0u : (a % in->k); break;
+        case (LX_BPF_ALU | LX_BPF_OR  | LX_BPF_K):  a |= in->k; break;
+        case (LX_BPF_ALU | LX_BPF_AND | LX_BPF_K):  a &= in->k; break;
+        case (LX_BPF_ALU | LX_BPF_LSH | LX_BPF_K):  a = (in->k >= 32u) ? 0u : (a << in->k); break;
+        case (LX_BPF_ALU | LX_BPF_RSH | LX_BPF_K):  a = (in->k >= 32u) ? 0u : (a >> in->k); break;
+        case (LX_BPF_ALU | LX_BPF_XOR | LX_BPF_K):  a ^= in->k; break;
+        case (LX_BPF_ALU | LX_BPF_NEG | LX_BPF_K):  a = (uint32)0u - a; break;
+        case (LX_BPF_ALU | LX_BPF_ADD | LX_BPF_X):  a += x; break;
+        case (LX_BPF_ALU | LX_BPF_SUB | LX_BPF_X):  a -= x; break;
+        case (LX_BPF_ALU | LX_BPF_MUL | LX_BPF_X):  a *= x; break;
+        case (LX_BPF_ALU | LX_BPF_DIV | LX_BPF_X):  a = (x == 0u) ? 0u : (a / x); break;
+        case (LX_BPF_ALU | LX_BPF_MOD | LX_BPF_X):  a = (x == 0u) ? 0u : (a % x); break;
+        case (LX_BPF_ALU | LX_BPF_OR  | LX_BPF_X):  a |= x; break;
+        case (LX_BPF_ALU | LX_BPF_AND | LX_BPF_X):  a &= x; break;
+        case (LX_BPF_ALU | LX_BPF_LSH | LX_BPF_X):  a = (x >= 32u) ? 0u : (a << x); break;
+        case (LX_BPF_ALU | LX_BPF_RSH | LX_BPF_X):  a = (x >= 32u) ? 0u : (a >> x); break;
+        case (LX_BPF_ALU | LX_BPF_XOR | LX_BPF_X):  a ^= x; break;
+        case (LX_BPF_MISC | LX_BPF_TAX):         x = a; break;
+        case (LX_BPF_MISC | LX_BPF_TXA):         a = x; break;
+        case (LX_BPF_JMP | LX_BPF_JA):
+            pc += in->k;
+            break;
+        case (LX_BPF_JMP | LX_BPF_JEQ | LX_BPF_K):  pc += (a == in->k) ? in->jt : in->jf; break;
+        case (LX_BPF_JMP | LX_BPF_JGT | LX_BPF_K):  pc += (a >  in->k) ? in->jt : in->jf; break;
+        case (LX_BPF_JMP | LX_BPF_JGE | LX_BPF_K):  pc += (a >= in->k) ? in->jt : in->jf; break;
+        case (LX_BPF_JMP | LX_BPF_JSET| LX_BPF_K):  pc += ((a & in->k) != 0u) ? in->jt : in->jf; break;
+        case (LX_BPF_JMP | LX_BPF_JEQ | LX_BPF_X):  pc += (a == x) ? in->jt : in->jf; break;
+        case (LX_BPF_JMP | LX_BPF_JGT | LX_BPF_X):  pc += (a >  x) ? in->jt : in->jf; break;
+        case (LX_BPF_JMP | LX_BPF_JGE | LX_BPF_X):  pc += (a >= x) ? in->jt : in->jf; break;
+        case (LX_BPF_JMP | LX_BPF_JSET| LX_BPF_X):  pc += ((a & x) != 0u) ? in->jt : in->jf; break;
+        case (LX_BPF_RET | LX_BPF_K):
+            return in->k;
+        case (LX_BPF_RET | LX_BPF_A):
+            return a;
+        default:
+            /* 校验阶段已经拦住，这里只是不给未定义行为留门。 */
+            return LX_SECCOMP_RET_KILL_PROCESS;
+        }
+    }
+    /* 落到尾后（校验阶段已排除）：按未知动作处理。 */
+    return LX_SECCOMP_RET_KILL_PROCESS;
+}
+
+/* 任务按 SIGSYS 结束：wait4 看到 WIFSIGNALED(SIGSYS)，与 Linux 的
+ * SECCOMP_RET_KILL 同口径。不走用户装的 SIGSYS handler —— 内核的 KILL 也是
+ * 直接结束任务，不给 handler 执行机会。 */
+static void lx_sec_kill(void)
+{
+#if (ARKRTOS_USE_EXIT_CODE == 1)
+    arkrtos_thread_exit_signal_internal(31);        /* SIGSYS */
+#else
+    arkrtos_thread_exit_internal();
+#endif
+}
+
+/* 装滤镜：op/flag/参数逐条按内核的判序落地。 */
+static int32 lx_seccomp(void *p_ctx)
+{
+    uint32      op    = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32      flags = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    unsigned long arg2 = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    lx_proc_t  *pr    = lx_proc_curp();
+
+    switch(op)
+    {
+    case LX_SECCOMP_SET_MODE_STRICT:
+        if(flags != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if(pr->sec_mode != LX_SEC_MODE_OFF)
+        {
+            return -LX_EINVAL;      /* 已经进过 STRICT/FILTER：不回退 */
+        }
+        pr->sec_mode = LX_SEC_MODE_STRICT;
+        return 0;
+
+    case LX_SECCOMP_SET_MODE_FILTER:
+    {
+        uint8  head[16];
+        uint32 flen;
+        unsigned long fptr;
+        uint32 off;
+
+        if((flags & ~(LX_SECCOMP_FLAG_TSYNC | LX_SECCOMP_FLAG_LOG |
+                      LX_SECCOMP_FLAG_SPEC_ALLOW | LX_SECCOMP_FLAG_NEW_LISTENER |
+                      LX_SECCOMP_FLAG_TSYNC_ESRCH | LX_SECCOMP_FLAG_WAIT_KILLABLE)) != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if(((flags & LX_SECCOMP_FLAG_TSYNC_ESRCH) != 0u) &&
+           ((flags & LX_SECCOMP_FLAG_TSYNC) == 0u))
+        {
+            return -LX_EINVAL;
+        }
+        if((flags & (LX_SECCOMP_FLAG_NEW_LISTENER | LX_SECCOMP_FLAG_WAIT_KILLABLE)) != 0u)
+        {
+            return -LX_EINVAL;      /* 没有 USER_NOTIF 监听器这条路 */
+        }
+        if((flags & (LX_SECCOMP_FLAG_LOG | LX_SECCOMP_FLAG_SPEC_ALLOW)) != 0u)
+        {
+            return -LX_EACCES;      /* 内核里这两个要 CAP_SYS_ADMIN */
+        }
+        if(pr->sec_mode == LX_SEC_MODE_STRICT)
+        {
+            return -LX_EINVAL;
+        }
+        if(pr->sec_n >= LX_SEC_MAX_FILTER)
+        {
+            return -LX_ENOMEM;
+        }
+        /* struct sock_fprog：u16 len（偏移 0），指针在 4（ILP32）/ 8（LP64）。 */
+        if(arkrtos_copy_from_user(head, (const void *)arg2, (uint32)sizeof(head)) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        flen = (uint32)head[0] | ((uint32)head[1] << 8);
+        if(flen == 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if(flen > (uint32)LX_SEC_MAX_INSNS)
+        {
+            return -LX_EINVAL;
+        }
+#if (LX_ABI_ILP32 == 1)
+        fptr = (unsigned long)lx_sec_load(head, 4u);
+#else
+        fptr = (unsigned long)(((unsigned long long)lx_sec_load(head, 4u) << 32) |
+                               (unsigned long long)lx_sec_load(head, 8u));
+#endif
+        if(fptr == 0ul)
+        {
+            return -LX_EFAULT;
+        }
+        if((s_sec_pool_used + flen) > (uint32)LX_SEC_POOL_INSNS)
+        {
+            return -LX_ENOMEM;
+        }
+        off = s_sec_pool_used;
+        if(arkrtos_copy_from_user(&s_sec_pool[off], (const void *)fptr,
+                                  flen * (uint32)sizeof(lx_bpf_insn_t)) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        if(lx_sec_verify(&s_sec_pool[off], flen) != 0)
+        {
+            return -LX_EINVAL;
+        }
+        pr->sec_off[pr->sec_n] = off;
+        pr->sec_len[pr->sec_n] = (uint16)flen;
+        pr->sec_n++;
+        pr->sec_mode = LX_SEC_MODE_FILTER;
+        s_sec_pool_used += flen;
+        return 0;
+    }
+
+    case LX_SECCOMP_GET_ACTION_AVAIL:
+    {
+        uint32 act;
+
+        if(arkrtos_copy_from_user(&act, (const void *)arg2, 4u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        if((act & ~(uint32)LX_SECCOMP_RET_ACTION) != 0u)
+        {
+            return -LX_EINVAL;      /* 动作值带数据位：内核同判 */
+        }
+        switch(act)
+        {
+        case LX_SECCOMP_RET_KILL_PROCESS:
+        case LX_SECCOMP_RET_KILL_THREAD:
+        case LX_SECCOMP_RET_TRAP:
+        case LX_SECCOMP_RET_ERRNO:
+        case LX_SECCOMP_RET_USER_NOTIF:
+        case LX_SECCOMP_RET_TRACE:
+        case LX_SECCOMP_RET_LOG:
+        case LX_SECCOMP_RET_ALLOW:
+            return 0;
+        default:
+            return -LX_EOPNOTSUPP;
+        }
+    }
+
+    case LX_SECCOMP_GET_NOTIF_SIZES:
+    {
+        /* struct seccomp_notif_sizes 是三个 u16：notif 80 / resp 24 / data 64。
+         * 我们不做 USER_NOTIF，但尺寸查询本身在 Linux 上是恒可回答的静态值。 */
+        uint8 sz[6];
+
+        sz[0] = (uint8)(80u & 0xFFu); sz[1] = (uint8)(80u >> 8);
+        sz[2] = (uint8)(24u & 0xFFu); sz[3] = (uint8)(24u >> 8);
+        sz[4] = (uint8)(LX_SEC_DATA_BYTES & 0xFFu);
+        sz[5] = (uint8)(LX_SEC_DATA_BYTES >> 8);
+        if(arkrtos_copy_to_user((void *)arg2, sz, (uint32)sizeof(sz)) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        return 0;
+    }
+
+    default:
+        return -LX_EINVAL;
+    }
+}
+
+/* 按装的反序跑滤镜，只留动作值最小的那一个（内核 seccomp_run_filters 同义）。 */
+/* 动作优先级：数值越小越高。KILL_PROCESS 的编码是 0x80000000，若直接对动作
+ * 值比大小，它反而排在 ALLOW 之后 —— 只有一只滤镜给出 KILL_PROCESS 时就会
+ * 被当成 ALLOW 放行。多只滤镜收敛靠这张显式优先级表，未知动作等同
+ * KILL_PROCESS（内核同样不认未定义动作，按最高优先级处理）。 */
+static uint32 lx_sec_rank(uint32 act)
+{
+    switch(act & (uint32)LX_SECCOMP_RET_ACTION)
+    {
+    case LX_SECCOMP_RET_KILL_PROCESS: return 0u;
+    case LX_SECCOMP_RET_KILL_THREAD:  return 1u;
+    case LX_SECCOMP_RET_TRAP:         return 2u;
+    case LX_SECCOMP_RET_ERRNO:        return 3u;
+    case LX_SECCOMP_RET_USER_NOTIF:   return 4u;
+    case LX_SECCOMP_RET_TRACE:        return 5u;
+    case LX_SECCOMP_RET_LOG:          return 6u;
+    case LX_SECCOMP_RET_ALLOW:        return 7u;
+    default:                          return 0u;
+    }
+}
+
+/* 取当前进程状态但**不惰性分配槽**：找不到已绑定的槽就返回 NULL，由调用方
+ * 当作「没有 seccomp 过滤器」。FORK 关档下恒为 s_proc[0]（只有一个进程）。 */
+static lx_proc_t *lx_sec_proc(void)
+{
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    int32 slot = lx_proc_find((int32)arkrtos_current_task_id);
+
+    if(slot < 0)
+    {
+        return (lx_proc_t *)0;
+    }
+    return &s_proc[(uint32)slot];
+#else
+    return &s_proc[0];
+#endif
+}
+
+static uint32 lx_sec_eval(const lx_proc_t *pr, const uint8 *sd)
+{
+    uint32 data = (uint32)LX_SECCOMP_RET_ALLOW;
+    uint32 i;
+
+    for(i = pr->sec_n; i > 0u; i--)
+    {
+        uint32 r = lx_sec_run(&s_sec_pool[pr->sec_off[i - 1u]],
+                              (uint32)pr->sec_len[i - 1u], sd);
+        if(lx_sec_rank(r) < lx_sec_rank(data))
+        {
+            data = r;
+        }
+    }
+    return data;
+}
+
+/* 入口闸门：返回 0 = 放行，1 = 本次调用已被处理（返回值已写或任务已结束）。 */
+static uint32 lx_sec_guard(void *p_svc_ctx, uint32 num)
+{
+    lx_proc_t *pr = lx_sec_proc();
+    uint8  sd[LX_SEC_DATA_BYTES];
+    uint32 act;
+    uint32 i;
+
+    /* 没有任何进程状态（如无效任务号的探测调用）就是「没装过滤器」。守卫
+     * 不能在这里惰性分配槽：那会让每个无效任务号的调用多漏一个槽，把进程
+     * 槽池提前耗空，把一条本该 -EBADF 的调用变成 -ENOMEM。 */
+    if((pr == (lx_proc_t *)0) || (pr->sec_mode == LX_SEC_MODE_OFF))
+    {
+        return 0u;
+    }
+    if(pr->sec_mode == LX_SEC_MODE_STRICT)
+    {
+        /* 内核 STRICT 只放 read / write / _exit / rt_sigreturn，其余杀。 */
+        if((num == LX_SYS_READ) || (num == LX_SYS_WRITE) ||
+           (num == LX_SYS_EXIT) || (num == LX_SYS_RT_SIGRETURN))
+        {
+            return 0u;
+        }
+        lx_sec_kill();
+        return 1u;
+    }
+
+    for(i = 0u; i < (uint32)LX_SEC_DATA_BYTES; i++)
+    {
+        sd[i] = 0u;
+    }
+    lx_sec_store32(sd, 0u, num);
+    lx_sec_store32(sd, 4u, (uint32)LX_SECCOMP_AUDIT_ARCH);
+    /* instruction_pointer 保持 0：本层拿不到用户 PC（docs §3.2 写明）。 */
+    for(i = 0u; i < 6u; i++)
+    {
+        unsigned long av = ARKRTOS_SVC_ARG(p_svc_ctx, i);
+        uint32 lo = (uint32)(av & 0xFFFFFFFFUL);
+        uint32 hi;
+#if (LX_ABI_ILP32 == 1)
+        /* 32 位目标：内核把寄存器符号扩展到 64 位（ARM seccomp_data 同义）。 */
+        hi = ((av & 0x80000000UL) != 0UL) ? 0xFFFFFFFFu : 0u;
+#else
+        /* 先扩到 64 位再移位：32 位宿主的 unsigned long 只有 32 位，
+         * 直接 `av >> 32` 是移位越界的未定义行为（FORCE64 档会告警）。 */
+        hi = (uint32)(((unsigned long long)av >> 32) & 0xFFFFFFFFull);
+#endif
+        lx_sec_store32(sd, 16u + (i * 8u), lo);
+        lx_sec_store32(sd, 20u + (i * 8u), hi);
+    }
+
+    act = lx_sec_eval(pr, sd);
+    switch(act & (uint32)LX_SECCOMP_RET_ACTION)
+    {
+    case LX_SECCOMP_RET_KILL_PROCESS:
+    case LX_SECCOMP_RET_KILL_THREAD:
+        lx_sec_kill();
+        return 1u;
+
+    case LX_SECCOMP_RET_TRAP:
+        /* 投 SIGSYS 让用户 handler 跑；本次调用不执行，返回 -ENOSYS。 */
+        lx_sig_raise(31u);
+        lx_ret(p_svc_ctx, -LX_ENOSYS);
+        (void)lx_signal_deliver(p_svc_ctx);
+        return 1u;
+
+    case LX_SECCOMP_RET_ERRNO:
+        lx_ret(p_svc_ctx, -(int32)(act & (uint32)LX_SECCOMP_RET_DATA));
+        return 1u;
+
+    case LX_SECCOMP_RET_TRACE:
+        /* 没有 tracer：Linux 的答复就是 -ENOSYS。 */
+        lx_ret(p_svc_ctx, -LX_ENOSYS);
+        return 1u;
+
+    case LX_SECCOMP_RET_USER_NOTIF:
+        /* 没有监听器：内核在这条路上放行。 */
+        return 0u;
+
+    case LX_SECCOMP_RET_LOG:
+        /* 没有 audit：只计数，不凭空断言「记了一条日志」。 */
+        s_stat[LX_STAT_OTHER]++;
+        return 0u;
+
+    case LX_SECCOMP_RET_ALLOW:
+        return 0u;
+
+    default:
+        /* 未知动作：内核按 KILL_PROCESS 处理。 */
+        lx_sec_kill();
+        return 1u;
+    }
+}
+
 static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
 {
     int32 rc = 0;
@@ -29431,6 +30076,9 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
     case LX_SYS_PRCTL:
         rc = lx_prctl(p_svc_ctx);
         break;
+    case LX_SYS_SECCOMP:
+        rc = lx_seccomp(p_svc_ctx);
+        break;
     case LX_SYS_SETPGID:
         rc = lx_setpgid(p_svc_ctx);
         break;
@@ -29747,6 +30395,14 @@ int32 arkrtos_linux_abi_try(void *p_svc_ctx)
         lx_note_fail(num, -LX_ENOSYS, p_svc_ctx);
         #endif
         ARKRTOS_SVC_RET(p_svc_ctx, (uint32)(-LX_ENOSYS));
+        return 1;
+    }
+
+    /* T24：seccomp 过滤器在这里求值——号已经规范化（ARM 的硬件号不会因为
+     * 对应关系不同而绕过过滤器），分发还没发生。返回 1 表示这次调用已被
+     * 处理（返回值已写 / 任务已结束）。 */
+    if(lx_sec_guard(p_svc_ctx, num) != 0u)
+    {
         return 1;
     }
 
@@ -30079,6 +30735,8 @@ void arkrtos_linux_abi_reset(void)
     {
         lx_proc_zero(slot);
     }
+    /* T24：seccomp 指令池：换镜像即全部作废。 */
+    s_sec_pool_used = 0u;
 #if (ARKRTOS_USE_LINUX_FORK == 1)
     for(i = 0u; i < (uint32)LX_PROC_MAX; i++)
     {

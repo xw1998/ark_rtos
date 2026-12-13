@@ -17540,6 +17540,605 @@ static void t_t23b(t_ctx *c)
     arkrtos_current_task_id = 7;
 }
 
+/* ---------------------------------------------------------------- T24：seccomp
+ *
+ * 装滤镜 → 入口求值的整条链。判据只有两类：
+ *   1) 滤镜给出的动作真的作用在**下一次系统调用**上（ERRNO 的 errno、
+ *      TRAP 的 SIGSYS、KILL 的任务结束），不是"装完就算"；
+ *   2) 校验阶段如实 -EINVAL：非法指令、越界跳转、非对齐取数、DIV 0，
+ *      内核拒绝的这里一条也不放过 —— 放过一条就是给调用方一个假的安全感。
+ *
+ * 滤镜体铺在 g_user[T_STR_OFF]，sock_fprog 铺在 g_user[T_DATA_OFF]；指针
+ * 在偏移 4（ILP32）与 8（LP64 布局）各写一份，两套布局在同一份用例上都能跑。
+ */
+#define T_NR_SECCOMP        (277u)
+
+#define T_SEC_STRICT        (0u)
+#define T_SEC_FILTER        (1u)
+#define T_SEC_ACTION_AVAIL  (2u)
+#define T_SEC_NOTIF_SIZES   (3u)
+
+#define T_SEC_F_TSYNC       (1u << 0)
+#define T_SEC_F_LOG         (1u << 1)
+#define T_SEC_F_SPEC        (1u << 2)
+#define T_SEC_F_LISTENER    (1u << 3)
+#define T_SEC_F_TSYNC_ESRCH (1u << 4)
+#define T_SEC_F_BOGUS       (1u << 6)
+
+#define T_SEC_KILL_PROCESS  (0x80000000u)
+#define T_SEC_KILL_THREAD   (0x00000000u)
+#define T_SEC_TRAP          (0x00030000u)
+#define T_SEC_ERRNO         (0x00050000u)
+#define T_SEC_USER_NOTIF    (0x7FC00000u)
+#define T_SEC_TRACE         (0x7FF00000u)
+#define T_SEC_LOG           (0x7FFC0000u)
+#define T_SEC_ALLOW         (0x7FFF0000u)
+
+#define T_BPF_LD            (0x00u)
+#define T_BPF_LDX           (0x01u)
+#define T_BPF_ST            (0x02u)
+#define T_BPF_ALU           (0x04u)
+#define T_BPF_JMP           (0x05u)
+#define T_BPF_RET           (0x06u)
+#define T_BPF_MISC          (0x07u)
+#define T_BPF_W             (0x00u)
+#define T_BPF_B             (0x10u)
+#define T_BPF_IMM           (0x00u)
+#define T_BPF_ABS           (0x20u)
+#define T_BPF_LEN           (0x80u)
+#define T_BPF_MSH           (0xa0u)
+#define T_BPF_ADD           (0x00u)
+#define T_BPF_SUB           (0x10u)
+#define T_BPF_MUL           (0x20u)
+#define T_BPF_DIV           (0x30u)
+#define T_BPF_OR            (0x40u)
+#define T_BPF_AND           (0x50u)
+#define T_BPF_LSH           (0x60u)
+#define T_BPF_RSH           (0x70u)
+#define T_BPF_NEG           (0x80u)
+#define T_BPF_MOD           (0x90u)
+#define T_BPF_XOR           (0xa0u)
+#define T_BPF_JA            (0x00u)
+#define T_BPF_JEQ           (0x10u)
+#define T_BPF_JGT           (0x20u)
+#define T_BPF_JGE           (0x30u)
+#define T_BPF_JSET          (0x40u)
+#define T_BPF_K             (0x00u)
+#define T_BPF_X             (0x08u)
+#define T_BPF_A             (0x10u)
+#define T_BPF_TAX           (0x00u)
+#define T_BPF_TXA           (0x80u)
+
+/* 一条 8 字节过滤指令：code(u16) / jt / jf / k(u32)，小端。 */
+static void sec_insn(uint32 idx, uint16 code, uint8 jt, uint8 jf, uint32 k)
+{
+    uint8 *b = &g_user[T_STR_OFF + (idx * 8u)];
+
+    b[0] = (uint8)(code & 0xFFu);
+    b[1] = (uint8)(code >> 8);
+    b[2] = jt;
+    b[3] = jf;
+    b[4] = (uint8)(k & 0xFFu);
+    b[5] = (uint8)((k >> 8) & 0xFFu);
+    b[6] = (uint8)((k >> 16) & 0xFFu);
+    b[7] = (uint8)((k >> 24) & 0xFFu);
+}
+
+/* struct sock_fprog：len 在 0，指针在 4（ILP32）/ 8（LP64 布局）。 */
+static void sec_fprog(uint32 len)
+{
+    g_user[T_DATA_OFF + 0u] = (uint8)(len & 0xFFu);
+    g_user[T_DATA_OFF + 1u] = (uint8)((len >> 8) & 0xFFu);
+    /* struct sock_fprog：ILP32 指针在偏移 4，LP64 在偏移 8（中间是 padding）。
+     * 被测实现按 LX_ABI_ILP32 取这两处，测试侧必须跟 T_ABI_ILP32 一致，
+     * 否则 FORCE64 档会把 padding 当指针高 32 位，直接 -EFAULT。 */
+#if (T_ABI_ILP32 == 1)
+    u_put32(T_DATA_OFF + 4u, (uint32)(u_ptr(T_STR_OFF) & 0xFFFFFFFFUL));
+    u_put32(T_DATA_OFF + 8u, 0u);
+#else
+    u_put32(T_DATA_OFF + 4u, 0u);
+    u_put32(T_DATA_OFF + 8u, (uint32)(u_ptr(T_STR_OFF) & 0xFFFFFFFFUL));
+    u_put32(T_DATA_OFF + 12u, 0u);
+#endif
+}
+
+static void sec_install(t_ctx *c, uint32 len)
+{
+    sec_fprog(len);
+    (void)call(c, T_NR_SECCOMP, (unsigned long)T_SEC_FILTER, 0UL,
+               u_ptr(T_DATA_OFF), 0UL);
+}
+
+static void sec_ck_killed(t_ctx *c, int32 sig, const char *what)
+{
+    g_checks++;
+    if((g_exit_bysig != (int)sig) || (c->ret_written != 0))
+    {
+        g_fails++;
+        printf("FAIL %s: bysig=%d written=%d (line %d)\n",
+               what, g_exit_bysig, (int)c->ret_written, __LINE__);
+    }
+}
+
+static void sec_ck_u32(uint32 got, uint32 want, const char *what)
+{
+    g_checks++;
+    if(got != want)
+    {
+        g_fails++;
+        printf("FAIL %s: got %u want %u (line %d)\n",
+               what, (unsigned)got, (unsigned)want, __LINE__);
+    }
+}
+
+/* 只判「这次调用没把任务弄死」：返回值写没写。用于 STRICT 白名单这类
+ * 「不关心具体返回，只关心没被 SIGSYS 拦下」的断言。 */
+static void sec_ck_alive(t_ctx *c, const char *what)
+{
+    g_checks++;
+    if(c->ret_written == 0)
+    {
+        g_fails++;
+        printf("FAIL %s: 被意外结束（ret 未写，line %d）\n", what, __LINE__);
+    }
+}
+
+static void t_t24(t_ctx *c)
+{
+    /* ---- A: GET_ACTION_AVAIL / GET_NOTIF_SIZES ---- */
+    fresh(c);
+    u_put32(T_DATA_OFF, T_SEC_ERRNO);
+    (void)(call5(c, T_NR_SECCOMP, T_SEC_ACTION_AVAIL, 0UL,
+                    u_ptr(T_DATA_OFF), 0UL, 0UL));
+    ck_ret(c, 0, "T24 GET_ACTION_AVAIL(ERRNO) → 0");
+    u_put32(T_DATA_OFF, T_SEC_KILL_PROCESS);
+    (void)(call5(c, T_NR_SECCOMP, T_SEC_ACTION_AVAIL, 0UL,
+                    u_ptr(T_DATA_OFF), 0UL, 0UL));
+    ck_ret(c, 0, "T24 GET_ACTION_AVAIL(KILL_PROCESS) → 0");
+    u_put32(T_DATA_OFF, T_SEC_USER_NOTIF);
+    (void)(call5(c, T_NR_SECCOMP, T_SEC_ACTION_AVAIL, 0UL,
+                    u_ptr(T_DATA_OFF), 0UL, 0UL));
+    ck_ret(c, 0, "T24 GET_ACTION_AVAIL(USER_NOTIF) → 0");
+    u_put32(T_DATA_OFF, 0x99990000u);
+    (void)(call5(c, T_NR_SECCOMP, T_SEC_ACTION_AVAIL, 0UL,
+                    u_ptr(T_DATA_OFF), 0UL, 0UL));
+    ck_ret(c, -T_EOPNOTSUPP, "T24 GET_ACTION_AVAIL(未知动作) -EOPNOTSUPP");
+    u_put32(T_DATA_OFF, T_SEC_ERRNO | 1u);
+    (void)(call5(c, T_NR_SECCOMP, T_SEC_ACTION_AVAIL, 0UL,
+                    u_ptr(T_DATA_OFF), 0UL, 0UL));
+    ck_ret(c, -T_EINVAL, "T24 GET_ACTION_AVAIL(带数据位) -EINVAL");
+    (void)(call5(c, T_NR_SECCOMP, T_SEC_ACTION_AVAIL, 0UL,
+                    U_BASE + (unsigned long)U_SIZE + 0x1000UL, 0UL, 0UL));
+    ck_ret(c, -T_EFAULT, "T24 GET_ACTION_AVAIL 指针越窗 -EFAULT");
+
+    fresh(c);
+    u_put32(T_DATA_OFF, 0u);
+    (void)(call5(c, T_NR_SECCOMP, T_SEC_NOTIF_SIZES, 0UL,
+                    u_ptr(T_DATA_OFF), 0UL, 0UL));
+    ck_ret(c, 0, "T24 GET_NOTIF_SIZES → 0");
+    sec_ck_u32((uint32)g_user[T_DATA_OFF + 0u] |
+               ((uint32)g_user[T_DATA_OFF + 1u] << 8), 80u,
+               "T24 NOTIF_SIZES.notif = 80");
+    sec_ck_u32((uint32)g_user[T_DATA_OFF + 2u] |
+               ((uint32)g_user[T_DATA_OFF + 3u] << 8), 24u,
+               "T24 NOTIF_SIZES.resp = 24");
+    sec_ck_u32((uint32)g_user[T_DATA_OFF + 4u] |
+               ((uint32)g_user[T_DATA_OFF + 5u] << 8), 64u,
+               "T24 NOTIF_SIZES.data = 64");
+    (void)(call5(c, T_NR_SECCOMP, T_SEC_NOTIF_SIZES, 0UL,
+                    U_BASE + (unsigned long)U_SIZE + 0x1000UL, 0UL, 0UL));
+    ck_ret(c, -T_EFAULT, "T24 GET_NOTIF_SIZES 指针越窗 -EFAULT");
+    (void)(call(c, T_NR_SECCOMP, 9UL, 0UL, 0UL, 0UL));
+    ck_ret(c, -T_EINVAL, "T24 未知 op -EINVAL");
+
+    /* ---- B: STRICT ---- */
+    fresh(c);
+    (void)(call(c, T_NR_SECCOMP, T_SEC_STRICT, 1UL, 0UL, 0UL));
+    ck_ret(c, -T_EINVAL, "T24 STRICT 带 flags -EINVAL");
+    (void)(call(c, T_NR_SECCOMP, T_SEC_STRICT, 0UL, 0UL, 0UL));
+    ck_ret(c, 0, "T24 STRICT → 0");
+    g_exit_bysig = 0;
+    (void)(call(c, T_NR_SECCOMP, T_SEC_STRICT, 0UL, 0UL, 0UL));
+    sec_ck_killed(c, 31, "T24 已进 STRICT 后 seccomp 自身不在白名单 → 杀");
+    g_exit_bysig = 0;
+    g_exit_calls = 0;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    sec_ck_killed(c, 31, "T24 STRICT 下 getpid 被 SIGSYS 杀");
+    g_exit_bysig = 0;
+    (void)call(c, T_NR_SECCOMP, T_SEC_STRICT, 0UL, 0UL, 0UL);
+    sec_ck_killed(c, 31, "T24 STRICT 下 seccomp 自身也被杀");
+
+    /* ---- C: FILTER 参数与校验 ---- */
+    fresh(c);
+    (void)(call(c, T_NR_SECCOMP, T_SEC_FILTER, 0UL, 0UL, 0UL));
+    ck_ret(c, -T_EFAULT, "T24 FILTER fprog=NULL -EFAULT");
+    (void)(call(c, T_NR_SECCOMP, T_SEC_FILTER, 0UL,
+                   U_BASE + (unsigned long)U_SIZE + 0x1000UL, 0UL));
+    ck_ret(c, -T_EFAULT, "T24 FILTER fprog 越窗 -EFAULT");
+    sec_fprog(0u);
+    (void)(call(c, T_NR_SECCOMP, T_SEC_FILTER, 0UL, u_ptr(T_DATA_OFF), 0UL));
+    ck_ret(c, -T_EINVAL, "T24 FILTER len=0 -EINVAL");
+    sec_fprog(513u);
+    (void)(call(c, T_NR_SECCOMP, T_SEC_FILTER, 0UL, u_ptr(T_DATA_OFF), 0UL));
+    ck_ret(c, -T_EINVAL, "T24 FILTER len>上限 -EINVAL");
+
+    /* 非法指令：ST（内核也不接受） */
+    sec_insn(0u, (uint16)(T_BPF_ST | T_BPF_W | T_BPF_ABS), 0u, 0u, 0u);
+    sec_insn(1u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ALLOW);
+    sec_install(c, 2u);
+    ck_ret(c, -T_EINVAL, "T24 ST 指令 -EINVAL");
+    /* 非对齐取数 */
+    sec_insn(0u, (uint16)(T_BPF_LD | T_BPF_W | T_BPF_ABS), 0u, 0u, 1u);
+    sec_insn(1u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ALLOW);
+    sec_install(c, 2u);
+    ck_ret(c, -T_EINVAL, "T24 非对齐 ABS -EINVAL");
+    /* DIV K 0 */
+    sec_insn(0u, (uint16)(T_BPF_ALU | T_BPF_DIV | T_BPF_K), 0u, 0u, 0u);
+    sec_insn(1u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ALLOW);
+    sec_install(c, 2u);
+    ck_ret(c, -T_EINVAL, "T24 DIV K 0 -EINVAL");
+    /* 跳转越界 */
+    sec_insn(0u, (uint16)(T_BPF_JMP | T_BPF_JEQ | T_BPF_K), 0u, 9u, 1u);
+    sec_insn(1u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ALLOW);
+    sec_install(c, 2u);
+    ck_ret(c, -T_EINVAL, "T24 条件跳转越界 -EINVAL");
+    sec_insn(0u, (uint16)(T_BPF_JMP | T_BPF_JA), 0u, 0u, 5u);
+    sec_insn(1u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ALLOW);
+    sec_install(c, 2u);
+    ck_ret(c, -T_EINVAL, "T24 JA 越界 -EINVAL");
+    /* 程序指针越窗（fprog 合法、指令区指针越窗） */
+    sec_fprog(2u);
+#if (T_ABI_ILP32 == 1)
+    u_put32(T_DATA_OFF + 4u,
+            (uint32)((U_BASE + (unsigned long)U_SIZE + 0x1000UL) & 0xFFFFFFFFUL));
+#else
+    u_put32(T_DATA_OFF + 8u,
+            (uint32)((U_BASE + (unsigned long)U_SIZE + 0x1000UL) & 0xFFFFFFFFUL));
+#endif
+    (void)(call(c, T_NR_SECCOMP, T_SEC_FILTER, 0UL, u_ptr(T_DATA_OFF), 0UL));
+    ck_ret(c, -T_EFAULT, "T24 指令区越窗 -EFAULT");
+
+    /* ---- D: 拒绝 getpid（ERRNO 123），别的号照常 ---- */
+    fresh(c);
+    sec_insn(0u, (uint16)(T_BPF_LD | T_BPF_W | T_BPF_ABS), 0u, 0u, 0u);
+    sec_insn(1u, (uint16)(T_BPF_JMP | T_BPF_JEQ | T_BPF_K), 0u, 1u,
+             (uint32)T_NR_GETPID);
+    sec_insn(2u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ERRNO | 123u);
+    sec_insn(3u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ALLOW);
+    sec_install(c, 4u);
+    ck_ret(c, 0, "T24 装「getpid → errno 123」滤镜");
+    (void)(call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL));
+    ck_ret(c, -123, "T24 getpid 被滤镜改成 -123");
+    (void)(call(c, T_NR_GETUID, 0UL, 0UL, 0UL, 0UL));
+    ck_ret(c, 0, "T24 getuid 不被滤镜影响");
+
+    /* ---- E: 第二个滤镜叠加（getppid → errno 124） ---- */
+    sec_insn(0u, (uint16)(T_BPF_LD | T_BPF_W | T_BPF_ABS), 0u, 0u, 0u);
+    sec_insn(1u, (uint16)(T_BPF_JMP | T_BPF_JEQ | T_BPF_K), 0u, 1u,
+             (uint32)T_NR_GETPPID);
+    sec_insn(2u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ERRNO | 124u);
+    sec_insn(3u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ALLOW);
+    sec_install(c, 4u);
+    ck_ret(c, 0, "T24 叠第二个滤镜");
+    (void)(call(c, T_NR_GETPPID, 0UL, 0UL, 0UL, 0UL));
+    ck_ret(c, -124, "T24 getppid → -124（新滤镜生效）");
+    (void)(call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL));
+    ck_ret(c, -123, "T24 getpid 仍是 -123（旧滤镜还在）");
+
+    /* ---- F: 算术指令链（手算结果） ---- */
+    fresh(c);
+    sec_insn(0u,  (uint16)(T_BPF_LD | T_BPF_W | T_BPF_ABS), 0u, 0u, 0u);   /* A=nr */
+    sec_insn(1u,  (uint16)(T_BPF_ALU | T_BPF_ADD | T_BPF_K), 0u, 0u, 8u);  /* 180 */
+    sec_insn(2u,  (uint16)(T_BPF_ALU | T_BPF_SUB | T_BPF_K), 0u, 0u, 10u); /* 170 */
+    sec_insn(3u,  (uint16)(T_BPF_ALU | T_BPF_MUL | T_BPF_K), 0u, 0u, 3u);  /* 510 */
+    sec_insn(4u,  (uint16)(T_BPF_ALU | T_BPF_DIV | T_BPF_K), 0u, 0u, 5u);  /* 102 */
+    sec_insn(5u,  (uint16)(T_BPF_ALU | T_BPF_MOD | T_BPF_K), 0u, 0u, 7u);  /* 4 */
+    sec_insn(6u,  (uint16)(T_BPF_ALU | T_BPF_OR  | T_BPF_K), 0u, 0u, 16u); /* 20 */
+    sec_insn(7u,  (uint16)(T_BPF_ALU | T_BPF_AND | T_BPF_K), 0u, 0u, 0xFFu);/* 20 */
+    sec_insn(8u,  (uint16)(T_BPF_ALU | T_BPF_LSH | T_BPF_K), 0u, 0u, 2u);  /* 80 */
+    sec_insn(9u,  (uint16)(T_BPF_ALU | T_BPF_RSH | T_BPF_K), 0u, 0u, 1u);  /* 40 */
+    sec_insn(10u, (uint16)(T_BPF_ALU | T_BPF_XOR | T_BPF_K), 0u, 0u, 40u); /* 0 */
+    sec_insn(11u, (uint16)(T_BPF_ALU | T_BPF_NEG | T_BPF_K), 0u, 0u, 0u);  /* 0 */
+    sec_insn(12u, (uint16)(T_BPF_ALU | T_BPF_ADD | T_BPF_K), 0u, 0u, 7u);  /* 7 */
+    sec_insn(13u, (uint16)(T_BPF_ALU | T_BPF_XOR | T_BPF_K), 0u, 0u, 3u);  /* 4 */
+    sec_insn(14u, (uint16)(T_BPF_ALU | T_BPF_OR  | T_BPF_K), 0u, 0u,
+             (uint32)T_SEC_ERRNO);                                          /* errno 4 */
+    sec_insn(15u, (uint16)(T_BPF_RET | T_BPF_A), 0u, 0u, 0u);
+    sec_install(c, 16u);
+    ck_ret(c, 0, "T24 装算术链滤镜");
+    (void)(call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL));
+    ck_ret(c, -4, "T24 算术链结果 errno=4");
+
+    /* ---- G: 跳转（K 与 X）/ JA / JSET ---- */
+    fresh(c);
+    /* A=nr 依次过 JEQ/JGT/JGE/JSET，四条全真落到 errno|42；
+     * JGT 用 100（172>100 真），JSET 用 4（172&4 非 0），jf 都指向后面
+     * 的失败 RET，全部落在 [0,len) 内，通得过校验。 */
+    sec_insn(0u, (uint16)(T_BPF_LD | T_BPF_W | T_BPF_ABS), 0u, 0u, 0u);
+    sec_insn(1u, (uint16)(T_BPF_JMP | T_BPF_JEQ | T_BPF_K), 1u, 0u,
+             (uint32)T_NR_GETPID);
+    sec_insn(2u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ERRNO | 9u);
+    sec_insn(3u, (uint16)(T_BPF_JMP | T_BPF_JGT | T_BPF_K), 1u, 0u, 100u);
+    sec_insn(4u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ERRNO | 8u);
+    sec_insn(5u, (uint16)(T_BPF_JMP | T_BPF_JGE | T_BPF_K), 1u, 0u,
+             (uint32)T_NR_GETPID);
+    sec_insn(6u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ERRNO | 7u);
+    sec_insn(7u, (uint16)(T_BPF_JMP | T_BPF_JSET | T_BPF_K), 1u, 0u, 4u);
+    sec_insn(8u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ERRNO | 6u);
+    sec_insn(9u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ERRNO | 42u);
+    sec_install(c, 10u);
+    ck_ret(c, 0, "T24 装跳转滤镜");
+    (void)(call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL));
+    ck_ret(c, -42, "T24 JEQ/JGT/JGE/JSET 走对分支 → -42");
+    /* 换个号让 JEQ 走 jf（假）分支：getuid=174 → 落到 errno|9 */
+    (void)(call(c, T_NR_GETUID, 0UL, 0UL, 0UL, 0UL));
+    ck_ret(c, -9, "T24 JEQ 假分支 → errno 9");
+
+    /* X 寄存器 1：JEQ X 命中后 DIV X = 172/172 = 1，再 +6 → errno|7 */
+    fresh(c);
+    sec_insn(0u, (uint16)(T_BPF_LDX | T_BPF_W | T_BPF_IMM), 0u, 0u,
+             (uint32)T_NR_GETPID);
+    sec_insn(1u, (uint16)(T_BPF_LD | T_BPF_W | T_BPF_ABS), 0u, 0u, 0u);
+    sec_insn(2u, (uint16)(T_BPF_JMP | T_BPF_JEQ | T_BPF_X), 1u, 0u, 0u);
+    sec_insn(3u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ERRNO | 5u);
+    sec_insn(4u, (uint16)(T_BPF_ALU | T_BPF_DIV | T_BPF_X), 0u, 0u, 0u);
+    sec_insn(5u, (uint16)(T_BPF_ALU | T_BPF_ADD | T_BPF_K), 0u, 0u, 6u);
+    sec_insn(6u, (uint16)(T_BPF_ALU | T_BPF_OR | T_BPF_K), 0u, 0u,
+             (uint32)T_SEC_ERRNO);
+    sec_insn(7u, (uint16)(T_BPF_RET | T_BPF_A), 0u, 0u, 0u);
+    sec_install(c, 8u);
+    ck_ret(c, 0, "T24 装 X 寄存器滤镜");
+    (void)(call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL));
+    ck_ret(c, -7, "T24 JEQ X 命中 → DIV X = 1 → +6 → errno 7");
+    /* X 寄存器 2：X=0 时 DIV X 按本层约定回 0，最后 +11 → errno|11 */
+    fresh(c);
+    sec_insn(0u, (uint16)(T_BPF_LDX | T_BPF_W | T_BPF_IMM), 0u, 0u, 0u);
+    sec_insn(1u, (uint16)(T_BPF_LD | T_BPF_W | T_BPF_ABS), 0u, 0u, 0u);
+    sec_insn(2u, (uint16)(T_BPF_ALU | T_BPF_DIV | T_BPF_X), 0u, 0u, 0u);
+    sec_insn(3u, (uint16)(T_BPF_ALU | T_BPF_ADD | T_BPF_K), 0u, 0u, 11u);
+    sec_insn(4u, (uint16)(T_BPF_ALU | T_BPF_OR | T_BPF_K), 0u, 0u,
+             (uint32)T_SEC_ERRNO);
+    sec_insn(5u, (uint16)(T_BPF_RET | T_BPF_A), 0u, 0u, 0u);
+    sec_install(c, 6u);
+    ck_ret(c, 0, "T24 装除零滤镜");
+    (void)(call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL));
+    ck_ret(c, -11, "T24 DIV X 除零回 0 → +11 → errno 11");
+
+    /* LEN / MSH */
+    fresh(c);
+    sec_insn(0u, (uint16)(T_BPF_LD | T_BPF_W | T_BPF_LEN), 0u, 0u, 0u);   /* A=64 */
+    sec_insn(1u, (uint16)(T_BPF_LDX | T_BPF_W | T_BPF_LEN), 0u, 0u, 0u);  /* X=64 */
+    sec_insn(2u, (uint16)(T_BPF_ALU | T_BPF_SUB | T_BPF_X), 0u, 0u, 0u);  /* 0 */
+    sec_insn(3u, (uint16)(T_BPF_JMP | T_BPF_JEQ | T_BPF_K), 1u, 0u, 0u);  /* ==0 → pc5 */
+    sec_insn(4u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ERRNO | 1u);
+    sec_insn(5u, (uint16)(T_BPF_LDX | T_BPF_B | T_BPF_MSH), 0u, 0u, 0u);  /* X=(172&15)<<2=48 */
+    sec_insn(6u, (uint16)(T_BPF_MISC | T_BPF_TXA), 0u, 0u, 0u);
+    sec_insn(7u, (uint16)(T_BPF_ALU | T_BPF_ADD | T_BPF_K), 0u, 0u, 1u);  /* 49 */
+    sec_insn(8u, (uint16)(T_BPF_ALU | T_BPF_OR | T_BPF_K), 0u, 0u,
+             (uint32)T_SEC_ERRNO);
+    sec_insn(9u, (uint16)(T_BPF_RET | T_BPF_A), 0u, 0u, 0u);
+    sec_install(c, 10u);
+    ck_ret(c, 0, "T24 装 LEN/MSH 滤镜");
+    (void)(call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL));
+    ck_ret(c, -49, "T24 LEN 相减为 0 → MSH 取 (172&15)<<2=48 → errno 49");
+
+    /* ---- H: 各种动作 ---- */
+    /* TRAP：投 SIGSYS，且本次调用返回 -ENOSYS */
+    fresh(c);
+    sec_insn(0u, (uint16)(T_BPF_LD | T_BPF_W | T_BPF_ABS), 0u, 0u, 0u);
+    sec_insn(1u, (uint16)(T_BPF_JMP | T_BPF_JEQ | T_BPF_K), 0u, 1u,
+             (uint32)T_NR_GETPID);
+    sec_insn(2u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_TRAP);
+    sec_insn(3u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ALLOW);
+    sec_install(c, 4u);
+    ck_ret(c, 0, "T24 装 TRAP 滤镜");
+    g_exit_bysig = 0;
+    (void)(call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL));
+    ck_ret(c, -T_ENOSYS, "T24 TRAP 本次调用 -ENOSYS");
+    sec_ck_u32((uint32)g_exit_bysig, 31u, "T24 TRAP 投 SIGSYS（无 handler → 结束）");
+
+    /* TRACE：无 tracer → -ENOSYS，不杀 */
+    fresh(c);
+    sec_insn(0u, (uint16)(T_BPF_LD | T_BPF_W | T_BPF_ABS), 0u, 0u, 0u);
+    sec_insn(1u, (uint16)(T_BPF_JMP | T_BPF_JEQ | T_BPF_K), 0u, 1u,
+             (uint32)T_NR_GETPID);
+    sec_insn(2u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_TRACE);
+    sec_insn(3u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ALLOW);
+    sec_install(c, 4u);
+    ck_ret(c, 0, "T24 装 TRACE 滤镜");
+    (void)(call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL));
+    ck_ret(c, -T_ENOSYS, "T24 TRACE 无 tracer → -ENOSYS");
+
+    /* KILL_THREAD：任务结束、返回值不写 */
+    fresh(c);
+    sec_insn(0u, (uint16)(T_BPF_LD | T_BPF_W | T_BPF_ABS), 0u, 0u, 0u);
+    sec_insn(1u, (uint16)(T_BPF_JMP | T_BPF_JEQ | T_BPF_K), 0u, 1u,
+             (uint32)T_NR_GETPID);
+    sec_insn(2u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_KILL_THREAD);
+    sec_insn(3u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ALLOW);
+    sec_install(c, 4u);
+    ck_ret(c, 0, "T24 装 KILL_THREAD 滤镜");
+    g_exit_bysig = 0;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    sec_ck_killed(c, 31, "T24 KILL_THREAD → SIGSYS 结束，不写返回值");
+
+    /* KILL_PROCESS 同义 */
+    fresh(c);
+    sec_insn(0u, (uint16)(T_BPF_LD | T_BPF_W | T_BPF_ABS), 0u, 0u, 0u);
+    sec_insn(1u, (uint16)(T_BPF_JMP | T_BPF_JEQ | T_BPF_K), 0u, 1u,
+             (uint32)T_NR_GETPID);
+    sec_insn(2u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_KILL_PROCESS);
+    sec_insn(3u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ALLOW);
+    sec_install(c, 4u);
+    ck_ret(c, 0, "T24 装 KILL_PROCESS 滤镜");
+    g_exit_bysig = 0;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    sec_ck_killed(c, 31, "T24 KILL_PROCESS → SIGSYS 结束");
+
+    /* LOG / USER_NOTIF / 未知动作 */
+    fresh(c);
+    sec_insn(0u, (uint16)(T_BPF_LD | T_BPF_W | T_BPF_ABS), 0u, 0u, 0u);
+    sec_insn(1u, (uint16)(T_BPF_JMP | T_BPF_JEQ | T_BPF_K), 0u, 1u,
+             (uint32)T_NR_GETPID);
+    sec_insn(2u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_LOG);
+    sec_insn(3u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ALLOW);
+    sec_install(c, 4u);
+    ck_ret(c, 0, "T24 装 LOG 滤镜");
+    (void)(call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL));
+    ck_ret(c, 7, "T24 LOG 放行（getpid 正常返回 7）");
+
+    fresh(c);
+    sec_insn(0u, (uint16)(T_BPF_LD | T_BPF_W | T_BPF_ABS), 0u, 0u, 0u);
+    sec_insn(1u, (uint16)(T_BPF_JMP | T_BPF_JEQ | T_BPF_K), 0u, 1u,
+             (uint32)T_NR_GETPID);
+    sec_insn(2u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_USER_NOTIF);
+    sec_insn(3u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ALLOW);
+    sec_install(c, 4u);
+    ck_ret(c, 0, "T24 装 USER_NOTIF 滤镜");
+    (void)(call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL));
+    ck_ret(c, 7, "T24 USER_NOTIF 无监听器 → 放行（getpid=7）");
+
+    fresh(c);
+    sec_insn(0u, (uint16)(T_BPF_LD | T_BPF_W | T_BPF_ABS), 0u, 0u, 0u);
+    sec_insn(1u, (uint16)(T_BPF_JMP | T_BPF_JEQ | T_BPF_K), 0u, 1u,
+             (uint32)T_NR_GETPID);
+    sec_insn(2u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, 0x12340000u);
+    sec_insn(3u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ALLOW);
+    sec_install(c, 4u);
+    ck_ret(c, 0, "T24 装未知动作滤镜");
+    g_exit_bysig = 0;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    sec_ck_killed(c, 31, "T24 未知动作按 KILL_PROCESS 处理");
+
+    /* ---- I: flags 与数量上限 ---- */
+    fresh(c);
+    sec_insn(0u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ALLOW);
+    sec_fprog(1u);
+    (void)(call(c, T_NR_SECCOMP, T_SEC_FILTER, T_SEC_F_TSYNC,
+                   u_ptr(T_DATA_OFF), 0UL));
+    ck_ret(c, 0, "T24 FILTER|TSYNC → 0（单任务即自己）");
+    (void)(call(c, T_NR_SECCOMP, T_SEC_FILTER, T_SEC_F_LOG,
+                   u_ptr(T_DATA_OFF), 0UL));
+    ck_ret(c, -T_EACCES, "T24 FILTER|LOG -EACCES");
+    (void)(call(c, T_NR_SECCOMP, T_SEC_FILTER, T_SEC_F_SPEC,
+                   u_ptr(T_DATA_OFF), 0UL));
+    ck_ret(c, -T_EACCES, "T24 FILTER|SPEC_ALLOW -EACCES");
+    (void)(call(c, T_NR_SECCOMP, T_SEC_FILTER, T_SEC_F_LISTENER,
+                   u_ptr(T_DATA_OFF), 0UL));
+    ck_ret(c, -T_EINVAL, "T24 FILTER|NEW_LISTENER -EINVAL");
+    (void)(call(c, T_NR_SECCOMP, T_SEC_FILTER, T_SEC_F_TSYNC_ESRCH,
+                   u_ptr(T_DATA_OFF), 0UL));
+    ck_ret(c, -T_EINVAL, "T24 TSYNC_ESRCH 缺 TSYNC -EINVAL");
+    (void)(call(c, T_NR_SECCOMP, T_SEC_FILTER, T_SEC_F_BOGUS,
+                   u_ptr(T_DATA_OFF), 0UL));
+    ck_ret(c, -T_EINVAL, "T24 未知 flag -EINVAL");
+
+    sec_install(c, 1u);
+    ck_ret(c, 0, "T24 第 2 个滤镜");
+    sec_install(c, 1u);
+    ck_ret(c, 0, "T24 第 3 个滤镜");
+    sec_install(c, 1u);
+    ck_ret(c, -T_ENOMEM, "T24 第 4 个滤镜 -ENOMEM");
+
+    /* ---- J: 滤镜也能拦 seccomp 自身 ---- */
+    fresh(c);
+    sec_insn(0u, (uint16)(T_BPF_LD | T_BPF_W | T_BPF_ABS), 0u, 0u, 0u);
+    sec_insn(1u, (uint16)(T_BPF_JMP | T_BPF_JEQ | T_BPF_K), 0u, 1u,
+             (uint32)T_NR_SECCOMP);
+    sec_insn(2u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ERRNO | 1u);
+    sec_insn(3u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ALLOW);
+    sec_install(c, 4u);
+    ck_ret(c, 0, "T24 装「拦 seccomp 自身」滤镜");
+    sec_install(c, 1u);
+    ck_ret(c, -1, "T24 之后再装滤镜被拦成 -1");
+
+    /* ---- K: 解释器指令覆盖（ALU-X / TAX / LD-IMM / JMP-X / JA） ---- */
+    /* ALU-X 全链：A=nr(172), X=3；每个 X 算子走一遍，末值 42 → errno 42。 */
+    fresh(c);
+    sec_insn(0u,  (uint16)(T_BPF_LD | T_BPF_W | T_BPF_ABS), 0u, 0u, 0u);    /* A=172 */
+    sec_insn(1u,  (uint16)(T_BPF_LDX | T_BPF_W | T_BPF_IMM), 0u, 0u, 3u);   /* X=3 */
+    sec_insn(2u,  (uint16)(T_BPF_ALU | T_BPF_ADD | T_BPF_X), 0u, 0u, 0u);   /* 175 */
+    sec_insn(3u,  (uint16)(T_BPF_ALU | T_BPF_SUB | T_BPF_X), 0u, 0u, 0u);   /* 172 */
+    sec_insn(4u,  (uint16)(T_BPF_ALU | T_BPF_MUL | T_BPF_X), 0u, 0u, 0u);   /* 516 */
+    sec_insn(5u,  (uint16)(T_BPF_ALU | T_BPF_MOD | T_BPF_X), 0u, 0u, 0u);   /* 0 */
+    sec_insn(6u,  (uint16)(T_BPF_ALU | T_BPF_OR  | T_BPF_X), 0u, 0u, 0u);   /* 3 */
+    sec_insn(7u,  (uint16)(T_BPF_ALU | T_BPF_AND | T_BPF_X), 0u, 0u, 0u);   /* 3 */
+    sec_insn(8u,  (uint16)(T_BPF_ALU | T_BPF_LSH | T_BPF_X), 0u, 0u, 0u);   /* 24 */
+    sec_insn(9u,  (uint16)(T_BPF_ALU | T_BPF_RSH | T_BPF_X), 0u, 0u, 0u);   /* 3 */
+    sec_insn(10u, (uint16)(T_BPF_ALU | T_BPF_XOR | T_BPF_X), 0u, 0u, 0u);   /* 0 */
+    sec_insn(11u, (uint16)(T_BPF_ALU | T_BPF_ADD | T_BPF_K), 0u, 0u, 42u);  /* 42 */
+    sec_insn(12u, (uint16)(T_BPF_ALU | T_BPF_OR  | T_BPF_K), 0u, 0u,
+             (uint32)T_SEC_ERRNO);
+    sec_insn(13u, (uint16)(T_BPF_RET | T_BPF_A), 0u, 0u, 0u);
+    sec_install(c, 14u);
+    ck_ret(c, 0, "T24 装 ALU-X 全链滤镜");
+    (void)(call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL));
+    ck_ret(c, -42, "T24 ALU-X 全链结果 errno 42");
+
+    /* TAX：把 A 移到 X 再 TXA 搬回，末值 42。 */
+    fresh(c);
+    sec_insn(0u, (uint16)(T_BPF_LD | T_BPF_W | T_BPF_ABS), 0u, 0u, 0u);     /* A=172 */
+    sec_insn(1u, (uint16)(T_BPF_MISC | T_BPF_TAX), 0u, 0u, 0u);             /* X=A=172 */
+    sec_insn(2u, (uint16)(T_BPF_MISC | T_BPF_TXA), 0u, 0u, 0u);             /* A=X=172 */
+    sec_insn(3u, (uint16)(T_BPF_ALU | T_BPF_SUB | T_BPF_K), 0u, 0u, 130u);  /* 42 */
+    sec_insn(4u, (uint16)(T_BPF_ALU | T_BPF_OR  | T_BPF_K), 0u, 0u,
+             (uint32)T_SEC_ERRNO);
+    sec_insn(5u, (uint16)(T_BPF_RET | T_BPF_A), 0u, 0u, 0u);
+    sec_install(c, 6u);
+    ck_ret(c, 0, "T24 装 TAX 滤镜");
+    (void)(call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL));
+    ck_ret(c, -42, "T24 TAX 把 A 移到 X → errno 42");
+
+    /* LD|IMM：立即数直接进 A。 */
+    fresh(c);
+    sec_insn(0u, (uint16)(T_BPF_LD | T_BPF_IMM), 0u, 0u, 42u);              /* A=42 */
+    sec_insn(1u, (uint16)(T_BPF_ALU | T_BPF_OR | T_BPF_K), 0u, 0u,
+             (uint32)T_SEC_ERRNO);
+    sec_insn(2u, (uint16)(T_BPF_RET | T_BPF_A), 0u, 0u, 0u);
+    sec_install(c, 3u);
+    ck_ret(c, 0, "T24 装 LD-IMM 滤镜");
+    (void)(call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL));
+    ck_ret(c, -42, "T24 LD IMM 立即数 → errno 42");
+
+    /* JMP-X（JGT/JGE/JSET）与合法 JA：全部走真分支落到 errno 42。 */
+    fresh(c);
+    sec_insn(0u, (uint16)(T_BPF_LD | T_BPF_W | T_BPF_ABS), 0u, 0u, 0u);    /* A=172 */
+    sec_insn(1u, (uint16)(T_BPF_LDX | T_BPF_W | T_BPF_IMM), 0u, 0u, 100u); /* X=100 */
+    sec_insn(2u, (uint16)(T_BPF_JMP | T_BPF_JGT | T_BPF_X), 1u, 0u, 0u);   /* 真→pc4 */
+    sec_insn(3u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ERRNO | 1u);
+    sec_insn(4u, (uint16)(T_BPF_JMP | T_BPF_JGE | T_BPF_X), 0u, 1u, 0u);   /* 真→pc5 */
+    sec_insn(5u, (uint16)(T_BPF_JMP | T_BPF_JSET | T_BPF_X), 1u, 0u, 0u);  /* 真→pc7 */
+    sec_insn(6u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ERRNO | 2u);
+    sec_insn(7u, (uint16)(T_BPF_JMP | T_BPF_JA), 0u, 0u, 0u);              /* pc+=0 */
+    sec_insn(8u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ERRNO | 42u);
+    sec_install(c, 9u);
+    ck_ret(c, 0, "T24 装 JMP-X/JA 滤镜");
+    (void)(call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL));
+    ck_ret(c, -42, "T24 JGT/JGE/JSET X 与 JA 走对 → errno 42");
+
+    /* STRICT 白名单：write 不被拦（守卫「已进 STRICT 但号在白名单」那条分支）。 */
+    fresh(c);
+    (void)(call(c, T_NR_SECCOMP, T_SEC_STRICT, 0UL, 0UL, 0UL));
+    ck_ret(c, 0, "T24 进 STRICT");
+    (void)(call(c, T_NR_WRITE, 1UL, u_ptr(T_STR_OFF), 1UL, 0UL));
+    sec_ck_alive(c, "T24 STRICT 下 write 白名单放行（未杀）");
+
+    /* 已装 FILTER 再进 STRICT：如实 -EINVAL（不回退）。 */
+    fresh(c);
+    sec_insn(0u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ALLOW);
+    sec_install(c, 1u);
+    ck_ret(c, 0, "T24 装全放行滤镜");
+    (void)(call(c, T_NR_SECCOMP, T_SEC_STRICT, 0UL, 0UL, 0UL));
+    ck_ret(c, -T_EINVAL, "T24 已装 FILTER 再进 STRICT -EINVAL");
+
+    /* FILTER 的 sock_fprog 指针越窗 → 读头部失败 -EFAULT。 */
+    fresh(c);
+    sec_fprog(1u);
+    (void)(call(c, T_NR_SECCOMP, T_SEC_FILTER, 0UL,
+                U_BASE + (unsigned long)U_SIZE + 0x2000UL, 0UL));
+    ck_ret(c, -T_EFAULT, "T24 FILTER fprog 指针越窗 -EFAULT");
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 /* 两档各一个读数：asm-generic 档读 "LINUX-ABI HOST OK"，ARM 档读
@@ -22855,6 +23454,7 @@ int main(void)
     t_t6b(&c);
     t_t23(&c);
     t_t23b(&c);
+    t_t24(&c);
     t_t7(&c);
 #if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
     t_t8(&c);
