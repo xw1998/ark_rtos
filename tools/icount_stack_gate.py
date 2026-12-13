@@ -340,7 +340,21 @@ def run_qemu(qemu, seconds, log_path):
         cwd=BUILD_DIR, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT)
     buf = b""
     try:
-        s = socket.create_connection(("127.0.0.1", PORT), timeout=10)
+        # QEMU 的 TCP 串口是异步 bind：Popen 返回时端口可能还没 LISTEN，
+        # 直接连会拿到 WinError 10061（不是本门禁要判的缺陷）。这里只做
+        # 有界等待（<=10 s，且 QEMU 提前退出就立刻失败），不放宽任何判据。
+        s = None
+        t_conn = time.time()
+        while time.time() - t_conn < 10.0:
+            if p.poll() is not None:
+                break
+            try:
+                s = socket.create_connection(("127.0.0.1", PORT), timeout=1.0)
+                break
+            except OSError:
+                time.sleep(0.1)
+        if s is None:
+            raise RuntimeError("QEMU 串口 10 s 内未就绪（qemu 进程 rc=%s）" % p.poll())
         s.settimeout(0.5)
         t0 = time.time()
         asked = 0
