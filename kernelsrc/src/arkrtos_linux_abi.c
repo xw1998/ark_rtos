@@ -523,6 +523,7 @@
 #define LX_SYS_PROCESS_VM_WRITEV     (271u)
 #define LX_SYS_KCMP                  (272u)
 #define LX_SYS_SECCOMP               (277u)
+#define LX_SYS_BPF                   (280u)
 #define LX_SYS_MEMFD_CREATE          (279u)
 #define LX_SYS_BPF                   (280u)
 #define LX_SYS_USERFAULTFD           (282u)
@@ -787,6 +788,7 @@ static const lx_arm_nr_t s_arm_nr[] =
     { 184u, LX_SYS_SETDOMAINNAME },
 
     /* 其它 */
+    { 386u, LX_SYS_BPF },         /* ARM 386 = bpf */
     { 122u, LX_SYS_UNAME },
     { 263u, LX_SYS_CLOCK_GETTIME }
 };
@@ -1065,6 +1067,8 @@ static uint32 lx_nr_norm(uint32 nr)
 /* T19：io_uring 对象（425/426/427）。pipe 一格装 s_uring 的下标；
  * 属对象类 fd（kind >= LX_FD_EVENTFD），fork 不复制。 */
 #define LX_FD_URING                 (15u)
+#define LX_FD_BPF_MAP               (16u)   /* T25：bpf map 对象 fd */
+#define LX_FD_BPF_PROG              (17u)   /* T25：bpf 程序对象 fd */
 /* socketpair 的地址族：只做本机域，与套接字档无关，永远可用。 */
 #define LX_AF_UNIX                  (1)
 /* socketpair 也用到 type/flags 这几个常量；套接字档关掉时它们不在 LX_AF_INET
@@ -2166,6 +2170,88 @@ typedef struct
 } lx_uring_t;
 
 static lx_uring_t s_uring[LX_URING_MAX];
+
+/* ------------------------------------------------ T25：bpf(280) 真实现（受限）
+ *
+ * 做成**受限真实现**：map 与 classic BPF 程序都是内核常驻对象 —— 建表、读写
+ * 元素、装载程序、查询对象信息、以及 BPF_PROG_TEST_RUN 把程序在给定的报文
+ * 上**真跑一遍**，都是可兑现的动作。没有 attach 通路（本层没有套接字过滤挂
+ * 点、没有 tracepoint、没有 cgroup），所以不会有任何真实的包／事件经过这些
+ * 程序 —— 这条边界写进 docs §3.2，不把它说成「沙箱」或「过滤器已生效」。
+ *
+ * bpf_attr 的布局照抄 uapi/linux/bpf.h：union 里 `__aligned_u64` 在 ILP32 上
+ * 仍然是 8 字节槽（低 32 位放指针），所以偏移在两种位宽下一致，
+ * lx_bpf_uptr() 只按位宽决定取几位。
+ */
+#define LX_BPF_ATTR_MAX             (128u)
+#define LX_BPF_MAP_MAX              (3u)
+#define LX_BPF_PROG_MAX             (3u)
+#define LX_BPF_ENTRY_MAX            (8u)
+#define LX_BPF_KEY_MAX              (32u)
+#define LX_BPF_VAL_MAX              (64u)
+#define LX_BPF_INSNS_MAX            (256u)
+#define LX_BPF_PKT_MAX              (512u)
+#define LX_BPF_NAME_MAX             (16u)
+#define LX_BPF_MEM_SLOTS            (16u)
+#define LX_BPF_INFO_BYTES           (96u)
+
+/* enum bpf_cmd（uapi/linux/bpf.h）。 */
+#define LX_BPF_MAP_CREATE           (0u)
+#define LX_BPF_MAP_LOOKUP_ELEM      (1u)
+#define LX_BPF_MAP_UPDATE_ELEM      (2u)
+#define LX_BPF_MAP_DELETE_ELEM      (3u)
+#define LX_BPF_MAP_GET_NEXT_KEY     (4u)
+#define LX_BPF_PROG_LOAD            (5u)
+#define LX_BPF_OBJ_PIN              (6u)
+#define LX_BPF_OBJ_GET              (7u)
+#define LX_BPF_PROG_ATTACH          (8u)
+#define LX_BPF_PROG_DETACH          (9u)
+#define LX_BPF_PROG_TEST_RUN        (10u)
+#define LX_BPF_PROG_GET_NEXT_ID     (11u)
+#define LX_BPF_MAP_GET_NEXT_ID      (12u)
+#define LX_BPF_PROG_GET_FD_BY_ID    (13u)
+#define LX_BPF_MAP_GET_FD_BY_ID     (14u)
+#define LX_BPF_OBJ_GET_INFO_BY_FD   (15u)
+
+/* enum bpf_map_type / bpf_prog_type / bpf_map_flags。 */
+#define LX_BPF_MAP_TYPE_HASH        (1u)
+#define LX_BPF_MAP_TYPE_ARRAY       (2u)
+#define LX_BPF_PROG_TYPE_SOCKFLT    (1u)
+#define LX_BPF_ANY                  (0u)
+#define LX_BPF_NOEXIST              (1u)
+#define LX_BPF_EXIST                (2u)
+
+typedef struct
+{
+    uint8  used;
+    uint8  refs;
+    uint8  map_type;
+    uint8  key_size;
+    uint16 value_size;
+    uint16 max_entries;
+    uint32 flags;
+    uint32 id;
+    char   name[LX_BPF_NAME_MAX];
+    uint8  ent_used[LX_BPF_ENTRY_MAX];
+    uint8  key[LX_BPF_ENTRY_MAX][LX_BPF_KEY_MAX];
+    uint8  val[LX_BPF_ENTRY_MAX][LX_BPF_VAL_MAX];
+} lx_bpf_map_t;
+
+typedef struct
+{
+    uint8  used;
+    uint8  refs;
+    uint8  prog_type;
+    uint16 insn_cnt;
+    uint32 id;
+    uint32 load_ms;
+    char   name[LX_BPF_NAME_MAX];
+    lx_bpf_insn_t insn[LX_BPF_INSNS_MAX];
+} lx_bpf_prog_t;
+
+static lx_bpf_map_t  s_bpf_map[LX_BPF_MAP_MAX];
+static lx_bpf_prog_t s_bpf_prog[LX_BPF_PROG_MAX];
+static uint32 s_bpf_seq = 0u;
 static int32 lx_uring_mmap_ring(void *p_ctx, int32 idx, uint32 len, uint32 off);
 
 /* ---- T10：POSIX 消息队列对象（180-185 / 418 / 419） ----
@@ -2221,7 +2307,7 @@ static lx_mq_wait_t s_mq_wait[ARKRTOS_TASK_MAX_NUM];
 
 static uint8 lx_sig_pending_unblocked(void);
 
-/* kind 是不是「对象类」（6..12）。fork 复制 fd 表时这些槽不进子进程：净层
+/* kind 是不是「对象类」（6..12、15..17）。fork 复制 fd 表时这些槽不进子进程：净层
  * 没有跨进程共享对象的语义，给一个指向父对象的假句柄比拒绝更糟。 */
 static uint8 lx_obj_kind(uint8 kind)
 {
@@ -2244,6 +2330,8 @@ static void lx_obj_inc(uint8 kind, uint8 idx)
     case LX_FD_PIDFD: if((idx < LX_PIDFD_MAX) && (s_pidfd[idx].used != 0u)) { s_pidfd[idx].refs++; } return;
     case LX_FD_MQ: if((idx < LX_MQ_MAX) && (s_mq[idx].used != 0u)) { s_mq[idx].refs++; } return;
     case LX_FD_URING: if((idx < LX_URING_MAX) && (s_uring[idx].used != 0u)) { s_uring[idx].refs++; } return;
+    case LX_FD_BPF_MAP: if((idx < LX_BPF_MAP_MAX) && (s_bpf_map[idx].used != 0u)) { s_bpf_map[idx].refs++; } return;
+    case LX_FD_BPF_PROG: if((idx < LX_BPF_PROG_MAX) && (s_bpf_prog[idx].used != 0u)) { s_bpf_prog[idx].refs++; } return;
     default: return;
     }
 }
@@ -2336,6 +2424,27 @@ static void lx_obj_dec(uint8 kind, uint8 idx)
                 s_uring[idx].sq_va = 0u;  s_uring[idx].sq_len = 0u;
                 s_uring[idx].cq_va = 0u;  s_uring[idx].cq_len = 0u;
                 s_uring[idx].sqe_va = 0u; s_uring[idx].sqe_len = 0u;
+            }
+        }
+        return;
+    case LX_FD_BPF_MAP:
+        if((idx < LX_BPF_MAP_MAX) && (s_bpf_map[idx].used != 0u) && (s_bpf_map[idx].refs > 0u))
+        {
+            s_bpf_map[idx].refs--;
+            if(s_bpf_map[idx].refs == 0u)
+            {
+                /* 常驻内核内存：最后一个 fd 关掉就整格作废（不落盘）。 */
+                s_bpf_map[idx].used = 0u;
+            }
+        }
+        return;
+    case LX_FD_BPF_PROG:
+        if((idx < LX_BPF_PROG_MAX) && (s_bpf_prog[idx].used != 0u) && (s_bpf_prog[idx].refs > 0u))
+        {
+            s_bpf_prog[idx].refs--;
+            if(s_bpf_prog[idx].refs == 0u)
+            {
+                s_bpf_prog[idx].used = 0u;
             }
         }
         return;
@@ -9728,6 +9837,8 @@ static int32 lx_read_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
         return lx_sp_read(p_ctx, idx, ua, want, 0u);
     case LX_FD_EPOLL:
     case LX_FD_PIDFD:
+    case LX_FD_BPF_MAP:
+    case LX_FD_BPF_PROG:
         return -LX_EINVAL;
     default:
         break;
@@ -9903,6 +10014,8 @@ static int32 lx_write_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
     case LX_FD_EPOLL:
     case LX_FD_INOTIFY:
     case LX_FD_PIDFD:
+    case LX_FD_BPF_MAP:
+    case LX_FD_BPF_PROG:
         return -LX_EINVAL;
     default:
         break;
@@ -23843,7 +23956,6 @@ static const lx_unsup_t s_lx_unsup[] =
     {  244u, -LX_ENOSYS },   /* arch_specific_syscall */
     {  262u, -LX_ENOSYS },   /* fanotify_init */
     {  263u, -LX_ENOSYS },   /* fanotify_mark */
-    {  280u, -LX_ENOSYS },   /* bpf */
     {  282u, -LX_ENOSYS },   /* userfaultfd */
     {  288u, -LX_ENOSYS },   /* pkey_mprotect */
     {  289u, -LX_ENOSYS },   /* pkey_alloc */
@@ -29233,6 +29345,1193 @@ static uint32 lx_sec_guard(void *p_svc_ctx, uint32 num)
     }
 }
 
+
+static uint32 lx_bpf_u32(const uint8 *a, uint32 off)
+{
+    return (uint32)a[off] | ((uint32)a[off + 1u] << 8) |
+           ((uint32)a[off + 2u] << 16) | ((uint32)a[off + 3u] << 24);
+}
+
+static void lx_bpf_put32(uint8 *a, uint32 off, uint32 v)
+{
+    a[off]      = (uint8)(v & 0xFFu);
+    a[off + 1u] = (uint8)((v >> 8) & 0xFFu);
+    a[off + 2u] = (uint8)((v >> 16) & 0xFFu);
+    a[off + 3u] = (uint8)((v >> 24) & 0xFFu);
+}
+
+/* union bpf_attr 里 8 字节槽上的指针：LE 低半在 off、高半在 off+4。ILP32
+ * 只有低 32 位有意义（用户写进去的就是 32 位指针，高半是 0）。 */
+static unsigned long lx_bpf_uptr(const uint8 *a, uint32 off)
+{
+#if (LX_ABI_ILP32 == 1)
+    return (unsigned long)lx_bpf_u32(a, off);
+#else
+    return (unsigned long)(((unsigned long long)lx_bpf_u32(a, off + 4u) << 32) |
+                           (unsigned long long)lx_bpf_u32(a, off));
+#endif
+}
+
+
+/* 回填单个 32 位出参到用户 attr（内核用 copy_to_user 整块回写，这里按字段写，
+ * 效果相同且不覆盖用户传进来的其它字段）。 */
+static int32 lx_bpf_put_user32(unsigned long uattr, uint32 off, uint32 v)
+{
+    uint32 b[1];
+
+    b[0] = v;
+    if(arkrtos_copy_to_user((void *)(uattr + off), b, 4u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    return 0;
+}
+
+
+/* fd → map 对象槽；不是 map fd 回 -EINVAL（内核 __bpf_map_get 的 FMODE_BPF
+ * 检查），fd 不存在回 -EBADF。 */
+static int32 lx_bpf_map_of(int32 fd)
+{
+    int32 idx = lx_fd_find(fd);
+
+    if(idx < 0)
+    {
+        return -LX_EBADF;
+    }
+    if(s_fd[idx].kind != (uint8)LX_FD_BPF_MAP)
+    {
+        return -LX_EINVAL;
+    }
+    return (int32)s_fd[idx].pipe;
+}
+
+static int32 lx_bpf_prog_of(int32 fd)
+{
+    int32 idx = lx_fd_find(fd);
+
+    if(idx < 0)
+    {
+        return -LX_EBADF;
+    }
+    if(s_fd[idx].kind != (uint8)LX_FD_BPF_PROG)
+    {
+        return -LX_EINVAL;
+    }
+    return (int32)s_fd[idx].pipe;
+}
+
+static uint32 lx_bpf_slot_free_map(void)
+{
+    uint32 i;
+
+    for(i = 0u; i < (uint32)LX_BPF_MAP_MAX; i++)
+    {
+        if(s_bpf_map[i].used == 0u)
+        {
+            return i;
+        }
+    }
+    return (uint32)LX_BPF_MAP_MAX;
+}
+
+static uint32 lx_bpf_slot_free_prog(void)
+{
+    uint32 i;
+
+    for(i = 0u; i < (uint32)LX_BPF_PROG_MAX; i++)
+    {
+        if(s_bpf_prog[i].used == 0u)
+        {
+            return i;
+        }
+    }
+    return (uint32)LX_BPF_PROG_MAX;
+}
+
+static uint8 lx_bpf_key_eq(const uint8 *x, const uint8 *y, uint32 n)
+{
+    uint32 i;
+
+    for(i = 0u; i < n; i++)
+    {
+        if(x[i] != y[i])
+        {
+            return 0u;
+        }
+    }
+    return 1u;
+}
+
+/* ---- classic BPF 报文取数 ----
+ * 内核的 LD_ABS/LD_IND 从报文里按**大端**取 1/2/4 字节；越界一律给 0（Linux
+ * 的 skb_load 在报文不足时也是 0，程序靠这个 0 做「短包丢弃」判断）。 */
+static uint32 lx_bpf_pkt_ld(const uint8 *pkt, uint32 plen, uint32 off, uint32 bytes)
+{
+    uint32 v = 0u;
+    uint32 i;
+
+    if((off > plen) || (bytes > (plen - off)))
+    {
+        return 0u;
+    }
+    for(i = 0u; i < bytes; i++)
+    {
+        v = (v << 8) | (uint32)pkt[off + i];
+    }
+    return v;
+}
+
+/* 装程序前的校验：逐条按内核 bpf_check_classic 的判据过一遍（跳转必须落在
+ * 程序内、M[] 下标 < 16、除零的 K 形拒收、未知 opcode 拒收）。返回 0 = 接受。 */
+static int32 lx_bpf_verify(const lx_bpf_insn_t *p, uint32 len)
+{
+    uint32 i;
+
+    for(i = 0u; i < len; i++)
+    {
+        uint16 code = p[i].code;
+
+        switch(code)
+        {
+        case (LX_BPF_LD  | LX_BPF_W | LX_BPF_ABS):   /* 0x20 */
+        case (LX_BPF_LD  | LX_BPF_H | LX_BPF_ABS):   /* 0x28 */
+        case (LX_BPF_LD  | LX_BPF_B | LX_BPF_ABS):   /* 0x30 */
+        case (LX_BPF_LD  | LX_BPF_W | LX_BPF_IND):   /* 0x40 */
+        case (LX_BPF_LD  | LX_BPF_H | LX_BPF_IND):   /* 0x48 */
+        case (LX_BPF_LD  | LX_BPF_B | LX_BPF_IND):   /* 0x50 */
+        case (LX_BPF_LD  | LX_BPF_W | LX_BPF_LEN):   /* 0x80 */
+        case (LX_BPF_LD  | LX_BPF_IMM):            /* 0x00 */
+        case (LX_BPF_LDX | LX_BPF_W | LX_BPF_IMM):   /* 0x01 */
+        case (LX_BPF_LDX | LX_BPF_W | LX_BPF_LEN):   /* 0x81 */
+        case (LX_BPF_LDX | LX_BPF_B | LX_BPF_MSH):   /* 0xb1 */
+        case (LX_BPF_ALU | LX_BPF_ADD | LX_BPF_K):   /* 0x04 */
+        case (LX_BPF_ALU | LX_BPF_SUB | LX_BPF_K):
+        case (LX_BPF_ALU | LX_BPF_MUL | LX_BPF_K):
+        case (LX_BPF_ALU | LX_BPF_OR  | LX_BPF_K):
+        case (LX_BPF_ALU | LX_BPF_AND | LX_BPF_K):
+        case (LX_BPF_ALU | LX_BPF_LSH | LX_BPF_K):
+        case (LX_BPF_ALU | LX_BPF_RSH | LX_BPF_K):
+        case (LX_BPF_ALU | LX_BPF_XOR | LX_BPF_K):
+        case (LX_BPF_ALU | LX_BPF_NEG | LX_BPF_K):
+        case (LX_BPF_ALU | LX_BPF_ADD | LX_BPF_X):
+        case (LX_BPF_ALU | LX_BPF_SUB | LX_BPF_X):
+        case (LX_BPF_ALU | LX_BPF_MUL | LX_BPF_X):
+        case (LX_BPF_ALU | LX_BPF_OR  | LX_BPF_X):
+        case (LX_BPF_ALU | LX_BPF_AND | LX_BPF_X):
+        case (LX_BPF_ALU | LX_BPF_LSH | LX_BPF_X):
+        case (LX_BPF_ALU | LX_BPF_RSH | LX_BPF_X):
+        case (LX_BPF_ALU | LX_BPF_XOR | LX_BPF_X):
+        case (LX_BPF_ALU | LX_BPF_DIV | LX_BPF_X):
+        case (LX_BPF_ALU | LX_BPF_MOD | LX_BPF_X):
+        case (LX_BPF_MISC | LX_BPF_TAX):          /* 0x07 */
+        case (LX_BPF_MISC | LX_BPF_TXA):          /* 0x87 */
+        case (LX_BPF_RET | LX_BPF_K):             /* 0x06 */
+        case (LX_BPF_RET | LX_BPF_A):             /* 0x16 */
+            break;
+
+        case (LX_BPF_LD  | LX_BPF_W | LX_BPF_MEM):   /* 0x60 */
+        case (LX_BPF_LDX | LX_BPF_W | LX_BPF_MEM):   /* 0x61 */
+        case (LX_BPF_ST):                          /* 0x02 */
+        case (LX_BPF_STX):                         /* 0x03 */
+            if(p[i].k >= (uint32)LX_BPF_MEM_SLOTS)
+            {
+                return -LX_EINVAL;
+            }
+            break;
+
+        case (LX_BPF_ALU | LX_BPF_DIV | LX_BPF_K):   /* 0x34：k==0 拒收 */
+        case (LX_BPF_ALU | LX_BPF_MOD | LX_BPF_K):   /* 0x94 */
+            if(p[i].k == 0u)
+            {
+                return -LX_EINVAL;
+            }
+            break;
+
+        case (LX_BPF_JMP | LX_BPF_JA):             /* 0x05 */
+            if((i + 1u + p[i].k) >= len)
+            {
+                return -LX_EINVAL;
+            }
+            break;
+
+        case (LX_BPF_JMP | LX_BPF_JEQ | LX_BPF_K):   /* 0x15 */
+        case (LX_BPF_JMP | LX_BPF_JGT | LX_BPF_K):
+        case (LX_BPF_JMP | LX_BPF_JGE | LX_BPF_K):
+        case (LX_BPF_JMP | LX_BPF_JSET| LX_BPF_K):
+        case (LX_BPF_JMP | LX_BPF_JEQ | LX_BPF_X):
+        case (LX_BPF_JMP | LX_BPF_JGT | LX_BPF_X):
+        case (LX_BPF_JMP | LX_BPF_JGE | LX_BPF_X):
+        case (LX_BPF_JMP | LX_BPF_JSET| LX_BPF_X):
+            if(((i + 1u + p[i].jt) >= len) ||
+               ((i + 1u + p[i].jf) >= len))
+            {
+                return -LX_EINVAL;
+            }
+            break;
+
+        default:
+            /* LD|IND 的 H/B 之外的变体、LDX 的 ABS/IND、未知类：一律拒收。 */
+            return -LX_EINVAL;
+        }
+    }
+    return 0;
+}
+
+/* 解释执行：A/X 两个 32 位寄存器 + M[16] 暂存。返回程序的返回值（socket
+ * filter 里这个值就是「保留多少字节」）。跑到尾后按 0（丢弃）返回 —— 校验
+ * 器不强制末条是 RET（内核同样不强制），所以这里必须有确定的答案而不是
+ * 未定义行为。 */
+static uint32 lx_bpf_exec(const lx_bpf_insn_t *p, uint32 len,
+                          const uint8 *pkt, uint32 plen)
+{
+    uint32 a = 0u;
+    uint32 x = 0u;
+    uint32 pc = 0u;
+    uint32 mem[LX_BPF_MEM_SLOTS];
+    uint32 i;
+
+    for(i = 0u; i < (uint32)LX_BPF_MEM_SLOTS; i++)
+    {
+        mem[i] = 0u;
+    }
+
+    while(pc < len)
+    {
+        const lx_bpf_insn_t *in = &p[pc];
+        uint16 code = in->code;
+
+        pc++;
+        switch(code)
+        {
+        case (LX_BPF_LD  | LX_BPF_W | LX_BPF_ABS): a = lx_bpf_pkt_ld(pkt, plen, in->k, 4u); break;
+        case (LX_BPF_LD  | LX_BPF_H | LX_BPF_ABS): a = lx_bpf_pkt_ld(pkt, plen, in->k, 2u); break;
+        case (LX_BPF_LD  | LX_BPF_B | LX_BPF_ABS): a = lx_bpf_pkt_ld(pkt, plen, in->k, 1u); break;
+        case (LX_BPF_LD  | LX_BPF_W | LX_BPF_IND): a = lx_bpf_pkt_ld(pkt, plen, x + in->k, 4u); break;
+        case (LX_BPF_LD  | LX_BPF_H | LX_BPF_IND): a = lx_bpf_pkt_ld(pkt, plen, x + in->k, 2u); break;
+        case (LX_BPF_LD  | LX_BPF_B | LX_BPF_IND): a = lx_bpf_pkt_ld(pkt, plen, x + in->k, 1u); break;
+        case (LX_BPF_LD  | LX_BPF_W | LX_BPF_LEN): a = plen; break;
+        case (LX_BPF_LD  | LX_BPF_IMM):            a = in->k; break;
+        case (LX_BPF_LD  | LX_BPF_W | LX_BPF_MEM): a = mem[in->k & 0x0Fu]; break;
+        case (LX_BPF_LDX | LX_BPF_W | LX_BPF_IMM): x = in->k; break;
+        case (LX_BPF_LDX | LX_BPF_W | LX_BPF_LEN): x = plen; break;
+        case (LX_BPF_LDX | LX_BPF_W | LX_BPF_MEM): x = mem[in->k & 0x0Fu]; break;
+        case (LX_BPF_LDX | LX_BPF_B | LX_BPF_MSH):
+            x = (lx_bpf_pkt_ld(pkt, plen, in->k, 1u) & 0x0Fu) << 2;
+            break;
+        case (LX_BPF_ST):  mem[in->k & 0x0Fu] = a; break;
+        case (LX_BPF_STX): mem[in->k & 0x0Fu] = x; break;
+        case (LX_BPF_ALU | LX_BPF_ADD | LX_BPF_K): a += in->k; break;
+        case (LX_BPF_ALU | LX_BPF_SUB | LX_BPF_K): a -= in->k; break;
+        case (LX_BPF_ALU | LX_BPF_MUL | LX_BPF_K): a *= in->k; break;
+        case (LX_BPF_ALU | LX_BPF_DIV | LX_BPF_K): a = (in->k == 0u) ? 0u : (a / in->k); break;
+        case (LX_BPF_ALU | LX_BPF_MOD | LX_BPF_K): a = (in->k == 0u) ? 0u : (a % in->k); break;
+        case (LX_BPF_ALU | LX_BPF_OR  | LX_BPF_K): a |= in->k; break;
+        case (LX_BPF_ALU | LX_BPF_AND | LX_BPF_K): a &= in->k; break;
+        case (LX_BPF_ALU | LX_BPF_LSH | LX_BPF_K): a = (in->k >= 32u) ? 0u : (a << in->k); break;
+        case (LX_BPF_ALU | LX_BPF_RSH | LX_BPF_K): a = (in->k >= 32u) ? 0u : (a >> in->k); break;
+        case (LX_BPF_ALU | LX_BPF_XOR | LX_BPF_K): a ^= in->k; break;
+        case (LX_BPF_ALU | LX_BPF_NEG | LX_BPF_K): a = (uint32)0u - a; break;
+        case (LX_BPF_ALU | LX_BPF_ADD | LX_BPF_X): a += x; break;
+        case (LX_BPF_ALU | LX_BPF_SUB | LX_BPF_X): a -= x; break;
+        case (LX_BPF_ALU | LX_BPF_MUL | LX_BPF_X): a *= x; break;
+        case (LX_BPF_ALU | LX_BPF_DIV | LX_BPF_X): a = (x == 0u) ? 0u : (a / x); break;
+        case (LX_BPF_ALU | LX_BPF_MOD | LX_BPF_X): a = (x == 0u) ? 0u : (a % x); break;
+        case (LX_BPF_ALU | LX_BPF_OR  | LX_BPF_X): a |= x; break;
+        case (LX_BPF_ALU | LX_BPF_AND | LX_BPF_X): a &= x; break;
+        case (LX_BPF_ALU | LX_BPF_LSH | LX_BPF_X): a = (x >= 32u) ? 0u : (a << x); break;
+        case (LX_BPF_ALU | LX_BPF_RSH | LX_BPF_X): a = (x >= 32u) ? 0u : (a >> x); break;
+        case (LX_BPF_ALU | LX_BPF_XOR | LX_BPF_X): a ^= x; break;
+        case (LX_BPF_MISC | LX_BPF_TAX): x = a; break;
+        case (LX_BPF_MISC | LX_BPF_TXA): a = x; break;
+        case (LX_BPF_JMP | LX_BPF_JA): pc += in->k; break;
+        case (LX_BPF_JMP | LX_BPF_JEQ | LX_BPF_K): pc += (a == in->k) ? in->jt : in->jf; break;
+        case (LX_BPF_JMP | LX_BPF_JGT | LX_BPF_K): pc += (a >  in->k) ? in->jt : in->jf; break;
+        case (LX_BPF_JMP | LX_BPF_JGE | LX_BPF_K): pc += (a >= in->k) ? in->jt : in->jf; break;
+        case (LX_BPF_JMP | LX_BPF_JSET| LX_BPF_K): pc += ((a & in->k) != 0u) ? in->jt : in->jf; break;
+        case (LX_BPF_JMP | LX_BPF_JEQ | LX_BPF_X): pc += (a == x) ? in->jt : in->jf; break;
+        case (LX_BPF_JMP | LX_BPF_JGT | LX_BPF_X): pc += (a >  x) ? in->jt : in->jf; break;
+        case (LX_BPF_JMP | LX_BPF_JGE | LX_BPF_X): pc += (a >= x) ? in->jt : in->jf; break;
+        case (LX_BPF_JMP | LX_BPF_JSET| LX_BPF_X): pc += ((a & x) != 0u) ? in->jt : in->jf; break;
+        case (LX_BPF_RET | LX_BPF_K): return in->k;
+        case (LX_BPF_RET | LX_BPF_A): return a;
+        default:
+            return 0u;      /* 校验阶段已拦住，这里只是不给未定义行为留门 */
+        }
+    }
+    return 0u;
+}
+
+/* 建表：类型/键值尺寸/条目数按内核的合法性判据过一遍，超预算的按 -EINVAL
+ * 拒收（不是悄悄缩小 —— 缩小的表会让程序读到「合法的空值」而不是断掉）。 */
+static int32 lx_bpf_map_create(const uint8 *a, uint32 size)
+{
+    uint32 mtype;
+    uint32 ksz;
+    uint32 vsz;
+    uint32 ment;
+    uint32 mflags;
+    uint32 inner;
+    uint32 node;
+    uint32 slot;
+    uint32 i;
+    int32  fd;
+
+    if(size < 44u)                          /* 到 map_name 末尾 */
+    {
+        return -LX_EINVAL;
+    }
+    mtype  = lx_bpf_u32(a, 0u);
+    ksz    = lx_bpf_u32(a, 4u);
+    vsz    = lx_bpf_u32(a, 8u);
+    ment   = lx_bpf_u32(a, 12u);
+    mflags = lx_bpf_u32(a, 16u);
+    inner  = lx_bpf_u32(a, 20u);
+    node   = lx_bpf_u32(a, 24u);
+    if((mtype != (uint32)LX_BPF_MAP_TYPE_HASH) &&
+       (mtype != (uint32)LX_BPF_MAP_TYPE_ARRAY))
+    {
+        return -LX_EINVAL;                  /* 未实现的 map 类型 */
+    }
+    if((vsz == 0u) || (vsz > (uint32)LX_BPF_VAL_MAX))
+    {
+        return -LX_EINVAL;
+    }
+    if((ment == 0u) || (ment > (uint32)LX_BPF_ENTRY_MAX))
+    {
+        return -LX_EINVAL;                  /* 超预算：如实拒收 */
+    }
+    if(mflags != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    if(inner != 0u)
+    {
+        return -LX_EINVAL;                  /* 无 map-in-map */
+    }
+    if((node != 0u) && (node != 0xFFFFFFFFu))
+    {
+        return -LX_EINVAL;
+    }
+    if(mtype == (uint32)LX_BPF_MAP_TYPE_ARRAY)
+    {
+        if(ksz != 4u)                       /* 内核：array 的 key 固定 4 字节 */
+        {
+            return -LX_EINVAL;
+        }
+    }
+    else if((ksz == 0u) || (ksz > (uint32)LX_BPF_KEY_MAX))
+    {
+        return -LX_EINVAL;
+    }
+    /* map_name：16 字节里必须有 NUL（内核 bpf_obj_name_cpy 同判）。 */
+    for(i = 0u; i < (uint32)LX_BPF_NAME_MAX; i++)
+    {
+        if(a[28u + i] == 0u)
+        {
+            break;
+        }
+    }
+    if(i == (uint32)LX_BPF_NAME_MAX)
+    {
+        return -LX_EINVAL;
+    }
+
+    slot = lx_bpf_slot_free_map();
+    if(slot >= (uint32)LX_BPF_MAP_MAX)
+    {
+        return -LX_ENFILE;
+    }
+    for(i = 0u; i < (uint32)sizeof(s_bpf_map[slot]); i++)
+    {
+        ((uint8 *)&s_bpf_map[slot])[i] = 0u;
+    }
+    s_bpf_map[slot].used        = 1u;
+    s_bpf_map[slot].refs        = 1u;
+    s_bpf_map[slot].map_type    = (uint8)mtype;
+    s_bpf_map[slot].key_size    = (uint8)ksz;
+    s_bpf_map[slot].value_size  = (uint16)vsz;
+    s_bpf_map[slot].max_entries = (uint16)ment;
+    s_bpf_map[slot].flags       = mflags;
+    s_bpf_seq++;
+    s_bpf_map[slot].id = s_bpf_seq;
+    for(i = 0u; i < (uint32)LX_BPF_NAME_MAX; i++)
+    {
+        s_bpf_map[slot].name[i] = (char)a[28u + i];
+    }
+    if(mtype == (uint32)LX_BPF_MAP_TYPE_ARRAY)
+    {
+        for(i = 0u; i < ment; i++)
+        {
+            s_bpf_map[slot].ent_used[i] = 1u;   /* array：每个下标都存在，值全 0 */
+        }
+    }
+    fd = lx_fd_install((uint8)LX_FD_BPF_MAP, (uint8)slot, (uint32)LX_FOBJ_CLOEXEC);
+    if(fd < 0)
+    {
+        s_bpf_map[slot].used = 0u;
+        return fd;
+    }
+    return fd;
+}
+
+static int32 lx_bpf_map_lookup(const uint8 *a, uint32 size)
+{
+    unsigned long ukey;
+    unsigned long uval;
+    int32  mi;
+    int32  ii;
+    lx_bpf_map_t *m;
+    uint8  k[LX_BPF_KEY_MAX];
+    uint32 idx;
+
+    if(size < 24u)
+    {
+        return -LX_EINVAL;
+    }
+    ukey = lx_bpf_uptr(a, 8u);
+    uval = lx_bpf_uptr(a, 16u);
+    mi = lx_bpf_map_of((int32)lx_bpf_u32(a, 0u));
+    if(mi < 0)
+    {
+        return mi;
+    }
+    m = &s_bpf_map[mi];
+    if((ukey == 0ul) || (uval == 0ul))
+    {
+        return -LX_EFAULT;
+    }
+    if(arkrtos_copy_from_user(k, (const void *)ukey, (uint32)m->key_size) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    if(m->map_type == (uint8)LX_BPF_MAP_TYPE_ARRAY)
+    {
+        idx = lx_bpf_u32(k, 0u);
+        if(idx >= (uint32)m->max_entries)
+        {
+            return -LX_ENOENT;              /* 内核：array 下标越界 = 没有这个键 */
+        }
+        ii = (int32)idx;
+    }
+    else
+    {
+        ii = -1;
+        for(idx = 0u; idx < (uint32)m->max_entries; idx++)
+        {
+            if((m->ent_used[idx] != 0u) &&
+               (lx_bpf_key_eq(m->key[idx], k, (uint32)m->key_size) != 0u))
+            {
+                ii = (int32)idx;
+                break;
+            }
+        }
+        if(ii < 0)
+        {
+            return -LX_ENOENT;
+        }
+    }
+    if(arkrtos_copy_to_user((void *)uval, m->val[ii], (uint32)m->value_size) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    return 0;
+}
+
+static int32 lx_bpf_map_update(const uint8 *a, uint32 size)
+{
+    unsigned long ukey;
+    unsigned long uval;
+    int32  mi;
+    lx_bpf_map_t *m;
+    uint8  k[LX_BPF_KEY_MAX];
+    uint8  v[LX_BPF_VAL_MAX];
+    uint32 flags;
+    uint32 idx;
+    uint32 slot;
+
+    if(size < 32u)
+    {
+        return -LX_EINVAL;
+    }
+    ukey  = lx_bpf_uptr(a, 8u);
+    uval  = lx_bpf_uptr(a, 16u);
+    flags = lx_bpf_u32(a, 24u);
+    mi = lx_bpf_map_of((int32)lx_bpf_u32(a, 0u));
+    if(mi < 0)
+    {
+        return mi;
+    }
+    m = &s_bpf_map[mi];
+    if(flags > (uint32)LX_BPF_EXIST)
+    {
+        return -LX_EINVAL;
+    }
+    if((ukey == 0ul) || (uval == 0ul))
+    {
+        return -LX_EFAULT;                  /* 内核不接受「用 NULL 删」，删有专用的号 */
+    }
+    if(arkrtos_copy_from_user(k, (const void *)ukey, (uint32)m->key_size) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    if(arkrtos_copy_from_user(v, (const void *)uval, (uint32)m->value_size) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    if(m->map_type == (uint8)LX_BPF_MAP_TYPE_ARRAY)
+    {
+        idx = lx_bpf_u32(k, 0u);
+        if(idx >= (uint32)m->max_entries)
+        {
+            return -LX_EINVAL;              /* 内核：array 越界 UPDATE 是 EINVAL */
+        }
+        if((flags == (uint32)LX_BPF_NOEXIST) && (m->ent_used[idx] != 0u))
+        {
+            return -LX_EEXIST;
+        }
+        if((flags == (uint32)LX_BPF_EXIST) && (m->ent_used[idx] == 0u))
+        {
+            return -LX_ENOENT;
+        }
+        m->ent_used[idx] = 1u;
+        for(slot = 0u; slot < (uint32)m->value_size; slot++)
+        {
+            m->val[idx][slot] = v[slot];
+        }
+        return 0;
+    }
+    /* hash：先找已有键。 */
+    idx = 0u;
+    while(idx < (uint32)m->max_entries)
+    {
+        if((m->ent_used[idx] != 0u) &&
+           (lx_bpf_key_eq(m->key[idx], k, (uint32)m->key_size) != 0u))
+        {
+            break;
+        }
+        idx++;
+    }
+    if(idx < (uint32)m->max_entries)
+    {
+        if(flags == (uint32)LX_BPF_NOEXIST)
+        {
+            return -LX_EEXIST;
+        }
+    }
+    else
+    {
+        if(flags == (uint32)LX_BPF_EXIST)
+        {
+            return -LX_ENOENT;
+        }
+        for(slot = 0u; slot < (uint32)m->max_entries; slot++)
+        {
+            if(m->ent_used[slot] == 0u)
+            {
+                break;
+            }
+        }
+        if(slot >= (uint32)m->max_entries)
+        {
+            return -LX_E2BIG;               /* 表满：内核同样是 E2BIG */
+        }
+        idx = slot;
+        m->ent_used[idx] = 1u;
+        for(slot = 0u; slot < (uint32)m->key_size; slot++)
+        {
+            m->key[idx][slot] = k[slot];
+        }
+    }
+    for(slot = 0u; slot < (uint32)m->value_size; slot++)
+    {
+        m->val[idx][slot] = v[slot];
+    }
+    return 0;
+}
+
+static int32 lx_bpf_map_delete(const uint8 *a, uint32 size)
+{
+    int32  mi;
+    lx_bpf_map_t *m;
+    uint8  k[LX_BPF_KEY_MAX];
+    uint32 idx;
+
+    if(size < 24u)
+    {
+        return -LX_EINVAL;
+    }
+    mi = lx_bpf_map_of((int32)lx_bpf_u32(a, 0u));
+    if(mi < 0)
+    {
+        return mi;
+    }
+    m = &s_bpf_map[mi];
+    if(m->map_type == (uint8)LX_BPF_MAP_TYPE_ARRAY)
+    {
+        return -LX_EINVAL;                  /* 内核：array 不能删元素 */
+    }
+    if(lx_bpf_uptr(a, 8u) == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    if(arkrtos_copy_from_user(k, (const void *)lx_bpf_uptr(a, 8u),
+                              (uint32)m->key_size) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    for(idx = 0u; idx < (uint32)m->max_entries; idx++)
+    {
+        if((m->ent_used[idx] != 0u) &&
+           (lx_bpf_key_eq(m->key[idx], k, (uint32)m->key_size) != 0u))
+        {
+            m->ent_used[idx] = 0u;
+            return 0;
+        }
+    }
+    return -LX_ENOENT;
+}
+
+static int32 lx_bpf_map_next_key(const uint8 *a, uint32 size)
+{
+    int32  mi;
+    lx_bpf_map_t *m;
+    unsigned long ukey;
+    unsigned long unext;
+    uint8  k[LX_BPF_KEY_MAX];
+    uint32 start;
+    uint32 next;
+    uint8  kb[4];
+
+    if(size < 24u)
+    {
+        return -LX_EINVAL;
+    }
+    mi = lx_bpf_map_of((int32)lx_bpf_u32(a, 0u));
+    if(mi < 0)
+    {
+        return mi;
+    }
+    m = &s_bpf_map[mi];
+    ukey  = lx_bpf_uptr(a, 8u);
+    unext = lx_bpf_uptr(a, 16u);
+    if(unext == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    if(m->map_type == (uint8)LX_BPF_MAP_TYPE_ARRAY)
+    {
+        start = 0u;
+        if(ukey != 0ul)
+        {
+            if(arkrtos_copy_from_user(kb, (const void *)ukey, 4u) != 0)
+            {
+                return -LX_EFAULT;
+            }
+            start = lx_bpf_u32(kb, 0u) + 1u;
+        }
+        if(start >= (uint32)m->max_entries)
+        {
+            return -LX_ENOENT;
+        }
+        lx_bpf_put32(kb, 0u, start);
+        if(arkrtos_copy_to_user((void *)unext, kb, 4u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        return 0;
+    }
+    /* hash：ukey 为 NULL 取第一项；否则取「给定键之后」的第一项。 */
+    if(ukey == 0ul)
+    {
+        start = 0u;
+    }
+    else
+    {
+        if(arkrtos_copy_from_user(k, (const void *)ukey, (uint32)m->key_size) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        for(start = 0u; start < (uint32)m->max_entries; start++)
+        {
+            if((m->ent_used[start] != 0u) &&
+               (lx_bpf_key_eq(m->key[start], k, (uint32)m->key_size) != 0u))
+            {
+                break;
+            }
+        }
+        if(start >= (uint32)m->max_entries)
+        {
+            return -LX_ENOENT;              /* 给的键不在表里 */
+        }
+        start++;
+    }
+    for(next = start; next < (uint32)m->max_entries; next++)
+    {
+        if(m->ent_used[next] != 0u)
+        {
+            if(arkrtos_copy_to_user((void *)unext, m->key[next],
+                                    (uint32)m->key_size) != 0)
+            {
+                return -LX_EFAULT;
+            }
+            return 0;
+        }
+    }
+    return -LX_ENOENT;
+}
+
+static int32 lx_bpf_prog_load(const uint8 *a, uint32 size)
+{
+    unsigned long uinsns;
+    unsigned long ulic;
+    uint32 ptype;
+    uint32 cnt;
+    uint32 log_level;
+    uint32 pflags;
+    uint32 attach;
+    uint32 slot;
+    uint32 i;
+    uint32 n;
+    char   lic[LX_BPF_NAME_MAX];
+    int32  fd;
+
+    if(size < 64u)                          /* 到 prog_name 末尾 */
+    {
+        return -LX_EINVAL;
+    }
+    ptype     = lx_bpf_u32(a, 0u);
+    cnt       = lx_bpf_u32(a, 4u);
+    uinsns    = lx_bpf_uptr(a, 8u);
+    ulic      = lx_bpf_uptr(a, 16u);
+    log_level = lx_bpf_u32(a, 24u);
+    pflags    = lx_bpf_u32(a, 44u);
+    attach    = lx_bpf_u32(a, 68u);
+    if(ptype != (uint32)LX_BPF_PROG_TYPE_SOCKFLT)
+    {
+        return -LX_EINVAL;                  /* 只认 socket filter */
+    }
+    if((cnt == 0u) || (cnt > (uint32)LX_BPF_INSNS_MAX))
+    {
+        return -LX_EINVAL;
+    }
+    if(uinsns == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    if(log_level != 0u)
+    {
+        /* 本层不产出 verifier 日志：要日志的调用如实拒收，而不是给一份空的
+         * 「日志」让调用方以为校验通过了没话说。 */
+        return -LX_EOPNOTSUPP;
+    }
+    if(pflags != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    if(attach != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    /* license 必须存在且非空（内核 bpf_prog_load 的 check）：数组里要有 NUL。 */
+    for(i = 0u; i < (uint32)LX_BPF_NAME_MAX; i++)
+    {
+        lic[i] = 0;
+    }
+    if(ulic != 0ul)
+    {
+        if(arkrtos_copy_from_user(lic, (const void *)ulic,
+                                  (uint32)LX_BPF_NAME_MAX) != 0)
+        {
+            /* 只拷到页边界之前也可能失败：按「读不到」如实 EFAULT。 */
+            return -LX_EFAULT;
+        }
+    }
+    for(n = 0u; n < (uint32)LX_BPF_NAME_MAX; n++)
+    {
+        if(lic[n] == 0)
+        {
+            break;
+        }
+    }
+    if(n == 0u)
+    {
+        return -LX_EINVAL;                  /* 空 license：内核拒收 */
+    }
+    slot = lx_bpf_slot_free_prog();
+    if(slot >= (uint32)LX_BPF_PROG_MAX)
+    {
+        return -LX_ENFILE;
+    }
+    for(i = 0u; i < (uint32)sizeof(s_bpf_prog[slot]); i++)
+    {
+        ((uint8 *)&s_bpf_prog[slot])[i] = 0u;
+    }
+    if(arkrtos_copy_from_user(s_bpf_prog[slot].insn, (const void *)uinsns,
+                              cnt * (uint32)sizeof(lx_bpf_insn_t)) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    if(lx_bpf_verify(s_bpf_prog[slot].insn, cnt) != 0)
+    {
+        return -LX_EINVAL;
+    }
+    s_bpf_prog[slot].used     = 1u;
+    s_bpf_prog[slot].refs     = 1u;
+    s_bpf_prog[slot].prog_type = (uint8)ptype;
+    s_bpf_prog[slot].insn_cnt  = (uint16)cnt;
+    s_bpf_prog[slot].load_ms   = arkrtos_kernel_get_time();
+    s_bpf_seq++;
+    s_bpf_prog[slot].id = s_bpf_seq;
+    for(i = 0u; i < (uint32)LX_BPF_NAME_MAX; i++)
+    {
+        s_bpf_prog[slot].name[i] = (char)a[48u + i];
+    }
+    fd = lx_fd_install((uint8)LX_FD_BPF_PROG, (uint8)slot, (uint32)LX_FOBJ_CLOEXEC);
+    if(fd < 0)
+    {
+        s_bpf_prog[slot].used = 0u;
+        return fd;
+    }
+    return fd;
+}
+
+static int32 lx_bpf_prog_test_run(unsigned long uattr, const uint8 *a, uint32 size)
+{
+    unsigned long udata;
+    uint32 dsize;
+    uint32 rep;
+    uint32 flags;
+    int32  pi;
+    int32  rc;
+    uint8  pkt[LX_BPF_PKT_MAX];
+
+    if(size < 40u)
+    {
+        return -LX_EINVAL;
+    }
+    pi = lx_bpf_prog_of((int32)lx_bpf_u32(a, 0u));
+    if(pi < 0)
+    {
+        return pi;
+    }
+    dsize = lx_bpf_u32(a, 8u);
+    udata = lx_bpf_uptr(a, 16u);
+    rep   = lx_bpf_u32(a, 32u);
+    flags = lx_bpf_u32(a, 64u);
+    if(size >= 68u && flags != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    if(dsize > (uint32)LX_BPF_PKT_MAX)
+    {
+        return -LX_EINVAL;                  /* 报文缓冲上限 */
+    }
+    if((dsize != 0u) && (udata == 0ul))
+    {
+        return -LX_EFAULT;
+    }
+    /* ctx 与「输出报文」都不做：如实拒收，不返回一段没变过的假报文。 */
+    if((lx_bpf_u32(a, 12u) != 0u) || (lx_bpf_uptr(a, 24u) != 0ul) ||
+       (lx_bpf_u32(a, 40u) != 0u) || (lx_bpf_u32(a, 44u) != 0u) ||
+       (lx_bpf_uptr(a, 48u) != 0ul) || (lx_bpf_uptr(a, 56u) != 0ul))
+    {
+        return -LX_EINVAL;
+    }
+    if(rep > 1u)
+    {
+        return -LX_EINVAL;                  /* 不做重复计时 */
+    }
+    if(dsize != 0u)
+    {
+        if(arkrtos_copy_from_user(pkt, (const void *)udata, dsize) != 0)
+        {
+            return -LX_EFAULT;
+        }
+    }
+    rc = lx_bpf_put_user32(uattr, 4u,
+                           lx_bpf_exec(s_bpf_prog[pi].insn,
+                                       (uint32)s_bpf_prog[pi].insn_cnt,
+                                       pkt, dsize));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    rc = lx_bpf_put_user32(uattr, 8u, dsize);   /* data_size_in 原样回填 */
+    if(rc != 0)
+    {
+        return rc;
+    }
+    return lx_bpf_put_user32(uattr, 36u, 0u);   /* duration：不做纳秒计时 */
+}
+
+static int32 lx_bpf_next_id(unsigned long uattr, const uint8 *a, uint32 size,
+                            uint8 want_prog)
+{
+    uint32 start;
+    uint32 i;
+    uint32 best = 0u;
+    uint8  found = 0u;
+
+    if(size < 8u)
+    {
+        return -LX_EINVAL;
+    }
+    start = lx_bpf_u32(a, 0u);
+    if(want_prog != 0u)
+    {
+        for(i = 0u; i < (uint32)LX_BPF_PROG_MAX; i++)
+        {
+            if((s_bpf_prog[i].used != 0u) && (s_bpf_prog[i].id > start))
+            {
+                if((found == 0u) || (s_bpf_prog[i].id < best))
+                {
+                    best = s_bpf_prog[i].id;
+                    found = 1u;
+                }
+            }
+        }
+    }
+    else
+    {
+        for(i = 0u; i < (uint32)LX_BPF_MAP_MAX; i++)
+        {
+            if((s_bpf_map[i].used != 0u) && (s_bpf_map[i].id > start))
+            {
+                if((found == 0u) || (s_bpf_map[i].id < best))
+                {
+                    best = s_bpf_map[i].id;
+                    found = 1u;
+                }
+            }
+        }
+    }
+    if(found == 0u)
+    {
+        return -LX_ENOENT;
+    }
+    return lx_bpf_put_user32(uattr, 4u, best);
+}
+
+static int32 lx_bpf_fd_by_id(const uint8 *a, uint32 size, uint8 want_prog)
+{
+    uint32 id;
+    uint32 i;
+    int32  fd;
+
+    if(size < 8u)
+    {
+        return -LX_EINVAL;
+    }
+    id = lx_bpf_u32(a, 0u);
+    if(want_prog != 0u)
+    {
+        for(i = 0u; i < (uint32)LX_BPF_PROG_MAX; i++)
+        {
+            if((s_bpf_prog[i].used != 0u) && (s_bpf_prog[i].id == id))
+            {
+                fd = lx_fd_install((uint8)LX_FD_BPF_PROG, (uint8)i,
+                                   (uint32)LX_FOBJ_CLOEXEC);
+                if(fd < 0)
+                {
+                    return fd;
+                }
+                s_bpf_prog[i].refs++;
+                return fd;
+            }
+        }
+    }
+    else
+    {
+        for(i = 0u; i < (uint32)LX_BPF_MAP_MAX; i++)
+        {
+            if((s_bpf_map[i].used != 0u) && (s_bpf_map[i].id == id))
+            {
+                fd = lx_fd_install((uint8)LX_FD_BPF_MAP, (uint8)i,
+                                   (uint32)LX_FOBJ_CLOEXEC);
+                if(fd < 0)
+                {
+                    return fd;
+                }
+                s_bpf_map[i].refs++;
+                return fd;
+            }
+        }
+    }
+    return -LX_ENOENT;
+}
+
+static int32 lx_bpf_obj_info(unsigned long uattr, const uint8 *a, uint32 size)
+{
+    unsigned long uinfo;
+    uint32 ilen;
+    uint32 want;
+    uint32 i;
+    int32  idx;
+    uint8  info[LX_BPF_INFO_BYTES];
+
+    if(size < 16u)
+    {
+        return -LX_EINVAL;
+    }
+    ilen  = lx_bpf_u32(a, 4u);
+    uinfo = lx_bpf_uptr(a, 8u);
+    if(uinfo == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    idx = lx_fd_find((int32)lx_bpf_u32(a, 0u));
+    if(idx < 0)
+    {
+        return -LX_EBADF;
+    }
+    for(i = 0u; i < (uint32)sizeof(info); i++)
+    {
+        info[i] = 0u;
+    }
+    if(s_fd[idx].kind == (uint8)LX_FD_BPF_MAP)
+    {
+        uint32 mi = (uint32)s_fd[idx].pipe;
+
+        if((mi >= (uint32)LX_BPF_MAP_MAX) || (s_bpf_map[mi].used == 0u))
+        {
+            return -LX_EINVAL;
+        }
+        lx_bpf_put32(info, 0u, (uint32)s_bpf_map[mi].map_type);   /* type */
+        lx_bpf_put32(info, 4u, s_bpf_map[mi].id);                 /* id */
+        lx_bpf_put32(info, 8u, (uint32)s_bpf_map[mi].key_size);
+        lx_bpf_put32(info, 12u, (uint32)s_bpf_map[mi].value_size);
+        lx_bpf_put32(info, 16u, (uint32)s_bpf_map[mi].max_entries);
+        lx_bpf_put32(info, 20u, s_bpf_map[mi].flags);
+        want = 80u;                                               /* struct bpf_map_info */
+    }
+    else if(s_fd[idx].kind == (uint8)LX_FD_BPF_PROG)
+    {
+        uint32 pi = (uint32)s_fd[idx].pipe;
+        uint32 i2;
+
+        if((pi >= (uint32)LX_BPF_PROG_MAX) || (s_bpf_prog[pi].used == 0u))
+        {
+            return -LX_EINVAL;
+        }
+        lx_bpf_put32(info, 0u, (uint32)s_bpf_prog[pi].prog_type);  /* type */
+        lx_bpf_put32(info, 4u, s_bpf_prog[pi].id);                 /* id */
+        /* xlated_prog_len：本层没有 JIT，原始指令就是「翻译后的指令」。 */
+        lx_bpf_put32(info, 16u, 0u);                               /* jited_prog_len */
+        lx_bpf_put32(info, 20u, (uint32)s_bpf_prog[pi].insn_cnt * 8u);
+        /* load_time：毫秒 × 1e6 换算成纳秒（本层只有毫秒级节拍）。 */
+        {
+            unsigned long long ns = (unsigned long long)s_bpf_prog[pi].load_ms * 1000000ull;
+
+            lx_bpf_put32(info, 40u, (uint32)(ns & 0xFFFFFFFFull));
+            lx_bpf_put32(info, 44u, (uint32)(ns >> 32));
+        }
+        for(i2 = 0u; i2 < (uint32)LX_BPF_NAME_MAX; i2++)
+        {
+            info[64u + i2] = (uint8)s_bpf_prog[pi].name[i2];
+        }
+        want = 88u;                                                /* 到 name 为止 */
+    }
+    else
+    {
+        return -LX_EINVAL;                  /* 不是 bpf 对象 fd */
+    }
+    if(ilen < want)
+    {
+        want = ilen;
+    }
+    if(arkrtos_copy_to_user((void *)uinfo, info, want) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    return lx_bpf_put_user32(uattr, 4u, want);
+}
+
+/* bpf(280)：cmd + union bpf_attr + size。attr 的拷入先按内核口径处理尾巴
+ * （size 超过我们认得的 128 字节时，多出来的那段必须全 0，否则 -E2BIG）。 */
+static int32 lx_bpf(void *p_ctx)
+{
+    uint32        cmd   = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long uattr = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32        size  = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    uint8         a[LX_BPF_ATTR_MAX];
+    uint32        i;
+
+    if(uattr == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    if(size > (uint32)LX_BPF_ATTR_MAX)
+    {
+        uint32 tail = size - (uint32)LX_BPF_ATTR_MAX;
+        uint8  tb[64];
+
+        if(tail > 64u)
+        {
+            return -LX_E2BIG;
+        }
+        if(arkrtos_copy_from_user(tb,
+                                  (const void *)(uattr + (uint32)LX_BPF_ATTR_MAX),
+                                  tail) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        for(i = 0u; i < tail; i++)
+        {
+            if(tb[i] != 0u)
+            {
+                return -LX_E2BIG;
+            }
+        }
+        size = (uint32)LX_BPF_ATTR_MAX;
+    }
+    for(i = 0u; i < (uint32)sizeof(a); i++)
+    {
+        a[i] = 0u;
+    }
+    if(arkrtos_copy_from_user(a, (const void *)uattr, size) != 0)
+    {
+        return -LX_EFAULT;
+    }
+
+    switch(cmd)
+    {
+    case LX_BPF_MAP_CREATE:
+        return lx_bpf_map_create(a, size);
+    case LX_BPF_MAP_LOOKUP_ELEM:
+        return lx_bpf_map_lookup(a, size);
+    case LX_BPF_MAP_UPDATE_ELEM:
+        return lx_bpf_map_update(a, size);
+    case LX_BPF_MAP_DELETE_ELEM:
+        return lx_bpf_map_delete(a, size);
+    case LX_BPF_MAP_GET_NEXT_KEY:
+        return lx_bpf_map_next_key(a, size);
+    case LX_BPF_PROG_LOAD:
+        return lx_bpf_prog_load(a, size);
+    case LX_BPF_PROG_TEST_RUN:
+        return lx_bpf_prog_test_run(uattr, a, size);
+    case LX_BPF_PROG_GET_NEXT_ID:
+        return lx_bpf_next_id(uattr, a, size, 1u);
+    case LX_BPF_MAP_GET_NEXT_ID:
+        return lx_bpf_next_id(uattr, a, size, 0u);
+    case LX_BPF_PROG_GET_FD_BY_ID:
+        return lx_bpf_fd_by_id(a, size, 1u);
+    case LX_BPF_MAP_GET_FD_BY_ID:
+        return lx_bpf_fd_by_id(a, size, 0u);
+    case LX_BPF_OBJ_GET_INFO_BY_FD:
+        return lx_bpf_obj_info(uattr, a, size);
+
+    case LX_BPF_OBJ_PIN:
+    case LX_BPF_OBJ_GET:
+    case LX_BPF_PROG_ATTACH:
+    case LX_BPF_PROG_DETACH:
+        /* 要 bpffs / 要挂点（socket、cgroup、tracepoint）：本层都没有。 */
+        return -LX_EOPNOTSUPP;
+
+    default:
+        return -LX_EINVAL;      /* 内核：不认识的 cmd 就是 EINVAL */
+    }
+}
+
 static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
 {
     int32 rc = 0;
@@ -30079,6 +31378,9 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
     case LX_SYS_SECCOMP:
         rc = lx_seccomp(p_svc_ctx);
         break;
+    case LX_SYS_BPF:
+        rc = lx_bpf(p_svc_ctx);
+        break;
     case LX_SYS_SETPGID:
         rc = lx_setpgid(p_svc_ctx);
         break;
@@ -30858,6 +32160,29 @@ void arkrtos_linux_abi_reset(void)
             ((uint8 *)&s_uring[i])[k] = 0u;
         }
     }
+
+    /* T25：bpf map / prog 对象池与序号同样随镜像作废。fd 表已经被
+     * lx_proc_zero 清掉，但对象的 refs 还挂在池里，不清就会让下一个程序
+     * 撞上 -ENFILE（表项被上一个程序的残骸占住）。 */
+    for(i = 0u; i < (uint32)LX_BPF_MAP_MAX; i++)
+    {
+        uint32 k;
+
+        for(k = 0u; k < (uint32)sizeof(s_bpf_map[i]); k++)
+        {
+            ((uint8 *)&s_bpf_map[i])[k] = 0u;
+        }
+    }
+    for(i = 0u; i < (uint32)LX_BPF_PROG_MAX; i++)
+    {
+        uint32 k;
+
+        for(k = 0u; k < (uint32)sizeof(s_bpf_prog[i]); k++)
+        {
+            ((uint8 *)&s_bpf_prog[i])[k] = 0u;
+        }
+    }
+    s_bpf_seq = 0u;
 
     /* aio 上下文是「不挂在 fd 上」的另一种对象池：换镜像时连 cookie 一起
      * 作废（上一个程序的 aio_context_t 在新程序里只是一个无效数字，留着槽位

@@ -12382,6 +12382,1291 @@ static void t_nanosleep(t_ctx *c)
     g_ms = saved_ms;
 }
 
+/* ---------------------------------------------------------------- T25：bpf(280)
+ *
+ * 真数据通路：map 建表 / 读写往返 / 遍历，cBPF 程序装载（带校验）+
+ * BPF_PROG_TEST_RUN 真把程序跑在报文上。
+ *
+ * 判据两类：
+ *   1) 结构真的通了 —— map 里写进去的值能原样读回来；TEST_RUN 的返回值是
+ *      报文算出来的（换报文即换结果），不是常量；
+ *   2) 没有的东西如实说没有 —— OBJ_PIN / OBJ_GET / PROG_ATTACH / PROG_DETACH
+ *      一律 -EOPNOTSUPP（本层没有 bpffs、没有 socket/cgroup 挂点），不返回
+ *      一个「成功但程序从来没被任何事件执行过」的假读数。
+ *
+ * 块上界（写进 docs §3.2）：map ≤3、prog ≤3、key ≤32B、value ≤64B、条目 ≤8、
+ * 指令 ≤256、报文 ≤512B、attr ≤128B（更长的尾巴必须全 0，否则 -E2BIG）。
+ */
+#define T_NR_BPF            (280u)
+
+#define T_BPF_MAP_CREATE       (0u)
+#define T_BPF_MAP_LOOKUP       (1u)
+#define T_BPF_MAP_UPDATE       (2u)
+#define T_BPF_MAP_DELETE       (3u)
+#define T_BPF_MAP_NEXT_KEY     (4u)
+#define T_BPF_PROG_LOAD        (5u)
+#define T_BPF_OBJ_PIN          (6u)
+#define T_BPF_OBJ_GET          (7u)
+#define T_BPF_PROG_ATTACH      (8u)
+#define T_BPF_PROG_DETACH      (9u)
+#define T_BPF_PROG_TEST_RUN    (10u)
+#define T_BPF_PROG_NEXT_ID     (11u)
+#define T_BPF_MAP_NEXT_ID      (12u)
+#define T_BPF_PROG_FD_BY_ID    (13u)
+#define T_BPF_MAP_FD_BY_ID     (14u)
+#define T_BPF_OBJ_INFO         (15u)
+
+#define T_BPF_TYPE_HASH     (1u)
+#define T_BPF_TYPE_ARRAY    (2u)
+#define T_BPF_PROG_SOCKFLT  (1u)
+#define T_BPF_ANY           (0u)
+#define T_BPF_NOEXIST       (1u)
+#define T_BPF_EXIST         (2u)
+
+/* classic BPF 编码（另写一份，不跟被测实现共用宏）。 */
+#define T_BPF_LD            (0x00u)
+#define T_BPF_LDX           (0x01u)
+#define T_BPF_ST            (0x02u)
+#define T_BPF_ALU           (0x04u)
+#define T_BPF_JMP           (0x05u)
+#define T_BPF_RET           (0x06u)
+#define T_BPF_MISC          (0x07u)
+#define T_BPF_W             (0x00u)
+#define T_BPF_B             (0x10u)
+#define T_BPF_IMM           (0x00u)
+#define T_BPF_ABS           (0x20u)
+#define T_BPF_IND           (0x40u)
+#define T_BPF_MEM           (0x60u)
+#define T_BPF_LEN           (0x80u)
+#define T_BPF_ADD           (0x00u)
+#define T_BPF_DIV           (0x30u)
+#define T_BPF_JA            (0x00u)
+#define T_BPF_JEQ           (0x10u)
+#define T_BPF_K             (0x00u)
+#define T_BPF_A             (0x10u)
+
+/* 各缓冲区在模拟用户窗口里的位置（T_DATA_OFF 之后，避开其它用例的块）。 */
+#define T25_ATTR    (T_DATA_OFF)
+#define T25_KEY     (T_DATA_OFF + 0x200u)
+#define T25_VAL     (T_DATA_OFF + 0x300u)
+#define T25_NEXT    (T_DATA_OFF + 0x380u)
+#define T25_INS     (T_DATA_OFF + 0x800u)
+#define T25_PKT     (T_DATA_OFF + 0x1000u)
+#define T25_LIC     (T_DATA_OFF + 0x1400u)
+#define T25_INFO    (T_DATA_OFF + 0x1500u)
+
+static void t25_zero(uint32 off, uint32 len)
+{
+    memset(&g_user[off], 0, (size_t)len);
+}
+
+/* u64 字段：ILP32 宿主的指针只有 32 位，高字写 0。 */
+static void t25_w64(uint32 off, unsigned long v)
+{
+    u_put64(off, (unsigned long long)v);
+}
+
+static void t25_au32(uint32 off, uint32 v)
+{
+    u_put32(T25_ATTR + off, v);
+}
+
+static void t25_aptr(uint32 off, unsigned long p)
+{
+    t25_w64(T25_ATTR + off, p);
+}
+
+static void t25_insn(uint32 i, uint16 code, uint8 jt, uint8 jf, uint32 k)
+{
+    uint32 w = ((uint32)code) | ((uint32)jt << 16) | ((uint32)jf << 24);
+
+    u_put32(T25_INS + i * 8u, w);
+    u_put32(T25_INS + i * 8u + 4u, k);
+}
+
+static void t25_lic(void)
+{
+    t25_zero(T25_LIC, 16u);
+    g_user[T25_LIC + 0u] = (uint8)'G';
+    g_user[T25_LIC + 1u] = (uint8)'P';
+    g_user[T25_LIC + 2u] = (uint8)'L';
+}
+
+/* map_create 的 attr 铺好（type/ksz/vsz/entries，名字 "m"）。 */
+static void t25_map_attr(uint32 type, uint32 ksz, uint32 vsz, uint32 ent)
+{
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, type);
+    t25_au32(4u, ksz);
+    t25_au32(8u, vsz);
+    t25_au32(12u, ent);
+    g_user[T25_ATTR + 28u] = (uint8)'m';
+}
+
+static int32 t25_call(t_ctx *c, uint32 cmd, uint32 size)
+{
+    return call5(c, T_NR_BPF, (unsigned long)cmd, u_ptr(T25_ATTR),
+                 (unsigned long)size, 0UL, 0UL);
+}
+
+static void t_t25(t_ctx *c)
+{
+    int32 mfd;
+    int32 hfd;
+    int32 pfd;
+    int32 fd2;
+    uint32 id;
+    int32 i;
+
+    /* ---- A: MAP_CREATE 合法/非法参数 ---- */
+    fresh(c);
+    t25_map_attr(T_BPF_TYPE_ARRAY, 4u, 8u, 4u);
+    (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
+    mfd = (int32)c->ret;
+    ck(mfd >= 3, "T25 建 ARRAY map（key 4B / val 8B / 4 项）");
+    t25_map_attr(T_BPF_TYPE_HASH, 8u, 16u, 8u);
+    (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
+    hfd = (int32)c->ret;
+    ck(hfd >= 3, "T25 建 HASH map（key 8B / val 16B / 8 项）");
+    ck(hfd != mfd, "T25 两张表拿到不同 fd");
+    /* 第三张能建，第四张撞 -ENFILE（对象池 3 槽，如实报满） */
+    t25_map_attr(T_BPF_TYPE_ARRAY, 4u, 4u, 1u);
+    (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
+    ck((int32)c->ret >= 3, "T25 第三张 map 建得起来");
+    t25_map_attr(T_BPF_TYPE_ARRAY, 4u, 4u, 1u);
+    (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
+    ck_ret(c, -T_ENFILE, "T25 第四张 map 撞对象池上限 -ENFILE");
+
+    t25_map_attr(99u, 4u, 8u, 4u);
+    (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
+    ck_ret(c, -T_EINVAL, "T25 未知 map 类型 -EINVAL");
+    t25_map_attr(T_BPF_TYPE_ARRAY, 4u, 0u, 4u);
+    (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
+    ck_ret(c, -T_EINVAL, "T25 value_size=0 -EINVAL");
+    t25_map_attr(T_BPF_TYPE_ARRAY, 4u, 65u, 4u);
+    (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
+    ck_ret(c, -T_EINVAL, "T25 value_size>64 -EINVAL（不悄悄截断）");
+    t25_map_attr(T_BPF_TYPE_ARRAY, 4u, 8u, 0u);
+    (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
+    ck_ret(c, -T_EINVAL, "T25 max_entries=0 -EINVAL");
+    t25_map_attr(T_BPF_TYPE_ARRAY, 4u, 8u, 9u);
+    (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
+    ck_ret(c, -T_EINVAL, "T25 max_entries>8 -EINVAL");
+    t25_map_attr(T_BPF_TYPE_ARRAY, 8u, 8u, 4u);
+    (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
+    ck_ret(c, -T_EINVAL, "T25 ARRAY key_size!=4 -EINVAL");
+    t25_map_attr(T_BPF_TYPE_HASH, 0u, 8u, 4u);
+    (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
+    ck_ret(c, -T_EINVAL, "T25 HASH key_size=0 -EINVAL");
+    t25_map_attr(T_BPF_TYPE_HASH, 33u, 8u, 4u);
+    (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
+    ck_ret(c, -T_EINVAL, "T25 HASH key_size>32 -EINVAL");
+    t25_map_attr(T_BPF_TYPE_ARRAY, 4u, 8u, 4u);
+    t25_au32(16u, 1u);
+    (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
+    ck_ret(c, -T_EINVAL, "T25 map_flags!=0 -EINVAL");
+    t25_map_attr(T_BPF_TYPE_ARRAY, 4u, 8u, 4u);
+    t25_au32(20u, 3u);
+    (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
+    ck_ret(c, -T_EINVAL, "T25 inner_map_fd!=0 -EINVAL（无 map-in-map）");
+    t25_map_attr(T_BPF_TYPE_ARRAY, 4u, 8u, 4u);
+    t25_au32(24u, 5u);
+    (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
+    ck_ret(c, -T_EINVAL, "T25 numa_node 非法 -EINVAL");
+    t25_map_attr(T_BPF_TYPE_ARRAY, 4u, 8u, 4u);
+    for(i = 0; i < 16; i++)
+    {
+        g_user[T25_ATTR + 28u + (uint32)i] = (uint8)'A';
+    }
+    (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
+    ck_ret(c, -T_EINVAL, "T25 map_name 无 NUL -EINVAL");
+    t25_map_attr(T_BPF_TYPE_ARRAY, 4u, 8u, 4u);
+    (void)t25_call(c, T_BPF_MAP_CREATE, 43u);
+    ck_ret(c, -T_EINVAL, "T25 attr 短于 map_create 需要的 44B -EINVAL");
+
+    /* ---- B: ARRAY 读写往返与边界 ---- */
+    fresh(c);
+    t25_map_attr(T_BPF_TYPE_ARRAY, 4u, 8u, 4u);
+    (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
+    mfd = (int32)c->ret;
+    ck(mfd >= 3, "T25 ARRAY map 就位");
+    /* update key=1 → val=0x11223344_55667788 */
+    t25_zero(T25_KEY, 4u);
+    t25_zero(T25_VAL, 8u);
+    u_put32(T25_KEY, 1u);
+    u_put32(T25_VAL, 0x55667788u);
+    u_put32(T25_VAL + 4u, 0x11223344u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    t25_aptr(16u, u_ptr(T25_VAL));
+    t25_au32(24u, T_BPF_ANY);
+    (void)t25_call(c, T_BPF_MAP_UPDATE, 32u);
+    ck_ret(c, 0, "T25 ARRAY UPDATE 键 1 → 0");
+    /* lookup 键 1，值原样回来 */
+    t25_zero(T25_VAL, 8u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    t25_aptr(16u, u_ptr(T25_VAL));
+    (void)t25_call(c, T_BPF_MAP_LOOKUP, 24u);
+    ck_ret(c, 0, "T25 ARRAY LOOKUP 键 1 → 0");
+    ck_u((unsigned long)u_get32(T25_VAL), 0x55667788u, "T25 读回低 4 字节");
+    ck_u((unsigned long)u_get32(T25_VAL + 4u), 0x11223344u, "T25 读回高 4 字节");
+    /* 没写过的下标：ARRAY 里每个下标都存在，值全 0 */
+    u_put32(T25_KEY, 2u);
+    t25_zero(T25_VAL, 8u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    t25_aptr(16u, u_ptr(T25_VAL));
+    (void)t25_call(c, T_BPF_MAP_LOOKUP, 24u);
+    ck_ret(c, 0, "T25 ARRAY 未写过的下标也能读（值全 0）");
+    ck_u((unsigned long)(u_get32(T25_VAL) | u_get32(T25_VAL + 4u)), 0ul,
+         "T25 未写下标读回 0");
+    /* 越界下标：LOOKUP -ENOENT / UPDATE -EINVAL */
+    u_put32(T25_KEY, 4u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    t25_aptr(16u, u_ptr(T25_VAL));
+    (void)t25_call(c, T_BPF_MAP_LOOKUP, 24u);
+    ck_ret(c, -T_ENOENT, "T25 ARRAY 越界 LOOKUP -ENOENT");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    t25_aptr(16u, u_ptr(T25_VAL));
+    t25_au32(24u, T_BPF_ANY);
+    (void)t25_call(c, T_BPF_MAP_UPDATE, 32u);
+    ck_ret(c, -T_EINVAL, "T25 ARRAY 越界 UPDATE -EINVAL");
+    /* ARRAY 的 NOEXIST 撞上已存在的下标 → -EEXIST */
+    u_put32(T25_KEY, 1u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    t25_aptr(16u, u_ptr(T25_VAL));
+    t25_au32(24u, T_BPF_NOEXIST);
+    (void)t25_call(c, T_BPF_MAP_UPDATE, 32u);
+    ck_ret(c, -T_EEXIST, "T25 ARRAY NOEXIST 命中已有下标 -EEXIST");
+    /* ARRAY 不能删元素 */
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    (void)t25_call(c, T_BPF_MAP_DELETE, 24u);
+    ck_ret(c, -T_EINVAL, "T25 ARRAY DELETE -EINVAL");
+    /* 空指针 / 非法 flags */
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    t25_aptr(8u, 0UL);
+    t25_aptr(16u, u_ptr(T25_VAL));
+    (void)t25_call(c, T_BPF_MAP_LOOKUP, 24u);
+    ck_ret(c, -T_EFAULT, "T25 LOOKUP key=NULL -EFAULT");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    t25_aptr(16u, 0UL);
+    (void)t25_call(c, T_BPF_MAP_LOOKUP, 24u);
+    ck_ret(c, -T_EFAULT, "T25 LOOKUP value=NULL -EFAULT");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    t25_aptr(16u, u_ptr(T25_VAL));
+    t25_au32(24u, 3u);
+    (void)t25_call(c, T_BPF_MAP_UPDATE, 32u);
+    ck_ret(c, -T_EINVAL, "T25 UPDATE flags>EXIST -EINVAL");
+
+    /* ---- C: HASH 增删改查 / NOEXIST-EXIST / 满表 ---- */
+    fresh(c);
+    t25_map_attr(T_BPF_TYPE_HASH, 4u, 8u, 3u);
+    (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
+    hfd = (int32)c->ret;
+    ck(hfd >= 3, "T25 HASH map（3 项）就位");
+    u_put32(T25_KEY, 0x11u);
+    u_put32(T25_VAL, 0xA1u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)hfd);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    t25_aptr(16u, u_ptr(T25_VAL));
+    t25_au32(24u, T_BPF_ANY);
+    (void)t25_call(c, T_BPF_MAP_UPDATE, 32u);
+    ck_ret(c, 0, "T25 HASH UPDATE 键 0x11");
+    t25_zero(T25_VAL, 8u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)hfd);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    t25_aptr(16u, u_ptr(T25_VAL));
+    (void)t25_call(c, T_BPF_MAP_LOOKUP, 24u);
+    ck_ret(c, 0, "T25 HASH LOOKUP 命中");
+    ck_u((unsigned long)u_get32(T25_VAL), 0xA1u, "T25 HASH 值正确");
+    /* NOEXIST 撞已有键 → -EEXIST */
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)hfd);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    t25_aptr(16u, u_ptr(T25_VAL));
+    t25_au32(24u, T_BPF_NOEXIST);
+    (void)t25_call(c, T_BPF_MAP_UPDATE, 32u);
+    ck_ret(c, -T_EEXIST, "T25 HASH NOEXIST 撞已有键 -EEXIST");
+    /* EXIST 撞不存在的键 → -ENOENT */
+    u_put32(T25_KEY, 0x22u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)hfd);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    t25_aptr(16u, u_ptr(T25_VAL));
+    t25_au32(24u, T_BPF_EXIST);
+    (void)t25_call(c, T_BPF_MAP_UPDATE, 32u);
+    ck_ret(c, -T_ENOENT, "T25 HASH EXIST 撞缺失键 -ENOENT");
+    /* 覆盖已有键的值 */
+    u_put32(T25_KEY, 0x11u);
+    u_put32(T25_VAL, 0xB2u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)hfd);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    t25_aptr(16u, u_ptr(T25_VAL));
+    (void)t25_call(c, T_BPF_MAP_UPDATE, 32u);
+    ck_ret(c, 0, "T25 HASH 覆盖已有键 → 0");
+    t25_zero(T25_VAL, 8u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)hfd);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    t25_aptr(16u, u_ptr(T25_VAL));
+    (void)t25_call(c, T_BPF_MAP_LOOKUP, 24u);
+    ck_ret(c, 0, "T25 HASH 覆盖后 LOOKUP → 0");
+    ck_u((unsigned long)u_get32(T25_VAL), 0xB2u, "T25 覆盖后的值");
+    /* 删掉再查 → -ENOENT；再删 → -ENOENT */
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)hfd);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    (void)t25_call(c, T_BPF_MAP_DELETE, 24u);
+    ck_ret(c, 0, "T25 HASH DELETE 已有键 → 0");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)hfd);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    (void)t25_call(c, T_BPF_MAP_DELETE, 24u);
+    ck_ret(c, -T_ENOENT, "T25 HASH 重复 DELETE -ENOENT");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)hfd);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    t25_aptr(16u, u_ptr(T25_VAL));
+    (void)t25_call(c, T_BPF_MAP_LOOKUP, 24u);
+    ck_ret(c, -T_ENOENT, "T25 HASH 删除后 LOOKUP -ENOENT");
+    /* 满表：插 3 个键，第 4 个 -E2BIG */
+    for(i = 0; i < 4; i++)
+    {
+        u_put32(T25_KEY, (uint32)(0x30u + i));
+        u_put32(T25_VAL, (uint32)(0xC0u + i));
+        t25_zero(T25_ATTR, 128u);
+        t25_au32(0u, (uint32)hfd);
+        t25_aptr(8u, u_ptr(T25_KEY));
+        t25_aptr(16u, u_ptr(T25_VAL));
+        (void)t25_call(c, T_BPF_MAP_UPDATE, 32u);
+        if(i < 3)
+        {
+            ck_ret(c, 0, "T25 HASH 插第 3 项内的键 → 0");
+        }
+        else
+        {
+            ck_ret(c, -T_E2BIG, "T25 HASH 满表再插 -E2BIG");
+        }
+    }
+
+    /* ---- D: GET_NEXT_KEY（ARRAY 与 HASH） ---- */
+    fresh(c);
+    t25_map_attr(T_BPF_TYPE_ARRAY, 4u, 4u, 4u);
+    (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
+    mfd = (int32)c->ret;
+    ck(mfd >= 3, "T25 遍历用 ARRAY map");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    t25_aptr(8u, 0UL);
+    t25_aptr(16u, u_ptr(T25_NEXT));
+    (void)t25_call(c, T_BPF_MAP_NEXT_KEY, 24u);
+    ck_ret(c, 0, "T25 ARRAY NEXT_KEY(NULL) → 0");
+    ck_u((unsigned long)u_get32(T25_NEXT), 0ul, "T25 ARRAY 第一个键是 0");
+    u_put32(T25_KEY, 2u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    t25_aptr(16u, u_ptr(T25_NEXT));
+    (void)t25_call(c, T_BPF_MAP_NEXT_KEY, 24u);
+    ck_ret(c, 0, "T25 ARRAY 键 2 之后有键");
+    ck_u((unsigned long)u_get32(T25_NEXT), 3ul, "T25 ARRAY 键 2 之后是 3");
+    u_put32(T25_KEY, 3u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    t25_aptr(16u, u_ptr(T25_NEXT));
+    (void)t25_call(c, T_BPF_MAP_NEXT_KEY, 24u);
+    ck_ret(c, -T_ENOENT, "T25 ARRAY 最后一个键之后 -ENOENT");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    t25_aptr(8u, 0UL);
+    t25_aptr(16u, 0UL);
+    (void)t25_call(c, T_BPF_MAP_NEXT_KEY, 24u);
+    ck_ret(c, -T_EFAULT, "T25 NEXT_KEY next=NULL -EFAULT");
+
+    fresh(c);
+    t25_map_attr(T_BPF_TYPE_HASH, 4u, 4u, 8u);
+    (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
+    hfd = (int32)c->ret;
+    ck(hfd >= 3, "T25 遍历用 HASH map");
+    for(i = 0; i < 3; i++)
+    {
+        u_put32(T25_KEY, (uint32)(0x50u + i));
+        u_put32(T25_VAL, (uint32)i);
+        t25_zero(T25_ATTR, 128u);
+        t25_au32(0u, (uint32)hfd);
+        t25_aptr(8u, u_ptr(T25_KEY));
+        t25_aptr(16u, u_ptr(T25_VAL));
+        (void)t25_call(c, T_BPF_MAP_UPDATE, 32u);
+    }
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)hfd);
+    t25_aptr(8u, 0UL);
+    t25_aptr(16u, u_ptr(T25_NEXT));
+    (void)t25_call(c, T_BPF_MAP_NEXT_KEY, 24u);
+    ck_ret(c, 0, "T25 HASH NEXT_KEY(NULL) → 第一项");
+    ck_u((unsigned long)u_get32(T25_NEXT), 0x50ul, "T25 HASH 第一个键 0x50");
+    /* 依次遍历三项 */
+    u_put32(T25_KEY, 0x50u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)hfd);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    t25_aptr(16u, u_ptr(T25_NEXT));
+    (void)t25_call(c, T_BPF_MAP_NEXT_KEY, 24u);
+    ck_ret(c, 0, "T25 HASH 0x50 之后有键");
+    ck_u((unsigned long)u_get32(T25_NEXT), 0x51ul, "T25 HASH 之后是 0x51");
+    /* 给一个不存在的键 → -ENOENT（内核：给错键就断） */
+    u_put32(T25_KEY, 0x99u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)hfd);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    t25_aptr(16u, u_ptr(T25_NEXT));
+    (void)t25_call(c, T_BPF_MAP_NEXT_KEY, 24u);
+    ck_ret(c, -T_ENOENT, "T25 HASH 给不存在的键 -ENOENT");
+
+    /* ---- E: PROG_LOAD 校验与装载 ---- */
+    fresh(c);
+    t25_lic();
+    t25_insn(0u, (uint16)(T_BPF_LD | T_BPF_W | T_BPF_ABS), 0u, 0u, 0u);
+    t25_insn(1u, (uint16)(T_BPF_RET | T_BPF_A), 0u, 0u, 0u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, T_BPF_PROG_SOCKFLT);
+    t25_au32(4u, 2u);
+    t25_aptr(8u, u_ptr(T25_INS));
+    t25_aptr(16u, u_ptr(T25_LIC));
+    t25_au32(24u, 0u);
+    g_user[T25_ATTR + 48u] = (uint8)'t';
+    g_user[T25_ATTR + 49u] = (uint8)'2';
+    g_user[T25_ATTR + 50u] = (uint8)'5';
+    (void)t25_call(c, T_BPF_PROG_LOAD, 72u);
+    pfd = (int32)c->ret;
+    ck(pfd >= 3, "T25 装载 socket-filter 程序（LD[0]; RET A）");
+    /* 校验：越界跳转 / M 下标 / DIV 0 / 未知 opcode / ST / 空程序 / 超长 */
+    t25_insn(0u, (uint16)(T_BPF_JMP | T_BPF_JEQ | T_BPF_K), 9u, 0u, 0u);
+    t25_insn(1u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, 0u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, T_BPF_PROG_SOCKFLT);
+    t25_au32(4u, 2u);
+    t25_aptr(8u, u_ptr(T25_INS));
+    t25_aptr(16u, u_ptr(T25_LIC));
+    (void)t25_call(c, T_BPF_PROG_LOAD, 72u);
+    ck_ret(c, -T_EINVAL, "T25 条件跳转越界 -EINVAL");
+    t25_insn(0u, (uint16)(T_BPF_JMP | T_BPF_JA), 0u, 0u, 5u);
+    t25_insn(1u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, 0u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, T_BPF_PROG_SOCKFLT);
+    t25_au32(4u, 2u);
+    t25_aptr(8u, u_ptr(T25_INS));
+    t25_aptr(16u, u_ptr(T25_LIC));
+    (void)t25_call(c, T_BPF_PROG_LOAD, 72u);
+    ck_ret(c, -T_EINVAL, "T25 JA 越界 -EINVAL");
+    t25_insn(0u, (uint16)(T_BPF_LD | T_BPF_W | T_BPF_MEM), 0u, 0u, 16u);
+    t25_insn(1u, (uint16)(T_BPF_RET | T_BPF_A), 0u, 0u, 0u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, T_BPF_PROG_SOCKFLT);
+    t25_au32(4u, 2u);
+    t25_aptr(8u, u_ptr(T25_INS));
+    t25_aptr(16u, u_ptr(T25_LIC));
+    (void)t25_call(c, T_BPF_PROG_LOAD, 72u);
+    ck_ret(c, -T_EINVAL, "T25 M[16] 越界 -EINVAL");
+    t25_insn(0u, (uint16)(T_BPF_ALU | T_BPF_DIV | T_BPF_K), 0u, 0u, 0u);
+    t25_insn(1u, (uint16)(T_BPF_RET | T_BPF_A), 0u, 0u, 0u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, T_BPF_PROG_SOCKFLT);
+    t25_au32(4u, 2u);
+    t25_aptr(8u, u_ptr(T25_INS));
+    t25_aptr(16u, u_ptr(T25_LIC));
+    (void)t25_call(c, T_BPF_PROG_LOAD, 72u);
+    ck_ret(c, -T_EINVAL, "T25 DIV K 0 -EINVAL");
+    t25_insn(0u, (uint16)0x99u, 0u, 0u, 0u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, T_BPF_PROG_SOCKFLT);
+    t25_au32(4u, 1u);
+    t25_aptr(8u, u_ptr(T25_INS));
+    t25_aptr(16u, u_ptr(T25_LIC));
+    (void)t25_call(c, T_BPF_PROG_LOAD, 72u);
+    ck_ret(c, -T_EINVAL, "T25 未知 opcode -EINVAL");
+    /* ST/STX 是合法的 cBPF 指令（写 M[]），但下标越界照拒不误；
+     * 这里用 STX 的 k=16 验「M 槽位上界」这条判据。 */
+    t25_insn(0u, (uint16)0x03u, 0u, 0u, 16u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, T_BPF_PROG_SOCKFLT);
+    t25_au32(4u, 1u);
+    t25_aptr(8u, u_ptr(T25_INS));
+    t25_aptr(16u, u_ptr(T25_LIC));
+    (void)t25_call(c, T_BPF_PROG_LOAD, 72u);
+    ck_ret(c, -T_EINVAL, "T25 STX M[16] 越界 -EINVAL");
+    /* 参数边界 */
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, T_BPF_PROG_SOCKFLT);
+    t25_au32(4u, 0u);
+    t25_aptr(8u, u_ptr(T25_INS));
+    t25_aptr(16u, u_ptr(T25_LIC));
+    (void)t25_call(c, T_BPF_PROG_LOAD, 72u);
+    ck_ret(c, -T_EINVAL, "T25 insn_cnt=0 -EINVAL");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, T_BPF_PROG_SOCKFLT);
+    t25_au32(4u, 257u);
+    t25_aptr(8u, u_ptr(T25_INS));
+    t25_aptr(16u, u_ptr(T25_LIC));
+    (void)t25_call(c, T_BPF_PROG_LOAD, 72u);
+    ck_ret(c, -T_EINVAL, "T25 insn_cnt>256 -EINVAL");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, T_BPF_PROG_SOCKFLT);
+    t25_au32(4u, 2u);
+    t25_aptr(8u, 0UL);
+    t25_aptr(16u, u_ptr(T25_LIC));
+    (void)t25_call(c, T_BPF_PROG_LOAD, 72u);
+    ck_ret(c, -T_EFAULT, "T25 insns=NULL -EFAULT");
+    t25_insn(0u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, 0u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, T_BPF_PROG_SOCKFLT);
+    t25_au32(4u, 1u);
+    t25_aptr(8u, u_ptr(T25_INS));
+    t25_aptr(16u, u_ptr(T25_LIC));
+    t25_au32(24u, 1u);
+    (void)t25_call(c, T_BPF_PROG_LOAD, 72u);
+    ck_ret(c, -T_EOPNOTSUPP, "T25 log_level!=0 -EOPNOTSUPP（不产假日志）");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, T_BPF_PROG_SOCKFLT);
+    t25_au32(4u, 1u);
+    t25_aptr(8u, u_ptr(T25_INS));
+    t25_aptr(16u, u_ptr(T25_LIC));
+    t25_au32(44u, 1u);
+    (void)t25_call(c, T_BPF_PROG_LOAD, 72u);
+    ck_ret(c, -T_EINVAL, "T25 prog_flags!=0 -EINVAL");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, T_BPF_PROG_SOCKFLT);
+    t25_au32(4u, 1u);
+    t25_aptr(8u, u_ptr(T25_INS));
+    t25_aptr(16u, u_ptr(T25_LIC));
+    t25_au32(68u, 1u);
+    (void)t25_call(c, T_BPF_PROG_LOAD, 72u);
+    ck_ret(c, -T_EINVAL, "T25 expected_attach_type!=0 -EINVAL");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, 2u);
+    t25_au32(4u, 1u);
+    t25_aptr(8u, u_ptr(T25_INS));
+    t25_aptr(16u, u_ptr(T25_LIC));
+    (void)t25_call(c, T_BPF_PROG_LOAD, 72u);
+    ck_ret(c, -T_EINVAL, "T25 非 socket-filter 程序类型 -EINVAL");
+    /* 空 license（16 字节全 0）→ -EINVAL */
+    t25_zero(T25_LIC, 16u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, T_BPF_PROG_SOCKFLT);
+    t25_au32(4u, 1u);
+    t25_aptr(8u, u_ptr(T25_INS));
+    t25_aptr(16u, u_ptr(T25_LIC));
+    (void)t25_call(c, T_BPF_PROG_LOAD, 72u);
+    ck_ret(c, -T_EINVAL, "T25 空 license -EINVAL");
+    /* 指令区指针越窗 → -EFAULT */
+    t25_lic();
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, T_BPF_PROG_SOCKFLT);
+    t25_au32(4u, 2u);
+    t25_aptr(8u, U_BASE + (unsigned long)U_SIZE + 0x1000UL);
+    t25_aptr(16u, u_ptr(T25_LIC));
+    (void)t25_call(c, T_BPF_PROG_LOAD, 72u);
+    ck_ret(c, -T_EFAULT, "T25 指令区越窗 -EFAULT");
+
+    /* prog 池 3 槽：恢复成合法程序后连装三个，第四个 -ENFILE
+     * （校验失败的那些不占槽，放在前面跑）。 */
+    t25_lic();
+    t25_insn(0u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, 0u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, T_BPF_PROG_SOCKFLT);
+    t25_au32(4u, 1u);
+    t25_aptr(8u, u_ptr(T25_INS));
+    t25_aptr(16u, u_ptr(T25_LIC));
+    (void)t25_call(c, T_BPF_PROG_LOAD, 72u);
+    ck((int32)c->ret >= 3, "T25 重新装一个合法程序");
+    (void)t25_call(c, T_BPF_PROG_LOAD, 72u);
+    ck((int32)c->ret >= 3, "T25 装满第 3 个 prog 槽");
+    (void)t25_call(c, T_BPF_PROG_LOAD, 72u);
+    ck_ret(c, -T_ENFILE, "T25 第四个 prog 撞对象池上限 -ENFILE");
+
+    /* ---- F: PROG_TEST_RUN 真执行 ---- */
+    fresh(c);
+    t25_lic();
+    t25_insn(0u, (uint16)(T_BPF_LD | T_BPF_W | T_BPF_ABS), 0u, 0u, 0u);
+    t25_insn(1u, (uint16)(T_BPF_RET | T_BPF_A), 0u, 0u, 0u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, T_BPF_PROG_SOCKFLT);
+    t25_au32(4u, 2u);
+    t25_aptr(8u, u_ptr(T25_INS));
+    t25_aptr(16u, u_ptr(T25_LIC));
+    (void)t25_call(c, T_BPF_PROG_LOAD, 72u);
+    pfd = (int32)c->ret;
+    ck(pfd >= 3, "T25 TEST_RUN 用程序装载完成");
+    /* 报文 00 00 00 2A → 大端取 4 字节 = 42 */
+    t25_zero(T25_PKT, 16u);
+    g_user[T25_PKT + 3u] = 0x2Au;
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)pfd);
+    t25_au32(8u, 4u);
+    t25_aptr(16u, u_ptr(T25_PKT));
+    t25_au32(32u, 1u);
+    (void)t25_call(c, T_BPF_PROG_TEST_RUN, 68u);
+    ck_ret(c, 0, "T25 TEST_RUN → 0");
+    ck_u((unsigned long)u_get32(T25_ATTR + 4u), 42ul, "T25 程序返回报文首 4 字节 42");
+    ck_u((unsigned long)u_get32(T25_ATTR + 8u), 4ul, "T25 data_size_in 原样回填");
+    ck_u((unsigned long)u_get32(T25_ATTR + 36u), 0ul, "T25 duration 如实 0");
+    /* 换一个报文 → 返回值跟着变（证明真的读了报文，不是常量） */
+    t25_zero(T25_PKT, 16u);
+    g_user[T25_PKT + 3u] = 0x07u;
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)pfd);
+    t25_au32(8u, 4u);
+    t25_aptr(16u, u_ptr(T25_PKT));
+    t25_au32(32u, 1u);
+    (void)t25_call(c, T_BPF_PROG_TEST_RUN, 68u);
+    ck_ret(c, 0, "T25 换报文再跑 → 0");
+    ck_u((unsigned long)u_get32(T25_ATTR + 4u), 7ul, "T25 返回值随报文变化");
+    /* 短包（2 字节）越界取 4 字节 → 内核口径给 0（程序据此丢弃） */
+    t25_zero(T25_PKT, 16u);
+    g_user[T25_PKT + 3u] = 0x2Au;
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)pfd);
+    t25_au32(8u, 2u);
+    t25_aptr(16u, u_ptr(T25_PKT));
+    t25_au32(32u, 1u);
+    (void)t25_call(c, T_BPF_PROG_TEST_RUN, 68u);
+    ck_ret(c, 0, "T25 短包 TEST_RUN → 0");
+    ck_u((unsigned long)u_get32(T25_ATTR + 4u), 0ul, "T25 短包越界取数给 0");
+    /* 错误路径 */
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, 99u);
+    t25_au32(8u, 4u);
+    t25_aptr(16u, u_ptr(T25_PKT));
+    (void)t25_call(c, T_BPF_PROG_TEST_RUN, 68u);
+    ck_ret(c, -T_EBADF, "T25 TEST_RUN 坏 fd -EBADF");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)pfd);
+    t25_au32(8u, 513u);
+    t25_aptr(16u, u_ptr(T25_PKT));
+    (void)t25_call(c, T_BPF_PROG_TEST_RUN, 68u);
+    ck_ret(c, -T_EINVAL, "T25 报文 >512B -EINVAL");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)pfd);
+    t25_au32(8u, 4u);
+    t25_aptr(16u, u_ptr(T25_PKT));
+    t25_au32(32u, 2u);
+    (void)t25_call(c, T_BPF_PROG_TEST_RUN, 68u);
+    ck_ret(c, -T_EINVAL, "T25 repeat>1 -EINVAL（不做重复计时）");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)pfd);
+    t25_au32(8u, 4u);
+    t25_aptr(16u, u_ptr(T25_PKT));
+    t25_au32(64u, 1u);
+    (void)t25_call(c, T_BPF_PROG_TEST_RUN, 68u);
+    ck_ret(c, -T_EINVAL, "T25 flags!=0 -EINVAL");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)pfd);
+    t25_au32(8u, 4u);
+    t25_aptr(16u, 0UL);
+    (void)t25_call(c, T_BPF_PROG_TEST_RUN, 68u);
+    ck_ret(c, -T_EFAULT, "T25 data_in=NULL 但 size!=0 -EFAULT");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)pfd);
+    t25_au32(40u, 1u);
+    (void)t25_call(c, T_BPF_PROG_TEST_RUN, 68u);
+    ck_ret(c, -T_EINVAL, "T25 ctx_size_in!=0 -EINVAL");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)pfd);
+    t25_aptr(24u, u_ptr(T25_VAL));
+    (void)t25_call(c, T_BPF_PROG_TEST_RUN, 68u);
+    ck_ret(c, -T_EINVAL, "T25 data_out!=NULL -EINVAL（不改包也不假装改）");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)pfd);
+    (void)t25_call(c, T_BPF_PROG_TEST_RUN, 39u);
+    ck_ret(c, -T_EINVAL, "T25 attr 短于 test_run 需要的 40B -EINVAL");
+
+    /* ---- G: OBJ_GET_INFO_BY_FD ---- */
+    fresh(c);
+    t25_map_attr(T_BPF_TYPE_ARRAY, 4u, 8u, 4u);
+    (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
+    mfd = (int32)c->ret;
+    ck(mfd >= 3, "T25 OBJ_INFO 用 map");
+    t25_zero(T25_INFO, 128u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    t25_au32(4u, 80u);
+    t25_aptr(8u, u_ptr(T25_INFO));
+    (void)t25_call(c, T_BPF_OBJ_INFO, 16u);
+    ck_ret(c, 0, "T25 MAP OBJ_INFO → 0");
+    ck_u((unsigned long)u_get32(T25_ATTR + 4u), 80ul, "T25 map info_len 回填 80");
+    ck_u((unsigned long)u_get32(T25_INFO + 0u), T_BPF_TYPE_ARRAY, "T25 info.type=ARRAY");
+    ck(u_get32(T25_INFO + 4u) != 0u, "T25 info.id 非 0");
+    ck_u((unsigned long)u_get32(T25_INFO + 8u), 4ul, "T25 info.key_size=4");
+    ck_u((unsigned long)u_get32(T25_INFO + 12u), 8ul, "T25 info.value_size=8");
+    ck_u((unsigned long)u_get32(T25_INFO + 16u), 4ul, "T25 info.max_entries=4");
+    /* info_len 截断 */
+    t25_zero(T25_INFO, 128u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    t25_au32(4u, 8u);
+    t25_aptr(8u, u_ptr(T25_INFO));
+    (void)t25_call(c, T_BPF_OBJ_INFO, 16u);
+    ck_ret(c, 0, "T25 info_len=8 截断 → 0");
+    ck_u((unsigned long)u_get32(T25_ATTR + 4u), 8ul, "T25 截断后 info_len=8");
+    /* prog 的信息 */
+    t25_lic();
+    t25_insn(0u, (uint16)(T_BPF_LD | T_BPF_W | T_BPF_LEN), 0u, 0u, 0u);
+    t25_insn(1u, (uint16)(T_BPF_RET | T_BPF_A), 0u, 0u, 0u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, T_BPF_PROG_SOCKFLT);
+    t25_au32(4u, 2u);
+    t25_aptr(8u, u_ptr(T25_INS));
+    t25_aptr(16u, u_ptr(T25_LIC));
+    g_user[T25_ATTR + 48u] = (uint8)'p';
+    (void)t25_call(c, T_BPF_PROG_LOAD, 72u);
+    pfd = (int32)c->ret;
+    ck(pfd >= 3, "T25 OBJ_INFO 用 prog");
+    t25_zero(T25_INFO, 128u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)pfd);
+    t25_au32(4u, 88u);
+    t25_aptr(8u, u_ptr(T25_INFO));
+    (void)t25_call(c, T_BPF_OBJ_INFO, 16u);
+    ck_ret(c, 0, "T25 PROG OBJ_INFO → 0");
+    ck_u((unsigned long)u_get32(T25_ATTR + 4u), 88ul, "T25 prog info_len 回填 88");
+    ck_u((unsigned long)u_get32(T25_INFO + 0u), T_BPF_PROG_SOCKFLT, "T25 prog info.type");
+    ck_u((unsigned long)u_get32(T25_INFO + 16u), 0ul, "T25 jited_prog_len=0（无 JIT）");
+    ck_u((unsigned long)u_get32(T25_INFO + 20u), 16ul, "T25 xlated_prog_len=2*8");
+    ck_u((unsigned long)u_get32(T25_INFO + 64u), (unsigned long)'p',
+         "T25 prog name 首字节回读");
+    /* 错误路径 */
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, 99u);
+    t25_au32(4u, 80u);
+    t25_aptr(8u, u_ptr(T25_INFO));
+    (void)t25_call(c, T_BPF_OBJ_INFO, 16u);
+    ck_ret(c, -T_EBADF, "T25 OBJ_INFO 坏 fd -EBADF");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    t25_au32(4u, 80u);
+    t25_aptr(8u, 0UL);
+    (void)t25_call(c, T_BPF_OBJ_INFO, 16u);
+    ck_ret(c, -T_EFAULT, "T25 OBJ_INFO info=NULL -EFAULT");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    (void)t25_call(c, T_BPF_OBJ_INFO, 15u);
+    ck_ret(c, -T_EINVAL, "T25 OBJ_INFO attr<16B -EINVAL");
+
+    /* ---- H: *_GET_NEXT_ID / *_GET_FD_BY_ID ---- */
+    fresh(c);
+    t25_map_attr(T_BPF_TYPE_HASH, 4u, 8u, 2u);
+    (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
+    mfd = (int32)c->ret;
+    ck(mfd >= 3, "T25 ID 用例 map 就位");
+    t25_lic();
+    t25_insn(0u, (uint16)(T_BPF_LD | T_BPF_W | T_BPF_ABS), 0u, 0u, 0u);
+    t25_insn(1u, (uint16)(T_BPF_RET | T_BPF_A), 0u, 0u, 0u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, T_BPF_PROG_SOCKFLT);
+    t25_au32(4u, 2u);
+    t25_aptr(8u, u_ptr(T25_INS));
+    t25_aptr(16u, u_ptr(T25_LIC));
+    (void)t25_call(c, T_BPF_PROG_LOAD, 72u);
+    pfd = (int32)c->ret;
+    ck(pfd >= 3, "T25 ID 用例 prog 就位");
+    /* 从小到大找 id */
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, 0u);
+    (void)t25_call(c, T_BPF_MAP_NEXT_ID, 8u);
+    ck_ret(c, 0, "T25 MAP_GET_NEXT_ID(0) → 0");
+    id = u_get32(T25_ATTR + 4u);
+    ck(id != 0u, "T25 拿到的 map id 非 0");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, id);
+    (void)t25_call(c, T_BPF_MAP_NEXT_ID, 8u);
+    ck_ret(c, -T_ENOENT, "T25 MAP_GET_NEXT_ID 之后无表 -ENOENT");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, 0u);
+    (void)t25_call(c, T_BPF_PROG_NEXT_ID, 8u);
+    ck_ret(c, 0, "T25 PROG_GET_NEXT_ID(0) → 0");
+    {
+        uint32 pid_ = u_get32(T25_ATTR + 4u);
+
+        ck(pid_ != 0u, "T25 拿到的 prog id 非 0");
+        /* 用 id 换一个新 fd：新 fd 上的对象必须还能用 */
+        t25_zero(T25_ATTR, 128u);
+        t25_au32(0u, pid_);
+        (void)t25_call(c, T_BPF_PROG_FD_BY_ID, 8u);
+        fd2 = (int32)c->ret;
+        ck(fd2 >= 3, "T25 PROG_GET_FD_BY_ID 换到 fd");
+        ck(fd2 != pfd, "T25 换到的是新 fd");
+        t25_zero(T25_PKT, 8u);
+        g_user[T25_PKT + 3u] = 0x2Au;
+        t25_zero(T25_ATTR, 128u);
+        t25_au32(0u, (uint32)fd2);
+        t25_au32(8u, 4u);
+        t25_aptr(16u, u_ptr(T25_PKT));
+        t25_au32(32u, 1u);
+        (void)t25_call(c, T_BPF_PROG_TEST_RUN, 68u);
+        ck_ret(c, 0, "T25 新 fd 上 TEST_RUN → 0");
+        ck_u((unsigned long)u_get32(T25_ATTR + 4u), 42ul, "T25 新 fd 跑出同样结果");
+        /* 关掉原 fd，对象靠第二个 fd 继续活着 */
+        (void)call(c, T_NR_CLOSE, (unsigned long)pfd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T25 关原 prog fd → 0");
+        t25_zero(T25_ATTR, 128u);
+        t25_au32(0u, (uint32)fd2);
+        t25_au32(8u, 4u);
+        t25_aptr(16u, u_ptr(T25_PKT));
+        (void)t25_call(c, T_BPF_PROG_TEST_RUN, 68u);
+        ck_ret(c, 0, "T25 原 fd 关掉后第二个 fd 仍可用（refs 生效）");
+        (void)call(c, T_NR_CLOSE, (unsigned long)fd2, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T25 关第二个 prog fd → 0");
+        t25_zero(T25_ATTR, 128u);
+        t25_au32(0u, (uint32)fd2);
+        t25_au32(8u, 4u);
+        t25_aptr(16u, u_ptr(T25_PKT));
+        (void)t25_call(c, T_BPF_PROG_TEST_RUN, 68u);
+        ck_ret(c, -T_EBADF, "T25 两个 fd 都关掉后 -EBADF");
+        /* 表项回收：关掉两个 fd 后，下一次 create 必须拿到一个空闲 fd
+         * （不是 -ENFILE），说明槽位真的还回来了。 */
+        t25_map_attr(T_BPF_TYPE_ARRAY, 4u, 4u, 1u);
+        (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
+        ck((int32)c->ret >= 3, "T25 关 fd 后槽位被下一次 create 复用");
+    }
+    /* map fd 换 id → 新 fd 上还能查 */
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, 0u);
+    (void)t25_call(c, T_BPF_MAP_NEXT_ID, 8u);
+    ck_ret(c, 0, "T25 再取最小 map id");
+    id = u_get32(T25_ATTR + 4u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, id);
+    (void)t25_call(c, T_BPF_MAP_FD_BY_ID, 8u);
+    fd2 = (int32)c->ret;
+    ck(fd2 >= 3, "T25 MAP_GET_FD_BY_ID 换到 fd");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, 999u);
+    (void)t25_call(c, T_BPF_MAP_FD_BY_ID, 8u);
+    ck_ret(c, -T_ENOENT, "T25 不存在的 id -ENOENT");
+    t25_zero(T25_ATTR, 128u);
+    (void)t25_call(c, T_BPF_MAP_NEXT_ID, 7u);
+    ck_ret(c, -T_EINVAL, "T25 *_GET_NEXT_ID attr<8B -EINVAL");
+
+    /* ---- I: 纸面边界：无挂点就 -EOPNOTSUPP，未知 cmd -EINVAL ---- */
+    fresh(c);
+    t25_zero(T25_ATTR, 128u);
+    (void)t25_call(c, T_BPF_OBJ_PIN, 16u);
+    ck_ret(c, -T_EOPNOTSUPP, "T25 OBJ_PIN -EOPNOTSUPP（没有 bpffs）");
+    (void)t25_call(c, T_BPF_OBJ_GET, 16u);
+    ck_ret(c, -T_EOPNOTSUPP, "T25 OBJ_GET -EOPNOTSUPP");
+    (void)t25_call(c, T_BPF_PROG_ATTACH, 16u);
+    ck_ret(c, -T_EOPNOTSUPP, "T25 PROG_ATTACH -EOPNOTSUPP（没有挂点）");
+    (void)t25_call(c, T_BPF_PROG_DETACH, 16u);
+    ck_ret(c, -T_EOPNOTSUPP, "T25 PROG_DETACH -EOPNOTSUPP");
+    (void)t25_call(c, 99u, 16u);
+    ck_ret(c, -T_EINVAL, "T25 未知 cmd -EINVAL");
+    /* attr 指针本身为 0 / 越窗 */
+    (void)call5(c, T_NR_BPF, (unsigned long)T_BPF_MAP_CREATE, 0UL, 48UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T25 attr=NULL -EFAULT");
+    (void)call5(c, T_NR_BPF, (unsigned long)T_BPF_MAP_CREATE,
+                U_BASE + (unsigned long)U_SIZE + 0x1000UL, 48UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T25 attr 越窗 -EFAULT");
+    /* attr 尾巴：size>128 时尾巴全 0 才收，非 0 / 过长都 -E2BIG */
+    t25_zero(T25_ATTR, 200u);
+    (void)t25_call(c, T_BPF_MAP_NEXT_ID, 129u);
+    ck_ret(c, -T_ENOENT, "T25 attr 尾巴全 0 的 129B 被接受（无表 → -ENOENT）");
+    t25_zero(T25_ATTR, 200u);
+    g_user[T25_ATTR + 128u] = 1u;
+    (void)t25_call(c, T_BPF_MAP_NEXT_ID, 129u);
+    ck_ret(c, -T_E2BIG, "T25 attr 尾巴非 0 -E2BIG");
+    t25_zero(T25_ATTR, 200u);
+    (void)t25_call(c, T_BPF_MAP_NEXT_ID, 200u);
+    ck_ret(c, -T_E2BIG, "T25 attr 尾巴 >64B -E2BIG");
+
+    /* ---- J: bpf fd 不是字节流：read/write -EINVAL ---- */
+    fresh(c);
+    t25_map_attr(T_BPF_TYPE_ARRAY, 4u, 4u, 1u);
+    (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
+    mfd = (int32)c->ret;
+    ck(mfd >= 3, "T25 read/write 用例 map 就位");
+    (void)call(c, T_NR_READ, (unsigned long)mfd, u_ptr(T25_VAL), 4UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T25 read(map fd) -EINVAL");
+    (void)call(c, T_NR_WRITE, (unsigned long)mfd, u_ptr(T25_VAL), 4UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T25 write(map fd) -EINVAL");
+    /* 关掉之后同一 fd 号上是「不存在」而不是「不可读写」 */
+    (void)call(c, T_NR_CLOSE, (unsigned long)mfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T25 关 map fd → 0");
+    (void)call(c, T_NR_READ, (unsigned long)mfd, u_ptr(T25_VAL), 4UL, 0UL);
+    ck_ret(c, -T_EBADF, "T25 关掉后 read -EBADF");
+    /* 非 bpf 的 fd 当成 bpf 用 → -EINVAL（不是 -EBADF） */
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "T25 开一个普通文件拿 fd 3");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, 3u);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    t25_aptr(16u, u_ptr(T25_VAL));
+    (void)t25_call(c, T_BPF_MAP_LOOKUP, 24u);
+    ck_ret(c, -T_EINVAL, "T25 拿普通文件 fd 当 map 用 -EINVAL");
+    /* ---- K: 解释器全指令覆盖 + 错误路径补测（断言即真实错误语义，只为把
+     * 新加的实现代码逐行咬到，不降低任何判据） ---- */
+    fresh(c);
+
+    /* K1: 一条程序把 classic-BPF 各指令族走一遍，末条 RET K。返回值必须等于
+     * 末条的 k（0x1234），证明解释器逐条真执行、不是返回常量。 */
+    t25_lic();
+    t25_insn(0u,  0x20u, 0u, 0u, 0u);            /* LD  W ABS */
+    t25_insn(1u,  0x28u, 0u, 0u, 0u);            /* LD  H ABS */
+    t25_insn(2u,  0x30u, 0u, 0u, 0u);            /* LD  B ABS */
+    t25_insn(3u,  0x40u, 0u, 0u, 0u);            /* LD  W IND */
+    t25_insn(4u,  0x48u, 0u, 0u, 0u);            /* LD  H IND */
+    t25_insn(5u,  0x50u, 0u, 0u, 0u);            /* LD  B IND */
+    t25_insn(6u,  0x80u, 0u, 0u, 0u);            /* LD  W LEN */
+    t25_insn(7u,  0x00u, 0u, 0u, 0x11223344u);   /* LD  IMM */
+    t25_insn(8u,  0x02u, 0u, 0u, 0u);            /* ST  M[0] */
+    t25_insn(9u,  0x60u, 0u, 0u, 0u);            /* LD  W MEM */
+    t25_insn(10u, 0x01u, 0u, 0u, 7u);            /* LDX W IMM */
+    t25_insn(11u, 0xb1u, 0u, 0u, 0u);            /* LDX B MSH */
+    t25_insn(12u, 0x03u, 0u, 0u, 1u);            /* STX M[1] */
+    t25_insn(13u, 0x61u, 0u, 0u, 1u);            /* LDX W MEM */
+    t25_insn(14u, 0x81u, 0u, 0u, 0u);            /* LDX W LEN */
+    t25_insn(15u, 0x07u, 0u, 0u, 0u);            /* MISC TAX */
+    t25_insn(16u, 0x87u, 0u, 0u, 0u);            /* MISC TXA */
+    t25_insn(17u, 0x04u, 0u, 0u, 5u);            /* ALU ADD K */
+    t25_insn(18u, 0x14u, 0u, 0u, 2u);            /* ALU SUB K */
+    t25_insn(19u, 0x24u, 0u, 0u, 3u);            /* ALU MUL K */
+    t25_insn(20u, 0x34u, 0u, 0u, 2u);            /* ALU DIV K */
+    t25_insn(21u, 0x94u, 0u, 0u, 3u);            /* ALU MOD K */
+    t25_insn(22u, 0x44u, 0u, 0u, 8u);            /* ALU OR  K */
+    t25_insn(23u, 0x54u, 0u, 0u, 0xFu);          /* ALU AND K */
+    t25_insn(24u, 0x64u, 0u, 0u, 1u);            /* ALU LSH K */
+    t25_insn(25u, 0x74u, 0u, 0u, 1u);            /* ALU RSH K */
+    t25_insn(26u, 0xA4u, 0u, 0u, 0x33u);         /* ALU XOR K */
+    t25_insn(27u, 0x84u, 0u, 0u, 0u);            /* ALU NEG */
+    t25_insn(28u, 0x0Cu, 0u, 0u, 0u);            /* ALU ADD X */
+    t25_insn(29u, 0x1Cu, 0u, 0u, 0u);            /* ALU SUB X */
+    t25_insn(30u, 0x2Cu, 0u, 0u, 0u);            /* ALU MUL X */
+    t25_insn(31u, 0x3Cu, 0u, 0u, 0u);            /* ALU DIV X */
+    t25_insn(32u, 0x9Cu, 0u, 0u, 0u);            /* ALU MOD X */
+    t25_insn(33u, 0x4Cu, 0u, 0u, 0u);            /* ALU OR  X */
+    t25_insn(34u, 0x5Cu, 0u, 0u, 0u);            /* ALU AND X */
+    t25_insn(35u, 0x6Cu, 0u, 0u, 0u);            /* ALU LSH X */
+    t25_insn(36u, 0x7Cu, 0u, 0u, 0u);            /* ALU RSH X */
+    t25_insn(37u, 0xACu, 0u, 0u, 0u);            /* ALU XOR X */
+    t25_insn(38u, 0x05u, 0u, 0u, 0u);            /* JMP JA */
+    t25_insn(39u, 0x15u, 0u, 0u, 0u);            /* JMP JEQ K */
+    t25_insn(40u, 0x25u, 0u, 0u, 0u);            /* JMP JGT K */
+    t25_insn(41u, 0x35u, 0u, 0u, 0u);            /* JMP JGE K */
+    t25_insn(42u, 0x45u, 0u, 0u, 0u);            /* JMP JSET K */
+    t25_insn(43u, 0x1Du, 0u, 0u, 0u);            /* JMP JEQ X */
+    t25_insn(44u, 0x2Du, 0u, 0u, 0u);            /* JMP JGT X */
+    t25_insn(45u, 0x3Du, 0u, 0u, 0u);            /* JMP JGE X */
+    t25_insn(46u, 0x4Du, 0u, 0u, 0u);            /* JMP JSET X */
+    t25_insn(47u, 0x06u, 0u, 0u, 0x1234u);       /* RET K */
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, T_BPF_PROG_SOCKFLT);
+    t25_au32(4u, 48u);
+    t25_aptr(8u, u_ptr(T25_INS));
+    t25_aptr(16u, u_ptr(T25_LIC));
+    (void)t25_call(c, T_BPF_PROG_LOAD, 72u);
+    pfd = (int32)c->ret;
+    ck(pfd >= 3, "T25 K1 全指令程序装载通过校验");
+    t25_zero(T25_PKT, 16u);
+    g_user[T25_PKT + 0u] = 0x11u;
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)pfd);
+    t25_au32(8u, 4u);
+    t25_aptr(16u, u_ptr(T25_PKT));
+    (void)t25_call(c, T_BPF_PROG_TEST_RUN, 68u);
+    ck_ret(c, 0, "T25 K1 全指令程序真执行 → 0");
+    ck_u((unsigned long)u_get32(T25_ATTR + 4u), 0x1234ul,
+         "T25 K1 返回末条 RET K 的立即数 0x1234");
+
+    /* K2: 没有 RET 的程序跑到尾 → 解释器按 0（丢弃）返回，不给未定义行为。 */
+    t25_insn(0u, 0x00u, 0u, 0u, 1u);             /* LD IMM */
+    t25_insn(1u, 0x00u, 0u, 0u, 2u);             /* LD IMM */
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, T_BPF_PROG_SOCKFLT);
+    t25_au32(4u, 2u);
+    t25_aptr(8u, u_ptr(T25_INS));
+    t25_aptr(16u, u_ptr(T25_LIC));
+    (void)t25_call(c, T_BPF_PROG_LOAD, 72u);
+    fd2 = (int32)c->ret;
+    ck(fd2 >= 3, "T25 K2 无 RET 程序装载通过");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)fd2);
+    (void)t25_call(c, T_BPF_PROG_TEST_RUN, 68u);
+    ck_ret(c, 0, "T25 K2 无 RET 程序执行 → 0");
+    ck_u((unsigned long)u_get32(T25_ATTR + 4u), 0ul, "T25 K2 跑到尾返回 0");
+
+    /* K3: map 错误路径——每条都咬到一个真实 errno 分支。 */
+    t25_map_attr(T_BPF_TYPE_ARRAY, 4u, 8u, 4u);
+    (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
+    mfd = (int32)c->ret;
+    ck(mfd >= 3, "T25 K3 ARRAY map 就位");
+    t25_map_attr(T_BPF_TYPE_HASH, 8u, 16u, 8u);
+    (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
+    hfd = (int32)c->ret;
+    ck(hfd >= 3, "T25 K3 HASH map 就位");
+
+    /* LOOKUP: 短 attr / 坏 fd / NULL 键 / 越窗读出 */
+    t25_zero(T25_ATTR, 128u);
+    (void)t25_call(c, T_BPF_MAP_LOOKUP, 8u);
+    ck_ret(c, -T_EINVAL, "T25 K3 LOOKUP attr<24 -EINVAL");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, 99u);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    t25_aptr(16u, u_ptr(T25_VAL));
+    (void)t25_call(c, T_BPF_MAP_LOOKUP, 24u);
+    ck_ret(c, -T_EBADF, "T25 K3 LOOKUP 坏 fd -EBADF");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    t25_aptr(8u, 0UL);
+    t25_aptr(16u, u_ptr(T25_VAL));
+    (void)t25_call(c, T_BPF_MAP_LOOKUP, 24u);
+    ck_ret(c, -T_EFAULT, "T25 K3 LOOKUP 键指针为 NULL -EFAULT");
+
+    /* UPDATE: 短 attr / NULL 键 / NOEXIST 命中已用槽 → EEXIST */
+    t25_zero(T25_ATTR, 128u);
+    (void)t25_call(c, T_BPF_MAP_UPDATE, 16u);
+    ck_ret(c, -T_EINVAL, "T25 K3 UPDATE attr<32 -EINVAL");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    t25_aptr(8u, 0UL);
+    t25_aptr(16u, u_ptr(T25_VAL));
+    (void)t25_call(c, T_BPF_MAP_UPDATE, 32u);
+    ck_ret(c, -T_EFAULT, "T25 K3 UPDATE 键指针为 NULL -EFAULT");
+    u_put32(T25_KEY, 0u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    t25_aptr(16u, u_ptr(T25_VAL));
+    (void)t25_call(c, T_BPF_MAP_UPDATE, 32u);
+    ck_ret(c, 0, "T25 K3 UPDATE 先占 ARRAY[0]");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    t25_aptr(16u, u_ptr(T25_VAL));
+    t25_au32(24u, T_BPF_NOEXIST);
+    (void)t25_call(c, T_BPF_MAP_UPDATE, 32u);
+    ck_ret(c, -T_EEXIST, "T25 K3 UPDATE NOEXIST 撞已用槽 -EEXIST");
+    /* UPDATE: HASH 键指针越窗 -EFAULT */
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)hfd);
+    t25_aptr(8u, u_ptr(U_SIZE - 4u));
+    t25_aptr(16u, u_ptr(T25_VAL));
+    (void)t25_call(c, T_BPF_MAP_UPDATE, 32u);
+    ck_ret(c, -T_EFAULT, "T25 K3 UPDATE 键越窗 -EFAULT");
+
+    /* LOOKUP: ARRAY 值越窗 -EFAULT（先确保 idx0 已用） */
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    t25_aptr(16u, u_ptr(U_SIZE - 4u));
+    (void)t25_call(c, T_BPF_MAP_LOOKUP, 24u);
+    ck_ret(c, -T_EFAULT, "T25 K3 LOOKUP 值越窗 -EFAULT");
+
+    /* DELETE: 短 attr / ARRAY 不可删 / HASH 键 NULL */
+    t25_zero(T25_ATTR, 128u);
+    (void)t25_call(c, T_BPF_MAP_DELETE, 8u);
+    ck_ret(c, -T_EINVAL, "T25 K3 DELETE attr<24 -EINVAL");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    (void)t25_call(c, T_BPF_MAP_DELETE, 24u);
+    ck_ret(c, -T_EINVAL, "T25 K3 DELETE ARRAY 元素 -EINVAL");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)hfd);
+    t25_aptr(8u, 0UL);
+    (void)t25_call(c, T_BPF_MAP_DELETE, 24u);
+    ck_ret(c, -T_EFAULT, "T25 K3 DELETE HASH 键 NULL -EFAULT");
+
+    /* NEXT_KEY: 短 attr / 坏 fd / next 为 NULL / 键越窗 / next 越窗 / 缺键 */
+    t25_zero(T25_ATTR, 128u);
+    (void)t25_call(c, T_BPF_MAP_NEXT_KEY, 4u);
+    ck_ret(c, -T_EINVAL, "T25 K3 NEXT_KEY attr<24 -EINVAL");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, 99u);
+    (void)t25_call(c, T_BPF_MAP_NEXT_KEY, 24u);
+    ck_ret(c, -T_EBADF, "T25 K3 NEXT_KEY 坏 fd -EBADF");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    t25_aptr(8u, 0UL);
+    t25_aptr(16u, 0UL);
+    (void)t25_call(c, T_BPF_MAP_NEXT_KEY, 24u);
+    ck_ret(c, -T_EFAULT, "T25 K3 NEXT_KEY 输出指针 NULL -EFAULT");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    t25_aptr(8u, u_ptr(U_SIZE - 2u));
+    t25_aptr(16u, u_ptr(T25_NEXT));
+    (void)t25_call(c, T_BPF_MAP_NEXT_KEY, 24u);
+    ck_ret(c, -T_EFAULT, "T25 K3 NEXT_KEY ARRAY 键越窗 -EFAULT");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    t25_aptr(8u, 0UL);
+    t25_aptr(16u, u_ptr(U_SIZE - 2u));
+    (void)t25_call(c, T_BPF_MAP_NEXT_KEY, 24u);
+    ck_ret(c, -T_EFAULT, "T25 K3 NEXT_KEY ARRAY 输出越窗 -EFAULT");
+    /* HASH 先放一个键，再取它的下一项（输出越窗 -EFAULT） */
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)hfd);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    t25_aptr(16u, u_ptr(T25_VAL));
+    (void)t25_call(c, T_BPF_MAP_UPDATE, 32u);
+    ck_ret(c, 0, "T25 K3 HASH 放一个键");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)hfd);
+    t25_aptr(8u, 0UL);
+    t25_aptr(16u, u_ptr(U_SIZE - 2u));
+    (void)t25_call(c, T_BPF_MAP_NEXT_KEY, 24u);
+    ck_ret(c, -T_EFAULT, "T25 K3 NEXT_KEY HASH 输出越窗 -EFAULT");
+    /* HASH 给一个不存在的键 → 找不到 -ENOENT */
+    u_put32(T25_KEY, 0xDEADu);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)hfd);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    t25_aptr(16u, u_ptr(T25_NEXT));
+    (void)t25_call(c, T_BPF_MAP_NEXT_KEY, 24u);
+    ck_ret(c, -T_ENOENT, "T25 K3 NEXT_KEY HASH 无此键 -ENOENT");
+
+    /* PROG_LOAD: 短 attr / 指令区越窗 */
+    t25_zero(T25_ATTR, 128u);
+    (void)t25_call(c, T_BPF_PROG_LOAD, 32u);
+    ck_ret(c, -T_EINVAL, "T25 K3 PROG_LOAD attr<64 -EINVAL");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, T_BPF_PROG_SOCKFLT);
+    t25_au32(4u, 4u);
+    t25_aptr(8u, u_ptr(U_SIZE - 8u));
+    t25_aptr(16u, u_ptr(T25_LIC));
+    (void)t25_call(c, T_BPF_PROG_LOAD, 72u);
+    ck_ret(c, -T_EFAULT, "T25 K3 PROG_LOAD 指令区越窗 -EFAULT");
+
+    /* PROG_TEST_RUN: 报文指针越窗 -EFAULT（复用 K1 的 pfd） */
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)pfd);
+    t25_au32(8u, 4u);
+    t25_aptr(16u, u_ptr(U_SIZE - 2u));
+    (void)t25_call(c, T_BPF_PROG_TEST_RUN, 68u);
+    ck_ret(c, -T_EFAULT, "T25 K3 TEST_RUN 报文越窗 -EFAULT");
+
+    /* OBJ_INFO: 空指针 -EFAULT / 非 bpf fd -EINVAL / 输出越窗 -EFAULT */
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    t25_au32(4u, 8u);
+    t25_aptr(8u, 0UL);
+    (void)t25_call(c, T_BPF_OBJ_INFO, 16u);
+    ck_ret(c, -T_EFAULT, "T25 K3 OBJ_INFO 输出指针 NULL -EFAULT");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    id = (uint32)c->ret;
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, id);
+    t25_au32(4u, 8u);
+    t25_aptr(8u, u_ptr(T25_INFO));
+    (void)t25_call(c, T_BPF_OBJ_INFO, 16u);
+    ck_ret(c, -T_EINVAL, "T25 K3 OBJ_INFO 非 bpf fd -EINVAL");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    t25_au32(4u, 8u);
+    t25_aptr(8u, u_ptr(U_SIZE - 4u));
+    (void)t25_call(c, T_BPF_OBJ_INFO, 16u);
+    ck_ret(c, -T_EFAULT, "T25 K3 OBJ_INFO 输出越窗 -EFAULT");
+    /* K4: 再补几条只剩个别分支的错误路径（与前面是并列的兄弟分支）。 */
+    /* LOOKUP 键有效但越窗 → copy_from_user 失败 -EFAULT（与 NULL 键是不同行） */
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    t25_aptr(8u, u_ptr(U_SIZE - 2u));
+    t25_aptr(16u, u_ptr(T25_VAL));
+    (void)t25_call(c, T_BPF_MAP_LOOKUP, 24u);
+    ck_ret(c, -T_EFAULT, "T25 K4 LOOKUP 键越窗 -EFAULT");
+    /* UPDATE / DELETE 坏 fd → map_of 的 -EBADF */
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, 99u);
+    (void)t25_call(c, T_BPF_MAP_UPDATE, 32u);
+    ck_ret(c, -T_EBADF, "T25 K4 UPDATE 坏 fd -EBADF");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, 99u);
+    (void)t25_call(c, T_BPF_MAP_DELETE, 24u);
+    ck_ret(c, -T_EBADF, "T25 K4 DELETE 坏 fd -EBADF");
+    /* ARRAY 语义：每个下标都存在，故 EXIST 更新恒成功（用全新空表验） */
+    t25_map_attr(T_BPF_TYPE_ARRAY, 4u, 8u, 4u);
+    (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
+    fd2 = (int32)c->ret;
+    ck(fd2 >= 3, "T25 K4 空表就位");
+    u_put32(T25_KEY, 0u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)fd2);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    t25_aptr(16u, u_ptr(T25_VAL));
+    t25_au32(24u, T_BPF_EXIST);
+    (void)t25_call(c, T_BPF_MAP_UPDATE, 32u);
+    ck_ret(c, 0, "T25 K4 ARRAY 每个下标都存在，EXIST 更新成功");
+    /* TEST_RUN 用 map fd → prog_of 的类型检查 -EINVAL */
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    (void)t25_call(c, T_BPF_PROG_TEST_RUN, 68u);
+    ck_ret(c, -T_EINVAL, "T25 K4 TEST_RUN 传 map fd -EINVAL");
+    /* HASH next_key 以表里已有的键为起点 → 之后无项 -ENOENT（尾返回那行） */
+    u_put32(T25_KEY, 0u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)hfd);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    t25_aptr(16u, u_ptr(T25_NEXT));
+    (void)t25_call(c, T_BPF_MAP_NEXT_KEY, 24u);
+    ck_ret(c, -T_ENOENT, "T25 K4 NEXT_KEY HASH 已到末尾 -ENOENT");
+    /* HASH next_key 键越窗 → copy_from_user 失败 -EFAULT */
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)hfd);
+    t25_aptr(8u, u_ptr(U_SIZE - 4u));
+    t25_aptr(16u, u_ptr(T25_NEXT));
+    (void)t25_call(c, T_BPF_MAP_NEXT_KEY, 24u);
+    ck_ret(c, -T_EFAULT, "T25 K4 NEXT_KEY HASH 键越窗 -EFAULT");
+    /* K5: 三条「键/指针有效但越窗」的兄弟分支 + 主入口尾段越窗。 */
+    /* UPDATE 值越窗（键有效）→ copy_from_user 失败 -EFAULT */
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    t25_aptr(16u, u_ptr(U_SIZE - 4u));
+    (void)t25_call(c, T_BPF_MAP_UPDATE, 32u);
+    ck_ret(c, -T_EFAULT, "T25 K5 UPDATE 值越窗 -EFAULT");
+    /* DELETE HASH 键越窗（键非 NULL）→ -EFAULT */
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)hfd);
+    t25_aptr(8u, u_ptr(U_SIZE - 4u));
+    (void)t25_call(c, T_BPF_MAP_DELETE, 24u);
+    ck_ret(c, -T_EFAULT, "T25 K5 DELETE HASH 键越窗 -EFAULT");
+    /* PROG_LOAD license 指针越窗（指令区有效）→ -EFAULT */
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, T_BPF_PROG_SOCKFLT);
+    t25_au32(4u, 4u);
+    t25_aptr(8u, u_ptr(T25_INS));
+    t25_aptr(16u, u_ptr(U_SIZE - 2u));
+    (void)t25_call(c, T_BPF_PROG_LOAD, 72u);
+    ck_ret(c, -T_EFAULT, "T25 K5 PROG_LOAD license 越窗 -EFAULT");
+    /* GET_FD_BY_ID attr < 8B → -EINVAL */
+    t25_zero(T25_ATTR, 128u);
+    (void)t25_call(c, T_BPF_MAP_FD_BY_ID, 7u);
+    ck_ret(c, -T_EINVAL, "T25 K5 FD_BY_ID attr<8B -EINVAL");
+    /* 主入口：size > 128 且尾段（uattr+128 起）越窗 → -EFAULT */
+    (void)call5(c, T_NR_BPF, (unsigned long)T_BPF_MAP_CREATE,
+                u_ptr(U_SIZE - 20u), 140UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T25 K5 主入口尾段越窗 -EFAULT");
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 /* ---------------- 分组 20：ARM 32 位 EABI 号表 ---------------- */
@@ -23455,6 +24740,7 @@ int main(void)
     t_t23(&c);
     t_t23b(&c);
     t_t24(&c);
+    t_t25(&c);
     t_t7(&c);
 #if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
     t_t8(&c);

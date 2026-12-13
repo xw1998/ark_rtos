@@ -209,6 +209,13 @@ EXPECT_SPAIR_CHECKS = 38
 # 「getppid→errno124」后两只都在 / 失败面 len=0、fprog=NULL、STRICT 带
 # flags、未知 op = 16 条。与 [dup] 共用夹具（同一次执行流、退出码 56）。
 EXPECT_SEC_CHECKS = 16
+# bpf 夹具（linux_dup.c 第 9 组，T25）的 check 条数：建 ARRAY map / 未写下标
+# 读回 0 / 写键 1 再读回 0x12345678 / 越界 LOOKUP -ENOENT / 装载 socket-filter
+# 程序 / TEST_RUN 跑出 0x102 且 data_size_in 回填 / 短包越界取数给 0 /
+# OBJ_INFO 的 type 与 key_size / OBJ_PIN -EOPNOTSUPP / 未知 cmd -EINVAL /
+# attr 尾巴非 0 -E2BIG / read(map fd) -EINVAL = 20 条。与 [dup] 共用夹具
+# （同一次执行流、退出码 58）。
+EXPECT_BPF_CHECKS = 20
 
 FAILS = []
 PASSES = []
@@ -626,13 +633,15 @@ def judge(text):
     dup_ok = count(lambda s: s.startswith("[dup] ") and s.rstrip().endswith(" ok"))
     dup_pass = count(lambda s: s.startswith("[dup] PASS: dup new fd"))
     dup_exit = count(lambda s: re.search(
-        r"^\[dup\] finished after \d+ ms, exit code 56$", s) is not None)
+        r"^\[dup\] finished after \d+ ms, exit code 58$", s) is not None)
     rseq_fail = count(lambda s: s.startswith("[rseq] ") and "FAIL" in s)
     rseq_ok = count(lambda s: s.startswith("[rseq] ") and s.rstrip().endswith(" ok"))
     spair_fail = count(lambda s: s.startswith("[spair] ") and "FAIL" in s)
     spair_ok = count(lambda s: s.startswith("[spair] ") and s.rstrip().endswith(" ok"))
     sec_fail = count(lambda s: s.startswith("[sec] ") and "FAIL" in s)
     sec_ok = count(lambda s: s.startswith("[sec] ") and s.rstrip().endswith(" ok"))
+    bpf_fail = count(lambda s: s.startswith("[bpf] ") and "FAIL" in s)
+    bpf_ok = count(lambda s: s.startswith("[bpf] ") and s.rstrip().endswith(" ok"))
     rseq_pass = count(lambda s: s.startswith("[rseq] PASS: getcpu both outputs zero"))
     rseq_exit = count(lambda s: re.search(
         r"^\[rseq\] finished after \d+ ms, exit code 57$", s) is not None)
@@ -681,7 +690,7 @@ def judge(text):
     if dup_pass != 1:
         problems.append("缺 `[dup] PASS: dup new fd ...`")
     if dup_exit != 1:
-        problems.append("缺 `[dup] finished after <ms>, exit code 56`（dup 夹具没跑到底）")
+        problems.append("缺 `[dup] finished after <ms>, exit code 58`（dup 夹具没跑到底）")
 
     # socketpair 端点那一块（与 dup 同夹具）：38 条 check，一条 FAIL 都不许。
     if spair_fail != 0:
@@ -694,6 +703,12 @@ def judge(text):
         problems.append("seccomp 夹具里有 %d 条 FAIL" % sec_fail)
     if sec_ok != EXPECT_SEC_CHECKS:
         problems.append("[sec] check 通过条数 %d != %d" % (sec_ok, EXPECT_SEC_CHECKS))
+
+    # bpf 那一块（与 dup 同夹具，T25）：20 条 check，一条 FAIL 都不许。
+    if bpf_fail != 0:
+        problems.append("bpf 夹具里有 %d 条 FAIL" % bpf_fail)
+    if bpf_ok != EXPECT_BPF_CHECKS:
+        problems.append("[bpf] check 通过条数 %d != %d" % (bpf_ok, EXPECT_BPF_CHECKS))
 
     # rseq/getcpu 那一块：16 条 check 一条 FAIL 都不许，PASS 行与退出码 57。
     if rseq_werr != 1:
@@ -737,10 +752,10 @@ def judge(text):
         for p in problems:
             notes.append(p)
         return False, notes
-    return True, ["%d 条 check 全 ok、PASS 行与 exit code 7 都在，管道 %d 条、信号 %d 条、dup %d 条、rseq %d 条、socketpair 端点 %d 条、seccomp %d 条 check 全 ok（退出码 55 / 138 / 56 / 57 / 56），旁路演示未受影响"
+    return True, ["%d 条 check 全 ok、PASS 行与 exit code 7 都在，管道 %d 条、信号 %d 条、dup %d 条、rseq %d 条、socketpair 端点 %d 条、seccomp %d 条、bpf %d 条 check 全 ok（退出码 55 / 138 / 58 / 57 / 58），旁路演示未受影响"
                   % (EXPECT_CHECKS, EXPECT_PIPE_CHECKS, EXPECT_SIG_CHECKS,
                      EXPECT_DUP_CHECKS, EXPECT_RSEQ_CHECKS, EXPECT_SPAIR_CHECKS,
-                     EXPECT_SEC_CHECKS)]
+                     EXPECT_SEC_CHECKS, EXPECT_BPF_CHECKS)]
 
 
 def should_retry(problems):
@@ -777,7 +792,7 @@ def self_check(good_text):
         "去掉 dup PASS 行": lambda s: s.replace(
             "[dup] PASS: dup new fd", "[dup] (quiet) dup new fd"),
         "dup 退出码改成 1": lambda s: s.replace(
-            "exit code 56", "exit code 1"),
+            "exit code 58", "exit code 1"),
         "插一条 dup FAIL": lambda s: s.replace(
             "[dup] close the reader = 0 ok",
             "[dup] close the reader = 0 ok\n[dup] bogus = 1 FAIL"),
@@ -802,6 +817,11 @@ def self_check(good_text):
             "[sec] getuid passes -> 0 = 0 ok\n[sec] bogus = 1 FAIL"),
         "少一条 sec check": lambda s: s.replace(
             "[sec] data size 64 = 64 ok\n", ""),
+        "插一条 bpf FAIL": lambda s: s.replace(
+            "[bpf] 未知 cmd -EINVAL = -22 ok",
+            "[bpf] 未知 cmd -EINVAL = -22 ok\n[bpf] bogus = 1 FAIL"),
+        "少一条 bpf check": lambda s: s.replace(
+            "[bpf] info.key_size = 4 = 4 ok\n", ""),
     }
     missed = []
     for name, fn in mutations.items():

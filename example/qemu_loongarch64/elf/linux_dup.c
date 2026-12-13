@@ -111,6 +111,23 @@
 #define LX_EFAULT           14
 #define LX_EOPNOTSUPP       95
 
+/* T25：bpf(280) 用到的号与常量（syscall cmd / map 类型 / prog 类型） */
+#define LX_BPF              280
+#define LX_BPF_MAP_CREATE      0
+#define LX_BPF_MAP_LOOKUP      1
+#define LX_BPF_MAP_UPDATE      2
+#define LX_BPF_MAP_NEXT_KEY    4
+#define LX_BPF_PROG_LOAD       5
+#define LX_BPF_OBJ_PIN         6
+#define LX_BPF_PROG_TEST_RUN   10
+#define LX_BPF_OBJ_INFO        15
+#define LX_BPF_MAP_TYPE_HASH   1
+#define LX_BPF_MAP_TYPE_ARRAY  2
+#define LX_BPF_PROG_TYPE_SOCKFLT 1
+
+#define LX_ENOENT           2
+#define LX_E2BIG            7
+
 #define LX_EPIPE            32
 #define LX_ECONNREFUSED     111
 #define LX_ENOTSOCK         88
@@ -327,6 +344,61 @@ static void sec_check(const char *name, lx_long got, lx_long want)
     }
 }
 
+static void bpf_check(const char *name, lx_long got, lx_long want)
+{
+    out("[bpf] ");
+    out(name);
+    out(" = ");
+    out_num(got);
+    if (got != want)
+    {
+        out(" FAIL (want ");
+        out_num(want);
+        out(")\n");
+        s_fail++;
+    }
+    else
+    {
+        out(" ok\n");
+    }
+}
+
+static void bpf_z(char *p, int n)
+{
+    int i;
+
+    for (i = 0; i < n; i++)
+    {
+        p[i] = 0;
+    }
+}
+
+static void bpf_w32(char *p, int off, unsigned int v)
+{
+    p[off + 0] = (char)(v & 0xFFu);
+    p[off + 1] = (char)((v >> 8) & 0xFFu);
+    p[off + 2] = (char)((v >> 16) & 0xFFu);
+    p[off + 3] = (char)((v >> 24) & 0xFFu);
+}
+
+static unsigned int bpf_r32(const char *p, int off)
+{
+    return (unsigned int)(unsigned char)p[off + 0] |
+           ((unsigned int)(unsigned char)p[off + 1] << 8) |
+           ((unsigned int)(unsigned char)p[off + 2] << 16) |
+           ((unsigned int)(unsigned char)p[off + 3] << 24);
+}
+
+static void bpf_w64(char *p, int off, unsigned long v)
+{
+    int i;
+
+    for (i = 0; i < 8; i++)
+    {
+        p[off + i] = (char)((v >> (8 * i)) & 0xFFul);
+    }
+}
+
 /* struct sock_filter 是 8 字节：code(u16) / jt(u8) / jf(u8) / k(u32)，小端。 */
 static void sec_insn(char *p, int idx, unsigned int code, unsigned char jt,
                      unsigned char jf, unsigned int k)
@@ -388,6 +460,14 @@ static long s_sv[4];
 static char s_sec_prog[4 * 8];
 static char s_sec_prog2[4 * 8];
 static char s_sec_fprog[16];
+/* T25：bpf 夹具的缓冲（LP64：attr 里指针字段都是 8 字节） */
+static char s_bpf_attr[160];
+static char s_bpf_key[32];
+static char s_bpf_val[64];
+static char s_bpf_prog[16 * 8];
+static char s_bpf_pkt[16];
+static char s_bpf_lic[16];
+static char s_bpf_info[96];
 
 /* ------------------------------------------------------------------
  * 入口
@@ -741,13 +821,166 @@ void linux_main(unsigned long sp)
         sec_check("unknown op -EINVAL", rc, -LX_EINVAL);
     }
 
+
+    /* ------------------- 第 9 组：bpf(280)（T25） -------------------
+     * 真数据通路：map 里写进去的值从 map 里读回来；装载一只 cBPF
+     * socket-filter 程序后用 BPF_PROG_TEST_RUN 真把它跑在报文上，返回值
+     * 随报文变化（不是常量）。
+     * 边界：OBJ_PIN / PROG_ATTACH 这类要 bpffs / 挂点的 cmd 如实
+     * -EOPNOTSUPP —— 本层没有 bpffs、没有 socket 挂点，不返回「成功但
+     * 程序从没被任何事件执行过」的假读数（docs §3.2）。 */
+    {
+        lx_long mfd;
+        lx_long pfd;
+        lx_long rc;
+
+        /* ARRAY：key 4B / val 8B / 4 项 */
+        bpf_z(s_bpf_attr, 160);
+        bpf_w32(s_bpf_attr, 0, LX_BPF_MAP_TYPE_ARRAY);
+        bpf_w32(s_bpf_attr, 4, 4);
+        bpf_w32(s_bpf_attr, 8, 8);
+        bpf_w32(s_bpf_attr, 12, 4);
+        s_bpf_attr[28] = 'a';
+        rc = lx3(LX_BPF, LX_BPF_MAP_CREATE,
+                 (lx_long)(unsigned long)s_bpf_attr, 48);
+        bpf_check("MAP_CREATE(ARRAY) rc>=0", (rc >= 0) ? 1 : 0, 1);
+        mfd = rc;
+
+        /* 没写过的下标：ARRAY 里每个下标都存在，读回全 0 */
+        bpf_w32(s_bpf_key, 0, 2);
+        bpf_z(s_bpf_val, 8);
+        bpf_z(s_bpf_attr, 160);
+        bpf_w32(s_bpf_attr, 0, (unsigned int)mfd);
+        bpf_w64(s_bpf_attr, 8, (unsigned long)s_bpf_key);
+        bpf_w64(s_bpf_attr, 16, (unsigned long)s_bpf_val);
+        rc = lx3(LX_BPF, LX_BPF_MAP_LOOKUP,
+                 (lx_long)(unsigned long)s_bpf_attr, 24);
+        bpf_check("MAP_LOOKUP(未写下标) rc", rc, 0);
+        bpf_check("未写下标读回 0", (lx_long)bpf_r32(s_bpf_val, 0), 0);
+
+        /* 写键 1 = 0x12345678，再读回来 */
+        bpf_w32(s_bpf_key, 0, 1);
+        bpf_z(s_bpf_val, 8);
+        bpf_w32(s_bpf_val, 0, 0x12345678u);
+        bpf_z(s_bpf_attr, 160);
+        bpf_w32(s_bpf_attr, 0, (unsigned int)mfd);
+        bpf_w64(s_bpf_attr, 8, (unsigned long)s_bpf_key);
+        bpf_w64(s_bpf_attr, 16, (unsigned long)s_bpf_val);
+        rc = lx3(LX_BPF, LX_BPF_MAP_UPDATE,
+                 (lx_long)(unsigned long)s_bpf_attr, 32);
+        bpf_check("MAP_UPDATE(键 1) rc", rc, 0);
+        bpf_z(s_bpf_val, 8);
+        bpf_z(s_bpf_attr, 160);
+        bpf_w32(s_bpf_attr, 0, (unsigned int)mfd);
+        bpf_w64(s_bpf_attr, 8, (unsigned long)s_bpf_key);
+        bpf_w64(s_bpf_attr, 16, (unsigned long)s_bpf_val);
+        rc = lx3(LX_BPF, LX_BPF_MAP_LOOKUP,
+                 (lx_long)(unsigned long)s_bpf_attr, 24);
+        bpf_check("MAP_LOOKUP(键 1) rc", rc, 0);
+        bpf_check("读回值 0x12345678",
+                  (lx_long)bpf_r32(s_bpf_val, 0), 0x12345678);
+
+        /* 越界下标：内核口径是 ENOENT */
+        bpf_w32(s_bpf_key, 0, 9);
+        bpf_z(s_bpf_attr, 160);
+        bpf_w32(s_bpf_attr, 0, (unsigned int)mfd);
+        bpf_w64(s_bpf_attr, 8, (unsigned long)s_bpf_key);
+        bpf_w64(s_bpf_attr, 16, (unsigned long)s_bpf_val);
+        rc = lx3(LX_BPF, LX_BPF_MAP_LOOKUP,
+                 (lx_long)(unsigned long)s_bpf_attr, 24);
+        bpf_check("越界 LOOKUP -ENOENT", rc, -LX_ENOENT);
+
+        /* 装载 A = 报文首 4 字节（大端）；RET A */
+        bpf_z(s_bpf_prog, 16 * 8);
+        sec_insn(s_bpf_prog, 0, LX_BPF_LD | LX_BPF_W | LX_BPF_ABS, 0, 0, 0);
+        sec_insn(s_bpf_prog, 1, LX_BPF_RET | (0x10 /* A */), 0, 0, 0);
+        bpf_z(s_bpf_lic, 16);
+        s_bpf_lic[0] = 'G';
+        s_bpf_lic[1] = 'P';
+        s_bpf_lic[2] = 'L';
+        bpf_z(s_bpf_attr, 160);
+        bpf_w32(s_bpf_attr, 0, LX_BPF_PROG_TYPE_SOCKFLT);
+        bpf_w32(s_bpf_attr, 4, 2);
+        bpf_w64(s_bpf_attr, 8, (unsigned long)s_bpf_prog);
+        bpf_w64(s_bpf_attr, 16, (unsigned long)s_bpf_lic);
+        s_bpf_attr[48] = 'p';
+        rc = lx3(LX_BPF, LX_BPF_PROG_LOAD,
+                 (lx_long)(unsigned long)s_bpf_attr, 72);
+        bpf_check("PROG_LOAD rc>=0", (rc >= 0) ? 1 : 0, 1);
+        pfd = rc;
+
+        /* 报文 00 00 01 02 → 大端 0x102；返回值必须等于它 */
+        bpf_z(s_bpf_pkt, 16);
+        s_bpf_pkt[2] = 1;
+        s_bpf_pkt[3] = 2;
+        bpf_z(s_bpf_attr, 160);
+        bpf_w32(s_bpf_attr, 0, (unsigned int)pfd);
+        bpf_w32(s_bpf_attr, 8, 4);
+        bpf_w64(s_bpf_attr, 16, (unsigned long)s_bpf_pkt);
+        bpf_w32(s_bpf_attr, 32, 1);
+        rc = lx3(LX_BPF, LX_BPF_PROG_TEST_RUN,
+                 (lx_long)(unsigned long)s_bpf_attr, 68);
+        bpf_check("TEST_RUN rc", rc, 0);
+        bpf_check("TEST_RUN retval 0x102",
+                  (lx_long)bpf_r32(s_bpf_attr, 4), 0x102);
+        bpf_check("TEST_RUN data_size_in 回填 4",
+                  (lx_long)bpf_r32(s_bpf_attr, 8), 4);
+
+        /* 短包（2 字节）越界取 4 字节 → 内核口径给 0（程序据此丢弃） */
+        bpf_z(s_bpf_attr, 160);
+        bpf_w32(s_bpf_attr, 0, (unsigned int)pfd);
+        bpf_w32(s_bpf_attr, 8, 2);
+        bpf_w64(s_bpf_attr, 16, (unsigned long)s_bpf_pkt);
+        bpf_w32(s_bpf_attr, 32, 1);
+        rc = lx3(LX_BPF, LX_BPF_PROG_TEST_RUN,
+                 (lx_long)(unsigned long)s_bpf_attr, 68);
+        bpf_check("短包 TEST_RUN rc", rc, 0);
+        bpf_check("短包越界取数给 0",
+                  (lx_long)bpf_r32(s_bpf_attr, 4), 0);
+
+        /* OBJ_GET_INFO_BY_FD：map 的 type / key_size 如实回填 */
+        bpf_z(s_bpf_info, 96);
+        bpf_z(s_bpf_attr, 160);
+        bpf_w32(s_bpf_attr, 0, (unsigned int)mfd);
+        bpf_w32(s_bpf_attr, 4, 80);
+        bpf_w64(s_bpf_attr, 8, (unsigned long)s_bpf_info);
+        rc = lx3(LX_BPF, LX_BPF_OBJ_INFO,
+                 (lx_long)(unsigned long)s_bpf_attr, 16);
+        bpf_check("OBJ_INFO rc", rc, 0);
+        bpf_check("info.type = ARRAY",
+                  (lx_long)bpf_r32(s_bpf_info, 0), LX_BPF_MAP_TYPE_ARRAY);
+        bpf_check("info.key_size = 4",
+                  (lx_long)bpf_r32(s_bpf_info, 8), 4);
+
+        /* 没有 bpffs：OBJ_PIN 如实 -EOPNOTSUPP */
+        bpf_z(s_bpf_attr, 160);
+        rc = lx3(LX_BPF, LX_BPF_OBJ_PIN,
+                 (lx_long)(unsigned long)s_bpf_attr, 16);
+        bpf_check("OBJ_PIN -EOPNOTSUPP", rc, -LX_EOPNOTSUPP);
+
+        /* 未知 cmd：-EINVAL */
+        rc = lx3(LX_BPF, 99, (lx_long)(unsigned long)s_bpf_attr, 16);
+        bpf_check("未知 cmd -EINVAL", rc, -LX_EINVAL);
+
+        /* attr 尾巴（第 129 字节）非 0：-E2BIG */
+        bpf_z(s_bpf_attr, 160);
+        s_bpf_attr[128] = 1;
+        rc = lx3(LX_BPF, LX_BPF_MAP_NEXT_KEY,
+                 (lx_long)(unsigned long)s_bpf_attr, 129);
+        bpf_check("attr 尾巴非 0 -E2BIG", rc, -LX_E2BIG);
+
+        /* map fd 不是字节流：read 回 -EINVAL */
+        rc = lx3(LX_READ, mfd, (lx_long)(unsigned long)s_bpf_val, 4);
+        bpf_check("read(map fd) -EINVAL", rc, -LX_EINVAL);
+    }
+
     if (s_fail == 0)
     {
         out("[dup] PASS: dup new fd, data through the copy, alias survives close, "
             "dup3 redirects stdout, dup3 overwrites, console reference, "
             "O_CLOEXEC accepted with FD_CLOEXEC readback, fcntl FD/flags/dupfd, "
             "EBADF/EINVAL on the failure surfaces\n");
-        (void)lx1(LX_EXIT, 56);
+        (void)lx1(LX_EXIT, 58);
     }
     else
     {
