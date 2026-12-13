@@ -167,6 +167,23 @@
 #define FM_PATH             "/mnt/ram/filemap"
 #define FM_SIZE             5000
 
+/* SysV 共享内存（T21）：shmget/shmctl/shmat/shmdt。号与 asm-generic 表一致；
+ * IPC_* 命令码与 Linux 的 ipc.h 一致（RMID=0 / SET=1 / STAT=2，
+ * IPC_CREAT=01000 / IPC_EXCL=02000）。 */
+#define LX_SHMGET           194
+#define LX_SHMCTL           195
+#define LX_SHMAT            196
+#define LX_SHMDT            197
+#define LX_IPC_RMID         0
+#define LX_IPC_SET          1
+#define LX_IPC_STAT         2
+#define LX_IPC_CREAT        01000
+#define LX_IPC_EXCL         02000
+#define LX_EIDRM            43
+#define LX_EEXIST           17
+#define LX_SHM_RDONLY       0x1000      /* shmat 旗标：本层还不支持只读共享 */
+#define LX_SHM_KEY_TEST     0x5348      /* 'SH'：key 那一路用的固定键 */
+
 /* 记录锁（fcntl 25，U-27）。asm-generic 的 F_* 与 l_type 取值，与内核
  * lx_fcntl_lock 认的那一组一致。 */
 #define LX_FCNTL            25
@@ -411,6 +428,49 @@ static void check(const char *what, lx_long got, lx_long want)
     *p = '\0';
     out(buf);
 }
+
+#if defined(ARKRTOS_USE_PAGING_SHM) && (ARKRTOS_USE_PAGING_SHM == 1)
+/* SysV 段用自己的前缀 `[shm]`：门禁按前缀独立计数（SHM_SEC_CHECKS），十档
+ * 的 [fork] 期望值一条都不用改；反过来非 SHM 档里出现任何一条 [shm] 读数
+ * 就是假绿，门禁会判红。 */
+static void shmcheck(const char *what, lx_long got, lx_long want)
+{
+    char  buf[200];
+    char *p = buf;
+
+    p = chk_str(p, "[shm] ");
+    p = chk_str(p, what);
+    p = chk_str(p, " -> ");
+    p = chk_num(p, got);
+    if (got != want)
+    {
+        p = chk_str(p, " FAIL (want ");
+        p = chk_num(p, want);
+        p = chk_str(p, ")\n");
+        *p = '\0';
+        out(buf);
+        g_fail++;
+        return;
+    }
+    p = chk_str(p, " ok\n");
+    *p = '\0';
+    out(buf);
+}
+
+/* struct shmid64_ds（LP64，小端）里真要读的两个字段：segsz 在 32、nattch 在
+ * 72。夹具只读这两个，其余字节一概不看。 */
+static unsigned long shm_rd64(const unsigned char *b, int off)
+{
+    unsigned long v = 0ul;
+    int i;
+
+    for (i = 7; i >= 0; i--)
+    {
+        v = (v << 8) | (unsigned long)b[off + i];
+    }
+    return v;
+}
+#endif
 
 /* fork 之后父子各有一份：子进程改它，父进程必须读回 1。
  * 共享同一份地址空间（或只改 trap 帧不复制窗口）的实现会在这里露馅。 */
@@ -2248,6 +2308,105 @@ void linux_main(unsigned long sp)
                 (void)lx1(LX_CLOSE, (lx_long)sfds[0]);
                 (void)lx1(LX_CLOSE, (lx_long)sfds[1]);
             }
+        }
+    }
+#endif
+
+#if defined(ARKRTOS_USE_PAGING_SHM) && (ARKRTOS_USE_PAGING_SHM == 1)
+    /* ---------------- SysV 共享内存：shmget / shmat / shmctl / shmdt ----------------
+     * T20 把「同一份物理帧挂进两个空间的窗口」这件事做成了四个端口原语；
+     * 这一段验的是 ABI 层把它们接成 Linux 语义之后，用户态看到的还对不对：
+     *   - 段帧归段所有，shmat 只挂载、shmdt 只卸载，两边都不还帧；
+     *   - fork 出来的子进程继承同一份映射（共享位在 space_clone 里保留），
+     *     双向可见：父 fork 前的写子看得见，子写的父也看得见；
+     *   - IPC_STAT 的 segsz 是向上取整到 8 KB 的映射长度（4 KB 的请求 -> 8192），
+     *     nattch 数的是 shmat 次数（fork 继承不另记）；
+     *   - 已 RMID 但还挂着的段：shmat 必须 -EIDRM，shmdt 撤走后段才真正消失；
+     *   - key 那一路：同一 key 再要一次拿到同一个 id，带 IPC_EXCL 必须 -EEXIST。
+     * 判据要的是**内容**（0x5A5A / 0xA5A5），不是「返回值 > 0」——只判返回值的
+     * 实现能把「挂上了但根本没共享」也过成绿。 */
+    {
+        lx_long       sid;
+        lx_long       sva;
+        unsigned char ds[80];
+        volatile unsigned short *sp;
+        int           i;
+
+        sid = lx3(LX_SHMGET, 0, 4096, LX_IPC_CREAT | 0600);
+        shmcheck("shmget(IPC_PRIVATE, 4096) > 0", (sid > 0) ? 1 : 0, 1);
+
+        sva = lx3(LX_SHMAT, sid, 0, 0);
+        shmcheck("shmat kernel-chosen addr > 0", (sva > 0) ? 1 : 0, 1);
+        /* 诚实边界：只读共享（SHM_RDONLY）本层没做「整对只读」，一律 -EINVAL。
+         * 悄悄收下这个旗标会让程序以为拿到只读段、其实可写 —— 那才是假绿。 */
+        shmcheck("shmat SHM_RDONLY == -EINVAL",
+                 lx3(LX_SHMAT, sid, 0, LX_SHM_RDONLY), -LX_EINVAL);
+
+        if (sva > 0)
+        {
+            lx_long schild;
+            lx_long sstat = -1;
+            lx_long sbits;
+
+            sp = (volatile unsigned short *)(unsigned long)sva;
+            shmcheck("segment starts zeroed", (lx_long)sp[0], 0);
+            sp[0] = 0x5A5Au;
+
+            schild = lx3(LX_CLONE, LX_SIGCHLD, 0, 0);
+            if (schild == 0)
+            {
+                /* 子进程先确认自己看得见父 fork 之前写进去的字，再改写成另一
+                 * 个图案退出去；父在 wait4 之后读，没有竞态。 */
+                sbits = 0;
+                if (sp[0] == 0x5A5Au)
+                {
+                    sbits = 1;
+                    sp[0] = 0xA5A5u;
+                }
+                (void)lx1(LX_EXIT, sbits);
+                for (;;)
+                {
+                }
+            }
+            shmcheck("clone SysV child > 0", (schild > 0) ? 1 : 0, 1);
+
+            (void)lx4(LX_WAIT4, schild, (lx_long)(unsigned long)&sstat, 0, 0);
+            shmcheck("child saw parent pre-fork write (bits=1)",
+                     (sstat >> 8) & 0xFF, 1);
+            shmcheck("parent saw SysV child write", (lx_long)sp[0], 0xA5A5);
+
+            for (i = 0; i < 80; i++)
+            {
+                ds[i] = 0u;
+            }
+            shmcheck("IPC_STAT rc",
+                     lx3(LX_SHMCTL, sid, LX_IPC_STAT,
+                         (lx_long)(unsigned long)ds), 0);
+            shmcheck("IPC_STAT segsz == 8192", (lx_long)shm_rd64(ds, 32), 8192);
+            shmcheck("IPC_STAT nattch == 1", (lx_long)shm_rd64(ds, 72), 1);
+
+            shmcheck("shmctl RMID while attached == 0",
+                     lx3(LX_SHMCTL, sid, LX_IPC_RMID, 0), 0);
+            shmcheck("shmat after RMID == -EIDRM",
+                     lx3(LX_SHMAT, sid, 0, 0), -LX_EIDRM);
+            shmcheck("shmdt == 0", lx1(LX_SHMDT, sva), 0);
+            shmcheck("shmdt twice == -EINVAL", lx1(LX_SHMDT, sva), -LX_EINVAL);
+        }
+
+        /* key 那一路：同一个 key 再要一次必须拿到同一个段，IPC_EXCL 必须
+         * -EEXIST。收尾把段删掉，别把 4 个槽慢慢占满。 */
+        {
+            lx_long k1;
+            lx_long k2;
+
+            k1 = lx3(LX_SHMGET, LX_SHM_KEY_TEST, 4096, LX_IPC_CREAT | 0600);
+            shmcheck("shmget(key) creates > 0", (k1 > 0) ? 1 : 0, 1);
+            k2 = lx3(LX_SHMGET, LX_SHM_KEY_TEST, 4096, LX_IPC_CREAT | 0600);
+            shmcheck("shmget(key) again same id", (k2 == k1) ? 1 : 0, 1);
+            shmcheck("shmget(key, EXCL) == -EEXIST",
+                     lx3(LX_SHMGET, LX_SHM_KEY_TEST, 4096,
+                         LX_IPC_CREAT | LX_IPC_EXCL | 0600), -LX_EEXIST);
+            (void)lx3(LX_SHMCTL, k1, LX_IPC_RMID, 0);
         }
     }
 #endif

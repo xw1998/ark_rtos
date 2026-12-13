@@ -293,6 +293,13 @@ EXPECT_COW_CHECKS = 52 + LOCK_CHECKS
 # SHM 段多 8 条：两条非法形态回 -ENOSYS（反假绿）、匿名共享映射成功、起始清零、
 # clone>0、父看到子写、子被 reap、子看到父 fork 之后的写。合计 60 条。
 EXPECT_SHM_CHECKS = 60 + LOCK_CHECKS
+# [shm] 段（T21，SysV shm 四号）：17 条独立读数的前缀是 `[shm]`，不与 [fork]
+# 混算 —— 所以十档的 EXPECT_* 一条都不用改（与 [sched]/[sio]/[rseq] 同法）。
+# 十七条的来历：段建/挂（含 SHM_RDONLY 回 -EINVAL）/起始清零、fork 子进程
+# 双向可见（3 条）、IPC_STAT 的 segsz / nattch、RMID 之后 shmat 回 -EIDRM、
+# shmdt 与重复 shmdt、key 那一路的复用 / 同 id / IPC_EXCL 回 -EEXIST。
+# 非 SHM 档一条 [shm] 都不许出现：出现即判红（反假绿）。
+SHM_SEC_CHECKS = 17
 # FUTEX 段多 9 条：共享页映射、无等待者 WAKE==0、值不等 WAIT==-EAGAIN、
 # 未知 op==-ENOSYS、clone>0、被叫醒的 WAIT==0、父看到新值、子被 reap、
 # 唤醒者位掩码 3（看到 1 且 WAKE 回 1）。
@@ -1023,6 +1030,11 @@ def judge(text, expect_checks=EXPECT_FORK_CHECKS, cow=False, shm=False,
     # （第九/十档）多出 tick 抢占中止的四条，其余八档仍是原来的 16 条。
     rseq_ok = count(lambda s: s.startswith("[rseq] ") and s.rstrip().endswith(" ok"))
     rseq_fail = count(lambda s: s.startswith("[rseq] ") and "FAIL" in s)
+    # [shm] 段（T21，SysV shm 四号）：前缀独立，期望条数也是独立常量。
+    # 非 SHM 档要求 0 条 —— 「关档时 shm* 系统调用都回 -ENOSYS」是反假绿前提，
+    # 那里一旦冒出 [shm] 读数，说明夹具或 ABI 层的开关没关严。
+    shm_ok = count(lambda s: s.startswith("[shm] ") and s.rstrip().endswith(" ok"))
+    shm_fail = count(lambda s: s.startswith("[shm] ") and "FAIL" in s)
 
     m_par = re.search(r"^\[fork\] parent pid=(\d+)$", text.replace("\r\n", "\n"), re.M)
     m_chi = re.search(r"^\[fork\] child pid=(\d+)$", text.replace("\r\n", "\n"), re.M)
@@ -1049,6 +1061,11 @@ def judge(text, expect_checks=EXPECT_FORK_CHECKS, cow=False, shm=False,
     if rseq_ok != (RSEQ_THREAD_CHECKS if thread else RSEQ_CHECKS):
         problems.append("[rseq] check 通过条数 %d != %d（线程档含 tick 中止段）"
                         % (rseq_ok, RSEQ_THREAD_CHECKS if thread else RSEQ_CHECKS))
+    if shm_fail != 0:
+        problems.append("有 %d 条 [shm] check 打了 FAIL" % shm_fail)
+    if shm_ok != (SHM_SEC_CHECKS if shm else 0):
+        problems.append("[shm] check 通过条数 %d != %d"
+                        % (shm_ok, SHM_SEC_CHECKS if shm else 0))
     # 三条新读数必须逐条出现：只比总条数时，换一个夹具（少写一条、多写一条）
     # 仍可能凑出同一个数，那是假绿。
     req = {
@@ -1145,6 +1162,28 @@ def judge(text, expect_checks=EXPECT_FORK_CHECKS, cow=False, shm=False,
                             "（段持有帧没归零，或帧没还回池）")
         if len(sx_ok) != 1:
             problems.append("缺 `[SX] result=ok`（同 PA 跨 space 映射自检没过）")
+        # 上面 req 表的键统统按 "[fork] " 前缀查，[shm] 段因此另起一张表。
+        # 只比总条数时，「少一条 A、多一条 B」仍能凑出同一个 17 —— 那是假绿。
+        shmsec_req = {
+            "shmget(IPC_PRIVATE, 4096) > 0 -> 1 ok": "shmget 没建出段",
+            "shmat kernel-chosen addr > 0 -> 1 ok": "shmat 没挂上段",
+            "segment starts zeroed -> 0 ok": "新段不是从 0 开始（帧没清零）",
+            "child saw parent pre-fork write (bits=1) -> 1 ok":
+                "子进程看不到父 fork 之前写进段里的字（继承来的映射不是共享的）",
+            "parent saw SysV child write -> 42405 ok":
+                "父进程看不到子进程对段里的写（0xA5A5=42405），或者看到的不是那个值",
+            "IPC_STAT segsz == 8192 -> 8192 ok":
+                "segsz 不是向上取整到 8 KB 的映射长度",
+            "IPC_STAT nattch == 1 -> 1 ok": "nattch 没把 shmat 算进去（或者 fork 继承被错算成一次挂载）",
+            "shmat after RMID == -EIDRM -> -43 ok":
+                "已 RMID 的段还能 shmat（Linux 回 -EIDRM）",
+            "shmdt twice == -EINVAL -> -22 ok": "重复 shmdt 没被拒绝",
+            "shmget(key) again same id -> 1 ok": "同一个 key 再要一次拿到了别的 id",
+            "shmget(key, EXCL) == -EEXIST -> -17 ok": "IPC_EXCL 没回 -EEXIST",
+        }
+        for line, why in shmsec_req.items():
+            if count(lambda s2, t=line: s2.strip() == "[shm] " + t) != 1:
+                problems.append("缺 `[shm] %s` —— %s" % (line, why))
     if futex:
         req["futex mmap shared page > 0 -> 1 ok"] = "futex 用的共享页没建起来"
         req["futex(WAKE) with no waiter == 0 -> 0 ok"] = \
@@ -1794,6 +1833,17 @@ def self_check(good_text, cow=False, shm=False, futex=False, filemap=False,
                 "[fork] shared page starts zeroed -> 7 FAIL (want 0)"),
             "缺共享映射成功读数": lambda s: s.replace(
                 "[fork] mmap(MAP_SHARED|ANON) > 0 -> 1 ok\n", ""),
+            # [shm] 段（T21）：少一条读数、父没看到子的写、IPC_STAT 段长被改小。
+            # 第三条特意不带 FAIL 字样（值仍是 4096），能被判红就说明 segsz 的
+            # 逐字锚点在起作用；只靠条数计数是拓不住它的。
+            "shm 少一条读数": lambda s: s.replace(
+                "[shm] shmdt twice == -EINVAL -> -22 ok\n", ""),
+            "shm 父没看到子的写": lambda s: s.replace(
+                "[shm] parent saw SysV child write -> 42405 ok",
+                "[shm] parent saw SysV child write -> 21845 ok"),
+            "shm IPC_STAT 段长被改": lambda s: s.replace(
+                "[shm] IPC_STAT segsz == 8192 -> 8192 ok",
+                "[shm] IPC_STAT segsz == 8192 -> 4096 ok"),
             # SysV shm 第一步：[SX] 自检段的三种坏法。少了结论行、两个
             # 空间看到的不是同一个字、八种坏参数被放过了一条，都必须判红。
             "缺 SX 结论行": lambda s: re.sub(

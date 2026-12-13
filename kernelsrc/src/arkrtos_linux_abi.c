@@ -23149,10 +23149,12 @@ static const lx_unsup_t s_lx_unsup[] =
     {  273u, -LX_EPERM  },   /* finit_module */
     {  294u, -LX_EPERM  },   /* kexec_file_load */
     {  117u, -LX_ENOSYS },   /* ptrace */
+#if (ARKRTOS_USE_PAGING_SHM != 1)
     {  194u, -LX_ENOSYS },   /* shmget */
     {  195u, -LX_ENOSYS },   /* shmctl */
     {  196u, -LX_ENOSYS },   /* shmat */
     {  197u, -LX_ENOSYS },   /* shmdt */
+#endif
     {  241u, -LX_ENOSYS },   /* perf_event_open */
     {  244u, -LX_ENOSYS },   /* arch_specific_syscall */
     {  262u, -LX_ENOSYS },   /* fanotify_init */
@@ -27165,6 +27167,546 @@ static int32 lx_file_handle_ns(void *p_ctx)
     return -LX_EOPNOTSUPP;
 }
 
+#if (ARKRTOS_USE_PAGING_SHM == 1)
+/* ---------------- SysV 共享内存 shmget/shmctl/shmat/shmdt（T21） ----------------
+ *
+ * 这一层把 T20 的四个端口原语（pair_acquire/pair_release +
+ * map_foreign/unmap_foreign）接成 Linux 的 SysV 段语义：
+ *   - 段是内核常驻对象，帧的所有权在段上（pair_acquire），不在任何地址空间；
+ *   - shmat 只把段帧「挂载」进调用者的窗口（map_foreign），shmdt 只「卸载」
+ *     （unmap_foreign）—— 谁都不还帧，只有最后一个引用撤掉、且段已被
+ *     IPC_RMID 标记时才真正还池（pair_release 归零 → frame_free）；
+ *   - 退出/换镜像按挂载记录把引用减回去，避免帧被永久钉在池子里。
+ *
+ * 粒度是 8 KB 对：shmget 的 size 向上取整到 8 KB，shmat 的 VA 起点也落在
+ * 8 KB 边界（lx_pair_up）。4 KB 的段会独占一整对。
+ *
+ * 诚实边界（同时写进 docs/Linux二进制100%兼容-口径与路线图.md §3.2）：
+ *   - shmat 只支持「内核挑地址」；shmaddr!=0、SHM_RDONLY、SHM_RND、
+ *     SHM_REMAP、SHM_EXEC 一律 -EINVAL —— 本层还没验证「整对只读共享」与
+ *     「就地重映射」，悄悄忽略旗标只会让程序以为拿到只读段其实可写；
+ *   - nattch 统计的是 shmat 次数，fork 继承来的映射不另记（Linux 里
+ *     nattch 也不随 fork 增加）；子进程继承来的段映射仍是共享的（fork 的
+ *     space_clone 保留 MAP_SHARED 标记，不触发写时复制）；
+ *   - IPC_STAT/IPC_SET 只填/读本层真有的字段（key/mode/segsz/atime/dtime/
+ *     ctime/cpid/nattch），uid/gid 恒 0（单用户）；
+ *   - SHM_LOCK/UNLOCK(11/12) 恒成功（本内核无 swap，段本就常驻）；
+ *   - IPC_INFO/SHM_INFO 不认，-EINVAL。
+ */
+
+#define LX_SHM_MAX                  (4u)
+#define LX_SHM_ATT_MAX              (4u)        /* 每段最多几处挂载 */
+#define LX_SHM_ID_SHIFT             (15u)
+#define LX_SHM_SEQ_MASK             (0x7FFFu)
+
+/* shmat 的 shmflg 位（asm-generic） */
+#define LX_SHM_RDONLY               (0x1000u)
+#define LX_SHM_RND                  (0x2000u)
+#define LX_SHM_REMAP                (0x4000u)
+#define LX_SHM_EXEC                 (0x8000u)
+
+/* struct shmid64_ds（LP64）里本层会写到的字段偏移；LA64 是小端。 */
+#define LX_SHM_DS_KEY_OFF           (0u)
+#define LX_SHM_DS_UID_OFF           (4u)
+#define LX_SHM_DS_GID_OFF           (8u)
+#define LX_SHM_DS_CUID_OFF          (12u)
+#define LX_SHM_DS_CGID_OFF          (16u)
+#define LX_SHM_DS_MODE_OFF          (20u)
+#define LX_SHM_DS_SEQ_OFF           (24u)
+#define LX_SHM_DS_SEGSZ_OFF         (32u)
+#define LX_SHM_DS_ATIME_OFF         (40u)
+#define LX_SHM_DS_DTIME_OFF         (48u)
+#define LX_SHM_DS_CTIME_OFF         (56u)
+#define LX_SHM_DS_CPID_OFF          (64u)
+#define LX_SHM_DS_LPID_OFF          (68u)
+#define LX_SHM_DS_NATTCH_OFF        (72u)
+#define LX_SHM_DS_BYTES             (80u)
+
+typedef struct
+{
+    uint8  used;
+    uint8  removed;                     /* IPC_RMID 已标记（等最后一个挂载撤走） */
+    uint8  nattch;
+    uint32 key;
+    uint32 seq;
+    uint32 mode;
+    uint32 size;                        /* 用户请求的字节数 */
+    uint32 len;                         /* 向上取整到 8 KB 的实际映射长度 */
+    uint32 pa;                          /* 段首帧 PA（4 KB 对齐） */
+    uint32 npairs;                      /* len / 8 KB */
+    int32  cpid;
+    uint32 ctime;
+    uint32 atime;
+    uint32 dtime;
+} lx_shm_t;
+
+/* 每段最多 LX_SHM_ATT_MAX 处挂载，记下挂进哪个空间、挂在哪、属于哪个任务：
+ * 退出与 RMID 都要按这些记录把引用减回去，否则帧会被永久钉在池子里。 */
+typedef struct
+{
+    uint8  used;
+    uint32 space;
+    unsigned long va;
+    unsigned long len;
+    int32  task;
+} lx_shm_att_t;
+
+static lx_shm_t     s_shm[LX_SHM_MAX];
+static lx_shm_att_t s_shm_att[LX_SHM_MAX][LX_SHM_ATT_MAX];
+
+static void lx_shm_wr32(uint8 *p, uint32 off, uint32 v)
+{
+    p[off]      = (uint8)(v & 0xFFu);
+    p[off + 1u] = (uint8)((v >> 8) & 0xFFu);
+    p[off + 2u] = (uint8)((v >> 16) & 0xFFu);
+    p[off + 3u] = (uint8)((v >> 24) & 0xFFu);
+}
+
+static uint32 lx_shm_rd32(const uint8 *p, uint32 off)
+{
+    return ((uint32)p[off]) | (((uint32)p[off + 1u]) << 8) |
+           (((uint32)p[off + 2u]) << 16) | (((uint32)p[off + 3u]) << 24);
+}
+
+static void lx_shm_wr64(uint8 *p, uint32 off, unsigned long long v)
+{
+    lx_shm_wr32(p, off, (uint32)(v & 0xFFFFFFFFull));
+    lx_shm_wr32(p, off + 4u, (uint32)((v >> 32) & 0xFFFFFFFFull));
+}
+
+static uint32 lx_shm_id(uint32 qi)
+{
+    return (((qi + 1u) << LX_SHM_ID_SHIFT) |
+            (s_shm[qi].seq & (uint32)LX_SHM_SEQ_MASK));
+}
+
+static int32 lx_shm_lookup(uint32 id)
+{
+    uint32 qi = id >> LX_SHM_ID_SHIFT;
+    uint32 seq;
+
+    if(qi == 0u)
+    {
+        return -1;
+    }
+    qi--;
+    if(qi >= LX_SHM_MAX)
+    {
+        return -1;
+    }
+    if(s_shm[qi].used == 0u)
+    {
+        return -1;
+    }
+    seq = id & (uint32)LX_SHM_SEQ_MASK;
+    if((seq != 0u) && (seq != (s_shm[qi].seq & (uint32)LX_SHM_SEQ_MASK)))
+    {
+        return -1;
+    }
+    return (int32)qi;
+}
+
+/* 把段帧连同它们的挂载引用一起还给池子（只在「没人挂着」时调用）。 */
+static void lx_shm_drop_frames(uint32 qi)
+{
+    uint32 k;
+
+    for(k = 0u; k < s_shm[qi].npairs; k++)
+    {
+        (void)arkrtos_port_paging_pair_release(s_shm[qi].pa + (k * 0x2000u));
+    }
+    s_shm[qi].pa     = 0u;
+    s_shm[qi].npairs = 0u;
+}
+
+/* 清一个段槽；seq 特意不清（下一次在这格上建的对象要换新序号，老 id 才
+ * 不会被当成新对象）。 */
+static void lx_shm_wipe(uint32 qi)
+{
+    uint32 a;
+
+    lx_shm_drop_frames(qi);
+    s_shm[qi].used    = 0u;
+    s_shm[qi].removed = 0u;
+    s_shm[qi].nattch  = 0u;
+    s_shm[qi].key     = 0u;
+    s_shm[qi].mode    = 0u;
+    s_shm[qi].size    = 0u;
+    s_shm[qi].len     = 0u;
+    s_shm[qi].cpid    = 0;
+    s_shm[qi].ctime   = 0u;
+    s_shm[qi].atime   = 0u;
+    s_shm[qi].dtime   = 0u;
+    for(a = 0u; a < LX_SHM_ATT_MAX; a++)
+    {
+        s_shm_att[qi][a].used = 0u;
+    }
+}
+
+static void lx_shm_ds_fill(uint32 qi, uint8 *ds)
+{
+    lx_shm_wr32(ds, LX_SHM_DS_KEY_OFF,   s_shm[qi].key);
+    lx_shm_wr32(ds, LX_SHM_DS_UID_OFF,   0u);
+    lx_shm_wr32(ds, LX_SHM_DS_GID_OFF,   0u);
+    lx_shm_wr32(ds, LX_SHM_DS_CUID_OFF,  0u);
+    lx_shm_wr32(ds, LX_SHM_DS_CGID_OFF,  0u);
+    lx_shm_wr32(ds, LX_SHM_DS_MODE_OFF,  s_shm[qi].mode);
+    lx_shm_wr32(ds, LX_SHM_DS_SEQ_OFF,   (s_shm[qi].seq & 0xFFFFu));
+    lx_shm_wr64(ds, LX_SHM_DS_SEGSZ_OFF, (unsigned long long)s_shm[qi].len);
+    lx_shm_wr64(ds, LX_SHM_DS_ATIME_OFF, (unsigned long long)s_shm[qi].atime);
+    lx_shm_wr64(ds, LX_SHM_DS_DTIME_OFF, (unsigned long long)s_shm[qi].dtime);
+    lx_shm_wr64(ds, LX_SHM_DS_CTIME_OFF, (unsigned long long)s_shm[qi].ctime);
+    lx_shm_wr32(ds, LX_SHM_DS_CPID_OFF,  (uint32)s_shm[qi].cpid);
+    lx_shm_wr32(ds, LX_SHM_DS_LPID_OFF,  0u);
+    lx_shm_wr64(ds, LX_SHM_DS_NATTCH_OFF, (unsigned long long)s_shm[qi].nattch);
+}
+
+/* shmget(key, size, shmflg) */
+static int32 lx_shmget(void *p_ctx)
+{
+    uint32 key = (uint32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32 sz  = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32 flg = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    uint32 i;
+
+    if(sz == 0u)
+    {
+        return -LX_EINVAL;
+    }
+    if(key != 0u)
+    {
+        for(i = 0u; i < LX_SHM_MAX; i++)
+        {
+            if((s_shm[i].used != 0u) && (s_shm[i].key == key) &&
+               (s_shm[i].removed == 0u))
+            {
+                if(((flg & (uint32)LX_IPC_CREAT) != 0u) &&
+                   ((flg & (uint32)LX_IPC_EXCL) != 0u))
+                {
+                    return -LX_EEXIST;
+                }
+                if(sz > s_shm[i].size)
+                {
+                    return -LX_EINVAL;      /* Linux：请求比已有段大 */
+                }
+                if((flg & 0777u) != 0u)
+                {
+                    s_shm[i].mode = flg & 0777u;
+                }
+                return (int32)lx_shm_id(i);
+            }
+        }
+        if((flg & (uint32)LX_IPC_CREAT) == 0u)
+        {
+            return -LX_ENOENT;
+        }
+    }
+    for(i = 0u; i < LX_SHM_MAX; i++)
+    {
+        if(s_shm[i].used == 0u)
+        {
+            break;
+        }
+    }
+    if(i >= LX_SHM_MAX)
+    {
+        return -LX_ENOSPC;
+    }
+    {
+        unsigned long len = lx_pair_up((unsigned long)sz);
+        uint32 pa;
+        uint32 pairs;
+        uint32 k;
+
+        if((len == 0ul) || ((uint32)len < sz) || (len > 0x20000000ul))
+        {
+            return -LX_EINVAL;
+        }
+        pairs = (uint32)(len / 0x2000u);
+        if(arkrtos_port_paging_frame_alloc((uint32)(len / 0x1000u), &pa) != 0)
+        {
+            return -LX_ENOMEM;
+        }
+        for(k = 0u; k < pairs; k++)
+        {
+            if(arkrtos_port_paging_pair_acquire(pa + (k * 0x2000u)) != 0)
+            {
+                uint32 j;
+
+                /* 回滚：已认领的释放，整段帧还池，子状态回到调用之前。 */
+                for(j = 0u; j < k; j++)
+                {
+                    (void)arkrtos_port_paging_pair_release(pa + (j * 0x2000u));
+                }
+                (void)arkrtos_port_paging_frame_free(pa, (uint32)(len / 0x1000u));
+                return -LX_ENOMEM;
+            }
+        }
+        lx_shm_wipe(i);
+        s_shm[i].seq = (s_shm[i].seq + 1u) & (uint32)LX_SHM_SEQ_MASK;
+        if(s_shm[i].seq == 0u)
+        {
+            s_shm[i].seq = 1u;
+        }
+        s_shm[i].used   = 1u;
+        s_shm[i].key    = key;
+        s_shm[i].mode   = flg & 0777u;
+        s_shm[i].size   = sz;
+        s_shm[i].len    = (uint32)len;
+        s_shm[i].pa     = pa;
+        s_shm[i].npairs = pairs;
+        s_shm[i].cpid   = (int32)arkrtos_current_task_id;
+        s_shm[i].ctime  = (uint32)arkrtos_kernel_get_time();
+    }
+    return (int32)lx_shm_id(i);
+}
+
+/* shmat(shmid, shmaddr, shmflg) */
+static int32 lx_shmat(void *p_ctx)
+{
+    uint32 id           = (uint32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long uaddr = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32 flg          = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    int32  qi           = lx_shm_lookup(id);
+    unsigned long base;
+    unsigned long limit;
+    unsigned long va;
+    uint32 space;
+    uint32 len;
+    uint32 a;
+
+    if(qi < 0)
+    {
+        return -LX_EINVAL;
+    }
+    if(s_shm[qi].removed != 0u)
+    {
+        return -LX_EIDRM;
+    }
+    if((uaddr != 0ul) ||
+       ((flg & ((uint32)LX_SHM_RDONLY | (uint32)LX_SHM_RND |
+                (uint32)LX_SHM_REMAP | (uint32)LX_SHM_EXEC)) != 0u))
+    {
+        return -LX_EINVAL;
+    }
+    if(s_shm[qi].nattch >= (uint8)LX_SHM_ATT_MAX)
+    {
+        return -LX_ENOMEM;
+    }
+    for(a = 0u; a < LX_SHM_ATT_MAX; a++)
+    {
+        if(s_shm_att[qi][a].used == 0u)
+        {
+            break;
+        }
+    }
+    if(a >= LX_SHM_ATT_MAX)
+    {
+        return -LX_ENOMEM;
+    }
+    base  = lx_heap_base();
+    limit = lx_heap_end();
+    if(s_heap_cur == 0u)
+    {
+        s_heap_cur = base;
+    }
+    va = lx_pair_up(s_heap_cur);
+    if(va == 0ul)
+    {
+        return -LX_ENOMEM;
+    }
+    len = s_shm[qi].len;
+    if((va > limit) || ((unsigned long)len > (limit - va)) ||
+       ((va + (unsigned long)len) < va))
+    {
+        return -LX_ENOMEM;
+    }
+    space = arkrtos_port_paging_space();
+    if(arkrtos_port_paging_map_foreign(space, va, (unsigned long)len,
+                                       s_shm[qi].pa) != 0)
+    {
+        return -LX_ENOMEM;
+    }
+    s_heap_cur = va + (unsigned long)len;
+    s_shm_att[qi][a].used  = 1u;
+    s_shm_att[qi][a].space = space;
+    s_shm_att[qi][a].va    = va;
+    s_shm_att[qi][a].len   = (unsigned long)len;
+    s_shm_att[qi][a].task  = (int32)arkrtos_current_task_id;
+    s_shm[qi].nattch++;
+    s_shm[qi].atime = (uint32)arkrtos_kernel_get_time();
+    lx_ret_ptr(p_ctx, va);
+    return LX_RET_PTR_DONE;
+}
+
+/* shmdt(shmaddr)：按「当前任务 + 地址」找到自己的挂载记录再卸载。 */
+static int32 lx_shmdt(void *p_ctx)
+{
+    unsigned long va = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    int32  me = (int32)arkrtos_current_task_id;
+    uint32 qi;
+    uint32 a;
+
+    for(qi = 0u; qi < LX_SHM_MAX; qi++)
+    {
+        if(s_shm[qi].used == 0u)
+        {
+            continue;
+        }
+        for(a = 0u; a < LX_SHM_ATT_MAX; a++)
+        {
+            if((s_shm_att[qi][a].used == 0u) ||
+               (s_shm_att[qi][a].va != va) ||
+               (s_shm_att[qi][a].task != me))
+            {
+                continue;
+            }
+            (void)arkrtos_port_paging_unmap_foreign(s_shm_att[qi][a].space,
+                                                    s_shm_att[qi][a].va,
+                                                    s_shm_att[qi][a].len);
+            s_shm_att[qi][a].used = 0u;
+            if(s_shm[qi].nattch != 0u)
+            {
+                s_shm[qi].nattch--;
+            }
+            s_shm[qi].dtime = (uint32)arkrtos_kernel_get_time();
+            if((s_shm[qi].removed != 0u) && (s_shm[qi].nattch == 0u))
+            {
+                lx_shm_wipe(qi);
+            }
+            return 0;
+        }
+    }
+    return -LX_EINVAL;
+}
+
+/* shmctl(shmid, cmd, buf) */
+static int32 lx_shmctl(void *p_ctx)
+{
+    uint32 id         = (uint32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32 cmd        = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    unsigned long ubuf = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    int32  qi         = lx_shm_lookup(id);
+
+    if(qi < 0)
+    {
+        return -LX_EINVAL;
+    }
+    if((cmd != (uint32)LX_IPC_STAT) && (s_shm[qi].removed != 0u))
+    {
+        return -LX_EIDRM;
+    }
+    if(cmd == (uint32)LX_IPC_RMID)
+    {
+        s_shm[qi].removed = 1u;
+        if(s_shm[qi].nattch == 0u)
+        {
+            lx_shm_wipe(qi);
+        }
+        return 0;
+    }
+    if(cmd == (uint32)LX_IPC_STAT)
+    {
+        uint8 ds[LX_SHM_DS_BYTES];
+        uint32 i;
+
+        for(i = 0u; i < (uint32)LX_SHM_DS_BYTES; i++)
+        {
+            ds[i] = 0u;
+        }
+        lx_shm_ds_fill(qi, ds);
+        if(arkrtos_copy_to_user((void *)ubuf, ds, (uint32)LX_SHM_DS_BYTES) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        return 0;
+    }
+    if(cmd == (uint32)LX_IPC_SET)
+    {
+        uint8 ds[LX_SHM_DS_BYTES];
+
+        if(arkrtos_copy_from_user(ds, (const void *)ubuf,
+                                  (uint32)LX_SHM_DS_BYTES) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        s_shm[qi].mode = lx_shm_rd32(ds, LX_SHM_DS_MODE_OFF) & 0777u;
+        return 0;
+    }
+    if((cmd == 11u) || (cmd == 12u))    /* SHM_LOCK / SHM_UNLOCK：无 swap，恒成立 */
+    {
+        return 0;
+    }
+    return -LX_EINVAL;
+}
+
+/* 任务退出：把这个任务挂着的段全部卸下来（帧不在这里还，段可能被别人挂
+ * 着，或者根本没人挂了但还没 RMID）。最后一个人撤走且已 RMID 才还帧。 */
+static void lx_shm_task_exit(int32 task_id)
+{
+    uint32 qi;
+    uint32 a;
+
+    if(task_id <= 0)
+    {
+        return;
+    }
+    for(qi = 0u; qi < LX_SHM_MAX; qi++)
+    {
+        if(s_shm[qi].used == 0u)
+        {
+            continue;
+        }
+        for(a = 0u; a < LX_SHM_ATT_MAX; a++)
+        {
+            if((s_shm_att[qi][a].used == 0u) ||
+               (s_shm_att[qi][a].task != task_id))
+            {
+                continue;
+            }
+            (void)arkrtos_port_paging_unmap_foreign(s_shm_att[qi][a].space,
+                                                    s_shm_att[qi][a].va,
+                                                    s_shm_att[qi][a].len);
+            s_shm_att[qi][a].used = 0u;
+            if(s_shm[qi].nattch != 0u)
+            {
+                s_shm[qi].nattch--;
+            }
+        }
+        if((s_shm[qi].removed != 0u) && (s_shm[qi].nattch == 0u))
+        {
+            lx_shm_wipe(qi);
+        }
+    }
+}
+
+/* 换镜像（arkrtos_linux_abi_reset）：把本层建过的段连同挂载引用一起作废。 */
+static void lx_shm_reset_all(void)
+{
+    uint32 qi;
+    uint32 a;
+
+    for(qi = 0u; qi < LX_SHM_MAX; qi++)
+    {
+        if(s_shm[qi].used == 0u)
+        {
+            continue;
+        }
+        for(a = 0u; a < LX_SHM_ATT_MAX; a++)
+        {
+            if(s_shm_att[qi][a].used != 0u)
+            {
+                (void)arkrtos_port_paging_unmap_foreign(s_shm_att[qi][a].space,
+                                                        s_shm_att[qi][a].va,
+                                                        s_shm_att[qi][a].len);
+            }
+        }
+        lx_shm_wipe(qi);
+    }
+}
+
+#endif /* ARKRTOS_USE_PAGING_SHM == 1 */
+
 /* 任务退出：把欠下的 SEM_UNDO 还回去，并撤掉两套等待登记（任务号会被复用）。 */
 static void lx_sysv_task_exit(int32 task_id)
 {
@@ -27193,6 +27735,9 @@ static void lx_sysv_task_exit(int32 task_id)
         s_sem_undo[i].used = 0u;
         s_sem_undo[i].adj  = 0;
     }
+#if (ARKRTOS_USE_PAGING_SHM == 1)
+    lx_shm_task_exit(task_id);
+#endif
 }
 
 /* ------------------------------------------------------------------
@@ -27428,6 +27973,20 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
     case LX_SYS_SYSLOG:
         rc = lx_syslog(p_svc_ctx);
         break;
+#if (ARKRTOS_USE_PAGING_SHM == 1)
+    case LX_SYS_SHMGET:
+        rc = lx_shmget(p_svc_ctx);
+        break;
+    case LX_SYS_SHMCTL:
+        rc = lx_shmctl(p_svc_ctx);
+        break;
+    case LX_SYS_SHMAT:
+        rc = lx_shmat(p_svc_ctx);
+        break;
+    case LX_SYS_SHMDT:
+        rc = lx_shmdt(p_svc_ctx);
+        break;
+#endif
     case LX_SYS_MSGGET:
         rc = lx_msgget(p_svc_ctx);
         break;
@@ -29015,6 +29574,10 @@ void arkrtos_linux_abi_reset(void)
         lx_key_wipe(i);
         s_key[i].seq = 0u;
     }
+
+#if (ARKRTOS_USE_PAGING_SHM == 1)
+    lx_shm_reset_all();
+#endif
 
     s_heap_cur = 0u;
 
