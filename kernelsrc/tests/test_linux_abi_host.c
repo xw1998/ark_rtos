@@ -25886,6 +25886,131 @@ static void t_t29(t_ctx *c)
      * 顺手覆盖 lx_proc_zero 归还层引用与 s_ll 整池回收。 */
     fresh(c);
 }
+/* ===================== T30：表态号口径复核 =========================
+ * 这一批不改号，只把「每条表态号的 Linux 第一判」钉成读数：
+ *  - umount2(39)/swapon(224) 的第一判是 flags 白名单（在 capable 之前）→ -EINVAL；
+ *  - 其余 25 条的第一判是能力门（capable/ns_capable/may_mount）或子系统未编 → -EPERM/-ENOSYS。
+ * 每条都真打一次，防止表行被悄悄改成统一 -ENOSYS。 */
+#define T30_NR_UMOUNT2          (39u)
+#define T30_NR_MOUNT            (40u)
+#define T30_NR_PIVOT_ROOT       (41u)
+#define T30_NR_NFSSERVCTL       (42u)
+#define T30_NR_CHROOT           (51u)
+#define T30_NR_VHANGUP          (58u)
+#define T30_NR_ACCT             (89u)
+#define T30_NR_KEXEC_LOAD       (104u)
+#define T30_NR_INIT_MODULE      (105u)
+#define T30_NR_DELETE_MODULE    (106u)
+#define T30_NR_PTRACE           (117u)
+#define T30_NR_REBOOT           (142u)
+#define T30_NR_SWAPON           (224u)
+#define T30_NR_SWAPOFF          (225u)
+#define T30_NR_ARCH_SPECIFIC    (244u)
+#define T30_NR_FANOTIFY_INIT    (262u)
+#define T30_NR_FANOTIFY_MARK    (263u)
+#define T30_NR_FINIT_MODULE     (273u)
+#define T30_NR_USERFAULTFD      (282u)
+#define T30_NR_PKEY_MPROTECT    (288u)
+#define T30_NR_PKEY_ALLOC       (289u)
+#define T30_NR_PKEY_FREE        (290u)
+#define T30_NR_KEXEC_FILE_LOAD  (294u)
+#define T30_NR_SHMGET           (194u)
+#define T30_NR_SHMCTL           (195u)
+#define T30_NR_SHMAT            (196u)
+#define T30_NR_SHMDT            (197u)
+#define T30_UMOUNT_FLAGS_ALL    (0xFUL)      /* FORCE|DETACH|EXPIRE|NOFOLLOW */
+#define T30_SWAP_FLAGS_ALL      (0x7FFFFUL)  /* PRIO_MASK|PREFER|DISCARD* */
+
+static void t_t30(t_ctx *c)
+{
+    /* ---- umount2(39)：fs/namespace.c ksys_umount() 第一行就是 flags 白名单 ---- */
+    fresh(c);
+    u_put_str(T_PATH_OFF, "/");
+    (void)call(c, T30_NR_UMOUNT2, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T30: umount2(flags=0) -> -EPERM（白名单过、may_mount 假）");
+    (void)call(c, T30_NR_UMOUNT2, u_ptr(T_PATH_OFF), T30_UMOUNT_FLAGS_ALL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T30: umount2(flags=0xF) -> -EPERM");
+    (void)call(c, T30_NR_UMOUNT2, u_ptr(T_PATH_OFF), 0x10UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T30: umount2(flags bit4) -> -EINVAL（判在能力门之前）");
+    (void)call(c, T30_NR_UMOUNT2, u_ptr(T_PATH_OFF), 0x80000000UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T30: umount2(bit31) -> -EINVAL");
+    (void)call(c, T30_NR_UMOUNT2, 0UL, 0x1UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T30: umount2(名=NULL) -> -EPERM（本层不解析路径，见文档边界）");
+
+    /* ---- swapon(224)：mm/swapfile.c 第一行 flags 白名单，同样是 EINVAL 先于 EPERM ---- */
+    u_put_str(T_PATH_OFF, "/swap");
+    (void)call(c, T30_NR_SWAPON, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T30: swapon(flags=0) -> -EPERM");
+    (void)call(c, T30_NR_SWAPON, u_ptr(T_PATH_OFF), T30_SWAP_FLAGS_ALL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T30: swapon(flags=0x7FFFF) -> -EPERM");
+    (void)call(c, T30_NR_SWAPON, u_ptr(T_PATH_OFF), 0x80000UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T30: swapon(flags bit19) -> -EINVAL");
+    (void)call(c, T30_NR_SWAPON, u_ptr(T_PATH_OFF), 0x80000000UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T30: swapon(bit31) -> -EINVAL");
+
+    /* ---- 能力门就在第一条：一律 -EPERM ---- */
+    (void)call(c, T30_NR_MOUNT, 0UL, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL);
+    ck_ret(c, -T_EPERM, "T30: mount -> -EPERM");
+    (void)call(c, T30_NR_PIVOT_ROOT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T30: pivot_root -> -EPERM（may_mount 就是第一行）");
+    (void)call(c, T30_NR_CHROOT, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T30: chroot -> -EPERM");
+    (void)call(c, T30_NR_VHANGUP, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T30: vhangup -> -EPERM（capable 是第一条）");
+    (void)call(c, T30_NR_ACCT, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T30: acct -> -EPERM（capable 是第一条）");
+    (void)call(c, T30_NR_KEXEC_LOAD, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T30: kexec_load -> -EPERM");
+    (void)call5(c, T30_NR_KEXEC_FILE_LOAD, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T30: kexec_file_load -> -EPERM");
+    (void)call(c, T30_NR_INIT_MODULE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T30: init_module -> -EPERM（may_init_module 第一行）");
+    (void)call(c, T30_NR_FINIT_MODULE, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T30: finit_module -> -EPERM（flags 判序在能力门之后，故仍 EPERM）");
+    (void)call(c, T30_NR_DELETE_MODULE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T30: delete_module -> -EPERM");
+    (void)call(c, T30_NR_REBOOT, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T30: reboot -> -EPERM（capable 第一行，magic 校验在后）");
+    (void)call(c, T30_NR_SWAPOFF, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T30: swapoff -> -EPERM（capable 第一行）");
+
+    /* ---- 子系统未编 / arch ni：-ENOSYS 就是 Linux 同义答复 ---- */
+    (void)call(c, T30_NR_NFSSERVCTL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T30: nfsservctl -> -ENOSYS（asm-generic 直接映 sys_ni_syscall）");
+    (void)call(c, T30_NR_ARCH_SPECIFIC, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T30: 244 arch_specific_syscall -> -ENOSYS（LA64 没占这个号）");
+    (void)call(c, T30_NR_FANOTIFY_INIT, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T30: fanotify_init -> -ENOSYS（fsnotify 未编档）");
+    (void)call(c, T30_NR_FANOTIFY_MARK, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T30: fanotify_mark -> -ENOSYS");
+    (void)call(c, T30_NR_USERFAULTFD, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T30: userfaultfd -> -ENOSYS（缺页上呼未编档）");
+    (void)call(c, T30_NR_PKEY_MPROTECT, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T30: pkey_mprotect -> -ENOSYS（LA64 无 ARCH_HAS_PKEYS）");
+    (void)call(c, T30_NR_PKEY_ALLOC, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T30: pkey_alloc -> -ENOSYS");
+    (void)call(c, T30_NR_PKEY_FREE, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T30: pkey_free -> -ENOSYS");
+    (void)call(c, T30_NR_PTRACE, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T30: ptrace -> -ENOSYS（本层能力缺口，不是 Linux 同义答复）");
+#if (ARKRTOS_USE_PAGING_SHM != 1)
+    (void)call(c, T30_NR_SHMGET, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T30: shmget 关档 -> -ENOSYS");
+    (void)call(c, T30_NR_SHMCTL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T30: shmctl 关档 -> -ENOSYS");
+    (void)call(c, T30_NR_SHMAT, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T30: shmat 关档 -> -ENOSYS");
+    (void)call(c, T30_NR_SHMDT, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T30: shmdt 关档 -> -ENOSYS");
+#endif
+
+    /* 表态表里没有的号仍是 -ENOSYS（与「表里登记的 ENOSYS」分开计数） */
+    fresh(c);
+    (void)call(c, 9998UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T30: 表外号 9998 -> -ENOSYS");
+}
+
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 int main(void)
@@ -25953,6 +26078,7 @@ int main(void)
     t_t27(&c);
     t_t28(&c);
     t_t29(&c);
+    t_t30(&c);
 #endif
     t_compat_t2d(&c);
     t_flock(&c);

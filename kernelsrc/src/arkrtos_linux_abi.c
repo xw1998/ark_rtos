@@ -25269,6 +25269,63 @@ static int32 lx_unsup_lookup(uint32 num)
     return 0;
 }
 
+/* 表态号里有两个号的 Linux 第一判是「参数白名单」，判在能力门之前——
+ * 所以不能一律回 -EPERM，否则坏参数会拿到 EPERM 而不是 EINVAL。
+ *
+ *   umount2(39)：fs/namespace.c ksys_umount() 第一行
+ *     `if (flags & ~(MNT_FORCE|MNT_DETACH|MNT_EXPIRE|UMOUNT_NOFOLLOW)) return -EINVAL;`
+ *     MNT_FORCE=1 / MNT_DETACH=2 / MNT_EXPIRE=4 / UMOUNT_NOFOLLOW=8；
+ *     白名单过了才走 user_path_at() 与 can_umount() 的 may_mount() -> -EPERM。
+ *   swapon(224)：mm/swapfile.c SYSCALL_DEFINE2(swapon) 第一行
+ *     `if (swap_flags & ~SWAP_FLAGS_VALID) return -EINVAL;`
+ *     SWAP_FLAGS_VALID = PRIO_MASK(0x7fff)|PREFER(0x8000)|DISCARD(0x10000)
+ *     |DISCARD_ONCE(0x20000)|DISCARD_PAGES(0x40000)；同样判在 capable() 之前。
+ * 其余表态号的 Linux 第一判就是能力门（capable/ns_capable/may_mount），
+ * 本层 capget 全 0 时 -EPERM 即正确答复，不需要前置校验。 */
+#define LX_MNT_FORCE                (0x00000001ul)
+#define LX_MNT_DETACH               (0x00000002ul)
+#define LX_MNT_EXPIRE               (0x00000004ul)
+#define LX_UMOUNT_NOFOLLOW          (0x00000008ul)
+#define LX_UMOUNT_FLAGS_VALID       (LX_MNT_FORCE | LX_MNT_DETACH | \
+                                     LX_MNT_EXPIRE | LX_UMOUNT_NOFOLLOW)
+#define LX_SWAP_FLAG_PREFER         (0x00008000ul)
+#define LX_SWAP_FLAG_PRIO_MASK      (0x00007ffful)
+#define LX_SWAP_FLAG_DISCARD        (0x00010000ul)
+#define LX_SWAP_FLAG_DISCARD_ONCE   (0x00020000ul)
+#define LX_SWAP_FLAG_DISCARD_PAGES  (0x00040000ul)
+#define LX_SWAP_FLAGS_VALID         (LX_SWAP_FLAG_PRIO_MASK | \
+                                     LX_SWAP_FLAG_PREFER | \
+                                     LX_SWAP_FLAG_DISCARD | \
+                                     LX_SWAP_FLAG_DISCARD_ONCE | \
+                                     LX_SWAP_FLAG_DISCARD_PAGES)
+
+/* 表态号的前置参数判序：只有上面这两个号有「判在能力门之前」的参数闸门。
+ * 返回 0 表示「没有前置否决」，交回表态表给 errno。 */
+static int32 lx_unsup_precheck(uint32 num, void *p_ctx)
+{
+    if(num == (uint32)LX_SYS_UMOUNT2)
+    {
+        unsigned long flags = ARKRTOS_SVC_ARG(p_ctx, 1u) & 0xFFFFFFFFul;
+
+        if((flags & ~LX_UMOUNT_FLAGS_VALID) != 0ul)
+        {
+            return -LX_EINVAL;
+        }
+        return 0;
+    }
+    if(num == (uint32)LX_SYS_SWAPON)
+    {
+        unsigned long flags = ARKRTOS_SVC_ARG(p_ctx, 1u) & 0xFFFFFFFFul;
+
+        if((flags & ~LX_SWAP_FLAGS_VALID) != 0ul)
+        {
+            return -LX_EINVAL;
+        }
+        return 0;
+    }
+    return 0;
+}
+
 /* 号表分派。返回非 0 表示「这次调用已经结束、调用方直接 return 1」——只有
  * exit 族（帧已交还）与 default（回了 -ENOSYS）这两条路会这样；其余都写
  * *p_rc 交给调用方做返回值分类。 */
@@ -32877,8 +32934,12 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
          * EOPNOTSUPP / EPERM / ENOSYS），不再一律折成 ENOSYS —— 程序按
          * EOPNOTSUPP 走「没有 xattr」分支、按 EROFS 走「只读卷」分支，折成
          * ENOSYS 会让它走错分支或直接退出。 */
-        int32 rejected = lx_unsup_lookup(num);
+        int32 rejected = lx_unsup_precheck(num, p_svc_ctx);
 
+        if(rejected == 0)
+        {
+            rejected = lx_unsup_lookup(num);
+        }
         if(rejected == 0)
         {
             s_stat[LX_STAT_ENOSYS]++;

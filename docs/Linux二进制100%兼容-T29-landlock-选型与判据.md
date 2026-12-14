@@ -15,7 +15,7 @@
 | 类别 | 号 | 为什么保持表态 / 为什么能做 |
 |------|----|------------------------------|
 | 特权/系统管理（14 号，当前 `-EPERM`） | `umount2`(39)/`mount`(40)/`pivot_root`(41)/`chroot`(51)/`vhangup`(58)/`acct`(89)/`kexec_load`(104)/`init_module`(105)/`delete_module`(106)/`reboot`(142)/`swapon`(224)/`swapoff`(225)/`finit_module`(273)/`kexec_file_load`(294) | Linux 这 14 个号**第一条就是能力检查**（`may_mount()`/`capable(CAP_SYS_MODULE/CAP_SYS_BOOT/CAP_SYS_ADMIN/CAP_SYS_ACCT/CAP_SYS_TTY_CONFIG)`）。本层 `capget` 全 0、`capset` 不可授予 → 能力检查必败 → `-EPERM` **就是正确答复**，不是「没做」。硬做成成功＝凭空提权＝造假。 |
-| 缺进程停止/单步机器（`-ENOSYS`） | `ptrace`(117) | 需要「进程停止/继续/单步」与「跨地址空间读写」这套机器；本层没有。Linux 在 `CONFIG_PTRACE=n` 时对它自己就回 `-ENOSYS`，我们按「未编」这一档表态。 |
+| 缺进程停止/单步机器（`-ENOSYS`） | `ptrace`(117) | 需要「进程停止/继续/单步」与「跨地址空间读写」这套机器；本层没有。**注意：ptrace 在 Linux 里永远编进内核（`kernel/sys_ni.c` 没有 ptrace 条目，不存在 `CONFIG_PTRACE=n` 回 `-ENOSYS` 这回事，T30 已订正此前的错误说法），所以本层回 `-ENOSYS` 是「本层能力缺口」，不是 Linux 的同义答复。** |
 | 缺常驻 FS 通知源（`-ENOSYS`） | `fanotify_init`(262)/`fanotify_mark`(263) | 需要 fsnotify 事件源；本层只有 inotify 的**登记面**、没有真实事件回灌通路。同上回 `-ENOSYS`。 |
 | 缺缺页上呼通路（`-ENOSYS`） | `userfaultfd`(282) | 需要「用户态缺页中断回调」这条通路；本层没有。回 `-ENOSYS`。 |
 | 架构 ni / 失效号（`-ENOSYS`） | `nfsservctl`(42)/`arch_specific_syscall`(244) | asm-generic 里就是 `sys_ni_syscall`，`-ENOSYS` 与 Linux 一致。 |
