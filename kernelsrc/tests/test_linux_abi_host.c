@@ -16286,7 +16286,8 @@ static void t_t4(t_ctx *c)
                (unsigned long)T_SIGSET_BYTES, 0UL, 0UL);
     ck_ret(c, -T_EFAULT, "rt_sigpending 写集越窗 → -EFAULT");
     (void)call(c, T_NR_PIDFD_GETFD, (unsigned long)pfd, 0UL, 0UL, 0UL);
-    ck_ret(c, -T_EPERM, "pidfd_getfd → -EPERM");
+    ck(c->ret_written && ((int32)c->ret >= 3),
+       "pidfd_getfd(self,0) → 新 fd（控制台副本）");
     /* 控制台本体被 dup 到 >=3 的号上：ioctl 看到的是「控制台引用」而不是
      * 标准流别名，FIONBIO 按空操作成功，不许当成一般 fd 去改标志。 */
     (void)call(c, T_NR_DUP3, 0UL, 7UL, 0UL, 0UL);
@@ -17219,9 +17220,17 @@ static void t_t5(t_ctx *c)
     ck_ret(c, -T_EINVAL, "pidfd_send_signal 非 pidfd → -EINVAL");
     (void)call(c, T_NR_PIDFD_SEND_SIGNAL, (unsigned long)pfd1, 0UL, 0UL, 1UL);
     ck_ret(c, -T_EINVAL, "pidfd_send_signal flags != 0 → -EINVAL");
+    /* C9：带自定义 siginfo——si_code>0（伪造内核来源）→ -EINVAL；
+     * si_code==0（SI_USER）→ 真投递，返回 0。 */
+    memset(&g_user[T_OBJ_OFF], 0, 128);
+    u_put32(T_OBJ_OFF + 8u, 1u);   /* si_code = 1 (>0) */
     (void)call(c, T_NR_PIDFD_SEND_SIGNAL, (unsigned long)pfd1, 10UL,
                u_ptr(T_OBJ_OFF), 0UL);
-    ck_ret(c, -T_ENOSYS, "pidfd_send_signal 自定义 siginfo → -ENOSYS");
+    ck_ret(c, -T_EINVAL, "pidfd_send_signal siginfo si_code>0 → -EINVAL");
+    u_put32(T_OBJ_OFF + 8u, 0u);   /* si_code = 0 (SI_USER) */
+    (void)call(c, T_NR_PIDFD_SEND_SIGNAL, (unsigned long)pfd1, 10UL,
+               u_ptr(T_OBJ_OFF), 0UL);
+    ck_ret(c, 0, "pidfd_send_signal siginfo si_code=0 → 0（真投递）");
     (void)call(c, T_NR_PIDFD_SEND_SIGNAL, (unsigned long)pfd1, 32UL, 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "pidfd_send_signal sig 32 → -EINVAL");
 
@@ -23451,9 +23460,12 @@ static void t_t15(t_ctx *c)
     ck_ret(c, -T_EINVAL, "T15: process_madvise 非 pidfd → -EINVAL");
 
     /* 目标 pid 越界 / 代次不符（任务槽已退出）→ -ESRCH */
+    arkrtos_task_table[4].status = ARKRTOS_TASK_RUNNING;
     (void)call(c, T_NR_PIDFD_OPEN, 5UL, 0UL, 0UL, 0UL);
     ck(c->ret_written && ((int32)c->ret >= 3), "T15: pidfd_open(5) → fd");
     other = (int32)c->ret;
+    /* 打开后再「退出」：pidfd 已经拿到，接下来判的是处置时的存活性。 */
+    arkrtos_task_table[4].status = ARKRTOS_TASK_INVALID;
     (void)call5(c, T_NR_PROCESS_MADVISE, (unsigned long)other,
                 u_ptr(T15_IOV_OFF), 1UL, 4UL, 0UL);
     ck_ret(c, -T_ESRCH, "T15: process_madvise 目标任务已退出 → -ESRCH");
@@ -23568,9 +23580,11 @@ static void t_t15(t_ctx *c)
     (void)call(c, T_NR_PROCESS_MRELEASE, (unsigned long)mfd, 0UL, 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "T15: process_mrelease 非 pidfd → -EINVAL");
 
+    arkrtos_task_table[4].status = ARKRTOS_TASK_RUNNING;
     (void)call(c, T_NR_PIDFD_OPEN, 5UL, 0UL, 0UL, 0UL);
     ck(c->ret_written && ((int32)c->ret >= 3), "T15: pidfd_open(5) 再来一次");
     other = (int32)c->ret;
+    arkrtos_task_table[4].status = ARKRTOS_TASK_INVALID;
     (void)call(c, T_NR_PROCESS_MRELEASE, (unsigned long)other, 0UL, 0UL, 0UL);
     ck_ret(c, 0, "T15: process_mrelease 另一个已退出进程 → 0");
 
@@ -24420,6 +24434,255 @@ static uint32 t19_one(t_ctx *c, int fd, unsigned long sq_va,
     return t19_cqe_res(cq_va, ct & 15u);
 }
 
+static void t_t27(t_ctx *c)
+{
+    int32  pfd;
+    int32  fd2;
+    int32  mfd;
+    uint32 fds[2];
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    /* 前序用例把桩的子进程号留在 3；本用例一律要它回 2。 */
+    g_elf_fork_child = 2;
+#endif
+
+    /* ================= C1/C2/C3：pidfd_open 参数与目标判定 ============ */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_PIDFD_OPEN, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T27: pidfd_open(0) -> -EINVAL");
+    (void)call(c, T_NR_PIDFD_OPEN, (unsigned long)(int32)(-1), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T27: pidfd_open(-1) -> -EINVAL");
+    (void)call(c, T_NR_PIDFD_OPEN,
+               (unsigned long)(ARKRTOS_TASK_MAX_NUM + 1u), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T27: pidfd_open(超界 pid) -> -ESRCH");
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    (void)call(c, T_NR_PIDFD_OPEN, 5UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T27: pidfd_open(非自身且无进程) -> -ESRCH");
+#else
+    /* 单进程档无进程表：如实建立句柄，不在此判存活。 */
+    (void)call(c, T_NR_PIDFD_OPEN, 5UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3),
+       "T27: pidfd_open(外部 pid，单进程档) -> fd");
+#endif
+    (void)call(c, T_NR_PIDFD_OPEN, 7UL, 1UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T27: pidfd_open flags=1 -> -EINVAL");
+    (void)call(c, T_NR_PIDFD_OPEN, 7UL, 0x80000UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T27: pidfd_open flags=O_CLOEXEC -> -EINVAL");
+
+    /* C3/C4：NONBLOCK 落到 fl 上，fcntl(F_GETFL) 读得到。 */
+    (void)call(c, T_NR_PIDFD_OPEN, 7UL, (unsigned long)T_O_NONBLOCK, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T27: pidfd_open(NONBLOCK) -> fd");
+    pfd = (int32)c->ret;
+    (void)fcntl_call(c, (unsigned long)pfd, T_F_GETFL, 0UL);
+    ck(c->ret_written &&
+       (((uint32)c->ret & (uint32)T_O_NONBLOCK) != 0u),
+       "T27: pidfd 带 O_NONBLOCK（F_GETFL 读得到）");
+
+    /* ================= C12：池满 ENFILE，reset 后可再开 ================ */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T27: pidfd 第 1 个 -> fd");
+    pfd = (int32)c->ret;
+    (void)call(c, T_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T27: pidfd 第 2 个 -> fd");
+    (void)call(c, T_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "T27: pidfd 第 3 个 -> -ENFILE");
+
+    /* ================= C7：read/write on pidfd -> EINVAL ============== */
+    (void)call(c, T_NR_READ, (unsigned long)pfd, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T27: read(pidfd) -> -EINVAL");
+    (void)call(c, T_NR_WRITE, (unsigned long)pfd, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T27: write(pidfd) -> -EINVAL");
+
+    /* ================= C8：send_signal 参数面 ========================= */
+    (void)call(c, T_NR_PIDFD_SEND_SIGNAL, (unsigned long)pfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T27: pidfd_send_signal(sig=0 探测) -> 0");
+    (void)call(c, T_NR_PIDFD_SEND_SIGNAL, (unsigned long)pfd, 32UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T27: pidfd_send_signal(sig=32) -> -EINVAL");
+    (void)call(c, T_NR_PIDFD_SEND_SIGNAL, (unsigned long)pfd, 10UL, 0UL, 1UL);
+    ck_ret(c, -T_EINVAL, "T27: pidfd_send_signal(flags!=0) -> -EINVAL");
+    (void)call(c, T_NR_PIDFD_SEND_SIGNAL, 99UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T27: pidfd_send_signal(坏 fd) -> -EBADF");
+    u_put_str(T_PATH_OFF, "m");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T27: memfd 建立（冒充）");
+    mfd = (int32)c->ret;
+    (void)call(c, T_NR_PIDFD_SEND_SIGNAL, (unsigned long)mfd, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T27: pidfd_send_signal(非 pidfd) -> -EINVAL");
+
+    /* ================= C10：getfd 参数面 + 复制语义 =================== */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
+    pfd = (int32)c->ret;
+    ck(pfd >= 3, "T27: getfd 前先开一个 pidfd");
+    (void)call(c, T_NR_PIDFD_GETFD, (unsigned long)pfd, 0UL, 1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T27: pidfd_getfd(flags!=0) -> -EINVAL");
+    (void)call(c, T_NR_PIDFD_GETFD, (unsigned long)pfd,
+               (unsigned long)(int32)(-1), 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T27: pidfd_getfd(targetfd<0) -> -EBADF");
+    (void)call(c, T_NR_PIDFD_GETFD, (unsigned long)pfd, 10UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T27: pidfd_getfd(在范围内但未用) -> -EBADF");
+    (void)call(c, T_NR_PIDFD_GETFD, (unsigned long)pfd, 11UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T27: pidfd_getfd(targetfd 越界) -> -EBADF");
+    (void)call(c, T_NR_PIDFD_GETFD, (unsigned long)pfd, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3),
+       "T27: pidfd_getfd(self,0) -> 控制台副本 fd");
+    fd2 = (int32)c->ret;
+    ck(fd2 != pfd, "T27: getfd 回的不是 pidfd 本身");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    mfd = (int32)c->ret;
+    (void)call(c, T_NR_PIDFD_GETFD, (unsigned long)mfd, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T27: pidfd_getfd(非 pidfd) -> -EINVAL");
+    (void)call(c, T_NR_PIDFD_GETFD, 99UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T27: pidfd_getfd(坏 fd) -> -EBADF");
+
+    /* targetfd>2 存在 + std 别名两分支都真复制 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    u_get(T_DATA_OFF, fds, 8u);
+    (void)call(c, T_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
+    pfd = (int32)c->ret;
+    ck(pfd >= 3, "T27: 管道 + pidfd 就绪");
+    (void)call(c, T_NR_PIDFD_GETFD, (unsigned long)pfd,
+               (unsigned long)fds[0], 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3),
+       "T27: pidfd_getfd(self, 管道读端) -> 新 fd");
+    fd2 = (int32)c->ret;
+    ck(fd2 != (int32)fds[0], "T27: getfd 复制出的是新号");
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T_STR_OFF), 3UL, 0UL);
+    (void)call(c, T_NR_READ, (unsigned long)fd2, u_ptr(T_DATA_OFF), 3UL, 0UL);
+    ck_ret(c, 3, "T27: 从 getfd 复制来的读端读到 3 字节");
+    (void)call(c, T_NR_DUP3, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T27: dup3(pipe_rd,0) -> 0");
+    (void)call(c, T_NR_PIDFD_GETFD, (unsigned long)pfd, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3),
+       "T27: pidfd_getfd(self,0) 走别名 -> 克隆出 fd");
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    /* ================= C11：waitid P_PIDFD =========================== */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    (void)call5(c, T_NR_WAITID, 3UL, 0UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)T_WEXITED, 0UL);
+    ck_ret(c, -T_EINVAL, "T27: waitid P_PIDFD id<=0 -> -EINVAL");
+    (void)call5(c, T_NR_WAITID, 3UL, 99UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)T_WEXITED, 0UL);
+    ck_ret(c, -T_EBADF, "T27: waitid P_PIDFD 坏 fd -> -EBADF");
+    (void)call(c, T_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
+    pfd = (int32)c->ret;
+    (void)call5(c, T_NR_WAITID, 3UL, (unsigned long)pfd, u_ptr(T13_INFO_OFF),
+                (unsigned long)T_WEXITED, 0UL);
+    ck_ret(c, -T_ECHILD, "T27: waitid P_PIDFD(自己不是儿子) -> -ECHILD");
+    (void)call5(c, T_NR_WAITID, 2UL, 0UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)T_WEXITED, 0UL);
+    ck_ret(c, -T_EINVAL, "T27: waitid P_PGID 仍未实现 -> -EINVAL");
+    u_put_str(T_PATH_OFF, "m");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    mfd = (int32)c->ret;
+    (void)call5(c, T_NR_WAITID, 3UL, (unsigned long)mfd, u_ptr(T13_INFO_OFF),
+                (unsigned long)T_WEXITED, 0UL);
+    ck_ret(c, -T_EINVAL, "T27: waitid P_PIDFD 传非 pidfd -> -EINVAL");
+#endif
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    /* ============ 正向：活着的儿子 + P_PIDFD 收尸 ==================== */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T27: clone 出一个儿子(pid 2)");
+    t13_bind(c, 2);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_PIDFD_OPEN, 2UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3),
+       "T27: pidfd_open(活着的儿子) -> fd");
+    pfd = (int32)c->ret;
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 5, 1u, 0u);
+    memset(&g_user[T13_INFO_OFF], 0, 32);
+    (void)call5(c, T_NR_WAITID, 3UL, (unsigned long)pfd,
+                u_ptr(T13_INFO_OFF), (unsigned long)T_WEXITED, 0UL);
+    ck_ret(c, 0, "T27: waitid P_PIDFD 收尸成功 -> 0");
+    ck_u(u_get32(T13_INFO_OFF + T13_SI_PID), 2u, "T27: 收尸 si_pid = 2");
+    arkrtos_linux_abi_on_task_exit(2);
+
+    /* ============ gone：儿子退出后 send/getfd -> ESRCH ================ */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T27: 再 clone 一个儿子");
+    t13_bind(c, 2);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_PIDFD_OPEN, 2UL, 0UL, 0UL, 0UL);
+    pfd = (int32)c->ret;
+    ck(pfd >= 3, "T27: 儿子 pidfd 就绪");
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 0, 1u, 0u);
+    (void)call(c, T_NR_PIDFD_SEND_SIGNAL, (unsigned long)pfd, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T27: 儿子退出后 send_signal -> -ESRCH");
+    (void)call(c, T_NR_PIDFD_GETFD, (unsigned long)pfd, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T27: 儿子退出后 getfd -> -ESRCH");
+    arkrtos_linux_abi_on_task_exit(2);
+
+    /* ============ gone：槽位复用(代次不符) -> ESRCH =================== */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T27: clone 用于代次判定");
+    t13_bind(c, 2);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_PIDFD_OPEN, 2UL, 0UL, 0UL, 0UL);
+    pfd = (int32)c->ret;
+    arkrtos_task_table[1].generation = 5u;
+    (void)call(c, T_NR_PIDFD_SEND_SIGNAL, (unsigned long)pfd, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T27: 代次不符 send_signal -> -ESRCH");
+    arkrtos_task_table[1].generation = 0u;
+    arkrtos_linux_abi_on_task_exit(2);
+
+    /* ============ getfd 跨进程：dumpable=0 -> EPERM =================== */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T27: clone 用于 dumpable 判定");
+    t13_bind(c, 2);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_PRCTL, (unsigned long)T_PR_SET_DUMPABLE, 0UL, 0UL, 0UL);
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_PIDFD_OPEN, 2UL, 0UL, 0UL, 0UL);
+    pfd = (int32)c->ret;
+    ck(pfd >= 3, "T27: dumpable=0 儿子 pidfd 就绪");
+    (void)call(c, T_NR_PIDFD_GETFD, (unsigned long)pfd, 3UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T27: getfd 跨进程 dumpable=0 -> -EPERM");
+    arkrtos_linux_abi_on_task_exit(2);
+
+    /* ============ getfd 跨进程：真复制儿子表里的 fd =================== */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T27: clone 用于跨进程 getfd");
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_PIPE2, u_ptr(T13_BUF_OFF), 0UL, 0UL, 0UL);
+    u_get(T13_BUF_OFF, fds, 8u);
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_PIDFD_OPEN, 2UL, 0UL, 0UL, 0UL);
+    pfd = (int32)c->ret;
+    ck(pfd >= 3, "T27: 跨进程 getfd 的 pidfd 就绪");
+    (void)call(c, T_NR_PIDFD_GETFD, (unsigned long)pfd,
+               (unsigned long)fds[0], 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3),
+       "T27: getfd 从儿子表真复制一个 fd");
+    fd2 = (int32)c->ret;
+    ck(fd2 != (int32)fds[0], "T27: 跨进程复制出的是新号");
+    arkrtos_linux_abi_on_task_exit(2);
+#endif /* ARKRTOS_USE_LINUX_FORK == 1 */
+}
+
 static void t_t19(t_ctx *c)
 {
     unsigned long params = u_ptr(T19_P_OFF);
@@ -24898,6 +25161,7 @@ int main(void)
     t_t17(&c);
     t_t18(&c);
     t_t19(&c);
+    t_t27(&c);
 #endif
     t_compat_t2d(&c);
     t_flock(&c);

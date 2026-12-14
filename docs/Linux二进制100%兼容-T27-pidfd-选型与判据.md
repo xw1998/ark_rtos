@@ -112,6 +112,26 @@
    「等非子进程的 pidfd」本来就是 `-ECHILD`。
 6. **对象池上限仍是 2**（`LX_PIDFD_MAX`）：不因为补语义就把 `.bss` 铺大；
    满了如实 `-ENFILE`。
+7. **跨进程 `pidfd_getfd` 的 socket 句柄如实 `-EOPNOTSUPP`**：本层网络句柄
+   （`LX_FD_SOCKET`）的连通/就绪状态绑在单个进程状态里，复制到另一个进程后两份
+   状态无法共享同一个对端，所以跨进程复制 socket 一律 `-EOPNOTSUPP`（不是
+   `-ENOSYS`——号在、是本内核没有能跨进程共享的 socket 对象）；同进程（自己）
+   复制仍按 `dup` 语义正常成功。
+8. **单进程档 `pidfd_open` 不判外部 pid 存活**：`ARKRTOS_USE_LINUX_FORK != 1` 时
+   没有独立进程表可查，非自身的 pid 无从判定「在不在」，故如实建句柄、不臆造
+   `-ESRCH`；真正该报 `-ESRCH` 的时机交给消费者（`process_madvise`/`process_mrelease`
+   按任务表状态表态）。FORK 档才按任务 `status == INVALID` 严格判 `-ESRCH`。这与
+   Linux「开句柄时目标不存在即 ESRCH」在 FORK 档一致，单进程档是「无进程表」的
+   诚实降级。
+9. **`lx_pidfd_gone` 只判目标在不在，不做句柄合法性预检**：调用方
+   （`lx_pidfd_lookup` / `sel_rd_ready`）已保证传入的是合法且已用的槽，故该函数不
+   再重复校验 `oi` 范围/`used`——等价于把这些防御性分支上移到唯一入口，读数一致。
+10. **QEMU 层 `[pidfd]` 正向路径本批未加（诚实边界）**：pidfd 实现全在
+    `arkrtos_linux_abi.c`（架构无关），宿主 FORK 档已覆盖与此完全相同的内核代码
+    路径（含 `generation` 比对、跨进程 getfd 真复制、dumpable EPERM）。
+    `linux_fork.c` 是用户 WIP 且 `fork_gate.py` 十档 check 计数
+    （79/84/92/179/199/210/226/274/310/322）极敏感，本批不改动，pidfd 的 QEMU 正向
+    段延后到后续批——不影响内核代码路径的覆盖，只是少一层 QEMU 现场锚点。
 
 ## 4. 交付物与门禁
 

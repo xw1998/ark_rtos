@@ -944,9 +944,11 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_WNOHANG                  (1u)
 #define LX_WEXITED                  (4u)        /* 只等「退出」这一种事件 */
 #define LX_WNOWAIT                  (0x01000000u) /* 只读不回收 */
-/* waitid 的 idtype（Linux：P_ALL=0 P_PID=1 P_PGID=2）。只实现前两个。 */
+/* waitid 的 idtype（Linux：P_ALL=0 P_PID=1 P_PGID=2 P_PIDFD=3）。
+ * 实现前两个与 P_PIDFD；P_PGID 本层无进程组退出语义，如实 -EINVAL。 */
 #define LX_P_ALL                    (0)
 #define LX_P_PID                    (1)
+#define LX_P_PIDFD                  (3)
 /* siginfo.si_code 里 SIGCHLD 的两种终态（Linux linux/sched.h）。 */
 #define LX_CLD_EXITED               (1u)
 #define LX_CLD_KILLED               (2u)
@@ -3452,6 +3454,10 @@ static uint32 lx_fd_release(uint32 slot, uint32 idx);
 static int32 lx_sig_send(int32 pid, uint32 sig, int32 code);
 static void lx_sig_detail(uint32 slot, uint32 sig, int32 code, int32 pid,
                           int32 fd);
+/* T27：pidfd 的共用判定，定义在 pidfd 那一节（约 21950 行）。前置声明是因为
+ * lx_sel_rd_ready（约 19430）与 lx_waitid（约 17400）都在它之前就要用。 */
+static uint8 lx_pidfd_gone(int32 oi);
+static int32 lx_pidfd_lookup(int32 fd, int32 *p_oi, uint8 *p_gone);
 #if (ARKRTOS_USE_LINUX_SIGIO == 1)
 static void lx_async_notify_pipe(int32 pi);
 #endif
@@ -3543,31 +3549,35 @@ static void lx_fd_console_fill(uint32 idx)
  * Linux 的「两个描述符共享同一份 open file description」。真正通知协议栈的
  * 关闭只发生在**最后一份**退槽时（见 lx_sock_close 里的引用计数），先关的
  * 那个只退自己的槽，不会把兄弟副本打哑。 */
-static void lx_fd_clone(uint32 dst, uint32 src)
+/* 把一个「源 fd 槽」复制到当前进程的 dst 空槽（dup 的实体）。srcf 指向的
+ * 可以是本进程的槽，也可以是另一个进程槽（pidfd_getfd 用）——复制出来的
+ * 管道读写端计数与对象 refs 都按**全局对象池**加一次，因此跨进程复制在对象
+ * 层面是正确的共享。 */
+static void lx_fd_clone_fromp(const lx_fd_t *srcf, uint32 dst)
 {
-    uint8 kind = s_fd[src].kind;
+    uint8 kind = srcf->kind;
     int32 pi;
 
     s_fd[dst].kind    = kind;
-    s_fd[dst].pipe    = s_fd[src].pipe;
-    s_fd[dst].wr      = s_fd[src].wr;
+    s_fd[dst].pipe    = srcf->pipe;
+    s_fd[dst].wr      = srcf->wr;
     s_fd[dst].cloexec = 0u;     /* Linux：dup 出来的副本不带 FD_CLOEXEC */
-    s_fd[dst].fl      = s_fd[src].fl;
+    s_fd[dst].fl      = srcf->fl;
 #if (ARKRTOS_USE_LINUX_SIGIO == 1)
     /* Linux 里 dup 共享同一个 file description，F_SETOWN 的登记当然共享。 */
-    s_fd[dst].owner   = s_fd[src].owner;
+    s_fd[dst].owner   = srcf->owner;
 #endif
-    s_fd[dst].size    = s_fd[src].size;
-    s_fd[dst].off     = s_fd[src].off;
+    s_fd[dst].size    = srcf->size;
+    s_fd[dst].off     = srcf->off;
     /* dup 出来的是**同一份打开文件描述**：ofd 原样复制，flock 因此共享一把锁。 */
-    s_fd[dst].ofd     = s_fd[src].ofd;
-    lx_copy_str(s_fd[dst].path, (uint32)sizeof(s_fd[dst].path), s_fd[src].path);
+    s_fd[dst].ofd     = srcf->ofd;
+    lx_copy_str(s_fd[dst].path, (uint32)sizeof(s_fd[dst].path), srcf->path);
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
-    s_fd[dst].net     = s_fd[src].net;
-    s_fd[dst].stype   = s_fd[src].stype;
-    s_fd[dst].sflags  = s_fd[src].sflags;
-    s_fd[dst].pok     = s_fd[src].pok;
-    s_fd[dst].pbits   = s_fd[src].pbits;
+    s_fd[dst].net     = srcf->net;
+    s_fd[dst].stype   = srcf->stype;
+    s_fd[dst].sflags  = srcf->sflags;
+    s_fd[dst].pok     = srcf->pok;
+    s_fd[dst].pbits   = srcf->pbits;
 #endif
     if((kind == LX_FD_PIPE_R) || (kind == LX_FD_PIPE_W))
     {
@@ -3595,6 +3605,12 @@ static void lx_fd_clone(uint32 dst, uint32 src)
         lx_obj_inc(kind, s_fd[dst].pipe);
     }
     s_fd[dst].used = 1u;
+}
+
+/* 旧签名：本进程内 dup 就是把当前进程的 src 槽复制到 dst 槽。 */
+static void lx_fd_clone(uint32 dst, uint32 src)
+{
+    lx_fd_clone_fromp(&s_fd[src], dst);
 }
 
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
@@ -17422,9 +17438,28 @@ static int32 lx_waitid(void *p_ctx)
         }
         want_pid = (uint32)id;
     }
+    else if(idtype == (int32)LX_P_PIDFD)
+    {
+        int32 oi27;
+        int32 rc27;
+
+        /* T27：id 是 pidfd；解析出目标 pid 后走与 P_PID 同一张 s_child[] 记账。
+         * 不查 gone：僵尸进程仍可 wait。
+         * fd 无效 -EBADF、非 pidfd -EINVAL —— 由 lx_pidfd_lookup 给。 */
+        if(id <= 0)
+        {
+            return -LX_EINVAL;
+        }
+        rc27 = lx_pidfd_lookup(id, &oi27, 0);
+        if(rc27 != 0)
+        {
+            return rc27;
+        }
+        want_pid = (uint32)s_pidfd[oi27].pid;
+    }
     else
     {
-        return -LX_EINVAL;          /* P_PGID / P_PIDFD 未实现 */
+        return -LX_EINVAL;          /* P_PGID 未实现 */
     }
 
     if(me <= 0)
@@ -19423,8 +19458,10 @@ static uint8 lx_sel_rd_ready(int32 fd)
             return 0u;
         }
     case LX_FD_INOTIFY:
-    case LX_FD_PIDFD:
         return 0u;          /* 没有事件源：永不就绪，不做假就绪 */
+    case LX_FD_PIDFD:
+        /* T27：目标退出即持续就绪（可读，POLLIN）；活着时永不就绪。 */
+        return lx_pidfd_gone((int32)s_fd[idx].pipe) ? 1u : 0u;
     default:
         break;
     }
@@ -21948,8 +21985,72 @@ static int32 lx_uring_register(void *p_ctx)
 }
 
 /* ------------------------------------------------------------------ pidfd
- * pidfd_open(434) / pidfd_send_signal(424) / pidfd_getfd(438)。本层没有
- * ptrace，getfd 一律 -EPERM；send_signal 只在本内核认识的 pid 上投递。 */
+ * pidfd_open(434) / pidfd_send_signal(424) / pidfd_getfd(438)。
+ * T27：本层没有 ptrace / uid 模型，getfd 只按「目标是否 dumpable」区分权限；
+ * send_signal 支持带 siginfo；open 会判死活；pidfd 退出后 poll 持续就绪。 */
+/* Linux pidfd_open 唯一接受的标志位；其它位（含 O_CLOEXEC 0x80000）一律 EINVAL。 */
+#define LX_PIDFD_NONBLOCK           (0x800u)
+
+/* pidfd 指向的目标是不是「已经不存在」：0 = 还在（含自己），1 = 没了。
+ * oi 越界 / 空槽 / pid 非法都按「没了」处理（悬空 fd 判死人更安全）。 */
+static uint8 lx_pidfd_gone(int32 oi)
+{
+    /* 调用方（lx_pidfd_lookup / sel_rd_ready）已保证 oi 是合法且已用的 pidfd 槽，
+     * 这里只判目标进程在不在。 */
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    int32 pid = s_pidfd[oi].pid;
+
+    if(pid == (int32)arkrtos_current_task_id)
+    {
+        return 0u;              /* 自己永远是活的 */
+    }
+    if(arkrtos_task_table[pid - 1].status == ARKRTOS_TASK_INVALID)
+    {
+        return 1u;              /* 任务槽空：那个进程已经退出 */
+    }
+    if(arkrtos_task_table[pid - 1].generation != s_pidfd[oi].generation)
+    {
+        return 1u;              /* 槽位复用：指向的那个实例已经不在了 */
+    }
+    return 0u;
+#else
+    (void)oi;
+    /* 单进程档：lx_pidfd_open 只允许指向自己，所以这里恒「活着」。 */
+    return 0u;
+#endif
+}
+
+/* fd → pidfd 槽：成功回 0 并回填 oi / gone；无效 fd 回 -EBADF，非 pidfd 回
+ * -EINVAL。p_oi / p_gone 允许传 0。 */
+static int32 lx_pidfd_lookup(int32 fd, int32 *p_oi, uint8 *p_gone)
+{
+    int32 idx = lx_fd_find(fd);
+    int32 oi;
+
+    if(idx < 0)
+    {
+        return -LX_EBADF;
+    }
+    if(s_fd[idx].kind != LX_FD_PIDFD)
+    {
+        return -LX_EINVAL;
+    }
+    oi = (int32)s_fd[idx].pipe;
+    if((oi < 0) || (oi >= (int32)LX_PIDFD_MAX) || (s_pidfd[oi].used == 0u))
+    {
+        return -LX_EBADF;
+    }
+    if(p_oi != 0)
+    {
+        *p_oi = oi;
+    }
+    if(p_gone != 0)
+    {
+        *p_gone = lx_pidfd_gone(oi);
+    }
+    return 0;
+}
+
 static int32 lx_pidfd_open(void *p_ctx)
 {
     int32  pid   = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
@@ -21957,13 +22058,34 @@ static int32 lx_pidfd_open(void *p_ctx)
     int32  oi;
     int32  fd;
 
-    if(flags != 0u)
+    /* C3：只认 PIDFD_NONBLOCK(0x800)，其余位（含 O_CLOEXEC 0x80000） -
+     * -EINVAL，与内核 pidfd_open 首句 `flags & ~PIDFD_NONBLOCK` 对齐。 */
+    if((flags & ~(uint32)LX_PIDFD_NONBLOCK) != 0u)
     {
         return -LX_EINVAL;
     }
-    if((pid <= 0) || (pid > (int32)ARKRTOS_TASK_MAX_NUM))
+    /* C1：先判 pid<=0 -> -EINVAL；超过任务上限 -> -ESRCH（Linux 无此进程）。 */
+    if(pid <= 0)
+    {
+        return -LX_EINVAL;
+    }
+    if(pid > (int32)ARKRTOS_TASK_MAX_NUM)
     {
         return -LX_ESRCH;
+    }
+    /* C2：目标必须是「Linux 视角的活进程」：自身，或已有进程状态且任务活着。
+     * 单进程档没有第二个 Linux 进程，非自身一律 -ESRCH。 */
+    if(pid != (int32)arkrtos_current_task_id)
+    {
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+        if(arkrtos_task_table[pid - 1].status == ARKRTOS_TASK_INVALID)
+        {
+            return -LX_ESRCH;
+        }
+#else
+        /* 单进程档没有进程表，无从判定外部 pid 是否存在：如实建立句柄，
+         * 由消费者（process_madvise/mrelease 等）按任务表状态回 -ESRCH。 */
+#endif
     }
     for(oi = 0; oi < (int32)LX_PIDFD_MAX; oi++)
     {
@@ -21982,7 +22104,10 @@ static int32 lx_pidfd_open(void *p_ctx)
 #if (ARKRTOS_USE_LINUX_FORK == 1)
     s_pidfd[oi].generation = arkrtos_task_table[pid - 1].generation;
 #endif
-    fd = lx_fd_install((uint8)LX_FD_PIDFD, (uint8)oi, 0u);
+    /* C4：PIDFD_NONBLOCK 落到 fd 的 fl 上（fcntl(F_GETFL) 读得到）。 */
+    fd = lx_fd_install((uint8)LX_FD_PIDFD, (uint8)oi,
+                       ((flags & (uint32)LX_PIDFD_NONBLOCK) != 0u)
+                       ? (uint32)LX_FOBJ_NONBLOCK : 0u);
     if(fd < 0)
     {
         s_pidfd[oi].used = 0u;
@@ -21993,55 +22118,179 @@ static int32 lx_pidfd_open(void *p_ctx)
 
 static int32 lx_pidfd_send_signal(void *p_ctx)
 {
-    int32  fd  = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
-    uint32 sig = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    int32  fd    = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32 sig   = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
     unsigned long uinfo = ARKRTOS_SVC_ARG(p_ctx, 2u);
     uint32 flags = (uint32)ARKRTOS_SVC_ARG(p_ctx, 3u);
-    int32  idx = lx_fd_find(fd);
     int32  oi;
+    uint8  gone;
+    int32  code = (int32)LX_SI_USER;
+    int32  rc;
 
-    if(idx < 0)
-    {
-        return -LX_EBADF;
-    }
-    if(s_fd[idx].kind != LX_FD_PIDFD)
-    {
-        return -LX_EINVAL;
-    }
+    /* C8：flags 非 0 -> -EINVAL（Linux 首句）。 */
     if(flags != 0u)
     {
         return -LX_EINVAL;
     }
+    /* C8：fd -> pidfd 槽：无效 -EBADF、非 pidfd -EINVAL。 */
+    rc = lx_pidfd_lookup(fd, &oi, &gone);
+    if(rc != 0)
+    {
+        return rc;
+    }
+    /* C9：带 siginfo 时先整段读进来（坏指针 -EFAULT 且不投递），再按 si_code
+     * 的符号定去向；si_pid/si_uid 由投递端钉死（发送者任务号 / 0）。 */
     if(uinfo != 0ul)
     {
-        /* 自定义 siginfo 这一层不铺（没有 ptrace 的 si_code 语义）。 */
-        return -LX_ENOSYS;
+        uint8 info[LX_SIGINFO_BYTES];
+
+        if(arkrtos_copy_from_user(info, (const void *)(unsigned long)uinfo,
+                                  LX_SIGINFO_BYTES) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        code = (int32)((uint32)info[LX_SI_OFF_CODE + 0u]
+            | ((uint32)info[LX_SI_OFF_CODE + 1u] << 8)
+            | ((uint32)info[LX_SI_OFF_CODE + 2u] << 16)
+            | ((uint32)info[LX_SI_OFF_CODE + 3u] << 24));
+        if(code > 0)
+        {
+            return -LX_EINVAL;  /* 不许用户伪造内核来源 si_code */
+        }
+        /* code == 0 -> SI_USER；code < 0 -> 原样作为 si_code 投递。 */
     }
+    /* C8：信号号越界。 */
     if(sig >= (uint32)LX_NSIG)
     {
         return -LX_EINVAL;
     }
-    oi = (int32)s_fd[idx].pipe;
-    if((oi < 0) || (oi >= (int32)LX_PIDFD_MAX) || (s_pidfd[oi].used == 0u))
-    {
-        return -LX_EBADF;
-    }
-    /* 代次不符 = 这个 pidfd 指向的那个任务实例已经不在了。 */
-    if((s_pidfd[oi].pid <= 0)
-#if (ARKRTOS_USE_LINUX_FORK == 1)
-       || (arkrtos_task_table[s_pidfd[oi].pid - 1].generation !=
-           s_pidfd[oi].generation)
-#endif
-      )
+    /* C8/C2：目标已不在 -> -ESRCH。 */
+    if(gone != 0u)
     {
         return -LX_ESRCH;
     }
     if(sig == 0u)
     {
-        return 0;           /* 存在性探测：不发信号 */
+        return 0;               /* 存在性探测：不发信号 */
     }
-    return (lx_sig_send(s_pidfd[oi].pid, sig, (int32)LX_SI_USER) == 0)
-         ? 0 : -LX_ESRCH;
+    return (lx_sig_send(s_pidfd[oi].pid, sig, code) == 0) ? 0 : -LX_ESRCH;
+}
+
+/* T27：pidfd_getfd(438)。本层每进程独立 fd 表，复制是真复制：把目标进程
+ * 那个槽的对象搬到当前进程的一个新槽上（管道真加读写端、对象类真加 refs）。
+ * 没有 ptrace/uid 模型，只按目标 dumpable 区分权限（见文档边界 2）。 */
+static int32 lx_pidfd_getfd(void *p_ctx)
+{
+    int32  fd       = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    int32  targetfd = (int32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32 flags    = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    int32  oi;
+    uint8  gone;
+    int32  rc;
+    int32  tslot;
+    int32  srcidx = -1;
+    int32  dst;
+    int32  cur;
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    int32  tpid;
+#endif
+
+    if(flags != 0u)
+    {
+        return -LX_EINVAL;      /* C10：flags 非 0 */
+    }
+    rc = lx_pidfd_lookup(fd, &oi, &gone);
+    if(rc != 0)
+    {
+        return rc;              /* C10：无效 -EBADF / 非 pidfd -EINVAL */
+    }
+    if(gone != 0u)
+    {
+        return -LX_ESRCH;       /* C10：目标已退出 */
+    }
+    cur = (int32)lx_proc_cur();
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    tpid = s_pidfd[oi].pid;
+    if(tpid != (int32)arkrtos_current_task_id)
+    {
+        tslot = lx_proc_find(tpid);
+        if(tslot < 0)
+        {
+            return -LX_ESRCH;   /* 拿不到目标的进程状态 */
+        }
+        if(s_proc[(uint32)tslot].dumpable == 0u)
+        {
+            return -LX_EPERM;   /* C10：目标 dumpable=0 且不是自己 */
+        }
+    }
+    else
+    {
+        tslot = cur;
+    }
+#else
+    tslot = cur;                /* 单进程档只可能指向自己 */
+#endif
+    if((tslot < 0) || (tslot >= (int32)LX_PROC_MAX))
+    {
+        return -LX_ESRCH;
+    }
+
+    if(targetfd < 0)
+    {
+        return -LX_EBADF;       /* C10：targetfd 非法 */
+    }
+    if(targetfd <= 2)
+    {
+        /* 标准流：优先用目标的别名槽；没有别名时 0/1/2 在 Linux 里总是真 fd，
+         * 这里给一个控制台副本（与 dup 出来的控制台引用同义）。 */
+        uint32 v = s_proc[(uint32)tslot].std_slot[targetfd];
+
+        if((v != 0u) && ((uint32)(v - 1u) < LX_MAX_FD) &&
+           (s_proc[(uint32)tslot].fd[v - 1u].used != 0u))
+        {
+            srcidx = (int32)(v - 1u);
+        }
+        else
+        {
+            dst = lx_fd_free_idx();
+            if(dst < 0)
+            {
+                return -LX_ENFILE;
+            }
+            lx_fd_console_fill((uint32)dst);
+            return (int32)(3 + dst);
+        }
+    }
+    else
+    {
+        if((uint32)(targetfd - 3) >= LX_MAX_FD)
+        {
+            return -LX_EBADF;
+        }
+        if(s_proc[(uint32)tslot].fd[targetfd - 3].used == 0u)
+        {
+            return -LX_EBADF;   /* C10：targetfd 在目标 fd 表里不存在 */
+        }
+        srcidx = targetfd - 3;
+    }
+
+    /* socket 句柄跨进程如实 -EOPNOTSUPP（net 句柄的连通/通知无法在两份独立
+     * 进程状态间共享，见文档边界）；同进程（自己）按 dup 正常复制。 */
+#if (ARKRTOS_USE_LINUX_SOCKET == 1) && (ARKRTOS_USE_LINUX_FORK == 1)
+    if((tslot != cur) &&
+       (s_proc[(uint32)tslot].fd[srcidx].kind == LX_FD_SOCKET))
+    {
+        return -LX_EOPNOTSUPP;
+    }
+#endif
+
+    dst = lx_fd_free_idx();
+    if(dst < 0)
+    {
+        return -LX_ENFILE;
+    }
+    lx_fd_clone_fromp(&s_proc[(uint32)tslot].fd[srcidx], (uint32)dst);
+    return (int32)(3 + dst);
 }
 
 /* ------------------------------------------------- process_vm_readv/writev
@@ -31750,7 +31999,7 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         rc = lx_pidfd_send_signal(p_svc_ctx);
         break;
     case LX_SYS_PIDFD_GETFD:
-        rc = -LX_EPERM;             /* 没有 ptrace：不给 fd 转交 */
+        rc = lx_pidfd_getfd(p_svc_ctx);
         break;
     case LX_SYS_PROCESS_VM_READV:
         rc = lx_process_vm(p_svc_ctx, 0u);
@@ -32418,6 +32667,19 @@ void arkrtos_linux_abi_reset(void)
         for(k = 0u; k < (uint32)sizeof(s_secmem[i]); k++)
         {
             ((uint8 *)&s_secmem[i])[k] = 0u;
+        }
+    }
+
+    /* T27：pidfd 对象池同样随镜像作废。fd 表已被 lx_proc_zero 清掉，但对象池
+     * 的 used/refs 还挂着，不清会让下一个程序撞上 -ENFILE（表项被上一个程序
+     * 的残骸占住）。 */
+    for(i = 0u; i < (uint32)LX_PIDFD_MAX; i++)
+    {
+        uint32 k;
+
+        for(k = 0u; k < (uint32)sizeof(s_pidfd[i]); k++)
+        {
+            ((uint8 *)&s_pidfd[i])[k] = 0u;
         }
     }
 
