@@ -25980,9 +25980,9 @@ static void t_t30(t_ctx *c)
     (void)call(c, T30_NR_ARCH_SPECIFIC, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_ENOSYS, "T30: 244 arch_specific_syscall -> -ENOSYS（LA64 没占这个号）");
     (void)call(c, T30_NR_FANOTIFY_INIT, 0UL, 0UL, 0UL, 0UL);
-    ck_ret(c, -T_ENOSYS, "T30: fanotify_init -> -ENOSYS（fsnotify 未编档）");
+    ck_ret(c, -T_EPERM, "T30: fanotify_init(flags=0) -> -EPERM（T31 起走判序，无 CAP_SYS_ADMIN）");
     (void)call(c, T30_NR_FANOTIFY_MARK, 0UL, 0UL, 0UL, 0UL);
-    ck_ret(c, -T_ENOSYS, "T30: fanotify_mark -> -ENOSYS");
+    ck_ret(c, -T_EINVAL, "T30: fanotify_mark(fd=0,flags=0) -> -EINVAL（T31 起 cmd 缺失先判）");
     (void)call(c, T30_NR_USERFAULTFD, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_ENOSYS, "T30: userfaultfd -> -ENOSYS（缺页上呼未编档）");
     (void)call(c, T30_NR_PKEY_MPROTECT, 0UL, 0UL, 0UL, 0UL);
@@ -26010,6 +26010,583 @@ static void t_t30(t_ctx *c)
     ck_ret(c, -T_ENOSYS, "T30: 表外号 9998 -> -ENOSYS");
 }
 
+/* T31：socketpair 上的 sendmsg/recvmsg 控制消息（SCM_RIGHTS / SCM_CREDENTIALS）
+ * 与 fanotify_init / fanotify_mark 判序。控制消息那段只在 socket 档编入
+ * （sendmsg/recvmsg 本体就是 socket 档才编的）；fanotify 判序在默认档也真跑。
+ * 用户内存是模拟窗口：msghdr / iovec / cmsghdr 都按 ILP32（宿主字宽）铺字节，
+ * 指针字段填 u_ptr()（窗口虚拟地址），数据落到 g_user。 */
+#define T31_MSG    (0x20000u)
+#define T31_IOV    (0x20100u)
+#define T31_CTL    (0x20200u)
+#define T31_RCTL   (0x20400u)
+#define T31_DAT    (0x21000u)
+#define T31_RDAT   (0x22000u)
+#define T31_NAME   (0x21800u)
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+#define T31_MSG_FLAGS   (24u)   /* struct msghdr.msg_flags（ILP32） */
+#define T_MSG_CTRUNC        (0x08u)
+#define T_MSG_NOSIGNAL      (0x4000u)
+#define T_MSG_CMSG_CLOEXEC  (0x40000000u)
+#define T_SCM_RIGHTS        (1u)
+#define T_SCM_CREDENTIALS   (2u)
+
+static void t31_msg(uint32 m, uint32 iov, uint32 iovlen, uint32 ctl, uint32 clen,
+                    uint32 fl)
+{
+    u_put32(m + 0u, 0u);  u_put32(m + 4u, 0u);
+    u_put32(m + 8u, iov); u_put32(m + 12u, iovlen);
+    u_put32(m + 16u, ctl); u_put32(m + 20u, clen);
+    u_put32(m + 24u, fl);
+}
+
+static void t31_iov1(uint32 off, uint32 base, uint32 len)
+{
+    u_put32(off + 0u, base);
+    u_put32(off + 4u, len);
+}
+
+static void t31_cmsg(uint32 off, uint32 clen, uint32 lvl, uint32 typ)
+{
+    u_put32(off + 0u, clen);
+    u_put32(off + 4u, lvl);
+    u_put32(off + 8u, typ);
+}
+
+/* 建一对 NONBLOCK socketpair，把两端 fd 取到 out[0..1]。 */
+static void t31_pair(t_ctx *c, uint32 stype, int32 *out)
+{
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)(stype | T_SOCK_NONBLOCK), 0UL, u_ptr(T_DATA_OFF));
+    u_get(T_DATA_OFF, out, 8u);
+}
+#endif /* ARKRTOS_USE_LINUX_SOCKET */
+
+static void t_t31(t_ctx *c)
+{
+    int32 pf[2];
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    int32 fds[2];
+    int32 newfd;
+    uint32 i;
+
+    /* ---- ② 三种 stype 的 sendmsg/recvmsg 基本收发 + 空读 EAGAIN ---- */
+    {
+        static const uint32 types[3] = { T_SOCK_STREAM, T_SOCK_DGRAM, T_SOCK_SEQPACKET };
+
+        for(i = 0u; i < 3u; i++)
+        {
+            fresh(c);
+            (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+                       (unsigned long)(types[i] | T_SOCK_NONBLOCK), 0UL, u_ptr(T_DATA_OFF));
+            ck_ret(c, 0, "T31 建 socketpair(type)");
+            u_get(T_DATA_OFF, fds, 8u);
+            memcpy(&g_user[T31_DAT], "HELLO", 5u);
+            t31_iov1(T31_IOV, (uint32)u_ptr(T31_DAT), 5u);
+            t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, 0u, 0u, 0u);
+            (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T31_MSG), 0UL, 0UL);
+            ck_ret(c, 5, "T31 sendmsg 三种 stype 发 5 字节");
+            t31_iov1(T31_IOV, (uint32)u_ptr(T31_RDAT), 16u);
+            t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, 0u, 0u, 0u);
+            (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T31_MSG), 0UL, 0UL);
+            ck_ret(c, 5, "T31 recvmsg 三种 stype 收 5 字节");
+            ck_u((unsigned long)g_user[T31_RDAT], (unsigned long)'H', "T31 recvmsg 首字节 H");
+            (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T31_MSG),
+                       (unsigned long)T_MSG_DONTWAIT, 0UL);
+            ck_ret(c, -T_EAGAIN, "T31 空再 recvmsg -EAGAIN(DONTWAIT)");
+        }
+    }
+
+    /* ---- ② MSG_PEEK 不消费 ---- */
+    fresh(c);
+    t31_pair(c, T_SOCK_STREAM, fds);
+    memcpy(&g_user[T31_DAT], "AB", 2u);
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_DAT), 2u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, 0u, 0u, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, 2, "T31 PEEK 前发 2 字节");
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_RDAT), 16u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, 0u, 0u, 0u);
+    (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T31_MSG), (unsigned long)T_MSG_PEEK, 0UL);
+    ck_ret(c, 2, "T31 recvmsg(MSG_PEEK) 回 2");
+    ck_u((unsigned long)g_user[T31_RDAT], (unsigned long)'A', "T31 PEEK 内容 A 仍在");
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, 0u, 0u, 0u);
+    (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, 2, "T31 PEEK 后再真收 2（没被消费）");
+
+    /* ---- ② MSG_NOSIGNAL：对端关闭后写仍 EPIPE（不因信号改动返回值） ---- */
+    fresh(c);
+    t31_pair(c, T_SOCK_STREAM, fds);
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[1], 0UL, 0UL, 0UL);
+    memcpy(&g_user[T31_DAT], "z", 1u);
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_DAT), 1u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, 0u, 0u, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T31_MSG),
+               (unsigned long)T_MSG_NOSIGNAL, 0UL);
+    ck_ret(c, -T_EPIPE, "T31 对端关后 sendmsg(MSG_NOSIGNAL) -EPIPE");
+
+    /* ---- ② 零长报文 sendmsg 回 0 ---- */
+    fresh(c);
+    t31_pair(c, T_SOCK_DGRAM, fds);
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_DAT), 0u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, 0u, 0u, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, 0, "T31 DGRAM 零长 sendmsg 回 0");
+
+    /* ---- ③ SCM_RIGHTS 基本投递：新 fd 读到同样字节；关新 fd 不影响原 fd ---- */
+    fresh(c);
+    t31_pair(c, T_SOCK_STREAM, fds);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T31 建管道");
+    u_get(T_DATA_OFF, pf, 8u);
+    (void)call(c, T_NR_WRITE, (unsigned long)pf[1], u_ptr(T31_DAT), 0UL, 0UL); /* 占位，不写 */
+    memcpy(&g_user[T31_DAT], "XY", 2u);
+    (void)call(c, T_NR_WRITE, (unsigned long)pf[1], u_ptr(T31_DAT), 2UL, 0UL);
+    ck_ret(c, 2, "T31 管道写 XY");
+    t31_cmsg(T31_CTL, 16u, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+    u_put32(T31_CTL + 12u, (uint32)pf[0]);
+    memcpy(&g_user[T31_DAT], "hello", 5u);
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_DAT), 5u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_CTL), 16u, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, 5, "T31 sendmsg 带 1 个 SCM_RIGHTS 发 5 字节");
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_RDAT), 16u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_RCTL), 16u, 0u);
+    (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, 5, "T31 recvmsg 收 5 字节 + 1 个 fd");
+    ck_u((unsigned long)g_user[T31_RDAT], (unsigned long)'h', "T31 数据首字节 h");
+    ck_u((unsigned long)u_get32(T31_RCTL + 0u), 16u, "T31 cmsg_len == CMSG_LEN(4)");
+    ck_u((unsigned long)u_get32(T31_RCTL + 4u), 1u, "T31 cmsg_level == SOL_SOCKET");
+    ck_u((unsigned long)u_get32(T31_RCTL + 8u), 1u, "T31 cmsg_type == SCM_RIGHTS");
+    newfd = (int32)u_get32(T31_RCTL + 12u);
+    ck(newfd >= 3, "T31 新 fd 号有效(>=3)");
+    (void)call(c, T_NR_READ, (unsigned long)newfd, u_ptr(T31_RDAT), 16UL, 0UL);
+    ck_ret(c, 2, "T31 新 fd 读到管道里的 2 字节");
+    ck_u((unsigned long)g_user[T31_RDAT], (unsigned long)'X', "T31 新 fd 首字节 X");
+    (void)call(c, T_NR_CLOSE, (unsigned long)newfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T31 关新 fd");
+    memcpy(&g_user[T31_DAT], "CD", 2u);
+    (void)call(c, T_NR_WRITE, (unsigned long)pf[1], u_ptr(T31_DAT), 2UL, 0UL);
+    ck_ret(c, 2, "T31 关新 fd 后原写端仍可写");
+    (void)call(c, T_NR_READ, (unsigned long)pf[0], u_ptr(T31_RDAT), 16UL, 0UL);
+    ck_ret(c, 2, "T31 关新 fd 后原读端仍可读");
+    ck_u((unsigned long)g_user[T31_RDAT], (unsigned long)'C', "T31 原读端首字节 C");
+
+    /* ---- ④ MSG_CMSG_CLOEXEC 决定新 fd 的 FD_CLOEXEC ---- */
+    fresh(c);
+    t31_pair(c, T_SOCK_STREAM, fds);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    u_get(T_DATA_OFF, pf, 8u);
+    t31_cmsg(T31_CTL, 16u, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+    u_put32(T31_CTL + 12u, (uint32)pf[0]);
+    memcpy(&g_user[T31_DAT], "q", 1u);
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_DAT), 1u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_CTL), 16u, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, 1, "T31 CLOEXEC 前发 1 字节 + fd");
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_RDAT), 16u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_RCTL), 16u, 0u);
+    (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T31_MSG),
+               (unsigned long)T_MSG_CMSG_CLOEXEC, 0UL);
+    ck_ret(c, 1, "T31 recvmsg(MSG_CMSG_CLOEXEC) 收 1 + fd");
+    newfd = (int32)u_get32(T31_RCTL + 12u);
+    (void)call(c, T_NR_FCNTL, (unsigned long)newfd, (unsigned long)T_F_GETFD, 0UL, 0UL);
+    ck_u(((uint32)c->ret & 1u), 1u, "T31 MSG_CMSG_CLOEXEC 使新 fd FD_CLOEXEC=1");
+    (void)call(c, T_NR_CLOSE, (unsigned long)newfd, 0UL, 0UL, 0UL);
+
+    fresh(c);
+    t31_pair(c, T_SOCK_STREAM, fds);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    u_get(T_DATA_OFF, pf, 8u);
+    t31_cmsg(T31_CTL, 16u, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+    u_put32(T31_CTL + 12u, (uint32)pf[0]);
+    memcpy(&g_user[T31_DAT], "q", 1u);
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_DAT), 1u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_CTL), 16u, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T31_MSG), 0UL, 0UL);
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_RDAT), 16u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_RCTL), 16u, 0u);
+    (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, 1, "T31 无 CLOEXEC 收 1 + fd");
+    newfd = (int32)u_get32(T31_RCTL + 12u);
+    (void)call(c, T_NR_FCNTL, (unsigned long)newfd, (unsigned long)T_F_GETFD, 0UL, 0UL);
+    ck_u(((uint32)c->ret & 1u), 0u, "T31 无 MSG_CMSG_CLOEXEC 时 FD_CLOEXEC=0");
+    (void)call(c, T_NR_CLOSE, (unsigned long)newfd, 0UL, 0UL, 0UL);
+
+    /* ---- ⑤ MSG_CTRUNC：control 太小装不下 / 只够 1 个装 1 个 / control=NULL ---- */
+    /* 5.1 一个 fd，但控制缓冲只有头（cap=0）→ 装不下，MSG_CTRUNC，数据照收 */
+    fresh(c);
+    t31_pair(c, T_SOCK_STREAM, fds);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    u_get(T_DATA_OFF, pf, 8u);
+    t31_cmsg(T31_CTL, 16u, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+    u_put32(T31_CTL + 12u, (uint32)pf[0]);
+    memcpy(&g_user[T31_DAT], "hello", 5u);
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_DAT), 5u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_CTL), 16u, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, 5, "T31 CTRUNC 前发 5 + 1fd");
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_RDAT), 16u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_RCTL), 12u, 0u);
+    (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, 5, "T31 CTRUNC(cap=0) 数据照收 5");
+    ck_u((unsigned long)(u_get32(T31_MSG + T31_MSG_FLAGS) & (uint32)T_MSG_CTRUNC),
+         (unsigned long)T_MSG_CTRUNC, "T31 cap=0 置 MSG_CTRUNC");
+
+    /* 5.2 两个 fd，控制缓冲只够 1 个（cap=1）→ 装 1 个 + MSG_CTRUNC */
+    fresh(c);
+    t31_pair(c, T_SOCK_STREAM, fds);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    u_get(T_DATA_OFF, pf, 8u);
+    t31_cmsg(T31_CTL, 20u, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+    u_put32(T31_CTL + 12u, (uint32)pf[0]);
+    u_put32(T31_CTL + 16u, (uint32)pf[1]);
+    memcpy(&g_user[T31_DAT], "hi", 2u);
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_DAT), 2u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_CTL), 20u, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, 2, "T31 CTRUNC 前发 2 + 2fd");
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_RDAT), 16u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_RCTL), 16u, 0u);
+    (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, 2, "T31 CTRUNC(cap=1) 数据照收 2");
+    ck_u((unsigned long)u_get32(T31_RCTL + 0u), 16u, "T31 cap=1 只装 1 个(cmsg_len=16)");
+    ck_u((unsigned long)(u_get32(T31_MSG + T31_MSG_FLAGS) & (uint32)T_MSG_CTRUNC),
+         (unsigned long)T_MSG_CTRUNC, "T31 装不全置 MSG_CTRUNC");
+
+    /* 5.3 control==NULL 且带 fd → 一个都不装，MSG_CTRUNC */
+    fresh(c);
+    t31_pair(c, T_SOCK_STREAM, fds);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    u_get(T_DATA_OFF, pf, 8u);
+    t31_cmsg(T31_CTL, 16u, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+    u_put32(T31_CTL + 12u, (uint32)pf[0]);
+    memcpy(&g_user[T31_DAT], "k", 1u);
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_DAT), 1u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_CTL), 16u, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, 1, "T31 CTRUNC 前发 1 + 1fd(NULL)");
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_RDAT), 16u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, 0u, 0u, 0u);
+    (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, 1, "T31 control=NULL 数据照收 1");
+    ck_u((unsigned long)(u_get32(T31_MSG + T31_MSG_FLAGS) & (uint32)T_MSG_CTRUNC),
+         (unsigned long)T_MSG_CTRUNC, "T31 control=NULL 带 fd 置 MSG_CTRUNC");
+
+    /* ---- ⑥ 发侧判序 ---- */
+    fresh(c);
+    t31_pair(c, T_SOCK_STREAM, fds);
+    /* 6.1 msg_name 非空 → EISCONN（socketpair 已连接） */
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_DAT), 1u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, 0u, 0u, 0u);
+    u_put32(T31_MSG + 0u, (uint32)u_ptr(T31_DAT));
+    u_put32(T31_MSG + 4u, 2u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, -T_EISCONN, "T31 sendmsg(msg_name 非空) -EISCONN");
+    /* 6.2 SCM_RIGHTS fd 数 > 253 → EINVAL */
+    t31_cmsg(T31_CTL, 1028u, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_CTL), 1028u, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T31 SCM_RIGHTS 254 个 fd -EINVAL");
+    /* 6.3 坏 fd → EBADF */
+    t31_cmsg(T31_CTL, 16u, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+    u_put32(T31_CTL + 12u, 99u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_CTL), 16u, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T31 SCM_RIGHTS 坏 fd -EBADF");
+    /* 6.4 CMSG_OK 失败：cmsg_len < 头长 → EINVAL */
+    t31_cmsg(T31_CTL, 8u, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_CTL), 16u, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T31 cmsg_len<头长 -EINVAL");
+    /* 6.5 非 SOL_SOCKET level → 忽略，消息正常发出 */
+    t31_cmsg(T31_CTL, 16u, 2u, 0u);
+    memcpy(&g_user[T31_DAT], "abc", 3u);
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_DAT), 3u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_CTL), 16u, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, 3, "T31 非 SOL_SOCKET level 被忽略 发 3");
+    /* 6.6 SOL_SOCKET 下未知 type → EINVAL */
+    t31_cmsg(T31_CTL, 16u, (uint32)T_SOL_SOCKET, 99u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_CTL), 16u, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T31 SOL_SOCKET 未知 type -EINVAL");
+
+    /* ---- ⑦ SCM_CREDENTIALS 判序 ---- */
+    /* 7.1 长度不等 → EINVAL */
+    t31_cmsg(T31_CTL, 16u, (uint32)T_SOL_SOCKET, T_SCM_CREDENTIALS);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_CTL), 24u, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T31 SCM_CREDENTIALS 长度不等 -EINVAL");
+    /* 7.2 uid!=0 → EPERM */
+    t31_cmsg(T31_CTL, 24u, (uint32)T_SOL_SOCKET, T_SCM_CREDENTIALS);
+    u_put32(T31_CTL + 12u, 0u);  /* pid */
+    u_put32(T31_CTL + 16u, 1u);  /* uid */
+    u_put32(T31_CTL + 20u, 0u);  /* gid */
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_CTL), 24u, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T31 SCM_CREDENTIALS uid!=0 -EPERM");
+    /* 7.3 pid 不存在（越号域）→ ESRCH */
+    u_put32(T31_CTL + 16u, 0u);
+    u_put32(T31_CTL + 12u, 100000u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T31 SCM_CREDENTIALS pid 不存在 -ESRCH");
+    /* 7.4 pid 非当前且号域内 → EPERM */
+    u_put32(T31_CTL + 12u, 5u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T31 SCM_CREDENTIALS pid 非当前 -EPERM");
+    /* 7.5 当前任务 + 0/0 → 正常发出 */
+    u_put32(T31_CTL + 12u, 0u);
+    memcpy(&g_user[T31_DAT], "z", 1u);
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_DAT), 1u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_CTL), 24u, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, 1, "T31 SCM_CREDENTIALS 当前任务 0/0 正常发 1");
+
+    /* ---- ⑨ 控制消息也把别的 fd 种类钉住：socketpair 端点 / bpf map 对象 ---- */
+    /* 9.1 SCM_RIGHTS 传 socketpair 端点（引用走 LX_FD_SOCKPAIR 那条分支） */
+    fresh(c);
+    t31_pair(c, T_SOCK_STREAM, fds);
+    t31_pair(c, T_SOCK_STREAM, pf);
+    t31_cmsg(T31_CTL, 16u, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+    u_put32(T31_CTL + 12u, (uint32)pf[0]);
+    memcpy(&g_user[T31_DAT], "sp", 2u);
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_DAT), 2u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_CTL), 16u, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, 2, "T31 SCM 传 socketpair 端点 发 2 + 1fd");
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_RDAT), 16u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_RCTL), 16u, 0u);
+    (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, 2, "T31 收 socketpair 端点 2 + 1fd");
+    newfd = (int32)u_get32(T31_RCTL + 12u);
+    ck(newfd >= 3, "T31 端点 fd 号有效(>=3)");
+    memcpy(&g_user[T31_DAT], "WY", 2u);
+    (void)call(c, T_NR_WRITE, (unsigned long)newfd, u_ptr(T31_DAT), 2UL, 0UL);
+    ck_ret(c, 2, "T31 新端点 fd 写 2 字节");
+    (void)call(c, T_NR_READ, (unsigned long)pf[1], u_ptr(T31_RDAT), 16UL, 0UL);
+    ck_ret(c, 2, "T31 原对端读到新端点写的 2 字节");
+    ck_u((unsigned long)g_user[T31_RDAT], (unsigned long)'W', "T31 对端首字节 W");
+    (void)call(c, T_NR_CLOSE, (unsigned long)newfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T31 关掉收到的端点 fd");
+    /* 关掉后原对端仍在自己手里：写进去照样能读到（引用计数没把对象带走） */
+    memcpy(&g_user[T31_DAT], "AB", 2u);
+    (void)call(c, T_NR_WRITE, (unsigned long)pf[1], u_ptr(T31_DAT), 2UL, 0UL);
+    ck_ret(c, 2, "T31 关新端点后原对端仍可写");
+    (void)call(c, T_NR_READ, (unsigned long)pf[0], u_ptr(T31_RDAT), 16UL, 0UL);
+    ck_ret(c, 2, "T31 关新端点后原端点仍可读");
+    ck_u((unsigned long)g_user[T31_RDAT], (unsigned long)'A', "T31 原端点首字节 A");
+
+    /* 9.2 SCM_RIGHTS 传 bpf map 对象 fd（引用走 lx_obj_kind 那条分支） */
+    fresh(c);
+    t31_pair(c, T_SOCK_STREAM, fds);
+    t25_map_attr(T_BPF_TYPE_ARRAY, 4u, 8u, 4u);
+    (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
+    ck((int32)c->ret >= 3, "T31 SCM 前建 bpf ARRAY map");
+    {
+        int32 mfd0 = (int32)c->ret;
+
+        t31_cmsg(T31_CTL, 16u, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+        u_put32(T31_CTL + 12u, (uint32)mfd0);
+        memcpy(&g_user[T31_DAT], "m", 1u);
+        t31_iov1(T31_IOV, (uint32)u_ptr(T31_DAT), 1u);
+        t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_CTL), 16u, 0u);
+        (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T31_MSG), 0UL, 0UL);
+        ck_ret(c, 1, "T31 SCM 传 bpf map fd 发 1 + 1fd");
+        t31_iov1(T31_IOV, (uint32)u_ptr(T31_RDAT), 16u);
+        t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_RCTL), 16u, 0u);
+        (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T31_MSG), 0UL, 0UL);
+        ck_ret(c, 1, "T31 收 bpf map fd 1 + 1fd");
+        newfd = (int32)u_get32(T31_RCTL + 12u);
+        ck(newfd >= 3, "T31 收到的 map fd 号有效(>=3)");
+        /* 拿收到的 fd 真查一次表：ARRAY 每个下标都在，查 1 号得 0 */
+        t25_zero(T25_ATTR, 128u);
+        t25_au32(0u, (uint32)newfd);
+        t25_aptr(8u, u_ptr(T25_KEY));
+        t25_aptr(16u, u_ptr(T25_VAL));
+        u_put32(T25_KEY, 1u);
+        t25_zero(T25_VAL, 8u);
+        (void)t25_call(c, T_BPF_MAP_LOOKUP, 24u);
+        ck_ret(c, 0, "T31 收到的 map fd 能 LOOKUP（同一个对象）");
+        ck_u((unsigned long)u_get32(T25_VAL), 0UL, "T31 lookup 1 号下标全 0");
+        (void)call(c, T_NR_CLOSE, (unsigned long)newfd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T31 关掉收到的 map fd");
+        /* 原 map fd 仍可用 */
+        t25_au32(0u, (uint32)mfd0);
+        (void)t25_call(c, T_BPF_MAP_LOOKUP, 24u);
+        ck_ret(c, 0, "T31 关新 fd 后原 map fd 仍能 LOOKUP");
+    }
+
+    /* 9.3 报文没被收就走：端点关完时排队的 SCM 引用要还掉（不泄漏） */
+    fresh(c);
+    t31_pair(c, T_SOCK_STREAM, fds);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T31 flush 前建管道");
+    u_get(T_DATA_OFF, pf, 8u);
+    /* 管道两端都当控制消息发出去：钉住的是 readers+writers 各一份 */
+    t31_cmsg(T31_CTL, 20u, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+    u_put32(T31_CTL + 12u, (uint32)pf[0]);
+    u_put32(T31_CTL + 16u, (uint32)pf[1]);
+    memcpy(&g_user[T31_DAT], "f", 1u);
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_DAT), 1u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_CTL), 20u, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, 1, "T31 flush 前发 1 + 2fd（管道两端）");
+    /* 原用户 fd 先关掉：此时管道的计数只剩控制消息钉的那两份 */
+    (void)call(c, T_NR_CLOSE, (unsigned long)pf[0], 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_CLOSE, (unsigned long)pf[1], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T31 flush 前关掉管道原两端");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[1], 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T31 两端都关（队列里的 SCM 一并释放）");
+    /* 管道对象此时已随最后一个引用消失：原 fd 号作废，再读写按 -EBADF 回，
+     * 不会读回一个「幽灵管道」。 */
+    (void)call(c, T_NR_WRITE, (unsigned long)pf[1], u_ptr(T31_DAT), 2UL, 0UL);
+    ck_ret(c, -T_EBADF, "T31 flush 后原管道写端已作废 -EBADF");
+    (void)call(c, T_NR_READ, (unsigned long)pf[0], u_ptr(T31_RDAT), 16UL, 0UL);
+    ck_ret(c, -T_EBADF, "T31 flush 后原管道读端已作废 -EBADF");
+
+    /* ---- ⑩ recvmsg 带 msg_name：AF_UNIX 匿名对回 family=AF_UNIX、addrlen=2 ---- */
+    fresh(c);
+    t31_pair(c, T_SOCK_STREAM, fds);
+    memcpy(&g_user[T31_DAT], "n", 1u);
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_DAT), 1u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, 0u, 0u, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, 1, "T31 name 用例前发 1 字节");
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_RDAT), 16u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, 0u, 0u, 0u);
+    u_put32(T31_MSG + 0u, (uint32)u_ptr(T31_NAME));
+    u_put32(T31_MSG + 4u, 8u);
+    (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, 1, "T31 recvmsg 带 msg_name 收 1 字节");
+    ck_u((unsigned long)u_get32(T31_NAME), (unsigned long)T_AF_UNIX, "T31 源地址 family=AF_UNIX");
+    ck_u((unsigned long)u_get32(T31_MSG + 4u), 2UL, "T31 源地址长度回写 2");
+
+    /* ---- ⑪ DGRAM 上带 SCM 的整条报文：整条消耗、fd 一次交付 ---- */
+    fresh(c);
+    t31_pair(c, T_SOCK_DGRAM, fds);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    u_get(T_DATA_OFF, pf, 8u);
+    t31_cmsg(T31_CTL, 16u, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+    u_put32(T31_CTL + 12u, (uint32)pf[0]);
+    memcpy(&g_user[T31_DAT], "dgram", 5u);
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_DAT), 5u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_CTL), 16u, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, 5, "T31 DGRAM SCM 发 5 + 1fd");
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_RDAT), 16u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_RCTL), 16u, 0u);
+    (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, 5, "T31 DGRAM 收整条 5 + 1fd");
+    ck_u((unsigned long)u_get32(T31_RCTL + 0u), 16u, "T31 DGRAM cmsg_len == CMSG_LEN(4)");
+    newfd = (int32)u_get32(T31_RCTL + 12u);
+    ck(newfd >= 3, "T31 DGRAM 交付的 fd 有效");
+    (void)call(c, T_NR_CLOSE, (unsigned long)newfd, 0UL, 0UL, 0UL);
+
+    /* ---- ⑫ STREAM 上带 SCM 的部分读：首段就把 fd 交出来，尾段不再重复交 ---- */
+    fresh(c);
+    t31_pair(c, T_SOCK_STREAM, fds);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    u_get(T_DATA_OFF, pf, 8u);
+    t31_cmsg(T31_CTL, 16u, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+    u_put32(T31_CTL + 12u, (uint32)pf[0]);
+    memcpy(&g_user[T31_DAT], "abcdefgh", 8u);
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_DAT), 8u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_CTL), 16u, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, 8, "T31 部分读前发 8 + 1fd");
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_RDAT), 4u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_RCTL), 16u, 0u);
+    (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, 4, "T31 部分读首段 4 字节");
+    ck_u((unsigned long)u_get32(T31_RCTL + 0u), 16u, "T31 部分读首段就交 fd（cmsg_len=16）");
+    newfd = (int32)u_get32(T31_RCTL + 12u);
+    (void)call(c, T_NR_CLOSE, (unsigned long)newfd, 0UL, 0UL, 0UL);
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_RDAT), 16u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_RCTL), 16u, 0u);
+    u_put32(T31_RCTL + 0u, 0u);
+    (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T31_MSG), 0UL, 0UL);
+    ck_ret(c, 4, "T31 部分读尾段 4 字节");
+    ck_u((unsigned long)u_get32(T31_RCTL + 0u), 0UL, "T31 尾段不再重复交 fd");
+
+    /* 9.4 SCM_RIGHTS 传 io_uring 对象 fd（引用走 LX_FD_URING 那条分支） */
+    fresh(c);
+    t31_pair(c, T_SOCK_STREAM, fds);
+    memset(&g_user[T19_P_OFF], 0, 128u);
+    (void)call(c, T_NR_IO_URING_SETUP, 8UL, u_ptr(T19_P_OFF), 0UL, 0UL);
+    ck((int32)c->ret >= 3, "T31 SCM 前建 io_uring");
+    {
+        int32 urfd = (int32)c->ret;
+
+        t31_cmsg(T31_CTL, 16u, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+        u_put32(T31_CTL + 12u, (uint32)urfd);
+        memcpy(&g_user[T31_DAT], "u", 1u);
+        t31_iov1(T31_IOV, (uint32)u_ptr(T31_DAT), 1u);
+        t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_CTL), 16u, 0u);
+        (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T31_MSG), 0UL, 0UL);
+        ck_ret(c, 1, "T31 SCM 传 io_uring fd 发 1 + 1fd");
+        t31_iov1(T31_IOV, (uint32)u_ptr(T31_RDAT), 16u);
+        t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_RCTL), 16u, 0u);
+        (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T31_MSG), 0UL, 0UL);
+        ck_ret(c, 1, "T31 收 io_uring fd 1 + 1fd");
+        newfd = (int32)u_get32(T31_RCTL + 12u);
+        ck(newfd >= 3, "T31 收到的 io_uring fd 号有效(>=3)");
+        (void)call(c, T_NR_CLOSE, (unsigned long)newfd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T31 关掉收到的 io_uring fd");
+        (void)call(c, T_NR_CLOSE, (unsigned long)urfd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T31 关掉原 io_uring fd");
+    }
+
+#endif /* ARKRTOS_USE_LINUX_SOCKET */
+
+    /* ---- ⑧ fanotify_init / fanotify_mark 判序（默认档也真跑） ---- */
+    fresh(c);
+    /* init：带任一 admin 位 → EPERM */
+    (void)call(c, T30_NR_FANOTIFY_INIT, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T31 fanotify_init(flags=0) -EPERM");
+    (void)call(c, T30_NR_FANOTIFY_INIT, 0x4UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T31 fanotify_init(CLASS_CONTENT) -EPERM");
+    (void)call(c, T30_NR_FANOTIFY_INIT, 0x10UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T31 fanotify_init(UNLIMITED_QUEUE) -EPERM");
+    (void)call(c, T30_NR_FANOTIFY_INIT, 0x400UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T31 fanotify_init(DIR_FID 单独) -EPERM");
+    (void)call(c, T30_NR_FANOTIFY_INIT, 0x400UL | 0x800UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T31 fanotify_init(DIR_FID+NAME) -ENOSYS(能走判序、无事件源)");
+    (void)call(c, T30_NR_FANOTIFY_INIT, 0x200UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T31 fanotify_init(REPORT_FID) -ENOSYS");
+
+    /* mark：逐条判序 */
+    (void)call(c, T30_NR_FANOTIFY_MARK, 0UL, 0x1UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T31 fanotify_mark(ADD,mask=0) -EINVAL");
+    (void)call(c, T30_NR_FANOTIFY_MARK, 0UL, 0x2UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T31 fanotify_mark(REMOVE,mask=0) -EINVAL");
+    (void)call(c, T30_NR_FANOTIFY_MARK, 0UL, 0x800UL, 0x1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T31 fanotify_mark(flags 超 0x7FF) -EINVAL");
+    (void)call(c, T30_NR_FANOTIFY_MARK, 0UL, 0x110UL, 0x1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T31 fanotify_mark(MOUNT|FILESYSTEM 冲突) -EINVAL");
+    (void)call(c, T30_NR_FANOTIFY_MARK, 0UL, 0x4UL, 0x1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T31 fanotify_mark(cmd 缺失) -EINVAL");
+    (void)call(c, T30_NR_FANOTIFY_MARK, 0UL, 0x80UL | 0x20UL, 0x0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T31 fanotify_mark(FLUSH 带多余位) -EINVAL");
+    (void)call(c, T30_NR_FANOTIFY_MARK, 0UL, 0x1UL, 0x800000UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T31 fanotify_mark(mask 越 VALID_MASK) -EINVAL");
+    (void)call(c, T30_NR_FANOTIFY_MARK, 0UL, 0x1UL | 0x400UL | 0x20UL, 0x1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T31 fanotify_mark(IGNORE+IGNORED_MASK 冲突) -EINVAL");
+    (void)call(c, T30_NR_FANOTIFY_MARK, 0UL, 0x1UL, 0x1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T31 fanotify_mark(fd=0 合法但非 fanotify) -EINVAL");
+    (void)call(c, T30_NR_FANOTIFY_MARK, 99UL, 0x1UL, 0x1UL, 0UL);
+    ck_ret(c, -T_EBADF, "T31 fanotify_mark(坏 fd) -EBADF");
+    (void)call(c, T30_NR_FANOTIFY_MARK, (unsigned long)(-1L), 0x1UL, 0x1UL, 0UL);
+    ck_ret(c, -T_EBADF, "T31 fanotify_mark(fd=-1) -EBADF");
+    /* 合法但不是 fanotify fd（管道）→ EINVAL */
+    fresh(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T31 fanotify_mark 前建管道");
+    u_get(T_DATA_OFF, pf, 8u);
+    (void)call(c, T30_NR_FANOTIFY_MARK, (unsigned long)pf[0], 0x1UL, 0x1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T31 fanotify_mark(管道 fd) -EINVAL");
+}
 
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
@@ -26079,6 +26656,7 @@ int main(void)
     t_t28(&c);
     t_t29(&c);
     t_t30(&c);
+    t_t31(&c);
 #endif
     t_compat_t2d(&c);
     t_flock(&c);
