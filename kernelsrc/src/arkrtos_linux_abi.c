@@ -1073,6 +1073,7 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_FD_BPF_PROG              (17u)   /* T25：bpf 程序对象 fd */
 #define LX_FD_SECMEM                (18u)   /* T26：memfd_secret 对象 fd */
 #define LX_FD_PERF                  (19u)   /* T28：perf_event 对象 fd */
+#define LX_FD_LANDLOCK              (20u)   /* T29：landlock 规则集对象 fd */
 /* socketpair 的地址族：只做本机域，与套接字档无关，永远可用。 */
 #define LX_AF_UNIX                  (1)
 /* socketpair 也用到 type/flags 这几个常量；套接字档关掉时它们不在 LX_AF_INET
@@ -1133,6 +1134,20 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_SECMEM_BYTES             (4096u)
 /* T28：perf_event 对象池（同时最多 2 个 perf fd，同一条 .bss 取舍：宁可 -ENFILE 不铺大） */
 #define LX_PERF_MAX                 (2u)
+/* T29：landlock 三号（444/445/446）。受限真实现：只做 PATH_BENEATH 规则里
+ * READ_FILE/WRITE_FILE 两个 access 位对 Linux ABI open 入口（lx_open_core）的
+ * 拦截。规则集对象池与每进程层列表分开：对象可被 fd 与已 restrict 的进程共同
+ * 引用，层只追加不撤销（Linux 同义）。 */
+#define LX_LL_MAX                   (2u)   /* 同时存在的 ruleset 对象上限 */
+#define LX_LL_RULE_MAX              (4u)   /* 每个 ruleset 最多几条 path-beneath 规则 */
+#define LX_LL_LAYER_MAX             (3u)   /* 每进程最多叠几层 */
+#define LX_LL_ABI_VERSION           (1u)   /* 只兑现 v1 的 READ_FILE/WRITE_FILE 面 */
+#define LX_LL_FLAG_CREATE_VERSION   (1u)   /* create_ruleset 的 VERSION 查询旗标 */
+#define LX_LL_RULE_PATH_BENEATH     (1u)   /* struct landlock_path_beneath_attr（12B packed） */
+#define LX_LL_FS_WRITE_FILE         (1u << 1)
+#define LX_LL_FS_READ_FILE          (1u << 2)
+#define LX_LL_FS_SUPPORTED        (LX_LL_FS_WRITE_FILE | LX_LL_FS_READ_FILE)
+
 #define LX_PIDFD_MAX                (2u)
 /* socketpair 对象池：每个占两条管道（ab/ba），上限 4 对。 */
 #define LX_SP_MAX                   (4u)
@@ -1970,6 +1985,11 @@ typedef struct
     uint8          sec_n;
     uint16         sec_len[LX_SEC_MAX_FILTER];
     uint32         sec_off[LX_SEC_MAX_FILTER];
+    /* T29：landlock。ll_idx 每格是 s_ll[] 的槽号；restrict_self 只追加、不撤销。
+     * fork 继承；exec 保留（execve 不调 lx_proc_zero）。 */
+    uint8          ll_n;
+    uint8          ll_idx[LX_LL_LAYER_MAX];
+
     lx_ptimer_t    timer[LX_PTIMER_MAX];
 } lx_proc_t;
 
@@ -2169,6 +2189,24 @@ static lx_secmem_t s_secmem[LX_SECMEM_MAX];
 static lx_pidfd_t s_pidfd[LX_PIDFD_MAX];
 static lx_perf_t  s_perf[LX_PERF_MAX];
 static uint32     s_perf_seq;
+
+/* T29：landlock 规则集。每条 path-beneath 规则存一个归一化绝对目录串与允许位；
+ * handled 是 create 时声明的『本层管哪些 access 位』，allowed 必须是 handled 子集。 */
+typedef struct
+{
+    char   dir[LX_PATH_MAX];
+    uint32 allowed;
+} lx_ll_rule_t;
+typedef struct
+{
+    uint8        used;
+    uint8        refs;
+    uint8        n_rules;
+    uint32       handled;
+    lx_ll_rule_t rules[LX_LL_RULE_MAX];
+} lx_ll_ruleset_t;
+static lx_ll_ruleset_t s_ll[LX_LL_MAX];
+
 static lx_xattr_t s_xattr[LX_XATTR_MAX];
 
 /* ---- T19：io_uring 对象（425/426/427）----
@@ -2379,6 +2417,7 @@ static void lx_obj_inc(uint8 kind, uint8 idx)
     case LX_FD_BPF_PROG: if((idx < LX_BPF_PROG_MAX) && (s_bpf_prog[idx].used != 0u)) { s_bpf_prog[idx].refs++; } return;
     case LX_FD_SECMEM: if((idx < LX_SECMEM_MAX) && (s_secmem[idx].used != 0u)) { s_secmem[idx].refs++; } return;
     case LX_FD_PERF: if((idx < LX_PERF_MAX) && (s_perf[idx].used != 0u)) { s_perf[idx].refs++; } return;
+    case LX_FD_LANDLOCK: if((idx < LX_LL_MAX) && (s_ll[idx].used != 0u)) { s_ll[idx].refs++; } return;
     default: return;
     }
 }
@@ -2515,6 +2554,17 @@ static void lx_obj_dec(uint8 kind, uint8 idx)
             if(s_perf[idx].refs == 0u)
             {
                 s_perf[idx].used = 0u;
+            }
+        }
+        return;
+    case LX_FD_LANDLOCK:
+        if((idx < LX_LL_MAX) && (s_ll[idx].used != 0u) && (s_ll[idx].refs > 0u))
+        {
+            s_ll[idx].refs--;
+            if(s_ll[idx].refs == 0u)
+            {
+                s_ll[idx].used    = 0u;
+                s_ll[idx].n_rules = 0u;
             }
         }
         return;
@@ -3087,6 +3137,14 @@ static void lx_proc_zero(uint32 slot)
     /* T24：seccomp 状态随槽复用清零；指令池在全量 reset 里整块回收。 */
     s_proc[slot].sec_mode = LX_SEC_MODE_OFF;
     s_proc[slot].sec_n    = 0u;
+    /* T29：landlock 层列表随槽复用清零，并把层持有的 ruleset 引用还回去
+     * （fd 表那一份引用已在上面的 fd 循环里按对象类 fd 归还）。 */
+    for(i = 0u; i < (uint32)s_proc[slot].ll_n; i++)
+    {
+        lx_obj_dec((uint8)LX_FD_LANDLOCK, s_proc[slot].ll_idx[i]);
+    }
+    s_proc[slot].ll_n = 0u;
+
     for(i = 0u; i < (uint32)LX_PTIMER_MAX; i++)
     {
         s_proc[slot].timer[i].used    = 0u;
@@ -7799,6 +7857,9 @@ static int32 lx_rt_sigreturn(void *p_ctx)
 static int32 lx_dirfd_check(int32 dirfd, char *path, uint32 cap);
 
 /* 打开一个**已经解析成绝对路径**的名字。openat / openat2 共用这一段。 */
+/* T29：landlock 执法函数定义在文件后段，open 入口在前段，这里前向声明。 */
+static int32 lx_ll_check(const char *path, uint32 need);
+
 static int32 lx_open_core(char *path, uint32 flags)
 {
     uint32 size  = 0u;
@@ -7848,6 +7909,32 @@ static int32 lx_open_core(char *path, uint32 flags)
            ((flags & LX_O_TRUNC) != 0u))
         {
             return -LX_EROFS;
+        }
+    }
+
+    /* T29：landlock 执法点 —— 只对文件 open 求 READ_FILE/WRITE_FILE 请求权；
+     * 目录 open 在本层只可能是只读遍历，不映射到文件 access 位，不拦截。 */
+    if(isdir == 0u)
+    {
+        uint32 need = 0u;
+        uint32 accm = flags & (uint32)LX_O_ACCMODE;
+        int32  lret;
+
+        if((accm == (uint32)LX_O_RDONLY) || (accm == (uint32)LX_O_RDWR))
+        {
+            need |= (uint32)LX_LL_FS_READ_FILE;
+        }
+        if((accm == (uint32)LX_O_WRONLY) || (accm == (uint32)LX_O_RDWR))
+        {
+            need |= (uint32)LX_LL_FS_WRITE_FILE;
+        }
+        if(need != 0u)
+        {
+            lret = lx_ll_check(path, need);
+            if(lret != 0)
+            {
+                return lret;
+            }
         }
     }
 
@@ -9288,6 +9375,17 @@ static void lx_proc_fork_child(uint32 slot, int32 child, int32 parent)
             s_proc[slot].sec_off[i] = s_proc[(uint32)pslot].sec_off[i];
             s_proc[slot].sec_len[i] = s_proc[(uint32)pslot].sec_len[i];
         }
+        /* T29：landlock 层列表随 fork 继承（子进程不能靠 fork 洗掉限制）。
+         * 每继承一层就给该 ruleset 加一个引用。 */
+        s_proc[slot].ll_n = s_proc[(uint32)pslot].ll_n;
+        for(i = 0u; i < (uint32)LX_LL_LAYER_MAX; i++)
+        {
+            s_proc[slot].ll_idx[i] = s_proc[(uint32)pslot].ll_idx[i];
+        }
+        for(i = 0u; i < (uint32)s_proc[slot].ll_n; i++)
+        {
+            lx_obj_inc((uint8)LX_FD_LANDLOCK, s_proc[slot].ll_idx[i]);
+        }
         for(i = 0u; i < LX_MAX_FD; i++)
         {
             s_proc[slot].fd[i] = s_proc[(uint32)pslot].fd[i];
@@ -9662,6 +9760,11 @@ static int32 lx_dup2(void *p_ctx)
  * 这两个前向声明让 lx_read_body / lx_ioctl 能先调它们。 */
 static int32 lx_perf_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want);
 static int32 lx_perf_ioctl(int32 idx, uint32 cmd, unsigned long arg);
+
+/* T29：landlock 的 open 执法点在 lx_open_core（文件前段），实现在文件后段，
+ * 这里前向声明。 */
+static int32 lx_ll_check(const char *path, uint32 need);
+
 
 static int32 lx_ioctl(void *p_ctx)
 {
@@ -21714,6 +21817,298 @@ static int32 lx_perf_ioctl(int32 idx, uint32 cmd, unsigned long arg)
     }
 }
 
+static uint8 lx_ll_streq(const char *a, const char *b)
+{
+    uint32 k = 0u;
+
+    while((a[k] != 0) && (b[k] != 0))
+    {
+        if(a[k] != b[k])
+        {
+            return 0u;
+        }
+        k++;
+    }
+    return ((a[k] == 0) && (b[k] == 0)) ? 1u : 0u;
+}
+
+/* dir 是否覆盖 path：相等，或 path 以 dir + '/' 开头（前缀必须断在分隔符上，
+ * 于是 /a 不会盖住 /ab；d == "/" 覆盖一切）。 */
+static uint8 lx_ll_covered(const char *dir, const char *path)
+{
+    uint32 k = 0u;
+
+    if((dir[0] == '/') && (dir[1] == 0))
+    {
+        return 1u;
+    }
+    while(dir[k] != 0)
+    {
+        if(path[k] != dir[k])
+        {
+            return 0u;
+        }
+        k++;
+    }
+    if((path[k] == 0) || (path[k] == '/'))
+    {
+        return 1u;
+    }
+    return 0u;
+}
+
+/* 执法：对每个活动层，若 handled 命中请求权、且没有任何一条 path-beneath 规则
+ * 覆盖该路径并含该位，则拒绝（-EACCES）。无活动层 → 0，零成本放行。 */
+static int32 lx_ll_check(const char *path, uint32 need)
+{
+    lx_proc_t *pr = lx_proc_curp();
+    uint8      n  = pr->ll_n;
+    uint8      li;
+
+    if((n == 0u) || (need == 0u))
+    {
+        return 0;
+    }
+    for(li = 0u; li < n; li++)
+    {
+        uint8  oi = pr->ll_idx[li];
+        uint32 hit;
+        uint32 granted = 0u;
+        uint8  r;
+
+        if((oi >= (uint8)LX_LL_MAX) || (s_ll[oi].used == 0u))
+        {
+            continue;
+        }
+        hit = need & s_ll[oi].handled;
+        if(hit == 0u)
+        {
+            continue;
+        }
+        for(r = 0u; r < s_ll[oi].n_rules; r++)
+        {
+            if(lx_ll_covered(s_ll[oi].rules[r].dir, path) != 0u)
+            {
+                granted |= s_ll[oi].rules[r].allowed;
+            }
+        }
+        if((hit & ~granted) != 0u)
+        {
+            return -LX_EACCES;
+        }
+    }
+    return 0;
+}
+
+/* landlock_create_ruleset(444)。VERSION 查询回 ABI 版本号；正常创建解析 u64
+ * handled_access_fs（只认 READ_FILE/WRITE_FILE 两位），建对象装 fd。 */
+static int32 lx_landlock_create_ruleset(void *p_ctx)
+{
+    unsigned long attr  = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32        size  = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32        flags = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    uint8         buf[64];
+    uint32        k;
+    uint32        handled;
+    int32         oi;
+    int32         fd;
+
+    if((flags & ~(uint32)LX_LL_FLAG_CREATE_VERSION) != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    if((flags & (uint32)LX_LL_FLAG_CREATE_VERSION) != 0u)
+    {
+        /* 版本查询：attr 必须为空、size 必须 0，否则 EINVAL。返回正版本号。 */
+        if((attr != 0ul) || (size != 0u))
+        {
+            return -LX_EINVAL;
+        }
+        return (int32)LX_LL_ABI_VERSION;
+    }
+    if((attr == 0ul) || (size < 8u))
+    {
+        return -LX_EINVAL;
+    }
+    if(size > 64u)
+    {
+        return -LX_E2BIG;       /* 结构比我们认的长太多，不静默截断 */
+    }
+    if(arkrtos_copy_from_user(buf, (const void *)attr, size) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    handled = (uint32)buf[0] | ((uint32)buf[1] << 8) |
+              ((uint32)buf[2] << 16) | ((uint32)buf[3] << 24);
+    /* size > 8：尾部（我们解析不到的字段）必须全 0，否则 E2BIG（不静默丢位）。 */
+    for(k = 8u; k < size; k++)
+    {
+        if(buf[k] != 0u)
+        {
+            return -LX_E2BIG;
+        }
+    }
+    if(handled == 0u)
+    {
+        return -LX_EINVAL;
+    }
+    if((handled & ~(uint32)LX_LL_FS_SUPPORTED) != 0u)
+    {
+        return -LX_EINVAL;      /* 含本层不支持的 access 位：不假装支持 */
+    }
+    for(oi = 0; oi < (int32)LX_LL_MAX; oi++)
+    {
+        if(s_ll[oi].used == 0u)
+        {
+            break;
+        }
+    }
+    if(oi >= (int32)LX_LL_MAX)
+    {
+        return -LX_ENFILE;
+    }
+    for(k = 0u; k < (uint32)sizeof(s_ll[oi]); k++)
+    {
+        ((uint8 *)&s_ll[oi])[k] = 0u;
+    }
+    s_ll[oi].used    = 1u;
+    s_ll[oi].refs    = 1u;
+    s_ll[oi].handled = handled;
+    fd = lx_fd_install((uint8)LX_FD_LANDLOCK, (uint8)oi, 0u);
+    if(fd < 0)
+    {
+        s_ll[oi].used = 0u;
+        return fd;
+    }
+    s_fd[fd - 3].path[0] = 0;
+    return fd;
+}
+
+/* landlock_add_rule(445)。只认 PATH_BENEATH(1)；结构 12B packed：
+ * u64 allowed_access + s32 parent_fd。allowed 须为 handled 子集；parent_fd 须
+ * 是打开的目录 fd。同一目录已有规则 → allowed 按位或合并。 */
+static int32 lx_landlock_add_rule(void *p_ctx)
+{
+    int32         fd        = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32        rule_type = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    unsigned long attr      = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    uint32        flags     = (uint32)ARKRTOS_SVC_ARG(p_ctx, 3u);
+    uint8         buf[12];
+    uint32        allowed;
+    uint32        hi;
+    int32         pfd;
+    int32         idx;
+    int32         pidx;
+    uint8         oi;
+    uint8         r;
+
+    if(flags != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    idx = lx_fd_find(fd);
+    if((idx < 0) || (s_fd[idx].kind != (uint8)LX_FD_LANDLOCK))
+    {
+        return -LX_EBADF;
+    }
+    if(rule_type != (uint32)LX_LL_RULE_PATH_BENEATH)
+    {
+        return -LX_EINVAL;      /* NET_PORT 等一律不认，不静默忽略 */
+    }
+    if(attr == 0ul)
+    {
+        return -LX_EINVAL;
+    }
+    if(arkrtos_copy_from_user(buf, (const void *)attr, 12u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    allowed = (uint32)buf[0] | ((uint32)buf[1] << 8) |
+              ((uint32)buf[2] << 16) | ((uint32)buf[3] << 24);
+    hi = (uint32)buf[4] | ((uint32)buf[5] << 8) |
+         ((uint32)buf[6] << 16) | ((uint32)buf[7] << 24);
+    if(hi != 0u)
+    {
+        return -LX_EINVAL;      /* u64 高 32 位有值：超出我们能表达的 access 面 */
+    }
+    pfd = (int32)((uint32)buf[8] | ((uint32)buf[9] << 8) |
+                  ((uint32)buf[10] << 16) | ((uint32)buf[11] << 24));
+    oi = s_fd[idx].pipe;
+    if((oi >= (uint8)LX_LL_MAX) || (s_ll[oi].used == 0u))
+    {
+        return -LX_EBADF;
+    }
+    if(allowed == 0u)
+    {
+        return -LX_EINVAL;
+    }
+    if((allowed & ~s_ll[oi].handled) != 0u)
+    {
+        return -LX_EINVAL;      /* allowed 必须是 handled 子集 */
+    }
+    pidx = lx_fd_find(pfd);
+    if(pidx < 0)
+    {
+        return -LX_EBADF;
+    }
+    if(s_fd[pidx].kind != (uint8)LX_FD_DIR)
+    {
+        return -LX_ENOTDIR;     /* parent_fd 必须是目录 */
+    }
+    for(r = 0u; r < s_ll[oi].n_rules; r++)
+    {
+        if(lx_ll_streq(s_ll[oi].rules[r].dir, s_fd[pidx].path) != 0u)
+        {
+            s_ll[oi].rules[r].allowed |= allowed;   /* 同目录合并，不重复占槽 */
+            return 0;
+        }
+    }
+    if(s_ll[oi].n_rules >= (uint8)LX_LL_RULE_MAX)
+    {
+        return -LX_ENOMEM;
+    }
+    lx_copy_str(s_ll[oi].rules[s_ll[oi].n_rules].dir,
+                (uint32)sizeof(s_ll[oi].rules[0].dir), s_fd[pidx].path);
+    s_ll[oi].rules[s_ll[oi].n_rules].allowed = allowed;
+    s_ll[oi].n_rules++;
+    return 0;
+}
+
+/* landlock_restrict_self(446)。no_new_privs 前置在本层恒满足（PR_GET_NO_NEW_PRIVS
+ * 恒 1，见 lx_prctl）；把该 ruleset 快照进当前进程的层列表（refs++），只追加不撤销。 */
+static int32 lx_landlock_restrict_self(void *p_ctx)
+{
+    int32      fd    = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32     flags = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    int32      idx;
+    uint8      oi;
+    lx_proc_t *pr;
+
+    if(flags != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    idx = lx_fd_find(fd);
+    if((idx < 0) || (s_fd[idx].kind != (uint8)LX_FD_LANDLOCK))
+    {
+        return -LX_EBADF;
+    }
+    oi = s_fd[idx].pipe;
+    if((oi >= (uint8)LX_LL_MAX) || (s_ll[oi].used == 0u))
+    {
+        return -LX_EBADF;
+    }
+    pr = lx_proc_curp();
+    if(pr->ll_n >= (uint8)LX_LL_LAYER_MAX)
+    {
+        return -LX_ENOMEM;
+    }
+    pr->ll_idx[pr->ll_n] = oi;
+    pr->ll_n++;
+    s_ll[oi].refs++;            /* 层持有引用：fd 关掉后限制仍在 */
+    return 0;
+}
+
 /* memfd_secret 的 mmap（只走 MAP_SHARED）。
  * 内核判则：MAP_PRIVATE -EINVAL；映射长度 > inode 长度 -EINVAL；
  * 偏移/长度非页对齐 -EINVAL。 */
@@ -24852,9 +25247,6 @@ static const lx_unsup_t s_lx_unsup[] =
     {  288u, -LX_ENOSYS },   /* pkey_mprotect */
     {  289u, -LX_ENOSYS },   /* pkey_alloc */
     {  290u, -LX_ENOSYS },   /* pkey_free */
-    {  444u, -LX_ENOSYS },   /* landlock_create_ruleset */
-    {  445u, -LX_ENOSYS },   /* landlock_add_rule */
-    {  446u, -LX_ENOSYS },   /* landlock_restrict_self */
 };
 
 /* 返回该号表态的 errno（负值）；0 = 这张表里没有它 —— 那才是真正的
@@ -27421,7 +27813,9 @@ static int32 lx_msgctl(void *p_ctx)
     }
     if(cmd == (uint32)LX_IPC_SET)
     {
-        uint8  raw[64];
+        /* LP64 下第二次拷贝是 perm + tw*3 + w*3 = 88B，qb 落在 raw+80：
+         * 64B 缓冲会越界（-Warray-bounds 抓到），这里放到 128B。 */
+        uint8  raw[128];
         uint32 w    = lx_mq_longw();
         uint32 perm = lx_sysv_perm_bytes();
         uint32 tw   = lx_sysv_time_bytes();
@@ -32417,6 +32811,15 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
     case LX_SYS_PERF_EVENT_OPEN:
         rc = lx_perf_event_open(p_svc_ctx);
         break;
+    case LX_SYS_LANDLOCK_CREATE_RULESET:
+        rc = lx_landlock_create_ruleset(p_svc_ctx);
+        break;
+    case LX_SYS_LANDLOCK_ADD_RULE:
+        rc = lx_landlock_add_rule(p_svc_ctx);
+        break;
+    case LX_SYS_LANDLOCK_RESTRICT_SELF:
+        rc = lx_landlock_restrict_self(p_svc_ctx);
+        break;
     case LX_SYS_PIDFD_OPEN:
         rc = lx_pidfd_open(p_svc_ctx);
         break;
@@ -33120,6 +33523,19 @@ void arkrtos_linux_abi_reset(void)
         }
     }
     s_perf_seq = 0u;
+
+    /* T29：landlock 规则集池随镜像作废。fd 表与层列表都已由 lx_proc_zero 清掉，
+     * 对象池的 used/refs/n_rules 还挂着，不清会让下一个程序撞 -ENFILE。 */
+    for(i = 0u; i < (uint32)LX_LL_MAX; i++)
+    {
+        uint32 k;
+
+        for(k = 0u; k < (uint32)sizeof(s_ll[i]); k++)
+        {
+            ((uint8 *)&s_ll[i])[k] = 0u;
+        }
+    }
+
 
     /* aio 上下文是「不挂在 fd 上」的另一种对象池：换镜像时连 cookie 一起
      * 作废（上一个程序的 aio_context_t 在新程序里只是一个无效数字，留着槽位

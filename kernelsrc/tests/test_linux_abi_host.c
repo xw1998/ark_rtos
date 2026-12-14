@@ -25495,6 +25495,399 @@ static void t_t19(t_ctx *c)
 
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
+#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+/* ================================================== T29：landlock(444/445/446)
+ * 受限真实现：只拦 lx_open_core 的文件 open 入口、只认 READ_FILE/WRITE_FILE 两位、
+ * 只认 PATH_BENEATH 规则、ABI 版本=1。判据见
+ * docs/Linux二进制100%兼容-T29-landlock-选型与判据.md §2（C1-C14）与 §2.2（B1-B6）。 */
+#define T_NR_LANDLOCK_CREATE_RULESET (444u)
+#define T_NR_LANDLOCK_ADD_RULE       (445u)
+#define T_NR_LANDLOCK_RESTRICT_SELF  (446u)
+
+#define T29_ATTR_OFF   (0x5200u)
+#define T29_RULE_OFF   (0x5300u)
+#define T29_PATH_OFF   (0x5400u)
+
+#define T29_FS_EXECUTE (1ull << 0)
+#define T29_FS_WRITE   (1ull << 1)
+#define T29_FS_READ    (1ull << 2)
+#define T29_RULE_PATH_BENEATH (1u)
+#define T29_RULE_NET_PORT     (2u)
+#define T29_CREATE_VERSION    (1u)
+
+/* 摆一份 landlock_ruleset_attr（只写头部那个 u64 handled_access_fs，其余置 0）。 */
+static void t29_attr(unsigned long long handled, uint32 size)
+{
+    uint32 k;
+
+    for(k = 0u; k < 128u; k++)
+    {
+        g_user[T29_ATTR_OFF + k] = 0u;
+    }
+    if(size >= 8u)
+    {
+        u_put64(T29_ATTR_OFF, handled);
+    }
+}
+
+/* 摆一份 landlock_path_beneath_attr（12B packed：u64 allowed + s32 parent_fd）。 */
+static void t29_rule_attr(unsigned long long allowed, int32 parent_fd)
+{
+    uint32 k;
+
+    for(k = 0u; k < 16u; k++)
+    {
+        g_user[T29_RULE_OFF + k] = 0u;
+    }
+    u_put64(T29_RULE_OFF, allowed);
+    u_put32(T29_RULE_OFF + 8u, (uint32)parent_fd);
+}
+
+static int32 t29_create(t_ctx *c, unsigned long long handled, uint32 size)
+{
+    t29_attr(handled, size);
+    (void)call(c, T_NR_LANDLOCK_CREATE_RULESET, u_ptr(T29_ATTR_OFF),
+               (unsigned long)size, 0UL, 0UL);
+    return (int32)c->ret;
+}
+
+static int32 t29_add(t_ctx *c, int32 fd, uint32 rule_type,
+                     unsigned long long allowed, int32 parent_fd)
+{
+    t29_rule_attr(allowed, parent_fd);
+    (void)call(c, T_NR_LANDLOCK_ADD_RULE, (unsigned long)fd,
+               (unsigned long)rule_type, u_ptr(T29_RULE_OFF), 0UL);
+    return (int32)c->ret;
+}
+
+static int32 t29_restrict(t_ctx *c, int32 fd, uint32 flags)
+{
+    (void)call(c, T_NR_LANDLOCK_RESTRICT_SELF, (unsigned long)fd,
+               (unsigned long)flags, 0UL, 0UL);
+    return (int32)c->ret;
+}
+
+/* 在给定 stat 形态下打开一个路径：isdir!=0 摆目录，否则摆普通文件。 */
+static int32 t29_open(t_ctx *c, const char *path, uint32 isdir,
+                      unsigned long flags)
+{
+    g_stat_rc   = 0;
+    g_stat_size = 100u;
+    g_stat_mode = (isdir != 0u) ? (uint32)ARKRTOS_VFS_S_IFDIR : 0u;
+    u_put_str(T29_PATH_OFF, path);
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T29_PATH_OFF), flags, 0UL);
+    return (int32)c->ret;
+}
+
+static void t_t29(t_ctx *c)
+{
+    int32 rs;
+    int32 rs2;
+    int32 d1;
+    int32 d2;
+    int32 d3;
+    int32 d4;
+    int32 d5;
+    int32 f;
+
+    /* ================= C1：VERSION 查询与 attr/size 闸门 =============== */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+
+    /* flags 只认 CREATE_VERSION 一位 */
+    t29_attr(T29_FS_READ, 8u);
+    (void)call(c, T_NR_LANDLOCK_CREATE_RULESET, u_ptr(T29_ATTR_OFF), 8UL, 2UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T29: create flags=2 -> -EINVAL");
+
+    /* VERSION 查询：attr 必须为空、size 必须 0，返回 ABI 版本 1 */
+    (void)call(c, T_NR_LANDLOCK_CREATE_RULESET, 0UL, 0UL,
+               (unsigned long)T29_CREATE_VERSION, 0UL);
+    ck_ret(c, 1, "T29: VERSION 查询 -> 1");
+    (void)call(c, T_NR_LANDLOCK_CREATE_RULESET, u_ptr(T29_ATTR_OFF), 0UL,
+               (unsigned long)T29_CREATE_VERSION, 0UL);
+    ck_ret(c, -T_EINVAL, "T29: VERSION 查询带 attr -> -EINVAL");
+
+    /* attr 空 / size 太小 / size 太大 / attr 读不到 */
+    (void)call(c, T_NR_LANDLOCK_CREATE_RULESET, 0UL, 8UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T29: create attr=NULL -> -EINVAL");
+    (void)call(c, T_NR_LANDLOCK_CREATE_RULESET, u_ptr(T29_ATTR_OFF), 4UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T29: create size=4 -> -EINVAL");
+    (void)call(c, T_NR_LANDLOCK_CREATE_RULESET, u_ptr(T29_ATTR_OFF), 65UL, 0UL, 0UL);
+    ck_ret(c, -T_E2BIG, "T29: create size=65 -> -E2BIG");
+    (void)call(c, T_NR_LANDLOCK_CREATE_RULESET, 0x100UL, 8UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T29: create attr 越窗 -> -EFAULT");
+
+    /* handled=0 / 含本层不支持的位 / size>8 尾部非 0 */
+    (void)t29_create(c, 0ull, 8u);
+    ck_ret(c, -T_EINVAL, "T29: handled=0 -> -EINVAL");
+    (void)t29_create(c, T29_FS_EXECUTE | T29_FS_READ, 8u);
+    ck_ret(c, -T_EINVAL, "T29: handled 含未支持位 -> -EINVAL");
+    t29_attr(T29_FS_READ, 16u);
+    g_user[T29_ATTR_OFF + 8u] = 1u;
+    (void)call(c, T_NR_LANDLOCK_CREATE_RULESET, u_ptr(T29_ATTR_OFF), 16UL, 0UL, 0UL);
+    ck_ret(c, -T_E2BIG, "T29: size=16 尾部非 0 -> -E2BIG");
+
+    /* 合法 create（尾部全 0 的长结构也接受）；池满 -ENFILE；关掉可复用 */
+    rs = t29_create(c, T29_FS_READ | T29_FS_WRITE, 16u);
+    ck(rs >= 3, "T29: create(16B) -> fd");
+    rs2 = t29_create(c, T29_FS_READ, 8u);
+    ck((rs2 >= 3) && (rs2 != rs), "T29: 第二个 ruleset -> 另一个 fd");
+    (void)t29_create(c, T29_FS_READ, 8u);
+    ck_ret(c, -T_ENFILE, "T29: 第三个 ruleset -> -ENFILE（对象池满）");
+    (void)call(c, T_NR_CLOSE, (unsigned long)rs2, 0UL, 0UL, 0UL);
+    rs2 = t29_create(c, T29_FS_READ, 8u);
+    ck(rs2 >= 3, "T29: 关掉后重建 -> fd");
+    (void)call(c, T_NR_CLOSE, (unsigned long)rs, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_CLOSE, (unsigned long)rs2, 0UL, 0UL, 0UL);
+
+    /* ================= C2：add_rule 的参数闸门 ======================== */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    rs  = t29_create(c, T29_FS_READ | T29_FS_WRITE, 8u);
+    rs2 = t29_create(c, T29_FS_READ, 8u);
+    ck((rs >= 3) && (rs2 >= 3), "T29: 两个 ruleset 就绪");
+    d1  = t29_open(c, "/r", 1u, 0UL);
+    ck(d1 >= 3, "T29: 打开目录 /r");
+    f   = t29_open(c, "/f", 0u, 0UL);
+    ck(f >= 3, "T29: 打开文件 /f");
+
+    /* flags 必须 0 */
+    t29_rule_attr(T29_FS_READ, d1);
+    (void)call(c, T_NR_LANDLOCK_ADD_RULE, (unsigned long)rs, 1UL,
+               u_ptr(T29_RULE_OFF), 1UL);
+    ck_ret(c, -T_EINVAL, "T29: add_rule flags=1 -> -EINVAL");
+    /* fd 必须是 landlock 对象 */
+    (void)t29_add(c, f, 1u, T29_FS_READ, d1);
+    ck_ret(c, -T_EBADF, "T29: add_rule 给文件 fd -> -EBADF");
+    (void)t29_add(c, 999, 1u, T29_FS_READ, d1);
+    ck_ret(c, -T_EBADF, "T29: add_rule 给无效 fd -> -EBADF");
+    /* 规则类型只认 PATH_BENEATH */
+    (void)t29_add(c, rs, T29_RULE_NET_PORT, T29_FS_READ, d1);
+    ck_ret(c, -T_EINVAL, "T29: NET_PORT -> -EINVAL");
+    /* attr 指针 */
+    (void)call(c, T_NR_LANDLOCK_ADD_RULE, (unsigned long)rs, 1UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T29: add_rule attr=NULL -> -EINVAL");
+    (void)call(c, T_NR_LANDLOCK_ADD_RULE, (unsigned long)rs, 1UL, 0x100UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T29: add_rule attr 越窗 -> -EFAULT");
+    /* u64 allowed 高 32 位非 0：超出本层表达面 */
+    t29_rule_attr(T29_FS_READ, d1);
+    g_user[T29_RULE_OFF + 4u] = 1u;
+    (void)call(c, T_NR_LANDLOCK_ADD_RULE, (unsigned long)rs, 1UL,
+               u_ptr(T29_RULE_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "T29: allowed 高 32 位非 0 -> -EINVAL");
+    /* allowed=0 / allowed 非 handled 子集 */
+    (void)t29_add(c, rs, 1u, 0ull, d1);
+    ck_ret(c, -T_EINVAL, "T29: allowed=0 -> -EINVAL");
+    (void)t29_add(c, rs2, 1u, T29_FS_WRITE, d1);
+    ck_ret(c, -T_EINVAL, "T29: allowed 非 handled 子集 -> -EINVAL");
+    /* parent_fd 不存在 / 不是目录 */
+    (void)t29_add(c, rs, 1u, T29_FS_READ, 999);
+    ck_ret(c, -T_EBADF, "T29: parent_fd 无效 -> -EBADF");
+    (void)t29_add(c, rs, 1u, T29_FS_READ, f);
+    ck_ret(c, -T_ENOTDIR, "T29: parent_fd 是文件 -> -ENOTDIR");
+    /* 合法：同一目录再来一次按位或合并，不重复占槽 */
+    (void)t29_add(c, rs, 1u, T29_FS_READ, d1);
+    ck_ret(c, 0, "T29: add_rule READ -> 0");
+    (void)t29_add(c, rs, 1u, T29_FS_WRITE, d1);
+    ck_ret(c, 0, "T29: 同目录 WRITE 合并 -> 0");
+    /* 规则表满：4 条后第 5 个目录 -ENOMEM */
+    (void)call(c, T_NR_CLOSE, (unsigned long)f, 0UL, 0UL, 0UL);
+    d2 = t29_open(c, "/r2", 1u, 0UL);
+    d3 = t29_open(c, "/r3", 1u, 0UL);
+    d4 = t29_open(c, "/r4", 1u, 0UL);
+    d5 = t29_open(c, "/r5", 1u, 0UL);
+    ck((d2 >= 3) && (d3 >= 3) && (d4 >= 3) && (d5 >= 3), "T29: 再开四个目录");
+    (void)t29_add(c, rs, 1u, T29_FS_READ, d2);
+    ck_ret(c, 0, "T29: 第 2 条规则 -> 0");
+    (void)t29_add(c, rs, 1u, T29_FS_READ, d3);
+    ck_ret(c, 0, "T29: 第 3 条规则 -> 0");
+    (void)t29_add(c, rs, 1u, T29_FS_READ, d4);
+    ck_ret(c, 0, "T29: 第 4 条规则 -> 0");
+    (void)t29_add(c, rs, 1u, T29_FS_READ, d5);
+    ck_ret(c, -T_ENOMEM, "T29: 第 5 条规则 -> -ENOMEM（规则表满）");
+
+    /* ================= C3：restrict_self 的闸门与叠层上限 ============== */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    rs = t29_create(c, T29_FS_READ, 8u);
+    ck(rs >= 3, "T29: ruleset 就绪");
+    d1 = t29_open(c, "/r", 1u, 0UL);
+    f  = t29_open(c, "/f", 0u, 0UL);
+    ck((d1 >= 3) && (f >= 3), "T29: 目录与文件就绪");
+
+    (void)t29_restrict(c, rs, 1u);
+    ck_ret(c, -T_EINVAL, "T29: restrict flags=1 -> -EINVAL");
+    (void)t29_restrict(c, 999, 0u);
+    ck_ret(c, -T_EBADF, "T29: restrict 无效 fd -> -EBADF");
+    (void)t29_restrict(c, f, 0u);
+    ck_ret(c, -T_EBADF, "T29: restrict 文件 fd -> -EBADF");
+    /* 同一个 ruleset 可以叠三层，第四层 -ENOMEM */
+    (void)t29_restrict(c, rs, 0u);
+    ck_ret(c, 0, "T29: restrict 第 1 层 -> 0");
+    (void)t29_restrict(c, rs, 0u);
+    ck_ret(c, 0, "T29: restrict 第 2 层 -> 0");
+    (void)t29_restrict(c, rs, 0u);
+    ck_ret(c, 0, "T29: restrict 第 3 层 -> 0");
+    (void)t29_restrict(c, rs, 0u);
+    ck_ret(c, -T_ENOMEM, "T29: restrict 第 4 层 -> -ENOMEM");
+
+    /* ================= C4：执法（READ_FILE 面） ======================= */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    rs = t29_create(c, T29_FS_READ, 8u);
+    d1 = t29_open(c, "/r", 1u, 0UL);
+    ck((rs >= 3) && (d1 >= 3), "T29: READ 规则集与目录就绪");
+    (void)t29_add(c, rs, 1u, T29_FS_READ, d1);
+    ck_ret(c, 0, "T29: 给 /r 授 READ");
+    /* 没有层时零成本放行 */
+    f = t29_open(c, "/z/f", 0u, 0UL);
+    ck(f >= 3, "T29: 没限制时 open /z/f 照旧");
+    (void)call(c, T_NR_CLOSE, (unsigned long)f, 0UL, 0UL, 0UL);
+    (void)t29_restrict(c, rs, 0u);
+    ck_ret(c, 0, "T29: 挂上 READ 层");
+    /* 命中规则：放行 */
+    f = t29_open(c, "/r/f", 0u, 0UL);
+    ck(f >= 3, "T29: /r/f 在规则内 -> 放行");
+    (void)call(c, T_NR_CLOSE, (unsigned long)f, 0UL, 0UL, 0UL);
+    /* 未命中：拒绝 */
+    (void)t29_open(c, "/z/f", 0u, 0UL);
+    ck_ret(c, -T_EACCES, "T29: /z/f 无规则覆盖 -> -EACCES");
+    /* 前缀必须断在 /：/r 不盖 /rf */
+    (void)t29_open(c, "/rf", 0u, 0UL);
+    ck_ret(c, -T_EACCES, "T29: /rf 不被前缀 /r 覆盖 -> -EACCES");
+    /* 目录自身被规则覆盖 */
+    f = t29_open(c, "/r", 0u, 0UL);
+    ck(f >= 3, "T29: /r 自身被规则覆盖 -> 放行");
+    (void)call(c, T_NR_CLOSE, (unsigned long)f, 0UL, 0UL, 0UL);
+    /* 目录 open 不映射到文件 access 位：/z 仍能打开 */
+    f = t29_open(c, "/z", 1u, 0UL);
+    ck(f >= 3, "T29: 目录 open 不受 READ_FILE 限制");
+    (void)call(c, T_NR_CLOSE, (unsigned long)f, 0UL, 0UL, 0UL);
+    /* 写 open 在只读卷上先撞 -EROFS，landlock 的 WRITE 面走不到 */
+    (void)t29_open(c, "/z/f", 0u, (unsigned long)T_O_WRONLY);
+    ck_ret(c, -T_EROFS, "T29: 写 open 先回 -EROFS（只读卷）");
+
+    /* 根目录规则覆盖任意深度路径 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    rs = t29_create(c, T29_FS_READ, 8u);
+    d1 = t29_open(c, "/", 1u, 0UL);
+    ck((rs >= 3) && (d1 >= 3), "T29: 根目录规则就绪");
+    (void)t29_add(c, rs, 1u, T29_FS_READ, d1);
+    ck_ret(c, 0, "T29: 给 / 授 READ");
+    (void)t29_restrict(c, rs, 0u);
+    ck_ret(c, 0, "T29: 挂上根层");
+    f = t29_open(c, "/q/deep/f", 0u, 0UL);
+    ck(f >= 3, "T29: / 覆盖任意深度路径");
+    (void)call(c, T_NR_CLOSE, (unsigned long)f, 0UL, 0UL, 0UL);
+
+    /* handled 不含请求权：层存在但不拦 READ */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    rs = t29_create(c, T29_FS_WRITE, 8u);
+    ck(rs >= 3, "T29: 只 handled WRITE 的规则集");
+    (void)t29_restrict(c, rs, 0u);
+    ck_ret(c, 0, "T29: 挂上只盯 WRITE 的层");
+    f = t29_open(c, "/z/f", 0u, 0UL);
+    ck(f >= 3, "T29: READ 不在 handled 内 -> 放行");
+    (void)call(c, T_NR_CLOSE, (unsigned long)f, 0UL, 0UL, 0UL);
+
+    /* 多层只增不减：后挂的空层把已授路径也挡住（层间取交集） */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    rs  = t29_create(c, T29_FS_READ, 8u);
+    rs2 = t29_create(c, T29_FS_READ, 8u);
+    d1  = t29_open(c, "/r", 1u, 0UL);
+    ck((rs >= 3) && (rs2 >= 3) && (d1 >= 3), "T29: 两层 + 目录就绪");
+    (void)t29_add(c, rs, 1u, T29_FS_READ, d1);
+    ck_ret(c, 0, "T29: 第一层授 /r");
+    (void)t29_restrict(c, rs, 0u);
+    ck_ret(c, 0, "T29: 挂第一层");
+    (void)t29_restrict(c, rs2, 0u);
+    ck_ret(c, 0, "T29: 挂第二层（空规则）");
+    (void)t29_open(c, "/r/f", 0u, 0UL);
+    ck_ret(c, -T_EACCES, "T29: 空层把已授路径也挡住（层间交集）");
+
+    /* ================= C5：对 landlock 对象 fd 的误用 ================= */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    rs = t29_create(c, T29_FS_READ, 8u);
+    ck(rs >= 3, "T29: ruleset 就绪");
+    (void)call(c, T_NR_READ, (unsigned long)rs, u_ptr(T29_ATTR_OFF), 8UL, 0UL);
+    ck_ret(c, -T_EBADF, "T29: read(landlock fd) -> -EBADF");
+    (void)call(c, T_NR_WRITE, (unsigned long)rs, u_ptr(T29_ATTR_OFF), 8UL, 0UL);
+    ck_ret(c, -T_EBADF, "T29: write(landlock fd) -> -EBADF");
+
+    /* 层持有引用：fd 关掉限制仍在（也覆盖 proc_zero 归还层引用那条路径） */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    rs = t29_create(c, T29_FS_READ, 8u);
+    d1 = t29_open(c, "/r", 1u, 0UL);
+    ck((rs >= 3) && (d1 >= 3), "T29: 引用计数用例就绪");
+    (void)t29_add(c, rs, 1u, T29_FS_READ, d1);
+    ck_ret(c, 0, "T29: 授予 /r");
+    (void)t29_restrict(c, rs, 0u);
+    ck_ret(c, 0, "T29: 挂上层");
+    (void)call(c, T_NR_CLOSE, (unsigned long)rs, 0UL, 0UL, 0UL);
+    (void)t29_open(c, "/z/f", 0u, 0UL);
+    ck_ret(c, -T_EACCES, "T29: ruleset fd 关掉后限制仍在");
+
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    /* FILEMAP 档才有 O_RDWR 可写打开：landlock 的 WRITE_FILE 面在这里才走得到 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    rs = t29_create(c, T29_FS_READ | T29_FS_WRITE, 8u);
+    d1 = t29_open(c, "/r", 1u, 0UL);
+    ck((rs >= 3) && (d1 >= 3), "T29: RW 规则集与目录就绪");
+    (void)t29_add(c, rs, 1u, T29_FS_READ, d1);
+    ck_ret(c, 0, "T29: 只授 READ");
+    (void)t29_restrict(c, rs, 0u);
+    ck_ret(c, 0, "T29: 挂上 RW 层");
+    (void)t29_open(c, "/r/f", 0u, (unsigned long)T_O_RDWR);
+    ck_ret(c, -T_EACCES, "T29: O_RDWR 需要 WRITE，未授 -> -EACCES");
+    (void)t29_add(c, rs, 1u, T29_FS_WRITE, d1);
+    ck_ret(c, 0, "T29: 补授 WRITE");
+    f = t29_open(c, "/r/f", 0u, (unsigned long)T_O_RDWR);
+    ck(f >= 3, "T29: 读写在规则内 -> 放行");
+    (void)call(c, T_NR_CLOSE, (unsigned long)f, 0UL, 0UL, 0UL);
+#endif
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    /* ================= C6：fork 不能把限制洗掉 ======================== */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_elf_fork_calls = 0;
+    g_elf_fork_rc    = ARKRTOS_ELF_OK;
+    g_elf_fork_child = 2;
+    arkrtos_task_table[1].generation = 0u;
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    t13_bind(c, 7);
+    arkrtos_current_task_id = 7;
+    rs = t29_create(c, T29_FS_READ, 8u);
+    d1 = t29_open(c, "/r", 1u, 0UL);
+    ck((rs >= 3) && (d1 >= 3), "T29: fork 前规则集与目录就绪");
+    (void)t29_add(c, rs, 1u, T29_FS_READ, d1);
+    ck_ret(c, 0, "T29: fork 前授 /r");
+    (void)t29_restrict(c, rs, 0u);
+    ck_ret(c, 0, "T29: fork 前挂上层");
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T29: clone 出子任务 2");
+    arkrtos_current_task_id = 2;
+    (void)t29_open(c, "/z/f", 0u, 0UL);
+    ck_ret(c, -T_EACCES, "T29: 子进程继承限制 -> -EACCES");
+    f = t29_open(c, "/r/f", 0u, 0UL);
+    ck(f >= 3, "T29: 子进程在规则内仍放行");
+    (void)call(c, T_NR_CLOSE, (unsigned long)f, 0UL, 0UL, 0UL);
+    arkrtos_current_task_id = 7;
+#endif
+
+    /* 这一段结束时进程槽里还挂着 ll 层；下面 fresh() 触发 reset，
+     * 顺手覆盖 lx_proc_zero 归还层引用与 s_ll 整池回收。 */
+    fresh(c);
+}
+#endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
+
 int main(void)
 {
     t_ctx c;
@@ -25559,6 +25952,7 @@ int main(void)
     t_t19(&c);
     t_t27(&c);
     t_t28(&c);
+    t_t29(&c);
 #endif
     t_compat_t2d(&c);
     t_flock(&c);
