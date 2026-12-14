@@ -184,6 +184,7 @@ docs/
 ├── Linux二进制100%兼容-T29-landlock-选型与判据.md     # 【选型+判据】landlock 三号(444/445/446) 受限真实现的选型理由（30 表态号逐类归因，唯非特权自沙箱可做）、C1–C14 判据、反假绿 6 条、诚实边界 8 条、交付物与门禁
 ├── Linux二进制100%兼容-T30-表态号口径复核.md     # 【复核】27 条表态号对 Linux v6.6 源码逐条核 errno 与判序：25 条一致、umount2/swapon 补 flags 前置 EINVAL、ptrace 口径订正（不是 Linux 同义答复）、诚实边界（本层不解析路径时能力门优先）
 ├── Linux二进制100%兼容-T31-socketpair控制消息与fanotify判序-选型与判据.md     # 【选型+判据】socketpair 端点上的 sendmsg/recvmsg 与控制消息（SCM_RIGHTS/SCM_CREDENTIALS 受限真实现：发时钉引用、MSG_CTRUNC/MSG_CMSG_CLOEXEC 条件、只认自身凭证）、fanotify 两号判序订正（-ENOSYS→-EPERM/-EINVAL）：选型理由、正向 11 条与反假绿 6 条判据、诚实边界 6 条、交付物与门禁
+├── Linux二进制100%兼容-T32-临时信号掩码与recvmmsg超时-选型与判据.md     # 【选型+判据】三处借 -ENOSYS 逃避的真语义：pselect6/pselect6_time64 第 6 参 sigset_argpack 临时信号掩码（NULL 忽略 size、size!=8 回 -EINVAL、各返回路径复原）、epoll_pwait/epoll_pwait2 的 sigmask+sigsetsize（先于 epfd 检查）、recvmmsg/recvmmsg_time64 非零 timeout（按 __sys_recvmmsg/do_recvmmsg：不打断第一条阻塞、收到报文后判剩余、剩余写回、写回失败 -EFAULT、MSG_WAITFORONE、零值超时指针第一条即到期）：选型理由、正向 15 条与反假绿 7 条判据、诚实边界 12 条、交付物与门禁
 ├── 真实Linux动态链接-范围与分期.md         # 【设计说明+分期】真发行版/musl 动态：2026-12-06 打开边界、路线是内核装真 ld.so、P1 装载 / P2 syscall 面 / P3 glibc hello / P4 musl，含判据与假绿防护
 ├── 跨架构机制矩阵.md                        # 【矩阵+证据】遗言 / 无缝衔接 / 实时性 × M3/M7、M4、RV32、LA64、LA32：每格标读数 / 编译面 / 编译期拒绝；非 ARM swap 的帧改写（RV32 mepc / LA64 ERA）已有 QEMU 读数，LA32 / RV64GC 仍 #error；含 cyccnt 不可用
 ├── 跨架构机制矩阵.en.md                     # 【English】跨架构矩阵页的浓缩英文版（中文页 normative；不新增主张与读数）
