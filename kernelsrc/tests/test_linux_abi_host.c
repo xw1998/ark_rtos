@@ -24683,6 +24683,402 @@ static void t_t27(t_ctx *c)
 #endif /* ARKRTOS_USE_LINUX_FORK == 1 */
 }
 
+/* ================================================== T28：perf_event_open(241)
+ * 受限真实现：只兑现「自身进程 + 软件事件」。判据见
+ * docs/Linux二进制100%兼容-T28-perf-选型与判据.md §2（C1-C13）与 §2.2（B1-B5）。
+ * 时间轴用的就是本文件的时钟桩 g_ms（arkrtos_kernel_get_time 的宿主实现）：
+ * 每次读之前自己摆时间，读数就是确定的整数，不靠 sleep 撞运气，也不假装
+ * 「时钟在走」。 */
+#define T_NR_PERF_EVENT_OPEN   (241u)
+#define T_PERF_TYPE_HARDWARE   (0u)
+#define T_PERF_TYPE_SOFTWARE   (1u)
+#define T_PERF_TYPE_TRACEPOINT (2u)
+#define T_PERF_TYPE_HW_CACHE   (3u)
+#define T_PERF_TYPE_RAW        (4u)
+#define T_PERF_TYPE_BREAKPOINT (5u)
+#define T_PERF_SW_CPU_CLOCK    (0u)
+#define T_PERF_SW_TASK_CLOCK   (1u)
+#define T_PERF_SW_PAGE_FAULTS  (2u)
+#define T_PERF_SW_DUMMY        (9u)
+#define T_PERF_FMT_TIME_ENABLED (1ull)
+#define T_PERF_FMT_TIME_RUNNING (2ull)
+#define T_PERF_FLAG_FD_CLOEXEC (8u)
+#define T_PERF_IOC_ENABLE      (0x2400u)      /* _IO('$',0) */
+#define T_PERF_IOC_DISABLE     (0x2401u)      /* _IO('$',1) */
+#define T_PERF_IOC_REFRESH     (0x2402u)      /* _IO('$',2) */
+#define T_PERF_IOC_RESET       (0x2403u)      /* _IO('$',3) */
+#define T_PERF_IOC_PERIOD      (0x40082404u)  /* _IOW('$',4,u64) */
+#define T_PERF_IOC_ID          (0x80082406u)  /* _IOR('$',6,u64) */
+#define T_PERF_IOC_BOGUS       (0x2405u)
+#define T28_ATTR_OFF           (0x5000u)
+#define T28_BUF_OFF            (0x5100u)
+#define T28_ATTR_SIZE          (64u)          /* perf_event_attr 的 VER0 长度 */
+
+/* 按 Linux 的 perf_event_attr 头 48 字节铺一份（type/size/config/.../flags）。 */
+static void t28_attr(uint32 type, unsigned long long config,
+                     unsigned long long sample_period,
+                     unsigned long long sample_type,
+                     unsigned long long read_format,
+                     unsigned long long flags, uint32 size)
+{
+    memset(&g_user[T28_ATTR_OFF], 0, 128u);
+    u_put32(T28_ATTR_OFF + 0u, type);
+    u_put32(T28_ATTR_OFF + 4u, size);
+    u_put64(T28_ATTR_OFF + 8u, config);
+    u_put64(T28_ATTR_OFF + 16u, sample_period);
+    u_put64(T28_ATTR_OFF + 24u, sample_type);
+    u_put64(T28_ATTR_OFF + 32u, read_format);
+    u_put64(T28_ATTR_OFF + 40u, flags);
+}
+
+/* pid=0（自己）/ cpu=-1 / group=-1 的一次 perf_event_open。返回值留在 c->ret 上，
+ * 所以调用方可以紧跟一句 ck_ret()（失败用例不必再摆第二遍参数）。 */
+static void t28_try(t_ctx *c, uint32 type, unsigned long long config,
+                    unsigned long long read_format, unsigned long long flags,
+                    uint32 size)
+{
+    t28_attr(type, config, 0ull, 0ull, read_format, flags, size);
+    (void)call5(c, T_NR_PERF_EVENT_OPEN, u_ptr(T28_ATTR_OFF), 0UL,
+                (unsigned long)(int32)(-1), (unsigned long)(int32)(-1), 0UL);
+}
+
+/* 开一个软件事件并断言成功，返回 fd（失败回 -1）。 */
+static int32 t28_sw(t_ctx *c, uint32 config, unsigned long long read_format,
+                    unsigned long long flags)
+{
+    t28_try(c, T_PERF_TYPE_SOFTWARE, config, read_format, flags, T28_ATTR_SIZE);
+    if((c->ret_written == 0) || ((int32)c->ret < 3))
+    {
+        return -1;
+    }
+    return (int32)c->ret;
+}
+
+/* 读一次计数（8 字节）并把值取回来。读的字节数由用例另用 ck_ret 断。 */
+static unsigned long long t28_read8(t_ctx *c, int32 fd)
+{
+    (void)call(c, T_NR_READ, (unsigned long)fd, u_ptr(T28_BUF_OFF), 8UL, 0UL);
+    return u_get64(T28_BUF_OFF);
+}
+
+static void t_t28(t_ctx *c)
+{
+    int32  fd;
+    int32  fd2;
+    uint32 i;
+    unsigned long long v1;
+    unsigned long long v2;
+
+    /* ================= C1：attr 指针 / size / 未解析字段 =============== */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    (void)call5(c, T_NR_PERF_EVENT_OPEN, 0UL, 0UL,
+                (unsigned long)(int32)(-1), (unsigned long)(int32)(-1), 0UL);
+    ck_ret(c, -T_EFAULT, "T28: attr=NULL -> -EFAULT");
+    (void)t28_try(c, T_PERF_TYPE_SOFTWARE, T_PERF_SW_CPU_CLOCK, 0ull, 0ull, 0u);
+    ck_ret(c, -T_EINVAL, "T28: attr.size=0 -> -EINVAL");
+    (void)t28_try(c, T_PERF_TYPE_SOFTWARE, T_PERF_SW_CPU_CLOCK, 0ull, 0ull, 63u);
+    ck_ret(c, -T_EINVAL, "T28: attr.size=63 -> -EINVAL");
+    (void)t28_try(c, T_PERF_TYPE_SOFTWARE, T_PERF_SW_CPU_CLOCK, 0ull, 0ull, 129u);
+    ck_ret(c, -T_E2BIG, "T28: attr.size=129 -> -E2BIG");
+    fd = t28_sw(c, T_PERF_SW_CPU_CLOCK, 0ull, 0ull);
+    ck(fd >= 3, "T28: 合法 attr(64) -> fd");
+    /* 48..size 是我们不解析的字段：非 0 必须如实 -E2BIG，不静默丢弃。 */
+    t28_attr(T_PERF_TYPE_SOFTWARE, T_PERF_SW_CPU_CLOCK, 0ull, 0ull, 0ull, 0ull,
+             T28_ATTR_SIZE);
+    g_user[T28_ATTR_OFF + 50u] = 1u;
+    (void)call5(c, T_NR_PERF_EVENT_OPEN, u_ptr(T28_ATTR_OFF), 0UL,
+                (unsigned long)(int32)(-1), (unsigned long)(int32)(-1), 0UL);
+    ck_ret(c, -T_E2BIG, "T28: attr[48..size) 非 0 -> -E2BIG");
+
+    /* ================= C2：pid / cpu / flags ============================ */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    t28_attr(T_PERF_TYPE_SOFTWARE, T_PERF_SW_CPU_CLOCK, 0ull, 0ull, 0ull, 0ull,
+             T28_ATTR_SIZE);
+    (void)call5(c, T_NR_PERF_EVENT_OPEN, u_ptr(T28_ATTR_OFF),
+                (unsigned long)(int32)(-2), (unsigned long)(int32)(-1),
+                (unsigned long)(int32)(-1), 0UL);
+    ck_ret(c, -T_EINVAL, "T28: pid=-2 -> -EINVAL");
+    (void)call5(c, T_NR_PERF_EVENT_OPEN, u_ptr(T28_ATTR_OFF),
+                (unsigned long)(int32)(-1), (unsigned long)(int32)(-1),
+                (unsigned long)(int32)(-1), 0UL);
+    ck_ret(c, -T_EINVAL, "T28: pid=-1（系统级）-> -EINVAL");
+    (void)call5(c, T_NR_PERF_EVENT_OPEN, u_ptr(T28_ATTR_OFF), 5UL,
+                (unsigned long)(int32)(-1), (unsigned long)(int32)(-1), 0UL);
+    ck_ret(c, -T_ESRCH, "T28: pid=5（非自身）-> -ESRCH");
+    (void)call5(c, T_NR_PERF_EVENT_OPEN, u_ptr(T28_ATTR_OFF), 7UL,
+                (unsigned long)(int32)(-1), (unsigned long)(int32)(-1), 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T28: pid=self(7) -> fd");
+    (void)call5(c, T_NR_PERF_EVENT_OPEN, u_ptr(T28_ATTR_OFF), 0UL, 0UL,
+                (unsigned long)(int32)(-1), 0UL);
+    ck_ret(c, -T_EINVAL, "T28: cpu=0（绑核）-> -EINVAL");
+    (void)call5(c, T_NR_PERF_EVENT_OPEN, u_ptr(T28_ATTR_OFF), 0UL,
+                (unsigned long)(int32)(-1), (unsigned long)(int32)(-1), 1UL);
+    ck_ret(c, -T_EINVAL, "T28: flags=1（未知位）-> -EINVAL");
+    (void)call5(c, T_NR_PERF_EVENT_OPEN, u_ptr(T28_ATTR_OFF), 0UL,
+                (unsigned long)(int32)(-1), (unsigned long)(int32)(-1),
+                (unsigned long)T_PERF_FLAG_FD_CLOEXEC);
+    ck(c->ret_written && ((int32)c->ret >= 3),
+       "T28: flags=FD_CLOEXEC -> fd");
+    fd = (int32)c->ret;
+    ck((int32)fcntl_call(c, (unsigned long)fd, T_F_GETFD, 0UL) == 1,
+       "T28: FD_CLOEXEC 记到 fd 上了");
+
+    /* ================= C3：type 面（无 PMU 一律 -EOPNOTSUPP）============ */
+    fresh(c);
+    (void)t28_try(c, T_PERF_TYPE_HARDWARE, 0ull, 0ull, 0ull, T28_ATTR_SIZE);
+    ck_ret(c, -T_EOPNOTSUPP, "T28: PERF_TYPE_HARDWARE -> -EOPNOTSUPP");
+    (void)t28_try(c, T_PERF_TYPE_TRACEPOINT, 0ull, 0ull, 0ull, T28_ATTR_SIZE);
+    ck_ret(c, -T_EOPNOTSUPP, "T28: PERF_TYPE_TRACEPOINT -> -EOPNOTSUPP");
+    (void)t28_try(c, T_PERF_TYPE_HW_CACHE, 0ull, 0ull, 0ull, T28_ATTR_SIZE);
+    ck_ret(c, -T_EOPNOTSUPP, "T28: PERF_TYPE_HW_CACHE -> -EOPNOTSUPP");
+    (void)t28_try(c, T_PERF_TYPE_RAW, 0ull, 0ull, 0ull, T28_ATTR_SIZE);
+    ck_ret(c, -T_EOPNOTSUPP, "T28: PERF_TYPE_RAW -> -EOPNOTSUPP");
+    (void)t28_try(c, T_PERF_TYPE_BREAKPOINT, 0ull, 0ull, 0ull, T28_ATTR_SIZE);
+    ck_ret(c, -T_EOPNOTSUPP, "T28: PERF_TYPE_BREAKPOINT -> -EOPNOTSUPP");
+    (void)t28_try(c, 99u, 0ull, 0ull, 0ull, T28_ATTR_SIZE);
+    ck_ret(c, -T_EINVAL, "T28: 未知 type -> -EINVAL");
+
+    /* ================= C4：软件 config 白名单 ========================== */
+    fresh(c);
+    (void)t28_try(c, T_PERF_TYPE_SOFTWARE, T_PERF_SW_PAGE_FAULTS, 0ull, 0ull,
+                  T28_ATTR_SIZE);
+    ck_ret(c, -T_EOPNOTSUPP, "T28: SW_PAGE_FAULTS 无记账源 -> -EOPNOTSUPP");
+    (void)t28_try(c, T_PERF_TYPE_SOFTWARE, 8ull, 0ull, 0ull, T28_ATTR_SIZE);
+    ck_ret(c, -T_EOPNOTSUPP, "T28: SW_EMULATION_FAULTS(8) -> -EOPNOTSUPP");
+    (void)t28_try(c, T_PERF_TYPE_SOFTWARE, 99ull, 0ull, 0ull, T28_ATTR_SIZE);
+    ck_ret(c, -T_EINVAL, "T28: 未知 software config -> -EINVAL");
+    fd = t28_sw(c, T_PERF_SW_TASK_CLOCK, 0ull, 0ull);
+    ck(fd >= 3, "T28: SW_TASK_CLOCK -> fd");
+
+    /* ================= C5/C6/C7：采样面 / 事件组 / read_format ========= */
+    fresh(c);
+    t28_attr(T_PERF_TYPE_SOFTWARE, T_PERF_SW_CPU_CLOCK, 1ull, 0ull, 0ull, 0ull,
+             T28_ATTR_SIZE);
+    (void)call5(c, T_NR_PERF_EVENT_OPEN, u_ptr(T28_ATTR_OFF), 0UL,
+                (unsigned long)(int32)(-1), (unsigned long)(int32)(-1), 0UL);
+    ck_ret(c, -T_EOPNOTSUPP, "T28: sample_period!=0 -> -EOPNOTSUPP");
+    t28_attr(T_PERF_TYPE_SOFTWARE, T_PERF_SW_CPU_CLOCK, 0ull, 1ull, 0ull, 0ull,
+             T28_ATTR_SIZE);
+    (void)call5(c, T_NR_PERF_EVENT_OPEN, u_ptr(T28_ATTR_OFF), 0UL,
+                (unsigned long)(int32)(-1), (unsigned long)(int32)(-1), 0UL);
+    ck_ret(c, -T_EOPNOTSUPP, "T28: sample_type!=0 -> -EOPNOTSUPP");
+    t28_attr(T_PERF_TYPE_SOFTWARE, T_PERF_SW_CPU_CLOCK, 0ull, 0ull, 0ull, 0ull,
+             T28_ATTR_SIZE);
+    (void)call5(c, T_NR_PERF_EVENT_OPEN, u_ptr(T28_ATTR_OFF), 0UL,
+                (unsigned long)(int32)(-1), 0UL, 0UL);
+    ck_ret(c, -T_EOPNOTSUPP, "T28: group!=-1 -> -EOPNOTSUPP");
+    (void)t28_try(c, T_PERF_TYPE_SOFTWARE, T_PERF_SW_CPU_CLOCK, 8ull, 0ull,
+                  T28_ATTR_SIZE);
+    ck_ret(c, -T_EOPNOTSUPP, "T28: read_format=GROUP -> -EOPNOTSUPP");
+    (void)t28_try(c, T_PERF_TYPE_SOFTWARE, T_PERF_SW_CPU_CLOCK, 4ull, 0ull,
+                  T28_ATTR_SIZE);
+    ck_ret(c, -T_EOPNOTSUPP, "T28: read_format=ID -> -EOPNOTSUPP");
+    fd = t28_sw(c, T_PERF_SW_CPU_CLOCK, T_PERF_FMT_TIME_ENABLED, 0ull);
+    ck(fd >= 3, "T28: read_format=TOTAL_TIME_ENABLED -> fd");
+
+    /* ================= C8：对象池上限与 close 回收 ===================== */
+    fresh(c);
+    fd = t28_sw(c, T_PERF_SW_CPU_CLOCK, 0ull, 0ull);
+    ck(fd >= 3, "T28: 池 1/2 -> fd");
+    fd2 = t28_sw(c, T_PERF_SW_CPU_CLOCK, 0ull, 0ull);
+    ck(fd2 >= 3, "T28: 池 2/2 -> fd");
+    (void)t28_try(c, T_PERF_TYPE_SOFTWARE, T_PERF_SW_CPU_CLOCK, 0ull, 0ull,
+                  T28_ATTR_SIZE);
+    ck_ret(c, -T_ENFILE, "T28: 池满 -> -ENFILE");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T28: 关掉一个 -> 0");
+    fd = t28_sw(c, T_PERF_SW_CPU_CLOCK, 0ull, 0ull);
+    ck(fd >= 3, "T28: 槽位回收后可再开");
+
+    /* ================= C9/B1：read 的计数结构（真读时钟）=============== */
+    fresh(c);
+    g_ms = 100000u;
+    fd = t28_sw(c, T_PERF_SW_CPU_CLOCK, 0ull, 0ull);
+    ck(fd >= 3, "T28: CPU_CLOCK 就绪");
+    g_ms = 100005u;
+    (void)call(c, T_NR_READ, (unsigned long)fd, u_ptr(T28_BUF_OFF), 8UL, 0UL);
+    ck_ret(c, 8, "T28: read(CPU_CLOCK) 回 8 字节");
+    v1 = u_get64(T28_BUF_OFF);
+    ck(v1 == 5000000ull, "T28: 5ms 对应 5000000 ns");
+    g_ms = 100009u;
+    v2 = t28_read8(c, fd);
+    ck(v2 == v1 + 4000000ull, "B1: 时间前进 4ms，读数同步 +4e6 ns");
+    (void)call(c, T_NR_READ, (unsigned long)fd, u_ptr(T28_BUF_OFF), 7UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T28: read want<8 -> -EINVAL");
+    (void)call(c, T_NR_READ, (unsigned long)fd, 0UL, 8UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T28: read 用户指针为空 -> -EFAULT");
+    (void)call(c, T_NR_READ, 99UL, u_ptr(T28_BUF_OFF), 8UL, 0UL);
+    ck_ret(c, -T_EBADF, "T28: read 坏 fd -> -EBADF");
+
+    /* read_format=ENABLED|RUNNING：8+8+8=24 字节，三个值是同一份累计量。 */
+    fresh(c);
+    g_ms = 200000u;
+    fd = t28_sw(c, T_PERF_SW_TASK_CLOCK,
+                T_PERF_FMT_TIME_ENABLED | T_PERF_FMT_TIME_RUNNING, 0ull);
+    ck(fd >= 3, "T28: read_format=3 -> fd");
+    g_ms = 200010u;
+    (void)call(c, T_NR_READ, (unsigned long)fd, u_ptr(T28_BUF_OFF), 24UL, 0UL);
+    ck_ret(c, 24, "T28: read_format=3 回 24 字节");
+    ck(u_get64(T28_BUF_OFF + 0u) == 10000000ull, "T28: value=10ms");
+    ck(u_get64(T28_BUF_OFF + 8u) == 10000000ull,
+       "T28: time_enabled == value（本层无抢占调度）");
+    ck(u_get64(T28_BUF_OFF + 16u) == 10000000ull,
+       "T28: time_running == value");
+    (void)call(c, T_NR_READ, (unsigned long)fd, u_ptr(T28_BUF_OFF), 23UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T28: read_format=3 但 want<24 -> -EINVAL");
+    (void)call(c, T_NR_READ, (unsigned long)fd, u_ptr(T28_BUF_OFF), 16UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T28: read_format=3 但 want=16 -> -EINVAL");
+
+    /* SW_DUMMY 恒 0：时间走多远都必须是 0（Linux 同义，不是「没实现」）。 */
+    fresh(c);
+    g_ms = 300000u;
+    fd = t28_sw(c, T_PERF_SW_DUMMY, 0ull, 0ull);
+    ck(fd >= 3, "T28: SW_DUMMY -> fd");
+    g_ms = 400000u;
+    (void)call(c, T_NR_READ, (unsigned long)fd, u_ptr(T28_BUF_OFF), 8UL, 0UL);
+    ck_ret(c, 8, "T28: read(DUMMY) 回 8 字节");
+    ck(u_get64(T28_BUF_OFF) == 0ull, "T28: SW_DUMMY 恒 0");
+
+    /* ================= C10/B4/B5：ENABLE/DISABLE/RESET/PERIOD/ID ======= */
+    fresh(c);
+    g_ms = 1000u;
+    fd = t28_sw(c, T_PERF_SW_CPU_CLOCK, 0ull, 0ull);
+    ck(fd >= 3, "T28: ioctl 组就绪");
+    g_ms = 1010u;
+    (void)call(c, T_NR_IOCTL, (unsigned long)fd, (unsigned long)T_PERF_IOC_DISABLE,
+               0UL, 0UL);
+    ck_ret(c, 0, "T28: ioctl DISABLE -> 0");
+    ck_u((unsigned long)t28_read8(c, fd), 10000000ul,
+         "B4: DISABLE 时累计 10ms");
+    g_ms = 1050u;
+    ck_u((unsigned long)t28_read8(c, fd), 10000000ul,
+         "B4: DISABLE 之后时间再走也不动");
+    (void)call(c, T_NR_IOCTL, (unsigned long)fd, (unsigned long)T_PERF_IOC_ENABLE,
+               0UL, 0UL);
+    ck_ret(c, 0, "T28: ioctl ENABLE -> 0");
+    ck_u((unsigned long)t28_read8(c, fd), 10000000ul,
+         "T28: 重新 ENABLE 从原累计量接着走");
+    g_ms = 1055u;
+    ck_u((unsigned long)t28_read8(c, fd), 15000000ul,
+         "T28: ENABLE 后 +5ms -> 15ms");
+    (void)call(c, T_NR_IOCTL, (unsigned long)fd, (unsigned long)T_PERF_IOC_RESET,
+               0UL, 0UL);
+    ck_ret(c, 0, "T28: ioctl RESET -> 0");
+    ck_u((unsigned long)t28_read8(c, fd), 0ul, "B5: RESET 后计数归零");
+    g_ms = 1057u;
+    ck_u((unsigned long)t28_read8(c, fd), 2000000ul,
+         "T28: RESET 后从 0 重新计 -> 2ms");
+    (void)call(c, T_NR_IOCTL, (unsigned long)fd, (unsigned long)T_PERF_IOC_REFRESH,
+               0UL, 0UL);
+    ck_ret(c, 0, "T28: ioctl REFRESH（计数器型：空操作）-> 0");
+    (void)call(c, T_NR_IOCTL, (unsigned long)fd, (unsigned long)T_PERF_IOC_PERIOD,
+               0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T28: ioctl PERIOD 用户指针为空 -> -EFAULT");
+    u_put64(T28_BUF_OFF, 100000ull);
+    (void)call(c, T_NR_IOCTL, (unsigned long)fd, (unsigned long)T_PERF_IOC_PERIOD,
+               u_ptr(T28_BUF_OFF), 0UL);
+    ck_ret(c, 0, "T28: ioctl PERIOD 写 100000 -> 0");
+    (void)call(c, T_NR_IOCTL, (unsigned long)fd, (unsigned long)T_PERF_IOC_ID,
+               0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T28: ioctl ID 用户指针为空 -> -EFAULT");
+    v1 = 0ull;
+    (void)call(c, T_NR_IOCTL, (unsigned long)fd, (unsigned long)T_PERF_IOC_ID,
+               u_ptr(T28_BUF_OFF), 0UL);
+    ck_ret(c, 0, "T28: ioctl ID -> 0");
+    v1 = u_get64(T28_BUF_OFF);
+    ck(v1 != 0ull, "T28: ID 非 0");
+
+    /* 两个事件对象的 ID 必须不同（否则「ID」只是个常数，等于没兑现）。 */
+    fd2 = t28_sw(c, T_PERF_SW_CPU_CLOCK, 0ull, 0ull);
+    ck(fd2 >= 3, "T28: 第二个事件对象就绪");
+    (void)call(c, T_NR_IOCTL, (unsigned long)fd2, (unsigned long)T_PERF_IOC_ID,
+               u_ptr(T28_BUF_OFF), 0UL);
+    ck_ret(c, 0, "T28: 第二个对象 ioctl ID -> 0");
+    v2 = u_get64(T28_BUF_OFF);
+    ck((v2 != 0ull) && (v2 != v1), "T28: 两个事件对象的 ID 不同");
+
+    (void)call(c, T_NR_IOCTL, (unsigned long)fd, (unsigned long)T_PERF_IOC_BOGUS,
+               0UL, 0UL);
+    ck_ret(c, -T_ENOTTY, "T28: 未知 perf ioctl -> -ENOTTY");
+    (void)call(c, T_NR_PIPE2, u_ptr(T28_BUF_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T28: 管道就绪（非 perf 对象）");
+    (void)call(c, T_NR_IOCTL, (unsigned long)u_get32(T28_BUF_OFF),
+               (unsigned long)T_PERF_IOC_ENABLE, 0UL, 0UL);
+    ck_ret(c, -T_ENOTTY, "T28: perf ioctl 落到非 perf fd -> -ENOTTY");
+
+    /* ================= C11：perf fd 不是读写对象 ======================= */
+    (void)call(c, T_NR_WRITE, (unsigned long)fd, u_ptr(T28_BUF_OFF), 8UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T28: write(perf fd) -> -EINVAL");
+    (void)call(c, T_NR_LSEEK, (unsigned long)fd, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESPIPE, "T28: lseek(perf fd) -> -ESPIPE");
+
+    /* ================= C12：dup 的引用计数（对象活到最后一个副本）====== */
+    fresh(c);
+    g_ms = 500000u;
+    fd = t28_sw(c, T_PERF_SW_CPU_CLOCK, 0ull, 0ull);
+    ck(fd >= 3, "T28: dup 前先开一个事件");
+    (void)call(c, T_NR_DUP, (unsigned long)fd, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T28: dup(perf fd) -> 新 fd");
+    fd2 = (int32)c->ret;
+    (void)call(c, T_NR_CLOSE, (unsigned long)fd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T28: 关掉原 fd -> 0");
+    g_ms = 500003u;
+    ck_u((unsigned long)t28_read8(c, fd2), 3000000ul,
+         "T28: 副本仍读到 3ms（对象没随原 fd 一起销毁）");
+    (void)t28_try(c, T_PERF_TYPE_SOFTWARE, T_PERF_SW_CPU_CLOCK, 0ull, 0ull,
+                  T28_ATTR_SIZE);
+    ck(c->ret_written && ((int32)c->ret >= 3),
+       "T28: 另一个槽位还能开（原槽仍被副本占着）");
+    fd = (int32)c->ret;
+    (void)t28_try(c, T_PERF_TYPE_SOFTWARE, T_PERF_SW_CPU_CLOCK, 0ull, 0ull,
+                  T28_ATTR_SIZE);
+    ck_ret(c, -T_ENFILE, "T28: 两槽都占着 -> -ENFILE");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fd2, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T28: 关掉副本 -> 0（对象随之释放）");
+    (void)t28_try(c, T_PERF_TYPE_SOFTWARE, T_PERF_SW_CPU_CLOCK, 0ull, 0ull,
+                  T28_ATTR_SIZE);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T28: 副本关掉后槽位可用");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fd, 0UL, 0UL, 0UL);
+
+    /* ============ C13：用户指针越界与 fd 表写满（错误路径也要真走到）== */
+    fresh(c);
+    g_ms = 600000u;
+    (void)call5(c, T_NR_PERF_EVENT_OPEN,
+                U_BASE + (unsigned long)U_SIZE - 2u, 0UL,
+                (unsigned long)(int32)(-1), (unsigned long)(int32)(-1), 0UL);
+    ck_ret(c, -T_EFAULT, "T28: attr 头跨出窗口 -> -EFAULT");
+    fd = t28_sw(c, T_PERF_SW_CPU_CLOCK, 0ull, 0ull);
+    ck(fd >= 3, "T28: 越界指针组就绪");
+    (void)call(c, T_NR_READ, (unsigned long)fd,
+               U_BASE + (unsigned long)U_SIZE - 2u, 8UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T28: read 目标跨出窗口 -> -EFAULT");
+    (void)call(c, T_NR_IOCTL, (unsigned long)fd,
+               (unsigned long)T_PERF_IOC_PERIOD,
+               U_BASE + (unsigned long)U_SIZE - 2u, 0UL);
+    ck_ret(c, -T_EFAULT, "T28: ioctl PERIOD 参数跨出窗口 -> -EFAULT");
+    (void)call(c, T_NR_IOCTL, (unsigned long)fd,
+               (unsigned long)T_PERF_IOC_ID,
+               U_BASE + (unsigned long)U_SIZE - 2u, 0UL);
+    ck_ret(c, -T_EFAULT, "T28: ioctl ID 回写跨出窗口 -> -EFAULT");
+
+    /* fd 表写满：事件对象建出来了但装不进 fd 表 -> -ENFILE，槽位要还回去。 */
+    fresh(c);
+    for(i = 0u; i < 4u; i++)
+    {
+        (void)call(c, T_NR_PIPE2, u_ptr(T28_BUF_OFF + (i * 8u)), 0UL, 0UL, 0UL);
+    }
+    ck_ret(c, 0, "T28: 4 条管道把 8 个 fd 槽占满");
+    (void)t28_try(c, T_PERF_TYPE_SOFTWARE, T_PERF_SW_CPU_CLOCK, 0ull, 0ull,
+                  T28_ATTR_SIZE);
+    ck_ret(c, -T_ENFILE, "T28: fd 表满 -> -ENFILE（对象不泄漏）");
+    (void)call(c, T_NR_CLOSE, (unsigned long)u_get32(T28_BUF_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T28: 关掉一条管道 -> 0");
+    fd = t28_sw(c, T_PERF_SW_CPU_CLOCK, 0ull, 0ull);
+    ck(fd >= 3, "T28: 腾出 fd 槽后事件可开（对象池没漏）");
+}
+
 static void t_t19(t_ctx *c)
 {
     unsigned long params = u_ptr(T19_P_OFF);
@@ -25162,6 +25558,7 @@ int main(void)
     t_t18(&c);
     t_t19(&c);
     t_t27(&c);
+    t_t28(&c);
 #endif
     t_compat_t2d(&c);
     t_flock(&c);

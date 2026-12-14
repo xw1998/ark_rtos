@@ -1072,6 +1072,7 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_FD_BPF_MAP               (16u)   /* T25：bpf map 对象 fd */
 #define LX_FD_BPF_PROG              (17u)   /* T25：bpf 程序对象 fd */
 #define LX_FD_SECMEM                (18u)   /* T26：memfd_secret 对象 fd */
+#define LX_FD_PERF                  (19u)   /* T28：perf_event 对象 fd */
 /* socketpair 的地址族：只做本机域，与套接字档无关，永远可用。 */
 #define LX_AF_UNIX                  (1)
 /* socketpair 也用到 type/flags 这几个常量；套接字档关掉时它们不在 LX_AF_INET
@@ -1130,6 +1131,8 @@ static uint32 lx_nr_norm(uint32 nr)
 /* T26：memfd_secret 对象池与容量上限（同 memfd 一条取舍：宁可 -ENFILE，不铺大 .bss） */
 #define LX_SECMEM_MAX               (2u)
 #define LX_SECMEM_BYTES             (4096u)
+/* T28：perf_event 对象池（同时最多 2 个 perf fd，同一条 .bss 取舍：宁可 -ENFILE 不铺大） */
+#define LX_PERF_MAX                 (2u)
 #define LX_PIDFD_MAX                (2u)
 /* socketpair 对象池：每个占两条管道（ab/ba），上限 4 对。 */
 #define LX_SP_MAX                   (4u)
@@ -2144,8 +2147,28 @@ typedef struct
 } lx_xattr_t;
 
 static lx_memfd_t s_memfd[LX_MEMFD_MAX];
+/* T28：perf_event 对象。软件事件：value 由单调时钟真实兑现（ns）；disabled 期间
+ * 冻结、enabled 期间随墙钟增长；anchor_ns 是本段起点，accum_ns 是历次 enabled 段
+ * 的累计。read_format 只支持 TOTAL_TIME_ENABLED/RUNNING 两位。 */
+typedef struct
+{
+    uint8  used;
+    uint8  refs;
+    uint8  disabled;
+    uint8  pad;
+    uint32 type;
+    uint32 config;
+    uint32 id;
+    uint32 seq;
+    lx_u64 read_format;
+    lx_u64 accum_ns;    /* 已累计的 enabled 时间（ns） */
+    lx_u64 anchor_ns;   /* 本段起点（内核 ns 坐标） */
+    lx_u64 period;      /* ioctl PERIOD 记忆值（软件计数不使用） */
+} lx_perf_t;
 static lx_secmem_t s_secmem[LX_SECMEM_MAX];
 static lx_pidfd_t s_pidfd[LX_PIDFD_MAX];
+static lx_perf_t  s_perf[LX_PERF_MAX];
+static uint32     s_perf_seq;
 static lx_xattr_t s_xattr[LX_XATTR_MAX];
 
 /* ---- T19：io_uring 对象（425/426/427）----
@@ -2355,6 +2378,7 @@ static void lx_obj_inc(uint8 kind, uint8 idx)
     case LX_FD_BPF_MAP: if((idx < LX_BPF_MAP_MAX) && (s_bpf_map[idx].used != 0u)) { s_bpf_map[idx].refs++; } return;
     case LX_FD_BPF_PROG: if((idx < LX_BPF_PROG_MAX) && (s_bpf_prog[idx].used != 0u)) { s_bpf_prog[idx].refs++; } return;
     case LX_FD_SECMEM: if((idx < LX_SECMEM_MAX) && (s_secmem[idx].used != 0u)) { s_secmem[idx].refs++; } return;
+    case LX_FD_PERF: if((idx < LX_PERF_MAX) && (s_perf[idx].used != 0u)) { s_perf[idx].refs++; } return;
     default: return;
     }
 }
@@ -2481,6 +2505,16 @@ static void lx_obj_dec(uint8 kind, uint8 idx)
                 s_secmem[idx].size    = 0u;
                 s_secmem[idx].map_va  = 0ul;
                 s_secmem[idx].map_len = 0u;
+            }
+        }
+        return;
+    case LX_FD_PERF:
+        if((idx < LX_PERF_MAX) && (s_perf[idx].used != 0u) && (s_perf[idx].refs > 0u))
+        {
+            s_perf[idx].refs--;
+            if(s_perf[idx].refs == 0u)
+            {
+                s_perf[idx].used = 0u;
             }
         }
         return;
@@ -9583,6 +9617,52 @@ static int32 lx_dup2(void *p_ctx)
 #define LX_WINSZ_ROWS               (24u)
 #define LX_WINSZ_COLS               (80u)
 
+/* T28：perf_event 的常量与 read/ioctl 原型。常量必须放在 lx_ioctl 之前
+ * （ioctl 的 case 标签要用），实现放在文件后段（memfd_secret 之后）。 */
+#define LX_PERF_ATTR_SIZE_VER0       (64u)
+#define LX_PERF_ATTR_MAX             (128u)
+#define LX_PERF_OFF_TYPE             (0u)
+#define LX_PERF_OFF_SIZE             (4u)
+#define LX_PERF_OFF_CONFIG           (8u)
+#define LX_PERF_OFF_SAMPLE_PERIOD    (16u)
+#define LX_PERF_OFF_SAMPLE_TYPE      (24u)
+#define LX_PERF_OFF_READ_FORMAT      (32u)
+#define LX_PERF_OFF_FLAGS            (40u)   /* disabled = bit 0 */
+#define LX_PERF_OFF_USED_LO          (48u)   /* 我们不用到的字段从这里开始，要求为 0 */
+
+#define LX_PERF_TYPE_HARDWARE        (0u)
+#define LX_PERF_TYPE_SOFTWARE        (1u)
+#define LX_PERF_TYPE_TRACEPOINT      (2u)
+#define LX_PERF_TYPE_HW_CACHE        (3u)
+#define LX_PERF_TYPE_RAW             (4u)
+#define LX_PERF_TYPE_BREAKPOINT      (5u)
+
+#define LX_PERF_SW_CPU_CLOCK         (0u)
+#define LX_PERF_SW_TASK_CLOCK        (1u)
+#define LX_PERF_SW_DUMMY             (9u)
+
+#define LX_PERF_FMT_TOTAL_TIME_ENABLED (1ull)
+#define LX_PERF_FMT_TOTAL_TIME_RUNNING (2ull)
+#define LX_PERF_FMT_ID                 (4ull)
+#define LX_PERF_FMT_GROUP              (8ull)
+#define LX_PERF_FMT_LOST               (16ull)
+#define LX_PERF_FMT_SUPPORTED        (LX_PERF_FMT_TOTAL_TIME_ENABLED | LX_PERF_FMT_TOTAL_TIME_RUNNING)
+
+#define LX_PERF_FLAG_FD_CLOEXEC      (8u)    /* PERF_FLAG_FD_CLOEXEC */
+#define LX_PERF_FLAG_MASK            (8u)
+
+#define LX_PERF_IOC_ENABLE           (0x2400u)      /* _IO('$',0) */
+#define LX_PERF_IOC_DISABLE          (0x2401u)      /* _IO('$',1) */
+#define LX_PERF_IOC_REFRESH          (0x2402u)      /* _IO('$',2) */
+#define LX_PERF_IOC_RESET            (0x2403u)      /* _IO('$',3) */
+#define LX_PERF_IOC_PERIOD           (0x40082404u)  /* _IOW('$',4,u64) */
+#define LX_PERF_IOC_ID               (0x80082406u)  /* _IOR('$',6,u64) */
+
+/* T28：perf_event 的 read / ioctl 实现在文件后段（memfd_secret 之后），
+ * 这两个前向声明让 lx_read_body / lx_ioctl 能先调它们。 */
+static int32 lx_perf_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want);
+static int32 lx_perf_ioctl(int32 idx, uint32 cmd, unsigned long arg);
+
 static int32 lx_ioctl(void *p_ctx)
 {
     int32         fd      = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
@@ -9692,6 +9772,18 @@ static int32 lx_ioctl(void *p_ctx)
             }
             return 0;
         }
+    /* T28：PERF_EVENT_IOC_*（只对 perf fd 生效，其它 fd 回 -ENOTTY）。 */
+    case LX_PERF_IOC_ENABLE:
+    case LX_PERF_IOC_DISABLE:
+    case LX_PERF_IOC_REFRESH:
+    case LX_PERF_IOC_RESET:
+    case LX_PERF_IOC_PERIOD:
+    case LX_PERF_IOC_ID:
+        if((idx >= 0) && (s_fd[idx].kind == LX_FD_PERF))
+        {
+            return lx_perf_ioctl(idx, cmd, arg);
+        }
+        return -LX_ENOTTY;
     default:
         return -LX_ENOTTY;
     }
@@ -9885,6 +9977,8 @@ static int32 lx_read_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
 #endif
     case LX_FD_SOCKPAIR:
         return lx_sp_read(p_ctx, idx, ua, want, 0u);
+    case LX_FD_PERF:
+        return lx_perf_read(p_ctx, idx, ua, want);
     case LX_FD_EPOLL:
     case LX_FD_PIDFD:
     case LX_FD_BPF_MAP:
@@ -10068,6 +10162,7 @@ static int32 lx_write_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
     case LX_FD_BPF_MAP:
     case LX_FD_BPF_PROG:
     case LX_FD_SECMEM:
+    case LX_FD_PERF:
         return -LX_EINVAL;
     default:
         break;
@@ -21291,6 +21386,334 @@ static int32 lx_memfd_secret(void *p_ctx)
     return fd;
 }
 
+/* ============================ T28：perf_event_open(241) ====================
+ * 受限真实现：只做「自身进程 + 软件事件」。硬件 PMU 面一律 -EOPNOTSUPP
+ * （本层读不到计数器，编个数就是假读数），采样/组/继承/per-cpu 也不做。
+ * 兑现的是：PERF_COUNT_SW_CPU_CLOCK / PERF_COUNT_SW_TASK_CLOCK 用本层单调
+ * 时钟真读（ns），PERF_COUNT_SW_DUMMY 恒 0（Linux 同义）；fd 生命周期、
+ * read 计数结构、ENABLE/DISABLE/RESET/ID ioctl 都真兑现。诚实边界见
+ * docs/Linux二进制100%兼容-T28-perf-选型与判据.md §1.1。 */
+
+/* 内核毫秒计数换成 ns（本层时钟粒度是 ms，软件事件的 value 就以 ns 计）。 */
+static lx_u64 lx_perf_now_ns(void)
+{
+    return (lx_u64)arkrtos_kernel_get_time() * 1000000ull;
+}
+
+/* 当前计数（ns）。enabled 时 accum + (now - anchor)，disabled 时只有 accum。 */
+static lx_u64 lx_perf_value_ns(const lx_perf_t *p)
+{
+    if(p->disabled != 0u)
+    {
+        return p->accum_ns;
+    }
+    return p->accum_ns + (lx_perf_now_ns() - p->anchor_ns);
+}
+
+static int32 lx_perf_event_open(void *p_ctx)
+{
+    unsigned long uattr = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    int32  pid     = (int32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    int32  cpu     = (int32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    int32  group   = (int32)ARKRTOS_SVC_ARG(p_ctx, 3u);
+    uint32 flags   = (uint32)ARKRTOS_SVC_ARG(p_ctx, 4u);
+    lx_u64 w[16];
+    uint32 asize;
+    uint32 type;
+    uint32 config;
+    lx_u64 sample_period;
+    lx_u64 sample_type;
+    lx_u64 read_format;
+    lx_u64 flagword;
+    uint32 disabled;
+    int32  selfpid;
+    int32  oi;
+    int32  fd;
+    uint32 k;
+    const uint8 *pb;
+
+    if(uattr == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    /* attr 头两个字：type@0 / size@4。先拷这 8 字节据此决定拷多少。 */
+    if(arkrtos_copy_from_user(&w[0], (const void *)uattr, 8u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    asize = (uint32)(w[0] >> 32);
+    if(asize < LX_PERF_ATTR_SIZE_VER0)
+    {
+        return -LX_EINVAL;          /* C1：size 太短 */
+    }
+    if(asize > LX_PERF_ATTR_MAX)
+    {
+        return -LX_E2BIG;           /* C1：超出我们认识的字段范围 */
+    }
+    for(k = 0u; k < 16u; k++)
+    {
+        w[k] = 0ull;
+    }
+    if(arkrtos_copy_from_user(w, (const void *)uattr, asize) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    type          = (uint32)(w[0] & 0xFFFFFFFFull);
+    config        = (uint32)(w[1] & 0xFFFFFFFFull);
+    sample_period = w[2];
+    sample_type   = w[3];
+    read_format   = w[4];
+    flagword      = w[5];
+    disabled      = (uint32)(flagword & 1ull);
+
+    /* C2：pid / cpu。只认自身进程（pid 0 或当前任务号），cpu 只认 -1。 */
+    selfpid = (int32)arkrtos_current_task_id;
+    if(pid < -1)
+    {
+        return -LX_EINVAL;
+    }
+    if(pid == -1)
+    {
+        return -LX_EINVAL;          /* pid=-1 是系统级（per-cpu），本层不做 */
+    }
+    if(pid == 0)
+    {
+        pid = selfpid;
+    }
+    if(pid != selfpid)
+    {
+        return -LX_ESRCH;           /* 不跨进程 attach */
+    }
+    if(cpu != -1)
+    {
+        return -LX_EINVAL;          /* 不绑核 */
+    }
+    if((flags & ~(uint32)LX_PERF_FLAG_MASK) != 0u)
+    {
+        return -LX_EINVAL;
+    }
+
+    /* C3：type 分派。硬件/追踪/断点面没有 PMU → -EOPNOTSUPP；未知 type -EINVAL。 */
+    switch(type)
+    {
+    case LX_PERF_TYPE_SOFTWARE:
+        break;
+    case LX_PERF_TYPE_HARDWARE:
+    case LX_PERF_TYPE_TRACEPOINT:
+    case LX_PERF_TYPE_HW_CACHE:
+    case LX_PERF_TYPE_RAW:
+    case LX_PERF_TYPE_BREAKPOINT:
+        return -LX_EOPNOTSUPP;
+    default:
+        return -LX_EINVAL;
+    }
+
+    /* C4：软件 config 白名单。CPU_CLOCK/TASK_CLOCK 真读时钟、DUMMY 恒 0；
+     * 其余已知 SW_*（PAGE_FAULTS 2..EMULATION_FAULTS 8）本层没有记账源 → 诚实
+     * -EOPNOTSUPP，绝不回 0 冒充「零次发生」；未知 config -EINVAL。 */
+    if((config != LX_PERF_SW_CPU_CLOCK) && (config != LX_PERF_SW_TASK_CLOCK) &&
+       (config != LX_PERF_SW_DUMMY))
+    {
+        if((config >= 2u) && (config <= 8u))
+        {
+            return -LX_EOPNOTSUPP;
+        }
+        return -LX_EINVAL;
+    }
+
+    /* C5：采样面。本层无采样环、无溢出记录。 */
+    if((sample_period != 0ull) || (sample_type != 0ull))
+    {
+        return -LX_EOPNOTSUPP;
+    }
+
+    /* C6：不做事件组。 */
+    if(group != -1)
+    {
+        return -LX_EOPNOTSUPP;
+    }
+
+    /* C7：read_format 只支持 TOTAL_TIME_ENABLED/RUNNING 两位。 */
+    if((read_format & ~(lx_u64)LX_PERF_FMT_SUPPORTED) != 0ull)
+    {
+        return -LX_EOPNOTSUPP;
+    }
+
+    /* C1 续：offset 48..size 之间是我们不解析的字段，要求全 0（不静默丢弃）。 */
+    pb = (const uint8 *)w;
+    for(k = LX_PERF_OFF_USED_LO; k < asize; k++)
+    {
+        if(pb[k] != 0u)
+        {
+            return -LX_E2BIG;
+        }
+    }
+
+    /* C8：建对象 + 装 fd。 */
+    for(oi = 0; oi < (int32)LX_PERF_MAX; oi++)
+    {
+        if(s_perf[oi].used == 0u)
+        {
+            break;
+        }
+    }
+    if(oi >= (int32)LX_PERF_MAX)
+    {
+        return -LX_ENFILE;
+    }
+    for(k = 0u; k < (uint32)sizeof(s_perf[oi]); k++)
+    {
+        ((uint8 *)&s_perf[oi])[k] = 0u;
+    }
+    s_perf[oi].used          = 1u;
+    s_perf[oi].refs          = 1u;
+    s_perf[oi].type          = type;
+    s_perf[oi].config        = config;
+    s_perf[oi].read_format   = read_format;
+    s_perf[oi].disabled      = (disabled != 0u) ? 1u : 0u;
+    s_perf[oi].accum_ns      = 0ull;
+    s_perf[oi].anchor_ns     = lx_perf_now_ns();
+    s_perf[oi].period        = 0ull;
+    s_perf[oi].seq           = s_perf_seq++;
+    s_perf[oi].id            = ((uint32)(oi + 1) << 16) | (uint32)(s_perf[oi].seq & 0xFFFFu);
+    fd = lx_fd_install((uint8)LX_FD_PERF, (uint8)oi,
+                       ((flags & (uint32)LX_PERF_FLAG_FD_CLOEXEC) != 0u)
+                       ? (uint32)LX_FOBJ_CLOEXEC : 0u);
+    if(fd < 0)
+    {
+        s_perf[oi].used = 0u;
+        return fd;
+    }
+    s_fd[fd - 3].path[0] = 0;
+    return fd;
+}
+
+static int32 lx_perf_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
+{
+    uint8   oi = s_fd[idx].pipe;
+    lx_u64  val;
+    uint8   out[24];
+    uint32  n = 0u;
+    uint32  k;
+
+    (void)p_ctx;
+    if((oi >= LX_PERF_MAX) || (s_perf[oi].used == 0u))
+    {
+        return -LX_EBADF;
+    }
+    /* PERF_COUNT_SW_DUMMY 在 Linux 里就是「永远 0」（它是给事件组当锚点用的
+     * 占位事件）；所以这里不是我算不出来就给 0，而是按定义恒 0。 */
+    if(s_perf[oi].config == (uint32)LX_PERF_SW_DUMMY)
+    {
+        val = 0ull;
+    }
+    else
+    {
+        val = lx_perf_value_ns(&s_perf[oi]);
+    }
+    for(k = 0u; k < 8u; k++)
+    {
+        out[k] = (uint8)((val >> (8u * k)) & 0xFFull);
+    }
+    n = 8u;
+    if((s_perf[oi].read_format & (lx_u64)LX_PERF_FMT_TOTAL_TIME_ENABLED) != 0ull)
+    {
+        /* 本层没有「被抢占调度」概念，enabled == running == 累计经过量。 */
+        for(k = 0u; k < 8u; k++)
+        {
+            out[n + k] = (uint8)((val >> (8u * k)) & 0xFFull);
+        }
+        n += 8u;
+    }
+    if((s_perf[oi].read_format & (lx_u64)LX_PERF_FMT_TOTAL_TIME_RUNNING) != 0ull)
+    {
+        for(k = 0u; k < 8u; k++)
+        {
+            out[n + k] = (uint8)((val >> (8u * k)) & 0xFFull);
+        }
+        n += 8u;
+    }
+    if(want < n)
+    {
+        return -LX_EINVAL;          /* read 次数结构长度不够，Linux 同 */
+    }
+    if(ua == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    if(arkrtos_copy_to_user((void *)ua, out, n) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    return (int32)n;
+}
+
+static int32 lx_perf_ioctl(int32 idx, uint32 cmd, unsigned long arg)
+{
+    uint8     oi = s_fd[idx].pipe;
+    lx_perf_t *p;
+
+    if((oi >= LX_PERF_MAX) || (s_perf[oi].used == 0u))
+    {
+        return -LX_EBADF;
+    }
+    p = &s_perf[oi];
+    switch(cmd)
+    {
+    case LX_PERF_IOC_ENABLE:
+        if(p->disabled != 0u)
+        {
+            p->anchor_ns = lx_perf_now_ns();
+            p->disabled  = 0u;
+        }
+        return 0;
+    case LX_PERF_IOC_DISABLE:
+        if(p->disabled == 0u)
+        {
+            p->accum_ns += (lx_perf_now_ns() - p->anchor_ns);
+            p->disabled  = 1u;
+        }
+        return 0;
+    case LX_PERF_IOC_RESET:
+        p->accum_ns  = 0ull;
+        p->anchor_ns = lx_perf_now_ns();
+        return 0;
+    case LX_PERF_IOC_REFRESH:
+        return 0;           /* 计数器型事件：无溢出通知，空操作 */
+    case LX_PERF_IOC_PERIOD:
+        {
+            lx_u64 per = 0ull;
+
+            if(arg == 0ul)
+            {
+                return -LX_EFAULT;
+            }
+            if(arkrtos_copy_from_user(&per, (const void *)arg, 8u) != 0)
+            {
+                return -LX_EFAULT;
+            }
+            p->period = per;
+        }
+        return 0;
+    case LX_PERF_IOC_ID:
+        {
+            lx_u64 id = (lx_u64)p->id;
+
+            if(arg == 0ul)
+            {
+                return -LX_EFAULT;
+            }
+            if(arkrtos_copy_to_user((void *)arg, &id, 8u) != 0)
+            {
+                return -LX_EFAULT;
+            }
+        }
+        return 0;
+    default:
+        return -LX_ENOTTY;
+    }
+}
+
 /* memfd_secret 的 mmap（只走 MAP_SHARED）。
  * 内核判则：MAP_PRIVATE -EINVAL；映射长度 > inode 长度 -EINVAL；
  * 偏移/长度非页对齐 -EINVAL。 */
@@ -24422,7 +24845,6 @@ static const lx_unsup_t s_lx_unsup[] =
     {  196u, -LX_ENOSYS },   /* shmat */
     {  197u, -LX_ENOSYS },   /* shmdt */
 #endif
-    {  241u, -LX_ENOSYS },   /* perf_event_open */
     {  244u, -LX_ENOSYS },   /* arch_specific_syscall */
     {  262u, -LX_ENOSYS },   /* fanotify_init */
     {  263u, -LX_ENOSYS },   /* fanotify_mark */
@@ -31992,6 +32414,9 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
     case LX_SYS_MEMFD_SECRET:
         rc = lx_memfd_secret(p_svc_ctx);
         break;
+    case LX_SYS_PERF_EVENT_OPEN:
+        rc = lx_perf_event_open(p_svc_ctx);
+        break;
     case LX_SYS_PIDFD_OPEN:
         rc = lx_pidfd_open(p_svc_ctx);
         break;
@@ -32682,6 +33107,19 @@ void arkrtos_linux_abi_reset(void)
             ((uint8 *)&s_pidfd[i])[k] = 0u;
         }
     }
+
+    /* T28：perf_event 对象池与序号随镜像作废（fd 表已由 lx_proc_zero 清掉，
+     * 但对象池的 used/refs/seq 还挂着，不清会让下一个程序撞 -ENFILE）。 */
+    for(i = 0u; i < (uint32)LX_PERF_MAX; i++)
+    {
+        uint32 k;
+
+        for(k = 0u; k < (uint32)sizeof(s_perf[i]); k++)
+        {
+            ((uint8 *)&s_perf[i])[k] = 0u;
+        }
+    }
+    s_perf_seq = 0u;
 
     /* aio 上下文是「不挂在 fd 上」的另一种对象池：换镜像时连 cookie 一起
      * 作废（上一个程序的 aio_context_t 在新程序里只是一个无效数字，留着槽位
