@@ -15563,13 +15563,10 @@ int32 arkrtos_port_paging_install_space_window(uint32 space) {
 -3 = 帧池拒绝（该空间还没拿到 2 MB；半张窗口不许留）
 -4 = 按需档不支持（次核缺页路径未验证，不能假装能跑）
 -5 = 铺完读回对不上（「装上了但映射不对」与「没装」必须分开报）
-与 arkrtos_port_paging_activate() 的分工：那个是通用切换路径，
-先看命中捷径再重铺；这个是无条件重铺（给「另一个核要装一个它自己
-从没装过的空间」用）。两个都写**本核**的 TLB 条目、（ASID 档下）
-CSR.ASID 与 s_pg_app_space —— 后者是每核一份的（s_pg_cpu_space[]），
-改的永远只是调用核的那一份。以前这里刻意不改缓存，留下的是
-「硬件装了 A、缓存还写着 B」的不一致窗口（见下方 s_pg_app_space
-赋值处注释）。
+与 arkrtos_port_paging_activate() 的分工：那个是**引导核**
+的切换路径，改的是 s_pg_app_space；这个只写 TLB 条目与（ASID 档
+下的）CSR.ASID，**不碰 s_pg_app_space** —— 次核有自己的视图，
+把引导核的记账改成次核眼下跑的空间是错的。
 三条硬口径：
 1) 先 drop 再铺：上一个任务可能是别的空间（同一段 VA 上残留的
 旧条目在非 ASID 档下会直接翻译到别人的帧）；
