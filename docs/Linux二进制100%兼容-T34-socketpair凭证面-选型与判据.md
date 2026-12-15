@@ -7,9 +7,10 @@
 T31 给 socketpair 做了 `sendmsg`/`recvmsg` 的 `SCM_RIGHTS`/`SCM_CREDENTIALS` 显式控制消息，
 T33 文档把「没有 `SO_PASSCRED` 自动补凭证」留作边界——就是这一批。
 Linux 上 `net/unix/af_unix.c` 的 `maybe_add_creds()` 在**发送端或接收端任一端**置了
-`SOCK_PASSCRED` 时，会给 skb 自动补上 `{task_tgid(current), 0, 0}`；接收端每次 `recvmsg`
-都会在控制消息里收到一条 `SOL_SOCKET`/`SCM_CREDENTIALS`（缓冲不够或无 `msg_control` 时置
-`MSG_CTRUNC`）；同时 `getsockopt(SOL_SOCKET, SO_PEERCRED)` 返回创建这对 socket 时记录的对端
+`SOCK_PASSCRED` 时，会给 skb 自动补上 `{task_tgid(current), 0, 0}`；而接收侧
+`__scm_recv_common()` 只在**接收端自身** `SOCK_PASSCRED` 置位时才在控制消息里交付一条
+`SOL_SOCKET`/`SCM_CREDENTIALS`（缓冲不够或无 `msg_control` 时置 `MSG_CTRUNC`；发送端单独置位
+在接收端不可见——已对照 `include/net/scm.h` 订正，见判据 7/9）；同时 `getsockopt(SOL_SOCKET, SO_PEERCRED)` 返回创建这对 socket 时记录的对端
 `struct ucred`（12 字节）。本批按 `af_unix.c`/`net/core/scm.c`/`net/core/sock.c` 的判序把
 `SO_PASSCRED`(16)、`SO_PEERCRED`(17) 两个 `setsockopt`/`getsockopt` 号接上，并让自动凭证
 与既有的显式 `SCM_CREDENTIALS`/`SCM_RIGHTS` 共存（`__scm_recv_common` 先写凭证，再
@@ -25,9 +26,9 @@ Linux 上 `net/unix/af_unix.c` 的 `maybe_add_creds()` 在**发送端或接收�
 | `getsockopt(SOL_SOCKET, SO_PASSCRED)`（16） | `case 5u` 只认 TYPE/DOMAIN/ERROR，其余 `-ENOPROTOOPT` | **改（受限真实现）** | `sock.c` `sock_getsockopt()`：先从 `lenp` 读 `int len`（坏指针 `-EFAULT`），`len < 0` `-EINVAL`，`len = min(len, 4)`，`copy_to_user` 成功写 `!!test_bit(SOCK_PASSCRED)`，再写回 `len`（0 长度允许、不写数据） |
 | `getsockopt(SOL_SOCKET, SO_PEERCRED)`（17） | 同上 `-ENOPROTOOPT` | **改（受限真实现）** | `sock.c` 取 `sock->sk->sk_peer_cred`（创建时 `init_peercred` 记 `task_tgid(current)` 与 euid/egid）；`len = min(len, 12)`，`copy_to_user(len)` 后写回 `len`；`len < 0` `-EINVAL`。本层 socketpair 由当前任务创建，两端 peercred 都是 `{arkrtos_current_task_id, 0, 0}` |
 | `setsockopt` 的其它 opt（`SO_REUSEADDR`/`SO_SNDBUF` 等） | 一律 `-ENOPROTOOPT` | **不动** | 本批只接凭证面两个号，不顺手扩 `SO_*`（避免搅动 AF_INET 侧 `lx_setsockopt` 既有断言） |
-| 发送侧自动补凭证（`maybe_add_creds`） | 只有显式 `SCM_CREDENTIALS` 被校验后**丢弃**（`lx_cmsg_parse_send` 只校验不保存） | **改（受限真实现）** | `af_unix.c`：`unix_stream_sendmsg`/`unix_dgram_sendmsg` 先 `scm_send()`；写入 skb（stream）或入队（dgram）后调 `maybe_add_creds(skb, sock, other)`——若 skb 尚无 pid 且 `unix_passcred_enabled(sock, other)`（**发送端或接收端任一** `SOCK_PASSCRED` 置位，或对端无 socket）则填 `{task_tgid(current), 0, 0}`。注意普通 `write`/`send`/`sendto` 也走同一路径（`send` 调 sendmsg；`unix_stream_write` 经 `sock_sendmsg`），所以置了 `SO_PASSCRED` 后不带 `msg_control` 的普通写也带凭证 |
+| 发送侧自动补凭证（`maybe_add_creds`） | 只有显式 `SCM_CREDENTIALS` 被校验后**丢弃**（`lx_cmsg_parse_send` 只校验不保存） | **改（受限真实现）** | `af_unix.c`：`unix_stream_sendmsg`/`unix_dgram_sendmsg` 先 `scm_send()`；写入 skb（stream）或入队（dgram）后调 `maybe_add_creds(skb, sock, other)`——若 skb 尚无 pid 且 `unix_passcred_enabled(sock, other)`（**发送端或接收端任一** `SOCK_PASSCRED` 置位，或对端无 socket）则填 `{task_tgid(current), 0, 0}`。注意普通 `write`/`send`/`sendto` 也走同一路径（`send` 调 sendmsg；`unix_stream_write` 经 `sock_sendmsg`），所以置了 `SO_PASSCRED` 后不带 `msg_control` 的普通写也带凭证。**但发送端单独置位在 Linux 上对接收端不可见**——接收端 cmsg 输出还受下面的接收端 flag 门控 |
 | 显式 `SCM_CREDENTIALS` 的保存与交付 | 校验 `uid/gid==0`、`pid==0 或当前任务`（否则 `-EPERM`/`-ESRCH`），然后丢弃不交付 | **改（随批补齐）** | `__scm_send` 校验后 `scm_set_cred` 存 skb；`__scm_recv_common` 交付时 `put_cmsg(SOL_SOCKET, SCM_CREDENTIALS, 12, &ucred)`（pid 用 skb 的，uid/gid=0）。既有的 `lx_scm_t` 已有 `has_cred/cred_pid/cred_uid/cred_gid` 预留字段，直接填 |
-| 接收侧自动/显式凭证 cmsg 输出 | 不写凭证 cmsg（`lx_cmsg_write_rights` 只写 `SCM_RIGHTS`） | **改（受限真实现）** | `__scm_recv_common`：`msg_control == NULL` 且接收端 `SOCK_PASSCRED`（或带 fd）→ `msg_flags |= MSG_CTRUNC` 并丢弃；有 `msg_control` 且 PASSCRED → 先 `put_cmsg(SCM_CREDENTIALS, 12)`（`optlen < CMSG_LEN(12)` 置 `MSG_CTRUNC` 截断），再 `scm_detach_fds` 写 `SCM_RIGHTS`——**凭证 cmsg 在 fd cmsg 之前** |
+| 接收侧自动/显式凭证 cmsg 输出 | 不写凭证 cmsg（`lx_cmsg_write_rights` 只写 `SCM_RIGHTS`） | **改（受限真实现）** | `include/net/scm.h` `__scm_recv_common`：`msg_control == NULL` 且**接收端** `SOCK_PASSCRED`（或带 fd，本层无 secdata）→ `msg_flags |= MSG_CTRUNC` 并丢弃；有 `msg_control` 且**接收端** `SOCK_PASSCRED` 置位 → 先 `put_cmsg(SCM_CREDENTIALS, 12)`（`put_cmsg`：`controllen < 头长` 置 `MSG_CTRUNC` 不写；`controllen < CMSG_LEN(12)` 置 `MSG_CTRUNC` 且按 `controllen` 截断写；够了写完整 12 字节 ucred），再 `scm_detach_fds` 写 `SCM_RIGHTS`——**凭证 cmsg 在 fd cmsg 之前**。接收端未置 `SOCK_PASSCRED` 时**不交付** `SCM_CREDENTIALS`（无论 skb 上有没有凭证，显式的也一样） |
 | `recvfrom`/`read` 路径的凭证 | `lx_sp_read` 只回数据 | **不动（边界如实写）** | 内核里 `recvfrom` 也走 `recvmsg`（`msg_control == NULL`）：PASSCRED 置位时内部置 `MSG_CTRUNC` 但用户看不到 `msg_flags`，数据返回值不受影响——与本层现状一致；记录必须被消费（不重复交付） |
 | `SO_PASSPIDFD`/`SO_PEERGROUPS`/`SO_PEERSEC` | `-ENOPROTOOPT` | **不做** | T31/T33 已列；没有 pidfd 跨进程凭证与安全模块，硬给假值就是假通过 |
 | 命名 socket、AF_INET control、T23/T31/T33 其余边界 | 既有口径 | **不动** | T31/T32/T33 已冻结 |
@@ -37,7 +38,7 @@ Linux 上 `net/unix/af_unix.c` 的 `maybe_add_creds()` 在**发送端或接收�
 ### 1.2 诚实边界（先说清楚不做什么）
 
 1. **只有 socketpair（匿名 AF_UNIX 对）**；AF_INET 侧的 `SO_PASSCRED`/`SO_PEERCRED` 走 `lx_setsockopt`/`lx_getsockopt` 原逻辑，不变。
-2. **单用户单进程槽**：凭证永远是 `{pid = 当前任务号, uid = 0, gid = 0}`；`SO_PEERCRED` 是创建 socketpair 那一刻的任务号（本层 socketpair 由当前任务创建，两端都是它）。没有 `CAP_SYS_ADMIN` 分支、没有多用户 euid/egid 区分。
+2. **单用户单进程槽**：凭证永远是 `{pid = 当前任务号, uid = 0, gid = 0}`；**接收端是否交付 `SCM_CREDENTIALS` 只由接收端自己的 `SO_PASSCRED` 决定**（`__scm_recv_common` 的 `test_bit(SOCK_PASSCRED, &sock->flags)`），发送端单独置位仅让记录带凭证、对接收端不可见；`SO_PEERCRED` 是创建 socketpair 那一刻的任务号（本层 socketpair 由当前任务创建，两端都是它）。没有 `CAP_SYS_ADMIN` 分支、没有多用户 euid/egid 区分。
 3. **字节流（SOCK_STREAM）没有 skb 边界**：自动凭证在**每次 `sendmsg`/`write`/`sendto` 成功写入整段数据时**记入该方向管道队首/尾的 SCM 记录（每条写一段配一条记录）；`recvmsg` 读到有记录覆盖的字节时交付对应记录的凭证。跨多条记录的一次读（例如一次读 8 字节覆盖两条各 4 字节的写）只交付**第一条**记录的凭证并消费其记录（镜像本层 T31 对 `SCM_RIGHTS` 的记录锚定规则；Linux 按 skb 边界只取首条 skb 的凭证，并不把多条写者拼接）。DGRAM/SEQPACKET 天然一条报文一条记录，每报文独立凭证。
 4. **`SO_PEERCRED` 是创建时快照**：之后当前任务号变化（例如 fork 子进程）不改变已存在 socketpair 的 peercred（Linux 也是 `init_peercred` 一次性记录）。
 5. **能力边界**：无 `SO_PASSPIDFD`/`SO_PEERGROUPS`/`SO_PEERSEC`、无安全模块/LSM 标签、无跨进程 fd 传递（沿用 T31 边界）；凭证 cmsg 的 `cmsg_len` 依 ILP32/LP64 两套布局（与 T31 相同 `LX_CMSG_HDR_SIZE`/`LX_CMSG_DATOFF`）。
@@ -64,11 +65,11 @@ Linux 上 `net/unix/af_unix.c` 的 `maybe_add_creds()` 在**发送端或接收�
 4. **getsockopt(SO_PASSCRED) 判序**：返回 `int` 0/1（4 字节）；`lenp` 指向 0 长度 → 返回 0、数据缓冲不写、`lenp` 写回 0；`lenp` 给 2 → 只写 2 字节、`lenp` 写回 2；`lenp` 给 8 → 写 4 字节、`lenp` 写回 4；`lenp` 值 -1 → `-EINVAL`；`lenp` 或 `optval` 坏指针 → `-EFAULT`。
 5. **SO_PEERCRED**：两端都返回 12 字节 `{pid=当前任务号, uid=0, gid=0}`；`lenp` 给 20 → 写 12 字节、`lenp` 写回 12；`lenp` 给 4 → 只写前 4 字节（pid）、`lenp` 写回 4；`lenp` 给 -1 → `-EINVAL`；坏指针 `-EFAULT`。socketpair 创建后任务号不变时重复查读数一致。
 6. **自动凭证——接收端置 PASSCRED**：A、B 一对 STREAM；对 B 设 `SO_PASSCRED=1`；A 普通 `send(p[0], "ABC", 3, 0)`；B `recvmsg`（给足 control 缓冲如 64 字节）→ 返回 3、数据 "ABC"、`msg_flags` 无 `MSG_CTRUNC`、control 中第一条 cmsg `level=SOL_SOCKET`、`type=SCM_CREDENTIALS`、`cmsg_len=CMSG_LEN(12)`、ucred=`{当前 task,0,0}`。
-7. **自动凭证——发送端置 PASSCRED**：对 A 设 `SO_PASSCRED=1`（B 未设）；A `send` 3 字节；B `recvmsg` 仍收到 `SCM_CREDENTIALS`（镜像 `unix_passcred_enabled(sock, other)` 任一端置位）。
+7. **发送端单独置 PASSCRED 不交付**：对 A 设 `SO_PASSCRED=1`（B 未设）；A `send` 3 字节；B `recvmsg`（带 control 缓冲）→ 返回 3、**没有** `SCM_CREDENTIALS` cmsg、`msg_flags` 无 `MSG_CTRUNC`（镜像 `__scm_recv_common` 只看接收端 flag）；随后对 B 也设 `SO_PASSCRED=1`，A 再 `send` 3 字节，B `recvmsg` → 返回 3 且收到 `SCM_CREDENTIALS{当前 task,0,0}`（任一端置位时发送侧 `maybe_add_creds` 都已让记录带凭证）。
 8. **未置位则无凭证**：两端都不设 PASSCRED；A `send` 3 字节；B `recvmsg` 返回 3、无 cmsg、control 未被写、`msg_flags` 无 `MSG_CTRUNC`。
-9. **显式 SCM_CREDENTIALS**：A `sendmsg` 带显式 `SCM_CREDENTIALS{pid=0,uid=0,gid=0}`（未置 PASSCRED）；B 未设 PASSCRED 但 `recvmsg`（带 control 缓冲）→ 收到 `SCM_CREDENTIALS`，pid 为当前任务号、uid/gid=0；显式 `pid=当前任务` 同样交付；`uid=1` 仍 `-EPERM`、`cmsg_len` 错仍 `-EINVAL`（T31 规则不破）。
-10. **control 缓冲不足 / NULL**：B 设 PASSCRED，A `send` 3 字节；B 用 `recvmsg` 且 control 缓冲只有 8 字节（< `CMSG_DATOFF`+12）→ 返回 3、`msg_flags` 含 `MSG_CTRUNC`、control 里没有完整 cmsg；`control=NULL, controllen=0` → 返回 3、`msg_flags` 含 `MSG_CTRUNC`。
-11. **凭证与 SCM_RIGHTS 顺序**：A 设 PASSCRED（或 B 设 PASSCRED），A 建管道 `(pr,pw)` 并 `sendmsg(p[0], 4B + SCM_RIGHTS(pr))`，然后关 `pr`；B `recvmsg`（control 缓冲 128 字节）→ 返回 4、新 fd 已装好且可读回与 `pw` 写入一致的字节；control 中**第一条** cmsg 是 `SCM_CREDENTIALS`（pid 当前任务/0/0），**第二条**是 `SCM_RIGHTS`（含新 fd）；`msg_flags` 无 `MSG_CTRUNC`；两条 cmsg 对齐步长按 ILP32/LP64。
+9. **显式 SCM_CREDENTIALS**：A `sendmsg` 带显式 `SCM_CREDENTIALS{pid=0,uid=0,gid=0}`、两端都未置 PASSCRED；B `recvmsg`（带 control 缓冲）→ 返回数据、**没有** cmsg（接收端未置位不交付）；给 B 设 `SO_PASSCRED=1` 后 A 再显式发一条（`pid=当前任务` 或 `pid=0`）→ B `recvmsg` 收到 `SCM_CREDENTIALS`，pid 为当前任务号、uid/gid=0；显式 `uid=1` 仍 `-EPERM`、`cmsg_len` 错仍 `-EINVAL`（T31 规则不破）。
+10. **control 缓冲不足 / NULL**：B 设 PASSCRED，A `send` 3 字节；B 用 `recvmsg` 且 control 缓冲只有 8 字节（< `CMSG_HDR_SIZE`，`put_cmsg` 第一道）→ 返回 3、`msg_flags` 含 `MSG_CTRUNC`、control 里没有完整 cmsg；`control=NULL, controllen=0` → 返回 3、`msg_flags` 含 `MSG_CTRUNC`；B 未设 PASSCRED 时同样 `control=NULL` 但消息无 fd → 返回 3、**无** `MSG_CTRUNC`。
+11. **凭证与 SCM_RIGHTS 顺序**：B 设 `SO_PASSCRED=1`，A 建管道 `(pr,pw)` 并 `sendmsg(p[0], 4B + SCM_RIGHTS(pr))`，然后关 `pr`；B `recvmsg`（control 缓冲 128 字节）→ 返回 4、新 fd 已装好且可读回与 `pw` 写入一致的字节；control 中**第一条** cmsg 是 `SCM_CREDENTIALS`（pid 当前任务/0/0），**第二条**是 `SCM_RIGHTS`（含新 fd）；`msg_flags` 无 `MSG_CTRUNC`；两条 cmsg 对齐步长按 ILP32/LP64。
 12. **DGRAM / SEQPACKET 每报文凭证**：DGRAM 对，B 设 PASSCRED；A 先 `send` "oo" 再 `send` "pp"（两次独立 sendmsg 路径）；B 两次 `recvmsg` 各收到 2 字节与各自的 `SCM_CREDENTIALS`（第一次消费记录后第二次仍有新记录）；SEQPACKET 同样成立（且 `MSG_TRUNC`/整条语义不破）。
 13. **PEEK 不消费**：B 设 PASSCRED，A send "xy"；B `recvmsg(MSG_PEEK)` → 返回 2 且带凭证 cmsg；再 `recvmsg` → 仍返回 2 且仍带凭证 cmsg；再 `recvmsg(MSG_DONTWAIT)` → `-EAGAIN`。
 14. **recvfrom 消耗凭证记录**：B 设 PASSCRED，A send "zz"；B `recvfrom` 读走 2 字节（返回 2）；之后 A 再 send "ww" 且 B 关掉 PASSCRED 再 `recvmsg` → 返回 2 且无 cmsg（旧记录不串到新消息）。
@@ -80,9 +81,9 @@ Linux 上 `net/unix/af_unix.c` 的 `maybe_add_creds()` 在**发送端或接收�
 1. `setsockopt(SO_PASSCRED)` 忽略 `optlen` 直接读 4 字节：判据 2 的 `optlen=3` 得 0 而不是 `-EINVAL`，红。
 2. 把 `SO_PASSCRED` 记成整对共享一个位而不是按端点：判据 3 红。
 3. `getsockopt(SO_PASSCRED)`/`SO_PEERCRED` 不按 Linux `len` 判序（例如不管 `lenp` 值总写 4/12 字节）：判据 4/5 的 `lenp=2`/`lenp=4`/`lenp=-1` 红。
-4. 只在接收端设 PASSCRED 才补凭证（漏了发送端）：判据 7 红；反过来只在发送端设才补：判据 6 红。
+4. 接收侧交付凭证 cmsg 不看接收端 flag（只看记录有没有凭证）：判据 7 前半（B 未置位却收到 cmsg）红；接收侧不看记录凭证、凭接收端 flag 临时编一个：判据 9（显式凭证 / 未设 PASSCRED 的 B）红。
 5. 不设 PASSCRED 也自动塞凭证：判据 8 红。
-6. 显式 `SCM_CREDENTIALS` 仍只校验不交付：判据 9 红。
+6. 显式 `SCM_CREDENTIALS` 仍只校验不保存/不交付：判据 9 后半（B 置位后收不到）红。
 7. control 不够或 NULL 仍正常无 `MSG_CTRUNC`：判据 10 红。
 8. 先写 `SCM_RIGHTS` 再写 `SCM_CREDENTIALS`（顺序反）：判据 11 红。
 9. PEEK 把凭证记录消费掉或第二次读不到：判据 13 红。
@@ -96,7 +97,7 @@ Linux 上 `net/unix/af_unix.c` 的 `maybe_add_creds()` 在**发送端或接收�
 - **setsockopt（`lx_sp_op_local` case 4u）**：从 `p_ctx` 取 `level`(arg1)、`opt`(arg2)、`optval`(arg3)、`optlen`(arg4)；`level != SOL_SOCKET` 或 `opt != SO_PASSCRED` → `-ENOPROTOOPT`；`optlen < 4` → `-EINVAL`；`optval==NULL` 或 `copy_from_user(&v,optval,4)` 失败 → `-EFAULT`；`v != 0` 置位、否则清位（`s_sp[sp].passcred |= epbit` / `&= ~epbit`）；返回 0。
 - **getsockopt（case 5u）**：`level != SOL_SOCKET` 或未知 opt → `-ENOPROTOOPT`；先 `copy_from_user(&len, lenp, 4)` 失败 `-EFAULT`；`len < 0` `-EINVAL`；`SO_PASSCRED`：`n = min(len, 4)`、`v = !!test_bit`，`n>0` 时 `copy_to_user(val,&v,n)` 失败 `-EFAULT`，然后 `copy_to_user(lenp,&n,4)` 失败 `-EFAULT`；`SO_PEERCRED`：`ucred[3] = {peer_pid, 0, 0}`，`n = min(len, 12)`，拷贝 `n` 字节失败 `-EFAULT`，写回 `n`。保留 `SO_TYPE`/`SO_DOMAIN`/`SO_ERROR` 现有分支原样。
 - **发送侧**：`lx_cmsg_parse_send` 增加输出参数（例如 `int32 *p_has_cred, int32 *p_cpid, int32 *p_cuid, int32 *p_cgid`）或在成功时写入调用方传入的小结构；显式 `SCM_CREDENTIALS` 校验通过后把 `pid`（若为 0 归一成当前任务号）/0/0 存下；校验失败路径保持原 errno。`lx_sp_sendmsg` 在 `lx_sp_write` 成功且 `rc == total` 后：若显式凭证有则用它，否则若 `s_sp[sp].passcred` 或对端 passcred（发送端或接收端任一）置位则填 `{当前 task, 0, 0}`；有凭证（或 nfd>0）时需要一条 SCM 记录——`lx_scm_push` 扩成可带凭证（或新增 `lx_scm_push_cred` / 扩签名调用点全改）；记录满仍 `-EAGAIN` 且把已写数据留管道（T31 既有语义，注明边界）？——注意 T31 现状是写数据后才 push，push 失败返回错误但数据已写入；本批保持一致并如实写边界，不新造假行为。若既无 nfd 也无凭证，不建记录。**普通写路径**（`lx_sp_write` 被 `write`/`sendto` 调用）+ 任一端 passcred 时也要自动凭证：在 `lx_sp_write` 成功写完 `want` 字节后调用统一助手 `lx_sp_maybe_cred(wpi, sp, ep, nbytes)` 建一条无 fd 带凭证的记录（内部调 `lx_scm_push` 扩签名）；`lx_sp_sendmsg` 也走同一助手避免两套。注意 `lx_sp_write` 被多段阻塞重放调用：只有整段写完（返回 `want`）时记一条凭证记录，与 Linux 一条 sendmsg 一条 skb 对齐；分段的边界在 §1.2 第 3 条写清。
-- **接收侧**：`lx_sp_recvmsg` 在 `res > 0` 且 `peek==0` 时，从 `lx_scm_take` 同时取回 `has_cred/cred_pid/cred_uid/cred_gid`（扩 `lx_scm_take` 输出参数或在管道首记录取凭证；注意 T33 的 `lx_scm_splice_consume` 不交付凭证，保持丢弃）；若接收端点 `passcred` 置位且取到的记录没有显式凭证，则用 `{当前 task, 0, 0}`？——**不**： Linux 是在发送时就写 skb 的，接收端后来才设 PASSCRED 不会凭空产生凭证；正确做法：发送时由「任一端 passcred」决定是否写入记录，接收时只交付记录里存的凭证。记录有凭证则交付一条 `SCM_CREDENTIALS` cmsg（先算空间：control 需容 `CMSG_DATOFF + 12`；不够或 `control==NULL` 置 `ctrunc=1`；够则写在 offset 0，`SCM_RIGHTS` 写在 `LX_CMSG_SPACE(12)` 之后）；`ctrunc` 已有逻辑继续用于 fd；总 `msg_flags |= MSG_CTRUNC`。若 `peek==1` 且记录有凭证，也按记录当前状态交付凭证（不消费记录）。为让 PEEK 能拿到凭证，`lx_scm_take` 的 peek 路径改为只读不消费（或在 recvmsg 里 peek 时单独读队首 record 的凭证）。
+- **接收侧**：`lx_sp_recvmsg` 在 `res > 0` 且 `peek==0` 时，从 `lx_scm_take` 同时取回 `has_cred/cred_pid/cred_uid/cred_gid`（扩 `lx_scm_take` 输出参数或在管道首记录取凭证；注意 T33 的 `lx_scm_splice_consume` 不交付凭证，保持丢弃）；发送时由 `unix_passcred_enabled`（发送端或接收端任一端 passcred，或对端已无读者）决定是否把凭证写进记录；接收时只在**接收端自身** `passcred` 置位时交付记录里存的凭证（`__scm_recv_common` 的 `test_bit(SOCK_PASSCRED, &sock->flags)`；接收端后来才设位也不会凭空产生凭证——新发一条才有）。接收端 `passcred` 置位时：`control==NULL` 或 `controllen < LX_CMSG_HDR_SIZE` → `ctrunc=1` 不写；`controllen < LX_CMSG_LEN(12)` → `ctrunc=1` 且按 `controllen` 截断写（`cmsg_len = controllen`，数据写 `controllen - LX_CMSG_DATOFF` 字节）；够写完整 `SCM_CREDENTIALS`；随后 `SCM_RIGHTS` 接在 `LX_CMSG_SPACE(12)` 之后，按剩余 `controllen` 判断是否装得下（装不下置 `MSG_CTRUNC`，不装多余 fd）。`control==NULL` 时即使接收端未置 passcred，只要记录带 fd 也置 `MSG_CTRUNC`（镜像 `scm->fp` 条件）。若 `peek==1` 且记录有凭证，也按记录当前状态交付凭证（不消费记录）。为让 PEEK 能拿到凭证，`lx_scm_take` 的 peek 路径改为只读不消费（或在 recvmsg 里 peek 时单独读队首 record 的凭证）。
 - **C 语言口径**：内核无 `uint64` typedef，用 `unsigned long long`/`long long`；`kernelsrc/src/arkrtos_linux_abi.c` 与 `kernelsrc/tests/test_linux_abi_host.c` 是 CRLF-pure，改文件必须二进制读写并校验 `b.count(b'\n')==b.count(b'\r\n')`。
 - **测试数据区**：`t_t34()` 的偏移避开 `T31_*`（0x20000 段）与既有 `T_*_OFF`；socketpair 夹具复用 T23/T31/T33 现有写法；`LX_MAX_FD=8` 注意关掉不再用的 fd。
 
