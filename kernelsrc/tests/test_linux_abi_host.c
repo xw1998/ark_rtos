@@ -18505,7 +18505,7 @@ static void t_t5_select(t_ctx *c)
                8UL, 0UL);
     ck_ret(c, -T_EFAULT, "timerfd 到期但缓冲越窗 → -EFAULT");
     (void)call(c, T_NR_READ, (unsigned long)tfd, 0UL, 8UL, 0UL);
-    ck_ret(c, -T_EFAULT, "timerfd 读缓冲为 0 → -EFAULT");
+    ck_ret(c, -T_EAGAIN, "timerfd EFAULT 已消费 ticks，再读无到期且 buf=0 → -EAGAIN");
 
     /* ---------------------- C. signalfd：参数 / 表满 / 读越窗 -------- */
     fresh(c);
@@ -18542,7 +18542,7 @@ static void t_t5_select(t_ctx *c)
     (void)call(c, T_NR_SIGNALFD4, (unsigned long)efd[0], u_ptr(T_OBJ2_OFF),
                (unsigned long)T_SIGSET_BYTES, 0UL);
     ck_ret(c, -T_EINVAL, "signalfd4 改掩码但目标非 signalfd → -EINVAL");
-    /* 有 pending 时读缓冲越窗：信号必须还回 pending（不凭空丢） */
+    /* 有 pending 时读缓冲越窗：Linux 先出队再拷贝，失败信号已消费 */
     u_put32(T_SET_OFF + 0u, 0x200u);
     u_put32(T_SET_OFF + 4u, 0u);
     (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T_SET_OFF), 0UL,
@@ -18553,7 +18553,7 @@ static void t_t5_select(t_ctx *c)
     ck_ret(c, -T_EFAULT, "signalfd 读缓冲越窗 → -EFAULT");
     (void)call(c, T_NR_READ, (unsigned long)sfd, u_ptr(T_SFD_OFF),
                (unsigned long)T_SFD_BYTES, 0UL);
-    ck_ret(c, (int32)T_SFD_BYTES, "越窗失败后信号仍在 → 正常读走");
+    ck_ret(c, -T_EAGAIN, "越窗 EFAULT 后信号已消费 → 再读 -EAGAIN");
 
     /* ---------------------- D. inotify：表满 / watch 满 / rm 边界 ---- */
     fresh(c);
@@ -19653,7 +19653,7 @@ static void t_t6(t_ctx *c)
         (void)call(c, T_NR_INOTIFY_INIT1, 0UL, 0UL, 0UL, 0UL);
         ino = (int32)c->ret;
         (void)call(c, T_NR_WRITE, (unsigned long)ino, u_ptr(T_DATA_OFF), 8UL, 0UL);
-        ck_ret(c, -T_EINVAL, "write(inotify) → -EINVAL");
+        ck_ret(c, -T_EBADF, "write(inotify) → -EBADF");
         (void)call(c, T_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
         pfd = (int32)c->ret;
         (void)call(c, T_NR_READ, (unsigned long)pfd, u_ptr(T_DATA_OFF), 8UL, 0UL);
@@ -19825,7 +19825,7 @@ static void t_t6(t_ctx *c)
         sfd = (int32)c->ret;
         ck(sfd >= 3, "signalfd 建成");
         (void)call(c, T_NR_READ, (unsigned long)sfd, 0UL, 128UL, 0UL);
-        ck_ret(c, -T_EFAULT, "signalfd 读 ua=0 → -EFAULT");
+        ck_ret(c, -T_EAGAIN, "signalfd 无 pending 且 ua=0 → -EAGAIN（空先于 buf）");
         (void)call(c, T_NR_READ, (unsigned long)sfd, u_ptr(T_SFD_OFF), 128UL, 0UL);
         ck_ret(c, -T_EAGAIN, "signalfd 无命中读无端口 → -EAGAIN");
         g_restart_rc  = 0;
@@ -36116,6 +36116,607 @@ static void t_t47(t_ctx *c)
     fresh(c);
 }
 
+
+/* ================================================================ T48
+ * POSIX AIO 补齐 timerfd / signalfd 受限真实现 + 其余非寻址对象提交期
+ * 判序。全部经真实入口（io_setup/io_submit/io_getevents 与
+ * timerfd_create/signalfd4/rt_sigprocmask/kill/inotify_init1/epoll_create1/
+ * pidfd_open/memfd_secret/io_uring_setup/landlock_create_ruleset）。
+ * 判据见 T48 文档 §2。 */
+#define T48_CTX_OFF    (0x51000u)
+#define T48_ICB_OFF    (0x51040u)
+#define T48_LIST_OFF   (0x51080u)
+#define T48_EV_OFF     (0x510C0u)
+#define T48_BUF_OFF    (0x51100u)
+#define T48_BUF2_OFF   (0x51200u)
+#define T48_IOV_OFF    (0x51300u)
+#define T48_FD_OFF     (0x51400u)
+#define T48_TMS_OFF    (0x51500u)
+#define T48_SET_OFF    (0x51520u)
+#define T48_SFD_OFF    (0x51600u)
+#define T48_MASK_OFF   (0x51700u)
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+static void t48_iov(uint32 idx, unsigned long base, unsigned long long len)
+{
+    uint32 pair = t9_psz();
+    uint32 off  = T48_IOV_OFF + (idx * 2u * pair);
+
+    if(T_ABI_ILP32 == 1)
+    {
+        u_put32(off, (uint32)base);
+        u_put32(off + 4u, (uint32)len);
+    }
+    else
+    {
+        u_put64(off, (unsigned long long)base);
+        u_put64(off + 8u, len);
+    }
+}
+
+#endif /* ARKRTOS_USE_LINUX_SELECT == 1 */
+
+static unsigned long long t48_setup(t_ctx *c)
+{
+    u_put64(T48_CTX_OFF, 0ull);
+    (void)call(c, T_NR_IO_SETUP, 8UL, u_ptr(T48_CTX_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T48: io_setup(8) -> 0");
+    return u_get64(T48_CTX_OFF);
+}
+
+static int32 t48_sub(t_ctx *c, unsigned long long ctx, uint32 op, uint32 fd,
+                     unsigned long buf, unsigned long long nb, long long ofs)
+{
+    (void)t9_iocb(T48_ICB_OFF, op, fd, buf, nb, ofs, 0x4811ull, 0u, 0u);
+    return t9_submit(c, ctx, T48_ICB_OFF, 1u);
+}
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+static unsigned long t48_ev(t_ctx *c, unsigned long long ctx)
+{
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                u_ptr(T48_EV_OFF), 0UL);
+    return (unsigned long)u_get64(T48_EV_OFF + 16u);
+}
+
+static void t48_arm(t_ctx *c, int32 tfd, uint32 now_ms, uint32 nsec)
+{
+    uint32 i;
+
+    g_ms = now_ms;
+    for(i = 0u; i < 16u; i++)
+    {
+        g_user[T48_TMS_OFF + i] = 0u;
+    }
+    u_put32(T48_TMS_OFF + 12u, nsec);
+    (void)call(c, T_NR_TIMERFD_SETTIME, (unsigned long)tfd, 0UL,
+               u_ptr(T48_TMS_OFF), 0UL);
+    ck_ret(c, 0, "T48: timerfd_settime 装 5ms");
+}
+
+static int32 t48_make_tfd(t_ctx *c)
+{
+    (void)call(c, T_NR_TIMERFD_CREATE, 1UL, (unsigned long)T_TFD_NONBLOCK,
+               0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T48: timerfd_create -> fd");
+    return (int32)c->ret;
+}
+
+static void t48_block_usr1(t_ctx *c)
+{
+    u_put32(T48_SET_OFF, 0x200u);
+    u_put32(T48_SET_OFF + 4u, 0u);
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T48_SET_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "T48: 屏蔽 SIGUSR1");
+}
+
+static int32 t48_make_sfd(t_ctx *c)
+{
+    u_put32(T48_MASK_OFF, 0x200u);
+    u_put32(T48_MASK_OFF + 4u, 0u);
+    (void)call(c, T_NR_SIGNALFD4, (unsigned long)(-1), u_ptr(T48_MASK_OFF),
+               (unsigned long)T_SIGSET_BYTES, (unsigned long)T_SFD_NONBLOCK);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T48: signalfd4 -> fd");
+    return (int32)c->ret;
+}
+
+static void t48_pending(t_ctx *c)
+{
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+}
+
+#endif /* ARKRTOS_USE_LINUX_SELECT == 1 */
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+static void t_t48_tfd(t_ctx *c)
+{
+    unsigned long long ctx;
+    int32  tfd;
+    int32  r;
+
+    fresh(c);
+    ctx = t48_setup(c);
+    tfd = t48_make_tfd(c);
+
+    /* 判据1：n=4 / n=0 → 完成 -EINVAL；到期时 ticks 不被消费 */
+    t48_arm(c, tfd, 1000u, 5000000u);
+    g_ms = 1006u;
+    r = t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)tfd, u_ptr(T48_BUF_OFF),
+                4ull, 0);
+    ck_u((unsigned long)(uint32)r, 1UL, "T48 判据1: timerfd PREAD n=4 提交");
+    ck_u(t48_ev(c, ctx), t47_neg(T_EINVAL),
+         "T48 判据1: timerfd 到期 PREAD n=4 = -EINVAL");
+    (void)t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)tfd, u_ptr(T48_BUF_OFF),
+                  0ull, 0);
+    ck_u(t48_ev(c, ctx), t47_neg(T_EINVAL),
+         "T48 判据1: timerfd 到期 PREAD n=0 = -EINVAL");
+    (void)t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)tfd, u_ptr(T48_BUF_OFF),
+                  8ull, 0);
+    ck_u(t48_ev(c, ctx), 8UL,
+         "T48 判据1: n=4 不消费 ticks，随后 n=8 仍读到 8");
+    ck_u((unsigned long)u_get64(T48_BUF_OFF), 1UL,
+         "T48 判据1: ticks = 1");
+
+    /* 判据2：未到期 n=8（正常 buf 与 buf=0）→ -EAGAIN；n=16 只写 8 字节 */
+    t48_arm(c, tfd, 2000u, 5000000u);
+    g_ms = 2000u;
+    (void)t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)tfd, u_ptr(T48_BUF_OFF),
+                  8ull, 0);
+    ck_u(t48_ev(c, ctx), t47_neg(T_EAGAIN),
+         "T48 判据2: timerfd 未到期 PREAD n=8 = -EAGAIN");
+    (void)t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)tfd, 0ul, 8ull, 0);
+    ck_u(t48_ev(c, ctx), t47_neg(T_EAGAIN),
+         "T48 判据2: timerfd 未到期 PREAD buf=0 = -EAGAIN");
+    g_ms = 2006u;
+    (void)t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)tfd, u_ptr(T48_BUF_OFF),
+                  8ull, 0);
+    ck_u(t48_ev(c, ctx), 8UL, "T48 判据2: 到期 PREAD n=8 = 8");
+    ck_u((unsigned long)u_get64(T48_BUF_OFF), 1UL, "T48 判据2: ticks=1");
+
+    t48_arm(c, tfd, 3000u, 5000000u);
+    g_ms = 3006u;
+    memset(&g_user[T48_BUF_OFF], 0xAA, 16u);
+    (void)t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)tfd, u_ptr(T48_BUF_OFF),
+                  16ull, 0);
+    ck_u(t48_ev(c, ctx), 8UL, "T48 判据2: PREAD n=16 = 8");
+    ck_u(u_get8(T48_BUF_OFF), 1UL, "T48 判据2: 首字节 01");
+    ck_u(u_get8(T48_BUF_OFF + 7u), 0UL, "T48 判据2: 第 8 字节写 0");
+    ck_u(u_get8(T48_BUF_OFF + 8u), 0xAAUL, "T48 判据2: 第 9 字节不碰");
+    ck_u(u_get8(T48_BUF_OFF + 15u), 0xAAUL, "T48 判据2: 第 16 字节不碰");
+
+    /* 判据3：buf=0 到期 → -EFAULT 且 ticks 已清零；offset 忽略与提交期校验 */
+    t48_arm(c, tfd, 4000u, 5000000u);
+    g_ms = 4006u;
+    (void)t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)tfd, 0ul, 8ull, 0);
+    ck_u(t48_ev(c, ctx), t47_neg(T_EFAULT),
+         "T48 判据3: timerfd 到期 PREAD buf=0 = -EFAULT");
+    (void)t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)tfd, u_ptr(T48_BUF_OFF),
+                  8ull, 0);
+    ck_u(t48_ev(c, ctx), t47_neg(T_EAGAIN),
+         "T48 判据3: EFAULT 后 ticks 已清零 → 再读 -EAGAIN");
+
+    t48_arm(c, tfd, 5000u, 5000000u);
+    g_ms = 5006u;
+    (void)t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)tfd, u_ptr(T48_BUF_OFF),
+                  8ull, 8);
+    ck_u(t48_ev(c, ctx), 8UL, "T48 判据3: PREAD off=8 忽略 offset 正常读");
+    ck_u((unsigned long)u_get64(T48_BUF_OFF), 1UL, "T48 判据3: off=8 ticks=1");
+
+    r = t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)tfd, u_ptr(T48_BUF_OFF),
+                8ull, -1);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T48 判据3: timerfd PREAD off=-1 提交期 -EINVAL");
+    r = t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)tfd, u_ptr(T48_BUF_OFF),
+                8ull, 0x7FFFFFFFFFFFFFFFll);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T48 判据3: timerfd PREAD off=LLONG_MAX n=8 提交期 -EINVAL");
+    r = t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)tfd, u_ptr(T48_BUF_OFF),
+                8ull, 0x7FFFFFFFFFFFFFFFll - 8);
+    ck_u((unsigned long)(uint32)r, 1UL,
+         "T48 判据3: off=LLONG_MAX-8 n=8 提交成功");
+    ck_u(t48_ev(c, ctx), t47_neg(T_EAGAIN),
+         "T48 判据3: off=LLONG_MAX-8 未到期完成 -EAGAIN");
+
+    /* 判据4：PREADV 散布：4+8 → 段 0 写 01 00 00 00、段 1 前 4 字节写 0 */
+    t48_arm(c, tfd, 6000u, 5000000u);
+    g_ms = 6006u;
+    memset(&g_user[T48_BUF_OFF], 0xAA, 0x60u);
+    t48_iov(0u, u_ptr(T48_BUF_OFF), 4ull);
+    t48_iov(1u, u_ptr(T48_BUF_OFF + 0x20u), 8ull);
+    (void)t48_sub(c, ctx, T9_IOCB_PREADV, (uint32)tfd, u_ptr(T48_IOV_OFF),
+                  2ull, 0);
+    ck_u(t48_ev(c, ctx), 8UL, "T48 判据4: PREADV 4+8 总长 12 → 8");
+    ck_u(u_get8(T48_BUF_OFF), 1UL, "T48 判据4: 段 0 首字节 01");
+    ck_u(u_get8(T48_BUF_OFF + 1u), 0UL, "T48 判据4: 段 0 第 2 字节 00");
+    ck_u(u_get8(T48_BUF_OFF + 3u), 0UL, "T48 判据4: 段 0 末字节 00");
+    ck_u(u_get8(T48_BUF_OFF + 4u), 0xAAUL, "T48 判据4: 段 0 之后不碰");
+    ck_u(u_get8(T48_BUF_OFF + 0x20u), 0UL, "T48 判据4: 段 1 首字节 00");
+    ck_u(u_get8(T48_BUF_OFF + 0x23u), 0UL, "T48 判据4: 段 1 第 4 字节 00");
+    ck_u(u_get8(T48_BUF_OFF + 0x24u), 0xAAUL, "T48 判据4: 段 1 余 4 字节不碰");
+
+    /* 3+5 总长 8 按 iovec 顺序散布 */
+    t48_arm(c, tfd, 7000u, 5000000u);
+    g_ms = 7006u;
+    memset(&g_user[T48_BUF_OFF], 0xAA, 0x60u);
+    t48_iov(0u, u_ptr(T48_BUF_OFF), 3ull);
+    t48_iov(1u, u_ptr(T48_BUF_OFF + 0x40u), 5ull);
+    (void)t48_sub(c, ctx, T9_IOCB_PREADV, (uint32)tfd, u_ptr(T48_IOV_OFF),
+                  2ull, 0);
+    ck_u(t48_ev(c, ctx), 8UL, "T48 判据4: PREADV 3+5 总长 8 → 8");
+    ck_u(u_get8(T48_BUF_OFF), 1UL, "T48 判据4: 3+5 段 0 首字节 01");
+    ck_u(u_get8(T48_BUF_OFF + 2u), 0UL, "T48 判据4: 3+5 段 0 末字节 00");
+    ck_u(u_get8(T48_BUF_OFF + 3u), 0xAAUL, "T48 判据4: 3+5 段 0 后不碰");
+    ck_u(u_get8(T48_BUF_OFF + 0x40u), 0UL, "T48 判据4: 3+5 段 1 首字节 00");
+    ck_u(u_get8(T48_BUF_OFF + 0x44u), 0UL, "T48 判据4: 3+5 段 1 末字节 00");
+    ck_u(u_get8(T48_BUF_OFF + 0x45u), 0xAAUL, "T48 判据4: 3+5 段 1 后不碰");
+
+    /* 4+4 总长 8 → 8 */
+    t48_arm(c, tfd, 7500u, 5000000u);
+    g_ms = 7506u;
+    memset(&g_user[T48_BUF_OFF], 0xAA, 0x60u);
+    t48_iov(0u, u_ptr(T48_BUF_OFF), 4ull);
+    t48_iov(1u, u_ptr(T48_BUF_OFF + 0x40u), 4ull);
+    (void)t48_sub(c, ctx, T9_IOCB_PREADV, (uint32)tfd, u_ptr(T48_IOV_OFF),
+                  2ull, 0);
+    ck_u(t48_ev(c, ctx), 8UL, "T48 判据4: PREADV 4+4 → 8");
+    ck_u(u_get8(T48_BUF_OFF), 1UL, "T48 判据4: 4+4 段 0 首字节 01");
+    ck_u(u_get8(T48_BUF_OFF + 0x40u), 0UL, "T48 判据4: 4+4 段 1 首字节 00");
+    ck_u(u_get8(T48_BUF_OFF + 0x44u), 0xAAUL, "T48 判据4: 4+4 段 1 后不碰");
+
+    /* 总长 4 / cnt=0 → -EINVAL 且 ticks 不被消费 */
+    t48_arm(c, tfd, 8000u, 5000000u);
+    g_ms = 8006u;
+    t48_iov(0u, u_ptr(T48_BUF_OFF), 4ull);
+    (void)t48_sub(c, ctx, T9_IOCB_PREADV, (uint32)tfd, u_ptr(T48_IOV_OFF),
+                  1ull, 0);
+    ck_u(t48_ev(c, ctx), t47_neg(T_EINVAL),
+         "T48 判据4: PREADV 总长 4 → -EINVAL");
+    (void)t48_sub(c, ctx, T9_IOCB_PREADV, (uint32)tfd, u_ptr(T48_IOV_OFF),
+                  0ull, 0);
+    ck_u(t48_ev(c, ctx), t47_neg(T_EINVAL),
+         "T48 判据4: PREADV cnt=0 → -EINVAL");
+    (void)t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)tfd, u_ptr(T48_BUF_OFF),
+                  8ull, 0);
+    ck_u(t48_ev(c, ctx), 8UL, "T48 判据4: 短长度 EINVAL 后 ticks 仍在");
+    ck_u((unsigned long)u_get64(T48_BUF_OFF), 1UL, "T48 判据4: ticks=1");
+
+    /* 坏 iovec 表指针 + off=-1 → 提交期 -EFAULT（导入先于 offset 检查） */
+    r = t48_sub(c, ctx, T9_IOCB_PREADV, (uint32)tfd, 1ul, 2ull, -1);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EFAULT),
+         "T48 判据4: 坏 iovec 表 + off=-1 提交期 -EFAULT");
+
+    /* 判据5：PWRITE / PWRITEV / FSYNC 提交期 -EINVAL，不压事件 */
+    r = t48_sub(c, ctx, T9_IOCB_PWRITE, (uint32)tfd, u_ptr(T48_BUF_OFF),
+                8ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T48 判据5: timerfd PWRITE 提交期 -EINVAL");
+    t48_iov(0u, u_ptr(T48_BUF_OFF), 8ull);
+    r = t48_sub(c, ctx, T9_IOCB_PWRITEV, (uint32)tfd, u_ptr(T48_IOV_OFF),
+                1ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T48 判据5: timerfd PWRITEV 提交期 -EINVAL");
+    r = t48_sub(c, ctx, T9_IOCB_FSYNC, (uint32)tfd, 0ul, 0ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T48 判据5: timerfd FSYNC 提交期 -EINVAL");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 0UL, 1UL,
+                u_ptr(T48_EV_OFF), 0UL);
+    ck_ret(c, 0, "T48 判据5: 提交期失败不压事件");
+
+    fresh(c);
+}
+
+static void t_t48_sfd(t_ctx *c)
+{
+    unsigned long long ctx;
+    int32  sfd;
+    int32  r;
+
+    fresh(c);
+    ctx = t48_setup(c);
+    t48_block_usr1(c);
+    sfd = t48_make_sfd(c);
+
+    /* 判据6：n=64（无/有 pending）→ -EINVAL 且 pending 不被消费 */
+    (void)t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)sfd, u_ptr(T48_SFD_OFF),
+                  64ull, 0);
+    ck_u(t48_ev(c, ctx), t47_neg(T_EINVAL),
+         "T48 判据6: signalfd 无 pending PREAD n=64 = -EINVAL");
+    t48_pending(c);
+    (void)t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)sfd, u_ptr(T48_SFD_OFF),
+                  64ull, 0);
+    ck_u(t48_ev(c, ctx), t47_neg(T_EINVAL),
+         "T48 判据6: signalfd 有 pending PREAD n=64 = -EINVAL");
+    (void)t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)sfd, u_ptr(T48_SFD_OFF),
+                  128ull, 0);
+    ck_u(t48_ev(c, ctx), 128UL,
+         "T48 判据6: 短长度 EINVAL 后 pending 仍在，n=128 读到 128");
+    ck_u((unsigned long)u_get32(T48_SFD_OFF), 10UL,
+         "T48 判据6: signo = 10");
+    (void)t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)sfd, u_ptr(T48_SFD_OFF),
+                  128ull, 0);
+    ck_u(t48_ev(c, ctx), t47_neg(T_EAGAIN),
+         "T48 判据6: signalfd 无 pending n=128 = -EAGAIN");
+    (void)t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)sfd, 0ul, 128ull, 0);
+    ck_u(t48_ev(c, ctx), t47_neg(T_EAGAIN),
+         "T48 判据6: signalfd 无 pending n=128 buf=0 = -EAGAIN");
+
+    /* 判据7：n=128 有 pending；n=200 只写 128；buf=0 消费；off=8 忽略 */
+    t48_pending(c);
+    memset(&g_user[T48_SFD_OFF], 0xAA, 128u);
+    (void)t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)sfd, u_ptr(T48_SFD_OFF),
+                  128ull, 0);
+    ck_u(t48_ev(c, ctx), 128UL, "T48 判据7: signalfd n=128 有 pending = 128");
+    ck_u((unsigned long)u_get32(T48_SFD_OFF), 10UL, "T48 判据7: signo = 10");
+    ck_u(u_get8(T48_SFD_OFF + 4u), 0UL, "T48 判据7: siginfo 其余清零");
+
+    t48_pending(c);
+    memset(&g_user[T48_BUF_OFF], 0xAA, 200u);
+    (void)t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)sfd, u_ptr(T48_BUF_OFF),
+                  200ull, 0);
+    ck_u(t48_ev(c, ctx), 128UL, "T48 判据7: signalfd n=200 = 128");
+    ck_u((unsigned long)u_get32(T48_BUF_OFF), 10UL, "T48 判据7: n=200 signo=10");
+    ck_u(u_get8(T48_BUF_OFF + 128u), 0xAAUL, "T48 判据7: 128..199 不碰");
+    ck_u(u_get8(T48_BUF_OFF + 199u), 0xAAUL, "T48 判据7: 末字节不碰");
+
+    t48_pending(c);
+    (void)t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)sfd, 0ul, 128ull, 0);
+    ck_u(t48_ev(c, ctx), t47_neg(T_EFAULT),
+         "T48 判据7: signalfd 有 pending PREAD buf=0 = -EFAULT");
+    (void)t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)sfd, u_ptr(T48_SFD_OFF),
+                  128ull, 0);
+    ck_u(t48_ev(c, ctx), t47_neg(T_EAGAIN),
+         "T48 判据7: buf=0 EFAULT 后信号已消费 → 再读 -EAGAIN");
+
+    t48_pending(c);
+    (void)t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)sfd, u_ptr(T48_SFD_OFF),
+                  128ull, 8);
+    ck_u(t48_ev(c, ctx), 128UL, "T48 判据7: PREAD off=8 忽略 offset 正常读");
+    ck_u((unsigned long)u_get32(T48_SFD_OFF), 10UL, "T48 判据7: off=8 signo=10");
+
+    r = t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)sfd, u_ptr(T48_SFD_OFF),
+                128ull, -1);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T48 判据7: signalfd PREAD off=-1 提交期 -EINVAL");
+
+    /* 判据8：PREADV 4+124 散布；64+129 只写 128；64+63 → EINVAL 且保留 */
+    t48_pending(c);
+    memset(&g_user[T48_BUF_OFF], 0xAA, 0x100u);
+    t48_iov(0u, u_ptr(T48_BUF_OFF), 4ull);
+    t48_iov(1u, u_ptr(T48_BUF_OFF + 0x80u), 124ull);
+    (void)t48_sub(c, ctx, T9_IOCB_PREADV, (uint32)sfd, u_ptr(T48_IOV_OFF),
+                  2ull, 0);
+    ck_u(t48_ev(c, ctx), 128UL, "T48 判据8: PREADV 4+124 = 128");
+    ck_u((unsigned long)u_get32(T48_BUF_OFF), 10UL,
+         "T48 判据8: 段 0 首 4 字节为 signo=10");
+    ck_u(u_get8(T48_BUF_OFF + 4u), 0xAAUL, "T48 判据8: 段 0 之后不碰");
+    ck_u(u_get8(T48_BUF_OFF + 0x80u), 0UL, "T48 判据8: 段 1 首字节 0");
+    ck_u(u_get8(T48_BUF_OFF + 0xFBu), 0UL, "T48 判据8: 段 1 末字节 0");
+    ck_u(u_get8(T48_BUF_OFF + 0xFCu), 0xAAUL, "T48 判据8: 段 1 之后不碰");
+
+    t48_pending(c);
+    memset(&g_user[T48_BUF_OFF], 0xAA, 0x200u);
+    t48_iov(0u, u_ptr(T48_BUF_OFF), 64ull);
+    t48_iov(1u, u_ptr(T48_BUF_OFF + 0x100u), 129ull);
+    (void)t48_sub(c, ctx, T9_IOCB_PREADV, (uint32)sfd, u_ptr(T48_IOV_OFF),
+                  2ull, 0);
+    ck_u(t48_ev(c, ctx), 128UL, "T48 判据8: PREADV 64+129 总长 193 → 128");
+    ck_u((unsigned long)u_get32(T48_BUF_OFF), 10UL,
+         "T48 判据8: 64+129 段 0 signo=10");
+    ck_u(u_get8(T48_BUF_OFF + 0x100u), 0UL, "T48 判据8: 段 1 首字节写 0");
+    ck_u(u_get8(T48_BUF_OFF + 0x13Fu), 0UL, "T48 判据8: 第 128 字节写 0");
+    ck_u(u_get8(T48_BUF_OFF + 0x140u), 0xAAUL, "T48 判据8: 多余 65 字节不碰");
+    ck_u(u_get8(T48_BUF_OFF + 0x180u), 0xAAUL, "T48 判据8: 末字节不碰");
+
+    t48_pending(c);
+    t48_iov(0u, u_ptr(T48_BUF_OFF), 64ull);
+    t48_iov(1u, u_ptr(T48_BUF_OFF + 0x100u), 63ull);
+    (void)t48_sub(c, ctx, T9_IOCB_PREADV, (uint32)sfd, u_ptr(T48_IOV_OFF),
+                  2ull, 0);
+    ck_u(t48_ev(c, ctx), t47_neg(T_EINVAL),
+         "T48 判据8: PREADV 64+63 总长 127 → -EINVAL");
+    (void)t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)sfd, u_ptr(T48_SFD_OFF),
+                  128ull, 0);
+    ck_u(t48_ev(c, ctx), 128UL, "T48 判据8: 127 失败后 pending 仍不丢");
+    ck_u((unsigned long)u_get32(T48_SFD_OFF), 10UL,
+         "T48 判据8: 随后 n=128 仍读到 signo=10");
+
+    /* 判据9：PWRITE / PWRITEV / FSYNC 提交期 -EINVAL */
+    r = t48_sub(c, ctx, T9_IOCB_PWRITE, (uint32)sfd, u_ptr(T48_SFD_OFF),
+                128ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T48 判据9: signalfd PWRITE 提交期 -EINVAL");
+    t48_iov(0u, u_ptr(T48_SFD_OFF), 128ull);
+    r = t48_sub(c, ctx, T9_IOCB_PWRITEV, (uint32)sfd, u_ptr(T48_IOV_OFF),
+                1ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T48 判据9: signalfd PWRITEV 提交期 -EINVAL");
+    r = t48_sub(c, ctx, T9_IOCB_FSYNC, (uint32)sfd, 0ul, 0ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T48 判据9: signalfd FSYNC 提交期 -EINVAL");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 0UL, 1UL,
+                u_ptr(T48_EV_OFF), 0UL);
+    ck_ret(c, 0, "T48 判据9: 提交期失败不压事件");
+
+    fresh(c);
+}
+
+#endif /* ARKRTOS_USE_LINUX_SELECT == 1 */
+
+static void t_t48_other(t_ctx *c)
+{
+    unsigned long long ctx;
+    int32  r;
+    int32  fd;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ctx = t48_setup(c);
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    /* inotify：PREAD/PREADV（含坏 iovec 表）→ 提交期 -EINVAL；
+     * PWRITE/PWRITEV（含 off=-1）→ 提交期 -EBADF；FSYNC → -EINVAL */
+    (void)call(c, T_NR_INOTIFY_INIT1, 0UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T48 判据10: inotify_init1 -> fd");
+    fd = (int32)c->ret;
+    r = t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)fd, u_ptr(T48_BUF_OFF),
+                8ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T48 判据10: inotify PREAD 提交期 -EINVAL");
+    r = t48_sub(c, ctx, T9_IOCB_PREADV, (uint32)fd, 1ul, 2ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T48 判据10: inotify PREADV 坏 iovec 表 提交期 -EINVAL");
+    r = t48_sub(c, ctx, T9_IOCB_PWRITE, (uint32)fd, u_ptr(T48_BUF_OFF),
+                8ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EBADF),
+         "T48 判据10: inotify PWRITE 提交期 -EBADF");
+    r = t48_sub(c, ctx, T9_IOCB_PWRITEV, (uint32)fd, u_ptr(T48_IOV_OFF),
+                1ull, -1);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EBADF),
+         "T48 判据10: inotify PWRITEV off=-1 提交期 -EBADF");
+    r = t48_sub(c, ctx, T9_IOCB_FSYNC, (uint32)fd, 0ul, 0ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T48 判据10: inotify FSYNC 提交期 -EINVAL");
+
+    /* epoll：四操作提交期 -EINVAL */
+    (void)call(c, T_NR_EPOLL_CREATE1, 0UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T48 判据10: epoll_create1 -> fd");
+    fd = (int32)c->ret;
+    r = t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)fd, u_ptr(T48_BUF_OFF), 8ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T48 判据10: epoll PREAD 提交期 -EINVAL");
+    r = t48_sub(c, ctx, T9_IOCB_PREADV, (uint32)fd, u_ptr(T48_IOV_OFF), 1ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T48 判据10: epoll PREADV 提交期 -EINVAL");
+    r = t48_sub(c, ctx, T9_IOCB_PWRITE, (uint32)fd, u_ptr(T48_BUF_OFF), 8ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T48 判据10: epoll PWRITE 提交期 -EINVAL");
+    r = t48_sub(c, ctx, T9_IOCB_PWRITEV, (uint32)fd, u_ptr(T48_IOV_OFF), 1ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T48 判据10: epoll PWRITEV 提交期 -EINVAL");
+
+#endif /* ARKRTOS_USE_LINUX_SELECT == 1 */
+
+    /* pidfd：四操作提交期 -EINVAL */
+    (void)call(c, T_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T48 判据10: pidfd_open -> fd");
+    fd = (int32)c->ret;
+    r = t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)fd, u_ptr(T48_BUF_OFF), 8ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T48 判据10: pidfd PREAD 提交期 -EINVAL");
+    r = t48_sub(c, ctx, T9_IOCB_PREADV, (uint32)fd, u_ptr(T48_IOV_OFF), 1ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T48 判据10: pidfd PREADV 提交期 -EINVAL");
+    r = t48_sub(c, ctx, T9_IOCB_PWRITE, (uint32)fd, u_ptr(T48_BUF_OFF), 8ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T48 判据10: pidfd PWRITE 提交期 -EINVAL");
+    r = t48_sub(c, ctx, T9_IOCB_PWRITEV, (uint32)fd, u_ptr(T48_IOV_OFF), 1ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T48 判据10: pidfd PWRITEV 提交期 -EINVAL");
+
+    /* memfd_secret：PREAD/PREADV/PWRITE 提交期 -EINVAL */
+    (void)call(c, T_NR_MEMFD_SECRET, (unsigned long)T_SEC_FLAG_RDWR, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T48 判据10: memfd_secret -> fd");
+    fd = (int32)c->ret;
+    r = t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)fd, u_ptr(T48_BUF_OFF), 8ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T48 判据10: memfd_secret PREAD 提交期 -EINVAL");
+    r = t48_sub(c, ctx, T9_IOCB_PREADV, (uint32)fd, u_ptr(T48_IOV_OFF), 1ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T48 判据10: memfd_secret PREADV 提交期 -EINVAL");
+    r = t48_sub(c, ctx, T9_IOCB_PWRITE, (uint32)fd, u_ptr(T48_BUF_OFF), 8ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T48 判据10: memfd_secret PWRITE 提交期 -EINVAL");
+
+    /* io_uring fd：四操作提交期 -EINVAL */
+    memset(&g_user[T19_P_OFF], 0, 128u);
+    (void)call(c, T_NR_IO_URING_SETUP, 8UL, u_ptr(T19_P_OFF), 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T48 判据10: io_uring_setup -> fd");
+    fd = (int32)c->ret;
+    r = t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)fd, u_ptr(T48_BUF_OFF), 8ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T48 判据10: io_uring PREAD 提交期 -EINVAL");
+    r = t48_sub(c, ctx, T9_IOCB_PREADV, (uint32)fd, u_ptr(T48_IOV_OFF), 1ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T48 判据10: io_uring PREADV 提交期 -EINVAL");
+    r = t48_sub(c, ctx, T9_IOCB_PWRITE, (uint32)fd, u_ptr(T48_BUF_OFF), 8ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T48 判据10: io_uring PWRITE 提交期 -EINVAL");
+    r = t48_sub(c, ctx, T9_IOCB_PWRITEV, (uint32)fd, u_ptr(T48_IOV_OFF), 1ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T48 判据10: io_uring PWRITEV 提交期 -EINVAL");
+
+    /* landlock ruleset fd：四操作提交期 -EINVAL */
+    fd = t29_create(c, T29_FS_READ, 8u);
+    ck(fd >= 3, "T48 判据10: landlock_create_ruleset -> fd");
+    r = t48_sub(c, ctx, T9_IOCB_PREAD, (uint32)fd, u_ptr(T48_BUF_OFF), 8ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T48 判据10: landlock PREAD 提交期 -EINVAL");
+    r = t48_sub(c, ctx, T9_IOCB_PREADV, (uint32)fd, u_ptr(T48_IOV_OFF), 1ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T48 判据10: landlock PREADV 提交期 -EINVAL");
+    r = t48_sub(c, ctx, T9_IOCB_PWRITE, (uint32)fd, u_ptr(T48_BUF_OFF), 8ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T48 判据10: landlock PWRITE 提交期 -EINVAL");
+    r = t48_sub(c, ctx, T9_IOCB_PWRITEV, (uint32)fd, u_ptr(T48_IOV_OFF), 1ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T48 判据10: landlock PWRITEV 提交期 -EINVAL");
+
+    /* 以上提交期失败都不压事件 */
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 0UL, 1UL,
+                u_ptr(T48_EV_OFF), 0UL);
+    ck_ret(c, 0, "T48 判据10: 提交期失败均不压事件");
+
+    fresh(c);
+}
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+static void t_t48_rw(t_ctx *c)
+{
+    int32 tfd;
+    int32 sfd;
+
+    /* 判据11：read(2) timerfd/signalfd：空先于 buf；到期/有 pending 先消费后拷 */
+    fresh(c);
+    tfd = t48_make_tfd(c);
+    g_ms = 20000u;
+    (void)call(c, T_NR_READ, (unsigned long)tfd, 0UL, 8UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T48 判据11: timerfd 未到期读 buf=0 → -EAGAIN");
+    t48_arm(c, tfd, 20000u, 5000000u);
+    g_ms = 20006u;
+    (void)call(c, T_NR_READ, (unsigned long)tfd, 0UL, 8UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T48 判据11: timerfd 到期读 buf=0 → -EFAULT");
+    (void)call(c, T_NR_READ, (unsigned long)tfd, u_ptr(T48_BUF_OFF), 8UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T48 判据11: timerfd EFAULT 后 ticks 已消费 → -EAGAIN");
+
+    fresh(c);
+    t48_block_usr1(c);
+    sfd = t48_make_sfd(c);
+    (void)call(c, T_NR_READ, (unsigned long)sfd, 0UL, 128UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T48 判据11: signalfd 无 pending 读 buf=0 → -EAGAIN");
+    t48_pending(c);
+    (void)call(c, T_NR_READ, (unsigned long)sfd, 0UL, 128UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T48 判据11: signalfd 有 pending 读 buf=0 → -EFAULT");
+    (void)call(c, T_NR_READ, (unsigned long)sfd, u_ptr(T48_SFD_OFF), 128UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T48 判据11: signalfd EFAULT 后信号已消费 → -EAGAIN");
+
+    fresh(c);
+}
+
+#endif /* ARKRTOS_USE_LINUX_SELECT == 1 */
+
+static void t_t48(t_ctx *c)
+{
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    t_t48_tfd(c);
+    t_t48_sfd(c);
+#endif
+    t_t48_other(c);
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    t_t48_rw(c);
+#endif
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 int main(void)
@@ -36198,6 +36799,7 @@ int main(void)
     t_t45(&c);
     t_t46(&c);
     t_t47(&c);
+    t_t48(&c);
 #endif
     t_compat_t2d(&c);
     t_flock(&c);

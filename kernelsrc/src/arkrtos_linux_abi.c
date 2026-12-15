@@ -3156,7 +3156,10 @@ static void lx_tfd_update(lx_tfd_t *p_t, uint32 now)
     p_t->ticks += n;
 }
 
-static int32 lx_tfd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
+/* T48：共享取走原语 —— 先更新到期计数；ticks==0 回 0；否则清零并交出 ticks
+ * （返回 1）。read(2) 与 AIO 都在拷贝前先取走：Linux 实测拷贝失败（EFAULT）
+ * 时 ticks 已被消费，不还回。 */
+static int32 lx_tfd_take(int32 idx, lx_u64 *p_out)
 {
     uint8 oi = s_fd[idx].pipe;
 
@@ -3164,27 +3167,39 @@ static int32 lx_tfd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
     {
         return -LX_EBADF;
     }
+    lx_tfd_update(&s_tfd[oi], arkrtos_kernel_get_time());
+    if(s_tfd[oi].ticks == 0u)
+    {
+        return 0;
+    }
+    *p_out = s_tfd[oi].ticks;
+    s_tfd[oi].ticks = 0u;
+    return 1;
+}
+
+static int32 lx_tfd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
+{
     if(want < 8u)
     {
         return -LX_EINVAL;
     }
-    if(ua == 0u)
-    {
-        return -LX_EFAULT;
-    }
     for(;;)
     {
-        lx_u64 out;
+        lx_u64 out = 0u;
+        int32  r;
 
-        lx_tfd_update(&s_tfd[oi], arkrtos_kernel_get_time());
-        if(s_tfd[oi].ticks > 0u)
+        r = lx_tfd_take(idx, &out);
+        if(r < 0)
         {
-            out = s_tfd[oi].ticks;
+            return r;
+        }
+        if(r > 0)
+        {
+            /* 空先于 buf：只有真到期才碰用户缓冲；先清零后拷贝，失败不还回。 */
             if(arkrtos_copy_to_user((void *)ua, &out, 8u) != 0)
             {
                 return -LX_EFAULT;
             }
-            s_tfd[oi].ticks = 0u;
             return 8;
         }
         if((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u)
@@ -3209,48 +3224,62 @@ static int32 lx_tfd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
  * signalfd_siginfo（signo 一个 u32、errno、code 三个前缀，其余清零）。
  * 与 Linux 的差别写进文档：本层不区分「线程组/线程待投递」，也不看屏蔽字
  * —— pending 里有的就交付。 */
-static int32 lx_sfd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
+/* T48：共享取走原语 —— 在 pending ∩ mask 中取最小号信号，清 pending 位并
+ * 铺 128 字节 siginfo（info[0]=signo，其余 0）；有信号返回信号号，否则 0。
+ * 先出队再拷贝：Linux 实测拷贝失败（EFAULT）时信号已消费，不回滚。 */
+static int32 lx_sfd_take(int32 idx, uint8 *info)
 {
-    uint8 oi = s_fd[idx].pipe;
+    uint8  oi = s_fd[idx].pipe;
+    uint32 ready;
+    uint32 sig;
+    uint32 i;
 
     if((oi >= LX_SFD_MAX) || (s_sfd[oi].used == 0u))
     {
         return -LX_EBADF;
     }
+    ready = s_sig_pending & (uint32)s_sfd[oi].mask;
+    for(sig = 1u; sig < (uint32)LX_NSIG; sig++)
+    {
+        if((ready & lx_sig_bit(sig)) != 0u)
+        {
+            for(i = 0u; i < LX_SFD_SIGINFO_BYTES; i++)
+            {
+                info[i] = 0u;
+            }
+            info[0] = (uint8)(sig & 0xFFu);
+            s_sig_pending &= ~lx_sig_bit(sig);
+            return (int32)sig;
+        }
+    }
+    return 0;
+}
+
+static int32 lx_sfd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
+{
     if(want < LX_SFD_SIGINFO_BYTES)
     {
         return -LX_EINVAL;
     }
-    if(ua == 0u)
-    {
-        return -LX_EFAULT;
-    }
     for(;;)
     {
-        uint32 ready = s_sig_pending & (uint32)s_sfd[oi].mask;
-        uint32 sig;
+        uint8 info[LX_SFD_SIGINFO_BYTES];
+        int32 r;
 
-        for(sig = 1u; sig < (uint32)LX_NSIG; sig++)
+        r = lx_sfd_take(idx, info);
+        if(r < 0)
         {
-            if((ready & lx_sig_bit(sig)) != 0u)
+            return r;
+        }
+        if(r > 0)
+        {
+            /* 空先于 buf：有 pending 才拷；信号已出队，失败不还回。 */
+            if(arkrtos_copy_to_user((void *)ua, info,
+                                    LX_SFD_SIGINFO_BYTES) != 0)
             {
-                uint8  info[LX_SFD_SIGINFO_BYTES];
-                uint32 i;
-
-                for(i = 0u; i < LX_SFD_SIGINFO_BYTES; i++)
-                {
-                    info[i] = 0u;
-                }
-                info[0] = (uint8)(sig & 0xFFu);
-                s_sig_pending &= ~lx_sig_bit(sig);
-                if(arkrtos_copy_to_user((void *)ua, info,
-                                        LX_SFD_SIGINFO_BYTES) != 0)
-                {
-                    s_sig_pending |= lx_sig_bit(sig);
-                    return -LX_EFAULT;
-                }
-                return (int32)LX_SFD_SIGINFO_BYTES;
+                return -LX_EFAULT;
             }
+            return (int32)LX_SFD_SIGINFO_BYTES;
         }
         if((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u)
         {
@@ -12155,10 +12184,11 @@ static int32 lx_write_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
     case LX_FD_EVENTFD:
         return lx_evfd_write(p_ctx, idx, ua, want);
 #endif
+    case LX_FD_INOTIFY:
+        return -LX_EBADF;   /* T48：inotify fd 是 O_RDONLY，写回 -EBADF（Linux 实测） */
     case LX_FD_TIMERFD:
     case LX_FD_SIGNALFD:
     case LX_FD_EPOLL:
-    case LX_FD_INOTIFY:
     case LX_FD_PIDFD:
     case LX_FD_BPF_MAP:
     case LX_FD_BPF_PROG:
@@ -30384,6 +30414,40 @@ static int32 lx_aio_precheck(const uint8 *iocb, uint16 op, int32 idx)
     {
         return -LX_EBADF;
     }
+    /* T48：对象能力判序 —— 访问模式 / f_mode 之后、iovec 导入之前，对齐
+     * Linux aio_read/aio_write 先看 f_op->read_iter/write_iter 再
+     * import_iovec（WSL 6.18 实测）。 */
+    if(idx >= 0)
+    {
+        uint8 kind = s_fd[idx].kind;
+
+        if((wr != 0) && (kind == LX_FD_INOTIFY))
+        {
+            return -LX_EBADF;   /* inotify fd 是 O_RDONLY；先于无 write_iter 组 */
+        }
+        switch(kind)
+        {
+        case LX_FD_INOTIFY:
+        case LX_FD_EPOLL:
+        case LX_FD_PIDFD:
+        case LX_FD_SECMEM:
+        case LX_FD_URING:
+        case LX_FD_BPF_MAP:
+        case LX_FD_BPF_PROG:
+        case LX_FD_PERF:
+        case LX_FD_LANDLOCK:
+            return -LX_EINVAL;  /* 无 read_iter / write_iter，提交期就回错 */
+        case LX_FD_TIMERFD:
+        case LX_FD_SIGNALFD:
+            if(wr != 0)
+            {
+                return -LX_EINVAL;  /* 只读对象无 write_iter */
+            }
+            break;
+        default:
+            break;
+        }
+    }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     if((wr != 0) && (idx >= 0) && (s_fd[idx].kind == LX_FD_EVENTFD))
     {
@@ -30636,6 +30700,197 @@ static long long lx_aio_evfd_read_vec(int32 idx, unsigned long uvec, uint32 cnt)
 }
 #endif
 
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+/* T48：完成期重扫 iovec 求总长（饱和到 32 位）；表坏了 -EFAULT。 */
+static int32 lx_aio_vec_sum(unsigned long uvec, uint32 cnt,
+                            unsigned long long *p_total)
+{
+    uint32             i;
+    unsigned long long total = 0ull;
+
+    for(i = 0u; i < cnt; i++)
+    {
+        unsigned long long base = 0ull;
+        unsigned long long len  = 0ull;
+
+        if(lx_aio_vec_get(uvec, i, &base, &len) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        if(len > (0xFFFFFFFFull - total))
+        {
+            total = 0xFFFFFFFFull;
+        }
+        else
+        {
+            total += len;
+        }
+    }
+    *p_total = total;
+    return 0;
+}
+
+/* T48：把内核缓冲前 len 字节按 iovec 顺序散布到用户段；多余长度不碰，
+ * 坏地址 -EFAULT（调用方已先取走状态，失败不回滚，与 Linux 实测一致）。 */
+static int32 lx_aio_scatter_imm(unsigned long uvec, uint32 cnt,
+                                const uint8 *src, uint32 len)
+{
+    uint32 i;
+    uint32 off  = 0u;
+    uint32 left = len;
+
+    for(i = 0u; (i < cnt) && (left > 0u); i++)
+    {
+        unsigned long long base = 0ull;
+        unsigned long long vlen = 0ull;
+        uint32             take;
+
+        if(lx_aio_vec_get(uvec, i, &base, &vlen) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        take = (vlen > (unsigned long long)left) ? left : (uint32)vlen;
+        if(take == 0u)
+        {
+            continue;
+        }
+        if(arkrtos_copy_to_user((void *)(unsigned long)base,
+                                src + off, take) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        off  += take;
+        left -= take;
+    }
+    return (left != 0u) ? -LX_EFAULT : 0;
+}
+
+/* T48：timerfd / signalfd 的 AIO 单段读（PREAD）。n<8/<128 先 -EINVAL 且
+ * 不碰状态；空 -EAGAIN（不碰 buf）；取走后拷贝失败 -EFAULT（状态已消费）。 */
+static long long lx_aio_tfd_read(int32 idx, unsigned long ua,
+                                 unsigned long long n)
+{
+    lx_u64 out = 0u;
+    int32  r;
+
+    if(n < 8ull)
+    {
+        return -LX_EINVAL;
+    }
+    r = lx_tfd_take(idx, &out);
+    if(r < 0)
+    {
+        return (long long)r;
+    }
+    if(r == 0)
+    {
+        return -LX_EAGAIN;
+    }
+    if(arkrtos_copy_to_user((void *)ua, &out, 8u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    return 8;
+}
+
+static long long lx_aio_sfd_read(int32 idx, unsigned long ua,
+                                 unsigned long long n)
+{
+    uint8 info[LX_SFD_SIGINFO_BYTES];
+    int32 r;
+
+    if(n < (unsigned long long)LX_SFD_SIGINFO_BYTES)
+    {
+        return -LX_EINVAL;
+    }
+    r = lx_sfd_take(idx, info);
+    if(r < 0)
+    {
+        return (long long)r;
+    }
+    if(r == 0)
+    {
+        return -LX_EAGAIN;
+    }
+    if(arkrtos_copy_to_user((void *)ua, info,
+                            LX_SFD_SIGINFO_BYTES) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    return (long long)LX_SFD_SIGINFO_BYTES;
+}
+
+/* T48：timerfd / signalfd 的 AIO 向量读（PREADV）：总长 <8/<128 先 -EINVAL
+ * 且不消费；空 -EAGAIN；取走后按 iovec 顺序散布 8/128 字节，多余不碰。 */
+static long long lx_aio_tfd_read_vec(int32 idx, unsigned long uvec, uint32 cnt)
+{
+    unsigned long long total = 0ull;
+    lx_u64             out   = 0u;
+    int32              rc;
+    int32              r;
+
+    rc = lx_aio_vec_sum(uvec, cnt, &total);
+    if(rc < 0)
+    {
+        return (long long)rc;
+    }
+    if(total < 8ull)
+    {
+        return -LX_EINVAL;
+    }
+    r = lx_tfd_take(idx, &out);
+    if(r < 0)
+    {
+        return (long long)r;
+    }
+    if(r == 0)
+    {
+        return -LX_EAGAIN;
+    }
+    rc = lx_aio_scatter_imm(uvec, cnt, (const uint8 *)(const void *)&out, 8u);
+    if(rc < 0)
+    {
+        return (long long)rc;
+    }
+    return 8;
+}
+
+static long long lx_aio_sfd_read_vec(int32 idx, unsigned long uvec, uint32 cnt)
+{
+    unsigned long long total = 0ull;
+    uint8              info[LX_SFD_SIGINFO_BYTES];
+    int32              rc;
+    int32              r;
+
+    rc = lx_aio_vec_sum(uvec, cnt, &total);
+    if(rc < 0)
+    {
+        return (long long)rc;
+    }
+    if(total < (unsigned long long)LX_SFD_SIGINFO_BYTES)
+    {
+        return -LX_EINVAL;
+    }
+    r = lx_sfd_take(idx, info);
+    if(r < 0)
+    {
+        return (long long)r;
+    }
+    if(r == 0)
+    {
+        return -LX_EAGAIN;
+    }
+    rc = lx_aio_scatter_imm(uvec, cnt, info,
+                            (uint32)LX_SFD_SIGINFO_BYTES);
+    if(rc < 0)
+    {
+        return (long long)rc;
+    }
+    return (long long)LX_SFD_SIGINFO_BYTES;
+}
+#endif /* ARKRTOS_USE_LINUX_SELECT == 1 */
+
+
 /* T47：socketpair 报文型（DGRAM/SEQPACKET）的 AIO 向量读：先按报文边界整条
  * 读进内核缓冲（MSG_PEEK 不消费），再把读到的字节按 iovec 顺序散布，最后
  * 消费同一条报文。不逐段调 lx_aio_obj_rw——那会把一条报文拆成多次读取、
@@ -30778,6 +31033,24 @@ static long long lx_aio_run_vec(void *p_ctx, int32 idx, int32 wr,
     uint8              kind = s_fd[idx].kind;
 
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
+    if(kind == LX_FD_TIMERFD)
+    {
+        if(wr != 0)
+        {
+            return -LX_EINVAL;
+        }
+        return lx_aio_tfd_read_vec(idx, uvec, cnt);
+    }
+    if(kind == LX_FD_SIGNALFD)
+    {
+        if(wr != 0)
+        {
+            return -LX_EINVAL;
+        }
+        return lx_aio_sfd_read_vec(idx, uvec, cnt);
+    }
+#endif
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
     if(kind == LX_FD_EVENTFD)
     {
         if(wr != 0)
@@ -30897,6 +31170,24 @@ static long long lx_aio_run(void *p_ctx, const uint8 *iocb, uint16 op, int32 idx
     {
         return lx_aio_obj_rw(p_ctx, idx, wr, (unsigned long)buf, nb);
     }
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    if(s_fd[idx].kind == LX_FD_TIMERFD)
+    {
+        if(wr != 0)
+        {
+            return -LX_EINVAL;
+        }
+        return lx_aio_tfd_read(idx, (unsigned long)buf, nb);
+    }
+    if(s_fd[idx].kind == LX_FD_SIGNALFD)
+    {
+        if(wr != 0)
+        {
+            return -LX_EINVAL;
+        }
+        return lx_aio_sfd_read(idx, (unsigned long)buf, nb);
+    }
+#endif
     if(nb == 0ull)
     {
         return 0;
