@@ -29353,6 +29353,533 @@ static void t_t34(t_ctx *c)
     (void)arkrtos_linux_abi_on_task_exit(7);
 }
 
+
+
+/* ============================================================ T35 批
+ * memfd 封印（F_ADD_SEALS=1033 / F_GET_SEALS=1034）与 memfd 上的
+ * fallocate(47)。选型与判据见
+ * docs/Linux二进制100%兼容-T35-memfd封印与fallocate-选型与判据.md：
+ *   - 无 MFD_ALLOW_SEALING 的对象初始即 F_SEAL_SEAL（F_GET_SEALS 回 1）；
+ *     带 ALLOW 的初始 0；F_ADD_SEALS 判序：只读 fd -EPERM → 未知位 -EINVAL
+ *     → 非 memfd -EINVAL → 已有 F_SEAL_SEAL -EPERM；F_SEAL_EXEC 隐式并
+ *     SHRINK|GROW|WRITE|FUTURE_WRITE 四位；
+ *   - 写封印 WRITE/FUTURE_WRITE 拒任何非零写（先于空指针 -EFAULT）；GROW 只在
+ *     pos+want 越过 size 时拒，原地覆盖放行；0 字节写不查封印；
+ *   - ftruncate 按 SHRINK/GROW 拒（等长放行），封印先于 4096B 容量上限；
+ *   - fallocate 对 memfd 只认 KEEP_SIZE|PUNCH_HOLE；punch 按字节清零，
+ *     off>=size 为 no-op；非 PUNCH 增长越容量 -ENOSPC；
+ *   - splice/sendfile64 目标为 memfd 时，搬第一块前按起始偏移与总长执法封印。
+ * 数据区 0x28000 起，避开 T31(0x20000) / T33(0x24000) / T34(0x26000)。 */
+#define T35_F_ADD_SEALS        (1033u)
+#define T35_F_GET_SEALS        (1034u)
+#define T35_SEAL_SEAL          (1u)
+#define T35_SEAL_SHRINK        (2u)
+#define T35_SEAL_GROW          (4u)
+#define T35_SEAL_WRITE         (8u)
+#define T35_SEAL_FUTURE_WRITE  (16u)
+#define T35_SEAL_EXEC          (32u)
+#define T35_MFD_ALLOW_SEALING  (2u)
+#define T35_DAT                (0x28000u)
+#define T35_RD                 (0x28400u)
+#define T35_PIPEFD             (0x28800u)
+
+static int32 t35_memfd(t_ctx *c, unsigned long flags)
+{
+    u_put_str(T_PATH_OFF, "t35m");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), flags, 0UL, 0UL);
+    return c->ret_written ? (int32)c->ret : (int32)(-999);
+}
+
+static void t35_add(t_ctx *c, int32 fd, unsigned long arg)
+{
+    (void)call(c, T_NR_FCNTL, (unsigned long)fd,
+               (unsigned long)T35_F_ADD_SEALS, arg, 0UL);
+}
+
+static int32 t35_get(t_ctx *c, int32 fd)
+{
+    (void)call(c, T_NR_FCNTL, (unsigned long)fd,
+               (unsigned long)T35_F_GET_SEALS, 0UL, 0UL);
+    return c->ret_written ? (int32)c->ret : (int32)(-999);
+}
+
+static unsigned long t35_size(t_ctx *c, int32 fd)
+{
+    memset(&g_user[T_STAT_OFF], 0, 128);
+    (void)call(c, T_NR_FSTAT, (unsigned long)fd, u_ptr(T_STAT_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T35: fstat(fd) -> 0");
+    return (unsigned long)u_get64(T_STAT_OFF + 48u);
+}
+
+static void t35_pipe(t_ctx *c, int32 *out_r, int32 *out_w)
+{
+    (void)call(c, T_NR_PIPE2, u_ptr(T35_PIPEFD),
+               (unsigned long)T_O_NONBLOCK, 0UL, 0UL);
+    ck_ret(c, 0, "T35: pipe2(NONBLOCK) -> 0");
+    *out_r = (int32)u_get32(T35_PIPEFD);
+    *out_w = (int32)u_get32(T35_PIPEFD + 4u);
+}
+
+static void t_t35(t_ctx *c)
+{
+    int32 fd;
+    int32 f2;
+    int32 pr;
+    int32 pw;
+
+    /* ---- 判据2/3：无 ALLOW 初始 F_SEAL_SEAL；F_GET_SEALS 坏 fd ---- */
+    fresh(c);
+    fd = t35_memfd(c, 0UL);
+    ck(fd >= 3, "T35 判据2: memfd(无 ALLOW) 落 fd");
+    ck_u((unsigned long)t35_get(c, fd), 1u, "T35 判据2: 无 ALLOW 初始 F_GET_SEALS=1");
+    t35_add(c, fd, 0UL);
+    ck_ret(c, -T_EPERM, "T35 判据2: 已有 F_SEAL_SEAL 再加 0 -> -EPERM");
+    t35_add(c, fd, T35_SEAL_SEAL);
+    ck_ret(c, -T_EPERM, "T35 判据2: 无 ALLOW 加 SEAL_SEAL -> -EPERM");
+
+    (void)call(c, T_NR_FCNTL, 7UL, (unsigned long)T35_F_GET_SEALS, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T35 判据3: F_GET_SEALS 坏 fd -> -EBADF");
+    (void)call(c, T_NR_FCNTL, (unsigned long)fd, 1035UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T35 判据3: 未知 fcntl cmd 1035 -> -EINVAL");
+    (void)call(c, T_NR_FCNTL, 7UL, (unsigned long)T35_F_ADD_SEALS, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T35 判据4: F_ADD_SEALS 坏 fd -> -EBADF");
+
+    /* 判据3/4：非 memfd（管道两端） */
+    fresh(c);
+    t35_pipe(c, &pr, &pw);
+    (void)call(c, T_NR_FCNTL, (unsigned long)pr, (unsigned long)T35_F_GET_SEALS, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T35 判据3: F_GET_SEALS 非 memfd(管道读端) -> -EINVAL");
+    t35_add(c, pr, 0x40UL);
+    ck_ret(c, -T_EPERM, "T35 判据4: 只读管道读端 F_ADD_SEALS(未知位) -> -EPERM（只读先判）");
+    t35_add(c, pr, T35_SEAL_SEAL);
+    ck_ret(c, -T_EPERM, "T35 判据4: 只读管道读端 F_ADD_SEALS(合法位) -> -EPERM");
+    t35_add(c, pw, T35_SEAL_SEAL);
+    ck_ret(c, -T_EINVAL, "T35 判据4: 管道写端 F_ADD_SEALS -> -EINVAL（非 memfd）");
+
+    /* 判据4：ALLOW 对象逐位加封印与判序 */
+    fresh(c);
+    fd = t35_memfd(c, (unsigned long)T35_MFD_ALLOW_SEALING);
+    ck(fd >= 3, "T35 判据2: memfd(ALLOW) 落 fd");
+    ck_u((unsigned long)t35_get(c, fd), 0u, "T35 判据2: 带 ALLOW 初始 F_GET_SEALS=0");
+    t35_add(c, fd, 0x40UL);
+    ck_ret(c, -T_EINVAL, "T35 判据4: 未知位 0x40 -> -EINVAL");
+    ck_u((unsigned long)t35_get(c, fd), 0u, "T35 判据4: 未知位被拒后封印仍 0");
+    t35_add(c, fd, 0UL);
+    ck_ret(c, 0, "T35 判据4: 加 0 位 -> 0");
+    t35_add(c, fd, T35_SEAL_SHRINK);
+    ck_ret(c, 0, "T35 判据4: 加 SHRINK -> 0");
+    ck_u((unsigned long)t35_get(c, fd), 2u, "T35 判据4: SHRINK 后 2");
+    t35_add(c, fd, T35_SEAL_GROW);
+    ck_ret(c, 0, "T35 判据4: 加 GROW -> 0");
+    ck_u((unsigned long)t35_get(c, fd), 6u, "T35 判据4: SHRINK|GROW=6");
+    t35_add(c, fd, T35_SEAL_WRITE);
+    ck_ret(c, 0, "T35 判据4: 加 WRITE -> 0");
+    ck_u((unsigned long)t35_get(c, fd), 14u, "T35 判据4: 14");
+    t35_add(c, fd, T35_SEAL_FUTURE_WRITE);
+    ck_ret(c, 0, "T35 判据4: 加 FUTURE_WRITE -> 0");
+    ck_u((unsigned long)t35_get(c, fd), 30u, "T35 判据4: 30");
+    t35_add(c, fd, T35_SEAL_EXEC);
+    ck_ret(c, 0, "T35 判据4: 加 EXEC -> 0");
+    ck_u((unsigned long)t35_get(c, fd), 0x3eu, "T35 判据4: 加 EXEC 后 0x3e");
+    t35_add(c, fd, T35_SEAL_SEAL);
+    ck_ret(c, 0, "T35 判据4: 加 SEAL_SEAL -> 0");
+    ck_u((unsigned long)t35_get(c, fd), 0x3fu, "T35 判据4: F_ALL_SEALS=0x3f");
+    t35_add(c, fd, T35_SEAL_SEAL);
+    ck_ret(c, -T_EPERM, "T35 判据4: SEAL_SEAL 后再加 -> -EPERM");
+
+    /* ---- 判据5：WRITE 封印 ---- */
+    fresh(c);
+    fd = t35_memfd(c, T35_MFD_ALLOW_SEALING);
+    u_put_str(T35_DAT, "ABC");
+    (void)call(c, T_NR_WRITE, (unsigned long)fd, u_ptr(T35_DAT), 3UL, 0UL);
+    ck_ret(c, 3, "T35 判据5: 未封印 write 3 -> 3");
+    t35_add(c, fd, T35_SEAL_WRITE);
+    ck_ret(c, 0, "T35 判据5: 加 WRITE -> 0");
+    u_put_str(T35_DAT, "XY");
+    (void)call(c, T_NR_WRITE, (unsigned long)fd, u_ptr(T35_DAT), 2UL, 0UL);
+    ck_ret(c, -T_EPERM, "T35 判据5: WRITE 封印后 write -> -EPERM");
+    (void)call(c, T_NR_PWRITE64, (unsigned long)fd, u_ptr(T35_DAT), 2UL, 0UL);
+    ck_ret(c, -T_EPERM, "T35 判据5: WRITE 封印后 pwrite@0 -> -EPERM");
+    (void)call(c, T_NR_PWRITE64, (unsigned long)fd, u_ptr(T35_DAT), 2UL, 3UL);
+    ck_ret(c, -T_EPERM, "T35 判据5: WRITE 封印后 pwrite@size -> -EPERM");
+    (void)call(c, T_NR_WRITE, (unsigned long)fd, u_ptr(T35_DAT), 0UL, 0UL);
+    ck_ret(c, 0, "T35 判据5: 0 字节写不查封印 -> 0");
+    (void)call(c, T_NR_LSEEK, (unsigned long)fd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T35 判据5: lseek 0 -> 0");
+    memset(&g_user[T35_RD], 0, 8);
+    (void)call(c, T_NR_READ, (unsigned long)fd, u_ptr(T35_RD), 3UL, 0UL);
+    ck_ret(c, 3, "T35 判据5: 读仍返回 3");
+    ck_u(u_get32(T35_RD), 0x00434241u, "T35 判据5: 内容仍 ABC");
+    ck_u(t35_size(c, fd), 3u, "T35 判据5: size 仍 3");
+
+    /* ---- 判据6：FUTURE_WRITE 封印 ---- */
+    fresh(c);
+    fd = t35_memfd(c, T35_MFD_ALLOW_SEALING);
+    u_put_str(T35_DAT, "ABC");
+    (void)call(c, T_NR_WRITE, (unsigned long)fd, u_ptr(T35_DAT), 3UL, 0UL);
+    ck_ret(c, 3, "T35 判据6: 未封印 write 3 -> 3");
+    t35_add(c, fd, T35_SEAL_FUTURE_WRITE);
+    ck_ret(c, 0, "T35 判据6: 加 FUTURE_WRITE -> 0");
+    u_put_str(T35_DAT, "XY");
+    (void)call(c, T_NR_WRITE, (unsigned long)fd, u_ptr(T35_DAT), 2UL, 0UL);
+    ck_ret(c, -T_EPERM, "T35 判据6: FUTURE_WRITE 后 write -> -EPERM");
+    (void)call(c, T_NR_PWRITE64, (unsigned long)fd, u_ptr(T35_DAT), 2UL, 0UL);
+    ck_ret(c, -T_EPERM, "T35 判据6: FUTURE_WRITE 后 pwrite@0 -> -EPERM");
+    (void)call(c, T_NR_PWRITE64, (unsigned long)fd, u_ptr(T35_DAT), 2UL, 3UL);
+    ck_ret(c, -T_EPERM, "T35 判据6: FUTURE_WRITE 后 pwrite@size -> -EPERM");
+    (void)call(c, T_NR_WRITE, (unsigned long)fd, u_ptr(T35_DAT), 0UL, 0UL);
+    ck_ret(c, 0, "T35 判据6: 0 字节写不查封印 -> 0");
+    (void)call(c, T_NR_LSEEK, (unsigned long)fd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T35 判据6: lseek 0 -> 0");
+    memset(&g_user[T35_RD], 0, 8);
+    (void)call(c, T_NR_READ, (unsigned long)fd, u_ptr(T35_RD), 3UL, 0UL);
+    ck_ret(c, 3, "T35 判据6: 读仍返回 3");
+    ck_u(u_get32(T35_RD), 0x00434241u, "T35 判据6: 内容仍 ABC");
+    ck_u(t35_size(c, fd), 3u, "T35 判据6: size 仍 3");
+
+    /* ---- 判据7：封印检查先于 -EFAULT ---- */
+    fresh(c);
+    fd = t35_memfd(c, T35_MFD_ALLOW_SEALING);
+    t35_add(c, fd, T35_SEAL_WRITE);
+    ck_ret(c, 0, "T35 判据7: 加 WRITE -> 0");
+    (void)call(c, T_NR_WRITE, (unsigned long)fd, 0UL, 3UL, 0UL);
+    ck_ret(c, -T_EPERM, "T35 判据7: 封印先于空指针 -> -EPERM");
+
+    /* ---- 判据8：GROW 封印 ---- */
+    fresh(c);
+    fd = t35_memfd(c, T35_MFD_ALLOW_SEALING);
+    u_put_str(T35_DAT, "AB");
+    (void)call(c, T_NR_WRITE, (unsigned long)fd, u_ptr(T35_DAT), 2UL, 0UL);
+    ck_ret(c, 2, "T35 判据8: 写 AB size=2");
+    t35_add(c, fd, T35_SEAL_GROW);
+    ck_ret(c, 0, "T35 判据8: 加 GROW -> 0");
+    u_put_str(T35_DAT, "EF");
+    (void)call(c, T_NR_WRITE, (unsigned long)fd, u_ptr(T35_DAT), 2UL, 0UL);
+    ck_ret(c, -T_EPERM, "T35 判据8: GROW 封印后越 size 的 write -> -EPERM");
+    u_put_str(T35_DAT, "CD");
+    (void)call(c, T_NR_PWRITE64, (unsigned long)fd, u_ptr(T35_DAT), 2UL, 0UL);
+    ck_ret(c, 2, "T35 判据8: GROW 封印后原地 pwrite@0 -> 2");
+    memset(&g_user[T35_RD], 0, 8);
+    (void)call(c, T_NR_PREAD64, (unsigned long)fd, u_ptr(T35_RD), 2UL, 0UL);
+    ck_ret(c, 2, "T35 判据8: pread 回读 2");
+    ck(memcmp(&g_user[T35_RD], "CD", 2u) == 0, "T35 判据8: 原地覆盖生效 CD");
+    u_put_str(T35_DAT, "ZZ");
+    (void)call(c, T_NR_PWRITE64, (unsigned long)fd, u_ptr(T35_DAT), 2UL, 1UL);
+    ck_ret(c, -T_EPERM, "T35 判据8: 跨 size 的 pwrite@1 len2 -> -EPERM");
+    ck_u(t35_size(c, fd), 2u, "T35 判据8: 被拒 pwrite 不改 size");
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)fd, 3UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T35 判据8: GROW 封印下 ftruncate 增长 -> -EPERM");
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)fd, 2UL, 0UL, 0UL);
+    ck_ret(c, 0, "T35 判据8: ftruncate 等长 -> 0");
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)fd, 1UL, 0UL, 0UL);
+    ck_ret(c, 0, "T35 判据8: ftruncate 缩小(无 SHRINK) -> 0");
+    ck_u(t35_size(c, fd), 1u, "T35 判据8: 缩小后 size=1");
+
+    /* ---- 判据9：SHRINK 封印 ---- */
+    fresh(c);
+    fd = t35_memfd(c, T35_MFD_ALLOW_SEALING);
+    u_put_str(T35_DAT, "ABCD");
+    (void)call(c, T_NR_WRITE, (unsigned long)fd, u_ptr(T35_DAT), 4UL, 0UL);
+    ck_ret(c, 4, "T35 判据9: 写 ABCD -> 4");
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)fd, 10UL, 0UL, 0UL);
+    ck_ret(c, 0, "T35 判据9: ftruncate 增长到 10 -> 0");
+    t35_add(c, fd, T35_SEAL_SHRINK);
+    ck_ret(c, 0, "T35 判据9: 加 SHRINK -> 0");
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)fd, 5UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T35 判据9: SHRINK 封印下缩小 -> -EPERM");
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)fd, 10UL, 0UL, 0UL);
+    ck_ret(c, 0, "T35 判据9: 等长 -> 0");
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)fd, 20UL, 0UL, 0UL);
+    ck_ret(c, 0, "T35 判据9: 无 GROW 增长到 20 -> 0");
+    ck_u(t35_size(c, fd), 20u, "T35 判据9: size=20");
+    memset(&g_user[T35_RD], 0xAA, 8);
+    (void)call(c, T_NR_PREAD64, (unsigned long)fd, u_ptr(T35_RD), 8UL, 10UL);
+    ck_ret(c, 8, "T35 判据9: pread 新增段 8 字节");
+    ck(u_get64(T35_RD) == 0ull, "T35 判据9: ftruncate 新增段清零");
+    t35_add(c, fd, T35_SEAL_GROW);
+    ck_ret(c, 0, "T35 判据9: 再加 GROW -> 0");
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)fd, 15UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T35 判据9: SHRINK|GROW 下 15 -> -EPERM");
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)fd, 25UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T35 判据9: SHRINK|GROW 下 25 -> -EPERM");
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)fd, 20UL, 0UL, 0UL);
+    ck_ret(c, 0, "T35 判据9: SHRINK|GROW 下等长 20 -> 0");
+
+    /* ---- 判据10：ftruncate 判序（封印先于容量上限） ---- */
+    fresh(c);
+    fd = t35_memfd(c, T35_MFD_ALLOW_SEALING);
+    u_put_str(T35_DAT, "AB");
+    (void)call(c, T_NR_WRITE, (unsigned long)fd, u_ptr(T35_DAT), 2UL, 0UL);
+    ck_ret(c, 2, "T35 判据10: 写 AB -> 2");
+    t35_add(c, fd, T35_SEAL_GROW);
+    ck_ret(c, 0, "T35 判据10: 加 GROW -> 0");
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)fd, 5000UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T35 判据10: GROW 封印先于容量上限 -> -EPERM");
+    fresh(c);
+    fd = t35_memfd(c, T35_MFD_ALLOW_SEALING);
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)fd, 5000UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T35 判据10: 未封印 ftruncate 超容量 -> -EINVAL");
+
+    /* ---- 判据11：F_SEAL_EXEC 隐式并四位 ---- */
+    fresh(c);
+    fd = t35_memfd(c, T35_MFD_ALLOW_SEALING);
+    u_put_str(T35_DAT, "AB");
+    (void)call(c, T_NR_WRITE, (unsigned long)fd, u_ptr(T35_DAT), 2UL, 0UL);
+    ck_ret(c, 2, "T35 判据11: 写 AB -> 2");
+    t35_add(c, fd, T35_SEAL_EXEC);
+    ck_ret(c, 0, "T35 判据11: 加 EXEC -> 0");
+    ck_u((unsigned long)t35_get(c, fd), 0x3eu, "T35 判据11: EXEC 隐式并四类封印 -> 0x3e");
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)fd, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T35 判据11: EXEC 附带 SHRINK -> ftruncate 0 -EPERM");
+    u_put_str(T35_DAT, "C");
+    (void)call(c, T_NR_WRITE, (unsigned long)fd, u_ptr(T35_DAT), 1UL, 0UL);
+    ck_ret(c, -T_EPERM, "T35 判据11: EXEC 附带 WRITE -> write -EPERM");
+    t35_add(c, fd, T35_SEAL_SEAL);
+    ck_ret(c, 0, "T35 判据11: 再加 SEAL_SEAL -> 0");
+    ck_u((unsigned long)t35_get(c, fd), 0x3fu, "T35 判据11: 最终 0x3f");
+
+    /* ---- 判据12：dup 共享同一 memfd 对象的封印 ---- */
+    fresh(c);
+    fd = t35_memfd(c, T35_MFD_ALLOW_SEALING);
+    u_put_str(T35_DAT, "AB");
+    (void)call(c, T_NR_WRITE, (unsigned long)fd, u_ptr(T35_DAT), 2UL, 0UL);
+    ck_ret(c, 2, "T35 判据12: 写 AB -> 2");
+    (void)call(c, T_NR_DUP, (unsigned long)fd, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T35 判据12: dup 得到新 fd");
+    f2 = (int32)c->ret;
+    t35_add(c, f2, T35_SEAL_WRITE);
+    ck_ret(c, 0, "T35 判据12: f2 加 WRITE -> 0");
+    ck_u((unsigned long)t35_get(c, fd), 8u, "T35 判据12: f1 看到 f2 加的 WRITE");
+    u_put_str(T35_DAT, "C");
+    (void)call(c, T_NR_WRITE, (unsigned long)f2, u_ptr(T35_DAT), 1UL, 0UL);
+    ck_ret(c, -T_EPERM, "T35 判据12: f2 write -> -EPERM");
+    t35_add(c, f2, T35_SEAL_SHRINK);
+    ck_ret(c, 0, "T35 判据12: f2 加 SHRINK -> 0");
+    ck_u((unsigned long)t35_get(c, fd), 10u, "T35 判据12: f1 看到 10");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T35 判据12: close f1 -> 0");
+    ck_u((unsigned long)t35_get(c, f2), 10u, "T35 判据12: 关 f1 后 f2 封印仍 10");
+    (void)call(c, T_NR_WRITE, (unsigned long)f2, u_ptr(T35_DAT), 1UL, 0UL);
+    ck_ret(c, -T_EPERM, "T35 判据12: 关 f1 后 f2 write 仍 -EPERM");
+
+    /* ---- 判据13：fallocate 模式/参数判序 ---- */
+    fresh(c);
+    fd = t35_memfd(c, T35_MFD_ALLOW_SEALING);
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0x08UL, 0UL, 1UL);
+    ck_ret(c, -T_EOPNOTSUPP, "T35 判据13: fallocate mode=0x08 -> -EOPNOTSUPP");
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0x10UL, 0UL, 1UL);
+    ck_ret(c, -T_EOPNOTSUPP, "T35 判据13: fallocate mode=0x10 -> -EOPNOTSUPP");
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0x20UL, 0UL, 1UL);
+    ck_ret(c, -T_EOPNOTSUPP, "T35 判据13: fallocate mode=0x20 -> -EOPNOTSUPP");
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0x04UL, 0UL, 1UL);
+    ck_ret(c, -T_EOPNOTSUPP, "T35 判据13: fallocate mode=0x04 -> -EOPNOTSUPP");
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0x02UL, 0UL, 1UL);
+    ck_ret(c, -T_EOPNOTSUPP, "T35 判据13: PUNCH_HOLE 缺 KEEP_SIZE -> -EOPNOTSUPP");
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0UL, 0xFFFFFFFFUL, 1UL);
+    ck_ret(c, -T_EINVAL, "T35 判据13: off=-1 -> -EINVAL");
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T35 判据13: len=0 -> -EINVAL");
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0UL, 0UL, 0xFFFFFFFFUL);
+    ck_ret(c, -T_EINVAL, "T35 判据13: len=-1 -> -EINVAL");
+    t35_pipe(c, &pr, &pw);
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)pw, 0UL, 0UL, 8UL);
+    ck_ret(c, -T_EROFS, "T35 判据13: 非 memfd fallocate mode=0 -> -EROFS");
+
+    /* ---- 判据14：fallocate 真实语义 ---- */
+    fresh(c);
+    fd = t35_memfd(c, T35_MFD_ALLOW_SEALING);
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0UL, 0UL, 8UL);
+    ck_ret(c, 0, "T35 判据14: fallocate(0,0,8) -> 0");
+    ck_u(t35_size(c, fd), 8u, "T35 判据14: size=8");
+    memset(&g_user[T35_RD], 0xAA, 8);
+    (void)call(c, T_NR_PREAD64, (unsigned long)fd, u_ptr(T35_RD), 8UL, 0UL);
+    ck_ret(c, 8, "T35 判据14: pread 8 字节");
+    ck((u_get32(T35_RD) | u_get32(T35_RD + 4u)) == 0u, "T35 判据14: fallocate 扩充段全 0");
+    u_put_str(T35_DAT, "01234567");
+    (void)call(c, T_NR_PWRITE64, (unsigned long)fd, u_ptr(T35_DAT), 8UL, 0UL);
+    ck_ret(c, 8, "T35 判据14: pwrite 01234567 -> 8");
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0x03UL, 2UL, 3UL);
+    ck_ret(c, 0, "T35 判据14: PUNCH_HOLE|KEEP_SIZE [2,5) -> 0");
+    ck_u(t35_size(c, fd), 8u, "T35 判据14: punch 不改 size");
+    memset(&g_user[T35_RD], 0xAA, 8);
+    (void)call(c, T_NR_PREAD64, (unsigned long)fd, u_ptr(T35_RD), 8UL, 0UL);
+    ck_ret(c, 8, "T35 判据14: punch 后 pread 8");
+    ck(memcmp(&g_user[T35_RD], "01\0\0\0" "567", 8u) == 0,
+       "T35 判据14: [2,5) 按字节清零，其余不变");
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0x03UL, 10UL, 5UL);
+    ck_ret(c, 0, "T35 判据14: punch off>=size -> 0");
+    fresh(c);
+    fd = t35_memfd(c, T35_MFD_ALLOW_SEALING);
+    u_put_str(T35_DAT, "AB");
+    (void)call(c, T_NR_WRITE, (unsigned long)fd, u_ptr(T35_DAT), 2UL, 0UL);
+    ck_ret(c, 2, "T35 判据14: 写 AB -> 2");
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0UL, 4UL, 4UL);
+    ck_ret(c, 0, "T35 判据14: fallocate(0,4,4) -> 0");
+    ck_u(t35_size(c, fd), 8u, "T35 判据14: size 抬到 8");
+    memset(&g_user[T35_RD], 0xAA, 8);
+    (void)call(c, T_NR_PREAD64, (unsigned long)fd, u_ptr(T35_RD), 8UL, 0UL);
+    ck_ret(c, 8, "T35 判据14: pread 8 字节");
+    ck(memcmp(&g_user[T35_RD], "AB\0\0\0\0\0\0", 8u) == 0,
+       "T35 判据14: 旧数据保留 AB，新增全 0");
+    fresh(c);
+    fd = t35_memfd(c, T35_MFD_ALLOW_SEALING);
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0x01UL, 0UL, 16UL);
+    ck_ret(c, 0, "T35 判据14: KEEP_SIZE fallocate -> 0");
+    ck_u(t35_size(c, fd), 0u, "T35 判据14: KEEP_SIZE 不改 size");
+    fresh(c);
+    fd = t35_memfd(c, T35_MFD_ALLOW_SEALING);
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0UL, 4090UL, 100UL);
+    ck_ret(c, -T_ENOSPC, "T35 判据14: fallocate 超 4096 容量 -> -ENOSPC");
+    ck_u(t35_size(c, fd), 0u, "T35 判据14: -ENOSPC 不改 size");
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0UL, 0UL, 4096UL);
+    ck_ret(c, 0, "T35 判据14: fallocate 到 4096 -> 0");
+    ck_u(t35_size(c, fd), 4096u, "T35 判据14: size=4096");
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0UL, 0UL, 4096UL);
+    ck_ret(c, 0, "T35 判据14: 再 fallocate 4096 -> 0");
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0x03UL, 5000UL, 10UL);
+    ck_ret(c, 0, "T35 判据14: punch 超出容量仍 0");
+
+    /* ---- 判据15：fallocate × 封印 ---- */
+    fresh(c);
+    fd = t35_memfd(c, T35_MFD_ALLOW_SEALING);
+    u_put_str(T35_DAT, "AB");
+    (void)call(c, T_NR_WRITE, (unsigned long)fd, u_ptr(T35_DAT), 2UL, 0UL);
+    ck_ret(c, 2, "T35 判据15: 写 AB -> 2");
+    t35_add(c, fd, T35_SEAL_GROW);
+    ck_ret(c, 0, "T35 判据15: 加 GROW -> 0");
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0UL, 2UL, 2UL);
+    ck_ret(c, -T_EPERM, "T35 判据15: GROW 下增长 fallocate -> -EPERM");
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0UL, 0UL, 2UL);
+    ck_ret(c, 0, "T35 判据15: GROW 下等长 fallocate -> 0");
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0x01UL, 2UL, 2UL);
+    ck_ret(c, 0, "T35 判据15: GROW 下 KEEP_SIZE fallocate -> 0");
+    ck_u(t35_size(c, fd), 2u, "T35 判据15: size 仍 2");
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0UL, 4090UL, 100UL);
+    ck_ret(c, -T_EPERM, "T35 判据15: GROW 封印先于 -ENOSPC -> -EPERM");
+    fresh(c);
+    fd = t35_memfd(c, T35_MFD_ALLOW_SEALING);
+    u_put_str(T35_DAT, "ABCD");
+    (void)call(c, T_NR_WRITE, (unsigned long)fd, u_ptr(T35_DAT), 4UL, 0UL);
+    ck_ret(c, 4, "T35 判据15: 写 ABCD -> 4");
+    t35_add(c, fd, T35_SEAL_WRITE);
+    ck_ret(c, 0, "T35 判据15: 加 WRITE -> 0");
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0x03UL, 0UL, 2UL);
+    ck_ret(c, -T_EPERM, "T35 判据15: WRITE 下 PUNCH_HOLE -> -EPERM");
+    memset(&g_user[T35_RD], 0xAA, 8);
+    (void)call(c, T_NR_PREAD64, (unsigned long)fd, u_ptr(T35_RD), 4UL, 0UL);
+    ck_ret(c, 4, "T35 判据15: 被拒 punch 后 pread 4");
+    ck(memcmp(&g_user[T35_RD], "ABCD", 4u) == 0, "T35 判据15: 内容未被清");
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0UL, 0UL, 4UL);
+    ck_ret(c, 0, "T35 判据15: WRITE 下非 PUNCH 等长 -> 0");
+
+    /* ---- 判据16：splice / sendfile64 目标为 memfd 时执法封印 ---- */
+    fresh(c);
+    fd = t35_memfd(c, T35_MFD_ALLOW_SEALING);
+    t35_pipe(c, &pr, &pw);
+    u_put_str(T35_DAT, "WXYZ");
+    (void)call(c, T_NR_WRITE, (unsigned long)pw, u_ptr(T35_DAT), 4UL, 0UL);
+    ck_ret(c, 4, "T35 判据16: 管道写 WXYZ -> 4");
+    t35_add(c, fd, T35_SEAL_WRITE);
+    ck_ret(c, 0, "T35 判据16: 目标加 WRITE -> 0");
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)pr, 0UL,
+                 (unsigned long)fd, 0UL, 4UL, 0UL);
+    ck_ret(c, -T_EPERM, "T35 判据16: splice 写 WRITE 封印 memfd -> -EPERM");
+    ck_u(t35_size(c, fd), 0u, "T35 判据16: splice 被拒 size 仍 0");
+    memset(&g_user[T35_RD], 0, 8);
+    (void)call(c, T_NR_READ, (unsigned long)pr, u_ptr(T35_RD), 4UL, 0UL);
+    ck_ret(c, 4, "T35 判据16: splice 被拒未消费源管道（读回 4）");
+    ck(memcmp(&g_user[T35_RD], "WXYZ", 4u) == 0, "T35 判据16: 源数据仍 WXYZ");
+
+    fresh(c);
+    fd = t35_memfd(c, T35_MFD_ALLOW_SEALING);
+    t35_pipe(c, &pr, &pw);
+    u_put_str(T35_DAT, "AB");
+    (void)call(c, T_NR_WRITE, (unsigned long)fd, u_ptr(T35_DAT), 2UL, 0UL);
+    ck_ret(c, 2, "T35 判据16: memfd 写 AB -> 2");
+    t35_add(c, fd, T35_SEAL_GROW);
+    ck_ret(c, 0, "T35 判据16: 目标加 GROW -> 0");
+    u_put_str(T35_DAT, "WXYZ");
+    (void)call(c, T_NR_WRITE, (unsigned long)pw, u_ptr(T35_DAT), 4UL, 0UL);
+    ck_ret(c, 4, "T35 判据16: 管道写 WXYZ -> 4");
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)pr, 0UL,
+                 (unsigned long)fd, 0UL, 4UL, 0UL);
+    ck_ret(c, -T_EPERM, "T35 判据16: splice 越 size(GROW) -> -EPERM");
+    ck_u(t35_size(c, fd), 2u, "T35 判据16: GROW splice 被拒 size 仍 2");
+    memset(&g_user[T35_RD], 0, 8);
+    (void)call(c, T_NR_READ, (unsigned long)pr, u_ptr(T35_RD), 4UL, 0UL);
+    ck_ret(c, 4, "T35 判据16: GROW 被拒未消费源");
+
+    fresh(c);
+    fd = t35_memfd(c, T35_MFD_ALLOW_SEALING);
+    t35_pipe(c, &pr, &pw);
+    u_put_str(T35_DAT, "WXYZ");
+    (void)call(c, T_NR_WRITE, (unsigned long)pw, u_ptr(T35_DAT), 4UL, 0UL);
+    ck_ret(c, 4, "T35 判据16: 管道写 WXYZ -> 4");
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)pr, 0UL,
+                 (unsigned long)fd, 0UL, 2UL, 0UL);
+    ck_ret(c, 2, "T35 判据16: 未封印 splice -> 2");
+    ck_u(t35_size(c, fd), 2u, "T35 判据16: 未封印 splice size=2");
+
+    /* sendfile64：源 memfd -> WRITE 封印目标 memfd */
+    fresh(c);
+    f2 = t35_memfd(c, T35_MFD_ALLOW_SEALING);
+    fd = t35_memfd(c, T35_MFD_ALLOW_SEALING);
+    ck(f2 >= 3 && fd >= 3 && f2 != fd, "T35 判据16: 两个 memfd 各落 fd");
+    u_put_str(T35_DAT, "ABCD");
+    (void)call(c, T_NR_WRITE, (unsigned long)f2, u_ptr(T35_DAT), 4UL, 0UL);
+    ck_ret(c, 4, "T35 判据16: 源 memfd 写 ABCD -> 4");
+    (void)call(c, T_NR_LSEEK, (unsigned long)f2, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T35 判据16: 源 lseek 0 -> 0");
+    t35_add(c, fd, T35_SEAL_WRITE);
+    ck_ret(c, 0, "T35 判据16: sendfile 目标加 WRITE -> 0");
+    (void)call(c, T_NR_SENDFILE64, (unsigned long)fd, (unsigned long)f2, 0UL, 4UL);
+    ck_ret(c, -T_EPERM, "T35 判据16: sendfile 写 WRITE 封印 memfd -> -EPERM");
+    ck_u(t35_size(c, fd), 0u, "T35 判据16: sendfile 被拒 dst size 仍 0");
+    memset(&g_user[T35_RD], 0, 8);
+    (void)call(c, T_NR_READ, (unsigned long)f2, u_ptr(T35_RD), 4UL, 0UL);
+    ck_ret(c, 4, "T35 判据16: sendfile 被拒未消费源（读回 4）");
+    ck(memcmp(&g_user[T35_RD], "ABCD", 4u) == 0, "T35 判据16: 源仍 ABCD");
+
+    fresh(c);
+    f2 = t35_memfd(c, T35_MFD_ALLOW_SEALING);
+    fd = t35_memfd(c, T35_MFD_ALLOW_SEALING);
+    u_put_str(T35_DAT, "ABCD");
+    (void)call(c, T_NR_WRITE, (unsigned long)f2, u_ptr(T35_DAT), 4UL, 0UL);
+    ck_ret(c, 4, "T35 判据16: 源 memfd 写 ABCD -> 4");
+    (void)call(c, T_NR_LSEEK, (unsigned long)f2, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T35 判据16: 源 lseek 0 -> 0");
+    u_put_str(T35_DAT, "xy");
+    (void)call(c, T_NR_WRITE, (unsigned long)fd, u_ptr(T35_DAT), 2UL, 0UL);
+    ck_ret(c, 2, "T35 判据16: 目标写 xy -> 2");
+    t35_add(c, fd, T35_SEAL_GROW);
+    ck_ret(c, 0, "T35 判据16: 目标加 GROW -> 0");
+    (void)call(c, T_NR_SENDFILE64, (unsigned long)fd, (unsigned long)f2, 0UL, 4UL);
+    ck_ret(c, -T_EPERM, "T35 判据16: sendfile 越 size(GROW) -> -EPERM");
+    ck_u(t35_size(c, fd), 2u, "T35 判据16: GROW sendfile 被拒 dst size 仍 2");
+    memset(&g_user[T35_RD], 0, 8);
+    (void)call(c, T_NR_READ, (unsigned long)f2, u_ptr(T35_RD), 4UL, 0UL);
+    ck_ret(c, 4, "T35 判据16: GROW 被拒未消费源（读回 4）");
+    ck(memcmp(&g_user[T35_RD], "ABCD", 4u) == 0, "T35 判据16: 源仍 ABCD");
+
+    fresh(c);
+    f2 = t35_memfd(c, T35_MFD_ALLOW_SEALING);
+    fd = t35_memfd(c, T35_MFD_ALLOW_SEALING);
+    u_put_str(T35_DAT, "ABCD");
+    (void)call(c, T_NR_WRITE, (unsigned long)f2, u_ptr(T35_DAT), 4UL, 0UL);
+    ck_ret(c, 4, "T35 判据16: 源 memfd 写 ABCD -> 4");
+    (void)call(c, T_NR_LSEEK, (unsigned long)f2, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T35 判据16: 源 lseek 0 -> 0");
+    (void)call(c, T_NR_SENDFILE64, (unsigned long)fd, (unsigned long)f2, 0UL, 4UL);
+    ck_ret(c, 4, "T35 判据16: 未封印 sendfile -> 4");
+    ck_u(t35_size(c, fd), 4u, "T35 判据16: 未封印 sendfile dst size=4");
+    memset(&g_user[T35_RD], 0, 8);
+    (void)call(c, T_NR_PREAD64, (unsigned long)fd, u_ptr(T35_RD), 4UL, 0UL);
+    ck_ret(c, 4, "T35 判据16: sendfile dst pread 4");
+    ck(memcmp(&g_user[T35_RD], "ABCD", 4u) == 0, "T35 判据16: sendfile 内容 ABCD");
+
+    fresh(c);
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 int main(void)
@@ -29425,6 +29952,7 @@ int main(void)
     t_t32(&c);
     t_t33(&c);
     t_t34(&c);
+    t_t35(&c);
 #endif
     t_compat_t2d(&c);
     t_flock(&c);

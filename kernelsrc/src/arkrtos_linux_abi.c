@@ -1467,7 +1467,19 @@ typedef struct
 #define LX_F_GETOWN                 (9u)
 #endif
 #define LX_F_DUPFD_CLOEXEC          (1030u)
-
+/* T35：memfd 封印（asm-generic fcntl.h）。F_ADD_SEALS/F_GET_SEALS 是 fcntl
+ * 的两个 cmd；F_SEAL_* 位与内核 mm/memfd.c 一致，F_ALL_SEALS = 0x3f。 */
+#define LX_F_ADD_SEALS              (1033u)
+#define LX_F_GET_SEALS              (1034u)
+#define LX_F_SEAL_SEAL              (1u)
+#define LX_F_SEAL_SHRINK            (2u)
+#define LX_F_SEAL_GROW              (4u)
+#define LX_F_SEAL_WRITE             (8u)
+#define LX_F_SEAL_FUTURE_WRITE      (16u)
+#define LX_F_SEAL_EXEC              (32u)
+#define LX_F_ALL_SEALS              (0x3fu)
+/* F_SEAL_EXEC 且 inode 有执行位时隐式并上的四位（memfd 恒有执行位，本层口径） */
+#define LX_F_SEAL_EXEC_IMPLICIT     (LX_F_SEAL_SHRINK | LX_F_SEAL_GROW | LX_F_SEAL_WRITE | LX_F_SEAL_FUTURE_WRITE)
 /* 记录锁（POSIX fcntl 的第 5/6/7 档）与锁类型（asm-generic）。 */
 #define LX_F_GETLK                  (5u)
 #define LX_F_SETLK                  (6u)
@@ -2184,6 +2196,7 @@ typedef struct
     uint8  used;
     uint8  refs;
     uint32 size;
+    uint32 seals;   /* T35：F_SEAL_* 位图；无 ALLOW_SEALING 时初始 F_SEAL_SEAL */
     uint8  buf[LX_MEMFD_BYTES];
 } lx_memfd_t;
 
@@ -2686,11 +2699,32 @@ static int32 lx_memfd_read_at(int32 idx, unsigned long ua, uint32 want,
     return (int32)done;
 }
 
+/* T35：memfd 写封印检查（write/pwrite/splice/sendfile 共用）。零字节写不查
+ * 封印（调用方在 want/len==0 处已早退）；WRITE/FUTURE_WRITE 任何非零写都拒，
+ * GROW 只在 pos+want 超出当前 size 时拒（原地覆盖允许）。 */
+static int32 lx_memfd_seal_check_write(uint8 oi, uint32 pos, uint32 want)
+{
+    uint32 seals = s_memfd[oi].seals;
+    unsigned long long end = (unsigned long long)pos + (unsigned long long)want;
+
+    if((seals & (uint32)(LX_F_SEAL_WRITE | LX_F_SEAL_FUTURE_WRITE)) != 0u)
+    {
+        return -LX_EPERM;
+    }
+    if(((seals & (uint32)LX_F_SEAL_GROW) != 0u) &&
+       (end > (unsigned long long)s_memfd[oi].size))
+    {
+        return -LX_EPERM;
+    }
+    return 0;
+}
+
 static int32 lx_memfd_write_at(int32 idx, unsigned long ua, uint32 want,
                                uint32 pos, uint8 advance)
 {
     uint8  oi = s_fd[idx].pipe;
     uint32 n;
+    int32  rc;
 
     if((oi >= LX_MEMFD_MAX) || (s_memfd[oi].used == 0u))
     {
@@ -2699,6 +2733,11 @@ static int32 lx_memfd_write_at(int32 idx, unsigned long ua, uint32 want,
     if(want == 0u)
     {
         return 0;
+    }
+    rc = lx_memfd_seal_check_write(oi, pos, want);
+    if(rc < 0)
+    {
+        return rc;
     }
     if(ua == 0u)
     {
@@ -5648,6 +5687,16 @@ static int32 lx_sendfile64(void *p_ctx)
     {
         off = s_fd[in_idx].off;
     }
+    if(out_kind == LX_FD_MEMFD)
+    {
+        int32 chk = lx_memfd_seal_check_write((uint8)out_pi,
+                                              s_fd[out_idx].off, count);
+
+        if(chk < 0)
+        {
+            return chk;
+        }
+    }
 
     for(;;)
     {
@@ -7166,6 +7215,58 @@ static int32 lx_fd_owner_cmd(int32 idx, uint32 cmd, int32 who)
  *     进程槽，文件身份是路径。F_SETLKW 挂起按 LX_WAIT_SLICE_MS 时间片
  *     重放，没有死锁检测（Linux 会回 -EDEADLK 的那种情形本层会一直等），
  *     也没有 OFD 锁与租约（F_OFD_* / F_SETLEASE 回 -EINVAL）。 */
+/* T35：F_ADD_SEALS / F_GET_SEALS（mm/memfd.c 的 memfd_add_seals/memfd_get_seals）。
+ * F_ADD_SEALS 判序：只读 fd 先 -EPERM → 未知位 -EINVAL → 非 memfd -EINVAL →
+ * 已有 F_SEAL_SEAL -EPERM → 加 F_SEAL_EXEC 隐式并四位 → 置位回 0。
+ * F_SEAL_WRITE 的 -EBUSY（已有可写共享映射）本层不可达（memfd 不可 mmap）。 */
+static int32 lx_fcntl_seals(int32 idx, uint32 cmd, unsigned long arg)
+{
+    uint8  oi;
+    uint32 add;
+
+    if(cmd == (uint32)LX_F_GET_SEALS)
+    {
+        if((idx < 0) || (s_fd[idx].kind != LX_FD_MEMFD))
+        {
+            return -LX_EINVAL;
+        }
+        oi = s_fd[idx].pipe;
+        if((oi >= LX_MEMFD_MAX) || (s_memfd[oi].used == 0u))
+        {
+            return -LX_EINVAL;
+        }
+        return (int32)s_memfd[oi].seals;
+    }
+    if((idx >= 0) && ((s_fd[idx].fl & (uint16)LX_O_ACCMODE) == (uint16)LX_O_RDONLY))
+    {
+        return -LX_EPERM;
+    }
+    add = (uint32)arg;
+    if((add & ~(uint32)LX_F_ALL_SEALS) != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    if((idx < 0) || (s_fd[idx].kind != LX_FD_MEMFD))
+    {
+        return -LX_EINVAL;
+    }
+    oi = s_fd[idx].pipe;
+    if((oi >= LX_MEMFD_MAX) || (s_memfd[oi].used == 0u))
+    {
+        return -LX_EINVAL;
+    }
+    if((s_memfd[oi].seals & (uint32)LX_F_SEAL_SEAL) != 0u)
+    {
+        return -LX_EPERM;
+    }
+    if((add & (uint32)LX_F_SEAL_EXEC) != 0u)
+    {
+        add |= (uint32)LX_F_SEAL_EXEC_IMPLICIT;
+    }
+    s_memfd[oi].seals |= add;
+    return 0;
+}
+
 static int32 lx_fcntl(void *p_ctx)
 {
     int32  fd  = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
@@ -7238,6 +7339,9 @@ static int32 lx_fcntl(void *p_ctx)
             }
             return lx_fcntl_lock(p_ctx, slot, idx, cmd, arg);
         }
+    case LX_F_ADD_SEALS:
+    case LX_F_GET_SEALS:
+        return lx_fcntl_seals(idx, cmd, arg);
     default:
         return -LX_EINVAL;
     }
@@ -13828,6 +13932,18 @@ static int32 lx_ftruncate(void *p_ctx)
         {
             return -LX_EINVAL;
         }
+        /* T35：封印先于本层 4096 容量上限（内核对太长的 truncate 不会先撞
+         * 容量，封印拒绝语义应一致）。等长放行。 */
+        if((len < s_memfd[oi].size) &&
+           ((s_memfd[oi].seals & (uint32)LX_F_SEAL_SHRINK) != 0u))
+        {
+            return -LX_EPERM;
+        }
+        if((len > s_memfd[oi].size) &&
+           ((s_memfd[oi].seals & (uint32)LX_F_SEAL_GROW) != 0u))
+        {
+            return -LX_EPERM;
+        }
         if(len > (uint32)LX_MEMFD_BYTES)
         {
             return -LX_EINVAL;
@@ -16692,6 +16808,80 @@ static int32 lx_fallocate(void *p_ctx)
     if(idx == -1)
     {
         return -LX_EBADF;
+    }
+    /* T35：memfd 目标走 shmem_fallocate 的受限真实现。模式白名单只有
+     * KEEP_SIZE(0x01) / PUNCH_HOLE(0x02)，其余位（含 ZERO/COLLAPSE/INSERT）
+     * 对 tmpfs 不支持，一律 -EOPNOTSUPP。缓冲区固定 4096B：增长越界 -ENOSPC。 */
+    if((idx >= 0) && (s_fd[idx].kind == LX_FD_MEMFD))
+    {
+        uint8 oi = s_fd[idx].pipe;
+        unsigned long long end;
+
+        if((oi >= LX_MEMFD_MAX) || (s_memfd[oi].used == 0u))
+        {
+            return -LX_EBADF;
+        }
+        if((mode & ~(uint32)(0x01u | 0x02u)) != 0u)
+        {
+            return -LX_EOPNOTSUPP;
+        }
+        if(((mode & 0x02u) != 0u) && ((mode & 0x01u) == 0u))
+        {
+            return -LX_EOPNOTSUPP;
+        }
+        if((off < 0) || (len <= 0))
+        {
+            return -LX_EINVAL;
+        }
+        end = (unsigned long long)(unsigned long)off +
+              (unsigned long long)(unsigned long)len;
+        if((mode & 0x02u) != 0u)
+        {
+            /* PUNCH_HOLE|KEEP_SIZE：WRITE/FUTURE_WRITE → -EPERM；按字节清零，
+             * 超出 size 的部分本就是空洞（no-op 回 0），不设容量上限。 */
+            uint32 a;
+            uint32 b;
+
+            if((s_memfd[oi].seals &
+                (uint32)(LX_F_SEAL_WRITE | LX_F_SEAL_FUTURE_WRITE)) != 0u)
+            {
+                return -LX_EPERM;
+            }
+            if((unsigned long long)off >= (unsigned long long)s_memfd[oi].size)
+            {
+                return 0;
+            }
+            a = (uint32)(unsigned long)off;
+            b = (end < (unsigned long long)s_memfd[oi].size)
+                ? (uint32)end : s_memfd[oi].size;
+            while(a < b)
+            {
+                s_memfd[oi].buf[a] = 0u;
+                a++;
+            }
+            return 0;
+        }
+        /* 非 PUNCH：不带 KEEP_SIZE 的增长受 F_SEAL_GROW 拦（KEEP_SIZE 不改
+         * size，不受 GROW 拦）；封印检查先于容量 -ENOSPC。 */
+        if(((mode & 0x01u) == 0u) &&
+           (end > (unsigned long long)s_memfd[oi].size) &&
+           ((s_memfd[oi].seals & (uint32)LX_F_SEAL_GROW) != 0u))
+        {
+            return -LX_EPERM;
+        }
+        if(end > (unsigned long long)LX_MEMFD_BYTES)
+        {
+            return -LX_ENOSPC;
+        }
+        if((mode & 0x01u) == 0u)
+        {
+            while(s_memfd[oi].size < (uint32)end)
+            {
+                s_memfd[oi].buf[s_memfd[oi].size] = 0u;
+                s_memfd[oi].size++;
+            }
+        }
+        return 0;
     }
     /* Live 位：KEEP_SIZE 0x01 / PUNCH_HOLE 0x02 / COLLAPSE_RANGE 0x08 /
      * ZERO_RANGE 0x10 / INSERT_RANGE 0x20。其余位 Linux 回 -EOPNOTSUPP。 */
@@ -22744,6 +22934,10 @@ static int32 lx_memfd_create(void *p_ctx)
     s_memfd[oi].used = 1u;
     s_memfd[oi].refs = 1u;
     s_memfd[oi].size = 0u;
+    /* T35：无 ALLOW_SEALING 时初始即 F_SEAL_SEAL（F_GET_SEALS 回 1，不能再加）；
+     * 带 ALLOW_SEALING 时初始 0。 */
+    s_memfd[oi].seals = ((flags & (uint32)LX_MFD_ALLOW_SEALING) != 0u)
+                        ? 0u : (uint32)LX_F_SEAL_SEAL;
     fd = lx_fd_install((uint8)LX_FD_MEMFD, (uint8)oi,
                        ((flags & (uint32)LX_MFD_CLOEXEC) != 0u)
                        ? (uint32)LX_FOBJ_CLOEXEC : 0u);
@@ -27245,6 +27439,14 @@ static int32 lx_splice(void *p_ctx)
     if(len == 0u)
     {
         return 0;
+    }
+    if(out_kind == LX_FD_MEMFD)
+    {
+        rc = lx_memfd_seal_check_write((uint8)out_pi, off_out, len);
+        if(rc < 0)
+        {
+            return rc;
+        }
     }
 
     for(;;)
