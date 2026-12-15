@@ -31232,6 +31232,619 @@ static void t_t35(t_ctx *c)
     fresh(c);
 }
 
+
+/* T38：打开文件描述（OFD）共享。判据见
+ * docs/Linux二进制100%兼容-T38-打开文件描述共享-选型与判据.md。
+ * 钉的是「dup / dup3 / F_DUPFD / pidfd_getfd / SCM_RIGHTS / fork 继承出来的
+ * 副本共享同一份偏移与状态标志」，以及「各自 open 出来的 fd 是两份不同 OFD」。
+ * 文件读数据走本文件的 g_file 桩，memfd 是内核自己的对象。
+ * 注：冻结判据 6 的 lseek(dirfd, 0, SEEK_SET) 子句与既有 T-meta 冻结边界
+ * （目录 fd lseek -> -ESPIPE）冲突；按「不改旧断言、不造假」保留旧行为，
+ * 本用例只钉 getdents64 游标经 dup 共享，未兑现处如实记在路线图 §3.2。 */
+#define T38_BUF             (0x01C00u)
+#define T38_BUF2            (0x01D00u)
+
+static void t38_file_setup(uint32 n)
+{
+    uint32 i;
+
+    g_stat_rc = 0;
+    g_stat_size = n;
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    g_read_rc = 0;
+    g_synth_any = 0;
+    g_file_len = n;
+    for(i = 0u; (i < n) && (i < (uint32)sizeof(g_file)); i++)
+    {
+        g_file[i] = (uint8)(i & 0xFFu);
+    }
+}
+
+static void t_t38(t_ctx *c)
+{
+    /* ---------- 1. 普通文件：dup 系列共享同一份 OFD ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    t38_file_setup(256u);
+
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t38.bin", 256u), 3u,
+         "T38: 打开 /t38.bin -> fd 3");
+    (void)call(c, T_NR_LSEEK, 3UL, 10UL, (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, 10, "T38: lseek(3,10) -> 10");
+    (void)call(c, T_NR_DUP, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 4, "T38: dup(3) -> 4（共享 OFD）");
+
+    memset(&g_user[T38_BUF], 0, 16u);
+    (void)call(c, T_NR_READ, 3UL, u_ptr(T38_BUF), 5UL, 0UL);
+    ck_ret(c, 5, "T38: read(3,5) -> 5");
+    ck(memcmp(&g_user[T38_BUF], &g_file[10], 5u) == 0,
+       "T38: fd3 从偏移 10 读出 5 字节");
+    (void)call(c, T_NR_LSEEK, 4UL, 0UL, (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, 15, "T38: dup 副本 lseek(CUR) 看到共享偏移 15");
+
+    memset(&g_user[T38_BUF], 0, 16u);
+    (void)call(c, T_NR_READ, 4UL, u_ptr(T38_BUF), 5UL, 0UL);
+    ck_ret(c, 5, "T38: read(4,5) -> 5");
+    ck(memcmp(&g_user[T38_BUF], &g_file[15], 5u) == 0,
+       "T38: fd4 从共享偏移 15 续读 5 字节");
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, 20, "T38: fd3 lseek(CUR) 看到共享偏移 20");
+
+    (void)call(c, T_NR_LSEEK, 4UL, 0UL, (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, 0, "T38: fd4 lseek(SET,0) -> 0");
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, 0, "T38: lseek 也经 OFD 共享（fd3 读回 0）");
+
+    memset(&g_user[T38_BUF], 0, 16u);
+    (void)call(c, T_NR_READ, 3UL, u_ptr(T38_BUF), 1UL, 0UL);
+    ck_ret(c, 1, "T38: read(3,1) -> 1");
+    ck_u((unsigned long)g_user[T38_BUF], (unsigned long)g_file[0],
+         "T38: read(3,1) 内容为 g_file[0]");
+
+    (void)call(c, T_NR_DUP3, 3UL, 7UL, 0UL, 0UL);
+    ck_ret(c, 7, "T38: dup3(3,7) -> 7");
+    (void)call(c, T_NR_LSEEK, 7UL, 0UL, (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, 1, "T38: dup3 副本共享偏移（fd7 读回 1）");
+
+    (void)fcntl_call(c, 3UL, T_F_DUPFD, 8UL);
+    ck_ret(c, 8, "T38: F_DUPFD(3,8) -> 8");
+    (void)call(c, T_NR_LSEEK, 8UL, 0UL, (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, 1, "T38: F_DUPFD 副本共享偏移（fd8 读回 1）");
+
+    (void)fcntl_call(c, 3UL, T_F_DUPFD_CLOEXEC, 9UL);
+    ck_ret(c, 9, "T38: F_DUPFD_CLOEXEC(3,9) -> 9");
+    (void)call(c, T_NR_LSEEK, 9UL, 0UL, (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, 1, "T38: F_DUPFD_CLOEXEC 副本共享偏移（fd9 读回 1）");
+
+    (void)fcntl_call(c, 9UL, T_F_GETFD, 0UL);
+    ck_ret(c, (int32)T_FD_CLOEXEC, "T38: F_DUPFD_CLOEXEC 副本带 FD_CLOEXEC");
+    (void)fcntl_call(c, 8UL, T_F_GETFD, 0UL);
+    ck_ret(c, 0, "T38: F_DUPFD 副本不带 FD_CLOEXEC");
+    (void)fcntl_call(c, 3UL, T_F_GETFD, 0UL);
+    ck_ret(c, 0, "T38: 源 fd 不带 FD_CLOEXEC");
+
+    (void)fcntl_call(c, 3UL, T_F_SETFD, (unsigned long)T_FD_CLOEXEC);
+    ck_ret(c, 0, "T38: F_SETFD(3,CLOEXEC) -> 0");
+    (void)fcntl_call(c, 3UL, T_F_GETFD, 0UL);
+    ck_ret(c, (int32)T_FD_CLOEXEC, "T38: fd3 置 CLOEXEC 后读回 1");
+    (void)fcntl_call(c, 4UL, T_F_GETFD, 0UL);
+    ck_ret(c, 0, "T38: FD_CLOEXEC 按 fd 独立（fd4 仍是 0）");
+    (void)fcntl_call(c, 9UL, T_F_GETFD, 0UL);
+    ck_ret(c, (int32)T_FD_CLOEXEC,
+           "T38: 别的 fd 改 CLOEXEC 不影响 fd9");
+    (void)fcntl_call(c, 3UL, T_F_SETFD, 0UL);
+    ck_ret(c, 0, "T38: F_SETFD(3,0) -> 0");
+
+    (void)fcntl_call(c, 4UL, T_F_SETFL, (unsigned long)T_O_NONBLOCK);
+    ck_ret(c, 0, "T38: F_SETFL(4,O_NONBLOCK) -> 0");
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, (int32)(T_O_RDONLY | T_O_NONBLOCK),
+           "T38: F_SETFL 经 OFD 共享（fd3 F_GETFL 含 O_NONBLOCK）");
+    (void)fcntl_call(c, 4UL, T_F_SETFL, (unsigned long)T_O_APPEND);
+    ck_ret(c, 0, "T38: F_SETFL(4,O_APPEND) -> 0");
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, (int32)(T_O_RDONLY | T_O_APPEND),
+           "T38: F_GETFL 经 OFD 共享（fd3 读回 O_APPEND）");
+    (void)call(c, T_NR_WRITE, 3UL, u_ptr(T38_BUF), 2UL, 0UL);
+    ck_ret(c, -T_ENOSYS,
+           "T38: 普通文件写仍如实 -ENOSYS（O_APPEND 不改边界）");
+    (void)fcntl_call(c, 4UL, T_F_SETFL, 0UL);
+    ck_ret(c, 0, "T38: F_SETFL(4,0) 清标志 -> 0");
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, (int32)T_O_RDONLY,
+           "T38: 清标志后 fd3 F_GETFL 回到 O_RDONLY");
+
+    memset(&g_user[T38_BUF2], 0, 16u);
+    (void)call(c, T_NR_PREAD64, 3UL, u_ptr(T38_BUF2), 5UL, 0UL);
+    ck_ret(c, 5, "T38: pread64(3,buf,5,0) -> 5");
+    ck(memcmp(&g_user[T38_BUF2], &g_file[0], 5u) == 0,
+       "T38: pread64 从绝对偏移 0 读到 g_file[0..4]");
+    (void)call(c, T_NR_LSEEK, 4UL, 0UL, (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, 1, "T38: pread64 不推进共享偏移（fd4 仍为 1）");
+
+    memset(&g_user[T38_BUF], 0, 16u);
+    (void)call(c, T_NR_READ, 4UL, u_ptr(T38_BUF), 2UL, 0UL);
+    ck_ret(c, 2, "T38: 共享偏移下 read(4,2) -> 2");
+    ck(memcmp(&g_user[T38_BUF], &g_file[1], 2u) == 0,
+       "T38: 续读从 g_file[1] 起 2 字节");
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, 3, "T38: 副本读后 fd3 也看到偏移 3");
+
+    /* ---------- 2. memfd 经 dup3 到标准流别名：同一份 OFD ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    u_put_str(T_PATH_OFF, "t38m");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 3, "T38: memfd_create -> fd 3");
+    u_put_str(T38_BUF, "abcd");
+    (void)call(c, T_NR_WRITE, 3UL, u_ptr(T38_BUF), 4UL, 0UL);
+    ck_ret(c, 4, "T38: memfd 写 abcd -> 4");
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, 0, "T38: memfd lseek 0 -> 0");
+
+    (void)call(c, T_NR_DUP3, 3UL, 1UL, 0UL, 0UL);
+    ck_ret(c, 1, "T38: dup3(memfd,1) -> 1");
+    u_put_str(T38_BUF, "XY");
+    (void)call(c, T_NR_WRITE, 1UL, u_ptr(T38_BUF), 2UL, 0UL);
+    ck_ret(c, 2, "T38: 经别名 fd1 写 memfd -> 2");
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, 2, "T38: 别名写后原 fd3 偏移为 2");
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, 0, "T38: memfd lseek 0（重读）");
+    memset(&g_user[T38_BUF2], 0, 8u);
+    (void)call(c, T_NR_READ, 3UL, u_ptr(T38_BUF2), 4UL, 0UL);
+    ck_ret(c, 4, "T38: memfd 读 4 字节");
+    ck(memcmp(&g_user[T38_BUF2], "XYcd", 4u) == 0,
+       "T38: memfd 内容经别名覆盖后为 XYcd");
+
+    /* ---------- 3. memfd dup 后共享读偏移 ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    u_put_str(T_PATH_OFF, "t38r");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 3, "T38: memfd_create（读偏移）-> 3");
+    u_put_str(T38_BUF, "abcdef");
+    (void)call(c, T_NR_WRITE, 3UL, u_ptr(T38_BUF), 6UL, 0UL);
+    ck_ret(c, 6, "T38: memfd 写 abcdef -> 6");
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, 0, "T38: memfd lseek 0");
+    memset(&g_user[T38_BUF2], 0, 8u);
+    (void)call(c, T_NR_READ, 3UL, u_ptr(T38_BUF2), 2UL, 0UL);
+    ck_ret(c, 2, "T38: read(3,2) -> 2");
+    ck(memcmp(&g_user[T38_BUF2], "ab", 2u) == 0, "T38: 第一次读得 ab");
+    (void)call(c, T_NR_DUP, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 4, "T38: memfd dup -> 4");
+    memset(&g_user[T38_BUF2], 0, 8u);
+    (void)call(c, T_NR_READ, 4UL, u_ptr(T38_BUF2), 2UL, 0UL);
+    ck_ret(c, 2, "T38: read(4,2) -> 2");
+    ck(memcmp(&g_user[T38_BUF2], "cd", 2u) == 0,
+       "T38: dup 副本从共享偏移读出 cd");
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, 4, "T38: fd3 共享偏移到 4");
+    (void)call(c, T_NR_LSEEK, 4UL, 0UL, (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, 0, "T38: fd4 lseek 0");
+    memset(&g_user[T38_BUF2], 0, 8u);
+    (void)call(c, T_NR_READ, 3UL, u_ptr(T38_BUF2), 2UL, 0UL);
+    ck_ret(c, 2, "T38: fd3 从头读 2 -> 2");
+    ck(memcmp(&g_user[T38_BUF2], "ab", 2u) == 0,
+       "T38: 副本 lseek 也移动共享偏移（fd3 从头读得 ab）");
+
+    /* ---------- 4. memfd O_APPEND 经 OFD 共享且真追加 ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    u_put_str(T_PATH_OFF, "t38a");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 3, "T38: memfd_create（O_APPEND）-> 3");
+    u_put_str(T38_BUF, "abcd");
+    (void)call(c, T_NR_WRITE, 3UL, u_ptr(T38_BUF), 4UL, 0UL);
+    ck_ret(c, 4, "T38: memfd 写 abcd -> 4");
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, (int32)T_O_RDWR, "T38: memfd 默认 F_GETFL = O_RDWR");
+    (void)call(c, T_NR_DUP, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 4, "T38: memfd dup -> 4");
+    (void)fcntl_call(c, 4UL, T_F_SETFL, (unsigned long)T_O_APPEND);
+    ck_ret(c, 0, "T38: F_SETFL(4,O_APPEND) -> 0");
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, (int32)(T_O_RDWR | T_O_APPEND),
+           "T38: O_APPEND 经 OFD 共享（fd3 F_GETFL 读到 O_RDWR|O_APPEND）");
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, 0, "T38: memfd lseek 0");
+    u_put_str(T38_BUF, "ef");
+    (void)call(c, T_NR_WRITE, 4UL, u_ptr(T38_BUF), 2UL, 0UL);
+    ck_ret(c, 2, "T38: O_APPEND 下经 fd4 写 2 字节");
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, 6, "T38: O_APPEND 写后共享偏移到 6（size 也到 6）");
+    memset(&g_user[T38_BUF2], 0, 8u);
+    (void)call(c, T_NR_PREAD64, 3UL, u_ptr(T38_BUF2), 6UL, 0UL);
+    ck_ret(c, 6, "T38: pread64 读回 6 字节");
+    ck(memcmp(&g_user[T38_BUF2], "abcdef", 6u) == 0,
+       "T38: O_APPEND 把 ef 追加到末尾 -> abcdef");
+    (void)fcntl_call(c, 3UL, T_F_SETFL, 0UL);
+    ck_ret(c, 0, "T38: F_SETFL(3,0) 清 O_APPEND -> 0");
+    (void)fcntl_call(c, 4UL, T_F_GETFL, 0UL);
+    ck_ret(c, (int32)T_O_RDWR, "T38: 清 O_APPEND 也经 OFD 互见");
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, 0, "T38: memfd lseek 0（清标志后）");
+    u_put_str(T38_BUF, "Z");
+    (void)call(c, T_NR_WRITE, 3UL, u_ptr(T38_BUF), 1UL, 0UL);
+    ck_ret(c, 1, "T38: 无 O_APPEND 时从偏移 0 写 1 字节");
+    memset(&g_user[T38_BUF2], 0, 8u);
+    (void)call(c, T_NR_PREAD64, 3UL, u_ptr(T38_BUF2), 6UL, 0UL);
+    ck_ret(c, 6, "T38: pread64 再读 6 字节");
+    ck(memcmp(&g_user[T38_BUF2], "Zbcdef", 6u) == 0,
+       "T38: 清 O_APPEND 后原地覆盖首字节 -> Zbcdef");
+    (void)call(c, T_NR_LSEEK, 4UL, 0UL, (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, 1, "T38: 写位置经 OFD 共享（fd4 偏移为 1）");
+
+    /* ---------- 5. 目录 getdents64 游标经 dup 共享 ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_rc = 0;
+    g_stat_size = 0u;
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+    g_dir_open_rc = 0;
+    g_dir_count = 3u;
+    g_dir_cursor = 0u;
+    g_dir_close_calls = 0;
+    g_dir_set(0u, "a.txt", (uint32)(T_ST_IFREG | T_ST_0644), 100u);
+    g_dir_set(1u, "sub", (uint32)(T_ST_IFDIR | T_ST_0755), 64u);
+    g_dir_set(2u, "b.bin", (uint32)(T_ST_IFREG | T_ST_0644), 2000u);
+    u_put_str(T_PATH_OFF, "/t38dir");
+    (void)call(c, T_NR_OPENAT, 0UL, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "T38: 目录只读打开 -> fd 3");
+    (void)call(c, T_NR_DUP, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 4, "T38: 目录 dup -> fd 4");
+
+    memset(&g_user[T_DIRENT_OFF], 0, 256u);
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 40UL, 0UL);
+    ck_ret(c, 32, "T38: getdents64(3,40) 只取一条 a.txt -> 32");
+    ck_u((unsigned long)u_get64(T_DIRENT_OFF + 8u), 1u,
+         "T38: a.txt d_off = 1");
+    memset(&g_user[T_DIRENT_OFF], 0, 256u);
+    (void)call(c, T_NR_GETDENTS64, 4UL, u_ptr(T_DIRENT_OFF), 40UL, 0UL);
+    ck_ret(c, 24, "T38: getdents64(4,40) 从共享游标接 sub -> 24");
+    ck_u((unsigned long)u_get64(T_DIRENT_OFF + 8u), 2u,
+         "T38: sub d_off = 2");
+    memset(&g_user[T_DIRENT_OFF], 0, 256u);
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 64UL, 0UL);
+    ck_ret(c, 32, "T38: getdents64(3,64) 拿到 b.bin -> 32");
+    ck_u((unsigned long)u_get64(T_DIRENT_OFF + 8u), 3u,
+         "T38: b.bin d_off = 3");
+    memset(&g_user[T_DIRENT_OFF], 0, 256u);
+    (void)call(c, T_NR_GETDENTS64, 4UL, u_ptr(T_DIRENT_OFF), 64UL, 0UL);
+    ck_ret(c, 0, "T38: getdents64(4,64) 游标已到末尾 -> 0");
+
+    /* ---------- 6. pidfd_getfd(self) 共享同一份 OFD ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    t38_file_setup(256u);
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t38p.bin", 256u), 3u,
+         "T38: pidfd 段打开 /t38p.bin -> 3");
+    (void)call(c, T_NR_LSEEK, 3UL, 4UL, (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, 4, "T38: lseek(3,4) -> 4");
+    (void)call(c, T_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 4, "T38: pidfd_open(self) -> fd 4");
+    (void)call(c, T_NR_PIDFD_GETFD, 4UL, 3UL, 0UL, 0UL);
+    ck_ret(c, 5, "T38: pidfd_getfd(self,3) -> fd 5");
+    memset(&g_user[T38_BUF], 0, 16u);
+    (void)call(c, T_NR_READ, 3UL, u_ptr(T38_BUF), 4UL, 0UL);
+    ck_ret(c, 4, "T38: read(3,4) -> 4");
+    ck(memcmp(&g_user[T38_BUF], &g_file[4], 4u) == 0,
+       "T38: fd3 从偏移 4 读出 4 字节");
+    memset(&g_user[T38_BUF2], 0, 16u);
+    (void)call(c, T_NR_READ, 5UL, u_ptr(T38_BUF2), 4UL, 0UL);
+    ck_ret(c, 4, "T38: read(5,4) -> 4（getfd 副本）");
+    ck(memcmp(&g_user[T38_BUF2], &g_file[8], 4u) == 0,
+       "T38: getfd 副本从共享偏移 8 续读");
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, 12, "T38: fd3 共享偏移到 12");
+    (void)fcntl_call(c, 5UL, T_F_SETFL, (unsigned long)T_O_NONBLOCK);
+    ck_ret(c, 0, "T38: getfd 副本 F_SETFL(O_NONBLOCK) -> 0");
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, (int32)(T_O_RDONLY | T_O_NONBLOCK),
+           "T38: F_SETFL 经 OFD 对 fd3 可见");
+    (void)call5(c, T_NR_KCMP, 0UL, 0UL, (unsigned long)T_KCMP_FILE,
+                3UL, 5UL);
+    ck_ret(c, 0, "T38: kcmp(FILE) fd3 与 pidfd_getfd 副本同 OFD -> 0");
+    (void)call5(c, T_NR_KCMP, 0UL, 0UL, (unsigned long)T_KCMP_FILE,
+                3UL, 4UL);
+    ck_ret(c, 1, "T38: kcmp(FILE) fd3 与 pidfd 本身不同 OFD -> 1");
+
+    /* ---------- 7. 独立 open = 两份 OFD；flock 按 OFD 最后引用释放 ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    t38_file_setup(256u);
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t38i.bin", 256u), 3u,
+         "T38: 独立 open 第 1 次 -> fd 3");
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t38i.bin", 256u), 4u,
+         "T38: 独立 open 第 2 次 -> fd 4");
+    arkrtos_current_task_id = 7;
+    (void)call5(c, T_NR_KCMP, 0UL, 0UL, (unsigned long)T_KCMP_FILE, 3UL, 4UL);
+    ck_ret(c, 1, "T38: 两次独立 open 是两份不同 OFD（kcmp -> 1）");
+    (void)call(c, T_NR_LSEEK, 3UL, 10UL, (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, 10, "T38: lseek(3,10) -> 10");
+    (void)call(c, T_NR_LSEEK, 4UL, 0UL, (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, 0, "T38: 独立 fd4 偏移不受 fd3 影响（CUR=0）");
+    (void)call(c, T_NR_FLOCK, 3UL, (unsigned long)T_LOCK_EX, 0UL, 0UL);
+    ck_ret(c, 0, "T38: flock(3,EX) -> 0");
+    (void)call(c, T_NR_FLOCK, 4UL,
+               (unsigned long)(T_LOCK_EX | T_LOCK_NB), 0UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T38: 同文件另一 OFD 加 EX|NB -> -EAGAIN");
+    (void)call(c, T_NR_DUP, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 5, "T38: dup(3) -> 5");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T38: close(3) -> 0");
+    (void)call(c, T_NR_FLOCK, 4UL,
+               (unsigned long)(T_LOCK_EX | T_LOCK_NB), 0UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T38: 还有 dup 副本 fd5，flock 不释放 -> -EAGAIN");
+    (void)call(c, T_NR_CLOSE, 5UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T38: close(5) -> 0（最后一个引用）");
+    (void)call(c, T_NR_FLOCK, 4UL,
+               (unsigned long)(T_LOCK_EX | T_LOCK_NB), 0UL, 0UL);
+    ck_ret(c, 0, "T38: 最后一份关闭后锁释放，另一 OFD 可加锁");
+
+    /* ---------- 8. OFD 池回收：100 轮 > 64 格不泄漏；reset 清表 ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    t38_file_setup(64u);
+    {
+        uint32 i;
+        int32  bad = 0;
+
+        for(i = 0u; i < 100u; i++)
+        {
+            int32 r1;
+            int32 r2;
+
+            u_put_str(T_PATH_OFF, "/t38cyc");
+            g_stat_rc = 0;
+            g_stat_size = 64u;
+            g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+            (void)call(c, T_NR_OPENAT, 0UL, u_ptr(T_PATH_OFF), 0UL, 0UL);
+            r1 = (int32)c->ret;
+            if(r1 != 3)
+            {
+                bad = 1;
+                break;
+            }
+            (void)call(c, T_NR_DUP, 3UL, 0UL, 0UL, 0UL);
+            r2 = (int32)c->ret;
+            if(r2 != 4)
+            {
+                bad = 1;
+                break;
+            }
+            (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+            (void)call(c, T_NR_CLOSE, 4UL, 0UL, 0UL, 0UL);
+        }
+        ck(bad == 0, "T38: 100 轮 open/dup/close（>64 OFD 池）不泄漏");
+    }
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    t38_file_setup(64u);
+    u_put_str(T_PATH_OFF, "/t38rst");
+    g_stat_rc = 0;
+    g_stat_size = 64u;
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    (void)call(c, T_NR_OPENAT, 0UL, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "T38: reset 清空 OFD 池后仍能 open -> fd 3");
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    /* ---------- 9. fork 继承：父子共享同一份 OFD ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+    g_elf_fork_calls = 0;
+    g_elf_fork_rc    = ARKRTOS_ELF_OK;
+    g_elf_fork_child = 2;
+    arkrtos_task_table[1].generation = 0u;
+    t13_bind(c, 7);
+    arkrtos_current_task_id = 7;
+    t38_file_setup(256u);
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t38fork.bin", 256u), 3u,
+         "T38: fork 段打开 fd 3");
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t38fork.bin", 256u), 4u,
+         "T38: fork 段打开 fd 4（独立 OFD）");
+    (void)call(c, T_NR_LSEEK, 3UL, 10UL, (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, 10, "T38: 父 lseek(3,10) -> 10");
+    (void)call(c, T_NR_FLOCK, 3UL, (unsigned long)T_LOCK_EX, 0UL, 0UL);
+    ck_ret(c, 0, "T38: 父 flock(3,EX) -> 0");
+
+    g_elf_fork_calls = 0;
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T38: clone 出子进程 task 2");
+
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, 10, "T38: 子进程继承的 fd3 看到父偏移 10");
+    memset(&g_user[T38_BUF], 0, 16u);
+    (void)call(c, T_NR_READ, 3UL, u_ptr(T38_BUF), 5UL, 0UL);
+    ck_ret(c, 5, "T38: 子进程 read(3,5) -> 5");
+    ck(memcmp(&g_user[T38_BUF], &g_file[10], 5u) == 0,
+       "T38: 子进程从共享偏移读得 g_file[10..14]");
+    (void)fcntl_call(c, 3UL, T_F_SETFL, (unsigned long)T_O_NONBLOCK);
+    ck_ret(c, 0, "T38: 子进程 F_SETFL(3,O_NONBLOCK) -> 0");
+
+    arkrtos_current_task_id = 7;
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, (int32)(T_O_RDONLY | T_O_NONBLOCK),
+           "T38: 父进程 F_GETFL(3) 看到子进程设的 O_NONBLOCK");
+    memset(&g_user[T38_BUF2], 0, 16u);
+    (void)call(c, T_NR_READ, 3UL, u_ptr(T38_BUF2), 5UL, 0UL);
+    ck_ret(c, 5, "T38: 父进程 read(3,5) -> 5");
+    ck(memcmp(&g_user[T38_BUF2], &g_file[15], 5u) == 0,
+       "T38: 父进程沿共享偏移续读 g_file[15..19]");
+    (void)fcntl_call(c, 3UL, T_F_SETFL, (unsigned long)T_O_APPEND);
+    ck_ret(c, 0, "T38: 父进程 F_SETFL(3,O_APPEND) -> 0");
+
+    arkrtos_current_task_id = 2;
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, (int32)(T_O_RDONLY | T_O_APPEND),
+           "T38: 子进程 F_GETFL(3) 看到父设的 O_APPEND");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T38: 子进程 close(3) -> 0");
+    (void)call(c, T_NR_FLOCK, 4UL,
+               (unsigned long)(T_LOCK_EX | T_LOCK_NB), 0UL, 0UL);
+    ck_ret(c, -T_EAGAIN,
+           "T38: 父进程还持有同 OFD，子关副本不释放 flock（-EAGAIN）");
+
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, 20, "T38: 子进程 read 后父共享偏移为 20");
+    memset(&g_user[T38_BUF], 0, 16u);
+    (void)call(c, T_NR_READ, 3UL, u_ptr(T38_BUF), 5UL, 0UL);
+    ck_ret(c, 5, "T38: 父进程 read(3,5) -> 5");
+    ck(memcmp(&g_user[T38_BUF], &g_file[20], 5u) == 0,
+       "T38: 子进程 close 副本未提前回收 OFD（父续读 g_file[20..24]）");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T38: 父进程 close(3) -> 0（最后一份 OFD）");
+    (void)call(c, T_NR_FLOCK, 4UL,
+               (unsigned long)(T_LOCK_EX | T_LOCK_NB), 0UL, 0UL);
+    ck_ret(c, 0, "T38: 最后一份关闭后 flock 释放，另一 OFD 可加锁");
+    (void)call(c, T_NR_CLOSE, 4UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T38: 父进程 close(4) -> 0");
+    arkrtos_current_task_id = 7;
+    arkrtos_linux_abi_on_task_exit(2);
+    arkrtos_task_table[1].generation = 0u;
+
+    /* ---------- 10. fork 后跨进程 pidfd_getfd 共享 OFD ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+    g_elf_fork_calls = 0;
+    g_elf_fork_rc    = ARKRTOS_ELF_OK;
+    g_elf_fork_child = 2;
+    arkrtos_task_table[1].generation = 0u;
+    t13_bind(c, 7);
+    arkrtos_current_task_id = 7;
+    t38_file_setup(256u);
+    g_elf_fork_calls = 0;
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T38: clone 出子进程 task 2（pidfd_getfd 段）");
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    arkrtos_current_task_id = 2;
+    ck_u((unsigned long)(uint32)open_as(c, 2, "/t38x.bin", 256u), 3u,
+         "T38: 子进程打开 /t38x.bin -> fd 3");
+    (void)call(c, T_NR_LSEEK, 3UL, 10UL, (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, 10, "T38: 子进程 lseek(3,10) -> 10");
+    memset(&g_user[T38_BUF], 0, 16u);
+    (void)call(c, T_NR_READ, 3UL, u_ptr(T38_BUF), 5UL, 0UL);
+    ck_ret(c, 5, "T38: 子进程 read(3,5) -> 5");
+    ck(memcmp(&g_user[T38_BUF], &g_file[10], 5u) == 0,
+       "T38: 子进程读得 g_file[10..14]，偏移到 15");
+
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_PIDFD_OPEN, 2UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 3, "T38: 父 pidfd_open(2) -> fd 3");
+    (void)call(c, T_NR_PIDFD_GETFD, 3UL, 3UL, 0UL, 0UL);
+    ck_ret(c, 4, "T38: 父 pidfd_getfd(2 的 fd3) -> fd 4");
+    memset(&g_user[T38_BUF2], 0, 16u);
+    (void)call(c, T_NR_READ, 4UL, u_ptr(T38_BUF2), 5UL, 0UL);
+    ck_ret(c, 5, "T38: 父经 getfd 副本 read(4,5) -> 5");
+    ck(memcmp(&g_user[T38_BUF2], &g_file[15], 5u) == 0,
+       "T38: 父从共享偏移 15 续读 g_file[15..19]");
+    (void)fcntl_call(c, 4UL, T_F_SETFL, (unsigned long)T_O_NONBLOCK);
+    ck_ret(c, 0, "T38: 父对 getfd 副本 F_SETFL(O_NONBLOCK) -> 0");
+
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, 20, "T38: 子进程看到父读后的共享偏移 20");
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, (int32)(T_O_RDONLY | T_O_NONBLOCK),
+           "T38: 子进程 F_GETFL(3) 看到父经 getfd 副本设的 O_NONBLOCK");
+    memset(&g_user[T38_BUF], 0, 16u);
+    (void)call(c, T_NR_READ, 3UL, u_ptr(T38_BUF), 5UL, 0UL);
+    ck_ret(c, 5, "T38: 子进程 read(3,5) -> 5");
+    ck(memcmp(&g_user[T38_BUF], &g_file[20], 5u) == 0,
+       "T38: 子进程从共享偏移 20 续读 g_file[20..24]");
+    /* 跨进程 kcmp 仍是既有边界（-EPERM），这里钉一下如实态度。 */
+    (void)call5(c, T_NR_KCMP, 7UL, 2UL, (unsigned long)T_KCMP_FILE, 3UL, 4UL);
+    ck_ret(c, -T_EPERM, "T38: 跨进程 kcmp 仍如实 -EPERM（既有边界）");
+    arkrtos_current_task_id = 7;
+    arkrtos_linux_abi_on_task_exit(2);
+    arkrtos_task_table[1].generation = 0u;
+#endif /* ARKRTOS_USE_LINUX_FORK == 1 */
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1) && (T_ABI_ILP32 == 1)
+    /* ---------- 11. SCM_RIGHTS 传递 memfd：接收端拿到同一份 OFD ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    {
+        int32 fds[2];
+        int32 mfd0;
+        int32 dupfd;
+        int32 newfd;
+
+        t31_pair(c, T_SOCK_STREAM, fds);
+        ck(fds[0] >= 3, "T38: socketpair 端 0 就绪");
+        ck(fds[1] >= 3, "T38: socketpair 端 1 就绪");
+        u_put_str(T_PATH_OFF, "t38s");
+        (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+        ck((int32)c->ret >= 3, "T38: memfd_create（SCM 段）-> fd");
+        mfd0 = (int32)c->ret;
+        u_put_str(T38_BUF, "abcd");
+        (void)call(c, T_NR_WRITE, (unsigned long)mfd0, u_ptr(T38_BUF), 4UL, 0UL);
+        ck_ret(c, 4, "T38: memfd 写 abcd -> 4");
+        (void)call(c, T_NR_LSEEK, (unsigned long)mfd0, 0UL,
+                   (unsigned long)T_SEEK_SET, 0UL);
+        ck_ret(c, 0, "T38: memfd lseek 0");
+        memset(&g_user[T38_BUF2], 0, 8u);
+        (void)call(c, T_NR_READ, (unsigned long)mfd0, u_ptr(T38_BUF2), 1UL, 0UL);
+        ck_ret(c, 1, "T38: memfd read 1 -> 1");
+        ck_u((unsigned long)g_user[T38_BUF2], (unsigned long)'a',
+             "T38: 先读 1 字节为 a（偏移到 1）");
+        (void)call(c, T_NR_DUP, (unsigned long)mfd0, 0UL, 0UL, 0UL);
+        ck((int32)c->ret >= 3, "T38: memfd dup -> 副本 fd");
+        dupfd = (int32)c->ret;
+
+        t31_cmsg(T31_CTL, 16u, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+        u_put32(T31_CTL + 12u, (uint32)mfd0);
+        memcpy(&g_user[T31_DAT], "Z", 1u);
+        t31_iov1(T31_IOV, (uint32)u_ptr(T31_DAT), 1u);
+        t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u,
+                (uint32)u_ptr(T31_CTL), 16u, 0u);
+        (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T31_MSG),
+                   0UL, 0UL);
+        ck_ret(c, 1, "T38: SCM_RIGHTS 发 memfd（带 1 字节数据）-> 1");
+        (void)call(c, T_NR_CLOSE, (unsigned long)mfd0, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T38: 发端 close(memfd) -> 0");
+
+        memset(&g_user[T31_RCTL], 0, 32u);
+        memset(&g_user[T31_RDAT], 0, 16u);
+        t31_iov1(T31_IOV, (uint32)u_ptr(T31_RDAT), 16u);
+        t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u,
+                (uint32)u_ptr(T31_RCTL), 16u, 0u);
+        (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T31_MSG),
+                   0UL, 0UL);
+        ck_ret(c, 1, "T38: recvmsg 收 1 字节 + 1 个 fd -> 1");
+        newfd = (int32)u_get32(T31_RCTL + 12u);
+        ck((newfd >= 3) && (newfd != fds[0]) &&
+           (newfd != fds[1]) && (newfd != dupfd),
+           "T38: 收到的 memfd fd 合法且不是其他在用的号");
+        (void)call(c, T_NR_LSEEK, (unsigned long)newfd, 0UL,
+                   (unsigned long)T_SEEK_CUR, 0UL);
+        ck_ret(c, 1, "T38: 接收端拿到的是同一 OFD（偏移仍是 1）");
+        memset(&g_user[T38_BUF2], 0, 8u);
+        (void)call(c, T_NR_READ, (unsigned long)newfd, u_ptr(T38_BUF2),
+                   3UL, 0UL);
+        ck_ret(c, 3, "T38: 接收端 read 3 -> 3");
+        ck(memcmp(&g_user[T38_BUF2], "bcd", 3u) == 0,
+           "T38: 接收端续读得 bcd");
+        (void)call(c, T_NR_LSEEK, (unsigned long)dupfd, 0UL,
+                   (unsigned long)T_SEEK_CUR, 0UL);
+        ck_ret(c, 4, "T38: 发端原 dup 副本也看到偏移 4（OFD 共享）");
+        (void)fcntl_call(c, (unsigned long)newfd, T_F_SETFL,
+                         (unsigned long)T_O_NONBLOCK);
+        ck_ret(c, 0, "T38: 接收端 F_SETFL(O_NONBLOCK) -> 0");
+        (void)fcntl_call(c, (unsigned long)dupfd, T_F_GETFL, 0UL);
+        ck_ret(c, (int32)(T_O_RDWR | T_O_NONBLOCK),
+               "T38: 发端副本 F_GETFL 看到接收端设的 O_NONBLOCK");
+    }
+#endif /* (ARKRTOS_USE_LINUX_SOCKET == 1) && (T_ABI_ILP32 == 1) */
+
+    fresh(c);
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 int main(void)
@@ -31305,6 +31918,7 @@ int main(void)
     t_t33(&c);
     t_t34(&c);
     t_t35(&c);
+    t_t38(&c);
 #endif
     t_compat_t2d(&c);
     t_flock(&c);

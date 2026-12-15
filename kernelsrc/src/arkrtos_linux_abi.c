@@ -1591,19 +1591,12 @@ typedef struct
     uint8  pipe;        /* kind 是管道时，s_pipe 的下标 */
     uint8  wr;          /* 1 = 以 O_RDWR 打开（U-21 可写共享映射的前提） */
     uint8  cloexec;     /* FD_CLOEXEC：execve 换镜像之后这一槽要还回去 */
-    uint16 ofd;         /* 打开文件描述号（flock 的锁身份）。每次 open / pipe /
+    uint8  ofdi;        /* T38：s_ofd 池下标（打开文件描述条目）。 */
+    uint16 ofd;         /* 打开文件描述号（flock/kcmp 的锁身份）。每次 open / pipe /
                          * socket 分配一个新号，dup 原样复制 —— 这正是 Linux 的
                          * 「两个描述符共享同一份 open file description」。
                          * 0 只出现在空槽上（lx_ofd_next 跳过 0）。 */
-    uint16 fl;          /* 文件状态标志：O_ACCMODE + O_APPEND + O_NONBLOCK。
-                         * F_GETFL 回的就是它，F_SETFL 只改后两位 */
     uint32 size;
-    uint32 off;
-#if (ARKRTOS_USE_LINUX_SIGIO == 1)
-    /* U-29：O_ASYNC 通知的主人（任务号，0 = 没有主人）。存任务号而不是
-     * 进程槽号：槽会被 fork/exec 复用，任务号不会。 */
-    int32  owner;
-#endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     /* U-23：socket 类 fd 用到的四格。net 是 net 服务里那一格的句柄（1 起）；
      * stype 是建的时候给的 SOCK_STREAM/SOCK_DGRAM（getsockopt(SO_TYPE) 与
@@ -1617,6 +1610,97 @@ typedef struct
 #endif
     char   path[LX_PATH_MAX];
 } lx_fd_t;
+
+/* T38：打开文件描述条目。off/fl/owner 是 Linux struct file 里本层可见的
+ * 那几项：dup / fork 继承 / pidfd_getfd / SCM 快照共享同一份。refs 归零才
+ * 回收（close 最后一个引用的 fd 才真关）。id 是单调递增的 ofd 号，fd 槽里
+ * 留一份给 flock（锁身份）与 kcmp 比较用。 */
+#define LX_OFD_MAX                  (64u)
+
+typedef struct
+{
+    uint8  used;
+    uint16 refs;
+    uint16 id;
+    uint16 fl;
+    uint32 off;
+    int32  owner;
+} lx_ofd_t;
+
+static lx_ofd_t s_ofd[LX_OFD_MAX];
+static lx_ofd_t s_ofd_dummy;
+static uint16   s_ofd_seq;
+
+static uint16 lx_ofd_next(void)
+{
+    s_ofd_seq++;
+    if(s_ofd_seq == 0u)
+    {
+        s_ofd_seq = 1u;
+    }
+    return s_ofd_seq;
+}
+
+static lx_ofd_t *lx_ofd_f(const lx_fd_t *f)
+{
+    if((f == 0) || ((uint32)f->ofdi >= LX_OFD_MAX))
+    {
+        return &s_ofd_dummy;
+    }
+    if(s_ofd[f->ofdi].used == 0u)
+    {
+        return &s_ofd_dummy;
+    }
+    return &s_ofd[f->ofdi];
+}
+
+static int32 lx_ofd_alloc(uint16 fl, uint32 off, int32 owner)
+{
+    uint32 i;
+
+    for(i = 0u; i < LX_OFD_MAX; i++)
+    {
+        if(s_ofd[i].used == 0u)
+        {
+            s_ofd[i].used  = 1u;
+            s_ofd[i].refs  = 1u;
+            s_ofd[i].id    = lx_ofd_next();
+            s_ofd[i].fl    = fl;
+            s_ofd[i].off   = off;
+            s_ofd[i].owner = owner;
+            return (int32)i;
+        }
+    }
+    return -1;
+}
+
+static void lx_ofd_ref_by_idx(uint8 ofdi)
+{
+    if(((uint32)ofdi < LX_OFD_MAX) && (s_ofd[ofdi].used != 0u))
+    {
+        s_ofd[ofdi].refs++;
+    }
+}
+
+static void lx_ofd_unref_by_idx(uint8 ofdi)
+{
+    if(((uint32)ofdi >= LX_OFD_MAX) || (s_ofd[ofdi].used == 0u))
+    {
+        return;
+    }
+    if(s_ofd[ofdi].refs != 0u)
+    {
+        s_ofd[ofdi].refs--;
+    }
+    if(s_ofd[ofdi].refs == 0u)
+    {
+        s_ofd[ofdi].used  = 0u;
+        s_ofd[ofdi].id    = 0u;
+        s_ofd[ofdi].fl    = 0u;
+        s_ofd[ofdi].off   = 0u;
+        s_ofd[ofdi].owner = 0;
+    }
+}
 
 /* T31：socketpair 上一条带控制消息的报文的旁表（按管道方向排队）。
  * sendmsg 时把每个 SCM_RIGHTS fd 的引用钉住（快照一份 lx_fd_t 并按其 kind
@@ -2123,6 +2207,21 @@ static lx_proc_t *lx_proc_curp(void);
 #if (ARKRTOS_USE_PAGING_FILEMAP == 1)
 #define s_fmap          (lx_proc_curp()->fmap)
 #endif
+
+/* 把一个新建的 fd 槽绑定到新的 OFD 条目。失败（池满）返回 -LX_ENFILE，
+ * 调用方负责退掉已占的槽。 */
+static int32 lx_fd_bind_ofd(uint32 idx, uint16 fl, uint32 off, int32 owner)
+{
+    int32 oi = lx_ofd_alloc(fl, off, owner);
+
+    if(oi < 0)
+    {
+        return -LX_ENFILE;
+    }
+    s_fd[idx].ofdi = (uint8)oi;
+    s_fd[idx].ofd  = s_ofd[(uint32)oi].id;
+    return 0;
+}
 
 /* 对象池里要用 64 位计数（eventfd 计数、timerfd 累计次数、epoll data），
  * 而本文件其它地方一直用 uint8/uint16/uint32 三档；补一档 64 位无符号名，
@@ -2769,7 +2868,7 @@ static int32 lx_memfd_read_at(int32 idx, unsigned long ua, uint32 want,
         {
             if(advance != 0u)
             {
-                s_fd[idx].off = pos + done;
+                lx_ofd_f(&s_fd[idx])->off = pos + done;
             }
             return (done > 0u) ? (int32)done : -LX_EFAULT;
         }
@@ -2777,7 +2876,7 @@ static int32 lx_memfd_read_at(int32 idx, unsigned long ua, uint32 want,
     }
     if(advance != 0u)
     {
-        s_fd[idx].off = pos + done;
+        lx_ofd_f(&s_fd[idx])->off = pos + done;
     }
     return (int32)done;
 }
@@ -2846,7 +2945,7 @@ static int32 lx_memfd_write_at(int32 idx, unsigned long ua, uint32 want,
     }
     if(advance != 0u)
     {
-        s_fd[idx].off = pos + n;
+        lx_ofd_f(&s_fd[idx])->off = pos + n;
     }
     return (int32)n;
 }
@@ -2903,7 +3002,7 @@ static int32 lx_evfd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
             lx_ep_edge_consume(idx);
             return 8;
         }
-        if((s_fd[idx].fl & (uint16)LX_O_NONBLOCK) != 0u)
+        if((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u)
         {
             return -LX_EAGAIN;
         }
@@ -2949,7 +3048,7 @@ static int32 lx_evfd_write(void *p_ctx, int32 idx, unsigned long ua, uint32 want
     {
         /* 加不进去：计数已经是 64 位上限。非阻塞 EAGAIN，阻塞按时间片重放
          * 等一次读走（Linux 也是这样，只是它等得足够快）。 */
-        if((s_fd[idx].fl & (uint16)LX_O_NONBLOCK) != 0u)
+        if((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u)
         {
             return -LX_EAGAIN;
         }
@@ -3022,7 +3121,7 @@ static int32 lx_tfd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
             s_tfd[oi].ticks = 0u;
             return 8;
         }
-        if((s_fd[idx].fl & (uint16)LX_O_NONBLOCK) != 0u)
+        if((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u)
         {
             return -LX_EAGAIN;
         }
@@ -3087,7 +3186,7 @@ static int32 lx_sfd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
                 return (int32)LX_SFD_SIGINFO_BYTES;
             }
         }
-        if((s_fd[idx].fl & (uint16)LX_O_NONBLOCK) != 0u)
+        if((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u)
         {
             return -LX_EAGAIN;
         }
@@ -3197,7 +3296,7 @@ static int32 lx_ino_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
     }
     for(;;)
     {
-        if((s_fd[idx].fl & (uint16)LX_O_NONBLOCK) != 0u)
+        if((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u)
         {
             return -LX_EAGAIN;
         }
@@ -3450,6 +3549,8 @@ static void lx_proc_zero(uint32 slot)
             {
                 lx_obj_dec(s_proc[slot].fd[i].kind, s_proc[slot].fd[i].pipe);
             }
+            /* T38：槽被重置时还掉它那一份打开文件描述引用。 */
+            lx_ofd_unref_by_idx(s_proc[slot].fd[i].ofdi);
         }
     }
     s_proc[slot].itimer_armed = 0u;
@@ -3480,14 +3581,11 @@ static void lx_proc_zero(uint32 slot)
         s_proc[slot].fd[i].kind = LX_FD_FILE;
         s_proc[slot].fd[i].pipe = 0u;
         s_proc[slot].fd[i].size = 0u;
-        s_proc[slot].fd[i].off  = 0u;
+        s_proc[slot].fd[i].ofdi = 0u;
+        s_proc[slot].fd[i].ofd  = 0u;
         s_proc[slot].fd[i].path[0] = 0;
         s_proc[slot].fd[i].wr   = 0u;
         s_proc[slot].fd[i].cloexec = 0u;
-        s_proc[slot].fd[i].fl   = 0u;
-#if (ARKRTOS_USE_LINUX_SIGIO == 1)
-        s_proc[slot].fd[i].owner = 0;
-#endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
         s_proc[slot].fd[i].net    = 0u;
         s_proc[slot].fd[i].stype  = 0u;
@@ -3906,36 +4004,20 @@ static void lx_std_set(int32 fd, int32 idx)
     lx_proc_curp()->std_slot[fd] = (idx < 0) ? 0u : (uint8)(idx + 1);
 }
 
-/* 打开文件描述号的分配器。单调递增、跳 0（0 = 空槽）。60416 次之后回绕不影响
- * 正确性：同一时刻在用的描述最多 LX_MAX_FD 个，撞号要有 6 万次 open 之后
- * 才可能，而那时旧的那个早被 close 掉了（close 会先摘锁）。 */
-static uint16 s_ofd_seq;
-
-static uint16 lx_ofd_next(void)
-{
-    s_ofd_seq++;
-    if(s_ofd_seq == 0u)
-    {
-        s_ofd_seq = 1u;
-    }
-    return s_ofd_seq;
-}
-
 /* 一个控制台引用占的空槽：读回 EOF、写回控制台、关掉什么也不做。 */
-static void lx_fd_console_fill(uint32 idx)
+static int32 lx_fd_console_fill(uint32 idx)
 {
+    /* 控制台读回 EOF、写不等锁，行为上就是一台不阻塞的设备：F_GETFL 如实
+     * 这么报，而不是报 0（阻塞）让程序去等一个永远不来的事件。 */
+    if(lx_fd_bind_ofd(idx, (uint16)(LX_O_RDWR | LX_O_NONBLOCK), 0u, 0) < 0)
+    {
+        return -LX_ENFILE;
+    }
     s_fd[idx].kind    = LX_FD_CONSOLE;
     s_fd[idx].pipe    = 0u;
     s_fd[idx].wr      = 0u;
     s_fd[idx].cloexec = 0u;
-    /* 控制台读回 EOF、写不等锁，行为上就是一台不阻塞的设备：F_GETFL 如实
-     * 这么报，而不是报 0（阻塞）让程序去等一个永远不来的事件。 */
-    s_fd[idx].fl      = (uint16)(LX_O_RDWR | LX_O_NONBLOCK);
     s_fd[idx].size    = 0u;
-    s_fd[idx].off     = 0u;
-#if (ARKRTOS_USE_LINUX_SIGIO == 1)
-    s_fd[idx].owner   = 0;
-#endif
     s_fd[idx].path[0] = 0;
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     s_fd[idx].net     = 0u;
@@ -3944,16 +4026,15 @@ static void lx_fd_console_fill(uint32 idx)
     s_fd[idx].pok     = 0u;
     s_fd[idx].pbits   = 0u;
 #endif
-    s_fd[idx].ofd     = lx_ofd_next();
     s_fd[idx].used    = 1u;
+    return 0;
 }
 
 /* 把一个有效槽复制到另一个空槽（dup 的实体）。
  *
- * 复制的是**槽**，不是 Linux 的「打开文件表项（struct file）」：两者唯一
- * 可见的差别是文件游标 off 各走各的（Linux 的 dup 共享游标）。管道与控制台
- * 没有游标，语义与 Linux 完全一致；这条偏差写在
- * docs/Linux可执行文件兼容-系统调用ABI.md 的 dup 一节里，并且有用例钉住。
+ * T38：槽本身只带描述符级字段（kind/pipe/cloexec/...），打开文件描述级的
+ * off/fl/owner 在 s_ofd 条目里，复制 ofdi/ofd 并加一次引用 —— dup 的两条
+ * fd 共享同一个文件游标与文件状态标志（Linux 同义）。
  *
  * 管道要按复制出来的那一份**再加一次**读写端计数：两端计数是「有几个 fd
  * 都指向这条管道」，dup 之后确实多了一个。
@@ -3975,15 +4056,12 @@ static void lx_fd_clone_fromp(const lx_fd_t *srcf, uint32 dst)
     s_fd[dst].pipe    = srcf->pipe;
     s_fd[dst].wr      = srcf->wr;
     s_fd[dst].cloexec = 0u;     /* Linux：dup 出来的副本不带 FD_CLOEXEC */
-    s_fd[dst].fl      = srcf->fl;
-#if (ARKRTOS_USE_LINUX_SIGIO == 1)
-    /* Linux 里 dup 共享同一个 file description，F_SETOWN 的登记当然共享。 */
-    s_fd[dst].owner   = srcf->owner;
-#endif
     s_fd[dst].size    = srcf->size;
-    s_fd[dst].off     = srcf->off;
-    /* dup 出来的是**同一份打开文件描述**：ofd 原样复制，flock 因此共享一把锁。 */
+    /* T38：dup 出来的是**同一份打开文件描述**（偏移 / 状态标志 / owner 都在
+     * s_ofd 条目里，ofdi 与 ofd 原样复制，引用 +1），flock 因此共享一把锁。 */
+    s_fd[dst].ofdi    = srcf->ofdi;
     s_fd[dst].ofd     = srcf->ofd;
+    lx_ofd_ref_by_idx(srcf->ofdi);
     lx_copy_str(s_fd[dst].path, (uint32)sizeof(s_fd[dst].path), srcf->path);
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     s_fd[dst].net     = srcf->net;
@@ -4152,16 +4230,16 @@ static void lx_async_notify_pipe(int32 pi)
             {
                 continue;
             }
-            if((s_proc[slot].fd[i].fl & (uint16)LX_O_ASYNC) == 0u)
+            if((lx_ofd_f(&s_proc[slot].fd[i])->fl & (uint16)LX_O_ASYNC) == 0u)
             {
                 continue;
             }
-            if(s_proc[slot].fd[i].owner == 0)
+            if(lx_ofd_f(&s_proc[slot].fd[i])->owner == 0)
             {
                 continue;
             }
             s_sigio_sent++;
-            (void)lx_sig_send((int32)s_proc[slot].fd[i].owner, 29u, LX_SI_USER);
+            (void)lx_sig_send((int32)lx_ofd_f(&s_proc[slot].fd[i])->owner, 29u, LX_SI_USER);
             /* SIGIO 的内核来源在 Linux 里是 _sigpoll：si_code 是 band，
              * si_band = POLLIN|POLLRDNORM，si_fd 是那个 fd 号。 */
             lx_sig_detail(slot, 29u, LX_SI_POLL_IN, 0, (int32)(i + 3u));
@@ -4329,7 +4407,7 @@ static int32 lx_pipe_read_pi(void *p_ctx, int32 idx, int32 pi,
         lx_pipe_forget(me);
         return 0;                   /* EOF */
     }
-    if((s_fd[idx].fl & (uint16)LX_O_NONBLOCK) != 0u)
+    if((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u)
     {
         lx_pipe_forget(me);
         return -LX_EAGAIN;
@@ -4446,7 +4524,7 @@ static int32 lx_pipe_write_pi(void *p_ctx, int32 idx, int32 pi,
          * 不可能在一次拷贝中间消失；抢占式内核里最坏多睡一个时间片，醒来
          * 拿到的仍是 -EPIPE，不会把已写字节说成没写。留着两份判据只会多出
          * 一段在宿主上永远走不到的死代码。 */
-        if((s_fd[idx].fl & (uint16)LX_O_NONBLOCK) != 0u)
+        if((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u)
         {
             lx_pipe_forget(me);
             return (done > 0u) ? (int32)done : -LX_EAGAIN;
@@ -4487,6 +4565,8 @@ static int32 lx_pipe2(void *p_ctx)
     int32  pi;
     int32  i0;
     int32  i1;
+    uint16 fl0;
+    uint16 fl1;
 
     if(ua == 0u)
     {
@@ -4522,31 +4602,44 @@ static int32 lx_pipe2(void *p_ctx)
     s_pipe[pi].tail    = 0u;
     s_pipe[pi].count   = 0u;
 
+    /* 状态标志如实报：不带 O_NONBLOCK 就是**阻塞**管道（Linux 的默认），
+     * 读写空/满时挂起等对侧；带 O_NONBLOCK 才是能读/写多少算多少 + -EAGAIN。
+     * F_SETFL 之后可以来回改这一位，语义跟着变。 */
+    fl0 = (uint16)LX_O_RDONLY;
+    fl1 = (uint16)LX_O_WRONLY;
+    if((flags & (uint32)LX_O_NONBLOCK) != 0u)
+    {
+        fl0 |= (uint16)LX_O_NONBLOCK;
+        fl1 |= (uint16)LX_O_NONBLOCK;
+    }
+    if(lx_fd_bind_ofd((uint32)i0, fl0, 0u, 0) < 0)
+    {
+        s_pipe[pi].used = 0u;
+        s_fd[i0].used = 0u;
+        s_fd[i1].used = 0u;
+        return -LX_ENFILE;
+    }
+    if(lx_fd_bind_ofd((uint32)i1, fl1, 0u, 0) < 0)
+    {
+        lx_ofd_unref_by_idx(s_fd[i0].ofdi);
+        s_fd[i0].ofdi = 0u;
+        s_fd[i0].ofd  = 0u;
+        s_pipe[pi].used = 0u;
+        s_fd[i0].used = 0u;
+        s_fd[i1].used = 0u;
+        return -LX_ENFILE;
+    }
     s_fd[i0].kind     = LX_FD_PIPE_R;
     s_fd[i0].pipe     = (uint8)pi;
-    s_fd[i0].ofd      = lx_ofd_next();
     s_fd[i0].size     = 0u;
-    s_fd[i0].off      = 0u;
     s_fd[i0].path[0]  = 0;
     s_fd[i0].wr       = 0u;
     s_fd[i1].used     = 1u;
     s_fd[i1].kind     = LX_FD_PIPE_W;
     s_fd[i1].pipe     = (uint8)pi;
-    s_fd[i1].ofd      = lx_ofd_next();
     s_fd[i1].size     = 0u;
-    s_fd[i1].off      = 0u;
     s_fd[i1].path[0]  = 0;
     s_fd[i1].wr       = 0u;
-    /* 状态标志如实报：不带 O_NONBLOCK 就是**阻塞**管道（Linux 的默认），
-     * 读写空/满时挂起等对侧；带 O_NONBLOCK 才是能读/写多少算多少 + -EAGAIN。
-     * F_SETFL 之后可以来回改这一位，语义跟着变。 */
-    s_fd[i0].fl = (uint16)LX_O_RDONLY;
-    s_fd[i1].fl = (uint16)LX_O_WRONLY;
-    if((flags & (uint32)LX_O_NONBLOCK) != 0u)
-    {
-        s_fd[i0].fl |= (uint16)LX_O_NONBLOCK;
-        s_fd[i1].fl |= (uint16)LX_O_NONBLOCK;
-    }
     s_fd[i0].cloexec = ((flags & (uint32)LX_O_CLOEXEC) != 0u) ? 1u : 0u;
     s_fd[i1].cloexec = s_fd[i0].cloexec;
 
@@ -4560,6 +4653,10 @@ static int32 lx_pipe2(void *p_ctx)
         s_pipe[pi].count   = 0u;
         s_pipe[pi].readers = 0u;
         s_pipe[pi].writers = 0u;
+        lx_ofd_unref_by_idx(s_fd[i0].ofdi);
+        lx_ofd_unref_by_idx(s_fd[i1].ofdi);
+        s_fd[i0].ofdi = 0u; s_fd[i0].ofd = 0u;
+        s_fd[i1].ofdi = 0u; s_fd[i1].ofd = 0u;
         s_fd[i0].used = 0u;
         s_fd[i1].used = 0u;
         return -LX_EFAULT;
@@ -4648,6 +4745,7 @@ static void lx_scm_ref_inc(const lx_fd_t *f)
 {
     uint8 kind = f->kind;
 
+    lx_ofd_ref_by_idx(f->ofdi);
     if((kind == LX_FD_PIPE_R) || (kind == LX_FD_PIPE_W))
     {
         int32 pi = (int32)f->pipe;
@@ -4674,6 +4772,7 @@ static void lx_scm_ref_dec(const lx_fd_t *f)
 {
     uint8 kind = f->kind;
 
+    lx_ofd_unref_by_idx(f->ofdi);
     if((kind == LX_FD_PIPE_R) || (kind == LX_FD_PIPE_W))
     {
         int32 pi = (int32)f->pipe;
@@ -5064,23 +5163,39 @@ static int32 lx_socketpair(void *p_ctx)
 
     if((type & (uint32)LX_SOCK_NONBLOCK) != 0u) { fl |= (uint32)LX_O_NONBLOCK; }
 
+    if(lx_fd_bind_ofd((uint32)i0, (uint16)((uint32)LX_O_RDWR | fl), 0u, 0) < 0)
+    {
+        s_fd[i0].used = 0u; s_fd[i1].used = 0u;
+        s_sp[sp].used = 0u; s_pipe[ab].used = 0u; s_pipe[ba].used = 0u;
+        return -LX_ENFILE;
+    }
+    if(lx_fd_bind_ofd((uint32)i1, (uint16)((uint32)LX_O_RDWR | fl), 0u, 0) < 0)
+    {
+        lx_ofd_unref_by_idx(s_fd[i0].ofdi);
+        s_fd[i0].ofdi = 0u; s_fd[i0].ofd = 0u;
+        s_fd[i0].used = 0u; s_fd[i1].used = 0u;
+        s_sp[sp].used = 0u; s_pipe[ab].used = 0u; s_pipe[ba].used = 0u;
+        return -LX_ENFILE;
+    }
     s_fd[i0].used = 1u; s_fd[i0].kind = LX_FD_SOCKPAIR; s_fd[i0].pipe = (uint8)sp;
-    s_fd[i0].wr = 0u; s_fd[i0].ofd = lx_ofd_next(); s_fd[i0].off = 0u; s_fd[i0].size = 0u;
+    s_fd[i0].wr = 0u; s_fd[i0].size = 0u;
     s_fd[i0].path[0] = 0;
     s_fd[i0].cloexec = ((type & (uint32)LX_SOCK_CLOEXEC) != 0u) ? 1u : 0u;
-    s_fd[i0].fl = (uint16)((uint32)LX_O_RDWR | fl);
 
     s_fd[i1].used = 1u; s_fd[i1].kind = LX_FD_SOCKPAIR; s_fd[i1].pipe = (uint8)sp;
-    s_fd[i1].wr = 1u; s_fd[i1].ofd = lx_ofd_next(); s_fd[i1].off = 0u; s_fd[i1].size = 0u;
+    s_fd[i1].wr = 1u; s_fd[i1].size = 0u;
     s_fd[i1].path[0] = 0;
     s_fd[i1].cloexec = s_fd[i0].cloexec;
-    s_fd[i1].fl = (uint16)((uint32)LX_O_RDWR | fl);
 
     fds[0] = (int32)(3 + i0);
     fds[1] = (int32)(3 + i1);
     if(arkrtos_copy_to_user((void *)(unsigned long)usv, fds,
                             (uint32)sizeof(fds)) != 0)
     {
+        lx_ofd_unref_by_idx(s_fd[i0].ofdi);
+        lx_ofd_unref_by_idx(s_fd[i1].ofdi);
+        s_fd[i0].ofdi = 0u; s_fd[i0].ofd = 0u;
+        s_fd[i1].ofdi = 0u; s_fd[i1].ofd = 0u;
         s_fd[i0].used = 0u; s_fd[i1].used = 0u;
         s_sp[sp].used = 0u; s_pipe[ab].used = 0u; s_pipe[ba].used = 0u;
         return -LX_EFAULT;
@@ -5299,7 +5414,7 @@ static int32 lx_sp_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want,
     if((s_sp[sp].shut_rd & epbit) != 0u) { lx_pipe_forget(me); return 0; }
     if(want == 0u) { lx_pipe_forget(me); return 0; }
     if((ua == 0u) && (kbuf == 0)) { lx_pipe_forget(me); return -LX_EFAULT; }
-    nb = (uint8)((((s_fd[idx].fl & (uint16)LX_O_NONBLOCK) != 0u) ||
+    nb = (uint8)((((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u) ||
                   ((flags & (uint32)LX_MSG_DONTWAIT) != 0u)) ? 1u : 0u);
 
     if(s_sp[sp].stype == (uint8)LX_SOCK_STREAM)
@@ -5428,7 +5543,7 @@ static int32 lx_sp_write(void *p_ctx, int32 idx, unsigned long ua, uint32 want,
         lx_pipe_forget(me);
         return -LX_EBADF;
     }
-    nb = (uint8)((((s_fd[idx].fl & (uint16)LX_O_NONBLOCK) != 0u) ||
+    nb = (uint8)((((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u) ||
                   ((flags & (uint32)LX_MSG_DONTWAIT) != 0u)) ? 1u : 0u);
     nosig = ((flags & (uint32)LX_MSG_NOSIGNAL) != 0u) ? 1u : 0u;
 
@@ -5832,12 +5947,12 @@ static int32 lx_sendfile64(void *p_ctx)
     }
     else
     {
-        off = s_fd[in_idx].off;
+        off = lx_ofd_f(&s_fd[in_idx])->off;
     }
     if(out_kind == LX_FD_MEMFD)
     {
         int32 chk = lx_memfd_seal_check_write((uint8)out_pi,
-                                              s_fd[out_idx].off, count);
+                                              lx_ofd_f(&s_fd[out_idx])->off, count);
 
         if(chk < 0)
         {
@@ -5889,7 +6004,7 @@ static int32 lx_sendfile64(void *p_ctx)
         /* 写目标 */
         if(out_kind == LX_FD_MEMFD)
         {
-            uint32 pos = s_fd[out_idx].off;
+            uint32 pos = lx_ofd_f(&s_fd[out_idx])->off;
             uint32 n;
 
             if(pos >= LX_MEMFD_BYTES) { break; }
@@ -5903,7 +6018,7 @@ static int32 lx_sendfile64(void *p_ctx)
                 }
             }
             if((pos + n) > s_memfd[out_pi].size) { s_memfd[out_pi].size = pos + n; }
-            s_fd[out_idx].off = pos + n;
+            lx_ofd_f(&s_fd[out_idx])->off = pos + n;
             done += n;
             off  += n;
             if(n < got) { break; }      /* 目标满：短传 */
@@ -5937,7 +6052,7 @@ static int32 lx_sendfile64(void *p_ctx)
     }
     else
     {
-        s_fd[in_idx].off = off;
+        lx_ofd_f(&s_fd[in_idx])->off = off;
     }
     return (int32)done;
 }
@@ -5992,7 +6107,10 @@ static int32 lx_fd_dup_to(int32 oldfd, int32 newfd)
         }
         if(console != 0u)
         {
-            lx_fd_console_fill((uint32)dst);
+            if(lx_fd_console_fill((uint32)dst) < 0)
+            {
+                return -LX_ENFILE;
+            }
         }
         else
         {
@@ -6031,7 +6149,10 @@ static int32 lx_fd_dup_to(int32 oldfd, int32 newfd)
         }
         if(console != 0u)
         {
-            lx_fd_console_fill((uint32)dst);
+            if(lx_fd_console_fill((uint32)dst) < 0)
+            {
+                return -LX_ENFILE;
+            }
         }
         else
         {
@@ -6058,7 +6179,10 @@ static int32 lx_fd_dup_to(int32 oldfd, int32 newfd)
     }
     if(console != 0u)
     {
-        lx_fd_console_fill((uint32)dst);
+        if(lx_fd_console_fill((uint32)dst) < 0)
+        {
+            return -LX_ENFILE;
+        }
     }
     else
     {
@@ -6145,47 +6269,13 @@ static int32 lx_fd_dup_least(int32 oldfd, int32 arg)
 }
 
 /* F_SETFL：只改 O_APPEND 与 O_NONBLOCK（Linux 也只认这两位，其余位静默
- * 忽略，不报错）。socket 的 NONBLOCK 还同时写回 sflags，socket 层读的是那一格。 */
-#if (ARKRTOS_USE_LINUX_SIGIO == 1)
-/* U-29：dup 出来的是同一份 file description —— Linux 上 F_SETFL / F_SETOWN
- * 改的就是那个对象，所有副本立刻看得见。本内核没有独立的 struct file，fd
- * 槽里存的是登记快照（dup 只是复制），所以这两个 cmd 必须把改动同步到同一
- * 进程内指向同一个管道对象的其它副本（同 kind + 同 pipe）。
- *
- * 边界：fork 之后父子各自的槽是两份拷贝，F_SETFL / F_SETOWN 不会跨进程同步
- * （要正确必须引入真正的 file 对象，见 docs/已知限制.md）。管道是本层唯一
- * 「同一对象被多个 fd 引用」的 kind；其它 kind 维持既有行为（只改本格）。 */
-static void lx_fd_sync_peer(int32 idx)
-{
-    uint32 k;
-
-    if((s_fd[idx].kind != LX_FD_PIPE_R) && (s_fd[idx].kind != LX_FD_PIPE_W))
-    {
-        return;
-    }
-    for(k = 0u; k < (uint32)LX_MAX_FD; k++)
-    {
-        if((int32)k == idx)
-        {
-            continue;
-        }
-        if(s_fd[k].used == 0u)
-        {
-            continue;
-        }
-        if((s_fd[k].kind != s_fd[idx].kind) || (s_fd[k].pipe != s_fd[idx].pipe))
-        {
-            continue;
-        }
-        s_fd[k].fl    = s_fd[idx].fl;
-        s_fd[k].owner = s_fd[idx].owner;
-    }
-}
-#endif
-
+ * 忽略，不报错）。T38：状态标志存在 s_ofd 条目里，所以 dup / fork 继承 /
+ * pidfd_getfd 的副本立刻看得见（不再需要同进程邻扫同步）。socket 的
+ * NONBLOCK 还同时写回本进程各同 net 句柄副本的 sflags（socket 层读的是那一格）。 */
 static void lx_fd_set_fl(int32 idx, uint32 arg)
 {
-    uint16 fl = s_fd[idx].fl;
+    lx_ofd_t *o = lx_ofd_f(&s_fd[idx]);
+    uint16 fl = o->fl;
 
     if((arg & (uint32)LX_O_APPEND) != 0u)
     {
@@ -6204,7 +6294,7 @@ static void lx_fd_set_fl(int32 idx, uint32 arg)
         fl = (uint16)((uint32)fl & ~(uint32)LX_O_NONBLOCK);
     }
 #if (ARKRTOS_USE_LINUX_SIGIO == 1)
-    /* U-29：O_ASYNC 只记在这一格里；F_GETFL 读得回原样拼出来的位。 */
+    /* U-29：O_ASYNC 只记在 OFD 里；F_GETFL 读得回原样拼出来的位。 */
     if((arg & (uint32)LX_O_ASYNC) != 0u)
     {
         fl |= (uint16)LX_O_ASYNC;
@@ -6214,10 +6304,7 @@ static void lx_fd_set_fl(int32 idx, uint32 arg)
         fl = (uint16)((uint32)fl & ~(uint32)LX_O_ASYNC);
     }
 #endif
-    s_fd[idx].fl = fl;
-#if (ARKRTOS_USE_LINUX_SIGIO == 1)
-    lx_fd_sync_peer(idx);       /* dup 副本是同一份 file description */
-#endif
+    o->fl = fl;
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     if(s_fd[idx].kind == LX_FD_SOCKET)
     {
@@ -6231,34 +6318,25 @@ static void lx_fd_set_fl(int32 idx, uint32 arg)
         {
             s_fd[idx].sflags = (uint8)((uint32)s_fd[idx].sflags & ~(uint32)LX_SOCKF_NONBLOCK);
         }
-        /* U-30：dup 副本与源是同一份 file description，F_SETFL 改的阻塞
-         * 行为两个副本必须一致。socket 层读的是 sflags 那一格，所以 sflags
-         * 与 fl 一起同步过去。 */
+        /* U-30：dup 副本与源是同一份 file description；socket 层读的是
+         * sflags 那一格，本进程内同 net 句柄的副本一起同步过去。 */
         for(k = 0u; k < (uint32)LX_MAX_FD; k++)
         {
-            if((int32)k == idx)
+            if(s_fd[k].used == 0u)
             {
                 continue;
             }
-            if((s_fd[k].used == 0u) || (s_fd[k].kind != LX_FD_SOCKET))
-            {
-                continue;
-            }
-            if(s_fd[k].net != s_fd[idx].net)
+            if((k != (uint32)idx) &&
+               ((s_fd[k].kind != LX_FD_SOCKET) || (s_fd[k].net != s_fd[idx].net)))
             {
                 continue;
             }
             s_fd[k].sflags = s_fd[idx].sflags;
-            s_fd[k].fl     = s_fd[idx].fl;
         }
     }
 #endif
 }
 
-/* FD_CLOEXEC 的落点。fcntl(F_SETFD) 与 ioctl(FIOCLEX/FIONCLEX) 表达的是
- * 同一件事，落到同一格；socket 档还要同步 sflags 里那一份（socket 层读的
- * 是它，exec 时还槽也靠它）。idx < 0 = 没有槽的标准流（控制台本体），
- * 那里没有状态可记，exec 之后控制台照旧在。 */
 static void lx_fd_set_cloexec(int32 idx, uint32 on)
 {
     if(idx < 0)
@@ -6895,7 +6973,7 @@ static int32 lx_fcntl_lock(void *p_ctx, int32 slot, int32 idx, uint32 cmd,
     base = 0u;
     if(whence == (uint32)LX_SEEK_CUR)
     {
-        base = p_fd->off;
+        base = lx_ofd_f(p_fd)->off;
     }
     else if(whence == (uint32)LX_SEEK_END)
     {
@@ -7291,19 +7369,18 @@ static int32 lx_flock(void *p_ctx)
 static void lx_flock_ofd_closed(uint32 slot, uint32 idx)
 {
     uint16 ofd = s_proc[slot].fd[idx].ofd;
-    uint32 i;
+    const lx_ofd_t *o;
 
     if(ofd == 0u)
     {
         return;
     }
-    for(i = 0u; i < LX_MAX_FD; i++)
+    /* T38：dup / fork 继承 / pidfd_getfd 的副本共享同一 OFD（跨进程也会），
+     * 所以按 OFD 的引用计数判断是不是最后一份，而不是只扫本进程 fd 表。 */
+    o = lx_ofd_f(&s_proc[slot].fd[idx]);
+    if((o->used != 0u) && (o->refs > 1u))
     {
-        if((i != idx) && (s_proc[slot].fd[i].used != 0u) &&
-           (s_proc[slot].fd[i].ofd == ofd))
-        {
-            return;                 /* 还有副本指着它 */
-        }
+        return;                     /* 还有副本指着它 */
     }
     lx_flock_release_ofd(slot, ofd);
 }
@@ -7324,7 +7401,7 @@ static int32 lx_fd_owner_cmd(int32 idx, uint32 cmd, int32 who)
 {
     if(cmd == (uint32)LX_F_GETOWN)
     {
-        return (idx < 0) ? 0 : (int32)s_fd[idx].owner;
+        return (idx < 0) ? 0 : (int32)lx_ofd_f(&s_fd[idx])->owner;
     }
     if(idx < 0)
     {
@@ -7339,8 +7416,7 @@ static int32 lx_fd_owner_cmd(int32 idx, uint32 cmd, int32 who)
     {
         who = (int32)arkrtos_current_task_id;
     }
-    s_fd[idx].owner = who;
-    lx_fd_sync_peer(idx);       /* dup 副本是同一份 file description */
+    lx_ofd_f(&s_fd[idx])->owner = who;
     return 0;
 }
 #endif
@@ -7384,7 +7460,7 @@ static int32 lx_fcntl_seals(int32 idx, uint32 cmd, unsigned long arg)
         }
         return (int32)s_memfd[oi].seals;
     }
-    if((idx >= 0) && ((s_fd[idx].fl & (uint16)LX_O_ACCMODE) == (uint16)LX_O_RDONLY))
+    if((idx >= 0) && ((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_ACCMODE) == (uint16)LX_O_RDONLY))
     {
         return -LX_EPERM;
     }
@@ -7460,7 +7536,7 @@ static int32 lx_fcntl(void *p_ctx)
         {
             return (int32)((uint32)LX_O_RDWR | (uint32)LX_O_NONBLOCK);
         }
-        return (int32)s_fd[idx].fl;
+        return (int32)lx_ofd_f(&s_fd[idx])->fl;
     case LX_F_SETFL:
         if(idx < 0)
         {
@@ -8863,23 +8939,30 @@ static int32 lx_open_core(char *path, uint32 flags)
         return -LX_ENFILE;
     }
 
+    {
+        uint16 fl = (uint16)((wr != 0u) ? LX_O_RDWR : LX_O_RDONLY);
+
+        if((flags & (uint32)LX_O_APPEND) != 0u)
+        {
+            fl |= (uint16)LX_O_APPEND;
+        }
+        if((flags & (uint32)LX_O_NONBLOCK) != 0u)
+        {
+            fl |= (uint16)LX_O_NONBLOCK;
+        }
+        /* T38：每次 open 分配一个新的打开文件描述（dup/继承才共享它）。 */
+        if(lx_fd_bind_ofd((uint32)i, fl, 0u, 0) < 0)
+        {
+            s_fd[i].used = 0u;
+            return -LX_ENFILE;
+        }
+    }
     lx_copy_str(s_fd[i].path, (uint32)sizeof(s_fd[i].path), path);
     s_fd[i].kind = (isdir != 0u) ? (uint8)LX_FD_DIR : (uint8)LX_FD_FILE;
     s_fd[i].pipe = 0u;
     s_fd[i].size = size;
-    s_fd[i].off  = 0u;
     s_fd[i].wr   = (uint8)wr;
     s_fd[i].cloexec = ((flags & (uint32)LX_O_CLOEXEC) != 0u) ? 1u : 0u;
-    s_fd[i].fl = (uint16)((wr != 0u) ? LX_O_RDWR : LX_O_RDONLY);
-    if((flags & (uint32)LX_O_APPEND) != 0u)
-    {
-        s_fd[i].fl |= (uint16)LX_O_APPEND;
-    }
-    if((flags & (uint32)LX_O_NONBLOCK) != 0u)
-    {
-        s_fd[i].fl |= (uint16)LX_O_NONBLOCK;
-    }
-    s_fd[i].ofd  = lx_ofd_next();       /* 每次 open 都是新的打开文件描述 */
     s_fd[i].used = 1u;
     LX_INO_NOTE_SELF(path, LX_IN_OPEN);
 
@@ -8981,11 +9064,7 @@ static uint32 lx_fd_release(uint32 slot, uint32 idx)
     s_proc[slot].fd[idx].used = 0u;
     s_proc[slot].fd[idx].kind = LX_FD_FILE;
     s_proc[slot].fd[idx].pipe = 0u;
-    s_proc[slot].fd[idx].off  = 0u;
     s_proc[slot].fd[idx].size = 0u;
-#if (ARKRTOS_USE_LINUX_SIGIO == 1)
-    s_proc[slot].fd[idx].owner = 0;     /* 槽退掉，主人登记也跟着没了 */
-#endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     /* 句柄号、类型与缓存一起清掉：这一格随后可能被 openat 复用，留着旧的
      * net 句柄号会让「按 kind 判断」之外的任何路径读到一个幽灵 socket。 */
@@ -9011,6 +9090,8 @@ static uint32 lx_fd_release(uint32 slot, uint32 idx)
     /* flock 属于打开文件描述：只有指向它的最后一份 fd 退槽时才放锁（dup 副本
      * 先关的那个不动它）。也必须赶在清 path 之前 —— 表里记的路径就是身份。 */
     lx_flock_ofd_closed(slot, idx);
+    /* T38：放掉这一格持有的打开文件描述引用（最后一个引用归零才回收）。 */
+    lx_ofd_unref_by_idx(s_proc[slot].fd[idx].ofdi);
     if(s_proc[slot].fd[idx].path[0] != 0)
     {
         lx_rslk_release_path(slot, s_proc[slot].fd[idx].path);
@@ -9018,8 +9099,8 @@ static uint32 lx_fd_release(uint32 slot, uint32 idx)
     s_proc[slot].fd[idx].path[0] = 0;
     s_proc[slot].fd[idx].wr = 0u;
     s_proc[slot].fd[idx].cloexec = 0u;
+    s_proc[slot].fd[idx].ofdi = 0u;
     s_proc[slot].fd[idx].ofd = 0u;
-    s_proc[slot].fd[idx].fl = 0u;
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     s_proc[slot].fd[idx].net    = 0u;
     s_proc[slot].fd[idx].stype  = 0u;
@@ -9230,25 +9311,30 @@ static int32 lx_sock_idx(int32 fd)
     return idx;
 }
 
-/* 把一个刚拿到的 net 句柄落进 fd 槽。 */
-static void lx_sock_fill(uint32 idx, int32 handle, uint32 stype, uint32 sflags)
+/* 把一个刚拿到的 net 句柄落进 fd 槽。失败（OFD 池满）返回 -LX_ENFILE，
+ * 槽保持空（used 仍为 0）。 */
+static int32 lx_sock_fill(uint32 idx, int32 handle, uint32 stype, uint32 sflags)
 {
+    uint16 fl = (uint16)(LX_O_RDWR |
+        (((sflags & (uint32)LX_SOCKF_NONBLOCK) != 0u) ? LX_O_NONBLOCK : 0u));
+
+    if(lx_fd_bind_ofd(idx, fl, 0u, 0) < 0)
+    {
+        return -LX_ENFILE;
+    }
     s_fd[idx].kind    = LX_FD_SOCKET;
     s_fd[idx].pipe    = 0u;
     s_fd[idx].wr      = 0u;
     s_fd[idx].size    = 0u;
-    s_fd[idx].off     = 0u;
     s_fd[idx].path[0] = 0;
     s_fd[idx].net     = (uint8)handle;
     s_fd[idx].stype   = (uint8)stype;
     s_fd[idx].sflags  = (uint8)sflags;
     s_fd[idx].cloexec = ((sflags & (uint32)LX_SOCKF_CLOEXEC) != 0u) ? 1u : 0u;
-    s_fd[idx].fl      = (uint16)(LX_O_RDWR |
-        (((sflags & (uint32)LX_SOCKF_NONBLOCK) != 0u) ? LX_O_NONBLOCK : 0u));
     s_fd[idx].pok     = 0u;
     s_fd[idx].pbits   = 0u;
-    s_fd[idx].ofd     = lx_ofd_next();
     s_fd[idx].used    = 1u;
+    return 0;
 }
 
 /* Linux sockaddr_in 的布局（32/64 位同布局，共 16 字节）：u16 family /
@@ -9439,7 +9525,10 @@ static int32 lx_socket(void *p_ctx)
     {
         sf |= LX_SOCKF_CLOEXEC;
     }
-    lx_sock_fill((uint32)(fd - 3), res, type, sf);
+    if(lx_sock_fill((uint32)(fd - 3), res, type, sf) < 0)
+    {
+        return -LX_ENFILE;
+    }
     return fd;
 }
 
@@ -9587,7 +9676,10 @@ static int32 lx_accept(void *p_ctx, uint8 with_flags)
                 sf |= LX_SOCKF_CLOEXEC;
             }
             /* 新连接的 socket 类型跟着监听的那个走。 */
-            lx_sock_fill((uint32)(newfd - 3), newh, (uint32)s_fd[idx].stype, sf);
+            if(lx_sock_fill((uint32)(newfd - 3), newh, (uint32)s_fd[idx].stype, sf) < 0)
+            {
+                return -LX_ENFILE;
+            }
         }
         if(r[1] == 0u)
         {
@@ -10322,6 +10414,8 @@ static void lx_proc_fork_child(uint32 slot, int32 child, int32 parent)
                 s_proc[slot].fd[i].sflags = 0u;
                 s_proc[slot].fd[i].pok    = 0u;
                 s_proc[slot].fd[i].pbits  = 0u;
+                s_proc[slot].fd[i].ofdi   = 0u;
+                s_proc[slot].fd[i].ofd    = 0u;
                 continue;
             }
 #endif
@@ -10332,8 +10426,13 @@ static void lx_proc_fork_child(uint32 slot, int32 child, int32 parent)
                 s_proc[slot].fd[i].used = 0u;
                 s_proc[slot].fd[i].kind = LX_FD_FILE;
                 s_proc[slot].fd[i].pipe = 0u;
+                s_proc[slot].fd[i].ofdi = 0u;
+                s_proc[slot].fd[i].ofd  = 0u;
                 continue;
             }
+            /* T38：继承下来的槽与父进程共享同一份打开文件描述（偏移 / 状态
+             * 标志 / owner 互见），引用 +1；上面被清空的 socket/对象槽不引用。 */
+            lx_ofd_ref_by_idx(s_proc[slot].fd[i].ofdi);
             if((s_proc[slot].fd[i].kind == LX_FD_FILE) ||
                (s_proc[slot].fd[i].kind == LX_FD_DIR))
             {
@@ -10506,7 +10605,7 @@ static int32 lx_seek_core(int32 fd, long long off, uint32 whence,
         base = 0;
         break;
     case LX_SEEK_CUR:
-        base = (long long)s_fd[idx].off;
+        base = (long long)lx_ofd_f(&s_fd[idx])->off;
         break;
     case LX_SEEK_END:
         /* memfd 的长度不在 fd 快照里（多个 fd/dup 共用同一份对象），
@@ -10527,7 +10626,7 @@ static int32 lx_seek_core(int32 fd, long long off, uint32 whence,
     {
         return -LX_EOVERFLOW;
     }
-    s_fd[idx].off = (uint32)base;
+    lx_ofd_f(&s_fd[idx])->off = (uint32)base;
     if(p_out != 0)
     {
         *p_out = base;
@@ -10764,7 +10863,7 @@ static int32 lx_ioctl(void *p_ctx)
             {
                 /* 只改 NONBLOCK 那一位，其余（O_APPEND / O_ASYNC / ACCMODE）
                  * 原样保留：ioctl 不是 fcntl(F_SETFL)，它只表达阻塞性。 */
-                uint32 want = (uint32)s_fd[idx].fl;
+                uint32 want = (uint32)lx_ofd_f(&s_fd[idx])->fl;
 
                 if(nb != 0)
                 {
@@ -11006,7 +11105,7 @@ static int32 lx_read_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
     switch(s_fd[idx].kind)
     {
     case LX_FD_MEMFD:
-        return lx_memfd_read_at(idx, ua, want, s_fd[idx].off, 1u);
+        return lx_memfd_read_at(idx, ua, want, lx_ofd_f(&s_fd[idx])->off, 1u);
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     case LX_FD_EVENTFD:
         return lx_evfd_read(p_ctx, idx, ua, want);
@@ -11071,11 +11170,11 @@ static int32 lx_read_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
         }
 
         if(arkrtos_vfs_read_at(s_fd[idx].path, buf, n,
-                               s_fd[idx].off + done, &got) < 0)
+                               lx_ofd_f(&s_fd[idx])->off + done, &got) < 0)
         {
             /* 分块失败：已交付的 done 字节必须记进游标。不记的话下一次
              * read 会从原处重放同一段，程序看到的是重复数据而不是短读。 */
-            s_fd[idx].off += done;
+            lx_ofd_f(&s_fd[idx])->off += done;
             return (done > 0u) ? (int32)done : -LX_EIO;
         }
         if(got == 0u)
@@ -11084,7 +11183,7 @@ static int32 lx_read_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
         }
         if(arkrtos_copy_to_user((void *)(unsigned long)(ua + done), buf, got) != 0)
         {
-            s_fd[idx].off += done;
+            lx_ofd_f(&s_fd[idx])->off += done;
             return (done > 0u) ? (int32)done : -LX_EFAULT;
         }
 
@@ -11095,7 +11194,7 @@ static int32 lx_read_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
         }
     }
 
-    s_fd[idx].off += done;
+    lx_ofd_f(&s_fd[idx])->off += done;
     if(done > 0u)
     {
         LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
@@ -11205,7 +11304,15 @@ static int32 lx_write_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
     switch(s_fd[idx].kind)
     {
     case LX_FD_MEMFD:
-        return lx_memfd_write_at(idx, ua, want, s_fd[idx].off, 1u);
+        {
+            uint32 wpos = lx_ofd_f(&s_fd[idx])->off;
+
+            if((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_APPEND) != 0u)
+            {
+                wpos = lx_memfd_size(idx);
+            }
+            return lx_memfd_write_at(idx, ua, want, wpos, 1u);
+        }
     case LX_FD_SOCKPAIR:
         {
             int32 wrc = lx_sp_write(p_ctx, idx, ua, want, 0u, 0);
@@ -13833,14 +13940,14 @@ static int32 lx_getdents64(void *p_ctx)
     }
 
     /* 跳过已经发出去的条目。列不到那么远说明目录变短了：游标停在末尾。 */
-    for(skip = 0u; skip < s_fd[idx].off; skip++)
+    for(skip = 0u; skip < lx_ofd_f(&s_fd[idx])->off; skip++)
     {
         uint32 m = 0u;
         uint32 sz = 0u;
 
         if(arkrtos_vfs_app_readdir(h, name, (uint32)sizeof(name), &m, &sz) != 0)
         {
-            s_fd[idx].off = skip;
+            lx_ofd_f(&s_fd[idx])->off = skip;
             (void)arkrtos_vfs_app_close(h);
             return 0;
         }
@@ -13877,7 +13984,7 @@ static int32 lx_getdents64(void *p_ctx)
             ent[i] = 0u;
         }
         lx_st_put64(ent, 0u, 0ull);                                   /* d_ino */
-        lx_st_put64(ent, 8u, (unsigned long long)(s_fd[idx].off + 1u)); /* d_off */
+        lx_st_put64(ent, 8u, (unsigned long long)(lx_ofd_f(&s_fd[idx])->off + 1u)); /* d_off */
         lx_st_put16(ent, 16u, reclen);                                /* d_reclen */
         ent[18] = (uint8)lx_dt_of(m);                                 /* d_type */
         for(i = 0u; i < nlen; i++)
@@ -13891,7 +13998,7 @@ static int32 lx_getdents64(void *p_ctx)
             return (written > 0u) ? (int32)written : -LX_EFAULT;
         }
         written   += reclen;
-        s_fd[idx].off++;
+        lx_ofd_f(&s_fd[idx])->off++;
     }
     (void)arkrtos_vfs_app_close(h);
     return (int32)written;
@@ -14165,7 +14272,7 @@ static int32 lx_ftruncate(void *p_ctx)
         {
             return -LX_EBADF;
         }
-        if((s_fd[idx].fl & (uint16)LX_O_ACCMODE) == (uint16)LX_O_RDONLY)
+        if((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_ACCMODE) == (uint16)LX_O_RDONLY)
         {
             return -LX_EINVAL;
         }
@@ -14239,7 +14346,7 @@ static int32 lx_ftruncate(void *p_ctx)
     {
         return -LX_EINVAL;          /* 管道 / socket 不能改长度 */
     }
-    if((s_fd[idx].fl & (uint16)LX_O_ACCMODE) == (uint16)LX_O_RDONLY)
+    if((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_ACCMODE) == (uint16)LX_O_RDONLY)
     {
         return -LX_EINVAL;          /* 只读打开的 fd 不能截断（POSIX） */
     }
@@ -21217,19 +21324,24 @@ static int32 lx_fd_install(uint8 kind, uint8 obj, uint32 flags)
     {
         return -LX_ENFILE;
     }
+    {
+        uint16 fl = (uint16)LX_O_RDWR;
+
+        if((flags & (uint32)LX_FOBJ_NONBLOCK) != 0u)
+        {
+            fl |= (uint16)LX_O_NONBLOCK;
+        }
+        if(lx_fd_bind_ofd((uint32)i, fl, 0u, 0) < 0)
+        {
+            return -LX_ENFILE;
+        }
+    }
     s_fd[i].used    = 1u;
     s_fd[i].kind    = kind;
     s_fd[i].pipe    = obj;
-    s_fd[i].ofd     = lx_ofd_next();
     s_fd[i].size    = 0u;
-    s_fd[i].off     = 0u;
     s_fd[i].wr      = 0u;
     s_fd[i].path[0] = 0;
-    s_fd[i].fl      = (uint16)LX_O_RDWR;
-    if((flags & (uint32)LX_FOBJ_NONBLOCK) != 0u)
-    {
-        s_fd[i].fl |= (uint16)LX_O_NONBLOCK;
-    }
     s_fd[i].cloexec = ((flags & (uint32)LX_FOBJ_CLOEXEC) != 0u) ? 1u : 0u;
     return (int32)(3 + i);
 }
@@ -24667,7 +24779,7 @@ static int32 lx_uring_rw(int32 fd, unsigned long ua, uint32 len, lx_u64 off,
     }
     if(off == (lx_u64)~0ull)
     {
-        pos = s_fd[idx].off;
+        pos = lx_ofd_f(&s_fd[idx])->off;
         advance = 1u;
     }
     else
@@ -24728,7 +24840,7 @@ static int32 lx_uring_rw(int32 fd, unsigned long ua, uint32 len, lx_u64 off,
     }
     if(advance != 0u)
     {
-        s_fd[idx].off = pos + done;
+        lx_ofd_f(&s_fd[idx])->off = pos + done;
     }
     return (int32)done;
 }
@@ -24765,7 +24877,7 @@ static int32 lx_uring_rwv(int32 fd, unsigned long uvec, uint32 cnt, lx_u64 off,
     }
     if(off == (lx_u64)~0ull)
     {
-        pos = s_fd[idx].off;
+        pos = lx_ofd_f(&s_fd[idx])->off;
         advance = 1u;
     }
     else
@@ -24808,7 +24920,7 @@ static int32 lx_uring_rwv(int32 fd, unsigned long uvec, uint32 cnt, lx_u64 off,
     }
     if(advance != 0u)
     {
-        s_fd[idx].off = pos;
+        lx_ofd_f(&s_fd[idx])->off = pos;
     }
     return total;
 }
@@ -25480,7 +25592,10 @@ static int32 lx_pidfd_getfd(void *p_ctx)
             {
                 return -LX_ENFILE;
             }
-            lx_fd_console_fill((uint32)dst);
+            if(lx_fd_console_fill((uint32)dst) < 0)
+            {
+                return -LX_ENFILE;
+            }
             return (int32)(3 + dst);
         }
     }
@@ -28161,8 +28276,8 @@ static int32 lx_splice_sp_to_pipe(void *p_ctx, int32 in_idx, int32 out_idx,
         return -LX_EPIPE;
     }
     nb = (uint8)((((flags & LX_SPLICE_F_NONBLOCK) != 0u) ||
-                  ((s_fd[in_idx].fl & (uint16)LX_O_NONBLOCK) != 0u) ||
-                  ((s_fd[out_idx].fl & (uint16)LX_O_NONBLOCK) != 0u)) ? 1u : 0u);
+                  ((lx_ofd_f(&s_fd[in_idx])->fl & (uint16)LX_O_NONBLOCK) != 0u) ||
+                  ((lx_ofd_f(&s_fd[out_idx])->fl & (uint16)LX_O_NONBLOCK) != 0u)) ? 1u : 0u);
 
     while(done < len)
     {
@@ -28317,7 +28432,7 @@ static int32 lx_splice(void *p_ctx)
     }
     else if(in_kind != LX_FD_PIPE_R)
     {
-        off_in = s_fd[in_idx].off;
+        off_in = lx_ofd_f(&s_fd[in_idx])->off;
     }
     if(uout_off != 0ul)
     {
@@ -28329,7 +28444,7 @@ static int32 lx_splice(void *p_ctx)
     }
     else if(out_kind == LX_FD_MEMFD)
     {
-        off_out = s_fd[out_idx].off;
+        off_out = lx_ofd_f(&s_fd[out_idx])->off;
     }
     if(len == 0u)
     {
@@ -28470,7 +28585,7 @@ static int32 lx_splice(void *p_ctx)
         }
         else
         {
-            s_fd[in_idx].off = off_in;
+            lx_ofd_f(&s_fd[in_idx])->off = off_in;
         }
         if(out_kind == LX_FD_MEMFD)
         {
@@ -28485,7 +28600,7 @@ static int32 lx_splice(void *p_ctx)
             }
             else
             {
-                s_fd[out_idx].off = off_out;
+                lx_ofd_f(&s_fd[out_idx])->off = off_out;
             }
         }
         rc = (int32)done;
@@ -29600,9 +29715,9 @@ static int32 lx_mq_open(void *p_ctx)
     idx = lx_fd_find(slot);
     if(idx >= 0)
     {
-        uint32 nf = ((uint32)s_fd[idx].fl & ~(uint32)LX_O_ACCMODE) | acc;
+        uint32 nf = ((uint32)lx_ofd_f(&s_fd[idx])->fl & ~(uint32)LX_O_ACCMODE) | acc;
 
-        s_fd[idx].fl = (uint16)nf;
+        lx_ofd_f(&s_fd[idx])->fl = (uint16)nf;
     }
     lx_obj_inc((uint8)LX_FD_MQ, (uint8)qi);
     return slot;
@@ -29657,7 +29772,7 @@ static int32 lx_mq_timedsend(void *p_ctx, uint8 layout)
         lx_mq_forget(me);
         return -LX_EBADF;
     }
-    if((s_fd[idx].fl & (uint16)LX_O_ACCMODE) == (uint16)LX_O_RDONLY)
+    if((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_ACCMODE) == (uint16)LX_O_RDONLY)
     {
         lx_mq_forget(me);
         return -LX_EBADF;
@@ -29691,7 +29806,7 @@ static int32 lx_mq_timedsend(void *p_ctx, uint8 layout)
 
     if(q->count >= q->maxmsg)
     {
-        if((s_fd[idx].fl & (uint16)LX_O_NONBLOCK) != 0u)
+        if((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u)
         {
             lx_mq_forget(me);
             return -LX_EAGAIN;
@@ -29738,7 +29853,7 @@ static int32 lx_mq_timedreceive(void *p_ctx, uint8 layout)
         lx_mq_forget(me);
         return -LX_EBADF;
     }
-    if((s_fd[idx].fl & (uint16)LX_O_ACCMODE) == (uint16)LX_O_WRONLY)
+    if((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_ACCMODE) == (uint16)LX_O_WRONLY)
     {
         lx_mq_forget(me);
         return -LX_EBADF;
@@ -29752,7 +29867,7 @@ static int32 lx_mq_timedreceive(void *p_ctx, uint8 layout)
 
     if(q->count == 0u)
     {
-        if((s_fd[idx].fl & (uint16)LX_O_NONBLOCK) != 0u)
+        if((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u)
         {
             lx_mq_forget(me);
             return -LX_EAGAIN;
@@ -29870,7 +29985,7 @@ static int32 lx_mq_getsetattr(void *p_ctx)
     if(uold != 0ul)
     {
         rc = lx_mq_attr_put(uold, &s_mq[qi],
-                            (uint32)s_fd[idx].fl & (uint32)LX_O_NONBLOCK);
+                            (uint32)lx_ofd_f(&s_fd[idx])->fl & (uint32)LX_O_NONBLOCK);
         if(rc != 0)
         {
             return rc;
@@ -29889,11 +30004,11 @@ static int32 lx_mq_getsetattr(void *p_ctx)
         }
         if((nf & (uint32)LX_O_NONBLOCK) != 0u)
         {
-            s_fd[idx].fl |= (uint16)LX_O_NONBLOCK;
+            lx_ofd_f(&s_fd[idx])->fl |= (uint16)LX_O_NONBLOCK;
         }
         else
         {
-            s_fd[idx].fl = (uint16)((uint32)s_fd[idx].fl & ~(uint32)LX_O_NONBLOCK);
+            lx_ofd_f(&s_fd[idx])->fl = (uint16)((uint32)lx_ofd_f(&s_fd[idx])->fl & ~(uint32)LX_O_NONBLOCK);
         }
     }
     return 0;
@@ -36055,6 +36170,17 @@ void arkrtos_linux_abi_reset(void)
     for(slot = 0u; slot < (uint32)LX_PROC_MAX; slot++)
     {
         lx_proc_zero(slot);
+    }
+    /* T38：换镜像时打开文件描述表整表作废（上面逐槽退还后已全空，这里兜底
+     * SCM 在途快照等没有槽可还的引用）。 */
+    for(i = 0u; i < LX_OFD_MAX; i++)
+    {
+        s_ofd[i].used  = 0u;
+        s_ofd[i].refs  = 0u;
+        s_ofd[i].id    = 0u;
+        s_ofd[i].fl    = 0u;
+        s_ofd[i].off   = 0u;
+        s_ofd[i].owner = 0;
     }
     /* T24：seccomp 指令池：换镜像即全部作废。 */
     s_sec_pool_used = 0u;
