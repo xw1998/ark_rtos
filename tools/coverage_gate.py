@@ -1027,6 +1027,21 @@ CASES = [
     # ARKRTOS_USE_LINUX_SCHED=1 / ARKRTOS_USE_SCHED_DEADLINE=1。任务表、
     # 就绪队列与内核 deadline 类都由用例打桩，被量的只有翻译层。
     # 覆盖率与其它 Linux ABI 档按行号求并集。
+    # T32：FORCE64 + SELECT + SOCKET 同档，覆盖 LP64 分支（argpack 8+8 与
+    # 高字折叠、msghdr 52B 头/stride 64、recvmmsg_time64 16B 写回）。
+    ("linuxabi64sock", "kernelsrc/tests/test_linux_abi_host.c",
+     ["kernelsrc/src/arkrtos_linux_abi.c"],
+     [BOARD_QEMU_LA64_DEFS[0], "-include", "arkrtos_board_config.h",
+      SIGN_KEY_DEF, "-DARKRTOS_LINUX_ABI_SYSSTAT=1",
+      "-DARKRTOS_HOST_WEAK_PORT=0", "-DARKRTOS_USE_LINUX_SOCKET=1",
+      "-DARKRTOS_USE_LINUX_SELECT=1", "-DARKRTOS_USE_LWIP=1",
+      "-DARKRTOS_HOST_NO_PORT_RESTART=1",
+      "-DARKRTOS_LX_ABI_FORCE64=1",
+      "-fno-asynchronous-unwind-tables", "-ffunction-sections"],
+     "LINUX-ABI HOST OK",
+     {"incs": ["-Iboard/qemu_loongarch64",
+               "-Ikernelsrc/port/loongarch/la64"],
+      "ldflags": ["-Wl,--wrap=arkrtos_port_svc_exec_frame"]}),
     ("linuxabisched", "kernelsrc/tests/test_linux_abi_host.c",
      ["kernelsrc/src/arkrtos_linux_abi.c"],
      [BOARD_QEMU_LA64_DEFS[0], "-include", "arkrtos_board_config.h",

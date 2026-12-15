@@ -3975,14 +3975,14 @@ def check_linux_abi_host():
     for case in CASES:
         name, test, mods, defs, markers, incs, _argv = _case(case)
         if name in ("linuxabi", "linuxabi64", "linuxabioff",
-                    "linuxabifutex", "linuxabiselect", "linuxabisocket",
+                    "linuxabifutex", "linuxabiselect", "linuxabisocket", "linuxabi64sock",
                     "linuxabiarm", "linuxabiarmfilemap"):
             extra = case[5] if len(case) > 5 else {}
             picks[name] = (test, mods, defs, incs, markers,
                            list(extra.get("link", [])),
                            list(extra.get("ldflags", [])))
     for name in ("linuxabi", "linuxabi64", "linuxabioff",
-                 "linuxabifutex", "linuxabiselect", "linuxabisocket",
+                 "linuxabifutex", "linuxabiselect", "linuxabisocket", "linuxabi64sock",
                  "linuxabiarm", "linuxabiarmfilemap"):
         if name not in picks:
             fail("linux-abi-host",
@@ -3992,7 +3992,7 @@ def check_linux_abi_host():
     with TempDir() as td:
         lines = []
         for name in ("linuxabi", "linuxabi64", "linuxabioff",
-                     "linuxabifutex", "linuxabiselect", "linuxabisocket",
+                     "linuxabifutex", "linuxabiselect", "linuxabisocket", "linuxabi64sock",
                      "linuxabiarm", "linuxabiarmfilemap"):
             test, mods, defs, incs, markers, link, ldflags = picks[name]
             exe = os.path.join(td, name + (".exe" if os.name == "nt" else ""))

@@ -7239,7 +7239,7 @@ static void t_pselect6(t_ctx *c)
 
     /* ---- 参数边界 ---- */
     (void)call6(c, T_NR_PSELECT6, 0UL, 0UL, 0UL, 0UL, 0UL, 1UL);
-    ck_ret(c, -T_ENOSYS, "pselect6 带临时信号掩码回 -ENOSYS");
+    ck_ret(c, -T_EFAULT, "pselect6 第六个参数 argpack 指针不可读回 -EFAULT");
 
     (void)call6(c, T_NR_PSELECT6, 1025UL, 0UL, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "pselect6 nfds > 1024 回 -EINVAL");
@@ -9133,12 +9133,14 @@ static void t_sendmsg(t_ctx *c)
     uint32 fds[2];
     uint8  buf[8];
     int32  r;
+    uint32 saved_ms = g_ms;
 
     fresh(c);
     net_reset();
     g_restart_rc  = 0;
     g_block_calls = 0;
     g_net_handle  = 61;
+    g_ms = 1000u;
     r = sock_run(c, T_NR_SOCKET, T_AF_INET, T_SOCK_STREAM, 0UL, 0UL, 0UL, 0UL);
     ck(r == 3, "sendmsg 前置：socket = fd 3");
     net_reset();
@@ -9293,19 +9295,57 @@ static void t_sendmsg(t_ctx *c)
          "第二条的 msg_len = 0");
     ck_u(g_net_opn[ARKRTOS_NET_SUB_RECV], 2u, "两条各问一次 RECV");
 
+    /* recvmmsg 非零超时：第二条 EAGAIN 就收手，剩余超时写回 */
     net_reset();
+    g_ms = 1000u;
+    msg_build(T_MMSG_A_OFF, 0UL, 0UL, iov, 1UL, 0UL, 0UL, 0u);
+    msg_build(T_MMSG_A_OFF + T_MMSG_STRIDE, 0UL, 0UL, iov, 1UL, 0UL, 0UL, 0u);
+    u_put32(T_MMSG_A_OFF + T_MMSG_OFF_LEN, 0x5A5A5A5Au);
+    u_put32(T_MMSG_A_OFF + T_MMSG_STRIDE + T_MMSG_OFF_LEN, 0x5A5A5A5Au);
+    t_iov_set(0u, iop, 4u);
+    g_net_full = 0;
     g_net_bytes = 5;
+    g_net_fail_after = 1;
     u_put32(T_SEC2_OFF + 0u, 1u);
     u_put32(T_SEC2_OFF + 4u, 0u);
     (void)call6(c, T_NR_RECVMMSG, 3UL, umsg2, 2UL, 0UL,
                 u_ptr(T_SEC2_OFF), 0UL);
-    ck_ret(c, -T_ENOSYS, "recvmmsg 非零超时如实回 -ENOSYS");
-    ck_u(g_net_calls, 0u, "超时不支持时一条请求都不发");
+    ck_ret(c, 1, "recvmmsg 带超时第二条 EAGAIN 就收手，回 1");
+    ck_u(u_get32(T_MMSG_A_OFF + T_MMSG_OFF_LEN), 4u,
+         "recvmmsg 带超时第一条 msg_len = 4");
+    ck_u(u_get32(T_MMSG_A_OFF + T_MMSG_STRIDE + T_MMSG_OFF_LEN), 0x5A5A5A5Au,
+         "recvmmsg 带超时第二条未收不发 msg_len");
+    ck_u(u_get32(T_SEC2_OFF + 0u), 1u, "recvmmsg 剩余超时 sec = 1");
+    ck_u(u_get32(T_SEC2_OFF + 4u), 0u, "recvmmsg 剩余超时 nsec = 0");
+    g_net_fail_after = -1;
+    g_net_bytes = 0;
 
+    net_reset();
+    g_ms = 1000u;
+    msg_build(T_MMSG_A_OFF, 0UL, 0UL, iov, 1UL, 0UL, 0UL, 0u);
+    msg_build(T_MMSG_A_OFF + T_MMSG_STRIDE, 0UL, 0UL, iov, 1UL, 0UL, 0UL, 0u);
+    u_put32(T_MMSG_A_OFF + T_MMSG_OFF_LEN, 0x5A5A5A5Au);
+    u_put32(T_MMSG_A_OFF + T_MMSG_STRIDE + T_MMSG_OFF_LEN, 0x5A5A5A5Au);
+    g_net_full = 0;
+    g_net_bytes = 5;
+    g_net_fail_after = 1;
     u_put64(T_SEC2_OFF, 1ull);
+    u_put64(T_SEC2_OFF + 8u, 500000000ull);
+    u_put32(T_SEC2_OFF + 16u, 0x11223344u);
+    u_put32(T_SEC2_OFF + 20u, 0x55667788u);
     (void)call6(c, T_NR_RECVMMSG_TIME64, 3UL, umsg2, 2UL, 0UL,
                 u_ptr(T_SEC2_OFF), 0UL);
-    ck_ret(c, -T_ENOSYS, "recvmmsg_time64 非零超时同样回 -ENOSYS");
+    ck_ret(c, 1, "recvmmsg_time64 带超时第二条 EAGAIN 就收手，回 1");
+    ck_u(u_get32(T_MMSG_A_OFF + T_MMSG_OFF_LEN), 4u,
+         "recvmmsg_time64 带超时第一条 msg_len = 4");
+    ck_u(u_get32(T_MMSG_A_OFF + T_MMSG_STRIDE + T_MMSG_OFF_LEN), 0x5A5A5A5Au,
+         "recvmmsg_time64 带超时第二条未收不发 msg_len");
+    ck(u_get64(T_SEC2_OFF) == 1ull, "recvmmsg_time64 剩余超时 sec = 1");
+    ck(u_get64(T_SEC2_OFF + 8u) == 500000000ull, "recvmmsg_time64 剩余超时 nsec = 5e8");
+    ck_u(u_get32(T_SEC2_OFF + 16u), 0x11223344u, "recvmmsg_time64 写回不越过 timespec");
+    ck_u(u_get32(T_SEC2_OFF + 20u), 0x55667788u, "recvmmsg_time64 写回不越过 timespec 尾");
+    g_net_fail_after = -1;
+    g_net_bytes = 0;
 
     net_reset();
     (void)call(c, T_NR_RECVMMSG, 3UL, umsg2, 0UL, 0UL);
@@ -9314,16 +9354,33 @@ static void t_sendmsg(t_ctx *c)
     ck_ret(c, -T_EINVAL, "recvmmsg vlen 超过 1024 回 -EINVAL");
     ck_u(g_net_calls, 0u, "vlen 错误一条请求都不发");
 
-    /* recvmmsg_time64 的零超时正常收两条 */
+    /* recvmmsg_time64 的零超时：只收一条并写回 {0,0} */
     net_reset();
+    g_ms = 1000u;
+    msg_build(T_MMSG_A_OFF, 0UL, 0UL, iov, 1UL, 0UL, 0UL, 0u);
+    msg_build(T_MMSG_A_OFF + T_MMSG_STRIDE, 0UL, 0UL, iov, 1UL, 0UL, 0UL, 0u);
+    u_put32(T_MMSG_A_OFF + T_MMSG_OFF_LEN, 0x5A5A5A5Au);
+    u_put32(T_MMSG_A_OFF + T_MMSG_STRIDE + T_MMSG_OFF_LEN, 0x5A5A5A5Au);
+    g_net_full = 0;
     g_net_bytes = 5;
+    g_net_fail_after = 1;
     u_put64(T_SEC2_OFF, 0ull);
     u_put64(T_SEC2_OFF + 8u, 0ull);
+    u_put32(T_SEC2_OFF + 16u, 0x11223344u);
+    u_put32(T_SEC2_OFF + 20u, 0x55667788u);
     r = sock_run(c, T_NR_RECVMMSG_TIME64, 3UL, umsg2, 2UL,
                  T_MSG_DONTWAIT, u_ptr(T_SEC2_OFF), 0UL);
-    ck(r == 2, "recvmmsg_time64 零超时能收满两条");
+    ck(r == 1, "recvmmsg_time64 零超时只收一条");
     ck_u(u_get32(T_MMSG_A_OFF + T_MMSG_OFF_LEN), 4u,
-         "recvmmsg_time64 的 msg_len 照常回写");
+         "recvmmsg_time64 零超时的 msg_len 照常回写");
+    ck_u(u_get32(T_MMSG_A_OFF + T_MMSG_STRIDE + T_MMSG_OFF_LEN), 0x5A5A5A5Au,
+         "recvmmsg_time64 零超时第二条未收不发 msg_len");
+    ck(u_get64(T_SEC2_OFF) == 0ull, "recvmmsg_time64 零超时写回 sec = 0");
+    ck(u_get64(T_SEC2_OFF + 8u) == 0ull, "recvmmsg_time64 零超时写回 nsec = 0");
+    ck_u(u_get32(T_SEC2_OFF + 16u), 0x11223344u, "recvmmsg_time64 写回不越过 timespec");
+    ck_u(u_get32(T_SEC2_OFF + 20u), 0x55667788u, "recvmmsg_time64 写回不越过 timespec 尾");
+    g_net_fail_after = -1;
+    g_net_bytes = 0;
 
     /* ---- sendmmsg：逐条发，msg_len 回写 ---- */
     net_reset();
@@ -9509,13 +9566,14 @@ static void t_sendmsg(t_ctx *c)
     t_iov_set(0u, iop, 2u);
     msg_build(T_MSG_A_OFF, 0UL, 0UL, iov, 1UL, 0UL, 0UL, 0u);
     {
-        uint8 mh[28];
+        uint8 mh[64];
+        uint32 mlen = T_MSG_OFF_FLAGS + 4u;
 
-        u_get(T_MSG_A_OFF, mh, 28u);
-        u_put((uint32)U_SIZE - 28u, mh, 28u);
+        u_get(T_MSG_A_OFF, mh, mlen);
+        u_put((uint32)U_SIZE - T_MMSG_OFF_LEN, mh, mlen);
     }
     g_net_full = 1;
-    (void)call(c, T_NR_SENDMMSG, 3UL, u_ptr((uint32)U_SIZE - 28u), 1UL, 0UL);
+    (void)call(c, T_NR_SENDMMSG, 3UL, u_ptr((uint32)U_SIZE - T_MMSG_OFF_LEN), 1UL, 0UL);
     g_net_full = 0;
     ck_ret(c, -T_EFAULT, "sendmmsg 的 msg_len 越界回 -EFAULT");
 
@@ -9524,14 +9582,16 @@ static void t_sendmsg(t_ctx *c)
     t_iov_set(0u, iop, 4u);
     msg_build(T_MSG_A_OFF, 0UL, 0UL, iov, 1UL, 0UL, 0UL, 0u);
     {
-        uint8 mh[28];
+        uint8 mh[64];
+        uint32 mlen = T_MSG_OFF_FLAGS + 4u;
 
-        u_get(T_MSG_A_OFF, mh, 28u);
-        u_put((uint32)U_SIZE - 28u, mh, 28u);
+        u_get(T_MSG_A_OFF, mh, mlen);
+        u_put((uint32)U_SIZE - T_MMSG_OFF_LEN, mh, mlen);
     }
-    (void)call(c, T_NR_RECVMMSG, 3UL, u_ptr((uint32)U_SIZE - 28u), 1UL, 0UL);
+    (void)call(c, T_NR_RECVMMSG, 3UL, u_ptr((uint32)U_SIZE - T_MMSG_OFF_LEN), 1UL, 0UL);
     ck_ret(c, -T_EFAULT, "recvmmsg 的 msg_len 越界回 -EFAULT");
 
+    g_ms = saved_ms;
     (void)arkrtos_linux_abi_on_task_exit(7);
     g_restart_rc = -1;
     g_block_calls = 0;
@@ -16079,9 +16139,9 @@ static void t_events(t_ctx *c)
     (void)call5(c, T_NR_EPOLL_PWAIT2, (unsigned long)ep, u_ptr(T_EPOUT_OFF),
                 4UL, u_ptr(T_TMS_OFF), 0UL);
     ck_ret(c, 0, "epoll_pwait2 timespec 0 无事件 → 0");
-    (void)call5(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, u_ptr(T_EPOUT_OFF),
-                4UL, 0UL, (unsigned long)T_OBJ_OFF);
-    ck_ret(c, -T_ENOSYS, "epoll_pwait sigmask != 0 → -ENOSYS");
+    (void)call6(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, u_ptr(T_EPOUT_OFF),
+                4UL, 0UL, u_ptr(T_OBJ_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "epoll_pwait 非 NULL sigmask + setsize=0 → -EINVAL");
     (void)call(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, u_ptr(T_EPOUT_OFF),
                0UL, 0UL);
     ck_ret(c, -T_EINVAL, "epoll_pwait maxev 0 → -EINVAL");
@@ -26023,7 +26083,7 @@ static void t_t30(t_ctx *c)
 #define T31_RDAT   (0x22000u)
 #define T31_NAME   (0x21800u)
 
-#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+#if (ARKRTOS_USE_LINUX_SOCKET == 1) && (T_ABI_ILP32 == 1)
 #define T31_MSG_FLAGS   (24u)   /* struct msghdr.msg_flags（ILP32） */
 #define T_MSG_CTRUNC        (0x08u)
 #define T_MSG_NOSIGNAL      (0x4000u)
@@ -26065,7 +26125,7 @@ static void t31_pair(t_ctx *c, uint32 stype, int32 *out)
 static void t_t31(t_ctx *c)
 {
     int32 pf[2];
-#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+#if (ARKRTOS_USE_LINUX_SOCKET == 1) && (T_ABI_ILP32 == 1)
     int32 fds[2];
     int32 newfd;
     uint32 i;
@@ -26588,6 +26648,877 @@ static void t_t31(t_ctx *c)
     ck_ret(c, -T_EINVAL, "T31 fanotify_mark(管道 fd) -EINVAL");
 }
 
+/* ================================================================ T32
+ * pselect6 / epoll_pwait / recvmmsg 的临时信号掩码与超时语义：
+ *   - pselect6 第 6 个参数 struct sigset_argpack{sigset_t *p; size_t size;}
+ *   - epoll_pwait(sigmask, sigsetsize) / epoll_pwait2(timespec, sigmask, sigsetsize)
+ *   - recvmmsg 非零 timeout、MSG_WAITFORONE、剩余超时写回
+ * 用户内存偏移落在 0x23000..0x23400，避开既有夹具。 */
+#define T32_ARGP   (0x23000u)
+#define T32_SIG    (0x23020u)
+#define T32_SIG2   (0x23030u)
+#define T32_OLD    (0x23040u)
+#define T32_TS     (0x23060u)
+#define T32_EPIN   (0x230A0u)
+#define T32_EPOUT  (0x230C0u)
+#define T32_OBJ    (0x23160u)
+#define T32_MMSG   (0x23280u)
+#define T32_BUF    (0x23360u)
+#define T32_TO     (0x233A0u)
+#define T32_MSG_WAITFORONE (0x10000u)
+#define T32_EP_DATA (0x1122334455667788ull)
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+static void t32_mask_put(uint32 off, uint32 mask)
+{
+    u_put32(off + 0u, mask);
+    u_put32(off + 4u, 0u);
+}
+
+static uint32 t32_mask_get(t_ctx *c)
+{
+    u_put32(T32_OLD, 0xDEADBEEFu);
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, 0UL, u_ptr(T32_OLD), 8UL);
+    return u_get32(T32_OLD);
+}
+
+static void t32_mask_set_cur(t_ctx *c, uint32 mask)
+{
+    t32_mask_put(T32_SIG2, mask);
+    (void)call(c, T_NR_RT_SIGPROCMASK, 2UL, u_ptr(T32_SIG2), 0UL, 8UL);
+}
+
+static void t32_argpack_put(uint32 off, unsigned long p, unsigned long sz)
+{
+#if (T_ABI_ILP32 == 1)
+    u_put32(off + 0u, (uint32)p);
+    u_put32(off + 4u, (uint32)sz);
+#else
+    u_put64(off + 0u, (unsigned long long)p);
+    u_put64(off + 8u, (unsigned long long)sz);
+#endif
+}
+
+static void t32_ts32(uint32 off, uint32 sec, uint32 nsec)
+{
+    u_put32(off + 0u, sec);
+    u_put32(off + 4u, nsec);
+}
+
+static void t32_ts64(uint32 off, unsigned long long sec, unsigned long long nsec)
+{
+    u_put64(off + 0u, sec);
+    u_put64(off + 8u, nsec);
+}
+
+static void t32_ep_make(t_ctx *c, int32 *p_ep, int32 *p_efd)
+{
+    (void)call(c, T_NR_EPOLL_CREATE1, 0UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T32 epoll_create1 → fd");
+    *p_ep = (int32)c->ret;
+    (void)call(c, T_NR_EVENTFD2, 0UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T32 epoll 用 eventfd → fd");
+    *p_efd = (int32)c->ret;
+    u_put32(T32_EPIN + 0u, T_EPOLLIN);
+    u_put64(T32_EPIN + 4u, T32_EP_DATA);
+    (void)call(c, T_NR_EPOLL_CTL, (unsigned long)*p_ep,
+               (unsigned long)T_EPOLL_CTL_ADD, (unsigned long)*p_efd,
+               u_ptr(T32_EPIN));
+    ck_ret(c, 0, "T32 epoll_ctl ADD → 0");
+}
+
+static void t32_ep_wake(t_ctx *c, int32 efd)
+{
+    u_put64(T32_OBJ, 1ull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efd, u_ptr(T32_OBJ), 8UL, 0UL);
+    ck_ret(c, 8, "T32 向 eventfd 写 1 → 8 字节");
+}
+
+static void t32_ep_drain(t_ctx *c, int32 efd)
+{
+    (void)call(c, T_NR_READ, (unsigned long)efd, u_ptr(T32_OBJ), 8UL, 0UL);
+    ck_ret(c, 8, "T32 清空 eventfd → 8 字节");
+}
+
+static void t32_sig_usr1_pending(t_ctx *c)
+{
+    ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0,
+       "T32 为 SIGUSR1 装处理函数");
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    ck_ret(c, 0, "T32 kill(7, SIGUSR1) → 0");
+}
+#endif /* ARKRTOS_USE_LINUX_SELECT */
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+static int32 t32_open_sock(t_ctx *c)
+{
+    int32 r;
+
+    g_net_handle = 61;
+    r = sock_run(c, T_NR_SOCKET, T_AF_INET, T_SOCK_STREAM, 0UL, 0UL, 0UL, 0UL);
+    ck(r == 3, "T32 前置：socket = fd 3");
+    net_reset();
+    return r;
+}
+
+static void t32_mmsg2(unsigned long iov)
+{
+    uint32 i;
+
+    for(i = 0u; i < 2u; i++)
+    {
+        uint32 base = T32_MMSG + i * T_MMSG_STRIDE;
+
+        msg_build(base, 0UL, 0UL, iov, 1UL, 0UL, 0UL, 0u);
+        u_put32(base + T_MMSG_OFF_LEN, 0x5A5A5A5Au);
+    }
+}
+
+static void t32_to32(uint32 sec, uint32 nsec)
+{
+    u_put32(T32_TO + 0u, sec);
+    u_put32(T32_TO + 4u, nsec);
+}
+
+static void t32_to64(unsigned long long sec, unsigned long long nsec)
+{
+    u_put64(T32_TO + 0u, sec);
+    u_put64(T32_TO + 8u, nsec);
+}
+#endif /* ARKRTOS_USE_LINUX_SOCKET */
+
+static void t_t32(t_ctx *c)
+{
+    uint32 saved_ms = g_ms;
+
+    (void)c;
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    int32 ep = -1;
+    int32 efd = -1;
+
+    /* ---------- A. pselect6 argpack 边界 ---------- */
+    fresh(c);
+    g_ms = 1000u;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 7;
+    t32_mask_set_cur(c, 0x200u);
+
+    (void)call6(c, T_NR_PSELECT6, 0UL, 0UL, 0UL, 0UL, 0UL, 1UL);
+    ck_ret(c, -T_EFAULT, "T32 pselect6 argpack 指针不可读 → -EFAULT");
+    ck_u(t32_mask_get(c), 0x200u, "T32 pselect6 argpack 读失败不动掩码");
+
+    t32_ts32(T32_TS, 0u, 0u);
+    t32_argpack_put(T32_ARGP, 0UL, 7UL);
+    (void)call6(c, T_NR_PSELECT6, 0UL, 0UL, 0UL, 0UL,
+                u_ptr(T32_TS), u_ptr(T32_ARGP));
+    ck_ret(c, 0, "T32 pselect6 sigmask=NULL 忽略 setsize → 0");
+    ck_u(t32_mask_get(c), 0x200u, "T32 pselect6 sigmask=NULL 不动掩码");
+
+    t32_mask_put(T32_SIG, 0x800u);
+    t32_argpack_put(T32_ARGP, u_ptr(T32_SIG), 7UL);
+    (void)call6(c, T_NR_PSELECT6, 0UL, 0UL, 0UL, 0UL,
+                u_ptr(T32_TS), u_ptr(T32_ARGP));
+    ck_ret(c, -T_EINVAL, "T32 pselect6 非空 sigmask + setsize=7 → -EINVAL");
+    ck_u(t32_mask_get(c), 0x200u, "T32 pselect6 setsize 错不动掩码");
+
+    t32_argpack_put(T32_ARGP, U_BASE - 8UL, 8UL);
+    (void)call6(c, T_NR_PSELECT6, 0UL, 0UL, 0UL, 0UL,
+                u_ptr(T32_TS), u_ptr(T32_ARGP));
+    ck_ret(c, -T_EFAULT, "T32 pselect6 sigmask 指向窗口外 → -EFAULT");
+    ck_u(t32_mask_get(c), 0x200u, "T32 pselect6 sigmask 读失败不动掩码");
+
+    (void)call6(c, T_NR_PSELECT6, 0UL, 0UL, 0UL, 0UL, u_ptr(T32_TS),
+                u_ptr((uint32)U_SIZE - 4u));
+    ck_ret(c, -T_EFAULT, "T32 pselect6 argpack 跨窗口尾 → -EFAULT");
+    ck_u(t32_mask_get(c), 0x200u, "T32 pselect6 argpack 截断不动掩码");
+
+#if (T_ABI_ILP32 == 0)
+    u_put64(T32_ARGP, (unsigned long long)u_ptr(T32_SIG) | (1ull << 32));
+    u_put64(T32_ARGP + 8u, 8ull);
+    (void)call6(c, T_NR_PSELECT6, 0UL, 0UL, 0UL, 0UL,
+                u_ptr(T32_TS), u_ptr(T32_ARGP));
+    ck_ret(c, -T_EFAULT, "T32 pselect6 LP64 sigmask 高字非零 → -EFAULT");
+    ck_u(t32_mask_get(c), 0x200u, "T32 pselect6 LP64 高字失败不动掩码");
+
+    u_put64(T32_ARGP, (unsigned long long)u_ptr(T32_SIG));
+    u_put64(T32_ARGP + 8u, 8ull | (1ull << 32));
+    (void)call6(c, T_NR_PSELECT6, 0UL, 0UL, 0UL, 0UL,
+                u_ptr(T32_TS), u_ptr(T32_ARGP));
+    ck_ret(c, -T_EINVAL, "T32 pselect6 LP64 setsize 高字非零 → -EINVAL");
+    ck_u(t32_mask_get(c), 0x200u, "T32 pselect6 LP64 setsize 高字不动掩码");
+
+    (void)call6(c, T_NR_PSELECT6, 0UL, 0UL, 0UL, 0UL, u_ptr(T32_TS),
+                u_ptr((uint32)U_SIZE - 8u));
+    ck_ret(c, -T_EFAULT, "T32 pselect6 LP64 argpack 第三字越界 → -EFAULT");
+    (void)call6(c, T_NR_PSELECT6, 0UL, 0UL, 0UL, 0UL, u_ptr(T32_TS),
+                u_ptr((uint32)U_SIZE - 12u));
+    ck_ret(c, -T_EFAULT, "T32 pselect6 LP64 argpack 第四字越界 → -EFAULT");
+    ck_u(t32_mask_get(c), 0x200u, "T32 pselect6 LP64 argpack 截断不动掩码");
+#endif
+
+    t32_argpack_put(T32_ARGP, u_ptr(T32_SIG), 8UL);
+    t32_ts32(T32_TS, 0u, 0u);
+    (void)call6(c, T_NR_PSELECT6, 0UL, 0UL, 0UL, 0UL,
+                u_ptr(T32_TS), u_ptr(T32_ARGP));
+    ck_ret(c, 0, "T32 pselect6 临时掩码 + 零超时 → 0");
+    ck_u(t32_mask_get(c), 0x200u, "T32 pselect6 零超时返回后掩码复原");
+
+    /* ---------- B. pselect6 掩码生效与重放 ---------- */
+    fresh(c);
+    g_ms = 1100u;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 7;
+    t32_mask_set_cur(c, 0x200u);
+    t32_mask_put(T32_SIG, 0x800u);
+    t32_argpack_put(T32_ARGP, u_ptr(T32_SIG), 8UL);
+    t32_ts32(T32_TS, 0u, 0u);
+
+    (void)call6(c, T_NR_PSELECT6, 1025UL, 0UL, 0UL, 0UL,
+                u_ptr(T32_TS), u_ptr(T32_ARGP));
+    ck_ret(c, -T_EINVAL, "T32 pselect6 nfds=1025 → -EINVAL");
+    ck_u(t32_mask_get(c), 0x200u, "T32 pselect6 nfds 越界返回后掩码复原");
+
+    u_put32(T32_BUF, 1u << 5);
+    (void)call6(c, T_NR_PSELECT6, 6UL, u_ptr(T32_BUF), 0UL, 0UL,
+                u_ptr(T32_TS), u_ptr(T32_ARGP));
+    ck_ret(c, -T_EBADF, "T32 pselect6 选未打开 fd → -EBADF");
+    ck_u(t32_mask_get(c), 0x200u, "T32 pselect6 EBADF 返回后掩码复原");
+
+    u_put32(T32_BUF, 1u);
+    (void)call6(c, T_NR_PSELECT6, 1UL, u_ptr(T32_BUF), 0UL, 0UL,
+                u_ptr(T32_TS), u_ptr(T32_ARGP));
+    ck_ret(c, 1, "T32 pselect6 stdin 可读 → 1");
+    ck_u(u_get32(T32_BUF), 1u, "T32 pselect6 回填 fd0 可读");
+    ck_u(t32_mask_get(c), 0x200u, "T32 pselect6 就绪返回后掩码复原");
+
+    t32_ts32(T32_TS, 0u, 1000000000u);
+    (void)call6(c, T_NR_PSELECT6, 0UL, 0UL, 0UL, 0UL,
+                u_ptr(T32_TS), u_ptr(T32_ARGP));
+    ck_ret(c, -T_EINVAL, "T32 pselect6 timespec nsec=1e9 → -EINVAL");
+    ck_u(t32_mask_get(c), 0x200u, "T32 pselect6 timespec 非法返回后掩码复原");
+
+    t32_ts32(T32_TS, 0u, 0u);
+    (void)call6(c, T_NR_PSELECT6, 0UL, 0UL, 0UL, 0UL,
+                u_ptr(T32_TS), u_ptr(T32_ARGP));
+    ck_ret(c, 0, "T32 pselect6 零超时无就绪 → 0");
+    ck_u(t32_mask_get(c), 0x200u, "T32 pselect6 零超时无就绪返回后掩码复原");
+
+    t32_ts32(T32_TS, 5u, 0u);
+    (void)call6(c, T_NR_PSELECT6, 0UL, 0UL, 0UL, 0UL,
+                u_ptr(T32_TS), u_ptr(T32_ARGP));
+    ck_ret(c, -T_EAGAIN, "T32 pselect6 非零超时端口不重放 → -EAGAIN");
+    ck_u(t32_mask_get(c), 0x200u, "T32 pselect6 EAGAIN 返回后掩码复原");
+
+    arkrtos_current_task_id = 0;
+    (void)call6(c, T_NR_PSELECT6, 0UL, 0UL, 0UL, 0UL,
+                u_ptr(T32_TS), u_ptr(T32_ARGP));
+    ck_ret(c, 0, "T32 pselect6 无任务身份按轮询 → 0");
+    ck_u(t32_mask_get(c), 0x200u, "T32 pselect6 无任务身份也复原掩码");
+    arkrtos_current_task_id = 7;
+
+    t32_ts32(T32_TS, 1u, 0u);
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    g_ms = 1000u;
+    (void)call6(c, T_NR_PSELECT6, 0UL, 0UL, 0UL, 0UL,
+                u_ptr(T32_TS), u_ptr(T32_ARGP));
+    ck_pending(c, "T32 pselect6 阻塞登记重放");
+    ck_u((unsigned long)g_block_calls, 1UL, "T32 pselect6 睡一个时间片");
+    ck_u(t32_mask_get(c), 0x800u, "T32 pselect6 阻塞期间临时掩码保持生效");
+    g_ms = 2000u;
+    (void)call6(c, T_NR_PSELECT6, 0UL, 0UL, 0UL, 0UL,
+                u_ptr(T32_TS), u_ptr(T32_ARGP));
+    ck_ret(c, 0, "T32 pselect6 截止后重放 → 0");
+    ck_u((unsigned long)g_block_calls, 1UL, "T32 pselect6 到期那次没有再睡");
+    ck_u(t32_mask_get(c), 0x200u, "T32 pselect6 到期返回后掩码复原");
+
+    /* ---------- 413. pselect6_time64 ---------- */
+    fresh(c);
+    g_ms = 1000u;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 7;
+    t32_mask_set_cur(c, 0x200u);
+    t32_mask_put(T32_SIG, 0x800u);
+    t32_argpack_put(T32_ARGP, u_ptr(T32_SIG), 8UL);
+    t32_ts64(T32_TS, 0ull, 0ull);
+
+    (void)call6(c, T_NR_PSELECT6_TIME64, 0UL, 0UL, 0UL, 0UL,
+                u_ptr(T32_TS), 1UL);
+    ck_ret(c, -T_EFAULT, "T32 pselect6_time64 argpack 指针不可读 → -EFAULT");
+    ck_u(t32_mask_get(c), 0x200u, "T32 pselect6_time64 argpack 读失败不动掩码");
+
+    t32_ts64(T32_TS, 0ull, 1000000000ull);
+    (void)call6(c, T_NR_PSELECT6_TIME64, 0UL, 0UL, 0UL, 0UL,
+                u_ptr(T32_TS), u_ptr(T32_ARGP));
+    ck_ret(c, -T_EINVAL, "T32 pselect6_time64 nsec=1e9 → -EINVAL");
+    ck_u(t32_mask_get(c), 0x200u, "T32 pselect6_time64 timespec 非法返回后掩码复原");
+
+    t32_ts64(T32_TS, 1ull, 0ull);
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    g_ms = 1000u;
+    (void)call6(c, T_NR_PSELECT6_TIME64, 0UL, 0UL, 0UL, 0UL,
+                u_ptr(T32_TS), u_ptr(T32_ARGP));
+    ck_pending(c, "T32 pselect6_time64 阻塞登记重放");
+    ck_u((unsigned long)g_block_calls, 1UL, "T32 pselect6_time64 睡一个时间片");
+    ck_u(t32_mask_get(c), 0x800u, "T32 pselect6_time64 阻塞期间临时掩码保持生效");
+    g_ms = 2000u;
+    (void)call6(c, T_NR_PSELECT6_TIME64, 0UL, 0UL, 0UL, 0UL,
+                u_ptr(T32_TS), u_ptr(T32_ARGP));
+    ck_ret(c, 0, "T32 pselect6_time64 截止后重放 → 0");
+    ck_u(t32_mask_get(c), 0x200u, "T32 pselect6_time64 到期返回后掩码复原");
+
+    /* ---------- C. 临时掩码真生效 / EINTR ---------- */
+    fresh(c);
+    g_ms = 1000u;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 7;
+    t32_sig_usr1_pending(c);
+    t32_mask_put(T32_SIG, 0x200u);
+    t32_argpack_put(T32_ARGP, u_ptr(T32_SIG), 8UL);
+    t32_ts32(T32_TS, 0u, 0u);
+    (void)call6(c, T_NR_PSELECT6, 0UL, 0UL, 0UL, 0UL,
+                u_ptr(T32_TS), u_ptr(T32_ARGP));
+    ck_ret(c, 0, "T32 pselect6 临时屏蔽 SIGUSR1 + 零超时 → 0");
+    ck_u(t32_mask_get(c), 0u, "T32 pselect6 返回后屏蔽字回到原值 0");
+
+    t32_sig_usr1_pending(c);
+    t32_ts32(T32_TS, 5u, 0u);
+    (void)call6(c, T_NR_PSELECT6, 0UL, 0UL, 0UL, 0UL,
+                u_ptr(T32_TS), u_ptr(T32_ARGP));
+    ck_ret(c, -T_EAGAIN, "T32 pselect6 临时屏蔽 SIGUSR1 + 非零超时 → -EAGAIN");
+    ck_u(t32_mask_get(c), 0u, "T32 pselect6 EAGAIN 返回后屏蔽字回到原值 0");
+
+    fresh(c);
+    g_ms = 1000u;
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 7;
+    t32_mask_set_cur(c, 0x200u);
+    t32_sig_usr1_pending(c);
+    t32_mask_put(T32_SIG, 0u);
+    t32_argpack_put(T32_ARGP, u_ptr(T32_SIG), 8UL);
+    t32_ts32(T32_TS, 5u, 0u);
+    (void)call6(c, T_NR_PSELECT6, 0UL, 0UL, 0UL, 0UL,
+                u_ptr(T32_TS), u_ptr(T32_ARGP));
+    ck_ret(c, -T_EINTR, "T32 pselect6 临时解除 SIGUSR1 屏蔽 → -EINTR");
+    ck_u((unsigned long)g_block_calls, 0UL, "T32 pselect6 EINTR 不睡");
+    ck_u(t32_mask_get(c), 0x200u, "T32 pselect6 EINTR 前已复原旧掩码 0x200");
+
+    /* C2. 显式忽略 / 默认忽略的 pending 不应打断阻塞调用 */
+    fresh(c);
+    g_ms = 1000u;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 7;
+    ck(sig_install_act(c, 10u, 1UL, 0UL, 0UL) == 0,
+       "T32 把 SIGUSR1 设成 SIG_IGN");
+    t32_mask_set_cur(c, 0x200u);
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    ck_ret(c, 0, "T32 kill(7, SIG_IGN 的 SIGUSR1) → 0");
+    t32_mask_put(T32_SIG, 0u);
+    t32_argpack_put(T32_ARGP, u_ptr(T32_SIG), 8UL);
+    t32_ts32(T32_TS, 5u, 0u);
+    (void)call6(c, T_NR_PSELECT6, 0UL, 0UL, 0UL, 0UL,
+                u_ptr(T32_TS), u_ptr(T32_ARGP));
+    ck_ret(c, -T_EAGAIN, "T32 pselect6 显式忽略的 pending 不触发 EINTR → -EAGAIN");
+    ck_u(t32_mask_get(c), 0x200u, "T32 pselect6 显式忽略后掩码复原 0x200");
+
+    fresh(c);
+    g_ms = 1000u;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 7;
+    t32_mask_set_cur(c, 0x10000u);
+    (void)call(c, T_NR_KILL, 7UL, 17UL, 0UL, 0UL);
+    ck_ret(c, 0, "T32 kill(7, SIGCHLD) → 0");
+    t32_mask_put(T32_SIG, 0u);
+    t32_argpack_put(T32_ARGP, u_ptr(T32_SIG), 8UL);
+    t32_ts32(T32_TS, 5u, 0u);
+    (void)call6(c, T_NR_PSELECT6, 0UL, 0UL, 0UL, 0UL,
+                u_ptr(T32_TS), u_ptr(T32_ARGP));
+    ck_ret(c, -T_EAGAIN, "T32 pselect6 默认忽略的 SIGCHLD 不触发 EINTR → -EAGAIN");
+    ck_u(t32_mask_get(c), 0x10000u, "T32 pselect6 默认忽略后掩码复原 0x10000");
+
+    /* ---------- D. epoll_pwait / epoll_pwait2 临时掩码 ---------- */
+    fresh(c);
+    g_ms = 1000u;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 7;
+    t32_mask_set_cur(c, 0x200u);
+    t32_ep_make(c, &ep, &efd);
+    t32_mask_put(T32_SIG, 0x800u);
+
+    (void)call6(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, u_ptr(T32_EPOUT),
+                4UL, 0UL, 0UL, 7UL);
+    ck_ret(c, 0, "T32 epoll_pwait sigmask=NULL 忽略 setsize → 0");
+    ck_u(t32_mask_get(c), 0x200u, "T32 epoll_pwait sigmask=NULL 不动掩码");
+
+    (void)call6(c, T_NR_EPOLL_PWAIT, 99UL, u_ptr(T32_EPOUT),
+                4UL, 0UL, u_ptr(T32_SIG), 7UL);
+    ck_ret(c, -T_EINVAL, "T32 epoll_pwait 非空 sigmask + setsize=7 → -EINVAL");
+    ck_u(t32_mask_get(c), 0x200u, "T32 epoll_pwait setsize 错不动掩码");
+
+    (void)call6(c, T_NR_EPOLL_PWAIT, 99UL, u_ptr(T32_EPOUT),
+                4UL, 0UL, u_ptr((uint32)U_SIZE - 4u), 8UL);
+    ck_ret(c, -T_EFAULT, "T32 epoll_pwait sigmask 指向窗口外 → -EFAULT");
+    ck_u(t32_mask_get(c), 0x200u, "T32 epoll_pwait sigmask 读失败不动掩码");
+
+    (void)call6(c, T_NR_EPOLL_PWAIT, 99UL, u_ptr(T32_EPOUT),
+                4UL, 0UL, u_ptr(T32_SIG), 8UL);
+    ck_ret(c, -T_EBADF, "T32 epoll_pwait 未打开 epfd → -EBADF");
+    ck_u(t32_mask_get(c), 0x200u, "T32 epoll_pwait EBADF 返回后掩码复原");
+
+    (void)call6(c, T_NR_EPOLL_PWAIT, (unsigned long)efd, u_ptr(T32_EPOUT),
+                4UL, 0UL, u_ptr(T32_SIG), 8UL);
+    ck_ret(c, -T_EINVAL, "T32 epoll_pwait 非 epoll fd → -EINVAL");
+    ck_u(t32_mask_get(c), 0x200u, "T32 epoll_pwait 非 epoll fd 返回后掩码复原");
+
+    (void)call6(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, u_ptr(T32_EPOUT),
+                0UL, 0UL, u_ptr(T32_SIG), 8UL);
+    ck_ret(c, -T_EINVAL, "T32 epoll_pwait maxev=0 → -EINVAL");
+    ck_u(t32_mask_get(c), 0x200u, "T32 epoll_pwait maxev 非法返回后掩码复原");
+
+    (void)call6(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, 0UL,
+                4UL, 0UL, u_ptr(T32_SIG), 8UL);
+    ck_ret(c, -T_EFAULT, "T32 epoll_pwait events=NULL → -EFAULT");
+    ck_u(t32_mask_get(c), 0x200u, "T32 epoll_pwait events NULL 返回后掩码复原");
+
+    (void)call6(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, u_ptr(T32_EPOUT),
+                4UL, 100UL, u_ptr(T32_SIG), 8UL);
+    ck_ret(c, -T_EAGAIN, "T32 epoll_pwait 非零超时端口不重放 → -EAGAIN");
+    ck_u(t32_mask_get(c), 0x200u, "T32 epoll_pwait EAGAIN 返回后掩码复原");
+
+    (void)call6(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, u_ptr(T32_EPOUT),
+                4UL, (unsigned long)-1, u_ptr(T32_SIG), 8UL);
+    ck_ret(c, -T_EAGAIN, "T32 epoll_pwait 无限等端口不重放 → -EAGAIN");
+    ck_u(t32_mask_get(c), 0x200u, "T32 epoll_pwait 无限等返回后掩码复原");
+
+    t32_ts32(T32_TS, 0u, 1000000000u);
+    (void)call6(c, T_NR_EPOLL_PWAIT2, (unsigned long)ep, u_ptr(T32_EPOUT),
+                4UL, u_ptr(T32_TS), u_ptr(T32_SIG), 8UL);
+    ck_ret(c, -T_EINVAL, "T32 epoll_pwait2 timespec nsec=1e9 → -EINVAL");
+    ck_u(t32_mask_get(c), 0x200u, "T32 epoll_pwait2 timespec 非法返回后掩码复原");
+
+    t32_ts32(T32_TS, 0u, 0u);
+    (void)call6(c, T_NR_EPOLL_PWAIT2, (unsigned long)ep, u_ptr(T32_EPOUT),
+                4UL, u_ptr(T32_TS), u_ptr(T32_SIG), 8UL);
+    ck_ret(c, 0, "T32 epoll_pwait2 零超时无事件 → 0");
+    ck_u(t32_mask_get(c), 0x200u, "T32 epoll_pwait2 零超时返回后掩码复原");
+
+    (void)call6(c, T_NR_EPOLL_PWAIT2, (unsigned long)ep, u_ptr(T32_EPOUT),
+                4UL, 1UL, u_ptr(T32_SIG), 8UL);
+    ck_ret(c, -T_EFAULT, "T32 epoll_pwait2 timespec 指针不可读 → -EFAULT");
+    ck_u(t32_mask_get(c), 0x200u, "T32 epoll_pwait2 timespec 读失败不动掩码");
+
+    t32_ep_wake(c, efd);
+    t32_ts32(T32_TS, 0u, 0u);
+    (void)call6(c, T_NR_EPOLL_PWAIT2, (unsigned long)ep, u_ptr(T32_EPOUT),
+                4UL, u_ptr(T32_TS), u_ptr(T32_SIG), 8UL);
+    ck_ret(c, 1, "T32 epoll_pwait2 就绪 → 1");
+    ck_u(u_get32(T32_EPOUT + 0u), T_EPOLLIN, "T32 epoll_pwait2 事件 = EPOLLIN");
+    ck(u_get64(T32_EPOUT + 4u) == T32_EP_DATA, "T32 epoll_pwait2 data 原样回填");
+    ck_u(t32_mask_get(c), 0x200u, "T32 epoll_pwait2 就绪返回后掩码复原");
+    t32_ep_drain(c, efd);
+
+    t32_ep_wake(c, efd);
+    (void)call6(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, u_ptr(T32_EPOUT),
+                4UL, 0UL, u_ptr(T32_SIG), 8UL);
+    ck_ret(c, 1, "T32 epoll_pwait 就绪 → 1");
+    ck_u(u_get32(T32_EPOUT + 0u), T_EPOLLIN, "T32 epoll_pwait 事件 = EPOLLIN");
+    ck(u_get64(T32_EPOUT + 4u) == T32_EP_DATA, "T32 epoll_pwait data 原样回填");
+    ck_u(t32_mask_get(c), 0x200u, "T32 epoll_pwait 就绪返回后掩码复原");
+    t32_ep_drain(c, efd);
+
+    t32_ts32(T32_TS, 1u, 0u);
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    g_ms = 1000u;
+    (void)call6(c, T_NR_EPOLL_PWAIT2, (unsigned long)ep, u_ptr(T32_EPOUT),
+                4UL, u_ptr(T32_TS), u_ptr(T32_SIG), 8UL);
+    ck_pending(c, "T32 epoll_pwait2 阻塞登记重放");
+    ck_u((unsigned long)g_block_calls, 1UL, "T32 epoll_pwait2 睡一个时间片");
+    ck_u(t32_mask_get(c), 0x800u, "T32 epoll_pwait2 阻塞期间临时掩码保持生效");
+    g_ms = 2100u;
+    (void)call6(c, T_NR_EPOLL_PWAIT2, (unsigned long)ep, u_ptr(T32_EPOUT),
+                4UL, u_ptr(T32_TS), u_ptr(T32_SIG), 8UL);
+    ck_ret(c, 0, "T32 epoll_pwait2 到期后重放 → 0");
+    ck_u(t32_mask_get(c), 0x200u, "T32 epoll_pwait2 到期返回后掩码复原");
+
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    g_ms = 1000u;
+    (void)call6(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, u_ptr(T32_EPOUT),
+                4UL, 100UL, u_ptr(T32_SIG), 8UL);
+    ck_pending(c, "T32 epoll_pwait 阻塞登记重放");
+    ck_u((unsigned long)g_block_calls, 1UL, "T32 epoll_pwait 睡一个时间片");
+    ck_u(t32_mask_get(c), 0x800u, "T32 epoll_pwait 阻塞期间临时掩码保持生效");
+    g_ms = 1200u;
+    (void)call6(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, u_ptr(T32_EPOUT),
+                4UL, 100UL, u_ptr(T32_SIG), 8UL);
+    ck_ret(c, 0, "T32 epoll_pwait 到期后重放 → 0");
+    ck_u(t32_mask_get(c), 0x200u, "T32 epoll_pwait 到期返回后掩码复原");
+
+    t32_ep_wake(c, efd);
+    (void)call6(c, T_NR_EPOLL_PWAIT, (unsigned long)ep,
+                u_ptr((uint32)U_SIZE - 4u), 4UL, 0UL, u_ptr(T32_SIG), 8UL);
+    ck_ret(c, -T_EFAULT, "T32 epoll_pwait 事件写回失败 → -EFAULT");
+    ck_u(t32_mask_get(c), 0x200u, "T32 epoll_pwait 写回失败返回后掩码复原");
+    t32_ep_drain(c, efd);
+
+    t32_mask_set_cur(c, 0x200u);
+    t32_sig_usr1_pending(c);
+    t32_mask_put(T32_SIG, 0u);
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    (void)call6(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, u_ptr(T32_EPOUT),
+                4UL, (unsigned long)-1, u_ptr(T32_SIG), 8UL);
+    ck_ret(c, -T_EINTR, "T32 epoll_pwait 临时解除 SIGUSR1 屏蔽 → -EINTR");
+    ck_u((unsigned long)g_block_calls, 0UL, "T32 epoll_pwait EINTR 不睡");
+    ck_u(t32_mask_get(c), 0x200u, "T32 epoll_pwait EINTR 前已复原旧掩码 0x200");
+#endif /* ARKRTOS_USE_LINUX_SELECT */
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    {
+        unsigned long mmsg = u_ptr(T32_MMSG);
+        unsigned long iov = u_ptr(T_IOV_OFF);
+        unsigned long buf = u_ptr(T32_BUF);
+        unsigned long to = u_ptr(T32_TO);
+        int32 r;
+
+        /* ---------- E. recvmmsg / recvmmsg_time64 超时与 WAITFORONE ---------- */
+        fresh(c);
+        net_reset();
+        g_ms = 1000u;
+        g_restart_rc = -1;
+        g_block_calls = 0;
+        arkrtos_current_task_id = 7;
+        (void)t32_open_sock(c);
+        t_iov_set(0u, buf, 4u);
+
+        /* a) timeout 指针不可读 -> EFAULT，且先于 fd 检查 */
+        (void)call6(c, T_NR_RECVMMSG, 99UL, mmsg, 2UL, 0UL, 1UL, 0UL);
+        ck_ret(c, -T_EFAULT, "T32 recvmmsg timeout 指针不可读 → -EFAULT");
+        ck_u((unsigned long)g_net_calls, 0UL, "T32 recvmmsg 超时读失败不发请求");
+        (void)call6(c, T_NR_RECVMMSG_TIME64, 99UL, mmsg, 2UL, 0UL, 1UL, 0UL);
+        ck_ret(c, -T_EFAULT, "T32 recvmmsg_time64 timeout 指针不可读 → -EFAULT");
+        ck_u((unsigned long)g_net_calls, 0UL, "T32 recvmmsg_time64 超时读失败不发请求");
+
+        /* b) 没有任务身份 -> ENOSYS */
+        arkrtos_current_task_id = 0;
+        (void)call6(c, T_NR_RECVMMSG, 99UL, mmsg, 2UL, 0UL, 1UL, 0UL);
+        ck_ret(c, -T_ENOSYS, "T32 recvmmsg 无任务身份 → -ENOSYS");
+        ck_u((unsigned long)g_net_calls, 0UL, "T32 recvmmsg 无任务身份不发请求");
+        arkrtos_current_task_id = 7;
+
+        /* c) timespec 非法 -> EINVAL，不发请求 */
+        net_reset();
+        t32_to32(0xFFFFFFFFu, 0u);
+        (void)call6(c, T_NR_RECVMMSG, 3UL, mmsg, 2UL, 0UL, to, 0UL);
+        ck_ret(c, -T_EINVAL, "T32 recvmmsg 负秒 → -EINVAL");
+        t32_to32(0u, 1000000000u);
+        (void)call6(c, T_NR_RECVMMSG, 3UL, mmsg, 2UL, 0UL, to, 0UL);
+        ck_ret(c, -T_EINVAL, "T32 recvmmsg nsec=1e9 → -EINVAL");
+        t32_to64(0xFFFFFFFFFFFFFFFFull, 0ull);
+        (void)call6(c, T_NR_RECVMMSG_TIME64, 3UL, mmsg, 2UL, 0UL, to, 0UL);
+        ck_ret(c, -T_EINVAL, "T32 recvmmsg_time64 负秒 → -EINVAL");
+        t32_to64(0ull, 1000000000ull);
+        (void)call6(c, T_NR_RECVMMSG_TIME64, 3UL, mmsg, 2UL, 0UL, to, 0UL);
+        ck_ret(c, -T_EINVAL, "T32 recvmmsg_time64 nsec=1e9 → -EINVAL");
+        ck_u((unsigned long)g_net_calls, 0UL, "T32 recvmmsg 超时非法不发请求");
+
+        /* d) vlen 0 / 越界：不写回超时、不发请求 */
+        net_reset();
+        t32_mmsg2(iov);
+        t32_to32(0x11111111u, 0x22222222u);
+        (void)call6(c, T_NR_RECVMMSG, 3UL, mmsg, 0UL, 0UL, to, 0UL);
+        ck_ret(c, 0, "T32 recvmmsg vlen=0 → 0");
+        ck_u(u_get32(T32_TO), 0x11111111u, "T32 recvmmsg vlen=0 不写回超时 sec");
+        ck_u(u_get32(T32_TO + 4u), 0x22222222u, "T32 recvmmsg vlen=0 不写回超时 nsec");
+        (void)call6(c, T_NR_RECVMMSG, 3UL, mmsg, 0x401UL, 0UL, to, 0UL);
+        ck_ret(c, -T_EINVAL, "T32 recvmmsg vlen=1025 → -EINVAL");
+        ck_u(u_get32(T32_TO), 0x11111111u, "T32 recvmmsg vlen 越界不写回超时 sec");
+        ck_u(u_get32(T32_TO + 4u), 0x22222222u, "T32 recvmmsg vlen 越界不写回超时 nsec");
+        ck_u((unsigned long)g_net_calls, 0UL, "T32 recvmmsg vlen 非法不发请求");
+
+        /* e) 满队列 + 非零超时：收两条，剩余超时按毫秒写回 */
+        net_reset();
+        g_ms = 1000u;
+        g_net_full = 1;
+        t32_mmsg2(iov);
+        t32_to32(1u, 0u);
+        r = sock_run(c, T_NR_RECVMMSG, 3UL, mmsg, 2UL, T_MSG_DONTWAIT, to, 0UL);
+        ck(r == 2, "T32 recvmmsg 满队列带超时收两条");
+        ck_u(u_get32(T32_MMSG + T_MMSG_OFF_LEN), 4u, "T32 recvmmsg 第一条 msg_len=4");
+        ck_u(u_get32(T32_MMSG + T_MMSG_STRIDE + T_MMSG_OFF_LEN), 4u,
+             "T32 recvmmsg 第二条 msg_len=4");
+        ck_u(u_get32(T32_TO), 1u, "T32 recvmmsg 剩余超时 sec=1");
+        ck_u(u_get32(T32_TO + 4u), 0u, "T32 recvmmsg 剩余超时 nsec=0");
+        ck_u((unsigned long)g_net_opn[ARKRTOS_NET_SUB_RECV], 2UL,
+             "T32 recvmmsg 两条各问一次 RECV");
+
+        /* f) 无超时：照常收两条 */
+        net_reset();
+        g_ms = 1000u;
+        g_net_full = 1;
+        t32_mmsg2(iov);
+        r = sock_run(c, T_NR_RECVMMSG, 3UL, mmsg, 2UL, T_MSG_DONTWAIT, 0UL, 0UL);
+        ck(r == 2, "T32 recvmmsg 无超时收两条");
+        ck_u(u_get32(T32_MMSG + T_MMSG_OFF_LEN), 4u, "T32 recvmmsg 无超时第一条 msg_len=4");
+        ck_u(u_get32(T32_MMSG + T_MMSG_STRIDE + T_MMSG_OFF_LEN), 4u,
+             "T32 recvmmsg 无超时第二条 msg_len=4");
+
+        /* g) 零超时：只收一条并写回 {0,0} */
+        net_reset();
+        g_ms = 1000u;
+        g_net_full = 1;
+        g_net_fail_after = 1;
+        t32_mmsg2(iov);
+        t32_to32(0u, 0u);
+        r = sock_run(c, T_NR_RECVMMSG, 3UL, mmsg, 2UL, T_MSG_DONTWAIT, to, 0UL);
+        ck(r == 1, "T32 recvmmsg 零超时只收一条");
+        ck_u(u_get32(T32_MMSG + T_MMSG_OFF_LEN), 4u, "T32 recvmmsg 零超时第一条 msg_len=4");
+        ck_u(u_get32(T32_MMSG + T_MMSG_STRIDE + T_MMSG_OFF_LEN), 0x5A5A5A5Au,
+             "T32 recvmmsg 零超时第二条不写 msg_len");
+        ck_u(u_get32(T32_TO), 0u, "T32 recvmmsg 零超时写回 sec=0");
+        ck_u(u_get32(T32_TO + 4u), 0u, "T32 recvmmsg 零超时写回 nsec=0");
+        g_net_fail_after = -1;
+
+        /* h) recvmmsg_time64 非零超时：16 字节写回不越界 */
+        net_reset();
+        g_ms = 1000u;
+        g_net_full = 1;
+        g_net_fail_after = 1;
+        t32_mmsg2(iov);
+        t32_to64(1ull, 500000000ull);
+        u_put32(T32_TO + 16u, 0x11223344u);
+        u_put32(T32_TO + 20u, 0x55667788u);
+        r = sock_run(c, T_NR_RECVMMSG_TIME64, 3UL, mmsg, 2UL, T_MSG_DONTWAIT, to, 0UL);
+        ck(r == 1, "T32 recvmmsg_time64 带超时第二条 EAGAIN 收手");
+        ck_u(u_get32(T32_MMSG + T_MMSG_OFF_LEN), 4u, "T32 recvmmsg_time64 第一条 msg_len=4");
+        ck_u(u_get32(T32_MMSG + T_MMSG_STRIDE + T_MMSG_OFF_LEN), 0x5A5A5A5Au,
+             "T32 recvmmsg_time64 第二条不写 msg_len");
+        ck(u_get64(T32_TO) == 1ull, "T32 recvmmsg_time64 剩余超时 sec=1");
+        ck(u_get64(T32_TO + 8u) == 500000000ull, "T32 recvmmsg_time64 剩余超时 nsec=5e8");
+        ck_u(u_get32(T32_TO + 16u), 0x11223344u, "T32 recvmmsg_time64 写回不越过 timespec");
+        ck_u(u_get32(T32_TO + 20u), 0x55667788u, "T32 recvmmsg_time64 写回不越过 timespec 尾");
+        g_net_fail_after = -1;
+
+        /* i) recvmmsg_time64 零超时 */
+        net_reset();
+        g_ms = 1000u;
+        g_net_full = 1;
+        g_net_fail_after = 1;
+        t32_mmsg2(iov);
+        t32_to64(0ull, 0ull);
+        u_put32(T32_TO + 16u, 0x11223344u);
+        u_put32(T32_TO + 20u, 0x55667788u);
+        r = sock_run(c, T_NR_RECVMMSG_TIME64, 3UL, mmsg, 2UL, T_MSG_DONTWAIT, to, 0UL);
+        ck(r == 1, "T32 recvmmsg_time64 零超时只收一条");
+        ck_u(u_get32(T32_MMSG + T_MMSG_OFF_LEN), 4u, "T32 recvmmsg_time64 零超时第一条 msg_len=4");
+        ck_u(u_get32(T32_MMSG + T_MMSG_STRIDE + T_MMSG_OFF_LEN), 0x5A5A5A5Au,
+             "T32 recvmmsg_time64 零超时第二条不写 msg_len");
+        ck(u_get64(T32_TO) == 0ull, "T32 recvmmsg_time64 零超时写回 sec=0");
+        ck(u_get64(T32_TO + 8u) == 0ull, "T32 recvmmsg_time64 零超时写回 nsec=0");
+        ck_u(u_get32(T32_TO + 16u), 0x11223344u, "T32 recvmmsg_time64 零超时写回不越过 timespec");
+        ck_u(u_get32(T32_TO + 20u), 0x55667788u, "T32 recvmmsg_time64 零超时写回不越过 timespec 尾");
+        g_net_fail_after = -1;
+
+        /* j) 亚毫秒超时向上取整：1000001ns -> 2ms */
+        net_reset();
+        g_ms = 1000u;
+        g_net_full = 1;
+        t32_mmsg2(iov);
+        t32_to32(0u, 1000001u);
+        r = sock_run(c, T_NR_RECVMMSG, 3UL, mmsg, 2UL, T_MSG_DONTWAIT, to, 0UL);
+        ck(r == 2, "T32 recvmmsg 亚毫秒超时向上取整仍收两条");
+        ck_u(u_get32(T32_TO), 0u, "T32 recvmmsg 向上取整剩余 sec=0");
+        ck_u(u_get32(T32_TO + 4u), 2000000u, "T32 recvmmsg 向上取整剩余 nsec=2e6");
+
+        /* k) 超大超时钳位到 0x7FFFFFFF ms */
+        net_reset();
+        g_ms = 1000u;
+        g_net_full = 1;
+        t32_mmsg2(iov);
+        t32_to32(2147484u, 0u);
+        r = sock_run(c, T_NR_RECVMMSG, 3UL, mmsg, 1UL, T_MSG_DONTWAIT, to, 0UL);
+        ck(r == 1, "T32 recvmmsg 超大超时钳位收一条");
+        ck_u(u_get32(T32_TO), 2147483u, "T32 recvmmsg 钳位剩余 sec=2147483");
+        ck_u(u_get32(T32_TO + 4u), 647000000u, "T32 recvmmsg 钳位剩余 nsec=647000000");
+
+        net_reset();
+        g_ms = 1000u;
+        g_net_full = 1;
+        t32_mmsg2(iov);
+        t32_to32(2147483u, 999999999u);
+        r = sock_run(c, T_NR_RECVMMSG, 3UL, mmsg, 1UL, T_MSG_DONTWAIT, to, 0UL);
+        ck(r == 1, "T32 recvmmsg 毫秒进位超限同样钳位");
+        ck_u(u_get32(T32_TO), 2147483u, "T32 recvmmsg 进位钳位剩余 sec=2147483");
+        ck_u(u_get32(T32_TO + 4u), 647000000u, "T32 recvmmsg 进位钳位剩余 nsec=647000000");
+
+        /* l) 第一条 EAGAIN：原样回 -EAGAIN，不写回超时/msg_len */
+        net_reset();
+        g_ms = 1000u;
+        g_net_rc = ARKRTOS_NET_EWOULDBLOCK;
+        g_net_full = 0;
+        g_net_bytes = 0;
+        t32_mmsg2(iov);
+        t32_to32(0x11111111u, 0x22222222u);
+        (void)call6(c, T_NR_RECVMMSG, 3UL, mmsg, 2UL, T_MSG_DONTWAIT, to, 0UL);
+        ck_ret(c, -T_EAGAIN, "T32 recvmmsg 第一条 EAGAIN → -EAGAIN");
+        ck_u(u_get32(T32_TO), 0x11111111u, "T32 recvmmsg 零条不写回超时 sec");
+        ck_u(u_get32(T32_TO + 4u), 0x22222222u, "T32 recvmmsg 零条不写回超时 nsec");
+        ck_u(u_get32(T32_MMSG + T_MMSG_OFF_LEN), 0x5A5A5A5Au,
+             "T32 recvmmsg 零条不写 msg_len");
+        g_net_rc = 0;
+
+        /* m) 流式：第二条 0 字节也计数 */
+        net_reset();
+        g_ms = 1000u;
+        g_net_rc = 0;
+        g_net_full = 0;
+        g_net_bytes = 5;
+        t32_mmsg2(iov);
+        t32_to32(1u, 0u);
+        r = sock_run(c, T_NR_RECVMMSG, 3UL, mmsg, 2UL, T_MSG_DONTWAIT, to, 0UL);
+        ck(r == 2, "T32 recvmmsg 流式：第二条 0 字节也计数");
+        ck_u(u_get32(T32_MMSG + T_MMSG_OFF_LEN), 4u, "T32 recvmmsg 流式第一条 msg_len=4");
+        ck_u(u_get32(T32_MMSG + T_MMSG_STRIDE + T_MMSG_OFF_LEN), 0u,
+             "T32 recvmmsg 流式第二条 msg_len=0");
+        ck_u(u_get32(T32_TO), 1u, "T32 recvmmsg 流式剩余超时 sec=1");
+        ck_u(u_get32(T32_TO + 4u), 0u, "T32 recvmmsg 流式剩余超时 nsec=0");
+
+        /* n) copy_to 预算：msg_len / 超时写回失败要如实 -EFAULT */
+        net_reset();
+        g_ms = 1000u;
+        g_net_full = 1;
+        t32_mmsg2(iov);
+        t32_to32(1u, 0u);
+        g_to_budget = 2;
+        (void)call6(c, T_NR_RECVMMSG, 3UL, mmsg, 1UL, T_MSG_DONTWAIT, to, 0UL);
+        g_to_budget = -1;
+        ck_ret(c, -T_EFAULT, "T32 recvmmsg 预算 2：msg_len 写不回去 → -EFAULT");
+        ck_u((unsigned long)g_net_opn[ARKRTOS_NET_SUB_RECV], 1UL,
+             "T32 recvmmsg 预算 2：请求已发出");
+        ck_u(u_get32(T32_MMSG + T_MMSG_OFF_LEN), 0x5A5A5A5Au,
+             "T32 recvmmsg 预算 2：msg_len 哨兵未动");
+
+        net_reset();
+        g_ms = 1000u;
+        g_net_full = 1;
+        t32_mmsg2(iov);
+        t32_to32(1u, 0u);
+        g_to_budget = 3;
+        (void)call6(c, T_NR_RECVMMSG, 3UL, mmsg, 1UL, T_MSG_DONTWAIT, to, 0UL);
+        g_to_budget = -1;
+        ck_ret(c, -T_EFAULT, "T32 recvmmsg 预算 3：超时写不回去 → -EFAULT");
+        ck_u(u_get32(T32_MMSG + T_MMSG_OFF_LEN), 4u,
+             "T32 recvmmsg 预算 3：第一条 msg_len=4");
+
+        net_reset();
+        g_ms = 1000u;
+        g_net_full = 1;
+        t32_mmsg2(iov);
+        t32_to32(1u, 0u);
+        g_to_budget = 5;
+        (void)call6(c, T_NR_RECVMMSG, 3UL, mmsg, 2UL, T_MSG_DONTWAIT, to, 0UL);
+        g_to_budget = -1;
+        ck_ret(c, -T_EFAULT, "T32 recvmmsg 预算 5：两条已收但超时写不回 → -EFAULT");
+        ck_u(u_get32(T32_MMSG + T_MMSG_OFF_LEN), 4u,
+             "T32 recvmmsg 预算 5：第一条 msg_len=4");
+        ck_u(u_get32(T32_MMSG + T_MMSG_STRIDE + T_MMSG_OFF_LEN), 0x5A5A5A5Au,
+             "T32 recvmmsg 预算 5：第二条 msg_len 哨兵未动");
+
+        /* o) WAITFORONE：首条阻塞重放，重放时只再试一条且不阻塞 */
+        net_reset();
+        g_ms = 1000u;
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        g_net_rc = ARKRTOS_NET_EWOULDBLOCK;
+        g_net_full = 0;
+        g_net_bytes = 0;
+        t32_mmsg2(iov);
+        t32_to32(1u, 0u);
+        (void)call6(c, T_NR_RECVMMSG, 3UL, mmsg, 2UL, T32_MSG_WAITFORONE, to, 0UL);
+        ck_pending(c, "T32 recvmmsg WAITFORONE 首条无数据 → 登记重放");
+        ck_u((unsigned long)g_block_calls, 1UL, "T32 recvmmsg WAITFORONE 睡一个时间片");
+        ck_u((unsigned long)g_net_opn[ARKRTOS_NET_SUB_RECV], 1UL,
+             "T32 recvmmsg WAITFORONE 首轮只问一次 RECV");
+        g_ms = 1900u;
+        g_net_rc = 0;
+        g_net_full = 1;
+        g_net_fail_after = 1;
+        r = sock_run(c, T_NR_RECVMMSG, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL);
+        ck(r == 1, "T32 recvmmsg WAITFORONE 重放收一条");
+        ck_u(u_get32(T32_MMSG + T_MMSG_OFF_LEN), 4u,
+             "T32 recvmmsg WAITFORONE 第一条 msg_len=4");
+        ck_u(u_get32(T32_MMSG + T_MMSG_STRIDE + T_MMSG_OFF_LEN), 0x5A5A5A5Au,
+             "T32 recvmmsg WAITFORONE 第二条不写 msg_len");
+        ck_u(u_get32(T32_TO), 0u, "T32 recvmmsg WAITFORONE 剩余超时 sec=0");
+        ck_u(u_get32(T32_TO + 4u), 100000000u,
+             "T32 recvmmsg WAITFORONE 剩余超时 nsec=1e8");
+        ck_u((unsigned long)g_net_opn[ARKRTOS_NET_SUB_RECV], 3UL,
+             "T32 recvmmsg WAITFORONE 重放第二轮不再阻塞");
+        g_net_fail_after = -1;
+
+        /* p) 超时到期后重放：只收一条，剩余超时写 0 */
+        net_reset();
+        g_ms = 1000u;
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        g_net_rc = ARKRTOS_NET_EWOULDBLOCK;
+        g_net_full = 0;
+        g_net_bytes = 0;
+        t32_mmsg2(iov);
+        t32_to32(1u, 0u);
+        (void)call6(c, T_NR_RECVMMSG, 3UL, mmsg, 2UL, 0UL, to, 0UL);
+        ck_pending(c, "T32 recvmmsg 阻塞登记重放");
+        ck_u((unsigned long)g_block_calls, 1UL, "T32 recvmmsg 阻塞睡一个时间片");
+        g_ms = 2000u;
+        g_net_rc = 0;
+        g_net_full = 1;
+        r = sock_run(c, T_NR_RECVMMSG, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL);
+        ck(r == 1, "T32 recvmmsg 超时到期后重放只收一条");
+        ck_u(u_get32(T32_MMSG + T_MMSG_OFF_LEN), 4u,
+             "T32 recvmmsg 到期重放第一条 msg_len=4");
+        ck_u(u_get32(T32_MMSG + T_MMSG_STRIDE + T_MMSG_OFF_LEN), 0x5A5A5A5Au,
+             "T32 recvmmsg 到期重放第二条不写 msg_len");
+        ck_u(u_get32(T32_TO), 0u, "T32 recvmmsg 到期写回 sec=0");
+        ck_u(u_get32(T32_TO + 4u), 0u, "T32 recvmmsg 到期写回 nsec=0");
+
+        /* q) WAITFORONE + 满队列 + 无超时：收两条 */
+        net_reset();
+        g_ms = 1000u;
+        g_net_full = 1;
+        t32_mmsg2(iov);
+        r = sock_run(c, T_NR_RECVMMSG, 3UL, mmsg, 2UL, T32_MSG_WAITFORONE, 0UL, 0UL);
+        ck(r == 2, "T32 recvmmsg WAITFORONE 无超时满队列收两条");
+        ck_u(u_get32(T32_MMSG + T_MMSG_OFF_LEN), 4u,
+             "T32 recvmmsg WAITFORONE 无超时第一条 msg_len=4");
+        ck_u(u_get32(T32_MMSG + T_MMSG_STRIDE + T_MMSG_OFF_LEN), 4u,
+             "T32 recvmmsg WAITFORONE 无超时第二条 msg_len=4");
+
+        g_net_rc = 0;
+        g_net_full = 0;
+        g_net_bytes = 0;
+        g_net_fail_after = -1;
+        g_to_budget = -1;
+        g_from_budget = -1;
+    }
+#endif /* ARKRTOS_USE_LINUX_SOCKET */
+
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 7;
+    g_ms = saved_ms;
+    (void)arkrtos_linux_abi_on_task_exit(7);
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 int main(void)
@@ -26657,6 +27588,7 @@ int main(void)
     t_t29(&c);
     t_t30(&c);
     t_t31(&c);
+    t_t32(&c);
 #endif
     t_compat_t2d(&c);
     t_flock(&c);

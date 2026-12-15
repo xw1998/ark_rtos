@@ -1115,6 +1115,8 @@ static uint32 lx_nr_norm(uint32 nr)
  * fd 是否带 FD_CLOEXEC。SCM_RIGHTS=1 / SCM_CREDENTIALS=2 只放在 SOL_SOCKET 层。 */
 #define LX_MSG_CTRUNC               (0x08u)
 #define LX_MSG_CMSG_CLOEXEC         (0x40000000u)
+/* T32：MSG_WAITFORONE = 0x10000（Linux uapi）：收到第一条后转非阻塞。 */
+#define LX_MSG_WAITFORONE           (0x10000u)
 #define LX_SCM_RIGHTS               (1)
 #define LX_SCM_CREDENTIALS          (2)
 /* Linux 的 SCM_MAX_FD=253，是单条消息最多能带的 fd 数（scm_fp_copy 的硬上限）。 */
@@ -1799,6 +1801,10 @@ typedef struct
     uint32 arg[6];
     int32  res;
     int32  aux;
+    /* T32：recvmmsg 的截止槽。armed==1 表示本次调用的截止时刻已经算过，
+     * 重放时沿用不再重算（Linux end_time 也是入口一次算好）。 */
+    uint8  rmto_armed;
+    uint32 rmto_deadline;
 } lx_sockctx_t;
 
 static lx_sockctx_t s_sockctx[ARKRTOS_TASK_MAX_NUM];
@@ -3137,6 +3143,91 @@ static void lx_ss_forget(int32 me)
     s_tw_armed[me - 1]    = 0u;
     s_tw_deadline[me - 1] = 0u;
 }
+
+/* timespec 的三种布局。为什么按调用号而不是按字长选：ARM 的
+ * clock_nanosleep 有 265（time32）与 407（time64）两个号同时存在，同一个
+ * 32 位目标机上两种都会出现（libc 新旧编译产物并存），只能按号分。 */
+#define LX_TS_NATIVE                (0u)    /* 两个 long（本目标 ABI 的自然宽度） */
+#define LX_TS_W32                   (1u)    /* 两个 int32 */
+#define LX_TS_W64                   (2u)    /* 两个 int64 */
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+/* T32：临时信号掩码与 argpack 的公共入口（pselect6 与 epoll_pwait 共用）。 */
+static int32 lx_sig_temp_arm(unsigned long umask, unsigned long setsz, int32 me)
+{
+    unsigned long long mask;
+
+    if(umask == 0ul)
+    {
+        return 0;
+    }
+    if(setsz != (unsigned long)LX_SIGSET_BYTES)
+    {
+        return -LX_EINVAL;
+    }
+    if(arkrtos_copy_from_user(&mask, (const void *)umask,
+                              (uint32)LX_SIGSET_BYTES) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    lx_ss_arm(me, (uint32)mask);
+    return 0;
+}
+
+/* 读 pselect6 第六个参数指向的 struct sigset_argpack { sigset_t *p;
+ * size_t size; }，两个字段各按目标 ABI 的指针宽度排开（ILP32 4+4，
+ * LP64 8+8）。usig==0 等价于 {p=NULL, size=0}。读失败 -EFAULT。 */
+static int32 lx_sig_argpack_read(unsigned long usig, unsigned long *p_mask,
+                                 unsigned long *p_size)
+{
+    uint32 w;
+    uint32 lo;
+    uint32 hi;
+
+    if(usig == 0ul)
+    {
+        *p_mask = 0ul;
+        *p_size = 0ul;
+        return 0;
+    }
+    w = (uint32)((LX_ABI_ILP32 == 1) ? 4u : 8u);
+    if(w == 4u)
+    {
+        if(arkrtos_copy_from_user(&lo, (const void *)usig, 4u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        *p_mask = (unsigned long)lo;
+        if(arkrtos_copy_from_user(&lo, (const void *)(usig + 4ul), 4u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        *p_size = (unsigned long)lo;
+    }
+    else
+    {
+        if(arkrtos_copy_from_user(&lo, (const void *)usig, 4u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        if(arkrtos_copy_from_user(&hi, (const void *)(usig + 4ul), 4u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        *p_mask = (hi != 0u) ? (unsigned long)0xFFFFFFFFul : (unsigned long)lo;
+        if(arkrtos_copy_from_user(&lo, (const void *)(usig + 8ul), 4u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        if(arkrtos_copy_from_user(&hi, (const void *)(usig + 12ul), 4u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        *p_size = (hi != 0u) ? (unsigned long)0xFFFFFFFFul : (unsigned long)lo;
+    }
+    return 0;
+}
+#endif /* ARKRTOS_USE_LINUX_SELECT == 1 */
 
 /* 记录锁的回收钩子（定义在 fcntl 那一节）：进程槽被重置、或这个文件的任意
  * 一个 fd 被关掉，锁都必须跟着消失 —— 留着就是「谁也拿不到、谁也没见过」的
@@ -8461,10 +8552,12 @@ static void lx_sock_ctx_clear(int32 task_id)
     {
         return;
     }
-    s_sockctx[task_id - 1].armed = 0u;
-    s_sockctx[task_id - 1].step  = 0u;
-    s_sockctx[task_id - 1].res   = 0;
-    s_sockctx[task_id - 1].aux   = 0;
+    s_sockctx[task_id - 1].armed         = 0u;
+    s_sockctx[task_id - 1].step          = 0u;
+    s_sockctx[task_id - 1].res           = 0;
+    s_sockctx[task_id - 1].aux           = 0;
+    s_sockctx[task_id - 1].rmto_armed    = 0u;
+    s_sockctx[task_id - 1].rmto_deadline = 0u;
     for(i = 0u; i < 6u; i++)
     {
         s_sockctx[task_id - 1].arg[i] = 0u;
@@ -10766,9 +10859,10 @@ static int32 lx_writev_sock(int32 me, void *p_ctx, int32 fd,
 
 static uint8 s_msg_buf[LX_MSG_BUF_MAX];
 
-/* 定义在下面的时钟段（本段的 recvmmsg 只借它读一个 timespec）。 */
+/* 定义在下面的时钟段（本段的 recvmmsg 只借它读/写一个 timespec）。 */
 static int32 lx_tspec_read(unsigned long ua, uint8 layout, long long *p_sec,
                            long long *p_nsec);
+static int32 lx_ts_write(unsigned long ua, uint8 layout, uint32 ms);
 
 /* msghdr 的两种布局。ILP32：name/namelen/iov/iovlen/control/controllen/flags
  * 顺序紧凑排开共 28 字节；LP64：namelen 与 flags 后面各带 4 字节对齐填充，
@@ -11572,8 +11666,19 @@ static int32 lx_sendmmsg(void *p_ctx)
     return sent;
 }
 
-/* recvmmsg(243) / recvmmsg_time64(417)：timeout 只接受 NULL 或零值——
- * 本层没有「等到超时就收手」的截止时刻，非零超时如实 -ENOSYS，不假装。 */
+/* recvmmsg(243) / recvmmsg_time64(417)：逐条收，带 timeout / MSG_WAITFORONE。
+ *
+ * 判序照 net/socket.c 的 __sys_recvmmsg + do_recvmmsg：
+ *   - timeout 先读先校验（-EFAULT 先于 fd 检查；负值或 nsec>=1e9 -> -EINVAL）；
+ *   - **timeout 不打断第一条阻塞 recv**：第一条仍按原 flags 进 recvmsg，没数据
+ *     就登记重放；超时只在每条收到之后判剩余（Linux 与 man BUGS 同义）；
+ *   - 截止时刻只在第一次进入时算、存在本任务槽里，重放沿用不重算；
+ *   - 零值超时 {0,0} 表示第一条到手就到期（end_time=0），不是「无超时」；
+ *   - 收到 >=1 条后把剩余超时按同一布局写回用户指针，写回失败 -EFAULT
+ *     （覆盖已收条数）；一条都没收到不写回；
+ *   - MSG_WAITFORONE(0x10000)：收到第一条后置 DONTWAIT，有后续就继续收、
+ *     没有就停；这个 flag 不再原样透传给内部 recvmsg。
+ * 本层边界（T5 沿用）：i>0 一律 may_block=0；单条 2KB 缓冲；流式 0 字节即停。 */
 static int32 lx_recvmmsg(void *p_ctx, uint32 layout)
 {
     int32  me;
@@ -11583,6 +11688,8 @@ static int32 lx_recvmmsg(void *p_ctx, uint32 layout)
     int32  got = 0;
     uint32 n;
     unsigned long to = 0ul;
+    uint8  tlay = (layout != 0u) ? (uint8)LX_TS_W64 : (uint8)LX_TS_NATIVE;
+    uint32 rem_ms = 0u;
 
     me = lx_sock_me_ok();
     if(me < 0)
@@ -11593,56 +11700,114 @@ static int32 lx_recvmmsg(void *p_ctx, uint32 layout)
     to = (unsigned long)r[4];
     if(to != 0ul)
     {
-        long long ts_sec  = 0ll;
-        long long ts_nsec = 0ll;
-        int32     trc = lx_tspec_read(to,
-                                      /* 0 = LX_TS_NATIVE，2 = LX_TS_W64（定义见时钟段） */
-                                      (layout != 0u) ? (uint8)2u : (uint8)0u,
-                                      &ts_sec, &ts_nsec);
+        if(s_sockctx[me - 1].rmto_armed == 0u)
+        {
+            long long ts_sec  = 0ll;
+            long long ts_nsec = 0ll;
+            uint32    ms;
+            int32     trc = lx_tspec_read(to, tlay, &ts_sec, &ts_nsec);
 
-        if(trc < 0)
-        {
-            return trc;
-        }
-        if((ts_sec != 0ll) || (ts_nsec != 0ll))
-        {
-            return -LX_ENOSYS;      /* 非零超时：本层不做截止时刻 */
+            if(trc < 0)
+            {
+                return trc;
+            }
+            if((ts_sec < 0ll) || (ts_nsec < 0ll) || (ts_nsec >= 1000000000LL))
+            {
+                return -LX_EINVAL;
+            }
+            if(ts_sec > 2147483LL)
+            {
+                ms = 0x7FFFFFFFu;
+            }
+            else
+            {
+                ms = ((uint32)ts_sec * 1000u) +
+                     (uint32)((ts_nsec + 999999LL) / 1000000LL);
+                if(ms > 0x7FFFFFFFu)
+                {
+                    ms = 0x7FFFFFFFu;
+                }
+            }
+            s_sockctx[me - 1].rmto_deadline = arkrtos_kernel_get_time() + ms;
+            s_sockctx[me - 1].rmto_armed    = 1u;
         }
     }
     if(r[2] == 0u)
     {
+        s_sockctx[me - 1].rmto_armed    = 0u;
+        s_sockctx[me - 1].rmto_deadline = 0u;
         return 0;
     }
     if(r[2] > 0x400u)
     {
+        s_sockctx[me - 1].rmto_armed    = 0u;
+        s_sockctx[me - 1].rmto_deadline = 0u;
         return -LX_EINVAL;
     }
     for(i = 0u; i < r[2]; i++)
     {
         unsigned long umsg = (unsigned long)r[1] + ((unsigned long)i * LX_MMSG_STRIDE);
+        uint32        fl = r[3] & ~(uint32)LX_MSG_WAITFORONE;
 
-        rc = lx_recvmsg_core(p_ctx, me, (int32)r[0], umsg, r[3],
+        if((got >= 1) && ((r[3] & (uint32)LX_MSG_WAITFORONE) != 0u))
+        {
+            fl |= (uint32)LX_MSG_DONTWAIT;
+        }
+        rc = lx_recvmsg_core(p_ctx, me, (int32)r[0], umsg, fl,
                              (i == 0u) ? 1u : 0u);
         if(rc == LX_RET_RETRY)
         {
-            return rc;
+            return rc;              /* 重放期间截止槽保持，下次沿用 */
         }
         if(rc < 0)
         {
-            return (got > 0) ? got : rc;
+            if(got == 0)
+            {
+                s_sockctx[me - 1].rmto_armed    = 0u;
+                s_sockctx[me - 1].rmto_deadline = 0u;
+                return rc;
+            }
+            break;
         }
         n = (uint32)rc;
         if(arkrtos_copy_to_user((void *)(umsg + LX_MMSG_OFF_LEN), &n, 4u) != 0)
         {
-            return (got > 0) ? got : -LX_EFAULT;
+            if(got == 0)
+            {
+                s_sockctx[me - 1].rmto_armed    = 0u;
+                s_sockctx[me - 1].rmto_deadline = 0u;
+                return -LX_EFAULT;
+            }
+            break;
         }
         got++;
+        if(to != 0ul)
+        {
+            int32 left = (int32)(s_sockctx[me - 1].rmto_deadline -
+                                 arkrtos_kernel_get_time());
+
+            if(left <= 0)
+            {
+                rem_ms = 0u;
+                break;
+            }
+            rem_ms = (uint32)left;
+        }
         /* 只有「这条没收到任何字节」才收手（流式 socket 的 EOF / 队列空）。
          * MSG_DONTWAIT 表示「不要等」，不是「只收一条」：Linux 对 DONTWAIT
          * 的 recvmmsg 仍会一直收到 vlen 或收到 EAGAIN 为止。 */
         if(rc == 0)
         {
             break;
+        }
+    }
+    s_sockctx[me - 1].rmto_armed    = 0u;
+    s_sockctx[me - 1].rmto_deadline = 0u;
+    if((to != 0ul) && (got > 0))
+    {
+        if(lx_ts_write(to, tlay, rem_ms) != 0)
+        {
+            return -LX_EFAULT;
         }
     }
     return got;
@@ -11865,13 +12030,6 @@ static int32 lx_clock_gettime(void *p_ctx, uint8 layout)
 }
 
 /* -------------------------------------------------- 睡眠（B6，nanosleep） */
-
-/* timespec 的三种布局。为什么按调用号而不是按字长选：ARM 的
- * clock_nanosleep 有 265（time32）与 407（time64）两个号同时存在，同一个
- * 32 位目标机上两种都会出现（libc 新旧编译产物并存），只能按号分。 */
-#define LX_TS_NATIVE                (0u)    /* 两个 long（本目标 ABI 的自然宽度） */
-#define LX_TS_W32                   (1u)    /* 两个 int32 */
-#define LX_TS_W64                   (2u)    /* 两个 int64 */
 
 #define LX_TIMER_ABSTIME            (1u)    /* clock_nanosleep 的 flags 位 */
 
@@ -20561,9 +20719,14 @@ static void lx_sel_forget(int32 task_id)
 *          表、非就绪位清除，返回值是就绪描述符个数；timeout=0 是纯轮询，
 *          timeout=NULL 是无限等待（本内核按时间片重放）；timeout 是相对时长
 *          且不被写回。
-*          与 Linux 不同的边界（都在文档里写死）：
+*          T32：第六个参数是 struct sigset_argpack { sigset_t *p; size_t size; }
+*          临时信号掩码。p==NULL 忽略 size 成功；非 NULL 且 size!=8 回 -EINVAL；
+*          拷贝失败回 -EFAULT；成功则以该掩码临时替换当前掩码，返回前复原
+*          （-EINTR 也先复原再返回；只有 LX_RET_RETRY 重放期间保持）。
+*          判序：本层先读/校验 argpack 并 arm，再走 nfds/timeout（见冻结文档
+*          §1.2 第 4 条；Linux 是 timespec 先于 set_user_sigmask）。
+*          其余边界（都在文档里写死）：
 *            - exceptfds 接受但永不上报（没有带外数据/异步错误队列）；
-*            - 第六个参数（每次调用临时信号掩码）回 -ENOSYS 而不是忽略；
 *            - 就绪判据按本层对象定义：管道读端有数据或写端全关、管道写端
 *              有空间或读端全关、普通文件永远就绪、stdin 可读、stdout/stderr
 *              可写；没有任何对象支撑的描述符被选中回 -EBADF；
@@ -20577,18 +20740,35 @@ static int32 lx_pselect6(void *p_ctx, uint8 layout)
     unsigned long eptr = ARKRTOS_SVC_ARG(p_ctx, 3u);
     unsigned long tptr = ARKRTOS_SVC_ARG(p_ctx, 4u);
     unsigned long sptr = ARKRTOS_SVC_ARG(p_ctx, 5u);
+    unsigned long smp = 0ul;
+    unsigned long ssz = 0ul;
     int32  me = (int32)arkrtos_current_task_id;
     uint32 cnt = 0u;
+    uint8  ss_on = 0u;
     int32  rc;
 
-    /* 第六个参数是「每次调用临时信号掩码」的指针；本层不支持，明确拒绝，
-     * 不装作忽略。 */
-    if(sptr != 0ul)
+    /* T32：第六个参数是 argpack，先读它（读失败 -EFAULT），再照
+     * set_user_sigmask 的判序校验 size 并换临时掩码。 */
+    rc = lx_sig_argpack_read(sptr, &smp, &ssz);
+    if(rc < 0)
     {
-        return -LX_ENOSYS;
+        return rc;
+    }
+    rc = lx_sig_temp_arm(smp, ssz, me);
+    if(rc < 0)
+    {
+        return rc;
+    }
+    if(smp != 0ul)
+    {
+        ss_on = 1u;
     }
     if(nfds > (uint32)LX_SEL_SETSIZE)
     {
+        if(ss_on != 0u)
+        {
+            lx_ss_restore(me);
+        }
         return -LX_EINVAL;
     }
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
@@ -20609,6 +20789,10 @@ static int32 lx_pselect6(void *p_ctx, uint8 layout)
     if(rc < 0)
     {
         lx_sel_forget(me);
+        if(ss_on != 0u)
+        {
+            lx_ss_restore(me);
+        }
         return rc;
     }
 
@@ -20616,6 +20800,10 @@ static int32 lx_pselect6(void *p_ctx, uint8 layout)
     {
         rc = lx_sel_scan(nfds, rptr, wptr, eptr, &cnt, 1u);
         lx_sel_forget(me);
+        if(ss_on != 0u)
+        {
+            lx_ss_restore(me);
+        }
         return (rc < 0) ? rc : (int32)cnt;
     }
 
@@ -20624,6 +20812,10 @@ static int32 lx_pselect6(void *p_ctx, uint8 layout)
     {
         /* 内核上下文没有可阻塞的身份：按纯轮询处理，回 0（并清空用户表）。 */
         (void)lx_sel_scan(nfds, rptr, wptr, eptr, &cnt, 1u);
+        if(ss_on != 0u)
+        {
+            lx_ss_restore(me);
+        }
         return 0;
     }
 
@@ -20637,6 +20829,10 @@ static int32 lx_pselect6(void *p_ctx, uint8 layout)
             if(rc < 0)
             {
                 lx_sel_forget(me);
+                if(ss_on != 0u)
+                {
+                    lx_ss_restore(me);
+                }
                 return rc;
             }
             if(ms == 0u)
@@ -20644,6 +20840,10 @@ static int32 lx_pselect6(void *p_ctx, uint8 layout)
                 /* select 的 timeout=0 是「纯轮询」：立即回 0，不睡。 */
                 (void)lx_sel_scan(nfds, rptr, wptr, eptr, &cnt, 1u);
                 lx_sel_forget(me);
+                if(ss_on != 0u)
+                {
+                    lx_ss_restore(me);
+                }
                 return 0;
             }
             s_sel_deadline[me - 1] = arkrtos_kernel_get_time() + ms;
@@ -20654,15 +20854,33 @@ static int32 lx_pselect6(void *p_ctx, uint8 layout)
             /* 截止时刻已过：Linux 回 0 并清空就绪集。 */
             (void)lx_sel_scan(nfds, rptr, wptr, eptr, &cnt, 1u);
             lx_sel_forget(me);
+            if(ss_on != 0u)
+            {
+                lx_ss_restore(me);
+            }
             return 0;
         }
     }
 
+    if(lx_sig_pending_unblocked() != 0u)
+    {
+        lx_sel_forget(me);
+        if(ss_on != 0u)
+        {
+            lx_ss_restore(me);
+        }
+        return -LX_EINTR;
+    }
     /* 需要睡：本内核没有在 SVC 内真睡的通路，和 futex/wait4 一样靠重放。
-     * 没有可重放端口就如实回 -EAGAIN，不假装睡过。 */
+     * 没有可重放端口就如实回 -EAGAIN，不假装睡过。临时掩码在重放期间保持
+     * armed（这一路不能 restore），重放进来时 lx_ss_arm 幂等不覆盖旧掩码。 */
     if(arkrtos_port_svc_restart(p_ctx) != 0)
     {
         lx_sel_forget(me);
+        if(ss_on != 0u)
+        {
+            lx_ss_restore(me);
+        }
         return -LX_EAGAIN;
     }
     (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
@@ -21527,7 +21745,10 @@ static int32 lx_epoll_ctl(void *p_ctx)
 }
 
 /* epoll_pwait / epoll_pwait2 的共用实体。layout 决定超时是 int32 毫秒
- * （pwait）还是 timespec（pwait2）。ET 按水平触发实现：不会漏，可能多报。 */
+ * （pwait）还是 timespec（pwait2）。ET 按水平触发实现：不会漏，可能多报。
+ * T32：sigmask/ARG5 sigsetsize 在 do_epoll_wait 之前处理（先于 epfd 检查，
+ * 照 Linux set_user_sigmask 的判序）；返回前按 armed 复原，只有 LX_RET_RETRY
+ * 的重放路径保持临时掩码。 */
 static int32 lx_epoll_wait_core(void *p_ctx, uint8 layout, uint8 use_ts)
 {
     int32  epfd = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
@@ -21535,7 +21756,8 @@ static int32 lx_epoll_wait_core(void *p_ctx, uint8 layout, uint8 use_ts)
     int32  maxev = (int32)ARKRTOS_SVC_ARG(p_ctx, 2u);
     unsigned long tmo_ptr = ARKRTOS_SVC_ARG(p_ctx, 3u);
     unsigned long sptr = ARKRTOS_SVC_ARG(p_ctx, 4u);
-    int32  idx = lx_fd_find(epfd);
+    unsigned long setsz = ARKRTOS_SVC_ARG(p_ctx, 5u);
+    int32  idx;
     int32  me = (int32)arkrtos_current_task_id;
     int32  oi;
     int32  i;
@@ -21543,32 +21765,58 @@ static int32 lx_epoll_wait_core(void *p_ctx, uint8 layout, uint8 use_ts)
     int32  rc;
     uint32 timeout = 0u;
     uint8  infinite = 1u;
+    uint8  ss_on = 0u;
 
+    rc = lx_sig_temp_arm(sptr, setsz, me);
+    if(rc < 0)
+    {
+        return rc;
+    }
+    if(sptr != 0ul)
+    {
+        ss_on = 1u;
+    }
+    idx = lx_fd_find(epfd);
     if(idx < 0)
     {
+        if(ss_on != 0u)
+        {
+            lx_ss_restore(me);
+        }
         return -LX_EBADF;
     }
     if(s_fd[idx].kind != LX_FD_EPOLL)
     {
+        if(ss_on != 0u)
+        {
+            lx_ss_restore(me);
+        }
         return -LX_EINVAL;
     }
     oi = (int32)s_fd[idx].pipe;
     if((oi < 0) || (oi >= (int32)LX_EP_MAX) || (s_ep[oi].used == 0u))
     {
+        if(ss_on != 0u)
+        {
+            lx_ss_restore(me);
+        }
         return -LX_EBADF;
     }
     if((maxev <= 0) || (maxev > (int32)LX_EP_WATCH_MAX))
     {
+        if(ss_on != 0u)
+        {
+            lx_ss_restore(me);
+        }
         return -LX_EINVAL;
     }
     if(uev == 0ul)
     {
+        if(ss_on != 0u)
+        {
+            lx_ss_restore(me);
+        }
         return -LX_EFAULT;
-    }
-    if(sptr != 0ul)
-    {
-        /* 临时信号掩码：与 pselect6 同一条口径，不假装支持。 */
-        return -LX_ENOSYS;
     }
     if(use_ts != 0u)
     {
@@ -21577,6 +21825,10 @@ static int32 lx_epoll_wait_core(void *p_ctx, uint8 layout, uint8 use_ts)
             rc = lx_sel_rel_ms(tmo_ptr, layout, &timeout);
             if(rc != 0)
             {
+                if(ss_on != 0u)
+                {
+                    lx_ss_restore(me);
+                }
                 return rc;
             }
             infinite = 0u;
@@ -21618,6 +21870,10 @@ static int32 lx_epoll_wait_core(void *p_ctx, uint8 layout, uint8 use_ts)
                                s_ep[oi].item[i].data);
         if(rc != 0)
         {
+            if(ss_on != 0u)
+            {
+                lx_ss_restore(me);
+            }
             return rc;
         }
         count++;
@@ -21625,10 +21881,18 @@ static int32 lx_epoll_wait_core(void *p_ctx, uint8 layout, uint8 use_ts)
     if(count > 0)
     {
         lx_sel_forget(me);
+        if(ss_on != 0u)
+        {
+            lx_ss_restore(me);
+        }
         return count;
     }
     if((me <= 0) || (me > (int32)ARKRTOS_TASK_MAX_NUM))
     {
+        if(ss_on != 0u)
+        {
+            lx_ss_restore(me);
+        }
         return 0;
     }
     if(infinite == 0u)
@@ -21638,6 +21902,10 @@ static int32 lx_epoll_wait_core(void *p_ctx, uint8 layout, uint8 use_ts)
         if(timeout == 0u)
         {
             lx_sel_forget(me);
+            if(ss_on != 0u)
+            {
+                lx_ss_restore(me);
+            }
             return 0;
         }
         now = arkrtos_kernel_get_time();
@@ -21649,17 +21917,29 @@ static int32 lx_epoll_wait_core(void *p_ctx, uint8 layout, uint8 use_ts)
         else if((int32)(now - s_sel_deadline[me - 1]) >= 0)
         {
             lx_sel_forget(me);
+            if(ss_on != 0u)
+            {
+                lx_ss_restore(me);
+            }
             return 0;
         }
     }
     if(lx_sig_pending_unblocked() != 0u)
     {
         lx_sel_forget(me);
+        if(ss_on != 0u)
+        {
+            lx_ss_restore(me);
+        }
         return -LX_EINTR;
     }
     if(arkrtos_port_svc_restart(p_ctx) != 0)
     {
         lx_sel_forget(me);
+        if(ss_on != 0u)
+        {
+            lx_ss_restore(me);
+        }
         return -LX_EAGAIN;
     }
     (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
