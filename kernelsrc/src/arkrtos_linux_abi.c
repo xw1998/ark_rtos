@@ -1501,6 +1501,15 @@ typedef struct
  * 于是它们落到 default 分支回 -EINVAL —— 与本开关出现之前的行为一致。 */
 #define LX_F_SETOWN                 (8u)
 #define LX_F_GETOWN                 (9u)
+/* T40：异步通知扩展（asm-generic）：结构化的主人登记与回读、自定义异步通知
+ * 信号号。同样只在 SIGIO 档定义，关档仍 default -EINVAL。 */
+#define LX_F_SETSIG                 (10u)
+#define LX_F_GETSIG                 (11u)
+#define LX_F_SETOWN_EX              (15u)
+#define LX_F_GETOWN_EX              (16u)
+#define LX_F_OWNER_TID              (0u)    /* F_OWNER_TID：本层与 PID 同存任务号 */
+#define LX_F_OWNER_PID              (1u)    /* F_OWNER_PID */
+#define LX_F_OWNER_PGRP             (2u)    /* F_OWNER_PGRP：本层没有进程组 */
 #endif
 #define LX_F_DUPFD_CLOEXEC          (1030u)
 /* T35：memfd 封印（asm-generic fcntl.h）。F_ADD_SEALS/F_GET_SEALS 是 fcntl
@@ -1629,6 +1638,11 @@ typedef struct
     uint16 fl;
     uint32 off;
     int32  owner;
+    /* T40：T_SETOWN_EX/F_GETOWN_EX 的主人类型（F_OWNER_TID/PID）与
+     * F_SETSIG 的信号号（0 = 默认 SIGIO(29)）。与 owner 同属这份 OFD，
+     * dup / fork / SCM 快照天然共享。 */
+    uint8  owner_type;
+    uint8  sigio_signo;
 } lx_ofd_t;
 
 static lx_ofd_t s_ofd[LX_OFD_MAX];
@@ -1672,6 +1686,8 @@ static int32 lx_ofd_alloc(uint16 fl, uint32 off, int32 owner)
             s_ofd[i].fl    = fl;
             s_ofd[i].off   = off;
             s_ofd[i].owner = owner;
+            s_ofd[i].owner_type  = 0u;
+            s_ofd[i].sigio_signo = 0u;
             return (int32)i;
         }
     }
@@ -1710,6 +1726,8 @@ static void lx_ofd_unref_by_idx(uint8 ofdi)
         s_ofd[ofdi].fl    = 0u;
         s_ofd[ofdi].off   = 0u;
         s_ofd[ofdi].owner = 0;
+        s_ofd[ofdi].owner_type  = 0u;
+        s_ofd[ofdi].sigio_signo = 0u;
         if(dead_id != 0u)
         {
             lx_rslk_release_ofd(dead_id);
@@ -4217,6 +4235,7 @@ static void lx_async_notify_pipe(int32 pi)
 {
     uint32 slot;
     uint32 i;
+    uint32 signo;
 
     for(slot = 0u; slot < (uint32)LX_PROC_MAX; slot++)
     {
@@ -4253,11 +4272,18 @@ static void lx_async_notify_pipe(int32 pi)
             {
                 continue;
             }
+            /* T40：信号号跟随这份 OFD 上 F_SETSIG 登记的号；0 = 默认 SIGIO(29)。
+             * 投递与 siginfo 细节必须用同一个号，不能只改一边。 */
+            signo = (uint32)lx_ofd_f(&s_proc[slot].fd[i])->sigio_signo;
+            if(signo == 0u)
+            {
+                signo = 29u;
+            }
             s_sigio_sent++;
-            (void)lx_sig_send((int32)lx_ofd_f(&s_proc[slot].fd[i])->owner, 29u, LX_SI_USER);
+            (void)lx_sig_send((int32)lx_ofd_f(&s_proc[slot].fd[i])->owner, signo, LX_SI_USER);
             /* SIGIO 的内核来源在 Linux 里是 _sigpoll：si_code 是 band，
              * si_band = POLLIN|POLLRDNORM，si_fd 是那个 fd 号。 */
-            lx_sig_detail(slot, 29u, LX_SI_POLL_IN, 0, (int32)(i + 3u));
+            lx_sig_detail(slot, signo, LX_SI_POLL_IN, 0, (int32)(i + 3u));
             /* 一个管道对象只投一次：dup 出来的副本与原 fd 共享 O_ASYNC 与
              * 主人，扫到第一个（最小的 fd 号）就够了。Linux 上 dup 共享
              * 同一个 file，fasync 也只有一份，投递同样只有一次；si_fd
@@ -7498,6 +7524,113 @@ static int32 lx_fd_owner_cmd(int32 idx, uint32 cmd, int32 who)
         who = (int32)arkrtos_current_task_id;
     }
     lx_ofd_f(&s_fd[idx])->owner = who;
+    lx_ofd_f(&s_fd[idx])->owner_type = (uint8)LX_F_OWNER_PID;
+    return 0;
+}
+
+/* T40：F_SETOWN_EX / F_GETOWN_EX。struct f_owner_ex = { int type; int pid; }，
+ * ILP32 与 LP64 都是 8 字节（按小端逐字节搬，不把宿主结构体布局带进来）。
+ * 判序：指针/拷贝 -EFAULT → type 白名单 -EINVAL → PGRP 无进程组 -EINVAL
+ * （与 F_SETOWN 负参数同一个计数）→ 负 pid -EINVAL → 存主人与类型。
+ * pid=0 清主人（type 归 F_OWNER_TID）；与 U-29 同口径不校验主人存活。 */
+static int32 lx_fd_owner_ex_cmd(int32 idx, uint32 cmd, unsigned long arg)
+{
+    uint8  buf[8];
+    uint32 typ;
+    uint32 pid;
+    int32  owner;
+    uint32 v;
+
+    if(cmd == (uint32)LX_F_GETOWN_EX)
+    {
+        owner = 0;
+        typ   = 0u;
+        if(idx >= 0)
+        {
+            owner = (int32)lx_ofd_f(&s_fd[idx])->owner;
+            if(owner != 0)
+            {
+                typ = (uint32)lx_ofd_f(&s_fd[idx])->owner_type;
+            }
+        }
+        v = typ;
+        buf[0] = (uint8)v;
+        buf[1] = (uint8)(v >> 8);
+        buf[2] = (uint8)(v >> 16);
+        buf[3] = (uint8)(v >> 24);
+        v = (uint32)owner;
+        buf[4] = (uint8)v;
+        buf[5] = (uint8)(v >> 8);
+        buf[6] = (uint8)(v >> 16);
+        buf[7] = (uint8)(v >> 24);
+        if((arg == 0ul) ||
+           (arkrtos_copy_to_user((void *)arg, buf, 8u) != 0))
+        {
+            return -LX_EFAULT;
+        }
+        return 0;
+    }
+
+    if((arg == 0ul) ||
+       (arkrtos_copy_from_user(buf, (const void *)arg, 8u) != 0))
+    {
+        return -LX_EFAULT;
+    }
+    typ = (uint32)buf[0] | ((uint32)buf[1] << 8) |
+          ((uint32)buf[2] << 16) | ((uint32)buf[3] << 24);
+    pid = (uint32)buf[4] | ((uint32)buf[5] << 8) |
+          ((uint32)buf[6] << 16) | ((uint32)buf[7] << 24);
+    if(typ > (uint32)LX_F_OWNER_PGRP)
+    {
+        return -LX_EINVAL;
+    }
+    if((idx < 0) || (typ == (uint32)LX_F_OWNER_PGRP))
+    {
+        if(typ == (uint32)LX_F_OWNER_PGRP)
+        {
+            s_sigio_pgrp_refused++;
+        }
+        return -LX_EINVAL;
+    }
+    if(((int32)pid) < 0)
+    {
+        return -LX_EINVAL;
+    }
+    if(pid == 0u)
+    {
+        lx_ofd_f(&s_fd[idx])->owner      = 0;
+        lx_ofd_f(&s_fd[idx])->owner_type = (uint8)LX_F_OWNER_TID;
+    }
+    else
+    {
+        lx_ofd_f(&s_fd[idx])->owner      = (int32)pid;
+        lx_ofd_f(&s_fd[idx])->owner_type = (uint8)typ;
+    }
+    return 0;
+}
+
+/* T40：F_SETSIG / F_GETSIG。信号号 0 = 默认 SIGIO(29)，本层信号子系统只到
+ * 31（LX_NSIG=32，明确不做实时信号 32..64），故只收 0..31，其余 -EINVAL；
+ * 同一 OFD 上 dup/fork 的副本共享这一格。控制台本体无槽：SET -EINVAL、
+ * GET 回 0（与 F_SETOWN/F_GETOWN 同口径）。 */
+static int32 lx_fd_setsig_cmd(int32 idx, uint32 cmd, unsigned long arg)
+{
+    int32 sig;
+
+    if(cmd == (uint32)LX_F_GETSIG)
+    {
+        return (idx < 0) ? 0 : (int32)lx_ofd_f(&s_fd[idx])->sigio_signo;
+    }
+    if(idx < 0)
+    {
+        return -LX_EINVAL;
+    }
+    sig = (int32)arg;
+    if((sig < 0) || (sig >= (int32)LX_NSIG))
+    {
+        return -LX_EINVAL;
+    }
+    lx_ofd_f(&s_fd[idx])->sigio_signo = (uint8)sig;
     return 0;
 }
 #endif
@@ -7632,6 +7765,12 @@ static int32 lx_fcntl(void *p_ctx)
     case LX_F_SETOWN:
     case LX_F_GETOWN:
         return lx_fd_owner_cmd(idx, cmd, (int32)arg);
+    case LX_F_SETOWN_EX:
+    case LX_F_GETOWN_EX:
+        return lx_fd_owner_ex_cmd(idx, cmd, arg);
+    case LX_F_SETSIG:
+    case LX_F_GETSIG:
+        return lx_fd_setsig_cmd(idx, cmd, arg);
 #endif
     case LX_F_GETLK:
     case LX_F_SETLK:
@@ -36025,6 +36164,13 @@ uint32 arkrtos_linux_abi_fail(uint32 idx, uint32 *p_nr, int32 *p_ret, uint32 *p_
     }
     return 1u;
 }
+
+#if (ARKRTOS_USE_LINUX_SIGIO == 1)
+uint32 arkrtos_linux_abi_sigio_pgrp_refused(void)
+{
+    return s_sigio_pgrp_refused;
+}
+#endif
 #endif /* ARKRTOS_LINUX_ABI_SYSSTAT */
 
 #if (ARKRTOS_USE_LINUX_FORK == 1)
@@ -36267,6 +36413,8 @@ void arkrtos_linux_abi_reset(void)
         s_ofd[i].fl    = 0u;
         s_ofd[i].off   = 0u;
         s_ofd[i].owner = 0;
+        s_ofd[i].owner_type  = 0u;
+        s_ofd[i].sigio_signo = 0u;
     }
     /* T24：seccomp 指令池：换镜像即全部作废。 */
     s_sec_pool_used = 0u;
