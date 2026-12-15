@@ -35181,6 +35181,284 @@ static void t_t45(t_ctx *c)
     fresh(c);
 }
 
+
+/* T46：信号处理旗标 SA_NODEFER / SA_RESETHAND。
+ * 全部经 rt_sigaction / rt_sigprocmask / kill / rt_sigreturn 入口走真实分派；
+ * 位常量显式写出（1u<<30、1u<<31、1u<<(sig-1)），不硬编码整份屏蔽字。 */
+static void t_t46(t_ctx *c)
+{
+    uint32 w[4];
+    const uint32 nod   = (1u << 30);
+    const uint32 rst   = (1u << 31);
+    const uint32 bit12 = (1u << (12u - 1u));   /* SIGUSR2 */
+    const uint32 bit10 = (1u << (10u - 1u));   /* SIGUSR1 */
+    const uint32 bit1  = (1u << (2u - 1u));    /* SIGINT */
+
+    /* 判据1：SA_NODEFER 装后读回 flags 仍含该位，其余字段不被碰 */
+    fresh(c);
+    ck(sig_install_flags(c, 12u, T_HANDLER, T_RESTORER, bit10, nod) == 0,
+       "T46 判据1: 装 SA_NODEFER");
+    (void)call(c, T_NR_RT_SIGACTION, 12UL, 0UL, u_ptr(T_OLD_OFF),
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "T46 判据1: 查询 sigaction");
+    u_get(T_OLD_OFF, w, 16u);
+    ck(w[0] == (uint32)T_HANDLER, "T46 判据1: handler 原样");
+    ck((w[1] & nod) != 0u, "T46 判据1: flags 仍含 SA_NODEFER");
+    ck(w[2] == (uint32)T_RESTORER, "T46 判据1: restorer 原样");
+    ck(w[3] == bit10, "T46 判据1: mask 原样");
+
+    /* 判据2：带 SA_NODEFER 投递一次，屏蔽字不含自身位 */
+    fresh(c);
+    u_put32(T_SET_OFF, 0u);
+    (void)call(c, T_NR_RT_SIGPROCMASK, 2UL, u_ptr(T_SET_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck(sig_install_flags(c, 12u, T_HANDLER, T_RESTORER, 0UL, nod) == 0,
+       "T46 判据2: 带 SA_NODEFER 装 SIGUSR2");
+    (void)call(c, T_NR_KILL, 7UL, 12UL, 0UL, 0UL);
+    ck_u(c->reg[T_UREG_ERA], T_HANDLER, "T46 判据2: era 指向处理函数");
+    ck_u(c->ret, 12u, "T46 判据2: a0 = 信号号");
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, 0UL, u_ptr(T_OLDMSK_OFF),
+               (unsigned long)T_SIGSET_BYTES);
+    ck((u_get32(T_OLDMSK_OFF) & bit12) == 0u,
+       "T46 判据2: 处理期间屏蔽字不含自身位");
+
+    /* 判据3：不带 SA_NODEFER 仍自动屏蔽本信号（旧行为不回归） */
+    fresh(c);
+    u_put32(T_SET_OFF, 0u);
+    (void)call(c, T_NR_RT_SIGPROCMASK, 2UL, u_ptr(T_SET_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck(sig_install_flags(c, 12u, T_HANDLER, T_RESTORER, 0UL, 0UL) == 0,
+       "T46 判据3: 装普通 handler");
+    (void)call(c, T_NR_KILL, 7UL, 12UL, 0UL, 0UL);
+    ck_u(c->reg[T_UREG_ERA], T_HANDLER, "T46 判据3: era 指向处理函数");
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, 0UL, u_ptr(T_OLDMSK_OFF),
+               (unsigned long)T_SIGSET_BYTES);
+    ck((u_get32(T_OLDMSK_OFF) & bit12) != 0u,
+       "T46 判据3: 处理期间屏蔽字含自身位");
+
+    /* 判据4：SA_NODEFER | sa_mask(SIGUSR1)：sa_mask 位照旧并入，自身位不加 */
+    fresh(c);
+    u_put32(T_SET_OFF, 0u);
+    (void)call(c, T_NR_RT_SIGPROCMASK, 2UL, u_ptr(T_SET_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck(sig_install_flags(c, 12u, T_HANDLER, T_RESTORER, bit10, nod) == 0,
+       "T46 判据4: 装 SA_NODEFER + sa_mask");
+    (void)call(c, T_NR_KILL, 7UL, 12UL, 0UL, 0UL);
+    ck_u(c->reg[T_UREG_ERA], T_HANDLER, "T46 判据4: 投递成功");
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, 0UL, u_ptr(T_OLDMSK_OFF),
+               (unsigned long)T_SIGSET_BYTES);
+    ck((u_get32(T_OLDMSK_OFF) & bit10) != 0u,
+       "T46 判据4: 屏蔽字含 sa_mask 位");
+    ck((u_get32(T_OLDMSK_OFF) & bit12) == 0u,
+       "T46 判据4: 屏蔽字不含自身位");
+    ck((u_get32(T_FSP_OFF + T_UC_OFF + T_UC_SIGMASK) & bit10) != 0u,
+       "T46 判据4: uc_sigmask 含 sa_mask 位");
+    ck((u_get32(T_FSP_OFF + T_UC_OFF + T_UC_SIGMASK) & bit12) == 0u,
+       "T46 判据4: uc_sigmask 不含自身位");
+
+    /* 判据5：SA_RESETHAND 投递一次后 handler = 0，flags/restorer/mask 原样 */
+    fresh(c);
+    u_put32(T_SET_OFF, 0u);
+    (void)call(c, T_NR_RT_SIGPROCMASK, 2UL, u_ptr(T_SET_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck(sig_install_flags(c, 12u, T_HANDLER, T_RESTORER, bit10, rst) == 0,
+       "T46 判据5: 装 SA_RESETHAND");
+    (void)call(c, T_NR_KILL, 7UL, 12UL, 0UL, 0UL);
+    ck_u(c->reg[T_UREG_ERA], T_HANDLER, "T46 判据5: 第一次仍进 handler");
+    (void)call(c, T_NR_RT_SIGACTION, 12UL, 0UL, u_ptr(T_OLD_OFF),
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "T46 判据5: 投递后查询 sigaction");
+    u_get(T_OLD_OFF, w, 16u);
+    ck(w[0] == 0u, "T46 判据5: handler 已重置为 SIG_DFL");
+    ck((w[1] & rst) != 0u, "T46 判据5: flags 仍含 SA_RESETHAND");
+    ck(w[2] == (uint32)T_RESTORER, "T46 判据5: restorer 原样");
+    ck(w[3] == bit10, "T46 判据5: mask 原样");
+
+    /* 判据6：SA_RESETHAND 第二次投递走默认动作，不再进旧 handler */
+    fresh(c);
+    u_put32(T_SET_OFF, 0u);
+    (void)call(c, T_NR_RT_SIGPROCMASK, 2UL, u_ptr(T_SET_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck(sig_install_flags(c, 12u, T_HANDLER, T_RESTORER, 0UL, rst) == 0,
+       "T46 判据6: 装 SA_RESETHAND");
+    (void)call(c, T_NR_KILL, 7UL, 12UL, 0UL, 0UL);
+    ck_u(c->reg[T_UREG_ERA], T_HANDLER, "T46 判据6: 第一次进 handler");
+    /* 单独 RESETHAND 照旧屏蔽本信号，先解屏蔽才能第二次投递 */
+    u_put32(T_SET_OFF, bit12);
+    (void)call(c, T_NR_RT_SIGPROCMASK, 1UL, u_ptr(T_SET_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "T46 判据6: 解屏蔽");
+    c->reg[T_UREG_ERA] = 0x00001234UL;
+    g_exit_calls = 0;
+    g_exit_code = -1;
+    g_exit_bysig = 0;
+    (void)call(c, T_NR_KILL, 7UL, 12UL, 0UL, 0UL);
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck(g_exit_calls == 1, "T46 判据6: 第二次投递按默认动作结束任务");
+    ck(g_exit_code == 140, "T46 判据6: 退出码 = 128 + 12");
+    ck(g_exit_bysig == 12, "T46 判据6: 记成信号死亡");
+    ck_u(c->reg[T_UREG_ERA], 0x00001234UL,
+         "T46 判据6: 第二次投递不写 era 指向旧 handler");
+
+    /* 判据7：SA_RESETHAND | SA_NODEFER：重置 + 不自动屏蔽，二次投递即默认动作 */
+    fresh(c);
+    u_put32(T_SET_OFF, 0u);
+    (void)call(c, T_NR_RT_SIGPROCMASK, 2UL, u_ptr(T_SET_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck(sig_install_flags(c, 12u, T_HANDLER, T_RESTORER, 0UL, rst | nod) == 0,
+       "T46 判据7: 装组合旗标");
+    (void)call(c, T_NR_KILL, 7UL, 12UL, 0UL, 0UL);
+    ck_u(c->reg[T_UREG_ERA], T_HANDLER, "T46 判据7: 第一次进 handler");
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, 0UL, u_ptr(T_OLDMSK_OFF),
+               (unsigned long)T_SIGSET_BYTES);
+    ck((u_get32(T_OLDMSK_OFF) & bit12) == 0u,
+       "T46 判据7: 屏蔽字不含自身位");
+    (void)call(c, T_NR_RT_SIGACTION, 12UL, 0UL, u_ptr(T_OLD_OFF),
+               (unsigned long)T_SIGSET_BYTES);
+    u_get(T_OLD_OFF, w, 16u);
+    ck(w[0] == 0u, "T46 判据7: handler 重置");
+    ck((w[1] & (rst | nod)) == (rst | nod),
+       "T46 判据7: flags 两个位都保留");
+    c->reg[T_UREG_ERA] = 0x00001234UL;
+    g_exit_calls = 0;
+    g_exit_code = -1;
+    g_exit_bysig = 0;
+    (void)call(c, T_NR_KILL, 7UL, 12UL, 0UL, 0UL);
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck(g_exit_calls == 1, "T46 判据7: 第二次投递被默认动作结束");
+    ck_u(c->reg[T_UREG_ERA], 0x00001234UL,
+         "T46 判据7: 不再进旧 handler");
+
+    /* 判据8：SA_SIGINFO 组合：三参约定不变，屏蔽/重置各自生效 */
+    fresh(c);
+    u_put32(T_SET_OFF, 0u);
+    (void)call(c, T_NR_RT_SIGPROCMASK, 2UL, u_ptr(T_SET_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck(sig_install_flags(c, 12u, T_HANDLER, T_RESTORER, 0UL,
+                         T_SA_SIGINFO | nod) == 0,
+       "T46 判据8: SA_SIGINFO | SA_NODEFER");
+    (void)call(c, T_NR_KILL, 7UL, 12UL, 0UL, 0UL);
+    ck_u(c->ret, 12u, "T46 判据8: a0 = 信号号");
+    ck_u(c->reg[T_UREG_A1], u_ptr(T_FSP_OFF + T_SI_OFF),
+         "T46 判据8: a1 = siginfo");
+    ck_u(c->reg[T_UREG_A2], u_ptr(T_FSP_OFF + T_UC_OFF),
+         "T46 判据8: a2 = ucontext");
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, 0UL, u_ptr(T_OLDMSK_OFF),
+               (unsigned long)T_SIGSET_BYTES);
+    ck((u_get32(T_OLDMSK_OFF) & bit12) == 0u,
+       "T46 判据8: SA_SIGINFO | SA_NODEFER 不含自身位");
+    (void)call(c, T_NR_RT_SIGACTION, 12UL, 0UL, u_ptr(T_OLD_OFF),
+               (unsigned long)T_SIGSET_BYTES);
+    u_get(T_OLD_OFF, w, 16u);
+    ck(w[0] == (uint32)T_HANDLER, "T46 判据8: 无 RESETHAND 时 handler 保留");
+    ck((w[1] & (T_SA_SIGINFO | nod)) == (T_SA_SIGINFO | nod),
+       "T46 判据8: flags 保留 SA_SIGINFO | SA_NODEFER");
+
+    fresh(c);
+    u_put32(T_SET_OFF, 0u);
+    (void)call(c, T_NR_RT_SIGPROCMASK, 2UL, u_ptr(T_SET_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck(sig_install_flags(c, 12u, T_HANDLER, T_RESTORER, 0UL,
+                         T_SA_SIGINFO | rst) == 0,
+       "T46 判据8: SA_SIGINFO | SA_RESETHAND");
+    (void)call(c, T_NR_KILL, 7UL, 12UL, 0UL, 0UL);
+    ck_u(c->ret, 12u, "T46 判据8: 三参派发 a0 = 信号号");
+    ck_u(c->reg[T_UREG_A1], u_ptr(T_FSP_OFF + T_SI_OFF),
+         "T46 判据8: a1 = siginfo（组合重置）");
+    ck_u(c->reg[T_UREG_A2], u_ptr(T_FSP_OFF + T_UC_OFF),
+         "T46 判据8: a2 = ucontext（组合重置）");
+    (void)call(c, T_NR_RT_SIGACTION, 12UL, 0UL, u_ptr(T_OLD_OFF),
+               (unsigned long)T_SIGSET_BYTES);
+    u_get(T_OLD_OFF, w, 16u);
+    ck(w[0] == 0u, "T46 判据8: SA_SIGINFO | SA_RESETHAND 同样重置");
+    ck((w[1] & (T_SA_SIGINFO | rst)) == (T_SA_SIGINFO | rst),
+       "T46 判据8: flags 保留两位");
+
+    /* 判据9：rt_sigreturn 恢复投递前那份屏蔽字（SA_NODEFER 不破坏恢复语义） */
+    fresh(c);
+    u_put32(T_SET_OFF, bit10);      /* 投递前屏蔽 SIGUSR1 */
+    (void)call(c, T_NR_RT_SIGPROCMASK, 2UL, u_ptr(T_SET_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck(sig_install_flags(c, 12u, T_HANDLER, T_RESTORER, bit1, nod) == 0,
+       "T46 判据9: 装 SA_NODEFER + sa_mask(SIGINT)");
+    (void)call(c, T_NR_KILL, 7UL, 12UL, 0UL, 0UL);
+    ck_u(c->reg[T_UREG_ERA], T_HANDLER, "T46 判据9: 投递成功");
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, 0UL, u_ptr(T_OLDMSK_OFF),
+               (unsigned long)T_SIGSET_BYTES);
+    ck((u_get32(T_OLDMSK_OFF) & bit10) != 0u,
+       "T46 判据9: 处理期间保留调用前屏蔽位");
+    ck((u_get32(T_OLDMSK_OFF) & bit1) != 0u,
+       "T46 判据9: 处理期间并入 sa_mask");
+    ck((u_get32(T_OLDMSK_OFF) & bit12) == 0u,
+       "T46 判据9: 处理期间不含自身位");
+    /* handler 里把整份屏蔽字改成别的值，再 rt_sigreturn 应装回快照 */
+    u_put32(T_SET_OFF, (1u << 5));
+    (void)call(c, T_NR_RT_SIGPROCMASK, 2UL, u_ptr(T_SET_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    c->reg[T_UREG_SP] = u_ptr(T_FSP_OFF);
+    (void)call(c, T_NR_RT_SIGRETURN, 0UL, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, 0UL, u_ptr(T_OLDMSK_OFF),
+               (unsigned long)T_SIGSET_BYTES);
+    ck_u(u_get32(T_OLDMSK_OFF), bit10,
+         "T46 判据9: rt_sigreturn 恢复投递前的整份屏蔽字");
+
+    /* 判据10：交付失败时 handler 不重置、pending 保留 */
+    fresh(c);
+    u_put32(T_SET_OFF, 0u);
+    (void)call(c, T_NR_RT_SIGPROCMASK, 2UL, u_ptr(T_SET_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck(sig_install_flags(c, 12u, T_HANDLER, T_RESTORER, 0UL, rst) == 0,
+       "T46 判据10: 装 SA_RESETHAND");
+    c->set_reg_fail = (int)T_UREG_SP;
+    (void)call(c, T_NR_KILL, 7UL, 12UL, 0UL, 0UL);
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_u(c->reg[T_UREG_ERA], 0u, "T46 判据10: 写 sp 失败时不进 handler");
+    /* 查询走 ERA 写回探测（不碰 SP），交付仍失败，不会提前消耗 pending */
+    (void)call(c, T_NR_RT_SIGACTION, 12UL, 0UL, u_ptr(T_OLD_OFF),
+               (unsigned long)T_SIGSET_BYTES);
+    u_get(T_OLD_OFF, w, 16u);
+    ck(w[0] == (uint32)T_HANDLER, "T46 判据10: 失败后 handler 仍原值");
+    ck((w[1] & rst) != 0u, "T46 判据10: flags 仍含 SA_RESETHAND");
+    c->set_reg_fail = -1;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_u(c->reg[T_UREG_ERA], T_HANDLER, "T46 判据10: pending 保留，下次投递成功");
+    ck_u(c->ret, 12u, "T46 判据10: 补投递 a0 = 信号号");
+
+    /* 帧铺不下（端口报不出帧长）同样不消耗一次性动作 */
+    fresh(c);
+    u_put32(T_SET_OFF, 0u);
+    (void)call(c, T_NR_RT_SIGPROCMASK, 2UL, u_ptr(T_SET_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck(sig_install_flags(c, 12u, T_HANDLER, T_RESTORER, 0UL, rst) == 0,
+       "T46 判据10: 装 SA_RESETHAND（帧铺不下）");
+    g_frame_bytes = 0u;
+    (void)call(c, T_NR_KILL, 7UL, 12UL, 0UL, 0UL);
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_u(c->reg[T_UREG_ERA], 0u, "T46 判据10: 帧铺不下时不进 handler");
+    g_frame_bytes = T_FRAME_BYTES;
+    (void)call(c, T_NR_RT_SIGACTION, 12UL, 0UL, u_ptr(T_OLD_OFF),
+               (unsigned long)T_SIGSET_BYTES);
+    u_get(T_OLD_OFF, w, 16u);
+    ck(w[0] == (uint32)T_HANDLER, "T46 判据10: 帧失败后 handler 仍原值");
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_u(c->reg[T_UREG_ERA], T_HANDLER, "T46 判据10: 帧恢复后补投递成功");
+
+    /* 边界7：SIG_IGN 带 RESETHAND 没有交付，原样忽略且不重置 */
+    fresh(c);
+    ck(sig_install_flags(c, 12u, 1UL, 0UL, 0UL, rst) == 0,
+       "T46 边界7: 装 SIG_IGN + SA_RESETHAND");
+    g_exit_calls = 0;
+    (void)call(c, T_NR_KILL, 7UL, 12UL, 0UL, 0UL);
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "T46 边界7: SIG_IGN 信号被吞掉");
+    ck(g_exit_calls == 0, "T46 边界7: 不触发默认动作");
+    (void)call(c, T_NR_RT_SIGACTION, 12UL, 0UL, u_ptr(T_OLD_OFF),
+               (unsigned long)T_SIGSET_BYTES);
+    u_get(T_OLD_OFF, w, 16u);
+    ck(w[0] == 1u, "T46 边界7: handler 仍是 SIG_IGN");
+    fresh(c);
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 int main(void)
@@ -35261,6 +35539,7 @@ int main(void)
     t_t43(&c);
     t_t44(&c);
     t_t45(&c);
+    t_t46(&c);
 #endif
     t_compat_t2d(&c);
     t_flock(&c);

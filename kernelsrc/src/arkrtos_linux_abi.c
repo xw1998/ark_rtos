@@ -1412,11 +1412,14 @@ static uint32 lx_nr_norm(uint32 nr)
                                      LX_SIGINFO_BYTES + LX_UCONTEXT_BYTES + \
                                      LX_SIGFRAME_MAX_WORDS * 8u)
 
-/* rt_sigaction 认的 sa_flags 位（asm-generic）。本层只看 SA_SIGINFO：
- * 有它 handler 收三个参数，没有就只有信号号。其余位（SA_RESTART /
- * SA_NODEFER / SA_RESETHAND / SA_ONSTACK）照原样记下不实现，写进已知限制。 */
+/* rt_sigaction 认的 sa_flags 位（asm-generic）：SA_SIGINFO（handler 收三个参数）、
+ * SA_ONSTACK（帧铺备用栈）、SA_NODEFER（handler 期间不自动屏蔽本信号）、
+ * SA_RESETHAND（投递成功后 handler 重置为 SIG_DFL，flags 位保留）。其余位
+ * （SA_RESTART 等）照原样记下不实现，写进已知限制。 */
 #define LX_SA_SIGINFO               (0x4UL)
 #define LX_SA_ONSTACK               (1UL << 27)  /* 0x08000000，写成移位以避让「硬编码地址」字面量门禁 */
+#define LX_SA_NODEFER               (1UL << 30)  /* T46：handler 期间不自动屏蔽本信号 */
+#define LX_SA_RESETHAND             (1UL << 31)  /* T46：投递成功后 handler 重置为 SIG_DFL（flags 位保留） */
 
 /* sigaltstack(132) 的两个状态位与最小栈长（asm-generic 的 MINSIGSTKSZ）。
  * `SS_AUTODISARM`(0x80000000) 本层不实现：带它按「不认识的位」回 -EINVAL，
@@ -8375,10 +8378,9 @@ static int32 lx_fcntl(void *p_ctx)
  * rt_sigreturn，内核把帧里的 era/sp/ra/tp/a0 与屏蔽字原样装回去。没有
  * restorer 就不投递（装处理函数时直接 -EINVAL）——不假装能回到被打断处。
  *
- * 明确不做：实时信号（32..64）、跨任务投递、信号处理期间的自动重入保护
- * 之外的语义（SA_NODEFER 只按字面记 flags，不实现）、作业控制（SIGSTOP
- * 一类默认动作是挂起，这里按忽略处理并单独计数）、SIGPIPE 的默认动作
- * （管道写已经直接回 -EPIPE，不发信号）。
+ * 明确不做：实时信号（32..64）、跨任务投递、SA_RESTART 等其余旗标语义、
+ * 作业控制（SIGSTOP 一类默认动作是挂起，这里按忽略处理并单独计数）、
+ * SIGPIPE 的默认动作（管道写已经直接回 -EPIPE，不发信号）。
  */
 
 static uint32 lx_sig_bit(uint32 sig)
@@ -9093,8 +9095,12 @@ static void lx_sig_fill_info(uint32 sig)
 static void lx_sig_fill_uc(void *p_ctx, uint32 sig, const lx_sigaction_t *sa)
 {
     uint8 *base = (uint8 *)s_sigframe + LX_SHDR_UC;
-    uint32 mask = s_sig_blocked | lx_sig_bit(sig) |
-                  (uint32)(sa->mask & 0x7FFFFFFFUL);
+    uint32 mask = s_sig_blocked | (uint32)(sa->mask & 0x7FFFFFFFUL);
+
+    if((sa->flags & LX_SA_NODEFER) == 0UL)
+    {
+        mask |= lx_sig_bit(sig);    /* T46：SA_NODEFER 的 uc_sigmask 不含自身位 */
+    }
     uint32 stk_fl;
     unsigned long stk_sp;
     unsigned long stk_sz;
@@ -9264,7 +9270,11 @@ static uint32 lx_sig_install(void *p_ctx, uint32 sig, lx_sigaction_t *sa,
 {
     uint32 saved_blocked = s_sig_blocked;
 
-    s_sig_blocked |= lx_sig_bit(sig) | (uint32)(sa->mask & 0x7FFFFFFFUL);
+    if((sa->flags & LX_SA_NODEFER) == 0UL)
+    {
+        s_sig_blocked |= lx_sig_bit(sig);   /* T46：SA_NODEFER 不自动屏蔽本信号 */
+    }
+    s_sig_blocked |= (uint32)(sa->mask & 0x7FFFFFFFUL);
     s_sig_blocked &= ~(lx_sig_bit((uint32)LX_SIGKILL) |
                        lx_sig_bit((uint32)LX_SIGSTOP));
 
@@ -9286,6 +9296,10 @@ static uint32 lx_sig_install(void *p_ctx, uint32 sig, lx_sigaction_t *sa,
         return 1u;
     }
 
+    if((sa->flags & LX_SA_RESETHAND) != 0UL)
+    {
+        s_sig[sig].handler = LX_SIG_DFL;    /* T46：一次性动作，flags 位保留 */
+    }
     ARKRTOS_SVC_RET(p_ctx, (uint32)sig);    /* handler 的第一个参数是信号号 */
     s_sig_delivered++;
     return 0u;
