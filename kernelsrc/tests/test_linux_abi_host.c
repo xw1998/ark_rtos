@@ -483,6 +483,14 @@ int main(void)
 /* T41：fcntl 文件租约（asm-generic）。 */
 #define T_F_SETLEASE        (1024u)
 #define T_F_GETLEASE        (1025u)
+/* T42：fcntl 管道容量与写寿命提示（asm-generic）。 */
+#define T_F_NOTIFY          (1026u)
+#define T_F_SETPIPE_SZ      (1031u)
+#define T_F_GETPIPE_SZ      (1032u)
+#define T_F_GET_RW_HINT     (1035u)
+#define T_F_SET_RW_HINT     (1036u)
+#define T_F_GET_FILE_RW_HINT (1037u)
+#define T_F_SET_FILE_RW_HINT (1038u)
 #define T_FD_CLOEXEC        (1u)
 /* ioctl 的四条 cmd（另写一份）。 */
 #define T_FIOCLEX           (0x5451u)
@@ -31290,8 +31298,8 @@ static void t_t35(t_ctx *c)
 
     (void)call(c, T_NR_FCNTL, 7UL, (unsigned long)T35_F_GET_SEALS, 0UL, 0UL);
     ck_ret(c, -T_EBADF, "T35 判据3: F_GET_SEALS 坏 fd -> -EBADF");
-    (void)call(c, T_NR_FCNTL, (unsigned long)fd, 1035UL, 0UL, 0UL);
-    ck_ret(c, -T_EINVAL, "T35 判据3: 未知 fcntl cmd 1035 -> -EINVAL");
+    (void)call(c, T_NR_FCNTL, (unsigned long)fd, 9999UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T35 判据3: 未知 fcntl cmd 9999 -> -EINVAL");
     (void)call(c, T_NR_FCNTL, 7UL, (unsigned long)T35_F_ADD_SEALS, 0UL, 0UL);
     ck_ret(c, -T_EBADF, "T35 判据4: F_ADD_SEALS 坏 fd -> -EBADF");
 
@@ -33548,6 +33556,424 @@ static void t_t41(t_ctx *c)
     arkrtos_current_task_id = 7;
 }
 
+/* 分组 7d：T42 fcntl 管道容量与写寿命提示
+ * （F_GETPIPE_SZ / F_SETPIPE_SZ / F_GET_RW_HINT / F_SET_RW_HINT）
+ * 对应冻结判据 docs/Linux二进制100%兼容-T42-fcntl管道容量与写寿命提示-选型与判据.md
+ * §2.1（正向判据 10 条）与 §2.2（反假绿 12 条）。 */
+static void t42_set_hint(t_ctx *c, unsigned long fd, unsigned long long v)
+{
+    u_put64(T_DATA_OFF, v);
+    (void)fcntl_call(c, fd, T_F_SET_RW_HINT, u_ptr(T_DATA_OFF));
+}
+
+static unsigned long long t42_get_hint(t_ctx *c, unsigned long fd)
+{
+    uint32 i;
+
+    for(i = 0u; i < 8u; i++)
+    {
+        g_user[T_DATA_OFF + i] = 0xAAu;
+    }
+    (void)fcntl_call(c, fd, T_F_GET_RW_HINT, u_ptr(T_DATA_OFF));
+    return u_get64(T_DATA_OFF);
+}
+
+static void t_t42(t_ctx *c)
+{
+    int32 fds[2];
+    int32 fds2[2];
+    int32 fd;
+    int32 fd2;
+    uint32 i;
+    char  path[64];
+    unsigned long long v;
+
+    /* ============ 1. F_GETPIPE_SZ：只认管道 fd（判据 1） ============ */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_mode = 0u;
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T42 判据1: pipe2");
+    u_get(T_DATA_OFF, fds, 8u);
+    (void)fcntl_call(c, (unsigned long)fds[0], T_F_GETPIPE_SZ, 0UL);
+    ck_ret(c, 256, "T42 判据1: 管道读端 F_GETPIPE_SZ -> 256");
+    (void)fcntl_call(c, (unsigned long)fds[1], T_F_GETPIPE_SZ, 0UL);
+    ck_ret(c, 256, "T42 判据1: 管道写端 F_GETPIPE_SZ -> 256");
+    (void)fcntl_call(c, 999UL, T_F_GETPIPE_SZ, 0UL);
+    ck_ret(c, -T_EBADF, "T42 判据1: 坏 fd F_GETPIPE_SZ -> -EBADF");
+    (void)fcntl_call(c, 999UL, T_F_SETPIPE_SZ, 256UL);
+    ck_ret(c, -T_EBADF, "T42 判据1: 坏 fd F_SETPIPE_SZ -> -EBADF");
+
+    /* 控制台本体 fd0 */
+    (void)fcntl_call(c, 0UL, T_F_GETPIPE_SZ, 0UL);
+    ck_ret(c, -T_EBADF, "T42 判据1: 控制台 fd0 F_GETPIPE_SZ -> -EBADF");
+
+    /* 普通文件 */
+    fd = open_as(c, 7, "/t42ps.txt", 4096u);
+    ck_u((unsigned long)(uint32)fd, 5u, "T42 判据1: 普通文件 open -> fd 5");
+    (void)fcntl_call(c, (unsigned long)fd, T_F_GETPIPE_SZ, 0UL);
+    ck_ret(c, -T_EBADF, "T42 判据1: 普通文件 F_GETPIPE_SZ -> -EBADF");
+    (void)fcntl_call(c, (unsigned long)fd, T_F_SETPIPE_SZ, 256UL);
+    ck_ret(c, -T_EBADF, "T42 判据1: 普通文件 F_SETPIPE_SZ -> -EBADF");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fd, 0UL, 0UL, 0UL);
+
+    /* 目录 */
+    g_stat_mode = ARKRTOS_VFS_S_IFDIR;
+    fd = open_as(c, 7, "/t42pd", 4096u);
+    ck_u((unsigned long)(uint32)fd, 5u, "T42 判据1: 目录 open -> fd 5");
+    (void)fcntl_call(c, (unsigned long)fd, T_F_GETPIPE_SZ, 0UL);
+    ck_ret(c, -T_EBADF, "T42 判据1: 目录 F_GETPIPE_SZ -> -EBADF");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fd, 0UL, 0UL, 0UL);
+    g_stat_mode = 0u;
+
+    /* memfd */
+    u_put_str(T_PATH_OFF, "t42pm");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 5, "T42 判据1: memfd_create -> fd 5");
+    (void)fcntl_call(c, 5UL, T_F_GETPIPE_SZ, 0UL);
+    ck_ret(c, -T_EBADF, "T42 判据1: memfd F_GETPIPE_SZ -> -EBADF");
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_mode = 0u;
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T42 判据1: socketpair");
+    u_get(T_DATA_OFF, fds, 8u);
+    (void)fcntl_call(c, (unsigned long)fds[0], T_F_GETPIPE_SZ, 0UL);
+    ck_ret(c, -T_EBADF, "T42 判据1: socketpair 端点 F_GETPIPE_SZ -> -EBADF");
+    (void)fcntl_call(c, (unsigned long)fds[0], T_F_SETPIPE_SZ, 256UL);
+    ck_ret(c, -T_EBADF, "T42 判据1: socketpair 端点 F_SETPIPE_SZ -> -EBADF");
+
+    /* ============ 2. F_SETPIPE_SZ：截断/上限/容量不变（判据 2） ============ */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_mode = 0u;
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T42 判据2: pipe2");
+    u_get(T_DATA_OFF, fds, 8u);
+    (void)fcntl_call(c, (unsigned long)fds[0], T_F_SETPIPE_SZ, 0UL);
+    ck_ret(c, 256, "T42 判据2: SETPIPE_SZ(0) -> 256");
+    (void)fcntl_call(c, (unsigned long)fds[0], T_F_SETPIPE_SZ, 1UL);
+    ck_ret(c, 256, "T42 判据2: SETPIPE_SZ(1) -> 256");
+    (void)fcntl_call(c, (unsigned long)fds[1], T_F_SETPIPE_SZ, 256UL);
+    ck_ret(c, 256, "T42 判据2: SETPIPE_SZ(256) -> 256");
+    (void)fcntl_call(c, (unsigned long)fds[0], T_F_SETPIPE_SZ, 257UL);
+    ck_ret(c, -T_EPERM, "T42 判据2: SETPIPE_SZ(257) -> -EPERM");
+    (void)fcntl_call(c, (unsigned long)fds[0], T_F_SETPIPE_SZ, 65536UL);
+    ck_ret(c, -T_EPERM, "T42 判据2: SETPIPE_SZ(65536) -> -EPERM");
+    (void)fcntl_call(c, (unsigned long)fds[0], T_F_SETPIPE_SZ, 1048576UL);
+    ck_ret(c, -T_EPERM, "T42 判据2: SETPIPE_SZ(1048576) -> -EPERM");
+    /* 32 位截断：宿主字宽 4 字节（本文件 main 首条断言），0x100000000
+     * 在机器字里已经截成 0；内核侧同样按 32 位无符号取，回 256 而非 -EPERM。 */
+    (void)fcntl_call(c, (unsigned long)fds[0], T_F_SETPIPE_SZ, 0UL);
+    ck_ret(c, 256, "T42 判据2: SETPIPE_SZ(0x100000000 截成 0) -> 256");
+    (void)fcntl_call(c, (unsigned long)fds[0], T_F_SETPIPE_SZ, 0x7FFFFFFFUL);
+    ck_ret(c, -T_EPERM, "T42 判据2: SETPIPE_SZ(0x7FFFFFFF) -> -EPERM");
+    (void)fcntl_call(c, (unsigned long)fds[0], T_F_GETPIPE_SZ, 0UL);
+    ck_ret(c, 256, "T42 判据2: 被拒后容量仍 256");
+
+    /* 被拒之后管道读写仍按 256 字节容量工作 */
+    memset(&g_user[T_DATA_OFF], 'x', 256u);
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T_DATA_OFF), 256UL, 0UL);
+    ck_ret(c, 256, "T42 判据2: 被拒后写端一次写满 256 字节");
+    (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T_DATA_OFF), 256UL, 0UL);
+    ck_ret(c, 256, "T42 判据2: 读端读回 256 字节");
+
+    /* ============ 3. 写寿命提示：默认 0 / 值域 / NULL / 坏 fd（判据 3、4） ============ */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_mode = 0u;
+    fd = open_as(c, 7, "/t42h.txt", 4096u);
+    ck_u((unsigned long)(uint32)fd, 3u, "T42 判据3: open /t42h.txt -> fd 3");
+    for(i = 0u; i < 8u; i++)
+    {
+        g_user[T_DATA_OFF + i] = 0xAAu;
+    }
+    (void)fcntl_call(c, 3UL, T_F_GET_RW_HINT, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T42 判据3: 默认 F_GET_RW_HINT -> 0");
+    ck_u((unsigned long)u_get64(T_DATA_OFF), 0u, "T42 判据3: 8 字节写回全 0（不是只写 4 字节）");
+    for(i = 0u; i < 8u; i++)
+    {
+        ck_u(u_get8(T_DATA_OFF + i), 0u, "T42 判据3: 写回 8 字节逐字节为 0");
+    }
+    for(i = 0u; i <= 5u; i++)
+    {
+        t42_set_hint(c, 3UL, (unsigned long long)i);
+        ck_ret(c, 0, "T42 判据4: SET_RW_HINT 0..5 成功");
+        v = t42_get_hint(c, 3UL);
+        ck_ret(c, 0, "T42 判据4: GET_RW_HINT 回读成功");
+        ck_u((unsigned long)v, (unsigned long)i, "T42 判据4: 回读值 == 写入值");
+    }
+    t42_set_hint(c, 3UL, 6ULL);
+    ck_ret(c, -T_EINVAL, "T42 判据4: SET_RW_HINT(6) -> -EINVAL");
+    v = t42_get_hint(c, 3UL);
+    ck_u((unsigned long)v, 5u, "T42 判据4: 6 被拒后旧值 5 不变");
+    t42_set_hint(c, 3UL, 0xFFFFFFFFFFFFFFFEULL);
+    ck_ret(c, -T_EINVAL, "T42 判据4: SET_RW_HINT(0xFFFFFFFFFFFFFFFE) -> -EINVAL");
+    v = t42_get_hint(c, 3UL);
+    ck_u((unsigned long)v, 5u, "T42 判据4: 大值被拒后旧值 5 不变");
+    /* NULL 指针 */
+    (void)fcntl_call(c, 3UL, T_F_SET_RW_HINT, 0UL);
+    ck_ret(c, -T_EFAULT, "T42 判据4: SET_RW_HINT(NULL) -> -EFAULT");
+    (void)fcntl_call(c, 3UL, T_F_GET_RW_HINT, 0UL);
+    ck_ret(c, -T_EFAULT, "T42 判据4: GET_RW_HINT(NULL) -> -EFAULT");
+    v = t42_get_hint(c, 3UL);
+    ck_u((unsigned long)v, 5u, "T42 判据4: NULL 被拒后旧值仍在");
+    /* 坏 fd 优先于坏指针 */
+    (void)fcntl_call(c, 999UL, T_F_SET_RW_HINT, 0UL);
+    ck_ret(c, -T_EBADF, "T42 判据4: 坏 fd + NULL SET -> -EBADF（坏 fd 优先）");
+    (void)fcntl_call(c, 999UL, T_F_GET_RW_HINT, 0UL);
+    ck_ret(c, -T_EBADF, "T42 判据4: 坏 fd + NULL GET -> -EBADF（坏 fd 优先）");
+    (void)fcntl_call(c, 999UL, T_F_GET_RW_HINT, u_ptr(T_DATA_OFF));
+    ck_ret(c, -T_EBADF, "T42 判据4: 坏 fd + 好指针 GET -> -EBADF");
+
+    /* ============ 4. 普通文件 inode 语义（判据 5） ============ */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_mode = 0u;
+    fd = open_as(c, 7, "/t42i.txt", 4096u);
+    ck_u((unsigned long)(uint32)fd, 3u, "T42 判据5: 第一次 open /t42i.txt -> fd 3");
+    t42_set_hint(c, 3UL, 4ULL);
+    ck_ret(c, 0, "T42 判据5: fd3 SET_RW_HINT(4) -> 0");
+    fd2 = open_as(c, 7, "/t42i.txt", 4096u);
+    ck_u((unsigned long)(uint32)fd2, 4u, "T42 判据5: 同路径第二次 open -> fd 4");
+    v = t42_get_hint(c, 4UL);
+    ck_u((unsigned long)v, 4u, "T42 判据5: 同路径两次 open 共享提示");
+    t42_set_hint(c, 4UL, 2ULL);
+    ck_ret(c, 0, "T42 判据5: fd4 SET_RW_HINT(2) -> 0");
+    v = t42_get_hint(c, 3UL);
+    ck_u((unsigned long)v, 2u, "T42 判据5: 另一 fd 同步看到新值");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T42 判据5: close fd3");
+    (void)call(c, T_NR_CLOSE, 4UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T42 判据5: close fd4");
+    fd = open_as(c, 7, "/t42i.txt", 4096u);
+    ck_u((unsigned long)(uint32)fd, 3u, "T42 判据5: 重开同路径 -> fd 3");
+    v = t42_get_hint(c, 3UL);
+    ck_u((unsigned long)v, 2u, "T42 判据5: close 后重开仍保留提示 2");
+    fd2 = open_as(c, 7, "/t42i2.txt", 4096u);
+    ck_u((unsigned long)(uint32)fd2, 4u, "T42 判据5: 不同路径 open -> fd 4");
+    v = t42_get_hint(c, 4UL);
+    ck_u((unsigned long)v, 0u, "T42 判据5: 不同路径默认 0 互不影响");
+    t42_set_hint(c, 4UL, 3ULL);
+    ck_ret(c, 0, "T42 判据5: 不同路径 SET_RW_HINT(3) -> 0");
+    v = t42_get_hint(c, 3UL);
+    ck_u((unsigned long)v, 2u, "T42 判据5: 旧路径提示不受影响");
+
+    /* ============ 5. 管道两端共享 / 另一条独立 / 新建默认 0（判据 6） ============ */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_mode = 0u;
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T42 判据6: pipe2 第一条");
+    u_get(T_DATA_OFF, fds, 8u);
+    t42_set_hint(c, (unsigned long)fds[1], 3ULL);
+    ck_ret(c, 0, "T42 判据6: 写端 SET_RW_HINT(3) -> 0");
+    v = t42_get_hint(c, (unsigned long)fds[0]);
+    ck_u((unsigned long)v, 3u, "T42 判据6: 读端 GET 可见写端提示");
+    t42_set_hint(c, (unsigned long)fds[0], 1ULL);
+    ck_ret(c, 0, "T42 判据6: 读端 SET_RW_HINT(1) -> 0");
+    v = t42_get_hint(c, (unsigned long)fds[1]);
+    ck_u((unsigned long)v, 1u, "T42 判据6: 写端 GET 可见读端提示");
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T42 判据6: pipe2 第二条");
+    u_get(T_DATA_OFF, fds2, 8u);
+    v = t42_get_hint(c, (unsigned long)fds2[0]);
+    ck_u((unsigned long)v, 0u, "T42 判据6: 另一条管道默认 0 互不影响");
+    t42_set_hint(c, (unsigned long)fds2[1], 5ULL);
+    ck_ret(c, 0, "T42 判据6: 第二管道 SET_RW_HINT(5) -> 0");
+    v = t42_get_hint(c, (unsigned long)fds[0]);
+    ck_u((unsigned long)v, 1u, "T42 判据6: 第一管道提示不受影响");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[1], 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds2[0], 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds2[1], 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T42 判据6: 关闭后重建管道");
+    u_get(T_DATA_OFF, fds, 8u);
+    v = t42_get_hint(c, (unsigned long)fds[0]);
+    ck_u((unsigned long)v, 0u, "T42 判据6: 新建管道默认 0");
+
+    /* ============ 6. 控制台本体与 dup 别名共享（判据 7） ============ */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_mode = 0u;
+    v = t42_get_hint(c, 0UL);
+    ck_ret(c, 0, "T42 判据7: 控制台 fd0 GET 默认 0");
+    ck_u((unsigned long)v, 0u, "T42 判据7: 控制台默认值 0");
+    t42_set_hint(c, 0UL, 3ULL);
+    ck_ret(c, 0, "T42 判据7: 控制台 fd0 SET_RW_HINT(3) -> 0");
+    v = t42_get_hint(c, 0UL);
+    ck_u((unsigned long)v, 3u, "T42 判据7: 控制台 fd0 回读 3");
+    (void)call(c, T_NR_DUP, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 3, "T42 判据7: dup(0) -> fd 3");
+    v = t42_get_hint(c, 3UL);
+    ck_u((unsigned long)v, 3u, "T42 判据7: dup 别名与控制台本体共享提示");
+    t42_set_hint(c, 3UL, 1ULL);
+    ck_ret(c, 0, "T42 判据7: 别名 SET_RW_HINT(1) -> 0");
+    v = t42_get_hint(c, 0UL);
+    ck_u((unsigned long)v, 1u, "T42 判据7: 改别名后本体看到 1");
+
+    /* ============ 7. 对象类 fd：memfd 与 socketpair（判据 8） ============ */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_mode = 0u;
+    u_put_str(T_PATH_OFF, "t42m1");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 3, "T42 判据8: memfd_create -> fd 3");
+    v = t42_get_hint(c, 3UL);
+    ck_u((unsigned long)v, 0u, "T42 判据8: memfd 默认 0");
+    t42_set_hint(c, 3UL, 4ULL);
+    ck_ret(c, 0, "T42 判据8: memfd fd3 SET_RW_HINT(4) -> 0");
+    (void)call(c, T_NR_DUP, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 4, "T42 判据8: dup(memfd) -> fd 4");
+    v = t42_get_hint(c, 4UL);
+    ck_u((unsigned long)v, 4u, "T42 判据8: memfd dup 后共享提示");
+    t42_set_hint(c, 4UL, 2ULL);
+    ck_ret(c, 0, "T42 判据8: memfd dup fd SET_RW_HINT(2) -> 0");
+    v = t42_get_hint(c, 3UL);
+    ck_u((unsigned long)v, 2u, "T42 判据8: 原 memfd fd 同步看到 2");
+    u_put_str(T_PATH_OFF, "t42m2");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 5, "T42 判据8: 第二个 memfd -> fd 5");
+    v = t42_get_hint(c, 5UL);
+    ck_u((unsigned long)v, 0u, "T42 判据8: 两个 memfd 互不影响（新对象 0）");
+    t42_set_hint(c, 5UL, 1ULL);
+    ck_ret(c, 0, "T42 判据8: 第二 memfd SET_RW_HINT(1) -> 0");
+    v = t42_get_hint(c, 3UL);
+    ck_u((unsigned long)v, 2u, "T42 判据8: 第一 memfd 仍为 2");
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_mode = 0u;
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T42 判据8: socketpair");
+    u_get(T_DATA_OFF, fds, 8u);
+    v = t42_get_hint(c, (unsigned long)fds[0]);
+    ck_u((unsigned long)v, 0u, "T42 判据8: socketpair 端点默认 0");
+    t42_set_hint(c, (unsigned long)fds[0], 4ULL);
+    ck_ret(c, 0, "T42 判据8: 端点 A SET_RW_HINT(4) -> 0");
+    v = t42_get_hint(c, (unsigned long)fds[1]);
+    ck_u((unsigned long)v, 0u, "T42 判据8: socketpair 两端独立（B 仍 0）");
+    t42_set_hint(c, (unsigned long)fds[1], 1ULL);
+    ck_ret(c, 0, "T42 判据8: 端点 B SET_RW_HINT(1) -> 0");
+    v = t42_get_hint(c, (unsigned long)fds[0]);
+    ck_u((unsigned long)v, 4u, "T42 判据8: 设 B 后 A 仍 4");
+    (void)call(c, T_NR_DUP, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+    ck_ret(c, 5, "T42 判据8: dup(A) -> fd 5");
+    v = t42_get_hint(c, 5UL);
+    ck_u((unsigned long)v, 4u, "T42 判据8: 同端 dup 共享提示");
+    t42_set_hint(c, 5UL, 2ULL);
+    ck_ret(c, 0, "T42 判据8: dup 后 SET_RW_HINT(2) -> 0");
+    v = t42_get_hint(c, (unsigned long)fds[0]);
+    ck_u((unsigned long)v, 2u, "T42 判据8: 原端看到 dup 改后的 2");
+
+    /* ============ 8. 路径表容量 8 / 满 -ENOSPC / reset 清空（判据 9） ============ */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_mode = 0u;
+    for(i = 0u; i < 8u; i++)
+    {
+        snprintf(path, sizeof(path), "/t42p%u.txt", (unsigned int)i);
+        fd = open_as(c, 7, path, 4096u);
+        ck_u((unsigned long)(uint32)fd, 3u, "T42 判据9: 第 i 个路径 open 复用 fd 3");
+        t42_set_hint(c, 3UL, (unsigned long long)(i % 6u));
+        ck_ret(c, 0, "T42 判据9: 8 个不同路径各设一条提示成功");
+        (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T42 判据9: 关 fd3 再开下一个路径");
+    }
+    fd = open_as(c, 7, "/t42p8.txt", 4096u);
+    ck_u((unsigned long)(uint32)fd, 3u, "T42 判据9: 第 9 个路径 open -> fd 3");
+    t42_set_hint(c, 3UL, 1ULL);
+    ck_ret(c, -T_ENOSPC, "T42 判据9: 表满第 9 条路径 SET -> -ENOSPC");
+    v = t42_get_hint(c, 3UL);
+    ck_u((unsigned long)v, 0u, "T42 判据9: 被拒的第 9 条没有残留值");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    for(i = 0u; i < 8u; i++)
+    {
+        snprintf(path, sizeof(path), "/t42p%u.txt", (unsigned int)i);
+        fd = open_as(c, 7, path, 4096u);
+        ck_u((unsigned long)(uint32)fd, 3u, "T42 判据9: 复核原 8 条仍可 open -> fd 3");
+        v = t42_get_hint(c, 3UL);
+        ck_ret(c, 0, "T42 判据9: 复核原 8 条 GET 成功");
+        ck_u((unsigned long)v, (unsigned long)(i % 6u),
+             "T42 判据9: 表满没有覆盖别人的路径提示");
+        (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    }
+
+    /* 给控制台/管道/对象也设上非 0 值，再 reset 核对全部归零 */
+    t42_set_hint(c, 0UL, 2ULL);
+    ck_ret(c, 0, "T42 判据9: reset 前控制台 SET 2");
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T42 判据9: reset 前建管道");
+    u_get(T_DATA_OFF, fds, 8u);
+    t42_set_hint(c, (unsigned long)fds[1], 3ULL);
+    ck_ret(c, 0, "T42 判据9: reset 前管道 SET 3");
+    u_put_str(T_PATH_OFF, "t42mr");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 5, "T42 判据9: reset 前建 memfd -> fd 5");
+    t42_set_hint(c, 5UL, 4ULL);
+    ck_ret(c, 0, "T42 判据9: reset 前 memfd SET 4");
+
+    arkrtos_linux_abi_reset();
+    ctx_init(c);
+    arkrtos_current_task_id = 7;
+    g_stat_mode = 0u;
+    v = t42_get_hint(c, 0UL);
+    ck_ret(c, 0, "T42 判据9: reset 后控制台 GET -> 0");
+    ck_u((unsigned long)v, 0u, "T42 判据9: reset 后控制台值归零");
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T42 判据9: reset 后建管道");
+    u_get(T_DATA_OFF, fds, 8u);
+    v = t42_get_hint(c, (unsigned long)fds[0]);
+    ck_u((unsigned long)v, 0u, "T42 判据9: reset 后管道值归零");
+    u_put_str(T_PATH_OFF, "t42mn");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 5, "T42 判据9: reset 后建 memfd -> fd 5");
+    v = t42_get_hint(c, 5UL);
+    ck_u((unsigned long)v, 0u, "T42 判据9: reset 后对象 fd 值归零");
+    fd = open_as(c, 7, "/t42p0.txt", 4096u);
+    ck_u((unsigned long)(uint32)fd, 6u, "T42 判据9: reset 后开旧路径 -> fd 6");
+    v = t42_get_hint(c, 6UL);
+    ck_u((unsigned long)v, 0u, "T42 判据9: reset 后旧路径提示归零");
+    (void)call(c, T_NR_CLOSE, 6UL, 0UL, 0UL, 0UL);
+    fd = open_as(c, 7, "/t42p8.txt", 4096u);
+    ck_u((unsigned long)(uint32)fd, 6u, "T42 判据9: reset 后第 9 条路径 open -> fd 6");
+    t42_set_hint(c, 6UL, 1ULL);
+    ck_ret(c, 0, "T42 判据9: reset 清空后第 9 条路径可以成功");
+
+    /* ============ 9. FILE_RW_HINT / F_NOTIFY 保持 -EINVAL（判据 10） ============ */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_mode = 0u;
+    fd = open_as(c, 7, "/t42e.txt", 4096u);
+    ck_u((unsigned long)(uint32)fd, 3u, "T42 判据10: open /t42e.txt -> fd 3");
+    u_put64(T_DATA_OFF, 0ULL);
+    (void)fcntl_call(c, 3UL, T_F_GET_FILE_RW_HINT, u_ptr(T_DATA_OFF));
+    ck_ret(c, -T_EINVAL, "T42 判据10: 普通文件 F_GET_FILE_RW_HINT -> -EINVAL");
+    (void)fcntl_call(c, 3UL, T_F_SET_FILE_RW_HINT, u_ptr(T_DATA_OFF));
+    ck_ret(c, -T_EINVAL, "T42 判据10: 普通文件 F_SET_FILE_RW_HINT -> -EINVAL");
+    (void)fcntl_call(c, 3UL, T_F_NOTIFY, 0UL);
+    ck_ret(c, -T_EINVAL, "T42 判据10: F_NOTIFY(1026) -> -EINVAL");
+    (void)fcntl_call(c, 3UL, T_F_NOTIFY, 1UL);
+    ck_ret(c, -T_EINVAL, "T42 判据10: F_NOTIFY(1026, 1) -> -EINVAL");
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T42 判据10: pipe2");
+    u_get(T_DATA_OFF, fds, 8u);
+    (void)fcntl_call(c, (unsigned long)fds[0], T_F_GET_FILE_RW_HINT, u_ptr(T_DATA_OFF));
+    ck_ret(c, -T_EINVAL, "T42 判据10: 管道读端 F_GET_FILE_RW_HINT -> -EINVAL");
+    (void)fcntl_call(c, (unsigned long)fds[1], T_F_SET_FILE_RW_HINT, u_ptr(T_DATA_OFF));
+    ck_ret(c, -T_EINVAL, "T42 判据10: 管道写端 F_SET_FILE_RW_HINT -> -EINVAL");
+
+    g_stat_mode = 0u;
+    g_vfs_rc = 0;
+    g_restart_rc = -1;
+    fresh(c);
+    arkrtos_current_task_id = 7;
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 int main(void)
@@ -33624,6 +34050,7 @@ int main(void)
     t_t38(&c);
     t_t39(&c);
     t_t41(&c);
+    t_t42(&c);
 #endif
     t_compat_t2d(&c);
     t_flock(&c);

@@ -1516,6 +1516,18 @@ typedef struct
 /* T41：文件租约（asm-generic fcntl.h）。两条命令所有档编译，不受 SIGIO 开关限制。 */
 #define LX_F_SETLEASE               (1024u)
 #define LX_F_GETLEASE               (1025u)
+/* T42：管道容量与写寿命提示（asm-generic fcntl.h）。1031/1032 是管道容量，
+ * 1035/1036 是写寿命提示（arg 是 8 字节 u64 指针）。1037/1038 的
+ * F_*_FILE_RW_HINT 自 Linux 5.18 起已删除，本层显式回 -EINVAL 与真机一致；
+ * F_NOTIFY(1026) 无 dnotify，也回 -EINVAL。 */
+#define LX_F_NOTIFY                 (1026u)
+#define LX_F_SETPIPE_SZ             (1031u)
+#define LX_F_GETPIPE_SZ             (1032u)
+#define LX_F_GET_RW_HINT            (1035u)
+#define LX_F_SET_RW_HINT            (1036u)
+#define LX_F_GET_FILE_RW_HINT       (1037u)
+#define LX_F_SET_FILE_RW_HINT       (1038u)
+#define LX_RWH_MAX                  (5u)    /* RWH_WRITE_LIFE_EXTREME：0..5 合法 */
 /* T35：memfd 封印（asm-generic fcntl.h）。F_ADD_SEALS/F_GET_SEALS 是 fcntl
  * 的两个 cmd；F_SEAL_* 位与内核 mm/memfd.c 一致，F_ALL_SEALS = 0x3f。 */
 #define LX_F_ADD_SEALS              (1033u)
@@ -1647,6 +1659,10 @@ typedef struct
      * dup / fork / SCM 快照天然共享。 */
     uint8  owner_type;
     uint8  sigio_signo;
+    /* T42：F_GET_RW_HINT/F_SET_RW_HINT 的写寿命提示（0..5）。存放在 OFD 上，
+     * 对象类 fd 与 socketpair 端点各自拥有独立 OFD（dup/fork 共享同一格）；
+     * 管道与控制台/普通文件另走各自的 inode 身份口径，不读这一格。 */
+    uint8  rw_hint;
 } lx_ofd_t;
 
 static lx_ofd_t s_ofd[LX_OFD_MAX];
@@ -1692,6 +1708,7 @@ static int32 lx_ofd_alloc(uint16 fl, uint32 off, int32 owner)
             s_ofd[i].owner = owner;
             s_ofd[i].owner_type  = 0u;
             s_ofd[i].sigio_signo = 0u;
+            s_ofd[i].rw_hint     = 0u;
             return (int32)i;
         }
     }
@@ -1732,6 +1749,7 @@ static void lx_ofd_unref_by_idx(uint8 ofdi)
         s_ofd[ofdi].owner = 0;
         s_ofd[ofdi].owner_type  = 0u;
         s_ofd[ofdi].sigio_signo = 0u;
+        s_ofd[ofdi].rw_hint     = 0u;
         if(dead_id != 0u)
         {
             lx_rslk_release_ofd(dead_id);
@@ -1765,6 +1783,9 @@ typedef struct
     uint8  used;
     uint8  readers;     /* 打开的读端个数；到 0 时写端得到 -EPIPE */
     uint8  writers;     /* 打开的写端个数；到 0 时读端读到 EOF */
+    /* T42：写寿命提示（F_GET/SET_RW_HINT）。挂在管道对象上，读写两端共享
+     * 同一格；新管道分配时清零，关闭后重开默认 0。 */
+    uint8  rw_hint;
     uint16 head;
     uint16 tail;
     uint16 count;
@@ -4180,6 +4201,7 @@ static int32 lx_pipe_alloc(void)
     {
         if(s_pipe[i].used == 0u)
         {
+            s_pipe[i].rw_hint = 0u;
             s_pipe[i].dg_head = 0u;
             s_pipe[i].dg_n = 0u;
             s_pipe[i].scm_head = 0u;
@@ -8038,6 +8060,204 @@ static int32 lx_fcntl_lease(int32 idx, uint32 cmd, unsigned long arg)
     return 0;
 }
 
+/* T42：写寿命提示的路径表与控制台格 + 管道容量两命令 + 提示两命令。
+ *
+ * 写寿命提示（F_GET/SET_RW_HINT）按 Linux 的「inode 身份」量级存：
+ *   * 普通文件 / 目录：规范路径表 s_fhint[LX_FHINT_MAX]（8 条；满回 -ENOSPC）。
+ *     条目只在 reset 时清，close 后重开同一路径仍保留（与 inode 语义一致），
+ *     unlink 不删条目；
+ *   * 管道：s_pipe[].rw_hint，读写两端共享；
+ *   * 控制台（本体 fd0 与 dup 出来的别名）：s_console_rw_hint 一格；
+ *   * 其余对象（socketpair 每端、memfd、socket、eventfd/timerfd…）：按 OFD
+ *     条目存，dup/fork 共享，两个独立对象互不影响。
+ *
+ * 管道容量：本层容量固定 LX_PIPE_BUF=256（静态环形缓冲），F_GETPIPE_SZ 回 256，
+ * F_SETPIPE_SZ 不真正扩缩容；arg 按 Linux 实测行为截成 32 位无符号，超过 256
+ * 如实 -EPERM，否则回 256（≥ 请求值）。非管道 fd 一律 -EBADF。 */
+#define LX_FHINT_MAX                (8u)
+
+typedef struct
+{
+    uint8  used;
+    uint8  hint;
+    char   path[LX_PATH_MAX];
+} lx_fhint_t;
+
+static lx_fhint_t s_fhint[LX_FHINT_MAX];
+static uint8      s_console_rw_hint;
+
+static int32 lx_fhint_find(const char *path)
+{
+    uint32 i;
+
+    if((path == 0) || (path[0] == 0))
+    {
+        return -1;
+    }
+    for(i = 0u; i < LX_FHINT_MAX; i++)
+    {
+        if((s_fhint[i].used != 0u) &&
+           (lx_rslk_same_path(s_fhint[i].path, path) != 0u))
+        {
+            return (int32)i;
+        }
+    }
+    return -1;
+}
+
+static uint8 lx_fhint_get(const char *path)
+{
+    int32 i = lx_fhint_find(path);
+
+    return (i >= 0) ? s_fhint[i].hint : 0u;
+}
+
+static int32 lx_fhint_set(const char *path, uint8 val)
+{
+    int32  i = lx_fhint_find(path);
+    uint32 k;
+
+    if(i >= 0)
+    {
+        s_fhint[i].hint = val;
+        return 0;
+    }
+    if((path == 0) || (path[0] == 0))
+    {
+        return -LX_ENOSPC;
+    }
+    for(k = 0u; k < LX_FHINT_MAX; k++)
+    {
+        if(s_fhint[k].used == 0u)
+        {
+            s_fhint[k].used = 1u;
+            s_fhint[k].hint = val;
+            lx_copy_str(s_fhint[k].path, (uint32)sizeof(s_fhint[k].path), path);
+            return 0;
+        }
+    }
+    return -LX_ENOSPC;
+}
+
+static uint8 lx_rwh_get(int32 idx)
+{
+    int32 pi;
+
+    if((idx < 0) || (s_fd[idx].kind == (uint8)LX_FD_CONSOLE))
+    {
+        return s_console_rw_hint;
+    }
+    if((s_fd[idx].kind == (uint8)LX_FD_FILE) ||
+       (s_fd[idx].kind == (uint8)LX_FD_DIR))
+    {
+        return lx_fhint_get(s_fd[idx].path);
+    }
+    if((s_fd[idx].kind == (uint8)LX_FD_PIPE_R) ||
+       (s_fd[idx].kind == (uint8)LX_FD_PIPE_W))
+    {
+        pi = (int32)s_fd[idx].pipe;
+        if((pi >= 0) && (pi < (int32)LX_PIPE_MAX) && (s_pipe[pi].used != 0u))
+        {
+            return s_pipe[pi].rw_hint;
+        }
+        return 0u;
+    }
+    return lx_ofd_f(&s_fd[idx])->rw_hint;
+}
+
+static int32 lx_rwh_set(int32 idx, uint8 val)
+{
+    int32 pi;
+
+    if((idx < 0) || (s_fd[idx].kind == (uint8)LX_FD_CONSOLE))
+    {
+        s_console_rw_hint = val;
+        return 0;
+    }
+    if((s_fd[idx].kind == (uint8)LX_FD_FILE) ||
+       (s_fd[idx].kind == (uint8)LX_FD_DIR))
+    {
+        return lx_fhint_set(s_fd[idx].path, val);
+    }
+    if((s_fd[idx].kind == (uint8)LX_FD_PIPE_R) ||
+       (s_fd[idx].kind == (uint8)LX_FD_PIPE_W))
+    {
+        pi = (int32)s_fd[idx].pipe;
+        if((pi >= 0) && (pi < (int32)LX_PIPE_MAX) && (s_pipe[pi].used != 0u))
+        {
+            s_pipe[pi].rw_hint = val;
+            return 0;
+        }
+        return 0;
+    }
+    lx_ofd_f(&s_fd[idx])->rw_hint = val;
+    return 0;
+}
+
+static int32 lx_fcntl_pipe_size(int32 idx, uint32 cmd, unsigned long arg)
+{
+    uint32 size;
+
+    if((idx < 0) ||
+       ((s_fd[idx].kind != (uint8)LX_FD_PIPE_R) &&
+        (s_fd[idx].kind != (uint8)LX_FD_PIPE_W)))
+    {
+        return -LX_EBADF;
+    }
+    if(cmd == (uint32)LX_F_GETPIPE_SZ)
+    {
+        return (int32)LX_PIPE_BUF;
+    }
+    /* F_SETPIPE_SZ：按 Linux 实测把 arg 截成 32 位无符号；超过本层固定容量
+     * 如实 -EPERM（等价 pipe-max-size 上限），否则回报固定容量 256。 */
+    size = (uint32)(arg & 0xFFFFFFFFul);
+    if(size > (uint32)LX_PIPE_BUF)
+    {
+        return -LX_EPERM;
+    }
+    return (int32)LX_PIPE_BUF;
+}
+
+static int32 lx_fcntl_rw_hint(int32 idx, uint32 cmd, unsigned long arg)
+{
+    uint8  buf[8];
+    uint32 lo;
+    uint32 hi;
+    uint32 i;
+
+    if(cmd == (uint32)LX_F_GET_RW_HINT)
+    {
+        uint8 h = lx_rwh_get(idx);
+
+        for(i = 0u; i < 8u; i++)
+        {
+            buf[i] = 0u;
+        }
+        buf[0] = h;
+        if((arg == 0ul) ||
+           (arkrtos_copy_to_user((void *)arg, buf, 8u) != 0))
+        {
+            return -LX_EFAULT;
+        }
+        return 0;
+    }
+
+    if((arg == 0ul) ||
+       (arkrtos_copy_from_user(buf, (const void *)arg, 8u) != 0))
+    {
+        return -LX_EFAULT;
+    }
+    lo = (uint32)buf[0] | ((uint32)buf[1] << 8) |
+         ((uint32)buf[2] << 16) | ((uint32)buf[3] << 24);
+    hi = (uint32)buf[4] | ((uint32)buf[5] << 8) |
+         ((uint32)buf[6] << 16) | ((uint32)buf[7] << 24);
+    if((hi != 0u) || (lo > (uint32)LX_RWH_MAX))
+    {
+        return -LX_EINVAL;
+    }
+    return lx_rwh_set(idx, (uint8)lo);
+}
+
 static int32 lx_fcntl(void *p_ctx)
 {
     int32  fd  = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
@@ -8125,6 +8345,19 @@ static int32 lx_fcntl(void *p_ctx)
     case LX_F_SETLEASE:
     case LX_F_GETLEASE:
         return lx_fcntl_lease(idx, cmd, arg);
+    case LX_F_SETPIPE_SZ:
+    case LX_F_GETPIPE_SZ:
+        return lx_fcntl_pipe_size(idx, cmd, arg);
+    case LX_F_GET_RW_HINT:
+    case LX_F_SET_RW_HINT:
+        return lx_fcntl_rw_hint(idx, cmd, arg);
+    case LX_F_GET_FILE_RW_HINT:
+    case LX_F_SET_FILE_RW_HINT:
+        /* Linux 5.18 起已删除（fs: remove fs.f_write_hint），真机回 -EINVAL。 */
+        return -LX_EINVAL;
+    case LX_F_NOTIFY:
+        /* 本层没有 dnotify，按内核准入关闭处理。 */
+        return -LX_EINVAL;
     default:
         return -LX_EINVAL;
     }
@@ -36760,7 +36993,18 @@ void arkrtos_linux_abi_reset(void)
         s_ofd[i].owner = 0;
         s_ofd[i].owner_type  = 0u;
         s_ofd[i].sigio_signo = 0u;
+        s_ofd[i].rw_hint     = 0u;
     }
+    s_ofd_dummy.rw_hint = 0u;
+    /* T42：写寿命提示的路径表与控制台格一起归零：新镜像不该读到上一个程序
+     * 留在某路径/控制台上的提示。 */
+    for(i = 0u; i < (uint32)LX_FHINT_MAX; i++)
+    {
+        s_fhint[i].used    = 0u;
+        s_fhint[i].hint    = 0u;
+        s_fhint[i].path[0] = 0;
+    }
+    s_console_rw_hint = 0u;
     /* T24：seccomp 指令池：换镜像即全部作废。 */
     s_sec_pool_used = 0u;
 #if (ARKRTOS_USE_LINUX_FORK == 1)
@@ -36846,6 +37090,7 @@ void arkrtos_linux_abi_reset(void)
         s_pipe[i].used    = 0u;
         s_pipe[i].readers = 0u;
         s_pipe[i].writers = 0u;
+        s_pipe[i].rw_hint = 0u;
         s_pipe[i].head    = 0u;
         s_pipe[i].tail    = 0u;
         s_pipe[i].count   = 0u;
