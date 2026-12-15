@@ -30035,14 +30035,18 @@ static int32 lx_vmsplice(void *p_ctx)
  *
  * 本层没有异步 I/O 引擎，也没有内核线程池。**如实做「提交即同步完成、完成
  * 事件进队列、getevents 取走」这一条**：io_submit 当场把数据搬完（pread /
- * pwrite / fsync / fdsync / noop / preadv / pwritev），把一条 io_event 压进
+ * pwrite / fsync / fdsync / preadv / pwritev），把一条 io_event 压进
  * 该上下文的环形队列；io_getevents 从队列里取走。没有「后台正在跑」的状态，
  * 也就没有 io_cancel 能取消的东西 —— 真内核在无事可取消时同样回 -EINVAL。
  *
+ * T44 起 IOCB_FLAG_RESFD 是真实现：提交期按 v6.6 __io_submit_one 的判序校验
+ * aio_reserved2 → aio_fildes → aio_resfd（必须是 eventfd）→ opcode，校验失败
+ * 是提交期错误（不压事件、不通知）；每条被接受的 iocb 在事件入环后对 eventfd
+ * 计数饱和 +1。aio_flags 未知位忽略（内核只按位测试 RESFD/IOPRIO），
+ * IOCB_CMD_NOOP 在 v6.6 switch 里无分支 → 提交期 -EINVAL。
+ *
  * 明确不做、并且如实报错的：
- *   - IOCB_CMD_POLL：要内核里的等待队列，与「提交即完成」模型冲突 → -EINVAL；
- *   - IOCB_FLAG_RESFD：要往 eventfd 里写通知，本层 eventfd 没有内核侧入口
- *     → -EINVAL（不是假装完成）。
+ *   - IOCB_CMD_POLL：要内核里的等待队列，与「提交即完成」模型冲突 → -EINVAL。
  * 真文件写一律 -EROFS（本层只读卷，写走映射写回，与 pwrite64 同口径）；
  * 管道 / socket 上的 pread 回 -ESPIPE；目录回 -EISDIR。
  *
@@ -30063,7 +30067,9 @@ static int32 lx_vmsplice(void *p_ctx)
 #define LX_IOCB_BUF         (24u)
 #define LX_IOCB_NBYTES      (32u)
 #define LX_IOCB_OFFSET      (40u)
+#define LX_IOCB_RESVD2      (48u)   /* T44：aio_reserved2，非零 → 提交期 -EINVAL */
 #define LX_IOCB_FLAGS       (56u)
+#define LX_IOCB_RESFD       (60u)   /* T44：aio_resfd，IOCB_FLAG_RESFD 的 eventfd */
 #define LX_IOCB_BYTES       (64u)
 
 /* struct io_event：data / obj / res / res2，四个 64 位格 */
@@ -30155,6 +30161,75 @@ static void lx_aio_push(lx_aio_ctx_t *c, const uint8 *ev)
     }
     c->tail = (c->tail + 1u) % LX_AIO_RING_MAX;
     c->count++;
+}
+
+/* T44：fget(aio_fildes) 的等价判定 —— 0..2 是活动标准流（控制台或别名），
+ * >=3 必须落在 s_fd[] 里。 */
+static uint8 lx_aio_fd_live(uint32 fd)
+{
+    if(fd <= 2u)
+    {
+        return 1u;
+    }
+    return (lx_fd_find((int32)fd) >= 0) ? 1u : 0u;
+}
+
+/* T44：解析 aio_resfd，返回 eventfd 对象下标（>=0）或负 errno。判序同
+ * eventfd_ctx_fdget：坏 fd → -EBADF；0..2 无别名视为控制台 → -EINVAL；
+ * 存在但不是 eventfd → -EINVAL。SELECT 关档不会有 LX_FD_EVENTFD 槽。 */
+static int32 lx_aio_resfd_oi(uint32 resfd)
+{
+    int32 idx;
+
+    if(resfd <= 2u)
+    {
+        idx = lx_std_slot((int32)resfd);
+        if(idx < 0)
+        {
+            return -LX_EINVAL;
+        }
+    }
+    else
+    {
+        idx = lx_fd_find((int32)resfd);
+        if(idx < 0)
+        {
+            return -LX_EBADF;
+        }
+    }
+    if(s_fd[idx].kind != LX_FD_EVENTFD)
+    {
+        return -LX_EINVAL;
+    }
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    {
+        uint8 oi = s_fd[idx].pipe;
+
+        if((oi >= LX_EVFD_MAX) || (s_evfd[oi].used == 0u))
+        {
+            return -LX_EBADF;
+        }
+        return (int32)oi;
+    }
+#else
+    return -LX_EBADF;
+#endif
+}
+
+/* T44：eventfd_signal(1) 的等价物 —— 计数饱和 +1，不看 EFD_SEMAPHORE，
+ * 与 eventfd_signal_mask 的 min(n, ULLONG_MAX - count) 同口径。 */
+static void lx_evfd_signal_oi(int32 oi)
+{
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    if((oi >= 0) && ((uint32)oi < LX_EVFD_MAX) &&
+       (s_evfd[oi].used != 0u) &&
+       (s_evfd[oi].count < 0xFFFFFFFFFFFFFFFFull))
+    {
+        s_evfd[oi].count++;
+    }
+#else
+    (void)oi;
+#endif
 }
 
 /* 单段带偏移读写：返回字节数或负 errno。off 已由调用方保证非负。 */
@@ -30291,21 +30366,10 @@ static long long lx_aio_run(const uint8 *iocb)
     unsigned long long buf = lx_aio_ld64(iocb + LX_IOCB_BUF);
     unsigned long long nb  = lx_aio_ld64(iocb + LX_IOCB_NBYTES);
     long long          off = (long long)lx_aio_ld64(iocb + LX_IOCB_OFFSET);
-    uint32             fl  = lx_aio_ld32(iocb + LX_IOCB_FLAGS);
     int32              idx;
 
-    if((fl & ~(LX_IOCB_FLAG_RESFD | LX_IOCB_FLAG_IOPRIO)) != 0u)
-    {
-        return -LX_EINVAL;
-    }
-    if((fl & LX_IOCB_FLAG_RESFD) != 0u)
-    {
-        return -LX_EINVAL;          /* 见文件头：eventfd 通知不做，如实拒绝 */
-    }
-    if(op == LX_IOCB_CMD_NOOP)
-    {
-        return 0;
-    }
+    /* T44：aio_flags 未知位忽略（内核只按位测试 RESFD/IOPRIO）；RESFD 的校验
+     * 与通知在 lx_io_submit 里；NOOP 无分支，落入下面的 opcode 白名单。 */
     if((op == LX_IOCB_CMD_POLL) || (op > LX_IOCB_CMD_PWRITEV))
     {
         return -LX_EINVAL;
@@ -30445,6 +30509,9 @@ static int32 lx_io_submit(void *p_ctx)
         uint8              ev[LX_IOEV_BYTES];
         long long          res;
         uint32             k;
+        uint32             fildes;
+        uint16             op;
+        int32              oi;
 
         if(s_aio[ci].count >= LX_AIO_RING_MAX)
         {
@@ -30472,6 +30539,33 @@ static int32 lx_io_submit(void *p_ctx)
         {
             return (submitted > 0) ? submitted : -LX_EFAULT;
         }
+        /* T44：提交期校验判序对齐 v6.6 __io_submit_one：reserved2 → fildes
+         * → resfd → opcode。任一条失败即停（短提交），不压事件、不通知。 */
+        if(lx_aio_ld64(iocb + LX_IOCB_RESVD2) != 0ull)
+        {
+            return (submitted > 0) ? submitted : -LX_EINVAL;
+        }
+        fildes = lx_aio_ld32(iocb + LX_IOCB_FILDES);
+        if(lx_aio_fd_live(fildes) == 0u)
+        {
+            return (submitted > 0) ? submitted : -LX_EBADF;
+        }
+        oi = -1;
+        if((lx_aio_ld32(iocb + LX_IOCB_FLAGS) & LX_IOCB_FLAG_RESFD) != 0u)
+        {
+            oi = lx_aio_resfd_oi(lx_aio_ld32(iocb + LX_IOCB_RESFD));
+            if(oi < 0)
+            {
+                return (submitted > 0) ? submitted : oi;
+            }
+        }
+        op = lx_aio_ld16(iocb + LX_IOCB_LIO);
+        if((op != LX_IOCB_CMD_PREAD) && (op != LX_IOCB_CMD_PWRITE) &&
+           (op != LX_IOCB_CMD_FSYNC) && (op != LX_IOCB_CMD_FDSYNC) &&
+           (op != LX_IOCB_CMD_PREADV) && (op != LX_IOCB_CMD_PWRITEV))
+        {
+            return (submitted > 0) ? submitted : -LX_EINVAL;
+        }
         res = lx_aio_run(iocb);
         lx_st_zero(ev, LX_IOEV_BYTES);
         lx_st_put64(ev, LX_IOEV_DATA, lx_aio_ld64(iocb + LX_IOCB_DATA));
@@ -30479,6 +30573,10 @@ static int32 lx_io_submit(void *p_ctx)
         lx_st_put64(ev, LX_IOEV_RES, (unsigned long long)res);
         /* res2 保持 0：本层没有「部分完成 + 次结果」的两段式返回 */
         lx_aio_push(&s_aio[ci], ev);
+        if(oi >= 0)
+        {
+            lx_evfd_signal_oi(oi);
+        }
         submitted++;
     }
     return submitted;

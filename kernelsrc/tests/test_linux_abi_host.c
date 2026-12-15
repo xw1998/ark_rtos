@@ -22197,13 +22197,11 @@ static void t_t9(t_ctx *c)
     t64 = u_get64(T9_EV_OFF + 16u);
     ck_u((unsigned long)t64, 0UL, "T9: 偏移越过 4G 的 memfd 读回 0");
 
-    /* NOOP / FSYNC / FDSYNC：res 都是 0 */
-    t9_iocb(T9_IOCB_OFF, T9_IOCB_NOOP, 0u, 0UL, 0ull, 0, 0ull, 0u, 0u);
-    (void)t9_submit(c, ctx, T9_IOCB_OFF, 1u);
-    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
-                u_ptr(T9_EV_OFF), 0UL);
-    t64 = u_get64(T9_EV_OFF + 16u);
-    ck_u((unsigned long)t64, 0UL, "T9: NOOP res = 0");
+    /* FSYNC / FDSYNC：res 都是 0；T44 订正：NOOP 无分支 → 提交期 -EINVAL */
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_NOOP, (uint32)mfd, 0UL, 0ull, 0, 0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T9: NOOP 提交期 = -EINVAL（T44 订正）");
     t9_iocb(T9_IOCB_OFF, T9_IOCB_FSYNC, (uint32)mfd, 0UL, 0ull, 0, 0ull, 0u, 0u);
     (void)t9_submit(c, ctx, T9_IOCB_OFF, 1u);
     (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
@@ -22217,16 +22215,16 @@ static void t_t9(t_ctx *c)
     t64 = u_get64(T9_EV_OFF + 16u);
     ck_u((unsigned long)t64, 0UL, "T9: FDSYNC res = 0");
 
-    /* ---------------- 错误一律进 event.res，不是 submit 的返回值 ---------- */
+    /* ---------------- 错误进 event.res；T44 起提交期校验（reserved2/fildes/
+     * resfd/opcode）失败直接从 io_submit 返回，不压事件 ---------------- */
     t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, 99u, u_ptr(T9_BUF_OFF), 4ull, 0,
             0ull, 0u, 0u);
-    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
-         "T9: 坏 fd 仍算提交成功");
-    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EBADF),
+         "T9: 坏 fd 提交期 = -EBADF（T44 订正）");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 0UL, 1UL,
                 u_ptr(T9_EV_OFF), 0UL);
-    t64 = u_get64(T9_EV_OFF + 16u);
-    ck_u((unsigned long)t64, (unsigned long)(unsigned int)(-T_EBADF),
-         "T9: 坏 fd 的 event.res = -EBADF");
+    ck_ret(c, 0, "T9: 坏 fd 提交失败不产生事件");
 
     (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
     ck_ret(c, 0, "T9: 建管道");
@@ -22332,46 +22330,34 @@ static void t_t9(t_ctx *c)
 
     /* ---------------- iocb 参数校验 ---------------- */
     t9_iocb(T9_IOCB_OFF, T9_IOCB_POLL, (uint32)mfd, 0UL, 0ull, 0, 0ull, 0u, 0u);
-    (void)t9_submit(c, ctx, T9_IOCB_OFF, 1u);
-    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
-                u_ptr(T9_EV_OFF), 0UL);
-    t64 = u_get64(T9_EV_OFF + 16u);
-    ck_u((unsigned long)t64, (unsigned long)(unsigned int)(-T_EINVAL),
-         "T9: IOCB_CMD_POLL = -EINVAL");
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T9: IOCB_CMD_POLL 提交期 = -EINVAL");
 
     t9_iocb(T9_IOCB_OFF, 4u, (uint32)mfd, 0UL, 1ull, 0, 0ull, 0u, 0u);
-    (void)t9_submit(c, ctx, T9_IOCB_OFF, 1u);
-    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
-                u_ptr(T9_EV_OFF), 0UL);
-    t64 = u_get64(T9_EV_OFF + 16u);
-    ck_u((unsigned long)t64, (unsigned long)(unsigned int)(-T_EINVAL),
-         "T9: 未知 opcode 4 = -EINVAL");
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T9: 未知 opcode 4 提交期 = -EINVAL");
 
     t9_iocb(T9_IOCB_OFF, 99u, (uint32)mfd, 0UL, 1ull, 0, 0ull, 0u, 0u);
-    (void)t9_submit(c, ctx, T9_IOCB_OFF, 1u);
-    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
-                u_ptr(T9_EV_OFF), 0UL);
-    t64 = u_get64(T9_EV_OFF + 16u);
-    ck_u((unsigned long)t64, (unsigned long)(unsigned int)(-T_EINVAL),
-         "T9: opcode 99 = -EINVAL");
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T9: opcode 99 提交期 = -EINVAL");
 
     t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
             u_ptr(T9_BUF_OFF), 1ull, 0, 0ull, 0x100u, 0u);
-    (void)t9_submit(c, ctx, T9_IOCB_OFF, 1u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+         "T9: aio_flags 未知位被接受（T44 订正）");
     (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
                 u_ptr(T9_EV_OFF), 0UL);
     t64 = u_get64(T9_EV_OFF + 16u);
-    ck_u((unsigned long)t64, (unsigned long)(unsigned int)(-T_EINVAL),
-         "T9: aio_flags 未知位 = -EINVAL");
+    ck_u((unsigned long)t64, 1UL, "T9: aio_flags 未知位 res = 1");
 
     t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
             u_ptr(T9_BUF_OFF), 1ull, 0, 0ull, T9_FLAG_RESFD, 0u);
-    (void)t9_submit(c, ctx, T9_IOCB_OFF, 1u);
-    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
-                u_ptr(T9_EV_OFF), 0UL);
-    t64 = u_get64(T9_EV_OFF + 16u);
-    ck_u((unsigned long)t64, (unsigned long)(unsigned int)(-T_EINVAL),
-         "T9: IOCB_FLAG_RESFD 未实现 = -EINVAL");
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T9: RESFD + 无别名标准流 resfd=0 提交期 = -EINVAL");
 
     /* IOPRIO 是允许的标志（优先级提示，本层忽略） */
     t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
@@ -22533,7 +22519,7 @@ static void t_t9(t_ctx *c)
     ck_ret(c, -T_EFAULT, "T9: getevents events 为空 = -EFAULT");
 
     /* 有事件但用户缓冲坏：回 -EFAULT（不是把事件吞掉） */
-    t9_iocb(T9_IOCB_OFF, T9_IOCB_NOOP, 0u, 0UL, 0ull, 0, 0ull, 0u, 0u);
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_FSYNC, (uint32)mfd, 0UL, 0ull, 0, 0ull, 0u, 0u);
     (void)t9_submit(c, ctx, T9_IOCB_OFF, 1u);
     g_to_budget = 0;
     (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 0UL, 1UL,
@@ -22570,7 +22556,7 @@ static void t_t9(t_ctx *c)
     ck_ret(c, -T_EFAULT, "T9: submit iocb 指针坏 = -EFAULT");
 
     /* 第二条坏：短提交回 1（第一条已经完成） */
-    t9_iocb(T9_IOCB_OFF, T9_IOCB_NOOP, 0u, 0UL, 0ull, 0, 0ull, 0u, 0u);
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_FSYNC, (uint32)mfd, 0UL, 0ull, 0, 0ull, 0u, 0u);
     t9_ptr(T9_LIST_OFF, (unsigned long long)u_ptr(T9_IOCB_OFF));
     t9_ptr(T9_LIST_OFF + t9_psz(), 0ull);
     (void)call(c, T_NR_IO_SUBMIT, (unsigned long)ctx, 2UL, u_ptr(T9_LIST_OFF),
@@ -22581,7 +22567,7 @@ static void t_t9(t_ctx *c)
     ck_ret(c, 1, "T9: 取走那条已完成事件");
 
     /* ---------------- io_pgetevents 两个号 ---------------- */
-    t9_iocb(T9_IOCB_OFF, T9_IOCB_NOOP, 0u, 0UL, 0ull, 0, 0ull, 0u, 0u);
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_FSYNC, (uint32)mfd, 0UL, 0ull, 0, 0ull, 0u, 0u);
     (void)t9_submit(c, ctx, T9_IOCB_OFF, 1u);
     (void)call6x(c, T_NR_IO_PGETEVENTS, (unsigned long)ctx, 0UL, 1UL,
                  u_ptr(T9_EV_OFF), 0UL, 0UL);
@@ -22613,7 +22599,7 @@ static void t_t9(t_ctx *c)
     (void)call(c, T_NR_IO_SETUP, 8UL, u_ptr(T9_CTX_OFF), 0UL, 0UL);
     ck_ret(c, 0, "T9: 建 8 格上下文");
     ctx = u_get64(T9_CTX_OFF);
-    t9_iocb(T9_IOCB_OFF, T9_IOCB_NOOP, 0u, 0UL, 0ull, 0, 0ull, 0u, 0u);
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_FSYNC, (uint32)mfd, 0UL, 0ull, 0, 0ull, 0u, 0u);
     for(i = 0u; i < 9u; i++)
     {
         t9_ptr(T9_LIST_OFF + (i * t9_psz()),
@@ -34299,6 +34285,424 @@ static void t_t43(t_ctx *c)
     /* 挂载桩复位，避免影响后续用例 */
     stub_mounts_reset();
 }
+
+/* ============================================================ T44 批
+ * POSIX AIO IOCB_FLAG_RESFD eventfd 完成通知 + 提交期校验判序（对齐 v6.6
+ * __io_submit_one：reserved2 → aio_fildes → aio_resfd → opcode）。
+ * 判据见 docs/Linux二进制100%兼容-T44-POSIX-AIO-RESFD-eventfd通知-选型与判据.md。
+ * 全档部分只做提交期校验；eventfd 通知只在 SELECT 档编入（eventfd2 在那档
+ * 才存在）。失败路径都不压事件、不通知。 */
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+static unsigned long t44_ev_read(t_ctx *c, int32 fd, int32 want_rc,
+                                 const char *what)
+{
+    u_put64(T_OBJ_OFF, 0xDEADBEEFull);
+    (void)call(c, T_NR_READ, (unsigned long)fd, u_ptr(T_OBJ_OFF), 8UL, 0UL);
+    ck_ret(c, want_rc, what);
+    return (unsigned long)u_get64(T_OBJ_OFF);
+}
+#endif
+
+static void t_t44(t_ctx *c)
+{
+    unsigned long long ctx = 0ull;
+    int32  mfd;
+    int32  pipefd[2];
+
+    fresh(c);
+    u_put64(T9_CTX_OFF, 0ull);
+    (void)call(c, T_NR_IO_SETUP, 8UL, u_ptr(T9_CTX_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T44: io_setup(8) → 0");
+    ctx = u_get64(T9_CTX_OFF);
+    ck(ctx != 0ull, "T44: io_setup 回非零 cookie");
+
+    u_put_str(T_PATH_OFF, "a44");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    mfd = (int32)c->ret;
+    ck(mfd >= 3, "T44: memfd 建好");
+    memcpy(&g_user[T9_BUF_OFF], "ABCDEFGH", 8u);
+    (void)call(c, T_NR_WRITE, (unsigned long)mfd, u_ptr(T9_BUF_OFF), 8UL,
+               0UL);
+    ck_ret(c, 8, "T44: memfd 写 8 字节");
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T44: 建管道");
+    u_get(T_IOV_OFF, pipefd, 8u);
+
+    /* ---------------- 判据5：reserved2 最先判，非零即 -EINVAL -------------- */
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
+            u_ptr(T9_BUF_OFF + 0x20u), 1ull, 0, 0ull, 0u, 0u);
+    u_put64(T9_IOCB_OFF + 48u, 1ull);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T44 判据5: aio_reserved2 != 0 提交期 = -EINVAL");
+    /* 即使 fildes 坏、opcode 坏，reserved2 仍先判 -EINVAL */
+    t9_iocb(T9_IOCB_OFF, 99u, 99u, 0UL, 1ull, 0, 0ull, 0u, 0u);
+    u_put64(T9_IOCB_OFF + 48u, 0x100ull);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T44 判据5: reserved2 先于坏 fildes/opcode = -EINVAL");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 0UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    ck_ret(c, 0, "T44 判据5: reserved2 失败不压事件");
+
+    /* ---------------- 判据6：opcode 提交期白名单 -------------------------- */
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_POLL, (uint32)mfd, 0UL, 0ull, 0, 0ull, 0u,
+            0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T44 判据6: POLL 提交期 = -EINVAL");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_NOOP, (uint32)mfd, 0UL, 0ull, 0, 0ull, 0u,
+            0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T44 判据6: NOOP 提交期 = -EINVAL");
+    t9_iocb(T9_IOCB_OFF, 4u, (uint32)mfd, 0UL, 1ull, 0, 0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T44 判据6: opcode 4 提交期 = -EINVAL");
+    t9_iocb(T9_IOCB_OFF, 99u, (uint32)mfd, 0UL, 1ull, 0, 0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T44 判据6: opcode 99 提交期 = -EINVAL");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 0UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    ck_ret(c, 0, "T44 判据6: 坏 opcode 不压事件");
+
+    /* ---------------- 判据4/5：resfd 校验与判序 --------------------------- */
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
+            u_ptr(T9_BUF_OFF + 0x20u), 1ull, 0, 0ull, T9_FLAG_RESFD, 999u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EBADF),
+         "T44 判据4: 坏 resfd(999) 提交期 = -EBADF");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
+            u_ptr(T9_BUF_OFF + 0x20u), 1ull, 0, 0ull, T9_FLAG_RESFD,
+            (uint32)pipefd[0]);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T44 判据4: 管道读端 resfd = -EINVAL");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
+            u_ptr(T9_BUF_OFF + 0x20u), 1ull, 0, 0ull, T9_FLAG_RESFD,
+            (uint32)pipefd[1]);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T44 判据4: 管道写端 resfd = -EINVAL");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
+            u_ptr(T9_BUF_OFF + 0x20u), 1ull, 0, 0ull, T9_FLAG_RESFD,
+            (uint32)mfd);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T44 判据4: memfd resfd = -EINVAL");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
+            u_ptr(T9_BUF_OFF + 0x20u), 1ull, 0, 0ull, T9_FLAG_RESFD, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T44 判据4: 无别名标准流 resfd=0 = -EINVAL");
+
+    /* 判序：fildes 先于 resfd；resfd 先于 opcode */
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, 99u, u_ptr(T9_BUF_OFF), 1ull, 0,
+            0ull, T9_FLAG_RESFD, 999u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EBADF),
+         "T44 判据5: 坏 fildes + 坏 resfd = -EBADF");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, 99u, u_ptr(T9_BUF_OFF), 1ull, 0,
+            0ull, T9_FLAG_RESFD, (uint32)pipefd[0]);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EBADF),
+         "T44 判据5: 坏 fildes + 管道 resfd = -EBADF（fildes 先于 resfd）");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_NOOP, (uint32)mfd, 0UL, 0ull, 0, 0ull,
+            T9_FLAG_RESFD, 999u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EBADF),
+         "T44 判据5: 坏 resfd + 坏 opcode = -EBADF（resfd 先于 opcode）");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_NOOP, (uint32)mfd, 0UL, 0ull, 0, 0ull,
+            T9_FLAG_RESFD, (uint32)pipefd[0]);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T44 判据5: 管道 resfd + 坏 opcode = -EINVAL（resfd 先于 opcode）");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 0UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    ck_ret(c, 0, "T44 判据4: 失败路径不压事件");
+
+    /* ---------------- 判据7：aio_flags 未知位被接受（不拒） ---------------- */
+    {
+        /* 0xFFFFFFFF 含 RESFD 位（bit0），走通知路径；未知位本身用
+         * 0xFFFFFFFC 验（不含 RESFD/IOPRIO），全部被接受不拒。 */
+        static const uint32 fl_unknown[5] =
+        {
+            0x4u, 0x8u, 0x10u, 0x6u, 0xFFFFFFFCu
+        };
+        uint32 fi;
+
+        for(fi = 0u; fi < 5u; fi++)
+        {
+            t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
+                    u_ptr(T9_BUF_OFF + 0x20u), 1ull, 0, 0ull,
+                    fl_unknown[fi], 0u);
+            ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+                 "T44 判据7: aio_flags 未知位被接受");
+            (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                        u_ptr(T9_EV_OFF), 0UL);
+            ck_ret(c, 1, "T44 判据7: 未知位事件在环里");
+            ck_u((unsigned long)u_get64(T9_EV_OFF + 16u), 1UL,
+                 "T44 判据7: 未知位 res = 1");
+        }
+    }
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    /* ---------------- 判据1/2/3/4/7/8/9/11：eventfd 通知 ---------------- */
+    {
+        static const uint32 fl_extra[3] =
+        {
+            0x4u, 0x3u, 0xFFFFFFFFu
+        };
+        uint32 fi;
+        int32  efd;
+        int32  efd_s;
+        int32  ffd;
+
+        (void)call(c, T_NR_EVENTFD2, 0UL, (unsigned long)T_EFD_NONBLOCK, 0UL,
+                   0UL);
+        efd = (int32)c->ret;
+        ck(efd >= 3, "T44: eventfd(NONBLOCK) 建好");
+
+        /* 判据4：resfd 非 eventfd 的失败不通知已存在的 eventfd */
+        t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
+                u_ptr(T9_BUF_OFF + 0x20u), 1ull, 0, 0ull, T9_FLAG_RESFD,
+                (uint32)pipefd[0]);
+        ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+             (unsigned long)(unsigned int)(-T_EINVAL),
+             "T44 判据4: 管道 resfd = -EINVAL（不通知）");
+        ck_u(t44_ev_read(c, efd, -T_EAGAIN,
+                         "T44 判据4: 失败路径不通知 eventfd"),
+             0xDEADBEEFUL, "T44 判据4: 读空不改缓冲");
+
+        /* 判据1：基本通知 + 事件仍进环 */
+        t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
+                u_ptr(T9_BUF_OFF + 0x20u), 3ull, 2, 0x1111ull,
+                T9_FLAG_RESFD, (uint32)efd);
+        ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+             "T44 判据1: RESFD PREAD 提交回 1");
+        ck_u(t44_ev_read(c, efd, 8, "T44 判据1: 读 eventfd 回 8 字节"), 1UL,
+             "T44 判据1: eventfd 计数 = 1");
+        (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                    u_ptr(T9_EV_OFF), 0UL);
+        ck_ret(c, 1, "T44 判据1: RESFD 事件照样进环");
+        ck_u((unsigned long)u_get64(T9_EV_OFF + 16u), 3UL,
+             "T44 判据1: 事件 res = 3");
+        ck_u((unsigned long)u_get64(T9_EV_OFF + 0u), 0x1111UL,
+             "T44 判据1: 事件 data 回填");
+        ck_u((unsigned long)u_get64(T9_EV_OFF + 8u), u_ptr(T9_IOCB_OFF),
+             "T44 判据1: 事件 obj = iocb 地址");
+        ck_u((unsigned long)u_get64(T9_EV_OFF + 24u), 0UL,
+             "T44 判据1: 事件 res2 = 0");
+        ck_u(u_get8(T9_BUF_OFF + 0x20u), (unsigned long)'C',
+             "T44 判据1: PREAD 内容正确");
+
+        /* 判据2：两条 iocb 同一 eventfd → 计数 2、事件 2 条 */
+        t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
+                u_ptr(T9_BUF_OFF + 0x20u), 2ull, 0, 0x21ull, T9_FLAG_RESFD,
+                (uint32)efd);
+        t9_iocb(T9_IOCB2_OFF, T9_IOCB_PREAD, (uint32)mfd,
+                u_ptr(T9_BUF_OFF + 0x28u), 2ull, 1, 0x22ull, T9_FLAG_RESFD,
+                (uint32)efd);
+        t9_ptr(T9_LIST_OFF, (unsigned long long)u_ptr(T9_IOCB_OFF));
+        t9_ptr(T9_LIST_OFF + t9_psz(),
+               (unsigned long long)u_ptr(T9_IOCB2_OFF));
+        (void)call(c, T_NR_IO_SUBMIT, (unsigned long)ctx, 2UL,
+                   u_ptr(T9_LIST_OFF), 0UL);
+        ck_ret(c, 2, "T44 判据2: 两条 RESFD 提交回 2");
+        ck_u(t44_ev_read(c, efd, 8, "T44 判据2: 读 eventfd 回 8 字节"), 2UL,
+             "T44 判据2: 两条累加计数 = 2");
+        (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 2UL, 2UL,
+                    u_ptr(T9_EV_OFF), 0UL);
+        ck_ret(c, 2, "T44 判据2: 两条事件都在环里");
+
+        /* 判据2b：EFD_SEMAPHORE 不影响信号（+1 不看 semaphore） */
+        (void)call(c, T_NR_EVENTFD2, 0UL,
+                   (unsigned long)(T_EFD_SEMAPHORE | T_EFD_NONBLOCK), 0UL,
+                   0UL);
+        efd_s = (int32)c->ret;
+        ck(efd_s >= 3, "T44 判据2: SEMAPHORE eventfd 建好");
+        t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
+                u_ptr(T9_BUF_OFF + 0x20u), 1ull, 0, 0x31ull, T9_FLAG_RESFD,
+                (uint32)efd_s);
+        t9_iocb(T9_IOCB2_OFF, T9_IOCB_PREAD, (uint32)mfd,
+                u_ptr(T9_BUF_OFF + 0x28u), 1ull, 1, 0x32ull, T9_FLAG_RESFD,
+                (uint32)efd_s);
+        t9_ptr(T9_LIST_OFF, (unsigned long long)u_ptr(T9_IOCB_OFF));
+        t9_ptr(T9_LIST_OFF + t9_psz(),
+               (unsigned long long)u_ptr(T9_IOCB2_OFF));
+        (void)call(c, T_NR_IO_SUBMIT, (unsigned long)ctx, 2UL,
+                   u_ptr(T9_LIST_OFF), 0UL);
+        ck_ret(c, 2, "T44 判据2: SEMAPHORE 两条提交回 2");
+        ck_u(t44_ev_read(c, efd_s, 8, "T44 判据2: SEMAPHORE 第一次读"), 1UL,
+             "T44 判据2: SEMAPHORE 第一次读回 1");
+        ck_u(t44_ev_read(c, efd_s, 8, "T44 判据2: SEMAPHORE 第二次读"), 1UL,
+             "T44 判据2: SEMAPHORE 第二次读回 1");
+        ck_u(t44_ev_read(c, efd_s, -T_EAGAIN,
+                         "T44 判据2: SEMAPHORE 读空 -EAGAIN"),
+             0xDEADBEEFUL, "T44 判据2: 读空不改缓冲");
+        (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 2UL, 2UL,
+                    u_ptr(T9_EV_OFF), 0UL);
+        ck_ret(c, 2, "T44 判据2: SEMAPHORE 两条事件取走");
+
+        /* 判据3：批量短提交 [合法, 坏 resfd=999] → 1 */
+        t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
+                u_ptr(T9_BUF_OFF + 0x20u), 1ull, 0, 0x41ull, T9_FLAG_RESFD,
+                (uint32)efd);
+        t9_iocb(T9_IOCB2_OFF, T9_IOCB_PREAD, (uint32)mfd,
+                u_ptr(T9_BUF_OFF + 0x28u), 1ull, 1, 0x42ull, T9_FLAG_RESFD,
+                999u);
+        t9_ptr(T9_LIST_OFF, (unsigned long long)u_ptr(T9_IOCB_OFF));
+        t9_ptr(T9_LIST_OFF + t9_psz(),
+               (unsigned long long)u_ptr(T9_IOCB2_OFF));
+        (void)call(c, T_NR_IO_SUBMIT, (unsigned long)ctx, 2UL,
+                   u_ptr(T9_LIST_OFF), 0UL);
+        ck_ret(c, 1, "T44 判据3: [合法, 坏 resfd] 短提交回 1");
+        ck_u(t44_ev_read(c, efd, 8, "T44 判据3: 读 eventfd 回 8 字节"), 1UL,
+             "T44 判据3: 只通知第一条");
+        (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                    u_ptr(T9_EV_OFF), 0UL);
+        ck_ret(c, 1, "T44 判据3: 环里只有第一条事件");
+        ck_u((unsigned long)u_get64(T9_EV_OFF + 0u), 0x41UL,
+             "T44 判据3: 事件 data 是第一条");
+        (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 0UL, 1UL,
+                    u_ptr(T9_EV_OFF), 0UL);
+        ck_ret(c, 0, "T44 判据3: 第二条没有事件");
+
+        /* 判据3b：[坏 resfd, 合法] → -EBADF，无事件，后面的不处理 */
+        t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
+                u_ptr(T9_BUF_OFF + 0x20u), 1ull, 0, 0x51ull, T9_FLAG_RESFD,
+                999u);
+        t9_iocb(T9_IOCB2_OFF, T9_IOCB_PREAD, (uint32)mfd,
+                u_ptr(T9_BUF_OFF + 0x28u), 1ull, 1, 0x52ull, T9_FLAG_RESFD,
+                (uint32)efd);
+        t9_ptr(T9_LIST_OFF, (unsigned long long)u_ptr(T9_IOCB_OFF));
+        t9_ptr(T9_LIST_OFF + t9_psz(),
+               (unsigned long long)u_ptr(T9_IOCB2_OFF));
+        (void)call(c, T_NR_IO_SUBMIT, (unsigned long)ctx, 2UL,
+                   u_ptr(T9_LIST_OFF), 0UL);
+        ck_ret(c, -T_EBADF, "T44 判据3: [坏 resfd, 合法] = -EBADF");
+        (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 0UL, 1UL,
+                    u_ptr(T9_EV_OFF), 0UL);
+        ck_ret(c, 0, "T44 判据3: 后面的合法 iocb 未被处理");
+        ck_u(t44_ev_read(c, efd, -T_EAGAIN,
+                         "T44 判据3: 未被处理因此没通知"),
+             0xDEADBEEFUL, "T44 判据3: 读空不改缓冲");
+
+        /* 判据4：dup2(efd, 0) 后 aio_resfd = 0 成功并通知 */
+        (void)call(c, T_NR_DUP2, (unsigned long)efd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T44 判据4: dup2(efd, 0)");
+        t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
+                u_ptr(T9_BUF_OFF + 0x20u), 1ull, 0, 0x61ull, T9_FLAG_RESFD,
+                0u);
+        ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+             "T44 判据4: resfd=0（别名）提交回 1");
+        ck_u(t44_ev_read(c, 0, 8, "T44 判据4: 读 fd 0 回 8 字节"), 1UL,
+             "T44 判据4: resfd=0 通知到 eventfd");
+        (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                    u_ptr(T9_EV_OFF), 0UL);
+        ck_ret(c, 1, "T44 判据4: 事件取走");
+        (void)call(c, T_NR_CLOSE, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T44 判据4: close(0) 去掉别名");
+
+        /* 判据7：RESFD|0x4、RESFD|IOPRIO、RESFD|0xFFFFFFFF 都通知且 res 正确 */
+        for(fi = 0u; fi < 3u; fi++)
+        {
+            t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
+                    u_ptr(T9_BUF_OFF + 0x20u), 2ull, 0, 0x71ull,
+                    T9_FLAG_RESFD | fl_extra[fi], (uint32)efd);
+            ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+                 "T44 判据7: RESFD|其它位 提交回 1");
+            ck_u(t44_ev_read(c, efd, 8, "T44 判据7: 读 eventfd 回 8 字节"),
+                 1UL, "T44 判据7: RESFD|其它位 仍通知");
+            (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                        u_ptr(T9_EV_OFF), 0UL);
+            ck_ret(c, 1, "T44 判据7: 事件取走");
+            ck_u((unsigned long)u_get64(T9_EV_OFF + 16u), 2UL,
+                 "T44 判据7: res = 2");
+        }
+
+        /* 判据11：无 RESFD 但 aio_resfd 填了 eventfd 不改变计数 */
+        t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
+                u_ptr(T9_BUF_OFF + 0x20u), 1ull, 0, 0x81ull, 0u,
+                (uint32)efd);
+        ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+             "T44 判据11: flags 无 RESFD 提交回 1");
+        ck_u(t44_ev_read(c, efd, -T_EAGAIN,
+                         "T44 判据11: aio_resfd 填了 eventfd 但不碰"),
+             0xDEADBEEFUL, "T44 判据11: 读空不改缓冲");
+        (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                    u_ptr(T9_EV_OFF), 0UL);
+        ck_ret(c, 1, "T44 判据11: 事件取走");
+
+        /* 判据8：饱和到 UINT64_MAX 不回绕、已满仍钳住 */
+        u_put64(T_OBJ_OFF, 0xFFFFFFFFFFFFFFFEull);
+        (void)call(c, T_NR_WRITE, (unsigned long)efd, u_ptr(T_OBJ_OFF), 8UL,
+                   0UL);
+        ck_ret(c, 8, "T44 判据8: eventfd 写 UINT64_MAX-1");
+        t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
+                u_ptr(T9_BUF_OFF + 0x20u), 1ull, 0, 0x91ull, T9_FLAG_RESFD,
+                (uint32)efd);
+        ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+             "T44 判据8: 饱和前提交回 1");
+        ck_u((unsigned long)t44_ev_read(c, efd, 8,
+                                         "T44 判据8: 读回 UINT64_MAX"),
+             0xFFFFFFFFUL, "T44 判据8: 计数低 32 位 = 0xFFFFFFFF");
+        ck(u_get64(T_OBJ_OFF) == 0xFFFFFFFFFFFFFFFFull,
+           "T44 判据8: 计数 = UINT64_MAX");
+        (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                    u_ptr(T9_EV_OFF), 0UL);
+        ck_ret(c, 1, "T44 判据8: 事件取走");
+        u_put64(T_OBJ_OFF, 0xFFFFFFFFFFFFFFFEull);
+        (void)call(c, T_NR_WRITE, (unsigned long)efd, u_ptr(T_OBJ_OFF), 8UL,
+                   0UL);
+        ck_ret(c, 8, "T44 判据8: 再写 UINT64_MAX-1");
+        t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
+                u_ptr(T9_BUF_OFF + 0x20u), 1ull, 0, 0x92ull, T9_FLAG_RESFD,
+                (uint32)efd);
+        ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+             "T44 判据8: 第一次提交回 1");
+        ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+             "T44 判据8: 第二次提交回 1");
+        ck_u((unsigned long)t44_ev_read(c, efd, 8,
+                                         "T44 判据8: 溢出被钳住仍读回 UINT64_MAX"),
+             0xFFFFFFFFUL, "T44 判据8: 计数低 32 位 = 0xFFFFFFFF");
+        ck(u_get64(T_OBJ_OFF) == 0xFFFFFFFFFFFFFFFFull,
+           "T44 判据8: 计数仍 = UINT64_MAX（不回绕）");
+        (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 2UL, 2UL,
+                    u_ptr(T9_EV_OFF), 0UL);
+        ck_ret(c, 2, "T44 判据8: 两条事件取走");
+
+        /* 判据9：错误完成（只读文件 PWRITE → -EROFS）也通知 */
+        g_read_rc   = 0;
+        g_synth_any = 0;
+        g_file_len  = 64u;
+        memset(g_file, 0x41, 64u);
+        u_put_str(T_PATH_OFF, "/f44");
+        (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+                   u_ptr(T_PATH_OFF), (unsigned long)T_O_RDONLY, 0UL);
+        ffd = (int32)c->ret;
+        ck(ffd >= 3, "T44 判据9: 打开只读文件");
+        t9_iocb(T9_IOCB_OFF, T9_IOCB_PWRITE, (uint32)ffd,
+                u_ptr(T9_BUF_OFF), 1ull, 0, 0xA1ull, T9_FLAG_RESFD,
+                (uint32)efd);
+        ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+             "T44 判据9: PWRITE 提交回 1");
+        ck_u(t44_ev_read(c, efd, 8, "T44 判据9: 错误完成也通知"), 1UL,
+             "T44 判据9: 计数 = 1");
+        (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                    u_ptr(T9_EV_OFF), 0UL);
+        ck_ret(c, 1, "T44 判据9: 事件在环里");
+        ck_u((unsigned long)u_get64(T9_EV_OFF + 16u),
+             (unsigned long)(unsigned int)(-T_EROFS),
+             "T44 判据9: event.res = -EROFS");
+        (void)call(c, T_NR_CLOSE, (unsigned long)ffd, 0UL, 0UL, 0UL);
+    }
+#endif
+
+    fresh(c);
+}
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 int main(void)
@@ -34377,6 +34781,7 @@ int main(void)
     t_t41(&c);
     t_t42(&c);
     t_t43(&c);
+    t_t44(&c);
 #endif
     t_compat_t2d(&c);
     t_flock(&c);
