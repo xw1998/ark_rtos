@@ -17104,6 +17104,434 @@ static void t_t36(t_ctx *c)
 }
 #endif /* ARKRTOS_USE_LINUX_SELECT == 1 */
 
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+/* ================================================================ T37 epoll 边沿/ONESHOT/HUP·ERR·RDHUP
+ * 冻结判据：docs/Linux二进制100%兼容-T37-epoll边沿与ONESHOT-选型与判据.md
+ * §2.1 第 2–13 条 / §2.2 第 1–12 条。 */
+#define T37_EPIN   (0x30900u)
+#define T37_EPOUT  (0x30940u)
+#define T37_OBJ    (0x30A00u)
+#define T37_TS     (0x30A20u)
+#define T37_R0     (0x30B00u)
+#define T37_FDS    (0x30C00u)
+#define T37_EPOLLERR      (0x008u)
+#define T37_EPOLLHUP      (0x010u)
+#define T37_EPOLLRDHUP    (0x2000u)
+#define T37_EPOLLONESHOT  (0x40000000u)
+#define T37_EPOLLET       (0x80000000u)
+#define T37_AF_UNIX       (1u)
+#define T37_SOCK_STREAM   (1u)
+#define T37_SOCK_DGRAM    (2u)
+#define T37_SHUT_WR       (1u)
+#define T37_NR_SOCKETPAIR (199u)
+#define T37_NR_SHUTDOWN  (210u)
+
+static int32 t37_ep_create(t_ctx *c)
+{
+    (void)call(c, T_NR_EPOLL_CREATE1, 0UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T37 epoll_create1 落地");
+    return (int32)c->ret;
+}
+
+static int32 t37_ev_create(t_ctx *c)
+{
+    (void)call(c, T_NR_EVENTFD2, 0UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T37 eventfd2 落地");
+    return (int32)c->ret;
+}
+
+static void t37_ep_ctl(t_ctx *c, int32 ep, uint32 op, int32 fd, uint32 mask,
+                       unsigned long long data)
+{
+    u_put32(T37_EPIN + 0u, mask);
+    u_put64(T37_EPIN + 4u, data);
+    (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep, (unsigned long)op,
+               (unsigned long)fd,
+               (op == (uint32)T_EPOLL_CTL_DEL) ? 0UL : u_ptr(T37_EPIN));
+}
+
+static void t37_wait(t_ctx *c, int32 ep, int32 maxev)
+{
+    (void)call(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, u_ptr(T37_EPOUT),
+               (unsigned long)maxev, 0UL);
+}
+
+static void t37_ev_write(t_ctx *c, int32 efd)
+{
+    u_put64(T37_OBJ, 1ull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efd, u_ptr(T37_OBJ), 8UL, 0UL);
+    ck_ret(c, 8, "T37 eventfd 写 1");
+}
+
+static void t37_ev_drain(t_ctx *c, int32 efd)
+{
+    (void)call(c, T_NR_READ, (unsigned long)efd, u_ptr(T37_OBJ), 8UL, 0UL);
+    ck_ret(c, 8, "T37 eventfd 读空");
+}
+
+static uint32 t37_evt(int32 i)
+{
+    return u_get32(T37_EPOUT + ((uint32)i * 12u));
+}
+
+static unsigned long long t37_dat(int32 i)
+{
+    return u_get64(T37_EPOUT + 4u + ((uint32)i * 12u));
+}
+
+static int32 t37_pipe(t_ctx *c, int32 *p_w)
+{
+    u_put32(T37_FDS, 0u);
+    u_put32(T37_FDS + 4u, 0u);
+    (void)call(c, T_NR_PIPE2, u_ptr(T37_FDS), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T37 pipe2 成功");
+    *p_w = (int32)u_get32(T37_FDS + 4u);
+    return (int32)u_get32(T37_FDS);
+}
+
+static int32 t37_sp(t_ctx *c, uint32 type, int32 *p_b)
+{
+    u_put32(T37_FDS, 0u);
+    u_put32(T37_FDS + 4u, 0u);
+    (void)call(c, T37_NR_SOCKETPAIR, (unsigned long)T37_AF_UNIX,
+               (unsigned long)type, 0UL, u_ptr(T37_FDS));
+    ck_ret(c, 0, "T37 socketpair 成功");
+    *p_b = (int32)u_get32(T37_FDS + 4u);
+    return (int32)u_get32(T37_FDS);
+}
+
+static void t37_probe(t_ctx *c, int32 epfd)
+{
+    memset(&g_user[T37_R0], 0, 128u);
+    memset(&g_user[T37_TS], 0, 16u);
+    u_put32(T37_R0, (uint32)1u << (uint32)epfd);
+    (void)call6(c, T_NR_PSELECT6, (unsigned long)(epfd + 1),
+                u_ptr(T37_R0), 0UL, 0UL, u_ptr(T37_TS), 0UL);
+}
+
+static void t_t37(t_ctx *c)
+{
+    uint32 saved_ms = g_ms;
+    int32  ep;
+    int32  efd;
+    int32  efd2;
+    int32  r;
+    int32  w;
+    int32  a;
+    int32  b;
+    uint32 ev;
+
+    g_restart_rc  = -1;
+    g_block_calls = 0;
+
+    /* ---- A（判据 2）：EPOLLONESHOT 基本 + MOD 同 mask 重新 arm ---- */
+    fresh(c);
+    ep  = t37_ep_create(c);
+    efd = t37_ev_create(c);
+    t37_ep_ctl(c, ep, T_EPOLL_CTL_ADD, efd,
+               T_EPOLLIN | T37_EPOLLONESHOT, 0x51ull);
+    ck_ret(c, 0, "T37 A: ADD ONESHOT → 0");
+    t37_wait(c, ep, 4);
+    ck_ret(c, 0, "T37 A: 未就绪 wait → 0");
+    t37_ev_write(c, efd);
+    t37_wait(c, ep, 4);
+    ck_ret(c, 1, "T37 A: 首次 wait → 1");
+    ck_u((unsigned long)t37_evt(0), T_EPOLLIN, "T37 A: events=EPOLLIN");
+    ck_u((unsigned long)t37_dat(0), 0x51UL, "T37 A: data 回填");
+    t37_wait(c, ep, 4);
+    ck_ret(c, 0, "T37 A: 不读 eventfd 再 wait → 0（disarm）");
+    t37_ep_ctl(c, ep, T_EPOLL_CTL_MOD, efd,
+               T_EPOLLIN | T37_EPOLLONESHOT, 0x51ull);
+    ck_ret(c, 0, "T37 A: MOD 同 mask → 0");
+    t37_wait(c, ep, 4);
+    ck_ret(c, 1, "T37 A: MOD 后重新 arm wait → 1");
+    ck_u((unsigned long)t37_evt(0), T_EPOLLIN, "T37 A: 重新 arm events=EPOLLIN");
+    t37_ev_drain(c, efd);
+    t37_ep_ctl(c, ep, T_EPOLL_CTL_MOD, efd,
+               T_EPOLLIN | T37_EPOLLONESHOT, 0x51ull);
+    t37_wait(c, ep, 4);
+    ck_ret(c, 0, "T37 A: 读空后 MOD 再 wait → 0");
+
+    /* ---- B（判据 3）：两 watch（一个 oneshot、一个普通）+ 多事件 ---- */
+    fresh(c);
+    ep   = t37_ep_create(c);
+    efd  = t37_ev_create(c);
+    efd2 = t37_ev_create(c);
+    t37_ep_ctl(c, ep, T_EPOLL_CTL_ADD, efd,
+               T_EPOLLIN | T37_EPOLLONESHOT, 0xA1ull);
+    t37_ep_ctl(c, ep, T_EPOLL_CTL_ADD, efd2, T_EPOLLIN, 0xB2ull);
+    t37_ev_write(c, efd);
+    t37_ev_write(c, efd2);
+    t37_wait(c, ep, 8);
+    ck_ret(c, 2, "T37 B: 一次 wait 回 2 条");
+    ck_u((unsigned long)t37_evt(0), T_EPOLLIN, "T37 B: 第一条 IN");
+    ck_u((unsigned long)t37_dat(0), 0xA1UL, "T37 B: 第一条 data=oneshot");
+    ck_u((unsigned long)t37_evt(1), T_EPOLLIN, "T37 B: 第二条 IN");
+    ck_u((unsigned long)t37_dat(1), 0xB2UL, "T37 B: 第二条 data=普通");
+    t37_wait(c, ep, 8);
+    ck_ret(c, 1, "T37 B: 此后 oneshot 不再报、普通项仍报 → 1");
+    ck_u((unsigned long)t37_dat(0), 0xB2UL, "T37 B: 剩普通 watch");
+    t37_wait(c, ep, 8);
+    ck_ret(c, 1, "T37 B: 普通项每次 wait 仍报");
+    ck_u((unsigned long)t37_dat(0), 0xB2UL, "T37 B: 普通项仍是 0xB2");
+
+    /* B2（反假绿 12）：maxev 截断未写进用户数组的 oneshot 不 disarm */
+    fresh(c);
+    ep   = t37_ep_create(c);
+    efd  = t37_ev_create(c);
+    efd2 = t37_ev_create(c);
+    t37_ep_ctl(c, ep, T_EPOLL_CTL_ADD, efd, T_EPOLLIN, 0xC1ull);
+    t37_ep_ctl(c, ep, T_EPOLL_CTL_ADD, efd2,
+               T_EPOLLIN | T37_EPOLLONESHOT, 0xC2ull);
+    t37_ev_write(c, efd);
+    t37_ev_write(c, efd2);
+    t37_wait(c, ep, 1);
+    ck_ret(c, 1, "T37 B2: maxev=1 → 只写第一条");
+    ck_u((unsigned long)t37_dat(0), 0xC1UL, "T37 B2: 第一条是普通项");
+    t37_wait(c, ep, 8);
+    ck_ret(c, 2, "T37 B2: 下轮普通项 + 未被截断 disarm 的 oneshot → 2");
+    ck_u((unsigned long)t37_dat(0), 0xC1UL, "T37 B2: 第一项普通项");
+    ck_u((unsigned long)t37_dat(1), 0xC2UL, "T37 B2: 第二项 oneshot 仍 armed");
+    t37_wait(c, ep, 8);
+    ck_ret(c, 1, "T37 B2: 再下轮只余普通项 → 1");
+    ck_u((unsigned long)t37_dat(0), 0xC1UL, "T37 B2: 只余普通项 0xC1");
+
+    /* ---- C（判据 4）：EPOLLET 基本 ---- */
+    fresh(c);
+    ep  = t37_ep_create(c);
+    efd = t37_ev_create(c);
+    t37_ep_ctl(c, ep, T_EPOLL_CTL_ADD, efd,
+               T_EPOLLIN | T37_EPOLLET, 0xD1ull);
+    t37_ev_write(c, efd);
+    t37_wait(c, ep, 4);
+    ck_ret(c, 1, "T37 C: ET 首次 wait → 1");
+    ck_u((unsigned long)t37_evt(0), T_EPOLLIN, "T37 C: events=EPOLLIN");
+    t37_wait(c, ep, 4);
+    ck_ret(c, 0, "T37 C: 不消费再 wait → 0（边沿已报）");
+    t37_ev_drain(c, efd);
+    t37_wait(c, ep, 4);
+    ck_ret(c, 0, "T37 C: 读空后 wait 见空就绪 → 0（清 et_last）");
+    t37_ev_write(c, efd);
+    t37_wait(c, ep, 4);
+    ck_ret(c, 1, "T37 C: 再写 1 后 wait → 1（新边沿）");
+    ck_u((unsigned long)t37_evt(0), T_EPOLLIN, "T37 C: 新边沿 events=EPOLLIN");
+
+    /* ---- D（判据 5）：ET 管道重复就绪不重复报、读走再写重报 ---- */
+    fresh(c);
+    r  = t37_pipe(c, &w);
+    ep = t37_ep_create(c);
+    t37_ep_ctl(c, ep, T_EPOLL_CTL_ADD, r,
+               T_EPOLLIN | T37_EPOLLET, 0xD2ull);
+    u_put_str(T37_OBJ, "x");
+    (void)call(c, T_NR_WRITE, (unsigned long)w, u_ptr(T37_OBJ), 1UL, 0UL);
+    ck_ret(c, 1, "T37 D: 管道写 1 字节");
+    t37_wait(c, ep, 4);
+    ck_ret(c, 1, "T37 D: ET 管道首次 wait → 1");
+    ck_u((unsigned long)t37_evt(0), T_EPOLLIN, "T37 D: events=EPOLLIN");
+    t37_wait(c, ep, 4);
+    ck_ret(c, 0, "T37 D: 未消费再 wait → 0");
+    (void)call(c, T_NR_READ, (unsigned long)r, u_ptr(T37_OBJ), 1UL, 0UL);
+    ck_ret(c, 1, "T37 D: 读走 1 字节");
+    u_put_str(T37_OBJ, "y");
+    (void)call(c, T_NR_WRITE, (unsigned long)w, u_ptr(T37_OBJ), 1UL, 0UL);
+    ck_ret(c, 1, "T37 D: 再写 1 字节");
+    t37_wait(c, ep, 4);
+    ck_ret(c, 1, "T37 D: 新一批数据 wait → 1");
+    ck_u((unsigned long)t37_evt(0), T_EPOLLIN, "T37 D: 新批 events=EPOLLIN");
+
+    /* ---- E（判据 6）：ET + ONESHOT 叠加 + MOD 清 et_last ---- */
+    fresh(c);
+    ep  = t37_ep_create(c);
+    efd = t37_ev_create(c);
+    t37_ep_ctl(c, ep, T_EPOLL_CTL_ADD, efd,
+               T_EPOLLIN | T37_EPOLLET | T37_EPOLLONESHOT, 0xE1ull);
+    t37_ev_write(c, efd);
+    t37_wait(c, ep, 4);
+    ck_ret(c, 1, "T37 E: ET+ONESHOT 首次 wait → 1");
+    t37_wait(c, ep, 4);
+    ck_ret(c, 0, "T37 E: 报一次后 wait → 0");
+    t37_wait(c, ep, 4);
+    ck_ret(c, 0, "T37 E: 再 wait 仍 → 0");
+    t37_ev_drain(c, efd);
+    t37_wait(c, ep, 4);
+    ck_ret(c, 0, "T37 E: 读空 wait → 0");
+    t37_ep_ctl(c, ep, T_EPOLL_CTL_MOD, efd,
+               T_EPOLLIN | T37_EPOLLET | T37_EPOLLONESHOT, 0xE1ull);
+    t37_ev_write(c, efd);
+    t37_wait(c, ep, 4);
+    ck_ret(c, 1, "T37 E: MOD 后新就绪 wait → 1");
+    t37_wait(c, ep, 4);
+    ck_ret(c, 0, "T37 E: MOD 再报一次后又 → 0");
+
+    fresh(c);
+    ep  = t37_ep_create(c);
+    efd = t37_ev_create(c);
+    t37_ep_ctl(c, ep, T_EPOLL_CTL_ADD, efd,
+               T_EPOLLIN | T37_EPOLLET, 0xE2ull);
+    t37_ev_write(c, efd);
+    t37_wait(c, ep, 4);
+    ck_ret(c, 1, "T37 E2: ET 首次 wait → 1");
+    t37_wait(c, ep, 4);
+    ck_ret(c, 0, "T37 E2: ET 重复 wait → 0");
+    t37_ep_ctl(c, ep, T_EPOLL_CTL_MOD, efd,
+               T_EPOLLIN | T37_EPOLLET, 0xE2ull);
+    t37_wait(c, ep, 4);
+    ck_ret(c, 1, "T37 E2: MOD 清 et_last 且数据仍在 → wait 再报 1");
+    ck_u((unsigned long)t37_evt(0), T_EPOLLIN, "T37 E2: events=EPOLLIN");
+    t37_wait(c, ep, 4);
+    ck_ret(c, 0, "T37 E2: 再 wait → 0");
+
+    /* ---- F（判据 7）：EPOLLHUP 不受关注位约束 ---- */
+    fresh(c);
+    r  = t37_pipe(c, &w);
+    ep = t37_ep_create(c);
+    t37_ep_ctl(c, ep, T_EPOLL_CTL_ADD, r, T_EPOLLIN, 0xF1ull);
+    (void)call(c, T_NR_CLOSE, (unsigned long)w, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T37 F: 关闭管道写端");
+    t37_wait(c, ep, 4);
+    ck_ret(c, 1, "T37 F: 只挂 IN 的管道读端 wait → 1");
+    ev = t37_evt(0);
+    ck((ev & T37_EPOLLHUP) != 0u, "T37 F: 未关注 HUP 仍报 EPOLLHUP");
+    ck((ev & T_EPOLLIN) != 0u, "T37 F: EOF 同时报 EPOLLIN");
+
+    fresh(c);
+    r  = t37_pipe(c, &w);
+    ep = t37_ep_create(c);
+    t37_ep_ctl(c, ep, T_EPOLL_CTL_ADD, r, T_EPOLLOUT, 0xF2ull);
+    (void)call(c, T_NR_CLOSE, (unsigned long)w, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T37 F2: 关闭管道写端");
+    t37_wait(c, ep, 4);
+    ck_ret(c, 1, "T37 F2: 只挂 OUT 的管道读端 wait → 1");
+    ck((t37_evt(0) & T37_EPOLLHUP) != 0u, "T37 F2: 只挂 OUT 也报 EPOLLHUP");
+
+    /* ---- G（判据 8）：EPOLLERR 不受关注位约束 ---- */
+    fresh(c);
+    r  = t37_pipe(c, &w);
+    ep = t37_ep_create(c);
+    t37_ep_ctl(c, ep, T_EPOLL_CTL_ADD, w, T_EPOLLOUT, 0x71ull);
+    (void)call(c, T_NR_CLOSE, (unsigned long)r, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T37 G: 关闭管道读端");
+    t37_wait(c, ep, 4);
+    ck_ret(c, 1, "T37 G: 写端 wait → 1");
+    ck((t37_evt(0) & T37_EPOLLERR) != 0u, "T37 G: 报 EPOLLERR");
+
+    /* ---- H（判据 9）：EPOLLRDHUP 受关注位门控 ---- */
+    fresh(c);
+    a  = t37_sp(c, T37_SOCK_STREAM, &b);
+    ep = t37_ep_create(c);
+    t37_ep_ctl(c, ep, T_EPOLL_CTL_ADD, a,
+               T_EPOLLIN | T37_EPOLLRDHUP, 0x81ull);
+    (void)call(c, T_NR_CLOSE, (unsigned long)b, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T37 H: 关闭 STREAM 对端");
+    t37_wait(c, ep, 4);
+    ck_ret(c, 1, "T37 H: 关注 RDHUP 的 STREAM 端 wait → 1");
+    ev = t37_evt(0);
+    ck((ev & T37_EPOLLHUP) != 0u, "T37 H: 对端关闭报 EPOLLHUP");
+    ck((ev & T37_EPOLLRDHUP) != 0u, "T37 H: 关注位含 RDHUP 时报 EPOLLRDHUP");
+    ck((ev & T_EPOLLIN) != 0u, "T37 H: 对端关闭同报表 EPOLLIN");
+
+    fresh(c);
+    a  = t37_sp(c, T37_SOCK_STREAM, &b);
+    ep = t37_ep_create(c);
+    t37_ep_ctl(c, ep, T_EPOLL_CTL_ADD, a, T_EPOLLIN, 0x82ull);
+    (void)call(c, T_NR_CLOSE, (unsigned long)b, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T37 H2: 关闭 STREAM 对端");
+    t37_wait(c, ep, 4);
+    ck_ret(c, 1, "T37 H2: 只挂 IN 的 STREAM 端 wait → 1");
+    ev = t37_evt(0);
+    ck((ev & T37_EPOLLHUP) != 0u, "T37 H2: 仍报 EPOLLHUP");
+    ck((ev & T37_EPOLLRDHUP) == 0u, "T37 H2: 未关注 RDHUP 不报 EPOLLRDHUP");
+
+    /* ---- I（判据 10）：shutdown(SHUT_WR) 只报 RDHUP；DGRAM 不报 RDHUP ---- */
+    fresh(c);
+    a  = t37_sp(c, T37_SOCK_STREAM, &b);
+    ep = t37_ep_create(c);
+    t37_ep_ctl(c, ep, T_EPOLL_CTL_ADD, a,
+               T_EPOLLIN | T37_EPOLLRDHUP, 0x91ull);
+    (void)call(c, T37_NR_SHUTDOWN, (unsigned long)b, (unsigned long)T37_SHUT_WR,
+               0UL, 0UL);
+    ck_ret(c, 0, "T37 I: 对端 shutdown(SHUT_WR)");
+    t37_wait(c, ep, 4);
+    ck_ret(c, 1, "T37 I: STREAM 端 wait → 1");
+    ev = t37_evt(0);
+    ck((ev & T37_EPOLLRDHUP) != 0u, "T37 I: shutdown(SHUT_WR) 报 EPOLLRDHUP");
+    ck((ev & T37_EPOLLHUP) == 0u, "T37 I: shutdown(SHUT_WR) 不报 EPOLLHUP");
+
+    fresh(c);
+    a  = t37_sp(c, T37_SOCK_DGRAM, &b);
+    ep = t37_ep_create(c);
+    t37_ep_ctl(c, ep, T_EPOLL_CTL_ADD, a,
+               T_EPOLLIN | T37_EPOLLRDHUP, 0x92ull);
+    (void)call(c, T_NR_CLOSE, (unsigned long)b, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T37 I2: 关闭 DGRAM 对端");
+    t37_wait(c, ep, 4);
+    ck_ret(c, 1, "T37 I2: DGRAM 端 wait → 1");
+    ev = t37_evt(0);
+    ck((ev & T37_EPOLLHUP) != 0u, "T37 I2: DGRAM 对端关闭报 EPOLLHUP");
+    ck((ev & T37_EPOLLRDHUP) == 0u, "T37 I2: DGRAM 即使关注也不报 EPOLLRDHUP");
+
+    /* ---- J（判据 11）：HUP 在 ET 下也只报一次 ---- */
+    fresh(c);
+    r  = t37_pipe(c, &w);
+    ep = t37_ep_create(c);
+    t37_ep_ctl(c, ep, T_EPOLL_CTL_ADD, r,
+               T_EPOLLIN | T37_EPOLLET, 0xB1ull);
+    (void)call(c, T_NR_CLOSE, (unsigned long)w, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T37 J: 关闭管道写端");
+    t37_wait(c, ep, 4);
+    ck_ret(c, 1, "T37 J: ET 首次 wait → 1");
+    ck((t37_evt(0) & T37_EPOLLHUP) != 0u, "T37 J: 首次 events 含 EPOLLHUP");
+    t37_wait(c, ep, 4);
+    ck_ret(c, 0, "T37 J: ET 下第二次 wait → 0");
+
+    /* ---- K（判据 12）：探针（pselect6）与 wait 判定一致 ---- */
+    fresh(c);
+    ep  = t37_ep_create(c);
+    efd = t37_ev_create(c);
+    t37_ep_ctl(c, ep, T_EPOLL_CTL_ADD, efd,
+               T_EPOLLIN | T37_EPOLLET, 0xC1ull);
+    t37_ev_write(c, efd);
+    t37_wait(c, ep, 4);
+    ck_ret(c, 1, "T37 K: ET eventfd 首次 wait → 1");
+    t37_wait(c, ep, 4);
+    ck_ret(c, 0, "T37 K: ET eventfd 再 wait → 0");
+    t37_probe(c, ep);
+    ck_ret(c, 0, "T37 K: pselect6 探针 epoll fd 未就绪（与 wait 一致）");
+
+    fresh(c);
+    r  = t37_pipe(c, &w);
+    ep = t37_ep_create(c);
+    t37_ep_ctl(c, ep, T_EPOLL_CTL_ADD, r,
+               T_EPOLLIN | T37_EPOLLET, 0xC2ull);
+    u_put_str(T37_OBJ, "z");
+    (void)call(c, T_NR_WRITE, (unsigned long)w, u_ptr(T37_OBJ), 1UL, 0UL);
+    ck_ret(c, 1, "T37 K2: 管道写 1 字节");
+    t37_wait(c, ep, 4);
+    ck_ret(c, 1, "T37 K2: ET 管道首次 wait → 1");
+    t37_probe(c, ep);
+    ck_ret(c, 0, "T37 K2: ET 已报未读空 pselect6 探针 epoll fd 未就绪");
+
+    /* ---- L（判据 13）：非 ET/ONESHOT 仍水平触发 ---- */
+    fresh(c);
+    r  = t37_pipe(c, &w);
+    ep = t37_ep_create(c);
+    t37_ep_ctl(c, ep, T_EPOLL_CTL_ADD, r, T_EPOLLIN, 0xD2ull);
+    u_put_str(T37_OBJ, "h");
+    (void)call(c, T_NR_WRITE, (unsigned long)w, u_ptr(T37_OBJ), 1UL, 0UL);
+    ck_ret(c, 1, "T37 L: 管道写 1 字节");
+    t37_wait(c, ep, 4);
+    ck_ret(c, 1, "T37 L: 水平触发首次 wait → 1");
+    ck_u((unsigned long)t37_evt(0), T_EPOLLIN, "T37 L: events=EPOLLIN");
+    t37_wait(c, ep, 4);
+    ck_ret(c, 1, "T37 L: 水平触发第二次 wait 仍 → 1");
+    ck_u((unsigned long)t37_evt(0), T_EPOLLIN, "T37 L: events 仍 = EPOLLIN");
+
+    g_ms          = saved_ms;
+    g_restart_rc  = -1;
+    g_block_calls = 0;
+}
+#endif /* ARKRTOS_USE_LINUX_SELECT == 1 */
+
 /* ================================================================= T4 常开
  * xattr / memfd / pidfd / process_vm / mremap / itimer / POSIX 定时器。这些
  * 在 ABI 层内常开（不依赖 SELECT），所以所有非 ARM 档都跑这一组。 */
@@ -30901,6 +31329,7 @@ int main(void)
     t_flock_block(&c);
     t_events(&c);
     t_t36(&c);
+    t_t37(&c);
 #endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     t_socket(&c);

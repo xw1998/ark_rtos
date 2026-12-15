@@ -1227,8 +1227,9 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_SEC_FLAG_RDWR            (0x2u)
 #define LX_SEC_FLAG_CLOEXEC         (0x80000u)
 
-/* epoll 的三个 op 与事件位。EPOLLET(0x80000000) 接受，但本层按水平触发
- * 实现（见文档边界：不会漏事件，可能多报）。 */
+/* epoll 的三个 op 与事件位。T37 补齐 EPOLLET（观察式边沿）、EPOLLONESHOT
+ * （报一次后 disarm，MOD/ADD 重新 arm，0x40000000）与
+ * EPOLLHUP/EPOLLERR/EPOLLRDHUP（0x2000）语义。 */
 #define LX_EPOLL_CTL_ADD            (1u)
 #define LX_EPOLL_CTL_DEL            (2u)
 #define LX_EPOLL_CTL_MOD            (3u)
@@ -1236,6 +1237,8 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_EPOLLOUT                 (0x004u)
 #define LX_EPOLLERR                 (0x008u)
 #define LX_EPOLLHUP                 (0x010u)
+#define LX_EPOLLRDHUP               (0x2000u)
+#define LX_EPOLLONESHOT             (0x40000000u)
 #define LX_EPOLLET                  (0x80000000u)
 
 /* struct signalfd_siginfo 固定 128 字节；前三个 u32 是 signo / errno / code。 */
@@ -2183,6 +2186,8 @@ typedef struct
     int32  fd;
     uint32 events;
     lx_u64 data;
+    uint32 et_last;     /* T37：EPOLLET 上次报告时的完整就绪位（0=未报/已清） */
+    uint8  disarmed;    /* T37：EPOLLONESHOT 报过一次后置 1，MOD/ADD 重新 arm */
 } lx_ep_item_t;
 
 typedef struct
@@ -2234,6 +2239,12 @@ static lx_ino_t  s_ino[LX_INO_MAX];
  * 原型在这里（两个函数由 kind 分支处理这些新对象）。 */
 static uint8 lx_sel_rd_ready(int32 fd);
 static uint8 lx_sel_wr_ready(int32 fd);
+/* T37：一条 watch 本次可报的事件位（含 HUP/ERR/RDHUP、ONESHOT disarm 与
+ * ET 的 et_last 判定）。实现在 epoll 本体旁；探针 lx_ep_any_ready 先用它。 */
+static uint32 lx_ep_calc_out(const lx_ep_item_t *it);
+/* T37：被监视对象被读到空（消费掉数据）后，把指向它的 ET watch 的 et_last
+ * 清 0，下一次就绪重新算新边沿（read 与 wait 之间不经过 wait 也不漏报）。 */
+static void lx_ep_edge_consume(int32 idx);
 
 /* T36：事件源钩子。实现在 inotify 本体旁（事件队列在那边），这里先放原型
  * 让前面的 open/close/read/... 入口能调；非 SELECT 档编译成空操作。 */
@@ -2889,6 +2900,7 @@ static int32 lx_evfd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
                 }
                 return -LX_EFAULT;
             }
+            lx_ep_edge_consume(idx);
             return 8;
         }
         if((s_fd[idx].fl & (uint16)LX_O_NONBLOCK) != 0u)
@@ -3216,22 +3228,11 @@ static uint8 lx_ep_any_ready(int32 idx)
     }
     for(i = 0u; i < (uint32)s_ep[oi].n; i++)
     {
-        int32  fd = s_ep[oi].item[i].fd;
-        uint32 ev = s_ep[oi].item[i].events;
-
-        if((ev & (uint32)LX_EPOLLIN) != 0u)
+        /* T37：与 epoll_wait 共用同一份判定（含 ONESHOT disarm 与 ET 条件）；
+         * 探针只读，不改 et_last / disarmed 状态。 */
+        if(lx_ep_calc_out(&s_ep[oi].item[i]) != 0u)
         {
-            if(lx_sel_rd_ready(fd) != 0u)
-            {
-                return 1u;
-            }
-        }
-        if((ev & (uint32)LX_EPOLLOUT) != 0u)
-        {
-            if(lx_sel_wr_ready(fd) != 0u)
-            {
-                return 1u;
-            }
+            return 1u;
         }
     }
     return 0u;
@@ -4318,6 +4319,9 @@ static int32 lx_pipe_read_pi(void *p_ctx, int32 idx, int32 pi,
     {
         lx_pipe_forget(me);
         lx_pipe_wake(pi, 1u);       /* 腾出了空间：叫醒可能等着的写端 */
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+        lx_ep_edge_consume(idx);
+#endif
         return (int32)done;
     }
     if(s_pipe[pi].writers == 0u)
@@ -22922,6 +22926,199 @@ static int32 lx_epoll_create1(void *p_ctx)
     return fd;
 }
 
+/* T37：按落地对象判端点的 HUP/ERR/RDHUP 状态。
+ *   PIPE_R 且 writers==0 → HUP；PIPE_W 且 readers==0 → ERR（与 lx_poll_revents
+ *   同一口径）；socketpair 读向管道 writers==0（对端消失）→ HUP；其中只有
+ *   SOCK_STREAM 报 RDHUP；STREAM 对端仅 shutdown(SHUT_WR) 只报 RDHUP 不报 HUP。
+ *   标准流别名按落地对象判；没有别名的 0/1/2 不报。 */
+static void lx_ep_peer_state(int32 fd, uint8 *p_hup, uint8 *p_err,
+                             uint8 *p_rdhup)
+{
+    int32 idx;
+
+    *p_hup   = 0u;
+    *p_err   = 0u;
+    *p_rdhup = 0u;
+    if(fd < 0)
+    {
+        return;
+    }
+    if(fd <= 2)
+    {
+        idx = lx_std_slot(fd);
+        if(idx < 0)
+        {
+            return;
+        }
+    }
+    else
+    {
+        idx = lx_fd_find(fd);
+        if(idx < 0)
+        {
+            return;
+        }
+    }
+    if(s_fd[idx].kind == LX_FD_PIPE_R)
+    {
+        int32 pi = (int32)s_fd[idx].pipe;
+
+        if((pi >= 0) && (pi < (int32)LX_PIPE_MAX) &&
+           (s_pipe[pi].used != 0u) && (s_pipe[pi].writers == 0u))
+        {
+            *p_hup = 1u;
+        }
+    }
+    else if(s_fd[idx].kind == LX_FD_PIPE_W)
+    {
+        int32 pi = (int32)s_fd[idx].pipe;
+
+        if((pi >= 0) && (pi < (int32)LX_PIPE_MAX) &&
+           (s_pipe[pi].used != 0u) && (s_pipe[pi].readers == 0u))
+        {
+            *p_err = 1u;
+        }
+    }
+    else if(s_fd[idx].kind == LX_FD_SOCKPAIR)
+    {
+        uint8 sp = s_fd[idx].pipe;
+        uint8 ep = s_fd[idx].wr;
+
+        if((sp < LX_SP_MAX) && (s_sp[sp].used != 0u))
+        {
+            uint8 peerbit = lx_sp_epbit((uint8)(ep ^ 1u));
+            int32 ab = (int32)s_sp[sp].ab;
+            int32 ba = (int32)s_sp[sp].ba;
+            int32 rpi = (ep != 0u) ? ab : ba;
+
+            if((rpi >= 0) && (rpi < (int32)LX_PIPE_MAX) &&
+               (s_pipe[rpi].used != 0u) && (s_pipe[rpi].writers == 0u))
+            {
+                *p_hup = 1u;
+                if(s_sp[sp].stype == (uint8)LX_SOCK_STREAM)
+                {
+                    *p_rdhup = 1u;
+                }
+            }
+            else if((s_sp[sp].stype == (uint8)LX_SOCK_STREAM) &&
+                    ((s_sp[sp].shut_wr & peerbit) != 0u))
+            {
+                *p_rdhup = 1u;
+            }
+        }
+    }
+}
+
+/* T37：一条 watch 的原始就绪位（不管 ONESHOT/ET，只看关注位与端点状态）。
+ * HUP/ERR 不受关注位约束恒报，RDHUP 只有关注位含它才报。 */
+static uint32 lx_ep_raw_out(const lx_ep_item_t *it)
+{
+    int32  wfd;
+    uint32 want;
+    uint32 out = 0u;
+    uint8  hup = 0u;
+    uint8  err = 0u;
+    uint8  rdh = 0u;
+
+    if(it->used == 0u)
+    {
+        return 0u;
+    }
+    wfd  = it->fd;
+    want = it->events;
+    if(((want & (uint32)LX_EPOLLIN) != 0u) &&
+       (lx_sel_rd_ready(wfd) != 0u))
+    {
+        out |= (uint32)LX_EPOLLIN;
+    }
+    if(((want & (uint32)LX_EPOLLOUT) != 0u) &&
+       (lx_sel_wr_ready(wfd) != 0u))
+    {
+        out |= (uint32)LX_EPOLLOUT;
+    }
+    lx_ep_peer_state(wfd, &hup, &err, &rdh);
+    if(hup != 0u)
+    {
+        out |= (uint32)LX_EPOLLHUP;
+    }
+    if(err != 0u)
+    {
+        out |= (uint32)LX_EPOLLERR;
+    }
+    if((rdh != 0u) && ((want & (uint32)LX_EPOLLRDHUP) != 0u))
+    {
+        out |= (uint32)LX_EPOLLRDHUP;
+    }
+    return out;
+}
+
+/* T37：读走数据后若该对象已不再就绪，把指向它的 ET watch 的 et_last 清 0
+ * （下一次就绪重新成为新边沿；多条 watch / 多个 epoll 实例一并扫）。 */
+static void lx_ep_edge_consume(int32 idx)
+{
+    int32 e;
+    int32 i;
+
+    if(idx < 0)
+    {
+        return;
+    }
+    for(e = 0; e < (int32)LX_EP_MAX; e++)
+    {
+        if(s_ep[e].used == 0u)
+        {
+            continue;
+        }
+        for(i = 0; i < (int32)s_ep[e].n; i++)
+        {
+            lx_ep_item_t *it = &s_ep[e].item[i];
+            int32 widx;
+
+            if((it->used == 0u) || (it->disarmed != 0u) ||
+               ((it->events & (uint32)LX_EPOLLET) == 0u) ||
+               (it->et_last == 0u))
+            {
+                continue;
+            }
+            widx = (it->fd <= 2) ? lx_std_slot(it->fd) : lx_fd_find(it->fd);
+            if(widx != idx)
+            {
+                continue;
+            }
+            if(lx_ep_raw_out(it) == 0u)
+            {
+                it->et_last = 0u;
+            }
+        }
+    }
+}
+
+/* T37：本次 wait/探针能报出的位。ONESHOT 已 disarm 的直接不报；ET 只在出
+ * 现新就绪位（out & ~et_last != 0）时报完整 out；水平触发照旧。只读，不改
+ * 状态——状态在 epoll_wait 成功写出用户数组后由调用方推进。 */
+static uint32 lx_ep_calc_out(const lx_ep_item_t *it)
+{
+    uint32 out;
+
+    if((it->used == 0u) || (it->disarmed != 0u))
+    {
+        return 0u;
+    }
+    out = lx_ep_raw_out(it);
+    if((it->events & (uint32)LX_EPOLLET) != 0u)
+    {
+        if(out == 0u)
+        {
+            return 0u;
+        }
+        if((out & ~it->et_last) == 0u)
+        {
+            return 0u;
+        }
+    }
+    return out;
+}
+
 static int32 lx_epoll_ctl(void *p_ctx)
 {
     int32  epfd = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
@@ -23001,6 +23198,8 @@ static int32 lx_epoll_ctl(void *p_ctx)
         s_ep[oi].item[i].fd     = fd;
         s_ep[oi].item[i].events = ev;
         s_ep[oi].item[i].data   = data;
+        s_ep[oi].item[i].et_last  = 0u;   /* T37：新 watch 从零开始 */
+        s_ep[oi].item[i].disarmed = 0u;
         if((uint32)(i + 1) > (uint32)s_ep[oi].n)
         {
             s_ep[oi].n = (uint8)(i + 1);
@@ -23016,10 +23215,15 @@ static int32 lx_epoll_ctl(void *p_ctx)
         s_ep[oi].item[i].used   = 0u;
         s_ep[oi].item[i].events = 0u;
         s_ep[oi].item[i].data   = 0u;
+        s_ep[oi].item[i].et_last  = 0u;
+        s_ep[oi].item[i].disarmed = 0u;
         return 0;
     }
-    s_ep[oi].item[i].events = ev;
-    s_ep[oi].item[i].data   = data;
+    /* T37：MOD 无条件重新 arm 并清 et_last（即使 mask 不变）。 */
+    s_ep[oi].item[i].events   = ev;
+    s_ep[oi].item[i].data     = data;
+    s_ep[oi].item[i].et_last  = 0u;
+    s_ep[oi].item[i].disarmed = 0u;
     return 0;
 }
 
@@ -23121,26 +23325,21 @@ static int32 lx_epoll_wait_core(void *p_ctx, uint8 layout, uint8 use_ts)
 
     for(i = 0; i < (int32)s_ep[oi].n && count < maxev; i++)
     {
-        int32  wfd;
-        uint32 want;
-        uint32 out = 0u;
+        uint32 out;
 
         if(s_ep[oi].item[i].used == 0u)
         {
             continue;
         }
-        wfd  = s_ep[oi].item[i].fd;
-        want = s_ep[oi].item[i].events;
-        if(((want & (uint32)LX_EPOLLIN) != 0u) &&
-           (lx_sel_rd_ready(wfd) != 0u))
+        /* T37：ET 的可报位为空且看到空就绪时把 et_last 清 0，下一次就绪
+         * 重新成为新边沿（disarmed 的项不推进状态）。 */
+        if((s_ep[oi].item[i].disarmed == 0u) &&
+           ((s_ep[oi].item[i].events & (uint32)LX_EPOLLET) != 0u) &&
+           (lx_ep_raw_out(&s_ep[oi].item[i]) == 0u))
         {
-            out |= (uint32)LX_EPOLLIN;
+            s_ep[oi].item[i].et_last = 0u;
         }
-        if(((want & (uint32)LX_EPOLLOUT) != 0u) &&
-           (lx_sel_wr_ready(wfd) != 0u))
-        {
-            out |= (uint32)LX_EPOLLOUT;
-        }
+        out = lx_ep_calc_out(&s_ep[oi].item[i]);
         if(out == 0u)
         {
             continue;
@@ -23154,6 +23353,16 @@ static int32 lx_epoll_wait_core(void *p_ctx, uint8 layout, uint8 use_ts)
                 lx_ss_restore(me);
             }
             return rc;
+        }
+        /* T37：只有成功写进用户数组后才推进 ONESHOT/ET 状态（maxev 截断
+         * 没轮到的、copy_to_user 失败的都不推进）。 */
+        if((s_ep[oi].item[i].events & (uint32)LX_EPOLLONESHOT) != 0u)
+        {
+            s_ep[oi].item[i].disarmed = 1u;
+        }
+        if((s_ep[oi].item[i].events & (uint32)LX_EPOLLET) != 0u)
+        {
+            s_ep[oi].item[i].et_last = out;
         }
         count++;
     }
