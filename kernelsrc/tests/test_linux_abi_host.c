@@ -31845,6 +31845,732 @@ static void t_t38(t_ctx *c)
     fresh(c);
 }
 
+
+/* T39：OFD 记录锁（F_OFD_GETLK/F_OFD_SETLK/F_OFD_SETLKW）。判据见
+ * docs/Linux二进制100%兼容-T39-OFD记录锁-选型与判据.md。锁身份按 OFD 号
+ * 记账：同 OFD（dup/dup3/F_DUPFD/fork 继承）不冲突且共享一把锁，不同 OFD
+ * 冲突，OFD 锁与 POSIX 锁即使同一进程也互相冲突；OFD 锁在最后一个引用
+ * 关闭（refs 归零）时才释放。 */
+#define T_F_OFD_GETLK       (36u)
+#define T_F_OFD_SETLK       (37u)
+#define T_F_OFD_SETLKW      (38u)
+
+static int32 t39_setlk(t_ctx *c, unsigned long fd, uint32 type,
+                       long long start, long long len)
+{
+    u_flock(T_FLK_OFF, type, T_SEEK_SET, start, len, 0u);
+    return fcntl_call(c, fd, T_F_OFD_SETLK, u_ptr(T_FLK_OFF));
+}
+
+static int32 t39_getlk(t_ctx *c, unsigned long fd, uint32 type,
+                       long long start, long long len)
+{
+    u_flock(T_FLK_OFF, type, T_SEEK_SET, start, len, 0u);
+    return fcntl_call(c, fd, T_F_OFD_GETLK, u_ptr(T_FLK_OFF));
+}
+
+static int32 t39_setlkw(t_ctx *c, unsigned long fd, uint32 type,
+                        long long start, long long len)
+{
+    u_flock(T_FLK_OFF, type, T_SEEK_SET, start, len, 0u);
+    return fcntl_call(c, fd, T_F_OFD_SETLKW, u_ptr(T_FLK_OFF));
+}
+
+/* 冲突回填的五格：l_type / l_whence=SEEK_SET / l_start / l_len / l_pid。 */
+static void t39_expect(uint32 type, long long start, long long len,
+                       uint32 pid, const char *what)
+{
+    ck((flk_u16(T_FLK_OFF) == type) &&
+       (flk_u16(T_FLK_OFF + 2u) == T_SEEK_SET) &&
+       (flk_i64(T_FLK_OFF + 8u) == start) &&
+       (flk_i64(T_FLK_OFF + 16u) == len) &&
+       (u_get32(T_FLK_OFF + 24u) == pid), what);
+}
+
+static void t_t39(t_ctx *c)
+{
+    uint32 fds[2];
+    uint32 i;
+
+    /* ---------- 1. 参数面与对象面：如实 -EINVAL/-EFAULT/-EBADF ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39a.txt", 4096u), 3u,
+         "T39: 打开 /t39a.txt -> fd 3");
+
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    u_get(T_DATA_OFF, fds, 8u);
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 0, 10, 0u);
+    (void)fcntl_call(c, (unsigned long)fds[0], T_F_OFD_SETLK,
+                     u_ptr(T_FLK_OFF));
+    ck_ret(c, -T_EINVAL, "T39: 管道读端 F_OFD_SETLK -> -EINVAL");
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 0, 10, 0u);
+    (void)fcntl_call(c, (unsigned long)fds[1], T_F_OFD_GETLK,
+                     u_ptr(T_FLK_OFF));
+    ck_ret(c, -T_EINVAL, "T39: 管道写端 F_OFD_GETLK -> -EINVAL");
+
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 0, 10, 0u);
+    (void)fcntl_call(c, 0UL, T_F_OFD_SETLK, u_ptr(T_FLK_OFF));
+    ck_ret(c, -T_EINVAL, "T39: 控制台本体（无槽）-> -EINVAL");
+
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 0, 10, 0u);
+    (void)fcntl_call(c, 99UL, T_F_OFD_SETLK, u_ptr(T_FLK_OFF));
+    ck_ret(c, -T_EBADF, "T39: 坏 fd -> -EBADF");
+
+    fresh(c);
+    u_put_str(T_PATH_OFF, "m");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T39: memfd_create -> fd");
+    {
+        unsigned long mfd = (unsigned long)(int32)c->ret;
+
+        u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 0, 10, 0u);
+        (void)fcntl_call(c, mfd, T_F_OFD_SETLK, u_ptr(T_FLK_OFF));
+        ck_ret(c, -T_EINVAL, "T39: memfd 不是记录锁对象 -> -EINVAL");
+    }
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39a.txt", 4096u), 3u,
+         "T39: 参数档重新打开 /t39a.txt -> fd 3");
+
+    u_flock(T_FLK_OFF, 3u, T_SEEK_SET, 0, 10, 0u);
+    ck_lock(c, t39_setlk(c, 3UL, 3u, 0, 10), -T_EINVAL,
+            "T39: l_type 越界 -> -EINVAL");
+
+    u_flock(T_FLK_OFF, T_UNLCK, T_SEEK_SET, 0, 10, 0u);
+    (void)fcntl_call(c, 3UL, T_F_OFD_GETLK, u_ptr(T_FLK_OFF));
+    ck_ret(c, -T_EINVAL, "T39: F_OFD_GETLK 问 F_UNLCK -> -EINVAL");
+
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 0, 10, 123u);
+    (void)fcntl_call(c, 3UL, T_F_OFD_GETLK, u_ptr(T_FLK_OFF));
+    ck_ret(c, -T_EINVAL, "T39: F_OFD_GETLK 输入 l_pid!=0 -> -EINVAL");
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 0, 10, 123u);
+    ck_lock(c, fcntl_call(c, 3UL, T_F_OFD_SETLK, u_ptr(T_FLK_OFF)),
+            -T_EINVAL, "T39: F_OFD_SETLK 输入 l_pid!=0 -> -EINVAL");
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 0, 10, 123u);
+    (void)fcntl_call(c, 3UL, T_F_OFD_SETLKW, u_ptr(T_FLK_OFF));
+    ck_ret(c, -T_EINVAL, "T39: F_OFD_SETLKW 输入 l_pid!=0 -> -EINVAL");
+
+    u_flock(T_FLK_OFF, T_WRLCK, 3u, 0, 10, 0u);
+    ck_lock(c, fcntl_call(c, 3UL, T_F_OFD_SETLK, u_ptr(T_FLK_OFF)),
+            -T_EINVAL, "T39: l_whence 越界 -> -EINVAL");
+
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 0, -1), -T_EINVAL,
+            "T39: 负 l_len -> -EINVAL");
+
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 0, 10, 0u);
+    u_put32(T_FLK_OFF + 12u, 1u);
+    (void)fcntl_call(c, 3UL, T_F_OFD_SETLK, u_ptr(T_FLK_OFF));
+    ck_ret(c, -T_EINVAL, "T39: l_start 高 32 位未符号扩展 -> -EINVAL");
+
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 0, 10, 0u);
+    u_put32(T_FLK_OFF + 20u, 0xFFFFFFFFu);
+    (void)fcntl_call(c, 3UL, T_F_OFD_SETLK, u_ptr(T_FLK_OFF));
+    ck_ret(c, -T_EINVAL, "T39: l_len 高 32 位未符号扩展 -> -EINVAL");
+
+    (void)fcntl_call(c, 3UL, T_F_OFD_SETLK, 0UL);
+    ck_ret(c, -T_EFAULT, "T39: uaddr=0 -> -EFAULT");
+    (void)fcntl_call(c, 3UL, T_F_OFD_SETLK, 0x100UL);
+    ck_ret(c, -T_EFAULT, "T39: uaddr 在窗口外 -> -EFAULT");
+
+    /* ---------- 2. 两次独立 open：冲突闭环与 GETLK 回填 ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39b.txt", 4096u), 3u,
+         "T39 判据2: 第一次 open -> fd 3");
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39b.txt", 4096u), 4u,
+         "T39 判据2: 第二次 open -> fd 4（独立 OFD）");
+
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 0, 10), 0,
+            "T39 判据2: fd3 加 OFD 写锁 [0,10)");
+    ck_lock(c, t39_setlk(c, 4UL, T_WRLCK, 0, 10), -T_EAGAIN,
+            "T39 判据2: 独立 OFD 写锁相交 -> -EAGAIN");
+    ck_lock(c, t39_getlk(c, 4UL, T_WRLCK, 0, 10), 0,
+            "T39 判据2: fd4 F_OFD_GETLK -> 0");
+    t39_expect(T_WRLCK, 0, 10, 7u, "T39 判据2: GETLK 回填锁与 l_pid");
+    ck_lock(c, t39_setlk(c, 4UL, T_WRLCK, 20, 10), 0,
+            "T39 判据2: 不相交的独立 OFD 锁 -> 0");
+    ck_lock(c, t39_setlk(c, 3UL, T_RDLCK, 100, 10), 0,
+            "T39 判据2: fd3 加读锁 [100,110)");
+    ck_lock(c, t39_setlk(c, 4UL, T_RDLCK, 100, 10), 0,
+            "T39 判据2: 两把读锁互不冲突");
+    ck_lock(c, t39_setlk(c, 4UL, T_RDLCK, 120, 10), 0,
+            "T39 判据2: fd4 再占读锁 [120,130)");
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 120, 10), -T_EAGAIN,
+            "T39 判据2: 一读一写相交 -> -EAGAIN");
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 100, 10), -T_EAGAIN,
+            "T39 判据2: 读锁升级撞 fd4 的读锁 -> -EAGAIN");
+    ck_lock(c, t39_setlk(c, 4UL, T_UNLCK, 100, 10), 0,
+            "T39 判据2: fd4 解锁 [100,110)");
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 100, 10), 0,
+            "T39 判据2: 对方解锁后读锁升级成功");
+    ck_lock(c, t39_setlk(c, 3UL, T_UNLCK, 0, 10), 0,
+            "T39 判据2: fd3 解锁 [0,10)");
+    ck_lock(c, t39_setlk(c, 4UL, T_WRLCK, 0, 10), 0,
+            "T39 判据2: 解锁后冲突方加锁成功");
+
+    /* ---------- 3. 同 OFD 不冲突且共享一把锁（dup/dup3/F_DUPFD） ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39c.txt", 4096u), 3u,
+         "T39 判据3: 打开 /t39c.txt -> fd 3");
+    (void)call(c, T_NR_DUP, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 4, "T39 判据3: dup(3) -> 4");
+    (void)call(c, T_NR_DUP3, 3UL, 7UL, 0UL, 0UL);
+    ck_ret(c, 7, "T39 判据3: dup3(3,7) -> 7");
+    (void)fcntl_call(c, 3UL, T_F_DUPFD, 8UL);
+    ck_ret(c, 8, "T39 判据3: F_DUPFD(3,8) -> 8");
+
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 0, 10), 0,
+            "T39 判据3: 源加 OFD 写锁 [0,10)");
+    ck_lock(c, t39_setlk(c, 4UL, T_WRLCK, 0, 10), 0,
+            "T39 判据3: dup 副本同区间再加不冲突");
+    ck_lock(c, t39_setlk(c, 8UL, T_RDLCK, 0, 10), 0,
+            "T39 判据3: F_DUPFD 副本可替换成读锁");
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39c.txt", 4096u), 5u,
+         "T39 判据3: 独立 open -> fd 5");
+    ck_lock(c, t39_setlk(c, 5UL, T_WRLCK, 0, 10), -T_EAGAIN,
+            "T39 判据3: 独立 OFD 撞共享读锁 -> -EAGAIN");
+    ck_lock(c, t39_getlk(c, 5UL, T_WRLCK, 0, 10), 0,
+            "T39 判据3: 独立 OFD F_OFD_GETLK -> 0");
+    t39_expect(T_RDLCK, 0, 10, 7u, "T39 判据3: 看到的是共享的读锁");
+    ck_lock(c, t39_setlk(c, 7UL, T_UNLCK, 0, 10), 0,
+            "T39 判据3: dup3 副本解锁同一把锁");
+    ck_lock(c, t39_setlk(c, 5UL, T_WRLCK, 0, 10), 0,
+            "T39 判据3: 共享锁解锁后独立 OFD 立即可加锁");
+
+    /* 同 OFD 重复加/换锁不额外占格：总共仍只有 1 格属于 OFD A。 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39c.txt", 4096u), 3u,
+         "T39 判据3 容量: 打开 fd 3");
+    (void)call(c, T_NR_DUP, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 4, "T39 判据3 容量: dup -> fd 4");
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 0, 10), 0,
+            "T39 判据3 容量: fd3 写锁 [0,10)");
+    ck_lock(c, t39_setlk(c, 4UL, T_RDLCK, 0, 10), 0,
+            "T39 判据3 容量: fd4 换成读锁");
+    ck_lock(c, t39_setlk(c, 4UL, T_WRLCK, 0, 10), 0,
+            "T39 判据3 容量: fd4 再换回写锁");
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39c.txt", 4096u), 5u,
+         "T39 判据3 容量: 独立 open -> fd 5");
+    for(i = 0u; i < 7u; i++)
+    {
+        ck_lock(c, t39_setlk(c, 5UL, T_WRLCK,
+                             (long long)(1000u + (i * 1000u)), 10), 0,
+                "T39 判据3 容量: 独立 OFD 填剩余 7 格");
+    }
+    ck_lock(c, t39_setlk(c, 5UL, T_WRLCK, 8000, 10), -T_ENOLCK,
+            "T39 判据3 容量: 第 9 把 -> -ENOLCK");
+    ck_lock(c, t39_setlk(c, 4UL, T_UNLCK, 0, 10), 0,
+            "T39 判据3 容量: 副本解锁共享锁");
+    ck_lock(c, t39_setlk(c, 5UL, T_WRLCK, 9000, 10), 0,
+            "T39 判据3 容量: 腾出一格后可再装");
+
+    /* ---------- 4. OFD 锁与 POSIX 锁同一进程也互相冲突 ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39d.txt", 4096u), 3u,
+         "T39 判据4: 打开 fd 3");
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39d.txt", 4096u), 4u,
+         "T39 判据4: 再打开 fd 4（独立 OFD）");
+
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 0, 10, 0u);
+    (void)fcntl_call(c, 3UL, T_F_SETLK, u_ptr(T_FLK_OFF));
+    ck_ret(c, 0, "T39 判据4: 进程先持 POSIX 写锁 [0,10)");
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 0, 10), -T_EAGAIN,
+            "T39 判据4: 同一 fd 下 OFD 锁撞 POSIX 锁 -> -EAGAIN");
+    ck_lock(c, t39_setlk(c, 4UL, T_WRLCK, 0, 10), -T_EAGAIN,
+            "T39 判据4: 另一个 OFD 锁也撞 POSIX 锁 -> -EAGAIN");
+
+    u_flock(T_FLK_OFF, T_UNLCK, T_SEEK_SET, 0, 10, 0u);
+    (void)fcntl_call(c, 3UL, T_F_SETLK, u_ptr(T_FLK_OFF));
+    ck_ret(c, 0, "T39 判据4: POSIX 解锁");
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 0, 10), 0,
+            "T39 判据4: POSIX 解锁后 OFD 锁成功");
+
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 0, 10, 0u);
+    (void)fcntl_call(c, 4UL, T_F_SETLK, u_ptr(T_FLK_OFF));
+    ck_ret(c, -T_EAGAIN, "T39 判据4: 反向 POSIX 锁撞 OFD 锁 -> -EAGAIN");
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 0, 10, 0u);
+    (void)fcntl_call(c, 4UL, T_F_GETLK, u_ptr(T_FLK_OFF));
+    ck_ret(c, 0, "T39 判据4: POSIX F_GETLK 能看到 OFD 锁");
+    t39_expect(T_WRLCK, 0, 10, 7u,
+               "T39 判据4: POSIX GETLK 回填 OFD 锁的 l_pid");
+
+    ck_lock(c, t39_setlk(c, 3UL, T_UNLCK, 0, 10), 0,
+            "T39 判据4: 放掉 OFD 锁");
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 0, 10, 0u);
+    (void)fcntl_call(c, 3UL, T_F_SETLK, u_ptr(T_FLK_OFF));
+    ck_ret(c, 0, "T39 判据4: 进程重新持 POSIX 写锁");
+    ck_lock(c, t39_getlk(c, 4UL, T_WRLCK, 0, 10), 0,
+            "T39 判据4: F_OFD_GETLK 能看到 POSIX 锁");
+    t39_expect(T_WRLCK, 0, 10, 7u,
+               "T39 判据4: OFD GETLK 回填 POSIX 锁的 l_pid");
+    u_flock(T_FLK_OFF, T_UNLCK, T_SEEK_SET, 0, 0, 0u);
+    (void)fcntl_call(c, 3UL, T_F_SETLK, u_ptr(T_FLK_OFF));
+    ck_ret(c, 0, "T39 判据4: 收尾放掉 POSIX 锁");
+
+    /* ---------- 5. F_OFD_GETLK 回填、SEEK_CUR/SEEK_END 基准 ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39e.txt", 1000u), 3u,
+         "T39 判据5: 打开 fd 3（size=1000）");
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39e.txt", 1000u), 4u,
+         "T39 判据5: 打开 fd 4（size=1000）");
+
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 100, 10), 0,
+            "T39 判据5: fd3 锁 [100,110)");
+    (void)call(c, T_NR_LSEEK, 4UL, 105UL, (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, 105, "T39 判据5: fd4 lseek 到 105");
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_CUR, -5, 1, 0u);
+    (void)fcntl_call(c, 4UL, T_F_OFD_GETLK, u_ptr(T_FLK_OFF));
+    ck_ret(c, 0, "T39 判据5: SEEK_CUR 基准取共享 OFD 的 off");
+    t39_expect(T_WRLCK, 100, 10, 7u,
+               "T39 判据5: SEEK_CUR 换算后回填绝对起点 100");
+
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_END, -10, 10, 0u);
+    (void)fcntl_call(c, 3UL, T_F_OFD_SETLK, u_ptr(T_FLK_OFF));
+    ck_ret(c, 0, "T39 判据5: SEEK_END 锁 [990,1000)");
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_END, -10, 10, 0u);
+    (void)fcntl_call(c, 4UL, T_F_OFD_GETLK, u_ptr(T_FLK_OFF));
+    ck_ret(c, 0, "T39 判据5: SEEK_END 基准取 size");
+    t39_expect(T_WRLCK, 990, 10, 7u,
+               "T39 判据5: SEEK_END 换算后回填绝对起点 990");
+
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 900, 0), 0,
+            "T39 判据5: l_len=0 写到 EOF");
+    ck_lock(c, t39_getlk(c, 4UL, T_WRLCK, 950, 10), 0,
+            "T39 判据5: 查询 EOF 锁 -> 0");
+    t39_expect(T_WRLCK, 900, 0, 7u,
+               "T39 判据5: 回填 l_len=0（到 EOF）");
+
+    (void)call(c, T_NR_LSEEK, 4UL, 0UL, (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, 0, "T39 判据5: fd4 lseek 回 0");
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_CUR, -1, 1, 0u);
+    (void)fcntl_call(c, 4UL, T_F_OFD_GETLK, u_ptr(T_FLK_OFF));
+    ck_ret(c, -T_EINVAL, "T39 判据5: SEEK_CUR 负到文件头之前 -> -EINVAL");
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39e.txt", 1000u), 3u,
+         "T39 判据5 无冲突: 打开 fd 3");
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39e.txt", 1000u), 4u,
+         "T39 判据5 无冲突: 打开 fd 4");
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 5000, 20, 0u);
+    (void)fcntl_call(c, 4UL, T_F_OFD_GETLK, u_ptr(T_FLK_OFF));
+    ck_ret(c, 0, "T39 判据5: 无冲突 F_OFD_GETLK -> 0");
+    ck_u((unsigned long)flk_u16(T_FLK_OFF), T_UNLCK,
+         "T39 判据5: 无冲突只把 l_type 改成 F_UNLCK");
+    ck_u((unsigned long)flk_u16(T_FLK_OFF + 2u), T_SEEK_SET,
+         "T39 判据5: 无冲突 l_whence 原样不动");
+    ck(flk_i64(T_FLK_OFF + 8u) == 5000,
+       "T39 判据5: 无冲突 l_start 原样不动");
+    ck(flk_i64(T_FLK_OFF + 16u) == 20,
+       "T39 判据5: 无冲突 l_len 原样不动");
+    ck_u(u_get32(T_FLK_OFF + 24u), 0u,
+         "T39 判据5: 无冲突 l_pid 原样不动");
+
+    /* ---------- 6. UNLCK 切片只切自己身份 ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39f.txt", 20000u), 3u,
+         "T39 判据7: 打开 fd 3");
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39f.txt", 20000u), 4u,
+         "T39 判据7: 打开 fd 4（独立 OFD）");
+
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 1000, 1010), 0,
+            "T39 判据7: fd3 锁 [1000,2010)");
+    ck_lock(c, t39_setlk(c, 3UL, T_UNLCK, 1000, 5), 0,
+            "T39 判据7: 砍头解锁 [1000,1005)");
+    ck_lock(c, t39_getlk(c, 4UL, T_WRLCK, 1000, 1), 0,
+            "T39 判据7: 查 [1000,1001) -> 0");
+    ck_u((unsigned long)flk_u16(T_FLK_OFF), T_UNLCK,
+         "T39 判据7: 砍掉的头部不再挡锁");
+    ck_lock(c, t39_getlk(c, 4UL, T_WRLCK, 1004, 2), 0,
+            "T39 判据7: 查 [1004,1006) -> 0");
+    t39_expect(T_WRLCK, 1005, 1005, 7u,
+               "T39 判据7: 剩下 [1005,2010) 起点回填 1005");
+    ck_lock(c, t39_setlk(c, 3UL, T_UNLCK, 2000, 100), 0,
+            "T39 判据7: 砍尾解锁 [2000,2100)");
+    ck_lock(c, t39_getlk(c, 4UL, T_WRLCK, 1990, 20), 0,
+            "T39 判据7: 查 [1990,2010) -> 0");
+    t39_expect(T_WRLCK, 1005, 995, 7u,
+               "T39 判据7: 砍尾后剩 [1005,2000)");
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39f.txt", 20000u), 3u,
+         "T39 判据7 劈裂: 打开 fd 3");
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39f.txt", 20000u), 4u,
+         "T39 判据7 劈裂: 打开 fd 4（独立 OFD）");
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 2000, 100), 0,
+            "T39 判据7: fd3 锁 [2000,2100)");
+    ck_lock(c, t39_setlk(c, 3UL, T_UNLCK, 2020, 10), 0,
+            "T39 判据7: 中间开洞解锁 [2020,2030)");
+    ck_lock(c, t39_getlk(c, 4UL, T_WRLCK, 2015, 5), 0,
+            "T39 判据7: 查左半段 [2015,2020) -> 0");
+    t39_expect(T_WRLCK, 2000, 20, 7u,
+               "T39 判据7: 左半段 [2000,2020)");
+    ck_lock(c, t39_getlk(c, 4UL, T_WRLCK, 2020, 10), 0,
+            "T39 判据7: 查洞里 [2020,2030) -> 0");
+    ck_u((unsigned long)flk_u16(T_FLK_OFF), T_UNLCK,
+         "T39 判据7: 洞里没有锁");
+    ck_lock(c, t39_getlk(c, 4UL, T_WRLCK, 2030, 5), 0,
+            "T39 判据7: 查右半段 [2030,2035) -> 0");
+    t39_expect(T_WRLCK, 2030, 70, 7u,
+               "T39 判据7: 右半段 [2030,2100)");
+    ck_lock(c, t39_getlk(c, 4UL, T_WRLCK, 2060, 5), 0,
+            "T39 判据7: 查右半段中部 -> 0");
+    t39_expect(T_WRLCK, 2030, 70, 7u,
+               "T39 判据7: 多条冲突报起始偏移最小的那把");
+    ck_lock(c, t39_getlk(c, 4UL, T_WRLCK, 2100, 5), 0,
+            "T39 判据7: 查锁外 [2100,2105) -> 0");
+    ck_u((unsigned long)flk_u16(T_FLK_OFF), T_UNLCK,
+         "T39 判据7: 锁外无冲突");
+
+    ck_lock(c, t39_setlk(c, 4UL, T_WRLCK, 3000, 10), 0,
+            "T39 判据7: 另一 OFD 锁 [3000,3010)");
+    ck_lock(c, t39_setlk(c, 3UL, T_UNLCK, 0, 0), 0,
+            "T39 判据7: 本 OFD 解锁到 EOF");
+    ck_lock(c, t39_getlk(c, 3UL, T_WRLCK, 3000, 10), 0,
+            "T39 判据7: 从 fd3 查另一 OFD 的锁 -> 0");
+    t39_expect(T_WRLCK, 3000, 10, 7u,
+               "T39 判据7: 另一 OFD 的锁不受本 OFD 解锁影响");
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 3000, 10), -T_EAGAIN,
+            "T39 判据7: 另一 OFD 的锁仍在挡着 -> -EAGAIN");
+    ck_lock(c, t39_setlk(c, 4UL, T_UNLCK, 3000, 10), 0,
+            "T39 判据7: 另一 OFD 自己解锁");
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 3000, 10), 0,
+            "T39 判据7: 解锁后 fd3 可加锁");
+
+    /* ---------- 7. 8 格共用容量、满表原子性 ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39g.txt", 20000u), 3u,
+         "T39 判据8: 打开 fd 3");
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39g.txt", 20000u), 4u,
+         "T39 判据8: 打开 fd 4（独立 OFD）");
+    for(i = 0u; i < 8u; i++)
+    {
+        ck_lock(c, t39_setlk(c, 3UL, T_WRLCK,
+                             (long long)(i * 1000u), 10), 0,
+                "T39 判据8: OFD 锁填满 8 格");
+    }
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 8000, 10), -T_ENOLCK,
+            "T39 判据8: 第 9 把 -> -ENOLCK");
+    ck_lock(c, t39_setlk(c, 3UL, T_UNLCK, 0, 10), 0,
+            "T39 判据8: 解锁 [0,10) 腾出一格");
+    ck_lock(c, t39_setlk(c, 4UL, T_WRLCK, 0, 10), 0,
+            "T39 判据8: 腾出的格子可装另一 OFD 的锁");
+    ck_lock(c, t39_setlk(c, 4UL, T_WRLCK, 9000, 10), -T_ENOLCK,
+            "T39 判据8: 混合占满后第 9 把 -> -ENOLCK");
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39g.txt", 20000u), 3u,
+         "T39 判据8 混合: 打开 fd 3");
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39g.txt", 20000u), 4u,
+         "T39 判据8 混合: 打开 fd 4");
+    ck_lock(c, lock_run(c, 3, 10000u, 4u), 0,
+            "T39 判据8: POSIX 先占 4 格");
+    for(i = 0u; i < 4u; i++)
+    {
+        ck_lock(c, t39_setlk(c, 4UL, T_WRLCK,
+                             (long long)(i * 1000u), 10), 0,
+                "T39 判据8: OFD 再占 4 格（共用同一张表）");
+    }
+    ck_lock(c, t39_setlk(c, 4UL, T_WRLCK, 4000, 10), -T_ENOLCK,
+            "T39 判据8: POSIX+OFD 满表第 9 把 -> -ENOLCK");
+    u_flock(T_FLK_OFF, T_UNLCK, T_SEEK_SET, 10000, 10, 0u);
+    (void)fcntl_call(c, 3UL, T_F_SETLK, u_ptr(T_FLK_OFF));
+    ck_ret(c, 0, "T39 判据8: 解锁一把 POSIX 锁");
+    ck_lock(c, t39_setlk(c, 4UL, T_WRLCK, 4000, 10), 0,
+            "T39 判据8: 腾出格子后 OFD 锁可再装");
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39g.txt", 20000u), 3u,
+         "T39 判据8 原子性: 打开 fd 3");
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39g.txt", 20000u), 4u,
+         "T39 判据8 原子性: 打开 fd 4");
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 0, 10), 0,
+            "T39 判据8 原子性: 先锁 [0,10)");
+    for(i = 1u; i < 8u; i++)
+    {
+        ck_lock(c, t39_setlk(c, 3UL, T_WRLCK,
+                             (long long)(i * 1000u), 10), 0,
+                "T39 判据8 原子性: 填满剩余 7 格");
+    }
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 2, 2), -T_ENOLCK,
+            "T39 判据8 原子性: 满表劈裂 [0,10) -> -ENOLCK");
+    ck_lock(c, t39_getlk(c, 4UL, T_WRLCK, 0, 10), 0,
+            "T39 判据8 原子性: 失败后查询原锁 -> 0");
+    t39_expect(T_WRLCK, 0, 10, 7u,
+               "T39 判据8 原子性: 原锁 [0,10) 原样完整");
+    ck_lock(c, t39_setlk(c, 3UL, T_UNLCK, 0, 10), 0,
+            "T39 判据8 原子性: 原锁还完整解得掉");
+    ck_lock(c, t39_setlk(c, 4UL, T_WRLCK, 0, 10), 0,
+            "T39 判据8 原子性: 腾出格子后另一 OFD 可加锁");
+
+    /* ---------- 8. 释放语义：dup 引用计数 / 同路径其它 fd / 别的路径 ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39h.txt", 4096u), 3u,
+         "T39 判据9: 打开 fd 3");
+    (void)call(c, T_NR_DUP, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 4, "T39 判据9: dup(3) -> fd 4（共享 OFD）");
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39h.txt", 4096u), 5u,
+         "T39 判据9: 独立 open -> fd 5");
+
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 0, 10), 0,
+            "T39 判据9: fd3 加 OFD 锁 [0,10)");
+    (void)call(c, T_NR_CLOSE, 4UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T39 判据9: 关掉一个 dup 副本");
+    ck_lock(c, t39_setlk(c, 5UL, T_WRLCK, 0, 10), -T_EAGAIN,
+            "T39 判据9: 锁仍在（还有引用）-> -EAGAIN");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T39 判据9: 关掉最后一个引用");
+    ck_lock(c, t39_setlk(c, 5UL, T_WRLCK, 0, 10), 0,
+            "T39 判据9: 最后引用关闭后 OFD 锁释放");
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39h.txt", 4096u), 3u,
+         "T39 判据9 同路径: 打开 fd 3");
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39h.txt", 4096u), 4u,
+         "T39 判据9 同路径: 打开 fd 4");
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 100, 10, 0u);
+    (void)fcntl_call(c, 3UL, T_F_SETLK, u_ptr(T_FLK_OFF));
+    ck_ret(c, 0, "T39 判据9 同路径: fd3 加 POSIX 锁 [100,110)");
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 200, 10), 0,
+            "T39 判据9 同路径: fd3 加 OFD 锁 [200,210)");
+    (void)call(c, T_NR_CLOSE, 4UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T39 判据9 同路径: 关掉同路径另一个 fd");
+    ck_lock(c, t39_getlk(c, 3UL, T_WRLCK, 100, 10), 0,
+            "T39 判据9 同路径: 查 [100,110) -> 0");
+    ck_u((unsigned long)flk_u16(T_FLK_OFF), T_UNLCK,
+         "T39 判据9 同路径: POSIX 锁随 close 释放");
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39h.txt", 4096u), 4u,
+         "T39 判据9 同路径: 再 open -> fd 4");
+    ck_lock(c, t39_setlk(c, 4UL, T_WRLCK, 200, 10), -T_EAGAIN,
+            "T39 判据9 同路径: OFD 锁不随同路径其它 fd 关闭释放");
+    ck_lock(c, t39_getlk(c, 4UL, T_WRLCK, 200, 10), 0,
+            "T39 判据9 同路径: 另一 OFD 能查到这把锁 -> 0");
+    t39_expect(T_WRLCK, 200, 10, 7u,
+               "T39 判据9 同路径: 锁回填 [200,210)");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T39 判据9 同路径: 关掉持锁的最后一个引用 fd3");
+    ck_lock(c, t39_setlk(c, 4UL, T_WRLCK, 200, 10), 0,
+            "T39 判据9 同路径: OFD 锁最后引用关闭后释放");
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39i.txt", 4096u), 3u,
+         "T39 判据9 别的路径: 打开 /t39i.txt -> fd 3");
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39j.txt", 4096u), 4u,
+         "T39 判据9 别的路径: 打开 /t39j.txt -> fd 4");
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 0, 10), 0,
+            "T39 判据9 别的路径: /t39i.txt 加锁");
+    (void)call(c, T_NR_CLOSE, 4UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T39 判据9 别的路径: 关闭 /t39j.txt 的 fd");
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39i.txt", 4096u), 4u,
+         "T39 判据9 别的路径: 再打开 /t39i.txt -> fd 4");
+    ck_lock(c, t39_setlk(c, 4UL, T_WRLCK, 0, 10), -T_EAGAIN,
+            "T39 判据9 别的路径: 关闭别的路径不影响本路径 OFD 锁");
+
+    /* ---------- 9. reset 清表与 20 次无泄漏 ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39k.txt", 4096u), 3u,
+         "T39 判据10: 打开 fd 3");
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39k.txt", 4096u), 4u,
+         "T39 判据10: 打开 fd 4");
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 0, 10), 0,
+            "T39 判据10: fd3 加 OFD 锁");
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39k.txt", 4096u), 3u,
+         "T39 判据10: reset 后打开 fd 3");
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39k.txt", 4096u), 4u,
+         "T39 判据10: reset 后打开 fd 4");
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 0, 10), 0,
+            "T39 判据10: reset 后加锁成功");
+    ck_lock(c, t39_setlk(c, 4UL, T_WRLCK, 0, 10), -T_EAGAIN,
+            "T39 判据10: 新锁照常冲突（旧锁已清）");
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    for(i = 0u; i < 20u; i++)
+    {
+        ck_u((unsigned long)(uint32)open_as(c, 7, "/t39l.txt", 4096u), 3u,
+             "T39 判据10: 反复 open 拿到 fd 3");
+        ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 0, 10), 0,
+                "T39 判据10: 反复加锁成功（不泄漏）");
+        (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T39 判据10: 反复 close 释放");
+    }
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39l.txt", 4096u), 3u,
+         "T39 判据10: 20 轮后重新打开 fd 3");
+    for(i = 1u; i <= 8u; i++)
+    {
+        ck_lock(c, t39_setlk(c, 3UL, T_WRLCK,
+                             (long long)((i - 1u) * 1000u), 10), 0,
+                "T39 判据10: 20 轮后仍能装满 8 格");
+    }
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 8000, 10), -T_ENOLCK,
+            "T39 判据10: 第 9 把 -> -ENOLCK（无残留锁）");
+
+    /* ---------- 10. F_OFD_SETLKW：-ENOSYS / -EINTR / 挂起重放 ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39m.txt", 4096u), 3u,
+         "T39 判据12: 打开 fd 3");
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39m.txt", 4096u), 4u,
+         "T39 判据12: 打开 fd 4");
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 0, 10), 0,
+            "T39 判据12: fd3 持写锁 [0,10)");
+    g_restart_rc  = -1;
+    g_block_calls = 0;
+    ck_lock(c, t39_setlkw(c, 4UL, T_WRLCK, 0, 10), -T_ENOSYS,
+            "T39 判据12: 端口不能重放 -> -ENOSYS");
+    ck_u((unsigned long)g_block_calls, 0u,
+         "T39 判据12: -ENOSYS 时不睡、不登记");
+
+    ck_lock(c, t39_setlk(c, 3UL, T_UNLCK, 0, 10), 0,
+            "T39 判据12: fd3 解锁");
+    ck_lock(c, t39_setlkw(c, 4UL, T_WRLCK, 0, 10), 0,
+            "T39 判据12: 无冲突 F_OFD_SETLKW 直接成功");
+    ck_lock(c, t39_setlk(c, 4UL, T_UNLCK, 0, 10), 0,
+            "T39 判据12: fd4 解锁");
+
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 0, 10), 0,
+            "T39 判据12: fd3 重新持锁");
+    ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0,
+       "T39 判据12: 安装 SIGUSR1 处理函数");
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    ck_ret(c, 0, "T39 判据12: 给自己的 SIGUSR1 排一个待处理信号");
+    g_block_calls = 0;
+    ck_lock(c, t39_setlkw(c, 4UL, T_WRLCK, 0, 10), -T_EINTR,
+            "T39 判据12: 有待处理未屏蔽信号 -> -EINTR");
+    ck_u((unsigned long)g_block_calls, 0u,
+         "T39 判据12: -EINTR 时不睡");
+
+#if (ARKRTOS_USE_LINUX_FUTEX == 1) || (ARKRTOS_USE_LINUX_SELECT == 1) || \
+    (ARKRTOS_USE_LINUX_SOCKET == 1)
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39m.txt", 4096u), 3u,
+         "T39 判据12 重放: 打开 fd 3");
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39m.txt", 4096u), 4u,
+         "T39 判据12 重放: 打开 fd 4");
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 0, 10), 0,
+            "T39 判据12 重放: fd3 持写锁");
+    g_restart_rc  = 0;
+    g_block_calls = 0;
+    g_wake_calls  = 0;
+    (void)t39_setlkw(c, 4UL, T_WRLCK, 0, 10);
+    ck(c->ret_written == 0, "T39 判据12 重放: 冲突时挂起（不写返回值）");
+    ck_u((unsigned long)g_block_calls, 1u,
+         "T39 判据12 重放: 睡一个时间片");
+    ck_u((unsigned long)g_block_ms, 100u,
+         "T39 判据12 重放: 等待粒度 100ms");
+    ck_lock(c, t39_setlk(c, 3UL, T_UNLCK, 0, 10), 0,
+            "T39 判据12 重放: 持锁方解锁");
+    ck_u((unsigned long)g_wake_calls, 1u,
+         "T39 判据12 重放: 解锁叫醒等待者");
+    ck_lock(c, t39_setlkw(c, 4UL, T_WRLCK, 0, 10), 0,
+            "T39 判据12 重放: 重放这一轮拿到锁");
+    g_restart_rc = -1;
+#endif
+
+    /* ---------- 11. FORK 档：双进程槽与 fork 继承 ---------- */
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    t13_bind(c, 5);
+    t13_bind(c, 6);
+    ck_u((unsigned long)(uint32)open_as(c, 5, "/t39p.txt", 1000u), 3u,
+         "T39/FORK: 任务5 打开 /t39p.txt -> fd 3");
+    ck_u((unsigned long)(uint32)open_as(c, 6, "/t39p.txt", 1000u), 3u,
+         "T39/FORK: 任务6 打开 /t39p.txt -> fd 3");
+    arkrtos_current_task_id = 5;
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 0, 10), 0,
+            "T39/FORK: 任务5 加 OFD 写锁");
+    arkrtos_current_task_id = 6;
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 0, 10), -T_EAGAIN,
+            "T39/FORK: 任务6 独立 OFD 撞锁 -> -EAGAIN");
+    ck_lock(c, t39_getlk(c, 3UL, T_WRLCK, 0, 10), 0,
+            "T39/FORK: 任务6 F_OFD_GETLK -> 0");
+    t39_expect(T_WRLCK, 0, 10, 5u,
+               "T39/FORK: 跨进程 GETLK 回填创建者任务号 5");
+    arkrtos_current_task_id = 5;
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T39/FORK: 任务5 关闭 fd3");
+    arkrtos_current_task_id = 6;
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 0, 10), 0,
+            "T39/FORK: 任务5 关最后引用后任务6 可加锁");
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_elf_fork_calls = 0;
+    g_elf_fork_rc    = ARKRTOS_ELF_OK;
+    g_elf_fork_child = 2;
+    arkrtos_task_table[1].generation = 0u;
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    t13_bind(c, 7);
+    arkrtos_current_task_id = 7;
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39fk.txt", 1000u), 3u,
+         "T39/FORK 继承: 父打开 /t39fk.txt -> fd 3");
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 0, 10), 0,
+            "T39/FORK 继承: 父加 OFD 写锁 [0,10)");
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T39/FORK 继承: clone 回子任务 2");
+
+    arkrtos_current_task_id = 2;
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 0, 10), 0,
+            "T39/FORK 继承: 子继承 fd3（同 OFD）再加锁不冲突");
+    ck_lock(c, t39_setlk(c, 3UL, T_UNLCK, 0, 10), 0,
+            "T39/FORK 继承: 子可经继承副本解锁共享 OFD 锁");
+
+    arkrtos_current_task_id = 7;
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39fk.txt", 1000u), 4u,
+         "T39/FORK 继承: 父另 open -> fd 4");
+    ck_lock(c, t39_setlk(c, 4UL, T_WRLCK, 0, 10), 0,
+            "T39/FORK 继承: 子解锁后父的新 OFD 可加锁");
+    ck_lock(c, t39_setlk(c, 4UL, T_UNLCK, 0, 10), 0,
+            "T39/FORK 继承: 父收掉新 OFD 的锁");
+    (void)call(c, T_NR_CLOSE, 4UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T39/FORK 继承: 父关闭 fd 4");
+
+    ck_lock(c, t39_setlk(c, 3UL, T_WRLCK, 0, 10), 0,
+            "T39/FORK 继承: 父在 fd3 上重新持锁");
+    arkrtos_current_task_id = 2;
+    ck_u((unsigned long)(uint32)open_as(c, 2, "/t39fk.txt", 1000u), 4u,
+         "T39/FORK 继承: 子另 open -> fd 4（新 OFD）");
+    ck_lock(c, t39_setlk(c, 4UL, T_WRLCK, 0, 10), -T_EAGAIN,
+            "T39/FORK 继承: 子新 OFD 撞父共享 OFD 的锁 -> -EAGAIN");
+    (void)call(c, T_NR_CLOSE, 4UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T39/FORK 继承: 子关闭 fd 4");
+    arkrtos_linux_abi_on_task_exit(2);
+
+    arkrtos_current_task_id = 7;
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t39fk.txt", 1000u), 4u,
+         "T39/FORK 继承: 子退出后父另 open -> fd 4");
+    ck_lock(c, t39_setlk(c, 4UL, T_WRLCK, 0, 10), -T_EAGAIN,
+            "T39/FORK 继承: 子退出不释放父共享 OFD 的锁 -> -EAGAIN");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T39/FORK 继承: 父关闭 fd3（最后引用）");
+    ck_lock(c, t39_setlk(c, 4UL, T_WRLCK, 0, 10), 0,
+            "T39/FORK 继承: 父关最后引用后子留下的新 OFD 可加锁");
+#endif /* ARKRTOS_USE_LINUX_FORK == 1 */
+
+    g_restart_rc = -1;
+    fresh(c);
+    arkrtos_current_task_id = 7;
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 int main(void)
@@ -31919,6 +32645,7 @@ int main(void)
     t_t34(&c);
     t_t35(&c);
     t_t38(&c);
+    t_t39(&c);
 #endif
     t_compat_t2d(&c);
     t_flock(&c);

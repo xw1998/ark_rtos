@@ -1520,6 +1520,10 @@ typedef struct
 #define LX_F_GETLK                  (5u)
 #define LX_F_SETLK                  (6u)
 #define LX_F_SETLKW                 (7u)
+/* T39：按打开文件描述记账的记录锁（Linux asm-generic）。 */
+#define LX_F_OFD_GETLK              (36u)
+#define LX_F_OFD_SETLK              (37u)
+#define LX_F_OFD_SETLKW             (38u)
 #define LX_RDLCK                    (0u)
 #define LX_WRLCK                    (1u)
 #define LX_UNLCK                    (2u)
@@ -1682,8 +1686,14 @@ static void lx_ofd_ref_by_idx(uint8 ofdi)
     }
 }
 
+/* T39：OFD 记录锁的回收钩子（定义在 fcntl 记录锁一节）：OFD 最后一个引用归零时
+ * 放掉该 OFD 号名下全部记录锁。 */
+static void lx_rslk_release_ofd(uint16 ofd_id);
+
 static void lx_ofd_unref_by_idx(uint8 ofdi)
 {
+    uint16 dead_id;
+
     if(((uint32)ofdi >= LX_OFD_MAX) || (s_ofd[ofdi].used == 0u))
     {
         return;
@@ -1694,11 +1704,16 @@ static void lx_ofd_unref_by_idx(uint8 ofdi)
     }
     if(s_ofd[ofdi].refs == 0u)
     {
+        dead_id = s_ofd[ofdi].id;
         s_ofd[ofdi].used  = 0u;
         s_ofd[ofdi].id    = 0u;
         s_ofd[ofdi].fl    = 0u;
         s_ofd[ofdi].off   = 0u;
         s_ofd[ofdi].owner = 0;
+        if(dead_id != 0u)
+        {
+            lx_rslk_release_ofd(dead_id);
+        }
     }
 }
 
@@ -6394,7 +6409,8 @@ typedef struct
 {
     uint8  used;
     uint8  type;        /* LX_RDLCK / LX_WRLCK */
-    uint16 owner;       /* 进程槽 + 1；0 = 空条目 */
+    uint8  is_ofd;      /* T39：0 = POSIX 锁，1 = OFD 锁 */
+    uint16 owner;       /* POSIX: 进程槽 + 1；OFD: OFD 号；0 = 空条目 */
     int32  pid;         /* 加锁者（F_GETLK 回填给询问方） */
     uint32 start;
     uint32 len;         /* 0 = 到 EOF */
@@ -6533,7 +6549,7 @@ static int32 lx_rslk_alloc(void)
 /* 找一把与 [start,end) 冲突的别人的锁：只看同一个 path、有交集、且「我要
  * 写或者它要写」（两把读锁不冲突）。多把里报**起始偏移最小**的那把——
  * Linux 也是这么挑的（f_pos 最小者）。-1 = 没有冲突。 */
-static int32 lx_rslk_conflict(uint16 owner, const char *path,
+static int32 lx_rslk_conflict(uint16 owner, uint8 is_ofd, const char *path,
                               uint32 start, uint32 end, uint8 type)
 {
     uint32 i;
@@ -6544,7 +6560,8 @@ static int32 lx_rslk_conflict(uint16 owner, const char *path,
         uint32 bs;
         uint32 be;
 
-        if((s_rslk[i].used == 0u) || (s_rslk[i].owner == owner))
+        if((s_rslk[i].used == 0u) ||
+           ((s_rslk[i].owner == owner) && (s_rslk[i].is_ofd == is_ofd)))
         {
             continue;
         }
@@ -6573,7 +6590,8 @@ static int32 lx_rslk_conflict(uint16 owner, const char *path,
 /* 把 owner 在 path 上与 [start,end) 相交的那部分切掉：整段覆盖就整条删，
  * 砍头/砍尾就缩短，中间开洞就劈成两条。劈裂要空位，所以**先数清楚**，
  * 不够就回 -ENOLCK 且一个字节都不改（不能留下半截状态）。 */
-static int32 lx_rslk_cut(uint16 owner, const char *path, uint32 start, uint32 end)
+static int32 lx_rslk_cut(uint16 owner, uint8 is_ofd, const char *path,
+                         uint32 start, uint32 end)
 {
     uint32 i;
     uint32 free_n = 0u;
@@ -6589,7 +6607,7 @@ static int32 lx_rslk_cut(uint16 owner, const char *path, uint32 start, uint32 en
             free_n++;
             continue;
         }
-        if((s_rslk[i].owner != owner) ||
+        if((s_rslk[i].owner != owner) || (s_rslk[i].is_ofd != is_ofd) ||
            (lx_rslk_same_path(s_rslk[i].path, path) == 0u))
         {
             continue;
@@ -6615,6 +6633,7 @@ static int32 lx_rslk_cut(uint16 owner, const char *path, uint32 start, uint32 en
         uint32 be;
 
         if((s_rslk[i].used == 0u) || (s_rslk[i].owner != owner) ||
+           (s_rslk[i].is_ofd != is_ofd) ||
            (lx_rslk_same_path(s_rslk[i].path, path) == 0u))
         {
             continue;
@@ -6657,8 +6676,9 @@ static int32 lx_rslk_cut(uint16 owner, const char *path, uint32 start, uint32 en
 
 /* 加一把锁。语义按 POSIX：先把自己在相交区间里的旧锁切掉，再放进新锁。
  * 空位要够「自己那把 + 劈裂需要的」，不够就 -ENOLCK（先数后改）。 */
-static int32 lx_rslk_install(uint16 owner, int32 pid, const char *path,
-                             uint32 start, uint32 len, uint8 type)
+static int32 lx_rslk_install(uint16 owner, uint8 is_ofd, int32 pid,
+                             const char *path, uint32 start, uint32 len,
+                             uint8 type)
 {
     uint32 i;
     uint32 free_n = 0u;
@@ -6677,7 +6697,7 @@ static int32 lx_rslk_install(uint16 owner, int32 pid, const char *path,
             free_n++;
             continue;
         }
-        if((s_rslk[i].owner != owner) ||
+        if((s_rslk[i].owner != owner) || (s_rslk[i].is_ofd != is_ofd) ||
            (lx_rslk_same_path(s_rslk[i].path, path) == 0u))
         {
             continue;
@@ -6701,7 +6721,7 @@ static int32 lx_rslk_install(uint16 owner, int32 pid, const char *path,
     {
         return -LX_ENOLCK;
     }
-    rc = lx_rslk_cut(owner, path, start, end);
+    rc = lx_rslk_cut(owner, is_ofd, path, start, end);
     if(rc != 0)
     {
         return rc;
@@ -6711,9 +6731,10 @@ static int32 lx_rslk_install(uint16 owner, int32 pid, const char *path,
     {
         return -LX_ENOLCK;              /* 数过的账，不该发生 */
     }
-    s_rslk[(uint32)f].used  = 1u;
-    s_rslk[(uint32)f].type  = type;
-    s_rslk[(uint32)f].owner = owner;
+    s_rslk[(uint32)f].used   = 1u;
+    s_rslk[(uint32)f].type   = type;
+    s_rslk[(uint32)f].is_ofd = is_ofd;
+    s_rslk[(uint32)f].owner  = owner;
     s_rslk[(uint32)f].pid   = pid;
     s_rslk[(uint32)f].start = start;
     s_rslk[(uint32)f].len   = len;
@@ -6785,7 +6806,8 @@ static void lx_rslk_release_path(uint32 slot, const char *path)
     crit = ARKRTOS_ENTER_CRITICAL();
     for(i = 0u; i < LX_RSLK_MAX; i++)
     {
-        if((s_rslk[i].used != 0u) && (s_rslk[i].owner == owner) &&
+        if((s_rslk[i].used != 0u) && (s_rslk[i].is_ofd == 0u) &&
+           (s_rslk[i].owner == owner) &&
            (lx_rslk_same_path(s_rslk[i].path, path) != 0u))
         {
             s_rslk[i].used = 0u;
@@ -6816,7 +6838,37 @@ static void lx_rslk_release_owner(uint32 slot)
     crit = ARKRTOS_ENTER_CRITICAL();
     for(i = 0u; i < LX_RSLK_MAX; i++)
     {
-        if((s_rslk[i].used != 0u) && (s_rslk[i].owner == owner))
+        if((s_rslk[i].used != 0u) && (s_rslk[i].is_ofd == 0u) &&
+           (s_rslk[i].owner == owner))
+        {
+            s_rslk[i].used = 0u;
+            n++;
+        }
+    }
+    ARKRTOS_EXIT_CRITICAL(crit);
+    if(n != 0u)
+    {
+        lx_rslk_wake_all();
+    }
+}
+
+/* T39：OFD 最后一个引用归零：这个 OFD 名下的记录锁全部释放。与进程槽重置
+ * 同一套唤醒约定（伪唤醒无害，重放那一轮自己判条件）。 */
+static void lx_rslk_release_ofd(uint16 ofd_id)
+{
+    uint32 i;
+    uint32 n = 0u;
+    uint32 crit;
+
+    if(ofd_id == 0u)
+    {
+        return;
+    }
+    crit = ARKRTOS_ENTER_CRITICAL();
+    for(i = 0u; i < LX_RSLK_MAX; i++)
+    {
+        if((s_rslk[i].used != 0u) && (s_rslk[i].is_ofd != 0u) &&
+           (s_rslk[i].owner == ofd_id))
         {
             s_rslk[i].used = 0u;
             n++;
@@ -6909,6 +6961,8 @@ static int32 lx_fcntl_lock(void *p_ctx, int32 slot, int32 idx, uint32 cmd,
     uint32   len;
     uint32   end;
     uint16   owner;
+    uint8    is_ofd;
+    uint8    is_get;
 
     if((slot < 0) || ((uint32)slot >= (uint32)LX_PROC_MAX))
     {
@@ -6936,15 +6990,27 @@ static int32 lx_fcntl_lock(void *p_ctx, int32 slot, int32 idx, uint32 cmd,
     }
     type   = (uint32)lx_rslk_rd16(&lbuf[LX_RSLK_O_TYPE]);
     whence = (uint32)lx_rslk_rd16(&lbuf[LX_RSLK_O_WHENCE]);
+    is_ofd = (uint8)((cmd == (uint32)LX_F_OFD_GETLK) ||
+                     (cmd == (uint32)LX_F_OFD_SETLK) ||
+                     (cmd == (uint32)LX_F_OFD_SETLKW));
+    is_get = (uint8)((cmd == (uint32)LX_F_GETLK) ||
+                     (cmd == (uint32)LX_F_OFD_GETLK));
     if(type > (uint32)LX_UNLCK)
     {
         lx_rslk_forget(me);
         return -LX_EINVAL;
     }
-    if((cmd == LX_F_GETLK) && (type == (uint32)LX_UNLCK))
+    if((is_get != 0u) && (type == (uint32)LX_UNLCK))
     {
         /* Linux：问「有一把解锁的锁吗」没有意义，直接 EINVAL，
          * 不回一把假锁。 */
+        lx_rslk_forget(me);
+        return -LX_EINVAL;
+    }
+    if((is_ofd != 0u) && (lx_rslk_rd32(&lbuf[LX_RSLK_O_PID]) != 0u))
+    {
+        /* T39：Linux 对 F_OFD_GETLK/F_OFD_SETLK/F_OFD_SETLKW 要求调用方
+         * 给出的 l_pid 必须为 0，否则 -EINVAL。 */
         lx_rslk_forget(me);
         return -LX_EINVAL;
     }
@@ -6987,11 +7053,23 @@ static int32 lx_fcntl_lock(void *p_ctx, int32 slot, int32 idx, uint32 cmd,
     }
     len   = (uint32)len32;
     end   = lx_rslk_end(start, len);
-    owner = (uint16)((uint32)slot + 1u);
-
-    if(cmd == LX_F_GETLK)
+    if(is_ofd != 0u)
     {
-        hit = lx_rslk_conflict(owner, p_fd->path, start, end, (uint8)type);
+        owner = lx_ofd_f(p_fd)->id;
+        if(owner == 0u)
+        {
+            lx_rslk_forget(me);
+            return -LX_EINVAL;
+        }
+    }
+    else
+    {
+        owner = (uint16)((uint32)slot + 1u);
+    }
+
+    if(is_get != 0u)
+    {
+        hit = lx_rslk_conflict(owner, is_ofd, p_fd->path, start, end, (uint8)type);
         if(hit < 0)
         {
             /* 无冲突：只把 l_type 改成 F_UNLCK，其余四格不动（Linux 也不动）。 */
@@ -7014,20 +7092,23 @@ static int32 lx_fcntl_lock(void *p_ctx, int32 slot, int32 idx, uint32 cmd,
     }
     if(type == (uint32)LX_UNLCK)
     {
-        rc = lx_rslk_cut(owner, p_fd->path, start, end);
-        lx_rslk_forget(me);
+        rc = lx_rslk_cut(owner, is_ofd, p_fd->path, start, end);
         if(rc != 0)
         {
+            lx_rslk_forget(me);
             return rc;
         }
-        /* 解锁可能放开一个正在等的写者：定向叫醒这个文件上的等待者。 */
+        /* 解锁可能放开一个正在等的写者：定向叫醒这个文件上的等待者。
+         * 先叫醒再撤自己的等待登记：同一任务在对话档下可能既是等待者又是解锁方，
+         * 假唤醒无害；先撤登记再叫醒就永远叫不醒别人。 */
         lx_rslk_wake(p_fd->path);
+        lx_rslk_forget(me);
         return 0;
     }
-    hit = lx_rslk_conflict(owner, p_fd->path, start, end, (uint8)type);
+    hit = lx_rslk_conflict(owner, is_ofd, p_fd->path, start, end, (uint8)type);
     if(hit >= 0)
     {
-        if(cmd == LX_F_SETLK)
+        if((cmd == (uint32)LX_F_SETLK) || (cmd == (uint32)LX_F_OFD_SETLK))
         {
             lx_rslk_forget(me);
             return -LX_EAGAIN;
@@ -7039,7 +7120,7 @@ static int32 lx_fcntl_lock(void *p_ctx, int32 slot, int32 idx, uint32 cmd,
         }
         return lx_rslk_sleep(p_ctx, me, slot, idx);
     }
-    rc = lx_rslk_install(owner, me, p_fd->path, start, len, (uint8)type);
+    rc = lx_rslk_install(owner, is_ofd, me, p_fd->path, start, len, (uint8)type);
     lx_rslk_forget(me);
     return rc;
 }
@@ -7437,7 +7518,9 @@ static int32 lx_fd_owner_cmd(int32 idx, uint32 cmd, int32 who)
  *   * 记录锁只落在**普通文件**上（管道/套接字/控制台 -EINVAL），所有者是
  *     进程槽，文件身份是路径。F_SETLKW 挂起按 LX_WAIT_SLICE_MS 时间片
  *     重放，没有死锁检测（Linux 会回 -EDEADLK 的那种情形本层会一直等），
- *     也没有 OFD 锁与租约（F_OFD_* / F_SETLEASE 回 -EINVAL）。 */
+ *     也没有租约（F_SETLEASE/F_GETLEASE 回 -EINVAL）。T39 起 OFD 记录锁
+ *     （F_OFD_GETLK/F_OFD_SETLK/F_OFD_SETLKW）按 OFD 号记账，与 POSIX 锁
+ *     共用 8 格表且互相冲突，最后一个 OFD 引用关闭才释放。 */
 /* T35：F_ADD_SEALS / F_GET_SEALS（mm/memfd.c 的 memfd_add_seals/memfd_get_seals）。
  * F_ADD_SEALS 判序：只读 fd 先 -EPERM → 未知位 -EINVAL → 非 memfd -EINVAL →
  * 已有 F_SEAL_SEAL -EPERM → 加 F_SEAL_EXEC 隐式并四位 → 置位回 0。
@@ -7553,6 +7636,9 @@ static int32 lx_fcntl(void *p_ctx)
     case LX_F_GETLK:
     case LX_F_SETLK:
     case LX_F_SETLKW:
+    case LX_F_OFD_GETLK:
+    case LX_F_OFD_SETLK:
+    case LX_F_OFD_SETLKW:
         {
             int32 slot = (int32)lx_proc_cur();
 
@@ -36223,6 +36309,17 @@ void arkrtos_linux_abi_reset(void)
         s_sel_deadline[i] = 0u;
     }
 #endif
+    /* T39：记录锁表（含 OFD 锁）与等待登记一起清：进程槽循环已清掉 POSIX 锁，
+     * 这里兜住 OFD 锁与在途 SCM 快照持 OFD 的残余。 */
+    for(i = 0u; i < LX_RSLK_MAX; i++)
+    {
+        s_rslk[i].used    = 0u;
+        s_rslk[i].path[0] = 0;
+    }
+    for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        s_rslk_wait[i].used = 0u;
+    }
     /* flock 锁表、等待登记与临时信号屏蔽一起清：这是「内核复位」口径，留着
      * 旧锁会让复位后的第一个进程莫名其妙地拿不到文件。 */
     for(i = 0u; i < LX_FLOCK_MAX; i++)
