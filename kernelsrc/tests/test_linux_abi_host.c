@@ -27519,6 +27519,841 @@ static void t_t32(t_ctx *c)
     (void)arkrtos_linux_abi_on_task_exit(7);
 }
 
+/* ============================================================ T33 批
+ * socketpair(SOCK_STREAM) 的 splice 与 SCM_RIGHTS 消费边界：字节走内核
+ * 缓冲中转（LX_IO_CHUNK 泵，非零拷贝）；只接 STREAM→管道写端；非阻塞看
+ * SPLICE_F_NONBLOCK / 入端 socket fd / 出端管道 fd 三个来源；源空/目标满
+ * 按管道语义挂起重放（不可重放档如实 -ENOSYS）；EOF/len=0/未知 flags/
+ * 管道状态错位/信号打断/偏移判序逐条对表；带 fd 的 SCM 记录按 Linux
+ * unix_stream_splice_read(state.msg==NULL) 读完报文尾即停，fd 引用被丢弃
+ * （不装新 fd），队列记录按字节推进。SCM 段只在 socket 档（ILP32）编入。 */
+#define T33_FD      (0x24000u)
+#define T33_PF      (0x24020u)
+#define T33_OPF     (0x24040u)
+#define T33_FD2     (0x24060u)
+#define T33_OFF0    (0x24080u)
+#define T33_OFF7    (0x240A0u)
+#define T33_MSG     (0x24100u)
+#define T33_IOV     (0x24160u)
+#define T33_CTL     (0x241A0u)
+#define T33_RCTL    (0x24200u)
+#define T33_DAT     (0x24300u)
+#define T33_RDAT    (0x24500u)
+
+static void t33_pair(t_ctx *c, uint32 stype, uint32 off, int32 *out)
+{
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)(stype | T_SOCK_NONBLOCK), 0UL, u_ptr(off));
+    ck_ret(c, 0, "T33 建 NONBLOCK socketpair");
+    u_get(off, out, 8u);
+}
+
+static void t33_bpair(t_ctx *c, int32 *out)
+{
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T33_FD));
+    ck_ret(c, 0, "T33 建阻塞 STREAM socketpair");
+    u_get(T33_FD, out, 8u);
+}
+
+static void t33_pipe(t_ctx *c, uint32 off, uint32 flags, int32 *out)
+{
+    (void)call(c, T_NR_PIPE2, u_ptr(off), (unsigned long)flags, 0UL, 0UL);
+    ck_ret(c, 0, "T33 建管道");
+    u_get(off, out, 8u);
+}
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1) && (T_ABI_ILP32 == 1)
+/* SCM 投递通路自检：发一条带 SCM_RIGHTS 的 2 字节消息，收侧验数据、cmsg
+ * 四个字段、新 fd 读到管道内容，最后关掉新 fd 与管道两端。 */
+static void t33_scm_clean(t_ctx *c, int32 f0, int32 f1)
+{
+    int32 cp[2];
+    int32 nfd;
+
+    t33_pipe(c, T33_PF, 0u, cp);
+    memcpy(&g_user[T33_DAT], "ZZ", 2u);
+    (void)call(c, T_NR_WRITE, (unsigned long)cp[1], u_ptr(T33_DAT), 2UL, 0UL);
+    ck_ret(c, 2, "T33 clean 管道写 ZZ");
+    t31_cmsg(T33_CTL, 16u, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+    u_put32(T33_CTL + 12u, (uint32)cp[0]);
+    memcpy(&g_user[T33_DAT], "ok", 2u);
+    t31_iov1(T33_IOV, (uint32)u_ptr(T33_DAT), 2u);
+    t31_msg(T33_MSG, (uint32)u_ptr(T33_IOV), 1u, (uint32)u_ptr(T33_CTL), 16u, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)f0, u_ptr(T33_MSG), 0UL, 0UL);
+    ck_ret(c, 2, "T33 clean sendmsg 带 fd 发 ok");
+    t31_iov1(T33_IOV, (uint32)u_ptr(T33_RDAT), 8u);
+    t31_msg(T33_MSG, (uint32)u_ptr(T33_IOV), 1u, (uint32)u_ptr(T33_RCTL), 16u, 0u);
+    (void)call(c, T_NR_RECVMSG, (unsigned long)f1, u_ptr(T33_MSG), 0UL, 0UL);
+    ck_ret(c, 2, "T33 clean recvmsg 收 ok + fd");
+    ck(memcmp(&g_user[T33_RDAT], "ok", 2u) == 0, "T33 clean 收到数据 ok");
+    ck_u((unsigned long)(u_get32(T33_MSG + T31_MSG_FLAGS) & (uint32)T_MSG_CTRUNC),
+         0UL, "T33 clean 无 MSG_CTRUNC");
+    ck_u((unsigned long)u_get32(T33_RCTL + 0u), 16u, "T33 clean cmsg_len == 16");
+    ck_u((unsigned long)u_get32(T33_RCTL + 4u), 1u, "T33 clean cmsg_level == SOL_SOCKET");
+    ck_u((unsigned long)u_get32(T33_RCTL + 8u), 1u, "T33 clean cmsg_type == SCM_RIGHTS");
+    nfd = (int32)u_get32(T33_RCTL + 12u);
+    ck(nfd >= 3, "T33 clean 新 fd 号有效(>=3)");
+    (void)call(c, T_NR_READ, (unsigned long)nfd, u_ptr(T33_RDAT), 8UL, 0UL);
+    ck_ret(c, 2, "T33 clean 新 fd 读到管道里的 ZZ");
+    ck(memcmp(&g_user[T33_RDAT], "ZZ", 2u) == 0, "T33 clean 新 fd 内容 ZZ");
+    (void)call(c, T_NR_CLOSE, (unsigned long)nfd, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_CLOSE, (unsigned long)cp[0], 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_CLOSE, (unsigned long)cp[1], 0UL, 0UL, 0UL);
+}
+#endif /* SOCKET && ILP32 */
+
+static void t_t33(t_ctx *c)
+{
+    int32  fds[2];
+    int32  fds2[2];
+    int32  pf[2];
+    int32  opf[2];
+    uint8  buf[16];
+    uint8  big[256];
+    uint32 saved_ms = g_ms;
+    uint32 i;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+
+    /* ---- ② 基本搬运：STREAM socketpair → 管道写端 ---- */
+    t33_pair(c, T_SOCK_STREAM, T33_FD, fds);
+    t33_pipe(c, T33_PF, 0u, pf);
+    memcpy(&g_user[T33_DAT], "HELLO", 5u);
+    (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T33_DAT), 5UL, 0UL);
+    ck_ret(c, 5, "T33 sendto 发 HELLO");
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                 (unsigned long)pf[1], 0UL, 5UL, 0UL);
+    ck_ret(c, 5, "T33 splice socketpair→pipe 搬 5 字节");
+    (void)call(c, T_NR_READ, (unsigned long)pf[0], u_ptr(T33_RDAT), 16UL, 0UL);
+    ck_ret(c, 5, "T33 管道读回 5 字节");
+    ck(memcmp(&g_user[T33_RDAT], "HELLO", 5u) == 0, "T33 搬运内容 HELLO");
+    (void)call(c, T_NR_RECVFROM, (unsigned long)fds[1], u_ptr(T33_RDAT), 16UL,
+               (unsigned long)T_MSG_DONTWAIT);
+    ck_ret(c, -T_EAGAIN, "T33 splice 后源端已空 recvfrom DONTWAIT -EAGAIN");
+
+    /* ---- ③ 短读与字节流：多次短 splice 不丢不重，200 字节分两泵 ---- */
+    fresh(c);
+    t33_pair(c, T_SOCK_STREAM, T33_FD, fds);
+    t33_pipe(c, T33_PF, 0u, pf);
+    t33_pipe(c, T33_OPF, 0u, opf);
+    memcpy(&g_user[T33_DAT], "abcde", 5u);
+    (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T33_DAT), 5UL, 0UL);
+    ck_ret(c, 5, "T33 短读前发 abcde");
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                 (unsigned long)pf[1], 0UL, 3UL, 0UL);
+    ck_ret(c, 3, "T33 splice len=3 只搬 3 字节");
+    (void)call(c, T_NR_READ, (unsigned long)pf[0], u_ptr(T33_RDAT), 16UL, 0UL);
+    ck_ret(c, 3, "T33 管道读回 3 字节");
+    ck(memcmp(&g_user[T33_RDAT], "abc", 3u) == 0, "T33 短读内容 abc");
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                 (unsigned long)pf[1], 0UL, 8UL, 0UL);
+    ck_ret(c, 2, "T33 splice len=8 源只剩 2 字节");
+    (void)call(c, T_NR_READ, (unsigned long)pf[0], u_ptr(T33_RDAT), 16UL, 0UL);
+    ck_ret(c, 2, "T33 续读 2 字节");
+    ck(memcmp(&g_user[T33_RDAT], "de", 2u) == 0, "T33 续读内容 de");
+    memcpy(&g_user[T33_DAT], "1234", 4u);
+    (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T33_DAT), 4UL, 0UL);
+    ck_ret(c, 4, "T33 字节流第一段 1234");
+    memcpy(&g_user[T33_DAT], "5678", 4u);
+    (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T33_DAT), 4UL, 0UL);
+    ck_ret(c, 4, "T33 字节流第二段 5678");
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                 (unsigned long)pf[1], 0UL, 8UL, 0UL);
+    ck_ret(c, 8, "T33 STREAM 两次发送合并搬 8 字节");
+    (void)call(c, T_NR_READ, (unsigned long)pf[0], u_ptr(T33_RDAT), 16UL, 0UL);
+    ck_ret(c, 8, "T33 合并读回 8 字节");
+    ck(memcmp(&g_user[T33_RDAT], "12345678", 8u) == 0, "T33 合并内容 12345678");
+    for(i = 0u; i < 200u; i++) { big[i] = (uint8)i; }
+    memcpy(&g_user[T33_DAT], big, 200u);
+    (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T33_DAT), 200UL, 0UL);
+    ck_ret(c, 200, "T33 发 200 字节");
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                 (unsigned long)opf[1], 0UL, 200UL, 0UL);
+    ck_ret(c, 200, "T33 splice 200 字节走两泵（128+72）");
+    (void)call(c, T_NR_READ, (unsigned long)opf[0], u_ptr(T33_RDAT), 256UL, 0UL);
+    ck_ret(c, 200, "T33 从目标管道读回 200 字节");
+    ck_u((unsigned long)g_user[T33_RDAT], 0UL, "T33 200 字节首字节 0");
+    ck_u((unsigned long)g_user[T33_RDAT + 199u], 199UL, "T33 200 字节末字节 199");
+
+    /* ---- ④ 非阻塞三个来源：flags / 入端 socket / 出端管道 ---- */
+    fresh(c);
+    t33_bpair(c, fds);
+    t33_pipe(c, T33_PF, 0u, pf);
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                 (unsigned long)pf[1], 0UL, 4UL, (unsigned long)T_SPLICE_F_NONBLOCK);
+    ck_ret(c, -T_EAGAIN, "T33 阻塞两端 + SPLICE_F_NONBLOCK 空源 -EAGAIN");
+
+    fresh(c);
+    t33_pair(c, T_SOCK_STREAM, T33_FD, fds);
+    t33_pipe(c, T33_PF, 0u, pf);
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                 (unsigned long)pf[1], 0UL, 4UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T33 入端 socket 为 NONBLOCK 时 flags=0 仍 -EAGAIN");
+
+    fresh(c);
+    t33_bpair(c, fds);
+    t33_pipe(c, T33_PF, (uint32)T_O_NONBLOCK, pf);
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                 (unsigned long)pf[1], 0UL, 4UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T33 出端管道为 NONBLOCK 时 flags=0 仍 -EAGAIN");
+
+    /* ---- ⑤ 源空挂起重放（不可重放档如实 -ENOSYS） ---- */
+#if defined(ARKRTOS_HOST_NO_PORT_RESTART)
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    t33_bpair(c, fds);
+    t33_pipe(c, T33_PF, 0u, pf);
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                 (unsigned long)pf[1], 0UL, 5UL, 0UL);
+    ck_pending(c, "T33 空源阻塞登记重放");
+    ck_u((unsigned long)g_block_calls, 1UL, "T33 空源阻塞睡一个时间片");
+    arkrtos_current_task_id = 5;
+    memcpy(&g_user[T33_DAT], "HELLO", 5u);
+    (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T33_DAT), 5UL, 0UL);
+    ck_ret(c, 5, "T33 对侧任务 sendto 发 HELLO");
+    arkrtos_current_task_id = 7;
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                 (unsigned long)pf[1], 0UL, 5UL, 0UL);
+    ck_ret(c, 5, "T33 重放 splice 搬 5 字节");
+    (void)call(c, T_NR_READ, (unsigned long)pf[0], u_ptr(T33_RDAT), 16UL, 0UL);
+    ck_ret(c, 5, "T33 重放后管道读到 5 字节");
+    ck(memcmp(&g_user[T33_RDAT], "HELLO", 5u) == 0, "T33 重放内容 HELLO");
+    ck_u((unsigned long)g_block_calls, 1UL, "T33 重放成功不再睡");
+    g_restart_rc = -1;
+    g_block_calls = 0;
+#else
+    fresh(c);
+    g_block_calls = 0;
+    t33_bpair(c, fds);
+    t33_pipe(c, T33_PF, 0u, pf);
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                 (unsigned long)pf[1], 0UL, 5UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T33 档位不可重放时阻塞 splice -ENOSYS");
+    ck_u((unsigned long)g_block_calls, 0UL, "T33 阻塞 splice -ENOSYS 不睡");
+#endif
+
+    /* ---- ⑥ EOF / shutdown ---- */
+    fresh(c);
+    t33_pair(c, T_SOCK_STREAM, T33_FD, fds);
+    t33_pipe(c, T33_PF, 0u, pf);
+    memcpy(&g_user[T33_DAT], "abc", 3u);
+    (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T33_DAT), 3UL, 0UL);
+    ck_ret(c, 3, "T33 关对端前发 abc");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T33 关闭 socketpair 写端");
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                 (unsigned long)pf[1], 0UL, 8UL, 0UL);
+    ck_ret(c, 3, "T33 对端关闭后 splice 搬完剩余 3 字节");
+    (void)call(c, T_NR_READ, (unsigned long)pf[0], u_ptr(T33_RDAT), 16UL, 0UL);
+    ck_ret(c, 3, "T33 管道读回 3 字节");
+    ck(memcmp(&g_user[T33_RDAT], "abc", 3u) == 0, "T33 EOF 前内容 abc");
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                 (unsigned long)pf[1], 0UL, 8UL, 0UL);
+    ck_ret(c, 0, "T33 对端关闭后再 splice 回 0(EOF)");
+
+    fresh(c);
+    t33_pair(c, T_SOCK_STREAM, T33_FD, fds);
+    t33_pipe(c, T33_PF, 0u, pf);
+    memcpy(&g_user[T33_DAT], "xy", 2u);
+    (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T33_DAT), 2UL, 0UL);
+    ck_ret(c, 2, "T33 shutdown 前发 xy");
+    (void)call(c, T_NR_SHUTDOWN, (unsigned long)fds[0], (unsigned long)T_SHUT_WR,
+               0UL, 0UL);
+    ck_ret(c, 0, "T33 对端 shutdown(SHUT_WR)");
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                 (unsigned long)pf[1], 0UL, 8UL, 0UL);
+    ck_ret(c, 2, "T33 SHUT_WR 后 splice 搬完剩余 2 字节");
+    (void)call(c, T_NR_READ, (unsigned long)pf[0], u_ptr(T33_RDAT), 16UL, 0UL);
+    ck_ret(c, 2, "T33 管道读回 2 字节");
+    ck(memcmp(&g_user[T33_RDAT], "xy", 2u) == 0, "T33 SHUT_WR 前内容 xy");
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                 (unsigned long)pf[1], 0UL, 8UL, 0UL);
+    ck_ret(c, 0, "T33 SHUT_WR 后 splice 回 0");
+
+    fresh(c);
+    t33_pair(c, T_SOCK_STREAM, T33_FD, fds);
+    t33_pipe(c, T33_PF, 0u, pf);
+    (void)call(c, T_NR_SHUTDOWN, (unsigned long)fds[1], (unsigned long)T_SHUT_RD,
+               0UL, 0UL);
+    ck_ret(c, 0, "T33 本端 shutdown(SHUT_RD)");
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                 (unsigned long)pf[1], 0UL, 8UL, 0UL);
+    ck_ret(c, 0, "T33 本端 SHUT_RD 后 splice 回 0");
+
+    /* ---- ⑦ 目标管道状态：满 / 满后腾空 / 只剩 6 空位 / 无读者 EPIPE ---- */
+    fresh(c);
+    t33_pair(c, T_SOCK_STREAM, T33_FD, fds);
+    t33_pipe(c, T33_PF, 0u, pf);
+    memcpy(&g_user[T33_DAT], "HELLO", 5u);
+    (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T33_DAT), 5UL, 0UL);
+    ck_ret(c, 5, "T33 满管道前发 HELLO");
+    memset(big, 0xAA, 256u);
+    memcpy(&g_user[T33_DAT], big, 256u);
+    (void)call(c, T_NR_WRITE, (unsigned long)pf[1], u_ptr(T33_DAT), 256UL, 0UL);
+    ck_ret(c, 256, "T33 目标管道写满 256 字节");
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                 (unsigned long)pf[1], 0UL, 5UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T33 目标管道满且入端 NONBLOCK → -EAGAIN");
+
+#if defined(ARKRTOS_HOST_NO_PORT_RESTART)
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    t33_bpair(c, fds);
+    t33_pipe(c, T33_PF, 0u, pf);
+    memcpy(&g_user[T33_DAT], "HELLO", 5u);
+    (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T33_DAT), 5UL, 0UL);
+    ck_ret(c, 5, "T33 满管道阻塞前发 HELLO");
+    memset(big, 0xAA, 256u);
+    memcpy(&g_user[T33_DAT], big, 256u);
+    (void)call(c, T_NR_WRITE, (unsigned long)pf[1], u_ptr(T33_DAT), 256UL, 0UL);
+    ck_ret(c, 256, "T33 满管道阻塞前写满 256 字节");
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                 (unsigned long)pf[1], 0UL, 5UL, 0UL);
+    ck_pending(c, "T33 目标管道满阻塞登记重放");
+    ck_u((unsigned long)g_block_calls, 1UL, "T33 目标满阻塞睡一个时间片");
+    arkrtos_current_task_id = 5;
+    (void)call(c, T_NR_READ, (unsigned long)pf[0], u_ptr(T33_RDAT), 256UL, 0UL);
+    ck_ret(c, 256, "T33 对侧任务读空 256 字节");
+    arkrtos_current_task_id = 7;
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                 (unsigned long)pf[1], 0UL, 5UL, 0UL);
+    ck_ret(c, 5, "T33 目标腾空后重放 splice 搬 5 字节");
+    (void)call(c, T_NR_READ, (unsigned long)pf[0], u_ptr(T33_RDAT), 8UL, 0UL);
+    ck_ret(c, 5, "T33 重放后管道读到 5 字节");
+    ck(memcmp(&g_user[T33_RDAT], "HELLO", 5u) == 0, "T33 目标满重放内容 HELLO");
+    ck_u((unsigned long)g_block_calls, 1UL, "T33 目标满重放成功不再睡");
+    g_restart_rc = -1;
+    g_block_calls = 0;
+#else
+    fresh(c);
+    g_block_calls = 0;
+    t33_bpair(c, fds);
+    t33_pipe(c, T33_PF, 0u, pf);
+    memcpy(&g_user[T33_DAT], "HELLO", 5u);
+    (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T33_DAT), 5UL, 0UL);
+    ck_ret(c, 5, "T33 满管道不可重放前发 HELLO");
+    memset(big, 0xAA, 256u);
+    memcpy(&g_user[T33_DAT], big, 256u);
+    (void)call(c, T_NR_WRITE, (unsigned long)pf[1], u_ptr(T33_DAT), 256UL, 0UL);
+    ck_ret(c, 256, "T33 满管道不可重放前写满");
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                 (unsigned long)pf[1], 0UL, 5UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T33 档位不可重放时目标满 splice -ENOSYS");
+    ck_u((unsigned long)g_block_calls, 0UL, "T33 目标满 -ENOSYS 不睡");
+#endif
+
+    fresh(c);
+    t33_pair(c, T_SOCK_STREAM, T33_FD, fds);
+    t33_pipe(c, T33_PF, 0u, pf);
+    memset(big, 0x5A, 250u);
+    memcpy(&g_user[T33_DAT], big, 250u);
+    (void)call(c, T_NR_WRITE, (unsigned long)pf[1], u_ptr(T33_DAT), 250UL, 0UL);
+    ck_ret(c, 250, "T33 目标管道先写 250 字节");
+    memcpy(&g_user[T33_DAT], "0123456789", 10u);
+    (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T33_DAT), 10UL, 0UL);
+    ck_ret(c, 10, "T33 发 10 字节待搬");
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                 (unsigned long)pf[1], 0UL, 10UL, (unsigned long)T_SPLICE_F_NONBLOCK);
+    ck_ret(c, 6, "T33 目标只剩 6 空位时只搬 6 字节");
+    (void)call(c, T_NR_READ, (unsigned long)pf[0], u_ptr(T33_RDAT), 256UL, 0UL);
+    ck_ret(c, 256, "T33 读回 256 字节");
+    ck_u((unsigned long)u_get8(T33_RDAT + 250u), (unsigned long)'0',
+         "T33 新增第 1 字节是 0");
+    ck_u((unsigned long)u_get8(T33_RDAT + 255u), (unsigned long)'5',
+         "T33 新增第 6 字节是 5");
+    (void)call(c, T_NR_RECVFROM, (unsigned long)fds[1], u_ptr(T33_RDAT), 16UL,
+               (unsigned long)T_MSG_DONTWAIT);
+    ck_ret(c, 4, "T33 源端剩 4 字节未搬");
+    u_get(T33_RDAT, buf, 4u);
+    ck(memcmp(buf, "6789", 4u) == 0, "T33 源端剩 6789");
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    u_put32(T33_RCTL, 0x1000u);
+    u_put32(T33_RCTL + 4u, 0u);
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T33_RCTL), 0UL, 8UL);
+    ck_ret(c, 0, "T33 屏蔽 SIGPIPE");
+    t33_pair(c, T_SOCK_STREAM, T33_FD, fds);
+    memcpy(&g_user[T33_DAT], "abc", 3u);
+    (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T33_DAT), 3UL, 0UL);
+    ck_ret(c, 3, "T33 EPIPE 前发 abc");
+    t33_pipe(c, T33_PF, 0u, pf);
+    (void)call(c, T_NR_CLOSE, (unsigned long)pf[0], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T33 关闭目标管道读端（无读者）");
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                 (unsigned long)pf[1], 0UL, 3UL, (unsigned long)T_SPLICE_F_NONBLOCK);
+    ck_ret(c, -T_EPIPE, "T33 目标管道无读者 → -EPIPE");
+    (void)call(c, T_NR_RT_SIGPENDING, u_ptr(T33_RCTL), 8UL, 0UL, 0UL);
+    ck_ret(c, 0, "T33 rt_sigpending 读待投递位");
+    ck_u(u_get32(T33_RCTL) & 0x1000u, 0x1000u, "T33 -EPIPE 置 SIGPIPE 待投递位");
+
+    /* ---- ⑧ 未屏蔽待投递信号打断：-EINTR 且不睡 ---- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    t33_bpair(c, fds);
+    t33_pipe(c, T33_PF, 0u, pf);
+    ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0UL) == 0,
+       "T33 装 SIGUSR1 处理函数");
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    ck_ret(c, 0, "T33 kill(7, SIGUSR1) → 0");
+    g_block_calls = 0;
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                 (unsigned long)pf[1], 0UL, 5UL, 0UL);
+    ck_ret(c, -T_EINTR, "T33 未屏蔽待投递信号 → splice -EINTR");
+    ck_u((unsigned long)g_block_calls, 0UL, "T33 EINTR 不睡");
+    ck(sig_install_act(c, 10u, 0UL, 0UL, 0UL) == 0, "T33 SIGUSR1 复原默认");
+
+    /* ---- ⑨ 偏移判序：NULL / 0 / 非 0 / 坏指针；出端带偏移 ---- */
+    fresh(c);
+    t33_pair(c, T_SOCK_STREAM, T33_FD, fds);
+    t33_pipe(c, T33_PF, 0u, pf);
+    memcpy(&g_user[T33_DAT], "ABCD", 4u);
+    (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T33_DAT), 4UL, 0UL);
+    ck_ret(c, 4, "T33 偏移用例发 ABCD");
+    u_put64(T33_OFF0, 0ull);
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], u_ptr(T33_OFF0),
+                 (unsigned long)pf[1], 0UL, 2UL, 0UL);
+    ck_ret(c, 2, "T33 off_in=0 可搬 2 字节");
+    ck_u((unsigned long)u_get64(T33_OFF0), 0UL, "T33 off_in=0 不回写");
+    (void)call(c, T_NR_READ, (unsigned long)pf[0], u_ptr(T33_RDAT), 16UL, 0UL);
+    ck_ret(c, 2, "T33 偏移用例读回 2 字节");
+    ck(memcmp(&g_user[T33_RDAT], "AB", 2u) == 0, "T33 偏移用例内容 AB");
+    (void)call(c, T_NR_RECVFROM, (unsigned long)fds[1], u_ptr(T33_RDAT), 16UL,
+               (unsigned long)T_MSG_DONTWAIT);
+    ck_ret(c, 2, "T33 偏移用例清掉余下 CD");
+    ck(memcmp(&g_user[T33_RDAT], "CD", 2u) == 0, "T33 偏移用例余下内容 CD");
+    memcpy(&g_user[T33_DAT], "EFGH", 4u);
+    (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T33_DAT), 4UL, 0UL);
+    ck_ret(c, 4, "T33 偏移用例发 EFGH");
+    u_put64(T33_OFF7, 7ull);
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], u_ptr(T33_OFF7),
+                 (unsigned long)pf[1], 0UL, 4UL, 0UL);
+    ck_ret(c, -T_ESPIPE, "T33 off_in 非 0 → -ESPIPE");
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                 (unsigned long)pf[1], 0UL, 4UL, 0UL);
+    ck_ret(c, 4, "T33 -ESPIPE 未消费数据，无偏移 splice 仍搬 4 字节");
+    (void)call(c, T_NR_READ, (unsigned long)pf[0], u_ptr(T33_RDAT), 16UL, 0UL);
+    ck_ret(c, 4, "T33 读回 EFGH");
+    ck(memcmp(&g_user[T33_RDAT], "EFGH", 4u) == 0, "T33 偏移未消费内容 EFGH");
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1],
+                 u_ptr((uint32)U_SIZE - 4u), (unsigned long)pf[1], 0UL, 1UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T33 off_in 越过窗口尾 → -EFAULT");
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                 (unsigned long)pf[1], u_ptr(T33_OFF0), 1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T33 出端管道带 off_out → -EINVAL");
+
+    /* ---- ⑩ len==0 不消费 / 未知 flags -EINVAL ---- */
+    fresh(c);
+    t33_pair(c, T_SOCK_STREAM, T33_FD, fds);
+    t33_pipe(c, T33_PF, 0u, pf);
+    memcpy(&g_user[T33_DAT], "WXYZ", 4u);
+    (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T33_DAT), 4UL, 0UL);
+    ck_ret(c, 4, "T33 len=0 前发 WXYZ");
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                 (unsigned long)pf[1], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T33 splice len=0 → 0");
+    (void)call(c, T_NR_RECVFROM, (unsigned long)fds[1], u_ptr(T33_RDAT), 16UL,
+               (unsigned long)T_MSG_DONTWAIT);
+    ck_ret(c, 4, "T33 len=0 未消费，recvfrom 仍收 4 字节");
+    ck(memcmp(&g_user[T33_RDAT], "WXYZ", 4u) == 0, "T33 len=0 后数据仍 WXYZ");
+    memcpy(&g_user[T33_DAT], "WXYZ", 4u);
+    (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T33_DAT), 4UL, 0UL);
+    ck_ret(c, 4, "T33 未知 flags 前再发 WXYZ");
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                 (unsigned long)pf[1], 0UL, 4UL, 0x1000UL);
+    ck_ret(c, -T_EINVAL, "T33 未知 flags → -EINVAL");
+    (void)call(c, T_NR_RECVFROM, (unsigned long)fds[1], u_ptr(T33_RDAT), 16UL,
+               (unsigned long)T_MSG_DONTWAIT);
+    ck_ret(c, 4, "T33 -EINVAL 未消费，recvfrom 仍收 4 字节");
+
+    /* ---- ⑫ 类型与方向：只接 STREAM → 管道写端 ---- */
+    fresh(c);
+    t33_pair(c, T_SOCK_DGRAM, T33_FD, fds);
+    t33_pipe(c, T33_PF, 0u, pf);
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                 (unsigned long)pf[1], 0UL, 2UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T33 DGRAM socketpair → 管道 -EINVAL");
+
+    fresh(c);
+    t33_pair(c, T_SOCK_SEQPACKET, T33_FD, fds);
+    t33_pipe(c, T33_PF, 0u, pf);
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                 (unsigned long)pf[1], 0UL, 2UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T33 SEQPACKET socketpair → 管道 -EINVAL");
+
+    fresh(c);
+    t33_pair(c, T_SOCK_STREAM, T33_FD, fds);
+    t33_pipe(c, T33_PF, 0u, pf);
+    memcpy(&g_user[T33_DAT], "ab", 2u);
+    (void)call(c, T_NR_WRITE, (unsigned long)pf[1], u_ptr(T33_DAT), 2UL, 0UL);
+    ck_ret(c, 2, "T33 方向用例管道写 ab");
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)pf[0], 0UL,
+                 (unsigned long)fds[1], 0UL, 2UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T33 管道 → socketpair -EINVAL");
+
+    fresh(c);
+    t33_pair(c, T_SOCK_STREAM, T33_FD, fds);
+    t33_pair(c, T_SOCK_STREAM, T33_FD2, fds2);
+    memcpy(&g_user[T33_DAT], "ab", 2u);
+    (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T33_DAT), 2UL, 0UL);
+    ck_ret(c, 2, "T33 方向用例 socketpair 发 ab");
+    (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                 (unsigned long)fds2[1], 0UL, 2UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T33 socketpair → socketpair -EINVAL");
+
+    fresh(c);
+    t33_pair(c, T_SOCK_STREAM, T33_FD, fds);
+    t33_pipe(c, T33_PF, 0u, pf);
+    (void)call(c, T_NR_TEE, (unsigned long)fds[1], (unsigned long)pf[1], 2UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T33 tee 入端 socketpair -EINVAL");
+    memcpy(&g_user[T33_DAT], "ab", 2u);
+    (void)call(c, T_NR_WRITE, (unsigned long)pf[1], u_ptr(T33_DAT), 2UL, 0UL);
+    ck_ret(c, 2, "T33 方向用例管道写 ab（tee/vmsplice）");
+    (void)call(c, T_NR_TEE, (unsigned long)pf[0], (unsigned long)fds[1], 2UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T33 tee 出端 socketpair -EINVAL");
+    (void)call(c, T_NR_VMSPLICE, (unsigned long)fds[1], 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T33 vmsplice socketpair fd -EBADF");
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1) && (T_ABI_ILP32 == 1)
+    {
+        int32 closed_fd;
+        int32 nfd;
+
+        /* ---- ⑪a 带 fd 记录被 splice 消费：fd 引用释放（不装新 fd），
+         * 被引用管道的读端归零 → 写端 -EPIPE + SIGPIPE ---- */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        t33_pair(c, T_SOCK_STREAM, T33_FD, fds);
+        t33_pipe(c, T33_PF, 0u, pf);
+        t33_pipe(c, T33_OPF, 0u, opf);
+        u_put32(T33_RCTL, 0x1000u);
+        u_put32(T33_RCTL + 4u, 0u);
+        (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T33_RCTL), 0UL, 8UL);
+        ck_ret(c, 0, "T33 11a 屏蔽 SIGPIPE");
+        memcpy(&g_user[T33_DAT], "abcd", 4u);
+        t31_cmsg(T33_CTL, 16u, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+        u_put32(T33_CTL + 12u, (uint32)pf[0]);
+        t31_iov1(T33_IOV, (uint32)u_ptr(T33_DAT), 4u);
+        t31_msg(T33_MSG, (uint32)u_ptr(T33_IOV), 1u,
+                (uint32)u_ptr(T33_CTL), 16u, 0u);
+        (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T33_MSG), 0UL, 0UL);
+        ck_ret(c, 4, "T33 11a sendmsg 带 1 个 fd 发 abcd");
+        closed_fd = pf[0];
+        (void)call(c, T_NR_CLOSE, (unsigned long)closed_fd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T33 11a 关闭原 pf[0]（只剩 SCM 引用）");
+        (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                     (unsigned long)opf[1], 0UL, 4UL, 0UL);
+        ck_ret(c, 4, "T33 11a splice 搬 4 字节并消费记录");
+        (void)call(c, T_NR_READ, (unsigned long)opf[0], u_ptr(T33_RDAT), 16UL, 0UL);
+        ck_ret(c, 4, "T33 11a 目标管道读回 4 字节");
+        ck(memcmp(&g_user[T33_RDAT], "abcd", 4u) == 0, "T33 11a 内容 abcd");
+        memcpy(&g_user[T33_DAT], "z", 1u);
+        (void)call(c, T_NR_WRITE, (unsigned long)pf[1], u_ptr(T33_DAT), 1UL, 0UL);
+        ck_ret(c, -T_EPIPE, "T33 11a fd 引用释放后写端 -EPIPE");
+        (void)call(c, T_NR_RT_SIGPENDING, u_ptr(T33_RCTL), 8UL, 0UL, 0UL);
+        ck_ret(c, 0, "T33 11a rt_sigpending");
+        ck_u(u_get32(T33_RCTL) & 0x1000u, 0x1000u, "T33 11a 置 SIGPIPE 待投递位");
+        (void)call(c, T_NR_FCNTL, (unsigned long)closed_fd,
+                   (unsigned long)T_F_GETFD, 0UL, 0UL);
+        ck_ret(c, -T_EBADF, "T33 11a 未装出新 fd（原 fd 号仍空）");
+        (void)call(c, T_NR_RECVFROM, (unsigned long)fds[1], u_ptr(T33_RDAT), 16UL,
+                   (unsigned long)T_MSG_DONTWAIT);
+        ck_ret(c, -T_EAGAIN, "T33 11a splice 后源端已空");
+        t33_scm_clean(c, fds[0], fds[1]);
+
+        /* ---- ⑪b 带 fd 报文尾停：记录后紧跟的普通数据不在本次搬运范围 ---- */
+        fresh(c);
+        t33_pair(c, T_SOCK_STREAM, T33_FD, fds);
+        t33_pipe(c, T33_OPF, 0u, opf);
+        t33_pipe(c, T33_PF, 0u, pf);
+        memcpy(&g_user[T33_DAT], "abcd", 4u);
+        t31_cmsg(T33_CTL, 16u, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+        u_put32(T33_CTL + 12u, (uint32)pf[0]);
+        t31_iov1(T33_IOV, (uint32)u_ptr(T33_DAT), 4u);
+        t31_msg(T33_MSG, (uint32)u_ptr(T33_IOV), 1u,
+                (uint32)u_ptr(T33_CTL), 16u, 0u);
+        (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T33_MSG), 0UL, 0UL);
+        ck_ret(c, 4, "T33 11b sendmsg 带 fd 发 abcd");
+        memcpy(&g_user[T33_DAT], "efgh", 4u);
+        (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T33_DAT), 4UL, 0UL);
+        ck_ret(c, 4, "T33 11b 再发普通数据 efgh");
+        (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                     (unsigned long)opf[1], 0UL, 8UL, 0UL);
+        ck_ret(c, 4, "T33 11b 首次 splice 在带 fd 报文尾停（只搬 4）");
+        (void)call(c, T_NR_READ, (unsigned long)opf[0], u_ptr(T33_RDAT), 16UL, 0UL);
+        ck_ret(c, 4, "T33 11b 读回 abcd");
+        ck(memcmp(&g_user[T33_RDAT], "abcd", 4u) == 0, "T33 11b 内容 abcd");
+        (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                     (unsigned long)opf[1], 0UL, 8UL, 0UL);
+        ck_ret(c, 4, "T33 11b 再次 splice 搬 efgh");
+        (void)call(c, T_NR_READ, (unsigned long)opf[0], u_ptr(T33_RDAT), 16UL, 0UL);
+        ck_ret(c, 4, "T33 11b 读回 efgh");
+        ck(memcmp(&g_user[T33_RDAT], "efgh", 4u) == 0, "T33 11b 内容 efgh");
+        (void)call(c, T_NR_CLOSE, (unsigned long)opf[0], 0UL, 0UL, 0UL);
+        (void)call(c, T_NR_CLOSE, (unsigned long)opf[1], 0UL, 0UL, 0UL);
+        (void)call(c, T_NR_CLOSE, (unsigned long)pf[0], 0UL, 0UL, 0UL);
+        (void)call(c, T_NR_CLOSE, (unsigned long)pf[1], 0UL, 0UL, 0UL);
+        t33_scm_clean(c, fds[0], fds[1]);
+
+        /* ---- ⑪c 部分消费+对齐：splice 吃掉前 3 字节即交付并丢弃 fd；
+         * 后续 recvmsg 续读剩余、对齐到下一条记录的 fd；无新 fd 不写 control ---- */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        t33_pair(c, T_SOCK_STREAM, T33_FD, fds);
+        t33_pipe(c, T33_OPF, 0u, opf);
+        t33_pipe(c, T33_PF, 0u, pf);
+        memcpy(&g_user[T33_DAT], "ZZ", 2u);
+        (void)call(c, T_NR_WRITE, (unsigned long)pf[1], u_ptr(T33_DAT), 2UL, 0UL);
+        ck_ret(c, 2, "T33 11c p1 管道写 ZZ");
+        memcpy(&g_user[T33_DAT], "ABCDEFGH", 8u);
+        t31_cmsg(T33_CTL, 16u, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+        u_put32(T33_CTL + 12u, (uint32)pf[0]);
+        t31_iov1(T33_IOV, (uint32)u_ptr(T33_DAT), 8u);
+        t31_msg(T33_MSG, (uint32)u_ptr(T33_IOV), 1u,
+                (uint32)u_ptr(T33_CTL), 16u, 0u);
+        (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T33_MSG), 0UL, 0UL);
+        ck_ret(c, 8, "T33 11c sendmsg 带 fd 发 8 字节");
+        closed_fd = pf[0];
+        (void)call(c, T_NR_CLOSE, (unsigned long)closed_fd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T33 11c 关闭 p1[0]");
+        u_put32(T33_RCTL, 0x1000u);
+        u_put32(T33_RCTL + 4u, 0u);
+        (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T33_RCTL), 0UL, 8UL);
+        ck_ret(c, 0, "T33 11c 屏蔽 SIGPIPE");
+        (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                     (unsigned long)opf[1], 0UL, 3UL, 0UL);
+        ck_ret(c, 3, "T33 11c splice 只搬 3 字节（部分消费即停）");
+        (void)call(c, T_NR_READ, (unsigned long)opf[0], u_ptr(T33_RDAT), 16UL, 0UL);
+        ck_ret(c, 3, "T33 11c 目标管道读回 3 字节");
+        ck(memcmp(&g_user[T33_RDAT], "ABC", 3u) == 0, "T33 11c 内容 ABC");
+        (void)call(c, T_NR_CLOSE, (unsigned long)opf[0], 0UL, 0UL, 0UL);
+        (void)call(c, T_NR_CLOSE, (unsigned long)opf[1], 0UL, 0UL, 0UL);
+        memcpy(&g_user[T33_DAT], "x", 1u);
+        (void)call(c, T_NR_WRITE, (unsigned long)pf[1], u_ptr(T33_DAT), 1UL, 0UL);
+        ck_ret(c, -T_EPIPE, "T33 11c p1 读引用已在 splice 时释放 → -EPIPE");
+        (void)call(c, T_NR_RT_SIGPENDING, u_ptr(T33_RCTL), 8UL, 0UL, 0UL);
+        ck_ret(c, 0, "T33 11c rt_sigpending");
+        ck_u(u_get32(T33_RCTL) & 0x1000u, 0x1000u, "T33 11c 置 SIGPIPE 待投递位");
+        (void)call(c, T_NR_CLOSE, (unsigned long)pf[1], 0UL, 0UL, 0UL);
+        t33_pipe(c, T33_PF, 0u, pf);
+        memcpy(&g_user[T33_DAT], "QQ", 2u);
+        (void)call(c, T_NR_WRITE, (unsigned long)pf[1], u_ptr(T33_DAT), 2UL, 0UL);
+        ck_ret(c, 2, "T33 11c p2 管道写 QQ");
+        memcpy(&g_user[T33_DAT], "IJKL", 4u);
+        t31_cmsg(T33_CTL, 16u, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+        u_put32(T33_CTL + 12u, (uint32)pf[0]);
+        t31_iov1(T33_IOV, (uint32)u_ptr(T33_DAT), 4u);
+        t31_msg(T33_MSG, (uint32)u_ptr(T33_IOV), 1u,
+                (uint32)u_ptr(T33_CTL), 16u, 0u);
+        (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T33_MSG), 0UL, 0UL);
+        ck_ret(c, 4, "T33 11c sendmsg 带 fd 发 IJKL");
+        closed_fd = pf[0];
+        (void)call(c, T_NR_CLOSE, (unsigned long)closed_fd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T33 11c 关闭 p2[0]");
+        for(i = 0u; i < 4u; i++) { u_put32(T33_RCTL + i * 4u, 0xDEADBEEFu); }
+        t31_iov1(T33_IOV, (uint32)u_ptr(T33_RDAT), 5u);
+        t31_msg(T33_MSG, (uint32)u_ptr(T33_IOV), 1u,
+                (uint32)u_ptr(T33_RCTL), 16u, 0u);
+        (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T33_MSG), 0UL, 0UL);
+        ck_ret(c, 5, "T33 11c recvmsg 续读上条剩余 5 字节");
+        ck(memcmp(&g_user[T33_RDAT], "DEFGH", 5u) == 0, "T33 11c 续读内容 DEFGH");
+        ck_u((unsigned long)(u_get32(T33_MSG + T31_MSG_FLAGS) &
+                              (uint32)T_MSG_CTRUNC),
+             0UL, "T33 11c 无 MSG_CTRUNC");
+        ck_u((unsigned long)u_get32(T33_RCTL), 0xDEADBEEFu,
+             "T33 11c 无新 fd 时不写 control 缓冲");
+        t31_iov1(T33_IOV, (uint32)u_ptr(T33_RDAT), 16u);
+        t31_msg(T33_MSG, (uint32)u_ptr(T33_IOV), 1u,
+                (uint32)u_ptr(T33_RCTL), 16u, 0u);
+        (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T33_MSG), 0UL, 0UL);
+        ck_ret(c, 4, "T33 11c recvmsg 对齐到下一条记录收 IJKL + fd");
+        ck(memcmp(&g_user[T33_RDAT], "IJKL", 4u) == 0, "T33 11c 内容 IJKL");
+        ck_u((unsigned long)u_get32(T33_RCTL + 0u), 16u, "T33 11c cmsg_len == 16");
+        ck_u((unsigned long)u_get32(T33_RCTL + 4u), 1u, "T33 11c cmsg_level == SOL_SOCKET");
+        ck_u((unsigned long)u_get32(T33_RCTL + 8u), 1u, "T33 11c cmsg_type == SCM_RIGHTS");
+        nfd = (int32)u_get32(T33_RCTL + 12u);
+        ck(nfd >= 3, "T33 11c 新 fd 有效(>=3)");
+        (void)call(c, T_NR_READ, (unsigned long)nfd, u_ptr(T33_RDAT), 8UL, 0UL);
+        ck_ret(c, 2, "T33 11c 新 fd 读到 QQ");
+        ck(memcmp(&g_user[T33_RDAT], "QQ", 2u) == 0, "T33 11c 新 fd 内容 QQ");
+        (void)call(c, T_NR_CLOSE, (unsigned long)nfd, 0UL, 0UL, 0UL);
+        (void)call(c, T_NR_CLOSE, (unsigned long)pf[1], 0UL, 0UL, 0UL);
+        t33_scm_clean(c, fds[0], fds[1]);
+
+        /* ---- ⑪d 普通前缀 + 带 fd 记录：gap 计数对齐，一次 splice 跨前缀搬完 ---- */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        t33_pair(c, T_SOCK_STREAM, T33_FD, fds);
+        t33_pipe(c, T33_OPF, 0u, opf);
+        t33_pipe(c, T33_PF, 0u, pf);
+        memcpy(&g_user[T33_DAT], "abcd", 4u);
+        (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T33_DAT), 4UL, 0UL);
+        ck_ret(c, 4, "T33 11d 先发普通前缀 abcd");
+        memcpy(&g_user[T33_DAT], "efgh", 4u);
+        t31_cmsg(T33_CTL, 16u, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+        u_put32(T33_CTL + 12u, (uint32)pf[0]);
+        t31_iov1(T33_IOV, (uint32)u_ptr(T33_DAT), 4u);
+        t31_msg(T33_MSG, (uint32)u_ptr(T33_IOV), 1u,
+                (uint32)u_ptr(T33_CTL), 16u, 0u);
+        (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T33_MSG), 0UL, 0UL);
+        ck_ret(c, 4, "T33 11d 再发带 fd 的 efgh");
+        closed_fd = pf[0];
+        (void)call(c, T_NR_CLOSE, (unsigned long)closed_fd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T33 11d 关闭 pf[0]");
+        u_put32(T33_RCTL, 0x1000u);
+        u_put32(T33_RCTL + 4u, 0u);
+        (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T33_RCTL), 0UL, 8UL);
+        ck_ret(c, 0, "T33 11d 屏蔽 SIGPIPE");
+        (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                     (unsigned long)opf[1], 0UL, 8UL, 0UL);
+        ck_ret(c, 8, "T33 11d splice 一次跨前缀搬 8 字节");
+        (void)call(c, T_NR_READ, (unsigned long)opf[0], u_ptr(T33_RDAT), 16UL, 0UL);
+        ck_ret(c, 8, "T33 11d 目标管道读回 8 字节");
+        ck(memcmp(&g_user[T33_RDAT], "abcdefgh", 8u) == 0, "T33 11d 内容 abcdefgh");
+        memcpy(&g_user[T33_DAT], "z", 1u);
+        (void)call(c, T_NR_WRITE, (unsigned long)pf[1], u_ptr(T33_DAT), 1UL, 0UL);
+        ck_ret(c, -T_EPIPE, "T33 11d fd 引用释放后写端 -EPIPE");
+        (void)call(c, T_NR_RT_SIGPENDING, u_ptr(T33_RCTL), 8UL, 0UL, 0UL);
+        ck_ret(c, 0, "T33 11d rt_sigpending");
+        ck_u(u_get32(T33_RCTL) & 0x1000u, 0x1000u, "T33 11d 置 SIGPIPE 待投递位");
+        t33_scm_clean(c, fds[0], fds[1]);
+
+        /* ---- ⑪d-2 gap 大于本次 splice：先吃 gap 不交付，再跨 gap 交付 ---- */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        t33_pair(c, T_SOCK_STREAM, T33_FD, fds);
+        t33_pipe(c, T33_OPF, 0u, opf);
+        t33_pipe(c, T33_PF, 0u, pf);
+        memcpy(&g_user[T33_DAT], "abcd", 4u);
+        (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T33_DAT), 4UL, 0UL);
+        ck_ret(c, 4, "T33 11d-2 先发普通前缀 abcd");
+        memcpy(&g_user[T33_DAT], "efgh", 4u);
+        t31_cmsg(T33_CTL, 16u, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+        u_put32(T33_CTL + 12u, (uint32)pf[0]);
+        t31_iov1(T33_IOV, (uint32)u_ptr(T33_DAT), 4u);
+        t31_msg(T33_MSG, (uint32)u_ptr(T33_IOV), 1u,
+                (uint32)u_ptr(T33_CTL), 16u, 0u);
+        (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T33_MSG), 0UL, 0UL);
+        ck_ret(c, 4, "T33 11d-2 再发带 fd 的 efgh");
+        closed_fd = pf[0];
+        (void)call(c, T_NR_CLOSE, (unsigned long)closed_fd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T33 11d-2 关闭 pf[0]");
+        u_put32(T33_RCTL, 0x1000u);
+        u_put32(T33_RCTL + 4u, 0u);
+        (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T33_RCTL), 0UL, 8UL);
+        ck_ret(c, 0, "T33 11d-2 屏蔽 SIGPIPE");
+        (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                     (unsigned long)opf[1], 0UL, 2UL, 0UL);
+        ck_ret(c, 2, "T33 11d-2 首轮 splice 只吃 gap 前 2 字节且不交付");
+        (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                     (unsigned long)opf[1], 0UL, 6UL, 0UL);
+        ck_ret(c, 6, "T33 11d-2 次轮 splice 跨 gap 搬完 6 字节");
+        (void)call(c, T_NR_READ, (unsigned long)opf[0], u_ptr(T33_RDAT), 16UL, 0UL);
+        ck_ret(c, 8, "T33 11d-2 目标管道读回 8 字节");
+        ck(memcmp(&g_user[T33_RDAT], "abcdefgh", 8u) == 0, "T33 11d-2 内容 abcdefgh");
+        memcpy(&g_user[T33_DAT], "z", 1u);
+        (void)call(c, T_NR_WRITE, (unsigned long)pf[1], u_ptr(T33_DAT), 1UL, 0UL);
+        ck_ret(c, -T_EPIPE, "T33 11d-2 fd 引用释放后写端 -EPIPE");
+        (void)call(c, T_NR_RT_SIGPENDING, u_ptr(T33_RCTL), 8UL, 0UL, 0UL);
+        ck_ret(c, 0, "T33 11d-2 rt_sigpending");
+        ck_u(u_get32(T33_RCTL) & 0x1000u, 0x1000u, "T33 11d-2 置 SIGPIPE 待投递位");
+        t33_scm_clean(c, fds[0], fds[1]);
+
+        /* ---- ⑪额外：已交付记录继续 splice 剩余字节 ---- */
+        fresh(c);
+        t33_pair(c, T_SOCK_STREAM, T33_FD, fds);
+        t33_pipe(c, T33_OPF, 0u, opf);
+        t33_pipe(c, T33_PF, 0u, pf);
+        memcpy(&g_user[T33_DAT], "abcdefgh", 8u);
+        t31_cmsg(T33_CTL, 16u, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+        u_put32(T33_CTL + 12u, (uint32)pf[0]);
+        t31_iov1(T33_IOV, (uint32)u_ptr(T33_DAT), 8u);
+        t31_msg(T33_MSG, (uint32)u_ptr(T33_IOV), 1u,
+                (uint32)u_ptr(T33_CTL), 16u, 0u);
+        (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T33_MSG), 0UL, 0UL);
+        ck_ret(c, 8, "T33 已交付记录用例 sendmsg 带 fd 发 8 字节");
+        closed_fd = pf[0];
+        (void)call(c, T_NR_CLOSE, (unsigned long)closed_fd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T33 已交付记录用例关闭 pf[0]");
+        (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                     (unsigned long)opf[1], 0UL, 3UL, 0UL);
+        ck_ret(c, 3, "T33 已交付记录：splice 3 字节后交付并停");
+        (void)call(c, T_NR_READ, (unsigned long)opf[0], u_ptr(T33_RDAT), 16UL, 0UL);
+        ck_ret(c, 3, "T33 已交付记录：读回 abc");
+        ck(memcmp(&g_user[T33_RDAT], "abc", 3u) == 0, "T33 已交付记录内容 abc");
+        (void)call6x(c, T_NR_SPLICE, (unsigned long)fds[1], 0UL,
+                     (unsigned long)opf[1], 0UL, 5UL, 0UL);
+        ck_ret(c, 5, "T33 已交付记录：继续 splice 剩余 5 字节不被旧记录卡住");
+        (void)call(c, T_NR_READ, (unsigned long)opf[0], u_ptr(T33_RDAT), 16UL, 0UL);
+        ck_ret(c, 5, "T33 已交付记录：读回 defgh");
+        ck(memcmp(&g_user[T33_RDAT], "defgh", 5u) == 0, "T33 已交付记录内容 defgh");
+        (void)call(c, T_NR_RECVFROM, (unsigned long)fds[1], u_ptr(T33_RDAT), 16UL,
+                   (unsigned long)T_MSG_DONTWAIT);
+        ck_ret(c, -T_EAGAIN, "T33 已交付记录：fd 未装出新 fd，源端已空");
+        t33_scm_clean(c, fds[0], fds[1]);
+
+        /* ---- 额外：recvmsg 按 gap 推进（跨前缀才拿到 SCM_RIGHTS） ---- */
+        fresh(c);
+        t33_pair(c, T_SOCK_STREAM, T33_FD, fds);
+        t33_pipe(c, T33_PF, 0u, pf);
+        memcpy(&g_user[T33_DAT], "ZZ", 2u);
+        (void)call(c, T_NR_WRITE, (unsigned long)pf[1], u_ptr(T33_DAT), 2UL, 0UL);
+        ck_ret(c, 2, "T33 gap 用例管道写 ZZ");
+        memcpy(&g_user[T33_DAT], "wxyz", 4u);
+        (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T33_DAT), 4UL, 0UL);
+        ck_ret(c, 4, "T33 gap 用例发前缀 wxyz");
+        memcpy(&g_user[T33_DAT], "1234", 4u);
+        t31_cmsg(T33_CTL, 16u, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+        u_put32(T33_CTL + 12u, (uint32)pf[0]);
+        t31_iov1(T33_IOV, (uint32)u_ptr(T33_DAT), 4u);
+        t31_msg(T33_MSG, (uint32)u_ptr(T33_IOV), 1u,
+                (uint32)u_ptr(T33_CTL), 16u, 0u);
+        (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T33_MSG), 0UL, 0UL);
+        ck_ret(c, 4, "T33 gap 用例发带 fd 的 1234");
+        t31_iov1(T33_IOV, (uint32)u_ptr(T33_RDAT), 1u);
+        t31_msg(T33_MSG, (uint32)u_ptr(T33_IOV), 1u, 0u, 0u, 0u);
+        (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T33_MSG), 0UL, 0UL);
+        ck_ret(c, 1, "T33 gap 用例 recvmsg 1 字节（吃 gap）");
+        ck_u((unsigned long)g_user[T33_RDAT], (unsigned long)'w', "T33 gap 首字节 w");
+        ck_u((unsigned long)(u_get32(T33_MSG + T31_MSG_FLAGS) &
+                              (uint32)T_MSG_CTRUNC),
+             0UL, "T33 gap 用例无 MSG_CTRUNC");
+        t31_iov1(T33_IOV, (uint32)u_ptr(T33_RDAT), 3u);
+        t31_msg(T33_MSG, (uint32)u_ptr(T33_IOV), 1u, 0u, 0u, 0u);
+        (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T33_MSG), 0UL, 0UL);
+        ck_ret(c, 3, "T33 gap 用例 recvmsg 3 字节（gap 刚好耗尽）");
+        ck(memcmp(&g_user[T33_RDAT], "xyz", 3u) == 0, "T33 gap 用例内容 xyz");
+        t31_iov1(T33_IOV, (uint32)u_ptr(T33_RDAT), 4u);
+        t31_msg(T33_MSG, (uint32)u_ptr(T33_IOV), 1u,
+                (uint32)u_ptr(T33_RCTL), 16u, 0u);
+        (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T33_MSG), 0UL, 0UL);
+        ck_ret(c, 4, "T33 gap 用例 recvmsg 4 字节拿到 fd");
+        ck(memcmp(&g_user[T33_RDAT], "1234", 4u) == 0, "T33 gap 用例内容 1234");
+        ck_u((unsigned long)u_get32(T33_RCTL + 0u), 16u, "T33 gap 用例 cmsg_len == 16");
+        ck_u((unsigned long)u_get32(T33_RCTL + 8u), 1u, "T33 gap 用例 cmsg_type == SCM_RIGHTS");
+        nfd = (int32)u_get32(T33_RCTL + 12u);
+        ck(nfd >= 3, "T33 gap 用例新 fd 有效(>=3)");
+        (void)call(c, T_NR_READ, (unsigned long)nfd, u_ptr(T33_RDAT), 8UL, 0UL);
+        ck_ret(c, 2, "T33 gap 用例新 fd 读到 ZZ");
+        ck(memcmp(&g_user[T33_RDAT], "ZZ", 2u) == 0, "T33 gap 用例新 fd 内容 ZZ");
+        (void)call(c, T_NR_CLOSE, (unsigned long)nfd, 0UL, 0UL, 0UL);
+        t33_scm_clean(c, fds[0], fds[1]);
+    }
+#endif /* ARKRTOS_USE_LINUX_SOCKET && T_ABI_ILP32 */
+
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 7;
+    g_ms = saved_ms;
+    (void)arkrtos_linux_abi_on_task_exit(7);
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 int main(void)
@@ -27589,6 +28424,7 @@ int main(void)
     t_t30(&c);
     t_t31(&c);
     t_t32(&c);
+    t_t33(&c);
 #endif
     t_compat_t2d(&c);
     t_flock(&c);

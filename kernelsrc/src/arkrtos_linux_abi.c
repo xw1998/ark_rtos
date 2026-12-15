@@ -1578,6 +1578,7 @@ typedef struct
     uint8   nfd;
     uint8   delivered;
     uint8   has_cred;
+    uint32  gap;        /* T33：这条记录之前尚未消费的非记录字节数（报文前导） */
     uint32  remain;
     int32   cred_pid;
     int32   cred_uid;
@@ -4525,6 +4526,8 @@ static void lx_scm_unpin(lx_fd_t *snaps, uint32 nfd)
     for(i = 0u; i < nfd; i++) { lx_scm_ref_dec(&snaps[i]); }
 }
 
+#endif
+
 /* 丢掉队首一条记录（记录里的 fd 引用要么已搬走、要么本就没有）。 */
 static void lx_scm_drop_front(int32 pi)
 {
@@ -4539,7 +4542,76 @@ static void lx_scm_drop_front(int32 pi)
     s_pipe[pi].scm[s_pipe[pi].scm_n].used = 0u;
 }
 
-#endif
+/* T33：splice 从 socketpair 读走 n 字节时，最多能越过队首多远。
+ * 镜像 unix_stream_splice_read 的 state.msg==NULL 路径：遇到一条带未交付
+ * fd 的记录，最多读到它覆盖的报文尾就停（if (scm.fp) break）；前面已交付
+ * 的记录不触发停。返回 0xFFFFFFFF 表示队列里没有会触发停的记录。 */
+static uint32 lx_scm_splice_limit(int32 pi)
+{
+    uint32 total = 0u;
+    uint8  i;
+
+    if((pi < 0) || (pi >= (int32)LX_PIPE_MAX)) { return 0xFFFFFFFFu; }
+    for(i = 0u; i < s_pipe[pi].scm_n; i++)
+    {
+        lx_scm_t *r = &s_pipe[pi].scm[i];
+
+        if(r->used == 0u) { continue; }
+        total += r->gap;
+        total += r->remain;
+        if((r->delivered == 0u) && (r->nfd > 0u)) { return total; }
+    }
+    return 0xFFFFFFFFu;
+}
+
+/* T33：splice 消费 n 字节后推进 SCM 记账。碰到未交付的 fd 记录就把它钉的
+ * 引用收进局部数组、置 delivered/Nfd=0 并回报 stop=1（镜像 Linux 读到带
+ * fp 的 skb 即 detach、末尾 scm_destroy 丢弃）。队列全部改完后再逐个还引用
+ * （还引用可能释放管道并改队列）。返回 1 表示本次应停。 */
+static uint8 lx_scm_splice_consume(int32 pi, uint32 n)
+{
+    lx_fd_t tmp[LX_SP_SCM_FD_MAX];
+    uint32  ntmp = 0u;
+    uint8   stop = 0u;
+    uint32  i;
+
+    if((pi < 0) || (pi >= (int32)LX_PIPE_MAX)) { return 0u; }
+    while(n > 0u)
+    {
+        lx_scm_t *r;
+        uint32 take;
+        uint8  j;
+
+        if(s_pipe[pi].scm_n == 0u) { break; }
+        r = &s_pipe[pi].scm[0];
+        if(r->used == 0u) { lx_scm_drop_front(pi); continue; }
+        if(r->gap > 0u)
+        {
+            take = (n >= r->gap) ? r->gap : n;
+            r->gap -= take;
+            n      -= take;
+            if(n == 0u) { break; }
+        }
+        take = (n >= r->remain) ? r->remain : n;
+        if((r->delivered == 0u) && (r->nfd > 0u) && ((take > 0u) || (r->remain == 0u)))
+        {
+            for(j = 0u; j < r->nfd; j++)
+            {
+                if(ntmp < (uint32)LX_SP_SCM_FD_MAX) { tmp[ntmp] = r->snap[j]; ntmp++; }
+                else { lx_scm_ref_dec(&r->snap[j]); }
+            }
+            r->delivered = 1u;
+            r->nfd = 0u;
+            stop = 1u;
+        }
+        r->remain -= take;
+        n -= take;
+        if(r->remain == 0u) { lx_scm_drop_front(pi); }
+        if((stop != 0u) || (n == 0u)) { break; }
+    }
+    for(i = 0u; i < ntmp; i++) { lx_scm_ref_dec(&tmp[i]); }
+    return stop;
+}
 /* 释放管道前把排队的 SCM 引用还掉。先把 scm_n 清零再逐条还引用，避免
  * 还引用时再触发同一管道的 flush 造成二次释放。 */
 static void lx_scm_flush_pipe(int32 pi)
@@ -4581,6 +4653,21 @@ static int32 lx_scm_push(int32 pi, const lx_fd_t *snaps, uint32 nfd, uint32 nbyt
     r->delivered = 0u;
     r->has_cred  = 0u;
     r->remain    = nbytes;
+    {
+        uint32 used = 0u;
+        uint8  k;
+        uint32 cnt = (uint32)s_pipe[pi].count;
+
+        for(k = 0u; k < s_pipe[pi].scm_n; k++)
+        {
+            if(s_pipe[pi].scm[k].used != 0u)
+            {
+                used += s_pipe[pi].scm[k].gap + s_pipe[pi].scm[k].remain;
+            }
+        }
+        r->gap = ((cnt >= nbytes) && ((cnt - nbytes) > used)) ?
+                 ((cnt - nbytes) - used) : 0u;
+    }
     for(i = 0u; i < nfd; i++) { r->snap[i] = snaps[i]; }
     s_pipe[pi].scm_n++;
     return 0;
@@ -4606,6 +4693,13 @@ static uint32 lx_scm_take(int32 pi, uint32 nbytes, uint8 whole_msg,
         if(s_pipe[pi].scm_n == 0u) { break; }
         r = &s_pipe[pi].scm[0];
         if(r->used == 0u) { lx_scm_drop_front(pi); continue; }
+        if(r->gap > 0u)
+        {
+            uint32 g = (nbytes >= r->gap) ? r->gap : nbytes;
+
+            if(g > 0u) { r->gap -= g; nbytes -= g; }
+            if((nbytes == 0u) || (r->gap > 0u)) { break; }
+        }
         if(whole_msg != 0u)
         {
             take = r->remain;
@@ -26636,6 +26730,96 @@ static int32 lx_set_mempolicy_home_node(void *p_ctx)
 #define LX_SPLICE_F_MORE        (4u)
 #define LX_SPLICE_F_GIFT        (8u)
 
+/* T33：socketpair(SOCK_STREAM) → 管道写端的 splice 受限真实现。
+ * 镜像 net/unix/af_unix.c 的 unix_stream_splice_read：字节走内核缓冲中转
+ * （不是零拷贝）；state.msg==NULL 时 SCM_RIGHTS 引用被丢弃、遇到带 fd 的
+ * 报文读完就停；非阻塞看 SPLICE_F_NONBLOCK / 入端 socket fd / 出端管道 fd
+ * 三个来源；源空/目标满按管道语义挂起重放。 */
+static int32 lx_splice_sp_to_pipe(void *p_ctx, int32 in_idx, int32 out_idx,
+                                  uint32 len, uint32 flags)
+{
+    int32  me = (int32)arkrtos_current_task_id;
+    uint8  sp = s_fd[in_idx].pipe;
+    uint8  ep = s_fd[in_idx].wr;
+    uint8  epbit = lx_sp_epbit(ep);
+    uint8  peerbit = lx_sp_epbit((uint8)(ep ^ 1u));
+    int32  rpi;
+    int32  out_pi = (int32)s_fd[out_idx].pipe;
+    uint8  nb;
+    uint32 done = 0u;
+
+    rpi = lx_sp_rch(sp, ep);
+    if((rpi < 0) || (rpi >= (int32)LX_PIPE_MAX) || (s_pipe[rpi].used == 0u))
+    {
+        lx_pipe_forget(me);
+        return -LX_EBADF;
+    }
+    if((s_sp[sp].shut_rd & epbit) != 0u) { lx_pipe_forget(me); return 0; }
+    if(len == 0u) { lx_pipe_forget(me); return 0; }
+    if(s_pipe[out_pi].readers == 0u)
+    {
+        lx_sig_raise(13u);
+        lx_pipe_forget(me);
+        return -LX_EPIPE;
+    }
+    nb = (uint8)((((flags & LX_SPLICE_F_NONBLOCK) != 0u) ||
+                  ((s_fd[in_idx].fl & (uint16)LX_O_NONBLOCK) != 0u) ||
+                  ((s_fd[out_idx].fl & (uint16)LX_O_NONBLOCK) != 0u)) ? 1u : 0u);
+
+    while(done < len)
+    {
+        uint32 want  = len - done;
+        uint32 space = (uint32)LX_PIPE_BUF - (uint32)s_pipe[out_pi].count;
+        uint32 avail = (uint32)s_pipe[rpi].count;
+        uint32 lim;
+        uint32 n;
+        uint32 k;
+        uint16 tail;
+        uint16 head;
+
+        if(space == 0u) { break; }
+        if(want > (uint32)LX_IO_CHUNK) { want = (uint32)LX_IO_CHUNK; }
+        n = want;
+        if(n > space) { n = space; }
+        if(n > avail) { n = avail; }
+        lim = lx_scm_splice_limit(rpi);
+        if(n > lim) { n = lim; }
+        if(n == 0u) { break; }
+        tail = s_pipe[rpi].tail;
+        head = s_pipe[out_pi].head;
+        for(k = 0u; k < n; k++)
+        {
+            s_pipe[out_pi].buf[head] = s_pipe[rpi].buf[tail];
+            head = (uint16)(((uint32)head + 1u) % (uint32)LX_PIPE_BUF);
+            tail = (uint16)(((uint32)tail + 1u) % (uint32)LX_PIPE_BUF);
+        }
+        s_pipe[rpi].tail    = tail;
+        s_pipe[rpi].count   = (uint16)((uint32)s_pipe[rpi].count - n);
+        s_pipe[out_pi].head = head;
+        s_pipe[out_pi].count = (uint16)((uint32)s_pipe[out_pi].count + n);
+        done += n;
+        lx_pipe_wake(rpi, 1u);          /* 腾出空间：叫醒等着的写端 */
+        lx_pipe_wake(out_pi, 0u);       /* 有新数据：叫醒目标管道读端 */
+        if(lx_scm_splice_consume(rpi, n) != 0u) { break; }
+        if(s_pipe[rpi].used == 0u) { break; }
+        if(s_pipe[rpi].count == 0u) { break; }
+    }
+
+    if(done > 0u) { lx_pipe_forget(me); return (int32)done; }
+    if((s_pipe[rpi].writers == 0u) || ((s_sp[sp].shut_wr & peerbit) != 0u))
+    {
+        lx_pipe_forget(me);
+        return 0;
+    }
+    if(nb != 0u) { lx_pipe_forget(me); return -LX_EAGAIN; }
+    if(lx_sig_pending_unblocked() != 0u) { lx_pipe_forget(me); return -LX_EINTR; }
+    if(s_pipe[out_pi].count >= (uint16)LX_PIPE_BUF)
+    {
+        return lx_pipe_sleep(p_ctx, me, out_pi, 1u, 0u);
+    }
+    return lx_pipe_sleep(p_ctx, me, rpi, 0u, 0u);
+}
+
 /* splice(76)。签名：fd_in, off_in, fd_out, off_out, len, flags（6 参）。 */
 static int32 lx_splice(void *p_ctx)
 {
@@ -26671,6 +26855,30 @@ static int32 lx_splice(void *p_ctx)
 
     in_kind  = s_fd[in_idx].kind;
     out_kind = s_fd[out_idx].kind;
+    /* T33：socketpair 当入端。只接 SOCK_STREAM → 管道写端（Linux 只有
+     * unix_stream_ops 有 .splice_read；DGRAM/SEQPACKET 同样 -EINVAL）。
+     * off_in 非 NULL：先读 8 字节（坏指针 -EFAULT），非 0 → -ESPIPE，
+     * 0 则继续且不回写；出端管道带偏移仍是 T8 的 -EINVAL 口径。 */
+    if(in_kind == LX_FD_SOCKPAIR)
+    {
+        uint8 sp = s_fd[in_idx].pipe;
+
+        if((out_kind != LX_FD_PIPE_W) || (sp >= LX_SP_MAX) ||
+           (s_sp[sp].used == 0u) || (s_sp[sp].stype != (uint8)LX_SOCK_STREAM))
+        {
+            return -LX_EINVAL;
+        }
+        if(uin_off != 0ul)
+        {
+            if(arkrtos_copy_from_user(&t64, (const void *)uin_off, 8u) != 0)
+            {
+                return -LX_EFAULT;
+            }
+            if(t64 != 0ull) { return -LX_ESPIPE; }
+        }
+        if(uout_off != 0ul) { return -LX_EINVAL; }
+        return lx_splice_sp_to_pipe(p_ctx, in_idx, out_idx, len, flags);
+    }
     /* Linux 第一条：至少一端是管道 */
     if((in_kind != LX_FD_PIPE_R) && (out_kind != LX_FD_PIPE_W))
     {
