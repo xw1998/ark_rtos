@@ -5426,8 +5426,8 @@ static void lx_sp_scm_discard(uint8 sp, uint8 ep, uint32 nbytes, uint8 whole_msg
 #endif
 }
 
-#if (ARKRTOS_USE_LINUX_SELECT == 1)
-/* 读侧就绪：shutdown(SHUT_RD) 或 EOF 都算可读（读会立刻回 0）；报文模式
+/* T49：就绪谓词移出 SELECT 守卫，全档可复用（AIO IOCB_CMD_POLL 用）。
+ * 读侧就绪：shutdown(SHUT_RD) 或 EOF 都算可读（读会立刻回 0）；报文模式
  * 有排队的报文即就绪。原则与套接字层一致——谓词只判「读会不会立刻有结果」，
  * 不阻塞。 */
 static uint8 lx_sp_rd_ready(int32 idx)
@@ -5473,7 +5473,6 @@ static uint8 lx_sp_wr_ready(int32 idx)
             (s_pipe[wpi].count < (uint16)LX_PIPE_BUF)) ? 1u : 0u;
 }
 
-#endif /* ARKRTOS_USE_LINUX_SELECT == 1（poll 就绪谓词） */
 
 /* socketpair 读。flags 认 MSG_PEEK / MSG_TRUNC / MSG_DONTWAIT。
  * 返回 >=0 字节数；-EAGAIN/-EINTR/-EFAULT/-ECONNREFUSED；或 LX_RET_RETRY
@@ -30108,8 +30107,10 @@ static int32 lx_vmsplice(void *p_ctx)
  * 运行期只留完成期错误：buf 空指针 -EFAULT、无别名控制台 -ESPIPE、只读卷写
  * -EROFS、非 FILE/MEMFD/DIR 对象 -ESPIPE；长度按 LX_AIO_MAX_RW 钳制。
  *
- * 明确不做、并且如实报错的：
- *   - IOCB_CMD_POLL：要内核里的等待队列，与「提交即完成」模型冲突 → -EINVAL。
+ * T49 起 IOCB_CMD_POLL 受限真实现：提交期判序对齐 Linux（nbytes/offset/
+ * rw_flags 非零 → -EINVAL；对象能力表），就绪查询与 ppoll 同源；未就绪记入
+ * 上下文 pending 表，由 io_getevents 扫描产出完成事件（不阻塞、无等待队列），
+ * io_cancel 可取消 pending poll（回 0 + res=-ECANCELED）。边界见 T49 文档。
  * 真文件写一律 -EROFS（本层只读卷，写走映射写回，与 pwrite64 同口径）；
  * 管道 / socket 上的 pread 回 -ESPIPE；目录 PREAD 提交期 -EINVAL。
  *
@@ -30155,6 +30156,25 @@ static int32 lx_vmsplice(void *p_ctx)
 #define LX_IOCB_FLAG_RESFD  (1u)
 #define LX_IOCB_FLAG_IOPRIO (2u)
 
+/* T49：IOCB_CMD_POLL —— res 子集常量（与 ppoll 同值同子集）与取消事件号。 */
+#define LX_ECANCELED        (125)
+#define LX_AIO_POLLIN       (0x0001u)
+#define LX_AIO_POLLOUT      (0x0004u)
+#define LX_AIO_POLLERR      (0x0008u)
+#define LX_AIO_POLLHUP      (0x0010u)
+#define LX_AIO_POLLNVAL     (0x0020u)
+
+/* T49：IOCB_CMD_POLL 未就绪时的登记槽（惰性扫描，无等待队列）。 */
+typedef struct
+{
+    uint8                 used;
+    uint32                fd;
+    uint16                mask;
+    unsigned long long    data;
+    unsigned long long    obj;
+    int32                 resfd_oi;
+} lx_aio_pend_t;
+
 typedef struct
 {
     uint8                 used;
@@ -30165,6 +30185,7 @@ typedef struct
     uint32                count;
     /* 环里每条事件就是 struct io_event 的原样 32 字节，取的时候整块拷给用户 */
     uint8                 ring[LX_AIO_RING_MAX][LX_IOEV_BYTES];
+    lx_aio_pend_t         pend[LX_AIO_RING_MAX];
 } lx_aio_ctx_t;
 
 static lx_aio_ctx_t s_aio[LX_AIO_CTX_MAX];
@@ -30324,6 +30345,293 @@ static void lx_evfd_signal_oi(int32 oi)
 #endif
 }
 
+/* T49：IOCB_CMD_POLL 对象能力表。idx<0 是无别名标准流（控制台本体）；
+ * 其余按 kind 表判定，未列出的对象（uring/secmem/bpf/perf/landlock）提交期
+ * -EINVAL —— 本层没有其 poll 就绪判定，不假装可轮询。 */
+static uint8 lx_aio_poll_kind_ok(int32 idx)
+{
+    if(idx < 0)
+    {
+        return 1u;
+    }
+    switch(s_fd[idx].kind)
+    {
+    case LX_FD_FILE:
+    case LX_FD_MEMFD:
+    case LX_FD_DIR:
+    case LX_FD_CONSOLE:
+    case LX_FD_PIPE_R:
+    case LX_FD_PIPE_W:
+    case LX_FD_SOCKPAIR:
+    case LX_FD_MQ:
+    case LX_FD_PIDFD:
+        return 1u;
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    case LX_FD_INOTIFY:
+    case LX_FD_EVENTFD:
+    case LX_FD_TIMERFD:
+    case LX_FD_SIGNALFD:
+    case LX_FD_EPOLL:
+        return 1u;
+#endif
+#if (ARKRTOS_USE_LINUX_SELECT == 1) && (ARKRTOS_USE_LINUX_SOCKET == 1)
+    case LX_FD_SOCKET:
+        return 1u;
+#endif
+    default:
+        return 0u;
+    }
+}
+
+/* T49：按 fd 与关注掩码算出 POLL 结果位（子集：IN/OUT/ERR/HUP/NVAL）。
+ * 先算对象原始掩码 raw，再按 raw & (mask | ERR | HUP | NVAL) 过滤 ——
+ * ERR/HUP/NVAL 不受请求掩码约束（WSL 6.18 实测）。fd 失效报 POLLNVAL。 */
+static uint16 lx_aio_poll_revents(uint32 fd, uint16 mask)
+{
+    int32  idx;
+    uint16 raw = 0u;
+
+    if(lx_aio_fd_resolve(fd, &idx) != 0)
+    {
+        return (uint16)LX_AIO_POLLNVAL;
+    }
+    if(idx < 0)
+    {
+        /* 无别名标准流：fd0 可读，fd1/2 可写。 */
+        raw = (fd == 0u) ? (uint16)LX_AIO_POLLIN : (uint16)LX_AIO_POLLOUT;
+    }
+    else
+    {
+        switch(s_fd[idx].kind)
+        {
+        case LX_FD_FILE:
+        case LX_FD_MEMFD:
+        case LX_FD_DIR:
+        case LX_FD_CONSOLE:
+            raw = (uint16)(LX_AIO_POLLIN | LX_AIO_POLLOUT);
+            break;
+        case LX_FD_PIPE_R:
+            {
+                int32 pi = (int32)s_fd[idx].pipe;
+
+                if((pi >= 0) && (pi < (int32)LX_PIPE_MAX) &&
+                   (s_pipe[pi].used != 0u))
+                {
+                    if(s_pipe[pi].count > 0u)
+                    {
+                        raw |= (uint16)LX_AIO_POLLIN;
+                    }
+                    if(s_pipe[pi].writers == 0u)
+                    {
+                        raw |= (uint16)LX_AIO_POLLHUP;
+                    }
+                }
+            }
+            break;
+        case LX_FD_PIPE_W:
+            {
+                int32 pi = (int32)s_fd[idx].pipe;
+
+                if((pi >= 0) && (pi < (int32)LX_PIPE_MAX) &&
+                   (s_pipe[pi].used != 0u))
+                {
+                    if(s_pipe[pi].readers == 0u)
+                    {
+                        raw = (uint16)(LX_AIO_POLLOUT | LX_AIO_POLLERR);
+                    }
+                    else if(s_pipe[pi].count < (uint16)LX_PIPE_BUF)
+                    {
+                        raw |= (uint16)LX_AIO_POLLOUT;
+                    }
+                }
+            }
+            break;
+        case LX_FD_SOCKPAIR:
+            if(lx_sp_rd_ready(idx) != 0u)
+            {
+                raw |= (uint16)LX_AIO_POLLIN;
+            }
+            if(lx_sp_wr_ready(idx) != 0u)
+            {
+                raw |= (uint16)LX_AIO_POLLOUT;
+            }
+            break;
+        case LX_FD_MQ:
+            {
+                uint8 oi = s_fd[idx].pipe;
+
+                if((oi < LX_MQ_MAX) && (s_mq[oi].used != 0u))
+                {
+                    if(s_mq[oi].count > 0u)
+                    {
+                        raw |= (uint16)LX_AIO_POLLIN;
+                    }
+                    if(s_mq[oi].count < s_mq[oi].maxmsg)
+                    {
+                        raw |= (uint16)LX_AIO_POLLOUT;
+                    }
+                }
+            }
+            break;
+        case LX_FD_PIDFD:
+            if(lx_pidfd_gone((int32)s_fd[idx].pipe) != 0u)
+            {
+                raw |= (uint16)LX_AIO_POLLIN;
+            }
+            break;
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+        case LX_FD_INOTIFY:
+            {
+                uint8 oi = s_fd[idx].pipe;
+
+                if((oi < LX_INO_MAX) && (s_ino[oi].used != 0u) &&
+                   (s_ino[oi].ev_cnt > 0u))
+                {
+                    raw |= (uint16)LX_AIO_POLLIN;
+                }
+            }
+            break;
+        case LX_FD_EVENTFD:
+            {
+                uint8 oi = s_fd[idx].pipe;
+
+                if((oi < LX_EVFD_MAX) && (s_evfd[oi].used != 0u))
+                {
+                    if(s_evfd[oi].count > 0u)
+                    {
+                        raw |= (uint16)LX_AIO_POLLIN;
+                    }
+                    if(s_evfd[oi].count != 0xFFFFFFFFFFFFFFFFull)
+                    {
+                        raw |= (uint16)LX_AIO_POLLOUT;
+                    }
+                }
+            }
+            break;
+        case LX_FD_TIMERFD:
+            {
+                uint8 oi = s_fd[idx].pipe;
+
+                if((oi < LX_TFD_MAX) && (s_tfd[oi].used != 0u))
+                {
+                    lx_tfd_update(&s_tfd[oi], arkrtos_kernel_get_time());
+                    if(s_tfd[oi].ticks > 0u)
+                    {
+                        raw |= (uint16)LX_AIO_POLLIN;
+                    }
+                }
+            }
+            break;
+        case LX_FD_SIGNALFD:
+            {
+                uint8 oi = s_fd[idx].pipe;
+
+                if((oi < LX_SFD_MAX) && (s_sfd[oi].used != 0u) &&
+                   ((s_sig_pending & (uint32)s_sfd[oi].mask) != 0u))
+                {
+                    raw |= (uint16)LX_AIO_POLLIN;
+                }
+            }
+            break;
+        case LX_FD_EPOLL:
+            if(lx_ep_any_ready(idx) != 0u)
+            {
+                raw |= (uint16)LX_AIO_POLLIN;
+            }
+            break;
+#endif
+#if (ARKRTOS_USE_LINUX_SELECT == 1) && (ARKRTOS_USE_LINUX_SOCKET == 1)
+        case LX_FD_SOCKET:
+            if(lx_sock_net_ready((uint32)idx, (uint32)ARKRTOS_NET_POLL_IN) != 0u)
+            {
+                raw |= (uint16)LX_AIO_POLLIN;
+            }
+            if(lx_sock_net_ready((uint32)idx, (uint32)ARKRTOS_NET_POLL_OUT) != 0u)
+            {
+                raw |= (uint16)LX_AIO_POLLOUT;
+            }
+            break;
+#endif
+        default:
+            break;
+        }
+    }
+    return (uint16)(raw & (uint16)(mask | (uint16)LX_AIO_POLLERR |
+                                   (uint16)LX_AIO_POLLHUP |
+                                   (uint16)LX_AIO_POLLNVAL));
+}
+
+static uint32 lx_aio_pend_count(const lx_aio_ctx_t *c)
+{
+    uint32 i;
+    uint32 n = 0u;
+
+    for(i = 0u; i < LX_AIO_RING_MAX; i++)
+    {
+        if(c->pend[i].used != 0u)
+        {
+            n++;
+        }
+    }
+    return n;
+}
+
+static void lx_aio_pend_add(lx_aio_ctx_t *c, uint32 fd, uint16 mask,
+                            unsigned long long data, unsigned long long obj,
+                            int32 resfd_oi)
+{
+    uint32 i;
+
+    for(i = 0u; i < LX_AIO_RING_MAX; i++)
+    {
+        if(c->pend[i].used == 0u)
+        {
+            c->pend[i].used     = 1u;
+            c->pend[i].fd       = fd;
+            c->pend[i].mask     = mask;
+            c->pend[i].data     = data;
+            c->pend[i].obj      = obj;
+            c->pend[i].resfd_oi = resfd_oi;
+            return;
+        }
+    }
+}
+
+/* T49：惰性扫描 pending 表 —— 就绪项按槽序压入完成环尾、释放槽、RESFD 通知。
+ * 在飞总量 = 环内事件数 + pending 数 <= LX_AIO_RING_MAX（提交期保证）。 */
+static void lx_aio_pend_scan(lx_aio_ctx_t *c)
+{
+    uint32 i;
+
+    for(i = 0u; i < LX_AIO_RING_MAX; i++)
+    {
+        uint16 rev;
+        uint8  ev[LX_IOEV_BYTES];
+        int32  oi;
+
+        if(c->pend[i].used == 0u)
+        {
+            continue;
+        }
+        rev = lx_aio_poll_revents(c->pend[i].fd, c->pend[i].mask);
+        if(rev == 0u)
+        {
+            continue;
+        }
+        lx_st_zero(ev, LX_IOEV_BYTES);
+        lx_st_put64(ev, LX_IOEV_DATA, c->pend[i].data);
+        lx_st_put64(ev, LX_IOEV_OBJ, c->pend[i].obj);
+        lx_st_put64(ev, LX_IOEV_RES, (unsigned long long)rev);
+        lx_aio_push(c, ev);
+        oi = c->pend[i].resfd_oi;
+        c->pend[i].used = 0u;
+        if(oi >= 0)
+        {
+            lx_evfd_signal_oi(oi);
+        }
+    }
+}
+
 /* T45：读一段 iovec（按目标 ABI 的 4/8 字节宽）。返回 0 或 -LX_EFAULT。 */
 static int32 lx_aio_vec_get(unsigned long uvec, uint32 i,
                             unsigned long long *p_base,
@@ -30388,6 +30696,22 @@ static int32 lx_aio_precheck(const uint8 *iocb, uint16 op, int32 idx)
     unsigned long long max_total;
     int32              wr;
     int32              rc;
+
+    if(op == LX_IOCB_CMD_POLL)
+    {
+        /* T49：POLL 的 aio_buf 是关注掩码，nbytes/offset/rw_flags 必须为 0；
+         * 不做访问模式检查，只看对象是否支持 poll 就绪判定。 */
+        if((nb != 0ull) || (off != 0) ||
+           (lx_aio_ld32(iocb + LX_IOCB_RWFLAGS) != 0u))
+        {
+            return -LX_EINVAL;
+        }
+        if(lx_aio_poll_kind_ok(idx) == 0u)
+        {
+            return -LX_EINVAL;
+        }
+        return 0;
+    }
 
     if((op == LX_IOCB_CMD_FSYNC) || (op == LX_IOCB_CMD_FDSYNC))
     {
@@ -31236,6 +31560,13 @@ static int32 lx_io_setup(void *p_ctx)
     s_aio[i].head      = 0u;
     s_aio[i].tail      = 0u;
     s_aio[i].count     = 0u;
+    {
+        uint32 k;
+        for(k = 0u; k < LX_AIO_RING_MAX; k++)
+        {
+            s_aio[i].pend[k].used = 0u;
+        }
+    }
     if(arkrtos_copy_to_user((void *)(unsigned long)uctx, &cookie, 8u) != 0)
     {
         s_aio[i].used = 0u;
@@ -31297,9 +31628,10 @@ static int32 lx_io_submit(void *p_ctx)
         int32              idx;
         int32              rc;
 
-        if(s_aio[ci].count >= LX_AIO_RING_MAX)
+        if((s_aio[ci].count + lx_aio_pend_count(&s_aio[ci])) >=
+           LX_AIO_RING_MAX)
         {
-            break;                      /* 环满：短提交（内核也是短提交） */
+            break;                      /* 环满或 pending 占满：短提交 */
         }
         if(arkrtos_copy_from_user(
                pb,
@@ -31361,7 +31693,8 @@ static int32 lx_io_submit(void *p_ctx)
         op = lx_aio_ld16(iocb + LX_IOCB_LIO);
         if((op != LX_IOCB_CMD_PREAD) && (op != LX_IOCB_CMD_PWRITE) &&
            (op != LX_IOCB_CMD_FSYNC) && (op != LX_IOCB_CMD_FDSYNC) &&
-           (op != LX_IOCB_CMD_PREADV) && (op != LX_IOCB_CMD_PWRITEV))
+           (op != LX_IOCB_CMD_PREADV) && (op != LX_IOCB_CMD_PWRITEV) &&
+           (op != LX_IOCB_CMD_POLL))
         {
             return (submitted > 0) ? submitted : -LX_EINVAL;
         }
@@ -31369,6 +31702,31 @@ static int32 lx_io_submit(void *p_ctx)
         if(rc < 0)
         {
             return (submitted > 0) ? submitted : rc;
+        }
+        if(op == LX_IOCB_CMD_POLL)
+        {
+            uint16 mask = (uint16)(lx_aio_ld64(iocb + LX_IOCB_BUF) & 0xFFFFull);
+            uint16 rev  = lx_aio_poll_revents(fildes, mask);
+
+            if(rev != 0u)
+            {
+                lx_st_zero(ev, LX_IOEV_BYTES);
+                lx_st_put64(ev, LX_IOEV_DATA, lx_aio_ld64(iocb + LX_IOCB_DATA));
+                lx_st_put64(ev, LX_IOEV_OBJ, iocbp);
+                lx_st_put64(ev, LX_IOEV_RES, (unsigned long long)rev);
+                lx_aio_push(&s_aio[ci], ev);
+                if(oi >= 0)
+                {
+                    lx_evfd_signal_oi(oi);
+                }
+            }
+            else
+            {
+                lx_aio_pend_add(&s_aio[ci], fildes, mask,
+                                lx_aio_ld64(iocb + LX_IOCB_DATA), iocbp, oi);
+            }
+            submitted++;
+            continue;
         }
         res = lx_aio_run(p_ctx, iocb, op, idx);
         lx_st_zero(ev, LX_IOEV_BYTES);
@@ -31394,14 +31752,40 @@ static int32 lx_io_cancel(void *p_ctx)
     unsigned long long cookie = (unsigned long long)ARKRTOS_SVC_ARG(p_ctx, 0u);
     unsigned long      uiocb  = ARKRTOS_SVC_ARG(p_ctx, 1u);
     unsigned long      ures   = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    int32              ci     = lx_aio_find(cookie);
+    uint32             i;
 
-    if(lx_aio_find(cookie) < 0)
+    if(ci < 0)
     {
         return -LX_EINVAL;
     }
     if((uiocb == 0u) || (ures == 0u))
     {
         return -LX_EFAULT;
+    }
+    /* T49：pending 的 poll 请求是本层同步表项，可直接取消：写一条
+     * res = -ECANCELED(125) 的完成事件给 ures 后删槽，回 0。 */
+    for(i = 0u; i < LX_AIO_RING_MAX; i++)
+    {
+        uint8 ev[LX_IOEV_BYTES];
+
+        if((s_aio[ci].pend[i].used == 0u) ||
+           (s_aio[ci].pend[i].obj != (unsigned long long)uiocb))
+        {
+            continue;
+        }
+        lx_st_zero(ev, LX_IOEV_BYTES);
+        lx_st_put64(ev, LX_IOEV_DATA, s_aio[ci].pend[i].data);
+        lx_st_put64(ev, LX_IOEV_OBJ, s_aio[ci].pend[i].obj);
+        lx_st_put64(ev, LX_IOEV_RES,
+                    (unsigned long long)(long long)(-LX_ECANCELED));
+        if(arkrtos_copy_to_user((void *)(unsigned long)ures, ev,
+                                LX_IOEV_BYTES) != 0)
+        {
+            return -LX_EFAULT;      /* 拷贝失败保留槽 */
+        }
+        s_aio[ci].pend[i].used = 0u;
+        return 0;
     }
     return -LX_EINVAL;
 }
@@ -31436,6 +31820,7 @@ static int32 lx_io_getevents(void *p_ctx)
     {
         return -LX_EFAULT;
     }
+    lx_aio_pend_scan(&s_aio[ci]);
     while((got < nr) && (s_aio[ci].count > 0u))
     {
         if(arkrtos_copy_to_user(
@@ -38525,12 +38910,17 @@ void arkrtos_linux_abi_reset(void)
      * 会让它撞上同一个 cookie 拿到别人的完成事件）。 */
     for(i = 0u; i < (uint32)LX_AIO_CTX_MAX; i++)
     {
+        uint32 k;
         s_aio[i].used      = 0u;
         s_aio[i].cookie    = 0ull;
         s_aio[i].nr_events = 0u;
         s_aio[i].head      = 0u;
         s_aio[i].tail      = 0u;
         s_aio[i].count     = 0u;
+        for(k = 0u; k < LX_AIO_RING_MAX; k++)
+        {
+            s_aio[i].pend[k].used = 0u;
+        }
     }
 
     /* 消息队列同样是不挂在 fd 上的对象池：换镜像时连名字一起作废（上一个

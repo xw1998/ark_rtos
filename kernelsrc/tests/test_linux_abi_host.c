@@ -22330,10 +22330,17 @@ static void t_t9(t_ctx *c)
     g_stat_size = 300u;
 
     /* ---------------- iocb 参数校验 ---------------- */
-    t9_iocb(T9_IOCB_OFF, T9_IOCB_POLL, (uint32)mfd, 0UL, 0ull, 0, 0ull, 0u, 0u);
-    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
-         (unsigned long)(unsigned int)(-T_EINVAL),
-         "T9: IOCB_CMD_POLL 提交期 = -EINVAL");
+    /* T49 订正：IOCB_CMD_POLL 已做成受限真实现 —— memfd 永远可读，
+     * POLL + mask=POLLIN 提交成功并立即完成 res=1。 */
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_POLL, (uint32)mfd, 1UL, 0ull, 0, 0x4900ull,
+            0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+         "T9: IOCB_CMD_POLL mask=POLLIN 提交成功（T49 订正）");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    ck_ret(c, 1, "T9: IOCB_CMD_POLL 产出 1 条完成事件");
+    t64 = u_get64(T9_EV_OFF + 16u);
+    ck_u((unsigned long)t64, 1UL, "T9: IOCB_CMD_POLL memfd res=POLLIN(1)");
 
     t9_iocb(T9_IOCB_OFF, 4u, (uint32)mfd, 0UL, 1ull, 0, 0ull, 0u, 0u);
     ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
@@ -34354,11 +34361,16 @@ static void t_t44(t_ctx *c)
     ck_ret(c, 0, "T44 判据5: reserved2 失败不压事件");
 
     /* ---------------- 判据6：opcode 提交期白名单 -------------------------- */
-    t9_iocb(T9_IOCB_OFF, T9_IOCB_POLL, (uint32)mfd, 0UL, 0ull, 0, 0ull, 0u,
-            0u);
-    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
-         (unsigned long)(unsigned int)(-T_EINVAL),
-         "T44 判据6: POLL 提交期 = -EINVAL");
+    /* T49 订正：POLL 已实现；memfd + mask=POLLIN 提交成功并立即完成。 */
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_POLL, (uint32)mfd, 1UL, 0ull, 0, 0x4406ull,
+            0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+         "T44 判据6: POLL 提交成功（T49 订正）");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    ck_ret(c, 1, "T44 判据6: POLL 产出 1 条完成事件");
+    ck_u((unsigned long)u_get64(T9_EV_OFF + 16u), 1UL,
+         "T44 判据6: POLL res=0x1");
     t9_iocb(T9_IOCB_OFF, T9_IOCB_NOOP, (uint32)mfd, 0UL, 0ull, 0, 0ull, 0u,
             0u);
     ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
@@ -36717,6 +36729,560 @@ static void t_t48(t_ctx *c)
 #endif
 }
 
+/* ================================================================ T49
+ * POSIX AIO IOCB_CMD_POLL 受限真实现。全部经真实入口：
+ * io_setup/io_submit/io_getevents/io_cancel/io_destroy 与
+ * pipe2/memfd_create/eventfd2/epoll_create1/timerfd_create/signalfd4/
+ * rt_sigprocmask/kill/io_uring_setup。判据见 T49 文档 §2。 */
+#define T49_CTX_OFF     (0x52000u)
+#define T49_ICB_OFF     (0x52040u)
+#define T49_ICB2_OFF    (0x52080u)
+#define T49_EV_OFF      (0x520C0u)
+#define T49_EV2_OFF     (0x52100u)
+#define T49_BUF_OFF     (0x52140u)
+#define T49_TMS_OFF     (0x52200u)
+#define T49_SET_OFF     (0x52220u)
+#define T49_MASK_OFF    (0x52240u)
+#define T49_P_OFF       (0x52280u)
+
+#define T49_POLLIN      (0x1u)
+#define T49_POLLOUT     (0x4u)
+#define T49_POLLERR     (0x8u)
+#define T49_POLLHUP     (0x10u)
+#define T49_POLLNVAL    (0x20u)
+#define T49_ECANCELED   (125)
+
+static unsigned long long t49_setup(t_ctx *c)
+{
+    u_put64(T49_CTX_OFF, 0ull);
+    (void)call(c, T_NR_IO_SETUP, 8UL, u_ptr(T49_CTX_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T49: io_setup(8) -> 0");
+    return u_get64(T49_CTX_OFF);
+}
+
+static int32 t49_subi(t_ctx *c, unsigned long long ctx, uint32 icb_off,
+                      uint32 op, uint32 fd, unsigned long buf,
+                      unsigned long long nb, long long ofs,
+                      unsigned long long data, uint32 flags, uint32 resfd)
+{
+    t9_iocb(icb_off, op, fd, buf, nb, ofs, data, flags, resfd);
+    return t9_submit(c, ctx, icb_off, 1u);
+}
+
+static int32 t49_poll(t_ctx *c, unsigned long long ctx, uint32 fd,
+                      unsigned long mask, unsigned long long data)
+{
+    return t49_subi(c, ctx, T49_ICB_OFF, T9_IOCB_POLL, fd, mask, 0ull, 0,
+                    data, 0u, 0u);
+}
+
+static int32 t49_get(t_ctx *c, unsigned long long ctx, uint32 ev_off)
+{
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 0UL, 1UL,
+                u_ptr(ev_off), 0UL);
+    return (int32)c->ret;
+}
+
+static unsigned long long t49_res(uint32 ev_off)
+{
+    return u_get64(ev_off + 16u);
+}
+
+static int32 t49_cancel(t_ctx *c, unsigned long long ctx, uint32 icb_off,
+                        uint32 ev_off)
+{
+    (void)call(c, T_NR_IO_CANCEL, (unsigned long)ctx, u_ptr(icb_off),
+               u_ptr(ev_off), 0UL);
+    return (int32)c->ret;
+}
+
+static int32 t49_memfd(t_ctx *c, uint32 name_off)
+{
+    u_put_str(name_off, "t49m");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(name_off), 0UL, 0UL, 0UL);
+    return (int32)c->ret;
+}
+
+static void t49_pipe(t_ctx *c, int32 fds[2])
+{
+    (void)call(c, T_NR_PIPE2, u_ptr(T49_BUF_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T49: pipe2 -> 0");
+    u_get(T49_BUF_OFF, fds, 8u);
+    ck((fds[0] >= 3) && (fds[1] >= 3), "T49: pipe fd 有效");
+}
+
+static void t49_sp(t_ctx *c, int32 fds[2])
+{
+    (void)call(c, T_NR_SOCKETPAIR, 1UL, 1UL, 0UL, u_ptr(T49_BUF_OFF));
+    ck_ret(c, 0, "T49: socketpair -> 0");
+    u_get(T49_BUF_OFF, fds, 8u);
+    ck((fds[0] >= 3) && (fds[1] >= 3), "T49: socketpair fd 有效");
+}
+
+static void t_t49(t_ctx *c)
+{
+    unsigned long long ctx;
+    int32  mfd;
+    int32  pfd[2];
+    int32  sfd[2];
+    int32  ufd;
+    int32  r;
+    uint32 i;
+
+    /* ---------------- 判据1：提交期判序 ---------------- */
+    fresh(c);
+    ctx = t49_setup(c);
+    mfd = t49_memfd(c, T49_MASK_OFF);
+    ck(mfd >= 3, "T49 判据1: memfd 建好");
+    t49_pipe(c, pfd);
+
+    r = t49_subi(c, ctx, T49_ICB_OFF, T9_IOCB_POLL, (uint32)mfd, 1UL, 1ull,
+                 0, 0x4911ull, 0u, 0u);
+    ck_u((unsigned long)(uint32)r, (unsigned long)(uint32)(-T_EINVAL),
+         "T49 判据1: POLL aio_nbytes=1 -> -EINVAL");
+    r = t49_subi(c, ctx, T49_ICB_OFF, T9_IOCB_POLL, (uint32)mfd, 1UL, 0ull,
+                 1, 0ull, 0u, 0u);
+    ck_u((unsigned long)(uint32)r, (unsigned long)(uint32)(-T_EINVAL),
+         "T49 判据1: POLL aio_offset=1 -> -EINVAL");
+    t9_iocb(T49_ICB_OFF, T9_IOCB_POLL, (uint32)mfd, 1UL, 0ull, 0, 0ull,
+            0u, 0u);
+    u_put32(T49_ICB_OFF + 12u, 1u);
+    r = (int32)t9_submit(c, ctx, T49_ICB_OFF, 1u);
+    ck_u((unsigned long)(uint32)r, (unsigned long)(uint32)(-T_EINVAL),
+         "T49 判据1: POLL aio_rw_flags=1 -> -EINVAL");
+    /* reserved2 先于 fildes */
+    t9_iocb(T49_ICB_OFF, T9_IOCB_POLL, 999u, 1UL, 0ull, 0, 0ull, 0u, 0u);
+    u_put64(T49_ICB_OFF + 48u, 1ull);
+    r = (int32)t9_submit(c, ctx, T49_ICB_OFF, 1u);
+    ck_u((unsigned long)(uint32)r, (unsigned long)(uint32)(-T_EINVAL),
+         "T49 判据1: reserved2=1 + 坏 fd -> -EINVAL（reserved2 先）");
+    /* 坏 fildes 先于字段 */
+    r = t49_subi(c, ctx, T49_ICB_OFF, T9_IOCB_POLL, 999u, 1UL, 1ull, 0,
+                 0ull, 0u, 0u);
+    ck_u((unsigned long)(uint32)r, (unsigned long)(uint32)(-T_EBADF),
+         "T49 判据1: 坏 fildes 999 + nbytes=1 -> -EBADF（fildes 先）");
+    r = t49_subi(c, ctx, T49_ICB_OFF, T9_IOCB_POLL, (uint32)mfd, 1UL, 0ull,
+                 0, 0ull, T9_FLAG_RESFD, 999u);
+    ck_u((unsigned long)(uint32)r, (unsigned long)(uint32)(-T_EBADF),
+         "T49 判据1: RESFD + 坏 resfd 999 -> -EBADF");
+    r = t49_subi(c, ctx, T49_ICB_OFF, T9_IOCB_POLL, (uint32)mfd, 1UL, 0ull,
+                 0, 0ull, T9_FLAG_RESFD, (uint32)pfd[0]);
+    ck_u((unsigned long)(uint32)r, (unsigned long)(uint32)(-T_EINVAL),
+         "T49 判据1: RESFD + 非 eventfd（管道） -> -EINVAL");
+    memset(&g_user[T49_P_OFF], 0, 128u);
+    (void)call(c, T_NR_IO_URING_SETUP, 8UL, u_ptr(T49_P_OFF), 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3),
+       "T49 判据1: io_uring_setup -> fd");
+    ufd = (int32)c->ret;
+    r = t49_subi(c, ctx, T49_ICB_OFF, T9_IOCB_POLL, (uint32)ufd, 1UL, 0ull,
+                 0, 0ull, 0u, 0u);
+    ck_u((unsigned long)(uint32)r, (unsigned long)(uint32)(-T_EINVAL),
+         "T49 判据1: 不支持对象 io_uring fd -> -EINVAL");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 0UL, 1UL,
+                u_ptr(T49_EV_OFF), 0UL);
+    ck_ret(c, 0, "T49 判据1: 提交期失败均不压事件");
+
+    /* ---------------- 判据2：memfd 立即就绪 ---------------- */
+    r = t49_poll(c, ctx, (uint32)mfd, 5UL, 0x49A1ull);
+    ck_u((unsigned long)(uint32)r, 1UL, "T49 判据2: memfd IN|OUT 提交 1 条");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 1UL,
+         "T49 判据2: memfd IN|OUT 取到 1 条");
+    ck_u((unsigned long)t49_res(T49_EV_OFF), 5UL,
+         "T49 判据2: memfd IN|OUT res=0x5");
+    ck_u((unsigned long)u_get64(T49_EV_OFF), 0x49A1UL,
+         "T49 判据2: data 正确");
+    ck_u((unsigned long)u_get64(T49_EV_OFF + 8u), u_ptr(T49_ICB_OFF),
+         "T49 判据2: obj = iocb 指针");
+    ck_u((unsigned long)u_get64(T49_EV_OFF + 24u), 0UL,
+         "T49 判据2: res2 = 0");
+    r = t49_poll(c, ctx, (uint32)mfd, 1UL, 0x49A2ull);
+    ck_u((unsigned long)(uint32)r, 1UL, "T49 判据2: memfd POLLIN 提交 1 条");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 1UL,
+         "T49 判据2: memfd POLLIN 取到 1 条");
+    ck_u((unsigned long)t49_res(T49_EV_OFF), 1UL,
+         "T49 判据2: memfd POLLIN res=0x1");
+    r = t49_poll(c, ctx, (uint32)mfd, 0UL, 0x49A3ull);
+    ck_u((unsigned long)(uint32)r, 1UL, "T49 判据2: memfd mask=0 提交为 pending");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 0UL,
+         "T49 判据2: memfd mask=0 不产生完成");
+    fresh(c);
+
+    /* ---------------- 判据3：管道读端 ---------------- */
+    ctx = t49_setup(c);
+    t49_pipe(c, pfd);
+    r = t49_poll(c, ctx, (uint32)pfd[0], 1UL, 0x4930ull);
+    ck_u((unsigned long)(uint32)r, 1UL, "T49 判据3: 空管道 POLLIN 提交为 pending");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 0UL,
+         "T49 判据3: 空管道 POLLIN getevents 回 0");
+    g_user[T49_BUF_OFF] = 0x5Au;
+    (void)call(c, T_NR_WRITE, (unsigned long)pfd[1], u_ptr(T49_BUF_OFF),
+               1UL, 0UL);
+    ck_ret(c, 1, "T49 判据3: 写管道 1 字节");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 1UL,
+         "T49 判据3: 写入后 pending 取到 1 条");
+    ck_u((unsigned long)t49_res(T49_EV_OFF), 1UL,
+         "T49 判据3: 管道读端 res=0x1");
+    ck_u((unsigned long)u_get64(T49_EV_OFF), 0x4930UL,
+         "T49 判据3: pending data 正确");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 0UL,
+         "T49 判据3: 消费后槽已释放，再取回 0");
+    r = t49_poll(c, ctx, (uint32)pfd[0], 0x4UL, 0x4931ull);
+    ck_u((unsigned long)(uint32)r, 1UL, "T49 判据3: 有数据 + POLLOUT 提交为 pending");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 0UL,
+         "T49 判据3: 有数据 + POLLOUT 不产生完成");
+    r = t49_poll(c, ctx, (uint32)pfd[0], 0xffffUL, 0x4932ull);
+    ck_u((unsigned long)(uint32)r, 1UL, "T49 判据3: 有数据 + 0xffff 提交 1 条");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 1UL,
+         "T49 判据3: 有数据 + 0xffff 取到 1 条");
+    ck_u((unsigned long)t49_res(T49_EV_OFF), 1UL,
+         "T49 判据3: 有数据 + 0xffff res=0x1（子集）");
+    fresh(c);
+    ctx = t49_setup(c);
+    t49_pipe(c, pfd);
+    (void)call(c, T_NR_CLOSE, (unsigned long)pfd[1], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T49 判据3: 关闭写端");
+    r = t49_poll(c, ctx, (uint32)pfd[0], 1UL, 0x4933ull);
+    ck_u((unsigned long)(uint32)r, 1UL, "T49 判据3: HUP + POLLIN 提交 1 条");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 1UL,
+         "T49 判据3: HUP + POLLIN 取到 1 条");
+    ck_u((unsigned long)t49_res(T49_EV_OFF), 0x10UL,
+         "T49 判据3: 无数据写者全关 + POLLIN res=0x10（仅 HUP）");
+    r = t49_poll(c, ctx, (uint32)pfd[0], 0UL, 0x4934ull);
+    ck_u((unsigned long)(uint32)r, 1UL, "T49 判据3: HUP + mask=0 提交 1 条");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 1UL,
+         "T49 判据3: HUP + mask=0 取到 1 条");
+    ck_u((unsigned long)t49_res(T49_EV_OFF), 0x10UL,
+         "T49 判据3: HUP 不受 mask=0 过滤 res=0x10");
+
+    /* ---------------- 判据4：管道写端 ---------------- */
+    fresh(c);
+    ctx = t49_setup(c);
+    t49_pipe(c, pfd);
+    r = t49_poll(c, ctx, (uint32)pfd[1], 4UL, 0x4940ull);
+    ck_u((unsigned long)(uint32)r, 1UL, "T49 判据4: 管道写端 POLLOUT 提交 1 条");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 1UL,
+         "T49 判据4: 管道写端 POLLOUT 取到 1 条");
+    ck_u((unsigned long)t49_res(T49_EV_OFF), 4UL,
+         "T49 判据4: 有空间 + POLLOUT res=0x4");
+    r = t49_poll(c, ctx, (uint32)pfd[1], 1UL, 0x4941ull);
+    ck_u((unsigned long)(uint32)r, 1UL, "T49 判据4: 写端 POLLIN 提交为 pending");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 0UL,
+         "T49 判据4: 有空间 + POLLIN 不产生完成");
+    fresh(c);
+    ctx = t49_setup(c);
+    t49_pipe(c, pfd);
+    (void)call(c, T_NR_CLOSE, (unsigned long)pfd[0], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T49 判据4: 关闭读端");
+    r = t49_poll(c, ctx, (uint32)pfd[1], 4UL, 0x4942ull);
+    ck_u((unsigned long)(uint32)r, 1UL, "T49 判据4: 读者全关 + POLLOUT 提交 1 条");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 1UL,
+         "T49 判据4: 读者全关 + POLLOUT 取到 1 条");
+    ck_u((unsigned long)t49_res(T49_EV_OFF), 0xcUL,
+         "T49 判据4: 读者全关 + POLLOUT res=0xc（OUT|ERR）");
+    r = t49_poll(c, ctx, (uint32)pfd[1], 0UL, 0x4943ull);
+    ck_u((unsigned long)(uint32)r, 1UL, "T49 判据4: 读者全关 + mask=0 提交 1 条");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 1UL,
+         "T49 判据4: 读者全关 + mask=0 取到 1 条");
+    ck_u((unsigned long)t49_res(T49_EV_OFF), 0x8UL,
+         "T49 判据4: 读者全关 + mask=0 res=0x8（仅 ERR）");
+
+    /* ---------------- 判据5：socketpair STREAM ---------------- */
+    fresh(c);
+    ctx = t49_setup(c);
+    t49_sp(c, sfd);
+    r = t49_poll(c, ctx, (uint32)sfd[0], 1UL, 0x4950ull);
+    ck_u((unsigned long)(uint32)r, 1UL, "T49 判据5: socketpair 空 POLLIN 提交为 pending");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 0UL,
+         "T49 判据5: socketpair 空 POLLIN getevents 回 0");
+    g_user[T49_BUF_OFF] = 0x11u;
+    (void)call(c, T_NR_WRITE, (unsigned long)sfd[1], u_ptr(T49_BUF_OFF),
+               1UL, 0UL);
+    ck_ret(c, 1, "T49 判据5: socketpair 写 1 字节");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 1UL,
+         "T49 判据5: 写入后 pending 取到 1 条");
+    ck_u((unsigned long)t49_res(T49_EV_OFF), 1UL,
+         "T49 判据5: socketpair pending 就绪 res=0x1");
+    r = t49_poll(c, ctx, (uint32)sfd[0], 5UL, 0x4951ull);
+    ck_u((unsigned long)(uint32)r, 1UL, "T49 判据5: socketpair IN|OUT 提交 1 条");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 1UL,
+         "T49 判据5: socketpair IN|OUT 取到 1 条");
+    ck_u((unsigned long)t49_res(T49_EV_OFF), 5UL,
+         "T49 判据5: socketpair IN|OUT res=0x5");
+
+    /* ---------------- 判据7：pending 过滤、顺序、NVAL ---------------- */
+    fresh(c);
+    ctx = t49_setup(c);
+    t49_pipe(c, pfd);
+    r = t49_poll(c, ctx, (uint32)pfd[0], 4UL, 0x4970ull);
+    ck_u((unsigned long)(uint32)r, 1UL, "T49 判据7: pipe-rd mask=POLLOUT pending");
+    g_user[T49_BUF_OFF] = 0x22u;
+    (void)call(c, T_NR_WRITE, (unsigned long)pfd[1], u_ptr(T49_BUF_OFF),
+               1UL, 0UL);
+    ck_ret(c, 1, "T49 判据7: 向 pending mask=POLLOUT 的管道写数据");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 0UL,
+         "T49 判据7: mask=POLLOUT 的 pending 写入后仍不完成");
+    fresh(c);
+    ctx = t49_setup(c);
+    t49_pipe(c, pfd);
+    r = t49_poll(c, ctx, (uint32)pfd[0], 1UL, 0x4971ull);
+    ck_u((unsigned long)(uint32)r, 1UL, "T49 判据7: NVAL 用例 pending 提交");
+    (void)call(c, T_NR_CLOSE, (unsigned long)pfd[0], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T49 判据7: 关闭 pending 中的 fd");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 1UL,
+         "T49 判据7: 关闭后 pending 取到 1 条");
+    ck_u((unsigned long)t49_res(T49_EV_OFF), 0x20UL,
+         "T49 判据7: fd 失效 res=POLLNVAL(0x20)");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 0UL,
+         "T49 判据7: NVAL 消费后回 0");
+    fresh(c);
+    ctx = t49_setup(c);
+    t49_pipe(c, pfd);
+    r = t49_poll(c, ctx, (uint32)pfd[0], 1UL, 0x1ull);
+    ck_u((unsigned long)(uint32)r, 1UL, "T49 判据7: 多条 pending 第 1 条登记");
+    r = t49_poll(c, ctx, (uint32)pfd[0], 1UL, 0x2ull);
+    ck_u((unsigned long)(uint32)r, 1UL, "T49 判据7: 多条 pending 第 2 条登记");
+    g_user[T49_BUF_OFF] = 0x33u;
+    (void)call(c, T_NR_WRITE, (unsigned long)pfd[1], u_ptr(T49_BUF_OFF),
+               1UL, 0UL);
+    ck_ret(c, 1, "T49 判据7: 多条 pending 写数据");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 1UL,
+         "T49 判据7: 按登记顺序取第 1 条");
+    ck_u((unsigned long)u_get64(T49_EV_OFF), 0x1UL,
+         "T49 判据7: 第 1 条 data=0x1");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 1UL,
+         "T49 判据7: 按登记顺序取第 2 条");
+    ck_u((unsigned long)u_get64(T49_EV_OFF), 0x2UL,
+         "T49 判据7: 第 2 条 data=0x2");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 0UL,
+         "T49 判据7: 全部消费后回 0");
+
+    /* ---------------- 判据9：io_cancel ---------------- */
+    fresh(c);
+    ctx = t49_setup(c);
+    t49_pipe(c, pfd);
+    r = t49_poll(c, ctx, (uint32)pfd[0], 1UL, 0x4901ull);
+    ck_u((unsigned long)(uint32)r, 1UL, "T49 判据9: pending 提交 1 条");
+    (void)call(c, T_NR_IO_CANCEL, (unsigned long)(ctx + 123ull),
+               u_ptr(T49_ICB_OFF), u_ptr(T49_EV_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "T49 判据9: 坏 ctx -> -EINVAL");
+    (void)call(c, T_NR_IO_CANCEL, (unsigned long)ctx, 0UL,
+               u_ptr(T49_EV_OFF), 0UL);
+    ck_ret(c, -T_EFAULT, "T49 判据9: 空 iocb 指针 -> -EFAULT");
+    (void)call(c, T_NR_IO_CANCEL, (unsigned long)ctx, u_ptr(T49_ICB_OFF),
+               0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T49 判据9: 空 ures 指针 -> -EFAULT");
+    r = t49_cancel(c, ctx, T49_ICB_OFF, T49_EV_OFF);
+    ck_u((unsigned long)(uint32)r, 0UL, "T49 判据9: 取消 pending poll 回 0");
+    ck_u((unsigned long)t49_res(T49_EV_OFF),
+         (unsigned long)(unsigned long long)(long long)(-T49_ECANCELED),
+         "T49 判据9: 取消事件 res=-ECANCELED(125)");
+    ck_u((unsigned long)u_get64(T49_EV_OFF), 0x4901UL,
+         "T49 判据9: 取消事件 data 正确");
+    ck_u((unsigned long)u_get64(T49_EV_OFF + 8u), u_ptr(T49_ICB_OFF),
+         "T49 判据9: 取消事件 obj 正确");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 0UL,
+         "T49 判据9: 取消后 getevents 回 0");
+    g_user[T49_BUF_OFF] = 0x44u;
+    (void)call(c, T_NR_WRITE, (unsigned long)pfd[1], u_ptr(T49_BUF_OFF),
+               1UL, 0UL);
+    ck_ret(c, 1, "T49 判据9: 取消后写管道");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 0UL,
+         "T49 判据9: 取消后写入仍回 0");
+    r = t49_cancel(c, ctx, T49_ICB_OFF, T49_EV_OFF);
+    ck_u((unsigned long)(uint32)r, (unsigned long)(uint32)(-T_EINVAL),
+         "T49 判据9: 再次取消同一 iocb -> -EINVAL");
+    r = t49_cancel(c, ctx, T49_ICB2_OFF, T49_EV_OFF);
+    ck_u((unsigned long)(uint32)r, (unsigned long)(uint32)(-T_EINVAL),
+         "T49 判据9: 未匹配 iocb -> -EINVAL");
+    /* 已同步完成（立即完成）的 iocb 无 pending 可取消 */
+    r = t49_subi(c, ctx, T49_ICB2_OFF, T9_IOCB_POLL, (uint32)pfd[1],
+                 4UL, 0ull, 0, 0x4902ull, 0u, 0u);
+    ck_u((unsigned long)(uint32)r, 1UL, "T49 判据9: 同步完成 iocb 提交 1 条");
+    r = t49_cancel(c, ctx, T49_ICB2_OFF, T49_EV_OFF);
+    ck_u((unsigned long)(uint32)r, (unsigned long)(uint32)(-T_EINVAL),
+         "T49 判据9: 取消已同步完成的 iocb -> -EINVAL");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 1UL,
+         "T49 判据9: 同步完成事件仍在环内");
+
+    /* ---------------- 判据10：容量与清理 ---------------- */
+    fresh(c);
+    ctx = t49_setup(c);
+    t49_pipe(c, pfd);
+    for(i = 0u; i < 8u; i++)
+    {
+        r = t49_poll(c, ctx, (uint32)pfd[0], 1UL, (unsigned long long)(i + 1u));
+        if(r != 1) { break; }
+    }
+    ck_u(i, 8UL, "T49 判据10: 连续 8 条 pending 全部接受");
+    r = t49_poll(c, ctx, (uint32)pfd[0], 1UL, 0x99ull);
+    ck_u((unsigned long)(uint32)r, 0UL,
+         "T49 判据10: 第 9 条短提交回 0");
+    r = t49_cancel(c, ctx, T49_ICB_OFF, T49_EV_OFF);
+    ck_u((unsigned long)(uint32)r, 0UL,
+         "T49 判据10: 取消 1 条 pending 回 0");
+    r = t49_poll(c, ctx, (uint32)pfd[0], 1UL, 0x9Aull);
+    ck_u((unsigned long)(uint32)r, 1UL,
+         "T49 判据10: cancel 腾出槽位后可再提交 1 条");
+    (void)call(c, T_NR_IO_DESTROY, (unsigned long)ctx, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T49 判据10: io_destroy -> 0");
+    ctx = t49_setup(c);
+    g_user[T49_BUF_OFF] = 0x55u;
+    (void)call(c, T_NR_WRITE, (unsigned long)pfd[1], u_ptr(T49_BUF_OFF),
+               1UL, 0UL);
+    ck_ret(c, 1, "T49 判据10: destroy+setup 后写管道");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 0UL,
+         "T49 判据10: destroy 后新上下文无残留 pending");
+    fresh(c);
+    ctx = t49_setup(c);
+    t49_pipe(c, pfd);
+    r = t49_poll(c, ctx, (uint32)pfd[0], 1UL, 0x9Bull);
+    ck_u((unsigned long)(uint32)r, 1UL, "T49 判据10: reset 前登记 pending");
+    fresh(c);
+    ctx = t49_setup(c);
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 0UL,
+         "T49 判据10: reset（fresh）后无残留 pending");
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    /* ---------------- 判据8：RESFD（SELECT 档） ---------------- */
+    fresh(c);
+    ctx = t49_setup(c);
+    mfd = t49_memfd(c, T49_MASK_OFF);
+    (void)call(c, T_NR_EVENTFD2, 0UL, (unsigned long)T_EFD_NONBLOCK, 0UL,
+               0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T49 判据8: eventfd2 -> fd");
+    ufd = (int32)c->ret;
+    r = t49_subi(c, ctx, T49_ICB_OFF, T9_IOCB_POLL, (uint32)mfd, 1UL, 0ull,
+                 0, 0x4980ull, T9_FLAG_RESFD, (uint32)ufd);
+    ck_u((unsigned long)(uint32)r, 1UL, "T49 判据8: memfd POLLIN|RESFD 提交 1 条");
+    (void)call(c, T_NR_READ, (unsigned long)ufd, u_ptr(T49_BUF_OFF), 8UL,
+               0UL);
+    ck_ret(c, 8, "T49 判据8: 立即完成后 eventfd 计数可读");
+    ck_u((unsigned long)u_get64(T49_BUF_OFF), 1UL,
+         "T49 判据8: 立即完成后 eventfd 计数 = 1");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 1UL,
+         "T49 判据8: memfd RESFD 取到 1 条");
+    ck_u((unsigned long)t49_res(T49_EV_OFF), 1UL,
+         "T49 判据8: memfd RESFD res=0x1");
+    t49_pipe(c, pfd);
+    r = t49_subi(c, ctx, T49_ICB_OFF, T9_IOCB_POLL, (uint32)pfd[0], 1UL,
+                 0ull, 0, 0x4981ull, T9_FLAG_RESFD, (uint32)ufd);
+    ck_u((unsigned long)(uint32)r, 1UL, "T49 判据8: pending POLLIN|RESFD 提交 1 条");
+    (void)call(c, T_NR_READ, (unsigned long)ufd, u_ptr(T49_BUF_OFF), 8UL,
+               0UL);
+    ck_ret(c, -T_EAGAIN, "T49 判据8: pending 未就绪前 eventfd 计数 0（-EAGAIN）");
+    g_user[T49_BUF_OFF + 0x20u] = 0x66u;
+    (void)call(c, T_NR_WRITE, (unsigned long)pfd[1],
+               u_ptr(T49_BUF_OFF + 0x20u), 1UL, 0UL);
+    ck_ret(c, 1, "T49 判据8: 写管道使 pending 就绪");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 1UL,
+         "T49 判据8: 扫描取到 pending 完成 1 条");
+    ck_u((unsigned long)t49_res(T49_EV_OFF), 1UL,
+         "T49 判据8: pending RESFD res=0x1");
+    (void)call(c, T_NR_READ, (unsigned long)ufd, u_ptr(T49_BUF_OFF), 8UL,
+               0UL);
+    ck_ret(c, 8, "T49 判据8: 扫描后 eventfd 计数可读");
+    ck_u((unsigned long)u_get64(T49_BUF_OFF), 1UL,
+         "T49 判据8: 扫描后 eventfd 计数 = 1");
+
+    /* ---------------- 判据6：SELECT 档对象 ---------------- */
+    fresh(c);
+    ctx = t49_setup(c);
+    (void)call(c, T_NR_EVENTFD2, 0UL, (unsigned long)T_EFD_NONBLOCK, 0UL,
+               0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T49 判据6: eventfd2 -> fd");
+    ufd = (int32)c->ret;
+    r = t49_poll(c, ctx, (uint32)ufd, 1UL, 0x4960ull);
+    ck_u((unsigned long)(uint32)r, 1UL, "T49 判据6: eventfd 空 POLLIN 提交为 pending");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 0UL,
+         "T49 判据6: eventfd 空 POLLIN getevents 回 0");
+    u_put64(T49_BUF_OFF, 1ull);
+    (void)call(c, T_NR_WRITE, (unsigned long)ufd, u_ptr(T49_BUF_OFF), 8UL,
+               0UL);
+    ck_ret(c, 8, "T49 判据6: 写 eventfd 1");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 1UL,
+         "T49 判据6: eventfd 写入后 pending 取到 1 条");
+    ck_u((unsigned long)t49_res(T49_EV_OFF), 1UL,
+         "T49 判据6: eventfd pending 就绪 res=0x1");
+    fresh(c);
+    ctx = t49_setup(c);
+    (void)call(c, T_NR_EVENTFD2, 0UL, (unsigned long)T_EFD_NONBLOCK, 0UL,
+               0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T49 判据6: eventfd2 -> fd");
+    ufd = (int32)c->ret;
+    r = t49_poll(c, ctx, (uint32)ufd, 0xffffUL, 0x4961ull);
+    ck_u((unsigned long)(uint32)r, 1UL, "T49 判据6: eventfd 空 + 0xffff 提交 1 条");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 1UL,
+         "T49 判据6: eventfd 空 + 0xffff 取到 1 条");
+    ck_u((unsigned long)t49_res(T49_EV_OFF), 4UL,
+         "T49 判据6: eventfd 空 + 0xffff res=0x4");
+    u_put64(T49_BUF_OFF, 1ull);
+    (void)call(c, T_NR_WRITE, (unsigned long)ufd, u_ptr(T49_BUF_OFF), 8UL,
+               0UL);
+    ck_ret(c, 8, "T49 判据6: 写 eventfd 1");
+    r = t49_poll(c, ctx, (uint32)ufd, 0xffffUL, 0x4962ull);
+    ck_u((unsigned long)(uint32)r, 1UL, "T49 判据6: eventfd 写入后 + 0xffff 提交 1 条");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 1UL,
+         "T49 判据6: eventfd 写入后 + 0xffff 取到 1 条");
+    ck_u((unsigned long)t49_res(T49_EV_OFF), 5UL,
+         "T49 判据6: eventfd 写入后 + 0xffff res=0x5");
+    /* timerfd */
+    fresh(c);
+    ctx = t49_setup(c);
+    ufd = t48_make_tfd(c);
+    t48_arm(c, ufd, 40000u, 5000000u);
+    r = t49_poll(c, ctx, (uint32)ufd, 1UL, 0x4963ull);
+    ck_u((unsigned long)(uint32)r, 1UL, "T49 判据6: timerfd 未到期 POLLIN 提交为 pending");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 0UL,
+         "T49 判据6: timerfd 未到期 getevents 回 0");
+    g_ms = 40006u;
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 1UL,
+         "T49 判据6: timerfd 到期后 pending 取到 1 条");
+    ck_u((unsigned long)t49_res(T49_EV_OFF), 1UL,
+         "T49 判据6: timerfd 到期 pending res=0x1");
+    t48_arm(c, ufd, 40010u, 5000000u);
+    g_ms = 40016u;
+    r = t49_poll(c, ctx, (uint32)ufd, 0xffffUL, 0x4964ull);
+    ck_u((unsigned long)(uint32)r, 1UL, "T49 判据6: timerfd 已到期 + 0xffff 提交 1 条");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 1UL,
+         "T49 判据6: timerfd 已到期 + 0xffff 取到 1 条");
+    ck_u((unsigned long)t49_res(T49_EV_OFF), 1UL,
+         "T49 判据6: timerfd 到期立即完成 res=0x1");
+    /* signalfd */
+    fresh(c);
+    ctx = t49_setup(c);
+    t48_block_usr1(c);
+    ufd = t48_make_sfd(c);
+    r = t49_poll(c, ctx, (uint32)ufd, 1UL, 0x4965ull);
+    ck_u((unsigned long)(uint32)r, 1UL, "T49 判据6: signalfd 无 pending POLLIN 提交为 pending");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 0UL,
+         "T49 判据6: signalfd 无 pending getevents 回 0");
+    t48_pending(c);
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 1UL,
+         "T49 判据6: signalfd 发信号后 pending 取到 1 条");
+    ck_u((unsigned long)t49_res(T49_EV_OFF), 1UL,
+         "T49 判据6: signalfd 有 pending res=0x1");
+    t48_pending(c);
+    r = t49_poll(c, ctx, (uint32)ufd, 0xffffUL, 0x4966ull);
+    ck_u((unsigned long)(uint32)r, 1UL, "T49 判据6: signalfd 有 pending + 0xffff 提交 1 条");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 1UL,
+         "T49 判据6: signalfd 有 pending + 0xffff 取到 1 条");
+    ck_u((unsigned long)t49_res(T49_EV_OFF), 1UL,
+         "T49 判据6: signalfd 有 pending 立即完成 res=0x1");
+    /* epoll 空 */
+    fresh(c);
+    ctx = t49_setup(c);
+    (void)call(c, T_NR_EPOLL_CREATE1, 0UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T49 判据6: epoll_create1 -> fd");
+    ufd = (int32)c->ret;
+    r = t49_poll(c, ctx, (uint32)ufd, 1UL, 0x4967ull);
+    ck_u((unsigned long)(uint32)r, 1UL, "T49 判据6: epoll 空 POLLIN 提交为 pending");
+    ck_u((unsigned long)t49_get(c, ctx, T49_EV_OFF), 0UL,
+         "T49 判据6: epoll 空 getevents 回 0");
+#endif /* ARKRTOS_USE_LINUX_SELECT == 1 */
+
+    fresh(c);
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 int main(void)
@@ -36800,6 +37366,7 @@ int main(void)
     t_t46(&c);
     t_t47(&c);
     t_t48(&c);
+    t_t49(&c);
 #endif
     t_compat_t2d(&c);
     t_flock(&c);
