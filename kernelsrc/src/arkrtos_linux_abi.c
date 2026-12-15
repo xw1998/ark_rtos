@@ -1024,6 +1024,8 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_SO_ERROR                 (4)
 #define LX_SO_SNDBUF                (7)
 #define LX_SO_RCVBUF                (8)
+#define LX_SO_PASSCRED              (16)
+#define LX_SO_PEERCRED              (17)
 #define LX_SO_DOMAIN                (39)
 #define LX_MSG_DONTWAIT             (0x40u)
 #endif
@@ -1108,6 +1110,8 @@ static uint32 lx_nr_norm(uint32 nr)
 #ifndef LX_SO_TYPE
 #define LX_SO_TYPE                  (3)
 #define LX_SO_ERROR                 (4)
+#define LX_SO_PASSCRED              (16)
+#define LX_SO_PEERCRED              (17)
 #define LX_SO_DOMAIN                (39)
 #endif
 /* T31：socketpair 控制消息（SCM）与 recvmsg 的 msg_flags。数值与 Linux uapi 一致。
@@ -1578,6 +1582,7 @@ typedef struct
     uint8   nfd;
     uint8   delivered;
     uint8   has_cred;
+    uint8   cred_delivered;  /* T34：凭证是否已交付（与 fd 的 delivered 独立） */
     uint32  gap;        /* T33：这条记录之前尚未消费的非记录字节数（报文前导） */
     uint32  remain;
     int32   cred_pid;
@@ -1666,6 +1671,8 @@ typedef struct
     uint8 stype;    /* LX_SOCK_STREAM / SOCK_DGRAM / SOCK_SEQPACKET */
     uint8 shut_rd;  /* bit0=端点A、bit1=端点B：该端点已 shutdown(SHUT_RD) */
     uint8 shut_wr;  /* bit0=端点A、bit1=端点B：该端点已 shutdown(SHUT_WR) */
+    uint8 passcred; /* T34：bit0=端点A、bit1=端点B：该端点置了 SO_PASSCRED */
+    int32 peer_pid; /* T34：socketpair 创建时的任务号（SO_PEERCRED 快照） */
 } lx_sp_t;
 static lx_sp_t s_sp[LX_SP_MAX];
 /* 定义在管道段：socketpair 复用管道的唤醒与读写本体。 */
@@ -4640,7 +4647,8 @@ static void lx_scm_flush_pipe(int32 pi)
 
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
 /* 往管道的 SCM 队列尾追加一条记录（snaps 的引用已由调用方钉好，这里接管）。 */
-static int32 lx_scm_push(int32 pi, const lx_fd_t *snaps, uint32 nfd, uint32 nbytes)
+static int32 lx_scm_push(int32 pi, const lx_fd_t *snaps, uint32 nfd, uint32 nbytes,
+                         uint8 has_cred, int32 cpid, int32 cuid, int32 cgid)
 {
     lx_scm_t *r;
     uint32 i;
@@ -4651,7 +4659,11 @@ static int32 lx_scm_push(int32 pi, const lx_fd_t *snaps, uint32 nfd, uint32 nbyt
     r->used      = 1u;
     r->nfd       = (uint8)nfd;
     r->delivered = 0u;
-    r->has_cred  = 0u;
+    r->has_cred  = has_cred;
+    r->cred_delivered = 0u;
+    r->cred_pid  = cpid;
+    r->cred_uid  = cuid;
+    r->cred_gid  = cgid;
     r->remain    = nbytes;
     {
         uint32 used = 0u;
@@ -4677,12 +4689,15 @@ static int32 lx_scm_push(int32 pi, const lx_fd_t *snaps, uint32 nfd, uint32 nbyt
  * whole_msg!=0：本次读走了一条完整报文（DGRAM/SEQPACKET），消耗整整一条记录。
  * 返回搬出的 fd 快照个数；装不下（cap 不够）的已就地还引用并置 *p_over。 */
 static uint32 lx_scm_take(int32 pi, uint32 nbytes, uint8 whole_msg,
-                          lx_fd_t *out, uint32 cap, uint8 *p_over)
+                          lx_fd_t *out, uint32 cap, uint8 *p_over,
+                          uint8 *p_cred, int32 *p_cpid)
 {
     uint32 got = 0u;
     uint8  over = 0u;
 
     *p_over = 0u;
+    *p_cred = 0u;
+    *p_cpid = 0;
     if((pi < 0) || (pi >= (int32)LX_PIPE_MAX)) { return 0u; }
     for(;;)
     {
@@ -4708,6 +4723,12 @@ static uint32 lx_scm_take(int32 pi, uint32 nbytes, uint8 whole_msg,
         {
             if(nbytes == 0u) { break; }
             take = (nbytes >= r->remain) ? r->remain : nbytes;
+        }
+        if((r->cred_delivered == 0u) && (r->has_cred != 0u) &&
+           ((take > 0u) || (whole_msg != 0u)))
+        {
+            if(*p_cred == 0u) { *p_cred = 1u; *p_cpid = r->cred_pid; }
+            r->cred_delivered = 1u;
         }
         if((r->delivered == 0u) && (r->nfd > 0u) &&
            ((take > 0u) || (whole_msg != 0u)))
@@ -4740,6 +4761,34 @@ static uint32 lx_scm_take(int32 pi, uint32 nbytes, uint8 whole_msg,
     }
     *p_over = over;
     return got;
+}
+
+/* T34：MSG_PEEK 路径只读不消费——看本次会读到的记录里有没有凭证。
+ * 记账口径与 lx_scm_take 的 gap/remain 一致，只认第一条覆盖到的带凭证记录。 */
+static uint8 lx_scm_peek_cred(int32 pi, uint32 nbytes, uint8 whole_msg, int32 *p_pid)
+{
+    uint32 pos = 0u;
+    uint8  i;
+
+    *p_pid = 0;
+    if((pi < 0) || (pi >= (int32)LX_PIPE_MAX)) { return 0u; }
+    for(i = 0u; i < s_pipe[pi].scm_n; i++)
+    {
+        lx_scm_t *r = &s_pipe[pi].scm[i];
+
+        if(r->used == 0u) { continue; }
+        pos += r->gap;
+        if(pos >= nbytes) { break; }
+        if((r->has_cred != 0u) && (r->cred_delivered == 0u))
+        {
+            *p_pid = r->cred_pid;
+            return 1u;
+        }
+        if(whole_msg != 0u) { break; }
+        pos += r->remain;
+        if(pos >= nbytes) { break; }
+    }
+    return 0u;
 }
 
 /* 把一份快照装成本进程的一个新 fd（复用 lx_fd_clone_fromp 的「复制 + refs」）。
@@ -4809,6 +4858,8 @@ static int32 lx_socketpair(void *p_ctx)
     s_sp[sp].stype = (uint8)stype;
     s_sp[sp].shut_rd = 0u;
     s_sp[sp].shut_wr = 0u;
+    s_sp[sp].passcred = 0u;
+    s_sp[sp].peer_pid = (int32)arkrtos_current_task_id;
 
     i0 = lx_fd_free_idx();
     if(i0 < 0)
@@ -4905,6 +4956,61 @@ static int32 lx_sp_wch(uint8 sp, uint8 ep)
 static uint8 lx_sp_epbit(uint8 ep)
 {
     return (ep != 0u) ? (uint8)2u : (uint8)1u;
+}
+
+/* T34：一次成功写入后记一条带/不带凭证的 SCM 记录。显式 SCM_CREDENTIALS 优先
+ * （pid==0 归一成当前任务）；否则发送端或接收端任一置了 SO_PASSCRED（或对端
+ * 已无读者）时自动补 {当前任务,0,0}（镜像 maybe_add_creds）。既无凭证又无 fd
+ * 时不建记录（返回 0）；默认档（无 socket 服务）没有 SCM 队列，直接返回 0。 */
+static int32 lx_sp_scm_record(uint8 sp, uint8 ep, uint32 nbytes,
+                              const lx_fd_t *snaps, uint32 nfd,
+                              uint8 has_explicit, int32 cpid)
+{
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    uint8 epbit = lx_sp_epbit(ep);
+    uint8 peerbit = lx_sp_epbit((uint8)(ep ^ 1u));
+    int32 wpi = lx_sp_wch(sp, ep);
+    uint8 has_cred = 0u;
+    int32 ccpid = 0;
+
+    if(has_explicit != 0u)
+    {
+        has_cred = 1u;
+        ccpid = (cpid == 0) ? (int32)arkrtos_current_task_id : cpid;
+    }
+    else if((wpi >= 0) && (wpi < (int32)LX_PIPE_MAX) &&
+            (((s_sp[sp].passcred & epbit) != 0u) ||
+             ((s_sp[sp].passcred & peerbit) != 0u) ||
+             (s_pipe[wpi].readers == 0u)) && (nbytes > 0u))
+    {
+        has_cred = 1u;
+        ccpid = (int32)arkrtos_current_task_id;
+    }
+    if((has_cred == 0u) && (nfd == 0u)) { return 0; }
+    return lx_scm_push(wpi, snaps, nfd, nbytes, has_cred, ccpid, 0, 0);
+#else
+    (void)sp; (void)ep; (void)nbytes;
+    (void)snaps; (void)nfd; (void)has_explicit; (void)cpid;
+    return 0;
+#endif
+}
+
+/* T34：普通 read/recvfrom 读到数据后把覆盖到的 SCM 记录消费掉（fd 引用还掉、
+ * 凭证记录丢弃；Linux 里 msg_control==NULL 时内部置 MSG_CTRUNC 并 scm_destroy，
+ * 用户看不到 msg_flags）。默认档没有 SCM 记录，空操作。 */
+static void lx_sp_scm_discard(uint8 sp, uint8 ep, uint32 nbytes, uint8 whole_msg)
+{
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    lx_fd_t dummy[1];
+    uint8  over = 0u;
+    uint8  hc = 0u;
+    int32  cp = 0;
+    int32  rpi = lx_sp_rch(sp, ep);
+
+    (void)lx_scm_take(rpi, nbytes, whole_msg, dummy, 0u, &over, &hc, &cp);
+#else
+    (void)sp; (void)ep; (void)nbytes; (void)whole_msg;
+#endif
 }
 
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
@@ -5280,6 +5386,7 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
 {
     uint8 sp = s_fd[idx].pipe;
     uint8 ep = s_fd[idx].wr;
+    uint8 epbit = lx_sp_epbit(ep);
     uint8 peerbit = lx_sp_epbit((uint8)(ep ^ 1u));
     int32 rpi = lx_sp_rch(sp, ep);
     int32 wpi = lx_sp_wch(sp, ep);
@@ -5310,7 +5417,17 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
             unsigned long addr = ARKRTOS_SVC_ARG(p_ctx, 4u);
 
             if(addr != 0ul) { return -LX_EISCONN; }   /* 已连接，不再收目的地址 */
-            return lx_sp_write(p_ctx, idx, ubuf, len, flags, 0);
+            {
+                int32 wrc = lx_sp_write(p_ctx, idx, ubuf, len, flags, 0);
+
+                if(wrc == (int32)len)
+                {
+                    int32 pr = lx_sp_scm_record(sp, ep, len, 0, 0u, 0u, 0);
+
+                    if(pr < 0) { return pr; }
+                }
+                return wrc;
+            }
         }
     case 3u: /* recvfrom */
         {
@@ -5321,12 +5438,38 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
             unsigned long lenp = ARKRTOS_SVC_ARG(p_ctx, 5u);
             int32 rc = lx_sp_read(p_ctx, idx, ubuf, len, flags, 0);
 
+            if((rc > 0) && ((flags & (uint32)LX_MSG_PEEK) == 0u))
+            {
+                uint8 whole = (s_sp[sp].stype != (uint8)LX_SOCK_STREAM) ? 1u : 0u;
+
+                lx_sp_scm_discard(sp, ep, (uint32)rc, whole);
+            }
             if((rc < 0) || (addr == 0ul)) { return rc; }
             (void)lx_sp_addr_out(addr, lenp);
             return rc;
         }
-    case 4u: /* setsockopt：socketpair 没有可设置项 */
-        return -LX_ENOPROTOOPT;
+    case 4u: /* setsockopt：本层只接 SOL_SOCKET/SO_PASSCRED（T34） */
+        {
+            uint32 level = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+            uint32 opt   = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+            unsigned long optval = ARKRTOS_SVC_ARG(p_ctx, 3u);
+            unsigned long optlen = ARKRTOS_SVC_ARG(p_ctx, 4u);
+            int32 v = 0;
+
+            if((level != (uint32)LX_SOL_SOCKET) || (opt != (uint32)LX_SO_PASSCRED))
+            {
+                return -LX_ENOPROTOOPT;
+            }
+            if(optlen < 4ul) { return -LX_EINVAL; }
+            if((optval == 0ul) ||
+               (arkrtos_copy_from_user(&v, (const void *)optval, 4u) != 0))
+            {
+                return -LX_EFAULT;
+            }
+            if(v != 0) { s_sp[sp].passcred |= epbit; }
+            else       { s_sp[sp].passcred &= (uint8)(~epbit); }
+            return 0;
+        }
     case 5u: /* getsockopt */
         {
             uint32 level = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
@@ -5337,6 +5480,50 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
             uint32 four = 4u;
 
             if(level != (uint32)LX_SOL_SOCKET) { return -LX_ENOPROTOOPT; }
+            if((opt == (uint32)LX_SO_PASSCRED) || (opt == (uint32)LX_SO_PEERCRED))
+            {
+                int32 len = 0;
+                int32 obj[3];
+                uint32 osz = 4u;
+                uint32 n;
+
+                if(lenp == 0ul) { return -LX_EFAULT; }
+                if(arkrtos_copy_from_user(&len, (const void *)lenp, 4u) != 0)
+                {
+                    return -LX_EFAULT;
+                }
+                if(len < 0) { return -LX_EINVAL; }
+                if(opt == (uint32)LX_SO_PASSCRED)
+                {
+                    obj[0] = ((s_sp[sp].passcred & epbit) != 0u) ? 1 : 0;
+                    osz = 4u;
+                }
+                else
+                {
+                    obj[0] = s_sp[sp].peer_pid;
+                    obj[1] = 0;
+                    obj[2] = 0;
+                    osz = 12u;
+                }
+                n = ((uint32)len > osz) ? osz : (uint32)len;
+                if(n > 0u)
+                {
+                    if((val == 0ul) ||
+                       (arkrtos_copy_to_user((void *)val, obj, n) != 0))
+                    {
+                        return -LX_EFAULT;
+                    }
+                }
+                {
+                    int32 nl = (int32)n;
+
+                    if(arkrtos_copy_to_user((void *)lenp, &nl, 4u) != 0)
+                    {
+                        return -LX_EFAULT;
+                    }
+                }
+                return 0;
+            }
             if(val == 0ul) { return -LX_EFAULT; }
             if(opt == (uint32)LX_SO_TYPE) { v = (uint32)s_sp[sp].stype; }
             else if(opt == (uint32)LX_SO_DOMAIN) { v = (uint32)LX_AF_UNIX; }
@@ -10557,7 +10744,19 @@ static int32 lx_read_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
         return lx_ino_read(p_ctx, idx, ua, want);
 #endif
     case LX_FD_SOCKPAIR:
-        return lx_sp_read(p_ctx, idx, ua, want, 0u, 0);
+        {
+            int32 rrc = lx_sp_read(p_ctx, idx, ua, want, 0u, 0);
+
+            if(rrc > 0)
+            {
+                uint8 dsp = s_fd[idx].pipe;
+                uint8 dep = s_fd[idx].wr;
+                uint8 whole = (s_sp[dsp].stype != (uint8)LX_SOCK_STREAM) ? 1u : 0u;
+
+                lx_sp_scm_discard(dsp, dep, (uint32)rrc, whole);
+            }
+            return rrc;
+        }
     case LX_FD_PERF:
         return lx_perf_read(p_ctx, idx, ua, want);
     case LX_FD_EPOLL:
@@ -10730,7 +10929,18 @@ static int32 lx_write_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
     case LX_FD_MEMFD:
         return lx_memfd_write_at(idx, ua, want, s_fd[idx].off, 1u);
     case LX_FD_SOCKPAIR:
-        return lx_sp_write(p_ctx, idx, ua, want, 0u, 0);
+        {
+            int32 wrc = lx_sp_write(p_ctx, idx, ua, want, 0u, 0);
+
+            if(wrc == (int32)want)
+            {
+                int32 pr = lx_sp_scm_record(s_fd[idx].pipe, s_fd[idx].wr,
+                                            want, 0, 0u, 0u, 0);
+
+                if(pr < 0) { return pr; }
+            }
+            return wrc;
+        }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     case LX_FD_EVENTFD:
         return lx_evfd_write(p_ctx, idx, ua, want);
@@ -11218,15 +11428,20 @@ static int32 lx_cmsg_read(unsigned long ua, unsigned long *p_len,
 
 /* 发侧控制消息解析（__scm_send 判序）。成功时把每个 SCM_RIGHTS fd 的快照与
  * 已钉好的引用写进 snaps[0..*p_nfd)，返回值 0；失败时已钉的引用在此还掉。 */
-static int32 lx_cmsg_parse_send(const lx_msg_t *m, lx_fd_t *snaps, uint32 *p_nfd)
+static int32 lx_cmsg_parse_send(const lx_msg_t *m, lx_fd_t *snaps, uint32 *p_nfd,
+                                uint8 *p_cred, int32 *p_cpid)
 {
     unsigned long clen = m->controllen;
     unsigned long base = m->control;
     unsigned long off  = 0ul;
     uint32 nfd = 0u;
+    uint8  cred = 0u;
+    int32  cpid = 0;
     int32  err = 0;
 
     *p_nfd = 0u;
+    *p_cred = 0u;
+    *p_cpid = 0;
     if((base == 0ul) || (clen == 0ul)) { return 0; }
     while(off < clen)
     {
@@ -11284,6 +11499,9 @@ static int32 lx_cmsg_parse_send(const lx_msg_t *m, lx_fd_t *snaps, uint32 *p_nfd
                 if((pid < 0) || (pid > (int32)ARKRTOS_TASK_MAX_NUM)) { err = -LX_ESRCH; goto fail; }
                 err = -LX_EPERM; goto fail;
             }
+            /* T34：校验通过后保存（pid==0 留给发送侧归一成当前任务号）。 */
+            cred = 1u;
+            cpid = pid;
         }
         else
         {
@@ -11298,22 +11516,22 @@ static int32 lx_cmsg_parse_send(const lx_msg_t *m, lx_fd_t *snaps, uint32 *p_nfd
         }
     }
     *p_nfd = nfd;
+    *p_cred = cred;
+    *p_cpid = cpid;
     return 0;
 
 fail:
     lx_scm_unpin(snaps, nfd);
     *p_nfd = 0u;
+    *p_cred = 0u;
+    *p_cpid = 0;
     return err;
 }
 
-/* 收侧写一条 SCM_RIGHTS cmsg 进用户 control 缓冲（缓冲容量由调用方先判够）。 */
-static int32 lx_cmsg_write_rights(const lx_msg_t *m, const int32 *fds, uint32 n)
+/* 写一个 cmsghdr 头（cmsg_len 按被模拟程序 ABI 宽度 + level/type）。 */
+static int32 lx_cmsg_hdr_out(unsigned long ua, unsigned long cl,
+                             uint32 level, uint32 type)
 {
-    unsigned long ua = m->control;
-    unsigned long cl = (unsigned long)LX_CMSG_LEN(n * 4u);
-    uint32 i;
-
-    if(ua == 0ul) { return 0; }
 #if (LX_ABI_ILP32 == 1)
     {
         uint32 l32 = (uint32)cl;
@@ -11325,13 +11543,22 @@ static int32 lx_cmsg_write_rights(const lx_msg_t *m, const int32 *fds, uint32 n)
         if(arkrtos_copy_to_user((void *)ua, &l64, 8u) != 0) { return -LX_EFAULT; }
     }
 #endif
-    {
-        uint32 lv = (uint32)LX_SOL_SOCKET;
-        uint32 ty = (uint32)LX_SCM_RIGHTS;
+    if(arkrtos_copy_to_user((void *)(ua + LX_CMSG_LEVEL_OFF), &level, 4u) != 0) { return -LX_EFAULT; }
+    if(arkrtos_copy_to_user((void *)(ua + LX_CMSG_TYPE_OFF),  &type, 4u) != 0) { return -LX_EFAULT; }
+    return 0;
+}
 
-        if(arkrtos_copy_to_user((void *)(ua + LX_CMSG_LEVEL_OFF), &lv, 4u) != 0) { return -LX_EFAULT; }
-        if(arkrtos_copy_to_user((void *)(ua + LX_CMSG_TYPE_OFF),  &ty, 4u) != 0) { return -LX_EFAULT; }
-    }
+/* 收侧写一条 SCM_RIGHTS cmsg 进用户 control 缓冲的 off 偏移处。 */
+static int32 lx_cmsg_write_rights(const lx_msg_t *m, const int32 *fds, uint32 n,
+                                  uint32 off)
+{
+    unsigned long ua;
+    unsigned long cl = (unsigned long)LX_CMSG_LEN(n * 4u);
+    uint32 i;
+
+    if(m->control == 0ul) { return 0; }
+    ua = m->control + (unsigned long)off;
+    (void)lx_cmsg_hdr_out(ua, cl, (uint32)LX_SOL_SOCKET, (uint32)LX_SCM_RIGHTS);
     for(i = 0u; i < n; i++)
     {
         if(arkrtos_copy_to_user((void *)(ua + (unsigned long)LX_CMSG_DATOFF + (unsigned long)i * 4ul),
@@ -11343,12 +11570,59 @@ static int32 lx_cmsg_write_rights(const lx_msg_t *m, const int32 *fds, uint32 n)
     return 0;
 }
 
+/* T34：按 net/core/scm.c put_cmsg 的判序写一条 SCM_CREDENTIALS。
+ * 头都不够 -> 只置 *p_ctrunc 不写；头够但装不下 CMSG_LEN(12) -> 截断写
+ * （cmsg_len == 剩余 controllen）并置 *p_ctrunc；写完按 CMSG_SPACE(实际
+ * 数据长) 推进 *p_off / *p_rem。 */
+static void lx_cmsg_put_cred(const lx_msg_t *m, int32 pid,
+                             uint32 *p_off, uint32 *p_rem, uint8 *p_ctrunc)
+{
+    uint32 off = *p_off;
+    uint32 rem = *p_rem;
+    uint8  dat[LX_UCRED_BYTES];
+    int32  uc[3];
+    uint32 pay;
+    uint32 step;
+    uint32 k;
+
+    if(rem < (uint32)LX_CMSG_HDR_SIZE) { *p_ctrunc = 1u; return; }
+    if(rem < (uint32)LX_CMSG_DATOFF)   { *p_ctrunc = 1u; return; }
+    pay = rem - (uint32)LX_CMSG_DATOFF;
+    if(pay > (uint32)LX_UCRED_BYTES) { pay = (uint32)LX_UCRED_BYTES; }
+    uc[0] = pid;
+    uc[1] = 0;
+    uc[2] = 0;
+    for(k = 0u; k < pay; k++)
+    {
+        dat[k] = (uint8)(((uint32)uc[k / 4u] >> ((k % 4u) * 8u)) & 0xFFu);
+    }
+    (void)lx_cmsg_hdr_out(m->control + (unsigned long)off,
+                          (unsigned long)((uint32)LX_CMSG_DATOFF + pay),
+                          (uint32)LX_SOL_SOCKET, (uint32)LX_SCM_CREDENTIALS);
+    if(pay > 0u)
+    {
+        (void)arkrtos_copy_to_user((void *)(m->control + (unsigned long)off +
+                                            (unsigned long)LX_CMSG_DATOFF), dat, pay);
+    }
+    if(pay < (uint32)LX_UCRED_BYTES) { *p_ctrunc = 1u; }
+    step = (uint32)LX_CMSG_SPACE(pay);
+    if(step > rem)
+    {
+        *p_ctrunc = 1u;
+        step = rem;
+    }
+    *p_off = off + step;
+    *p_rem = rem - step;
+}
+
 /* socketpair 上的 sendmsg：先解析控制消息（钉 fd 引用），再把 iovec 拼进
  * s_msg_buf 整条写进端点；写成功后把引用转交给该方向管道的 SCM 队列。 */
 static int32 lx_sp_sendmsg(void *p_ctx, int32 idx, lx_msg_t *m, uint32 flags)
 {
     lx_fd_t snaps[LX_SP_SCM_FD_MAX];
     uint32  nfd = 0u;
+    uint8   hcred = 0u;
+    int32   cpid = 0;
     uint32  total = 0u;
     uint8   sp;
     uint8   ep;
@@ -11357,7 +11631,7 @@ static int32 lx_sp_sendmsg(void *p_ctx, int32 idx, lx_msg_t *m, uint32 flags)
 
     if((m->name != 0ul) && (m->namelen != 0ul)) { return -LX_EISCONN; }
 
-    rc = lx_cmsg_parse_send(m, snaps, &nfd);
+    rc = lx_cmsg_parse_send(m, snaps, &nfd, &hcred, &cpid);
     if(rc < 0) { return rc; }
 
     rc = lx_msg_sum(m, &total);
@@ -11382,15 +11656,12 @@ static int32 lx_sp_sendmsg(void *p_ctx, int32 idx, lx_msg_t *m, uint32 flags)
     rc = lx_sp_write(p_ctx, idx, 0ul, total, flags, s_msg_buf);
     if(rc == (int32)total)
     {
-        if(nfd > 0u)
-        {
-            int32 pr = lx_scm_push(wpi, snaps, nfd, total);
+        int32 pr = lx_sp_scm_record(sp, ep, total, snaps, nfd, hcred, cpid);
 
-            if(pr < 0)         /* 控制消息队列满：如实回，不让数据与控制消息分家 */
-            {
-                lx_scm_unpin(snaps, nfd);
-                return pr;
-            }
+        if(pr < 0)             /* 控制消息队列满：如实回，不让数据与控制消息分家 */
+        {
+            lx_scm_unpin(snaps, nfd);
+            return pr;
         }
         return (int32)total;
     }
@@ -11412,7 +11683,10 @@ static int32 lx_sp_recvmsg(void *p_ctx, int32 idx, lx_msg_t *m, unsigned long um
     uint32 res;
     uint8  peek;
     uint8  whole_msg;
+    uint8  recv_pc;
     uint8  ctrunc = 0u;
+    uint8  hcred = 0u;
+    int32  cpid = 0;
     uint32 mflags = 0u;
     lx_fd_t fds[LX_SP_SCM_FD_MAX];
     uint32 nfds = 0u;
@@ -11430,6 +11704,7 @@ static int32 lx_sp_recvmsg(void *p_ctx, int32 idx, lx_msg_t *m, unsigned long um
     want = (total > LX_MSG_BUF_MAX) ? LX_MSG_BUF_MAX : total;
     peek = ((flags & (uint32)LX_MSG_PEEK) != 0u) ? 1u : 0u;
     whole_msg = (s_sp[sp].stype != (uint8)LX_SOCK_STREAM) ? 1u : 0u;
+    recv_pc = ((s_sp[sp].passcred & lx_sp_epbit(ep)) != 0u) ? 1u : 0u;
 
     rc = lx_sp_read(p_ctx, idx, 0ul, want, flags, s_msg_buf);
     if(rc < 0) { return rc; }
@@ -11437,45 +11712,79 @@ static int32 lx_sp_recvmsg(void *p_ctx, int32 idx, lx_msg_t *m, unsigned long um
 
     if(res > 0u) { lx_msg_scatter(m, res); }
 
-    if((peek == 0u) && (res > 0u))
+    if(res > 0u)
     {
-        nfds = lx_scm_take(rpi, res, whole_msg, fds, LX_SP_SCM_FD_MAX, &over);
-        if(over != 0u) { ctrunc = 1u; }
+        if(peek == 0u)
+        {
+            nfds = lx_scm_take(rpi, res, whole_msg, fds, LX_SP_SCM_FD_MAX, &over,
+                               &hcred, &cpid);
+            if(over != 0u) { ctrunc = 1u; }
+        }
+        else if(recv_pc != 0u)
+        {
+            /* PEEK：只读不消费，重复 PEEK 仍能拿到同一份凭证 */
+            hcred = lx_scm_peek_cred(rpi, res, whole_msg, &cpid);
+        }
     }
 
-    if((nfds > 0u) || (ctrunc != 0u))
+    if((res > 0u) && ((recv_pc != 0u) || (nfds > 0u) || (ctrunc != 0u)))
     {
-        uint32 fit = 0u;
-        int32  newfds[LX_SP_SCM_FD_MAX];
-        uint32 inst = 0u;
-        uint32 j;
+        if(m->control == 0ul)
+        {
+            /* control==NULL：该交付的凭证/fd 都丢弃并置 MSG_CTRUNC（镜像 put_cmsg/scm_destroy） */
+            if((recv_pc != 0u) || (nfds > 0u)) { ctrunc = 1u; }
+            {
+                uint32 j;
 
-        if((m->control != 0ul) && (m->controllen != 0ul) &&
-           ((uint32)m->controllen > (uint32)LX_CMSG_DATOFF))
+                for(j = 0u; j < nfds; j++) { lx_scm_ref_dec(&fds[j]); }
+            }
+            nfds = 0u;
+        }
+        else
         {
-            uint32 cap = ((uint32)m->controllen - (uint32)LX_CMSG_DATOFF) / 4u;
+            uint32 ctl_off = 0u;
+            uint32 ctl_rem = (uint32)m->controllen;
+            int32  newfds[LX_SP_SCM_FD_MAX];
+            uint32 inst = 0u;
+            uint32 fit = 0u;
+            uint32 j;
 
-            fit = (nfds < cap) ? nfds : cap;
-        }
-        for(j = 0u; (j < nfds) && (inst < fit); j++)
-        {
-            int32 nf = lx_fd_install_snap(&fds[j],
-                          (uint8)(((flags & (uint32)LX_MSG_CMSG_CLOEXEC) != 0u) ? 1u : 0u));
+            if(recv_pc != 0u)
+            {
+                /* __scm_recv_common：只由接收端自己的 SO_PASSCRED 门控；记录没凭证时
+                 * ucred 全 0（镜像 scm 初始化为 0 后 put_cmsg）。凭证 cmsg 在 fd 之前。 */
+                int32 put_pid = (hcred != 0u) ? cpid : 0;
 
-            if(nf < 0) { ctrunc = 1u; break; }
-            newfds[inst] = nf;
-            inst++;
-        }
-        /* 无论装没装成，快照上钉的那枚引用都还掉（装成时 clone 又加了一份）。 */
-        for(j = 0u; j < nfds; j++) { lx_scm_ref_dec(&fds[j]); }
-        if(inst < nfds) { ctrunc = 1u; }
-        if(inst > 0u)
-        {
-            (void)lx_cmsg_write_rights(m, newfds, inst);
-        }
-        else if(nfds > 0u)
-        {
-            ctrunc = 1u;
+                lx_cmsg_put_cred(m, put_pid, &ctl_off, &ctl_rem, &ctrunc);
+            }
+            if(nfds > 0u)
+            {
+                if(ctl_rem > (uint32)LX_CMSG_DATOFF)
+                {
+                    fit = (ctl_rem - (uint32)LX_CMSG_DATOFF) / 4u;
+                    if(fit > nfds) { fit = nfds; }
+                }
+                for(j = 0u; (j < nfds) && (inst < fit); j++)
+                {
+                    int32 nf = lx_fd_install_snap(&fds[j],
+                                  (uint8)(((flags & (uint32)LX_MSG_CMSG_CLOEXEC) != 0u) ? 1u : 0u));
+
+                    if(nf < 0) { ctrunc = 1u; break; }
+                    newfds[inst] = nf;
+                    inst++;
+                }
+                /* 无论装没装成，快照上钉的那枚引用都还掉（装成时 clone 又加了一份）。 */
+                for(j = 0u; j < nfds; j++) { lx_scm_ref_dec(&fds[j]); }
+                if(inst < nfds) { ctrunc = 1u; }
+                if(inst > 0u)
+                {
+                    (void)lx_cmsg_write_rights(m, newfds, inst, ctl_off);
+                }
+                else
+                {
+                    ctrunc = 1u;
+                }
+            }
         }
     }
 

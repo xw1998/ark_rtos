@@ -28354,6 +28354,1005 @@ static void t_t33(t_ctx *c)
     (void)arkrtos_linux_abi_on_task_exit(7);
 }
 
+/* ================================================================ T34
+ * socketpair 凭证面（SO_PASSCRED=16 / SO_PEERCRED=17）：
+ *   - setsockopt / getsockopt 判序按 net/core/sock.c（optlen、lenp、len<0、
+ *     按 len 截断写回）——默认档也真跑；
+ *   - 发送侧自动凭证（任一端 PASSCRED 或显式 SCM_CREDENTIALS），接收侧只在
+ *     接收端自身 PASSCRED 置位时交付 SCM_CREDENTIALS（先凭证后 SCM_RIGHTS），
+ *     以及 MSG_CTRUNC / MSG_PEEK / recvfrom 消费记录等。
+ * 判据见 docs/Linux二进制100%兼容-T34-socketpair凭证面-选型与判据.md。
+ * 数据区 0x26000 起，避开 T31(0x20000) / T33(0x24000)。 */
+#define T34_MSG     (0x26000u)
+#define T34_IOV     (0x26080u)
+#define T34_CTL     (0x260C0u)
+#define T34_RCTL    (0x26200u)
+#define T34_DAT     (0x26400u)
+#define T34_RDAT    (0x26600u)
+#define T34_VAL     (0x26800u)
+#define T34_LEN     (0x26820u)
+#define T34_PF      (0x26840u)
+#ifndef T_SO_PASSCRED
+#define T_SO_PASSCRED   (16u)
+#endif
+#ifndef T_SO_PEERCRED
+#define T_SO_PEERCRED   (17u)
+#endif
+
+static void t34_pair(t_ctx *c, uint32 stype, int32 *fds)
+{
+    fresh(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)(stype | T_SOCK_NONBLOCK), 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T34 socketpair 建对");
+    u_get(T_DATA_OFF, fds, 8u);
+    ck(fds[0] >= 3 && fds[1] >= 3 && fds[0] != fds[1], "T34 socketpair 两端 fd 有效");
+}
+
+static void t34_fill(uint32 off, uint8 v, uint32 n)
+{
+    uint32 i;
+
+    for(i = 0u; i < n; i++) { g_user[off + i] = v; }
+}
+
+static void t_t34(t_ctx *c)
+{
+    int32 fds[2];
+    uint32 task;
+    uint32 saved_ms = g_ms;
+
+    arkrtos_current_task_id = 7;
+    task = (uint32)arkrtos_current_task_id;
+
+    /* ---- 判据 2：setsockopt(SO_PASSCRED) 判序（全档真跑） ---- */
+    t34_pair(c, T_SOCK_STREAM, fds);
+    {
+        int32 a = fds[0];
+        int32 b = fds[1];
+
+        u_put32(T34_VAL, 1u);
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)a,
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    u_ptr(T34_VAL), 3UL);
+        ck_ret(c, -T_EINVAL, "T34 判据2: optlen=3 -> -EINVAL");
+
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)a,
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    0UL, 4UL);
+        ck_ret(c, -T_EFAULT, "T34 判据2: optval=NULL -> -EFAULT");
+
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)a,
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    u_ptr(U_SIZE - 2u), 4UL);
+        ck_ret(c, -T_EFAULT, "T34 判据2: optval 越界 -> -EFAULT");
+
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)a, 6UL,
+                    (unsigned long)T_SO_PASSCRED, u_ptr(T34_VAL), 4UL);
+        ck_ret(c, -T_ENOPROTOOPT, "T34 判据2: 未知 level=6 -> -ENOPROTOOPT");
+
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)a,
+                    (unsigned long)T_SOL_SOCKET, 99UL, u_ptr(T34_VAL), 4UL);
+        ck_ret(c, -T_ENOPROTOOPT, "T34 判据2: 未知 opt=99 -> -ENOPROTOOPT");
+
+        /* 值 0 -> 返回 0 且读回 0 */
+        u_put32(T34_VAL, 0u);
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)a,
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    u_ptr(T34_VAL), 4UL);
+        ck_ret(c, 0, "T34 判据2: 值0 -> 0");
+        u_put32(T34_LEN, 4u);
+        u_put32(T34_VAL, 0xA5A5A5A5u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)a,
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    u_ptr(T34_VAL), u_ptr(T34_LEN));
+        ck_ret(c, 0, "T34 判据2: getsockopt 读回 0 -> 0");
+        ck_u(u_get32(T34_VAL), 0u, "T34 判据2: PASSCRED 读回 0");
+        ck_u(u_get32(T34_LEN), 4u, "T34 判据2: getsockopt 回写 len=4");
+
+        /* 值 5（非 0 非 1）-> 0 且读回 1 */
+        u_put32(T34_VAL, 5u);
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)a,
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    u_ptr(T34_VAL), 4UL);
+        ck_ret(c, 0, "T34 判据2: 值5 -> 0");
+        u_put32(T34_LEN, 4u);
+        u_put32(T34_VAL, 0xA5A5A5A5u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)a,
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    u_ptr(T34_VAL), u_ptr(T34_LEN));
+        ck_ret(c, 0, "T34 判据2: getsockopt 读回 1 -> 0");
+        ck_u(u_get32(T34_VAL), 1u, "T34 判据2: PASSCRED 读回 1");
+
+        /* 判据 3：按端点隔离——只设了 A，B 仍为 0 */
+        u_put32(T34_LEN, 4u);
+        u_put32(T34_VAL, 0xA5A5A5A5u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)b,
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    u_ptr(T34_VAL), u_ptr(T34_LEN));
+        ck_ret(c, 0, "T34 判据3: getsockopt(B) -> 0");
+        ck_u(u_get32(T34_VAL), 0u, "T34 判据3: A 置位不影响 B（B 读回 0）");
+
+        /* 再设 0 -> 读回 0 */
+        u_put32(T34_VAL, 0u);
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)a,
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    u_ptr(T34_VAL), 4UL);
+        ck_ret(c, 0, "T34 判据2: 再设 0 -> 0");
+        u_put32(T34_LEN, 4u);
+        u_put32(T34_VAL, 0xA5A5A5A5u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)a,
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    u_ptr(T34_VAL), u_ptr(T34_LEN));
+        ck_ret(c, 0, "T34 判据2: 再设 0 后 getsockopt -> 0");
+        ck_u(u_get32(T34_VAL), 0u, "T34 判据2: 再设 0 后读回 0");
+    }
+
+    /* ---- 判据 4：getsockopt(SO_PASSCRED) 判序 ---- */
+    t34_pair(c, T_SOCK_STREAM, fds);
+    {
+        int32 a = fds[0];
+
+        u_put32(T34_VAL, 1u);
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)a,
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    u_ptr(T34_VAL), 4UL);
+        ck_ret(c, 0, "T34 判据4: 置 PASSCRED -> 0");
+
+        /* lenp=0：返回 0，数据缓冲不写，lenp 写回 0 */
+        u_put32(T34_LEN, 0u);
+        t34_fill(T34_VAL, 0xA5u, 8u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)a,
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    u_ptr(T34_VAL), u_ptr(T34_LEN));
+        ck_ret(c, 0, "T34 判据4: len=0 -> 0");
+        ck_u(u_get32(T34_LEN), 0u, "T34 判据4: len=0 写回 0");
+        ck_u(u_get32(T34_VAL), 0xA5A5A5A5u, "T34 判据4: len=0 不写数据");
+
+        /* len=2：只写 2 字节、写回 2 */
+        u_put32(T34_LEN, 2u);
+        t34_fill(T34_VAL, 0xA5u, 8u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)a,
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    u_ptr(T34_VAL), u_ptr(T34_LEN));
+        ck_ret(c, 0, "T34 判据4: len=2 -> 0");
+        ck_u(u_get32(T34_LEN), 2u, "T34 判据4: len=2 写回 2");
+        ck_u(u_get8(T34_VAL), 1u, "T34 判据4: len=2 写首字节 1");
+        ck_u(u_get8(T34_VAL + 1u), 0u, "T34 判据4: len=2 写第二字节 0");
+        ck_u(u_get8(T34_VAL + 2u), 0xA5u, "T34 判据4: len=2 不写第 3 字节");
+
+        /* len=8：写 4 字节、写回 4 */
+        u_put32(T34_LEN, 8u);
+        t34_fill(T34_VAL, 0xA5u, 8u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)a,
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    u_ptr(T34_VAL), u_ptr(T34_LEN));
+        ck_ret(c, 0, "T34 判据4: len=8 -> 0");
+        ck_u(u_get32(T34_LEN), 4u, "T34 判据4: len=8 写回 4");
+        ck_u(u_get32(T34_VAL), 1u, "T34 判据4: len=8 写 4 字节值 1");
+
+        /* len=-1 -> -EINVAL */
+        u_put32(T34_LEN, 0xFFFFFFFFu);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)a,
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    u_ptr(T34_VAL), u_ptr(T34_LEN));
+        ck_ret(c, -T_EINVAL, "T34 判据4: len=-1 -> -EINVAL");
+
+        /* lenp/optval 坏指针 -> -EFAULT */
+        u_put32(T34_LEN, 4u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)a,
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    u_ptr(T34_VAL), 0UL);
+        ck_ret(c, -T_EFAULT, "T34 判据4: lenp=NULL -> -EFAULT");
+        u_put32(T34_LEN, 4u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)a,
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    u_ptr(T34_VAL), u_ptr(U_SIZE - 2u));
+        ck_ret(c, -T_EFAULT, "T34 判据4: lenp 坏指针 -> -EFAULT");
+        u_put32(T34_LEN, 4u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)a,
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    0UL, u_ptr(T34_LEN));
+        ck_ret(c, -T_EFAULT, "T34 判据4: optval=NULL(len=4) -> -EFAULT");
+        u_put32(T34_LEN, 4u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)a,
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    u_ptr(U_SIZE - 2u), u_ptr(T34_LEN));
+        ck_ret(c, -T_EFAULT, "T34 判据4: optval 坏指针 -> -EFAULT");
+    }
+
+    /* ---- 判据 5：SO_PEERCRED（12 字节 {pid,uid,gid}） ---- */
+    t34_pair(c, T_SOCK_STREAM, fds);
+    {
+        uint32 e;
+
+        for(e = 0u; e < 2u; e++)
+        {
+            int32 fd = fds[e];
+
+            u_put32(T34_LEN, 12u);
+            t34_fill(T34_VAL, 0x5Au, 16u);
+            (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fd,
+                        (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PEERCRED,
+                        u_ptr(T34_VAL), u_ptr(T34_LEN));
+            ck_ret(c, 0, "T34 判据5: PEERCRED getsockopt -> 0");
+            ck_u(u_get32(T34_LEN), 12u, "T34 判据5: len=12 写回 12");
+            ck_u(u_get32(T34_VAL), (unsigned long)task, "T34 判据5: ucred.pid == 当前任务号");
+            ck_u(u_get32(T34_VAL + 4u), 0u, "T34 判据5: ucred.uid == 0");
+            ck_u(u_get32(T34_VAL + 8u), 0u, "T34 判据5: ucred.gid == 0");
+            ck_u(u_get8(T34_VAL + 12u), 0x5Au, "T34 判据5: 只写 12 字节");
+        }
+
+        /* len=20：仍写 12、写回 12 */
+        u_put32(T34_LEN, 20u);
+        t34_fill(T34_VAL, 0x5Au, 20u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PEERCRED,
+                    u_ptr(T34_VAL), u_ptr(T34_LEN));
+        ck_ret(c, 0, "T34 判据5: len=20 -> 0");
+        ck_u(u_get32(T34_LEN), 12u, "T34 判据5: len=20 写回 12");
+        ck_u(u_get32(T34_VAL), (unsigned long)task, "T34 判据5: len=20 pid == 当前任务号");
+        ck_u(u_get8(T34_VAL + 12u), 0x5Au, "T34 判据5: len=20 只写 12 字节(第13字节不动)");
+
+        /* len=4：只写 pid 4 字节、写回 4 */
+        u_put32(T34_LEN, 4u);
+        t34_fill(T34_VAL, 0x5Au, 8u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PEERCRED,
+                    u_ptr(T34_VAL), u_ptr(T34_LEN));
+        ck_ret(c, 0, "T34 判据5: len=4 -> 0");
+        ck_u(u_get32(T34_LEN), 4u, "T34 判据5: len=4 写回 4");
+        ck_u(u_get32(T34_VAL), (unsigned long)task, "T34 判据5: len=4 写 pid");
+        ck_u(u_get8(T34_VAL + 4u), 0x5Au, "T34 判据5: len=4 不写 uid");
+
+        /* len=-1 -> -EINVAL */
+        u_put32(T34_LEN, 0xFFFFFFFFu);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PEERCRED,
+                    u_ptr(T34_VAL), u_ptr(T34_LEN));
+        ck_ret(c, -T_EINVAL, "T34 判据5: len=-1 -> -EINVAL");
+
+        /* 坏指针 */
+        u_put32(T34_LEN, 12u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PEERCRED,
+                    u_ptr(T34_VAL), 0UL);
+        ck_ret(c, -T_EFAULT, "T34 判据5: lenp=NULL -> -EFAULT");
+        u_put32(T34_LEN, 12u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PEERCRED,
+                    u_ptr(T34_VAL), u_ptr(U_SIZE - 2u));
+        ck_ret(c, -T_EFAULT, "T34 判据5: lenp 坏指针 -> -EFAULT");
+        u_put32(T34_LEN, 12u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PEERCRED,
+                    0UL, u_ptr(T34_LEN));
+        ck_ret(c, -T_EFAULT, "T34 判据5: optval=NULL(len=12) -> -EFAULT");
+        u_put32(T34_LEN, 12u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PEERCRED,
+                    u_ptr(U_SIZE - 2u), u_ptr(T34_LEN));
+        ck_ret(c, -T_EFAULT, "T34 判据5: optval 坏指针 -> -EFAULT");
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+        /* fork 档的 fd 表按进程槽隔离：换任务号就是换一张 fd 表，
+         * 旧对的 fd 在新表里不存在（-EBADF，如实）。快照语义在这档
+         * 用「新任务建对记新任务号」验证；跨任务不变由单进程
+         * 槽的其它档盖（T34 属性面在无 fork 的那几档里。 */
+        arkrtos_current_task_id = 5;
+        t34_pair(c, T_SOCK_STREAM, fds);
+        u_put32(T34_LEN, 12u);
+        t34_fill(T34_VAL, 0x5Au, 16u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PEERCRED,
+                    u_ptr(T34_VAL), u_ptr(T34_LEN));
+        ck_ret(c, 0, "T34 判据5(fork档): 任务 5 建对后 getsockopt -> 0");
+        ck_u(u_get32(T34_VAL), 5u, "T34 判据5(fork档): peercred 记当前任务号 5");
+        (void)call(c, T_NR_CLOSE, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+        (void)call(c, T_NR_CLOSE, (unsigned long)fds[1], 0UL, 0UL, 0UL);
+        arkrtos_current_task_id = 7;
+#else
+        /* 创建时快照：任务号变了，已建对的 peercred 不变 */
+        arkrtos_current_task_id = 5;
+        u_put32(T34_LEN, 12u);
+        t34_fill(T34_VAL, 0x5Au, 16u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[1],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PEERCRED,
+                    u_ptr(T34_VAL), u_ptr(T34_LEN));
+        ck_ret(c, 0, "T34 判据5: 换任务号后 getsockopt -> 0");
+        ck_u(u_get32(T34_VAL), (unsigned long)task,
+             "T34 判据5: peercred 是创建时快照（换任务号不变）");
+        arkrtos_current_task_id = 7;
+#endif
+    }
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1) && (T_ABI_ILP32 == 1)
+    /* ---- 判据 6：接收端置 PASSCRED → 自动凭证 cmsg ---- */
+    t34_pair(c, T_SOCK_STREAM, fds);
+    {
+        u_put32(T34_VAL, 1u);
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[1],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    u_ptr(T34_VAL), 4UL);
+        ck_ret(c, 0, "T34 判据6: 给 B 设 PASSCRED -> 0");
+
+        memcpy(&g_user[T34_DAT], "ABC", 3u);
+        (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T34_DAT), 3UL, 0UL);
+        ck_ret(c, 3, "T34 判据6: A send 3 字节");
+
+        t34_fill(T34_RCTL, 0xEEu, 64u);
+        t34_fill(T34_RDAT, 0u, 16u);
+        t31_iov1(T34_IOV, (uint32)u_ptr(T34_RDAT), 16u);
+        t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_RCTL), 64u, 0u);
+        (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T34_MSG), 0UL, 0UL);
+        ck_ret(c, 3, "T34 判据6: B recvmsg 收 3 字节");
+        ck(memcmp(&g_user[T34_RDAT], "ABC", 3u) == 0, "T34 判据6: 数据 ABC");
+        ck_u((unsigned long)(u_get32(T34_MSG + T31_MSG_FLAGS) & (uint32)T_MSG_CTRUNC),
+             0UL, "T34 判据6: 无 MSG_CTRUNC");
+        ck_u(u_get32(T34_RCTL + 0u), 24u, "T34 判据6: 第一条 cmsg_len == CMSG_LEN(12)==24");
+        ck_u(u_get32(T34_RCTL + 4u), (unsigned long)T_SOL_SOCKET, "T34 判据6: cmsg_level == SOL_SOCKET");
+        ck_u(u_get32(T34_RCTL + 8u), (unsigned long)T_SCM_CREDENTIALS, "T34 判据6: cmsg_type == SCM_CREDENTIALS");
+        ck_u(u_get32(T34_RCTL + 12u), (unsigned long)task, "T34 判据6: ucred.pid == 当前任务号");
+        ck_u(u_get32(T34_RCTL + 16u), 0u, "T34 判据6: ucred.uid == 0");
+        ck_u(u_get32(T34_RCTL + 20u), 0u, "T34 判据6: ucred.gid == 0");
+    }
+
+    /* ---- 判据 7：发送端单独置 PASSCRED 不交付；B 也置位后可交付 ---- */
+    t34_pair(c, T_SOCK_STREAM, fds);
+    {
+        u_put32(T34_VAL, 1u);
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    u_ptr(T34_VAL), 4UL);
+        ck_ret(c, 0, "T34 判据7: 只给 A 设 PASSCRED -> 0");
+
+        memcpy(&g_user[T34_DAT], "DEF", 3u);
+        (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T34_DAT), 3UL, 0UL);
+        ck_ret(c, 3, "T34 判据7: A send 3 字节");
+
+        t34_fill(T34_RCTL, 0xEEu, 64u);
+        t34_fill(T34_RDAT, 0u, 16u);
+        t31_iov1(T34_IOV, (uint32)u_ptr(T34_RDAT), 16u);
+        t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_RCTL), 64u, 0u);
+        (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T34_MSG), 0UL, 0UL);
+        ck_ret(c, 3, "T34 判据7: B(未设) recvmsg 收 3");
+        ck_u((unsigned long)(u_get32(T34_MSG + T31_MSG_FLAGS) & (uint32)T_MSG_CTRUNC), 0UL,
+             "T34 判据7: B 未设 PASSCRED 无 MSG_CTRUNC");
+        ck_u(u_get32(T34_RCTL + 0u), 0xEEEEEEEEu,
+             "T34 判据7: B 未设 PASSCRED 无 cmsg（control 未写）");
+
+        u_put32(T34_VAL, 1u);
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[1],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    u_ptr(T34_VAL), 4UL);
+        ck_ret(c, 0, "T34 判据7: 再给 B 设 PASSCRED -> 0");
+        memcpy(&g_user[T34_DAT], "GHI", 3u);
+        (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T34_DAT), 3UL, 0UL);
+        ck_ret(c, 3, "T34 判据7: A 再 send 3 字节");
+
+        t34_fill(T34_RCTL, 0xEEu, 64u);
+        t34_fill(T34_RDAT, 0u, 16u);
+        t31_iov1(T34_IOV, (uint32)u_ptr(T34_RDAT), 16u);
+        t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_RCTL), 64u, 0u);
+        (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T34_MSG), 0UL, 0UL);
+        ck_ret(c, 3, "T34 判据7: B(已设) recvmsg 收 3");
+        ck_u(u_get32(T34_RCTL + 0u), 24u, "T34 判据7: B 置位后收到 cmsg（cmsg_len=24）");
+        ck_u(u_get32(T34_RCTL + 4u), (unsigned long)T_SOL_SOCKET, "T34 判据7: level SOL_SOCKET");
+        ck_u(u_get32(T34_RCTL + 8u), (unsigned long)T_SCM_CREDENTIALS, "T34 判据7: type SCM_CREDENTIALS");
+        ck_u(u_get32(T34_RCTL + 12u), (unsigned long)task, "T34 判据7: pid 当前任务号");
+    }
+
+    /* ---- 判据 8：两端都不置位 → 无凭证、control 不写、无 CTRUNC ---- */
+    t34_pair(c, T_SOCK_STREAM, fds);
+    {
+        memcpy(&g_user[T34_DAT], "JKL", 3u);
+        (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T34_DAT), 3UL, 0UL);
+        ck_ret(c, 3, "T34 判据8: A send 3 字节");
+
+        t34_fill(T34_RCTL, 0xEEu, 64u);
+        t34_fill(T34_RDAT, 0u, 16u);
+        t31_iov1(T34_IOV, (uint32)u_ptr(T34_RDAT), 16u);
+        t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_RCTL), 64u, 0u);
+        (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T34_MSG), 0UL, 0UL);
+        ck_ret(c, 3, "T34 判据8: B recvmsg 收 3");
+        ck(memcmp(&g_user[T34_RDAT], "JKL", 3u) == 0, "T34 判据8: 数据 JKL");
+        ck_u((unsigned long)(u_get32(T34_MSG + T31_MSG_FLAGS) & (uint32)T_MSG_CTRUNC),
+             0UL, "T34 判据8: 无 MSG_CTRUNC");
+        ck_u(u_get32(T34_RCTL + 0u), 0xEEEEEEEEu, "T34 判据8: control 未被写");
+    }
+
+    /* ---- 判据 9：显式 SCM_CREDENTIALS ---- */
+    t34_pair(c, T_SOCK_STREAM, fds);
+    {
+        /* 两端都未置 PASSCRED：显式发一条，B 收不到 cmsg */
+        t31_cmsg(T34_CTL, 24u, (uint32)T_SOL_SOCKET, T_SCM_CREDENTIALS);
+        u_put32(T34_CTL + 12u, 0u);
+        u_put32(T34_CTL + 16u, 0u);
+        u_put32(T34_CTL + 20u, 0u);
+        memcpy(&g_user[T34_DAT], "MNO", 3u);
+        t31_iov1(T34_IOV, (uint32)u_ptr(T34_DAT), 3u);
+        t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_CTL), 24u, 0u);
+        (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T34_MSG), 0UL, 0UL);
+        ck_ret(c, 3, "T34 判据9: 显式 cred sendmsg -> 3");
+
+        t34_fill(T34_RCTL, 0xEEu, 64u);
+        t34_fill(T34_RDAT, 0u, 16u);
+        t31_iov1(T34_IOV, (uint32)u_ptr(T34_RDAT), 16u);
+        t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_RCTL), 64u, 0u);
+        (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T34_MSG), 0UL, 0UL);
+        ck_ret(c, 3, "T34 判据9: B 未设 recvmsg -> 3");
+        ck_u(u_get32(T34_RCTL + 0u), 0xEEEEEEEEu,
+             "T34 判据9: B 未设 PASSCRED 收不到显式凭证");
+
+        /* 给 B 设位，再显式发 pid=当前任务 -> 收到 */
+        u_put32(T34_VAL, 1u);
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[1],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    u_ptr(T34_VAL), 4UL);
+        ck_ret(c, 0, "T34 判据9: 给 B 设 PASSCRED -> 0");
+
+        t31_cmsg(T34_CTL, 24u, (uint32)T_SOL_SOCKET, T_SCM_CREDENTIALS);
+        u_put32(T34_CTL + 12u, task);
+        u_put32(T34_CTL + 16u, 0u);
+        u_put32(T34_CTL + 20u, 0u);
+        memcpy(&g_user[T34_DAT], "PQR", 3u);
+        t31_iov1(T34_IOV, (uint32)u_ptr(T34_DAT), 3u);
+        t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_CTL), 24u, 0u);
+        (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T34_MSG), 0UL, 0UL);
+        ck_ret(c, 3, "T34 判据9: 显式 cred(pid=当前) sendmsg -> 3");
+
+        t34_fill(T34_RCTL, 0xEEu, 64u);
+        t34_fill(T34_RDAT, 0u, 16u);
+        t31_iov1(T34_IOV, (uint32)u_ptr(T34_RDAT), 16u);
+        t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_RCTL), 64u, 0u);
+        (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T34_MSG), 0UL, 0UL);
+        ck_ret(c, 3, "T34 判据9: B 置位后 recvmsg -> 3");
+        ck_u(u_get32(T34_RCTL + 0u), 24u, "T34 判据9: cmsg_len == 24");
+        ck_u(u_get32(T34_RCTL + 8u), (unsigned long)T_SCM_CREDENTIALS, "T34 判据9: type SCM_CREDENTIALS");
+        ck_u(u_get32(T34_RCTL + 12u), (unsigned long)task, "T34 判据9: pid == 当前任务号");
+        ck_u(u_get32(T34_RCTL + 16u), 0u, "T34 判据9: uid == 0");
+        ck_u(u_get32(T34_RCTL + 20u), 0u, "T34 判据9: gid == 0");
+
+        /* 显式 pid=0 归一为当前任务号 */
+        t31_cmsg(T34_CTL, 24u, (uint32)T_SOL_SOCKET, T_SCM_CREDENTIALS);
+        u_put32(T34_CTL + 12u, 0u);
+        u_put32(T34_CTL + 16u, 0u);
+        u_put32(T34_CTL + 20u, 0u);
+        memcpy(&g_user[T34_DAT], "p0", 2u);
+        t31_iov1(T34_IOV, (uint32)u_ptr(T34_DAT), 2u);
+        t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_CTL), 24u, 0u);
+        (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T34_MSG), 0UL, 0UL);
+        ck_ret(c, 2, "T34 判据9: 显式 cred(pid=0) sendmsg -> 2");
+        t34_fill(T34_RCTL, 0xEEu, 64u);
+        t34_fill(T34_RDAT, 0u, 16u);
+        t31_iov1(T34_IOV, (uint32)u_ptr(T34_RDAT), 16u);
+        t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_RCTL), 64u, 0u);
+        (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T34_MSG), 0UL, 0UL);
+        ck_ret(c, 2, "T34 判据9: pid=0 显式凭证 recvmsg -> 2");
+        ck_u(u_get32(T34_RCTL + 0u), 24u, "T34 判据9: pid=0 归一后 cmsg_len == 24");
+        ck_u(u_get32(T34_RCTL + 12u), (unsigned long)task,
+             "T34 判据9: 显式 pid=0 归一为当前任务号");
+
+        /* 显式 uid=1 -> -EPERM（T31 规则不破） */
+        t31_cmsg(T34_CTL, 24u, (uint32)T_SOL_SOCKET, T_SCM_CREDENTIALS);
+        u_put32(T34_CTL + 12u, task);
+        u_put32(T34_CTL + 16u, 1u);
+        u_put32(T34_CTL + 20u, 0u);
+        memcpy(&g_user[T34_DAT], "X", 1u);
+        t31_iov1(T34_IOV, (uint32)u_ptr(T34_DAT), 1u);
+        t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_CTL), 24u, 0u);
+        (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T34_MSG), 0UL, 0UL);
+        ck_ret(c, -T_EPERM, "T34 判据9: 显式 uid=1 -> -EPERM");
+
+        /* 显式 cmsg_len 错 -> -EINVAL */
+        t31_cmsg(T34_CTL, 20u, (uint32)T_SOL_SOCKET, T_SCM_CREDENTIALS);
+        u_put32(T34_CTL + 12u, task);
+        u_put32(T34_CTL + 16u, 0u);
+        t31_iov1(T34_IOV, (uint32)u_ptr(T34_DAT), 1u);
+        t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_CTL), 24u, 0u);
+        (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T34_MSG), 0UL, 0UL);
+        ck_ret(c, -T_EINVAL, "T34 判据9: 显式 cmsg_len 错 -> -EINVAL");
+    }
+
+    /* ---- 判据 10：control 缓冲不足 / NULL ---- */
+    t34_pair(c, T_SOCK_STREAM, fds);
+    {
+        u_put32(T34_VAL, 1u);
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[1],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    u_ptr(T34_VAL), 4UL);
+        ck_ret(c, 0, "T34 判据10: 给 B 设 PASSCRED -> 0");
+
+        /* control 只有 8 字节（< CMSG_HDR_SIZE=12） */
+        memcpy(&g_user[T34_DAT], "STU", 3u);
+        (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T34_DAT), 3UL, 0UL);
+        ck_ret(c, 3, "T34 判据10: A send 3 字节");
+        t34_fill(T34_RCTL, 0xEEu, 16u);
+        t34_fill(T34_RDAT, 0u, 16u);
+        t31_iov1(T34_IOV, (uint32)u_ptr(T34_RDAT), 16u);
+        t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_RCTL), 8u, 0u);
+        (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T34_MSG), 0UL, 0UL);
+        ck_ret(c, 3, "T34 判据10: control=8 recvmsg 数据照收 3");
+        ck_u((unsigned long)(u_get32(T34_MSG + T31_MSG_FLAGS) & (uint32)T_MSG_CTRUNC),
+             (unsigned long)T_MSG_CTRUNC, "T34 判据10: control=8 置 MSG_CTRUNC");
+        ck_u(u_get32(T34_RCTL + 0u), 0xEEEEEEEEu,
+             "T34 判据10: control=8 不写不完整 cmsg");
+
+        /* control=NULL, controllen=0（B 设位）→ MSG_CTRUNC */
+        memcpy(&g_user[T34_DAT], "VWX", 3u);
+        (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T34_DAT), 3UL, 0UL);
+        ck_ret(c, 3, "T34 判据10: A 再 send 3 字节");
+        t34_fill(T34_RDAT, 0u, 16u);
+        t31_iov1(T34_IOV, (uint32)u_ptr(T34_RDAT), 16u);
+        t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, 0u, 0u, 0u);
+        (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T34_MSG), 0UL, 0UL);
+        ck_ret(c, 3, "T34 判据10: control=NULL recvmsg 数据照收 3");
+        ck_u((unsigned long)(u_get32(T34_MSG + T31_MSG_FLAGS) & (uint32)T_MSG_CTRUNC),
+             (unsigned long)T_MSG_CTRUNC, "T34 判据10: control=NULL(B 设位) 置 MSG_CTRUNC");
+    }
+
+    /* B 未设 PASSCRED、control=NULL、无 fd → 无 MSG_CTRUNC */
+    t34_pair(c, T_SOCK_STREAM, fds);
+    {
+        memcpy(&g_user[T34_DAT], "YZA", 3u);
+        (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T34_DAT), 3UL, 0UL);
+        ck_ret(c, 3, "T34 判据10: B 未设 A send 3 字节");
+        t34_fill(T34_RDAT, 0u, 16u);
+        t31_iov1(T34_IOV, (uint32)u_ptr(T34_RDAT), 16u);
+        t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, 0u, 0u, 0u);
+        (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T34_MSG), 0UL, 0UL);
+        ck_ret(c, 3, "T34 判据10: control=NULL(B 未设) recvmsg -> 3");
+        ck_u((unsigned long)(u_get32(T34_MSG + T31_MSG_FLAGS) & (uint32)T_MSG_CTRUNC),
+             0UL, "T34 判据10: control=NULL(B 未设,无fd) 无 MSG_CTRUNC");
+    }
+
+    /* ---- 判据 11：凭证 cmsg 在 SCM_RIGHTS 之前 ---- */
+    t34_pair(c, T_SOCK_STREAM, fds);
+    {
+        int32 pf[2];
+        int32 nfd;
+
+        u_put32(T34_VAL, 1u);
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[1],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    u_ptr(T34_VAL), 4UL);
+        ck_ret(c, 0, "T34 判据11: 给 B 设 PASSCRED -> 0");
+
+        (void)call(c, T_NR_PIPE2, u_ptr(T34_PF), 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T34 判据11: 建管道");
+        u_get(T34_PF, pf, 8u);
+        memcpy(&g_user[T34_DAT], "DATA", 4u);
+        (void)call(c, T_NR_WRITE, (unsigned long)pf[1], u_ptr(T34_DAT), 4UL, 0UL);
+        ck_ret(c, 4, "T34 判据11: 管道写 DATA");
+
+        t31_cmsg(T34_CTL, 16u, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+        u_put32(T34_CTL + 12u, (uint32)pf[0]);
+        memcpy(&g_user[T34_DAT], "WXYZ", 4u);
+        t31_iov1(T34_IOV, (uint32)u_ptr(T34_DAT), 4u);
+        t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_CTL), 16u, 0u);
+        (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T34_MSG), 0UL, 0UL);
+        ck_ret(c, 4, "T34 判据11: sendmsg 4 字节 + SCM_RIGHTS");
+        (void)call(c, T_NR_CLOSE, (unsigned long)pf[0], 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T34 判据11: 关原读端 pr");
+
+        t34_fill(T34_RCTL, 0xEEu, 128u);
+        t34_fill(T34_RDAT, 0u, 16u);
+        t31_iov1(T34_IOV, (uint32)u_ptr(T34_RDAT), 16u);
+        t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_RCTL), 128u, 0u);
+        (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T34_MSG), 0UL, 0UL);
+        ck_ret(c, 4, "T34 判据11: recvmsg 4 字节 + 双 cmsg");
+        ck(memcmp(&g_user[T34_RDAT], "WXYZ", 4u) == 0, "T34 判据11: 数据 WXYZ");
+        ck_u((unsigned long)(u_get32(T34_MSG + T31_MSG_FLAGS) & (uint32)T_MSG_CTRUNC),
+             0UL, "T34 判据11: 无 MSG_CTRUNC");
+        ck_u(u_get32(T34_RCTL + 0u), 24u, "T34 判据11: 第一条 cmsg_len == 24(凭据)");
+        ck_u(u_get32(T34_RCTL + 4u), (unsigned long)T_SOL_SOCKET, "T34 判据11: 第一条 level SOL_SOCKET");
+        ck_u(u_get32(T34_RCTL + 8u), (unsigned long)T_SCM_CREDENTIALS, "T34 判据11: 第一条 type SCM_CREDENTIALS");
+        ck_u(u_get32(T34_RCTL + 12u), (unsigned long)task, "T34 判据11: 凭证 pid == 当前任务号");
+        ck_u(u_get32(T34_RCTL + 16u), 0u, "T34 判据11: 凭证 uid == 0");
+        ck_u(u_get32(T34_RCTL + 20u), 0u, "T34 判据11: 凭证 gid == 0");
+        ck_u(u_get32(T34_RCTL + 24u), 16u, "T34 判据11: 第二条起点=CMSG_SPACE(12)=24，cmsg_len==16");
+        ck_u(u_get32(T34_RCTL + 28u), (unsigned long)T_SOL_SOCKET, "T34 判据11: 第二条 level SOL_SOCKET");
+        ck_u(u_get32(T34_RCTL + 32u), (unsigned long)T_SCM_RIGHTS, "T34 判据11: 第二条 type SCM_RIGHTS");
+        nfd = (int32)u_get32(T34_RCTL + 36u);
+        ck(nfd >= 3, "T34 判据11: 新 fd 号有效(>=3)");
+        t34_fill(T34_RDAT, 0u, 16u);
+        (void)call(c, T_NR_READ, (unsigned long)nfd, u_ptr(T34_RDAT), 16UL, 0UL);
+        ck_ret(c, 4, "T34 判据11: 新 fd 读到管道里 4 字节");
+        ck(memcmp(&g_user[T34_RDAT], "DATA", 4u) == 0, "T34 判据11: 新 fd 内容 DATA");
+        (void)call(c, T_NR_CLOSE, (unsigned long)nfd, 0UL, 0UL, 0UL);
+        (void)call(c, T_NR_CLOSE, (unsigned long)pf[1], 0UL, 0UL, 0UL);
+    }
+
+    /* ---- 判据 12：DGRAM / SEQPACKET 每报文凭证 ---- */
+    {
+        static const uint32 stypes[2] = { T_SOCK_DGRAM, T_SOCK_SEQPACKET };
+        uint32 si;
+
+        for(si = 0u; si < 2u; si++)
+        {
+            t34_pair(c, stypes[si], fds);
+            u_put32(T34_VAL, 1u);
+            (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[1],
+                        (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                        u_ptr(T34_VAL), 4UL);
+            ck_ret(c, 0, "T34 判据12: B 设 PASSCRED -> 0");
+
+            memcpy(&g_user[T34_DAT], "oo", 2u);
+            (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T34_DAT), 2UL, 0UL);
+            ck_ret(c, 2, "T34 判据12: send 第 1 条报文 2 字节");
+            memcpy(&g_user[T34_DAT], "pp", 2u);
+            (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T34_DAT), 2UL, 0UL);
+            ck_ret(c, 2, "T34 判据12: send 第 2 条报文 2 字节");
+
+            t34_fill(T34_RCTL, 0xEEu, 64u);
+            t34_fill(T34_RDAT, 0u, 16u);
+            t31_iov1(T34_IOV, (uint32)u_ptr(T34_RDAT), 16u);
+            t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_RCTL), 64u, 0u);
+            (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T34_MSG), 0UL, 0UL);
+            ck_ret(c, 2, "T34 判据12: recvmsg 第 1 条报文 2 字节");
+            ck(memcmp(&g_user[T34_RDAT], "oo", 2u) == 0, "T34 判据12: 第 1 条数据 oo");
+            ck_u(u_get32(T34_RCTL + 0u), 24u, "T34 判据12: 第 1 条带 cmsg_len=24");
+            ck_u(u_get32(T34_RCTL + 8u), (unsigned long)T_SCM_CREDENTIALS, "T34 判据12: 第 1 条 SCM_CREDENTIALS");
+            ck_u(u_get32(T34_RCTL + 12u), (unsigned long)task, "T34 判据12: 第 1 条 pid 当前任务号");
+            ck_u((unsigned long)(u_get32(T34_MSG + T31_MSG_FLAGS) & (uint32)T_MSG_CTRUNC),
+                 0UL, "T34 判据12: 第 1 条无 MSG_CTRUNC");
+
+            t34_fill(T34_RCTL, 0xEEu, 64u);
+            t34_fill(T34_RDAT, 0u, 16u);
+            t31_iov1(T34_IOV, (uint32)u_ptr(T34_RDAT), 16u);
+            t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_RCTL), 64u, 0u);
+            (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T34_MSG), 0UL, 0UL);
+            ck_ret(c, 2, "T34 判据12: recvmsg 第 2 条报文 2 字节");
+            ck(memcmp(&g_user[T34_RDAT], "pp", 2u) == 0, "T34 判据12: 第 2 条数据 pp");
+            ck_u(u_get32(T34_RCTL + 0u), 24u, "T34 判据12: 第 2 条带 cmsg_len=24");
+            ck_u(u_get32(T34_RCTL + 12u), (unsigned long)task, "T34 判据12: 第 2 条 pid 当前任务号");
+
+            /* 报文已空 -> -EAGAIN */
+            t31_iov1(T34_IOV, (uint32)u_ptr(T34_RDAT), 16u);
+            t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_RCTL), 64u, 0u);
+            (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T34_MSG), 0UL, 0UL);
+            ck_ret(c, -T_EAGAIN, "T34 判据12: 报文收完后 -EAGAIN");
+
+            /* MSG_TRUNC / 整条语义不破：发 4 字节，小 iov + MSG_TRUNC 回整条 4 */
+            memcpy(&g_user[T34_DAT], "abcd", 4u);
+            (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T34_DAT), 4UL, 0UL);
+            ck_ret(c, 4, "T34 判据12: send 4 字节报文");
+            t34_fill(T34_RCTL, 0xEEu, 64u);
+            t34_fill(T34_RDAT, 0u, 16u);
+            t31_iov1(T34_IOV, (uint32)u_ptr(T34_RDAT), 2u);
+            t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_RCTL), 64u, 0u);
+            (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T34_MSG),
+                       (unsigned long)T_MSG_TRUNC, 0UL);
+            ck_ret(c, 4, "T34 判据12: recvmsg(MSG_TRUNC, iov=2) 回整条 4");
+            ck(memcmp(&g_user[T34_RDAT], "ab", 2u) == 0,
+               "T34 判据12: MSG_TRUNC 只写 iov 容量 2 字节");
+            ck_u(u_get32(T34_RCTL + 8u), (unsigned long)T_SCM_CREDENTIALS,
+                 "T34 判据12: MSG_TRUNC 报文仍带凭证");
+            t31_iov1(T34_IOV, (uint32)u_ptr(T34_RDAT), 16u);
+            t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_RCTL), 64u, 0u);
+            (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T34_MSG), 0UL, 0UL);
+            ck_ret(c, -T_EAGAIN, "T34 判据12: MSG_TRUNC 后整条已消费 -EAGAIN");
+        }
+    }
+
+    /* ---- 判据 13：MSG_PEEK 不消费数据也不消费凭证 ---- */
+    t34_pair(c, T_SOCK_STREAM, fds);
+    {
+        u_put32(T34_VAL, 1u);
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[1],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    u_ptr(T34_VAL), 4UL);
+        ck_ret(c, 0, "T34 判据13: 给 B 设 PASSCRED -> 0");
+
+        memcpy(&g_user[T34_DAT], "xy", 2u);
+        (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T34_DAT), 2UL, 0UL);
+        ck_ret(c, 2, "T34 判据13: A send 2 字节");
+
+        /* PEEK：数据与凭证都看得到但不消费 */
+        t34_fill(T34_RCTL, 0xEEu, 64u);
+        t34_fill(T34_RDAT, 0u, 16u);
+        t31_iov1(T34_IOV, (uint32)u_ptr(T34_RDAT), 16u);
+        t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_RCTL), 64u, 0u);
+        (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T34_MSG),
+                   (unsigned long)T_MSG_PEEK, 0UL);
+        ck_ret(c, 2, "T34 判据13: PEEK recvmsg -> 2");
+        ck(memcmp(&g_user[T34_RDAT], "xy", 2u) == 0, "T34 判据13: PEEK 数据 xy");
+        ck_u(u_get32(T34_RCTL + 0u), 24u, "T34 判据13: PEEK 带凭证 cmsg_len=24");
+        ck_u(u_get32(T34_RCTL + 12u), (unsigned long)task, "T34 判据13: PEEK 凭证 pid 当前任务号");
+
+        /* 再 recvmsg（不 PEEK）：数据与凭证仍在 */
+        t34_fill(T34_RCTL, 0xEEu, 64u);
+        t34_fill(T34_RDAT, 0u, 16u);
+        t31_iov1(T34_IOV, (uint32)u_ptr(T34_RDAT), 16u);
+        t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_RCTL), 64u, 0u);
+        (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T34_MSG), 0UL, 0UL);
+        ck_ret(c, 2, "T34 判据13: 再 recvmsg -> 2");
+        ck(memcmp(&g_user[T34_RDAT], "xy", 2u) == 0, "T34 判据13: 再 recvmsg 数据 xy");
+        ck_u(u_get32(T34_RCTL + 0u), 24u, "T34 判据13: 再 recvmsg 仍带凭证 cmsg_len=24");
+        ck_u(u_get32(T34_RCTL + 12u), (unsigned long)task,
+             "T34 判据13: 再 recvmsg 凭证 pid 当前任务号");
+
+        /* 消费后 MSG_DONTWAIT -> -EAGAIN */
+        t31_iov1(T34_IOV, (uint32)u_ptr(T34_RDAT), 16u);
+        t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_RCTL), 64u, 0u);
+        (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T34_MSG),
+                   (unsigned long)T_MSG_DONTWAIT, 0UL);
+        ck_ret(c, -T_EAGAIN, "T34 判据13: 消费后 MSG_DONTWAIT recvmsg -EAGAIN");
+    }
+
+    /* ---- 判据 14：recvfrom 消耗凭证记录 ---- */
+    t34_pair(c, T_SOCK_STREAM, fds);
+    {
+        uint32 i;
+
+        u_put32(T34_VAL, 1u);
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[1],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    u_ptr(T34_VAL), 4UL);
+        ck_ret(c, 0, "T34 判据14: 给 B 设 PASSCRED -> 0");
+
+        memcpy(&g_user[T34_DAT], "zz", 2u);
+        (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T34_DAT), 2UL, 0UL);
+        ck_ret(c, 2, "T34 判据14: A send zz");
+        t34_fill(T34_RDAT, 0u, 16u);
+        (void)call(c, T_NR_RECVFROM, (unsigned long)fds[1], u_ptr(T34_RDAT), 16UL, 0UL);
+        ck_ret(c, 2, "T34 判据14: B recvfrom 读走 2 字节");
+        ck(memcmp(&g_user[T34_RDAT], "zz", 2u) == 0, "T34 判据14: recvfrom 数据 zz");
+
+        /* A 再 send ww（B 此刻仍置位，记录带凭证），然后 B 关 PASSCRED */
+        memcpy(&g_user[T34_DAT], "ww", 2u);
+        (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T34_DAT), 2UL, 0UL);
+        ck_ret(c, 2, "T34 判据14: A 再 send ww");
+        u_put32(T34_VAL, 0u);
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[1],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    u_ptr(T34_VAL), 4UL);
+        ck_ret(c, 0, "T34 判据14: B 关 PASSCRED -> 0");
+
+        t34_fill(T34_RCTL, 0xEEu, 64u);
+        t34_fill(T34_RDAT, 0u, 16u);
+        t31_iov1(T34_IOV, (uint32)u_ptr(T34_RDAT), 16u);
+        t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_RCTL), 64u, 0u);
+        (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T34_MSG), 0UL, 0UL);
+        ck_ret(c, 2, "T34 判据14: B recvmsg 收 ww -> 2");
+        ck(memcmp(&g_user[T34_RDAT], "ww", 2u) == 0, "T34 判据14: 数据 ww");
+        ck_u((unsigned long)(u_get32(T34_MSG + T31_MSG_FLAGS) & (uint32)T_MSG_CTRUNC),
+             0UL, "T34 判据14: B 关位后无 MSG_CTRUNC");
+        ck_u(u_get32(T34_RCTL + 0u), 0xEEEEEEEEu,
+             "T34 判据14: B 关位后无 cmsg（旧记录不串到新消息）");
+
+        /* 强断言：recvfrom 真消费了记录——PASSCRED 下连续 6 轮 send+recvfrom
+         * 都成功（若不消费，SCM 队列 4 条满后 sendto 会 -EAGAIN）。 */
+        u_put32(T34_VAL, 1u);
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[1],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    u_ptr(T34_VAL), 4UL);
+        ck_ret(c, 0, "T34 判据14: B 重新置 PASSCRED -> 0");
+        for(i = 0u; i < 6u; i++)
+        {
+            memcpy(&g_user[T34_DAT], "zq", 2u);
+            (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T34_DAT), 2UL, 0UL);
+            ck_ret(c, 2, "T34 判据14: 循环 send 2 字节");
+            t34_fill(T34_RDAT, 0u, 16u);
+            (void)call(c, T_NR_RECVFROM, (unsigned long)fds[1], u_ptr(T34_RDAT), 16UL, 0UL);
+            ck_ret(c, 2, "T34 判据14: 循环 recvfrom 2 字节");
+        }
+    }
+
+    /* ---- 附加边界 A：control=13 非对齐（写 12 字节头 + 1 字节 pid，置 MSG_CTRUNC） ---- */
+    t34_pair(c, T_SOCK_STREAM, fds);
+    {
+        u_put32(T34_VAL, 1u);
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[1],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    u_ptr(T34_VAL), 4UL);
+        ck_ret(c, 0, "T34 边界A: 给 B 设 PASSCRED -> 0");
+
+        memcpy(&g_user[T34_DAT], "QQQ", 3u);
+        (void)call(c, T_NR_SENDTO, (unsigned long)fds[0], u_ptr(T34_DAT), 3UL, 0UL);
+        ck_ret(c, 3, "T34 边界A: A send 3 字节");
+
+        t34_fill(T34_RCTL, 0xEEu, 32u);
+        t34_fill(T34_RDAT, 0u, 16u);
+        t31_iov1(T34_IOV, (uint32)u_ptr(T34_RDAT), 16u);
+        t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_RCTL), 13u, 0u);
+        (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T34_MSG), 0UL, 0UL);
+        ck_ret(c, 3, "T34 边界A: control=13 recvmsg 数据照收 3");
+        ck(memcmp(&g_user[T34_RDAT], "QQQ", 3u) == 0, "T34 边界A: 数据 QQQ");
+        ck_u((unsigned long)(u_get32(T34_MSG + T31_MSG_FLAGS) & (uint32)T_MSG_CTRUNC),
+             (unsigned long)T_MSG_CTRUNC, "T34 边界A: control=13 置 MSG_CTRUNC");
+        ck_u(u_get32(T34_RCTL + 0u), 13u, "T34 边界A: cmsg_len == 13（截断到剩余 controllen）");
+        ck_u(u_get32(T34_RCTL + 4u), (unsigned long)T_SOL_SOCKET, "T34 边界A: level SOL_SOCKET");
+        ck_u(u_get32(T34_RCTL + 8u), (unsigned long)T_SCM_CREDENTIALS, "T34 边界A: type SCM_CREDENTIALS");
+        ck_u(u_get8(T34_RCTL + 12u), (unsigned long)(task & 0xFFu), "T34 边界A: 只写 pid 低 1 字节");
+        ck_u(u_get8(T34_RCTL + 13u), 0xEEu, "T34 边界A: 第 14 字节未写");
+    }
+
+    /* ---- 附加边界 B：STREAM 上 fd-only 记录 + 接收端后置 PASSCRED 的 PEEK ---- */
+    t34_pair(c, T_SOCK_STREAM, fds);
+    {
+        int32 pf[2];
+        int32 nfd;
+
+        (void)call(c, T_NR_PIPE2, u_ptr(T34_PF), 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T34 边界B: 建管道");
+        u_get(T34_PF, pf, 8u);
+
+        t31_cmsg(T34_CTL, 16u, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+        u_put32(T34_CTL + 12u, (uint32)pf[0]);
+        memcpy(&g_user[T34_DAT], "qq", 2u);
+        t31_iov1(T34_IOV, (uint32)u_ptr(T34_DAT), 2u);
+        t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_CTL), 16u, 0u);
+        (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T34_MSG), 0UL, 0UL);
+        ck_ret(c, 2, "T34 边界B: 两端未设 PASSCRED 时 sendmsg 2 字节+SCM_RIGHTS -> 2");
+        (void)call(c, T_NR_CLOSE, (unsigned long)pf[0], 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T34 边界B: 关原读端");
+
+        u_put32(T34_VAL, 1u);
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[1],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    u_ptr(T34_VAL), 4UL);
+        ck_ret(c, 0, "T34 边界B: B 后置 PASSCRED -> 0");
+
+        /* PEEK 读 2 字节盖住 fd-only 记录 -> 记录无凭证，cmsg pid 归 0 */
+        t34_fill(T34_RCTL, 0xEEu, 128u);
+        t34_fill(T34_RDAT, 0u, 16u);
+        t31_iov1(T34_IOV, (uint32)u_ptr(T34_RDAT), 16u);
+        t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_RCTL), 128u, 0u);
+        (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T34_MSG),
+                   (unsigned long)T_MSG_PEEK, 0UL);
+        ck_ret(c, 2, "T34 边界B: PEEK recvmsg -> 2");
+        ck(memcmp(&g_user[T34_RDAT], "qq", 2u) == 0, "T34 边界B: PEEK 数据 qq");
+        ck_u((unsigned long)(u_get32(T34_MSG + T31_MSG_FLAGS) & (uint32)T_MSG_CTRUNC),
+             0UL, "T34 边界B: PEEK 无 MSG_CTRUNC");
+        ck_u(u_get32(T34_RCTL + 0u), 24u, "T34 边界B: PEEK 仍交付 cred cmsg(len=24)");
+        ck_u(u_get32(T34_RCTL + 8u), (unsigned long)T_SCM_CREDENTIALS, "T34 边界B: PEEK type SCM_CREDENTIALS");
+        ck_u(u_get32(T34_RCTL + 12u), 0u, "T34 边界B: 无凭证记录 -> pid 归 0");
+
+        /* 真收：数据 + cred(pid=0) + SCM_RIGHTS(fd) */
+        t34_fill(T34_RCTL, 0xEEu, 128u);
+        t34_fill(T34_RDAT, 0u, 16u);
+        t31_iov1(T34_IOV, (uint32)u_ptr(T34_RDAT), 16u);
+        t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_RCTL), 128u, 0u);
+        (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T34_MSG), 0UL, 0UL);
+        ck_ret(c, 2, "T34 边界B: 再 recvmsg -> 2");
+        ck(memcmp(&g_user[T34_RDAT], "qq", 2u) == 0, "T34 边界B: 再收数据 qq");
+        ck_u(u_get32(T34_RCTL + 0u), 24u, "T34 边界B: cred cmsg_len=24");
+        ck_u(u_get32(T34_RCTL + 12u), 0u, "T34 边界B: cred pid=0");
+        ck_u(u_get32(T34_RCTL + 24u), 16u, "T34 边界B: 第二条 SCM_RIGHTS cmsg_len=16");
+        ck_u(u_get32(T34_RCTL + 32u), (unsigned long)T_SCM_RIGHTS, "T34 边界B: 第二条 type SCM_RIGHTS");
+        nfd = (int32)u_get32(T34_RCTL + 36u);
+        ck(nfd >= 3, "T34 边界B: 拿到新 fd");
+
+        (void)call(c, T_NR_CLOSE, (unsigned long)nfd, 0UL, 0UL, 0UL);
+        (void)call(c, T_NR_CLOSE, (unsigned long)pf[1], 0UL, 0UL, 0UL);
+    }
+
+    /* ---- 附加边界 C：DGRAM 上 fd-only 记录 + PEEK（整条语义 break） ---- */
+    t34_pair(c, T_SOCK_DGRAM, fds);
+    {
+        int32 pf[2];
+        int32 nfd;
+
+        (void)call(c, T_NR_PIPE2, u_ptr(T34_PF), 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T34 边界C: 建管道");
+        u_get(T34_PF, pf, 8u);
+
+        t31_cmsg(T34_CTL, 16u, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+        u_put32(T34_CTL + 12u, (uint32)pf[0]);
+        memcpy(&g_user[T34_DAT], "dd", 2u);
+        t31_iov1(T34_IOV, (uint32)u_ptr(T34_DAT), 2u);
+        t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_CTL), 16u, 0u);
+        (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T34_MSG), 0UL, 0UL);
+        ck_ret(c, 2, "T34 边界C: sendmsg 2 字节+SCM_RIGHTS -> 2");
+        (void)call(c, T_NR_CLOSE, (unsigned long)pf[0], 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T34 边界C: 关原读端");
+
+        u_put32(T34_VAL, 1u);
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[1],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    u_ptr(T34_VAL), 4UL);
+        ck_ret(c, 0, "T34 边界C: B 后置 PASSCRED -> 0");
+
+        t34_fill(T34_RCTL, 0xEEu, 128u);
+        t34_fill(T34_RDAT, 0u, 16u);
+        t31_iov1(T34_IOV, (uint32)u_ptr(T34_RDAT), 16u);
+        t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_RCTL), 128u, 0u);
+        (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T34_MSG),
+                   (unsigned long)T_MSG_PEEK, 0UL);
+        ck_ret(c, 2, "T34 边界C: PEEK recvmsg -> 2");
+        ck(memcmp(&g_user[T34_RDAT], "dd", 2u) == 0, "T34 边界C: PEEK 数据 dd");
+        ck_u((unsigned long)(u_get32(T34_MSG + T31_MSG_FLAGS) & (uint32)T_MSG_CTRUNC),
+             0UL, "T34 边界C: PEEK 无 MSG_CTRUNC");
+        ck_u(u_get32(T34_RCTL + 0u), 24u, "T34 边界C: PEEK 仍交付 cred cmsg(len=24)");
+        ck_u(u_get32(T34_RCTL + 12u), 0u, "T34 边界C: 无凭证记录 -> pid 归 0");
+
+        /* 真收：数据 + cred(pid=0) + SCM_RIGHTS(fd)，报文整条消费 */
+        t34_fill(T34_RCTL, 0xEEu, 128u);
+        t34_fill(T34_RDAT, 0u, 16u);
+        t31_iov1(T34_IOV, (uint32)u_ptr(T34_RDAT), 16u);
+        t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_RCTL), 128u, 0u);
+        (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T34_MSG), 0UL, 0UL);
+        ck_ret(c, 2, "T34 边界C: 再 recvmsg -> 2");
+        ck(memcmp(&g_user[T34_RDAT], "dd", 2u) == 0, "T34 边界C: 再收数据 dd");
+        ck_u(u_get32(T34_RCTL + 0u), 24u, "T34 边界C: cred cmsg_len=24");
+        ck_u(u_get32(T34_RCTL + 12u), 0u, "T34 边界C: cred pid=0");
+        ck_u(u_get32(T34_RCTL + 24u), 16u, "T34 边界C: 第二条 SCM_RIGHTS cmsg_len=16");
+        ck_u(u_get32(T34_RCTL + 32u), (unsigned long)T_SCM_RIGHTS, "T34 边界C: 第二条 type SCM_RIGHTS");
+        nfd = (int32)u_get32(T34_RCTL + 36u);
+        ck(nfd >= 3, "T34 边界C: 拿到新 fd");
+
+        (void)call(c, T_NR_CLOSE, (unsigned long)nfd, 0UL, 0UL, 0UL);
+        (void)call(c, T_NR_CLOSE, (unsigned long)pf[1], 0UL, 0UL, 0UL);
+    }
+
+    /* ---- 附加边界 D：SCM 队列满（4 条）时第 5 次带 fd 的 sendmsg 如实 -EAGAIN ---- */
+    t34_pair(c, T_SOCK_STREAM, fds);
+    {
+        int32 pf[2];
+        uint32 i;
+
+        (void)call(c, T_NR_PIPE2, u_ptr(T34_PF), 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T34 边界D: 建管道");
+        u_get(T34_PF, pf, 8u);
+
+        u_put32(T34_VAL, 1u);
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[1],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_PASSCRED,
+                    u_ptr(T34_VAL), 4UL);
+        ck_ret(c, 0, "T34 边界D: 给 B 设 PASSCRED -> 0");
+
+        for(i = 0u; i < 4u; i++)
+        {
+            t31_cmsg(T34_CTL, 16u, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+            u_put32(T34_CTL + 12u, (uint32)pf[0]);
+            memcpy(&g_user[T34_DAT], "r", 1u);
+            t31_iov1(T34_IOV, (uint32)u_ptr(T34_DAT), 1u);
+            t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_CTL), 16u, 0u);
+            (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T34_MSG), 0UL, 0UL);
+            ck_ret(c, 1, "T34 边界D: 第 1-4 次 sendmsg 1 字节+fd -> 1");
+        }
+
+        /* 第 5 次：SCM 队列已满（LX_SP_SCM_MAX=4）→ 如实 -EAGAIN 并还引用 */
+        t31_cmsg(T34_CTL, 16u, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+        u_put32(T34_CTL + 12u, (uint32)pf[0]);
+        memcpy(&g_user[T34_DAT], "s", 1u);
+        t31_iov1(T34_IOV, (uint32)u_ptr(T34_DAT), 1u);
+        t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_CTL), 16u, 0u);
+        (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T34_MSG), 0UL, 0UL);
+        ck_ret(c, -T_EAGAIN, "T34 边界D: 第 5 次 SCM 队列满 -> -EAGAIN");
+
+        /* 引用已还：正常消费前 4 条（各带 fd 与凭证），再关两端不崩 */
+        (void)call(c, T_NR_CLOSE, (unsigned long)pf[0], 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T34 边界D: 关管道读端");
+        for(i = 0u; i < 4u; i++)
+        {
+            int32 nfd;
+
+            t34_fill(T34_RCTL, 0xEEu, 128u);
+            t34_fill(T34_RDAT, 0u, 16u);
+            t31_iov1(T34_IOV, (uint32)u_ptr(T34_RDAT), 1u);
+            t31_msg(T34_MSG, (uint32)u_ptr(T34_IOV), 1u, (uint32)u_ptr(T34_RCTL), 128u, 0u);
+            (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T34_MSG), 0UL, 0UL);
+            ck_ret(c, 1, "T34 边界D: recvmsg 收到 1 字节");
+            ck_u(u_get8(T34_RDAT), (unsigned long)'r', "T34 边界D: 数据 r");
+            ck_u(u_get32(T34_RCTL + 0u), 24u, "T34 边界D: cred cmsg_len=24");
+            ck_u(u_get32(T34_RCTL + 12u), (unsigned long)task, "T34 边界D: cred pid 当前任务号");
+            ck_u(u_get32(T34_RCTL + 24u), 16u, "T34 边界D: SCM_RIGHTS cmsg_len=16");
+            nfd = (int32)u_get32(T34_RCTL + 36u);
+            ck(nfd >= 3, "T34 边界D: 收到 fd");
+            (void)call(c, T_NR_CLOSE, (unsigned long)nfd, 0UL, 0UL, 0UL);
+        }
+    }
+#endif /* ARKRTOS_USE_LINUX_SOCKET && T_ABI_ILP32 */
+
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 7;
+    g_ms = saved_ms;
+    (void)arkrtos_linux_abi_on_task_exit(7);
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 int main(void)
@@ -28425,6 +29424,7 @@ int main(void)
     t_t31(&c);
     t_t32(&c);
     t_t33(&c);
+    t_t34(&c);
 #endif
     t_compat_t2d(&c);
     t_flock(&c);

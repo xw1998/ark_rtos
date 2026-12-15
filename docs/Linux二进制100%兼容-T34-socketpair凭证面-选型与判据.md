@@ -49,6 +49,9 @@ Linux 上 `net/unix/af_unix.c` 的 `maybe_add_creds()` 在**发送端或接收�
 10. **`setsockopt` 的 `optlen` 判序**：先读 `optlen` 参数（无指针），`optlen < 4` `-EINVAL`；`optval==NULL` 或坏指针 `-EFAULT`；`val != 0` 置位、`val == 0` 清零（Linux `assign_bit` 是赋值不是置位）。不接受的 `level` 仍 `-ENOPROTOOPT`。
 11. **T31/T33 其余边界不动**：显式 `SCM_CREDENTIALS` 校验规则不变（`uid/gid != 0` `-EPERM`、`pid` 非当前且越界 `-ESRCH`、其余非自身 `-EPERM`、`cmsg_len != CMSG_LEN(12)` `-EINVAL`）；`SCM_RIGHTS` 队列/引用计数规则不变；`splice` 丢弃凭证记录（Linux `state.msg == NULL` 也丢弃）不变。
 
+12. **接收端置位但记录无凭证**：记录无凭证（发送时两端都没置位、也没有显式 `SCM_CREDENTIALS`，例如只带 `SCM_RIGHTS`）时，接收端置 `SO_PASSCRED` 仍按 `__scm_recv_common` 交付一条全 0 的 `SCM_CREDENTIALS`（`pid=0, uid=0, gid=0`），不置 `MSG_CTRUNC`；`MSG_PEEK` 同样交付且不消费记录与 fd。
+13. **fork 档测试口径**：`ARKRTOS_USE_LINUX_FORK=1` 档每任务 id 一张 fd 表，SOCKPAIR 按 `lx_obj_kind()` 归为控制对象不跨 fork 继承（沿用 T12/T23 规则）；`SO_PEERCRED` 的创建快照断言在该档改用「新任务号建对记新任务号」，跨任务号不变的快照语义由单进程槽的其它档覆盖。
+
 ### 1.3 起批时的代码位置（便于复核）
 
 - `kernelsrc/src/arkrtos_linux_abi.c`：常量 `LX_SO_TYPE`/`LX_SO_DOMAIN` ~1023/1109（新加 `LX_SO_PASSCRED 16`、`LX_SO_PEERCRED 17`）；`lx_scm_t` ~1575（已有 `has_cred/cred_pid/cred_uid/cred_gid`）、`lx_pipe_t` ~1589、`lx_sp_t` ~1661（新加每端点 `passcred` 位 + `peer_pid` 等字段）；SCM `lx_scm_drop_front` 4532、`lx_scm_push` 4643、`lx_scm_take` 4679；`lx_socketpair` 4759（创建端点处记 peercred 并清 passcred）；`lx_sp_read` 4988 / `lx_sp_write` 5120；`lx_sp_op_local` 5279（`case 4u` setsockopt、`case 5u` getsockopt）；`lx_cmsg_parse_send` 11221、`lx_cmsg_write_rights` 11310、`lx_sp_sendmsg` ~11348、`lx_sp_recvmsg` ~11404；`lx_sockop` 9808（分发）；`arkrtos_linux_abi_reset`（清 `s_sp`）。
