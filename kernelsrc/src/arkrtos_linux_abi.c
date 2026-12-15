@@ -1370,6 +1370,7 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_SI_MESGQ                 (-3)    /* SI_MESGQ：mq_notify 到达通知的来源 */
 #define LX_SI_TKILL                 (-6)    /* SI_TKILL */
 #define LX_SI_POLL_IN               (1)     /* POLL_IN：Linux 的 SIGIO 用 band 当 si_code */
+#define LX_SI_KERNEL                (128)   /* T41：SI_KERNEL，文件租约 break 通知的 si_code */
 #define LX_SI_BAND_IN               (0x41UL)/* POLLIN | POLLRDNORM */
 
 #define LX_SHDR_UC                  (LX_SHDR_SI + LX_SIGINFO_BYTES)
@@ -1512,6 +1513,9 @@ typedef struct
 #define LX_F_OWNER_PGRP             (2u)    /* F_OWNER_PGRP：本层没有进程组 */
 #endif
 #define LX_F_DUPFD_CLOEXEC          (1030u)
+/* T41：文件租约（asm-generic fcntl.h）。两条命令所有档编译，不受 SIGIO 开关限制。 */
+#define LX_F_SETLEASE               (1024u)
+#define LX_F_GETLEASE               (1025u)
 /* T35：memfd 封印（asm-generic fcntl.h）。F_ADD_SEALS/F_GET_SEALS 是 fcntl
  * 的两个 cmd；F_SEAL_* 位与内核 mm/memfd.c 一致，F_ALL_SEALS = 0x3f。 */
 #define LX_F_ADD_SEALS              (1033u)
@@ -3559,6 +3563,8 @@ static void lx_rslk_release_owner(uint32 slot);
 static void lx_rslk_release_path(uint32 slot, const char *path);
 /* flock 的锁表回收（定义在 fcntl 记录锁那一节后面）：进程槽重置时要清掉。 */
 static void lx_flock_release_owner(uint32 slot);
+/* T41：文件租约表的回收（定义在 fcntl 那一节）：进程槽重置时清掉该槽任务名下的租约。 */
+static void lx_lease_release_slot(uint32 slot);
 
 static void lx_proc_zero(uint32 slot)
 {
@@ -3568,6 +3574,7 @@ static void lx_proc_zero(uint32 slot)
      * 消失，否则下一次复用会让新进程"继承"一堆谁也解不开的锁。 */
     lx_rslk_release_owner(slot);
     lx_flock_release_owner(slot);
+    lx_lease_release_slot(slot);
     /* T3：槽被重置时，对象类 fd 的引用要还回去（否则池子会被一次进程退出
      * 漏光，下一次 open 就 -ENFILE）。文件 / 目录 / 管道各有自己的账。 */
     for(i = 0u; i < LX_MAX_FD; i++)
@@ -7706,6 +7713,331 @@ static int32 lx_fcntl_seals(int32 idx, uint32 cmd, unsigned long arg)
     return 0;
 }
 
+/* ---------------------------------------------------------------- T41：文件租约
+ *
+ * F_SETLEASE(1024) / F_GETLEASE(1025)。Linux 里租约是挂在 inode 上的「我马上要
+ * 独占这个文件，谁来打开/截断先通知我」的登记；本层文件身份就是规范路径，所以
+ * 租约表按「路径 + 持有人任务号」记账，一个路径全局至多一条（s_lease[8]，满了
+ * 回 -ENOLCK，不淘汰别人）。打开 / 截断冲突时立即删表项 + 向持有人发
+ * SIGIO(29)（si_code=SI_KERNEL(128)），不做 lease-break-time 阻塞等待（本层
+ * 没有重放等待基础设施，见 T41 判据 §1.2 边界 1）。
+ *
+ * 冲突判定扫全部进程槽的 fd 表（唯一真源），排除本次设租约的这一个 fd 槽：
+ *   * F_WRLCK：同路径存在任何其他打开 fd（哪怕只读） -> -EAGAIN；
+ *   * F_RDLCK：同路径存在写打开（O_RDWR） -> -EAGAIN，多只读打开允许。
+ * 同任务同类型重复设置幂等（不重扫冲突），升级 RDLCK->WRLCK 要过冲突检查，
+ * 降级直接成功；别的任务持租约时本任务 SET/UNLCK 一律 -EAGAIN、GET 回 F_UNLCK。
+ * close 按「任务 + 路径」释放，进程槽重置 / reset 清表。 */
+#define LX_LEASE_MAX                (8u)
+
+typedef struct
+{
+    uint8  used;
+    uint8  type;        /* LX_RDLCK / LX_WRLCK */
+    int32  owner;       /* 持有人任务号（arkrtos_current_task_id） */
+    char   path[LX_PATH_MAX];
+} lx_lease_t;
+
+static lx_lease_t s_lease[LX_LEASE_MAX];
+
+static int32 lx_lease_find(const char *path)
+{
+    uint32 i;
+
+    if((path == 0) || (path[0] == 0))
+    {
+        return -1;
+    }
+    for(i = 0u; i < LX_LEASE_MAX; i++)
+    {
+        if((s_lease[i].used != 0u) &&
+           (lx_rslk_same_path(s_lease[i].path, path) != 0u))
+        {
+            return (int32)i;
+        }
+    }
+    return -1;
+}
+
+static int32 lx_lease_alloc(void)
+{
+    uint32 i;
+
+    for(i = 0u; i < LX_LEASE_MAX; i++)
+    {
+        if(s_lease[i].used == 0u)
+        {
+            return (int32)i;
+        }
+    }
+    return -1;
+}
+
+/* 同路径是否还有别的已打开普通文件 fd（任意进程槽、任意任务），排除本次设
+ * 租约的这一个 fd 槽。wr_only=1 时只算写打开（O_RDWR）。 */
+static uint32 lx_lease_has_other_open(const char *path, uint32 slot, int32 idx,
+                                      uint32 wr_only)
+{
+    uint32 s;
+    uint32 i;
+
+    for(s = 0u; s < (uint32)LX_PROC_MAX; s++)
+    {
+        for(i = 0u; i < LX_MAX_FD; i++)
+        {
+            lx_fd_t *f = &s_proc[s].fd[i];
+
+            if(f->used == 0u)
+            {
+                continue;
+            }
+            if(f->kind != (uint8)LX_FD_FILE)
+            {
+                continue;
+            }
+            if((s == slot) && ((int32)i == idx))
+            {
+                continue;
+            }
+            if(lx_rslk_same_path(f->path, path) == 0u)
+            {
+                continue;
+            }
+            if(wr_only != 0u)
+            {
+                if((lx_ofd_f(f)->fl & (uint16)LX_O_ACCMODE) != (uint16)LX_O_RDWR)
+                {
+                    continue;
+                }
+            }
+            return 1u;
+        }
+    }
+    return 0u;
+}
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+/* 进程槽归哪个任务（FORK 档才有槽->任务映射；未绑定返回 -1）。 */
+static int32 lx_lease_slot_task(uint32 slot)
+{
+    uint32 t;
+
+    if(slot >= (uint32)LX_PROC_MAX)
+    {
+        return -1;
+    }
+    for(t = 1u; t <= (uint32)ARKRTOS_TASK_MAX_NUM; t++)
+    {
+        if(s_proc_of_task[t - 1u] == (uint8)(slot + 1u))
+        {
+            return (int32)t;
+        }
+    }
+    return -1;
+}
+#endif
+
+/* close 释放：本槽所属任务在该路径上的租约（任务 + 路径）。 */
+static void lx_lease_release_path(uint32 slot, const char *path)
+{
+    uint32 i;
+    int32  task;
+
+    if((slot >= (uint32)LX_PROC_MAX) || (path == 0) || (path[0] == 0))
+    {
+        return;
+    }
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    task = lx_lease_slot_task(slot);
+    if(task <= 0)
+    {
+        return;
+    }
+#else
+    (void)slot;
+    task = (int32)arkrtos_current_task_id;
+#endif
+    for(i = 0u; i < LX_LEASE_MAX; i++)
+    {
+        if((s_lease[i].used != 0u) && (s_lease[i].owner == task) &&
+           (lx_rslk_same_path(s_lease[i].path, path) != 0u))
+        {
+            s_lease[i].used = 0u;
+            s_lease[i].path[0] = 0;
+        }
+    }
+}
+
+/* 进程槽被重置：该槽所属任务的租约全部放掉（FORK 档按槽->任务映射；
+ * 非 FORK 档只有槽 0 一份共享状态，直接清表）。 */
+static void lx_lease_release_slot(uint32 slot)
+{
+    uint32 i;
+
+    if(slot >= (uint32)LX_PROC_MAX)
+    {
+        return;
+    }
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    {
+        int32 task = lx_lease_slot_task(slot);
+
+        if(task <= 0)
+        {
+            return;
+        }
+        for(i = 0u; i < LX_LEASE_MAX; i++)
+        {
+            if((s_lease[i].used != 0u) && (s_lease[i].owner == task))
+            {
+                s_lease[i].used = 0u;
+                s_lease[i].path[0] = 0;
+            }
+        }
+    }
+#else
+    (void)slot;
+    for(i = 0u; i < LX_LEASE_MAX; i++)
+    {
+        s_lease[i].used = 0u;
+        s_lease[i].path[0] = 0;
+    }
+#endif
+}
+
+/* 打开 / 截断冲突点：wr=1 表示写访问（任何租约都冲突），wr=0 表示只读打开
+ * （只与写租约冲突）。冲突即删租约并向持有人投递 SIGIO(29)，si_code 与
+ * 真机探测一致为 SI_KERNEL(128)；不阻塞等待。 */
+static void lx_lease_break_path(const char *path, uint32 wr)
+{
+    uint32 i;
+
+    if((path == 0) || (path[0] == 0))
+    {
+        return;
+    }
+    for(i = 0u; i < LX_LEASE_MAX; i++)
+    {
+        if(s_lease[i].used == 0u)
+        {
+            continue;
+        }
+        if(lx_rslk_same_path(s_lease[i].path, path) == 0u)
+        {
+            continue;
+        }
+        if((wr == 0u) && (s_lease[i].type == (uint8)LX_RDLCK))
+        {
+            continue;
+        }
+        {
+            int32 owner = s_lease[i].owner;
+
+            s_lease[i].used = 0u;
+            s_lease[i].path[0] = 0;
+            (void)lx_sig_send(owner, 29u, LX_SI_KERNEL);
+        }
+    }
+}
+
+static int32 lx_fcntl_lease(int32 idx, uint32 cmd, unsigned long arg)
+{
+    const char *path;
+    int32  cur = (int32)arkrtos_current_task_id;
+    int32  li;
+    uint32 type;
+
+    if(cmd == (uint32)LX_F_GETLEASE)
+    {
+        if((idx < 0) || (s_fd[idx].kind != (uint8)LX_FD_FILE))
+        {
+            return (int32)LX_UNLCK;
+        }
+        li = lx_lease_find(s_fd[idx].path);
+        if((li < 0) || (s_lease[li].owner != cur))
+        {
+            return (int32)LX_UNLCK;
+        }
+        return (int32)s_lease[li].type;
+    }
+
+    /* F_SETLEASE：参数只认 LX_RDLCK(0) / LX_WRLCK(1) / LX_UNLCK(2)。 */
+    if(arg > 2ul)
+    {
+        return -LX_EINVAL;
+    }
+    type = (uint32)arg;
+    if((idx < 0) || (s_fd[idx].kind != (uint8)LX_FD_FILE))
+    {
+        return -LX_EINVAL;
+    }
+    path = s_fd[idx].path;
+    li = lx_lease_find(path);
+
+    if(type == (uint32)LX_UNLCK)
+    {
+        if((li >= 0) && (s_lease[li].owner == cur))
+        {
+            s_lease[li].used = 0u;
+            s_lease[li].path[0] = 0;
+            return 0;
+        }
+        /* 无租约或别人持有：-EAGAIN（与真机探测一致，不幂等成功）。 */
+        return -LX_EAGAIN;
+    }
+    if(li >= 0)
+    {
+        if(s_lease[li].owner != cur)
+        {
+            return -LX_EAGAIN;
+        }
+        if(s_lease[li].type == (uint8)type)
+        {
+            return 0;       /* 同任务同类型重复设置幂等，不重扫冲突 */
+        }
+        if(type == (uint32)LX_WRLCK)
+        {
+            if(lx_lease_has_other_open(path, lx_proc_cur(), idx, 0u) != 0u)
+            {
+                return -LX_EAGAIN;
+            }
+        }
+        else
+        {
+            if(lx_lease_has_other_open(path, lx_proc_cur(), idx, 1u) != 0u)
+            {
+                return -LX_EAGAIN;
+            }
+        }
+        s_lease[li].type = (uint8)type;
+        return 0;
+    }
+    if(type == (uint32)LX_WRLCK)
+    {
+        if(lx_lease_has_other_open(path, lx_proc_cur(), idx, 0u) != 0u)
+        {
+            return -LX_EAGAIN;
+        }
+    }
+    else
+    {
+        if(lx_lease_has_other_open(path, lx_proc_cur(), idx, 1u) != 0u)
+        {
+            return -LX_EAGAIN;
+        }
+    }
+    li = lx_lease_alloc();
+    if(li < 0)
+    {
+        return -LX_ENOLCK;
+    }
+    s_lease[li].used  = 1u;
+    s_lease[li].type  = (uint8)type;
+    s_lease[li].owner = cur;
+    lx_copy_str(s_lease[li].path, (uint32)sizeof(s_lease[li].path), path);
+    return 0;
+}
+
 static int32 lx_fcntl(void *p_ctx)
 {
     int32  fd  = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
@@ -7790,6 +8122,9 @@ static int32 lx_fcntl(void *p_ctx)
     case LX_F_ADD_SEALS:
     case LX_F_GET_SEALS:
         return lx_fcntl_seals(idx, cmd, arg);
+    case LX_F_SETLEASE:
+    case LX_F_GETLEASE:
+        return lx_fcntl_lease(idx, cmd, arg);
     default:
         return -LX_EINVAL;
     }
@@ -9152,6 +9487,10 @@ static int32 lx_open_core(char *path, uint32 flags)
         }
     }
 
+    /* T41：文件租约冲突点。写租约与任意 open 冲突，读租约只与写打开（wr=1，
+     * 仅 FILEMAP 档 O_RDWR）冲突；冲突即打破租约并通知持有人，open 继续成功。 */
+    lx_lease_break_path(path, wr);
+
     for(i = 0u; i < LX_MAX_FD; i++)
     {
         if(s_fd[i].used == 0u)
@@ -9320,6 +9659,7 @@ static uint32 lx_fd_release(uint32 slot, uint32 idx)
     if(s_proc[slot].fd[idx].path[0] != 0)
     {
         lx_rslk_release_path(slot, s_proc[slot].fd[idx].path);
+        lx_lease_release_path(slot, s_proc[slot].fd[idx].path);
     }
     s_proc[slot].fd[idx].path[0] = 0;
     s_proc[slot].fd[idx].wr = 0u;
@@ -14464,6 +14804,8 @@ static int32 lx_truncate(void *p_ctx)
     {
         return -LX_ENOENT;
     }
+    /* T41：截断是写访问，任何租约（读/写）都冲突并被打破。 */
+    lx_lease_break_path(path, 1u);
     rc = arkrtos_vfs_app_truncate_path(path, len);
     if(rc < 0)
     {
@@ -14575,6 +14917,9 @@ static int32 lx_ftruncate(void *p_ctx)
     {
         return -LX_EINVAL;          /* 只读打开的 fd 不能截断（POSIX） */
     }
+    /* T41：前置检查（对象类、只读 fd）都过了才打破租约 —— 只读 fd 的
+     * ftruncate 先回 -EINVAL，不触发 break（与真机一致）。 */
+    lx_lease_break_path(s_fd[idx].path, 1u);
     rc = arkrtos_vfs_app_truncate_path(s_fd[idx].path, len);
     if(rc < 0)
     {
@@ -36467,6 +36812,12 @@ void arkrtos_linux_abi_reset(void)
     for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
     {
         s_rslk_wait[i].used = 0u;
+    }
+    /* T41：文件租约表整表清零（进程槽循环已放掉各任务租约，这里兜底）。 */
+    for(i = 0u; i < LX_LEASE_MAX; i++)
+    {
+        s_lease[i].used = 0u;
+        s_lease[i].path[0] = 0;
     }
     /* flock 锁表、等待登记与临时信号屏蔽一起清：这是「内核复位」口径，留着
      * 旧锁会让复位后的第一个进程莫名其妙地拿不到文件。 */

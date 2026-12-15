@@ -480,6 +480,9 @@ int main(void)
 #define T_F_OWNER_PID       (1u)
 #define T_F_OWNER_PGRP      (2u)
 #define T_F_DUPFD_CLOEXEC   (1030u)
+/* T41：fcntl 文件租约（asm-generic）。 */
+#define T_F_SETLEASE        (1024u)
+#define T_F_GETLEASE        (1025u)
 #define T_FD_CLOEXEC        (1u)
 /* ioctl 的四条 cmd（另写一份）。 */
 #define T_FIOCLEX           (0x5451u)
@@ -33067,6 +33070,484 @@ static void t_t39(t_ctx *c)
     arkrtos_current_task_id = 7;
 }
 
+/* 分组 7c：T41 fcntl 文件租约（F_SETLEASE / F_GETLEASE）
+ *
+ * 对应冻结判据 docs/Linux二进制100%兼容-T41-fcntl文件租约-选型与判据.md §2.1：
+ *   1) 路由与参数面：普通文件不再 -EINVAL；arg 白名单；坏 fd -EBADF；
+ *      控制台 / 管道 / 目录 / memfd 非租约对象 -EINVAL、GET 回 F_UNLCK；
+ *   2) 初始态与闭环：RDLCK/WRLCK/UNLCK 升级降级重复解锁；
+ *   3) 设租约冲突：WRLCK 撞任意其他打开，RDLCK 撞写打开、允许多只读，
+ *      升级要重查冲突，坏输入不改原状态；
+ *   4) open 触发 break（写租约任意 open / 读租约只读 open 不打破 / 写打开打破）；
+ *   5) truncate / ftruncate 触发 break 与只读 fd 的前置 -EINVAL 顺序；
+ *   6) 持有权冲突：换任务号模拟他任务持租约；
+ *   7) SIGIO 通知（同任务铺帧 a0=29 era=handler si_code=128；FORK 档跨任务）；
+ *   8) close / reset / 表容量（单进程档 fd 表同为 8 格，第 9 条 open 先撞
+ *      -ENFILE；-ENOLCK 在 FORK 档由第二任务的 fd 表触发）。
+ * 会触发 break 的段都先把 SIGIO(29) 设成 SIG_IGN（除专门验投递的段），
+ * 否则默认动作会结束当前任务。 */
+static void t_t41(t_ctx *c)
+{
+    uint32 fds[2];
+    char   path[64];
+    int32  fd;
+    int32  fd5;
+    int32  fd7;
+    uint32 i;
+
+    /* ---------- 1. 路由与参数面（判据 1/2） ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_mode = 0u;
+    g_vfs_rc = 0;
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t41a.txt", 4096u), 3u,
+         "T41 判据1: open /t41a.txt -> fd 3");
+    (void)fcntl_call(c, 3UL, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_UNLCK, "T41 判据2: 初始 F_GETLEASE 回 F_UNLCK(2)");
+    (void)fcntl_call(c, 3UL, T_F_SETLEASE, (unsigned long)T_RDLCK);
+    ck_ret(c, 0, "T41 判据1: 普通文件 F_SETLEASE(F_RDLCK) -> 0");
+    (void)fcntl_call(c, 3UL, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_RDLCK, "T41 判据3: F_GETLEASE 读回 F_RDLCK(0)");
+    (void)fcntl_call(c, 3UL, T_F_SETLEASE, 3UL);
+    ck_ret(c, -T_EINVAL, "T41 判据1: F_SETLEASE(3) -> -EINVAL");
+    (void)fcntl_call(c, 3UL, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_RDLCK, "T41 判据3: 坏参数不改原租约");
+    (void)fcntl_call(c, 3UL, T_F_SETLEASE, 0xFFFFFFFFUL);
+    ck_ret(c, -T_EINVAL, "T41 判据1: F_SETLEASE(0xFFFFFFFF) -> -EINVAL");
+    (void)fcntl_call(c, 3UL, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_RDLCK, "T41 判据3: 再来一次坏参数仍不改原租约");
+    (void)fcntl_call(c, 99UL, T_F_SETLEASE, 0UL);
+    ck_ret(c, -T_EBADF, "T41 判据1: 坏 fd F_SETLEASE -> -EBADF");
+    (void)fcntl_call(c, 99UL, T_F_GETLEASE, 0UL);
+    ck_ret(c, -T_EBADF, "T41 判据1: 坏 fd F_GETLEASE -> -EBADF");
+    (void)fcntl_call(c, 0UL, T_F_SETLEASE, 0UL);
+    ck_ret(c, -T_EINVAL, "T41 判据1: 控制台 F_SETLEASE -> -EINVAL");
+    (void)fcntl_call(c, 0UL, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_UNLCK, "T41 判据1: 控制台 F_GETLEASE -> F_UNLCK");
+
+    /* 管道 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_mode = 0u;
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T41 判据1: pipe2");
+    u_get(T_DATA_OFF, fds, 8u);
+    (void)fcntl_call(c, (unsigned long)fds[0], T_F_SETLEASE, 0UL);
+    ck_ret(c, -T_EINVAL, "T41 判据1: 管道 F_SETLEASE -> -EINVAL");
+    (void)fcntl_call(c, (unsigned long)fds[0], T_F_GETLEASE, 0UL);
+    ck_ret(c, T_UNLCK, "T41 判据1: 管道 F_GETLEASE -> F_UNLCK");
+
+    /* 目录 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_mode = ARKRTOS_VFS_S_IFDIR;
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t41dir", 4096u), 3u,
+         "T41 判据1: 目录 open -> fd 3");
+    (void)fcntl_call(c, 3UL, T_F_SETLEASE, 0UL);
+    ck_ret(c, -T_EINVAL, "T41 判据1: 目录 F_SETLEASE -> -EINVAL");
+    (void)fcntl_call(c, 3UL, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_UNLCK, "T41 判据1: 目录 F_GETLEASE -> F_UNLCK");
+    g_stat_mode = 0u;
+
+    /* memfd */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_mode = 0u;
+    u_put_str(T_PATH_OFF, "t41m");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 3, "T41 判据1: memfd_create -> fd 3");
+    (void)fcntl_call(c, 3UL, T_F_SETLEASE, 0UL);
+    ck_ret(c, -T_EINVAL, "T41 判据1: memfd 不是租约对象 -> -EINVAL");
+    (void)fcntl_call(c, 3UL, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_UNLCK, "T41 判据1: memfd F_GETLEASE -> F_UNLCK");
+
+    /* ---------- 2. 闭环：设 / 重复 / 升级 / 降级 / 解锁（判据 3） ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_mode = 0u;
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t41b.txt", 4096u), 3u,
+         "T41 判据3: open /t41b.txt -> fd 3");
+    (void)fcntl_call(c, 3UL, T_F_SETLEASE, (unsigned long)T_RDLCK);
+    ck_ret(c, 0, "T41 判据3: SETLEASE(RDLCK) -> 0");
+    (void)fcntl_call(c, 3UL, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_RDLCK, "T41 判据3: GET 回 RDLCK");
+    (void)fcntl_call(c, 3UL, T_F_SETLEASE, (unsigned long)T_RDLCK);
+    ck_ret(c, 0, "T41 判据3: 同类型重复设置幂等回 0");
+    (void)fcntl_call(c, 3UL, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_RDLCK, "T41 判据3: 重复后状态不变");
+    (void)fcntl_call(c, 3UL, T_F_SETLEASE, (unsigned long)T_WRLCK);
+    ck_ret(c, 0, "T41 判据3: RDLCK -> WRLCK 升级回 0");
+    (void)fcntl_call(c, 3UL, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_WRLCK, "T41 判据3: GET 回 WRLCK(1)");
+    (void)fcntl_call(c, 3UL, T_F_SETLEASE, (unsigned long)T_WRLCK);
+    ck_ret(c, 0, "T41 判据3: 同类型重复 WRLCK 回 0");
+    (void)fcntl_call(c, 3UL, T_F_SETLEASE, (unsigned long)T_RDLCK);
+    ck_ret(c, 0, "T41 判据3: WRLCK -> RDLCK 降级回 0");
+    (void)fcntl_call(c, 3UL, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_RDLCK, "T41 判据3: 降级后 GET 回 RDLCK");
+    (void)fcntl_call(c, 3UL, T_F_SETLEASE, (unsigned long)T_UNLCK);
+    ck_ret(c, 0, "T41 判据3: UNLCK 回 0");
+    (void)fcntl_call(c, 3UL, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_UNLCK, "T41 判据3: 解锁后 GET 回 F_UNLCK");
+    (void)fcntl_call(c, 3UL, T_F_SETLEASE, (unsigned long)T_UNLCK);
+    ck_ret(c, -T_EAGAIN, "T41 判据3: 无租约再 UNLCK -> -EAGAIN");
+
+    /* ---------- 3. 设租约时的打开冲突（判据 4） ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_mode = 0u;
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t41c.txt", 4096u), 3u,
+         "T41 判据4: open /t41c.txt -> fd 3");
+    (void)call(c, T_NR_DUP, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 4, "T41 判据4: dup(3) -> fd 4");
+    (void)fcntl_call(c, 3UL, T_F_SETLEASE, (unsigned long)T_WRLCK);
+    ck_ret(c, -T_EAGAIN, "T41 判据4: 有第二只读 fd 时 WRLCK -> -EAGAIN");
+    (void)fcntl_call(c, 3UL, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_UNLCK, "T41 判据4: 被拒后 GET 仍 UNLCK");
+    (void)fcntl_call(c, 3UL, T_F_SETLEASE, (unsigned long)T_RDLCK);
+    ck_ret(c, 0, "T41 判据4: 多只读打开允许 RDLCK");
+    (void)fcntl_call(c, 3UL, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_RDLCK, "T41 判据4: GET 回 RDLCK");
+    (void)fcntl_call(c, 3UL, T_F_SETLEASE, (unsigned long)T_WRLCK);
+    ck_ret(c, -T_EAGAIN, "T41 判据4: 第二只读 fd 在时升级 -> -EAGAIN");
+    (void)fcntl_call(c, 3UL, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_RDLCK, "T41 判据4: 升级被拒后仍是 RDLCK");
+    (void)call(c, T_NR_CLOSE, 4UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T41 判据4: 关闭第二只读 fd 4");
+    (void)fcntl_call(c, 3UL, T_F_SETLEASE, (unsigned long)T_WRLCK);
+    ck_ret(c, 0, "T41 判据4: 关掉第二个 fd 后升级成功");
+    (void)fcntl_call(c, 3UL, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_WRLCK, "T41 判据4: GET 回 WRLCK");
+
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    {
+        int32 fd2;
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_stat_mode = 0u;
+        ck_u((unsigned long)(uint32)open_as(c, 7, "/t41w.txt", 4096u), 3u,
+             "T41 判据4(FILEMAP): 只读 open /t41w.txt -> fd 3");
+        g_stat_rc = 0;
+        g_stat_size = 4096u;
+        u_put_str(T_PATH_OFF, "/t41w.txt");
+        (void)call(c, T_NR_OPENAT, 0UL, u_ptr(T_PATH_OFF),
+                   (unsigned long)T_O_RDWR, 0UL);
+        ck(c->ret_written && ((int32)c->ret >= 4),
+           "T41 判据4(FILEMAP): 同路径 O_RDWR 打开成功");
+        fd2 = (int32)c->ret;
+        (void)fcntl_call(c, 3UL, T_F_SETLEASE, (unsigned long)T_RDLCK);
+        ck_ret(c, -T_EAGAIN, "T41 判据4(FILEMAP): 已有写打开时 RDLCK -> -EAGAIN");
+        (void)fcntl_call(c, 3UL, T_F_GETLEASE, 0UL);
+        ck_ret(c, T_UNLCK, "T41 判据4(FILEMAP): 被拒后 GET 仍 UNLCK");
+        (void)call(c, T_NR_CLOSE, (unsigned long)fd2, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T41 判据4(FILEMAP): 关闭写打开 fd");
+        (void)fcntl_call(c, 3UL, T_F_SETLEASE, (unsigned long)T_RDLCK);
+        ck_ret(c, 0, "T41 判据4(FILEMAP): 无写打开后 RDLCK 成功");
+        (void)fcntl_call(c, 3UL, T_F_GETLEASE, 0UL);
+        ck_ret(c, T_RDLCK, "T41 判据4(FILEMAP): GET 回 RDLCK");
+    }
+#endif
+
+    /* ---------- 4. open 触发 break（判据 5） ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_mode = 0u;
+    ck(sig_install_act(c, 29u, 1UL, 0UL, 0UL) == 0,
+       "T41 判据5: SIGIO 设 SIG_IGN");
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t41d.txt", 4096u), 3u,
+         "T41 判据5: open /t41d.txt -> fd 3");
+    (void)fcntl_call(c, 3UL, T_F_SETLEASE, (unsigned long)T_WRLCK);
+    ck_ret(c, 0, "T41 判据5: 设 WRLCK");
+    fd5 = open_as(c, 7, "/t41d.txt", 4096u);
+    ck(fd5 >= 4, "T41 判据5: 持写租约时同路径 open 仍成功");
+    (void)fcntl_call(c, 3UL, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_UNLCK, "T41 判据5: 写租约被 open 打破（GET 回 2）");
+
+    /* 只读租约 + 只读 open 不打破 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_mode = 0u;
+    ck(sig_install_act(c, 29u, 1UL, 0UL, 0UL) == 0,
+       "T41 判据5: SIGIO 设 SIG_IGN（只读段）");
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t41e.txt", 4096u), 3u,
+         "T41 判据5: open /t41e.txt -> fd 3");
+    (void)fcntl_call(c, 3UL, T_F_SETLEASE, (unsigned long)T_RDLCK);
+    ck_ret(c, 0, "T41 判据5: 设 RDLCK");
+    fd5 = open_as(c, 7, "/t41e.txt", 4096u);
+    ck(fd5 >= 4, "T41 判据5: 持读租约时只读 open 成功");
+    (void)fcntl_call(c, 3UL, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_RDLCK, "T41 判据5: 只读 open 不打破读租约");
+    (void)fcntl_call(c, 3UL, T_F_SETLEASE, (unsigned long)T_UNLCK);
+    ck_ret(c, 0, "T41 判据5: 收尾解锁");
+
+    /* 只读租约 + 写打开 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_mode = 0u;
+    ck(sig_install_act(c, 29u, 1UL, 0UL, 0UL) == 0,
+       "T41 判据5: SIGIO 设 SIG_IGN（写打开段）");
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t41f.txt", 4096u), 3u,
+         "T41 判据5: open /t41f.txt -> fd 3");
+    (void)fcntl_call(c, 3UL, T_F_SETLEASE, (unsigned long)T_RDLCK);
+    ck_ret(c, 0, "T41 判据5: 设 RDLCK");
+    g_stat_rc = 0;
+    g_stat_size = 4096u;
+    u_put_str(T_PATH_OFF, "/t41f.txt");
+    (void)call(c, T_NR_OPENAT, 0UL, u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_RDWR, 0UL);
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    ck(c->ret_written && ((int32)c->ret >= 4),
+       "T41 判据5(FILEMAP): 写打开成功");
+    (void)fcntl_call(c, 3UL, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_UNLCK, "T41 判据5(FILEMAP): 写打开打破读租约");
+    (void)fcntl_call(c, 3UL, T_F_SETLEASE, (unsigned long)T_UNLCK);
+    ck_ret(c, -T_EAGAIN, "T41 判据5(FILEMAP): 已被打破后再解锁 -EAGAIN");
+#else
+    ck_ret(c, -T_EROFS, "T41 判据5: 非 FILEMAP 档 O_RDWR 被 -EROFS 拒绝");
+    (void)fcntl_call(c, 3UL, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_RDLCK, "T41 判据5: 被拒的写打开不打破读租约");
+#endif
+
+    /* ---------- 5. truncate / ftruncate 触发 break（判据 6） ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_mode = 0u;
+    g_vfs_rc = 0;
+    ck(sig_install_act(c, 29u, 1UL, 0UL, 0UL) == 0,
+       "T41 判据6: SIGIO 设 SIG_IGN");
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t41g.txt", 4096u), 3u,
+         "T41 判据6: open /t41g.txt -> fd 3");
+    (void)fcntl_call(c, 3UL, T_F_SETLEASE, (unsigned long)T_RDLCK);
+    ck_ret(c, 0, "T41 判据6: 设 RDLCK");
+    u_put_str(T_PATH_OFF, "/t41g.txt");
+    (void)call(c, T_NR_TRUNCATE, u_ptr(T_PATH_OFF), 10UL, 0UL, 0UL);
+    ck_ret(c, 0, "T41 判据6: truncate 持 RDLCK 成功");
+    (void)fcntl_call(c, 3UL, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_UNLCK, "T41 判据6: truncate 打破 RDLCK");
+    (void)fcntl_call(c, 3UL, T_F_SETLEASE, (unsigned long)T_WRLCK);
+    ck_ret(c, 0, "T41 判据6: 再设 WRLCK");
+    u_put_str(T_PATH_OFF, "/t41g.txt");
+    (void)call(c, T_NR_TRUNCATE, u_ptr(T_PATH_OFF), 10UL, 0UL, 0UL);
+    ck_ret(c, 0, "T41 判据6: truncate 持 WRLCK 成功");
+    (void)fcntl_call(c, 3UL, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_UNLCK, "T41 判据6: truncate 打破 WRLCK");
+    (void)fcntl_call(c, 3UL, T_F_SETLEASE, (unsigned long)T_RDLCK);
+    ck_ret(c, 0, "T41 判据6: 再设 RDLCK");
+    (void)call(c, T_NR_FTRUNCATE, 3UL, 10UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T41 判据6: 只读 fd ftruncate 先回 -EINVAL");
+    (void)fcntl_call(c, 3UL, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_RDLCK, "T41 判据6: 只读 ftruncate 被拒不 break");
+    (void)fcntl_call(c, 3UL, T_F_SETLEASE, (unsigned long)T_UNLCK);
+    ck_ret(c, 0, "T41 判据6: 收尾解锁");
+
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_mode = 0u;
+    g_vfs_rc = 0;
+    ck(sig_install_act(c, 29u, 1UL, 0UL, 0UL) == 0,
+       "T41 判据6(FILEMAP): SIGIO 设 SIG_IGN");
+    g_stat_rc = 0;
+    g_stat_size = 4096u;
+    u_put_str(T_PATH_OFF, "/t41g2.txt");
+    (void)call(c, T_NR_OPENAT, 0UL, u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_RDWR, 0UL);
+    ck_ret(c, 3, "T41 判据6(FILEMAP): O_RDWR open -> fd 3");
+    (void)fcntl_call(c, 3UL, T_F_SETLEASE, (unsigned long)T_WRLCK);
+    ck_ret(c, 0, "T41 判据6(FILEMAP): O_RDWR fd 上设 WRLCK（排除自身）");
+    (void)call(c, T_NR_FTRUNCATE, 3UL, 10UL, 0UL, 0UL);
+    ck_ret(c, 0, "T41 判据6(FILEMAP): 写 fd ftruncate 成功");
+    (void)fcntl_call(c, 3UL, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_UNLCK, "T41 判据6(FILEMAP): ftruncate 打破 WRLCK");
+#endif
+
+    /* ---------- 6. 持有权冲突（判据 7） ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_mode = 0u;
+    fd5 = open_as(c, 5, "/t41h.txt", 4096u);
+    ck(fd5 >= 3, "T41 判据7: 任务 5 open /t41h.txt");
+    (void)fcntl_call(c, (unsigned long)fd5, T_F_SETLEASE,
+                     (unsigned long)T_RDLCK);
+    ck_ret(c, 0, "T41 判据7: 任务 5 设 RDLCK");
+    (void)fcntl_call(c, (unsigned long)fd5, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_RDLCK, "T41 判据7: 任务 5 GET 回 RDLCK");
+    fd7 = open_as(c, 7, "/t41h.txt", 4096u);
+    ck(fd7 >= 3, "T41 判据7: 任务 7 open 同路径（只读不打破）");
+    (void)fcntl_call(c, (unsigned long)fd7, T_F_SETLEASE,
+                     (unsigned long)T_RDLCK);
+    ck_ret(c, -T_EAGAIN, "T41 判据7: 他任务持租约时 SET(RDLCK) -> -EAGAIN");
+    (void)fcntl_call(c, (unsigned long)fd7, T_F_SETLEASE,
+                     (unsigned long)T_WRLCK);
+    ck_ret(c, -T_EAGAIN, "T41 判据7: 他任务持租约时 SET(WRLCK) -> -EAGAIN");
+    (void)fcntl_call(c, (unsigned long)fd7, T_F_SETLEASE,
+                     (unsigned long)T_UNLCK);
+    ck_ret(c, -T_EAGAIN, "T41 判据7: 他任务持租约时 UNLCK -> -EAGAIN");
+    (void)fcntl_call(c, (unsigned long)fd7, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_UNLCK, "T41 判据7: 任务 7 GET 回 F_UNLCK");
+    arkrtos_current_task_id = 5;
+    (void)fcntl_call(c, (unsigned long)fd5, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_RDLCK, "T41 判据7: 任务 5 自己的 GET 仍是 RDLCK");
+    (void)fcntl_call(c, (unsigned long)fd5, T_F_SETLEASE,
+                     (unsigned long)T_UNLCK);
+    ck_ret(c, 0, "T41 判据7: 任务 5 解锁回 0");
+    (void)fcntl_call(c, (unsigned long)fd5, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_UNLCK, "T41 判据7: 解锁后任务 5 GET 回 2");
+    arkrtos_current_task_id = 7;
+    (void)fcntl_call(c, (unsigned long)fd7, T_F_SETLEASE,
+                     (unsigned long)T_RDLCK);
+    ck_ret(c, 0, "T41 判据7: 解锁后任务 7 可设 RDLCK");
+    (void)fcntl_call(c, (unsigned long)fd7, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_RDLCK, "T41 判据7: 任务 7 GET 回 RDLCK");
+    (void)fcntl_call(c, (unsigned long)fd7, T_F_SETLEASE,
+                     (unsigned long)T_UNLCK);
+    ck_ret(c, 0, "T41 判据7: 任务 7 解锁回 0");
+
+    /* ---------- 7. SIGIO 通知（判据 8） ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_mode = 0u;
+    ck(sig_install_flags(c, 29u, T_HANDLER, T_RESTORER, 0UL, T_SA_SIGINFO) == 0,
+       "T41 判据8: 安装 SIGIO(29) 处理函数（SA_SIGINFO）");
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t41i.txt", 4096u), 3u,
+         "T41 判据8: open /t41i.txt -> fd 3");
+    (void)fcntl_call(c, 3UL, T_F_SETLEASE, (unsigned long)T_WRLCK);
+    ck_ret(c, 0, "T41 判据8: 设 WRLCK");
+    g_stat_rc = 0;
+    g_stat_size = 4096u;
+    u_put_str(T_PATH_OFF, "/t41i.txt");
+    (void)call(c, T_NR_OPENAT, 0UL, u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 29, "T41 判据8: break 投递 SIGIO(29)（a0=29）");
+    ck_u(c->reg[T_UREG_ERA], T_HANDLER, "T41 判据8: era 指向 SIGIO handler");
+    ck_u(c->reg[T_UREG_RA], T_RESTORER, "T41 判据8: ra 指向 restorer");
+    ck_u(u_get32(T_FSP_OFF + T_SI_OFF + 0u), 29u, "T41 判据8: si_signo=29");
+    ck_u(u_get32(T_FSP_OFF + T_SI_OFF + 8u), 128u,
+         "T41 判据8: si_code=SI_KERNEL(128)");
+    (void)fcntl_call(c, 3UL, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_UNLCK, "T41 判据8: open 同时打破租约");
+    (void)fcntl_call(c, 4UL, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_UNLCK, "T41 判据5/8: break 后 open 确实拿到 fd 4");
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_mode = 0u;
+    t13_tcb_set(5, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    t13_tcb_set(7, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    ck(sig_install_act(c, 29u, T_HANDLER, T_RESTORER, 0UL) == 0,
+       "T41 判据8/FORK: 任务 7 安装 SIGIO 处理函数");
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t41j.txt", 4096u), 3u,
+         "T41 判据8/FORK: 任务 7 open -> fd 3");
+    (void)fcntl_call(c, 3UL, T_F_SETLEASE, (unsigned long)T_WRLCK);
+    ck_ret(c, 0, "T41 判据8/FORK: 任务 7 设 WRLCK");
+    fd5 = open_as(c, 5, "/t41j.txt", 4096u);
+    ck(fd5 >= 3, "T41 判据8/FORK: 任务 5 open 同路径成功");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 29, "T41 判据8/FORK: 任务 7 下一次系统调用返回时铺 SIGIO 帧");
+    ck_u(c->reg[T_UREG_ERA], T_HANDLER,
+         "T41 判据8/FORK: 任务 7 era 指向 handler");
+    ck_u(c->reg[T_UREG_RA], T_RESTORER,
+         "T41 判据8/FORK: 任务 7 ra 指向 restorer");
+    (void)fcntl_call(c, 3UL, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_UNLCK, "T41 判据5/FORK: 跨任务 open 已打破任务 7 的租约");
+    t13_tcb_set(5, (int32)ARKRTOS_TASK_INVALID, 0, 0u, 0u);
+    t13_tcb_set(7, (int32)ARKRTOS_TASK_INVALID, 0, 0u, 0u);
+#endif
+
+    /* ---------- 8. close 释放 / reset / 表容量（判据 9） ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_mode = 0u;
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t41k.txt", 4096u), 3u,
+         "T41 判据9: open /t41k.txt -> fd 3");
+    (void)fcntl_call(c, 3UL, T_F_SETLEASE, (unsigned long)T_RDLCK);
+    ck_ret(c, 0, "T41 判据9: 设 RDLCK");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T41 判据9: close(3) 回 0");
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t41k.txt", 4096u), 3u,
+         "T41 判据9: 关闭后重开 -> fd 3");
+    (void)fcntl_call(c, 3UL, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_UNLCK, "T41 判据9: close 释放了该路径租约（GET 回 2）");
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_mode = 0u;
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t41l.txt", 4096u), 3u,
+         "T41 判据9: open /t41l.txt -> fd 3");
+    (void)fcntl_call(c, 3UL, T_F_SETLEASE, (unsigned long)T_WRLCK);
+    ck_ret(c, 0, "T41 判据9: 设 WRLCK");
+    arkrtos_linux_abi_reset();
+    ctx_init(c);
+    arkrtos_current_task_id = 7;
+    g_stat_mode = 0u;
+    g_vfs_rc = 0;
+    ck_u((unsigned long)(uint32)open_as(c, 7, "/t41l.txt", 4096u), 3u,
+         "T41 判据9: reset 后重开 -> fd 3");
+    (void)fcntl_call(c, 3UL, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_UNLCK, "T41 判据9: reset 清空租约（GET 回 2）");
+
+    /* 表容量 8：8 条不同路径各设一条成功（fd 3..10 也用满） */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_mode = 0u;
+    for(i = 0u; i < 8u; i++)
+    {
+        snprintf(path, sizeof(path), "/t41p%u.txt", (unsigned int)i);
+        fd = open_as(c, 7, path, 4096u);
+        ck_u((unsigned long)(uint32)fd, (unsigned long)(3u + i),
+             "T41 判据9: 第 i 个不同路径 open 拿到连续 fd");
+        (void)fcntl_call(c, (unsigned long)fd, T_F_SETLEASE,
+                         (unsigned long)T_RDLCK);
+        ck_ret(c, 0, "T41 判据9: 8 条不同路径各设一条租约成功");
+    }
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    {
+        int32 fd5b;
+
+        fd5b = open_as(c, 5, "/t41p8.txt", 4096u);
+        ck(fd5b >= 3, "T41 判据9(FORK): 任务 5 另开第 9 条路径 fd");
+        (void)fcntl_call(c, (unsigned long)fd5b, T_F_SETLEASE,
+                         (unsigned long)T_RDLCK);
+        ck_ret(c, -T_ENOLCK, "T41 判据9/2.2-12: 表满第 9 条 -ENOLCK");
+        (void)fcntl_call(c, (unsigned long)fd5b, T_F_GETLEASE, 0UL);
+        ck_ret(c, T_UNLCK, "T41 判据9(FORK): 被拒后 GET 仍 UNLCK");
+        arkrtos_current_task_id = 7;
+        (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T41 判据9(FORK): 任务 7 关闭 fd3 释放第 1 条");
+        arkrtos_current_task_id = 5;
+        (void)fcntl_call(c, (unsigned long)fd5b, T_F_SETLEASE,
+                         (unsigned long)T_RDLCK);
+        ck_ret(c, 0, "T41 判据9(FORK): 释放一条后第 9 条成功（不泄漏）");
+        (void)fcntl_call(c, (unsigned long)fd5b, T_F_GETLEASE, 0UL);
+        ck_ret(c, T_RDLCK, "T41 判据9(FORK): 第 9 条 GET 回 RDLCK");
+        arkrtos_current_task_id = 7;
+        (void)fcntl_call(c, 4UL, T_F_GETLEASE, 0UL);
+        ck_ret(c, T_RDLCK, "T41 判据9/2.2-12: 原有第 2 条未被淘汰");
+    }
+#else
+    fd = open_as(c, 7, "/t41p8.txt", 4096u);
+    ck_ret(c, -T_ENFILE, "T41 判据9: fd 表先满（8 格）-> 第 9 个 open -ENFILE");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T41 判据9: 关闭 fd3 释放第 1 条租约");
+    fd = open_as(c, 7, "/t41p8.txt", 4096u);
+    ck_u((unsigned long)(uint32)fd, 3u, "T41 判据9: 重开 p8 拿回 fd 3");
+    (void)fcntl_call(c, (unsigned long)fd, T_F_SETLEASE,
+                     (unsigned long)T_RDLCK);
+    ck_ret(c, 0, "T41 判据9: 释放一条后第 9 条成功（不泄漏）");
+    (void)fcntl_call(c, 4UL, T_F_GETLEASE, 0UL);
+    ck_ret(c, T_RDLCK, "T41 判据9: 原有第 2 条仍 RDLCK（未淘汰）");
+    arkrtos_current_task_id = 7;
+#endif
+
+    g_stat_mode = 0u;
+    g_vfs_rc = 0;
+    g_restart_rc = -1;
+    fresh(c);
+    arkrtos_current_task_id = 7;
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 int main(void)
@@ -33142,6 +33623,7 @@ int main(void)
     t_t35(&c);
     t_t38(&c);
     t_t39(&c);
+    t_t41(&c);
 #endif
     t_compat_t2d(&c);
     t_flock(&c);
