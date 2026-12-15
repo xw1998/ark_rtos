@@ -2557,7 +2557,8 @@ static void t_pipe(t_ctx *c)
     (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, 0, "管道 read 长度 0 回 0（不碰指针）");
     (void)call(c, T_NR_READ, (unsigned long)fds[0], 0UL, 5UL, 0UL);
-    ck_ret(c, -T_EFAULT, "管道 read 空指针回 -EFAULT");
+    ck_ret(c, -T_EAGAIN,
+           "管道 read 空指针：空管道先回 -EAGAIN（T47 按 Linux 订正）");
     (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T_STR_OFF), 0UL, 0UL);
     ck_ret(c, 0, "管道 write 长度 0 回 0");
     (void)call(c, T_NR_WRITE, (unsigned long)fds[1], 0UL, 5UL, 0UL);
@@ -22235,8 +22236,8 @@ static void t_t9(t_ctx *c)
     (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
                 u_ptr(T9_EV_OFF), 0UL);
     t64 = u_get64(T9_EV_OFF + 16u);
-    ck_u((unsigned long)t64, (unsigned long)(unsigned int)(-T_ESPIPE),
-         "T9: 管道上的 PREAD = -ESPIPE");
+    ck_u((unsigned long)t64, (unsigned long)(unsigned int)(-T_EAGAIN),
+         "T9: 管道上的 PREAD = 空管道 -EAGAIN（T47 真实现订正）");
 
     /* ---------------- 真文件：PREAD 走 VFS，PWRITE 只读卷 -EROFS ---------- */
     g_read_rc   = 0;
@@ -34875,8 +34876,8 @@ static void t_t45(t_ctx *c)
     (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
                 u_ptr(T9_EV_OFF), 0UL);
     t64 = u_get64(T9_EV_OFF + 16u);
-    ck_u((unsigned long)t64, (unsigned long)(unsigned int)(-T_ESPIPE),
-         "T45 判据2: 管道写端 PWRITE 完成 = -ESPIPE");
+    ck_u((unsigned long)t64, 2UL,
+         "T45 判据2: 管道写端 PWRITE 完成 = 2（T47 真实现订正）");
     t9_iocb(T9_IOCB_OFF, T9_IOCB_PWRITE, (uint32)mfd,
             u_ptr(T9_BUF_OFF), 2ull, 0, 0ull, 0u, 0u);
     ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
@@ -35459,6 +35460,662 @@ static void t_t46(t_ctx *c)
     fresh(c);
 }
 
+/* ================================================================ T47
+ * POSIX AIO 对管道 / eventfd / socketpair 的受限真实现。全部经真实入口
+ * （io_setup/io_submit/io_getevents 与 pipe2/eventfd2/socketpair），
+ * 断言顺序按 WSL 6.18 实测对齐（见 T47 判据 §2）。 */
+#define T47_CTX_OFF    (0x50000u)
+#define T47_ICB_OFF    (0x50040u)
+#define T47_LIST_OFF   (0x50080u)
+#define T47_EV_OFF     (0x500C0u)
+#define T47_BUF_OFF    (0x50100u)
+#define T47_BUF2_OFF   (0x50200u)
+#define T47_IOV_OFF    (0x50300u)
+#define T47_FD_OFF     (0x50400u)
+
+static void t47_iov(uint32 idx, unsigned long base, unsigned long long len)
+{
+    uint32 pair = t9_psz();
+    uint32 off  = T47_IOV_OFF + (idx * 2u * pair);
+
+    if(T_ABI_ILP32 == 1)
+    {
+        u_put32(off, (uint32)base);
+        u_put32(off + 4u, (uint32)len);
+    }
+    else
+    {
+        u_put64(off, (unsigned long long)base);
+        u_put64(off + 8u, len);
+    }
+}
+
+static unsigned long long t47_setup(t_ctx *c)
+{
+    u_put64(T47_CTX_OFF, 0ull);
+    (void)call(c, T_NR_IO_SETUP, 8UL, u_ptr(T47_CTX_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T47: io_setup(8) → 0");
+    return u_get64(T47_CTX_OFF);
+}
+
+static int32 t47_sub(t_ctx *c, unsigned long long ctx, uint32 op, uint32 fd,
+                     unsigned long buf, unsigned long long nb, long long ofs)
+{
+    (void)t9_iocb(T47_ICB_OFF, op, fd, buf, nb, ofs, 0x4711ull, 0u, 0u);
+    return t9_submit(c, ctx, T47_ICB_OFF, 1u);
+}
+
+static unsigned long t47_ev(t_ctx *c, unsigned long long ctx)
+{
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                u_ptr(T47_EV_OFF), 0UL);
+    return (unsigned long)u_get64(T47_EV_OFF + 16u);
+}
+
+static unsigned long t47_neg(int32 e)
+{
+    return (unsigned long)(uint32)(-e);
+}
+
+static void t_t47_pipe_rd(t_ctx *c, unsigned long long ctx)
+{
+    int32  fds[2];
+    int32  r;
+
+    fresh(c);
+    ctx = t47_setup(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T47_FD_OFF), (unsigned long)T_O_NONBLOCK,
+               0UL, 0UL);
+    ck_ret(c, 0, "T47 判据1: 建非阻塞管道");
+    u_get(T47_FD_OFF, fds, 8u);
+
+    r = t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)fds[0], u_ptr(T47_BUF_OFF),
+                16ull, 0);
+    ck_u((unsigned long)(uint32)r, 1UL, "T47 判据1: 空管道 PREAD 提交 1");
+    ck_u(t47_ev(c, ctx), t47_neg(T_EAGAIN), "T47 判据1: 空管道 PREAD = -EAGAIN");
+
+    /* buf=0 空管道：EAGAIN 先于 EFAULT */
+    (void)t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)fds[0], 0ul, 16ull, 0);
+    ck_u(t47_ev(c, ctx), t47_neg(T_EAGAIN),
+         "T47 判据2: 空管道 PREAD buf=0 = -EAGAIN（先于 EFAULT）");
+
+    u_put(T47_BUF2_OFF, "ABCD", 4u);
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T47_BUF2_OFF),
+               4UL, 0UL);
+    ck_ret(c, 4, "T47 判据1: 先往管道写 4 字节");
+
+    /* buf=0 有数据：-EFAULT，数据不被消费 */
+    (void)t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)fds[0], 0ul, 16ull, 0);
+    ck_u(t47_ev(c, ctx), t47_neg(T_EFAULT),
+         "T47 判据2: 有数据 PREAD buf=0 = -EFAULT");
+
+    (void)t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)fds[0], u_ptr(T47_BUF_OFF),
+                  16ull, 0);
+    ck_u(t47_ev(c, ctx), 4UL, "T47 判据1: PREAD 有数据 = 4");
+    ck_u(u_get8(T47_BUF_OFF), (unsigned long)'A', "T47 判据1: 首字节 A");
+    ck_u(u_get8(T47_BUF_OFF + 3u), (unsigned long)'D', "T47 判据1: 末字节 D");
+
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[1], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T47 判据1: 关写端");
+    (void)t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)fds[0], u_ptr(T47_BUF_OFF),
+                  16ull, 0);
+    ck_u(t47_ev(c, ctx), 0UL, "T47 判据1: 管道 PREAD EOF = 0");
+    (void)t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)fds[0], 0ul, 16ull, 0);
+    ck_u(t47_ev(c, ctx), 0UL, "T47 判据2: 管道 PREAD buf=0 EOF = 0");
+    (void)t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)fds[0], u_ptr(T47_BUF_OFF),
+                  0ull, 0);
+    ck_u(t47_ev(c, ctx), 0UL, "T47 判据1: 管道 PREAD n=0 = 0");
+
+    /* off=-1 提交期 -EINVAL；off 溢出提交期 -EINVAL；不压事件 */
+    r = t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)fds[0], u_ptr(T47_BUF_OFF),
+                4ull, -1);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T47 判据5: 管道 PREAD off=-1 提交期 -EINVAL");
+    r = t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)fds[0], u_ptr(T47_BUF_OFF),
+                4ull, 0x7FFFFFFFFFFFFFFFll - 1);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T47 判据5: 管道 PREAD off=LLONG_MAX-1 提交期 -EINVAL");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 0UL, 1UL,
+                u_ptr(T47_EV_OFF), 0UL);
+    ck_ret(c, 0, "T47 判据5: 提交期失败不压事件");
+    r = t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)fds[0], u_ptr(T47_BUF_OFF),
+                4ull, 0x7FFFFFFFFFFFFFFFll - 4);
+    ck_u((unsigned long)(uint32)r, 1UL,
+         "T47 判据5: off=LLONG_MAX-4 n=4 提交成功");
+    ck_u(t47_ev(c, ctx), 0UL, "T47 判据5: off=LLONG_MAX-4 PREAD 完成 0（EOF）");
+
+    /* 访问模式：写端 PREAD / 读端 PWRITE 提交期 -EBADF */
+    fresh(c);
+    ctx = t47_setup(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T47_FD_OFF), (unsigned long)T_O_NONBLOCK,
+               0UL, 0UL);
+    u_get(T47_FD_OFF, fds, 8u);
+    r = t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)fds[1], u_ptr(T47_BUF_OFF),
+                4ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EBADF),
+         "T47 判据5: 管道写端 PREAD 提交期 -EBADF");
+    r = t47_sub(c, ctx, T9_IOCB_PWRITE, (uint32)fds[0], u_ptr(T47_BUF_OFF),
+                4ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EBADF),
+         "T47 判据5: 管道读端 PWRITE 提交期 -EBADF");
+
+    /* PREADV：2+8 段，有 4 字节时读 4 并散布 */
+    fresh(c);
+    ctx = t47_setup(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T47_FD_OFF), (unsigned long)T_O_NONBLOCK,
+               0UL, 0UL);
+    u_get(T47_FD_OFF, fds, 8u);
+    t47_iov(0u, u_ptr(T47_BUF_OFF), 2ull);
+    t47_iov(1u, u_ptr(T47_BUF_OFF + 0x10u), 8ull);
+    (void)t47_sub(c, ctx, T9_IOCB_PREADV, (uint32)fds[0], u_ptr(T47_IOV_OFF),
+                  2ull, 0);
+    ck_u(t47_ev(c, ctx), t47_neg(T_EAGAIN),
+         "T47 判据4: 管道 PREADV 空 = -EAGAIN");
+    u_put(T47_BUF2_OFF, "ABCD", 4u);
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T47_BUF2_OFF),
+               4UL, 0UL);
+    (void)t47_sub(c, ctx, T9_IOCB_PREADV, (uint32)fds[0], u_ptr(T47_IOV_OFF),
+                  2ull, 0);
+    ck_u(t47_ev(c, ctx), 4UL, "T47 判据4: 管道 PREADV 2+8 有 4 字节 = 4");
+    ck_u(u_get8(T47_BUF_OFF), (unsigned long)'A', "T47 判据4: 段 0 首字节 A");
+    ck_u(u_get8(T47_BUF_OFF + 1u), (unsigned long)'B', "T47 判据4: 段 0 末字节 B");
+    ck_u(u_get8(T47_BUF_OFF + 0x10u), (unsigned long)'C', "T47 判据4: 段 1 首字节 C");
+    ck_u(u_get8(T47_BUF_OFF + 0x11u), (unsigned long)'D', "T47 判据4: 段 1 末字节 D");
+}
+
+static void t_t47_pipe_wr(t_ctx *c)
+{
+    unsigned long long ctx;
+    int32  fds[2];
+    int32  r;
+    uint32 i;
+
+    fresh(c);
+    ctx = t47_setup(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T47_FD_OFF), (unsigned long)T_O_NONBLOCK,
+               0UL, 0UL);
+    u_get(T47_FD_OFF, fds, 8u);
+
+    u_put(T47_BUF_OFF, "WXYZ", 4u);
+    r = t47_sub(c, ctx, T9_IOCB_PWRITE, (uint32)fds[1], u_ptr(T47_BUF_OFF),
+                4ull, 0);
+    ck_u((unsigned long)(uint32)r, 1UL, "T47 判据3: 管道 PWRITE 提交 1");
+    ck_u(t47_ev(c, ctx), 4UL, "T47 判据3: 管道 PWRITE 4 字节 = 4");
+    (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T47_BUF2_OFF),
+               16UL, 0UL);
+    ck_ret(c, 4, "T47 判据3: 对端读到 4 字节");
+    ck_u(u_get8(T47_BUF2_OFF), (unsigned long)'W', "T47 判据3: 对端首字节 W");
+
+    /* 写满管道：PWRITE 4 → -EAGAIN */
+    for(i = 0u; i < 256u; i++) { g_user[T47_BUF2_OFF + i] = (uint8)i; }
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T47_BUF2_OFF),
+               256UL, 0UL);
+    ck_ret(c, 256, "T47 判据3: 写满 256 字节管道");
+    (void)t47_sub(c, ctx, T9_IOCB_PWRITE, (uint32)fds[1], u_ptr(T47_BUF_OFF),
+                  4ull, 0);
+    ck_u(t47_ev(c, ctx), t47_neg(T_EAGAIN),
+         "T47 判据3: 满管道 PWRITE = -EAGAIN");
+
+    /* 腾空后 buf=0（读端开着）→ -EFAULT */
+    (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T47_BUF2_OFF),
+               256UL, 0UL);
+    ck_ret(c, 256, "T47 判据3: 读空管道");
+    (void)t47_sub(c, ctx, T9_IOCB_PWRITE, (uint32)fds[1], 0ul, 4ull, 0);
+    ck_u(t47_ev(c, ctx), t47_neg(T_EFAULT),
+         "T47 判据3: 管道 PWRITE buf=0（读端开着）= -EFAULT");
+
+    /* n=0 → 0 */
+    (void)t47_sub(c, ctx, T9_IOCB_PWRITE, (uint32)fds[1], u_ptr(T47_BUF_OFF),
+                  0ull, 0);
+    ck_u(t47_ev(c, ctx), 0UL, "T47 判据3: 管道 PWRITE n=0 = 0");
+
+    /* buf=0 且读端已关 → -EPIPE（peer-closed 先于 buf 判） */
+    fresh(c);
+    ctx = t47_setup(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T47_FD_OFF), (unsigned long)T_O_NONBLOCK,
+               0UL, 0UL);
+    u_get(T47_FD_OFF, fds, 8u);
+    ck(sig_install_act(c, 13u, 1UL, 0UL, 0UL) == 0, "T47 判据3: SIGPIPE=SIG_IGN");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T47 判据3: 关读端");
+    (void)t47_sub(c, ctx, T9_IOCB_PWRITE, (uint32)fds[1], 0ul, 4ull, 0);
+    ck_u(t47_ev(c, ctx), t47_neg(T_EPIPE),
+         "T47 判据3: 读端已关 PWRITE buf=0 = -EPIPE（先于 buf 判）");
+
+    /* 读端关闭 + 真有数据缓冲 → -EPIPE 且投 SIGPIPE（handler 收到 a0=13） */
+    fresh(c);
+    ctx = t47_setup(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T47_FD_OFF), (unsigned long)T_O_NONBLOCK,
+               0UL, 0UL);
+    u_get(T47_FD_OFF, fds, 8u);
+    ck(sig_install_act(c, 13u, T_HANDLER, T_RESTORER, 0UL) == 0,
+       "T47 判据3: 给 SIGPIPE 装 handler");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T47 判据3: 关读端（handler 版）");
+    u_put(T47_BUF_OFF, "QQQQ", 4u);
+    (void)t47_sub(c, ctx, T9_IOCB_PWRITE, (uint32)fds[1], u_ptr(T47_BUF_OFF),
+                  4ull, 0);
+    ck_u(c->reg[T_UREG_ERA], T_HANDLER,
+         "T47 判据3: PWRITE 返回用户态前投递 SIGPIPE（era 指向 handler）");
+    ck_u(c->ret, 13u, "T47 判据3: SIGPIPE 投递 a0 = 13");
+    ck_u(t47_ev(c, ctx), t47_neg(T_EPIPE),
+         "T47 判据3: 读端已关 PWRITE = -EPIPE");
+
+    /* PWRITEV：拼段写 4，读回验证 */
+    fresh(c);
+    ctx = t47_setup(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T47_FD_OFF), (unsigned long)T_O_NONBLOCK,
+               0UL, 0UL);
+    u_get(T47_FD_OFF, fds, 8u);
+    u_put(T47_BUF_OFF, "WX", 2u);
+    u_put(T47_BUF_OFF + 0x10u, "YZ", 2u);
+    t47_iov(0u, u_ptr(T47_BUF_OFF), 2ull);
+    t47_iov(1u, u_ptr(T47_BUF_OFF + 0x10u), 2ull);
+    (void)t47_sub(c, ctx, T9_IOCB_PWRITEV, (uint32)fds[1], u_ptr(T47_IOV_OFF),
+                  2ull, 0);
+    ck_u(t47_ev(c, ctx), 4UL, "T47 判据4: 管道 PWRITEV 2+2 = 4");
+    (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T47_BUF2_OFF),
+               16UL, 0UL);
+    ck_ret(c, 4, "T47 判据4: PWRITEV 后对端读 4 字节");
+    ck_u(u_get8(T47_BUF2_OFF + 2u), (unsigned long)'Y',
+         "T47 判据4: 第 3 字节来自第二段 YZ");
+}
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+static void t_t47_eventfd(t_ctx *c)
+{
+    unsigned long long ctx;
+    int32  efd;
+    int32  r;
+
+    /* 判据6：单段 PREAD 的状态与长度边界 */
+    fresh(c);
+    ctx = t47_setup(c);
+    (void)call(c, T_NR_EVENTFD2, 0UL, (unsigned long)T_EFD_NONBLOCK, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T47 判据6: eventfd2 落 fd");
+    efd = (int32)c->ret;
+
+    r = t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)efd, u_ptr(T47_BUF_OFF),
+                8ull, 0);
+    ck_u((unsigned long)(uint32)r, 1UL, "T47 判据6: eventfd PREAD 提交 1");
+    ck_u(t47_ev(c, ctx), t47_neg(T_EAGAIN), "T47 判据6: eventfd 空 = -EAGAIN");
+
+    (void)t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)efd, 0ul, 8ull, 0);
+    ck_u(t47_ev(c, ctx), t47_neg(T_EAGAIN),
+         "T47 判据6: eventfd 空 buf=0 = -EAGAIN（先于 EFAULT）");
+
+    u_put64(T47_BUF2_OFF, 5ull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efd, u_ptr(T47_BUF2_OFF), 8UL, 0UL);
+    ck_ret(c, 8, "T47 判据6: 往 eventfd 写 5");
+
+    (void)t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)efd, u_ptr(T47_BUF_OFF),
+                  4ull, 0);
+    ck_u(t47_ev(c, ctx), t47_neg(T_EINVAL), "T47 判据6: eventfd PREAD n=4 = -EINVAL");
+    (void)t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)efd, u_ptr(T47_BUF_OFF),
+                  0ull, 0);
+    ck_u(t47_ev(c, ctx), t47_neg(T_EINVAL), "T47 判据6: eventfd PREAD n=0 = -EINVAL");
+
+    /* buf=0 且计数>0：-EFAULT 且计数未被消费 */
+    (void)t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)efd, 0ul, 8ull, 0);
+    ck_u(t47_ev(c, ctx), t47_neg(T_EFAULT),
+         "T47 判据6: eventfd buf=0 计数>0 = -EFAULT");
+
+    u_put64(T47_BUF_OFF, 0ull);
+    (void)t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)efd, u_ptr(T47_BUF_OFF),
+                  8ull, 0);
+    ck_u(t47_ev(c, ctx), 8UL, "T47 判据6: eventfd PREAD n=8 = 8");
+    ck_u((unsigned long)u_get64(T47_BUF_OFF), 5UL,
+         "T47 判据6: 失败未消费计数，读回 5");
+
+    /* off 被忽略；n=16 也只取 8 字节 */
+    u_put64(T47_BUF2_OFF, 7ull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efd, u_ptr(T47_BUF2_OFF), 8UL, 0UL);
+    u_put64(T47_BUF_OFF, 0ull);
+    (void)t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)efd, u_ptr(T47_BUF_OFF),
+                  16ull, 8);
+    ck_u(t47_ev(c, ctx), 8UL, "T47 判据6: eventfd PREAD n=16 off=8 = 8");
+    ck_u((unsigned long)u_get64(T47_BUF_OFF), 7UL, "T47 判据6: 读回 7");
+
+    /* off=-1 提交期 -EINVAL */
+    r = t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)efd, u_ptr(T47_BUF_OFF),
+                8ull, -1);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T47 判据6: eventfd PREAD off=-1 提交期 -EINVAL");
+
+    /* 判据7：PREADV */
+    u_put64(T47_BUF2_OFF, 0x5566778811223344ull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efd, u_ptr(T47_BUF2_OFF), 8UL, 0UL);
+    u_put32(T47_BUF_OFF, 0u);
+    u_put32(T47_BUF_OFF + 0x10u, 0u);
+    t47_iov(0u, u_ptr(T47_BUF_OFF), 4ull);
+    t47_iov(1u, u_ptr(T47_BUF_OFF + 0x10u), 4ull);
+    (void)t47_sub(c, ctx, T9_IOCB_PREADV, (uint32)efd, u_ptr(T47_IOV_OFF),
+                  2ull, 0);
+    ck_u(t47_ev(c, ctx), 8UL, "T47 判据7: eventfd PREADV 2x4 = 8");
+    ck_u((unsigned long)u_get32(T47_BUF_OFF), 0x11223344UL,
+         "T47 判据7: 前 4 字节落段 0");
+    ck_u((unsigned long)u_get32(T47_BUF_OFF + 0x10u), 0x55667788UL,
+         "T47 判据7: 后 4 字节落段 1");
+
+    (void)t47_sub(c, ctx, T9_IOCB_PREADV, (uint32)efd, u_ptr(T47_IOV_OFF),
+                  2ull, 0);
+    ck_u(t47_ev(c, ctx), t47_neg(T_EAGAIN),
+         "T47 判据7: eventfd 空 PREADV = -EAGAIN");
+
+    /* 总长 4 / 0 -> -EINVAL */
+    t47_iov(0u, u_ptr(T47_BUF_OFF), 4ull);
+    t47_iov(1u, u_ptr(T47_BUF_OFF + 0x10u), 0ull);
+    (void)t47_sub(c, ctx, T9_IOCB_PREADV, (uint32)efd, u_ptr(T47_IOV_OFF),
+                  2ull, 0);
+    ck_u(t47_ev(c, ctx), t47_neg(T_EINVAL),
+         "T47 判据7: eventfd PREADV 总长 4 = -EINVAL");
+    t47_iov(0u, u_ptr(T47_BUF_OFF), 0ull);
+    (void)t47_sub(c, ctx, T9_IOCB_PREADV, (uint32)efd, u_ptr(T47_IOV_OFF),
+                  1ull, 0);
+    ck_u(t47_ev(c, ctx), t47_neg(T_EINVAL),
+         "T47 判据7: eventfd PREADV 总长 0 = -EINVAL");
+
+    /* 1x8 */
+    u_put64(T47_BUF2_OFF, 9ull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efd, u_ptr(T47_BUF2_OFF), 8UL, 0UL);
+    u_put64(T47_BUF_OFF, 0ull);
+    t47_iov(0u, u_ptr(T47_BUF_OFF), 8ull);
+    (void)t47_sub(c, ctx, T9_IOCB_PREADV, (uint32)efd, u_ptr(T47_IOV_OFF),
+                  1ull, 0);
+    ck_u(t47_ev(c, ctx), 8UL, "T47 判据7: eventfd PREADV 1x8 = 8");
+    ck_u((unsigned long)u_get64(T47_BUF_OFF), 9UL, "T47 判据7: 读回 9");
+
+    /* 2x8：只写前 8，第二段不碰 */
+    u_put64(T47_BUF2_OFF, 10ull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efd, u_ptr(T47_BUF2_OFF), 8UL, 0UL);
+    u_put64(T47_BUF_OFF, 0ull);
+    u_put64(T47_BUF_OFF + 0x40u, 0xDEADBEEFull);
+    t47_iov(0u, u_ptr(T47_BUF_OFF), 8ull);
+    t47_iov(1u, u_ptr(T47_BUF_OFF + 0x40u), 8ull);
+    (void)t47_sub(c, ctx, T9_IOCB_PREADV, (uint32)efd, u_ptr(T47_IOV_OFF),
+                  2ull, 0);
+    ck_u(t47_ev(c, ctx), 8UL, "T47 判据7: eventfd PREADV 2x8 = 8");
+    ck_u((unsigned long)u_get64(T47_BUF_OFF), 10UL, "T47 判据7: 第一段读回 10");
+    ck_u((unsigned long)u_get64(T47_BUF_OFF + 0x40u), 0xDEADBEEFUL,
+         "T47 判据7: 第二段未被写");
+
+    /* 8+bad：第二段 NULL，不碰第二段仍回 8 */
+    u_put64(T47_BUF2_OFF, 6ull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efd, u_ptr(T47_BUF2_OFF), 8UL, 0UL);
+    u_put64(T47_BUF_OFF, 0ull);
+    t47_iov(0u, u_ptr(T47_BUF_OFF), 8ull);
+    t47_iov(1u, 0ul, 8ull);
+    (void)t47_sub(c, ctx, T9_IOCB_PREADV, (uint32)efd, u_ptr(T47_IOV_OFF),
+                  2ull, 0);
+    ck_u(t47_ev(c, ctx), 8UL, "T47 判据7: eventfd PREADV 8+bad = 8");
+    ck_u((unsigned long)u_get64(T47_BUF_OFF), 6UL, "T47 判据7: 读回 6");
+
+    /* bad only：-EFAULT 且计数未被消费 */
+    u_put64(T47_BUF2_OFF, 6ull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efd, u_ptr(T47_BUF2_OFF), 8UL, 0UL);
+    t47_iov(0u, 0ul, 8ull);
+    (void)t47_sub(c, ctx, T9_IOCB_PREADV, (uint32)efd, u_ptr(T47_IOV_OFF),
+                  1ull, 0);
+    ck_u(t47_ev(c, ctx), t47_neg(T_EFAULT),
+         "T47 判据7: eventfd PREADV bad only = -EFAULT");
+    u_put64(T47_BUF_OFF, 0ull);
+    (void)t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)efd, u_ptr(T47_BUF_OFF),
+                  8ull, 0);
+    ck_u(t47_ev(c, ctx), 8UL, "T47 判据7: bad only 后计数仍在（读 8）");
+    ck_u((unsigned long)u_get64(T47_BUF_OFF), 6UL, "T47 判据7: 计数仍为 6");
+
+    /* 判据8：PWRITE / PWRITEV 提交期 -EINVAL；坏 fildes 先 -EBADF */
+    u_put64(T47_BUF2_OFF, 1ull);
+    t47_iov(0u, u_ptr(T47_BUF2_OFF), 8ull);
+    r = t47_sub(c, ctx, T9_IOCB_PWRITE, (uint32)efd, u_ptr(T47_BUF2_OFF),
+                8ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T47 判据8: eventfd PWRITE 提交期 -EINVAL");
+    r = t47_sub(c, ctx, T9_IOCB_PWRITEV, (uint32)efd, u_ptr(T47_IOV_OFF),
+                1ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T47 判据8: eventfd PWRITEV 提交期 -EINVAL");
+    r = t47_sub(c, ctx, T9_IOCB_PWRITE, 999u, u_ptr(T47_BUF2_OFF), 8ull, 0);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EBADF),
+         "T47 判据8: 坏 fildes 提交期 -EBADF（先于对象判）");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 0UL, 1UL,
+                u_ptr(T47_EV_OFF), 0UL);
+    ck_ret(c, 0, "T47 判据8: 提交期失败不压事件");
+}
+#endif /* ARKRTOS_USE_LINUX_SELECT */
+
+static void t_t47_sock_stream(t_ctx *c)
+{
+    unsigned long long ctx;
+    int32  fds[2];
+    int32  r;
+
+    fresh(c);
+    ctx = t47_setup(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)(T_SOCK_STREAM | T_SOCK_NONBLOCK), 0UL,
+               u_ptr(T47_FD_OFF));
+    ck_ret(c, 0, "T47 判据9: socketpair STREAM NONBLOCK");
+    u_get(T47_FD_OFF, fds, 8u);
+
+    r = t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)fds[1], u_ptr(T47_BUF_OFF),
+                8ull, 0);
+    ck_u((unsigned long)(uint32)r, 1UL, "T47 判据9: STREAM PREAD 提交 1");
+    ck_u(t47_ev(c, ctx), t47_neg(T_EAGAIN), "T47 判据9: STREAM 空 PREAD = -EAGAIN");
+    (void)t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)fds[1], 0ul, 8ull, 0);
+    ck_u(t47_ev(c, ctx), t47_neg(T_EAGAIN),
+         "T47 判据9: STREAM 空 buf=0 = -EAGAIN");
+
+    u_put(T47_BUF2_OFF, "ABCD", 4u);
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T47_BUF2_OFF), 4UL, 0UL);
+    ck_ret(c, 4, "T47 判据9: STREAM 写 4");
+    (void)t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)fds[1], 0ul, 8ull, 0);
+    ck_u(t47_ev(c, ctx), t47_neg(T_EFAULT),
+         "T47 判据9: STREAM 有数据 buf=0 = -EFAULT");
+    (void)t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)fds[1], u_ptr(T47_BUF_OFF),
+                  8ull, 0);
+    ck_u(t47_ev(c, ctx), 4UL, "T47 判据9: STREAM PREAD = 4");
+    ck_u(u_get8(T47_BUF_OFF), (unsigned long)'A', "T47 判据9: 首字节 A");
+
+    /* PREADV 2+8 有 5 字节 → 5 */
+    u_put(T47_BUF2_OFF, "HELLO", 5u);
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T47_BUF2_OFF), 5UL, 0UL);
+    t47_iov(0u, u_ptr(T47_BUF_OFF), 2ull);
+    t47_iov(1u, u_ptr(T47_BUF_OFF + 0x10u), 8ull);
+    (void)t47_sub(c, ctx, T9_IOCB_PREADV, (uint32)fds[1], u_ptr(T47_IOV_OFF),
+                  2ull, 0);
+    ck_u(t47_ev(c, ctx), 5UL, "T47 判据9: STREAM PREADV 2+8 = 5");
+    ck_u(u_get8(T47_BUF_OFF), (unsigned long)'H', "T47 判据9: PREADV 段 0 H");
+    ck_u(u_get8(T47_BUF_OFF + 0x12u), (unsigned long)'O', "T47 判据9: PREADV 段 1 末 O");
+
+    /* PWRITE 4 */
+    u_put(T47_BUF_OFF, "WXYZ", 4u);
+    (void)t47_sub(c, ctx, T9_IOCB_PWRITE, (uint32)fds[0], u_ptr(T47_BUF_OFF),
+                  4ull, 0);
+    ck_u(t47_ev(c, ctx), 4UL, "T47 判据9: STREAM PWRITE = 4");
+    (void)call(c, T_NR_READ, (unsigned long)fds[1], u_ptr(T47_BUF2_OFF), 16UL, 0UL);
+    ck_ret(c, 4, "T47 判据9: 对端读 4");
+    ck_u(u_get8(T47_BUF2_OFF), (unsigned long)'W', "T47 判据9: 对端首字节 W");
+
+    /* n=0 → 0 */
+    (void)t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)fds[1], u_ptr(T47_BUF_OFF),
+                  0ull, 0);
+    ck_u(t47_ev(c, ctx), 0UL, "T47 判据9: STREAM PREAD n=0 = 0");
+    (void)t47_sub(c, ctx, T9_IOCB_PWRITE, (uint32)fds[0], u_ptr(T47_BUF_OFF),
+                  0ull, 0);
+    ck_u(t47_ev(c, ctx), 0UL, "T47 判据9: STREAM PWRITE n=0 = 0");
+
+    /* off=-1 提交期 -EINVAL */
+    r = t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)fds[1], u_ptr(T47_BUF_OFF),
+                4ull, -1);
+    ck_u((unsigned long)(uint32)r, t47_neg(T_EINVAL),
+         "T47 判据9: STREAM PREAD off=-1 提交期 -EINVAL");
+
+    /* 对端关闭：PREAD EOF 0（含 buf=0）；PWRITE -EPIPE + SIGPIPE */
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T47 判据9: 关 fds[0]");
+    (void)t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)fds[1], u_ptr(T47_BUF_OFF),
+                  8ull, 0);
+    ck_u(t47_ev(c, ctx), 0UL, "T47 判据9: STREAM PREAD peer closed = 0");
+    (void)t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)fds[1], 0ul, 8ull, 0);
+    ck_u(t47_ev(c, ctx), 0UL, "T47 判据9: STREAM PREAD buf=0 peer closed = 0");
+
+    ck(sig_install_act(c, 13u, T_HANDLER, T_RESTORER, 0UL) == 0,
+       "T47 判据9: 给 SIGPIPE 装 handler");
+    (void)t47_sub(c, ctx, T9_IOCB_PWRITE, (uint32)fds[1], u_ptr(T47_BUF_OFF),
+                  4ull, 0);
+    ck_u(c->reg[T_UREG_ERA], T_HANDLER,
+         "T47 判据9: STREAM peer closed PWRITE 投 SIGPIPE");
+    ck_u(c->ret, 13u, "T47 判据9: SIGPIPE 投递 a0 = 13");
+    ck_u(t47_ev(c, ctx), t47_neg(T_EPIPE),
+         "T47 判据9: STREAM peer closed PWRITE = -EPIPE");
+}
+
+static void t_t47_sock_dgram(t_ctx *c)
+{
+    unsigned long long ctx;
+    int32  fds[2];
+    int32  r;
+
+    fresh(c);
+    ctx = t47_setup(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)(T_SOCK_DGRAM | T_SOCK_NONBLOCK), 0UL,
+               u_ptr(T47_FD_OFF));
+    ck_ret(c, 0, "T47 判据10: socketpair DGRAM NONBLOCK");
+    u_get(T47_FD_OFF, fds, 8u);
+
+    (void)t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)fds[1], u_ptr(T47_BUF_OFF),
+                  8ull, 0);
+    ck_u(t47_ev(c, ctx), t47_neg(T_EAGAIN), "T47 判据10: DGRAM 空 PREAD = -EAGAIN");
+
+    u_put(T47_BUF_OFF, "HELLO", 5u);
+    (void)t47_sub(c, ctx, T9_IOCB_PWRITE, (uint32)fds[0], u_ptr(T47_BUF_OFF),
+                  5ull, 0);
+    ck_u(t47_ev(c, ctx), 5UL, "T47 判据10: DGRAM PWRITE 5 = 5");
+    (void)t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)fds[1], u_ptr(T47_BUF2_OFF),
+                  8ull, 0);
+    ck_u(t47_ev(c, ctx), 5UL, "T47 判据10: DGRAM PREAD 8 读 5");
+    ck_u(u_get8(T47_BUF2_OFF + 4u), (unsigned long)'O', "T47 判据10: 末字节 O");
+
+    /* want=3 读 5 字节报文：截断但整条消费，再读 -EAGAIN */
+    (void)t47_sub(c, ctx, T9_IOCB_PWRITE, (uint32)fds[0], u_ptr(T47_BUF_OFF),
+                  5ull, 0);
+    ck_u(t47_ev(c, ctx), 5UL, "T47 判据10: DGRAM 再写 5");
+    (void)t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)fds[1], u_ptr(T47_BUF2_OFF),
+                  3ull, 0);
+    ck_u(t47_ev(c, ctx), 3UL, "T47 判据10: DGRAM PREAD want=3 = 3（截断）");
+    (void)t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)fds[1], u_ptr(T47_BUF2_OFF),
+                  8ull, 0);
+    ck_u(t47_ev(c, ctx), t47_neg(T_EAGAIN),
+         "T47 判据10: 截断后整条已消费，再读 -EAGAIN");
+
+    /* PREADV 2+8 有 5 字节：整条读、按 iovec 散布 5，报文被消费 */
+    (void)t47_sub(c, ctx, T9_IOCB_PWRITE, (uint32)fds[0], u_ptr(T47_BUF_OFF),
+                  5ull, 0);
+    ck_u(t47_ev(c, ctx), 5UL, "T47 判据10: DGRAM 写 5（向量读前）");
+    t47_iov(0u, u_ptr(T47_BUF2_OFF), 2ull);
+    t47_iov(1u, u_ptr(T47_BUF2_OFF + 0x10u), 8ull);
+    (void)t47_sub(c, ctx, T9_IOCB_PREADV, (uint32)fds[1], u_ptr(T47_IOV_OFF),
+                  2ull, 0);
+    ck_u(t47_ev(c, ctx), 5UL, "T47 判据10: DGRAM PREADV 2+8 = 5");
+    ck_u(u_get8(T47_BUF2_OFF), (unsigned long)'H', "T47 判据10: PREADV 段 0 H");
+    ck_u(u_get8(T47_BUF2_OFF + 1u), (unsigned long)'E', "T47 判据10: PREADV 段 0 E");
+    ck_u(u_get8(T47_BUF2_OFF + 0x10u), (unsigned long)'L', "T47 判据10: PREADV 段 1 L");
+    ck_u(u_get8(T47_BUF2_OFF + 0x12u), (unsigned long)'O', "T47 判据10: PREADV 段 1 O");
+    (void)t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)fds[1], u_ptr(T47_BUF2_OFF),
+                  8ull, 0);
+    ck_u(t47_ev(c, ctx), t47_neg(T_EAGAIN),
+         "T47 判据10: PREADV 后报文已消费");
+
+    /* PWRITEV：2+3 拼成一条 5 字节报文；超 256 → -EMSGSIZE */
+    u_put(T47_BUF_OFF, "HE", 2u);
+    u_put(T47_BUF_OFF + 0x10u, "LLO", 3u);
+    t47_iov(0u, u_ptr(T47_BUF_OFF), 2ull);
+    t47_iov(1u, u_ptr(T47_BUF_OFF + 0x10u), 3ull);
+    (void)t47_sub(c, ctx, T9_IOCB_PWRITEV, (uint32)fds[0], u_ptr(T47_IOV_OFF),
+                  2ull, 0);
+    ck_u(t47_ev(c, ctx), 5UL, "T47 判据10: DGRAM PWRITEV 2+3 = 5");
+    (void)t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)fds[1], u_ptr(T47_BUF2_OFF),
+                  8ull, 0);
+    ck_u(t47_ev(c, ctx), 5UL, "T47 判据10: PWRITEV 后读回 5");
+    ck_u(u_get8(T47_BUF2_OFF), (unsigned long)'H', "T47 判据10: PWRITEV 首字节 H");
+
+    t47_iov(0u, u_ptr(T47_BUF_OFF), 300ull);
+    (void)t47_sub(c, ctx, T9_IOCB_PWRITEV, (uint32)fds[0], u_ptr(T47_IOV_OFF),
+                  1ull, 0);
+    ck_u(t47_ev(c, ctx), t47_neg(T_EMSGSIZE),
+         "T47 判据10: DGRAM PWRITEV 超 256 = -EMSGSIZE");
+
+    /* peer closed：PWRITE -ECONNREFUSED（无 SIGPIPE）；PREAD 本内核 -ECONNREFUSED */
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[1], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T47 判据10: 关 DGRAM 对端");
+    u_put(T47_BUF_OFF, "ab", 2u);
+    (void)t47_sub(c, ctx, T9_IOCB_PWRITE, (uint32)fds[0], u_ptr(T47_BUF_OFF),
+                  2ull, 0);
+    ck_u(t47_ev(c, ctx), t47_neg(T_ECONNREFUSED),
+         "T47 判据10: DGRAM peer closed PWRITE = -ECONNREFUSED");
+    r = t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)fds[0], u_ptr(T47_BUF_OFF),
+                8ull, 0);
+    ck_u((unsigned long)(uint32)r, 1UL, "T47 判据10: DGRAM peer closed PREAD 提交 1");
+    ck_u(t47_ev(c, ctx), t47_neg(T_ECONNREFUSED),
+         "T47 判据10: DGRAM peer closed PREAD = -ECONNREFUSED（本内核既有语义，Linux 为 -EAGAIN）");
+}
+
+static void t_t47_sock_seqpacket(t_ctx *c)
+{
+    unsigned long long ctx;
+    int32  fds[2];
+
+    fresh(c);
+    ctx = t47_setup(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)(T_SOCK_SEQPACKET | T_SOCK_NONBLOCK), 0UL,
+               u_ptr(T47_FD_OFF));
+    ck_ret(c, 0, "T47 判据11: socketpair SEQPACKET NONBLOCK");
+    u_get(T47_FD_OFF, fds, 8u);
+
+    (void)t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)fds[1], u_ptr(T47_BUF_OFF),
+                  8ull, 0);
+    ck_u(t47_ev(c, ctx), t47_neg(T_EAGAIN),
+         "T47 判据11: SEQPACKET 空 PREAD = -EAGAIN");
+
+    u_put(T47_BUF_OFF, "HELLO", 5u);
+    (void)t47_sub(c, ctx, T9_IOCB_PWRITE, (uint32)fds[0], u_ptr(T47_BUF_OFF),
+                  5ull, 0);
+    ck_u(t47_ev(c, ctx), 5UL, "T47 判据11: SEQPACKET PWRITE 5 = 5");
+    (void)t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)fds[1], u_ptr(T47_BUF2_OFF),
+                  3ull, 0);
+    ck_u(t47_ev(c, ctx), 3UL, "T47 判据11: SEQPACKET PREAD want=3 = 3");
+
+    /* peer closed：PREAD 0；PWRITE -EPIPE + SIGPIPE */
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T47 判据11: 关 SEQPACKET 对端");
+    (void)t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)fds[1], u_ptr(T47_BUF_OFF),
+                  8ull, 0);
+    ck_u(t47_ev(c, ctx), 0UL, "T47 判据11: SEQPACKET peer closed PREAD = 0");
+    ck(sig_install_act(c, 13u, 1UL, 0UL, 0UL) == 0,
+       "T47 判据11: SIGPIPE=SIG_IGN");
+    u_put(T47_BUF_OFF, "xx", 2u);
+    (void)t47_sub(c, ctx, T9_IOCB_PWRITE, (uint32)fds[1], u_ptr(T47_BUF_OFF),
+                  2ull, 0);
+    ck_u(t47_ev(c, ctx), t47_neg(T_EPIPE),
+         "T47 判据11: SEQPACKET peer closed PWRITE = -EPIPE");
+}
+
+static void t_t47(t_ctx *c)
+{
+    t_t47_pipe_rd(c, 0ull);
+    t_t47_pipe_wr(c);
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    t_t47_eventfd(c);
+#endif
+    t_t47_sock_stream(c);
+    t_t47_sock_dgram(c);
+    t_t47_sock_seqpacket(c);
+    fresh(c);
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 int main(void)
@@ -35540,6 +36197,7 @@ int main(void)
     t_t44(&c);
     t_t45(&c);
     t_t46(&c);
+    t_t47(&c);
 #endif
     t_compat_t2d(&c);
     t_flock(&c);

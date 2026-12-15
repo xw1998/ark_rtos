@@ -1875,9 +1875,9 @@ static void lx_sp_end_add(uint8 sp, uint8 dir);
 static void lx_sp_end_drop(uint8 sp, uint8 dir);
 static void lx_scm_flush_pipe(int32 pi);   /* T31：释放管道前把排队的 SCM 引用还掉 */
 static int32 lx_pipe_read_pi(void *p_ctx, int32 idx, int32 pi,
-                             unsigned long ua, uint32 want);
+                             unsigned long ua, uint32 want, int32 nb_only);
 static int32 lx_pipe_write_pi(void *p_ctx, int32 idx, int32 pi,
-                              unsigned long ua, uint32 want);
+                              unsigned long ua, uint32 want, int32 nb_only);
 /* 每个任务那一处管道等待（按任务号索引）。任务号会被复用：退出路径上要
  * 清掉，否则新任务第一次碰管道就走了「重放」分支。 */
 static lx_pipe_wait_t s_pipe_wait[ARKRTOS_TASK_MAX_NUM];
@@ -3017,7 +3017,8 @@ static int32 lx_memfd_write_at(int32 idx, unsigned long ua, uint32 want,
  * 读：计数为 0 时阻塞（按时间片重放，与管道/pselect 同一条约定）；否则
  * 一次取走整份计数（EFD_SEMAPHORE 时取 1）。写：把 8 字节加进计数，
  * 溢出按 Linux 的口径 EAGAIN（非阻塞）/ 阻塞到能加进去为止。 */
-static int32 lx_evfd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
+static int32 lx_evfd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want,
+                          int32 nb_only)
 {
     uint8 oi = s_fd[idx].pipe;
 
@@ -3029,16 +3030,18 @@ static int32 lx_evfd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
     {
         return -LX_EINVAL;
     }
-    if(ua == 0u)
-    {
-        return -LX_EFAULT;
-    }
+    /* T47：ua==0 不在这里早判——空计数先回 -EAGAIN、计数>0 才 -EFAULT
+     * （与 Linux eventfd_read 一致，WSL 6.18 实测）。 */
     for(;;)
     {
         lx_u64 out;
 
         if(s_evfd[oi].count > 0u)
         {
+            if(ua == 0u)
+            {
+                return -LX_EFAULT;
+            }
             if(s_evfd[oi].sema != 0u)
             {
                 out = 1u;
@@ -3064,7 +3067,8 @@ static int32 lx_evfd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
             lx_ep_edge_consume(idx);
             return 8;
         }
-        if((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u)
+        if((nb_only != 0) ||
+           ((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u))
         {
             return -LX_EAGAIN;
         }
@@ -4404,7 +4408,7 @@ static int32 lx_pipe_sleep(void *p_ctx, int32 me, int32 pi, uint8 dir, uint32 do
  *   * 有未屏蔽信号待投递 -> -EINTR（Linux 的阻塞读同样被信号打断）。
  * 返回值可能是 LX_RET_RETRY：那表示「这次调用还没结束」。 */
 static int32 lx_pipe_read_pi(void *p_ctx, int32 idx, int32 pi,
-                             unsigned long ua, uint32 want)
+                             unsigned long ua, uint32 want, int32 nb_only)
 {
     int32  me = (int32)arkrtos_current_task_id;
     uint8  buf[LX_IO_CHUNK];
@@ -4421,11 +4425,8 @@ static int32 lx_pipe_read_pi(void *p_ctx, int32 idx, int32 pi,
         lx_pipe_forget(me);
         return 0;
     }
-    if(ua == 0u)
-    {
-        lx_pipe_forget(me);
-        return -LX_EFAULT;
-    }
+    /* T47：ua==0 不在数据检查前早判——空管道先走 EOF/EAGAIN/挂起，有数据才由
+     * 下面的 copy_to_user 回 -EFAULT（与 Linux read/pread 一致，WSL 实测）。 */
 
     while((done < want) && (s_pipe[pi].count > 0u))
     {
@@ -4481,7 +4482,8 @@ static int32 lx_pipe_read_pi(void *p_ctx, int32 idx, int32 pi,
         lx_pipe_forget(me);
         return 0;                   /* EOF */
     }
-    if((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u)
+    if((nb_only != 0) ||
+       ((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u))
     {
         lx_pipe_forget(me);
         return -LX_EAGAIN;
@@ -4496,7 +4498,7 @@ static int32 lx_pipe_read_pi(void *p_ctx, int32 idx, int32 pi,
 
 static int32 lx_pipe_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
 {
-    return lx_pipe_read_pi(p_ctx, idx, (int32)s_fd[idx].pipe, ua, want);
+    return lx_pipe_read_pi(p_ctx, idx, (int32)s_fd[idx].pipe, ua, want, 0);
 }
 
 /* 往管道写。语义按 Linux：
@@ -4508,7 +4510,7 @@ static int32 lx_pipe_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
  *   * 有未屏蔽信号 -> 已写部分优先回短写，一字节没写才回 -EINTR。
  * 返回值可能是 LX_RET_RETRY（见 lx_pipe_sleep）。 */
 static int32 lx_pipe_write_pi(void *p_ctx, int32 idx, int32 pi,
-                              unsigned long ua, uint32 want)
+                              unsigned long ua, uint32 want, int32 nb_only)
 {
     int32  me = (int32)arkrtos_current_task_id;
     uint8  buf[LX_IO_CHUNK];
@@ -4524,11 +4526,6 @@ static int32 lx_pipe_write_pi(void *p_ctx, int32 idx, int32 pi,
     {
         lx_pipe_forget(me);
         return 0;
-    }
-    if(ua == 0u)
-    {
-        lx_pipe_forget(me);
-        return -LX_EFAULT;
     }
     if(done >= want)
     {
@@ -4553,6 +4550,17 @@ static int32 lx_pipe_write_pi(void *p_ctx, int32 idx, int32 pi,
             }
             lx_sig_raise(13u);      /* SIGPIPE：默认动作结束任务 */
             return -LX_EPIPE;
+        }
+        /* T47：ua==0 判在「读端已关闭」之后——对端关了先回 -EPIPE+SIGPIPE，
+         * 读端还在才 -EFAULT（Linux 实测的顺序）。 */
+        if(ua == 0u)
+        {
+            lx_pipe_forget(me);
+            if(done > 0u)
+            {
+                return (int32)done;
+            }
+            return -LX_EFAULT;
         }
         while((done < want) && (s_pipe[pi].count < (uint16)LX_PIPE_BUF))
         {
@@ -4598,7 +4606,8 @@ static int32 lx_pipe_write_pi(void *p_ctx, int32 idx, int32 pi,
          * 不可能在一次拷贝中间消失；抢占式内核里最坏多睡一个时间片，醒来
          * 拿到的仍是 -EPIPE，不会把已写字节说成没写。留着两份判据只会多出
          * 一段在宿主上永远走不到的死代码。 */
-        if((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u)
+        if((nb_only != 0) ||
+           ((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u))
         {
             lx_pipe_forget(me);
             return (done > 0u) ? (int32)done : -LX_EAGAIN;
@@ -4625,7 +4634,7 @@ static int32 lx_pipe_write_pi(void *p_ctx, int32 idx, int32 pi,
 
 static int32 lx_pipe_write(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
 {
-    return lx_pipe_write_pi(p_ctx, idx, (int32)s_fd[idx].pipe, ua, want);
+    return lx_pipe_write_pi(p_ctx, idx, (int32)s_fd[idx].pipe, ua, want, 0);
 }
 
 /* pipe2(59)：成功时把两个 fd 号（读端在先）写回用户数组。flags 只认
@@ -5467,7 +5476,7 @@ static int32 lx_kb_in(uint8 *kbuf, unsigned long ua, uint32 off,
 }
 
 static int32 lx_sp_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want,
-                        uint32 flags, uint8 *kbuf)
+                        uint32 flags, uint8 *kbuf, int32 nb_only)
 {
     int32  me = (int32)arkrtos_current_task_id;
     uint8  sp = s_fd[idx].pipe;
@@ -5487,8 +5496,10 @@ static int32 lx_sp_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want,
     }
     if((s_sp[sp].shut_rd & epbit) != 0u) { lx_pipe_forget(me); return 0; }
     if(want == 0u) { lx_pipe_forget(me); return 0; }
-    if((ua == 0u) && (kbuf == 0)) { lx_pipe_forget(me); return -LX_EFAULT; }
-    nb = (uint8)((((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u) ||
+    /* T47：ua==0 不早判——空/EOF/EAGAIN 先回，有数据才由 lx_kb_out 的
+     * copy_to_user 回 -EFAULT（Linux 实测顺序）。 */
+    nb = (uint8)(((nb_only != 0) ||
+                  ((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u) ||
                   ((flags & (uint32)LX_MSG_DONTWAIT) != 0u)) ? 1u : 0u);
 
     if(s_sp[sp].stype == (uint8)LX_SOCK_STREAM)
@@ -5599,7 +5610,7 @@ static int32 lx_sp_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want,
  * （超过一段时阻塞等空间、重放续写）；DGRAM/SEQPACKET 整条报文要么全进、要么
  * 阻塞/短回，不拆分。 */
 static int32 lx_sp_write(void *p_ctx, int32 idx, unsigned long ua, uint32 want,
-                         uint32 flags, uint8 *kbuf)
+                         uint32 flags, uint8 *kbuf, int32 nb_only)
 {
     int32  me = (int32)arkrtos_current_task_id;
     uint8  sp = s_fd[idx].pipe;
@@ -5617,7 +5628,8 @@ static int32 lx_sp_write(void *p_ctx, int32 idx, unsigned long ua, uint32 want,
         lx_pipe_forget(me);
         return -LX_EBADF;
     }
-    nb = (uint8)((((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u) ||
+    nb = (uint8)(((nb_only != 0) ||
+                  ((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u) ||
                   ((flags & (uint32)LX_MSG_DONTWAIT) != 0u)) ? 1u : 0u);
     nosig = ((flags & (uint32)LX_MSG_NOSIGNAL) != 0u) ? 1u : 0u;
 
@@ -5793,7 +5805,7 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
 
             if(addr != 0ul) { return -LX_EISCONN; }   /* 已连接，不再收目的地址 */
             {
-                int32 wrc = lx_sp_write(p_ctx, idx, ubuf, len, flags, 0);
+                int32 wrc = lx_sp_write(p_ctx, idx, ubuf, len, flags, 0, 0);
 
                 if(wrc == (int32)len)
                 {
@@ -5811,7 +5823,7 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
             uint32 flags = (uint32)ARKRTOS_SVC_ARG(p_ctx, 3u);
             unsigned long addr = ARKRTOS_SVC_ARG(p_ctx, 4u);
             unsigned long lenp = ARKRTOS_SVC_ARG(p_ctx, 5u);
-            int32 rc = lx_sp_read(p_ctx, idx, ubuf, len, flags, 0);
+            int32 rc = lx_sp_read(p_ctx, idx, ubuf, len, flags, 0, 0);
 
             if((rc > 0) && ((flags & (uint32)LX_MSG_PEEK) == 0u))
             {
@@ -11921,7 +11933,7 @@ static int32 lx_read_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
         return lx_memfd_read_at(idx, ua, want, lx_ofd_f(&s_fd[idx])->off, 1u);
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     case LX_FD_EVENTFD:
-        return lx_evfd_read(p_ctx, idx, ua, want);
+        return lx_evfd_read(p_ctx, idx, ua, want, 0);
     case LX_FD_TIMERFD:
         return lx_tfd_read(p_ctx, idx, ua, want);
     case LX_FD_SIGNALFD:
@@ -11931,7 +11943,7 @@ static int32 lx_read_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
 #endif
     case LX_FD_SOCKPAIR:
         {
-            int32 rrc = lx_sp_read(p_ctx, idx, ua, want, 0u, 0);
+            int32 rrc = lx_sp_read(p_ctx, idx, ua, want, 0u, 0, 0);
 
             if(rrc > 0)
             {
@@ -12128,7 +12140,7 @@ static int32 lx_write_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
         }
     case LX_FD_SOCKPAIR:
         {
-            int32 wrc = lx_sp_write(p_ctx, idx, ua, want, 0u, 0);
+            int32 wrc = lx_sp_write(p_ctx, idx, ua, want, 0u, 0, 0);
 
             if(wrc == (int32)want)
             {
@@ -12851,7 +12863,7 @@ static int32 lx_sp_sendmsg(void *p_ctx, int32 idx, lx_msg_t *m, uint32 flags)
         return -LX_EBADF;
     }
 
-    rc = lx_sp_write(p_ctx, idx, 0ul, total, flags, s_msg_buf);
+    rc = lx_sp_write(p_ctx, idx, 0ul, total, flags, s_msg_buf, 0);
     if(rc == (int32)total)
     {
         int32 pr = lx_sp_scm_record(sp, ep, total, snaps, nfd, hcred, cpid);
@@ -12904,7 +12916,7 @@ static int32 lx_sp_recvmsg(void *p_ctx, int32 idx, lx_msg_t *m, unsigned long um
     whole_msg = (s_sp[sp].stype != (uint8)LX_SOCK_STREAM) ? 1u : 0u;
     recv_pc = ((s_sp[sp].passcred & lx_sp_epbit(ep)) != 0u) ? 1u : 0u;
 
-    rc = lx_sp_read(p_ctx, idx, 0ul, want, flags, s_msg_buf);
+    rc = lx_sp_read(p_ctx, idx, 0ul, want, flags, s_msg_buf, 0);
     if(rc < 0) { return rc; }
     res = (uint32)rc;
 
@@ -30372,6 +30384,14 @@ static int32 lx_aio_precheck(const uint8 *iocb, uint16 op, int32 idx)
     {
         return -LX_EBADF;
     }
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    if((wr != 0) && (idx >= 0) && (s_fd[idx].kind == LX_FD_EVENTFD))
+    {
+        /* T47：eventfd 没有 write_iter，Linux 在 aio_write 的提交期就回
+         * -EINVAL（WSL 6.18 实测；坏 fildes 已在更早判过 -EBADF）。 */
+        return -LX_EINVAL;
+    }
+#endif
     if((wr == 0) && (idx >= 0) && (s_fd[idx].kind == LX_FD_DIR))
     {
         return -LX_EINVAL;              /* 目录不可读；写目录已被访问模式拒 */
@@ -30475,13 +30495,341 @@ static long long lx_aio_rw(int32 idx, int32 wr, unsigned long ua,
     }
 }
 
-/* iovec 一段一段落到 lx_aio_rw 上。表与总长已在提交期由 lx_aio_precheck
- * 导入校验过，这里只按段取 base/len 搬运；总长按 LX_AIO_MAX_RW 截断。 */
-static long long lx_aio_run_vec(int32 idx, int32 wr, unsigned long uvec,
-                                uint32 cnt, long long off)
+/* T47：非寻址对象（管道 / socketpair / eventfd）的单段读写。复用对象原语
+ * 并强制非阻塞（nb_only=1）：本层没有异步引擎，阻塞 fd 也按一次非阻塞尝试
+ * 处理（空/满 -> -EAGAIN），不进休眠重放（见 T47 判据 §1.2 边界 1）。 */
+static long long lx_aio_obj_rw(void *p_ctx, int32 idx, int32 wr,
+                               unsigned long ua, unsigned long long n)
+{
+    uint32 want = (n > LX_AIO_MAX_RW) ? (uint32)LX_AIO_MAX_RW : (uint32)n;
+    uint8  kind = s_fd[idx].kind;
+    int32  r;
+
+    if(kind == LX_FD_PIPE_R)
+    {
+        if(wr != 0) { return -LX_EBADF; }   /* 访问模式已在提交期拦过 */
+        r = lx_pipe_read_pi(p_ctx, idx, (int32)s_fd[idx].pipe, ua, want, 1);
+    }
+    else if(kind == LX_FD_PIPE_W)
+    {
+        if(wr == 0) { return -LX_EBADF; }
+        r = lx_pipe_write_pi(p_ctx, idx, (int32)s_fd[idx].pipe, ua, want, 1);
+    }
+    else if(kind == LX_FD_SOCKPAIR)
+    {
+        if(wr != 0)
+        {
+            r = lx_sp_write(p_ctx, idx, ua, want, 0u, 0, 1);
+        }
+        else
+        {
+            r = lx_sp_read(p_ctx, idx, ua, want, 0u, 0, 1);
+        }
+    }
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    else if(kind == LX_FD_EVENTFD)
+    {
+        if(wr != 0) { return -LX_EINVAL; }  /* 无 write_iter，提交期已判 */
+        r = lx_evfd_read(p_ctx, idx, ua, want, 1);
+    }
+#endif
+    else
+    {
+        return -LX_ESPIPE;
+    }
+    if(r == LX_RET_RETRY)
+    {
+        return -LX_EAGAIN;                  /* nb_only 下理论不出现，兜底 */
+    }
+    return (long long)r;
+}
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+/* T47：eventfd 的 AIO 向量读（PREADV）。WSL 6.18 实测：总长 < 8 -> -EINVAL；
+ * >= 8 只取 8 字节计数、按 iovec 顺序散布（多余长度不碰）；拷贝失败回滚计数
+ * 并 -EFAULT；计数为 0 -> -EAGAIN（不碰 iovec）。 */
+static long long lx_aio_evfd_read_vec(int32 idx, unsigned long uvec, uint32 cnt)
+{
+    uint8  oi = s_fd[idx].pipe;
+    lx_u64 out;
+    uint32 i;
+    uint32 off = 0u;
+    uint32 left = 8u;
+    unsigned long long total = 0ull;
+
+    if((oi >= LX_EVFD_MAX) || (s_evfd[oi].used == 0u))
+    {
+        return -LX_EBADF;
+    }
+    for(i = 0u; i < cnt; i++)
+    {
+        unsigned long long base = 0ull;
+        unsigned long long len  = 0ull;
+
+        if(lx_aio_vec_get(uvec, i, &base, &len) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        if(len > (0xFFFFFFFFull - total))
+        {
+            total = 0xFFFFFFFFull;
+        }
+        else
+        {
+            total += len;
+        }
+    }
+    if(total < 8ull)
+    {
+        return -LX_EINVAL;
+    }
+    if(s_evfd[oi].count == 0u)
+    {
+        return -LX_EAGAIN;
+    }
+    if(s_evfd[oi].sema != 0u)
+    {
+        out = 1u;
+        s_evfd[oi].count--;
+    }
+    else
+    {
+        out = s_evfd[oi].count;
+        s_evfd[oi].count = 0u;
+    }
+    for(i = 0u; (i < cnt) && (left > 0u); i++)
+    {
+        unsigned long long base = 0ull;
+        unsigned long long len  = 0ull;
+        uint32 take;
+
+        if(lx_aio_vec_get(uvec, i, &base, &len) != 0)
+        {
+            if(s_evfd[oi].sema != 0u) { s_evfd[oi].count++; }
+            else { s_evfd[oi].count = out; }
+            return -LX_EFAULT;
+        }
+        take = (len > (unsigned long long)left) ? left : (uint32)len;
+        if(take == 0u)
+        {
+            continue;
+        }
+        if(arkrtos_copy_to_user((void *)(unsigned long)base,
+                                ((const uint8 *)(const void *)&out) + off,
+                                take) != 0)
+        {
+            if(s_evfd[oi].sema != 0u) { s_evfd[oi].count++; }
+            else { s_evfd[oi].count = out; }
+            return -LX_EFAULT;
+        }
+        off += take;
+        left -= take;
+    }
+    if(left != 0u)
+    {
+        if(s_evfd[oi].sema != 0u) { s_evfd[oi].count++; }
+        else { s_evfd[oi].count = out; }
+        return -LX_EFAULT;
+    }
+    lx_ep_edge_consume(idx);
+    return 8;
+}
+#endif
+
+/* T47：socketpair 报文型（DGRAM/SEQPACKET）的 AIO 向量读：先按报文边界整条
+ * 读进内核缓冲（MSG_PEEK 不消费），再把读到的字节按 iovec 顺序散布，最后
+ * 消费同一条报文。不逐段调 lx_aio_obj_rw——那会把一条报文拆成多次读取、
+ * 丢掉边界。 */
+static long long lx_aio_sp_vec_read(void *p_ctx, int32 idx, unsigned long uvec,
+                                    uint32 cnt)
+{
+    uint8  tmp[LX_PIPE_BUF];
+    uint32 total = 0u;
+    uint32 i;
+    int32  r;
+
+    for(i = 0u; i < cnt; i++)
+    {
+        unsigned long long base = 0ull;
+        unsigned long long len  = 0ull;
+
+        if(lx_aio_vec_get(uvec, i, &base, &len) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        if(len > (unsigned long long)(0xFFFFFFFFu - total))
+        {
+            total = 0xFFFFFFFFu;
+        }
+        else
+        {
+            total += (uint32)len;
+        }
+    }
+    r = lx_sp_read(p_ctx, idx, 0ul, total, (uint32)LX_MSG_PEEK, tmp, 1);
+    if(r < 0)
+    {
+        return (r == LX_RET_RETRY) ? -LX_EAGAIN : (long long)r;
+    }
+    if(r == 0)
+    {
+        return 0;
+    }
+    {
+        uint32 off = 0u;
+        uint32 left = (uint32)r;
+
+        for(i = 0u; (i < cnt) && (left > 0u); i++)
+        {
+            unsigned long long base = 0ull;
+            unsigned long long len  = 0ull;
+            uint32 take;
+
+            if(lx_aio_vec_get(uvec, i, &base, &len) != 0)
+            {
+                return -LX_EFAULT;
+            }
+            take = (len > (unsigned long long)left) ? left : (uint32)len;
+            if(take == 0u)
+            {
+                continue;
+            }
+            if(arkrtos_copy_to_user((void *)(unsigned long)base,
+                                    tmp + off, take) != 0)
+            {
+                return -LX_EFAULT;      /* 报文未被消费（PEEK 读） */
+            }
+            off += take;
+            left -= take;
+        }
+        if(left != 0u)
+        {
+            return -LX_EFAULT;
+        }
+    }
+    (void)lx_sp_read(p_ctx, idx, 0ul, total, 0u, tmp, 1);   /* 消费同一条报文 */
+    return (long long)r;
+}
+
+/* T47：socketpair 报文型的 AIO 向量写：把 iovec 各段拼进内核缓冲（合计超过
+ * LX_PIPE_BUF -> -EMSGSIZE），再整条写出去（一条报文）。 */
+static long long lx_aio_sp_vec_write(void *p_ctx, int32 idx, unsigned long uvec,
+                                     uint32 cnt)
+{
+    uint8  tmp[LX_PIPE_BUF];
+    uint32 total = 0u;
+    uint32 off = 0u;
+    uint32 i;
+    int32  r;
+
+    for(i = 0u; i < cnt; i++)
+    {
+        unsigned long long base = 0ull;
+        unsigned long long len  = 0ull;
+
+        if(lx_aio_vec_get(uvec, i, &base, &len) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        if(len > (unsigned long long)((uint32)LX_PIPE_BUF - total))
+        {
+            return -LX_EMSGSIZE;
+        }
+        total += (uint32)len;
+    }
+    for(i = 0u; i < cnt; i++)
+    {
+        unsigned long long base = 0ull;
+        unsigned long long len  = 0ull;
+
+        if(lx_aio_vec_get(uvec, i, &base, &len) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        if(len == 0ull)
+        {
+            continue;
+        }
+        if(arkrtos_copy_from_user(tmp + off,
+                                  (const void *)(unsigned long)base,
+                                  (uint32)len) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        off += (uint32)len;
+    }
+    r = lx_sp_write(p_ctx, idx, 0ul, total, 0u, tmp, 1);
+    if(r == LX_RET_RETRY)
+    {
+        return -LX_EAGAIN;
+    }
+    return (long long)r;
+}
+
+/* iovec 一段一段落到对象本体上。表与总长已在提交期由 lx_aio_precheck
+ * 导入校验过，这里只按段取 base/len 搬运；总长按 LX_AIO_MAX_RW 截断。
+ * T47：管道/流式 socketpair 走 lx_aio_obj_rw；eventfd 走向量读；报文型
+ * socketpair 走整条报文读写；文件/memfd/dir 仍落到带偏移的 lx_aio_rw。 */
+static long long lx_aio_run_vec(void *p_ctx, int32 idx, int32 wr,
+                                unsigned long uvec, uint32 cnt, long long off)
 {
     uint32             i;
     unsigned long long done = 0ull;
+    uint8              kind = s_fd[idx].kind;
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    if(kind == LX_FD_EVENTFD)
+    {
+        if(wr != 0)
+        {
+            return -LX_EINVAL;
+        }
+        return lx_aio_evfd_read_vec(idx, uvec, cnt);
+    }
+#endif
+    if(kind == LX_FD_SOCKPAIR)
+    {
+        if(s_sp[s_fd[idx].pipe].stype != (uint8)LX_SOCK_STREAM)
+        {
+            return (wr != 0) ? lx_aio_sp_vec_write(p_ctx, idx, uvec, cnt)
+                             : lx_aio_sp_vec_read(p_ctx, idx, uvec, cnt);
+        }
+    }
+    if((kind == LX_FD_PIPE_R) || (kind == LX_FD_PIPE_W) ||
+       (kind == LX_FD_SOCKPAIR))
+    {
+        for(i = 0u; i < cnt; i++)
+        {
+            unsigned long long base = 0ull;
+            unsigned long long len  = 0ull;
+            long long          r;
+
+            if(lx_aio_vec_get(uvec, i, &base, &len) != 0) { break; }
+            if(len == 0ull)
+            {
+                continue;
+            }
+            if(done >= LX_AIO_MAX_RW)
+            {
+                break;
+            }
+            if(len > (LX_AIO_MAX_RW - done))
+            {
+                len = LX_AIO_MAX_RW - done;
+            }
+            r = lx_aio_obj_rw(p_ctx, idx, wr, (unsigned long)base, len);
+            if(r < 0)
+            {
+                return (done > 0ull) ? (long long)done : r;
+            }
+            done += (unsigned long long)r;
+            if((unsigned long long)r < len)
+            {
+                break;
+            }
+        }
+        return (long long)done;
+    }
 
     for(i = 0u; i < cnt; i++)
     {
@@ -30520,12 +30868,16 @@ static long long lx_aio_run_vec(int32 idx, int32 wr, unsigned long uvec,
 /* 跑一条 iocb：返回字节数（>=0）或负 errno。opcode/fildes/访问模式/目录
  * 能力/iovec 表/偏移/FSYNC 字段都已在 lx_aio_precheck 与 lx_io_submit 里判过，
  * 这里只剩完成期才知道的错误：buf 空指针、iov_base/目的地址坏、只读卷写、
- * 无 pread 语义的对象（管道 / socket / 控制台本体）。 */
-static long long lx_aio_run(const uint8 *iocb, uint16 op, int32 idx)
+ * 无 pread 语义的对象（timerfd/signalfd 等其他非寻址 fd / 控制台本体）。
+ * T47：管道 / eventfd / socketpair 走 lx_aio_obj_rw（不套用 nb==0 / buf==0
+ * 的通用早判，顺序与 Linux 一致）。 */
+static long long lx_aio_run(void *p_ctx, const uint8 *iocb, uint16 op, int32 idx)
 {
     unsigned long long buf = lx_aio_ld64(iocb + LX_IOCB_BUF);
     unsigned long long nb  = lx_aio_ld64(iocb + LX_IOCB_NBYTES);
     long long          off = (long long)lx_aio_ld64(iocb + LX_IOCB_OFFSET);
+    int32              wr  = ((op == LX_IOCB_CMD_PWRITE) ||
+                              (op == LX_IOCB_CMD_PWRITEV)) ? 1 : 0;
 
     if((op == LX_IOCB_CMD_FSYNC) || (op == LX_IOCB_CMD_FDSYNC))
     {
@@ -30537,8 +30889,13 @@ static long long lx_aio_run(const uint8 *iocb, uint16 op, int32 idx)
     }
     if((op == LX_IOCB_CMD_PREADV) || (op == LX_IOCB_CMD_PWRITEV))
     {
-        return lx_aio_run_vec(idx, (op == LX_IOCB_CMD_PWRITEV),
-                              (unsigned long)buf, (uint32)nb, off);
+        return lx_aio_run_vec(p_ctx, idx, wr, (unsigned long)buf,
+                              (uint32)nb, off);
+    }
+    if((s_fd[idx].kind == LX_FD_PIPE_R) || (s_fd[idx].kind == LX_FD_PIPE_W) ||
+       (s_fd[idx].kind == LX_FD_SOCKPAIR) || (s_fd[idx].kind == LX_FD_EVENTFD))
+    {
+        return lx_aio_obj_rw(p_ctx, idx, wr, (unsigned long)buf, nb);
     }
     if(nb == 0ull)
     {
@@ -30548,8 +30905,7 @@ static long long lx_aio_run(const uint8 *iocb, uint16 op, int32 idx)
     {
         return -LX_EFAULT;
     }
-    return lx_aio_rw(idx, (op == LX_IOCB_CMD_PWRITE), (unsigned long)buf,
-                     nb, off);
+    return lx_aio_rw(idx, wr, (unsigned long)buf, nb, off);
 }
 
 /* io_setup(nr_events, aio_context_t *ctx)：建一个上下文，回一个不透明的
@@ -30723,7 +31079,7 @@ static int32 lx_io_submit(void *p_ctx)
         {
             return (submitted > 0) ? submitted : rc;
         }
-        res = lx_aio_run(iocb, op, idx);
+        res = lx_aio_run(p_ctx, iocb, op, idx);
         lx_st_zero(ev, LX_IOEV_BYTES);
         lx_st_put64(ev, LX_IOEV_DATA, lx_aio_ld64(iocb + LX_IOCB_DATA));
         lx_st_put64(ev, LX_IOEV_OBJ, iocbp);
