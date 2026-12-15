@@ -30045,10 +30045,17 @@ static int32 lx_vmsplice(void *p_ctx)
  * 计数饱和 +1。aio_flags 未知位忽略（内核只按位测试 RESFD/IOPRIO），
  * IOCB_CMD_NOOP 在 v6.6 switch 里无分支 → 提交期 -EINVAL。
  *
+ * T45 起提交期校验补齐对齐 v6.6（aio_read/aio_write/aio_fsync/import_iovec）：
+ * 判序 reserved2 → 宽度/size_t 溢出（ILP32 buf>4G/nb>2G、LP64 nb>LLONG_MAX）
+ * → fildes 解析 → resfd → opcode → precheck（访问模式 -EBADF、目录读 -EINVAL、
+ * iovec 段数/导入/总长、off<0 与 off+total 溢出、FSYNC 字段非零与对象能力）。
+ * 运行期只留完成期错误：buf 空指针 -EFAULT、无别名控制台 -ESPIPE、只读卷写
+ * -EROFS、非 FILE/MEMFD/DIR 对象 -ESPIPE；长度按 LX_AIO_MAX_RW 钳制。
+ *
  * 明确不做、并且如实报错的：
  *   - IOCB_CMD_POLL：要内核里的等待队列，与「提交即完成」模型冲突 → -EINVAL。
  * 真文件写一律 -EROFS（本层只读卷，写走映射写回，与 pwrite64 同口径）；
- * 管道 / socket 上的 pread 回 -ESPIPE；目录回 -EISDIR。
+ * 管道 / socket 上的 pread 回 -ESPIPE；目录 PREAD 提交期 -EINVAL。
  *
  * `struct iocb` 是**固定宽度**布局（u64/u32/u32/u16/s16/u32/u64/u64/s64/
  * u64/u32/u32，共 64 字节），ILP32 与 LP64 一致；`struct io_event` 是 4 个
@@ -30057,11 +30064,13 @@ static int32 lx_vmsplice(void *p_ctx)
  */
 #define LX_AIO_CTX_MAX      (2u)    /* 同时存在的 aio 上下文数 */
 #define LX_AIO_RING_MAX     (8u)    /* 每个上下文的完成事件环容量 */
+#define LX_AIO_MAX_RW       (0x7FFFF000ull)  /* T45：单次搬运上限（MAX_RW_COUNT） */
 #define LX_AIO_CTX_COOKIE   (0x41524B41u)    /* 'ARKA'：aio_context_t 是 unsigned long，
                                              * ILP32 上只有 32 位，cookie 不许超过 32 位 */
 
 /* struct iocb 字段偏移（uapi/linux/aio_abi.h，64 字节固定布局） */
 #define LX_IOCB_DATA        (0u)
+#define LX_IOCB_RWFLAGS     (12u)   /* T45：aio_rw_flags，FSYNC/FDSYNC 必须为 0 */
 #define LX_IOCB_LIO         (16u)
 #define LX_IOCB_FILDES      (20u)
 #define LX_IOCB_BUF         (24u)
@@ -30163,15 +30172,42 @@ static void lx_aio_push(lx_aio_ctx_t *c, const uint8 *ev)
     c->count++;
 }
 
-/* T44：fget(aio_fildes) 的等价判定 —— 0..2 是活动标准流（控制台或别名），
- * >=3 必须落在 s_fd[] 里。 */
-static uint8 lx_aio_fd_live(uint32 fd)
+/* T45：fget(aio_fildes) 的等价解析 —— 0..2 走标准流别名（无别名 = 控制台
+ * 本体，*p_idx = -1），>=3 必须落在 s_fd[] 里；失败回 -LX_EBADF。 */
+static int32 lx_aio_fd_resolve(uint32 fd, int32 *p_idx)
 {
+    int32 idx;
+
     if(fd <= 2u)
+    {
+        *p_idx = lx_std_slot((int32)fd);
+        return 0;
+    }
+    idx = lx_fd_find((int32)fd);
+    if(idx < 0)
+    {
+        return -LX_EBADF;
+    }
+    *p_idx = idx;
+    return 0;
+}
+
+/* T45：rw_verify_area 的访问模式判定 —— 控制台本体按 O_RDWR；其余按 OFD
+ * 的 O_ACCMODE（读需 O_RDONLY/O_RDWR，写需 O_WRONLY/O_RDWR）。 */
+static uint8 lx_aio_acc_ok(int32 idx, int32 wr)
+{
+    uint32 acc;
+
+    if(idx < 0)
     {
         return 1u;
     }
-    return (lx_fd_find((int32)fd) >= 0) ? 1u : 0u;
+    acc = (uint32)(lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_ACCMODE);
+    if(wr != 0)
+    {
+        return ((acc == LX_O_WRONLY) || (acc == LX_O_RDWR)) ? 1u : 0u;
+    }
+    return ((acc == LX_O_RDONLY) || (acc == LX_O_RDWR)) ? 1u : 0u;
 }
 
 /* T44：解析 aio_resfd，返回 eventfd 对象下标（>=0）或负 errno。判序同
@@ -30232,10 +30268,135 @@ static void lx_evfd_signal_oi(int32 oi)
 #endif
 }
 
+/* T45：读一段 iovec（按目标 ABI 的 4/8 字节宽）。返回 0 或 -LX_EFAULT。 */
+static int32 lx_aio_vec_get(unsigned long uvec, uint32 i,
+                            unsigned long long *p_base,
+                            unsigned long long *p_len)
+{
+    uint8  pb[16];
+    uint32 pair = (LX_ABI_ILP32 == 1) ? 4u : 8u;
+    uint32 k;
+
+    if(arkrtos_copy_from_user(
+           pb,
+           (const void *)(unsigned long)(uvec +
+               ((unsigned long)i * 2ul * (unsigned long)pair)),
+           pair * 2u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    for(k = 0u; k < pair; k++)
+    {
+        *p_base |= ((unsigned long long)pb[k]) << (8u * k);
+        *p_len  |= ((unsigned long long)pb[pair + k]) << (8u * k);
+    }
+    return 0;
+}
+
+/* T45：import_iovec 的提交期导入 —— 逐段读表，失败 -EFAULT；只取长度累加，
+ * 超过 max_total 回 -EINVAL；不验 iov_base（完成期才碰用户缓冲）。 */
+static int32 lx_aio_vec_total(unsigned long uvec, uint32 cnt,
+                              unsigned long long max_total,
+                              unsigned long long *p_total)
+{
+    uint32             i;
+    unsigned long long total = 0ull;
+
+    for(i = 0u; i < cnt; i++)
+    {
+        unsigned long long base = 0ull;
+        unsigned long long len  = 0ull;
+
+        if(lx_aio_vec_get(uvec, i, &base, &len) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        if(len > (max_total - total))
+        {
+            return -LX_EINVAL;
+        }
+        total += len;
+    }
+    *p_total = total;
+    return 0;
+}
+
+/* T45：提交期字段校验（对齐 v6.6 aio_read/aio_write/aio_fsync/import_iovec）。
+ * fildes 解析、resfd、opcode 已由调用方先判；返回 0 或负 errno。 */
+static int32 lx_aio_precheck(const uint8 *iocb, uint16 op, int32 idx)
+{
+    unsigned long long buf = lx_aio_ld64(iocb + LX_IOCB_BUF);
+    unsigned long long nb  = lx_aio_ld64(iocb + LX_IOCB_NBYTES);
+    long long          off = (long long)lx_aio_ld64(iocb + LX_IOCB_OFFSET);
+    unsigned long long total;
+    unsigned long long max_total;
+    int32              wr;
+    int32              rc;
+
+    if((op == LX_IOCB_CMD_FSYNC) || (op == LX_IOCB_CMD_FDSYNC))
+    {
+        if((buf != 0ull) || (nb != 0ull) || (off != 0) ||
+           (lx_aio_ld32(iocb + LX_IOCB_RWFLAGS) != 0u))
+        {
+            return -LX_EINVAL;
+        }
+        if(idx < 0)
+        {
+            return -LX_EINVAL;          /* 控制台本体没有 fsync 能力 */
+        }
+        if((s_fd[idx].kind != LX_FD_FILE) &&
+           (s_fd[idx].kind != LX_FD_MEMFD) &&
+           (s_fd[idx].kind != LX_FD_DIR))
+        {
+            return -LX_EINVAL;          /* 管道 / eventfd / socket 等无 fsync */
+        }
+        return 0;
+    }
+
+    wr = ((op == LX_IOCB_CMD_PWRITE) || (op == LX_IOCB_CMD_PWRITEV)) ? 1 : 0;
+    if(lx_aio_acc_ok(idx, wr) == 0u)
+    {
+        return -LX_EBADF;
+    }
+    if((wr == 0) && (idx >= 0) && (s_fd[idx].kind == LX_FD_DIR))
+    {
+        return -LX_EINVAL;              /* 目录不可读；写目录已被访问模式拒 */
+    }
+    max_total = (LX_ABI_ILP32 == 1) ? 0x7FFFFFFFull : 0x7FFFFFFFFFFFFFFFull;
+    if((op == LX_IOCB_CMD_PREADV) || (op == LX_IOCB_CMD_PWRITEV))
+    {
+        if(nb > (unsigned long long)LX_IOV_MAX)
+        {
+            return -LX_EINVAL;
+        }
+        rc = lx_aio_vec_total((unsigned long)buf, (uint32)nb, max_total,
+                              &total);
+        if(rc < 0)
+        {
+            return rc;
+        }
+    }
+    else
+    {
+        total = nb;                     /* 宽度上界已在 lx_io_submit 判过 */
+    }
+    if(off < 0)
+    {
+        return -LX_EINVAL;
+    }
+    if((unsigned long long)off > (0x7FFFFFFFFFFFFFFFull - total))
+    {
+        return -LX_EINVAL;
+    }
+    return 0;
+}
+
 /* 单段带偏移读写：返回字节数或负 errno。off 已由调用方保证非负。 */
 static long long lx_aio_rw(int32 idx, int32 wr, unsigned long ua,
                            unsigned long long n, long long off)
 {
+    uint32 want = (n > LX_AIO_MAX_RW) ? (uint32)LX_AIO_MAX_RW : (uint32)n;
+
     if(s_fd[idx].kind == LX_FD_MEMFD)
     {
         if(off > 0xFFFFFFFFll)
@@ -30244,15 +30405,11 @@ static long long lx_aio_rw(int32 idx, int32 wr, unsigned long ua,
         }
         if(wr != 0)
         {
-            return (long long)lx_memfd_write_at(idx, ua, (uint32)n,
+            return (long long)lx_memfd_write_at(idx, ua, want,
                                                (uint32)off, 0u);
         }
-        return (long long)lx_memfd_read_at(idx, ua, (uint32)n,
+        return (long long)lx_memfd_read_at(idx, ua, want,
                                           (uint32)off, 0u);
-    }
-    if(s_fd[idx].kind == LX_FD_DIR)
-    {
-        return -LX_EISDIR;
     }
     if(s_fd[idx].kind != LX_FD_FILE)
     {
@@ -30264,7 +30421,6 @@ static long long lx_aio_rw(int32 idx, int32 wr, unsigned long ua,
     }
     {
         uint8  kbuf[LX_IO_CHUNK];
-        uint32 want = (uint32)n;
         uint32 done = 0u;
 
         while(done < want)
@@ -30305,43 +30461,32 @@ static long long lx_aio_rw(int32 idx, int32 wr, unsigned long ua,
     }
 }
 
-/* iovec 一段一段落到 lx_aio_rw 上。iovec 的元素宽跟**目标 ABI** 走
- * （ILP32 每段 8 字节、LP64 每段 16 字节），与宿主 long 宽无关。 */
+/* iovec 一段一段落到 lx_aio_rw 上。表与总长已在提交期由 lx_aio_precheck
+ * 导入校验过，这里只按段取 base/len 搬运；总长按 LX_AIO_MAX_RW 截断。 */
 static long long lx_aio_run_vec(int32 idx, int32 wr, unsigned long uvec,
                                 uint32 cnt, long long off)
 {
     uint32             i;
     unsigned long long done = 0ull;
-    uint32             pair = (LX_ABI_ILP32 == 1) ? 4u : 8u;
 
     for(i = 0u; i < cnt; i++)
     {
-        uint8              pb[16];
         unsigned long long base = 0ull;
         unsigned long long len  = 0ull;
         long long          r;
-        uint32             k;
 
-        if(arkrtos_copy_from_user(
-               pb,
-               (const void *)(unsigned long)(uvec +
-                   ((unsigned long)i * 2ul * (unsigned long)pair)),
-               pair * 2u) != 0)
-        {
-            return (done > 0ull) ? (long long)done : -LX_EFAULT;
-        }
-        for(k = 0u; k < pair; k++)
-        {
-            base |= ((unsigned long long)pb[k]) << (8u * k);
-            len  |= ((unsigned long long)pb[pair + k]) << (8u * k);
-        }
+        if(lx_aio_vec_get(uvec, i, &base, &len) != 0) { break; }
         if(len == 0ull)
         {
             continue;
         }
-        if((len > 0x7FFFFFFFull) || ((done + len) > 0x7FFFFFFFull))
+        if(done >= LX_AIO_MAX_RW)
         {
-            return (done > 0ull) ? (long long)done : -LX_EINVAL;
+            break;
+        }
+        if(len > (LX_AIO_MAX_RW - done))
+        {
+            len = LX_AIO_MAX_RW - done;
         }
         r = lx_aio_rw(idx, wr, (unsigned long)base, len,
                       off + (long long)done);
@@ -30358,39 +30503,28 @@ static long long lx_aio_run_vec(int32 idx, int32 wr, unsigned long uvec,
     return (long long)done;
 }
 
-/* 跑一条 iocb：返回字节数（>=0）或负 errno。 */
-static long long lx_aio_run(const uint8 *iocb)
+/* 跑一条 iocb：返回字节数（>=0）或负 errno。opcode/fildes/访问模式/目录
+ * 能力/iovec 表/偏移/FSYNC 字段都已在 lx_aio_precheck 与 lx_io_submit 里判过，
+ * 这里只剩完成期才知道的错误：buf 空指针、iov_base/目的地址坏、只读卷写、
+ * 无 pread 语义的对象（管道 / socket / 控制台本体）。 */
+static long long lx_aio_run(const uint8 *iocb, uint16 op, int32 idx)
 {
-    uint16             op  = lx_aio_ld16(iocb + LX_IOCB_LIO);
-    uint32             fd  = lx_aio_ld32(iocb + LX_IOCB_FILDES);
     unsigned long long buf = lx_aio_ld64(iocb + LX_IOCB_BUF);
     unsigned long long nb  = lx_aio_ld64(iocb + LX_IOCB_NBYTES);
     long long          off = (long long)lx_aio_ld64(iocb + LX_IOCB_OFFSET);
-    int32              idx;
 
-    /* T44：aio_flags 未知位忽略（内核只按位测试 RESFD/IOPRIO）；RESFD 的校验
-     * 与通知在 lx_io_submit 里；NOOP 无分支，落入下面的 opcode 白名单。 */
-    if((op == LX_IOCB_CMD_POLL) || (op > LX_IOCB_CMD_PWRITEV))
-    {
-        return -LX_EINVAL;
-    }
-    if(off < 0)
-    {
-        return -LX_EINVAL;
-    }
-    idx = lx_fd_find((int32)fd);
-    if(idx < 0)
-    {
-        return -LX_EBADF;
-    }
     if((op == LX_IOCB_CMD_FSYNC) || (op == LX_IOCB_CMD_FDSYNC))
     {
         return 0;                   /* 只读卷上没有待刷数据 */
     }
-    if((op != LX_IOCB_CMD_PREAD) && (op != LX_IOCB_CMD_PWRITE) &&
-       (op != LX_IOCB_CMD_PREADV) && (op != LX_IOCB_CMD_PWRITEV))
+    if(idx < 0)
     {
-        return -LX_EINVAL;
+        return -LX_ESPIPE;          /* 无别名标准流（控制台本体）没有 pread 语义 */
+    }
+    if((op == LX_IOCB_CMD_PREADV) || (op == LX_IOCB_CMD_PWRITEV))
+    {
+        return lx_aio_run_vec(idx, (op == LX_IOCB_CMD_PWRITEV),
+                              (unsigned long)buf, (uint32)nb, off);
     }
     if(nb == 0ull)
     {
@@ -30399,19 +30533,6 @@ static long long lx_aio_run(const uint8 *iocb)
     if(buf == 0ull)
     {
         return -LX_EFAULT;
-    }
-    if((op == LX_IOCB_CMD_PREADV) || (op == LX_IOCB_CMD_PWRITEV))
-    {
-        if(nb > (unsigned long long)LX_IOV_MAX)
-        {
-            return -LX_EINVAL;
-        }
-        return lx_aio_run_vec(idx, (op == LX_IOCB_CMD_PWRITEV),
-                              (unsigned long)buf, (uint32)nb, off);
-    }
-    if(nb > 0x7FFFFFFFull)
-    {
-        return -LX_EINVAL;
     }
     return lx_aio_rw(idx, (op == LX_IOCB_CMD_PWRITE), (unsigned long)buf,
                      nb, off);
@@ -30512,6 +30633,8 @@ static int32 lx_io_submit(void *p_ctx)
         uint32             fildes;
         uint16             op;
         int32              oi;
+        int32              idx;
+        int32              rc;
 
         if(s_aio[ci].count >= LX_AIO_RING_MAX)
         {
@@ -30545,8 +30668,23 @@ static int32 lx_io_submit(void *p_ctx)
         {
             return (submitted > 0) ? submitted : -LX_EINVAL;
         }
+        /* T45：宽度/size_t 溢出检查在 fildes/resfd/opcode 之前：ILP32 的
+         * aio_buf 必须放得进 32 位、aio_nbytes 必须非负（< 2G）；LP64 只要
+         * aio_nbytes 作为 ssize_t 非负。 */
+#if (LX_ABI_ILP32 == 1)
+        if((lx_aio_ld64(iocb + LX_IOCB_BUF) > 0xFFFFFFFFull) ||
+           (lx_aio_ld64(iocb + LX_IOCB_NBYTES) > 0x7FFFFFFFull))
+        {
+            return (submitted > 0) ? submitted : -LX_EINVAL;
+        }
+#else
+        if(lx_aio_ld64(iocb + LX_IOCB_NBYTES) > 0x7FFFFFFFFFFFFFFFull)
+        {
+            return (submitted > 0) ? submitted : -LX_EINVAL;
+        }
+#endif
         fildes = lx_aio_ld32(iocb + LX_IOCB_FILDES);
-        if(lx_aio_fd_live(fildes) == 0u)
+        if(lx_aio_fd_resolve(fildes, &idx) != 0)
         {
             return (submitted > 0) ? submitted : -LX_EBADF;
         }
@@ -30566,7 +30704,12 @@ static int32 lx_io_submit(void *p_ctx)
         {
             return (submitted > 0) ? submitted : -LX_EINVAL;
         }
-        res = lx_aio_run(iocb);
+        rc = lx_aio_precheck(iocb, op, idx);
+        if(rc < 0)
+        {
+            return (submitted > 0) ? submitted : rc;
+        }
+        res = lx_aio_run(iocb, op, idx);
         lx_st_zero(ev, LX_IOEV_BYTES);
         lx_st_put64(ev, LX_IOEV_DATA, lx_aio_ld64(iocb + LX_IOCB_DATA));
         lx_st_put64(ev, LX_IOEV_OBJ, iocbp);

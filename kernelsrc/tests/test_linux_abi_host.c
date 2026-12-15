@@ -22278,12 +22278,12 @@ static void t_t9(t_ctx *c)
 
     t9_iocb(T9_IOCB_OFF, T9_IOCB_PWRITE, (uint32)ffd,
             u_ptr(T9_BUF_OFF), 4ull, 0, 0ull, 0u, 0u);
-    (void)t9_submit(c, ctx, T9_IOCB_OFF, 1u);
-    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EBADF),
+         "T9: 只读文件 PWRITE 提交期 = -EBADF（T45 订正）");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 0UL, 1UL,
                 u_ptr(T9_EV_OFF), 0UL);
-    t64 = u_get64(T9_EV_OFF + 16u);
-    ck_u((unsigned long)t64, (unsigned long)(unsigned int)(-T_EROFS),
-         "T9: 真文件 PWRITE = -EROFS");
+    ck_ret(c, 0, "T9: 只读文件 PWRITE 提交失败不产生事件");
 
     g_read_rc = -11;
     t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)ffd,
@@ -22318,12 +22318,12 @@ static void t_t9(t_ctx *c)
     ck(dfd >= 3, "T9: 只读打开目录");
     t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)dfd,
             u_ptr(T9_BUF_OFF), 4ull, 0, 0ull, 0u, 0u);
-    (void)t9_submit(c, ctx, T9_IOCB_OFF, 1u);
-    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T9: 目录 fd 上的 PREAD 提交期 = -EINVAL（T45 订正）");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 0UL, 1UL,
                 u_ptr(T9_EV_OFF), 0UL);
-    t64 = u_get64(T9_EV_OFF + 16u);
-    ck_u((unsigned long)t64, (unsigned long)(unsigned int)(-T_EISDIR),
-         "T9: 目录 fd 上的 PREAD = -EISDIR");
+    ck_ret(c, 0, "T9: 目录 PREAD 提交失败不产生事件");
     (void)call(c, T_NR_CLOSE, (unsigned long)dfd, 0UL, 0UL, 0UL);
     g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
     g_stat_size = 300u;
@@ -22370,12 +22370,12 @@ static void t_t9(t_ctx *c)
 
     t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
             u_ptr(T9_BUF_OFF), 2ull, -1, 0ull, 0u, 0u);
-    (void)t9_submit(c, ctx, T9_IOCB_OFF, 1u);
-    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T9: 负偏移 提交期 = -EINVAL（T45 订正）");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 0UL, 1UL,
                 u_ptr(T9_EV_OFF), 0UL);
-    t64 = u_get64(T9_EV_OFF + 16u);
-    ck_u((unsigned long)t64, (unsigned long)(unsigned int)(-T_EINVAL),
-         "T9: 负偏移 = -EINVAL");
+    ck_ret(c, 0, "T9: 负偏移提交失败不产生事件");
 
     t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
             u_ptr(T9_BUF_OFF), 0ull, 0, 0ull, 0u, 0u);
@@ -22396,12 +22396,19 @@ static void t_t9(t_ctx *c)
 
     t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
             u_ptr(T9_BUF_OFF), 0x80000000ull, 0, 0ull, 0u, 0u);
-    (void)t9_submit(c, ctx, T9_IOCB_OFF, 1u);
+#if (T_ABI_ILP32 == 1)
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T9: nbytes 超 2G 提交期 = -EINVAL（T45 订正，ILP32）");
+#else
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+         "T9: nbytes 2G 在 LP64 被接受（T45 订正）");
     (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
                 u_ptr(T9_EV_OFF), 0UL);
     t64 = u_get64(T9_EV_OFF + 16u);
-    ck_u((unsigned long)t64, (unsigned long)(unsigned int)(-T_EINVAL),
-         "T9: nbytes 超 2G = -EINVAL");
+    ck_u((unsigned long)t64, 8UL,
+         "T9: LP64 nbytes 2G 短读 memfd 8 字节");
+#endif
 
     /* ---------------- PREADV / PWRITEV ---------------- */
     t9_iov(0u, u_ptr(T9_BUF_OFF + 0xA0u), 3ull);
@@ -22448,22 +22455,25 @@ static void t_t9(t_ctx *c)
     /* 段表坏 / 单段超 2G / 短读 */
     t9_iocb(T9_IOCB_OFF, T9_IOCB_PREADV, (uint32)mfd, 0x1UL, 2ull, 0,
             0ull, 0u, 0u);
-    (void)t9_submit(c, ctx, T9_IOCB_OFF, 1u);
-    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
-                u_ptr(T9_EV_OFF), 0UL);
-    t64 = u_get64(T9_EV_OFF + 16u);
-    ck_u((unsigned long)t64, (unsigned long)(unsigned int)(-T_EFAULT),
-         "T9: iovec 表坏 = -EFAULT");
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EFAULT),
+         "T9: iovec 表坏 提交期 = -EFAULT（T45 订正）");
 
     t9_iov(0u, u_ptr(T9_BUF_OFF + 0xA0u), 0x80000000ull);
     t9_iocb(T9_IOCB_OFF, T9_IOCB_PREADV, (uint32)mfd,
             u_ptr(T9_IOV_OFF), 1ull, 0, 0ull, 0u, 0u);
-    (void)t9_submit(c, ctx, T9_IOCB_OFF, 1u);
+#if (T_ABI_ILP32 == 1)
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T9: 单段超 2G 提交期 = -EINVAL（T45 订正，ILP32）");
+#else
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+         "T9: 单段 2G 在 LP64 被接受（T45 订正）");
     (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
                 u_ptr(T9_EV_OFF), 0UL);
     t64 = u_get64(T9_EV_OFF + 16u);
-    ck_u((unsigned long)t64, (unsigned long)(unsigned int)(-T_EINVAL),
-         "T9: 单段超 2G = -EINVAL");
+    ck_u((unsigned long)t64, 8UL, "T9: LP64 单段 2G 短读 8 字节");
+#endif
 
     t9_iov(0u, u_ptr(T9_BUF_OFF + 0xA0u), 3ull);
     t9_iov(1u, u_ptr(T9_BUF_OFF + 0xB0u), 20ull);
@@ -22478,12 +22488,9 @@ static void t_t9(t_ctx *c)
     /* 段数超 UIO_MAXIOV */
     t9_iocb(T9_IOCB_OFF, T9_IOCB_PREADV, (uint32)mfd,
             u_ptr(T9_IOV_OFF), 1025ull, 0, 0ull, 0u, 0u);
-    (void)t9_submit(c, ctx, T9_IOCB_OFF, 1u);
-    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
-                u_ptr(T9_EV_OFF), 0UL);
-    t64 = u_get64(T9_EV_OFF + 16u);
-    ck_u((unsigned long)t64, (unsigned long)(unsigned int)(-T_EINVAL),
-         "T9: 段数超 1024 = -EINVAL");
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T9: 段数超 1024 提交期 = -EINVAL（T45 订正）");
 
     /* ---------------- io_cancel / io_getevents 参数校验 ---------------- */
     (void)call(c, T_NR_IO_CANCEL, 0UL, u_ptr(T9_IOCB_OFF), u_ptr(T9_EV_OFF),
@@ -34458,7 +34465,6 @@ static void t_t44(t_ctx *c)
         uint32 fi;
         int32  efd;
         int32  efd_s;
-        int32  ffd;
 
         (void)call(c, T_NR_EVENTFD2, 0UL, (unsigned long)T_EFD_NONBLOCK, 0UL,
                    0UL);
@@ -34674,35 +34680,507 @@ static void t_t44(t_ctx *c)
                     u_ptr(T9_EV_OFF), 0UL);
         ck_ret(c, 2, "T44 判据8: 两条事件取走");
 
-        /* 判据9：错误完成（只读文件 PWRITE → -EROFS）也通知 */
-        g_read_rc   = 0;
-        g_synth_any = 0;
-        g_file_len  = 64u;
-        memset(g_file, 0x41, 64u);
-        u_put_str(T_PATH_OFF, "/f44");
-        (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
-                   u_ptr(T_PATH_OFF), (unsigned long)T_O_RDONLY, 0UL);
-        ffd = (int32)c->ret;
-        ck(ffd >= 3, "T44 判据9: 打开只读文件");
-        t9_iocb(T9_IOCB_OFF, T9_IOCB_PWRITE, (uint32)ffd,
-                u_ptr(T9_BUF_OFF), 1ull, 0, 0xA1ull, T9_FLAG_RESFD,
+        /* 判据9（T45 订正）：错误完成也通知 —— 只读文件 PWRITE 在 T45 起是
+         * 提交期 -EBADF，改用完成期才发现的 memfd PREAD 目的地址拷贝失败
+         * （-EFAULT）作为错误完成源。 */
+        g_to_budget = 0;
+        t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
+                u_ptr(T9_BUF_OFF + 0x20u), 1ull, 0, 0xA1ull, T9_FLAG_RESFD,
                 (uint32)efd);
         ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
-             "T44 判据9: PWRITE 提交回 1");
+             "T44 判据9: PREAD 提交回 1");
+        g_to_budget = -1;
         ck_u(t44_ev_read(c, efd, 8, "T44 判据9: 错误完成也通知"), 1UL,
              "T44 判据9: 计数 = 1");
         (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
                     u_ptr(T9_EV_OFF), 0UL);
         ck_ret(c, 1, "T44 判据9: 事件在环里");
         ck_u((unsigned long)u_get64(T9_EV_OFF + 16u),
-             (unsigned long)(unsigned int)(-T_EROFS),
-             "T44 判据9: event.res = -EROFS");
-        (void)call(c, T_NR_CLOSE, (unsigned long)ffd, 0UL, 0UL, 0UL);
+             (unsigned long)(unsigned int)(-T_EFAULT),
+             "T44 判据9: event.res = -EFAULT");
     }
 #endif
 
     fresh(c);
 }
+/* T45：POSIX AIO 提交期字段校验与访问模式对齐（判据见
+ * docs/Linux二进制100%兼容-T45-POSIX-AIO-提交期校验与访问模式-选型与判据.md）。 */
+static void t_t45(t_ctx *c)
+{
+    unsigned long long ctx = 0ull;
+    unsigned long long t64;
+    int32  mfd;
+    int32  ffd;
+    int32  dfd;
+    int32  rfd;
+    int32  wfd;
+    int32  fds[2];
+    uint32 i;
+
+    fresh(c);
+    u_put64(T9_CTX_OFF, 0ull);
+    (void)call(c, T_NR_IO_SETUP, 8UL, u_ptr(T9_CTX_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T45: io_setup(8) → 0");
+    ctx = u_get64(T9_CTX_OFF);
+    ck(ctx != 0ull, "T45: io_setup 回非零 cookie");
+
+    u_put_str(T_PATH_OFF, "a45");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    mfd = (int32)c->ret;
+    ck(mfd >= 3, "T45: memfd 建好");
+    memcpy(&g_user[T9_BUF_OFF], "ABCDEFGH", 8u);
+    (void)call(c, T_NR_WRITE, (unsigned long)mfd, u_ptr(T9_BUF_OFF), 8UL,
+               0UL);
+    ck_ret(c, 8, "T45: memfd 写 8 字节");
+
+    (void)call(c, T_NR_PIPE2, u_ptr(T_IOV_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T45: 建管道");
+    u_get(T_IOV_OFF, fds, 8u);
+    rfd = fds[0];
+    wfd = fds[1];
+
+    g_read_rc   = 0;
+    g_synth_any = 0;
+    g_file_len  = 200u;
+    for(i = 0u; i < g_file_len; i++)
+    {
+        g_file[i] = (uint8)(i & 0xFFu);
+    }
+    u_put_str(T_PATH_OFF, "/f45");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               0UL, 0UL);
+    ffd = (int32)c->ret;
+    ck(ffd >= 3, "T45: 打开只读文件");
+
+    g_stat_rc   = 0;
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+    g_stat_size = 0u;
+    u_put_str(T_PATH_OFF, "/d45");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               0UL, 0UL);
+    dfd = (int32)c->ret;
+    ck(dfd >= 3, "T45: 打开只读目录");
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    g_stat_size = 300u;
+
+    /* ---------------- 判据1：宽度检查最前 ---------------- */
+#if (T_ABI_ILP32 == 1)
+    /* aio_buf = 4G（ILP32 放不进 32 位） */
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
+            (unsigned long)u_ptr(T9_BUF_OFF), 1ull, 0, 0ull, 0u, 0u);
+    u_put64(T9_IOCB_OFF + 24u, 0x100000000ull);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T45 判据1: ILP32 aio_buf > 4G = -EINVAL");
+    /* aio_nbytes = 2G（ILP32 ssize_t 放不下） */
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
+            u_ptr(T9_BUF_OFF + 0x20u), 0x80000000ull, 0, 0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T45 判据1: ILP32 aio_nbytes > 2G = -EINVAL");
+    /* 宽度先于坏 fildes / 坏 opcode / 坏 resfd */
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, 99u,
+            (unsigned long)u_ptr(T9_BUF_OFF), 0x80000000ull, 0, 0ull, 0u,
+            0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T45 判据1: 宽度先于坏 fildes = -EINVAL");
+    t9_iocb(T9_IOCB_OFF, 99u, (uint32)mfd,
+            (unsigned long)u_ptr(T9_BUF_OFF), 0x80000000ull, 0, 0ull, 0u,
+            0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T45 判据1: 宽度先于坏 opcode = -EINVAL");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
+            (unsigned long)u_ptr(T9_BUF_OFF), 0x80000000ull, 0, 0ull,
+            T9_FLAG_RESFD, 999u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T45 判据1: 宽度先于坏 resfd = -EINVAL");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 0UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    ck_ret(c, 0, "T45 判据1: 宽度失败不压事件");
+#else
+    /* LP64：aio_nbytes = LLONG_MAX+1（ssize_t 负）→ 提交期 -EINVAL */
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
+            u_ptr(T9_BUF_OFF + 0x20u), 0x8000000000000000ull, 0, 0ull, 0u,
+            0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T45 判据1: LP64 aio_nbytes > LLONG_MAX = -EINVAL");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 0UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    ck_ret(c, 0, "T45 判据1: LP64 宽度失败不压事件");
+    /* aio_nbytes = LLONG_MAX → 提交成功、按 MAX_RW 钳制后短读 8 字节 */
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
+            u_ptr(T9_BUF_OFF + 0x20u), 0x7FFFFFFFFFFFFFFFull, 0, 0ull, 0u,
+            0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+         "T45 判据1: LP64 aio_nbytes = LLONG_MAX 提交回 1");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    t64 = u_get64(T9_EV_OFF + 16u);
+    ck_u((unsigned long)t64, 8UL, "T45 判据1: LP64 大 nbytes 短读 8 字节");
+    /* LP64 aio_buf = 4G 不做宽度拒绝，完成期 -EFAULT */
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
+            (unsigned long)u_ptr(T9_BUF_OFF), 4ull, 0, 0ull, 0u, 0u);
+    u_put64(T9_IOCB_OFF + 24u, 0x100000000ull);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+         "T45 判据1: LP64 aio_buf=4G 提交回 1");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    t64 = u_get64(T9_EV_OFF + 16u);
+    ck_u((unsigned long)t64, (unsigned long)(unsigned int)(-T_EFAULT),
+         "T45 判据1: LP64 aio_buf=4G 完成 = -EFAULT");
+#endif
+
+    /* ---------------- 判据2：访问模式（提交期 EBADF） ---------------- */
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PWRITE, (uint32)ffd,
+            u_ptr(T9_BUF_OFF), 4ull, 0, 0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EBADF),
+         "T45 判据2: 只读文件 PWRITE = -EBADF");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PWRITEV, (uint32)ffd, 0x1UL, 1ull, 0,
+            0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EBADF),
+         "T45 判据2: 只读文件 PWRITEV + 坏表 = -EBADF（模式先于导入）");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)wfd,
+            u_ptr(T9_BUF_OFF + 0x20u), 2ull, 0, 0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EBADF),
+         "T45 判据2: 管道写端 PREAD = -EBADF");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREADV, (uint32)wfd,
+            u_ptr(T9_IOV_OFF), 1ull, 0, 0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EBADF),
+         "T45 判据2: 管道写端 PREADV = -EBADF");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PWRITE, (uint32)rfd,
+            u_ptr(T9_BUF_OFF), 2ull, 0, 0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EBADF),
+         "T45 判据2: 管道读端 PWRITE = -EBADF");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)wfd,
+            u_ptr(T9_BUF_OFF + 0x20u), 2ull, -1, 0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EBADF),
+         "T45 判据2: 管道写端 PREAD + off=-1 = -EBADF（模式先于偏移）");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 0UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    ck_ret(c, 0, "T45 判据2: 访问模式失败不压事件");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PWRITE, (uint32)wfd,
+            u_ptr(T9_BUF_OFF), 2ull, 0, 0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+         "T45 判据2: 管道写端 PWRITE 提交回 1");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    t64 = u_get64(T9_EV_OFF + 16u);
+    ck_u((unsigned long)t64, (unsigned long)(unsigned int)(-T_ESPIPE),
+         "T45 判据2: 管道写端 PWRITE 完成 = -ESPIPE");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PWRITE, (uint32)mfd,
+            u_ptr(T9_BUF_OFF), 2ull, 0, 0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+         "T45 判据2: memfd PWRITE 提交回 1");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    t64 = u_get64(T9_EV_OFF + 16u);
+    ck_u((unsigned long)t64, 2UL, "T45 判据2: memfd PWRITE res = 2");
+
+    /* ---------------- 判据3：目录 ---------------- */
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)dfd,
+            u_ptr(T9_BUF_OFF), 4ull, 0, 0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T45 判据3: 目录 PREAD = -EINVAL");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREADV, (uint32)dfd, 0x1UL, 1ull, 0,
+            0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T45 判据3: 目录 PREADV + 坏表 = -EINVAL（能力先于导入）");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PWRITE, (uint32)dfd,
+            u_ptr(T9_BUF_OFF), 4ull, 0, 0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EBADF),
+         "T45 判据3: 目录 PWRITE = -EBADF");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PWRITEV, (uint32)dfd, 0x1UL, 1ull, 0,
+            0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EBADF),
+         "T45 判据3: 目录 PWRITEV + 坏表 = -EBADF");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)dfd,
+            u_ptr(T9_BUF_OFF), 4ull, -1, 0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T45 判据3: 目录 PREAD + off=-1 = -EINVAL");
+
+    /* ---------------- 判据4/5：iovec 导入与偏移 ---------------- */
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREADV, (uint32)mfd, 0x1UL, 2ull, 0,
+            0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EFAULT),
+         "T45 判据4: 坏 iovec 表 = -EFAULT");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREADV, (uint32)mfd, 0x1UL, 2ull, -1,
+            0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EFAULT),
+         "T45 判据4: 坏表 + off=-1 = -EFAULT（导入先于偏移）");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREADV, (uint32)mfd, 0x1UL, 1025ull, 0,
+            0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T45 判据4: nb=1025 + 坏表 = -EINVAL（段数先于导入）");
+    t9_iov(0u, 1UL, 2ull);
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREADV, (uint32)mfd,
+            u_ptr(T9_IOV_OFF), 1ull, 0, 0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+         "T45 判据4: iov_base=1 提交回 1");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    t64 = u_get64(T9_EV_OFF + 16u);
+    ck_u((unsigned long)t64, (unsigned long)(unsigned int)(-T_EFAULT),
+         "T45 判据4: iov_base 坏在完成期 = -EFAULT");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREADV, (uint32)mfd,
+            u_ptr(T9_IOV_OFF), 0ull, 0, 0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+         "T45 判据4: nb=0 提交回 1");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    t64 = u_get64(T9_EV_OFF + 16u);
+    ck_u((unsigned long)t64, 0UL, "T45 判据4: nb=0 res = 0");
+    t9_iov(0u, 1UL, 0ull);
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREADV, (uint32)mfd,
+            u_ptr(T9_IOV_OFF), 1ull, 0, 0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+         "T45 判据4: len=0 base=1 提交回 1");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    t64 = u_get64(T9_EV_OFF + 16u);
+    ck_u((unsigned long)t64, 0UL, "T45 判据4: len=0 base=1 res = 0");
+#if (T_ABI_ILP32 == 1)
+    t9_iov(0u, u_ptr(T9_BUF_OFF + 0xA0u), 0xFFFFFFFFull);
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREADV, (uint32)mfd,
+            u_ptr(T9_IOV_OFF), 1ull, 0, 0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T45 判据4: ILP32 单段总长 > 2G = -EINVAL");
+    t9_iov(0u, u_ptr(T9_BUF_OFF + 0xA0u), 0x40000000ull);
+    t9_iov(1u, u_ptr(T9_BUF_OFF + 0xB0u), 0x40000000ull);
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREADV, (uint32)mfd,
+            u_ptr(T9_IOV_OFF), 2ull, 0, 0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T45 判据4: ILP32 两段总长 2G = -EINVAL");
+#else
+    t9_iov(0u, u_ptr(T9_BUF_OFF + 0xA0u), 0x8000000000000000ull);
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREADV, (uint32)mfd,
+            u_ptr(T9_IOV_OFF), 1ull, 0, 0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T45 判据4: LP64 单段总长 > LLONG_MAX = -EINVAL");
+    t9_iov(0u, u_ptr(T9_BUF_OFF + 0xA0u), 0x40000000ull);
+    t9_iov(1u, u_ptr(T9_BUF_OFF + 0xB0u), 0x40000000ull);
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREADV, (uint32)mfd,
+            u_ptr(T9_IOV_OFF), 2ull, 0, 0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+         "T45 判据4: LP64 两段各 1G 提交回 1");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    t64 = u_get64(T9_EV_OFF + 16u);
+    ck_u((unsigned long)t64, 8UL, "T45 判据4: LP64 两段 2G 短读 8 字节");
+#endif
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
+            u_ptr(T9_BUF_OFF + 0x20u), 0ull, -1, 0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T45 判据5: off=-1 + nbytes=0 = -EINVAL");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
+            u_ptr(T9_BUF_OFF + 0x20u), 0ull, 0x7FFFFFFFFFFFFFFFll, 0ull,
+            0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+         "T45 判据5: off=LLONG_MAX + nbytes=0 提交回 1");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    t64 = u_get64(T9_EV_OFF + 16u);
+    ck_u((unsigned long)t64, 0UL, "T45 判据5: off=LLONG_MAX nbytes=0 res=0");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
+            u_ptr(T9_BUF_OFF + 0x20u), 1ull, 0x7FFFFFFFFFFFFFFFll, 0ull,
+            0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T45 判据5: off=LLONG_MAX + nbytes=1 = -EINVAL");
+    t9_iov(0u, u_ptr(T9_BUF_OFF + 0xA0u), 4ull);
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREADV, (uint32)mfd,
+            u_ptr(T9_IOV_OFF), 1ull, 0x7FFFFFFFFFFFFFFCll, 0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T45 判据5: PREADV off=LLONG_MAX-3 len=4 = -EINVAL");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREADV, (uint32)mfd,
+            u_ptr(T9_IOV_OFF), 1ull, 0x7FFFFFFFFFFFFFFBll, 0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+         "T45 判据5: PREADV off=LLONG_MAX-4 len=4 提交回 1");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    t64 = u_get64(T9_EV_OFF + 16u);
+    ck_u((unsigned long)t64, 0UL,
+         "T45 判据5: PREADV off=LLONG_MAX-4 len=4 res = 0");
+
+    /* ---------------- 判据6：FSYNC / FDSYNC ---------------- */
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_FSYNC, (uint32)mfd, 0UL, 0ull, 0, 0ull,
+            0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+         "T45 判据6: memfd FSYNC 提交回 1");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    t64 = u_get64(T9_EV_OFF + 16u);
+    ck_u((unsigned long)t64, 0UL, "T45 判据6: memfd FSYNC res = 0");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_FDSYNC, (uint32)mfd, 0UL, 0ull, 0, 0ull,
+            0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+         "T45 判据6: memfd FDSYNC 提交回 1");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_FSYNC, (uint32)dfd, 0UL, 0ull, 0, 0ull,
+            0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+         "T45 判据6: 目录 FSYNC 提交回 1");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    t64 = u_get64(T9_EV_OFF + 16u);
+    ck_u((unsigned long)t64, 0UL, "T45 判据6: 目录 FSYNC res = 0");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_FSYNC, (uint32)ffd, 0UL, 0ull, 0, 0ull,
+            0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+         "T45 判据6: 只读文件 FSYNC 提交回 1");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    t64 = u_get64(T9_EV_OFF + 16u);
+    ck_u((unsigned long)t64, 0UL, "T45 判据6: 只读文件 FSYNC res = 0");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_FSYNC, (uint32)mfd,
+            u_ptr(T9_BUF_OFF), 0ull, 0, 0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T45 判据6: FSYNC buf 非零 = -EINVAL");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_FSYNC, (uint32)mfd, 0UL, 0ull, 5, 0ull,
+            0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T45 判据6: FSYNC offset 非零 = -EINVAL");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_FSYNC, (uint32)mfd, 0UL, 1ull, 0, 0ull,
+            0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T45 判据6: FSYNC nbytes 非零 = -EINVAL");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_FSYNC, (uint32)mfd, 0UL, 0ull, 0, 0ull,
+            0u, 0u);
+    u_put32(T9_IOCB_OFF + 12u, 1u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T45 判据6: FSYNC aio_rw_flags 非零 = -EINVAL");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_FSYNC, (uint32)rfd, 0UL, 0ull, 0, 0ull,
+            0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T45 判据6: 管道读端 FSYNC = -EINVAL");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_FSYNC, (uint32)wfd, 0UL, 0ull, 0, 0ull,
+            0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T45 判据6: 管道写端 FSYNC = -EINVAL");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_FSYNC, 1u, 0UL, 0ull, 0, 0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EINVAL),
+         "T45 判据6: 无别名标准流 fd 1 FSYNC = -EINVAL");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_FSYNC, 999u, u_ptr(T9_BUF_OFF), 1ull, 3,
+            0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+         (unsigned long)(unsigned int)(-T_EBADF),
+         "T45 判据6: 坏 fd 999 + 字段非零 = -EBADF（fildes 先于字段）");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 0UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    ck_ret(c, 0, "T45 判据6: FSYNC 失败不压事件");
+
+    /* ---------------- 判据7：运行期 ---------------- */
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, 0u, u_ptr(T9_BUF_OFF + 0x20u),
+            2ull, 0, 0ull, 0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+         "T45 判据7: 无别名标准流 fd 0 PREAD 提交回 1");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    t64 = u_get64(T9_EV_OFF + 16u);
+    ck_u((unsigned long)t64, (unsigned long)(unsigned int)(-T_ESPIPE),
+         "T45 判据7: 无别名标准流 PREAD 完成 = -ESPIPE");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd, 1UL, 0ull, 0, 0ull,
+            0u, 0u);
+    ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+         "T45 判据7: buf=1 n=0 提交回 1");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    t64 = u_get64(T9_EV_OFF + 16u);
+    ck_u((unsigned long)t64, 0UL, "T45 判据7: buf=1 n=0 完成 = 0");
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    {
+        int32 wfd2;
+
+        u_put_str(T_PATH_OFF, "/fw45");
+        (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+                   u_ptr(T_PATH_OFF), (unsigned long)T_O_RDWR, 0UL);
+        wfd2 = (int32)c->ret;
+        ck(wfd2 >= 3, "T45 判据7: O_RDWR 打开文件");
+        t9_iocb(T9_IOCB_OFF, T9_IOCB_PWRITE, (uint32)wfd2,
+                u_ptr(T9_BUF_OFF), 4ull, 0, 0ull, 0u, 0u);
+        ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+             "T45 判据7: O_RDWR 文件 PWRITE 提交回 1");
+        (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                    u_ptr(T9_EV_OFF), 0UL);
+        t64 = u_get64(T9_EV_OFF + 16u);
+        ck_u((unsigned long)t64, (unsigned long)(unsigned int)(-T_EROFS),
+             "T45 判据7: O_RDWR 文件 PWRITE 完成 = -EROFS");
+        (void)call(c, T_NR_CLOSE, (unsigned long)wfd2, 0UL, 0UL, 0UL);
+    }
+#endif
+
+    /* ---------------- 判据8：提交期失败无副作用（SELECT 档 eventfd） ------ */
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    {
+        int32 efd;
+
+        (void)call(c, T_NR_EVENTFD2, 0UL, (unsigned long)T_EFD_NONBLOCK,
+                   0UL, 0UL);
+        efd = (int32)c->ret;
+        ck(efd >= 3, "T45 判据8: eventfd 建好");
+        t9_iocb(T9_IOCB_OFF, T9_IOCB_PWRITE, (uint32)ffd,
+                u_ptr(T9_BUF_OFF), 3ull, 0, 0xB1ull, T9_FLAG_RESFD,
+                (uint32)efd);
+        ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u),
+             (unsigned long)(unsigned int)(-T_EBADF),
+             "T45 判据8: 提交期失败（只读文件 PWRITE）= -EBADF");
+        ck_u(t44_ev_read(c, efd, -T_EAGAIN,
+                         "T45 判据8: 提交期失败不通知 eventfd"),
+             0xDEADBEEFUL, "T45 判据8: 读空不改缓冲");
+        (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 0UL, 1UL,
+                    u_ptr(T9_EV_OFF), 0UL);
+        ck_ret(c, 0, "T45 判据8: 提交期失败不压事件");
+        t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)mfd,
+                u_ptr(T9_BUF_OFF + 0x20u), 1ull, 0, 0xB2ull, T9_FLAG_RESFD,
+                (uint32)efd);
+        ck_u((unsigned long)t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1UL,
+             "T45 判据8: 成功一条提交回 1");
+        ck_u(t44_ev_read(c, efd, 8, "T45 判据8: 成功一条通知"),
+             1UL, "T45 判据8: 计数 = 1");
+        (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                    u_ptr(T9_EV_OFF), 0UL);
+        ck_ret(c, 1, "T45 判据8: 成功一条事件在环里");
+        (void)call(c, T_NR_CLOSE, (unsigned long)efd, 0UL, 0UL, 0UL);
+    }
+#endif
+
+    (void)call(c, T_NR_CLOSE, (unsigned long)dfd, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_CLOSE, (unsigned long)ffd, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_CLOSE, (unsigned long)rfd, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_CLOSE, (unsigned long)wfd, 0UL, 0UL, 0UL);
+    fresh(c);
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 int main(void)
@@ -34782,6 +35260,7 @@ int main(void)
     t_t42(&c);
     t_t43(&c);
     t_t44(&c);
+    t_t45(&c);
 #endif
     t_compat_t2d(&c);
     t_flock(&c);
