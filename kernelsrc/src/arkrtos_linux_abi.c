@@ -851,6 +851,7 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_E2BIG                    (7)
 #define LX_ENOEXEC                  (8)
 #define LX_EBADF                    (9)
+#define LX_EXDEV                   (18)
 #define LX_ECHILD                   (10)
 #define LX_EAGAIN                   (11)
 #define LX_EACCES                   (13)
@@ -17767,17 +17768,407 @@ static int32 lx_getcwd(void *p_ctx)
     return (int32)(n + 1u);         /* Linux 回的是长度（含 NUL），不是 0 */
 }
 
-/* openat2(437)：openat + 一个显式的 struct open_how。
- *
- * 只认**本层真能兑现**的那几个 resolve 位：
- *   - RESOLVE_NO_SYMLINKS(0x04) / RESOLVE_NO_MAGICLINKS(0x02)：本层没有
- *     symlink，自然成立；
- *   - RESOLVE_NO_XDEV / RESOLVE_BENEATH / RESOLVE_IN_ROOT：都要求「跨没跨
- *     挂载点」「相对某个根」这种本层没有的记账，如实 -EINVAL。
- * size 只认 VER0(24)。更大只接受「多出来的字节全 0」，否则 -E2BIG。 */
-#define LX_OPEN_HOW_VER0            (24u)
+#define LX_RESOLVE_NO_XDEV          (0x01ul)
 #define LX_RESOLVE_NO_MAGICLINKS    (0x02ul)
 #define LX_RESOLVE_NO_SYMLINKS      (0x04ul)
+#define LX_RESOLVE_BENEATH          (0x08ul)
+#define LX_RESOLVE_IN_ROOT          (0x10ul)
+#define LX_RESOLVE_CACHED           (0x20ul)
+
+/* ---------------- T43：openat2 的带边界路径解析 ---------------- */
+
+/* 取 dirfd 对应的基准目录（绝对、归一后的路径）写到 out。AT_FDCWD 用 cwd，
+ * 否则必须是目录 fd：坏 fd -EBADF、非目录 -ENOTDIR。 */
+static int32 lx_t43_streq(const char *a, const char *b)
+{
+    while((*a != 0) && (*a == *b))
+    {
+        a++;
+        b++;
+    }
+    return (*a == *b) ? 1 : 0;
+}
+
+static int32 lx_t43_prefix_eq(const char *s, const char *pref, uint32 n)
+{
+    uint32 k;
+
+    for(k = 0u; k < n; k++)
+    {
+        if(s[k] != pref[k])
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int32 lx_dir_base(int32 dirfd, char *out, uint32 cap)
+{
+    const char *base;
+    uint32 blen = 0u;
+    uint32 k;
+
+    if(dirfd == LX_AT_FDCWD)
+    {
+        base = lx_proc_curp()->cwd;
+    }
+    else
+    {
+        int32 idx = lx_fd_find(dirfd);
+
+        if(idx < 0)
+        {
+            return -LX_EBADF;
+        }
+        if(s_fd[idx].kind != (uint8)LX_FD_DIR)
+        {
+            return -LX_ENOTDIR;
+        }
+        base = s_fd[idx].path;
+    }
+    if((base == 0) || (base[0] != '/'))
+    {
+        return -LX_ENOTDIR;
+    }
+    while(base[blen] != 0)
+    {
+        blen++;
+    }
+    if((blen + 1u) > cap)
+    {
+        return -LX_ENAMETOOLONG;
+    }
+    for(k = 0u; k <= blen; k++)
+    {
+        out[k] = base[k];
+    }
+    return 0;
+}
+
+/* 沿 base（归一后的绝对路径）逐组件走 rel，out 收结果。
+ * floor_len = 基准路径长度：`..` 弹到 floor_len 以下时，beneath=1 回 -EXDEV，
+ * beneath=0（IN_ROOT）在基准处钳住（当 "." 忽略）。rel 的前导 '/' 会被跳过
+ * （IN_ROOT 的绝对路径按「根 = base」解释）。 */
+static int32 lx_path_bounded_walk(const char *base, const char *rel,
+                                  char *out, uint32 cap, uint32 floor_len,
+                                  int32 beneath)
+{
+    uint32 olen = 0u;
+    uint32 i = 0u;
+
+    if((base == 0) || (rel == 0) || (out == 0) || (cap < 2u) ||
+       (base[0] != '/'))
+    {
+        return -LX_EINVAL;
+    }
+    while((base[olen] != 0) && ((olen + 1u) < cap))
+    {
+        out[olen] = base[olen];
+        olen++;
+    }
+    if(base[olen] != 0)
+    {
+        return -LX_ENAMETOOLONG;
+    }
+    out[olen] = 0;
+    while(rel[i] != 0)
+    {
+        uint32 start;
+        uint32 clen;
+        uint32 k;
+        uint32 extra;
+
+        while(rel[i] == '/')
+        {
+            i++;
+        }
+        start = i;
+        while((rel[i] != 0) && (rel[i] != '/'))
+        {
+            i++;
+        }
+        clen = i - start;
+        if(clen == 0u)
+        {
+            continue;
+        }
+        if((clen == 1u) && (rel[start] == '.'))
+        {
+            continue;
+        }
+        if((clen == 2u) && (rel[start] == '.') && (rel[start + 1u] == '.'))
+        {
+            if(olen <= floor_len)
+            {
+                if(beneath != 0)
+                {
+                    return -LX_EXDEV;   /* 越过基准：BENEATH 拒绝 */
+                }
+                continue;               /* IN_ROOT：在根处钳住 */
+            }
+            while((olen > 0u) && (out[olen - 1u] != '/'))
+            {
+                olen--;
+            }
+            if(olen > 0u)
+            {
+                olen--;
+            }
+            if(olen == 0u)
+            {
+                out[0] = '/';
+                olen = 1u;
+            }
+            out[olen] = 0;
+            continue;
+        }
+        extra = ((olen > 1u) || (out[0] != '/')) ? 1u : 0u;
+        if((olen + extra + clen + 1u) > cap)
+        {
+            return -LX_ENAMETOOLONG;
+        }
+        if(extra != 0u)
+        {
+            out[olen] = '/';
+            olen++;
+        }
+        for(k = 0u; k < clen; k++)
+        {
+            out[olen + k] = rel[start + k];
+        }
+        olen += clen;
+        out[olen] = 0;
+    }
+    if(olen == 0u)
+    {
+        out[0] = '/';
+        out[1] = 0;
+    }
+    return 0;
+}
+
+/* 取路径所在的最深挂载点，写到 out（容量 cap）。无 VFS（count=0）或一个都
+ * 没匹配时回 "/"。挂载点来自 arkrtos_vfs_mount_count()/mount_info()。 */
+static void lx_mount_target_of(const char *path, char *out, uint32 cap)
+{
+    uint32 plen = 0u;
+    uint32 best = 0u;
+    int32  n;
+    int32  i;
+
+    out[0] = '/';
+    out[1] = 0;
+    if((cap < 2u) || (path == 0))
+    {
+        return;
+    }
+    while(path[plen] != 0)
+    {
+        plen++;
+    }
+    n = arkrtos_vfs_mount_count();
+    if(n <= 0)
+    {
+        return;
+    }
+    for(i = 0; i < n; i++)
+    {
+        arkrtos_vfs_mount_info_t mi;
+        uint32 tlen = 0u;
+        uint32 k;
+
+        if(arkrtos_vfs_mount_info((uint32)i, &mi) != 0)
+        {
+            continue;
+        }
+        while((tlen < (uint32)(sizeof(mi.target) - 1u)) &&
+              (mi.target[tlen] != 0))
+        {
+            tlen++;
+        }
+        if((tlen == 0u) || (mi.target[0] != '/'))
+        {
+            continue;
+        }
+        if(tlen == 1u)
+        {
+            if(best < 1u)
+            {
+                best = 1u;
+                out[0] = '/';
+                out[1] = 0;
+            }
+            continue;
+        }
+        if((plen < tlen) ||
+           (lx_t43_prefix_eq(path, mi.target, tlen) == 0))
+        {
+            continue;
+        }
+        if((path[tlen] != 0) && (path[tlen] != '/'))
+        {
+            continue;
+        }
+        if((tlen >= best) && ((tlen + 1u) <= cap))
+        {
+            best = tlen;
+            for(k = 0u; k < tlen; k++)
+            {
+                out[k] = mi.target[k];
+            }
+            out[tlen] = 0;
+        }
+    }
+}
+
+/* dirfd + 路径 + openat2 的 resolve 位 → 归一后的绝对路径（就地写回 path）。
+ * BENEATH：必须相对路径（绝对路径先 -EXDEV，在读/校验 dirfd 之前），
+ *          `..` 越出基准 -EXDEV；
+ * IN_ROOT：绝对路径按 dirfd/cwd 为根解释，`..` 在根处钳住，先校验 dirfd；
+ * NO_XDEV：起点与结果各自的最深挂载点不同 → -EXDEV；
+ * CACHED / NO_MAGICLINKS / NO_SYMLINKS 只是接受（本层没有对应失败路径）。 */
+static int32 lx_path_resolve_openat2(int32 dirfd, char *path, uint32 cap,
+                                     uint32 resolve)
+{
+    char base[LX_PATH_MAX];
+    char out[LX_PATH_MAX];
+    char mb1[LX_PATH_MAX];
+    char mb2[LX_PATH_MAX];
+    int32 beneath = ((resolve & LX_RESOLVE_BENEATH) != 0u) ? 1 : 0;
+    int32 in_root = ((resolve & LX_RESOLVE_IN_ROOT) != 0u) ? 1 : 0;
+    const char *xbase;
+    uint32 floor_len;
+    uint32 k;
+    int32  rc;
+
+    if((path == 0) || (cap < 2u) || (cap > (uint32)sizeof(out)))
+    {
+        return -LX_EINVAL;
+    }
+    if(path[0] == 0)
+    {
+        return -LX_ENOENT;
+    }
+    if(beneath != 0)
+    {
+        if(path[0] == '/')
+        {
+            return -LX_EXDEV;       /* 绝对路径在 dirfd 校验之前拒绝 */
+        }
+        rc = lx_dir_base(dirfd, base, (uint32)sizeof(base));
+        if(rc != 0)
+        {
+            return rc;
+        }
+        floor_len = 0u;
+        while(base[floor_len] != 0)
+        {
+            floor_len++;
+        }
+        rc = lx_path_bounded_walk(base, path, out, cap, floor_len, 1);
+        if(rc != 0)
+        {
+            return rc;
+        }
+        xbase = base;
+    }
+    else if(in_root != 0)
+    {
+        rc = lx_dir_base(dirfd, base, (uint32)sizeof(base));
+        if(rc != 0)
+        {
+            return rc;
+        }
+        floor_len = 0u;
+        while(base[floor_len] != 0)
+        {
+            floor_len++;
+        }
+        rc = lx_path_bounded_walk(base, path, out, cap, floor_len, 0);
+        if(rc != 0)
+        {
+            return rc;
+        }
+        xbase = base;
+    }
+    else
+    {
+        char xbuf[LX_PATH_MAX];
+
+        if(path[0] == '/')
+        {
+            xbuf[0] = '/';
+            xbuf[1] = 0;
+            xbase = xbuf;
+        }
+        else
+        {
+            rc = lx_dir_base(dirfd, base, (uint32)sizeof(base));
+            if(rc != 0)
+            {
+                return rc;
+            }
+            xbase = base;
+        }
+        rc = lx_path_resolve(dirfd, path, cap);
+        if(rc != 0)
+        {
+            return rc;
+        }
+        if((resolve & LX_RESOLVE_NO_XDEV) != 0u)
+        {
+            lx_mount_target_of(xbase, mb1, (uint32)sizeof(mb1));
+            lx_mount_target_of(path, mb2, (uint32)sizeof(mb2));
+            if(lx_t43_streq(mb1, mb2) == 0)
+            {
+                return -LX_EXDEV;
+            }
+        }
+        return 0;
+    }
+    /* 有边界的解析结果在 out：写回调用方缓冲 */
+    {
+        uint32 n = 0u;
+
+        while((out[n] != 0) && ((n + 1u) < cap))
+        {
+            n++;
+        }
+        if(out[n] != 0)
+        {
+            return -LX_ENAMETOOLONG;
+        }
+        for(k = 0u; k <= n; k++)
+        {
+            path[k] = out[k];
+        }
+    }
+    if((resolve & LX_RESOLVE_NO_XDEV) != 0u)
+    {
+        lx_mount_target_of(xbase, mb1, (uint32)sizeof(mb1));
+        lx_mount_target_of(path, mb2, (uint32)sizeof(mb2));
+        if(lx_t43_streq(mb1, mb2) == 0)
+        {
+            return -LX_EXDEV;
+        }
+    }
+    return 0;
+}
+
+
+/* openat2(437)：openat + 一个显式的 struct open_how。
+ *
+ * resolve 位（T43 起全部兑现）：
+ *   - RESOLVE_NO_SYMLINKS(0x04) / RESOLVE_NO_MAGICLINKS(0x02)：本层没有
+ *     symlink，自然成立；
+ *   - RESOLVE_BENEATH(0x08) / RESOLVE_IN_ROOT(0x10)：带基准/钳根的组件级
+ *     解析（互斥，同开 -EINVAL）；
+ *   - RESOLVE_NO_XDEV(0x01)：起点与结果的最深挂载点不同 → -EXDEV；
+ *   - RESOLVE_CACHED(0x20)：提示位，本层内存 VFS 正常查找即可。
+ * 未知位 -EINVAL。
+ * size 只认 VER0(24)。更大只接受「多出来的字节全 0」，否则 -E2BIG。 */
+#define LX_OPEN_HOW_VER0            (24u)
 
 static int32 lx_openat2(void *p_ctx)
 {
@@ -17832,10 +18223,16 @@ static int32 lx_openat2(void *p_ctx)
     }
     flags   = (uint32)how[0];
     resolve = (uint32)how[2];
-    if((resolve & ~(uint32)(LX_RESOLVE_NO_MAGICLINKS |
-                            LX_RESOLVE_NO_SYMLINKS)) != 0u)
+    if((resolve & ~(uint32)(LX_RESOLVE_NO_XDEV | LX_RESOLVE_NO_MAGICLINKS |
+                            LX_RESOLVE_NO_SYMLINKS | LX_RESOLVE_BENEATH |
+                            LX_RESOLVE_IN_ROOT | LX_RESOLVE_CACHED)) != 0u)
     {
-        return -LX_EINVAL;          /* 其余 resolve 位本层兑现不了 */
+        return -LX_EINVAL;          /* 未知 resolve 位 */
+    }
+    if(((resolve & LX_RESOLVE_BENEATH) != 0u) &&
+       ((resolve & LX_RESOLVE_IN_ROOT) != 0u))
+    {
+        return -LX_EINVAL;          /* 二者互斥（Linux 同义） */
     }
     if((flags & ~(uint32)(LX_O_ACCMODE | LX_O_CREAT | LX_O_EXCL | LX_O_TRUNC |
                           LX_O_APPEND | LX_O_NONBLOCK | LX_O_DIRECTORY |
@@ -17848,7 +18245,7 @@ static int32 lx_openat2(void *p_ctx)
     {
         return rc;
     }
-    rc = lx_dirfd_check(dirfd, path, (uint32)sizeof(path));
+    rc = lx_path_resolve_openat2(dirfd, path, (uint32)sizeof(path), resolve);
     if(rc != 0)
     {
         return rc;

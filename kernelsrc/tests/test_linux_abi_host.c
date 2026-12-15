@@ -398,6 +398,7 @@ int main(void)
 #define T_EACCES            (13)
 #define T_EFAULT            (14)
 #define T_EBUSY             (16)
+#define T_EXDEV             (18)
 #define T_EISDIR            (21)
 #define T_EINVAL            (22)
 #define T_ENFILE            (23)
@@ -462,6 +463,7 @@ int main(void)
 #define T_O_RDONLY          (0x0u)
 #define T_O_CREAT           (0x40u)
 #define T_O_TRUNC           (0x200u)
+#define T_O_DIRECTORY       (0x10000u)
 /* fcntl(25) 的 cmd 与 FD_CLOEXEC（与 asm-generic 的号另写一份，理由同号表）。 */
 #define T_F_DUPFD           (0u)
 #define T_F_GETFD           (1u)
@@ -1733,6 +1735,34 @@ int32 arkrtos_vfs_app_truncate_path(const char *path, uint32 size)
     g_vfs_rec('t', path);
     g_vfs_trunc_len = size;
     return g_vfs_rc;
+}
+
+/* T43：VFS 挂载表桩（openat2 RESOLVE_NO_XDEV 用）。默认对齐 arkrtos_vfs_init
+ * 挂的 {"/", "/dev"}；用例可用 stub_mounts_reset()/stub_mounts_add() 配置。 */
+static char   g_stub_mounts[4][64] = { "/", "/dev" };
+static uint32 g_stub_mount_count = 2u;
+
+int32 arkrtos_vfs_mount_count(void)
+{
+    return (int32)g_stub_mount_count;
+}
+
+int32 arkrtos_vfs_mount_info(uint32 idx, arkrtos_vfs_mount_info_t *out)
+{
+    size_t n;
+
+    if((out == (arkrtos_vfs_mount_info_t *)0) || (idx >= g_stub_mount_count))
+    {
+        return -1;
+    }
+    n = strlen(g_stub_mounts[idx]);
+    memset(out, 0, sizeof(*out));
+    memcpy(out->target, g_stub_mounts[idx], n);
+    out->target[n] = 0;
+    out->fs = "ramfs";
+    out->source = (const char *)0;
+    out->ro = 0u;
+    return 0;
 }
 
 /* ---------------- 假 ELF 装载器 ---------------- */
@@ -4250,7 +4280,8 @@ static void t_compat_t2b(t_ctx *c)
     u_put64(T_DATA_OFF + 16u, 0x01ull);   /* NO_XDEV */
     (void)call(c, T_NR_OPENAT2, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
                u_ptr(T_DATA_OFF), 24UL);
-    ck_ret(c, -T_EINVAL, "openat2 RESOLVE_NO_XDEV 兑现不了 -EINVAL");
+    ck_ret(c, 3, "openat2 RESOLVE_NO_XDEV 同挂载打开成功（T43 边界升级）");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
     u_put64(T_DATA_OFF + 16u, 0ull);
 
     /* size：<24 -EINVAL；==24 主路径；>24 尾部必须全 0，否则 -E2BIG */
@@ -33976,6 +34007,300 @@ static void t_t42(t_ctx *c)
 
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
+/* T43：openat2 路径解析约束（RESOLVE_BENEATH / IN_ROOT / NO_XDEV / CACHED）。
+ * 挂载表桩默认 {"/", "/dev"}，跨挂载用例再 add("/mnt/nor")。 */
+#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+static void stub_mounts_reset(void)
+{
+    g_stub_mount_count = 2u;
+    g_stub_mounts[0][0] = '/';
+    g_stub_mounts[0][1] = 0;
+    g_stub_mounts[1][0] = '/';
+    g_stub_mounts[1][1] = 'd';
+    g_stub_mounts[1][2] = 'e';
+    g_stub_mounts[1][3] = 'v';
+    g_stub_mounts[1][4] = 0;
+}
+
+static void stub_mounts_add(const char *target)
+{
+    size_t n = strlen(target);
+
+    if(g_stub_mount_count >= 4u)
+    {
+        return;
+    }
+    if(n >= sizeof(g_stub_mounts[0]))
+    {
+        n = sizeof(g_stub_mounts[0]) - 1u;
+    }
+    memcpy(g_stub_mounts[g_stub_mount_count], target, n);
+    g_stub_mounts[g_stub_mount_count][n] = 0;
+    g_stub_mount_count++;
+}
+
+static void t43_openat2(t_ctx *c, int32 dirfd, const char *path, uint32 flags,
+                        uint32 resolve)
+{
+    u_put_str(T_PATH_OFF, path);
+    u_put64(T_DATA_OFF + 0u, (unsigned long long)flags);
+    u_put64(T_DATA_OFF + 8u, 0ull);
+    u_put64(T_DATA_OFF + 16u, (unsigned long long)resolve);
+    (void)call(c, T_NR_OPENAT2, (unsigned long)dirfd, u_ptr(T_PATH_OFF),
+               u_ptr(T_DATA_OFF), 24UL);
+}
+
+static int32 t43_open_dir(t_ctx *c, const char *path)
+{
+    g_stat_rc = 0;
+    g_stat_mode = ARKRTOS_VFS_S_IFDIR;
+    g_stat_size = 0u;
+    u_put_str(T_PATH_OFF, path);
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_RDONLY, 0UL);
+    g_stat_mode = 0u;
+    return (int32)c->ret;
+}
+
+static void t_t43(t_ctx *c)
+{
+    int32 dfd;
+    int32 dfd2;
+
+    /* ============ 判据8：挂载桩自检 ============ */
+    stub_mounts_reset();
+    ck((int32)arkrtos_vfs_mount_count() == 2, "T43 判据8: 默认挂载数 2");
+    {
+        arkrtos_vfs_mount_info_t mi;
+
+        ck((int32)arkrtos_vfs_mount_info(0u, &mi) == 0 &&
+           strcmp(mi.target, "/") == 0, "T43 判据8: 挂载[0] = /");
+        ck((int32)arkrtos_vfs_mount_info(1u, &mi) == 0 &&
+           strcmp(mi.target, "/dev") == 0, "T43 判据8: 挂载[1] = /dev");
+        ck((int32)arkrtos_vfs_mount_info(2u, &mi) == -1,
+           "T43 判据8: mount_info 越界 -> -1");
+        ck((int32)arkrtos_vfs_mount_info(0u, 0) == -1,
+           "T43 判据8: mount_info NULL -> -1");
+    }
+
+    /* ============ 判据1：BENEATH 基准内 ============ */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_rc = 0;
+    g_stat_size = 64u;
+    dfd = t43_open_dir(c, "/mnt/ram");
+    ck_ret(c, 3, "T43 判据1: 打开目录 /mnt/ram -> fd 3");
+    t43_openat2(c, dfd, "f", T_O_RDONLY, 0x08u);
+    ck_ret(c, 4, "T43 判据1: BENEATH 相对 f 成功");
+    ck(strcmp(g_stat_path, "/mnt/ram/f") == 0,
+       "T43 判据1: BENEATH f -> /mnt/ram/f");
+    (void)call(c, T_NR_CLOSE, 4UL, 0UL, 0UL, 0UL);
+    t43_openat2(c, dfd, "sub/s", T_O_RDONLY, 0x08u);
+    ck_ret(c, 4, "T43 判据1: BENEATH sub/s 成功");
+    ck(strcmp(g_stat_path, "/mnt/ram/sub/s") == 0,
+       "T43 判据1: BENEATH sub/s -> /mnt/ram/sub/s");
+    (void)call(c, T_NR_CLOSE, 4UL, 0UL, 0UL, 0UL);
+    t43_openat2(c, dfd, "sub/../f", T_O_RDONLY, 0x08u);
+    ck_ret(c, 4, "T43 判据1: BENEATH sub/../f 成功");
+    ck(strcmp(g_stat_path, "/mnt/ram/f") == 0,
+       "T43 判据1: BENEATH sub/../f -> /mnt/ram/f");
+    (void)call(c, T_NR_CLOSE, 4UL, 0UL, 0UL, 0UL);
+    g_stat_mode = ARKRTOS_VFS_S_IFDIR;
+    t43_openat2(c, dfd, "sub/..", T_O_RDONLY | T_O_DIRECTORY, 0x08u);
+    g_stat_mode = 0u;
+    ck_ret(c, 4, "T43 判据1: BENEATH sub/.. 目录成功");
+    ck(strcmp(g_stat_path, "/mnt/ram") == 0,
+       "T43 判据1: BENEATH sub/.. -> /mnt/ram");
+    (void)call(c, T_NR_CLOSE, 4UL, 0UL, 0UL, 0UL);
+
+    /* AT_FDCWD 相对路径以 cwd（"/"）为基准 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_rc = 0;
+    g_stat_mode = 0u;
+    g_stat_size = 64u;
+    t43_openat2(c, (int32)T_AT_FDCWD, "a.txt", T_O_RDONLY, 0x08u);
+    ck_ret(c, 3, "T43 判据1: AT_FDCWD + BENEATH 相对路径成功");
+    ck(strcmp(g_stat_path, "/a.txt") == 0,
+       "T43 判据1: AT_FDCWD + BENEATH -> /a.txt");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+
+    /* ============ 判据2：BENEATH 越界与判序 ============ */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_rc = 0;
+    g_stat_mode = 0u;
+    g_stat_size = 64u;
+    dfd = t43_open_dir(c, "/mnt/ram");
+    ck_ret(c, 3, "T43 判据2: 打开目录 /mnt/ram -> fd 3");
+    t43_openat2(c, dfd, "../f", T_O_RDONLY, 0x08u);
+    ck_ret(c, -T_EXDEV, "T43 判据2: BENEATH ../f -> -EXDEV");
+    t43_openat2(c, dfd, "./../x", T_O_RDONLY, 0x08u);
+    ck_ret(c, -T_EXDEV, "T43 判据2: BENEATH ./../x -> -EXDEV");
+    t43_openat2(c, dfd, "/a.txt", T_O_RDONLY, 0x08u);
+    ck_ret(c, -T_EXDEV, "T43 判据2: BENEATH 绝对路径 /a.txt -> -EXDEV");
+    t43_openat2(c, dfd, "/", T_O_RDONLY, 0x08u);
+    ck_ret(c, -T_EXDEV, "T43 判据2: BENEATH 绝对路径 / -> -EXDEV");
+    t43_openat2(c, 99, "/a.txt", T_O_RDONLY, 0x08u);
+    ck_ret(c, -T_EXDEV, "T43 判据2: BENEATH 坏 dirfd + 绝对路径 -> -EXDEV（先于 dirfd）");
+    t43_openat2(c, 99, "f", T_O_RDONLY, 0x08u);
+    ck_ret(c, -T_EBADF, "T43 判据2: BENEATH 坏 dirfd + 相对路径 -> -EBADF");
+    /* 普通文件 fd 当 dirfd */
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_RDONLY, 0UL);
+    ck_ret(c, 4, "T43 判据2: 打开普通文件 /a.txt -> fd 4");
+    t43_openat2(c, 4, "f", T_O_RDONLY, 0x08u);
+    ck_ret(c, -T_ENOTDIR, "T43 判据2: BENEATH 文件 fd 当 dirfd -> -ENOTDIR");
+    t43_openat2(c, dfd, "", T_O_RDONLY, 0x08u);
+    ck_ret(c, -T_ENOENT, "T43 判据2: BENEATH 空路径 -> -ENOENT");
+    g_stat_rc = -1;
+    t43_openat2(c, dfd, "missing", T_O_RDONLY, 0x08u);
+    ck_ret(c, -T_ENOENT, "T43 判据2: BENEATH 缺失路径 -> -ENOENT");
+    g_stat_rc = 0;
+
+    /* ============ 判据3：IN_ROOT 钳根 ============ */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_rc = 0;
+    g_stat_mode = 0u;
+    g_stat_size = 64u;
+    t43_openat2(c, (int32)T_AT_FDCWD, "/x", T_O_RDONLY, 0x10u);
+    ck_ret(c, 3, "T43 判据3: AT_FDCWD + IN_ROOT 绝对 /x 成功");
+    ck(strcmp(g_stat_path, "/x") == 0, "T43 判据3: IN_ROOT cwd=/ 时 /x -> /x");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    t43_openat2(c, (int32)T_AT_FDCWD, "/../x", T_O_RDONLY, 0x10u);
+    ck_ret(c, 3, "T43 判据3: IN_ROOT /../x 在 / 钳住成功");
+    ck(strcmp(g_stat_path, "/x") == 0, "T43 判据3: IN_ROOT /../x -> /x");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    dfd = t43_open_dir(c, "/mnt/ram");
+    ck_ret(c, 3, "T43 判据3: 打开目录 /mnt/ram -> fd 3");
+    t43_openat2(c, dfd, "/f", T_O_RDONLY, 0x10u);
+    ck_ret(c, 4, "T43 判据3: IN_ROOT /f 成功");
+    ck(strcmp(g_stat_path, "/mnt/ram/f") == 0,
+       "T43 判据3: IN_ROOT /f -> /mnt/ram/f");
+    (void)call(c, T_NR_CLOSE, 4UL, 0UL, 0UL, 0UL);
+    t43_openat2(c, dfd, "../f", T_O_RDONLY, 0x10u);
+    ck_ret(c, 4, "T43 判据3: IN_ROOT ../f 在根处钳住成功");
+    ck(strcmp(g_stat_path, "/mnt/ram/f") == 0,
+       "T43 判据3: IN_ROOT ../f -> /mnt/ram/f");
+    (void)call(c, T_NR_CLOSE, 4UL, 0UL, 0UL, 0UL);
+    t43_openat2(c, dfd, "../../f", T_O_RDONLY, 0x10u);
+    ck_ret(c, 4, "T43 判据3: IN_ROOT ../../f 钳住成功");
+    ck(strcmp(g_stat_path, "/mnt/ram/f") == 0,
+       "T43 判据3: IN_ROOT ../../f -> /mnt/ram/f");
+    (void)call(c, T_NR_CLOSE, 4UL, 0UL, 0UL, 0UL);
+    t43_openat2(c, dfd, "./../f", T_O_RDONLY, 0x10u);
+    ck_ret(c, 4, "T43 判据3: IN_ROOT ./../f 钳住成功");
+    ck(strcmp(g_stat_path, "/mnt/ram/f") == 0,
+       "T43 判据3: IN_ROOT ./../f -> /mnt/ram/f");
+    (void)call(c, T_NR_CLOSE, 4UL, 0UL, 0UL, 0UL);
+    g_stat_mode = ARKRTOS_VFS_S_IFDIR;
+    t43_openat2(c, dfd, "/", T_O_RDONLY | T_O_DIRECTORY, 0x10u);
+    g_stat_mode = 0u;
+    ck_ret(c, 4, "T43 判据3: IN_ROOT / 目录成功");
+    ck(strcmp(g_stat_path, "/mnt/ram") == 0,
+       "T43 判据3: IN_ROOT / -> /mnt/ram");
+    (void)call(c, T_NR_CLOSE, 4UL, 0UL, 0UL, 0UL);
+    t43_openat2(c, dfd, "f", T_O_RDONLY, 0x10u);
+    ck_ret(c, 4, "T43 判据3: IN_ROOT 相对 f 成功");
+    ck(strcmp(g_stat_path, "/mnt/ram/f") == 0,
+       "T43 判据3: IN_ROOT 相对 f -> /mnt/ram/f");
+    (void)call(c, T_NR_CLOSE, 4UL, 0UL, 0UL, 0UL);
+    t43_openat2(c, 99, "/f", T_O_RDONLY, 0x10u);
+    ck_ret(c, -T_EBADF, "T43 判据3: IN_ROOT 坏 dirfd + 绝对路径 -> -EBADF");
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_RDONLY, 0UL);
+    ck_ret(c, 4, "T43 判据3: 打开普通文件 /a.txt -> fd 4");
+    t43_openat2(c, 4, "/f", T_O_RDONLY, 0x10u);
+    ck_ret(c, -T_ENOTDIR, "T43 判据3: IN_ROOT 文件 fd 当 dirfd -> -ENOTDIR");
+    t43_openat2(c, dfd, "", T_O_RDONLY, 0x10u);
+    ck_ret(c, -T_ENOENT, "T43 判据3: IN_ROOT 空路径 -> -ENOENT");
+
+    /* ============ 判据4：组合与未知位 ============ */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_rc = 0;
+    g_stat_mode = 0u;
+    g_stat_size = 64u;
+    t43_openat2(c, (int32)T_AT_FDCWD, "/a.txt", T_O_RDONLY, 0x08u | 0x10u);
+    ck_ret(c, -T_EINVAL, "T43 判据4: BENEATH|IN_ROOT 同开 -> -EINVAL");
+    t43_openat2(c, (int32)T_AT_FDCWD, "/a.txt", T_O_RDONLY, 0x40u);
+    ck_ret(c, -T_EINVAL, "T43 判据4: 未知 resolve 位 0x40 -> -EINVAL");
+    t43_openat2(c, (int32)T_AT_FDCWD, "/a.txt", T_O_RDONLY, 0x100u);
+    ck_ret(c, -T_EINVAL, "T43 判据4: 未知 resolve 位 0x100 -> -EINVAL");
+    t43_openat2(c, (int32)T_AT_FDCWD, "/a.txt", T_O_RDONLY, 0x06u);
+    ck_ret(c, 3, "T43 判据4: NO_MAGIC|NO_SYMLINK 成功");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    t43_openat2(c, 99, "/a.txt", T_O_RDONLY, 0x02u | 0x04u | 0x08u | 0x10u);
+    ck_ret(c, -T_EINVAL, "T43 判据4: 互斥先于路径/dirfd（坏 dirfd 也 -EINVAL）");
+
+    /* ============ 判据5：NO_XDEV ============ */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_rc = 0;
+    g_stat_mode = 0u;
+    g_stat_size = 64u;
+    stub_mounts_reset();
+    t43_openat2(c, (int32)T_AT_FDCWD, "/a.txt", T_O_RDONLY, 0x01u);
+    ck_ret(c, 3, "T43 判据5: NO_XDEV /a.txt 同挂载成功");
+    ck(strcmp(g_stat_path, "/a.txt") == 0, "T43 判据5: NO_XDEV -> /a.txt");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    dfd = t43_open_dir(c, "/mnt/ram");
+    ck_ret(c, 3, "T43 判据5: 打开目录 /mnt/ram -> fd 3");
+    t43_openat2(c, dfd, "f", T_O_RDONLY, 0x01u);
+    ck_ret(c, 4, "T43 判据5: NO_XDEV /mnt/ram 基准内相对 f 成功");
+    ck(strcmp(g_stat_path, "/mnt/ram/f") == 0,
+       "T43 判据5: NO_XDEV /mnt/ram -> /mnt/ram/f");
+    (void)call(c, T_NR_CLOSE, 4UL, 0UL, 0UL, 0UL);
+    t43_openat2(c, (int32)T_AT_FDCWD, "/dev/x", T_O_RDONLY, 0x01u);
+    ck_ret(c, -T_EXDEV, "T43 判据5: NO_XDEV 跨到 /dev -> -EXDEV");
+    stub_mounts_add("/mnt/nor");
+    ck((int32)arkrtos_vfs_mount_count() == 3, "T43 判据8: 加卷后挂载数 3");
+    t43_openat2(c, (int32)T_AT_FDCWD, "/mnt/nor/f", T_O_RDONLY, 0x01u);
+    ck_ret(c, -T_EXDEV, "T43 判据5: NO_XDEV 跨到 /mnt/nor -> -EXDEV");
+    t43_openat2(c, dfd, "../nor/f", T_O_RDONLY, 0x01u);
+    ck_ret(c, -T_EXDEV, "T43 判据5: NO_XDEV /mnt/ram 基准 ../nor/f -> -EXDEV");
+    dfd2 = t43_open_dir(c, "/mnt/nor");
+    ck_ret(c, 4, "T43 判据5: 打开目录 /mnt/nor -> fd 4");
+    t43_openat2(c, dfd2, "f", T_O_RDONLY, 0x01u);
+    ck_ret(c, 5, "T43 判据5: NO_XDEV /mnt/nor 内相对 f 成功");
+    ck(strcmp(g_stat_path, "/mnt/nor/f") == 0,
+       "T43 判据5: NO_XDEV /mnt/nor -> /mnt/nor/f");
+    (void)call(c, T_NR_CLOSE, 5UL, 0UL, 0UL, 0UL);
+    t43_openat2(c, dfd2, "/f", T_O_RDONLY, 0x10u | 0x01u);
+    ck_ret(c, 5, "T43 判据5: IN_ROOT|NO_XDEV /mnt/nor 内 /f 成功");
+    ck(strcmp(g_stat_path, "/mnt/nor/f") == 0,
+       "T43 判据5: IN_ROOT|NO_XDEV /f -> /mnt/nor/f");
+    (void)call(c, T_NR_CLOSE, 5UL, 0UL, 0UL, 0UL);
+    t43_openat2(c, dfd2, "..", T_O_RDONLY, 0x01u);
+    ck_ret(c, -T_EXDEV, "T43 判据5: NO_XDEV 相对 .. 跨出 /mnt/nor -> -EXDEV");
+    t43_openat2(c, 99, "/f", T_O_RDONLY, 0x01u | 0x08u);
+    ck_ret(c, -T_EXDEV, "T43 判据5: NO_XDEV|BENEATH 绝对路径仍 -EXDEV（先于 dirfd）");
+
+    /* ============ 判据6：CACHED ============ */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_rc = 0;
+    g_stat_mode = 0u;
+    g_stat_size = 64u;
+    stub_mounts_reset();
+    t43_openat2(c, (int32)T_AT_FDCWD, "/a.txt", T_O_RDONLY, 0x20u);
+    ck_ret(c, 3, "T43 判据6: CACHED 成功");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    t43_openat2(c, (int32)T_AT_FDCWD, "/a.txt", T_O_RDONLY, 0x20u | 0x04u);
+    ck_ret(c, 3, "T43 判据6: CACHED|NO_SYMLINK 成功");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    t43_openat2(c, (int32)T_AT_FDCWD, "a.txt", T_O_RDONLY, 0x20u | 0x08u);
+    ck_ret(c, 3, "T43 判据6: CACHED|BENEATH 相对成功");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+
+    /* 挂载桩复位，避免影响后续用例 */
+    stub_mounts_reset();
+}
+#endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
+
 int main(void)
 {
     t_ctx c;
@@ -34051,6 +34376,7 @@ int main(void)
     t_t39(&c);
     t_t41(&c);
     t_t42(&c);
+    t_t43(&c);
 #endif
     t_compat_t2d(&c);
     t_flock(&c);
