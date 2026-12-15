@@ -16180,6 +16180,930 @@ static void t_events(t_ctx *c)
 }
 #endif /* ARKRTOS_USE_LINUX_SELECT == 1 */
 
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+/* ================================================================ T36 inotify 事件源
+ * 冻结判据：docs/Linux二进制100%兼容-T36-inotify事件源-选型与判据.md
+ * §2.1 第 2–17 条 / §2.2 第 1–15 条。用既有 mock 门面造出成功点与失败路径，
+ * 断言「哪些入口发事件、事件长什么样、事件如何被消费与丢队列」。 */
+#define T36_BUF   (0x30000u)
+#define T36_P1    (0x30200u)
+#define T36_P2    (0x30240u)
+#define T36_P3    (0x30280u)
+#define T36_DAT   (0x30400u)
+#define T36_TS    (0x30500u)
+#define T36_EPIN  (0x30600u)
+#define T36_EPOUT (0x30640u)
+#define T36_FDS   (0x30700u)
+
+#define T36_IN_ACCESS        (0x00000001u)
+#define T36_IN_MODIFY        (0x00000002u)
+#define T36_IN_ATTRIB        (0x00000004u)
+#define T36_IN_CLOSE_WRITE   (0x00000008u)
+#define T36_IN_CLOSE_NOWRITE (0x00000010u)
+#define T36_IN_OPEN          (0x00000020u)
+#define T36_IN_MOVED_FROM    (0x00000040u)
+#define T36_IN_MOVED_TO      (0x00000080u)
+#define T36_IN_CREATE        (0x00000100u)
+#define T36_IN_DELETE        (0x00000200u)
+#define T36_IN_DELETE_SELF   (0x00000400u)
+#define T36_IN_MOVE_SELF     (0x00000800u)
+#define T36_IN_Q_OVERFLOW    (0x00004000u)
+#define T36_IN_IGNORED       (0x00008000u)
+#define T36_IN_ONLYDIR       (0x01000000u)
+#define T36_IN_MASK_CREATE   (0x10000000u)
+#define T36_IN_MASK_ADD      (0x20000000u)
+#define T36_IN_ISDIR         (0x40000000u)
+#define T36_IN_ONESHOT       (0x80000000u)
+#define T36_IN_ALL_EVENTS    (0x00000FFFu)
+#define T36_IN_UNKNOWN_BIT   (0x00100000u)
+
+static void t36_mocks(void)
+{
+    g_stat_rc = 0;
+    g_stat_size = 0u;
+    g_stat_mode = 0u;
+    g_stat_uid = 0u;
+    g_stat_gid = 0u;
+    g_stat_mtime = 0u;
+    memset(g_stat_path, 0, sizeof(g_stat_path));
+    g_meta_rc = 0;
+    g_chmod_calls = 0;
+    g_chown_calls = 0;
+    g_utimes_calls = 0;
+    memset(g_meta_path, 0, sizeof(g_meta_path));
+    g_meta_mode = 0u;
+    g_meta_uid = 0u;
+    g_meta_gid = 0u;
+    g_meta_mtime = 0u;
+    g_file_len = 0u;
+    g_read_rc = 0;
+    memset(g_read_path, 0, sizeof(g_read_path));
+    g_synth_any = 0;
+    g_write_rc = 0;
+    g_write_calls = 0;
+    g_wlen = 0u;
+    memset(g_write_path, 0, sizeof(g_write_path));
+    g_vfs_rc = 0;
+    g_vfs_last = 0;
+    memset(g_vfs_path, 0, sizeof(g_vfs_path));
+    memset(g_vfs_path2, 0, sizeof(g_vfs_path2));
+    g_vfs_trunc_len = 0u;
+    g_vfs_mode = 0u;
+    g_dir_open_rc = 0;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    g_from_budget = -1;
+    g_to_budget = -1;
+}
+
+static int32 t36_r(t_ctx *c)
+{
+    return (c->ret_written != 0) ? (int32)c->ret : (int32)-999;
+}
+
+static void t36_path(uint32 off, const char *path)
+{
+    memset(&g_user[off], 0, 64u);
+    u_put_str(off, path);
+}
+
+static int32 t36_init(t_ctx *c)
+{
+    (void)call(c, T_NR_INOTIFY_INIT1, (unsigned long)T_IN_NONBLOCK,
+               0UL, 0UL, 0UL);
+    return t36_r(c);
+}
+
+static int32 t36_watch(t_ctx *c, int32 fd, const char *path, uint32 mask)
+{
+    t36_path(T36_P1, path);
+    (void)call(c, T_NR_INOTIFY_ADD_WATCH, (unsigned long)fd, u_ptr(T36_P1),
+               (unsigned long)mask, 0UL);
+    return t36_r(c);
+}
+
+static int32 t36_rm(t_ctx *c, int32 fd, int32 wd)
+{
+    (void)call(c, T_NR_INOTIFY_RM_WATCH, (unsigned long)fd,
+               (unsigned long)wd, 0UL, 0UL);
+    return t36_r(c);
+}
+
+static int32 t36_open(t_ctx *c, const char *path, uint32 flags)
+{
+    t36_path(T36_P3, path);
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T36_P3),
+               (unsigned long)flags, 0UL);
+    return t36_r(c);
+}
+
+static int32 t36_close(t_ctx *c, int32 fd)
+{
+    (void)call(c, T_NR_CLOSE, (unsigned long)fd, 0UL, 0UL, 0UL);
+    return t36_r(c);
+}
+
+static int32 t36_rd(t_ctx *c, int32 fd, uint32 off, uint32 want)
+{
+    (void)call(c, T_NR_READ, (unsigned long)fd, u_ptr(off),
+               (unsigned long)want, 0UL);
+    return t36_r(c);
+}
+
+static int32 t36_mkdir(t_ctx *c, const char *path)
+{
+    t36_path(T36_P2, path);
+    (void)call(c, T_NR_MKDIRAT, (unsigned long)T_AT_FDCWD, u_ptr(T36_P2),
+               0755UL, 0UL);
+    return t36_r(c);
+}
+
+static int32 t36_unlink(t_ctx *c, const char *path, uint32 flags)
+{
+    t36_path(T36_P2, path);
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T36_P2),
+               (unsigned long)flags, 0UL);
+    return t36_r(c);
+}
+
+static int32 t36_rename(t_ctx *c, uint32 nr, const char *op, const char *np)
+{
+    t36_path(T36_P1, op);
+    t36_path(T36_P2, np);
+    if(nr == (uint32)T_NR_RENAMEAT2)
+    {
+        (void)call5(c, nr, (unsigned long)T_AT_FDCWD, u_ptr(T36_P1),
+                    (unsigned long)T_AT_FDCWD, u_ptr(T36_P2), 0UL);
+    }
+    else
+    {
+        (void)call(c, nr, (unsigned long)T_AT_FDCWD, u_ptr(T36_P1),
+                   (unsigned long)T_AT_FDCWD, u_ptr(T36_P2));
+    }
+    return t36_r(c);
+}
+
+static int32 t36_trunc(t_ctx *c, const char *path, uint32 len)
+{
+    t36_path(T36_P2, path);
+    (void)call(c, T_NR_TRUNCATE, u_ptr(T36_P2), (unsigned long)len, 0UL, 0UL);
+    return t36_r(c);
+}
+
+static void t36_ck_hdr(uint32 off, int32 wd, uint32 mask, uint32 cookie,
+                       uint32 nlen, const char *what)
+{
+    g_checks++;
+    if((u_get32(off + 0u) != (uint32)wd) ||
+       (u_get32(off + 4u) != mask) ||
+       (u_get32(off + 8u) != cookie) ||
+       (u_get32(off + 12u) != nlen))
+    {
+        g_fails++;
+        printf("FAIL %s: hdr wd=%u mask=0x%X cookie=%u len=%u want wd=%d "
+               "mask=0x%X cookie=%u len=%u (line %d)\n",
+               what, (unsigned)u_get32(off + 0u),
+               (unsigned)u_get32(off + 4u), (unsigned)u_get32(off + 8u),
+               (unsigned)u_get32(off + 12u), (int)wd, (unsigned)mask,
+               (unsigned)cookie, (unsigned)nlen, __LINE__);
+    }
+}
+
+static void t_t36(t_ctx *c)
+{
+    uint32 saved_ms = g_ms;
+    int32  ino;
+    int32  fd;
+    int32  fd2;
+    int32  ep;
+    int32  i;
+    uint32 mask;
+    uint32 cookie1;
+
+    g_restart_rc  = -1;
+    g_block_calls = 0;
+
+    /* ---- A（判据 2）：OPEN 事件真排队 + 消费清空 + mask 替换 ---- */
+    fresh(c);
+    t36_mocks();
+    ino = t36_init(c);
+    ck(ino >= 3, "T36 A: inotify_init1 落地");
+    (void)t36_watch(c, ino, "/a", T36_IN_OPEN);
+    ck_ret(c, 1, "T36 A: add_watch /a OPEN → wd 1");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 A: 队列空 → -EAGAIN");
+    fd = t36_open(c, "/a", T_O_RDONLY);
+    ck(fd >= 3, "T36 A: open /a 得 fd");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, 16, "T36 A: open 后读出一条 16 字节事件");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_OPEN, 0u, 0u,
+               "T36 A: OPEN 头 wd1/mask=OPEN/len0");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 A: 事件消费完队列空");
+    (void)t36_watch(c, ino, "/a", T36_IN_ACCESS);
+    ck_ret(c, 1, "T36 A: 同路径替换 mask → 仍 wd 1");
+    (void)t36_close(c, fd);
+    ck_ret(c, 0, "T36 A: close 成功");
+    fd = t36_open(c, "/a", T_O_RDONLY);
+    ck(fd >= 3, "T36 A: 替换后 open 仍成功");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 A: 替换成 ACCESS 后 OPEN 不再出队");
+    (void)t36_close(c, fd);
+
+    /* ---- B（判据 4）：open/close 事件 + 失败路径不发事件 ---- */
+    fresh(c);
+    t36_mocks();
+    ino = t36_init(c);
+    ck(ino >= 3, "T36 B: init");
+    (void)t36_watch(c, ino, "/a",
+                    T36_IN_OPEN | T36_IN_CLOSE_NOWRITE | T36_IN_CLOSE_WRITE);
+    ck_ret(c, 1, "T36 B: watch /a OPEN|CLOSE_* → wd 1");
+    g_stat_rc = -1;
+    (void)t36_open(c, "/a", T_O_RDONLY);
+    ck_ret(c, -T_ENOENT, "T36 B: 路径不存在 open → -ENOENT");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 B: 失败的 open 不发事件");
+    g_stat_rc = 0;
+    fd = t36_open(c, "/a", T_O_RDONLY);
+    ck(fd >= 3, "T36 B: open 文件");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, 16, "T36 B: 只读 open → IN_OPEN");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_OPEN, 0u, 0u, "T36 B: OPEN 头");
+    (void)t36_close(c, fd);
+    ck_ret(c, 0, "T36 B: close");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, 16, "T36 B: 只读 close → IN_CLOSE_NOWRITE");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_CLOSE_NOWRITE, 0u, 0u,
+               "T36 B: CLOSE_NOWRITE 精确（不含 CLOSE_WRITE）");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 B: close 只出一条事件");
+    g_stat_mode = (uint32)ARKRTOS_VFS_S_IFDIR;
+    fd = t36_open(c, "/a", T_O_RDONLY);
+    ck(fd >= 3, "T36 B: 只读打开目录");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, 16, "T36 B: 目录 open → IN_OPEN");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_OPEN, 0u, 0u, "T36 B: 目录 OPEN 头");
+    (void)t36_close(c, fd);
+    ck_ret(c, 0, "T36 B: 关目录句柄");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, 16, "T36 B: 目录 close → IN_CLOSE_NOWRITE");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_CLOSE_NOWRITE, 0u, 0u,
+               "T36 B: 目录 CLOSE_NOWRITE 头");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 B: 目录事件消费完");
+    g_stat_mode = 0u;
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    fd = t36_open(c, "/a", T_O_RDWR);
+    ck(fd >= 3, "T36 B: FILEMAP 档 O_RDWR 打开成功");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, 16, "T36 B: O_RDWR open → IN_OPEN");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_OPEN, 0u, 0u, "T36 B: O_RDWR OPEN 头");
+    (void)t36_close(c, fd);
+    ck_ret(c, 0, "T36 B: O_RDWR close");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, 16, "T36 B: 可写 fd 关闭 → IN_CLOSE_WRITE");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_CLOSE_WRITE, 0u, 0u,
+               "T36 B: CLOSE_WRITE 头");
+#else
+    (void)t36_open(c, "/a", T_O_RDWR);
+    ck_ret(c, -T_EROFS, "T36 B: 非 FILEMAP 档 O_RDWR → -EROFS");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 B: 失败的 O_RDWR 不发事件");
+#endif
+
+    /* ---- C（判据 3）：add_watch 判序 / 控制位 / 槽满 ---- */
+    fresh(c);
+    t36_mocks();
+    ino = t36_init(c);
+    ck(ino >= 3, "T36 C: init");
+    (void)t36_watch(c, 999, "/a", T36_IN_OPEN);
+    ck_ret(c, -T_EBADF, "T36 C: 坏 fd → -EBADF");
+    (void)call(c, T_NR_PIPE2, u_ptr(T36_DAT), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T36 C: pipe2 前置");
+    fd = (int32)u_get32(T36_DAT);
+    fd2 = (int32)u_get32(T36_DAT + 4u);
+    ck(fd >= 3 && fd2 >= 3, "T36 C: 管道两端落地");
+    (void)t36_watch(c, fd, "/a", T36_IN_OPEN);
+    ck_ret(c, -T_EINVAL, "T36 C: 非 inotify fd → -EINVAL");
+    (void)t36_close(c, fd);
+    (void)t36_close(c, fd2);
+    g_stat_rc = -1;
+    (void)t36_watch(c, ino, "/a", T36_IN_UNKNOWN_BIT | T36_IN_OPEN);
+    ck_ret(c, -T_ENOENT, "T36 C: 路径不存在先于未知位 → -ENOENT");
+    g_stat_rc = 0;
+    (void)t36_watch(c, ino, "/a", T36_IN_UNKNOWN_BIT | T36_IN_OPEN);
+    ck_ret(c, -T_EINVAL, "T36 C: 未知事件位 → -EINVAL");
+    (void)t36_watch(c, ino, "/a", T36_IN_OPEN | T36_IN_ISDIR);
+    ck_ret(c, -T_EINVAL, "T36 C: 输入 mask 含 IN_ISDIR → -EINVAL");
+    (void)t36_watch(c, ino, "/a",
+                    T36_IN_MASK_CREATE | T36_IN_MASK_ADD | T36_IN_OPEN);
+    ck_ret(c, -T_EINVAL, "T36 C: CREATE|ADD 同置 → -EINVAL");
+    (void)t36_watch(c, ino, "/a", T36_IN_OPEN | T36_IN_ONLYDIR);
+    ck_ret(c, -T_ENOTDIR, "T36 C: 非目录 + ONLYDIR → -ENOTDIR");
+    g_stat_mode = (uint32)ARKRTOS_VFS_S_IFDIR;
+    (void)t36_watch(c, ino, "/d", T36_IN_CREATE | T36_IN_ONLYDIR);
+    ck_ret(c, 1, "T36 C: 目录 + ONLYDIR → wd 1");
+    (void)t36_watch(c, ino, "/d", T36_IN_OPEN | T36_IN_MASK_CREATE);
+    ck_ret(c, -T_EEXIST, "T36 C: 同路径 MASK_CREATE → -EEXIST");
+    (void)t36_mkdir(c, "/d/x");
+    ck_ret(c, 0, "T36 C: mkdir /d/x");
+    (void)t36_rd(c, ino, T36_BUF, 20UL);
+    ck_ret(c, 20, "T36 C: CREATE 事件 20 字节");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_CREATE | T36_IN_ISDIR, 0u, 4u,
+               "T36 C: CREATE|ISDIR name 'x'");
+    ck_u(u_get8(T36_BUF + 16u), (uint32)'x', "T36 C: 事件名 x");
+    g_stat_mode = 0u;
+    (void)t36_watch(c, ino, "/a", T36_IN_OPEN | T36_IN_MASK_ADD);
+    ck_ret(c, 2, "T36 C: MASK_ADD 新建 wd 2");
+    (void)t36_watch(c, ino, "/a", T36_IN_MODIFY | T36_IN_MASK_ADD);
+    ck_ret(c, 2, "T36 C: MASK_ADD 合并到同一 wd 2");
+    fd = t36_open(c, "/a", T_O_RDONLY);
+    ck(fd >= 3, "T36 C: open /a");
+    (void)t36_rd(c, ino, T36_BUF, 16UL);
+    ck_ret(c, 16, "T36 C: MASK_ADD 保留 OPEN");
+    t36_ck_hdr(T36_BUF, 2, T36_IN_OPEN, 0u, 0u,
+               "T36 C: 合并后 OPEN 事件 wd2");
+    (void)t36_trunc(c, "/a", 5u);
+    ck_ret(c, 0, "T36 C: truncate /a");
+    (void)t36_rd(c, ino, T36_BUF, 16UL);
+    ck_ret(c, 16, "T36 C: MASK_ADD 合并了 MODIFY");
+    t36_ck_hdr(T36_BUF, 2, T36_IN_MODIFY, 0u, 0u,
+               "T36 C: 合并后 MODIFY 事件 wd2");
+    (void)t36_watch(c, ino, "/a", T36_IN_ATTRIB);
+    ck_ret(c, 2, "T36 C: 同路径无 CREATE/ADD → 替换 mask，仍 wd 2");
+    (void)t36_close(c, fd);
+    ck_ret(c, 0, "T36 C: close 前置 fd");
+    fd = t36_open(c, "/a", T_O_RDONLY);
+    ck(fd >= 3, "T36 C: 替换后 open");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 C: 替换后旧 OPEN/MODIFY 不再命中");
+    (void)t36_trunc(c, "/a", 3u);
+    ck_ret(c, 0, "T36 C: truncate 再次");
+    (void)t36_rd(c, ino, T36_BUF, 16UL);
+    ck_ret(c, 16, "T36 C: 替换后 ATTRIB 命中");
+    t36_ck_hdr(T36_BUF, 2, T36_IN_ATTRIB, 0u, 0u, "T36 C: ATTRIB 事件 wd2");
+    (void)t36_watch(c, ino, "/new", T36_IN_OPEN | T36_IN_MASK_CREATE);
+    ck_ret(c, 3, "T36 C: 新路径 MASK_CREATE → wd 3");
+    (void)t36_watch(c, ino, "/p4", T36_IN_OPEN);
+    ck_ret(c, 4, "T36 C: 第 4 条 watch → wd 4");
+    (void)t36_watch(c, ino, "/p5", T36_IN_OPEN);
+    ck_ret(c, -T_ENOSPC, "T36 C: 第 5 条 watch → -ENOSPC");
+
+    /* ---- D（判据 5）：读事件（read/readv 每段、pread64/preadv 正向） ---- */
+    fresh(c);
+    t36_mocks();
+    g_stat_size = 8u;
+    g_file_len = 8u;
+    for(i = 0; i < 8; i++)
+    {
+        g_file[i] = (uint8)('A' + i);
+    }
+    ino = t36_init(c);
+    ck(ino >= 3, "T36 D: init");
+    (void)t36_watch(c, ino, "/a", T36_IN_ACCESS);
+    ck_ret(c, 1, "T36 D: watch /a ACCESS → wd 1");
+    fd = t36_open(c, "/a", T_O_RDONLY);
+    ck(fd >= 3, "T36 D: open /a");
+    (void)call(c, T_NR_READ, (unsigned long)fd, u_ptr(T36_DAT), 4UL, 0UL);
+    ck_ret(c, 4, "T36 D: read 4 字节");
+    (void)t36_rd(c, ino, T36_BUF, 16UL);
+    ck_ret(c, 16, "T36 D: read 成功发 IN_ACCESS");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_ACCESS, 0u, 0u, "T36 D: ACCESS 头");
+    (void)call(c, T_NR_READ, (unsigned long)fd, u_ptr(T36_DAT), 4UL, 0UL);
+    ck_ret(c, 4, "T36 D: 第二次 read 4 字节");
+    (void)t36_rd(c, ino, T36_BUF, 16UL);
+    ck_ret(c, 16, "T36 D: 第二次 read 也发 IN_ACCESS");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_ACCESS, 0u, 0u,
+               "T36 D: 第二次 ACCESS 头");
+    (void)call(c, T_NR_PREAD64, (unsigned long)fd, u_ptr(T36_DAT), 4UL, 0UL);
+    ck_ret(c, 4, "T36 D: pread64 4 字节");
+    (void)t36_rd(c, ino, T36_BUF, 16UL);
+    ck_ret(c, 16, "T36 D: pread64 发 IN_ACCESS");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_ACCESS, 0u, 0u,
+               "T36 D: pread64 ACCESS 头");
+    (void)call(c, T_NR_PREAD64, (unsigned long)fd, u_ptr(T36_DAT), 4UL, 8UL);
+    ck_ret(c, 0, "T36 D: pread64 越过 EOF 读 0");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 D: 越过 EOF 的 pread64 不发事件");
+    fd2 = t36_open(c, "/a", T_O_RDONLY);
+    ck(fd2 >= 3 && fd2 != fd, "T36 D: 第二个 fd");
+    t_iov_set(0u, u_ptr(T36_DAT), 2UL);
+    t_iov_set(1u, u_ptr(T36_DAT + 0x40u), 2UL);
+    (void)call(c, T_NR_READV, (unsigned long)fd2, u_ptr(T_IOV_OFF), 2UL, 0UL);
+    ck_ret(c, 4, "T36 D: readv 两段各 2 字节");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, 32, "T36 D: readv 每段成功各发一条 ACCESS");
+    t36_ck_hdr(T36_BUF + 0u, 1, T36_IN_ACCESS, 0u, 0u,
+               "T36 D: readv 第 1 段 ACCESS");
+    t36_ck_hdr(T36_BUF + 16u, 1, T36_IN_ACCESS, 0u, 0u,
+               "T36 D: readv 第 2 段 ACCESS");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 D: readv 事件全部消费");
+    t_iov_set(0u, u_ptr(T36_DAT), 4UL);
+    (void)call(c, T_NR_PREADV, (unsigned long)fd2, u_ptr(T_IOV_OFF), 1UL, 0UL);
+    ck_ret(c, 4, "T36 D: preadv 4 字节");
+    (void)t36_rd(c, ino, T36_BUF, 16UL);
+    ck_ret(c, 16, "T36 D: preadv 发 IN_ACCESS");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_ACCESS, 0u, 0u, "T36 D: preadv ACCESS 头");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 D: preadv 事件消费完");
+
+    /* ---- E（判据 6）：CREATE 父目录事件 + 名字对齐 ---- */
+    fresh(c);
+    t36_mocks();
+    ino = t36_init(c);
+    ck(ino >= 3, "T36 E: init");
+    (void)t36_watch(c, ino, "/d", T36_IN_CREATE);
+    ck_ret(c, 1, "T36 E: watch /d CREATE → wd 1");
+    (void)t36_mkdir(c, "/d/sub");
+    ck_ret(c, 0, "T36 E: mkdir /d/sub");
+    (void)t36_rd(c, ino, T36_BUF, 20UL);
+    ck_ret(c, 20, "T36 E: CREATE 事件 = 16+4");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_CREATE | T36_IN_ISDIR, 0u, 4u,
+               "T36 E: CREATE|ISDIR len4");
+    ck_u(u_get8(T36_BUF + 16u), (uint32)'s', "T36 E: 名字字节 s");
+    ck_u(u_get8(T36_BUF + 17u), (uint32)'u', "T36 E: 名字字节 u");
+    ck_u(u_get8(T36_BUF + 18u), (uint32)'b', "T36 E: 名字字节 b");
+    ck_u(u_get8(T36_BUF + 19u), 0u, "T36 E: 名字 NUL 结尾");
+    (void)t36_mkdir(c, "/d/abcdef");
+    ck_ret(c, 0, "T36 E: mkdir /d/abcdef");
+    (void)t36_rd(c, ino, T36_BUF, 24UL);
+    ck_ret(c, 24, "T36 E: 6 字节名字对齐全 8 → 24");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_CREATE | T36_IN_ISDIR, 0u, 8u,
+               "T36 E: len=8");
+    ck_u(u_get8(T36_BUF + 16u), (uint32)'a', "T36 E: 首字节 a");
+    ck_u(u_get8(T36_BUF + 21u), (uint32)'f', "T36 E: 第 6 字节 f");
+    ck_u(u_get8(T36_BUF + 22u), 0u, "T36 E: 填充首字节为 0");
+    ck_u(u_get8(T36_BUF + 23u), 0u, "T36 E: 填充末字节为 0");
+    g_vfs_rc = -11; /* LX_VFS_EIO */
+    (void)t36_mkdir(c, "/d/fail");
+    ck_ret(c, -T_EIO, "T36 E: mkdir 失败 → -EIO");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 E: 失败的 mkdir 不发事件");
+    g_vfs_rc = 0;
+
+    /* ---- F（判据 7）：unlink/rmdir 顺序 DELETE → DELETE_SELF → IGNORED ---- */
+    fresh(c);
+    t36_mocks();
+    ino = t36_init(c);
+    ck(ino >= 3, "T36 F: init");
+    (void)t36_watch(c, ino, "/d", T36_IN_DELETE);
+    ck_ret(c, 1, "T36 F: watch /d DELETE → wd 1");
+    (void)t36_watch(c, ino, "/d/f", T36_IN_DELETE_SELF | T36_IN_IGNORED);
+    ck_ret(c, 2, "T36 F: watch /d/f DELETE_SELF|IGNORED → wd 2");
+    g_vfs_rc = -11; /* LX_VFS_EIO */
+    (void)t36_unlink(c, "/d/f", 0u);
+    ck_ret(c, -T_EIO, "T36 F: 失败 unlink → -EIO");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 F: 失败的 unlink 不发事件");
+    g_vfs_rc = 0;
+    (void)t36_unlink(c, "/d/f", 0u);
+    ck_ret(c, 0, "T36 F: unlink /d/f → 0");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, 52, "T36 F: 三条事件 20+16+16=52");
+    t36_ck_hdr(T36_BUF + 0u, 1, T36_IN_DELETE, 0u, 4u,
+               "T36 F: 父 DELETE name 'f'");
+    ck_u(u_get8(T36_BUF + 16u), (uint32)'f', "T36 F: 父事件名 f");
+    t36_ck_hdr(T36_BUF + 20u, 2, T36_IN_DELETE_SELF, 0u, 0u,
+               "T36 F: 自身 DELETE_SELF");
+    t36_ck_hdr(T36_BUF + 36u, 2, T36_IN_IGNORED, 0u, 0u,
+               "T36 F: 撤 watch 后 IGNORED");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 F: 三条事件一次读完");
+    (void)t36_rm(c, ino, 2);
+    ck_ret(c, -T_EINVAL, "T36 F: 已被 unlink 撤掉的 wd2 → -EINVAL");
+    (void)t36_rm(c, ino, 1);
+    ck_ret(c, 0, "T36 F: rm_watch 1 → 0");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 F: 显式 rm_watch 不排 IGNORED");
+    fresh(c);
+    t36_mocks();
+    ino = t36_init(c);
+    ck(ino >= 3, "T36 F2: init");
+    (void)t36_watch(c, ino, "/d", T36_IN_DELETE);
+    ck_ret(c, 1, "T36 F2: watch /d DELETE → wd 1");
+    (void)t36_unlink(c, "/d/sub", (uint32)T_AT_REMOVEDIR);
+    ck_ret(c, 0, "T36 F2: rmdir /d/sub → 0");
+    (void)t36_rd(c, ino, T36_BUF, 20UL);
+    ck_ret(c, 20, "T36 F2: rmdir 父事件 20 字节");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_DELETE | T36_IN_ISDIR, 0u, 4u,
+               "T36 F2: DELETE|ISDIR");
+    ck_u(u_get8(T36_BUF + 16u), (uint32)'s', "T36 F2: 名字 s");
+
+    /* ---- G（判据 8）：rename 配对事件 + 自身 watch 路径跟随 ---- */
+    fresh(c);
+    t36_mocks();
+    ino = t36_init(c);
+    ck(ino >= 3, "T36 G: init");
+    (void)t36_watch(c, ino, "/d", T36_IN_MOVED_FROM | T36_IN_MOVED_TO);
+    ck_ret(c, 1, "T36 G: watch /d MOVED_FROM|MOVED_TO → wd 1");
+    (void)t36_watch(c, ino, "/e", T36_IN_MOVED_TO);
+    ck_ret(c, 2, "T36 G: watch /e MOVED_TO → wd 2");
+    (void)t36_watch(c, ino, "/d/f", T36_IN_MOVE_SELF | T36_IN_OPEN);
+    ck_ret(c, 3, "T36 G: watch /d/f MOVE_SELF|OPEN → wd 3");
+    g_vfs_rc = -11; /* LX_VFS_EIO */
+    (void)t36_rename(c, T_NR_RENAMEAT, "/d/f", "/e/g");
+    ck_ret(c, -T_EIO, "T36 G: 失败 rename → -EIO");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 G: 失败 rename 不发事件");
+    g_vfs_rc = 0;
+    (void)t36_rename(c, T_NR_RENAMEAT, "/d/f", "/e/g");
+    ck_ret(c, 0, "T36 G: rename /d/f → /e/g");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, 56, "T36 G: 20+20+16=56");
+    cookie1 = u_get32(T36_BUF + 8u);
+    ck(cookie1 != 0u, "T36 G: MOVED_FROM cookie 非零");
+    t36_ck_hdr(T36_BUF + 0u, 1, T36_IN_MOVED_FROM, cookie1, 4u,
+               "T36 G: 老父 MOVED_FROM name 'f'");
+    ck_u(u_get8(T36_BUF + 16u), (uint32)'f', "T36 G: 老名 f");
+    t36_ck_hdr(T36_BUF + 20u, 2, T36_IN_MOVED_TO, cookie1, 4u,
+               "T36 G: 新父 MOVED_TO 同 cookie name 'g'");
+    ck_u(u_get8(T36_BUF + 36u), (uint32)'g', "T36 G: 新名 g");
+    t36_ck_hdr(T36_BUF + 40u, 3, T36_IN_MOVE_SELF, 0u, 0u,
+               "T36 G: 自身 MOVE_SELF cookie=0");
+    fd = t36_open(c, "/e/g", T_O_RDONLY);
+    ck(fd >= 3, "T36 G: open 新路径 /e/g");
+    (void)t36_rd(c, ino, T36_BUF, 16UL);
+    ck_ret(c, 16, "T36 G: 自身 watch 已跟随到新路径");
+    t36_ck_hdr(T36_BUF, 3, T36_IN_OPEN, 0u, 0u,
+               "T36 G: 新路径 OPEN 命中 wd3");
+    fd2 = t36_open(c, "/d/f", T_O_RDONLY);
+    ck(fd2 >= 3, "T36 G: open 旧路径 /d/f");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 G: 旧路径不再命中 watch");
+    fresh(c);
+    t36_mocks();
+    ino = t36_init(c);
+    ck(ino >= 3, "T36 G2: init");
+    (void)t36_watch(c, ino, "/d", T36_IN_MOVED_FROM | T36_IN_MOVED_TO);
+    ck_ret(c, 1, "T36 G2: watch /d wd1");
+    (void)t36_watch(c, ino, "/d/f", T36_IN_MOVE_SELF | T36_IN_OPEN);
+    ck_ret(c, 2, "T36 G2: watch /d/f wd2");
+    (void)t36_rename(c, T_NR_RENAMEAT2, "/d/f", "/d/g");
+    ck_ret(c, 0, "T36 G2: renameat2 同目录改名");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, 56, "T36 G2: 同目录 MOVED_FROM+MOVED_TO+MOVE_SELF");
+    cookie1 = u_get32(T36_BUF + 8u);
+    ck(cookie1 != 0u, "T36 G2: cookie 非零");
+    t36_ck_hdr(T36_BUF + 0u, 1, T36_IN_MOVED_FROM, cookie1, 4u,
+               "T36 G2: MOVED_FROM name 'f'");
+    t36_ck_hdr(T36_BUF + 20u, 1, T36_IN_MOVED_TO, cookie1, 4u,
+               "T36 G2: MOVED_TO 同 wd 同 cookie name 'g'");
+    t36_ck_hdr(T36_BUF + 40u, 2, T36_IN_MOVE_SELF, 0u, 0u,
+               "T36 G2: MOVE_SELF");
+    fd = t36_open(c, "/d/g", T_O_RDONLY);
+    ck(fd >= 3, "T36 G2: open 改名后路径");
+    (void)t36_rd(c, ino, T36_BUF, 16UL);
+    ck_ret(c, 16, "T36 G2: 自身 watch 跟随到 /d/g");
+    t36_ck_hdr(T36_BUF, 2, T36_IN_OPEN, 0u, 0u, "T36 G2: OPEN wd2");
+
+    /* ---- H（判据 9）：chmod/chown/utimensat/truncate/ftruncate 一条 ATTRIB ---- */
+    fresh(c);
+    t36_mocks();
+    ino = t36_init(c);
+    ck(ino >= 3, "T36 H: init");
+    (void)t36_watch(c, ino, "/a", T36_IN_ATTRIB | T36_IN_MODIFY);
+    ck_ret(c, 1, "T36 H: watch /a ATTRIB|MODIFY → wd 1");
+    t36_path(T36_P2, "/a");
+    (void)call(c, T_NR_FCHMODAT, (unsigned long)T_AT_FDCWD, u_ptr(T36_P2),
+               0755UL, 0UL);
+    ck_ret(c, 0, "T36 H: fchmodat → 0");
+    (void)t36_rd(c, ino, T36_BUF, 16UL);
+    ck_ret(c, 16, "T36 H: chmod 发 ATTRIB");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_ATTRIB, 0u, 0u, "T36 H: chmod ATTRIB 头");
+    (void)call5(c, T_NR_FCHOWNAT, (unsigned long)T_AT_FDCWD, u_ptr(T36_P2),
+                7UL, 8UL, 0UL);
+    ck_ret(c, 0, "T36 H: fchownat → 0");
+    (void)t36_rd(c, ino, T36_BUF, 16UL);
+    ck_ret(c, 16, "T36 H: chown 发 ATTRIB");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_ATTRIB, 0u, 0u, "T36 H: chown ATTRIB 头");
+    (void)call(c, T_NR_UTIMENSAT, (unsigned long)T_AT_FDCWD, u_ptr(T36_P2),
+               0UL, 0UL);
+    ck_ret(c, 0, "T36 H: utimensat(NULL) → 0");
+    (void)t36_rd(c, ino, T36_BUF, 16UL);
+    ck_ret(c, 16, "T36 H: utimensat NULL 发 ATTRIB");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_ATTRIB, 0u, 0u,
+               "T36 H: utimensat ATTRIB 头");
+    u_put32(T36_TS + 0u, 100u);
+    u_put32(T36_TS + 4u, 0u);
+    u_put32(T36_TS + 8u, 0u);
+    u_put32(T36_TS + 12u, (uint32)T_UTIME_OMIT);
+    (void)call(c, T_NR_UTIMENSAT, (unsigned long)T_AT_FDCWD, u_ptr(T36_P2),
+               u_ptr(T36_TS), 0UL);
+    ck_ret(c, 0, "T36 H: utimensat(mtime=OMIT) → 0");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 H: UTIME_OMIT 不发事件");
+    (void)t36_trunc(c, "/a", 5u);
+    ck_ret(c, 0, "T36 H: truncate → 0");
+    (void)t36_rd(c, ino, T36_BUF, 16UL);
+    ck_ret(c, 16, "T36 H: truncate 发 MODIFY|ATTRIB");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_MODIFY | T36_IN_ATTRIB, 0u, 0u,
+               "T36 H: truncate 头");
+    fd = t36_open(c, "/a", T_O_RDONLY);
+    ck(fd >= 3, "T36 H: 只读打开 /a");
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)fd, 3UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T36 H: 只读 fd ftruncate → -EINVAL");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 H: 只读 ftruncate 失败不发事件");
+    (void)t36_close(c, fd);
+    g_meta_rc = -11; /* LX_VFS_EIO */
+    (void)call(c, T_NR_FCHMODAT, (unsigned long)T_AT_FDCWD, u_ptr(T36_P2),
+               0755UL, 0UL);
+    ck_ret(c, -T_EIO, "T36 H: chmod 门面失败 → -EIO");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 H: 失败的 chmod 不发事件");
+    g_meta_rc = 0;
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    fd = t36_open(c, "/a", T_O_RDWR);
+    ck(fd >= 3, "T36 H: FILEMAP 档 O_RDWR 打开");
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)fd, 2UL, 0UL, 0UL);
+    ck_ret(c, 0, "T36 H: ftruncate 可写 fd → 0");
+    (void)t36_rd(c, ino, T36_BUF, 16UL);
+    ck_ret(c, 16, "T36 H: ftruncate 发 MODIFY|ATTRIB");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_MODIFY | T36_IN_ATTRIB, 0u, 0u,
+               "T36 H: ftruncate 头");
+    (void)t36_close(c, fd);
+#else
+    (void)t36_open(c, "/a", T_O_RDWR);
+    ck_ret(c, -T_EROFS, "T36 H: 非 FILEMAP 档 O_RDWR → -EROFS");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 H: 失败的 O_RDWR 不发事件");
+#endif
+
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    /* ---- I（判据 10）：filemap 写回成功发 MODIFY ---- */
+    fresh(c);
+    t36_mocks();
+    g_stat_size = 16u;
+    g_file_len = 16u;
+    for(i = 0; i < 16; i++)
+    {
+        g_file[i] = (uint8)'M';
+    }
+    ino = t36_init(c);
+    ck(ino >= 3, "T36 I: init");
+    (void)t36_watch(c, ino, "/m", T36_IN_MODIFY);
+    ck_ret(c, 1, "T36 I: watch /m MODIFY → wd 1");
+    fd = t36_open(c, "/m", T_O_RDWR);
+    ck(fd >= 3, "T36 I: FILEMAP 档 O_RDWR 打开 /m");
+    (void)call6(c, T_NR_MMAP, 0UL, 0x1000UL,
+                (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                (unsigned long)T_MAP_SHARED, (unsigned long)fd, 0UL);
+    {
+        unsigned long addr = c->ret;
+
+        ck(c->ret_written != 0 && addr >= U_BASE &&
+           addr < (U_BASE + (unsigned long)U_SIZE),
+           "T36 I: 共享映射拿到窗口内地址");
+        u_put((uint32)(addr - U_BASE), "X", 1u);
+        (void)call(c, T_NR_MSYNC, addr, 0x1000UL,
+                   (unsigned long)T_MS_SYNC, 0UL);
+        ck_ret(c, 0, "T36 I: msync 写回 → 0");
+        (void)t36_rd(c, ino, T36_BUF, 16UL);
+        ck_ret(c, 16, "T36 I: 写回成功发 MODIFY");
+        t36_ck_hdr(T36_BUF, 1, T36_IN_MODIFY, 0u, 0u, "T36 I: MODIFY 头");
+    }
+#endif
+
+    /* ---- J（判据 11）：IN_ONESHOT 发事件后撤 watch 并补 IGNORED ---- */
+    fresh(c);
+    t36_mocks();
+    ino = t36_init(c);
+    ck(ino >= 3, "T36 J: init");
+    (void)t36_watch(c, ino, "/a", T36_IN_ONESHOT | T36_IN_OPEN);
+    ck_ret(c, 1, "T36 J: watch /a ONESHOT|OPEN → wd 1");
+    fd = t36_open(c, "/a", T_O_RDONLY);
+    ck(fd >= 3, "T36 J: open /a");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, 32, "T36 J: OPEN + IGNORED 两条 32 字节");
+    t36_ck_hdr(T36_BUF + 0u, 1, T36_IN_OPEN, 0u, 0u, "T36 J: OPEN 先出");
+    t36_ck_hdr(T36_BUF + 16u, 1, T36_IN_IGNORED, 0u, 0u,
+               "T36 J: IGNORED 紧随");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 J: 队列已空");
+    (void)t36_close(c, fd);
+    ck_ret(c, 0, "T36 J: close 前置 fd");
+    fd = t36_open(c, "/a", T_O_RDONLY);
+    ck(fd >= 3, "T36 J: 再次 open /a");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 J: oneshot 撤销后不再出事件");
+    (void)t36_rm(c, ino, 1);
+    ck_ret(c, -T_EINVAL, "T36 J: 已撤 wd1 rm_watch → -EINVAL");
+
+    /* ---- K（判据 12）：read 缓冲边界与部分消费 ---- */
+    fresh(c);
+    t36_mocks();
+    ino = t36_init(c);
+    ck(ino >= 3, "T36 K: init");
+    (void)t36_rd(c, ino, T36_BUF, 8UL);
+    ck_ret(c, -T_EINVAL, "T36 K: 读缓冲 <16 → -EINVAL");
+    (void)call(c, T_NR_READ, (unsigned long)ino, 0UL, 16UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T36 K: 缓冲指针 0 → -EFAULT");
+    g_stat_mode = (uint32)ARKRTOS_VFS_S_IFDIR;
+    (void)t36_watch(c, ino, "/d", T36_IN_CREATE);
+    ck_ret(c, 1, "T36 K: watch /d CREATE → wd 1");
+    (void)t36_mkdir(c, "/d/sub");
+    ck_ret(c, 0, "T36 K: mkdir /d/sub");
+    (void)t36_rd(c, ino, T36_BUF, 16UL);
+    ck_ret(c, -T_EINVAL, "T36 K: 首条装不下 → -EINVAL 且不消费");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, 20, "T36 K: 不消费后完整读出 20 字节");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_CREATE | T36_IN_ISDIR, 0u, 4u,
+               "T36 K: 事件仍完好");
+    (void)t36_mkdir(c, "/d/ab");
+    ck_ret(c, 0, "T36 K: mkdir /d/ab");
+    (void)t36_mkdir(c, "/d/cd");
+    ck_ret(c, 0, "T36 K: mkdir /d/cd");
+    (void)t36_rd(c, ino, T36_BUF, 20UL);
+    ck_ret(c, 20, "T36 K: 正好装下首条 → 返回 20");
+    ck_u(u_get8(T36_BUF + 16u), (uint32)'a', "T36 K: 首条是 ab");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, 20, "T36 K: 剩余一条 cd");
+    ck_u(u_get8(T36_BUF + 16u), (uint32)'c', "T36 K: 第二条是 cd");
+    (void)t36_mkdir(c, "/d/x");
+    ck_ret(c, 0, "T36 K: mkdir /d/x");
+    (void)call(c, T_NR_READ, (unsigned long)ino, u_ptr(U_SIZE + 0x100u),
+               64UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T36 K: 越窗缓冲 → -EFAULT 且不消费");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, 20, "T36 K: 越窗失败后事件仍在");
+    ck_u(u_get8(T36_BUF + 16u), (uint32)'x', "T36 K: 名字 x");
+
+    /* ---- L（判据 13）：队列溢出标 Q_OVERFLOW ---- */
+    fresh(c);
+    t36_mocks();
+    ino = t36_init(c);
+    ck(ino >= 3, "T36 L: init");
+    (void)t36_watch(c, ino, "/a", T36_IN_OPEN);
+    ck_ret(c, 1, "T36 L: watch /a OPEN → wd 1");
+    for(i = 0; i < 9; i++)
+    {
+        fd = t36_open(c, "/a", T_O_RDONLY);
+        ck(fd >= 3, "T36 L: open /a");
+        (void)t36_close(c, fd);
+        ck_ret(c, 0, "T36 L: close /a");
+    }
+    (void)t36_rd(c, ino, T36_BUF, 256UL);
+    ck_ret(c, 128, "T36 L: 8 条记录 128 字节");
+    for(i = 0; i < 7; i++)
+    {
+        t36_ck_hdr(T36_BUF + (uint32)i * 16u, 1, T36_IN_OPEN, 0u, 0u,
+                   "T36 L: 前 7 条仍为 OPEN");
+    }
+    mask = u_get32(T36_BUF + 112u + 4u);
+    t36_ck_hdr(T36_BUF + 112u, -1, T36_IN_Q_OVERFLOW, 0u, 0u,
+               "T36 L: 队尾改成 Q_OVERFLOW（wd=-1）");
+    ck((mask & T36_IN_OPEN) == 0u, "T36 L: Q_OVERFLOW 不带 IN_OPEN");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 L: 溢出后队列已空");
+    fd = t36_open(c, "/a", T_O_RDONLY);
+    ck(fd >= 3, "T36 L: 再 open");
+    (void)t36_close(c, fd);
+    (void)t36_rd(c, ino, T36_BUF, 16UL);
+    ck_ret(c, 16, "T36 L: 读走 Q_OVERFLOW 后又能收新事件");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_OPEN, 0u, 0u, "T36 L: 新事件为 OPEN");
+
+    /* ---- M（判据 14）：watch 路径与 mask 精确过滤 ---- */
+    fresh(c);
+    t36_mocks();
+    ino = t36_init(c);
+    ck(ino >= 3, "T36 M: init");
+    (void)t36_watch(c, ino, "/a", T36_IN_ALL_EVENTS);
+    ck_ret(c, 1, "T36 M: watch /a ALL_EVENTS → wd 1");
+    fd = t36_open(c, "/b", T_O_RDONLY);
+    ck(fd >= 3, "T36 M: open /b 不命中 watch");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 M: /b 的 open 不发事件");
+    (void)t36_close(c, fd);
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 M: /b 的 close 不发事件");
+    (void)t36_mkdir(c, "/b/x");
+    ck_ret(c, 0, "T36 M: mkdir /b/x");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 M: 父 /b 不命中 /a");
+    (void)t36_unlink(c, "/b/y", 0u);
+    ck_ret(c, 0, "T36 M: unlink /b/y");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 M: unlink 父 /b 不命中");
+    (void)t36_trunc(c, "/b", 5u);
+    ck_ret(c, 0, "T36 M: truncate /b");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 M: truncate /b 不命中 /a");
+    t36_path(T36_P2, "/b");
+    (void)call(c, T_NR_FCHMODAT, (unsigned long)T_AT_FDCWD, u_ptr(T36_P2),
+               0755UL, 0UL);
+    ck_ret(c, 0, "T36 M: fchmodat /b");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 M: chmod /b 不命中 /a");
+    (void)t36_watch(c, ino, "/d", T36_IN_CREATE);
+    ck_ret(c, 2, "T36 M: watch /d CREATE → wd 2");
+    (void)t36_mkdir(c, "/d2/x");
+    ck_ret(c, 0, "T36 M: mkdir /d2/x");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 M: 前缀 /d2 不误命中 /d");
+
+    /* ---- N（判据 15）：epoll 与 pselect6 就绪来自队列 ---- */
+    fresh(c);
+    t36_mocks();
+    ino = t36_init(c);
+    ck(ino >= 3, "T36 N: init");
+    (void)t36_watch(c, ino, "/a", T36_IN_OPEN);
+    ck_ret(c, 1, "T36 N: watch /a OPEN → wd 1");
+    (void)call(c, T_NR_EPOLL_CREATE1, 0UL, 0UL, 0UL, 0UL);
+    ep = t36_r(c);
+    ck(ep >= 3, "T36 N: epoll_create1 落地");
+    u_put32(T36_EPIN + 0u, T_EPOLLIN);
+    u_put64(T36_EPIN + 4u, 0x12345678ull);
+    (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep,
+               (unsigned long)T_EPOLL_CTL_ADD, (unsigned long)ino,
+               u_ptr(T36_EPIN));
+    ck_ret(c, 0, "T36 N: epoll_ctl ADD inotify → 0");
+    (void)call(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, u_ptr(T36_EPOUT),
+               4UL, 0UL);
+    ck_ret(c, 0, "T36 N: 队列空 epoll_pwait → 0");
+    fd = t36_open(c, "/a", T_O_RDONLY);
+    ck(fd >= 3, "T36 N: open /a 产生事件");
+    (void)call(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, u_ptr(T36_EPOUT),
+               4UL, 0UL);
+    ck_ret(c, 1, "T36 N: 队列有事件 epoll_pwait → 1");
+    ck_u((unsigned long)u_get32(T36_EPOUT + 0u), (unsigned long)T_EPOLLIN,
+         "T36 N: epoll 报 EPOLLIN");
+    ck_u((unsigned long)u_get64(T36_EPOUT + 4u), 0x12345678UL,
+         "T36 N: epoll data 原样");
+    (void)t36_rd(c, ino, T36_BUF, 16UL);
+    ck_ret(c, 16, "T36 N: 读走一条事件");
+    (void)call(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, u_ptr(T36_EPOUT),
+               4UL, 0UL);
+    ck_ret(c, 0, "T36 N: 读走后 epoll_pwait → 0");
+    memset(&g_user[T36_FDS], 0, 128u);
+    u_put32(T36_FDS + 0u, (uint32)1u << (uint32)ino);
+    u_put32(T36_TS + 0u, 0u);
+    u_put32(T36_TS + 4u, 0u);
+    (void)call6(c, T_NR_PSELECT6, (unsigned long)(ino + 1),
+                u_ptr(T36_FDS), 0UL, 0UL, u_ptr(T36_TS), 0UL);
+    ck_ret(c, 0, "T36 N: 队列空 pselect6 → 0");
+    fd2 = t36_open(c, "/a", T_O_RDONLY);
+    ck(fd2 >= 3, "T36 N: 再 open /a 产生事件");
+    memset(&g_user[T36_FDS], 0, 128u);
+    u_put32(T36_FDS + 0u, (uint32)1u << (uint32)ino);
+    (void)call6(c, T_NR_PSELECT6, (unsigned long)(ino + 1),
+                u_ptr(T36_FDS), 0UL, 0UL, u_ptr(T36_TS), 0UL);
+    ck_ret(c, 1, "T36 N: 队列有事件 pselect6 → 1");
+    ck((u_get32(T36_FDS + 0u) & ((uint32)1u << (uint32)ino)) != 0u,
+       "T36 N: pselect6 保留就绪位");
+    (void)t36_rd(c, ino, T36_BUF, 16UL);
+    ck_ret(c, 16, "T36 N: 读走事件");
+    memset(&g_user[T36_FDS], 0, 128u);
+    u_put32(T36_FDS + 0u, (uint32)1u << (uint32)ino);
+    (void)call6(c, T_NR_PSELECT6, (unsigned long)(ino + 1),
+                u_ptr(T36_FDS), 0UL, 0UL, u_ptr(T36_TS), 0UL);
+    ck_ret(c, 0, "T36 N: 读走后 pselect6 → 0");
+
+    /* ---- O（判据 16）：dup / close / reset 的对象生命周期 ---- */
+    fresh(c);
+    t36_mocks();
+    ino = t36_init(c);
+    ck(ino >= 3, "T36 O: init");
+    (void)t36_watch(c, ino, "/a", T36_IN_OPEN);
+    ck_ret(c, 1, "T36 O: watch /a OPEN → wd 1");
+    fd = t36_open(c, "/a", T_O_RDONLY);
+    ck(fd >= 3, "T36 O: open /a 产生事件（暂不读）");
+    (void)call(c, T_NR_DUP, (unsigned long)ino, 0UL, 0UL, 0UL);
+    fd2 = t36_r(c);
+    ck(fd2 >= 3 && fd2 != ino, "T36 O: dup 得到新 fd");
+    (void)t36_close(c, ino);
+    ck_ret(c, 0, "T36 O: 关掉原 fd");
+    (void)t36_init(c);
+    ck_ret(c, -T_ENFILE, "T36 O: 原 fd 关闭后对象仍活 → init -ENFILE");
+    (void)t36_rd(c, fd2, T36_BUF, 64UL);
+    ck_ret(c, 16, "T36 O: dup fd 仍能读出事件");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_OPEN, 0u, 0u, "T36 O: 事件完好");
+    (void)t36_close(c, fd2);
+    ck_ret(c, 0, "T36 O: 关掉 dup fd");
+    ino = t36_init(c);
+    ck(ino >= 3, "T36 O: 对象释放后可再建");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 O: 新对象队列为空（无残留）");
+    fresh(c);
+    t36_mocks();
+    ino = t36_init(c);
+    ck(ino >= 3, "T36 O2: init");
+    (void)t36_watch(c, ino, "/a", T36_IN_OPEN);
+    ck_ret(c, 1, "T36 O2: watch");
+    fd = t36_open(c, "/a", T_O_RDONLY);
+    ck(fd >= 3, "T36 O2: open");
+    fresh(c);
+    t36_mocks();
+    ino = t36_init(c);
+    ck(ino >= 3, "T36 O2: reset 后重建");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T36 O2: reset 清掉对象与队列");
+
+    t36_mocks();
+    g_ms = saved_ms;
+}
+#endif /* ARKRTOS_USE_LINUX_SELECT == 1 */
+
 /* ================================================================= T4 常开
  * xattr / memfd / pidfd / process_vm / mremap / itimer / POSIX 定时器。这些
  * 在 ABI 层内常开（不依赖 SELECT），所以所有非 ARM 档都跑这一组。 */
@@ -29976,6 +30900,7 @@ int main(void)
     t_ppoll(&c);
     t_flock_block(&c);
     t_events(&c);
+    t_t36(&c);
 #endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     t_socket(&c);

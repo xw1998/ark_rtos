@@ -1188,6 +1188,39 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_IN_NONBLOCK              (0x800u)
 #define LX_IN_CLOEXEC               (0x80000u)
 #define LX_IN_ALL_EVENTS            (0xFFFu)
+/* T36：inotify 事件位、add_watch 控制位与事件队列上限（与 Linux uapi 一致）。
+ * 事件位落在 IN_ALL_EVENTS 里的才会被 watch 的 mask 匹配；其余是控制位/
+ * 输出位：IN_ISDIR 只由事件源追加，IN_Q_OVERFLOW 是队列满时队尾标记。 */
+#define LX_IN_ACCESS                (0x0001u)
+#define LX_IN_MODIFY                (0x0002u)
+#define LX_IN_ATTRIB                (0x0004u)
+#define LX_IN_CLOSE_WRITE           (0x0008u)
+#define LX_IN_CLOSE_NOWRITE         (0x0010u)
+#define LX_IN_OPEN                  (0x0020u)
+#define LX_IN_MOVED_FROM            (0x0040u)
+#define LX_IN_MOVED_TO              (0x0080u)
+#define LX_IN_CREATE                (0x0100u)
+#define LX_IN_DELETE                (0x0200u)
+#define LX_IN_DELETE_SELF           (0x0400u)
+#define LX_IN_MOVE_SELF             (0x0800u)
+#define LX_IN_UNMOUNT               (0x2000u)
+#define LX_IN_Q_OVERFLOW            (0x4000u)
+#define LX_IN_IGNORED               (0x8000u)
+#define LX_IN_ONLYDIR               (0x01000000u)
+#define LX_IN_DONT_FOLLOW           (0x02000000u)
+#define LX_IN_EXCL_UNLINK           (0x04000000u)
+#define LX_IN_MASK_CREATE           (0x10000000u)
+#define LX_IN_MASK_ADD              (0x20000000u)
+#define LX_IN_ISDIR                 (0x40000000u)
+#define LX_IN_ONESHOT               (0x80000000u)
+#define LX_IN_ALLOW_BITS            ((uint32)(LX_IN_ALL_EVENTS | LX_IN_UNMOUNT | \
+                                     LX_IN_Q_OVERFLOW | LX_IN_IGNORED | \
+                                     LX_IN_ONLYDIR | LX_IN_DONT_FOLLOW | \
+                                     LX_IN_EXCL_UNLINK | LX_IN_MASK_CREATE | \
+                                     LX_IN_MASK_ADD | LX_IN_ONESHOT))
+#define LX_INO_EVQ_MAX              (8u)
+#define LX_INO_NAME_MAX             (32u)
+#define LX_INO_EVHDR                (16u)
 #define LX_MFD_CLOEXEC              (1u)
 #define LX_MFD_ALLOW_SEALING        (2u)
 /* memfd_secret 的 flags 是 O_* 值（不是 MFD_*）：内核只放行这两位 */
@@ -2160,6 +2193,17 @@ typedef struct
     lx_ep_item_t item[LX_EP_WATCH_MAX];
 } lx_ep_t;
 
+/* T36：事件队列里的一条（布局与 struct inotify_event 对应：读出时拼
+ * 16 字节小端头 wd/mask/cookie/len，再接 namelen 字节名字区）。 */
+typedef struct
+{
+    int32  wd;
+    uint32 mask;
+    uint32 cookie;
+    uint32 namelen;
+    char   name[LX_INO_NAME_MAX];
+} lx_ino_ev_t;
+
 typedef struct
 {
     uint8  used;
@@ -2173,7 +2217,11 @@ typedef struct
     uint8      used;
     uint8      refs;
     uint8      n;
+    uint8      ev_head;
+    uint8      ev_cnt;
+    uint8      overflow;
     lx_ino_w_t w[LX_INO_WATCH_MAX];
+    lx_ino_ev_t ev[LX_INO_EVQ_MAX];
 } lx_ino_t;
 
 static lx_evfd_t s_evfd[LX_EVFD_MAX];
@@ -2186,6 +2234,23 @@ static lx_ino_t  s_ino[LX_INO_MAX];
  * 原型在这里（两个函数由 kind 分支处理这些新对象）。 */
 static uint8 lx_sel_rd_ready(int32 fd);
 static uint8 lx_sel_wr_ready(int32 fd);
+
+/* T36：事件源钩子。实现在 inotify 本体旁（事件队列在那边），这里先放原型
+ * 让前面的 open/close/read/... 入口能调；非 SELECT 档编译成空操作。 */
+static void lx_ino_hook_self(const char *path, uint32 mask);
+static void lx_ino_hook_parent(const char *path, uint32 mask, uint32 cookie,
+                               uint8 isdir);
+static void lx_ino_hook_drop(const char *path);
+static void lx_ino_hook_rename(const char *opath, const char *npath);
+#define LX_INO_NOTE_SELF(p, m)              lx_ino_hook_self((p), (m))
+#define LX_INO_NOTE_PARENT(p, m, c, d)      lx_ino_hook_parent((p), (m), (c), (d))
+#define LX_INO_NOTE_DROP(p)                 lx_ino_hook_drop((p))
+#define LX_INO_NOTE_RENAME(o, n)            lx_ino_hook_rename((o), (n))
+#else
+#define LX_INO_NOTE_SELF(p, m)              ((void)0)
+#define LX_INO_NOTE_PARENT(p, m, c, d)      ((void)0)
+#define LX_INO_NOTE_DROP(p)                 ((void)0)
+#define LX_INO_NOTE_RENAME(o, n)            ((void)0)
 #endif /* ARKRTOS_USE_LINUX_SELECT == 1 */
 
 /* memfd：匿名内存文件。整份内容在 .bss 里，容量固定 LX_MEMFD_BYTES ——
@@ -2526,7 +2591,14 @@ static void lx_obj_dec(uint8 kind, uint8 idx)
         if((idx < LX_INO_MAX) && (s_ino[idx].used != 0u) && (s_ino[idx].refs > 0u))
         {
             s_ino[idx].refs--;
-            if(s_ino[idx].refs == 0u) { s_ino[idx].used = 0u; s_ino[idx].n = 0u; }
+            if(s_ino[idx].refs == 0u)
+            {
+                s_ino[idx].used = 0u;
+                s_ino[idx].n = 0u;
+                s_ino[idx].ev_head = 0u;
+                s_ino[idx].ev_cnt = 0u;
+                s_ino[idx].overflow = 0u;
+            }
         }
         return;
 #endif
@@ -3021,24 +3093,95 @@ static int32 lx_sfd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
 }
 
 /* --------------------------------------------------------- inotify 本体
- * 本层没有文件系统变更源：add_watch 只登记（返回 wd），read 永远「没有
- * 事件」。非阻塞回 -EAGAIN；阻塞按时间片重放等一个不会发生的事件 ——
- * 这两条都是「对象存在、事件源没有」，不是假装有事件。 */
+ * T36：事件源由本文件各入口在成功点经 lx_ino_hook_* 排队；read 按
+ * struct inotify_event 布局整条出队。队列空时保持 T3 口径：非阻塞回
+ * -EAGAIN，阻塞按时间片重放。首条装不下 -EINVAL 且不消费；后续记录装不下
+ * 即停、返回已拷贝字节数。 */
 static int32 lx_ino_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
 {
     uint8 oi = s_fd[idx].pipe;
+    uint32 written = 0u;
+    uint8 hdr[LX_INO_EVHDR];
 
     if((oi >= LX_INO_MAX) || (s_ino[oi].used == 0u))
     {
         return -LX_EBADF;
     }
-    if(want < 16u)
+    if(want < (uint32)LX_INO_EVHDR)
     {
         return -LX_EINVAL;
     }
     if(ua == 0u)
     {
         return -LX_EFAULT;
+    }
+    if(s_ino[oi].ev_cnt > 0u)
+    {
+        while(s_ino[oi].ev_cnt > 0u)
+        {
+            lx_ino_ev_t *e = &s_ino[oi].ev[s_ino[oi].ev_head];
+            uint32 rec = (uint32)LX_INO_EVHDR + e->namelen;
+
+            if(rec > (want - written))
+            {
+                if(written == 0u)
+                {
+                    return -LX_EINVAL;     /* 首条装不下：不消费 */
+                }
+                break;
+            }
+            hdr[0]  = (uint8)((uint32)e->wd & 0xFFu);
+            hdr[1]  = (uint8)(((uint32)e->wd >> 8) & 0xFFu);
+            hdr[2]  = (uint8)(((uint32)e->wd >> 16) & 0xFFu);
+            hdr[3]  = (uint8)(((uint32)e->wd >> 24) & 0xFFu);
+            hdr[4]  = (uint8)(e->mask & 0xFFu);
+            hdr[5]  = (uint8)((e->mask >> 8) & 0xFFu);
+            hdr[6]  = (uint8)((e->mask >> 16) & 0xFFu);
+            hdr[7]  = (uint8)((e->mask >> 24) & 0xFFu);
+            hdr[8]  = (uint8)(e->cookie & 0xFFu);
+            hdr[9]  = (uint8)((e->cookie >> 8) & 0xFFu);
+            hdr[10] = (uint8)((e->cookie >> 16) & 0xFFu);
+            hdr[11] = (uint8)((e->cookie >> 24) & 0xFFu);
+            hdr[12] = (uint8)(e->namelen & 0xFFu);
+            hdr[13] = (uint8)((e->namelen >> 8) & 0xFFu);
+            hdr[14] = (uint8)((e->namelen >> 16) & 0xFFu);
+            hdr[15] = (uint8)((e->namelen >> 24) & 0xFFu);
+            if(arkrtos_copy_to_user((void *)(unsigned long)(ua + written),
+                                    hdr, (uint32)LX_INO_EVHDR) != 0)
+            {
+                if(written == 0u)
+                {
+                    return -LX_EFAULT;
+                }
+                break;
+            }
+            if(e->namelen > 0u)
+            {
+                if(arkrtos_copy_to_user((void *)(unsigned long)
+                                        (ua + written + (uint32)LX_INO_EVHDR),
+                                        e->name, e->namelen) != 0)
+                {
+                    if(written == 0u)
+                    {
+                        return -LX_EFAULT;
+                    }
+                    break;
+                }
+            }
+            if((e->mask & (uint32)LX_IN_Q_OVERFLOW) != 0u)
+            {
+                s_ino[oi].overflow = 0u;
+            }
+            s_ino[oi].ev_head = (uint8)(((uint32)s_ino[oi].ev_head + 1u) %
+                                        (uint32)LX_INO_EVQ_MAX);
+            s_ino[oi].ev_cnt--;
+            written += rec;
+            if((want - written) < (uint32)LX_INO_EVHDR)
+            {
+                break;
+            }
+        }
+        return (int32)written;
     }
     for(;;)
     {
@@ -8734,6 +8877,7 @@ static int32 lx_open_core(char *path, uint32 flags)
     }
     s_fd[i].ofd  = lx_ofd_next();       /* 每次 open 都是新的打开文件描述 */
     s_fd[i].used = 1u;
+    LX_INO_NOTE_SELF(path, LX_IN_OPEN);
 
     return (int32)(3u + i);
 }
@@ -10260,6 +10404,17 @@ static int32 lx_close(void *p_ctx)
         {
             return 0;
         }
+        if(s_fd[idx].kind == LX_FD_FILE)
+        {
+            LX_INO_NOTE_SELF(s_fd[idx].path,
+                             (s_fd[idx].wr != 0u)
+                                 ? (uint32)LX_IN_CLOSE_WRITE
+                                 : (uint32)LX_IN_CLOSE_NOWRITE);
+        }
+        else if(s_fd[idx].kind == LX_FD_DIR)
+        {
+            LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_CLOSE_NOWRITE);
+        }
         lx_std_set(fd, -1);
         (void)lx_fd_release(lx_proc_cur(), (uint32)idx);
         return 0;
@@ -10280,6 +10435,17 @@ static int32 lx_close(void *p_ctx)
     }
 #endif
 
+    if(s_fd[idx].kind == LX_FD_FILE)
+    {
+        LX_INO_NOTE_SELF(s_fd[idx].path,
+                         (s_fd[idx].wr != 0u)
+                             ? (uint32)LX_IN_CLOSE_WRITE
+                             : (uint32)LX_IN_CLOSE_NOWRITE);
+    }
+    else if(s_fd[idx].kind == LX_FD_DIR)
+    {
+        LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_CLOSE_NOWRITE);
+    }
     (void)lx_fd_release(lx_proc_cur(), (uint32)idx);
     return 0;
 }
@@ -10926,6 +11092,10 @@ static int32 lx_read_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
     }
 
     s_fd[idx].off += done;
+    if(done > 0u)
+    {
+        LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
+    }
     return (int32)done;
 }
 
@@ -12916,10 +13086,18 @@ static int32 lx_pread64(void *p_ctx)
         }
         if(pos > (0xFFFFFFFFu - done))
         {
+            if(done > 0u)
+            {
+                LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
+            }
             return (done > 0u) ? (int32)done : -LX_EINVAL;
         }
         if(arkrtos_vfs_read_at(s_fd[idx].path, buf, n, pos + done, &got) < 0)
         {
+            if(done > 0u)
+            {
+                LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
+            }
             return (done > 0u) ? (int32)done : -LX_EIO;
         }
         if(got == 0u)
@@ -12928,6 +13106,10 @@ static int32 lx_pread64(void *p_ctx)
         }
         if(arkrtos_copy_to_user((void *)(unsigned long)(ua + done), buf, got) != 0)
         {
+            if(done > 0u)
+            {
+                LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
+            }
             return (done > 0u) ? (int32)done : -LX_EFAULT;
         }
         done += got;
@@ -12937,6 +13119,10 @@ static int32 lx_pread64(void *p_ctx)
         }
     }
 
+    if(done > 0u)
+    {
+        LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
+    }
     return (int32)done;
 }
 
@@ -13737,7 +13923,15 @@ static int32 lx_unlinkat(void *p_ctx)
     {
         rc = arkrtos_vfs_app_unlink(path);
     }
-    return (rc < 0) ? lx_vfs_to_errno(rc) : 0;
+    if(rc < 0)
+    {
+        return lx_vfs_to_errno(rc);
+    }
+    LX_INO_NOTE_PARENT(path, LX_IN_DELETE, 0u,
+                       ((flags & (uint32)LX_AT_REMOVEDIR) != 0u) ? 1u : 0u);
+    LX_INO_NOTE_SELF(path, LX_IN_DELETE_SELF);
+    LX_INO_NOTE_DROP(path);
+    return 0;
 }
 
 /* mkdirat(34)：mode 与 umask 都记下但不下传（VFS 的 mkdir 固定 0755），
@@ -13763,7 +13957,12 @@ static int32 lx_mkdirat(void *p_ctx)
         return rc;
     }
     rc = arkrtos_vfs_app_mkdir(path);
-    return (rc < 0) ? lx_vfs_to_errno(rc) : 0;
+    if(rc < 0)
+    {
+        return lx_vfs_to_errno(rc);
+    }
+    LX_INO_NOTE_PARENT(path, LX_IN_CREATE, 0u, 1u);
+    return 0;
 }
 
 /* renameat(38)：两对 (dirfd, path)。跨挂载点的重命名由 VFS 拒绝。 */
@@ -13800,7 +13999,12 @@ static int32 lx_renameat(void *p_ctx)
         return rc;
     }
     rc = arkrtos_vfs_app_rename(opath, npath);
-    return (rc < 0) ? lx_vfs_to_errno(rc) : 0;
+    if(rc < 0)
+    {
+        return lx_vfs_to_errno(rc);
+    }
+    LX_INO_NOTE_RENAME(opath, npath);
+    return 0;
 }
 
 /* ARM 的 unlink(10) / mkdir(39) / rmdir(40) / rename(38)：没有 dirfd 格，
@@ -13820,7 +14024,14 @@ static int32 lx_arm_unlink(void *p_ctx)
         return -LX_ENOENT;
     }
     rc = arkrtos_vfs_app_unlink(path);
-    return (rc < 0) ? lx_vfs_to_errno(rc) : 0;
+    if(rc < 0)
+    {
+        return lx_vfs_to_errno(rc);
+    }
+    LX_INO_NOTE_PARENT(path, LX_IN_DELETE, 0u, 0u);
+    LX_INO_NOTE_SELF(path, LX_IN_DELETE_SELF);
+    LX_INO_NOTE_DROP(path);
+    return 0;
 }
 
 static int32 lx_arm_mkdir(void *p_ctx)
@@ -13838,7 +14049,12 @@ static int32 lx_arm_mkdir(void *p_ctx)
         return -LX_ENOENT;
     }
     rc = arkrtos_vfs_app_mkdir(path);
-    return (rc < 0) ? lx_vfs_to_errno(rc) : 0;
+    if(rc < 0)
+    {
+        return lx_vfs_to_errno(rc);
+    }
+    LX_INO_NOTE_PARENT(path, LX_IN_CREATE, 0u, 1u);
+    return 0;
 }
 
 static int32 lx_arm_rmdir(void *p_ctx)
@@ -13856,7 +14072,14 @@ static int32 lx_arm_rmdir(void *p_ctx)
         return -LX_ENOENT;
     }
     rc = arkrtos_vfs_app_rmdir(path);
-    return (rc < 0) ? lx_vfs_to_errno(rc) : 0;
+    if(rc < 0)
+    {
+        return lx_vfs_to_errno(rc);
+    }
+    LX_INO_NOTE_PARENT(path, LX_IN_DELETE, 0u, 1u);
+    LX_INO_NOTE_SELF(path, LX_IN_DELETE_SELF);
+    LX_INO_NOTE_DROP(path);
+    return 0;
 }
 
 static int32 lx_arm_rename(void *p_ctx)
@@ -13880,7 +14103,12 @@ static int32 lx_arm_rename(void *p_ctx)
         return -LX_ENOENT;
     }
     rc = arkrtos_vfs_app_rename(opath, npath);
-    return (rc < 0) ? lx_vfs_to_errno(rc) : 0;
+    if(rc < 0)
+    {
+        return lx_vfs_to_errno(rc);
+    }
+    LX_INO_NOTE_RENAME(opath, npath);
+    return 0;
 }
 
 /* truncate(45)：按路径改长度。ftruncate(46) 走同一个 VFS 入口，差别只在
@@ -13901,7 +14129,12 @@ static int32 lx_truncate(void *p_ctx)
         return -LX_ENOENT;
     }
     rc = arkrtos_vfs_app_truncate_path(path, len);
-    return (rc < 0) ? lx_vfs_to_errno(rc) : 0;
+    if(rc < 0)
+    {
+        return lx_vfs_to_errno(rc);
+    }
+    LX_INO_NOTE_SELF(path, (uint32)LX_IN_MODIFY | (uint32)LX_IN_ATTRIB);
+    return 0;
 }
 
 static int32 lx_ftruncate(void *p_ctx)
@@ -14012,6 +14245,8 @@ static int32 lx_ftruncate(void *p_ctx)
         return lx_vfs_to_errno(rc);
     }
     s_fd[idx].size = len;
+    LX_INO_NOTE_SELF(s_fd[idx].path,
+                     (uint32)LX_IN_MODIFY | (uint32)LX_IN_ATTRIB);
     return 0;
 }
 
@@ -14156,7 +14391,12 @@ static int32 lx_chmod_apply(const char *path, uint32 mode)
 {
     int32 rc = arkrtos_vfs_app_chmod(path, mode & (uint32)ARKRTOS_VFS_S_PERM);
 
-    return (rc < 0) ? lx_vfs_to_errno(rc) : 0;
+    if(rc < 0)
+    {
+        return lx_vfs_to_errno(rc);
+    }
+    LX_INO_NOTE_SELF(path, LX_IN_ATTRIB);
+    return 0;
 }
 
 static int32 lx_chmod_path(void *p_ctx, uint32 dirfd, uint32 path_idx,
@@ -14230,7 +14470,12 @@ static int32 lx_chown_apply(const char *path, uint32 uid, uint32 gid)
 {
     int32 rc = arkrtos_vfs_app_chown(path, uid, gid);
 
-    return (rc < 0) ? lx_vfs_to_errno(rc) : 0;
+    if(rc < 0)
+    {
+        return lx_vfs_to_errno(rc);
+    }
+    LX_INO_NOTE_SELF(path, LX_IN_ATTRIB);
+    return 0;
 }
 
 /* fchownat(54) / ARM 325：flags 只认 AT_SYMLINK_NOFOLLOW；path 为空且带
@@ -16037,10 +16282,18 @@ static int32 lx_preadv(void *p_ctx)
 
         if(lx_iov_get(uvec, (uint32)i, &base, &len) != 0)
         {
+            if(total > 0)
+            {
+                LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
+            }
             return (total > 0) ? total : -LX_EFAULT;
         }
         if(len > 0x7FFFFFFFul)
         {
+            if(total > 0)
+            {
+                LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
+            }
             return (total > 0) ? total : -LX_EINVAL;
         }
         while(done < (uint32)len)
@@ -16055,31 +16308,52 @@ static int32 lx_preadv(void *p_ctx)
             }
             if(pos > (0xFFFFFFFFu - done))
             {
+                if(total > 0)
+                {
+                    LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
+                }
                 return (total > 0) ? total : -LX_EINVAL;
             }
             if(arkrtos_vfs_read_at(s_fd[idx].path, buf, n, pos + done, &got) < 0)
             {
+                if(total > 0)
+                {
+                    LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
+                }
                 return (total > 0) ? total : -LX_EIO;
             }
             if(got == 0u)
             {
+                if(total > 0)
+                {
+                    LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
+                }
                 return total;
             }
             if(arkrtos_copy_to_user((void *)(unsigned long)(base + done), buf,
                                     got) != 0)
             {
+                if(total > 0)
+                {
+                    LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
+                }
                 return (total > 0) ? total : -LX_EFAULT;
             }
             done  += got;
             total += (int32)got;
             if(got < n)
             {
+                LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
                 return total;       /* 这一段到文件尾：短读即停 */
             }
         }
         pos += done;                /* 偏移跨 iovec 继续，不是每段从头读 */
     }
 
+    if(total > 0)
+    {
+        LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
+    }
     return total;
 }
 
@@ -17284,7 +17558,12 @@ static int32 lx_utimensat(void *p_ctx, uint8 layout)
     if(utimes == 0ul)
     {
         rc = arkrtos_vfs_app_utimes(path, now);
-        return (rc < 0) ? lx_vfs_to_errno(rc) : 0;
+        if(rc < 0)
+        {
+            return lx_vfs_to_errno(rc);
+        }
+        LX_INO_NOTE_SELF(path, LX_IN_ATTRIB);
+        return 0;
     }
 
     rc = lx_tspec_read(utimes, layout, &at_sec, &at_nsec);
@@ -17319,14 +17598,24 @@ static int32 lx_utimensat(void *p_ctx, uint8 layout)
     if(mt_nsec == (long long)LX_UTIME_NOW)
     {
         rc = arkrtos_vfs_app_utimes(path, now);
-        return (rc < 0) ? lx_vfs_to_errno(rc) : 0;
+        if(rc < 0)
+        {
+            return lx_vfs_to_errno(rc);
+        }
+        LX_INO_NOTE_SELF(path, LX_IN_ATTRIB);
+        return 0;
     }
     /* 具体的时刻：VFS 的 mtime 是 32 位秒，装不下的值按上限夹住。2038 之后
      * 的 far-future 时间戳在这里会变成 0xFFFFFFFF，而不是回绕成一个过去。 */
     rc = arkrtos_vfs_app_utimes(path,
                                 (mt_sec > 0xFFFFFFFFLL) ? 0xFFFFFFFFu
                                                         : (uint32)mt_sec);
-    return (rc < 0) ? lx_vfs_to_errno(rc) : 0;
+    if(rc < 0)
+    {
+        return lx_vfs_to_errno(rc);
+    }
+    LX_INO_NOTE_SELF(path, LX_IN_ATTRIB);
+    return 0;
 }
 
 /* mprotect(addr, len, prot)
@@ -17504,6 +17793,7 @@ static int32 lx_filemap_sync(lx_filemap_t *p_m)
         {
             goto out;
         }
+        LX_INO_NOTE_SELF(p_m->path, LX_IN_MODIFY);
     }
     rc = 0;
 out:
@@ -21040,7 +21330,15 @@ static uint8 lx_sel_rd_ready(int32 fd)
             return 0u;
         }
     case LX_FD_INOTIFY:
-        return 0u;          /* 没有事件源：永不就绪，不做假就绪 */
+        {
+            uint8 oi = s_fd[idx].pipe;
+            if((oi < LX_INO_MAX) && (s_ino[oi].used != 0u) &&
+               (s_ino[oi].ev_cnt > 0u))
+            {
+                return 1u;
+            }
+            return 0u;
+        }
     case LX_FD_PIDFD:
         /* T27：目标退出即持续就绪（可读，POLLIN）；活着时永不就绪。 */
         return lx_pidfd_gone((int32)s_fd[idx].pipe) ? 1u : 0u;
@@ -22034,13 +22332,19 @@ static int32 lx_inotify_init1(void *p_ctx)
     {
         return -LX_ENFILE;
     }
-    s_ino[oi].used = 1u;
-    s_ino[oi].refs = 1u;
-    s_ino[oi].n    = 0u;
+    s_ino[oi].used     = 1u;
+    s_ino[oi].refs     = 1u;
+    s_ino[oi].n        = 0u;
+    s_ino[oi].ev_head  = 0u;
+    s_ino[oi].ev_cnt   = 0u;
+    s_ino[oi].overflow = 0u;
     fd = lx_fd_install((uint8)LX_FD_INOTIFY, (uint8)oi, flags);
     if(fd < 0)
     {
-        s_ino[oi].used = 0u;
+        s_ino[oi].used     = 0u;
+        s_ino[oi].ev_head  = 0u;
+        s_ino[oi].ev_cnt   = 0u;
+        s_ino[oi].overflow = 0u;
         return fd;
     }
     return fd;
@@ -22057,6 +22361,8 @@ static int32 lx_inotify_add_watch(void *p_ctx)
     uint32 i;
     uint32 size = 0u;
     uint32 mode = 0u;
+    uint32 evmask;
+    uint32 oneshot;
 
     if(idx < 0)
     {
@@ -22085,17 +22391,44 @@ static int32 lx_inotify_add_watch(void *p_ctx)
     {
         return -LX_ENOENT;
     }
-    if((mask & (uint32)LX_IN_ALL_EVENTS) == 0u)
+    /* T36：flag 判序按 Linux inotify_add_watch()（冻结在判据 §2.1 第 3 条）。
+     * IN_ISDIR 是输出位，出现在允许位之外会落到 -EINVAL。 */
+    if((mask & ~(uint32)LX_IN_ALLOW_BITS) != 0u)
     {
-        mask = (uint32)LX_IN_ALL_EVENTS;
+        return -LX_EINVAL;
     }
+    if(((mask & (uint32)LX_IN_MASK_CREATE) != 0u) &&
+       ((mask & (uint32)LX_IN_MASK_ADD) != 0u))
+    {
+        return -LX_EINVAL;
+    }
+    if(((mask & (uint32)LX_IN_ONLYDIR) != 0u) &&
+       ((mode & (uint32)ARKRTOS_VFS_S_IFDIR) == 0u))
+    {
+        return -LX_ENOTDIR;
+    }
+    evmask = mask & (uint32)LX_IN_ALL_EVENTS;
+    if(evmask == 0u)
+    {
+        evmask = (uint32)LX_IN_ALL_EVENTS;
+    }
+    oneshot = ((mask & (uint32)LX_IN_ONESHOT) != 0u)
+            ? (uint32)LX_IN_ONESHOT : 0u;
     for(i = 0u; i < (uint32)s_ino[oi].n; i++)
     {
         if(s_ino[oi].w[i].used != 0u)
         {
             if(lx_streq_path(s_ino[oi].w[i].path, path) != 0u)
             {
-                s_ino[oi].w[i].mask = mask;
+                if((mask & (uint32)LX_IN_MASK_CREATE) != 0u)
+                {
+                    return -LX_EEXIST;
+                }
+                if((mask & (uint32)LX_IN_MASK_ADD) != 0u)
+                {
+                    evmask |= (s_ino[oi].w[i].mask & (uint32)LX_IN_ALL_EVENTS);
+                }
+                s_ino[oi].w[i].mask = evmask | oneshot;
                 return (int32)(i + 1u);
             }
         }
@@ -22117,7 +22450,7 @@ static int32 lx_inotify_add_watch(void *p_ctx)
     }
     s_ino[oi].w[i].used = 1u;
     s_ino[oi].w[i].wd   = (int32)(i + 1u);
-    s_ino[oi].w[i].mask = mask;
+    s_ino[oi].w[i].mask = evmask | oneshot;
     lx_copy_str(s_ino[oi].w[i].path, (uint32)sizeof(s_ino[oi].w[i].path), path);
     return (int32)(i + 1u);
 }
@@ -22154,6 +22487,359 @@ static int32 lx_inotify_rm_watch(void *p_ctx)
     s_ino[oi].w[wd - 1].mask = 0u;
     s_ino[oi].w[wd - 1].path[0] = 0;
     return 0;
+}
+
+/* T36：事件源钩子。所有入口只在成功点调它们；匹配公式是
+ * 事件位 & watch.mask & IN_ALL_EVENTS，命中才排队；IN_IGNORED 与
+ * IN_Q_OVERFLOW 不受 watch mask 限制。队列满时丢新事件并在队尾标一条
+ * IN_Q_OVERFLOW（见判据文档边界 6）。 */
+static uint32 s_ino_cookie = 0u;
+
+static void lx_ino_ev_zero(lx_ino_ev_t *e)
+{
+    uint32 i;
+
+    e->wd      = 0;
+    e->mask    = 0u;
+    e->cookie  = 0u;
+    e->namelen = 0u;
+    for(i = 0u; i < (uint32)LX_INO_NAME_MAX; i++)
+    {
+        e->name[i] = 0;
+    }
+}
+
+static void lx_ino_ev_push(int32 oi, int32 wd, uint32 mask, uint32 cookie,
+                           const char *name)
+{
+    lx_ino_t    *in = &s_ino[oi];
+    lx_ino_ev_t *e;
+    uint32       namelen = 0u;
+    uint32       idx;
+    uint32       k;
+
+    if(name != 0)
+    {
+        while((namelen < ((uint32)LX_INO_NAME_MAX - 1u)) &&
+              (name[namelen] != 0))
+        {
+            namelen++;
+        }
+        if(namelen > 0u)
+        {
+            namelen = (namelen + 4u) & ~3u;     /* 含 NUL，按 4 字节对齐 */
+        }
+    }
+    if((uint32)in->ev_cnt >= (uint32)LX_INO_EVQ_MAX)
+    {
+        if(in->overflow == 0u)
+        {
+            idx = ((uint32)in->ev_head + (uint32)in->ev_cnt - 1u) %
+                  (uint32)LX_INO_EVQ_MAX;
+            lx_ino_ev_zero(&in->ev[idx]);
+            in->ev[idx].wd   = -1;
+            in->ev[idx].mask = (uint32)LX_IN_Q_OVERFLOW;
+            in->overflow     = 1u;
+        }
+        return;
+    }
+    idx = ((uint32)in->ev_head + (uint32)in->ev_cnt) % (uint32)LX_INO_EVQ_MAX;
+    e = &in->ev[idx];
+    lx_ino_ev_zero(e);
+    e->wd      = wd;
+    e->mask    = mask;
+    e->cookie  = cookie;
+    e->namelen = namelen;
+    if((name != 0) && (namelen > 0u))
+    {
+        for(k = 0u; k < namelen; k++)
+        {
+            if(name[k] == 0)
+            {
+                break;
+            }
+            e->name[k] = name[k];
+        }
+    }
+    in->ev_cnt++;
+}
+
+/* 往一条命中的 watch 投递事件；oneshot 的 watch 投递后立即撤销并补
+ * IN_IGNORED（判据 §2.1 第 11 条）。 */
+static void lx_ino_emit(int32 oi, uint32 wi, uint32 evmask, uint32 cookie,
+                        const char *name)
+{
+    lx_ino_w_t *w = &s_ino[oi].w[wi];
+    int32       wd = w->wd;
+    uint32      oneshot = ((w->mask & (uint32)LX_IN_ONESHOT) != 0u) ? 1u : 0u;
+
+    lx_ino_ev_push(oi, wd, evmask, cookie, name);
+    if(oneshot != 0u)
+    {
+        w->used = 0u;
+        w->mask = 0u;
+        w->path[0] = 0;
+        lx_ino_ev_push(oi, wd, (uint32)LX_IN_IGNORED, 0u, 0);
+    }
+}
+
+/* 把 path 拆成父目录（写进 parent）与 basename（返回 path 内的偏移）。 */
+static uint32 lx_ino_split_parent(const char *path, char *parent,
+                                  uint32 parent_size, uint32 *p_base)
+{
+    uint32 len = 0u;
+    uint32 i = 0u;
+    uint32 last = 0xFFFFFFFFu;
+
+    while((path[len] != 0) && (len < (uint32)LX_PATH_MAX - 1u))
+    {
+        if(path[len] == '/')
+        {
+            last = len;
+        }
+        len++;
+    }
+    if(last == 0xFFFFFFFFu)
+    {
+        if(parent_size > 1u)
+        {
+            parent[0] = '.';
+            parent[1] = 0;
+        }
+        *p_base = 0u;
+        return 0u;
+    }
+    if(last == 0u)
+    {
+        if(parent_size > 1u)
+        {
+            parent[0] = '/';
+            parent[1] = 0;
+        }
+    }
+    else
+    {
+        for(i = 0u; (i < last) && (i + 1u < parent_size); i++)
+        {
+            parent[i] = path[i];
+        }
+        parent[i] = 0;
+    }
+    *p_base = last + 1u;
+    return 1u;
+}
+
+static void lx_ino_hook_self(const char *path, uint32 mask)
+{
+    int32 oi;
+    uint32 wi;
+
+    if(path == 0)
+    {
+        return;
+    }
+    for(oi = 0; oi < (int32)LX_INO_MAX; oi++)
+    {
+        if(s_ino[oi].used == 0u)
+        {
+            continue;
+        }
+        for(wi = 0u; wi < (uint32)s_ino[oi].n; wi++)
+        {
+            lx_ino_w_t *w = &s_ino[oi].w[wi];
+            uint32 hit;
+
+            if(w->used == 0u)
+            {
+                continue;
+            }
+            if(lx_streq_path(w->path, path) == 0u)
+            {
+                continue;
+            }
+            hit = mask & w->mask & (uint32)LX_IN_ALL_EVENTS;
+            if(hit != 0u)
+            {
+                lx_ino_emit(oi, wi, hit, 0u, 0);
+            }
+        }
+    }
+}
+
+static void lx_ino_hook_parent(const char *path, uint32 mask, uint32 cookie,
+                               uint8 isdir)
+{
+    char   parent[LX_PATH_MAX];
+    uint32 base = 0u;
+    int32  oi;
+    uint32 wi;
+
+    if(path == 0)
+    {
+        return;
+    }
+    if(lx_ino_split_parent(path, parent, (uint32)sizeof(parent), &base) == 0u)
+    {
+        return;
+    }
+    for(oi = 0; oi < (int32)LX_INO_MAX; oi++)
+    {
+        if(s_ino[oi].used == 0u)
+        {
+            continue;
+        }
+        for(wi = 0u; wi < (uint32)s_ino[oi].n; wi++)
+        {
+            lx_ino_w_t *w = &s_ino[oi].w[wi];
+            uint32 hit;
+
+            if(w->used == 0u)
+            {
+                continue;
+            }
+            if(lx_streq_path(w->path, parent) == 0u)
+            {
+                continue;
+            }
+            hit = mask & w->mask & (uint32)LX_IN_ALL_EVENTS;
+            if(hit != 0u)
+            {
+                lx_ino_emit(oi, wi,
+                            hit | ((isdir != 0u) ? (uint32)LX_IN_ISDIR : 0u),
+                            cookie, path + base);
+            }
+        }
+    }
+}
+
+static void lx_ino_hook_drop(const char *path)
+{
+    int32 oi;
+    uint32 wi;
+
+    if(path == 0)
+    {
+        return;
+    }
+    for(oi = 0; oi < (int32)LX_INO_MAX; oi++)
+    {
+        if(s_ino[oi].used == 0u)
+        {
+            continue;
+        }
+        for(wi = 0u; wi < (uint32)s_ino[oi].n; wi++)
+        {
+            lx_ino_w_t *w = &s_ino[oi].w[wi];
+            int32 wd;
+
+            if(w->used == 0u)
+            {
+                continue;
+            }
+            if(lx_streq_path(w->path, path) == 0u)
+            {
+                continue;
+            }
+            wd = w->wd;
+            w->used = 0u;
+            w->mask = 0u;
+            w->path[0] = 0;
+            lx_ino_ev_push(oi, wd, (uint32)LX_IN_IGNORED, 0u, 0);
+        }
+    }
+}
+
+static void lx_ino_hook_rename(const char *opath, const char *npath)
+{
+    char   oparent[LX_PATH_MAX];
+    char   nparent[LX_PATH_MAX];
+    uint32 obase = 0u;
+    uint32 nbase = 0u;
+    uint32 cookie;
+    uint8  have_o;
+    uint8  have_n;
+    int32  oi;
+    uint32 wi;
+
+    if((opath == 0) || (npath == 0))
+    {
+        return;
+    }
+    have_o = (uint8)lx_ino_split_parent(opath, oparent, (uint32)sizeof(oparent),
+                                        &obase);
+    have_n = (uint8)lx_ino_split_parent(npath, nparent, (uint32)sizeof(nparent),
+                                        &nbase);
+    s_ino_cookie++;
+    if(s_ino_cookie == 0u)
+    {
+        s_ino_cookie = 1u;
+    }
+    cookie = s_ino_cookie;
+    for(oi = 0; oi < (int32)LX_INO_MAX; oi++)
+    {
+        if(s_ino[oi].used == 0u)
+        {
+            continue;
+        }
+        if(have_o != 0u)
+        {
+            for(wi = 0u; wi < (uint32)s_ino[oi].n; wi++)
+            {
+                lx_ino_w_t *w = &s_ino[oi].w[wi];
+                uint32 hit;
+
+                if((w->used == 0u) ||
+                   (lx_streq_path(w->path, oparent) == 0u))
+                {
+                    continue;
+                }
+                hit = (uint32)LX_IN_MOVED_FROM & w->mask &
+                      (uint32)LX_IN_ALL_EVENTS;
+                if(hit != 0u)
+                {
+                    lx_ino_emit(oi, wi, hit, cookie, opath + obase);
+                }
+            }
+        }
+        if(have_n != 0u)
+        {
+            for(wi = 0u; wi < (uint32)s_ino[oi].n; wi++)
+            {
+                lx_ino_w_t *w = &s_ino[oi].w[wi];
+                uint32 hit;
+
+                if((w->used == 0u) ||
+                   (lx_streq_path(w->path, nparent) == 0u))
+                {
+                    continue;
+                }
+                hit = (uint32)LX_IN_MOVED_TO & w->mask &
+                      (uint32)LX_IN_ALL_EVENTS;
+                if(hit != 0u)
+                {
+                    lx_ino_emit(oi, wi, hit, cookie, npath + nbase);
+                }
+            }
+        }
+        for(wi = 0u; wi < (uint32)s_ino[oi].n; wi++)
+        {
+            lx_ino_w_t *w = &s_ino[oi].w[wi];
+            uint32 hit;
+
+            if((w->used == 0u) ||
+               (lx_streq_path(w->path, opath) == 0u))
+            {
+                continue;
+            }
+            lx_copy_str(w->path, (uint32)sizeof(w->path), npath);
+            hit = (uint32)LX_IN_MOVE_SELF & w->mask &
+                  (uint32)LX_IN_ALL_EVENTS;
+            if(hit != 0u)
+            {
+                lx_ino_emit(oi, wi, hit, 0u, 0);
+            }
+        }
+    }
 }
 
 /* ---------------------------------------------------------------- epoll */
