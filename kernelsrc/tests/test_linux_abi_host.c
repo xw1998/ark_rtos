@@ -29115,14 +29115,14 @@ static void t_t54(t_ctx *c)
            || (i == 29u)
 #endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
-           || (i == 45u)
+           || (i == 26u) || (i == 27u) || (i == 45u)
 #endif
            )
         {
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T54 E: probe 支持位 33 个为 1、其余为 0（T61 起 SOCKET 档 45 位为 1；无 SELECT 档 29 位为 0）");
+             (unsigned long)keep, "T54 E: probe 支持位 35 个为 1、其余为 0（T62 起 SOCKET 档 26/27/45 位为 1；无 SELECT 档 29 位为 0）");
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
@@ -29137,6 +29137,17 @@ static void t_t54(t_ctx *c)
 #else
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (45u * 8u) + 2u], 0u,
          "T54 E: probe op45(SOCKET) 非 SOCKET 档为 0");
+#endif
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (26u * 8u) + 2u], 1u,
+         "T54 E: probe op26(SEND) T62 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (27u * 8u) + 2u], 1u,
+         "T54 E: probe op27(RECV) T62 起为 1");
+#else
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (26u * 8u) + 2u], 0u,
+         "T54 E: probe op26(SEND) 非 SOCKET 档为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (27u * 8u) + 2u], 0u,
+         "T54 E: probe op27(RECV) 非 SOCKET 档为 0");
 #endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
          "T54 E: probe op6(POLL_ADD) 仍为 0");
@@ -29883,14 +29894,14 @@ static void t_t55(t_ctx *c)
            || (i == 29u)
 #endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
-           || (i == 45u)
+           || (i == 26u) || (i == 27u) || (i == 45u)
 #endif
            )
         {
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T55 H: probe 支持位 33 个为 1、其余为 0（T61 起 SOCKET 档 45 位为 1；无 SELECT 档 29 位为 0）");
+             (unsigned long)keep, "T55 H: probe 支持位 35 个为 1、其余为 0（T62 起 SOCKET 档 26/27/45 位为 1；无 SELECT 档 29 位为 0）");
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
@@ -29905,6 +29916,17 @@ static void t_t55(t_ctx *c)
 #else
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (45u * 8u) + 2u], 0u,
          "T55 H: probe op45(SOCKET) 非 SOCKET 档为 0");
+#endif
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (26u * 8u) + 2u], 1u,
+         "T55 H: probe op26(SEND) T62 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (27u * 8u) + 2u], 1u,
+         "T55 H: probe op27(RECV) T62 起为 1");
+#else
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (26u * 8u) + 2u], 0u,
+         "T55 H: probe op26(SEND) 非 SOCKET 档为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (27u * 8u) + 2u], 0u,
+         "T55 H: probe op27(RECV) 非 SOCKET 档为 0");
 #endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
          "T55 H: probe op6(POLL_ADD) 仍为 0");
@@ -30741,14 +30763,14 @@ static void t_t57(t_ctx *c)
            || (i == 29u)
 #endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
-           || (i == 45u)
+           || (i == 26u) || (i == 27u) || (i == 45u)
 #endif
            )
         {
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T57 H: probe 支持位 33 个为 1、其余为 0（T61 起 SOCKET 档 45 位为 1；无 SELECT 档 29 位为 0）");
+             (unsigned long)keep, "T57 H: probe 支持位 35 个为 1、其余为 0（T62 起 SOCKET 档 26/27/45 位为 1；无 SELECT 档 29 位为 0）");
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
@@ -30763,6 +30785,17 @@ static void t_t57(t_ctx *c)
 #else
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (45u * 8u) + 2u], 0u,
          "T57 H: probe op45(SOCKET) 非 SOCKET 档为 0");
+#endif
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (26u * 8u) + 2u], 1u,
+         "T57 H: probe op26(SEND) T62 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (27u * 8u) + 2u], 1u,
+         "T57 H: probe op27(RECV) T62 起为 1");
+#else
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (26u * 8u) + 2u], 0u,
+         "T57 H: probe op26(SEND) 非 SOCKET 档为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (27u * 8u) + 2u], 0u,
+         "T57 H: probe op27(RECV) 非 SOCKET 档为 0");
 #endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
          "T57 H: probe op6(POLL_ADD) 仍为 0");
@@ -31436,14 +31469,14 @@ static void t_t58(t_ctx *c)
            || (i == 29u)
 #endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
-           || (i == 45u)
+           || (i == 26u) || (i == 27u) || (i == 45u)
 #endif
            )
         {
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T58 J: probe 支持位 33 个为 1、其余为 0（T61 起 SOCKET 档 45 位为 1；无 SELECT 档 29 位为 0）");
+             (unsigned long)keep, "T58 J: probe 支持位 35 个为 1、其余为 0（T62 起 SOCKET 档 26/27/45 位为 1；无 SELECT 档 29 位为 0）");
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
@@ -31458,6 +31491,17 @@ static void t_t58(t_ctx *c)
 #else
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (45u * 8u) + 2u], 0u,
          "T58 J: probe op45(SOCKET) 非 SOCKET 档为 0");
+#endif
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (26u * 8u) + 2u], 1u,
+         "T58 J: probe op26(SEND) T62 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (27u * 8u) + 2u], 1u,
+         "T58 J: probe op27(RECV) T62 起为 1");
+#else
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (26u * 8u) + 2u], 0u,
+         "T58 J: probe op26(SEND) 非 SOCKET 档为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (27u * 8u) + 2u], 0u,
+         "T58 J: probe op27(RECV) 非 SOCKET 档为 0");
 #endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
          "T58 J: probe op6(POLL_ADD) 仍为 0");
@@ -32295,14 +32339,14 @@ static void t_t59(t_ctx *c)
            || (i == 29u)
 #endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
-           || (i == 45u)
+           || (i == 26u) || (i == 27u) || (i == 45u)
 #endif
            )
         {
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T59 H: probe 支持位 33 个为 1、其余为 0（T61 起 SOCKET 档 45 位为 1；无 SELECT 档 29 位为 0）");
+             (unsigned long)keep, "T59 H: probe 支持位 35 个为 1、其余为 0（T62 起 SOCKET 档 26/27/45 位为 1；无 SELECT 档 29 位为 0）");
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
@@ -32317,6 +32361,17 @@ static void t_t59(t_ctx *c)
 #else
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (45u * 8u) + 2u], 0u,
          "T59 H: probe op45(SOCKET) 非 SOCKET 档为 0");
+#endif
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (26u * 8u) + 2u], 1u,
+         "T59 H: probe op26(SEND) T62 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (27u * 8u) + 2u], 1u,
+         "T59 H: probe op27(RECV) T62 起为 1");
+#else
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (26u * 8u) + 2u], 0u,
+         "T59 H: probe op26(SEND) 非 SOCKET 档为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (27u * 8u) + 2u], 0u,
+         "T59 H: probe op27(RECV) 非 SOCKET 档为 0");
 #endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
          "T59 H: probe op6(POLL_ADD) 仍为 0");
@@ -33119,6 +33174,10 @@ static void t_t61(t_ctx *c)
                "T61 G: REGISTER_PROBE nr=64 -> 0");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (45u * 8u) + 2u], 1u,
          "T61 G: probe op45(SOCKET) supported=1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (26u * 8u) + 2u], 1u,
+         "T61 G: probe op26(SEND) supported=1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (27u * 8u) + 2u], 1u,
+         "T61 G: probe op27(RECV) supported=1");
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
          "T61 G: probe op29(EPOLL_CTL) 仍为 1");
@@ -33140,7 +33199,8 @@ static void t_t61(t_ctx *c)
            (i == 28u) || (i == 30u) || (i == 33u) || (i == 34u) ||
            (i == 35u) || (i == 36u) || (i == 37u) || (i == 38u) ||
            (i == 39u) || (i == 41u) || (i == 42u) || (i == 43u) ||
-           (i == 44u) || (i == 45u) || (i == 54u) || (i == 55u)
+           (i == 26u) || (i == 27u) || (i == 44u) || (i == 45u) ||
+           (i == 54u) || (i == 55u)
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
            || (i == 29u)
 #endif
@@ -33150,10 +33210,698 @@ static void t_t61(t_ctx *c)
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
              (unsigned long)keep,
-             "T61 G: probe 支持位 33 个为 1、其余为 0（SOCKET 档 45 位为 1；无 SELECT 档 29 位为 0）");
+             "T61 G: probe 支持位 35 个为 1、其余为 0（SOCKET 档 26/27/45 位为 1；无 SELECT 档 29 位为 0）");
     }
     fresh(c);
 }
+
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1) && (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+/* ============================================ T62：io_uring 同步 opcode 扩展
+ * SEND(26) / RECV(27) 受限真实现（仅 SOCKET 档编入）。
+ * 判据见 docs/Linux二进制100%兼容-T62-io_uring同步opcode-SEND-RECV-选型与判据.md §2。 */
+#define T62_OP_SEND           (26u)
+#define T62_OP_RECV           (27u)
+#define T62_FIXED_FILE        (0x1u)
+#define T62_MSG_OOB           (0x1u)
+#define T62_MSG_WAITALL       (0x100u)
+#define T62_MSG_NOSIGNAL      (0x4000u)
+#define T62_MSG_UNKNOWN       (0x40000000u)
+#define T62_SO_PASSCRED       (16u)
+#define T62_SCM_CREDENTIALS   (2u)
+#define T62_MSG_OFF           (0x3D0000u)
+#define T62_IOV_OFF           (0x3D0100u)
+#define T62_CTL_OFF           (0x3D0200u)
+#define T62_RCTL_OFF          (0x3D0300u)
+#define T62_BUF_OFF           (0x3D1000u)
+#define T62_RBUF_OFF          (0x3D1200u)
+#define T62_FDS_OFF           (0x3D1400u)
+#define T62_VAL_OFF           (0x3D1420u)
+
+#if (T_ABI_ILP32 == 1)
+#define T62_CMSG_LEN_OFF      (0u)
+#define T62_CMSG_LVL_OFF      (4u)
+#define T62_CMSG_TYP_OFF      (8u)
+#define T62_CMSG_PID_OFF      (12u)
+#define T62_CMSG_UID_OFF      (16u)
+#define T62_CMSG_GID_OFF      (20u)
+#define T62_CMSG_CRED_LEN     (24u)
+#else
+#define T62_CMSG_LEN_OFF      (0u)
+#define T62_CMSG_LVL_OFF      (8u)
+#define T62_CMSG_TYP_OFF      (12u)
+#define T62_CMSG_PID_OFF      (16u)
+#define T62_CMSG_UID_OFF      (20u)
+#define T62_CMSG_GID_OFF      (24u)
+#define T62_CMSG_CRED_LEN     (28u)
+#endif
+
+static void t62_is(int32 got, int32 want, const char *what)
+{
+    g_checks++;
+    if(got != want)
+    {
+        g_fails++;
+        printf("FAIL %s: got %d want %d (line %d)\n",
+               what, (int)got, (int)want, __LINE__);
+    }
+}
+
+static void t62_fill(uint32 off, uint8 ch, uint32 n)
+{
+    uint32 i;
+
+    for(i = 0u; i < n; i++) { g_user[off + i] = ch; }
+}
+
+static void t62_pair(t_ctx *c, uint32 stype, int32 *pfds)
+{
+    (void)call(c, T_NR_SOCKETPAIR, T_AF_UNIX, (unsigned long)stype, 0UL,
+               u_ptr(T62_FDS_OFF));
+    ck_ret(c, 0, "T62: socketpair -> 0");
+    pfds[0] = (int32)u_get32(T62_FDS_OFF);
+    pfds[1] = (int32)u_get32(T62_FDS_OFF + 4u);
+}
+
+static int32 t62_sys(t_ctx *c, uint32 nr, unsigned long a0,
+                     unsigned long a1, unsigned long a2, unsigned long a3)
+{
+    (void)call(c, nr, a0, a1, a2, a3);
+    if(c->ret_written == 0)
+    {
+        ck(0, "T62: syscall 未写返回值");
+        return -9999;
+    }
+    return (int32)c->ret;
+}
+
+static uint32 t62_one_ex(t_ctx *c, int ring, unsigned long sq_va,
+                         unsigned long cq_va, unsigned long sqe_va,
+                         uint8 opcode, int32 f, unsigned long long off,
+                         unsigned long long addr, uint32 len, uint32 f28,
+                         uint8 flags, uint16 bindex, uint32 findex,
+                         uint32 ioprio, unsigned long long addr3,
+                         unsigned long long ud)
+{
+    unsigned long long got = 0ull;
+    uint32 r = t59_one_ex(c, ring, sq_va, cq_va, sqe_va, opcode, f, off,
+                          addr, len, f28, flags, bindex, findex, ioprio,
+                          addr3, ud, &got);
+
+    ck(got == ud, "T62: CQE.user_data 回显");
+    return r;
+}
+
+static int32 t62_io(t_ctx *c, int ring, unsigned long sq_va,
+                    unsigned long cq_va, unsigned long sqe_va,
+                    uint8 opcode, int32 fd, unsigned long long off,
+                    unsigned long long addr, uint32 len, uint32 f28,
+                    uint8 flags, unsigned long long ud)
+{
+    return (int32)t62_one_ex(c, ring, sq_va, cq_va, sqe_va, opcode, fd,
+                             off, addr, len, f28, flags, 0u, 0u, 0u, 0ull,
+                             ud);
+}
+
+static void t62_drain(t_ctx *c, int32 fd, uint8 ch, uint32 n,
+                      const char *what)
+{
+    int32  rc;
+    uint8  ok = 1u;
+    uint32 i;
+
+    memset(&g_user[T62_RBUF_OFF], 0, 256u);
+    (void)call(c, T_NR_RECVFROM, (unsigned long)fd, u_ptr(T62_RBUF_OFF),
+               (unsigned long)n, (unsigned long)T_MSG_DONTWAIT);
+    rc = (c->ret_written != 0) ? (int32)c->ret : -9999;
+    for(i = 0u; i < n; i++)
+    {
+        if(g_user[T62_RBUF_OFF + i] != ch) { ok = 0u; }
+    }
+    g_checks++;
+    if((rc != (int32)n) || (ok == 0u))
+    {
+        g_fails++;
+        printf("FAIL %s: recvfrom got %d want %u bytes_ok=%u (line %d)\n",
+               what, (int)rc, (unsigned)n, (unsigned)ok, __LINE__);
+    }
+}
+
+static void t62_iov1(uint32 off, unsigned long base, unsigned long len)
+{
+    /* 与既有 t_iov_set 同源：宿主侧 iovec 固定按 2 x 32 位铺（被测层
+     * lx_iov_get 的 stride 就是 2*sizeof(unsigned long)，FORCE64 档也
+     * 一样），只有 msghdr/cmsghdr 跟 T_ABI_ILP32 走。 */
+    u_put32(off + 0u, (uint32)base);
+    u_put32(off + 4u, (uint32)len);
+}
+
+static unsigned long long t62_cmsg_len(void)
+{
+#if (T_ABI_ILP32 == 1)
+    return (unsigned long long)u_get32(T62_RCTL_OFF + T62_CMSG_LEN_OFF);
+#else
+    return u_get64(T62_RCTL_OFF + T62_CMSG_LEN_OFF);
+#endif
+}
+
+static void t_t62(t_ctx *c)
+{
+    int ring;
+    unsigned long sq_va, cq_va, sqe_va;
+    int32 fds[2];
+    int32 pfds[2];
+    int32 r;
+    uint32 pos, ct, i;
+    static const uint32 t62_flags[4] = {
+        T62_MSG_UNKNOWN, T62_MSG_NOSIGNAL, T62_MSG_OOB, T62_MSG_WAITALL
+    };
+
+    /* ================= A. socketpair STREAM：SEND 基本面 ================= */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t62_pair(c, T_SOCK_STREAM, fds);
+    t62_is(fds[0], 4, "T62 A: socketpair fd[0]=4");
+    t62_is(fds[1], 5, "T62 A: socketpair fd[1]=5");
+    t62_fill(T62_BUF_OFF, (uint8)'A', 5u);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_SEND, fds[0], 0ull,
+                  u_ptr(T62_BUF_OFF), 5u, 0u, 0u, 0xA101ull), 5,
+           "T62 A: SEND 5 字节 -> CQE.res=5");
+    t62_drain(c, fds[1], (uint8)'A', 5u, "T62 A: 对端收到 AAAAA");
+    t62_is(t62_sys(c, T_NR_RECVFROM, (unsigned long)fds[1],
+                   u_ptr(T62_RBUF_OFF), 5UL,
+                   (unsigned long)T_MSG_DONTWAIT), -T_EAGAIN,
+           "T62 A: 读空后再读 -EAGAIN");
+    t62_fill(T62_BUF_OFF, (uint8)'B', 5u);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_SEND, fds[0], 0ull,
+                  u_ptr(T62_BUF_OFF), 5u, 0u, 0u, 0xA102ull), 5,
+           "T62 A: off=0 SEND -> 5");
+    t62_drain(c, fds[1], (uint8)'B', 5u, "T62 A: off=0 数据送达");
+    t62_fill(T62_BUF_OFF, (uint8)'C', 5u);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_SEND, fds[0],
+                  0xFFFFFFFFFFFFFFFFull, u_ptr(T62_BUF_OFF), 5u, 0u, 0u,
+                  0xA103ull), 5, "T62 A: off=-1 SEND -> 5（忽略 off）");
+    t62_drain(c, fds[1], (uint8)'C', 5u, "T62 A: off=-1 数据送达");
+    t62_fill(T62_BUF_OFF, (uint8)'D', 5u);
+    t62_is((int32)t62_one_ex(c, ring, sq_va, cq_va, sqe_va, T62_OP_SEND,
+                             fds[0], 123ull, u_ptr(T62_BUF_OFF), 5u, 0u,
+                             0u, 1u, 1u, 1u, 1ull, 0xA104ull), 5,
+           "T62 A: SEND 忽略 ioprio/bindex/file_index/addr3");
+    t62_drain(c, fds[1], (uint8)'D', 5u, "T62 A: 忽略字段后数据送达");
+
+    /* ================= B. RECV STREAM：PEEK / DGRAM TRUNC ================= */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t62_pair(c, T_SOCK_STREAM, fds);
+    memcpy(&g_user[T62_BUF_OFF], "ABCDE", 5u);
+    t62_is(t62_sys(c, T_NR_SENDTO, (unsigned long)fds[0],
+                   u_ptr(T62_BUF_OFF), 5UL, 0UL), 5,
+           "T62 B: sendto 预置 5 字节");
+    memset(&g_user[T62_RBUF_OFF], 0, 16u);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, fds[1], 0ull,
+                  u_ptr(T62_RBUF_OFF), 5u, T_MSG_DONTWAIT, 0u, 0xB101ull), 5,
+           "T62 B: RECV 5 字节 -> 5");
+    ck(memcmp(&g_user[T62_RBUF_OFF], "ABCDE", 5u) == 0,
+       "T62 B: RECV 收到的数据是 ABCDE");
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, fds[1], 0ull,
+                  u_ptr(T62_RBUF_OFF), 5u, T_MSG_DONTWAIT, 0u, 0xB102ull),
+           -T_EAGAIN, "T62 B: 队列空 RECV(DONTWAIT) -> -EAGAIN");
+    memcpy(&g_user[T62_BUF_OFF], "PQRST", 5u);
+    t62_is(t62_sys(c, T_NR_SENDTO, (unsigned long)fds[0],
+                   u_ptr(T62_BUF_OFF), 5UL, 0UL), 5,
+           "T62 B: sendto 预置 PQRST");
+    memset(&g_user[T62_RBUF_OFF], 0, 16u);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, fds[1], 0ull,
+                  u_ptr(T62_RBUF_OFF), 5u,
+                  T_MSG_PEEK | T_MSG_DONTWAIT, 0u, 0xB103ull), 5,
+           "T62 B: RECV PEEK -> 5");
+    ck(memcmp(&g_user[T62_RBUF_OFF], "PQRST", 5u) == 0,
+       "T62 B: PEEK 数据 PQRST");
+    memset(&g_user[T62_RBUF_OFF], 0, 16u);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, fds[1], 0ull,
+                  u_ptr(T62_RBUF_OFF), 5u,
+                  T_MSG_PEEK | T_MSG_DONTWAIT, 0u, 0xB104ull), 5,
+           "T62 B: PEEK 第二次仍 5");
+    ck(memcmp(&g_user[T62_RBUF_OFF], "PQRST", 5u) == 0,
+       "T62 B: PEEK 第二次数据仍 PQRST");
+    memset(&g_user[T62_RBUF_OFF], 0, 16u);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, fds[1], 0ull,
+                  u_ptr(T62_RBUF_OFF), 5u, T_MSG_DONTWAIT, 0u, 0xB105ull), 5,
+           "T62 B: 普通 RECV 取走 5");
+    ck(memcmp(&g_user[T62_RBUF_OFF], "PQRST", 5u) == 0,
+       "T62 B: 普通 RECV 数据 PQRST");
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, fds[1], 0ull,
+                  u_ptr(T62_RBUF_OFF), 5u, T_MSG_DONTWAIT, 0u, 0xB106ull),
+           -T_EAGAIN, "T62 B: 取走后队列空 -> -EAGAIN");
+
+    /* DGRAM：MSG_TRUNC 返回整条长并消费整条 */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t62_pair(c, T_SOCK_DGRAM, fds);
+    t62_fill(T62_BUF_OFF, (uint8)'A', 5u);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_SEND, fds[0], 0ull,
+                  u_ptr(T62_BUF_OFF), 5u, 0u, 0u, 0xB107ull), 5,
+           "T62 B: DGRAM SEND 5 字节");
+    memset(&g_user[T62_RBUF_OFF], 0, 16u);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, fds[1], 0ull,
+                  u_ptr(T62_RBUF_OFF), 2u,
+                  T_MSG_TRUNC | T_MSG_DONTWAIT, 0u, 0xB108ull), 5,
+           "T62 B: DGRAM RECV len=2|MSG_TRUNC -> 5（整条长度）");
+    ck((g_user[T62_RBUF_OFF] == (uint8)'A') &&
+       (g_user[T62_RBUF_OFF + 1u] == (uint8)'A'),
+       "T62 B: MSG_TRUNC 只写前 2 字节");
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, fds[1], 0ull,
+                  u_ptr(T62_RBUF_OFF), 5u, T_MSG_DONTWAIT, 0u, 0xB109ull),
+           -T_EAGAIN, "T62 B: MSG_TRUNC 已消费整条 -> -EAGAIN");
+    t62_fill(T62_BUF_OFF, (uint8)'B', 5u);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_SEND, fds[0], 0ull,
+                  u_ptr(T62_BUF_OFF), 5u, 0u, 0u, 0xB10Aull), 5,
+           "T62 B: DGRAM 再发 5 字节");
+    memset(&g_user[T62_RBUF_OFF], 0, 16u);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, fds[1], 0ull,
+                  u_ptr(T62_RBUF_OFF), 5u, T_MSG_DONTWAIT, 0u, 0xB10Bull), 5,
+           "T62 B: DGRAM 新报文 RECV(len=5) -> 5");
+    ck(memcmp(&g_user[T62_RBUF_OFF], "BBBBB", 5u) == 0,
+       "T62 B: DGRAM 新报文内容 BBBBB");
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, fds[1], 0ull,
+                  u_ptr(T62_RBUF_OFF), 5u, T_MSG_DONTWAIT, 0u, 0xB10Cull),
+           -T_EAGAIN, "T62 B: DGRAM 读空 -> -EAGAIN");
+
+    /* ================= C. 零长 / 非套接字判序 ================= */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t62_pair(c, T_SOCK_STREAM, fds);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_SEND, fds[0], 0ull,
+                  0ull, 0u, 0u, 0u, 0xC101ull), 0,
+           "T62 C: SEND addr=0 len=0 -> 0");
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, fds[1], 0ull,
+                  0ull, 0u, T_MSG_DONTWAIT, 0u, 0xC102ull), 0,
+           "T62 C: RECV addr=0 len=0(DONTWAIT) -> 0（空队列不回 EAGAIN）");
+    r = t62_sys(c, T_NR_DUP3, 0UL, 7UL, 0UL, 0UL);
+    t62_is(r, 7, "T62 C: dup3(0, 7) 得控制台槽 fd 7");
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_SEND, 7, 0ull, 0ull,
+                  0u, 0u, 0u, 0xC103ull), -T_ENOTSOCK,
+           "T62 C: 控制台 fd SEND len=0 -> -ENOTSOCK");
+    t62_fill(T62_BUF_OFF, (uint8)'E', 5u);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_SEND, 7, 0ull,
+                  u_ptr(T62_BUF_OFF), 5u, 0u, 0u, 0xC104ull), -T_ENOTSOCK,
+           "T62 C: 控制台 fd SEND len=5 addr=0 -> -ENOTSOCK");
+    r = t62_sys(c, T_NR_PIPE2, u_ptr(T62_FDS_OFF + 16u), 0UL, 0UL, 0UL);
+    t62_is(r, 0, "T62 C: pipe2 建管道");
+    pfds[0] = (int32)u_get32(T62_FDS_OFF + 16u);
+    pfds[1] = (int32)u_get32(T62_FDS_OFF + 20u);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_SEND, pfds[1], 0ull,
+                  0ull, 0u, 0u, 0u, 0xC105ull), -T_ENOTSOCK,
+           "T62 C: 管道写端 SEND len=0 -> -ENOTSOCK");
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_SEND, pfds[1], 0ull,
+                  u_ptr(T62_BUF_OFF), 5u, 0u, 0u, 0xC106ull), -T_ENOTSOCK,
+           "T62 C: 管道写端 SEND len=5 addr=0 -> -ENOTSOCK");
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, pfds[0], 0ull,
+                  u_ptr(T62_RBUF_OFF), 5u, T_MSG_DONTWAIT, 0u, 0xC107ull),
+           -T_ENOTSOCK, "T62 C: 管道读端 RECV len=5 -> -ENOTSOCK");
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, pfds[0], 0ull,
+                  u_ptr(T62_RBUF_OFF), 0u, T_MSG_DONTWAIT, 0u, 0xC108ull),
+           -T_ENOTSOCK, "T62 C: 管道读端 RECV len=0 -> -ENOTSOCK");
+
+    /* ================= D. RECV prep 闸门 / SEND 忽略字段 ================= */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, 99, 1ull,
+                  u_ptr(T62_RBUF_OFF), 5u, T_MSG_DONTWAIT, 0u, 0xD101ull),
+           -T_EINVAL, "T62 D: RECV off=1 + 坏 fd -> -EINVAL（prep 先于 fd）");
+    t62_is((int32)t62_one_ex(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, 99,
+                             0ull, u_ptr(T62_RBUF_OFF), 5u, T_MSG_DONTWAIT, 0u,
+                             0u, 1u, 0u, 0ull, 0xD102ull),
+           -T_EINVAL, "T62 D: RECV file_index=1 + 坏 fd -> -EINVAL");
+    t62_pair(c, T_SOCK_STREAM, fds);
+    t62_is((int32)t62_one_ex(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV,
+                             fds[1], 0ull, u_ptr(T62_RBUF_OFF), 5u,
+                             T_MSG_DONTWAIT, 0u, 0u, 1u, 0u, 0ull, 0xD103ull),
+           -T_EINVAL, "T62 D: RECV file_index=1 + 正常 socketpair -> -EINVAL");
+    t62_is((int32)t62_one_ex(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV,
+                             fds[1], 0ull, u_ptr(T62_RBUF_OFF), 5u,
+                             T_MSG_DONTWAIT, T62_FIXED_FILE, 0u, 1u, 0u, 0ull,
+                             0xD104ull), -T_EINVAL,
+           "T62 D: RECV FIXED 位 + file_index=1 仍 -EINVAL");
+    t62_fill(T62_BUF_OFF, (uint8)'S', 5u);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_SEND, fds[0], 1ull,
+                  u_ptr(T62_BUF_OFF), 5u, 0u, 0u, 0xD105ull), 5,
+           "T62 D: SEND off=1 -> 5（忽略 off）");
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_SEND, fds[0],
+                  0xFFFFFFFFFFFFFFFFull, u_ptr(T62_BUF_OFF), 5u, 0u, 0u,
+                  0xD106ull), 5, "T62 D: SEND off=-1 -> 5");
+    t62_is((int32)t62_one_ex(c, ring, sq_va, cq_va, sqe_va, T62_OP_SEND,
+                             fds[0], 0ull, u_ptr(T62_BUF_OFF), 5u, 0u, 0u,
+                             0u, 1u, 0u, 0ull, 0xD107ull), 5,
+           "T62 D: SEND file_index=1（非 FIXED）-> 5");
+    t62_drain(c, fds[1], (uint8)'S', 15u,
+              "T62 D: 三次 SEND 共 15 字节 SSS 全部送达");
+
+    /* ================= E. 坏 fd / EOF / EPIPE ================= */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t62_fill(T62_BUF_OFF, (uint8)'E', 5u);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_SEND, 99, 0ull,
+                  u_ptr(T62_BUF_OFF), 5u, 0u, 0u, 0xE101ull), -T_EBADF,
+           "T62 E: SEND 坏 fd -> -EBADF");
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, 99, 0ull,
+                  u_ptr(T62_RBUF_OFF), 5u, T_MSG_DONTWAIT, 0u, 0xE102ull),
+           -T_EBADF, "T62 E: RECV 坏 fd -> -EBADF");
+    t62_pair(c, T_SOCK_STREAM, fds);
+    t62_is(fds[0], 4, "T62 E: 坏 fd 失败不吃 fd 槽，socketpair 仍得 fd 4");
+    t62_is(t62_sys(c, T_NR_CLOSE, (unsigned long)fds[0], 0UL, 0UL, 0UL), 0,
+           "T62 E: 关 fds[0]");
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_SEND, fds[0], 0ull,
+                  u_ptr(T62_BUF_OFF), 5u, 0u, 0u, 0xE103ull), -T_EBADF,
+           "T62 E: 已关 fd SEND -> -EBADF");
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, fds[1], 0ull,
+                  u_ptr(T62_RBUF_OFF), 5u, T_MSG_DONTWAIT, 0u, 0xE104ull), 0,
+           "T62 E: 对端关闭后空队列 RECV(DONTWAIT) -> 0（EOF）");
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t62_pair(c, T_SOCK_STREAM, fds);
+    t62_is(t62_sys(c, T_NR_CLOSE, (unsigned long)fds[1], 0UL, 0UL, 0UL), 0,
+           "T62 E: 关 fds[1]");
+    t62_fill(T62_BUF_OFF, (uint8)'E', 1u);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_SEND, fds[0], 0ull,
+                  u_ptr(T62_BUF_OFF), 1u, T62_MSG_NOSIGNAL, 0u, 0xE105ull),
+           -T_EPIPE, "T62 E: 读者全关 SEND(MSG_NOSIGNAL) -> -EPIPE");
+
+    /* ================= F. EFAULT 顺序 ================= */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t62_pair(c, T_SOCK_STREAM, fds);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_SEND, fds[0], 0ull,
+                  0ull, 5u, 0u, 0u, 0xF101ull), -T_EFAULT,
+           "T62 F: SEND addr=0 len=5 -> -EFAULT");
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, fds[1], 0ull,
+                  0ull, 5u, T_MSG_DONTWAIT, 0u, 0xF102ull), -T_EAGAIN,
+           "T62 F: 空队列 RECV addr=0 len=5 -> -EAGAIN（addr 不预判）");
+    memcpy(&g_user[T62_BUF_OFF], "hello", 5u);
+    t62_is(t62_sys(c, T_NR_SENDTO, (unsigned long)fds[0],
+                   u_ptr(T62_BUF_OFF), 5UL, 0UL), 5,
+           "T62 F: sendto 预置 hello");
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, fds[1], 0ull,
+                  0ull, 5u, T_MSG_DONTWAIT, 0u, 0xF103ull), -T_EFAULT,
+           "T62 F: 有数据 RECV addr=0 -> -EFAULT");
+    memset(&g_user[T62_RBUF_OFF], 0, 16u);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, fds[1], 0ull,
+                  u_ptr(T62_RBUF_OFF), 5u, T_MSG_DONTWAIT, 0u, 0xF104ull), 5,
+           "T62 F: EFAULT 未消费数据，正常 RECV -> 5");
+    ck(memcmp(&g_user[T62_RBUF_OFF], "hello", 5u) == 0,
+       "T62 F: 数据仍是 hello");
+
+    /* ================= G. 阻塞判定与未知 flag 容忍 ================= */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t62_pair(c, T_SOCK_STREAM | T_SOCK_NONBLOCK, fds);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, fds[1], 0ull,
+                  u_ptr(T62_RBUF_OFF), 5u, 0u, 0u, 0x7101ull), -T_EAGAIN,
+           "T62 G: SOCK_NONBLOCK 端点空读无 DONTWAIT -> -EAGAIN");
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t62_pair(c, T_SOCK_STREAM, fds);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, fds[1], 0ull,
+                  u_ptr(T62_RBUF_OFF), 5u, T_MSG_DONTWAIT, 0u, 0x7102ull),
+           -T_EAGAIN, "T62 G: 阻塞端点空读带 DONTWAIT -> -EAGAIN");
+    for(i = 0u; i < 4u; i++)
+    {
+        memset(&g_user[T62_RBUF_OFF], 0, 16u);
+        t62_fill(T62_BUF_OFF, (uint8)'F', 5u);
+        t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_SEND, fds[0], 0ull,
+                      u_ptr(T62_BUF_OFF), 5u, 0u, 0u, 0x7103ull + i), 5,
+               "T62 G: 循环 SEND FFFFF -> 5");
+        t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, fds[1], 0ull,
+                      u_ptr(T62_RBUF_OFF), 5u,
+                      t62_flags[i] | T_MSG_DONTWAIT, 0u, 0x7104ull + i), 5,
+               "T62 G: 未知/未实现 flag 不被拒，RECV -> 5");
+        ck(memcmp(&g_user[T62_RBUF_OFF], "FFFFF", 5u) == 0,
+           "T62 G: flag 不影响数据 FFFFF");
+    }
+
+    /* ================= H. 固定槽收发 + SCM 凭证同步 ================= */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t62_fill(T62_BUF_OFF, (uint8)'A', 5u);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_SEND, 0, 0ull,
+                  u_ptr(T62_BUF_OFF), 5u, 0u, T62_FIXED_FILE, 0x8101ull),
+           -T_EBADF, "T62 H: 无表 FIXED SEND slot=0 -> -EBADF");
+    t62_pair(c, T_SOCK_STREAM, fds);
+    u_put32(T62_FDS_OFF, (uint32)fds[0]);
+    u_put32(T62_FDS_OFF + 4u, (uint32)fds[1]);
+    t52_reg_ck(c, ring, 2u, u_ptr(T62_FDS_OFF), 2u, 0,
+               "T62 H: REGISTER_FILES nr=2 -> 0");
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_SEND, 0, 0ull,
+                  u_ptr(T62_BUF_OFF), 5u, 0u, T62_FIXED_FILE, 0x8102ull), 5,
+           "T62 H: FIXED SEND slot=0 -> 5");
+    memset(&g_user[T62_RBUF_OFF], 0, 16u);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, 1, 0ull,
+                  u_ptr(T62_RBUF_OFF), 5u, T_MSG_DONTWAIT, T62_FIXED_FILE,
+                  0x8103ull), 5, "T62 H: FIXED RECV slot=1 -> 5");
+    ck(memcmp(&g_user[T62_RBUF_OFF], "AAAAA", 5u) == 0,
+       "T62 H: FIXED 收发数据 AAAAA");
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, 2, 0ull,
+                  u_ptr(T62_RBUF_OFF), 5u, T_MSG_DONTWAIT, T62_FIXED_FILE,
+                  0x8104ull), -T_EBADF,
+           "T62 H: FIXED slot=2 越界 -> -EBADF");
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, 99, 0ull,
+                  u_ptr(T62_RBUF_OFF), 5u, T_MSG_DONTWAIT, T62_FIXED_FILE,
+                  0x8105ull), -T_EBADF,
+           "T62 H: FIXED slot=99 越界 -> -EBADF");
+    u_put32(T62_VAL_OFF, 1u);
+    (void)call6(c, T_NR_SETSOCKOPT, (unsigned long)fds[1],
+                (unsigned long)T_SOL_SOCKET, (unsigned long)T62_SO_PASSCRED,
+                u_ptr(T62_VAL_OFF), 4UL, 0UL);
+    ck_ret(c, 0, "T62 H: 接收端 SO_PASSCRED 置 1");
+    arkrtos_current_task_id = 7;
+    t62_fill(T62_BUF_OFF, (uint8)'A', 5u);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_SEND, 0, 0ull,
+                  u_ptr(T62_BUF_OFF), 5u, 0u, T62_FIXED_FILE, 0x8106ull), 5,
+           "T62 H: task7 FIXED SEND AAAAA -> 5");
+    t62_iov1(T62_IOV_OFF, u_ptr(T62_RBUF_OFF), 16UL);
+    memset(&g_user[T62_RCTL_OFF], 0, 128u);
+    memset(&g_user[T62_RBUF_OFF], 0, 16u);
+    msg_build(T62_MSG_OFF, 0UL, 0UL, u_ptr(T62_IOV_OFF), 1UL,
+              u_ptr(T62_RCTL_OFF), 128UL, 0u);
+    t62_is(t62_sys(c, T_NR_RECVMSG, (unsigned long)fds[1],
+                   u_ptr(T62_MSG_OFF), 0UL, 0UL), 5,
+           "T62 H: recvmsg 收 5 字节 + SCM_CREDENTIALS");
+    ck(t62_cmsg_len() == (unsigned long long)T62_CMSG_CRED_LEN,
+       "T62 H: cmsg_len == CMSG_LEN(12)");
+    ck_u((unsigned long)u_get32(T62_RCTL_OFF + T62_CMSG_LVL_OFF),
+         (unsigned long)T_SOL_SOCKET, "T62 H: cmsg_level == SOL_SOCKET");
+    ck_u((unsigned long)u_get32(T62_RCTL_OFF + T62_CMSG_TYP_OFF),
+         (unsigned long)T62_SCM_CREDENTIALS,
+         "T62 H: cmsg_type == SCM_CREDENTIALS");
+    ck_u((unsigned long)u_get32(T62_RCTL_OFF + T62_CMSG_PID_OFF), 7u,
+         "T62 H: SCM_CREDENTIALS pid == 7");
+    ck_u((unsigned long)u_get32(T62_RCTL_OFF + T62_CMSG_UID_OFF), 0u,
+         "T62 H: SCM_CREDENTIALS uid == 0");
+    ck_u((unsigned long)u_get32(T62_RCTL_OFF + T62_CMSG_GID_OFF), 0u,
+         "T62 H: SCM_CREDENTIALS gid == 0");
+    t62_fill(T62_BUF_OFF, (uint8)'B', 5u);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_SEND, 0, 0ull,
+                  u_ptr(T62_BUF_OFF), 5u, 0u, T62_FIXED_FILE, 0x8107ull), 5,
+           "T62 H: task7 FIXED SEND BBBBB -> 5");
+    memset(&g_user[T62_RBUF_OFF], 0, 16u);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, 1, 0ull,
+                  u_ptr(T62_RBUF_OFF), 5u, T_MSG_DONTWAIT, T62_FIXED_FILE,
+                  0x8108ull), 5,
+           "T62 H: io_uring FIXED RECV 消费 BBBBB（SCM 记录同步丢弃）");
+    ck(memcmp(&g_user[T62_RBUF_OFF], "BBBBB", 5u) == 0,
+       "T62 H: io_uring RECV 数据 BBBBB");
+    arkrtos_current_task_id = 9;
+    t62_fill(T62_BUF_OFF, (uint8)'C', 5u);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_SEND, 0, 0ull,
+                  u_ptr(T62_BUF_OFF), 5u, 0u, T62_FIXED_FILE, 0x8109ull), 5,
+           "T62 H: task9 FIXED SEND CCCCC -> 5");
+    t62_iov1(T62_IOV_OFF, u_ptr(T62_RBUF_OFF), 16UL);
+    memset(&g_user[T62_RCTL_OFF], 0, 128u);
+    memset(&g_user[T62_RBUF_OFF], 0, 16u);
+    msg_build(T62_MSG_OFF, 0UL, 0UL, u_ptr(T62_IOV_OFF), 1UL,
+              u_ptr(T62_RCTL_OFF), 128UL, 0u);
+    t62_is(t62_sys(c, T_NR_RECVMSG, (unsigned long)fds[1],
+                   u_ptr(T62_MSG_OFF), 0UL, 0UL), 5,
+           "T62 H: task9 recvmsg 收 5 字节");
+    ck(memcmp(&g_user[T62_RBUF_OFF], "CCCCC", 5u) == 0,
+       "T62 H: task9 数据 CCCCC");
+    ck_u((unsigned long)u_get32(T62_RCTL_OFF + T62_CMSG_PID_OFF), 9u,
+         "T62 H: SCM_CREDENTIALS pid == 9（旧记录已同步丢弃）");
+    arkrtos_current_task_id = 7;
+
+    /* ================= I. net socket：SUB_SEND/SUB_RECV + 重放 ================= */
+    fresh(c);
+    net_reset();
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    g_net_handle = 42;
+    r = (int32)t61_sk(c, ring, sq_va, cq_va, sqe_va, T_AF_INET,
+                      (unsigned long long)T_SOCK_STREAM, 0u, 0u, 0u,
+                      0x9101ull);
+    t62_is(r, 4, "T62 I: net SOCKET -> fd 4");
+    net_reset();
+    g_net_full = 1;
+    memcpy(&g_user[T62_BUF_OFF], "hello", 5u);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_SEND, 4, 0ull,
+                  u_ptr(T62_BUF_OFF), 5u, 0u, 0u, 0x9102ull), 5,
+           "T62 I: net SEND -> 5");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_SEND], 1u, "T62 I: SEND 走 SUB_SEND 一次");
+    ck_u(g_net_arg[0], 42u, "T62 I: SEND 句柄 = 42");
+    ck_u(g_net_arg[1], (uint32)u_ptr(T62_BUF_OFF),
+         "T62 I: SEND 用户缓冲地址");
+    ck_u(g_net_arg[2], 5u, "T62 I: SEND 长度 = 5");
+    ck_u(g_net_calls, 1u, "T62 I: SEND 一次 net 请求");
+    net_reset();
+    g_net_full = 1;
+    memset(&g_user[T62_RBUF_OFF], 0, 16u);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, 4, 0ull,
+                  u_ptr(T62_RBUF_OFF), 5u, T_MSG_DONTWAIT, 0u, 0x9103ull), 5,
+           "T62 I: net RECV(DONTWAIT) -> 5");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_RECV], 1u, "T62 I: RECV 走 SUB_RECV 一次");
+    ck_u(g_net_arg[0], 42u, "T62 I: RECV 句柄 = 42");
+    ck_u(g_net_arg[1], (uint32)u_ptr(T62_RBUF_OFF),
+         "T62 I: RECV 用户缓冲地址");
+    ck_u(g_net_arg[2], 5u, "T62 I: RECV 长度 = 5");
+    ck(memcmp(&g_user[T62_RBUF_OFF], "abcde", 5u) == 0,
+       "T62 I: RECV 数据落入用户缓冲 abcde");
+    net_reset();
+    t62_fill(T62_BUF_OFF, (uint8)'h', 5u);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_SEND, 4, 0ull,
+                  u_ptr(T62_BUF_OFF), 0x10000u, 0u, 0u, 0x9104ull),
+           -T_EMSGSIZE, "T62 I: net SEND len=0x10000 -> -EMSGSIZE");
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, 4, 0ull,
+                  u_ptr(T62_RBUF_OFF), 0x10000u, T_MSG_DONTWAIT, 0u,
+                  0x9105ull), -T_EMSGSIZE,
+           "T62 I: net RECV len=0x10000 -> -EMSGSIZE");
+    ck_u(g_net_calls, 0u, "T62 I: 超长不发 net 请求");
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_SEND, 4, 0ull,
+                  u_ptr(T62_BUF_OFF), 0u, 0u, 0u, 0x9106ull), 0,
+           "T62 I: net SEND len=0 -> 0");
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, 4, 0ull,
+                  u_ptr(T62_RBUF_OFF), 0u, T_MSG_DONTWAIT, 0u, 0x9107ull), 0,
+           "T62 I: net RECV len=0 -> 0");
+    ck_u(g_net_calls, 0u, "T62 I: 零长不发 net 请求");
+    net_reset();
+    g_net_rc = ARKRTOS_NET_EWOULDBLOCK;
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, 4, 0ull,
+                  u_ptr(T62_RBUF_OFF), 5u, T_MSG_DONTWAIT, 0u, 0x9108ull),
+           -T_EAGAIN, "T62 I: net RECV EWOULDBLOCK + DONTWAIT -> -EAGAIN");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_RECV], 1u,
+         "T62 I: EWOULDBLOCK 问过一次 net");
+    net_reset();
+    g_net_rc = ARKRTOS_NET_EWOULDBLOCK;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, 4, 0ull,
+                  u_ptr(T62_RBUF_OFF), 5u, 0u, 0u, 0x9109ull), -T_EAGAIN,
+           "T62 I: 阻塞 fd RECV EWOULDBLOCK 无法重放 -> -EAGAIN");
+    ck_u((unsigned long)g_block_calls, 0u, "T62 I: 无法重放不睡");
+    net_reset();
+    g_net_handle = 43;
+    r = (int32)t61_sk(c, ring, sq_va, cq_va, sqe_va, T_AF_INET,
+                      (unsigned long long)(T_SOCK_STREAM | T_SOCK_NONBLOCK),
+                      0u, 0u, 0u, 0x910Aull);
+    t62_is(r, 5, "T62 I: net SOCKET NONBLOCK -> fd 5");
+    net_reset();
+    g_net_rc = ARKRTOS_NET_EWOULDBLOCK;
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_RECV, 5, 0ull,
+                  u_ptr(T62_RBUF_OFF), 5u, 0u, 0u, 0x910Bull), -T_EAGAIN,
+           "T62 I: NONBLOCK fd RECV 无 DONTWAIT -> -EAGAIN");
+
+    /* pending：首次 enter 挂起、重放后完成 */
+    fresh(c);
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    g_net_handle = 45;
+    r = (int32)t61_sk(c, ring, sq_va, cq_va, sqe_va, T_AF_INET,
+                      (unsigned long long)T_SOCK_STREAM, 0u, 0u, 0u,
+                      0x910Cull);
+    t62_is(r, 4, "T62 I: pending 用例 SOCKET -> fd 4");
+    net_reset();
+    g_net_pending = 1;
+    g_net_rc = 0;
+    g_net_full = 1;
+    g_block_calls = 0;
+    pos = t19_sq_head(sq_va);
+    ct = t19_cq_drain(cq_va);
+    memcpy(&g_user[T62_BUF_OFF], "hello", 5u);
+    t52_sqe_ex(sqe_va, 0u, T62_OP_SEND, 4, 0ull, u_ptr(T62_BUF_OFF), 5u,
+               0xF101ull, 0u, 0u);
+    t19_sq_arr(sq_va, 7u, pos, 0u);
+    t19_sq_tail(sq_va, pos + 1u);
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 1UL, 0UL, 0UL,
+                0UL);
+    ck_pending(c, "T62 I: net pending 首次 enter 挂起重放（不写返回值）");
+    ck_u(t19_sq_head(sq_va), pos, "T62 I: 挂起时 sq_head 停在当前 SQE");
+    ck_u(t19_cq_tail(cq_va), ct, "T62 I: 挂起时不写 CQE");
+    ck_u((unsigned long)g_block_calls, 1u, "T62 I: 挂起睡一个时间片");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_SEND], 1u, "T62 I: 首轮问一次 net");
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 1UL, 0UL, 0UL,
+                0UL);
+    ck_ret(c, 1, "T62 I: 重放后 enter 返回提交数 1");
+    ck_u(t19_sq_head(sq_va), pos + 1u, "T62 I: 重放后 sq_head 推进 1");
+    ck_u(t19_cq_tail(cq_va), ct + 1u, "T62 I: 重放后写入一条 CQE");
+    ck_u(t19_cqe_res(cq_va, ct & 15u), 5u, "T62 I: 重放后 CQE.res=5");
+    ck(t19_cqe_ud(cq_va, ct & 15u) == 0xF101ull,
+       "T62 I: 重放后 CQE.user_data 回显");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_SEND], 2u,
+         "T62 I: 重放再问一次 net（共 2 次）");
+    ck_u((unsigned long)g_block_calls, 1u, "T62 I: 重放不再睡");
+
+    /* 不能重放（svc_restart 失败）-> CQE -EAGAIN */
+    fresh(c);
+    net_reset();
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    g_net_handle = 46;
+    r = (int32)t61_sk(c, ring, sq_va, cq_va, sqe_va, T_AF_INET,
+                      (unsigned long long)T_SOCK_STREAM, 0u, 0u, 0u,
+                      0x910Dull);
+    t62_is(r, 4, "T62 I: 不可重放用例 SOCKET -> fd 4");
+    net_reset();
+    g_net_pending = 1;
+    g_net_rc = 0;
+    g_net_full = 1;
+    g_block_calls = 0;
+    memcpy(&g_user[T62_BUF_OFF], "hello", 5u);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_SEND, 4, 0ull,
+                  u_ptr(T62_BUF_OFF), 5u, 0u, 0u, 0x910Eull), -T_EAGAIN,
+           "T62 I: pending + svc_restart 失败 -> CQE -EAGAIN");
+    ck_u(t19_sq_head(sq_va), 2u, "T62 I: -EAGAIN 也算完成，sq_head 推进");
+    ck_u(t19_cq_tail(cq_va), 2u, "T62 I: -EAGAIN 写一条 CQE");
+    ck_u((unsigned long)g_block_calls, 0u, "T62 I: 不能重放时不睡");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_SEND], 1u, "T62 I: 只问一次 net");
+
+    /* 固定槽里的 net socket 同样走 net 路径 */
+    fresh(c);
+    net_reset();
+    g_restart_rc = -1;
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    g_net_handle = 47;
+    r = (int32)t61_sk(c, ring, sq_va, cq_va, sqe_va, T_AF_INET,
+                      (unsigned long long)T_SOCK_STREAM, 0u, 0u, 0u,
+                      0x910Full);
+    t62_is(r, 4, "T62 I: 固定槽 net SOCKET -> fd 4");
+    u_put32(T62_FDS_OFF, 4u);
+    t52_reg_ck(c, ring, 2u, u_ptr(T62_FDS_OFF), 1u, 0,
+               "T62 I: REGISTER_FILES nr=1（net fd 4）-> 0");
+    net_reset();
+    g_net_full = 1;
+    memcpy(&g_user[T62_BUF_OFF], "hello", 5u);
+    t62_is(t62_io(c, ring, sq_va, cq_va, sqe_va, T62_OP_SEND, 0, 0ull,
+                  u_ptr(T62_BUF_OFF), 5u, 0u, T62_FIXED_FILE, 0x9110ull), 5,
+           "T62 I: 固定槽 net SEND -> 5");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_SEND], 1u,
+         "T62 I: 固定槽 SEND 走 SUB_SEND");
+    ck_u(g_net_arg[0], 47u, "T62 I: 固定槽句柄 = 47");
+    fresh(c);
+}
+
+#endif /* ARKRTOS_USE_LINUX_SOCKET == 1 && ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 #endif /* ARKRTOS_USE_LINUX_SOCKET == 1 && ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
@@ -44207,6 +44955,7 @@ int main(void)
     t_sendmsg(&c);
 #if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
     t_t61(&c);
+    t_t62(&c);
 #endif
 #endif
 #if (ARKRTOS_USE_PAGING_DEMAND == 1)
