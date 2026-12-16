@@ -2584,6 +2584,7 @@ static lx_xattr_t s_xattr[LX_XATTR_MAX];
 #define LX_URING_OP_FSYNC           (3u)
 #define LX_URING_OP_READ_FIXED      (4u)
 #define LX_URING_OP_WRITE_FIXED     (5u)
+#define LX_URING_OP_SYNC_FILE_RANGE (8u)
 #define LX_URING_OP_FALLOCATE       (17u)
 #define LX_URING_OP_OPENAT          (18u)
 #define LX_URING_OP_CLOSE           (19u)
@@ -2593,6 +2594,7 @@ static lx_xattr_t s_xattr[LX_XATTR_MAX];
 #define LX_URING_OP_FADVISE         (24u)
 #define LX_URING_OP_MADVISE         (25u)
 #define LX_URING_OP_OPENAT2         (28u)
+#define LX_URING_OP_SHUTDOWN        (34u)
 #define LX_URING_OP_RENAMEAT        (35u)
 #define LX_URING_OP_UNLINKAT        (36u)
 #define LX_URING_OP_MKDIRAT         (37u)
@@ -5909,6 +5911,28 @@ static int32 lx_sp_addr_out(unsigned long addr, unsigned long lenp)
 
 /* socketpair 端点上的 getsockname/getpeername/sendto/recvfrom/setsockopt/
  * getsockopt/shutdown 的本地实现。op 编码见 lx_sockop。 */
+/* T57：socketpair 端点的 shutdown 语义，供 shutdown(2) 与 io_uring SHUTDOWN 同源。
+ * 只置本端点 shut_rd/shut_wr 位并唤醒对端等待者；how > 2 回 -EINVAL。 */
+static int32 lx_sp_shutdown_ep(uint8 sp, uint8 ep, uint32 how)
+{
+    uint8 epbit = lx_sp_epbit(ep);
+    int32 rpi = lx_sp_rch(sp, ep);
+    int32 wpi = lx_sp_wch(sp, ep);
+
+    if(how > (uint32)LX_SHUT_RDWR) { return -LX_EINVAL; }
+    if((how == (uint32)LX_SHUT_RD) || (how == (uint32)LX_SHUT_RDWR))
+    {
+        s_sp[sp].shut_rd |= epbit;
+        lx_pipe_wake(rpi, 1u);   /* 挂在本端读侧的写者（对端）醒来走 EPIPE */
+    }
+    if((how == (uint32)LX_SHUT_WR) || (how == (uint32)LX_SHUT_RDWR))
+    {
+        s_sp[sp].shut_wr |= epbit;
+        lx_pipe_wake(wpi, 0u);   /* 读本端写侧的对端读者醒来看 EOF */
+    }
+    return 0;
+}
+
 static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
 {
     uint8 sp = s_fd[idx].pipe;
@@ -6068,23 +6092,12 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
             return 0;
         }
     case 6u: /* shutdown */
-        {
-            uint32 how = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    {
+        uint32 how = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
 
-            if(how > (uint32)LX_SHUT_RDWR) { return -LX_EINVAL; }
-            if((how == (uint32)LX_SHUT_RD) || (how == (uint32)LX_SHUT_RDWR))
-            {
-                s_sp[sp].shut_rd |= lx_sp_epbit(ep);
-                lx_pipe_wake(rpi, 1u);   /* 挂在本端读侧的写者（对端）醒来走 EPIPE */
-            }
-            if((how == (uint32)LX_SHUT_WR) || (how == (uint32)LX_SHUT_RDWR))
-            {
-                s_sp[sp].shut_wr |= lx_sp_epbit(ep);
-                lx_pipe_wake(wpi, 0u);   /* 读本端写侧的对端读者醒来看 EOF */
-            }
-            (void)peerbit;
-            return 0;
-        }
+        (void)peerbit;
+        return lx_sp_shutdown_ep(sp, ep, how);
+    }
     default:
         break;
     }
@@ -26716,7 +26729,7 @@ static int32 lx_xattr_get_size0(const char *path, const char *name)
     return (int32)p_a->vlen;
 }
 
-/* probe：已实现的 opcode 位（0/1/2/3/4/5/17/18/19/21/22/23/24/25/28/35/36/37/38/39/41/42/43/44）。 */
+/* probe：已实现的 opcode 位（0/1/2/3/4/5/8/17/18/19/21/22/23/24/25/28/34/35/36/37/38/39/41/42/43/44）。 */
 static uint8 lx_uring_op_supported(uint32 op)
 {
     switch(op)
@@ -26727,6 +26740,7 @@ static uint8 lx_uring_op_supported(uint32 op)
     case LX_URING_OP_FSYNC:
     case LX_URING_OP_READ_FIXED:
     case LX_URING_OP_WRITE_FIXED:
+    case LX_URING_OP_SYNC_FILE_RANGE:
     case LX_URING_OP_CLOSE:
     case LX_URING_OP_READ:
     case LX_URING_OP_WRITE:
@@ -26736,6 +26750,7 @@ static uint8 lx_uring_op_supported(uint32 op)
     case LX_URING_OP_FADVISE:
     case LX_URING_OP_MADVISE:
     case LX_URING_OP_OPENAT2:
+    case LX_URING_OP_SHUTDOWN:
     case LX_URING_OP_RENAMEAT:
     case LX_URING_OP_UNLINKAT:
     case LX_URING_OP_MKDIRAT:
@@ -26752,7 +26767,7 @@ static uint8 lx_uring_op_supported(uint32 op)
 }
 
 /* 执行一个 64 字节 SQE，返回完成结果（CQE.res）。 */
-static int32 lx_uring_exec(int32 oi, const uint8 *sqe)
+static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
 {
     uint8  opcode = sqe[0];
     uint8  sflags = sqe[1];
@@ -26761,11 +26776,14 @@ static int32 lx_uring_exec(int32 oi, const uint8 *sqe)
     lx_u64 addr = lx_uring_le64(sqe + 16);
     uint32 len = lx_uring_le32(sqe + 24);
     uint32 bindex = ((uint32)sqe[40]) | (((uint32)sqe[41]) << 8);
+    uint32 ioprio = (uint32)sqe[2] | (((uint32)sqe[3]) << 8); /* T57：ioprio 非 0 拒 */
+    int32  sin = (int32)lx_uring_le32(sqe + 44);    /* T57：splice_fd_in/file_index 非 0 拒 */
     uint32 f28 = (uint32)lx_uring_le32(sqe + 28);   /* T56：xattr_flags */
     lx_u64 addr3 = lx_uring_le64(sqe + 48);         /* T56：path 版路径 */
     uint8  is_fixed;
     const lx_fd_t *f;
 
+    (void)p_ctx;                    /* T57：net socket 分支在 LINUX_SOCKET 关档时不用 */
     if((sflags & (uint8)(~LX_URING_SQE_FIXED_FILE & 0xFFu)) != 0u)
     {
         return -LX_EINVAL;          /* 未知 SQE flag */
@@ -27156,6 +27174,75 @@ static int32 lx_uring_exec(int32 oi, const uint8 *sqe)
         }
         return lx_xattr_set(path, name, (unsigned long)off, len, f28);
     }
+    /* T57：io_uring SYNC_FILE_RANGE(8) —— SQE 字段 off=offset、len=nbytes、
+     * sync_range_flags@28=flags、addr 必须 0；判序对齐 WSL 6.18：
+     * prep（ioprio/buf_index/splice_fd_in/addr 非 0、off<0 → -EINVAL）→
+     * fd 解析（-EBADF）→ flags 未知位 -EINVAL → 非普通文件/目录 -ESPIPE。 */
+    case LX_URING_OP_SYNC_FILE_RANGE:
+        if((ioprio != 0u) || (bindex != 0u) || (sin != 0) || (addr != 0ull) ||
+           ((off & 0x8000000000000000ull) != 0ull))
+        {
+            return -LX_EINVAL;
+        }
+        f = lx_uring_pick_file(oi, is_fixed, fd);
+        if(f == 0)
+        {
+            return -LX_EBADF;
+        }
+        if((f28 & ~0x7u) != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if((f->kind == LX_FD_FILE) || (f->kind == LX_FD_MEMFD) ||
+           (f->kind == LX_FD_DIR))
+        {
+            return 0;               /* 同步写/无脏页：参数校验过就回 0 */
+        }
+        return -LX_ESPIPE;
+    /* T57：io_uring SHUTDOWN(34) —— SQE 字段 fd=目标、len=how；判序对齐
+     * WSL 6.18：prep（off/addr/buf_index/ioprio/splice_fd_in 非 0 → -EINVAL）→
+     * fd 解析（-EBADF）→ 种类非 socket -ENOTSOCK → how>2 -EINVAL →
+     * socketpair 本地点位 / net socket 走 SUB_SHUTDOWN（同 syscall）。 */
+    case LX_URING_OP_SHUTDOWN:
+        if((off != 0ull) || (addr != 0ull) || (bindex != 0u) ||
+           (ioprio != 0u) || (sin != 0))
+        {
+            return -LX_EINVAL;
+        }
+        f = lx_uring_pick_file(oi, is_fixed, fd);
+        if(f == 0)
+        {
+            return -LX_EBADF;
+        }
+        if(f->kind == LX_FD_SOCKPAIR)
+        {
+            if((uint32)f->pipe >= (uint32)LX_SP_MAX)
+            {
+                return -LX_EBADF;
+            }
+            return lx_sp_shutdown_ep(f->pipe, f->wr, len);
+        }
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+        if(f->kind == LX_FD_SOCKET)
+        {
+            int32 me = lx_sock_me_ok();
+            int32 res = 0;
+            int32 rc;
+
+            if(me < 0)
+            {
+                return -LX_ENOSYS;  /* 无任务身份：与 syscall shutdown 同口径 */
+            }
+            if(len > (uint32)LX_SHUT_RDWR)
+            {
+                return -LX_EINVAL;
+            }
+            rc = lx_sock_submit(p_ctx, me, (uint32)ARKRTOS_NET_SUB_SHUTDOWN,
+                                (uint32)f->net, len, 0u, 0u, 0u, &res);
+            return (rc == 0) ? 0 : rc;
+        }
+#endif
+        return -LX_ENOTSOCK;
     case LX_URING_OP_CLOSE:
     {
         int32 idx;
@@ -27759,7 +27846,7 @@ static int32 lx_uring_enter(void *p_ctx)
                         (const void *)(unsigned long)(s_uring[oi].sqe_va +
                             ((unsigned long)slot * 64ul)), 64u);
                 user_data = lx_uring_le64(sqe + 32u);
-                res = lx_uring_exec(oi, sqe);
+                res = lx_uring_exec(p_ctx, oi, sqe);
             }
             if((cq_tail_local - cq_head) >= s_uring[oi].cq_entries)
             {

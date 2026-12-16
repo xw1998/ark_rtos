@@ -29104,8 +29104,9 @@ static void t_t54(t_ctx *c)
         uint32 keep = 0u;
 
         if((i == 0u) || (i == 1u) || (i == 2u) || (i == 3u) ||
-           (i == 4u) || (i == 5u) || (i == 17u) || (i == 18u) ||
-           (i == 19u) || (i == 21u) || (i == 22u) || (i == 23u))
+           (i == 4u) || (i == 5u) || (i == 8u) || (i == 17u) ||
+           (i == 18u) || (i == 19u) || (i == 21u) || (i == 22u) ||
+           (i == 23u))
         {
             keep = 1u;
         }
@@ -29840,16 +29841,17 @@ static void t_t55(t_ctx *c)
         uint32 keep = 0u;
 
         if((i == 0u) || (i == 1u) || (i == 2u) || (i == 3u) ||
-           (i == 4u) || (i == 5u) || (i == 17u) || (i == 18u) ||
-           (i == 19u) || (i == 21u) || (i == 22u) || (i == 23u) ||
-           (i == 24u) || (i == 25u) || (i == 28u) || (i == 35u) ||
-           (i == 36u) || (i == 37u) || (i == 38u) || (i == 39u) ||
-           (i == 41u) || (i == 42u) || (i == 43u) || (i == 44u))
+           (i == 4u) || (i == 5u) || (i == 8u) || (i == 17u) ||
+           (i == 18u) || (i == 19u) || (i == 21u) || (i == 22u) ||
+           (i == 23u) || (i == 24u) || (i == 25u) || (i == 28u) ||
+           (i == 34u) || (i == 35u) || (i == 36u) || (i == 37u) ||
+           (i == 38u) || (i == 39u) || (i == 41u) || (i == 42u) ||
+           (i == 43u) || (i == 44u))
         {
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T55 H: probe 支持位 24 个为 1、其余为 0");
+             (unsigned long)keep, "T55 H: probe 支持位 26 个为 1、其余为 0");
     }
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
          "T55 H: probe op6(POLL_ADD) 仍为 0");
@@ -30324,6 +30326,373 @@ static void t_t56(t_ctx *c)
          "T56 G: probe op20 仍为 0");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (40u * 8u) + 2u], 0u,
          "T56 G: probe op40 仍为 0");
+
+    fresh(c);
+}
+
+/* ============================================ T57：io_uring 同步 opcode 扩展
+ * SYNC_FILE_RANGE(8) / SHUTDOWN(34)。判据见
+ * docs/Linux二进制100%兼容-T57-io_uring同步opcode-SYNC_FILE_RANGE-SHUTDOWN-选型与判据.md §2。 */
+#define T57_OP_SFR              (8u)
+#define T57_OP_SHUTDOWN         (34u)
+#define T57_FIXED_FILE          (0x1u)
+#define T57_PATH_OFF            (0x380000u)
+#define T57_DIR_OFF             (0x381000u)
+#define T57_FDS_OFF             (0x382000u)
+#define T57_BUF_OFF             (0x383000u)
+
+static uint32 t57_one_ex(t_ctx *c, int fd, unsigned long sq_va,
+                         unsigned long cq_va, unsigned long sqe_va,
+                         uint8 opcode, int32 f, unsigned long long off,
+                         unsigned long long addr, uint32 len, uint32 f28,
+                         uint8 flags, uint16 bindex, uint32 findex,
+                         uint32 ioprio, unsigned long long ud,
+                         unsigned long long *p_ud)
+{
+    uint32 pos  = t19_sq_head(sq_va);
+    uint32 ct   = t19_cq_drain(cq_va);
+    uint32 base = T19_GI(sqe_va);
+
+    t52_sqe_ex(sqe_va, 0u, opcode, f, off, addr, len, ud, flags, bindex);
+    g_user[base + 2u] = (uint8)(ioprio & 0xFFu);
+    g_user[base + 3u] = (uint8)((ioprio >> 8) & 0xFFu);
+    u_put32(base + 28u, f28);
+    u_put32(base + 44u, findex);
+    t19_sq_arr(sq_va, 7u, pos, 0u);
+    t19_sq_tail(sq_va, pos + 1u);
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)fd, 1UL, 0UL, 0UL, 0UL);
+    if(p_ud != 0)
+    {
+        *p_ud = t19_cqe_ud(cq_va, ct & 15u);
+    }
+    return t19_cqe_res(cq_va, ct & 15u);
+}
+
+static void t_t57(t_ctx *c)
+{
+    unsigned long sq_va;
+    unsigned long cq_va;
+    unsigned long sqe_va;
+    unsigned long long ud;
+    uint32 r;
+    uint32 i;
+    int fd;
+    int ffd;
+    int dfd;
+    int mfd;
+    int32 pfds[2];
+    int32 sp[2];
+
+    /* ================= A. SYNC_FILE_RANGE(8) 成功面 ================= */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 64u;
+    g_stat_mode = 0u;
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    u_put_str(T57_PATH_OFF, "/t57.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T57_PATH_OFF), 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T57 A: open 文件 -> fd");
+    ffd = (int)(int32)c->ret;
+
+    ud = 0ull;
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SFR, ffd,
+                   0ull, 0ull, 4096u, 0u, 0u, 0u, 0u, 0u, 0x5701ull, &ud);
+    ck_u((unsigned long)r, 0u, "T57 A: SFR 文件 off=0 len=4096 flags=0 -> 0");
+    ck(ud == 0x5701ull, "T57 A: SFR CQE.user_data 回显");
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SFR, ffd,
+                   0ull, 0ull, 4096u, 1u, 0u, 0u, 0u, 0u, 0x5702ull, &ud);
+    ck_u((unsigned long)r, 0u, "T57 A: SFR flags=0x1 -> 0");
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SFR, ffd,
+                   0ull, 0ull, 4096u, 2u, 0u, 0u, 0u, 0u, 0x5703ull, &ud);
+    ck_u((unsigned long)r, 0u, "T57 A: SFR flags=0x2 -> 0");
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SFR, ffd,
+                   0ull, 0ull, 4096u, 4u, 0u, 0u, 0u, 0u, 0x5704ull, &ud);
+    ck_u((unsigned long)r, 0u, "T57 A: SFR flags=0x4 -> 0");
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SFR, ffd,
+                   0ull, 0ull, 4096u, 7u, 0u, 0u, 0u, 0u, 0x5705ull, &ud);
+    ck_u((unsigned long)r, 0u, "T57 A: SFR flags=0x7 -> 0");
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SFR, ffd,
+                   0ull, 0ull, 0u, 0u, 0u, 0u, 0u, 0u, 0x5706ull, &ud);
+    ck_u((unsigned long)r, 0u, "T57 A: SFR len=0 -> 0");
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SFR, ffd,
+                   0ull, 0ull, 0xFFFFFFFFu, 0u, 0u, 0u, 0u, 0u, 0x5707ull, &ud);
+    ck_u((unsigned long)r, 0u, "T57 A: SFR len=0xffffffff -> 0（不校验 len）");
+
+    g_stat_mode = ARKRTOS_VFS_S_IFDIR;
+    u_put_str(T57_DIR_OFF, "/t57dir");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T57_DIR_OFF), 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T57 A: open 目录 -> fd");
+    dfd = (int)(int32)c->ret;
+    g_stat_mode = 0u;
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SFR, dfd,
+                   0ull, 0ull, 4096u, 0u, 0u, 0u, 0u, 0u, 0x5708ull, &ud);
+    ck_u((unsigned long)r, 0u, "T57 A: SFR 目录 fd -> 0");
+    mfd = t52_new_memfd(c, "t57mf");
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SFR, mfd,
+                   0ull, 0ull, 4096u, 0u, 0u, 0u, 0u, 0u, 0x5709ull, &ud);
+    ck_u((unsigned long)r, 0u, "T57 A: SFR memfd -> 0");
+
+    /* ================= B. SFR flags 面（fd 先于 flags） ================= */
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SFR, ffd,
+                   0ull, 0ull, 4096u, 0x8u, 0u, 0u, 0u, 0u, 0x5711ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T57 B: SFR flags=0x8 -> -EINVAL");
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SFR, 999,
+                   0ull, 0ull, 4096u, 0x8u, 0u, 0u, 0u, 0u, 0x5712ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T57 B: SFR 坏 fd + flags=0x8 -> -EBADF（fd 先于 flags）");
+
+    /* ================= C. SFR prep 面 ================= */
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SFR, ffd,
+                   0ull, 0x1234ull, 4096u, 0u, 0u, 0u, 0u, 0u, 0x5721ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T57 C: SFR addr=0x1234 -> -EINVAL");
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SFR, 999,
+                   0ull, 0x1234ull, 4096u, 0u, 0u, 0u, 0u, 0u, 0x5722ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T57 C: SFR 坏 fd + addr=0x1234 -> -EINVAL（prep 先于 fd）");
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SFR, ffd,
+                   0xFFFFFFFFFFFFFFFFull, 0ull, 4096u, 0u, 0u, 0u, 0u, 0u,
+                   0x5723ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T57 C: SFR off=-1 -> -EINVAL");
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SFR, ffd,
+                   0xFFFFFFFFFFFFFFFBull, 0ull, 4096u, 0u, 0u, 0u, 0u, 0u,
+                   0x5724ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T57 C: SFR off=-5 -> -EINVAL");
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SFR, ffd,
+                   0ull, 0ull, 4096u, 0u, 0u, 0u, 0u, 1u, 0x5725ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T57 C: SFR ioprio=1 -> -EINVAL");
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SFR, ffd,
+                   0ull, 0ull, 4096u, 0u, 0u, 1u, 0u, 0u, 0x5726ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T57 C: SFR buf_index=1 -> -EINVAL");
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SFR, ffd,
+                   0ull, 0ull, 4096u, 0u, 0u, 0u, 1u, 0u, 0x5727ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T57 C: SFR splice_fd_in=1 -> -EINVAL");
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SFR, 999,
+                   0ull, 0ull, 4096u, 0u, 0u, 0u, 0u, 0u, 0x5728ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T57 C: SFR 坏 fd -> -EBADF");
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SFR, 5,
+                   0ull, 0ull, 4096u, 0u, T57_FIXED_FILE, 0u, 0u, 0u,
+                   0x5729ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T57 C: SFR IOSQE_FIXED_FILE 未注册槽 -> -EBADF");
+
+    /* ================= D. SFR 种类面（管道 -ESPIPE，flags 先于种类） ================= */
+    (void)call(c, T_NR_PIPE2, u_ptr(T57_FDS_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T57 D: pipe2 -> 0");
+    u_get(T57_FDS_OFF, pfds, 8u);
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SFR, pfds[0],
+                   0ull, 0ull, 4096u, 0u, 0u, 0u, 0u, 0u, 0x5731ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ESPIPE),
+         "T57 D: SFR 管道读端 -> -ESPIPE");
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SFR, pfds[1],
+                   0ull, 0ull, 4096u, 0u, 0u, 0u, 0u, 0u, 0x5732ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ESPIPE),
+         "T57 D: SFR 管道写端 -> -ESPIPE");
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SFR, pfds[0],
+                   0ull, 0ull, 4096u, 0x8u, 0u, 0u, 0u, 0u, 0x5733ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T57 D: SFR 管道 + flags=0x8 -> -EINVAL（flags 先于种类）");
+
+    /* 固定文件表注册普通文件后以槽号 + IOSQE_FIXED_FILE 回 0 */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 64u;
+    g_stat_mode = 0u;
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    u_put_str(T57_PATH_OFF, "/t57fx.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T57_PATH_OFF), 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T57 D: open 固定文件 -> fd");
+    ffd = (int)(int32)c->ret;
+    u_put32(T52_FDS_OFF, (uint32)ffd);
+    t52_reg_ck(c, fd, 2u, u_ptr(T52_FDS_OFF), 1u, 0,
+               "T57 D: REGISTER_FILES 1 个 -> 0");
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SFR, 0,
+                   0ull, 0ull, 4096u, 0u, T57_FIXED_FILE, 0u, 0u, 0u,
+                   0x5734ull, &ud);
+    ck_u((unsigned long)r, 0u, "T57 D: SFR 固定槽 0 -> 0");
+
+    /* ================= E. SHUTDOWN(34) 成功面（真改端点状态） ================= */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T57_FDS_OFF));
+    ck_ret(c, 0, "T57 E: socketpair(SHUT_WR) -> 0");
+    u_get(T57_FDS_OFF, sp, 8u);
+    ud = 0ull;
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SHUTDOWN, sp[0],
+                   0ull, 0ull, 1u, 0u, 0u, 0u, 0u, 0u, 0x5741ull, &ud);
+    ck_u((unsigned long)r, 0u, "T57 E: SHUTDOWN how=1(SHUT_WR) -> 0");
+    ck(ud == 0x5741ull, "T57 E: SHUTDOWN CQE.user_data 回显");
+    (void)call(c, T_NR_READ, (unsigned long)sp[1], u_ptr(T57_BUF_OFF), 8UL, 0UL);
+    ck_ret(c, 0, "T57 E: SHUT_WR 后对端读 EOF(0)");
+    u_put_str(T57_BUF_OFF, "abc");
+    (void)call(c, T_NR_WRITE, (unsigned long)sp[0], u_ptr(T57_BUF_OFF), 3UL, 0UL);
+    ck_ret(c, -T_EPIPE, "T57 E: SHUT_WR 后本端写 -EPIPE");
+
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T57_FDS_OFF));
+    ck_ret(c, 0, "T57 E: socketpair(SHUT_RD) -> 0");
+    u_get(T57_FDS_OFF, sp, 8u);
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SHUTDOWN, sp[0],
+                   0ull, 0ull, 0u, 0u, 0u, 0u, 0u, 0u, 0x5742ull, &ud);
+    ck_u((unsigned long)r, 0u, "T57 E: SHUTDOWN how=0(SHUT_RD) -> 0");
+    (void)call(c, T_NR_READ, (unsigned long)sp[0], u_ptr(T57_BUF_OFF), 8UL, 0UL);
+    ck_ret(c, 0, "T57 E: SHUT_RD 后本端读 EOF(0)");
+    (void)call(c, T_NR_WRITE, (unsigned long)sp[1], u_ptr(T57_BUF_OFF), 3UL, 0UL);
+    ck_ret(c, -T_EPIPE, "T57 E: SHUT_RD 后对端写 -EPIPE");
+
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T57_FDS_OFF));
+    ck_ret(c, 0, "T57 E: socketpair(SHUT_RDWR) -> 0");
+    u_get(T57_FDS_OFF, sp, 8u);
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SHUTDOWN, sp[0],
+                   0ull, 0ull, 2u, 0u, 0u, 0u, 0u, 0u, 0x5743ull, &ud);
+    ck_u((unsigned long)r, 0u, "T57 E: SHUTDOWN how=2(SHUT_RDWR) -> 0");
+    (void)call(c, T_NR_READ, (unsigned long)sp[0], u_ptr(T57_BUF_OFF), 8UL, 0UL);
+    ck_ret(c, 0, "T57 E: SHUT_RDWR 后本端读 EOF(0)");
+    (void)call(c, T_NR_WRITE, (unsigned long)sp[0], u_ptr(T57_BUF_OFF), 3UL, 0UL);
+    ck_ret(c, -T_EPIPE, "T57 E: SHUT_RDWR 后本端写 -EPIPE");
+
+    /* ================= F. SHUTDOWN 错误面（fd → 种类 → how） ================= */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T57_FDS_OFF));
+    ck_ret(c, 0, "T57 F: socketpair -> 0");
+    u_get(T57_FDS_OFF, sp, 8u);
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SHUTDOWN, sp[0],
+                   0ull, 0ull, 3u, 0u, 0u, 0u, 0u, 0u, 0x5751ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T57 F: SHUTDOWN how=3 -> -EINVAL");
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SHUTDOWN, 999,
+                   0ull, 0ull, 1u, 0u, 0u, 0u, 0u, 0u, 0x5752ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T57 F: SHUTDOWN 坏 fd -> -EBADF");
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SHUTDOWN, 999,
+                   0ull, 0ull, 3u, 0u, 0u, 0u, 0u, 0u, 0x5753ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T57 F: SHUTDOWN 坏 fd + how=3 -> -EBADF（fd 先于 how）");
+
+    g_stat_rc = 0;
+    g_stat_size = 64u;
+    g_stat_mode = 0u;
+    u_put_str(T57_PATH_OFF, "/t57f.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T57_PATH_OFF), 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T57 F: open 普通文件 -> fd");
+    ffd = (int)(int32)c->ret;
+    (void)call(c, T_NR_PIPE2, u_ptr(T57_FDS_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T57 F: pipe2 -> 0");
+    u_get(T57_FDS_OFF, pfds, 8u);
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SHUTDOWN, pfds[0],
+                   0ull, 0ull, 1u, 0u, 0u, 0u, 0u, 0u, 0x5754ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENOTSOCK),
+         "T57 F: SHUTDOWN 管道 -> -ENOTSOCK");
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SHUTDOWN, pfds[0],
+                   0ull, 0ull, 3u, 0u, 0u, 0u, 0u, 0u, 0x5755ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENOTSOCK),
+         "T57 F: SHUTDOWN 管道 + how=3 -> -ENOTSOCK（种类先于 how）");
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SHUTDOWN, ffd,
+                   0ull, 0ull, 1u, 0u, 0u, 0u, 0u, 0u, 0x5756ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENOTSOCK),
+         "T57 F: SHUTDOWN 普通文件 -> -ENOTSOCK");
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SHUTDOWN, sp[0],
+                   1ull, 0ull, 1u, 0u, 0u, 0u, 0u, 0u, 0x5757ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T57 F: SHUTDOWN off=1 -> -EINVAL");
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SHUTDOWN, sp[0],
+                   0ull, 1ull, 1u, 0u, 0u, 0u, 0u, 0u, 0x5758ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T57 F: SHUTDOWN addr=1 -> -EINVAL");
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SHUTDOWN, sp[0],
+                   0ull, 0ull, 1u, 0u, 0u, 1u, 0u, 0u, 0x5759ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T57 F: SHUTDOWN buf_index=1 -> -EINVAL");
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SHUTDOWN, sp[0],
+                   0ull, 0ull, 1u, 0u, 0u, 0u, 0u, 1u, 0x575Aull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T57 F: SHUTDOWN ioprio=1 -> -EINVAL");
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SHUTDOWN, sp[0],
+                   0ull, 0ull, 1u, 0u, 0u, 0u, 1u, 0u, 0x575Bull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T57 F: SHUTDOWN splice_fd_in=1 -> -EINVAL");
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SHUTDOWN, 5,
+                   0ull, 0ull, 1u, 0u, T57_FIXED_FILE, 0u, 0u, 0u,
+                   0x575Cull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T57 F: SHUTDOWN IOSQE_FIXED_FILE 未注册槽 -> -EBADF");
+
+    /* ================= G. SHUTDOWN 固定文件槽 ================= */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T57_FDS_OFF));
+    ck_ret(c, 0, "T57 G: socketpair -> 0");
+    u_get(T57_FDS_OFF, sp, 8u);
+    u_put32(T52_FDS_OFF, (uint32)sp[0]);
+    t52_reg_ck(c, fd, 2u, u_ptr(T52_FDS_OFF), 1u, 0,
+               "T57 G: REGISTER_FILES socketpair 端 -> 0");
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SHUTDOWN, 0,
+                   0ull, 0ull, 1u, 0u, T57_FIXED_FILE, 0u, 0u, 0u,
+                   0x5761ull, &ud);
+    ck_u((unsigned long)r, 0u, "T57 G: SHUTDOWN 固定槽 0 -> 0");
+    (void)call(c, T_NR_READ, (unsigned long)sp[1], u_ptr(T57_BUF_OFF), 8UL, 0UL);
+    ck_ret(c, 0, "T57 G: 固定槽 SHUT_WR 后对端读 EOF(0)");
+    r = t57_one_ex(c, fd, sq_va, cq_va, sqe_va, T57_OP_SHUTDOWN, 3,
+                   0ull, 0ull, 1u, 0u, T57_FIXED_FILE, 0u, 0u, 0u,
+                   0x5762ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T57 G: SHUTDOWN 固定槽 3 越界 -> -EBADF");
+
+    /* ================= H. REGISTER_PROBE ================= */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    memset(&g_user[T52_PROBE_OFF], 0, 1024u);
+    t52_reg_ck(c, fd, 8u, u_ptr(T52_PROBE_OFF), 64u, 0,
+               "T57 H: REGISTER_PROBE nr=64 -> 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (8u * 8u) + 2u], 1u,
+         "T57 H: probe op8(SYNC_FILE_RANGE) supported=1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (34u * 8u) + 2u], 1u,
+         "T57 H: probe op34(SHUTDOWN) supported=1");
+    for(i = 0u; i < 64u; i++)
+    {
+        uint32 keep = 0u;
+
+        if((i == 0u) || (i == 1u) || (i == 2u) || (i == 3u) ||
+           (i == 4u) || (i == 5u) || (i == 8u) || (i == 17u) ||
+           (i == 18u) || (i == 19u) || (i == 21u) || (i == 22u) ||
+           (i == 23u) || (i == 24u) || (i == 25u) || (i == 28u) ||
+           (i == 34u) || (i == 35u) || (i == 36u) || (i == 37u) ||
+           (i == 38u) || (i == 39u) || (i == 41u) || (i == 42u) ||
+           (i == 43u) || (i == 44u))
+        {
+            keep = 1u;
+        }
+        ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
+             (unsigned long)keep, "T57 H: probe 支持位 26 个为 1、其余为 0");
+    }
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
+         "T57 H: probe op6(POLL_ADD) 仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (11u * 8u) + 2u], 0u,
+         "T57 H: probe op11(TIMEOUT) 仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (30u * 8u) + 2u], 0u,
+         "T57 H: probe op30(SPLICE) 仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (33u * 8u) + 2u], 0u,
+         "T57 H: probe op33(TEE) 仍为 0");
 
     fresh(c);
 }
@@ -41321,6 +41690,7 @@ int main(void)
     t_t54(&c);
     t_t55(&c);
     t_t56(&c);
+    t_t57(&c);
     t_t27(&c);
     t_t28(&c);
     t_t29(&c);
