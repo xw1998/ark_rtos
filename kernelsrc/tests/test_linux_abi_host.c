@@ -29843,12 +29843,13 @@ static void t_t55(t_ctx *c)
            (i == 4u) || (i == 5u) || (i == 17u) || (i == 18u) ||
            (i == 19u) || (i == 21u) || (i == 22u) || (i == 23u) ||
            (i == 24u) || (i == 25u) || (i == 28u) || (i == 35u) ||
-           (i == 36u) || (i == 37u) || (i == 38u) || (i == 39u))
+           (i == 36u) || (i == 37u) || (i == 38u) || (i == 39u) ||
+           (i == 41u) || (i == 42u) || (i == 43u) || (i == 44u))
         {
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T55 H: probe 支持位 20 个为 1、其余为 0");
+             (unsigned long)keep, "T55 H: probe 支持位 24 个为 1、其余为 0");
     }
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
          "T55 H: probe op6(POLL_ADD) 仍为 0");
@@ -29856,6 +29857,473 @@ static void t_t55(t_ctx *c)
          "T55 H: probe op11(TIMEOUT) 仍为 0");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (20u * 8u) + 2u], 0u,
          "T55 H: probe op20 仍为 0");
+
+    fresh(c);
+}
+
+#endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
+
+#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+/* ============================================ T56：io_uring 同步 opcode 扩展
+ * FSETXATTR(41) / SETXATTR(42) / FGETXATTR(43) / GETXATTR(44)。判据见
+ * docs/Linux二进制100%兼容-T56-io_uring同步opcode-FSETXATTR-SETXATTR-FGETXATTR-GETXATTR-选型与判据.md §2。 */
+#define T56_OP_FSETXATTR        (41u)
+#define T56_OP_SETXATTR         (42u)
+#define T56_OP_FGETXATTR        (43u)
+#define T56_OP_GETXATTR         (44u)
+#define T56_FIXED_FILE          (0x1u)
+#define T56_PATH_OFF            (0x370000u)
+#define T56_NAME_OFF            (0x371000u)
+#define T56_VAL_OFF             (0x372000u)
+#define T56_BUF_OFF             (0x373000u)
+#define T56_BADNAME_OFF         (0x374000u)
+#define T56_PATH2_OFF           (0x375000u)
+#define T56_XATTR_CREATE        (1u)
+#define T56_XATTR_REPLACE       (2u)
+
+static uint32 t56_one_ex(t_ctx *c, int fd, unsigned long sq_va,
+                         unsigned long cq_va, unsigned long sqe_va,
+                         uint8 opcode, int32 f, unsigned long long addr2,
+                         unsigned long long addr, uint32 len,
+                         unsigned long long addr3, uint32 f28,
+                         uint8 flags, uint16 bindex, uint32 findex,
+                         unsigned long long ud, unsigned long long *p_ud)
+{
+    uint32 pos  = t19_sq_head(sq_va);
+    uint32 ct   = t19_cq_drain(cq_va);
+    uint32 base = T19_GI(sqe_va);
+
+    t52_sqe_ex(sqe_va, 0u, opcode, f, addr2, addr, len, ud, flags, bindex);
+    u_put32(base + 28u, f28);
+    u_put32(base + 44u, findex);
+    u_put64(base + 48u, addr3);
+    t19_sq_arr(sq_va, 7u, pos, 0u);
+    t19_sq_tail(sq_va, pos + 1u);
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)fd, 1UL, 0UL, 0UL, 0UL);
+    if(p_ud != 0)
+    {
+        *p_ud = t19_cqe_ud(cq_va, ct & 15u);
+    }
+    return t19_cqe_res(cq_va, ct & 15u);
+}
+
+static void t_t56(t_ctx *c)
+{
+    unsigned long sq_va;
+    unsigned long cq_va;
+    unsigned long sqe_va;
+    unsigned long long ud;
+    uint32 r;
+    uint32 i;
+    int fd;
+    int ffd;
+    int mfd;
+
+    /* ================= A. SETXATTR(42)/GETXATTR(44) 路径族往返 ================= */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    u_put_str(T56_PATH_OFF, "/t56.txt");
+    u_put_str(T56_NAME_OFF, "user.t56");
+    u_put_str(T56_VAL_OFF, "hello");
+    memset(&g_user[T56_BUF_OFF], 0, 32u);
+
+    ud = 0ull;
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_SETXATTR,
+                   999, u_ptr(T56_VAL_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   u_ptr(T56_PATH_OFF), 0u, 0u, 0u, 0u, 0x5601ull, &ud);
+    ck_u((unsigned long)r, 0u, "T56 A: SETXATTR 合法（fd 忽略）-> 0");
+    ck(ud == 0x5601ull, "T56 A: SETXATTR CQE.user_data 回显");
+
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_GETXATTR,
+                   999, u_ptr(T56_BUF_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   u_ptr(T56_PATH_OFF), 0u, 0u, 0u, 0u, 0x5602ull, &ud);
+    ck_u((unsigned long)r, 5u, "T56 A: GETXATTR -> 5");
+    ck(ud == 0x5602ull, "T56 A: GETXATTR CQE.user_data 回显");
+    ck_u((unsigned long)u_get32(T56_BUF_OFF), 0x6C6C6568u,
+         "T56 A: GETXATTR 内容 hell");
+
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_GETXATTR,
+                   0, 0ull, u_ptr(T56_NAME_OFF), 0u,
+                   u_ptr(T56_PATH_OFF), 0u, 0u, 0u, 0u, 0x5603ull, &ud);
+    ck_u((unsigned long)r, 5u, "T56 A: GETXATTR size=0/nullbuf 回 vlen 5");
+
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_GETXATTR,
+                   0, u_ptr(T56_BUF_OFF), u_ptr(T56_NAME_OFF), 3u,
+                   u_ptr(T56_PATH_OFF), 0u, 0u, 0u, 0u, 0x5604ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ERANGE),
+         "T56 A: GETXATTR 缓冲不足 -> -ERANGE");
+
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_GETXATTR,
+                   0, 0ull, u_ptr(T56_NAME_OFF), 5u,
+                   u_ptr(T56_PATH_OFF), 0u, 0u, 0u, 0u, 0x5605ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T56 A: GETXATTR vlen>0 且 buf=0 -> -EFAULT");
+
+    u_put_str(T56_BADNAME_OFF, "user.nope");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_GETXATTR,
+                   0, u_ptr(T56_BUF_OFF), u_ptr(T56_BADNAME_OFF), 5u,
+                   u_ptr(T56_PATH_OFF), 0u, 0u, 0u, 0u, 0x5606ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENODATA),
+         "T56 A: GETXATTR 缺失 attr -> -ENODATA");
+
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_GETXATTR,
+                   0, 0ull, u_ptr(T56_BADNAME_OFF), 0u,
+                   u_ptr(T56_PATH_OFF), 0u, 0u, 0u, 0u, 0x5607ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENODATA),
+         "T56 A: GETXATTR 缺失 + buf=0 仍 -ENODATA（先查存在）");
+
+    /* flags 非 0：先于 name/path/fd */
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_GETXATTR,
+                   0, u_ptr(T56_BUF_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   u_ptr(T56_PATH_OFF), 1u, 0u, 0u, 0u, 0x5608ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T56 A: GETXATTR flags=1 -> -EINVAL");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_GETXATTR,
+                   0, u_ptr(T56_BUF_OFF), 0ull, 5u,
+                   u_ptr(T56_PATH_OFF), 1u, 0u, 0u, 0u, 0x5609ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T56 A: GETXATTR flags=1 + name=NULL 仍 -EINVAL（flags 最先）");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_GETXATTR,
+                   999, u_ptr(T56_BUF_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   0ull, 1u, 0u, 0u, 0u, 0x560Aull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T56 A: GETXATTR flags=1 + path=NULL 仍 -EINVAL");
+
+    /* name/path 错误 */
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_GETXATTR,
+                   0, u_ptr(T56_BUF_OFF), 0ull, 5u,
+                   u_ptr(T56_PATH_OFF), 0u, 0u, 0u, 0u, 0x560Bull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T56 A: GETXATTR name=NULL -> -EFAULT");
+    u_put_str(T56_BADNAME_OFF, "");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_GETXATTR,
+                   0, u_ptr(T56_BUF_OFF), u_ptr(T56_BADNAME_OFF), 5u,
+                   u_ptr(T56_PATH_OFF), 0u, 0u, 0u, 0u, 0x560Cull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T56 A: GETXATTR 空 name -> -EINVAL（T4 口径）");
+    for(i = 0u; i < 40u; i++) { g_user[T56_BADNAME_OFF + i] = (uint8)0x41u; }
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_GETXATTR,
+                   0, u_ptr(T56_BUF_OFF), u_ptr(T56_BADNAME_OFF), 5u,
+                   u_ptr(T56_PATH_OFF), 0u, 0u, 0u, 0u, 0x560Dull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENAMETOOLONG),
+         "T56 A: GETXATTR name 超 31 字节无 NUL -> -ENAMETOOLONG");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_GETXATTR,
+                   0, u_ptr(T56_BUF_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   0ull, 0u, 0u, 0u, 0u, 0x560Eull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T56 A: GETXATTR path=NULL -> -EFAULT");
+    u_put_str(T56_PATH2_OFF, "");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_GETXATTR,
+                   0, u_ptr(T56_BUF_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   u_ptr(T56_PATH2_OFF), 0u, 0u, 0u, 0u, 0x560Full, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENOENT),
+         "T56 A: GETXATTR 空 path -> -ENOENT（路径先解析）");
+
+    /* ================= B. SETXATTR(42) 参数与 flags ================= */
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_SETXATTR,
+                   0, u_ptr(T56_VAL_OFF), 0ull, 5u,
+                   u_ptr(T56_PATH_OFF), 0x80000000u, 0u, 0u, 0u, 0x5621ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T56 B: SETXATTR 未知 flags + name=NULL -> -EINVAL（flags 最先）");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_SETXATTR,
+                   0, u_ptr(T56_VAL_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   u_ptr(T56_PATH_OFF), 0x80000000u, 0u, 0u, 0u, 0x5622ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T56 B: SETXATTR 未知 flags 0x80000000 -> -EINVAL");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_SETXATTR,
+                   0, u_ptr(T56_VAL_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   u_ptr(T56_PATH_OFF),
+                   (uint32)(T56_XATTR_CREATE | T56_XATTR_REPLACE),
+                   0u, 0u, 0u, 0x5623ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T56 B: SETXATTR CREATE|REPLACE -> -EINVAL（T4 口径）");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_SETXATTR,
+                   0, u_ptr(T56_VAL_OFF), u_ptr(T56_NAME_OFF), 65u,
+                   u_ptr(T56_PATH_OFF), 0u, 0u, 0u, 0u, 0x5624ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_E2BIG),
+         "T56 B: SETXATTR len=65 -> -E2BIG");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_SETXATTR,
+                   0, 0ull, u_ptr(T56_NAME_OFF), 5u,
+                   u_ptr(T56_PATH_OFF), 0u, 0u, 0u, 0u, 0x5625ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T56 B: SETXATTR len=5 且值指针 0 -> -EFAULT");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_SETXATTR,
+                   0, u_ptr(T56_VAL_OFF), 0ull, 5u,
+                   u_ptr(T56_PATH_OFF), 0u, 0u, 0u, 0u, 0x5626ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T56 B: SETXATTR name=NULL -> -EFAULT");
+    u_put_str(T56_BADNAME_OFF, "");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_SETXATTR,
+                   0, u_ptr(T56_VAL_OFF), u_ptr(T56_BADNAME_OFF), 5u,
+                   u_ptr(T56_PATH_OFF), 0u, 0u, 0u, 0u, 0x5627ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T56 B: SETXATTR 空 name -> -EINVAL（T4 口径）");
+    for(i = 0u; i < 40u; i++) { g_user[T56_BADNAME_OFF + i] = (uint8)0x41u; }
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_SETXATTR,
+                   0, u_ptr(T56_VAL_OFF), u_ptr(T56_BADNAME_OFF), 5u,
+                   u_ptr(T56_PATH_OFF), 0u, 0u, 0u, 0u, 0x5628ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENAMETOOLONG),
+         "T56 B: SETXATTR name 超 31 字节 -> -ENAMETOOLONG");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_SETXATTR,
+                   0, u_ptr(T56_VAL_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   0ull, 0u, 0u, 0u, 0u, 0x5629ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T56 B: SETXATTR path=NULL -> -EFAULT");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_SETXATTR,
+                   0, u_ptr(T56_VAL_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   u_ptr(T56_PATH2_OFF), 0u, 0u, 0u, 0u, 0x562Aull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENOENT),
+         "T56 B: SETXATTR 空 path -> -ENOENT");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_SETXATTR,
+                   0, u_ptr(T56_VAL_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   u_ptr(T56_PATH_OFF), T56_XATTR_CREATE, 0u, 0u, 0u, 0x562Bull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EEXIST),
+         "T56 B: SETXATTR CREATE 已存在 -> -EEXIST");
+    u_put_str(T56_BADNAME_OFF, "user.abs");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_SETXATTR,
+                   0, u_ptr(T56_VAL_OFF), u_ptr(T56_BADNAME_OFF), 5u,
+                   u_ptr(T56_PATH_OFF), T56_XATTR_REPLACE, 0u, 0u, 0u, 0x562Cull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENODATA),
+         "T56 B: SETXATTR REPLACE 不存在 -> -ENODATA");
+
+    /* 复写覆盖：再读为新值 */
+    u_put_str(T56_VAL_OFF, "world");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_SETXATTR,
+                   0, u_ptr(T56_VAL_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   u_ptr(T56_PATH_OFF), 0u, 0u, 0u, 0u, 0x562Dull, &ud);
+    ck_u((unsigned long)r, 0u, "T56 B: SETXATTR 复写已有键 -> 0");
+    memset(&g_user[T56_BUF_OFF], 0, 16u);
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_GETXATTR,
+                   0, u_ptr(T56_BUF_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   u_ptr(T56_PATH_OFF), 0u, 0u, 0u, 0u, 0x562Eull, &ud);
+    ck_u((unsigned long)r, 5u, "T56 B: 复写后 GETXATTR -> 5");
+    ck_u((unsigned long)u_get32(T56_BUF_OFF), 0x6C726F77u,
+         "T56 B: 复写后内容 = worl");
+
+    /* ================= C. path 版 fixed / buf_index / file_index ================= */
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_SETXATTR,
+                   0, u_ptr(T56_VAL_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   u_ptr(T56_PATH_OFF), 0u, T56_FIXED_FILE, 0u, 0u, 0x5631ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T56 C: SETXATTR IOSQE_FIXED_FILE -> -EBADF");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_GETXATTR,
+                   0, u_ptr(T56_BUF_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   u_ptr(T56_PATH_OFF), 1u, T56_FIXED_FILE, 0u, 0u, 0x5632ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T56 C: GETXATTR fixed+flags=1 -> -EBADF（fixed 先于 flags）");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_SETXATTR,
+                   0, u_ptr(T56_VAL_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   u_ptr(T56_PATH_OFF),
+                   (uint32)(T56_XATTR_CREATE | T56_XATTR_REPLACE),
+                   T56_FIXED_FILE, 0u, 0u, 0x5633ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T56 C: SETXATTR fixed+flags=3 -> -EBADF");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_SETXATTR,
+                   0, u_ptr(T56_VAL_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   u_ptr(T56_PATH_OFF), 0u, 0u, 1u, 0u, 0x5634ull, &ud);
+    ck_u((unsigned long)r, 0u, "T56 C: SETXATTR buf_index=1 忽略 -> 0");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_GETXATTR,
+                   0, u_ptr(T56_BUF_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   u_ptr(T56_PATH_OFF), 0u, 0u, 1u, 0u, 0x5635ull, &ud);
+    ck_u((unsigned long)r, 5u, "T56 C: GETXATTR buf_index=1 忽略 -> 5");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_GETXATTR,
+                   0, u_ptr(T56_BUF_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   u_ptr(T56_PATH_OFF), 0u, 0u, 0u, 3u, 0x5636ull, &ud);
+    ck_u((unsigned long)r, 5u, "T56 C: GETXATTR file_index=3 忽略 -> 5");
+
+    /* ================= D. FSETXATTR(41)/FGETXATTR(43) fd 版 ================= */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 64u;
+    g_stat_mode = 0u;
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    u_put_str(T56_PATH_OFF, "/t56f.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T56_PATH_OFF), 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T56 D: open 文件 -> fd");
+    ffd = (int)(int32)c->ret;
+
+    u_put_str(T56_NAME_OFF, "user.f");
+    u_put_str(T56_VAL_OFF, "hello");
+    memset(&g_user[T56_BUF_OFF], 0, 16u);
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_FSETXATTR,
+                   ffd, u_ptr(T56_VAL_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   0ull, 0u, 0u, 0u, 0u, 0x5641ull, &ud);
+    ck_u((unsigned long)r, 0u, "T56 D: FSETXATTR 真实 fd -> 0");
+    ck(ud == 0x5641ull, "T56 D: FSETXATTR CQE.user_data 回显");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_FGETXATTR,
+                   ffd, u_ptr(T56_BUF_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   0ull, 0u, 0u, 0u, 3u, 0x5642ull, &ud);
+    ck_u((unsigned long)r, 5u, "T56 D: FGETXATTR 真实 fd（file_index=3 忽略）-> 5");
+    ck_u((unsigned long)u_get32(T56_BUF_OFF), 0x6C6C6568u,
+         "T56 D: FGETXATTR 内容 hell");
+
+    /* prep 先于 fd 解析 */
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_FGETXATTR,
+                   999, u_ptr(T56_BUF_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   0ull, 1u, 0u, 0u, 0u, 0x5643ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T56 D: FGETXATTR badfd+flags=1 -> -EINVAL（prep 先于 fd）");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_FGETXATTR,
+                   999, u_ptr(T56_BUF_OFF), 0ull, 5u,
+                   0ull, 0u, 0u, 0u, 0u, 0x5644ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T56 D: FGETXATTR badfd+name=NULL -> -EFAULT");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_FSETXATTR,
+                   999, u_ptr(T56_VAL_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   0ull, 0x80000000u, 0u, 0u, 0u, 0x5645ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T56 D: FSETXATTR badfd+未知 flags -> -EINVAL");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_FSETXATTR,
+                   999, u_ptr(T56_VAL_OFF), 0ull, 5u,
+                   0ull, 0u, 0u, 0u, 0u, 0x5646ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T56 D: FSETXATTR badfd+name=NULL -> -EFAULT");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_FSETXATTR,
+                   999, u_ptr(T56_VAL_OFF), u_ptr(T56_NAME_OFF), 65u,
+                   0ull, 0u, 0u, 0u, 0u, 0x5647ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_E2BIG),
+         "T56 D: FSETXATTR badfd+len=65 -> -E2BIG（prep 先于 fd）");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_FSETXATTR,
+                   999, 0ull, u_ptr(T56_NAME_OFF), 5u,
+                   0ull, 0u, 0u, 0u, 0u, 0x5648ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T56 D: FSETXATTR badfd+值指针 0 -> -EFAULT");
+
+    /* fd/fixed 解析 */
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_FGETXATTR,
+                   999, u_ptr(T56_BUF_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   0ull, 0u, 0u, 0u, 0u, 0x5649ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T56 D: FGETXATTR 坏 fd -> -EBADF");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_FSETXATTR,
+                   999, u_ptr(T56_VAL_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   0ull, 0u, 0u, 0u, 0u, 0x564Aull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T56 D: FSETXATTR 坏 fd -> -EBADF");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_FGETXATTR,
+                   0, u_ptr(T56_BUF_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   0ull, 0u, T56_FIXED_FILE, 0u, 0u, 0x564Bull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T56 D: FGETXATTR FIXED 未注册槽 -> -EBADF");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_FSETXATTR,
+                   0, u_ptr(T56_VAL_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   0ull, 0u, T56_FIXED_FILE, 0u, 0u, 0x564Cull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T56 D: FSETXATTR FIXED 未注册槽 -> -EBADF");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_FSETXATTR,
+                   0, u_ptr(T56_VAL_OFF), 0ull, 5u,
+                   0ull, 0u, T56_FIXED_FILE, 0u, 0u, 0x564Dull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T56 D: FSETXATTR FIXED+name=NULL -> -EFAULT（prep 先于 fixed）");
+
+    /* buf_index 忽略；空/超长 name；缺失键；CREATE/REPLACE */
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_FSETXATTR,
+                   ffd, u_ptr(T56_VAL_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   0ull, 0u, 0u, 1u, 0u, 0x564Eull, &ud);
+    ck_u((unsigned long)r, 0u, "T56 D: FSETXATTR buf_index=1 忽略 -> 0");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_FGETXATTR,
+                   ffd, u_ptr(T56_BUF_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   0ull, 0u, 0u, 1u, 0u, 0x564Full, &ud);
+    ck_u((unsigned long)r, 5u, "T56 D: FGETXATTR buf_index=1 忽略 -> 5");
+    u_put_str(T56_BADNAME_OFF, "");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_FSETXATTR,
+                   ffd, u_ptr(T56_VAL_OFF), u_ptr(T56_BADNAME_OFF), 5u,
+                   0ull, 0u, 0u, 0u, 0u, 0x5650ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T56 D: FSETXATTR 空 name -> -EINVAL");
+    for(i = 0u; i < 40u; i++) { g_user[T56_BADNAME_OFF + i] = (uint8)0x41u; }
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_FSETXATTR,
+                   ffd, u_ptr(T56_VAL_OFF), u_ptr(T56_BADNAME_OFF), 5u,
+                   0ull, 0u, 0u, 0u, 0u, 0x5651ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENAMETOOLONG),
+         "T56 D: FSETXATTR name 超 31 字节 -> -ENAMETOOLONG");
+    u_put_str(T56_BADNAME_OFF, "user.nope");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_FGETXATTR,
+                   ffd, u_ptr(T56_BUF_OFF), u_ptr(T56_BADNAME_OFF), 5u,
+                   0ull, 0u, 0u, 0u, 0u, 0x5652ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENODATA),
+         "T56 D: FGETXATTR 缺失 attr -> -ENODATA");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_FSETXATTR,
+                   ffd, u_ptr(T56_VAL_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   0ull, T56_XATTR_CREATE, 0u, 0u, 0u, 0x5653ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EEXIST),
+         "T56 D: FSETXATTR CREATE 已存在 -> -EEXIST");
+    u_put_str(T56_BADNAME_OFF, "user.abs");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_FSETXATTR,
+                   ffd, u_ptr(T56_VAL_OFF), u_ptr(T56_BADNAME_OFF), 5u,
+                   0ull, T56_XATTR_REPLACE, 0u, 0u, 0u, 0x5654ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENODATA),
+         "T56 D: FSETXATTR REPLACE 不存在 -> -ENODATA");
+
+    /* ================= E. fd 版固定文件表槽 ================= */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 64u;
+    g_stat_mode = 0u;
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    u_put_str(T56_PATH_OFF, "/t56x.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T56_PATH_OFF), 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T56 E: open 文件 -> fd");
+    ffd = (int)(int32)c->ret;
+    u_put32(T52_FDS_OFF, (uint32)ffd);
+    t52_reg_ck(c, fd, 2u, u_ptr(T52_FDS_OFF), 1u, 0,
+               "T56 E: REGISTER_FILES 1 个 -> 0");
+    u_put_str(T56_NAME_OFF, "user.fx");
+    u_put_str(T56_VAL_OFF, "hello");
+    memset(&g_user[T56_BUF_OFF], 0, 16u);
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_FSETXATTR,
+                   0, u_ptr(T56_VAL_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   0ull, 0u, T56_FIXED_FILE, 0u, 0u, 0x5661ull, &ud);
+    ck_u((unsigned long)r, 0u, "T56 E: FSETXATTR 固定槽 0 -> 0");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_FGETXATTR,
+                   0, u_ptr(T56_BUF_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   0ull, 0u, T56_FIXED_FILE, 0u, 0u, 0x5662ull, &ud);
+    ck_u((unsigned long)r, 5u, "T56 E: FGETXATTR 固定槽 0 -> 5");
+    ck_u((unsigned long)u_get32(T56_BUF_OFF), 0x6C6C6568u,
+         "T56 E: FGETXATTR 固定槽读回 hell");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_FGETXATTR,
+                   5, u_ptr(T56_BUF_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   0ull, 0u, T56_FIXED_FILE, 0u, 0u, 0x5663ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T56 E: FGETXATTR 固定槽 5 越界 -> -EBADF");
+
+    /* ================= F. 非文件对象 fd 版 ================= */
+    mfd = t52_new_memfd(c, "t56mf");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_FSETXATTR,
+                   mfd, u_ptr(T56_VAL_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   0ull, 0u, 0u, 0u, 0u, 0x5671ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EOPNOTSUPP),
+         "T56 F: FSETXATTR(memfd) -> -EOPNOTSUPP");
+    r = t56_one_ex(c, fd, sq_va, cq_va, sqe_va, T56_OP_FGETXATTR,
+                   mfd, u_ptr(T56_BUF_OFF), u_ptr(T56_NAME_OFF), 5u,
+                   0ull, 0u, 0u, 0u, 0u, 0x5672ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EOPNOTSUPP),
+         "T56 F: FGETXATTR(memfd) -> -EOPNOTSUPP");
+
+    /* ================= G. REGISTER_PROBE ================= */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    memset(&g_user[T52_PROBE_OFF], 0, 1024u);
+    t52_reg_ck(c, fd, 8u, u_ptr(T52_PROBE_OFF), 64u, 0,
+               "T56 G: REGISTER_PROBE nr=64 -> 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (41u * 8u) + 2u], 1u,
+         "T56 G: probe op41(FSETXATTR) supported=1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (42u * 8u) + 2u], 1u,
+         "T56 G: probe op42(SETXATTR) supported=1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (43u * 8u) + 2u], 1u,
+         "T56 G: probe op43(FGETXATTR) supported=1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (44u * 8u) + 2u], 1u,
+         "T56 G: probe op44(GETXATTR) supported=1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
+         "T56 G: probe op6(POLL_ADD) 仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (11u * 8u) + 2u], 0u,
+         "T56 G: probe op11(TIMEOUT) 仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (20u * 8u) + 2u], 0u,
+         "T56 G: probe op20 仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (40u * 8u) + 2u], 0u,
+         "T56 G: probe op40 仍为 0");
 
     fresh(c);
 }
@@ -40852,6 +41320,7 @@ int main(void)
     t_t53(&c);
     t_t54(&c);
     t_t55(&c);
+    t_t56(&c);
     t_t27(&c);
     t_t28(&c);
     t_t29(&c);

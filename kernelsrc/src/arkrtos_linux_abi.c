@@ -2598,6 +2598,10 @@ static lx_xattr_t s_xattr[LX_XATTR_MAX];
 #define LX_URING_OP_MKDIRAT         (37u)
 #define LX_URING_OP_SYMLINKAT       (38u)
 #define LX_URING_OP_LINKAT          (39u)
+#define LX_URING_OP_FSETXATTR       (41u)
+#define LX_URING_OP_SETXATTR        (42u)
+#define LX_URING_OP_FGETXATTR       (43u)
+#define LX_URING_OP_GETXATTR        (44u)
 
 typedef struct
 {
@@ -26652,7 +26656,67 @@ static const lx_fd_t *lx_uring_pick_file(int32 oi, uint8 is_fixed, int32 fd)
     return &s_fd[idx];
 }
 
-/* probe：已实现的 opcode 位（0/1/2/3/4/5/17/18/19/21/22/23/24/25/28/35/36/37/38/39）。 */
+/* T56：io_uring xattr 四 opcode 的公共参数门面 —— 名字拷贝保持 T4 口径
+ * （空名 -EINVAL、无 NUL -ENAMETOOLONG、坏指针 -EFAULT）；path 版按
+ * AT_FDCWD 归一；fd 版经固定文件表/普通 fd 解析，只认物化文件与目录
+ * （同 T4 lx_xattr_fdpathof，其余对象 -EOPNOTSUPP）。 */
+static int32 lx_uring_xattr_name(unsigned long uname, char *name)
+{
+    int32 rc = lx_copy_user_str(uname, name, (uint32)LX_XATTR_NAME_MAX);
+
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(name[0] == 0)
+    {
+        return -LX_EINVAL;
+    }
+    return 0;
+}
+
+static int32 lx_uring_xattr_path(unsigned long upath, char *path)
+{
+    int32 rc = lx_copy_user_str(upath, path, (uint32)LX_PATH_MAX);
+
+    if(rc != 0)
+    {
+        return rc;
+    }
+    return lx_dirfd_check((int32)LX_AT_FDCWD, path, (uint32)LX_PATH_MAX);
+}
+
+static int32 lx_uring_xattr_fdpath(int32 oi, uint8 is_fixed, int32 fd,
+                                   char *path)
+{
+    const lx_fd_t *f = lx_uring_pick_file(oi, is_fixed, fd);
+
+    if(f == 0)
+    {
+        return -LX_EBADF;
+    }
+    if((f->kind != LX_FD_FILE) && (f->kind != LX_FD_DIR))
+    {
+        return -LX_EOPNOTSUPP;
+    }
+    lx_copy_str(path, (uint32)LX_PATH_MAX, f->path);
+    return 0;
+}
+
+/* T56：io_uring 版 GET 的 size==0 语义 —— Linux 只回属性长度而不拷贝，
+ * 缺失仍先 -ENODATA（T4 syscall 的 getxattr 保持既有 -ERANGE 口径不变）。 */
+static int32 lx_xattr_get_size0(const char *path, const char *name)
+{
+    lx_xattr_t *p_a = lx_xattr_find(path, name);
+
+    if(p_a == 0)
+    {
+        return -LX_ENODATA;
+    }
+    return (int32)p_a->vlen;
+}
+
+/* probe：已实现的 opcode 位（0/1/2/3/4/5/17/18/19/21/22/23/24/25/28/35/36/37/38/39/41/42/43/44）。 */
 static uint8 lx_uring_op_supported(uint32 op)
 {
     switch(op)
@@ -26677,6 +26741,10 @@ static uint8 lx_uring_op_supported(uint32 op)
     case LX_URING_OP_MKDIRAT:
     case LX_URING_OP_SYMLINKAT:
     case LX_URING_OP_LINKAT:
+    case LX_URING_OP_FSETXATTR:
+    case LX_URING_OP_SETXATTR:
+    case LX_URING_OP_FGETXATTR:
+    case LX_URING_OP_GETXATTR:
         return 1u;
     default:
         return 0u;
@@ -26693,6 +26761,8 @@ static int32 lx_uring_exec(int32 oi, const uint8 *sqe)
     lx_u64 addr = lx_uring_le64(sqe + 16);
     uint32 len = lx_uring_le32(sqe + 24);
     uint32 bindex = ((uint32)sqe[40]) | (((uint32)sqe[41]) << 8);
+    uint32 f28 = (uint32)lx_uring_le32(sqe + 28);   /* T56：xattr_flags */
+    lx_u64 addr3 = lx_uring_le64(sqe + 48);         /* T56：path 版路径 */
     uint8  is_fixed;
     const lx_fd_t *f;
 
@@ -26975,6 +27045,116 @@ static int32 lx_uring_exec(int32 oi, const uint8 *sqe)
             return rc;
         }
         return lx_linkat_core(fd, opath, (int32)len, npath, lflags);
+    }
+    case LX_URING_OP_FSETXATTR:
+    case LX_URING_OP_FGETXATTR:
+    {
+        char  path[LX_PATH_MAX];
+        char  name[LX_XATTR_NAME_MAX];
+        int32 rc;
+
+        /* fd 版：prep（flags → name → size/值指针）先于 fd/fixed 解析。 */
+        if(opcode == LX_URING_OP_FGETXATTR)
+        {
+            if(f28 != 0u)
+            {
+                return -LX_EINVAL;
+            }
+        }
+        else
+        {
+            if((f28 & ~(uint32)(LX_XATTR_CREATE | LX_XATTR_REPLACE)) != 0u)
+            {
+                return -LX_EINVAL;
+            }
+        }
+        rc = lx_uring_xattr_name((unsigned long)addr, name);
+        if(rc != 0)
+        {
+            return rc;
+        }
+        if(opcode == LX_URING_OP_FSETXATTR)
+        {
+            if(len > (uint32)LX_XATTR_VAL_MAX)
+            {
+                return -LX_E2BIG;
+            }
+            if((len > 0u) && (off == 0ul))
+            {
+                return -LX_EFAULT;
+            }
+        }
+        rc = lx_uring_xattr_fdpath(oi, is_fixed, fd, path);
+        if(rc != 0)
+        {
+            return rc;
+        }
+        if(opcode == LX_URING_OP_FGETXATTR)
+        {
+            if(len == 0u)
+            {
+                return lx_xattr_get_size0(path, name);
+            }
+            return lx_xattr_get(path, name, (unsigned long)off, len);
+        }
+        return lx_xattr_set(path, name, (unsigned long)off, len, f28);
+    }
+    case LX_URING_OP_SETXATTR:
+    case LX_URING_OP_GETXATTR:
+    {
+        char  path[LX_PATH_MAX];
+        char  name[LX_XATTR_NAME_MAX];
+        int32 rc;
+
+        /* path 版：入口先拒绝固定文件（WSL 实测 fixed 先于 flags/name）。 */
+        if(is_fixed != 0u)
+        {
+            return -LX_EBADF;
+        }
+        if(opcode == LX_URING_OP_GETXATTR)
+        {
+            if(f28 != 0u)
+            {
+                return -LX_EINVAL;
+            }
+        }
+        else
+        {
+            if((f28 & ~(uint32)(LX_XATTR_CREATE | LX_XATTR_REPLACE)) != 0u)
+            {
+                return -LX_EINVAL;
+            }
+        }
+        rc = lx_uring_xattr_name((unsigned long)addr, name);
+        if(rc != 0)
+        {
+            return rc;
+        }
+        if(opcode == LX_URING_OP_SETXATTR)
+        {
+            if(len > (uint32)LX_XATTR_VAL_MAX)
+            {
+                return -LX_E2BIG;
+            }
+            if((len > 0u) && (off == 0ul))
+            {
+                return -LX_EFAULT;
+            }
+        }
+        rc = lx_uring_xattr_path((unsigned long)addr3, path);
+        if(rc != 0)
+        {
+            return rc;
+        }
+        if(opcode == LX_URING_OP_GETXATTR)
+        {
+            if(len == 0u)
+            {
+                return lx_xattr_get_size0(path, name);
+            }
+            return lx_xattr_get(path, name, (unsigned long)off, len);
+        }
+        return lx_xattr_set(path, name, (unsigned long)off, len, f28);
     }
     case LX_URING_OP_CLOSE:
     {
