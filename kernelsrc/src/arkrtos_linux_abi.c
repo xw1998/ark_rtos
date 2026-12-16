@@ -30189,6 +30189,94 @@ typedef struct
 } lx_aio_ctx_t;
 
 static lx_aio_ctx_t s_aio[LX_AIO_CTX_MAX];
+/* T50：io_getevents 阻塞等待的 per-task 登记。沿用 s_sleep / s_sel_armed 的
+ * 「登记 + 睡一个时间片 + 重放」范式：首次进入算截止时刻（相对时长只在第一
+ * 次换算），重放沿用首次的 deadline 与已取条数 got。 */
+typedef struct
+{
+    uint8             used;
+    uint8             inf;
+    int32             ci;
+    unsigned long long cookie;
+    uint32            deadline_ms;
+    uint32            got;
+} lx_aio_wait_t;
+
+static lx_aio_wait_t s_aio_wait[ARKRTOS_TASK_MAX_NUM];
+
+static void lx_aio_wait_forget(int32 me)
+{
+    if((me > 0) && (me <= (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        s_aio_wait[me - 1].used = 0u;
+    }
+}
+
+/* T50：io_getevents 的 timeout 解析（按 WSL 6.18 实测口径，不做 EINVAL 校验）：
+ *   ua == 0（NULL）→ 无限等待；
+ *   sec < 0 或 sec*1e9+nsec < 0 → 无限等待；
+ *   否则 ms = ceil(ns / 1e6)，截断到 0x7FFFFFFF；ms == 0 表示非阻塞。
+ * 拷贝失败返回 -EFAULT（坏指针先于 ctx/参数判定）。 */
+static int32 lx_aio_timeout_read(unsigned long ua, uint8 layout, uint8 *p_inf,
+                                 uint32 *p_ms)
+{
+    long long sec = 0;
+    long long nsec = 0;
+    long long base;
+    long long ns;
+    unsigned long long ums;
+    int32 rc;
+
+    *p_inf = 0u;
+    *p_ms  = 0u;
+    if(ua == 0ul)
+    {
+        *p_inf = 1u;
+        return 0;
+    }
+    rc = lx_tspec_read(ua, layout, &sec, &nsec);
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(sec < 0)
+    {
+        *p_inf = 1u;
+        return 0;
+    }
+    if(sec > 2147483LL)
+    {
+        *p_ms = 0x7FFFFFFFu;
+        return 0;
+    }
+    base = sec * 1000000000LL;
+    if(nsec >= 0)
+    {
+        if(nsec > (2147483647000000LL - base))
+        {
+            *p_ms = 0x7FFFFFFFu;
+            return 0;
+        }
+        ns = base + nsec;
+    }
+    else
+    {
+        if(nsec < -base)
+        {
+            *p_inf = 1u;
+            return 0;
+        }
+        ns = base + nsec;
+    }
+    ums = (((unsigned long long)ns) + 999999ull) / 1000000ull;
+    if(ums > 0x7FFFFFFFull)
+    {
+        ums = 0x7FFFFFFFull;
+    }
+    *p_ms = (uint32)ums;
+    return 0;
+}
+
 
 static unsigned long long lx_aio_ld64(const uint8 *p)
 {
@@ -31585,6 +31673,20 @@ static int32 lx_io_destroy(void *p_ctx)
         return -LX_EINVAL;
     }
     s_aio[ci].used = 0u;
+    /* T50：该上下文的等待登记一并作废（重放中的调用下次进入回 -EINVAL，
+     * 不复活旧 deadline）。 */
+    {
+        uint32 w;
+
+        for(w = 0u; w < (uint32)ARKRTOS_TASK_MAX_NUM; w++)
+        {
+            if((s_aio_wait[w].used != 0u) &&
+               (s_aio_wait[w].cookie == cookie))
+            {
+                s_aio_wait[w].used = 0u;
+            }
+        }
+    }
     return 0;
 }
 
@@ -31791,35 +31893,84 @@ static int32 lx_io_cancel(void *p_ctx)
 }
 
 /* io_getevents(ctx, min_nr, nr, events, timeout) / io_pgetevents(...+ usig)：
- * 取走已完成的 io_event。本层的事件在 submit 时就全部就绪，所以**从不阻塞**
- * ——timeout 与 usig 只做形状校验不做等待。可取的条数少于 min_nr 时如实
- * 返回实际条数（真内核会睡到够数或超时；本层没有「稍后才有」的事件，
- * 假装睡到超时就是假绿，见文档 §3.2）。 */
-static int32 lx_io_getevents(void *p_ctx)
+ * 取走已完成的 io_event。T50 起按 Linux 语义真实等待：先扫 pending、取走
+ * 可用事件；got < min_nr 且 timeout 允许等待时，首次进入记截止时刻、睡
+ * 100 ms 时间片返回 LX_RET_RETRY 交给端口重放；重放沿用首次 deadline 与
+ * 已取条数 got（事件到达即早醒，到期返回已取条数）。timeout 指针先于 ctx
+ * 与参数判定拷贝（坏指针 -EFAULT）；timeout==NULL 或负 ns 视为无限等待；
+ * {0,0} 非阻塞；min_nr==0 或 nr==0 不等。有未屏蔽待投递信号时无事件回
+ * -EINTR、已有事件先返回已取条数。没有重放能力的端口如实回 -EAGAIN
+ * （got>0 返回已取），不假装睡到超时。详见 T50 判据文档。 */
+static int32 lx_io_getevents(void *p_ctx, uint8 layout)
 {
     unsigned long long cookie = (unsigned long long)ARKRTOS_SVC_ARG(p_ctx, 0u);
     int32              min_nr = (int32)ARKRTOS_SVC_ARG(p_ctx, 1u);
     int32              nr     = (int32)ARKRTOS_SVC_ARG(p_ctx, 2u);
     unsigned long      uev    = ARKRTOS_SVC_ARG(p_ctx, 3u);
-    int32              ci     = lx_aio_find(cookie);
-    int32              got    = 0;
+    unsigned long      utmo   = ARKRTOS_SVC_ARG(p_ctx, 4u);
+    int32              me = (int32)arkrtos_current_task_id;
+    uint8              me_ok = ((me > 0) &&
+                               (me <= (int32)ARKRTOS_TASK_MAX_NUM)) ? 1u : 0u;
+    uint8              replay = 0u;
+    int32              ci = -1;
+    uint8              inf = 0u;
+    uint32             ms = 0u;
+    uint32             dl = 0u;
+    int32              got = 0;
+    int32              rc;
+    uint32             now;
+    uint32             rem;
+    uint32             crit;
 
-    if(ci < 0)
+    /* 重放判定：同任务同 cookie 的登记仍在且上下文有效。 */
+    if(me_ok != 0u)
     {
-        return -LX_EINVAL;
+        if(s_aio_wait[me - 1].used != 0u)
+        {
+            if(s_aio_wait[me - 1].cookie != cookie)
+            {
+                lx_aio_wait_forget(me);         /* 陈旧登记 */
+            }
+            else
+            {
+                replay = 1u;
+                ci = s_aio_wait[me - 1].ci;
+                if((ci < 0) || (ci >= (int32)LX_AIO_CTX_MAX) ||
+                   (s_aio[ci].used == 0u) || (s_aio[ci].cookie != cookie))
+                {
+                    lx_aio_wait_forget(me);
+                    return -LX_EINVAL;
+                }
+                inf = s_aio_wait[me - 1].inf;
+                dl  = s_aio_wait[me - 1].deadline_ms;
+                got = (int32)s_aio_wait[me - 1].got;
+            }
+        }
     }
-    if((min_nr < 0) || (nr < 0) || (min_nr > nr))
+
+    if(replay == 0u)
     {
-        return -LX_EINVAL;
+        rc = lx_aio_timeout_read(utmo, layout, &inf, &ms);
+        if(rc < 0)
+        {
+            lx_aio_wait_forget(me);
+            return rc;
+        }
+        ci = lx_aio_find(cookie);
+        if(ci < 0)
+        {
+            return -LX_EINVAL;
+        }
+        if((min_nr < 0) || (nr < 0) || (min_nr > nr))
+        {
+            return -LX_EINVAL;
+        }
+        if(nr == 0)
+        {
+            return 0;
+        }
     }
-    if(nr == 0)
-    {
-        return 0;
-    }
-    if(uev == 0u)
-    {
-        return -LX_EFAULT;
-    }
+
     lx_aio_pend_scan(&s_aio[ci]);
     while((got < nr) && (s_aio[ci].count > 0u))
     {
@@ -31828,15 +31979,68 @@ static int32 lx_io_getevents(void *p_ctx)
                    ((unsigned long)got * LX_IOEV_BYTES)),
                s_aio[ci].ring[s_aio[ci].head], LX_IOEV_BYTES) != 0)
         {
+            lx_aio_wait_forget(me);
             return (got > 0) ? got : -LX_EFAULT;
         }
         s_aio[ci].head = (s_aio[ci].head + 1u) % LX_AIO_RING_MAX;
         s_aio[ci].count--;
         got++;
     }
-    return got;
-}
 
+    if(got >= min_nr)
+    {
+        lx_aio_wait_forget(me);
+        return got;
+    }
+    if((replay == 0u) && (inf == 0u) && (ms == 0u))
+    {
+        lx_aio_wait_forget(me);
+        return got;                 /* timeout = {0,0}：非阻塞 */
+    }
+    now = arkrtos_kernel_get_time();
+    if((replay != 0u) && (inf == 0u) && ((int32)(now - dl) >= 0))
+    {
+        lx_aio_wait_forget(me);
+        return got;                 /* 到点：返回已有条数（可能 < nr） */
+    }
+    if(lx_sig_pending_unblocked() != 0u)
+    {
+        lx_aio_wait_forget(me);
+        return (got > 0) ? got : -LX_EINTR;
+    }
+    if(me_ok == 0u)
+    {
+        return got;                 /* 无任务身份：不阻塞 */
+    }
+    if(arkrtos_port_svc_restart(p_ctx) != 0)
+    {
+        lx_aio_wait_forget(me);
+        return (got > 0) ? got : -LX_EAGAIN;
+    }
+    if((replay == 0u) && (inf == 0u))
+    {
+        dl = now + ms;
+    }
+    rem = (uint32)LX_WAIT_SLICE_MS;
+    if((inf == 0u) && ((uint32)(dl - now) < rem))
+    {
+        rem = dl - now;
+        if(rem == 0u)
+        {
+            rem = 1u;
+        }
+    }
+    crit = ARKRTOS_ENTER_CRITICAL();
+    s_aio_wait[me - 1].used        = 1u;
+    s_aio_wait[me - 1].inf         = inf;
+    s_aio_wait[me - 1].ci          = ci;
+    s_aio_wait[me - 1].cookie      = cookie;
+    s_aio_wait[me - 1].deadline_ms = dl;
+    s_aio_wait[me - 1].got         = (uint32)got;
+    ARKRTOS_EXIT_CRITICAL(crit);
+    (void)arkrtos_task_block_in_critical(rem);
+    return LX_RET_RETRY;
+}
 
 /* ================================ T10：POSIX 消息队列 ================================
  * 8 个号：mq_open(180) mq_unlink(181) mq_timedsend(182) mq_timedreceive(183)
@@ -37168,13 +37372,13 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         rc = lx_io_cancel(p_svc_ctx);
         break;
     case LX_SYS_IO_GETEVENTS:
-        rc = lx_io_getevents(p_svc_ctx);
+        rc = lx_io_getevents(p_svc_ctx, (uint8)LX_TS_NATIVE);
         break;
     case LX_SYS_IO_PGETEVENTS:
-        rc = lx_io_getevents(p_svc_ctx);
+        rc = lx_io_getevents(p_svc_ctx, (uint8)LX_TS_W64);
         break;
     case LX_SYS_IO_PGETEVENTS_TIME64:
-        rc = lx_io_getevents(p_svc_ctx);
+        rc = lx_io_getevents(p_svc_ctx, (uint8)LX_TS_W64);
         break;
     case LX_SYS_MQ_OPEN:
         rc = lx_mq_open(p_svc_ctx);
@@ -38921,6 +39125,11 @@ void arkrtos_linux_abi_reset(void)
         {
             s_aio[i].pend[k].used = 0u;
         }
+    }
+    /* T50：io_getevents 的 per-task 阻塞等待登记随镜像作废。 */
+    for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        s_aio_wait[i].used = 0u;
     }
 
     /* 消息队列同样是不挂在 fd 上的对象池：换镜像时连名字一起作废（上一个

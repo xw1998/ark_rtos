@@ -22531,7 +22531,7 @@ static void t_t9(t_ctx *c)
                 u_ptr(T9_EV_OFF), 0UL);
     ck_ret(c, 0, "T9: getevents nr = 0 → 0");
     (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 0UL, 1UL, 0UL, 0UL);
-    ck_ret(c, -T_EFAULT, "T9: getevents events 为空 = -EFAULT");
+    ck_ret(c, 0, "T9: getevents events 为空且无事件 = 0（T50 订正）");
 
     /* 有事件但用户缓冲坏：回 -EFAULT（不是把事件吞掉） */
     t9_iocb(T9_IOCB_OFF, T9_IOCB_FSYNC, (uint32)mfd, 0UL, 0ull, 0, 0ull, 0u, 0u);
@@ -37283,6 +37283,571 @@ static void t_t49(t_ctx *c)
     fresh(c);
 }
 
+
+/* ================================================================ T50
+ * POSIX AIO io_getevents 阻塞与超时等待。全部经真实入口：io_setup /
+ * io_submit / io_getevents / io_pgetevents / io_pgetevents_time64 /
+ * io_destroy 与 pipe2/memfd_create/kill/rt_sigaction/rt_sigprocmask。
+ * 判据见 T50 文档 §2。 */
+#define T50_CTX_OFF     (0x53000u)
+#define T50_ICB_OFF     (0x53040u)
+#define T50_EV_OFF      (0x530C0u)
+#define T50_BUF_OFF     (0x53140u)
+#define T50_TS_OFF      (0x53180u)
+#define T50_P_OFF       (0x531C0u)
+#define T50_NAME_OFF    (0x531E0u)
+
+/* native timespec 的宽度在 linux_abi.c 里由 sizeof(long) 决定，宿主与实现
+ * 同一编译器，按同样的 long[2] 铺字节最不会错位。 */
+static void t50_ts_native(uint32 off, long long sec, long long nsec)
+{
+    long v[2];
+
+    v[0] = (long)sec;
+    v[1] = (long)nsec;
+    u_put(off, v, (uint32)sizeof(v));
+}
+
+static void t50_ts_w64(uint32 off, long long sec, long long nsec)
+{
+    u_put64(off + 0u, (unsigned long long)sec);
+    u_put64(off + 8u, (unsigned long long)nsec);
+}
+
+static unsigned long long t50_setup(t_ctx *c)
+{
+    u_put64(T50_CTX_OFF, 0ull);
+    (void)call(c, T_NR_IO_SETUP, 8UL, u_ptr(T50_CTX_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T50: io_setup(8) -> 0");
+    return u_get64(T50_CTX_OFF);
+}
+
+static void t50_get(t_ctx *c, uint32 nr_sys, unsigned long long ctx,
+                    unsigned long min_nr, unsigned long nr,
+                    unsigned long uev, unsigned long utmo)
+{
+    (void)call6x(c, nr_sys, (unsigned long)ctx, min_nr, nr, uev, utmo, 0UL);
+}
+
+static void t50_pipe(t_ctx *c, int32 fds[2])
+{
+    (void)call(c, T_NR_PIPE2, u_ptr(T50_P_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T50: pipe2 -> 0");
+    u_get(T50_P_OFF, fds, 8u);
+    ck((fds[0] >= 3) && (fds[1] >= 3), "T50: pipe fd 有效");
+}
+
+static void t_t50(t_ctx *c)
+{
+    unsigned long long ctx;
+    int32  mfd;
+    int32  pfd[2];
+    int32  r;
+
+    /* ---------------- 判据1：判序与参数校验 ---------------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ctx = t50_setup(c);
+    t50_get(c, T_NR_IO_GETEVENTS, 0ull, 3UL, 2UL, u_ptr(T50_EV_OFF),
+            0x1234UL);
+    ck_ret(c, -T_EFAULT, "T50 判据1: 坏 timeout + ctx=0 + min3 nr2 -> -EFAULT");
+    t50_get(c, T_NR_IO_GETEVENTS, ctx, 3UL, 2UL, u_ptr(T50_EV_OFF),
+            0x1234UL);
+    ck_ret(c, -T_EFAULT, "T50 判据1: 坏 timeout + min3 nr2（ctx 有效）-> -EFAULT");
+    t50_ts_native(T50_TS_OFF, 1, 0);
+    t50_get(c, T_NR_IO_GETEVENTS, 0ull, 1UL, 1UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF));
+    ck_ret(c, -T_EINVAL, "T50 判据1: ctx=0 + 合法 native timeout -> -EINVAL");
+    t50_ts_w64(T50_TS_OFF, 0, 0);
+    (void)call6x(c, T_NR_IO_PGETEVENTS, 0UL, 1UL, 1UL, u_ptr(T50_EV_OFF),
+                 u_ptr(T50_TS_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "T50 判据1: io_pgetevents ctx=0 + 合法 w64 timeout -> -EINVAL");
+    t50_ts_native(T50_TS_OFF, 0, 0);
+    t50_get(c, T_NR_IO_GETEVENTS, ctx, (unsigned long)(uint32)0xFFFFFFFFu,
+            1UL, u_ptr(T50_EV_OFF), u_ptr(T50_TS_OFF));
+    ck_ret(c, -T_EINVAL, "T50 判据1: min_nr 负 -> -EINVAL");
+    t50_get(c, T_NR_IO_GETEVENTS, ctx, 0UL,
+            (unsigned long)(uint32)0xFFFFFFFFu, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF));
+    ck_ret(c, -T_EINVAL, "T50 判据1: nr 负 -> -EINVAL");
+    t50_get(c, T_NR_IO_GETEVENTS, ctx, 2UL, 1UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF));
+    ck_ret(c, -T_EINVAL, "T50 判据1: min_nr > nr -> -EINVAL");
+    t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 0UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF));
+    ck_ret(c, -T_EINVAL, "T50 判据1: min1 nr0 -> -EINVAL");
+    t50_ts_native(T50_TS_OFF, 0, 100000000);
+    g_block_calls = 0;
+    t50_get(c, T_NR_IO_GETEVENTS, ctx, 0UL, 0UL, 0UL, u_ptr(T50_TS_OFF));
+    ck_ret(c, 0, "T50 判据1: min0 nr0 t=100ms -> 0");
+    ck_u((unsigned long)g_block_calls, 0UL, "T50 判据1: nr==0 不等");
+
+    /* ---------------- 判据2：events 懒校验（T9 订正） ---------------- */
+    fresh(c);
+    ctx = t50_setup(c);
+    t50_get(c, T_NR_IO_GETEVENTS, ctx, 0UL, 1UL, 0UL, 0UL);
+    ck_ret(c, 0, "T50 判据2: 空 ctx min0 nr1 events=NULL timeout=NULL -> 0");
+    mfd = t49_memfd(c, T50_NAME_OFF);
+    ck(mfd >= 3, "T50 判据2: memfd 建好");
+    r = t49_subi(c, ctx, T50_ICB_OFF, T9_IOCB_FSYNC, (uint32)mfd, 0UL,
+                 0ull, 0, 0x5001ull, 0u, 0u);
+    ck_u((unsigned long)(uint32)r, 1UL, "T50 判据2: FSYNC 提交 1 条");
+    t50_get(c, T_NR_IO_GETEVENTS, ctx, 0UL, 1UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T50 判据2: 有 1 事件 events=NULL -> -EFAULT");
+    t50_get(c, T_NR_IO_GETEVENTS, ctx, 0UL, 1UL, u_ptr(T50_EV_OFF), 0UL);
+    ck_ret(c, 1, "T50 判据2: 事件未消费，重取得 1 条");
+    r = t49_subi(c, ctx, T50_ICB_OFF, T9_IOCB_FSYNC, (uint32)mfd, 0UL,
+                 0ull, 0, 0x5002ull, 0u, 0u);
+    ck_u((unsigned long)(uint32)r, 1UL, "T50 判据2: FSYNC 再提交 1 条");
+    r = t49_subi(c, ctx, T50_ICB_OFF, T9_IOCB_FSYNC, (uint32)mfd, 0UL,
+                 0ull, 0, 0x5003ull, 0u, 0u);
+    ck_u((unsigned long)(uint32)r, 1UL, "T50 判据2: FSYNC 提交第 2 条");
+    t50_ts_native(T50_TS_OFF, 0, 0);
+    t50_get(c, T_NR_IO_GETEVENTS, ctx, 0UL, 2UL, 0x1234UL,
+            u_ptr(T50_TS_OFF));
+    ck_ret(c, -T_EFAULT, "T50 判据2: 2 事件 + 坏 events + {0,0} -> -EFAULT");
+    t50_get(c, T_NR_IO_GETEVENTS, ctx, 0UL, 2UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF));
+    ck_ret(c, 2, "T50 判据2: 2 事件未被消费，重取得 2 条");
+
+    /* ---------------- 判据3：{0,0} 非阻塞 ---------------- */
+    fresh(c);
+    ctx = t50_setup(c);
+    t50_ts_native(T50_TS_OFF, 0, 0);
+    g_block_calls = 0;
+    t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF));
+    ck_ret(c, 0, "T50 判据3: 空 ctx min1 nr4 {0,0} -> 0");
+    ck_u((unsigned long)g_block_calls, 0UL, "T50 判据3: {0,0} 不睡");
+    mfd = t49_memfd(c, T50_NAME_OFF);
+    ck(mfd >= 3, "T50 判据3: memfd 建好");
+    r = t49_subi(c, ctx, T50_ICB_OFF, T9_IOCB_FSYNC, (uint32)mfd, 0UL,
+                 0ull, 0, 0x5101ull, 0u, 0u);
+    ck_u((unsigned long)(uint32)r, 1UL, "T50 判据3: 提交 1 条");
+    t50_get(c, T_NR_IO_GETEVENTS, ctx, 2UL, 4UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF));
+    ck_ret(c, 1, "T50 判据3: 1 事件 min2 nr4 {0,0} -> 1");
+    r = t49_subi(c, ctx, T50_ICB_OFF, T9_IOCB_FSYNC, (uint32)mfd, 0UL,
+                 0ull, 0, 0x5102ull, 0u, 0u);
+    ck_u((unsigned long)(uint32)r, 1UL, "T50 判据3: 再提交 1 条");
+    r = t49_subi(c, ctx, T50_ICB_OFF, T9_IOCB_FSYNC, (uint32)mfd, 0UL,
+                 0ull, 0, 0x5103ull, 0u, 0u);
+    ck_u((unsigned long)(uint32)r, 1UL, "T50 判据3: 提交第 2 条");
+    t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF));
+    ck_ret(c, 2, "T50 判据3: 2 事件 min1 nr4 {0,0} -> 2");
+    t50_pipe(c, pfd);
+    r = t49_poll(c, ctx, (uint32)pfd[0], 1UL, 0x5201ull);
+    ck_u((unsigned long)(uint32)r, 1UL, "T50 判据3: pending poll 已提交");
+    g_block_calls = 0;
+    t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF));
+    ck_ret(c, 0, "T50 判据3: pending poll min1 nr4 {0,0} -> 0");
+    ck_u((unsigned long)g_block_calls, 0UL, "T50 判据3: pending poll {0,0} 不睡");
+
+    /* ---------------- 判据11：无重放端口如实拒绝 ---------------- */
+    fresh(c);
+    ctx = t50_setup(c);
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF), 0UL);
+    ck_ret(c, -T_EAGAIN, "T50 判据11: 无重放端口 空 ctx min1 timeout=NULL -> -EAGAIN");
+    ck_u((unsigned long)g_block_calls, 0UL, "T50 判据11: -EAGAIN 不睡");
+    mfd = t49_memfd(c, T50_NAME_OFF);
+    ck(mfd >= 3, "T50 判据11: memfd 建好");
+    r = t49_subi(c, ctx, T50_ICB_OFF, T9_IOCB_FSYNC, (uint32)mfd, 0UL,
+                 0ull, 0, 0x5111ull, 0u, 0u);
+    ck_u((unsigned long)(uint32)r, 1UL, "T50 判据11: 提交第 1 条");
+    r = t49_subi(c, ctx, T50_ICB_OFF, T9_IOCB_FSYNC, (uint32)mfd, 0UL,
+                 0ull, 0, 0x5112ull, 0u, 0u);
+    ck_u((unsigned long)(uint32)r, 1UL, "T50 判据11: 提交第 2 条");
+    t50_ts_native(T50_TS_OFF, 0, 100000000);
+    g_block_calls = 0;
+    t50_get(c, T_NR_IO_GETEVENTS, ctx, 4UL, 4UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF));
+    ck_ret(c, 2, "T50 判据11: 无重放端口已有 2 条 min4 -> 返回已取 2");
+    ck_u((unsigned long)g_block_calls, 0UL, "T50 判据11: 返回已取不睡");
+
+#if defined(ARKRTOS_HOST_NO_PORT_RESTART)
+    /* ======================= 以下需要端口重放能力 ======================= */
+    {
+        uint32 saved_ms = g_ms;
+        uint32 w;
+
+        g_restart_rc = 0;
+
+        /* ---- 判据4：空 ctx 阻塞超时 ---- */
+        fresh(c);
+        ctx = t50_setup(c);
+        g_ms = 1000u;
+        g_block_calls = 0;
+        g_block_ms = 0u;
+        t50_ts_native(T50_TS_OFF, 0, 100000000);
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF));
+        ck_pending(c, "T50 判据4: 空 ctx min1 nr4 t=100ms 登记重放");
+        ck_u((unsigned long)g_block_calls, 1UL, "T50 判据4: 睡一次");
+        ck_u((unsigned long)g_block_ms, 100UL, "T50 判据4: 睡满 100ms 时间片");
+        g_ms = 1050u;
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF));
+        ck_pending(c, "T50 判据4: 未到 deadline 重放仍 pending");
+        ck_u((unsigned long)g_block_calls, 2UL, "T50 判据4: 再睡一次");
+        ck_u((unsigned long)g_block_ms, 50UL, "T50 判据4: 睡到 deadline 的剩余 50ms");
+        g_ms = 1100u;
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF));
+        ck_ret(c, 0, "T50 判据4: 到 deadline 重放返回 0");
+        ck_u((unsigned long)g_block_calls, 2UL, "T50 判据4: 到期返回不再睡");
+        g_block_calls = 0;
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF));
+        ck_pending(c, "T50 判据4: 状态已清，下一次重新登记");
+        ck_u((unsigned long)g_block_calls, 1UL, "T50 判据4: 重新睡一次");
+
+        /* ---- 判据5：pending poll 早醒 ---- */
+        fresh(c);
+        ctx = t50_setup(c);
+        t50_pipe(c, pfd);
+        r = t49_poll(c, ctx, (uint32)pfd[0], 1UL, 0x5501ull);
+        ck_u((unsigned long)(uint32)r, 1UL, "T50 判据5: pipe 读端 POLLIN 提交");
+        g_ms = 2000u;
+        g_block_calls = 0;
+        t50_ts_native(T50_TS_OFF, 0, 500000000);
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF));
+        ck_pending(c, "T50 判据5: pending poll min1 t=500ms 登记重放");
+        ck_u((unsigned long)g_block_calls, 1UL, "T50 判据5: 睡一个时间片");
+        ck_u((unsigned long)g_block_ms, 100UL, "T50 判据5: 时间片 100ms");
+        u_put(T50_BUF_OFF, "x", 1u);
+        (void)call(c, T_NR_WRITE, (unsigned long)pfd[1], u_ptr(T50_BUF_OFF),
+                   1UL, 0UL);
+        ck_ret(c, 1, "T50 判据5: 写 pipe 1 字节");
+        g_ms = 2050u;
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF));
+        ck_ret(c, 1, "T50 判据5: 事件到达早醒返回 1（不等到 500ms）");
+        ck_u((unsigned long)t49_res(T50_EV_OFF), 1UL, "T50 判据5: res=0x1");
+        ck_u((unsigned long)g_block_calls, 1UL, "T50 判据5: 早醒成功不再睡");
+
+        /* ---- 判据6：部分事件睡满 deadline ---- */
+        fresh(c);
+        ctx = t50_setup(c);
+        mfd = t49_memfd(c, T50_NAME_OFF);
+        ck(mfd >= 3, "T50 判据6: memfd 建好");
+        r = t49_subi(c, ctx, T50_ICB_OFF, T9_IOCB_FSYNC, (uint32)mfd, 0UL,
+                     0ull, 0, 0x5601ull, 0u, 0u);
+        ck_u((unsigned long)(uint32)r, 1UL, "T50 判据6: 提交第 1 条");
+        r = t49_subi(c, ctx, T50_ICB_OFF, T9_IOCB_FSYNC, (uint32)mfd, 0UL,
+                     0ull, 0, 0x5602ull, 0u, 0u);
+        ck_u((unsigned long)(uint32)r, 1UL, "T50 判据6: 提交第 2 条");
+        g_ms = 3000u;
+        g_block_calls = 0;
+        t50_ts_native(T50_TS_OFF, 0, 100000000);
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 4UL, 4UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF));
+        ck_pending(c, "T50 判据6: 2 事件 min4 nr4 t=100ms 首次登记重放");
+        ck_u((unsigned long)g_block_calls, 1UL, "T50 判据6: 睡一次");
+        ck_u((unsigned long)g_block_ms, 100UL, "T50 判据6: 睡 100ms");
+        ck_u((unsigned long)u_get64(T50_EV_OFF + 0u), 0x5601UL,
+             "T50 判据6: 首次已拷第 1 条 data");
+        ck_u((unsigned long)u_get64(T50_EV_OFF + 32u), 0x5602UL,
+             "T50 判据6: 首次已拷第 2 条 data");
+        g_ms = 3050u;
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 4UL, 4UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF));
+        ck_pending(c, "T50 判据6: 未到期重放仍 pending（不重复拷贝）");
+        ck_u((unsigned long)g_block_calls, 2UL, "T50 判据6: 再睡一次");
+        ck_u((unsigned long)g_block_ms, 50UL, "T50 判据6: 睡剩余 50ms");
+        ck_u((unsigned long)u_get64(T50_EV_OFF + 0u), 0x5601UL,
+             "T50 判据6: 重放未覆盖第 1 条");
+        ck_u((unsigned long)u_get64(T50_EV_OFF + 32u), 0x5602UL,
+             "T50 判据6: 重放未覆盖第 2 条");
+        g_ms = 3100u;
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 4UL, 4UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF));
+        ck_ret(c, 2, "T50 判据6: 到 deadline 返回已取 2 条");
+        ck_u((unsigned long)g_block_calls, 2UL, "T50 判据6: 到期不再睡");
+        t50_ts_native(T50_TS_OFF, 0, 0);
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF));
+        ck_ret(c, 0, "T50 判据6: 环已空 min1 {0,0} -> 0");
+
+        /* ---- 判据7：信号打断 ---- */
+        fresh(c);
+        ctx = t50_setup(c);
+        arkrtos_current_task_id = 7;
+        ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0,
+           "T50 判据7: 给 SIGUSR1 装投递不到的处理函数");
+        (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+        g_block_calls = 0;
+        t50_ts_native(T50_TS_OFF, 0, 100000000);
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF));
+        ck_ret(c, -T_EINTR, "T50 判据7: 无事件 + 待投递信号 -> -EINTR");
+        ck_u((unsigned long)g_block_calls, 0UL, "T50 判据7: 有信号不睡");
+        mfd = t49_memfd(c, T50_NAME_OFF);
+        ck(mfd >= 3, "T50 判据7: memfd 建好");
+        r = t49_subi(c, ctx, T50_ICB_OFF, T9_IOCB_FSYNC, (uint32)mfd, 0UL,
+                     0ull, 0, 0x5701ull, 0u, 0u);
+        ck_u((unsigned long)(uint32)r, 1UL, "T50 判据7: 提交 1 条事件");
+        t50_ts_native(T50_TS_OFF, 0, 500000000);
+        g_block_calls = 0;
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 2UL, 4UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF));
+        ck_ret(c, 1, "T50 判据7: 已有 1 条 < min2 + 信号 -> 返回 1");
+        ck_u((unsigned long)g_block_calls, 0UL, "T50 判据7: 已有事件有信号也不睡");
+        ck_u((unsigned long)u_get64(T50_EV_OFF + 0u), 0x5701UL,
+             "T50 判据7: 返回的事件是已提交那条");
+        ck(sig_install_act(c, 10u, 1UL, 0UL, 0UL) == 0,
+           "T50 判据7: 把 SIGUSR1 改成 SIG_IGN");
+        (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+        t50_ts_native(T50_TS_OFF, 0, 0);
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF));
+        ck_ret(c, 0, "T50 判据7: 信号销账后 {0,0} 空 -> 0");
+
+        /* ---- 判据8：timeout=NULL 无限等待 ---- */
+        fresh(c);
+        ctx = t50_setup(c);
+        t50_pipe(c, pfd);
+        r = t49_poll(c, ctx, (uint32)pfd[0], 1UL, 0x5801ull);
+        ck_u((unsigned long)(uint32)r, 1UL, "T50 判据8: pipe 读端 POLLIN 提交");
+        g_ms = 4000u;
+        g_block_calls = 0;
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF), 0UL);
+        ck_pending(c, "T50 判据8: timeout=NULL min1 空 -> 无限登记");
+        ck_u((unsigned long)g_block_calls, 1UL, "T50 判据8: 睡一个时间片");
+        ck_u((unsigned long)g_block_ms, 100UL, "T50 判据8: 无限等待睡 100ms");
+        g_ms = 2000000000u;
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF), 0UL);
+        ck_pending(c, "T50 判据8: 时间大幅推进重放仍 pending");
+        ck_u((unsigned long)g_block_calls, 2UL, "T50 判据8: 再睡一个时间片");
+        u_put(T50_BUF_OFF, "y", 1u);
+        (void)call(c, T_NR_WRITE, (unsigned long)pfd[1], u_ptr(T50_BUF_OFF),
+                   1UL, 0UL);
+        ck_ret(c, 1, "T50 判据8: 写 pipe 1 字节");
+        g_ms = 2000000050u;
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF), 0UL);
+        ck_ret(c, 1, "T50 判据8: 写 pipe 后重放返回 1");
+        ck_u((unsigned long)t49_res(T50_EV_OFF), 1UL, "T50 判据8: res=0x1");
+        /* timeout=NULL + 信号 */
+        fresh(c);
+        ctx = t50_setup(c);
+        arkrtos_current_task_id = 7;
+        ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0,
+           "T50 判据8: 给 SIGUSR1 装投递不到的处理函数");
+        (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+        g_block_calls = 0;
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF), 0UL);
+        ck_ret(c, -T_EINTR, "T50 判据8: timeout=NULL + 待投递信号 -> -EINTR");
+        ck_u((unsigned long)g_block_calls, 0UL, "T50 判据8: 信号不睡");
+        ck(sig_install_act(c, 10u, 1UL, 0UL, 0UL) == 0,
+           "T50 判据8: 把 SIGUSR1 改成 SIG_IGN");
+        (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+
+        /* ---- 判据9：负值与归一化 ---- */
+        fresh(c);
+        ctx = t50_setup(c);
+        g_ms = 5000u;
+        g_block_calls = 0;
+        t50_ts_native(T50_TS_OFF, -1, 0);
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF));
+        ck_pending(c, "T50 判据9: {-1,0} 视为无限（首次重放）");
+        g_ms = 1000000000u;
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF));
+        ck_pending(c, "T50 判据9: {-1,0} 时间推大仍 pending");
+
+        fresh(c);
+        ctx = t50_setup(c);
+        g_ms = 5100u;
+        g_block_calls = 0;
+        t50_ts_native(T50_TS_OFF, 0, -1);
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF));
+        ck_pending(c, "T50 判据9: {0,-1} 视为无限（首次重放）");
+        g_ms = 1000000000u;
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF));
+        ck_pending(c, "T50 判据9: {0,-1} 时间推大仍 pending");
+
+        fresh(c);
+        ctx = t50_setup(c);
+        g_ms = 6000u;
+        g_block_calls = 0;
+        t50_ts_native(T50_TS_OFF, 0, 1000000000);
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF));
+        ck_pending(c, "T50 判据9: {0,1e9} 归一化为 1000ms（首次重放）");
+        ck_u((unsigned long)g_block_ms, 100UL, "T50 判据9: 首次睡一个时间片");
+        g_ms = 6999u;
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF));
+        ck_pending(c, "T50 判据9: {0,1e9} +999ms 仍 pending");
+        ck_u((unsigned long)g_block_ms, 1UL, "T50 判据9: 剩余 1ms 睡 1ms");
+        g_ms = 7000u;
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF));
+        ck_ret(c, 0, "T50 判据9: {0,1e9} +1000ms 到期返回 0");
+
+        fresh(c);
+        ctx = t50_setup(c);
+        g_ms = 8000u;
+        g_block_calls = 0;
+        t50_ts_native(T50_TS_OFF, 0, 1500000000);
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF));
+        ck_pending(c, "T50 判据9: {0,1.5e9} 归一化为 1500ms（首次重放）");
+        g_ms = 9499u;
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF));
+        ck_pending(c, "T50 判据9: {0,1.5e9} +1499ms 仍 pending");
+        g_ms = 9500u;
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF));
+        ck_ret(c, 0, "T50 判据9: {0,1.5e9} +1500ms 到期返回 0");
+
+        fresh(c);
+        ctx = t50_setup(c);
+        g_ms = 9000u;
+        g_block_calls = 0;
+        g_block_ms = 0u;
+        t50_ts_native(T50_TS_OFF, 0, 500000);
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF));
+        ck_pending(c, "T50 判据9: {0,500000} 向上取整为 1ms（首次重放）");
+        ck_u((unsigned long)g_block_ms, 1UL, "T50 判据9: deadline=now+1（睡 1ms）");
+        g_ms = 9001u;
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF));
+        ck_ret(c, 0, "T50 判据9: {0,500000} +1ms 到期返回 0");
+
+        /* ---- 判据10：重放沿用首次 deadline ---- */
+        fresh(c);
+        ctx = t50_setup(c);
+        g_ms = 12000u;
+        g_block_calls = 0;
+        t50_ts_native(T50_TS_OFF, 0, 100000000);
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF));
+        ck_pending(c, "T50 判据10: 首次 t=100ms 登记");
+        t50_ts_native(T50_TS_OFF, 0, 999000000);
+        g_ms = 12100u;
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF));
+        ck_ret(c, 0, "T50 判据10: 原 deadline 到期返回 0（重放不重读 timeout）");
+
+        /* ---- 判据12：三号同路径与布局 ---- */
+        for(w = 0u; w < 3u; w++)
+        {
+            uint32 sysnr;
+
+            if(w == 0u)
+            {
+                sysnr = T_NR_IO_GETEVENTS;
+            }
+            else if(w == 1u)
+            {
+                sysnr = T_NR_IO_PGETEVENTS;
+            }
+            else
+            {
+                sysnr = T_NR_IO_PGETEVENTS64;
+            }
+            fresh(c);
+            ctx = t50_setup(c);
+            t50_pipe(c, pfd);
+            r = t49_poll(c, ctx, (uint32)pfd[0], 1UL, 0x5C00ull + (unsigned long long)w);
+            ck_u((unsigned long)(uint32)r, 1UL, "T50 判据12: pipe 读端 POLLIN 提交");
+            g_ms = 13000u;
+            g_block_calls = 0;
+            g_block_ms = 0u;
+            if(sysnr == T_NR_IO_GETEVENTS)
+            {
+                t50_ts_native(T50_TS_OFF, 0, 500000);
+                t50_get(c, sysnr, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+                        u_ptr(T50_TS_OFF));
+            }
+            else
+            {
+                /* 292 带非 0 usig 不解析；416 用 0。w64 布局 16 字节。 */
+                unsigned long usig = (sysnr == T_NR_IO_PGETEVENTS) ? 0x1234UL : 0UL;
+
+                t50_ts_w64(T50_TS_OFF, 0, 500000);
+                (void)call6x(c, sysnr, (unsigned long)ctx, 1UL, 4UL,
+                             u_ptr(T50_EV_OFF), u_ptr(T50_TS_OFF), usig);
+            }
+            ck_pending(c, "T50 判据12: 三号之一走阻塞重放");
+            ck_u((unsigned long)g_block_calls, 1UL, "T50 判据12: 睡一次");
+            ck_u((unsigned long)g_block_ms, 1UL,
+                 "T50 判据12: 布局正确 -> 500000ns 向上取整为 1ms");
+            u_put(T50_BUF_OFF, "z", 1u);
+            (void)call(c, T_NR_WRITE, (unsigned long)pfd[1], u_ptr(T50_BUF_OFF),
+                       1UL, 0UL);
+            ck_ret(c, 1, "T50 判据12: 写 pipe 1 字节");
+            g_ms = 13001u;
+            if(sysnr == T_NR_IO_GETEVENTS)
+            {
+                t50_get(c, sysnr, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+                        u_ptr(T50_TS_OFF));
+            }
+            else
+            {
+                unsigned long usig = (sysnr == T_NR_IO_PGETEVENTS) ? 0x1234UL : 0UL;
+
+                (void)call6x(c, sysnr, (unsigned long)ctx, 1UL, 4UL,
+                             u_ptr(T50_EV_OFF), u_ptr(T50_TS_OFF), usig);
+            }
+            ck_ret(c, 1, "T50 判据12: 事件到达重放返回 1");
+            ck_u((unsigned long)t49_res(T50_EV_OFF), 1UL, "T50 判据12: res=0x1");
+        }
+
+        /* ---- 判据13：io_destroy 与 reset 清理 ---- */
+        fresh(c);
+        ctx = t50_setup(c);
+        g_ms = 14000u;
+        g_block_calls = 0;
+        t50_ts_native(T50_TS_OFF, 0, 100000000);
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF));
+        ck_pending(c, "T50 判据13: 登记后挂起");
+        (void)call(c, T_NR_IO_DESTROY, (unsigned long)ctx, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T50 判据13: io_destroy -> 0");
+        g_ms = 14100u;
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF));
+        ck_ret(c, -T_EINVAL,
+               "T50 判据13: destroy 后重放同调用 -> -EINVAL（不复活旧 deadline）");
+
+        fresh(c);
+        ctx = t50_setup(c);
+        g_ms = 15000u;
+        g_block_calls = 0;
+        t50_ts_native(T50_TS_OFF, 0, 100000000);
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF));
+        ck_pending(c, "T50 判据13: reset 前旧上下文挂起");
+        fresh(c);
+        ctx = t50_setup(c);
+        g_ms = 15600u;
+        g_block_calls = 0;
+        g_block_ms = 0u;
+        t50_get(c, T_NR_IO_GETEVENTS, ctx, 1UL, 4UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF));
+        ck_pending(c, "T50 判据13: reset 后新上下文同 cookie 仍从零登记");
+        ck_u((unsigned long)g_block_calls, 1UL, "T50 判据13: reset 后重新睡一次");
+        ck_u((unsigned long)g_block_ms, 100UL, "T50 判据13: 睡满 100ms（不继承旧 deadline）");
+
+        g_restart_rc = -1;
+        g_ms = saved_ms;
+    }
+#endif /* ARKRTOS_HOST_NO_PORT_RESTART */
+
+    fresh(c);
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 int main(void)
@@ -37367,6 +37932,7 @@ int main(void)
     t_t47(&c);
     t_t48(&c);
     t_t49(&c);
+    t_t50(&c);
 #endif
     t_compat_t2d(&c);
     t_flock(&c);
