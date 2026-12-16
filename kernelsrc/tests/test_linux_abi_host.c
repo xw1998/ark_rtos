@@ -27968,8 +27968,13 @@ static void t_t52(t_ctx *c)
                "T52: REGISTER_PROBE nr=64 -> 0");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 1u], 63u,
          "T52: probe nr=64 ops_len=63");
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 1u,
+         "T52: probe op6(POLL_ADD) SELECT 档 T66 起为 1");
+#else
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
          "T52: probe op6(POLL_ADD) supported=0");
+#endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (22u * 8u) + 2u], 1u,
          "T52: probe op22(READ) supported=1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (62u * 8u) + 2u], 0u,
@@ -27987,7 +27992,7 @@ static void t_t52(t_ctx *c)
                                    0x602ull, 0u, 1u, 0u),
          0u, "T52: NOP + IOSQE_FIXED_FILE 任意 fd -> 0");
     ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
-                                   T52_OP_POLL_ADD, 0, 0ull, 0ull, 0u,
+                                   62u, 0, 0ull, 0ull, 0u,
                                    0x603ull, 0u, 1u, 0u),
          (unsigned long)(-T_EINVAL),
          "T52: 未支持 opcode + fixed flag -> -EINVAL");
@@ -29112,7 +29117,7 @@ static void t_t54(t_ctx *c)
            (i == 39u) || (i == 41u) || (i == 42u) || (i == 43u) ||
            (i == 44u) || (i == 54u) || (i == 55u)
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
-           || (i == 29u)
+           || (i == 29u) || (i == 6u) || (i == 7u)
 #endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
            || (i == 9u) || (i == 10u) || (i == 13u) || (i == 16u) || (i == 26u) || (i == 27u) || (i == 45u) || (i == 47u) || (i == 48u)
@@ -29122,7 +29127,7 @@ static void t_t54(t_ctx *c)
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T54 E: probe 支持位 41 个为 1、其余为 0（T65 起 SOCKET 档 9/10/13/16/26/27/45/47/48 位为 1；无 SELECT 档 29 位为 0）");
+             (unsigned long)keep, "T54 E: probe 支持位 SELECT 档 43 个 / 无 SELECT 档 40 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48 位为 1；无 SELECT 档 6/7/29 位为 0）");
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
@@ -29171,8 +29176,17 @@ static void t_t54(t_ctx *c)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (16u * 8u) + 2u], 0u,
          "T54 E: probe op16(CONNECT) 非 SOCKET 档为 0");
 #endif
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 1u,
+         "T54 E: probe op6(POLL_ADD) T66 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (7u * 8u) + 2u], 1u,
+         "T54 E: probe op7(POLL_REMOVE) T66 起为 1");
+#else
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
-         "T54 E: probe op6(POLL_ADD) 仍为 0");
+         "T54 E: probe op6(POLL_ADD) 无 SELECT 档仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (7u * 8u) + 2u], 0u,
+         "T54 E: probe op7(POLL_REMOVE) 无 SELECT 档仍为 0");
+#endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (11u * 8u) + 2u], 0u,
          "T54 E: probe op11(TIMEOUT) 仍为 0");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (25u * 8u) + 2u], 1u,
@@ -29913,7 +29927,7 @@ static void t_t55(t_ctx *c)
            (i == 39u) || (i == 41u) || (i == 42u) || (i == 43u) ||
            (i == 44u) || (i == 54u) || (i == 55u)
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
-           || (i == 29u)
+           || (i == 29u) || (i == 6u) || (i == 7u)
 #endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
            || (i == 9u) || (i == 10u) || (i == 13u) || (i == 16u) || (i == 26u) || (i == 27u) || (i == 45u) || (i == 47u) || (i == 48u)
@@ -29923,7 +29937,7 @@ static void t_t55(t_ctx *c)
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T55 H: probe 支持位 41 个为 1、其余为 0（T65 起 SOCKET 档 9/10/13/16/26/27/45/47/48 位为 1；无 SELECT 档 29 位为 0）");
+             (unsigned long)keep, "T55 H: probe 支持位 SELECT 档 43 个 / 无 SELECT 档 40 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48 位为 1；无 SELECT 档 6/7/29 位为 0）");
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
@@ -29972,8 +29986,17 @@ static void t_t55(t_ctx *c)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (16u * 8u) + 2u], 0u,
          "T55 H: probe op16(CONNECT) 非 SOCKET 档为 0");
 #endif
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 1u,
+         "T55 H: probe op6(POLL_ADD) T66 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (7u * 8u) + 2u], 1u,
+         "T55 H: probe op7(POLL_REMOVE) T66 起为 1");
+#else
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
-         "T55 H: probe op6(POLL_ADD) 仍为 0");
+         "T55 H: probe op6(POLL_ADD) 无 SELECT 档仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (7u * 8u) + 2u], 0u,
+         "T55 H: probe op7(POLL_REMOVE) 无 SELECT 档仍为 0");
+#endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (11u * 8u) + 2u], 0u,
          "T55 H: probe op11(TIMEOUT) 仍为 0");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (20u * 8u) + 2u], 1u,
@@ -30441,8 +30464,17 @@ static void t_t56(t_ctx *c)
          "T56 G: probe op43(FGETXATTR) supported=1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (44u * 8u) + 2u], 1u,
          "T56 G: probe op44(GETXATTR) supported=1");
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 1u,
+         "T56 G: probe op6(POLL_ADD) T66 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (7u * 8u) + 2u], 1u,
+         "T56 G: probe op7(POLL_REMOVE) T66 起为 1");
+#else
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
-         "T56 G: probe op6(POLL_ADD) 仍为 0");
+         "T56 G: probe op6(POLL_ADD) 无 SELECT 档仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (7u * 8u) + 2u], 0u,
+         "T56 G: probe op7(POLL_REMOVE) 无 SELECT 档仍为 0");
+#endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (11u * 8u) + 2u], 0u,
          "T56 G: probe op11(TIMEOUT) 仍为 0");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (20u * 8u) + 2u], 1u,
@@ -30804,7 +30836,7 @@ static void t_t57(t_ctx *c)
            (i == 39u) || (i == 41u) || (i == 42u) || (i == 43u) ||
            (i == 44u) || (i == 54u) || (i == 55u)
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
-           || (i == 29u)
+           || (i == 29u) || (i == 6u) || (i == 7u)
 #endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
            || (i == 9u) || (i == 10u) || (i == 13u) || (i == 16u) || (i == 26u) || (i == 27u) || (i == 45u) || (i == 47u) || (i == 48u)
@@ -30814,7 +30846,7 @@ static void t_t57(t_ctx *c)
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T57 H: probe 支持位 41 个为 1、其余为 0（T65 起 SOCKET 档 9/10/13/16/26/27/45/47/48 位为 1；无 SELECT 档 29 位为 0）");
+             (unsigned long)keep, "T57 H: probe 支持位 SELECT 档 43 个 / 无 SELECT 档 40 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48 位为 1；无 SELECT 档 6/7/29 位为 0）");
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
@@ -30863,8 +30895,17 @@ static void t_t57(t_ctx *c)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (16u * 8u) + 2u], 0u,
          "T57 H: probe op16(CONNECT) 非 SOCKET 档为 0");
 #endif
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 1u,
+         "T57 H: probe op6(POLL_ADD) T66 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (7u * 8u) + 2u], 1u,
+         "T57 H: probe op7(POLL_REMOVE) T66 起为 1");
+#else
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
-         "T57 H: probe op6(POLL_ADD) 仍为 0");
+         "T57 H: probe op6(POLL_ADD) 无 SELECT 档仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (7u * 8u) + 2u], 0u,
+         "T57 H: probe op7(POLL_REMOVE) 无 SELECT 档仍为 0");
+#endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (11u * 8u) + 2u], 0u,
          "T57 H: probe op11(TIMEOUT) 仍为 0");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (30u * 8u) + 2u], 1u,
@@ -31532,7 +31573,7 @@ static void t_t58(t_ctx *c)
            (i == 39u) || (i == 41u) || (i == 42u) || (i == 43u) ||
            (i == 44u) || (i == 54u) || (i == 55u)
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
-           || (i == 29u)
+           || (i == 29u) || (i == 6u) || (i == 7u)
 #endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
            || (i == 9u) || (i == 10u) || (i == 13u) || (i == 16u) || (i == 26u) || (i == 27u) || (i == 45u) || (i == 47u) || (i == 48u)
@@ -31542,7 +31583,7 @@ static void t_t58(t_ctx *c)
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T58 J: probe 支持位 41 个为 1、其余为 0（T65 起 SOCKET 档 9/10/13/16/26/27/45/47/48 位为 1；无 SELECT 档 29 位为 0）");
+             (unsigned long)keep, "T58 J: probe 支持位 SELECT 档 43 个 / 无 SELECT 档 40 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48 位为 1；无 SELECT 档 6/7/29 位为 0）");
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
@@ -31591,8 +31632,17 @@ static void t_t58(t_ctx *c)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (16u * 8u) + 2u], 0u,
          "T58 J: probe op16(CONNECT) 非 SOCKET 档为 0");
 #endif
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 1u,
+         "T58 J: probe op6(POLL_ADD) T66 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (7u * 8u) + 2u], 1u,
+         "T58 J: probe op7(POLL_REMOVE) T66 起为 1");
+#else
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
-         "T58 J: probe op6(POLL_ADD) 仍为 0");
+         "T58 J: probe op6(POLL_ADD) 无 SELECT 档仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (7u * 8u) + 2u], 0u,
+         "T58 J: probe op7(POLL_REMOVE) 无 SELECT 档仍为 0");
+#endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (11u * 8u) + 2u], 0u,
          "T58 J: probe op11(TIMEOUT) 仍为 0");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (20u * 8u) + 2u], 1u,
@@ -32424,7 +32474,7 @@ static void t_t59(t_ctx *c)
            (i == 39u) || (i == 41u) || (i == 42u) || (i == 43u) ||
            (i == 44u) || (i == 54u) || (i == 55u)
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
-           || (i == 29u)
+           || (i == 29u) || (i == 6u) || (i == 7u)
 #endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
            || (i == 9u) || (i == 10u) || (i == 13u) || (i == 16u) || (i == 26u) || (i == 27u) || (i == 45u) || (i == 47u) || (i == 48u)
@@ -32434,7 +32484,7 @@ static void t_t59(t_ctx *c)
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T59 H: probe 支持位 41 个为 1、其余为 0（T65 起 SOCKET 档 9/10/13/16/26/27/45/47/48 位为 1；无 SELECT 档 29 位为 0）");
+             (unsigned long)keep, "T59 H: probe 支持位 SELECT 档 43 个 / 无 SELECT 档 40 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48 位为 1；无 SELECT 档 6/7/29 位为 0）");
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
@@ -32483,8 +32533,17 @@ static void t_t59(t_ctx *c)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (16u * 8u) + 2u], 0u,
          "T59 H: probe op16(CONNECT) 非 SOCKET 档为 0");
 #endif
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 1u,
+         "T59 H: probe op6(POLL_ADD) T66 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (7u * 8u) + 2u], 1u,
+         "T59 H: probe op7(POLL_REMOVE) T66 起为 1");
+#else
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
-         "T59 H: probe op6(POLL_ADD) 仍为 0");
+         "T59 H: probe op6(POLL_ADD) 无 SELECT 档仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (7u * 8u) + 2u], 0u,
+         "T59 H: probe op7(POLL_REMOVE) 无 SELECT 档仍为 0");
+#endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (11u * 8u) + 2u], 0u,
          "T59 H: probe op11(TIMEOUT) 仍为 0");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (40u * 8u) + 2u], 0u,
@@ -32853,8 +32912,17 @@ static void t_t60(t_ctx *c)
                "T60 I: REGISTER_PROBE nr=64 -> 0");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
          "T60 I: probe op29(EPOLL_CTL) -> 1");
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 1u,
+         "T60 I: probe op6(POLL_ADD) T66 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (7u * 8u) + 2u], 1u,
+         "T60 I: probe op7(POLL_REMOVE) T66 起为 1");
+#else
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
-         "T60 I: probe op6(POLL_ADD) 仍为 0");
+         "T60 I: probe op6(POLL_ADD) 无 SELECT 档仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (7u * 8u) + 2u], 0u,
+         "T60 I: probe op7(POLL_REMOVE) 无 SELECT 档仍为 0");
+#endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (11u * 8u) + 2u], 0u,
          "T60 I: probe op11(TIMEOUT) 仍为 0");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (40u * 8u) + 2u], 0u,
@@ -33300,8 +33368,17 @@ static void t_t61(t_ctx *c)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
          "T61 G: probe op29(EPOLL_CTL) 仍为 1");
 #endif
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 1u,
+         "T61 G: probe op6(POLL_ADD) T66 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (7u * 8u) + 2u], 1u,
+         "T61 G: probe op7(POLL_REMOVE) T66 起为 1");
+#else
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
-         "T61 G: probe op6(POLL_ADD) 仍为 0");
+         "T61 G: probe op6(POLL_ADD) 无 SELECT 档仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (7u * 8u) + 2u], 0u,
+         "T61 G: probe op7(POLL_REMOVE) 无 SELECT 档仍为 0");
+#endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (11u * 8u) + 2u], 0u,
          "T61 G: probe op11(TIMEOUT) 仍为 0");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (40u * 8u) + 2u], 0u,
@@ -33321,7 +33398,7 @@ static void t_t61(t_ctx *c)
            (i == 47u) || (i == 48u) ||
            (i == 54u) || (i == 55u)
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
-           || (i == 29u)
+           || (i == 29u) || (i == 6u) || (i == 7u)
 #endif
            )
         {
@@ -33329,7 +33406,7 @@ static void t_t61(t_ctx *c)
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
              (unsigned long)keep,
-             "T61 G: probe 支持位 41 个为 1、其余为 0（T65 起 SOCKET 档 9/10/13/16/26/27/45/47/48 位为 1；无 SELECT 档 29 位为 0）");
+             "T61 G: probe 支持位 SELECT 档 43 个 / 无 SELECT 档 40 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48 位为 1；无 SELECT 档 6/7/29 位为 0）");
     }
     fresh(c);
 }
@@ -34122,12 +34199,21 @@ static void t_t63(t_ctx *c)
         ones += (uint32)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u];
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
-    ck_u(ones, 41u, "T63 A: probe 共 41 位为 1（含 SELECT 的 op29）");
+    ck_u(ones, 43u, "T63 A: probe 共 43 位为 1（含 SELECT 的 op6/op7/op29）");
 #else
     ck_u(ones, 40u, "T63 A: probe 共 40 位为 1（无 SELECT）");
 #endif
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 1u,
+         "T63 A: probe op6(POLL_ADD) T66 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (7u * 8u) + 2u], 1u,
+         "T63 A: probe op7(POLL_REMOVE) T66 起为 1");
+#else
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
-         "T63 A: probe op6(POLL_ADD) 仍为 0");
+         "T63 A: probe op6(POLL_ADD) 无 SELECT 档仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (7u * 8u) + 2u], 0u,
+         "T63 A: probe op7(POLL_REMOVE) 无 SELECT 档仍为 0");
+#endif
 
     /* ================= B. socketpair：SENDMSG/RECVMSG 成功面 + len 忽略 ================= */
     fresh(c);
@@ -34968,12 +35054,21 @@ static void t_t64(t_ctx *c)
         ones += (uint32)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u];
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
-    ck_u(ones, 41u, "T64 A: probe 共 41 位为 1（含 SELECT 的 op29）");
+    ck_u(ones, 43u, "T64 A: probe 共 43 位为 1（含 SELECT 的 op6/op7/op29）");
 #else
     ck_u(ones, 40u, "T64 A: probe 共 40 位为 1（无 SELECT）");
 #endif
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 1u,
+         "T64 A: probe op6(POLL_ADD) T66 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (7u * 8u) + 2u], 1u,
+         "T64 A: probe op7(POLL_REMOVE) T66 起为 1");
+#else
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
-         "T64 A: probe op6(POLL_ADD) 仍为 0");
+         "T64 A: probe op6(POLL_ADD) 无 SELECT 档仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (7u * 8u) + 2u], 0u,
+         "T64 A: probe op7(POLL_REMOVE) 无 SELECT 档仍为 0");
+#endif
 
     /* ================= B. ACCEPT 成功面 ================= */
     fresh(c);
@@ -35842,12 +35937,21 @@ static void t_t65(t_ctx *c)
         ones += (uint32)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u];
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
-    ck_u(ones, 41u, "T65 A: probe 共 41 位为 1（含 SELECT 的 op29）");
+    ck_u(ones, 43u, "T65 A: probe 共 43 位为 1（含 SELECT 的 op6/op7/op29）");
 #else
     ck_u(ones, 40u, "T65 A: probe 共 40 位为 1（无 SELECT）");
 #endif
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 1u,
+         "T65 A: probe op6(POLL_ADD) T66 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (7u * 8u) + 2u], 1u,
+         "T65 A: probe op7(POLL_REMOVE) T66 起为 1");
+#else
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
-         "T65 A: probe op6(POLL_ADD) 仍为 0");
+         "T65 A: probe op6(POLL_ADD) 无 SELECT 档仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (7u * 8u) + 2u], 0u,
+         "T65 A: probe op7(POLL_REMOVE) 无 SELECT 档仍为 0");
+#endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (46u * 8u) + 2u], 0u,
          "T65 A: probe op46 仍为 0");
     /* 普通 opcode 仍只写 1 条 CQE 且 flags=0（NOP） */
@@ -36449,6 +36553,782 @@ static void t_t65(t_ctx *c)
 #endif /* ARKRTOS_USE_LINUX_SOCKET == 1 && ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 #endif /* ARKRTOS_USE_LINUX_SOCKET == 1 && ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1) && (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+/* ============================================ T66：io_uring 异步族核心
+ * POLL_ADD(6) / POLL_REMOVE(7) 受限真实现（仅 SELECT 档编入）。
+ * 判据见 docs/Linux二进制100%兼容-T66-io_uring同步opcode-POLL_ADD-POLL_REMOVE-选型与判据.md §2。 */
+#define T66_OP_POLL_ADD       (6u)
+#define T66_OP_POLL_REMOVE    (7u)
+#define T66_POLLIN            (0x1u)
+#define T66_POLLOUT           (0x4u)
+#define T66_POLLERR           (0x8u)
+#define T66_POLLHUP           (0x10u)
+#define T66_MULTI             (0x1u)
+#define T66_UPD_EVENTS        (0x2u)
+#define T66_UPD_UD            (0x4u)
+#define T66_F_MORE            (0x2u)
+#define T66_FIXED_FILE        (0x1u)
+#define T66_IO_LINK           (0x4u)
+#define T66_SQE_BAD_FLAG      (0x80u)
+#define T66_ECANCELED         (125)
+#define T66_GETEVENTS         (0x1u)
+#define T66_FDS_OFF           (0x3F1000u)
+#define T66_EFD_OFF           (0x3F1080u)
+#define T66_RBUF_OFF          (0x3F1100u)
+#define T66_WBUF_OFF          (0x3F1140u)
+
+static void t66_is(int32 got, int32 want, const char *what)
+{
+    g_checks++;
+    if(got != want)
+    {
+        g_fails++;
+        printf("FAIL %s: got %d want %d (line %d)\n",
+               what, (int)got, (int)want, __LINE__);
+    }
+}
+
+static int32 t66_sys(t_ctx *c, uint32 nr, unsigned long a0,
+                     unsigned long a1, unsigned long a2, unsigned long a3)
+{
+    (void)call(c, nr, a0, a1, a2, a3);
+    if(c->ret_written == 0)
+    {
+        ck(0, "T66: syscall 未写返回值");
+        return -9999;
+    }
+    return (int32)c->ret;
+}
+
+static uint32 t66_cqe_flags(unsigned long cq_va, uint32 idx)
+{
+    return u_get32(T19_GI(cq_va) + 64u + (idx * 16u) + 12u);
+}
+
+/* 提交一条完整 64 字节 SQE，enter 1 条后回读新增 CQE（最多 2 条）。 */
+static uint32 t66_sub(t_ctx *c, int ring, unsigned long sq_va,
+                      unsigned long cq_va, unsigned long sqe_va,
+                      uint8 opcode, int32 fd, unsigned long long off,
+                      unsigned long long addr, uint32 len, uint32 f28,
+                      uint8 flags, uint16 bindex, uint32 findex,
+                      uint32 ioprio, uint32 pers, unsigned long long addr3,
+                      unsigned long long ud,
+                      int32 *out_r0, uint32 *out_f0,
+                      unsigned long long *out_ud0,
+                      int32 *out_r1, uint32 *out_f1,
+                      unsigned long long *out_ud1)
+{
+    uint32 pos  = t19_sq_head(sq_va);
+    uint32 ct   = t19_cq_drain(cq_va);
+    uint32 base = T19_GI(sqe_va);
+    uint32 n;
+
+    t52_sqe_ex(sqe_va, 0u, opcode, fd, off, addr, len, ud, flags, bindex);
+    g_user[base + 2u] = (uint8)(ioprio & 0xFFu);
+    g_user[base + 3u] = (uint8)((ioprio >> 8) & 0xFFu);
+    u_put32(base + 28u, f28);
+    g_user[base + 42u] = (uint8)(pers & 0xFFu);
+    g_user[base + 43u] = (uint8)((pers >> 8) & 0xFFu);
+    u_put32(base + 44u, findex);
+    u_put64(base + 48u, addr3);
+    t19_sq_arr(sq_va, 7u, pos, 0u);
+    t19_sq_tail(sq_va, pos + 1u);
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 1UL, 0UL, 0UL,
+                0UL);
+    n = t19_cq_tail(cq_va) - ct;
+    *out_r0 = (n >= 1u) ? (int32)t19_cqe_res(cq_va, ct & 15u) : -99999;
+    *out_f0 = (n >= 1u) ? t66_cqe_flags(cq_va, ct & 15u) : 0xFFFFu;
+    *out_ud0 = (n >= 1u) ? t19_cqe_ud(cq_va, ct & 15u) : 0ull;
+    *out_r1 = (n >= 2u) ? (int32)t19_cqe_res(cq_va, (ct + 1u) & 15u) : -99999;
+    *out_f1 = (n >= 2u) ? t66_cqe_flags(cq_va, (ct + 1u) & 15u) : 0xFFFFu;
+    *out_ud1 = (n >= 2u) ? t19_cqe_ud(cq_va, (ct + 1u) & 15u) : 0ull;
+    return n;
+}
+
+/* 单 CQE 期望：flags==0、ud 回显、res==want。 */
+static void t66_one(t_ctx *c, int ring, unsigned long sq_va,
+                    unsigned long cq_va, unsigned long sqe_va,
+                    uint8 opcode, int32 fd, unsigned long long off,
+                    unsigned long long addr, uint32 len, uint32 f28,
+                    uint8 flags, uint16 bindex, uint32 findex,
+                    uint32 ioprio, uint32 pers, unsigned long long addr3,
+                    unsigned long long ud, int32 want, const char *what)
+{
+    int32  r0 = 0;
+    int32  r1 = 0;
+    uint32 f0 = 0u;
+    uint32 f1 = 0u;
+    unsigned long long ud0 = 0ull;
+    unsigned long long ud1 = 0ull;
+    uint32 n = t66_sub(c, ring, sq_va, cq_va, sqe_va, opcode, fd, off, addr,
+                       len, f28, flags, bindex, findex, ioprio, pers, addr3,
+                       ud, &r0, &f0, &ud0, &r1, &f1, &ud1);
+
+    g_checks++;
+    if((n != 1u) || (r0 != want) || (f0 != 0u) || (ud0 != ud))
+    {
+        g_fails++;
+        printf("FAIL %s: n=%u r0=%d f0=0x%x ud=0x%llx want single %d/flags0 (line %d)\n",
+               what, (unsigned)n, (int)r0, (unsigned)f0,
+               (unsigned long long)ud0, (int)want, __LINE__);
+    }
+}
+
+/* 提交一条应挂起（无 CQE）的 POLL_ADD。 */
+static void t66_pending(t_ctx *c, int ring, unsigned long sq_va,
+                        unsigned long cq_va, unsigned long sqe_va,
+                        int32 fd, uint32 events, uint32 len,
+                        unsigned long long ud, const char *what)
+{
+    int32  r0 = 0;
+    int32  r1 = 0;
+    uint32 f0 = 0u;
+    uint32 f1 = 0u;
+    unsigned long long ud0 = 0ull;
+    unsigned long long ud1 = 0ull;
+    uint32 n = t66_sub(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_ADD, fd,
+                       0ull, 0ull, len, events, 0u, 0u, 0u, 0u, 0u, 0ull, ud,
+                       &r0, &f0, &ud0, &r1, &f1, &ud1);
+
+    g_checks++;
+    if(n != 0u)
+    {
+        g_fails++;
+        printf("FAIL %s: 挂起却写 %u 条 CQE (line %d)\n",
+               what, (unsigned)n, __LINE__);
+    }
+    ck_ret(c, 1, "T66: 挂起提交 enter 返 1");
+}
+
+static int32 t66_enter0(t_ctx *c, int ring)
+{
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 0UL, 0UL, 0UL,
+                0UL);
+    return c->ret_written ? (int32)c->ret : -99999;
+}
+
+static void t66_pipe(t_ctx *c, int32 *pfds)
+{
+    t66_is(t66_sys(c, T_NR_PIPE2, u_ptr(T66_FDS_OFF), 0UL, 0UL, 0UL), 0,
+           "T66: pipe2 建管道");
+    pfds[0] = (int32)u_get32(T66_FDS_OFF);
+    pfds[1] = (int32)u_get32(T66_FDS_OFF + 4u);
+}
+
+static int32 t66_write1(t_ctx *c, int32 fd, uint8 ch)
+{
+    g_user[T66_WBUF_OFF] = ch;
+    (void)call(c, T_NR_WRITE, (unsigned long)fd, u_ptr(T66_WBUF_OFF), 1UL,
+               0UL);
+    return c->ret_written ? (int32)c->ret : -99999;
+}
+
+static int32 t66_read1(t_ctx *c, int32 fd)
+{
+    (void)call(c, T_NR_READ, (unsigned long)fd, u_ptr(T66_RBUF_OFF), 1UL,
+               0UL);
+    return c->ret_written ? (int32)c->ret : -99999;
+}
+
+static void t_t66(t_ctx *c)
+{
+    int ring;
+    unsigned long sq_va, cq_va, sqe_va;
+    int32 pfds[2];
+    int mfd;
+    int efd;
+    int32 r0, r1;
+    uint32 f0, f1;
+    unsigned long long ud0, ud1;
+    uint32 pos, ct, ct2, ct3, i, ones, n;
+
+    /* ================= A. probe：SELECT 档 43 位，op6/op7 为 1 ================= */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    memset(&g_user[T52_PROBE_OFF], 0, 1024u);
+    t52_reg_ck(c, ring, 8u, u_ptr(T52_PROBE_OFF), 64u, 0,
+               "T66 A: REGISTER_PROBE nr=64 -> 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 1u,
+         "T66 A: probe op6(POLL_ADD) supported=1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (7u * 8u) + 2u], 1u,
+         "T66 A: probe op7(POLL_REMOVE) supported=1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
+         "T66 A: probe op29(EPOLL_CTL) 仍为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (47u * 8u) + 2u], 1u,
+         "T66 A: probe op47(SEND_ZC) 仍为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (48u * 8u) + 2u], 1u,
+         "T66 A: probe op48(SENDMSG_ZC) 仍为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (11u * 8u) + 2u], 0u,
+         "T66 A: probe op11(TIMEOUT) 仍为 0");
+    ones = 0u;
+    for(i = 0u; i < 64u; i++)
+    {
+        ones += (uint32)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u];
+    }
+    ck_u(ones, 43u, "T66 A: probe 共 43 位为 1（含 op6/op7/op29）");
+
+    /* ================= B. POLL_ADD：挂起 / 扫描完成 / HUP / ERR / eventfd / memfd ================= */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t66_pipe(c, pfds);
+    ct = t19_cq_drain(cq_va);
+    t66_pending(c, ring, sq_va, cq_va, sqe_va, pfds[0], T66_POLLIN, 0u,
+                0xB001ull, "T66 B: 空管道 POLL_ADD(POLLIN)");
+    ck_u(t19_cq_tail(cq_va), ct, "T66 B: 挂起后 cq_tail 不变");
+    (void)t66_enter0(c, ring);
+    ck_ret(c, 0, "T66 B: 空管道 enter(0) 返 0");
+    ck_u(t19_cq_tail(cq_va), ct, "T66 B: 未写数据重复 enter 不出 CQE");
+    t66_is(t66_write1(c, pfds[1], 0x5Au), 1, "T66 B: 写端写 1 字节");
+    (void)t66_enter0(c, ring);
+    ck_ret(c, 0, "T66 B: 写数据后 enter(0) 返 0");
+    ck_u(t19_cq_tail(cq_va), ct + 1u, "T66 B: 扫描写出 1 条 CQE");
+    t66_is((int32)t19_cqe_res(cq_va, ct & 15u), 1, "T66 B: CQE.res=1(POLLIN)");
+    ck_u(t66_cqe_flags(cq_va, ct & 15u), 0u, "T66 B: 单-shot CQE.flags=0");
+    ck(t19_cqe_ud(cq_va, ct & 15u) == 0xB001ull, "T66 B: CQE.user_data 回显");
+    /* 写端 POLLOUT 立即就绪 res=4 */
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_ADD, pfds[1], 0ull,
+            0ull, 0u, T66_POLLOUT, 0u, 0u, 0u, 0u, 0u, 0ull, 0xB002ull, 4,
+            "T66 B: 写端 POLLOUT 立即 res=4");
+    /* 读端 POLLIN|POLLOUT 有数据 -> 只报就绪的 POLLIN=1 */
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_ADD, pfds[0], 0ull,
+            0ull, 0u, T66_POLLIN | T66_POLLOUT, 0u, 0u, 0u, 0u, 0u, 0ull,
+            0xB004ull, 1, "T66 B: 读端 POLLIN|POLLOUT -> res=1 只报就绪位");
+    /* 空管道 POLL_ADD 后关写端 -> POLLHUP(16) 恒报 */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t66_pipe(c, pfds);
+    t66_pending(c, ring, sq_va, cq_va, sqe_va, pfds[0], T66_POLLIN, 0u,
+                0xB010ull, "T66 B: 空管道 POLL_ADD 待 HUP");
+    (void)call(c, T_NR_CLOSE, (unsigned long)pfds[1], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T66 B: 关写端 -> 0");
+    ct = t19_cq_drain(cq_va);
+    (void)t66_enter0(c, ring);
+    ck_ret(c, 0, "T66 B: 关写端后 enter(0) 返 0");
+    ck_u(t19_cq_tail(cq_va), ct + 1u, "T66 B: HUP 写出 1 条 CQE");
+    t66_is((int32)t19_cqe_res(cq_va, ct & 15u), 16, "T66 B: res=16(POLLHUP)");
+    ck_u(t66_cqe_flags(cq_va, ct & 15u), 0u, "T66 B: HUP CQE.flags=0");
+    ck(t19_cqe_ud(cq_va, ct & 15u) == 0xB010ull, "T66 B: HUP CQE.ud 回显");
+    /* 写端问 POLLIN + 关读端 -> POLLERR(8) */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t66_pipe(c, pfds);
+    t66_pending(c, ring, sq_va, cq_va, sqe_va, pfds[1], T66_POLLIN, 0u,
+                0xB011ull, "T66 B: 写端问 POLLIN 待 ERR");
+    (void)call(c, T_NR_CLOSE, (unsigned long)pfds[0], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T66 B: 关读端 -> 0");
+    ct = t19_cq_drain(cq_va);
+    (void)t66_enter0(c, ring);
+    ck_ret(c, 0, "T66 B: 关读端后 enter(0) 返 0");
+    ck_u(t19_cq_tail(cq_va), ct + 1u, "T66 B: ERR 写出 1 条 CQE");
+    t66_is((int32)t19_cqe_res(cq_va, ct & 15u), 8, "T66 B: res=8(POLLERR)");
+    /* eventfd：0 挂起，写 1 后扫描 res=1 */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    (void)call(c, T_NR_EVENTFD2, 0UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T66 B: eventfd2 -> fd");
+    efd = (int)(int32)c->ret;
+    t66_pending(c, ring, sq_va, cq_va, sqe_va, efd, T66_POLLIN, 0u,
+                0xB003ull, "T66 B: eventfd 0 POLL_ADD 挂起");
+    u_put64(T66_EFD_OFF, 1ull);
+    t66_is(t66_sys(c, T_NR_WRITE, (unsigned long)efd, u_ptr(T66_EFD_OFF), 8UL,
+                   0UL), 8, "T66 B: eventfd 写 1");
+    ct = t19_cq_drain(cq_va);
+    (void)t66_enter0(c, ring);
+    ck_ret(c, 0, "T66 B: eventfd 写后 enter(0) 返 0");
+    ck_u(t19_cq_tail(cq_va), ct + 1u, "T66 B: eventfd 写出 1 条 CQE");
+    t66_is((int32)t19_cqe_res(cq_va, ct & 15u), 1, "T66 B: eventfd res=1");
+    ck(t19_cqe_ud(cq_va, ct & 15u) == 0xB003ull, "T66 B: eventfd CQE.ud");
+    /* memfd POLLIN 立即 res=1 */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    mfd = t52_new_memfd(c, "t66mf");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_ADD, mfd, 0ull, 0ull,
+            0u, T66_POLLIN, 0u, 0u, 0u, 0u, 0u, 0ull, 0xB020ull, 1,
+            "T66 B: memfd POLLIN 立即 res=1");
+    /* pending 表满：16 条挂起，第 17 条 -ENOMEM */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t66_pipe(c, pfds);
+    for(i = 0u; i < 16u; i++)
+    {
+        t66_pending(c, ring, sq_va, cq_va, sqe_va, pfds[0], T66_POLLIN, 0u,
+                    0xC000ull + (unsigned long long)i, "T66 B: 填满 pending 表");
+    }
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_ADD, pfds[0], 0ull,
+            0ull, 0u, T66_POLLIN, 0u, 0u, 0u, 0u, 0u, 0ull, 0xC010ull,
+            -T_ENOMEM, "T66 B: pending 表满第 17 条 -> -ENOMEM");
+
+    /* ================= C. POLL_ADD prep 闸门与判序 ================= */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t66_pipe(c, pfds);
+    mfd = t52_new_memfd(c, "t66mfc");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_ADD, 999, 0ull, 0ull,
+            2u, T66_POLLIN, 0u, 0u, 0u, 0u, 0u, 0ull, 0xD001ull, -T_EINVAL,
+            "T66 C: 坏 fd + len=2 -> -EINVAL（先于 fd）");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_ADD, 999, 1ull, 0ull,
+            0u, T66_POLLIN, 0u, 0u, 0u, 0u, 0u, 0ull, 0xD002ull, -T_EINVAL,
+            "T66 C: 坏 fd + off=1 -> -EINVAL（先于 fd）");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_ADD, 999, 0ull,
+            0x1000ull, 0u, T66_POLLIN, 0u, 0u, 0u, 0u, 0u, 0ull, 0xD003ull,
+            -T_EINVAL, "T66 C: 坏 fd + addr!=0 -> -EINVAL（先于 fd）");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_ADD, 999, 0ull, 0ull,
+            0u, T66_POLLIN, 0u, 1u, 0u, 0u, 0u, 0ull, 0xD004ull, -T_EINVAL,
+            "T66 C: 坏 fd + buf_index=1 -> -EINVAL（先于 fd）");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_ADD, 999, 0ull, 0ull,
+            0u, T66_POLLIN, 0u, 0u, 0u, 0u, 1u, 0ull, 0xD005ull, -T_EINVAL,
+            "T66 C: 坏 fd + personality=1 -> -EINVAL（先于 fd）");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_ADD, 999, 0ull, 0ull,
+            0u, T66_POLLIN, 0u, 0u, 0u, 0xdeadu, 0u, 0ull, 0xD006ull, -T_EINVAL,
+            "T66 C: 坏 fd + ioprio=0xdead -> -EINVAL（先于 fd）");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_ADD, 999, 0ull, 0ull,
+            0u, T66_POLLIN, 0u, 0u, 0u, 0u, 0u, 0ull, 0xD007ull, -T_EBADF,
+            "T66 C: 纯坏 fd POLL_ADD -> -EBADF");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_ADD, 999, 0ull, 0ull,
+            0u, T66_POLLIN, 0u, 0u, 1u, 0u, 0u, 0ull, 0xD008ull, -T_EBADF,
+            "T66 C: 坏 fd + file_index=1(忽略) -> -EBADF");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_ADD, 999, 0ull, 0ull,
+            0u, T66_POLLIN, 0u, 0u, 0u, 0u, 0u, 1ull, 0xD009ull, -T_EBADF,
+            "T66 C: 坏 fd + addr3=1(忽略) -> -EBADF");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_ADD, 999, 0ull, 0ull,
+            0u, T66_POLLIN, T66_IO_LINK, 0u, 0u, 0u, 0u, 0ull, 0xD00Aull,
+            -T_EBADF, "T66 C: 坏 fd + IOSQE_IO_LINK -> -EBADF");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_ADD, pfds[0], 0ull,
+            0ull, 0u, T66_POLLIN, T66_SQE_BAD_FLAG, 0u, 0u, 0u, 0u, 0ull,
+            0xD00Bull, -T_EINVAL, "T66 C: 未知 SQE flag 0x80 -> -EINVAL");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_ADD, 999, 0ull, 0ull,
+            0u, T66_POLLIN, T66_FIXED_FILE, 0u, 0u, 0u, 0u, 0ull, 0xD00Cull,
+            -T_EBADF, "T66 C: 坏 fd + IOSQE_FIXED_FILE -> -EBADF");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_ADD, pfds[0], 0ull,
+            0ull, 0u, T66_POLLIN, T66_FIXED_FILE, 0u, 0u, 0u, 0u, 0ull,
+            0xD00Dull, -T_EBADF,
+            "T66 C: 有效 fd + IOSQE_FIXED_FILE -> -EBADF（边界 5，不静默轮询）");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_ADD, mfd, 0ull, 0ull,
+            0u, T66_POLLIN, T66_IO_LINK, 0u, 0u, 0u, 0u, 0ull, 0xD00Eull, 1,
+            "T66 C: 有效 fd + IOSQE_IO_LINK -> 忽略链语义正常 res=1");
+
+    /* ================= D. POLL_REMOVE 字段闸门与判序 ================= */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_REMOVE, 0, 0ull,
+            0x7777ull, 0u, 0u, T66_SQE_BAD_FLAG, 0u, 0u, 0u, 0u, 0ull,
+            0xE001ull, -T_EINVAL, "T66 D: REMOVE SQE flags=0x80 -> -EINVAL");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_REMOVE, 0, 0ull,
+            0x7777ull, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0ull, 0xE002ull, -T_EINVAL,
+            "T66 D: REMOVE len=1（纯 MULTI 位）-> -EINVAL");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_REMOVE, 0, 0ull,
+            0x7777ull, 8u, 0u, 0u, 0u, 0u, 0u, 0u, 0ull, 0xE003ull, -T_EINVAL,
+            "T66 D: REMOVE len=8 -> -EINVAL");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_REMOVE, 0, 1ull,
+            0x7777ull, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0ull, 0xE004ull, -T_EINVAL,
+            "T66 D: REMOVE len=0 + off=1 -> -EINVAL");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_REMOVE, 0, 0ull,
+            0x7777ull, 0u, 1u, 0u, 0u, 0u, 0u, 0u, 0ull, 0xE005ull, -T_EINVAL,
+            "T66 D: REMOVE len=0 + poll32_events=1 -> -EINVAL");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_REMOVE, 0, 1ull,
+            0x7777ull, T66_UPD_EVENTS, T66_POLLOUT, 0u, 0u, 0u, 0u, 0u, 0ull,
+            0xE006ull, -T_EINVAL,
+            "T66 D: REMOVE UPDATE_EVENTS + off=1 -> -EINVAL");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_REMOVE, 0, 0ull,
+            0x7777ull, T66_UPD_UD, 1u, 0u, 0u, 0u, 0u, 0u, 0ull, 0xE007ull,
+            -T_EINVAL, "T66 D: REMOVE UPDATE_USER_DATA + events!=0 -> -EINVAL");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_REMOVE, 0, 0ull,
+            0x7777ull, 0u, 0u, 0u, 1u, 0u, 0u, 0u, 0ull, 0xE008ull, -T_EINVAL,
+            "T66 D: REMOVE buf_index=1 -> -EINVAL");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_REMOVE, 0, 0ull,
+            0x7777ull, 0u, 0u, 0u, 0u, 1u, 0u, 0u, 0ull, 0xE009ull, -T_EINVAL,
+            "T66 D: REMOVE file_index=1 -> -EINVAL");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_REMOVE, 0, 0ull,
+            0x7777ull, 0u, 0u, 0u, 0u, 0u, 0u, 1u, 0ull, 0xE00Aull, -T_EINVAL,
+            "T66 D: REMOVE personality=1 -> -EINVAL");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_REMOVE, 0, 0ull,
+            0x7777ull, 0u, 0u, 0u, 0u, 0u, 0xdeadu, 0u, 0ull, 0xE00Bull,
+            -T_EINVAL, "T66 D: REMOVE ioprio=0xdead -> -EINVAL");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_REMOVE, 0, 0ull,
+            0x7777ull, 3u, 0u, 0u, 0u, 0u, 0u, 0u, 0ull, 0xE00Cull, -T_ENOENT,
+            "T66 D: REMOVE len=3（MULTI+UPD_EVENTS）容忍 -> -ENOENT");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_REMOVE, 0, 0ull,
+            0x7777ull, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0ull, 0xE00Dull, -T_ENOENT,
+            "T66 D: 合法字段目标不存在 -> -ENOENT");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_REMOVE, 0, 0ull,
+            0x7777ull, 0u, 0u, T66_FIXED_FILE, 0u, 0u, 0u, 0u, 0ull,
+            0xE00Eull, -T_ENOENT,
+            "T66 D: REMOVE + IOSQE_FIXED_FILE 忽略 -> -ENOENT");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_REMOVE, 7, 0ull, 1ull,
+            0u, 0u, 0u, 0u, 0u, 0u, 0u, 0ull, 0xE00Full, -T_ENOENT,
+            "T66 D: REMOVE fd/addr3 忽略 -> -ENOENT");
+
+    /* ================= E. POLL_REMOVE 取消面 ================= */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t66_pipe(c, pfds);
+    t66_pending(c, ring, sq_va, cq_va, sqe_va, pfds[0], T66_POLLIN, 0u,
+                0x6060ull, "T66 E: pending poll ud=0x6060");
+    ct = t19_cq_drain(cq_va);
+    n = t66_sub(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_REMOVE, 0, 0ull,
+                0x6060ull, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0ull, 0x6061ull,
+                &r0, &f0, &ud0, &r1, &f1, &ud1);
+    ck_u(n, 2u, "T66 E: REMOVE 取消写两条 CQE");
+    t66_is(r0, 0, "T66 E: 主 CQE.res=0");
+    ck_u(f0, 0u, "T66 E: 主 CQE.flags=0");
+    ck(ud0 == 0x6061ull, "T66 E: 主 CQE.ud=本条请求 ud");
+    t66_is(r1, -(int32)T66_ECANCELED, "T66 E: 追加 CQE.res=-125");
+    ck_u(f1, 0u, "T66 E: 追加 CQE.flags=0");
+    ck(ud1 == 0x6060ull, "T66 E: 追加 CQE.ud=原目标 ud");
+    ck_u(t19_cq_tail(cq_va), ct + 2u, "T66 E: cq_tail 推进 2");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_REMOVE, 0, 0ull,
+            0x6060ull, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0ull, 0x6062ull, -T_ENOENT,
+            "T66 E: 重复 REMOVE -> -ENOENT");
+    t66_is(t66_write1(c, pfds[1], 0x11), 1, "T66 E: 取消后写数据");
+    ct = t19_cq_drain(cq_va);
+    (void)t66_enter0(c, ring);
+    ck_ret(c, 0, "T66 E: 取消后 enter(0) 返 0");
+    ck_u(t19_cq_tail(cq_va), ct, "T66 E: 取消后条目不再出 CQE");
+    /* 已立即完成（非 pending）的目标 REMOVE -> -ENOENT */
+    mfd = t52_new_memfd(c, "t66mf2");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_ADD, mfd, 0ull, 0ull,
+            0u, T66_POLLIN, 0u, 0u, 0u, 0u, 0u, 0ull, 0x6065ull, 1,
+            "T66 E: memfd 立即完成 res=1");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_REMOVE, 0, 0ull,
+            0x6065ull, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0ull, 0x6066ull, -T_ENOENT,
+            "T66 E: 已立即完成目标 REMOVE -> -ENOENT");
+    /* MULTI pending 取消 */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t66_pipe(c, pfds);
+    t66_pending(c, ring, sq_va, cq_va, sqe_va, pfds[0], T66_POLLIN, T66_MULTI,
+                0x6070ull, "T66 E: MULTI pending ud=0x6070");
+    ct = t19_cq_drain(cq_va);
+    n = t66_sub(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_REMOVE, 0, 0ull,
+                0x6070ull, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0ull, 0x6071ull,
+                &r0, &f0, &ud0, &r1, &f1, &ud1);
+    ck_u(n, 2u, "T66 E: MULTI REMOVE 取消写两条 CQE");
+    t66_is(r0, 0, "T66 E: MULTI 主 CQE.res=0");
+    t66_is(r1, -(int32)T66_ECANCELED, "T66 E: MULTI 追加 CQE.res=-125");
+    ck(ud1 == 0x6070ull, "T66 E: MULTI 追加 CQE.ud=原目标 ud");
+    t66_is(t66_write1(c, pfds[1], 0x12), 1, "T66 E: MULTI 取消后写数据");
+    ct2 = t19_cq_drain(cq_va);
+    (void)t66_enter0(c, ring);
+    ck_ret(c, 0, "T66 E: MULTI 取消后 enter(0) 返 0");
+    ck_u(t19_cq_tail(cq_va), ct2, "T66 E: MULTI 取消后不再出 CQE");
+
+    /* ================= F. POLL_REMOVE 更新面 ================= */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t66_pipe(c, pfds);
+    t66_pending(c, ring, sq_va, cq_va, sqe_va, pfds[0], T66_POLLIN, 0u,
+                0x7000ull, "T66 F: pending poll ud=0x7000");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_REMOVE, 0, 0ull,
+            0x7000ull, T66_UPD_EVENTS, T66_POLLOUT, 0u, 0u, 0u, 0u, 0u, 0ull,
+            0x7010ull, 0, "T66 F: UPDATE_EVENTS -> res=0");
+    t66_is(t66_write1(c, pfds[1], 0x22), 1, "T66 F: 写数据");
+    ct = t19_cq_drain(cq_va);
+    (void)t66_enter0(c, ring);
+    ck_ret(c, 0, "T66 F: 改看 POLLOUT 写数据不完成 enter 返 0");
+    ck_u(t19_cq_tail(cq_va), ct, "T66 F: 改掩码后写数据不写 CQE");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_REMOVE, 0, 0x7002ull,
+            0x7000ull, T66_UPD_UD, 0u, 0u, 0u, 0u, 0u, 0u, 0ull, 0x7011ull, 0,
+            "T66 F: UPDATE_USER_DATA -> res=0");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_REMOVE, 0, 0ull,
+            0x7000ull, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0ull, 0x7012ull, -T_ENOENT,
+            "T66 F: 老 ud REMOVE -> -ENOENT");
+    (void)call(c, T_NR_CLOSE, (unsigned long)pfds[1], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T66 F: 关写端 -> 0");
+    ct = t19_cq_drain(cq_va);
+    (void)t66_enter0(c, ring);
+    ck_ret(c, 0, "T66 F: 关写端后 enter(0) 返 0");
+    ck_u(t19_cq_tail(cq_va), ct + 1u, "T66 F: 原 poll 完结写出 1 条 CQE");
+    t66_is((int32)t19_cqe_res(cq_va, ct & 15u), 16,
+           "T66 F: 原 poll CQE.res=16(POLLHUP)");
+    ck(t19_cqe_ud(cq_va, ct & 15u) == 0x7002ull,
+       "T66 F: 原 poll CQE.ud=更新后的 0x7002");
+    ck_u(t66_cqe_flags(cq_va, ct & 15u), 0u, "T66 F: 原 poll CQE.flags=0");
+    /* len=6 同时改事件与 ud */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t66_pipe(c, pfds);
+    t66_pending(c, ring, sq_va, cq_va, sqe_va, pfds[0], T66_POLLIN, 0u,
+                0x7100ull, "T66 F: pending poll ud=0x7100");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_REMOVE, 0, 0x7102ull,
+            0x7100ull, T66_UPD_EVENTS | T66_UPD_UD, T66_POLLOUT, 0u, 0u, 0u,
+            0u, 0u, 0ull, 0x7110ull, 0, "T66 F: len=6 同时改事件与 ud -> res=0");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_REMOVE, 0, 0ull,
+            0x7100ull, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0ull, 0x7111ull, -T_ENOENT,
+            "T66 F: len=6 后老 ud 找不到 -> -ENOENT");
+    t66_is(t66_write1(c, pfds[1], 0x23), 1, "T66 F: 写数据");
+    ct = t19_cq_drain(cq_va);
+    (void)t66_enter0(c, ring);
+    ck_ret(c, 0, "T66 F: len=6 后写数据不完成");
+    ck_u(t19_cq_tail(cq_va), ct, "T66 F: len=6 掩码生效写数据无 CQE");
+    (void)call(c, T_NR_CLOSE, (unsigned long)pfds[1], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T66 F: 关写端 -> 0");
+    ct = t19_cq_drain(cq_va);
+    (void)t66_enter0(c, ring);
+    ck_ret(c, 0, "T66 F: 关写端 enter(0) 返 0");
+    ck_u(t19_cq_tail(cq_va), ct + 1u, "T66 F: len=6 后原 poll 写出 1 条 CQE");
+    t66_is((int32)t19_cqe_res(cq_va, ct & 15u), 16, "T66 F: len=6 HUP res=16");
+    ck(t19_cqe_ud(cq_va, ct & 15u) == 0x7102ull,
+       "T66 F: len=6 后 CQE.ud=0x7102");
+    /* UPDATE_EVENTS 置 0 事件仍可在 HUP 时完成 res=16 */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t66_pipe(c, pfds);
+    t66_pending(c, ring, sq_va, cq_va, sqe_va, pfds[0], T66_POLLIN, 0u,
+                0x7200ull, "T66 F: pending poll ud=0x7200");
+    t66_one(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_REMOVE, 0, 0ull,
+            0x7200ull, T66_UPD_EVENTS, 0u, 0u, 0u, 0u, 0u, 0u, 0ull, 0x7210ull,
+            0, "T66 F: UPDATE_EVENTS 置 0 事件 -> res=0");
+    (void)call(c, T_NR_CLOSE, (unsigned long)pfds[1], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T66 F: 关写端 -> 0");
+    ct = t19_cq_drain(cq_va);
+    (void)t66_enter0(c, ring);
+    ck_ret(c, 0, "T66 F: 0 事件 HUP enter(0) 返 0");
+    ck_u(t19_cq_tail(cq_va), ct + 1u, "T66 F: 0 事件 HUP 仍写出 1 条 CQE");
+    t66_is((int32)t19_cqe_res(cq_va, ct & 15u), 16,
+           "T66 F: 0 事件 HUP 仍报 res=16");
+    ck(t19_cqe_ud(cq_va, ct & 15u) == 0x7200ull,
+       "T66 F: 0 事件 HUP CQE.ud 回显");
+
+    /* ================= G. MULTI 面 ================= */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t66_pipe(c, pfds);
+    t66_pending(c, ring, sq_va, cq_va, sqe_va, pfds[0], T66_POLLIN, T66_MULTI,
+                0x6050ull, "T66 G: 空管道 MULTI 挂起");
+    t66_is(t66_write1(c, pfds[1], 0x33), 1, "T66 G: 写 1 字节");
+    ct = t19_cq_drain(cq_va);
+    (void)t66_enter0(c, ring);
+    ck_ret(c, 0, "T66 G: MULTI 写数据 enter(0) 返 0");
+    ck_u(t19_cq_tail(cq_va), ct + 1u, "T66 G: MULTI 写数据出 1 条 CQE");
+    t66_is((int32)t19_cqe_res(cq_va, ct & 15u), 1, "T66 G: MULTI res=1");
+    ck_u(t66_cqe_flags(cq_va, ct & 15u), T66_F_MORE,
+         "T66 G: MULTI CQE.flags=0x2(F_MORE)");
+    ck(t19_cqe_ud(cq_va, ct & 15u) == 0x6050ull, "T66 G: MULTI CQE.ud 回显");
+    (void)t66_enter0(c, ring);
+    ck_ret(c, 0, "T66 G: 保持可读 enter(0) 返 0");
+    ck_u(t19_cq_tail(cq_va), ct + 1u, "T66 G: 保持可读不复报（闩锁）");
+    t66_is(t66_read1(c, pfds[0]), 1, "T66 G: 读走 1 字节");
+    (void)t66_enter0(c, ring);
+    ck_ret(c, 0, "T66 G: 读空后 enter(0) 返 0");
+    ck_u(t19_cq_tail(cq_va), ct + 1u, "T66 G: 读空后扫描空管道无 CQE");
+    ct2 = t19_cq_drain(cq_va);
+    t66_is(t66_write1(c, pfds[1], 0x34), 1, "T66 G: 再写 1 字节");
+    (void)t66_enter0(c, ring);
+    ck_ret(c, 0, "T66 G: 消费后再写 enter(0) 返 0");
+    ck_u(t19_cq_tail(cq_va), ct2 + 1u, "T66 G: 消费后再写重新报告 1 条 CQE");
+    ck_u(t66_cqe_flags(cq_va, ct2 & 15u), T66_F_MORE,
+         "T66 G: 重新报告仍带 F_MORE");
+    t66_is((int32)t19_cqe_res(cq_va, ct2 & 15u), 1,
+           "T66 G: 重新报告 res=1");
+    ct3 = t19_cq_drain(cq_va);
+    (void)call(c, T_NR_CLOSE, (unsigned long)pfds[1], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T66 G: 关写端 -> 0");
+    (void)t66_enter0(c, ring);
+    ck_ret(c, 0, "T66 G: 关写端 enter(0) 返 0");
+    ck_u(t19_cq_tail(cq_va), ct3 + 1u, "T66 G: 关写端 MULTI 写出 1 条 CQE");
+    t66_is((int32)t19_cqe_res(cq_va, ct3 & 15u), 17,
+           "T66 G: 关写端 MULTI res=17(IN|HUP)");
+    ck_u(t66_cqe_flags(cq_va, ct3 & 15u), T66_F_MORE,
+         "T66 G: 关写端 HUP 仍带 F_MORE");
+    ct = t19_cq_drain(cq_va);
+    n = t66_sub(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_REMOVE, 0, 0ull,
+                0x6050ull, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0ull, 0x6051ull,
+                &r0, &f0, &ud0, &r1, &f1, &ud1);
+    ck_u(n, 2u, "T66 G: MULTI 取消写两条 CQE");
+    t66_is(r0, 0, "T66 G: MULTI 取消主 CQE.res=0");
+    t66_is(r1, -(int32)T66_ECANCELED, "T66 G: MULTI 取消追加 CQE.res=-125");
+    ck(ud1 == 0x6050ull, "T66 G: MULTI 取消追加 CQE.ud=原 ud");
+    ct = t19_cq_drain(cq_va);
+    (void)t66_enter0(c, ring);
+    ck_ret(c, 0, "T66 G: 取消后 enter(0) 返 0");
+    ck_u(t19_cq_tail(cq_va), ct, "T66 G: 取消后 MULTI 不再出 CQE");
+    /* 就绪管道提交 MULTI -> 立即 res=1 flags=0x2 */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t66_pipe(c, pfds);
+    t66_is(t66_write1(c, pfds[1], 0x44), 1, "T66 G: 先写 1 字节");
+    ct = t19_cq_drain(cq_va);
+    n = t66_sub(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_ADD, pfds[0], 0ull,
+                0ull, T66_MULTI, T66_POLLIN, 0u, 0u, 0u, 0u, 0u, 0ull,
+                0x6060ull, &r0, &f0, &ud0, &r1, &f1, &ud1);
+    ck_u(n, 1u, "T66 G: 就绪管道 MULTI 立即 1 条 CQE");
+    t66_is(r0, 1, "T66 G: 就绪管道 MULTI res=1");
+    ck_u(f0, T66_F_MORE, "T66 G: 就绪管道 MULTI flags=0x2");
+    ck(ud0 == 0x6060ull, "T66 G: 就绪管道 MULTI CQE.ud 回显");
+    ct = t19_cq_drain(cq_va);
+    (void)t66_enter0(c, ring);
+    ck_ret(c, 0, "T66 G: 就绪 MULTI 连续 enter(0) 返 0");
+    ck_u(t19_cq_tail(cq_va), ct, "T66 G: 就绪 MULTI 连续 enter 不复报");
+    (void)call(c, T_NR_CLOSE, (unsigned long)pfds[1], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T66 G: 关写端 -> 0");
+    ct = t19_cq_drain(cq_va);
+    (void)t66_enter0(c, ring);
+    ck_ret(c, 0, "T66 G: 关写端 enter(0) 返 0");
+    ck_u(t19_cq_tail(cq_va), ct + 1u, "T66 G: 关写端写出 1 条 CQE");
+    t66_is((int32)t19_cqe_res(cq_va, ct & 15u), 17,
+           "T66 G: 就绪 MULTI 关写端 res=17(IN|HUP)");
+    ck_u(t66_cqe_flags(cq_va, ct & 15u), T66_F_MORE,
+         "T66 G: 就绪 MULTI 关写端 flags=0x2");
+    ct = t19_cq_drain(cq_va);
+    n = t66_sub(c, ring, sq_va, cq_va, sqe_va, T66_OP_POLL_REMOVE, 0, 0ull,
+                0x6060ull, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0ull, 0x6061ull,
+                &r0, &f0, &ud0, &r1, &f1, &ud1);
+    ck_u(n, 2u, "T66 G: 就绪 MULTI 取消写两条 CQE");
+    t66_is(r0, 0, "T66 G: 就绪 MULTI 取消主 res=0");
+    t66_is(r1, -(int32)T66_ECANCELED, "T66 G: 就绪 MULTI 取消追加 res=-125");
+
+    /* ================= H. GETEVENTS 等待重放 ================= */
+#if defined(ARKRTOS_HOST_NO_PORT_RESTART)
+    {
+        uint32 saved_ms = g_ms;
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        g_block_ms = 0u;
+        g_ms = 60000u;
+        ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+        t66_pipe(c, pfds);
+        t66_pending(c, ring, sq_va, cq_va, sqe_va, pfds[0], T66_POLLIN, 0u,
+                    0x8000ull, "T66 H: pending poll ud=0x8000");
+        ct = t19_cq_drain(cq_va);
+        (void)call6x(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 0UL, 1UL,
+                     T66_GETEVENTS, 0UL, 0UL);
+        ck_pending(c, "T66 H: GETEVENTS(min=1) 空管道挂起重放");
+        ck_u((unsigned long)g_block_calls, 1UL, "T66 H: 睡一次时间片");
+        ck_u(t19_cq_tail(cq_va), ct, "T66 H: 等待中不写假 CQE");
+        t66_is(t66_write1(c, pfds[1], 0x55), 1, "T66 H: 阻塞期间写管道");
+        g_ms = 60100u;
+        (void)call6x(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 0UL, 1UL,
+                     T66_GETEVENTS, 0UL, 0UL);
+        ck_ret(c, 0, "T66 H: 重放扫描到就绪 -> enter 返 0");
+        ck_u(t19_cq_tail(cq_va), ct + 1u, "T66 H: 重放扫描写出 1 条 CQE");
+        t66_is((int32)t19_cqe_res(cq_va, ct & 15u), 1, "T66 H: CQE.res=1");
+        ck_u(t66_cqe_flags(cq_va, ct & 15u), 0u, "T66 H: CQE.flags=0");
+        ck(t19_cqe_ud(cq_va, ct & 15u) == 0x8000ull, "T66 H: CQE.ud 回显");
+        ct2 = t19_cq_drain(cq_va);
+        (void)call6x(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 0UL, 1UL,
+                     T66_GETEVENTS, 0UL, 0UL);
+        ck_pending(c, "T66 H: 等待槽清空后再次空等重新登记重放");
+        ck_u((unsigned long)g_block_calls, 2UL, "T66 H: 再睡一次");
+        ck_u(t19_cq_tail(cq_va), ct2, "T66 H: 无数据不误报完成");
+        g_restart_rc = -1;
+        g_ms = saved_ms;
+    }
+#endif
+
+    /* ================= I. 追加 CQE 的 CQ 满/溢出 与 eventfd 通知 ================= */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t66_pipe(c, pfds);
+    t66_pending(c, ring, sq_va, cq_va, sqe_va, pfds[0], T66_POLLIN, 0u,
+                0x9090ull, "T66 I: pending poll ud=0x9090");
+    u_put32(T19_GI(cq_va) + 0u, 0u);
+    u_put32(T19_GI(cq_va) + 4u, 0u);
+    u_put32(T19_GI(cq_va) + 16u, 0u);
+    for(i = 0u; i < 15u; i++)
+    {
+        pos = t19_sq_head(sq_va);
+        t52_sqe_ex(sqe_va, 0u, T19_OP_NOP, 0, 0ull, 0ull, 0u,
+                   0xE000ull + (unsigned long long)i, 0u, 0u);
+        t19_sq_arr(sq_va, 7u, pos, 0u);
+        t19_sq_tail(sq_va, pos + 1u);
+        (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 1UL, 0UL,
+                    0UL, 0UL);
+    }
+    ck_u(t19_cq_tail(cq_va), 15u, "T66 I: 先填 15 条 NOP CQE");
+    ck_u(t19_cq_ovf(cq_va), 0u, "T66 I: 15 条 NOP 不溢出");
+    pos = t19_sq_head(sq_va);
+    t52_sqe_ex(sqe_va, 0u, T66_OP_POLL_REMOVE, 0, 0ull, 0x9090ull, 0u,
+               0xE100ull, 0u, 0u);
+    t19_sq_arr(sq_va, 7u, pos, 0u);
+    t19_sq_tail(sq_va, pos + 1u);
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 1UL, 0UL, 0UL,
+                0UL);
+    ck_u(t19_cq_tail(cq_va), 16u, "T66 I: 主 CQE 写出到第 16 槽");
+    ck_u(t19_cq_ovf(cq_va), 1u, "T66 I: 追加取消 CQE 计入 overflow");
+    t66_is((int32)t19_cqe_res(cq_va, 15u), 0, "T66 I: 槽 15 主 CQE.res=0");
+    ck_u(t66_cqe_flags(cq_va, 15u), 0u, "T66 I: 槽 15 主 CQE.flags=0");
+    ck(t19_cqe_ud(cq_va, 15u) == 0xE100ull,
+       "T66 I: 槽 15 主 CQE.ud=请求 ud");
+    ck(t19_cqe_ud(cq_va, 0u) == 0xE000ull,
+       "T66 I: 槽 0 未被越界覆盖");
+    /* eventfd 通知：CQE 写出后计数增加 */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t66_pipe(c, pfds);
+    (void)call(c, T_NR_EVENTFD2, 0UL, (unsigned long)T_EFD_NONBLOCK, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T66 I: eventfd2 -> fd");
+    efd = (int)(int32)c->ret;
+    u_put32(T66_EFD_OFF, (uint32)efd);
+    t52_reg_ck(c, ring, 4u, u_ptr(T66_EFD_OFF), 1u, 0,
+               "T66 I: REGISTER_EVENTFD -> 0");
+    t66_pending(c, ring, sq_va, cq_va, sqe_va, pfds[0], T66_POLLIN, 0u,
+                0x9100ull, "T66 I: pending poll ud=0x9100");
+    t66_is(t66_write1(c, pfds[1], 0x66), 1, "T66 I: 写数据");
+    (void)t66_enter0(c, ring);
+    ck_ret(c, 0, "T66 I: 扫描写出 CQE enter 返 0");
+    (void)call(c, T_NR_READ, (unsigned long)efd, u_ptr(T66_EFD_OFF), 8UL, 0UL);
+    ck_ret(c, 8, "T66 I: eventfd 通知后可读");
+    ck_u((unsigned long)u_get64(T66_EFD_OFF), 1UL,
+         "T66 I: 1 条 CQE 通知 eventfd 计数=1");
+    fresh(c);
+}
+
+#endif /* ARKRTOS_USE_LINUX_SELECT == 1 && ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
+
+#if (ARKRTOS_USE_LINUX_SELECT != 1) && (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+/* T66：非 SELECT 档 POLL_ADD(6)/POLL_REMOVE(7) 未编入 -> 单条 -EINVAL flags=0。 */
+static void t_t66_off(t_ctx *c)
+{
+    int ring;
+    unsigned long sq_va, cq_va, sqe_va;
+    uint32 pos, ct;
+
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    memset(&g_user[T52_PROBE_OFF], 0, 1024u);
+    t52_reg_ck(c, ring, 8u, u_ptr(T52_PROBE_OFF), 64u, 0,
+               "T66 off: REGISTER_PROBE nr=64 -> 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
+         "T66 off: 非 SELECT 档 probe op6(POLL_ADD)=0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (7u * 8u) + 2u], 0u,
+         "T66 off: 非 SELECT 档 probe op7(POLL_REMOVE)=0");
+    pos = t19_sq_head(sq_va);
+    ct = t19_cq_drain(cq_va);
+    t52_sqe_ex(sqe_va, 0u, 6u, 0, 0ull, 0ull, 0u, 0x6601ull, 0u, 0u);
+    t19_sq_arr(sq_va, 7u, pos, 0u);
+    t19_sq_tail(sq_va, pos + 1u);
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 1UL, 0UL, 0UL,
+                0UL);
+    ck_ret(c, 1, "T66 off: 非 SELECT 档 POLL_ADD 提交 1");
+    ck_u(t19_cq_tail(cq_va), ct + 1u, "T66 off: POLL_ADD 写一条 CQE");
+    ck_u(t19_cqe_res(cq_va, ct & 15u), (uint32)(-T_EINVAL),
+         "T66 off: 非 SELECT 档 POLL_ADD -> -EINVAL");
+    ck_u(u_get32(T19_GI(cq_va) + 64u + ((ct & 15u) * 16u) + 12u), 0u,
+         "T66 off: POLL_ADD CQE.flags=0");
+    ck(t19_cqe_ud(cq_va, ct & 15u) == 0x6601ull,
+       "T66 off: POLL_ADD CQE.ud 回显");
+    pos = t19_sq_head(sq_va);
+    ct = t19_cq_drain(cq_va);
+    t52_sqe_ex(sqe_va, 0u, 7u, 0, 0ull, 0ull, 0u, 0x6602ull, 0u, 0u);
+    t19_sq_arr(sq_va, 7u, pos, 0u);
+    t19_sq_tail(sq_va, pos + 1u);
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 1UL, 0UL, 0UL,
+                0UL);
+    ck_ret(c, 1, "T66 off: 非 SELECT 档 POLL_REMOVE 提交 1");
+    ck_u(t19_cq_tail(cq_va), ct + 1u, "T66 off: POLL_REMOVE 写一条 CQE");
+    ck_u(t19_cqe_res(cq_va, ct & 15u), (uint32)(-T_EINVAL),
+         "T66 off: 非 SELECT 档 POLL_REMOVE -> -EINVAL");
+    ck_u(u_get32(T19_GI(cq_va) + 64u + ((ct & 15u) * 16u) + 12u), 0u,
+         "T66 off: POLL_REMOVE CQE.flags=0");
+    ck(t19_cqe_ud(cq_va, ct & 15u) == 0x6602ull,
+       "T66 off: POLL_REMOVE CQE.ud 回显");
+    fresh(c);
+}
+#endif
 
 #if (ARKRTOS_USE_LINUX_SOCKET != 1) && (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
 /* T65：非 SOCKET 档 SEND_ZC(47)/SENDMSG_ZC(48) 未编入 -> 单条 -EINVAL。 */
@@ -47527,6 +48407,7 @@ int main(void)
     t_t37(&c);
 #if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
     t_t60(&c);
+    t_t66(&c);
 #endif
 #endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
@@ -47542,6 +48423,9 @@ int main(void)
 #endif
 #if (ARKRTOS_USE_LINUX_SOCKET != 1)
     t_t65_off(&c);
+#endif
+#if (ARKRTOS_USE_LINUX_SELECT != 1)
+    t_t66_off(&c);
 #endif
 #if (ARKRTOS_USE_PAGING_DEMAND == 1)
     t_mapfixed(&c);

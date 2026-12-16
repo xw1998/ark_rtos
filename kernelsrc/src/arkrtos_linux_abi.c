@@ -906,6 +906,7 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_ENOKEY                  (126)   /* 没有这把钥匙 */
 #define LX_EKEYEXPIRED             (127)
 #define LX_EKEYREVOKED             (128)
+#define LX_ECANCELED              (125)   /* T66：io_uring POLL_REMOVE 取消原 poll */
 
 /* 每个任务可见的 fd 上限；0/1/2 是标准流，不占表项。 */
 #define LX_MAX_FD                   (8u)
@@ -2635,6 +2636,25 @@ static lx_xattr_t s_xattr[LX_XATTR_MAX];
 #define LX_URING_ZC_USAGE_COPIED    (0x80000000u) /* T65：通知 CQE res 的 usage 编码 */
 #define LX_URING_OP_FIXED_FD_INSTALL (54u)  /* T59：固定槽装成新 fd */
 #define LX_URING_OP_FTRUNCATE       (55u)   /* T59：off@8 为新长度截断 */
+#define LX_URING_OP_POLL_ADD        (6u)    /* T66：poll 异步等待登记（SELECT 档） */
+#define LX_URING_OP_POLL_REMOVE     (7u)    /* T66：poll 取消/更新（SELECT 档） */
+#define LX_URING_POLL_ADD_MULTI     (0x1u)  /* T66：IORING_POLL_ADD_MULTI */
+#define LX_URING_POLL_UPDATE_EVENTS (0x2u)  /* T66：IORING_POLL_UPDATE_EVENTS */
+#define LX_URING_POLL_UPDATE_USER_DATA (0x4u) /* T66：IORING_POLL_UPDATE_USER_DATA */
+#define LX_URING_POLL_MAX           (16u)   /* T66：每环 pending poll 表定长（边界 4） */
+#define LX_URING_EXEC_PENDING       ((int32)0x5A5A0001) /* T66：exec 返回「已登记 pending、无 CQE」哨兵 */
+
+/* T66：pending poll 条目（POLL_ADD 挂起/多-shot 常驻）。不持文件引用，只记 fd 号。 */
+typedef struct
+{
+    uint8  used;
+    uint8  multi;       /* 1 = IORING_POLL_ADD_MULTI 多-shot 条目 */
+    uint8  reported;    /* 多-shot 已报告闩锁（1 = 同一就绪位不再重复报） */
+    uint16 rep_rev;     /* 上次报告的 revents（就绪位变化如加入 HUP 重新报） */
+    int32  fd;
+    uint32 events;      /* poll 掩码（低 16 位） */
+    lx_u64 user_data;
+} lx_uring_poll_t;
 
 typedef struct
 {
@@ -2670,6 +2690,9 @@ typedef struct
     uint32 cq_flags;        /* T65：本次主 CQE 的 flags（0 或 F_MORE） */
     uint8  cq_extra_n;      /* T65：本次额外通知 CQE 条数（0 或 1） */
     uint32 cq_extra_res;    /* T65：通知 CQE 的 res（0 或 0x80000000） */
+    lx_u64 cq_extra_ud;     /* T66：追加 CQE 的 user_data（默认同主 CQE） */
+    uint32 cq_extra_flags;  /* T66：追加 CQE 的 flags（F_NOTIF 或 0） */
+    lx_uring_poll_t poll[LX_URING_POLL_MAX];    /* T66：pending poll 表 */
 } lx_uring_t;
 
 static lx_uring_t s_uring[LX_URING_MAX];
@@ -23552,15 +23575,34 @@ static uint16 lx_poll_revents(int32 fd, uint16 events)
     {
         return (uint16)LX_POLLNVAL;
     }
+    idx = (fd <= 2) ? lx_std_slot(fd) : lx_fd_find(fd);
     if(((events & (uint16)LX_POLLIN) != 0u) && (lx_sel_rd_ready(fd) != 0u))
     {
-        rev |= (uint16)LX_POLLIN;
+        /* T66：管道读端空且写者全关时 Linux 只报 POLLHUP，不报 POLLIN
+         * （lx_sel_rd_ready 为 select 的 EOF 可读语义仍返回 1，这里在
+         * poll revents 口径上把该位扣掉）。 */
+        uint8 eof_only = 0u;
+
+        if((idx >= 0) && (s_fd[idx].kind == LX_FD_PIPE_R))
+        {
+            int32 pi = (int32)s_fd[idx].pipe;
+
+            if((pi >= 0) && (pi < (int32)LX_PIPE_MAX) &&
+               (s_pipe[pi].used != 0u) && (s_pipe[pi].count == 0u) &&
+               (s_pipe[pi].writers == 0u))
+            {
+                eof_only = 1u;
+            }
+        }
+        if(eof_only == 0u)
+        {
+            rev |= (uint16)LX_POLLIN;
+        }
     }
     if(((events & (uint16)LX_POLLOUT) != 0u) && (lx_sel_wr_ready(fd) != 0u))
     {
         rev |= (uint16)LX_POLLOUT;
     }
-    idx = (fd <= 2) ? lx_std_slot(fd) : lx_fd_find(fd);
     if(idx >= 0)
     {
         if(s_fd[idx].kind == LX_FD_PIPE_R)
@@ -24781,6 +24823,42 @@ static uint32 lx_ep_raw_out(const lx_ep_item_t *it)
     return out;
 }
 
+/* T66：被监视 fd 上发生读消费（管道/eventfd/socketpair 读走数据）后，清掉
+ * 指向该 fd 的 MULTI poll 条目的「已报告」闩锁，下一次扫描才重新报告。 */
+static void lx_uring_poll_consume(int32 fd_idx)
+{
+    int32  oi;
+    uint32 i;
+
+    if(fd_idx < 0)
+    {
+        return;
+    }
+    for(oi = 0; oi < (int32)LX_URING_MAX; oi++)
+    {
+        if(s_uring[oi].used == 0u)
+        {
+            continue;
+        }
+        for(i = 0u; i < LX_URING_POLL_MAX; i++)
+        {
+            lx_uring_poll_t *pp = &s_uring[oi].poll[i];
+            int32 pidx;
+
+            if((pp->used == 0u) || (pp->multi == 0u) || (pp->reported == 0u))
+            {
+                continue;
+            }
+            pidx = (pp->fd <= 2) ? lx_std_slot(pp->fd) : lx_fd_find(pp->fd);
+            if(pidx == fd_idx)
+            {
+                pp->reported = 0u;
+                pp->rep_rev = 0u;
+            }
+        }
+    }
+}
+
 /* T37：读走数据后若该对象已不再就绪，把指向它的 ET watch 的 et_last 清 0
  * （下一次就绪重新成为新边沿；多条 watch / 多个 epoll 实例一并扫）。 */
 static void lx_ep_edge_consume(int32 idx)
@@ -24792,6 +24870,7 @@ static void lx_ep_edge_consume(int32 idx)
     {
         return;
     }
+    lx_uring_poll_consume(idx);
     for(e = 0; e < (int32)LX_EP_MAX; e++)
     {
         if(s_ep[e].used == 0u)
@@ -26471,6 +26550,18 @@ static void lx_uring_clear_tables(int32 oi)
     s_uring[oi].cq_flags = 0u;
     s_uring[oi].cq_extra_n = 0u;
     s_uring[oi].cq_extra_res = 0u;
+    s_uring[oi].cq_extra_ud = 0ull;
+    s_uring[oi].cq_extra_flags = 0u;
+    for(i = 0u; i < LX_URING_POLL_MAX; i++)
+    {
+        s_uring[oi].poll[i].used = 0u;
+        s_uring[oi].poll[i].multi = 0u;
+        s_uring[oi].poll[i].reported = 0u;
+        s_uring[oi].poll[i].rep_rev = 0u;
+        s_uring[oi].poll[i].fd = 0;
+        s_uring[oi].poll[i].events = 0u;
+        s_uring[oi].poll[i].user_data = 0ull;
+    }
     for(i = 0u; i < LX_URING_FIXED_BUFS_MAX; i++)
     {
         s_uring[oi].bv[i].base = 0ul;
@@ -26872,7 +26963,7 @@ static int32 lx_xattr_get_size0(const char *path, const char *name)
     return (int32)p_a->vlen;
 }
 
-/* probe：已实现的 opcode 位（0/1/2/3/4/5/8/9/10/13/16/17/18/19/20/21/22/23/24/25/26/27/28/29/30/33/34/35/36/37/38/39/41/42/43/44/45/47/48/54/55，T65 起 41 位；SOCKET 档 9/10/13/16/26/27/45/47/48 位为 1，无 SELECT 档 epoll 不编，29 位为 0）。 */
+/* probe：已实现的 opcode 位（0/1/2/3/4/5/6/7/8/9/10/13/16/17/18/19/20/21/22/23/24/25/26/27/28/29/30/33/34/35/36/37/38/39/41/42/43/44/45/47/48/54/55，T66 起 SELECT 档 43 位、非 SELECT 40 位；SOCKET 档 9/10/13/16/26/27/45/47/48 位为 1，无 SELECT 档 epoll/poll 不编，29/6/7 位为 0）。 */
 static uint8 lx_uring_op_supported(uint32 op)
 {
     switch(op)
@@ -26895,6 +26986,8 @@ static uint8 lx_uring_op_supported(uint32 op)
     case LX_URING_OP_OPENAT2:
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     case LX_URING_OP_EPOLL_CTL:     /* T60：epoll_ctl（依赖 SELECT 档 epoll 对象） */
+    case LX_URING_OP_POLL_ADD:      /* T66：poll 异步等待登记（依赖 SELECT 档就绪判定） */
+    case LX_URING_OP_POLL_REMOVE:   /* T66：poll 取消/更新（依赖 SELECT 档就绪判定） */
 #endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     case LX_URING_OP_SENDMSG:       /* T63：sendmsg(2) 受限实现（SOCKET 档） */
@@ -27050,6 +27143,7 @@ static int32 lx_uring_zc_done(int32 oi, int32 res, uint32 ioprio)
     s_uring[oi].cq_extra_n = 1u;
     s_uring[oi].cq_extra_res = ((ioprio & (uint32)LX_URING_ZC_REPORT_USAGE) != 0u)
                                ? (uint32)LX_URING_ZC_USAGE_COPIED : 0u;
+    s_uring[oi].cq_extra_flags = (uint32)LX_URING_CQE_F_NOTIF;
     return res;
 }
 #endif
@@ -27080,7 +27174,9 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
          * -EINVAL. */
         if(((sflags & (uint8)(~LX_URING_SQE_IO_LINK & 0xFFu)) != 0u) ||
            ((opcode != LX_URING_OP_SEND_ZC) &&
-            (opcode != LX_URING_OP_SENDMSG_ZC)))
+            (opcode != LX_URING_OP_SENDMSG_ZC) &&
+            (opcode != LX_URING_OP_POLL_ADD) &&
+            (opcode != LX_URING_OP_POLL_REMOVE)))
         {
             return -LX_EINVAL;      /* unknown SQE flag */
         }
@@ -28671,6 +28767,149 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
         return lx_uring_rw(f, ua, len, off,
                            (opcode == LX_URING_OP_WRITE_FIXED) ? 1u : 0u);
     }
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    /* T66：io_uring POLL_ADD(6) —— 异步 poll 登记/立即完成。
+     * 判序对齐 WSL 6.18：prep（ioprio/personality/buf_index/off/addr 非 0、
+     * len>1 → -EINVAL）先于 fd；fd 经 pick_file（-EBADF）；FIXED_FILE 不映射
+     * 固定槽（边界 5，统一 -EBADF）；就绪判定复用 ppoll 同口径 lx_poll_revents；
+     * 未就绪登记 pending（表满 -ENOMEM）；len=1(MULTI) 就绪时仍登记并置闩锁。 */
+    case LX_URING_OP_POLL_ADD:
+    {
+        uint32 pers = (uint32)sqe[42] | (((uint32)sqe[43]) << 8);
+        uint32 events;
+        uint16 rev;
+        uint32 slot;
+        uint8  multi;
+        uint32 j;
+
+        if((ioprio != 0u) || (pers != 0u) || (bindex != 0u) ||
+           (off != 0ull) || (addr != 0ull) || (len > 1u))
+        {
+            return -LX_EINVAL;
+        }
+        if(is_fixed != 0u)
+        {
+            return -LX_EBADF;
+        }
+        f = lx_uring_pick_file(oi, 0u, fd);
+        if(f == 0)
+        {
+            return -LX_EBADF;
+        }
+        events = f28 & 0xFFFFu;
+        multi = (len == (uint32)LX_URING_POLL_ADD_MULTI) ? 1u : 0u;
+        rev = lx_poll_revents(fd, (uint16)events);
+        slot = LX_URING_POLL_MAX;
+        if((rev == 0u) || (multi != 0u))
+        {
+            for(j = 0u; j < LX_URING_POLL_MAX; j++)
+            {
+                if(s_uring[oi].poll[j].used == 0u)
+                {
+                    slot = j;
+                    break;
+                }
+            }
+            if(slot >= LX_URING_POLL_MAX)
+            {
+                return -LX_ENOMEM;
+            }
+            s_uring[oi].poll[slot].used = 1u;
+            s_uring[oi].poll[slot].multi = multi;
+            s_uring[oi].poll[slot].reported = 0u;
+            s_uring[oi].poll[slot].rep_rev = 0u;
+            s_uring[oi].poll[slot].fd = fd;
+            s_uring[oi].poll[slot].events = events;
+            s_uring[oi].poll[slot].user_data = lx_uring_le64(sqe + 32u);
+        }
+        if(rev == 0u)
+        {
+            return LX_URING_EXEC_PENDING;
+        }
+        if(multi != 0u)
+        {
+            s_uring[oi].poll[slot].reported = 1u;
+            s_uring[oi].poll[slot].rep_rev = rev;
+            s_uring[oi].cq_flags = (uint32)LX_URING_CQE_F_MORE;
+        }
+        return (int32)rev;
+    }
+    /* T66：io_uring POLL_REMOVE(7) —— 取消/更新 pending poll 条目。
+     * 字段：addr@16=目标 user_data；user_data@32=本条请求 ud；len@24=flags
+     * （0x1 MULTI 位容忍但不改属性、0x2 UPDATE_EVENTS、0x4 UPDATE_USER_DATA）。
+     * 无更新位 → 删条目并返回 0，主 CQE 之后追加原条目的 -ECANCELED CQE；
+     * 有更新位 → 改事件掩码/ud，条目保留，返回 0；找不到目标 -ENOENT；
+     * fd@4/addr3@48/IOSQE_FIXED_FILE 忽略。 */
+    case LX_URING_OP_POLL_REMOVE:
+    {
+        uint32 pers = (uint32)sqe[42] | (((uint32)sqe[43]) << 8);
+        uint8  upd_ev = ((len & (uint32)LX_URING_POLL_UPDATE_EVENTS) != 0u) ? 1u : 0u;
+        uint8  upd_ud = ((len & (uint32)LX_URING_POLL_UPDATE_USER_DATA) != 0u) ? 1u : 0u;
+        int32  found = -1;
+        uint32 j;
+
+        if((ioprio != 0u) || (pers != 0u) || (bindex != 0u) || (sin != 0))
+        {
+            return -LX_EINVAL;
+        }
+        if((len & ~(uint32)(LX_URING_POLL_ADD_MULTI | LX_URING_POLL_UPDATE_EVENTS |
+                            LX_URING_POLL_UPDATE_USER_DATA)) != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if(len == (uint32)LX_URING_POLL_ADD_MULTI)
+        {
+            return -LX_EINVAL;
+        }
+        if(((upd_ev == 0u) && (f28 != 0u)) || ((upd_ud == 0u) && (off != 0ull)))
+        {
+            return -LX_EINVAL;
+        }
+        for(j = 0u; j < LX_URING_POLL_MAX; j++)
+        {
+            if((s_uring[oi].poll[j].used != 0u) &&
+               (s_uring[oi].poll[j].user_data == addr))
+            {
+                found = (int32)j;
+                break;
+            }
+        }
+        if(found < 0)
+        {
+            return -LX_ENOENT;
+        }
+        {
+            lx_uring_poll_t *pp = &s_uring[oi].poll[found];
+
+            if(upd_ev != 0u)
+            {
+                pp->events = f28 & 0xFFFFu;
+                pp->reported = 0u;
+                pp->rep_rev = 0u;
+            }
+            if(upd_ud != 0u)
+            {
+                pp->user_data = off;
+            }
+            if((upd_ev != 0u) || (upd_ud != 0u))
+            {
+                return 0;
+            }
+            s_uring[oi].cq_extra_n = 1u;
+            s_uring[oi].cq_extra_res = (uint32)(-LX_ECANCELED);
+            s_uring[oi].cq_extra_ud = pp->user_data;
+            s_uring[oi].cq_extra_flags = 0u;
+            pp->used = 0u;
+            pp->multi = 0u;
+            pp->reported = 0u;
+            pp->rep_rev = 0u;
+            pp->fd = 0;
+            pp->events = 0u;
+            pp->user_data = 0ull;
+        }
+        return 0;
+    }
+#endif
     default:
         return -LX_EINVAL;
     }
@@ -28694,6 +28933,94 @@ static void lx_uring_notify(int32 oi)
     (void)oi;
 #endif
 }
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+/* T66：扫描 pending poll 表 —— 对每个条目按 lx_poll_revents（ppoll 同口径）
+ * 求值：已就绪的非 MULTI 条目写一条 CQE（res=revents、flags=0）并移除；
+ * MULTI 条目受「已报告」闩锁约束（同一 revents 不重复报，revents==0 或
+ * 读消费钩子 lx_uring_poll_consume 清闩锁；就绪位变化如加入 HUP 视为新
+ * 一次报告），CQE 恒带 F_MORE 且条目常驻；fd 失效（POLLNVAL）写 res=0x20
+ * 并移除（边界 3）。返回新的 CQ tail，调用方负责写回 cq_va+4。 */
+static uint32 lx_uring_poll_scan(int32 oi, uint32 cq_head, uint32 cq_tail)
+{
+    uint32 i;
+    uint8  cqe[16u];
+
+    for(i = 0u; i < LX_URING_POLL_MAX; i++)
+    {
+        lx_uring_poll_t *pp = &s_uring[oi].poll[i];
+        uint16 rev;
+        uint32 flags;
+        uint8  drop = 0u;
+
+        if(pp->used == 0u)
+        {
+            continue;
+        }
+        rev = lx_poll_revents(pp->fd, (uint16)pp->events);
+        if(rev == (uint16)LX_POLLNVAL)
+        {
+            flags = 0u;
+            drop = 1u;
+        }
+        else if(pp->multi != 0u)
+        {
+            if(rev == 0u)
+            {
+                pp->reported = 0u;
+                pp->rep_rev = 0u;
+                continue;
+            }
+            if((pp->reported != 0u) && ((uint16)pp->rep_rev == rev))
+            {
+                continue;
+            }
+            pp->reported = 1u;
+            pp->rep_rev = rev;
+            flags = (uint32)LX_URING_CQE_F_MORE;
+        }
+        else
+        {
+            if(rev == 0u)
+            {
+                continue;
+            }
+            flags = 0u;
+            drop = 1u;
+        }
+        if((cq_tail - cq_head) >= s_uring[oi].cq_entries)
+        {
+            uint32 ovf = 0u;
+
+            (void)lx_uring_get32(s_uring[oi].cq_va + 16u, &ovf);
+            (void)lx_uring_put32(s_uring[oi].cq_va + 16u, ovf + 1u);
+        }
+        else
+        {
+            lx_uring_le64_put(cqe, pp->user_data);
+            lx_uring_le32_put(cqe + 8u, (uint32)((int32)rev));
+            lx_uring_le32_put(cqe + 12u, flags);
+            (void)arkrtos_copy_to_user(
+                    (void *)(unsigned long)(s_uring[oi].cq_va + 64u +
+                        ((cq_tail & s_uring[oi].cq_mask) * 16ul)),
+                    cqe, 16u);
+            cq_tail++;
+            lx_uring_notify(oi);
+        }
+        if(drop != 0u)
+        {
+            pp->used = 0u;
+            pp->multi = 0u;
+            pp->reported = 0u;
+            pp->rep_rev = 0u;
+            pp->fd = 0;
+            pp->events = 0u;
+            pp->user_data = 0ull;
+        }
+    }
+    return cq_tail;
+}
+#endif
 
 /* io_uring_setup(425)：建对象、装 fd、回填 params。 */
 /* io_uring_setup(425)：T53 起按 120 字节 struct io_uring_params 先拷入再
@@ -29172,6 +29499,10 @@ static int32 lx_uring_enter(void *p_ctx)
         (void)lx_uring_get32(s_uring[oi].cq_va + 0u, &cq_head);
         (void)lx_uring_get32(s_uring[oi].cq_va + 4u, &cq_tail);
         cq_tail_local = cq_tail;
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+        /* T66：先扫描 pending poll 表 —— 已就绪的条目先出 CQE，再执行本批 SQE。 */
+        cq_tail_local = lx_uring_poll_scan(oi, cq_head, cq_tail_local);
+#endif
 
         for(i = 0u; i < n; i++)
         {
@@ -29187,6 +29518,8 @@ static int32 lx_uring_enter(void *p_ctx)
             s_uring[oi].cq_flags = 0u;
             s_uring[oi].cq_extra_n = 0u;
             s_uring[oi].cq_extra_res = 0u;
+            s_uring[oi].cq_extra_ud = 0ull;
+            s_uring[oi].cq_extra_flags = 0u;
             if((s_uring[oi].setup_flags & LX_URING_SETUP_NO_SQARRAY) != 0u)
             {
                 /* T53：NO_SQARRAY 下 SQE 直接按 pos & sq_mask 索引，不读 array */
@@ -29213,7 +29546,12 @@ static int32 lx_uring_enter(void *p_ctx)
                         (const void *)(unsigned long)(s_uring[oi].sqe_va +
                             ((unsigned long)slot * 64ul)), 64u);
                 user_data = lx_uring_le64(sqe + 32u);
+                s_uring[oi].cq_extra_ud = user_data;
                 res = lx_uring_exec(p_ctx, oi, sqe);
+                if(res == LX_URING_EXEC_PENDING)
+                {
+                    continue;       /* T66：POLL_ADD 已登记 pending/多-shot，本次无 CQE */
+                }
                 if(res == LX_RET_RETRY)
                 {
                     /* T61：同步内联的阻塞 opcode 挂起时整条 enter 重放——
@@ -29261,9 +29599,9 @@ static int32 lx_uring_enter(void *p_ctx)
                 }
                 else
                 {
-                    lx_uring_le64_put(cqe, user_data);
+                    lx_uring_le64_put(cqe, s_uring[oi].cq_extra_ud);
                     lx_uring_le32_put(cqe + 8u, s_uring[oi].cq_extra_res);
-                    lx_uring_le32_put(cqe + 12u, (uint32)LX_URING_CQE_F_NOTIF);
+                    lx_uring_le32_put(cqe + 12u, s_uring[oi].cq_extra_flags);
                     (void)arkrtos_copy_to_user(
                             (void *)(unsigned long)(s_uring[oi].cq_va + 64u +
                                 ((cq_tail_local & s_uring[oi].cq_mask) * 16ul)),
@@ -29337,6 +29675,18 @@ static int32 lx_uring_enter(void *p_ctx)
 
         (void)lx_uring_get32(s_uring[oi].cq_va + 0u, &rhead);
         (void)lx_uring_get32(s_uring[oi].cq_va + 4u, &rtail);
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+        {
+            /* T66：GETEVENTS 重放时先扫描 pending poll 表，就绪即写 CQE 并结束等待。 */
+            uint32 rtail0 = rtail;
+
+            rtail = lx_uring_poll_scan(oi, rhead, rtail);
+            if(rtail != rtail0)
+            {
+                (void)lx_uring_put32(s_uring[oi].cq_va + 4u, rtail);
+            }
+        }
+#endif
         if((rtail - rhead) >= wait_min)
         {
             return lx_uring_wait_end(me, (int32)nsubmit);
@@ -33439,8 +33789,7 @@ static int32 lx_vmsplice(void *p_ctx)
 #define LX_IOCB_FLAG_RESFD  (1u)
 #define LX_IOCB_FLAG_IOPRIO (2u)
 
-/* T49：IOCB_CMD_POLL —— res 子集常量（与 ppoll 同值同子集）与取消事件号。 */
-#define LX_ECANCELED        (125)
+/* T49：IOCB_CMD_POLL —— res 子集常量（与 ppoll 同值同子集）；取消事件号 LX_ECANCELED 已上移到 errno 区（T66）。 */
 #define LX_AIO_POLLIN       (0x0001u)
 #define LX_AIO_POLLOUT      (0x0004u)
 #define LX_AIO_POLLERR      (0x0008u)
