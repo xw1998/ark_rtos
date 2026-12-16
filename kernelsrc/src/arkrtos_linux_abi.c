@@ -2651,6 +2651,23 @@ static lx_xattr_t s_xattr[LX_XATTR_MAX];
 #define LX_URING_TIMEOUT_ETIME_SUCCESS (0x20u) /* T67：接受但到期仍 -ETIME（WSL 6.18 实测） */
 #define LX_URING_TIMEOUT_MULTISHOT  (0x40u) /* T67：多-shot 周期复报（CQE 带 F_MORE） */
 #define LX_URING_TIMEOUT_MAX        (16u)   /* T67：每环 pending timeout 表定长（边界 11） */
+#define LX_URING_OP_ASYNC_CANCEL    (14u)   /* T68：io_uring 异步取消（八档全编入） */
+#define LX_URING_CANCEL_ALL         (0x1u)  /* T68：IORING_ASYNC_CANCEL_ALL */
+#define LX_URING_CANCEL_FD          (0x2u)  /* T68：按文件匹配 */
+#define LX_URING_CANCEL_ANY         (0x4u)  /* T68：忽略键匹配全部 pending */
+#define LX_URING_CANCEL_FD_FIXED    (0x8u)  /* T68：FD 键按固定文件表解析 */
+#define LX_URING_CANCEL_USERDATA    (0x10u) /* T68：按 user_data 匹配（与 FD/OP 叠加） */
+#define LX_URING_CANCEL_OP          (0x20u) /* T68：按 opcode（len@24 低 8 位）匹配 */
+#define LX_URING_CANCEL_MASK        (0x3Fu) /* T68：合法 cancel_flags 掩码 */
+#define LX_URING_XCQE_MAX           (32u)   /* T68：每环多条追加取消 CQE 上限（16+16） */
+
+/* T68：ASYNC_CANCEL 多条追加 CQE 条目（主 CQE 之后逐条写出）。 */
+typedef struct
+{
+    lx_u64 user_data;
+    int32  res;
+    uint32 flags;
+} lx_uring_xcqe_t;
 
 /* T67：pending timeout 条目（TIMEOUT 挂起/多-shot 常驻）。 */
 typedef struct
@@ -2712,6 +2729,8 @@ typedef struct
     uint32 cq_extra_flags;  /* T66：追加 CQE 的 flags（F_NOTIF 或 0） */
     lx_uring_poll_t poll[LX_URING_POLL_MAX];    /* T66：pending poll 表 */
     lx_uring_timeout_t tmo[LX_URING_TIMEOUT_MAX]; /* T67：pending timeout 表 */
+    lx_uring_xcqe_t xcqe[LX_URING_XCQE_MAX];    /* T68：多条追加取消 CQE */
+    uint8  xcqe_n;          /* T68：本次 xcqe[] 有效条数 */
 } lx_uring_t;
 
 static lx_uring_t s_uring[LX_URING_MAX];
@@ -26571,6 +26590,13 @@ static void lx_uring_clear_tables(int32 oi)
     s_uring[oi].cq_extra_res = 0u;
     s_uring[oi].cq_extra_ud = 0ull;
     s_uring[oi].cq_extra_flags = 0u;
+    s_uring[oi].xcqe_n = 0u;
+    for(i = 0u; i < LX_URING_XCQE_MAX; i++)
+    {
+        s_uring[oi].xcqe[i].user_data = 0ull;
+        s_uring[oi].xcqe[i].res = 0;
+        s_uring[oi].xcqe[i].flags = 0u;
+    }
     for(i = 0u; i < LX_URING_POLL_MAX; i++)
     {
         s_uring[oi].poll[i].used = 0u;
@@ -26990,7 +27016,7 @@ static int32 lx_xattr_get_size0(const char *path, const char *name)
     return (int32)p_a->vlen;
 }
 
-/* probe：已实现的 opcode 位（T67 起加 11/12，八档全编入：都无 31→33 位、仅 SELECT 34→36 位、仅 SOCKET 40→42 位、SELECT+SOCKET 43→45 位；SOCKET 档 9/10/13/16/26/27/45/47/48 位为 1，无 SELECT 档 epoll/poll 不编，29/6/7 位为 0）。 */
+/* probe：已实现的 opcode 位（T68 起加 14，八档全编入：都无 34 位、仅 SELECT 37 位、仅 SOCKET 43 位、SELECT+SOCKET 46 位；SOCKET 档 9/10/13/16/26/27/45/47/48 位为 1，无 SELECT 档 epoll/poll 不编，29/6/7 位为 0）。 */
 static uint8 lx_uring_op_supported(uint32 op)
 {
     switch(op)
@@ -27029,6 +27055,7 @@ static uint8 lx_uring_op_supported(uint32 op)
 #endif
     case LX_URING_OP_TIMEOUT:       /* T67：io_uring 超时（八档全编入） */
     case LX_URING_OP_TIMEOUT_REMOVE: /* T67：取消 pending 超时（八档全编入） */
+    case LX_URING_OP_ASYNC_CANCEL:  /* T68：io_uring 异步取消（八档全编入） */
     case LX_URING_OP_SPLICE:
     case LX_URING_OP_TEE:
     case LX_URING_OP_SHUTDOWN:
@@ -27207,7 +27234,8 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
             (opcode != LX_URING_OP_POLL_ADD) &&
             (opcode != LX_URING_OP_POLL_REMOVE) &&
             (opcode != LX_URING_OP_TIMEOUT) &&
-            (opcode != LX_URING_OP_TIMEOUT_REMOVE)))
+            (opcode != LX_URING_OP_TIMEOUT_REMOVE) &&
+            (opcode != LX_URING_OP_ASYNC_CANCEL)))
         {
             return -LX_EINVAL;      /* unknown SQE flag */
         }
@@ -29114,6 +29142,177 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
         s_uring[oi].tmo[found].user_data = 0ull;
         return 0;
     }
+    /* T68：io_uring ASYNC_CANCEL(14) —— 取消本层两张 pending 表（timeout 与
+     * SELECT 档 poll）中的条目。字段：addr@16=目标 user_data；fd@4=目标 fd
+     * （FD 位时）；cancel_flags 读 rw_flags@28；len@24=目标 opcode（OP 位时取
+     * 低 8 位，非 OP 忽略）；off/splice_fd_in/ioprio/personality 非 0、非法
+     * cancel_flags、FD|ANY/OP|ANY 互斥 → -EINVAL；buf_index/addr3 忽略。
+     * FD 位先经 pick_file 解析（FD_FIXED 或 IOSQE_FIXED_FILE 走固定文件表，
+     * 失败 -EBADF 先于匹配）；匹配按打开文件描述号 ofd 比较（timeout 无文件
+     * 永不匹配 FD）；ANY 忽略一切键匹配全部；ALL/ANY 回命中条数（0 回 0）、
+     * 否则命中一条回 0、无命中 -ENOENT；每条命中追加 -ECANCELED CQE，扫描序
+     * poll 表先、timeout 表后。 */
+    case LX_URING_OP_ASYNC_CANCEL:
+    {
+        uint32 pers = (uint32)sqe[42] | (((uint32)sqe[43]) << 8);
+        uint32 cf = f28;
+        uint8  all;
+        uint8  match_ud;
+        uint8  use_fixed = 0u;
+        uint8  opq = (uint8)(len & 0xFFu);
+        const lx_fd_t *tf = 0;
+        int32  hit_n = 0;
+        uint32 j;
+
+        if((off != 0ull) || (sin != 0) || (ioprio != 0u) || (pers != 0u))
+        {
+            return -LX_EINVAL;
+        }
+        if((cf & ~(uint32)LX_URING_CANCEL_MASK) != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if(((cf & (uint32)LX_URING_CANCEL_FD) != 0u) &&
+           ((cf & (uint32)LX_URING_CANCEL_ANY) != 0u))
+        {
+            return -LX_EINVAL;
+        }
+        if(((cf & (uint32)LX_URING_CANCEL_OP) != 0u) &&
+           ((cf & (uint32)LX_URING_CANCEL_ANY) != 0u))
+        {
+            return -LX_EINVAL;
+        }
+        if((cf & (uint32)LX_URING_CANCEL_FD) != 0u)
+        {
+            use_fixed = ((((cf & (uint32)LX_URING_CANCEL_FD_FIXED) != 0u) ||
+                          (is_fixed != 0u)) ? 1u : 0u);
+            tf = lx_uring_pick_file(oi, use_fixed, fd);
+            if(tf == 0)
+            {
+                return -LX_EBADF;
+            }
+        }
+        all = (((cf & (uint32)(LX_URING_CANCEL_ALL | LX_URING_CANCEL_ANY)) != 0u) ? 1u : 0u);
+        match_ud = ((((cf & (uint32)(LX_URING_CANCEL_FD | LX_URING_CANCEL_OP)) == 0u) ||
+                     ((cf & (uint32)LX_URING_CANCEL_USERDATA) != 0u)) ? 1u : 0u);
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+        for(j = 0u; j < LX_URING_POLL_MAX; j++)
+        {
+            lx_uring_poll_t *pp = &s_uring[oi].poll[j];
+            uint8  m = 0u;
+            int32  pidx;
+
+            if(pp->used == 0u)
+            {
+                continue;
+            }
+            if((cf & (uint32)LX_URING_CANCEL_ANY) != 0u)
+            {
+                m = 1u;
+            }
+            else
+            {
+                m = 1u;
+                if((cf & (uint32)LX_URING_CANCEL_FD) != 0u)
+                {
+                    pidx = lx_fd_find(pp->fd);
+                    if((pidx < 0) || (s_fd[pidx].ofd == 0u) ||
+                       (s_fd[pidx].ofd != tf->ofd))
+                    {
+                        m = 0u;
+                    }
+                }
+                if((m != 0u) && ((cf & (uint32)LX_URING_CANCEL_OP) != 0u) &&
+                   (opq != (uint8)LX_URING_OP_POLL_ADD))
+                {
+                    m = 0u;
+                }
+                if((m != 0u) && (match_ud != 0u) && (pp->user_data != addr))
+                {
+                    m = 0u;
+                }
+            }
+            if(m != 0u)
+            {
+                if(s_uring[oi].xcqe_n < (uint8)LX_URING_XCQE_MAX)
+                {
+                    s_uring[oi].xcqe[s_uring[oi].xcqe_n].user_data = pp->user_data;
+                    s_uring[oi].xcqe[s_uring[oi].xcqe_n].res = -LX_ECANCELED;
+                    s_uring[oi].xcqe[s_uring[oi].xcqe_n].flags = 0u;
+                    s_uring[oi].xcqe_n++;
+                }
+                hit_n++;
+                pp->used = 0u;
+                pp->multi = 0u;
+                pp->reported = 0u;
+                pp->rep_rev = 0u;
+                pp->fd = 0;
+                pp->events = 0u;
+                pp->user_data = 0ull;
+                if(all == 0u)
+                {
+                    break;
+                }
+            }
+        }
+#endif
+        for(j = 0u; j < LX_URING_TIMEOUT_MAX; j++)
+        {
+            lx_uring_timeout_t *tp = &s_uring[oi].tmo[j];
+            uint8 m = 0u;
+
+            if(tp->used == 0u)
+            {
+                continue;
+            }
+            if((cf & (uint32)LX_URING_CANCEL_ANY) != 0u)
+            {
+                m = 1u;
+            }
+            else
+            {
+                m = 1u;
+                if((cf & (uint32)LX_URING_CANCEL_FD) != 0u)
+                {
+                    m = 0u;         /* timeout 无文件，永不匹配 FD */
+                }
+                if((m != 0u) && ((cf & (uint32)LX_URING_CANCEL_OP) != 0u) &&
+                   (opq != (uint8)LX_URING_OP_TIMEOUT))
+                {
+                    m = 0u;
+                }
+                if((m != 0u) && (match_ud != 0u) && (tp->user_data != addr))
+                {
+                    m = 0u;
+                }
+            }
+            if(m != 0u)
+            {
+                if(s_uring[oi].xcqe_n < (uint8)LX_URING_XCQE_MAX)
+                {
+                    s_uring[oi].xcqe[s_uring[oi].xcqe_n].user_data = tp->user_data;
+                    s_uring[oi].xcqe[s_uring[oi].xcqe_n].res = -LX_ECANCELED;
+                    s_uring[oi].xcqe[s_uring[oi].xcqe_n].flags = 0u;
+                    s_uring[oi].xcqe_n++;
+                }
+                hit_n++;
+                tp->used = 0u;
+                tp->multi = 0u;
+                tp->deadline_ms = 0u;
+                tp->interval_ms = 0u;
+                tp->user_data = 0ull;
+                if(all == 0u)
+                {
+                    break;
+                }
+            }
+        }
+        if(all != 0u)
+        {
+            return hit_n;
+        }
+        return (hit_n != 0) ? 0 : -LX_ENOENT;
+    }
     default:
         return -LX_EINVAL;
     }
@@ -29813,6 +30012,7 @@ static int32 lx_uring_enter(void *p_ctx)
             s_uring[oi].cq_extra_res = 0u;
             s_uring[oi].cq_extra_ud = 0ull;
             s_uring[oi].cq_extra_flags = 0u;
+            s_uring[oi].xcqe_n = 0u;
             if((s_uring[oi].setup_flags & LX_URING_SETUP_NO_SQARRAY) != 0u)
             {
                 /* T53：NO_SQARRAY 下 SQE 直接按 pos & sq_mask 索引，不读 array */
@@ -29901,6 +30101,36 @@ static int32 lx_uring_enter(void *p_ctx)
                             cqe, 16u);
                     cq_tail_local++;
                     lx_uring_notify(oi);
+                }
+            }
+            /* T68：ASYNC_CANCEL 的多条目标取消 CQE（各自 CQ 满/overflow 与 notify） */
+            if(s_uring[oi].xcqe_n != 0u)
+            {
+                uint32 xk;
+
+                for(xk = 0u; xk < (uint32)s_uring[oi].xcqe_n; xk++)
+                {
+                    if((cq_tail_local - cq_head) >= s_uring[oi].cq_entries)
+                    {
+                        uint32 ovf3 = 0u;
+
+                        (void)lx_uring_get32(s_uring[oi].cq_va + 16u, &ovf3);
+                        (void)lx_uring_put32(s_uring[oi].cq_va + 16u, ovf3 + 1u);
+                    }
+                    else
+                    {
+                        lx_uring_le64_put(cqe, s_uring[oi].xcqe[xk].user_data);
+                        lx_uring_le32_put(cqe + 8u,
+                                          (uint32)s_uring[oi].xcqe[xk].res);
+                        lx_uring_le32_put(cqe + 12u,
+                                          s_uring[oi].xcqe[xk].flags);
+                        (void)arkrtos_copy_to_user(
+                                (void *)(unsigned long)(s_uring[oi].cq_va + 64u +
+                                    ((cq_tail_local & s_uring[oi].cq_mask) * 16ul)),
+                                cqe, 16u);
+                        cq_tail_local++;
+                        lx_uring_notify(oi);
+                    }
                 }
             }
         }
