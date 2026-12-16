@@ -1244,6 +1244,7 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_EPOLLRDHUP               (0x2000u)
 #define LX_EPOLLONESHOT             (0x40000000u)
 #define LX_EPOLLET                  (0x80000000u)
+#define LX_EPOLLEXCLUSIVE           (0x20000000u) /* T60：MOD/DEL 带此位 -EINVAL */
 
 /* struct signalfd_siginfo 固定 128 字节；前三个 u32 是 signo / errno / code。 */
 #define LX_SFD_SIGINFO_BYTES        (128u)
@@ -2597,6 +2598,7 @@ static lx_xattr_t s_xattr[LX_XATTR_MAX];
 #define LX_URING_OP_FADVISE         (24u)
 #define LX_URING_OP_MADVISE         (25u)
 #define LX_URING_OP_OPENAT2         (28u)
+#define LX_URING_OP_EPOLL_CTL       (29u)   /* T60：epoll_ctl ADD/MOD/DEL */
 #define LX_URING_OP_SPLICE          (30u)
 #define LX_URING_OP_TEE             (33u)
 #define LX_SPLICE_F_MOVE        (1u)
@@ -24755,56 +24757,21 @@ static uint32 lx_ep_calc_out(const lx_ep_item_t *it)
     return out;
 }
 
-static int32 lx_epoll_ctl(void *p_ctx)
+/* T60：epoll_ctl 表操作核心（syscall epoll_ctl 与 io_uring EPOLL_CTL(29) 共用）。
+ * op 合法性与 MOD/DEL 的 EPOLLEXCLUSIVE 闸门在此判；DEL 不读事件（ev=0）。 */
+static int32 lx_ep_apply(int32 oi, uint32 op, int32 fd, uint32 ev, lx_u64 data)
 {
-    int32  epfd = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
-    uint32 op   = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
-    int32  fd   = (int32)ARKRTOS_SVC_ARG(p_ctx, 2u);
-    unsigned long uev = ARKRTOS_SVC_ARG(p_ctx, 3u);
-    int32  idx = lx_fd_find(epfd);
-    int32  oi;
-    int32  i;
-    uint32 ev = 0u;
-    lx_u64 data = 0u;
-    int32  rc;
+    int32 i;
 
-    if(idx < 0)
-    {
-        return -LX_EBADF;
-    }
-    if(s_fd[idx].kind != LX_FD_EPOLL)
-    {
-        return -LX_EINVAL;
-    }
-    oi = (int32)s_fd[idx].pipe;
-    if((oi < 0) || (oi >= (int32)LX_EP_MAX) || (s_ep[oi].used == 0u))
-    {
-        return -LX_EBADF;
-    }
     if((op != (uint32)LX_EPOLL_CTL_ADD) && (op != (uint32)LX_EPOLL_CTL_DEL) &&
        (op != (uint32)LX_EPOLL_CTL_MOD))
     {
         return -LX_EINVAL;
     }
-    if(fd < 0)
+    if((op != (uint32)LX_EPOLL_CTL_ADD) &&
+       ((ev & (uint32)LX_EPOLLEXCLUSIVE) != 0u))
     {
-        return -LX_EBADF;
-    }
-    if(fd == epfd)
-    {
-        return -LX_EINVAL;
-    }
-    if(lx_sel_open(fd) == 0u)
-    {
-        return -LX_EBADF;
-    }
-    if(op != (uint32)LX_EPOLL_CTL_DEL)
-    {
-        rc = lx_ep_event_read(uev, &ev, &data);
-        if(rc != 0)
-        {
-            return rc;
-        }
+        return -LX_EINVAL;      /* T60：MOD/DEL 不接受 EPOLLEXCLUSIVE */
     }
     for(i = 0; i < (int32)s_ep[oi].n; i++)
     {
@@ -24861,6 +24828,59 @@ static int32 lx_epoll_ctl(void *p_ctx)
     s_ep[oi].item[i].et_last  = 0u;
     s_ep[oi].item[i].disarmed = 0u;
     return 0;
+}
+
+static int32 lx_epoll_ctl(void *p_ctx)
+{
+    int32  epfd = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32 op   = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    int32  fd   = (int32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    unsigned long uev = ARKRTOS_SVC_ARG(p_ctx, 3u);
+    int32  idx = lx_fd_find(epfd);
+    int32  oi;
+    uint32 ev = 0u;
+    lx_u64 data = 0u;
+    int32  rc;
+
+    if(idx < 0)
+    {
+        return -LX_EBADF;
+    }
+    if(s_fd[idx].kind != LX_FD_EPOLL)
+    {
+        return -LX_EINVAL;
+    }
+    oi = (int32)s_fd[idx].pipe;
+    if((oi < 0) || (oi >= (int32)LX_EP_MAX) || (s_ep[oi].used == 0u))
+    {
+        return -LX_EBADF;
+    }
+    if((op != (uint32)LX_EPOLL_CTL_ADD) && (op != (uint32)LX_EPOLL_CTL_DEL) &&
+       (op != (uint32)LX_EPOLL_CTL_MOD))
+    {
+        return -LX_EINVAL;
+    }
+    if(fd < 0)
+    {
+        return -LX_EBADF;
+    }
+    if(fd == epfd)
+    {
+        return -LX_EINVAL;
+    }
+    if(lx_sel_open(fd) == 0u)
+    {
+        return -LX_EBADF;
+    }
+    if(op != (uint32)LX_EPOLL_CTL_DEL)
+    {
+        rc = lx_ep_event_read(uev, &ev, &data);
+        if(rc != 0)
+        {
+            return rc;
+        }
+    }
+    return lx_ep_apply(oi, op, fd, ev, data);
 }
 
 /* epoll_pwait / epoll_pwait2 的共用实体。layout 决定超时是 int32 毫秒
@@ -26758,7 +26778,7 @@ static int32 lx_xattr_get_size0(const char *path, const char *name)
     return (int32)p_a->vlen;
 }
 
-/* probe：已实现的 opcode 位（0/1/2/3/4/5/8/17/18/19/20/21/22/23/24/25/28/30/33/34/35/36/37/38/39/41/42/43/44/54/55，共 31 位）。 */
+/* probe：已实现的 opcode 位（0/1/2/3/4/5/8/17/18/19/20/21/22/23/24/25/28/29/30/33/34/35/36/37/38/39/41/42/43/44/54/55，T60 起 32 位；无 SELECT 档 epoll 不编，29 位为 0）。 */
 static uint8 lx_uring_op_supported(uint32 op)
 {
     switch(op)
@@ -26779,6 +26799,9 @@ static uint8 lx_uring_op_supported(uint32 op)
     case LX_URING_OP_FADVISE:
     case LX_URING_OP_MADVISE:
     case LX_URING_OP_OPENAT2:
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    case LX_URING_OP_EPOLL_CTL:     /* T60：epoll_ctl（依赖 SELECT 档 epoll 对象） */
+#endif
     case LX_URING_OP_SPLICE:
     case LX_URING_OP_TEE:
     case LX_URING_OP_SHUTDOWN:
@@ -27452,6 +27475,64 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
         }
         return lx_uring_tee_op(p_ctx, f, p_in, len, f28);
     }
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    /* T60：io_uring EPOLL_CTL(29) —— fd@4=epfd、len@24=op(ADD/MOD/DEL)、
+     * off@8=目标 fd（低 32 位按 int32）、addr@16=用户 struct epoll_event(12B packed)。
+     * 判序对齐 WSL 6.18：prep 字段（ioprio/buf_index/splice_fd_in 非 0）-EINVAL →
+     * 非 DEL 先拷 12 字节事件 -EFAULT → epfd（坏 -EBADF / 非 epoll -EINVAL）→
+     * 目标 fd（低 32 位有符号；<0/不认 -EBADF；==epfd -EINVAL）→ op 合法性
+     * -EINVAL → lx_ep_apply 表操作。rw_flags@28 / addr3@48 / FIXED 位忽略。 */
+    case LX_URING_OP_EPOLL_CTL:
+    {
+        uint32 ev = 0u;
+        lx_u64 evdata = 0u;
+        int32  eidx;
+        int32  eoi;
+        int32  tfd;
+        int32  rc;
+
+        if((ioprio != 0u) || (bindex != 0u) || (sin != 0))
+        {
+            return -LX_EINVAL;
+        }
+        if(len != (uint32)LX_EPOLL_CTL_DEL)
+        {
+            rc = lx_ep_event_read((unsigned long)addr, &ev, &evdata);
+            if(rc != 0)
+            {
+                return rc;
+            }
+        }
+        eidx = lx_fd_find(fd);
+        if(eidx < 0)
+        {
+            return -LX_EBADF;
+        }
+        if(s_fd[eidx].kind != LX_FD_EPOLL)
+        {
+            return -LX_EINVAL;
+        }
+        eoi = (int32)s_fd[eidx].pipe;
+        if((eoi < 0) || (eoi >= (int32)LX_EP_MAX) || (s_ep[eoi].used == 0u))
+        {
+            return -LX_EBADF;
+        }
+        tfd = (int32)(uint32)off;
+        if(tfd < 0)
+        {
+            return -LX_EBADF;
+        }
+        if(tfd == fd)
+        {
+            return -LX_EINVAL;
+        }
+        if(lx_sel_open(tfd) == 0u)
+        {
+            return -LX_EBADF;
+        }
+        return lx_ep_apply(eoi, len, tfd, ev, evdata);
+    }
+#endif
     /* T59：io_uring FTRUNCATE(55) —— off@8=新长度（u64），rw_flags@28/addr@16/
      * len@24/buf_index/splice_fd_in@44/addr3@48 必须全 0。判序对齐 WSL 6.18：
      * ioprio != 0 -EINVAL → prep 字段 -EINVAL（先于 fd）→ fd 解析 -EBADF

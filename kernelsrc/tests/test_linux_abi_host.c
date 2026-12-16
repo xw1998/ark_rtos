@@ -29110,13 +29110,24 @@ static void t_t54(t_ctx *c)
            (i == 28u) || (i == 30u) || (i == 33u) || (i == 34u) ||
            (i == 35u) || (i == 36u) || (i == 37u) || (i == 38u) ||
            (i == 39u) || (i == 41u) || (i == 42u) || (i == 43u) ||
-           (i == 44u) || (i == 54u) || (i == 55u))
+           (i == 44u) || (i == 54u) || (i == 55u)
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+           || (i == 29u)
+#endif
+           )
         {
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T54 E: probe 支持位 31 个为 1、其余为 0");
+             (unsigned long)keep, "T54 E: probe 支持位 32 个为 1、其余为 0（SELECT 档；无 SELECT 档 29 位为 0）");
     }
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
+         "T54 E: probe op29(EPOLL_CTL) T60 起为 1");
+#else
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 0u,
+         "T54 E: probe op29(EPOLL_CTL) 无 SELECT 档仍为 0");
+#endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
          "T54 E: probe op6(POLL_ADD) 仍为 0");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (11u * 8u) + 2u], 0u,
@@ -29857,13 +29868,24 @@ static void t_t55(t_ctx *c)
            (i == 28u) || (i == 30u) || (i == 33u) || (i == 34u) ||
            (i == 35u) || (i == 36u) || (i == 37u) || (i == 38u) ||
            (i == 39u) || (i == 41u) || (i == 42u) || (i == 43u) ||
-           (i == 44u) || (i == 54u) || (i == 55u))
+           (i == 44u) || (i == 54u) || (i == 55u)
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+           || (i == 29u)
+#endif
+           )
         {
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T55 H: probe 支持位 31 个为 1、其余为 0");
+             (unsigned long)keep, "T55 H: probe 支持位 32 个为 1、其余为 0（SELECT 档；无 SELECT 档 29 位为 0）");
     }
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
+         "T55 H: probe op29(EPOLL_CTL) T60 起为 1");
+#else
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 0u,
+         "T55 H: probe op29(EPOLL_CTL) 无 SELECT 档仍为 0");
+#endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
          "T55 H: probe op6(POLL_ADD) 仍为 0");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (11u * 8u) + 2u], 0u,
@@ -30694,13 +30716,24 @@ static void t_t57(t_ctx *c)
            (i == 28u) || (i == 30u) || (i == 33u) || (i == 34u) ||
            (i == 35u) || (i == 36u) || (i == 37u) || (i == 38u) ||
            (i == 39u) || (i == 41u) || (i == 42u) || (i == 43u) ||
-           (i == 44u) || (i == 54u) || (i == 55u))
+           (i == 44u) || (i == 54u) || (i == 55u)
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+           || (i == 29u)
+#endif
+           )
         {
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T57 H: probe 支持位 31 个为 1、其余为 0");
+             (unsigned long)keep, "T57 H: probe 支持位 32 个为 1、其余为 0（SELECT 档；无 SELECT 档 29 位为 0）");
     }
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
+         "T57 H: probe op29(EPOLL_CTL) T60 起为 1");
+#else
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 0u,
+         "T57 H: probe op29(EPOLL_CTL) 无 SELECT 档仍为 0");
+#endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
          "T57 H: probe op6(POLL_ADD) 仍为 0");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (11u * 8u) + 2u], 0u,
@@ -31368,13 +31401,24 @@ static void t_t58(t_ctx *c)
            (i == 28u) || (i == 30u) || (i == 33u) || (i == 34u) ||
            (i == 35u) || (i == 36u) || (i == 37u) || (i == 38u) ||
            (i == 39u) || (i == 41u) || (i == 42u) || (i == 43u) ||
-           (i == 44u) || (i == 54u) || (i == 55u))
+           (i == 44u) || (i == 54u) || (i == 55u)
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+           || (i == 29u)
+#endif
+           )
         {
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T58 J: probe 支持位 31 个为 1、其余为 0");
+             (unsigned long)keep, "T58 J: probe 支持位 32 个为 1、其余为 0（SELECT 档；无 SELECT 档 29 位为 0）");
     }
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
+         "T58 J: probe op29(EPOLL_CTL) T60 起为 1");
+#else
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 0u,
+         "T58 J: probe op29(EPOLL_CTL) 无 SELECT 档仍为 0");
+#endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
          "T58 J: probe op6(POLL_ADD) 仍为 0");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (11u * 8u) + 2u], 0u,
@@ -32206,13 +32250,24 @@ static void t_t59(t_ctx *c)
            (i == 28u) || (i == 30u) || (i == 33u) || (i == 34u) ||
            (i == 35u) || (i == 36u) || (i == 37u) || (i == 38u) ||
            (i == 39u) || (i == 41u) || (i == 42u) || (i == 43u) ||
-           (i == 44u) || (i == 54u) || (i == 55u))
+           (i == 44u) || (i == 54u) || (i == 55u)
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+           || (i == 29u)
+#endif
+           )
         {
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T59 H: probe 支持位 31 个为 1、其余为 0");
+             (unsigned long)keep, "T59 H: probe 支持位 32 个为 1、其余为 0（SELECT 档；无 SELECT 档 29 位为 0）");
     }
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
+         "T59 H: probe op29(EPOLL_CTL) T60 起为 1");
+#else
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 0u,
+         "T59 H: probe op29(EPOLL_CTL) 无 SELECT 档仍为 0");
+#endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
          "T59 H: probe op6(POLL_ADD) 仍为 0");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (11u * 8u) + 2u], 0u,
@@ -32224,6 +32279,374 @@ static void t_t59(t_ctx *c)
 }
 
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1) && (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+/* ============================================ T60：io_uring 同步 opcode 扩展
+ * EPOLL_CTL(29) 真实现（复用 T37 epoll 对象与 ET/ONESHOT 语义）。
+ * 判据见 docs/Linux二进制100%兼容-T60-io_uring同步opcode-EPOLL_CTL-选型与判据.md §2。 */
+#define T60_OP_EPOLL_CTL     (29u)
+#define T60_EPOLLEXCLUSIVE   (0x20000000u)
+#define T60_FIXED_FILE       (0x1u)
+#define T60_EPIN             (0x3B0000u)
+#define T60_EPOUT            (0x3B0100u)
+#define T60_BUF              (0x3B0300u)
+
+static void t60_ev(uint32 mask, unsigned long long data)
+{
+    u_put32(T60_EPIN + 0u, mask);
+    u_put64(T60_EPIN + 4u, data);
+}
+
+static uint32 t60_evt(int32 i)
+{
+    return u_get32(T60_EPOUT + ((uint32)i * 12u));
+}
+
+static unsigned long long t60_dat(int32 i)
+{
+    return u_get64(T60_EPOUT + 4u + ((uint32)i * 12u));
+}
+
+static uint32 t60_one(t_ctx *c, int ring, unsigned long sq_va,
+                      unsigned long cq_va, unsigned long sqe_va,
+                      int32 epfd, uint32 op, unsigned long long off,
+                      unsigned long long addr, uint32 f28, uint8 flags,
+                      uint16 bindex, uint32 findex, uint32 ioprio,
+                      unsigned long long addr3, unsigned long long ud)
+{
+    unsigned long long got = 0ull;
+    uint32 r = t59_one_ex(c, ring, sq_va, cq_va, sqe_va, T60_OP_EPOLL_CTL,
+                          epfd, off, addr, op, f28, flags, bindex, findex,
+                          ioprio, addr3, ud, &got);
+
+    ck(got == ud, "T60: CQE.user_data 回显");
+    return r;
+}
+
+static int32 t60_wait(t_ctx *c, int32 epfd)
+{
+    memset(&g_user[T60_EPOUT], 0, 64u);
+    (void)call(c, T_NR_EPOLL_PWAIT, (unsigned long)epfd, u_ptr(T60_EPOUT),
+               4UL, 0UL);
+    return (int32)c->ret;
+}
+
+static void t60_waitck(t_ctx *c, int32 epfd, int32 want, const char *what)
+{
+    int32 r = t60_wait(c, epfd);
+
+    ck(r == want, what);
+}
+
+static void t60_write1(t_ctx *c, int32 wfd)
+{
+    g_user[T60_BUF] = (uint8)'x';
+    (void)call(c, T_NR_WRITE, (unsigned long)wfd, u_ptr(T60_BUF), 1UL, 0UL);
+    ck_ret(c, 1, "T60: 写管道 1 字节");
+}
+
+static void t_t60(t_ctx *c)
+{
+    unsigned long sq_va;
+    unsigned long cq_va;
+    unsigned long sqe_va;
+    int ring;
+    int32 ep;
+    int32 rfd;
+    int32 wfd;
+    uint32 r;
+    /* ================= A. ADD 成功面 + 真实事件就绪 ================= */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    ep = t37_ep_create(c);
+    rfd = t37_pipe(c, &wfd);
+    t60_ev(T_EPOLLIN, 0x1234ull);
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_ADD,
+                (unsigned long long)(uint32)rfd, u_ptr(T60_EPIN),
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6001ull);
+    ck_u((unsigned long)r, 0u, "T60 A: ADD -> 0");
+    t60_waitck(c, ep, 0, "T60 A: 未写管道 wait -> 0");
+    t60_write1(c, wfd);
+    t60_waitck(c, ep, 1, "T60 A: 写后 wait -> 1");
+    ck_u((unsigned long)t60_evt(0), T_EPOLLIN, "T60 A: events 含 EPOLLIN");
+    ck(t60_dat(0) == 0x1234ull, "T60 A: data=0x1234");
+
+    /* ================= B. MOD / DEL 成功面 ================= */
+    /* 先收掉 A 的 watch；MOD 改 EPOLLOUT 要在可写端（写端 wfd）上验真实就绪。 */
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_DEL,
+                (unsigned long long)(uint32)rfd, 0ull,
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6002ull);
+    ck_u((unsigned long)r, 0u, "T60 A: DEL rfd -> 0");
+    t60_ev(T_EPOLLIN, 0x11ull);
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_ADD,
+                (unsigned long long)(uint32)wfd, u_ptr(T60_EPIN),
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6003ull);
+    ck_u((unsigned long)r, 0u, "T60 B: ADD wfd(EPOLLIN) -> 0");
+    t60_waitck(c, ep, 0, "T60 B: wfd 只关注 IN 时 wait -> 0");
+    t60_ev(T_EPOLLOUT, 0x5678ull);
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_MOD,
+                (unsigned long long)(uint32)wfd, u_ptr(T60_EPIN),
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6004ull);
+    ck_u((unsigned long)r, 0u, "T60 B: MOD -> 0");
+    t60_waitck(c, ep, 1, "T60 B: MOD 后 wait -> 1");
+    ck_u((unsigned long)t60_evt(0), T_EPOLLOUT, "T60 B: events 含 EPOLLOUT");
+    ck(t60_dat(0) == 0x5678ull, "T60 B: data=0x5678（MOD 改掉旧值）");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_DEL,
+                (unsigned long long)(uint32)wfd, 0ull,
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6005ull);
+    ck_u((unsigned long)r, 0u, "T60 B: DEL addr=0 -> 0");
+    t60_waitck(c, ep, 0, "T60 B: DEL 后 wait -> 0");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_DEL,
+                (unsigned long long)(uint32)wfd, 0ull,
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6006ull);
+    ck_u((unsigned long)r, (unsigned long)(uint32)(-T_ENOENT),
+         "T60 B: 再 DEL 未 watch -> -ENOENT");
+    t60_ev(T_EPOLLIN, 0x9ull);
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_ADD,
+                (unsigned long long)(uint32)wfd, u_ptr(T60_EPIN),
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6007ull);
+    ck_u((unsigned long)r, 0u, "T60 B: DEL 后 ADD 可成功");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_DEL,
+                (unsigned long long)(uint32)wfd, 0ull,
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6008ull);
+    ck_u((unsigned long)r, 0u, "T60 B: 收尾 DEL -> 0");
+
+    /* ================= C. prep 字段闸门 ================= */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    ep = t37_ep_create(c);
+    rfd = t37_pipe(c, &wfd);
+    t60_ev(T_EPOLLIN, 1ull);
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_ADD,
+                (unsigned long long)(uint32)rfd, u_ptr(T60_EPIN),
+                0u, 0u, 0u, 0u, 1u, 0ull, 0x6011ull);
+    ck_u((unsigned long)r, (unsigned long)(uint32)(-T_EINVAL),
+         "T60 C: ioprio=1 -> -EINVAL");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_ADD,
+                (unsigned long long)(uint32)rfd, u_ptr(T60_EPIN),
+                0u, 0u, 1u, 0u, 0u, 0ull, 0x6012ull);
+    ck_u((unsigned long)r, (unsigned long)(uint32)(-T_EINVAL),
+         "T60 C: buf_index=1 -> -EINVAL");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_ADD,
+                (unsigned long long)(uint32)rfd, u_ptr(T60_EPIN),
+                0u, 0u, 0u, 1u, 0u, 0ull, 0x6013ull);
+    ck_u((unsigned long)r, (unsigned long)(uint32)(-T_EINVAL),
+         "T60 C: splice_fd_in(file_index)=1 -> -EINVAL");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, 999, T_EPOLL_CTL_ADD,
+                (unsigned long long)(uint32)rfd, u_ptr(T60_EPIN),
+                0u, 0u, 1u, 0u, 0u, 0ull, 0x6014ull);
+    ck_u((unsigned long)r, (unsigned long)(uint32)(-T_EINVAL),
+         "T60 C: 坏 epfd + buf_index=1 -> -EINVAL（prep 先于 fd）");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_ADD,
+                (unsigned long long)(uint32)rfd, u_ptr(T60_EPIN),
+                1u, 0u, 0u, 0u, 0u, 0ull, 0x6015ull);
+    ck_u((unsigned long)r, 0u, "T60 C: rw_flags=1 被忽略（ADD 成功）");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_DEL,
+                (unsigned long long)(uint32)rfd, 0ull,
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6016ull);
+    ck_u((unsigned long)r, 0u, "T60 C: DEL 收尾 -> 0");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_ADD,
+                (unsigned long long)(uint32)rfd, u_ptr(T60_EPIN),
+                0u, 0u, 0u, 0u, 0u, 1ull, 0x6017ull);
+    ck_u((unsigned long)r, 0u, "T60 C: addr3=1 被忽略（ADD 成功）");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_DEL,
+                (unsigned long long)(uint32)rfd, 0ull,
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6018ull);
+    ck_u((unsigned long)r, 0u, "T60 C: DEL 收尾 -> 0");
+
+    /* ================= D. 事件拷贝先于一切 fd/op 校验 ================= */
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, 999, T_EPOLL_CTL_ADD,
+                (unsigned long long)(uint32)rfd, 0ull,
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6021ull);
+    ck_u((unsigned long)r, (unsigned long)(uint32)(-T_EFAULT),
+         "T60 D: addr=0 + 坏 epfd -> -EFAULT");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_ADD,
+                999ull, 0ull, 0u, 0u, 0u, 0u, 0u, 0ull, 0x6022ull);
+    ck_u((unsigned long)r, (unsigned long)(uint32)(-T_EFAULT),
+         "T60 D: addr=0 + 坏目标 fd -> -EFAULT");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_ADD,
+                (unsigned long long)(uint32)ep, 0ull,
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6023ull);
+    ck_u((unsigned long)r, (unsigned long)(uint32)(-T_EFAULT),
+         "T60 D: addr=0 + target==epfd -> -EFAULT");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, 9u,
+                (unsigned long long)(uint32)rfd, 0ull,
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6024ull);
+    ck_u((unsigned long)r, (unsigned long)(uint32)(-T_EFAULT),
+         "T60 D: addr=0 + 非法 op -> -EFAULT");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_ADD,
+                (unsigned long long)(uint32)rfd, 1ull,
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6025ull);
+    ck_u((unsigned long)r, (unsigned long)(uint32)(-T_EFAULT),
+         "T60 D: addr=1 配合法参数 -> -EFAULT");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_DEL,
+                (unsigned long long)(uint32)rfd, 0ull,
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6026ull);
+    ck_u((unsigned long)r, (unsigned long)(uint32)(-T_ENOENT),
+         "T60 D: DEL addr=0 不 -EFAULT（未 watch 走表操作 -> -ENOENT）");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, 999, T_EPOLL_CTL_DEL,
+                (unsigned long long)(uint32)rfd, 0ull,
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6027ull);
+    ck_u((unsigned long)r, (unsigned long)(uint32)(-T_EBADF),
+         "T60 D: 坏 epfd + DEL addr=0 -> -EBADF");
+
+    /* ================= E. 错误与判序 ================= */
+    t60_ev(T_EPOLLIN, 1ull);
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, 999, T_EPOLL_CTL_ADD,
+                (unsigned long long)(uint32)rfd, u_ptr(T60_EPIN),
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6031ull);
+    ck_u((unsigned long)r, (unsigned long)(uint32)(-T_EBADF),
+         "T60 E: 坏 epfd(999) -> -EBADF");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, rfd, T_EPOLL_CTL_ADD,
+                (unsigned long long)(uint32)wfd, u_ptr(T60_EPIN),
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6032ull);
+    ck_u((unsigned long)r, (unsigned long)(uint32)(-T_EINVAL),
+         "T60 E: 非 epoll 的合法 fd 作 epfd -> -EINVAL");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_ADD,
+                0xFFFFFFFFull, u_ptr(T60_EPIN),
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6033ull);
+    ck_u((unsigned long)r, (unsigned long)(uint32)(-T_EBADF),
+         "T60 E: 坏目标 fd(-1) -> -EBADF");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_ADD,
+                999ull, u_ptr(T60_EPIN),
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6034ull);
+    ck_u((unsigned long)r, (unsigned long)(uint32)(-T_EBADF),
+         "T60 E: 坏目标 fd(999) -> -EBADF");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, 9u,
+                999ull, u_ptr(T60_EPIN),
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6035ull);
+    ck_u((unsigned long)r, (unsigned long)(uint32)(-T_EBADF),
+         "T60 E: 非法 op + 坏目标 -> -EBADF（目标先于 op）");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, 9u,
+                (unsigned long long)(uint32)ep, u_ptr(T60_EPIN),
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6036ull);
+    ck_u((unsigned long)r, (unsigned long)(uint32)(-T_EINVAL),
+         "T60 E: 非法 op + target==epfd -> -EINVAL");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, 9u,
+                (unsigned long long)(uint32)rfd, u_ptr(T60_EPIN),
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6037ull);
+    ck_u((unsigned long)r, (unsigned long)(uint32)(-T_EINVAL),
+         "T60 E: 非法 op(9) + 合法参数 -> -EINVAL");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_ADD,
+                (unsigned long long)(uint32)ep, u_ptr(T60_EPIN),
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6038ull);
+    ck_u((unsigned long)r, (unsigned long)(uint32)(-T_EINVAL),
+         "T60 E: ADD target==epfd -> -EINVAL");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_DEL,
+                (unsigned long long)(uint32)ep, 0ull,
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6039ull);
+    ck_u((unsigned long)r, (unsigned long)(uint32)(-T_EINVAL),
+         "T60 E: DEL target==epfd -> -EINVAL");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_ADD,
+                (unsigned long long)(uint32)rfd, u_ptr(T60_EPIN),
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x603Aull);
+    ck_u((unsigned long)r, 0u, "T60 E: ADD 目标 -> 0");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_ADD,
+                (unsigned long long)(uint32)rfd, u_ptr(T60_EPIN),
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x603Bull);
+    ck_u((unsigned long)r, (unsigned long)(uint32)(-T_EEXIST),
+         "T60 E: ADD 已 watch 同一 fd -> -EEXIST（不覆盖）");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_MOD,
+                (unsigned long long)(uint32)wfd, u_ptr(T60_EPIN),
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x603Cull);
+    ck_u((unsigned long)r, (unsigned long)(uint32)(-T_ENOENT),
+         "T60 E: MOD 未 watch -> -ENOENT");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_MOD,
+                (unsigned long long)(uint32)wfd, u_ptr(T60_EPIN),
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x603Dull);
+    ck_u((unsigned long)r, (unsigned long)(uint32)(-T_ENOENT),
+         "T60 E: MOD 未 watch 仍 -ENOENT（没被前一次误新增表项）");
+
+    /* ================= F. off 低 32 位 int32 截断 ================= */
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_DEL,
+                0x100000000ull | (unsigned long long)(uint32)rfd, 0ull,
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6041ull);
+    ck_u((unsigned long)r, 0u, "T60 F: off=0x100000000|target DEL -> 0");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_ADD,
+                0x100000000ull | (unsigned long long)(uint32)rfd,
+                u_ptr(T60_EPIN), 0u, 0u, 0u, 0u, 0u, 0ull, 0x6042ull);
+    ck_u((unsigned long)r, 0u, "T60 F: off=0x100000000|target ADD -> 0");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_DEL,
+                0x80000000ull | (unsigned long long)(uint32)rfd, 0ull,
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6043ull);
+    ck_u((unsigned long)r, (unsigned long)(uint32)(-T_EBADF),
+         "T60 F: off=0x80000000|target -> -EBADF（int32 负）");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_DEL,
+                (unsigned long long)(uint32)rfd, 0ull,
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6044ull);
+    ck_u((unsigned long)r, 0u, "T60 F: DEL 收尾 -> 0");
+
+    /* ================= G. IOSQE_FIXED_FILE 忽略 ================= */
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_ADD,
+                (unsigned long long)(uint32)rfd, u_ptr(T60_EPIN),
+                0u, T60_FIXED_FILE, 0u, 0u, 0u, 0ull, 0x6051ull);
+    ck_u((unsigned long)r, 0u, "T60 G: flags=FIXED + fd=epfd 合法 -> 0（按普通 fd）");
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_DEL,
+                (unsigned long long)(uint32)rfd, 0ull,
+                0u, T60_FIXED_FILE, 0u, 0u, 0u, 0ull, 0x6052ull);
+    ck_u((unsigned long)r, 0u, "T60 G: flags=FIXED 的 DEL 也按普通 fd -> 0");
+
+    /* ================= H. EPOLLEXCLUSIVE 规则 ================= */
+    t60_ev(T60_EPOLLEXCLUSIVE | T_EPOLLOUT, 0x9ull);
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_ADD,
+                (unsigned long long)(uint32)wfd, u_ptr(T60_EPIN),
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6061ull);
+    ck_u((unsigned long)r, 0u, "T60 H: ADD 带 EXCLUSIVE|OUT -> 0");
+    t60_ev(T60_EPOLLEXCLUSIVE | T_EPOLLIN, 0xAull);
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_MOD,
+                (unsigned long long)(uint32)wfd, u_ptr(T60_EPIN),
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6062ull);
+    ck_u((unsigned long)r, (unsigned long)(uint32)(-T_EINVAL),
+         "T60 H: MOD 带 EXCLUSIVE|IN -> -EINVAL");
+    t60_ev(T60_EPOLLEXCLUSIVE | T_EPOLLOUT, 0xBull);
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_MOD,
+                (unsigned long long)(uint32)wfd, u_ptr(T60_EPIN),
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6063ull);
+    ck_u((unsigned long)r, (unsigned long)(uint32)(-T_EINVAL),
+         "T60 H: MOD 带 EXCLUSIVE|OUT -> -EINVAL");
+    t60_waitck(c, ep, 1, "T60 H: ADD 原样存事件（可写端 wait -> 1）");
+    ck_u((unsigned long)t60_evt(0), T_EPOLLOUT,
+         "T60 H: events=EPOLLOUT（EXCLUSIVE 位原样存、不外露）");
+    ck(t60_dat(0) == 0x9ull, "T60 H: data=0x9 原样回显");
+
+    /* ================= J. MOD 重 arm ONESHOT 清 disarmed ================= */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    ep = t37_ep_create(c);
+    rfd = t37_pipe(c, &wfd);
+    t60_ev(T_EPOLLIN | T37_EPOLLONESHOT, 0x77ull);
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_ADD,
+                (unsigned long long)(uint32)rfd, u_ptr(T60_EPIN),
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6071ull);
+    ck_u((unsigned long)r, 0u, "T60 J: ADD ONESHOT -> 0");
+    t60_write1(c, wfd);
+    t60_waitck(c, ep, 1, "T60 J: ONESHOT 首次 wait -> 1");
+    t60_waitck(c, ep, 0, "T60 J: ONESHOT 已 disarm wait -> 0");
+    t60_ev(T_EPOLLIN | T37_EPOLLONESHOT, 0x78ull);
+    r = t60_one(c, ring, sq_va, cq_va, sqe_va, ep, T_EPOLL_CTL_MOD,
+                (unsigned long long)(uint32)rfd, u_ptr(T60_EPIN),
+                0u, 0u, 0u, 0u, 0u, 0ull, 0x6072ull);
+    ck_u((unsigned long)r, 0u, "T60 J: MOD 重新 arm -> 0");
+    t60_waitck(c, ep, 1, "T60 J: MOD 后 wait -> 1（disarmed 被清）");
+    ck(t60_dat(0) == 0x78ull, "T60 J: MOD 后 data=0x78");
+
+    /* ================= I. probe 支持位 op29 ================= */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    memset(&g_user[T52_PROBE_OFF], 0, 1024u);
+    t52_reg_ck(c, ring, 8u, u_ptr(T52_PROBE_OFF), 64u, 0,
+               "T60 I: REGISTER_PROBE nr=64 -> 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
+         "T60 I: probe op29(EPOLL_CTL) -> 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
+         "T60 I: probe op6(POLL_ADD) 仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (11u * 8u) + 2u], 0u,
+         "T60 I: probe op11(TIMEOUT) 仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (40u * 8u) + 2u], 0u,
+         "T60 I: probe op40 仍为 0");
+    fresh(c);
+}
+#endif /* ARKRTOS_USE_LINUX_SELECT == 1 && ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 #if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
 /* ================================================== T29：landlock(444/445/446)
@@ -43266,6 +43689,9 @@ int main(void)
     t_events(&c);
     t_t36(&c);
     t_t37(&c);
+#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+    t_t60(&c);
+#endif
 #endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     t_socket(&c);
