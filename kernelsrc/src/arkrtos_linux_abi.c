@@ -2621,6 +2621,8 @@ static lx_xattr_t s_xattr[LX_XATTR_MAX];
 #define LX_URING_OP_SENDMSG         (9u)    /* T63：sendmsg(2) 受限实现（SOCKET 档） */
 #define LX_URING_OP_RECVMSG         (10u)   /* T63：recvmsg(2) 受限实现（SOCKET 档） */
 #define LX_URING_OP_SOCKET          (45u)   /* T61：socket(2) 受限实现（SOCKET 档） */
+#define LX_URING_OP_ACCEPT          (13u)   /* T64：accept(2) 受限实现（SOCKET 档） */
+#define LX_URING_OP_CONNECT         (16u)   /* T64：connect(2) 受限实现（SOCKET 档） */
 #define LX_URING_OP_FIXED_FD_INSTALL (54u)  /* T59：固定槽装成新 fd */
 #define LX_URING_OP_FTRUNCATE       (55u)   /* T59：off@8 为新长度截断 */
 
@@ -26854,7 +26856,7 @@ static int32 lx_xattr_get_size0(const char *path, const char *name)
     return (int32)p_a->vlen;
 }
 
-/* probe：已实现的 opcode 位（0/1/2/3/4/5/8/9/10/17/18/19/20/21/22/23/24/25/26/27/28/29/30/33/34/35/36/37/38/39/41/42/43/44/45/54/55，T63 起 37 位；SOCKET 档 9/10/26/27/45 位为 1，无 SELECT 档 epoll 不编，29 位为 0）。 */
+/* probe：已实现的 opcode 位（0/1/2/3/4/5/8/9/10/13/16/17/18/19/20/21/22/23/24/25/26/27/28/29/30/33/34/35/36/37/38/39/41/42/43/44/45/54/55，T64 起 39 位；SOCKET 档 9/10/13/16/26/27/45 位为 1，无 SELECT 档 epoll 不编，29 位为 0）。 */
 static uint8 lx_uring_op_supported(uint32 op)
 {
     switch(op)
@@ -26884,6 +26886,8 @@ static uint8 lx_uring_op_supported(uint32 op)
     case LX_URING_OP_SEND:          /* T62：send(2) 受限实现（SOCKET 档） */
     case LX_URING_OP_RECV:          /* T62：recv(2) 受限实现（SOCKET 档） */
     case LX_URING_OP_SOCKET:        /* T61：socket(2) 受限实现（SOCKET 档） */
+    case LX_URING_OP_ACCEPT:        /* T64：accept(2) 受限实现（SOCKET 档） */
+    case LX_URING_OP_CONNECT:       /* T64：connect(2) 受限实现（SOCKET 档） */
 #endif
     case LX_URING_OP_SPLICE:
     case LX_URING_OP_TEE:
@@ -28060,6 +28064,259 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
             }
             return (rc == 0) ? res : rc;
         }
+    }
+#endif
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    /* T64：io_uring ACCEPT(13) —— fd@4=监听 fd、addr@16=sockaddr*、off@8=addrlen
+     * 指针、len@24 必须 0、rw_flags@28=accept_flags（仅 SOCK_NONBLOCK|CLOEXEC
+     * 合法）、buf_index@40 必须 0、splice_fd_in/file_index@44=固定槽号
+     * （1-based，0xFFFFFFFF 恒 -ENFILE）；ioprio/addr3 忽略。判序对齐 WSL 6.18
+     * 实测：prep(-EINVAL) → pick_file(-EBADF) → 种类(-ENOTSOCK) → 地址/addrlen
+     * (-EFAULT：addr!=0 时 off!=0 且 addr 16 字节、off 4 字节可读；addr==0 不读
+     * 不写 addrlen) → file_index 表(-ENFILE/-ENXIO/-EINVAL) → SUB_ACCEPT
+     * （句柄须 1..255 否则 -EIO）→ 有地址时 SUB_GETPEERNAME 回填 16 字节并把
+     * *addrlen 写 16。两步式的「已接到句柄+新 fd」记在 s_sockctx.step/res/aux，
+     * 重放时跳过 accept 不重复接连接；GETPEERNAME 非重放失败时 best-effort
+     * SUB_CLOSE + 释放 fd 槽。 */
+    case LX_URING_OP_ACCEPT:
+    {
+        int32         me;
+        int32         rc;
+        int32         res = 0;
+        int32         newfd;
+        int32         newh;
+        uint32        fi;
+        uint32        sf = 0u;
+        unsigned long ua = (unsigned long)(uint32)addr;
+        unsigned long uo = (unsigned long)(uint32)off;
+
+        if((len != 0u) || (bindex != 0u) ||
+           ((f28 & ~(uint32)(LX_SOCK_NONBLOCK | LX_SOCK_CLOEXEC)) != 0u))
+        {
+            return -LX_EINVAL;
+        }
+        f = lx_uring_pick_file(oi, is_fixed, fd);
+        if(f == 0)
+        {
+            return -LX_EBADF;
+        }
+        if(f->kind != LX_FD_SOCKET)
+        {
+            return -LX_ENOTSOCK;
+        }
+        if(ua != 0ul)
+        {
+            uint8  tmp[16];
+            uint32 al = 0u;
+
+            if(uo == 0ul)
+            {
+                return -LX_EFAULT;
+            }
+            if(arkrtos_copy_from_user(tmp, (const void *)ua, 16u) != 0)
+            {
+                return -LX_EFAULT;
+            }
+            if(arkrtos_copy_from_user(&al, (const void *)uo, 4u) != 0)
+            {
+                return -LX_EFAULT;
+            }
+            (void)al;   /* 只校验可读，输入容量不做校验（WSL：al_in=0/2 也成功） */
+        }
+        fi = (uint32)sin;
+        if(fi == 0xFFFFFFFFu)
+        {
+            return -LX_ENFILE;
+        }
+        if(fi != 0u)
+        {
+            if(s_uring[oi].ff_n == 0u)
+            {
+                return -LX_ENXIO;
+            }
+            if(fi > (uint32)s_uring[oi].ff_n)
+            {
+                return -LX_EINVAL;
+            }
+        }
+        me = lx_sock_me_ok();
+        if(me < 0)
+        {
+            return -LX_ENOSYS;
+        }
+        if((s_sockctx[me - 1].armed != 0u) &&
+           (s_sockctx[me - 1].step == 1u))
+        {
+            newh  = s_sockctx[me - 1].res;
+            newfd = s_sockctx[me - 1].aux;
+        }
+        else
+        {
+            newfd = lx_sock_alloc_fd();
+            if(newfd < 0)
+            {
+                return newfd;
+            }
+            rc = lx_sock_submit(p_ctx, me, ARKRTOS_NET_SUB_ACCEPT,
+                                (uint32)f->net, 0u, 0u, 0u, 0u, &res);
+            if(rc != 0)
+            {
+                return rc;
+            }
+            if((res <= 0) || (res > 255))
+            {
+                return -LX_EIO;
+            }
+            newh = res;
+            if((f28 & (uint32)LX_SOCK_NONBLOCK) != 0u)
+            {
+                sf |= LX_SOCKF_NONBLOCK;
+            }
+            if((f28 & (uint32)LX_SOCK_CLOEXEC) != 0u)
+            {
+                sf |= LX_SOCKF_CLOEXEC;
+            }
+            /* 新连接的类型跟着监听的那个走。 */
+            if(lx_sock_fill((uint32)(newfd - 3), newh,
+                            (uint32)f->stype, sf) < 0)
+            {
+                return -LX_ENFILE;
+            }
+            if(ua != 0ul)
+            {
+                s_sockctx[me - 1].res  = newh;
+                s_sockctx[me - 1].aux  = newfd;
+                s_sockctx[me - 1].step = 1u;
+            }
+        }
+        if(ua != 0ul)
+        {
+            uint32 ip = 0u;
+            uint32 port = 0u;
+
+            rc = lx_sock_submit(p_ctx, me, ARKRTOS_NET_SUB_GETPEERNAME,
+                                (uint32)newh, (uint32)(ua + 4ul), (uint32)ua,
+                                0u, 0u, &res);
+            if(rc != 0)
+            {
+                if(rc != LX_RET_RETRY)
+                {
+                    (void)arkrtos_net_call(ARKRTOS_NET_SUB_CLOSE,
+                                           (uint32)newh, 0u, 0u, 0u, 0u);
+                    (void)lx_fd_release(lx_proc_cur(),
+                                        (uint32)(newfd - 3));
+                }
+                return rc;
+            }
+            rc = lx_sock_addr_fetch(ua, &ip, &port);
+            if(rc < 0)
+            {
+                (void)arkrtos_net_call(ARKRTOS_NET_SUB_CLOSE,
+                                       (uint32)newh, 0u, 0u, 0u, 0u);
+                (void)lx_fd_release(lx_proc_cur(), (uint32)(newfd - 3));
+                return rc;
+            }
+            rc = lx_sock_addr_out(ua, uo, ip, port);
+            if(rc < 0)
+            {
+                (void)arkrtos_net_call(ARKRTOS_NET_SUB_CLOSE,
+                                       (uint32)newh, 0u, 0u, 0u, 0u);
+                (void)lx_fd_release(lx_proc_cur(), (uint32)(newfd - 3));
+                return rc;
+            }
+        }
+        if(fi == 0u)
+        {
+            return newfd;
+        }
+        {
+            uint32 slot = fi - 1u;
+
+            lx_uring_ff_clear(oi, slot);
+            s_uring[oi].ff[slot] = s_fd[(uint32)(newfd - 3)];
+            lx_uring_ref_inc(&s_uring[oi].ff[slot]);
+            s_uring[oi].ff_used |= (1u << slot);
+            s_uring[oi].ff[slot].cloexec = 0u;
+            (void)lx_fd_release(lx_proc_cur(), (uint32)(newfd - 3));
+            return 0;
+        }
+    }
+    /* T64：io_uring CONNECT(16) —— fd@4=fd、addr@16=sockaddr*、off@8=addrlen
+     * 数值（不是指针）、len@24/ioprio@2/rw_flags@28/buf_index@40/
+     * splice_fd_in@44 必须全 0、addr3@48 忽略。判序对齐 WSL 6.18 实测：
+     * prep(-EINVAL，先于一切) → addr==0 或拷贝(最多 128 字节)失败(-EFAULT，先于
+     * fd) → pick_file(-EBADF) → 种类(-ENOTSOCK) → addrlen 范围 8..128(-EINVAL)
+     * → family AF_INET(-EAFNOSUPPORT) → SUB_CONNECT；EINPROGRESS/EALREADY 时
+     * 非阻塞原样返回、阻塞按 LX_SOCK_POLL_MS 重放。 */
+    case LX_URING_OP_CONNECT:
+    {
+        int32  me;
+        int32  rc;
+        int32  res = 0;
+        uint8  sa[128];
+        uint32 cpy;
+        uint32 k;
+        uint32 ip = 0u;
+        uint32 port = 0u;
+
+        if((len != 0u) || (bindex != 0u) || (ioprio != 0u) ||
+           (f28 != 0u) || (sin != 0))
+        {
+            return -LX_EINVAL;
+        }
+        if(addr == 0ull)
+        {
+            return -LX_EFAULT;
+        }
+        cpy = (off > 128ull) ? 128u : (uint32)off;
+        for(k = 0u; k < 8u; k++)
+        {
+            sa[k] = 0u;
+        }
+        if(cpy > 0u)
+        {
+            if(arkrtos_copy_from_user(sa, (const void *)(unsigned long)addr,
+                                      cpy) != 0)
+            {
+                return -LX_EFAULT;
+            }
+        }
+        f = lx_uring_pick_file(oi, is_fixed, fd);
+        if(f == 0)
+        {
+            return -LX_EBADF;
+        }
+        if(f->kind != LX_FD_SOCKET)
+        {
+            return -LX_ENOTSOCK;
+        }
+        if((off < 8ull) || (off > 128ull))
+        {
+            return -LX_EINVAL;
+        }
+        if((((uint32)sa[0] | ((uint32)sa[1] << 8)) != (uint32)LX_AF_INET))
+        {
+            return -LX_EAFNOSUPPORT;
+        }
+        port = ((uint32)sa[2] << 8) | (uint32)sa[3];
+        ip   = ((uint32)sa[4] << 24) | ((uint32)sa[5] << 16) |
+               ((uint32)sa[6] << 8)  | (uint32)sa[7];
+        me = lx_sock_me_ok();
+        if(me < 0)
+        {
+            return -LX_ENOSYS;
+        }
+        rc = lx_sock_submit(p_ctx, me, ARKRTOS_NET_SUB_CONNECT,
+                            (uint32)f->net, ip, port, 0u, 0u, &res);
+        if((rc == -LX_EINPROGRESS) || (rc == -LX_EALREADY))
+        {
+            if((f->sflags & LX_SOCKF_NONBLOCK) != 0u)
+            {
+                return rc;
+            }
+            return lx_sock_replay_ms(p_ctx, me, (uint32)LX_SOCK_POLL_MS);
+        }
+        return (rc == 0) ? 0 : rc;
     }
 #endif
     /* T59：io_uring FIXED_FD_INSTALL(54) —— fd@4=固定槽号（须带 IOSQE_FIXED_FILE），

@@ -29115,14 +29115,14 @@ static void t_t54(t_ctx *c)
            || (i == 29u)
 #endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
-           || (i == 9u) || (i == 10u) || (i == 26u) || (i == 27u) || (i == 45u)
+           || (i == 9u) || (i == 10u) || (i == 13u) || (i == 16u) || (i == 26u) || (i == 27u) || (i == 45u)
 #endif
            )
         {
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T54 E: probe 支持位 37 个为 1、其余为 0（T63 起 SOCKET 档 9/10/26/27/45 位为 1；无 SELECT 档 29 位为 0）");
+             (unsigned long)keep, "T54 E: probe 支持位 39 个为 1、其余为 0（T64 起 SOCKET 档 9/10/13/16/26/27/45 位为 1；无 SELECT 档 29 位为 0）");
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
@@ -29159,6 +29159,17 @@ static void t_t54(t_ctx *c)
          "T54 E: probe op9(SENDMSG) 非 SOCKET 档为 0");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (10u * 8u) + 2u], 0u,
          "T54 E: probe op10(RECVMSG) 非 SOCKET 档为 0");
+#endif
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (13u * 8u) + 2u], 1u,
+         "T54 E: probe op13(ACCEPT) T64 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (16u * 8u) + 2u], 1u,
+         "T54 E: probe op16(CONNECT) T64 起为 1");
+#else
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (13u * 8u) + 2u], 0u,
+         "T54 E: probe op13(ACCEPT) 非 SOCKET 档为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (16u * 8u) + 2u], 0u,
+         "T54 E: probe op16(CONNECT) 非 SOCKET 档为 0");
 #endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
          "T54 E: probe op6(POLL_ADD) 仍为 0");
@@ -29905,14 +29916,14 @@ static void t_t55(t_ctx *c)
            || (i == 29u)
 #endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
-           || (i == 9u) || (i == 10u) || (i == 26u) || (i == 27u) || (i == 45u)
+           || (i == 9u) || (i == 10u) || (i == 13u) || (i == 16u) || (i == 26u) || (i == 27u) || (i == 45u)
 #endif
            )
         {
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T55 H: probe 支持位 37 个为 1、其余为 0（T63 起 SOCKET 档 9/10/26/27/45 位为 1；无 SELECT 档 29 位为 0）");
+             (unsigned long)keep, "T55 H: probe 支持位 39 个为 1、其余为 0（T64 起 SOCKET 档 9/10/13/16/26/27/45 位为 1；无 SELECT 档 29 位为 0）");
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
@@ -29949,6 +29960,17 @@ static void t_t55(t_ctx *c)
          "T55 H: probe op9(SENDMSG) 非 SOCKET 档为 0");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (10u * 8u) + 2u], 0u,
          "T55 H: probe op10(RECVMSG) 非 SOCKET 档为 0");
+#endif
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (13u * 8u) + 2u], 1u,
+         "T55 H: probe op13(ACCEPT) T64 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (16u * 8u) + 2u], 1u,
+         "T55 H: probe op16(CONNECT) T64 起为 1");
+#else
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (13u * 8u) + 2u], 0u,
+         "T55 H: probe op13(ACCEPT) 非 SOCKET 档为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (16u * 8u) + 2u], 0u,
+         "T55 H: probe op16(CONNECT) 非 SOCKET 档为 0");
 #endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
          "T55 H: probe op6(POLL_ADD) 仍为 0");
@@ -30785,14 +30807,14 @@ static void t_t57(t_ctx *c)
            || (i == 29u)
 #endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
-           || (i == 9u) || (i == 10u) || (i == 26u) || (i == 27u) || (i == 45u)
+           || (i == 9u) || (i == 10u) || (i == 13u) || (i == 16u) || (i == 26u) || (i == 27u) || (i == 45u)
 #endif
            )
         {
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T57 H: probe 支持位 37 个为 1、其余为 0（T63 起 SOCKET 档 9/10/26/27/45 位为 1；无 SELECT 档 29 位为 0）");
+             (unsigned long)keep, "T57 H: probe 支持位 39 个为 1、其余为 0（T64 起 SOCKET 档 9/10/13/16/26/27/45 位为 1；无 SELECT 档 29 位为 0）");
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
@@ -30829,6 +30851,17 @@ static void t_t57(t_ctx *c)
          "T57 H: probe op9(SENDMSG) 非 SOCKET 档为 0");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (10u * 8u) + 2u], 0u,
          "T57 H: probe op10(RECVMSG) 非 SOCKET 档为 0");
+#endif
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (13u * 8u) + 2u], 1u,
+         "T57 H: probe op13(ACCEPT) T64 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (16u * 8u) + 2u], 1u,
+         "T57 H: probe op16(CONNECT) T64 起为 1");
+#else
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (13u * 8u) + 2u], 0u,
+         "T57 H: probe op13(ACCEPT) 非 SOCKET 档为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (16u * 8u) + 2u], 0u,
+         "T57 H: probe op16(CONNECT) 非 SOCKET 档为 0");
 #endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
          "T57 H: probe op6(POLL_ADD) 仍为 0");
@@ -31502,14 +31535,14 @@ static void t_t58(t_ctx *c)
            || (i == 29u)
 #endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
-           || (i == 9u) || (i == 10u) || (i == 26u) || (i == 27u) || (i == 45u)
+           || (i == 9u) || (i == 10u) || (i == 13u) || (i == 16u) || (i == 26u) || (i == 27u) || (i == 45u)
 #endif
            )
         {
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T58 J: probe 支持位 37 个为 1、其余为 0（T63 起 SOCKET 档 9/10/26/27/45 位为 1；无 SELECT 档 29 位为 0）");
+             (unsigned long)keep, "T58 J: probe 支持位 39 个为 1、其余为 0（T64 起 SOCKET 档 9/10/13/16/26/27/45 位为 1；无 SELECT 档 29 位为 0）");
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
@@ -31546,6 +31579,17 @@ static void t_t58(t_ctx *c)
          "T58 J: probe op9(SENDMSG) 非 SOCKET 档为 0");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (10u * 8u) + 2u], 0u,
          "T58 J: probe op10(RECVMSG) 非 SOCKET 档为 0");
+#endif
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (13u * 8u) + 2u], 1u,
+         "T58 J: probe op13(ACCEPT) T64 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (16u * 8u) + 2u], 1u,
+         "T58 J: probe op16(CONNECT) T64 起为 1");
+#else
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (13u * 8u) + 2u], 0u,
+         "T58 J: probe op13(ACCEPT) 非 SOCKET 档为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (16u * 8u) + 2u], 0u,
+         "T58 J: probe op16(CONNECT) 非 SOCKET 档为 0");
 #endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
          "T58 J: probe op6(POLL_ADD) 仍为 0");
@@ -32383,14 +32427,14 @@ static void t_t59(t_ctx *c)
            || (i == 29u)
 #endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
-           || (i == 9u) || (i == 10u) || (i == 26u) || (i == 27u) || (i == 45u)
+           || (i == 9u) || (i == 10u) || (i == 13u) || (i == 16u) || (i == 26u) || (i == 27u) || (i == 45u)
 #endif
            )
         {
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T59 H: probe 支持位 37 个为 1、其余为 0（T63 起 SOCKET 档 9/10/26/27/45 位为 1；无 SELECT 档 29 位为 0）");
+             (unsigned long)keep, "T59 H: probe 支持位 39 个为 1、其余为 0（T64 起 SOCKET 档 9/10/13/16/26/27/45 位为 1；无 SELECT 档 29 位为 0）");
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
@@ -32427,6 +32471,17 @@ static void t_t59(t_ctx *c)
          "T59 H: probe op9(SENDMSG) 非 SOCKET 档为 0");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (10u * 8u) + 2u], 0u,
          "T59 H: probe op10(RECVMSG) 非 SOCKET 档为 0");
+#endif
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (13u * 8u) + 2u], 1u,
+         "T59 H: probe op13(ACCEPT) T64 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (16u * 8u) + 2u], 1u,
+         "T59 H: probe op16(CONNECT) T64 起为 1");
+#else
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (13u * 8u) + 2u], 0u,
+         "T59 H: probe op13(ACCEPT) 非 SOCKET 档为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (16u * 8u) + 2u], 0u,
+         "T59 H: probe op16(CONNECT) 非 SOCKET 档为 0");
 #endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
          "T59 H: probe op6(POLL_ADD) 仍为 0");
@@ -33237,6 +33292,10 @@ static void t_t61(t_ctx *c)
          "T61 G: probe op9(SENDMSG) supported=1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (10u * 8u) + 2u], 1u,
          "T61 G: probe op10(RECVMSG) supported=1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (13u * 8u) + 2u], 1u,
+         "T61 G: probe op13(ACCEPT) supported=1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (16u * 8u) + 2u], 1u,
+         "T61 G: probe op16(CONNECT) supported=1");
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
          "T61 G: probe op29(EPOLL_CTL) 仍为 1");
@@ -33258,7 +33317,7 @@ static void t_t61(t_ctx *c)
            (i == 28u) || (i == 30u) || (i == 33u) || (i == 34u) ||
            (i == 35u) || (i == 36u) || (i == 37u) || (i == 38u) ||
            (i == 39u) || (i == 41u) || (i == 42u) || (i == 43u) ||
-           (i == 9u) || (i == 10u) || (i == 26u) || (i == 27u) || (i == 44u) || (i == 45u) ||
+           (i == 9u) || (i == 10u) || (i == 13u) || (i == 16u) || (i == 26u) || (i == 27u) || (i == 44u) || (i == 45u) ||
            (i == 54u) || (i == 55u)
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
            || (i == 29u)
@@ -33269,7 +33328,7 @@ static void t_t61(t_ctx *c)
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
              (unsigned long)keep,
-             "T61 G: probe 支持位 37 个为 1、其余为 0（SOCKET 档 9/10/26/27/45 位为 1；无 SELECT 档 29 位为 0）");
+             "T61 G: probe 支持位 39 个为 1、其余为 0（SOCKET 档 9/10/13/16/26/27/45 位为 1；无 SELECT 档 29 位为 0）");
     }
     fresh(c);
 }
@@ -34036,7 +34095,7 @@ static void t_t63(t_ctx *c)
     uint32 pos, ct, i, ones;
     static const uint32 lens[4] = { 1u, 0u, 28u, 64u };
 
-    /* ================= A. probe：SOCKET 档 37 位，op9/op10 为 1 ================= */
+    /* ================= A. probe：SOCKET 档 39 位，op9/op10/op13/op16 为 1 ================= */
     fresh(c);
     ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
     memset(&g_user[T52_PROBE_OFF], 0, 1024u);
@@ -34052,15 +34111,19 @@ static void t_t63(t_ctx *c)
          "T63 A: probe op27(RECV) supported=1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (45u * 8u) + 2u], 1u,
          "T63 A: probe op45(SOCKET) supported=1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (13u * 8u) + 2u], 1u,
+         "T63 A: probe op13(ACCEPT) T64 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (16u * 8u) + 2u], 1u,
+         "T63 A: probe op16(CONNECT) T64 起为 1");
     ones = 0u;
     for(i = 0u; i < 64u; i++)
     {
         ones += (uint32)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u];
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
-    ck_u(ones, 37u, "T63 A: probe 共 37 位为 1（含 SELECT 的 op29）");
+    ck_u(ones, 39u, "T63 A: probe 共 39 位为 1（含 SELECT 的 op29）");
 #else
-    ck_u(ones, 36u, "T63 A: probe 共 36 位为 1（无 SELECT）");
+    ck_u(ones, 38u, "T63 A: probe 共 38 位为 1（无 SELECT）");
 #endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
          "T63 A: probe op6(POLL_ADD) 仍为 0");
@@ -34818,6 +34881,790 @@ static void t_t63(t_ctx *c)
     ck_u(g_net_opn[ARKRTOS_NET_SUB_SEND], 1u,
          "T63 J: 固定槽 SENDMSG 走 SUB_SEND");
     ck_u(g_net_arg[0], 47u, "T63 J: 固定槽句柄 = 47");
+    fresh(c);
+}
+
+/* ============================================ T64：io_uring 同步 opcode 扩展
+ * ACCEPT(13) / CONNECT(16) 受限真实现（仅 SOCKET 档编入）。
+ * 判据见 docs/Linux二进制100%兼容-T64-io_uring同步opcode-ACCEPT-CONNECT-选型与判据.md §2。 */
+#define T64_OP_ACCEPT         (13u)
+#define T64_OP_CONNECT        (16u)
+#define T64_FIXED_FILE        (0x1u)
+#define T64_SA_OFF            (0x3F0000u)
+#define T64_LEN_OFF           (0x3F0040u)
+#define T64_FDS_OFF           (0x3F0080u)
+#define T64_BUF_OFF           (0x3F0100u)
+
+static int32 t64_ex(t_ctx *c, int ring, unsigned long sq_va,
+                    unsigned long cq_va, unsigned long sqe_va,
+                    uint8 opcode, int32 fd, unsigned long long off,
+                    unsigned long long addr, uint32 len, uint32 f28,
+                    uint8 flags, uint16 bindex, uint32 findex,
+                    uint32 ioprio, unsigned long long addr3,
+                    unsigned long long ud)
+{
+    return (int32)t62_one_ex(c, ring, sq_va, cq_va, sqe_va, opcode, fd, off,
+                             addr, len, f28, flags, bindex, findex, ioprio,
+                             addr3, ud);
+}
+
+static int32 t64_io(t_ctx *c, int ring, unsigned long sq_va,
+                    unsigned long cq_va, unsigned long sqe_va,
+                    uint8 opcode, int32 fd, unsigned long long off,
+                    unsigned long long addr, uint32 len, uint32 f28,
+                    uint8 flags, uint32 findex, unsigned long long ud)
+{
+    return (int32)t62_one_ex(c, ring, sq_va, cq_va, sqe_va, opcode, fd, off,
+                             addr, len, f28, flags, 0u, findex, 0u, 0ull, ud);
+}
+
+/* 造一个 net socket（io_uring SOCKET(45)），返回 fd 号。 */
+static int32 t64_socket(t_ctx *c, int ring, unsigned long sq_va,
+                        unsigned long cq_va, unsigned long sqe_va,
+                        int32 handle, unsigned long long stype)
+{
+    g_net_handle = handle;
+    return (int32)t61_sk(c, ring, sq_va, cq_va, sqe_va, (int32)T_AF_INET,
+                         stype, 0u, 0u, 0u,
+                         0xB000ull + (unsigned long long)handle);
+}
+
+static void t_t64(t_ctx *c)
+{
+    static const uint32 t64_bad_off[4] = { 0u, 2u, 16u, 128u };
+    static const uint32 t64_ok_off[3]  = { 8u, 16u, 128u };
+    static const uint32 t64_inv_off[4] = { 0u, 2u, 7u, 129u };
+    int ring;
+    unsigned long sq_va, cq_va, sqe_va;
+    int32 r;
+    int32 pfds[2];
+    int32 nfd;
+    uint32 pos, ct, i, ones;
+
+    /* ================= A. probe：SOCKET 档 39 位，op13/op16 为 1 ================= */
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    memset(&g_user[T52_PROBE_OFF], 0, 1024u);
+    t52_reg_ck(c, ring, 8u, u_ptr(T52_PROBE_OFF), 64u, 0,
+               "T64 A: REGISTER_PROBE nr=64 -> 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (13u * 8u) + 2u], 1u,
+         "T64 A: probe op13(ACCEPT) supported=1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (16u * 8u) + 2u], 1u,
+         "T64 A: probe op16(CONNECT) supported=1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (9u * 8u) + 2u], 1u,
+         "T64 A: probe op9(SENDMSG) 仍为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (10u * 8u) + 2u], 1u,
+         "T64 A: probe op10(RECVMSG) 仍为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (26u * 8u) + 2u], 1u,
+         "T64 A: probe op26(SEND) 仍为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (27u * 8u) + 2u], 1u,
+         "T64 A: probe op27(RECV) 仍为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (45u * 8u) + 2u], 1u,
+         "T64 A: probe op45(SOCKET) 仍为 1");
+    ones = 0u;
+    for(i = 0u; i < 64u; i++)
+    {
+        ones += (uint32)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u];
+    }
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    ck_u(ones, 39u, "T64 A: probe 共 39 位为 1（含 SELECT 的 op29）");
+#else
+    ck_u(ones, 38u, "T64 A: probe 共 38 位为 1（无 SELECT）");
+#endif
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
+         "T64 A: probe op6(POLL_ADD) 仍为 0");
+
+    /* ================= B. ACCEPT 成功面 ================= */
+    fresh(c);
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    r = t64_socket(c, ring, sq_va, cq_va, sqe_va, 41, T_SOCK_STREAM);
+    t62_is(r, 4, "T64 B: 监听 net SOCKET -> fd 4");
+    net_reset();
+    g_net_handle = 42;
+    g_net_ip = 0x7F000001u;
+    g_net_port = 1234u;
+    memset(&g_user[T64_SA_OFF], 0, 16u);
+    u_put32(T64_LEN_OFF, 0u);
+    r = t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_ACCEPT, 4,
+               (unsigned long long)u_ptr(T64_LEN_OFF),
+               (unsigned long long)u_ptr(T64_SA_OFF), 0u, 0u, 0u, 0u,
+               0xB101ull);
+    t62_is(r, 5, "T64 B: ACCEPT addr 非空 al_in=0 -> 新 fd 5");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_ACCEPT], 1u, "T64 B: SUB_ACCEPT 一次");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_GETPEERNAME], 1u,
+         "T64 B: SUB_GETPEERNAME 一次");
+    ck_u(g_net_arg[0], 42u, "T64 B: GETPEERNAME 问的是新句柄 42");
+    ck_u((unsigned long)sa_ip(T64_SA_OFF), 0x7F000001u,
+         "T64 B: 回填 IP 127.0.0.1");
+    ck_u((unsigned long)sa_port(T64_SA_OFF), 1234u, "T64 B: 回填端口 1234");
+    ck_u(u_get32(T64_LEN_OFF), 16u, "T64 B: *addrlen 写回 16（al_in=0 也写）");
+    ck_u((unsigned long)g_user[T64_SA_OFF], (unsigned long)T_AF_INET,
+         "T64 B: 回填 sockaddr family = AF_INET");
+    ck_u((unsigned long)g_user[T64_SA_OFF + 1u], 0u,
+         "T64 B: 回填 sockaddr family 高字节为 0");
+    (void)fcntl_call(c, 5UL, T_F_GETFD, 0UL);
+    ck_ret(c, 0, "T64 B: 新 fd 默认 FD_CLOEXEC=0");
+    (void)fcntl_call(c, 5UL, T_F_GETFL, 0UL);
+    ck_ret(c, (int32)T_O_RDWR, "T64 B: 新 fd 默认阻塞（F_GETFL=O_RDWR）");
+    net_reset();
+    (void)call(c, T_NR_GETSOCKNAME, 5UL, u_ptr(T64_SA_OFF),
+               u_ptr(T64_LEN_OFF), 0UL);
+    ck_ret(c, 0, "T64 B: 新 fd 是 net socket（GETSOCKNAME -> 0）");
+    ck_u(g_net_arg[0], 42u, "T64 B: 新 fd 登记的 net 句柄 = 42");
+
+    fresh(c);
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    r = t64_socket(c, ring, sq_va, cq_va, sqe_va, 43, T_SOCK_STREAM);
+    t62_is(r, 4, "T64 B: 第二个监听 socket -> fd 4");
+    net_reset();
+    g_net_handle = 44;
+    u_put32(T64_LEN_OFF, 7u);
+    r = t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_ACCEPT, 4,
+               (unsigned long long)u_ptr(T64_LEN_OFF), 0ull, 0u,
+               (uint32)(T_SOCK_NONBLOCK | T_SOCK_CLOEXEC), 0u, 0u, 0xB102ull);
+    t62_is(r, 5, "T64 B: ACCEPT flags=NONBLOCK|CLOEXEC addr=NULL -> 新 fd 5");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_ACCEPT], 1u, "T64 B: SUB_ACCEPT 一次");
+    ck_u(g_net_arg[0], 43u, "T64 B: SUB_ACCEPT 参数为监听句柄 43");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_GETPEERNAME], 0u,
+         "T64 B: addr=NULL 不调用 SUB_GETPEERNAME");
+    ck_u(u_get32(T64_LEN_OFF), 7u, "T64 B: addr=NULL 不改写 addrlen 内存");
+    (void)fcntl_call(c, 5UL, T_F_GETFD, 0UL);
+    ck_ret(c, (int32)T_FD_CLOEXEC, "T64 B: 新 fd FD_CLOEXEC=1");
+    (void)fcntl_call(c, 5UL, T_F_GETFL, 0UL);
+    ck_ret(c, (int32)(T_O_RDWR | T_O_NONBLOCK), "T64 B: 新 fd O_NONBLOCK=1");
+
+    /* ================= C. ACCEPT prep / 判序 / 地址 ================= */
+    fresh(c);
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t62_is(t64_ex(c, ring, sq_va, cq_va, sqe_va, T64_OP_ACCEPT, 99, 0ull,
+                  0ull, 1u, 0u, 0u, 0u, 0u, 0u, 0ull, 0xB201ull),
+           -T_EINVAL, "T64 C: ACCEPT len=1 + 坏 fd + addr=0 -> -EINVAL");
+    t62_is(t64_ex(c, ring, sq_va, cq_va, sqe_va, T64_OP_ACCEPT, 99, 0ull,
+                  0ull, 0u, 0u, 0u, 1u, 0u, 0u, 0ull, 0xB202ull),
+           -T_EINVAL, "T64 C: ACCEPT buf_index=1 + 坏 fd + addr=0 -> -EINVAL");
+    t62_is(t64_ex(c, ring, sq_va, cq_va, sqe_va, T64_OP_ACCEPT, 99, 0ull,
+                  0ull, 0u, 1u, 0u, 0u, 0u, 0u, 0ull, 0xB203ull),
+           -T_EINVAL, "T64 C: ACCEPT accept_flags=1 + 坏 fd + addr=0 -> -EINVAL");
+    ck_u(g_net_calls, 0u, "T64 C: prep 闸门不发 net 请求");
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_ACCEPT, 99, 0ull,
+                  0ull, 0u, 0u, 0u, 0u, 0xB204ull),
+           -T_EBADF, "T64 C: ACCEPT 坏 fd（addr=0）-> -EBADF");
+    ck_u(g_net_calls, 0u, "T64 C: 坏 fd 不发 net 请求");
+    t62_is(t62_sys(c, T_NR_PIPE2, u_ptr(T64_FDS_OFF), 0UL, 0UL, 0UL), 0,
+           "T64 C: pipe2 建管道");
+    pfds[0] = (int32)u_get32(T64_FDS_OFF);
+    pfds[1] = (int32)u_get32(T64_FDS_OFF + 4u);
+    t62_is(pfds[0], 4, "T64 C: 管道读端 fd 4（ring 占 3）");
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_ACCEPT, pfds[0], 0ull,
+                  0ull, 0u, 0u, 0u, 0u, 0xB205ull),
+           -T_ENOTSOCK, "T64 C: pipe fd（addr=0）-> -ENOTSOCK");
+    sa_put(T64_SA_OFF, 0x0A000001u, 8080u);
+    u_put32(T64_LEN_OFF, 16u);
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_ACCEPT, pfds[0],
+                  (unsigned long long)u_ptr(T64_LEN_OFF),
+                  (unsigned long long)u_ptr(T64_SA_OFF), 0u, 0u, 0u, 0u,
+                  0xB206ull),
+           -T_ENOTSOCK, "T64 C: pipe fd + 有效 addr -> -ENOTSOCK");
+    ck_u(g_net_calls, 0u, "T64 C: pipe 不发 net 请求");
+    net_reset();
+    r = t64_socket(c, ring, sq_va, cq_va, sqe_va, 50, T_SOCK_STREAM);
+    t62_is(r, 6, "T64 C: 管道之后监听 socket -> fd 6");
+    net_reset();
+    memset(&g_user[T64_SA_OFF], 0, 16u);
+    u_put32(T64_LEN_OFF, 0u);
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_ACCEPT, 6, 0ull,
+                  (unsigned long long)u_ptr(T64_SA_OFF), 0u, 0u, 0u, 0u,
+                  0xB207ull),
+           -T_EFAULT, "T64 C: ACCEPT addr!=0 且 off=0 -> -EFAULT");
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_ACCEPT, 6,
+                  (unsigned long long)u_ptr(T64_LEN_OFF), 0x10ull, 0u, 0u, 0u,
+                  0u, 0xB208ull),
+           -T_EFAULT, "T64 C: ACCEPT addr=0x10 坏指针 -> -EFAULT");
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_ACCEPT, 6, 0x10ull,
+                  (unsigned long long)u_ptr(T64_SA_OFF), 0u, 0u, 0u, 0u,
+                  0xB209ull),
+           -T_EFAULT, "T64 C: ACCEPT addrlen 指针=0x10 -> -EFAULT");
+    ck_u(g_net_calls, 0u, "T64 C: 地址校验失败不发 net 请求");
+    net_reset();
+    g_net_handle = 51;
+    g_net_ip = 0x0A000001u;
+    g_net_port = 8080u;
+    memset(&g_user[T64_SA_OFF], 0, 16u);
+    u_put32(T64_LEN_OFF, 0u);
+    t62_is(t64_ex(c, ring, sq_va, cq_va, sqe_va, T64_OP_ACCEPT, 6,
+                  (unsigned long long)u_ptr(T64_LEN_OFF),
+                  (unsigned long long)u_ptr(T64_SA_OFF), 0u, 0u, 0u, 0u, 0u,
+                  1u, 1ull, 0xB20Aull), 7,
+           "T64 C: ioprio=1/addr3=1 忽略，ACCEPT -> 新 fd 7");
+    ck_u(u_get32(T64_LEN_OFF), 16u, "T64 C: 忽略字段用例仍回填 addrlen=16");
+    ck_u((unsigned long)sa_ip(T64_SA_OFF), 0x0A000001u,
+         "T64 C: 忽略字段用例仍回填 IP");
+
+    /* ================= D. ACCEPT file_index 与固定槽 ================= */
+    fresh(c);
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    r = t64_socket(c, ring, sq_va, cq_va, sqe_va, 51, T_SOCK_STREAM);
+    t62_is(r, 4, "T64 D: 监听 net SOCKET -> fd 4");
+    net_reset();
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_ACCEPT, 4, 0ull, 0ull,
+                  0u, 0u, 0u, 0xFFFFFFFFu, 0xB301ull),
+           -T_ENFILE, "T64 D: ACCEPT file_index=0xFFFFFFFF -> -ENFILE");
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_ACCEPT, 4, 0ull, 0ull,
+                  0u, 0u, 0u, 1u, 0xB302ull),
+           -T52_ENXIO, "T64 D: ACCEPT 无固定表 file_index=1 -> -ENXIO");
+    ck_u(g_net_calls, 0u, "T64 D: file_index 闸门不发 net 请求");
+    t61_reg_empty4(c, ring);
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_ACCEPT, 4, 0ull, 0ull,
+                  0u, 0u, 0u, 5u, 0xB303ull),
+           -T_EINVAL, "T64 D: ACCEPT 有表 fi=5 > ff_n=4 -> -EINVAL");
+    ck_u(g_net_calls, 0u, "T64 D: 越界 file_index 不发 net 请求");
+    net_reset();
+    g_net_handle = 52;
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_ACCEPT, 4, 0ull, 0ull,
+                  0u, 0u, 0u, 1u, 0xB304ull),
+           0, "T64 D: 非 FIXED 监听 fd + file_index=1 安装 -> 0");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_ACCEPT], 1u,
+         "T64 D: 安装用例 SUB_ACCEPT 一次");
+    nfd = t61_extract(c, ring, sq_va, cq_va, sqe_va, 0u, 0u, 0xB305u);
+    ck(nfd >= 4, "T64 D: 提取固定槽 0 得到新 fd");
+    net_reset();
+    (void)call(c, T_NR_GETSOCKNAME, (unsigned long)nfd, u_ptr(T64_SA_OFF),
+               u_ptr(T64_LEN_OFF), 0UL);
+    ck_ret(c, 0, "T64 D: 提取的 fd 是 socket");
+    ck_u(g_net_arg[0], 52u, "T64 D: 固定槽 0 内句柄 = 52");
+    (void)t62_sys(c, T_NR_CLOSE, (unsigned long)nfd, 0UL, 0UL, 0UL);
+    net_reset();
+    g_net_handle = 53;
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_ACCEPT, 4, 0ull, 0ull,
+                  0u, 0u, 0u, 1u, 0xB306ull),
+           0, "T64 D: 再装槽 0（覆盖原槽）-> 0");
+    nfd = t61_extract(c, ring, sq_va, cq_va, sqe_va, 0u, 0u, 0xB307u);
+    ck(nfd >= 4, "T64 D: 覆盖后再提取槽 0 得到 fd");
+    net_reset();
+    (void)call(c, T_NR_GETSOCKNAME, (unsigned long)nfd, u_ptr(T64_SA_OFF),
+               u_ptr(T64_LEN_OFF), 0UL);
+    ck_ret(c, 0, "T64 D: 覆盖后提取的 fd 是 socket");
+    ck_u(g_net_arg[0], 53u, "T64 D: 覆盖后固定槽 0 内句柄 = 53");
+    (void)t62_sys(c, T_NR_CLOSE, (unsigned long)nfd, 0UL, 0UL, 0UL);
+    net_reset();
+    g_net_handle = 54;
+    g_net_ip = 0x0A000002u;
+    g_net_port = 4321u;
+    memset(&g_user[T64_SA_OFF], 0, 16u);
+    u_put32(T64_LEN_OFF, 0u);
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_ACCEPT, 4,
+                  (unsigned long long)u_ptr(T64_LEN_OFF),
+                  (unsigned long long)u_ptr(T64_SA_OFF), 0u, 0u, 0u, 2u,
+                  0xB309ull),
+           0, "T64 D: 带地址 ACCEPT + file_index=2 安装 -> 0");
+    ck_u(u_get32(T64_LEN_OFF), 16u, "T64 D: 带地址安装 *addrlen=16");
+    ck_u((unsigned long)sa_ip(T64_SA_OFF), 0x0A000002u,
+         "T64 D: 带地址安装 IP 回填");
+    ck_u((unsigned long)sa_port(T64_SA_OFF), 4321u,
+         "T64 D: 带地址安装端口回填");
+    nfd = t61_extract(c, ring, sq_va, cq_va, sqe_va, 1u, 0u, 0xB30Aull);
+    ck(nfd >= 4, "T64 D: 提取固定槽 1 得到 fd");
+    net_reset();
+    (void)call(c, T_NR_GETSOCKNAME, (unsigned long)nfd, u_ptr(T64_SA_OFF),
+               u_ptr(T64_LEN_OFF), 0UL);
+    ck_ret(c, 0, "T64 D: 带地址安装提取的 fd 是 socket");
+    ck_u(g_net_arg[0], 54u, "T64 D: 固定槽 1 内句柄 = 54");
+    (void)t62_sys(c, T_NR_CLOSE, (unsigned long)nfd, 0UL, 0UL, 0UL);
+
+    /* 固定槽 0 当监听 socket */
+    fresh(c);
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    r = t64_socket(c, ring, sq_va, cq_va, sqe_va, 55, T_SOCK_STREAM);
+    t62_is(r, 4, "T64 D: 固定槽监听 net SOCKET -> fd 4");
+    u_put32(T64_FDS_OFF, 4u);
+    t52_reg_ck(c, ring, 2u, u_ptr(T64_FDS_OFF), 1u, 0,
+               "T64 D: REGISTER_FILES nr=1（fd 4）-> 0");
+    net_reset();
+    g_net_handle = 56;
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_ACCEPT, 0, 0ull, 0ull,
+                  0u, 0u, T64_FIXED_FILE, 0u, 0xB30Bull), 5,
+           "T64 D: FIXED 槽 0 监听 accept -> 普通新 fd 5");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_ACCEPT], 1u,
+         "T64 D: FIXED accept SUB_ACCEPT 一次");
+    ck_u(g_net_arg[0], 55u, "T64 D: FIXED accept 用槽内监听句柄 55");
+    net_reset();
+    (void)call(c, T_NR_GETSOCKNAME, 5UL, u_ptr(T64_SA_OFF),
+               u_ptr(T64_LEN_OFF), 0UL);
+    ck_ret(c, 0, "T64 D: FIXED accept 新 fd 是 socket");
+    ck_u(g_net_arg[0], 56u, "T64 D: FIXED accept 新 fd 句柄 = 56");
+
+    /* ================= E. ACCEPT 错误面与重放 ================= */
+    fresh(c);
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    r = t64_socket(c, ring, sq_va, cq_va, sqe_va, 60, T_SOCK_STREAM);
+    t62_is(r, 4, "T64 E: 监听 net SOCKET -> fd 4");
+    net_reset();
+    g_net_handle = 0;
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_ACCEPT, 4, 0ull, 0ull,
+                  0u, 0u, 0u, 0u, 0xB401ull), -T_EIO,
+           "T64 E: ACCEPT 句柄 0 -> -EIO");
+    g_net_handle = 300;
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_ACCEPT, 4, 0ull, 0ull,
+                  0u, 0u, 0u, 0u, 0xB402ull), -T_EIO,
+           "T64 E: ACCEPT 句柄 300 -> -EIO");
+    g_net_handle = ARKRTOS_NET_EWOULDBLOCK;
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_ACCEPT, 4, 0ull, 0ull,
+                  0u, 0u, 0u, 0u, 0xB403ull), -T_EAGAIN,
+           "T64 E: ACCEPT net EWOULDBLOCK -> -EAGAIN");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_ACCEPT], 3u,
+         "T64 E: 三次错误都问了一次 net");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_CLOSE], 0u,
+         "T64 E: 句柄非法不发 SUB_CLOSE");
+    g_net_handle = 61;
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_ACCEPT, 4, 0ull, 0ull,
+                  0u, 0u, 0u, 0u, 0xB404ull), 5,
+           "T64 E: 前三次失败不占 fd 槽（成功仍得 fd 5）");
+    (void)t62_sys(c, T_NR_CLOSE, 5UL, 0UL, 0UL, 0UL);
+    net_reset();
+    g_net_handle = 62;
+    g_net_rc = ARKRTOS_NET_EIO;
+    memset(&g_user[T64_SA_OFF], 0, 16u);
+    u_put32(T64_LEN_OFF, 0u);
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_ACCEPT, 4,
+                  (unsigned long long)u_ptr(T64_LEN_OFF),
+                  (unsigned long long)u_ptr(T64_SA_OFF), 0u, 0u, 0u, 0u,
+                  0xB405ull), -T_EIO,
+           "T64 E: ACCEPT GETPEERNAME 失败 -> -EIO");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_GETPEERNAME], 1u,
+         "T64 E: GETPEERNAME 失败用例问了一次");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_CLOSE], 1u,
+         "T64 E: GETPEERNAME 失败 best-effort SUB_CLOSE");
+    ck_u(g_net_arg[0], 62u, "T64 E: SUB_CLOSE 关的是新句柄 62");
+    net_reset();
+    g_net_handle = 63;
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_ACCEPT, 4, 0ull, 0ull,
+                  0u, 0u, 0u, 0u, 0xB406ull), 5,
+           "T64 E: GETPEERNAME 失败后 fd 槽已归还（仍得 fd 5）");
+    (void)t62_sys(c, T_NR_CLOSE, 5UL, 0UL, 0UL, 0UL);
+
+    /* net pending：首次 enter 挂起；重放后完成且 SUB_ACCEPT 恰为 2 次 */
+    fresh(c);
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    r = t64_socket(c, ring, sq_va, cq_va, sqe_va, 64, T_SOCK_STREAM);
+    t62_is(r, 4, "T64 E: pending 用例监听 net SOCKET -> fd 4");
+    net_reset();
+    g_net_pending = 1;
+    g_net_handle = 65;
+    g_block_calls = 0;
+    pos = t19_sq_head(sq_va);
+    ct = t19_cq_drain(cq_va);
+    t52_sqe_ex(sqe_va, 0u, T64_OP_ACCEPT, 4, 0ull, 0ull, 0u, 0xB407ull, 0u, 0u);
+    t19_sq_arr(sq_va, 7u, pos, 0u);
+    t19_sq_tail(sq_va, pos + 1u);
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 1UL, 0UL, 0UL,
+                0UL);
+    ck_pending(c, "T64 E: ACCEPT net pending 首次 enter 挂起重放");
+    ck_u(t19_sq_head(sq_va), pos, "T64 E: ACCEPT 挂起时 sq_head 不动");
+    ck_u(t19_cq_tail(cq_va), ct, "T64 E: ACCEPT 挂起时不写 CQE");
+    ck_u((unsigned long)g_block_calls, 1u, "T64 E: ACCEPT 挂起睡一个时间片");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_ACCEPT], 1u,
+         "T64 E: ACCEPT 首轮问一次 net");
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 1UL, 0UL, 0UL,
+                0UL);
+    ck_ret(c, 1, "T64 E: ACCEPT 重放后 enter 返回提交数 1");
+    ck_u(t19_sq_head(sq_va), pos + 1u, "T64 E: ACCEPT 重放后 sq_head 推进 1");
+    ck_u(t19_cq_tail(cq_va), ct + 1u, "T64 E: ACCEPT 重放后写入一条 CQE");
+    t62_is((int32)t19_cqe_res(cq_va, ct & 15u), 5,
+           "T64 E: ACCEPT 重放后 CQE.res=5");
+    ck(t19_cqe_ud(cq_va, ct & 15u) == 0xB407ull,
+       "T64 E: ACCEPT 重放后 CQE.user_data 回显");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_ACCEPT], 2u,
+         "T64 E: ACCEPT 重放再问一次 net（共 2 次）");
+    ck_u((unsigned long)g_block_calls, 1u, "T64 E: ACCEPT 重放不再睡");
+
+    /* pending + svc_restart 失败 -> CQE -EAGAIN */
+    fresh(c);
+    net_reset();
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    r = t64_socket(c, ring, sq_va, cq_va, sqe_va, 66, T_SOCK_STREAM);
+    t62_is(r, 4, "T64 E: 不可重放用例监听 -> fd 4");
+    net_reset();
+    g_net_pending = 1;
+    g_net_handle = 67;
+    pos = t19_sq_head(sq_va);
+    ct = t19_cq_drain(cq_va);
+    t52_sqe_ex(sqe_va, 0u, T64_OP_ACCEPT, 4, 0ull, 0ull, 0u, 0xB408ull, 0u, 0u);
+    t19_sq_arr(sq_va, 7u, pos, 0u);
+    t19_sq_tail(sq_va, pos + 1u);
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 1UL, 0UL, 0UL,
+                0UL);
+    ck_ret(c, 1, "T64 E: 不可重放仍完成提交 1");
+    ck_u(t19_sq_head(sq_va), pos + 1u, "T64 E: -EAGAIN sq_head 推进");
+    ck_u(t19_cq_tail(cq_va), ct + 1u, "T64 E: -EAGAIN 写一条 CQE");
+    t62_is((int32)t19_cqe_res(cq_va, ct & 15u), -T_EAGAIN,
+           "T64 E: 不可重放 ACCEPT -> CQE -EAGAIN");
+    ck_u((unsigned long)g_block_calls, 0u, "T64 E: 不可重放不睡");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_ACCEPT], 1u,
+         "T64 E: 不可重放只问一次 net");
+
+    /* ================= F. CONNECT 成功面 ================= */
+    fresh(c);
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    r = t64_socket(c, ring, sq_va, cq_va, sqe_va, 71, T_SOCK_STREAM);
+    t62_is(r, 4, "T64 F: net SOCKET -> fd 4");
+    net_reset();
+    sa_put(T64_SA_OFF, 0x7F000001u, 8080u);
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_CONNECT, 4, 16ull,
+                  (unsigned long long)u_ptr(T64_SA_OFF), 0u, 0u, 0u, 0u,
+                  0xB501ull), 0, "T64 F: CONNECT 127.0.0.1:8080 -> 0");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_CONNECT], 1u, "T64 F: SUB_CONNECT 一次");
+    ck_u(g_net_arg[0], 71u, "T64 F: SUB_CONNECT 句柄 = 71");
+    ck_u(g_net_arg[1], 0x7F000001u, "T64 F: SUB_CONNECT IP = 0x7F000001");
+    ck_u(g_net_arg[2], 8080u, "T64 F: SUB_CONNECT 端口 = 8080");
+    net_reset();
+    g_net_rc = ARKRTOS_NET_EISCONN;
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_CONNECT, 4, 16ull,
+                  (unsigned long long)u_ptr(T64_SA_OFF), 0u, 0u, 0u, 0u,
+                  0xB502ull), -T_EISCONN,
+           "T64 F: CONNECT net EISCONN -> -EISCONN");
+    net_reset();
+    g_net_rc = ARKRTOS_NET_ECONNREFUSED;
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_CONNECT, 4, 16ull,
+                  (unsigned long long)u_ptr(T64_SA_OFF), 0u, 0u, 0u, 0u,
+                  0xB503ull), -T_ECONNREFUSED,
+           "T64 F: CONNECT net ECONNREFUSED -> -ECONNREFUSED");
+    net_reset();
+    r = t64_socket(c, ring, sq_va, cq_va, sqe_va, 72,
+                   (unsigned long long)(T_SOCK_STREAM | T_SOCK_NONBLOCK));
+    t62_is(r, 5, "T64 F: 非阻塞 net SOCKET -> fd 5");
+    net_reset();
+    g_net_rc = ARKRTOS_NET_EINPROGRESS;
+    g_block_calls = 0;
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_CONNECT, 5, 16ull,
+                  (unsigned long long)u_ptr(T64_SA_OFF), 0u, 0u, 0u, 0u,
+                  0xB504ull), -T_EINPROGRESS,
+           "T64 F: 非阻塞 CONNECT EINPROGRESS -> -EINPROGRESS");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_CONNECT], 1u, "T64 F: 非阻塞只问一次");
+    ck_u((unsigned long)g_block_calls, 0u, "T64 F: 非阻塞不睡");
+
+    /* 阻塞 socket EINPROGRESS：登记重放，重放成功后 CQE 0 */
+    fresh(c);
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    r = t64_socket(c, ring, sq_va, cq_va, sqe_va, 73, T_SOCK_STREAM);
+    t62_is(r, 4, "T64 F: 阻塞 EINPROGRESS 用例 SOCKET -> fd 4");
+    net_reset();
+    g_net_rc = ARKRTOS_NET_EINPROGRESS;
+    sa_put(T64_SA_OFF, 0x7F000001u, 8080u);
+    pos = t19_sq_head(sq_va);
+    ct = t19_cq_drain(cq_va);
+    t52_sqe_ex(sqe_va, 0u, T64_OP_CONNECT, 4, 16ull,
+               (unsigned long long)u_ptr(T64_SA_OFF), 0u, 0xB506ull, 0u, 0u);
+    t19_sq_arr(sq_va, 7u, pos, 0u);
+    t19_sq_tail(sq_va, pos + 1u);
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 1UL, 0UL, 0UL,
+                0UL);
+    ck_pending(c, "T64 F: CONNECT EINPROGRESS 首次 enter 挂起重放");
+    ck_u(t19_sq_head(sq_va), pos, "T64 F: 挂起时 sq_head 不动");
+    ck_u(t19_cq_tail(cq_va), ct, "T64 F: 挂起时不写 CQE");
+    ck_u((unsigned long)g_block_calls, 1u, "T64 F: 挂起睡一个时间片");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_CONNECT], 1u, "T64 F: 首轮问一次 net");
+    g_net_rc = 0;
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 1UL, 0UL, 0UL,
+                0UL);
+    ck_ret(c, 1, "T64 F: 重放后 enter 返回提交数 1");
+    ck_u(t19_sq_head(sq_va), pos + 1u, "T64 F: 重放后 sq_head 推进 1");
+    ck_u(t19_cq_tail(cq_va), ct + 1u, "T64 F: 重放后写入一条 CQE");
+    t62_is((int32)t19_cqe_res(cq_va, ct & 15u), 0,
+           "T64 F: 重放后 CQE.res=0");
+    ck(t19_cqe_ud(cq_va, ct & 15u) == 0xB506ull,
+       "T64 F: 重放后 CQE.user_data 回显");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_CONNECT], 2u,
+         "T64 F: 重放再问一次 net（共 2 次）");
+    ck_u((unsigned long)g_block_calls, 1u, "T64 F: 重放不再睡");
+
+    /* ================= G. CONNECT prep 闸门 ================= */
+    fresh(c);
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    r = t64_socket(c, ring, sq_va, cq_va, sqe_va, 74, T_SOCK_STREAM);
+    t62_is(r, 4, "T64 G: net SOCKET -> fd 4");
+    net_reset();
+    sa_put(T64_SA_OFF, 0x7F000001u, 8080u);
+    t62_is(t64_ex(c, ring, sq_va, cq_va, sqe_va, T64_OP_CONNECT, 99, 16ull,
+                  (unsigned long long)u_ptr(T64_SA_OFF), 1u, 0u, 0u, 0u, 0u,
+                  0u, 0ull, 0xB601ull), -T_EINVAL,
+           "T64 G: CONNECT len=1 + 坏 fd + 有效 addr -> -EINVAL");
+    t62_is(t64_ex(c, ring, sq_va, cq_va, sqe_va, T64_OP_CONNECT, 99, 16ull,
+                  (unsigned long long)u_ptr(T64_SA_OFF), 0u, 0u, 0u, 1u, 0u,
+                  0u, 0ull, 0xB602ull), -T_EINVAL,
+           "T64 G: CONNECT buf_index=1 + 坏 fd + 有效 addr -> -EINVAL");
+    t62_is(t64_ex(c, ring, sq_va, cq_va, sqe_va, T64_OP_CONNECT, 99, 16ull,
+                  (unsigned long long)u_ptr(T64_SA_OFF), 0u, 0u, 0u, 0u, 0u,
+                  1u, 0ull, 0xB603ull), -T_EINVAL,
+           "T64 G: CONNECT ioprio=1 + 坏 fd + 有效 addr -> -EINVAL");
+    t62_is(t64_ex(c, ring, sq_va, cq_va, sqe_va, T64_OP_CONNECT, 99, 16ull,
+                  (unsigned long long)u_ptr(T64_SA_OFF), 0u, 1u, 0u, 0u, 0u,
+                  0u, 0ull, 0xB604ull), -T_EINVAL,
+           "T64 G: CONNECT rw_flags=1 + 坏 fd + 有效 addr -> -EINVAL");
+    t62_is(t64_ex(c, ring, sq_va, cq_va, sqe_va, T64_OP_CONNECT, 99, 16ull,
+                  (unsigned long long)u_ptr(T64_SA_OFF), 0u, 0u, 0u, 0u, 1u,
+                  0u, 0ull, 0xB605ull), -T_EINVAL,
+           "T64 G: CONNECT file_index=1 + 坏 fd + 有效 addr -> -EINVAL");
+    ck_u(g_net_calls, 0u, "T64 G: prep 闸门不发 net 请求");
+    t62_is(t64_ex(c, ring, sq_va, cq_va, sqe_va, T64_OP_CONNECT, 99, 16ull,
+                  (unsigned long long)u_ptr(T64_SA_OFF), 0u, 0u, 0u, 0u, 0u,
+                  0u, 1ull, 0xB606ull), -T_EBADF,
+           "T64 G: addr3=1 + 坏 fd -> -EBADF（addr3 忽略）");
+    ck_u(g_net_calls, 0u, "T64 G: 坏 fd 不发 net 请求");
+    net_reset();
+    t62_is(t64_ex(c, ring, sq_va, cq_va, sqe_va, T64_OP_CONNECT, 4, 16ull,
+                  (unsigned long long)u_ptr(T64_SA_OFF), 0u, 0u, 0u, 0u, 0u,
+                  0u, 1ull, 0xB607ull), 0,
+           "T64 G: addr3=1 + 有效 fd -> 0（addr3 忽略）");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_CONNECT], 1u,
+         "T64 G: 成功一次 SUB_CONNECT");
+
+    /* ================= H. CONNECT 判序与地址面 ================= */
+    fresh(c);
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    r = t64_socket(c, ring, sq_va, cq_va, sqe_va, 75, T_SOCK_STREAM);
+    t62_is(r, 4, "T64 H: net SOCKET -> fd 4");
+    t62_is(t62_sys(c, T_NR_PIPE2, u_ptr(T64_FDS_OFF), 0UL, 0UL, 0UL), 0,
+           "T64 H: pipe2 建管道");
+    pfds[0] = (int32)u_get32(T64_FDS_OFF);
+    pfds[1] = (int32)u_get32(T64_FDS_OFF + 4u);
+    sa_put(T64_SA_OFF, 0x7F000001u, 8080u);
+    net_reset();
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_CONNECT, 99, 16ull,
+                  0ull, 0u, 0u, 0u, 0u, 0xB701ull), -T_EFAULT,
+           "T64 H: 坏 fd + addr=0 -> -EFAULT");
+    for(i = 0u; i < 4u; i++)
+    {
+        t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_CONNECT, 99,
+                      (unsigned long long)t64_bad_off[i],
+                      (unsigned long long)u_ptr(T64_SA_OFF), 0u, 0u, 0u, 0u,
+                      0xB710ull + i), -T_EBADF,
+               "T64 H: 坏 fd + 有效 addr + off=0/2/16/128 -> -EBADF");
+    }
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_CONNECT, pfds[0],
+                  16ull, (unsigned long long)u_ptr(T64_SA_OFF), 0u, 0u, 0u,
+                  0u, 0xB720ull), -T_ENOTSOCK,
+           "T64 H: pipe fd + 有效 addr -> -ENOTSOCK");
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_CONNECT, pfds[0],
+                  16ull, 0ull, 0u, 0u, 0u, 0u, 0xB721ull), -T_EFAULT,
+           "T64 H: pipe fd + addr=0 -> -EFAULT（地址先于种类）");
+    ck_u(g_net_calls, 0u, "T64 H: 判序失败不发 net 请求");
+    for(i = 0u; i < 4u; i++)
+    {
+        t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_CONNECT, 4,
+                      (unsigned long long)t64_inv_off[i],
+                      (unsigned long long)u_ptr(T64_SA_OFF), 0u, 0u, 0u, 0u,
+                      0xB730ull + i), -T_EINVAL,
+               "T64 H: 有效 fd + off=0/2/7/129 -> -EINVAL");
+    }
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_CONNECT, 4, 16ull,
+                  0ull, 0u, 0u, 0u, 0u, 0xB740ull), -T_EFAULT,
+           "T64 H: 有效 fd + addr=0 -> -EFAULT");
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_CONNECT, 4, 16ull,
+                  0x10ull, 0u, 0u, 0u, 0u, 0xB741ull), -T_EFAULT,
+           "T64 H: 有效 fd + addr=0x10 -> -EFAULT");
+    memset(&g_user[T64_SA_OFF], 0, 16u);
+    g_user[T64_SA_OFF] = 99u;
+    g_user[T64_SA_OFF + 1u] = 0u;
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_CONNECT, 4, 16ull,
+                  (unsigned long long)u_ptr(T64_SA_OFF), 0u, 0u, 0u, 0u,
+                  0xB742ull), -T_EAFNOSUPPORT,
+           "T64 H: CONNECT family=99 -> -EAFNOSUPPORT");
+    ck_u(g_net_calls, 0u, "T64 H: 地址/参数失败不发 net 请求");
+    sa_put(T64_SA_OFF, 0x7F000001u, 8080u);
+    for(i = 0u; i < 3u; i++)
+    {
+        net_reset();
+        t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_CONNECT, 4,
+                      (unsigned long long)t64_ok_off[i],
+                      (unsigned long long)u_ptr(T64_SA_OFF), 0u, 0u, 0u, 0u,
+                      0xB750ull + i), 0,
+               "T64 H: 有效 fd + off=8/16/128 -> 成功连接");
+        ck_u(g_net_opn[ARKRTOS_NET_SUB_CONNECT], 1u,
+             "T64 H: 每次成功恰好一次 SUB_CONNECT");
+    }
+
+    /* ================= I. CONNECT 固定槽 ================= */
+    fresh(c);
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    r = t64_socket(c, ring, sq_va, cq_va, sqe_va, 81, T_SOCK_STREAM);
+    t62_is(r, 4, "T64 I: net SOCKET -> fd 4");
+    net_reset();
+    sa_put(T64_SA_OFF, 0x7F000001u, 8080u);
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_CONNECT, 0, 16ull,
+                  (unsigned long long)u_ptr(T64_SA_OFF), 0u, 0u, T64_FIXED_FILE,
+                  0u, 0xB801ull), -T_EBADF,
+           "T64 I: 无固定表 FIXED 槽 0 -> -EBADF");
+    ck_u(g_net_calls, 0u, "T64 I: 无表 FIXED 不发 net 请求");
+    u_put32(T64_FDS_OFF, 4u);
+    u_put32(T64_FDS_OFF + 4u, 4u);
+    t52_reg_ck(c, ring, 2u, u_ptr(T64_FDS_OFF), 2u, 0,
+               "T64 I: REGISTER_FILES nr=2（槽 0/1 都指 fd 4）-> 0");
+    net_reset();
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_CONNECT, 0, 16ull,
+                  (unsigned long long)u_ptr(T64_SA_OFF), 0u, 0u, T64_FIXED_FILE,
+                  0u, 0xB802ull), 0, "T64 I: FIXED 槽 0 connect -> 0");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_CONNECT], 1u,
+         "T64 I: FIXED 槽 0 一次 SUB_CONNECT");
+    ck_u(g_net_arg[0], 81u, "T64 I: FIXED 槽 0 句柄 = 81");
+    net_reset();
+    g_net_rc = ARKRTOS_NET_EISCONN;
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_CONNECT, 1, 16ull,
+                  (unsigned long long)u_ptr(T64_SA_OFF), 0u, 0u, T64_FIXED_FILE,
+                  0u, 0xB803ull), -T_EISCONN,
+           "T64 I: FIXED 槽 1 指向同一 socket 再 connect -> -EISCONN");
+    ck_u(g_net_arg[0], 81u, "T64 I: FIXED 槽 1 句柄 = 81");
+    net_reset();
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_CONNECT, 0, 16ull,
+                  (unsigned long long)u_ptr(T64_SA_OFF), 0u, 0u, T64_FIXED_FILE,
+                  1u, 0xB804ull), -T_EINVAL,
+           "T64 I: FIXED + file_index=1 -> -EINVAL");
+    t62_is(t64_io(c, ring, sq_va, cq_va, sqe_va, T64_OP_CONNECT, 5, 16ull,
+                  (unsigned long long)u_ptr(T64_SA_OFF), 0u, 0u, T64_FIXED_FILE,
+                  0u, 0xB805ull), -T_EBADF,
+           "T64 I: FIXED 槽越界 fd=5 -> -EBADF");
+    ck_u(g_net_calls, 0u, "T64 I: 闸门/越界不发 net 请求");
+
+    /* ================= J. CONNECT net pending / EBUSY / 不可重放 ================= */
+    fresh(c);
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    r = t64_socket(c, ring, sq_va, cq_va, sqe_va, 82, T_SOCK_STREAM);
+    t62_is(r, 4, "T64 J: pending 用例 net SOCKET -> fd 4");
+    net_reset();
+    g_net_pending = 1;
+    sa_put(T64_SA_OFF, 0x7F000001u, 8080u);
+    pos = t19_sq_head(sq_va);
+    ct = t19_cq_drain(cq_va);
+    t52_sqe_ex(sqe_va, 0u, T64_OP_CONNECT, 4, 16ull,
+               (unsigned long long)u_ptr(T64_SA_OFF), 0u, 0xB901ull, 0u, 0u);
+    t19_sq_arr(sq_va, 7u, pos, 0u);
+    t19_sq_tail(sq_va, pos + 1u);
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 1UL, 0UL, 0UL,
+                0UL);
+    ck_pending(c, "T64 J: CONNECT net pending 首次 enter 挂起重放");
+    ck_u(t19_sq_head(sq_va), pos, "T64 J: pending 挂起时 sq_head 不动");
+    ck_u(t19_cq_tail(cq_va), ct, "T64 J: pending 挂起时不写 CQE");
+    ck_u((unsigned long)g_block_calls, 1u, "T64 J: pending 挂起睡一个时间片");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_CONNECT], 1u,
+         "T64 J: pending 首轮问一次 net");
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 1UL, 0UL, 0UL,
+                0UL);
+    ck_ret(c, 1, "T64 J: pending 重放后 enter 返回提交数 1");
+    ck_u(t19_sq_head(sq_va), pos + 1u, "T64 J: pending 重放后 sq_head 推进 1");
+    ck_u(t19_cq_tail(cq_va), ct + 1u, "T64 J: pending 重放后写入一条 CQE");
+    t62_is((int32)t19_cqe_res(cq_va, ct & 15u), 0,
+           "T64 J: pending 重放后 CQE.res=0");
+    ck(t19_cqe_ud(cq_va, ct & 15u) == 0xB901ull,
+       "T64 J: pending 重放后 CQE.user_data 回显");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_CONNECT], 2u,
+         "T64 J: pending 重放再问一次 net（共 2 次）");
+    ck_u((unsigned long)g_block_calls, 1u, "T64 J: pending 重放不再睡");
+
+    /* EBUSY：同样挂起重放 */
+    fresh(c);
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    r = t64_socket(c, ring, sq_va, cq_va, sqe_va, 85, T_SOCK_STREAM);
+    t62_is(r, 4, "T64 J: EBUSY 用例 net SOCKET -> fd 4");
+    net_reset();
+    g_net_busy = 1;
+    sa_put(T64_SA_OFF, 0x7F000001u, 8080u);
+    pos = t19_sq_head(sq_va);
+    ct = t19_cq_drain(cq_va);
+    t52_sqe_ex(sqe_va, 0u, T64_OP_CONNECT, 4, 16ull,
+               (unsigned long long)u_ptr(T64_SA_OFF), 0u, 0xB902ull, 0u, 0u);
+    t19_sq_arr(sq_va, 7u, pos, 0u);
+    t19_sq_tail(sq_va, pos + 1u);
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 1UL, 0UL, 0UL,
+                0UL);
+    ck_pending(c, "T64 J: CONNECT net EBUSY 首次 enter 挂起重放");
+    ck_u(t19_sq_head(sq_va), pos, "T64 J: EBUSY 挂起时 sq_head 不动");
+    ck_u(t19_cq_tail(cq_va), ct, "T64 J: EBUSY 挂起时不写 CQE");
+    ck_u((unsigned long)g_block_calls, 1u, "T64 J: EBUSY 挂起睡一个时间片");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_CONNECT], 1u,
+         "T64 J: EBUSY 首轮问一次 net");
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 1UL, 0UL, 0UL,
+                0UL);
+    ck_ret(c, 1, "T64 J: EBUSY 重放后 enter 返回提交数 1");
+    ck_u(t19_sq_head(sq_va), pos + 1u, "T64 J: EBUSY 重放后 sq_head 推进 1");
+    ck_u(t19_cq_tail(cq_va), ct + 1u, "T64 J: EBUSY 重放后写入一条 CQE");
+    t62_is((int32)t19_cqe_res(cq_va, ct & 15u), 0,
+           "T64 J: EBUSY 重放后 CQE.res=0");
+    ck(t19_cqe_ud(cq_va, ct & 15u) == 0xB902ull,
+       "T64 J: EBUSY 重放后 CQE.user_data 回显");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_CONNECT], 2u,
+         "T64 J: EBUSY 重放再问一次 net（共 2 次）");
+    ck_u((unsigned long)g_block_calls, 1u, "T64 J: EBUSY 重放不再睡");
+
+    /* 阻塞 EINPROGRESS + svc_restart 失败 -> CQE -EAGAIN、不睡 */
+    fresh(c);
+    net_reset();
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    r = t64_socket(c, ring, sq_va, cq_va, sqe_va, 86, T_SOCK_STREAM);
+    t62_is(r, 4, "T64 J: 不可重放用例 net SOCKET -> fd 4");
+    net_reset();
+    g_net_rc = ARKRTOS_NET_EINPROGRESS;
+    sa_put(T64_SA_OFF, 0x7F000001u, 8080u);
+    pos = t19_sq_head(sq_va);
+    ct = t19_cq_drain(cq_va);
+    t52_sqe_ex(sqe_va, 0u, T64_OP_CONNECT, 4, 16ull,
+               (unsigned long long)u_ptr(T64_SA_OFF), 0u, 0xB903ull, 0u, 0u);
+    t19_sq_arr(sq_va, 7u, pos, 0u);
+    t19_sq_tail(sq_va, pos + 1u);
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 1UL, 0UL, 0UL,
+                0UL);
+    ck_ret(c, 1, "T64 J: 不可重放仍完成提交 1");
+    ck_u(t19_sq_head(sq_va), pos + 1u, "T64 J: 不可重放 sq_head 推进");
+    ck_u(t19_cq_tail(cq_va), ct + 1u, "T64 J: 不可重放写一条 CQE");
+    t62_is((int32)t19_cqe_res(cq_va, ct & 15u), -T_EAGAIN,
+           "T64 J: 阻塞 EINPROGRESS 不可重放 -> CQE -EAGAIN");
+    ck_u((unsigned long)g_block_calls, 0u, "T64 J: 不可重放不睡");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_CONNECT], 1u,
+         "T64 J: 不可重放只问一次 net");
     fresh(c);
 }
 
@@ -45877,6 +46724,7 @@ int main(void)
     t_t61(&c);
     t_t62(&c);
     t_t63(&c);
+    t_t64(&c);
 #endif
 #endif
 #if (ARKRTOS_USE_PAGING_DEMAND == 1)
