@@ -31901,13 +31901,58 @@ static int32 lx_io_cancel(void *p_ctx)
  * {0,0} 非阻塞；min_nr==0 或 nr==0 不等。有未屏蔽待投递信号时无事件回
  * -EINTR、已有事件先返回已取条数。没有重放能力的端口如实回 -EAGAIN
  * （got>0 返回已取），不假装睡到超时。详见 T50 判据文档。 */
-static int32 lx_io_getevents(void *p_ctx, uint8 layout)
+/* T51：小端按 n 字节取无符号整数（usig 结构体字段按 ABI 宽度读）。 */
+static unsigned long long lx_aio_ld(const uint8 *p, uint32 n)
+{
+    unsigned long long v = 0ull;
+    uint32 i;
+
+    for(i = 0u; i < n; i++)
+    {
+        v |= ((unsigned long long)p[i]) << (8u * i);
+    }
+    return v;
+}
+
+/* T51：struct __aio_sigset 的宽度（ILP32 = {u32,u32}=8；LP64 = {u64,u64}=16）。 */
+static uint32 lx_aio_sigset_bytes(void)
+{
+    return (LX_ABI_ILP32 == 1) ? 8u : 16u;
+}
+
+/* T51：io_getevents 系列返回前的统一收尾：临时信号掩码装回原样、清等待槽。
+ * 重放（LX_RET_RETRY）路径不调用它，armed 掩码要跨时间片保持。 */
+static int32 lx_aio_wait_end(int32 me, int32 rc)
+{
+    lx_ss_restore(me);
+    lx_aio_wait_forget(me);
+    return rc;
+}
+
+/* io_getevents(ctx, min_nr, nr, events, timeout) / io_pgetevents(...+ usig)：
+ * 取走已完成的 io_event。T50 起按 Linux 语义真实等待：先扫 pending、取走
+ * 可用事件；got < min_nr 且 timeout 允许等待时，首次进入记截止时刻、睡
+ * 100 ms 时间片返回 LX_RET_RETRY 交给端口重放；重放沿用首次 deadline 与
+ * 已取条数 got（事件到达即早醒，到期返回已取条数）。timeout 指针先于 ctx
+ * 与参数判定拷贝（坏指针 -EFAULT）；timeout==NULL 或负 ns 视为无限等待；
+ * {0,0} 非阻塞；min_nr==0 或 nr==0 不等（但待投递信号仍回 -EINTR）。
+ * T51 起 io_pgetevents(292)/io_pgetevents_time64(416) 的第 6 参 usig 按
+ * Linux 真解析：struct __aio_sigset{sigmask, sigsetsize}（按指针宽度 8/16
+ * 字节）；结构体判序在 ctx 之前；sigmask 非 NULL 时 sigsetsize 必须为 8、
+ * 再拷 8 字节 sigset（替换而非 OR，由 lx_ss_arm 丢弃 KILL/STOP）；等待期
+ * 用这份临时掩码判定待投递信号，任何返回路径（含错误/非阻塞/到期/-EINTR/
+ * -EAGAIN）都先恢复原掩码；重放不重读 usig。got==0 且有未屏蔽待投递信号
+ * 时 -EINTR 优先于非阻塞/到期；got>0 返回已取。io_getevents(4) 无 usig。
+ * 没有重放能力的端口如实回 -EAGAIN（got>0 返回已取），不假装睡到超时。
+ * 详见 T50/T51 判据文档。 */
+static int32 lx_io_getevents(void *p_ctx, uint8 layout, uint8 has_usig)
 {
     unsigned long long cookie = (unsigned long long)ARKRTOS_SVC_ARG(p_ctx, 0u);
     int32              min_nr = (int32)ARKRTOS_SVC_ARG(p_ctx, 1u);
     int32              nr     = (int32)ARKRTOS_SVC_ARG(p_ctx, 2u);
     unsigned long      uev    = ARKRTOS_SVC_ARG(p_ctx, 3u);
     unsigned long      utmo   = ARKRTOS_SVC_ARG(p_ctx, 4u);
+    unsigned long      usig   = ARKRTOS_SVC_ARG(p_ctx, 5u);
     int32              me = (int32)arkrtos_current_task_id;
     uint8              me_ok = ((me > 0) &&
                                (me <= (int32)ARKRTOS_TASK_MAX_NUM)) ? 1u : 0u;
@@ -31938,8 +31983,7 @@ static int32 lx_io_getevents(void *p_ctx, uint8 layout)
                 if((ci < 0) || (ci >= (int32)LX_AIO_CTX_MAX) ||
                    (s_aio[ci].used == 0u) || (s_aio[ci].cookie != cookie))
                 {
-                    lx_aio_wait_forget(me);
-                    return -LX_EINVAL;
+                    return lx_aio_wait_end(me, -LX_EINVAL);
                 }
                 inf = s_aio_wait[me - 1].inf;
                 dl  = s_aio_wait[me - 1].deadline_ms;
@@ -31953,21 +31997,91 @@ static int32 lx_io_getevents(void *p_ctx, uint8 layout)
         rc = lx_aio_timeout_read(utmo, layout, &inf, &ms);
         if(rc < 0)
         {
-            lx_aio_wait_forget(me);
-            return rc;
+            return lx_aio_wait_end(me, rc);
         }
-        ci = lx_aio_find(cookie);
-        if(ci < 0)
+        /* T51：usig 结构体拷贝与 sigmask 校验/拷贝在 ctx 查找之前（与 WSL
+         * 6.18 实测的判序一致：timeout → usig → ctx/参数）。 */
+        if((has_usig != 0u) && (usig != 0UL))
         {
-            return -LX_EINVAL;
+            uint8              sbuf[16];
+            unsigned long long v_sigmask;
+            unsigned long long v_sigsize;
+            unsigned long long v_mask = 0ull;
+
+            if(arkrtos_copy_from_user(sbuf,
+                   (const void *)(unsigned long)usig,
+                   lx_aio_sigset_bytes()) != 0)
+            {
+                return lx_aio_wait_end(me, -LX_EFAULT);
+            }
+            if(LX_ABI_ILP32 == 1)
+            {
+                v_sigmask = lx_aio_ld(sbuf, 4u);
+                v_sigsize = lx_aio_ld(sbuf + 4u, 4u);
+            }
+            else
+            {
+                v_sigmask = lx_aio_ld(sbuf, 8u);
+                v_sigsize = lx_aio_ld(sbuf + 8u, 8u);
+            }
+            /* sigmask == NULL：set_user_sigmask 直接返回 0，不检查
+             * sigsetsize、也不改掩码（WSL 实测 {NULL,0}/{NULL,8} 均 0）。 */
+            if(v_sigmask != 0ull)
+            {
+                if(v_sigsize != (unsigned long long)LX_SIGSET_BYTES)
+                {
+                    return lx_aio_wait_end(me, -LX_EINVAL);
+                }
+                if(arkrtos_copy_from_user(&v_mask,
+                       (const void *)(unsigned long)v_sigmask,
+                       (uint32)LX_SIGSET_BYTES) != 0)
+                {
+                    return lx_aio_wait_end(me, -LX_EFAULT);
+                }
+            }
+            ci = lx_aio_find(cookie);
+            if(ci < 0)
+            {
+                return lx_aio_wait_end(me, -LX_EINVAL);
+            }
+            if((min_nr < 0) || (nr < 0) || (min_nr > nr))
+            {
+                return lx_aio_wait_end(me, -LX_EINVAL);
+            }
+            if((v_sigmask != 0ull) && (me_ok != 0u))
+            {
+                /* 参数校验通过后才真正换掩码：错误返回路径上用户看到的
+                 * 掩码与调用前一致（Linux 的 restore 净效果同此）。 */
+                lx_ss_arm(me, (uint32)v_mask);
+            }
+            if(nr == 0)
+            {
+                if(lx_sig_pending_unblocked() != 0u)
+                {
+                    return lx_aio_wait_end(me, -LX_EINTR);
+                }
+                return lx_aio_wait_end(me, 0);
+            }
         }
-        if((min_nr < 0) || (nr < 0) || (min_nr > nr))
+        else
         {
-            return -LX_EINVAL;
-        }
-        if(nr == 0)
-        {
-            return 0;
+            ci = lx_aio_find(cookie);
+            if(ci < 0)
+            {
+                return lx_aio_wait_end(me, -LX_EINVAL);
+            }
+            if((min_nr < 0) || (nr < 0) || (min_nr > nr))
+            {
+                return lx_aio_wait_end(me, -LX_EINVAL);
+            }
+            if(nr == 0)
+            {
+                if(lx_sig_pending_unblocked() != 0u)
+                {
+                    return lx_aio_wait_end(me, -LX_EINTR);
+                }
+                return lx_aio_wait_end(me, 0);
+            }
         }
     }
 
@@ -31979,8 +32093,7 @@ static int32 lx_io_getevents(void *p_ctx, uint8 layout)
                    ((unsigned long)got * LX_IOEV_BYTES)),
                s_aio[ci].ring[s_aio[ci].head], LX_IOEV_BYTES) != 0)
         {
-            lx_aio_wait_forget(me);
-            return (got > 0) ? got : -LX_EFAULT;
+            return lx_aio_wait_end(me, (got > 0) ? got : -LX_EFAULT);
         }
         s_aio[ci].head = (s_aio[ci].head + 1u) % LX_AIO_RING_MAX;
         s_aio[ci].count--;
@@ -31989,24 +32102,23 @@ static int32 lx_io_getevents(void *p_ctx, uint8 layout)
 
     if(got >= min_nr)
     {
-        lx_aio_wait_forget(me);
-        return got;
+        return lx_aio_wait_end(me, got);
+    }
+    /* T51：got==0 且有未屏蔽待投递信号时 -EINTR 优先于非阻塞/到期（WSL
+     * P1/M4 实测：timeout={0,0} 与 min0 nr0 仍回 -EINTR）；got>0 返回
+     * 已取条数（P2 实测）。 */
+    if(lx_sig_pending_unblocked() != 0u)
+    {
+        return lx_aio_wait_end(me, (got > 0) ? got : -LX_EINTR);
     }
     if((replay == 0u) && (inf == 0u) && (ms == 0u))
     {
-        lx_aio_wait_forget(me);
-        return got;                 /* timeout = {0,0}：非阻塞 */
+        return lx_aio_wait_end(me, got);    /* timeout = {0,0}：非阻塞 */
     }
     now = arkrtos_kernel_get_time();
     if((replay != 0u) && (inf == 0u) && ((int32)(now - dl) >= 0))
     {
-        lx_aio_wait_forget(me);
-        return got;                 /* 到点：返回已有条数（可能 < nr） */
-    }
-    if(lx_sig_pending_unblocked() != 0u)
-    {
-        lx_aio_wait_forget(me);
-        return (got > 0) ? got : -LX_EINTR;
+        return lx_aio_wait_end(me, got);    /* 到点：返回已有条数（可能 < nr） */
     }
     if(me_ok == 0u)
     {
@@ -32014,8 +32126,7 @@ static int32 lx_io_getevents(void *p_ctx, uint8 layout)
     }
     if(arkrtos_port_svc_restart(p_ctx) != 0)
     {
-        lx_aio_wait_forget(me);
-        return (got > 0) ? got : -LX_EAGAIN;
+        return lx_aio_wait_end(me, (got > 0) ? got : -LX_EAGAIN);
     }
     if((replay == 0u) && (inf == 0u))
     {
@@ -37372,13 +37483,13 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         rc = lx_io_cancel(p_svc_ctx);
         break;
     case LX_SYS_IO_GETEVENTS:
-        rc = lx_io_getevents(p_svc_ctx, (uint8)LX_TS_NATIVE);
+        rc = lx_io_getevents(p_svc_ctx, (uint8)LX_TS_NATIVE, 0u);
         break;
     case LX_SYS_IO_PGETEVENTS:
-        rc = lx_io_getevents(p_svc_ctx, (uint8)LX_TS_W64);
+        rc = lx_io_getevents(p_svc_ctx, (uint8)LX_TS_W64, 1u);
         break;
     case LX_SYS_IO_PGETEVENTS_TIME64:
-        rc = lx_io_getevents(p_svc_ctx, (uint8)LX_TS_W64);
+        rc = lx_io_getevents(p_svc_ctx, (uint8)LX_TS_W64, 1u);
         break;
     case LX_SYS_MQ_OPEN:
         rc = lx_mq_open(p_svc_ctx);

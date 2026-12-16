@@ -37772,8 +37772,10 @@ static void t_t50(t_ctx *c)
             }
             else
             {
-                /* 292 带非 0 usig 不解析；416 用 0。w64 布局 16 字节。 */
-                unsigned long usig = (sysnr == T_NR_IO_PGETEVENTS) ? 0x1234UL : 0UL;
+                /* T51 订正：io_pgetevents(292) 第 6 参 usig 按 Linux 真解析，
+                 * 0x1234 是坏指针会首次 -EFAULT；正常路径统一用 0（NULL）。
+                 * 416 的 usig 同样是 0。w64 布局 16 字节。 */
+                unsigned long usig = 0UL;
 
                 t50_ts_w64(T50_TS_OFF, 0, 500000);
                 (void)call6x(c, sysnr, (unsigned long)ctx, 1UL, 4UL,
@@ -37795,7 +37797,7 @@ static void t_t50(t_ctx *c)
             }
             else
             {
-                unsigned long usig = (sysnr == T_NR_IO_PGETEVENTS) ? 0x1234UL : 0UL;
+                unsigned long usig = 0UL;
 
                 (void)call6x(c, sysnr, (unsigned long)ctx, 1UL, 4UL,
                              u_ptr(T50_EV_OFF), u_ptr(T50_TS_OFF), usig);
@@ -37839,6 +37841,524 @@ static void t_t50(t_ctx *c)
         ck_pending(c, "T50 判据13: reset 后新上下文同 cookie 仍从零登记");
         ck_u((unsigned long)g_block_calls, 1UL, "T50 判据13: reset 后重新睡一次");
         ck_u((unsigned long)g_block_ms, 100UL, "T50 判据13: 睡满 100ms（不继承旧 deadline）");
+
+        g_restart_rc = -1;
+        g_ms = saved_ms;
+    }
+#endif /* ARKRTOS_HOST_NO_PORT_RESTART */
+
+    fresh(c);
+}
+
+
+/* ================================================================ T51
+ * POSIX AIO io_pgetevents(292)/io_pgetevents_time64(416) 的第 6 参 usig：
+ * struct __aio_sigset { sigmask, sigsetsize } 临时信号掩码。判据见 T51
+ * 文档 §2。全部经真实入口：io_setup / io_submit / io_pgetevents /
+ * io_pgetevents_time64 / io_getevents / io_destroy / kill / rt_sigaction /
+ * rt_sigprocmask / pipe2 / memfd_create。 */
+#define T51_USIG_OFF    (0x53200u)
+#define T51_MASK_OFF    (0x53240u)
+#define T51_MASK2_OFF   (0x53260u)
+#define T51_OLD_OFF     (0x53280u)
+#define T51_B1          (0x200UL)   /* SIGUSR1 (10) -> bit 9 */
+#define T51_B2          (0x800UL)   /* SIGUSR2 (12) -> bit 11 */
+#define T51_BKILL       (0x100UL)   /* SIGKILL (9)  -> bit 8 */
+#define T51_BSTOP       (0x40000UL) /* SIGSTOP (19) -> bit 18 */
+
+/* 按目标 ABI 铺 struct __aio_sigset：ILP32 是 {u32,u32}=8 字节，LP64 是
+ * {u64,u64}=16 字节（与 linux_abi.c 的 LX_ABI_ILP32 同一判据）。 */
+static void t51_usig(uint32 off, unsigned long sigmask,
+                     unsigned long sigsetsize)
+{
+#if (T_ABI_ILP32 == 1)
+    u_put32(off + 0u, (uint32)sigmask);
+    u_put32(off + 4u, (uint32)sigsetsize);
+#else
+    u_put64(off + 0u, (unsigned long long)sigmask);
+    u_put64(off + 8u, (unsigned long long)sigsetsize);
+#endif
+}
+
+/* sigset 固定 8 字节（本层口径，见 LX_SIGSET_BYTES）。 */
+static void t51_mask_put(uint32 off, uint32 mask)
+{
+    u_put32(off + 0u, mask);
+    u_put32(off + 4u, 0u);
+}
+
+static uint32 t51_mask_get(t_ctx *c, uint32 off)
+{
+    u_put32(off + 0u, 0xFFFFFFFFu);
+    u_put32(off + 4u, 0xFFFFFFFFu);
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, 0UL, u_ptr(off), 8UL);
+    ck_ret(c, 0, "T51: rt_sigprocmask(SIG_BLOCK,NULL,old,8) 读回掩码");
+    return u_get32(off);
+}
+
+static void t51_setmask(t_ctx *c, uint32 off)
+{
+    (void)call(c, T_NR_RT_SIGPROCMASK, 2UL, u_ptr(off), 0UL, 8UL);
+    ck_ret(c, 0, "T51: rt_sigprocmask(SIG_SETMASK,set,0,8) 设当前掩码");
+}
+
+static void t51_get(t_ctx *c, uint32 nr_sys, unsigned long long ctx,
+                    unsigned long min_nr, unsigned long nr,
+                    unsigned long uev, unsigned long utmo,
+                    unsigned long usig)
+{
+    (void)call6x(c, nr_sys, (unsigned long)ctx, min_nr, nr, uev, utmo,
+                 usig);
+}
+
+static void t_t51(t_ctx *c)
+{
+    unsigned long long ctx;
+    int32  mfd;
+    int32  r;
+    uint32 m;
+
+    /* ---------------- 判据1：判序与结构校验 ---------------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ctx = t50_setup(c);
+    t51_mask_put(T51_MASK_OFF, 0u);
+    /* 坏 timeout 先于 usig：即使 {b1,4} 是非法 sigsetsize 也报 -EFAULT */
+    t51_usig(T51_USIG_OFF, u_ptr(T51_MASK_OFF), 4UL);
+    t51_get(c, T_NR_IO_PGETEVENTS, ctx, 1UL, 1UL, u_ptr(T50_EV_OFF),
+            0x1234UL, u_ptr(T51_USIG_OFF));
+    ck_ret(c, -T_EFAULT,
+           "T51 判据1: 坏 timeout + {b1,4} -> -EFAULT（timeout 先）");
+    /* usig 指针本身坏 */
+    t50_ts_w64(T50_TS_OFF, 0, 0);
+    t51_get(c, T_NR_IO_PGETEVENTS, ctx, 0UL, 1UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF), 0x1234UL);
+    ck_ret(c, -T_EFAULT, "T51 判据1: usig=坏指针 0x1234 -> -EFAULT");
+    /* usig 指针指向窗口末尾只够 4 字节 */
+    t51_get(c, T_NR_IO_PGETEVENTS, ctx, 0UL, 1UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF), u_ptr(U_SIZE - 4u));
+    ck_ret(c, -T_EFAULT, "T51 判据1: usig 指针只剩 4 字节可读 -> -EFAULT");
+    /* sigmask == NULL 不校验 sigsetsize */
+    t51_usig(T51_USIG_OFF, 0UL, 0UL);
+    t51_get(c, T_NR_IO_PGETEVENTS, ctx, 0UL, 1UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+    ck_ret(c, 0, "T51 判据1: usig={NULL,0} -> 正常 0");
+    t51_usig(T51_USIG_OFF, 0UL, 8UL);
+    t51_get(c, T_NR_IO_PGETEVENTS, ctx, 0UL, 1UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+    ck_ret(c, 0, "T51 判据1: usig={NULL,8} -> 正常 0");
+    /* sigsetsize 必须等于 8 */
+    t51_usig(T51_USIG_OFF, u_ptr(T51_MASK_OFF), 4UL);
+    t51_get(c, T_NR_IO_PGETEVENTS, ctx, 0UL, 1UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+    ck_ret(c, -T_EINVAL, "T51 判据1: usig={b1,4} -> -EINVAL");
+    t51_usig(T51_USIG_OFF, u_ptr(T51_MASK_OFF), 16UL);
+    t51_get(c, T_NR_IO_PGETEVENTS, ctx, 0UL, 1UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+    ck_ret(c, -T_EINVAL, "T51 判据1: usig={b1,16} -> -EINVAL");
+    t51_usig(T51_USIG_OFF, 0x1234UL, 8UL);
+    t51_get(c, T_NR_IO_PGETEVENTS, ctx, 0UL, 1UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+    ck_ret(c, -T_EFAULT, "T51 判据1: usig={badptr,8} -> -EFAULT");
+    t51_usig(T51_USIG_OFF, u_ptr(T51_MASK_OFF), 8UL);
+    t51_get(c, T_NR_IO_PGETEVENTS, ctx, 0UL, 1UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+    ck_ret(c, 0, "T51 判据1: usig={b1,8} -> 正常 0");
+    /* usig 解析在 ctx 之前 */
+    t51_usig(T51_USIG_OFF, 0x1234UL, 8UL);
+    t51_get(c, T_NR_IO_PGETEVENTS, 0ull, 0UL, 1UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+    ck_ret(c, -T_EFAULT, "T51 判据1: ctx=0 + {badptr,8} -> -EFAULT");
+    t51_usig(T51_USIG_OFF, 0UL, 0UL);
+    t51_get(c, T_NR_IO_PGETEVENTS, 0ull, 0UL, 1UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+    ck_ret(c, -T_EINVAL, "T51 判据1: ctx=0 + {NULL,0} -> -EINVAL");
+    t51_usig(T51_USIG_OFF, u_ptr(T51_MASK_OFF), 4UL);
+    t51_get(c, T_NR_IO_PGETEVENTS, 0ull, 0UL, 1UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+    ck_ret(c, -T_EINVAL, "T51 判据1: ctx=0 + {b1,4} -> -EINVAL");
+    /* min0 nr0 无信号 -> 0（反假绿：不能永远 -EINTR） */
+    t51_usig(T51_USIG_OFF, u_ptr(T51_MASK_OFF), 8UL);
+    t51_get(c, T_NR_IO_PGETEVENTS, ctx, 0UL, 0UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+    ck_ret(c, 0, "T51 判据1: min0 nr0 无信号 -> 0");
+
+    /* ---------------- 判据2：结构宽度与偏移 ---------------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ctx = t50_setup(c);
+    ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0,
+       "T51 判据2: 给 SIGUSR1 装投递不到的处理函数");
+    t51_mask_put(T51_OLD_OFF, 0u);
+    t51_setmask(c, T51_OLD_OFF);
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    /* 当前掩码空、USR1 pending；usig 遮蔽 USR1 后等待不被信号打断，
+     * 无重放端口回 -EAGAIN（若没 arm 就会是 -EINTR） */
+    t51_mask_put(T51_MASK_OFF, (uint32)T51_B1);
+    t51_usig(T51_USIG_OFF, u_ptr(T51_MASK_OFF), 8UL);
+    t50_ts_w64(T50_TS_OFF, 0, 100000000);
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    t51_get(c, T_NR_IO_PGETEVENTS, ctx, 1UL, 1UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+    ck_ret(c, -T_EAGAIN,
+           "T51 判据2: usig 按结构读（{b1,8} 生效）且无重放端口 -> -EAGAIN");
+    ck_u((unsigned long)g_block_calls, 0UL, "T51 判据2: -EAGAIN 不睡");
+    m = t51_mask_get(c, T51_OLD_OFF);
+    ck_u((unsigned long)m, 0UL,
+         "T51 判据2: 返回后掩码恢复原样（SIGUSR1 未屏蔽）");
+    /* 同一 pending 仍在（旧掩码 0 已恢复 -> 无 usig 调用回 -EINTR） */
+    t50_ts_w64(T50_TS_OFF, 0, 0);
+    t51_get(c, T_NR_IO_PGETEVENTS, ctx, 1UL, 1UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF), 0UL);
+    ck_ret(c, -T_EINTR, "T51 判据2: pending USR1 仍在（无 usig -> -EINTR）");
+    t51_usig(T51_USIG_OFF, u_ptr(T51_MASK_OFF), 4UL);
+    t51_get(c, T_NR_IO_PGETEVENTS, ctx, 1UL, 1UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+    ck_ret(c, -T_EINVAL,
+           "T51 判据2: {b1,4} 被 -EINVAL 拒（读的是结构不是 sigset）");
+    m = t51_mask_get(c, T51_OLD_OFF);
+    ck_u((unsigned long)m, 0UL, "T51 判据2: 校验错误后掩码仍是原样");
+
+    /* ---------------- 判据4：替换非 OR（M5） ---------------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ctx = t50_setup(c);
+    ck(sig_install_act(c, 12u, 0x1000UL, 0x2000UL, 0u) == 0,
+       "T51 判据4: 给 SIGUSR2 装投递不到的处理函数");
+    t51_mask_put(T51_MASK2_OFF, (uint32)T51_B2);
+    t51_setmask(c, T51_MASK2_OFF);
+    (void)call(c, T_NR_KILL, 7UL, 12UL, 0UL, 0UL);
+    t51_mask_put(T51_MASK_OFF, (uint32)T51_B1);
+    t51_usig(T51_USIG_OFF, u_ptr(T51_MASK_OFF), 8UL);
+    t50_ts_w64(T50_TS_OFF, 0, 0);
+    g_block_calls = 0;
+    t51_get(c, T_NR_IO_PGETEVENTS, ctx, 1UL, 1UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+    ck_ret(c, -T_EINTR,
+           "T51 判据4: usig=b1 替换掉当前 b2 -> USR2 解屏蔽立即 -EINTR");
+    ck_u((unsigned long)g_block_calls, 0UL, "T51 判据4: 立即返回不睡");
+    m = t51_mask_get(c, T51_OLD_OFF);
+    ck_u((unsigned long)m, (unsigned long)T51_B2,
+         "T51 判据4: 返回后读回掩码仍为原样 b2（USR2 屏蔽）");
+
+    /* ---------------- 判据5：解屏蔽 pending 立即 -EINTR（M2/M4/P1） ---------------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ctx = t50_setup(c);
+    ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0,
+       "T51 判据5: 给 SIGUSR1 装投递不到的处理函数");
+    t51_mask_put(T51_MASK2_OFF, (uint32)T51_B1);
+    t51_setmask(c, T51_MASK2_OFF);
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    t51_mask_put(T51_MASK_OFF, 0u);
+    t51_usig(T51_USIG_OFF, u_ptr(T51_MASK_OFF), 8UL);
+    t50_ts_w64(T50_TS_OFF, 0, 100000000);
+    g_block_calls = 0;
+    t51_get(c, T_NR_IO_PGETEVENTS, ctx, 1UL, 1UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+    ck_ret(c, -T_EINTR, "T51 判据5: 当前 b1 pending + usig 空 -> -EINTR");
+    ck_u((unsigned long)g_block_calls, 0UL, "T51 判据5: 不睡");
+    m = t51_mask_get(c, T51_OLD_OFF);
+    ck_u((unsigned long)m, (unsigned long)T51_B1,
+         "T51 判据5: 返回后掩码恢复 b1（USR1 仍屏蔽）");
+    t50_ts_w64(T50_TS_OFF, 0, 0);
+    t51_get(c, T_NR_IO_PGETEVENTS, ctx, 1UL, 1UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+    ck_ret(c, -T_EINTR,
+           "T51 判据5: 同场景 timeout={0,0} 仍 -EINTR（信号优先于非阻塞）");
+    ck_u((unsigned long)g_block_calls, 0UL, "T51 判据5: 非阻塞也不睡");
+    /* 当前空掩码 pending + usig 空 + min0 nr0 -> -EINTR */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ctx = t50_setup(c);
+    ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0,
+       "T51 判据5: 再装 SIGUSR1 处理函数");
+    t51_mask_put(T51_OLD_OFF, 0u);
+    t51_setmask(c, T51_OLD_OFF);
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    t51_mask_put(T51_MASK_OFF, 0u);
+    t51_usig(T51_USIG_OFF, u_ptr(T51_MASK_OFF), 8UL);
+    t50_ts_w64(T50_TS_OFF, 0, 100000000);
+    g_block_calls = 0;
+    t51_get(c, T_NR_IO_PGETEVENTS, ctx, 0UL, 0UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+    ck_ret(c, -T_EINTR,
+           "T51 判据5: min0 nr0 + 未屏蔽 pending -> -EINTR（信号优先）");
+    ck_u((unsigned long)g_block_calls, 0UL, "T51 判据5: min0 nr0 不睡");
+
+    /* ---------------- 判据8：got>0 不被信号覆盖（P2） ---------------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ctx = t50_setup(c);
+    ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0,
+       "T51 判据8: 给 SIGUSR1 装投递不到的处理函数");
+    t51_mask_put(T51_OLD_OFF, 0u);
+    t51_setmask(c, T51_OLD_OFF);
+    mfd = t49_memfd(c, T50_NAME_OFF);
+    ck(mfd >= 3, "T51 判据8: memfd 建好");
+    r = t49_subi(c, ctx, T50_ICB_OFF, T9_IOCB_FSYNC, (uint32)mfd, 0UL,
+                 0ull, 0, 0x5801ull, 0u, 0u);
+    ck_u((unsigned long)(uint32)r, 1UL, "T51 判据8: FSYNC 提交 1 条");
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    t51_mask_put(T51_MASK_OFF, 0u);
+    t51_usig(T51_USIG_OFF, u_ptr(T51_MASK_OFF), 8UL);
+    t50_ts_w64(T50_TS_OFF, 0, 200000000);
+    g_block_calls = 0;
+    t51_get(c, T_NR_IO_PGETEVENTS, ctx, 2UL, 2UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+    ck_ret(c, 1, "T51 判据8: 已有 1 条 + pending + min2 nr2 -> 返回 1");
+    ck_u((unsigned long)g_block_calls, 0UL, "T51 判据8: 有事件不睡");
+    ck_u((unsigned long)u_get64(T50_EV_OFF + 0u), 0x5801UL,
+         "T51 判据8: 事件 data 正确");
+    ck_u((unsigned long)t49_res(T50_EV_OFF), 0UL,
+         "T51 判据8: FSYNC 事件 res=0");
+
+    /* ---------------- 判据9：返回后掩码复原（非阻塞/错误/-EAGAIN） ---------------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ctx = t50_setup(c);
+    t51_mask_put(T51_OLD_OFF, 0u);
+    t51_setmask(c, T51_OLD_OFF);
+    t51_mask_put(T51_MASK_OFF, (uint32)T51_B1);
+    t51_usig(T51_USIG_OFF, u_ptr(T51_MASK_OFF), 8UL);
+    t50_ts_w64(T50_TS_OFF, 0, 0);
+    t51_get(c, T_NR_IO_PGETEVENTS, ctx, 1UL, 1UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+    ck_ret(c, 0, "T51 判据9: 带 usig 非阻塞空 ctx -> 0");
+    m = t51_mask_get(c, T51_OLD_OFF);
+    ck_u((unsigned long)m, 0UL, "T51 判据9: 非阻塞返回后掩码复原 0");
+    t51_mask_put(T51_OLD_OFF, (uint32)T51_B2);
+    t51_setmask(c, T51_OLD_OFF);
+    t50_ts_w64(T50_TS_OFF, 0, 100000000);
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    t51_get(c, T_NR_IO_PGETEVENTS, ctx, 1UL, 1UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+    ck_ret(c, -T_EAGAIN, "T51 判据9: 无重放端口带 usig -> -EAGAIN");
+    ck_u((unsigned long)g_block_calls, 0UL, "T51 判据9: -EAGAIN 不睡");
+    m = t51_mask_get(c, T51_OLD_OFF);
+    ck_u((unsigned long)m, (unsigned long)T51_B2,
+         "T51 判据9: -EAGAIN 返回后掩码恢复 b2");
+    t51_mask_put(T51_OLD_OFF, 0u);
+
+    /* ---------------- 判据10：三号语义 ---------------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ctx = t50_setup(c);
+    t51_mask_put(T51_MASK_OFF, 0u);
+    t51_usig(T51_USIG_OFF, u_ptr(T51_MASK_OFF), 8UL);
+    t50_ts_native(T50_TS_OFF, 0, 0);
+    (void)call6x(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 0UL, 1UL,
+                 u_ptr(T50_EV_OFF), u_ptr(T50_TS_OFF), 0x1234UL);
+    ck_ret(c, 0,
+           "T51 判据10: io_getevents(4) 第 6 参 0x1234 不被解析 -> 0");
+    t50_ts_w64(T50_TS_OFF, 0, 0);
+    t51_get(c, T_NR_IO_PGETEVENTS, ctx, 0UL, 1UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF), 0x1234UL);
+    ck_ret(c, -T_EFAULT, "T51 判据10: io_pgetevents(292) 坏 usig -> -EFAULT");
+    t51_get(c, T_NR_IO_PGETEVENTS64, ctx, 0UL, 1UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF), 0x1234UL);
+    ck_ret(c, -T_EFAULT,
+           "T51 判据10: io_pgetevents_time64(416) 坏 usig -> -EFAULT");
+    t51_usig(T51_USIG_OFF, 0UL, 0UL);
+    t51_get(c, T_NR_IO_PGETEVENTS, ctx, 0UL, 1UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+    ck_ret(c, 0, "T51 判据10: 292 合法 usig={NULL,0} -> 0");
+    t51_usig(T51_USIG_OFF, u_ptr(T51_MASK_OFF), 8UL);
+    t51_get(c, T_NR_IO_PGETEVENTS64, ctx, 0UL, 1UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+    ck_ret(c, 0, "T51 判据10: 416 合法 usig={b1,8} -> 0");
+    t51_usig(T51_USIG_OFF, u_ptr(T51_MASK_OFF), 4UL);
+    t51_get(c, T_NR_IO_PGETEVENTS64, ctx, 0UL, 1UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+    ck_ret(c, -T_EINVAL, "T51 判据10: 416 坏 sigsetsize -> -EINVAL");
+
+#if defined(ARKRTOS_HOST_NO_PORT_RESTART)
+    /* ======================= 以下需要端口重放能力 ======================= */
+    {
+        uint32 saved_ms = g_ms;
+
+        g_restart_rc = 0;
+
+        /* ---- 判据3：等待期遮蔽信号不打断（M1/M3） ---- */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        ctx = t50_setup(c);
+        ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0,
+           "T51 判据3: 给 SIGUSR1 装投递不到的处理函数");
+        t51_mask_put(T51_OLD_OFF, 0u);
+        t51_setmask(c, T51_OLD_OFF);
+        (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+        t51_mask_put(T51_MASK_OFF, (uint32)T51_B1);
+        t51_usig(T51_USIG_OFF, u_ptr(T51_MASK_OFF), 8UL);
+        t50_ts_w64(T50_TS_OFF, 0, 100000000);
+        g_ms = 30000u;
+        g_block_calls = 0;
+        g_block_ms = 0u;
+        t51_get(c, T_NR_IO_PGETEVENTS, ctx, 1UL, 1UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+        ck_pending(c, "T51 判据3: usig 遮蔽 USR1 后等待登记重放");
+        ck_u((unsigned long)g_block_calls, 1UL, "T51 判据3: 睡一次");
+        ck_u((unsigned long)g_block_ms, 100UL, "T51 判据3: 睡满 100ms 时间片");
+        m = t51_mask_get(c, T51_OLD_OFF);
+        ck_u((unsigned long)m, (unsigned long)T51_B1,
+             "T51 判据3: 等待期当前掩码为 usig（USR1 已屏蔽）");
+        g_ms = 30050u;
+        t51_get(c, T_NR_IO_PGETEVENTS, ctx, 1UL, 1UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+        ck_pending(c, "T51 判据3: 未到 deadline 重放仍挂起");
+        ck_u((unsigned long)g_block_calls, 2UL, "T51 判据3: 再睡一次");
+        ck_u((unsigned long)g_block_ms, 50UL, "T51 判据3: 睡剩余 50ms");
+        g_ms = 30100u;
+        t51_get(c, T_NR_IO_PGETEVENTS, ctx, 1UL, 1UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+        ck_ret(c, 0,
+               "T51 判据3: 被遮住的 pending 不打断，到期回 0（不是 -EINTR）");
+        m = t51_mask_get(c, T51_OLD_OFF);
+        ck_u((unsigned long)m, 0UL,
+             "T51 判据3: 返回后掩码恢复原样（USR1 未屏蔽）");
+        t50_ts_w64(T50_TS_OFF, 0, 0);
+        t51_get(c, T_NR_IO_PGETEVENTS, ctx, 1UL, 1UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF), 0UL);
+        ck_ret(c, -T_EINTR,
+               "T51 判据3: pending USR1 仍在（随后无 usig 回 -EINTR）");
+
+        /* ---- 判据6：KILL/STOP 位忽略（P4） ---- */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        ctx = t50_setup(c);
+        t51_mask_put(T51_OLD_OFF, 0u);
+        t51_setmask(c, T51_OLD_OFF);
+        t51_mask_put(T51_MASK_OFF,
+                     (uint32)(T51_B1 | T51_BKILL | T51_BSTOP));
+        t51_usig(T51_USIG_OFF, u_ptr(T51_MASK_OFF), 8UL);
+        t50_ts_w64(T50_TS_OFF, 0, 100000000);
+        g_ms = 31000u;
+        g_block_calls = 0;
+        t51_get(c, T_NR_IO_PGETEVENTS, ctx, 1UL, 1UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+        ck_pending(c, "T51 判据6: usig 含 KILL/STOP 等待登记重放");
+        m = t51_mask_get(c, T51_OLD_OFF);
+        ck_u((unsigned long)m, (unsigned long)T51_B1,
+             "T51 判据6: 掩码只余 SIGUSR1（KILL/STOP 位为 0）");
+        g_ms = 31100u;
+        t51_get(c, T_NR_IO_PGETEVENTS, ctx, 1UL, 1UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+        ck_ret(c, 0, "T51 判据6: 到期返回 0");
+        m = t51_mask_get(c, T51_OLD_OFF);
+        ck_u((unsigned long)m, 0UL, "T51 判据6: 返回后掩码恢复原样 0");
+
+        /* ---- 判据7：重放不重读 usig ---- */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        ctx = t50_setup(c);
+        t51_mask_put(T51_MASK_OFF, 0u);
+        t51_usig(T51_USIG_OFF, u_ptr(T51_MASK_OFF), 8UL);
+        t50_ts_w64(T50_TS_OFF, 0, 100000000);
+        g_ms = 32000u;
+        g_block_calls = 0;
+        g_block_ms = 0u;
+        t51_get(c, T_NR_IO_PGETEVENTS, ctx, 1UL, 1UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+        ck_pending(c, "T51 判据7: 首次合法 usig 登记");
+        ck_u((unsigned long)g_block_calls, 1UL, "T51 判据7: 睡一次");
+        /* 把 usig 结构改成坏指针；推进到 deadline 后重放 */
+        t51_usig(T51_USIG_OFF, 0x1234UL, 8UL);
+        g_ms = 32100u;
+        t51_get(c, T_NR_IO_PGETEVENTS, ctx, 1UL, 1UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+        ck_ret(c, 0,
+               "T51 判据7: 重放不重读 usig（改坏后仍按原 deadline 到期回 0）");
+        ck_u((unsigned long)g_block_calls, 1UL, "T51 判据7: 到期不再睡");
+
+        /* ---- 判据9：到期路径掩码复原 ---- */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        ctx = t50_setup(c);
+        t51_mask_put(T51_OLD_OFF, 0u);
+        t51_setmask(c, T51_OLD_OFF);
+        t51_mask_put(T51_MASK_OFF, (uint32)T51_B1);
+        t51_usig(T51_USIG_OFF, u_ptr(T51_MASK_OFF), 8UL);
+        t50_ts_w64(T50_TS_OFF, 0, 100000000);
+        g_ms = 33000u;
+        g_block_calls = 0;
+        t51_get(c, T_NR_IO_PGETEVENTS, ctx, 1UL, 1UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+        ck_pending(c, "T51 判据9: 带 usig 等待登记");
+        m = t51_mask_get(c, T51_OLD_OFF);
+        ck_u((unsigned long)m, (unsigned long)T51_B1,
+             "T51 判据9: 等待期掩码=usig");
+        g_ms = 33100u;
+        t51_get(c, T_NR_IO_PGETEVENTS, ctx, 1UL, 1UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+        ck_ret(c, 0, "T51 判据9: 到期返回 0");
+        m = t51_mask_get(c, T51_OLD_OFF);
+        ck_u((unsigned long)m, 0UL, "T51 判据9: 到期返回后掩码恢复原样 0");
+
+        /* ---- 判据11：重放延续与 io_destroy/reset 清理 ---- */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        ctx = t50_setup(c);
+        t51_mask_put(T51_OLD_OFF, 0u);
+        t51_setmask(c, T51_OLD_OFF);
+        t51_mask_put(T51_MASK_OFF, (uint32)T51_B1);
+        t51_usig(T51_USIG_OFF, u_ptr(T51_MASK_OFF), 8UL);
+        t50_ts_w64(T50_TS_OFF, 0, 100000000);
+        g_ms = 34000u;
+        g_block_calls = 0;
+        g_block_ms = 0u;
+        t51_get(c, T_NR_IO_PGETEVENTS, ctx, 1UL, 1UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+        ck_pending(c, "T51 判据11: 首次带 usig 登记");
+        m = t51_mask_get(c, T51_OLD_OFF);
+        ck_u((unsigned long)m, (unsigned long)T51_B1,
+             "T51 判据11: 首片后掩码保持 usig");
+        g_ms = 34020u;
+        t51_get(c, T_NR_IO_PGETEVENTS, ctx, 1UL, 1UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+        ck_pending(c, "T51 判据11: 未到 deadline 重放仍挂起");
+        ck_u((unsigned long)g_block_calls, 2UL, "T51 判据11: 再睡一次");
+        ck_u((unsigned long)g_block_ms, 80UL, "T51 判据11: 睡剩余 80ms");
+        m = t51_mask_get(c, T51_OLD_OFF);
+        ck_u((unsigned long)m, (unsigned long)T51_B1,
+             "T51 判据11: 重放时间片后掩码仍为 usig");
+        (void)call(c, T_NR_IO_DESTROY, (unsigned long)ctx, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T51 判据11: io_destroy -> 0");
+        g_ms = 34100u;
+        t51_get(c, T_NR_IO_PGETEVENTS, ctx, 1UL, 1UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+        ck_ret(c, -T_EINVAL, "T51 判据11: destroy 后重放 -> -EINVAL");
+        m = t51_mask_get(c, T51_OLD_OFF);
+        ck_u((unsigned long)m, 0UL,
+             "T51 判据11: 错误返回路径掩码也恢复原样 0");
+        /* reset 后无残留 armed / wait */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        ctx = t50_setup(c);
+        t51_mask_put(T51_MASK_OFF, (uint32)T51_B1);
+        t51_usig(T51_USIG_OFF, u_ptr(T51_MASK_OFF), 8UL);
+        t50_ts_w64(T50_TS_OFF, 0, 100000000);
+        g_ms = 35000u;
+        g_block_calls = 0;
+        g_block_ms = 0u;
+        t51_get(c, T_NR_IO_PGETEVENTS, ctx, 1UL, 1UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+        ck_pending(c, "T51 判据11: reset 前挂起");
+        fresh(c);
+        m = t51_mask_get(c, T51_OLD_OFF);
+        ck_u((unsigned long)m, 0UL, "T51 判据11: reset 后掩码无残留（0）");
+        arkrtos_current_task_id = 7;
+        ctx = t50_setup(c);
+        g_ms = 35100u;
+        g_block_calls = 0;
+        g_block_ms = 0u;
+        t51_get(c, T_NR_IO_PGETEVENTS, ctx, 1UL, 1UL, u_ptr(T50_EV_OFF),
+                u_ptr(T50_TS_OFF), u_ptr(T51_USIG_OFF));
+        ck_pending(c, "T51 判据11: reset 后新上下文同 cookie 仍从零登记");
+        ck_u((unsigned long)g_block_calls, 1UL, "T51 判据11: reset 后重新睡一次");
+        ck_u((unsigned long)g_block_ms, 100UL,
+             "T51 判据11: 睡满 100ms（不继承旧 deadline）");
 
         g_restart_rc = -1;
         g_ms = saved_ms;
@@ -37933,6 +38453,7 @@ int main(void)
     t_t48(&c);
     t_t49(&c);
     t_t50(&c);
+    t_t51(&c);
 #endif
     t_compat_t2d(&c);
     t_flock(&c);
