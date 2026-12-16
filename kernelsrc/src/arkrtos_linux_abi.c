@@ -2584,9 +2584,13 @@ static lx_xattr_t s_xattr[LX_XATTR_MAX];
 #define LX_URING_OP_FSYNC           (3u)
 #define LX_URING_OP_READ_FIXED      (4u)
 #define LX_URING_OP_WRITE_FIXED     (5u)
+#define LX_URING_OP_FALLOCATE       (17u)
+#define LX_URING_OP_OPENAT          (18u)
 #define LX_URING_OP_CLOSE           (19u)
+#define LX_URING_OP_STATX           (21u)
 #define LX_URING_OP_READ            (22u)
 #define LX_URING_OP_WRITE           (23u)
+#define LX_URING_OP_FADVISE         (24u)
 
 typedef struct
 {
@@ -16072,29 +16076,9 @@ static int32 lx_membarrier(void *p_ctx)
 #define LX_STATX_SIZE               (0x00000200u)
 #define LX_STATX_BLOCKS             (0x00000400u)
 
-static int32 lx_statx(void *p_ctx)
+static int32 lx_statx_lookup(int32 dirfd, char *path, uint32 flags,
+                             arkrtos_vfs_app_meta_t *p_meta)
 {
-    int32  dirfd = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
-    char   path[LX_PATH_MAX];
-    uint32 flags = ARKRTOS_SVC_ARG(p_ctx, 2u);
-    unsigned long ubuf = ARKRTOS_SVC_ARG(p_ctx, 4u);
-    arkrtos_vfs_app_meta_t meta;
-    uint8  b[LX_STATX_BYTES];
-    uint32 mask = (uint32)(LX_STATX_TYPE | LX_STATX_MODE | LX_STATX_UID |
-                           LX_STATX_GID | LX_STATX_MTIME | LX_STATX_SIZE |
-                           LX_STATX_BLOCKS);
-    uint32 i;
-    int32  rc;
-
-    if(ubuf == 0u)
-    {
-        return -LX_EFAULT;
-    }
-    rc = lx_copy_path(p_ctx, 1u, path, (uint32)sizeof(path));
-    if(rc != 0)
-    {
-        return rc;
-    }
     if(path[0] == 0)
     {
         int32 idx;
@@ -16112,32 +16096,46 @@ static int32 lx_statx(void *p_ctx)
                 return -LX_EBADF;
             }
             /* 标准流：与 fstat 同一条口径（字符设备 0666） */
-            meta.mode  = (uint32)(ARKRTOS_VFS_S_IFCHR | 0x1B6u);
-            meta.size  = 0u;
-            meta.uid   = 0u;
-            meta.gid   = 0u;
-            meta.mtime = 0u;
+            p_meta->mode  = (uint32)(ARKRTOS_VFS_S_IFCHR | 0x1B6u);
+            p_meta->size  = 0u;
+            p_meta->uid   = 0u;
+            p_meta->gid   = 0u;
+            p_meta->mtime = 0u;
+            return 0;
         }
-        else if(arkrtos_vfs_app_stat_meta(s_fd[idx].path, &meta) < 0)
+        if(arkrtos_vfs_app_stat_meta(s_fd[idx].path, p_meta) < 0)
         {
             return -LX_ENOENT;
         }
-        else
-        {
-            /* 拿到真值，继续往下填 */
-        }
+        return 0;
     }
-    else
     {
-        rc = lx_dirfd_check(dirfd, path, (uint32)sizeof(path));
+        int32 rc = lx_dirfd_check(dirfd, path, (uint32)LX_PATH_MAX);
+
         if(rc != 0)
         {
             return rc;
         }
-        if(arkrtos_vfs_app_stat_meta(path, &meta) < 0)
-        {
-            return -LX_ENOENT;
-        }
+    }
+    if(arkrtos_vfs_app_stat_meta(path, p_meta) < 0)
+    {
+        return -LX_ENOENT;
+    }
+    return 0;
+}
+
+static int32 lx_statx_emit(unsigned long ubuf,
+                           const arkrtos_vfs_app_meta_t *p_meta)
+{
+    uint8  b[LX_STATX_BYTES];
+    uint32 mask = (uint32)(LX_STATX_TYPE | LX_STATX_MODE | LX_STATX_UID |
+                           LX_STATX_GID | LX_STATX_MTIME | LX_STATX_SIZE |
+                           LX_STATX_BLOCKS);
+    uint32 i;
+
+    if(ubuf == 0u)
+    {
+        return -LX_EFAULT;
     }
     for(i = 0u; i < (uint32)sizeof(b); i++)
     {
@@ -16145,18 +16143,44 @@ static int32 lx_statx(void *p_ctx)
     }
     lx_st_put32(b, 0u,   mask);
     lx_st_put32(b, 4u,   4096u);                     /* stx_blksize */
-    lx_st_put32(b, 20u,  meta.uid);
-    lx_st_put32(b, 24u,  meta.gid);
-    lx_st_put16(b, 28u,  (meta.mode & 0xFFFFu));
-    lx_st_put64(b, 40u,  (unsigned long long)meta.size);
-    lx_st_put64(b, 48u,  (unsigned long long)((meta.size + 511u) / 512u));
-    lx_st_put64(b, 112u, (unsigned long long)meta.mtime);   /* stx_mtime.tv_sec */
+    lx_st_put32(b, 20u,  p_meta->uid);
+    lx_st_put32(b, 24u,  p_meta->gid);
+    lx_st_put16(b, 28u,  (p_meta->mode & 0xFFFFu));
+    lx_st_put64(b, 40u,  (unsigned long long)p_meta->size);
+    lx_st_put64(b, 48u,  (unsigned long long)((p_meta->size + 511u) / 512u));
+    lx_st_put64(b, 112u, (unsigned long long)p_meta->mtime);   /* stx_mtime.tv_sec */
     if(arkrtos_copy_to_user((void *)(unsigned long)ubuf, b,
                             (uint32)sizeof(b)) != 0)
     {
         return -LX_EFAULT;
     }
     return 0;
+}
+
+static int32 lx_statx(void *p_ctx)
+{
+    int32  dirfd = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    char   path[LX_PATH_MAX];
+    uint32 flags = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    unsigned long ubuf = ARKRTOS_SVC_ARG(p_ctx, 4u);
+    arkrtos_vfs_app_meta_t meta;
+    int32  rc;
+
+    if(ubuf == 0u)
+    {
+        return -LX_EFAULT;
+    }
+    rc = lx_copy_path(p_ctx, 1u, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    rc = lx_statx_lookup(dirfd, path, flags, &meta);
+    if(rc != 0)
+    {
+        return rc;
+    }
+    return lx_statx_emit(ubuf, &meta);
 }
 
 /* ============================================================
@@ -18535,17 +18559,8 @@ static int32 lx_fadvise64(void *p_ctx)
  * -EROFS —— 这和 Linux 在只读挂载上给的 errno 一模一样。非法 mode 按 Linux
  * 的判序先回 -EOPNOTSUPP（不是 EINVAL：Linux 对不认识的 FL_* 位用的是
  * EOPNOTSUPP）。len == 0 与负偏移一律 -EINVAL。 */
-static int32 lx_fallocate(void *p_ctx)
+static int32 lx_fallocate_core(int32 idx, uint32 mode, long off, long len)
 {
-    int32  idx   = lx_fd_slot_or_console((int32)ARKRTOS_SVC_ARG(p_ctx, 0u));
-    uint32 mode  = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
-    long   off   = (long)ARKRTOS_SVC_ARG(p_ctx, 2u);
-    long   len   = (long)ARKRTOS_SVC_ARG(p_ctx, 3u);
-
-    if(idx == -1)
-    {
-        return -LX_EBADF;
-    }
     /* T35：memfd 目标走 shmem_fallocate 的受限真实现。模式白名单只有
      * KEEP_SIZE(0x01) / PUNCH_HOLE(0x02)，其余位（含 ZERO/COLLAPSE/INSERT）
      * 对 tmpfs 不支持，一律 -EOPNOTSUPP。缓冲区固定 4096B：增长越界 -ENOSPC。 */
@@ -18636,6 +18651,20 @@ static int32 lx_fallocate(void *p_ctx)
         return -LX_EINVAL;
     }
     return -LX_EROFS;
+}
+
+static int32 lx_fallocate(void *p_ctx)
+{
+    int32  idx   = lx_fd_slot_or_console((int32)ARKRTOS_SVC_ARG(p_ctx, 0u));
+    uint32 mode  = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    long   off   = (long)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    long   len   = (long)ARKRTOS_SVC_ARG(p_ctx, 3u);
+
+    if(idx == -1)
+    {
+        return -LX_EBADF;
+    }
+    return lx_fallocate_core(idx, mode, off, len);
 }
 
 /* LX_MINCORE_CHUNK：一次写给用户的 vec 字节数。分块是为了「任意大的
@@ -26526,7 +26555,7 @@ static const lx_fd_t *lx_uring_pick_file(int32 oi, uint8 is_fixed, int32 fd)
     return &s_fd[idx];
 }
 
-/* probe：已实现的 opcode 位（0/1/2/3/4/5/19/22/23）。 */
+/* probe：已实现的 opcode 位（0/1/2/3/4/5/17/18/19/21/22/23/24）。 */
 static uint8 lx_uring_op_supported(uint32 op)
 {
     switch(op)
@@ -26540,6 +26569,10 @@ static uint8 lx_uring_op_supported(uint32 op)
     case LX_URING_OP_CLOSE:
     case LX_URING_OP_READ:
     case LX_URING_OP_WRITE:
+    case LX_URING_OP_FALLOCATE:
+    case LX_URING_OP_OPENAT:
+    case LX_URING_OP_STATX:
+    case LX_URING_OP_FADVISE:
         return 1u;
     default:
         return 0u;
@@ -26579,6 +26612,105 @@ static int32 lx_uring_exec(int32 oi, const uint8 *sqe)
             return 0;               /* 同步写，没有待刷缓存 */
         }
         return -LX_EINVAL;
+    case LX_URING_OP_OPENAT:
+    {
+        char path[LX_PATH_MAX];
+        int32 rc;
+
+        if(bindex != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if(is_fixed != 0u)
+        {
+            return -LX_EBADF;
+        }
+        rc = lx_copy_user_str((unsigned long)addr, path, (uint32)sizeof(path));
+        if(rc != 0)
+        {
+            return rc;
+        }
+        if(path[0] == 0)
+        {
+            return -LX_ENOENT;
+        }
+        rc = lx_dirfd_check(fd, path, (uint32)sizeof(path));
+        if(rc != 0)
+        {
+            return rc;
+        }
+        return lx_open_core(path, (uint32)lx_uring_le32(sqe + 28));
+    }
+    case LX_URING_OP_STATX:
+    {
+        char path[LX_PATH_MAX];
+        arkrtos_vfs_app_meta_t meta;
+        int32 rc;
+
+        if(bindex != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if(is_fixed != 0u)
+        {
+            return -LX_EBADF;
+        }
+        rc = lx_copy_user_str((unsigned long)addr, path, (uint32)sizeof(path));
+        if(rc != 0)
+        {
+            return rc;
+        }
+        rc = lx_statx_lookup(fd, path, (uint32)lx_uring_le32(sqe + 28), &meta);
+        if(rc != 0)
+        {
+            return rc;
+        }
+        return lx_statx_emit((unsigned long)off, &meta);
+    }
+    case LX_URING_OP_FALLOCATE:
+    {
+        int32 idx;
+
+        if(bindex != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if(is_fixed != 0u)
+        {
+            return -LX_EBADF;
+        }
+        idx = lx_fd_slot_or_console(fd);
+        if(idx == -1)
+        {
+            return -LX_EBADF;
+        }
+        return lx_fallocate_core(idx, len, (long)off, (long)addr);
+    }
+    case LX_URING_OP_FADVISE:
+    {
+        uint32 advice = (uint32)lx_uring_le32(sqe + 28);
+
+        if(bindex != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if(is_fixed != 0u)
+        {
+            if(lx_uring_pick_file(oi, is_fixed, fd) == 0)
+            {
+                return -LX_EBADF;
+            }
+        }
+        else if(lx_fd_slot_or_console(fd) == -1)
+        {
+            return -LX_EBADF;
+        }
+        if(advice > 5u)
+        {
+            return -LX_EINVAL;
+        }
+        return 0;
+    }
     case LX_URING_OP_CLOSE:
     {
         int32 idx;

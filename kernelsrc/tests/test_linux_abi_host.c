@@ -28739,6 +28739,390 @@ static void t_t53(t_ctx *c)
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 #if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+/* ============================================ T54：io_uring 同步 opcode 扩展
+ * FALLOCATE(17) / OPENAT(18) / STATX(21) / FADVISE(24)。判据见
+ * docs/Linux二进制100%兼容-T54-io_uring同步opcode-OPENAT-STATX-FALLOCATE-FADVISE-选型与判据.md §2。 */
+#define T54_OP_FALLOCATE        (17u)
+#define T54_OP_OPENAT           (18u)
+#define T54_OP_STATX            (21u)
+#define T54_OP_FADVISE          (24u)
+#define T54_FIXED_FILE          (0x1u)
+#define T54_PATH_OFF            (0x350000u)
+#define T54_STATX_OFF           (0x351000u)
+#define T54_DATA_OFF            (0x352000u)
+#define T54_DATA2_OFF           (0x353000u)
+
+static uint32 t54_one_ex(t_ctx *c, int fd, unsigned long sq_va,
+                         unsigned long cq_va, unsigned long sqe_va,
+                         uint8 opcode, int32 f, unsigned long long off,
+                         unsigned long long addr, uint32 len,
+                         unsigned long long ud, uint32 slot,
+                         uint8 flags, uint16 bindex, uint32 f28,
+                         unsigned long long *p_ud)
+{
+    uint32 pos  = t19_sq_head(sq_va);
+    uint32 ct   = t19_cq_drain(cq_va);
+    uint32 base = T19_GI(sqe_va) + (slot * 64u);
+
+    t52_sqe_ex(sqe_va, slot, opcode, f, off, addr, len, ud, flags, bindex);
+    u_put32(base + 28u, f28);
+    t19_sq_arr(sq_va, 7u, pos, slot);
+    t19_sq_tail(sq_va, pos + 1u);
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)fd, 1UL, 0UL, 0UL, 0UL);
+    if(p_ud != 0)
+    {
+        *p_ud = t19_cqe_ud(cq_va, ct & 15u);
+    }
+    return t19_cqe_res(cq_va, ct & 15u);
+}
+
+static void t_t54(t_ctx *c)
+{
+    unsigned long sq_va;
+    unsigned long cq_va;
+    unsigned long sqe_va;
+    unsigned long long ud;
+    uint32 r;
+    int fd;
+    int mfd;
+    int ffd;
+    uint32 i;
+
+    /* ================= A. OPENAT(18) ================= */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 4096u;
+    g_stat_mode = (uint32)(T_ST1_IFREG | T_ST1_0644);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    u_put_str(T54_PATH_OFF, "/t54.txt");
+
+    ud = 0ull;
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_OPENAT,
+                   (int32)T_AT_FDCWD, 0ull, u_ptr(T54_PATH_OFF), 0u,
+                   0x5401ull, 0u, 0u, 0u, 0u, &ud);
+    ck((int32)r >= 3, "T54 A: OPENAT 绝对路径回新 fd");
+    ck(ud == 0x5401ull, "T54 A: OPENAT CQE.user_data 回显");
+    ck(strcmp(g_stat_path, "/t54.txt") == 0, "T54 A: OPENAT 经 VFS 解析路径");
+
+    /* 绝对路径 + 坏 dfd：绝对路径忽略 dfd */
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_OPENAT,
+                   999, 0ull, u_ptr(T54_PATH_OFF), 0u,
+                   0x5402ull, 0u, 0u, 0u, 0u, &ud);
+    ck((int32)r >= 3, "T54 A: OPENAT 绝对路径 + 坏 dfd 忽略 dfd");
+
+    /* 相对路径 + 坏 dfd -> -EBADF */
+    u_put_str(T54_PATH_OFF, "rel54.txt");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_OPENAT,
+                   999, 0ull, u_ptr(T54_PATH_OFF), 0u,
+                   0x5403ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T54 A: OPENAT 相对路径 + 坏 dfd -> -EBADF");
+
+    /* 不存在路径 -> -ENOENT */
+    g_stat_rc = -1;
+    u_put_str(T54_PATH_OFF, "/gone54.txt");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_OPENAT,
+                   (int32)T_AT_FDCWD, 0ull, u_ptr(T54_PATH_OFF), 0u,
+                   0x5404ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENOENT),
+         "T54 A: OPENAT 不存在路径 -> -ENOENT");
+    g_stat_rc = 0;
+
+    /* addr=NULL -> -EFAULT */
+    u_put_str(T54_PATH_OFF, "/t54.txt");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_OPENAT,
+                   (int32)T_AT_FDCWD, 0ull, 0ull, 0u,
+                   0x5405ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T54 A: OPENAT addr=NULL -> -EFAULT");
+
+    /* IOSQE_FIXED_FILE -> -EBADF */
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_OPENAT,
+                   0, 0ull, u_ptr(T54_PATH_OFF), 0u,
+                   0x5406ull, 0u, T54_FIXED_FILE, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T54 A: OPENAT IOSQE_FIXED_FILE -> -EBADF");
+
+    /* buf_index=1 -> -EINVAL */
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_OPENAT,
+                   (int32)T_AT_FDCWD, 0ull, u_ptr(T54_PATH_OFF), 0u,
+                   0x5407ull, 0u, 0u, 1u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T54 A: OPENAT buf_index=1 -> -EINVAL");
+
+    /* 只读卷写旗标 O_WRONLY -> -EROFS */
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_OPENAT,
+                   (int32)T_AT_FDCWD, 0ull, u_ptr(T54_PATH_OFF), 0u,
+                   0x5408ull, 0u, 0u, 0u, 1u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EROFS),
+         "T54 A: OPENAT 只读卷写旗标 -> -EROFS");
+
+    /* ================= B. STATX(21) ================= */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 1234u;
+    g_stat_mode = (uint32)(T_ST1_IFREG | T_ST1_0644);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    u_put_str(T54_PATH_OFF, "/t54s.txt");
+    memset(&g_user[T54_STATX_OFF], 0, 256u);
+
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_STATX,
+                   (int32)T_AT_FDCWD,
+                   (unsigned long long)u_ptr(T54_STATX_OFF),
+                   u_ptr(T54_PATH_OFF), 0u,
+                   0x5411ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, 0u, "T54 B: STATX 成功回 0");
+    ck(ud == 0x5411ull, "T54 B: STATX CQE.user_data 回显");
+    ck_u((unsigned long)u_get64(T54_STATX_OFF + 40u), 1234u,
+         "T54 B: STATX stx_size@40 = 后端大小");
+    ck((u_get32(T54_STATX_OFF + 28u) & 0xF000u) == (uint32)T_ST1_IFREG,
+       "T54 B: STATX stx_mode@28 含 S_IFREG");
+
+    /* 不存在路径 + buf=NULL -> -ENOENT（路径先于 buffer） */
+    g_stat_rc = -1;
+    u_put_str(T54_PATH_OFF, "/gone54.txt");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_STATX,
+                   (int32)T_AT_FDCWD, 0ull, u_ptr(T54_PATH_OFF), 0u,
+                   0x5412ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENOENT),
+         "T54 B: STATX 不存在路径 + buf=NULL -> -ENOENT（路径先判）");
+    g_stat_rc = 0;
+
+    /* 路径存在 + buf=NULL -> -EFAULT */
+    u_put_str(T54_PATH_OFF, "/t54s.txt");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_STATX,
+                   (int32)T_AT_FDCWD, 0ull, u_ptr(T54_PATH_OFF), 0u,
+                   0x5413ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T54 B: STATX 路径存在 + buf=NULL -> -EFAULT");
+
+    /* addr=NULL -> -EFAULT */
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_STATX,
+                   (int32)T_AT_FDCWD,
+                   (unsigned long long)u_ptr(T54_STATX_OFF),
+                   0ull, 0u,
+                   0x5414ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T54 B: STATX addr=NULL -> -EFAULT");
+
+    /* 相对路径 + 坏 dfd -> -EBADF */
+    u_put_str(T54_PATH_OFF, "rel54s.txt");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_STATX,
+                   999, (unsigned long long)u_ptr(T54_STATX_OFF),
+                   u_ptr(T54_PATH_OFF), 0u,
+                   0x5415ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T54 B: STATX 相对路径 + 坏 dfd -> -EBADF");
+
+    /* IOSQE_FIXED_FILE -> -EBADF */
+    u_put_str(T54_PATH_OFF, "/t54s.txt");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_STATX,
+                   0, (unsigned long long)u_ptr(T54_STATX_OFF),
+                   u_ptr(T54_PATH_OFF), 0u,
+                   0x5416ull, 0u, T54_FIXED_FILE, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T54 B: STATX IOSQE_FIXED_FILE -> -EBADF");
+
+    /* buf_index=1 -> -EINVAL */
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_STATX,
+                   (int32)T_AT_FDCWD,
+                   (unsigned long long)u_ptr(T54_STATX_OFF),
+                   u_ptr(T54_PATH_OFF), 0u,
+                   0x5417ull, 0u, 0u, 1u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T54 B: STATX buf_index=1 -> -EINVAL");
+
+    /* 未知 mask / 未知 flags 透传回 0 */
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_STATX,
+                   (int32)T_AT_FDCWD,
+                   (unsigned long long)u_ptr(T54_STATX_OFF),
+                   u_ptr(T54_PATH_OFF), 0x80000000u,
+                   0x5418ull, 0u, 0u, 0u, 0x40000000u, &ud);
+    ck_u((unsigned long)r, 0u, "T54 B: STATX 未知 mask/flags 透传回 0");
+
+    /* ================= C. FALLOCATE(17) ================= */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 64u;
+    g_stat_mode = (uint32)(T_ST1_IFREG | T_ST1_0644);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    mfd = t52_new_memfd(c, "t54fa");
+    memset(&g_user[T54_DATA_OFF], 'B', 4096u);
+    (void)call(c, T_NR_WRITE, (unsigned long)mfd, u_ptr(T54_DATA_OFF),
+               4096UL, 0UL);
+    ck_ret(c, 4096, "T54 C: memfd 写满 4096 字节");
+
+    ud = 0ull;
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_FALLOCATE,
+                   mfd, 0ull, 4096ull, 3u,
+                   0x5421ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, 0u,
+         "T54 C: FALLOCATE PUNCH|KEEP off=0 长度=4096 -> 0");
+    ck(ud == 0x5421ull, "T54 C: FALLOCATE CQE.user_data 回显");
+
+    memset(&g_user[T54_DATA2_OFF], 0x7F, 4096u);
+    (void)call(c, T_NR_LSEEK, (unsigned long)mfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T54 C: lseek 回 0");
+    (void)call(c, T_NR_READ, (unsigned long)mfd, u_ptr(T54_DATA2_OFF),
+               4096UL, 0UL);
+    ck_ret(c, 4096, "T54 C: PUNCH 后读回 4096 字节");
+    for(i = 0u; i < 4096u; i++)
+    {
+        if(g_user[T54_DATA2_OFF + i] != 0u)
+        {
+            break;
+        }
+    }
+    ck(i == 4096u, "T54 C: PUNCH_HOLE 区间已清零");
+
+    /* 非法 mode 0x80000000 -> -EOPNOTSUPP（放在 sqe->len，反假绿 9） */
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_FALLOCATE,
+                   mfd, 0ull, 4096ull, 0x80000000u,
+                   0x5422ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EOPNOTSUPP),
+         "T54 C: FALLOCATE 非法 mode -> -EOPNOTSUPP");
+
+    /* 负 off -> -EINVAL */
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_FALLOCATE,
+                   mfd, 0xFFFFFFFFFFFFFFFFull, 4096ull, 0u,
+                   0x5423ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T54 C: FALLOCATE 负 off -> -EINVAL");
+
+    /* 长度 0 -> -EINVAL */
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_FALLOCATE,
+                   mfd, 0ull, 0ull, 0u,
+                   0x5424ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T54 C: FALLOCATE 长度 0 -> -EINVAL");
+
+    /* 坏 fd -> -EBADF */
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_FALLOCATE,
+                   999, 0ull, 4096ull, 0u,
+                   0x5425ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T54 C: FALLOCATE 坏 fd -> -EBADF");
+
+    /* IOSQE_FIXED_FILE -> -EBADF */
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_FALLOCATE,
+                   0, 0ull, 4096ull, 0u,
+                   0x5426ull, 0u, T54_FIXED_FILE, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T54 C: FALLOCATE IOSQE_FIXED_FILE -> -EBADF");
+
+    /* buf_index=1 -> -EINVAL */
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_FALLOCATE,
+                   mfd, 0ull, 4096ull, 0u,
+                   0x5427ull, 0u, 0u, 1u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T54 C: FALLOCATE buf_index=1 -> -EINVAL");
+
+    /* 只读普通文件合法参数 -> -EROFS */
+    u_put_str(T54_PATH_OFF, "/t54ro.txt");
+    (void)call(c, T_NR_OPENAT, u_ptr(T54_PATH_OFF), u_ptr(T54_PATH_OFF),
+               0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3),
+       "T54 C: 打开只读普通文件 fd");
+    ffd = (int)(int32)c->ret;
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_FALLOCATE,
+                   ffd, 0ull, 16ull, 1u,
+                   0x5428ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EROFS),
+         "T54 C: FALLOCATE 只读普通文件 -> -EROFS");
+
+    /* ================= D. FADVISE(24) ================= */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 100u;
+    g_stat_mode = (uint32)(T_ST1_IFREG | T_ST1_0644);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    mfd = t52_new_memfd(c, "t54fv");
+
+    ud = 0ull;
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_FADVISE,
+                   mfd, 0ull, 4096ull, 0u,
+                   0x5431ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, 0u, "T54 D: FADVISE advice=0 -> 0");
+    ck(ud == 0x5431ull, "T54 D: FADVISE CQE.user_data 回显");
+
+    /* addr=0,len=4096 回退长度来源 -> 0 */
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_FADVISE,
+                   mfd, 0ull, 0ull, 4096u,
+                   0x5432ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, 0u, "T54 D: FADVISE addr=0,len=4096 -> 0");
+
+    /* advice=6 -> -EINVAL */
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_FADVISE,
+                   mfd, 0ull, 4096ull, 0u,
+                   0x5433ull, 0u, 0u, 0u, 6u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T54 D: FADVISE advice=6 -> -EINVAL");
+
+    /* 坏 fd -> -EBADF */
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_FADVISE,
+                   999, 0ull, 4096ull, 0u,
+                   0x5434ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T54 D: FADVISE 坏 fd -> -EBADF");
+
+    /* buf_index=1 -> -EINVAL */
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_FADVISE,
+                   mfd, 0ull, 4096ull, 0u,
+                   0x5435ull, 0u, 0u, 1u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T54 D: FADVISE buf_index=1 -> -EINVAL");
+
+    /* IOSQE_FIXED_FILE 未注册 -> -EBADF */
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_FADVISE,
+                   0, 0ull, 4096ull, 0u,
+                   0x5436ull, 0u, T54_FIXED_FILE, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T54 D: FADVISE IOSQE_FIXED_FILE 未注册 -> -EBADF");
+
+    /* 负 off -> 0（不校验） */
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_FADVISE,
+                   mfd, 0xFFFFFFFFFFFFFFFFull, 4096ull, 0u,
+                   0x5437ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, 0u, "T54 D: FADVISE 负 off -> 0");
+
+    /* ================= E. REGISTER_PROBE ================= */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    memset(&g_user[T52_PROBE_OFF], 0, 1024u);
+    t52_reg_ck(c, fd, 8u, u_ptr(T52_PROBE_OFF), 64u, 0,
+               "T54 E: REGISTER_PROBE nr=64 -> 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (17u * 8u) + 2u], 1u,
+         "T54 E: probe op17(FALLOCATE) supported=1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (18u * 8u) + 2u], 1u,
+         "T54 E: probe op18(OPENAT) supported=1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (21u * 8u) + 2u], 1u,
+         "T54 E: probe op21(STATX) supported=1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (24u * 8u) + 2u], 1u,
+         "T54 E: probe op24(FADVISE) supported=1");
+    for(i = 0u; i < 24u; i++)
+    {
+        uint32 keep = 0u;
+
+        if((i == 0u) || (i == 1u) || (i == 2u) || (i == 3u) ||
+           (i == 4u) || (i == 5u) || (i == 17u) || (i == 18u) ||
+           (i == 19u) || (i == 21u) || (i == 22u) || (i == 23u))
+        {
+            keep = 1u;
+        }
+        ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
+             (unsigned long)keep, "T54 E: probe 既有 opcode 支持位不变");
+    }
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
+         "T54 E: probe op6(POLL_ADD) 仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (11u * 8u) + 2u], 0u,
+         "T54 E: probe op11(TIMEOUT) 仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (25u * 8u) + 2u], 0u,
+         "T54 E: probe op25(MADVISE) 仍为 0");
+}
+
+#endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
+
+#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
 /* ================================================== T29：landlock(444/445/446)
  * 受限真实现：只拦 lx_open_core 的文件 open 入口、只认 READ_FILE/WRITE_FILE 两位、
  * 只认 PATH_BENEATH 规则、ABI 版本=1。判据见
@@ -39726,6 +40110,7 @@ int main(void)
     t_t19(&c);
     t_t52(&c);
     t_t53(&c);
+    t_t54(&c);
     t_t27(&c);
     t_t28(&c);
     t_t29(&c);
