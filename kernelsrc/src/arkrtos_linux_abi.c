@@ -2616,6 +2616,7 @@ static lx_xattr_t s_xattr[LX_XATTR_MAX];
 #define LX_URING_OP_SETXATTR        (42u)
 #define LX_URING_OP_FGETXATTR       (43u)
 #define LX_URING_OP_GETXATTR        (44u)
+#define LX_URING_OP_SOCKET          (45u)   /* T61：socket(2) 受限实现（SOCKET 档） */
 #define LX_URING_OP_FIXED_FD_INSTALL (54u)  /* T59：固定槽装成新 fd */
 #define LX_URING_OP_FTRUNCATE       (55u)   /* T59：off@8 为新长度截断 */
 
@@ -2647,6 +2648,7 @@ typedef struct
     uint8  evfd_oi;         /* s_evfd 下标 */
     uint32 setup_flags;     /* T53：setup 传入并校验通过的 flags（NO_SQARRAY 等） */
     uint8  disabled;        /* T53：R_DISABLED 环等待 ENABLE_RINGS(12) */
+    uint32 resume_left;     /* T61：阻塞重放时本条 enter 还要处理的 SQE 数（0 = 无） */
     lx_fd_t ff[LX_URING_FIXED_FILES_MAX];
     lx_uring_buf_t bv[LX_URING_FIXED_BUFS_MAX];
 } lx_uring_t;
@@ -2948,6 +2950,7 @@ static void lx_obj_dec(uint8 kind, uint8 idx)
                 s_uring[idx].sq_va = 0u;  s_uring[idx].sq_len = 0u;
                 s_uring[idx].cq_va = 0u;  s_uring[idx].cq_len = 0u;
                 s_uring[idx].sqe_va = 0u; s_uring[idx].sqe_len = 0u;
+                s_uring[idx].resume_left = 0u;
             }
         }
         return;
@@ -10456,45 +10459,51 @@ static int32 lx_sock_me_ok(void)
 }
 
 /* ------------------------------ socket(2) */
-static int32 lx_socket(void *p_ctx)
+/* T61：socket 参数判序（WSL 6.18 实测，与 io_uring SOCKET(45) 共用）：
+ * type 掩掉 NONBLOCK/CLOEXEC 后 >= SOCK_MAX -EINVAL → domain 非 AF_INET
+ * -EAFNOSUPPORT → 范围内但不支持的 type -ESOCKTNOSUPPORT → proto 非 0
+ * -EPROTONOSUPPORT。type 与两个标志位是**同一个字**里的不同段：先摘掉
+ * 标志位再判 type，程序据此区分「调用写错了」和「这套内核不支持」。 */
+static int32 lx_sock_validate(int32 domain, uint32 raw_type, uint32 proto)
 {
-    int32  me;
-    uint32 r[6];
+    uint32 type = raw_type & ~(uint32)(LX_SOCK_NONBLOCK | LX_SOCK_CLOEXEC);
+
+    if(type >= (uint32)LX_SOCK_MAX)
+    {
+        return -LX_EINVAL;
+    }
+    if(domain != (int32)LX_AF_INET)
+    {
+        return -LX_EAFNOSUPPORT;
+    }
+    if((type != (uint32)LX_SOCK_STREAM) && (type != (uint32)LX_SOCK_DGRAM))
+    {
+        return -LX_ESOCKTNOSUPPORT;
+    }
+    if(proto != 0u)
+    {
+        return -LX_EPROTONOSUPPORT;
+    }
+    return 0;
+}
+
+/* T61：校验通过后的建 socket 流程（syscall socket(2) 与 io_uring SOCKET
+ * 共用）。失败不留下 fd 槽净变化（alloc 失败在 submit 之前）。 */
+static int32 lx_sock_create_core(void *p_ctx, int32 me, int32 domain,
+                                 uint32 raw_type, uint32 proto)
+{
     uint32 type;
     uint32 sf = 0u;
     int32  res = 0;
     int32  rc;
     int32  fd;
 
-    me = lx_sock_me_ok();
-    if(me < 0)
+    rc = lx_sock_validate(domain, raw_type, proto);
+    if(rc != 0)
     {
-        return -LX_ENOSYS;
+        return rc;
     }
-    lx_sock_load(me, p_ctx, r);
-
-    if(r[0] != (uint32)LX_AF_INET)
-    {
-        return -LX_EAFNOSUPPORT;
-    }
-    /* type 与两个标志位是**同一个字**里的不同段：先摘掉标志位再判 type。
-     * Linux 的判法是 type >= SOCK_MAX 回 -EINVAL，范围内但不支持的 type 回
-     * -ESOCKTNOSUPPORT —— 两种错法必须分开，程序据此决定是「调用写错了」
-     * 还是「这套内核不支持这种 socket」。 */
-    type = r[1] & ~(uint32)(LX_SOCK_NONBLOCK | LX_SOCK_CLOEXEC);
-    if(type >= (uint32)LX_SOCK_MAX)
-    {
-        return -LX_EINVAL;
-    }
-    if((type != (uint32)LX_SOCK_STREAM) && (type != (uint32)LX_SOCK_DGRAM))
-    {
-        return -LX_ESOCKTNOSUPPORT;
-    }
-    if(r[2] != 0u)
-    {
-        return -LX_EPROTONOSUPPORT;
-    }
-
+    type = raw_type & ~(uint32)(LX_SOCK_NONBLOCK | LX_SOCK_CLOEXEC);
     fd = lx_sock_alloc_fd();
     if(fd < 0)
     {
@@ -10512,11 +10521,11 @@ static int32 lx_socket(void *p_ctx)
         /* 服务回的句柄不在约定范围里：这不是成功，也不能拿它去后续调用。 */
         return -LX_EIO;
     }
-    if((r[1] & (uint32)LX_SOCK_NONBLOCK) != 0u)
+    if((raw_type & (uint32)LX_SOCK_NONBLOCK) != 0u)
     {
         sf |= LX_SOCKF_NONBLOCK;
     }
-    if((r[1] & (uint32)LX_SOCK_CLOEXEC) != 0u)
+    if((raw_type & (uint32)LX_SOCK_CLOEXEC) != 0u)
     {
         sf |= LX_SOCKF_CLOEXEC;
     }
@@ -10525,6 +10534,20 @@ static int32 lx_socket(void *p_ctx)
         return -LX_ENFILE;
     }
     return fd;
+}
+
+static int32 lx_socket(void *p_ctx)
+{
+    int32  me;
+    uint32 r[6];
+
+    me = lx_sock_me_ok();
+    if(me < 0)
+    {
+        return -LX_ENOSYS;
+    }
+    lx_sock_load(me, p_ctx, r);
+    return lx_sock_create_core(p_ctx, me, (int32)r[0], r[1], r[2]);
 }
 
 /* ------------------------------ bind(2) */
@@ -26778,7 +26801,7 @@ static int32 lx_xattr_get_size0(const char *path, const char *name)
     return (int32)p_a->vlen;
 }
 
-/* probe：已实现的 opcode 位（0/1/2/3/4/5/8/17/18/19/20/21/22/23/24/25/28/29/30/33/34/35/36/37/38/39/41/42/43/44/54/55，T60 起 32 位；无 SELECT 档 epoll 不编，29 位为 0）。 */
+/* probe：已实现的 opcode 位（0/1/2/3/4/5/8/17/18/19/20/21/22/23/24/25/28/29/30/33/34/35/36/37/38/39/41/42/43/44/45/54/55，T61 起 33 位；SOCKET 档 45 位为 1，无 SELECT 档 epoll 不编，29 位为 0）。 */
 static uint8 lx_uring_op_supported(uint32 op)
 {
     switch(op)
@@ -26801,6 +26824,9 @@ static uint8 lx_uring_op_supported(uint32 op)
     case LX_URING_OP_OPENAT2:
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     case LX_URING_OP_EPOLL_CTL:     /* T60：epoll_ctl（依赖 SELECT 档 epoll 对象） */
+#endif
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    case LX_URING_OP_SOCKET:        /* T61：socket(2) 受限实现（SOCKET 档） */
 #endif
     case LX_URING_OP_SPLICE:
     case LX_URING_OP_TEE:
@@ -27738,6 +27764,74 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
         }
         return (int32)updated;
     }
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    /* T61：io_uring SOCKET(45) —— fd@4=domain、off@8 低 32 位=type（高位
+     * 截断）、len@24=protocol、file_index@44=固定槽号（1-based：0 为普通
+     * fd，0xFFFFFFFF 为 -ENFILE）。判序对齐 WSL 6.18 实测：
+     * prep 字段 -EINVAL → 固定槽×CLOEXEC -EINVAL → type 范围 → domain →
+     * type 支持 → proto → fi==0xFFFFFFFF -ENFILE → 表（无表 -ENXIO，fi >
+     * ff_n -EINVAL）→ 建 socket。固定槽安装复用 ff 槽位记录，临时 fd 槽
+     * 随即还回去。 */
+    case LX_URING_OP_SOCKET:
+    {
+        int32  me;
+        int32  rc;
+        uint32 raw_type;
+        uint32 fi;
+        int32  rfd;
+        uint32 slot;
+
+        if((ioprio != 0u) || (f28 != 0u) || (addr != 0ull) || (bindex != 0u))
+        {
+            return -LX_EINVAL;
+        }
+        me = lx_sock_me_ok();
+        if(me < 0)
+        {
+            return -LX_ENOSYS;
+        }
+        raw_type = (uint32)off;
+        fi = (uint32)sin;
+        if((fi != 0u) && ((raw_type & (uint32)LX_SOCK_CLOEXEC) != 0u))
+        {
+            return -LX_EINVAL;
+        }
+        rc = lx_sock_validate(fd, raw_type, len);
+        if(rc != 0)
+        {
+            return rc;
+        }
+        if(fi == 0xFFFFFFFFu)
+        {
+            return -LX_ENFILE;
+        }
+        if(fi == 0u)
+        {
+            return lx_sock_create_core(p_ctx, me, fd, raw_type, len);
+        }
+        if(s_uring[oi].ff_n == 0u)
+        {
+            return -LX_ENXIO;
+        }
+        if(fi > (uint32)s_uring[oi].ff_n)
+        {
+            return -LX_EINVAL;
+        }
+        rfd = lx_sock_create_core(p_ctx, me, fd, raw_type, len);
+        if(rfd < 0)
+        {
+            return rfd;
+        }
+        slot = fi - 1u;
+        lx_uring_ff_clear(oi, slot);
+        s_uring[oi].ff[slot] = s_fd[(uint32)(rfd - 3)];
+        lx_uring_ref_inc(&s_uring[oi].ff[slot]);
+        s_uring[oi].ff_used |= (1u << slot);
+        s_uring[oi].ff[slot].cloexec = 0u;
+        (void)lx_fd_release(lx_proc_cur(), (uint32)(rfd - 3));
+        return 0;
+    }
+#endif
     /* T59：io_uring FIXED_FD_INSTALL(54) —— fd@4=固定槽号（须带 IOSQE_FIXED_FILE），
      * off@8/addr@16/len@24/buf_index/splice_fd_in@44/addr3@48 必须全 0；
      * install_fd_flags@28 仅 bit0 NO_CLOEXEC。判序对齐 WSL 6.18
@@ -28334,6 +28428,16 @@ static int32 lx_uring_enter(void *p_ctx)
         }
         avail = sq_tail - sq_head;
         n = (submit < avail) ? submit : avail;
+        /* T61：阻塞重放时按上一轮剩下的条数收口——sq_head 已推进过 i 条，
+         * 而 submit 还是原值，不收口会把同一次 enter 多提交几条。 */
+        if(s_uring[oi].resume_left != 0u)
+        {
+            if(n > s_uring[oi].resume_left)
+            {
+                n = s_uring[oi].resume_left;
+            }
+            s_uring[oi].resume_left = 0u;
+        }
         cq_head = 0u;
         cq_tail = 0u;
         (void)lx_uring_get32(s_uring[oi].cq_va + 0u, &cq_head);
@@ -28377,6 +28481,20 @@ static int32 lx_uring_enter(void *p_ctx)
                             ((unsigned long)slot * 64ul)), 64u);
                 user_data = lx_uring_le64(sqe + 32u);
                 res = lx_uring_exec(p_ctx, oi, sqe);
+                if(res == LX_RET_RETRY)
+                {
+                    /* T61：同步内联的阻塞 opcode 挂起时整条 enter 重放——
+                     * 已完成的那几条 CQE 先写回 tail，sq_head 停在当前 SQE
+                     * （重放时从用户内存重读它），当前 SQE 尚无 CQE。 */
+                    if(cq_tail_local != cq_tail)
+                    {
+                        (void)lx_uring_put32(s_uring[oi].cq_va + 4u,
+                                             cq_tail_local);
+                    }
+                    (void)lx_uring_put32(s_uring[oi].sq_va + 0u, sq_head + i);
+                    s_uring[oi].resume_left = n - i;
+                    return LX_RET_RETRY;
+                }
             }
             if((cq_tail_local - cq_head) >= s_uring[oi].cq_entries)
             {
