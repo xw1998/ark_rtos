@@ -27447,6 +27447,593 @@ static void t_t19(t_ctx *c)
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 #if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+/* ============================================================ T52：io_uring_register
+ * 注册表（缓冲区/固定文件/eventfd/probe）+ IOSQE_FIXED_FILE + READ_FIXED/WRITE_FIXED。
+ * 判据见 docs/Linux二进制100%兼容-T52-io_uring_register-注册文件表缓冲区eventfd-选型与判据.md §2。 */
+#define T52_ENXIO               (6)
+#define T52_EMFILE              (24)
+#define T52_OP_POLL_ADD         (6u)
+#define T52_OP_READ_FIXED       (4u)
+#define T52_OP_WRITE_FIXED      (5u)
+#define T52_B0_OFF              (0x310000u)
+#define T52_B1_OFF              (0x311000u)
+#define T52_IOV_OFF             (0x312000u)
+#define T52_FDS_OFF             (0x313000u)
+#define T52_UPD_OFF             (0x314000u)
+#define T52_PROBE_OFF           (0x315000u)
+#define T52_EFD_OFF             (0x316000u)
+
+static void t52_iov(uint32 off, uint32 idx, unsigned long base, uint32 len)
+{
+    u_put32(off + (idx * 8u), (uint32)base);
+    u_put32(off + (idx * 8u) + 4u, len);
+}
+
+static void t52_upd_hdr(uint32 off, uint32 offset, uint32 resv,
+                        unsigned long fds)
+{
+    u_put32(off + 0u, offset);
+    u_put32(off + 4u, resv);
+    u_put64(off + 8u, (unsigned long long)fds);
+}
+
+static void t52_sqe_ex(unsigned long sqe_va, uint32 slot, uint8 opcode,
+                       int32 fd, unsigned long long off,
+                       unsigned long long addr, uint32 len,
+                       unsigned long long ud, uint8 flags, uint16 bindex)
+{
+    uint32 base = T19_GI(sqe_va) + (slot * 64u);
+
+    t19_sqe(sqe_va, slot, opcode, fd, off, addr, len, ud);
+    g_user[base + 1u] = flags;
+    g_user[base + 40u] = (uint8)(bindex & 0xFFu);
+    g_user[base + 41u] = (uint8)((bindex >> 8) & 0xFFu);
+}
+
+static uint32 t52_one_ex(t_ctx *c, int fd, unsigned long sq_va,
+                         unsigned long cq_va, unsigned long sqe_va,
+                         uint8 opcode, int32 f, unsigned long long off,
+                         unsigned long long addr, uint32 len,
+                         unsigned long long ud, uint32 slot,
+                         uint8 flags, uint16 bindex)
+{
+    uint32 pos = t19_sq_head(sq_va);
+    uint32 ct  = t19_cq_drain(cq_va);
+
+    t52_sqe_ex(sqe_va, slot, opcode, f, off, addr, len, ud, flags, bindex);
+    t19_sq_arr(sq_va, 7u, pos, slot);
+    t19_sq_tail(sq_va, pos + 1u);
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)fd, 1UL, 0UL, 0UL, 0UL);
+    return t19_cqe_res(cq_va, ct & 15u);
+}
+
+static void t52_reg_ck(t_ctx *c, int fd, uint32 opcode, unsigned long arg,
+                       uint32 nr, int32 want, const char *what)
+{
+    (void)call(c, T_NR_IO_URING_REGISTER, (unsigned long)fd,
+               (unsigned long)opcode, arg, (unsigned long)nr);
+    ck_ret(c, want, what);
+}
+
+static int t52_ring(t_ctx *c, unsigned long *p_sq, unsigned long *p_cq,
+                    unsigned long *p_sqe)
+{
+    unsigned long params = u_ptr(T19_P_OFF);
+    unsigned long pflags = (unsigned long)(T_PROT_READ | T_PROT_WRITE);
+    int fd;
+
+    memset(&g_user[T19_P_OFF], 0, 128u);
+    (void)call(c, T_NR_IO_URING_SETUP, 8UL, params, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T52: setup(8) -> fd");
+    fd = (int)(int32)c->ret;
+    (void)call6x(c, T_NR_MMAP, 0UL, 0x1000UL, pflags,
+                 (unsigned long)T_MAP_SHARED, (unsigned long)fd,
+                 T19_OFF_SQ_RING);
+    ck(c->ret_written && (c->ret > 0), "T52: mmap SQ ring");
+    *p_sq = (unsigned long)c->ret;
+    (void)call6x(c, T_NR_MMAP, 0UL, 0x1000UL, pflags,
+                 (unsigned long)T_MAP_SHARED, (unsigned long)fd,
+                 T19_OFF_CQ_RING);
+    ck(c->ret_written && (c->ret > 0), "T52: mmap CQ ring");
+    *p_cq = (unsigned long)c->ret;
+    (void)call6x(c, T_NR_MMAP, 0UL, 0x1000UL, pflags,
+                 (unsigned long)T_MAP_SHARED, (unsigned long)fd,
+                 T19_OFF_SQES);
+    ck(c->ret_written && (c->ret > 0), "T52: mmap SQE");
+    *p_sqe = (unsigned long)c->ret;
+    return fd;
+}
+
+static int t52_new_memfd(t_ctx *c, const char *name)
+{
+    u_put_str(T19_NAME_OFF, name);
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T19_NAME_OFF), 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T52: memfd_create -> fd");
+    return (int)(int32)c->ret;
+}
+
+static void t_t52(t_ctx *c)
+{
+    unsigned long sq_va;
+    unsigned long cq_va;
+    unsigned long sqe_va;
+    unsigned long b0;
+    unsigned long b1;
+    unsigned long data = u_ptr(T19_DATA_OFF);
+    int fd;
+    int mfd;
+    int mfd2;
+    int f1;
+    int f2;
+    int f3;
+    uint32 i;
+
+    b0 = u_ptr(T52_B0_OFF);
+    b1 = u_ptr(T52_B1_OFF);
+
+    /* ============ A. 注册缓冲区 + READ_FIXED / WRITE_FIXED ============ */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+
+    t52_reg_ck(c, fd, 0u, 0ul, 0u, -T_EINVAL,
+               "T52: REGISTER_BUFFERS nr=0 -> -EINVAL");
+    t52_reg_ck(c, fd, 0u, 0ul, 1u, -T_EFAULT,
+               "T52: REGISTER_BUFFERS arg=NULL,nr=1 -> -EFAULT");
+    t52_reg_ck(c, fd, 1u, 0ul, 0u, -T52_ENXIO,
+               "T52: UNREGISTER_BUFFERS 未注册 -> -ENXIO");
+    t52_reg_ck(c, fd, 1u, 0ul, 1u, -T_EINVAL,
+               "T52: UNREGISTER_BUFFERS nr!=0 -> -EINVAL");
+    t52_iov(T52_IOV_OFF, 0u, 0ul, 16u);
+    t52_reg_ck(c, fd, 0u, u_ptr(T52_IOV_OFF), 1u, -T_EFAULT,
+               "T52: REGISTER_BUFFERS base=0 -> -EFAULT");
+    t52_iov(T52_IOV_OFF, 0u, b0, 0u);
+    t52_reg_ck(c, fd, 0u, u_ptr(T52_IOV_OFF), 1u, -T_EFAULT,
+               "T52: REGISTER_BUFFERS iov_len=0 -> -EFAULT");
+    t52_iov(T52_IOV_OFF, 0u, u_ptr((uint32)U_SIZE - 8u), 16u);
+    t52_reg_ck(c, fd, 0u, u_ptr(T52_IOV_OFF), 1u, -T_EFAULT,
+               "T52: REGISTER_BUFFERS 越窗 -> -EFAULT");
+    t52_iov(T52_IOV_OFF, 0u, b0, 0xFFFFFFFFu);
+    t52_reg_ck(c, fd, 0u, u_ptr(T52_IOV_OFF), 1u, -T_EFAULT,
+               "T52: REGISTER_BUFFERS base+len 回绕 -> -EFAULT");
+    t52_reg_ck(c, fd, 0u, u_ptr((uint32)U_SIZE - 4u), 1u, -T_EFAULT,
+               "T52: REGISTER_BUFFERS iov 指针越窗 -> -EFAULT");
+    t52_reg_ck(c, fd, 0u, u_ptr(T52_IOV_OFF), 5u, -T_EINVAL,
+               "T52: REGISTER_BUFFERS nr>4 -> -EINVAL");
+
+    t52_iov(T52_IOV_OFF, 0u, b0, 64u);
+    t52_iov(T52_IOV_OFF, 1u, b1, 32u);
+    t52_reg_ck(c, fd, 0u, u_ptr(T52_IOV_OFF), 2u, 0,
+               "T52: REGISTER_BUFFERS 2 个 -> 0");
+    t52_reg_ck(c, fd, 0u, u_ptr(T52_IOV_OFF), 1u, -T_EBUSY,
+               "T52: REGISTER_BUFFERS 重复 -> -EBUSY");
+    t52_reg_ck(c, fd, 1u, 0ul, 1u, -T_EINVAL,
+               "T52: UNREGISTER_BUFFERS nr=1 -> -EINVAL");
+
+    mfd = t52_new_memfd(c, "t52buf");
+    for(i = 0u; i < 8u; i++)
+    {
+        g_user[T52_B0_OFF + i] = (uint8)(0x41u + i);
+    }
+    ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                   T52_OP_WRITE_FIXED, mfd, 0ull, b0, 8u,
+                                   0x201ull, 0u, 0u, 0u),
+         8u, "T52: WRITE_FIXED 写 8 字节 -> 8");
+    memset(&g_user[T52_B1_OFF], 0, 40u);
+    ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                   T52_OP_READ_FIXED, mfd, 0ull, b1 + 4ul, 8u,
+                                   0x202ull, 0u, 0u, 1u),
+         8u, "T52: READ_FIXED buf_index=1 addr=base+4 -> 8");
+    ck_u((unsigned long)g_user[T52_B1_OFF + 4u], 0x41u,
+         "T52: READ_FIXED 落点 base+4 首字节=0x41");
+    ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                   T52_OP_READ_FIXED, mfd, 0ull, b1 + 24ul, 8u,
+                                   0x203ull, 0u, 0u, 1u),
+         8u, "T52: READ_FIXED 恰好到 iov 尾 -> 8");
+    ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                   T52_OP_READ_FIXED, mfd, 0ull, b1, 0u,
+                                   0x204ull, 0u, 0u, 1u),
+         0u, "T52: READ_FIXED len=0 -> 0");
+    ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                   T52_OP_READ_FIXED, mfd, 0ull, b1 + 28ul, 8u,
+                                   0x205ull, 0u, 0u, 1u),
+         (unsigned long)(-T_EFAULT), "T52: READ_FIXED 越出 iov 尾 -> -EFAULT");
+    ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                   T52_OP_READ_FIXED, mfd, 0ull, b1 - 4ul, 4u,
+                                   0x206ull, 0u, 0u, 1u),
+         (unsigned long)(-T_EFAULT),
+         "T52: READ_FIXED 地址在 base 之前 -> -EFAULT");
+    ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                   T52_OP_READ_FIXED, mfd, 0ull, b0, 4u,
+                                   0x207ull, 0u, 0u, 1u),
+         (unsigned long)(-T_EFAULT),
+         "T52: READ_FIXED 地址与 buf_index 不匹配 -> -EFAULT");
+    ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                   T52_OP_READ_FIXED, mfd, 0ull, b0, 4u,
+                                   0x208ull, 0u, 0u, 2u),
+         (unsigned long)(-T_EFAULT),
+         "T52: READ_FIXED buf_index 越界 -> -EFAULT");
+
+    t52_reg_ck(c, fd, 1u, 0ul, 0u, 0,
+               "T52: UNREGISTER_BUFFERS -> 0");
+    ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                   T52_OP_READ_FIXED, mfd, 0ull, b0, 1u,
+                                   0x209ull, 0u, 0u, 0u),
+         (unsigned long)(-T_EFAULT), "T52: 注销后 READ_FIXED -> -EFAULT");
+    t52_reg_ck(c, fd, 1u, 0ul, 0u, -T52_ENXIO,
+               "T52: 未注册再注销 -> -ENXIO");
+    t52_iov(T52_IOV_OFF, 0u, b0, 64u);
+    t52_reg_ck(c, fd, 0u, u_ptr(T52_IOV_OFF), 1u, 0,
+               "T52: 注销后可重新注册缓冲区");
+
+    /* ============ B. 固定文件表 + FILES_UPDATE + 组合寻址 ============ */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    mfd = t52_new_memfd(c, "t52f1");
+    g_stat_rc = 0;
+    g_stat_size = 64u;
+    g_stat_mode = 0u;
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T52: open 普通文件 -> fd");
+    f1 = (int)(int32)c->ret;
+    g_file_len = 16u;
+    for(i = 0u; i < 16u; i++)
+    {
+        g_file[i] = (uint8)(0x10u + i);
+    }
+
+    t52_reg_ck(c, fd, 2u, 0ul, 0u, -T_EFAULT,
+               "T52: REGISTER_FILES arg=NULL,nr=0 -> -EFAULT");
+    t52_reg_ck(c, fd, 2u, u_ptr(T52_FDS_OFF), 0u, -T_EINVAL,
+               "T52: REGISTER_FILES nr=0,arg!=NULL -> -EINVAL");
+    t52_reg_ck(c, fd, 2u, 0ul, 1u, -T_EFAULT,
+               "T52: REGISTER_FILES arg=NULL,nr=1 -> -EFAULT");
+    t52_upd_hdr(T52_UPD_OFF, 0u, 0u, u_ptr(T52_FDS_OFF));
+    u_put32(T52_FDS_OFF, (uint32)mfd);
+    t52_reg_ck(c, fd, 6u, u_ptr(T52_UPD_OFF), 1u, -T52_ENXIO,
+               "T52: FILES_UPDATE 未注册 -> -ENXIO");
+
+    u_put32(T52_FDS_OFF + 0u, (uint32)mfd);
+    u_put32(T52_FDS_OFF + 4u, 999u);
+    t52_reg_ck(c, fd, 2u, u_ptr(T52_FDS_OFF), 2u, -T_EBADF,
+               "T52: REGISTER_FILES 坏 fd -> -EBADF");
+    t52_reg_ck(c, fd, 3u, 0ul, 0u, -T52_ENXIO,
+               "T52: REGISTER_FILES 失败回滚后仍未注册 -> -ENXIO");
+    u_put32(T52_FDS_OFF + 0u, 0xFFFFFFFEu);
+    t52_reg_ck(c, fd, 2u, u_ptr(T52_FDS_OFF), 1u, -T_EBADF,
+               "T52: REGISTER_FILES fd<=-2 -> -EBADF");
+    t52_reg_ck(c, fd, 2u, u_ptr(T52_FDS_OFF), 17u, -T52_EMFILE,
+               "T52: REGISTER_FILES nr>16 -> -EMFILE");
+
+    u_put32(T52_FDS_OFF + 0u, (uint32)mfd);
+    u_put32(T52_FDS_OFF + 4u, 0xFFFFFFFFu);
+    u_put32(T52_FDS_OFF + 8u, (uint32)f1);
+    t52_reg_ck(c, fd, 2u, u_ptr(T52_FDS_OFF), 3u, 0,
+               "T52: REGISTER_FILES [mfd,-1,file] -> 0");
+    t52_reg_ck(c, fd, 2u, u_ptr(T52_FDS_OFF), 1u, -T_EBUSY,
+               "T52: REGISTER_FILES 重复 -> -EBUSY");
+    t52_reg_ck(c, fd, 3u, 0ul, 1u, -T_EINVAL,
+               "T52: UNREGISTER_FILES nr!=0 -> -EINVAL");
+
+    u_put32(T19_DATA_OFF, 0x64636261u);
+    ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                   T19_OP_WRITE, mfd, 0ull, data, 4u,
+                                   0x210ull, 0u, 0u, 0u),
+         4u, "T52: 普通 WRITE 种入 memfd -> 4");
+    (void)call(c, T_NR_CLOSE, (unsigned long)mfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T52: 关掉原始 memfd fd -> 0");
+    memset(&g_user[T52_B0_OFF], 0, 16u);
+    ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                   T19_OP_READ, 0, 0ull, b0, 4u,
+                                   0x211ull, 0u, 1u, 0u),
+         4u, "T52: 固定文件 READ（原 fd 已关）-> 4");
+    ck_u((unsigned long)u_get32(T52_B0_OFF), 0x64636261u,
+         "T52: 固定文件 READ 内容 abcd");
+    ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                   T19_OP_FSYNC, 0, 0ull, 0ull, 0u,
+                                   0x212ull, 0u, 1u, 0u),
+         0u, "T52: 固定文件 FSYNC -> 0");
+    memset(&g_user[T52_B0_OFF], 0, 16u);
+    ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                   T19_OP_READ, 2, 0ull, b0, 8u,
+                                   0x213ull, 0u, 1u, 0u),
+         8u, "T52: 固定文件 READ 普通文件 -> 8");
+    ck_u((unsigned long)g_user[T52_B0_OFF], 0x10u,
+         "T52: 固定文件 READ 普通文件内容首字节=0x10");
+    ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                   T19_OP_READ, 1, 0ull, b0, 4u,
+                                   0x214ull, 0u, 1u, 0u),
+         (unsigned long)(-T_EBADF), "T52: 固定文件空槽 -> -EBADF");
+    ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                   T19_OP_READ, 3, 0ull, b0, 4u,
+                                   0x215ull, 0u, 1u, 0u),
+         (unsigned long)(-T_EBADF), "T52: 固定文件下标越界 -> -EBADF");
+    ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                   T19_OP_READ, -1, 0ull, b0, 4u,
+                                   0x216ull, 0u, 1u, 0u),
+         (unsigned long)(-T_EBADF), "T52: 固定文件负下标 -> -EBADF");
+    ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                   T19_OP_CLOSE, 0, 0ull, 0ull, 0u,
+                                   0x217ull, 0u, 1u, 0u),
+         (unsigned long)(-T_EBADF), "T52: CLOSE + IOSQE_FIXED_FILE -> -EBADF");
+
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T52: open 普通文件 #2 -> fd");
+    f2 = (int)(int32)c->ret;
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T52: open 普通文件 #3 -> fd");
+    f3 = (int)(int32)c->ret;
+
+    t52_reg_ck(c, fd, 6u, 0ul, 0u, -T_EINVAL,
+               "T52: FILES_UPDATE nr=0 -> -EINVAL");
+    t52_reg_ck(c, fd, 6u, 0ul, 1u, -T_EFAULT,
+               "T52: FILES_UPDATE arg=NULL -> -EFAULT");
+    t52_reg_ck(c, fd, 6u, u_ptr((uint32)U_SIZE - 4u), 1u, -T_EFAULT,
+               "T52: FILES_UPDATE 头越窗 -> -EFAULT");
+    t52_upd_hdr(T52_UPD_OFF, 0u, 1u, u_ptr(T52_FDS_OFF));
+    t52_reg_ck(c, fd, 6u, u_ptr(T52_UPD_OFF), 1u, -T_EINVAL,
+               "T52: FILES_UPDATE resv!=0 -> -EINVAL");
+    t52_upd_hdr(T52_UPD_OFF, 0u, 0u, 0ul);
+    t52_reg_ck(c, fd, 6u, u_ptr(T52_UPD_OFF), 1u, -T_EFAULT,
+               "T52: FILES_UPDATE fds==NULL -> -EFAULT");
+    t52_upd_hdr(T52_UPD_OFF, 0xFFFFFFFFu, 0u, u_ptr(T52_FDS_OFF));
+    t52_reg_ck(c, fd, 6u, u_ptr(T52_UPD_OFF), 1u, -T_EOVERFLOW,
+               "T52: FILES_UPDATE offset+count 溢出 -> -EOVERFLOW");
+    t52_upd_hdr(T52_UPD_OFF, 3u, 0u, u_ptr(T52_FDS_OFF));
+    t52_reg_ck(c, fd, 6u, u_ptr(T52_UPD_OFF), 1u, -T_EINVAL,
+               "T52: FILES_UPDATE offset>=nr -> -EINVAL");
+    t52_upd_hdr(T52_UPD_OFF, 2u, 0u, u_ptr(T52_FDS_OFF));
+    t52_reg_ck(c, fd, 6u, u_ptr(T52_UPD_OFF), 2u, -T_EINVAL,
+               "T52: FILES_UPDATE offset+nr 越界 -> -EINVAL");
+
+    u_put32(T52_FDS_OFF + 0u, (uint32)f2);
+    u_put32(T52_FDS_OFF + 4u, 0xFFFFFFFFu);
+    t52_upd_hdr(T52_UPD_OFF, 1u, 0u, u_ptr(T52_FDS_OFF));
+    (void)call(c, T_NR_IO_URING_REGISTER, (unsigned long)fd, 6UL,
+               u_ptr(T52_UPD_OFF), 2UL);
+    ck_ret(c, 2, "T52: FILES_UPDATE 2 条 -> 2");
+    memset(&g_user[T52_B0_OFF], 0, 16u);
+    ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                   T19_OP_READ, 1, 0ull, b0, 8u,
+                                   0x220ull, 0u, 1u, 0u),
+         8u, "T52: FILES_UPDATE 槽 1 可读 -> 8");
+    ck_u((unsigned long)g_user[T52_B0_OFF], 0x10u,
+         "T52: FILES_UPDATE 槽 1 内容=新文件");
+    ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                   T19_OP_READ, 2, 0ull, b0, 4u,
+                                   0x221ull, 0u, 1u, 0u),
+         (unsigned long)(-T_EBADF),
+         "T52: FILES_UPDATE 清掉的槽 2 -> -EBADF");
+
+    u_put32(T52_FDS_OFF + 0u, (uint32)f3);
+    u_put32(T52_FDS_OFF + 4u, 999u);
+    t52_upd_hdr(T52_UPD_OFF, 0u, 0u, u_ptr(T52_FDS_OFF));
+    (void)call(c, T_NR_IO_URING_REGISTER, (unsigned long)fd, 6UL,
+               u_ptr(T52_UPD_OFF), 2UL);
+    ck_ret(c, 1, "T52: FILES_UPDATE 中间坏 fd -> 已更新 1 条");
+    memset(&g_user[T52_B0_OFF], 0, 16u);
+    ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                   T19_OP_READ, 0, 0ull, b0, 8u,
+                                   0x222ull, 0u, 1u, 0u),
+         8u, "T52: 部分更新后槽 0 可读 -> 8");
+    ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                   T19_OP_READ, 1, 0ull, b0, 4u,
+                                   0x223ull, 0u, 1u, 0u),
+         (unsigned long)(-T_EBADF),
+         "T52: 部分更新后坏槽及之后为空 -> -EBADF");
+
+    u_put32(T52_FDS_OFF + 0u, 999u);
+    t52_upd_hdr(T52_UPD_OFF, 0u, 0u, u_ptr(T52_FDS_OFF));
+    (void)call(c, T_NR_IO_URING_REGISTER, (unsigned long)fd, 6UL,
+               u_ptr(T52_UPD_OFF), 1UL);
+    ck_ret(c, -T_EBADF, "T52: FILES_UPDATE 首条坏 fd -> -EBADF");
+    ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                   T19_OP_READ, 0, 0ull, b0, 4u,
+                                   0x224ull, 0u, 1u, 0u),
+         (unsigned long)(-T_EBADF), "T52: 首条坏后槽 0 被清 -> -EBADF");
+
+    t52_reg_ck(c, fd, 3u, 0ul, 0u, 0,
+               "T52: UNREGISTER_FILES -> 0");
+    ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                   T19_OP_READ, 2, 0ull, b0, 4u,
+                                   0x225ull, 0u, 1u, 0u),
+         (unsigned long)(-T_EBADF), "T52: 注销后固定槽用 -> -EBADF");
+    t52_reg_ck(c, fd, 3u, 0ul, 0u, -T52_ENXIO,
+               "T52: 再注销 -> -ENXIO");
+    u_put32(T52_FDS_OFF + 0u, (uint32)f2);
+    u_put32(T52_FDS_OFF + 4u, 0xFFFFFFFFu);
+    t52_reg_ck(c, fd, 2u, u_ptr(T52_FDS_OFF), 2u, 0,
+               "T52: 注销后重新注册固定文件 -> 0");
+    ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                   T19_OP_READ, 0, 0ull, b0, 8u,
+                                   0x226ull, 0u, 1u, 0u),
+         8u, "T52: 重注册后固定槽 0 可读 -> 8");
+
+    t52_iov(T52_IOV_OFF, 0u, b0, 64u);
+    t52_reg_ck(c, fd, 0u, u_ptr(T52_IOV_OFF), 1u, 0,
+               "T52: 组合用例注册缓冲区 -> 0");
+    memset(&g_user[T52_B0_OFF], 0, 16u);
+    ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                   T52_OP_READ_FIXED, 0, 0ull, b0, 8u,
+                                   0x227ull, 0u, 1u, 0u),
+         8u, "T52: READ_FIXED + IOSQE_FIXED_FILE -> 8");
+    ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                   T52_OP_READ_FIXED, 5, 0ull, b0, 8u,
+                                   0x228ull, 0u, 1u, 0u),
+         (unsigned long)(-T_EBADF),
+         "T52: READ_FIXED 固定槽越界 -> -EBADF");
+
+    /* ============ C. eventfd 注册/通知（SELECT 档真通知） ============ */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    mfd = t52_new_memfd(c, "t52e");
+    u_put32(T52_EFD_OFF, (uint32)mfd);
+    t52_reg_ck(c, fd, 4u, u_ptr(T52_EFD_OFF), 0u, -T_EINVAL,
+               "T52: REGISTER_EVENTFD nr=0 -> -EINVAL");
+    t52_reg_ck(c, fd, 4u, u_ptr(T52_EFD_OFF), 2u, -T_EINVAL,
+               "T52: REGISTER_EVENTFD nr=2 -> -EINVAL");
+    t52_reg_ck(c, fd, 4u, 0ul, 1u, -T_EFAULT,
+               "T52: REGISTER_EVENTFD arg=NULL -> -EFAULT");
+    u_put32(T52_EFD_OFF, 999u);
+    t52_reg_ck(c, fd, 4u, u_ptr(T52_EFD_OFF), 1u, -T_EBADF,
+               "T52: REGISTER_EVENTFD 坏 fd -> -EBADF");
+    u_put32(T52_EFD_OFF, (uint32)mfd);
+    t52_reg_ck(c, fd, 4u, u_ptr(T52_EFD_OFF), 1u, -T_EINVAL,
+               "T52: REGISTER_EVENTFD 非 eventfd -> -EINVAL");
+    t52_reg_ck(c, fd, 5u, 0ul, 1u, -T_EINVAL,
+               "T52: UNREGISTER_EVENTFD nr!=0 -> -EINVAL");
+    t52_reg_ck(c, fd, 5u, 0ul, 0u, -T52_ENXIO,
+               "T52: UNREGISTER_EVENTFD 未注册 -> -ENXIO");
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    {
+        int efd;
+
+        (void)call(c, T_NR_EVENTFD2, 0UL, (unsigned long)T_EFD_NONBLOCK,
+                   0UL, 0UL);
+        ck(c->ret_written && ((int32)c->ret >= 3), "T52: eventfd2 -> fd");
+        efd = (int)(int32)c->ret;
+        (void)call(c, T_NR_READ, (unsigned long)efd, u_ptr(T52_EFD_OFF),
+                   8UL, 0UL);
+        ck_ret(c, -T_EAGAIN, "T52: eventfd 初始空读 -> -EAGAIN");
+        u_put32(T52_EFD_OFF, (uint32)efd);
+        t52_reg_ck(c, fd, 4u, u_ptr(T52_EFD_OFF), 1u, 0,
+                   "T52: REGISTER_EVENTFD -> 0");
+        t52_reg_ck(c, fd, 4u, u_ptr(T52_EFD_OFF), 1u, -T_EBUSY,
+                   "T52: REGISTER_EVENTFD 重复 -> -EBUSY");
+        ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                       T19_OP_NOP, 0, 0ull, 0ull, 0u,
+                                       0x501ull, 0u, 0u, 0u),
+             0u, "T52: 注册 eventfd 后 NOP -> 0");
+        (void)call(c, T_NR_READ, (unsigned long)efd, u_ptr(T52_EFD_OFF),
+                   8UL, 0UL);
+        ck_ret(c, 8, "T52: 通知后 eventfd 读出 8 字节");
+        ck_u((unsigned long)u_get64(T52_EFD_OFF), 1UL,
+             "T52: eventfd 计数=1");
+        ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                       T19_OP_NOP, 0, 0ull, 0ull, 0u,
+                                       0x502ull, 0u, 0u, 0u),
+             0u, "T52: 第二条 NOP -> 0");
+        (void)call(c, T_NR_READ, (unsigned long)efd, u_ptr(T52_EFD_OFF),
+                   8UL, 0UL);
+        ck_ret(c, 8, "T52: 第二条通知 eventfd 可读");
+        ck_u((unsigned long)u_get64(T52_EFD_OFF), 1UL,
+             "T52: 再次通知计数=1");
+        t52_reg_ck(c, fd, 5u, 0ul, 0u, 0,
+                   "T52: UNREGISTER_EVENTFD -> 0");
+        t52_reg_ck(c, fd, 5u, 0ul, 0u, -T52_ENXIO,
+                   "T52: 注销后再注销 -> -ENXIO");
+        ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                       T19_OP_NOP, 0, 0ull, 0ull, 0u,
+                                       0x503ull, 0u, 0u, 0u),
+             0u, "T52: 注销后 NOP -> 0");
+        (void)call(c, T_NR_READ, (unsigned long)efd, u_ptr(T52_EFD_OFF),
+                   8UL, 0UL);
+        ck_ret(c, -T_EAGAIN,
+               "T52: 注销后完成不再通知（空读 -EAGAIN）");
+    }
+#else
+    u_put32(T52_EFD_OFF, (uint32)mfd);
+    t52_reg_ck(c, fd, 4u, u_ptr(T52_EFD_OFF), 1u, -T_EINVAL,
+               "T52: 非 SELECT 档 REGISTER_EVENTFD -> -EINVAL");
+#endif
+
+    /* ============ D. REGISTER_PROBE 与 SQE flags ============ */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t52_reg_ck(c, fd, 8u, 0ul, 0u, -T_EINVAL,
+               "T52: REGISTER_PROBE arg=NULL -> -EINVAL");
+    memset(&g_user[T52_PROBE_OFF], 0, 1024u);
+    t52_reg_ck(c, fd, 8u, u_ptr(T52_PROBE_OFF), 0u, 0,
+               "T52: REGISTER_PROBE nr=0 -> 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 0u], 62u,
+         "T52: probe last_op=62");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 1u], 0u,
+         "T52: probe nr=0 ops_len=0");
+    memset(&g_user[T52_PROBE_OFF], 0, 1024u);
+    t52_reg_ck(c, fd, 8u, u_ptr(T52_PROBE_OFF), 4u, 0,
+               "T52: REGISTER_PROBE nr=4 -> 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 1u], 4u,
+         "T52: probe nr=4 ops_len=4");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + 0u], 0u,
+         "T52: probe 项 0 opcode=0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + 2u], 1u,
+         "T52: probe 项 0 supported=1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + 8u + 2u], 1u,
+         "T52: probe 项 1 supported=1");
+    memset(&g_user[T52_PROBE_OFF], 0, 1024u);
+    t52_reg_ck(c, fd, 8u, u_ptr(T52_PROBE_OFF), 64u, 0,
+               "T52: REGISTER_PROBE nr=64 -> 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 1u], 63u,
+         "T52: probe nr=64 ops_len=63");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
+         "T52: probe op6(POLL_ADD) supported=0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (22u * 8u) + 2u], 1u,
+         "T52: probe op22(READ) supported=1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (62u * 8u) + 2u], 0u,
+         "T52: probe op62 supported=0");
+    t52_reg_ck(c, fd, 8u, u_ptr((uint32)U_SIZE - 24u), 4u, -T_EFAULT,
+               "T52: REGISTER_PROBE 回写越窗 -> -EFAULT");
+
+    ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                   T19_OP_NOP, 0, 0ull, 0ull, 0u,
+                                   0x601ull, 0u, 0x80u, 0u),
+         (unsigned long)(-T_EINVAL),
+         "T52: SQE flags=0x80 -> -EINVAL");
+    ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                   T19_OP_NOP, 99, 0ull, 0ull, 0u,
+                                   0x602ull, 0u, 1u, 0u),
+         0u, "T52: NOP + IOSQE_FIXED_FILE 任意 fd -> 0");
+    ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
+                                   T52_OP_POLL_ADD, 0, 0ull, 0ull, 0u,
+                                   0x603ull, 0u, 1u, 0u),
+         (unsigned long)(-T_EINVAL),
+         "T52: 未支持 opcode + fixed flag -> -EINVAL");
+
+    /* ============ E. 槽归零/关闭 uring fd：引用归还（不泄漏） ============ */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    mfd = t52_new_memfd(c, "t52c1");
+    t52_iov(T52_IOV_OFF, 0u, b0, 64u);
+    t52_reg_ck(c, fd, 0u, u_ptr(T52_IOV_OFF), 1u, 0,
+               "T52: 清理用例注册缓冲区 -> 0");
+    u_put32(T52_FDS_OFF + 0u, (uint32)mfd);
+    t52_reg_ck(c, fd, 2u, u_ptr(T52_FDS_OFF), 1u, 0,
+               "T52: 清理用例注册固定文件 -> 0");
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    {
+        int efd;
+
+        (void)call(c, T_NR_EVENTFD2, 0UL, 0UL, 0UL, 0UL);
+        ck(c->ret_written && ((int32)c->ret >= 3),
+           "T52: 清理用例 eventfd2 -> fd");
+        efd = (int)(int32)c->ret;
+        u_put32(T52_EFD_OFF, (uint32)efd);
+        t52_reg_ck(c, fd, 4u, u_ptr(T52_EFD_OFF), 1u, 0,
+                   "T52: 清理用例注册 eventfd -> 0");
+    }
+#endif
+    (void)call(c, T_NR_CLOSE, (unsigned long)mfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T52: 关原始 memfd（固定槽仍持引用）-> 0");
+    mfd2 = t52_new_memfd(c, "t52c2");
+    ck(mfd2 >= 3, "T52: 第二格 memfd 可建");
+    u_put_str(T19_NAME_OFF, "t52c3");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T19_NAME_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "T52: 两格 memfd 都被占 -> -ENFILE");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T52: 关 uring fd -> 0");
+    mfd = t52_new_memfd(c, "t52c4");
+    ck(mfd >= 3, "T52: 关 uring 后固定引用归还、memfd 槽可复用");
+    u_put_str(T19_NAME_OFF, "t52c5");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T19_NAME_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "T52: 归还后再占满 -> -ENFILE");
+}
+
+#endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
+
+#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
 /* ================================================== T29：landlock(444/445/446)
  * 受限真实现：只拦 lx_open_core 的文件 open 入口、只认 READ_FILE/WRITE_FILE 两位、
  * 只认 PATH_BENEATH 规则、ABI 版本=1。判据见
@@ -38432,6 +39019,7 @@ int main(void)
     t_t17(&c);
     t_t18(&c);
     t_t19(&c);
+    t_t52(&c);
     t_t27(&c);
     t_t28(&c);
     t_t29(&c);
