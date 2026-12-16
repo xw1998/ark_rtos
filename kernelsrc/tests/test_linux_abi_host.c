@@ -29099,19 +29099,23 @@ static void t_t54(t_ctx *c)
          "T54 E: probe op21(STATX) supported=1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (24u * 8u) + 2u], 1u,
          "T54 E: probe op24(FADVISE) supported=1");
-    for(i = 0u; i < 24u; i++)
+    for(i = 0u; i < 64u; i++)
     {
         uint32 keep = 0u;
 
         if((i == 0u) || (i == 1u) || (i == 2u) || (i == 3u) ||
            (i == 4u) || (i == 5u) || (i == 8u) || (i == 17u) ||
-           (i == 18u) || (i == 19u) || (i == 21u) || (i == 22u) ||
-           (i == 23u))
+           (i == 18u) || (i == 19u) || (i == 20u) || (i == 21u) ||
+           (i == 22u) || (i == 23u) || (i == 24u) || (i == 25u) ||
+           (i == 28u) || (i == 30u) || (i == 33u) || (i == 34u) ||
+           (i == 35u) || (i == 36u) || (i == 37u) || (i == 38u) ||
+           (i == 39u) || (i == 41u) || (i == 42u) || (i == 43u) ||
+           (i == 44u) || (i == 54u) || (i == 55u))
         {
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T54 E: probe 既有 opcode 支持位不变");
+             (unsigned long)keep, "T54 E: probe 支持位 31 个为 1、其余为 0");
     }
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
          "T54 E: probe op6(POLL_ADD) 仍为 0");
@@ -29119,6 +29123,12 @@ static void t_t54(t_ctx *c)
          "T54 E: probe op11(TIMEOUT) 仍为 0");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (25u * 8u) + 2u], 1u,
          "T54 E: probe op25(MADVISE) T55 起为 1（旧断言订正）");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (20u * 8u) + 2u], 1u,
+         "T54 E: probe op20(FILES_UPDATE) T59 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (54u * 8u) + 2u], 1u,
+         "T54 E: probe op54(FIXED_FD_INSTALL) T59 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (55u * 8u) + 2u], 1u,
+         "T54 E: probe op55(FTRUNCATE) T59 起为 1");
 }
 
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
@@ -29842,23 +29852,28 @@ static void t_t55(t_ctx *c)
 
         if((i == 0u) || (i == 1u) || (i == 2u) || (i == 3u) ||
            (i == 4u) || (i == 5u) || (i == 8u) || (i == 17u) ||
-           (i == 18u) || (i == 19u) || (i == 21u) || (i == 22u) ||
-           (i == 23u) || (i == 24u) || (i == 25u) || (i == 28u) ||
-           (i == 30u) || (i == 33u) || (i == 34u) || (i == 35u) ||
-           (i == 36u) || (i == 37u) || (i == 38u) || (i == 39u) ||
-           (i == 41u) || (i == 42u) || (i == 43u) || (i == 44u))
+           (i == 18u) || (i == 19u) || (i == 20u) || (i == 21u) ||
+           (i == 22u) || (i == 23u) || (i == 24u) || (i == 25u) ||
+           (i == 28u) || (i == 30u) || (i == 33u) || (i == 34u) ||
+           (i == 35u) || (i == 36u) || (i == 37u) || (i == 38u) ||
+           (i == 39u) || (i == 41u) || (i == 42u) || (i == 43u) ||
+           (i == 44u) || (i == 54u) || (i == 55u))
         {
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T55 H: probe 支持位 28 个为 1、其余为 0");
+             (unsigned long)keep, "T55 H: probe 支持位 31 个为 1、其余为 0");
     }
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
          "T55 H: probe op6(POLL_ADD) 仍为 0");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (11u * 8u) + 2u], 0u,
          "T55 H: probe op11(TIMEOUT) 仍为 0");
-    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (20u * 8u) + 2u], 0u,
-         "T55 H: probe op20 仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (20u * 8u) + 2u], 1u,
+         "T55 H: probe op20(FILES_UPDATE) T59 起为 1（旧断言订正）");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (54u * 8u) + 2u], 1u,
+         "T55 H: probe op54(FIXED_FD_INSTALL) T59 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (55u * 8u) + 2u], 1u,
+         "T55 H: probe op55(FTRUNCATE) T59 起为 1");
 
     fresh(c);
 }
@@ -30322,8 +30337,8 @@ static void t_t56(t_ctx *c)
          "T56 G: probe op6(POLL_ADD) 仍为 0");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (11u * 8u) + 2u], 0u,
          "T56 G: probe op11(TIMEOUT) 仍为 0");
-    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (20u * 8u) + 2u], 0u,
-         "T56 G: probe op20 仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (20u * 8u) + 2u], 1u,
+         "T56 G: probe op20(FILES_UPDATE) supported=1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (40u * 8u) + 2u], 0u,
          "T56 G: probe op40 仍为 0");
 
@@ -30674,16 +30689,17 @@ static void t_t57(t_ctx *c)
 
         if((i == 0u) || (i == 1u) || (i == 2u) || (i == 3u) ||
            (i == 4u) || (i == 5u) || (i == 8u) || (i == 17u) ||
-           (i == 18u) || (i == 19u) || (i == 21u) || (i == 22u) ||
-           (i == 23u) || (i == 24u) || (i == 25u) || (i == 28u) ||
-           (i == 30u) || (i == 33u) || (i == 34u) || (i == 35u) ||
-           (i == 36u) || (i == 37u) || (i == 38u) || (i == 39u) ||
-           (i == 41u) || (i == 42u) || (i == 43u) || (i == 44u))
+           (i == 18u) || (i == 19u) || (i == 20u) || (i == 21u) ||
+           (i == 22u) || (i == 23u) || (i == 24u) || (i == 25u) ||
+           (i == 28u) || (i == 30u) || (i == 33u) || (i == 34u) ||
+           (i == 35u) || (i == 36u) || (i == 37u) || (i == 38u) ||
+           (i == 39u) || (i == 41u) || (i == 42u) || (i == 43u) ||
+           (i == 44u) || (i == 54u) || (i == 55u))
         {
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T57 H: probe 支持位 28 个为 1、其余为 0");
+             (unsigned long)keep, "T57 H: probe 支持位 31 个为 1、其余为 0");
     }
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
          "T57 H: probe op6(POLL_ADD) 仍为 0");
@@ -30693,6 +30709,12 @@ static void t_t57(t_ctx *c)
          "T57 H: probe op30(SPLICE) T58 起为 1（旧断言订正）");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (33u * 8u) + 2u], 1u,
          "T57 H: probe op33(TEE) T58 起为 1（旧断言订正）");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (20u * 8u) + 2u], 1u,
+         "T57 H: probe op20(FILES_UPDATE) T59 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (54u * 8u) + 2u], 1u,
+         "T57 H: probe op54(FIXED_FD_INSTALL) T59 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (55u * 8u) + 2u], 1u,
+         "T57 H: probe op55(FTRUNCATE) T59 起为 1");
 
     fresh(c);
 }
@@ -31341,25 +31363,862 @@ static void t_t58(t_ctx *c)
 
         if((i == 0u) || (i == 1u) || (i == 2u) || (i == 3u) ||
            (i == 4u) || (i == 5u) || (i == 8u) || (i == 17u) ||
-           (i == 18u) || (i == 19u) || (i == 21u) || (i == 22u) ||
-           (i == 23u) || (i == 24u) || (i == 25u) || (i == 28u) ||
-           (i == 30u) || (i == 33u) || (i == 34u) || (i == 35u) ||
-           (i == 36u) || (i == 37u) || (i == 38u) || (i == 39u) ||
-           (i == 41u) || (i == 42u) || (i == 43u) || (i == 44u))
+           (i == 18u) || (i == 19u) || (i == 20u) || (i == 21u) ||
+           (i == 22u) || (i == 23u) || (i == 24u) || (i == 25u) ||
+           (i == 28u) || (i == 30u) || (i == 33u) || (i == 34u) ||
+           (i == 35u) || (i == 36u) || (i == 37u) || (i == 38u) ||
+           (i == 39u) || (i == 41u) || (i == 42u) || (i == 43u) ||
+           (i == 44u) || (i == 54u) || (i == 55u))
         {
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T58 J: probe 支持位 28 个为 1、其余为 0");
+             (unsigned long)keep, "T58 J: probe 支持位 31 个为 1、其余为 0");
     }
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
          "T58 J: probe op6(POLL_ADD) 仍为 0");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (11u * 8u) + 2u], 0u,
          "T58 J: probe op11(TIMEOUT) 仍为 0");
-    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (20u * 8u) + 2u], 0u,
-         "T58 J: probe op20 仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (20u * 8u) + 2u], 1u,
+         "T58 J: probe op20(FILES_UPDATE) T59 起为 1（旧断言订正）");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (54u * 8u) + 2u], 1u,
+         "T58 J: probe op54(FIXED_FD_INSTALL) T59 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (55u * 8u) + 2u], 1u,
+         "T58 J: probe op55(FTRUNCATE) T59 起为 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (40u * 8u) + 2u], 0u,
          "T58 J: probe op40 仍为 0");
+
+    fresh(c);
+}
+
+#endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
+
+#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+/* ============================================ T59：io_uring 同步 opcode 扩展
+ * FILES_UPDATE(20) / FIXED_FD_INSTALL(54) / FTRUNCATE(55)。判据见
+ * docs/Linux二进制100%兼容-T59-io_uring同步opcode-FILES_UPDATE-FIXED_FD_INSTALL-FTRUNCATE-选型与判据.md §2。 */
+#define T59_OP_FILES_UPDATE     (20u)
+#define T59_OP_FIXED_FD_INSTALL (54u)
+#define T59_OP_FTRUNCATE        (55u)
+#define T59_FIXED_FILE          (0x1u)
+#define T59_INDEX_ALLOC         (0xFFFFFFFFu)
+#define T59_NO_CLOEXEC          (0x1u)
+#define T59_PATH_OFF            (0x3A0000u)
+#define T59_DIR_OFF             (0x3A1000u)
+#define T59_FDS_OFF             (0x3A2000u)
+#define T59_BUF_OFF             (0x3A3000u)
+
+static uint32 t59_one_ex(t_ctx *c, int fd, unsigned long sq_va,
+                         unsigned long cq_va, unsigned long sqe_va,
+                         uint8 opcode, int32 f, unsigned long long off,
+                         unsigned long long addr, uint32 len, uint32 f28,
+                         uint8 flags, uint16 bindex, uint32 findex,
+                         uint32 ioprio, unsigned long long addr3,
+                         unsigned long long ud, unsigned long long *p_ud)
+{
+    uint32 pos  = t19_sq_head(sq_va);
+    uint32 ct   = t19_cq_drain(cq_va);
+    uint32 base = T19_GI(sqe_va);
+
+    t52_sqe_ex(sqe_va, 0u, opcode, f, off, addr, len, ud, flags, bindex);
+    g_user[base + 2u] = (uint8)(ioprio & 0xFFu);
+    g_user[base + 3u] = (uint8)((ioprio >> 8) & 0xFFu);
+    u_put32(base + 28u, f28);
+    u_put32(base + 44u, findex);
+    u_put64(base + 48u, addr3);
+    t19_sq_arr(sq_va, 7u, pos, 0u);
+    t19_sq_tail(sq_va, pos + 1u);
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)fd, 1UL, 0UL, 0UL, 0UL);
+    if(p_ud != 0)
+    {
+        *p_ud = t19_cqe_ud(cq_va, ct & 15u);
+    }
+    return t19_cqe_res(cq_va, ct & 15u);
+}
+
+static int t59_mem(t_ctx *c, const char *name, const char *data, uint32 len)
+{
+    int mfd = t52_new_memfd(c, name);
+
+    if(len > 0u)
+    {
+        memcpy(&g_user[T59_BUF_OFF], data, len);
+        (void)call(c, T_NR_WRITE, (unsigned long)mfd, u_ptr(T59_BUF_OFF),
+                   (unsigned long)len, 0UL);
+        ck_ret(c, (int32)len, "T59: memfd 写内容");
+        (void)call(c, T_NR_LSEEK, (unsigned long)mfd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T59: memfd lseek 0");
+    }
+    return mfd;
+}
+
+static uint32 t59_read_fixed(t_ctx *c, int ring, unsigned long sq_va,
+                             unsigned long cq_va, unsigned long sqe_va,
+                             int32 slot, int orig_fd, uint32 len)
+{
+    if(orig_fd >= 0)
+    {
+        (void)call(c, T_NR_LSEEK, (unsigned long)orig_fd, 0UL, 0UL, 0UL);
+    }
+    memset(&g_user[T59_BUF_OFF], 0, 64u);
+    /* off=-1：走共享 OFD 的当前游标（off=0 是显式 pread 偏移 0，不推进也不看游标）。 */
+    return t52_one_ex(c, ring, sq_va, cq_va, sqe_va, T19_OP_READ, slot,
+                      0xFFFFFFFFFFFFFFFFull, u_ptr(T59_BUF_OFF), len,
+                      0x59AAull, 0u, T59_FIXED_FILE, 0u);
+}
+
+static void t_t59(t_ctx *c)
+{
+    unsigned long sq_va;
+    unsigned long cq_va;
+    unsigned long sqe_va;
+    unsigned long long ud;
+    uint32 r;
+    uint32 i;
+    int fd;
+    int mfd;
+    int mfd2;
+    int ffd;
+    int dfd;
+    int ma;
+    int mb;
+    int mc;
+    int md;
+    int me;
+    int32 pfds[2];
+    int32 nfd;
+    int32 nfd2;
+    int32 nfd3;
+    int32 nfd4;
+
+    /* ================= A. FTRUNCATE(55) 成功面 ================= */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    mfd = t59_mem(c, "t59m1", "0123456789", 10u);
+    ud = 0ull;
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FTRUNCATE, mfd,
+                   5ull, 0ull, 0u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x5901ull, &ud);
+    ck_u((unsigned long)r, 0u,
+         "T59 A: FTRUNCATE memfd off=5 len=0 addr=0 -> 0（长度取 off）");
+    ck(ud == 0x5901ull, "T59 A: FTRUNCATE CQE.user_data 回显");
+    (void)call(c, T_NR_LSEEK, (unsigned long)mfd, 0UL, 0UL, 0UL);
+    memset(&g_user[T59_BUF_OFF], 0xAA, 10u);
+    (void)call(c, T_NR_READ, (unsigned long)mfd, u_ptr(T59_BUF_OFF), 10UL, 0UL);
+    ck_ret(c, 5, "T59 A: 截断到 5 后读 10 只回 5");
+    ck(memcmp(&g_user[T59_BUF_OFF], "01234", 5u) == 0,
+       "T59 A: 前 5 字节内容不变");
+    ck_u((unsigned long)g_user[T59_BUF_OFF + 5u], 0xAAu,
+         "T59 A: 第 5 字节起 EOF 未写入");
+
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FTRUNCATE, mfd,
+                   20ull, 0ull, 0u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x5902ull, &ud);
+    ck_u((unsigned long)r, 0u, "T59 A: FTRUNCATE memfd off=20 增长 -> 0");
+    (void)call(c, T_NR_LSEEK, (unsigned long)mfd, 0UL, 0UL, 0UL);
+    memset(&g_user[T59_BUF_OFF], 0xAA, 20u);
+    (void)call(c, T_NR_READ, (unsigned long)mfd, u_ptr(T59_BUF_OFF), 20UL, 0UL);
+    ck_ret(c, 20, "T59 A: 增长到 20 后读到 20 字节");
+    ck(memcmp(&g_user[T59_BUF_OFF], "01234", 5u) == 0,
+       "T59 A: 增长后前 5 字节不变");
+    for(i = 5u; i < 20u; i++)
+    {
+        ck_u((unsigned long)g_user[T59_BUF_OFF + i], 0u,
+             "T59 A: 增长段 5..19 清零");
+    }
+
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FTRUNCATE, mfd,
+                   0ull, 0ull, 0u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x5903ull, &ud);
+    ck_u((unsigned long)r, 0u, "T59 A: FTRUNCATE memfd off=0 -> 0");
+    (void)call(c, T_NR_LSEEK, (unsigned long)mfd, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_READ, (unsigned long)mfd, u_ptr(T59_BUF_OFF), 1UL, 0UL);
+    ck_ret(c, 0, "T59 A: 截断到 0 后读 1 字节 EOF");
+
+    /* 固定槽：注册 memfd 槽 0，IOSQE_FIXED_FILE fd=0 off=4 -> 0 */
+    mfd2 = t59_mem(c, "t59m2", "ABCDEFGH", 8u);
+    u_put32(T52_FDS_OFF, (uint32)mfd2);
+    t52_reg_ck(c, fd, 2u, u_ptr(T52_FDS_OFF), 1u, 0,
+               "T59 A: REGISTER_FILES memfd 槽 0 -> 0");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FTRUNCATE, 0,
+                   4ull, 0ull, 0u, 0u, T59_FIXED_FILE, 0u, 0u, 0u,
+                   0ull, 0x5904ull, &ud);
+    ck_u((unsigned long)r, 0u, "T59 A: FTRUNCATE 固定槽 0 off=4 -> 0");
+    (void)call(c, T_NR_LSEEK, (unsigned long)mfd2, 0UL, 0UL, 0UL);
+    memset(&g_user[T59_BUF_OFF], 0xAA, 10u);
+    (void)call(c, T_NR_READ, (unsigned long)mfd2, u_ptr(T59_BUF_OFF), 10UL, 0UL);
+    ck_ret(c, 4, "T59 A: 固定槽截断后同一 memfd 普通 fd 读到 4 字节");
+    ck(memcmp(&g_user[T59_BUF_OFF], "ABCD", 4u) == 0,
+       "T59 A: 固定槽截断后内容 ABCD");
+
+    /* 常规文件只读 fd -> -EINVAL；FILEMAP 档可写成功 */
+    g_stat_rc = 0;
+    g_stat_size = 64u;
+    g_stat_mode = 0u;
+    g_vfs_rc = 0;
+    u_put_str(T59_PATH_OFF, "/t59.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T59_PATH_OFF), 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T59 A: open 常规文件只读 -> fd");
+    ffd = (int)(int32)c->ret;
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FTRUNCATE, ffd,
+                   3ull, 0ull, 0u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x5905ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 A: FTRUNCATE 只读常规文件 -> -EINVAL");
+#if defined(ARKRTOS_USE_PAGING_FILEMAP) && (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    g_vfs_last = 0;
+    g_vfs_trunc_len = 0u;
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T59_PATH_OFF), (unsigned long)T_O_RDWR, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3),
+       "T59 A: FILEMAP 档 open O_RDWR -> fd");
+    ffd = (int)(int32)c->ret;
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FTRUNCATE, ffd,
+                   3ull, 0ull, 0u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x5906ull, &ud);
+    ck_u((unsigned long)r, 0u,
+         "T59 A: FTRUNCATE 可写常规文件 off=3 -> 0");
+    ck_u((unsigned long)g_vfs_last, (unsigned long)'t',
+         "T59 A: FTRUNCATE 常规文件调到 VFS 截断");
+    ck_u((unsigned long)g_vfs_trunc_len, 3u,
+         "T59 A: VFS 截断长度=3");
+    (void)call(c, T_NR_CLOSE, (unsigned long)ffd, 0UL, 0UL, 0UL);
+#else
+    (void)call(c, T_NR_CLOSE, (unsigned long)ffd, 0UL, 0UL, 0UL);
+#endif
+
+    /* ================= B. FTRUNCATE 闸门/判序面 ================= */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    mfd = t59_mem(c, "t59b1", "0123456789", 10u);
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FTRUNCATE, mfd,
+                   5ull, 0ull, 0u, 0u, 0u, 0u, 0u, 1u, 0ull,
+                   0x5911ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 B: FTRUNCATE ioprio=1 -> -EINVAL");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FTRUNCATE, mfd,
+                   0ull, 0ull, 5u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x5912ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 B: FTRUNCATE len=5 off=0 -> -EINVAL（长度取 off 非 len）");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FTRUNCATE, mfd,
+                   0ull, 1ull, 0u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x5913ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 B: FTRUNCATE addr=1 -> -EINVAL");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FTRUNCATE, mfd,
+                   0ull, 0ull, 0u, 1u, 0u, 0u, 0u, 0u, 0ull,
+                   0x5914ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 B: FTRUNCATE rw_flags(f28)=1 -> -EINVAL");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FTRUNCATE, mfd,
+                   0ull, 0ull, 0u, 0u, 0u, 1u, 0u, 0u, 0ull,
+                   0x5915ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 B: FTRUNCATE buf_index=1 -> -EINVAL");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FTRUNCATE, mfd,
+                   0ull, 0ull, 0u, 0u, 0u, 0u, 1u, 0u, 0ull,
+                   0x5916ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 B: FTRUNCATE splice_fd_in=1 -> -EINVAL");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FTRUNCATE, mfd,
+                   0ull, 0ull, 0u, 0u, 0u, 0u, 0u, 0u, 1ull,
+                   0x5917ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 B: FTRUNCATE addr3=1 -> -EINVAL");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FTRUNCATE, 999,
+                   0ull, 0ull, 0u, 1u, 0u, 0u, 0u, 0u, 0ull,
+                   0x5918ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 B: FTRUNCATE 坏 fd + rw_flags=1 -> -EINVAL（prep 先于 fd）");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FTRUNCATE, 999,
+                   0ull, 0ull, 1u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x5919ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 B: FTRUNCATE 坏 fd + len=1 -> -EINVAL（prep 先于 fd）");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FTRUNCATE, 999,
+                   0ull, 0ull, 0u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x591Aull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T59 B: FTRUNCATE 坏 fd -> -EBADF");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FTRUNCATE, 999,
+                   0xFFFFFFFFFFFFFFFFull, 0ull, 0u, 0u, 0u, 0u, 0u, 0u,
+                   0ull, 0x591Bull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T59 B: FTRUNCATE 坏 fd + off=-1 -> -EBADF（fd 先于 off 符号）");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FTRUNCATE, mfd,
+                   0xFFFFFFFFFFFFFFFFull, 0ull, 0u, 0u, 0u, 0u, 0u, 0u,
+                   0ull, 0x591Cull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 B: FTRUNCATE off=-1 -> -EINVAL");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FTRUNCATE, mfd,
+                   0x8000000000000000ull, 0ull, 0u, 0u, 0u, 0u, 0u, 0u,
+                   0ull, 0x591Dull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 B: FTRUNCATE off=LLONG_MIN -> -EINVAL");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FTRUNCATE, mfd,
+                   0x100000000ull, 0ull, 0u, 0u, 0u, 0u, 0u, 0u,
+                   0ull, 0x591Eull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 B: FTRUNCATE off=4G -> -EINVAL（边界 2）");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FTRUNCATE, 0,
+                   0ull, 0ull, 0u, 0u, T59_FIXED_FILE, 0u, 0u, 0u,
+                   0ull, 0x591Full, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T59 B: FTRUNCATE 未注册固定槽 0 -> -EBADF");
+
+    /* 管道读/写端 -> -EINVAL */
+    (void)call(c, T_NR_PIPE2, u_ptr(T59_FDS_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T59 B: pipe2 -> 0");
+    u_get(T59_FDS_OFF, pfds, 8u);
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FTRUNCATE, pfds[0],
+                   0ull, 0ull, 0u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x5920ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 B: FTRUNCATE 管道读端 -> -EINVAL");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FTRUNCATE, pfds[1],
+                   0ull, 0ull, 0u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x5921ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 B: FTRUNCATE 管道写端 -> -EINVAL");
+
+    /* 目录：io_uring 层 -EINVAL；syscall 版保持 -EISDIR */
+    g_stat_mode = ARKRTOS_VFS_S_IFDIR;
+    u_put_str(T59_DIR_OFF, "/t59dir");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T59_DIR_OFF), 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T59 B: open 目录 -> fd");
+    dfd = (int)(int32)c->ret;
+    g_stat_mode = 0u;
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FTRUNCATE, dfd,
+                   0ull, 0ull, 0u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x5922ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 B: FTRUNCATE 目录 io_uring 层 -> -EINVAL");
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)dfd, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EISDIR,
+           "T59 B: syscall ftruncate 目录仍为 -EISDIR（判据 13）");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FTRUNCATE, mfd,
+                   0ull, 0ull, 0u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x5923ull, &ud);
+    ck_u((unsigned long)r, 0u, "T59 B: FTRUNCATE off=0 成功（符号检查不误杀 0）");
+
+    /* ================= C. FILES_UPDATE(20) 偏移路径成功面 =================
+     * LX_MEMFD_MAX=2：两个 memfd（ma/mb）轮流当“新 fd”，第三槽用普通文件占位。 */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    ma = t59_mem(c, "t59a", "AAAAA", 5u);
+    mb = t59_mem(c, "t59b", "BBBBB", 5u);
+    g_stat_rc = 0;
+    g_stat_size = 64u;
+    g_stat_mode = 0u;
+    g_vfs_rc = 0;
+    u_put_str(T59_PATH_OFF, "/t59c.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T59_PATH_OFF), 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T59 C: open 常规文件 -> fd");
+    ffd = (int)(int32)c->ret;
+    u_put32(T52_FDS_OFF + 0u, (uint32)ma);
+    u_put32(T52_FDS_OFF + 4u, (uint32)mb);
+    u_put32(T52_FDS_OFF + 8u, (uint32)ffd);
+    t52_reg_ck(c, fd, 2u, u_ptr(T52_FDS_OFF), 3u, 0,
+               "T59 C: REGISTER_FILES 3 槽 -> 0");
+    u_put32(T59_FDS_OFF, (uint32)mb);
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   0ull, u_ptr(T59_FDS_OFF), 1u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x59C1ull, &ud);
+    ck_u((unsigned long)r, 1u, "T59 C: FILES_UPDATE off=0 len=1 -> 1");
+    ck(ud == 0x59C1ull, "T59 C: FILES_UPDATE CQE.user_data 回显");
+    r = t59_read_fixed(c, fd, sq_va, cq_va, sqe_va, 0, mb, 5u);
+    ck_u((unsigned long)r, 5u, "T59 C: 槽 0 固定读 -> 5");
+    ck(memcmp(&g_user[T59_BUF_OFF], "BBBBB", 5u) == 0,
+       "T59 C: 槽 0 固定读内容=BBBBB（原槽 0 是 AAAAA）");
+    u_put32(T59_FDS_OFF + 0u, (uint32)ma);
+    u_put32(T59_FDS_OFF + 4u, 0xFFFFFFFFu);
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   1ull, u_ptr(T59_FDS_OFF), 2u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x59C2ull, &ud);
+    ck_u((unsigned long)r, 2u,
+         "T59 C: FILES_UPDATE off=1 len=2 [fd,-1] -> 2");
+    ck(ud == 0x59C2ull, "T59 C: FILES_UPDATE 第二条 user_data 回显");
+    r = t59_read_fixed(c, fd, sq_va, cq_va, sqe_va, 1, ma, 5u);
+    ck_u((unsigned long)r, 5u, "T59 C: 槽 1 固定读 -> 5");
+    ck(memcmp(&g_user[T59_BUF_OFF], "AAAAA", 5u) == 0,
+       "T59 C: 槽 1 固定读内容=AAAAA（原槽 1 是 BBBBB）");
+    r = t59_read_fixed(c, fd, sq_va, cq_va, sqe_va, 2, -1, 5u);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T59 C: 清掉的槽 2 固定读 -> -EBADF");
+    (void)call(c, T_NR_CLOSE, (unsigned long)ffd, 0UL, 0UL, 0UL);
+
+    /* ================= D. FILES_UPDATE 错误/判序面 ================= */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    ma = t59_mem(c, "t59dA", "AAAAA", 5u);
+    mb = t59_mem(c, "t59dB", "BBBBB", 5u);
+    g_stat_rc = 0;
+    g_stat_size = 64u;
+    g_stat_mode = 0u;
+    g_vfs_rc = 0;
+    u_put_str(T59_PATH_OFF, "/t59d.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T59_PATH_OFF), 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T59 D: open 常规文件 -> fd");
+    ffd = (int)(int32)c->ret;
+    u_put32(T52_FDS_OFF + 0u, (uint32)ma);
+    u_put32(T52_FDS_OFF + 4u, (uint32)mb);
+    u_put32(T52_FDS_OFF + 8u, (uint32)ffd);
+    t52_reg_ck(c, fd, 2u, u_ptr(T52_FDS_OFF), 3u, 0,
+               "T59 D: REGISTER_FILES 3 槽 -> 0");
+    u_put32(T59_FDS_OFF, (uint32)mb);
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   0ull, u_ptr(T59_FDS_OFF), 1u, 0u, 0u, 0u, 0u, 1u, 0ull,
+                   0x59D1ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 D: FILES_UPDATE ioprio=1 -> -EINVAL");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   0ull, u_ptr(T59_FDS_OFF), 1u, 0u, T59_FIXED_FILE, 0u,
+                   0u, 0u, 0ull, 0x59D2ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 D: FILES_UPDATE IOSQE_FIXED_FILE -> -EINVAL");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   0ull, u_ptr(T59_FDS_OFF), 1u, 1u, 0u, 0u, 0u, 0u, 0ull,
+                   0x59D3ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 D: FILES_UPDATE rw_flags(f28)=1 -> -EINVAL");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   0ull, u_ptr(T59_FDS_OFF), 1u, 0u, 0u, 0u, 1u, 0u, 0ull,
+                   0x59D4ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 D: FILES_UPDATE splice_fd_in=1 -> -EINVAL");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   0ull, 0ul, 0u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x59D5ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 D: FILES_UPDATE len=0 addr=0 -> -EINVAL（不是 -EFAULT）");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   0xFFFFFFFEull, u_ptr(T59_FDS_OFF), 2u, 0u, 0u, 0u, 0u,
+                   0u, 0ull, 0x59D6ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EOVERFLOW),
+         "T59 D: FILES_UPDATE off=0xFFFFFFFE len=2 -> -EOVERFLOW");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   5ull, 0ull, 1u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x59D7ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 D: FILES_UPDATE off=5 len=1 addr=0 -> -EINVAL（范围先于 EFAULT）");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   2ull, 0ull, 2u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x59D8ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 D: FILES_UPDATE off=2 len=2 越界配 addr=0 -> -EINVAL");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   0ull, 0ull, 1u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x59D9ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T59 D: FILES_UPDATE 合法范围 addr=0 -> -EFAULT");
+    u_put32(T59_FDS_OFF, (uint32)mb);
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   0ull, u_ptr(T59_FDS_OFF), 1u, 0u, 0u, 0u, 0u, 0u, 1ull,
+                   0x59DAull, &ud);
+    ck_u((unsigned long)r, 1u,
+         "T59 D: FILES_UPDATE addr3=1 忽略 -> 1");
+    r = t59_read_fixed(c, fd, sq_va, cq_va, sqe_va, 0, mb, 5u);
+    ck_u((unsigned long)r, 5u, "T59 D: addr3=1 更新后槽 0 固定读 -> 5");
+    ck(memcmp(&g_user[T59_BUF_OFF], "BBBBB", 5u) == 0,
+       "T59 D: addr3=1 更新后槽 0 内容=BBBBB（原槽 0 是 AAAAA）");
+    u_put32(T59_FDS_OFF, 999u);
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   0ull, u_ptr(T59_FDS_OFF), 1u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x59DBull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T59 D: FILES_UPDATE 首条坏 fd -> -EBADF");
+    r = t59_read_fixed(c, fd, sq_va, cq_va, sqe_va, 0, -1, 5u);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T59 D: 首条坏 fd 后槽 0 被清 -> -EBADF");
+    u_put32(T59_FDS_OFF + 0u, (uint32)mb);
+    u_put32(T59_FDS_OFF + 4u, 999u);
+    u_put32(T59_FDS_OFF + 8u, 0xFFFFFFFFu);
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   0ull, u_ptr(T59_FDS_OFF), 3u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x59DCull, &ud);
+    ck_u((unsigned long)r, 1u,
+         "T59 D: FILES_UPDATE 中间坏 fd -> 返回已更新 1 条");
+    r = t59_read_fixed(c, fd, sq_va, cq_va, sqe_va, 0, mb, 5u);
+    ck_u((unsigned long)r, 5u, "T59 D: 中间坏 fd 后槽 0 已更新可读 -> 5");
+    ck(memcmp(&g_user[T59_BUF_OFF], "BBBBB", 5u) == 0,
+       "T59 D: 中间坏 fd 后槽 0 内容=BBBBB");
+    r = t59_read_fixed(c, fd, sq_va, cq_va, sqe_va, 1, -1, 5u);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T59 D: 中间坏槽 1 被清 -> -EBADF");
+    r = t59_read_fixed(c, fd, sq_va, cq_va, sqe_va, 2, -1, 5u);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T59 D: 坏槽之后槽 2 也清 -> -EBADF");
+    (void)call(c, T_NR_CLOSE, (unsigned long)ffd, 0UL, 0UL, 0UL);
+
+    /* 未注册固定表 */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    ma = t59_mem(c, "t59dU", "UUUUU", 5u);
+    u_put32(T59_FDS_OFF, (uint32)ma);
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   0ull, u_ptr(T59_FDS_OFF), 1u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x59DDull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T52_ENXIO),
+         "T59 D: FILES_UPDATE 未注册表 -> -ENXIO");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   0ull, 0ull, 1u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x59DEull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T52_ENXIO),
+         "T59 D: FILES_UPDATE 未注册表 addr=0 -> -ENXIO（不是 -EFAULT）");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   0xFFFFFFFFull, u_ptr(T59_FDS_OFF), 1u, 0u, 0u, 0u, 0u, 0u,
+                   0ull, 0x59DFull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T52_ENXIO),
+         "T59 D: FILES_UPDATE INDEX_ALLOC 未注册表 -> -ENXIO");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   0xFFFFFFFFull, 0ull, 1u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x59E0ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T52_ENXIO),
+         "T59 D: FILES_UPDATE 未注册表 INDEX_ALLOC addr=0 -> -ENXIO");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   0xFFFFFFFFull, 0ull, 0u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x59E1ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 D: FILES_UPDATE INDEX_ALLOC len=0 -> -EINVAL");
+
+    /* ================= E. FILES_UPDATE 索引分配面 =================
+     * LX_MEMFD_MAX=2：清槽+关旧 fd 释放 memfd 槽后再建下一个内容；
+     * 最终 md("DDDDD")/me("EEEEE") 两个 memfd 并存。 */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    ma = t59_mem(c, "t59eA", "AAAAA", 5u);
+    mb = t59_mem(c, "t59eB", "BBBBB", 5u);
+    g_stat_rc = 0;
+    g_stat_size = 64u;
+    g_stat_mode = 0u;
+    g_vfs_rc = 0;
+    u_put_str(T59_PATH_OFF, "/t59e.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T59_PATH_OFF), 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T59 E: open 常规文件 -> fd");
+    ffd = (int)(int32)c->ret;
+    u_put32(T52_FDS_OFF + 0u, (uint32)ma);
+    u_put32(T52_FDS_OFF + 4u, (uint32)mb);
+    t52_reg_ck(c, fd, 2u, u_ptr(T52_FDS_OFF), 2u, 0,
+               "T59 E: REGISTER_FILES 2 槽 -> 0");
+    u_put32(T59_FDS_OFF, (uint32)ffd);
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   0xFFFFFFFFull, u_ptr(T59_FDS_OFF), 1u, 0u, 0u, 0u, 0u, 0u,
+                   0ull, 0x59E2ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENFILE),
+         "T59 E: INDEX_ALLOC 满表 -> -ENFILE");
+    /* 清槽 1 -> 关 mb 释放 memfd -> 建 CCCCC -> INDEX_ALLOC 落槽 1 */
+    u_put32(T59_FDS_OFF, 0xFFFFFFFFu);
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   1ull, u_ptr(T59_FDS_OFF), 1u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x59E3ull, &ud);
+    ck_u((unsigned long)r, 1u, "T59 E: 清槽 1 -> 1");
+    (void)call(c, T_NR_CLOSE, (unsigned long)mb, 0UL, 0UL, 0UL);
+    mc = t59_mem(c, "t59eC", "CCCCC", 5u);
+    u_put32(T59_FDS_OFF, (uint32)mc);
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   0xFFFFFFFFull, u_ptr(T59_FDS_OFF), 1u, 0u, 0u, 0u, 0u, 0u,
+                   0ull, 0x59E4ull, &ud);
+    ck_u((unsigned long)r, 1u, "T59 E: INDEX_ALLOC 清槽 1 后 len=1 -> 1");
+    ck_u((unsigned long)u_get32(T59_FDS_OFF), 1u,
+         "T59 E: INDEX_ALLOC 数组写回槽号 1");
+    r = t59_read_fixed(c, fd, sq_va, cq_va, sqe_va, 1, mc, 5u);
+    ck_u((unsigned long)r, 5u, "T59 E: IndexAlloc 后槽 1 固定读 -> 5");
+    ck(memcmp(&g_user[T59_BUF_OFF], "CCCCC", 5u) == 0,
+       "T59 E: IndexAlloc 槽 1 内容=CCCCC");
+    /* 清槽 0 -> 关 ma 释放 memfd -> 建 DDDDD -> INDEX_ALLOC 落槽 0 */
+    u_put32(T59_FDS_OFF, 0xFFFFFFFFu);
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   0ull, u_ptr(T59_FDS_OFF), 1u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x59E5ull, &ud);
+    ck_u((unsigned long)r, 1u, "T59 E: 清槽 0 -> 1");
+    (void)call(c, T_NR_CLOSE, (unsigned long)ma, 0UL, 0UL, 0UL);
+    md = t59_mem(c, "t59eD", "DDDDD", 5u);
+    u_put32(T59_FDS_OFF, (uint32)md);
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   0xFFFFFFFFull, u_ptr(T59_FDS_OFF), 1u, 0u, 0u, 0u, 0u, 0u,
+                   0ull, 0x59E6ull, &ud);
+    ck_u((unsigned long)r, 1u, "T59 E: INDEX_ALLOC 清槽 0 后 len=1 -> 1");
+    ck_u((unsigned long)u_get32(T59_FDS_OFF), 0u,
+         "T59 E: INDEX_ALLOC 数组写回槽号 0");
+    r = t59_read_fixed(c, fd, sq_va, cq_va, sqe_va, 0, md, 5u);
+    ck_u((unsigned long)r, 5u, "T59 E: IndexAlloc 后槽 0 固定读 -> 5");
+    ck(memcmp(&g_user[T59_BUF_OFF], "DDDDD", 5u) == 0,
+       "T59 E: IndexAlloc 槽 0 内容=DDDDD");
+    /* off=4G 低 32=0 走偏移路径：先清槽 1 并关 mc 腾出 memfd 建 EEEEE */
+    u_put32(T59_FDS_OFF, 0xFFFFFFFFu);
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   1ull, u_ptr(T59_FDS_OFF), 1u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x59E70ull, &ud);
+    ck_u((unsigned long)r, 1u, "T59 E: 清槽 1 腾 memfd 槽 -> 1");
+    (void)call(c, T_NR_CLOSE, (unsigned long)mc, 0UL, 0UL, 0UL);
+    me = t59_mem(c, "t59eE", "EEEEE", 5u);
+    u_put32(T59_FDS_OFF, (uint32)me);
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   0x100000000ull, u_ptr(T59_FDS_OFF), 1u, 0u, 0u, 0u, 0u, 0u,
+                   0ull, 0x59E7ull, &ud);
+    ck_u((unsigned long)r, 1u,
+         "T59 E: FILES_UPDATE off=4G 低 32=0 走偏移路径 -> 1");
+    r = t59_read_fixed(c, fd, sq_va, cq_va, sqe_va, 0, me, 5u);
+    ck_u((unsigned long)r, 5u, "T59 E: off=4G 更新后槽 0 固定读 -> 5");
+    ck(memcmp(&g_user[T59_BUF_OFF], "EEEEE", 5u) == 0,
+       "T59 E: off=4G 更新后槽 0 内容=EEEEE");
+    /* 槽 1 填满后 off=-1u64 走 INDEX_ALLOC -> 满表 -ENFILE */
+    u_put32(T59_FDS_OFF, (uint32)me);
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   1ull, u_ptr(T59_FDS_OFF), 1u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x59E71ull, &ud);
+    ck_u((unsigned long)r, 1u, "T59 E: 槽 1 填满 -> 1");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   0xFFFFFFFFFFFFFFFFull, u_ptr(T59_FDS_OFF), 1u, 0u, 0u, 0u,
+                   0u, 0u, 0ull, 0x59E8ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENFILE),
+         "T59 E: INDEX_ALLOC off=-1u64 满表 -> -ENFILE");
+    /* addr=0 -> -EFAULT；len=0 -> -EINVAL（INDEX_ALLOC） */
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   0xFFFFFFFFull, 0ull, 1u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x59E9ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T59 E: INDEX_ALLOC addr=0 -> -EFAULT");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   0xFFFFFFFFull, u_ptr(T59_FDS_OFF), 0u, 0u, 0u, 0u, 0u, 0u,
+                   0ull, 0x59E92ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 E: INDEX_ALLOC len=0 -> -EINVAL");
+    /* 清空 2 槽 -> [good,bad] 2 空槽 -> 1，首条落槽 0 */
+    u_put32(T59_FDS_OFF + 0u, 0xFFFFFFFFu);
+    u_put32(T59_FDS_OFF + 4u, 0xFFFFFFFFu);
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   0ull, u_ptr(T59_FDS_OFF), 2u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x59EAull, &ud);
+    ck_u((unsigned long)r, 2u, "T59 E: 清空 2 槽 -> 2");
+    u_put32(T59_FDS_OFF + 0u, (uint32)me);
+    u_put32(T59_FDS_OFF + 4u, 999u);
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   0xFFFFFFFFull, u_ptr(T59_FDS_OFF), 2u, 0u, 0u, 0u, 0u, 0u,
+                   0ull, 0x59EBull, &ud);
+    ck_u((unsigned long)r, 1u,
+         "T59 E: INDEX_ALLOC [good,bad] 2 空槽 -> 1");
+    ck_u((unsigned long)u_get32(T59_FDS_OFF), 0u,
+         "T59 E: [good,bad] 首条落槽 0 并写回 0");
+    r = t59_read_fixed(c, fd, sq_va, cq_va, sqe_va, 0, me, 5u);
+    ck_u((unsigned long)r, 5u, "T59 E: [good,bad] 槽 0 固定读 -> 5");
+    ck(memcmp(&g_user[T59_BUF_OFF], "EEEEE", 5u) == 0,
+       "T59 E: [good,bad] 槽 0 内容=EEEEE");
+    r = t59_read_fixed(c, fd, sq_va, cq_va, sqe_va, 1, -1, 5u);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T59 E: [good,bad] 坏 fd 未占槽 1 -> -EBADF");
+    /* 仅 1 空槽 len=2 -> 1：槽 0 已被 me 占，槽 1 空；md("DDDDD") 落槽 1 */
+    u_put32(T59_FDS_OFF + 0u, (uint32)md);
+    u_put32(T59_FDS_OFF + 4u, (uint32)md);
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FILES_UPDATE, 0,
+                   0xFFFFFFFFull, u_ptr(T59_FDS_OFF), 2u, 0u, 0u, 0u, 0u, 0u,
+                   0ull, 0x59ECull, &ud);
+    ck_u((unsigned long)r, 1u, "T59 E: INDEX_ALLOC 仅 1 空槽 len=2 -> 1");
+    ck_u((unsigned long)u_get32(T59_FDS_OFF), 1u,
+         "T59 E: 仅 1 空槽落槽 1 并写回 1");
+    r = t59_read_fixed(c, fd, sq_va, cq_va, sqe_va, 1, md, 5u);
+    ck_u((unsigned long)r, 5u, "T59 E: 仅 1 空槽后槽 1 固定读 -> 5");
+    ck(memcmp(&g_user[T59_BUF_OFF], "DDDDD", 5u) == 0,
+       "T59 E: 仅 1 空槽后槽 1 内容=DDDDD");
+    r = t59_read_fixed(c, fd, sq_va, cq_va, sqe_va, 0, me, 5u);
+    ck_u((unsigned long)r, 5u, "T59 E: 槽 0 未被覆盖仍可读 -> 5");
+    ck(memcmp(&g_user[T59_BUF_OFF], "EEEEE", 5u) == 0,
+       "T59 E: 槽 0 内容仍为 EEEEE");
+
+    /* ================= F. FIXED_FD_INSTALL(54) 成功面 ================= */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    mfd = t59_mem(c, "t59i1", "HELLO", 5u);
+    u_put32(T52_FDS_OFF, (uint32)mfd);
+    t52_reg_ck(c, fd, 2u, u_ptr(T52_FDS_OFF), 1u, 0,
+               "T59 F: REGISTER_FILES memfd 槽 0 -> 0");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FIXED_FD_INSTALL, 0,
+                   0ull, 0ull, 0u, 0u, T59_FIXED_FILE, 0u, 0u, 0u, 0ull,
+                   0x59F1ull, &ud);
+    ck(r >= 3u, "T59 F: FIXED_FD_INSTALL -> 新 fd(>=3)");
+    ck(ud == 0x59F1ull, "T59 F: FIXED_FD_INSTALL CQE.user_data 回显");
+    nfd = (int32)r;
+    (void)fcntl_call(c, (unsigned long)nfd, T_F_GETFD, 0UL);
+    ck_ret(c, (int32)T_FD_CLOEXEC, "T59 F: 默认新 fd F_GETFD 带 FD_CLOEXEC");
+    memset(&g_user[T59_BUF_OFF], 0, 8u);
+    (void)call(c, T_NR_READ, (unsigned long)nfd, u_ptr(T59_BUF_OFF), 5UL, 0UL);
+    ck_ret(c, 5, "T59 F: 新 fd 读 5 字节");
+    ck(memcmp(&g_user[T59_BUF_OFF], "HELLO", 5u) == 0,
+       "T59 F: 新 fd 内容同源 HELLO");
+    /* 共享 OFD 偏移：新 fd 读完 5 字节后固定槽读（同一 OFD）应 EOF */
+    r = t59_read_fixed(c, fd, sq_va, cq_va, sqe_va, 0, -1, 5u);
+    ck_u((unsigned long)r, 0u,
+         "T59 F: 新 fd 读后固定槽共享 OFD 偏移 -> EOF(0)");
+    (void)call(c, T_NR_LSEEK, (unsigned long)nfd, 0UL, 0UL, 0UL);
+    r = t59_read_fixed(c, fd, sq_va, cq_va, sqe_va, 0, -1, 5u);
+    ck_u((unsigned long)r, 5u,
+         "T59 F: lseek 0 后固定槽读同一对象 -> 5");
+    ck(memcmp(&g_user[T59_BUF_OFF], "HELLO", 5u) == 0,
+       "T59 F: 固定槽读内容=HELLO");
+    /* 再次安装 -> 另一个新 fd，固定槽保留 */
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FIXED_FD_INSTALL, 0,
+                   0ull, 0ull, 0u, 0u, T59_FIXED_FILE, 0u, 0u, 0u, 0ull,
+                   0x59F2ull, &ud);
+    ck(r >= 3u, "T59 F: 固定槽再次安装 -> 新 fd");
+    nfd2 = (int32)r;
+    ck(nfd2 != nfd, "T59 F: 再次安装得到另一个新 fd");
+    (void)fcntl_call(c, (unsigned long)nfd2, T_F_GETFD, 0UL);
+    ck_ret(c, (int32)T_FD_CLOEXEC, "T59 F: 第二个新 fd 也带 FD_CLOEXEC");
+    /* install_fd_flags=NO_CLOEXEC */
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FIXED_FD_INSTALL, 0,
+                   0ull, 0ull, 0u, T59_NO_CLOEXEC, T59_FIXED_FILE, 0u, 0u, 0u,
+                   0ull, 0x59F3ull, &ud);
+    ck(r >= 3u, "T59 F: install_fd_flags=NO_CLOEXEC -> 新 fd");
+    nfd3 = (int32)r;
+    (void)fcntl_call(c, (unsigned long)nfd3, T_F_GETFD, 0UL);
+    ck_ret(c, 0, "T59 F: NO_CLOEXEC 时 F_GETFD = 0");
+    /* 关掉新 fd 后固定槽仍可安装 */
+    (void)call(c, T_NR_CLOSE, (unsigned long)nfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T59 F: 关闭新 fd -> 0");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FIXED_FD_INSTALL, 0,
+                   0ull, 0ull, 0u, 0u, T59_FIXED_FILE, 0u, 0u, 0u, 0ull,
+                   0x59F4ull, &ud);
+    ck(r >= 3u, "T59 F: 关闭新 fd 后固定槽仍可安装 -> 新 fd");
+    nfd4 = (int32)r;
+    (void)fcntl_call(c, (unsigned long)nfd4, T_F_GETFD, 0UL);
+    ck_ret(c, (int32)T_FD_CLOEXEC, "T59 F: 重装的新 fd 仍带 FD_CLOEXEC");
+    (void)call(c, T_NR_CLOSE, (unsigned long)nfd2, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_CLOSE, (unsigned long)nfd3, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_CLOSE, (unsigned long)nfd4, 0UL, 0UL, 0UL);
+
+    /* ================= G. FIXED_FD_INSTALL 错误/判序面 ================= */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    mfd = t59_mem(c, "t59g1", "HELLO", 5u);
+    u_put32(T52_FDS_OFF + 0u, (uint32)mfd);
+    u_put32(T52_FDS_OFF + 4u, 0xFFFFFFFFu);
+    t52_reg_ck(c, fd, 2u, u_ptr(T52_FDS_OFF), 2u, 0,
+               "T59 G: REGISTER_FILES [fd,-1] 2 槽 -> 0");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FIXED_FD_INSTALL, 0,
+                   1ull, 0ull, 0u, 0u, T59_FIXED_FILE, 0u, 0u, 0u, 0ull,
+                   0x5A00ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 G: INSTALL off=1 -> -EINVAL");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FIXED_FD_INSTALL, 0,
+                   0ull, 1ull, 0u, 0u, T59_FIXED_FILE, 0u, 0u, 0u, 0ull,
+                   0x5A01ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 G: INSTALL addr=1 -> -EINVAL");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FIXED_FD_INSTALL, 0,
+                   0ull, 0ull, 1u, 0u, T59_FIXED_FILE, 0u, 0u, 0u, 0ull,
+                   0x5A02ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 G: INSTALL len=1 -> -EINVAL");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FIXED_FD_INSTALL, 0,
+                   0ull, 0ull, 0u, 0u, T59_FIXED_FILE, 1u, 0u, 0u, 0ull,
+                   0x5A03ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 G: INSTALL buf_index=1 -> -EINVAL");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FIXED_FD_INSTALL, 0,
+                   0ull, 0ull, 0u, 0u, T59_FIXED_FILE, 0u, 1u, 0u, 0ull,
+                   0x5A04ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 G: INSTALL splice_fd_in=1 -> -EINVAL");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FIXED_FD_INSTALL, 0,
+                   0ull, 0ull, 0u, 0u, T59_FIXED_FILE, 0u, 0u, 0u, 1ull,
+                   0x5A05ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 G: INSTALL addr3=1 -> -EINVAL");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FIXED_FD_INSTALL, 0,
+                   0ull, 0ull, 0u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x5A06ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T59 G: INSTALL 无 IOSQE_FIXED_FILE -> -EBADF");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FIXED_FD_INSTALL, 0,
+                   1ull, 0ull, 0u, 0u, 0u, 0u, 0u, 0u, 0ull,
+                   0x5A07ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 G: INSTALL 无 FIXED + off=1 -> -EINVAL（字段先于 FIXED）");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FIXED_FD_INSTALL, 0,
+                   0ull, 0ull, 0u, 2u, 0u, 0u, 0u, 0u, 0ull,
+                   0x5A08ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T59 G: INSTALL 无 FIXED + f28=2 -> -EBADF（FIXED 先于 flags 掩码）");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FIXED_FD_INSTALL, 0,
+                   0ull, 0ull, 0u, 2u, T59_FIXED_FILE, 0u, 0u, 0u, 0ull,
+                   0x5A09ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 G: INSTALL 带 FIXED f28=2 -> -EINVAL");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FIXED_FD_INSTALL, 0,
+                   0ull, 0ull, 0u, 0x100u, T59_FIXED_FILE, 0u, 0u, 0u, 0ull,
+                   0x5A0Aull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 G: INSTALL 带 FIXED f28=0x100 -> -EINVAL");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FIXED_FD_INSTALL, 0,
+                   0ull, 0ull, 0u, 0u, T59_FIXED_FILE, 0u, 0u, 1u, 0ull,
+                   0x5A0Bull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T59 G: INSTALL ioprio=1 -> -EINVAL");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FIXED_FD_INSTALL, 1,
+                   0ull, 0ull, 0u, 0u, T59_FIXED_FILE, 0u, 0u, 0u, 0ull,
+                   0x5A0Cull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T59 G: INSTALL 空槽 1 -> -EBADF");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FIXED_FD_INSTALL, 2,
+                   0ull, 0ull, 0u, 0u, T59_FIXED_FILE, 0u, 0u, 0u, 0ull,
+                   0x5A0Dull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T59 G: INSTALL 越界槽 >=ff_n -> -EBADF");
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FIXED_FD_INSTALL, -1,
+                   0ull, 0ull, 0u, 0u, T59_FIXED_FILE, 0u, 0u, 0u, 0ull,
+                   0x5A0Eull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T59 G: INSTALL fd=-1 -> -EBADF");
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    r = t59_one_ex(c, fd, sq_va, cq_va, sqe_va, T59_OP_FIXED_FD_INSTALL, 0,
+                   0ull, 0ull, 0u, 0u, T59_FIXED_FILE, 0u, 0u, 0u, 0ull,
+                   0x5A0Full, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T59 G: INSTALL 无注册表 -> -EBADF");
+
+    /* ================= H. REGISTER_PROBE ================= */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    memset(&g_user[T52_PROBE_OFF], 0, 1024u);
+    t52_reg_ck(c, fd, 8u, u_ptr(T52_PROBE_OFF), 64u, 0,
+               "T59 H: REGISTER_PROBE nr=64 -> 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (20u * 8u) + 2u], 1u,
+         "T59 H: probe op20(FILES_UPDATE) supported=1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (54u * 8u) + 2u], 1u,
+         "T59 H: probe op54(FIXED_FD_INSTALL) supported=1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (55u * 8u) + 2u], 1u,
+         "T59 H: probe op55(FTRUNCATE) supported=1");
+    for(i = 0u; i < 64u; i++)
+    {
+        uint32 keep = 0u;
+
+        if((i == 0u) || (i == 1u) || (i == 2u) || (i == 3u) ||
+           (i == 4u) || (i == 5u) || (i == 8u) || (i == 17u) ||
+           (i == 18u) || (i == 19u) || (i == 20u) || (i == 21u) ||
+           (i == 22u) || (i == 23u) || (i == 24u) || (i == 25u) ||
+           (i == 28u) || (i == 30u) || (i == 33u) || (i == 34u) ||
+           (i == 35u) || (i == 36u) || (i == 37u) || (i == 38u) ||
+           (i == 39u) || (i == 41u) || (i == 42u) || (i == 43u) ||
+           (i == 44u) || (i == 54u) || (i == 55u))
+        {
+            keep = 1u;
+        }
+        ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
+             (unsigned long)keep, "T59 H: probe 支持位 31 个为 1、其余为 0");
+    }
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
+         "T59 H: probe op6(POLL_ADD) 仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (11u * 8u) + 2u], 0u,
+         "T59 H: probe op11(TIMEOUT) 仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (40u * 8u) + 2u], 0u,
+         "T59 H: probe op40 仍为 0");
 
     fresh(c);
 }
@@ -42359,6 +43218,7 @@ int main(void)
     t_t56(&c);
     t_t57(&c);
     t_t58(&c);
+    t_t59(&c);
     t_t27(&c);
     t_t28(&c);
     t_t29(&c);

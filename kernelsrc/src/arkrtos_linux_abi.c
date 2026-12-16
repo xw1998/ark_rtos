@@ -2588,6 +2588,9 @@ static lx_xattr_t s_xattr[LX_XATTR_MAX];
 #define LX_URING_OP_FALLOCATE       (17u)
 #define LX_URING_OP_OPENAT          (18u)
 #define LX_URING_OP_CLOSE           (19u)
+#define LX_URING_OP_FILES_UPDATE    (20u)   /* T59：更新/清空/索引分配固定文件槽 */
+#define LX_URING_FILE_INDEX_ALLOC   (0xFFFFFFFFu) /* T59：IORING_FILE_INDEX_ALLOC */
+#define LX_URING_FIXED_FD_NO_CLOEXEC (0x1u) /* T59：IORING_FIXED_FD_NO_CLOEXEC */
 #define LX_URING_OP_STATX           (21u)
 #define LX_URING_OP_READ            (22u)
 #define LX_URING_OP_WRITE           (23u)
@@ -2611,6 +2614,8 @@ static lx_xattr_t s_xattr[LX_XATTR_MAX];
 #define LX_URING_OP_SETXATTR        (42u)
 #define LX_URING_OP_FGETXATTR       (43u)
 #define LX_URING_OP_GETXATTR        (44u)
+#define LX_URING_OP_FIXED_FD_INSTALL (54u)  /* T59：固定槽装成新 fd */
+#define LX_URING_OP_FTRUNCATE       (55u)   /* T59：off@8 为新长度截断 */
 
 typedef struct
 {
@@ -5163,6 +5168,21 @@ static void lx_scm_flush_pipe(int32 pi)
     }
 }
 
+/* T59：把一份快照给本进程装一个新 fd（复用 lx_fd_clone_fromp 的「复制 + refs」）。
+ * 原在 SOCKET 守卫内（T31 SCM_RIGHTS 用），T59 的 io_uring FIXED_FD_INSTALL 在
+ * 默认档也要用，故移到无条件区。
+ * 返回新 fd 号；fd 表满回 -LX_ENFILE。cloexec 决定 FD_CLOEXEC（recvmsg 的
+ * MSG_CMSG_CLOEXEC / io_uring 新 fd 默认 O_CLOEXEC）。 */
+static int32 lx_fd_install_snap(const lx_fd_t *snap, uint8 cloexec)
+{
+    int32 dst = lx_fd_free_idx();
+
+    if(dst < 0) { return -LX_ENFILE; }
+    lx_fd_clone_fromp(snap, (uint32)dst);
+    s_fd[dst].cloexec = (cloexec != 0u) ? 1u : 0u;
+    return (int32)(3 + dst);
+}
+
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
 /* 往管道的 SCM 队列尾追加一条记录（snaps 的引用已由调用方钉好，这里接管）。 */
 static int32 lx_scm_push(int32 pi, const lx_fd_t *snaps, uint32 nfd, uint32 nbytes,
@@ -5309,18 +5329,6 @@ static uint8 lx_scm_peek_cred(int32 pi, uint32 nbytes, uint8 whole_msg, int32 *p
     return 0u;
 }
 
-/* 把一份快照装成本进程的一个新 fd（复用 lx_fd_clone_fromp 的「复制 + refs」）。
- * 返回新 fd 号；fd 表满回 -LX_ENFILE。cloexec 决定 FD_CLOEXEC（recvmsg 的
- * MSG_CMSG_CLOEXEC）。 */
-static int32 lx_fd_install_snap(const lx_fd_t *snap, uint8 cloexec)
-{
-    int32 dst = lx_fd_free_idx();
-
-    if(dst < 0) { return -LX_ENFILE; }
-    lx_fd_clone_fromp(snap, (uint32)dst);
-    s_fd[dst].cloexec = (cloexec != 0u) ? 1u : 0u;
-    return (int32)(3 + dst);
-}
 #endif
 
 static int32 lx_socketpair(void *p_ctx)
@@ -15276,31 +15284,32 @@ static int32 lx_truncate(void *p_ctx)
     return 0;
 }
 
-static int32 lx_ftruncate(void *p_ctx)
+/* T59：ftruncate 核心（syscall 版与 io_uring FTRUNCATE(55) 共用）。
+ * len64 先按本层 32 位容量口径判：> 0xFFFFFFFF 一律 -EINVAL（边界 2）。
+ * 目录返回 -LX_EISDIR（syscall 口径）；io_uring 层调用方先判目录回 -EINVAL。 */
+static int32 lx_ftruncate_core(lx_fd_t *f, lx_u64 len64)
 {
-    int32  fd  = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
-    uint32 len = ARKRTOS_SVC_ARG(p_ctx, 1u);
-    int32  idx;
+    uint32 len;
     int32  rc;
 
-    idx = lx_fd_find(fd);
-    if(idx < 0)
+    if(len64 > 0xFFFFFFFFull)
     {
-        return -LX_EBADF;
+        return -LX_EINVAL;
     }
-    if(s_fd[idx].kind == LX_FD_DIR)
+    len = (uint32)len64;
+    if(f->kind == LX_FD_DIR)
     {
         return -LX_EISDIR;
     }
-    if(s_fd[idx].kind == LX_FD_MEMFD)
+    if(f->kind == LX_FD_MEMFD)
     {
-        uint8 oi = s_fd[idx].pipe;
+        uint8 oi = f->pipe;
 
         if((oi >= LX_MEMFD_MAX) || (s_memfd[oi].used == 0u))
         {
             return -LX_EBADF;
         }
-        if((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_ACCMODE) == (uint16)LX_O_RDONLY)
+        if((lx_ofd_f(f)->fl & (uint16)LX_O_ACCMODE) == (uint16)LX_O_RDONLY)
         {
             return -LX_EINVAL;
         }
@@ -15328,9 +15337,9 @@ static int32 lx_ftruncate(void *p_ctx)
         s_memfd[oi].size = len;
         return 0;
     }
-    if(s_fd[idx].kind == LX_FD_SECMEM)
+    if(f->kind == LX_FD_SECMEM)
     {
-        uint8 oi = s_fd[idx].pipe;
+        uint8 oi = f->pipe;
 
         if((oi >= LX_SECMEM_MAX) || (s_secmem[oi].used == 0u))
         {
@@ -15370,26 +15379,39 @@ static int32 lx_ftruncate(void *p_ctx)
         s_secmem[oi].size = len;
         return 0;
     }
-    if(s_fd[idx].kind != LX_FD_FILE)
+    if(f->kind != LX_FD_FILE)
     {
         return -LX_EINVAL;          /* 管道 / socket 不能改长度 */
     }
-    if((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_ACCMODE) == (uint16)LX_O_RDONLY)
+    if((lx_ofd_f(f)->fl & (uint16)LX_O_ACCMODE) == (uint16)LX_O_RDONLY)
     {
         return -LX_EINVAL;          /* 只读打开的 fd 不能截断（POSIX） */
     }
     /* T41：前置检查（对象类、只读 fd）都过了才打破租约 —— 只读 fd 的
      * ftruncate 先回 -EINVAL，不触发 break（与真机一致）。 */
-    lx_lease_break_path(s_fd[idx].path, 1u);
-    rc = arkrtos_vfs_app_truncate_path(s_fd[idx].path, len);
+    lx_lease_break_path(f->path, 1u);
+    rc = arkrtos_vfs_app_truncate_path(f->path, len);
     if(rc < 0)
     {
         return lx_vfs_to_errno(rc);
     }
-    s_fd[idx].size = len;
-    LX_INO_NOTE_SELF(s_fd[idx].path,
-                     (uint32)LX_IN_MODIFY | (uint32)LX_IN_ATTRIB);
+    f->size = len;
+    LX_INO_NOTE_SELF(f->path, (uint32)LX_IN_MODIFY | (uint32)LX_IN_ATTRIB);
     return 0;
+}
+
+static int32 lx_ftruncate(void *p_ctx)
+{
+    int32  fd  = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32 len = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    int32  idx;
+
+    idx = lx_fd_find(fd);
+    if(idx < 0)
+    {
+        return -LX_EBADF;
+    }
+    return lx_ftruncate_core(&s_fd[idx], (lx_u64)len);
 }
 
 /* access(2) / faccessat(48)。本层所有程序都是 uid 0，且文件系统对写一律
@@ -26736,7 +26758,7 @@ static int32 lx_xattr_get_size0(const char *path, const char *name)
     return (int32)p_a->vlen;
 }
 
-/* probe：已实现的 opcode 位（0/1/2/3/4/5/8/17/18/19/21/22/23/24/25/28/30/33/34/35/36/37/38/39/41/42/43/44）。 */
+/* probe：已实现的 opcode 位（0/1/2/3/4/5/8/17/18/19/20/21/22/23/24/25/28/30/33/34/35/36/37/38/39/41/42/43/44/54/55，共 31 位）。 */
 static uint8 lx_uring_op_supported(uint32 op)
 {
     switch(op)
@@ -26769,6 +26791,9 @@ static uint8 lx_uring_op_supported(uint32 op)
     case LX_URING_OP_SETXATTR:
     case LX_URING_OP_FGETXATTR:
     case LX_URING_OP_GETXATTR:
+    case LX_URING_OP_FILES_UPDATE:
+    case LX_URING_OP_FIXED_FD_INSTALL:
+    case LX_URING_OP_FTRUNCATE:
         return 1u;
     default:
         return 0u;
@@ -27426,6 +27451,246 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
             return -LX_EBADF;
         }
         return lx_uring_tee_op(p_ctx, f, p_in, len, f28);
+    }
+    /* T59：io_uring FTRUNCATE(55) —— off@8=新长度（u64），rw_flags@28/addr@16/
+     * len@24/buf_index/splice_fd_in@44/addr3@48 必须全 0。判序对齐 WSL 6.18：
+     * ioprio != 0 -EINVAL → prep 字段 -EINVAL（先于 fd）→ fd 解析 -EBADF
+     * （先于 off 符号）→ off 负数 -EINVAL → 目录 -EINVAL（io_uring 层口径）
+     * → lx_ftruncate_core（对象类型/只读/容量/封印/真截断）。 */
+    case LX_URING_OP_FTRUNCATE:
+    {
+        lx_fd_t *fm;
+
+        if(ioprio != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if((addr != 0ull) || (len != 0u) || (f28 != 0u) || (bindex != 0u) ||
+           (sin != 0) || (addr3 != 0ull))
+        {
+            return -LX_EINVAL;
+        }
+        if(is_fixed != 0u)
+        {
+            if((fd < 0) || (fd >= (int32)s_uring[oi].ff_n) ||
+               (fd >= (int32)LX_URING_FIXED_FILES_MAX) ||
+               ((s_uring[oi].ff_used & (1u << (uint32)fd)) == 0u))
+            {
+                return -LX_EBADF;
+            }
+            fm = &s_uring[oi].ff[fd];
+        }
+        else
+        {
+            int32 idx = lx_fd_find(fd);
+
+            if(idx < 0)
+            {
+                return -LX_EBADF;
+            }
+            fm = &s_fd[idx];
+        }
+        if((off & 0x8000000000000000ull) != 0ull)
+        {
+            return -LX_EINVAL;
+        }
+        if(fm->kind == LX_FD_DIR)
+        {
+            return -LX_EINVAL;      /* WSL 实测 io_uring 层目录回 -EINVAL */
+        }
+        return lx_ftruncate_core(fm, off);
+    }
+    /* T59：io_uring FILES_UPDATE(20) —— fd@4 忽略、off@8 取低 32 位为起始槽、
+     * addr@16=用户 fd 数组、len@24=条数；rw_flags@28 / splice_fd_in@44 必须 0，
+     * addr3@48 忽略。判序对齐 WSL 6.18 / 内核 filetable：
+     * ioprio/FIXED/rw_flags/splice_fd_in/len==0 -EINVAL → 低 32 位 ==
+     * 0xFFFFFFFF 走 INDEX_ALLOC（表未注册 -ENXIO → 逐条读 fd、坏 fd -EBADF、
+     * 取最低空闲槽装引用并写回槽号，失败回滚）否则偏移路径（u32 溢出
+     * -EOVERFLOW → 表未注册 -ENXIO → 越界 -EINVAL → addr=0 -EFAULT → 逐条
+     * 更新/清槽，部分失败沿用 T52 语义）。 */
+    case LX_URING_OP_FILES_UPDATE:
+    {
+        uint32 offset;
+        uint32 i;
+        uint32 updated = 0u;
+
+        if(ioprio != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if(is_fixed != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if((f28 != 0u) || (sin != 0))
+        {
+            return -LX_EINVAL;
+        }
+        if(len == 0u)
+        {
+            return -LX_EINVAL;
+        }
+        offset = (uint32)off;
+        if(offset == LX_URING_FILE_INDEX_ALLOC)
+        {
+            if(s_uring[oi].ff_n == 0u)
+            {
+                return -LX_ENXIO;
+            }
+            for(i = 0u; i < len; i++)
+            {
+                uint32 ufd = 0u;
+                int32  fi;
+                uint32 slot = LX_URING_FILE_INDEX_ALLOC;
+                uint32 k;
+
+                if(lx_uring_get32((unsigned long)addr +
+                                  ((unsigned long)i * 4ul), &ufd) != 0)
+                {
+                    return (updated > 0u) ? (int32)updated : -LX_EFAULT;
+                }
+                if((int32)ufd < 0)
+                {
+                    return (updated > 0u) ? (int32)updated : -LX_EBADF;
+                }
+                fi = (ufd <= 2u) ? lx_std_slot((int32)ufd) :
+                                   lx_fd_find((int32)ufd);
+                if(fi < 0)
+                {
+                    return (updated > 0u) ? (int32)updated : -LX_EBADF;
+                }
+                for(k = 0u; k < (uint32)s_uring[oi].ff_n; k++)
+                {
+                    if((s_uring[oi].ff_used & (1u << k)) == 0u)
+                    {
+                        slot = k;
+                        break;
+                    }
+                }
+                if(slot == LX_URING_FILE_INDEX_ALLOC)
+                {
+                    return (updated > 0u) ? (int32)updated : -LX_ENFILE;
+                }
+                s_uring[oi].ff[slot] = s_fd[fi];
+                lx_uring_ref_inc(&s_uring[oi].ff[slot]);
+                s_uring[oi].ff_used |= (1u << slot);
+                if(lx_uring_put32((unsigned long)addr +
+                                  ((unsigned long)i * 4ul), slot) != 0)
+                {
+                    lx_uring_ff_clear(oi, slot);
+                    return (updated > 0u) ? (int32)updated : -LX_EFAULT;
+                }
+                updated++;
+            }
+            return (int32)updated;
+        }
+        if(offset > (0xFFFFFFFFu - len))
+        {
+            return -LX_EOVERFLOW;
+        }
+        if(s_uring[oi].ff_n == 0u)
+        {
+            return -LX_ENXIO;
+        }
+        if((offset >= (uint32)s_uring[oi].ff_n) ||
+           ((offset + len) > (uint32)s_uring[oi].ff_n))
+        {
+            return -LX_EINVAL;
+        }
+        if(addr == 0ull)
+        {
+            return -LX_EFAULT;
+        }
+        {
+            uint8 failed = 0u;
+
+            for(i = 0u; i < len; i++)
+            {
+                uint32 slot = offset + i;
+                int32  ufd = 0;
+                int32  fi;
+
+                if(arkrtos_copy_from_user(&ufd,
+                        (const void *)(unsigned long)(addr +
+                        ((unsigned long)i * 4ul)), 4u) != 0)
+                {
+                    return (updated > 0u) ? (int32)updated : -LX_EFAULT;
+                }
+                if(failed != 0u)
+                {
+                    lx_uring_ff_clear(oi, slot);
+                    continue;
+                }
+                if(ufd == -1)
+                {
+                    lx_uring_ff_clear(oi, slot);
+                    updated++;
+                    continue;
+                }
+                if(ufd < 0)
+                {
+                    lx_uring_ff_clear(oi, slot);
+                    if(updated == 0u)
+                    {
+                        return -LX_EBADF;
+                    }
+                    failed = 1u;
+                    continue;
+                }
+                fi = (ufd <= 2) ? lx_std_slot(ufd) : lx_fd_find(ufd);
+                if(fi < 0)
+                {
+                    lx_uring_ff_clear(oi, slot);
+                    if(updated == 0u)
+                    {
+                        return -LX_EBADF;
+                    }
+                    failed = 1u;
+                    continue;
+                }
+                lx_uring_ff_clear(oi, slot);
+                s_uring[oi].ff[slot] = s_fd[fi];
+                lx_uring_ref_inc(&s_uring[oi].ff[slot]);
+                s_uring[oi].ff_used |= (1u << slot);
+                updated++;
+            }
+        }
+        return (int32)updated;
+    }
+    /* T59：io_uring FIXED_FD_INSTALL(54) —— fd@4=固定槽号（须带 IOSQE_FIXED_FILE），
+     * off@8/addr@16/len@24/buf_index/splice_fd_in@44/addr3@48 必须全 0；
+     * install_fd_flags@28 仅 bit0 NO_CLOEXEC。判序对齐 WSL 6.18
+     * io_install_fixed_fd_prep：ioprio != 0 -EINVAL → prep 字段 -EINVAL（先于
+     * FIXED）→ 无 FIXED -EBADF（先于 flags 掩码）→ flags 未知位 -EINVAL →
+     * 固定槽解析 -EBADF → lx_fd_install_snap（默认 CLOEXEC，NO_CLOEXEC 时清）。 */
+    case LX_URING_OP_FIXED_FD_INSTALL:
+    {
+        uint8 cloexec;
+
+        if(ioprio != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if((off != 0ull) || (addr != 0ull) || (len != 0u) || (bindex != 0u) ||
+           (sin != 0) || (addr3 != 0ull))
+        {
+            return -LX_EINVAL;
+        }
+        if(is_fixed == 0u)
+        {
+            return -LX_EBADF;
+        }
+        if((f28 & ~(uint32)LX_URING_FIXED_FD_NO_CLOEXEC) != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        f = lx_uring_pick_file(oi, is_fixed, fd);
+        if(f == 0)
+        {
+            return -LX_EBADF;
+        }
+        cloexec = ((f28 & LX_URING_FIXED_FD_NO_CLOEXEC) == 0u) ? 1u : 0u;
+        return lx_fd_install_snap(f, cloexec);
     }
     case LX_URING_OP_CLOSE:
     {
