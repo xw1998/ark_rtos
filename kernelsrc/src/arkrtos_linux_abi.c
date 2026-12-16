@@ -2591,6 +2591,13 @@ static lx_xattr_t s_xattr[LX_XATTR_MAX];
 #define LX_URING_OP_READ            (22u)
 #define LX_URING_OP_WRITE           (23u)
 #define LX_URING_OP_FADVISE         (24u)
+#define LX_URING_OP_MADVISE         (25u)
+#define LX_URING_OP_OPENAT2         (28u)
+#define LX_URING_OP_RENAMEAT        (35u)
+#define LX_URING_OP_UNLINKAT        (36u)
+#define LX_URING_OP_MKDIRAT         (37u)
+#define LX_URING_OP_SYMLINKAT       (38u)
+#define LX_URING_OP_LINKAT          (39u)
 
 typedef struct
 {
@@ -11981,13 +11988,8 @@ static int32 lx_getrandom(void *p_ctx)
  * advice 必须是认得的取值（0..15 与 18..21），否则 -EINVAL —— 静默接受写错
  * 的参数会把调用方的 bug 变成内核的静默行为。
  * len 不参与判定：没有按长度生效的动作，假装按长度做什么才是错的。 */
-static int32 lx_madvise(void *p_ctx)
+static int32 lx_madvise_core(unsigned long addr, uint32 advice)
 {
-    unsigned long addr   = ARKRTOS_SVC_ARG(p_ctx, 0u);
-    unsigned long len    = ARKRTOS_SVC_ARG(p_ctx, 1u);
-    uint32        advice = ARKRTOS_SVC_ARG(p_ctx, 2u);
-
-    (void)len;
     if((addr & 0xFFFul) != 0ul)
     {
         return -LX_EINVAL;
@@ -11997,6 +11999,16 @@ static int32 lx_madvise(void *p_ctx)
         return 0;
     }
     return -LX_EINVAL;
+}
+
+static int32 lx_madvise(void *p_ctx)
+{
+    unsigned long addr   = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long len    = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32        advice = ARKRTOS_SVC_ARG(p_ctx, 2u);
+
+    (void)len;
+    return lx_madvise_core(addr, advice);
 }
 
 /* read 的本体：一次「fd + 用户缓冲 + 长度」，不再从 p_ctx 里取参数。
@@ -14960,23 +14972,19 @@ static int32 lx_getdents64(void *p_ctx)
 }
 
 /* unlinkat(35)：带 AT_REMOVEDIR 时删目录。 */
-static int32 lx_unlinkat(void *p_ctx)
+static int32 lx_unlinkat_core(int32 dirfd, char *path, uint32 flags)
 {
-    int32  dirfd = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
-    uint32 flags = ARKRTOS_SVC_ARG(p_ctx, 2u);
-    char   path[LX_PATH_MAX];
-    int32  rc;
+    int32 rc;
 
-    rc = lx_copy_path(p_ctx, 1u, path, (uint32)sizeof(path));
-    if(rc != 0)
+    if((flags & ~(uint32)LX_AT_REMOVEDIR) != 0u)
     {
-        return rc;
+        return -LX_EINVAL;
     }
     if(path[0] == 0)
     {
         return -LX_ENOENT;
     }
-    rc = lx_dirfd_check(dirfd, path, (uint32)sizeof(path));
+    rc = lx_dirfd_check(dirfd, path, (uint32)LX_PATH_MAX);
     if(rc != 0)
     {
         return rc;
@@ -15000,24 +15008,37 @@ static int32 lx_unlinkat(void *p_ctx)
     return 0;
 }
 
-/* mkdirat(34)：mode 与 umask 都记下但不下传（VFS 的 mkdir 固定 0755），
- * 见已知限制 —— 不假装权限位生效。 */
-static int32 lx_mkdirat(void *p_ctx)
+static int32 lx_unlinkat(void *p_ctx)
 {
-    int32 dirfd = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
-    char  path[LX_PATH_MAX];
-    int32 rc;
+    int32  dirfd = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32 flags = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    char   path[LX_PATH_MAX];
+    int32  rc;
 
+    /* 未知 flag 先于路径拷贝（Linux 同义）。 */
+    if((flags & ~(uint32)LX_AT_REMOVEDIR) != 0u)
+    {
+        return -LX_EINVAL;
+    }
     rc = lx_copy_path(p_ctx, 1u, path, (uint32)sizeof(path));
     if(rc != 0)
     {
         return rc;
     }
+    return lx_unlinkat_core(dirfd, path, flags);
+}
+
+/* mkdirat(34)：mode 与 umask 都记下但不下传（VFS 的 mkdir 固定 0755），
+ * 见已知限制 —— 不假装权限位生效。 */
+static int32 lx_mkdirat_core(int32 dirfd, char *path)
+{
+    int32 rc;
+
     if(path[0] == 0)
     {
         return -LX_ENOENT;
     }
-    rc = lx_dirfd_check(dirfd, path, (uint32)sizeof(path));
+    rc = lx_dirfd_check(dirfd, path, (uint32)LX_PATH_MAX);
     if(rc != 0)
     {
         return rc;
@@ -15031,7 +15052,53 @@ static int32 lx_mkdirat(void *p_ctx)
     return 0;
 }
 
+static int32 lx_mkdirat(void *p_ctx)
+{
+    int32 dirfd = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    char  path[LX_PATH_MAX];
+    int32 rc;
+
+    rc = lx_copy_path(p_ctx, 1u, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    return lx_mkdirat_core(dirfd, path);
+}
+
 /* renameat(38)：两对 (dirfd, path)。跨挂载点的重命名由 VFS 拒绝。 */
+static int32 lx_renameat_core(int32 oldfd, char *opath, int32 newfd,
+                              char *npath, uint32 flags)
+{
+    int32 rc;
+
+    if((opath[0] == 0) || (npath[0] == 0))
+    {
+        return -LX_ENOENT;
+    }
+    if(flags != 0u)
+    {
+        return -LX_EINVAL;          /* 同 renameat2：本层只支持 flags=0 */
+    }
+    rc = lx_dirfd_check(oldfd, opath, (uint32)LX_PATH_MAX);
+    if(rc != 0)
+    {
+        return rc;
+    }
+    rc = lx_dirfd_check(newfd, npath, (uint32)LX_PATH_MAX);
+    if(rc != 0)
+    {
+        return rc;
+    }
+    rc = arkrtos_vfs_app_rename(opath, npath);
+    if(rc < 0)
+    {
+        return lx_vfs_to_errno(rc);
+    }
+    LX_INO_NOTE_RENAME(opath, npath);
+    return 0;
+}
+
 static int32 lx_renameat(void *p_ctx)
 {
     int32 oldfd = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
@@ -15050,27 +15117,7 @@ static int32 lx_renameat(void *p_ctx)
     {
         return rc;
     }
-    if((opath[0] == 0) || (npath[0] == 0))
-    {
-        return -LX_ENOENT;
-    }
-    rc = lx_dirfd_check(oldfd, opath, (uint32)sizeof(opath));
-    if(rc != 0)
-    {
-        return rc;
-    }
-    rc = lx_dirfd_check(newfd, npath, (uint32)sizeof(npath));
-    if(rc != 0)
-    {
-        return rc;
-    }
-    rc = arkrtos_vfs_app_rename(opath, npath);
-    if(rc < 0)
-    {
-        return lx_vfs_to_errno(rc);
-    }
-    LX_INO_NOTE_RENAME(opath, npath);
-    return 0;
+    return lx_renameat_core(oldfd, opath, newfd, npath, 0u);
 }
 
 /* ARM 的 unlink(10) / mkdir(39) / rmdir(40) / rename(38)：没有 dirfd 格，
@@ -17664,24 +17711,17 @@ static int32 lx_set_domainname(void *p_ctx)
  * 判序：路径能拷进来 → 目标已存在就 -EEXIST（Linux 先报这个）→ 否则 -EROFS。
  * 不假装建成功：本层 VFS 只有普通文件与目录两种节点，设备节点/符号链接/
  * 硬链接都没有对应对象；只读卷上连普通文件也不该被建出来。 */
-static int32 lx_create_ro(void *p_ctx, uint32 path_arg, uint32 dirfd_arg)
+static int32 lx_create_ro_core(int32 dirfd, char *path)
 {
-    int32 dirfd = (int32)ARKRTOS_SVC_ARG(p_ctx, dirfd_arg);
-    char  path[LX_PATH_MAX];
     uint32 size = 0u;
     uint32 mode = 0u;
     int32 rc;
 
-    rc = lx_copy_path(p_ctx, path_arg, path, (uint32)sizeof(path));
-    if(rc != 0)
-    {
-        return rc;
-    }
     if(path[0] == 0)
     {
         return -LX_ENOENT;
     }
-    rc = lx_dirfd_check(dirfd, path, (uint32)sizeof(path));
+    rc = lx_dirfd_check(dirfd, path, (uint32)LX_PATH_MAX);
     if(rc != 0)
     {
         return rc;
@@ -17691,6 +17731,20 @@ static int32 lx_create_ro(void *p_ctx, uint32 path_arg, uint32 dirfd_arg)
         return -LX_EEXIST;
     }
     return -LX_EROFS;
+}
+
+static int32 lx_create_ro(void *p_ctx, uint32 path_arg, uint32 dirfd_arg)
+{
+    int32 dirfd = (int32)ARKRTOS_SVC_ARG(p_ctx, dirfd_arg);
+    char  path[LX_PATH_MAX];
+    int32 rc;
+
+    rc = lx_copy_path(p_ctx, path_arg, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    return lx_create_ro_core(dirfd, path);
 }
 
 static int32 lx_mknodat(void *p_ctx)
@@ -17717,18 +17771,12 @@ static int32 lx_symlinkat(void *p_ctx)
     return lx_create_ro(p_ctx, 2u, 1u);
 }
 
-static int32 lx_linkat(void *p_ctx)
+static int32 lx_linkat_core(int32 oldfd, char *opath, int32 newfd,
+                            char *npath, uint32 flags)
 {
-    char  opath[LX_PATH_MAX];
-    uint32 flags = ARKRTOS_SVC_ARG(p_ctx, 4u);
     int32 rc;
 
-    rc = lx_copy_path(p_ctx, 1u, opath, (uint32)sizeof(opath));
-    if(rc != 0)
-    {
-        return rc;
-    }
-    if(opath[0] == 0)
+    if((opath[0] == 0) || (npath[0] == 0))
     {
         return -LX_ENOENT;
     }
@@ -17738,7 +17786,34 @@ static int32 lx_linkat(void *p_ctx)
     {
         return -LX_EINVAL;
     }
-    return lx_create_ro(p_ctx, 3u, 2u);
+    rc = lx_dirfd_check(oldfd, opath, (uint32)LX_PATH_MAX);
+    if(rc != 0)
+    {
+        return rc;
+    }
+    return lx_create_ro_core(newfd, npath);
+}
+
+static int32 lx_linkat(void *p_ctx)
+{
+    int32  oldfd = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    int32  newfd = (int32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    uint32 flags = ARKRTOS_SVC_ARG(p_ctx, 4u);
+    char   opath[LX_PATH_MAX];
+    char   npath[LX_PATH_MAX];
+    int32  rc;
+
+    rc = lx_copy_path(p_ctx, 1u, opath, (uint32)sizeof(opath));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    rc = lx_copy_path(p_ctx, 3u, npath, (uint32)sizeof(npath));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    return lx_linkat_core(oldfd, opath, newfd, npath, flags);
 }
 
 /* close_range(436)：只认 flags = 0。CLOSE_RANGE_UNSHARE(2) 需要「共享 fd 表」
@@ -18346,17 +18421,13 @@ static int32 lx_path_resolve_openat2(int32 dirfd, char *path, uint32 cap,
  * size 只认 VER0(24)。更大只接受「多出来的字节全 0」，否则 -E2BIG。 */
 #define LX_OPEN_HOW_VER0            (24u)
 
-static int32 lx_openat2(void *p_ctx)
+static int32 lx_openat2_parse_how(unsigned long uhow, uint32 size,
+                                  uint32 *p_flags, uint32 *p_resolve)
 {
-    int32  dirfd = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
-    char   path[LX_PATH_MAX];
-    unsigned long uhow = ARKRTOS_SVC_ARG(p_ctx, 2u);
-    uint32 size = ARKRTOS_SVC_ARG(p_ctx, 3u);
     unsigned long long how[3];
     uint32 i;
     uint32 flags;
     uint32 resolve;
-    int32  rc;
 
     if(uhow == 0ul)
     {
@@ -18416,7 +18487,25 @@ static int32 lx_openat2(void *p_ctx)
     {
         return -LX_EINVAL;
     }
-    rc = lx_copy_path(p_ctx, 1u, path, (uint32)sizeof(path));
+    *p_flags   = flags;
+    *p_resolve = resolve;
+    return 0;
+}
+
+static int32 lx_openat2_core(int32 dirfd, unsigned long upath,
+                             unsigned long uhow, uint32 size)
+{
+    char   path[LX_PATH_MAX];
+    uint32 flags = 0u;
+    uint32 resolve = 0u;
+    int32  rc;
+
+    rc = lx_openat2_parse_how(uhow, size, &flags, &resolve);
+    if(rc != 0)
+    {
+        return rc;
+    }
+    rc = lx_copy_user_str(upath, path, (uint32)sizeof(path));
     if(rc != 0)
     {
         return rc;
@@ -18427,6 +18516,14 @@ static int32 lx_openat2(void *p_ctx)
         return rc;
     }
     return lx_open_core(path, flags);
+}
+
+static int32 lx_openat2(void *p_ctx)
+{
+    return lx_openat2_core((int32)ARKRTOS_SVC_ARG(p_ctx, 0u),
+                           ARKRTOS_SVC_ARG(p_ctx, 1u),
+                           ARKRTOS_SVC_ARG(p_ctx, 2u),
+                           (uint32)ARKRTOS_SVC_ARG(p_ctx, 3u));
 }
 
 /* readlinkat(78)：本层没有 symlink。存在但不是链接 → -EINVAL（Linux 对
@@ -26555,7 +26652,7 @@ static const lx_fd_t *lx_uring_pick_file(int32 oi, uint8 is_fixed, int32 fd)
     return &s_fd[idx];
 }
 
-/* probe：已实现的 opcode 位（0/1/2/3/4/5/17/18/19/21/22/23/24）。 */
+/* probe：已实现的 opcode 位（0/1/2/3/4/5/17/18/19/21/22/23/24/25/28/35/36/37/38/39）。 */
 static uint8 lx_uring_op_supported(uint32 op)
 {
     switch(op)
@@ -26573,6 +26670,13 @@ static uint8 lx_uring_op_supported(uint32 op)
     case LX_URING_OP_OPENAT:
     case LX_URING_OP_STATX:
     case LX_URING_OP_FADVISE:
+    case LX_URING_OP_MADVISE:
+    case LX_URING_OP_OPENAT2:
+    case LX_URING_OP_RENAMEAT:
+    case LX_URING_OP_UNLINKAT:
+    case LX_URING_OP_MKDIRAT:
+    case LX_URING_OP_SYMLINKAT:
+    case LX_URING_OP_LINKAT:
         return 1u;
     default:
         return 0u;
@@ -26710,6 +26814,167 @@ static int32 lx_uring_exec(int32 oi, const uint8 *sqe)
             return -LX_EINVAL;
         }
         return 0;
+    }
+    case LX_URING_OP_MADVISE:
+    {
+        if(bindex != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        return lx_madvise_core((unsigned long)addr,
+                               (uint32)lx_uring_le32(sqe + 28));
+    }
+    case LX_URING_OP_OPENAT2:
+    {
+        if(bindex != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if(is_fixed != 0u)
+        {
+            uint32 hf = 0u;
+            uint32 hr = 0u;
+            int32  hrc = lx_openat2_parse_how((unsigned long)off, len,
+                                              &hf, &hr);
+
+            if(hrc != 0)
+            {
+                return hrc;         /* Linux：how 校验先于 fixed EBADF */
+            }
+            return -LX_EBADF;
+        }
+        return lx_openat2_core(fd, (unsigned long)addr, (unsigned long)off, len);
+    }
+    case LX_URING_OP_RENAMEAT:
+    {
+        char   opath[LX_PATH_MAX];
+        char   npath[LX_PATH_MAX];
+        uint32 rflags = (uint32)lx_uring_le32(sqe + 28);
+        int32  rc;
+
+        if(bindex != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if(is_fixed != 0u)
+        {
+            return -LX_EBADF;
+        }
+        rc = lx_copy_user_str((unsigned long)addr, opath, (uint32)sizeof(opath));
+        if(rc != 0)
+        {
+            return rc;
+        }
+        rc = lx_copy_user_str((unsigned long)off, npath, (uint32)sizeof(npath));
+        if(rc != 0)
+        {
+            return rc;
+        }
+        return lx_renameat_core(fd, opath, (int32)len, npath, rflags);
+    }
+    case LX_URING_OP_UNLINKAT:
+    {
+        char   path[LX_PATH_MAX];
+        uint32 uflags = (uint32)lx_uring_le32(sqe + 28);
+        int32  rc;
+
+        if(bindex != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if(is_fixed != 0u)
+        {
+            return -LX_EBADF;
+        }
+        if((uflags & ~(uint32)LX_AT_REMOVEDIR) != 0u)
+        {
+            return -LX_EINVAL;      /* 未知 flag 先于路径拷贝（Linux 同义） */
+        }
+        rc = lx_copy_user_str((unsigned long)addr, path, (uint32)sizeof(path));
+        if(rc != 0)
+        {
+            return rc;
+        }
+        return lx_unlinkat_core(fd, path, uflags);
+    }
+    case LX_URING_OP_MKDIRAT:
+    {
+        char  path[LX_PATH_MAX];
+        int32 rc;
+
+        if(bindex != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if(is_fixed != 0u)
+        {
+            return -LX_EBADF;
+        }
+        rc = lx_copy_user_str((unsigned long)addr, path, (uint32)sizeof(path));
+        if(rc != 0)
+        {
+            return rc;
+        }
+        return lx_mkdirat_core(fd, path);
+    }
+    case LX_URING_OP_SYMLINKAT:
+    {
+        char  target[LX_PATH_MAX];
+        char  linkpath[LX_PATH_MAX];
+        int32 rc;
+
+        if(bindex != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if(is_fixed != 0u)
+        {
+            return -LX_EBADF;
+        }
+        rc = lx_copy_user_str((unsigned long)addr, target,
+                              (uint32)sizeof(target));
+        if(rc != 0)
+        {
+            return rc;
+        }
+        if(target[0] == 0)
+        {
+            return -LX_ENOENT;
+        }
+        rc = lx_copy_user_str((unsigned long)off, linkpath,
+                              (uint32)sizeof(linkpath));
+        if(rc != 0)
+        {
+            return rc;
+        }
+        return lx_create_ro_core(fd, linkpath);
+    }
+    case LX_URING_OP_LINKAT:
+    {
+        char   opath[LX_PATH_MAX];
+        char   npath[LX_PATH_MAX];
+        uint32 lflags = (uint32)lx_uring_le32(sqe + 28);
+        int32  rc;
+
+        if(bindex != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if(is_fixed != 0u)
+        {
+            return -LX_EBADF;
+        }
+        rc = lx_copy_user_str((unsigned long)addr, opath, (uint32)sizeof(opath));
+        if(rc != 0)
+        {
+            return rc;
+        }
+        rc = lx_copy_user_str((unsigned long)off, npath, (uint32)sizeof(npath));
+        if(rc != 0)
+        {
+            return rc;
+        }
+        return lx_linkat_core(fd, opath, (int32)len, npath, lflags);
     }
     case LX_URING_OP_CLOSE:
     {

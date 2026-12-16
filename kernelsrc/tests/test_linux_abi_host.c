@@ -29116,8 +29116,748 @@ static void t_t54(t_ctx *c)
          "T54 E: probe op6(POLL_ADD) 仍为 0");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (11u * 8u) + 2u], 0u,
          "T54 E: probe op11(TIMEOUT) 仍为 0");
-    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (25u * 8u) + 2u], 0u,
-         "T54 E: probe op25(MADVISE) 仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (25u * 8u) + 2u], 1u,
+         "T54 E: probe op25(MADVISE) T55 起为 1（旧断言订正）");
+}
+
+#endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
+
+#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+/* ============================================ T55：io_uring 同步 opcode 扩展
+ * MADVISE(25) / OPENAT2(28) / RENAMEAT(35) / UNLINKAT(36) / MKDIRAT(37) /
+ * SYMLINKAT(38) / LINKAT(39)。判据见
+ * docs/Linux二进制100%兼容-T55-io_uring同步opcode-OPENAT2-MADVISE-RENAMEAT-UNLINKAT-MKDIRAT-SYMLINKAT-LINKAT-选型与判据.md §2。 */
+#define T55_OP_MADVISE          (25u)
+#define T55_OP_OPENAT2          (28u)
+#define T55_OP_RENAMEAT         (35u)
+#define T55_OP_UNLINKAT         (36u)
+#define T55_OP_MKDIRAT          (37u)
+#define T55_OP_SYMLINKAT        (38u)
+#define T55_OP_LINKAT           (39u)
+#define T55_FIXED_FILE          (0x1u)
+#define T55_PATH_OFF            (0x360000u)
+#define T55_PATH2_OFF           (0x361000u)
+#define T55_HOW_OFF             (0x362000u)
+
+static void t55_how(uint32 off, unsigned long long flags,
+                    unsigned long long mode, unsigned long long resolve)
+{
+    u_put64(off + 0u, flags);
+    u_put64(off + 8u, mode);
+    u_put64(off + 16u, resolve);
+}
+
+static void t_t55(t_ctx *c)
+{
+    unsigned long sq_va;
+    unsigned long cq_va;
+    unsigned long sqe_va;
+    unsigned long long ud;
+    uint32 r;
+    uint32 i;
+    int fd;
+    int32 ofd;
+
+    /* ================= A. MADVISE(25) ================= */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+
+    ud = 0ull;
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_MADVISE,
+                   0, 0ull, 0x1000ull, 0u,
+                   0x5501ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, 0u, "T55 A: MADVISE 页对齐 advice=0 -> 0");
+    ck(ud == 0x5501ull, "T55 A: MADVISE CQE.user_data 回显");
+
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_MADVISE,
+                   0, 0ull, 0x2000ull, 0u,
+                   0x5502ull, 0u, 0u, 0u, 4u, &ud);
+    ck_u((unsigned long)r, 0u, "T55 A: MADVISE advice=DONTNEED -> 0");
+
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_MADVISE,
+                   0, 4096ull, 0x1000ull, 0u,
+                   0x5503ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, 0u, "T55 A: MADVISE off=4096,len=0 -> 0");
+
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_MADVISE,
+                   0, 0ull, 0x1000ull, 4096u,
+                   0x5504ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, 0u, "T55 A: MADVISE off=0,len=4096 -> 0");
+
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_MADVISE,
+                   0, 0ull, 0ull, 0u,
+                   0x5505ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, 0u, "T55 A: MADVISE addr=0 回 0（本层口径）");
+
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_MADVISE,
+                   0, 0ull, 0x1001ull, 0u,
+                   0x5506ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T55 A: MADVISE 非页对齐 -> -EINVAL");
+
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_MADVISE,
+                   0, 0ull, 0x1000ull, 0u,
+                   0x5507ull, 0u, 0u, 0u, 16u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T55 A: MADVISE advice=16 -> -EINVAL");
+
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_MADVISE,
+                   0, 0ull, 0x1000ull, 0u,
+                   0x5508ull, 0u, 0u, 0u, 99u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T55 A: MADVISE advice=99 -> -EINVAL");
+
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_MADVISE,
+                   0, 0ull, 0x1000ull, 0u,
+                   0x5509ull, 0u, 0u, 0u, 15u, &ud);
+    ck_u((unsigned long)r, 0u, "T55 A: MADVISE advice=15 上界 -> 0");
+
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_MADVISE,
+                   0, 0ull, 0x1000ull, 0u,
+                   0x550Aull, 0u, 0u, 0u, 18u, &ud);
+    ck_u((unsigned long)r, 0u, "T55 A: MADVISE advice=18 -> 0");
+
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_MADVISE,
+                   999, 0ull, 0x1000ull, 0u,
+                   0x550Bull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, 0u, "T55 A: MADVISE fd=999 忽略 fd -> 0");
+
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_MADVISE,
+                   0, 0ull, 0x1000ull, 0u,
+                   0x550Cull, 0u, T55_FIXED_FILE, 0u, 0u, &ud);
+    ck_u((unsigned long)r, 0u, "T55 A: MADVISE IOSQE_FIXED_FILE 接受 -> 0");
+
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_MADVISE,
+                   0, 0ull, 0x1000ull, 0u,
+                   0x550Dull, 0u, 0u, 1u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T55 A: MADVISE buf_index=1 -> -EINVAL");
+
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_MADVISE,
+                   0, 0ull, 0x1001ull, 0u,
+                   0x550Eull, 0u, T55_FIXED_FILE, 1u, 99u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T55 A: MADVISE fixed+buf_index 先 -EINVAL");
+
+    /* ================= B. OPENAT2(28) ================= */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 64u;
+    g_stat_mode = (uint32)(T_ST1_IFREG | T_ST1_0644);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+
+    u_put_str(T55_PATH_OFF, "a55.txt");
+    t55_how(T55_HOW_OFF, 0ull, 0ull, 0ull);
+    ud = 0ull;
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_OPENAT2,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_HOW_OFF),
+                   u_ptr(T55_PATH_OFF), 24u,
+                   0x5511ull, 0u, 0u, 0u, 0u, &ud);
+    ck((int32)r >= 3, "T55 B: OPENAT2 合法 how 相对路径打开成功");
+    ck(ud == 0x5511ull, "T55 B: OPENAT2 CQE.user_data 回显");
+    ck(strcmp(g_stat_path, "/a55.txt") == 0,
+       "T55 B: OPENAT2 解析成绝对路径 /a55.txt");
+    ofd = (int32)r;
+    (void)call(c, T_NR_CLOSE, (unsigned long)ofd, 0UL, 0UL, 0UL);
+
+    /* RESOLVE_NO_SYMLINKS(0x04) 打开成功 */
+    t55_how(T55_HOW_OFF, 0ull, 0ull, 0x04ull);
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_OPENAT2,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_HOW_OFF),
+                   u_ptr(T55_PATH_OFF), 24u,
+                   0x5512ull, 0u, 0u, 0u, 0u, &ud);
+    ck((int32)r >= 3, "T55 B: OPENAT2 RESOLVE_NO_SYMLINKS 成功");
+    ofd = (int32)r;
+    (void)call(c, T_NR_CLOSE, (unsigned long)ofd, 0UL, 0UL, 0UL);
+
+    /* how.flags 生效：how.flags=O_RDONLY，sqe->open_flags@28=O_WRONLY(1) */
+    t55_how(T55_HOW_OFF, 0ull, 0ull, 0ull);
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_OPENAT2,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_HOW_OFF),
+                   u_ptr(T55_PATH_OFF), 24u,
+                   0x5513ull, 0u, 0u, 0u, 1u, &ud);
+    ck((int32)r >= 3,
+       "T55 B: OPENAT2 how.flags=O_RDONLY 生效（忽略 sqe->open_flags=O_WRONLY）");
+    ofd = (int32)r;
+    (void)call(c, T_NR_CLOSE, (unsigned long)ofd, 0UL, 0UL, 0UL);
+
+    /* len 校验 */
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_OPENAT2,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_HOW_OFF),
+                   u_ptr(T55_PATH_OFF), 8u,
+                   0x5514ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T55 B: OPENAT2 len=8 -> -EINVAL");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_OPENAT2,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_HOW_OFF),
+                   u_ptr(T55_PATH_OFF), 0u,
+                   0x5515ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T55 B: OPENAT2 len=0 -> -EINVAL");
+
+    /* how=NULL -> EFAULT */
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_OPENAT2,
+                   (int32)T_AT_FDCWD, 0ull,
+                   u_ptr(T55_PATH_OFF), 24u,
+                   0x5516ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T55 B: OPENAT2 how=NULL -> -EFAULT");
+
+    /* 未知 resolve 位 0x40 -> EINVAL */
+    t55_how(T55_HOW_OFF, 0ull, 0ull, 0x40ull);
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_OPENAT2,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_HOW_OFF),
+                   u_ptr(T55_PATH_OFF), 24u,
+                   0x5517ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T55 B: OPENAT2 未知 resolve 位 -> -EINVAL");
+
+    /* path=NULL -> EFAULT */
+    t55_how(T55_HOW_OFF, 0ull, 0ull, 0ull);
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_OPENAT2,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_HOW_OFF),
+                   0ull, 24u,
+                   0x5518ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T55 B: OPENAT2 path=NULL -> -EFAULT");
+
+    /* 不存在路径 -> ENOENT */
+    g_stat_rc = -1;
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_OPENAT2,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_HOW_OFF),
+                   u_ptr(T55_PATH_OFF), 24u,
+                   0x5519ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENOENT),
+         "T55 B: OPENAT2 不存在路径 -> -ENOENT");
+    g_stat_rc = 0;
+
+    /* 相对路径 + 坏 dfd -> EBADF */
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_OPENAT2,
+                   999, (unsigned long long)u_ptr(T55_HOW_OFF),
+                   u_ptr(T55_PATH_OFF), 24u,
+                   0x551Aull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T55 B: OPENAT2 相对路径 + 坏 dfd -> -EBADF");
+
+    /* IOSQE_FIXED_FILE：how 合法 -> EBADF；how=NULL -> EFAULT；len=8 -> EINVAL */
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_OPENAT2,
+                   0, (unsigned long long)u_ptr(T55_HOW_OFF),
+                   u_ptr(T55_PATH_OFF), 24u,
+                   0x551Bull, 0u, T55_FIXED_FILE, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T55 B: OPENAT2 IOSQE_FIXED_FILE how 合法 -> -EBADF");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_OPENAT2,
+                   0, 0ull, u_ptr(T55_PATH_OFF), 24u,
+                   0x551Cull, 0u, T55_FIXED_FILE, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T55 B: OPENAT2 fixed + how=NULL 先 how 校验 -> -EFAULT");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_OPENAT2,
+                   0, (unsigned long long)u_ptr(T55_HOW_OFF),
+                   u_ptr(T55_PATH_OFF), 8u,
+                   0x551Dull, 0u, T55_FIXED_FILE, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T55 B: OPENAT2 fixed + len=8 -> -EINVAL");
+
+    /* buf_index=1 -> EINVAL（先于 fixed） */
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_OPENAT2,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_HOW_OFF),
+                   u_ptr(T55_PATH_OFF), 24u,
+                   0x551Eull, 0u, 0u, 1u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T55 B: OPENAT2 buf_index=1 -> -EINVAL");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_OPENAT2,
+                   0, 0ull, 0ull, 24u,
+                   0x551Full, 0u, T55_FIXED_FILE, 1u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T55 B: OPENAT2 fixed+buf_index 先 -EINVAL");
+
+    /* ================= C. RENAMEAT(35) ================= */
+    fresh(c);
+    g_vfs_rc = 0;
+    g_vfs_last = 0;
+    g_vfs_path[0] = 0;
+    g_vfs_path2[0] = 0;
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    u_put_str(T55_PATH_OFF, "/t55old");
+    u_put_str(T55_PATH2_OFF, "/t55new");
+
+    ud = 0ull;
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_RENAMEAT,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   u_ptr(T55_PATH_OFF), (uint32)(int32)T_AT_FDCWD,
+                   0x5521ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, 0u, "T55 C: RENAMEAT 合法参数 -> 0");
+    ck(ud == 0x5521ull, "T55 C: RENAMEAT CQE.user_data 回显");
+    ck(g_vfs_last == 'r', "T55 C: RENAMEAT 走 app_rename");
+    ck(strcmp(g_vfs_path, "/t55old") == 0, "T55 C: RENAMEAT 旧路径");
+    ck(strcmp(g_vfs_path2, "/t55new") == 0, "T55 C: RENAMEAT 新路径");
+
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_RENAMEAT,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   u_ptr(T55_PATH_OFF), (uint32)(int32)T_AT_FDCWD,
+                   0x5522ull, 0u, 0u, 0u, 1u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T55 C: RENAMEAT rename_flags=1 -> -EINVAL");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_RENAMEAT,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   u_ptr(T55_PATH_OFF), (uint32)(int32)T_AT_FDCWD,
+                   0x5523ull, 0u, 0u, 0u, 0x80000000u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T55 C: RENAMEAT rename_flags=0x80000000 -> -EINVAL");
+
+    g_vfs_rc = -9;
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_RENAMEAT,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   u_ptr(T55_PATH_OFF), (uint32)(int32)T_AT_FDCWD,
+                   0x5524ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EROFS),
+         "T55 C: RENAMEAT VFS -EROFS -> -EROFS");
+    g_vfs_rc = 0;
+
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_RENAMEAT,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   0ull, (uint32)(int32)T_AT_FDCWD,
+                   0x5525ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T55 C: RENAMEAT oldpath=NULL -> -EFAULT");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_RENAMEAT,
+                   (int32)T_AT_FDCWD, 0ull,
+                   u_ptr(T55_PATH_OFF), (uint32)(int32)T_AT_FDCWD,
+                   0x5526ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T55 C: RENAMEAT newpath=NULL -> -EFAULT");
+
+    u_put_str(T55_PATH_OFF, "");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_RENAMEAT,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   u_ptr(T55_PATH_OFF), (uint32)(int32)T_AT_FDCWD,
+                   0x5527ull, 0u, 0u, 0u, 1u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENOENT),
+         "T55 C: RENAMEAT 空旧路径优先于非零 flags -> -ENOENT");
+    u_put_str(T55_PATH_OFF, "/t55old");
+    u_put_str(T55_PATH2_OFF, "");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_RENAMEAT,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   u_ptr(T55_PATH_OFF), (uint32)(int32)T_AT_FDCWD,
+                   0x5528ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENOENT),
+         "T55 C: RENAMEAT 空新路径 -> -ENOENT");
+
+    /* 相对旧路径 + 坏 oldfd -> EBADF；绝对旧路径 + 相对新路径 + 坏 newfd -> EBADF */
+    u_put_str(T55_PATH_OFF, "rel55old");
+    u_put_str(T55_PATH2_OFF, "/t55new");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_RENAMEAT,
+                   999, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   u_ptr(T55_PATH_OFF), (uint32)(int32)T_AT_FDCWD,
+                   0x5529ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T55 C: RENAMEAT 相对旧路径 + 坏 oldfd -> -EBADF");
+    u_put_str(T55_PATH_OFF, "/t55old");
+    u_put_str(T55_PATH2_OFF, "rel55new");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_RENAMEAT,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   u_ptr(T55_PATH_OFF), 999u,
+                   0x552Aull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T55 C: RENAMEAT 相对新路径 + 坏 newfd -> -EBADF");
+    u_put_str(T55_PATH2_OFF, "/t55new");
+
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_RENAMEAT,
+                   0, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   u_ptr(T55_PATH_OFF), (uint32)(int32)T_AT_FDCWD,
+                   0x552Bull, 0u, T55_FIXED_FILE, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T55 C: RENAMEAT IOSQE_FIXED_FILE -> -EBADF");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_RENAMEAT,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   u_ptr(T55_PATH_OFF), (uint32)(int32)T_AT_FDCWD,
+                   0x552Cull, 0u, 0u, 1u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T55 C: RENAMEAT buf_index=1 -> -EINVAL");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_RENAMEAT,
+                   0, 0ull, 0ull, 0u,
+                   0x552Dull, 0u, T55_FIXED_FILE, 1u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T55 C: RENAMEAT fixed+buf_index 先 -EINVAL");
+
+    /* ================= D. UNLINKAT(36) ================= */
+    fresh(c);
+    g_vfs_rc = 0;
+    g_vfs_last = 0;
+    g_vfs_path[0] = 0;
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    u_put_str(T55_PATH_OFF, "/t55u.txt");
+
+    ud = 0ull;
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_UNLINKAT,
+                   (int32)T_AT_FDCWD, 0ull, u_ptr(T55_PATH_OFF), 0u,
+                   0x5531ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, 0u, "T55 D: UNLINKAT flags=0 -> 0");
+    ck(ud == 0x5531ull, "T55 D: UNLINKAT CQE.user_data 回显");
+    ck(g_vfs_last == 'u', "T55 D: UNLINKAT 走 app_unlink");
+    ck(strcmp(g_vfs_path, "/t55u.txt") == 0, "T55 D: UNLINKAT 路径");
+
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_UNLINKAT,
+                   (int32)T_AT_FDCWD, 0ull, u_ptr(T55_PATH_OFF), 0u,
+                   0x5532ull, 0u, 0u, 0u, 0x200u, &ud);
+    ck_u((unsigned long)r, 0u, "T55 D: UNLINKAT AT_REMOVEDIR -> 0");
+    ck(g_vfs_last == 'd', "T55 D: UNLINKAT+AT_REMOVEDIR 走 app_rmdir");
+
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_UNLINKAT,
+                   (int32)T_AT_FDCWD, 0ull, u_ptr(T55_PATH_OFF), 0u,
+                   0x5533ull, 0u, 0u, 0u, 0x80000000u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T55 D: UNLINKAT 未知 flags 0x80000000 -> -EINVAL");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_UNLINKAT,
+                   (int32)T_AT_FDCWD, 0ull, 0ull, 0u,
+                   0x5534ull, 0u, 0u, 0u, 0x80000000u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T55 D: UNLINKAT 未知 flags 先于路径拷贝（addr=NULL 仍 -EINVAL）");
+
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_UNLINKAT,
+                   (int32)T_AT_FDCWD, 0ull, 0ull, 0u,
+                   0x5535ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T55 D: UNLINKAT addr=NULL -> -EFAULT");
+
+    u_put_str(T55_PATH_OFF, "");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_UNLINKAT,
+                   (int32)T_AT_FDCWD, 0ull, u_ptr(T55_PATH_OFF), 0u,
+                   0x5536ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENOENT),
+         "T55 D: UNLINKAT 空路径 -> -ENOENT");
+    u_put_str(T55_PATH_OFF, "/t55u.txt");
+
+    g_vfs_rc = -1;
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_UNLINKAT,
+                   (int32)T_AT_FDCWD, 0ull, u_ptr(T55_PATH_OFF), 0u,
+                   0x5537ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENOENT),
+         "T55 D: UNLINKAT VFS ENOENT -> -ENOENT");
+    g_vfs_rc = 0;
+
+    u_put_str(T55_PATH_OFF, "rel55u");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_UNLINKAT,
+                   999, 0ull, u_ptr(T55_PATH_OFF), 0u,
+                   0x5538ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T55 D: UNLINKAT 相对路径 + 坏 dfd -> -EBADF");
+    u_put_str(T55_PATH_OFF, "/t55u.txt");
+
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_UNLINKAT,
+                   0, 0ull, u_ptr(T55_PATH_OFF), 0u,
+                   0x5539ull, 0u, T55_FIXED_FILE, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T55 D: UNLINKAT IOSQE_FIXED_FILE -> -EBADF");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_UNLINKAT,
+                   (int32)T_AT_FDCWD, 0ull, u_ptr(T55_PATH_OFF), 0u,
+                   0x553Aull, 0u, 0u, 1u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T55 D: UNLINKAT buf_index=1 -> -EINVAL");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_UNLINKAT,
+                   0, 0ull, 0ull, 0u,
+                   0x553Bull, 0u, T55_FIXED_FILE, 1u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T55 D: UNLINKAT fixed+buf_index 先 -EINVAL");
+
+    /* ================= E. MKDIRAT(37) ================= */
+    fresh(c);
+    g_vfs_rc = 0;
+    g_vfs_last = 0;
+    g_vfs_path[0] = 0;
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    u_put_str(T55_PATH_OFF, "t55nd");
+
+    ud = 0ull;
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_MKDIRAT,
+                   (int32)T_AT_FDCWD, 0ull, u_ptr(T55_PATH_OFF), 0755u,
+                   0x5541ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, 0u, "T55 E: MKDIRAT -> 0");
+    ck(ud == 0x5541ull, "T55 E: MKDIRAT CQE.user_data 回显");
+    ck(g_vfs_last == 'm', "T55 E: MKDIRAT 走 app_mkdir");
+    ck(strcmp(g_vfs_path, "/t55nd") == 0,
+       "T55 E: MKDIRAT 解析后路径 /t55nd");
+
+    g_vfs_rc = -9;
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_MKDIRAT,
+                   (int32)T_AT_FDCWD, 0ull, u_ptr(T55_PATH_OFF), 0755u,
+                   0x5542ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EROFS),
+         "T55 E: MKDIRAT VFS -EROFS -> -EROFS");
+    g_vfs_rc = -1;
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_MKDIRAT,
+                   (int32)T_AT_FDCWD, 0ull, u_ptr(T55_PATH_OFF), 0755u,
+                   0x5543ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENOENT),
+         "T55 E: MKDIRAT 父路径不存在 VFS ENOENT -> -ENOENT");
+    g_vfs_rc = 0;
+
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_MKDIRAT,
+                   (int32)T_AT_FDCWD, 0ull, 0ull, 0755u,
+                   0x5544ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T55 E: MKDIRAT addr=NULL -> -EFAULT");
+
+    u_put_str(T55_PATH_OFF, "");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_MKDIRAT,
+                   (int32)T_AT_FDCWD, 0ull, u_ptr(T55_PATH_OFF), 0755u,
+                   0x5545ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENOENT),
+         "T55 E: MKDIRAT 空路径 -> -ENOENT");
+
+    u_put_str(T55_PATH_OFF, "rel55d");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_MKDIRAT,
+                   999, 0ull, u_ptr(T55_PATH_OFF), 0755u,
+                   0x5546ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T55 E: MKDIRAT 相对路径 + 坏 dfd -> -EBADF");
+
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_MKDIRAT,
+                   0, 0ull, 0ull, 0755u,
+                   0x5547ull, 0u, T55_FIXED_FILE, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T55 E: MKDIRAT fixed 先于路径拷贝（addr=NULL 仍 -EBADF）");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_MKDIRAT,
+                   (int32)T_AT_FDCWD, 0ull, u_ptr(T55_PATH_OFF), 0755u,
+                   0x5548ull, 0u, 0u, 1u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T55 E: MKDIRAT buf_index=1 -> -EINVAL");
+
+    /* ================= F. SYMLINKAT(38) ================= */
+    fresh(c);
+    g_stat_rc = -1;
+    g_stat_size = 64u;
+    g_stat_mode = (uint32)(T_ST1_IFREG | T_ST1_0644);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    u_put_str(T55_PATH_OFF, "/t55tg");
+    u_put_str(T55_PATH2_OFF, "/t55lnk");
+
+    ud = 0ull;
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_SYMLINKAT,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   u_ptr(T55_PATH_OFF), 0u,
+                   0x5551ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EROFS),
+         "T55 F: SYMLINKAT 目标不存在 -> -EROFS");
+    ck(ud == 0x5551ull, "T55 F: SYMLINKAT CQE.user_data 回显");
+
+    g_stat_rc = 0;
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_SYMLINKAT,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   u_ptr(T55_PATH_OFF), 0u,
+                   0x5552ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EEXIST),
+         "T55 F: SYMLINKAT 目标已存在 -> -EEXIST");
+
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_SYMLINKAT,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   0ull, 0u,
+                   0x5553ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T55 F: SYMLINKAT target=NULL -> -EFAULT");
+
+    u_put_str(T55_PATH_OFF, "");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_SYMLINKAT,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   u_ptr(T55_PATH_OFF), 0u,
+                   0x5554ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENOENT),
+         "T55 F: SYMLINKAT 空 target -> -ENOENT");
+    u_put_str(T55_PATH_OFF, "/t55tg");
+
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_SYMLINKAT,
+                   (int32)T_AT_FDCWD, 0ull, u_ptr(T55_PATH_OFF), 0u,
+                   0x5555ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T55 F: SYMLINKAT linkpath=NULL -> -EFAULT");
+
+    u_put_str(T55_PATH2_OFF, "");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_SYMLINKAT,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   u_ptr(T55_PATH_OFF), 0u,
+                   0x5556ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENOENT),
+         "T55 F: SYMLINKAT 空 linkpath -> -ENOENT");
+
+    u_put_str(T55_PATH2_OFF, "lnkrel");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_SYMLINKAT,
+                   999, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   u_ptr(T55_PATH_OFF), 0u,
+                   0x5557ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T55 F: SYMLINKAT 相对 linkpath + 坏 newdfd -> -EBADF");
+
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_SYMLINKAT,
+                   0, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   0ull, 0u,
+                   0x5558ull, 0u, T55_FIXED_FILE, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T55 F: SYMLINKAT IOSQE_FIXED_FILE 先于 target 拷贝 -> -EBADF");
+
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_SYMLINKAT,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   u_ptr(T55_PATH_OFF), 0u,
+                   0x5559ull, 0u, 0u, 1u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T55 F: SYMLINKAT buf_index=1 -> -EINVAL");
+
+    /* ================= G. LINKAT(39) ================= */
+    fresh(c);
+    g_stat_rc = -1;
+    g_stat_size = 64u;
+    g_stat_mode = (uint32)(T_ST1_IFREG | T_ST1_0644);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    u_put_str(T55_PATH_OFF, "/t55old");
+    u_put_str(T55_PATH2_OFF, "/t55new");
+
+    ud = 0ull;
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_LINKAT,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   u_ptr(T55_PATH_OFF), (uint32)(int32)T_AT_FDCWD,
+                   0x5561ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EROFS),
+         "T55 G: LINKAT 新名不存在 -> -EROFS");
+    ck(ud == 0x5561ull, "T55 G: LINKAT CQE.user_data 回显");
+
+    g_stat_rc = 0;
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_LINKAT,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   u_ptr(T55_PATH_OFF), (uint32)(int32)T_AT_FDCWD,
+                   0x5562ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EEXIST),
+         "T55 G: LINKAT 新名已存在 -> -EEXIST");
+
+    g_stat_rc = -1;
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_LINKAT,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   u_ptr(T55_PATH_OFF), (uint32)(int32)T_AT_FDCWD,
+                   0x5563ull, 0u, 0u, 0u, 0x400u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EROFS),
+         "T55 G: LINKAT flags=AT_SYMLINK_FOLLOW 接受 -> -EROFS");
+    g_stat_rc = 0;
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_LINKAT,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   u_ptr(T55_PATH_OFF), (uint32)(int32)T_AT_FDCWD,
+                   0x5564ull, 0u, 0u, 0u, 0x400u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EEXIST),
+         "T55 G: LINKAT flags=AT_SYMLINK_FOLLOW 已存在 -> -EEXIST");
+
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_LINKAT,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   u_ptr(T55_PATH_OFF), (uint32)(int32)T_AT_FDCWD,
+                   0x5565ull, 0u, 0u, 0u, 1u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T55 G: LINKAT flags=1 -> -EINVAL");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_LINKAT,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   u_ptr(T55_PATH_OFF), (uint32)(int32)T_AT_FDCWD,
+                   0x5566ull, 0u, 0u, 0u, 0x80000000u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T55 G: LINKAT flags=0x80000000 -> -EINVAL");
+
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_LINKAT,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   0ull, (uint32)(int32)T_AT_FDCWD,
+                   0x5567ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T55 G: LINKAT oldpath=NULL -> -EFAULT");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_LINKAT,
+                   (int32)T_AT_FDCWD, 0ull,
+                   u_ptr(T55_PATH_OFF), (uint32)(int32)T_AT_FDCWD,
+                   0x5568ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T55 G: LINKAT newpath=NULL -> -EFAULT");
+
+    u_put_str(T55_PATH_OFF, "");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_LINKAT,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   u_ptr(T55_PATH_OFF), (uint32)(int32)T_AT_FDCWD,
+                   0x5569ull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENOENT),
+         "T55 G: LINKAT 空 oldpath -> -ENOENT");
+    u_put_str(T55_PATH_OFF, "/t55old");
+    u_put_str(T55_PATH2_OFF, "");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_LINKAT,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   u_ptr(T55_PATH_OFF), (uint32)(int32)T_AT_FDCWD,
+                   0x556Aull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENOENT),
+         "T55 G: LINKAT 空 newpath -> -ENOENT");
+
+    u_put_str(T55_PATH_OFF, "rel55old");
+    u_put_str(T55_PATH2_OFF, "/t55new");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_LINKAT,
+                   999, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   u_ptr(T55_PATH_OFF), (uint32)(int32)T_AT_FDCWD,
+                   0x556Bull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T55 G: LINKAT 相对 oldpath + 坏 oldfd -> -EBADF");
+    u_put_str(T55_PATH_OFF, "/t55old");
+    u_put_str(T55_PATH2_OFF, "rel55new");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_LINKAT,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   u_ptr(T55_PATH_OFF), 999u,
+                   0x556Cull, 0u, 0u, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T55 G: LINKAT 相对 newpath + 坏 newfd -> -EBADF");
+    u_put_str(T55_PATH2_OFF, "/t55new");
+
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_LINKAT,
+                   0, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   u_ptr(T55_PATH_OFF), (uint32)(int32)T_AT_FDCWD,
+                   0x556Dull, 0u, T55_FIXED_FILE, 0u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T55 G: LINKAT IOSQE_FIXED_FILE -> -EBADF");
+    r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T55_OP_LINKAT,
+                   (int32)T_AT_FDCWD, (unsigned long long)u_ptr(T55_PATH2_OFF),
+                   u_ptr(T55_PATH_OFF), (uint32)(int32)T_AT_FDCWD,
+                   0x556Eull, 0u, 0u, 1u, 0u, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T55 G: LINKAT buf_index=1 -> -EINVAL");
+
+    /* ================= H. REGISTER_PROBE ================= */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    memset(&g_user[T52_PROBE_OFF], 0, 1024u);
+    t52_reg_ck(c, fd, 8u, u_ptr(T52_PROBE_OFF), 64u, 0,
+               "T55 H: REGISTER_PROBE nr=64 -> 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (25u * 8u) + 2u], 1u,
+         "T55 H: probe op25(MADVISE) supported=1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (28u * 8u) + 2u], 1u,
+         "T55 H: probe op28(OPENAT2) supported=1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (35u * 8u) + 2u], 1u,
+         "T55 H: probe op35(RENAMEAT) supported=1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (36u * 8u) + 2u], 1u,
+         "T55 H: probe op36(UNLINKAT) supported=1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (37u * 8u) + 2u], 1u,
+         "T55 H: probe op37(MKDIRAT) supported=1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (38u * 8u) + 2u], 1u,
+         "T55 H: probe op38(SYMLINKAT) supported=1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (39u * 8u) + 2u], 1u,
+         "T55 H: probe op39(LINKAT) supported=1");
+    for(i = 0u; i < 64u; i++)
+    {
+        uint32 keep = 0u;
+
+        if((i == 0u) || (i == 1u) || (i == 2u) || (i == 3u) ||
+           (i == 4u) || (i == 5u) || (i == 17u) || (i == 18u) ||
+           (i == 19u) || (i == 21u) || (i == 22u) || (i == 23u) ||
+           (i == 24u) || (i == 25u) || (i == 28u) || (i == 35u) ||
+           (i == 36u) || (i == 37u) || (i == 38u) || (i == 39u))
+        {
+            keep = 1u;
+        }
+        ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
+             (unsigned long)keep, "T55 H: probe 支持位 20 个为 1、其余为 0");
+    }
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
+         "T55 H: probe op6(POLL_ADD) 仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (11u * 8u) + 2u], 0u,
+         "T55 H: probe op11(TIMEOUT) 仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (20u * 8u) + 2u], 0u,
+         "T55 H: probe op20 仍为 0");
+
+    fresh(c);
 }
 
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
@@ -40111,6 +40851,7 @@ int main(void)
     t_t52(&c);
     t_t53(&c);
     t_t54(&c);
+    t_t55(&c);
     t_t27(&c);
     t_t28(&c);
     t_t29(&c);
