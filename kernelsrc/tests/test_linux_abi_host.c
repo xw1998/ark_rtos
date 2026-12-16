@@ -29121,14 +29121,14 @@ static void t_t54(t_ctx *c)
            || (i == 29u) || (i == 6u) || (i == 7u)
 #endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
-           || (i == 9u) || (i == 10u) || (i == 13u) || (i == 16u) || (i == 26u) || (i == 27u) || (i == 45u) || (i == 47u) || (i == 48u)
+           || (i == 9u) || (i == 10u) || (i == 13u) || (i == 16u) || (i == 26u) || (i == 27u) || (i == 45u) || (i == 47u) || (i == 48u) || (i == 56u) || (i == 57u)
 #endif
            )
         {
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T54 E: probe 支持位 T68 起 SELECT&&SOCKET 档 46 个 / 仅 SOCKET 档 43 个 / 仅 SELECT 档 37 个 / 都无 34 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0）");
+             (unsigned long)keep, "T54 E: probe 支持位 T69 起 SELECT&&SOCKET 档 48 个 / 仅 SOCKET 档 45 个 / 仅 SELECT 档 37 个 / 都无 34 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0）");
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
@@ -29194,6 +29194,17 @@ static void t_t54(t_ctx *c)
          "T54 E: probe op12(TIMEOUT_REMOVE) T67 起为 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (14u * 8u) + 2u], 1u,
          "T54 E: probe op14(ASYNC_CANCEL) T68 起为 1");
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 1u,
+         "T54 E: probe op56(BIND) T69 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (57u * 8u) + 2u], 1u,
+         "T54 E: probe op57(LISTEN) T69 起为 1");
+#else
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 0u,
+         "T54 E: probe op56(BIND) 非 SOCKET 档为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (57u * 8u) + 2u], 0u,
+         "T54 E: probe op57(LISTEN) 非 SOCKET 档为 0");
+#endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (25u * 8u) + 2u], 1u,
          "T54 E: probe op25(MADVISE) T55 起为 1（旧断言订正）");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (20u * 8u) + 2u], 1u,
@@ -29936,14 +29947,14 @@ static void t_t55(t_ctx *c)
            || (i == 29u) || (i == 6u) || (i == 7u)
 #endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
-           || (i == 9u) || (i == 10u) || (i == 13u) || (i == 16u) || (i == 26u) || (i == 27u) || (i == 45u) || (i == 47u) || (i == 48u)
+           || (i == 9u) || (i == 10u) || (i == 13u) || (i == 16u) || (i == 26u) || (i == 27u) || (i == 45u) || (i == 47u) || (i == 48u) || (i == 56u) || (i == 57u)
 #endif
            )
         {
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T55 H: probe 支持位 T68 起 SELECT&&SOCKET 档 46 个 / 仅 SOCKET 档 43 个 / 仅 SELECT 档 37 个 / 都无 34 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0）");
+             (unsigned long)keep, "T55 H: probe 支持位 T69 起 SELECT&&SOCKET 档 48 个 / 仅 SOCKET 档 45 个 / 仅 SELECT 档 37 个 / 都无 34 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0）");
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
@@ -30009,6 +30020,17 @@ static void t_t55(t_ctx *c)
          "T55 H: probe op12(TIMEOUT_REMOVE) T67 起为 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (14u * 8u) + 2u], 1u,
          "T55 H: probe op14(ASYNC_CANCEL) T68 起为 1");
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 1u,
+         "T55 H: probe op56(BIND) T69 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (57u * 8u) + 2u], 1u,
+         "T55 H: probe op57(LISTEN) T69 起为 1");
+#else
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 0u,
+         "T55 H: probe op56(BIND) 非 SOCKET 档为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (57u * 8u) + 2u], 0u,
+         "T55 H: probe op57(LISTEN) 非 SOCKET 档为 0");
+#endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (20u * 8u) + 2u], 1u,
          "T55 H: probe op20(FILES_UPDATE) T59 起为 1（旧断言订正）");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (54u * 8u) + 2u], 1u,
@@ -30491,6 +30513,17 @@ static void t_t56(t_ctx *c)
          "T56 G: probe op12(TIMEOUT_REMOVE) T67 起为 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (14u * 8u) + 2u], 1u,
          "T56 G: probe op14(ASYNC_CANCEL) T68 起为 1");
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 1u,
+         "T56 G: probe op56(BIND) T69 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (57u * 8u) + 2u], 1u,
+         "T56 G: probe op57(LISTEN) T69 起为 1");
+#else
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 0u,
+         "T56 G: probe op56(BIND) 非 SOCKET 档为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (57u * 8u) + 2u], 0u,
+         "T56 G: probe op57(LISTEN) 非 SOCKET 档为 0");
+#endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (20u * 8u) + 2u], 1u,
          "T56 G: probe op20(FILES_UPDATE) supported=1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (40u * 8u) + 2u], 0u,
@@ -30854,14 +30887,14 @@ static void t_t57(t_ctx *c)
            || (i == 29u) || (i == 6u) || (i == 7u)
 #endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
-           || (i == 9u) || (i == 10u) || (i == 13u) || (i == 16u) || (i == 26u) || (i == 27u) || (i == 45u) || (i == 47u) || (i == 48u)
+           || (i == 9u) || (i == 10u) || (i == 13u) || (i == 16u) || (i == 26u) || (i == 27u) || (i == 45u) || (i == 47u) || (i == 48u) || (i == 56u) || (i == 57u)
 #endif
            )
         {
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T57 H: probe 支持位 T68 起 SELECT&&SOCKET 档 46 个 / 仅 SOCKET 档 43 个 / 仅 SELECT 档 37 个 / 都无 34 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0）");
+             (unsigned long)keep, "T57 H: probe 支持位 T69 起 SELECT&&SOCKET 档 48 个 / 仅 SOCKET 档 45 个 / 仅 SELECT 档 37 个 / 都无 34 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0）");
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
@@ -30927,6 +30960,17 @@ static void t_t57(t_ctx *c)
          "T57 H: probe op12(TIMEOUT_REMOVE) T67 起为 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (14u * 8u) + 2u], 1u,
          "T57 H: probe op14(ASYNC_CANCEL) T68 起为 1");
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 1u,
+         "T57 H: probe op56(BIND) T69 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (57u * 8u) + 2u], 1u,
+         "T57 H: probe op57(LISTEN) T69 起为 1");
+#else
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 0u,
+         "T57 H: probe op56(BIND) 非 SOCKET 档为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (57u * 8u) + 2u], 0u,
+         "T57 H: probe op57(LISTEN) 非 SOCKET 档为 0");
+#endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (30u * 8u) + 2u], 1u,
          "T57 H: probe op30(SPLICE) T58 起为 1（旧断言订正）");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (33u * 8u) + 2u], 1u,
@@ -31596,14 +31640,14 @@ static void t_t58(t_ctx *c)
            || (i == 29u) || (i == 6u) || (i == 7u)
 #endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
-           || (i == 9u) || (i == 10u) || (i == 13u) || (i == 16u) || (i == 26u) || (i == 27u) || (i == 45u) || (i == 47u) || (i == 48u)
+           || (i == 9u) || (i == 10u) || (i == 13u) || (i == 16u) || (i == 26u) || (i == 27u) || (i == 45u) || (i == 47u) || (i == 48u) || (i == 56u) || (i == 57u)
 #endif
            )
         {
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T58 J: probe 支持位 T68 起 SELECT&&SOCKET 档 46 个 / 仅 SOCKET 档 43 个 / 仅 SELECT 档 37 个 / 都无 34 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0）");
+             (unsigned long)keep, "T58 J: probe 支持位 T69 起 SELECT&&SOCKET 档 48 个 / 仅 SOCKET 档 45 个 / 仅 SELECT 档 37 个 / 都无 34 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0）");
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
@@ -31669,6 +31713,17 @@ static void t_t58(t_ctx *c)
          "T58 J: probe op12(TIMEOUT_REMOVE) T67 起为 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (14u * 8u) + 2u], 1u,
          "T58 J: probe op14(ASYNC_CANCEL) T68 起为 1");
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 1u,
+         "T58 J: probe op56(BIND) T69 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (57u * 8u) + 2u], 1u,
+         "T58 J: probe op57(LISTEN) T69 起为 1");
+#else
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 0u,
+         "T58 J: probe op56(BIND) 非 SOCKET 档为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (57u * 8u) + 2u], 0u,
+         "T58 J: probe op57(LISTEN) 非 SOCKET 档为 0");
+#endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (20u * 8u) + 2u], 1u,
          "T58 J: probe op20(FILES_UPDATE) T59 起为 1（旧断言订正）");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (54u * 8u) + 2u], 1u,
@@ -32502,14 +32557,14 @@ static void t_t59(t_ctx *c)
            || (i == 29u) || (i == 6u) || (i == 7u)
 #endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
-           || (i == 9u) || (i == 10u) || (i == 13u) || (i == 16u) || (i == 26u) || (i == 27u) || (i == 45u) || (i == 47u) || (i == 48u)
+           || (i == 9u) || (i == 10u) || (i == 13u) || (i == 16u) || (i == 26u) || (i == 27u) || (i == 45u) || (i == 47u) || (i == 48u) || (i == 56u) || (i == 57u)
 #endif
            )
         {
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T59 H: probe 支持位 T68 起 SELECT&&SOCKET 档 46 个 / 仅 SOCKET 档 43 个 / 仅 SELECT 档 37 个 / 都无 34 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0）");
+             (unsigned long)keep, "T59 H: probe 支持位 T69 起 SELECT&&SOCKET 档 48 个 / 仅 SOCKET 档 45 个 / 仅 SELECT 档 37 个 / 都无 34 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0）");
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
@@ -32575,6 +32630,17 @@ static void t_t59(t_ctx *c)
          "T59 H: probe op12(TIMEOUT_REMOVE) T67 起为 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (14u * 8u) + 2u], 1u,
          "T59 H: probe op14(ASYNC_CANCEL) T68 起为 1");
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 1u,
+         "T59 H: probe op56(BIND) T69 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (57u * 8u) + 2u], 1u,
+         "T59 H: probe op57(LISTEN) T69 起为 1");
+#else
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 0u,
+         "T59 H: probe op56(BIND) 非 SOCKET 档为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (57u * 8u) + 2u], 0u,
+         "T59 H: probe op57(LISTEN) 非 SOCKET 档为 0");
+#endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (40u * 8u) + 2u], 0u,
          "T59 H: probe op40 仍为 0");
 
@@ -32958,6 +33024,17 @@ static void t_t60(t_ctx *c)
          "T60 I: probe op12(TIMEOUT_REMOVE) T67 起为 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (14u * 8u) + 2u], 1u,
          "T60 I: probe op14(ASYNC_CANCEL) T68 起为 1");
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 1u,
+         "T60 I: probe op56(BIND) T69 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (57u * 8u) + 2u], 1u,
+         "T60 I: probe op57(LISTEN) T69 起为 1");
+#else
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 0u,
+         "T60 I: probe op56(BIND) 非 SOCKET 档为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (57u * 8u) + 2u], 0u,
+         "T60 I: probe op57(LISTEN) 非 SOCKET 档为 0");
+#endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (40u * 8u) + 2u], 0u,
          "T60 I: probe op40 仍为 0");
     fresh(c);
@@ -33418,6 +33495,17 @@ static void t_t61(t_ctx *c)
          "T61 G: probe op12(TIMEOUT_REMOVE) T67 起为 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (14u * 8u) + 2u], 1u,
          "T61 G: probe op14(ASYNC_CANCEL) T68 起为 1");
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 1u,
+         "T61 G: probe op56(BIND) T69 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (57u * 8u) + 2u], 1u,
+         "T61 G: probe op57(LISTEN) T69 起为 1");
+#else
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 0u,
+         "T61 G: probe op56(BIND) 非 SOCKET 档为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (57u * 8u) + 2u], 0u,
+         "T61 G: probe op57(LISTEN) 非 SOCKET 档为 0");
+#endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (40u * 8u) + 2u], 0u,
          "T61 G: probe op40 仍为 0");
     for(i = 0u; i < 64u; i++)
@@ -33432,7 +33520,7 @@ static void t_t61(t_ctx *c)
            (i == 35u) || (i == 36u) || (i == 37u) || (i == 38u) ||
            (i == 39u) || (i == 41u) || (i == 42u) || (i == 43u) ||
            (i == 9u) || (i == 10u) || (i == 13u) || (i == 16u) || (i == 26u) || (i == 27u) || (i == 44u) || (i == 45u) ||
-           (i == 11u) || (i == 12u) || (i == 14u) || (i == 47u) || (i == 48u) ||
+           (i == 11u) || (i == 12u) || (i == 14u) || (i == 47u) || (i == 48u) || (i == 56u) || (i == 57u) ||
            (i == 54u) || (i == 55u)
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
            || (i == 29u) || (i == 6u) || (i == 7u)
@@ -33443,7 +33531,7 @@ static void t_t61(t_ctx *c)
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
              (unsigned long)keep,
-             "T61 G: probe 支持位 T68 起 SELECT&&SOCKET 档 46 个 / 仅 SOCKET 档 43 个 / 仅 SELECT 档 37 个 / 都无 34 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0）");
+             "T61 G: probe 支持位 T69 起 SELECT&&SOCKET 档 48 个 / 仅 SOCKET 档 45 个 / 仅 SELECT 档 37 个 / 都无 34 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0）");
     }
     fresh(c);
 }
@@ -34226,6 +34314,10 @@ static void t_t63(t_ctx *c)
          "T63 A: probe op27(RECV) supported=1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (45u * 8u) + 2u], 1u,
          "T63 A: probe op45(SOCKET) supported=1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 1u,
+         "T63 A: probe op56(BIND) T69 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (57u * 8u) + 2u], 1u,
+         "T63 A: probe op57(LISTEN) T69 起为 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (13u * 8u) + 2u], 1u,
          "T63 A: probe op13(ACCEPT) T64 起为 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (16u * 8u) + 2u], 1u,
@@ -34236,9 +34328,9 @@ static void t_t63(t_ctx *c)
         ones += (uint32)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u];
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
-    ck_u(ones, 46u, "T63 A: probe 共 46 位为 1（SELECT+SOCKET，含 T67 op11/op12 与 T68 op14）");
+    ck_u(ones, 48u, "T63 A: probe 共 48 位为 1（SELECT+SOCKET，含 T67 op11/op12、T68 op14 与 T69 op56/op57）");
 #else
-    ck_u(ones, 43u, "T63 A: probe 共 43 位为 1（含 T67 op11/op12 与 T68 op14）");
+    ck_u(ones, 45u, "T63 A: probe 共 45 位为 1（含 T67 op11/op12、T68 op14 与 T69 op56/op57）");
 #endif
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 1u,
@@ -35085,15 +35177,19 @@ static void t_t64(t_ctx *c)
          "T64 A: probe op27(RECV) 仍为 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (45u * 8u) + 2u], 1u,
          "T64 A: probe op45(SOCKET) 仍为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 1u,
+         "T64 A: probe op56(BIND) T69 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (57u * 8u) + 2u], 1u,
+         "T64 A: probe op57(LISTEN) T69 起为 1");
     ones = 0u;
     for(i = 0u; i < 64u; i++)
     {
         ones += (uint32)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u];
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
-    ck_u(ones, 46u, "T64 A: probe 共 46 位为 1（SELECT+SOCKET，含 T67 op11/op12 与 T68 op14）");
+    ck_u(ones, 48u, "T64 A: probe 共 48 位为 1（SELECT+SOCKET，含 T67 op11/op12、T68 op14 与 T69 op56/op57）");
 #else
-    ck_u(ones, 43u, "T64 A: probe 共 43 位为 1（含 T67 op11/op12 与 T68 op14）");
+    ck_u(ones, 45u, "T64 A: probe 共 45 位为 1（含 T67 op11/op12、T68 op14 与 T69 op56/op57）");
 #endif
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 1u,
@@ -35968,15 +36064,19 @@ static void t_t65(t_ctx *c)
          "T65 A: probe op27(RECV) 仍为 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (45u * 8u) + 2u], 1u,
          "T65 A: probe op45(SOCKET) 仍为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 1u,
+         "T65 A: probe op56(BIND) T69 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (57u * 8u) + 2u], 1u,
+         "T65 A: probe op57(LISTEN) T69 起为 1");
     ones = 0u;
     for(i = 0u; i < 64u; i++)
     {
         ones += (uint32)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u];
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
-    ck_u(ones, 46u, "T65 A: probe 共 46 位为 1（SELECT+SOCKET，含 T67 op11/op12 与 T68 op14）");
+    ck_u(ones, 48u, "T65 A: probe 共 48 位为 1（SELECT+SOCKET，含 T67 op11/op12、T68 op14 与 T69 op56/op57）");
 #else
-    ck_u(ones, 43u, "T65 A: probe 共 43 位为 1（含 T67 op11/op12 与 T68 op14）");
+    ck_u(ones, 45u, "T65 A: probe 共 45 位为 1（含 T67 op11/op12、T68 op14 与 T69 op56/op57）");
 #endif
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 1u,
@@ -36802,12 +36902,23 @@ static void t_t66(t_ctx *c)
          "T66 A: probe op12(TIMEOUT_REMOVE) T67 起为 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (14u * 8u) + 2u], 1u,
          "T66 A: probe op14(ASYNC_CANCEL) T68 起为 1");
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 1u,
+         "T66 A: probe op56(BIND) T69 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (57u * 8u) + 2u], 1u,
+         "T66 A: probe op57(LISTEN) T69 起为 1");
+#else
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 0u,
+         "T66 A: probe op56(BIND) 非 SOCKET 档为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (57u * 8u) + 2u], 0u,
+         "T66 A: probe op57(LISTEN) 非 SOCKET 档为 0");
+#endif
     ones = 0u;
     for(i = 0u; i < 64u; i++)
     {
         ones += (uint32)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u];
     }
-    ck_u(ones, 46u, "T66 A: probe 共 46 位为 1（含 op6/op7/op29 与 T67 op11/op12、T68 op14）");
+    ck_u(ones, 48u, "T66 A: probe 共 48 位为 1（含 op6/op7/op29、T67 op11/op12、T68 op14 与 T69 op56/op57）");
 
     /* ================= B. POLL_ADD：挂起 / 扫描完成 / HUP / ERR / eventfd / memfd ================= */
     fresh(c);
@@ -37585,15 +37696,26 @@ static void t_t67(t_ctx *c)
          "T67 A: probe op12(TIMEOUT_REMOVE)=1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (14u * 8u) + 2u], 1u,
          "T67 A: probe op14(ASYNC_CANCEL) T68 起为 1");
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 1u,
+         "T67 A: probe op56(BIND) T69 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (57u * 8u) + 2u], 1u,
+         "T67 A: probe op57(LISTEN) T69 起为 1");
+#else
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 0u,
+         "T67 A: probe op56(BIND) 非 SOCKET 档为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (57u * 8u) + 2u], 0u,
+         "T67 A: probe op57(LISTEN) 非 SOCKET 档为 0");
+#endif
     ones = 0u;
     for(i = 0u; i < 64u; i++)
     {
         ones += (uint32)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u];
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1) && (ARKRTOS_USE_LINUX_SOCKET == 1)
-    ck_u(ones, 46u, "T67 A: probe 共 46 位为 1（SELECT+SOCKET，含 T68 op14）");
+    ck_u(ones, 48u, "T67 A: probe 共 48 位为 1（SELECT+SOCKET，含 T68 op14 与 T69 op56/op57）");
 #elif (ARKRTOS_USE_LINUX_SOCKET == 1)
-    ck_u(ones, 43u, "T67 A: probe 共 43 位为 1（仅 SOCKET，含 T68 op14）");
+    ck_u(ones, 45u, "T67 A: probe 共 45 位为 1（仅 SOCKET，含 T68 op14 与 T69 op56/op57）");
 #elif (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u(ones, 37u, "T67 A: probe 共 37 位为 1（仅 SELECT，含 T68 op14）");
 #else
@@ -38310,15 +38432,26 @@ static void t_t68(t_ctx *c)
                "T68 A: REGISTER_PROBE nr=64 -> 0");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (14u * 8u) + 2u], 1u,
          "T68 A: probe op14(ASYNC_CANCEL)=1");
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 1u,
+         "T68 A: probe op56(BIND) T69 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (57u * 8u) + 2u], 1u,
+         "T68 A: probe op57(LISTEN) T69 起为 1");
+#else
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 0u,
+         "T68 A: probe op56(BIND) 非 SOCKET 档为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (57u * 8u) + 2u], 0u,
+         "T68 A: probe op57(LISTEN) 非 SOCKET 档为 0");
+#endif
     ones = 0u;
     for(i = 0u; i < 64u; i++)
     {
         ones += (uint32)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u];
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1) && (ARKRTOS_USE_LINUX_SOCKET == 1)
-    ck_u(ones, 46u, "T68 A: probe 共 46 位为 1（SELECT+SOCKET）");
+    ck_u(ones, 48u, "T68 A: probe 共 48 位为 1（SELECT+SOCKET，含 T69 op56/op57）");
 #elif (ARKRTOS_USE_LINUX_SOCKET == 1)
-    ck_u(ones, 43u, "T68 A: probe 共 43 位为 1（仅 SOCKET）");
+    ck_u(ones, 45u, "T68 A: probe 共 45 位为 1（仅 SOCKET，含 T69 op56/op57）");
 #elif (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u(ones, 37u, "T68 A: probe 共 37 位为 1（仅 SELECT）");
 #else
@@ -38804,6 +38937,552 @@ static void t_t68(t_ctx *c)
     g_ms = saved_ms;
 }
 #endif
+
+#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+/* ================================================== T69：io_uring 同步 opcode 扩展
+ * BIND(56) / LISTEN(57) 受限真实现（仅 SOCKET 档编入）。
+ * 判据见 docs/Linux二进制100%兼容-T69-io_uring同步opcode扩展-BIND-LISTEN-选型与判据.md §2。 */
+#define T69_OP_BIND           (56u)
+#define T69_OP_LISTEN         (57u)
+#define T69_FIXED_FILE        (0x1u)
+#define T69_IO_LINK           (0x4u)
+#define T69_BAD_FLAG          (0x80u)
+#define T69_SA_OFF            (0x3F5000u)
+#define T69_FDS_OFF           (0x3F5100u)
+
+static void t69_probe(t_ctx *c)
+{
+    int ring;
+    unsigned long sq_va, cq_va, sqe_va;
+    uint32 i, ones;
+
+    fresh(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    memset(&g_user[T52_PROBE_OFF], 0, 1024u);
+    t52_reg_ck(c, ring, 8u, u_ptr(T52_PROBE_OFF), 64u, 0,
+               "T69 P: REGISTER_PROBE nr=64 -> 0");
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 1u,
+         "T69 P: probe op56(BIND) SOCKET 档为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (57u * 8u) + 2u], 1u,
+         "T69 P: probe op57(LISTEN) SOCKET 档为 1");
+#else
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 0u,
+         "T69 P: probe op56(BIND) 非 SOCKET 档为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (57u * 8u) + 2u], 0u,
+         "T69 P: probe op57(LISTEN) 非 SOCKET 档为 0");
+#endif
+    ones = 0u;
+    for(i = 0u; i < 64u; i++)
+    {
+        ones += (uint32)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u];
+    }
+#if (ARKRTOS_USE_LINUX_SELECT == 1) && (ARKRTOS_USE_LINUX_SOCKET == 1)
+    ck_u(ones, 48u, "T69 P: probe 共 48 位为 1（SELECT+SOCKET）");
+#elif (ARKRTOS_USE_LINUX_SOCKET == 1)
+    ck_u(ones, 45u, "T69 P: probe 共 45 位为 1（仅 SOCKET）");
+#elif (ARKRTOS_USE_LINUX_SELECT == 1)
+    ck_u(ones, 37u, "T69 P: probe 共 37 位为 1（仅 SELECT）");
+#else
+    ck_u(ones, 34u, "T69 P: probe 共 34 位为 1（无 SELECT/SOCKET）");
+#endif
+    fresh(c);
+}
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+typedef struct t69_spec_s
+{
+    uint8  opcode;
+    int32  fd;
+    unsigned long long off;
+    unsigned long long addr;
+    uint32 len;
+    uint32 f28;
+    uint8  flags;
+    uint16 bindex;
+    uint32 findex;
+    uint32 ioprio;
+    uint32 pers;
+    unsigned long long addr3;
+    unsigned long long ud;
+} t69_spec;
+
+static t69_spec t69_def(uint8 opcode, int32 fd, unsigned long long ud)
+{
+    t69_spec s;
+
+    memset(&s, 0, sizeof(s));
+    s.opcode = opcode;
+    s.fd = fd;
+    s.ud = ud;
+    return s;
+}
+
+static int32 t69_go(t_ctx *c, int ring, unsigned long sq_va,
+                    unsigned long cq_va, unsigned long sqe_va,
+                    const t69_spec *s)
+{
+    uint32 pos  = t19_sq_head(sq_va);
+    uint32 ct   = t19_cq_drain(cq_va);
+    uint32 base = T19_GI(sqe_va);
+    unsigned long long got = 0ull;
+
+    t52_sqe_ex(sqe_va, 0u, s->opcode, s->fd, s->off, s->addr, s->len, s->ud,
+               s->flags, s->bindex);
+    g_user[base + 2u] = (uint8)(s->ioprio & 0xFFu);
+    g_user[base + 3u] = (uint8)((s->ioprio >> 8) & 0xFFu);
+    u_put32(base + 28u, s->f28);
+    g_user[base + 42u] = (uint8)(s->pers & 0xFFu);
+    g_user[base + 43u] = (uint8)((s->pers >> 8) & 0xFFu);
+    u_put32(base + 44u, s->findex);
+    u_put64(base + 48u, s->addr3);
+    t19_sq_arr(sq_va, 7u, pos, 0u);
+    t19_sq_tail(sq_va, pos + 1u);
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 1UL, 0UL, 0UL,
+                0UL);
+    got = t19_cqe_ud(cq_va, ct & 15u);
+    ck(got == s->ud, "T69: CQE.user_data 回显");
+    return (int32)t19_cqe_res(cq_va, ct & 15u);
+}
+
+static uint32 t69_socket(t_ctx *c, int ring, unsigned long sq_va,
+                         unsigned long cq_va, unsigned long sqe_va,
+                         int32 handle, unsigned long long stype)
+{
+    g_net_handle = handle;
+    return t61_sk(c, ring, sq_va, cq_va, sqe_va, (int32)T_AF_INET, stype,
+                  0u, 0u, 0u, 0xB900ull + (unsigned long long)handle);
+}
+
+static void t_t69_sock(t_ctx *c)
+{
+    static const uint32 bind_offs[4] = { 17u, 28u, 110u, 128u };
+    static const uint32 bind_bad[4] = { 0u, 4u, 15u, 129u };
+    int ring;
+    unsigned long sq_va, cq_va, sqe_va;
+    int32 r;
+    int32 pfds[2];
+    t69_spec s;
+    uint32 i;
+
+    /* ============ B. BIND 成功面与字段映射 ============ */
+    fresh(c);
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    r = (int32)t69_socket(c, ring, sq_va, cq_va, sqe_va, 61, T_SOCK_STREAM);
+    t62_is(r, 4, "T69 B: net SOCKET -> fd 4");
+    net_reset();
+    sa_put(T69_SA_OFF, 0x7F000001u, 0x1F90u);
+    s = t69_def(T69_OP_BIND, 4, 0xB901ull);
+    s.off = 16ull;
+    s.addr = (unsigned long long)u_ptr(T69_SA_OFF);
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), 0,
+           "T69 B: BIND off=16 127.0.0.1:8080 -> 0");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_BIND], 1u, "T69 B: SUB_BIND 一次");
+    ck_u(g_net_arg[0], 61u, "T69 B: SUB_BIND 句柄 61");
+    ck_u(g_net_arg[1], 0x7F000001u, "T69 B: SUB_BIND IP 127.0.0.1");
+    ck_u(g_net_arg[2], 0x1F90u, "T69 B: SUB_BIND 端口 8080");
+    for(i = 0u; i < 4u; i++)
+    {
+        net_reset();
+        s = t69_def(T69_OP_BIND, 4, 0xB902ull);
+        s.off = (unsigned long long)bind_offs[i];
+        s.addr = (unsigned long long)u_ptr(T69_SA_OFF);
+        t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), 0,
+               "T69 B: BIND addrlen 17/28/110/128 -> 0");
+        ck_u(g_net_opn[ARKRTOS_NET_SUB_BIND], 1u,
+             "T69 B: 合法 addrlen 发一次 SUB_BIND");
+    }
+
+    /* ============ C. BIND 字段闸门 ============ */
+    net_reset();
+    s = t69_def(T69_OP_BIND, 4, 0xB903ull);
+    s.off = 16ull;
+    s.addr = (unsigned long long)u_ptr(T69_SA_OFF);
+    s.len = 1u;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EINVAL,
+           "T69 C: BIND len=1 -> -EINVAL");
+    s = t69_def(T69_OP_BIND, 4, 0xB904ull);
+    s.off = 16ull;
+    s.addr = (unsigned long long)u_ptr(T69_SA_OFF);
+    s.f28 = 1u;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EINVAL,
+           "T69 C: BIND rw_flags=1 -> -EINVAL");
+    s = t69_def(T69_OP_BIND, 4, 0xB905ull);
+    s.off = 16ull;
+    s.addr = (unsigned long long)u_ptr(T69_SA_OFF);
+    s.ioprio = 1u;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EINVAL,
+           "T69 C: BIND ioprio=1 -> -EINVAL");
+    s = t69_def(T69_OP_BIND, 4, 0xB906ull);
+    s.off = 16ull;
+    s.addr = (unsigned long long)u_ptr(T69_SA_OFF);
+    s.bindex = 1u;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EINVAL,
+           "T69 C: BIND buf_index=1 -> -EINVAL");
+    s = t69_def(T69_OP_BIND, 4, 0xB907ull);
+    s.off = 16ull;
+    s.addr = (unsigned long long)u_ptr(T69_SA_OFF);
+    s.findex = 1u;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EINVAL,
+           "T69 C: BIND file_index=1 -> -EINVAL");
+    s = t69_def(T69_OP_BIND, 4, 0xB908ull);
+    s.off = 16ull;
+    s.addr = (unsigned long long)u_ptr(T69_SA_OFF);
+    s.pers = 1u;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EINVAL,
+           "T69 C: BIND personality=1 -> -EINVAL");
+    ck_u(g_net_calls, 0u, "T69 C: 字段闸门不发 net 请求");
+    net_reset();
+    s = t69_def(T69_OP_BIND, 4, 0xB909ull);
+    s.off = 16ull;
+    s.addr = (unsigned long long)u_ptr(T69_SA_OFF);
+    s.addr3 = 1ull;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), 0,
+           "T69 C: BIND addr3=1 忽略 -> 0");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_BIND], 1u, "T69 C: addr3 忽略仍发 SUB_BIND");
+
+    /* ============ D. BIND 判序与错误码 ============ */
+    fresh(c);
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    r = (int32)t69_socket(c, ring, sq_va, cq_va, sqe_va, 63, T_SOCK_STREAM);
+    t62_is(r, 4, "T69 D: net SOCKET -> fd 4");
+    net_reset();
+    sa_put(T69_SA_OFF, 0x0A000001u, 8080u);
+    s = t69_def(T69_OP_BIND, 99, 0xB911ull);
+    s.off = 16ull;
+    s.addr = (unsigned long long)u_ptr(T69_SA_OFF);
+    s.f28 = 1u;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EINVAL,
+           "T69 D: BIND f28=1 + 坏 fd -> -EINVAL");
+    s = t69_def(T69_OP_BIND, 99, 0xB912ull);
+    s.off = 16ull;
+    s.addr = 0ull;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EFAULT,
+           "T69 D: BIND addr=0 + 坏 fd -> -EFAULT");
+    s = t69_def(T69_OP_BIND, 99, 0xB913ull);
+    s.off = 16ull;
+    s.addr = (unsigned long long)u_ptr(T69_SA_OFF);
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EBADF,
+           "T69 D: BIND 坏 fd -> -EBADF");
+    s = t69_def(T69_OP_BIND, 99, 0xB914ull);
+    s.off = 4ull;
+    s.addr = (unsigned long long)u_ptr(T69_SA_OFF);
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EBADF,
+           "T69 D: BIND 坏 fd + addrlen=4 -> -EBADF");
+    ck_u(g_net_calls, 0u, "T69 D: 以上错误不发 net 请求");
+    t62_is(t62_sys(c, T_NR_PIPE2, u_ptr(T69_FDS_OFF), 0UL, 0UL, 0UL), 0,
+           "T69 D: pipe2 建管道");
+    pfds[0] = (int32)u_get32(T69_FDS_OFF);
+    pfds[1] = (int32)u_get32(T69_FDS_OFF + 4u);
+    t62_is(pfds[0], 5, "T69 D: 管道读端 fd 5（ring 3 + socket 4）");
+    t62_is(pfds[1], 6, "T69 D: 管道写端 fd 6");
+    s = t69_def(T69_OP_BIND, pfds[0], 0xB915ull);
+    s.off = 16ull;
+    s.addr = 0ull;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EFAULT,
+           "T69 D: BIND pipe + addr=0 -> -EFAULT");
+    s = t69_def(T69_OP_BIND, pfds[0], 0xB916ull);
+    s.off = 16ull;
+    s.addr = (unsigned long long)u_ptr(T69_SA_OFF);
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_ENOTSOCK,
+           "T69 D: BIND pipe -> -ENOTSOCK");
+    s = t69_def(T69_OP_BIND, pfds[0], 0xB917ull);
+    s.off = 16ull;
+    s.addr = (unsigned long long)u_ptr(T69_SA_OFF);
+    s.len = 1u;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EINVAL,
+           "T69 D: BIND pipe + len=1 -> -EINVAL");
+    s = t69_def(T69_OP_BIND, pfds[0], 0xB918ull);
+    s.off = 4ull;
+    s.addr = (unsigned long long)u_ptr(T69_SA_OFF);
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_ENOTSOCK,
+           "T69 D: BIND pipe + addrlen=4 -> -ENOTSOCK");
+    ck_u(g_net_calls, 0u, "T69 D: pipe 错误不发 net 请求");
+    for(i = 0u; i < 4u; i++)
+    {
+        s = t69_def(T69_OP_BIND, 4, 0xB919ull);
+        s.off = (unsigned long long)bind_bad[i];
+        s.addr = (unsigned long long)u_ptr(T69_SA_OFF);
+        t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EINVAL,
+               "T69 D: BIND socket addrlen 0/4/15/129 -> -EINVAL");
+    }
+    s = t69_def(T69_OP_BIND, 4, 0xB920ull);
+    s.off = 256ull;
+    s.addr = (unsigned long long)u_ptr(T69_SA_OFF);
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EINVAL,
+           "T69 D: BIND socket addrlen=256 -> -EINVAL");
+    s = t69_def(T69_OP_BIND, 4, 0xB921ull);
+    s.off = 16ull;
+    s.addr = 0x10ull;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EFAULT,
+           "T69 D: BIND addr=0x10 坏指针 -> -EFAULT");
+    sa_put(T69_SA_OFF, 0x7F000001u, 8080u);
+    g_user[T69_SA_OFF] = 10u;
+    g_user[T69_SA_OFF + 1u] = 0u;
+    s = t69_def(T69_OP_BIND, 4, 0xB922ull);
+    s.off = 16ull;
+    s.addr = (unsigned long long)u_ptr(T69_SA_OFF);
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EAFNOSUPPORT,
+           "T69 D: BIND family AF_INET6 -> -EAFNOSUPPORT");
+    g_user[T69_SA_OFF] = 0u;
+    g_user[T69_SA_OFF + 1u] = 0u;
+    s = t69_def(T69_OP_BIND, 4, 0xB923ull);
+    s.off = 16ull;
+    s.addr = (unsigned long long)u_ptr(T69_SA_OFF);
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EAFNOSUPPORT,
+           "T69 D: BIND family AF_UNSPEC -> -EAFNOSUPPORT");
+    ck_u(g_net_calls, 0u, "T69 D: 校验失败不发 net 请求");
+    net_reset();
+    sa_put(T69_SA_OFF, 0x7F000001u, 8080u);
+    g_net_rc = ARKRTOS_NET_EIO;
+    s = t69_def(T69_OP_BIND, 4, 0xB924ull);
+    s.off = 16ull;
+    s.addr = (unsigned long long)u_ptr(T69_SA_OFF);
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EIO,
+           "T69 D: BIND net EIO 原样透传 -> -EIO");
+    g_net_rc = 0;
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_BIND], 1u,
+         "T69 D: net 错误也发一次 SUB_BIND");
+
+    /* ============ E. BIND 固定文件表与标志 ============ */
+    fresh(c);
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    r = (int32)t69_socket(c, ring, sq_va, cq_va, sqe_va, 62, T_SOCK_STREAM);
+    t62_is(r, 4, "T69 E: net SOCKET -> fd 4");
+    net_reset();
+    sa_put(T69_SA_OFF, 0x7F000001u, 0x1F90u);
+    s = t69_def(T69_OP_BIND, 0, 0xB931ull);
+    s.off = 16ull;
+    s.addr = (unsigned long long)u_ptr(T69_SA_OFF);
+    s.flags = T69_FIXED_FILE;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EBADF,
+           "T69 E: 未注册 FIXED 槽 0 -> -EBADF");
+    ck_u(g_net_calls, 0u, "T69 E: 未注册 FIXED 不发 net 请求");
+    u_put32(T69_FDS_OFF, 4u);
+    t52_reg_ck(c, ring, 2u, u_ptr(T69_FDS_OFF), 1u, 0,
+               "T69 E: REGISTER_FILES nr=1（fd 4）-> 0");
+    net_reset();
+    s = t69_def(T69_OP_BIND, 0, 0xB932ull);
+    s.off = 16ull;
+    s.addr = (unsigned long long)u_ptr(T69_SA_OFF);
+    s.flags = T69_FIXED_FILE;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), 0,
+           "T69 E: FIXED 槽 0 bind -> 0");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_BIND], 1u, "T69 E: FIXED bind SUB_BIND 一次");
+    ck_u(g_net_arg[0], 62u, "T69 E: FIXED bind 用槽内句柄 62");
+    net_reset();
+    s = t69_def(T69_OP_BIND, 4, 0xB933ull);
+    s.off = 16ull;
+    s.addr = (unsigned long long)u_ptr(T69_SA_OFF);
+    s.flags = T69_BAD_FLAG;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EINVAL,
+           "T69 E: BIND 未知 flag 0x80 -> -EINVAL");
+    ck_u(g_net_calls, 0u, "T69 E: 未知 flag 不发 net 请求");
+    net_reset();
+    s = t69_def(T69_OP_BIND, 4, 0xB934ull);
+    s.off = 16ull;
+    s.addr = (unsigned long long)u_ptr(T69_SA_OFF);
+    s.flags = T69_IO_LINK;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), 0,
+           "T69 E: BIND IO_LINK 接受并忽略 -> 0");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_BIND], 1u, "T69 E: IO_LINK 仍发 SUB_BIND");
+
+    /* ============ F. LISTEN 成功面与 backlog 截断 ============ */
+    fresh(c);
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    r = (int32)t69_socket(c, ring, sq_va, cq_va, sqe_va, 71, T_SOCK_STREAM);
+    t62_is(r, 4, "T69 F: net SOCKET -> fd 4");
+    net_reset();
+    s = t69_def(T69_OP_LISTEN, 4, 0xB941ull);
+    s.len = 5u;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), 0,
+           "T69 F: LISTEN len=5 -> 0");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_LISTEN], 1u, "T69 F: SUB_LISTEN 一次");
+    ck_u(g_net_arg[0], 71u, "T69 F: SUB_LISTEN 句柄 71");
+    ck_u(g_net_arg[1], 5u, "T69 F: SUB_LISTEN backlog 5");
+    net_reset();
+    s = t69_def(T69_OP_LISTEN, 4, 0xB942ull);
+    s.len = 0u;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), 0,
+           "T69 F: LISTEN len=0 -> 0");
+    ck_u(g_net_arg[1], 0u, "T69 F: SUB_LISTEN backlog 0");
+    net_reset();
+    s = t69_def(T69_OP_LISTEN, 4, 0xB943ull);
+    s.len = 256u;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), 0,
+           "T69 F: LISTEN len=256 -> 0");
+    ck_u(g_net_arg[1], 255u, "T69 F: SUB_LISTEN backlog 截断 255");
+    net_reset();
+    s = t69_def(T69_OP_LISTEN, 4, 0xB944ull);
+    s.len = 0x80000000u;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), 0,
+           "T69 F: LISTEN len=0x80000000 -> 0");
+    ck_u(g_net_arg[1], 0u, "T69 F: SUB_LISTEN 高位背压回 0");
+    net_reset();
+    s = t69_def(T69_OP_LISTEN, 4, 0xB945ull);
+    s.len = 0xFFFFFFFFu;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), 0,
+           "T69 F: LISTEN len=0xFFFFFFFF -> 0");
+    ck_u(g_net_arg[1], 0u, "T69 F: SUB_LISTEN 全 1 背压回 0");
+    net_reset();
+    s = t69_def(T69_OP_LISTEN, 4, 0xB946ull);
+    s.len = 5u;
+    s.addr3 = 1ull;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), 0,
+           "T69 F: LISTEN addr3=1 忽略 -> 0");
+    ck_u(g_net_arg[1], 5u, "T69 F: addr3 忽略仍传 backlog 5");
+
+    /* ============ G. LISTEN 字段闸门 / 判序 / 类型 ============ */
+    fresh(c);
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    r = (int32)t69_socket(c, ring, sq_va, cq_va, sqe_va, 72, T_SOCK_STREAM);
+    t62_is(r, 4, "T69 G: net SOCKET -> fd 4");
+    net_reset();
+    s = t69_def(T69_OP_LISTEN, 4, 0xB951ull);
+    s.off = 5ull;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EINVAL,
+           "T69 G: LISTEN off=5 -> -EINVAL");
+    s = t69_def(T69_OP_LISTEN, 4, 0xB952ull);
+    s.addr = 1ull;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EINVAL,
+           "T69 G: LISTEN addr=1 -> -EINVAL");
+    s = t69_def(T69_OP_LISTEN, 4, 0xB953ull);
+    s.f28 = 1u;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EINVAL,
+           "T69 G: LISTEN rw_flags=1 -> -EINVAL");
+    s = t69_def(T69_OP_LISTEN, 4, 0xB954ull);
+    s.ioprio = 1u;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EINVAL,
+           "T69 G: LISTEN ioprio=1 -> -EINVAL");
+    s = t69_def(T69_OP_LISTEN, 4, 0xB955ull);
+    s.bindex = 1u;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EINVAL,
+           "T69 G: LISTEN buf_index=1 -> -EINVAL");
+    s = t69_def(T69_OP_LISTEN, 4, 0xB956ull);
+    s.findex = 1u;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EINVAL,
+           "T69 G: LISTEN file_index=1 -> -EINVAL");
+    s = t69_def(T69_OP_LISTEN, 4, 0xB957ull);
+    s.pers = 1u;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EINVAL,
+           "T69 G: LISTEN personality=1 -> -EINVAL");
+    ck_u(g_net_calls, 0u, "T69 G: 字段闸门不发 net 请求");
+    s = t69_def(T69_OP_LISTEN, 99, 0xB958ull);
+    s.off = 5ull;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EINVAL,
+           "T69 G: LISTEN off=5 + 坏 fd -> -EINVAL");
+    s = t69_def(T69_OP_LISTEN, 99, 0xB959ull);
+    s.addr = 1ull;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EINVAL,
+           "T69 G: LISTEN addr=1 + 坏 fd -> -EINVAL");
+    s = t69_def(T69_OP_LISTEN, 99, 0xB95Aull);
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EBADF,
+           "T69 G: LISTEN 坏 fd -> -EBADF");
+    t62_is(t62_sys(c, T_NR_PIPE2, u_ptr(T69_FDS_OFF), 0UL, 0UL, 0UL), 0,
+           "T69 G: pipe2 建管道");
+    pfds[0] = (int32)u_get32(T69_FDS_OFF);
+    pfds[1] = (int32)u_get32(T69_FDS_OFF + 4u);
+    s = t69_def(T69_OP_LISTEN, pfds[0], 0xB95Bull);
+    s.addr = 1ull;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EINVAL,
+           "T69 G: LISTEN pipe + addr=1 -> -EINVAL");
+    s = t69_def(T69_OP_LISTEN, pfds[0], 0xB95Cull);
+    s.len = 5u;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_ENOTSOCK,
+           "T69 G: LISTEN pipe -> -ENOTSOCK");
+    ck_u(g_net_calls, 0u, "T69 G: pipe 错误不发 net 请求");
+    net_reset();
+    g_net_rc = ARKRTOS_NET_EIO;
+    s = t69_def(T69_OP_LISTEN, 4, 0xB95Dull);
+    s.len = 5u;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EIO,
+           "T69 G: LISTEN net EIO 原样透传 -> -EIO");
+    g_net_rc = 0;
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_LISTEN], 1u,
+         "T69 G: net 错误也发一次 SUB_LISTEN");
+    fresh(c);
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    r = (int32)t69_socket(c, ring, sq_va, cq_va, sqe_va, 73, T_SOCK_DGRAM);
+    t62_is(r, 4, "T69 G: net DGRAM SOCKET -> fd 4");
+    net_reset();
+    s = t69_def(T69_OP_LISTEN, 4, 0xB95Eull);
+    s.len = 5u;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EOPNOTSUPP,
+           "T69 G: LISTEN DGRAM -> -EOPNOTSUPP");
+    ck_u(g_net_calls, 0u, "T69 G: DGRAM LISTEN 不发 net 请求");
+
+    /* ============ H. LISTEN 固定文件表与标志 ============ */
+    fresh(c);
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    r = (int32)t69_socket(c, ring, sq_va, cq_va, sqe_va, 74, T_SOCK_STREAM);
+    t62_is(r, 4, "T69 H: net SOCKET -> fd 4");
+    net_reset();
+    s = t69_def(T69_OP_LISTEN, 0, 0xB961ull);
+    s.len = 5u;
+    s.flags = T69_FIXED_FILE;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EBADF,
+           "T69 H: 未注册 FIXED 槽 0 -> -EBADF");
+    ck_u(g_net_calls, 0u, "T69 H: 未注册 FIXED 不发 net 请求");
+    u_put32(T69_FDS_OFF, 4u);
+    t52_reg_ck(c, ring, 2u, u_ptr(T69_FDS_OFF), 1u, 0,
+               "T69 H: REGISTER_FILES nr=1（fd 4）-> 0");
+    net_reset();
+    s = t69_def(T69_OP_LISTEN, 0, 0xB962ull);
+    s.len = 5u;
+    s.flags = T69_FIXED_FILE;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), 0,
+           "T69 H: FIXED 槽 0 listen -> 0");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_LISTEN], 1u,
+         "T69 H: FIXED listen SUB_LISTEN 一次");
+    ck_u(g_net_arg[0], 74u, "T69 H: FIXED listen 用槽内句柄 74");
+    ck_u(g_net_arg[1], 5u, "T69 H: FIXED listen backlog 5");
+    net_reset();
+    s = t69_def(T69_OP_LISTEN, 4, 0xB963ull);
+    s.len = 5u;
+    s.flags = T69_BAD_FLAG;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), -T_EINVAL,
+           "T69 H: LISTEN 未知 flag 0x80 -> -EINVAL");
+    ck_u(g_net_calls, 0u, "T69 H: 未知 flag 不发 net 请求");
+    net_reset();
+    s = t69_def(T69_OP_LISTEN, 4, 0xB964ull);
+    s.len = 5u;
+    s.flags = T69_IO_LINK;
+    t62_is(t69_go(c, ring, sq_va, cq_va, sqe_va, &s), 0,
+           "T69 H: LISTEN IO_LINK 接受并忽略 -> 0");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_LISTEN], 1u,
+         "T69 H: IO_LINK 仍发 SUB_LISTEN");
+}
+#endif /* ARKRTOS_USE_LINUX_SOCKET == 1 */
+
+static void t_t69(t_ctx *c)
+{
+    t69_probe(c);
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    t_t69_sock(c);
+#endif
+}
+#endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 #if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
 /* ================================================== T29：landlock(444/445/446)
@@ -49870,6 +50549,7 @@ int main(void)
 #endif
     t_t67(&c);
     t_t68(&c);
+    t_t69(&c);
 #if (ARKRTOS_USE_PAGING_DEMAND == 1)
     t_mapfixed(&c);
 #endif

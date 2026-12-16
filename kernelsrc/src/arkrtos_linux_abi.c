@@ -2658,6 +2658,8 @@ static lx_xattr_t s_xattr[LX_XATTR_MAX];
 #define LX_URING_CANCEL_FD_FIXED    (0x8u)  /* T68：FD 键按固定文件表解析 */
 #define LX_URING_CANCEL_USERDATA    (0x10u) /* T68：按 user_data 匹配（与 FD/OP 叠加） */
 #define LX_URING_CANCEL_OP          (0x20u) /* T68：按 opcode（len@24 低 8 位）匹配 */
+#define LX_URING_OP_BIND            (56u)   /* T69：bind(2) 受限实现（SOCKET 档） */
+#define LX_URING_OP_LISTEN          (57u)   /* T69：listen(2) 受限实现（SOCKET 档） */
 #define LX_URING_CANCEL_MASK        (0x3Fu) /* T68：合法 cancel_flags 掩码 */
 #define LX_URING_XCQE_MAX           (32u)   /* T68：每环多条追加取消 CQE 上限（16+16） */
 
@@ -27016,7 +27018,7 @@ static int32 lx_xattr_get_size0(const char *path, const char *name)
     return (int32)p_a->vlen;
 }
 
-/* probe：已实现的 opcode 位（T68 起加 14，八档全编入：都无 34 位、仅 SELECT 37 位、仅 SOCKET 43 位、SELECT+SOCKET 46 位；SOCKET 档 9/10/13/16/26/27/45/47/48 位为 1，无 SELECT 档 epoll/poll 不编，29/6/7 位为 0）。 */
+/* probe：已实现的 opcode 位（T69 起 SOCKET 档加 56/57：都无 34 位、仅 SELECT 37 位、仅 SOCKET 45 位、SELECT+SOCKET 48 位；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1，无 SELECT 档 epoll/poll 不编，29/6/7 位为 0）。 */
 static uint8 lx_uring_op_supported(uint32 op)
 {
     switch(op)
@@ -27050,6 +27052,8 @@ static uint8 lx_uring_op_supported(uint32 op)
     case LX_URING_OP_SOCKET:        /* T61：socket(2) 受限实现（SOCKET 档） */
     case LX_URING_OP_ACCEPT:        /* T64：accept(2) 受限实现（SOCKET 档） */
     case LX_URING_OP_CONNECT:       /* T64：connect(2) 受限实现（SOCKET 档） */
+    case LX_URING_OP_BIND:          /* T69：bind(2) 受限实现（SOCKET 档） */
+    case LX_URING_OP_LISTEN:        /* T69：listen(2) 受限实现（SOCKET 档） */
     case LX_URING_OP_SEND_ZC:       /* T65：send 零拷贝受限实现（SOCKET 档） */
     case LX_URING_OP_SENDMSG_ZC:    /* T65：sendmsg 零拷贝受限实现（SOCKET 档） */
 #endif
@@ -27235,7 +27239,9 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
             (opcode != LX_URING_OP_POLL_REMOVE) &&
             (opcode != LX_URING_OP_TIMEOUT) &&
             (opcode != LX_URING_OP_TIMEOUT_REMOVE) &&
-            (opcode != LX_URING_OP_ASYNC_CANCEL)))
+            (opcode != LX_URING_OP_ASYNC_CANCEL) &&
+            (opcode != LX_URING_OP_BIND) &&
+            (opcode != LX_URING_OP_LISTEN)))
         {
             return -LX_EINVAL;      /* unknown SQE flag */
         }
@@ -28512,6 +28518,126 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
             }
             return lx_sock_replay_ms(p_ctx, me, (uint32)LX_SOCK_POLL_MS);
         }
+        return (rc == 0) ? 0 : rc;
+    }
+    /* T69：io_uring BIND(56) —— fd@4=socket、addr@16=sockaddr*、off@8=addrlen
+     * 数值（不是指针）、len@24 必须 0、rw_flags@28/ioprio@2/buf_index@40/
+     * file_index(含 splice_fd_in)@44/personality@42 非 0 → -EINVAL、addr3@48
+     * 忽略。判序对齐 WSL 6.18 实测：prep(-EINVAL) → addr==0(-EFAULT) →
+     * 拷贝(最多 128 字节)失败(-EFAULT) → pick_file(-EBADF) → 种类(-ENOTSOCK)
+     * → addrlen [16,128](-EINVAL) → family AF_INET(-EAFNOSUPPORT) →
+     * net SUB_BIND（错误原样透传；重复 bind 由 net 回 -EINVAL）。 */
+    case LX_URING_OP_BIND:
+    {
+        int32  me;
+        int32  rc;
+        int32  res = 0;
+        uint8  sa[128];
+        uint32 cpy;
+        uint32 k;
+        uint32 pers = (uint32)sqe[42] | (((uint32)sqe[43]) << 8);
+        uint32 ip = 0u;
+        uint32 port = 0u;
+
+        if((len != 0u) || (bindex != 0u) || (ioprio != 0u) ||
+           (f28 != 0u) || (sin != 0) || (pers != 0u))
+        {
+            return -LX_EINVAL;
+        }
+        if(addr == 0ull)
+        {
+            return -LX_EFAULT;
+        }
+        cpy = (off > 128ull) ? 128u : (uint32)off;
+        for(k = 0u; k < 8u; k++)
+        {
+            sa[k] = 0u;
+        }
+        if(cpy > 0u)
+        {
+            if(arkrtos_copy_from_user(sa, (const void *)(unsigned long)addr,
+                                      cpy) != 0)
+            {
+                return -LX_EFAULT;
+            }
+        }
+        f = lx_uring_pick_file(oi, is_fixed, fd);
+        if(f == 0)
+        {
+            return -LX_EBADF;
+        }
+        if(f->kind != LX_FD_SOCKET)
+        {
+            return -LX_ENOTSOCK;
+        }
+        if((off < 16ull) || (off > 128ull))
+        {
+            return -LX_EINVAL;
+        }
+        if((((uint32)sa[0] | ((uint32)sa[1] << 8)) != (uint32)LX_AF_INET))
+        {
+            return -LX_EAFNOSUPPORT;
+        }
+        port = ((uint32)sa[2] << 8) | (uint32)sa[3];
+        ip   = ((uint32)sa[4] << 24) | ((uint32)sa[5] << 16) |
+               ((uint32)sa[6] << 8)  | (uint32)sa[7];
+        me = lx_sock_me_ok();
+        if(me < 0)
+        {
+            return -LX_ENOSYS;
+        }
+        rc = lx_sock_submit(p_ctx, me, ARKRTOS_NET_SUB_BIND,
+                            (uint32)f->net, ip, port, 0u, 0u, &res);
+        return (rc == 0) ? 0 : rc;
+    }
+    /* T69：io_uring LISTEN(57) —— fd@4=socket、len@24=backlog（沿用 lx_listen
+     * 截断：>0x7FFFFFFF→0、>255→255）、off@8 必须 0、addr@16 必须 0、
+     * rw_flags@28/ioprio@2/buf_index@40/file_index@44/personality@42 非 0
+     * → -EINVAL、addr3@48 忽略。判序对齐 WSL 6.18 实测：prep(-EINVAL，含
+     * off/addr!=0) → pick_file(-EBADF) → 种类(-ENOTSOCK) → 非 STREAM
+     * (-EOPNOTSUPP) → net SUB_LISTEN（错误原样透传）。 */
+    case LX_URING_OP_LISTEN:
+    {
+        int32  me;
+        int32  rc;
+        int32  res = 0;
+        uint32 backlog;
+        uint32 pers = (uint32)sqe[42] | (((uint32)sqe[43]) << 8);
+
+        if((off != 0ull) || (addr != 0ull) || (bindex != 0u) ||
+           (ioprio != 0u) || (f28 != 0u) || (sin != 0) || (pers != 0u))
+        {
+            return -LX_EINVAL;
+        }
+        f = lx_uring_pick_file(oi, is_fixed, fd);
+        if(f == 0)
+        {
+            return -LX_EBADF;
+        }
+        if(f->kind != LX_FD_SOCKET)
+        {
+            return -LX_ENOTSOCK;
+        }
+        if(f->stype != (uint8)LX_SOCK_STREAM)
+        {
+            return -LX_EOPNOTSUPP;
+        }
+        backlog = len;
+        if(backlog > 0x7FFFFFFFu)
+        {
+            backlog = 0u;
+        }
+        if(backlog > 255u)
+        {
+            backlog = 255u;
+        }
+        me = lx_sock_me_ok();
+        if(me < 0)
+        {
+            return -LX_ENOSYS;
+        }
+        rc = lx_sock_submit(p_ctx, me, ARKRTOS_NET_SUB_LISTEN,
+                            (uint32)f->net, backlog, 0u, 0u, 0u, &res);
         return (rc == 0) ? 0 : rc;
     }
     /* T65：io_uring SEND_ZC(47) —— 每条 SQE 两条 CQE（主条 flags=0x2 F_MORE +
