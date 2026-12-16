@@ -2544,6 +2544,7 @@ static lx_xattr_t s_xattr[LX_XATTR_MAX];
 #define LX_URING_PROBE_LAST_OP      (62u)   /* WSL 6.18 读数常量 */
 #define LX_URING_OP_SUPPORTED       (1u)    /* IO_URING_OP_SUPPORTED */
 #define LX_URING_SQE_FIXED_FILE     (0x1u)  /* IOSQE_FIXED_FILE */
+#define LX_URING_SQE_IO_LINK        (0x4u)  /* IOSQE_IO_LINK (T65) */
 #define LX_URING_OFF_SQ_RING        (0u)
 #define LX_URING_OFF_CQ_RING        (1u << 27)      /* IORING_OFF_CQ_RING 0x08000000 */
 #define LX_URING_OFF_SQES           (1u << 28)      /* IORING_OFF_SQES    0x10000000 */
@@ -2623,6 +2624,15 @@ static lx_xattr_t s_xattr[LX_XATTR_MAX];
 #define LX_URING_OP_SOCKET          (45u)   /* T61：socket(2) 受限实现（SOCKET 档） */
 #define LX_URING_OP_ACCEPT          (13u)   /* T64：accept(2) 受限实现（SOCKET 档） */
 #define LX_URING_OP_CONNECT         (16u)   /* T64：connect(2) 受限实现（SOCKET 档） */
+#define LX_URING_OP_SEND_ZC         (47u)   /* T65：send 零拷贝受限实现（SOCKET 档） */
+#define LX_URING_OP_SENDMSG_ZC      (48u)   /* T65：sendmsg 零拷贝受限实现（SOCKET 档） */
+#define LX_URING_CQE_F_MORE         (0x2u)  /* T65：主 CQE 还有后续通知条（F_MORE） */
+#define LX_URING_CQE_F_NOTIF        (0x8u)  /* T65：通知 CQE 标志（F_NOTIF） */
+#define LX_URING_ZC_POLL_FIRST      (0x1u)  /* T65：ioprio 位 0 POLL_FIRST */
+#define LX_URING_ZC_FIXED_BUF       (0x4u)  /* T65：ioprio 位 2 FIXED_BUF */
+#define LX_URING_ZC_REPORT_USAGE    (0x8u)  /* T65：ioprio 位 3 REPORT_USAGE */
+#define LX_URING_ZC_IOPRIO_MASK     (0xDu)  /* T65：SEND_ZC/SENDMSG_ZC 合法 zc flags 掩码 */
+#define LX_URING_ZC_USAGE_COPIED    (0x80000000u) /* T65：通知 CQE res 的 usage 编码 */
 #define LX_URING_OP_FIXED_FD_INSTALL (54u)  /* T59：固定槽装成新 fd */
 #define LX_URING_OP_FTRUNCATE       (55u)   /* T59：off@8 为新长度截断 */
 
@@ -2657,6 +2667,9 @@ typedef struct
     uint32 resume_left;     /* T61：阻塞重放时本条 enter 还要处理的 SQE 数（0 = 无） */
     lx_fd_t ff[LX_URING_FIXED_FILES_MAX];
     lx_uring_buf_t bv[LX_URING_FIXED_BUFS_MAX];
+    uint32 cq_flags;        /* T65：本次主 CQE 的 flags（0 或 F_MORE） */
+    uint8  cq_extra_n;      /* T65：本次额外通知 CQE 条数（0 或 1） */
+    uint32 cq_extra_res;    /* T65：通知 CQE 的 res（0 或 0x80000000） */
 } lx_uring_t;
 
 static lx_uring_t s_uring[LX_URING_MAX];
@@ -26455,6 +26468,9 @@ static void lx_uring_clear_tables(int32 oi)
         s_uring[oi].evfd_oi = 0u;
     }
     s_uring[oi].bufs_n = 0u;
+    s_uring[oi].cq_flags = 0u;
+    s_uring[oi].cq_extra_n = 0u;
+    s_uring[oi].cq_extra_res = 0u;
     for(i = 0u; i < LX_URING_FIXED_BUFS_MAX; i++)
     {
         s_uring[oi].bv[i].base = 0ul;
@@ -26856,7 +26872,7 @@ static int32 lx_xattr_get_size0(const char *path, const char *name)
     return (int32)p_a->vlen;
 }
 
-/* probe：已实现的 opcode 位（0/1/2/3/4/5/8/9/10/13/16/17/18/19/20/21/22/23/24/25/26/27/28/29/30/33/34/35/36/37/38/39/41/42/43/44/45/54/55，T64 起 39 位；SOCKET 档 9/10/13/16/26/27/45 位为 1，无 SELECT 档 epoll 不编，29 位为 0）。 */
+/* probe：已实现的 opcode 位（0/1/2/3/4/5/8/9/10/13/16/17/18/19/20/21/22/23/24/25/26/27/28/29/30/33/34/35/36/37/38/39/41/42/43/44/45/47/48/54/55，T65 起 41 位；SOCKET 档 9/10/13/16/26/27/45/47/48 位为 1，无 SELECT 档 epoll 不编，29 位为 0）。 */
 static uint8 lx_uring_op_supported(uint32 op)
 {
     switch(op)
@@ -26888,6 +26904,8 @@ static uint8 lx_uring_op_supported(uint32 op)
     case LX_URING_OP_SOCKET:        /* T61：socket(2) 受限实现（SOCKET 档） */
     case LX_URING_OP_ACCEPT:        /* T64：accept(2) 受限实现（SOCKET 档） */
     case LX_URING_OP_CONNECT:       /* T64：connect(2) 受限实现（SOCKET 档） */
+    case LX_URING_OP_SEND_ZC:       /* T65：send 零拷贝受限实现（SOCKET 档） */
+    case LX_URING_OP_SENDMSG_ZC:    /* T65：sendmsg 零拷贝受限实现（SOCKET 档） */
 #endif
     case LX_URING_OP_SPLICE:
     case LX_URING_OP_TEE:
@@ -27022,6 +27040,20 @@ static int32 lx_uring_tee_op(void *p_ctx, const lx_fd_t *fout,
     return lx_tee_core(p_ctx, fin, fout, len, flags & 0xFu, 1u);
 }
 
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+/* T65：SEND_ZC/SENDMSG_ZC 的双 CQE 收口 —— 主 CQE 置 flags=F_MORE 并登记一条
+ * 通知 CQE（flags=F_NOTIF，res = REPORT_USAGE ? 0x80000000 : 0），返回主结果。
+ * 注意：重放路径不得调用本函数（挂起时不能写任何 CQE）。 */
+static int32 lx_uring_zc_done(int32 oi, int32 res, uint32 ioprio)
+{
+    s_uring[oi].cq_flags = (uint32)LX_URING_CQE_F_MORE;
+    s_uring[oi].cq_extra_n = 1u;
+    s_uring[oi].cq_extra_res = ((ioprio & (uint32)LX_URING_ZC_REPORT_USAGE) != 0u)
+                               ? (uint32)LX_URING_ZC_USAGE_COPIED : 0u;
+    return res;
+}
+#endif
+
 /* 执行一个 64 字节 SQE，返回完成结果（CQE.res）。 */
 static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
 {
@@ -27042,7 +27074,16 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
     (void)p_ctx;                    /* T57：net socket 分支在 LINUX_SOCKET 关档时不用 */
     if((sflags & (uint8)(~LX_URING_SQE_FIXED_FILE & 0xFFu)) != 0u)
     {
-        return -LX_EINVAL;          /* 未知 SQE flag */
+        /* T65: SEND_ZC/SENDMSG_ZC accept IOSQE_IO_LINK(0x4) and ignore the
+         * link semantics (this layer runs SQEs synchronously one by one;
+         * no chained successor queue). Other opcodes keep unknown-flag
+         * -EINVAL. */
+        if(((sflags & (uint8)(~LX_URING_SQE_IO_LINK & 0xFFu)) != 0u) ||
+           ((opcode != LX_URING_OP_SEND_ZC) &&
+            (opcode != LX_URING_OP_SENDMSG_ZC)))
+        {
+            return -LX_EINVAL;      /* unknown SQE flag */
+        }
     }
     is_fixed = ((sflags & LX_URING_SQE_FIXED_FILE) != 0u) ? 1u : 0u;
     switch(opcode)
@@ -28318,6 +28359,207 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
         }
         return (rc == 0) ? 0 : rc;
     }
+    /* T65：io_uring SEND_ZC(47) —— 每条 SQE 两条 CQE（主条 flags=0x2 F_MORE +
+     * 通知条 flags=0x8 F_NOTIF，同 user_data）。fd@4=fd、addr@16=buf、
+     * len@24=len、rw_flags@28=msg_flags（忽略校验）、ioprio@2=zc flags（合法
+     * 掩码 0xD：POLL_FIRST/FIXED_BUF/REPORT_USAGE）；off/buf_index/file_index
+     * 忽略；addr3@48/personality@42 非 0 → 单条 CQE -EINVAL flags=0 无通知。
+     * 判序对齐 WSL 6.18 实测：prep → fd(-EBADF) → 种类(pipe -ENOTSOCK、
+     * socketpair -EOPNOTSUPP) → len==0 成功 0 → 固定缓冲(-EFAULT) → 缓冲区可读
+     * (-EFAULT) → net SUB_SEND（pending 走 LX_RET_RETRY，不可重放/非阻塞
+     * -EAGAIN）。本层不是硬件零拷贝：内核缓冲拷贝发送，通知立即写出。 */
+    case LX_URING_OP_SEND_ZC:
+    {
+        uint32        pers = (uint32)sqe[42] | (((uint32)sqe[43]) << 8);
+        uint32        want = len;
+        unsigned long ubuf = (unsigned long)addr;
+        int32         rc;
+
+        if((addr3 != 0ull) || (pers != 0u))
+        {
+            return -LX_EINVAL;      /* 单条 CQE flags=0，无通知条 */
+        }
+        if((ioprio & ~(uint32)LX_URING_ZC_IOPRIO_MASK) != 0u)
+        {
+            return lx_uring_zc_done(oi, -LX_EINVAL, ioprio);
+        }
+        f = lx_uring_pick_file(oi, is_fixed, fd);
+        if(f == 0)
+        {
+            return lx_uring_zc_done(oi, -LX_EBADF, ioprio);
+        }
+        if((f->kind != LX_FD_SOCKPAIR) && (f->kind != LX_FD_SOCKET))
+        {
+            return lx_uring_zc_done(oi, -LX_ENOTSOCK, ioprio);
+        }
+        if(f->kind == LX_FD_SOCKPAIR)
+        {
+            return lx_uring_zc_done(oi, -LX_EOPNOTSUPP, ioprio);
+        }
+        if(want == 0u)
+        {
+            return lx_uring_zc_done(oi, 0, ioprio);
+        }
+        if((ioprio & (uint32)LX_URING_ZC_FIXED_BUF) != 0u)
+        {
+            if(bindex >= (uint32)s_uring[oi].bufs_n)
+            {
+                return lx_uring_zc_done(oi, -LX_EFAULT, ioprio);
+            }
+            {
+                unsigned long base = s_uring[oi].bv[bindex].base;
+                unsigned long blen = s_uring[oi].bv[bindex].len;
+
+                if((ubuf < base) || (ubuf > (base + blen)) ||
+                   ((unsigned long)want > ((base + blen) - ubuf)))
+                {
+                    return lx_uring_zc_done(oi, -LX_EFAULT, ioprio);
+                }
+            }
+        }
+        if((ubuf == 0ul) || ((ubuf + (unsigned long)want) < ubuf))
+        {
+            return lx_uring_zc_done(oi, -LX_EFAULT, ioprio);
+        }
+        {
+            uint8 tb = 0u;
+
+            if(arkrtos_copy_from_user(&tb, (const void *)ubuf, 1u) != 0)
+            {
+                return lx_uring_zc_done(oi, -LX_EFAULT, ioprio);
+            }
+            if(arkrtos_copy_from_user(&tb,
+                    (const void *)(ubuf + (unsigned long)want - 1ul), 1u) != 0)
+            {
+                return lx_uring_zc_done(oi, -LX_EFAULT, ioprio);
+            }
+        }
+        {
+            int32 me = lx_sock_me_ok();
+            int32 res = 0;
+
+            if(me < 0)
+            {
+                return lx_uring_zc_done(oi, -LX_ENOSYS, ioprio);
+            }
+            if(want > 0xFFFFu)
+            {
+                return lx_uring_zc_done(oi, -LX_EMSGSIZE, ioprio);
+            }
+            rc = lx_sock_submit(p_ctx, me, (uint32)ARKRTOS_NET_SUB_SEND,
+                                (uint32)f->net, (uint32)ubuf, want, 0u, 0u,
+                                &res);
+            if(rc == LX_RET_RETRY)
+            {
+                return LX_RET_RETRY;    /* 重放时不写任何 CQE */
+            }
+            if(rc == -LX_EAGAIN)
+            {
+                if(((f->sflags & LX_SOCKF_NONBLOCK) != 0u) ||
+                   ((f28 & (uint32)LX_MSG_DONTWAIT) != 0u))
+                {
+                    return lx_uring_zc_done(oi, -LX_EAGAIN, ioprio);
+                }
+                rc = lx_sock_replay(p_ctx, me);
+                if(rc == LX_RET_RETRY)
+                {
+                    return LX_RET_RETRY;
+                }
+                return lx_uring_zc_done(oi, rc, ioprio);
+            }
+            return lx_uring_zc_done(oi, (rc == 0) ? res : rc, ioprio);
+        }
+    }
+    /* T65：io_uring SENDMSG_ZC(48) —— addr@16=msghdr*；len@24 完全忽略；
+     * off@8/file_index@44 非 0 与 ioprio 非法位 → -EINVAL + 通知条（先于 fd）；
+     * buf_index/rw_flags 忽略；addr3@48/personality@42 非 0 → 单条 CQE -EINVAL
+     * flags=0 无通知。判序对齐 WSL 6.18：prep → lx_msg_read(-EFAULT，先于 fd)
+     * → pick_file(-EBADF) → 种类(pipe -ENOTSOCK、socketpair -EOPNOTSUPP) →
+     * 固定缓冲(-EFAULT) → net lx_sendmsg_net_f（pending 走 LX_RET_RETRY）。 */
+    case LX_URING_OP_SENDMSG_ZC:
+    {
+        uint32   pers = (uint32)sqe[42] | (((uint32)sqe[43]) << 8);
+        lx_msg_t m;
+        int32    rc;
+
+        if((addr3 != 0ull) || (pers != 0u))
+        {
+            return -LX_EINVAL;
+        }
+        if((off != 0ull) || (sin != 0) ||
+           ((ioprio & ~(uint32)LX_URING_ZC_IOPRIO_MASK) != 0u))
+        {
+            return lx_uring_zc_done(oi, -LX_EINVAL, ioprio);
+        }
+        rc = lx_msg_read((unsigned long)addr, &m);
+        if(rc < 0)
+        {
+            return lx_uring_zc_done(oi, rc, ioprio);
+        }
+        f = lx_uring_pick_file(oi, is_fixed, fd);
+        if(f == 0)
+        {
+            return lx_uring_zc_done(oi, -LX_EBADF, ioprio);
+        }
+        if((f->kind != LX_FD_SOCKPAIR) && (f->kind != LX_FD_SOCKET))
+        {
+            return lx_uring_zc_done(oi, -LX_ENOTSOCK, ioprio);
+        }
+        if(f->kind == LX_FD_SOCKPAIR)
+        {
+            return lx_uring_zc_done(oi, -LX_EOPNOTSUPP, ioprio);
+        }
+        if((ioprio & (uint32)LX_URING_ZC_FIXED_BUF) != 0u)
+        {
+            uint32        i;
+            unsigned long base;
+            unsigned long blen;
+
+            if(bindex >= (uint32)s_uring[oi].bufs_n)
+            {
+                return lx_uring_zc_done(oi, -LX_EFAULT, ioprio);
+            }
+            base = s_uring[oi].bv[bindex].base;
+            blen = s_uring[oi].bv[bindex].len;
+            if(m.iovlen > (unsigned long)LX_MSG_IOV_MAX)
+            {
+                return lx_uring_zc_done(oi, -LX_EINVAL, ioprio);
+            }
+            for(i = 0u; i < (uint32)m.iovlen; i++)
+            {
+                unsigned long ib = 0ul;
+                unsigned long il = 0ul;
+
+                if(lx_iov_get(m.iov, i, &ib, &il) != 0)
+                {
+                    return lx_uring_zc_done(oi, -LX_EFAULT, ioprio);
+                }
+                if(il == 0ul)
+                {
+                    continue;
+                }
+                if((ib < base) || (ib > (base + blen)) ||
+                   (il > ((base + blen) - ib)))
+                {
+                    return lx_uring_zc_done(oi, -LX_EFAULT, ioprio);
+                }
+            }
+        }
+        {
+            int32 me = lx_sock_me_ok();
+
+            if(me < 0)
+            {
+                return lx_uring_zc_done(oi, -LX_ENOSYS, ioprio);
+            }
+            rc = lx_sendmsg_net_f(p_ctx, me, f, &m, f28, 1u);
+            if(rc == LX_RET_RETRY)
+            {
+                return LX_RET_RETRY;
+            }
+            return lx_uring_zc_done(oi, rc, ioprio);
+        }
+    }
 #endif
     /* T59：io_uring FIXED_FD_INSTALL(54) —— fd@4=固定槽号（须带 IOSQE_FIXED_FILE），
      * off@8/addr@16/len@24/buf_index/splice_fd_in@44/addr3@48 必须全 0；
@@ -28941,6 +29183,10 @@ static int32 lx_uring_enter(void *p_ctx)
             lx_u64 user_data;
             int32  res;
 
+            /* T65：每条 SQE 执行前清掉双 CQE 状态（exec 内按需设置） */
+            s_uring[oi].cq_flags = 0u;
+            s_uring[oi].cq_extra_n = 0u;
+            s_uring[oi].cq_extra_res = 0u;
             if((s_uring[oi].setup_flags & LX_URING_SETUP_NO_SQARRAY) != 0u)
             {
                 /* T53：NO_SQARRAY 下 SQE 直接按 pos & sq_mask 索引，不读 array */
@@ -28994,13 +29240,37 @@ static int32 lx_uring_enter(void *p_ctx)
             {
                 lx_uring_le64_put(cqe, user_data);
                 lx_uring_le32_put(cqe + 8u, (uint32)res);
-                lx_uring_le32_put(cqe + 12u, 0u);
+                lx_uring_le32_put(cqe + 12u, s_uring[oi].cq_flags);
                 (void)arkrtos_copy_to_user(
                         (void *)(unsigned long)(s_uring[oi].cq_va + 64u +
                             ((cq_tail_local & s_uring[oi].cq_mask) * 16ul)),
                         cqe, 16u);
                 cq_tail_local++;
                 lx_uring_notify(oi);    /* T52：每条 CQE 完成通知已注册 eventfd */
+            }
+            /* T65：SEND_ZC/SENDMSG_ZC 的附加通知 CQE（flags=F_NOTIF）：
+             * 同 user_data、独立做 CQ 满/溢出检查、写出后同样 notify。 */
+            if(s_uring[oi].cq_extra_n != 0u)
+            {
+                if((cq_tail_local - cq_head) >= s_uring[oi].cq_entries)
+                {
+                    uint32 ovf2 = 0u;
+
+                    (void)lx_uring_get32(s_uring[oi].cq_va + 16u, &ovf2);
+                    (void)lx_uring_put32(s_uring[oi].cq_va + 16u, ovf2 + 1u);
+                }
+                else
+                {
+                    lx_uring_le64_put(cqe, user_data);
+                    lx_uring_le32_put(cqe + 8u, s_uring[oi].cq_extra_res);
+                    lx_uring_le32_put(cqe + 12u, (uint32)LX_URING_CQE_F_NOTIF);
+                    (void)arkrtos_copy_to_user(
+                            (void *)(unsigned long)(s_uring[oi].cq_va + 64u +
+                                ((cq_tail_local & s_uring[oi].cq_mask) * 16ul)),
+                            cqe, 16u);
+                    cq_tail_local++;
+                    lx_uring_notify(oi);
+                }
             }
         }
         if(cq_tail_local != cq_tail)
