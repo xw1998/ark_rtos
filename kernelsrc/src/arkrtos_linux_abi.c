@@ -2643,6 +2643,24 @@ static lx_xattr_t s_xattr[LX_XATTR_MAX];
 #define LX_URING_POLL_UPDATE_USER_DATA (0x4u) /* T66：IORING_POLL_UPDATE_USER_DATA */
 #define LX_URING_POLL_MAX           (16u)   /* T66：每环 pending poll 表定长（边界 4） */
 #define LX_URING_EXEC_PENDING       ((int32)0x5A5A0001) /* T66：exec 返回「已登记 pending、无 CQE」哨兵 */
+#define LX_URING_OP_TIMEOUT         (11u)   /* T67：io_uring 超时（八档全编入） */
+#define LX_URING_OP_TIMEOUT_REMOVE  (12u)   /* T67：取消 pending 超时（八档全编入） */
+#define LX_URING_TIMEOUT_ABS        (0x1u)  /* T67：绝对时刻 */
+#define LX_URING_TIMEOUT_BOOTTIME   (0x4u)  /* T67：BOOTTIME（本层按单调 tick 同口径） */
+#define LX_URING_TIMEOUT_REALTIME   (0x8u)  /* T67：REALTIME（本层按单调 tick 同口径） */
+#define LX_URING_TIMEOUT_ETIME_SUCCESS (0x20u) /* T67：接受但到期仍 -ETIME（WSL 6.18 实测） */
+#define LX_URING_TIMEOUT_MULTISHOT  (0x40u) /* T67：多-shot 周期复报（CQE 带 F_MORE） */
+#define LX_URING_TIMEOUT_MAX        (16u)   /* T67：每环 pending timeout 表定长（边界 11） */
+
+/* T67：pending timeout 条目（TIMEOUT 挂起/多-shot 常驻）。 */
+typedef struct
+{
+    uint8  used;
+    uint8  multi;       /* 1 = IORING_TIMEOUT_MULTISHOT 条目 */
+    uint32 deadline_ms; /* 到期时刻（tick 毫秒，wrap 安全比较） */
+    uint32 interval_ms; /* MULTI 复报间隔（毫秒） */
+    lx_u64 user_data;
+} lx_uring_timeout_t;
 
 /* T66：pending poll 条目（POLL_ADD 挂起/多-shot 常驻）。不持文件引用，只记 fd 号。 */
 typedef struct
@@ -2693,6 +2711,7 @@ typedef struct
     lx_u64 cq_extra_ud;     /* T66：追加 CQE 的 user_data（默认同主 CQE） */
     uint32 cq_extra_flags;  /* T66：追加 CQE 的 flags（F_NOTIF 或 0） */
     lx_uring_poll_t poll[LX_URING_POLL_MAX];    /* T66：pending poll 表 */
+    lx_uring_timeout_t tmo[LX_URING_TIMEOUT_MAX]; /* T67：pending timeout 表 */
 } lx_uring_t;
 
 static lx_uring_t s_uring[LX_URING_MAX];
@@ -26562,6 +26581,14 @@ static void lx_uring_clear_tables(int32 oi)
         s_uring[oi].poll[i].events = 0u;
         s_uring[oi].poll[i].user_data = 0ull;
     }
+    for(i = 0u; i < LX_URING_TIMEOUT_MAX; i++)
+    {
+        s_uring[oi].tmo[i].used = 0u;
+        s_uring[oi].tmo[i].multi = 0u;
+        s_uring[oi].tmo[i].deadline_ms = 0u;
+        s_uring[oi].tmo[i].interval_ms = 0u;
+        s_uring[oi].tmo[i].user_data = 0ull;
+    }
     for(i = 0u; i < LX_URING_FIXED_BUFS_MAX; i++)
     {
         s_uring[oi].bv[i].base = 0ul;
@@ -26963,7 +26990,7 @@ static int32 lx_xattr_get_size0(const char *path, const char *name)
     return (int32)p_a->vlen;
 }
 
-/* probe：已实现的 opcode 位（0/1/2/3/4/5/6/7/8/9/10/13/16/17/18/19/20/21/22/23/24/25/26/27/28/29/30/33/34/35/36/37/38/39/41/42/43/44/45/47/48/54/55，T66 起 SELECT 档 43 位、非 SELECT 40 位；SOCKET 档 9/10/13/16/26/27/45/47/48 位为 1，无 SELECT 档 epoll/poll 不编，29/6/7 位为 0）。 */
+/* probe：已实现的 opcode 位（T67 起加 11/12，八档全编入：都无 31→33 位、仅 SELECT 34→36 位、仅 SOCKET 40→42 位、SELECT+SOCKET 43→45 位；SOCKET 档 9/10/13/16/26/27/45/47/48 位为 1，无 SELECT 档 epoll/poll 不编，29/6/7 位为 0）。 */
 static uint8 lx_uring_op_supported(uint32 op)
 {
     switch(op)
@@ -27000,6 +27027,8 @@ static uint8 lx_uring_op_supported(uint32 op)
     case LX_URING_OP_SEND_ZC:       /* T65：send 零拷贝受限实现（SOCKET 档） */
     case LX_URING_OP_SENDMSG_ZC:    /* T65：sendmsg 零拷贝受限实现（SOCKET 档） */
 #endif
+    case LX_URING_OP_TIMEOUT:       /* T67：io_uring 超时（八档全编入） */
+    case LX_URING_OP_TIMEOUT_REMOVE: /* T67：取消 pending 超时（八档全编入） */
     case LX_URING_OP_SPLICE:
     case LX_URING_OP_TEE:
     case LX_URING_OP_SHUTDOWN:
@@ -27176,7 +27205,9 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
            ((opcode != LX_URING_OP_SEND_ZC) &&
             (opcode != LX_URING_OP_SENDMSG_ZC) &&
             (opcode != LX_URING_OP_POLL_ADD) &&
-            (opcode != LX_URING_OP_POLL_REMOVE)))
+            (opcode != LX_URING_OP_POLL_REMOVE) &&
+            (opcode != LX_URING_OP_TIMEOUT) &&
+            (opcode != LX_URING_OP_TIMEOUT_REMOVE)))
         {
             return -LX_EINVAL;      /* unknown SQE flag */
         }
@@ -28910,6 +28941,179 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
         return 0;
     }
 #endif
+    /* T67：io_uring TIMEOUT(11) —— 超时登记/立即到期。
+     * 判序对齐 WSL 6.18：prep（len!=1、ioprio/personality/buf_index/file_index/addr3
+     * 非 0、flags 非法位或 MULTI|ABS → -EINVAL）→ addr 拷贝（addr==0/坏指针
+     * -EFAULT）→ 负 timespec（-EINVAL）。timeout_flags 读 rw_flags@28（f28），
+     * off@8/fd@4 忽略。相对 deadline=now+ms（ceil），ABS 取 (sec*1000+nsec/1e6)
+     * 低 32 位；到期写 res=-ETIME flags=0（MULTI 带 F_MORE）；未到期登记固定
+     * 16 槽 tmo 表（满 -ENOMEM），返回 EXEC_PENDING。 */
+    case LX_URING_OP_TIMEOUT:
+    {
+        uint32 pers = (uint32)sqe[42] | (((uint32)sqe[43]) << 8);
+        uint8  tsb[16];
+        long long ssec;
+        long long snsec;
+        uint32 tf = f28;
+        uint32 now;
+        uint32 deadline;
+        uint32 rel = 0u;
+        uint8  multi;
+        uint8  expired;
+        uint32 slot = LX_URING_TIMEOUT_MAX;
+        uint32 j;
+
+        if((len != 1u) || (ioprio != 0u) || (pers != 0u) || (bindex != 0u) ||
+           (sin != 0) || (addr3 != 0ull))
+        {
+            return -LX_EINVAL;
+        }
+        if((tf & ~(uint32)(LX_URING_TIMEOUT_ABS | LX_URING_TIMEOUT_BOOTTIME |
+                           LX_URING_TIMEOUT_REALTIME |
+                           LX_URING_TIMEOUT_ETIME_SUCCESS |
+                           LX_URING_TIMEOUT_MULTISHOT)) != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if(((tf & (uint32)LX_URING_TIMEOUT_MULTISHOT) != 0u) &&
+           ((tf & (uint32)LX_URING_TIMEOUT_ABS) != 0u))
+        {
+            return -LX_EINVAL;
+        }
+        if(((tf & (uint32)(LX_URING_TIMEOUT_BOOTTIME | LX_URING_TIMEOUT_REALTIME)) ==
+            (uint32)(LX_URING_TIMEOUT_BOOTTIME | LX_URING_TIMEOUT_REALTIME)))
+        {
+            return -LX_EINVAL;
+        }
+        if((addr == 0ull) ||
+           (arkrtos_copy_from_user(tsb, (const void *)(unsigned long)addr, 16u) != 0))
+        {
+            return -LX_EFAULT;
+        }
+        ssec = (long long)lx_uring_le64(tsb + 0u);
+        snsec = (long long)lx_uring_le64(tsb + 8u);
+        if((ssec < 0ll) || (snsec < 0ll))
+        {
+            return -LX_EINVAL;
+        }
+        if(snsec >= 1000000000ll)
+        {
+            long long q = snsec / 1000000000ll;
+
+            if(ssec > (0x7FFFFFFFFFFFFFFFll - q))
+            {
+                ssec = 0x7FFFFFFFFFFFFFFFll;
+            }
+            else
+            {
+                ssec += q;
+            }
+            snsec %= 1000000000ll;
+        }
+        multi = ((tf & (uint32)LX_URING_TIMEOUT_MULTISHOT) != 0u) ? 1u : 0u;
+        now = arkrtos_kernel_get_time();
+        if((tf & (uint32)LX_URING_TIMEOUT_ABS) != 0u)
+        {
+            unsigned long long tot = ((unsigned long long)ssec * 1000ull) +
+                ((unsigned long long)snsec / 1000000ull);
+
+            deadline = (uint32)tot;
+        }
+        else
+        {
+            unsigned long long ms;
+
+            if(ssec > (long long)(0x7FFFFFFFll / 1000ll))
+            {
+                rel = 0x7FFFFFFFu;
+            }
+            else
+            {
+                ms = ((unsigned long long)ssec * 1000ull) +
+                    ((unsigned long long)((snsec + 999999ll) / 1000000ll));
+                rel = (ms > 0x7FFFFFFFull) ? 0x7FFFFFFFu : (uint32)ms;
+            }
+            deadline = now + rel;
+        }
+        expired = ((int32)(now - deadline) >= 0) ? 1u : 0u;
+        if((multi != 0u) || (expired == 0u))
+        {
+            for(j = 0u; j < LX_URING_TIMEOUT_MAX; j++)
+            {
+                if(s_uring[oi].tmo[j].used == 0u)
+                {
+                    slot = j;
+                    break;
+                }
+            }
+            if(slot >= LX_URING_TIMEOUT_MAX)
+            {
+                return -LX_ENOMEM;
+            }
+            s_uring[oi].tmo[slot].used = 1u;
+            s_uring[oi].tmo[slot].multi = multi;
+            s_uring[oi].tmo[slot].user_data = lx_uring_le64(sqe + 32u);
+            s_uring[oi].tmo[slot].interval_ms = rel;
+            if(expired != 0u)
+            {
+                s_uring[oi].tmo[slot].deadline_ms = now + rel;
+            }
+            else
+            {
+                s_uring[oi].tmo[slot].deadline_ms = deadline;
+            }
+        }
+        if(expired == 0u)
+        {
+            return LX_URING_EXEC_PENDING;
+        }
+        if(multi != 0u)
+        {
+            s_uring[oi].cq_flags = (uint32)LX_URING_CQE_F_MORE;
+        }
+        return -LX_ETIME;
+    }
+    /* T67：io_uring TIMEOUT_REMOVE(12) —— 按目标 user_data（addr@16）查 pending
+     * timeout 表并取消。闸门按 WSL 6.18 实测：len!=0、rw_flags!=0、ioprio/
+     * personality/buf_index/file_index/addr3 非 0、SQE flags 0x80 或
+     * IOSQE_FIXED_FILE → -EINVAL（IO_LINK 放行）；off/fd 忽略。命中：删条目
+     * 返回 0，主 CQE 之后追加原条目 -ECANCELED 的 CQE；未命中 -ENOENT。 */
+    case LX_URING_OP_TIMEOUT_REMOVE:
+    {
+        uint32 pers = (uint32)sqe[42] | (((uint32)sqe[43]) << 8);
+        int32  found = -1;
+        uint32 j;
+
+        if((len != 0u) || (f28 != 0u) || (ioprio != 0u) || (pers != 0u) ||
+           (bindex != 0u) || (sin != 0) || (addr3 != 0ull) ||
+           (is_fixed != 0u))
+        {
+            return -LX_EINVAL;
+        }
+        for(j = 0u; j < LX_URING_TIMEOUT_MAX; j++)
+        {
+            if((s_uring[oi].tmo[j].used != 0u) &&
+               (s_uring[oi].tmo[j].user_data == addr))
+            {
+                found = (int32)j;
+                break;
+            }
+        }
+        if(found < 0)
+        {
+            return -LX_ENOENT;
+        }
+        s_uring[oi].cq_extra_n = 1u;
+        s_uring[oi].cq_extra_res = (uint32)(-LX_ECANCELED);
+        s_uring[oi].cq_extra_ud = s_uring[oi].tmo[found].user_data;
+        s_uring[oi].cq_extra_flags = 0u;
+        s_uring[oi].tmo[found].used = 0u;
+        s_uring[oi].tmo[found].multi = 0u;
+        s_uring[oi].tmo[found].deadline_ms = 0u;
+        s_uring[oi].tmo[found].interval_ms = 0u;
+        s_uring[oi].tmo[found].user_data = 0ull;
+        return 0;
+    }
     default:
         return -LX_EINVAL;
     }
@@ -29021,6 +29225,93 @@ static uint32 lx_uring_poll_scan(int32 oi, uint32 cq_head, uint32 cq_tail)
     return cq_tail;
 }
 #endif
+
+/* T67：扫描 pending timeout 表 —— 到期条目写一条 CQE res=-ETIME（-62）：
+ * 非 MULTI flags=0 并移除；MULTI flags=F_MORE(0x2) 常驻并按 interval_ms
+ * 推进 deadline（每次扫描每条目至多写 1 条，防 0ms 死循环，边界 6）。
+ * 返回新的 CQ tail，调用方负责写回 cq_va+4。 */
+static uint32 lx_uring_timeout_scan(int32 oi, uint32 cq_head, uint32 cq_tail)
+{
+    uint32 i;
+    uint8  cqe[16u];
+    uint32 now = arkrtos_kernel_get_time();
+
+    for(i = 0u; i < LX_URING_TIMEOUT_MAX; i++)
+    {
+        lx_uring_timeout_t *tp = &s_uring[oi].tmo[i];
+
+        if(tp->used == 0u)
+        {
+            continue;
+        }
+        if((int32)(now - tp->deadline_ms) < 0)
+        {
+            continue;
+        }
+        if((cq_tail - cq_head) >= s_uring[oi].cq_entries)
+        {
+            uint32 ovf = 0u;
+
+            (void)lx_uring_get32(s_uring[oi].cq_va + 16u, &ovf);
+            (void)lx_uring_put32(s_uring[oi].cq_va + 16u, ovf + 1u);
+        }
+        else
+        {
+            lx_uring_le64_put(cqe, tp->user_data);
+            lx_uring_le32_put(cqe + 8u, (uint32)(-LX_ETIME));
+            lx_uring_le32_put(cqe + 12u,
+                (tp->multi != 0u) ? (uint32)LX_URING_CQE_F_MORE : 0u);
+            (void)arkrtos_copy_to_user(
+                    (void *)(unsigned long)(s_uring[oi].cq_va + 64u +
+                        ((cq_tail & s_uring[oi].cq_mask) * 16ul)),
+                    cqe, 16u);
+            cq_tail++;
+            lx_uring_notify(oi);
+        }
+        if(tp->multi != 0u)
+        {
+            tp->deadline_ms = now + tp->interval_ms;
+        }
+        else
+        {
+            tp->used = 0u;
+            tp->multi = 0u;
+            tp->deadline_ms = 0u;
+            tp->interval_ms = 0u;
+            tp->user_data = 0ull;
+        }
+    }
+    return cq_tail;
+}
+
+/* T67：GETEVENTS 阻塞等待时把时间片按本环最早 timeout deadline 收紧
+ * （最小 1ms），到点重放扫描即可写出到期 CQE。 */
+static uint32 lx_uring_timeout_next_ms(int32 oi, uint32 now, uint32 cur)
+{
+    uint32 i;
+    uint32 best = cur;
+
+    for(i = 0u; i < LX_URING_TIMEOUT_MAX; i++)
+    {
+        lx_uring_timeout_t *tp = &s_uring[oi].tmo[i];
+        int32 d;
+
+        if(tp->used == 0u)
+        {
+            continue;
+        }
+        d = (int32)(tp->deadline_ms - now);
+        if(d <= 0)
+        {
+            d = 1;
+        }
+        if((uint32)d < best)
+        {
+            best = (uint32)d;
+        }
+    }
+    return best;
+}
 
 /* io_uring_setup(425)：建对象、装 fd、回填 params。 */
 /* io_uring_setup(425)：T53 起按 120 字节 struct io_uring_params 先拷入再
@@ -29503,6 +29794,8 @@ static int32 lx_uring_enter(void *p_ctx)
         /* T66：先扫描 pending poll 表 —— 已就绪的条目先出 CQE，再执行本批 SQE。 */
         cq_tail_local = lx_uring_poll_scan(oi, cq_head, cq_tail_local);
 #endif
+        /* T67：扫描 pending timeout 表 —— 到期条目写 CQE res=-ETIME。 */
+        cq_tail_local = lx_uring_timeout_scan(oi, cq_head, cq_tail_local);
 
         for(i = 0u; i < n; i++)
         {
@@ -29687,6 +29980,16 @@ static int32 lx_uring_enter(void *p_ctx)
             }
         }
 #endif
+        {
+            /* T67：GETEVENTS 重放时扫描 pending timeout 表，到期即写 CQE。 */
+            uint32 rtail1 = rtail;
+
+            rtail = lx_uring_timeout_scan(oi, rhead, rtail);
+            if(rtail != rtail1)
+            {
+                (void)lx_uring_put32(s_uring[oi].cq_va + 4u, rtail);
+            }
+        }
         if((rtail - rhead) >= wait_min)
         {
             return lx_uring_wait_end(me, (int32)nsubmit);
@@ -29727,6 +30030,8 @@ static int32 lx_uring_enter(void *p_ctx)
             rem = 1u;
         }
     }
+    /* T67：等待片再按本环最早 timeout deadline 收紧。 */
+    rem = lx_uring_timeout_next_ms(oi, now, rem);
     crit = ARKRTOS_ENTER_CRITICAL();
     s_uring_wait[me - 1].used = 1u;
     s_uring_wait[me - 1].inf = inf;
