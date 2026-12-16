@@ -863,6 +863,8 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_EBUSY                    (16)
 #define LX_EISDIR                   (21)
 #define LX_EINVAL                   (22)
+#define LX_ETIME                    (62)    /* T53：io_uring_enter 超时 */
+#define LX_EBADFD                   (77)    /* T53：io_uring R_DISABLED 环/DEFER_TASKRUN 状态 */
 #define LX_ENFILE                   (23)
 #define LX_EPIPE                    (32)
 #define LX_EROFS                    (30)
@@ -2547,6 +2549,35 @@ static lx_xattr_t s_xattr[LX_XATTR_MAX];
 #define LX_URING_ENTER_GETEVENTS    (0x1u)
 #define LX_URING_ENTER_SQ_WAKEUP    (0x2u)
 #define LX_URING_ENTER_SQ_WAIT      (0x4u)
+#define LX_URING_ENTER_EXT_ARG      (0x8u)   /* T53：第 5/6 参是 io_uring_getevents_arg */
+#define LX_URING_ENTER_REGISTERED_RING (0x10u) /* T53：本层无注册环，恒 -EBADF */
+#define LX_URING_ENTER_ALLOWED      (0x1Fu | 0xE0u) /* T53：GETEVENTS..REGISTERED_RING + 0x20/0x40/0x80 保留位 */
+#define LX_URING_CQ_ENTRIES_MAX     (256u)   /* T53：CQSIZE 上限（边界 §1.2） */
+#define LX_URING_GETEVENTS_ARG_BYTES (24u)   /* T53：sizeof(struct io_uring_getevents_arg) */
+#define LX_URING_REG_ENABLE_RINGS   (12u)    /* T53：解除 R_DISABLED */
+#define LX_URING_SETUP_IOPOLL       (0x1u)
+#define LX_URING_SETUP_SQPOLL       (0x2u)
+#define LX_URING_SETUP_SQ_AFF       (0x4u)
+#define LX_URING_SETUP_CQSIZE       (0x8u)
+#define LX_URING_SETUP_CLAMP        (0x10u)
+#define LX_URING_SETUP_ATTACH_WQ    (0x20u)
+#define LX_URING_SETUP_R_DISABLED   (0x40u)
+#define LX_URING_SETUP_SUBMIT_ALL   (0x80u)
+#define LX_URING_SETUP_COOP_TASKRUN (0x100u)
+#define LX_URING_SETUP_TASKRUN_FLAG (0x200u)
+#define LX_URING_SETUP_SQE128       (0x400u)
+#define LX_URING_SETUP_CQE32        (0x800u)
+#define LX_URING_SETUP_SINGLE_ISSUER (0x1000u)
+#define LX_URING_SETUP_DEFER_TASKRUN (0x2000u)
+#define LX_URING_SETUP_NO_MMAP      (0x4000u)
+#define LX_URING_SETUP_REGISTERED_FD_ONLY (0x8000u)
+#define LX_URING_SETUP_NO_SQARRAY   (0x10000u)
+#define LX_URING_SETUP_KNOWN        (0x1FFFFu)
+#define LX_URING_SETUP_SUPPORTED    (LX_URING_SETUP_CQSIZE | LX_URING_SETUP_CLAMP | \
+                                     LX_URING_SETUP_R_DISABLED | LX_URING_SETUP_SUBMIT_ALL | \
+                                     LX_URING_SETUP_COOP_TASKRUN | LX_URING_SETUP_TASKRUN_FLAG | \
+                                     LX_URING_SETUP_SINGLE_ISSUER | LX_URING_SETUP_DEFER_TASKRUN | \
+                                     LX_URING_SETUP_NO_SQARRAY)
 #define LX_URING_OP_NOP             (0u)
 #define LX_URING_OP_READV           (1u)
 #define LX_URING_OP_WRITEV          (2u)
@@ -2583,11 +2614,41 @@ typedef struct
     uint8  bufs_n;          /* 已注册缓冲区个数（0 = 未注册） */
     uint8  evfd_reg;        /* 1 = 已注册完成通知 eventfd */
     uint8  evfd_oi;         /* s_evfd 下标 */
+    uint32 setup_flags;     /* T53：setup 传入并校验通过的 flags（NO_SQARRAY 等） */
+    uint8  disabled;        /* T53：R_DISABLED 环等待 ENABLE_RINGS(12) */
     lx_fd_t ff[LX_URING_FIXED_FILES_MAX];
     lx_uring_buf_t bv[LX_URING_FIXED_BUFS_MAX];
 } lx_uring_t;
 
 static lx_uring_t s_uring[LX_URING_MAX];
+/* T53：io_uring_enter(GETEVENTS) 阻塞等待的 per-task 登记。沿用 T50/T51
+ * s_aio_wait 的「登记 + 睡时间片 + LX_RET_RETRY 重放」范式。 */
+typedef struct
+{
+    uint8  used;
+    uint8  inf;
+    int32  oi;
+    int32  fd;
+    uint32 nsubmit;
+    uint32 min_complete;
+    uint32 deadline_ms;
+} lx_uring_wait_t;
+
+static lx_uring_wait_t s_uring_wait[ARKRTOS_TASK_MAX_NUM];
+
+static void lx_ss_restore(int32 me);
+
+/* T53：enter 等待返回前的统一收尾：恢复临时掩码 + 清等待槽。 */
+static int32 lx_uring_wait_end(int32 me, int32 rc)
+{
+    if((me > 0) && (me <= (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        lx_ss_restore(me);
+        s_uring_wait[me - 1].used = 0u;
+    }
+    return rc;
+}
+
 /* T52：固定文件/eventfd 引用的对称释放（对象槽归零与注销共用；定义在 uring 本体处）。 */
 static void lx_uring_clear_tables(int32 oi);
 
@@ -26129,6 +26190,15 @@ static void lx_uring_clear_tables(int32 oi)
         s_uring[oi].bv[i].base = 0ul;
         s_uring[oi].bv[i].len = 0ul;
     }
+    /* T53：挂在被关闭 uring 上的 enter 等待登记一并收尾（先恢复掩码）。 */
+    for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        if((s_uring_wait[i].used != 0u) && (s_uring_wait[i].oi == oi))
+        {
+            lx_ss_restore((int32)(i + 1u));
+            s_uring_wait[i].used = 0u;
+        }
+    }
 }
 
 /* T52：注册缓冲区探测 —— 窗口内首尾字节各做一次读/写回探针（本层无页级
@@ -26609,41 +26679,109 @@ static void lx_uring_notify(int32 oi)
 }
 
 /* io_uring_setup(425)：建对象、装 fd、回填 params。 */
+/* io_uring_setup(425)：T53 起按 120 字节 struct io_uring_params 先拷入再
+ * 校验（WSL 6.18 实测口径）：
+ *   uparms==0→-EFAULT；先 copy_from_user 120B（坏指针 -EFAULT，先于 entries/flags）；
+ *   flags & ~KNOWN / flags & ~SUPPORTED / resv[0..2] 非 0 → -EINVAL；
+ *   TASKRUN_FLAG 需 COOP_TASKRUN；DEFER_TASKRUN 需 SINGLE_ISSUER；
+ *   entries==0→-EINVAL；>64 时带 CLAMP 夹到 64 否则 -EINVAL；上取 2 的幂；
+ *   CQSIZE：cq==0→-EINVAL；>256 时带 CLAMP 夹到 256 否则 -EINVAL；否则上取
+ *   2 的幂后 < ent → -EINVAL；无 CQSIZE 时 cq=2*ent；
+ *   回显 params.flags、回填 120 字节并清零尾部 resv。 */
 static int32 lx_uring_setup(void *p_ctx)
 {
-    uint32 entries = ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32 entries = (uint32)ARKRTOS_SVC_ARG(p_ctx, 0u);
     unsigned long uparms = ARKRTOS_SVC_ARG(p_ctx, 1u);
-    uint32 flags = 0u;
+    uint8  pbuf[120];
+    uint32 p_flags;
+    uint32 p_cq;
     uint32 ent = 1u;
     uint32 cq_ent;
     uint32 mask;
     int32  oi;
     int32  fd;
     uint32 k;
-    uint8  buf[112u];
+    uint8  buf[120];
 
     if(uparms == 0ul)
     {
         return -LX_EFAULT;
     }
-    if((entries == 0u) || (entries > LX_URING_ENTRIES_MAX))
-    {
-        return -LX_EINVAL;
-    }
-    if(arkrtos_copy_from_user(&flags,
-                              (const void *)(unsigned long)(uparms + 8u), 4u) != 0)
+    if(arkrtos_copy_from_user(pbuf, (const void *)(unsigned long)uparms,
+                              (uint32)sizeof(pbuf)) != 0)
     {
         return -LX_EFAULT;
     }
-    if(flags != 0u)
+    p_flags = lx_uring_le32(pbuf + 8u);
+    p_cq = lx_uring_le32(pbuf + 4u);
+    if(((p_flags & ~(uint32)LX_URING_SETUP_KNOWN) != 0u) ||
+       ((p_flags & ~(uint32)LX_URING_SETUP_SUPPORTED) != 0u))
     {
-        return -LX_EINVAL;          /* 不支持 SQPOLL/IOPOLL 等任何 flag */
+        return -LX_EINVAL;
+    }
+    if((lx_uring_le32(pbuf + 28u) != 0u) ||
+       (lx_uring_le32(pbuf + 32u) != 0u) ||
+       (lx_uring_le32(pbuf + 36u) != 0u))
+    {
+        return -LX_EINVAL;
+    }
+    if(((p_flags & LX_URING_SETUP_TASKRUN_FLAG) != 0u) &&
+       ((p_flags & LX_URING_SETUP_COOP_TASKRUN) == 0u))
+    {
+        return -LX_EINVAL;
+    }
+    if(((p_flags & LX_URING_SETUP_DEFER_TASKRUN) != 0u) &&
+       ((p_flags & LX_URING_SETUP_SINGLE_ISSUER) == 0u))
+    {
+        return -LX_EINVAL;
+    }
+    if(entries == 0u)
+    {
+        return -LX_EINVAL;
+    }
+    if(entries > LX_URING_ENTRIES_MAX)
+    {
+        if((p_flags & LX_URING_SETUP_CLAMP) == 0u)
+        {
+            return -LX_EINVAL;
+        }
+        entries = LX_URING_ENTRIES_MAX;
     }
     while(ent < entries)
     {
         ent <<= 1;
     }
-    cq_ent = ent * 2u;
+    if((p_flags & LX_URING_SETUP_CQSIZE) != 0u)
+    {
+        if(p_cq == 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if(p_cq > LX_URING_CQ_ENTRIES_MAX)
+        {
+            if((p_flags & LX_URING_SETUP_CLAMP) == 0u)
+            {
+                return -LX_EINVAL;
+            }
+            cq_ent = LX_URING_CQ_ENTRIES_MAX;
+        }
+        else
+        {
+            cq_ent = 1u;
+            while(cq_ent < p_cq)
+            {
+                cq_ent <<= 1;
+            }
+        }
+        if(cq_ent < ent)
+        {
+            return -LX_EINVAL;
+        }
+    }
+    else
+    {
+        cq_ent = ent * 2u;
+    }
     mask = ent - 1u;
 
     for(oi = 0; oi < (int32)LX_URING_MAX; oi++)
@@ -26667,6 +26805,8 @@ static int32 lx_uring_setup(void *p_ctx)
     s_uring[oi].cq_entries = cq_ent;
     s_uring[oi].sq_mask = mask;
     s_uring[oi].cq_mask = cq_ent - 1u;
+    s_uring[oi].setup_flags = p_flags;
+    s_uring[oi].disabled = ((p_flags & LX_URING_SETUP_R_DISABLED) != 0u) ? 1u : 0u;
 
     fd = lx_fd_install((uint8)LX_FD_URING, (uint8)oi, 0u);
     if(fd < 0)
@@ -26682,6 +26822,7 @@ static int32 lx_uring_setup(void *p_ctx)
     }
     lx_uring_le32_put(buf + 0u, ent);           /* sq_entries */
     lx_uring_le32_put(buf + 4u, cq_ent);        /* cq_entries */
+    lx_uring_le32_put(buf + 8u, p_flags);       /* T53：回显 flags（features@20 保持 0） */
     /* sq_off @40：head/tail/ring_mask/ring_entries/flags/dropped/array */
     lx_uring_le32_put(buf + 40u, 0u);
     lx_uring_le32_put(buf + 44u, 4u);
@@ -26817,15 +26958,43 @@ static int32 lx_uring_mmap_ring(void *p_ctx, int32 idx, uint32 len, uint32 off)
     return LX_RET_PTR_DONE;
 }
 
-/* io_uring_enter(426)：取 SQE、同步执行、写 CQE、推进 SQ head。 */
+/* io_uring_enter(426)：T53 起按 WSL 6.18 实测补齐判序与等待：
+ *   fd 坏 -EBADF / 非 uring -EINVAL；flags 允许位 GETEVENTS|SQ_WAKEUP|SQ_WAIT|
+ *   EXT_ARG|REGISTERED_RING|0x20|0x40|0x80，未知位 -EINVAL；REGISTERED_RING
+ *   -EBADF；R_DISABLED 环 -EBADFD；
+ *   首次进入且 GETEVENTS && min_complete>0：EXT_ARG 时先校验 argsz==24、
+ *   拷 24B io_uring_getevents_arg（argp==0/坏指针 -EFAULT）、ts!=0 时拷 16B
+ *   timespec（坏指针 -EFAULT，即使 CQ 就绪也校验）；直接 sigset 在需要等待
+ *   时才校验/拷贝；
+ *   提交：to_submit/min_complete 不设上限，n=min(to_submit, avail)；
+ *   NO_SQARRAY 时 slot=pos & sq_mask，否则读 array；
+ *   需要等待（GETEVENTS && min>0 && ready<min）：按需拷 sigset（sz==8）/
+ *   EXT_ARG sigmask（sigmask_sz==8）/临时掩码 lx_ss_arm；仿 T50/T51 per-task
+ *   wait 槽 + 100ms 时间片 + LX_RET_RETRY；无重放端口 -EAGAIN；信号 -EINTR、
+ *   ts 到期/零 -ETIME；所有返回路径恢复掩码并清槽。 */
 static int32 lx_uring_enter(void *p_ctx)
 {
     int32  fd = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
-    uint32 submit = ARKRTOS_SVC_ARG(p_ctx, 1u);
-    uint32 min_complete = ARKRTOS_SVC_ARG(p_ctx, 2u);
-    uint32 flags = ARKRTOS_SVC_ARG(p_ctx, 3u);
+    uint32 submit = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32 min_complete = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    uint32 flags = (uint32)ARKRTOS_SVC_ARG(p_ctx, 3u);
+    unsigned long argp = ARKRTOS_SVC_ARG(p_ctx, 4u);
+    uint32 argsz = (uint32)ARKRTOS_SVC_ARG(p_ctx, 5u);
     int32  idx;
     int32  oi;
+    int32  me = (int32)arkrtos_current_task_id;
+    uint8  me_ok = ((me > 0) && (me <= (int32)ARKRTOS_TASK_MAX_NUM)) ? 1u : 0u;
+    uint8  replay = 0u;
+    uint8  inf = 1u;                /* T53：非 EXT_ARG 无超时，默认无限等 */
+    uint8  has_mask = 0u;
+    uint8  ext_arg = 0u;
+    uint32 ts_ms = 0u;
+    uint32 dl = 0u;
+    uint32 nsubmit = 0u;
+    uint32 wait_min = 0u;
+    uint32 smask = 0u;
+    lx_u64 ext_sigmask = 0ull;
+    uint32 ext_sigmask_sz = 0u;
     uint32 sq_head;
     uint32 sq_tail;
     uint32 avail;
@@ -26834,109 +27003,322 @@ static int32 lx_uring_enter(void *p_ctx)
     uint32 cq_head;
     uint32 cq_tail;
     uint32 cq_tail_local;
+    uint32 now;
+    uint32 rem;
+    uint32 crit;
 
     idx = lx_fd_find(fd);
     if(idx < 0)
     {
+        if((me_ok != 0u) && (s_uring_wait[me - 1].used != 0u))
+        {
+            lx_ss_restore(me);
+            s_uring_wait[me - 1].used = 0u;
+        }
         return -LX_EBADF;
     }
     if(s_fd[idx].kind != LX_FD_URING)
     {
+        if((me_ok != 0u) && (s_uring_wait[me - 1].used != 0u))
+        {
+            lx_ss_restore(me);
+            s_uring_wait[me - 1].used = 0u;
+        }
         return -LX_EINVAL;
     }
     oi = (int32)s_fd[idx].pipe;     /* kind==LX_FD_URING 时已在安装期定界 */
-    if((flags & ~(uint32)(LX_URING_ENTER_GETEVENTS | LX_URING_ENTER_SQ_WAKEUP |
-                          LX_URING_ENTER_SQ_WAIT)) != 0u)
+    if((flags & ~(uint32)LX_URING_ENTER_ALLOWED) != 0u)
     {
         return -LX_EINVAL;
     }
-    if(submit > (uint32)s_uring[oi].entries)
+    if((flags & LX_URING_ENTER_REGISTERED_RING) != 0u)
     {
-        return -LX_EINVAL;
+        return -LX_EBADF;
     }
-    if(min_complete > s_uring[oi].cq_entries)
+    if(s_uring[oi].disabled != 0u)
     {
-        return -LX_EINVAL;
+        return -LX_EBADFD;
     }
-    if((s_uring[oi].sq_va == 0ul) || (s_uring[oi].cq_va == 0ul) ||
-       (s_uring[oi].sqe_va == 0ul))
-    {
-        return -LX_EFAULT;          /* 环还没 mmap */
-    }
-    /* 三个环都是内核自己切出来的有效用户页，读环头发不出 -EFAULT；
-     * 读不到也只是保持 0，不该把一次 enter 变成失败。 */
-    sq_head = 0u;
-    sq_tail = 0u;
-    (void)lx_uring_get32(s_uring[oi].sq_va + 0u, &sq_head);
-    (void)lx_uring_get32(s_uring[oi].sq_va + 4u, &sq_tail);
-    if(sq_tail < sq_head)
-    {
-        return -LX_EINVAL;
-    }
-    avail = sq_tail - sq_head;
-    n = (submit < avail) ? submit : avail;
-    cq_head = 0u;
-    cq_tail = 0u;
-    (void)lx_uring_get32(s_uring[oi].cq_va + 0u, &cq_head);
-    (void)lx_uring_get32(s_uring[oi].cq_va + 4u, &cq_tail);
-    cq_tail_local = cq_tail;
 
-    for(i = 0u; i < n; i++)
+    /* 重放检测：同任务 wait 槽属于这个 (fd, oi) 才重放；陈旧登记先恢复掩码
+     * 再按新调用处理（与 AIO 等待槽口径一致）。 */
+    if(me_ok != 0u)
     {
-        uint32 pos = sq_head + i;
-        uint32 slot;
-        uint32 k;
-        uint8  sqe[64u];
-        uint8  cqe[16u];
-        lx_u64 user_data;
-        int32  res;
-
-        slot = 0u;
-        (void)lx_uring_get32(s_uring[oi].sq_va + 32u +
-                             ((pos & s_uring[oi].sq_mask) * 4u), &slot);
-        if(slot >= (uint32)s_uring[oi].entries)
+        if(s_uring_wait[me - 1].used != 0u)
         {
-            user_data = 0ull;
-            res = -LX_EINVAL;
-        }
-        else
-        {
-            for(k = 0u; k < 64u; k++)
+            if((s_uring_wait[me - 1].oi == oi) && (s_uring_wait[me - 1].fd == fd))
             {
-                sqe[k] = 0u;
+                replay = 1u;
+                inf = s_uring_wait[me - 1].inf;
+                dl = s_uring_wait[me - 1].deadline_ms;
+                nsubmit = s_uring_wait[me - 1].nsubmit;
+                wait_min = s_uring_wait[me - 1].min_complete;
             }
-            (void)arkrtos_copy_from_user(sqe,
-                    (const void *)(unsigned long)(s_uring[oi].sqe_va +
-                        ((unsigned long)slot * 64ul)), 64u);
-            user_data = lx_uring_le64(sqe + 32u);
-            res = lx_uring_exec(oi, sqe);
+            else
+            {
+                lx_ss_restore(me);
+                s_uring_wait[me - 1].used = 0u;
+            }
         }
-        if((cq_tail_local - cq_head) >= s_uring[oi].cq_entries)
-        {
-            uint32 ovf = 0u;
+    }
 
-            (void)lx_uring_get32(s_uring[oi].cq_va + 16u, &ovf);
-            (void)lx_uring_put32(s_uring[oi].cq_va + 16u, ovf + 1u);
-        }
-        else
-        {
-            lx_uring_le64_put(cqe, user_data);
-            lx_uring_le32_put(cqe + 8u, (uint32)res);
-            lx_uring_le32_put(cqe + 12u, 0u);
-            (void)arkrtos_copy_to_user(
-                    (void *)(unsigned long)(s_uring[oi].cq_va + 64u +
-                        ((cq_tail_local & s_uring[oi].cq_mask) * 16ul)),
-                    cqe, 16u);
-            cq_tail_local++;
-            lx_uring_notify(oi);    /* T52：每条 CQE 完成通知已注册 eventfd */
-        }
-    }
-    if(cq_tail_local != cq_tail)
+    if(replay == 0u)
     {
-        (void)lx_uring_put32(s_uring[oi].cq_va + 4u, cq_tail_local);
+        /* EXT_ARG 前置校验（即使 CQ 就绪也做）：仅 GETEVENTS && min_complete>0 时解析。 */
+        if(((flags & LX_URING_ENTER_GETEVENTS) != 0u) &&
+           ((flags & LX_URING_ENTER_EXT_ARG) != 0u) && (min_complete > 0u))
+        {
+            uint8  ga[24];
+            lx_u64 v_ts;
+
+            if(argsz != (uint32)LX_URING_GETEVENTS_ARG_BYTES)
+            {
+                return -LX_EINVAL;
+            }
+            if(argp == 0ul)
+            {
+                return -LX_EFAULT;
+            }
+            if(arkrtos_copy_from_user(ga, (const void *)(unsigned long)argp, 24u) != 0)
+            {
+                return -LX_EFAULT;
+            }
+            ext_arg = 1u;
+            ext_sigmask = lx_uring_le64(ga + 0u);
+            ext_sigmask_sz = lx_uring_le32(ga + 8u);
+            /* pad@12 忽略 */
+            v_ts = lx_uring_le64(ga + 16u);
+            if(v_ts == 0ull)
+            {
+                inf = 1u;           /* 无超时：一直等 */
+            }
+            else
+            {
+                uint8  tsb[16];
+                long long ssec;
+                long long snsec;
+
+                inf = 0u;           /* 有限时 */
+                if(arkrtos_copy_from_user(tsb,
+                        (const void *)(unsigned long)v_ts, 16u) != 0)
+                {
+                    return -LX_EFAULT;
+                }
+                ssec = (long long)lx_uring_le64(tsb + 0u);
+                snsec = (long long)lx_uring_le64(tsb + 8u);
+                if((ssec < 0) || (snsec < 0) || (snsec >= 1000000000ll))
+                {
+                    ts_ms = 0u;     /* 非法/负值视为立即到期（边界 §1.2） */
+                }
+                else if(ssec > (long long)(0x7FFFFFFFll / 1000ll))
+                {
+                    ts_ms = 0x7FFFFFFFu;
+                }
+                else
+                {
+                    unsigned long long nsm = ((unsigned long long)ssec * 1000ull) +
+                        (((unsigned long long)snsec / 1000000ull) +
+                         ((((unsigned long long)snsec % 1000000ull) != 0ull) ? 1ull : 0ull));
+                    ts_ms = (nsm > 0x7FFFFFFFull) ? 0x7FFFFFFFu : (uint32)nsm;
+                }
+            }
+        }
+        if((s_uring[oi].sq_va == 0ul) || (s_uring[oi].cq_va == 0ul) ||
+           (s_uring[oi].sqe_va == 0ul))
+        {
+            return -LX_EFAULT;          /* 环还没 mmap */
+        }
+        /* 三个环都是内核自己切出来的有效用户页，读环头发不出 -EFAULT；
+         * 读不到也只是保持 0，不该把一次 enter 变成失败。 */
+        sq_head = 0u;
+        sq_tail = 0u;
+        (void)lx_uring_get32(s_uring[oi].sq_va + 0u, &sq_head);
+        (void)lx_uring_get32(s_uring[oi].sq_va + 4u, &sq_tail);
+        if(sq_tail < sq_head)
+        {
+            return -LX_EINVAL;
+        }
+        avail = sq_tail - sq_head;
+        n = (submit < avail) ? submit : avail;
+        cq_head = 0u;
+        cq_tail = 0u;
+        (void)lx_uring_get32(s_uring[oi].cq_va + 0u, &cq_head);
+        (void)lx_uring_get32(s_uring[oi].cq_va + 4u, &cq_tail);
+        cq_tail_local = cq_tail;
+
+        for(i = 0u; i < n; i++)
+        {
+            uint32 pos = sq_head + i;
+            uint32 slot;
+            uint32 k;
+            uint8  sqe[64u];
+            uint8  cqe[16u];
+            lx_u64 user_data;
+            int32  res;
+
+            if((s_uring[oi].setup_flags & LX_URING_SETUP_NO_SQARRAY) != 0u)
+            {
+                /* T53：NO_SQARRAY 下 SQE 直接按 pos & sq_mask 索引，不读 array */
+                slot = pos & s_uring[oi].sq_mask;
+            }
+            else
+            {
+                slot = 0u;
+                (void)lx_uring_get32(s_uring[oi].sq_va + 32u +
+                                     ((pos & s_uring[oi].sq_mask) * 4u), &slot);
+            }
+            if(slot >= (uint32)s_uring[oi].entries)
+            {
+                user_data = 0ull;
+                res = -LX_EINVAL;
+            }
+            else
+            {
+                for(k = 0u; k < 64u; k++)
+                {
+                    sqe[k] = 0u;
+                }
+                (void)arkrtos_copy_from_user(sqe,
+                        (const void *)(unsigned long)(s_uring[oi].sqe_va +
+                            ((unsigned long)slot * 64ul)), 64u);
+                user_data = lx_uring_le64(sqe + 32u);
+                res = lx_uring_exec(oi, sqe);
+            }
+            if((cq_tail_local - cq_head) >= s_uring[oi].cq_entries)
+            {
+                uint32 ovf = 0u;
+
+                (void)lx_uring_get32(s_uring[oi].cq_va + 16u, &ovf);
+                (void)lx_uring_put32(s_uring[oi].cq_va + 16u, ovf + 1u);
+            }
+            else
+            {
+                lx_uring_le64_put(cqe, user_data);
+                lx_uring_le32_put(cqe + 8u, (uint32)res);
+                lx_uring_le32_put(cqe + 12u, 0u);
+                (void)arkrtos_copy_to_user(
+                        (void *)(unsigned long)(s_uring[oi].cq_va + 64u +
+                            ((cq_tail_local & s_uring[oi].cq_mask) * 16ul)),
+                        cqe, 16u);
+                cq_tail_local++;
+                lx_uring_notify(oi);    /* T52：每条 CQE 完成通知已注册 eventfd */
+            }
+        }
+        if(cq_tail_local != cq_tail)
+        {
+            (void)lx_uring_put32(s_uring[oi].cq_va + 4u, cq_tail_local);
+        }
+        (void)lx_uring_put32(s_uring[oi].sq_va + 0u, sq_head + n);
+        nsubmit = n;
+
+        /* 等待判定：仅 GETEVENTS && min_complete>0 && CQ 就绪条数 < min 才等 */
+        if(((flags & LX_URING_ENTER_GETEVENTS) == 0u) || (min_complete == 0u) ||
+           ((cq_tail_local - cq_head) >= min_complete))
+        {
+            return (int32)n;
+        }
+        wait_min = min_complete;
+        /* 需要等待：按需校验并拷贝信号掩码（就绪时不校验 sig/sigmask，见 T53 判据） */
+        if(ext_arg != 0u)
+        {
+            if(ext_sigmask != 0ull)
+            {
+                uint8 mb[8];
+
+                if(ext_sigmask_sz != (uint32)LX_SIGSET_BYTES)
+                {
+                    return -LX_EINVAL;
+                }
+                if(arkrtos_copy_from_user(mb,
+                       (const void *)(unsigned long)ext_sigmask,
+                       (uint32)LX_SIGSET_BYTES) != 0)
+                {
+                    return -LX_EFAULT;
+                }
+                smask = (uint32)lx_uring_le64(mb);
+                has_mask = 1u;
+            }
+        }
+        else if(argp != 0ul)
+        {
+            uint8 mb[8];
+
+            if(argsz != (uint32)LX_SIGSET_BYTES)
+            {
+                return -LX_EINVAL;
+            }
+            if(arkrtos_copy_from_user(mb, (const void *)(unsigned long)argp,
+                                      (uint32)LX_SIGSET_BYTES) != 0)
+            {
+                return -LX_EFAULT;
+            }
+            smask = (uint32)lx_uring_le64(mb);
+            has_mask = 1u;
+        }
+        if((has_mask != 0u) && (me_ok != 0u))
+        {
+            lx_ss_arm(me, smask);
+        }
     }
-    (void)lx_uring_put32(s_uring[oi].sq_va + 0u, sq_head + n);
-    return (int32)n;
+    else
+    {
+        /* 重放：不重复提交/解析参数，重读 CQ 判就绪。 */
+        uint32 rhead = 0u;
+        uint32 rtail = 0u;
+
+        (void)lx_uring_get32(s_uring[oi].cq_va + 0u, &rhead);
+        (void)lx_uring_get32(s_uring[oi].cq_va + 4u, &rtail);
+        if((rtail - rhead) >= wait_min)
+        {
+            return lx_uring_wait_end(me, (int32)nsubmit);
+        }
+    }
+
+    if(lx_sig_pending_unblocked() != 0u)
+    {
+        return lx_uring_wait_end(me, -LX_EINTR);
+    }
+    if((replay == 0u) && (inf == 0u) && (ts_ms == 0u))
+    {
+        return lx_uring_wait_end(me, -LX_ETIME);
+    }
+    if(me_ok == 0u)
+    {
+        return (int32)nsubmit;      /* 无任务身份：不阻塞 */
+    }
+    now = arkrtos_kernel_get_time();
+    if((replay != 0u) && (inf == 0u) && ((int32)(now - dl) >= 0))
+    {
+        return lx_uring_wait_end(me, -LX_ETIME);
+    }
+    if(arkrtos_port_svc_restart(p_ctx) != 0)
+    {
+        return lx_uring_wait_end(me, -LX_EAGAIN);
+    }
+    if((replay == 0u) && (inf == 0u))
+    {
+        dl = now + ts_ms;
+    }
+    rem = (uint32)LX_WAIT_SLICE_MS;
+    if((inf == 0u) && ((uint32)(dl - now) < rem))
+    {
+        rem = dl - now;
+        if(rem == 0u)
+        {
+            rem = 1u;
+        }
+    }
+    crit = ARKRTOS_ENTER_CRITICAL();
+    s_uring_wait[me - 1].used = 1u;
+    s_uring_wait[me - 1].inf = inf;
+    s_uring_wait[me - 1].oi = oi;
+    s_uring_wait[me - 1].fd = fd;
+    s_uring_wait[me - 1].nsubmit = nsubmit;
+    s_uring_wait[me - 1].min_complete = wait_min;
+    s_uring_wait[me - 1].deadline_ms = dl;
+    ARKRTOS_EXIT_CRITICAL(crit);
+    (void)arkrtos_task_block_in_critical(rem);
+    return LX_RET_RETRY;
 }
 
 /* io_uring_register(427)：T52 起八个 opcode 真实现（注册表见 lx_uring_t）。
@@ -27274,6 +27656,18 @@ static int32 lx_uring_register(void *p_ctx)
         }
         return (int32)updated;
     }
+    case LX_URING_REG_ENABLE_RINGS:
+        /* T53：解除 R_DISABLED。参数校验先于状态（ENABLE arg!=NULL/nr=1 → -EINVAL）。 */
+        if((nr != 0u) || (arg != 0ul))
+        {
+            return -LX_EINVAL;
+        }
+        if(s_uring[oi].disabled == 0u)
+        {
+            return -LX_EBADFD;
+        }
+        s_uring[oi].disabled = 0u;
+        return 0;
     case LX_URING_REG_PROBE:
     {
         uint8  hdr[16];
@@ -39991,6 +40385,11 @@ void arkrtos_linux_abi_reset(void)
     for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
     {
         s_aio_wait[i].used = 0u;
+    }
+    /* T53：io_uring_enter 的 per-task 阻塞等待登记随镜像作废。 */
+    for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        s_uring_wait[i].used = 0u;
     }
 
     /* 消息队列同样是不挂在 fd 上的对象池：换镜像时连名字一起作废（上一个

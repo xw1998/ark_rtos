@@ -27102,11 +27102,11 @@ static void t_t19(t_ctx *c)
 
     /* ===== enter：坏参数 ===== */
     (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)fd, 0UL, 0UL, 0x8UL, 0UL);
-    ck_ret(c, -T_EINVAL, "T19: enter 未知 flags -> -EINVAL");
+    ck_ret(c, 0, "T19->T53: enter EXT_ARG 无 GETEVENTS 不解析 -> 0");
     (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)fd, 9UL, 0UL, 0UL, 0UL);
-    ck_ret(c, -T_EINVAL, "T19: enter to_submit>entries -> -EINVAL");
+    ck_ret(c, 0, "T19->T53: enter to_submit>entries 不设上限 -> 0");
     (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)fd, 0UL, 17UL, 0UL, 0UL);
-    ck_ret(c, -T_EINVAL, "T19: enter min_complete>cq_entries -> -EINVAL");
+    ck_ret(c, 0, "T19->T53: enter min_complete>cq_entries(flags=0) 不校验 -> 0");
     (void)call5(c, T_NR_IO_URING_ENTER, 99UL, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_EBADF, "T19: enter 坏 fd -> -EBADF");
 
@@ -28029,6 +28029,711 @@ static void t_t52(t_ctx *c)
     u_put_str(T19_NAME_OFF, "t52c5");
     (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T19_NAME_OFF), 0UL, 0UL, 0UL);
     ck_ret(c, -T_ENFILE, "T52: 归还后再占满 -> -ENFILE");
+}
+
+#endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
+
+#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+/* ============================================================== T53：io_uring
+ * setup 参数/标志 + enter 判序/等待/EXT_ARG/NO_SQARRAY + ENABLE_RINGS。
+ * 判据见 docs/Linux二进制100%兼容-T53-io_uring_setup参数与enter判序-flags-CQSIZE-EXT_ARG-NO_SQARRAY-ENABLE_RINGS-选型与判据.md §2。 */
+#define T53_ETIME               (62)
+#define T53_EBADFD              (77)
+#define T53_P_OFF               (0x340000u)
+#define T53_GA_OFF              (0x341000u)
+#define T53_TS_OFF              (0x342000u)
+#define T53_MASK_OFF            (0x342100u)
+#define T53_OLD_OFF             (0x342200u)
+
+#define T53_SETUP_IOPOLL        (0x1u)
+#define T53_SETUP_SQPOLL        (0x2u)
+#define T53_SETUP_SQ_AFF        (0x4u)
+#define T53_SETUP_CQSIZE        (0x8u)
+#define T53_SETUP_CLAMP         (0x10u)
+#define T53_SETUP_ATTACH_WQ     (0x20u)
+#define T53_SETUP_R_DISABLED    (0x40u)
+#define T53_SETUP_SUBMIT_ALL    (0x80u)
+#define T53_SETUP_COOP_TASKRUN  (0x100u)
+#define T53_SETUP_TASKRUN_FLAG  (0x200u)
+#define T53_SETUP_SQE128        (0x400u)
+#define T53_SETUP_CQE32         (0x800u)
+#define T53_SETUP_SINGLE_ISSUER (0x1000u)
+#define T53_SETUP_DEFER_TASKRUN (0x2000u)
+#define T53_SETUP_NO_MMAP       (0x4000u)
+#define T53_SETUP_REG_FD_ONLY   (0x8000u)
+#define T53_SETUP_NO_SQARRAY    (0x10000u)
+
+#define T53_ENTER_GETEVENTS     (0x1u)
+#define T53_ENTER_SQ_WAKEUP     (0x2u)
+#define T53_ENTER_SQ_WAIT       (0x4u)
+#define T53_ENTER_EXT_ARG       (0x8u)
+#define T53_ENTER_REG_RING      (0x10u)
+
+#define T53_REG_ENABLE_RINGS    (12u)
+
+static void t53_params(uint32 flags, uint32 cq)
+{
+    uint32 k;
+
+    for(k = 0u; k < 30u; k++)
+    {
+        u_put32(T53_P_OFF + (k * 4u), 0u);
+    }
+    u_put32(T53_P_OFF + 4u, cq);
+    u_put32(T53_P_OFF + 8u, flags);
+}
+
+static int32 t53_setup(t_ctx *c, unsigned long entries, uint32 flags, uint32 cq)
+{
+    t53_params(flags, cq);
+    (void)call(c, T_NR_IO_URING_SETUP, entries, u_ptr(T53_P_OFF), 0UL, 0UL);
+    return (int32)c->ret;
+}
+
+static void t53_setup_ok(t_ctx *c, unsigned long entries, uint32 flags,
+                         uint32 cq, uint32 want_sq, uint32 want_cq,
+                         const char *what)
+{
+    int32 fd;
+
+    fresh(c);
+    fd = t53_setup(c, entries, flags, cq);
+    ck(c->ret_written && (fd >= 3), what);
+    ck_u((unsigned long)u_get32(T53_P_OFF + 0u), (unsigned long)want_sq,
+         "T53: setup sq_entries 回填");
+    ck_u((unsigned long)u_get32(T53_P_OFF + 4u), (unsigned long)want_cq,
+         "T53: setup cq_entries 回填");
+    ck_u((unsigned long)u_get32(T53_P_OFF + 8u), (unsigned long)flags,
+         "T53: setup flags 回显");
+}
+
+static void t53_setup_err(t_ctx *c, unsigned long entries, uint32 flags,
+                          uint32 cq, int32 want, const char *what)
+{
+    int32 fd;
+
+    fresh(c);
+    fd = t53_setup(c, entries, flags, cq);
+    (void)fd;
+    ck_ret(c, want, what);
+}
+
+static void t53_mmap_rings(t_ctx *c, int fd, unsigned long *p_sq,
+                           unsigned long *p_cq, unsigned long *p_sqe)
+{
+    unsigned long pflags = (unsigned long)(T_PROT_READ | T_PROT_WRITE);
+
+    (void)call6x(c, T_NR_MMAP, 0UL, 0x1000UL, pflags,
+                 (unsigned long)T_MAP_SHARED, (unsigned long)fd,
+                 T19_OFF_SQ_RING);
+    ck(c->ret_written && (c->ret > 0), "T53: mmap SQ ring");
+    *p_sq = (unsigned long)c->ret;
+    (void)call6x(c, T_NR_MMAP, 0UL, 0x1000UL, pflags,
+                 (unsigned long)T_MAP_SHARED, (unsigned long)fd,
+                 T19_OFF_CQ_RING);
+    ck(c->ret_written && (c->ret > 0), "T53: mmap CQ ring");
+    *p_cq = (unsigned long)c->ret;
+    (void)call6x(c, T_NR_MMAP, 0UL, 0x1000UL, pflags,
+                 (unsigned long)T_MAP_SHARED, (unsigned long)fd,
+                 T19_OFF_SQES);
+    ck(c->ret_written && (c->ret > 0), "T53: mmap SQE");
+    *p_sqe = (unsigned long)c->ret;
+}
+
+static void t53_enter(t_ctx *c, int fd, unsigned long submit,
+                      unsigned long min_complete, unsigned long flags,
+                      unsigned long argp, unsigned long argsz)
+{
+    (void)call6x(c, T_NR_IO_URING_ENTER, (unsigned long)fd, submit,
+                 min_complete, flags, argp, argsz);
+}
+
+static void t53_ga(unsigned long sigmask, uint32 sigmask_sz,
+                   unsigned long ts_ptr)
+{
+    u_put64(T53_GA_OFF + 0u, (unsigned long long)sigmask);
+    u_put32(T53_GA_OFF + 8u, sigmask_sz);
+    u_put32(T53_GA_OFF + 12u, 0u);
+    u_put64(T53_GA_OFF + 16u, (unsigned long long)ts_ptr);
+}
+
+static void t53_ts(unsigned long long sec, unsigned long long nsec)
+{
+    u_put64(T53_TS_OFF + 0u, sec);
+    u_put64(T53_TS_OFF + 8u, nsec);
+}
+
+static void t53_mask_put(uint32 off, uint32 mask)
+{
+    u_put32(off + 0u, mask);
+    u_put32(off + 4u, 0u);
+}
+
+#if defined(ARKRTOS_HOST_NO_PORT_RESTART)
+static uint32 t53_mask_get(t_ctx *c, uint32 off)
+{
+    u_put32(off + 0u, 0xFFFFFFFFu);
+    u_put32(off + 4u, 0xFFFFFFFFu);
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, 0UL, u_ptr(off), 8UL);
+    ck_ret(c, 0, "T53: rt_sigprocmask 读回掩码");
+    return u_get32(off);
+}
+#endif
+
+static void t53_setmask(t_ctx *c, uint32 off)
+{
+    (void)call(c, T_NR_RT_SIGPROCMASK, 2UL, u_ptr(off), 0UL, 8UL);
+    ck_ret(c, 0, "T53: rt_sigprocmask 设掩码");
+}
+
+static void t_t53(t_ctx *c)
+{
+    unsigned long sq_va;
+    unsigned long cq_va;
+    unsigned long sqe_va;
+    int fd;
+
+    /* ================= A. setup 判序与边界 ================= */
+    fresh(c);
+    (void)call(c, T_NR_IO_URING_SETUP, 8UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T53 A: setup(8,NULL) -> -EFAULT");
+    (void)call(c, T_NR_IO_URING_SETUP, 8UL, 0x1234UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T53 A: setup(8,坏指针) -> -EFAULT");
+    t53_setup_err(c, 0UL, 0u, 0u, -T_EINVAL,
+                  "T53 A: entries=0 -> -EINVAL");
+    t53_params(0u, 0u);
+    u_put32(T53_P_OFF + 28u, 1u);
+    (void)call(c, T_NR_IO_URING_SETUP, 8UL, u_ptr(T53_P_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T53 A: resv[0] 非 0 -> -EINVAL");
+    t53_params(0u, 0u);
+    u_put32(T53_P_OFF + 32u, 1u);
+    (void)call(c, T_NR_IO_URING_SETUP, 8UL, u_ptr(T53_P_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T53 A: resv[1] 非 0 -> -EINVAL");
+    t53_params(0u, 0u);
+    u_put32(T53_P_OFF + 36u, 1u);
+    (void)call(c, T_NR_IO_URING_SETUP, 8UL, u_ptr(T53_P_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T53 A: resv[2] 非 0 -> -EINVAL");
+
+    t53_setup_ok(c, 64UL, 0u, 0u, 64u, 128u,
+                 "T53 A: entries=64 -> fd(sq64,cq128)");
+    t53_setup_err(c, 65UL, 0u, 0u, -T_EINVAL,
+                  "T53 A: entries=65 无 CLAMP -> -EINVAL");
+    t53_setup_ok(c, 65UL, T53_SETUP_CLAMP, 0u, 64u, 128u,
+                 "T53 A: entries=65|CLAMP -> 夹到 sq64/cq128");
+    t53_setup_ok(c, 0x7FFFFFFFUL, T53_SETUP_CLAMP, 0u, 64u, 128u,
+                 "T53 A: entries=0x7fffffff|CLAMP -> 夹到 64");
+    t53_setup_ok(c, 8UL, 0u, 999u, 8u, 16u,
+                 "T53 A: 无 CQSIZE 时 cq_entries=999 被忽略");
+
+    /* params 120 字节回填：尾部清零、features=0 */
+    fresh(c);
+    {
+        uint32 k;
+
+        for(k = 0u; k < 30u; k++)
+        {
+            u_put32(T53_P_OFF + (k * 4u), 0xFFFFFFFFu);
+        }
+        u_put32(T53_P_OFF + 4u, 0u);
+        u_put32(T53_P_OFF + 8u, 0u);
+        /* 实现会先校验 resv@28/32/36，这里把它们摆 0（其余尾部留给回填清零） */
+        u_put32(T53_P_OFF + 28u, 0u);
+        u_put32(T53_P_OFF + 32u, 0u);
+        u_put32(T53_P_OFF + 36u, 0u);
+    }
+    (void)call(c, T_NR_IO_URING_SETUP, 8UL, u_ptr(T53_P_OFF), 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T53 A: 回填用例 setup -> fd");
+    ck_u((unsigned long)u_get32(T53_P_OFF + 20u), 0UL,
+         "T53 A: params.features=0");
+    ck_u((unsigned long)u_get32(T53_P_OFF + 28u), 0UL,
+         "T53 A: params 尾部 sq_off 前 resv 清零");
+    ck_u((unsigned long)u_get32(T53_P_OFF + 68u), 0UL,
+         "T53 A: params sq_off.resv 清零");
+    ck_u((unsigned long)u_get32(T53_P_OFF + 108u), 0UL,
+         "T53 A: params cq_off.resv 清零");
+    ck_u((unsigned long)u_get32(T53_P_OFF + 116u), 0UL,
+         "T53 A: params 末尾 4 字节清零");
+
+    /* ================= B. setup flags 接受面 ================= */
+    t53_setup_ok(c, 8UL, T53_SETUP_CQSIZE, 8u, 8u, 8u,
+                 "T53 B: CQSIZE 接受");
+    t53_setup_ok(c, 8UL, T53_SETUP_CLAMP, 0u, 8u, 16u,
+                 "T53 B: CLAMP 接受");
+    t53_setup_ok(c, 8UL, T53_SETUP_R_DISABLED, 0u, 8u, 16u,
+                 "T53 B: R_DISABLED 接受");
+    t53_setup_ok(c, 8UL, T53_SETUP_SUBMIT_ALL, 0u, 8u, 16u,
+                 "T53 B: SUBMIT_ALL 接受");
+    t53_setup_ok(c, 8UL, T53_SETUP_COOP_TASKRUN, 0u, 8u, 16u,
+                 "T53 B: COOP_TASKRUN 接受");
+    t53_setup_ok(c, 8UL, T53_SETUP_COOP_TASKRUN | T53_SETUP_TASKRUN_FLAG,
+                 0u, 8u, 16u, "T53 B: COOP|TASKRUN_FLAG 接受");
+    t53_setup_ok(c, 8UL, T53_SETUP_SINGLE_ISSUER, 0u, 8u, 16u,
+                 "T53 B: SINGLE_ISSUER 接受");
+    t53_setup_ok(c, 8UL, T53_SETUP_SINGLE_ISSUER | T53_SETUP_DEFER_TASKRUN,
+                 0u, 8u, 16u, "T53 B: SINGLE_ISSUER|DEFER_TASKRUN 接受");
+    t53_setup_ok(c, 8UL, T53_SETUP_NO_SQARRAY, 0u, 8u, 16u,
+                 "T53 B: NO_SQARRAY 接受");
+
+    /* 拒绝面：已知但本层不实现的 flag + 未知位 + 组合约束 */
+    t53_setup_err(c, 8UL, T53_SETUP_IOPOLL, 0u, -T_EINVAL,
+                  "T53 B: IOPOLL 拒绝 -EINVAL");
+    t53_setup_err(c, 8UL, T53_SETUP_SQPOLL, 0u, -T_EINVAL,
+                  "T53 B: SQPOLL 拒绝 -EINVAL");
+    t53_setup_err(c, 8UL, T53_SETUP_SQ_AFF, 0u, -T_EINVAL,
+                  "T53 B: SQ_AFF 拒绝 -EINVAL");
+    t53_setup_err(c, 8UL, T53_SETUP_ATTACH_WQ, 0u, -T_EINVAL,
+                  "T53 B: ATTACH_WQ 拒绝 -EINVAL");
+    t53_setup_err(c, 8UL, T53_SETUP_SQE128, 0u, -T_EINVAL,
+                  "T53 B: SQE128 拒绝 -EINVAL");
+    t53_setup_err(c, 8UL, T53_SETUP_CQE32, 0u, -T_EINVAL,
+                  "T53 B: CQE32 拒绝 -EINVAL");
+    t53_setup_err(c, 8UL, T53_SETUP_NO_MMAP, 0u, -T_EINVAL,
+                  "T53 B: NO_MMAP 拒绝 -EINVAL");
+    t53_setup_err(c, 8UL, T53_SETUP_REG_FD_ONLY, 0u, -T_EINVAL,
+                  "T53 B: REGISTERED_FD_ONLY 拒绝 -EINVAL");
+    t53_setup_err(c, 8UL, 0x20000u, 0u, -T_EINVAL,
+                  "T53 B: 未知位 0x20000 -> -EINVAL");
+    t53_setup_err(c, 8UL, 0x100000u, 0u, -T_EINVAL,
+                  "T53 B: 未知位 0x100000 -> -EINVAL");
+    t53_setup_err(c, 8UL, T53_SETUP_TASKRUN_FLAG, 0u, -T_EINVAL,
+                  "T53 B: TASKRUN_FLAG 单独 -> -EINVAL");
+    t53_setup_err(c, 8UL, T53_SETUP_DEFER_TASKRUN, 0u, -T_EINVAL,
+                  "T53 B: DEFER_TASKRUN 单独 -> -EINVAL");
+    t53_setup_err(c, 8UL, T53_SETUP_COOP_TASKRUN | T53_SETUP_DEFER_TASKRUN,
+                  0u, -T_EINVAL,
+                  "T53 B: COOP|DEFER_TASKRUN (无 SINGLE_ISSUER) -> -EINVAL");
+
+    /* ================= C. CQSIZE 边界 ================= */
+    t53_setup_err(c, 4UL, T53_SETUP_CQSIZE, 0u, -T_EINVAL,
+                  "T53 C: sq4 cq=0 -> -EINVAL");
+    t53_setup_err(c, 4UL, T53_SETUP_CQSIZE, 1u, -T_EINVAL,
+                  "T53 C: sq4 cq=1 -> -EINVAL");
+    t53_setup_err(c, 4UL, T53_SETUP_CQSIZE, 2u, -T_EINVAL,
+                  "T53 C: sq4 cq=2 -> -EINVAL");
+    t53_setup_ok(c, 4UL, T53_SETUP_CQSIZE, 3u, 4u, 4u,
+                 "T53 C: sq4 cq=3 -> 4");
+    t53_setup_ok(c, 4UL, T53_SETUP_CQSIZE, 4u, 4u, 4u,
+                 "T53 C: sq4 cq=4 -> 4");
+    t53_setup_ok(c, 4UL, T53_SETUP_CQSIZE, 5u, 4u, 8u,
+                 "T53 C: sq4 cq=5 -> 8");
+    t53_setup_ok(c, 4UL, T53_SETUP_CQSIZE, 100u, 4u, 128u,
+                 "T53 C: sq4 cq=100 -> 128");
+    t53_setup_ok(c, 5UL, T53_SETUP_CQSIZE, 7u, 8u, 8u,
+                 "T53 C: sq5(->8) cq=7 -> 8");
+    t53_setup_ok(c, 5UL, T53_SETUP_CQSIZE, 9u, 8u, 16u,
+                 "T53 C: sq5(->8) cq=9 -> 16");
+    t53_setup_err(c, 8UL, T53_SETUP_CQSIZE, 300u, -T_EINVAL,
+                  "T53 C: cq=300 无 CLAMP -> -EINVAL");
+    t53_setup_ok(c, 8UL, T53_SETUP_CQSIZE | T53_SETUP_CLAMP, 300u,
+                 8u, 256u, "T53 C: cq=300|CLAMP -> 256");
+
+    /* ================= D. R_DISABLED + ENABLE_RINGS ================= */
+    fresh(c);
+    fd = t53_setup(c, 8UL, T53_SETUP_R_DISABLED, 0u);
+    ck(c->ret_written && (fd >= 3), "T53 D: R_DISABLED setup -> fd");
+    t53_mmap_rings(c, fd, &sq_va, &cq_va, &sqe_va);
+    t53_enter(c, fd, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T53_EBADFD, "T53 D: disabled 环 enter -> -EBADFD");
+    (void)call(c, T_NR_IO_URING_REGISTER, (unsigned long)fd, 12UL,
+               u_ptr(T53_MASK_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "T53 D: ENABLE arg!=NULL nr=0 -> -EINVAL");
+    (void)call(c, T_NR_IO_URING_REGISTER, (unsigned long)fd, 12UL, 0UL, 1UL);
+    ck_ret(c, -T_EINVAL, "T53 D: ENABLE arg=NULL nr=1 -> -EINVAL");
+    t53_enter(c, fd, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T53_EBADFD, "T53 D: 参数错后仍 disabled -> -EBADFD");
+    (void)call(c, T_NR_IO_URING_REGISTER, (unsigned long)fd, 12UL, 0UL, 0UL);
+    ck_ret(c, 0, "T53 D: ENABLE_RINGS 合法 -> 0");
+    t53_enter(c, fd, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T53 D: ENABLE 后 enter -> 0");
+    (void)call(c, T_NR_IO_URING_REGISTER, (unsigned long)fd, 12UL, 0UL, 0UL);
+    ck_ret(c, -T53_EBADFD, "T53 D: 第二次 ENABLE -> -EBADFD");
+    fresh(c);
+    fd = t53_setup(c, 8UL, 0u, 0u);
+    ck(c->ret_written && (fd >= 3), "T53 D: 普通 ring setup -> fd");
+    (void)call(c, T_NR_IO_URING_REGISTER, (unsigned long)fd, 12UL, 0UL, 0UL);
+    ck_ret(c, -T53_EBADFD, "T53 D: 普通 ring ENABLE -> -EBADFD");
+    (void)call(c, T_NR_IO_URING_REGISTER, (unsigned long)fd, 9UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T53 D: 未知 register opcode 9 -> -EINVAL");
+
+    /* ================= E. enter flags ================= */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t53_enter(c, fd, 0UL, 0UL, 0x20UL, 0UL, 0UL);
+    ck_ret(c, 0, "T53 E: enter flags=0x20 -> 0");
+    t53_enter(c, fd, 0UL, 0UL, 0x40UL, 0UL, 0UL);
+    ck_ret(c, 0, "T53 E: enter flags=0x40 -> 0");
+    t53_enter(c, fd, 0UL, 0UL, 0x80UL, 0UL, 0UL);
+    ck_ret(c, 0, "T53 E: enter flags=0x80 -> 0");
+    t53_enter(c, fd, 0UL, 0UL, 0x100UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T53 E: enter flags=0x100 -> -EINVAL");
+    t53_enter(c, fd, 0UL, 0UL, 0x100000UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T53 E: enter flags=0x100000 -> -EINVAL");
+    t53_enter(c, fd, 0UL, 0UL, T53_ENTER_SQ_WAKEUP, 0UL, 0UL);
+    ck_ret(c, 0, "T53 E: SQ_WAKEUP 非 SQPOLL -> 0");
+    t53_enter(c, fd, 0UL, 0UL, T53_ENTER_SQ_WAIT, 0UL, 0UL);
+    ck_ret(c, 0, "T53 E: SQ_WAIT 非 SQPOLL -> 0");
+    t53_enter(c, fd, 0UL, 0UL, T53_ENTER_REG_RING, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T53 E: REGISTERED_RING -> -EBADF");
+    t53_enter(c, fd, 0UL, 0UL, T53_ENTER_EXT_ARG, 0x1234UL, 0UL);
+    ck_ret(c, 0, "T53 E: EXT_ARG 无 GETEVENTS 不解析 -> 0");
+    t53_enter(c, fd, 0UL, 0UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+              0x1234UL, 3UL);
+    ck_ret(c, 0, "T53 E: GETEVENTS min=0 不解析 EXT_ARG -> 0");
+    t53_enter(c, fd, 0UL, 0UL, T53_ENTER_GETEVENTS, 0x1234UL, 4UL);
+    ck_ret(c, 0, "T53 E: GETEVENTS min=0 不校验直接 sig -> 0");
+
+    /* ================= F. enter 提交判序 ================= */
+    t53_enter(c, fd, 9UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T53 F: to_submit=9(entries=8) 无 pending -> 0");
+    t53_enter(c, fd, 0xFFFFFFFFUL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T53 F: to_submit=0xffffffff -> 0");
+    t53_enter(c, fd, 0UL, 17UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T53 F: min_complete=17>cq(16) flags=0 -> 0");
+    t19_sqe(sqe_va, 0u, T19_OP_NOP, 0, 0ull, 0ull, 0u, 0x111ull);
+    t19_sq_arr(sq_va, 7u, 0u, 0u);
+    t19_sq_tail(sq_va, 1u);
+    t53_enter(c, fd, 5UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "T53 F: 提交返回值为提交数 1（avail=1）");
+    ck_u((unsigned long)t19_cq_tail(cq_va), 1UL, "T53 F: CQ 完成 1 条");
+
+    /* ================= G. GETEVENTS 快速路径（CQ 已就绪） ================= */
+    /* 沿用上面的 fd：CQ head=0 tail=1 已就绪 */
+    t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS, 0x1234UL, 4UL);
+    ck_ret(c, 0, "T53 G: 就绪直接 sig 坏指针/sz=4 不校验 -> 0");
+    t53_ga(0x1234UL, 8u, 0UL);
+    t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+              u_ptr(T53_GA_OFF), 8UL);
+    ck_ret(c, -T_EINVAL, "T53 G: 就绪 EXT_ARG argsz=8 -> -EINVAL");
+    t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+              0UL, 24UL);
+    ck_ret(c, -T_EFAULT, "T53 G: 就绪 EXT_ARG argp=NULL -> -EFAULT");
+    t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+              0x1234UL, 24UL);
+    ck_ret(c, -T_EFAULT, "T53 G: 就绪 EXT_ARG argp 坏指针 -> -EFAULT");
+    t53_ga(0x1234UL, 4u, 0UL);
+    t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+              u_ptr(T53_GA_OFF), 24UL);
+    ck_ret(c, 0, "T53 G: 就绪 EXT_ARG sigmask_sz=4/坏指针不校验 -> 0");
+    t53_ga(0UL, 0u, 0x1234UL);
+    t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+              u_ptr(T53_GA_OFF), 24UL);
+    ck_ret(c, -T_EFAULT, "T53 G: 就绪 ts 坏指针仍校验 -> -EFAULT");
+    t53_ts(0ull, 0ull);
+    t53_ga(0UL, 0u, u_ptr(T53_TS_OFF));
+    u_put32(T53_GA_OFF + 12u, 0xFFFFFFFFu);
+    t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+              u_ptr(T53_GA_OFF), 24UL);
+    ck_ret(c, 0, "T53 G: 就绪 pad 任意值忽略、ts={0,0} -> 0");
+
+    /* ================= H. 需要等待（无重放端口） ================= */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS, 0UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T53 H: 直接 sig=NULL 无重放端口 -> -EAGAIN");
+    ck_u((unsigned long)g_block_calls, 0UL, "T53 H: -EAGAIN 不睡");
+    t53_mask_put(T53_MASK_OFF, 0u);
+    t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS,
+              u_ptr(T53_MASK_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "T53 H: 直接 sig sz=0 -> -EINVAL");
+    t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS,
+              u_ptr(T53_MASK_OFF), 4UL);
+    ck_ret(c, -T_EINVAL, "T53 H: 直接 sig sz=4 -> -EINVAL");
+    t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS,
+              u_ptr(T53_MASK_OFF), 128UL);
+    ck_ret(c, -T_EINVAL, "T53 H: 直接 sig sz=128 -> -EINVAL");
+    t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS, 0x1234UL, 8UL);
+    ck_ret(c, -T_EFAULT, "T53 H: 直接 sig 坏指针 -> -EFAULT");
+    t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS,
+              u_ptr(T53_MASK_OFF), 8UL);
+    ck_ret(c, -T_EAGAIN, "T53 H: 直接 sig 合法 -> -EAGAIN");
+    t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS, 0UL, 77UL);
+    ck_ret(c, -T_EAGAIN, "T53 H: 直接 sig=NULL argsz 任意不校验 -> -EAGAIN");
+
+    t53_ga(0UL, 0u, 0UL);
+    t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+              u_ptr(T53_GA_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "T53 H: EXT_ARG argsz=0 -> -EINVAL");
+    t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+              u_ptr(T53_GA_OFF), 8UL);
+    ck_ret(c, -T_EINVAL, "T53 H: EXT_ARG argsz=8 -> -EINVAL");
+    t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+              u_ptr(T53_GA_OFF), 16UL);
+    ck_ret(c, -T_EINVAL, "T53 H: EXT_ARG argsz=16 -> -EINVAL");
+    t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+              u_ptr(T53_GA_OFF), 32UL);
+    ck_ret(c, -T_EINVAL, "T53 H: EXT_ARG argsz=32 -> -EINVAL");
+    t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+              0UL, 24UL);
+    ck_ret(c, -T_EFAULT, "T53 H: EXT_ARG argp=NULL -> -EFAULT");
+    t53_ga(u_ptr(T53_MASK_OFF), 4u, 0UL);
+    t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+              u_ptr(T53_GA_OFF), 24UL);
+    ck_ret(c, -T_EINVAL, "T53 H: EXT_ARG sigmask!=0 sz=4 -> -EINVAL");
+    t53_ga(0x1234UL, 8u, 0UL);
+    t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+              u_ptr(T53_GA_OFF), 24UL);
+    ck_ret(c, -T_EFAULT, "T53 H: EXT_ARG sigmask 坏指针 -> -EFAULT");
+    t53_ga(0UL, 4u, 0UL);
+    t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+              u_ptr(T53_GA_OFF), 24UL);
+    ck_ret(c, -T_EAGAIN,
+           "T53 H: EXT_ARG sigmask==0 任意 sz 不校验 -> -EAGAIN");
+    t53_ts(0ull, 0ull);
+    t53_ga(0UL, 0u, u_ptr(T53_TS_OFF));
+    t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+              u_ptr(T53_GA_OFF), 24UL);
+    ck_ret(c, -T53_ETIME, "T53 H: ts={0,0} 立即到期 -> -ETIME");
+    t53_ts((unsigned long long)(long long)(-1ll), 0ull);
+    t53_ga(0UL, 0u, u_ptr(T53_TS_OFF));
+    t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+              u_ptr(T53_GA_OFF), 24UL);
+    ck_ret(c, -T53_ETIME, "T53 H: ts.sec 负值视为立即到期 -> -ETIME");
+    t53_ts(0ull, 1000000000ull);
+    t53_ga(0UL, 0u, u_ptr(T53_TS_OFF));
+    t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+              u_ptr(T53_GA_OFF), 24UL);
+    ck_ret(c, -T53_ETIME, "T53 H: ts.nsec>=1e9 视为立即到期 -> -ETIME");
+    t53_ts(0ull, 1000000ull);
+    t53_ga(0UL, 0u, u_ptr(T53_TS_OFF));
+    g_block_calls = 0;
+    t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+              u_ptr(T53_GA_OFF), 24UL);
+    ck_ret(c, -T_EAGAIN, "T53 H: ts=1ms 无重放端口 -> -EAGAIN");
+    ck_u((unsigned long)g_block_calls, 0UL, "T53 H: 1ms -EAGAIN 不睡");
+    t53_ga(0UL, 0u, 0x1234UL);
+    t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+              u_ptr(T53_GA_OFF), 24UL);
+    ck_ret(c, -T_EFAULT, "T53 H: ts 坏指针 -> -EFAULT");
+
+    /* 信号优先：pending 未屏蔽信号 -> -EINTR，且优先于 ts */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0,
+       "T53 H: 给 SIGUSR1 装处理函数");
+    t53_mask_put(T53_OLD_OFF, 0u);
+    t53_setmask(c, T53_OLD_OFF);
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    g_restart_rc = -1;
+    t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS, 0UL, 0UL);
+    ck_ret(c, -T_EINTR, "T53 H: pending USR1 打断等待 -> -EINTR");
+    t53_ts(0ull, 0ull);
+    t53_ga(0UL, 0u, u_ptr(T53_TS_OFF));
+    t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+              u_ptr(T53_GA_OFF), 24UL);
+    ck_ret(c, -T_EINTR, "T53 H: -EINTR 优先于 ts={0,0} -> -EINTR");
+    fresh(c);
+
+    /* ================= I. NO_SQARRAY ================= */
+    fresh(c);
+    fd = t53_setup(c, 8UL, T53_SETUP_NO_SQARRAY, 0u);
+    ck(c->ret_written && (fd >= 3), "T53 I: NO_SQARRAY setup -> fd");
+    t53_mmap_rings(c, fd, &sq_va, &cq_va, &sqe_va);
+    t19_sqe(sqe_va, 0u, T19_OP_NOP, 0, 0ull, 0ull, 0u, 0x1234ull);
+    t19_sqe(sqe_va, 7u, T19_OP_NOP, 0, 0ull, 0ull, 0u, 0xDEADull);
+    /* 故意把 array[0] 写成槽 7：若误读 array 会看到 ud=0xDEAD */
+    t19_sq_arr(sq_va, 7u, 0u, 7u);
+    t19_sq_tail(sq_va, 1u);
+    t53_enter(c, fd, 1UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 1, "T53 I: NO_SQARRAY enter(1) -> 1");
+    ck_u((unsigned long)t19_cqe_res(cq_va, 0u), 0UL,
+         "T53 I: NO_SQARRAY CQE res=0");
+    ck_u((unsigned long)t19_cqe_ud(cq_va, 0u), 0x1234UL,
+         "T53 I: NO_SQARRAY 按 pos&mask 取 sqe[0] ud=0x1234");
+
+#if defined(ARKRTOS_HOST_NO_PORT_RESTART)
+    /* ================= J. 重放路径（需要端口重放能力） ================= */
+    {
+        uint32 saved_ms = g_ms;
+        uint32 m;
+
+        g_restart_rc = 0;
+
+        /* ---- J1：ts=300ms 多时间片到期 ---- */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+        t53_ts(0ull, 300000000ull);
+        t53_ga(0UL, 0u, u_ptr(T53_TS_OFF));
+        g_ms = 10000u;
+        g_block_calls = 0;
+        g_block_ms = 0u;
+        t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+                  u_ptr(T53_GA_OFF), 24UL);
+        ck_pending(c, "T53 J1: ts=300ms 首次登记重放");
+        ck_u((unsigned long)g_block_calls, 1UL, "T53 J1: 睡一次");
+        ck_u((unsigned long)g_block_ms, 100UL, "T53 J1: 睡满 100ms 时间片");
+        g_ms = 10050u;
+        /* 重放不重读参数：把 argp/argsz 改坏仍应继续等待 */
+        t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+                  0x1234UL, 3UL);
+        ck_pending(c, "T53 J1: 重放不重读 EXT_ARG（改坏仍挂起）");
+        ck_u((unsigned long)g_block_calls, 2UL, "T53 J1: 再睡一次");
+        ck_u((unsigned long)g_block_ms, 100UL, "T53 J1: 剩余 250ms 取时间片 100");
+        g_ms = 10200u;
+        t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+                  u_ptr(T53_GA_OFF), 24UL);
+        ck_pending(c, "T53 J1: 距 deadline 100ms 仍挂起");
+        ck_u((unsigned long)g_block_calls, 3UL, "T53 J1: 第三次睡");
+        ck_u((unsigned long)g_block_ms, 100UL, "T53 J1: 睡满剩余 100ms");
+        g_ms = 10300u;
+        t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+                  u_ptr(T53_GA_OFF), 24UL);
+        ck_ret(c, -T53_ETIME, "T53 J1: 满 300ms 到期 -> -ETIME");
+        ck_u((unsigned long)g_block_calls, 3UL, "T53 J1: 到期不再睡");
+
+        /* ---- J2：sigmask 屏蔽 SIGALRM 等到 ts 到期，返回恢复掩码 ---- */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+        ck(sig_install_act(c, 14u, 0x1000UL, 0x2000UL, 0u) == 0,
+           "T53 J2: 给 SIGALRM 装处理函数");
+        t53_mask_put(T53_OLD_OFF, 0u);
+        t53_setmask(c, T53_OLD_OFF);
+        (void)call(c, T_NR_KILL, 7UL, 14UL, 0UL, 0UL);
+        t53_mask_put(T53_MASK_OFF, 0x2000u);    /* SIGALRM = bit 13 */
+        t53_ts(0ull, 200000000ull);
+        t53_ga(u_ptr(T53_MASK_OFF), 8u, u_ptr(T53_TS_OFF));
+        g_ms = 20000u;
+        g_block_calls = 0;
+        g_block_ms = 0u;
+        t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+                  u_ptr(T53_GA_OFF), 24UL);
+        ck_pending(c, "T53 J2: sigmask 屏蔽 ALRM 后继续等待");
+        ck_u((unsigned long)g_block_calls, 1UL, "T53 J2: 睡一次");
+        ck_u((unsigned long)g_block_ms, 100UL, "T53 J2: 首片 100ms");
+        m = t53_mask_get(c, T53_OLD_OFF);
+        ck_u((unsigned long)m, 0x2000UL, "T53 J2: 等待期掩码=EXT_ARG sigmask");
+        g_ms = 20100u;
+        t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+                  u_ptr(T53_GA_OFF), 24UL);
+        ck_pending(c, "T53 J2: 第二片仍挂起");
+        ck_u((unsigned long)g_block_calls, 2UL, "T53 J2: 再睡一次");
+        ck_u((unsigned long)g_block_ms, 100UL, "T53 J2: 睡满剩余 100ms");
+        g_ms = 20200u;
+        t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+                  u_ptr(T53_GA_OFF), 24UL);
+        ck_ret(c, -T53_ETIME,
+               "T53 J2: 被屏蔽的 pending 不打断，到期 -> -ETIME");
+        m = t53_mask_get(c, T53_OLD_OFF);
+        ck_u((unsigned long)m, 0UL, "T53 J2: 到期返回后掩码恢复原样 0");
+        t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS, 0UL, 0UL);
+        ck_ret(c, -T_EINTR, "T53 J2: pending ALRM 仍在，随后无 mask -> -EINTR");
+
+        /* ---- J3：不屏蔽 SIGALRM，等待中被打断 ---- */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+        ck(sig_install_act(c, 14u, 0x1000UL, 0x2000UL, 0u) == 0,
+           "T53 J3: 给 SIGALRM 装处理函数");
+        t53_ts(0ull, 300000000ull);
+        t53_ga(0UL, 0u, u_ptr(T53_TS_OFF));
+        g_ms = 30000u;
+        g_block_calls = 0;
+        g_block_ms = 0u;
+        t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+                  u_ptr(T53_GA_OFF), 24UL);
+        ck_pending(c, "T53 J3: 无 mask 首次登记");
+        ck_u((unsigned long)g_block_calls, 1UL, "T53 J3: 睡一次");
+        (void)call(c, T_NR_KILL, 7UL, 14UL, 0UL, 0UL);
+        g_ms = 30100u;
+        t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+                  u_ptr(T53_GA_OFF), 24UL);
+        ck_ret(c, -T_EINTR, "T53 J3: 不屏蔽 ALRM 被信号打断 -> -EINTR");
+        ck_u((unsigned long)g_block_calls, 1UL, "T53 J3: 打断不再睡");
+
+        /* ---- J4：无 ts 无限等按时间片登记，信号打断收尾 ---- */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+        ck(sig_install_act(c, 14u, 0x1000UL, 0x2000UL, 0u) == 0,
+           "T53 J4: 给 SIGALRM 装处理函数");
+        t53_ga(0UL, 0u, 0UL);
+        g_ms = 40000u;
+        g_block_calls = 0;
+        g_block_ms = 0u;
+        t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+                  u_ptr(T53_GA_OFF), 24UL);
+        ck_pending(c, "T53 J4: 无 ts 无限等登记");
+        ck_u((unsigned long)g_block_calls, 1UL, "T53 J4: 睡一次");
+        ck_u((unsigned long)g_block_ms, 100UL, "T53 J4: 无限等按 100ms 时间片");
+        g_ms = 40100u;
+        t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+                  u_ptr(T53_GA_OFF), 24UL);
+        ck_pending(c, "T53 J4: 无 deadline 重放仍挂起");
+        ck_u((unsigned long)g_block_calls, 2UL, "T53 J4: 再睡一次");
+        ck_u((unsigned long)g_block_ms, 100UL, "T53 J4: 仍为 100ms 时间片");
+        (void)call(c, T_NR_KILL, 7UL, 14UL, 0UL, 0UL);
+        t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+                  u_ptr(T53_GA_OFF), 24UL);
+        ck_ret(c, -T_EINTR, "T53 J4: 无限等被信号打断 -> -EINTR");
+        ck_u((unsigned long)g_block_calls, 2UL, "T53 J4: 打断不再睡");
+
+        /* ---- J5：掩码在所有返回路径复原（close / reset / 复登记） ---- */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+        t53_mask_put(T53_OLD_OFF, 0u);
+        t53_setmask(c, T53_OLD_OFF);
+        t53_mask_put(T53_MASK_OFF, 0x200u);
+        t53_ts(0ull, 200000000ull);
+        t53_ga(u_ptr(T53_MASK_OFF), 8u, u_ptr(T53_TS_OFF));
+        g_ms = 50000u;
+        g_block_calls = 0;
+        t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+                  u_ptr(T53_GA_OFF), 24UL);
+        ck_pending(c, "T53 J5: 带 mask 等待登记");
+        m = t53_mask_get(c, T53_OLD_OFF);
+        ck_u((unsigned long)m, 0x200UL, "T53 J5: 等待期掩码=0x200");
+        (void)call(c, T_NR_CLOSE, (unsigned long)fd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T53 J5: 关 uring fd -> 0");
+        g_ms = 50100u;
+        t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+                  u_ptr(T53_GA_OFF), 24UL);
+        ck_ret(c, -T_EBADF, "T53 J5: fd 关闭后重放 -> -EBADF");
+        m = t53_mask_get(c, T53_OLD_OFF);
+        ck_u((unsigned long)m, 0UL, "T53 J5: -EBADF 路径掩码也恢复原样 0");
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+        t53_mask_put(T53_OLD_OFF, 0u);
+        t53_setmask(c, T53_OLD_OFF);
+        t53_mask_put(T53_MASK_OFF, 0x200u);
+        g_ms = 51000u;
+        g_block_calls = 0;
+        t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS,
+                  u_ptr(T53_MASK_OFF), 8UL);
+        ck_pending(c, "T53 J5: 直接 sig 带 mask 等待登记");
+        m = t53_mask_get(c, T53_OLD_OFF);
+        ck_u((unsigned long)m, 0x200UL, "T53 J5: 等待期掩码=0x200（直接 sig）");
+        fresh(c);
+        m = t53_mask_get(c, T53_OLD_OFF);
+        ck_u((unsigned long)m, 0UL, "T53 J5: reset 后掩码无残留 0");
+        arkrtos_current_task_id = 7;
+        fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+        t53_mask_put(T53_MASK_OFF, 0x200u);
+        t53_ts(0ull, 200000000ull);
+        t53_ga(u_ptr(T53_MASK_OFF), 8u, u_ptr(T53_TS_OFF));
+        g_ms = 51200u;
+        g_block_calls = 0;
+        g_block_ms = 0u;
+        t53_enter(c, fd, 0UL, 1UL, T53_ENTER_GETEVENTS | T53_ENTER_EXT_ARG,
+                  u_ptr(T53_GA_OFF), 24UL);
+        ck_pending(c, "T53 J5: reset 后新上下文同 cookie 仍从零登记");
+        ck_u((unsigned long)g_block_calls, 1UL, "T53 J5: reset 后重新睡一次");
+        ck_u((unsigned long)g_block_ms, 100UL,
+             "T53 J5: 睡满 100ms（不继承旧 deadline）");
+
+        g_restart_rc = -1;
+        g_ms = saved_ms;
+    }
+#endif /* ARKRTOS_HOST_NO_PORT_RESTART */
+
+    fresh(c);
 }
 
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
@@ -39020,6 +39725,7 @@ int main(void)
     t_t18(&c);
     t_t19(&c);
     t_t52(&c);
+    t_t53(&c);
     t_t27(&c);
     t_t28(&c);
     t_t29(&c);
