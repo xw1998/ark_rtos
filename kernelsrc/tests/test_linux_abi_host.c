@@ -29844,14 +29844,14 @@ static void t_t55(t_ctx *c)
            (i == 4u) || (i == 5u) || (i == 8u) || (i == 17u) ||
            (i == 18u) || (i == 19u) || (i == 21u) || (i == 22u) ||
            (i == 23u) || (i == 24u) || (i == 25u) || (i == 28u) ||
-           (i == 34u) || (i == 35u) || (i == 36u) || (i == 37u) ||
-           (i == 38u) || (i == 39u) || (i == 41u) || (i == 42u) ||
-           (i == 43u) || (i == 44u))
+           (i == 30u) || (i == 33u) || (i == 34u) || (i == 35u) ||
+           (i == 36u) || (i == 37u) || (i == 38u) || (i == 39u) ||
+           (i == 41u) || (i == 42u) || (i == 43u) || (i == 44u))
         {
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T55 H: probe 支持位 26 个为 1、其余为 0");
+             (unsigned long)keep, "T55 H: probe 支持位 28 个为 1、其余为 0");
     }
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
          "T55 H: probe op6(POLL_ADD) 仍为 0");
@@ -30676,23 +30676,690 @@ static void t_t57(t_ctx *c)
            (i == 4u) || (i == 5u) || (i == 8u) || (i == 17u) ||
            (i == 18u) || (i == 19u) || (i == 21u) || (i == 22u) ||
            (i == 23u) || (i == 24u) || (i == 25u) || (i == 28u) ||
-           (i == 34u) || (i == 35u) || (i == 36u) || (i == 37u) ||
-           (i == 38u) || (i == 39u) || (i == 41u) || (i == 42u) ||
-           (i == 43u) || (i == 44u))
+           (i == 30u) || (i == 33u) || (i == 34u) || (i == 35u) ||
+           (i == 36u) || (i == 37u) || (i == 38u) || (i == 39u) ||
+           (i == 41u) || (i == 42u) || (i == 43u) || (i == 44u))
         {
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T57 H: probe 支持位 26 个为 1、其余为 0");
+             (unsigned long)keep, "T57 H: probe 支持位 28 个为 1、其余为 0");
     }
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
          "T57 H: probe op6(POLL_ADD) 仍为 0");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (11u * 8u) + 2u], 0u,
          "T57 H: probe op11(TIMEOUT) 仍为 0");
-    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (30u * 8u) + 2u], 0u,
-         "T57 H: probe op30(SPLICE) 仍为 0");
-    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (33u * 8u) + 2u], 0u,
-         "T57 H: probe op33(TEE) 仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (30u * 8u) + 2u], 1u,
+         "T57 H: probe op30(SPLICE) T58 起为 1（旧断言订正）");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (33u * 8u) + 2u], 1u,
+         "T57 H: probe op33(TEE) T58 起为 1（旧断言订正）");
+
+    fresh(c);
+}
+
+/* ============================================ T58：io_uring 同步 opcode 扩展
+ * SPLICE(30) / TEE(33)。判据见
+ * docs/Linux二进制100%兼容-T58-io_uring同步opcode-SPLICE-TEE-选型与判据.md §2。 */
+#define T58_OP_SPLICE           (30u)
+#define T58_OP_TEE              (33u)
+#define T58_FIXED_FILE          (0x1u)
+#define T58_FD_IN_FIXED         (0x80000000u)
+#define T58_NULL_OFF            (0xFFFFFFFFFFFFFFFFull)
+#define T58_PATH_OFF            (0x390000u)
+#define T58_FDS_OFF             (0x391000u)
+#define T58_BUF_OFF             (0x392000u)
+
+static void t58_pipe(t_ctx *c, int32 *pf, const char *what)
+{
+    (void)call(c, T_NR_PIPE2, u_ptr(T58_FDS_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, what);
+    u_get(T58_FDS_OFF, pf, 8u);
+}
+
+static uint32 t58_io(t_ctx *c, int ring, unsigned long sq_va,
+                     unsigned long cq_va, unsigned long sqe_va, uint8 opcode,
+                     int32 out_fd, int32 in_fd, unsigned long long off_out,
+                     unsigned long long off_in, uint32 len, uint32 sf,
+                     uint8 flags, uint16 bindex, uint32 ioprio,
+                     unsigned long long ud, unsigned long long *p_ud)
+{
+    return t57_one_ex(c, ring, sq_va, cq_va, sqe_va, opcode, out_fd,
+                      off_out, off_in, len, sf, flags, bindex, (uint32)in_fd,
+                      ioprio, ud, p_ud);
+}
+
+static void t_t58(t_ctx *c)
+{
+    unsigned long sq_va;
+    unsigned long cq_va;
+    unsigned long sqe_va;
+    unsigned long long ud;
+    uint32 r;
+    uint32 i;
+    int fd;
+    int ffd;
+    int mfd;
+    int32 src[2];
+    int32 dst[2];
+    int32 sp[2];
+    uint8 big[256];
+
+    /* ================= A. SPLICE(30) 管道→管道成功面 ================= */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t58_pipe(c, src, "T58 A: 建源管道");
+    t58_pipe(c, dst, "T58 A: 建目标管道");
+    memcpy(&g_user[T58_BUF_OFF], "XY", 2u);
+    (void)call(c, T_NR_WRITE, (unsigned long)src[1], u_ptr(T58_BUF_OFF),
+               2UL, 0UL);
+    ck_ret(c, 2, "T58 A: 源管道写 2 字节");
+    ud = 0ull;
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, dst[1], src[0],
+               T58_NULL_OFF, T58_NULL_OFF, 2u, 0u, 0u, 0u, 0u, 0x5801ull,
+               &ud);
+    ck_u((unsigned long)r, 2UL,
+         "T58 A: SPLICE 管道→管道 len=2 off=-1 -> 2");
+    ck(ud == 0x5801ull, "T58 A: SPLICE CQE.user_data 回显");
+    (void)call(c, T_NR_READ, (unsigned long)dst[0], u_ptr(T58_BUF_OFF),
+               8UL, 0UL);
+    ck_ret(c, 2, "T58 A: 目标管道读到 2 字节");
+    ck(memcmp(&g_user[T58_BUF_OFF], "XY", 2u) == 0,
+       "T58 A: SPLICE 目标管道内容 XY");
+    memcpy(&g_user[T58_BUF_OFF], "AB", 2u);
+    (void)call(c, T_NR_WRITE, (unsigned long)src[1], u_ptr(T58_BUF_OFF),
+               2UL, 0UL);
+    ck_ret(c, 2, "T58 A: 源管道再写 2 字节");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, dst[1], src[0],
+               T58_NULL_OFF, T58_NULL_OFF, 2u, 0x9u, 0u, 0u, 0u, 0x5802ull,
+               &ud);
+    ck_u((unsigned long)r, 2UL, "T58 A: SPLICE splice_flags=0x9 -> 2");
+    (void)call(c, T_NR_READ, (unsigned long)dst[0], u_ptr(T58_BUF_OFF),
+               8UL, 0UL);
+    ck_ret(c, 2, "T58 A: 目标管道读到 2 字节(flags=0x9)");
+    ck(memcmp(&g_user[T58_BUF_OFF], "AB", 2u) == 0,
+       "T58 A: SPLICE(flags=0x9) 目标管道内容 AB");
+
+    /* ================= B. SPLICE 偏移数值语义面 ================= */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    g_stat_rc = 0;
+    g_stat_size = 10u;
+    g_stat_mode = 0u;
+    g_read_rc = 0;
+    g_synth_any = 0;
+    memcpy(g_file, "ABCDEFGHIJ", 10u);
+    g_file_len = 10u;
+    u_put_str(T58_PATH_OFF, "/t58.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T58_PATH_OFF), 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T58 B: open 文件 -> fd");
+    ffd = (int)(int32)c->ret;
+    t58_pipe(c, dst, "T58 B: 建目标管道");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, dst[1], ffd,
+               T58_NULL_OFF, 5ull, 4u, 0u, 0u, 0u, 0u, 0x5811ull, &ud);
+    ck_u((unsigned long)r, 4UL, "T58 B: file->pipe off_in=5 len=4 -> 4");
+    (void)call(c, T_NR_READ, (unsigned long)dst[0], u_ptr(T58_BUF_OFF),
+               8UL, 0UL);
+    ck_ret(c, 4, "T58 B: 目标管道读到 4 字节");
+    ck(memcmp(&g_user[T58_BUF_OFF], "FGHI", 4u) == 0,
+       "T58 B: off_in=5 读出偏移 5 处 FGHI");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, dst[1], ffd,
+               T58_NULL_OFF, T58_NULL_OFF, 4u, 0u, 0u, 0u, 0u, 0x5812ull,
+               &ud);
+    ck_u((unsigned long)r, 4UL,
+         "T58 B: file->pipe off_in=-1 用 OFD 偏移 -> 4");
+    (void)call(c, T_NR_READ, (unsigned long)dst[0], u_ptr(T58_BUF_OFF),
+               8UL, 0UL);
+    ck_ret(c, 4, "T58 B: 目标管道读到 4 字节(OFD)");
+    ck(memcmp(&g_user[T58_BUF_OFF], "ABCD", 4u) == 0,
+       "T58 B: off_in=-1 从 OFD 0 读 ABCD");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, dst[1], ffd,
+               T58_NULL_OFF, T58_NULL_OFF, 4u, 0u, 0u, 0u, 0u, 0x5813ull,
+               &ud);
+    ck_u((unsigned long)r, 4UL,
+         "T58 B: file->pipe 再 off_in=-1 -> 4（OFD 前移）");
+    (void)call(c, T_NR_READ, (unsigned long)dst[0], u_ptr(T58_BUF_OFF),
+               8UL, 0UL);
+    ck_ret(c, 4, "T58 B: 目标管道读到 4 字节(OFD 前移)");
+    ck(memcmp(&g_user[T58_BUF_OFF], "EFGH", 4u) == 0,
+       "T58 B: OFD 前移后读 EFGH");
+
+    /* memfd → pipe：off_in=2 len=4 读 "2345" */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    mfd = t52_new_memfd(c, "t58mb");
+    memcpy(&g_user[T58_BUF_OFF], "01234567", 8u);
+    (void)call(c, T_NR_WRITE, (unsigned long)mfd, u_ptr(T58_BUF_OFF),
+               8UL, 0UL);
+    ck_ret(c, 8, "T58 B: memfd 写 8 字节");
+    (void)call(c, T_NR_LSEEK, (unsigned long)mfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T58 B: memfd 回开头");
+    t58_pipe(c, dst, "T58 B: 建目标管道(memfd)");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, dst[1], mfd,
+               T58_NULL_OFF, 2ull, 4u, 0u, 0u, 0u, 0u, 0x5814ull, &ud);
+    ck_u((unsigned long)r, 4UL, "T58 B: memfd->pipe off_in=2 len=4 -> 4");
+    (void)call(c, T_NR_READ, (unsigned long)dst[0], u_ptr(T58_BUF_OFF),
+               8UL, 0UL);
+    ck_ret(c, 4, "T58 B: 目标管道读到 4 字节(memfd)");
+    ck(memcmp(&g_user[T58_BUF_OFF], "2345", 4u) == 0,
+       "T58 B: memfd off_in=2 读出 2345");
+
+    /* pipe → memfd：off_out=3 len=2 写入偏移 3 且余字节不变 */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    mfd = t52_new_memfd(c, "t58mc");
+    memcpy(&g_user[T58_BUF_OFF], "01234567", 8u);
+    (void)call(c, T_NR_WRITE, (unsigned long)mfd, u_ptr(T58_BUF_OFF),
+               8UL, 0UL);
+    ck_ret(c, 8, "T58 B: 目标 memfd 写 8 字节");
+    (void)call(c, T_NR_LSEEK, (unsigned long)mfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T58 B: 目标 memfd 回开头");
+    t58_pipe(c, src, "T58 B: 建源管道(pipe->memfd)");
+    memcpy(&g_user[T58_BUF_OFF], "ab", 2u);
+    (void)call(c, T_NR_WRITE, (unsigned long)src[1], u_ptr(T58_BUF_OFF),
+               2UL, 0UL);
+    ck_ret(c, 2, "T58 B: 源管道写 ab");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, mfd, src[0],
+               3ull, T58_NULL_OFF, 2u, 0u, 0u, 0u, 0u, 0x5815ull, &ud);
+    ck_u((unsigned long)r, 2UL, "T58 B: pipe->memfd off_out=3 len=2 -> 2");
+    (void)call(c, T_NR_LSEEK, (unsigned long)mfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T58 B: 读回前 memfd 回开头");
+    (void)call(c, T_NR_READ, (unsigned long)mfd, u_ptr(T58_BUF_OFF),
+               8UL, 0UL);
+    ck_ret(c, 8, "T58 B: memfd 读回 8 字节");
+    ck(memcmp(&g_user[T58_BUF_OFF], "012ab567", 8u) == 0,
+       "T58 B: pipe->memfd 偏移 3 写入 ab 其余字节不变");
+
+    /* ================= C. SPLICE 错误面 ================= */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    g_stat_rc = 0;
+    g_stat_size = 10u;
+    g_stat_mode = 0u;
+    g_read_rc = 0;
+    g_synth_any = 0;
+    memcpy(g_file, "ABCDEFGHIJ", 10u);
+    g_file_len = 10u;
+    u_put_str(T58_PATH_OFF, "/t58e.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T58_PATH_OFF), 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T58 C: open 文件 -> fd");
+    ffd = (int)(int32)c->ret;
+    t58_pipe(c, src, "T58 C: 建源管道");
+    t58_pipe(c, dst, "T58 C: 建目标管道");
+    mfd = t52_new_memfd(c, "t58md");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, dst[1], src[0],
+               T58_NULL_OFF, T58_NULL_OFF, 2u, 0x10u, 0u, 0u, 0u, 0x5821ull,
+               &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T58 C: SPLICE splice_flags=0x10 -> -EINVAL");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, dst[1], mfd,
+               T58_NULL_OFF, 0xFFFFFFFFFFFFFFFEull, 2u, 0u, 0u, 0u, 0u,
+               0x5822ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T58 C: SPLICE off_in=-2 -> -EINVAL");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, dst[1], src[0],
+               T58_NULL_OFF, 0ull, 2u, 0u, 0u, 0u, 0u, 0x5823ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ESPIPE),
+         "T58 C: SPLICE 源管道带 off_in=0 -> -ESPIPE");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, dst[1], src[0],
+               0ull, T58_NULL_OFF, 2u, 0u, 0u, 0u, 0u, 0x5824ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_ESPIPE),
+         "T58 C: SPLICE 目标管道带 off_out=0 -> -ESPIPE");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, mfd, ffd,
+               T58_NULL_OFF, T58_NULL_OFF, 2u, 0u, 0u, 0u, 0u, 0x5825ull,
+               &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T58 C: SPLICE file->memfd（无管道）-> -EINVAL");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, ffd, src[0],
+               T58_NULL_OFF, T58_NULL_OFF, 2u, 0u, 0u, 0u, 0u, 0x5826ull,
+               &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EROFS),
+         "T58 C: SPLICE pipe->file -> -EROFS");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, 999, src[0],
+               T58_NULL_OFF, T58_NULL_OFF, 2u, 0u, 0u, 0u, 0u, 0x5827ull,
+               &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T58 C: SPLICE 坏 out -> -EBADF");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, dst[1], 999,
+               T58_NULL_OFF, T58_NULL_OFF, 2u, 0u, 0u, 0u, 0u, 0x5828ull,
+               &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T58 C: SPLICE 坏 in -> -EBADF");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, dst[1], src[0],
+               T58_NULL_OFF, T58_NULL_OFF, 0u, 0u, 0u, 0u, 0u, 0x5829ull,
+               &ud);
+    ck_u((unsigned long)r, 0UL, "T58 C: SPLICE len=0 合法 fd -> 0");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, 999, src[0],
+               T58_NULL_OFF, T58_NULL_OFF, 0u, 0u, 0u, 0u, 0u, 0x582Aull,
+               &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T58 C: SPLICE 坏 out + len=0 -> -EBADF（fd 先于 len）");
+
+    /* ================= D. SPLICE prep 判序面 ================= */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t58_pipe(c, src, "T58 D: 建源管道");
+    t58_pipe(c, dst, "T58 D: 建目标管道");
+    memcpy(&g_user[T58_BUF_OFF], "pq", 2u);
+    (void)call(c, T_NR_WRITE, (unsigned long)src[1], u_ptr(T58_BUF_OFF),
+               2UL, 0UL);
+    ck_ret(c, 2, "T58 D: 源管道写 pq");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, 999, src[0],
+               T58_NULL_OFF, T58_NULL_OFF, 2u, 0u, 0u, 0u, 1u, 0x5831ull,
+               &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T58 D: SPLICE ioprio=1（坏 out）-> -EINVAL");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, 999, src[0],
+               T58_NULL_OFF, T58_NULL_OFF, 2u, 0x10u, 0u, 0u, 0u, 0x5832ull,
+               &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T58 D: SPLICE 坏 out + flags=0x10 -> -EINVAL（prep 先于 fd）");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, dst[1], src[0],
+               T58_NULL_OFF, T58_NULL_OFF, 2u, 0u, 0u, 1u, 0u, 0x5833ull,
+               &ud);
+    ck_u((unsigned long)r, 2UL, "T58 D: SPLICE buf_index=1 被忽略 -> 2");
+    (void)call(c, T_NR_READ, (unsigned long)dst[0], u_ptr(T58_BUF_OFF),
+               8UL, 0UL);
+    ck_ret(c, 2, "T58 D: 目标管道读到 2 字节(buf_index=1)");
+    ck(memcmp(&g_user[T58_BUF_OFF], "pq", 2u) == 0,
+       "T58 D: buf_index=1 忽略后内容 pq");
+    memcpy(&g_user[T58_BUF_OFF], "rs", 2u);
+    (void)call(c, T_NR_WRITE, (unsigned long)src[1], u_ptr(T58_BUF_OFF),
+               2UL, 0UL);
+    ck_ret(c, 2, "T58 D: 源管道再写 rs");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, dst[1], src[0],
+               T58_NULL_OFF, T58_NULL_OFF, 2u, 1u, 0u, 0u, 0u, 0x5834ull,
+               &ud);
+    ck_u((unsigned long)r, 2UL,
+         "T58 D: SPLICE rw_flags/splice_flags=1 被接受 -> 2");
+    (void)call(c, T_NR_READ, (unsigned long)dst[0], u_ptr(T58_BUF_OFF),
+               8UL, 0UL);
+    ck_ret(c, 2, "T58 D: 目标管道读到 2 字节(flags=1)");
+    ck(memcmp(&g_user[T58_BUF_OFF], "rs", 2u) == 0,
+       "T58 D: flags=1 忽略后内容 rs");
+
+    /* ================= E. SPLICE 流动/边界面 ================= */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t58_pipe(c, src, "T58 E: 建源管道");
+    t58_pipe(c, dst, "T58 E: 建目标管道");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, dst[1], src[0],
+               T58_NULL_OFF, T58_NULL_OFF, 2u, 0u, 0u, 0u, 0u, 0x5841ull,
+               &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EAGAIN),
+         "T58 E: SPLICE 源空且写端还在（无 NONBLOCK）-> -EAGAIN");
+    (void)call(c, T_NR_CLOSE, (unsigned long)src[1], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T58 E: 关源管道写端");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, dst[1], src[0],
+               T58_NULL_OFF, T58_NULL_OFF, 2u, 0u, 0u, 0u, 0u, 0x5842ull,
+               &ud);
+    ck_u((unsigned long)r, 0UL, "T58 E: SPLICE 源 EOF -> 0");
+
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t58_pipe(c, src, "T58 E: 源管道(满)");
+    t58_pipe(c, dst, "T58 E: 目标管道(满)");
+    memcpy(&g_user[T58_BUF_OFF], "uv", 2u);
+    (void)call(c, T_NR_WRITE, (unsigned long)src[1], u_ptr(T58_BUF_OFF),
+               2UL, 0UL);
+    ck_ret(c, 2, "T58 E: 源管道写 uv");
+    memset(big, 0x5A, sizeof(big));
+    u_put(T58_BUF_OFF, big, (uint32)sizeof(big));
+    (void)call(c, T_NR_WRITE, (unsigned long)dst[1], u_ptr(T58_BUF_OFF),
+               256UL, 0UL);
+    ck_ret(c, 256, "T58 E: 目标管道填满 256 字节");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, dst[1], src[0],
+               T58_NULL_OFF, T58_NULL_OFF, 2u, 0u, 0u, 0u, 0u, 0x5843ull,
+               &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EAGAIN),
+         "T58 E: SPLICE 目标满 -> -EAGAIN");
+
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t58_pipe(c, src, "T58 E: 源管道(EPIPE)");
+    t58_pipe(c, dst, "T58 E: 目标管道(EPIPE)");
+    memcpy(&g_user[T58_BUF_OFF], "ww", 2u);
+    (void)call(c, T_NR_WRITE, (unsigned long)src[1], u_ptr(T58_BUF_OFF),
+               2UL, 0UL);
+    ck_ret(c, 2, "T58 E: 源管道写 ww");
+    (void)call(c, T_NR_CLOSE, (unsigned long)dst[0], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T58 E: 关目标管道读端");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, dst[1], src[0],
+               T58_NULL_OFF, T58_NULL_OFF, 2u, 0u, 0u, 0u, 0u, 0x5844ull,
+               &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EPIPE),
+         "T58 E: SPLICE 目标无读者 -> -EPIPE");
+
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T58_FDS_OFF));
+    ck_ret(c, 0, "T58 E: socketpair(SOCK_STREAM) -> 0");
+    u_get(T58_FDS_OFF, sp, 8u);
+    t58_pipe(c, dst, "T58 E: 目标管道(socketpair)");
+    memcpy(&g_user[T58_BUF_OFF], "HI", 2u);
+    (void)call(c, T_NR_SENDTO, (unsigned long)sp[0], u_ptr(T58_BUF_OFF),
+               2UL, 0UL);
+    ck_ret(c, 2, "T58 E: socketpair 发 HI");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, dst[1], sp[1],
+               T58_NULL_OFF, T58_NULL_OFF, 2u, 0u, 0u, 0u, 0u, 0x5845ull,
+               &ud);
+    ck_u((unsigned long)r, 2UL,
+         "T58 E: SPLICE socketpair->pipe off_in=-1 -> 2");
+    (void)call(c, T_NR_READ, (unsigned long)dst[0], u_ptr(T58_BUF_OFF),
+               8UL, 0UL);
+    ck_ret(c, 2, "T58 E: 目标管道读到 2 字节(socketpair)");
+    ck(memcmp(&g_user[T58_BUF_OFF], "HI", 2u) == 0,
+       "T58 E: SPLICE socketpair 搬运内容 HI");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, dst[1], sp[1],
+               T58_NULL_OFF, 0ull, 2u, 0u, 0u, 0u, 0u, 0x5846ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T58 E: SPLICE socketpair 入端 off_in=0 -> -EINVAL");
+
+    /* ================= F. SPLICE 固定文件槽 ================= */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t58_pipe(c, src, "T58 F: 源管道(固定槽)");
+    t58_pipe(c, dst, "T58 F: 目标管道(固定槽)");
+    memcpy(&g_user[T58_BUF_OFF], "ZZ", 2u);
+    (void)call(c, T_NR_WRITE, (unsigned long)src[1], u_ptr(T58_BUF_OFF),
+               2UL, 0UL);
+    ck_ret(c, 2, "T58 F: 源管道写 ZZ");
+    u_put32(T52_FDS_OFF, (uint32)src[0]);
+    u_put32(T52_FDS_OFF + 4u, (uint32)dst[1]);
+    t52_reg_ck(c, fd, 2u, u_ptr(T52_FDS_OFF), 2u, 0,
+               "T58 F: REGISTER_FILES 2 个 -> 0");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, dst[1], 0,
+               T58_NULL_OFF, T58_NULL_OFF, 2u, T58_FD_IN_FIXED, 0u, 0u, 0u,
+               0x5851ull, &ud);
+    ck_u((unsigned long)r, 2UL,
+         "T58 F: SPLICE out 普通 fd + in 槽 0 -> 2");
+    (void)call(c, T_NR_READ, (unsigned long)dst[0], u_ptr(T58_BUF_OFF),
+               8UL, 0UL);
+    ck_ret(c, 2, "T58 F: 目标管道读到 2 字节(槽 0)");
+    ck(memcmp(&g_user[T58_BUF_OFF], "ZZ", 2u) == 0,
+       "T58 F: in 槽 0 搬运内容 ZZ");
+    memcpy(&g_user[T58_BUF_OFF], "WW", 2u);
+    (void)call(c, T_NR_WRITE, (unsigned long)src[1], u_ptr(T58_BUF_OFF),
+               2UL, 0UL);
+    ck_ret(c, 2, "T58 F: 源管道再写 WW");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, 1, 0,
+               T58_NULL_OFF, T58_NULL_OFF, 2u, T58_FD_IN_FIXED,
+               T58_FIXED_FILE, 0u, 0u, 0x5852ull, &ud);
+    ck_u((unsigned long)r, 2UL,
+         "T58 F: SPLICE out 槽 1 + in 槽 0 -> 2");
+    (void)call(c, T_NR_READ, (unsigned long)dst[0], u_ptr(T58_BUF_OFF),
+               8UL, 0UL);
+    ck_ret(c, 2, "T58 F: 目标管道读到 2 字节(槽 1)");
+    ck(memcmp(&g_user[T58_BUF_OFF], "WW", 2u) == 0,
+       "T58 F: out 槽 1 搬运内容 WW");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, dst[1], 5,
+               T58_NULL_OFF, T58_NULL_OFF, 2u, T58_FD_IN_FIXED, 0u, 0u, 0u,
+               0x5853ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T58 F: SPLICE in 未注册槽 5 -> -EBADF");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, 5, 0,
+               T58_NULL_OFF, T58_NULL_OFF, 2u, T58_FD_IN_FIXED,
+               T58_FIXED_FILE, 0u, 0u, 0x5854ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T58 F: SPLICE out 未注册槽 5 -> -EBADF");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, 999, 0,
+               T58_NULL_OFF, T58_NULL_OFF, 2u, T58_FD_IN_FIXED,
+               T58_FIXED_FILE, 0u, 0u, 0x5855ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T58 F: SPLICE out 槽 999 -> -EBADF");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_SPLICE, dst[1], src[0],
+               T58_NULL_OFF, T58_NULL_OFF, 2u, T58_FD_IN_FIXED, 0u, 0u, 0u,
+               0x5856ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T58 F: SPLICE in 用普通 fd 配 FD_IN_FIXED -> -EBADF");
+
+    /* ================= G. TEE(33) 成功面 ================= */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t58_pipe(c, src, "T58 G: TEE 源管道");
+    t58_pipe(c, dst, "T58 G: TEE 目标管道");
+    memcpy(&g_user[T58_BUF_OFF], "AB", 2u);
+    (void)call(c, T_NR_WRITE, (unsigned long)src[1], u_ptr(T58_BUF_OFF),
+               2UL, 0UL);
+    ck_ret(c, 2, "T58 G: 源管道写 AB");
+    ud = 0ull;
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_TEE, dst[1], src[0],
+               0ull, 0ull, 2u, 0u, 0u, 0u, 0u, 0x5861ull, &ud);
+    ck_u((unsigned long)r, 2UL, "T58 G: TEE len=2 off=0 addr=0 -> 2");
+    ck(ud == 0x5861ull, "T58 G: TEE CQE.user_data 回显");
+    (void)call(c, T_NR_READ, (unsigned long)dst[0], u_ptr(T58_BUF_OFF),
+               8UL, 0UL);
+    ck_ret(c, 2, "T58 G: 目标管道读到 2 字节");
+    ck(memcmp(&g_user[T58_BUF_OFF], "AB", 2u) == 0,
+       "T58 G: TEE 目标管道内容 AB");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_TEE, dst[1], src[0],
+               0ull, 0ull, 2u, 1u, 0u, 0u, 0u, 0x5862ull, &ud);
+    ck_u((unsigned long)r, 2UL, "T58 G: TEE splice_flags=0x1 -> 2");
+    (void)call(c, T_NR_READ, (unsigned long)dst[0], u_ptr(T58_BUF_OFF),
+               8UL, 0UL);
+    ck_ret(c, 2, "T58 G: 目标管道读到 2 字节(0x1)");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_TEE, dst[1], src[0],
+               0ull, 0ull, 2u, 8u, 0u, 0u, 0u, 0x5863ull, &ud);
+    ck_u((unsigned long)r, 2UL, "T58 G: TEE splice_flags=0x8 -> 2");
+    (void)call(c, T_NR_READ, (unsigned long)dst[0], u_ptr(T58_BUF_OFF),
+               8UL, 0UL);
+    ck_ret(c, 2, "T58 G: 目标管道读到 2 字节(0x8)");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_TEE, dst[1], src[0],
+               0ull, 0ull, 2u, 0xFu, 0u, 0u, 0u, 0x5864ull, &ud);
+    ck_u((unsigned long)r, 2UL, "T58 G: TEE splice_flags=0xF -> 2");
+    (void)call(c, T_NR_READ, (unsigned long)dst[0], u_ptr(T58_BUF_OFF),
+               8UL, 0UL);
+    ck_ret(c, 2, "T58 G: 目标管道读到 2 字节(0xF)");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_TEE, dst[1], src[0],
+               0ull, 0ull, 2u, 0u, 0u, 1u, 0u, 0x5865ull, &ud);
+    ck_u((unsigned long)r, 2UL, "T58 G: TEE buf_index=1 被忽略 -> 2");
+    (void)call(c, T_NR_READ, (unsigned long)dst[0], u_ptr(T58_BUF_OFF),
+               8UL, 0UL);
+    ck_ret(c, 2, "T58 G: 目标管道读到 2 字节(buf_index=1)");
+    (void)call(c, T_NR_READ, (unsigned long)src[0], u_ptr(T58_BUF_OFF),
+               8UL, 0UL);
+    ck_ret(c, 2, "T58 G: TEE 后源管道仍可读 2 字节（不消费）");
+    ck(memcmp(&g_user[T58_BUF_OFF], "AB", 2u) == 0,
+       "T58 G: TEE 后源内容仍是 AB");
+
+    /* ================= H. TEE 错误/判序面 ================= */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t58_pipe(c, src, "T58 H: TEE 源管道");
+    t58_pipe(c, dst, "T58 H: TEE 目标管道");
+    memcpy(&g_user[T58_BUF_OFF], "AB", 2u);
+    (void)call(c, T_NR_WRITE, (unsigned long)src[1], u_ptr(T58_BUF_OFF),
+               2UL, 0UL);
+    ck_ret(c, 2, "T58 H: 源管道写 AB");
+    g_stat_rc = 0;
+    g_stat_size = 10u;
+    g_stat_mode = 0u;
+    g_read_rc = 0;
+    g_synth_any = 0;
+    memcpy(g_file, "ABCDEFGHIJ", 10u);
+    g_file_len = 10u;
+    u_put_str(T58_PATH_OFF, "/t58h.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T58_PATH_OFF), 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T58 H: open 文件 -> fd");
+    ffd = (int)(int32)c->ret;
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_TEE, dst[1], src[0],
+               1ull, 0ull, 2u, 0u, 0u, 0u, 0u, 0x5871ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T58 H: TEE off=1 -> -EINVAL");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_TEE, dst[1], src[0],
+               0ull, 1ull, 2u, 0u, 0u, 0u, 0u, 0x5872ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T58 H: TEE addr=1 -> -EINVAL");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_TEE, dst[1], src[0],
+               T58_NULL_OFF, 0ull, 2u, 0u, 0u, 0u, 0u, 0x5873ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T58 H: TEE off=-1 -> -EINVAL（非 SPLICE 的 -1=NULL）");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_TEE, dst[1], src[0],
+               0ull, T58_NULL_OFF, 2u, 0u, 0u, 0u, 0u, 0x5874ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T58 H: TEE addr=-1 -> -EINVAL");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_TEE, 999, src[0],
+               1ull, 0ull, 2u, 0u, 0u, 0u, 0u, 0x5875ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T58 H: TEE 坏 out + off=1 -> -EINVAL（prep 先于 fd）");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_TEE, dst[1], src[0],
+               0ull, 0ull, 2u, 0u, 0u, 0u, 1u, 0x5876ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T58 H: TEE ioprio=1 -> -EINVAL");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_TEE, dst[1], src[0],
+               0ull, 0ull, 2u, 0x10u, 0u, 0u, 0u, 0x5877ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T58 H: TEE splice_flags=0x10 -> -EINVAL");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_TEE, 999, src[0],
+               0ull, 0ull, 2u, 0u, 0u, 0u, 0u, 0x5878ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T58 H: TEE 坏 out -> -EBADF");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_TEE, dst[1], 999,
+               0ull, 0ull, 2u, 0u, 0u, 0u, 0u, 0x5879ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T58 H: TEE 坏 in -> -EBADF");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_TEE, dst[1], 999,
+               0ull, 0ull, 0u, 0u, 0u, 0u, 0u, 0x587Aull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T58 H: TEE 坏 in + len=0 -> -EBADF（fd 先于 len）");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_TEE, src[1], src[0],
+               0ull, 0ull, 2u, 0u, 0u, 0u, 0u, 0x587Bull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T58 H: TEE 同一管道 -> -EINVAL");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_TEE, dst[1], ffd,
+               0ull, 0ull, 2u, 0u, 0u, 0u, 0u, 0x587Cull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T58 H: TEE file 当 in -> -EINVAL");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_TEE, ffd, src[0],
+               0ull, 0ull, 2u, 0u, 0u, 0u, 0u, 0x587Dull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T58 H: TEE file 当 out -> -EINVAL");
+
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t58_pipe(c, src, "T58 H: 空源管道");
+    t58_pipe(c, dst, "T58 H: 空源目标管道");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_TEE, dst[1], src[0],
+               0ull, 0ull, 0u, 0u, 0u, 0u, 0u, 0x587Eull, &ud);
+    ck_u((unsigned long)r, 0UL, "T58 H: TEE len=0（空源）-> 0");
+
+    /* ================= I. TEE 流动/边界面 ================= */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t58_pipe(c, src, "T58 I: 空源管道");
+    t58_pipe(c, dst, "T58 I: 空源目标管道");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_TEE, dst[1], src[0],
+               0ull, 0ull, 2u, 0u, 0u, 0u, 0u, 0x5881ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EAGAIN),
+         "T58 I: TEE 空源且写端还在 -> -EAGAIN");
+    (void)call(c, T_NR_CLOSE, (unsigned long)src[1], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T58 I: 关源写端");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_TEE, dst[1], src[0],
+               0ull, 0ull, 2u, 0u, 0u, 0u, 0u, 0x5882ull, &ud);
+    ck_u((unsigned long)r, 0UL, "T58 I: TEE 源 EOF -> 0");
+
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t58_pipe(c, src, "T58 I: TEE 源(EPIPE)");
+    t58_pipe(c, dst, "T58 I: TEE 目标(EPIPE)");
+    memcpy(&g_user[T58_BUF_OFF], "AB", 2u);
+    (void)call(c, T_NR_WRITE, (unsigned long)src[1], u_ptr(T58_BUF_OFF),
+               2UL, 0UL);
+    ck_ret(c, 2, "T58 I: 源管道写 AB(EPIPE)");
+    (void)call(c, T_NR_CLOSE, (unsigned long)dst[0], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T58 I: 关目标读端");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_TEE, dst[1], src[0],
+               0ull, 0ull, 2u, 0u, 0u, 0u, 0u, 0x5883ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EPIPE),
+         "T58 I: TEE 目标无读者 -> -EPIPE");
+
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t58_pipe(c, src, "T58 I: TEE 源(满)");
+    t58_pipe(c, dst, "T58 I: TEE 目标(满)");
+    memcpy(&g_user[T58_BUF_OFF], "AB", 2u);
+    (void)call(c, T_NR_WRITE, (unsigned long)src[1], u_ptr(T58_BUF_OFF),
+               2UL, 0UL);
+    ck_ret(c, 2, "T58 I: 源管道写 AB(满)");
+    memset(big, 0x5A, sizeof(big));
+    u_put(T58_BUF_OFF, big, (uint32)sizeof(big));
+    (void)call(c, T_NR_WRITE, (unsigned long)dst[1], u_ptr(T58_BUF_OFF),
+               256UL, 0UL);
+    ck_ret(c, 256, "T58 I: 目标管道填满 256 字节(满)");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_TEE, dst[1], src[0],
+               0ull, 0ull, 2u, 0u, 0u, 0u, 0u, 0x5884ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EAGAIN),
+         "T58 I: TEE 目标满 -> -EAGAIN");
+
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t58_pipe(c, src, "T58 I: TEE 源(固定槽)");
+    t58_pipe(c, dst, "T58 I: TEE 目标(固定槽)");
+    memcpy(&g_user[T58_BUF_OFF], "CD", 2u);
+    (void)call(c, T_NR_WRITE, (unsigned long)src[1], u_ptr(T58_BUF_OFF),
+               2UL, 0UL);
+    ck_ret(c, 2, "T58 I: 源管道写 CD");
+    u_put32(T52_FDS_OFF, (uint32)src[0]);
+    u_put32(T52_FDS_OFF + 4u, (uint32)dst[1]);
+    t52_reg_ck(c, fd, 2u, u_ptr(T52_FDS_OFF), 2u, 0,
+               "T58 I: REGISTER_FILES 2 个(tee) -> 0");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_TEE, 1, 0,
+               0ull, 0ull, 2u, T58_FD_IN_FIXED, T58_FIXED_FILE, 0u, 0u,
+               0x5885ull, &ud);
+    ck_u((unsigned long)r, 2UL, "T58 I: TEE out 槽 1 + in 槽 0 -> 2");
+    (void)call(c, T_NR_READ, (unsigned long)dst[0], u_ptr(T58_BUF_OFF),
+               8UL, 0UL);
+    ck_ret(c, 2, "T58 I: 目标管道读到 2 字节(tee 槽)");
+    ck(memcmp(&g_user[T58_BUF_OFF], "CD", 2u) == 0,
+       "T58 I: TEE 固定槽搬运内容 CD");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_TEE, dst[1], 5,
+               0ull, 0ull, 2u, T58_FD_IN_FIXED, 0u, 0u, 0u, 0x5886ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T58 I: TEE in 未注册槽 5 -> -EBADF");
+    r = t58_io(c, fd, sq_va, cq_va, sqe_va, T58_OP_TEE, 5, 0,
+               0ull, 0ull, 2u, T58_FD_IN_FIXED, T58_FIXED_FILE, 0u, 0u,
+               0x5887ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T58 I: TEE out 未注册槽 5 -> -EBADF");
+
+    /* ================= J. REGISTER_PROBE ================= */
+    fresh(c);
+    fd = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    memset(&g_user[T52_PROBE_OFF], 0, 1024u);
+    t52_reg_ck(c, fd, 8u, u_ptr(T52_PROBE_OFF), 64u, 0,
+               "T58 J: REGISTER_PROBE nr=64 -> 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (30u * 8u) + 2u], 1u,
+         "T58 J: probe op30(SPLICE) supported=1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (33u * 8u) + 2u], 1u,
+         "T58 J: probe op33(TEE) supported=1");
+    for(i = 0u; i < 64u; i++)
+    {
+        uint32 keep = 0u;
+
+        if((i == 0u) || (i == 1u) || (i == 2u) || (i == 3u) ||
+           (i == 4u) || (i == 5u) || (i == 8u) || (i == 17u) ||
+           (i == 18u) || (i == 19u) || (i == 21u) || (i == 22u) ||
+           (i == 23u) || (i == 24u) || (i == 25u) || (i == 28u) ||
+           (i == 30u) || (i == 33u) || (i == 34u) || (i == 35u) ||
+           (i == 36u) || (i == 37u) || (i == 38u) || (i == 39u) ||
+           (i == 41u) || (i == 42u) || (i == 43u) || (i == 44u))
+        {
+            keep = 1u;
+        }
+        ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
+             (unsigned long)keep, "T58 J: probe 支持位 28 个为 1、其余为 0");
+    }
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 0u,
+         "T58 J: probe op6(POLL_ADD) 仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (11u * 8u) + 2u], 0u,
+         "T58 J: probe op11(TIMEOUT) 仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (20u * 8u) + 2u], 0u,
+         "T58 J: probe op20 仍为 0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (40u * 8u) + 2u], 0u,
+         "T58 J: probe op40 仍为 0");
 
     fresh(c);
 }
@@ -41691,6 +42358,7 @@ int main(void)
     t_t55(&c);
     t_t56(&c);
     t_t57(&c);
+    t_t58(&c);
     t_t27(&c);
     t_t28(&c);
     t_t29(&c);

@@ -2594,6 +2594,13 @@ static lx_xattr_t s_xattr[LX_XATTR_MAX];
 #define LX_URING_OP_FADVISE         (24u)
 #define LX_URING_OP_MADVISE         (25u)
 #define LX_URING_OP_OPENAT2         (28u)
+#define LX_URING_OP_SPLICE          (30u)
+#define LX_URING_OP_TEE             (33u)
+#define LX_SPLICE_F_MOVE        (1u)
+#define LX_SPLICE_F_NONBLOCK    (2u)
+#define LX_SPLICE_F_MORE        (4u)
+#define LX_SPLICE_F_GIFT        (8u)
+#define LX_SPLICE_F_FD_IN_FIXED (0x80000000u)   /* T58：in 是固定文件表下标 */
 #define LX_URING_OP_SHUTDOWN        (34u)
 #define LX_URING_OP_RENAMEAT        (35u)
 #define LX_URING_OP_UNLINKAT        (36u)
@@ -26729,7 +26736,7 @@ static int32 lx_xattr_get_size0(const char *path, const char *name)
     return (int32)p_a->vlen;
 }
 
-/* probe：已实现的 opcode 位（0/1/2/3/4/5/8/17/18/19/21/22/23/24/25/28/34/35/36/37/38/39/41/42/43/44）。 */
+/* probe：已实现的 opcode 位（0/1/2/3/4/5/8/17/18/19/21/22/23/24/25/28/30/33/34/35/36/37/38/39/41/42/43/44）。 */
 static uint8 lx_uring_op_supported(uint32 op)
 {
     switch(op)
@@ -26750,6 +26757,8 @@ static uint8 lx_uring_op_supported(uint32 op)
     case LX_URING_OP_FADVISE:
     case LX_URING_OP_MADVISE:
     case LX_URING_OP_OPENAT2:
+    case LX_URING_OP_SPLICE:
+    case LX_URING_OP_TEE:
     case LX_URING_OP_SHUTDOWN:
     case LX_URING_OP_RENAMEAT:
     case LX_URING_OP_UNLINKAT:
@@ -26764,6 +26773,118 @@ static uint8 lx_uring_op_supported(uint32 op)
     default:
         return 0u;
     }
+}
+
+/* T58：splice/tee 快照核心与 socketpair 入端核心的前向声明（实现在 T8 段）。 */
+static int32 lx_splice_sp_to_pipe(void *p_ctx, const lx_fd_t *fin,
+                                  const lx_fd_t *fout, uint32 len,
+                                  uint32 flags, uint8 nb_only);
+static int32 lx_splice_core(void *p_ctx, const lx_fd_t *fin,
+                            const lx_fd_t *fout, uint32 len, uint32 flags,
+                            uint8 nb_only, uint8 has_in_off,
+                            lx_u64 *p_off_in, uint8 has_out_off,
+                            lx_u64 *p_off_out);
+static int32 lx_tee_core(void *p_ctx, const lx_fd_t *fin,
+                         const lx_fd_t *fout, uint32 len, uint32 flags,
+                         uint8 nb_only);
+
+/* T58：io_uring SPLICE(30) 出入端解析后的受限真实现 —— 走 lx_splice_core
+ * （T8 管道中转泵，不是零拷贝），nb_only=1 不挂起：会阻塞一律 -EAGAIN。
+ * 入端 socketpair(SOCK_STREAM) 沿用 T33/T23 lx_splice_sp_to_pipe 语义；
+ * 两端偏移是数值，-1(NULL) 以外非 NULL：管道端 -ESPIPE、负值 -EINVAL。 */
+static int32 lx_uring_splice_op(void *p_ctx, const lx_fd_t *fout,
+                                const lx_fd_t *fin, uint32 len, uint32 flags,
+                                lx_u64 off_out, lx_u64 off_in)
+{
+    uint8 hout = ((off_out != 0xFFFFFFFFFFFFFFFFull) ? 1u : 0u);
+    uint8 hin  = ((off_in  != 0xFFFFFFFFFFFFFFFFull) ? 1u : 0u);
+    int32 rc;
+
+    if(len == 0u)
+    {
+        return 0;
+    }
+    if(fin->kind == LX_FD_SOCKPAIR)
+    {
+        uint8 sp = fin->pipe;
+
+        if((fout->kind != LX_FD_PIPE_W) || (sp >= LX_SP_MAX) ||
+           (s_sp[sp].used == 0u) || (s_sp[sp].stype != (uint8)LX_SOCK_STREAM))
+        {
+            return -LX_EINVAL;
+        }
+        if((hin != 0u) || (hout != 0u))
+        {
+            return -LX_EINVAL;          /* WSL 实测 socketpair 入端带偏移 -EINVAL */
+        }
+        return lx_splice_sp_to_pipe(p_ctx, fin, fout, len, flags & 0xFu, 1u);
+    }
+    if((fin->kind != LX_FD_PIPE_R) && (fout->kind != LX_FD_PIPE_W))
+    {
+        return -LX_EINVAL;
+    }
+    if((fin->kind != LX_FD_PIPE_R) && (fin->kind != LX_FD_FILE) &&
+       (fin->kind != LX_FD_MEMFD))
+    {
+        return -LX_EINVAL;
+    }
+    if((fout->kind != LX_FD_PIPE_W) && (fout->kind != LX_FD_MEMFD) &&
+       (fout->kind != LX_FD_FILE))
+    {
+        return -LX_EINVAL;
+    }
+    if((fin->kind == LX_FD_PIPE_R) && (hin != 0u))
+    {
+        return -LX_ESPIPE;              /* WSL 实测：管道端带非 NULL 偏移 */
+    }
+    if((fout->kind == LX_FD_PIPE_W) && (hout != 0u))
+    {
+        return -LX_ESPIPE;
+    }
+    if((hin != 0u) && ((off_in & 0x8000000000000000ull) != 0ull))
+    {
+        return -LX_EINVAL;              /* -1 以外负值 */
+    }
+    if((hout != 0u) && ((off_out & 0x8000000000000000ull) != 0ull))
+    {
+        return -LX_EINVAL;
+    }
+    if(fout->kind == LX_FD_FILE)
+    {
+        return -LX_EROFS;               /* 保持 T8 syscall 口径（卷只读） */
+    }
+    if(fout->kind == LX_FD_MEMFD)
+    {
+        uint32 offchk = (hout != 0u) ? (uint32)off_out : lx_ofd_f(fout)->off;
+
+        rc = lx_memfd_seal_check_write(fout->pipe, offchk, len);
+        if(rc < 0)
+        {
+            return rc;
+        }
+    }
+    return lx_splice_core(p_ctx, fin, fout, len, flags & 0xFu, 1u,
+                          hin, &off_in, hout, &off_out);
+}
+
+/* T58：io_uring TEE(33) 的受限真实现 —— 快照调 lx_tee_core，nb_only=1；
+ * 同一管道 -EINVAL；flags 低位按 WSL 实测接受并忽略；源 EOF 先于 -EAGAIN。 */
+static int32 lx_uring_tee_op(void *p_ctx, const lx_fd_t *fout,
+                             const lx_fd_t *fin, uint32 len, uint32 flags)
+{
+    if((fin->kind != LX_FD_PIPE_R) || (fout->kind != LX_FD_PIPE_W))
+    {
+        return -LX_EINVAL;
+    }
+    if(fin->pipe == fout->pipe)
+    {
+        return -LX_EINVAL;              /* do_tee：同管道 */
+    }
+    if(len == 0u)
+    {
+        return 0;
+    }
+    return lx_tee_core(p_ctx, fin, fout, len, flags & 0xFu, 1u);
 }
 
 /* 执行一个 64 字节 SQE，返回完成结果（CQE.res）。 */
@@ -27243,6 +27364,69 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
         }
 #endif
         return -LX_ENOTSOCK;
+    /* T58：io_uring SPLICE(30) —— 字段 fd=out、splice_fd_in@44=in、
+     * off@8=off_out、addr@16=off_in（数值，-1=NULL）、splice_flags@28。
+     * 判序对齐 WSL 6.18：ioprio 非 0 -EINVAL → prep（flags 合法集
+     * 0xF|FD_IN_FIXED）→ out fd → in fd（-EBADF）→ len=0 回 0 → 种类/偏移。 */
+    case LX_URING_OP_SPLICE:
+    {
+        const lx_fd_t *p_in;
+        uint8 in_fixed;
+
+        if(ioprio != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if((f28 & ~(uint32)(LX_SPLICE_F_MOVE | LX_SPLICE_F_NONBLOCK |
+                            LX_SPLICE_F_MORE | LX_SPLICE_F_GIFT |
+                            LX_SPLICE_F_FD_IN_FIXED)) != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        f = lx_uring_pick_file(oi, is_fixed, fd);
+        if(f == 0)
+        {
+            return -LX_EBADF;
+        }
+        in_fixed = (uint8)(((f28 & LX_SPLICE_F_FD_IN_FIXED) != 0u) ? 1u : 0u);
+        p_in = lx_uring_pick_file(oi, in_fixed, sin);
+        if(p_in == 0)
+        {
+            return -LX_EBADF;
+        }
+        return lx_uring_splice_op(p_ctx, f, p_in, len, f28, off, addr);
+    }
+    /* T58：io_uring TEE(33) —— off@8 与 addr@16 必须为 0（非 -1）；
+     * fd=out、splice_fd_in@44=in、len@24、splice_flags@28；
+     * 判序：ioprio/off/addr/flags prep → out fd → in fd → 种类/同管道 → len。 */
+    case LX_URING_OP_TEE:
+    {
+        const lx_fd_t *p_in;
+        uint8 in_fixed;
+
+        if((ioprio != 0u) || (off != 0ull) || (addr != 0ull))
+        {
+            return -LX_EINVAL;
+        }
+        if((f28 & ~(uint32)(LX_SPLICE_F_MOVE | LX_SPLICE_F_NONBLOCK |
+                            LX_SPLICE_F_MORE | LX_SPLICE_F_GIFT |
+                            LX_SPLICE_F_FD_IN_FIXED)) != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        f = lx_uring_pick_file(oi, is_fixed, fd);
+        if(f == 0)
+        {
+            return -LX_EBADF;
+        }
+        in_fixed = (uint8)(((f28 & LX_SPLICE_F_FD_IN_FIXED) != 0u) ? 1u : 0u);
+        p_in = lx_uring_pick_file(oi, in_fixed, sin);
+        if(p_in == 0)
+        {
+            return -LX_EBADF;
+        }
+        return lx_uring_tee_op(p_ctx, f, p_in, len, f28);
+    }
     case LX_URING_OP_CLOSE:
     {
         int32 idx;
@@ -31301,26 +31485,24 @@ static int32 lx_set_mempolicy_home_node(void *p_ctx)
  *   * 目标管道无读者 -EPIPE（并置 SIGPIPE 待投递位）；
  *   * 真文件当目标 -EROFS（卷只读；write(2) 走映射写回，splice 没有那条路）。
  */
-#define LX_SPLICE_F_MOVE        (1u)
-#define LX_SPLICE_F_NONBLOCK    (2u)
-#define LX_SPLICE_F_MORE        (4u)
-#define LX_SPLICE_F_GIFT        (8u)
 
-/* T33：socketpair(SOCK_STREAM) → 管道写端的 splice 受限真实现。
- * 镜像 net/unix/af_unix.c 的 unix_stream_splice_read：字节走内核缓冲中转
- * （不是零拷贝）；state.msg==NULL 时 SCM_RIGHTS 引用被丢弃、遇到带 fd 的
- * 报文读完就停；非阻塞看 SPLICE_F_NONBLOCK / 入端 socket fd / 出端管道 fd
- * 三个来源；源空/目标满按管道语义挂起重放。 */
-static int32 lx_splice_sp_to_pipe(void *p_ctx, int32 in_idx, int32 out_idx,
-                                  uint32 len, uint32 flags)
+/* T58：socketpair(SOCK_STREAM) → 管道写端的 splice 受限真实现（快照入口，
+ * syscall 与 io_uring 共用）。镜像 net/unix/af_unix.c 的
+ * unix_stream_splice_read：字节走内核缓冲中转（不是零拷贝）；state.msg==NULL
+ * 时 SCM_RIGHTS 引用被丢弃、遇到带 fd 的报文读完就停；非阻塞看
+ * SPLICE_F_NONBLOCK / 入端 socket fd / 出端管道 fd 三个来源；nb_only=1 时
+ * 源空/目标满一律 -EAGAIN（不挂起）；源空/目标满按管道语义挂起重放。 */
+static int32 lx_splice_sp_to_pipe(void *p_ctx, const lx_fd_t *fin,
+                                  const lx_fd_t *fout, uint32 len,
+                                  uint32 flags, uint8 nb_only)
 {
     int32  me = (int32)arkrtos_current_task_id;
-    uint8  sp = s_fd[in_idx].pipe;
-    uint8  ep = s_fd[in_idx].wr;
+    uint8  sp = fin->pipe;
+    uint8  ep = fin->wr;
     uint8  epbit = lx_sp_epbit(ep);
     uint8  peerbit = lx_sp_epbit((uint8)(ep ^ 1u));
     int32  rpi;
-    int32  out_pi = (int32)s_fd[out_idx].pipe;
+    int32  out_pi = (int32)fout->pipe;
     uint8  nb;
     uint32 done = 0u;
 
@@ -31339,8 +31521,8 @@ static int32 lx_splice_sp_to_pipe(void *p_ctx, int32 in_idx, int32 out_idx,
         return -LX_EPIPE;
     }
     nb = (uint8)((((flags & LX_SPLICE_F_NONBLOCK) != 0u) ||
-                  ((lx_ofd_f(&s_fd[in_idx])->fl & (uint16)LX_O_NONBLOCK) != 0u) ||
-                  ((lx_ofd_f(&s_fd[out_idx])->fl & (uint16)LX_O_NONBLOCK) != 0u)) ? 1u : 0u);
+                  ((lx_ofd_f(fin)->fl & (uint16)LX_O_NONBLOCK) != 0u) ||
+                  ((lx_ofd_f(fout)->fl & (uint16)LX_O_NONBLOCK) != 0u)) ? 1u : 0u);
 
     while(done < len)
     {
@@ -31387,7 +31569,7 @@ static int32 lx_splice_sp_to_pipe(void *p_ctx, int32 in_idx, int32 out_idx,
         lx_pipe_forget(me);
         return 0;
     }
-    if(nb != 0u) { lx_pipe_forget(me); return -LX_EAGAIN; }
+    if((nb != 0u) || (nb_only != 0u)) { lx_pipe_forget(me); return -LX_EAGAIN; }
     if(lx_sig_pending_unblocked() != 0u) { lx_pipe_forget(me); return -LX_EINTR; }
     if(s_pipe[out_pi].count >= (uint16)LX_PIPE_BUF)
     {
@@ -31396,130 +31578,46 @@ static int32 lx_splice_sp_to_pipe(void *p_ctx, int32 in_idx, int32 out_idx,
     return lx_pipe_sleep(p_ctx, me, rpi, 0u, 0u);
 }
 
-/* splice(76)。签名：fd_in, off_in, fd_out, off_out, len, flags（6 参）。 */
-static int32 lx_splice(void *p_ctx)
+/* T58：splice 数据搬运核心（syscall 与 io_uring 共用快照入口）。
+ * fin/fout 为文件快照；has_in_off/has_out_off 非 0 时 p_off_in 与 p_off_out
+ * 是显式偏移（值语义），否则用/回写 OFD 偏移；nb_only=1 时遇阻塞一律
+ * -EAGAIN（io_uring 内联执行不挂起），syscall 传 0 保留挂起重放。 */
+static int32 lx_splice_core(void *p_ctx, const lx_fd_t *fin,
+                            const lx_fd_t *fout, uint32 len, uint32 flags,
+                            uint8 nb_only, uint8 has_in_off,
+                            lx_u64 *p_off_in, uint8 has_out_off,
+                            lx_u64 *p_off_out)
 {
-    int32         in_fd   = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
-    unsigned long uin_off = ARKRTOS_SVC_ARG(p_ctx, 1u);
-    int32         out_fd  = (int32)ARKRTOS_SVC_ARG(p_ctx, 2u);
-    unsigned long uout_off = ARKRTOS_SVC_ARG(p_ctx, 3u);
-    uint32        len     = (uint32)ARKRTOS_SVC_ARG(p_ctx, 4u);
-    uint32        flags   = (uint32)ARKRTOS_SVC_ARG(p_ctx, 5u);
-    uint8         kbuf[LX_IO_CHUNK];
-    int32         in_idx;
-    int32         out_idx;
-    uint8         in_kind;
-    uint8         out_kind;
-    int32         in_pi  = -1;
-    int32         out_pi = -1;
-    uint32        off_in  = 0u;
-    uint32        off_out = 0u;
-    unsigned long long t64 = 0ull;
-    uint32        done = 0u;
-    int32         me = (int32)arkrtos_current_task_id;
-    int32         rc = 0;
+    uint8  kbuf[LX_IO_CHUNK];
+    uint8  in_kind  = fin->kind;
+    uint8  out_kind = fout->kind;
+    int32  in_pi    = (int32)fin->pipe;
+    int32  out_pi   = (int32)fout->pipe;
+    uint32 off_in   = 0u;
+    uint32 off_out  = 0u;
+    uint32 done = 0u;
+    int32  me = (int32)arkrtos_current_task_id;
+    int32  rc = 0;
 
-    if((flags & ~(LX_SPLICE_F_MOVE | LX_SPLICE_F_NONBLOCK |
-                  LX_SPLICE_F_MORE | LX_SPLICE_F_GIFT)) != 0u)
-    {
-        return -LX_EINVAL;
-    }
-    in_idx = lx_fd_find(in_fd);
-    if(in_idx < 0) { return -LX_EBADF; }
-    out_idx = lx_fd_find(out_fd);
-    if(out_idx < 0) { return -LX_EBADF; }
-
-    in_kind  = s_fd[in_idx].kind;
-    out_kind = s_fd[out_idx].kind;
-    /* T33：socketpair 当入端。只接 SOCK_STREAM → 管道写端（Linux 只有
-     * unix_stream_ops 有 .splice_read；DGRAM/SEQPACKET 同样 -EINVAL）。
-     * off_in 非 NULL：先读 8 字节（坏指针 -EFAULT），非 0 → -ESPIPE，
-     * 0 则继续且不回写；出端管道带偏移仍是 T8 的 -EINVAL 口径。 */
-    if(in_kind == LX_FD_SOCKPAIR)
-    {
-        uint8 sp = s_fd[in_idx].pipe;
-
-        if((out_kind != LX_FD_PIPE_W) || (sp >= LX_SP_MAX) ||
-           (s_sp[sp].used == 0u) || (s_sp[sp].stype != (uint8)LX_SOCK_STREAM))
-        {
-            return -LX_EINVAL;
-        }
-        if(uin_off != 0ul)
-        {
-            if(arkrtos_copy_from_user(&t64, (const void *)uin_off, 8u) != 0)
-            {
-                return -LX_EFAULT;
-            }
-            if(t64 != 0ull) { return -LX_ESPIPE; }
-        }
-        if(uout_off != 0ul) { return -LX_EINVAL; }
-        return lx_splice_sp_to_pipe(p_ctx, in_idx, out_idx, len, flags);
-    }
-    /* Linux 第一条：至少一端是管道 */
-    if((in_kind != LX_FD_PIPE_R) && (out_kind != LX_FD_PIPE_W))
-    {
-        return -LX_EINVAL;
-    }
-    if((in_kind != LX_FD_PIPE_R) && (in_kind != LX_FD_FILE) &&
-       (in_kind != LX_FD_MEMFD))
-    {
-        return -LX_EINVAL;
-    }
-    if((out_kind != LX_FD_PIPE_W) && (out_kind != LX_FD_MEMFD) &&
-       (out_kind != LX_FD_FILE))
-    {
-        return -LX_EINVAL;
-    }
-    if((in_kind == LX_FD_PIPE_R) && (uin_off != 0ul))
-    {
-        return -LX_EINVAL;
-    }
-    if((out_kind == LX_FD_PIPE_W) && (uout_off != 0ul))
-    {
-        return -LX_EINVAL;
-    }
-    if(out_kind == LX_FD_FILE)
-    {
-        return -LX_EROFS;
-    }
-    in_pi  = (int32)s_fd[in_idx].pipe;
-    out_pi = (int32)s_fd[out_idx].pipe;
-
-    if(uin_off != 0ul)
-    {
-        if(arkrtos_copy_from_user(&t64, (const void *)uin_off, 8u) != 0)
-        {
-            return -LX_EFAULT;
-        }
-        off_in = (uint32)t64;
-    }
-    else if(in_kind != LX_FD_PIPE_R)
-    {
-        off_in = lx_ofd_f(&s_fd[in_idx])->off;
-    }
-    if(uout_off != 0ul)
-    {
-        if(arkrtos_copy_from_user(&t64, (const void *)uout_off, 8u) != 0)
-        {
-            return -LX_EFAULT;
-        }
-        off_out = (uint32)t64;
-    }
-    else if(out_kind == LX_FD_MEMFD)
-    {
-        off_out = lx_ofd_f(&s_fd[out_idx])->off;
-    }
     if(len == 0u)
     {
         return 0;
     }
-    if(out_kind == LX_FD_MEMFD)
+    if(has_in_off != 0u)
     {
-        rc = lx_memfd_seal_check_write((uint8)out_pi, off_out, len);
-        if(rc < 0)
-        {
-            return rc;
-        }
+        off_in = (uint32)(*p_off_in);
+    }
+    else if(in_kind != LX_FD_PIPE_R)
+    {
+        off_in = lx_ofd_f(fin)->off;
+    }
+    if(has_out_off != 0u)
+    {
+        off_out = (uint32)(*p_off_out);
+    }
+    else if(out_kind == LX_FD_MEMFD)
+    {
+        off_out = lx_ofd_f(fout)->off;
     }
 
     for(;;)
@@ -31586,7 +31684,7 @@ static int32 lx_splice(void *p_ctx)
         }
         else /* LX_FD_FILE */
         {
-            if(arkrtos_vfs_read_at(s_fd[in_idx].path, kbuf, want, off_in, &got) < 0)
+            if(arkrtos_vfs_read_at(fin->path, kbuf, want, off_in, &got) < 0)
             {
                 if(done > 0u) { break; }
                 rc = -LX_EIO;
@@ -31637,41 +31735,30 @@ static int32 lx_splice(void *p_ctx)
         {
             lx_pipe_wake(in_pi, 1u);        /* 腾出空间：叫醒等着的写端 */
         }
-        else if(uin_off != 0ul)
+        else if(has_in_off != 0u)
         {
-            t64 = (unsigned long long)off_in;
-            if(arkrtos_copy_to_user((void *)uin_off, &t64, 8u) != 0)
-            {
-                rc = -LX_EFAULT;
-                goto out;
-            }
+            *p_off_in = (lx_u64)off_in;
         }
         else
         {
-            lx_ofd_f(&s_fd[in_idx])->off = off_in;
+            lx_ofd_f(fin)->off = off_in;
         }
         if(out_kind == LX_FD_MEMFD)
         {
-            if(uout_off != 0ul)
+            if(has_out_off != 0u)
             {
-                t64 = (unsigned long long)off_out;
-                if(arkrtos_copy_to_user((void *)uout_off, &t64, 8u) != 0)
-                {
-                    rc = -LX_EFAULT;
-                    goto out;
-                }
+                *p_off_out = (lx_u64)off_out;
             }
             else
             {
-                lx_ofd_f(&s_fd[out_idx])->off = off_out;
+                lx_ofd_f(fout)->off = off_out;
             }
         }
-        rc = (int32)done;
-        goto out;
+        return (int32)done;
     }
 
     /* 一字节都没搬动：判 EAGAIN / EOF / 信号 / 挂起 */
-    if((flags & LX_SPLICE_F_NONBLOCK) != 0u)
+    if((nb_only == 0u) && ((flags & LX_SPLICE_F_NONBLOCK) != 0u))
     {
         rc = -LX_EAGAIN;
         goto out;
@@ -31683,6 +31770,11 @@ static int32 lx_splice(void *p_ctx)
             rc = 0;                         /* 源 EOF */
             goto out;
         }
+        if(nb_only != 0u)
+        {
+            rc = -LX_EAGAIN;                /* io_uring 内联：不挂起 */
+            goto out;
+        }
         if(lx_sig_pending_unblocked() != 0u)
         {
             rc = -LX_EINTR;
@@ -31691,20 +31783,25 @@ static int32 lx_splice(void *p_ctx)
         rc = lx_pipe_sleep(p_ctx, me, in_pi, 0u, 0u);
         goto out;
     }
-    if(in_kind != LX_FD_PIPE_R)
+    if(in_kind == LX_FD_MEMFD)
     {
-        if(off_in >= s_memfd[in_pi].size && in_kind == LX_FD_MEMFD)
+        if(off_in >= s_memfd[in_pi].size)
         {
             rc = 0;                         /* 源到尾 */
             goto out;
         }
-        if(in_kind == LX_FD_FILE)
-        {
-            rc = 0;                         /* 无更多数据（vfs 短读） */
-            goto out;
-        }
+    }
+    else /* LX_FD_FILE */
+    {
+        rc = 0;                             /* 无更多数据（vfs 短读） */
+        goto out;
     }
     /* 走到这里：源有数据但目标管道满 */
+    if(nb_only != 0u)
+    {
+        rc = -LX_EAGAIN;
+        goto out;
+    }
     if(lx_sig_pending_unblocked() != 0u)
     {
         rc = -LX_EINTR;
@@ -31717,24 +31814,31 @@ out:
     return rc;
 }
 
-/* tee(77)：把源管道里的数据复制到目标管道，**不消费源**。 */
-static int32 lx_tee(void *p_ctx)
+/* splice(76)。签名：fd_in, off_in, fd_out, off_out, len, flags（6 参）。 */
+static int32 lx_splice(void *p_ctx)
 {
-    int32   in_fd  = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
-    int32   out_fd = (int32)ARKRTOS_SVC_ARG(p_ctx, 1u);
-    uint32  len    = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
-    uint32  flags  = (uint32)ARKRTOS_SVC_ARG(p_ctx, 3u);
-    int32   in_idx;
-    int32   out_idx;
-    int32   in_pi;
-    int32   out_pi;
-    uint32  space;
-    uint32  n;
-    uint16  tail;
-    uint32  k;
-    int32   me = (int32)arkrtos_current_task_id;
+    int32         in_fd   = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    unsigned long uin_off = ARKRTOS_SVC_ARG(p_ctx, 1u);
+    int32         out_fd  = (int32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    unsigned long uout_off = ARKRTOS_SVC_ARG(p_ctx, 3u);
+    uint32        len     = (uint32)ARKRTOS_SVC_ARG(p_ctx, 4u);
+    uint32        flags   = (uint32)ARKRTOS_SVC_ARG(p_ctx, 5u);
+    int32         in_idx;
+    int32         out_idx;
+    const lx_fd_t *fin;
+    const lx_fd_t *fout;
+    uint8         in_kind;
+    uint8         out_kind;
+    uint32        off_out = 0u;
+    unsigned long long t64 = 0ull;
+    lx_u64        v_in  = 0ull;
+    lx_u64        v_out = 0ull;
+    uint8         has_in_off  = 0u;
+    uint8         has_out_off = 0u;
+    int32         rc = 0;
 
-    if((flags & ~LX_SPLICE_F_NONBLOCK) != 0u)
+    if((flags & ~(LX_SPLICE_F_MOVE | LX_SPLICE_F_NONBLOCK |
+                  LX_SPLICE_F_MORE | LX_SPLICE_F_GIFT)) != 0u)
     {
         return -LX_EINVAL;
     }
@@ -31742,13 +31846,133 @@ static int32 lx_tee(void *p_ctx)
     if(in_idx < 0) { return -LX_EBADF; }
     out_idx = lx_fd_find(out_fd);
     if(out_idx < 0) { return -LX_EBADF; }
-    if((s_fd[in_idx].kind != LX_FD_PIPE_R) ||
-       (s_fd[out_idx].kind != LX_FD_PIPE_W))
+    fin  = &s_fd[in_idx];
+    fout = &s_fd[out_idx];
+    in_kind  = fin->kind;
+    out_kind = fout->kind;
+    /* T33：socketpair 当入端。只接 SOCK_STREAM → 管道写端（Linux 只有
+     * unix_stream_ops 有 .splice_read；DGRAM/SEQPACKET 同样 -EINVAL）。
+     * off_in 非 NULL：先读 8 字节（坏指针 -EFAULT），非 0 → -ESPIPE，
+     * 0 则继续且不回写；出端管道带偏移仍是 T8 的 -EINVAL 口径。 */
+    if(in_kind == LX_FD_SOCKPAIR)
+    {
+        uint8 sp = fin->pipe;
+
+        if((out_kind != LX_FD_PIPE_W) || (sp >= LX_SP_MAX) ||
+           (s_sp[sp].used == 0u) || (s_sp[sp].stype != (uint8)LX_SOCK_STREAM))
+        {
+            return -LX_EINVAL;
+        }
+        if(uin_off != 0ul)
+        {
+            if(arkrtos_copy_from_user(&t64, (const void *)uin_off, 8u) != 0)
+            {
+                return -LX_EFAULT;
+            }
+            if(t64 != 0ull) { return -LX_ESPIPE; }
+        }
+        if(uout_off != 0ul) { return -LX_EINVAL; }
+        return lx_splice_sp_to_pipe(p_ctx, fin, fout, len, flags, 0u);
+    }
+    /* Linux 第一条：至少一端是管道 */
+    if((in_kind != LX_FD_PIPE_R) && (out_kind != LX_FD_PIPE_W))
     {
         return -LX_EINVAL;
     }
-    in_pi  = (int32)s_fd[in_idx].pipe;
-    out_pi = (int32)s_fd[out_idx].pipe;
+    if((in_kind != LX_FD_PIPE_R) && (in_kind != LX_FD_FILE) &&
+       (in_kind != LX_FD_MEMFD))
+    {
+        return -LX_EINVAL;
+    }
+    if((out_kind != LX_FD_PIPE_W) && (out_kind != LX_FD_MEMFD) &&
+       (out_kind != LX_FD_FILE))
+    {
+        return -LX_EINVAL;
+    }
+    if((in_kind == LX_FD_PIPE_R) && (uin_off != 0ul))
+    {
+        return -LX_EINVAL;
+    }
+    if((out_kind == LX_FD_PIPE_W) && (uout_off != 0ul))
+    {
+        return -LX_EINVAL;
+    }
+    if(out_kind == LX_FD_FILE)
+    {
+        return -LX_EROFS;
+    }
+    if(uin_off != 0ul)
+    {
+        if(arkrtos_copy_from_user(&t64, (const void *)uin_off, 8u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        v_in = (lx_u64)t64;
+        has_in_off = 1u;
+    }
+    if(uout_off != 0ul)
+    {
+        if(arkrtos_copy_from_user(&t64, (const void *)uout_off, 8u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        v_out = (lx_u64)t64;
+        has_out_off = 1u;
+    }
+    if(len == 0u)
+    {
+        return 0;
+    }
+    if(out_kind == LX_FD_MEMFD)
+    {
+        off_out = (has_out_off != 0u) ? (uint32)v_out :
+                  lx_ofd_f(fout)->off;
+        rc = lx_memfd_seal_check_write(fout->pipe, off_out, len);
+        if(rc < 0)
+        {
+            return rc;
+        }
+    }
+
+    rc = lx_splice_core(p_ctx, fin, fout, len, flags, 0u,
+                        has_in_off, &v_in, has_out_off, &v_out);
+    if(rc > 0)
+    {
+        if((has_in_off != 0u) && (in_kind != LX_FD_PIPE_R))
+        {
+            t64 = (unsigned long long)v_in;
+            if(arkrtos_copy_to_user((void *)uin_off, &t64, 8u) != 0)
+            {
+                return -LX_EFAULT;
+            }
+        }
+        if((has_out_off != 0u) && (out_kind == LX_FD_MEMFD))
+        {
+            t64 = (unsigned long long)v_out;
+            if(arkrtos_copy_to_user((void *)uout_off, &t64, 8u) != 0)
+            {
+                return -LX_EFAULT;
+            }
+        }
+    }
+    return rc;
+}
+
+/* T58：tee 数据核心（syscall 与 io_uring 共用快照入口）。把源管道里的
+ * 数据复制到目标管道，**不消费源**；nb_only=1 时遇阻塞回 -EAGAIN（源 EOF
+ * 仍回 0，排在 -EAGAIN 之前）。 */
+static int32 lx_tee_core(void *p_ctx, const lx_fd_t *fin,
+                         const lx_fd_t *fout, uint32 len, uint32 flags,
+                         uint8 nb_only)
+{
+    int32   in_pi  = (int32)fin->pipe;
+    int32   out_pi = (int32)fout->pipe;
+    uint32  space;
+    uint32  n;
+    uint16  tail;
+    uint32  k;
+    int32   me = (int32)arkrtos_current_task_id;
+
     if(len == 0u)
     {
         return 0;
@@ -31765,13 +31989,17 @@ static int32 lx_tee(void *p_ctx)
     if(n == 0u)
     {
         /* 没有可复制的（源空或目标满）：按 Linux 挂起或 EAGAIN */
-        if((flags & LX_SPLICE_F_NONBLOCK) != 0u)
+        if((nb_only == 0u) && ((flags & LX_SPLICE_F_NONBLOCK) != 0u))
         {
             return -LX_EAGAIN;
         }
         if(s_pipe[in_pi].writers == 0u)
         {
             return 0;                       /* 源 EOF */
+        }
+        if(nb_only != 0u)
+        {
+            return -LX_EAGAIN;              /* io_uring 内联：不挂起 */
         }
         if(lx_sig_pending_unblocked() != 0u)
         {
@@ -31794,6 +32022,32 @@ static int32 lx_tee(void *p_ctx)
     }
     lx_pipe_wake(out_pi, 0u);
     return (int32)n;
+}
+
+/* tee(77)：把源管道里的数据复制到目标管道，**不消费源**。 */
+static int32 lx_tee(void *p_ctx)
+{
+    int32   in_fd  = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    int32   out_fd = (int32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    uint32  len    = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    uint32  flags  = (uint32)ARKRTOS_SVC_ARG(p_ctx, 3u);
+    int32   in_idx;
+    int32   out_idx;
+
+    if((flags & ~LX_SPLICE_F_NONBLOCK) != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    in_idx = lx_fd_find(in_fd);
+    if(in_idx < 0) { return -LX_EBADF; }
+    out_idx = lx_fd_find(out_fd);
+    if(out_idx < 0) { return -LX_EBADF; }
+    if((s_fd[in_idx].kind != LX_FD_PIPE_R) ||
+       (s_fd[out_idx].kind != LX_FD_PIPE_W))
+    {
+        return -LX_EINVAL;
+    }
+    return lx_tee_core(p_ctx, &s_fd[in_idx], &s_fd[out_idx], len, flags, 0u);
 }
 
 /* vmsplice(75)：把用户 iovec 里的数据写进管道。SPLICE_F_GIFT 是优化提示
