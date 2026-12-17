@@ -2660,6 +2660,8 @@ static lx_xattr_t s_xattr[LX_XATTR_MAX];
 #define LX_URING_CANCEL_OP          (0x20u) /* T68：按 opcode（len@24 低 8 位）匹配 */
 #define LX_URING_OP_BIND            (56u)   /* T69：bind(2) 受限实现（SOCKET 档） */
 #define LX_URING_OP_LISTEN          (57u)   /* T69：listen(2) 受限实现（SOCKET 档） */
+#define LX_URING_OP_MSG_RING        (40u)   /* T70：跨环消息投递（八档全编入） */
+#define LX_URING_OP_URING_CMD       (46u)   /* T70：设备命令通道（八档全编入，本层一律 -EOPNOTSUPP） */
 #define LX_URING_CANCEL_MASK        (0x3Fu) /* T68：合法 cancel_flags 掩码 */
 #define LX_URING_XCQE_MAX           (32u)   /* T68：每环多条追加取消 CQE 上限（16+16） */
 
@@ -2733,6 +2735,10 @@ typedef struct
     lx_uring_timeout_t tmo[LX_URING_TIMEOUT_MAX]; /* T67：pending timeout 表 */
     lx_uring_xcqe_t xcqe[LX_URING_XCQE_MAX];    /* T68：多条追加取消 CQE */
     uint8  xcqe_n;          /* T68：本次 xcqe[] 有效条数 */
+    uint8  msg_post_n;      /* T70：本次 SQE 要向目标环投递的 CQE 条数（0 或 1） */
+    uint8  msg_post_oi;     /* T70：目标环下标（自环时等于源环 oi） */
+    lx_u64 msg_post_ud;     /* T70：目标 CQE user_data = sqe off@8 */
+    int32  msg_post_res;    /* T70：目标 CQE res = (int32)sqe len@24 */
 } lx_uring_t;
 
 static lx_uring_t s_uring[LX_URING_MAX];
@@ -26593,6 +26599,10 @@ static void lx_uring_clear_tables(int32 oi)
     s_uring[oi].cq_extra_ud = 0ull;
     s_uring[oi].cq_extra_flags = 0u;
     s_uring[oi].xcqe_n = 0u;
+    s_uring[oi].msg_post_n = 0u;
+    s_uring[oi].msg_post_oi = 0u;
+    s_uring[oi].msg_post_ud = 0ull;
+    s_uring[oi].msg_post_res = 0;
     for(i = 0u; i < LX_URING_XCQE_MAX; i++)
     {
         s_uring[oi].xcqe[i].user_data = 0ull;
@@ -27018,7 +27028,7 @@ static int32 lx_xattr_get_size0(const char *path, const char *name)
     return (int32)p_a->vlen;
 }
 
-/* probe：已实现的 opcode 位（T69 起 SOCKET 档加 56/57：都无 34 位、仅 SELECT 37 位、仅 SOCKET 45 位、SELECT+SOCKET 48 位；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1，无 SELECT 档 epoll/poll 不编，29/6/7 位为 0）。 */
+/* probe：已实现的 opcode 位（T70 起八档加 40/46：都无 36 位、仅 SELECT 39 位、仅 SOCKET 47 位、SELECT+SOCKET 50 位；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1，无 SELECT 档 epoll/poll 不编，29/6/7 位为 0）。 */
 static uint8 lx_uring_op_supported(uint32 op)
 {
     switch(op)
@@ -27060,6 +27070,8 @@ static uint8 lx_uring_op_supported(uint32 op)
     case LX_URING_OP_TIMEOUT:       /* T67：io_uring 超时（八档全编入） */
     case LX_URING_OP_TIMEOUT_REMOVE: /* T67：取消 pending 超时（八档全编入） */
     case LX_URING_OP_ASYNC_CANCEL:  /* T68：io_uring 异步取消（八档全编入） */
+    case LX_URING_OP_MSG_RING:      /* T70：跨环消息投递（八档全编入） */
+    case LX_URING_OP_URING_CMD:     /* T70：设备命令通道（八档全编入） */
     case LX_URING_OP_SPLICE:
     case LX_URING_OP_TEE:
     case LX_URING_OP_SHUTDOWN:
@@ -27241,7 +27253,9 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
             (opcode != LX_URING_OP_TIMEOUT_REMOVE) &&
             (opcode != LX_URING_OP_ASYNC_CANCEL) &&
             (opcode != LX_URING_OP_BIND) &&
-            (opcode != LX_URING_OP_LISTEN)))
+            (opcode != LX_URING_OP_LISTEN) &&
+            (opcode != LX_URING_OP_MSG_RING) &&
+            (opcode != LX_URING_OP_URING_CMD)))
         {
             return -LX_EINVAL;      /* unknown SQE flag */
         }
@@ -28268,6 +28282,75 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
         }
     }
 #endif
+    /* T70：io_uring MSG_RING(40) —— 跨环消息（八档全编入）：fd@4=目标环 fd、
+     * off@8=目标 CQE user_data（u64）、len@24=目标 CQE res（int32 截断）、
+     * user_data@32=源 CQE user_data、rw_flags@28=msg_flags（只做数据路径 0；
+     * 2 SEND_FD → -EOPNOTSUPP；其余 → -EINVAL）。判序按 WSL 6.18 实测：
+     * ioprio/personality（-EINVAL）→ fd（-EBADF）→ msg_flags → addr/
+     * buf_index/file_index（-EINVAL）→ 目标非环（-EBADFD）→ 目标 cq_va 未
+     * mmap（-EFAULT）。目标 CQE 的写出在 io_uring_enter 主 CQE 之前处理
+     * （自环用本地 tail 先写目标后写主 CQE；跨环直接写目标环 CQ）。 */
+    case LX_URING_OP_MSG_RING:
+    {
+        uint32 pers = (uint32)sqe[42] | (((uint32)sqe[43]) << 8);
+        int32  toi;
+
+        if((ioprio != 0u) || (pers != 0u))
+        {
+            return -LX_EINVAL;
+        }
+        f = lx_uring_pick_file(oi, is_fixed, fd);
+        if(f == 0)
+        {
+            return -LX_EBADF;
+        }
+        if(f28 == 2u)
+        {
+            return -LX_EOPNOTSUPP;  /* SEND_FD 本层不做文件投递（T70 边界 2） */
+        }
+        if(f28 != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if((addr != 0ull) || (bindex != 0u) || (sin != 0))
+        {
+            return -LX_EINVAL;
+        }
+        if(f->kind != LX_FD_URING)
+        {
+            return -LX_EBADFD;
+        }
+        toi = (int32)f->pipe;
+        if((toi < 0) || (toi >= (int32)LX_URING_MAX) ||
+           (s_uring[toi].used == 0u) || (s_uring[toi].cq_va == 0ul))
+        {
+            return -LX_EFAULT;
+        }
+        s_uring[oi].msg_post_n = 1u;
+        s_uring[oi].msg_post_oi = (uint8)toi;
+        s_uring[oi].msg_post_ud = off;
+        s_uring[oi].msg_post_res = (int32)len;
+        return 0;
+    }
+    /* T70：io_uring URING_CMD(46) —— 设备命令通道（八档全编入）：本层没有任何
+     * 文件类型实现 uring_cmd，做 prep 判序与文件解析后一律 -EOPNOTSUPP。
+     * ioprio/personality 非 0 → -EINVAL（先于 fd，WSL 实测）；fd 解析失败
+     * -EBADF；off(cmd_op)/addr/len/buf_index/file_index/rw_flags 忽略。 */
+    case LX_URING_OP_URING_CMD:
+    {
+        uint32 pers = (uint32)sqe[42] | (((uint32)sqe[43]) << 8);
+
+        if((ioprio != 0u) || (pers != 0u))
+        {
+            return -LX_EINVAL;
+        }
+        f = lx_uring_pick_file(oi, is_fixed, fd);
+        if(f == 0)
+        {
+            return -LX_EBADF;
+        }
+        return -LX_EOPNOTSUPP;
+    }
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     /* T64：io_uring ACCEPT(13) —— fd@4=监听 fd、addr@16=sockaddr*、off@8=addrlen
      * 指针、len@24 必须 0、rw_flags@28=accept_flags（仅 SOCK_NONBLOCK|CLOEXEC
@@ -29463,6 +29546,66 @@ static void lx_uring_notify(int32 oi)
 #endif
 }
 
+/* T70：MSG_RING 目标 CQE 投递 —— 自环走调用方本地 cq_tail_local（先写目标
+ * CQE、后写源主 CQE，对齐 WSL 6.18 实测顺序）；跨环直接读目标环头尾向目标
+ * cq_va 写 CQE、更新 tail 并 notify；目标 CQ 满时只对目标 cq_va+16 计
+ * overflow 并丢弃该目标 CQE（本层无 overflow 队列，T70 边界 4）。 */
+static uint32 lx_uring_msg_post(int32 oi, uint32 cq_head, uint32 cq_tail_local)
+{
+    uint8  cqe[16u];
+    int32  toi;
+
+    if(s_uring[oi].msg_post_n == 0u)
+    {
+        return cq_tail_local;
+    }
+    s_uring[oi].msg_post_n = 0u;
+    toi = (int32)s_uring[oi].msg_post_oi;
+    lx_uring_le64_put(cqe, s_uring[oi].msg_post_ud);
+    lx_uring_le32_put(cqe + 8u, (uint32)s_uring[oi].msg_post_res);
+    lx_uring_le32_put(cqe + 12u, 0u);
+    if(toi == oi)
+    {
+        if((cq_tail_local - cq_head) >= s_uring[oi].cq_entries)
+        {
+            uint32 ovf = 0u;
+
+            (void)lx_uring_get32(s_uring[oi].cq_va + 16u, &ovf);
+            (void)lx_uring_put32(s_uring[oi].cq_va + 16u, ovf + 1u);
+            return cq_tail_local;
+        }
+        (void)arkrtos_copy_to_user(
+                (void *)(unsigned long)(s_uring[oi].cq_va + 64u +
+                    ((cq_tail_local & s_uring[oi].cq_mask) * 16ul)),
+                cqe, 16u);
+        cq_tail_local++;
+        lx_uring_notify(oi);
+        return cq_tail_local;
+    }
+    {
+        uint32 th = 0u;
+        uint32 tt = 0u;
+
+        (void)lx_uring_get32(s_uring[toi].cq_va + 0u, &th);
+        (void)lx_uring_get32(s_uring[toi].cq_va + 4u, &tt);
+        if((tt - th) >= s_uring[toi].cq_entries)
+        {
+            uint32 ovf = 0u;
+
+            (void)lx_uring_get32(s_uring[toi].cq_va + 16u, &ovf);
+            (void)lx_uring_put32(s_uring[toi].cq_va + 16u, ovf + 1u);
+            return cq_tail_local;
+        }
+        (void)arkrtos_copy_to_user(
+                (void *)(unsigned long)(s_uring[toi].cq_va + 64u +
+                    ((tt & s_uring[toi].cq_mask) * 16ul)),
+                cqe, 16u);
+        (void)lx_uring_put32(s_uring[toi].cq_va + 4u, tt + 1u);
+        lx_uring_notify(toi);
+    }
+    return cq_tail_local;
+}
+
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
 /* T66：扫描 pending poll 表 —— 对每个条目按 lx_poll_revents（ppoll 同口径）
  * 求值：已就绪的非 MULTI 条目写一条 CQE（res=revents、flags=0）并移除；
@@ -30139,6 +30282,7 @@ static int32 lx_uring_enter(void *p_ctx)
             s_uring[oi].cq_extra_ud = 0ull;
             s_uring[oi].cq_extra_flags = 0u;
             s_uring[oi].xcqe_n = 0u;
+            s_uring[oi].msg_post_n = 0u;
             if((s_uring[oi].setup_flags & LX_URING_SETUP_NO_SQARRAY) != 0u)
             {
                 /* T53：NO_SQARRAY 下 SQE 直接按 pos & sq_mask 索引，不读 array */
@@ -30186,6 +30330,7 @@ static int32 lx_uring_enter(void *p_ctx)
                     return LX_RET_RETRY;
                 }
             }
+            cq_tail_local = lx_uring_msg_post(oi, cq_head, cq_tail_local);
             if((cq_tail_local - cq_head) >= s_uring[oi].cq_entries)
             {
                 uint32 ovf = 0u;
