@@ -27977,8 +27977,8 @@ static void t_t52(t_ctx *c)
 #endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (22u * 8u) + 2u], 1u,
          "T52: probe op22(READ) supported=1");
-    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (62u * 8u) + 2u], 0u,
-         "T52: probe op62 supported=0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (58u * 8u) + 2u], 0u,
+         "T52: probe op58 supported=0");
     t52_reg_ck(c, fd, 8u, u_ptr((uint32)U_SIZE - 24u), 4u, -T_EFAULT,
                "T52: REGISTER_PROBE 回写越窗 -> -EFAULT");
 
@@ -27992,7 +27992,7 @@ static void t_t52(t_ctx *c)
                                    0x602ull, 0u, 1u, 0u),
          0u, "T52: NOP + IOSQE_FIXED_FILE 任意 fd -> 0");
     ck_u((unsigned long)t52_one_ex(c, fd, sq_va, cq_va, sqe_va,
-                                   62u, 0, 0ull, 0ull, 0u,
+                                   58u, 0, 0ull, 0ull, 0u,
                                    0x603ull, 0u, 1u, 0u),
          (unsigned long)(-T_EINVAL),
          "T52: 未支持 opcode + fixed flag -> -EINVAL");
@@ -29116,7 +29116,8 @@ static void t_t54(t_ctx *c)
            (i == 35u) || (i == 36u) || (i == 37u) || (i == 38u) ||
            (i == 39u) || (i == 41u) || (i == 42u) || (i == 43u) ||
            (i == 11u) || (i == 12u) || (i == 14u) || (i == 44u) ||
-           (i == 54u) || (i == 55u) || (i == 40u) || (i == 46u)
+           (i == 54u) || (i == 55u) || (i == 40u) || (i == 46u) ||
+           (i == 60u) || (i == 61u) || (i == 62u)
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
            || (i == 29u) || (i == 6u) || (i == 7u)
 #endif
@@ -29128,7 +29129,7 @@ static void t_t54(t_ctx *c)
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T54 E: probe 支持位 T70 起 SELECT&&SOCKET 档 50 个 / 仅 SOCKET 档 47 个 / 仅 SELECT 档 39 个 / 都无 36 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0；T70 起 op40/op46 八档全 1）");
+             (unsigned long)keep, "T54 E: probe 支持位 T71 起 SELECT&&SOCKET 档 53 个 / 仅 SOCKET 档 50 个 / 仅 SELECT 档 42 个 / 都无 39 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0；T70 起 op40/op46 八档全 1；T71 起 op60/op61/op62 八档全 1）");
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
@@ -29198,6 +29199,12 @@ static void t_t54(t_ctx *c)
          "T54 E: probe op40(MSG_RING) T70 起为 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (46u * 8u) + 2u], 1u,
          "T54 E: probe op46(URING_CMD) T70 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (60u * 8u) + 2u], 1u,
+         "T54 E: probe op60(READV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (61u * 8u) + 2u], 1u,
+         "T54 E: probe op61(WRITEV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (62u * 8u) + 2u], 1u,
+         "T54 E: probe op62(PIPE) T71 起为 1");
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 1u,
          "T54 E: probe op56(BIND) T69 起为 1");
@@ -29946,7 +29953,8 @@ static void t_t55(t_ctx *c)
            (i == 35u) || (i == 36u) || (i == 37u) || (i == 38u) ||
            (i == 39u) || (i == 41u) || (i == 42u) || (i == 43u) ||
            (i == 11u) || (i == 12u) || (i == 14u) || (i == 44u) ||
-           (i == 54u) || (i == 55u) || (i == 40u) || (i == 46u)
+           (i == 54u) || (i == 55u) || (i == 40u) || (i == 46u) ||
+           (i == 60u) || (i == 61u) || (i == 62u)
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
            || (i == 29u) || (i == 6u) || (i == 7u)
 #endif
@@ -29958,7 +29966,7 @@ static void t_t55(t_ctx *c)
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T55 H: probe 支持位 T70 起 SELECT&&SOCKET 档 50 个 / 仅 SOCKET 档 47 个 / 仅 SELECT 档 39 个 / 都无 36 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0；T70 起 op40/op46 八档全 1）");
+             (unsigned long)keep, "T55 H: probe 支持位 T71 起 SELECT&&SOCKET 档 53 个 / 仅 SOCKET 档 50 个 / 仅 SELECT 档 42 个 / 都无 39 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0；T70 起 op40/op46 八档全 1；T71 起 op60/op61/op62 八档全 1）");
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
@@ -30028,6 +30036,12 @@ static void t_t55(t_ctx *c)
          "T55 H: probe op40(MSG_RING) T70 起为 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (46u * 8u) + 2u], 1u,
          "T55 H: probe op46(URING_CMD) T70 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (60u * 8u) + 2u], 1u,
+         "T55 H: probe op60(READV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (61u * 8u) + 2u], 1u,
+         "T55 H: probe op61(WRITEV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (62u * 8u) + 2u], 1u,
+         "T55 H: probe op62(PIPE) T71 起为 1");
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 1u,
          "T55 H: probe op56(BIND) T69 起为 1");
@@ -30525,6 +30539,12 @@ static void t_t56(t_ctx *c)
          "T56 G: probe op40(MSG_RING) T70 起为 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (46u * 8u) + 2u], 1u,
          "T56 G: probe op46(URING_CMD) T70 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (60u * 8u) + 2u], 1u,
+         "T56 G: probe op60(READV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (61u * 8u) + 2u], 1u,
+         "T56 G: probe op61(WRITEV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (62u * 8u) + 2u], 1u,
+         "T56 G: probe op62(PIPE) T71 起为 1");
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 1u,
          "T56 G: probe op56(BIND) T69 起为 1");
@@ -30894,7 +30914,8 @@ static void t_t57(t_ctx *c)
            (i == 35u) || (i == 36u) || (i == 37u) || (i == 38u) ||
            (i == 39u) || (i == 41u) || (i == 42u) || (i == 43u) ||
            (i == 11u) || (i == 12u) || (i == 14u) || (i == 44u) ||
-           (i == 54u) || (i == 55u) || (i == 40u) || (i == 46u)
+           (i == 54u) || (i == 55u) || (i == 40u) || (i == 46u) ||
+           (i == 60u) || (i == 61u) || (i == 62u)
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
            || (i == 29u) || (i == 6u) || (i == 7u)
 #endif
@@ -30906,7 +30927,7 @@ static void t_t57(t_ctx *c)
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T57 H: probe 支持位 T70 起 SELECT&&SOCKET 档 50 个 / 仅 SOCKET 档 47 个 / 仅 SELECT 档 39 个 / 都无 36 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0；T70 起 op40/op46 八档全 1）");
+             (unsigned long)keep, "T57 H: probe 支持位 T71 起 SELECT&&SOCKET 档 53 个 / 仅 SOCKET 档 50 个 / 仅 SELECT 档 42 个 / 都无 39 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0；T70 起 op40/op46 八档全 1；T71 起 op60/op61/op62 八档全 1）");
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
@@ -30976,6 +30997,12 @@ static void t_t57(t_ctx *c)
          "T57 H: probe op40(MSG_RING) T70 起为 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (46u * 8u) + 2u], 1u,
          "T57 H: probe op46(URING_CMD) T70 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (60u * 8u) + 2u], 1u,
+         "T57 H: probe op60(READV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (61u * 8u) + 2u], 1u,
+         "T57 H: probe op61(WRITEV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (62u * 8u) + 2u], 1u,
+         "T57 H: probe op62(PIPE) T71 起为 1");
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 1u,
          "T57 H: probe op56(BIND) T69 起为 1");
@@ -31651,7 +31678,8 @@ static void t_t58(t_ctx *c)
            (i == 35u) || (i == 36u) || (i == 37u) || (i == 38u) ||
            (i == 39u) || (i == 41u) || (i == 42u) || (i == 43u) ||
            (i == 11u) || (i == 12u) || (i == 14u) || (i == 44u) ||
-           (i == 54u) || (i == 55u) || (i == 40u) || (i == 46u)
+           (i == 54u) || (i == 55u) || (i == 40u) || (i == 46u) ||
+           (i == 60u) || (i == 61u) || (i == 62u)
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
            || (i == 29u) || (i == 6u) || (i == 7u)
 #endif
@@ -31663,7 +31691,7 @@ static void t_t58(t_ctx *c)
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T58 J: probe 支持位 T70 起 SELECT&&SOCKET 档 50 个 / 仅 SOCKET 档 47 个 / 仅 SELECT 档 39 个 / 都无 36 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0；T70 起 op40/op46 八档全 1）");
+             (unsigned long)keep, "T58 J: probe 支持位 T71 起 SELECT&&SOCKET 档 53 个 / 仅 SOCKET 档 50 个 / 仅 SELECT 档 42 个 / 都无 39 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0；T70 起 op40/op46 八档全 1；T71 起 op60/op61/op62 八档全 1）");
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
@@ -31733,6 +31761,12 @@ static void t_t58(t_ctx *c)
          "T58 J: probe op40(MSG_RING) T70 起为 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (46u * 8u) + 2u], 1u,
          "T58 J: probe op46(URING_CMD) T70 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (60u * 8u) + 2u], 1u,
+         "T58 J: probe op60(READV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (61u * 8u) + 2u], 1u,
+         "T58 J: probe op61(WRITEV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (62u * 8u) + 2u], 1u,
+         "T58 J: probe op62(PIPE) T71 起为 1");
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 1u,
          "T58 J: probe op56(BIND) T69 起为 1");
@@ -32572,7 +32606,8 @@ static void t_t59(t_ctx *c)
            (i == 35u) || (i == 36u) || (i == 37u) || (i == 38u) ||
            (i == 39u) || (i == 41u) || (i == 42u) || (i == 43u) ||
            (i == 11u) || (i == 12u) || (i == 14u) || (i == 44u) ||
-           (i == 54u) || (i == 55u) || (i == 40u) || (i == 46u)
+           (i == 54u) || (i == 55u) || (i == 40u) || (i == 46u) ||
+           (i == 60u) || (i == 61u) || (i == 62u)
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
            || (i == 29u) || (i == 6u) || (i == 7u)
 #endif
@@ -32584,7 +32619,7 @@ static void t_t59(t_ctx *c)
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T59 H: probe 支持位 T70 起 SELECT&&SOCKET 档 50 个 / 仅 SOCKET 档 47 个 / 仅 SELECT 档 39 个 / 都无 36 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0；T70 起 op40/op46 八档全 1）");
+             (unsigned long)keep, "T59 H: probe 支持位 T71 起 SELECT&&SOCKET 档 53 个 / 仅 SOCKET 档 50 个 / 仅 SELECT 档 42 个 / 都无 39 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0；T70 起 op40/op46 八档全 1；T71 起 op60/op61/op62 八档全 1）");
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
@@ -32654,6 +32689,12 @@ static void t_t59(t_ctx *c)
          "T59 H: probe op40(MSG_RING) T70 起为 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (46u * 8u) + 2u], 1u,
          "T59 H: probe op46(URING_CMD) T70 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (60u * 8u) + 2u], 1u,
+         "T59 H: probe op60(READV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (61u * 8u) + 2u], 1u,
+         "T59 H: probe op61(WRITEV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (62u * 8u) + 2u], 1u,
+         "T59 H: probe op62(PIPE) T71 起为 1");
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 1u,
          "T59 H: probe op56(BIND) T69 起为 1");
@@ -33052,6 +33093,12 @@ static void t_t60(t_ctx *c)
          "T60 I: probe op40(MSG_RING) T70 起为 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (46u * 8u) + 2u], 1u,
          "T60 I: probe op46(URING_CMD) T70 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (60u * 8u) + 2u], 1u,
+         "T60 I: probe op60(READV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (61u * 8u) + 2u], 1u,
+         "T60 I: probe op61(WRITEV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (62u * 8u) + 2u], 1u,
+         "T60 I: probe op62(PIPE) T71 起为 1");
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 1u,
          "T60 I: probe op56(BIND) T69 起为 1");
@@ -33527,6 +33574,12 @@ static void t_t61(t_ctx *c)
          "T61 G: probe op40(MSG_RING) T70 起为 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (46u * 8u) + 2u], 1u,
          "T61 G: probe op46(URING_CMD) T70 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (60u * 8u) + 2u], 1u,
+         "T61 G: probe op60(READV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (61u * 8u) + 2u], 1u,
+         "T61 G: probe op61(WRITEV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (62u * 8u) + 2u], 1u,
+         "T61 G: probe op62(PIPE) T71 起为 1");
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 1u,
          "T61 G: probe op56(BIND) T69 起为 1");
@@ -33553,7 +33606,8 @@ static void t_t61(t_ctx *c)
            (i == 39u) || (i == 41u) || (i == 42u) || (i == 43u) ||
            (i == 9u) || (i == 10u) || (i == 13u) || (i == 16u) || (i == 26u) || (i == 27u) || (i == 44u) || (i == 45u) ||
            (i == 11u) || (i == 12u) || (i == 14u) || (i == 47u) || (i == 48u) || (i == 56u) || (i == 57u) ||
-           (i == 54u) || (i == 55u) || (i == 40u) || (i == 46u)
+           (i == 54u) || (i == 55u) || (i == 40u) || (i == 46u) ||
+           (i == 60u) || (i == 61u) || (i == 62u)
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
            || (i == 29u) || (i == 6u) || (i == 7u)
 #endif
@@ -33563,7 +33617,7 @@ static void t_t61(t_ctx *c)
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
              (unsigned long)keep,
-             "T61 G: probe 支持位 T70 起 SELECT&&SOCKET 档 50 个 / 仅 SOCKET 档 47 个 / 仅 SELECT 档 39 个 / 都无 36 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0；T70 起 op40/op46 八档全 1）");
+             "T61 G: probe 支持位 T71 起 SELECT&&SOCKET 档 53 个 / 仅 SOCKET 档 50 个 / 仅 SELECT 档 42 个 / 都无 39 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0；T70 起 op40/op46 八档全 1；T71 起 op60/op61/op62 八档全 1）");
     }
     fresh(c);
 }
@@ -34354,6 +34408,12 @@ static void t_t63(t_ctx *c)
          "T63 A: probe op40(MSG_RING) T70 起为 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (46u * 8u) + 2u], 1u,
          "T63 A: probe op46(URING_CMD) T70 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (60u * 8u) + 2u], 1u,
+         "T63 A: probe op60(READV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (61u * 8u) + 2u], 1u,
+         "T63 A: probe op61(WRITEV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (62u * 8u) + 2u], 1u,
+         "T63 A: probe op62(PIPE) T71 起为 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (13u * 8u) + 2u], 1u,
          "T63 A: probe op13(ACCEPT) T64 起为 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (16u * 8u) + 2u], 1u,
@@ -34364,9 +34424,9 @@ static void t_t63(t_ctx *c)
         ones += (uint32)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u];
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
-    ck_u(ones, 50u, "T63 A: probe 共 50 位为 1（SELECT+SOCKET，含 T67 op11/op12、T68 op14 与 T69 op56/op57）");
+    ck_u(ones, 53u, "T63 A: probe 共 53 位为 1（SELECT+SOCKET，含 T67 op11/op12、T68 op14、T69 op56/op57 与 T71 op60/op61/op62）");
 #else
-    ck_u(ones, 47u, "T63 A: probe 共 47 位为 1（含 T67 op11/op12、T68 op14 与 T69 op56/op57）");
+    ck_u(ones, 50u, "T63 A: probe 共 50 位为 1（含 T67 op11/op12、T68 op14、T69 op56/op57 与 T71 op60/op61/op62）");
 #endif
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 1u,
@@ -35221,15 +35281,21 @@ static void t_t64(t_ctx *c)
          "T64 A: probe op40(MSG_RING) T70 起为 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (46u * 8u) + 2u], 1u,
          "T64 A: probe op46(URING_CMD) T70 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (60u * 8u) + 2u], 1u,
+         "T64 A: probe op60(READV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (61u * 8u) + 2u], 1u,
+         "T64 A: probe op61(WRITEV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (62u * 8u) + 2u], 1u,
+         "T64 A: probe op62(PIPE) T71 起为 1");
     ones = 0u;
     for(i = 0u; i < 64u; i++)
     {
         ones += (uint32)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u];
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
-    ck_u(ones, 50u, "T64 A: probe 共 50 位为 1（SELECT+SOCKET，含 T67 op11/op12、T68 op14 与 T69 op56/op57）");
+    ck_u(ones, 53u, "T64 A: probe 共 53 位为 1（SELECT+SOCKET，含 T67 op11/op12、T68 op14、T69 op56/op57 与 T71 op60/op61/op62）");
 #else
-    ck_u(ones, 47u, "T64 A: probe 共 47 位为 1（含 T67 op11/op12、T68 op14 与 T69 op56/op57）");
+    ck_u(ones, 50u, "T64 A: probe 共 50 位为 1（含 T67 op11/op12、T68 op14、T69 op56/op57 与 T71 op60/op61/op62）");
 #endif
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 1u,
@@ -36112,15 +36178,21 @@ static void t_t65(t_ctx *c)
          "T65 A: probe op40(MSG_RING) T70 起为 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (46u * 8u) + 2u], 1u,
          "T65 A: probe op46(URING_CMD) T70 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (60u * 8u) + 2u], 1u,
+         "T65 A: probe op60(READV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (61u * 8u) + 2u], 1u,
+         "T65 A: probe op61(WRITEV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (62u * 8u) + 2u], 1u,
+         "T65 A: probe op62(PIPE) T71 起为 1");
     ones = 0u;
     for(i = 0u; i < 64u; i++)
     {
         ones += (uint32)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u];
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
-    ck_u(ones, 50u, "T65 A: probe 共 50 位为 1（SELECT+SOCKET，含 T67 op11/op12、T68 op14 与 T69 op56/op57）");
+    ck_u(ones, 53u, "T65 A: probe 共 53 位为 1（SELECT+SOCKET，含 T67 op11/op12、T68 op14、T69 op56/op57 与 T71 op60/op61/op62）");
 #else
-    ck_u(ones, 47u, "T65 A: probe 共 47 位为 1（含 T67 op11/op12、T68 op14 与 T69 op56/op57）");
+    ck_u(ones, 50u, "T65 A: probe 共 50 位为 1（含 T67 op11/op12、T68 op14、T69 op56/op57 与 T71 op60/op61/op62）");
 #endif
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 1u,
@@ -36135,6 +36207,12 @@ static void t_t65(t_ctx *c)
 #endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (46u * 8u) + 2u], 1u,
          "T65 A: probe op46 T70 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (60u * 8u) + 2u], 1u,
+         "T65 A: probe op60(READV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (61u * 8u) + 2u], 1u,
+         "T65 A: probe op61(WRITEV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (62u * 8u) + 2u], 1u,
+         "T65 A: probe op62(PIPE) T71 起为 1");
     /* 普通 opcode 仍只写 1 条 CQE 且 flags=0（NOP） */
     t65_one(c, ring, sq_va, cq_va, sqe_va, T19_OP_NOP, 0, 0ull, 0ull, 0u,
             0u, 0u, 0u, 0u, 0u, 0u, 0ull, 0xA001ull, 0,
@@ -36957,6 +37035,12 @@ static void t_t66(t_ctx *c)
          "T66 A: probe op40(MSG_RING) T70 起为 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (46u * 8u) + 2u], 1u,
          "T66 A: probe op46(URING_CMD) T70 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (60u * 8u) + 2u], 1u,
+         "T66 A: probe op60(READV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (61u * 8u) + 2u], 1u,
+         "T66 A: probe op61(WRITEV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (62u * 8u) + 2u], 1u,
+         "T66 A: probe op62(PIPE) T71 起为 1");
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 1u,
          "T66 A: probe op56(BIND) T69 起为 1");
@@ -36974,11 +37058,11 @@ static void t_t66(t_ctx *c)
         ones += (uint32)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u];
     }
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
-    ck_u(ones, 50u, "T66 A: probe 共 50 位为 1（含 op6/op7/op29、T67 op11/op12、T68 op14 与 T69 op56/op57）");
+    ck_u(ones, 53u, "T66 A: probe 共 53 位为 1（含 op6/op7/op29、T67 op11/op12、T68 op14、T69 op56/op57 与 T71 op60/op61/op62）");
 #elif (ARKRTOS_USE_LINUX_SELECT == 1)
-    ck_u(ones, 39u, "T66 A: probe 共 39 位为 1（仅 SELECT 档，SOCKET 专属 11 位为 0）");
+    ck_u(ones, 42u, "T66 A: probe 共 42 位为 1（仅 SELECT 档，SOCKET 专属 11 位为 0，含 T71 op60/op61/op62）");
 #else
-    ck_u(ones, 36u, "T66 A: probe 共 36 位为 1（都无档，SELECT 专属 3 位与 SOCKET 专属 11 位为 0）");
+    ck_u(ones, 39u, "T66 A: probe 共 39 位为 1（都无档，SELECT 专属 3 位与 SOCKET 专属 11 位为 0，含 T71 op60/op61/op62）");
 #endif
 
     /* ================= B. POLL_ADD：挂起 / 扫描完成 / HUP / ERR / eventfd / memfd ================= */
@@ -37761,6 +37845,12 @@ static void t_t67(t_ctx *c)
          "T67 A: probe op40(MSG_RING) T70 起为 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (46u * 8u) + 2u], 1u,
          "T67 A: probe op46(URING_CMD) T70 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (60u * 8u) + 2u], 1u,
+         "T67 A: probe op60(READV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (61u * 8u) + 2u], 1u,
+         "T67 A: probe op61(WRITEV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (62u * 8u) + 2u], 1u,
+         "T67 A: probe op62(PIPE) T71 起为 1");
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 1u,
          "T67 A: probe op56(BIND) T69 起为 1");
@@ -37778,13 +37868,13 @@ static void t_t67(t_ctx *c)
         ones += (uint32)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u];
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1) && (ARKRTOS_USE_LINUX_SOCKET == 1)
-    ck_u(ones, 50u, "T67 A: probe 共 50 位为 1（SELECT+SOCKET，含 T68 op14 与 T69 op56/op57）");
+    ck_u(ones, 53u, "T67 A: probe 共 53 位为 1（SELECT+SOCKET，含 T68 op14、T69 op56/op57 与 T71 op60/op61/op62）");
 #elif (ARKRTOS_USE_LINUX_SOCKET == 1)
-    ck_u(ones, 47u, "T67 A: probe 共 47 位为 1（仅 SOCKET，含 T68 op14 与 T69 op56/op57）");
+    ck_u(ones, 50u, "T67 A: probe 共 50 位为 1（仅 SOCKET，含 T68 op14、T69 op56/op57 与 T71 op60/op61/op62）");
 #elif (ARKRTOS_USE_LINUX_SELECT == 1)
-    ck_u(ones, 39u, "T67 A: probe 共 39 位为 1（仅 SELECT，含 T68 op14）");
+    ck_u(ones, 42u, "T67 A: probe 共 42 位为 1（仅 SELECT，含 T68 op14 与 T71 op60/op61/op62）");
 #else
-    ck_u(ones, 36u, "T67 A: probe 共 36 位为 1（无 SELECT/SOCKET，含 T68 op14）");
+    ck_u(ones, 39u, "T67 A: probe 共 39 位为 1（无 SELECT/SOCKET，含 T68 op14 与 T71 op60/op61/op62）");
 #endif
 
     /* ============ B. 立即到期 + 相对 60ms 到期 ============ */
@@ -38501,6 +38591,12 @@ static void t_t68(t_ctx *c)
          "T68 A: probe op40(MSG_RING) T70 起为 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (46u * 8u) + 2u], 1u,
          "T68 A: probe op46(URING_CMD) T70 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (60u * 8u) + 2u], 1u,
+         "T68 A: probe op60(READV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (61u * 8u) + 2u], 1u,
+         "T68 A: probe op61(WRITEV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (62u * 8u) + 2u], 1u,
+         "T68 A: probe op62(PIPE) T71 起为 1");
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (56u * 8u) + 2u], 1u,
          "T68 A: probe op56(BIND) T69 起为 1");
@@ -38518,13 +38614,13 @@ static void t_t68(t_ctx *c)
         ones += (uint32)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u];
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1) && (ARKRTOS_USE_LINUX_SOCKET == 1)
-    ck_u(ones, 50u, "T68 A: probe 共 50 位为 1（SELECT+SOCKET，含 T69 op56/op57）");
+    ck_u(ones, 53u, "T68 A: probe 共 53 位为 1（SELECT+SOCKET，含 T69 op56/op57 与 T71 op60/op61/op62）");
 #elif (ARKRTOS_USE_LINUX_SOCKET == 1)
-    ck_u(ones, 47u, "T68 A: probe 共 47 位为 1（仅 SOCKET，含 T69 op56/op57）");
+    ck_u(ones, 50u, "T68 A: probe 共 50 位为 1（仅 SOCKET，含 T69 op56/op57 与 T71 op60/op61/op62）");
 #elif (ARKRTOS_USE_LINUX_SELECT == 1)
-    ck_u(ones, 39u, "T68 A: probe 共 39 位为 1（仅 SELECT）");
+    ck_u(ones, 42u, "T68 A: probe 共 42 位为 1（仅 SELECT，含 T71 op60/op61/op62）");
 #else
-    ck_u(ones, 36u, "T68 A: probe 共 36 位为 1（无 SELECT/SOCKET）");
+    ck_u(ones, 39u, "T68 A: probe 共 39 位为 1（无 SELECT/SOCKET，含 T71 op60/op61/op62）");
 #endif
 
     /* ============ B. 单条 ud 取消：主 0 + 目标 -125，之后不复活 ============ */
@@ -39045,19 +39141,25 @@ static void t69_probe(t_ctx *c)
          "T69 P: probe op40(MSG_RING) T70 起为 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (46u * 8u) + 2u], 1u,
          "T69 P: probe op46(URING_CMD) T70 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (60u * 8u) + 2u], 1u,
+         "T69 P: probe op60(READV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (61u * 8u) + 2u], 1u,
+         "T69 P: probe op61(WRITEV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (62u * 8u) + 2u], 1u,
+         "T69 P: probe op62(PIPE) T71 起为 1");
     ones = 0u;
     for(i = 0u; i < 64u; i++)
     {
         ones += (uint32)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u];
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1) && (ARKRTOS_USE_LINUX_SOCKET == 1)
-    ck_u(ones, 50u, "T69 P: probe 共 50 位为 1（SELECT+SOCKET）");
+    ck_u(ones, 53u, "T69 P: probe 共 53 位为 1（SELECT+SOCKET，含 T71 op60/op61/op62）");
 #elif (ARKRTOS_USE_LINUX_SOCKET == 1)
-    ck_u(ones, 47u, "T69 P: probe 共 47 位为 1（仅 SOCKET）");
+    ck_u(ones, 50u, "T69 P: probe 共 50 位为 1（仅 SOCKET，含 T71 op60/op61/op62）");
 #elif (ARKRTOS_USE_LINUX_SELECT == 1)
-    ck_u(ones, 39u, "T69 P: probe 共 39 位为 1（仅 SELECT）");
+    ck_u(ones, 42u, "T69 P: probe 共 42 位为 1（仅 SELECT，含 T71 op60/op61/op62）");
 #else
-    ck_u(ones, 36u, "T69 P: probe 共 36 位为 1（无 SELECT/SOCKET）");
+    ck_u(ones, 39u, "T69 P: probe 共 39 位为 1（无 SELECT/SOCKET，含 T71 op60/op61/op62）");
 #endif
     fresh(c);
 }
@@ -39647,19 +39749,25 @@ static void t70_probe(t_ctx *c)
          "T70 P: probe op40(MSG_RING) 八档全 1");
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (46u * 8u) + 2u], 1u,
          "T70 P: probe op46(URING_CMD) 八档全 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (60u * 8u) + 2u], 1u,
+         "T70 P: probe op60(READV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (61u * 8u) + 2u], 1u,
+         "T70 P: probe op61(WRITEV_FIXED) T71 起为 1");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (62u * 8u) + 2u], 1u,
+         "T70 P: probe op62(PIPE) T71 起为 1");
     ones = 0u;
     for(i = 0u; i < 64u; i++)
     {
         ones += (uint32)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u];
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1) && (ARKRTOS_USE_LINUX_SOCKET == 1)
-    ck_u(ones, 50u, "T70 P: probe 共 50 位为 1（SELECT+SOCKET）");
+    ck_u(ones, 53u, "T70 P: probe 共 53 位为 1（SELECT+SOCKET，含 T71 op60/op61/op62）");
 #elif (ARKRTOS_USE_LINUX_SOCKET == 1)
-    ck_u(ones, 47u, "T70 P: probe 共 47 位为 1（仅 SOCKET）");
+    ck_u(ones, 50u, "T70 P: probe 共 50 位为 1（仅 SOCKET，含 T71 op60/op61/op62）");
 #elif (ARKRTOS_USE_LINUX_SELECT == 1)
-    ck_u(ones, 39u, "T70 P: probe 共 39 位为 1（仅 SELECT）");
+    ck_u(ones, 42u, "T70 P: probe 共 42 位为 1（仅 SELECT，含 T71 op60/op61/op62）");
 #else
-    ck_u(ones, 36u, "T70 P: probe 共 36 位为 1（无 SELECT/SOCKET）");
+    ck_u(ones, 39u, "T70 P: probe 共 39 位为 1（无 SELECT/SOCKET，含 T71 op60/op61/op62）");
 #endif
     fresh(c);
 }
@@ -40009,6 +40117,1041 @@ static void t_t70(t_ctx *c)
     ck_u((unsigned long)r, (unsigned long)(-T_EOPNOTSUPP),
          "T70 G: URING_CMD 固定槽 memfd -> -EOPNOTSUPP");
 }
+
+/* ================================================== T71：io_uring 6.18 新 opcode
+ * READV_FIXED(60) / WRITEV_FIXED(61) / PIPE(62)。判据见
+ * docs/Linux二进制100%兼容-T71-io_uring-6.18新opcode-PIPE-READV_FIXED-WRITEV_FIXED-选型与判据.md §2。 */
+#define T71_OP_READV_FIXED  (60u)
+#define T71_OP_WRITEV_FIXED (61u)
+#define T71_OP_PIPE         (62u)
+#define T71_FIXED_FILE      (0x1u)
+#define T71_IO_LINK         (0x4u)
+#define T71_ENOPKG          (65)
+#define T71_ENXIO           (6)
+#define T71_ALLOC           (0xFFFFFFFFu)
+#define T71_B0_OFF          (0x3F2000u)
+#define T71_B1_OFF          (0x3F3000u)
+#define T71_IOV_OFF         (0x3F4000u)
+#define T71_FDS_OFF         (0x3F5000u)
+#define T71_FDS2_OFF        (0x3F5100u)
+#define T71_DATA_OFF        (0x3F5200u)
+
+static uint32 t71_push(t_ctx *c, int ring, unsigned long sq_va,
+                       unsigned long cq_va, unsigned long sqe_va,
+                       const t70_spec *s, unsigned long long addr3)
+{
+    uint32 pos  = t19_sq_head(sq_va);
+    uint32 ct   = t19_cq_drain(cq_va);
+    uint32 base = T19_GI(sqe_va);
+
+    t52_sqe_ex(sqe_va, 0u, s->opcode, s->fd, s->off, s->addr, s->len, s->ud,
+               s->flags, s->bindex);
+    g_user[base + 2u] = (uint8)(s->ioprio & 0xFFu);
+    g_user[base + 3u] = (uint8)((s->ioprio >> 8) & 0xFFu);
+    u_put32(base + 28u, s->f28);
+    g_user[base + 42u] = (uint8)(s->pers & 0xFFu);
+    g_user[base + 43u] = (uint8)((s->pers >> 8) & 0xFFu);
+    u_put32(base + 44u, s->findex);
+    u_put64(base + 48u, addr3);
+    t19_sq_arr(sq_va, 7u, pos, 0u);
+    t19_sq_tail(sq_va, pos + 1u);
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 1UL, 0UL, 0UL,
+                0UL);
+    return ct;
+}
+
+static int32 t71_go3(t_ctx *c, int ring, unsigned long sq_va,
+                     unsigned long cq_va, unsigned long sqe_va,
+                     const t70_spec *s, unsigned long long addr3)
+{
+    uint32 ct = t71_push(c, ring, sq_va, cq_va, sqe_va, s, addr3);
+
+    ck(t19_cqe_ud(cq_va, ct & 15u) == s->ud, "T71: 源 CQE.user_data 回显");
+    return (int32)t19_cqe_res(cq_va, ct & 15u);
+}
+
+static int32 t71_go(t_ctx *c, int ring, unsigned long sq_va,
+                    unsigned long cq_va, unsigned long sqe_va,
+                    const t70_spec *s)
+{
+    return t71_go3(c, ring, sq_va, cq_va, sqe_va, s, 0ull);
+}
+
+static int32 t71_install(t_ctx *c, int ring, unsigned long sq_va,
+                         unsigned long cq_va, unsigned long sqe_va,
+                         int32 slot)
+{
+    return (int32)t59_one_ex(c, ring, sq_va, cq_va, sqe_va,
+                             T59_OP_FIXED_FD_INSTALL, slot, 0ull, 0ull, 0u,
+                             0u, T59_FIXED_FILE, 0u, 0u, 0u, 0ull,
+                             0x7100ull + (unsigned long long)slot, 0);
+}
+
+static void t_t71(t_ctx *c)
+{
+    static const uint32 bad_pflags[4] = {
+        1u, 0x10000000u, 0x40000000u, 0x80000000u
+    };
+    unsigned long sq1, cq1, sqe1;
+    unsigned long b0, b1, iov;
+    int r1, mfd, rfd, tfd;
+    int32 r, ifd0, ifd1, ifd7;
+    uint32 i, pf0, pf1;
+    t70_spec s;
+
+    b0 = u_ptr(T71_B0_OFF);
+    b1 = u_ptr(T71_B1_OFF);
+    iov = u_ptr(T71_IOV_OFF);
+
+    /* ============ A. READV_FIXED / WRITEV_FIXED 成功面 ============ */
+    fresh(c);
+    r1 = t52_ring(c, &sq1, &cq1, &sqe1);
+    mfd = t52_new_memfd(c, "t71m");
+    for(i = 0u; i < 8u; i++)
+    {
+        g_user[T71_B0_OFF + i] = (uint8)(0x30u + i);
+    }
+    t52_iov(T71_IOV_OFF, 0u, b0, 4096u);
+    t52_iov(T71_IOV_OFF, 1u, b1, 4096u);
+    t52_reg_ck(c, r1, 0u, iov, 2u, 0, "T71 A: REGISTER_BUFFERS 2x4096 -> 0");
+
+    t52_iov(T71_IOV_OFF, 0u, b0, 5u);
+    s = t70_def(T71_OP_WRITEV_FIXED, mfd, 0x7101ull);
+    s.addr = (unsigned long long)iov;
+    s.len = 1u;
+    s.bindex = 0u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, 5u, "T71 A: WRITEV_FIXED off=0 -> 5");
+    memset(&g_user[T71_DATA_OFF], 0, 8u);
+    (void)call(c, T_NR_READ, (unsigned long)mfd, u_ptr(T71_DATA_OFF), 5UL, 0UL);
+    ck_ret(c, 5, "T71 A: memfd 普通读 5 字节");
+    ck(memcmp(&g_user[T71_DATA_OFF], "01234", 5u) == 0,
+       "T71 A: WRITEV_FIXED 真写进 memfd 内容=01234");
+
+    t52_iov(T71_IOV_OFF, 0u, b1, 5u);
+    memset(&g_user[T71_B1_OFF], 0, 8u);
+    s = t70_def(T71_OP_READV_FIXED, mfd, 0x7102ull);
+    s.addr = (unsigned long long)iov;
+    s.len = 1u;
+    s.bindex = 1u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, 5u, "T71 A: READV_FIXED off=0 -> 5");
+    ck(memcmp(&g_user[T71_B1_OFF], "01234", 5u) == 0,
+       "T71 A: READV_FIXED 真读回 memfd 内容=01234");
+
+    (void)call(c, T_NR_LSEEK, (unsigned long)mfd, 0UL,
+               (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, 0, "T71 A: memfd lseek 0");
+    memcpy(&g_user[T71_B0_OFF], "abcde", 5u);
+    t52_iov(T71_IOV_OFF, 0u, b0, 5u);
+    s = t70_def(T71_OP_WRITEV_FIXED, mfd, 0x7103ull);
+    s.off = 0xFFFFFFFFFFFFFFFFull;
+    s.addr = (unsigned long long)iov;
+    s.len = 1u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, 5u, "T71 A: WRITEV_FIXED off=~0 -> 5");
+    (void)call(c, T_NR_LSEEK, (unsigned long)mfd, 0UL,
+               (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, 5, "T71 A: off=~0 写后游标前进到 5");
+    (void)call(c, T_NR_LSEEK, (unsigned long)mfd, 0UL,
+               (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, 0, "T71 A: memfd 再次 lseek 0");
+    t52_iov(T71_IOV_OFF, 0u, b1, 5u);
+    memset(&g_user[T71_B1_OFF], 0, 8u);
+    s = t70_def(T71_OP_READV_FIXED, mfd, 0x7104ull);
+    s.off = 0xFFFFFFFFFFFFFFFFull;
+    s.addr = (unsigned long long)iov;
+    s.len = 1u;
+    s.bindex = 1u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, 5u, "T71 A: READV_FIXED off=~0 -> 5");
+    ck(memcmp(&g_user[T71_B1_OFF], "abcde", 5u) == 0,
+       "T71 A: off=~0 读回内容=abcde");
+    (void)call(c, T_NR_LSEEK, (unsigned long)mfd, 0UL,
+               (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, 5, "T71 A: off=~0 读后游标前进到 5");
+
+    memcpy(&g_user[T71_B0_OFF + 16u], "ABC", 3u);
+    memcpy(&g_user[T71_B0_OFF + 32u], "abcde", 5u);
+    t52_iov(T71_IOV_OFF, 0u, b0 + 16u, 3u);
+    t52_iov(T71_IOV_OFF, 1u, b0 + 32u, 5u);
+    s = t70_def(T71_OP_WRITEV_FIXED, mfd, 0x7105ull);
+    s.off = 64ull;
+    s.addr = (unsigned long long)iov;
+    s.len = 2u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, 8u, "T71 A: 多 iov WRITEV_FIXED 3B+5B -> 8");
+    memset(&g_user[T71_DATA_OFF], 0, 16u);
+    (void)call(c, T_NR_LSEEK, (unsigned long)mfd, 64UL,
+               (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, 64, "T71 A: memfd lseek 64");
+    (void)call(c, T_NR_READ, (unsigned long)mfd, u_ptr(T71_DATA_OFF), 8UL, 0UL);
+    ck_ret(c, 8, "T71 A: memfd 普通读 8 字节");
+    ck(memcmp(&g_user[T71_DATA_OFF], "ABCabcde", 8u) == 0,
+       "T71 A: 多 iov 写入内容顺序=ABCabcde");
+    t52_iov(T71_IOV_OFF, 0u, b1 + 16u, 3u);
+    t52_iov(T71_IOV_OFF, 1u, b1 + 32u, 5u);
+    memset(&g_user[T71_B1_OFF + 16u], 0, 24u);
+    s = t70_def(T71_OP_READV_FIXED, mfd, 0x7106ull);
+    s.off = 64ull;
+    s.addr = (unsigned long long)iov;
+    s.len = 2u;
+    s.bindex = 1u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, 8u, "T71 A: 多 iov READV_FIXED -> 8");
+    ck(memcmp(&g_user[T71_B1_OFF + 16u], "ABC", 3u) == 0,
+       "T71 A: 多 iov 读回第一段落入 b1+16=ABC");
+    ck(memcmp(&g_user[T71_B1_OFF + 32u], "abcde", 5u) == 0,
+       "T71 A: 多 iov 读回第二段落入 b1+32=abcde");
+
+    t52_iov(T71_IOV_OFF, 0u, b0, 5u);
+    s = t70_def(T71_OP_READV_FIXED, mfd, 0x7107ull);
+    s.addr = (unsigned long long)iov;
+    s.len = 0u;
+    s.bindex = 0u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, 0u, "T71 A: nr_iovs=0 -> 0");
+
+    g_stat_rc = 0;
+    g_stat_size = 64u;
+    g_stat_mode = 0u;
+    u_put_str(T_PATH_OFF, "/t71.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T71 A: open 只读文件 -> fd");
+    rfd = (int32)c->ret;
+    g_file_len = 16u;
+    for(i = 0u; i < 16u; i++)
+    {
+        g_file[i] = (uint8)(0x10u + i);
+    }
+    t52_iov(T71_IOV_OFF, 0u, b0, 8u);
+    memset(&g_user[T71_B0_OFF], 0, 8u);
+    s = t70_def(T71_OP_READV_FIXED, rfd, 0x7108ull);
+    s.addr = (unsigned long long)iov;
+    s.len = 1u;
+    s.bindex = 0u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, 8u, "T71 A: 只读文件 READV_FIXED -> 8");
+    ck(g_user[T71_B0_OFF + 0u] == 0x10u && g_user[T71_B0_OFF + 7u] == 0x17u,
+       "T71 A: 只读文件 READV_FIXED 内容 g_file[0..7]");
+
+    /* ============ B. READV_FIXED / WRITEV_FIXED 错误面 ============ */
+    fresh(c);
+    r1 = t52_ring(c, &sq1, &cq1, &sqe1);
+    mfd = t52_new_memfd(c, "t71e");
+    t52_iov(T71_IOV_OFF, 0u, b0, 4096u);
+    t52_iov(T71_IOV_OFF, 1u, b1, 4096u);
+    t52_reg_ck(c, r1, 0u, iov, 2u, 0, "T71 B: REGISTER_BUFFERS 2x4096 -> 0");
+    t52_iov(T71_IOV_OFF, 0u, b0, 4u);
+
+    s = t70_def(T71_OP_READV_FIXED, mfd, 0xB001ull);
+    s.addr = (unsigned long long)iov;
+    s.len = 1u;
+    s.bindex = 2u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T71 B: buf_index=2 越界 -> -EFAULT");
+
+    t52_iov(T71_IOV_OFF, 0u, b0 + 4090u, 100u);
+    s = t70_def(T71_OP_READV_FIXED, mfd, 0xB002ull);
+    s.addr = (unsigned long long)iov;
+    s.len = 1u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T71 B: iov 越界 base+4090 len=100 -> -EFAULT");
+
+    t52_iov(T71_IOV_OFF, 0u, b1, 4u);
+    s = t70_def(T71_OP_READV_FIXED, mfd, 0xB003ull);
+    s.addr = (unsigned long long)iov;
+    s.len = 1u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T71 B: iov 落在别的注册缓冲 b1 -> -EFAULT");
+
+    t52_iov(T71_IOV_OFF, 0u, b0, 0u);
+    s = t70_def(T71_OP_READV_FIXED, mfd, 0xB004ull);
+    s.addr = (unsigned long long)iov;
+    s.len = 1u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T71 B: iov_len=0 -> -EFAULT");
+
+    t52_iov(T71_IOV_OFF, 0u, b0, 4u);
+    s = t70_def(T71_OP_READV_FIXED, mfd, 0xB005ull);
+    s.addr = 1ull;
+    s.len = 1u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T71 B: 坏 uvec addr=1 -> -EFAULT");
+
+    t52_iov(T71_IOV_OFF, 0u, b0, 0xFFFFFFFFu);
+    s = t70_def(T71_OP_READV_FIXED, mfd, 0xB006ull);
+    s.addr = (unsigned long long)iov;
+    s.len = 1u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T71 B: iov_len=~0 -> -EINVAL");
+
+    t52_iov(T71_IOV_OFF, 0u, b0, 4u);
+    s = t70_def(T71_OP_READV_FIXED, mfd, 0xB007ull);
+    s.addr = (unsigned long long)iov;
+    s.len = 1025u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T71 B: nr_iovs=1025 -> -EINVAL");
+
+    s = t70_def(T71_OP_READV_FIXED, 9999, 0xB008ull);
+    s.addr = (unsigned long long)iov;
+    s.len = 1u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T71 B: 坏 fd 9999 -> -EBADF");
+
+    g_stat_rc = 0;
+    g_stat_size = 64u;
+    g_stat_mode = 0u;
+    u_put_str(T_PATH_OFF, "/t71w.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T71 B: open 普通文件 -> fd");
+    rfd = (int32)c->ret;
+    s = t70_def(T71_OP_WRITEV_FIXED, rfd, 0xB009ull);
+    s.addr = (unsigned long long)iov;
+    s.len = 1u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_EOPNOTSUPP),
+         "T71 B: 普通文件 WRITEV_FIXED -> -EOPNOTSUPP");
+
+    (void)call(c, T_NR_PIPE2, u_ptr(T71_FDS_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T71 B: pipe2 -> 0");
+    pf0 = u_get32(T71_FDS_OFF);
+    pf1 = u_get32(T71_FDS_OFF + 4u);
+    s = t70_def(T71_OP_READV_FIXED, (int32)pf0, 0xB00Aull);
+    s.addr = (unsigned long long)iov;
+    s.len = 1u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_EOPNOTSUPP),
+         "T71 B: pipe 读端 READV_FIXED -> -EOPNOTSUPP");
+    s = t70_def(T71_OP_WRITEV_FIXED, (int32)pf1, 0xB00Bull);
+    s.addr = (unsigned long long)iov;
+    s.len = 1u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_EOPNOTSUPP),
+         "T71 B: pipe 写端 WRITEV_FIXED -> -EOPNOTSUPP");
+
+    /* ============ C. READV_FIXED / WRITEV_FIXED 判序与 flags ============ */
+    fresh(c);
+    r1 = t52_ring(c, &sq1, &cq1, &sqe1);
+    mfd = t52_new_memfd(c, "t71c");
+    memcpy(&g_user[T71_DATA_OFF], "0123456789", 10u);
+    (void)call(c, T_NR_WRITE, (unsigned long)mfd, u_ptr(T71_DATA_OFF), 10UL, 0UL);
+    ck_ret(c, 10, "T71 C: memfd 初始写 10 字节");
+    (void)call(c, T_NR_LSEEK, (unsigned long)mfd, 0UL,
+               (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, 0, "T71 C: memfd lseek 0");
+    t52_iov(T71_IOV_OFF, 0u, b0, 4096u);
+    t52_iov(T71_IOV_OFF, 1u, b1, 4096u);
+    t52_reg_ck(c, r1, 0u, iov, 2u, 0, "T71 C: REGISTER_BUFFERS 2x4096 -> 0");
+    t52_iov(T71_IOV_OFF, 0u, b0, 4u);
+
+    s = t70_def(T71_OP_READV_FIXED, 9999, 0xC001ull);
+    s.addr = 1ull;
+    s.len = 1u;
+    s.bindex = 2u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T71 C: 坏 fd + 坏 uvec -> -EFAULT（uvec 先于 fd）");
+
+    s = t70_def(T71_OP_READV_FIXED, 9999, 0xC002ull);
+    s.addr = (unsigned long long)iov;
+    s.len = 1u;
+    s.bindex = 2u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T71 C: 坏 fd + 坏 buf_index -> -EBADF（fd 先于 buf_index）");
+
+    s = t70_def(T71_OP_READV_FIXED, 9999, 0xC003ull);
+    s.addr = (unsigned long long)iov;
+    s.len = 1u;
+    s.bindex = 2u;
+    s.ioprio = 1u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T71 C: 坏 fd + 坏 buf_index + ioprio=1 -> -EINVAL");
+
+    s = t70_def(T71_OP_READV_FIXED, mfd, 0xC004ull);
+    s.addr = (unsigned long long)iov;
+    s.len = 1u;
+    s.ioprio = 1u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T71 C: 好 fd + ioprio=1 -> -EINVAL");
+
+    memset(&g_user[T71_B0_OFF], 0, 4u);
+    s = t70_def(T71_OP_READV_FIXED, mfd, 0xC005ull);
+    s.addr = (unsigned long long)iov;
+    s.len = 1u;
+    r = t71_go3(c, r1, sq1, cq1, sqe1, &s, 1ull);
+    ck_u((unsigned long)r, 4u, "T71 C: addr3=1 忽略 -> 4");
+    ck(memcmp(&g_user[T71_B0_OFF], "0123", 4u) == 0,
+       "T71 C: addr3=1 READV_FIXED 内容=0123");
+
+    s = t70_def(T71_OP_READV_FIXED, 0, 0xC006ull);
+    s.addr = (unsigned long long)iov;
+    s.len = 1u;
+    s.flags = T71_FIXED_FILE;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T71 C: 未注册固定表 FIXED_FILE -> -EBADF");
+
+    u_put32(T71_FDS_OFF, (uint32)mfd);
+    t52_reg_ck(c, r1, 2u, u_ptr(T71_FDS_OFF), 1u, 0,
+               "T71 C: REGISTER_FILES memfd 槽 0 -> 0");
+    memset(&g_user[T71_B0_OFF], 0, 4u);
+    s = t70_def(T71_OP_READV_FIXED, 0, 0xC007ull);
+    s.addr = (unsigned long long)iov;
+    s.len = 1u;
+    s.flags = T71_FIXED_FILE;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, 4u, "T71 C: 固定槽 0 READV_FIXED -> 4");
+    ck(memcmp(&g_user[T71_B0_OFF], "0123", 4u) == 0,
+       "T71 C: 固定槽 0 READV_FIXED 内容=0123");
+
+    s = t70_def(T71_OP_READV_FIXED, mfd, 0xC008ull);
+    s.addr = (unsigned long long)iov;
+    s.len = 1u;
+    s.flags = 0x80u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T71 C: SQE flags=0x80 -> -EINVAL");
+
+    s = t70_def(T71_OP_READV_FIXED, mfd, 0xC009ull);
+    s.addr = (unsigned long long)iov;
+    s.len = 1u;
+    s.flags = T71_IO_LINK;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, 4u, "T71 C: SQE flags=IO_LINK 接受 -> 4");
+
+    /* ============ D. PIPE 普通路径 ============ */
+    fresh(c);
+    r1 = t52_ring(c, &sq1, &cq1, &sqe1);
+    s = t70_def(T71_OP_PIPE, 0, 0xD001ull);
+    s.addr = u_ptr(T71_FDS_OFF);
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, 0u, "T71 D: PIPE flags=0 -> 0");
+    pf0 = u_get32(T71_FDS_OFF);
+    pf1 = u_get32(T71_FDS_OFF + 4u);
+    ck(pf0 >= 3u && pf1 >= 3u && pf0 != pf1, "T71 D: PIPE 写回两个不同真 fd");
+    memcpy(&g_user[T71_DATA_OFF], "pipe", 4u);
+    (void)call(c, T_NR_WRITE, (unsigned long)pf1, u_ptr(T71_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, 4, "T71 D: 写端写 4 字节");
+    memset(&g_user[T71_DATA_OFF + 16u], 0, 8u);
+    (void)call(c, T_NR_READ, (unsigned long)pf0, u_ptr(T71_DATA_OFF + 16u),
+               4UL, 0UL);
+    ck_ret(c, 4, "T71 D: 读端读 4 字节");
+    ck(memcmp(&g_user[T71_DATA_OFF + 16u], "pipe", 4u) == 0,
+       "T71 D: PIPE 普通路径真读写一致");
+    (void)call(c, T_NR_CLOSE, (unsigned long)pf1, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_CLOSE, (unsigned long)pf0, 0UL, 0UL, 0UL);
+
+    s = t70_def(T71_OP_PIPE, 0, 0xD002ull);
+    s.addr = u_ptr(T71_FDS_OFF);
+    s.f28 = T_O_CLOEXEC;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, 0u, "T71 D: PIPE O_CLOEXEC -> 0");
+    pf0 = u_get32(T71_FDS_OFF);
+    pf1 = u_get32(T71_FDS_OFF + 4u);
+    (void)fcntl_call(c, (unsigned long)pf0, T_F_GETFD, 0UL);
+    ck_ret(c, (int32)T_FD_CLOEXEC, "T71 D: PIPE O_CLOEXEC 读端 FD_CLOEXEC=1");
+    (void)fcntl_call(c, (unsigned long)pf1, T_F_GETFD, 0UL);
+    ck_ret(c, (int32)T_FD_CLOEXEC, "T71 D: PIPE O_CLOEXEC 写端 FD_CLOEXEC=1");
+    (void)call(c, T_NR_CLOSE, (unsigned long)pf1, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_CLOSE, (unsigned long)pf0, 0UL, 0UL, 0UL);
+
+    s = t70_def(T71_OP_PIPE, 0, 0xD003ull);
+    s.addr = u_ptr(T71_FDS_OFF);
+    s.f28 = T_O_NONBLOCK;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, 0u, "T71 D: PIPE O_NONBLOCK -> 0");
+    pf0 = u_get32(T71_FDS_OFF);
+    pf1 = u_get32(T71_FDS_OFF + 4u);
+    (void)fcntl_call(c, (unsigned long)pf0, T_F_GETFL, 0UL);
+    ck_ret(c, (int32)(T_O_RDONLY | T_O_NONBLOCK),
+           "T71 D: PIPE O_NONBLOCK 读端 F_GETFL");
+    (void)fcntl_call(c, (unsigned long)pf1, T_F_GETFL, 0UL);
+    ck_ret(c, (int32)(T_O_WRONLY | T_O_NONBLOCK),
+           "T71 D: PIPE O_NONBLOCK 写端 F_GETFL");
+    (void)call(c, T_NR_CLOSE, (unsigned long)pf1, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_CLOSE, (unsigned long)pf0, 0UL, 0UL, 0UL);
+
+    s = t70_def(T71_OP_PIPE, 0, 0xD004ull);
+    s.addr = u_ptr(T71_FDS_OFF);
+    s.f28 = 0x4000u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, 0u, "T71 D: PIPE O_DIRECT(0x4000) -> 0");
+    pf0 = u_get32(T71_FDS_OFF);
+    pf1 = u_get32(T71_FDS_OFF + 4u);
+    ck(pf0 >= 3u && pf1 >= 3u && pf0 != pf1,
+       "T71 D: PIPE O_DIRECT 写回两个真 fd");
+    (void)call(c, T_NR_CLOSE, (unsigned long)pf1, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_CLOSE, (unsigned long)pf0, 0UL, 0UL, 0UL);
+
+    u_put32(T71_FDS_OFF, 0x12345678u);
+    u_put32(T71_FDS_OFF + 4u, 0x12345678u);
+    s = t70_def(T71_OP_PIPE, 0, 0xD005ull);
+    s.addr = u_ptr(T71_FDS_OFF);
+    s.f28 = 0x80u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T71_ENOPKG),
+         "T71 D: PIPE O_NOTIFICATION_PIPE -> -ENOPKG(-65)");
+    ck_u((unsigned long)u_get32(T71_FDS_OFF), 0x12345678UL,
+         "T71 D: PIPE 失败不写回用户 fds[0]");
+    ck_u((unsigned long)u_get32(T71_FDS_OFF + 4u), 0x12345678UL,
+         "T71 D: PIPE 失败不写回用户 fds[1]");
+
+    for(i = 0u; i < 4u; i++)
+    {
+        s = t70_def(T71_OP_PIPE, 0, 0xD010ull + (unsigned long long)i);
+        s.addr = u_ptr(T71_FDS_OFF);
+        s.f28 = bad_pflags[i];
+        r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+        ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+             "T71 D: PIPE 非法 pipe_flags 位 -> -EINVAL");
+    }
+
+    /* ============ E. PIPE prep 闸门与 SQE flags ============ */
+    fresh(c);
+    r1 = t52_ring(c, &sq1, &cq1, &sqe1);
+
+    s = t70_def(T71_OP_PIPE, 3, 0xE001ull);
+    s.addr = u_ptr(T71_FDS_OFF);
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T71 E: PIPE fd=3 -> -EINVAL");
+    s = t70_def(T71_OP_PIPE, 0, 0xE002ull);
+    s.addr = u_ptr(T71_FDS_OFF);
+    s.off = 5ull;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T71 E: PIPE off=5 -> -EINVAL");
+    s = t70_def(T71_OP_PIPE, 0, 0xE003ull);
+    s.addr = u_ptr(T71_FDS_OFF);
+    r = t71_go3(c, r1, sq1, cq1, sqe1, &s, 1ull);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T71 E: PIPE addr3=1 -> -EINVAL");
+    s = t70_def(T71_OP_PIPE, 0, 0xE004ull);
+    s.addr = u_ptr(T71_FDS_OFF);
+    s.ioprio = 1u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T71 E: PIPE ioprio=1 -> -EINVAL");
+    s = t70_def(T71_OP_PIPE, 0, 0xE005ull);
+    s.addr = 0ull;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T71 E: PIPE addr=0 -> -EFAULT");
+
+    s = t70_def(T71_OP_PIPE, 0, 0xE006ull);
+    s.addr = u_ptr(T71_FDS_OFF);
+    s.len = 7u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, 0u, "T71 E: PIPE len=7 忽略 -> 0");
+
+    s = t70_def(T71_OP_PIPE, 0, 0xE007ull);
+    s.addr = u_ptr(T71_FDS_OFF);
+    s.flags = T71_FIXED_FILE;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, 0u, "T71 E: PIPE flags=FIXED_FILE -> 0");
+
+    s = t70_def(T71_OP_PIPE, 0, 0xE008ull);
+    s.addr = u_ptr(T71_FDS_OFF);
+    s.flags = T71_IO_LINK;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, 0u, "T71 E: PIPE flags=IO_LINK -> 0");
+
+    s = t70_def(T71_OP_PIPE, 0, 0xE009ull);
+    s.addr = u_ptr(T71_FDS_OFF);
+    s.flags = 0x80u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T71 E: PIPE flags=0x80 -> -EINVAL");
+
+    /* ============ F. PIPE 固定槽（1-based→0-based） ============ */
+    fresh(c);
+    r1 = t52_ring(c, &sq1, &cq1, &sqe1);
+    tfd = t52_new_memfd(c, "t71o");
+    memcpy(&g_user[T71_DATA_OFF], "ORIG", 4u);
+    (void)call(c, T_NR_WRITE, (unsigned long)tfd, u_ptr(T71_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, 4, "T71 F: tfd 写 ORIG 4 字节");
+    (void)call(c, T_NR_LSEEK, (unsigned long)tfd, 0UL,
+               (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, 0, "T71 F: tfd lseek 0");
+
+    u_put32(T71_FDS_OFF + 0u, (uint32)tfd);
+    for(i = 1u; i < 7u; i++)
+    {
+        u_put32(T71_FDS_OFF + (i * 4u), T71_ALLOC);
+    }
+    u_put32(T71_FDS_OFF + 28u, (uint32)tfd);
+    t52_reg_ck(c, r1, 2u, u_ptr(T71_FDS_OFF), 8u, 0,
+               "T71 F: REGISTER_FILES 表长 8（槽 0/7=tfd）-> 0");
+
+    s = t70_def(T71_OP_PIPE, 0, 0xF001ull);
+    s.addr = u_ptr(T71_FDS2_OFF);
+    s.findex = 2u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, 0u, "T71 F: PIPE file_index=2 -> 0");
+    ck_u((unsigned long)u_get32(T71_FDS2_OFF), 1u,
+         "T71 F: file_index=2 写回 fds[0]=1（0-based）");
+    ck_u((unsigned long)u_get32(T71_FDS2_OFF + 4u), 2u,
+         "T71 F: file_index=2 写回 fds[1]=2（0-based）");
+
+    ifd0 = t71_install(c, r1, sq1, cq1, sqe1, 0);
+    ck(ifd0 >= 3, "T71 F: 固定槽 0 仍是原文件可安装");
+    (void)call(c, T_NR_LSEEK, (unsigned long)ifd0, 0UL,
+               (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, 0, "T71 F: 槽 0 新 fd lseek 0");
+    memset(&g_user[T71_DATA_OFF + 16u], 0, 8u);
+    (void)call(c, T_NR_READ, (unsigned long)ifd0, u_ptr(T71_DATA_OFF + 16u),
+               4UL, 0UL);
+    ck_ret(c, 4, "T71 F: 槽 0 仍可读原文件 4 字节");
+    ck(memcmp(&g_user[T71_DATA_OFF + 16u], "ORIG", 4u) == 0,
+       "T71 F: 槽 0 内容仍为 ORIG（未被 PIPE 覆盖）");
+    (void)call(c, T_NR_CLOSE, (unsigned long)ifd0, 0UL, 0UL, 0UL);
+
+    ifd0 = t71_install(c, r1, sq1, cq1, sqe1, 1);
+    ifd1 = t71_install(c, r1, sq1, cq1, sqe1, 2);
+    ck(ifd0 >= 3 && ifd1 >= 3, "T71 F: 固定槽 1/2 可安装为真 fd");
+    memcpy(&g_user[T71_DATA_OFF], "PIP1", 4u);
+    (void)call(c, T_NR_WRITE, (unsigned long)ifd1, u_ptr(T71_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, 4, "T71 F: 槽 2（写端）写 PIP1 4 字节");
+    memset(&g_user[T71_DATA_OFF + 16u], 0, 8u);
+    (void)call(c, T_NR_READ, (unsigned long)ifd0, u_ptr(T71_DATA_OFF + 16u),
+               4UL, 0UL);
+    ck_ret(c, 4, "T71 F: 槽 1（读端）读 4 字节");
+    ck(memcmp(&g_user[T71_DATA_OFF + 16u], "PIP1", 4u) == 0,
+       "T71 F: 槽 1/2 读写管道内容一致");
+    (void)call(c, T_NR_CLOSE, (unsigned long)ifd1, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_CLOSE, (unsigned long)ifd0, 0UL, 0UL, 0UL);
+
+    for(i = 3u; i < 7u; i++)
+    {
+        r = t71_install(c, r1, sq1, cq1, sqe1, (int32)i);
+        ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+             "T71 F: 槽 3..6 仍空 -> -EBADF");
+    }
+    ifd7 = t71_install(c, r1, sq1, cq1, sqe1, 7);
+    ck(ifd7 >= 3, "T71 F: 槽 7 原文件仍可安装");
+    (void)call(c, T_NR_CLOSE, (unsigned long)ifd7, 0UL, 0UL, 0UL);
+
+    s = t70_def(T71_OP_PIPE, 0, 0xF002ull);
+    s.addr = u_ptr(T71_FDS2_OFF);
+    s.findex = 1u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, 0u, "T71 F: PIPE file_index=1（覆盖槽 0）-> 0");
+    ck_u((unsigned long)u_get32(T71_FDS2_OFF), 0u,
+         "T71 F: file_index=1 写回 fds[0]=0");
+    ck_u((unsigned long)u_get32(T71_FDS2_OFF + 4u), 1u,
+         "T71 F: file_index=1 写回 fds[1]=1");
+    ifd0 = t71_install(c, r1, sq1, cq1, sqe1, 0);
+    ifd1 = t71_install(c, r1, sq1, cq1, sqe1, 1);
+    ck(ifd0 >= 3 && ifd1 >= 3, "T71 F: 覆盖后槽 0/1 可安装");
+    memcpy(&g_user[T71_DATA_OFF], "OVR!", 4u);
+    (void)call(c, T_NR_WRITE, (unsigned long)ifd1, u_ptr(T71_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, 4, "T71 F: 覆盖后槽 1（写端）写 OVR! 4 字节");
+    memset(&g_user[T71_DATA_OFF + 16u], 0, 8u);
+    (void)call(c, T_NR_READ, (unsigned long)ifd0, u_ptr(T71_DATA_OFF + 16u),
+               4UL, 0UL);
+    ck_ret(c, 4, "T71 F: 覆盖后槽 0（读端）读 4 字节");
+    ck(memcmp(&g_user[T71_DATA_OFF + 16u], "OVR!", 4u) == 0,
+       "T71 F: 槽 0 变成管道（读写 OVR! 一致）");
+    (void)call(c, T_NR_CLOSE, (unsigned long)ifd1, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_CLOSE, (unsigned long)ifd0, 0UL, 0UL, 0UL);
+
+    s = t70_def(T71_OP_PIPE, 0, 0xF003ull);
+    s.addr = u_ptr(T71_FDS2_OFF);
+    s.findex = 2u;
+    s.f28 = T_O_CLOEXEC;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T71 F: 固定槽 + O_CLOEXEC -> -EINVAL");
+
+    s = t70_def(T71_OP_PIPE, 0, 0xF004ull);
+    s.addr = u_ptr(T71_FDS2_OFF);
+    s.findex = 2u;
+    s.f28 = T_O_NONBLOCK;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, 0u, "T71 F: 固定槽 + O_NONBLOCK -> 0");
+    ck_u((unsigned long)u_get32(T71_FDS2_OFF), 1u,
+         "T71 F: O_NONBLOCK 写回 fds[0]=1");
+    ck_u((unsigned long)u_get32(T71_FDS2_OFF + 4u), 2u,
+         "T71 F: O_NONBLOCK 写回 fds[1]=2");
+    ifd1 = t71_install(c, r1, sq1, cq1, sqe1, 2);
+    ck(ifd1 >= 3, "T71 F: 槽 2 可安装");
+    (void)fcntl_call(c, (unsigned long)ifd1, T_F_GETFL, 0UL);
+    ck_ret(c, (int32)(T_O_WRONLY | T_O_NONBLOCK),
+           "T71 F: 槽 2 写端 F_GETFL 带 O_NONBLOCK");
+    (void)call(c, T_NR_CLOSE, (unsigned long)ifd1, 0UL, 0UL, 0UL);
+
+    ifd7 = t71_install(c, r1, sq1, cq1, sqe1, 7);
+    ck(ifd7 >= 3, "T71 F: 槽 7 原文件在（次槽越界前）");
+    (void)call(c, T_NR_CLOSE, (unsigned long)ifd7, 0UL, 0UL, 0UL);
+    s = t70_def(T71_OP_PIPE, 0, 0xF005ull);
+    s.addr = u_ptr(T71_FDS2_OFF);
+    s.findex = 8u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T71 F: file_index=8（次槽越界）-> -EINVAL");
+    r = t71_install(c, r1, sq1, cq1, sqe1, 7);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T71 F: 次槽越界后槽 7 已清空 -> -EBADF");
+
+    /* ============ G. ALLOC / 未注册 / 表满 / 回滚 ============ */
+    fresh(c);
+    r1 = t52_ring(c, &sq1, &cq1, &sqe1);
+    tfd = t52_new_memfd(c, "t71a");
+    u_put32(T71_FDS_OFF + 0u, (uint32)tfd);
+    for(i = 1u; i < 7u; i++)
+    {
+        u_put32(T71_FDS_OFF + (i * 4u), T71_ALLOC);
+    }
+    u_put32(T71_FDS_OFF + 28u, (uint32)tfd);
+    t52_reg_ck(c, r1, 2u, u_ptr(T71_FDS_OFF), 8u, 0,
+               "T71 G: REGISTER_FILES 表长 8（槽 0/7=tfd）-> 0");
+
+    s = t70_def(T71_OP_PIPE, 0, 0x9001ull);
+    s.addr = u_ptr(T71_FDS2_OFF);
+    s.findex = T71_ALLOC;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, 0u, "T71 G: PIPE ALLOC -> 0");
+    ck_u((unsigned long)u_get32(T71_FDS2_OFF), 1u,
+         "T71 G: ALLOC 写回最低空槽 1");
+    ck_u((unsigned long)u_get32(T71_FDS2_OFF + 4u), 2u,
+         "T71 G: ALLOC 写回第二个空槽 2");
+    ifd0 = t71_install(c, r1, sq1, cq1, sqe1, 1);
+    ifd1 = t71_install(c, r1, sq1, cq1, sqe1, 2);
+    ck(ifd0 >= 3 && ifd1 >= 3, "T71 G: ALLOC 后槽 1/2 可安装");
+    memcpy(&g_user[T71_DATA_OFF], "ALLC", 4u);
+    (void)call(c, T_NR_WRITE, (unsigned long)ifd1, u_ptr(T71_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, 4, "T71 G: ALLOC 写端写 ALLC 4 字节");
+    memset(&g_user[T71_DATA_OFF + 16u], 0, 8u);
+    (void)call(c, T_NR_READ, (unsigned long)ifd0, u_ptr(T71_DATA_OFF + 16u),
+               4UL, 0UL);
+    ck_ret(c, 4, "T71 G: ALLOC 读端读 4 字节");
+    ck(memcmp(&g_user[T71_DATA_OFF + 16u], "ALLC", 4u) == 0,
+       "T71 G: ALLOC 管道真读写一致");
+
+    s = t70_def(T71_OP_PIPE, 0, 0x9002ull);
+    s.addr = u_ptr(T71_FDS2_OFF);
+    s.findex = T71_ALLOC;
+    s.f28 = T_O_CLOEXEC;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T71 G: ALLOC + O_CLOEXEC -> -EINVAL");
+
+    s = t70_def(T71_OP_PIPE, 0, 0x9003ull);
+    s.addr = 1ull;
+    s.findex = 4u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T71 G: 固定槽 + 坏指针 addr=1 -> -EFAULT");
+    r = t71_install(c, r1, sq1, cq1, sqe1, 3);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T71 G: 写回失败回滚后槽 3 为空 -> -EBADF");
+    r = t71_install(c, r1, sq1, cq1, sqe1, 4);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T71 G: 写回失败回滚后槽 4 为空 -> -EBADF");
+
+    fresh(c);
+    r1 = t52_ring(c, &sq1, &cq1, &sqe1);
+    tfd = t52_new_memfd(c, "t71f");
+    u_put32(T71_FDS_OFF + 0u, (uint32)tfd);
+    u_put32(T71_FDS_OFF + 4u, (uint32)tfd);
+    t52_reg_ck(c, r1, 2u, u_ptr(T71_FDS_OFF), 2u, 0,
+               "T71 G: REGISTER_FILES 表长 2 全满 -> 0");
+    s = t70_def(T71_OP_PIPE, 0, 0x9004ull);
+    s.addr = u_ptr(T71_FDS2_OFF);
+    s.findex = T71_ALLOC;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENFILE),
+         "T71 G: 表满 ALLOC -> -ENFILE");
+    s = t70_def(T71_OP_PIPE, 0, 0x9005ull);
+    s.addr = 1ull;
+    s.findex = T71_ALLOC;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENFILE),
+         "T71 G: 表满 ALLOC + 坏指针 -> -ENFILE（容量先于 EFAULT）");
+
+    fresh(c);
+    r1 = t52_ring(c, &sq1, &cq1, &sqe1);
+    u_put32(T71_FDS2_OFF, 0x12345678u);
+    u_put32(T71_FDS2_OFF + 4u, 0x12345678u);
+    s = t70_def(T71_OP_PIPE, 0, 0x9006ull);
+    s.addr = u_ptr(T71_FDS2_OFF);
+    s.findex = 1u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T71_ENXIO),
+         "T71 G: 未注册固定表 file_index=1 -> -ENXIO(-6)");
+    ck_u((unsigned long)u_get32(T71_FDS2_OFF), 0x12345678UL,
+         "T71 G: 未注册 -ENXIO 不写回用户 fds[0]");
+    s = t70_def(T71_OP_PIPE, 0, 0x9007ull);
+    s.addr = u_ptr(T71_FDS2_OFF);
+    s.findex = T71_ALLOC;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENFILE),
+         "T71 G: 未注册固定表 ALLOC -> -ENFILE");
+
+    fresh(c);
+    r1 = t52_ring(c, &sq1, &cq1, &sqe1);
+    tfd = t52_new_memfd(c, "t71g");
+    u_put32(T71_FDS_OFF + 0u, (uint32)tfd);
+    u_put32(T71_FDS_OFF + 4u, T71_ALLOC);
+    u_put32(T71_FDS_OFF + 8u, T71_ALLOC);
+    u_put32(T71_FDS_OFF + 12u, (uint32)tfd);
+    t52_reg_ck(c, r1, 2u, u_ptr(T71_FDS_OFF), 4u, 0,
+               "T71 G: REGISTER_FILES 表长 4（槽 0/3=tfd）-> 0");
+    ifd0 = t71_install(c, r1, sq1, cq1, sqe1, 3);
+    ck(ifd0 >= 3, "T71 G: 表长 4 槽 3 可安装");
+    s = t70_def(T71_OP_PIPE, 0, 0x9008ull);
+    s.addr = u_ptr(T71_FDS2_OFF);
+    s.findex = 4u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T71 G: 表长 4 file_index=4 -> -EINVAL");
+    r = t71_install(c, r1, sq1, cq1, sqe1, 3);
+    ck_u((unsigned long)r, (unsigned long)(-T_EBADF),
+         "T71 G: 表长 4 越界回滚后槽 3 为空 -> -EBADF");
+}
+
+/* T71 覆盖率补测：READV_FIXED/WRITEV_FIXED 失败与短读、PIPE 池满/表越界/fd 满/
+ * 写回失败回滚/ofd 池耗尽（bind 第一、第二端失败）。 */
+static int t71c_open(t_ctx *c)
+{
+    g_stat_rc = 0;
+    g_stat_size = 64u;
+    g_stat_mode = 0u;
+    u_put_str(T_PATH_OFF, "/t71.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               0UL, 0UL);
+    if(!c->ret_written || ((int32)c->ret < 3))
+    {
+        return -1;
+    }
+    return (int)(int32)c->ret;
+}
+
+static void t_t71cov(t_ctx *c)
+{
+    unsigned long sq1, cq1, sqe1;
+    unsigned long sq0, cq0, sqe0;
+    unsigned long b0, b1, iov;
+    int r1, mfd, fd;
+    int rings[4];
+    int32 r;
+    uint32 i, j, k;
+    uint32 full;
+    t70_spec s;
+
+    b0 = u_ptr(T71_B0_OFF);
+    b1 = u_ptr(T71_B1_OFF);
+    iov = u_ptr(T71_IOV_OFF);
+
+    /* ---- 1. READV_FIXED/WRITEV_FIXED：off>32 位、rw 失败、短读 break ---- */
+    fresh(c);
+    r1 = t52_ring(c, &sq1, &cq1, &sqe1);
+    mfd = t52_new_memfd(c, "t71c");
+    t52_iov(T71_IOV_OFF, 0u, b0, 4096u);
+    t52_iov(T71_IOV_OFF, 1u, b1, 4096u);
+    t52_reg_ck(c, r1, 0u, iov, 2u, 0, "T71C: REGISTER_BUFFERS 2x4096 -> 0");
+
+    t52_iov(T71_IOV_OFF, 0u, b0, 4u);
+    s = t70_def(T71_OP_WRITEV_FIXED, mfd, 0xC001ull);
+    s.off = 0x100000000ull;
+    s.addr = (unsigned long long)iov;
+    s.len = 1u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T71C: WRITEV_FIXED off=0x100000000 -> -EINVAL");
+
+    s = t70_def(T71_OP_WRITEV_FIXED, mfd, 0xC002ull);
+    s.off = 0xFFFFFF00ull;
+    s.addr = (unsigned long long)iov;
+    s.len = 1u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck(r < 0, "T71C: WRITEV_FIXED off 超 memfd 上限 -> 负错误码");
+
+    memcpy(&g_user[T71_B0_OFF], "xyz", 3u);
+    t52_iov(T71_IOV_OFF, 0u, b0, 3u);
+    s = t70_def(T71_OP_WRITEV_FIXED, mfd, 0xC003ull);
+    s.off = 100ull;
+    s.addr = (unsigned long long)iov;
+    s.len = 1u;
+    s.bindex = 0u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, 3u, "T71C: WRITEV_FIXED off=100 写 3 字节");
+
+    memset(&g_user[T71_B1_OFF], 0, 8u);
+    t52_iov(T71_IOV_OFF, 0u, b1, 5u);
+    s = t70_def(T71_OP_READV_FIXED, mfd, 0xC004ull);
+    s.off = 100ull;
+    s.addr = (unsigned long long)iov;
+    s.len = 1u;
+    s.bindex = 1u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, 3u, "T71C: READV_FIXED 短读 iov=5 只回 3 -> 3");
+    ck(memcmp(&g_user[T71_B1_OFF], "xyz", 3u) == 0,
+       "T71C: 短读内容=xyz（break 生效）");
+
+    /* ---- 2. PIPE file_index 首槽越界 -> -EINVAL(29177) ---- */
+    fresh(c);
+    r1 = t52_ring(c, &sq1, &cq1, &sqe1);
+    for(i = 0u; i < 8u; i++)
+    {
+        u_put32(T71_FDS_OFF + (i * 4u), T71_ALLOC);
+    }
+    t52_reg_ck(c, r1, 2u, u_ptr(T71_FDS_OFF), 8u, 0,
+               "T71C: REGISTER_FILES 表长 8 全 ALLOC -> 0");
+    s = t70_def(T71_OP_PIPE, 0, 0xC101ull);
+    s.addr = u_ptr(T71_FDS2_OFF);
+    s.findex = 9u;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
+         "T71C: PIPE file_index=9（首槽 >= 表长）-> -EINVAL");
+
+    /* ---- 3. PIPE 管道池满（8 条）-> lx_pipe_alloc 失败 -ENFILE(29195) ---- */
+    fresh(c);
+    r1 = t52_ring(c, &sq1, &cq1, &sqe1);
+    rings[0] = r1;
+    for(i = 0u; i < 16u; i++)
+    {
+        u_put32(T71_FDS_OFF + (i * 4u), T71_ALLOC);
+    }
+    t52_reg_ck(c, r1, 2u, u_ptr(T71_FDS_OFF), 16u, 0,
+               "T71C: 池满前 ring0 REGISTER_FILES 16 ALLOC -> 0");
+    for(i = 0u; i < 4u; i++)
+    {
+        s = t70_def(T71_OP_PIPE, 0, 0xC201ull + (unsigned long long)i);
+        s.addr = u_ptr(T71_FDS2_OFF);
+        s.findex = T71_ALLOC;
+        r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+        ck_u((unsigned long)r, 0u, "T71C: ring0 固定槽建 4 条管道 -> 0");
+    }
+    r1 = t52_ring(c, &sq1, &cq1, &sqe1);
+    rings[1] = r1;
+    t52_reg_ck(c, r1, 2u, u_ptr(T71_FDS_OFF), 16u, 0,
+               "T71C: 池满前 ring1 REGISTER_FILES 16 ALLOC -> 0");
+    for(i = 0u; i < 4u; i++)
+    {
+        s = t70_def(T71_OP_PIPE, 0, 0xC210ull + (unsigned long long)i);
+        s.addr = u_ptr(T71_FDS2_OFF);
+        s.findex = T71_ALLOC;
+        r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+        ck_u((unsigned long)r, 0u, "T71C: ring1 固定槽建 4 条管道 -> 0");
+    }
+    r1 = t52_ring(c, &sq1, &cq1, &sqe1);
+    s = t70_def(T71_OP_PIPE, 0, 0xC220ull);
+    s.addr = u_ptr(T71_FDS2_OFF);
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENFILE),
+         "T71C: 管道池满后普通 PIPE -> -ENFILE");
+
+    /* ---- 4. PIPE 进程 fd 表满（i0<0）-> -ENFILE(29200) ---- */
+    fresh(c);
+    r1 = t52_ring(c, &sq1, &cq1, &sqe1);
+    for(i = 0u; i < 7u; i++)
+    {
+        fd = t71c_open(c);
+        ck(fd >= 3, "T71C: 填满 fd 表 open #7");
+    }
+    s = t70_def(T71_OP_PIPE, 0, 0xC301ull);
+    s.addr = u_ptr(T71_FDS2_OFF);
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENFILE),
+         "T71C: fd 表满 PIPE 首端分配失败 -> -ENFILE");
+
+    /* ---- 5. PIPE 仅剩 1 个 fd 槽（i1<0）-> -ENFILE(29206/29207) ---- */
+    fresh(c);
+    r1 = t52_ring(c, &sq1, &cq1, &sqe1);
+    for(i = 0u; i < 6u; i++)
+    {
+        fd = t71c_open(c);
+        ck(fd >= 3, "T71C: 留 1 槽 open");
+    }
+    s = t70_def(T71_OP_PIPE, 0, 0xC401ull);
+    s.addr = u_ptr(T71_FDS2_OFF);
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENFILE),
+         "T71C: 仅剩 1 槽 PIPE 次端分配失败 -> -ENFILE");
+
+    /* ---- 6. PIPE 普通路径写回失败回滚(29285..29295) ---- */
+    fresh(c);
+    r1 = t52_ring(c, &sq1, &cq1, &sqe1);
+    s = t70_def(T71_OP_PIPE, 0, 0xC501ull);
+    s.addr = 1ull;
+    r = t71_go(c, r1, sq1, cq1, sqe1, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_EFAULT),
+         "T71C: PIPE 普通路径 addr=1 写回失败 -> -EFAULT");
+
+    /* ---- 7. ofd 池耗尽：bind 第一端/第二端失败(29224..29237) ---- */
+    fresh(c);
+    r1 = t52_ring(c, &sq0, &cq0, &sqe0);
+    rings[0] = r1;
+    for(k = 1u; k < 4u; k++)
+    {
+        memset(&g_user[T19_P_OFF], 0, 128u);
+        (void)call(c, T_NR_IO_URING_SETUP, 8UL, u_ptr(T19_P_OFF), 0UL, 0UL);
+        ck(c->ret_written && ((int32)c->ret >= 3), "T71C: setup ring");
+        rings[k] = (int)(int32)c->ret;
+    }
+    for(i = 0u; i < 16u; i++)
+    {
+        u_put32(T71_FDS_OFF + (i * 4u), 0xFFFFFFFFu);
+    }
+    for(k = 0u; k < 4u; k++)
+    {
+        t52_reg_ck(c, rings[k], 2u, u_ptr(T71_FDS_OFF), 16u, 0,
+                   "T71C: REGISTER_FILES 16 个空槽 -> 0");
+    }
+    full = 0u;
+    for(k = 0u; (k < 4u) && (full == 0u); k++)
+    {
+        for(j = 0u; (j < 16u) && (full == 0u); j++)
+        {
+            fd = t71c_open(c);
+            if(fd < 0)
+            {
+                full = 1u;
+                break;
+            }
+            u_put32(T71_FDS2_OFF, (uint32)fd);
+            t52_upd_hdr(T71_FDS_OFF, j, 0u, u_ptr(T71_FDS2_OFF));
+            (void)call(c, T_NR_IO_URING_REGISTER, (unsigned long)rings[k],
+                       6UL, u_ptr(T71_FDS_OFF), 1UL);
+            ck_ret(c, 1, "T71C: FILES_UPDATE 占一个 ofd");
+            (void)call(c, T_NR_CLOSE, (unsigned long)fd, 0UL, 0UL, 0UL);
+        }
+    }
+    ck(full == 1u, "T71C: ofd 池已耗尽（open 失败）");
+
+    s = t70_def(T71_OP_PIPE, 0, 0xC601ull);
+    s.addr = u_ptr(T71_FDS2_OFF);
+    r = t71_go(c, rings[0], sq0, cq0, sqe0, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENFILE),
+         "T71C: ofd 池满 PIPE 首端 bind 失败 -> -ENFILE");
+
+    u_put32(T71_FDS2_OFF, 0xFFFFFFFFu);
+    t52_upd_hdr(T71_FDS_OFF, 0u, 0u, u_ptr(T71_FDS2_OFF));
+    (void)call(c, T_NR_IO_URING_REGISTER, (unsigned long)rings[0], 6UL,
+               u_ptr(T71_FDS_OFF), 1UL);
+    ck_ret(c, 1, "T71C: FILES_UPDATE 清槽释放 1 个 ofd");
+    s = t70_def(T71_OP_PIPE, 0, 0xC602ull);
+    s.addr = u_ptr(T71_FDS2_OFF);
+    r = t71_go(c, rings[0], sq0, cq0, sqe0, &s);
+    ck_u((unsigned long)r, (unsigned long)(-T_ENFILE),
+         "T71C: 仅剩 1 个 ofd PIPE 次端 bind 失败 -> -ENFILE");
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 #if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
@@ -53144,6 +54287,8 @@ int main(void)
     t_t69(&c);
     t_t70(&c);
     t_t70cov(&c);
+    t_t71(&c);
+    t_t71cov(&c);
 #if (ARKRTOS_USE_PAGING_DEMAND == 1)
     t_mapfixed(&c);
 #endif

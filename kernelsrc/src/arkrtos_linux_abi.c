@@ -849,6 +849,7 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_ENOENT                   (2)
 #define LX_EIO                      (5)
 #define LX_ENXIO                    (6)     /* T52：io_uring 未注册 */
+#define LX_ENOPKG                   (65)    /* T71：PIPE O_NOTIFICATION_PIPE 无 watch_queue */
 #define LX_E2BIG                    (7)
 #define LX_ENOEXEC                  (8)
 #define LX_EBADF                    (9)
@@ -1488,6 +1489,7 @@ typedef struct
 #define LX_O_NONBLOCK               (0x800u)
 #define LX_O_ASYNC                  (0x2000u)   /* U-29：SIGIO 通知开关位（F_SETFL 认它） */
 #define LX_O_CLOEXEC                (0x80000u)   /* openat / dup3 / pipe2 / socket 都记，exec 时据此还槽 */
+#define LX_O_DIRECT                 (0x4000u)    /* T71：io_uring PIPE 接受 O_DIRECT 但空操作 */
 #define LX_O_EXCL                   (0x80u)     /* T2b：openat2 的旗标白名单里认它 */
 #define LX_O_DIRECTORY              (0x10000u)  /* 目录打开（本层由来 open 自己判，旗标只做白名单） */
 #define LX_O_NOFOLLOW               (0x20000u)  /* 本层没有 symlink，认下来是空操作 */
@@ -2662,6 +2664,9 @@ static lx_xattr_t s_xattr[LX_XATTR_MAX];
 #define LX_URING_OP_LISTEN          (57u)   /* T69：listen(2) 受限实现（SOCKET 档） */
 #define LX_URING_OP_MSG_RING        (40u)   /* T70：跨环消息投递（八档全编入） */
 #define LX_URING_OP_URING_CMD       (46u)   /* T70：设备命令通道（八档全编入，本层一律 -EOPNOTSUPP） */
+#define LX_URING_OP_READV_FIXED     (60u)   /* T71：注册缓冲 iovec 读（八档全编入） */
+#define LX_URING_OP_WRITEV_FIXED    (61u)   /* T71：注册缓冲 iovec 写（八档全编入） */
+#define LX_URING_OP_PIPE            (62u)   /* T71：建管道（八档全编入） */
 #define LX_URING_CANCEL_MASK        (0x3Fu) /* T68：合法 cancel_flags 掩码 */
 #define LX_URING_XCQE_MAX           (32u)   /* T68：每环多条追加取消 CQE 上限（16+16） */
 
@@ -26941,6 +26946,91 @@ static int32 lx_uring_rwv(const lx_fd_t *f, unsigned long uvec, uint32 cnt,
     return total;
 }
 
+/* T71：READV_FIXED/WRITEV_FIXED —— 注册缓冲表 bv[bindex] 的 iovec 版读写。
+ * 每段必须完整落在 [base, base+blen] 内，零长段 -EFAULT（与普通 READV 跳过零长
+ * 段不同）；单段 > 32 位或总长 > MAX_RW_COUNT(0x7FFFF000) → -EINVAL；先整体校验
+ * 再逐段复用 lx_uring_rw，短读/短写即停；off=~0 走 OFD 游标并推进。 */
+static int32 lx_uring_rwv_fixed(const lx_fd_t *f, unsigned long uvec, uint32 cnt,
+                                lx_u64 off, uint8 is_write,
+                                unsigned long base, unsigned long blen)
+{
+    uint32 i;
+    uint32 pos;
+    uint8  advance = 0u;
+    int32  total = 0;
+    lx_u64 tot = 0ull;
+
+    for(i = 0u; i < cnt; i++)
+    {
+        unsigned long b = 0ul;
+        unsigned long l = 0ul;
+
+        if(lx_iov_get(uvec, i, &b, &l) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        if(l == 0ul)
+        {
+            return -LX_EFAULT;
+        }
+        if(l > 0x7FFFFFFFul)
+        {
+            return -LX_EINVAL;
+        }
+        if((b < base) || ((b - base) > blen) ||
+           (l > (blen - (b - base))))
+        {
+            return -LX_EFAULT;
+        }
+        tot += (lx_u64)l;
+        if(tot > 0x7FFFF000ull)
+        {
+            return -LX_EINVAL;
+        }
+    }
+    if(cnt == 0u)
+    {
+        return 0;
+    }
+    if(off == (lx_u64)~0ull)
+    {
+        pos = lx_ofd_f(f)->off;
+        advance = 1u;
+    }
+    else
+    {
+        if(off > 0xFFFFFFFFull)
+        {
+            return -LX_EINVAL;
+        }
+        pos = (uint32)off;
+    }
+    for(i = 0u; i < cnt; i++)
+    {
+        unsigned long b = 0ul;
+        unsigned long l = 0ul;
+        int32 rc;
+
+        (void)lx_iov_get(uvec, i, &b, &l);
+        rc = lx_uring_rw(f, b, (uint32)l, (lx_u64)pos, is_write);
+        if(rc < 0)
+        {
+            return (total > 0) ? total : rc;
+        }
+        total += rc;
+        pos += (uint32)rc;
+        if((uint32)rc < (uint32)l)
+        {
+            break;
+        }
+    }
+    if(advance != 0u)
+    {
+        lx_ofd_f(f)->off = pos;
+    }
+    return total;
+}
+
 /* T52：取本次 SQE 指向的文件 —— 普通 fd 走 lx_fd_find，IOSQE_FIXED_FILE
  * 走固定文件表下标（越界/空槽返回 NULL → 调用方回 -EBADF）。 */
 static const lx_fd_t *lx_uring_pick_file(int32 oi, uint8 is_fixed, int32 fd)
@@ -27028,7 +27118,7 @@ static int32 lx_xattr_get_size0(const char *path, const char *name)
     return (int32)p_a->vlen;
 }
 
-/* probe：已实现的 opcode 位（T70 起八档加 40/46：都无 36 位、仅 SELECT 39 位、仅 SOCKET 47 位、SELECT+SOCKET 50 位；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1，无 SELECT 档 epoll/poll 不编，29/6/7 位为 0）。 */
+/* probe：已实现的 opcode 位（T71 起八档加 60/61/62：都无 39 位、仅 SELECT 42 位、仅 SOCKET 50 位、SELECT+SOCKET 53 位；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1，无 SELECT 档 epoll/poll 不编，29/6/7 位为 0）。 */
 static uint8 lx_uring_op_supported(uint32 op)
 {
     switch(op)
@@ -27072,6 +27162,9 @@ static uint8 lx_uring_op_supported(uint32 op)
     case LX_URING_OP_ASYNC_CANCEL:  /* T68：io_uring 异步取消（八档全编入） */
     case LX_URING_OP_MSG_RING:      /* T70：跨环消息投递（八档全编入） */
     case LX_URING_OP_URING_CMD:     /* T70：设备命令通道（八档全编入） */
+    case LX_URING_OP_READV_FIXED:   /* T71：注册缓冲 iovec 读（八档全编入） */
+    case LX_URING_OP_WRITEV_FIXED:  /* T71：注册缓冲 iovec 写（八档全编入） */
+    case LX_URING_OP_PIPE:          /* T71：建管道（八档全编入） */
     case LX_URING_OP_SPLICE:
     case LX_URING_OP_TEE:
     case LX_URING_OP_SHUTDOWN:
@@ -27255,7 +27348,10 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
             (opcode != LX_URING_OP_BIND) &&
             (opcode != LX_URING_OP_LISTEN) &&
             (opcode != LX_URING_OP_MSG_RING) &&
-            (opcode != LX_URING_OP_URING_CMD)))
+            (opcode != LX_URING_OP_URING_CMD) &&
+            (opcode != LX_URING_OP_READV_FIXED) &&
+            (opcode != LX_URING_OP_WRITEV_FIXED) &&
+            (opcode != LX_URING_OP_PIPE)))
         {
             return -LX_EINVAL;      /* unknown SQE flag */
         }
@@ -29004,6 +29100,254 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
             return -LX_EBADF;
         }
         return lx_uring_rwv(f, (unsigned long)addr, len, off, 1u);
+    /* T71：io_uring PIPE(62) —— addr@16=int[2] 写回 fd/槽号、rw_flags@28=pipe_flags
+     * （白名单 O_CLOEXEC|O_NONBLOCK|O_DIRECT；0x80 O_NOTIFICATION_PIPE → -ENOPKG）、
+     * file_index@44 固定槽（1-based，读端槽 fi-1、写端槽 fi；ALLOC 取最低两个空槽）、
+     * fd@4/off@8/addr3@48/ioprio@2 非 0 → -EINVAL、len@24 忽略。普通路径按
+     * lx_pipe2 口径建管道；固定路径固定+CLOEXEC → -EINVAL、未注册 -ENXIO、ALLOC
+     * 满 -ENFILE、越界 -EINVAL，成功写回 0-based 槽号；写回失败两槽回滚 → -EFAULT。 */
+    case LX_URING_OP_PIPE:
+    {
+        int32  fds2[2];
+        int32  pi;
+        int32  i0;
+        int32  i1;
+        uint32 pflags = f28;
+        uint32 fi = (uint32)sin;
+        uint32 s0 = 0u;
+        uint32 s1 = 0u;
+        uint16 fl0;
+        uint16 fl1;
+
+        if((ioprio != 0u) || (fd != 0) || (off != 0ull) || (addr3 != 0ull))
+        {
+            return -LX_EINVAL;
+        }
+        if((pflags & 0x80u) != 0u)
+        {
+            return -LX_ENOPKG;          /* O_NOTIFICATION_PIPE/O_EXCL */
+        }
+        if((pflags & ~((uint32)LX_O_CLOEXEC | (uint32)LX_O_NONBLOCK |
+                       (uint32)LX_O_DIRECT)) != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if(fi != 0u)
+        {
+            if((pflags & (uint32)LX_O_CLOEXEC) != 0u)
+            {
+                return -LX_EINVAL;      /* WSL：固定槽 + O_CLOEXEC → -EINVAL */
+            }
+            if(fi == LX_URING_FILE_INDEX_ALLOC)
+            {
+                uint32 k;
+                uint32 found = 0u;
+
+                if(s_uring[oi].ff_n == 0u)
+                {
+                    return -LX_ENFILE;
+                }
+                for(k = 0u; (k < (uint32)s_uring[oi].ff_n) && (found < 2u); k++)
+                {
+                    if((k >= LX_URING_FIXED_FILES_MAX) ||
+                       ((s_uring[oi].ff_used & (1u << k)) != 0u))
+                    {
+                        continue;
+                    }
+                    if(found == 0u) { s0 = k; }
+                    else            { s1 = k; }
+                    found++;
+                }
+                if(found < 2u)
+                {
+                    return -LX_ENFILE;
+                }
+            }
+            else
+            {
+                if(s_uring[oi].ff_n == 0u)
+                {
+                    return -LX_ENXIO;
+                }
+                s0 = fi - 1u;
+                s1 = fi;
+                if((s0 >= (uint32)s_uring[oi].ff_n) ||
+                   (s0 >= (uint32)LX_URING_FIXED_FILES_MAX))
+                {
+                    return -LX_EINVAL;
+                }
+                if((s1 >= (uint32)s_uring[oi].ff_n) ||
+                   (s1 >= (uint32)LX_URING_FIXED_FILES_MAX))
+                {
+                    /* WSL 6.18 实测：次槽越界时第一槽已被清，原文件不恢复。 */
+                    lx_uring_ff_clear(oi, s0);
+                    return -LX_EINVAL;
+                }
+            }
+        }
+        if(addr == 0ull)
+        {
+            return -LX_EFAULT;
+        }
+        pi = lx_pipe_alloc();
+        if(pi < 0)
+        {
+            return -LX_ENFILE;
+        }
+        i0 = lx_fd_free_idx();
+        if(i0 < 0)
+        {
+            return -LX_ENFILE;
+        }
+        s_fd[i0].used = 1u;
+        i1 = lx_fd_free_idx();
+        if(i1 < 0)
+        {
+            s_fd[i0].used = 0u;
+            return -LX_ENFILE;
+        }
+        s_pipe[pi].used    = 1u;
+        s_pipe[pi].readers = 1u;
+        s_pipe[pi].writers = 1u;
+        s_pipe[pi].head    = 0u;
+        s_pipe[pi].tail    = 0u;
+        s_pipe[pi].count   = 0u;
+        fl0 = (uint16)LX_O_RDONLY;
+        fl1 = (uint16)LX_O_WRONLY;
+        if((pflags & (uint32)LX_O_NONBLOCK) != 0u)
+        {
+            fl0 |= (uint16)LX_O_NONBLOCK;
+            fl1 |= (uint16)LX_O_NONBLOCK;
+        }
+        if(lx_fd_bind_ofd((uint32)i0, fl0, 0u, 0) < 0)
+        {
+            s_pipe[pi].used = 0u;
+            s_fd[i0].used = 0u;
+            s_fd[i1].used = 0u;
+            return -LX_ENFILE;
+        }
+        if(lx_fd_bind_ofd((uint32)i1, fl1, 0u, 0) < 0)
+        {
+            lx_ofd_unref_by_idx(s_fd[i0].ofdi);
+            s_fd[i0].ofdi = 0u;
+            s_fd[i0].ofd  = 0u;
+            s_fd[i0].used = 0u;
+            s_fd[i1].used = 0u;
+            s_pipe[pi].used = 0u;
+            return -LX_ENFILE;
+        }
+        s_fd[i0].kind     = LX_FD_PIPE_R;
+        s_fd[i0].pipe     = (uint8)pi;
+        s_fd[i0].size     = 0u;
+        s_fd[i0].path[0]  = 0;
+        s_fd[i0].wr       = 0u;
+        s_fd[i1].used     = 1u;
+        s_fd[i1].kind     = LX_FD_PIPE_W;
+        s_fd[i1].pipe     = (uint8)pi;
+        s_fd[i1].size     = 0u;
+        s_fd[i1].path[0]  = 0;
+        s_fd[i1].wr       = 0u;
+        s_fd[i0].cloexec = ((pflags & (uint32)LX_O_CLOEXEC) != 0u) ? 1u : 0u;
+        s_fd[i1].cloexec = s_fd[i0].cloexec;
+
+        if(fi != 0u)
+        {
+            /* 读端装 s0、写端装 s1（允许覆盖已有槽）；写回失败两槽回滚。 */
+            lx_uring_ff_clear(oi, s0);
+            s_uring[oi].ff[s0] = s_fd[i0];
+            lx_uring_ref_inc(&s_uring[oi].ff[s0]);
+            s_uring[oi].ff_used |= (1u << s0);
+            s_uring[oi].ff[s0].cloexec = 0u;
+            lx_uring_ff_clear(oi, s1);
+            s_uring[oi].ff[s1] = s_fd[i1];
+            lx_uring_ref_inc(&s_uring[oi].ff[s1]);
+            s_uring[oi].ff_used |= (1u << s1);
+            s_uring[oi].ff[s1].cloexec = 0u;
+            (void)lx_fd_release(lx_proc_cur(), (uint32)i0);
+            (void)lx_fd_release(lx_proc_cur(), (uint32)i1);
+            fds2[0] = (int32)s0;
+            fds2[1] = (int32)s1;
+            if(arkrtos_copy_to_user((void *)(unsigned long)addr, fds2,
+                                    (uint32)sizeof(fds2)) != 0)
+            {
+                lx_uring_ff_clear(oi, s0);
+                lx_uring_ff_clear(oi, s1);
+                return -LX_EFAULT;
+            }
+            return 0;
+        }
+        fds2[0] = (int32)(3 + i0);
+        fds2[1] = (int32)(3 + i1);
+        if(arkrtos_copy_to_user((void *)(unsigned long)addr, fds2,
+                                (uint32)sizeof(fds2)) != 0)
+        {
+            /* 用户地址写不进去：把刚建的两端整条撤回，不留半条管道。 */
+            s_pipe[pi].used    = 0u;
+            s_pipe[pi].count   = 0u;
+            s_pipe[pi].readers = 0u;
+            s_pipe[pi].writers = 0u;
+            lx_ofd_unref_by_idx(s_fd[i0].ofdi);
+            lx_ofd_unref_by_idx(s_fd[i1].ofdi);
+            s_fd[i0].ofdi = 0u; s_fd[i0].ofd = 0u;
+            s_fd[i1].ofdi = 0u; s_fd[i1].ofd = 0u;
+            s_fd[i0].used = 0u;
+            s_fd[i1].used = 0u;
+            return -LX_EFAULT;
+        }
+        return 0;
+    }
+    /* T71：io_uring READV_FIXED(60)/WRITEV_FIXED(61) —— addr@16=iovec*、
+     * len@24=nr_iovs、buf_index@40 选注册缓冲、off@8=ki_pos（~0 走游标）、
+     * addr3/rw_flags 忽略；ioprio 非 0 -EINVAL → 预读 iovec 数组（坏指针
+     * -EFAULT、nr>LX_IOV_MAX -EINVAL）→ pick_file(-EBADF) → 种类(-EOPNOTSUPP：
+     * 普通文件只读、memfd 可读写、其它种类不做) → buf_index 越界 -EFAULT →
+     * 每段零长/越界 -EFAULT、总长超限 -EINVAL → 逐段 lx_uring_rw。 */
+    case LX_URING_OP_READV_FIXED:
+    case LX_URING_OP_WRITEV_FIXED:
+    {
+        unsigned long uvec = (unsigned long)addr;
+        uint32 k;
+
+        if(ioprio != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if(len > LX_IOV_MAX)
+        {
+            return -LX_EINVAL;
+        }
+        for(k = 0u; k < len; k++)
+        {
+            unsigned long b = 0ul;
+            unsigned long l = 0ul;
+
+            if(lx_iov_get(uvec, k, &b, &l) != 0)
+            {
+                return -LX_EFAULT;
+            }
+        }
+        f = lx_uring_pick_file(oi, is_fixed, fd);
+        if(f == 0)
+        {
+            return -LX_EBADF;
+        }
+        if((f->kind != LX_FD_FILE) && (f->kind != LX_FD_MEMFD))
+        {
+            return -LX_EOPNOTSUPP;
+        }
+        if((opcode == LX_URING_OP_WRITEV_FIXED) && (f->kind != LX_FD_MEMFD))
+        {
+            return -LX_EOPNOTSUPP;
+        }
+        if(bindex >= (uint32)s_uring[oi].bufs_n)
+        {
+            return -LX_EFAULT;
+        }
+        return lx_uring_rwv_fixed(f, uvec, len, off,
+                                  (opcode == LX_URING_OP_WRITEV_FIXED) ? 1u : 0u,
+                                  s_uring[oi].bv[bindex].base,
+                                  s_uring[oi].bv[bindex].len);
+    }
     case LX_URING_OP_READ_FIXED:
     case LX_URING_OP_WRITE_FIXED:
     {
