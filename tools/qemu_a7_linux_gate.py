@@ -71,6 +71,7 @@ import argparse
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -97,8 +98,9 @@ SIG_CHECKS = 21
 # 自检用的信号夹具长度（真实构建后由 main 换成实际字节数；自检只关心「对得上」）。
 SIG_FIXTURE_LEN = 69132
 
-# ELF 头第一段的第一条指令（push {r4,r5,r6,r7,lr}）——ARM EABI 静态镜像的
-# 稳定指纹；比「非 0」更严，能分辨「窗口里是别的东西」。
+# ELF 头第一段的第一条指令的默认值（自检用）。
+# 真实构建后由 ELF 首段读出第一个字覆盖
+# （不把特定编译器的序言写死：升级工具链会改变写入器用指定的指令）。
 ELX_FIRST_INSN = 0xE92D40F0
 # 4 KB 小页的 page-size 编码（A7PG 里 PS_4K）。
 PS_4K = 0x0C
@@ -198,6 +200,21 @@ def _one(regex, text):
 def _hex(s):
     return int(s, 16)
 
+
+def _elf_word_at_va(path, va):
+    """从 ELF32 可执行文件里读「虚拟地址 va 处的第一个 32 位字」（小
+    端）。装载器把 ELF 段放进页帧后，帧首就应该是这个字。"""
+    data = open(path, "rb").read()
+    phoff = struct.unpack_from("<I", data, 28)[0]
+    phentsize = struct.unpack_from("<H", data, 42)[0]
+    phnum = struct.unpack_from("<H", data, 44)[0]
+    for i in range(phnum):
+        off = phoff + i * phentsize
+        p_type, p_offset, p_vaddr, _p_paddr, p_filesz = struct.unpack_from(
+            "<IIIII", data, off)
+        if p_type == 1 and p_vaddr <= va < p_vaddr + p_filesz:
+            return struct.unpack_from("<I", data, p_offset + (va - p_vaddr))[0]
+    return None
 
 def judge(text, geo, expect_len, sig_len=None):
     """判串口文本。返回问题列表（空 = 全中）。被自检复用。
@@ -618,7 +635,8 @@ def build(toolchain, outdir):
     env["TOOLCHAIN"] = toolchain
     # make 的命令行参数必须是正斜杠：sh 里反斜杠会被当转义符。
     args = ["make", "-f", MAKEFILE, "PRIV=1", "PAGING=1", "LX=1",
-            "BUILD=" + BUILD_REL.replace(os.sep, "/")]
+            "BUILD=" + BUILD_REL.replace(os.sep, "/"),
+            "TMP=D:\\AItools\\tmp", "TEMP=D:\\AItools\\tmp", "TMPDIR=D:\\AItools\\tmp"]
     r = subprocess.run(args, cwd=ROOT, env=env,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                        timeout=1800)
@@ -699,6 +717,14 @@ def main(argv):
         if not elf:
             print("\nQEMU-A7-LINUX-GATE FAIL (build)")
             return 1
+        # 框首寄存三字符取自朴次真实编出的夹具（不再硬编码指令的指纹）。
+        global ELX_FIRST_INSN
+        fw = _elf_word_at_va(os.path.join(ROOT, FIXTURE_REL), geo["win_base"])
+        if fw is None:
+            bad("夹具 ELF 找不到窗口首段（win_base=0x%08X）" % geo["win_base"])
+            print("\nQEMU-A7-LINUX-GATE FAIL (fixture)")
+            return 1
+        ELX_FIRST_INSN = fw
         txt = run_qemu(qemu, outdir)
         problems = judge(txt, geo, expect_len, expect_sig_len)
         if problems:

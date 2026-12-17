@@ -2669,6 +2669,18 @@ static lx_xattr_t s_xattr[LX_XATTR_MAX];
 #define LX_URING_OP_PIPE            (62u)   /* T71：建管道（八档全编入） */
 #define LX_URING_OP_EPOLL_WAIT      (59u)   /* T72：异步 epoll_wait（仅 SELECT 档编入） */
 #define LX_URING_EPW_MAX            (16u)   /* T72：每环 pending epoll_wait 表定长（边界 2） */
+#define LX_URING_OP_FUTEX_WAIT      (51u)   /* T73：io_uring 异步 futex 等待（八档全编入） */
+#define LX_URING_OP_FUTEX_WAKE      (52u)   /* T73：io_uring 异步 futex 唤醒（八档全编入） */
+#define LX_URING_OP_FUTEX_WAITV     (53u)   /* T73：io_uring 异步 futex waitv（八档全编入） */
+#define LX_URING_FUTEX_SIZE_MASK    (0x3u)  /* T73：futex2 flags 大小位掩码 */
+#define LX_URING_FUTEX_U32          (0x2u)  /* T73：futex2 flags 必须 U32 */
+#define LX_URING_FUTEX_NUMA         (0x4u)  /* T73：futex2 flags NUMA 位 */
+#define LX_URING_FUTEX_MPOL         (0x8u)  /* T73：futex2 flags MPOL 位 */
+#define LX_URING_FUTEX_PRIVATE      (0x80u) /* T73：futex2 flags PRIVATE 位 */
+#define LX_URING_FUTEX_FLAGS_VALID  (0x8Fu) /* T73：futex2 flags 合法位掩码 */
+#define LX_URING_FUTEX_MAX          (16u)   /* T73：每环 pending futex 表定长（边界 2） */
+#define LX_URING_FUTEXV_MAX         (128u)  /* T73：FUTEX_WAITV 元素上限 FUTEX_WAITV_MAX */
+#define LX_URING_FUTEXV_POOL        (4u)    /* T73：全局 WAITV 元素池槽数 */
 #define LX_EP_MAX_EVENTS            (178956970u) /* T72：EP_MAX_EVENTS = INT_MAX/12（WSL 6.18 实测上界） */
 #define LX_URING_CANCEL_MASK        (0x3Fu) /* T68：合法 cancel_flags 掩码 */
 #define LX_URING_XCQE_MAX           (32u)   /* T68：每环多条追加取消 CQE 上限（16+16） */
@@ -2716,6 +2728,32 @@ typedef struct
 } lx_uring_epw_t;
 #endif /* ARKRTOS_USE_LINUX_SELECT == 1 */
 
+/* T73：pending io_uring futex 条目（FUTEX_WAIT 存固化键+位集；FUTEX_WAITV 存
+ * 全局元素池槽号，元素键在池里；八档全编入）。键在提交时固化（同 Linux
+ * futex_q 取键语义，边界 3）。 */
+typedef struct
+{
+    uint8  used;
+    uint8  kind;        /* 0 = FUTEX_WAIT，1 = FUTEX_WAITV */
+    uint8  woken;       /* 1 = 已被唤醒，待扫描写 CQE */
+    uint8  wake_idx;    /* WAITV：被唤醒元素下标（0-based） */
+    uint8  vslot;       /* WAITV：s_uring_futv 池槽号 */
+    uint8  pad;
+    uint16 pad2;
+    uint32 mask;        /* WAIT：位集掩码 */
+    unsigned long key;  /* WAIT：固化键 */
+    lx_u64 user_data;
+} lx_uring_fut_t;
+
+/* T73：FUTEX_WAITV 元素键池（全局固定 4 槽 × 128 元素；满 -ENOMEM，边界 9）。 */
+typedef struct
+{
+    uint8  used;
+    uint8  nr;
+    uint16 pad;
+    unsigned long key[LX_URING_FUTEXV_MAX];
+} lx_uring_futv_t;
+
 typedef struct
 {
     unsigned long base;     /* T52：注册缓冲区的起始用户地址 */
@@ -2754,6 +2792,7 @@ typedef struct
     uint32 cq_extra_flags;  /* T66：追加 CQE 的 flags（F_NOTIF 或 0） */
     lx_uring_poll_t poll[LX_URING_POLL_MAX];    /* T66：pending poll 表 */
     lx_uring_timeout_t tmo[LX_URING_TIMEOUT_MAX]; /* T67：pending timeout 表 */
+    lx_uring_fut_t fut[LX_URING_FUTEX_MAX];     /* T73：pending futex 表（八档全编入） */
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     lx_uring_epw_t epw[LX_URING_EPW_MAX];       /* T72：pending EPOLL_WAIT 表（仅 SELECT） */
 #endif
@@ -2780,6 +2819,109 @@ typedef struct
 } lx_uring_wait_t;
 
 static lx_uring_wait_t s_uring_wait[ARKRTOS_TASK_MAX_NUM];
+
+/* T73：FUTEX_WAITV 全局元素键池（4 槽 × 128 键）。 */
+static lx_uring_futv_t s_uring_futv[LX_URING_FUTEXV_POOL];
+
+/* T73：释放一条 pending futex 条目（WAITV 同时归还元素池槽）。 */
+static void lx_uring_fut_release(lx_uring_fut_t *fp)
+{
+    if((fp->used != 0u) && (fp->kind == 1u) &&
+       (fp->vslot < (uint8)LX_URING_FUTEXV_POOL))
+    {
+        s_uring_futv[fp->vslot].used = 0u;
+        s_uring_futv[fp->vslot].nr = 0u;
+    }
+    fp->used = 0u;
+    fp->kind = 0u;
+    fp->woken = 0u;
+    fp->wake_idx = 0u;
+    fp->vslot = 0u;
+    fp->mask = 0u;
+    fp->key = 0ul;
+    fp->user_data = 0ull;
+}
+
+/* T73：io_uring pending futex 表的按键唤醒（调用方 lx_futex_wake_key 已持
+ * 临界区，本函数不再自己进）。与 syscall futex 共用同一键空间：WAIT 条目按
+ * key+位集匹配；WAITV 条目逐元素比对固化键（命中首个匹配记 wake_idx，条目
+ * 只计 1 次唤醒）。命中后若提交者任务正阻塞在某环的 io_uring_enter
+ * (GETEVENTS) 等待（s_uring_wait 登记且 oi 匹配），则唤醒它去重扫写 CQE；
+ * 否则只置 woken，等下次 enter 扫描。 */
+static int32 lx_uring_futex_wake_key(unsigned long key, int32 want, uint32 mask)
+{
+    int32  woke = 0;
+    int32  oi;
+    uint32 j;
+    uint32 k;
+
+    if((want <= 0) || (key == ~0UL))
+    {
+        return 0;
+    }
+    for(oi = 0; (oi < (int32)LX_URING_MAX) && (woke < want); oi++)
+    {
+        if(s_uring[oi].used == 0u)
+        {
+            continue;
+        }
+        for(j = 0u; (j < LX_URING_FUTEX_MAX) && (woke < want); j++)
+        {
+            lx_uring_fut_t *fp = &s_uring[oi].fut[j];
+            uint8  hit = 0u;
+            uint32 t;
+
+            if((fp->used == 0u) || (fp->woken != 0u))
+            {
+                continue;
+            }
+            if(fp->kind == 0u)
+            {
+                if((fp->key == key) && ((fp->mask & mask) != 0u))
+                {
+                    hit = 1u;
+                }
+            }
+            else
+            {
+                lx_uring_futv_t *vp;
+
+                if(fp->vslot >= (uint8)LX_URING_FUTEXV_POOL)
+                {
+                    continue;
+                }
+                vp = &s_uring_futv[fp->vslot];
+                if(vp->used == 0u)
+                {
+                    continue;
+                }
+                for(k = 0u; k < (uint32)vp->nr; k++)
+                {
+                    if(vp->key[k] == key)
+                    {
+                        fp->wake_idx = (uint8)k;
+                        hit = 1u;
+                        break;
+                    }
+                }
+            }
+            if(hit != 0u)
+            {
+                fp->woken = 1u;
+                woke++;
+                for(t = 0u; t < (uint32)ARKRTOS_TASK_MAX_NUM; t++)
+                {
+                    if((s_uring_wait[t].used != 0u) &&
+                       (s_uring_wait[t].oi == oi))
+                    {
+                        (void)arkrtos_task_wakeup_internal((int32)(t + 1u));
+                    }
+                }
+            }
+        }
+    }
+    return woke;
+}
 
 static void lx_ss_restore(int32 me);
 
@@ -21317,6 +21459,81 @@ static int32 lx_waitid(void *p_ctx)
 }
 #endif /* ARKRTOS_USE_LINUX_FORK == 1 */
 
+/* T73：键与读字两个辅助不再挂在 futex 系统调用守卫里——io_uring 的
+ * FUTEX_WAIT/WAKE/WAITV 在八档（含未开 futex 系统调用档）都要编入，
+ * 两边必须共用同一套键空间才能互相唤醒。 */
+/* 把用户地址换成 futex 键。
+ * 开了分页窗口时键是「物理帧 + 页内偏移」：每个进程有自己的 8 KB 对窗口，
+ * 同一个 VA 在父与子身上指向不同帧，而 futex 要的是「同一个字」，所以键必须
+ * 落在物理帧上。窗口之外（栈、内核直映射区）没有可查的帧，回 -1，调用方回
+ * ~0UL（无效）—— 不拿 VA 假装它是键，那会让两个无关进程在同一个 VA 上互相
+ * 叫醒。没有窗口时（MPU 后端）整个地址空间只有一份，VA 本身就是稳定的键。 */
+static unsigned long lx_futex_key_task(int32 task_id, unsigned long uaddr)
+{
+#if (ARKRTOS_USE_PAGING == 1)
+    arkrtos_task_t *p_task;
+    unsigned long   win;
+    unsigned long   off;
+    uint32          space;
+    uint32          pa;
+#endif
+
+    /* 上面先判了 > 0，所以这里再转成无符号只为了不触发 -Wsign-compare；
+     * 转换不会改变任何一个合法任务号的判定。 */
+    if((task_id <= 0) ||
+       ((uint32)task_id > (uint32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return ~0UL;
+    }
+#if (ARKRTOS_USE_PAGING == 1)
+    win = arkrtos_paging_window_va();
+    if(win == 0ul)
+    {
+        /* 没有分页窗口（MPU 后端 / 未开分页）：整个地址空间只有一份，
+         * 虚拟地址本身就是稳定的键。 */
+        return (unsigned long)uaddr;
+    }
+    if(uaddr < win)
+    {
+        return ~0UL;
+    }
+    off = uaddr - win;
+    if(off >= ((unsigned long)arkrtos_paging_pair_total() * 0x2000ul))
+    {
+        return ~0UL;
+    }
+    p_task = &arkrtos_task_table[task_id - 1];
+    space = arkrtos_paging_space_of(p_task);
+    pa = arkrtos_paging_pair_pa(space, (uint32)(off / 0x2000ul));
+    if(pa == 0u)
+    {
+        return ~0UL;
+    }
+    return (unsigned long)pa + (off % 0x2000ul);
+#else
+    /* 没有分页后端：整个地址空间只有一份，虚拟地址本身就是稳定的键。 */
+    return (unsigned long)uaddr;
+#endif
+}
+
+/* 当前任务自己的键（绝大多数调用者的用法）。 */
+static unsigned long lx_futex_key(unsigned long uaddr)
+{
+    return lx_futex_key_task((int32)arkrtos_current_task_id, uaddr);
+}
+
+/* 读 / 写 futex 字（4 字节）。PI 的持有者与等待者一定在同一张页表里（键就是
+ * 同一个物理字），所以调用方给的地址就是那个字的地址；键只用来确认「是同一
+ * 个字」，不用它反查地址。 */
+static int32 lx_futex_get_word(unsigned long uaddr, uint32 *p_word)
+{
+    if(arkrtos_copy_from_user(p_word, (const void *)uaddr, 4u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    return 0;
+}
+
 #if (ARKRTOS_USE_LINUX_FUTEX == 1)
 /* ------------------------------- futex（WAIT/WAKE/REQUEUE/BITSET 六档） */
 
@@ -21389,66 +21606,6 @@ static void lx_futex_forget(int32 task_id)
             lx_pi_recalc_owner(owner);
         }
     }
-}
-
-/* 把用户地址换成 futex 键。
- * 开了分页窗口时键是「物理帧 + 页内偏移」：每个进程有自己的 8 KB 对窗口，
- * 同一个 VA 在父与子身上指向不同帧，而 futex 要的是「同一个字」，所以键必须
- * 落在物理帧上。窗口之外（栈、内核直映射区）没有可查的帧，回 -1，调用方回
- * ~0UL（无效）—— 不拿 VA 假装它是键，那会让两个无关进程在同一个 VA 上互相
- * 叫醒。没有窗口时（MPU 后端）整个地址空间只有一份，VA 本身就是稳定的键。 */
-static unsigned long lx_futex_key_task(int32 task_id, unsigned long uaddr)
-{
-#if (ARKRTOS_USE_PAGING == 1)
-    arkrtos_task_t *p_task;
-    unsigned long   win;
-    unsigned long   off;
-    uint32          space;
-    uint32          pa;
-#endif
-
-    /* 上面先判了 > 0，所以这里再转成无符号只为了不触发 -Wsign-compare；
-     * 转换不会改变任何一个合法任务号的判定。 */
-    if((task_id <= 0) ||
-       ((uint32)task_id > (uint32)ARKRTOS_TASK_MAX_NUM))
-    {
-        return ~0UL;
-    }
-#if (ARKRTOS_USE_PAGING == 1)
-    win = arkrtos_paging_window_va();
-    if(win == 0ul)
-    {
-        /* 没有分页窗口（MPU 后端 / 未开分页）：整个地址空间只有一份，
-         * 虚拟地址本身就是稳定的键。 */
-        return (unsigned long)uaddr;
-    }
-    if(uaddr < win)
-    {
-        return ~0UL;
-    }
-    off = uaddr - win;
-    if(off >= ((unsigned long)arkrtos_paging_pair_total() * 0x2000ul))
-    {
-        return ~0UL;
-    }
-    p_task = &arkrtos_task_table[task_id - 1];
-    space = arkrtos_paging_space_of(p_task);
-    pa = arkrtos_paging_pair_pa(space, (uint32)(off / 0x2000ul));
-    if(pa == 0u)
-    {
-        return ~0UL;
-    }
-    return (unsigned long)pa + (off % 0x2000ul);
-#else
-    /* 没有分页后端：整个地址空间只有一份，虚拟地址本身就是稳定的键。 */
-    return (unsigned long)uaddr;
-#endif
-}
-
-/* 当前任务自己的键（绝大多数调用者的用法）。 */
-static unsigned long lx_futex_key(unsigned long uaddr)
-{
-    return lx_futex_key_task((int32)arkrtos_current_task_id, uaddr);
 }
 
 /* 当前进程有没有「未屏蔽的待投递信号」。futex WAIT 在 Linux 上遇到这种情形
@@ -21621,23 +21778,16 @@ static int32 lx_futex_wake_key(unsigned long key, int32 want, uint32 mask)
     {
         woke += lx_fw_wake_key(key, want - woke);
     }
+    /* T73：额度没用完，再扫 io_uring pending futex 表（WAIT + WAITV）。 */
+    if(woke < want)
+    {
+        woke += lx_uring_futex_wake_key(key, want - woke, mask);
+    }
     ARKRTOS_EXIT_CRITICAL(crit);
     return woke;
 }
 
 /* ------------------------------- PI 类 op（LOCK_PI / UNLOCK_PI / TRYLOCK_PI） */
-
-/* 读 / 写 futex 字（4 字节）。PI 的持有者与等待者一定在同一张页表里（键就是
- * 同一个物理字），所以调用方给的地址就是那个字的地址；键只用来确认「是同一
- * 个字」，不用它反查地址。 */
-static int32 lx_futex_get_word(unsigned long uaddr, uint32 *p_word)
-{
-    if(arkrtos_copy_from_user(p_word, (const void *)uaddr, 4u) != 0)
-    {
-        return -LX_EFAULT;
-    }
-    return 0;
-}
 
 static int32 lx_futex_put_word(unsigned long uaddr, uint32 word)
 {
@@ -26667,6 +26817,11 @@ static void lx_uring_clear_tables(int32 oi)
         s_uring[oi].tmo[i].interval_ms = 0u;
         s_uring[oi].tmo[i].user_data = 0ull;
     }
+    /* T73：清 pending futex 表并归还 WAITV 元素池槽。 */
+    for(i = 0u; i < LX_URING_FUTEX_MAX; i++)
+    {
+        lx_uring_fut_release(&s_uring[oi].fut[i]);
+    }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     for(i = 0u; i < LX_URING_EPW_MAX; i++)
     {
@@ -27163,7 +27318,7 @@ static int32 lx_xattr_get_size0(const char *path, const char *name)
     return (int32)p_a->vlen;
 }
 
-/* probe：已实现的 opcode 位（T72 起：都无 39 位、仅 SELECT 43 位、仅 SOCKET 50 位、SELECT+SOCKET 54 位；T72 加 SELECT 档 59 EPOLL_WAIT；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1，无 SELECT 档 epoll/poll 不编，29/6/7 位为 0）。 */
+/* probe：已实现的 opcode 位（T73 起：都无 42 位、仅 SELECT 46 位、仅 SOCKET 53 位、SELECT+SOCKET 57 位；T73 加八档 51/52/53 FUTEX_WAIT/FUTEX_WAKE/FUTEX_WAITV；T72 加 SELECT 档 59 EPOLL_WAIT；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1，无 SELECT 档 epoll/poll 不编，29/6/7 位为 0）。 */
 static uint8 lx_uring_op_supported(uint32 op)
 {
     switch(op)
@@ -27211,6 +27366,9 @@ static uint8 lx_uring_op_supported(uint32 op)
     case LX_URING_OP_READV_FIXED:   /* T71：注册缓冲 iovec 读（八档全编入） */
     case LX_URING_OP_WRITEV_FIXED:  /* T71：注册缓冲 iovec 写（八档全编入） */
     case LX_URING_OP_PIPE:          /* T71：建管道（八档全编入） */
+    case LX_URING_OP_FUTEX_WAIT:    /* T73：异步 futex 等待（八档全编入） */
+    case LX_URING_OP_FUTEX_WAKE:    /* T73：异步 futex 唤醒（八档全编入） */
+    case LX_URING_OP_FUTEX_WAITV:   /* T73：异步 futex waitv（八档全编入） */
     case LX_URING_OP_SPLICE:
     case LX_URING_OP_TEE:
     case LX_URING_OP_SHUTDOWN:
@@ -27398,6 +27556,9 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
             (opcode != LX_URING_OP_READV_FIXED) &&
             (opcode != LX_URING_OP_WRITEV_FIXED) &&
             (opcode != LX_URING_OP_PIPE) &&
+            (opcode != LX_URING_OP_FUTEX_WAIT) &&
+            (opcode != LX_URING_OP_FUTEX_WAKE) &&
+            (opcode != LX_URING_OP_FUTEX_WAITV) &&
             (opcode != LX_URING_OP_EPOLL_WAIT)))
         {
             return -LX_EINVAL;      /* unknown SQE flag */
@@ -29647,6 +29808,277 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
         return LX_URING_EXEC_PENDING;
     }
 #endif
+    /* T73：io_uring FUTEX_WAIT(51) —— 异步 futex 等待（八档全编入）。
+     * addr@16=futex 字地址、off@8=expected val、addr3@48=位集 mask、fd@4=
+     * futex2 flags（不是文件描述符，忽略 FIXED_FILE、不解析文件）。
+     * 判序：prep 闸门（len/rw_flags/buf_index/splice_fd_in/ioprio/personality
+     * 非 0 → -EINVAL）→ flags 合法位 0x8F 且必须 U32(0x2)、NUMA 拒 → val/mask
+     * 高 32 位拒 → 对齐 → mask==0 拒 → 读 word（失败 -EFAULT）→ word!=val
+     * -EAGAIN → 键（~0UL -ENOSYS）→ 登记每环 16 槽 fut[]（满 -ENOMEM）。 */
+    case LX_URING_OP_FUTEX_WAIT:
+    {
+        uint32 pers = (uint32)sqe[42] | (((uint32)sqe[43]) << 8);
+        uint32 fflags = (uint32)fd;
+        uint32 mask = (uint32)addr3;
+        unsigned long uaddr = (unsigned long)addr;
+        unsigned long key;
+        uint32 word = 0u;
+        uint32 slot = LX_URING_FUTEX_MAX;
+        uint32 j;
+
+        if((len != 0u) || (f28 != 0u) || (bindex != 0u) || (sin != 0) ||
+           (ioprio != 0u) || (pers != 0u))
+        {
+            return -LX_EINVAL;
+        }
+        if(((fflags & ~(uint32)LX_URING_FUTEX_FLAGS_VALID) != 0u) ||
+           ((fflags & LX_URING_FUTEX_SIZE_MASK) != LX_URING_FUTEX_U32) ||
+           ((fflags & LX_URING_FUTEX_NUMA) != 0u))
+        {
+            return -LX_EINVAL;
+        }
+        if(((off >> 32) != 0ull) || ((addr3 >> 32) != 0ull))
+        {
+            return -LX_EINVAL;
+        }
+        if((uaddr & 3ul) != 0ul)
+        {
+            return -LX_EINVAL;
+        }
+        if(mask == 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if(lx_futex_get_word(uaddr, &word) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        if(word != (uint32)off)
+        {
+            return -LX_EAGAIN;
+        }
+        key = lx_futex_key(uaddr);
+        if(key == ~0UL)
+        {
+            return -LX_ENOSYS;
+        }
+        for(j = 0u; j < LX_URING_FUTEX_MAX; j++)
+        {
+            if(s_uring[oi].fut[j].used == 0u)
+            {
+                slot = j;
+                break;
+            }
+        }
+        if(slot >= LX_URING_FUTEX_MAX)
+        {
+            return -LX_ENOMEM;
+        }
+        s_uring[oi].fut[slot].used = 1u;
+        s_uring[oi].fut[slot].kind = 0u;
+        s_uring[oi].fut[slot].woken = 0u;
+        s_uring[oi].fut[slot].wake_idx = 0u;
+        s_uring[oi].fut[slot].vslot = 0u;
+        s_uring[oi].fut[slot].mask = mask;
+        s_uring[oi].fut[slot].key = key;
+        s_uring[oi].fut[slot].user_data = lx_uring_le64(sqe + 32u);
+        return LX_URING_EXEC_PENDING;
+    }
+    /* T73：io_uring FUTEX_WAKE(52) —— 同步唤醒并返回实际唤醒数（八档全编入）。
+     * 字段同 WAIT：off@8=val（唤醒数量，截低 32 位、>INT32_MAX 取 INT32_MAX）、
+     * addr3@48=mask、fd@4=futex2 flags（NUMA/MPOL 接受并忽略，边界 5）。 */
+    case LX_URING_OP_FUTEX_WAKE:
+    {
+        uint32 pers = (uint32)sqe[42] | (((uint32)sqe[43]) << 8);
+        uint32 fflags = (uint32)fd;
+        uint32 mask = (uint32)addr3;
+        uint32 val = (uint32)off;
+        unsigned long uaddr = (unsigned long)addr;
+        unsigned long key;
+        uint32 word = 0u;
+        int32  want;
+        int32  woke;
+
+        if((len != 0u) || (f28 != 0u) || (bindex != 0u) || (sin != 0) ||
+           (ioprio != 0u) || (pers != 0u))
+        {
+            return -LX_EINVAL;
+        }
+        if(((fflags & ~(uint32)LX_URING_FUTEX_FLAGS_VALID) != 0u) ||
+           ((fflags & LX_URING_FUTEX_SIZE_MASK) != LX_URING_FUTEX_U32))
+        {
+            return -LX_EINVAL;
+        }
+        if(((off >> 32) != 0ull) || ((addr3 >> 32) != 0ull))
+        {
+            return -LX_EINVAL;
+        }
+        if(mask == 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if((uaddr & 3ul) != 0ul)
+        {
+            return -LX_EINVAL;
+        }
+        if(lx_futex_get_word(uaddr, &word) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        (void)word;
+        key = lx_futex_key(uaddr);
+        if(key == ~0UL)
+        {
+            return -LX_ENOSYS;
+        }
+        want = (val > 0x7FFFFFFFu) ? (int32)0x7FFFFFFF : (int32)val;
+        woke = lx_uring_futex_wake_key(key, want, mask);
+#if (ARKRTOS_USE_LINUX_FUTEX == 1)
+        woke += lx_futex_wake_key(key, want, mask);
+#endif
+        return woke;
+    }
+    /* T73：io_uring FUTEX_WAITV(53) —— 异步 futex waitv（八档全编入）。
+     * addr@16=struct futex_waitv 数组、len@24=nr（1..128）；fd/off/rw_flags/
+     * buf_index/splice_fd_in/addr3/ioprio/personality 非 0 → -EINVAL。逐项拷贝
+     * 24B（val u64 / uaddr u64 / flags u32 / __reserved u32）校验：flags 合法
+     * 位 0x8F 且 U32、NUMA 拒、__reserved==0、对齐、val 高 32 位 0、键不重复、
+     * 读 word（失败 -EFAULT）、任一 word!=val -EAGAIN；全匹配登记 fut[] +
+     * 全局 4 槽元素池（任一满 -ENOMEM）。被唤醒 CQE res=被唤醒元素下标。 */
+    case LX_URING_OP_FUTEX_WAITV:
+    {
+        uint32 pers = (uint32)sqe[42] | (((uint32)sqe[43]) << 8);
+        uint8  el[24u];
+        uint32 slot;
+        uint32 vslot;
+        uint32 j;
+        uint32 k;
+
+        if((fd != 0) || (off != 0ull) || (f28 != 0u) || (bindex != 0u) ||
+           (sin != 0) || (ioprio != 0u) || (pers != 0u) || (addr3 != 0ull))
+        {
+            return -LX_EINVAL;
+        }
+        if((len == 0u) || (len > LX_URING_FUTEXV_MAX))
+        {
+            return -LX_EINVAL;
+        }
+        for(slot = 0u; slot < LX_URING_FUTEX_MAX; slot++)
+        {
+            if(s_uring[oi].fut[slot].used == 0u)
+            {
+                break;
+            }
+        }
+        if(slot >= LX_URING_FUTEX_MAX)
+        {
+            return -LX_ENOMEM;
+        }
+        for(vslot = 0u; vslot < LX_URING_FUTEXV_POOL; vslot++)
+        {
+            if(s_uring_futv[vslot].used == 0u)
+            {
+                break;
+            }
+        }
+        if(vslot >= LX_URING_FUTEXV_POOL)
+        {
+            return -LX_ENOMEM;
+        }
+        s_uring_futv[vslot].used = 1u;
+        s_uring_futv[vslot].nr = (uint8)len;
+        for(j = 0u; j < len; j++)
+        {
+            lx_u64 e_val;
+            lx_u64 e_uaddr;
+            uint32 e_flags;
+            uint32 e_res;
+            unsigned long uaddr2;
+            unsigned long key;
+            uint32 word = 0u;
+            int32  rc = 0;
+
+            if(arkrtos_copy_from_user(el,
+                    (const void *)(unsigned long)(addr + ((lx_u64)j * 24ull)),
+                    24u) != 0)
+            {
+                rc = -LX_EFAULT;
+            }
+            if(rc == 0)
+            {
+                e_val = lx_uring_le64(el);
+                e_uaddr = lx_uring_le64(el + 8u);
+                e_flags = lx_uring_le32(el + 16u);
+                e_res = lx_uring_le32(el + 20u);
+                if(((e_flags & ~(uint32)LX_URING_FUTEX_FLAGS_VALID) != 0u) ||
+                   ((e_flags & LX_URING_FUTEX_SIZE_MASK) != LX_URING_FUTEX_U32) ||
+                   ((e_flags & LX_URING_FUTEX_NUMA) != 0u) || (e_res != 0u) ||
+                   ((e_val >> 32) != 0ull))
+                {
+                    rc = -LX_EINVAL;
+                }
+                else if(e_uaddr == 0ull)
+                {
+                    rc = -LX_EFAULT;
+                }
+                else if((e_uaddr & 3ull) != 0ull)
+                {
+                    rc = -LX_EINVAL;
+                }
+                else
+                {
+                    uaddr2 = (unsigned long)e_uaddr;
+                    key = lx_futex_key(uaddr2);
+                    if(key == ~0UL)
+                    {
+                        rc = -LX_ENOSYS;
+                    }
+                    else
+                    {
+                        for(k = 0u; k < j; k++)
+                        {
+                            if(s_uring_futv[vslot].key[k] == key)
+                            {
+                                rc = -LX_EINVAL;
+                                break;
+                            }
+                        }
+                        if(rc == 0)
+                        {
+                            if(lx_futex_get_word(uaddr2, &word) != 0)
+                            {
+                                rc = -LX_EFAULT;
+                            }
+                            else if(word != (uint32)e_val)
+                            {
+                                rc = -LX_EAGAIN;
+                            }
+                            else
+                            {
+                                s_uring_futv[vslot].key[j] = key;
+                                s_uring_futv[vslot].pad = 0u;
+                            }
+                        }
+                    }
+                }
+            }
+            if(rc != 0)
+            {
+                s_uring_futv[vslot].used = 0u;
+                s_uring_futv[vslot].nr = 0u;
+                return rc;
+            }
+        }
+        s_uring[oi].fut[slot].used = 1u;
+        s_uring[oi].fut[slot].kind = 1u;
+        s_uring[oi].fut[slot].woken = 0u;
+        s_uring[oi].fut[slot].wake_idx = 0u;
+        s_uring[oi].fut[slot].vslot = (uint8)vslot;
+        s_uring[oi].fut[slot].mask = 0u;
+        s_uring[oi].fut[slot].key = 0ul;
+        s_uring[oi].fut[slot].user_data = lx_uring_le64(sqe + 32u);
+        return LX_URING_EXEC_PENDING;
+    }
     /* T67：io_uring TIMEOUT(11) —— 超时登记/立即到期。
      * 判序对齐 WSL 6.18：prep（len!=1、ioprio/personality/buf_index/file_index/addr3
      * 非 0、flags 非法位或 MULTI|ABS → -EINVAL）→ addr 拷贝（addr==0/坏指针
@@ -30042,6 +30474,59 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
                 }
             }
         }
+        /* T73：扫描 pending futex 表（无条件，futex 无文件：FD 位永不匹配）。 */
+        for(j = 0u; j < LX_URING_FUTEX_MAX; j++)
+        {
+            lx_uring_fut_t *fp = &s_uring[oi].fut[j];
+            uint8 m = 0u;
+
+            if(fp->used == 0u)
+            {
+                continue;
+            }
+            if((cf & (uint32)LX_URING_CANCEL_ANY) != 0u)
+            {
+                m = 1u;
+            }
+            else
+            {
+                m = 1u;
+                if((cf & (uint32)LX_URING_CANCEL_FD) != 0u)
+                {
+                    m = 0u;         /* futex 无文件，永不匹配 FD */
+                }
+                if((m != 0u) && ((cf & (uint32)LX_URING_CANCEL_OP) != 0u))
+                {
+                    uint8 fop = (fp->kind == 0u)
+                                ? (uint8)LX_URING_OP_FUTEX_WAIT
+                                : (uint8)LX_URING_OP_FUTEX_WAITV;
+                    if(opq != fop)
+                    {
+                        m = 0u;
+                    }
+                }
+                if((m != 0u) && (match_ud != 0u) && (fp->user_data != addr))
+                {
+                    m = 0u;
+                }
+            }
+            if(m != 0u)
+            {
+                if(s_uring[oi].xcqe_n < (uint8)LX_URING_XCQE_MAX)
+                {
+                    s_uring[oi].xcqe[s_uring[oi].xcqe_n].user_data = fp->user_data;
+                    s_uring[oi].xcqe[s_uring[oi].xcqe_n].res = -LX_ECANCELED;
+                    s_uring[oi].xcqe[s_uring[oi].xcqe_n].flags = 0u;
+                    s_uring[oi].xcqe_n++;
+                }
+                hit_n++;
+                lx_uring_fut_release(fp);
+                if(all == 0u)
+                {
+                    break;
+                }
+            }
+        }
         if(all != 0u)
         {
             return hit_n;
@@ -30344,6 +30829,49 @@ static uint32 lx_uring_timeout_scan(int32 oi, uint32 cq_head, uint32 cq_tail)
             tp->interval_ms = 0u;
             tp->user_data = 0ull;
         }
+    }
+    return cq_tail;
+}
+
+/* T73：扫描 pending futex 表 —— 已被唤醒（woken）的条目写一条 CQE：
+ * FUTEX_WAIT res=0，FUTEX_WAITV res=被唤醒元素下标（0-based）；CQ 满计 overflow
+ * 丢条目；每条扫完清条目（WAITV 同时归还池槽）。返回新 CQ tail，调用方负责
+ * 写回 cq_va+4。 */
+static uint32 lx_uring_futex_scan(int32 oi, uint32 cq_head, uint32 cq_tail)
+{
+    uint32 i;
+    uint8  cqe[16u];
+
+    for(i = 0u; i < LX_URING_FUTEX_MAX; i++)
+    {
+        lx_uring_fut_t *fp = &s_uring[oi].fut[i];
+        int32 rc;
+
+        if((fp->used == 0u) || (fp->woken == 0u))
+        {
+            continue;
+        }
+        rc = (fp->kind == 0u) ? 0 : (int32)fp->wake_idx;
+        if((cq_tail - cq_head) >= s_uring[oi].cq_entries)
+        {
+            uint32 ovf = 0u;
+
+            (void)lx_uring_get32(s_uring[oi].cq_va + 16u, &ovf);
+            (void)lx_uring_put32(s_uring[oi].cq_va + 16u, ovf + 1u);
+        }
+        else
+        {
+            lx_uring_le64_put(cqe, fp->user_data);
+            lx_uring_le32_put(cqe + 8u, (uint32)rc);
+            lx_uring_le32_put(cqe + 12u, 0u);
+            (void)arkrtos_copy_to_user(
+                    (void *)(unsigned long)(s_uring[oi].cq_va + 64u +
+                        ((cq_tail & s_uring[oi].cq_mask) * 16ul)),
+                    cqe, 16u);
+            cq_tail++;
+            lx_uring_notify(oi);
+        }
+        lx_uring_fut_release(fp);
     }
     return cq_tail;
 }
@@ -30862,6 +31390,8 @@ static int32 lx_uring_enter(void *p_ctx)
 #endif
         /* T67：扫描 pending timeout 表 —— 到期条目写 CQE res=-ETIME。 */
         cq_tail_local = lx_uring_timeout_scan(oi, cq_head, cq_tail_local);
+        /* T73：扫描 pending futex 表 —— 已唤醒条目写 CQE（WAIT res=0 / WAITV res=下标）。 */
+        cq_tail_local = lx_uring_futex_scan(oi, cq_head, cq_tail_local);
 
         for(i = 0u; i < n; i++)
         {
@@ -31095,6 +31625,16 @@ static int32 lx_uring_enter(void *p_ctx)
 
             rtail = lx_uring_timeout_scan(oi, rhead, rtail);
             if(rtail != rtail1)
+            {
+                (void)lx_uring_put32(s_uring[oi].cq_va + 4u, rtail);
+            }
+        }
+        {
+            /* T73：GETEVENTS 重放时扫描 pending futex 表，已唤醒即写 CQE。 */
+            uint32 rtail3 = rtail;
+
+            rtail = lx_uring_futex_scan(oi, rhead, rtail);
+            if(rtail != rtail3)
             {
                 (void)lx_uring_put32(s_uring[oi].cq_va + 4u, rtail);
             }
@@ -44190,6 +44730,14 @@ void arkrtos_linux_abi_reset(void)
         {
             ((uint8 *)&s_uring[i])[k] = 0u;
         }
+    }
+
+    /* T73：WAITV 元素池是独立于 s_uring[] 的全局表，上面整块清零
+     * 不会回收它；换镜像时同样作废，否则下一个程序撞 -ENOMEM。 */
+    for(i = 0u; i < (uint32)LX_URING_FUTEXV_POOL; i++)
+    {
+        s_uring_futv[i].used = 0u;
+        s_uring_futv[i].nr = 0u;
     }
 
     /* T25：bpf map / prog 对象池与序号同样随镜像作废。fd 表已经被
