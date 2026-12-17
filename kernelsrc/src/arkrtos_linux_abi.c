@@ -2684,6 +2684,46 @@ static lx_xattr_t s_xattr[LX_XATTR_MAX];
 #define LX_EP_MAX_EVENTS            (178956970u) /* T72：EP_MAX_EVENTS = INT_MAX/12（WSL 6.18 实测上界） */
 #define LX_URING_CANCEL_MASK        (0x3Fu) /* T68：合法 cancel_flags 掩码 */
 #define LX_URING_XCQE_MAX           (32u)   /* T68：每环多条追加取消 CQE 上限（16+16） */
+#define LX_URING_OP_LINK_TIMEOUT    (15u)   /* T74：链接超时（八档全编入） */
+#define LX_URING_OP_PROVIDE_BUFFERS (31u)   /* T74：提供缓冲环（八档全编入） */
+#define LX_URING_OP_REMOVE_BUFFERS  (32u)   /* T74：移除缓冲环（八档全编入） */
+#define LX_URING_OP_READ_MULTISHOT  (49u)   /* T74：多-shot 缓冲读（八档全编入） */
+#define LX_URING_OP_WAITID          (50u)   /* T74：异步 waitid（八档全编入，FORK 语义） */
+#define LX_URING_OP_RECV_ZC         (58u)   /* T74：recv 零拷贝（无 zcrx，恒 -EINVAL） */
+#define LX_URING_SQE_BUFFER_SELECT  (0x20u) /* T74：IOSQE_BUFFER_SELECT */
+#define LX_URING_CQE_F_BUFFER       (0x1u)  /* T74：CQE flags BUFFER（bid 在高 16 位） */
+#define LX_URING_CQE_BUFFER_SHIFT   (16u)   /* T74：CQE bid 左移位数 */
+#define LX_URING_LT_ABS             (0x1u)  /* T74：LINK_TIMEOUT ABS */
+#define LX_URING_LT_BOOTTIME        (0x4u)  /* T74：LINK_TIMEOUT BOOTTIME */
+#define LX_URING_LT_REALTIME        (0x8u)  /* T74：LINK_TIMEOUT REALTIME */
+#define LX_URING_LT_ETIME_SUCCESS   (0x20u) /* T74：LINK_TIMEOUT ETIME_SUCCESS */
+#define LX_URING_LT_MULTISHOT       (0x40u) /* T74：LINK_TIMEOUT MULTISHOT */
+#define LX_URING_LT_FLAGS_MASK      (0x6Du) /* T74：LINK_TIMEOUT 合法 timeout_flags 掩码 */
+#define LX_URING_PBUF_GROUPS        (8u)    /* T74：每环缓冲组定长表（边界） */
+#define LX_URING_PBUF_PER_GROUP     (16u)   /* T74：每组缓冲槽数（边界） */
+#define LX_URING_PBUF_USER_TOP      (0x7ffffffff000ull) /* T74：缓冲窗口上界 */
+#define LX_URING_MSHOT_MAX          (16u)   /* T74：每环 pending READ_MULTISHOT 表定长 */
+#define LX_URING_MSHOT_BURST        (8u)    /* T74：每条每轮扫描最多读次数（边界） */
+#define LX_URING_WAITID_MAX         (16u)   /* T74：每环 pending WAITID 表定长 */
+#define LX_URING_LINKTO_MAX         (16u)   /* T74：每环 pending LINK_TIMEOUT 表定长 */
+#define LX_URING_PRE_XCQE_MAX       (4u)    /* T74：延迟先写的取消 CQE 槽数 */
+#define LX_URING_WAITID_WNOHANG     (0x1u)  /* T74：WNOHANG */
+#define LX_URING_WAITID_WSTOPPED    (0x2u)  /* T74：WSTOPPED */
+#define LX_URING_WAITID_WEXITED     (0x4u)  /* T74：WEXITED */
+#define LX_URING_WAITID_WCONTINUED  (0x8u)  /* T74：WCONTINUED */
+#define LX_URING_WAITID_WNOWAIT     (0x01000000u) /* T74：WNOWAIT */
+#define LX_URING_WAITID_WNOTHREAD   (0x20000000u) /* T74：WNOTHREAD */
+#define LX_URING_WAITID_WALL        (0x40000000u) /* T74：__WALL */
+#define LX_URING_WAITID_WCLONE      (0x80000000u) /* T74：__WCLONE */
+#define LX_URING_WAITID_OPTS_MASK   (0xE100000Fu) /* T74：合法 options 掩码 */
+#define LX_URING_WAITID_EVENTS      (0xEu)  /* T74：WSTOPPED|WEXITED|WCONTINUED */
+#define LX_URING_P_ALL              (0)     /* T74：P_ALL */
+#define LX_URING_P_PID              (1)     /* T74：P_PID */
+#define LX_URING_P_PGID             (2)     /* T74：P_PGID（未实现 → -ECHILD） */
+#define LX_URING_P_PIDFD            (3)     /* T74：P_PIDFD */
+#define LX_URING_WAITID_SIGCHLD     (17u)   /* T74：SIGCHLD */
+#define LX_URING_WAITID_CLD_EXITED  (1u)    /* T74：CLD_EXITED */
+#define LX_URING_WAITID_CLD_KILLED  (2u)    /* T74：CLD_KILLED */
 
 /* T68：ASYNC_CANCEL 多条追加 CQE 条目（主 CQE 之后逐条写出）。 */
 typedef struct
@@ -2754,6 +2794,63 @@ typedef struct
     unsigned long key[LX_URING_FUTEXV_MAX];
 } lx_uring_futv_t;
 
+/* T74：PROVIDE_BUFFERS 单缓冲条目。 */
+typedef struct
+{
+    unsigned long addr;
+    uint32 len;
+    uint16 bid;
+    uint16 pad;
+} lx_uring_pbuf_buf_t;
+
+/* T74：缓冲组（每环 8 组 × 16 缓冲定长表，边界见判据）。 */
+typedef struct
+{
+    uint8  used;
+    uint8  head;
+    uint8  count;
+    uint8  pad;
+    uint16 bgid;
+    uint16 pad2;
+    lx_uring_pbuf_buf_t buf[LX_URING_PBUF_PER_GROUP];
+} lx_uring_pbuf_group_t;
+
+/* T74：pending READ_MULTISHOT 条目。 */
+typedef struct
+{
+    uint8  used;
+    uint8  is_fixed;
+    uint16 pad;
+    int32  fd;
+    uint16 bgid;
+    uint16 pad2;
+    lx_u64 user_data;
+} lx_uring_mshot_t;
+
+/* T74：pending WAITID 条目（提交时参数固化）。 */
+typedef struct
+{
+    uint8  used;
+    uint8  idtype;
+    uint16 pad;
+    uint32 options;
+    int32  pid;
+    unsigned long infop;
+    int32  submitter;
+    lx_u64 user_data;
+} lx_uring_wid_t;
+
+/* T74：pending LINK_TIMEOUT 条目（记录被链接的 head 身份）。 */
+typedef struct
+{
+    uint8  used;
+    uint8  head_opcode;
+    uint16 pad;
+    uint32 deadline_ms;
+    lx_u64 head_ud;
+    lx_u64 user_data;
+} lx_uring_linkto_t;
+
 typedef struct
 {
     unsigned long base;     /* T52：注册缓冲区的起始用户地址 */
@@ -2796,6 +2893,16 @@ typedef struct
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     lx_uring_epw_t epw[LX_URING_EPW_MAX];       /* T72：pending EPOLL_WAIT 表（仅 SELECT） */
 #endif
+    lx_uring_pbuf_group_t pbg[LX_URING_PBUF_GROUPS]; /* T74：缓冲组表 */
+    lx_uring_mshot_t mshot[LX_URING_MSHOT_MAX];      /* T74：pending READ_MULTISHOT */
+    lx_uring_wid_t wid[LX_URING_WAITID_MAX];         /* T74：pending WAITID */
+    lx_uring_linkto_t linkto[LX_URING_LINKTO_MAX];   /* T74：pending LINK_TIMEOUT */
+    lx_uring_xcqe_t pre_xcqe[LX_URING_PRE_XCQE_MAX]; /* T74：先于主 CQE 写出的取消 CQE */
+    uint8  pre_xcqe_n;      /* T74：本次 SQE 的 pre_xcqe 条数 */
+    uint8  prev_link;       /* T74：上一条 SQE 带 IO_LINK */
+    uint8  prev_pending;    /* T74：上一条 SQE 返回 EXEC_PENDING */
+    uint8  prev_opcode;     /* T74：上一条 SQE 的 opcode */
+    lx_u64 prev_ud;         /* T74：上一条 SQE 的 user_data */
     lx_uring_xcqe_t xcqe[LX_URING_XCQE_MAX];    /* T68：多条追加取消 CQE */
     uint8  xcqe_n;          /* T68：本次 xcqe[] 有效条数 */
     uint8  msg_post_n;      /* T70：本次 SQE 要向目标环投递的 CQE 条数（0 或 1） */
@@ -21457,6 +21564,82 @@ static int32 lx_waitid(void *p_ctx)
         return 0;                       /* 被重放的那一次覆盖 */
     }
 }
+/* T74：io_uring WAITID 的同步探测 —— 与 lx_waitid 同一张 s_child[] 记账口径，
+ * 但不等待/不阻塞：返回 1（命中退出子，slot/pid/killed/status 由出参
+ * 带出；不回收槽，由调用方按 WNOWAIT 决定）、2（没有任何可等子）、
+ * -LX_EIO（退出码未上报，非 WNOWAIT 已清槽）、0（有活子但无事件）。 */
+static int32 lx_uring_waitid_probe(int32 me, uint32 want_pid, uint32 options,
+                                   int32 *p_slot, int32 *p_pid,
+                                   int32 *p_killed, uint32 *p_status)
+{
+    uint32 crit;
+    uint32 i;
+    int32  any_child = 0;
+
+    crit = ARKRTOS_ENTER_CRITICAL();
+    for(i = 0u; i < (uint32)LX_MAX_CHILD; i++)
+    {
+        arkrtos_task_t *p_task;
+
+        if(s_child[i].used == 0u)
+        {
+            continue;
+        }
+        if(s_child[i].parent != me)
+        {
+            continue;
+        }
+        if((want_pid != 0u) && ((uint32)s_child[i].pid != want_pid))
+        {
+            continue;
+        }
+        if((s_child[i].pid <= 0) || (s_child[i].pid > (int32)ARKRTOS_TASK_MAX_NUM))
+        {
+            s_child[i].used = 0u;
+            continue;
+        }
+        p_task = &arkrtos_task_table[s_child[i].pid - 1];
+        if(p_task->generation != s_child[i].generation)
+        {
+            s_child[i].used = 0u;
+            continue;
+        }
+        if(p_task->status != ARKRTOS_TASK_INVALID)
+        {
+            any_child = 1;
+            continue;               /* 还活着 */
+        }
+        if((options & (uint32)LX_WEXITED) == 0u)
+        {
+            continue;               /* 死子仅 WEXITED 匹配，且不计 any_child */
+        }
+#if (ARKRTOS_USE_EXIT_CODE == 1)
+        if(p_task->exit_code_set == 0u)
+        {
+            if((options & (uint32)LX_WNOWAIT) == 0u)
+            {
+                s_child[i].used = 0u;
+            }
+            ARKRTOS_EXIT_CRITICAL(crit);
+            return -LX_EIO;
+        }
+#endif
+        *p_slot = (int32)i;
+        *p_pid = s_child[i].pid;
+#if (ARKRTOS_USE_EXIT_CODE == 1)
+        *p_killed = (p_task->exit_by_signal != 0u) ? 1 : 0;
+        *p_status = (uint32)p_task->exit_code & 0xFFu;
+#else
+        *p_killed = 0;
+        *p_status = 0u;
+#endif
+        ARKRTOS_EXIT_CRITICAL(crit);
+        return 1;
+    }
+    ARKRTOS_EXIT_CRITICAL(crit);
+    return (any_child == 0) ? 2 : 0;
+}
+
 #endif /* ARKRTOS_USE_LINUX_FORK == 1 */
 
 /* T73：键与读字两个辅助不再挂在 futex 系统调用守卫里——io_uring 的
@@ -26764,6 +26947,7 @@ static void lx_uring_ff_drop_partial(int32 oi, uint32 n)
 static void lx_uring_clear_tables(int32 oi)
 {
     uint32 i;
+    uint32 j;
 
     if((oi < 0) || (oi >= (int32)LX_URING_MAX))
     {
@@ -26832,6 +27016,58 @@ static void lx_uring_clear_tables(int32 oi)
         s_uring[oi].epw[i].user_data = 0ull;
     }
 #endif
+    /* T74：清新增 pending 表（缓冲组 / READ_MULTISHOT / WAITID / LINK_TIMEOUT
+     * / pre_xcqe）与链状态。 */
+    for(i = 0u; i < LX_URING_PBUF_GROUPS; i++)
+    {
+        s_uring[oi].pbg[i].used = 0u;
+        s_uring[oi].pbg[i].head = 0u;
+        s_uring[oi].pbg[i].count = 0u;
+        s_uring[oi].pbg[i].bgid = 0u;
+        for(j = 0u; j < LX_URING_PBUF_PER_GROUP; j++)
+        {
+            s_uring[oi].pbg[i].buf[j].addr = 0ul;
+            s_uring[oi].pbg[i].buf[j].len = 0u;
+            s_uring[oi].pbg[i].buf[j].bid = 0u;
+        }
+    }
+    for(i = 0u; i < LX_URING_MSHOT_MAX; i++)
+    {
+        s_uring[oi].mshot[i].used = 0u;
+        s_uring[oi].mshot[i].is_fixed = 0u;
+        s_uring[oi].mshot[i].fd = 0;
+        s_uring[oi].mshot[i].bgid = 0u;
+        s_uring[oi].mshot[i].user_data = 0ull;
+    }
+    for(i = 0u; i < LX_URING_WAITID_MAX; i++)
+    {
+        s_uring[oi].wid[i].used = 0u;
+        s_uring[oi].wid[i].idtype = 0u;
+        s_uring[oi].wid[i].options = 0u;
+        s_uring[oi].wid[i].pid = 0;
+        s_uring[oi].wid[i].infop = 0ul;
+        s_uring[oi].wid[i].submitter = 0;
+        s_uring[oi].wid[i].user_data = 0ull;
+    }
+    for(i = 0u; i < LX_URING_LINKTO_MAX; i++)
+    {
+        s_uring[oi].linkto[i].used = 0u;
+        s_uring[oi].linkto[i].head_opcode = 0u;
+        s_uring[oi].linkto[i].deadline_ms = 0u;
+        s_uring[oi].linkto[i].head_ud = 0ull;
+        s_uring[oi].linkto[i].user_data = 0ull;
+    }
+    for(i = 0u; i < LX_URING_PRE_XCQE_MAX; i++)
+    {
+        s_uring[oi].pre_xcqe[i].user_data = 0ull;
+        s_uring[oi].pre_xcqe[i].res = 0;
+        s_uring[oi].pre_xcqe[i].flags = 0u;
+    }
+    s_uring[oi].pre_xcqe_n = 0u;
+    s_uring[oi].prev_link = 0u;
+    s_uring[oi].prev_pending = 0u;
+    s_uring[oi].prev_opcode = 0u;
+    s_uring[oi].prev_ud = 0ull;
     for(i = 0u; i < LX_URING_FIXED_BUFS_MAX; i++)
     {
         s_uring[oi].bv[i].base = 0ul;
@@ -26847,6 +27083,282 @@ static void lx_uring_clear_tables(int32 oi)
         }
     }
 }
+
+/* T74：CQE 通知（定义在 T52 段，此处先声明供下面延迟写 CQE 辅助使用）。 */
+static void lx_uring_notify(int32 oi);
+
+/* T74：按 bgid 找缓冲组（未找到返回 NULL）。 */
+static lx_uring_pbuf_group_t *lx_uring_pbuf_find(int32 oi, uint16 bgid)
+{
+    uint32 i;
+
+    for(i = 0u; i < LX_URING_PBUF_GROUPS; i++)
+    {
+        if((s_uring[oi].pbg[i].used != 0u) && (s_uring[oi].pbg[i].bgid == bgid))
+        {
+            return &s_uring[oi].pbg[i];
+        }
+    }
+    return 0;
+}
+
+/* T74：取组内 head 缓冲（空组返回 NULL）。 */
+static lx_uring_pbuf_buf_t *lx_uring_pbuf_head(lx_uring_pbuf_group_t *gp)
+{
+    if((gp == 0) || (gp->used == 0u) || (gp->count == 0u))
+    {
+        return 0;
+    }
+    return &gp->buf[gp->head];
+}
+
+/* T74：弹出组内 head 缓冲。 */
+static void lx_uring_pbuf_pop(lx_uring_pbuf_group_t *gp)
+{
+    if((gp == 0) || (gp->count == 0u))
+    {
+        return;
+    }
+    gp->head = (uint8)(((uint32)gp->head + 1u) % LX_URING_PBUF_PER_GROUP);
+    gp->count = (uint8)((uint32)gp->count - 1u);
+}
+
+/* T74：清一条 READ_MULTISHOT 条目。 */
+static void lx_uring_mshot_clear(lx_uring_mshot_t *mp)
+{
+    mp->used = 0u;
+    mp->is_fixed = 0u;
+    mp->fd = 0;
+    mp->bgid = 0u;
+    mp->user_data = 0ull;
+}
+
+/* T74：清一条 WAITID 条目。 */
+static void lx_uring_wid_clear(lx_uring_wid_t *wp)
+{
+    wp->used = 0u;
+    wp->idtype = 0u;
+    wp->options = 0u;
+    wp->pid = 0;
+    wp->infop = 0ul;
+    wp->submitter = 0;
+    wp->user_data = 0ull;
+}
+
+/* T74：向本环 CQ 写一条 CQE（满则计 overflow 丢弃），返回新 tail。 */
+static uint32 lx_uring_emit_cqe(int32 oi, uint32 cq_head, uint32 cq_tail,
+                                lx_u64 ud, int32 res, uint32 flags)
+{
+    uint8 cqe[16u];
+
+    if((cq_tail - cq_head) >= s_uring[oi].cq_entries)
+    {
+        uint32 ovf = 0u;
+
+        (void)lx_uring_get32(s_uring[oi].cq_va + 16u, &ovf);
+        (void)lx_uring_put32(s_uring[oi].cq_va + 16u, ovf + 1u);
+        return cq_tail;
+    }
+    lx_uring_le64_put(cqe, ud);
+    lx_uring_le32_put(cqe + 8u, (uint32)res);
+    lx_uring_le32_put(cqe + 12u, flags);
+    (void)arkrtos_copy_to_user(
+            (void *)(unsigned long)(s_uring[oi].cq_va + 64u +
+                ((cq_tail & s_uring[oi].cq_mask) * 16ul)),
+            cqe, 16u);
+    cq_tail++;
+    lx_uring_notify(oi);
+    return cq_tail;
+}
+
+/* T74：按 (opcode, user_data) 在对应 pending 表里找链接头；drop!=0 时移除。 */
+static int32 lx_uring_head_find(int32 oi, uint8 opcode, lx_u64 ud, uint8 drop)
+{
+    uint32 i;
+
+    switch(opcode)
+    {
+    case LX_URING_OP_POLL_ADD:
+        for(i = 0u; i < LX_URING_POLL_MAX; i++)
+        {
+            lx_uring_poll_t *pp = &s_uring[oi].poll[i];
+
+            if((pp->used != 0u) && (pp->user_data == ud))
+            {
+                if(drop != 0u)
+                {
+                    pp->used = 0u;
+                    pp->multi = 0u;
+                    pp->reported = 0u;
+                    pp->rep_rev = 0u;
+                    pp->fd = 0;
+                    pp->events = 0u;
+                    pp->user_data = 0ull;
+                }
+                return 1;
+            }
+        }
+        return 0;
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    case LX_URING_OP_EPOLL_WAIT:
+        for(i = 0u; i < LX_URING_EPW_MAX; i++)
+        {
+            lx_uring_epw_t *ep = &s_uring[oi].epw[i];
+
+            if((ep->used != 0u) && (ep->user_data == ud))
+            {
+                if(drop != 0u)
+                {
+                    ep->used = 0u;
+                    ep->epfd = -1;
+                    ep->uev = 0ul;
+                    ep->maxev = 0;
+                    ep->user_data = 0ull;
+                }
+                return 1;
+            }
+        }
+        return 0;
+#endif
+    case LX_URING_OP_TIMEOUT:
+        for(i = 0u; i < LX_URING_TIMEOUT_MAX; i++)
+        {
+            lx_uring_timeout_t *tp = &s_uring[oi].tmo[i];
+
+            if((tp->used != 0u) && (tp->user_data == ud))
+            {
+                if(drop != 0u)
+                {
+                    tp->used = 0u;
+                    tp->multi = 0u;
+                    tp->deadline_ms = 0u;
+                    tp->interval_ms = 0u;
+                    tp->user_data = 0ull;
+                }
+                return 1;
+            }
+        }
+        return 0;
+    case LX_URING_OP_FUTEX_WAIT:
+    case LX_URING_OP_FUTEX_WAITV:
+        for(i = 0u; i < LX_URING_FUTEX_MAX; i++)
+        {
+            lx_uring_fut_t *fp = &s_uring[oi].fut[i];
+
+            if((fp->used != 0u) && (fp->user_data == ud))
+            {
+                if(drop != 0u)
+                {
+                    lx_uring_fut_release(fp);
+                }
+                return 1;
+            }
+        }
+        return 0;
+    case LX_URING_OP_READ_MULTISHOT:
+        for(i = 0u; i < LX_URING_MSHOT_MAX; i++)
+        {
+            lx_uring_mshot_t *mp = &s_uring[oi].mshot[i];
+
+            if((mp->used != 0u) && (mp->user_data == ud))
+            {
+                if(drop != 0u)
+                {
+                    lx_uring_mshot_clear(mp);
+                }
+                return 1;
+            }
+        }
+        return 0;
+    case LX_URING_OP_WAITID:
+        for(i = 0u; i < LX_URING_WAITID_MAX; i++)
+        {
+            lx_uring_wid_t *wp = &s_uring[oi].wid[i];
+
+            if((wp->used != 0u) && (wp->user_data == ud))
+            {
+                if(drop != 0u)
+                {
+                    lx_uring_wid_clear(wp);
+                }
+                return 1;
+            }
+        }
+        return 0;
+    default:
+        return 0;
+    }
+}
+
+/* T74：LINK_TIMEOUT 自身 prep 失败时取消被链接的 pending 头（把头的
+ * -ECANCELED 记进 pre_xcqe，在本条主 CQE 之前写出）。 */
+static void lx_uring_link_cancel_head(int32 oi)
+{
+    if((s_uring[oi].prev_link == 0u) || (s_uring[oi].prev_pending == 0u) ||
+       (s_uring[oi].prev_opcode == (uint8)LX_URING_OP_LINK_TIMEOUT))
+    {
+        return;
+    }
+    if(lx_uring_head_find(oi, s_uring[oi].prev_opcode, s_uring[oi].prev_ud, 1u) == 0)
+    {
+        return;
+    }
+    if(s_uring[oi].pre_xcqe_n < (uint8)LX_URING_PRE_XCQE_MAX)
+    {
+        s_uring[oi].pre_xcqe[s_uring[oi].pre_xcqe_n].user_data = s_uring[oi].prev_ud;
+        s_uring[oi].pre_xcqe[s_uring[oi].pre_xcqe_n].res = -LX_ECANCELED;
+        s_uring[oi].pre_xcqe[s_uring[oi].pre_xcqe_n].flags = 0u;
+        s_uring[oi].pre_xcqe_n++;
+    }
+    s_uring[oi].prev_pending = 0u;
+}
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+/* T74：写 WAITID 的 128 字节 siginfo（同 lx_waitid 布局）；写不进 -EFAULT。 */
+static int32 lx_uring_wid_info(unsigned long infop, int32 pid, int32 killed,
+                               uint32 status)
+{
+    uint8  info[LX_SIGINFO_BYTES];
+    uint32 k;
+
+    for(k = 0u; k < LX_SIGINFO_BYTES; k++)
+    {
+        info[k] = 0u;
+    }
+    lx_sig_wr32(info, LX_SI_OFF_SIGNO, (uint32)LX_URING_WAITID_SIGCHLD);
+    lx_sig_wr32(info, LX_SI_OFF_ERRNO, 0u);
+    lx_sig_wr32(info, LX_SI_OFF_CODE,
+                (killed != 0) ? (uint32)LX_URING_WAITID_CLD_KILLED
+                              : (uint32)LX_URING_WAITID_CLD_EXITED);
+    lx_sig_wr32(info, LX_SI_OFF_PID, (uint32)pid);
+    lx_sig_wr32(info, LX_SI_OFF_UID, 0u);
+    lx_sig_wr32(info, LX_SI_OFF_STATUS, status);
+    if(arkrtos_copy_to_user((void *)(unsigned long)infop,
+                            info, LX_SIGINFO_BYTES) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    return 0;
+}
+
+/* T74：WNOHANG 无事件时把 infop 写 128 字节零；写不进 -EFAULT。 */
+static int32 lx_uring_wid_zero(unsigned long infop)
+{
+    uint8  zero[LX_SIGINFO_BYTES];
+    uint32 k;
+
+    for(k = 0u; k < LX_SIGINFO_BYTES; k++)
+    {
+        zero[k] = 0u;
+    }
+    if(arkrtos_copy_to_user((void *)(unsigned long)infop,
+                            zero, LX_SIGINFO_BYTES) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    return 0;
+}
+#endif /* ARKRTOS_USE_LINUX_FORK == 1 */
 
 /* T52：注册缓冲区探测 —— 窗口内首尾字节各做一次读/写回探针（本层无页级
  * 只读保护，窗口外/空指针/零长度按实测回 -EFAULT）。 */
@@ -27318,7 +27830,7 @@ static int32 lx_xattr_get_size0(const char *path, const char *name)
     return (int32)p_a->vlen;
 }
 
-/* probe：已实现的 opcode 位（T73 起：都无 42 位、仅 SELECT 46 位、仅 SOCKET 53 位、SELECT+SOCKET 57 位；T73 加八档 51/52/53 FUTEX_WAIT/FUTEX_WAKE/FUTEX_WAITV；T72 加 SELECT 档 59 EPOLL_WAIT；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1，无 SELECT 档 epoll/poll 不编，29/6/7 位为 0）。 */
+/* probe：已实现的 opcode 位（T74 起：都无 48 位、仅 SELECT 52 位、仅 SOCKET 59 位、SELECT+SOCKET 63 位；T74 加八档 15/31/32/49/50/58 LINK_TIMEOUT/PROVIDE_BUFFERS/REMOVE_BUFFERS/READ_MULTISHOT/WAITID/RECV_ZC；T73 加八档 51/52/53 FUTEX_WAIT/FUTEX_WAKE/FUTEX_WAITV；T72 加 SELECT 档 59 EPOLL_WAIT；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1，无 SELECT 档 epoll/poll 不编，29/6/7 位为 0；RECV_ZC 位=1（恒 -EINVAL 也算已实现 opcode））。 */
 static uint8 lx_uring_op_supported(uint32 op)
 {
     switch(op)
@@ -27369,6 +27881,12 @@ static uint8 lx_uring_op_supported(uint32 op)
     case LX_URING_OP_FUTEX_WAIT:    /* T73：异步 futex 等待（八档全编入） */
     case LX_URING_OP_FUTEX_WAKE:    /* T73：异步 futex 唤醒（八档全编入） */
     case LX_URING_OP_FUTEX_WAITV:   /* T73：异步 futex waitv（八档全编入） */
+    case LX_URING_OP_LINK_TIMEOUT:  /* T74：链接超时（八档全编入） */
+    case LX_URING_OP_PROVIDE_BUFFERS: /* T74：提供缓冲环（八档全编入） */
+    case LX_URING_OP_REMOVE_BUFFERS:  /* T74：移除缓冲环（八档全编入） */
+    case LX_URING_OP_READ_MULTISHOT:  /* T74：多-shot 缓冲读（八档全编入） */
+    case LX_URING_OP_WAITID:        /* T74：异步 waitid（八档全编入） */
+    case LX_URING_OP_RECV_ZC:       /* T74：recv 零拷贝（无 zcrx） */
     case LX_URING_OP_SPLICE:
     case LX_URING_OP_TEE:
     case LX_URING_OP_SHUTDOWN:
@@ -27535,33 +28053,61 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
     const lx_fd_t *f;
 
     (void)p_ctx;                    /* T57：net socket 分支在 LINUX_SOCKET 关档时不用 */
-    if((sflags & (uint8)(~LX_URING_SQE_FIXED_FILE & 0xFFu)) != 0u)
+    /* T74：顶层 flags 校验 —— 未知位 -EINVAL；IOSQE_IO_LINK 按白名单放行
+     * （且拒绝 IO_LINK|FIXED_FILE）；IOSQE_BUFFER_SELECT 仅 RECV 与
+     * READ_MULTISHOT 允许（RECV_ZC → -EOPNOTSUPP，其余 → -EINVAL）。 */
+    if((sflags & (uint8)(~(LX_URING_SQE_FIXED_FILE |
+                           LX_URING_SQE_IO_LINK |
+                           LX_URING_SQE_BUFFER_SELECT) & 0xFFu)) != 0u)
     {
-        /* T65: SEND_ZC/SENDMSG_ZC accept IOSQE_IO_LINK(0x4) and ignore the
-         * link semantics (this layer runs SQEs synchronously one by one;
-         * no chained successor queue). Other opcodes keep unknown-flag
-         * -EINVAL. */
-        if(((sflags & (uint8)(~LX_URING_SQE_IO_LINK & 0xFFu)) != 0u) ||
-           ((opcode != LX_URING_OP_SEND_ZC) &&
-            (opcode != LX_URING_OP_SENDMSG_ZC) &&
-            (opcode != LX_URING_OP_POLL_ADD) &&
-            (opcode != LX_URING_OP_POLL_REMOVE) &&
-            (opcode != LX_URING_OP_TIMEOUT) &&
-            (opcode != LX_URING_OP_TIMEOUT_REMOVE) &&
-            (opcode != LX_URING_OP_ASYNC_CANCEL) &&
-            (opcode != LX_URING_OP_BIND) &&
-            (opcode != LX_URING_OP_LISTEN) &&
-            (opcode != LX_URING_OP_MSG_RING) &&
-            (opcode != LX_URING_OP_URING_CMD) &&
-            (opcode != LX_URING_OP_READV_FIXED) &&
-            (opcode != LX_URING_OP_WRITEV_FIXED) &&
-            (opcode != LX_URING_OP_PIPE) &&
-            (opcode != LX_URING_OP_FUTEX_WAIT) &&
-            (opcode != LX_URING_OP_FUTEX_WAKE) &&
-            (opcode != LX_URING_OP_FUTEX_WAITV) &&
-            (opcode != LX_URING_OP_EPOLL_WAIT)))
+        return -LX_EINVAL;          /* unknown SQE flag */
+    }
+    if((sflags & (uint8)LX_URING_SQE_IO_LINK) != 0u)
+    {
+        if((sflags & (uint8)LX_URING_SQE_FIXED_FILE) != 0u)
         {
-            return -LX_EINVAL;      /* unknown SQE flag */
+            return -LX_EINVAL;
+        }
+        switch(opcode)
+        {
+        case LX_URING_OP_SEND_ZC:
+        case LX_URING_OP_SENDMSG_ZC:
+        case LX_URING_OP_POLL_ADD:
+        case LX_URING_OP_POLL_REMOVE:
+        case LX_URING_OP_TIMEOUT:
+        case LX_URING_OP_TIMEOUT_REMOVE:
+        case LX_URING_OP_ASYNC_CANCEL:
+        case LX_URING_OP_BIND:
+        case LX_URING_OP_LISTEN:
+        case LX_URING_OP_MSG_RING:
+        case LX_URING_OP_URING_CMD:
+        case LX_URING_OP_READV_FIXED:
+        case LX_URING_OP_WRITEV_FIXED:
+        case LX_URING_OP_PIPE:
+        case LX_URING_OP_FUTEX_WAIT:
+        case LX_URING_OP_FUTEX_WAKE:
+        case LX_URING_OP_FUTEX_WAITV:
+        case LX_URING_OP_EPOLL_WAIT:
+        case LX_URING_OP_LINK_TIMEOUT:
+        case LX_URING_OP_PROVIDE_BUFFERS:
+        case LX_URING_OP_REMOVE_BUFFERS:
+        case LX_URING_OP_READ_MULTISHOT:
+        case LX_URING_OP_WAITID:
+        case LX_URING_OP_RECV_ZC:
+            break;
+        default:
+            return -LX_EINVAL;
+        }
+    }
+    if((sflags & (uint8)LX_URING_SQE_BUFFER_SELECT) != 0u)
+    {
+        if(opcode == LX_URING_OP_RECV_ZC)
+        {
+            return -LX_EOPNOTSUPP;
+        }
+        if((opcode != LX_URING_OP_RECV) && (opcode != LX_URING_OP_READ_MULTISHOT))
+        {
+            return -LX_EINVAL;
         }
     }
     is_fixed = ((sflags & LX_URING_SQE_FIXED_FILE) != 0u) ? 1u : 0u;
@@ -28489,6 +29035,15 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
     {
         uint32 want = len;
         int32  rc;
+        /* T74：RECV + BUFFER_SELECT 从缓冲组取 head 缓冲作目标地址；
+         * want=(len==0)?pb->len:len（不按 pb->len 截断）；成功后
+         * cq_flags=F_BUFFER|(bid<<16)，非 PEEK 时弹出该缓冲。 */
+        uint8  bsel = (((opcode == LX_URING_OP_RECV) &&
+                        ((sflags & (uint8)LX_URING_SQE_BUFFER_SELECT) != 0u)) ? 1u : 0u);
+        unsigned long u_addr = (unsigned long)addr;
+        uint16 pbid = 0u;
+        lx_uring_pbuf_group_t *pg = 0;
+        lx_uring_pbuf_buf_t *pb = 0;
 
         if((opcode == LX_URING_OP_RECV) &&
            ((off != 0ull) || (sin != 0)))
@@ -28503,6 +29058,21 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
         if((f->kind != LX_FD_SOCKPAIR) && (f->kind != LX_FD_SOCKET))
         {
             return -LX_ENOTSOCK;
+        }
+        if(bsel != 0u)
+        {
+            pg = lx_uring_pbuf_find(oi, (uint16)bindex);
+            pb = (pg != 0) ? lx_uring_pbuf_head(pg) : 0;
+            if(pb == 0)
+            {
+                return -LX_ENOBUFS;
+            }
+            if(want == 0u)
+            {
+                want = pb->len;
+            }
+            u_addr = pb->addr;
+            pbid = pb->bid;
         }
         if(want == 0u)
         {
@@ -28530,13 +29100,22 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
             }
             else
             {
-                rc = lx_sp_read_f(p_ctx, f, (unsigned long)addr, want,
+                rc = lx_sp_read_f(p_ctx, f, u_addr, want,
                                   f28, 0, 0);
                 if((rc > 0) && ((f28 & (uint32)LX_MSG_PEEK) == 0u))
                 {
                     uint8 whole = (s_sp[sp].stype != (uint8)LX_SOCK_STREAM) ? 1u : 0u;
 
                     lx_sp_scm_discard(sp, ep, (uint32)rc, whole);
+                }
+                if((rc > 0) && (bsel != 0u))
+                {
+                    s_uring[oi].cq_flags = (uint32)LX_URING_CQE_F_BUFFER |
+                        ((uint32)pbid << (uint32)LX_URING_CQE_BUFFER_SHIFT);
+                    if((f28 & (uint32)LX_MSG_PEEK) == 0u)
+                    {
+                        lx_uring_pbuf_pop(pg);
+                    }
                 }
             }
             if(rc == -LX_ENOSYS)
@@ -28566,7 +29145,7 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
             else
             {
                 rc = lx_sock_submit(p_ctx, me, (uint32)ARKRTOS_NET_SUB_RECV,
-                                    (uint32)f->net, (uint32)addr, want,
+                                    (uint32)f->net, (uint32)u_addr, want,
                                     0u, 0u, &res);
             }
             if(rc == LX_RET_RETRY)
@@ -28582,7 +29161,17 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
                 }
                 return lx_sock_replay(p_ctx, me);
             }
-            return (rc == 0) ? res : rc;
+            if(rc == 0)
+            {
+                if((res > 0) && (bsel != 0u))
+                {
+                    s_uring[oi].cq_flags = (uint32)LX_URING_CQE_F_BUFFER |
+                        ((uint32)pbid << (uint32)LX_URING_CQE_BUFFER_SHIFT);
+                    lx_uring_pbuf_pop(pg);
+                }
+                return res;
+            }
+            return rc;
         }
     }
 #endif
@@ -30261,7 +30850,8 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
      * 失败 -EBADF 先于匹配）；匹配按打开文件描述号 ofd 比较（timeout 无文件
      * 永不匹配 FD）；ANY 忽略一切键匹配全部；ALL/ANY 回命中条数（0 回 0）、
      * 否则命中一条回 0、无命中 -ENOENT；每条命中追加 -ECANCELED CQE，扫描序
-     * poll 表 → T72 epw 表 → timeout 表。 */
+     * poll 表 → T72 epw 表 → timeout 表 → T73 futex 表 → T74 READ_MULTISHOT
+     * 表 → T74 WAITID 表（不扫 LINK_TIMEOUT 表）。 */
     case LX_URING_OP_ASYNC_CANCEL:
     {
         uint32 pers = (uint32)sqe[42] | (((uint32)sqe[43]) << 8);
@@ -30527,12 +31117,552 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
                 }
             }
         }
+        /* T74：扫描 pending READ_MULTISHOT 表（有文件：FD 位按 ofd 匹配）。 */
+        for(j = 0u; j < LX_URING_MSHOT_MAX; j++)
+        {
+            lx_uring_mshot_t *mp = &s_uring[oi].mshot[j];
+            uint8 m = 0u;
+
+            if(mp->used == 0u)
+            {
+                continue;
+            }
+            if((cf & (uint32)LX_URING_CANCEL_ANY) != 0u)
+            {
+                m = 1u;
+            }
+            else
+            {
+                m = 1u;
+                if((cf & (uint32)LX_URING_CANCEL_FD) != 0u)
+                {
+                    const lx_fd_t *mf = lx_uring_pick_file(oi, mp->is_fixed, mp->fd);
+
+                    if((mf == 0) || (mf->ofd == 0u) || (mf->ofd != tf->ofd))
+                    {
+                        m = 0u;
+                    }
+                }
+                if((m != 0u) && ((cf & (uint32)LX_URING_CANCEL_OP) != 0u) &&
+                   (opq != (uint8)LX_URING_OP_READ_MULTISHOT))
+                {
+                    m = 0u;
+                }
+                if((m != 0u) && (match_ud != 0u) && (mp->user_data != addr))
+                {
+                    m = 0u;
+                }
+            }
+            if(m != 0u)
+            {
+                if(s_uring[oi].xcqe_n < (uint8)LX_URING_XCQE_MAX)
+                {
+                    s_uring[oi].xcqe[s_uring[oi].xcqe_n].user_data = mp->user_data;
+                    s_uring[oi].xcqe[s_uring[oi].xcqe_n].res = -LX_ECANCELED;
+                    s_uring[oi].xcqe[s_uring[oi].xcqe_n].flags = 0u;
+                    s_uring[oi].xcqe_n++;
+                }
+                hit_n++;
+                lx_uring_mshot_clear(mp);
+                if(all == 0u)
+                {
+                    break;
+                }
+            }
+        }
+        /* T74：扫描 pending WAITID 表（无文件：FD 位永不匹配）。 */
+        for(j = 0u; j < LX_URING_WAITID_MAX; j++)
+        {
+            lx_uring_wid_t *wp = &s_uring[oi].wid[j];
+            uint8 m = 0u;
+
+            if(wp->used == 0u)
+            {
+                continue;
+            }
+            if((cf & (uint32)LX_URING_CANCEL_ANY) != 0u)
+            {
+                m = 1u;
+            }
+            else
+            {
+                m = 1u;
+                if((cf & (uint32)LX_URING_CANCEL_FD) != 0u)
+                {
+                    m = 0u;
+                }
+                if((m != 0u) && ((cf & (uint32)LX_URING_CANCEL_OP) != 0u) &&
+                   (opq != (uint8)LX_URING_OP_WAITID))
+                {
+                    m = 0u;
+                }
+                if((m != 0u) && (match_ud != 0u) && (wp->user_data != addr))
+                {
+                    m = 0u;
+                }
+            }
+            if(m != 0u)
+            {
+                if(s_uring[oi].xcqe_n < (uint8)LX_URING_XCQE_MAX)
+                {
+                    s_uring[oi].xcqe[s_uring[oi].xcqe_n].user_data = wp->user_data;
+                    s_uring[oi].xcqe[s_uring[oi].xcqe_n].res = -LX_ECANCELED;
+                    s_uring[oi].xcqe[s_uring[oi].xcqe_n].flags = 0u;
+                    s_uring[oi].xcqe_n++;
+                }
+                hit_n++;
+                lx_uring_wid_clear(wp);
+                if(all == 0u)
+                {
+                    break;
+                }
+            }
+        }
         if(all != 0u)
         {
             return hit_n;
         }
         return (hit_n != 0) ? 0 : -LX_ENOENT;
     }
+    /* T74：io_uring LINK_TIMEOUT(15) —— 链接超时（跟随上一条带 IO_LINK 的
+     * pending 头 SQE）。判序：prev_link==0 → -EINVAL；prev_pending==0 →
+     * -ECANCELED（NOP+LT 场景）；prev_opcode==LINK_TIMEOUT → -EINVAL（不取消
+     * 既有 LT/head）；之后字段/flags/timespec 任一不合法都先取消头（pre_xcqe
+     * 写 -ECANCELED）再回错误码；合法则登记 linkto[] 返回 EXEC_PENDING。 */
+    case LX_URING_OP_LINK_TIMEOUT:
+    {
+        uint32 pers = (uint32)sqe[42] | (((uint32)sqe[43]) << 8);
+        uint32 tf = f28;
+        uint8  tsb[16];
+        long long ssec;
+        long long snsec;
+        uint32 now;
+        uint32 deadline;
+        uint32 slot = LX_URING_LINKTO_MAX;
+        uint32 j;
+
+        if(s_uring[oi].prev_link == 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if(s_uring[oi].prev_pending == 0u)
+        {
+            return -LX_ECANCELED;
+        }
+        if(s_uring[oi].prev_opcode == (uint8)LX_URING_OP_LINK_TIMEOUT)
+        {
+            return -LX_EINVAL;
+        }
+        if((off != 0ull) || (len != 1u) || (ioprio != 0u) || (pers != 0u) ||
+           (bindex != 0u) || (sin != 0) || (addr3 != 0ull))
+        {
+            lx_uring_link_cancel_head(oi);
+            return -LX_EINVAL;
+        }
+        if(((tf & ~(uint32)LX_URING_LT_FLAGS_MASK) != 0u) ||
+           ((tf & 0xCu) == 0xCu) ||
+           ((tf & 0x41u) == 0x41u))
+        {
+            lx_uring_link_cancel_head(oi);
+            return -LX_EINVAL;
+        }
+        if((addr == 0ull) ||
+           (arkrtos_copy_from_user(tsb, (const void *)(unsigned long)addr, 16u) != 0))
+        {
+            lx_uring_link_cancel_head(oi);
+            return -LX_EFAULT;
+        }
+        ssec = (long long)lx_uring_le64(tsb + 0u);
+        snsec = (long long)lx_uring_le64(tsb + 8u);
+        if((ssec < 0ll) || (snsec < 0ll))
+        {
+            lx_uring_link_cancel_head(oi);
+            return -LX_EINVAL;
+        }
+        if(snsec >= 1000000000ll)
+        {
+            long long q = snsec / 1000000000ll;
+
+            if(ssec > (0x7FFFFFFFFFFFFFFFll - q))
+            {
+                ssec = 0x7FFFFFFFFFFFFFFFll;
+            }
+            else
+            {
+                ssec += q;
+            }
+            snsec %= 1000000000ll;
+        }
+        now = arkrtos_kernel_get_time();
+        if((tf & (uint32)LX_URING_LT_ABS) != 0u)
+        {
+            unsigned long long tot = ((unsigned long long)ssec * 1000ull) +
+                ((unsigned long long)snsec / 1000000ull);
+
+            deadline = (uint32)tot;
+        }
+        else
+        {
+            unsigned long long ms;
+            uint32 rel;
+
+            if(ssec > (long long)(0x7FFFFFFFll / 1000ll))
+            {
+                rel = 0x7FFFFFFFu;
+            }
+            else
+            {
+                ms = ((unsigned long long)ssec * 1000ull) +
+                    ((unsigned long long)((snsec + 999999ll) / 1000000ll));
+                rel = (ms > 0x7FFFFFFFull) ? 0x7FFFFFFFu : (uint32)ms;
+            }
+            deadline = now + rel;
+        }
+        for(j = 0u; j < LX_URING_LINKTO_MAX; j++)
+        {
+            if(s_uring[oi].linkto[j].used == 0u)
+            {
+                slot = j;
+                break;
+            }
+        }
+        if(slot >= LX_URING_LINKTO_MAX)
+        {
+            lx_uring_link_cancel_head(oi);
+            return -LX_ENOMEM;
+        }
+        s_uring[oi].linkto[slot].used = 1u;
+        s_uring[oi].linkto[slot].head_opcode = s_uring[oi].prev_opcode;
+        s_uring[oi].linkto[slot].deadline_ms = deadline;
+        s_uring[oi].linkto[slot].head_ud = s_uring[oi].prev_ud;
+        s_uring[oi].linkto[slot].user_data = lx_uring_le64(sqe + 32u);
+        return LX_URING_EXEC_PENDING;
+    }
+    /* T74：io_uring PROVIDE_BUFFERS(31) —— fd@4=nbufs、off@8=起始 bid、
+     * addr@16=基址、len@24=单缓冲长度、buf_index@40=bgid。判序：字段闸门
+     * → len==0 → nbufs/off 上界 -E2BIG → off+nbufs -EINVAL → 回绕 -EOVERFLOW
+     * → 用户地址上界 -EFAULT → 组容量（本层 8 组×16 槽，满 -ENOMEM）。 */
+    case LX_URING_OP_PROVIDE_BUFFERS:
+    {
+        uint32 nbufs = (uint32)fd;
+        uint32 pers = (uint32)sqe[42] | (((uint32)sqe[43]) << 8);
+        lx_u64 total;
+        lx_uring_pbuf_group_t *gp = 0;
+        uint32 gslot = LX_URING_PBUF_GROUPS;
+        uint32 j;
+        uint32 k;
+
+        if((ioprio != 0u) || (pers != 0u) || (f28 != 0u) || (sin != 0) ||
+           (addr3 != 0ull))
+        {
+            return -LX_EINVAL;
+        }
+        if(len == 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if((nbufs == 0u) || (nbufs > 65536u) || (off > 65535ull))
+        {
+            return -LX_E2BIG;
+        }
+        if((off + (lx_u64)nbufs) > 65536ull)
+        {
+            return -LX_EINVAL;
+        }
+        if((lx_u64)len > (0xFFFFFFFFFFFFFFFFull / (lx_u64)nbufs))
+        {
+            return -LX_EOVERFLOW;
+        }
+        total = (lx_u64)len * (lx_u64)nbufs;
+        if(addr > (0xFFFFFFFFFFFFFFFFull - total))
+        {
+            return -LX_EOVERFLOW;
+        }
+        if((addr + total) > LX_URING_PBUF_USER_TOP)
+        {
+            return -LX_EFAULT;
+        }
+        if(nbufs > LX_URING_PBUF_PER_GROUP)
+        {
+            return -LX_ENOMEM;
+        }
+        gp = lx_uring_pbuf_find(oi, (uint16)bindex);
+        if(gp == 0)
+        {
+            for(j = 0u; j < LX_URING_PBUF_GROUPS; j++)
+            {
+                if(s_uring[oi].pbg[j].used == 0u)
+                {
+                    gslot = j;
+                    break;
+                }
+            }
+            if(gslot >= LX_URING_PBUF_GROUPS)
+            {
+                return -LX_ENOMEM;
+            }
+            gp = &s_uring[oi].pbg[gslot];
+            gp->used = 1u;
+            gp->head = 0u;
+            gp->count = 0u;
+            gp->bgid = (uint16)bindex;
+        }
+        if(((uint32)gp->count + nbufs) > LX_URING_PBUF_PER_GROUP)
+        {
+            return -LX_ENOMEM;
+        }
+        for(k = 0u; k < nbufs; k++)
+        {
+            uint32 bi = ((uint32)gp->head + (uint32)gp->count + k) %
+                        LX_URING_PBUF_PER_GROUP;
+            lx_uring_pbuf_buf_t *pb = &gp->buf[bi];
+
+            pb->addr = (unsigned long)(addr + ((lx_u64)len * (lx_u64)k));
+            pb->len = len;
+            pb->bid = (uint16)((uint32)off + k);
+        }
+        gp->count = (uint8)((uint32)gp->count + nbufs);
+        return 0;
+    }
+    /* T74：io_uring REMOVE_BUFFERS(32) —— fd@4=nbufs、buf_index@40=bgid；
+     * 其余字段非 0 或 nbufs==0 → -EINVAL；组不存在 → -ENOENT；组保留 used，
+     * 返回 min(nbufs, count)。 */
+    case LX_URING_OP_REMOVE_BUFFERS:
+    {
+        uint32 nbufs = (uint32)fd;
+        uint32 pers = (uint32)sqe[42] | (((uint32)sqe[43]) << 8);
+        lx_uring_pbuf_group_t *gp;
+        uint32 take;
+
+        if((len != 0u) || (off != 0ull) || (addr != 0ull) || (addr3 != 0ull) ||
+           (ioprio != 0u) || (pers != 0u) || (sin != 0) || (f28 != 0u))
+        {
+            return -LX_EINVAL;
+        }
+        if(nbufs == 0u)
+        {
+            return -LX_EINVAL;
+        }
+        gp = lx_uring_pbuf_find(oi, (uint16)bindex);
+        if(gp == 0)
+        {
+            return -LX_ENOENT;
+        }
+        take = ((uint32)gp->count < nbufs) ? (uint32)gp->count : nbufs;
+        gp->head = (uint8)(((uint32)gp->head + take) % LX_URING_PBUF_PER_GROUP);
+        gp->count = (uint8)((uint32)gp->count - take);
+        return (int32)take;
+    }
+    /* T74：io_uring READ_MULTISHOT(49) —— 必须带 BUFFER_SELECT；len/addr/
+     * ioprio/pers/f28 非 0 → -EINVAL；addr3/sin/off 忽略；pick_file → -EBADF；
+     * kind 非 PIPE_R/SOCKPAIR → -EBADFD；组缺/空 → -ENOBUFS；表满 -ENOMEM；
+     * 登记 mshot[] 返回 EXEC_PENDING。 */
+    case LX_URING_OP_READ_MULTISHOT:
+    {
+        uint32 pers = (uint32)sqe[42] | (((uint32)sqe[43]) << 8);
+        uint32 slot = LX_URING_MSHOT_MAX;
+        uint32 j;
+
+        if((sflags & (uint8)LX_URING_SQE_BUFFER_SELECT) == 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if((len != 0u) || (addr != 0ull) || (ioprio != 0u) || (pers != 0u) ||
+           (f28 != 0u))
+        {
+            return -LX_EINVAL;
+        }
+        f = lx_uring_pick_file(oi, is_fixed, fd);
+        if(f == 0)
+        {
+            return -LX_EBADF;
+        }
+        if((f->kind != LX_FD_PIPE_R) && (f->kind != LX_FD_SOCKPAIR))
+        {
+            return -LX_EBADFD;
+        }
+        {
+            lx_uring_pbuf_group_t *pg = lx_uring_pbuf_find(oi, (uint16)bindex);
+
+            if(lx_uring_pbuf_head(pg) == 0)
+            {
+                return -LX_ENOBUFS;
+            }
+        }
+        for(j = 0u; j < LX_URING_MSHOT_MAX; j++)
+        {
+            if(s_uring[oi].mshot[j].used == 0u)
+            {
+                slot = j;
+                break;
+            }
+        }
+        if(slot >= LX_URING_MSHOT_MAX)
+        {
+            return -LX_ENOMEM;
+        }
+        s_uring[oi].mshot[slot].used = 1u;
+        s_uring[oi].mshot[slot].is_fixed = is_fixed;
+        s_uring[oi].mshot[slot].fd = fd;
+        s_uring[oi].mshot[slot].bgid = (uint16)bindex;
+        s_uring[oi].mshot[slot].user_data = lx_uring_le64(sqe + 32u);
+        return LX_URING_EXEC_PENDING;
+    }
+    /* T74：io_uring WAITID(50) —— fd@4=id、len@24=idtype、file_index@44=options、
+     * off@8=infop。字段/options/idtype 校验后：FORK 档做同步探测（命中写
+     * siginfo 返回 0），无事件且 WNOHANG 写零回 0，否则登记 wid[] 挂起；
+     * 非 FORK 档 prep 通过后恒 -ECHILD。 */
+    case LX_URING_OP_WAITID:
+    {
+        uint32 pers = (uint32)sqe[42] | (((uint32)sqe[43]) << 8);
+        uint32 options = (uint32)sin;
+        int32  id = fd;
+        int32  idtype = (int32)len;
+        unsigned long infop = (unsigned long)off;
+        uint32 want_pid = 0u;
+
+        if((addr != 0ull) || (f28 != 0u) || (addr3 != 0ull) ||
+           (ioprio != 0u) || (pers != 0u))
+        {
+            return -LX_EINVAL;
+        }
+        if((options & ~(uint32)LX_URING_WAITID_OPTS_MASK) != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if((options & (uint32)LX_URING_WAITID_EVENTS) == 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if(((options & (uint32)LX_URING_WAITID_WCLONE) != 0u) &&
+           ((options & (uint32)LX_URING_WAITID_WALL) == 0u))
+        {
+            return -LX_ECHILD;
+        }
+        if(idtype == (int32)LX_URING_P_ALL)
+        {
+            /* id 忽略 */
+        }
+        else if(idtype == (int32)LX_URING_P_PID)
+        {
+            if(id <= 0)
+            {
+                return -LX_EINVAL;
+            }
+            want_pid = (uint32)id;
+        }
+        else if(idtype == (int32)LX_URING_P_PGID)
+        {
+            return -LX_ECHILD;      /* P_PGID 未实现 */
+        }
+        else if(idtype == (int32)LX_URING_P_PIDFD)
+        {
+            int32 oi27;
+            int32 rc27;
+
+            if(id <= 0)
+            {
+                return -LX_EINVAL;
+            }
+            rc27 = lx_pidfd_lookup(id, &oi27, 0);
+            if(rc27 != 0)
+            {
+                return rc27;
+            }
+            want_pid = (uint32)s_pidfd[oi27].pid;
+        }
+        else
+        {
+            return -LX_EINVAL;
+        }
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+        {
+            int32  me = (int32)arkrtos_current_task_id;
+            int32  slot = -1;
+            int32  pid = 0;
+            int32  killed = 0;
+            uint32 status = 0u;
+            int32  ps;
+            uint32 wslot = LX_URING_WAITID_MAX;
+            uint32 j;
+
+            if(me <= 0)
+            {
+                return -LX_ECHILD;
+            }
+            ps = lx_uring_waitid_probe(me, want_pid, options,
+                                       &slot, &pid, &killed, &status);
+            if(ps == 1)
+            {
+                if(infop != 0ul)
+                {
+                    if(lx_uring_wid_info(infop, pid, killed, status) < 0)
+                    {
+                        return -LX_EFAULT;  /* 写不进不回收槽 */
+                    }
+                }
+                if((options & (uint32)LX_URING_WAITID_WNOWAIT) == 0u)
+                {
+                    uint32 crit = ARKRTOS_ENTER_CRITICAL();
+
+                    if((slot >= 0) && (slot < (int32)LX_MAX_CHILD))
+                    {
+                        s_child[(uint32)slot].used = 0u;
+                    }
+                    ARKRTOS_EXIT_CRITICAL(crit);
+                }
+                return 0;
+            }
+            if(ps == 2)
+            {
+                return -LX_ECHILD;
+            }
+            if(ps < 0)
+            {
+                return ps;
+            }
+            if((options & (uint32)LX_URING_WAITID_WNOHANG) != 0u)
+            {
+                if(infop != 0ul)
+                {
+                    if(lx_uring_wid_zero(infop) < 0)
+                    {
+                        return -LX_EFAULT;
+                    }
+                }
+                return 0;
+            }
+            for(j = 0u; j < LX_URING_WAITID_MAX; j++)
+            {
+                if(s_uring[oi].wid[j].used == 0u)
+                {
+                    wslot = j;
+                    break;
+                }
+            }
+            if(wslot >= LX_URING_WAITID_MAX)
+            {
+                return -LX_ENOMEM;
+            }
+            s_uring[oi].wid[wslot].used = 1u;
+            s_uring[oi].wid[wslot].idtype = (uint8)idtype;
+            s_uring[oi].wid[wslot].options = options;
+            s_uring[oi].wid[wslot].pid = (int32)want_pid;
+            s_uring[oi].wid[wslot].infop = infop;
+            s_uring[oi].wid[wslot].submitter = me;
+            s_uring[oi].wid[wslot].user_data = lx_uring_le64(sqe + 32u);
+            return LX_URING_EXEC_PENDING;
+        }
+#else
+        (void)infop;          /* 非 FORK 档不到探测与分配，显式消除告警 */
+        (void)want_pid;
+        return -LX_ECHILD;
+#endif
+    }
+    /* T74：io_uring RECV_ZC(58) —— 本层无 zcrx 注册：带 BUFFER_SELECT 已在
+     * 顶部 flags 校验回 -EOPNOTSUPP，其余布局一律 -EINVAL。 */
+    case LX_URING_OP_RECV_ZC:
+        return -LX_EINVAL;
     default:
         return -LX_EINVAL;
     }
@@ -30876,6 +32006,238 @@ static uint32 lx_uring_futex_scan(int32 oi, uint32 cq_head, uint32 cq_tail)
     return cq_tail;
 }
 
+/* T74：扫描 pending READ_MULTISHOT 表 —— 每条每轮最多读 MSHOT_BURST(8) 次：
+ * 每轮先查缓冲组（缺/空 → 写 -ENOBUFS 清条目 break），再非阻塞读一个缓冲：
+ * rc>0 弹出缓冲写 CQE（res=rc，flags=F_MORE|F_BUFFER|(bid<<16)）继续；
+ * rc==0（EOF）写 0 清条目 break；-EAGAIN/-ENOSYS 保留 pending break；其他
+ * 负值写该错误码清条目 break。返回新 CQ tail。 */
+static uint32 lx_uring_mshot_scan(int32 oi, uint32 cq_head, uint32 cq_tail)
+{
+    uint32 i;
+
+    for(i = 0u; i < LX_URING_MSHOT_MAX; i++)
+    {
+        lx_uring_mshot_t *m = &s_uring[oi].mshot[i];
+        const lx_fd_t *f;
+        int32  fdx;
+        uint32 burst;
+
+        if(m->used == 0u)
+        {
+            continue;
+        }
+        f = lx_uring_pick_file(oi, m->is_fixed, m->fd);
+        if(f == 0)
+        {
+            cq_tail = lx_uring_emit_cqe(oi, cq_head, cq_tail, m->user_data,
+                                        -LX_EBADF, 0u);
+            lx_uring_mshot_clear(m);
+            continue;
+        }
+        if((f->kind != LX_FD_PIPE_R) && (f->kind != LX_FD_SOCKPAIR))
+        {
+            cq_tail = lx_uring_emit_cqe(oi, cq_head, cq_tail, m->user_data,
+                                        -LX_EBADFD, 0u);
+            lx_uring_mshot_clear(m);
+            continue;
+        }
+        fdx = (m->is_fixed != 0u) ? -1 : lx_fd_find(m->fd);
+        if((m->is_fixed == 0u) && (fdx < 0))
+        {
+            cq_tail = lx_uring_emit_cqe(oi, cq_head, cq_tail, m->user_data,
+                                        -LX_EBADF, 0u);
+            lx_uring_mshot_clear(m);
+            continue;
+        }
+        for(burst = 0u; burst < LX_URING_MSHOT_BURST; burst++)
+        {
+            lx_uring_pbuf_group_t *gp;
+            lx_uring_pbuf_buf_t *pb;
+            int32  rc;
+            uint16 bid;
+
+            gp = lx_uring_pbuf_find(oi, m->bgid);
+            pb = (gp != 0) ? lx_uring_pbuf_head(gp) : 0;
+            if(pb == 0)
+            {
+                cq_tail = lx_uring_emit_cqe(oi, cq_head, cq_tail, m->user_data,
+                                            -LX_ENOBUFS, 0u);
+                lx_uring_mshot_clear(m);
+                break;
+            }
+            if(f->kind == LX_FD_PIPE_R)
+            {
+                rc = lx_pipe_read_pi(0, fdx, (int32)f->pipe, pb->addr,
+                                     pb->len, 1);
+            }
+            else
+            {
+                rc = lx_sp_read_f(0, f, pb->addr, pb->len,
+                                  (uint32)LX_MSG_DONTWAIT, 0, 1);
+            }
+            if(rc == -LX_ENOSYS)
+            {
+                rc = -LX_EAGAIN;
+            }
+            if(rc > 0)
+            {
+                bid = pb->bid;
+                lx_uring_pbuf_pop(gp);
+                cq_tail = lx_uring_emit_cqe(oi, cq_head, cq_tail, m->user_data,
+                    rc, (uint32)(LX_URING_CQE_F_MORE | LX_URING_CQE_F_BUFFER |
+                        ((uint32)bid << LX_URING_CQE_BUFFER_SHIFT)));
+                continue;
+            }
+            if(rc == -LX_EAGAIN)
+            {
+                break;              /* 暂无数据：保留 pending */
+            }
+            cq_tail = lx_uring_emit_cqe(oi, cq_head, cq_tail, m->user_data,
+                                        rc, 0u);
+            lx_uring_mshot_clear(m);
+            break;
+        }
+    }
+    return cq_tail;
+}
+
+/* T74：扫描 pending WAITID 表 —— 对每条做同步探测：命中写 siginfo（非
+ * WNOWAIT 回收子槽）并写 res=0 清条目；-ECHILD/-EIO/-EFAULT 写对应错误码
+ * 清条目；无事件且 WNOHANG 写零回 0 清条目；否则保留 pending。 */
+static uint32 lx_uring_wid_scan(int32 oi, uint32 cq_head, uint32 cq_tail)
+{
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    uint32 i;
+
+    for(i = 0u; i < LX_URING_WAITID_MAX; i++)
+    {
+        lx_uring_wid_t *w = &s_uring[oi].wid[i];
+        int32  slot = -1;
+        int32  pid = 0;
+        int32  killed = 0;
+        uint32 status = 0u;
+        int32  ps;
+
+        if(w->used == 0u)
+        {
+            continue;
+        }
+        ps = lx_uring_waitid_probe(w->submitter, (uint32)w->pid, w->options,
+                                   &slot, &pid, &killed, &status);
+        if(ps == 1)
+        {
+            if(w->infop != 0ul)
+            {
+                if(lx_uring_wid_info(w->infop, pid, killed, status) < 0)
+                {
+                    cq_tail = lx_uring_emit_cqe(oi, cq_head, cq_tail,
+                                                w->user_data, -LX_EFAULT, 0u);
+                    lx_uring_wid_clear(w);
+                    continue;
+                }
+            }
+            if((w->options & (uint32)LX_URING_WAITID_WNOWAIT) == 0u)
+            {
+                uint32 crit = ARKRTOS_ENTER_CRITICAL();
+
+                if((slot >= 0) && (slot < (int32)LX_MAX_CHILD))
+                {
+                    s_child[(uint32)slot].used = 0u;
+                }
+                ARKRTOS_EXIT_CRITICAL(crit);
+            }
+            cq_tail = lx_uring_emit_cqe(oi, cq_head, cq_tail, w->user_data,
+                                        0, 0u);
+            lx_uring_wid_clear(w);
+            continue;
+        }
+        if(ps == 2)
+        {
+            cq_tail = lx_uring_emit_cqe(oi, cq_head, cq_tail, w->user_data,
+                                        -LX_ECHILD, 0u);
+            lx_uring_wid_clear(w);
+            continue;
+        }
+        if(ps < 0)
+        {
+            cq_tail = lx_uring_emit_cqe(oi, cq_head, cq_tail, w->user_data,
+                                        ps, 0u);
+            lx_uring_wid_clear(w);
+            continue;
+        }
+        if((w->options & (uint32)LX_URING_WAITID_WNOHANG) != 0u)
+        {
+            if(w->infop != 0ul)
+            {
+                if(lx_uring_wid_zero(w->infop) < 0)
+                {
+                    cq_tail = lx_uring_emit_cqe(oi, cq_head, cq_tail,
+                                                w->user_data, -LX_EFAULT, 0u);
+                    lx_uring_wid_clear(w);
+                    continue;
+                }
+            }
+            cq_tail = lx_uring_emit_cqe(oi, cq_head, cq_tail, w->user_data,
+                                        0, 0u);
+            lx_uring_wid_clear(w);
+            continue;
+        }
+    }
+    return cq_tail;
+#else
+    (void)oi;
+    (void)cq_head;
+    return cq_tail;
+#endif
+}
+
+/* T74：扫描 pending LINK_TIMEOUT 表 —— 被链接的 head 已不存在 → 写 LT
+ * -ECANCELED 清条目；到期 → 先写 LT -ETIME，再取消 head（写 -ECANCELED）
+ * 并清条目。返回新 CQ tail。 */
+static uint32 lx_uring_linkto_scan(int32 oi, uint32 cq_head, uint32 cq_tail)
+{
+    uint32 i;
+    uint32 now = arkrtos_kernel_get_time();
+
+    for(i = 0u; i < LX_URING_LINKTO_MAX; i++)
+    {
+        lx_uring_linkto_t *lk = &s_uring[oi].linkto[i];
+
+        if(lk->used == 0u)
+        {
+            continue;
+        }
+        if(lx_uring_head_find(oi, lk->head_opcode, lk->head_ud, 0u) == 0)
+        {
+            cq_tail = lx_uring_emit_cqe(oi, cq_head, cq_tail, lk->user_data,
+                                        -LX_ECANCELED, 0u);
+            lk->used = 0u;
+            lk->head_opcode = 0u;
+            lk->deadline_ms = 0u;
+            lk->head_ud = 0ull;
+            lk->user_data = 0ull;
+            continue;
+        }
+        if((int32)(now - lk->deadline_ms) < 0)
+        {
+            continue;
+        }
+        cq_tail = lx_uring_emit_cqe(oi, cq_head, cq_tail, lk->user_data,
+                                    -LX_ETIME, 0u);
+        if(lx_uring_head_find(oi, lk->head_opcode, lk->head_ud, 1u) != 0)
+        {
+            cq_tail = lx_uring_emit_cqe(oi, cq_head, cq_tail, lk->head_ud,
+                                        -LX_ECANCELED, 0u);
+        }
+        lk->used = 0u;
+        lk->head_opcode = 0u;
+        lk->deadline_ms = 0u;
+        lk->head_ud = 0ull;
+        lk->user_data = 0ull;
+    }
+    return cq_tail;
+}
+
 /* T67：GETEVENTS 阻塞等待时把时间片按本环最早 timeout deadline 收紧
  * （最小 1ms），到点重放扫描即可写出到期 CQE。 */
 static uint32 lx_uring_timeout_next_ms(int32 oi, uint32 now, uint32 cur)
@@ -30893,6 +32255,26 @@ static uint32 lx_uring_timeout_next_ms(int32 oi, uint32 now, uint32 cur)
             continue;
         }
         d = (int32)(tp->deadline_ms - now);
+        if(d <= 0)
+        {
+            d = 1;
+        }
+        if((uint32)d < best)
+        {
+            best = (uint32)d;
+        }
+    }
+    /* T74：LINK_TIMEOUT 的到期时刻同样用来收紧时间片。 */
+    for(i = 0u; i < LX_URING_LINKTO_MAX; i++)
+    {
+        lx_uring_linkto_t *lk = &s_uring[oi].linkto[i];
+        int32 d;
+
+        if(lk->used == 0u)
+        {
+            continue;
+        }
+        d = (int32)(lk->deadline_ms - now);
         if(d <= 0)
         {
             d = 1;
@@ -31392,6 +32774,15 @@ static int32 lx_uring_enter(void *p_ctx)
         cq_tail_local = lx_uring_timeout_scan(oi, cq_head, cq_tail_local);
         /* T73：扫描 pending futex 表 —— 已唤醒条目写 CQE（WAIT res=0 / WAITV res=下标）。 */
         cq_tail_local = lx_uring_futex_scan(oi, cq_head, cq_tail_local);
+        /* T74：再扫 READ_MULTISHOT / WAITID / LINK_TIMEOUT 表，并重置链状态。 */
+        cq_tail_local = lx_uring_mshot_scan(oi, cq_head, cq_tail_local);
+        cq_tail_local = lx_uring_wid_scan(oi, cq_head, cq_tail_local);
+        cq_tail_local = lx_uring_linkto_scan(oi, cq_head, cq_tail_local);
+        s_uring[oi].prev_link = 0u;
+        s_uring[oi].prev_pending = 0u;
+        s_uring[oi].prev_opcode = 0u;
+        s_uring[oi].prev_ud = 0ull;
+        s_uring[oi].pre_xcqe_n = 0u;
 
         for(i = 0u; i < n; i++)
         {
@@ -31402,6 +32793,8 @@ static int32 lx_uring_enter(void *p_ctx)
             uint8  cqe[16u];
             lx_u64 user_data;
             int32  res;
+            uint8  opcode_c = 0u;
+            uint8  sflags_c = 0u;
 
             /* T65：每条 SQE 执行前清掉双 CQE 状态（exec 内按需设置） */
             s_uring[oi].cq_flags = 0u;
@@ -31411,6 +32804,7 @@ static int32 lx_uring_enter(void *p_ctx)
             s_uring[oi].cq_extra_flags = 0u;
             s_uring[oi].xcqe_n = 0u;
             s_uring[oi].msg_post_n = 0u;
+            s_uring[oi].pre_xcqe_n = 0u;
             if((s_uring[oi].setup_flags & LX_URING_SETUP_NO_SQARRAY) != 0u)
             {
                 /* T53：NO_SQARRAY 下 SQE 直接按 pos & sq_mask 索引，不读 array */
@@ -31438,9 +32832,16 @@ static int32 lx_uring_enter(void *p_ctx)
                             ((unsigned long)slot * 64ul)), 64u);
                 user_data = lx_uring_le64(sqe + 32u);
                 s_uring[oi].cq_extra_ud = user_data;
+                opcode_c = sqe[0];
+                sflags_c = sqe[1];
                 res = lx_uring_exec(p_ctx, oi, sqe);
                 if(res == LX_URING_EXEC_PENDING)
                 {
+                    /* T74：记下链状态（LINK_TIMEOUT 跟随上一条 pending 头）。 */
+                    s_uring[oi].prev_link = ((sflags_c & (uint8)LX_URING_SQE_IO_LINK) != 0u) ? 1u : 0u;
+                    s_uring[oi].prev_pending = 1u;
+                    s_uring[oi].prev_opcode = opcode_c;
+                    s_uring[oi].prev_ud = user_data;
                     continue;       /* T66：POLL_ADD 已登记 pending/多-shot，本次无 CQE */
                 }
                 if(res == LX_RET_RETRY)
@@ -31457,6 +32858,25 @@ static int32 lx_uring_enter(void *p_ctx)
                     s_uring[oi].resume_left = n - i;
                     return LX_RET_RETRY;
                 }
+            }
+            /* T74：本条已同步完成，更新链状态（供紧随的 LINK_TIMEOUT 判断）。 */
+            s_uring[oi].prev_link = ((sflags_c & (uint8)LX_URING_SQE_IO_LINK) != 0u) ? 1u : 0u;
+            s_uring[oi].prev_pending = 0u;
+            s_uring[oi].prev_opcode = opcode_c;
+            s_uring[oi].prev_ud = user_data;
+            /* T74：LINK_TIMEOUT 自身报错取消被链接头时，先写头的 -ECANCELED（写在主 CQE 之前）。 */
+            if(s_uring[oi].pre_xcqe_n != 0u)
+            {
+                uint32 pk;
+
+                for(pk = 0u; pk < (uint32)s_uring[oi].pre_xcqe_n; pk++)
+                {
+                    cq_tail_local = lx_uring_emit_cqe(oi, cq_head, cq_tail_local,
+                        s_uring[oi].pre_xcqe[pk].user_data,
+                        s_uring[oi].pre_xcqe[pk].res,
+                        s_uring[oi].pre_xcqe[pk].flags);
+                }
+                s_uring[oi].pre_xcqe_n = 0u;
             }
             cq_tail_local = lx_uring_msg_post(oi, cq_head, cq_tail_local);
             if((cq_tail_local - cq_head) >= s_uring[oi].cq_entries)
@@ -31532,6 +32952,13 @@ static int32 lx_uring_enter(void *p_ctx)
                     }
                 }
             }
+        }
+        /* T74：本批 SQE 执行完再扫新增 pending（mshot/wid/linkto）；n==0 时入口已扫过一次，不重复扫描。 */
+        if(n != 0u)
+        {
+            cq_tail_local = lx_uring_mshot_scan(oi, cq_head, cq_tail_local);
+            cq_tail_local = lx_uring_wid_scan(oi, cq_head, cq_tail_local);
+            cq_tail_local = lx_uring_linkto_scan(oi, cq_head, cq_tail_local);
         }
         if(cq_tail_local != cq_tail)
         {
@@ -31635,6 +33062,18 @@ static int32 lx_uring_enter(void *p_ctx)
 
             rtail = lx_uring_futex_scan(oi, rhead, rtail);
             if(rtail != rtail3)
+            {
+                (void)lx_uring_put32(s_uring[oi].cq_va + 4u, rtail);
+            }
+        }
+        {
+            /* T74：GETEVENTS 重放时扫描 mshot/wid/linkto 表。 */
+            uint32 rtail4 = rtail;
+
+            rtail = lx_uring_mshot_scan(oi, rhead, rtail);
+            rtail = lx_uring_wid_scan(oi, rhead, rtail);
+            rtail = lx_uring_linkto_scan(oi, rhead, rtail);
+            if(rtail != rtail4)
             {
                 (void)lx_uring_put32(s_uring[oi].cq_va + 4u, rtail);
             }
@@ -44434,6 +45873,45 @@ void arkrtos_linux_abi_on_task_exit(int32 task_id)
             (void)arkrtos_task_wakeup_internal(parent);
         }
         ARKRTOS_EXIT_CRITICAL(crit);
+    }
+
+    /* T74：唤醒在该环 WAITID 上等本任务退出的提交者（退出钩子只唤醒，
+     * CQE 由提交者 enter 重放/下次 enter 的扫描写出）。 */
+    {
+        uint32 woi;
+        uint32 wk;
+
+        for(woi = 0u; woi < LX_URING_MAX; woi++)
+        {
+            for(wk = 0u; wk < LX_URING_WAITID_MAX; wk++)
+            {
+                lx_uring_wid_t *w = &s_uring[woi].wid[wk];
+                int32 sub;
+                uint32 crit;
+
+                if(w->used == 0u)
+                {
+                    continue;
+                }
+                if((w->pid != 0) && (w->pid != task_id))
+                {
+                    continue;
+                }
+                sub = w->submitter;
+                if((sub <= 0) || (sub > (int32)ARKRTOS_TASK_MAX_NUM))
+                {
+                    continue;
+                }
+                if((s_uring_wait[sub - 1].used == 0u) ||
+                   (s_uring_wait[sub - 1].oi != (int32)woi))
+                {
+                    continue;
+                }
+                crit = ARKRTOS_ENTER_CRITICAL();
+                (void)arkrtos_task_wakeup_internal(sub);
+                ARKRTOS_EXIT_CRITICAL(crit);
+            }
+        }
     }
 
 #if (ARKRTOS_USE_LINUX_THREAD == 1)

@@ -27999,8 +27999,8 @@ static void t_t52(t_ctx *c)
 #endif
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (22u * 8u) + 2u], 1u,
          "T52: probe op22(READ) supported=1");
-    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (58u * 8u) + 2u], 0u,
-         "T52: probe op58 supported=0");
+    ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (58u * 8u) + 2u], 1u,
+         "T52: probe op58 supported=1");
     t52_reg_ck(c, fd, 8u, u_ptr((uint32)U_SIZE - 24u), 4u, -T_EFAULT,
                "T52: REGISTER_PROBE 回写越窗 -> -EFAULT");
 
@@ -29139,7 +29139,7 @@ static void t_t54(t_ctx *c)
            (i == 39u) || (i == 41u) || (i == 42u) || (i == 43u) ||
            (i == 11u) || (i == 12u) || (i == 14u) || (i == 44u) ||
            (i == 54u) || (i == 55u) || (i == 40u) || (i == 46u) ||
-           (i == 60u) || (i == 61u) || (i == 62u) || (i == 51u) || (i == 52u) || (i == 53u)
+           (i == 60u) || (i == 61u) || (i == 62u) || (i == 51u) || (i == 52u) || (i == 53u) || (i == 15u) || (i == 31u) || (i == 32u) || (i == 49u) || (i == 50u) || (i == 58u)
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
            || (i == 29u) || (i == 6u) || (i == 7u) || (i == 59u)
 #endif
@@ -29151,7 +29151,7 @@ static void t_t54(t_ctx *c)
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T54 E: probe 支持位 T72 起 SELECT&&SOCKET 档 57 个 / 仅 SOCKET 档 53 个 / 仅 SELECT 档 46 个 / 都无 42 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0；T70 起 op40/op46 八档全 1；T71 起 op60/op61/op62 八档全 1；T72 起 SELECT 档 op59(EPOLL_WAIT) 为 1；T73 起 op51/op52/op53 八档全 1）");
+             (unsigned long)keep, "T54 E: probe 支持位 T74 起 SELECT&&SOCKET 档 63 个 / 仅 SOCKET 档 59 个 / 仅 SELECT 档 52 个 / 都无 48 个为 1（含 T74 op15/op31/op32/op49/op50/op58）、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0；T70 起 op40/op46 八档全 1；T71 起 op60/op61/op62 八档全 1；T72 起 SELECT 档 op59(EPOLL_WAIT) 为 1；T73 起 op51/op52/op53 八档全 1；T74 起 op15/op31/op32/op49/op50/op58 八档全 1）");
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
@@ -29989,7 +29989,7 @@ static void t_t55(t_ctx *c)
            (i == 39u) || (i == 41u) || (i == 42u) || (i == 43u) ||
            (i == 11u) || (i == 12u) || (i == 14u) || (i == 44u) ||
            (i == 54u) || (i == 55u) || (i == 40u) || (i == 46u) ||
-           (i == 60u) || (i == 61u) || (i == 62u) || (i == 51u) || (i == 52u) || (i == 53u)
+           (i == 60u) || (i == 61u) || (i == 62u) || (i == 51u) || (i == 52u) || (i == 53u) || (i == 15u) || (i == 31u) || (i == 32u) || (i == 49u) || (i == 50u) || (i == 58u)
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
            || (i == 29u) || (i == 6u) || (i == 7u) || (i == 59u)
 #endif
@@ -30001,7 +30001,7 @@ static void t_t55(t_ctx *c)
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T55 H: probe 支持位 T72 起 SELECT&&SOCKET 档 57 个 / 仅 SOCKET 档 53 个 / 仅 SELECT 档 46 个 / 都无 42 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0；T70 起 op40/op46 八档全 1；T71 起 op60/op61/op62 八档全 1；T72 起 SELECT 档 op59(EPOLL_WAIT) 为 1；T73 起 op51/op52/op53 八档全 1）");
+             (unsigned long)keep, "T55 H: probe 支持位 T74 起 SELECT&&SOCKET 档 63 个 / 仅 SOCKET 档 59 个 / 仅 SELECT 档 52 个 / 都无 48 个为 1（含 T74 op15/op31/op32/op49/op50/op58）、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0；T70 起 op40/op46 八档全 1；T71 起 op60/op61/op62 八档全 1；T72 起 SELECT 档 op59(EPOLL_WAIT) 为 1；T73 起 op51/op52/op53 八档全 1；T74 起 op15/op31/op32/op49/op50/op58 八档全 1）");
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
@@ -30976,7 +30976,7 @@ static void t_t57(t_ctx *c)
            (i == 39u) || (i == 41u) || (i == 42u) || (i == 43u) ||
            (i == 11u) || (i == 12u) || (i == 14u) || (i == 44u) ||
            (i == 54u) || (i == 55u) || (i == 40u) || (i == 46u) ||
-           (i == 60u) || (i == 61u) || (i == 62u) || (i == 51u) || (i == 52u) || (i == 53u)
+           (i == 60u) || (i == 61u) || (i == 62u) || (i == 51u) || (i == 52u) || (i == 53u) || (i == 15u) || (i == 31u) || (i == 32u) || (i == 49u) || (i == 50u) || (i == 58u)
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
            || (i == 29u) || (i == 6u) || (i == 7u) || (i == 59u)
 #endif
@@ -30988,7 +30988,7 @@ static void t_t57(t_ctx *c)
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T57 H: probe 支持位 T72 起 SELECT&&SOCKET 档 57 个 / 仅 SOCKET 档 53 个 / 仅 SELECT 档 46 个 / 都无 42 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0；T70 起 op40/op46 八档全 1；T71 起 op60/op61/op62 八档全 1；T72 起 SELECT 档 op59(EPOLL_WAIT) 为 1；T73 起 op51/op52/op53 八档全 1）");
+             (unsigned long)keep, "T57 H: probe 支持位 T74 起 SELECT&&SOCKET 档 63 个 / 仅 SOCKET 档 59 个 / 仅 SELECT 档 52 个 / 都无 48 个为 1（含 T74 op15/op31/op32/op49/op50/op58）、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0；T70 起 op40/op46 八档全 1；T71 起 op60/op61/op62 八档全 1；T72 起 SELECT 档 op59(EPOLL_WAIT) 为 1；T73 起 op51/op52/op53 八档全 1；T74 起 op15/op31/op32/op49/op50/op58 八档全 1）");
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
@@ -31753,7 +31753,7 @@ static void t_t58(t_ctx *c)
            (i == 39u) || (i == 41u) || (i == 42u) || (i == 43u) ||
            (i == 11u) || (i == 12u) || (i == 14u) || (i == 44u) ||
            (i == 54u) || (i == 55u) || (i == 40u) || (i == 46u) ||
-           (i == 60u) || (i == 61u) || (i == 62u) || (i == 51u) || (i == 52u) || (i == 53u)
+           (i == 60u) || (i == 61u) || (i == 62u) || (i == 51u) || (i == 52u) || (i == 53u) || (i == 15u) || (i == 31u) || (i == 32u) || (i == 49u) || (i == 50u) || (i == 58u)
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
            || (i == 29u) || (i == 6u) || (i == 7u) || (i == 59u)
 #endif
@@ -31765,7 +31765,7 @@ static void t_t58(t_ctx *c)
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T58 J: probe 支持位 T72 起 SELECT&&SOCKET 档 57 个 / 仅 SOCKET 档 53 个 / 仅 SELECT 档 46 个 / 都无 42 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0；T70 起 op40/op46 八档全 1；T71 起 op60/op61/op62 八档全 1；T72 起 SELECT 档 op59(EPOLL_WAIT) 为 1；T73 起 op51/op52/op53 八档全 1）");
+             (unsigned long)keep, "T58 J: probe 支持位 T74 起 SELECT&&SOCKET 档 63 个 / 仅 SOCKET 档 59 个 / 仅 SELECT 档 52 个 / 都无 48 个为 1（含 T74 op15/op31/op32/op49/op50/op58）、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0；T70 起 op40/op46 八档全 1；T71 起 op60/op61/op62 八档全 1；T72 起 SELECT 档 op59(EPOLL_WAIT) 为 1；T73 起 op51/op52/op53 八档全 1；T74 起 op15/op31/op32/op49/op50/op58 八档全 1）");
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
@@ -32694,7 +32694,7 @@ static void t_t59(t_ctx *c)
            (i == 39u) || (i == 41u) || (i == 42u) || (i == 43u) ||
            (i == 11u) || (i == 12u) || (i == 14u) || (i == 44u) ||
            (i == 54u) || (i == 55u) || (i == 40u) || (i == 46u) ||
-           (i == 60u) || (i == 61u) || (i == 62u) || (i == 51u) || (i == 52u) || (i == 53u)
+           (i == 60u) || (i == 61u) || (i == 62u) || (i == 51u) || (i == 52u) || (i == 53u) || (i == 15u) || (i == 31u) || (i == 32u) || (i == 49u) || (i == 50u) || (i == 58u)
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
            || (i == 29u) || (i == 6u) || (i == 7u) || (i == 59u)
 #endif
@@ -32706,7 +32706,7 @@ static void t_t59(t_ctx *c)
             keep = 1u;
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
-             (unsigned long)keep, "T59 H: probe 支持位 T72 起 SELECT&&SOCKET 档 57 个 / 仅 SOCKET 档 53 个 / 仅 SELECT 档 46 个 / 都无 42 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0；T70 起 op40/op46 八档全 1；T71 起 op60/op61/op62 八档全 1；T72 起 SELECT 档 op59(EPOLL_WAIT) 为 1；T73 起 op51/op52/op53 八档全 1）");
+             (unsigned long)keep, "T59 H: probe 支持位 T74 起 SELECT&&SOCKET 档 63 个 / 仅 SOCKET 档 59 个 / 仅 SELECT 档 52 个 / 都无 48 个为 1（含 T74 op15/op31/op32/op49/op50/op58）、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0；T70 起 op40/op46 八档全 1；T71 起 op60/op61/op62 八档全 1；T72 起 SELECT 档 op59(EPOLL_WAIT) 为 1；T73 起 op51/op52/op53 八档全 1；T74 起 op15/op31/op32/op49/op50/op58 八档全 1）");
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (29u * 8u) + 2u], 1u,
@@ -33733,7 +33733,7 @@ static void t_t61(t_ctx *c)
            (i == 9u) || (i == 10u) || (i == 13u) || (i == 16u) || (i == 26u) || (i == 27u) || (i == 44u) || (i == 45u) ||
            (i == 11u) || (i == 12u) || (i == 14u) || (i == 47u) || (i == 48u) || (i == 56u) || (i == 57u) ||
            (i == 54u) || (i == 55u) || (i == 40u) || (i == 46u) ||
-           (i == 60u) || (i == 61u) || (i == 62u) || (i == 51u) || (i == 52u) || (i == 53u)
+           (i == 60u) || (i == 61u) || (i == 62u) || (i == 51u) || (i == 52u) || (i == 53u) || (i == 15u) || (i == 31u) || (i == 32u) || (i == 49u) || (i == 50u) || (i == 58u)
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
            || (i == 29u) || (i == 6u) || (i == 7u) || (i == 59u)
 #endif
@@ -33743,7 +33743,7 @@ static void t_t61(t_ctx *c)
         }
         ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u],
              (unsigned long)keep,
-             "T61 G: probe 支持位 T72 起 SELECT&&SOCKET 档 57 个 / 仅 SOCKET 档 53 个 / 仅 SELECT 档 46 个 / 都无 42 个为 1、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0；T70 起 op40/op46 八档全 1；T71 起 op60/op61/op62 八档全 1；T72 起 SELECT 档 op59(EPOLL_WAIT) 为 1；T73 起 op51/op52/op53 八档全 1）");
+             "T61 G: probe 支持位 T74 起 SELECT&&SOCKET 档 63 个 / 仅 SOCKET 档 59 个 / 仅 SELECT 档 52 个 / 都无 48 个为 1（含 T74 op15/op31/op32/op49/op50/op58）、其余为 0（T66 起 SELECT 档 6/7/29 位为 1；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1；T67 起 op11/op12 八档全 1；T68 起 op14 八档全 1；无 SELECT 档 6/7/29 位为 0；T70 起 op40/op46 八档全 1；T71 起 op60/op61/op62 八档全 1；T72 起 SELECT 档 op59(EPOLL_WAIT) 为 1；T73 起 op51/op52/op53 八档全 1；T74 起 op15/op31/op32/op49/op50/op58 八档全 1）");
     }
     fresh(c);
 }
@@ -34563,9 +34563,9 @@ static void t_t63(t_ctx *c)
         ones += (uint32)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u];
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
-    ck_u(ones, 57u, "T63 A: probe 共 57 位为 1（SELECT+SOCKET，含 T67 op11/op12、T68 op14、T69 op56/op57 与 T71 op60/op61/op62）");
+    ck_u(ones, 63u, "T63 A: probe 共 63 位为 1（SELECT+SOCKET，含 T67 op11/op12、T68 op14、T69 op56/op57 与 T71 op60/op61/op62）");
 #else
-    ck_u(ones, 53u, "T63 A: probe 共 53 位为 1（含 T67 op11/op12、T68 op14、T69 op56/op57 与 T71 op60/op61/op62）");
+    ck_u(ones, 59u, "T63 A: probe 共 59 位为 1（含 T67 op11/op12、T68 op14、T69 op56/op57 与 T71 op60/op61/op62）");
 #endif
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 1u,
@@ -35445,9 +35445,9 @@ static void t_t64(t_ctx *c)
         ones += (uint32)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u];
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
-    ck_u(ones, 57u, "T64 A: probe 共 57 位为 1（SELECT+SOCKET，含 T67 op11/op12、T68 op14、T69 op56/op57 与 T71 op60/op61/op62）");
+    ck_u(ones, 63u, "T64 A: probe 共 63 位为 1（SELECT+SOCKET，含 T67 op11/op12、T68 op14、T69 op56/op57 与 T71 op60/op61/op62）");
 #else
-    ck_u(ones, 53u, "T64 A: probe 共 53 位为 1（含 T67 op11/op12、T68 op14、T69 op56/op57 与 T71 op60/op61/op62）");
+    ck_u(ones, 59u, "T64 A: probe 共 59 位为 1（含 T67 op11/op12、T68 op14、T69 op56/op57 与 T71 op60/op61/op62）");
 #endif
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 1u,
@@ -36355,9 +36355,9 @@ static void t_t65(t_ctx *c)
         ones += (uint32)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u];
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
-    ck_u(ones, 57u, "T65 A: probe 共 57 位为 1（SELECT+SOCKET，含 T67 op11/op12、T68 op14、T69 op56/op57 与 T71 op60/op61/op62）");
+    ck_u(ones, 63u, "T65 A: probe 共 63 位为 1（SELECT+SOCKET，含 T67 op11/op12、T68 op14、T69 op56/op57 与 T71 op60/op61/op62）");
 #else
-    ck_u(ones, 53u, "T65 A: probe 共 53 位为 1（含 T67 op11/op12、T68 op14、T69 op56/op57 与 T71 op60/op61/op62）");
+    ck_u(ones, 59u, "T65 A: probe 共 59 位为 1（含 T67 op11/op12、T68 op14、T69 op56/op57 与 T71 op60/op61/op62）");
 #endif
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (6u * 8u) + 2u], 1u,
@@ -37249,11 +37249,11 @@ static void t_t66(t_ctx *c)
         ones += (uint32)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u];
     }
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
-    ck_u(ones, 57u, "T66 A: probe 共 57 位为 1（含 op6/op7/op29、T67 op11/op12、T68 op14、T69 op56/op57 与 T71 op60/op61/op62）");
+    ck_u(ones, 63u, "T66 A: probe 共 63 位为 1（含 op6/op7/op29、T67 op11/op12、T68 op14、T69 op56/op57 与 T71 op60/op61/op62）");
 #elif (ARKRTOS_USE_LINUX_SELECT == 1)
-    ck_u(ones, 46u, "T66 A: probe 共 46 位为 1（仅 SELECT 档，SOCKET 专属 11 位为 0，含 T71 op60/op61/op62）");
+    ck_u(ones, 52u, "T66 A: probe 共 52 位为 1（仅 SELECT 档，SOCKET 专属 11 位为 0，含 T71 op60/op61/op62）");
 #else
-    ck_u(ones, 42u, "T66 A: probe 共 42 位为 1（都无档，SELECT 专属 3 位与 SOCKET 专属 11 位为 0，含 T71 op60/op61/op62）");
+    ck_u(ones, 48u, "T66 A: probe 共 48 位为 1（都无档，SELECT 专属 3 位与 SOCKET 专属 11 位为 0，含 T71 op60/op61/op62）");
 #endif
 
     /* ================= B. POLL_ADD：挂起 / 扫描完成 / HUP / ERR / eventfd / memfd ================= */
@@ -38072,13 +38072,13 @@ static void t_t67(t_ctx *c)
         ones += (uint32)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u];
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1) && (ARKRTOS_USE_LINUX_SOCKET == 1)
-    ck_u(ones, 57u, "T67 A: probe 共 57 位为 1（SELECT+SOCKET，含 T68 op14、T69 op56/op57 与 T71 op60/op61/op62）");
+    ck_u(ones, 63u, "T67 A: probe 共 63 位为 1（SELECT+SOCKET，含 T68 op14、T69 op56/op57 与 T71 op60/op61/op62）");
 #elif (ARKRTOS_USE_LINUX_SOCKET == 1)
-    ck_u(ones, 53u, "T67 A: probe 共 53 位为 1（仅 SOCKET，含 T68 op14、T69 op56/op57 与 T71 op60/op61/op62）");
+    ck_u(ones, 59u, "T67 A: probe 共 59 位为 1（仅 SOCKET，含 T68 op14、T69 op56/op57 与 T71 op60/op61/op62）");
 #elif (ARKRTOS_USE_LINUX_SELECT == 1)
-    ck_u(ones, 46u, "T67 A: probe 共 46 位为 1（仅 SELECT，含 T68 op14 与 T71 op60/op61/op62）");
+    ck_u(ones, 52u, "T67 A: probe 共 52 位为 1（仅 SELECT，含 T68 op14 与 T71 op60/op61/op62）");
 #else
-    ck_u(ones, 42u, "T67 A: probe 共 42 位为 1（无 SELECT/SOCKET，含 T68 op14 与 T71 op60/op61/op62）");
+    ck_u(ones, 48u, "T67 A: probe 共 48 位为 1（无 SELECT/SOCKET，含 T68 op14 与 T71 op60/op61/op62）");
 #endif
 
     /* ============ B. 立即到期 + 相对 60ms 到期 ============ */
@@ -38831,13 +38831,13 @@ static void t_t68(t_ctx *c)
         ones += (uint32)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u];
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1) && (ARKRTOS_USE_LINUX_SOCKET == 1)
-    ck_u(ones, 57u, "T68 A: probe 共 57 位为 1（SELECT+SOCKET，含 T69 op56/op57 与 T71 op60/op61/op62）");
+    ck_u(ones, 63u, "T68 A: probe 共 63 位为 1（SELECT+SOCKET，含 T69 op56/op57 与 T71 op60/op61/op62）");
 #elif (ARKRTOS_USE_LINUX_SOCKET == 1)
-    ck_u(ones, 53u, "T68 A: probe 共 53 位为 1（仅 SOCKET，含 T69 op56/op57 与 T71 op60/op61/op62）");
+    ck_u(ones, 59u, "T68 A: probe 共 59 位为 1（仅 SOCKET，含 T69 op56/op57 与 T71 op60/op61/op62）");
 #elif (ARKRTOS_USE_LINUX_SELECT == 1)
-    ck_u(ones, 46u, "T68 A: probe 共 46 位为 1（仅 SELECT，含 T71 op60/op61/op62）");
+    ck_u(ones, 52u, "T68 A: probe 共 52 位为 1（仅 SELECT，含 T71 op60/op61/op62）");
 #else
-    ck_u(ones, 42u, "T68 A: probe 共 42 位为 1（无 SELECT/SOCKET，含 T71 op60/op61/op62）");
+    ck_u(ones, 48u, "T68 A: probe 共 48 位为 1（无 SELECT/SOCKET，含 T71 op60/op61/op62）");
 #endif
 
     /* ============ B. 单条 ud 取消：主 0 + 目标 -125，之后不复活 ============ */
@@ -39383,13 +39383,13 @@ static void t69_probe(t_ctx *c)
         ones += (uint32)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u];
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1) && (ARKRTOS_USE_LINUX_SOCKET == 1)
-    ck_u(ones, 57u, "T69 P: probe 共 57 位为 1（SELECT+SOCKET，含 T71 op60/op61/op62）");
+    ck_u(ones, 63u, "T69 P: probe 共 63 位为 1（SELECT+SOCKET，含 T71 op60/op61/op62）");
 #elif (ARKRTOS_USE_LINUX_SOCKET == 1)
-    ck_u(ones, 53u, "T69 P: probe 共 53 位为 1（仅 SOCKET，含 T71 op60/op61/op62）");
+    ck_u(ones, 59u, "T69 P: probe 共 59 位为 1（仅 SOCKET，含 T71 op60/op61/op62）");
 #elif (ARKRTOS_USE_LINUX_SELECT == 1)
-    ck_u(ones, 46u, "T69 P: probe 共 46 位为 1（仅 SELECT，含 T71 op60/op61/op62）");
+    ck_u(ones, 52u, "T69 P: probe 共 52 位为 1（仅 SELECT，含 T71 op60/op61/op62）");
 #else
-    ck_u(ones, 42u, "T69 P: probe 共 42 位为 1（无 SELECT/SOCKET，含 T71 op60/op61/op62）");
+    ck_u(ones, 48u, "T69 P: probe 共 48 位为 1（无 SELECT/SOCKET，含 T71 op60/op61/op62）");
 #endif
     fresh(c);
 }
@@ -40004,13 +40004,13 @@ static void t70_probe(t_ctx *c)
         ones += (uint32)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u];
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1) && (ARKRTOS_USE_LINUX_SOCKET == 1)
-    ck_u(ones, 57u, "T70 P: probe 共 57 位为 1（SELECT+SOCKET，含 T71 op60/op61/op62）");
+    ck_u(ones, 63u, "T70 P: probe 共 63 位为 1（SELECT+SOCKET，含 T71 op60/op61/op62）");
 #elif (ARKRTOS_USE_LINUX_SOCKET == 1)
-    ck_u(ones, 53u, "T70 P: probe 共 53 位为 1（仅 SOCKET，含 T71 op60/op61/op62）");
+    ck_u(ones, 59u, "T70 P: probe 共 59 位为 1（仅 SOCKET，含 T71 op60/op61/op62）");
 #elif (ARKRTOS_USE_LINUX_SELECT == 1)
-    ck_u(ones, 46u, "T70 P: probe 共 46 位为 1（仅 SELECT，含 T71 op60/op61/op62）");
+    ck_u(ones, 52u, "T70 P: probe 共 52 位为 1（仅 SELECT，含 T71 op60/op61/op62）");
 #else
-    ck_u(ones, 42u, "T70 P: probe 共 42 位为 1（无 SELECT/SOCKET，含 T71 op60/op61/op62）");
+    ck_u(ones, 48u, "T70 P: probe 共 48 位为 1（无 SELECT/SOCKET，含 T71 op60/op61/op62）");
 #endif
     fresh(c);
 }
@@ -41453,13 +41453,13 @@ static void t72_probe(t_ctx *c)
         ones += (uint32)g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u];
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1) && (ARKRTOS_USE_LINUX_SOCKET == 1)
-    ck_u(ones, 57u, "T72 P: probe 共 57 位为 1（SELECT+SOCKET，含 T72 op59）");
+    ck_u(ones, 63u, "T72 P: probe 共 63 位为 1（SELECT+SOCKET，含 T72 op59）");
 #elif (ARKRTOS_USE_LINUX_SOCKET == 1)
-    ck_u(ones, 53u, "T72 P: probe 共 53 位为 1（仅 SOCKET）");
+    ck_u(ones, 59u, "T72 P: probe 共 59 位为 1（仅 SOCKET）");
 #elif (ARKRTOS_USE_LINUX_SELECT == 1)
-    ck_u(ones, 46u, "T72 P: probe 共 46 位为 1（仅 SELECT，含 T72 op59）");
+    ck_u(ones, 52u, "T72 P: probe 共 52 位为 1（仅 SELECT，含 T72 op59）");
 #else
-    ck_u(ones, 42u, "T72 P: probe 共 42 位为 1（无 SELECT/SOCKET）");
+    ck_u(ones, 48u, "T72 P: probe 共 48 位为 1（无 SELECT/SOCKET）");
 #endif
     fresh(c);
 }
@@ -43209,6 +43209,2408 @@ static void t73_on(t_ctx *c)
 static void t_t73(t_ctx *c)
 {
     t73_on(c);
+}
+
+/* ================================================== T74：io_uring 剩余 opcode
+ * LINK_TIMEOUT(15) / PROVIDE_BUFFERS(31) / REMOVE_BUFFERS(32) /
+ * READ_MULTISHOT(49) / WAITID(50) / RECV_ZC(58) 与 RECV+BUFFER_SELECT。
+ * 判据见 docs/Linux二进制100%兼容-T74-io_uring剩余opcode-选型与判据.md §2。 */
+#define T74_OP_NOP             (0u)
+#define T74_OP_LINK_TIMEOUT    (15u)
+#define T74_OP_PROVIDE_BUFFERS (31u)
+#define T74_OP_REMOVE_BUFFERS  (32u)
+#define T74_OP_READ_MULTISHOT  (49u)
+#define T74_OP_WAITID          (50u)
+#define T74_OP_RECV_ZC         (58u)
+#define T74_OP_TIMEOUT         (11u)
+#define T74_OP_RECV            (27u)
+#define T74_OP_SEND            (26u)
+#define T74_FIXED_FILE         (0x1u)
+#define T74_IO_LINK            (0x4u)
+#define T74_BUF_SELECT         (0x20u)
+#define T74_BAD_FLAG           (0x80u)
+#define T74_GETEVENTS          (0x1u)
+#define T74_CANCEL_FD          (0x2u)
+#define T74_CANCEL_ANY         (0x4u)
+#define T74_CANCEL_UD          (0x10u)
+#define T74_CANCEL_OP          (0x20u)
+#define T74_ETIME              (62)
+#define T74_ECANCELED          (125)
+#define T74_EBADFD             (77)
+#define T74_ESRCH              (3)
+#define T_ENOBUFS              (105)
+#define T74_WSTOPPED           (2u)
+#define T74_WALL               (0x40000000u)
+#define T74_WCLONE             (0x80000000u)
+#define T74_P_ALL              (0u)
+#define T74_P_PID              (1u)
+#define T74_P_PGID             (2u)
+#define T74_P_PIDFD            (3u)
+#define T74_PBUF_BASE          (0x3FA000u)
+#define T74_DATA_OFF           (0x3FB000u)
+#define T74_TS2_OFF            (0x3FB040u)
+#define T74_FDS_OFF            (0x3FB100u)
+#define T74_INFO_OFF           (0x3FB200u)
+#define T74_BUF_BASE           (0x3FC000u)
+#define T74_BUF2_BASE          (0x3FD000u)
+
+static void t74_fill(unsigned long sqe_va, uint32 slot,
+                     const t70_spec *s, unsigned long long addr3)
+{
+    uint32 base = T19_GI(sqe_va) + (slot * 64u);
+
+    t52_sqe_ex(sqe_va, slot, s->opcode, s->fd, s->off, s->addr, s->len,
+               s->ud, s->flags, s->bindex);
+    g_user[base + 2u] = (uint8)(s->ioprio & 0xFFu);
+    g_user[base + 3u] = (uint8)((s->ioprio >> 8) & 0xFFu);
+    u_put32(base + 28u, s->f28);
+    g_user[base + 42u] = (uint8)(s->pers & 0xFFu);
+    g_user[base + 43u] = (uint8)((s->pers >> 8) & 0xFFu);
+    u_put32(base + 44u, s->findex);
+    u_put64(base + 48u, addr3);
+}
+
+static uint32 t74_submit(t_ctx *c, int ring, unsigned long sq_va,
+                         unsigned long cq_va, unsigned long sqe_va,
+                         const t70_spec *ss, const unsigned long long *a3s,
+                         uint32 n, uint32 min, uint32 ef)
+{
+    uint32 pos = t19_sq_head(sq_va);
+    uint32 ct = t19_cq_drain(cq_va);
+    uint32 k;
+
+    for(k = 0u; k < n; k++)
+    {
+        t74_fill(sqe_va, k, &ss[k], (a3s != 0) ? a3s[k] : 0ull);
+        t19_sq_arr(sq_va, 7u, pos + k, k);
+    }
+    t19_sq_tail(sq_va, pos + n);
+    (void)call6x(c, T_NR_IO_URING_ENTER, (unsigned long)ring,
+                 (unsigned long)n, (unsigned long)min, (unsigned long)ef,
+                 0UL, 0UL);
+    return ct;
+}
+
+static void t74_ck1(t_ctx *c, int ring, unsigned long sq, unsigned long cq,
+                    unsigned long sqe, const t70_spec *s,
+                    unsigned long long a3, int32 want, const char *what)
+{
+    t73_ckr(t73_one(c, ring, sq, cq, sqe, s, a3), want, what);
+}
+
+static t70_spec t74_lt_spec(uint32 ts_off, uint32 tf, uint8 flags,
+                            unsigned long long ud)
+{
+    t70_spec s = t70_def(T74_OP_LINK_TIMEOUT, 0, ud);
+
+    s.addr = (unsigned long long)u_ptr(ts_off);
+    s.len = 1u;
+    s.f28 = tf;
+    s.flags = flags;
+    return s;
+}
+
+static t70_spec t74_tmo_spec(uint32 ts_off, uint32 tf, uint8 flags,
+                             unsigned long long ud)
+{
+    t70_spec s = t70_def(T74_OP_TIMEOUT, 0, ud);
+
+    s.addr = (unsigned long long)u_ptr(ts_off);
+    s.len = 1u;
+    s.f28 = tf;
+    s.flags = flags;
+    return s;
+}
+
+static t70_spec t74_prov(uint32 nbufs, unsigned long long off,
+                         unsigned long long addr, uint32 len, uint16 bgid,
+                         unsigned long long ud)
+{
+    t70_spec s = t70_def(T74_OP_PROVIDE_BUFFERS, (int32)nbufs, ud);
+
+    s.off = off;
+    s.addr = addr;
+    s.len = len;
+    s.bindex = bgid;
+    return s;
+}
+
+static t70_spec t74_rem(uint32 nbufs, uint16 bgid, unsigned long long ud)
+{
+    t70_spec s = t70_def(T74_OP_REMOVE_BUFFERS, (int32)nbufs, ud);
+
+    s.bindex = bgid;
+    return s;
+}
+
+static t70_spec t74_mshot_spec(int32 fd, uint16 bgid, unsigned long long ud)
+{
+    t70_spec s = t70_def(T74_OP_READ_MULTISHOT, fd, ud);
+
+    s.flags = (uint8)T74_BUF_SELECT;
+    s.bindex = bgid;
+    return s;
+}
+
+static t70_spec t74_wid_spec(int32 id, uint32 idtype, unsigned long long infop,
+                             uint32 options, unsigned long long ud)
+{
+    t70_spec s = t70_def(T74_OP_WAITID, id, ud);
+
+    s.off = infop;
+    s.len = idtype;
+    s.findex = options;
+    return s;
+}
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+static t70_spec t74_recv_spec(int32 fd, uint32 len, uint16 bgid, uint32 f28,
+                              unsigned long long ud)
+{
+    t70_spec s = t70_def(T74_OP_RECV, fd, ud);
+
+    s.flags = (uint8)T74_BUF_SELECT;
+    s.len = len;
+    s.bindex = bgid;
+    s.f28 = f28;
+    return s;
+}
+
+#endif /* ARKRTOS_USE_LINUX_SOCKET == 1 */
+
+static void t74_ts(uint32 off, long long sec, long long nsec)
+{
+    u_put64(off, (unsigned long long)sec);
+    u_put64(off + 8u, (unsigned long long)nsec);
+}
+
+static void t74_pipe(t_ctx *c, int32 *p_r, int32 *p_w)
+{
+    int32 fds[2];
+
+    (void)call(c, T_NR_PIPE2, u_ptr(T74_FDS_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T74: pipe2 -> 0");
+    u_get(T74_FDS_OFF, fds, 8u);
+    *p_r = fds[0];
+    *p_w = fds[1];
+}
+
+static void t74_wr(t_ctx *c, int32 fd, const char *str, uint32 n)
+{
+    memcpy(&g_user[T74_DATA_OFF], str, n);
+    (void)call(c, T_NR_WRITE, (unsigned long)fd, u_ptr(T74_DATA_OFF),
+               (unsigned long)n, 0UL);
+    ck_ret(c, (int32)n, "T74: write 返回 n");
+}
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+static void t74_fork_init(t_ctx *c)
+{
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+    g_elf_fork_calls = 0;
+    g_elf_fork_rc = ARKRTOS_ELF_OK;
+    g_elf_fork_child = 2;
+    arkrtos_task_table[1].generation = 0u;
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    t13_bind(c, 7);
+    arkrtos_current_task_id = 7;
+}
+
+static void t74_clone1(t_ctx *c)
+{
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T74: clone 回子进程号 2");
+}
+#endif
+
+static void t74_expect2(unsigned long cq, uint32 ct, int32 r0,
+                        unsigned long long u0, int32 r1,
+                        unsigned long long u1, const char *what)
+{
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 2u), what);
+    t73_cqe_is(cq, ct & 15u, r0, u0, what);
+    t73_cqe_is(cq, (ct + 1u) & 15u, r1, u1, what);
+}
+
+static uint32 t74_link_batch(t_ctx *c, int ring, unsigned long sq,
+                             unsigned long cq, unsigned long sqe,
+                             const t70_spec *h, const t70_spec *l)
+{
+    t70_spec arr[2];
+
+    arr[0] = *h;
+    arr[1] = *l;
+    return t74_submit(c, ring, sq, cq, sqe, arr, 0, 2u, 0u, 0u);
+}
+
+/* ================= A. REGISTER_PROBE ================= */
+static void t74_probe(t_ctx *c)
+{
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    int ring;
+    uint32 i;
+    uint32 ones;
+    static const uint32 ops[6] =
+    {
+        15u, 31u, 32u, 49u, 50u, 58u
+    };
+
+    fresh(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    (void)sq;
+    (void)cq;
+    (void)sqe;
+    memset(&g_user[T52_PROBE_OFF], 0, 1024u);
+    t52_reg_ck(c, ring, 8u, u_ptr(T52_PROBE_OFF), 64u, 0,
+               "T74: REGISTER_PROBE nr=64 -> 0");
+    for(i = 0u; i < 6u; i++)
+    {
+        ck_u((unsigned long)g_user[T52_PROBE_OFF + 16u + (ops[i] * 8u) + 2u],
+             1u, "T74: probe 新 opcode supported=1");
+    }
+    ones = 0u;
+    for(i = 0u; i < 64u; i++)
+    {
+        if(g_user[T52_PROBE_OFF + 16u + (i * 8u) + 2u] != 0u)
+        {
+            ones++;
+        }
+    }
+#if (ARKRTOS_USE_LINUX_SELECT == 1) && (ARKRTOS_USE_LINUX_SOCKET == 1)
+    ck_u((unsigned long)ones, 63UL,
+         "T74: probe 共 63 位为 1（SELECT+SOCKET）");
+#elif (ARKRTOS_USE_LINUX_SOCKET == 1)
+    ck_u((unsigned long)ones, 59UL, "T74: probe 共 59 位为 1（仅 SOCKET）");
+#elif (ARKRTOS_USE_LINUX_SELECT == 1)
+    ck_u((unsigned long)ones, 52UL, "T74: probe 共 52 位为 1（仅 SELECT）");
+#else
+    ck_u((unsigned long)ones, 48UL, "T74: probe 共 48 位为 1（都无档）");
+#endif
+    fresh(c);
+}
+
+/* ================= B. 顶层 flags 闸门 ================= */
+static void t74_flags(t_ctx *c)
+{
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    int ring;
+    t70_spec s;
+
+    fresh(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+
+    s = t70_def(T74_OP_NOP, 0, 0x7401ull);
+    s.flags = (uint8)T74_BAD_FLAG;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 B: NOP flags=0x80 -> -EINVAL");
+    s = t70_def(T74_OP_NOP, 0, 0x7402ull);
+    s.flags = (uint8)T74_IO_LINK;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 B: NOP flags=4 -> -EINVAL");
+    s = t70_def(T74_OP_NOP, 0, 0x7403ull);
+    s.flags = (uint8)(T74_IO_LINK | T74_FIXED_FILE);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 B: NOP flags=5 -> -EINVAL");
+    s = t70_def(T74_OP_NOP, 0, 0x7404ull);
+    s.flags = (uint8)T74_BUF_SELECT;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 B: NOP flags=0x20 -> -EINVAL");
+    s = t70_def(T74_OP_NOP, 0, 0x7405ull);
+    s.flags = (uint8)T74_FIXED_FILE;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T74 B: NOP flags=1 -> 0");
+
+    s = t70_def(T74_OP_RECV_ZC, 0, 0x7411ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 B: RECV_ZC flags=0 -> -EINVAL");
+    s = t70_def(T74_OP_RECV_ZC, 0, 0x7412ull);
+    s.flags = (uint8)T74_BUF_SELECT;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EOPNOTSUPP,
+            "T74 B: RECV_ZC flags=0x20 -> -EOPNOTSUPP");
+    s = t70_def(T74_OP_RECV_ZC, 0, 0x7413ull);
+    s.flags = (uint8)T74_IO_LINK;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 B: RECV_ZC flags=4 -> -EINVAL");
+    s = t70_def(T74_OP_RECV_ZC, 0, 0x7414ull);
+    s.flags = (uint8)T74_BAD_FLAG;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 B: RECV_ZC flags=0x80 -> -EINVAL");
+    s = t70_def(T74_OP_RECV_ZC, 0, 0x7415ull);
+    s.flags = (uint8)(T74_BUF_SELECT | T74_IO_LINK);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EOPNOTSUPP,
+            "T74 B: RECV_ZC flags=0x24 -> -EOPNOTSUPP");
+
+    s = t74_prov(1u, 0ull, (unsigned long long)u_ptr(T74_BUF_BASE), 4u, 2u,
+                 0x7421ull);
+    s.flags = (uint8)T74_BAD_FLAG;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 B: PROVIDE flags=0x80 -> -EINVAL");
+    s = t74_prov(1u, 0ull, (unsigned long long)u_ptr(T74_BUF_BASE), 4u, 2u,
+                 0x7422ull);
+    s.flags = (uint8)T74_IO_LINK;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T74 B: PROVIDE flags=4 -> 0");
+
+    s = t74_mshot_spec(99, 2u, 0x7423ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EBADF,
+            "T74 B: READ_MULTISHOT fd=99 -> -EBADF");
+    fresh(c);
+}
+
+/* ================= C. PROVIDE_BUFFERS / REMOVE_BUFFERS ================= */
+static void t74_pbuf(t_ctx *c)
+{
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    int ring;
+    t70_spec s;
+    t70_spec base;
+    uint32 i;
+
+    fresh(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+
+    base = t74_prov(1u, 0ull, (unsigned long long)u_ptr(T74_BUF_BASE), 4u, 2u,
+                    0x3101ull);
+    s = base;
+    s.ioprio = 1u;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 C: PROVIDE ioprio=1 -> -EINVAL");
+    s = base;
+    s.pers = 1u;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 C: PROVIDE pers=1 -> -EINVAL");
+    s = base;
+    s.f28 = 1u;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 C: PROVIDE f28=1 -> -EINVAL");
+    s = base;
+    s.findex = 1u;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 C: PROVIDE findex=1 -> -EINVAL");
+    s = base;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 1ull, -T_EINVAL,
+            "T74 C: PROVIDE addr3=1 -> -EINVAL");
+    s = t74_prov(1u, 0ull, (unsigned long long)u_ptr(T74_BUF_BASE), 0u, 2u,
+                 0x3102ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 C: PROVIDE len=0 -> -EINVAL");
+    s = t74_prov(0u, 0ull, (unsigned long long)u_ptr(T74_BUF_BASE), 4u, 2u,
+                 0x3103ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_E2BIG,
+            "T74 C: PROVIDE nb=0 -> -E2BIG");
+    s = t74_prov(65537u, 0ull, (unsigned long long)u_ptr(T74_BUF_BASE), 4u,
+                 2u, 0x3104ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_E2BIG,
+            "T74 C: PROVIDE nb=65537 -> -E2BIG");
+    s = t74_prov(1u, 65536ull, (unsigned long long)u_ptr(T74_BUF_BASE), 4u,
+                 2u, 0x3105ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_E2BIG,
+            "T74 C: PROVIDE off=65536 -> -E2BIG");
+    s = t74_prov(2u, 65535ull, (unsigned long long)u_ptr(T74_BUF_BASE), 4u,
+                 2u, 0x3106ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 C: PROVIDE off+nb>65536 -> -EINVAL");
+    s = t74_prov(2u, 0ull, 0xFFFFFFFFFFFFFFF0ull, 16u, 2u, 0x3107ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EOVERFLOW,
+            "T74 C: PROVIDE addr 回绕 -> -EOVERFLOW");
+    s = t74_prov(1u, 0ull, 0x7ffffffff000ull, 16u, 2u, 0x3108ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EFAULT,
+            "T74 C: PROVIDE addr 越上界 -> -EFAULT");
+    s = t74_prov(17u, 0ull, (unsigned long long)u_ptr(T74_PBUF_BASE), 1u, 2u,
+                 0x3109ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_ENOMEM,
+            "T74 C: PROVIDE nb=17 -> -ENOMEM");
+
+    s = t74_prov(2u, 10ull, (unsigned long long)u_ptr(T74_PBUF_BASE), 16u,
+                 1u, 0x3110ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T74 C: PROVIDE bgid=1 nb=2 -> 0");
+    s = t74_prov(14u, 12ull, (unsigned long long)u_ptr(T74_PBUF_BASE), 16u,
+                 1u, 0x3111ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T74 C: PROVIDE 同组补到 16 -> 0");
+    s = t74_prov(1u, 26ull, (unsigned long long)u_ptr(T74_PBUF_BASE), 16u,
+                 1u, 0x3112ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_ENOMEM,
+            "T74 C: PROVIDE 同组超 16 -> -ENOMEM");
+    s = t74_prov(16u, 0ull, (unsigned long long)u_ptr(T74_BUF_BASE), 4u, 16u,
+                 0x3113ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T74 C: PROVIDE 新组 bgid=16 nb=16 -> 0");
+
+    fresh(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    for(i = 0u; i < 8u; i++)
+    {
+        s = t74_prov(1u, 0ull, (unsigned long long)u_ptr(T74_PBUF_BASE), 1u,
+                     (uint16)i, 0x3120ull + i);
+        t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+                "T74 C: PROVIDE bgid 0..7 各 1 -> 0");
+    }
+    s = t74_prov(1u, 0ull, (unsigned long long)u_ptr(T74_PBUF_BASE), 1u, 8u,
+                 0x3128ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_ENOMEM,
+            "T74 C: PROVIDE 第 9 组 -> -ENOMEM");
+
+    fresh(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    s = t74_prov(1u, 65535ull, (unsigned long long)u_ptr(T74_BUF_BASE), 1u,
+                 1u, 0x3129ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T74 C: PROVIDE off=65535 nb=1 -> 0");
+
+    /* REMOVE_BUFFERS */
+    fresh(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    base = t74_rem(1u, 2u, 0x3201ull);
+    s = base;
+    s.len = 1u;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 C: REMOVE len=1 -> -EINVAL");
+    s = base;
+    s.off = 1ull;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 C: REMOVE off=1 -> -EINVAL");
+    s = base;
+    s.addr = 1ull;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 C: REMOVE addr=1 -> -EINVAL");
+    s = base;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 1ull, -T_EINVAL,
+            "T74 C: REMOVE addr3=1 -> -EINVAL");
+    s = base;
+    s.ioprio = 1u;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 C: REMOVE ioprio=1 -> -EINVAL");
+    s = base;
+    s.pers = 1u;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 C: REMOVE pers=1 -> -EINVAL");
+    s = base;
+    s.findex = 1u;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 C: REMOVE findex=1 -> -EINVAL");
+    s = base;
+    s.f28 = 1u;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 C: REMOVE f28=1 -> -EINVAL");
+    s = t74_rem(0u, 2u, 0x3202ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 C: REMOVE nb=0 -> -EINVAL");
+    s = t74_rem(1u, 5u, 0x3203ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_ENOENT,
+            "T74 C: REMOVE 缺组 -> -ENOENT");
+
+    fresh(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    s = t74_prov(5u, 0ull, (unsigned long long)u_ptr(T74_PBUF_BASE), 4u, 2u,
+                 0x3210ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0, "T74 C: PROVIDE 5 bgid=2 -> 0");
+    s = t74_rem(2u, 2u, 0x3211ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 2,
+            "T74 C: REMOVE 2/5 -> 2");
+    s = t74_rem(10u, 2u, 0x3212ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 3,
+            "T74 C: REMOVE 10/3 -> 3");
+    s = t74_rem(1u, 2u, 0x3213ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T74 C: REMOVE 空组 -> 0");
+
+    fresh(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    s = t74_prov(15u, 0ull, (unsigned long long)u_ptr(T74_PBUF_BASE), 4u, 3u,
+                 0x3220ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0, "T74 C: PROVIDE 15 bgid=3 -> 0");
+    s = t74_rem(15u, 3u, 0x3221ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 15,
+            "T74 C: REMOVE 15/15 -> 15");
+    s = t74_prov(2u, 0ull, (unsigned long long)u_ptr(T74_PBUF_BASE), 4u, 3u,
+                 0x3222ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T74 C: 环绕后 PROVIDE 2 -> 0");
+    s = t74_rem(1u, 3u, 0x3223ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 1, "T74 C: 环绕 REMOVE 1 -> 1");
+    s = t74_rem(1u, 3u, 0x3224ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 1, "T74 C: 环绕 REMOVE 1 -> 1");
+    s = t74_rem(1u, 3u, 0x3225ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0, "T74 C: 环绕 REMOVE 1 -> 0");
+    fresh(c);
+}
+
+/* ================= D. READ_MULTISHOT ================= */
+static void t74_mshot(t_ctx *c)
+{
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    int ring;
+    t70_spec s;
+    int32 rfd;
+    int32 wfd;
+    int32 r2;
+    int32 w2;
+    uint32 ct;
+    uint32 i;
+    int32 r;
+    int32 mr;
+    uint32 n;
+    uint32 mct;
+
+    /* D1 校验闸门 */
+    fresh(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_pipe(c, &rfd, &wfd);
+    s = t74_mshot_spec(rfd, 2u, 0x4901ull);
+    s.flags = 0u;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 D: mshot 无 BUFFER_SELECT -> -EINVAL");
+    s = t74_mshot_spec(rfd, 2u, 0x4902ull);
+    s.len = 1u;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 D: mshot len=1 -> -EINVAL");
+    s = t74_mshot_spec(rfd, 2u, 0x4903ull);
+    s.addr = 1ull;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 D: mshot addr=1 -> -EINVAL");
+    s = t74_mshot_spec(rfd, 2u, 0x4904ull);
+    s.ioprio = 1u;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 D: mshot ioprio=1 -> -EINVAL");
+    s = t74_mshot_spec(rfd, 2u, 0x4905ull);
+    s.pers = 1u;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 D: mshot pers=1 -> -EINVAL");
+    s = t74_mshot_spec(rfd, 2u, 0x4906ull);
+    s.f28 = 1u;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 D: mshot f28=1 -> -EINVAL");
+    s = t74_mshot_spec(99, 2u, 0x4907ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EBADF,
+            "T74 D: mshot fd=99 -> -EBADF");
+    s = t74_mshot_spec(wfd, 2u, 0x4908ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T74_EBADFD,
+            "T74 D: mshot fd=wfd -> -EBADFD");
+    s = t74_mshot_spec(rfd, 7u, 0x4909ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_ENOBUFS,
+            "T74 D: mshot 缺组 -> -ENOBUFS");
+    s = t74_prov(1u, 0ull, (unsigned long long)u_ptr(T74_BUF_BASE), 8u, 7u,
+                 0x490aull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T74 D: PROVIDE 1 bgid=7 -> 0");
+    s = t74_rem(1u, 7u, 0x490bull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 1,
+            "T74 D: REMOVE 1/1 bgid=7 -> 1");
+    s = t74_mshot_spec(rfd, 7u, 0x490cull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_ENOBUFS,
+            "T74 D: 空组 mshot -> -ENOBUFS");
+
+    /* D2 主流程：写 8B 到 nb=2 len=4 -> 3 CQE */
+    fresh(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_pipe(c, &rfd, &wfd);
+    s = t74_prov(2u, 0ull, (unsigned long long)u_ptr(T74_BUF_BASE), 4u, 3u,
+                 0x4910ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T74 D: PROVIDE 2x4 bgid=3 -> 0");
+    s = t74_mshot_spec(rfd, 3u, 0x4901ull);
+    t73_pend(c, ring, sq, cq, sqe, &s, 0, "T74 D: mshot 挂起当次无 CQE");
+    ct = t19_cq_tail(cq);
+    t74_wr(c, wfd, "ABCDEFGH", 8u);
+    r = t73_enter0(c, ring);
+    t73_ckr(r, 0, "T74 D: enter0 返 0");
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 3u),
+         "T74 D: 写 8B 出 3 条 CQE");
+    ck_u((unsigned long)(int32)t19_cqe_res(cq, ct & 15u), 4UL,
+         "T74 D: CQE0 res=4");
+    ck_u((unsigned long)t73_cqe_flags(cq, ct & 15u), 3UL,
+         "T74 D: CQE0 flags=3");
+    ck(t19_cqe_ud(cq, ct & 15u) == 0x4901ull, "T74 D: CQE0 ud 回显");
+    ck_u((unsigned long)(int32)t19_cqe_res(cq, (ct + 1u) & 15u), 4UL,
+         "T74 D: CQE1 res=4");
+    ck_u((unsigned long)t73_cqe_flags(cq, (ct + 1u) & 15u), 0x10003UL,
+         "T74 D: CQE1 flags=0x10003");
+    ck_u((unsigned long)(int32)t19_cqe_res(cq, (ct + 2u) & 15u),
+         (unsigned long)(-105), "T74 D: CQE2 res=-ENOBUFS");
+    ck_u((unsigned long)t73_cqe_flags(cq, (ct + 2u) & 15u), 0UL,
+         "T74 D: CQE2 flags=0");
+    ck(memcmp(&g_user[T74_BUF_BASE], "ABCD", 4u) == 0,
+       "T74 D: 第一缓冲数据 ABCD");
+    ck(memcmp(&g_user[T74_BUF_BASE + 4u], "EFGH", 4u) == 0,
+       "T74 D: 第二缓冲数据 EFGH");
+    ct = t19_cq_drain(cq);
+    (void)t73_enter0(c, ring);
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+         "T74 D: 再 enter0 无新增");
+
+    /* D3 burst：写 10B 到 nb=16 len=1 */
+    fresh(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_pipe(c, &rfd, &wfd);
+    s = t74_prov(10u, 0ull, (unsigned long long)u_ptr(T74_BUF_BASE), 1u, 2u,
+                 0x4920ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T74 D: PROVIDE 10x1 bgid=2 -> 0");
+    s = t74_mshot_spec(rfd, 2u, 0x4921ull);
+    t73_pend(c, ring, sq, cq, sqe, &s, 0, "T74 D: burst mshot 挂起");
+    ct = t19_cq_tail(cq);
+    t74_wr(c, wfd, "0123456789", 10u);
+    r = t73_enter0(c, ring);
+    t73_ckr(r, 0, "T74 D: burst enter0 返 0");
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 8u),
+         "T74 D: burst 首轮 8 CQE");
+    for(i = 0u; i < 8u; i++)
+    {
+        uint32 idx = (ct + i) & 15u;
+
+        ck_u((unsigned long)(int32)t19_cqe_res(cq, idx), 1UL,
+             "T74 D: burst CQE res=1");
+        ck_u((unsigned long)t73_cqe_flags(cq, idx),
+             (unsigned long)(3u | (i << 16)), "T74 D: burst CQE flags+bid");
+        ck(t19_cqe_ud(cq, idx) == 0x4921ull, "T74 D: burst CQE ud 回显");
+        ck_u((unsigned long)g_user[T74_BUF_BASE + i],
+             (unsigned long)((uint8)('0' + i)), "T74 D: burst 缓冲数据");
+    }
+    ct = t19_cq_drain(cq);
+    r = t73_enter0(c, ring);
+    t73_ckr(r, 0, "T74 D: burst 二次 enter0 返 0");
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 3u),
+         "T74 D: burst 二轮 3 CQE");
+    ck_u((unsigned long)(int32)t19_cqe_res(cq, ct & 15u), 1UL,
+         "T74 D: burst bid8 res=1");
+    ck_u((unsigned long)t73_cqe_flags(cq, ct & 15u), 0x80003UL,
+         "T74 D: burst bid8 flags");
+    ck_u((unsigned long)(int32)t19_cqe_res(cq, (ct + 1u) & 15u), 1UL,
+         "T74 D: burst bid9 res=1");
+    ck_u((unsigned long)t73_cqe_flags(cq, (ct + 1u) & 15u), 0x90003UL,
+         "T74 D: burst bid9 flags");
+    ck_u((unsigned long)(int32)t19_cqe_res(cq, (ct + 2u) & 15u),
+         (unsigned long)(-105), "T74 D: burst 末条 -ENOBUFS");
+    ck_u((unsigned long)t73_cqe_flags(cq, (ct + 2u) & 15u), 0UL,
+         "T74 D: burst 末条 flags=0");
+    ct = t19_cq_drain(cq);
+    (void)t73_enter0(c, ring);
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+         "T74 D: burst 三轮无 CQE");
+
+    /* D4 EOF：写端关闭后 res=0 flags=0 清条目 */
+    fresh(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_pipe(c, &rfd, &wfd);
+    s = t74_prov(4u, 0ull, (unsigned long long)u_ptr(T74_BUF_BASE), 8u, 2u,
+                 0x4930ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T74 D: PROVIDE 4x8 bgid=2 -> 0");
+    s = t74_mshot_spec(rfd, 2u, 0x4931ull);
+    t73_pend(c, ring, sq, cq, sqe, &s, 0, "T74 D: EOF mshot 挂起");
+    ct = t19_cq_tail(cq);
+    (void)call(c, T_NR_CLOSE, (unsigned long)wfd, 0UL, 0UL, 0UL);
+    r = t73_enter0(c, ring);
+    t73_ckr(r, 0, "T74 D: EOF enter0 返 0");
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+         "T74 D: EOF 出 1 条 CQE");
+    ck_u((unsigned long)(int32)t19_cqe_res(cq, ct & 15u), 0UL,
+         "T74 D: EOF CQE res=0");
+    ck_u((unsigned long)t73_cqe_flags(cq, ct & 15u), 0UL,
+         "T74 D: EOF CQE flags=0");
+    ck(t19_cqe_ud(cq, ct & 15u) == 0x4931ull, "T74 D: EOF CQE ud 回显");
+    ct = t19_cq_drain(cq);
+    (void)t73_enter0(c, ring);
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+         "T74 D: EOF 后再 enter0 无 CQE");
+
+    /* D5 表满 16 -> 第 17 条 -ENOMEM */
+    fresh(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_pipe(c, &rfd, &wfd);
+    s = t74_prov(16u, 0ull, (unsigned long long)u_ptr(T74_BUF_BASE), 8u, 2u,
+                 0x4a00ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T74 D: PROVIDE 16x8 bgid=2 -> 0");
+    for(i = 0u; i < 16u; i++)
+    {
+        s = t74_mshot_spec(rfd, 2u, 0x4a00ull + i);
+        t73_pend(c, ring, sq, cq, sqe, &s, 0, "T74 D: mshot 表登记");
+    }
+    s = t74_mshot_spec(rfd, 2u, 0x4a20ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_ENOMEM,
+            "T74 D: mshot 第 17 条 -> -ENOMEM");
+
+    /* D6 ASYNC_CANCEL 匹配面 */
+    fresh(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_pipe(c, &rfd, &wfd);
+    t74_pipe(c, &r2, &w2);
+    s = t74_prov(2u, 0ull, (unsigned long long)u_ptr(T74_BUF_BASE), 8u, 2u,
+                 0x4b00ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T74 D: PROVIDE 2x8 bgid=2 -> 0");
+    s = t74_mshot_spec(rfd, 2u, 0x4b11ull);
+    t73_pend(c, ring, sq, cq, sqe, &s, 0, "T74 D: cancel 目标 mshot 挂起");
+    n = t73_can(c, ring, sq, cq, sqe, T74_CANCEL_OP, 0, 0x4b11ull, 50u,
+                0x4b91ull, &mr, &mct);
+    ck_u((unsigned long)n, 1UL, "T74 D: OP opq=50 不匹配 mshot");
+    t73_ckr(mr, -T_ENOENT, "T74 D: OP opq=50 -> -ENOENT");
+    n = t73_can(c, ring, sq, cq, sqe,
+                (uint32)(T74_CANCEL_FD | T74_CANCEL_OP), r2, 0ull, 49u,
+                0x4b92ull, &mr, &mct);
+    ck_u((unsigned long)n, 1UL, "T74 D: FD 另一 pipe 不匹配");
+    t73_ckr(mr, -T_ENOENT, "T74 D: FD|OP 另一 pipe -> -ENOENT");
+    n = t73_can(c, ring, sq, cq, sqe,
+                (uint32)(T74_CANCEL_FD | T74_CANCEL_UD), r2, 0x4b11ull, 0u,
+                0x4b93ull, &mr, &mct);
+    ck_u((unsigned long)n, 1UL, "T74 D: FD|UD 另一 pipe 不匹配");
+    t73_ckr(mr, -T_ENOENT, "T74 D: FD|UD 另一 pipe -> -ENOENT");
+    n = t73_can(c, ring, sq, cq, sqe,
+                (uint32)(T74_CANCEL_FD | T74_CANCEL_UD), rfd, 0x4b99ull, 0u,
+                0x4b94ull, &mr, &mct);
+    ck_u((unsigned long)n, 1UL, "T74 D: FD|UD ud 不匹配");
+    t73_ckr(mr, -T_ENOENT, "T74 D: FD|UD ud 不匹配 -> -ENOENT");
+    n = t73_can(c, ring, sq, cq, sqe,
+                (uint32)(T74_CANCEL_FD | T74_CANCEL_OP), rfd, 0ull, 49u,
+                0x4b95ull, &mr, &mct);
+    ck_u((unsigned long)n, 2UL, "T74 D: FD|OP 命中出主 + 取消 2 CQE");
+    t73_ckr(mr, 0, "T74 D: FD|OP 命中主 CQE res=0");
+    t73_cqe_is(cq, (mct + 1u) & 15u, -T74_ECANCELED, 0x4b11ull,
+               "T74 D: FD|OP 命中取消 CQE -ECANCELED");
+    ct = t19_cq_drain(cq);
+    (void)t73_enter0(c, ring);
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+         "T74 D: 取消后 enter0 无 CQE");
+
+    s = t74_mshot_spec(rfd, 2u, 0x4b12ull);
+    t73_pend(c, ring, sq, cq, sqe, &s, 0, "T74 D: ANY 取消目标挂起");
+    n = t73_can(c, ring, sq, cq, sqe, T74_CANCEL_ANY, 0, 0ull, 0u,
+                0x4b96ull, &mr, &mct);
+    ck_u((unsigned long)n, 2UL, "T74 D: ANY 命中出 2 CQE");
+    t73_ckr(mr, 1, "T74 D: ANY 命中主 CQE res=hit_n=1");
+    t73_cqe_is(cq, (mct + 1u) & 15u, -T74_ECANCELED, 0x4b12ull,
+               "T74 D: ANY 取消 CQE -ECANCELED");
+    ct = t19_cq_drain(cq);
+    (void)t73_enter0(c, ring);
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+         "T74 D: ANY 后 enter0 无 CQE");
+
+    s = t74_mshot_spec(rfd, 2u, 0x4b13ull);
+    t73_pend(c, ring, sq, cq, sqe, &s, 0, "T74 D: UD 取消目标挂起");
+    n = t73_can(c, ring, sq, cq, sqe, T74_CANCEL_UD, 0, 0x4b13ull, 0u,
+                0x4b97ull, &mr, &mct);
+    ck_u((unsigned long)n, 2UL, "T74 D: UD 命中出 2 CQE");
+    t73_ckr(mr, 0, "T74 D: UD 命中主 CQE res=0");
+    t73_cqe_is(cq, (mct + 1u) & 15u, -T74_ECANCELED, 0x4b13ull,
+               "T74 D: UD 取消 CQE -ECANCELED");
+    ct = t19_cq_drain(cq);
+    (void)t73_enter0(c, ring);
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+         "T74 D: UD 后 enter0 无 CQE");
+
+    s = t74_mshot_spec(rfd, 2u, 0x4b14ull);
+    t73_pend(c, ring, sq, cq, sqe, &s, 0, "T74 D: FD|UD 取消目标挂起");
+    n = t73_can(c, ring, sq, cq, sqe,
+                (uint32)(T74_CANCEL_FD | T74_CANCEL_UD), rfd, 0x4b14ull, 0u,
+                0x4b98ull, &mr, &mct);
+    ck_u((unsigned long)n, 2UL, "T74 D: FD|UD 命中出 2 CQE");
+    t73_ckr(mr, 0, "T74 D: FD|UD 命中主 CQE res=0");
+    t73_cqe_is(cq, (mct + 1u) & 15u, -T74_ECANCELED, 0x4b14ull,
+               "T74 D: FD|UD 取消 CQE -ECANCELED");
+
+    /* 取消后写数据不再产出 CQE */
+    fresh(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_pipe(c, &rfd, &wfd);
+    s = t74_prov(1u, 0ull, (unsigned long long)u_ptr(T74_BUF_BASE), 4u, 2u,
+                 0x4b20ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T74 D: PROVIDE 1x4 bgid=2 -> 0");
+    s = t74_mshot_spec(rfd, 2u, 0x4b21ull);
+    t73_pend(c, ring, sq, cq, sqe, &s, 0, "T74 D: 取消验证 mshot 挂起");
+    n = t73_can(c, ring, sq, cq, sqe,
+                (uint32)(T74_CANCEL_FD | T74_CANCEL_OP), rfd, 0ull, 49u,
+                0x4b99ull, &mr, &mct);
+    ck_u((unsigned long)n, 2UL, "T74 D: 取消验证出 2 CQE");
+    t73_ckr(mr, 0, "T74 D: 取消验证主 CQE res=0");
+    ct = t19_cq_drain(cq);
+    t74_wr(c, wfd, "wxyz", 4u);
+    (void)t73_enter0(c, ring);
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+         "T74 D: 取消后写数据无 CQE");
+    (void)t73_enter0(c, ring);
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+         "T74 D: 取消后再扫仍无 CQE");
+
+    /* D7 CQ 满溢出 */
+    fresh(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_pipe(c, &rfd, &wfd);
+    s = t74_prov(2u, 0ull, (unsigned long long)u_ptr(T74_BUF_BASE), 4u, 2u,
+                 0x4c00ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T74 D: PROVIDE 2x4 bgid=2 -> 0");
+    s = t74_mshot_spec(rfd, 2u, 0x4c01ull);
+    t73_pend(c, ring, sq, cq, sqe, &s, 0, "T74 D: 溢出 mshot 挂起");
+    ct = t19_cq_tail(cq);
+    for(i = 0u; i < 16u; i++)
+    {
+        s = t70_def(T74_OP_NOP, 0, 0x4c10ull + i);
+        (void)t73_raw(c, ring, sq, sqe, &s, 0);
+    }
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 16u),
+         "T74 D: 16 条 NOP 填满 CQ");
+    ck_u((unsigned long)t19_cq_ovf(cq), 0UL, "T74 D: 填满时 overflow=0");
+    t74_wr(c, wfd, "ABCD", 4u);
+    (void)t73_enter0(c, ring);
+    ck_u((unsigned long)t19_cq_ovf(cq), 1UL,
+         "T74 D: 满 CQ 丢 1 条 overflow=1");
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 16u),
+         "T74 D: 满 CQ tail 不变");
+    (void)t73_enter0(c, ring);
+    ck_u((unsigned long)t19_cq_ovf(cq), 1UL,
+         "T74 D: 再扫 overflow 保持 1");
+
+    /* D8 GETEVENTS 重放扫描 */
+#if defined(ARKRTOS_HOST_NO_PORT_RESTART)
+    {
+        uint32 saved_ms = g_ms;
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        g_ms = 60000u;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t74_pipe(c, &rfd, &wfd);
+        s = t74_prov(1u, 0ull, (unsigned long long)u_ptr(T74_BUF_BASE), 8u, 2u,
+                     0x4d00ull);
+        t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+                "T74 D: PROVIDE 1x8 bgid=2 -> 0");
+        s = t74_mshot_spec(rfd, 2u, 0x4d01ull);
+        t73_pend(c, ring, sq, cq, sqe, &s, 0, "T74 D: GETEVENTS mshot 挂起");
+        ct = t19_cq_drain(cq);
+        (void)call6x(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 0UL, 1UL,
+                     (unsigned long)T74_GETEVENTS, 0UL, 0UL);
+        ck_pending(c, "T74 D: GETEVENTS(min=1) 无完成挂起重放");
+        ck_u((unsigned long)g_block_calls, 1UL, "T74 D: 睡一次时间片");
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+             "T74 D: 等待中不写假 CQE");
+        arkrtos_current_task_id = 8;
+        t74_wr(c, wfd, "ABCD", 4u);
+        arkrtos_current_task_id = 7;
+        (void)call6x(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 0UL, 1UL,
+                     (unsigned long)T74_GETEVENTS, 0UL, 0UL);
+        ck_ret(c, 0, "T74 D: GETEVENTS 重放扫到数据 -> 返 0");
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 2u),
+             "T74 D: GETEVENTS 重放写出 2 条 CQE（读 1 条 + 组空）");
+        ck_u((unsigned long)(int32)t19_cqe_res(cq, ct & 15u), 4UL,
+             "T74 D: 重放 CQE0 res=4");
+        ck_u((unsigned long)t73_cqe_flags(cq, ct & 15u), 3UL,
+             "T74 D: 重放 CQE0 flags=3");
+        ck(t19_cqe_ud(cq, ct & 15u) == 0x4d01ull,
+           "T74 D: 重放 CQE0 ud 回显");
+        ck_u((unsigned long)(int32)t19_cqe_res(cq, (ct + 1u) & 15u),
+             (unsigned long)(-105), "T74 D: 重放 CQE1 res=-ENOBUFS");
+        ck_u((unsigned long)t73_cqe_flags(cq, (ct + 1u) & 15u), 0UL,
+             "T74 D: 重放 CQE1 flags=0");
+        g_restart_rc = -1;
+        g_ms = saved_ms;
+    }
+#endif
+    fresh(c);
+}
+
+/* ================= E. RECV + BUFFER_SELECT（仅 SOCKET 档） ================= */
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+static void t74_sockpair(t_ctx *c, int32 *p0, int32 *p1)
+{
+    int32 fds[2];
+
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T74_FDS_OFF));
+    ck_ret(c, 0, "T74 E: socketpair -> 0");
+    u_get(T74_FDS_OFF, fds, 8u);
+    *p0 = fds[0];
+    *p1 = fds[1];
+}
+
+static void t74_send_buf(t_ctx *c, int ring, unsigned long sq,
+                         unsigned long cq, unsigned long sqe,
+                         int32 fd, const char *str, uint32 n,
+                         unsigned long long ud)
+{
+    t70_spec s = t70_def(T74_OP_SEND, fd, ud);
+
+    memcpy(&g_user[T74_DATA_OFF], str, n);
+    s.addr = (unsigned long long)u_ptr(T74_DATA_OFF);
+    s.len = n;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, (int32)n, "T74 E: SEND 返回 n");
+}
+
+static void t74_recv(t_ctx *c)
+{
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    int ring;
+    t70_spec s;
+    int32 p0;
+    int32 p1;
+    int32 rfd;
+    int32 wfd;
+    int32 res;
+
+    /* E1 校验闸门 */
+    fresh(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_sockpair(c, &p0, &p1);
+    t74_pipe(c, &rfd, &wfd);
+    s = t74_recv_spec(p1, 0u, 4u, 0u, 0x5801ull);
+    s.off = 1ull;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 E: RECV off=1 -> -EINVAL");
+    s = t74_recv_spec(p1, 0u, 4u, 0u, 0x5802ull);
+    s.findex = 1u;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 E: RECV findex=1 -> -EINVAL");
+    s = t74_recv_spec(99, 0u, 4u, 0u, 0x5803ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EBADF,
+            "T74 E: RECV fd=99 -> -EBADF");
+    s = t74_recv_spec(rfd, 0u, 4u, 0u, 0x5804ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_ENOTSOCK,
+            "T74 E: RECV pipe -> -ENOTSOCK");
+    s = t74_recv_spec(p1, 0u, 9u, 0u, 0x5805ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_ENOBUFS,
+            "T74 E: RECV 缺组 -> -ENOBUFS");
+    s = t74_prov(1u, 0ull, (unsigned long long)u_ptr(T74_BUF_BASE), 4u, 9u,
+                 0x5806ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T74 E: PROVIDE 1 bgid=8... 9 -> 0");
+    s = t74_rem(1u, 9u, 0x5807ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 1,
+            "T74 E: REMOVE 1/1 bgid=9 -> 1");
+    s = t74_recv_spec(p1, 0u, 9u, 0u, 0x5808ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_ENOBUFS,
+            "T74 E: RECV 空组 -> -ENOBUFS");
+
+    /* E2 主流程：len=16 用 4B 缓冲不截断；len=0 取 pb->len */
+    fresh(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_sockpair(c, &p0, &p1);
+    s = t74_prov(2u, 20ull, (unsigned long long)u_ptr(T74_BUF_BASE), 4u, 4u,
+                 0x5810ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T74 E: PROVIDE 2x4 bgid=4 off=20 -> 0");
+    t74_send_buf(c, ring, sq, cq, sqe, p0, "12345678", 8u, 0x5811ull);
+    s = t74_recv_spec(p1, 16u, 4u, 0u, 0x5821ull);
+    res = t73_one(c, ring, sq, cq, sqe, &s, 0);
+    t73_ckr(res, 8, "T74 E: RECV len=16 不截断 res=8");
+    ck_u((unsigned long)t73_cqe_flags(cq, (t19_cq_tail(cq) - 1u) & 15u),
+         0x140001UL, "T74 E: RECV CQE flags=F_BUFFER|bid20");
+    ck(memcmp(&g_user[T74_BUF_BASE], "12345678", 8u) == 0,
+       "T74 E: RECV 数据 12345678");
+    t74_send_buf(c, ring, sq, cq, sqe, p0, "ABCD", 4u, 0x5812ull);
+    s = t74_recv_spec(p1, 0u, 4u, 0u, 0x5822ull);
+    res = t73_one(c, ring, sq, cq, sqe, &s, 0);
+    t73_ckr(res, 4, "T74 E: RECV len=0 取缓冲长 res=4");
+    ck_u((unsigned long)t73_cqe_flags(cq, (t19_cq_tail(cq) - 1u) & 15u),
+         0x150001UL, "T74 E: RECV CQE flags=bid21");
+    ck(memcmp(&g_user[T74_BUF_BASE + 4u], "ABCD", 4u) == 0,
+       "T74 E: RECV 第二缓冲 ABCD");
+    s = t74_recv_spec(p1, 0u, 4u, 0u, 0x5823ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_ENOBUFS,
+            "T74 E: 组空后 RECV -> -ENOBUFS");
+
+    /* E3 PEEK 不落桶；非 PEEK 落桶 */
+    fresh(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_sockpair(c, &p0, &p1);
+    s = t74_prov(1u, 30ull, (unsigned long long)u_ptr(T74_BUF2_BASE), 8u, 5u,
+                 0x5830ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T74 E: PROVIDE 1x8 bgid=5 off=30 -> 0");
+    t74_send_buf(c, ring, sq, cq, sqe, p0, "xyz", 3u, 0x5831ull);
+    s = t74_recv_spec(p1, 0u, 5u, 2u, 0x5832ull);
+    res = t73_one(c, ring, sq, cq, sqe, &s, 0);
+    t73_ckr(res, 3, "T74 E: PEEK res=3");
+    ck_u((unsigned long)t73_cqe_flags(cq, (t19_cq_tail(cq) - 1u) & 15u),
+         0x1e0001UL, "T74 E: PEEK CQE flags=bid30");
+    ck(memcmp(&g_user[T74_BUF2_BASE], "xyz", 3u) == 0,
+       "T74 E: PEEK 数据 xyz");
+    s = t74_recv_spec(p1, 0u, 5u, 2u, 0x5833ull);
+    res = t73_one(c, ring, sq, cq, sqe, &s, 0);
+    t73_ckr(res, 3, "T74 E: 第二次 PEEK res=3");
+    ck_u((unsigned long)t73_cqe_flags(cq, (t19_cq_tail(cq) - 1u) & 15u),
+         0x1e0001UL, "T74 E: 第二次 PEEK 仍 bid30");
+    s = t74_recv_spec(p1, 0u, 5u, 0u, 0x5834ull);
+    res = t73_one(c, ring, sq, cq, sqe, &s, 0);
+    t73_ckr(res, 3, "T74 E: 非 PEEK res=3");
+    s = t74_recv_spec(p1, 0u, 5u, 0u, 0x5835ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_ENOBUFS,
+            "T74 E: 非 PEEK 落桶后组空 -> -ENOBUFS");
+    (void)rfd;
+    (void)wfd;
+    (void)p0;
+    fresh(c);
+}
+#endif
+
+/* ================= F. LINK_TIMEOUT ================= */
+static void t74_linkto(t_ctx *c)
+{
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    int ring;
+    t70_spec h;
+    t70_spec l;
+    t70_spec arr[3];
+    uint32 ct;
+    uint32 i;
+    uint32 k;
+    int32 r;
+    int32 rfd;
+    int32 wfd;
+    static const uint32 legal_tf[6] =
+    {
+        0u, 4u, 8u, 0x20u, 0x40u, 0x60u
+    };
+
+    /* a) 无前驱单 LT -> -EINVAL */
+    fresh(c);
+    g_ms = 1000u;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_ts(T74_TS2_OFF, 1, 0);
+    l = t74_lt_spec(T74_TS2_OFF, 0u, 0u, 0x1512ull);
+    t74_ck1(c, ring, sq, cq, sqe, &l, 0, -T_EINVAL,
+            "T74 F: 单 LINK_TIMEOUT -> -EINVAL");
+
+    /* b) [NOP flags=0, LT] -> NOP 0 + LT -EINVAL */
+    fresh(c);
+    g_ms = 1000u;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_ts(T74_TS2_OFF, 1, 0);
+    arr[0] = t70_def(T74_OP_NOP, 0, 0x1511ull);
+    arr[1] = t74_lt_spec(T74_TS2_OFF, 0u, 0u, 0x1512ull);
+    ct = t74_submit(c, ring, sq, cq, sqe, arr, 0, 2u, 0u, 0u);
+    ck_ret(c, 2, "T74 F: [NOP,LT] enter 返 2");
+    t74_expect2(cq, ct, 0, 0x1511ull, -T_EINVAL, 0x1512ull,
+                "T74 F: NOP 0 + LT -EINVAL");
+
+    /* c) [NOP flags=4, LT] -> NOP -EINVAL + LT -ECANCELED */
+    fresh(c);
+    g_ms = 1000u;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_ts(T74_TS2_OFF, 1, 0);
+    arr[0] = t70_def(T74_OP_NOP, 0, 0x1521ull);
+    arr[0].flags = (uint8)T74_IO_LINK;
+    arr[1] = t74_lt_spec(T74_TS2_OFF, 0u, 0u, 0x1522ull);
+    ct = t74_submit(c, ring, sq, cq, sqe, arr, 0, 2u, 0u, 0u);
+    ck_ret(c, 2, "T74 F: [NOP link,LT] enter 返 2");
+    t74_expect2(cq, ct, -T_EINVAL, 0x1521ull, -T74_ECANCELED, 0x1522ull,
+                "T74 F: NOP -EINVAL + LT -ECANCELED");
+
+    /* d) 17 例参数闸门：先取消头再回错误 */
+    for(k = 0u; k < 17u; k++)
+    {
+        unsigned long long a3 = 0ull;
+        int32 want = -T_EINVAL;
+
+        fresh(c);
+        g_ms = 1000u;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t74_ts(T67_TS_OFF, 5, 0);
+        t74_ts(T74_TS2_OFF, 1, 0);
+        h = t74_tmo_spec(T67_TS_OFF, 0u, 4u, 0x1501ull);
+        l = t74_lt_spec(T74_TS2_OFF, 0u, 0u, 0x1502ull);
+        switch(k)
+        {
+        case 0u: l.off = 1ull; break;
+        case 1u: l.len = 0u; break;
+        case 2u: l.len = 2u; break;
+        case 3u: l.ioprio = 1u; break;
+        case 4u: l.pers = 1u; break;
+        case 5u: l.bindex = 1u; break;
+        case 6u: l.findex = 1u; break;
+        case 7u: a3 = 1ull; break;
+        case 8u: l.f28 = 0x02u; break;
+        case 9u: l.f28 = 0x10u; break;
+        case 10u: l.f28 = 0x80u; break;
+        case 11u: l.f28 = 0x0Cu; break;
+        case 12u: l.f28 = 0x41u; break;
+        case 13u: l.addr = 0ull; want = -T_EFAULT; break;
+        case 14u: l.addr = 8ull; want = -T_EFAULT; break;
+        case 15u: t74_ts(T74_TS2_OFF, -1, 0); break;
+        default: t74_ts(T74_TS2_OFF, 0, -1); break;
+        }
+        arr[0] = h;
+        arr[1] = l;
+        (void)a3;
+        if(k == 7u)
+        {
+            unsigned long long a3v[2] = { 0ull, 1ull };
+
+            ct = t74_submit(c, ring, sq, cq, sqe, arr, a3v, 2u, 0u, 0u);
+        }
+        else
+        {
+            ct = t74_submit(c, ring, sq, cq, sqe, arr, 0, 2u, 0u, 0u);
+        }
+        ck_ret(c, 2, "T74 F: 参数闸门 batch enter 返 2");
+        {
+            char tag[96];
+
+            (void)snprintf(tag, sizeof(tag),
+                           "T74 F: 参数闸门 k=%u 头 -ECANCELED + LT err", (unsigned)k);
+            t74_expect2(cq, ct, -T74_ECANCELED, 0x1501ull, want, 0x1502ull,
+                        tag);
+        }
+    }
+
+    /* e) 合法 tf 位 {0,4,8,0x20,0x40,0x60} -> LT 先到期 */
+    for(k = 0u; k < 6u; k++)
+    {
+        fresh(c);
+        g_ms = 1000u;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t74_ts(T67_TS_OFF, 5, 0);
+        t74_ts(T74_TS2_OFF, 1, 0);
+        h = t74_tmo_spec(T67_TS_OFF, 0u, 4u, 0x1601ull);
+        l = t74_lt_spec(T74_TS2_OFF, legal_tf[k], 0u, 0x1602ull);
+        ct = t74_link_batch(c, ring, sq, cq, sqe, &h, &l);
+        ck_ret(c, 2, "T74 F: 合法 tf batch enter 返 2");
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+             "T74 F: 合法 tf 当次无 CQE");
+        g_ms = 3000u;
+        r = t73_enter0(c, ring);
+        t73_ckr(r, 0, "T74 F: 合法 tf enter0 返 0");
+        t74_expect2(cq, ct, -T74_ETIME, 0x1602ull, -T74_ECANCELED,
+                    0x1601ull, "T74 F: LT -ETIME 先 + 头 -ECANCELED 后");
+    }
+
+    /* f1) ABS tf=1 绝对 1500ms */
+    fresh(c);
+    g_ms = 1000u;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_ts(T67_TS_OFF, 5, 0);
+    t74_ts(T74_TS2_OFF, 1, 500000000);
+    h = t74_tmo_spec(T67_TS_OFF, 0u, 4u, 0x1611ull);
+    l = t74_lt_spec(T74_TS2_OFF, 1u, 0u, 0x1612ull);
+    ct = t74_link_batch(c, ring, sq, cq, sqe, &h, &l);
+    ck_ret(c, 2, "T74 F: ABS batch enter 返 2");
+    g_ms = 1499u;
+    (void)t73_enter0(c, ring);
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+         "T74 F: ABS 1499ms 未到期无 CQE");
+    g_ms = 1500u;
+    (void)t73_enter0(c, ring);
+    t74_expect2(cq, ct, -T74_ETIME, 0x1612ull, -T74_ECANCELED, 0x1611ull,
+                "T74 F: ABS 1500ms 到期");
+
+    /* f2) nsec>=1e9 归一：1.5s -> 2.5s */
+    fresh(c);
+    g_ms = 1000u;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_ts(T67_TS_OFF, 5, 0);
+    t74_ts(T74_TS2_OFF, 1, 1500000000);
+    h = t74_tmo_spec(T67_TS_OFF, 0u, 4u, 0x1621ull);
+    l = t74_lt_spec(T74_TS2_OFF, 1u, 0u, 0x1622ull);
+    ct = t74_link_batch(c, ring, sq, cq, sqe, &h, &l);
+    ck_ret(c, 2, "T74 F: nsec 归一批 enter 返 2");
+    g_ms = 2499u;
+    (void)t73_enter0(c, ring);
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+         "T74 F: nsec 归一 2499ms 无 CQE");
+    g_ms = 2500u;
+    (void)t73_enter0(c, ring);
+    t74_expect2(cq, ct, -T74_ETIME, 0x1622ull, -T74_ECANCELED, 0x1621ull,
+                "T74 F: nsec 归一 2500ms 到期");
+
+    /* f3) 相对进位：0.5ms -> 1ms 向上取整 */
+    fresh(c);
+    g_ms = 1000u;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_ts(T67_TS_OFF, 5, 0);
+    t74_ts(T74_TS2_OFF, 0, 500000);
+    h = t74_tmo_spec(T67_TS_OFF, 0u, 4u, 0x1631ull);
+    l = t74_lt_spec(T74_TS2_OFF, 0u, 0u, 0x1632ull);
+    ct = t74_link_batch(c, ring, sq, cq, sqe, &h, &l);
+    ck_ret(c, 2, "T74 F: 相对进位 batch enter 返 2");
+    g_ms = 1000u;
+    (void)t73_enter0(c, ring);
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+         "T74 F: 1000ms 无 CQE");
+    g_ms = 1001u;
+    (void)t73_enter0(c, ring);
+    t74_expect2(cq, ct, -T74_ETIME, 0x1632ull, -T74_ECANCELED, 0x1631ull,
+                "T74 F: 1001ms 到期");
+
+    /* f4) 饱和：相对秒 > 2147483 封顶此时钟饱和点 */
+    fresh(c);
+    g_ms = 1000u;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_ts(T67_TS_OFF, 3000000, 0);
+    t74_ts(T74_TS2_OFF, 3000000, 0);
+    h = t74_tmo_spec(T67_TS_OFF, 0u, 4u, 0x1691ull);
+    l = t74_lt_spec(T74_TS2_OFF, 0u, 0u, 0x1692ull);
+    ct = t74_link_batch(c, ring, sq, cq, sqe, &h, &l);
+    ck_ret(c, 2, "T74 F: 饱和 batch enter 返 2");
+    g_ms = 0x800003E6u;
+    (void)t73_enter0(c, ring);
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+         "T74 F: 饱和点前 1ms 无 CQE");
+    g_ms = 0x800003E7u;
+    (void)t73_enter0(c, ring);
+    t74_expect2(cq, ct, -T74_ETIME, 0x1691ull, -T74_ECANCELED, 0x1692ull,
+                "T74 F: 饱和同 deadline 头 -ETIME 先 + LT -ECANCELED 后");
+
+    /* g1) 头先到期：头 1100ms, LT 2000ms, at 1600 */
+    fresh(c);
+    g_ms = 1000u;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_ts(T67_TS_OFF, 0, 100000000);
+    t74_ts(T74_TS2_OFF, 1, 0);
+    h = t74_tmo_spec(T67_TS_OFF, 0u, 4u, 0x1651ull);
+    l = t74_lt_spec(T74_TS2_OFF, 0u, 0u, 0x1652ull);
+    ct = t74_link_batch(c, ring, sq, cq, sqe, &h, &l);
+    ck_ret(c, 2, "T74 F: 头先到期 batch enter 返 2");
+    g_ms = 1600u;
+    (void)t73_enter0(c, ring);
+    t74_expect2(cq, ct, -T74_ETIME, 0x1651ull, -T74_ECANCELED, 0x1652ull,
+                "T74 F: 头先到期 头 -ETIME + LT -ECANCELED");
+
+    /* g2) LT 先到期：头 2000ms, LT 1500ms, at 1600 */
+    fresh(c);
+    g_ms = 1000u;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_ts(T67_TS_OFF, 1, 0);
+    t74_ts(T74_TS2_OFF, 0, 500000000);
+    h = t74_tmo_spec(T67_TS_OFF, 0u, 4u, 0x1661ull);
+    l = t74_lt_spec(T74_TS2_OFF, 0u, 0u, 0x1662ull);
+    ct = t74_link_batch(c, ring, sq, cq, sqe, &h, &l);
+    ck_ret(c, 2, "T74 F: LT 先到期 batch enter 返 2");
+    g_ms = 1600u;
+    (void)t73_enter0(c, ring);
+    t74_expect2(cq, ct, -T74_ETIME, 0x1662ull, -T74_ECANCELED, 0x1661ull,
+                "T74 F: LT 先到期 LT -ETIME + 头 -ECANCELED");
+
+    /* h) 三连：[TIMEOUT link, LT1 tf=4 link, LT2 tf=0] */
+    fresh(c);
+    g_ms = 1000u;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_ts(T67_TS_OFF, 5, 0);
+    t74_ts(T74_TS2_OFF, 1, 0);
+    arr[0] = t74_tmo_spec(T67_TS_OFF, 0u, 4u, 0x1670ull);
+    arr[1] = t74_lt_spec(T74_TS2_OFF, 4u, 4u, 0x1671ull);
+    arr[2] = t74_lt_spec(T74_TS2_OFF, 0u, 0u, 0x1672ull);
+    ct = t74_submit(c, ring, sq, cq, sqe, arr, 0, 3u, 0u, 0u);
+    ck_ret(c, 3, "T74 F: 三连 batch enter 返 3");
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+         "T74 F: 三连仅 1 条 CQE");
+    t73_cqe_is(cq, ct & 15u, -T_EINVAL, 0x1672ull,
+               "T74 F: LT2 -EINVAL");
+    g_ms = 3000u;
+    (void)t73_enter0(c, ring);
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 3u),
+         "T74 F: 三连到期再 2 条 CQE");
+    t73_cqe_is(cq, (ct + 1u) & 15u, -T74_ETIME, 0x1671ull,
+               "T74 F: 三连 LT1 -ETIME 先");
+    t73_cqe_is(cq, (ct + 2u) & 15u, -T74_ECANCELED, 0x1670ull,
+               "T74 F: 三连 头 -ECANCELED 后");
+
+    /* i) linkto 表满 16 -> 取消头并回 -ENOMEM */
+    fresh(c);
+    g_ms = 1000u;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_ts(T67_TS_OFF, 1000000, 0);
+    t74_ts(T74_TS2_OFF, 1000000, 0);
+    for(k = 0u; k < 16u; k++)
+    {
+        h = t74_tmo_spec(T67_TS_OFF, 0u, 4u, 0x1700ull + k);
+        l = t74_lt_spec(T74_TS2_OFF, 0u, 0u, 0x1780ull + k);
+        ct = t74_link_batch(c, ring, sq, cq, sqe, &h, &l);
+        ck_ret(c, 2, "T74 F: linkto 满前 batch enter 返 2");
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+             "T74 F: linkto 满前无 CQE");
+    }
+    t74_pipe(c, &rfd, &wfd);
+    (void)wfd;
+    arr[0] = t74_prov(1u, 0ull, (unsigned long long)u_ptr(T74_BUF_BASE), 8u,
+                      2u, 0x17eeull);
+    t74_ck1(c, ring, sq, cq, sqe, &arr[0], 0, 0,
+            "T74 F: PROVIDE 1x8 bgid=2 -> 0");
+    arr[0] = t74_mshot_spec(rfd, 2u, 0x17f0ull);
+    arr[0].flags = (uint8)(T74_BUF_SELECT | T74_IO_LINK);
+    arr[1] = t74_lt_spec(T74_TS2_OFF, 0u, 0u, 0x17f1ull);
+    ct = t74_submit(c, ring, sq, cq, sqe, arr, 0, 2u, 0u, 0u);
+    ck_ret(c, 2, "T74 F: linkto 满 batch enter 返 2");
+    t74_expect2(cq, ct, -T74_ECANCELED, 0x17f0ull, -T_ENOMEM, 0x17f1ull,
+                "T74 F: linkto 满 头 -ECANCELED + LT -ENOMEM");
+
+    /* j) GETEVENTS 重放扫描 */
+#if defined(ARKRTOS_HOST_NO_PORT_RESTART)
+    {
+        uint32 saved_ms = g_ms;
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        g_ms = 60000u;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t74_ts(T67_TS_OFF, 10, 0);
+        t74_ts(T74_TS2_OFF, 0, 100000000);
+        arr[0] = t74_tmo_spec(T67_TS_OFF, 0u, 4u, 0x1801ull);
+        arr[1] = t74_lt_spec(T74_TS2_OFF, 0u, 0u, 0x1802ull);
+        ct = t74_submit(c, ring, sq, cq, sqe, arr, 0, 2u, 1u,
+                        (uint32)T74_GETEVENTS);
+        ck_pending(c, "T74 F: GETEVENTS(min=1) 挂起重放");
+        ck_u((unsigned long)g_block_calls, 1UL, "T74 F: 睡一次时间片");
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+             "T74 F: 等待中不写假 CQE");
+        g_ms = 60200u;
+        (void)call6x(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 0UL, 1UL,
+                     (unsigned long)T74_GETEVENTS, 0UL, 0UL);
+        ck_ret(c, 2, "T74 F: GETEVENTS 重放到期 -> 返提交数 2");
+        t74_expect2(cq, ct, -T74_ETIME, 0x1802ull, -T74_ECANCELED,
+                    0x1801ull, "T74 F: 重放 LT -ETIME 先 + 头 -ECANCELED 后");
+        g_restart_rc = -1;
+        g_ms = saved_ms;
+    }
+#endif
+    (void)i;
+    fresh(c);
+}
+
+/* ================= G. WAITID ================= */
+static void t74_waitid(t_ctx *c)
+{
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    int ring;
+    t70_spec s;
+    uint32 ct;
+    uint32 i;
+    int32 res;
+    int32 mr;
+    uint32 mct;
+    uint32 n;
+    int32 rfd;
+    int32 wfd;
+#if (ARKRTOS_USE_LINUX_FORK != 1)
+    (void)ct; (void)i; (void)res; (void)mr; (void)mct; (void)n;
+    (void)rfd; (void)wfd;
+#endif
+
+    /* G1 全档参数校验 */
+    fresh(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    s = t74_wid_spec(0, T74_P_ALL, 0ull, (uint32)T_WEXITED, 0x5001ull);
+    s.addr = 1ull;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 G: WAITID addr=1 -> -EINVAL");
+    s = t74_wid_spec(0, T74_P_ALL, 0ull, (uint32)T_WEXITED, 0x5002ull);
+    s.f28 = 1u;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 G: WAITID f28=1 -> -EINVAL");
+    s = t74_wid_spec(0, T74_P_ALL, 0ull, (uint32)T_WEXITED, 0x5003ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 1ull, -T_EINVAL,
+            "T74 G: WAITID addr3=1 -> -EINVAL");
+    s = t74_wid_spec(0, T74_P_ALL, 0ull, (uint32)T_WEXITED, 0x5004ull);
+    s.ioprio = 1u;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 G: WAITID ioprio=1 -> -EINVAL");
+    s = t74_wid_spec(0, T74_P_ALL, 0ull, (uint32)T_WEXITED, 0x5005ull);
+    s.pers = 1u;
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 G: WAITID pers=1 -> -EINVAL");
+    s = t74_wid_spec(0, T74_P_ALL, 0ull, 0u, 0x5006ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 G: WAITID options=0 -> -EINVAL");
+    s = t74_wid_spec(0, T74_P_ALL, 0ull, (uint32)(T_WEXITED | 0x10u),
+                     0x5007ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 G: WAITID options 未知位 -> -EINVAL");
+    s = t74_wid_spec(0, T74_P_ALL, 0ull, (uint32)(T74_WCLONE | T_WEXITED),
+                     0x5008ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_ECHILD,
+            "T74 G: WAITID WCLONE 无 WALL -> -ECHILD");
+    s = t74_wid_spec(0, T74_P_PGID, 0ull, (uint32)T_WEXITED, 0x5009ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_ECHILD,
+            "T74 G: WAITID P_PGID -> -ECHILD");
+    s = t74_wid_spec(0, T74_P_PID, 0ull, (uint32)T_WEXITED, 0x500aull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 G: WAITID P_PID id=0 -> -EINVAL");
+    s = t74_wid_spec(0, T74_P_PIDFD, 0ull, (uint32)T_WEXITED, 0x500bull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 G: WAITID P_PIDFD id=0 -> -EINVAL");
+    s = t74_wid_spec(2, 9u, 0ull, (uint32)T_WEXITED, 0x500cull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 G: WAITID idtype=9 -> -EINVAL");
+#if (ARKRTOS_USE_LINUX_FORK != 1)
+    s = t74_wid_spec(2, T74_P_PID, (unsigned long long)u_ptr(T74_INFO_OFF),
+                     (uint32)T_WEXITED, 0x500dull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_ECHILD,
+            "T74 G: 非 FORK 档合法 WAITID -> -ECHILD");
+#endif
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    /* G2 无子 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    s = t74_wid_spec(2, T74_P_PID, 0ull, (uint32)T_WEXITED, 0x5010ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_ECHILD,
+            "T74 G: 无子 WAITID -> -ECHILD");
+
+    /* G3 WNOHANG 清零 siginfo */
+    t74_fork_init(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_clone1(c);
+    memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+    s = t74_wid_spec(2, T74_P_PID, (unsigned long long)u_ptr(T74_INFO_OFF),
+                     (uint32)(T_WEXITED | T_WNOHANG), 0x5100ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T74 G: WNOHANG 无事件 -> 0");
+    {
+        uint8 ibuf[128];
+        uint32 zero_ok = 1u;
+
+        u_get(T74_INFO_OFF, ibuf, 128u);
+        for(i = 0u; i < 128u; i++)
+        {
+            if(ibuf[i] != 0u) { zero_ok = 0u; }
+        }
+        ck_u((unsigned long)zero_ok, 1UL, "T74 G: WNOHANG 写 128B 全零");
+    }
+    s = t74_wid_spec(2, T74_P_PID, 0ull, (uint32)(T_WEXITED | T_WNOHANG),
+                     0x5101ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T74 G: WNOHANG infop=0 -> 0");
+
+    /* G4 活子挂起，退出后出 CQE + siginfo */
+    t74_fork_init(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_clone1(c);
+    memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+    s = t74_wid_spec(2, T74_P_PID, (unsigned long long)u_ptr(T74_INFO_OFF),
+                     (uint32)T_WEXITED, 0x5102ull);
+    t73_pend(c, ring, sq, cq, sqe, &s, 0, "T74 G: 活子 WAITID 挂起");
+    ct = t19_cq_tail(cq);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 9, 1u, 0u);
+    res = t73_enter0(c, ring);
+    t73_ckr(res, 0, "T74 G: 子退出 enter0 返 0");
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+         "T74 G: 子退出写 1 条 CQE");
+    t73_cqe_is(cq, ct & 15u, 0, 0x5102ull, "T74 G: WAITID CQE res=0");
+    ck_u((unsigned long)u_get32(T74_INFO_OFF + 0u), 17UL,
+         "T74 G: si_signo = SIGCHLD(17)");
+    ck_u((unsigned long)u_get32(T74_INFO_OFF + 4u), 0UL, "T74 G: si_errno=0");
+    ck_u((unsigned long)u_get32(T74_INFO_OFF + 8u), 1UL,
+         "T74 G: si_code = CLD_EXITED(1)");
+    ck_u((unsigned long)u_get32(T74_INFO_OFF + T13_SI_PID), 2UL,
+         "T74 G: si_pid = 2");
+    ck_u((unsigned long)u_get32(T74_INFO_OFF + T13_SI_PID + 4u), 0UL,
+         "T74 G: si_uid = 0");
+    ck_u((unsigned long)u_get32(T74_INFO_OFF + T13_SI_STATUS), 9UL,
+         "T74 G: si_status = 9");
+    s = t74_wid_spec(2, T74_P_PID, 0ull, (uint32)(T_WEXITED | T_WNOHANG),
+                     0x5103ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_ECHILD,
+            "T74 G: 已回收后 WNOHANG -> -ECHILD");
+
+    /* G5 WNOWAIT 不回收 */
+    t74_fork_init(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_clone1(c);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 5, 1u, 0u);
+    s = t74_wid_spec(2, T74_P_PID, (unsigned long long)u_ptr(T74_INFO_OFF),
+                     (uint32)(T_WEXITED | T_WNOWAIT), 0x5110ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T74 G: WNOWAIT 第一次 -> 0");
+    ck_u((unsigned long)u_get32(T74_INFO_OFF + T13_SI_PID), 2UL,
+         "T74 G: WNOWAIT si_pid=2");
+    ck_u((unsigned long)u_get32(T74_INFO_OFF + T13_SI_STATUS), 5UL,
+         "T74 G: WNOWAIT si_status=5");
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T74 G: WNOWAIT 第二次 -> 0");
+    ck_u((unsigned long)u_get32(T74_INFO_OFF + T13_SI_STATUS), 5UL,
+         "T74 G: WNOWAIT 二次仍 status=5");
+    s = t74_wid_spec(2, T74_P_PID, (unsigned long long)u_ptr(T74_INFO_OFF),
+                     (uint32)T_WEXITED, 0x5111ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T74 G: 去掉 WNOWAIT -> 0 并回收");
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_ECHILD,
+            "T74 G: 回收后 -> -ECHILD");
+
+    /* G6 被信号杀 */
+    t74_fork_init(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_clone1(c);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 11, 1u, 1u);
+    s = t74_wid_spec(2, T74_P_PID, (unsigned long long)u_ptr(T74_INFO_OFF),
+                     (uint32)T_WEXITED, 0x5120ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T74 G: 信号杀 WAITID -> 0");
+    ck_u((unsigned long)u_get32(T74_INFO_OFF + 8u), 2UL,
+         "T74 G: 信号杀 si_code=CLD_KILLED(2)");
+    ck_u((unsigned long)u_get32(T74_INFO_OFF + T13_SI_STATUS), 11UL,
+         "T74 G: 信号杀 si_status=11");
+    ck_u((unsigned long)u_get32(T74_INFO_OFF + T13_SI_PID), 2UL,
+         "T74 G: 信号杀 si_pid=2");
+
+    /* G7 infop=1 写失败 -EFAULT 且不回收 */
+    t74_fork_init(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_clone1(c);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 3, 1u, 0u);
+    s = t74_wid_spec(2, T74_P_PID, 1ull, (uint32)T_WEXITED, 0x5130ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EFAULT,
+            "T74 G: infop=1 -> -EFAULT");
+    s = t74_wid_spec(2, T74_P_PID, (unsigned long long)u_ptr(T74_INFO_OFF),
+                     (uint32)T_WEXITED, 0x5131ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T74 G: 写失败未回收，再 WAITID -> 0");
+    ck_u((unsigned long)u_get32(T74_INFO_OFF + T13_SI_STATUS), 3UL,
+         "T74 G: 再 WAITID si_status=3");
+
+    /* G8 EXIT_CODE 档：exit_code_set=0 -> -EIO 且清槽 */
+#if (ARKRTOS_USE_EXIT_CODE == 1)
+    t74_fork_init(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_clone1(c);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 0, 0u, 0u);
+    s = t74_wid_spec(2, T74_P_PID, (unsigned long long)u_ptr(T74_INFO_OFF),
+                     (uint32)T_WEXITED, 0x5140ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EIO,
+            "T74 G: exit_code_set=0 -> -EIO");
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_ECHILD,
+            "T74 G: -EIO 后槽已清 -> -ECHILD");
+#endif
+
+    /* G9 P_PID 9 无匹配（活着子 2）-> -ECHILD */
+    t74_fork_init(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_clone1(c);
+    s = t74_wid_spec(9, T74_P_PID, 0ull, (uint32)T_WEXITED, 0x5150ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_ECHILD,
+            "T74 G: P_PID 9 无匹配 -> -ECHILD");
+
+    /* G10 P_PIDFD */
+    t74_fork_init(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_clone1(c);
+    (void)call(c, T_NR_PIDFD_OPEN, 2UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3),
+       "T74 G: pidfd_open(2) -> fd>=3");
+    i = (uint32)(int32)c->ret;
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 6, 1u, 0u);
+    s = t74_wid_spec((int32)i, T74_P_PIDFD,
+                     (unsigned long long)u_ptr(T74_INFO_OFF),
+                     (uint32)T_WEXITED, 0x5160ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T74 G: P_PIDFD WAITID -> 0");
+    ck_u((unsigned long)u_get32(T74_INFO_OFF + T13_SI_STATUS), 6UL,
+         "T74 G: P_PIDFD si_status=6");
+    s = t74_wid_spec(99, T74_P_PIDFD, 0ull, (uint32)T_WEXITED, 0x5161ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EBADF,
+            "T74 G: P_PIDFD 坏 fd 99 -> -EBADF");
+    t74_pipe(c, &rfd, &wfd);
+    s = t74_wid_spec(rfd, T74_P_PIDFD, 0ull, (uint32)T_WEXITED, 0x5162ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+            "T74 G: P_PIDFD 非 pidfd -> -EINVAL");
+
+    /* G11 仅 WSTOPPED 对僵尸子 -> -ECHILD */
+    t74_fork_init(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_clone1(c);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 0, 0u, 0u);
+    s = t74_wid_spec(2, T74_P_PID, 0ull, (uint32)T74_WSTOPPED, 0x5170ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_ECHILD,
+            "T74 G: 仅 WSTOPPED 对僵尸子 -> -ECHILD");
+
+    /* G12 P_ALL */
+    t74_fork_init(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_clone1(c);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 4, 1u, 0u);
+    s = t74_wid_spec(99, T74_P_ALL, (unsigned long long)u_ptr(T74_INFO_OFF),
+                     (uint32)T_WEXITED, 0x5180ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T74 G: P_ALL 忽略 id -> 0");
+    ck_u((unsigned long)u_get32(T74_INFO_OFF + T13_SI_PID), 2UL,
+         "T74 G: P_ALL si_pid=2");
+    ck_u((unsigned long)u_get32(T74_INFO_OFF + T13_SI_STATUS), 4UL,
+         "T74 G: P_ALL si_status=4");
+
+    /* G13 WALL */
+    t74_fork_init(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_clone1(c);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 8, 1u, 0u);
+    s = t74_wid_spec(2, T74_P_PID, 0ull, (uint32)(T_WEXITED | T74_WALL),
+                     0x5190ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T74 G: WALL -> 0");
+
+    /* G14 表满 16 -> -ENOMEM */
+    t74_fork_init(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_clone1(c);
+    for(i = 0u; i < 16u; i++)
+    {
+        s = t74_wid_spec(2, T74_P_PID, 0ull, (uint32)T_WEXITED,
+                         0x5150ull + i);
+        t73_pend(c, ring, sq, cq, sqe, &s, 0, "T74 G: WAITID 表登记");
+    }
+    s = t74_wid_spec(2, T74_P_PID, 0ull, (uint32)T_WEXITED, 0x5160ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_ENOMEM,
+            "T74 G: WAITID 第 17 条 -> -ENOMEM");
+
+    /* G15 多条 pending 指向同一死子：第一条回收，第二条 -ECHILD */
+    t74_fork_init(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_clone1(c);
+    s = t74_wid_spec(2, T74_P_PID, (unsigned long long)u_ptr(T74_INFO_OFF),
+                     (uint32)T_WEXITED, 0x5201ull);
+    t73_pend(c, ring, sq, cq, sqe, &s, 0, "T74 G: 多 pending 第一条挂起");
+    s = t74_wid_spec(2, T74_P_PID, (unsigned long long)u_ptr(T74_INFO_OFF),
+                     (uint32)T_WEXITED, 0x5202ull);
+    t73_pend(c, ring, sq, cq, sqe, &s, 0, "T74 G: 多 pending 第二条挂起");
+    ct = t19_cq_tail(cq);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 7, 1u, 0u);
+    (void)t73_enter0(c, ring);
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 2u),
+         "T74 G: 多 pending 出 2 条 CQE");
+    t73_cqe_is(cq, ct & 15u, 0, 0x5201ull, "T74 G: 第一条 res=0");
+    t73_cqe_is(cq, (ct + 1u) & 15u, -T_ECHILD, 0x5202ull,
+               "T74 G: 第二条 -ECHILD");
+
+    /* G16 ASYNC_CANCEL WAITID 匹配面 */
+    t74_fork_init(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_clone1(c);
+    t74_pipe(c, &rfd, &wfd);
+    (void)wfd;
+    s = t74_wid_spec(2, T74_P_PID, 0ull, (uint32)T_WEXITED, 0x5301ull);
+    t73_pend(c, ring, sq, cq, sqe, &s, 0, "T74 G: cancel 目标 wid 挂起");
+    n = t73_can(c, ring, sq, cq, sqe, T74_CANCEL_OP, 0, 0x5301ull, 49u,
+                0x5390ull, &mr, &mct);
+    ck_u((unsigned long)n, 1UL, "T74 G: OP opq=49 不匹配 wid");
+    t73_ckr(mr, -T_ENOENT, "T74 G: OP opq=49 -> -ENOENT");
+    n = t73_can(c, ring, sq, cq, sqe,
+                (uint32)(T74_CANCEL_FD | T74_CANCEL_UD), rfd, 0x5301ull, 0u,
+                0x5391ull, &mr, &mct);
+    ck_u((unsigned long)n, 1UL, "T74 G: FD|UD FD 位不匹配 wid");
+    t73_ckr(mr, -T_ENOENT, "T74 G: FD|UD -> -ENOENT");
+    n = t73_can(c, ring, sq, cq, sqe, T74_CANCEL_UD, 0, 0x5399ull, 0u,
+                0x5392ull, &mr, &mct);
+    ck_u((unsigned long)n, 1UL, "T74 G: UD 不匹配");
+    t73_ckr(mr, -T_ENOENT, "T74 G: UD 不匹配 -> -ENOENT");
+    n = t73_can(c, ring, sq, cq, sqe, T74_CANCEL_UD, 0, 0x5301ull, 0u,
+                0x5393ull, &mr, &mct);
+    ck_u((unsigned long)n, 2UL, "T74 G: UD 命中出 2 CQE");
+    t73_ckr(mr, 0, "T74 G: UD 命中主 CQE res=0");
+    t73_cqe_is(cq, (mct + 1u) & 15u, -T74_ECANCELED, 0x5301ull,
+               "T74 G: UD 取消 CQE -ECANCELED");
+    ct = t19_cq_drain(cq);
+    (void)t73_enter0(c, ring);
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+         "T74 G: 取消后 enter0 无 CQE");
+
+    s = t74_wid_spec(2, T74_P_PID, 0ull, (uint32)T_WEXITED, 0x5302ull);
+    t73_pend(c, ring, sq, cq, sqe, &s, 0, "T74 G: ANY 取消目标挂起");
+    n = t73_can(c, ring, sq, cq, sqe, T74_CANCEL_ANY, 0, 0ull, 0u,
+                0x5394ull, &mr, &mct);
+    ck_u((unsigned long)n, 2UL, "T74 G: ANY 命中出 2 CQE");
+    t73_ckr(mr, 1, "T74 G: ANY 命中主 CQE res=1");
+    t73_cqe_is(cq, (mct + 1u) & 15u, -T74_ECANCELED, 0x5302ull,
+               "T74 G: ANY 取消 CQE -ECANCELED");
+    ct = t19_cq_drain(cq);
+    (void)t73_enter0(c, ring);
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+         "T74 G: ANY 后 enter0 无 CQE");
+
+    s = t74_wid_spec(2, T74_P_PID, 0ull, (uint32)T_WEXITED, 0x5303ull);
+    t73_pend(c, ring, sq, cq, sqe, &s, 0, "T74 G: OP 取消目标挂起");
+    n = t73_can(c, ring, sq, cq, sqe, T74_CANCEL_OP, 0, 0ull, 50u,
+                0x5395ull, &mr, &mct);
+    ck_u((unsigned long)n, 2UL, "T74 G: OP opq=50 命中出 2 CQE");
+    t73_ckr(mr, 0, "T74 G: OP opq=50 主 CQE res=0");
+    t73_cqe_is(cq, (mct + 1u) & 15u, -T74_ECANCELED, 0x5303ull,
+               "T74 G: OP 取消 CQE -ECANCELED");
+    ct = t19_cq_drain(cq);
+    (void)t73_enter0(c, ring);
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+         "T74 G: OP 后 enter0 无 CQE");
+
+    s = t74_wid_spec(2, T74_P_PID, 0ull, (uint32)T_WEXITED, 0x5304ull);
+    t73_pend(c, ring, sq, cq, sqe, &s, 0, "T74 G: FD 单独取消目标挂起");
+    n = t73_can(c, ring, sq, cq, sqe, T74_CANCEL_FD, rfd, 0ull, 0u,
+                0x5396ull, &mr, &mct);
+    ck_u((unsigned long)n, 1UL, "T74 G: FD 单独不匹配 wid");
+    t73_ckr(mr, -T_ENOENT, "T74 G: FD 单独 -> -ENOENT");
+
+    /* G17 退出钩子不崩 */
+    t74_fork_init(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_clone1(c);
+    s = t74_wid_spec(2, T74_P_PID, 0ull, (uint32)T_WEXITED, 0x5401ull);
+    t73_pend(c, ring, sq, cq, sqe, &s, 0, "T74 G: 退出钩子目标挂起");
+    (void)arkrtos_linux_abi_on_task_exit(2);
+    fresh(c);
+#endif /* ARKRTOS_USE_LINUX_FORK == 1 */
+    fresh(c);
+}
+
+/* ================= H. 杂项 ================= */
+static void t74_misc(t_ctx *c)
+{
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    int ring;
+    t70_spec s;
+    uint32 ct;
+    int32 rfd;
+    int32 wfd;
+    int32 r;
+
+    fresh(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+
+    s = t74_rem(1u, 5u, 0x5901ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_ENOENT,
+            "T74 H: REMOVE_BUFFERS 缺组 -> -ENOENT");
+
+    /* mshot fd 关闭后扫描 -> -EBADF 清条目 */
+    fresh(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_pipe(c, &rfd, &wfd);
+    (void)wfd;
+    s = t74_prov(1u, 0ull, (unsigned long long)u_ptr(T74_BUF_BASE), 8u, 2u,
+                 0x5902ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T74 H: PROVIDE 1x8 bgid=2 -> 0");
+    s = t74_mshot_spec(rfd, 2u, 0x5903ull);
+    t73_pend(c, ring, sq, cq, sqe, &s, 0, "T74 H: 关闭 fd mshot 挂起");
+    ct = t19_cq_tail(cq);
+    (void)call(c, T_NR_CLOSE, (unsigned long)rfd, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_CLOSE, (unsigned long)wfd, 0UL, 0UL, 0UL);
+    r = t73_enter0(c, ring);
+    t73_ckr(r, 0, "T74 H: 关 fd enter0 返 0");
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+         "T74 H: 关 fd 出 1 条 CQE");
+    ck_u((unsigned long)(int32)t19_cqe_res(cq, ct & 15u),
+         (unsigned long)(-9), "T74 H: 关 fd CQE res=-EBADF");
+    ck_u((unsigned long)t73_cqe_flags(cq, ct & 15u), 0UL,
+         "T74 H: 关 fd CQE flags=0");
+    ct = t19_cq_drain(cq);
+    (void)t73_enter0(c, ring);
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+         "T74 H: 关 fd 后再扫无 CQE");
+    fresh(c);
+}
+
+/* T74C：覆盖率补测（T74 剩余异步 opcode 的头查找/扫描错误路径） */
+static void t74cov_head(t_ctx *c)
+{
+    uint32 saved_ms = g_ms;
+    int32  saved_tid = (int32)arkrtos_current_task_id;
+    int32  saved_restart = g_restart_rc;
+
+    /* A1. FUTEX_WAIT 链接头 + 非法 LINK_TIMEOUT（头查找 drop 分支） */
+    {
+        int ring;
+        unsigned long sq, cq, sqe;
+        uint32 ct;
+        t70_spec arr[2];
+        unsigned long long a3s[2];
+
+        fresh(c);
+        g_ms = 1000u;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        u_put32(T73_W0_OFF, 5u);
+        t74_ts(T74_TS2_OFF, 5, 0);
+        arr[0] = t73_wait_spec(T73_W0_OFF, 5ull, T73_FL_U32, 0x8101ull);
+        arr[0].flags = (uint8)T74_IO_LINK;
+        arr[1] = t74_lt_spec(T74_TS2_OFF, 0u, 0u, 0x8102ull);
+        arr[1].len = 0u;
+        a3s[0] = T73_FL_ALL;
+        a3s[1] = 0ull;
+        ct = t74_submit(c, ring, sq, cq, sqe, arr, a3s, 2u, 0u, 0u);
+        ck_ret(c, 2, "T74C A1: FUTEX_WAIT+LT 非法提交返 2");
+        t74_expect2(cq, ct, -T74_ECANCELED, 0x8101ull,
+                    -T_EINVAL, 0x8102ull, "T74C A1: 头取消+LT -EINVAL");
+    }
+
+    /* A2. FUTEX_WAIT 链接头 + 合法 LINK_TIMEOUT（被唤醒后 LT 取消） */
+    {
+        int ring;
+        unsigned long sq, cq, sqe;
+        uint32 ct;
+        int32 r;
+        t70_spec arr[2];
+        t70_spec wk;
+        unsigned long long a3s[2];
+
+        fresh(c);
+        g_ms = 1000u;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        u_put32(T73_W0_OFF, 5u);
+        t74_ts(T74_TS2_OFF, 5, 0);
+        arr[0] = t73_wait_spec(T73_W0_OFF, 5ull, T73_FL_U32, 0x8111ull);
+        arr[0].flags = (uint8)T74_IO_LINK;
+        arr[1] = t74_lt_spec(T74_TS2_OFF, 0u, 0u, 0x8112ull);
+        a3s[0] = T73_FL_ALL;
+        a3s[1] = 0ull;
+        ct = t74_submit(c, ring, sq, cq, sqe, arr, a3s, 2u, 0u, 0u);
+        ck_ret(c, 2, "T74C A2: FUTEX_WAIT+LT 合法提交返 2");
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+             "T74C A2: 两条均挂起不写 CQE");
+        wk = t73_wake_spec(T73_W0_OFF, 1ull, T73_FL_U32, 0x8113ull);
+        t73_ck1(c, ring, sq, cq, sqe, &wk, T73_FL_ALL, 1,
+                "T74C A2: WAKE 命中返 1");
+        ct = t19_cq_drain(cq);
+        r = t73_enter0(c, ring);
+        t73_ckr(r, 0, "T74C A2: enter0 返 0");
+        t74_expect2(cq, ct, 0, 0x8111ull, -T74_ECANCELED, 0x8112ull,
+                    "T74C A2: WAIT 完成 + LT 取消");
+    }
+
+    /* A3. READ_MULTISHOT 链接头 + 合法 LT（fd 失效 -> -EBADF，LT 取消） */
+    {
+        int ring;
+        unsigned long sq, cq, sqe;
+        uint32 ct;
+        int32 r;
+        int32 rfd, wfd;
+        t70_spec p;
+        t70_spec arr[2];
+
+        fresh(c);
+        g_ms = 1000u;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t74_pipe(c, &rfd, &wfd);
+        (void)wfd;
+        p = t74_prov(1u, 0ull, (unsigned long long)u_ptr(T74_BUF_BASE),
+                     8u, 2u, 0x8120ull);
+        t74_ck1(c, ring, sq, cq, sqe, &p, 0ull, 0,
+                "T74C A3: PROVIDE_BUFFERS 返 0");
+        t74_ts(T74_TS2_OFF, 5, 0);
+        arr[0] = t74_mshot_spec(rfd, 2u, 0x8121ull);
+        arr[0].flags = (uint8)(T74_BUF_SELECT | T74_IO_LINK);
+        arr[1] = t74_lt_spec(T74_TS2_OFF, 0u, 0u, 0x8122ull);
+        ct = t74_submit(c, ring, sq, cq, sqe, arr, 0, 2u, 0u, 0u);
+        ck_ret(c, 2, "T74C A3: MSHOT+LT 提交返 2");
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+             "T74C A3: MSHOT 挂起不写 CQE");
+        (void)call(c, T_NR_CLOSE, (unsigned long)rfd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T74C A3: close 读端返 0");
+        r = t73_enter0(c, ring);
+        t73_ckr(r, 0, "T74C A3: enter0 返 0");
+        t74_expect2(cq, ct, -T_EBADF, 0x8121ull,
+                    -T74_ECANCELED, 0x8122ull, "T74C A3: MSHOT -EBADF + LT 取消");
+    }
+
+    /* A4. MSHOT 挂起后 fd 号被非管道对象复用 -> -EBADFD */
+    {
+        int ring;
+        unsigned long sq, cq, sqe;
+        uint32 ct;
+        int32 r;
+        int32 rfd, wfd;
+        t70_spec p;
+
+        fresh(c);
+        g_ms = 1000u;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t74_pipe(c, &rfd, &wfd);
+        (void)wfd;
+        p = t74_prov(1u, 0ull, (unsigned long long)u_ptr(T74_BUF_BASE),
+                     8u, 2u, 0x8130ull);
+        t74_ck1(c, ring, sq, cq, sqe, &p, 0ull, 0,
+                "T74C A4: PROVIDE_BUFFERS 返 0");
+        p = t74_mshot_spec(rfd, 2u, 0x8131ull);
+        t73_pend(c, ring, sq, cq, sqe, &p, 0ull, "T74C A4: MSHOT 挂起");
+        ct = t19_cq_tail(cq);
+        (void)call(c, T_NR_CLOSE, (unsigned long)rfd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T74C A4: close 读端返 0");
+        u_put_str(T74_DATA_OFF, "m");
+        (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T74_DATA_OFF), 0UL, 0UL, 0UL);
+        ck_ret(c, rfd, "T74C A4: memfd 复用读端 fd 号");
+        r = t73_enter0(c, ring);
+        t73_ckr(r, 0, "T74C A4: enter0 返 0");
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+             "T74C A4: 写出 1 条 CQE");
+        t73_cqe_is(cq, ct & 15u, -T74_EBADFD, 0x8131ull,
+                   "T74C A4: 非管道 fd -> -EBADFD");
+    }
+
+    /* A5. TIMEOUT 到期遇 CQ 满 -> 只计 overflow 并清条目 */
+    {
+        int ring;
+        unsigned long sq, cq, sqe;
+        uint32 ct, i;
+        int32 r;
+        t70_spec p;
+
+        fresh(c);
+        g_ms = 1000u;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t74_ts(T67_TS_OFF, 5, 0);
+        p = t74_tmo_spec(T67_TS_OFF, 0u, 0u, 0x8140ull);
+        t73_pend(c, ring, sq, cq, sqe, &p, 0ull, "T74C A5: TIMEOUT 挂起");
+        ct = t19_cq_tail(cq);
+        for(i = 0u; i < 16u; i++)
+        {
+            p = t70_def(T74_OP_NOP, 0, 0x8141ull + (unsigned long long)i);
+            (void)t73_raw(c, ring, sq, sqe, &p, 0ull);
+        }
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 16u),
+             "T74C A5: 16 条 NOP 填满 CQ");
+        ck_u((unsigned long)t19_cq_ovf(cq), 0UL, "T74C A5: 填满未溢出");
+        g_ms = 10000u;
+        r = t73_enter0(c, ring);
+        t73_ckr(r, 0, "T74C A5: 到期 enter0 返 0");
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 16u),
+             "T74C A5: CQ 满 tail 不变");
+        ck_u((unsigned long)t19_cq_ovf(cq), 1UL, "T74C A5: overflow=1");
+        ct = t19_cq_drain(cq);
+        r = t73_enter0(c, ring);
+        t73_ckr(r, 0, "T74C A5: 清条目后再 enter0 返 0");
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+             "T74C A5: 条目已清不再写 CQE");
+        ck_u((unsigned long)t19_cq_ovf(cq), 1UL, "T74C A5: overflow 不再增加");
+    }
+
+#if defined(ARKRTOS_HOST_NO_PORT_RESTART)
+    /* A6. GETEVENTS 等待片按 LINK_TIMEOUT 收紧（50ms < 100ms 片） */
+    {
+        int ring;
+        unsigned long sq, cq, sqe;
+        uint32 ct;
+        t70_spec arr[2];
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        g_ms = 60000u;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t74_ts(T67_TS_OFF, 10, 0);
+        t74_ts(T74_TS2_OFF, 0, 50000000);
+        arr[0] = t74_tmo_spec(T67_TS_OFF, 0u, (uint8)T74_IO_LINK, 0x8151ull);
+        arr[1] = t74_lt_spec(T74_TS2_OFF, 0u, 0u, 0x8152ull);
+        ct = t74_submit(c, ring, sq, cq, sqe, arr, 0, 2u, 1u, T74_GETEVENTS);
+        ck_pending(c, "T74C A6: GETEVENTS 挂起");
+        ck_u((unsigned long)g_block_calls, 1UL, "T74C A6: 睡一次时间片");
+        ck_u((unsigned long)g_block_ms, 50UL,
+             "T74C A6: 时间片被 LT 收紧到 50ms");
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+             "T74C A6: 等待中不写 CQE");
+        g_ms = 60050u;
+        (void)call6x(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 0UL, 1UL,
+                     (unsigned long)T74_GETEVENTS, 0UL, 0UL);
+        ck_ret(c, 2, "T74C A6: 重放到期返已提交 2");
+        t74_expect2(cq, ct, -T74_ETIME, 0x8152ull,
+                    -T74_ECANCELED, 0x8151ull, "T74C A6: LT 超时 + 头取消");
+    }
+#endif
+
+    g_restart_rc = saved_restart;
+    arkrtos_current_task_id = saved_tid;
+    g_ms = saved_ms;
+    fresh(c);
+}
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+static void t74cov_select(t_ctx *c)
+{
+    uint32 saved_ms = g_ms;
+    int32  saved_tid = (int32)arkrtos_current_task_id;
+    int32  saved_restart = g_restart_rc;
+
+    /* S1. POLL_ADD 链接头 + 非法 LT（头查找 drop 分支） */
+    {
+        int ring;
+        unsigned long sq, cq, sqe;
+        uint32 ct;
+        int32 rfd, wfd;
+        t70_spec arr[2];
+
+        fresh(c);
+        g_ms = 1000u;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t74_pipe(c, &rfd, &wfd);
+        (void)wfd;
+        t74_ts(T74_TS2_OFF, 5, 0);
+        arr[0] = t70_def(T52_OP_POLL_ADD, rfd, 0x8201ull);
+        arr[0].f28 = 1u;
+        arr[0].flags = (uint8)T74_IO_LINK;
+        arr[1] = t74_lt_spec(T74_TS2_OFF, 0u, 0u, 0x8202ull);
+        arr[1].len = 0u;
+        ct = t74_submit(c, ring, sq, cq, sqe, arr, 0, 2u, 0u, 0u);
+        ck_ret(c, 2, "T74C S1: POLL_ADD+LT 非法提交返 2");
+        t74_expect2(cq, ct, -T74_ECANCELED, 0x8201ull,
+                    -T_EINVAL, 0x8202ull, "T74C S1: 头取消+LT -EINVAL");
+    }
+
+    /* S2. POLL_ADD 链接头 + 合法 LT（就绪后 LT 取消） */
+    {
+        int ring;
+        unsigned long sq, cq, sqe;
+        uint32 ct;
+        int32 r;
+        int32 rfd, wfd;
+        t70_spec arr[2];
+
+        fresh(c);
+        g_ms = 1000u;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t74_pipe(c, &rfd, &wfd);
+        t74_ts(T74_TS2_OFF, 5, 0);
+        arr[0] = t70_def(T52_OP_POLL_ADD, rfd, 0x8211ull);
+        arr[0].f28 = 1u;
+        arr[0].flags = (uint8)T74_IO_LINK;
+        arr[1] = t74_lt_spec(T74_TS2_OFF, 0u, 0u, 0x8212ull);
+        ct = t74_submit(c, ring, sq, cq, sqe, arr, 0, 2u, 0u, 0u);
+        ck_ret(c, 2, "T74C S2: POLL_ADD+LT 合法提交返 2");
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+             "T74C S2: 两条均挂起不写 CQE");
+        t74_wr(c, wfd, "A", 1u);
+        r = t73_enter0(c, ring);
+        t73_ckr(r, 0, "T74C S2: enter0 返 0");
+        t74_expect2(cq, ct, 1, 0x8211ull, -T74_ECANCELED, 0x8212ull,
+                    "T74C S2: POLL 就绪 + LT 取消");
+    }
+
+    /* S3. EPOLL_WAIT 链接头 + 非法 LT（头查找 drop 分支） */
+    {
+        int ring;
+        unsigned long sq, cq, sqe;
+        uint32 ct;
+        int32 ep, efd;
+        t70_spec arr[2];
+
+        fresh(c);
+        g_ms = 1000u;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        ep = t37_ep_create(c);
+        efd = t37_ev_create(c);
+        t72_ep_add(c, ep, efd, T72_EPOLLIN, 0xE51ull);
+        t74_ts(T74_TS2_OFF, 5, 0);
+        arr[0] = t70_def(T72_OP_EPOLL_WAIT, ep, 0x8221ull);
+        arr[0].addr = (unsigned long long)u_ptr(T72_EPBUF_OFF);
+        arr[0].len = 4u;
+        arr[0].flags = (uint8)T74_IO_LINK;
+        arr[1] = t74_lt_spec(T74_TS2_OFF, 0u, 0u, 0x8222ull);
+        arr[1].len = 0u;
+        ct = t74_submit(c, ring, sq, cq, sqe, arr, 0, 2u, 0u, 0u);
+        ck_ret(c, 2, "T74C S3: EPOLL_WAIT+LT 非法提交返 2");
+        t74_expect2(cq, ct, -T74_ECANCELED, 0x8221ull,
+                    -T_EINVAL, 0x8222ull, "T74C S3: 头取消+LT -EINVAL");
+    }
+
+    /* S4. EPOLL_WAIT 链接头 + 合法 LT（就绪后 LT 取消） */
+    {
+        int ring;
+        unsigned long sq, cq, sqe;
+        uint32 ct;
+        int32 r;
+        int32 ep, efd;
+        t70_spec arr[2];
+
+        fresh(c);
+        g_ms = 1000u;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        ep = t37_ep_create(c);
+        efd = t37_ev_create(c);
+        t72_ep_add(c, ep, efd, T72_EPOLLIN, 0xE52ull);
+        t74_ts(T74_TS2_OFF, 5, 0);
+        arr[0] = t70_def(T72_OP_EPOLL_WAIT, ep, 0x8231ull);
+        arr[0].addr = (unsigned long long)u_ptr(T72_EPBUF_OFF);
+        arr[0].len = 4u;
+        arr[0].flags = (uint8)T74_IO_LINK;
+        arr[1] = t74_lt_spec(T74_TS2_OFF, 0u, 0u, 0x8232ull);
+        ct = t74_submit(c, ring, sq, cq, sqe, arr, 0, 2u, 0u, 0u);
+        ck_ret(c, 2, "T74C S4: EPOLL_WAIT+LT 合法提交返 2");
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+             "T74C S4: 两条均挂起不写 CQE");
+        t37_ev_write(c, efd);
+        r = t73_enter0(c, ring);
+        t73_ckr(r, 0, "T74C S4: enter0 返 0");
+        t74_expect2(cq, ct, 1, 0x8231ull, -T74_ECANCELED, 0x8232ull,
+                    "T74C S4: EPOLL_WAIT 就绪 + LT 取消");
+    }
+
+    /* S5. POLL_ADD 挂起后 fd 关闭 -> POLLNVAL 路径 */
+    {
+        int ring;
+        unsigned long sq, cq, sqe;
+        uint32 ct;
+        int32 r;
+        int32 rfd, wfd;
+        t70_spec h;
+
+        fresh(c);
+        g_ms = 1000u;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t74_pipe(c, &rfd, &wfd);
+        (void)wfd;
+        h = t70_def(T52_OP_POLL_ADD, rfd, 0x8241ull);
+        h.f28 = 1u;
+        t73_pend(c, ring, sq, cq, sqe, &h, 0ull, "T74C S5: POLL_ADD 挂起");
+        ct = t19_cq_tail(cq);
+        (void)call(c, T_NR_CLOSE, (unsigned long)rfd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T74C S5: close 读端返 0");
+        r = t73_enter0(c, ring);
+        t73_ckr(r, 0, "T74C S5: enter0 返 0");
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+             "T74C S5: 写出 1 条 CQE");
+        t73_cqe_is(cq, ct & 15u, 0x20, 0x8241ull,
+                   "T74C S5: POLLNVAL CQE res=0x20");
+        ct = t19_cq_drain(cq);
+        r = t73_enter0(c, ring);
+        t73_ckr(r, 0, "T74C S5: 清条目后再 enter0 返 0");
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+             "T74C S5: 条目已清不再写 CQE");
+    }
+
+    /* S6. POLL_ADD 就绪遇 CQ 满 -> 只计 overflow 并清条目 */
+    {
+        int ring;
+        unsigned long sq, cq, sqe;
+        uint32 ct, i;
+        int32 r;
+        int32 rfd, wfd;
+        t70_spec h;
+
+        fresh(c);
+        g_ms = 1000u;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t74_pipe(c, &rfd, &wfd);
+        h = t70_def(T52_OP_POLL_ADD, rfd, 0x8251ull);
+        h.f28 = 1u;
+        t73_pend(c, ring, sq, cq, sqe, &h, 0ull, "T74C S6: POLL_ADD 挂起");
+        ct = t19_cq_tail(cq);
+        for(i = 0u; i < 16u; i++)
+        {
+            h = t70_def(T74_OP_NOP, 0, 0x8252ull + (unsigned long long)i);
+            (void)t73_raw(c, ring, sq, sqe, &h, 0ull);
+        }
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 16u),
+             "T74C S6: 16 条 NOP 填满 CQ");
+        ck_u((unsigned long)t19_cq_ovf(cq), 0UL, "T74C S6: 填满未溢出");
+        t74_wr(c, wfd, "A", 1u);
+        r = t73_enter0(c, ring);
+        t73_ckr(r, 0, "T74C S6: 就绪 enter0 返 0");
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 16u),
+             "T74C S6: CQ 满 tail 不变");
+        ck_u((unsigned long)t19_cq_ovf(cq), 1UL, "T74C S6: overflow=1");
+        ct = t19_cq_drain(cq);
+        r = t73_enter0(c, ring);
+        t73_ckr(r, 0, "T74C S6: 清条目后再 enter0 返 0");
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+             "T74C S6: 条目已清不再写 CQE");
+        ck_u((unsigned long)t19_cq_ovf(cq), 1UL, "T74C S6: overflow 不再增加");
+    }
+
+#if defined(ARKRTOS_HOST_NO_PORT_RESTART)
+    /* S7. GETEVENTS 重放时 epw_scan 写出 CQE 并写回 CQ tail */
+    {
+        int ring;
+        unsigned long sq, cq, sqe;
+        uint32 ct;
+        int32 ep, efd;
+        t70_spec h;
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        g_ms = 60000u;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        ep = t37_ep_create(c);
+        efd = t37_ev_create(c);
+        t72_ep_add(c, ep, efd, T72_EPOLLIN, 0xE53ull);
+        h = t70_def(T72_OP_EPOLL_WAIT, ep, 0x8261ull);
+        h.addr = (unsigned long long)u_ptr(T72_EPBUF_OFF);
+        h.len = 4u;
+        t73_pend(c, ring, sq, cq, sqe, &h, 0ull, "T74C S7: EPOLL_WAIT 挂起");
+        ct = t19_cq_tail(cq);
+        (void)call6x(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 0UL, 1UL,
+                     (unsigned long)T74_GETEVENTS, 0UL, 0UL);
+        ck_pending(c, "T74C S7: GETEVENTS 挂起");
+        ck_u((unsigned long)g_block_calls, 1UL, "T74C S7: 睡一次时间片");
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+             "T74C S7: 等待中不写 CQE");
+        arkrtos_current_task_id = 8;
+        t37_ev_write(c, efd);
+        arkrtos_current_task_id = 7;
+        (void)call6x(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 0UL, 1UL,
+                     (unsigned long)T74_GETEVENTS, 0UL, 0UL);
+        ck_ret(c, 0, "T74C S7: 重放 epw 扫描 -> enter 返 0");
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+             "T74C S7: 重放写出 EPOLL_WAIT CQE");
+        t73_cqe_is(cq, ct & 15u, 1, 0x8261ull,
+                   "T74C S7: EPOLL_WAIT CQE res=1");
+    }
+#endif
+
+    g_restart_rc = saved_restart;
+    arkrtos_current_task_id = saved_tid;
+    g_ms = saved_ms;
+    fresh(c);
+}
+#endif
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+static void t74cov_fork(t_ctx *c)
+{
+    uint32 saved_ms = g_ms;
+    int32  saved_tid = (int32)arkrtos_current_task_id;
+    int32  saved_restart = g_restart_rc;
+
+    /* F1. WAITID 链接头 + 非法 LT（头查找 drop 分支） */
+    {
+        int ring;
+        unsigned long sq, cq, sqe;
+        uint32 ct;
+        t70_spec arr[2];
+
+        t74_fork_init(c);
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t74_clone1(c);
+        t74_ts(T74_TS2_OFF, 5, 0);
+        arr[0] = t74_wid_spec(2, T74_P_PID, 0ull, (uint32)T_WEXITED, 0x8301ull);
+        arr[0].flags = (uint8)T74_IO_LINK;
+        arr[1] = t74_lt_spec(T74_TS2_OFF, 0u, 0u, 0x8302ull);
+        arr[1].len = 0u;
+        ct = t74_submit(c, ring, sq, cq, sqe, arr, 0, 2u, 0u, 0u);
+        ck_ret(c, 2, "T74C F1: WAITID+LT 非法提交返 2");
+        t74_expect2(cq, ct, -T74_ECANCELED, 0x8301ull,
+                    -T_EINVAL, 0x8302ull, "T74C F1: 头取消+LT -EINVAL");
+    }
+
+    /* F2. WAITID 链接头 + 合法 LT（子退出后 LT 取消） */
+    {
+        int ring;
+        unsigned long sq, cq, sqe;
+        uint32 ct;
+        int32 r;
+        t70_spec arr[2];
+
+        t74_fork_init(c);
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t74_clone1(c);
+        t74_ts(T74_TS2_OFF, 5, 0);
+        arr[0] = t74_wid_spec(2, T74_P_PID, 0ull, (uint32)T_WEXITED, 0x8311ull);
+        arr[0].flags = (uint8)T74_IO_LINK;
+        arr[1] = t74_lt_spec(T74_TS2_OFF, 0u, 0u, 0x8312ull);
+        ct = t74_submit(c, ring, sq, cq, sqe, arr, 0, 2u, 0u, 0u);
+        ck_ret(c, 2, "T74C F2: WAITID+LT 合法提交返 2");
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+             "T74C F2: 两条均挂起不写 CQE");
+        t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 9, 1u, 0u);
+        r = t73_enter0(c, ring);
+        t73_ckr(r, 0, "T74C F2: enter0 返 0");
+        t74_expect2(cq, ct, 0, 0x8311ull, -T74_ECANCELED, 0x8312ull,
+                    "T74C F2: WAITID 完成 + LT 取消");
+    }
+
+    /* F3. WNOHANG 写 siginfo 失败 -> -EFAULT（wid_zero 失败分支） */
+    {
+        int ring;
+        unsigned long sq, cq, sqe;
+        t70_spec s;
+
+        t74_fork_init(c);
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t74_clone1(c);
+        s = t74_wid_spec(2, T74_P_PID, 1ull,
+                         (uint32)(T_WEXITED | T_WNOHANG), 0x8321ull);
+        t74_ck1(c, ring, sq, cq, sqe, &s, 0ull, -T_EFAULT,
+                "T74C F3: WNOHANG infop 越界 -> -EFAULT");
+    }
+
+    /* F5. wid_scan 写 siginfo 失败 -> CQE -EFAULT 并清条目 */
+    {
+        int ring;
+        unsigned long sq, cq, sqe;
+        uint32 ct;
+        int32 r;
+        t70_spec s;
+
+        t74_fork_init(c);
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t74_clone1(c);
+        s = t74_wid_spec(2, T74_P_PID, 1ull, (uint32)T_WEXITED, 0x8341ull);
+        t73_pend(c, ring, sq, cq, sqe, &s, 0ull, "T74C F5: WAITID 挂起");
+        ct = t19_cq_tail(cq);
+        t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 9, 1u, 0u);
+        r = t73_enter0(c, ring);
+        t73_ckr(r, 0, "T74C F5: enter0 返 0");
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+             "T74C F5: 写出 1 条 CQE");
+        t73_cqe_is(cq, ct & 15u, -T_EFAULT, 0x8341ull,
+                   "T74C F5: 写 siginfo 失败 CQE -EFAULT");
+    }
+
+    /* F6. 挂起的 WAITID 子槽代次失配 -> 同步探测查无子进程 -> CQE -ECHILD */
+    {
+        int ring;
+        unsigned long sq, cq, sqe;
+        uint32 ct;
+        int32 r;
+        t70_spec s;
+
+        t74_fork_init(c);
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t74_clone1(c);
+        s = t74_wid_spec(2, T74_P_PID, 0ull, (uint32)T_WEXITED, 0x8351ull);
+        t73_pend(c, ring, sq, cq, sqe, &s, 0ull, "T74C F6: WAITID 挂起");
+        ct = t19_cq_tail(cq);
+        arkrtos_task_table[1].generation = 1u;
+        r = t73_enter0(c, ring);
+        t73_ckr(r, 0, "T74C F6: enter0 返 0");
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+             "T74C F6: 写出 1 条 CQE");
+        t73_cqe_is(cq, ct & 15u, -T_ECHILD, 0x8351ull,
+                   "T74C F6: 代次失配 CQE -ECHILD");
+    }
+
+    g_restart_rc = saved_restart;
+    arkrtos_current_task_id = saved_tid;
+    g_ms = saved_ms;
+    fresh(c);
+}
+#endif
+
+static void t_t74(t_ctx *c)
+{
+    t74_probe(c);
+    t74_flags(c);
+    t74_pbuf(c);
+    t74_mshot(c);
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    t74_recv(c);
+#endif
+    t74_linkto(c);
+    t74_waitid(c);
+    t74_misc(c);
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    t74cov_fork(c);
+#endif
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    t74cov_select(c);
+#endif
+    t74cov_head(c);
 }
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
@@ -56349,6 +58751,7 @@ int main(void)
     t_t71cov(&c);
     t_t72(&c);
     t_t73(&c);
+    t_t74(&c);
 #if (ARKRTOS_USE_PAGING_DEMAND == 1)
     t_mapfixed(&c);
 #endif
