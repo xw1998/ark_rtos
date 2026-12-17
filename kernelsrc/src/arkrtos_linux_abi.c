@@ -2667,6 +2667,9 @@ static lx_xattr_t s_xattr[LX_XATTR_MAX];
 #define LX_URING_OP_READV_FIXED     (60u)   /* T71：注册缓冲 iovec 读（八档全编入） */
 #define LX_URING_OP_WRITEV_FIXED    (61u)   /* T71：注册缓冲 iovec 写（八档全编入） */
 #define LX_URING_OP_PIPE            (62u)   /* T71：建管道（八档全编入） */
+#define LX_URING_OP_EPOLL_WAIT      (59u)   /* T72：异步 epoll_wait（仅 SELECT 档编入） */
+#define LX_URING_EPW_MAX            (16u)   /* T72：每环 pending epoll_wait 表定长（边界 2） */
+#define LX_EP_MAX_EVENTS            (178956970u) /* T72：EP_MAX_EVENTS = INT_MAX/12（WSL 6.18 实测上界） */
 #define LX_URING_CANCEL_MASK        (0x3Fu) /* T68：合法 cancel_flags 掩码 */
 #define LX_URING_XCQE_MAX           (32u)   /* T68：每环多条追加取消 CQE 上限（16+16） */
 
@@ -2699,6 +2702,19 @@ typedef struct
     uint32 events;      /* poll 掩码（低 16 位） */
     lx_u64 user_data;
 } lx_uring_poll_t;
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+/* T72：pending EPOLL_WAIT 条目（仅 SELECT 档编入）。只记 epoll fd 号，不持文件引用
+ * （同 T66 poll 边界）。非 SELECT 档不编入，保持镜像布局不与 SELECT 档联动。 */
+typedef struct
+{
+    uint8  used;
+    int32  epfd;
+    unsigned long uev;      /* 用户事件数组地址 */
+    int32  maxev;
+    lx_u64 user_data;
+} lx_uring_epw_t;
+#endif /* ARKRTOS_USE_LINUX_SELECT == 1 */
 
 typedef struct
 {
@@ -2738,6 +2754,9 @@ typedef struct
     uint32 cq_extra_flags;  /* T66：追加 CQE 的 flags（F_NOTIF 或 0） */
     lx_uring_poll_t poll[LX_URING_POLL_MAX];    /* T66：pending poll 表 */
     lx_uring_timeout_t tmo[LX_URING_TIMEOUT_MAX]; /* T67：pending timeout 表 */
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    lx_uring_epw_t epw[LX_URING_EPW_MAX];       /* T72：pending EPOLL_WAIT 表（仅 SELECT） */
+#endif
     lx_uring_xcqe_t xcqe[LX_URING_XCQE_MAX];    /* T68：多条追加取消 CQE */
     uint8  xcqe_n;          /* T68：本次 xcqe[] 有效条数 */
     uint8  msg_post_n;      /* T70：本次 SQE 要向目标环投递的 CQE 条数（0 或 1） */
@@ -25104,6 +25123,57 @@ static int32 lx_epoll_ctl(void *p_ctx)
     return lx_ep_apply(oi, op, fd, ev, data);
 }
 
+/* T72：从 epoll_wait_core 抽出的核心事件写出循环（syscall epoll_wait 与
+ * io_uring EPOLL_WAIT 共用）。按 watch 顺序写 min(就绪,maxev) 条并推进
+ * ONESHOT/ET，返回写出条数（>=0），写用户数组失败返回负 errno。 */
+static int32 lx_ep_send_events(int32 oi, unsigned long uev, int32 maxev)
+{
+    int32 i;
+    int32 count = 0;
+    int32 rc;
+
+    for(i = 0; i < (int32)s_ep[oi].n && count < maxev; i++)
+    {
+        uint32 out;
+
+        if(s_ep[oi].item[i].used == 0u)
+        {
+            continue;
+        }
+        /* T37：ET 的可报位为空且看到空就绪时把 et_last 清 0，下一次就绪
+         * 重新成为新边沿（disarmed 的项不推进状态）。 */
+        if((s_ep[oi].item[i].disarmed == 0u) &&
+           ((s_ep[oi].item[i].events & (uint32)LX_EPOLLET) != 0u) &&
+           (lx_ep_raw_out(&s_ep[oi].item[i]) == 0u))
+        {
+            s_ep[oi].item[i].et_last = 0u;
+        }
+        out = lx_ep_calc_out(&s_ep[oi].item[i]);
+        if(out == 0u)
+        {
+            continue;
+        }
+        rc = lx_ep_event_write(uev + (unsigned long)(count * 12), out,
+                               s_ep[oi].item[i].data);
+        if(rc != 0)
+        {
+            return rc;
+        }
+        /* T37：只有成功写进用户数组后才推进 ONESHOT/ET 状态（maxev 截断
+         * 没轮到的、copy_to_user 失败的都不推进）。 */
+        if((s_ep[oi].item[i].events & (uint32)LX_EPOLLONESHOT) != 0u)
+        {
+            s_ep[oi].item[i].disarmed = 1u;
+        }
+        if((s_ep[oi].item[i].events & (uint32)LX_EPOLLET) != 0u)
+        {
+            s_ep[oi].item[i].et_last = out;
+        }
+        count++;
+    }
+    return count;
+}
+
 /* epoll_pwait / epoll_pwait2 的共用实体。layout 决定超时是 int32 毫秒
  * （pwait）还是 timespec（pwait2）。ET 按水平触发实现：不会漏，可能多报。
  * T32：sigmask/ARG5 sigsetsize 在 do_epoll_wait 之前处理（先于 epfd 检查，
@@ -25120,7 +25190,6 @@ static int32 lx_epoll_wait_core(void *p_ctx, uint8 layout, uint8 use_ts)
     int32  idx;
     int32  me = (int32)arkrtos_current_task_id;
     int32  oi;
-    int32  i;
     int32  count = 0;
     int32  rc;
     uint32 timeout = 0u;
@@ -25200,48 +25269,14 @@ static int32 lx_epoll_wait_core(void *p_ctx, uint8 layout, uint8 use_ts)
         infinite = 0u;
     }
 
-    for(i = 0; i < (int32)s_ep[oi].n && count < maxev; i++)
+    count = lx_ep_send_events(oi, uev, maxev);
+    if(count < 0)
     {
-        uint32 out;
-
-        if(s_ep[oi].item[i].used == 0u)
+        if(ss_on != 0u)
         {
-            continue;
+            lx_ss_restore(me);
         }
-        /* T37：ET 的可报位为空且看到空就绪时把 et_last 清 0，下一次就绪
-         * 重新成为新边沿（disarmed 的项不推进状态）。 */
-        if((s_ep[oi].item[i].disarmed == 0u) &&
-           ((s_ep[oi].item[i].events & (uint32)LX_EPOLLET) != 0u) &&
-           (lx_ep_raw_out(&s_ep[oi].item[i]) == 0u))
-        {
-            s_ep[oi].item[i].et_last = 0u;
-        }
-        out = lx_ep_calc_out(&s_ep[oi].item[i]);
-        if(out == 0u)
-        {
-            continue;
-        }
-        rc = lx_ep_event_write(uev + (unsigned long)(count * 12), out,
-                               s_ep[oi].item[i].data);
-        if(rc != 0)
-        {
-            if(ss_on != 0u)
-            {
-                lx_ss_restore(me);
-            }
-            return rc;
-        }
-        /* T37：只有成功写进用户数组后才推进 ONESHOT/ET 状态（maxev 截断
-         * 没轮到的、copy_to_user 失败的都不推进）。 */
-        if((s_ep[oi].item[i].events & (uint32)LX_EPOLLONESHOT) != 0u)
-        {
-            s_ep[oi].item[i].disarmed = 1u;
-        }
-        if((s_ep[oi].item[i].events & (uint32)LX_EPOLLET) != 0u)
-        {
-            s_ep[oi].item[i].et_last = out;
-        }
-        count++;
+        return count;
     }
     if(count > 0)
     {
@@ -26632,6 +26667,16 @@ static void lx_uring_clear_tables(int32 oi)
         s_uring[oi].tmo[i].interval_ms = 0u;
         s_uring[oi].tmo[i].user_data = 0ull;
     }
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    for(i = 0u; i < LX_URING_EPW_MAX; i++)
+    {
+        s_uring[oi].epw[i].used = 0u;
+        s_uring[oi].epw[i].epfd = -1;
+        s_uring[oi].epw[i].uev = 0ul;
+        s_uring[oi].epw[i].maxev = 0;
+        s_uring[oi].epw[i].user_data = 0ull;
+    }
+#endif
     for(i = 0u; i < LX_URING_FIXED_BUFS_MAX; i++)
     {
         s_uring[oi].bv[i].base = 0ul;
@@ -27118,7 +27163,7 @@ static int32 lx_xattr_get_size0(const char *path, const char *name)
     return (int32)p_a->vlen;
 }
 
-/* probe：已实现的 opcode 位（T71 起八档加 60/61/62：都无 39 位、仅 SELECT 42 位、仅 SOCKET 50 位、SELECT+SOCKET 53 位；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1，无 SELECT 档 epoll/poll 不编，29/6/7 位为 0）。 */
+/* probe：已实现的 opcode 位（T72 起：都无 39 位、仅 SELECT 43 位、仅 SOCKET 50 位、SELECT+SOCKET 54 位；T72 加 SELECT 档 59 EPOLL_WAIT；SOCKET 档 9/10/13/16/26/27/45/47/48/56/57 位为 1，无 SELECT 档 epoll/poll 不编，29/6/7 位为 0）。 */
 static uint8 lx_uring_op_supported(uint32 op)
 {
     switch(op)
@@ -27143,6 +27188,7 @@ static uint8 lx_uring_op_supported(uint32 op)
     case LX_URING_OP_EPOLL_CTL:     /* T60：epoll_ctl（依赖 SELECT 档 epoll 对象） */
     case LX_URING_OP_POLL_ADD:      /* T66：poll 异步等待登记（依赖 SELECT 档就绪判定） */
     case LX_URING_OP_POLL_REMOVE:   /* T66：poll 取消/更新（依赖 SELECT 档就绪判定） */
+    case LX_URING_OP_EPOLL_WAIT:    /* T72：异步 epoll_wait（依赖 SELECT 档 epoll 对象） */
 #endif
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     case LX_URING_OP_SENDMSG:       /* T63：sendmsg(2) 受限实现（SOCKET 档） */
@@ -27351,7 +27397,8 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
             (opcode != LX_URING_OP_URING_CMD) &&
             (opcode != LX_URING_OP_READV_FIXED) &&
             (opcode != LX_URING_OP_WRITEV_FIXED) &&
-            (opcode != LX_URING_OP_PIPE)))
+            (opcode != LX_URING_OP_PIPE) &&
+            (opcode != LX_URING_OP_EPOLL_WAIT)))
         {
             return -LX_EINVAL;      /* unknown SQE flag */
         }
@@ -29521,6 +29568,84 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
         }
         return 0;
     }
+    /* T72：io_uring EPOLL_WAIT(59) —— 异步 epoll_wait（仅 SELECT 档编入）。
+     * 字段：fd@4=epoll fd（FIXED_FILE 走固定槽），addr@16=用户事件数组，
+     * len@24=maxevents（按 int32 解释）。判序对齐 WSL 6.18：prep（off/rw_flags/
+     * buf_index/splice_fd_in/ioprio/personality 非 0 → -EINVAL；addr3 忽略）
+     * → pick_file（-EBADF）→ 非 EPOLL 种类（-EINVAL）→ maxev 校验（<=0 或
+     * > LX_EP_MAX_EVENTS → -EINVAL）→ lx_ep_send_events（有就绪返回条数，
+     * 写失败 -EFAULT）；无就绪登记固定 16 槽 epw 表（满 -ENOMEM），返回
+     * EXEC_PENDING；addr 不做前置零指针拒绝（写时才 -EFAULT）。 */
+    case LX_URING_OP_EPOLL_WAIT:
+    {
+        uint32 pers = (uint32)sqe[42] | (((uint32)sqe[43]) << 8);
+        int32  maxev = (int32)len;
+        int32  epfd;
+        int32  rc;
+        uint32 slot = LX_URING_EPW_MAX;
+        uint32 j;
+
+        if((off != 0ull) || (f28 != 0u) || (bindex != 0u) || (sin != 0) ||
+           (ioprio != 0u) || (pers != 0u))
+        {
+            return -LX_EINVAL;
+        }
+        f = lx_uring_pick_file(oi, is_fixed, fd);
+        if(f == 0)
+        {
+            return -LX_EBADF;
+        }
+        if(f->kind != LX_FD_EPOLL)
+        {
+            return -LX_EINVAL;
+        }
+        if((f->pipe >= (uint8)LX_EP_MAX) || (s_ep[f->pipe].used == 0u))
+        {
+            return -LX_EBADF;
+        }
+        if((maxev <= 0) || (maxev > (int32)LX_EP_MAX_EVENTS))
+        {
+            return -LX_EINVAL;
+        }
+        /* T72：pending 表只记 fd 号；FIXED_FILE 时按 ofd 反查同对象 fd。 */
+        epfd = fd;
+        if(is_fixed != 0u)
+        {
+            epfd = -1;
+            for(j = 0u; j < (uint32)LX_MAX_FD; j++)
+            {
+                if((s_fd[j].used != 0u) && (s_fd[j].ofd == f->ofd) &&
+                   (s_fd[j].kind == LX_FD_EPOLL))
+                {
+                    epfd = (int32)(j + 3u);
+                    break;
+                }
+            }
+        }
+        rc = lx_ep_send_events((int32)f->pipe, (unsigned long)addr, maxev);
+        if(rc != 0)
+        {
+            return rc;
+        }
+        for(j = 0u; j < LX_URING_EPW_MAX; j++)
+        {
+            if(s_uring[oi].epw[j].used == 0u)
+            {
+                slot = j;
+                break;
+            }
+        }
+        if(slot >= LX_URING_EPW_MAX)
+        {
+            return -LX_ENOMEM;
+        }
+        s_uring[oi].epw[slot].used = 1u;
+        s_uring[oi].epw[slot].epfd = epfd;
+        s_uring[oi].epw[slot].uev = (unsigned long)addr;
+        s_uring[oi].epw[slot].maxev = maxev;
+        s_uring[oi].epw[slot].user_data = lx_uring_le64(sqe + 32u);
+        return LX_URING_EXEC_PENDING;
+    }
 #endif
     /* T67：io_uring TIMEOUT(11) —— 超时登记/立即到期。
      * 判序对齐 WSL 6.18：prep（len!=1、ioprio/personality/buf_index/file_index/addr3
@@ -29704,7 +29829,7 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
      * 失败 -EBADF 先于匹配）；匹配按打开文件描述号 ofd 比较（timeout 无文件
      * 永不匹配 FD）；ANY 忽略一切键匹配全部；ALL/ANY 回命中条数（0 回 0）、
      * 否则命中一条回 0、无命中 -ENOENT；每条命中追加 -ECANCELED CQE，扫描序
-     * poll 表先、timeout 表后。 */
+     * poll 表 → T72 epw 表 → timeout 表。 */
     case LX_URING_OP_ASYNC_CANCEL:
     {
         uint32 pers = (uint32)sqe[42] | (((uint32)sqe[43]) << 8);
@@ -29802,6 +29927,63 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
                 pp->fd = 0;
                 pp->events = 0u;
                 pp->user_data = 0ull;
+                if(all == 0u)
+                {
+                    break;
+                }
+            }
+        }
+        for(j = 0u; j < LX_URING_EPW_MAX; j++)
+        {
+            lx_uring_epw_t *ep = &s_uring[oi].epw[j];
+            uint8  m = 0u;
+            int32  pidx;
+
+            if(ep->used == 0u)
+            {
+                continue;
+            }
+            if((cf & (uint32)LX_URING_CANCEL_ANY) != 0u)
+            {
+                m = 1u;
+            }
+            else
+            {
+                m = 1u;
+                if((cf & (uint32)LX_URING_CANCEL_FD) != 0u)
+                {
+                    pidx = lx_fd_find(ep->epfd);
+                    if((pidx < 0) || (s_fd[pidx].ofd == 0u) ||
+                       (s_fd[pidx].ofd != tf->ofd))
+                    {
+                        m = 0u;
+                    }
+                }
+                if((m != 0u) && ((cf & (uint32)LX_URING_CANCEL_OP) != 0u) &&
+                   (opq != (uint8)LX_URING_OP_EPOLL_WAIT))
+                {
+                    m = 0u;
+                }
+                if((m != 0u) && (match_ud != 0u) && (ep->user_data != addr))
+                {
+                    m = 0u;
+                }
+            }
+            if(m != 0u)
+            {
+                if(s_uring[oi].xcqe_n < (uint8)LX_URING_XCQE_MAX)
+                {
+                    s_uring[oi].xcqe[s_uring[oi].xcqe_n].user_data = ep->user_data;
+                    s_uring[oi].xcqe[s_uring[oi].xcqe_n].res = -LX_ECANCELED;
+                    s_uring[oi].xcqe[s_uring[oi].xcqe_n].flags = 0u;
+                    s_uring[oi].xcqe_n++;
+                }
+                hit_n++;
+                ep->used = 0u;
+                ep->epfd = -1;
+                ep->uev = 0ul;
+                ep->maxev = 0;
+                ep->user_data = 0ull;
                 if(all == 0u)
                 {
                     break;
@@ -30033,6 +30215,76 @@ static uint32 lx_uring_poll_scan(int32 oi, uint32 cq_head, uint32 cq_tail)
             pp->events = 0u;
             pp->user_data = 0ull;
         }
+    }
+    return cq_tail;
+}
+
+/* T72：扫描 pending EPOLL_WAIT 表 —— 逐条查 lx_fd_find(epfd)（失效或非
+ * EPOLL 对象 → CQE res=-EBADF 并移除），再复用 lx_ep_send_events 写出事件：
+ * 有就绪（rc>0）或写失败（rc<0）都写一条 CQE res=rc 并移除条目；rc==0 保留
+ * 继续等待。CQ 满按既有 overflow 计数并移除（同 poll_scan 范式）。返回新的
+ * CQ tail，调用方负责写回 cq_va+4。 */
+static uint32 lx_uring_epw_scan(int32 oi, uint32 cq_head, uint32 cq_tail)
+{
+    uint32 i;
+    uint8  cqe[16u];
+
+    for(i = 0u; i < LX_URING_EPW_MAX; i++)
+    {
+        lx_uring_epw_t *ep = &s_uring[oi].epw[i];
+        int32 idx;
+        int32 rc;
+
+        if(ep->used == 0u)
+        {
+            continue;
+        }
+        idx = lx_fd_find(ep->epfd);
+        if((idx < 0) || (s_fd[idx].kind != LX_FD_EPOLL))
+        {
+            rc = -LX_EBADF;
+        }
+        else
+        {
+            int32 eoi = (int32)s_fd[idx].pipe;
+
+            if((eoi < 0) || (eoi >= (int32)LX_EP_MAX) || (s_ep[eoi].used == 0u))
+            {
+                rc = -LX_EBADF;
+            }
+            else
+            {
+                rc = lx_ep_send_events(eoi, ep->uev, ep->maxev);
+                if(rc == 0)
+                {
+                    continue;
+                }
+            }
+        }
+        if((cq_tail - cq_head) >= s_uring[oi].cq_entries)
+        {
+            uint32 ovf = 0u;
+
+            (void)lx_uring_get32(s_uring[oi].cq_va + 16u, &ovf);
+            (void)lx_uring_put32(s_uring[oi].cq_va + 16u, ovf + 1u);
+        }
+        else
+        {
+            lx_uring_le64_put(cqe, ep->user_data);
+            lx_uring_le32_put(cqe + 8u, (uint32)rc);
+            lx_uring_le32_put(cqe + 12u, 0u);
+            (void)arkrtos_copy_to_user(
+                    (void *)(unsigned long)(s_uring[oi].cq_va + 64u +
+                        ((cq_tail & s_uring[oi].cq_mask) * 16ul)),
+                    cqe, 16u);
+            cq_tail++;
+            lx_uring_notify(oi);
+        }
+        ep->used = 0u;
+        ep->epfd = -1;
+        ep->uev = 0ul;
+        ep->maxev = 0;
+        ep->user_data = 0ull;
     }
     return cq_tail;
 }
@@ -30605,6 +30857,8 @@ static int32 lx_uring_enter(void *p_ctx)
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
         /* T66：先扫描 pending poll 表 —— 已就绪的条目先出 CQE，再执行本批 SQE。 */
         cq_tail_local = lx_uring_poll_scan(oi, cq_head, cq_tail_local);
+        /* T72：再扫描 pending EPOLL_WAIT 表 —— 就绪/写失败写 CQE 并移除。 */
+        cq_tail_local = lx_uring_epw_scan(oi, cq_head, cq_tail_local);
 #endif
         /* T67：扫描 pending timeout 表 —— 到期条目写 CQE res=-ETIME。 */
         cq_tail_local = lx_uring_timeout_scan(oi, cq_head, cq_tail_local);
@@ -30820,6 +31074,16 @@ static int32 lx_uring_enter(void *p_ctx)
 
             rtail = lx_uring_poll_scan(oi, rhead, rtail);
             if(rtail != rtail0)
+            {
+                (void)lx_uring_put32(s_uring[oi].cq_va + 4u, rtail);
+            }
+        }
+        {
+            /* T72：GETEVENTS 重放时扫描 pending EPOLL_WAIT 表，就绪即写 CQE。 */
+            uint32 rtail2 = rtail;
+
+            rtail = lx_uring_epw_scan(oi, rhead, rtail);
+            if(rtail != rtail2)
             {
                 (void)lx_uring_put32(s_uring[oi].cq_va + 4u, rtail);
             }
