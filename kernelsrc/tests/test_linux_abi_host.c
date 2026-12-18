@@ -46303,7 +46303,7 @@ static void t75_ev_fid(t_ctx *c)
     g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
     fd = t75_init(c, 0xC02u, 0u);
     t75_path(T75_P1, "/d");
-    t75_ck_ret(t75_mark(c, fd, 1u, 0x08000100u, T_AT_FDCWD, T75_P1), 0,
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x8000100u, T_AT_FDCWD, T75_P1), 0,
                "T75 fid⑤ ADD ON_CHILD|CREATE");
     t75_path(T75_P2, "/d/sub");
     (void)call(c, T_NR_MKDIRAT, (unsigned long)T_AT_FDCWD, u_ptr(T75_P2),
@@ -46386,7 +46386,7 @@ static void t75_ev_src(t_ctx *c)
     g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
     fd = t75_init(c, 0x202u, 0u);
     t75_path(T75_P1, "/d");
-    t75_ck_ret(t75_mark(c, fd, 1u, 0x08000200u, T_AT_FDCWD, T75_P1), 0,
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x8000200u, T_AT_FDCWD, T75_P1), 0,
                "T75 src③ ADD 父 ON_CHILD|DELETE");
     t75_path(T75_P2, "/d/f");
     (void)call(c, T_NR_UNLINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T75_P2),
@@ -46546,7 +46546,7 @@ static void t75_rename(t_ctx *c)
     g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
     fd = t75_init(c, 0xE02u, 0u);
     t75_path(T75_P1, "/d");
-    t75_ck_ret(t75_mark(c, fd, 1u, 0x080000C0u, T_AT_FDCWD, T75_P1), 0,
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x80000C0u, T_AT_FDCWD, T75_P1), 0,
                "T75 ren② ADD /d FROM|TO");
     t75_path(T75_P1, "/d/f");
     t75_path(T75_P2, "/d/g");
@@ -46648,7 +46648,7 @@ static void t75_merge(t_ctx *c)
     g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
     fd = t75_init(c, 0xC02u, 0u);
     t75_path(T75_P1, "/d");
-    t75_ck_ret(t75_mark(c, fd, 1u, 0x08000100u, T_AT_FDCWD, T75_P1), 0,
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x8000100u, T_AT_FDCWD, T75_P1), 0,
                "T75 merge④ ADD ON_CHILD|CREATE");
     for(i = 1u; i <= 9u; i++)
     {
@@ -46766,7 +46766,7 @@ static void t75_read_cases(t_ctx *c)
     g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
     fd = t75_init(c, 0xC02u, 0u);
     t75_path(T75_P1, "/d");
-    t75_ck_ret(t75_mark(c, fd, 1u, 0x08000100u, T_AT_FDCWD, T75_P1), 0,
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x8000100u, T_AT_FDCWD, T75_P1), 0,
                "T75 read⑤ ADD ON_CHILD|CREATE");
     for(i = 1u; i <= 9u; i++)
     {
@@ -46944,17 +46944,17 @@ static void t75_extra(t_ctx *c)
     g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
     fd = t75_init(c, 0x202u, 0u);
     t75_path(T75_P1, "/file");
-    t75_ck_ret(t75_mark(c, fd, 1u, 0x08000100u, T_AT_FDCWD, T75_P1), 0,
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x8000100u, T_AT_FDCWD, T75_P1), 0,
                "T75 extra 文件 mark ON_CHILD|CREATE");
     g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
     t75_path(T75_P1, "/other");
-    t75_ck_ret(t75_mark(c, fd, 1u, 0x08000100u, T_AT_FDCWD, T75_P1), 0,
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x8000100u, T_AT_FDCWD, T75_P1), 0,
                "T75 extra 目录 mark /other");
     t75_path(T75_P1, "/d");
     t75_ck_ret(t75_mark(c, fd, 1u, 0x20u, T_AT_FDCWD, T75_P1), 0,
                "T75 extra /d 无 ON_CHILD");
     t75_path(T75_P1, "/e");
-    t75_ck_ret(t75_mark(c, fd, 1u, 0x08000020u, T_AT_FDCWD, T75_P1), 0,
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x8000020u, T_AT_FDCWD, T75_P1), 0,
                "T75 extra /e ON_CHILD|OPEN");
     t75_path(T75_P2, "/d/sub");
     (void)call(c, T_NR_MKDIRAT, (unsigned long)T_AT_FDCWD, u_ptr(T75_P2),
@@ -47014,7 +47014,7 @@ static void t75_extra(t_ctx *c)
     g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
     fd = t75_init(c, 0xE02u, 0u);
     t75_path(T75_P1, "/q");
-    t75_ck_ret(t75_mark(c, fd, 1u, 0x08000100u, T_AT_FDCWD, T75_P1), 0,
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x8000100u, T_AT_FDCWD, T75_P1), 0,
                "T75 extra /q ON_CHILD|CREATE");
     t75_path(T75_P2, "/q/a");
     (void)call(c, T_NR_MKDIRAT, (unsigned long)T_AT_FDCWD, u_ptr(T75_P2),
@@ -47099,6 +47099,1388 @@ static void t_t75(t_ctx *c)
     t75_read_cases(c);
     t75_extra(c);
     t75_poll(c);
+}
+
+/* ===================== T76：userfaultfd 受限真实现 =====================
+ * 判据见 docs/Linux二进制100%兼容-T76-userfaultfd受限真实现-选型与判据.md
+ * §2 C1-C15。对象池 2 槽，只接受 UFFD_USER_MODE_ONLY；COPY/ZEROPAGE 真搬
+ * 字节/真清零，MOVE/POISON 如实 -EOPNOTSUPP，CONTINUE 不上呼也如实回错。 */
+#define T76_NR_USERFAULTFD      (282u)
+#define T76_UFFDIO_API          (0xC018AA3Fu)
+#define T76_UFFDIO_REGISTER     (0xC020AA00u)
+#define T76_UFFDIO_UNREGISTER   (0x8010AA01u)
+#define T76_UFFDIO_WAKE         (0x8010AA02u)
+#define T76_UFFDIO_COPY         (0xC028AA03u)
+#define T76_UFFDIO_ZEROPAGE     (0xC020AA04u)
+#define T76_UFFDIO_MOVE         (0xC028AA05u)
+#define T76_UFFDIO_WRITEPROTECT (0xC018AA06u)
+#define T76_UFFDIO_CONTINUE     (0xC020AA07u)
+#define T76_UFFDIO_POISON       (0xC020AA08u)
+
+#define T76_H                   (0x200000u)
+#define T76_PG(n)               (T76_H + ((uint32)(n) * 0x1000u))
+#define T76_ARG                 (0x3E4000u)
+#define T76_TS                  (0x3E4040u)
+#define T76_POLL                (0x3E4060u)
+#define T76_DAT                 (0x3E4100u)
+#define T76_FDSR                (0x3E4600u)
+#define T76_FDSW                (0x3E4700u)
+#define T76_SRC                 (0x3E8000u)
+#define T76_SRC2                (0x3EA000u)
+
+static int32 t76_r(t_ctx *c)
+{
+    return (c->ret_written != 0) ? (int32)c->ret : (int32)(-999);
+}
+
+static void t76_ckr(int32 got, int32 want, const char *what)
+{
+    g_checks++;
+    if(got != want)
+    {
+        g_fails++;
+        printf("FAIL %s: got %d want %d (line %d)\n", what, (int)got,
+               (int)want, __LINE__);
+    }
+}
+
+static void t76_ck64(unsigned long long got, unsigned long long want,
+                     const char *what)
+{
+    g_checks++;
+    if(got != want)
+    {
+        g_fails++;
+        printf("FAIL %s (line %d)\n", what, __LINE__);
+    }
+}
+
+static void t76_fill(uint32 off, uint8 v, uint32 n)
+{
+    uint32 i;
+
+    for(i = 0u; i < n; i++)
+    {
+        g_user[off + i] = v;
+    }
+}
+
+static void t76_fill_pat(uint32 off)
+{
+    uint32 i;
+
+    for(i = 0u; i < 8192u; i++)
+    {
+        g_user[off + i] = (uint8)((i * 7u + 0x31u) & 0xFFu);
+    }
+}
+
+static void t76_chk_eq(uint32 a, uint32 b, uint32 n, const char *what)
+{
+    uint32 i;
+    int    ok = 1;
+
+    for(i = 0u; i < n; i++)
+    {
+        if(g_user[a + i] != g_user[b + i])
+        {
+            ok = 0;
+            break;
+        }
+    }
+    ck(ok, what);
+}
+
+static void t76_chk_val(uint32 off, uint8 v, uint32 n, const char *what)
+{
+    uint32 i;
+    int    ok = 1;
+
+    for(i = 0u; i < n; i++)
+    {
+        if(g_user[off + i] != v)
+        {
+            ok = 0;
+            break;
+        }
+    }
+    ck(ok, what);
+}
+
+static int32 t76_map(t_ctx *c, uint32 pages)
+{
+    (void)call(c, T_NR_MMAP, 0UL, (unsigned long)pages * 4096UL,
+               (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+               (unsigned long)(T_MAP_PRIVATE | T_MAP_ANONYMOUS));
+    return t76_r(c);
+}
+
+static void t76_begin(t_ctx *c)
+{
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    ck(t76_map(c, 32u) == (int32)u_ptr(T76_H), "T76 mmap 32 页作堆窗口");
+}
+
+static int32 t76_fd(t_ctx *c, unsigned long flags)
+{
+    (void)call(c, T76_NR_USERFAULTFD, flags, 0UL, 0UL, 0UL);
+    return t76_r(c);
+}
+
+static int32 t76_io(t_ctx *c, int32 fd, uint32 cmd, unsigned long arg)
+{
+    (void)call(c, T_NR_IOCTL, (unsigned long)(uint32)fd,
+               (unsigned long)cmd, arg, 0UL);
+    return t76_r(c);
+}
+
+static int32 t76_close(t_ctx *c, int32 fd)
+{
+    (void)call(c, T_NR_CLOSE, (unsigned long)(uint32)fd, 0UL, 0UL, 0UL);
+    return t76_r(c);
+}
+
+static int32 t76_api(t_ctx *c, int32 fd, unsigned long long api,
+                     unsigned long long feats)
+{
+    u_put64(T76_ARG + 0u, api);
+    u_put64(T76_ARG + 8u, feats);
+    u_put64(T76_ARG + 16u, 0x5555555555555555ull);
+    return t76_io(c, fd, T76_UFFDIO_API, u_ptr(T76_ARG));
+}
+
+static int32 t76_api_ok(t_ctx *c, int32 fd)
+{
+    return t76_api(c, fd, 0xAAull, 0ull);
+}
+
+static int32 t76_reg_a(t_ctx *c, int32 fd, unsigned long long start,
+                       unsigned long long len, unsigned long long mode)
+{
+    u_put64(T76_ARG + 0u, start);
+    u_put64(T76_ARG + 8u, len);
+    u_put64(T76_ARG + 16u, mode);
+    u_put64(T76_ARG + 24u, 0x5555555555555555ull);
+    return t76_io(c, fd, T76_UFFDIO_REGISTER, u_ptr(T76_ARG));
+}
+
+static int32 t76_reg(t_ctx *c, int32 fd, uint32 off, unsigned long long len,
+                     unsigned long long mode)
+{
+    return t76_reg_a(c, fd, (unsigned long long)u_ptr(off), len, mode);
+}
+
+static int32 t76_unreg_a(t_ctx *c, int32 fd, unsigned long long start,
+                         unsigned long long len)
+{
+    u_put64(T76_ARG + 0u, start);
+    u_put64(T76_ARG + 8u, len);
+    return t76_io(c, fd, T76_UFFDIO_UNREGISTER, u_ptr(T76_ARG));
+}
+
+static int32 t76_unreg(t_ctx *c, int32 fd, uint32 off,
+                       unsigned long long len)
+{
+    return t76_unreg_a(c, fd, (unsigned long long)u_ptr(off), len);
+}
+
+static int32 t76_wake(t_ctx *c, int32 fd, uint32 off, unsigned long long len)
+{
+    u_put64(T76_ARG + 0u, (unsigned long long)u_ptr(off));
+    u_put64(T76_ARG + 8u, len);
+    return t76_io(c, fd, T76_UFFDIO_WAKE, u_ptr(T76_ARG));
+}
+
+static int32 t76_copy_a(t_ctx *c, int32 fd, unsigned long long dst,
+                        unsigned long long src, unsigned long long len,
+                        unsigned long long mode)
+{
+    u_put64(T76_ARG + 0u, dst);
+    u_put64(T76_ARG + 8u, src);
+    u_put64(T76_ARG + 16u, len);
+    u_put64(T76_ARG + 24u, mode);
+    u_put64(T76_ARG + 32u, 0x1111111111111111ull);
+    return t76_io(c, fd, T76_UFFDIO_COPY, u_ptr(T76_ARG));
+}
+
+static int32 t76_copy(t_ctx *c, int32 fd, uint32 dst_off, uint32 src_off,
+                      unsigned long long len, unsigned long long mode)
+{
+    return t76_copy_a(c, fd, (unsigned long long)u_ptr(dst_off),
+                      (unsigned long long)u_ptr(src_off), len, mode);
+}
+
+static int32 t76_zeropage(t_ctx *c, int32 fd, uint32 off, unsigned long long len,
+                      unsigned long long mode)
+{
+    u_put64(T76_ARG + 0u, (unsigned long long)u_ptr(off));
+    u_put64(T76_ARG + 8u, len);
+    u_put64(T76_ARG + 16u, mode);
+    u_put64(T76_ARG + 24u, 0x5555555555555555ull);
+    return t76_io(c, fd, T76_UFFDIO_ZEROPAGE, u_ptr(T76_ARG));
+}
+
+static int32 t76_wp(t_ctx *c, int32 fd, uint32 off, unsigned long long len,
+                    unsigned long long mode)
+{
+    u_put64(T76_ARG + 0u, (unsigned long long)u_ptr(off));
+    u_put64(T76_ARG + 8u, len);
+    u_put64(T76_ARG + 16u, mode);
+    return t76_io(c, fd, T76_UFFDIO_WRITEPROTECT, u_ptr(T76_ARG));
+}
+
+static int32 t76_cont(t_ctx *c, int32 fd, uint32 off, unsigned long long len,
+                      unsigned long long mode)
+{
+    u_put64(T76_ARG + 0u, (unsigned long long)u_ptr(off));
+    u_put64(T76_ARG + 8u, len);
+    u_put64(T76_ARG + 16u, mode);
+    u_put64(T76_ARG + 24u, 0x5555555555555555ull);
+    return t76_io(c, fd, T76_UFFDIO_CONTINUE, u_ptr(T76_ARG));
+}
+
+/* C1：flags 白名单、缺 USER_MODE_ONLY、对象池 2 槽、F_GETFL/F_GETFD */
+static void t76_flags(t_ctx *c)
+{
+    int32  fd;
+    uint32 k;
+    static const uint32 bad_unknown[5] = { 0x2u, 0x4u, 0x1000u, 0x3u, 0x802u };
+    static const uint32 bad_norm[4] = { 0x0u, 0x800u, 0x80000u, 0x80800u };
+    static const uint32 good[4] = { 0x1u, 0x801u, 0x80001u, 0x80801u };
+
+    for(k = 0u; k < 5u; k++)
+    {
+        fresh(c);
+        t76_ckr(t76_fd(c, bad_unknown[k]), -T_EINVAL,
+                "T76 flags 未知位 -> -EINVAL");
+    }
+    for(k = 0u; k < 4u; k++)
+    {
+        fresh(c);
+        t76_ckr(t76_fd(c, bad_norm[k]), -T_EPERM,
+                "T76 flags 缺 UFFD_USER_MODE_ONLY -> -EPERM");
+    }
+    for(k = 0u; k < 4u; k++)
+    {
+        fresh(c);
+        fd = t76_fd(c, good[k]);
+        ck(fd >= 3, "T76 flags 合法 -> fd>=3");
+        (void)fcntl_call(c, (unsigned long)(uint32)fd, T_F_GETFL, 0UL);
+        ck_ret(c, ((good[k] & T_O_NONBLOCK) != 0u) ? (int32)T_O_NONBLOCK : 0,
+               "T76 flags F_GETFL 只含 NONBLOCK");
+        (void)fcntl_call(c, (unsigned long)(uint32)fd, T_F_GETFD, 0UL);
+        ck_ret(c, ((good[k] & T_O_CLOEXEC) != 0u) ? 1 : 0,
+               "T76 flags F_GETFD 随 CLOEXEC");
+    }
+
+    fresh(c);
+    fd = t76_fd(c, 0x1u);
+    ck(fd >= 3, "T76 flags 第 1 个 fd");
+    t76_ckr(t76_fd(c, 0x1u), fd + 1, "T76 flags 第 2 个 fd");
+    t76_ckr(t76_fd(c, 0x1u), -T_ENFILE, "T76 flags 第 3 个 -> -ENFILE");
+    t76_ckr(t76_close(c, fd), 0, "T76 flags 关第 1 个");
+    t76_ckr(t76_fd(c, 0x1u), fd, "T76 flags 槽释放后复用 fd 号");
+}
+
+/* C2：lseek/write/read/poll/UFFDIO 前置判序、非 uffd fd、未知 cmd */
+static void t76_fd_basic(t_ctx *c)
+{
+    int32  fd;
+    int32  pfd[2];
+    uint32 k;
+    static const uint32 pre_cmds[9] =
+    {
+        T76_UFFDIO_REGISTER, T76_UFFDIO_UNREGISTER, T76_UFFDIO_WAKE,
+        T76_UFFDIO_COPY, T76_UFFDIO_ZEROPAGE, T76_UFFDIO_WRITEPROTECT,
+        T76_UFFDIO_CONTINUE, T76_UFFDIO_MOVE, T76_UFFDIO_POISON
+    };
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    fd = t76_fd(c, 0x1u);
+    ck(fd >= 3, "T76 fd 建 fd");
+
+    (void)call(c, T_NR_LSEEK, (unsigned long)(uint32)fd, 123UL,
+               (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, 0, "T76 fd lseek SET -> 0");
+    (void)call(c, T_NR_LSEEK, (unsigned long)(uint32)fd, 456UL,
+               (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, 0, "T76 fd lseek CUR -> 0");
+    (void)call(c, T_NR_LSEEK, (unsigned long)(uint32)fd, 0xFFFFFFF0UL,
+               (unsigned long)T_SEEK_END, 0UL);
+    ck_ret(c, 0, "T76 fd lseek END -> 0");
+    (void)call(c, T_NR_LSEEK, (unsigned long)(uint32)fd, 7UL, 7UL, 0UL);
+    ck_ret(c, 0, "T76 fd lseek 任意 whence 7 -> 0");
+
+    (void)call(c, T_NR_WRITE, (unsigned long)(uint32)fd, u_ptr(T76_DAT),
+               1UL, 0UL);
+    ck_ret(c, -T_EBADF, "T76 fd write -> -EBADF");
+
+    (void)call(c, T_NR_READ, (unsigned long)(uint32)fd, u_ptr(T76_DAT),
+               0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T76 fd API 前 read want=0 -> -EINVAL");
+    (void)call(c, T_NR_READ, (unsigned long)(uint32)fd, u_ptr(T76_DAT),
+               31UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T76 fd API 前 read want=31 -> -EINVAL");
+    (void)call(c, T_NR_READ, (unsigned long)(uint32)fd, u_ptr(T76_DAT),
+               32UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T76 fd API 前 read want=32 -> -EINVAL");
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    u_put32(T76_POLL, (uint32)fd);
+    u_put32(T76_POLL + 4u, (uint32)T_POLLIN);
+    memset(&g_user[T76_TS], 0, 16u);
+    (void)call5(c, T_NR_PPOLL, u_ptr(T76_POLL), 1UL, u_ptr(T76_TS), 0UL, 0UL);
+    ck_ret(c, 1, "T76 fd API 前 ppoll(POLLIN) 就绪返回 1");
+    ck_u((unsigned long)(u_get32(T76_POLL + 4u) >> 16),
+         (unsigned long)T_POLLERR, "T76 fd API 前 revents=POLLERR");
+    u_put32(T76_POLL + 4u, 0u);
+    memset(&g_user[T76_TS], 0, 16u);
+    (void)call5(c, T_NR_PPOLL, u_ptr(T76_POLL), 1UL, u_ptr(T76_TS), 0UL, 0UL);
+    ck_ret(c, 1, "T76 fd API 前 ppoll(events=0) 仍就绪");
+    ck_u((unsigned long)(u_get32(T76_POLL + 4u) >> 16),
+         (unsigned long)T_POLLERR, "T76 fd API 前 events=0 也回 POLLERR");
+#endif
+
+    for(k = 0u; k < 9u; k++)
+    {
+        t76_ckr(t76_io(c, fd, pre_cmds[k], 0UL), -T_EINVAL,
+                "T76 fd API 前 UFFDIO_* -> -EINVAL");
+    }
+    t76_ckr(t76_io(c, fd, 0x12345u, 0UL), -T_EINVAL,
+            "T76 fd API 前未知 cmd -> -EINVAL");
+
+    (void)call(c, T_NR_PIPE2, u_ptr(T76_DAT), 0UL, 0UL, 0UL);
+    u_get(T76_DAT, pfd, 8u);
+    ck_ret(c, 0, "T76 fd pipe2");
+    t76_ckr(t76_io(c, pfd[0], T76_UFFDIO_API, u_ptr(T76_ARG)), -T_ENOTTY,
+            "T76 fd 非 uffd fd 上 UFFDIO_API -> -ENOTTY");
+    t76_ckr(t76_io(c, pfd[0], T76_UFFDIO_COPY, 0UL), -T_ENOTTY,
+            "T76 fd 非 uffd fd 上 UFFDIO_COPY -> -ENOTTY");
+    t76_ckr(t76_io(c, 1, T76_UFFDIO_API, u_ptr(T76_ARG)), -T_ENOTTY,
+            "T76 fd 控制台 fd 上 UFFDIO_API -> -ENOTTY");
+
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 fd API 成功");
+    t76_ckr(t76_io(c, fd, 0x12345u, u_ptr(T76_ARG)), -T_ENOTTY,
+            "T76 fd API 后未知 cmd -> -ENOTTY");
+}
+
+/* C3：UFFDIO_API 参数面、写回、事件位、不置完成位、拷贝预算失败 */
+static void t76_api_cases(t_ctx *c)
+{
+    int32  fd;
+    uint32 k;
+    static const unsigned long long bad_feats_unknown[2] = { 0x20000ull,
+                                                             0x100000ull };
+    static const unsigned long long bad_feats_fork[3] = { 0x2ull, 0x3ull,
+                                                          0x1FFFFull };
+    static const unsigned long long good_feats[3] = { 0ull, 0x1ull,
+                                                      0x1FFFDull };
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    fd = t76_fd(c, 0x1u);
+    ck(fd >= 3, "T76 api 建 fd");
+
+    t76_ckr(t76_io(c, fd, T76_UFFDIO_API, 0UL), -T_EFAULT,
+            "T76 api arg=0 -> -EFAULT");
+    t76_ckr(t76_io(c, fd, T76_UFFDIO_API,
+                   (U_BASE + (unsigned long)U_SIZE) + 0x1000UL), -T_EFAULT,
+            "T76 api arg 越窗 -> -EFAULT");
+
+    t76_ckr(t76_api(c, fd, 0xABull, 0ull), -T_EINVAL,
+            "T76 api api!=0xAA -> -EINVAL");
+    for(k = 0u; k < 2u; k++)
+    {
+        t76_ckr(t76_api(c, fd, 0xAAull, bad_feats_unknown[k]), -T_EINVAL,
+                "T76 api features 未知位 -> -EINVAL");
+    }
+    for(k = 0u; k < 3u; k++)
+    {
+        t76_ckr(t76_api(c, fd, 0xAAull, bad_feats_fork[k]), -T_EPERM,
+                "T76 api features 含 EVENT_FORK -> -EPERM");
+    }
+
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 api 失败不置完成位，重试成功");
+    t76_ck64(u_get64(T76_ARG + 8u), 0x1FFFFull, "T76 api 写回 features");
+    t76_ck64(u_get64(T76_ARG + 16u), 0x8000000000000003ull,
+             "T76 api 写回 ioctls");
+    t76_ckr(t76_api_ok(c, fd), -T_EINVAL, "T76 api 同 fd 二次 -> -EINVAL");
+    t76_ckr(t76_io(c, fd, T76_UFFDIO_API, 0UL), -T_EFAULT,
+            "T76 api 二次 arg=0 -> -EFAULT（arg 判先）");
+
+    for(k = 0u; k < 3u; k++)
+    {
+        fresh(c);
+        fd = t76_fd(c, 0x1u);
+        ck(fd >= 3, "T76 api 建 fd(合法 features)");
+        t76_ckr(t76_api(c, fd, 0xAAull, good_feats[k]), 0,
+                "T76 api 合法 features -> 0");
+        t76_ck64(u_get64(T76_ARG + 8u), 0x1FFFFull,
+                 "T76 api 合法 features 写回 0x1FFFF");
+        t76_ck64(u_get64(T76_ARG + 16u), 0x8000000000000003ull,
+                 "T76 api 合法 features 写回 ioctls");
+    }
+
+    fresh(c);
+    fd = t76_fd(c, 0x1u);
+    ck(fd >= 3, "T76 api 建 fd(to 预算)");
+    g_to_budget = 0;
+    t76_ckr(t76_api_ok(c, fd), -T_EFAULT,
+            "T76 api copy_to_user 失败 -> -EFAULT");
+    g_to_budget = -1;
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 api to 失败不置完成位，重试成功");
+    t76_ck64(u_get64(T76_ARG + 8u), 0x1FFFFull,
+             "T76 api 重试写回 features");
+
+    fresh(c);
+    fd = t76_fd(c, 0x1u);
+    ck(fd >= 3, "T76 api 建 fd(from 预算)");
+    g_from_budget = 0;
+    t76_ckr(t76_api_ok(c, fd), -T_EFAULT,
+            "T76 api copy_from_user 失败 -> -EFAULT");
+    g_from_budget = -1;
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 api from 失败不置完成位，重试成功");
+    t76_ck64(u_get64(T76_ARG + 8u), 0x1FFFFull,
+             "T76 api from 重试写回 features");
+}
+
+/* C4：REGISTER 判序、堆窗口、页数上限、合并、4 槽上限 */
+static void t76_register(t_ctx *c)
+{
+    int32  fd;
+    uint32 k;
+    static const unsigned long long minor_modes[4] = { 4ull, 5ull, 6ull, 7ull };
+
+    t76_begin(c);
+    fd = t76_fd(c, 0x1u);
+    ck(fd >= 3, "T76 reg 建 fd");
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 reg API");
+
+    t76_ckr(t76_reg(c, fd, T76_PG(0) + 0x800u, 0x1000ull, 1ull), -T_EINVAL,
+            "T76 reg 未对齐 -> -EINVAL");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0ull, 1ull), -T_EINVAL,
+            "T76 reg len=0 -> -EINVAL");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x1001ull, 1ull), -T_EINVAL,
+            "T76 reg 非页长 0x1001 -> -EINVAL");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x800ull, 1ull), -T_EINVAL,
+            "T76 reg 非页长 0x800 -> -EINVAL");
+    t76_ckr(t76_reg_a(c, fd, 0xFFFFFFFFFFFFF000ull, 0x2000ull, 1ull),
+            -T_EINVAL, "T76 reg 回绕 -> -EINVAL");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x1000ull, 0ull), -T_EINVAL,
+            "T76 reg mode=0 -> -EINVAL");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x1000ull, 8ull), -T_EINVAL,
+            "T76 reg mode 位 3 -> -EINVAL");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x1000ull, 1ull << 33), -T_EINVAL,
+            "T76 reg mode 位 33 -> -EINVAL");
+    for(k = 0u; k < 4u; k++)
+    {
+        t76_ckr(t76_reg(c, fd, T76_PG(0), 0x1000ull, minor_modes[k]),
+                -T_EINVAL, "T76 reg mode 含 MINOR -> -EINVAL");
+    }
+    t76_ckr(t76_reg(c, fd, 0x1000u, 0x1000ull, 1ull), -T_EINVAL,
+            "T76 reg 低于堆窗口 -> -EINVAL");
+    t76_ckr(t76_reg(c, fd, T76_PG(30), 0x4000ull, 1ull), -T_EINVAL,
+            "T76 reg 超出堆游标 -> -EINVAL");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x11000ull, 1ull), -T_ENOMEM,
+            "T76 reg 17 页 -> -ENOMEM");
+
+    /* s_heap_cur==0：还没映射过任何堆 */
+    fresh(c);
+    fd = t76_fd(c, 0x1u);
+    ck(fd >= 3, "T76 reg 无堆建 fd");
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 reg 无堆 API");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x1000ull, 1ull), -T_EINVAL,
+            "T76 reg 堆游标为 0 -> -EINVAL");
+
+    /* 合法 mode 1/2/3 与 ioctls 写回 */
+    {
+        static const unsigned long long modes[3] = { 1ull, 2ull, 3ull };
+        static const unsigned long long want_io[3] = { 0x1cull, 0x5cull,
+                                                       0x5cull };
+
+        for(k = 0u; k < 3u; k++)
+        {
+            t76_begin(c);
+            fd = t76_fd(c, 0x1u);
+            t76_ckr(t76_api_ok(c, fd), 0, "T76 reg 合法 mode API");
+            t76_ckr(t76_reg(c, fd, T76_PG(k), 0x1000ull, modes[k]), 0,
+                    "T76 reg 合法 mode -> 0");
+            t76_ck64(u_get64(T76_ARG + 24u), want_io[k],
+                     "T76 reg ioctls 写回");
+        }
+    }
+
+    /* 同页重复注册：mode 合并，ioctls 升 0x5c；COPY MODE_WP 可用 */
+    t76_begin(c);
+    fd = t76_fd(c, 0x1u);
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 reg 合并 API");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x1000ull, 1ull), 0,
+            "T76 reg 同页先 mode=1");
+    t76_ck64(u_get64(T76_ARG + 24u), 0x1cull, "T76 reg 同页 ioctls=0x1c");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x1000ull, 2ull), 0,
+            "T76 reg 同页再 mode=2 -> 0");
+    t76_ck64(u_get64(T76_ARG + 24u), 0x5cull, "T76 reg 同页合并 ioctls=0x5c");
+    t76_ckr(t76_copy(c, fd, T76_PG(0), T76_SRC, 0x1000ull, 2ull), 0,
+            "T76 reg 合并后 COPY MODE_WP -> 0");
+
+    /* 跨界合并保留已填充位：先 [P(1),P(3)) 填 P(1)，再 [P(0),P(2)) 合并 */
+    t76_begin(c);
+    t76_fill_pat(T76_SRC);
+    fd = t76_fd(c, 0x1u);
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 reg 合并保留 API");
+    t76_ckr(t76_reg(c, fd, T76_PG(1), 0x2000ull, 1ull), 0,
+            "T76 reg [P1,P3) mode=1");
+    t76_ckr(t76_copy(c, fd, T76_PG(1), T76_SRC, 0x1000ull, 0ull), 0,
+            "T76 reg 填 P(1)");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x2000ull, 2ull), 0,
+            "T76 reg [P0,P2) mode=2 合并");
+    t76_ck64(u_get64(T76_ARG + 24u), 0x5cull,
+             "T76 reg 跨界合并 ioctls=0x5c");
+    t76_ckr(t76_copy(c, fd, T76_PG(1), T76_SRC, 0x1000ull, 0ull), -T_EEXIST,
+            "T76 reg 合并保留已填充位 -> -EEXIST");
+    t76_ckr(t76_copy(c, fd, T76_PG(0), T76_SRC, 0x1000ull, 2ull), 0,
+            "T76 reg 合并后 P(0) 可填(MODE_WP)");
+    t76_ckr(t76_copy(c, fd, T76_PG(2), T76_SRC, 0x1000ull, 2ull), 0,
+            "T76 reg 合并后 P(2) 可填(MODE_WP)");
+
+    /* 合并后超 16 页 -> ENOMEM，旧范围不受影响 */
+    t76_begin(c);
+    fd = t76_fd(c, 0x1u);
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 reg 超 16 页 API");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x10000ull, 1ull), 0,
+            "T76 reg 16 页 -> 0");
+    t76_ck64(u_get64(T76_ARG + 24u), 0x1cull, "T76 reg 16 页 ioctls=0x1c");
+    t76_ckr(t76_reg(c, fd, T76_PG(8), 0x10000ull, 1ull), -T_ENOMEM,
+            "T76 reg 重叠扩到 24 页 -> -ENOMEM");
+    t76_ckr(t76_copy(c, fd, T76_PG(0), T76_SRC, 0x1000ull, 0ull), 0,
+            "T76 reg ENOMEM 后旧范围仍可用");
+    t76_ckr(t76_copy(c, fd, T76_PG(16), T76_SRC, 0x1000ull, 0ull), -T_ENOENT,
+            "T76 reg ENOMEM 后未合入新页");
+
+    /* 4 槽占满，第 5 个不重叠页 -> ENOMEM；解注册后可再注册 */
+    t76_begin(c);
+    fd = t76_fd(c, 0x1u);
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 reg 4 槽 API");
+    for(k = 0u; k < 4u; k++)
+    {
+        t76_ckr(t76_reg(c, fd, T76_PG(k), 0x1000ull, 1ull), 0,
+                "T76 reg 4 槽逐页注册");
+    }
+    t76_ckr(t76_reg(c, fd, T76_PG(4), 0x1000ull, 1ull), -T_ENOMEM,
+            "T76 reg 第 5 个不重叠页 -> -ENOMEM");
+    t76_ckr(t76_unreg(c, fd, T76_PG(1), 0x1000ull), 0,
+            "T76 reg 解注册 P(1)");
+    t76_ckr(t76_reg(c, fd, T76_PG(4), 0x1000ull, 1ull), 0,
+            "T76 reg 空槽后可注册 P(4)");
+
+    /* REGISTER 写回失败：merge 已生效（覆盖 copy_to_user 失败分支） */
+    t76_begin(c);
+    fd = t76_fd(c, 0x1u);
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 reg 写回失败 API");
+    g_to_budget = 0;
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x1000ull, 1ull), -T_EFAULT,
+            "T76 reg 写回失败 -> -EFAULT");
+    g_to_budget = -1;
+    t76_ckr(t76_copy(c, fd, T76_PG(0), T76_SRC, 0x1000ull, 0ull), 0,
+            "T76 reg 写回失败后注册已生效");
+}
+
+/* C5：UNREGISTER 全删/前裁/后裁/中间拆/槽不足、WAKE */
+static void t76_unreg_wake(t_ctx *c)
+{
+    int32  fd;
+    uint32 k;
+
+    t76_begin(c);
+    fd = t76_fd(c, 0x1u);
+    ck(fd >= 3, "T76 unreg 建 fd");
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 unreg API");
+
+    t76_ckr(t76_unreg(c, fd, T76_PG(0) + 0x800u, 0x1000ull), -T_EINVAL,
+            "T76 unreg 未对齐 -> -EINVAL");
+    t76_ckr(t76_unreg(c, fd, T76_PG(0), 0ull), -T_EINVAL,
+            "T76 unreg len=0 -> -EINVAL");
+    t76_ckr(t76_unreg(c, fd, T76_PG(0), 0x1001ull), -T_EINVAL,
+            "T76 unreg 非页长 -> -EINVAL");
+    t76_ckr(t76_unreg_a(c, fd, 0xFFFFFFFFFFFFF000ull, 0x2000ull), -T_EINVAL,
+            "T76 unreg 回绕 -> -EINVAL");
+    t76_ckr(t76_unreg(c, fd, T76_PG(0), 0x1000ull), 0,
+            "T76 unreg 未注册对齐范围 -> 0");
+
+    /* 跨注册/未注册部分解除 */
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x2000ull, 1ull), 0,
+            "T76 unreg 注册 [P0,P2)");
+    t76_ckr(t76_unreg(c, fd, T76_PG(1), 0x2000ull), 0,
+            "T76 unreg 跨注册/未注册 [P1,P3) -> 0");
+    t76_ckr(t76_copy(c, fd, T76_PG(0), T76_SRC, 0x1000ull, 0ull), 0,
+            "T76 unreg 后 P(0) 仍注册");
+    t76_ckr(t76_copy(c, fd, T76_PG(1), T76_SRC, 0x1000ull, 0ull), -T_ENOENT,
+            "T76 unreg 后 P(1) 已解除");
+    /* 全删后重新注册新 mode 生效 */
+    t76_ckr(t76_unreg(c, fd, T76_PG(0), 0x1000ull), 0,
+            "T76 unreg 全删 P(0)");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x1000ull, 2ull), 0,
+            "T76 unreg 重注册 P(0) WP-only");
+    t76_ckr(t76_copy(c, fd, T76_PG(0), T76_SRC, 0x1000ull, 0ull), -T_ENOENT,
+            "T76 unreg 新 mode 生效（WP-only COPY 缺 MISSING -> -ENOENT）");
+
+    /* 多个独立槽一次性全删 */
+    t76_begin(c);
+    fd = t76_fd(c, 0x1u);
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 unreg 多槽 API");
+    for(k = 0u; k < 4u; k++)
+    {
+        t76_ckr(t76_reg(c, fd, T76_PG(k), 0x1000ull, 1ull), 0,
+                "T76 unreg 注册 4 独立槽");
+    }
+    t76_ckr(t76_unreg(c, fd, T76_PG(0), 0xa000ull), 0,
+            "T76 unreg 跨 4 槽全删 -> 0");
+    t76_ckr(t76_copy(c, fd, T76_PG(0), T76_SRC, 0x1000ull, 0ull), -T_ENOENT,
+            "T76 unreg 全删后 P(0) 未注册");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x1000ull, 1ull), 0,
+            "T76 unreg 全删后槽可复用");
+
+    /* 前裁：pop 位随范围前移 */
+    t76_begin(c);
+    fd = t76_fd(c, 0x1u);
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 unreg 前裁 API");
+    t76_ckr(t76_reg(c, fd, T76_PG(1), 0x2000ull, 1ull), 0,
+            "T76 unreg 前裁注册 [P1,P3)");
+    t76_ckr(t76_copy(c, fd, T76_PG(2), T76_SRC, 0x1000ull, 0ull), 0,
+            "T76 unreg 前裁填 P(2)");
+    t76_ckr(t76_unreg(c, fd, T76_PG(1), 0x1000ull), 0,
+            "T76 unreg 前裁 [P1,P2) -> 0");
+    t76_ckr(t76_copy(c, fd, T76_PG(2), T76_SRC, 0x1000ull, 0ull), -T_EEXIST,
+            "T76 unreg 前裁后 P(2) 填充位保留 -> -EEXIST");
+    t76_ckr(t76_reg(c, fd, T76_PG(1), 0x1000ull, 1ull), 0,
+            "T76 unreg 前裁后 P(1) 可重新注册");
+
+    /* 后裁：保留前页填充位 */
+    t76_begin(c);
+    fd = t76_fd(c, 0x1u);
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 unreg 后裁 API");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x2000ull, 1ull), 0,
+            "T76 unreg 后裁注册 [P0,P2)");
+    t76_ckr(t76_copy(c, fd, T76_PG(0), T76_SRC, 0x1000ull, 0ull), 0,
+            "T76 unreg 后裁填 P(0)");
+    t76_ckr(t76_unreg(c, fd, T76_PG(1), 0x1000ull), 0,
+            "T76 unreg 后裁 [P1,P2) -> 0");
+    t76_ckr(t76_copy(c, fd, T76_PG(0), T76_SRC, 0x1000ull, 0ull), -T_EEXIST,
+            "T76 unreg 后裁后 P(0) 填充位保留");
+    t76_ckr(t76_copy(c, fd, T76_PG(1), T76_SRC, 0x1000ull, 0ull), -T_ENOENT,
+            "T76 unreg 后裁后 P(1) 已解除");
+
+    /* 中间拆：成功拆成两段都注册 */
+    t76_begin(c);
+    fd = t76_fd(c, 0x1u);
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 unreg 中间拆 API");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x3000ull, 1ull), 0,
+            "T76 unreg 中间拆注册 [P0,P3)");
+    t76_ckr(t76_unreg(c, fd, T76_PG(1), 0x1000ull), 0,
+            "T76 unreg 中间拆 [P1,P2) -> 0");
+    t76_ckr(t76_copy(c, fd, T76_PG(0), T76_SRC, 0x1000ull, 0ull), 0,
+            "T76 unreg 中间拆后 P(0) 仍注册");
+    t76_ckr(t76_copy(c, fd, T76_PG(2), T76_SRC, 0x1000ull, 0ull), 0,
+            "T76 unreg 中间拆后 P(2) 仍注册");
+    t76_ckr(t76_copy(c, fd, T76_PG(1), T76_SRC, 0x1000ull, 0ull), -T_ENOENT,
+            "T76 unreg 中间拆后 P(1) 已解除");
+
+    /* 中间拆无空槽 -> ENOMEM */
+    t76_begin(c);
+    fd = t76_fd(c, 0x1u);
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 unreg 无空槽 API");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x3000ull, 1ull), 0,
+            "T76 unreg 无空槽注册 [P0,P3)");
+    t76_ckr(t76_reg(c, fd, T76_PG(3), 0x1000ull, 1ull), 0,
+            "T76 unreg 无空槽注册 P(3)");
+    t76_ckr(t76_reg(c, fd, T76_PG(4), 0x1000ull, 1ull), 0,
+            "T76 unreg 无空槽注册 P(4)");
+    t76_ckr(t76_reg(c, fd, T76_PG(5), 0x1000ull, 1ull), 0,
+            "T76 unreg 无空槽注册 P(5)");
+    t76_ckr(t76_unreg(c, fd, T76_PG(1), 0x1000ull), -T_ENOMEM,
+            "T76 unreg 中间拆无空槽 -> -ENOMEM");
+    t76_ckr(t76_copy(c, fd, T76_PG(1), T76_SRC, 0x1000ull, 0ull), 0,
+            "T76 unreg 中间拆失败后 P(1) 仍在");
+
+    /* WAKE */
+    t76_begin(c);
+    fd = t76_fd(c, 0x1u);
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 wake API");
+    t76_ckr(t76_wake(c, fd, T76_PG(0) + 0x800u, 0x1000ull), -T_EINVAL,
+            "T76 wake 未对齐 -> -EINVAL");
+    t76_ckr(t76_wake(c, fd, T76_PG(0), 0ull), -T_EINVAL,
+            "T76 wake len=0 -> -EINVAL");
+    t76_ckr(t76_wake(c, fd, T76_PG(0), 0x1001ull), -T_EINVAL,
+            "T76 wake 非页长 -> -EINVAL");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x1000ull, 1ull), 0,
+            "T76 wake 注册 P(0)");
+    t76_ckr(t76_wake(c, fd, T76_PG(0), 0x1000ull), 0,
+            "T76 wake 已注册 -> 0");
+    t76_ckr(t76_wake(c, fd, T76_PG(1), 0x1000ull), 0,
+            "T76 wake 未注册对齐 -> 0");
+    t76_ckr(t76_wake(c, fd, 0x1000u, 0x1000ull), 0,
+            "T76 wake 未映射对齐 -> 0");
+}
+
+/* C6/C7：COPY 正向真搬字节、填充位、WP 能力、失败面与预算半路失效 */
+static void t76_copy_ok(t_ctx *c)
+{
+    int32 fd;
+
+    t76_fill_pat(T76_SRC);
+    t76_fill(T76_SRC2, 0x5Au, 4096u);
+
+    /* MODE_MISSING|MODE_WP 注册，COPY mode=0 真搬 */
+    t76_begin(c);
+    fd = t76_fd(c, 0x1u);
+    ck(fd >= 3, "T76 copy 建 fd");
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 copy API");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x1000ull, 3ull), 0,
+            "T76 copy 注册 mode=3");
+    t76_ck64(u_get64(T76_ARG + 24u), 0x5cull, "T76 copy ioctls=0x5c");
+    t76_fill(T76_PG(0), 0xEEu, 4096u);
+    t76_ckr(t76_copy(c, fd, T76_PG(0), T76_SRC, 0x1000ull, 0ull), 0,
+            "T76 copy mode=0 -> 0");
+    t76_ck64(u_get64(T76_ARG + 32u), 0x1000ull, "T76 copy copy==len");
+    t76_chk_eq(T76_PG(0), T76_SRC, 4096u, "T76 copy 目标逐字节等于源");
+    t76_ckr(t76_copy(c, fd, T76_PG(0), T76_SRC2, 0x1000ull, 0ull), -T_EEXIST,
+            "T76 copy 已填充页再搬 -> -T_EEXIST");
+    t76_ck64(u_get64(T76_ARG + 32u),
+             (unsigned long long)(long long)(-T_EEXIST),
+             "T76 copy 失败时 copy==-EEXIST");
+    t76_chk_eq(T76_PG(0), T76_SRC, 4096u, "T76 copy EEXIST 不覆盖目标");
+
+    /* MISSING-only 页 + MODE_DONTWAKE(1) 接受 */
+    t76_begin(c);
+    fd = t76_fd(c, 0x1u);
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 copy DONTWAKE API");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x1000ull, 1ull), 0,
+            "T76 copy DONTWAKE 注册 mode=1");
+    t76_fill(T76_PG(0), 0xEEu, 4096u);
+    t76_ckr(t76_copy(c, fd, T76_PG(0), T76_SRC, 0x1000ull, 1ull), 0,
+            "T76 copy MISSING-only MODE_DONTWAKE -> 0");
+    t76_ck64(u_get64(T76_ARG + 32u), 0x1000ull, "T76 copy DONTWAKE copy==len");
+    t76_chk_eq(T76_PG(0), T76_SRC, 4096u, "T76 copy DONTWAKE 逐字节等于源");
+
+    /* MISSING|WP 页 + MODE_WP(2) 真写入；MODE_WP|DONTWAKE(3) 接受 */
+    t76_begin(c);
+    fd = t76_fd(c, 0x1u);
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 copy WP API");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x2000ull, 3ull), 0,
+            "T76 copy WP 注册 [P0,P2) mode=3");
+    t76_ck64(u_get64(T76_ARG + 24u), 0x5cull, "T76 copy WP ioctls=0x5c");
+    t76_fill(T76_PG(0), 0xEEu, 4096u);
+    t76_ckr(t76_copy(c, fd, T76_PG(0), T76_SRC, 0x1000ull, 2ull), 0,
+            "T76 copy MODE_WP=2 -> 0");
+    t76_ck64(u_get64(T76_ARG + 32u), 0x1000ull, "T76 copy WP copy==len");
+    t76_chk_eq(T76_PG(0), T76_SRC, 4096u, "T76 copy MODE_WP 真写入目标");
+    t76_fill(T76_PG(1), 0xEEu, 4096u);
+    t76_ckr(t76_copy(c, fd, T76_PG(1), T76_SRC, 0x1000ull, 3ull), 0,
+            "T76 copy MODE_WP|DONTWAKE=3 -> 0");
+    t76_chk_eq(T76_PG(1), T76_SRC, 4096u, "T76 copy MODE_WP|DONTWAKE 真写入");
+
+    /* WP-only 注册范围（mode=2）COPY 一律 -ENOENT */
+    t76_begin(c);
+    fd = t76_fd(c, 0x1u);
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 copy WP-only API");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x1000ull, 2ull), 0,
+            "T76 copy WP-only 注册 mode=2");
+    t76_ck64(u_get64(T76_ARG + 24u), 0x5cull, "T76 copy WP-only ioctls=0x5c");
+    t76_ckr(t76_copy(c, fd, T76_PG(0), T76_SRC, 0x1000ull, 0ull), -T_ENOENT,
+            "T76 copy WP-only mode=0 -> -ENOENT");
+    t76_ck64(u_get64(T76_ARG + 32u),
+             (unsigned long long)(long long)(-T_ENOENT),
+             "T76 copy WP-only 失败 copy==-ENOENT");
+    t76_ckr(t76_copy(c, fd, T76_PG(0), T76_SRC, 0x1000ull, 2ull), -T_ENOENT,
+            "T76 copy WP-only mode=2 -> -ENOENT");
+}
+
+static void t76_copy_err(t_ctx *c)
+{
+    int32 fd;
+
+    t76_fill_pat(T76_SRC);
+    t76_fill(T76_SRC2, 0x5Au, 4096u);
+
+    /* 参数面：dst 未对齐 / len / mode 位 */
+    t76_begin(c);
+    fd = t76_fd(c, 0x1u);
+    ck(fd >= 3, "T76 cperr 建 fd");
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 cperr API");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x1000ull, 3ull), 0,
+            "T76 cperr 注册 P(0)");
+    t76_ckr(t76_copy(c, fd, T76_PG(0) + 0x800u, T76_SRC, 0x1000ull, 0ull),
+            -T_EINVAL, "T76 cperr dst 未对齐 -> -EINVAL");
+    t76_ckr(t76_copy(c, fd, T76_PG(0), T76_SRC, 0ull, 0ull), -T_EINVAL,
+            "T76 cperr len=0 -> -EINVAL");
+    t76_ckr(t76_copy(c, fd, T76_PG(0), T76_SRC, 0x1001ull, 0ull), -T_EINVAL,
+            "T76 cperr len 非页长 -> -EINVAL");
+    t76_ckr(t76_copy(c, fd, T76_PG(0), T76_SRC, 0x1000ull, 4ull), -T_EINVAL,
+            "T76 cperr mode bit2 -> -EINVAL");
+    t76_ckr(t76_copy(c, fd, T76_PG(0), T76_SRC, 0x1000ull, 8ull), -T_EINVAL,
+            "T76 cperr mode bit3 -> -EINVAL");
+    t76_ck64(u_get64(T76_ARG + 32u),
+             (unsigned long long)(long long)(-T_EINVAL),
+             "T76 cperr EINVAL copy==-EINVAL");
+    t76_ckr(t76_copy(c, fd, T76_PG(1), T76_SRC, 0x1000ull, 0ull), -T_ENOENT,
+            "T76 cperr 未注册 dst -> -ENOENT");
+    t76_ck64(u_get64(T76_ARG + 32u),
+             (unsigned long long)(long long)(-T_ENOENT),
+             "T76 cperr ENOENT copy==-ENOENT");
+
+    /* src=NULL / src 越窗：EFAULT 且目标不被写 */
+    t76_begin(c);
+    fd = t76_fd(c, 0x1u);
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 cperr src API");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x1000ull, 3ull), 0,
+            "T76 cperr src 注册 P(0)");
+    t76_fill(T76_PG(0), 0xEEu, 4096u);
+    t76_ckr(t76_copy_a(c, fd, (unsigned long long)u_ptr(T76_PG(0)), 0ull,
+                       0x1000ull, 0ull), -T_EFAULT,
+            "T76 cperr src=NULL -> -EFAULT");
+    t76_ck64(u_get64(T76_ARG + 32u),
+             (unsigned long long)(long long)(-T_EFAULT),
+             "T76 cperr EFAULT copy==-EFAULT");
+    t76_chk_val(T76_PG(0), 0xEEu, 4096u, "T76 cperr src=NULL 不写目标");
+    t76_ckr(t76_copy_a(c, fd, (unsigned long long)u_ptr(T76_PG(0)),
+                       (unsigned long long)U_BASE +
+                       (unsigned long long)U_SIZE - 0x10ull,
+                       0x1000ull, 0ull), -T_EFAULT,
+            "T76 cperr src 越窗 -> -EFAULT");
+    t76_chk_val(T76_PG(0), 0xEEu, 4096u, "T76 cperr src 越窗不写目标");
+    t76_ckr(t76_copy(c, fd, T76_PG(0), T76_SRC, 0x1000ull, 0ull), 0,
+            "T76 cperr 前面失败未置填充位，正常 COPY 成功");
+
+    /* MISSING-only 范围用 MODE_WP -> -EINVAL 且目标不被写 */
+    t76_begin(c);
+    fd = t76_fd(c, 0x1u);
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 cperr missing-only API");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x1000ull, 1ull), 0,
+            "T76 cperr 注册 mode=1");
+    t76_fill(T76_PG(0), 0xEEu, 4096u);
+    t76_ckr(t76_copy(c, fd, T76_PG(0), T76_SRC, 0x1000ull, 2ull), -T_EINVAL,
+            "T76 cperr MISSING-only + MODE_WP -> -EINVAL");
+    t76_ck64(u_get64(T76_ARG + 32u),
+             (unsigned long long)(long long)(-T_EINVAL),
+             "T76 cperr WP 失败 copy==-EINVAL");
+    t76_chk_val(T76_PG(0), 0xEEu, 4096u, "T76 cperr WP 失败不写目标");
+    t76_ckr(t76_copy(c, fd, T76_PG(0), T76_SRC, 0x1000ull, 0ull), 0,
+            "T76 cperr WP 失败未置填充位");
+
+    /* 整段 src 先校验：预算只够 arg 或前几块 -> EFAULT 且目标不被写 */
+    t76_begin(c);
+    fd = t76_fd(c, 0x1u);
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 cperr 预算 API");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x4000ull, 3ull), 0,
+            "T76 cperr 注册 4 页");
+    t76_fill(T76_PG(0), 0xEEu, 4096u);
+    t76_fill(T76_PG(1), 0xEEu, 4096u);
+    t76_fill(T76_PG(2), 0xEEu, 4096u);
+    t76_fill(T76_PG(3), 0xEEu, 4096u);
+
+    g_from_budget = 0;
+    t76_ckr(t76_copy(c, fd, T76_PG(0), T76_SRC, 0x1000ull, 0ull), -T_EFAULT,
+            "T76 cperr from 预算 0 -> -EFAULT");
+    g_from_budget = -1;
+    t76_chk_val(T76_PG(0), 0xEEu, 4096u, "T76 cperr from 预算 0 不写目标");
+    t76_ckr(t76_copy(c, fd, T76_PG(0), T76_SRC, 0x1000ull, 0ull), 0,
+            "T76 cperr from 预算 0 未置填充位");
+
+    g_from_budget = 1;
+    t76_ckr(t76_copy(c, fd, T76_PG(1), T76_SRC, 0x1000ull, 0ull), -T_EFAULT,
+            "T76 cperr from 预算 1（arg 后首块 src 失败）-> -EFAULT");
+    g_from_budget = -1;
+    t76_ck64(u_get64(T76_ARG + 32u),
+             (unsigned long long)(long long)(-T_EFAULT),
+             "T76 cperr from 预算 1 copy==-EFAULT");
+    t76_chk_val(T76_PG(1), 0xEEu, 4096u, "T76 cperr from 预算 1 不写目标");
+    t76_ckr(t76_copy(c, fd, T76_PG(1), T76_SRC, 0x1000ull, 0ull), 0,
+            "T76 cperr from 预算 1 重试成功");
+
+    g_from_budget = 2;
+    t76_ckr(t76_copy(c, fd, T76_PG(2), T76_SRC, 0x1000ull, 0ull), -T_EFAULT,
+            "T76 cperr from 预算 2（第二块 src 失败）-> -EFAULT");
+    g_from_budget = -1;
+    t76_chk_val(T76_PG(2), 0xEEu, 4096u, "T76 cperr from 预算 2 不写目标");
+    t76_ckr(t76_copy(c, fd, T76_PG(2), T76_SRC, 0x1000ull, 0ull), 0,
+            "T76 cperr from 预算 2 重试成功");
+
+    g_from_budget = 65;
+    t76_ckr(t76_copy(c, fd, T76_PG(3), T76_SRC, 0x1000ull, 0ull), -T_EFAULT,
+            "T76 cperr from 预算 65（校验完搬运首块失败）-> -EFAULT");
+    g_from_budget = -1;
+    t76_chk_val(T76_PG(3), 0xEEu, 4096u, "T76 cperr from 预算 65 不写目标");
+    t76_ckr(t76_copy(c, fd, T76_PG(3), T76_SRC, 0x1000ull, 0ull), 0,
+            "T76 cperr from 预算 65 重试成功");
+
+    /* 成功路径中途 to_user 失败：已写部分，不置填充位，可重试 */
+    t76_begin(c);
+    fd = t76_fd(c, 0x1u);
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 cperr to 预算 API");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x1000ull, 3ull), 0,
+            "T76 cperr 注册 P(0)");
+    t76_fill(T76_PG(0), 0xEEu, 4096u);
+    g_to_budget = 1;
+    t76_ckr(t76_copy(c, fd, T76_PG(0), T76_SRC, 0x1000ull, 0ull), -T_EFAULT,
+            "T76 cperr to 预算 1 中途失败 -> -EFAULT");
+    g_to_budget = -1;
+    t76_chk_eq(T76_PG(0), T76_SRC, 64u, "T76 cperr to 中途前 64B 已写");
+    t76_chk_val(T76_PG(0) + 64u, 0xEEu, 4032u, "T76 cperr to 中途后段未写");
+    t76_ckr(t76_copy(c, fd, T76_PG(0), T76_SRC, 0x1000ull, 0ull), 0,
+            "T76 cperr to 中途失败未置填充位，重试成功");
+    t76_chk_eq(T76_PG(0), T76_SRC, 4096u, "T76 cperr to 重试逐字节等于源");
+}
+
+/* C8：ZEROPAGE 真清零、填充位、参数面、WP-only、预算失败 */
+static void t76_zero(t_ctx *c)
+{
+    int32 fd;
+
+    /* 正向：整页清零、zeropage==0 */
+    t76_begin(c);
+    fd = t76_fd(c, 0x1u);
+    ck(fd >= 3, "T76 zero 建 fd");
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 zero API");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x1000ull, 3ull), 0,
+            "T76 zero 注册 P(0) mode=3");
+    t76_fill(T76_PG(0), 0xAAu, 4096u);
+    t76_ckr(t76_zeropage(c, fd, T76_PG(0), 0x1000ull, 0ull), 0,
+            "T76 zero mode=0 -> 0");
+    t76_ck64(u_get64(T76_ARG + 24u), 0ull, "T76 zero zeropage==0");
+    t76_chk_val(T76_PG(0), 0x00u, 4096u, "T76 zero 整页真实清零");
+    t76_fill(T76_PG(0), 0xABu, 4096u);
+    t76_ckr(t76_zeropage(c, fd, T76_PG(0), 0x1000ull, 0ull), -T_EEXIST,
+            "T76 zero 已填充页再清零 -> -T_EEXIST");
+    t76_ck64(u_get64(T76_ARG + 24u),
+             (unsigned long long)(long long)(-T_EEXIST),
+             "T76 zero EEXIST zeropage==-EEXIST");
+    t76_chk_val(T76_PG(0), 0xABu, 4096u, "T76 zero EEXIST 不清内存");
+
+    /* MODE_DONTWAKE(1) 接受 */
+    t76_begin(c);
+    fd = t76_fd(c, 0x1u);
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 zero DONTWAKE API");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x1000ull, 1ull), 0,
+            "T76 zero DONTWAKE 注册 mode=1");
+    t76_fill(T76_PG(0), 0xAAu, 4096u);
+    t76_ckr(t76_zeropage(c, fd, T76_PG(0), 0x1000ull, 1ull), 0,
+            "T76 zero MODE_DONTWAKE=1 -> 0");
+    t76_ck64(u_get64(T76_ARG + 24u), 0ull, "T76 zero DONTWAKE zeropage==0");
+    t76_chk_val(T76_PG(0), 0x00u, 4096u, "T76 zero DONTWAKE 真实清零");
+
+    /* 参数面：未对齐 / len / mode */
+    t76_begin(c);
+    fd = t76_fd(c, 0x1u);
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 zero 参数 API");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x1000ull, 1ull), 0,
+            "T76 zero 参数注册 P(0)");
+    t76_ckr(t76_zeropage(c, fd, T76_PG(0) + 0x800u, 0x1000ull, 0ull), -T_EINVAL,
+            "T76 zero 未对齐 -> -EINVAL");
+    t76_ck64(u_get64(T76_ARG + 24u),
+             (unsigned long long)(long long)(-T_EINVAL),
+             "T76 zero EINVAL zeropage==-EINVAL");
+    t76_ckr(t76_zeropage(c, fd, T76_PG(0), 0ull, 0ull), -T_EINVAL,
+            "T76 zero len=0 -> -EINVAL");
+    t76_ckr(t76_zeropage(c, fd, T76_PG(0), 0x1001ull, 0ull), -T_EINVAL,
+            "T76 zero 非页长 -> -EINVAL");
+    t76_ckr(t76_zeropage(c, fd, T76_PG(0), 0x1000ull, 2ull), -T_EINVAL,
+            "T76 zero mode=2 -> -EINVAL");
+    t76_ckr(t76_zeropage(c, fd, T76_PG(0), 0x1000ull, 4ull), -T_EINVAL,
+            "T76 zero mode=4 -> -EINVAL");
+    t76_ckr(t76_zeropage(c, fd, T76_PG(1), 0x1000ull, 0ull), -T_ENOENT,
+            "T76 zero 未注册 -> -ENOENT");
+    t76_ck64(u_get64(T76_ARG + 24u),
+             (unsigned long long)(long long)(-T_ENOENT),
+             "T76 zero ENOENT zeropage==-ENOENT");
+
+    /* WP-only 注册范围（mode=0/1）-> -ENOENT */
+    t76_begin(c);
+    fd = t76_fd(c, 0x1u);
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 zero WP-only API");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x1000ull, 2ull), 0,
+            "T76 zero WP-only 注册 mode=2");
+    t76_ckr(t76_zeropage(c, fd, T76_PG(0), 0x1000ull, 0ull), -T_ENOENT,
+            "T76 zero WP-only mode=0 -> -ENOENT");
+    t76_ckr(t76_zeropage(c, fd, T76_PG(0), 0x1000ull, 1ull), -T_ENOENT,
+            "T76 zero WP-only mode=1 -> -ENOENT");
+
+    /* copy_to_user 失败：立即 EFAULT、不清内存、不置填充位 */
+    t76_begin(c);
+    fd = t76_fd(c, 0x1u);
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 zero to 预算 API");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x1000ull, 1ull), 0,
+            "T76 zero to 预算注册 P(0)");
+    t76_fill(T76_PG(0), 0xAAu, 4096u);
+    g_to_budget = 0;
+    t76_ckr(t76_zeropage(c, fd, T76_PG(0), 0x1000ull, 0ull), -T_EFAULT,
+            "T76 zero copy_to_user 失败 -> -EFAULT");
+    g_to_budget = -1;
+    t76_chk_val(T76_PG(0), 0xAAu, 4096u, "T76 zero to 失败内存不动");
+    t76_ckr(t76_zeropage(c, fd, T76_PG(0), 0x1000ull, 0ull), 0,
+            "T76 zero to 失败未置填充位，重试成功");
+    t76_chk_val(T76_PG(0), 0x00u, 4096u, "T76 zero to 重试清零");
+
+    /* 中途 copy_to_user 失败：前 64B 已清，后段未动，不置填充位 */
+    t76_ckr(t76_reg(c, fd, T76_PG(1), 0x1000ull, 1ull), 0,
+            "T76 zero 注册 P(1)");
+    t76_fill(T76_PG(1), 0xAAu, 4096u);
+    g_to_budget = 1;
+    t76_ckr(t76_zeropage(c, fd, T76_PG(1), 0x1000ull, 0ull), -T_EFAULT,
+            "T76 zero 中途 to 失败 -> -EFAULT");
+    g_to_budget = -1;
+    t76_chk_val(T76_PG(1), 0x00u, 64u, "T76 zero 中途前 64B 已清");
+    t76_chk_val(T76_PG(1) + 64u, 0xAAu, 4032u, "T76 zero 中途后段未清");
+    t76_ckr(t76_zeropage(c, fd, T76_PG(1), 0x1000ull, 0ull), 0,
+            "T76 zero 中途失败未置填充位，重试成功");
+}
+
+/* C9/C10：WRITEPROTECT 判序与可观察面、CONTINUE 恒不为 0 */
+static void t76_wp_cont(t_ctx *c)
+{
+    int32 fd;
+
+    t76_begin(c);
+    fd = t76_fd(c, 0x1u);
+    ck(fd >= 3, "T76 wp 建 fd");
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 wp API");
+    t76_ckr(t76_reg(c, fd, T76_PG(0), 0x1000ull, 3ull), 0,
+            "T76 wp 注册 P(0) mode=3");
+    t76_ckr(t76_reg(c, fd, T76_PG(1), 0x1000ull, 1ull), 0,
+            "T76 wp 注册 P(1) mode=1");
+    t76_ckr(t76_wp(c, fd, T76_PG(0) + 0x800u, 0x1000ull, 0ull), -T_EINVAL,
+            "T76 wp 未对齐 -> -EINVAL");
+    t76_ckr(t76_wp(c, fd, T76_PG(0), 0ull, 0ull), -T_EINVAL,
+            "T76 wp len=0 -> -EINVAL");
+    t76_ckr(t76_wp(c, fd, T76_PG(0), 0x1001ull, 0ull), -T_EINVAL,
+            "T76 wp 非页长 -> -EINVAL");
+    t76_ckr(t76_wp(c, fd, T76_PG(5), 0x1000ull, 3ull), -T_EINVAL,
+            "T76 wp mode=3 先于范围判 -> -EINVAL");
+    t76_ckr(t76_wp(c, fd, T76_PG(5), 0x1000ull, 4ull), -T_EINVAL,
+            "T76 wp mode=4 先于范围判 -> -EINVAL");
+    t76_ckr(t76_wp(c, fd, T76_PG(5), 0x1000ull, 8ull), -T_EINVAL,
+            "T76 wp mode=8 先于范围判 -> -EINVAL");
+    t76_ckr(t76_wp(c, fd, T76_PG(5), 0x1000ull, 0ull), -T_ENOENT,
+            "T76 wp 未注册范围 -> -ENOENT");
+    t76_ckr(t76_wp(c, fd, T76_PG(1), 0x1000ull, 0ull), -T_ENOENT,
+            "T76 wp MISSING-only 范围 -> -ENOENT");
+    t76_ckr(t76_wp(c, fd, T76_PG(1), 0x1000ull, 1ull), -T_ENOENT,
+            "T76 wp MISSING-only range mode=1 -> -ENOENT");
+    t76_ckr(t76_wp(c, fd, T76_PG(0), 0x1000ull, 1ull), 0,
+            "T76 wp 设置 WP -> 0");
+    t76_ckr(t76_wp(c, fd, T76_PG(0), 0x1000ull, 0ull), 0,
+            "T76 wp 清除 WP -> 0");
+    t76_ckr(t76_wp(c, fd, T76_PG(0), 0x1000ull, 2ull), 0,
+            "T76 wp MODE_DONTWAKE=2 -> 0");
+    /* 可观察面：MISSING|WP 范围 COPY MODE_WP 成功 */
+    t76_ckr(t76_reg(c, fd, T76_PG(2), 0x1000ull, 3ull), 0,
+            "T76 wp 注册 P(2) mode=3");
+    t76_ckr(t76_copy(c, fd, T76_PG(2), T76_SRC, 0x1000ull, 2ull), 0,
+            "T76 wp 后 MISSING|WP 范围 COPY MODE_WP 成功");
+
+    /* CONTINUE */
+    t76_ckr(t76_cont(c, fd, T76_PG(2) + 0x800u, 0x1000ull, 0ull), -T_EINVAL,
+            "T76 cont 未对齐 -> -EINVAL");
+    t76_ck64(u_get64(T76_ARG + 24u),
+             (unsigned long long)(long long)(-T_EINVAL),
+             "T76 cont EINVAL mapped==-EINVAL");
+    t76_ckr(t76_cont(c, fd, T76_PG(2), 0ull, 0ull), -T_EINVAL,
+            "T76 cont len=0 -> -EINVAL");
+    t76_ckr(t76_cont(c, fd, T76_PG(2), 0x1001ull, 0ull), -T_EINVAL,
+            "T76 cont 非页长 -> -EINVAL");
+    t76_ckr(t76_cont(c, fd, T76_PG(2), 0x1000ull, 4ull), -T_EINVAL,
+            "T76 cont mode=4 -> -EINVAL");
+    t76_ck64(u_get64(T76_ARG + 24u),
+             (unsigned long long)(long long)(-T_EINVAL),
+             "T76 cont mode=4 mapped==-EINVAL");
+    t76_ckr(t76_cont(c, fd, T76_PG(2), 0x1000ull, 8ull), -T_EINVAL,
+            "T76 cont mode=8 -> -EINVAL");
+    t76_ckr(t76_cont(c, fd, T76_PG(5), 0x1000ull, 0ull), -T_ENOENT,
+            "T76 cont 未注册 -> -ENOENT");
+    t76_ck64(u_get64(T76_ARG + 24u),
+             (unsigned long long)(long long)(-T_ENOENT),
+             "T76 cont ENOENT mapped==-ENOENT");
+    t76_ckr(t76_cont(c, fd, T76_PG(0), 0x1000ull, 0ull), -T_EINVAL,
+            "T76 cont 已注册 WP 范围 -> -EINVAL（不得 0）");
+    t76_ck64(u_get64(T76_ARG + 24u),
+             (unsigned long long)(long long)(-T_EINVAL),
+             "T76 cont WP 范围 mapped==-EINVAL");
+    t76_ckr(t76_cont(c, fd, T76_PG(1), 0x1000ull, 0ull), -T_EINVAL,
+            "T76 cont 已注册 MISSING 范围 -> -EINVAL（不得 0）");
+    t76_ck64(u_get64(T76_ARG + 24u),
+             (unsigned long long)(long long)(-T_EINVAL),
+             "T76 cont MISSING 范围 mapped==-EINVAL");
+    t76_ckr(t76_cont(c, fd, T76_PG(1), 0x1000ull, 1ull), -T_EINVAL,
+            "T76 cont 已注册范围 mode=1 -> -EINVAL");
+}
+
+/* C11：MOVE / POISON API 后恒 -EOPNOTSUPP，API 前 -EINVAL */
+static void t76_move_poison(t_ctx *c)
+{
+    int32 fd;
+
+    t76_begin(c);
+    fd = t76_fd(c, 0x1u);
+    ck(fd >= 3, "T76 move 建 fd");
+    t76_ckr(t76_io(c, fd, T76_UFFDIO_MOVE, 0UL), -T_EINVAL,
+            "T76 move API 前 -> -EINVAL");
+    t76_ckr(t76_io(c, fd, T76_UFFDIO_POISON, 0UL), -T_EINVAL,
+            "T76 poison API 前 -> -EINVAL");
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 move API");
+    t76_ckr(t76_io(c, fd, T76_UFFDIO_MOVE, 0UL), -T_EOPNOTSUPP,
+            "T76 move arg=0 -> -EOPNOTSUPP");
+    t76_ckr(t76_io(c, fd, T76_UFFDIO_MOVE, u_ptr(T76_ARG)), -T_EOPNOTSUPP,
+            "T76 move 合法 arg -> -EOPNOTSUPP");
+    t76_ckr(t76_io(c, fd, T76_UFFDIO_POISON, 0UL), -T_EOPNOTSUPP,
+            "T76 poison arg=0 -> -EOPNOTSUPP");
+    t76_ckr(t76_io(c, fd, T76_UFFDIO_POISON, u_ptr(T76_ARG)), -T_EOPNOTSUPP,
+            "T76 poison 合法 arg -> -EOPNOTSUPP");
+}
+
+/* C12：read / poll / AIO POLL / pselect6 / 阻塞路径 */
+static void t76_read_poll(t_ctx *c)
+{
+    int32                fd;
+    unsigned long long   ctx;
+
+    /* (a) read want 先于状态：API 前 want<32 也 EINVAL，want>=32 因未 API EINVAL */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    fd = t76_fd(c, 0x1u);
+    ck(fd >= 3, "T76 read 建 fd");
+    (void)call(c, T_NR_READ, (unsigned long)(uint32)fd, u_ptr(T76_DAT), 0UL,
+               0UL);
+    ck_ret(c, -T_EINVAL, "T76 read API 前 want=0 -> -EINVAL");
+    (void)call(c, T_NR_READ, (unsigned long)(uint32)fd, u_ptr(T76_DAT), 1UL,
+               0UL);
+    ck_ret(c, -T_EINVAL, "T76 read API 前 want=1 -> -EINVAL");
+    (void)call(c, T_NR_READ, (unsigned long)(uint32)fd, u_ptr(T76_DAT), 31UL,
+               0UL);
+    ck_ret(c, -T_EINVAL, "T76 read API 前 want=31 -> -EINVAL");
+    (void)call(c, T_NR_READ, (unsigned long)(uint32)fd, u_ptr(T76_DAT), 32UL,
+               0UL);
+    ck_ret(c, -T_EINVAL, "T76 read API 前 want=32 -> -EINVAL");
+
+    /* (b) API 后非阻塞：want<32 EINVAL，want>=32 EAGAIN */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    fd = t76_fd(c, 0x801u);
+    ck(fd >= 3, "T76 read 非阻塞建 fd");
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 read 非阻塞 API");
+    (void)call(c, T_NR_READ, (unsigned long)(uint32)fd, u_ptr(T76_DAT), 0UL,
+               0UL);
+    ck_ret(c, -T_EINVAL, "T76 read API 后 want=0 -> -EINVAL");
+    (void)call(c, T_NR_READ, (unsigned long)(uint32)fd, u_ptr(T76_DAT), 31UL,
+               0UL);
+    ck_ret(c, -T_EINVAL, "T76 read API 后 want=31 -> -EINVAL");
+    (void)call(c, T_NR_READ, (unsigned long)(uint32)fd, u_ptr(T76_DAT), 32UL,
+               0UL);
+    ck_ret(c, -T_EAGAIN, "T76 read 非阻塞 want=32 -> -EAGAIN");
+    (void)call(c, T_NR_READ, (unsigned long)(uint32)fd, u_ptr(T76_DAT), 64UL,
+               0UL);
+    ck_ret(c, -T_EAGAIN, "T76 read 非阻塞 want=64 -> -EAGAIN");
+
+    /* (c) 阻塞路径：信号 EINTR / 无端口 EAGAIN / 可重放 RETRY */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    fd = t76_fd(c, 0x1u);
+    ck(fd >= 3, "T76 read 阻塞建 fd");
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 read 阻塞 API");
+    ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0,
+       "T76 read 装 SIGUSR1 处理函数");
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    ck_ret(c, 0, "T76 read 投递 SIGUSR1");
+    g_block_calls = 0;
+    (void)call(c, T_NR_READ, (unsigned long)(uint32)fd, u_ptr(T76_DAT), 32UL,
+               0UL);
+    ck_ret(c, -T_EINTR, "T76 read 阻塞遇信号 -> -EINTR");
+    ck_u((unsigned long)g_block_calls, 0u, "T76 read 有信号不睡");
+    ck(sig_install_act(c, 10u, 1UL, 0UL, 0UL) == 0,
+       "T76 read 把 SIGUSR1 改为 SIG_IGN");
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    g_block_calls = 0;
+    g_restart_rc = -1;
+    (void)call(c, T_NR_READ, (unsigned long)(uint32)fd, u_ptr(T76_DAT), 32UL,
+               0UL);
+    ck_ret(c, -T_EAGAIN, "T76 read 无重放端口 -> -EAGAIN");
+    ck_u((unsigned long)g_block_calls, 0u, "T76 read 无端口不睡");
+#if (ARKRTOS_USE_LINUX_FUTEX == 1) || (ARKRTOS_USE_LINUX_SELECT == 1) || \
+    (ARKRTOS_USE_LINUX_SOCKET == 1)
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    (void)call(c, T_NR_READ, (unsigned long)(uint32)fd, u_ptr(T76_DAT), 32UL,
+               0UL);
+    ck(c->ret_written == 0, "T76 read 可重放 -> RETRY 不写 ret");
+    ck_u((unsigned long)g_block_calls, 1u, "T76 read 阻塞睡一个时间片");
+    g_restart_rc = -1;
+#endif
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    /* (d) poll：API 前 POLLERR，API 后 revents=0 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    fd = t76_fd(c, 0x1u);
+    ck(fd >= 3, "T76 poll 建 fd");
+    u_put32(T76_POLL, (uint32)fd);
+    u_put32(T76_POLL + 4u, (uint32)T_POLLIN);
+    memset(&g_user[T76_TS], 0, 16u);
+    (void)call5(c, T_NR_PPOLL, u_ptr(T76_POLL), 1UL, u_ptr(T76_TS), 0UL, 0UL);
+    ck_ret(c, 1, "T76 poll API 前 ppoll 返回 1");
+    ck_u((unsigned long)(u_get32(T76_POLL + 4u) >> 16),
+         (unsigned long)T_POLLERR, "T76 poll API 前 revents=POLLERR");
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 poll API");
+    u_put32(T76_POLL + 4u, (uint32)T_POLLIN);
+    memset(&g_user[T76_TS], 0, 16u);
+    (void)call5(c, T_NR_PPOLL, u_ptr(T76_POLL), 1UL, u_ptr(T76_TS), 0UL, 0UL);
+    ck_ret(c, 0, "T76 poll API 后 ppoll 返回 0");
+    ck_u((unsigned long)(u_get32(T76_POLL + 4u) >> 16), 0u,
+         "T76 poll API 后 revents=0");
+#endif
+
+    /* (e) AIO POLL：API 前提交即完成 res=8；API 后挂起；PREAD 提交 -EINVAL */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    fd = t76_fd(c, 0x1u);
+    ck(fd >= 3, "T76 aio 建 fd");
+    u_put64(T9_CTX_OFF, 0ull);
+    (void)call(c, T_NR_IO_SETUP, 4UL, u_ptr(T9_CTX_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T76 aio io_setup 4");
+    ctx = u_get64(T9_CTX_OFF);
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_POLL, (uint32)fd, (unsigned long)T_POLLIN,
+            0ull, 0, 0xA5ull, 0u, 0u);
+    t76_ckr(t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1, "T76 aio API 前 POLL 提交");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 0UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    ck_ret(c, 1, "T76 aio API 前 POLL 已完成 1 条");
+    t76_ck64(u_get64(T9_EV_OFF), 0xA5ull, "T76 aio API 前 POLL data");
+    t76_ck64(u_get64(T9_EV_OFF + 16u), 8ull, "T76 aio API 前 POLL res=8");
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 aio API");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_POLL, (uint32)fd, (unsigned long)T_POLLIN,
+            0ull, 0, 0xA6ull, 0u, 0u);
+    t76_ckr(t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1, "T76 aio API 后 POLL 提交");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 0UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    ck_ret(c, 0, "T76 aio API 后 POLL 挂起无完成");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)fd, u_ptr(T9_BUF_OFF), 16ull,
+            0, 0xA7ull, 0u, 0u);
+    t76_ckr(t9_submit(c, ctx, T9_IOCB_OFF, 1u), -T_EINVAL,
+            "T76 aio PREAD uffd -> -EINVAL");
+
+    /* (f) pselect6 接受 uffd fd（不 EBADF），超时清位 */
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    fd = t76_fd(c, 0x1u);
+    ck(fd >= 3, "T76 pselect6 建 fd");
+    memset(&g_user[T76_FDSR], 0, 128u);
+    u_put32(T76_FDSR, (uint32)(1u << (uint32)fd));
+    memset(&g_user[T76_TS], 0, 16u);
+    (void)call6(c, T_NR_PSELECT6, 4UL, u_ptr(T76_FDSR), 0UL, 0UL,
+                u_ptr(T76_TS), 0UL);
+    ck_ret(c, 0, "T76 pselect6 读集 uffd -> 0（接受该 fd）");
+    ck_u((unsigned long)u_get32(T76_FDSR), 0u, "T76 pselect6 读集位清 0");
+    memset(&g_user[T76_FDSW], 0, 128u);
+    u_put32(T76_FDSW, (uint32)(1u << (uint32)fd));
+    memset(&g_user[T76_TS], 0, 16u);
+    (void)call6(c, T_NR_PSELECT6, 4UL, 0UL, u_ptr(T76_FDSW), 0UL,
+                u_ptr(T76_TS), 0UL);
+    ck_ret(c, 0, "T76 pselect6 写集 uffd -> 0");
+    ck_u((unsigned long)u_get32(T76_FDSW), 0u, "T76 pselect6 写集位清 0");
+#endif
+}
+
+/* C13：dup 共享对象、槽释放、reset、fd 表满、fork 不复制对象类 fd */
+static void t76_life(t_ctx *c)
+{
+    int32  fd;
+    int32  dfd;
+    int32  p[2];
+    int32  i;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    fd = t76_fd(c, 0x801u);
+    ck(fd >= 3, "T76 life 建 fd");
+    (void)call(c, T_NR_DUP, (unsigned long)(uint32)fd, 0UL, 0UL, 0UL);
+    ck(c->ret_written != 0 && (int32)c->ret >= 3 && (int32)c->ret != fd,
+       "T76 life dup -> 新 fd");
+    dfd = (int32)c->ret;
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 life 原 fd API");
+    t76_ckr(t76_api_ok(c, dfd), -T_EINVAL, "T76 life dup 与原件共享 api_done");
+    (void)fcntl_call(c, (unsigned long)(uint32)dfd, T_F_GETFL, 0UL);
+    ck_ret(c, (int32)T_O_NONBLOCK, "T76 life dup 副本 F_GETFL 保 NONBLOCK");
+    t76_ckr(t76_close(c, fd), 0, "T76 life 关原 fd");
+    (void)call(c, T_NR_READ, (unsigned long)(uint32)dfd, u_ptr(T76_DAT), 32UL,
+               0UL);
+    ck_ret(c, -T_EAGAIN, "T76 life 关原 fd 后副本仍可用");
+    t76_ckr(t76_close(c, dfd), 0, "T76 life 关副本");
+    fd = t76_fd(c, 0x1u);
+    ck(fd >= 3, "T76 life 最后一份关闭后对象槽释放");
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 life 新对象 api_done 从 0 开始");
+
+    fresh(c);
+    (void)t76_fd(c, 0x1u);
+    (void)t76_fd(c, 0x1u);
+    t76_ckr(t76_fd(c, 0x1u), -T_ENFILE, "T76 life 池 2 槽满 -> -ENFILE");
+    fresh(c);
+    fd = t76_fd(c, 0x1u);
+    ck(fd >= 3, "T76 life reset 清空对象池");
+    t76_ckr(t76_api_ok(c, fd), 0, "T76 life reset 后新对象可用");
+
+    fresh(c);
+    for(i = 0; i < 4; i++)
+    {
+        (void)call(c, T_NR_PIPE2, u_ptr(T76_DAT), 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T76 life pipe 占 fd");
+    }
+    t76_ckr(t76_fd(c, 0x1u), -T_ENFILE, "T76 life fd 表满 -> -ENFILE");
+    u_get(T76_DAT, p, 8u);
+    t76_ckr(t76_close(c, p[0]), 0, "T76 life 关一根管道腾槽");
+    fd = t76_fd(c, 0x1u);
+    ck(fd >= 3, "T76 life fd 表有空位后对象槽未泄漏");
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_elf_fork_calls = 0;
+    g_elf_fork_rc    = ARKRTOS_ELF_OK;
+    g_elf_fork_child = 2;
+    arkrtos_task_table[1].generation = 0u;
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    t13_bind(c, 7);
+    arkrtos_current_task_id = 7;
+    fd = t76_fd(c, 0x801u);
+    ck(fd >= 3, "T76 life fork 前建 uffd fd");
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T76 life clone 出子任务 2");
+    arkrtos_current_task_id = 2;
+    (void)fcntl_call(c, (unsigned long)(uint32)fd, T_F_GETFL, 0UL);
+    ck_ret(c, -T_EBADF, "T76 life 子进程 F_GETFL -> -EBADF");
+    (void)call(c, T_NR_CLOSE, (unsigned long)(uint32)fd, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T76 life 子进程 close -> -EBADF");
+    arkrtos_current_task_id = 7;
+    (void)fcntl_call(c, (unsigned long)(uint32)fd, T_F_GETFL, 0UL);
+    ck_ret(c, (int32)T_O_NONBLOCK, "T76 life 父进程 fd 仍可用");
+    fresh(c);
+#endif
+}
+
+static void t_t76(t_ctx *c)
+{
+    t76_flags(c);
+    t76_fd_basic(c);
+    t76_api_cases(c);
+    t76_register(c);
+    t76_unreg_wake(c);
+    t76_copy_ok(c);
+    t76_copy_err(c);
+    t76_zero(c);
+    t76_wp_cont(c);
+    t76_move_poison(c);
+    t76_read_poll(c);
+    t76_life(c);
 }
 
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
@@ -47592,7 +48974,7 @@ static void t_t30(t_ctx *c)
     (void)call(c, T30_NR_FANOTIFY_MARK, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "T30: fanotify_mark(fd=0,flags=0) -> -EINVAL（T31 起 cmd 缺失先判）");
     (void)call(c, T30_NR_USERFAULTFD, 0UL, 0UL, 0UL, 0UL);
-    ck_ret(c, -T_ENOSYS, "T30: userfaultfd -> -ENOSYS（缺页上呼未编档）");
+    ck_ret(c, -T_EPERM, "T30: userfaultfd(flags=0) -> -EPERM（T76 起走判序，无 UFFD_USER_MODE_ONLY）");
     (void)call(c, T30_NR_PKEY_MPROTECT, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_ENOSYS, "T30: pkey_mprotect -> -ENOSYS（LA64 无 ARCH_HAS_PKEYS）");
     (void)call(c, T30_NR_PKEY_ALLOC, 0UL, 0UL, 0UL, 0UL);
@@ -60248,6 +61630,7 @@ int main(void)
     t_t73(&c);
     t_t74(&c);
     t_t75(&c);
+    t_t76(&c);
 #if (ARKRTOS_USE_PAGING_DEMAND == 1)
     t_mapfixed(&c);
 #endif

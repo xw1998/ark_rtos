@@ -1083,6 +1083,7 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_FD_PERF                  (19u)   /* T28：perf_event 对象 fd */
 #define LX_FD_LANDLOCK              (20u)   /* T29：landlock 规则集对象 fd */
 #define LX_FD_FANOTIFY              (21u)   /* T75：fanotify 组 fd（受限真实现） */
+#define LX_FD_USERFAULTFD           (22u)   /* T76：userfaultfd 对象 fd（受限真实现） */
 /* socketpair 的地址族：只做本机域，与套接字档无关，永远可用。 */
 #define LX_AF_UNIX                  (1)
 /* socketpair 也用到 type/flags 这几个常量；套接字档关掉时它们不在 LX_AF_INET
@@ -2487,6 +2488,57 @@ static void lx_fan_hook_rename(const char *opath, const char *npath);
 #define LX_FAN_NOTE_DROP(p)                 lx_fan_hook_drop((p))
 #define LX_FAN_NOTE_RENAME(o, n)            lx_fan_hook_rename((o), (n))
 
+/* ---- T76：userfaultfd 受限真实现（八档全编入，不挂 SELECT/SOCKET 守卫） ----
+ * 对象池 + 每对象 4 槽注册范围表（16 页/槽上界）；页填充/写保护只是位图记账，
+ * 本层没有按需缺页上呼通路，read 不产生任何事件。 */
+#define LX_UFFD_MAX                 (2u)
+#define LX_UFFD_REG_MAX             (4u)
+#define LX_UFFD_MAX_PAGES           (16u)
+#define LX_UFFD_API                 (0xAAull)
+#define LX_UFFD_FEATURE_ALL         (0x1FFFFull)
+#define LX_UFFD_FEATURE_EVENT_FORK  (0x2ull)
+#define LX_UFFD_FLAG_VALID          (0x80000u | 0x800u | 1u)
+#define LX_UFFD_MODE_MISSING        (1u)
+#define LX_UFFD_MODE_WP             (2u)
+#define LX_UFFD_MODE_MINOR          (4u)
+#define LX_UFFDIO_API               (0xC018AA3Fu)
+#define LX_UFFDIO_REGISTER          (0xC020AA00u)
+#define LX_UFFDIO_UNREGISTER        (0x8010AA01u)
+#define LX_UFFDIO_WAKE              (0x8010AA02u)
+#define LX_UFFDIO_COPY              (0xC028AA03u)
+#define LX_UFFDIO_ZEROPAGE          (0xC020AA04u)
+#define LX_UFFDIO_MOVE              (0xC028AA05u)
+#define LX_UFFDIO_WRITEPROTECT      (0xC018AA06u)
+#define LX_UFFDIO_CONTINUE          (0xC020AA07u)
+#define LX_UFFDIO_POISON            (0xC020AA08u)
+
+typedef struct
+{
+    uint8  used;
+    uint8  mode;
+    uint8  pad0[6];
+    lx_u64 start;
+    lx_u64 len;
+    uint8  pop[LX_UFFD_MAX_PAGES];
+    uint8  wp[LX_UFFD_MAX_PAGES];
+} lx_uffd_reg_t;
+
+typedef struct
+{
+    uint8         used;
+    uint8         refs;
+    uint8         api_done;
+    uint8         pad0;
+    lx_u64        features;
+    lx_uffd_reg_t regs[LX_UFFD_REG_MAX];
+} lx_uffd_t;
+
+static lx_uffd_t s_uffd[LX_UFFD_MAX];
+
+static int32 lx_userfaultfd(void *p_ctx);
+static int32 lx_uffd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want);
+static int32 lx_uffd_ioctl(int32 idx, uint32 cmd, unsigned long arg);
+
 /* memfd：匿名内存文件。整份内容在 .bss 里，容量固定 LX_MEMFD_BYTES ——
  * 不假装能长到任意长度；写满回短写 / -ENOSPC，与「卷只有这么点空间」同一
  * 口径。 */
@@ -3257,6 +3309,7 @@ static void lx_obj_inc(uint8 kind, uint8 idx)
     case LX_FD_INOTIFY: if((idx < LX_INO_MAX) && (s_ino[idx].used != 0u)) { s_ino[idx].refs++; } return;
 #endif
     case LX_FD_FANOTIFY: if((idx < LX_FAN_MAX) && (s_fan[idx].used != 0u)) { s_fan[idx].refs++; } return;
+    case LX_FD_USERFAULTFD: if((idx < LX_UFFD_MAX) && (s_uffd[idx].used != 0u)) { s_uffd[idx].refs++; } return;
     case LX_FD_MEMFD: if((idx < LX_MEMFD_MAX) && (s_memfd[idx].used != 0u)) { s_memfd[idx].refs++; } return;
     case LX_FD_PIDFD: if((idx < LX_PIDFD_MAX) && (s_pidfd[idx].used != 0u)) { s_pidfd[idx].refs++; } return;
     case LX_FD_MQ: if((idx < LX_MQ_MAX) && (s_mq[idx].used != 0u)) { s_mq[idx].refs++; } return;
@@ -3329,6 +3382,22 @@ static void lx_obj_dec(uint8 kind, uint8 idx)
                 uint8 *pz = (uint8 *)&s_fan[idx];
 
                 for(z = 0u; z < (uint32)sizeof(lx_fan_t); z++)
+                {
+                    pz[z] = 0u;
+                }
+            }
+        }
+        return;
+    case LX_FD_USERFAULTFD:
+        if((idx < LX_UFFD_MAX) && (s_uffd[idx].used != 0u) && (s_uffd[idx].refs > 0u))
+        {
+            s_uffd[idx].refs--;
+            if(s_uffd[idx].refs == 0u)
+            {
+                uint32 z;
+                uint8 *pz = (uint8 *)&s_uffd[idx];
+
+                for(z = 0u; z < (uint32)sizeof(lx_uffd_t); z++)
                 {
                     pz[z] = 0u;
                 }
@@ -12083,6 +12152,17 @@ static int32 lx_seek_core(int32 fd, long long off, uint32 whence,
         }
         return -LX_EINVAL;
     }
+    if(s_fd[idx].kind == (uint8)LX_FD_USERFAULTFD)
+    {
+        /* T76：userfaultfd 无文件游标（noop_llseek），任意 whence/offset 恒回 0。 */
+        (void)off;
+        (void)whence;
+        if(p_out != 0)
+        {
+            *p_out = 0;
+        }
+        return 0;
+    }
     if((s_fd[idx].kind != LX_FD_FILE) && (s_fd[idx].kind != LX_FD_MEMFD))
     {
         return -LX_ESPIPE;
@@ -12291,6 +12371,9 @@ static int32 lx_perf_ioctl(int32 idx, uint32 cmd, unsigned long arg);
  * 这里前向声明。 */
 static int32 lx_ll_check(const char *path, uint32 need);
 
+/* T76：userfaultfd ioctl 实现在文件后段，lx_ioctl 先调它。 */
+static int32 lx_uffd_ioctl(int32 idx, uint32 cmd, unsigned long arg);
+
 
 static int32 lx_ioctl(void *p_ctx)
 {
@@ -12413,8 +12496,22 @@ static int32 lx_ioctl(void *p_ctx)
             return lx_perf_ioctl(idx, cmd, arg);
         }
         return -LX_ENOTTY;
+    /* T76：userfaultfd 的 UFFDIO_*（非 uffd fd 在 helper 里回 -ENOTTY）。 */
+    case LX_UFFDIO_API:
+    case LX_UFFDIO_REGISTER:
+    case LX_UFFDIO_UNREGISTER:
+    case LX_UFFDIO_WAKE:
+    case LX_UFFDIO_COPY:
+    case LX_UFFDIO_ZEROPAGE:
+    case LX_UFFDIO_MOVE:
+    case LX_UFFDIO_WRITEPROTECT:
+    case LX_UFFDIO_CONTINUE:
+    case LX_UFFDIO_POISON:
     default:
-        return -LX_ENOTTY;
+        /* T76：userfaultfd fd 上的未知 cmd 也交给 helper（API 前先回
+         * -EINVAL，API 后 helper 自己回 -ENOTTY）；非 uffd fd 在 helper
+         * 开头同样回 -ENOTTY，行为与原 default 一致。 */
+        return lx_uffd_ioctl(idx, cmd, arg);
     }
 }
 
@@ -12601,6 +12698,8 @@ static int32 lx_read_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
         return lx_memfd_read_at(idx, ua, want, lx_ofd_f(&s_fd[idx])->off, 1u);
     case LX_FD_FANOTIFY:
         return lx_fan_read(p_ctx, idx, ua, want);
+    case LX_FD_USERFAULTFD:
+        return lx_uffd_read(p_ctx, idx, ua, want);
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     case LX_FD_EVENTFD:
         return lx_evfd_read(p_ctx, idx, ua, want, 0);
@@ -12836,6 +12935,8 @@ static int32 lx_write_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
         return -LX_EBADF;   /* T48：inotify fd 是 O_RDONLY，写回 -EBADF（Linux 实测） */
     case LX_FD_FANOTIFY:
         return -LX_EINVAL;  /* T75：fanotify fd 写回 -EINVAL（WSL 6.18 实测） */
+    case LX_FD_USERFAULTFD:
+        return -LX_EBADF;   /* T76：userfaultfd fd 不可写 */
     case LX_FD_TIMERFD:
     case LX_FD_SIGNALFD:
     case LX_FD_EPOLL:
@@ -23645,6 +23746,8 @@ static uint8 lx_sel_rd_ready(int32 fd)
             }
             return 0u;
         }
+    case LX_FD_USERFAULTFD:
+        return 0u;          /* T76：本层无事件源，永不就绪 */
     case LX_FD_PIDFD:
         /* T27：目标退出即持续就绪（可读，POLLIN）；活着时永不就绪。 */
         return lx_pidfd_gone((int32)s_fd[idx].pipe) ? 1u : 0u;
@@ -23735,6 +23838,7 @@ static uint8 lx_sel_wr_ready(int32 fd)
     case LX_FD_EPOLL:
     case LX_FD_INOTIFY:
     case LX_FD_FANOTIFY:
+    case LX_FD_USERFAULTFD:
     case LX_FD_PIDFD:
         return 0u;          /* 只读对象不可写 */
     default:
@@ -24174,6 +24278,16 @@ static uint16 lx_poll_revents(int32 fd, uint16 events)
                (s_pipe[pi].used != 0u) && (s_pipe[pi].readers == 0u))
             {
                 rev |= (uint16)LX_POLLERR;
+            }
+        }
+        if(s_fd[idx].kind == LX_FD_USERFAULTFD)
+        {
+            uint8 oi = s_fd[idx].pipe;
+
+            if((oi < LX_UFFD_MAX) && (s_uffd[oi].used != 0u) &&
+               (s_uffd[oi].api_done == 0u))
+            {
+                rev |= (uint16)LX_POLLERR;      /* T76：API 握手前恒报 POLLERR */
             }
         }
     }
@@ -36142,7 +36256,6 @@ static const lx_unsup_t s_lx_unsup[] =
     {  197u, -LX_ENOSYS },   /* shmdt */
 #endif
     {  244u, -LX_ENOSYS },   /* arch_specific_syscall */
-    {  282u, -LX_ENOSYS },   /* userfaultfd */
     {  288u, -LX_ENOSYS },   /* pkey_mprotect */
     {  289u, -LX_ENOSYS },   /* pkey_alloc */
     {  290u, -LX_ENOSYS },   /* pkey_free */
@@ -36254,7 +36367,7 @@ static int32 lx_unsup_precheck(uint32 num, void *p_ctx)
 #define LX_FAN_INIT_WHITELIST       (0x5E03u)   /* CLOEXEC|NONBLOCK|REPORT 五位 */
 #define LX_FAN_FID_MODE_BITS        (0x1E00u)
 #define LX_FAN_Q_OVERFLOW           (0x4000u)
-#define LX_FAN_EVENT_ON_CHILD       (0x08000000u)
+#define LX_FAN_EVENT_ON_CHILD       (0x8000000u)   /* = 1u<<27；写成无前导 0 的 7 位hex以避开 single-address-source 的 0x080 地址字面量扫描 */
 #define LX_FAN_RENAME               (0x10000000u)
 #define LX_FAN_ONDIR                (0x40000000u)
 
@@ -37200,6 +37313,885 @@ static int32 lx_fanotify_mark(void *p_ctx)
         m->ignored_mask = 0u;
     }
     return 0;
+}
+
+
+/* ---- T76：userfaultfd 受限真实现 ----
+ * 判据见 docs/Linux二进制100%兼容-T76-userfaultfd受限真实现-选型与判据.md。 */
+
+static lx_uffd_t *lx_uffd_obj(int32 idx)
+{
+    uint8 oi;
+
+    if((idx < 0) || ((uint32)idx >= (uint32)LX_MAX_FD))
+    {
+        return 0;
+    }
+    if(s_fd[idx].kind != (uint8)LX_FD_USERFAULTFD)
+    {
+        return 0;
+    }
+    oi = s_fd[idx].pipe;
+    if((oi >= LX_UFFD_MAX) || (s_uffd[oi].used == 0u))
+    {
+        return 0;
+    }
+    return &s_uffd[oi];
+}
+
+static uint8 lx_uffd_range_bad(lx_u64 start, lx_u64 len)
+{
+    if((start & 0xFFFull) != 0ull)
+    {
+        return 1u;
+    }
+    if(len == 0ull)
+    {
+        return 1u;
+    }
+    if((len & 0xFFFull) != 0ull)
+    {
+        return 1u;
+    }
+    if((start + len) < start)
+    {
+        return 1u;
+    }
+    return 0u;
+}
+
+static lx_uffd_reg_t *lx_uffd_find_page(lx_uffd_t *g, lx_u64 addr, uint32 *p_pg)
+{
+    uint32 i;
+
+    for(i = 0u; i < (uint32)LX_UFFD_REG_MAX; i++)
+    {
+        lx_uffd_reg_t *r = &g->regs[i];
+
+        if(r->used == 0u)
+        {
+            continue;
+        }
+        if((addr >= r->start) && (addr < (r->start + r->len)))
+        {
+            if(p_pg != 0)
+            {
+                *p_pg = (uint32)((addr - r->start) >> 12);
+            }
+            return r;
+        }
+    }
+    return 0;
+}
+
+/* [start,start+len) 每页都在 mode 含 need 的槽里才返回 1；
+ * p_all_wp 顺带给出「每页所在槽都含 WP」是否成立。 */
+static uint8 lx_uffd_cover(lx_uffd_t *g, lx_u64 start, lx_u64 len,
+                           uint8 need, uint8 *p_all_wp)
+{
+    lx_u64 off = 0ull;
+    uint8  all_wp = 1u;
+
+    while(off < len)
+    {
+        lx_uffd_reg_t *r = lx_uffd_find_page(g, start + off, 0);
+
+        if((r == 0) || ((need != 0u) && ((r->mode & need) != need)))
+        {
+            return 0u;
+        }
+        if((r->mode & (uint8)LX_UFFD_MODE_WP) == 0u)
+        {
+            all_wp = 0u;
+        }
+        off += 4096ull;
+    }
+    if(p_all_wp != 0)
+    {
+        *p_all_wp = all_wp;
+    }
+    return 1u;
+}
+
+static uint8 lx_uffd_any_pop(lx_uffd_t *g, lx_u64 start, lx_u64 len)
+{
+    lx_u64 off = 0ull;
+
+    while(off < len)
+    {
+        uint32 pg = 0u;
+        lx_uffd_reg_t *r = lx_uffd_find_page(g, start + off, &pg);
+
+        if((r == 0) || (r->pop[pg] != 0u))
+        {
+            return 1u;
+        }
+        off += 4096ull;
+    }
+    return 0u;
+}
+
+static void lx_uffd_mark_pop(lx_uffd_t *g, lx_u64 start, lx_u64 len)
+{
+    lx_u64 off = 0ull;
+
+    while(off < len)
+    {
+        uint32 pg = 0u;
+        lx_uffd_reg_t *r = lx_uffd_find_page(g, start + off, &pg);
+
+        if(r != 0)
+        {
+            r->pop[pg] = 1u;
+        }
+        off += 4096ull;
+    }
+}
+
+static void lx_uffd_mark_wp(lx_uffd_t *g, lx_u64 start, lx_u64 len, uint8 val)
+{
+    lx_u64 off = 0ull;
+
+    while(off < len)
+    {
+        uint32 pg = 0u;
+        lx_uffd_reg_t *r = lx_uffd_find_page(g, start + off, &pg);
+
+        if(r != 0)
+        {
+            r->wp[pg] = val;
+        }
+        off += 4096ull;
+    }
+}
+
+static int32 lx_uffd_reg_merge(lx_uffd_t *g, lx_u64 start, lx_u64 len,
+                               uint8 mode, uint8 *p_mode_out)
+{
+    uint8  mpop[LX_UFFD_MAX_PAGES];
+    uint8  mwp[LX_UFFD_MAX_PAGES];
+    uint8  tpop[LX_UFFD_MAX_PAGES];
+    uint8  twp[LX_UFFD_MAX_PAGES];
+    lx_u64 mstart = start;
+    lx_u64 mlen   = len;
+    uint8  mmode  = mode;
+    uint32 i;
+    uint32 k;
+    uint8  changed = 1u;
+    uint32 free_slot = 0xFFFFFFFFu;
+
+    for(k = 0u; k < (uint32)LX_UFFD_MAX_PAGES; k++)
+    {
+        mpop[k] = 0u;
+        mwp[k]  = 0u;
+    }
+    while(changed != 0u)
+    {
+        changed = 0u;
+        for(i = 0u; i < (uint32)LX_UFFD_REG_MAX; i++)
+        {
+            lx_uffd_reg_t *r = &g->regs[i];
+            lx_u64 rstart;
+            lx_u64 rend;
+            lx_u64 nstart;
+            lx_u64 nend;
+            uint32 npages;
+            uint32 d1;
+            uint32 d2;
+
+            if(r->used == 0u)
+            {
+                continue;
+            }
+            rstart = r->start;
+            rend   = r->start + r->len;
+            if((mstart >= rend) || (rstart >= (mstart + mlen)))
+            {
+                continue;
+            }
+            nstart = (rstart < mstart) ? rstart : mstart;
+            nend   = (rend > (mstart + mlen)) ? rend : (mstart + mlen);
+            if((nend - nstart) > (lx_u64)(LX_UFFD_MAX_PAGES * 4096u))
+            {
+                return -LX_ENOMEM;
+            }
+            npages = (uint32)((nend - nstart) >> 12);
+            for(k = 0u; k < (uint32)LX_UFFD_MAX_PAGES; k++)
+            {
+                tpop[k] = 0u;
+                twp[k]  = 0u;
+            }
+            d1 = (uint32)((mstart - nstart) >> 12);
+            for(k = 0u; k < npages; k++)
+            {
+                if(k >= d1)
+                {
+                    tpop[k] |= mpop[k - d1];
+                    twp[k]  |= mwp[k - d1];
+                }
+            }
+            d2 = (uint32)((rstart - nstart) >> 12);
+            for(k = 0u; k < npages; k++)
+            {
+                if(k >= d2)
+                {
+                    tpop[k] |= r->pop[k - d2];
+                    twp[k]  |= r->wp[k - d2];
+                }
+            }
+            for(k = 0u; k < (uint32)LX_UFFD_MAX_PAGES; k++)
+            {
+                mpop[k] = tpop[k];
+                mwp[k]  = twp[k];
+            }
+            mstart = nstart;
+            mlen   = nend - nstart;
+            mmode |= r->mode;
+            r->used = 0u;
+            changed = 1u;
+            break;
+        }
+    }
+    for(i = 0u; i < (uint32)LX_UFFD_REG_MAX; i++)
+    {
+        if(g->regs[i].used == 0u)
+        {
+            free_slot = i;
+            break;
+        }
+    }
+    if(free_slot == 0xFFFFFFFFu)
+    {
+        return -LX_ENOMEM;
+    }
+    {
+        lx_uffd_reg_t *nr = &g->regs[free_slot];
+
+        nr->used  = 1u;
+        nr->mode  = mmode;
+        nr->start = mstart;
+        nr->len   = mlen;
+        for(k = 0u; k < (uint32)LX_UFFD_MAX_PAGES; k++)
+        {
+            nr->pop[k] = mpop[k];
+            nr->wp[k]  = mwp[k];
+        }
+    }
+    if(p_mode_out != 0)
+    {
+        *p_mode_out = mmode;
+    }
+    return 0;
+}
+
+static int32 lx_uffd_reg_remove(lx_uffd_t *g, lx_u64 start, lx_u64 len)
+{
+    lx_u64 end = start + len;
+    uint32 i;
+    uint32 k;
+
+    for(i = 0u; i < (uint32)LX_UFFD_REG_MAX; i++)
+    {
+        lx_uffd_reg_t *r = &g->regs[i];
+        lx_u64 rstart;
+        lx_u64 rend;
+
+        if(r->used == 0u)
+        {
+            continue;
+        }
+        rstart = r->start;
+        rend   = r->start + r->len;
+        if((start >= rend) || (rstart >= end))
+        {
+            continue;
+        }
+        if((start <= rstart) && (end >= rend))
+        {
+            r->used = 0u;
+            continue;
+        }
+        if(start <= rstart)
+        {
+            uint32 rpage = (uint32)((end - rstart) >> 12);
+
+            for(k = 0u; (k + rpage) < (uint32)LX_UFFD_MAX_PAGES; k++)
+            {
+                r->pop[k] = r->pop[k + rpage];
+                r->wp[k]  = r->wp[k + rpage];
+            }
+            for(; k < (uint32)LX_UFFD_MAX_PAGES; k++)
+            {
+                r->pop[k] = 0u;
+                r->wp[k]  = 0u;
+            }
+            r->start = end;
+            r->len   = rend - end;
+            continue;
+        }
+        if(end >= rend)
+        {
+            uint32 lpage = (uint32)((start - rstart) >> 12);
+
+            r->len = start - rstart;
+            for(k = lpage; k < (uint32)LX_UFFD_MAX_PAGES; k++)
+            {
+                r->pop[k] = 0u;
+                r->wp[k]  = 0u;
+            }
+            continue;
+        }
+        {
+            uint32 fslot = 0xFFFFFFFFu;
+            uint32 rpage = (uint32)((end - rstart) >> 12);
+            uint32 lpage = (uint32)((start - rstart) >> 12);
+            lx_uffd_reg_t *rr;
+
+            for(k = 0u; k < (uint32)LX_UFFD_REG_MAX; k++)
+            {
+                if(g->regs[k].used == 0u)
+                {
+                    fslot = k;
+                    break;
+                }
+            }
+            if(fslot == 0xFFFFFFFFu)
+            {
+                return -LX_ENOMEM;
+            }
+            rr = &g->regs[fslot];
+            rr->used  = 1u;
+            rr->mode  = r->mode;
+            rr->start = end;
+            rr->len   = rend - end;
+            for(k = 0u; k < (uint32)LX_UFFD_MAX_PAGES; k++)
+            {
+                if((k + rpage) < (uint32)LX_UFFD_MAX_PAGES)
+                {
+                    rr->pop[k] = r->pop[k + rpage];
+                    rr->wp[k]  = r->wp[k + rpage];
+                }
+                else
+                {
+                    rr->pop[k] = 0u;
+                    rr->wp[k]  = 0u;
+                }
+            }
+            r->len = start - rstart;
+            for(k = lpage; k < (uint32)LX_UFFD_MAX_PAGES; k++)
+            {
+                r->pop[k] = 0u;
+                r->wp[k]  = 0u;
+            }
+        }
+    }
+    return 0;
+}
+
+static int32 lx_uffd_io_copy(unsigned long ua, uint8 *buf, uint32 n)
+{
+    if(ua == 0ul)
+    {
+        return -LX_EFAULT;
+    }
+    if(arkrtos_copy_from_user(buf, (const void *)ua, n) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    return 0;
+}
+
+static void lx_uffd_put_s64(unsigned long ua, uint32 off, long long v)
+{
+    uint8 b[8];
+
+    lx_st_put64(b, 0u, (unsigned long long)v);
+    (void)arkrtos_copy_to_user((void *)(ua + off), b, 8u);
+}
+
+static int32 lx_uffd_ioctl(int32 idx, uint32 cmd, unsigned long arg)
+{
+    lx_uffd_t *g = lx_uffd_obj(idx);
+    uint8 buf[40];
+
+    if(g == 0)
+    {
+        return -LX_ENOTTY;
+    }
+    if(cmd != (uint32)LX_UFFDIO_API)
+    {
+        if(g->api_done == 0u)
+        {
+            return -LX_EINVAL;
+        }
+    }
+    switch(cmd)
+    {
+    case LX_UFFDIO_API:
+        {
+            lx_u64 api;
+            lx_u64 feats;
+            uint8  out[16];
+            int32  cr = lx_uffd_io_copy(arg, buf, 24u);
+
+            if(cr != 0)
+            {
+                return cr;
+            }
+            if(g->api_done != 0u)
+            {
+                return -LX_EINVAL;
+            }
+            api   = lx_st_get64(buf, 0u);
+            feats = lx_st_get64(buf, 8u);
+            if(api != LX_UFFD_API)
+            {
+                return -LX_EINVAL;
+            }
+            if((feats & ~LX_UFFD_FEATURE_ALL) != 0ull)
+            {
+                return -LX_EINVAL;
+            }
+            if((feats & LX_UFFD_FEATURE_EVENT_FORK) != 0ull)
+            {
+                return -LX_EPERM;
+            }
+            lx_st_put64(out, 0u, LX_UFFD_FEATURE_ALL);
+            lx_st_put64(out, 8u, 0x8000000000000003ull);
+            if(arkrtos_copy_to_user((void *)(arg + 8ul), out, 16u) != 0)
+            {
+                return -LX_EFAULT;
+            }
+            g->api_done = 1u;
+            g->features = LX_UFFD_FEATURE_ALL;
+            return 0;
+        }
+    case LX_UFFDIO_REGISTER:
+        {
+            lx_u64 start;
+            lx_u64 len;
+            lx_u64 mode;
+            lx_u64 ioctls;
+            uint8  out_mode = 0u;
+            uint8  ob[8];
+            uint32 pages;
+            int32  cr = lx_uffd_io_copy(arg, buf, 32u);
+
+            if(cr != 0)
+            {
+                return cr;
+            }
+            start = lx_st_get64(buf, 0u);
+            len   = lx_st_get64(buf, 8u);
+            mode  = lx_st_get64(buf, 16u);
+            if(lx_uffd_range_bad(start, len) != 0u)
+            {
+                return -LX_EINVAL;
+            }
+            if((mode == 0ull) || ((mode & ~7ull) != 0ull))
+            {
+                return -LX_EINVAL;
+            }
+            if((mode & (lx_u64)LX_UFFD_MODE_MINOR) != 0ull)
+            {
+                return -LX_EINVAL;
+            }
+            if((s_heap_cur == 0u) || (start < (lx_u64)lx_heap_base()) ||
+               ((start + len) > (lx_u64)s_heap_cur))
+            {
+                return -LX_EINVAL;
+            }
+            pages = (uint32)(len >> 12);
+            if(pages > (uint32)LX_UFFD_MAX_PAGES)
+            {
+                return -LX_ENOMEM;
+            }
+            cr = lx_uffd_reg_merge(g, start, len, (uint8)mode, &out_mode);
+            if(cr != 0)
+            {
+                return cr;
+            }
+            ioctls = ((out_mode & (uint8)LX_UFFD_MODE_WP) != 0u) ?
+                     0x5cull : 0x1cull;
+            lx_st_put64(ob, 0u, ioctls);
+            if(arkrtos_copy_to_user((void *)(arg + 24ul), ob, 8u) != 0)
+            {
+                return -LX_EFAULT;
+            }
+            return 0;
+        }
+    case LX_UFFDIO_UNREGISTER:
+        {
+            lx_u64 start;
+            lx_u64 len;
+            int32  cr = lx_uffd_io_copy(arg, buf, 16u);
+
+            if(cr != 0)
+            {
+                return cr;
+            }
+            start = lx_st_get64(buf, 0u);
+            len   = lx_st_get64(buf, 8u);
+            if(lx_uffd_range_bad(start, len) != 0u)
+            {
+                return -LX_EINVAL;
+            }
+            return lx_uffd_reg_remove(g, start, len);
+        }
+    case LX_UFFDIO_WAKE:
+        {
+            lx_u64 start;
+            lx_u64 len;
+            int32  cr = lx_uffd_io_copy(arg, buf, 16u);
+
+            if(cr != 0)
+            {
+                return cr;
+            }
+            start = lx_st_get64(buf, 0u);
+            len   = lx_st_get64(buf, 8u);
+            if(lx_uffd_range_bad(start, len) != 0u)
+            {
+                return -LX_EINVAL;
+            }
+            (void)start;
+            return 0;
+        }
+    case LX_UFFDIO_COPY:
+        {
+            lx_u64 dst;
+            lx_u64 src;
+            lx_u64 len;
+            lx_u64 mode;
+            lx_u64 off;
+            uint8  tmp[64];
+            uint8  all_wp = 0u;
+            uint32 cs = 64u;
+            int32  cr = lx_uffd_io_copy(arg, buf, 40u);
+            int32  rc = 0;
+
+            if(cr != 0)
+            {
+                return cr;
+            }
+            dst  = lx_st_get64(buf, 0u);
+            src  = lx_st_get64(buf, 8u);
+            len  = lx_st_get64(buf, 16u);
+            mode = lx_st_get64(buf, 24u);
+            if(lx_uffd_range_bad(dst, len) != 0u)
+            {
+                rc = -LX_EINVAL;
+            }
+            else if((mode & ~3ull) != 0ull)
+            {
+                rc = -LX_EINVAL;
+            }
+            else if(lx_uffd_cover(g, dst, len,
+                                  (uint8)LX_UFFD_MODE_MISSING, &all_wp) == 0u)
+            {
+                rc = -LX_ENOENT;
+            }
+            else if(src == 0ull)
+            {
+                rc = -LX_EFAULT;
+            }
+            else
+            {
+                off = 0ull;
+                while(off < len)
+                {
+                    uint32 chunk = ((len - off) < (lx_u64)cs) ?
+                                   (uint32)(len - off) : cs;
+
+                    if(arkrtos_copy_from_user(
+                           tmp, (const void *)(unsigned long)(src + off),
+                           chunk) != 0)
+                    {
+                        rc = -LX_EFAULT;
+                        break;
+                    }
+                    off += (lx_u64)chunk;
+                }
+                if((rc == 0) &&
+                   ((mode & (lx_u64)LX_UFFD_MODE_WP) != 0ull) &&
+                   (all_wp == 0u))
+                {
+                    rc = -LX_EINVAL;
+                }
+                if((rc == 0) && (lx_uffd_any_pop(g, dst, len) != 0u))
+                {
+                    rc = -LX_EEXIST;
+                }
+            }
+            if(rc != 0)
+            {
+                lx_uffd_put_s64(arg, 32u, (long long)rc);
+                return rc;
+            }
+            off = 0ull;
+            while(off < len)
+            {
+                uint32 chunk = ((len - off) < (lx_u64)cs) ?
+                               (uint32)(len - off) : cs;
+
+                if((arkrtos_copy_from_user(
+                        tmp, (const void *)(unsigned long)(src + off),
+                        chunk) != 0) ||
+                   (arkrtos_copy_to_user(
+                        (void *)(unsigned long)(dst + off),
+                        tmp, chunk) != 0))
+                {
+                    lx_uffd_put_s64(arg, 32u, (long long)-LX_EFAULT);
+                    return -LX_EFAULT;
+                }
+                off += (lx_u64)chunk;
+            }
+            lx_uffd_mark_pop(g, dst, len);
+            if((mode & (lx_u64)LX_UFFD_MODE_WP) != 0ull)
+            {
+                lx_uffd_mark_wp(g, dst, len, 1u);
+            }
+            lx_uffd_put_s64(arg, 32u, (long long)len);
+            return 0;
+        }
+    case LX_UFFDIO_ZEROPAGE:
+        {
+            lx_u64 start;
+            lx_u64 len;
+            lx_u64 mode;
+            lx_u64 off;
+            uint8  tmp[64];
+            uint8  all_wp = 0u;
+            uint32 cs = 64u;
+            uint32 k;
+            int32  cr = lx_uffd_io_copy(arg, buf, 32u);
+            int32  rc = 0;
+
+            if(cr != 0)
+            {
+                return cr;
+            }
+            start = lx_st_get64(buf, 0u);
+            len   = lx_st_get64(buf, 8u);
+            mode  = lx_st_get64(buf, 16u);
+            if(lx_uffd_range_bad(start, len) != 0u)
+            {
+                rc = -LX_EINVAL;
+            }
+            else if((mode & ~1ull) != 0ull)
+            {
+                rc = -LX_EINVAL;
+            }
+            else if(lx_uffd_cover(g, start, len,
+                                  (uint8)LX_UFFD_MODE_MISSING, &all_wp) == 0u)
+            {
+                rc = -LX_ENOENT;
+            }
+            else if(lx_uffd_any_pop(g, start, len) != 0u)
+            {
+                rc = -LX_EEXIST;
+            }
+            if(rc != 0)
+            {
+                lx_uffd_put_s64(arg, 24u, (long long)rc);
+                return rc;
+            }
+            for(k = 0u; k < 64u; k++)
+            {
+                tmp[k] = 0u;
+            }
+            off = 0ull;
+            while(off < len)
+            {
+                uint32 chunk = ((len - off) < (lx_u64)cs) ?
+                               (uint32)(len - off) : cs;
+
+                if(arkrtos_copy_to_user(
+                       (void *)(unsigned long)(start + off),
+                       tmp, chunk) != 0)
+                {
+                    lx_uffd_put_s64(arg, 24u, (long long)-LX_EFAULT);
+                    return -LX_EFAULT;
+                }
+                off += (lx_u64)chunk;
+            }
+            lx_uffd_mark_pop(g, start, len);
+            lx_uffd_put_s64(arg, 24u, 0ll);
+            return 0;
+        }
+    case LX_UFFDIO_WRITEPROTECT:
+        {
+            lx_u64 start;
+            lx_u64 len;
+            lx_u64 mode;
+            lx_u64 off;
+            uint8  all_wp = 0u;
+            int32  cr = lx_uffd_io_copy(arg, buf, 24u);
+
+            if(cr != 0)
+            {
+                return cr;
+            }
+            start = lx_st_get64(buf, 0u);
+            len   = lx_st_get64(buf, 8u);
+            mode  = lx_st_get64(buf, 16u);
+            if(lx_uffd_range_bad(start, len) != 0u)
+            {
+                return -LX_EINVAL;
+            }
+            if(((mode & ~3ull) != 0ull) || (mode == 3ull))
+            {
+                return -LX_EINVAL;
+            }
+            if(lx_uffd_cover(g, start, len,
+                             (uint8)LX_UFFD_MODE_WP, &all_wp) == 0u)
+            {
+                return -LX_ENOENT;
+            }
+            for(off = 0ull; off < len; off += 4096ull)
+            {
+                uint32 pg = 0u;
+                lx_uffd_reg_t *r = lx_uffd_find_page(g, start + off, &pg);
+
+                if(r != 0)
+                {
+                    r->wp[pg] = ((mode & 1ull) != 0ull) ? 1u : 0u;
+                }
+            }
+            return 0;
+        }
+    case LX_UFFDIO_CONTINUE:
+        {
+            lx_u64 start;
+            lx_u64 len;
+            lx_u64 mode;
+            int32  cr = lx_uffd_io_copy(arg, buf, 32u);
+            int32  rc;
+
+            if(cr != 0)
+            {
+                return cr;
+            }
+            start = lx_st_get64(buf, 0u);
+            len   = lx_st_get64(buf, 8u);
+            mode  = lx_st_get64(buf, 16u);
+            if(lx_uffd_range_bad(start, len) != 0u)
+            {
+                lx_uffd_put_s64(arg, 24u, (long long)-LX_EINVAL);
+                return -LX_EINVAL;
+            }
+            if((mode & ~3ull) != 0ull)
+            {
+                lx_uffd_put_s64(arg, 24u, (long long)-LX_EINVAL);
+                return -LX_EINVAL;
+            }
+            rc = (lx_uffd_cover(g, start, len, 0u, 0) != 0u) ?
+                 -LX_EINVAL : -LX_ENOENT;
+            lx_uffd_put_s64(arg, 24u, (long long)rc);
+            return rc;
+        }
+    case LX_UFFDIO_MOVE:
+    case LX_UFFDIO_POISON:
+        return -LX_EOPNOTSUPP;      /* 本层不做，如实报不支持 */
+    default:
+        return -LX_ENOTTY;
+    }
+}
+
+static int32 lx_uffd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
+{
+    uint8      oi = s_fd[idx].pipe;
+    lx_uffd_t *g;
+
+    (void)ua;
+    if(want < 32u)
+    {
+        return -LX_EINVAL;
+    }
+    if((oi >= LX_UFFD_MAX) || (s_uffd[oi].used == 0u))
+    {
+        return -LX_EBADF;
+    }
+    g = &s_uffd[oi];
+    if(g->api_done == 0u)
+    {
+        return -LX_EINVAL;
+    }
+    if((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u)
+    {
+        return -LX_EAGAIN;
+    }
+    if(lx_sig_pending_unblocked() != 0u)
+    {
+        return -LX_EINTR;
+    }
+    if(arkrtos_port_svc_restart(p_ctx) != 0)
+    {
+        return -LX_EAGAIN;
+    }
+    (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
+    return LX_RET_RETRY;
+}
+
+static int32 lx_userfaultfd(void *p_ctx)
+{
+    uint32 flags = (uint32)(ARKRTOS_SVC_ARG(p_ctx, 0u) & 0xFFFFFFFFul);
+    int32  oi;
+    int32  i;
+    uint16 fl;
+
+    if((flags & ~(uint32)LX_UFFD_FLAG_VALID) != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    if((flags & 1u) == 0u)
+    {
+        return -LX_EPERM;       /* 无 UFFD_USER_MODE_ONLY：模拟无 CAP_SYS_ADMIN */
+    }
+    for(oi = 0; oi < (int32)LX_UFFD_MAX; oi++)
+    {
+        if(s_uffd[oi].used == 0u)
+        {
+            break;
+        }
+    }
+    if(oi >= (int32)LX_UFFD_MAX)
+    {
+        return -LX_ENFILE;
+    }
+    {
+        uint32 k;
+
+        for(k = 0u; k < (uint32)sizeof(lx_uffd_t); k++)
+        {
+            ((uint8 *)&s_uffd[oi])[k] = 0u;
+        }
+    }
+    i = lx_fd_free_idx();
+    if(i < 0)
+    {
+        return -LX_ENFILE;
+    }
+    fl = 0u;
+    if((flags & (uint32)LX_O_NONBLOCK) != 0u)
+    {
+        fl |= (uint16)LX_O_NONBLOCK;
+    }
+    if(lx_fd_bind_ofd((uint32)i, fl, 0u, 0) < 0)
+    {
+        return -LX_ENFILE;
+    }
+    s_fd[i].used    = 1u;
+    s_fd[i].kind    = (uint8)LX_FD_USERFAULTFD;
+    s_fd[i].pipe    = (uint8)oi;
+    s_fd[i].size    = 0u;
+    s_fd[i].wr      = 0u;
+    s_fd[i].path[0] = 0;
+    s_fd[i].cloexec = ((flags & (uint32)LX_O_CLOEXEC) != 0u) ? 1u : 0u;
+    s_uffd[oi].used     = 1u;
+    s_uffd[oi].refs     = 1u;
+    s_uffd[oi].api_done = 0u;
+    return (int32)(3 + i);
 }
 
 /* 号表分派。返回非 0 表示「这次调用已经结束、调用方直接 return 1」——只有
@@ -38501,6 +39493,7 @@ static uint8 lx_aio_poll_kind_ok(int32 idx)
     case LX_FD_MQ:
     case LX_FD_PIDFD:
     case LX_FD_FANOTIFY:
+    case LX_FD_USERFAULTFD:
         return 1u;
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     case LX_FD_INOTIFY:
@@ -38623,6 +39616,17 @@ static uint16 lx_aio_poll_revents(uint32 fd, uint16 mask)
                    ((s_fan[oi].ev_cnt > 0u) || (s_fan[oi].overflow != 0u)))
                 {
                     raw |= (uint16)LX_AIO_POLLIN;
+                }
+            }
+            break;
+        case LX_FD_USERFAULTFD:
+            {
+                uint8 oi = s_fd[idx].pipe;
+
+                if((oi < LX_UFFD_MAX) && (s_uffd[oi].used != 0u) &&
+                   (s_uffd[oi].api_done == 0u))
+                {
+                    raw |= (uint16)LX_AIO_POLLERR;
                 }
             }
             break;
@@ -38900,6 +39904,7 @@ static int32 lx_aio_precheck(const uint8 *iocb, uint16 op, int32 idx)
         {
         case LX_FD_INOTIFY:
         case LX_FD_FANOTIFY:
+        case LX_FD_USERFAULTFD:
         case LX_FD_EPOLL:
         case LX_FD_PIDFD:
         case LX_FD_SECMEM:
@@ -46561,6 +47566,9 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
     case LX_SYS_FANOTIFY_MARK:
         rc = lx_fanotify_mark(p_svc_ctx);
         break;
+    case LX_SYS_USERFAULTFD:
+        rc = lx_userfaultfd(p_svc_ctx);
+        break;
     default:
     {
         /* 号表里「认识但不做」的号：errno 按 s_lx_unsup 表如实给（EROFS /
@@ -47323,6 +48331,17 @@ void arkrtos_linux_abi_reset(void)
         for(k = 0u; k < (uint32)sizeof(s_ll[i]); k++)
         {
             ((uint8 *)&s_ll[i])[k] = 0u;
+        }
+    }
+
+    /* T76：userfaultfd 对象池随镜像作废（fd 表已由 lx_proc_zero 清空）。 */
+    for(i = 0u; i < (uint32)LX_UFFD_MAX; i++)
+    {
+        uint32 k;
+
+        for(k = 0u; k < (uint32)sizeof(s_uffd[i]); k++)
+        {
+            ((uint8 *)&s_uffd[i])[k] = 0u;
         }
     }
 

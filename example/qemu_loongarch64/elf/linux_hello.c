@@ -12,7 +12,8 @@
 *            3) clock_gettime       -> CLOCK_MONOTONIC 有读数、
 *                                      CLOCK_REALTIME 明确回 -ENOSYS；
 *             3b) sigaltstack 132 -----> 已实现：纯查询（两个指针都空）回 0；
-*             3c) 282（userfaultfd，真未实现） --> 未知号必须明确回 -ENOSYS，
+*             3c) 9999（永不存在的号；282 userfaultfd 已在 T76 实现） -->
+*                                      未知号必须明确回 -ENOSYS，
 *                                      不认识的号不许看起来成功；
 *            4) getpid              -> 非 0；
 *            5) brk(0) / brk(+4096) -> 窗口内堆可增长；
@@ -39,7 +40,7 @@
 #define LX_BRK              214
 #define LX_MMAP             222
 #define LX_SIGALTSTACK      132     /* 已实现（2026-12-11）：查询/装备用栈回 0 */
-#define LX_UNIMPL_NR        282     /* 真没实现的号（userfaultfd）：验「未知号」这一格 */
+#define LX_UNIMPL_NR        9999    /* 永不存在的号：验「未知号」这一格（282 已在 T76 实现） */
 
 #define LX_EINVAL           22
 #define LX_ENOSYS           38
@@ -250,16 +251,13 @@ void linux_main(unsigned long sp)
     /* 3b) sigaltstack(132) 已实现（2026-12-11）：纯查询（两个指针都为 0）回 0。 */
     check("sigaltstack(NULL,NULL)", lx3(LX_SIGALTSTACK, 0, 0, 0), 0);
 
-    /* 3c) 一个**根本没实现**的号（282 = userfaultfd；116 = syslog 已在 T11
-     * 真实现，不再适合当「未知号」样本）。这一格验的是「未知号必须
-     * 明确回 -ENOSYS」，而它也是按号直方图（lxstat）存在的理由：真实发行版
-     * 二进制卡住的地方就在这类号上，要先把号拿到才谈得上实现。注意别拿已经
-     * 实现的号来验这一格：`getrandom`(278) 自 B4 起已实现，传空缓冲会回
-     * -EFAULT，那是「实现了但参数错」，不是「未知号」。原用 103（setitimer），
-     * T4 把它做成真实现；后改用 425（io_uring_setup），T19 也把它做成真实现；
-     * 再换到 241（perf_event_open），T28 又把它做成受限真实现，于是换到
-     * 282（userfaultfd）——它仍在 s_lx_unsup 里回 -ENOSYS。 */
-    check("unknown nr 282", lx3(LX_UNIMPL_NR, 0, 0, 0), -LX_ENOSYS);
+    /* 3c) 一个**永不存在的号**（9999）。这一格验的是「未知号必须明确回
+     * -ENOSYS」，而它也是按号直方图（lxstat）存在的理由：真实发行版的号
+     * 表会随内核增长，拿真实号当样本会被后续实现撞掉（103 setitimer / T4、
+     * 425 io_uring_setup / T19、241 perf_event_open / T28、282 userfaultfd /
+     * T76 都先后被做成真实现）；9999 永远不在 Linux 号表里，也不会被某个
+     * 新批次实现，能长期稳定地验「未知号 → -ENOSYS」。 */
+    check("unknown nr 9999", lx3(LX_UNIMPL_NR, 0, 0, 0), -LX_ENOSYS);
 
     /* 4) getpid */
     pid = lx1(LX_GETPID, 0);
