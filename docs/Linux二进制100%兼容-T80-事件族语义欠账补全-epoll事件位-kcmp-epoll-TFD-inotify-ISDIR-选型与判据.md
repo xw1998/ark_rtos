@@ -69,4 +69,31 @@
 
 ## 4. 实现附记（读数后填写，不改 §2 判据数值）
 
-（待实现与统一门禁后填写）
+### 4.1 实现与测试落地
+
+- **epoll**：`LX_EPOLLEXCLUSIVE` 订正为 `0x10000000u`，新增 `LX_EPOLLWAKEUP (0x20000000u)`、`LX_EPOLLINOUT_BITS`、`LX_EPOLLEXCLUSIVE_OK_BITS`；`lx_ep_apply` 按 WSL 6.18 实测判序重写：ADD 带 EXCLUSIVE 且越出 `EXCLUSIVE_OK_BITS` 或目标为 `LX_FD_EPOLL` → `-EINVAL`；ADD 存 `ev|ERR|HUP` 并把目标 fd 的 `ofd` 抄进 `lx_ep_item_t.ofd`；MOD 旧项已带 EXCLUSIVE 或参数带 EXCLUSIVE → `-EINVAL` 且原 watch 原样保留；非 DEL 事件清掉 `EPOLLWAKEUP` 位；DEL 忽略事件位并清 `used/events/data/ofd/et_last/disarmed`。
+- **kcmp**：`LX_KCMP_EPOLL_TFD (7u)` 整块放在 `#if (ARKRTOS_USE_LINUX_SELECT == 1)` 内（非 SELECT 档 type=7 仍落既有 default → `-EINVAL`）；12 字节小端 slot 手拼；判序 `idx2==0`/copy 失败 → `-EFAULT`，`idx1` 越界/坏 fd → `-EBADF`，`slot.efd` 越界/坏 fd → `-EBADF`，非 epoll → `-EINVAL`，`oi` 越界/`s_ep[oi].used==0` 防御 → `-EBADF`，按 watch 表顺序对 `fd==tfd` 项做 `toff` 递减，找不到 → `-ENOENT`，命中后比 `s_fd[i1].ofd == item.ofd` 返回 0/1。
+- **inotify**：`lx_ino_w_t` 增 `uint8 isdir`，`inotify_add_watch` 的替换与新建分支都用已有 `arkrtos_vfs_app_stat` 的 mode 写 isdir；`rm_watch`、ONESHOT 撤销、`hook_drop` 清 0；`lx_ino_hook_self` 对命中事件在 `w->isdir!=0` 且非 `DELETE_SELF` 时补 `IN_ISDIR`；`lx_ino_hook_rename(opath,npath,isdir)` 对父目录 `MOVED_FROM`/`MOVED_TO` 补 ISDIR，`MOVE_SELF` 不带；`lx_renameat_core` 与 `lx_arm_rename` 在 `#if (ARKRTOS_USE_LINUX_SELECT == 1)` 下先 `arkrtos_vfs_app_stat(opath)` 求 isdir、rename 成功后再发事件（失败不发），非 SELECT 档保留原 rename 路径且 `LX_INO_NOTE_RENAME` 为空宏。
+- **测试**：`kernelsrc/tests/test_linux_abi_host.c` 订正 `T60_EPOLLEXCLUSIVE` 为 `0x10000000u`（T60 H 段原断言全过）；新增 `t80_epoll`/`t80_kcmp`/`t80_inotify`（辅助 `t80_ctl`/`t80_kcmp_raw`）与 `t_t80`，主体包在 `#if (ARKRTOS_USE_LINUX_SELECT == 1)` 内、`t_t80` 全档接线（非 SELECT 空体），`main` 在 `t_t79(&c);` 之后接线；未改 `tools/coverage_gate.py` 与基线、未 `--update`、未删/注释任何生产行。
+
+### 4.2 统一门禁读数（2026-12-18）
+
+- **八档宿主**（0 failed、0 告警，过滤既有 `ARKRTOS_IMAGE_SIGN_KEY` 重定义）：default 12356 / socket 18630 / 64 18072 / fork 13154 / combo 18805 / sigio 12356 / sigio_socket 18818 / sigio_64 18260 checks。
+- **三门禁**：`tools/linux_abi_gate.py` 14 passed / 0 failed；`tools/warn_gate.py` 322 个宿主可编 TU 零告警；`tools/icount_stack_gate.py` 10 passed / 0 failed；`tools/coverage_gate.py --jobs 8` 83 个模块均不低于基线（`arkrtos_linux_abi` 各档 linuxabi 95.16% / linuxabiselect 97.15% / linuxabisocket 97.43% 等），基线 97.60 不变、未 `--update`。
+- **13 档并集**重采：inst **20897**、ex **20472**、未覆盖 **425 行**、覆盖率 **97.966215%**（(20897-425)/20897）；较 T79（20812 / 20389 / 423 / 97.967519%）新增 85 行编入、83 行执行，未覆盖净增 2 行。
+- **全量 `ci_gate.py --jobs 8 --timeout 2400`**：**141 passed / 2 failed / 0 skipped**，与 T79 一致（`api-doc` 因 17 个用户 WIP 使 `docs/api/Ark RTOS API参考.md` stale，预期失败不提交；`imx6ul-linux` 既有 WIP `arkrtos_log.c` 串口撕裂，按先例如实记录）；`linux-abi-host` 12356 checks 0 failed，`warn-clean`/`coverage-host`/`icount-stack`/`doc-index`/`single-address-source` 全过。
+
+### 4.3 新增未覆盖行（2 行，逐行证据）
+
+| 函数 | 行号 | 代码 | 源码不变式与调用点证据 |
+|------|------|------|------------------------|
+| `lx_kcmp` | 44154 | `return -LX_EBADF;` | KCMP_EPOLL_TFD 分支：`s_fd[fi].kind == LX_FD_EPOLL` 后取 `oi = s_fd[fi].pipe`；epoll fd 的 `pipe` 由 `lx_ep_alloc` 写入 `<LX_EP_MAX` 且 `used=1` 的槽，fd 存活期间该槽 used 恒非 0（close 同步清 kind，再打开是另一对象），故 `oi<0 \|\| oi>=LX_EP_MAX \|\| s_ep[oi].used==0` 为不变量防御，正常生命周期不可达（与 `lx_uring_exec` EPOLL_WAIT 同型防御）。 |
+| `lx_arm_rename` | 15945 | `isdir = 1u;` | 位于 `#if (ARKRTOS_USE_LINUX_SELECT == 1)` 内；13 个 linuxabi 档中 ARM 档（linuxabiarm / linuxabiarmfilemap）不定义 `ARKRTOS_USE_LINUX_SELECT`（默认 0），定义 SELECT 的档不定义 `ARKRTOS_LINUX_ABI_ARM_EABI`，属档位宏互斥行（ARM+SELECT 组合才会编进，13 档并集内不执行）。 |
+
+> 自洽校验：13 档并集未覆盖 425 行 = T79 §4.2 的 423 行按当前源码平移一一对应（difflib 对齐校验 423/423，无不匹配、无漏项）+ 上表 2 行；覆盖率 = (20897 - 425) / 20897 = 97.966215%。
+
+### 4.4 与 WSL 6.18 的差异与订正记录
+
+- **`KCMP_EPOLL_TFD` 的 fd 0..2**：WSL 上 `idx1=0`（标准输入是合法 fd）对已 watch 项返回 1；本层 fd 0..2 不在 `lx_fd_find` 表，`idx1=0` 返回 `-EBADF`（沿用标准流无槽边界，如实记录、不伪造 0/1）。`toff` 按 watch 数组顺序递减（唯一 fd 下与 RB 树顺序一致，见 §1.2 第 5 条），其余判序/返回码与探针一致。
+- **常量与旧边界订正**：`LX_EPOLLEXCLUSIVE`/`T60_EPOLLEXCLUSIVE` 旧值 `0x20000000` 订正为真值 `0x10000000`（`0x20000000` 是 `EPOLLWAKEUP`），T60 H 段原断言按新真值全过；T36 旧边界「rename 事件不带 IN_ISDIR」订正为「目录子项的父事件带 ISDIR，文件子项不带，`MOVE_SELF`/`DELETE_SELF`/`IGNORED` 不带」。
+- **测试订正（不放宽判定）**：① 辅助函数与用例同名 `t80_kcmp` 冲突 → 辅助改名 `t80_kcmp_raw`；② inotify 事件名字段按 4 字节对齐（`sub`→4、`sub2`→5→8），目录 rename 三条事件实为 20+24+16=60 字节、`MOVE_SELF` 在偏移 44；③ K12 原先 `idx1=efd` 命中同一 ofd 返回 0，改为 `idx1=ep`（不同 ofd）断言真实返回 1。

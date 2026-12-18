@@ -1251,7 +1251,12 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_EPOLLRDHUP               (0x2000u)
 #define LX_EPOLLONESHOT             (0x40000000u)
 #define LX_EPOLLET                  (0x80000000u)
-#define LX_EPOLLEXCLUSIVE           (0x20000000u) /* T60：MOD/DEL 带此位 -EINVAL */
+#define LX_EPOLLEXCLUSIVE           (0x10000000u) /* T80：订正为内核真值（0x20000000 是 WAKEUP） */
+#define LX_EPOLLWAKEUP              (0x20000000u) /* T80：无 CAP_BLOCK_SUSPEND 时 ctl 清位 */
+#define LX_EPOLLINOUT_BITS          ((uint32)(LX_EPOLLIN | LX_EPOLLOUT))
+#define LX_EPOLLEXCLUSIVE_OK_BITS   ((uint32)(LX_EPOLLINOUT_BITS | LX_EPOLLERR | \
+                                     LX_EPOLLHUP | LX_EPOLLWAKEUP | \
+                                     LX_EPOLLET | LX_EPOLLEXCLUSIVE))
 
 /* struct signalfd_siginfo 固定 128 字节；前三个 u32 是 signo / errno / code。 */
 #define LX_SFD_SIGINFO_BYTES        (128u)
@@ -2361,6 +2366,7 @@ typedef struct
     int32  fd;
     uint32 events;
     lx_u64 data;
+    uint16 ofd;         /* T80：目标 fd 的 open file description 号（KCMP_EPOLL_TFD 比对用） */
     uint32 et_last;     /* T37：EPOLLET 上次报告时的完整就绪位（0=未报/已清） */
     uint8  disarmed;    /* T37：EPOLLONESHOT 报过一次后置 1，MOD/ADD 重新 arm */
 } lx_ep_item_t;
@@ -2389,6 +2395,7 @@ typedef struct
     uint8  used;
     int32  wd;
     uint32 mask;
+    uint8  isdir;       /* T80：add_watch 时 stat 记下的目标是否目录 */
     char   path[LX_PATH_MAX];
 } lx_ino_w_t;
 
@@ -2427,16 +2434,16 @@ static void lx_ino_hook_self(const char *path, uint32 mask);
 static void lx_ino_hook_parent(const char *path, uint32 mask, uint32 cookie,
                                uint8 isdir);
 static void lx_ino_hook_drop(const char *path);
-static void lx_ino_hook_rename(const char *opath, const char *npath);
+static void lx_ino_hook_rename(const char *opath, const char *npath, uint8 isdir);
 #define LX_INO_NOTE_SELF(p, m)              lx_ino_hook_self((p), (m))
 #define LX_INO_NOTE_PARENT(p, m, c, d)      lx_ino_hook_parent((p), (m), (c), (d))
 #define LX_INO_NOTE_DROP(p)                 lx_ino_hook_drop((p))
-#define LX_INO_NOTE_RENAME(o, n)            lx_ino_hook_rename((o), (n))
+#define LX_INO_NOTE_RENAME(o, n, d)         lx_ino_hook_rename((o), (n), (d))
 #else
 #define LX_INO_NOTE_SELF(p, m)              ((void)0)
 #define LX_INO_NOTE_PARENT(p, m, c, d)      ((void)0)
 #define LX_INO_NOTE_DROP(p)                 ((void)0)
-#define LX_INO_NOTE_RENAME(o, n)            ((void)0)
+#define LX_INO_NOTE_RENAME(o, n, d)         ((void)0)
 #endif /* ARKRTOS_USE_LINUX_SELECT == 1 */
 
 /* ---- T75：fanotify 受限真实现（八档全编入，不挂 SELECT/SOCKET 守卫） ----
@@ -15774,12 +15781,31 @@ static int32 lx_renameat_core(int32 oldfd, char *opath, int32 newfd,
     {
         return rc;
     }
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    {
+        uint32 rsize = 0u;
+        uint32 rmode = 0u;
+        uint8  isdir = 0u;
+
+        if((arkrtos_vfs_app_stat(opath, &rsize, &rmode) == 0) &&
+           ((rmode & (uint32)ARKRTOS_VFS_S_IFDIR) != 0u))
+        {
+            isdir = 1u;
+        }
+        rc = arkrtos_vfs_app_rename(opath, npath);
+        if(rc < 0)
+        {
+            return lx_vfs_to_errno(rc);
+        }
+        LX_INO_NOTE_RENAME(opath, npath, isdir);
+    }
+#else
     rc = arkrtos_vfs_app_rename(opath, npath);
     if(rc < 0)
     {
         return lx_vfs_to_errno(rc);
     }
-    LX_INO_NOTE_RENAME(opath, npath);
+#endif
     LX_FAN_NOTE_RENAME(opath, npath);
     return 0;
 }
@@ -15907,12 +15933,31 @@ static int32 lx_arm_rename(void *p_ctx)
     {
         return -LX_ENOENT;
     }
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    {
+        uint32 rsize = 0u;
+        uint32 rmode = 0u;
+        uint8  isdir = 0u;
+
+        if((arkrtos_vfs_app_stat(opath, &rsize, &rmode) == 0) &&
+           ((rmode & (uint32)ARKRTOS_VFS_S_IFDIR) != 0u))
+        {
+            isdir = 1u;
+        }
+        rc = arkrtos_vfs_app_rename(opath, npath);
+        if(rc < 0)
+        {
+            return lx_vfs_to_errno(rc);
+        }
+        LX_INO_NOTE_RENAME(opath, npath, isdir);
+    }
+#else
     rc = arkrtos_vfs_app_rename(opath, npath);
     if(rc < 0)
     {
         return lx_vfs_to_errno(rc);
     }
-    LX_INO_NOTE_RENAME(opath, npath);
+#endif
     LX_FAN_NOTE_RENAME(opath, npath);
     return 0;
 }
@@ -25470,6 +25515,8 @@ static int32 lx_inotify_add_watch(void *p_ctx)
                     evmask |= (s_ino[oi].w[i].mask & (uint32)LX_IN_ALL_EVENTS);
                 }
                 s_ino[oi].w[i].mask = evmask | oneshot;
+                s_ino[oi].w[i].isdir = ((mode & (uint32)ARKRTOS_VFS_S_IFDIR) != 0u)
+                                     ? 1u : 0u;
                 return (int32)(i + 1u);
             }
         }
@@ -25492,6 +25539,8 @@ static int32 lx_inotify_add_watch(void *p_ctx)
     s_ino[oi].w[i].used = 1u;
     s_ino[oi].w[i].wd   = (int32)(i + 1u);
     s_ino[oi].w[i].mask = evmask | oneshot;
+    s_ino[oi].w[i].isdir = ((mode & (uint32)ARKRTOS_VFS_S_IFDIR) != 0u)
+                         ? 1u : 0u;
     lx_copy_str(s_ino[oi].w[i].path, (uint32)sizeof(s_ino[oi].w[i].path), path);
     return (int32)(i + 1u);
 }
@@ -25526,6 +25575,7 @@ static int32 lx_inotify_rm_watch(void *p_ctx)
     }
     s_ino[oi].w[wd - 1].used = 0u;
     s_ino[oi].w[wd - 1].mask = 0u;
+    s_ino[oi].w[wd - 1].isdir = 0u;
     s_ino[oi].w[wd - 1].path[0] = 0;
     return 0;
 }
@@ -25619,6 +25669,7 @@ static void lx_ino_emit(int32 oi, uint32 wi, uint32 evmask, uint32 cookie,
     {
         w->used = 0u;
         w->mask = 0u;
+        w->isdir = 0u;
         w->path[0] = 0;
         lx_ino_ev_push(oi, wd, (uint32)LX_IN_IGNORED, 0u, 0);
     }
@@ -25701,6 +25752,11 @@ static void lx_ino_hook_self(const char *path, uint32 mask)
             hit = mask & w->mask & (uint32)LX_IN_ALL_EVENTS;
             if(hit != 0u)
             {
+                if((w->isdir != 0u) &&
+                   ((mask & (uint32)LX_IN_DELETE_SELF) == 0u))
+                {
+                    hit |= (uint32)LX_IN_ISDIR;
+                }
                 lx_ino_emit(oi, wi, hit, 0u, 0);
             }
         }
@@ -25784,13 +25840,14 @@ static void lx_ino_hook_drop(const char *path)
             wd = w->wd;
             w->used = 0u;
             w->mask = 0u;
+            w->isdir = 0u;
             w->path[0] = 0;
             lx_ino_ev_push(oi, wd, (uint32)LX_IN_IGNORED, 0u, 0);
         }
     }
 }
 
-static void lx_ino_hook_rename(const char *opath, const char *npath)
+static void lx_ino_hook_rename(const char *opath, const char *npath, uint8 isdir)
 {
     char   oparent[LX_PATH_MAX];
     char   nparent[LX_PATH_MAX];
@@ -25838,7 +25895,9 @@ static void lx_ino_hook_rename(const char *opath, const char *npath)
                       (uint32)LX_IN_ALL_EVENTS;
                 if(hit != 0u)
                 {
-                    lx_ino_emit(oi, wi, hit, cookie, opath + obase);
+                    lx_ino_emit(oi, wi,
+                                hit | ((isdir != 0u) ? (uint32)LX_IN_ISDIR : 0u),
+                                cookie, opath + obase);
                 }
             }
         }
@@ -25858,7 +25917,9 @@ static void lx_ino_hook_rename(const char *opath, const char *npath)
                       (uint32)LX_IN_ALL_EVENTS;
                 if(hit != 0u)
                 {
-                    lx_ino_emit(oi, wi, hit, cookie, npath + nbase);
+                    lx_ino_emit(oi, wi,
+                                hit | ((isdir != 0u) ? (uint32)LX_IN_ISDIR : 0u),
+                                cookie, npath + nbase);
                 }
             }
         }
@@ -26193,21 +26254,40 @@ static uint32 lx_ep_calc_out(const lx_ep_item_t *it)
     return out;
 }
 
-/* T60：epoll_ctl 表操作核心（syscall epoll_ctl 与 io_uring EPOLL_CTL(29) 共用）。
- * op 合法性与 MOD/DEL 的 EPOLLEXCLUSIVE 闸门在此判；DEL 不读事件（ev=0）。 */
+/* T60/T80：epoll_ctl 表操作核心（syscall epoll_ctl 与 io_uring EPOLL_CTL(29) 共用）。
+ * T80 对齐 v6.12 do_epoll_ctl：非 DEL 先清 EPOLLWAKEUP（无 CAP_BLOCK_SUSPEND）；
+ * MOD 带 EXCLUSIVE / ADD 嵌套 epoll 带 EXCLUSIVE / ADD 带 EXCLUSIVE 且越出
+ * EPOLLEXCLUSIVE_OK_BITS 一律 -EINVAL（表查找之前）；ADD/MOD 存 ERR|HUP；
+ * MOD 对旧项含 EXCLUSIVE 的 watch 保持 -EINVAL；DEL 忽略事件位。 */
 static int32 lx_ep_apply(int32 oi, uint32 op, int32 fd, uint32 ev, lx_u64 data)
 {
-    int32 i;
+    int32  i;
+    int32  tidx;
+    uint16 ofd = 0u;
 
     if((op != (uint32)LX_EPOLL_CTL_ADD) && (op != (uint32)LX_EPOLL_CTL_DEL) &&
        (op != (uint32)LX_EPOLL_CTL_MOD))
     {
         return -LX_EINVAL;
     }
-    if((op != (uint32)LX_EPOLL_CTL_ADD) &&
+    if(op != (uint32)LX_EPOLL_CTL_DEL)
+    {
+        ev &= ~(uint32)LX_EPOLLWAKEUP;
+    }
+    if((op == (uint32)LX_EPOLL_CTL_MOD) &&
        ((ev & (uint32)LX_EPOLLEXCLUSIVE) != 0u))
     {
-        return -LX_EINVAL;      /* T60：MOD/DEL 不接受 EPOLLEXCLUSIVE */
+        return -LX_EINVAL;      /* T80：MOD 不接受 EPOLLEXCLUSIVE */
+    }
+    tidx = (fd <= 2) ? lx_std_slot(fd) : lx_fd_find(fd);
+    if((op == (uint32)LX_EPOLL_CTL_ADD) &&
+       ((ev & (uint32)LX_EPOLLEXCLUSIVE) != 0u))
+    {
+        if(((ev & ~(uint32)LX_EPOLLEXCLUSIVE_OK_BITS) != 0u) ||
+           ((tidx >= 0) && (s_fd[tidx].kind == LX_FD_EPOLL)))
+        {
+            return -LX_EINVAL;  /* T80：非法组合或嵌套 epoll 目标 */
+        }
     }
     for(i = 0; i < (int32)s_ep[oi].n; i++)
     {
@@ -26233,10 +26313,15 @@ static int32 lx_ep_apply(int32 oi, uint32 op, int32 fd, uint32 ev, lx_u64 data)
         {
             return -LX_ENOSPC;
         }
+        if(tidx >= 0)
+        {
+            ofd = s_fd[tidx].ofd;
+        }
         s_ep[oi].item[i].used   = 1u;
         s_ep[oi].item[i].fd     = fd;
-        s_ep[oi].item[i].events = ev;
+        s_ep[oi].item[i].events = ev | (uint32)LX_EPOLLERR | (uint32)LX_EPOLLHUP;
         s_ep[oi].item[i].data   = data;
+        s_ep[oi].item[i].ofd    = ofd;
         s_ep[oi].item[i].et_last  = 0u;   /* T37：新 watch 从零开始 */
         s_ep[oi].item[i].disarmed = 0u;
         if((uint32)(i + 1) > (uint32)s_ep[oi].n)
@@ -26254,12 +26339,17 @@ static int32 lx_ep_apply(int32 oi, uint32 op, int32 fd, uint32 ev, lx_u64 data)
         s_ep[oi].item[i].used   = 0u;
         s_ep[oi].item[i].events = 0u;
         s_ep[oi].item[i].data   = 0u;
+        s_ep[oi].item[i].ofd    = 0u;
         s_ep[oi].item[i].et_last  = 0u;
         s_ep[oi].item[i].disarmed = 0u;
         return 0;
     }
+    if((s_ep[oi].item[i].events & (uint32)LX_EPOLLEXCLUSIVE) != 0u)
+    {
+        return -LX_EINVAL;      /* T80：exclusive watch 不允许 MOD */
+    }
     /* T37：MOD 无条件重新 arm 并清 et_last（即使 mask 不变）。 */
-    s_ep[oi].item[i].events   = ev;
+    s_ep[oi].item[i].events   = ev | (uint32)LX_EPOLLERR | (uint32)LX_EPOLLHUP;
     s_ep[oi].item[i].data     = data;
     s_ep[oi].item[i].et_last  = 0u;
     s_ep[oi].item[i].disarmed = 0u;
@@ -43967,13 +44057,16 @@ static int32 lx_semop_common(void *p_ctx, uint8 layout, uint8 has_timeout)
 #define LX_KCMP_SIGHAND             (4u)
 #define LX_KCMP_IO                  (5u)
 #define LX_KCMP_SYSVSEM             (6u)
+#define LX_KCMP_EPOLL_TFD           (7u)
 
 /* kcmp(pid1, pid2, type, idx1, idx2)。
  * 边界：本层只有「一个任务一个地址空间」，没有任何跨进程比较的权限模型
  * （Linux 这个号要靠 ptrace_may_access 才允许比别人的 fd/内存），所以只允许
  * 「两个 pid 都是自己」（含 0 = 自己），其余如实 -EPERM；KCMP_FILE 比较的是
  * open file description 号（dup 出来的两条 fd 共享同一个 ofd ⇒ 相等）。
- * KCMP_EPOLL_TFD(7) 没有实现（要拿 epoll 项去比目标 fd），如实 -EINVAL。 */
+ * KCMP_EPOLL_TFD(7)（T80）：按内核 kcmp_epoll_target 判序解析 12 字节 slot
+ * {efd,tfd,toff}，在 epoll watch 表找 tfd（同 fd 多条时 toff 递减），再按
+ * open file description 号比 idx1（同一 ofd 0 / 不同 1）。 */
 static int32 lx_kcmp(void *p_ctx)
 {
     int32  pid1 = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
@@ -44005,6 +44098,83 @@ static int32 lx_kcmp(void *p_ctx)
         }
         return (s_fd[i1].ofd == s_fd[i2].ofd) ? 0 : 1;
     }
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    if(type == (uint32)LX_KCMP_EPOLL_TFD)
+    {
+        uint8  b[12];
+        uint32 efd;
+        uint32 tfd;
+        uint32 toff;
+        int32  i1;
+        int32  fi;
+        int32  oi;
+        int32  i;
+        uint16 ofd = 0u;
+        uint8  found = 0u;
+
+        if(idx2 == 0ul)
+        {
+            return -LX_EFAULT;
+        }
+        if(arkrtos_copy_from_user(b, (const void *)idx2, 12u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        efd = (uint32)b[0] | ((uint32)b[1] << 8) |
+              ((uint32)b[2] << 16) | ((uint32)b[3] << 24);
+        tfd = (uint32)b[4] | ((uint32)b[5] << 8) |
+              ((uint32)b[6] << 16) | ((uint32)b[7] << 24);
+        toff = (uint32)b[8] | ((uint32)b[9] << 8) |
+               ((uint32)b[10] << 16) | ((uint32)b[11] << 24);
+        if(idx1 > 0x7FFFFFFFul)
+        {
+            return -LX_EBADF;
+        }
+        i1 = lx_fd_find((int32)idx1);
+        if(i1 < 0)
+        {
+            return -LX_EBADF;
+        }
+        if(efd > 0x7FFFFFFFu)
+        {
+            return -LX_EBADF;
+        }
+        fi = lx_fd_find((int32)efd);
+        if(fi < 0)
+        {
+            return -LX_EBADF;
+        }
+        if(s_fd[fi].kind != LX_FD_EPOLL)
+        {
+            return -LX_EINVAL;
+        }
+        oi = (int32)s_fd[fi].pipe;
+        if((oi < 0) || (oi >= (int32)LX_EP_MAX) || (s_ep[oi].used == 0u))
+        {
+            return -LX_EBADF;
+        }
+        for(i = 0; i < (int32)s_ep[oi].n; i++)
+        {
+            if((s_ep[oi].item[i].used == 0u) ||
+               (s_ep[oi].item[i].fd != (int32)tfd))
+            {
+                continue;
+            }
+            if(toff == 0u)
+            {
+                ofd = s_ep[oi].item[i].ofd;
+                found = 1u;
+                break;
+            }
+            toff--;
+        }
+        if(found == 0u)
+        {
+            return -LX_ENOENT;
+        }
+        return (s_fd[i1].ofd == ofd) ? 0 : 1;
+    }
+#endif /* ARKRTOS_USE_LINUX_SELECT == 1 */
     switch(type)
     {
     case LX_KCMP_FILES:

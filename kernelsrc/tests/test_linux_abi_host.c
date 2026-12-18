@@ -32832,7 +32832,7 @@ static void t_t59(t_ctx *c)
  * EPOLL_CTL(29) 真实现（复用 T37 epoll 对象与 ET/ONESHOT 语义）。
  * 判据见 docs/Linux二进制100%兼容-T60-io_uring同步opcode-EPOLL_CTL-选型与判据.md §2。 */
 #define T60_OP_EPOLL_CTL     (29u)
-#define T60_EPOLLEXCLUSIVE   (0x20000000u)
+#define T60_EPOLLEXCLUSIVE   (0x10000000u)
 #define T60_FIXED_FILE       (0x1u)
 #define T60_EPIN             (0x3B0000u)
 #define T60_EPOUT            (0x3B0100u)
@@ -63359,6 +63359,418 @@ static void __attribute__((unused)) t_t79(t_ctx *c)
     t79_reset(c);
 }
 /* T79-END */
+/* T80-BEGIN */
+/* T80：事件族语义欠账补全：epoll 事件位 / kcmp KCMP_EPOLL_TFD / inotify IN_ISDIR
+ * 判据：docs/Linux二进制100%兼容-T80-事件族语义欠账补全-epoll事件位-kcmp-epoll-TFD-inotify-ISDIR-选型与判据.md §2。 */
+
+#define T80_SLOT            (0x80000u)
+#define T80_EPIN            (0x80040u)
+#define T80_KCMP_EPOLL_TFD  (7u)
+#define T80_EPOLLWAKEUP     (0x20000000u)
+#define T80_EPOLLEXCLUSIVE  (0x10000000u)
+#define T80_EPOLLONESHOT    (0x40000000u)
+#define T80_EPOLLET         (0x80000000u)
+#define T80_EPOLLPRI        (0x2u)
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+static int32 t80_ctl(t_ctx *c, int32 ep, uint32 op, int32 fd,
+                     uint32 mask, unsigned long long data)
+{
+    u_put32(T80_EPIN + 0u, mask);
+    u_put64(T80_EPIN + 4u, data);
+    (void)call(c, T_NR_EPOLL_CTL, (unsigned long)ep, (unsigned long)op,
+               (unsigned long)fd,
+               (op == (uint32)T_EPOLL_CTL_DEL) ? 0UL : u_ptr(T80_EPIN));
+    return (c->ret_written != 0) ? (int32)c->ret : (int32)-999;
+}
+
+static int32 t80_kcmp_raw(t_ctx *c, unsigned long idx1, uint32 efd, uint32 tfd,
+                      uint32 toff)
+{
+    u_put32(T80_SLOT + 0u, efd);
+    u_put32(T80_SLOT + 4u, tfd);
+    u_put32(T80_SLOT + 8u, toff);
+    (void)call5(c, T_NR_KCMP, 0UL, 0UL, (unsigned long)T80_KCMP_EPOLL_TFD,
+                idx1, u_ptr(T80_SLOT));
+    return (c->ret_written != 0) ? (int32)c->ret : (int32)-999;
+}
+
+/* ---- A. epoll_ctl 事件位语义：WAKEUP 清位 / EXCLUSIVE 真值与闸门 / 存 ERR|HUP ---- */
+static void t80_epoll(t_ctx *c)
+{
+    int32 ep;
+    int32 ep2;
+    int32 efd;
+    int32 efd2;
+    int32 r;
+    int32 i;
+
+    /* A1：EPOLLWAKEUP（0x20000000）ADD/MOD 成功且被清位，wait 不外露 */
+    fresh(c);
+    ep  = t37_ep_create(c);
+    efd = t37_ev_create(c);
+    r = t80_ctl(c, ep, T_EPOLL_CTL_ADD, efd, T80_EPOLLWAKEUP | T_EPOLLIN, 0xA1ull);
+    ck(r == 0, "T80 A1: ADD WAKEUP|IN -> 0");
+    t37_ev_write(c, efd);
+    t37_wait(c, ep, 4);
+    ck_ret(c, 1, "T80 A1: wait -> 1");
+    ck_u((unsigned long)t37_evt(0), T_EPOLLIN, "T80 A1: events=EPOLLIN（WAKEUP 已清）");
+    ck_u((unsigned long)t37_dat(0), 0xA1UL, "T80 A1: data=0xA1");
+    r = t80_ctl(c, ep, T_EPOLL_CTL_MOD, efd, T80_EPOLLWAKEUP | T_EPOLLIN, 0xA2ull);
+    ck(r == 0, "T80 A1: MOD WAKEUP|IN -> 0");
+    t37_wait(c, ep, 4);
+    ck_ret(c, 1, "T80 A1: MOD 后 wait -> 1");
+    ck_u((unsigned long)t37_evt(0), T_EPOLLIN, "T80 A1: MOD 后 events=EPOLLIN");
+    ck_u((unsigned long)t37_dat(0), 0xA2UL, "T80 A1: MOD 后 data=0xA2");
+
+    /* A2：EPOLLEXCLUSIVE 真值 0x10000000：ADD 合法、MOD 拒、DEL 允许 */
+    r = t80_ctl(c, ep, T_EPOLL_CTL_DEL, efd, 0u, 0ull);
+    ck(r == 0, "T80 A2: DEL 前置 -> 0");
+    r = t80_ctl(c, ep, T_EPOLL_CTL_ADD, efd, T80_EPOLLEXCLUSIVE | T_EPOLLIN, 0xB1ull);
+    ck(r == 0, "T80 A2: ADD EXCLUSIVE|IN -> 0");
+    t37_wait(c, ep, 4);
+    ck_ret(c, 1, "T80 A2: exclusive watch wait -> 1");
+    ck_u((unsigned long)t37_evt(0), T_EPOLLIN, "T80 A2: events=EPOLLIN（EXCLUSIVE 不外露）");
+    ck_u((unsigned long)t37_dat(0), 0xB1UL, "T80 A2: data=0xB1");
+    r = t80_ctl(c, ep, T_EPOLL_CTL_MOD, efd, T_EPOLLIN, 0xB2ull);
+    ck(r == -T_EINVAL, "T80 A2: MOD 普通事件 on exclusive watch -> -EINVAL");
+    r = t80_ctl(c, ep, T_EPOLL_CTL_MOD, efd, T80_EPOLLWAKEUP | T_EPOLLIN, 0xB2ull);
+    ck(r == -T_EINVAL, "T80 A2: MOD WAKEUP|IN on exclusive watch -> -EINVAL");
+    t37_wait(c, ep, 4);
+    ck_ret(c, 1, "T80 A2: 被拒 MOD 后 watch 仍生效 -> 1");
+    ck_u((unsigned long)t37_dat(0), 0xB1UL, "T80 A2: 被拒 MOD 不改 data（仍 0xB1）");
+    r = t80_ctl(c, ep, T_EPOLL_CTL_DEL, efd, 0u, 0ull);
+    ck(r == 0, "T80 A2: DEL exclusive watch -> 0");
+    r = t80_ctl(c, ep, T_EPOLL_CTL_ADD, efd, T_EPOLLIN, 0xB3ull);
+    ck(r == 0, "T80 A2: DEL 后重新 ADD 普通事件 -> 0");
+    r = t80_ctl(c, ep, T_EPOLL_CTL_ADD, efd, T_EPOLLIN, 0xB4ull);
+    ck(r == -T_EEXIST, "T80 A2: 重复 ADD -> -EEXIST");
+    r = t80_ctl(c, ep, T_EPOLL_CTL_DEL, efd, 0u, 0ull);
+    ck(r == 0, "T80 A2: DEL -> 0");
+    r = t80_ctl(c, ep, T_EPOLL_CTL_DEL, efd, 0u, 0ull);
+    ck(r == -T_ENOENT, "T80 A2: DEL 未 watch -> -ENOENT");
+    r = t80_ctl(c, ep, T_EPOLL_CTL_MOD, efd, T_EPOLLIN, 0xB5ull);
+    ck(r == -T_ENOENT, "T80 A2: MOD 未 watch -> -ENOENT");
+
+    /* A3：EXCLUSIVE 组合闸门：OK_BITS 之外 -EINVAL；ET 合法 */
+    fresh(c);
+    ep  = t37_ep_create(c);
+    efd = t37_ev_create(c);
+    r = t80_ctl(c, ep, T_EPOLL_CTL_ADD, efd, T80_EPOLLEXCLUSIVE | T80_EPOLLONESHOT, 0u);
+    ck(r == -T_EINVAL, "T80 A3: ADD EXCLUSIVE|ONESHOT -> -EINVAL");
+    r = t80_ctl(c, ep, T_EPOLL_CTL_ADD, efd, T80_EPOLLEXCLUSIVE | T80_EPOLLPRI, 0u);
+    ck(r == -T_EINVAL, "T80 A3: ADD EXCLUSIVE|PRI -> -EINVAL");
+    r = t80_ctl(c, ep, T_EPOLL_CTL_ADD, efd, T80_EPOLLEXCLUSIVE | 0x10000u, 0u);
+    ck(r == -T_EINVAL, "T80 A3: ADD EXCLUSIVE|未知位 -> -EINVAL");
+    r = t80_ctl(c, ep, T_EPOLL_CTL_ADD, efd, 0xFFFFFFFFu, 0u);
+    ck(r == -T_EINVAL, "T80 A3: ADD 0xFFFFFFFF（含 EXCLUSIVE 与越界位）-> -EINVAL");
+    r = t80_ctl(c, ep, T_EPOLL_CTL_ADD, efd, T80_EPOLLEXCLUSIVE | T80_EPOLLET | T_EPOLLIN, 0xC1ull);
+    ck(r == 0, "T80 A3: ADD EXCLUSIVE|ET|IN -> 0");
+    t37_ev_write(c, efd);
+    t37_wait(c, ep, 4);
+    ck_ret(c, 1, "T80 A3: EXCLUSIVE|ET wait -> 1");
+    ck_u((unsigned long)t37_evt(0), T_EPOLLIN, "T80 A3: ET events=EPOLLIN");
+    r = t80_ctl(c, ep, T_EPOLL_CTL_DEL, efd, 0u, 0ull);
+    ck(r == 0, "T80 A3: DEL ET watch -> 0");
+    r = t80_ctl(c, ep, T_EPOLL_CTL_ADD, efd, T80_EPOLLEXCLUSIVE | T80_EPOLLWAKEUP | T_EPOLLOUT, 0xC2ull);
+    ck(r == 0, "T80 A3: ADD EXCLUSIVE|WAKEUP|OUT -> 0");
+
+    /* A4：嵌套 epoll 目标带 EXCLUSIVE -> -EINVAL；不带 -> 0 */
+    fresh(c);
+    ep  = t37_ep_create(c);
+    ep2 = t37_ep_create(c);
+    r = t80_ctl(c, ep, T_EPOLL_CTL_ADD, ep2, T80_EPOLLEXCLUSIVE | T_EPOLLIN, 0u);
+    ck(r == -T_EINVAL, "T80 A4: 嵌套 epoll + EXCLUSIVE -> -EINVAL");
+    r = t80_ctl(c, ep, T_EPOLL_CTL_ADD, ep2, T_EPOLLIN, 0xD1ull);
+    ck(r == 0, "T80 A4: 嵌套 epoll 普通事件 -> 0");
+    r = t80_ctl(c, ep, T_EPOLL_CTL_DEL, ep2, 0u, 0ull);
+    ck(r == 0, "T80 A4: DEL 嵌套 epoll -> 0");
+
+    /* A5：普通 watch 带 EXCLUSIVE 的 MOD 拒；已 watch 再 ADD EXCLUSIVE -> EEXIST */
+    fresh(c);
+    ep   = t37_ep_create(c);
+    efd  = t37_ev_create(c);
+    efd2 = t37_ev_create(c);
+    r = t80_ctl(c, ep, T_EPOLL_CTL_ADD, efd, T_EPOLLIN, 0xE1ull);
+    ck(r == 0, "T80 A5: ADD 普通 IN -> 0");
+    r = t80_ctl(c, ep, T_EPOLL_CTL_MOD, efd, T80_EPOLLEXCLUSIVE | T_EPOLLIN, 0xE2ull);
+    ck(r == -T_EINVAL, "T80 A5: MOD 带 EXCLUSIVE -> -EINVAL");
+    r = t80_ctl(c, ep, T_EPOLL_CTL_ADD, efd, T80_EPOLLEXCLUSIVE | T_EPOLLIN, 0xE3ull);
+    ck(r == -T_EEXIST, "T80 A5: 已 watch 再 ADD EXCLUSIVE -> -EEXIST");
+    t37_ev_write(c, efd);
+    t37_wait(c, ep, 4);
+    ck_ret(c, 1, "T80 A5: 被拒 MOD 后原 watch 仍生效 -> 1");
+    ck_u((unsigned long)t37_dat(0), 0xE1UL, "T80 A5: 原 watch data=0xE1");
+    r = t80_ctl(c, ep, T_EPOLL_CTL_ADD, efd2, 0u, 0xE4ull);
+    ck(r == 0, "T80 A5: ADD mask=0 -> 0");
+    r = t80_ctl(c, ep, T_EPOLL_CTL_ADD, efd2, 0x10000u, 0u);
+    ck(r == -T_EEXIST, "T80 A5: mask 位不改 EEXIST 判序 -> -EEXIST");
+    /* 槽内空洞（DEL 第一项后 K 组会用到）；这里把两项都删掉 */
+    r = t80_ctl(c, ep, T_EPOLL_CTL_DEL, efd, 0u, 0ull);
+    ck(r == 0, "T80 A5: DEL efd -> 0");
+    r = t80_ctl(c, ep, T_EPOLL_CTL_DEL, efd2, 0u, 0ull);
+    ck(r == 0, "T80 A5: DEL efd2 -> 0");
+    for(i = 0; i < 1; i++)
+    {
+        (void)i;
+    }
+}
+
+/* ---- K. kcmp KCMP_EPOLL_TFD(7) ---- */
+static void t80_kcmp(t_ctx *c)
+{
+    int32 ep;
+    int32 efd;
+    int32 efd2;
+    int32 p0;
+    int32 w0;
+    int32 d;
+    int32 r;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ep   = t37_ep_create(c);
+    efd  = t37_ev_create(c);
+    efd2 = t37_ev_create(c);
+    p0   = t37_pipe(c, &w0);
+    (void)call(c, T_NR_DUP, (unsigned long)efd, 0UL, 0UL, 0UL);
+    d = (int32)c->ret;
+    ck(d >= 3, "T80 K: dup(efd) 落地");
+    r = t80_ctl(c, ep, T_EPOLL_CTL_ADD, efd, T_EPOLLIN, 0x1234ull);
+    ck(r == 0, "T80 K: watch efd -> 0");
+    r = t80_ctl(c, ep, T_EPOLL_CTL_ADD, efd2, T_EPOLLOUT, 0x5678ull);
+    ck(r == 0, "T80 K: watch efd2 -> 0");
+
+    /* K1：命中同 ofd -> 0；dup 出的 fd 同 ofd -> 0；不同 fd -> 1 */
+    r = t80_kcmp_raw(c, (unsigned long)efd, (uint32)ep, (uint32)efd, 0u);
+    ck(r == 0, "T80 K1: idx1=被 watch 的同一 fd -> 0");
+    r = t80_kcmp_raw(c, (unsigned long)d, (uint32)ep, (uint32)efd, 0u);
+    ck(r == 0, "T80 K2: idx1=dup(efd) 同 ofd -> 0");
+    r = t80_kcmp_raw(c, (unsigned long)p0, (uint32)ep, (uint32)efd, 0u);
+    ck(r == 1, "T80 K3: idx1 另一 fd（不同 ofd）-> 1");
+    r = t80_kcmp_raw(c, (unsigned long)efd2, (uint32)ep, (uint32)efd2, 0u);
+    ck(r == 0, "T80 K4: 第二条 watch 自身 -> 0");
+    /* K5：toff 不为 0 -> 递减后 ENOENT（覆盖 toff-- 路径） */
+    r = t80_kcmp_raw(c, (unsigned long)efd, (uint32)ep, (uint32)efd, 1u);
+    ck(r == -T_ENOENT, "T80 K5: toff=1 单条 watch -> -ENOENT");
+    r = t80_kcmp_raw(c, (unsigned long)efd, (uint32)ep, (uint32)efd, 1234u);
+    ck(r == -T_ENOENT, "T80 K5: toff=1234 -> -ENOENT");
+    /* K6：tfd 未 watch / tfd==efd -> ENOENT */
+    r = t80_kcmp_raw(c, (unsigned long)efd, (uint32)ep, (uint32)w0, 0u);
+    ck(r == -T_ENOENT, "T80 K6: tfd 未 watch -> -ENOENT");
+    r = t80_kcmp_raw(c, (unsigned long)efd, (uint32)ep, (uint32)ep, 0u);
+    ck(r == -T_ENOENT, "T80 K6: tfd==efd 未 watch -> -ENOENT");
+    /* K7：efd 非 epoll -> EINVAL；efd 坏 -> EBADF */
+    r = t80_kcmp_raw(c, (unsigned long)efd, (uint32)p0, (uint32)efd, 0u);
+    ck(r == -T_EINVAL, "T80 K7: efd 非 epoll -> -EINVAL");
+    r = t80_kcmp_raw(c, (unsigned long)efd, 9999u, (uint32)efd, 0u);
+    ck(r == -T_EBADF, "T80 K7: efd 坏 fd -> -EBADF");
+    r = t80_kcmp_raw(c, (unsigned long)efd, 0x80000000u, (uint32)efd, 0u);
+    ck(r == -T_EBADF, "T80 K7: efd 高位置位（int32 负）-> -EBADF");
+    /* K8：idx1 坏/负/越界 -> EBADF（本层没有 0..2 标准流槽） */
+    r = t80_kcmp_raw(c, 0UL, (uint32)ep, (uint32)efd, 0u);
+    ck(r == -T_EBADF, "T80 K8: idx1=0（本层标准流不在 fd 表）-> -EBADF");
+    r = t80_kcmp_raw(c, 9999UL, (uint32)ep, (uint32)efd, 0u);
+    ck(r == -T_EBADF, "T80 K8: idx1 坏 fd -> -EBADF");
+    r = t80_kcmp_raw(c, 0x80000000UL, (uint32)ep, (uint32)efd, 0u);
+    ck(r == -T_EBADF, "T80 K8: idx1 高位（>0x7FFFFFFF）-> -EBADF");
+    /* K9：idx2=0 / 越界指针 / 拷贝预算为 0 -> EFAULT */
+    (void)call5(c, T_NR_KCMP, 0UL, 0UL, (unsigned long)T80_KCMP_EPOLL_TFD,
+                (unsigned long)efd, 0UL);
+    ck_ret(c, -T_EFAULT, "T80 K9: idx2=NULL -> -EFAULT");
+    (void)call5(c, T_NR_KCMP, 0UL, 0UL, (unsigned long)T80_KCMP_EPOLL_TFD,
+                (unsigned long)efd, u_ptr(U_SIZE + 64u));
+    ck_ret(c, -T_EFAULT, "T80 K9: idx2 越出用户窗口 -> -EFAULT");
+    u_put32(T80_SLOT + 0u, (uint32)ep);
+    u_put32(T80_SLOT + 4u, (uint32)efd);
+    u_put32(T80_SLOT + 8u, 0u);
+    g_from_budget = 0;
+    (void)call5(c, T_NR_KCMP, 0UL, 0UL, (unsigned long)T80_KCMP_EPOLL_TFD,
+                (unsigned long)efd, u_ptr(T80_SLOT));
+    g_from_budget = -1;
+    ck_ret(c, -T_EFAULT, "T80 K9: copy_from_user 失败 -> -EFAULT");
+    /* K10：槽位空洞（used==0 跳过）+ 后续命中 + type=99 */
+    r = t80_ctl(c, ep, T_EPOLL_CTL_DEL, efd, 0u, 0ull);
+    ck(r == 0, "T80 K10: DEL efd 造空洞 -> 0");
+    r = t80_kcmp_raw(c, (unsigned long)efd2, (uint32)ep, (uint32)efd2, 0u);
+    ck(r == 0, "T80 K10: 跳过空槽后命中 efd2 -> 0");
+    r = t80_ctl(c, ep, T_EPOLL_CTL_ADD, efd, T_EPOLLIN, 0x9999ull);
+    ck(r == 0, "T80 K10: 空洞槽位复用 ADD efd -> 0");
+    r = t80_kcmp_raw(c, (unsigned long)efd, (uint32)ep, (uint32)efd, 0u);
+    ck(r == 0, "T80 K10: 复用槽后再命中 -> 0");
+    (void)call5(c, T_NR_KCMP, 0UL, 0UL, 99UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T80 K11: 未知 kcmp type -> -EINVAL");
+    (void)call5(c, T_NR_KCMP, 0UL, 0UL, (unsigned long)T80_KCMP_EPOLL_TFD,
+                (unsigned long)ep, u_ptr(T80_SLOT));
+    ck_ret(c, 1, "T80 K12: type=7 真实返回 1（非占位）");
+}
+
+/* ---- I. inotify IN_ISDIR ---- */
+static void t80_inotify(t_ctx *c)
+{
+    int32 ino;
+    int32 wd;
+    int32 fd;
+    uint32 cookie;
+
+    /* I1：目录 watch 的自身事件带 ISDIR；DELETE_SELF/IGNORED 不带 */
+    fresh(c);
+    t36_mocks();
+    ino = t36_init(c);
+    g_stat_mode = (uint32)ARKRTOS_VFS_S_IFDIR;
+    wd = t36_watch(c, ino, "/d",
+                   T36_IN_OPEN | T36_IN_CLOSE_NOWRITE | T36_IN_ATTRIB |
+                   T36_IN_DELETE_SELF | T36_IN_IGNORED);
+    ck(wd == 1, "T80 I1: watch 目录 /d -> wd 1");
+    fd = t36_open(c, "/d", T_O_RDONLY);
+    ck(fd >= 3, "T80 I1: 只读打开目录");
+    (void)t36_rd(c, ino, T36_BUF, 16UL);
+    ck_ret(c, 16, "T80 I1: 目录 open 事件 16 字节");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_OPEN | T36_IN_ISDIR, 0u, 0u,
+               "T80 I1: 目录 OPEN|ISDIR");
+    (void)t36_close(c, fd);
+    ck_ret(c, 0, "T80 I1: 关目录句柄");
+    (void)t36_rd(c, ino, T36_BUF, 16UL);
+    ck_ret(c, 16, "T80 I1: 目录 close 事件");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_CLOSE_NOWRITE | T36_IN_ISDIR, 0u, 0u,
+               "T80 I1: 目录 CLOSE_NOWRITE|ISDIR");
+    t36_path(T36_P2, "/d");
+    (void)call(c, T_NR_FCHMODAT, (unsigned long)T_AT_FDCWD, u_ptr(T36_P2),
+               0755UL, 0UL);
+    ck_ret(c, 0, "T80 I1: fchmodat /d -> 0");
+    (void)t36_rd(c, ino, T36_BUF, 16UL);
+    ck_ret(c, 16, "T80 I1: 目录 chmod 事件");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_ATTRIB | T36_IN_ISDIR, 0u, 0u,
+               "T80 I1: 目录 ATTRIB|ISDIR");
+    (void)t36_unlink(c, "/d", (uint32)T_AT_REMOVEDIR);
+    ck_ret(c, 0, "T80 I1: rmdir /d -> 0");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, 32, "T80 I1: DELETE_SELF + IGNORED 共 32 字节");
+    t36_ck_hdr(T36_BUF + 0u, 1, T36_IN_DELETE_SELF, 0u, 0u,
+               "T80 I1: 目录 DELETE_SELF 不带 ISDIR");
+    t36_ck_hdr(T36_BUF + 16u, 1, T36_IN_IGNORED, 0u, 0u,
+               "T80 I1: 目录 IGNORED 不带 ISDIR");
+
+    /* I2：父目录 rename 目录带 ISDIR，改名自身 MOVE_SELF 不带；文件 rename 不带 */
+    fresh(c);
+    t36_mocks();
+    ino = t36_init(c);
+    wd = t36_watch(c, ino, "/d", T36_IN_MOVED_FROM | T36_IN_MOVED_TO);
+    ck(wd == 1, "T80 I2: watch /d -> wd 1");
+    wd = t36_watch(c, ino, "/e", T36_IN_MOVED_FROM | T36_IN_MOVED_TO);
+    ck(wd == 2, "T80 I2: watch /e -> wd 2");
+    g_stat_mode = (uint32)ARKRTOS_VFS_S_IFDIR;
+    wd = t36_watch(c, ino, "/d/sub", T36_IN_MOVE_SELF);
+    ck(wd == 3, "T80 I2: watch 目录 /d/sub MOVE_SELF -> wd 3");
+    g_stat_mode = (uint32)ARKRTOS_VFS_S_IFDIR;
+    (void)t36_rename(c, T_NR_RENAMEAT, "/d/sub", "/e/sub2");
+    ck_ret(c, 0, "T80 I2: rename 目录 /d/sub -> /e/sub2");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, 60, "T80 I2: 目录 rename 三条事件 20+24+16=60");
+    cookie = u_get32(T36_BUF + 8u);
+    ck(cookie != 0u, "T80 I2: cookie 非零");
+    t36_ck_hdr(T36_BUF + 0u, 1, T36_IN_MOVED_FROM | T36_IN_ISDIR, cookie, 4u,
+               "T80 I2: 老父 MOVED_FROM|ISDIR name 'sub'");
+    ck_u(u_get8(T36_BUF + 16u), (uint32)'s', "T80 I2: 老名首字节 s");
+    t36_ck_hdr(T36_BUF + 20u, 2, T36_IN_MOVED_TO | T36_IN_ISDIR, cookie, 8u,
+               "T80 I2: 新父 MOVED_TO|ISDIR name 'sub2'");
+    ck_u(u_get8(T36_BUF + 36u), (uint32)'s', "T80 I2: 新名首字节 s");
+    t36_ck_hdr(T36_BUF + 44u, 3, T36_IN_MOVE_SELF, 0u, 0u,
+               "T80 I2: 目录 MOVE_SELF 不带 ISDIR");
+    g_stat_mode = 0u;
+    (void)t36_rename(c, T_NR_RENAMEAT2, "/d/f", "/d/g");
+    ck_ret(c, 0, "T80 I2: rename 文件 /d/f -> /d/g");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, 40, "T80 I2: 文件 rename 两条事件 20+20=40");
+    cookie = u_get32(T36_BUF + 8u);
+    t36_ck_hdr(T36_BUF + 0u, 1, T36_IN_MOVED_FROM, cookie, 4u,
+               "T80 I2: 文件 MOVED_FROM 不带 ISDIR");
+    t36_ck_hdr(T36_BUF + 20u, 1, T36_IN_MOVED_TO, cookie, 4u,
+               "T80 I2: 文件 MOVED_TO 不带 ISDIR");
+    /* rename 失败不发事件 */
+    g_vfs_rc = -11;
+    g_stat_mode = (uint32)ARKRTOS_VFS_S_IFDIR;
+    (void)t36_rename(c, T_NR_RENAMEAT, "/d/sub", "/e/x");
+    ck_ret(c, -T_EIO, "T80 I2: 失败 rename 目录 -> -EIO");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, -T_EAGAIN, "T80 I2: 失败 rename 不发事件");
+    g_vfs_rc = 0;
+    g_stat_mode = 0u;
+
+    /* I3：替换 watch 时 isdir 刷新；rm_watch 清 isdir；新 watch 文件不带 */
+    fresh(c);
+    t36_mocks();
+    ino = t36_init(c);
+    g_stat_mode = 0u;
+    wd = t36_watch(c, ino, "/x", T36_IN_OPEN);
+    ck(wd == 1, "T80 I3: 文件 watch /x -> wd 1");
+    g_stat_mode = (uint32)ARKRTOS_VFS_S_IFDIR;
+    wd = t36_watch(c, ino, "/x", T36_IN_OPEN);
+    ck(wd == 1, "T80 I3: 同路径替换 watch 仍 wd 1");
+    fd = t36_open(c, "/x", T_O_RDONLY);
+    ck(fd >= 3, "T80 I3: 打开同路径目录");
+    (void)t36_rd(c, ino, T36_BUF, 16UL);
+    ck_ret(c, 16, "T80 I3: 替换后 OPEN 事件");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_OPEN | T36_IN_ISDIR, 0u, 0u,
+               "T80 I3: 替换 watch 后按目录记 → OPEN|ISDIR");
+    (void)t36_close(c, fd);
+    ck_ret(c, 0, "T80 I3: 关 fd");
+    (void)t36_rm(c, ino, 1);
+    ck_ret(c, 0, "T80 I3: rm_watch 1 -> 0");
+    g_stat_mode = 0u;
+    wd = t36_watch(c, ino, "/x", T36_IN_OPEN);
+    ck(wd == 1, "T80 I3: 重新 watch /x -> wd 1");
+    fd = t36_open(c, "/x", T_O_RDONLY);
+    ck(fd >= 3, "T80 I3: 打开文件");
+    (void)t36_rd(c, ino, T36_BUF, 16UL);
+    ck_ret(c, 16, "T80 I3: 文件 OPEN 事件");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_OPEN, 0u, 0u,
+               "T80 I3: 文件 watch 不带 ISDIR");
+    (void)t36_close(c, fd);
+    ck_ret(c, 0, "T80 I3: 关 fd 收尾");
+
+    /* I4：ONESHOT 撤销后 isdir 清掉，重新 watch 按新 stat 记 */
+    fresh(c);
+    t36_mocks();
+    ino = t36_init(c);
+    g_stat_mode = (uint32)ARKRTOS_VFS_S_IFDIR;
+    wd = t36_watch(c, ino, "/d", T36_IN_OPEN | T36_IN_ONESHOT);
+    ck(wd == 1, "T80 I4: 目录 ONESHOT watch -> wd 1");
+    fd = t36_open(c, "/d", T_O_RDONLY);
+    ck(fd >= 3, "T80 I4: 打开目录");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, 32, "T80 I4: ONESHOT 事件 + IGNORED 共 32 字节");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_OPEN | T36_IN_ISDIR, 0u, 0u,
+               "T80 I4: ONESHOT 首条带 ISDIR");
+    t36_ck_hdr(T36_BUF + 16u, 1, T36_IN_IGNORED, 0u, 0u,
+               "T80 I4: ONESHOT 撤销补 IGNORED");
+    (void)t36_close(c, fd);
+    ck_ret(c, 0, "T80 I4: 关 fd");
+    g_stat_mode = 0u;
+    wd = t36_watch(c, ino, "/d", T36_IN_OPEN);
+    ck(wd == 1, "T80 I4: 重新 watch /d 为文件 -> wd 1");
+    fd = t36_open(c, "/d", T_O_RDONLY);
+    ck(fd >= 3, "T80 I4: 打开文件");
+    (void)t36_rd(c, ino, T36_BUF, 16UL);
+    ck_ret(c, 16, "T80 I4: 文件 OPEN 事件");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_OPEN, 0u, 0u,
+               "T80 I4: ONESHOT 清 isdir 后 OPEN 不带 ISDIR");
+    (void)t36_close(c, fd);
+    ck_ret(c, 0, "T80 I4: 关 fd 收尾");
+}
+#endif /* ARKRTOS_USE_LINUX_SELECT == 1 */
+
+static void __attribute__((unused)) t_t80(t_ctx *c)
+{
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    t80_epoll(c);
+    t80_kcmp(c);
+    t80_inotify(c);
+#else
+    (void)c;
+#endif
+}
+/* T80-END */
 /* END T70COV */
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
@@ -63516,6 +63928,7 @@ int main(void)
     t_t77(&c);
     t_t78(&c);
     t_t79(&c);
+    t_t80(&c);
 #if (ARKRTOS_USE_PAGING_DEMAND == 1)
     t_mapfixed(&c);
 #endif
