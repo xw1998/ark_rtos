@@ -70,3 +70,9 @@ WSL 6.18 实测读数（x86_64 内核 6.18.58.1-microsoft-standard-WSL2，用户
 - `kernelsrc/tests/test_linux_abi_host.c`：FORK 桩块新增 `arkrtos_port_svc_restart` 桩；`t_t77`（含覆盖率补测 `t_t77cov`）与 main 接线；T30 旧 `ptrace == -ENOSYS` 断言按档订正。
 - `tools/coverage_gate.py`：`linuxabifork` 档 defs 加 `-DARKRTOS_HOST_NO_PORT_RESTART=1`。
 - 路线图 §3/§3.2/§4/§7 与 `docs/已知限制.md` 回填。
+
+## 4. 实现附记（读数后事实订正，不改 §2 判据数值）
+
+- 构建宏订正：§1.2 边界 10 / §2 判据 15 / §3 写的 FORK 档「`-DARKRTOS_HOST_NO_PORT_RESTART=1` + 用例槽提供 `arkrtos_port_svc_restart` 桩」在实现时改为 `-DARKRTOS_HOST_PORT_RESTART_VAR=1`：`kernelsrc/src/arkrtos_linux_abi.c` 的 `arkrtos_port_svc_restart` fallback 增加该分支直接返回 `g_restart_rc`（默认 -1，用例需要停点/重放时置 0、结束时恢复 -1），`kernelsrc/tests/test_linux_abi_host.c` 的 `ck_pending` 守卫加 `|| defined(ARKRTOS_HOST_PORT_RESTART_VAR)`，FORK 桩块**未**新增 restart 桩，`tools/coverage_gate.py` 的 `linuxabifork` 档 defs 改用该宏。原因：`-DARKRTOS_HOST_NO_PORT_RESTART=1` 会翻转测试文件中大量 `#if defined(ARKRTOS_HOST_NO_PORT_RESTART)` / `#if !defined(...)` 分支，使 T10/T33/T70C3/T73/T74 等既有通用阻塞用例在 FORK 档逐任务进程槽隔离下 71 条假红（返回 -9）；新宏只影响 `arkrtos_linux_abi.c` fallback 与 `ck_pending` 守卫，对其它档位与既有分支零影响。
+- 覆盖率补测：未新增 `t_t77cov`——判据 15 只要求并集 ≥97.60 且禁 `--update`，本轮并集 97.68%（较 T76 97.63% 上升），补测不需要。
+- 读数：八档 default 12149 / socket 18260 / 64 17700 / fork 12936（T77 用例仅在 FORK 档）/ combo 18426 / sigio 12149 / sigio_socket 18441 / sigio_64 17881 checks、0 failed，八档构建 0 告警；覆盖率并集 97.68%；`linux_abi_gate` 14 passed / 0 failed；`warn_gate` 322 TU 零告警；`icount_stack_gate` 10 passed / 0 failed；全量 `ci_gate.py --jobs 8 --timeout 2400` 141 passed / 2 failed / 0 skipped（`api-doc` 17 个用户 WIP 致 stale 预期失败；`imx6ul-linux` 既有 WIP 串口撕裂，非本批回归）。

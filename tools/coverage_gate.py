@@ -941,6 +941,7 @@ CASES = [
       SIGN_KEY_DEF, "-DARKRTOS_LINUX_ABI_SYSSTAT=1",
       "-DARKRTOS_HOST_WEAK_PORT=0", "-DARKRTOS_USE_LINUX_FORK=1",
       "-DARKRTOS_USE_PAGING_DEMAND=1",
+      "-DARKRTOS_HOST_PORT_RESTART_VAR=1",
       "-fno-asynchronous-unwind-tables", "-ffunction-sections"],
      "LINUX-ABI HOST OK",
      {"incs": ["-Iboard/qemu_loongarch64",

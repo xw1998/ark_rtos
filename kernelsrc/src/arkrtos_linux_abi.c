@@ -948,6 +948,9 @@ static uint32 lx_nr_norm(uint32 nr)
                              LX_CLONE_SETTLS | LX_CLONE_PARENT_SETTID | \
                              LX_CLONE_CHILD_SETTID | LX_CLONE_CHILD_CLEARTID)
 #define LX_WNOHANG                  (1u)
+#define LX_WUNTRACED                (2u)
+#define LX___WALL                   (0x40000000u)
+#define LX___WCLONE                 (0x80000000u)
 #define LX_WEXITED                  (4u)        /* 只等「退出」这一种事件 */
 #define LX_WNOWAIT                  (0x01000000u) /* 只读不回收 */
 /* waitid 的 idtype（Linux：P_ALL=0 P_PID=1 P_PGID=2 P_PIDFD=3）。
@@ -1284,6 +1287,8 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_NSIG                     (32u)
 #define LX_SIGKILL                  (9u)
 #define LX_SIGSTOP                  (19u)
+#define LX_SIGTRAP                  (5u)
+#define LX_SIGCONT                  (18u)
 #define LX_SIG_DFL                  (0UL)
 #define LX_SIG_IGN                  (1UL)
 #define LX_SIG_BLOCK                (0u)
@@ -21400,6 +21405,567 @@ static int32 lx_clone3(void *p_ctx)
                          (unsigned long)lx_clone3_u64(raw, (uint32)LX_CLONE_ARGS_OFF_TLS));
 }
 
+/* ------------------------------------------------------- T77: ptrace(117)
+ * 控制面受限真实现（仅 FORK 档编入；选型与判据见
+ * docs/Linux二进制100%兼容-T77-ptrace控制面受限真实现-选型与判据.md）。
+ * 没有异步抢占 / 跨空间访存原语 / 帧布局访问 / 硬件单步：停点只在目标下一次
+ * Linux ABI 系统调用入口或信号投递返回点生效；内存与寄存器类请求如实
+ * -EOPNOTSUPP。 */
+#define LX_PTRACE_TRACEME       (0u)
+#define LX_PTRACE_PEEKTEXT      (1u)
+#define LX_PTRACE_PEEKDATA      (2u)
+#define LX_PTRACE_PEEKUSER      (3u)
+#define LX_PTRACE_POKETEXT      (4u)
+#define LX_PTRACE_POKEDATA      (5u)
+#define LX_PTRACE_POKEUSER      (6u)
+#define LX_PTRACE_CONT          (7u)
+#define LX_PTRACE_KILL          (8u)
+#define LX_PTRACE_SINGLESTEP    (9u)
+#define LX_PTRACE_GETREGS       (12u)
+#define LX_PTRACE_SETREGS       (13u)
+#define LX_PTRACE_GETFPREGS     (14u)
+#define LX_PTRACE_SETFPREGS     (15u)
+#define LX_PTRACE_ATTACH        (16u)
+#define LX_PTRACE_DETACH        (17u)
+#define LX_PTRACE_GETFPXREGS    (18u)
+#define LX_PTRACE_SETFPXREGS    (19u)
+#define LX_PTRACE_SYSCALL       (24u)
+#define LX_PTRACE_SETOPTIONS    (0x4200u)
+#define LX_PTRACE_GETEVENTMSG   (0x4201u)
+#define LX_PTRACE_GETSIGINFO    (0x4202u)
+#define LX_PTRACE_SETSIGINFO    (0x4203u)
+#define LX_PTRACE_GETREGSET     (0x4204u)
+#define LX_PTRACE_SETREGSET     (0x4205u)
+#define LX_PTRACE_SEIZE         (0x4206u)
+#define LX_PTRACE_INTERRUPT     (0x4207u)
+#define LX_PTRACE_LISTEN        (0x4208u)
+#define LX_PTRACE_PEEKSIGINFO   (0x4209u)
+#define LX_PTRACE_GETSIGMASK    (0x420au)
+#define LX_PTRACE_SETSIGMASK    (0x420bu)
+#define LX_PTRACE_SECCOMP_GET_FILTER   (0x420cu)
+#define LX_PTRACE_SECCOMP_GET_METADATA (0x420du)
+#define LX_PTRACE_O_TRACESYSGOOD (0x1u)
+#define LX_PTRACE_O_KNOWN       (0x3000FFu)
+
+typedef struct
+{
+    uint8  used;            /* 1 = 被跟踪（tracer 有效） */
+    uint8  opts;            /* 只认 TRACESYSGOOD(1) 生效，其余已知位保存不生效 */
+    uint8  stopped;         /* 正在 ptrace 停点里等 tracer */
+    uint8  reported;        /* 该停点已被 wait4 报过 */
+    uint8  resume;          /* 重放时：用 resume_rc 结束上次调用、投信号，不再分发 */
+    uint8  entry_stop;      /* 当前停点在系统调用入口 */
+    uint8  syscall_step;    /* PTRACE_SYSCALL：下一次入口再停 */
+    uint8  attach_pending;  /* ATTACH/SEIZE/INTERRUPT 请求的初始停 */
+    uint8  at_return;       /* 当前停点在信号投递返回点 */
+    uint8  replay;          /* 入口钩子重放 lx_signal_deliver 期间置位 */
+    int32  tracer;
+    int32  resume_rc;
+    uint32 stop_sig;
+    uint32 gen;             /* 登记时任务代次，代次不匹配视为未跟踪 */
+} lx_ptrace_t;
+
+static lx_ptrace_t s_pt[ARKRTOS_TASK_MAX_NUM];
+
+static void lx_pt_clear(uint32 idx)
+{
+    lx_ptrace_t *p = &s_pt[idx];
+
+    p->used           = 0u;
+    p->opts           = 0u;
+    p->stopped        = 0u;
+    p->reported       = 0u;
+    p->resume         = 0u;
+    p->entry_stop     = 0u;
+    p->syscall_step   = 0u;
+    p->attach_pending = 0u;
+    p->at_return      = 0u;
+    p->replay         = 0u;
+    p->tracer         = 0;
+    p->resume_rc      = 0;
+    p->stop_sig       = 0u;
+    p->gen            = 0u;
+}
+
+static lx_ptrace_t *lx_pt_slot(int32 tid)
+{
+    if((tid <= 0) || (tid > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return 0;
+    }
+    if(s_pt[tid - 1].used == 0u)
+    {
+        return 0;
+    }
+    if(s_pt[tid - 1].gen != arkrtos_task_table[tid - 1].generation)
+    {
+        return 0;       /* 槽位已被复用：旧跟踪关系作废 */
+    }
+    return &s_pt[tid - 1];
+}
+
+static void lx_pt_wake(int32 tid)
+{
+    uint32 crit;
+
+    if((tid <= 0) || (tid > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return;
+    }
+    crit = ARKRTOS_ENTER_CRITICAL();
+    if(s_lx_wait[tid - 1] != 0u)
+    {
+        (void)arkrtos_task_wakeup_internal(tid);
+    }
+    ARKRTOS_EXIT_CRITICAL(crit);
+}
+
+/* 可投递挂起信号里编号最小的那个（与 lx_sig_pending_unblocked 同一判据：
+ * 显式 SIG_IGN 与默认动作是忽略的位不算）；0 = 没有。 */
+static uint32 lx_pt_pick_sig(void)
+{
+    uint32 sig;
+    uint32 ready = s_sig_pending & ~s_sig_blocked;
+
+    for(sig = 1u; sig < (uint32)LX_NSIG; sig++)
+    {
+        if((ready & lx_sig_bit(sig)) == 0u)
+        {
+            continue;
+        }
+        if(s_sig[sig].handler == LX_SIG_IGN)
+        {
+            continue;
+        }
+        if((s_sig[sig].handler == LX_SIG_DFL) &&
+           (lx_sig_default_ignored(sig) != 0u))
+        {
+            continue;
+        }
+        return sig;
+    }
+    return 0u;
+}
+
+/* 任务退出清理：清本人跟踪项、清挂在他名下的 tracee 项并唤醒两者。 */
+static void lx_pt_on_exit(int32 task_id)
+{
+    uint32 crit = ARKRTOS_ENTER_CRITICAL();
+    uint32 pti;
+    int32  tr = 0;
+
+    if((task_id > 0) && (task_id <= (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        if(s_pt[task_id - 1].used != 0u)
+        {
+            tr = s_pt[task_id - 1].tracer;
+        }
+        lx_pt_clear((uint32)task_id - 1u);
+    }
+    for(pti = 0u; pti < (uint32)ARKRTOS_TASK_MAX_NUM; pti++)
+    {
+        int32 other;
+
+        if((s_pt[pti].used == 0u) || (s_pt[pti].tracer != task_id))
+        {
+            continue;
+        }
+        other = (int32)(pti + 1u);
+        lx_pt_clear(pti);
+        if((other != task_id) &&
+           (arkrtos_task_table[pti].status != ARKRTOS_TASK_INVALID))
+        {
+            (void)arkrtos_task_wakeup_internal(other);
+        }
+    }
+    if((tr > 0) && (tr <= (int32)ARKRTOS_TASK_MAX_NUM) && (tr != task_id) &&
+       (s_lx_wait[tr - 1] != 0u))
+    {
+        (void)arkrtos_task_wakeup_internal(tr);
+    }
+    ARKRTOS_EXIT_CRITICAL(crit);
+}
+
+static int32 lx_ptrace(void *p_ctx)
+{
+    uint32        req  = (uint32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    int32         pid  = (int32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    unsigned long addr = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    unsigned long data = ARKRTOS_SVC_ARG(p_ctx, 3u);
+    int32         me   = (int32)arkrtos_current_task_id;
+    lx_ptrace_t  *p;
+    uint32        crit;
+
+    if((me <= 0) || (me > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return -LX_EPERM;
+    }
+
+    if(req == LX_PTRACE_TRACEME)
+    {
+        int32  parent = -1;
+        uint32 i;
+
+        if(s_pt[me - 1].used != 0u)
+        {
+            return -LX_EPERM;       /* 已经被跟踪 */
+        }
+        crit = ARKRTOS_ENTER_CRITICAL();
+        for(i = 0u; i < (uint32)LX_MAX_CHILD; i++)
+        {
+            if((s_child[i].used == 0u) || (s_child[i].pid != me))
+            {
+                continue;
+            }
+            if(s_child[i].generation != arkrtos_task_table[me - 1].generation)
+            {
+                continue;
+            }
+            parent = s_child[i].parent;
+            break;
+        }
+        if((parent <= 0) || (parent > (int32)ARKRTOS_TASK_MAX_NUM))
+        {
+            ARKRTOS_EXIT_CRITICAL(crit);
+            return -LX_EPERM;       /* 没有可依附的父进程 */
+        }
+        lx_pt_clear((uint32)me - 1u);
+        s_pt[me - 1].used   = 1u;
+        s_pt[me - 1].tracer = parent;
+        s_pt[me - 1].gen    = arkrtos_task_table[me - 1].generation;
+        ARKRTOS_EXIT_CRITICAL(crit);
+        return 0;
+    }
+
+    if(pid == 0)
+    {
+        pid = me;
+    }
+    if((pid <= 0) || (pid > (int32)ARKRTOS_TASK_MAX_NUM) ||
+       (arkrtos_task_table[pid - 1].status == ARKRTOS_TASK_INVALID) ||
+       (lx_proc_find(pid) < 0))
+    {
+        return -LX_ESRCH;
+    }
+    p = lx_pt_slot(pid);
+
+    switch(req)
+    {
+    case LX_PTRACE_ATTACH:
+        if((pid == me) || (p != 0))
+        {
+            return -LX_EPERM;       /* 不能跟踪自己，也不能重复跟踪 */
+        }
+        crit = ARKRTOS_ENTER_CRITICAL();
+        lx_pt_clear((uint32)pid - 1u);
+        s_pt[pid - 1].used           = 1u;
+        s_pt[pid - 1].tracer         = me;
+        s_pt[pid - 1].attach_pending = 1u;
+        s_pt[pid - 1].stop_sig       = (uint32)LX_SIGSTOP;
+        s_pt[pid - 1].gen            = arkrtos_task_table[pid - 1].generation;
+        if(s_lx_wait[pid - 1] != 0u)
+        {
+            (void)arkrtos_task_wakeup_internal(pid);
+        }
+        ARKRTOS_EXIT_CRITICAL(crit);
+        return 0;
+    case LX_PTRACE_SEIZE:
+        if(addr != 0ul)
+        {
+            return -LX_EINVAL;
+        }
+        if((pid == me) || (p != 0))
+        {
+            return -LX_EPERM;
+        }
+        if((data & ~(unsigned long)LX_PTRACE_O_KNOWN) != 0ul)
+        {
+            return -LX_EINVAL;
+        }
+        if((data & ~1ul) != 0ul)
+        {
+            return -LX_EOPNOTSUPP;
+        }
+        crit = ARKRTOS_ENTER_CRITICAL();
+        lx_pt_clear((uint32)pid - 1u);
+        s_pt[pid - 1].used   = 1u;
+        s_pt[pid - 1].tracer = me;
+        s_pt[pid - 1].opts   = (uint8)data;
+        s_pt[pid - 1].gen    = arkrtos_task_table[pid - 1].generation;
+        ARKRTOS_EXIT_CRITICAL(crit);
+        return 0;
+    case LX_PTRACE_INTERRUPT:
+        if(addr != 0ul)
+        {
+            return -LX_EINVAL;
+        }
+        if((p == 0) || (p->tracer != me))
+        {
+            return -LX_ESRCH;
+        }
+        crit = ARKRTOS_ENTER_CRITICAL();
+        if(p->stopped == 0u)
+        {
+            p->attach_pending = 1u;
+            p->stop_sig       = (uint32)LX_SIGTRAP;
+            if(s_lx_wait[pid - 1] != 0u)
+            {
+                (void)arkrtos_task_wakeup_internal(pid);
+            }
+        }
+        ARKRTOS_EXIT_CRITICAL(crit);
+        return 0;
+    case LX_PTRACE_CONT:
+    case LX_PTRACE_SYSCALL:
+        if((p == 0) || (p->tracer != me) || (p->stopped == 0u))
+        {
+            return -LX_ESRCH;
+        }
+        if(data >= (unsigned long)LX_NSIG)
+        {
+            return -LX_EIO;
+        }
+        crit = ARKRTOS_ENTER_CRITICAL();
+        p->stopped        = 0u;
+        p->reported       = 0u;
+        p->entry_stop     = 0u;
+        p->at_return      = 0u;
+        p->attach_pending = 0u;
+        p->syscall_step   = (req == LX_PTRACE_SYSCALL) ? 1u : 0u;
+        ARKRTOS_EXIT_CRITICAL(crit);
+        if(data != 0ul)
+        {
+            (void)lx_sig_send(pid, (uint32)data, LX_SI_USER);
+        }
+        lx_pt_wake(pid);
+        return 0;
+    case LX_PTRACE_DETACH:
+        if((p == 0) || (p->tracer != me) || (p->stopped == 0u))
+        {
+            return -LX_ESRCH;
+        }
+        if(data >= (unsigned long)LX_NSIG)
+        {
+            return -LX_EIO;
+        }
+        crit = ARKRTOS_ENTER_CRITICAL();
+        lx_pt_clear((uint32)pid - 1u);
+        ARKRTOS_EXIT_CRITICAL(crit);
+        if(data != 0ul)
+        {
+            (void)lx_sig_send(pid, (uint32)data, LX_SI_USER);
+        }
+        lx_pt_wake(pid);
+        return 0;
+    case LX_PTRACE_KILL:
+        if((p == 0) || (p->tracer != me) || (p->stopped == 0u))
+        {
+            return -LX_ESRCH;
+        }
+        crit = ARKRTOS_ENTER_CRITICAL();
+        p->stopped  = 0u;
+        p->reported = 0u;
+        ARKRTOS_EXIT_CRITICAL(crit);
+        (void)lx_sig_send(pid, (uint32)LX_SIGKILL, LX_SI_USER);
+        lx_pt_wake(pid);
+        return 0;
+    case LX_PTRACE_SETOPTIONS:
+        if((p == 0) || (p->tracer != me))
+        {
+            return -LX_ESRCH;
+        }
+        if((data & ~(unsigned long)LX_PTRACE_O_KNOWN) != 0ul)
+        {
+            return -LX_EINVAL;
+        }
+        if((data & ~1ul) != 0ul)
+        {
+            return -LX_EOPNOTSUPP;  /* 已知但本层未实现的选项位 */
+        }
+        crit = ARKRTOS_ENTER_CRITICAL();
+        p->opts = (uint8)data;
+        ARKRTOS_EXIT_CRITICAL(crit);
+        return 0;
+    case LX_PTRACE_PEEKTEXT:
+    case LX_PTRACE_PEEKDATA:
+    case LX_PTRACE_PEEKUSER:
+    case LX_PTRACE_POKETEXT:
+    case LX_PTRACE_POKEDATA:
+    case LX_PTRACE_POKEUSER:
+    case LX_PTRACE_SINGLESTEP:
+    case LX_PTRACE_GETREGS:
+    case LX_PTRACE_SETREGS:
+    case LX_PTRACE_GETFPREGS:
+    case LX_PTRACE_SETFPREGS:
+    case LX_PTRACE_GETFPXREGS:
+    case LX_PTRACE_SETFPXREGS:
+    case LX_PTRACE_GETEVENTMSG:
+    case LX_PTRACE_GETSIGINFO:
+    case LX_PTRACE_SETSIGINFO:
+    case LX_PTRACE_GETREGSET:
+    case LX_PTRACE_SETREGSET:
+    case LX_PTRACE_LISTEN:
+    case LX_PTRACE_PEEKSIGINFO:
+    case LX_PTRACE_GETSIGMASK:
+    case LX_PTRACE_SETSIGMASK:
+    case LX_PTRACE_SECCOMP_GET_FILTER:
+    case LX_PTRACE_SECCOMP_GET_METADATA:
+        if((p == 0) || (p->tracer != me))
+        {
+            return -LX_ESRCH;
+        }
+        return -LX_EOPNOTSUPP;      /* 无跨空间原语/帧布局/硬件单步，不冒充 */
+    default:
+        if((p == 0) || (p->tracer != me))
+        {
+            return -LX_ESRCH;
+        }
+        return -LX_EIO;             /* 未知请求号（对已跟踪目标） */
+    }
+}
+
+/* 入口停点钩子：在 try 的号规范化之后、seccomp 之前调用。
+ * 返回 1 表示本次调用已由停点/重放接管（try 直接返回）。 */
+static uint8 lx_ptrace_entry(void *p_svc_ctx)
+{
+    int32        tid = (int32)arkrtos_current_task_id;
+    lx_ptrace_t *p;
+    uint32       crit;
+    uint32       sig;
+
+    p = lx_pt_slot(tid);
+    if(p == 0)
+    {
+        return 0u;
+    }
+    if(p->resume != 0u)
+    {
+        int32  rrc;
+        uint32 rsig;
+
+        crit = ARKRTOS_ENTER_CRITICAL();
+        rrc  = p->resume_rc;
+        rsig = p->stop_sig;
+        p->resume = 0u;
+        /* 返回点停住时那个信号已从 pending 摘下；重放要把这一位放回去，
+         * 否则 lx_signal_deliver 找不到它，信号就被停点吞了。 */
+        if((rsig > 0u) && (rsig < (uint32)LX_NSIG))
+        {
+            s_sig_pending |= lx_sig_bit(rsig);
+        }
+        ARKRTOS_EXIT_CRITICAL(crit);
+        lx_ret(p_svc_ctx, rrc);
+        p->replay = 1u;
+        (void)lx_signal_deliver(p_svc_ctx);
+        p->replay = 0u;
+        return 1u;
+    }
+    if(p->stopped != 0u)
+    {
+        /* 还在停点里：重新挂起一个时间片等 tracer 推进 */
+        crit = ARKRTOS_ENTER_CRITICAL();
+        if(arkrtos_port_svc_restart(p_svc_ctx) != 0)
+        {
+            ARKRTOS_EXIT_CRITICAL(crit);
+            lx_ret(p_svc_ctx, -LX_ENOSYS);
+            return 1u;
+        }
+        (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
+        ARKRTOS_EXIT_CRITICAL(crit);
+        return 1u;
+    }
+    if((p->attach_pending == 0u) && (p->syscall_step == 0u))
+    {
+        return 0u;
+    }
+
+    crit = ARKRTOS_ENTER_CRITICAL();
+    if(p->attach_pending != 0u)
+    {
+        sig = p->stop_sig;
+        p->attach_pending = 0u;
+    }
+    else
+    {
+        sig = ((p->opts & (uint8)LX_PTRACE_O_TRACESYSGOOD) != 0u)
+              ? ((uint32)0x80u | (uint32)LX_SIGTRAP)
+              : (uint32)LX_SIGTRAP;
+        p->syscall_step = 0u;
+    }
+    p->stopped    = 1u;
+    p->reported   = 0u;
+    p->entry_stop = 1u;
+    p->at_return  = 0u;
+    p->stop_sig   = sig;
+    if((p->tracer > 0) && (p->tracer <= (int32)ARKRTOS_TASK_MAX_NUM) &&
+       (s_lx_wait[p->tracer - 1] != 0u))
+    {
+        (void)arkrtos_task_wakeup_internal(p->tracer);
+    }
+    if(arkrtos_port_svc_restart(p_svc_ctx) != 0)
+    {
+        /* 端口不给重放：回滚停点，如实 -ENOSYS（不假装停过） */
+        p->stopped    = 0u;
+        p->reported   = 0u;
+        p->entry_stop = 0u;
+        ARKRTOS_EXIT_CRITICAL(crit);
+        lx_ret(p_svc_ctx, -LX_ENOSYS);
+        return 1u;
+    }
+    (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
+    ARKRTOS_EXIT_CRITICAL(crit);
+    return 1u;
+}
+
+/* 返回点停点钩子：在 lx_finish 的 lx_ret 之后调用。返回 1 表示本次系统调用
+ * 在返回点被信号停住（跳过本次 lx_signal_deliver，下次入口重放投递）。 */
+static uint8 lx_ptrace_return_hook(void *p_svc_ctx, int32 rc)
+{
+    int32        tid = (int32)arkrtos_current_task_id;
+    lx_ptrace_t *p;
+    uint32       sig;
+    uint32       crit;
+
+    p = lx_pt_slot(tid);
+    if((p == 0) || (p->replay != 0u))
+    {
+        return 0u;
+    }
+    sig = lx_pt_pick_sig();
+    if(sig == 0u)
+    {
+        return 0u;
+    }
+    crit = ARKRTOS_ENTER_CRITICAL();
+    s_sig_pending &= ~lx_sig_bit(sig);
+    p->stopped    = 1u;
+    p->reported   = 0u;
+    p->at_return  = 1u;
+    p->entry_stop = 0u;
+    p->stop_sig   = sig;
+    p->resume     = 1u;
+    p->resume_rc  = rc;
+    if((p->tracer > 0) && (p->tracer <= (int32)ARKRTOS_TASK_MAX_NUM) &&
+       (s_lx_wait[p->tracer - 1] != 0u))
+    {
+        (void)arkrtos_task_wakeup_internal(p->tracer);
+    }
+    if(arkrtos_port_svc_restart(p_svc_ctx) != 0)
+    {
+        /* 回滚：恢复 pending 位并清停点，走正常信号投递 */
+        s_sig_pending |= lx_sig_bit(sig);
+        p->stopped   = 0u;
+        p->reported  = 0u;
+        p->at_return = 0u;
+        p->resume    = 0u;
+        ARKRTOS_EXIT_CRITICAL(crit);
+        return 0u;
+    }
+    (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
+    ARKRTOS_EXIT_CRITICAL(crit);
+    return 1u;
+}
+
 /**
 * @brief wait4(2)：只支持 options == 0 / WNOHANG
 * @details 三条与 Linux 不同的边界（文档里写死）：
@@ -21417,7 +21983,8 @@ static int32 lx_wait4(void *p_ctx)
     uint32 options = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
     int32  me      = (int32)arkrtos_current_task_id;
 
-    if((options & ~(uint32)LX_WNOHANG) != 0u)
+    if((options & ~((uint32)LX_WNOHANG | (uint32)LX_WUNTRACED |
+                    (uint32)LX___WALL | (uint32)LX___WCLONE)) != 0u)
     {
         return -LX_EINVAL;
     }
@@ -21480,6 +22047,40 @@ static int32 lx_wait4(void *p_ctx)
                 /* 槽位已被别人复用：那个实例早就没了，退出码也无从取回。 */
                 s_child[i].used = 0u;
                 continue;
+            }
+
+            /* T77：被跟踪且已停在停点上的子进程：先于「活着」判定上报停点
+             * （不受 WNOHANG/WUNTRACED 约束，与 Linux 有被跟踪子进程时同形）。 */
+            {
+                lx_ptrace_t *pt = lx_pt_slot(s_child[i].pid);
+
+                if((pt != 0) && (pt->tracer == me) &&
+                   (pt->stopped != 0u) && (pt->reported == 0u))
+                {
+                    uint32 stop_status = (pt->stop_sig << 8) | 0x7Fu;
+
+                    st = s_child[i].pid;
+                    ARKRTOS_EXIT_CRITICAL(crit);
+                    if(ustatus != 0ul)
+                    {
+                        if(arkrtos_copy_to_user((void *)(unsigned long)ustatus,
+                                                &stop_status, 4u) != 0)
+                        {
+                            return -LX_EFAULT;
+                        }
+                    }
+                    crit = ARKRTOS_ENTER_CRITICAL();
+                    {
+                        lx_ptrace_t *pt2 = lx_pt_slot(st);
+
+                        if(pt2 != 0)
+                        {
+                            pt2->reported = 1u;
+                        }
+                    }
+                    ARKRTOS_EXIT_CRITICAL(crit);
+                    return st;
+                }
             }
 
             if(p_task->status != ARKRTOS_TASK_INVALID)
@@ -35131,7 +35732,14 @@ arkrtos_port_svc_exec_frame(void *p_exc_ctx, unsigned long entry,
  * 宿主用例要逐段改这条端口能力（futex WAIT 的重放分支），而 --wrap 只对
  * 未定义引用生效、管不到同一个目标里的定义，所以覆盖档用
  * -DARKRTOS_HOST_NO_PORT_RESTART=1 把缺省实现整段去掉，由用例自己给。 */
-#if !defined(ARKRTOS_HOST_NO_PORT_RESTART)
+#if defined(ARKRTOS_HOST_PORT_RESTART_VAR)
+extern int32 g_restart_rc;
+ARKRTOS_PORT_FALLBACK_LINKAGE int32 arkrtos_port_svc_restart(void *p_exc_ctx)
+{
+    (void)p_exc_ctx;
+    return g_restart_rc;
+}
+#elif !defined(ARKRTOS_HOST_NO_PORT_RESTART)
 ARKRTOS_PORT_FALLBACK_LINKAGE int32 arkrtos_port_svc_restart(void *p_exc_ctx)
 {
     (void)p_exc_ctx;
@@ -36248,7 +36856,9 @@ static const lx_unsup_t s_lx_unsup[] =
     {  225u, -LX_EPERM  },   /* swapoff */
     {  273u, -LX_EPERM  },   /* finit_module */
     {  294u, -LX_EPERM  },   /* kexec_file_load */
-    {  117u, -LX_ENOSYS },   /* ptrace */
+#if (ARKRTOS_USE_LINUX_FORK != 1)
+    {  117u, -LX_ENOSYS },   /* ptrace（仅非 FORK 档：FORK 档走 T77 控制面） */
+#endif
 #if (ARKRTOS_USE_PAGING_SHM != 1)
     {  194u, -LX_ENOSYS },   /* shmget */
     {  195u, -LX_ENOSYS },   /* shmctl */
@@ -47569,6 +48179,11 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
     case LX_SYS_USERFAULTFD:
         rc = lx_userfaultfd(p_svc_ctx);
         break;
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    case LX_SYS_PTRACE:
+        rc = lx_ptrace(p_svc_ctx);
+        break;
+#endif
     default:
     {
         /* 号表里「认识但不做」的号：errno 按 s_lx_unsup 表如实给（EROFS /
@@ -47656,6 +48271,14 @@ static void lx_finish(void *p_svc_ctx, uint32 num, int32 rc)
 #endif
 
     lx_ret(p_svc_ctx, rc);
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    /* T77：返回点停点（有可投递挂起信号且本任务被跟踪时，先停住，信号
+     * 改在下次入口重放时投递）。返回 1 表示已由停点接管本次返回。 */
+    if(lx_ptrace_return_hook(p_svc_ctx, rc) != 0u)
+    {
+        return;
+    }
+#endif
     /* 投递点：系统调用返回用户态之前。此时 a0 已经是本次调用的返回值，
      * 所以信号帧把它一并存下来，rt_sigreturn 再装回去。 */
     (void)lx_signal_deliver(p_svc_ctx);
@@ -47703,6 +48326,15 @@ int32 arkrtos_linux_abi_try(void *p_svc_ctx)
         ARKRTOS_SVC_RET(p_svc_ctx, (uint32)(-LX_ENOSYS));
         return 1;
     }
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    /* T77：入口停点/重放钩子（号已规范化，seccomp 与分发都还没发生）。
+     * 返回 1 表示本次调用已被停点接管。 */
+    if(lx_ptrace_entry(p_svc_ctx) != 0u)
+    {
+        return 1;
+    }
+#endif
 
     /* T24：seccomp 过滤器在这里求值——号已经规范化（ARM 的硬件号不会因为
      * 对应关系不同而绕过过滤器），分发还没发生。返回 1 表示这次调用已被
@@ -47842,6 +48474,8 @@ void arkrtos_linux_abi_on_task_exit(int32 task_id)
     /* 任务号会被复用：不清的话下一个任务在切换点上会去读上一个程序留下的
      * 地址（那时那张页表已经不在，读到的每一格都不可信）。 */
     s_rseq_area[(uint32)task_id - 1u] = 0UL;
+    /* T77：清本人跟踪项 / 名下 tracee 项并唤醒，避免永久 stopped。 */
+    lx_pt_on_exit(task_id);
 #if (ARKRTOS_USE_PAGING_FILEMAP == 1)
     /* U-21：退出是写回的一个时机（Linux 在 close/exit 时把脏页写回）。这一步
      * 必须在下面的临界区之前做完 —— 写回要调 VFS，不能在关中断里干，也不能
@@ -48122,6 +48756,7 @@ void arkrtos_linux_abi_reset(void)
     {
         s_proc_of_task[i] = 0u;
         s_lx_wait[i]      = 0u;
+        lx_pt_clear(i);     /* T77：跟踪关系整表清零 */
     }
 #endif
 #if (ARKRTOS_USE_LINUX_FUTEX == 1)

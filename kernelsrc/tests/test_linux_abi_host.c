@@ -1942,7 +1942,7 @@ static void ck_ret(t_ctx *c, int32 want, const char *what)
  * 两个特性都不开的档里没人用它（只有那两档会挂起重放），所以整段跟着
  * 特性走；否则 -Wunused-function 会把它报出来，而告警门禁是硬基线。 */
 #if (ARKRTOS_USE_LINUX_SOCKET == 1) || (ARKRTOS_USE_LINUX_SELECT == 1) || \
-    defined(ARKRTOS_HOST_NO_PORT_RESTART)
+    defined(ARKRTOS_HOST_NO_PORT_RESTART) || defined(ARKRTOS_HOST_PORT_RESTART_VAR)
 static void ck_pending(t_ctx *c, const char *what)
 {
     g_checks++;
@@ -48483,6 +48483,803 @@ static void t_t76(t_ctx *c)
     t76_life(c);
 }
 
+/* ================================================== T77：ptrace(117)
+ * 控制面受限真实现（仅 FORK 档编入）。判据见
+ * docs/Linux二进制100%兼容-T77-ptrace控制面受限真实现-选型与判据.md §2。
+ * 停点只在目标下一次 Linux ABI 入口或信号投递返回点生效；没有跨空间访存、
+ * 没有寄存器/帧访问、没有硬件单步 —— 这些请求一律如实 -EOPNOTSUPP。 */
+#define T77_NR_PTRACE            (117u)
+#define T77_TRACEME              (0u)
+#define T77_PEEKTEXT             (1u)
+#define T77_PEEKDATA             (2u)
+#define T77_PEEKUSER             (3u)
+#define T77_POKETEXT             (4u)
+#define T77_POKEDATA             (5u)
+#define T77_POKEUSER             (6u)
+#define T77_CONT                 (7u)
+#define T77_KILL                 (8u)
+#define T77_SINGLESTEP           (9u)
+#define T77_GETREGS              (12u)
+#define T77_SETREGS              (13u)
+#define T77_GETFPREGS            (14u)
+#define T77_SETFPREGS            (15u)
+#define T77_ATTACH               (16u)
+#define T77_DETACH               (17u)
+#define T77_GETFPXREGS           (18u)
+#define T77_SETFPXREGS           (19u)
+#define T77_SYSCALL              (24u)
+#define T77_SETOPTIONS           (0x4200UL)
+#define T77_GETEVENTMSG          (0x4201UL)
+#define T77_GETSIGINFO           (0x4202UL)
+#define T77_SETSIGINFO           (0x4203UL)
+#define T77_GETREGSET            (0x4204UL)
+#define T77_SETREGSET            (0x4205UL)
+#define T77_SEIZE                (0x4206UL)
+#define T77_INTERRUPT            (0x4207UL)
+#define T77_LISTEN               (0x4208UL)
+#define T77_PEEKSIGINFO          (0x4209UL)
+#define T77_GETSIGMASK           (0x420aUL)
+#define T77_SETSIGMASK           (0x420bUL)
+#define T77_SECCOMP_GET_FILTER   (0x420cUL)
+#define T77_SECCOMP_GET_METADATA (0x420dUL)
+#define T77_WUNTRACED            (2UL)
+#define T77___WALL               (0x40000000UL)
+#define T77___WCLONE             (0x80000000UL)
+#define T77_WCONTINUED           (8UL)
+#define T77_STATUS_OFF           (0x1E0000u)
+#define T77_SIGTRAP_S            (5u)
+#define T77_SIGKILL_S            (9u)
+#define T77_SIGUSR1              (10u)
+#define T77_SIGUSR2              (12u)
+#define T77_SIGCONT_S            (18u)
+#define T77_SIGSTOP_S            (19u)
+#define T77_ENTRY_TRAP           (0x85u)
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+static int t77_call(t_ctx *c, unsigned long req, int32 pid,
+                    unsigned long addr, unsigned long data)
+{
+    return call(c, T77_NR_PTRACE, req, (unsigned long)(uint32)pid, addr, data);
+}
+
+/* 共同起点：任务 7 是 tracer（已绑进程槽），clone 出子任务 2（已绑槽）。 */
+static void t77_setup(t_ctx *c)
+{
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    g_block_ms = 0u;
+    g_wake_calls = 0;
+    g_wake_last = 0;
+    g_exit_calls = 0;
+    g_exit_bysig = 0;
+    g_elf_fork_calls = 0;
+    g_elf_fork_rc = ARKRTOS_ELF_OK;
+    g_elf_fork_child = 2;
+    arkrtos_task_table[1].generation = 0u;
+    arkrtos_task_table[2].generation = 0u;
+    t13_tcb_set(7, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    t13_tcb_set(3, (int32)ARKRTOS_TASK_INVALID, 0, 0u, 0u);
+    t13_bind(c, 7);
+    arkrtos_current_task_id = 7;
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T77 setup: clone 出子任务 2");
+    arkrtos_current_task_id = 7;
+    g_block_calls = 0;
+    g_wake_calls = 0;
+    g_wake_last = 0;
+}
+
+/* 请求矩阵：身份/目标校验、SEIZE/ATTACH 参数、选项掩码、不支持请求、非 tracer */
+static void t77_basic(t_ctx *c)
+{
+    static const unsigned long unsup[] =
+    {
+        T77_PEEKTEXT, T77_PEEKDATA, T77_PEEKUSER, T77_POKETEXT, T77_POKEDATA,
+        T77_POKEUSER, T77_SINGLESTEP, T77_GETREGS, T77_SETREGS,
+        T77_GETFPREGS, T77_SETFPREGS, T77_GETFPXREGS, T77_SETFPXREGS,
+        T77_GETEVENTMSG, T77_GETSIGINFO, T77_SETSIGINFO, T77_GETREGSET,
+        T77_SETREGSET, T77_LISTEN, T77_PEEKSIGINFO, T77_GETSIGMASK,
+        T77_SETSIGMASK, T77_SECCOMP_GET_FILTER, T77_SECCOMP_GET_METADATA
+    };
+    uint32 i;
+
+    t77_setup(c);
+
+    /* 身份非法 / 无父 / 已跟踪。非法身份每次单起一份新状态：宿主档里
+     * 无效任务号的每次进 ABI 都会惰性占掉进程槽（真实内核不会出现这种
+     * 身份），不重置会把后面 5 号任务的槽挤满成 -ENOMEM。 */
+    t77_setup(c);
+    arkrtos_current_task_id = 0;
+    (void)t77_call(c, T77_TRACEME, 0, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T77: 0 号身份 TRACEME -> -EPERM");
+    t77_setup(c);
+    arkrtos_current_task_id = (int32)ARKRTOS_TASK_MAX_NUM + 1;
+    (void)t77_call(c, T77_TRACEME, 0, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T77: 越界身份 TRACEME -> -EPERM");
+    t77_setup(c);
+    arkrtos_current_task_id = 5;
+    (void)t77_call(c, T77_TRACEME, 0, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T77: 无父进程 TRACEME -> -EPERM");
+    arkrtos_current_task_id = 7;
+
+    /* 目标校验 */
+    (void)t77_call(c, T77_ATTACH, 999999, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T77: ATTACH 不存在 pid -> -ESRCH");
+    (void)t77_call(c, T77_ATTACH, -5, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T77: ATTACH 负 pid -> -ESRCH");
+    (void)t77_call(c, T77_ATTACH, 3, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T77: ATTACH 已退出任务 3 -> -ESRCH");
+    t13_tcb_set(3, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    (void)t77_call(c, T77_ATTACH, 3, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T77: ATTACH 无进程槽的任务 3 -> -ESRCH");
+    t13_tcb_set(3, (int32)ARKRTOS_TASK_INVALID, 0, 0u, 0u);
+    (void)t77_call(c, T77_ATTACH, 0, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T77: ATTACH 自己（pid=0）-> -EPERM");
+    (void)t77_call(c, T77_ATTACH, 7, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T77: ATTACH 自己（pid=7）-> -EPERM");
+    (void)t77_call(c, T77_SEIZE, 7, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T77: SEIZE 自己 -> -EPERM");
+
+    /* SEIZE 参数序：addr -> EINVAL；选项掩码 -> EINVAL / EOPNOTSUPP */
+    (void)t77_call(c, T77_SEIZE, 2, 4UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T77: SEIZE addr!=0 -> -EINVAL");
+    (void)t77_call(c, T77_SEIZE, 2, 0UL, 0x2000000UL);
+    ck_ret(c, -T_EINVAL, "T77: SEIZE 未知选项位 -> -EINVAL");
+    (void)t77_call(c, T77_SEIZE, 2, 0UL, 0x4UL);
+    ck_ret(c, -T_EOPNOTSUPP, "T77: SEIZE 已知未支持 0x4 -> -EOPNOTSUPP");
+    (void)t77_call(c, T77_SEIZE, 2, 0UL, 0x100000UL);
+    ck_ret(c, -T_EOPNOTSUPP, "T77: SEIZE 0x100000 -> -EOPNOTSUPP");
+    (void)t77_call(c, T77_SEIZE, 2, 0UL, 0x200000UL);
+    ck_ret(c, -T_EOPNOTSUPP, "T77: SEIZE 0x200000 -> -EOPNOTSUPP");
+    (void)t77_call(c, T77_SEIZE, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: SEIZE 2 -> 0");
+    (void)t77_call(c, T77_SEIZE, 2, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T77: 重复 SEIZE -> -EPERM");
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T77: 已跟踪目标再 ATTACH -> -EPERM");
+
+    /* 不支持请求一律如实 -EOPNOTSUPP；未知请求号 -EIO */
+    for(i = 0u; i < (uint32)(sizeof(unsup) / sizeof(unsup[0])); i++)
+    {
+        (void)t77_call(c, unsup[i], 2, 0UL, 0UL);
+        ck_ret(c, -T_EOPNOTSUPP,
+               "T77: 不支持请求对已跟踪目标 -> -EOPNOTSUPP");
+    }
+    (void)t77_call(c, 0x9999UL, 2, 0UL, 0UL);
+    ck_ret(c, -T_EIO, "T77: 未知请求号对已跟踪目标 -> -EIO");
+
+    /* SETOPTIONS */
+    (void)t77_call(c, T77_SETOPTIONS, 2, 0UL, 0x2000000UL);
+    ck_ret(c, -T_EINVAL, "T77: SETOPTIONS 未知位 -> -EINVAL");
+    (void)t77_call(c, T77_SETOPTIONS, 2, 0UL, 0x2UL);
+    ck_ret(c, -T_EOPNOTSUPP, "T77: SETOPTIONS 已知未实现位 -> -EOPNOTSUPP");
+    (void)t77_call(c, T77_SETOPTIONS, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: SETOPTIONS 0 -> 0");
+    (void)t77_call(c, T77_SETOPTIONS, 2, 0UL, 1UL);
+    ck_ret(c, 0, "T77: SETOPTIONS TRACESYSGOOD -> 0");
+
+    /* 未停目标上的前提检查 */
+    (void)t77_call(c, T77_CONT, 2, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T77: 未停 CONT -> -ESRCH");
+    (void)t77_call(c, T77_SYSCALL, 2, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T77: 未停 SYSCALL -> -ESRCH");
+    (void)t77_call(c, T77_DETACH, 2, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T77: 未停 DETACH -> -ESRCH");
+    (void)t77_call(c, T77_KILL, 2, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T77: 未停 KILL -> -ESRCH");
+    (void)t77_call(c, T77_INTERRUPT, 2, 1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T77: INTERRUPT addr!=0 -> -EINVAL");
+
+    /* 非 tracer：跟踪关系检查先于请求号解码 */
+    arkrtos_current_task_id = 5;
+    (void)t77_call(c, T77_GETREGS, 2, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T77: 非 tracer GETREGS -> -ESRCH");
+    (void)t77_call(c, T77_SETOPTIONS, 2, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T77: 非 tracer SETOPTIONS -> -ESRCH");
+    (void)t77_call(c, T77_INTERRUPT, 2, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T77: 非 tracer INTERRUPT -> -ESRCH");
+    (void)t77_call(c, T77_CONT, 2, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T77: 非 tracer CONT -> -ESRCH");
+    (void)t77_call(c, 0x9999UL, 2, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T77: 非 tracer 未知请求 -> -ESRCH");
+    arkrtos_current_task_id = 7;
+
+    /* 未跟踪目标：任何请求一律先 -ESRCH（含未知请求号与参数校验） */
+    t77_setup(c);
+    (void)t77_call(c, T77_GETREGS, 2, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T77: 未跟踪 GETREGS -> -ESRCH");
+    (void)t77_call(c, T77_POKEDATA, 2, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T77: 未跟踪 POKEDATA -> -ESRCH");
+    (void)t77_call(c, T77_CONT, 2, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T77: 未跟踪 CONT -> -ESRCH");
+    (void)t77_call(c, T77_SYSCALL, 2, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T77: 未跟踪 SYSCALL -> -ESRCH");
+    (void)t77_call(c, T77_DETACH, 2, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T77: 未跟踪 DETACH -> -ESRCH");
+    (void)t77_call(c, T77_KILL, 2, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T77: 未跟踪 KILL -> -ESRCH");
+    (void)t77_call(c, T77_INTERRUPT, 2, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T77: 未跟踪 INTERRUPT -> -ESRCH");
+    (void)t77_call(c, T77_SETOPTIONS, 2, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T77: 未跟踪 SETOPTIONS -> -ESRCH");
+    (void)t77_call(c, 0x9999UL, 2, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T77: 未跟踪未知请求 -> -ESRCH");
+    (void)t77_call(c, T77_GETREGS, 0, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T77: pid=0 指向自身未跟踪 -> -ESRCH");
+
+    /* ATTACH 正向 + 重复 */
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: ATTACH 2 -> 0");
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T77: 重复 ATTACH -> -EPERM");
+}
+
+/* wait4 选项 / 停点上报 / 入口停点 / restart 降级 / CONT / SYSCALL */
+static void t77_attach_flow(t_ctx *c)
+{
+    /* wait4 options 放宽 */
+    t77_setup(c);
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG | T77_WUNTRACED, 0UL);
+    ck_ret(c, 0, "T77: wait4(WUNTRACED|WNOHANG) 子活着 -> 0");
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG | T77___WALL, 0UL);
+    ck_ret(c, 0, "T77: wait4(__WALL|WNOHANG) -> 0");
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG | T77___WCLONE, 0UL);
+    ck_ret(c, 0, "T77: wait4(__WCLONE|WNOHANG) -> 0");
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG | T77_WCONTINUED, 0UL);
+    ck_ret(c, -T_EINVAL, "T77: wait4(WCONTINUED) -> -EINVAL");
+
+    /* SEIZE + INTERRUPT 后 restart 不可用：入口停点回滚、如实 -ENOSYS */
+    t77_setup(c);
+    (void)t77_call(c, T77_SEIZE, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: SEIZE 2 -> 0");
+    (void)t77_call(c, T77_INTERRUPT, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: INTERRUPT 未停目标 -> 0");
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T77: restart 不可用入口停点 -> -ENOSYS");
+    ck(g_block_calls == 0, "T77: restart 不可用不假装睡过");
+    arkrtos_current_task_id = 7;
+
+    /* ATTACH 正向：停点挂起 / 参数校验 / 上报 / 不重报 */
+    t77_setup(c);
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: ATTACH 2 -> 0");
+    (void)t77_call(c, T77_SETOPTIONS, 2, 0UL, 1UL);
+    ck_ret(c, 0, "T77: SETOPTIONS TRACESYSGOOD -> 0");
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    g_block_ms = 0u;
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T77: 目标入口停点挂起");
+    ck_u((unsigned long)g_block_calls, 1u, "T77: 入口停点睡一次");
+    ck_u((unsigned long)g_block_ms, 100u, "T77: 入口停点时间片 100ms");
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T77: 仍停在停点再次挂起");
+    ck_u((unsigned long)g_block_calls, 2u, "T77: 再睡一个时间片");
+    g_restart_rc = -1;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T77: 已停但 restart 不可用 -> -ENOSYS");
+    ck_u((unsigned long)g_block_calls, 2u, "T77: 降级时不睡");
+    g_restart_rc = 0;
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, 8UL, (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, -T_EFAULT, "T77: 停点上报 status 越界 -> -EFAULT");
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T77: wait4 报 ATTACH 停点");
+    ck_u(u_get32(T77_STATUS_OFF), (T77_SIGSTOP_S << 8) | 0x7Fu,
+         "T77: 停点 status = (SIGSTOP<<8)|0x7f");
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 0, "T77: 已报过的停点不重报");
+
+    /* CONT/DETACH 非法信号 -> -EIO（停点仍在） */
+    (void)t77_call(c, T77_CONT, 2, 0UL, 32UL);
+    ck_ret(c, -T_EIO, "T77: CONT sig=32 -> -EIO");
+    (void)t77_call(c, T77_DETACH, 2, 0UL, 32UL);
+    ck_ret(c, -T_EIO, "T77: DETACH sig=32 -> -EIO");
+
+    /* SYSCALL：下一次入口停，TRACESYSGOOD -> 0x85 */
+    (void)t77_call(c, T77_SYSCALL, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: SYSCALL 2 -> 0");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T77: SYSCALL 入口停挂起");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T77: wait4 报 SYSCALL 停点");
+    ck_u(u_get32(T77_STATUS_OFF), (T77_ENTRY_TRAP << 8) | 0x7Fu,
+         "T77: SYSCALL 停点 = 0x85");
+    (void)t77_call(c, T77_CONT, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: CONT 2 -> 0");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T77: CONT 后目标正常执行 getpid");
+    arkrtos_current_task_id = 7;
+
+    /* INTERRUPT 再停 + status=NULL 不写 + 报过不重报 */
+    (void)t77_call(c, T77_INTERRUPT, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: INTERRUPT 未停目标 -> 0");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T77: INTERRUPT 停点挂起");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, 0UL, (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T77: status=NULL 也报停点");
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 0, "T77: status=NULL 报过之后不重报");
+    (void)t77_call(c, T77_CONT, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: CONT 2 -> 0");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T77: CONT 后再执行 getpid");
+    arkrtos_current_task_id = 7;
+}
+
+/* 返回点停点：带 handler 的信号、restart 回滚、SIG_IGN/默认忽略、SIGSTOP */
+static void t77_sig_return(t_ctx *c)
+{
+    /* 1) 带 handler 的信号停在返回点，CONT 后重放投递进 handler */
+    t77_setup(c);
+    arkrtos_current_task_id = 2;
+    ck(sig_install_act(c, T77_SIGUSR1, T_HANDLER, T_RESTORER, 0UL) == 0,
+       "T77: 任务 2 装 SIGUSR1 处理函数");
+    arkrtos_current_task_id = 7;
+    (void)t77_call(c, T77_SEIZE, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: SEIZE 2 -> 0");
+    (void)call(c, T_NR_KILL, 2UL, (unsigned long)T77_SIGUSR1, 0UL, 0UL);
+    ck_ret(c, 0, "T77: 向被跟踪目标发 SIGUSR1");
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    g_wake_calls = 0;
+    g_wake_last = 0;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T77: tracer wait4 阻塞");
+    ck_u((unsigned long)g_block_calls, 1u, "T77: tracer wait4 睡一次");
+    arkrtos_current_task_id = 2;
+    c->reserve_bytes = 0u;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T77: 返回点停住时返回值已写");
+    ck_u((unsigned long)g_block_calls, 2u, "T77: 返回点停点睡一次");
+    ck(g_wake_calls >= 1, "T77: 返回点停点唤醒 tracer");
+    ck(g_wake_last == 7, "T77: 被唤醒的是 tracer 7");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T77: wait4 报返回点停点");
+    ck_u(u_get32(T77_STATUS_OFF), (T77_SIGUSR1 << 8) | 0x7Fu,
+         "T77: 返回点停点 status = (SIGUSR1<<8)|0x7f");
+    (void)t77_call(c, T77_CONT, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: CONT 2 -> 0");
+    arkrtos_current_task_id = 2;
+    c->reserve_bytes = 0u;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 101UL);
+    ck_u(c->ret, (unsigned long)T77_SIGUSR1, "T77: 重放投信号 a0=信号号");
+    ck_u(c->reg[T_UREG_ERA], T_HANDLER, "T77: 重放后 era 指向处理函数");
+    ck_u((unsigned long)c->reserve_bytes, (unsigned long)T_FRAME_TOTAL,
+         "T77: 重放后铺帧");
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T77: 信号投递后下一次 getpid 正常");
+
+    /* 2) restart 不可用：返回点回滚 pending 位并正常投递 */
+    t77_setup(c);
+    arkrtos_current_task_id = 2;
+    ck(sig_install_act(c, T77_SIGUSR1, T_HANDLER, T_RESTORER, 0UL) == 0,
+       "T77: 任务 2 重装 SIGUSR1 处理函数");
+    arkrtos_current_task_id = 7;
+    (void)t77_call(c, T77_SEIZE, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: SEIZE 2 -> 0");
+    (void)call(c, T_NR_KILL, 2UL, (unsigned long)T77_SIGUSR1, 0UL, 0UL);
+    ck_ret(c, 0, "T77: 向被跟踪目标发 SIGUSR1");
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_u(c->ret, (unsigned long)T77_SIGUSR1, "T77: 回滚后正常投递信号");
+    ck_u(c->reg[T_UREG_ERA], T_HANDLER, "T77: 回滚后 era 指向处理函数");
+    ck(g_block_calls == 0, "T77: 回滚路径不假装停过");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 0, "T77: 回滚后没有停点可报");
+
+    /* 3) SIG_IGN / 默认忽略的信号不产生返回点停点 */
+    t77_setup(c);
+    arkrtos_current_task_id = 2;
+    ck(sig_install_act(c, T77_SIGUSR2, 1UL, 0UL, 0UL) == 0,
+       "T77: 任务 2 把 SIGUSR2 设为 SIG_IGN");
+    arkrtos_current_task_id = 7;
+    (void)t77_call(c, T77_SEIZE, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: SEIZE 2 -> 0");
+    (void)call(c, T_NR_KILL, 2UL, (unsigned long)T77_SIGUSR2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: 向被跟踪目标发 SIGUSR2");
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T77: SIG_IGN 信号不产生返回点停点");
+    ck(g_block_calls == 0, "T77: SIG_IGN 不睡");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 0, "T77: SIG_IGN 后无停点可报");
+    (void)call(c, T_NR_KILL, 2UL, (unsigned long)T77_SIGCONT_S, 0UL, 0UL);
+    ck_ret(c, 0, "T77: 发 SIGCONT");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T77: 默认忽略的 SIGCONT 不产生停点");
+    ck(g_block_calls == 0, "T77: 默认忽略不睡");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 0, "T77: SIGCONT 后无停点可报");
+
+    /* 4) 默认动作是「停」的 SIGSTOP 仍停在返回点，CONT 后按默认忽略 */
+    t77_setup(c);
+    (void)t77_call(c, T77_SEIZE, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: SEIZE 2 -> 0");
+    (void)call(c, T_NR_KILL, 2UL, (unsigned long)T77_SIGSTOP_S, 0UL, 0UL);
+    ck_ret(c, 0, "T77: 发 SIGSTOP（目标无 handler）");
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T77: SIGSTOP 在返回点停住");
+    ck_u((unsigned long)g_block_calls, 1u, "T77: SIGSTOP 停点睡一次");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T77: wait4 报 SIGSTOP 返回点停点");
+    ck_u(u_get32(T77_STATUS_OFF), (T77_SIGSTOP_S << 8) | 0x7Fu,
+         "T77: SIGSTOP 停点 status");
+    (void)t77_call(c, T77_CONT, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: CONT 2 -> 0");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T77: 重放后 SIGSTOP 默认忽略，getpid 正常");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 0, "T77: 重放后无停点");
+}
+
+/* TRACEME 与 SEIZE + TRACESYSGOOD + CONT 注入信号 */
+static void t77_traceme_seize(t_ctx *c)
+{
+    /* A) TRACEME：登记父进程；INTERRUPT 以 SIGTRAP 停 */
+    t77_setup(c);
+    arkrtos_current_task_id = 2;
+    (void)t77_call(c, T77_TRACEME, 0, 0UL, 0UL);
+    ck_ret(c, 0, "T77: 任务 2 TRACEME -> 0");
+    (void)t77_call(c, T77_TRACEME, 0, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T77: 已跟踪再 TRACEME -> -EPERM");
+    arkrtos_current_task_id = 7;
+    (void)t77_call(c, T77_SETOPTIONS, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: TRACEME 后父进程可 SETOPTIONS");
+    (void)t77_call(c, T77_INTERRUPT, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: INTERRUPT 2 -> 0");
+    g_restart_rc = 0;
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T77: TRACEME + INTERRUPT 入口停挂起");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T77: wait4 报 INTERRUPT 停点");
+    ck_u(u_get32(T77_STATUS_OFF), (T77_SIGTRAP_S << 8) | 0x7Fu,
+         "T77: INTERRUPT 停点 SIGTRAP");
+    (void)t77_call(c, T77_CONT, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: CONT 2 -> 0");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T77: CONT 后任务 2 正常执行");
+
+    /* B) SEIZE + TRACESYSGOOD：入口停 0x85；CONT 注入 SIGUSR1 在返回点停 */
+    t77_setup(c);
+    arkrtos_current_task_id = 7;
+    (void)t77_call(c, T77_SEIZE, 2, 0UL, 1UL);
+    ck_ret(c, 0, "T77: SEIZE 2（TRACESYSGOOD）-> 0");
+    (void)t77_call(c, T77_INTERRUPT, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: INTERRUPT 2 -> 0");
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    g_wake_calls = 0;
+    g_wake_last = 0;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T77: tracer wait4 阻塞");
+    ck_u((unsigned long)g_block_calls, 1u, "T77: tracer wait4 睡一次");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T77: SEIZE 后 INTERRUPT 入口停挂起");
+    ck_u((unsigned long)g_block_calls, 2u, "T77: 目标入口停点睡一次");
+    ck(g_wake_calls == 1, "T77: 入口停点唤醒 wait4 中的 tracer 一次");
+    ck(g_wake_last == 7, "T77: 被唤醒的是 tracer 7");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T77: wait4 报 INTERRUPT 停点");
+    ck_u(u_get32(T77_STATUS_OFF), (T77_SIGTRAP_S << 8) | 0x7Fu,
+         "T77: INTERRUPT 停点 SIGTRAP");
+    (void)t77_call(c, T77_SYSCALL, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: SYSCALL 2 -> 0");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T77: SYSCALL 入口停挂起");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T77: wait4 报 SYSCALL 停点");
+    ck_u(u_get32(T77_STATUS_OFF), (T77_ENTRY_TRAP << 8) | 0x7Fu,
+         "T77: TRACESYSGOOD 入口停 = 0x85");
+    (void)t77_call(c, T77_CONT, 2, 0UL, (unsigned long)T77_SIGUSR1);
+    ck_ret(c, 0, "T77: CONT 2 注入 SIGUSR1 -> 0");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T77: 注入信号在返回点停住，返回值已写");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T77: wait4 报 CONT 注入信号的返回点停点");
+    ck_u(u_get32(T77_STATUS_OFF), (T77_SIGUSR1 << 8) | 0x7Fu,
+         "T77: 返回点停点 = SIGUSR1");
+    (void)t77_call(c, T77_CONT, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: CONT 2 -> 0");
+    arkrtos_current_task_id = 2;
+    g_exit_calls = 0;
+    g_exit_bysig = 0;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck(g_exit_calls == 1, "T77: 重放后默认动作终止执行一次");
+    ck_u((unsigned long)g_exit_bysig, (unsigned long)T77_SIGUSR1,
+         "T77: 终止信号是 SIGUSR1");
+    arkrtos_current_task_id = 7;
+}
+
+/* KILL 保留跟踪并清停点；DETACH 解除跟踪并恢复正常路径 */
+static void t77_kill_detach(t_ctx *c)
+{
+    t77_setup(c);
+    (void)t77_call(c, T77_SEIZE, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: SEIZE 2 -> 0");
+    (void)t77_call(c, T77_INTERRUPT, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: INTERRUPT 2 -> 0");
+    g_restart_rc = 0;
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T77: 目标停在 INTERRUPT 停点");
+    arkrtos_current_task_id = 7;
+    (void)t77_call(c, T77_KILL, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: KILL 2 -> 0");
+    (void)t77_call(c, T77_CONT, 2, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T77: KILL 清停点后 CONT -> -ESRCH");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T77: SIGKILL 在返回点停住，返回值已写");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T77: wait4 报 SIGKILL 返回点停点");
+    ck_u(u_get32(T77_STATUS_OFF), (T77_SIGKILL_S << 8) | 0x7Fu,
+         "T77: SIGKILL 停点 status = (9<<8)|0x7f");
+    (void)t77_call(c, T77_CONT, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: CONT 2 -> 0");
+    arkrtos_current_task_id = 2;
+    g_exit_calls = 0;
+    g_exit_bysig = 0;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck(g_exit_calls == 1, "T77: 重放后 SIGKILL 默认终止执行一次");
+    ck_u((unsigned long)g_exit_bysig, (unsigned long)T77_SIGKILL_S,
+         "T77: 终止信号是 SIGKILL");
+    arkrtos_current_task_id = 7;
+
+    /* DETACH */
+    t77_setup(c);
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: ATTACH 2 -> 0");
+    g_restart_rc = 0;
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T77: 目标停在 ATTACH 停点");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T77: DETACH 前 wait4 报停点");
+    ck_u(u_get32(T77_STATUS_OFF), (T77_SIGSTOP_S << 8) | 0x7Fu,
+         "T77: ATTACH 停点 SIGSTOP");
+    (void)t77_call(c, T77_DETACH, 2, 0UL, (unsigned long)T77_SIGCONT_S);
+    ck_ret(c, 0, "T77: DETACH 2 注入 SIGCONT -> 0");
+    (void)t77_call(c, T77_GETREGS, 2, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T77: DETACH 后跟踪项已清 -> -ESRCH");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T77: DETACH 后目标正常执行 getpid");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 0, "T77: DETACH 后不再报停点");
+}
+
+/* ATTACH/CONT/DETACH 唤醒正在 wait4 阻塞的目标（s_lx_wait 路径） */
+static void t77_wake(t_ctx *c)
+{
+    int32 w0;
+
+    t77_setup(c);
+    t13_tcb_set(3, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    arkrtos_task_table[2].generation = 0u;
+    g_elf_fork_child = 3;
+    arkrtos_current_task_id = 2;
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 3, "T77: 任务 2 clone 出子任务 3");
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T77: 任务 2 在 wait4 里阻塞");
+    ck_u((unsigned long)g_block_calls, 1u, "T77: wait4 阻塞睡一次");
+    g_wake_calls = 0;
+    g_wake_last = 0;
+    arkrtos_current_task_id = 7;
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: ATTACH 2 -> 0");
+    ck(g_wake_calls >= 1, "T77: ATTACH 唤醒 wait4 里的目标");
+    ck(g_wake_last == 2, "T77: ATTACH 唤醒的是目标 2");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T77: ATTACH 停点（SIGSTOP）挂起");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T77: wait4 报 ATTACH 停点");
+    ck_u(u_get32(T77_STATUS_OFF), (T77_SIGSTOP_S << 8) | 0x7Fu,
+         "T77: ATTACH 停点 SIGSTOP");
+    w0 = g_wake_calls;
+    (void)t77_call(c, T77_CONT, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: CONT 2 -> 0");
+    ck(g_wake_calls > w0, "T77: CONT 唤醒 wait4 里的目标");
+    ck(g_wake_last == 2, "T77: CONT 唤醒的是目标 2");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T77: CONT 后目标正常执行");
+    arkrtos_current_task_id = 7;
+    (void)t77_call(c, T77_INTERRUPT, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: INTERRUPT 2 -> 0");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T77: INTERRUPT 停点挂起");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T77: wait4 报 INTERRUPT 停点");
+    ck_u(u_get32(T77_STATUS_OFF), (T77_SIGTRAP_S << 8) | 0x7Fu,
+         "T77: INTERRUPT 停点 SIGTRAP");
+    w0 = g_wake_calls;
+    (void)t77_call(c, T77_DETACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: DETACH 2 -> 0");
+    ck(g_wake_calls > w0, "T77: DETACH 唤醒 wait4 里的目标");
+    ck(g_wake_last == 2, "T77: DETACH 唤醒的是目标 2");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T77: DETACH 后目标正常执行");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 0, "T77: DETACH 后不再报停点");
+}
+
+/* 生命周期：tracee/tracer 退出清理、代次不匹配、reset 清表 */
+static void t77_exit_reset(t_ctx *c)
+{
+    /* tracee 退出：清本人跟踪项 + 唤醒 wait4 里的 tracer */
+    t77_setup(c);
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: ATTACH 2 -> 0");
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T77: tracer 在 wait4 阻塞");
+    ck_u((unsigned long)g_block_calls, 1u, "T77: tracer wait4 睡一次");
+    g_wake_calls = 0;
+    g_wake_last = 0;
+    arkrtos_linux_abi_on_task_exit(2);
+    ck(g_wake_calls >= 1, "T77: tracee 退出唤醒 tracer");
+    ck(g_wake_last == 7, "T77: 被唤醒的是 tracer 7");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T77: tracee 退出后心跳恢复");
+    arkrtos_current_task_id = 7;
+    (void)t77_call(c, T77_SETOPTIONS, 2, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T77: tracee 退出后跟踪项已清");
+
+    /* tracer 退出：清名下 tracee 项并唤醒其目标 */
+    t77_setup(c);
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: ATTACH 2 -> 0");
+    g_wake_calls = 0;
+    g_wake_last = 0;
+    arkrtos_current_task_id = 7;
+    arkrtos_linux_abi_on_task_exit(7);
+    ck(g_wake_calls >= 1, "T77: tracer 退出唤醒 tracee");
+    ck(g_wake_last == 2, "T77: 被唤醒的是 tracee 2");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T77: tracer 退出后 tracee 正常跑");
+    arkrtos_current_task_id = 7;
+    (void)t77_call(c, T77_SETOPTIONS, 2, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T77: tracer 退出后跟踪关系解除");
+
+    /* 目标已 INVALID：tracer 退出不唤醒已退出的目标 */
+    t77_setup(c);
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: ATTACH 2 -> 0");
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 0, 0u, 0u);
+    g_wake_calls = 0;
+    g_wake_last = 0;
+    arkrtos_linux_abi_on_task_exit(7);
+    ck(g_wake_calls == 0, "T77: 目标 INVALID 时 tracer 退出不唤醒");
+
+    /* 代次不匹配：旧跟踪项作废 */
+    t77_setup(c);
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: ATTACH 2 -> 0");
+    arkrtos_task_table[1].generation = 5u;
+    (void)t77_call(c, T77_GETREGS, 2, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T77: 代次不匹配视为未跟踪（GETREGS）");
+    (void)t77_call(c, T77_CONT, 2, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T77: 代次不匹配视为未跟踪（CONT）");
+    arkrtos_task_table[1].generation = 0u;
+
+    /* reset 清空 s_pt[] */
+    t77_setup(c);
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: ATTACH 2 -> 0");
+    (void)t77_call(c, T77_SETOPTIONS, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T77: 跟踪中 SETOPTIONS -> 0");
+    t77_setup(c);
+    (void)t77_call(c, T77_SETOPTIONS, 2, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T77: reset 后 s_pt 全清");
+}
+#endif /* ARKRTOS_USE_LINUX_FORK == 1 */
+
+static void t_t77(t_ctx *c)
+{
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    t77_basic(c);
+    t77_attach_flow(c);
+    t77_sig_return(c);
+    t77_traceme_seize(c);
+    t77_kill_detach(c);
+    t77_wake(c);
+    t77_exit_reset(c);
+    g_restart_rc = -1;
+    arkrtos_current_task_id = 7;
+#else
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    (void)call(c, T77_NR_PTRACE, T77_TRACEME, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T77: 非 FORK 档 ptrace(TRACEME) -> -ENOSYS");
+    (void)call(c, T77_NR_PTRACE, T77_ATTACH, 2UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T77: 非 FORK 档 ptrace(ATTACH) -> -ENOSYS");
+    (void)call(c, T77_NR_PTRACE, T77_SEIZE, 2UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T77: 非 FORK 档 ptrace(SEIZE) -> -ENOSYS");
+    (void)call(c, T77_NR_PTRACE, 0x9999UL, 2UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T77: 非 FORK 档 ptrace(未知号) -> -ENOSYS");
+#endif
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 #if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
@@ -48982,7 +49779,11 @@ static void t_t30(t_ctx *c)
     (void)call(c, T30_NR_PKEY_FREE, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_ENOSYS, "T30: pkey_free -> -ENOSYS");
     (void)call(c, T30_NR_PTRACE, 0UL, 0UL, 0UL, 0UL);
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    ck_ret(c, -T_EPERM, "T30/T77: ptrace 无跟踪参数 -> -EPERM（FORK 档走 T77 控制面真实现）");
+#else
     ck_ret(c, -T_ENOSYS, "T30: ptrace -> -ENOSYS（本层能力缺口，不是 Linux 同义答复）");
+#endif
 #if (ARKRTOS_USE_PAGING_SHM != 1)
     (void)call(c, T30_NR_SHMGET, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_ENOSYS, "T30: shmget 关档 -> -ENOSYS");
@@ -61631,6 +62432,7 @@ int main(void)
     t_t74(&c);
     t_t75(&c);
     t_t76(&c);
+    t_t77(&c);
 #if (ARKRTOS_USE_PAGING_DEMAND == 1)
     t_mapfixed(&c);
 #endif
