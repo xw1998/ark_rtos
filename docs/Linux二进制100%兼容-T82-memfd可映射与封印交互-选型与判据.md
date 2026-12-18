@@ -55,4 +55,43 @@
 
 ## 4. 实现附记（读数后填写，不改 §2 判据数值）
 
-（待实现后回填）
+### 4.1 实现与测试落地
+
+- 生产代码只改 `kernelsrc/src/arkrtos_linux_abi.c`：`lx_filemap_t` 增 `is_memfd`/`midx`/`writable` 三格（`LX_FILEMAP_MAX=2` 未变）；`lx_memfd_t` 增 `maprefs`；新增 `lx_mmap_memfd()`（MAP_PRIVATE 快照 / MAP_SHARED 记账、`MAP_FIXED` 地址判序与装载、`len > LX_MEMFD_BYTES` → `-ENOMEM`、`offset` 4096 对齐）、`lx_memfd_slot_flush()`/`lx_memfd_slot_reload()`、`lx_memfd_maps_flush()`/`lx_memfd_maps_reload()`、`lx_memfd_has_shared_map()`、`lx_memfd_map_unref()`；`lx_mmap`/`lx_msync`/`lx_munmap`/`lx_ftruncate_core`/`lx_fallocate_core`/`lx_fcntl_seals`/`lx_memfd_read_at`/`lx_memfd_write_at`/`sendfile`/`splice` 全部接上「先冲刷共享映射 → 改对象 → 回装共享映射」；`F_SEAL_WRITE` 在 `F_SEAL_SEAL` 检查之后加「存在任意共享映射 → `-EBUSY`」；`lx_obj_dec`/`lx_proc_zero` 归还 `maprefs`。
+- 测试只改 `kernelsrc/tests/test_linux_abi_host.c`：新增 `t_t82` 及 `t82_*` 助手（`#if (ARKRTOS_USE_PAGING_FILEMAP == 1)` 守卫，`main` 中 `t_t80(&c); t_t82(&c);`），覆盖判据 1–8（含随后追加的判据 8e–8k：共享映射 `len<size` 截断、`MAP_FIXED+PRIVATE` 地址判序与堆顶耗尽、`ftruncate` 缩短后零填充 `copy_to_user` 失败回滚、`munmap` 写回失败保留记账、`sendfile`/`ftruncate`/`fallocate`(PUNCH/KEEP_SIZE) 的 flush/reload 失败传播）。
+- 八档宿主读数（`/d/AItools/tmp/t82_tiers.out`，均 exit=0、0 failed、0 告警）：default **12356** / socket **18630** / 64 **18072** / combo **19085** / fork **13154** / sigio **12356** / sigio_socket **18818** / sigio_64 **18260** checks（combo 较 T80 基线 18805 增 280）。
+
+### 4.2 门禁与覆盖率
+
+- 三门禁（`linux_abi_gate` 14 passed / 0 failed；`warn_gate` 322 TU 零告警；`icount_stack_gate` 10 passed / 0 failed）全部 rc=0。
+- 官方 `tools/coverage_gate.py --jobs 8`：`COVERAGE-GATE OK`（83 个模块），`arkrtos_linux_abi 97.89%（基线 97.60%）`；基线 97.60 不改、未 `--update`、未改 `tools/coverage_gate.py`。
+- 13 档并集覆盖率重采：**97.8924%（20716/21162，未覆盖 446 行）**，对照 T80 的 97.966215%（20472/20897）：未覆盖由 425 → 446（+21），其中 T82 新增代码行带来的未覆盖共 21 行，说明见 §4.3（14 行结构性不可达/ARM 档未跑 + 7 行 T82 新增错误路径经 8e–8k 补测后已全部覆盖；最终未覆盖清单中除 T80 平移行外仅余下述 14 行新增结构性行）。原始数据 `D:/AItools/tmp/cov_t78_data.json`、明细 `D:/AItools/tmp/cov_t78_uncovered.txt`。
+- 全量 `ci_gate.py --jobs 8 --timeout 2400` 按用户指示留到全部功能（T83–T85）做完后统一跑，本批未跑。
+
+### 4.3 新增未覆盖行清单与结构性证据（14 行）
+
+| 行号 | 函数 | 结构性证据 |
+| --- | --- | --- |
+| 3557 | `lx_memfd_slot_flush` | 入口防御 `slot>=LX_PROC_MAX || midx>=LX_MEMFD_MAX` 返回 0：`slot` 由 `lx_proc_cur()` 给出（调度器只产生 `< LX_PROC_MAX` 的合法值），`midx` 来自已通过校验的 `s_fd.pipe`/`fmap.midx`，具体值在合法范围内，条件恒假。 |
+| 3561 | `lx_memfd_slot_flush` | `used==0` 返回 0：调用方都先持有指向仍存活对象的引用（有 fd 或 `maprefs>0`），回收路径不会在未解除映射时清 `used`，对象不会提前失活。 |
+| 3584 | `lx_memfd_slot_flush` | `n==0` 跳过：flush 已判 `off < size` 且 mmap `len > 0`，按页界取 `n = min(len, size-off)` 必 ≥ 1。 |
+| 3604 | `lx_memfd_slot_reload` | 同 3557 的 `slot`/`midx` 入口防御，恒假。 |
+| 3691 | `lx_memfd_map_unref` | `midx` 越界防御：仅由 fmap 槽的合法 `midx` 调用。 |
+| 3695 | `lx_memfd_map_unref` | `used==0 || maprefs==0` 防御：有映射则 `maprefs>0` 且对象 `used=1`，恒假。 |
+| 20770 | `lx_mmap_memfd` | `ARM_EABI` 的 `s_mmap_off_pages` 分支：T82 用例由 `ARM_EABI != 1` 守卫，ARM 档不编入该用例（档位性不可达，非假绿）。 |
+| 20772 | `lx_mmap_memfd` | 同上，ARM 档的 `off_pages` 计算分支。 |
+| 20779 | `lx_mmap_memfd` | `idx<0 || kind!=LX_FD_MEMFD`：`lx_mmap` 只在已确认 `midx>=0 && kind==LX_FD_MEMFD`（或 fmap 槽 `kind==MEMFD`）后调用，恒假。 |
+| 20784 | `lx_mmap_memfd` | open fd 必对应 `used=1` 的对象：对象只在 `refs==0 && maprefs==0` 时回收，持有 fd 时 refs≥1。 |
+| 20834 | `lx_mmap_memfd` | `MAP_FIXED` 下 `len > limit - want`：已先判 `len<=4096` 且 `want`/`limit` 均页对齐，`limit-want` 只能是 0 或 ≥4096 的页倍数，对 `want<limit` 的合法分支 `len<=4096` 不会超过余量（`want==limit` 已被 20830 拒绝）。 |
+| 20840 | `lx_mmap_memfd` | `end = align_up(want+len) > limit`：`len<=4096` 且页对齐，`align_up(want+len) <= want+4096 <= limit`，恒假。 |
+| 20852 | `lx_mmap_memfd` | `start==0` 分支：需 `s_heap_cur` 接近 `ULONG_MAX`，堆游标被限制在 4 MB 窗口内，不可达。 |
+| 20862 | `lx_mmap_memfd` | `start + len > limit`：`start` 已页对齐且 `len<=4096`、`limit` 页对齐，前面已保证落入窗口，恒假。 |
+
+### 4.4 与 WSL 差异/订正
+
+- 只读 fd + 可写共享映射：Linux 回 `-EACCES`；本层 memfd fd 一律以 O_RDWR 安装，该分支不可达已从实现删除并中文注释说明，不伪造用例。
+- `F_SEAL_WRITE` 阻塞可写共享映射 `-EPERM`（Linux 实际 `-EBUSY`，按探针订正为 `-EBUSY`）；只读共享映射存在时也 `-EBUSY`；`F_SEAL_FUTURE_WRITE` 不加此限制（与 WSL 探针一致）。
+- `offset=4096` 越 EOF 映射：零填充且不读越界；共享映射 flush 不撑长对象；`munmap` 成功。
+- `splice` memfd→memfd：Linux 至少一端必须为管道的约束下回 `-EINVAL`，本层不做，用例改用 memfd→pipe / pipe→memfd 验证。
+- `MAP_SHARED` 多段映射不是同一物理页（每段堆窗口各一份拷贝，按 fmap 槽顺序 flush），跨调用通过入口「先冲后装」保证一致，见 §1.2 第 3 条。
+

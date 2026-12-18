@@ -1848,6 +1848,9 @@ typedef struct
 typedef struct
 {
     uint8  used;
+    uint8  is_memfd;    /* T82：这条记账是 memfd 共享映射（非普通文件映射） */
+    uint8  midx;        /* s_memfd 下标（is_memfd=1 时有效） */
+    uint8  writable;    /* 1 = PROT_WRITE 的共享映射（只有它会写回对象） */
     uint32 addr;
     uint32 len;
     uint32 off;
@@ -2558,6 +2561,7 @@ typedef struct
 {
     uint8  used;
     uint8  refs;
+    uint8  maprefs; /* T82：共享映射引用数（fd 全关后对象仍活到 munmap/槽重置） */
     uint32 size;
     uint32 seals;   /* T35：F_SEAL_* 位图；无 ALLOW_SEALING 时初始 F_SEAL_SEAL */
     uint8  buf[LX_MEMFD_BYTES];
@@ -3420,7 +3424,12 @@ static void lx_obj_dec(uint8 kind, uint8 idx)
         if((idx < LX_MEMFD_MAX) && (s_memfd[idx].used != 0u) && (s_memfd[idx].refs > 0u))
         {
             s_memfd[idx].refs--;
-            if(s_memfd[idx].refs == 0u) { s_memfd[idx].used = 0u; s_memfd[idx].size = 0u; }
+            /* T82：还有共享映射（maprefs>0）时对象不回收。 */
+            if((s_memfd[idx].refs == 0u) && (s_memfd[idx].maprefs == 0u))
+            {
+                s_memfd[idx].used = 0u;
+                s_memfd[idx].size = 0u;
+            }
         }
         return;
     case LX_FD_PIDFD:
@@ -3528,6 +3537,175 @@ static void lx_obj_dec(uint8 kind, uint8 idx)
     }
 }
 
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+static uint32 lx_proc_cur(void);
+
+/* T82：memfd 共享映射与对象内容的一致性助手（只在文件映射档生效）。
+ *   flush  ：把进程里该 memfd 的可写共享映射窗口收进对象缓冲（按 fmap 槽顺序，
+ *            重叠区后收者覆盖；越 EOF 的字节不收、不撑长对象）；
+ *   reload ：把对象缓冲重新装回该 memfd 的全部共享映射窗口（只读映射也更新；
+ *            截断/越 EOF 的部分按零回装）；
+ *   has_shared：是否存在任意共享映射（F_SEAL_WRITE 的 -EBUSY 依据，跨全部槽）；
+ *   map_unref ：归还 maprefs，fd 已全关且无映射时回收对象。
+ * 窗口访问全部走 arkrtos_copy_from_user/copy_to_user，失败如实回 -EFAULT。 */
+static int32 lx_memfd_slot_flush(uint32 slot, uint8 midx)
+{
+    uint32 i;
+
+    if((slot >= (uint32)LX_PROC_MAX) || (midx >= LX_MEMFD_MAX))
+    {
+        return 0;
+    }
+    if(s_memfd[midx].used == 0u)
+    {
+        return 0;
+    }
+    for(i = 0u; i < (uint32)LX_FILEMAP_MAX; i++)
+    {
+        lx_filemap_t *p_m = &s_proc[slot].fmap[i];
+        uint32 n;
+
+        if((p_m->used == 0u) || (p_m->is_memfd == 0u) ||
+           (p_m->midx != midx) || (p_m->writable == 0u))
+        {
+            continue;
+        }
+        if(p_m->off >= s_memfd[midx].size)
+        {
+            continue;       /* 整段越 EOF：不撑长对象 */
+        }
+        n = s_memfd[midx].size - p_m->off;
+        if(n > p_m->len)
+        {
+            n = p_m->len;
+        }
+        if(n == 0u)
+        {
+            continue;
+        }
+        if(arkrtos_copy_from_user(&s_memfd[midx].buf[p_m->off],
+                                  (const void *)(unsigned long)p_m->addr,
+                                  n) != 0)
+        {
+            return -LX_EFAULT;
+        }
+    }
+    return 0;
+}
+
+static int32 lx_memfd_slot_reload(uint32 slot, uint8 midx)
+{
+    uint32 i;
+    uint8  zbuf[64];
+    uint32 zk;
+
+    if((slot >= (uint32)LX_PROC_MAX) || (midx >= LX_MEMFD_MAX))
+    {
+        return 0;
+    }
+    if(s_memfd[midx].used == 0u)
+    {
+        return 0;
+    }
+    for(zk = 0u; zk < (uint32)sizeof(zbuf); zk++)
+    {
+        zbuf[zk] = 0u;
+    }
+    for(i = 0u; i < (uint32)LX_FILEMAP_MAX; i++)
+    {
+        lx_filemap_t *p_m = &s_proc[slot].fmap[i];
+        uint32 n = 0u;
+        uint32 done = 0u;
+
+        if((p_m->used == 0u) || (p_m->is_memfd == 0u) || (p_m->midx != midx))
+        {
+            continue;
+        }
+        if(p_m->off < s_memfd[midx].size)
+        {
+            n = s_memfd[midx].size - p_m->off;
+            if(n > p_m->len)
+            {
+                n = p_m->len;
+            }
+        }
+        if((n > 0u) &&
+           (arkrtos_copy_to_user((void *)(unsigned long)p_m->addr,
+                                 &s_memfd[midx].buf[p_m->off], n) != 0))
+        {
+            return -LX_EFAULT;
+        }
+        while(done < (p_m->len - n))
+        {
+            uint32 take = (p_m->len - n) - done;
+
+            if(take > (uint32)sizeof(zbuf))
+            {
+                take = (uint32)sizeof(zbuf);
+            }
+            if(arkrtos_copy_to_user((void *)(unsigned long)(p_m->addr + n + done),
+                                    zbuf, take) != 0)
+            {
+                return -LX_EFAULT;
+            }
+            done += take;
+        }
+    }
+    return 0;
+}
+
+static int32 lx_memfd_maps_flush(uint8 midx)
+{
+    return lx_memfd_slot_flush(lx_proc_cur(), midx);
+}
+
+static int32 lx_memfd_maps_reload(uint8 midx)
+{
+    return lx_memfd_slot_reload(lx_proc_cur(), midx);
+}
+
+static uint8 lx_memfd_has_shared_map(uint8 midx)
+{
+    uint32 slot;
+    uint32 i;
+
+    for(slot = 0u; slot < (uint32)LX_PROC_MAX; slot++)
+    {
+        for(i = 0u; i < (uint32)LX_FILEMAP_MAX; i++)
+        {
+            lx_filemap_t *p_m = &s_proc[slot].fmap[i];
+
+            if((p_m->used != 0u) && (p_m->is_memfd != 0u) && (p_m->midx == midx))
+            {
+                return 1u;
+            }
+        }
+    }
+    return 0u;
+}
+
+static void lx_memfd_map_unref(uint8 midx)
+{
+    if(midx >= LX_MEMFD_MAX)
+    {
+        return;
+    }
+    if(s_memfd[midx].used == 0u)
+    {
+        return;
+    }
+    if(s_memfd[midx].maprefs > 0u)
+    {
+        s_memfd[midx].maprefs--;
+    }
+    if((s_memfd[midx].refs == 0u) && (s_memfd[midx].maprefs == 0u))
+    {
+        s_memfd[midx].used = 0u;
+        s_memfd[midx].size = 0u;
+    }
+}
+#endif /* ARKRTOS_USE_PAGING_FILEMAP == 1 */
+
 /* ------------------------------------------------------------ memfd 本体 */
 static uint32 lx_memfd_size(int32 idx)
 {
@@ -3558,6 +3736,16 @@ static int32 lx_memfd_read_at(int32 idx, unsigned long ua, uint32 want,
     {
         return -LX_EFAULT;
     }
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    {
+        int32 frc = lx_memfd_maps_flush(oi);
+
+        if(frc != 0)
+        {
+            return frc;
+        }
+    }
+#endif
     while((done < want) && ((pos + done) < s_memfd[oi].size))
     {
         uint32 n = want - done;
@@ -3636,6 +3824,13 @@ static int32 lx_memfd_write_at(int32 idx, unsigned long ua, uint32 want,
     {
         return -LX_ENOSPC;
     }
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    rc = lx_memfd_maps_flush(oi);
+    if(rc != 0)
+    {
+        return rc;
+    }
+#endif
     n = want;
     if(n > (LX_MEMFD_BYTES - pos))
     {
@@ -3650,6 +3845,13 @@ static int32 lx_memfd_write_at(int32 idx, unsigned long ua, uint32 want,
     {
         s_memfd[oi].size = pos + n;
     }
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    rc = lx_memfd_maps_reload(oi);
+    if(rc != 0)
+    {
+        return rc;
+    }
+#endif
     if(advance != 0u)
     {
         lx_ofd_f(&s_fd[idx])->off = pos + n;
@@ -4342,7 +4544,16 @@ static void lx_proc_zero(uint32 slot)
      * 就读自己那张表，父的那条不会替它写回。 */
     for(i = 0u; i < (uint32)LX_FILEMAP_MAX; i++)
     {
+        /* T82：memfd 共享映射的 maprefs 要随槽重置归还，否则对象槽会永久泄漏。 */
+        if((s_proc[slot].fmap[i].used != 0u) &&
+           (s_proc[slot].fmap[i].is_memfd != 0u))
+        {
+            lx_memfd_map_unref(s_proc[slot].fmap[i].midx);
+        }
         s_proc[slot].fmap[i].used = 0u;
+        s_proc[slot].fmap[i].is_memfd = 0u;
+        s_proc[slot].fmap[i].midx = 0u;
+        s_proc[slot].fmap[i].writable = 0u;
         s_proc[slot].fmap[i].addr = 0u;
         s_proc[slot].fmap[i].len  = 0u;
         s_proc[slot].fmap[i].off  = 0u;
@@ -6748,6 +6959,26 @@ static int32 lx_sendfile64(void *p_ctx)
             return chk;
         }
     }
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    if(in_kind == LX_FD_MEMFD)
+    {
+        int32 frc = lx_memfd_maps_flush((uint8)in_pi);
+
+        if(frc != 0)
+        {
+            return frc;
+        }
+    }
+    if((out_kind == LX_FD_MEMFD) && (out_pi != in_pi))
+    {
+        int32 frc = lx_memfd_maps_flush((uint8)out_pi);
+
+        if(frc != 0)
+        {
+            return frc;
+        }
+    }
+#endif
 
     for(;;)
     {
@@ -6808,6 +7039,16 @@ static int32 lx_sendfile64(void *p_ctx)
             }
             if((pos + n) > s_memfd[out_pi].size) { s_memfd[out_pi].size = pos + n; }
             lx_ofd_f(&s_fd[out_idx])->off = pos + n;
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+            {
+                int32 rrc = lx_memfd_maps_reload((uint8)out_pi);
+
+                if(rrc != 0)
+                {
+                    return rrc;
+                }
+            }
+#endif
             done += n;
             off  += n;
             if(n < got) { break; }      /* 目标满：短传 */
@@ -8405,7 +8646,8 @@ static int32 lx_fd_setsig_cmd(int32 idx, uint32 cmd, unsigned long arg)
 /* T35：F_ADD_SEALS / F_GET_SEALS（mm/memfd.c 的 memfd_add_seals/memfd_get_seals）。
  * F_ADD_SEALS 判序：只读 fd 先 -EPERM → 未知位 -EINVAL → 非 memfd -EINVAL →
  * 已有 F_SEAL_SEAL -EPERM → 加 F_SEAL_EXEC 隐式并四位 → 置位回 0。
- * F_SEAL_WRITE 的 -EBUSY（已有可写共享映射）本层不可达（memfd 不可 mmap）。 */
+ * F_SEAL_WRITE 的 -EBUSY（存在共享映射）在文件映射档（T82）由
+ * lx_memfd_has_shared_map 兑现；其余档 memfd 不可 mmap，不可达。 */
 static int32 lx_fcntl_seals(int32 idx, uint32 cmd, unsigned long arg)
 {
     uint8  oi;
@@ -8450,6 +8692,16 @@ static int32 lx_fcntl_seals(int32 idx, uint32 cmd, unsigned long arg)
     {
         add |= (uint32)LX_F_SEAL_EXEC_IMPLICIT;
     }
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    /* T82：Linux memfd_add_seals 的 mapping_deny_writable —— 存在任意共享映射
+     * （只读也算）时加 F_SEAL_WRITE 回 -EBUSY；F_SEAL_EXEC 隐式并位后的 WRITE
+     * 同样受此拦；F_SEAL_FUTURE_WRITE 不受限。 */
+    if(((add & (uint32)LX_F_SEAL_WRITE) != 0u) &&
+       (lx_memfd_has_shared_map(oi) != 0u))
+    {
+        return -LX_EBUSY;
+    }
+#endif
     s_memfd[oi].seals |= add;
     return 0;
 }
@@ -16036,12 +16288,32 @@ static int32 lx_ftruncate_core(lx_fd_t *f, lx_u64 len64)
         {
             return -LX_EINVAL;
         }
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+        {
+            int32 frc = lx_memfd_maps_flush(oi);
+
+            if(frc != 0)
+            {
+                return frc;
+            }
+        }
+#endif
         while(s_memfd[oi].size < len)
         {
             s_memfd[oi].buf[s_memfd[oi].size] = 0u;
             s_memfd[oi].size++;
         }
         s_memfd[oi].size = len;
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+        {
+            int32 rrc = lx_memfd_maps_reload(oi);
+
+            if(rrc != 0)
+            {
+                return rrc;
+            }
+        }
+#endif
         return 0;
     }
     if(f->kind == LX_FD_SECMEM)
@@ -19460,6 +19732,16 @@ static int32 lx_fallocate_core(int32 idx, uint32 mode, long off, long len)
             {
                 return -LX_EPERM;
             }
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+            {
+                int32 frc = lx_memfd_maps_flush(oi);
+
+                if(frc != 0)
+                {
+                    return frc;
+                }
+            }
+#endif
             if((unsigned long long)off >= (unsigned long long)s_memfd[oi].size)
             {
                 return 0;
@@ -19472,6 +19754,16 @@ static int32 lx_fallocate_core(int32 idx, uint32 mode, long off, long len)
                 s_memfd[oi].buf[a] = 0u;
                 a++;
             }
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+            {
+                int32 rrc = lx_memfd_maps_reload(oi);
+
+                if(rrc != 0)
+                {
+                    return rrc;
+                }
+            }
+#endif
             return 0;
         }
         /* 非 PUNCH：不带 KEEP_SIZE 的增长受 F_SEAL_GROW 拦（KEEP_SIZE 不改
@@ -19486,6 +19778,16 @@ static int32 lx_fallocate_core(int32 idx, uint32 mode, long off, long len)
         {
             return -LX_ENOSPC;
         }
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+        {
+            int32 frc = lx_memfd_maps_flush(oi);
+
+            if(frc != 0)
+            {
+                return frc;
+            }
+        }
+#endif
         if((mode & 0x01u) == 0u)
         {
             while(s_memfd[oi].size < (uint32)end)
@@ -19494,6 +19796,16 @@ static int32 lx_fallocate_core(int32 idx, uint32 mode, long off, long len)
                 s_memfd[oi].size++;
             }
         }
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+        {
+            int32 rrc = lx_memfd_maps_reload(oi);
+
+            if(rrc != 0)
+            {
+                return rrc;
+            }
+        }
+#endif
         return 0;
     }
     /* Live 位：KEEP_SIZE 0x01 / PUNCH_HOLE 0x02 / COLLAPSE_RANGE 0x08 /
@@ -20158,6 +20470,21 @@ out:
     return rc;
 }
 
+/* T82：一条 fmap 记账的同步入口 —— 普通文件走 VFS 整文件写回；memfd 共享
+ * 映射走对象缓冲冲刷（slot 指明这条记账属于哪个进程槽）。 */
+static int32 lx_filemap_entry_sync(uint32 slot, lx_filemap_t *p_m)
+{
+    if((p_m == 0) || (p_m->used == 0u))
+    {
+        return 0;
+    }
+    if(p_m->is_memfd != 0u)
+    {
+        return lx_memfd_slot_flush(slot, p_m->midx);
+    }
+    return lx_filemap_sync(p_m);
+}
+
 /* msync(addr, len, flags)：Linux 的 227。只写回本进程记账里的那段可写共享
  * 映射；堆窗口里的其他地址回 0（私有/匿名映射本来就没有可写回的东西，Linux
  * 也回 0）；窗口之外才 -ENOMEM。 */
@@ -20195,7 +20522,7 @@ static int32 lx_msync(void *p_ctx)
         {
             continue;
         }
-        rc = lx_filemap_sync(p_m);
+        rc = lx_filemap_entry_sync(lx_proc_cur(), p_m);
         if(rc != 0)
         {
             return rc;
@@ -20415,6 +20742,201 @@ fail:
     }
     return rc;
 }
+
+/* T82：memfd 的文件映射本体（只在文件映射档生效）。
+ * 判序：坏 fd/对象不存在 -EBADF → offset 非页对齐 / prot 不含 PROT_READ
+ * -EINVAL → len > LX_MEMFD_BYTES -ENOMEM → 可写共享映射要求 fd 可写
+ * （只读 fd -EACCES）、带写封印对象的可写共享映射 -EPERM（Linux shmem_mmap
+ * 同义）→ 共享映射占一格 fmap 记账（满 -ENOMEM）。PRIVATE 是此刻快照，
+ * 不记账、不增 maprefs；SHARED 记账并增 maprefs。装载窗口失败时 fmap 记账与
+ * maprefs 都不落（堆游标不回滚，与 lx_mmap_file 同一取舍）。 */
+static int32 lx_mmap_memfd(void *p_ctx, int32 idx, uint32 len, uint32 prot, uint32 flags)
+{
+    unsigned long base  = lx_heap_base();
+    unsigned long limit = lx_heap_end();
+    unsigned long start;
+    unsigned long end;
+    uint32 uoff = (uint32)ARKRTOS_SVC_ARG(p_ctx, 5u);
+    uint8  oi;
+    uint32 i;
+    uint32 n = 0u;
+    uint32 done = 0u;
+    uint8  zbuf[64];
+    uint32 zk;
+    int32  rc = 0;
+    lx_filemap_t *p_m = 0;
+
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+    if(s_mmap_off_pages != 0u)
+    {
+        uoff *= 4096u;
+    }
+#else
+    (void)uoff;
+#endif
+    if((idx < 0) || (s_fd[idx].kind != LX_FD_MEMFD))
+    {
+        return -LX_EBADF;
+    }
+    oi = s_fd[idx].pipe;
+    if((oi >= LX_MEMFD_MAX) || (s_memfd[oi].used == 0u))
+    {
+        return -LX_EBADF;
+    }
+    if(((uoff & 0xFFFu) != 0u) || ((prot & LX_PROT_READ) == 0u))
+    {
+        return -LX_EINVAL;
+    }
+    if(len > (uint32)LX_MEMFD_BYTES)
+    {
+        return -LX_ENOMEM;
+    }
+    if((flags & LX_MAP_SHARED) != 0u)
+    {
+        if((prot & LX_PROT_WRITE) != 0u)
+        {
+            /* 本层 memfd fd 一律以 O_RDWR 安装（没有 /proc/self/fd 重开成
+             * 只读的路径），所以 Linux 里「只读 fd + 可写共享映射 -EACCES」
+             * 这一格在本层不可达；封印导致的可写共享映射 -EPERM 仍如实。 */
+            if((s_memfd[oi].seals &
+                (uint32)(LX_F_SEAL_WRITE | LX_F_SEAL_FUTURE_WRITE)) != 0u)
+            {
+                return -LX_EPERM;
+            }
+        }
+        for(i = 0u; i < (uint32)LX_FILEMAP_MAX; i++)
+        {
+            if(s_fmap[i].used == 0u)
+            {
+                p_m = &s_fmap[i];
+                break;
+            }
+        }
+        if(p_m == 0)
+        {
+            return -LX_ENOMEM;
+        }
+    }
+    if(s_heap_cur == 0u)
+    {
+        s_heap_cur = base;
+    }
+    if((flags & LX_MAP_FIXED) != 0u)
+    {
+        unsigned long want = (unsigned long)ARKRTOS_SVC_ARG(p_ctx, 0u);
+
+        if(((want & 0xFFFul) != 0ul) || (want < base) || (want >= limit))
+        {
+            return -LX_EINVAL;
+        }
+        if((len > (limit - want)) || ((want + (unsigned long)len) < want))
+        {
+            return -LX_ENOMEM;
+        }
+        start = want;
+        end = lx_align_up(want + len);
+        if((end == 0u) || (end > limit))
+        {
+            return -LX_ENOMEM;
+        }
+        if(end > s_heap_cur)
+        {
+            s_heap_cur = end;
+        }
+    }
+    else
+    {
+        start = lx_align_up(s_heap_cur);
+        if(start == 0u)
+        {
+            return -LX_ENOMEM;
+        }
+        if((start > limit) || (len > (limit - start)) ||
+           ((start + (unsigned long)len) < start))
+        {
+            return -LX_ENOMEM;
+        }
+        end = lx_align_up(start + len);
+        if((end == 0u) || (end > limit))
+        {
+            return -LX_ENOMEM;
+        }
+        s_heap_cur = end;
+    }
+    /* 先冲共享映射窗口的未收字节：私有快照/共享初始内容看到的是最新对象。 */
+    rc = lx_memfd_maps_flush(oi);
+    if(rc != 0)
+    {
+        goto fail;
+    }
+    n = 0u;
+    if(uoff < s_memfd[oi].size)
+    {
+        n = s_memfd[oi].size - uoff;
+        if(n > len)
+        {
+            n = len;
+        }
+    }
+    while(done < n)
+    {
+        uint32 take = n - done;
+
+        if(take > (uint32)LX_IO_CHUNK)
+        {
+            take = (uint32)LX_IO_CHUNK;
+        }
+        if(arkrtos_copy_to_user((void *)(unsigned long)(start + done),
+                                &s_memfd[oi].buf[uoff + done], take) != 0)
+        {
+            rc = -LX_EFAULT;
+            goto fail;
+        }
+        done += take;
+    }
+    for(zk = 0u; zk < (uint32)sizeof(zbuf); zk++)
+    {
+        zbuf[zk] = 0u;
+    }
+    while(done < len)
+    {
+        uint32 take = len - done;
+
+        if(take > (uint32)sizeof(zbuf))
+        {
+            take = (uint32)sizeof(zbuf);
+        }
+        if(arkrtos_copy_to_user((void *)(unsigned long)(start + done),
+                                zbuf, take) != 0)
+        {
+            rc = -LX_EFAULT;
+            goto fail;
+        }
+        done += take;
+    }
+    if(p_m != 0)
+    {
+        p_m->used = 1u;
+        p_m->is_memfd = 1u;
+        p_m->midx = oi;
+        p_m->writable = ((prot & LX_PROT_WRITE) != 0u) ? 1u : 0u;
+        p_m->addr = (uint32)start;
+        p_m->len  = len;
+        p_m->off  = uoff;
+        p_m->size = s_memfd[oi].size;
+        p_m->path[0] = 0;
+        s_memfd[oi].maprefs++;
+    }
+    lx_ret_ptr(p_ctx, start);
+    return LX_RET_PTR_DONE;
+
+fail:
+    if(p_m != 0)
+    {
+        p_m->used = 0u;
+    }
+    return rc;
+}
 #endif /* ARKRTOS_USE_PAGING_FILEMAP == 1 */
 
 /* mlock(228) / munlock(229) / mlockall(230) / munlockall(231) / mlock2(284)。
@@ -20527,6 +21049,21 @@ static int32 lx_mmap(void *p_ctx)
             return lx_secmem_mmap(p_ctx, sidx, len, flags);
         }
     }
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    /* T82：memfd 的文件映射（非匿名）。MAP_FIXED 由按需缺页档那一支路口；
+     * 非按需缺页档仍按既有口径 -ENOSYS（与普通文件映射一致）。 */
+    if((flags & LX_MAP_ANONYMOUS) == 0u)
+    {
+        int32 midx = lx_fd_find((int32)ARKRTOS_SVC_ARG(p_ctx, 4u));
+
+        if((midx >= 0) && (s_fd[midx].kind == LX_FD_MEMFD) &&
+           ((flags & LX_MAP_FIXED) == 0u))
+        {
+            return lx_mmap_memfd(p_ctx, midx, len,
+                                 ARKRTOS_SVC_ARG(p_ctx, 2u), flags);
+        }
+    }
+#endif
 #if (ARKRTOS_USE_PAGING_DEMAND != 1)
     if((flags & LX_MAP_FIXED) != 0u)
     {
@@ -20559,6 +21096,19 @@ static int32 lx_mmap(void *p_ctx)
              *  共享 + FIXED 仍如实拒绝：写回记账和「覆盖别处映射」叠加在一起
              *  还没有验证过，不假装做过。 */
             #if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+            {
+                int32 fidx = lx_fd_find((int32)ARKRTOS_SVC_ARG(p_ctx, 4u));
+
+                if((fidx >= 0) && (s_fd[fidx].kind == LX_FD_MEMFD))
+                {
+                    if((flags & LX_MAP_SHARED) == 0u)
+                    {
+                        return lx_mmap_memfd(p_ctx, fidx, len,
+                                             ARKRTOS_SVC_ARG(p_ctx, 2u), flags);
+                    }
+                    return -LX_ENOSYS;  /* MAP_FIXED + 共享 memfd 仍如实拒绝 */
+                }
+            }
             if((flags & LX_MAP_SHARED) == 0u)
             {
                 return lx_mmap_file(p_ctx, len, ARKRTOS_SVC_ARG(p_ctx, 2u), flags);
@@ -20710,6 +21260,20 @@ static int32 lx_munmap(void *p_ctx)
             if((unsigned long)s_fmap[i].addr != addr)
             {
                 continue;
+            }
+            if(s_fmap[i].is_memfd != 0u)
+            {
+                uint8 midx = s_fmap[i].midx;
+
+                rc = lx_memfd_maps_flush(midx);
+                if(rc != 0)
+                {
+                    return rc;      /* 写回失败不丢记账，让调用方重试 */
+                }
+                lx_memfd_map_unref(midx);
+                s_fmap[i].used = 0u;
+                (void)lx_memfd_maps_reload(midx);
+                break;
             }
             rc = lx_filemap_sync(&s_fmap[i]);
             if(rc != 0)
@@ -27026,6 +27590,7 @@ static int32 lx_memfd_create(void *p_ctx)
     }
     s_memfd[oi].used = 1u;
     s_memfd[oi].refs = 1u;
+    s_memfd[oi].maprefs = 0u;
     s_memfd[oi].size = 0u;
     /* T35：无 ALLOW_SEALING 时初始即 F_SEAL_SEAL（F_GET_SEALS 回 1，不能再加）；
      * 带 ALLOW_SEALING 时初始 0。 */
@@ -28389,6 +28954,16 @@ static int32 lx_uring_memfd_read(const lx_fd_t *f, unsigned long ua,
     {
         return -LX_EFAULT;
     }
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    {
+        int32 frc = lx_memfd_maps_flush(oi);
+
+        if(frc != 0)
+        {
+            return frc;
+        }
+    }
+#endif
     while((done < want) && ((pos + done) < s_memfd[oi].size))
     {
         uint32 n = want - done;
@@ -28447,6 +29022,13 @@ static int32 lx_uring_memfd_write(const lx_fd_t *f, unsigned long ua,
     {
         return -LX_ENOSPC;
     }
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    rc = lx_memfd_maps_flush(oi);
+    if(rc != 0)
+    {
+        return rc;
+    }
+#endif
     n = want;
     if(n > (LX_MEMFD_BYTES - pos))
     {
@@ -28461,6 +29043,13 @@ static int32 lx_uring_memfd_write(const lx_fd_t *f, unsigned long ua,
     {
         s_memfd[oi].size = pos + n;
     }
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    rc = lx_memfd_maps_reload(oi);
+    if(rc != 0)
+    {
+        return rc;
+    }
+#endif
     if(advance != 0u)
     {
         lx_ofd_f(f)->off = pos + n;
@@ -39422,6 +40011,26 @@ static int32 lx_splice_core(void *p_ctx, const lx_fd_t *fin,
     {
         return 0;
     }
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    if(in_kind == LX_FD_MEMFD)
+    {
+        int32 frc = lx_memfd_maps_flush((uint8)in_pi);
+
+        if(frc != 0)
+        {
+            return frc;
+        }
+    }
+    if(out_kind == LX_FD_MEMFD)
+    {
+        int32 frc = lx_memfd_maps_flush((uint8)out_pi);
+
+        if(frc != 0)
+        {
+            return frc;
+        }
+    }
+#endif
     if(has_in_off != 0u)
     {
         off_in = (uint32)(*p_off_in);
@@ -39541,6 +40150,13 @@ static int32 lx_splice_core(void *p_ctx, const lx_fd_t *fin,
                 s_memfd[out_pi].size = pos + got;
             }
             off_out = pos + got;
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+            rc = lx_memfd_maps_reload((uint8)out_pi);
+            if(rc != 0)
+            {
+                goto out;
+            }
+#endif
         }
         done += got;
         if(in_kind != LX_FD_PIPE_R) { off_in += got; }
@@ -48809,7 +49425,8 @@ void arkrtos_linux_abi_on_task_exit(int32 task_id)
         {
             for(f = 0u; f < (uint32)LX_FILEMAP_MAX; f++)
             {
-                (void)lx_filemap_sync(&s_proc[(uint32)fslot].fmap[f]);
+                (void)lx_filemap_entry_sync((uint32)fslot,
+                                            &s_proc[(uint32)fslot].fmap[f]);
             }
         }
     }
@@ -49001,7 +49618,7 @@ void arkrtos_linux_abi_on_task_exit(int32 task_id)
 
         for(f = 0u; f < (uint32)LX_FILEMAP_MAX; f++)
         {
-            (void)lx_filemap_sync(&s_proc[0].fmap[f]);
+            (void)lx_filemap_entry_sync(0u, &s_proc[0].fmap[f]);
         }
     }
 #endif

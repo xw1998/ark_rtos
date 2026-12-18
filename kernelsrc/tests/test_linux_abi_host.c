@@ -63771,6 +63771,770 @@ static void __attribute__((unused)) t_t80(t_ctx *c)
 #endif
 }
 /* T80-END */
+
+/* ============================================================ T82 批
+ * memfd 可映射与封印交互（只在文件映射档生效）：MAP_PRIVATE 快照、
+ * MAP_SHARED 双向一致、msync/munmap 写回、F_SEAL_WRITE 有共享映射 -EBUSY、
+ * maprefs 生命周期、sendfile/splice 与共享映射同步、错误防护。
+ * 数据区 0x90000 起（避开 T80 0x80000 / T70C 0x380000）。 */
+#define T82_MFD_ALLOW_SEALING  (2u)
+#define T82_F_ADD_SEALS        (1033u)
+#define T82_F_GET_SEALS        (1034u)
+#define T82_SEAL_WRITE         (8u)
+#define T82_SEAL_FUTURE_WRITE  (16u)
+#define T82_DAT                (0x90000u)
+#define T82_RD                 (0x90400u)
+#define T82_PIPEFD             (0x90800u)
+
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+static int32 t82_memfd(t_ctx *c, unsigned long flags)
+{
+    u_put_str(T_PATH_OFF, "t82m");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), flags, 0UL, 0UL);
+    return c->ret_written ? (int32)c->ret : (int32)(-999);
+}
+
+static int32 t82_trunc(t_ctx *c, int32 fd, unsigned long len)
+{
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)fd, len, 0UL, 0UL);
+    return c->ret_written ? (int32)c->ret : (int32)(-999);
+}
+
+static int32 t82_pw(t_ctx *c, int32 fd, const char *s, unsigned long cnt,
+                    unsigned long off)
+{
+    u_put_str(T82_DAT, s);
+    (void)call(c, T_NR_PWRITE64, (unsigned long)fd, u_ptr(T82_DAT), cnt, off);
+    return c->ret_written ? (int32)c->ret : (int32)(-999);
+}
+
+static int32 t82_pr(t_ctx *c, int32 fd, unsigned long cnt, unsigned long off)
+{
+    memset(&g_user[T82_RD], 0, 64u);
+    (void)call(c, T_NR_PREAD64, (unsigned long)fd, u_ptr(T82_RD), cnt, off);
+    return c->ret_written ? (int32)c->ret : (int32)(-999);
+}
+
+static int32 t82_add(t_ctx *c, int32 fd, unsigned long add)
+{
+    (void)call(c, T_NR_FCNTL, (unsigned long)fd,
+               (unsigned long)T82_F_ADD_SEALS, add, 0UL);
+    return c->ret_written ? (int32)c->ret : (int32)(-999);
+}
+
+static int32 t82_get(t_ctx *c, int32 fd)
+{
+    (void)call(c, T_NR_FCNTL, (unsigned long)fd,
+               (unsigned long)T82_F_GET_SEALS, 0UL, 0UL);
+    return c->ret_written ? (int32)c->ret : (int32)(-999);
+}
+
+static unsigned long t82_map(t_ctx *c, int32 fd, unsigned long len,
+                             unsigned long prot, unsigned long flags,
+                             unsigned long off)
+{
+    (void)call6(c, T_NR_MMAP, 0UL, len, prot, flags, (unsigned long)fd, off);
+    return c->ret;
+}
+
+static unsigned long t82_map_at(t_ctx *c, unsigned long addr, int32 fd,
+                                unsigned long len, unsigned long prot,
+                                unsigned long flags, unsigned long off)
+{
+    (void)call6(c, T_NR_MMAP, addr, len, prot, flags, (unsigned long)fd, off);
+    return c->ret;
+}
+
+static int32 t82_unmap(t_ctx *c, unsigned long addr, unsigned long len)
+{
+    (void)call(c, T_NR_MUNMAP, addr, len, 0UL, 0UL);
+    return c->ret_written ? (int32)c->ret : (int32)(-999);
+}
+
+static void t82_pipe(t_ctx *c, int32 *out_r, int32 *out_w)
+{
+    (void)call(c, T_NR_PIPE2, u_ptr(T82_PIPEFD), (unsigned long)T_O_NONBLOCK,
+               0UL, 0UL);
+    ck_ret(c, 0, "T82: pipe2(NONBLOCK) -> 0");
+    *out_r = (int32)u_get32(T82_PIPEFD);
+    *out_w = (int32)u_get32(T82_PIPEFD + 4u);
+}
+
+static void t82_close(t_ctx *c, int32 fd)
+{
+    (void)call(c, T_NR_CLOSE, (unsigned long)fd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T82: close(fd) -> 0");
+}
+
+static void t_t82_body(t_ctx *c)
+{
+    unsigned long base = U_BASE + ((unsigned long)U_SIZE / 2UL);
+    unsigned long a;
+    unsigned long a2;
+    int32 fd;
+    int32 f2;
+    int32 f3;
+    int32 pr;
+    int32 pw;
+
+    /* ---- 判据1：mmap 前置判序 ---- */
+    fresh(c);
+    fd = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(fd >= 3, "T82 判据1: memfd 落 fd");
+    ck(t82_trunc(c, fd, 4096UL) == 0, "T82 判据1: ftruncate 4096 -> 0");
+    (void)t82_map(c, fd, 4096UL, (unsigned long)T_PROT_WRITE,
+                  (unsigned long)T_MAP_PRIVATE, 0UL);
+    ck_ret(c, -T_EINVAL, "T82 判据1: prot 不含 READ -> -EINVAL");
+    (void)t82_map(c, fd, 4096UL, (unsigned long)T_PROT_READ,
+                  (unsigned long)T_MAP_PRIVATE, 0x10UL);
+    ck_ret(c, -T_EINVAL, "T82 判据1: offset 非页对齐 -> -EINVAL");
+    (void)t82_map(c, fd, 0UL, (unsigned long)T_PROT_READ,
+                  (unsigned long)T_MAP_PRIVATE, 0UL);
+    ck_ret(c, -T_EINVAL, "T82 判据1: len=0 -> -EINVAL");
+    (void)t82_map(c, fd, 4096UL, (unsigned long)T_PROT_READ,
+                  (unsigned long)(T_MAP_PRIVATE | T_MAP_SHARED), 0UL);
+    ck_ret(c, -T_ENOSYS, "T82 判据1: PRIVATE|SHARED 同时给 -> -ENOSYS");
+    (void)t82_map(c, fd, 8192UL, (unsigned long)T_PROT_READ,
+                  (unsigned long)T_MAP_PRIVATE, 0UL);
+    ck_ret(c, -T_ENOMEM, "T82 判据1: len>4096 -> -ENOMEM");
+    (void)t82_map(c, 99, 4096UL, (unsigned long)T_PROT_READ,
+                  (unsigned long)T_MAP_PRIVATE, 0UL);
+    ck_ret(c, -T_EBADF, "T82 判据1: 坏 fd 99 -> -EBADF");
+    t82_pipe(c, &pr, &pw);
+    (void)t82_map(c, pr, 4096UL, (unsigned long)T_PROT_READ,
+                  (unsigned long)T_MAP_PRIVATE, 0UL);
+    ck_ret(c, -T_EBADF, "T82 判据1: 管道读端映射 -> -EBADF");
+    (void)t82_map_at(c, base + 0x8000UL, fd, 4096UL,
+                     (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                     (unsigned long)(T_MAP_SHARED | T_MAP_FIXED), 0UL);
+    ck_ret(c, -T_ENOSYS, "T82 判据1: MAP_FIXED+共享 memfd -> -ENOSYS");
+
+    /* ---- 判据2：MAP_PRIVATE 快照 ---- */
+    fresh(c);
+    fd = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(fd >= 3, "T82 判据2: memfd 落 fd");
+    ck(t82_trunc(c, fd, 4096UL) == 0, "T82 判据2: ftruncate 4096 -> 0");
+    ck(t82_pw(c, fd, "ABCD", 4UL, 0UL) == 4, "T82 判据2: pwrite ABCD -> 4");
+    a = t82_map(c, fd, 4096UL, (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                (unsigned long)T_MAP_PRIVATE, 0UL);
+    ck_u(a, base, "T82 判据2: 私有映射落在堆窗口半程");
+    ck_u(u_get8((uint32)(a - U_BASE) + 0u), (unsigned long)'A',
+         "T82 判据2: 私有映射首字节 A");
+    ck_u(u_get8((uint32)(a - U_BASE) + 3u), (unsigned long)'D',
+         "T82 判据2: 私有映射第 4 字节 D");
+    ck_u(u_get8((uint32)(a - U_BASE) + 4u), 0UL, "T82 判据2: EOF 后字节 0");
+    ck_u(u_get8((uint32)(a - U_BASE) + 4095u), 0UL, "T82 判据2: 尾字节 0");
+    ck(t82_pw(c, fd, "WXYZ", 4UL, 0UL) == 4, "T82 判据2: pwrite WXYZ -> 4");
+    ck_u(u_get8((uint32)(a - U_BASE) + 0u), (unsigned long)'A',
+         "T82 判据2: 私有窗口不刷新（仍是 A）");
+    g_user[(uint32)(a - U_BASE) + 0u] = (uint8)'P';
+    (void)call(c, T_NR_MSYNC, a, 4096UL, (unsigned long)T_MS_SYNC, 0UL);
+    ck_ret(c, 0, "T82 判据2: 私有映射 msync -> 0");
+    ck(t82_pr(c, fd, 4UL, 0UL) == 4, "T82 判据2: pread 4 -> 4");
+    ck_u(u_get8(T82_RD + 0u), (unsigned long)'W',
+         "T82 判据2: 对象仍 WXYZ（私有窗口不回写）");
+    a2 = t82_map_at(c, base + 0x8000UL, fd, 4096UL,
+                    (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                    (unsigned long)(T_MAP_PRIVATE | T_MAP_FIXED), 0UL);
+    ck_u(a2, base + 0x8000UL, "T82 判据2: MAP_FIXED+私有返回指定地址");
+    ck_u(u_get8((uint32)(base + 0x8000UL - U_BASE) + 0u), (unsigned long)'W',
+         "T82 判据2: MAP_FIXED 装载 W");
+    ck_u(u_get8((uint32)(base + 0x8000UL - U_BASE) + 4u), 0UL,
+         "T82 判据2: MAP_FIXED EOF 后 0");
+
+    /* ---- 判据3：MAP_SHARED 双向一致 ---- */
+    fresh(c);
+    fd = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(fd >= 3, "T82 判据3: memfd 落 fd");
+    ck(t82_trunc(c, fd, 4096UL) == 0, "T82 判据3: ftruncate 4096 -> 0");
+    ck(t82_pw(c, fd, "abcd", 4UL, 0UL) == 4, "T82 判据3: pwrite abcd -> 4");
+    a = t82_map(c, fd, 4096UL, (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(a, base, "T82 判据3: 共享映射落在堆窗口半程");
+    ck_u(u_get8((uint32)(a - U_BASE) + 0u), (unsigned long)'a',
+         "T82 判据3: 初始装载 a");
+    g_user[(uint32)(a - U_BASE) + 0u] = (uint8)'Z';
+    ck(t82_pr(c, fd, 4UL, 0UL) == 4, "T82 判据3: pread 4 -> 4");
+    ck_u(u_get8(T82_RD + 0u), (unsigned long)'Z', "T82 判据3: 窗口改 Z 后 pread 见 Z");
+    ck_u(u_get8(T82_RD + 1u), (unsigned long)'b', "T82 判据3: pread 第 2 字节 b");
+    ck_u(u_get8(T82_RD + 2u), (unsigned long)'c', "T82 判据3: pread 第 3 字节 c");
+    ck_u(u_get8(T82_RD + 3u), (unsigned long)'d', "T82 判据3: pread 第 4 字节 d");
+    ck(t82_pw(c, fd, "QQ", 2UL, 0UL) == 2, "T82 判据3: pwrite QQ -> 2");
+    ck_u(u_get8((uint32)(a - U_BASE) + 0u), (unsigned long)'Q',
+         "T82 判据3: pwrite 后窗口首字节 Q");
+    ck_u(u_get8((uint32)(a - U_BASE) + 1u), (unsigned long)'Q',
+         "T82 判据3: pwrite 后窗口第 2 字节 Q");
+    ck_u(u_get8((uint32)(a - U_BASE) + 2u), (unsigned long)'c',
+         "T82 判据3: pwrite 后窗口第 3 字节 c");
+    ck_u(u_get8((uint32)(a - U_BASE) + 3u), (unsigned long)'d',
+         "T82 判据3: pwrite 后窗口第 4 字节 d");
+    g_user[(uint32)(a - U_BASE) + 4u] = (uint8)'R';
+    g_user[(uint32)(a - U_BASE) + 5u] = (uint8)'R';
+    (void)call(c, T_NR_MSYNC, a, 4096UL, (unsigned long)T_MS_SYNC, 0UL);
+    ck_ret(c, 0, "T82 判据3: 共享映射 msync -> 0");
+    ck(t82_pr(c, fd, 8UL, 0UL) == 8, "T82 判据3: pread 8 -> 8");
+    ck_u(u_get8(T82_RD + 4u), (unsigned long)'R', "T82 判据3: msync 写回第 5 字节 R");
+    ck_u(u_get8(T82_RD + 5u), (unsigned long)'R', "T82 判据3: msync 写回第 6 字节 R");
+    ck_u(u_get8(T82_RD + 6u), 0UL, "T82 判据3: 第 7 字节保持 0");
+    ck_u(u_get8(T82_RD + 7u), 0UL, "T82 判据3: 第 8 字节保持 0");
+    ck(t82_pw(c, fd, "t", 1UL, 8UL) == 1, "T82 判据3: pwrite t@8 -> 1");
+    ck_u(u_get8((uint32)(a - U_BASE) + 8u), (unsigned long)'t',
+         "T82 判据3: pwrite@8 后窗口见 t");
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 3UL, 0UL, 4096UL);
+    ck_ret(c, 0, "T82 判据3: fallocate PUNCH_HOLE -> 0");
+    ck_u(u_get8((uint32)(a - U_BASE) + 0u), 0UL,
+         "T82 判据3: PUNCH 后窗口首字节清零");
+    ck_u(u_get8((uint32)(a - U_BASE) + 8u), 0UL,
+         "T82 判据3: PUNCH 后窗口第 9 字节清零");
+    ck(t82_pw(c, fd, "hello", 5UL, 0UL) == 5, "T82 判据3: pwrite hello -> 5");
+    ck(t82_trunc(c, fd, 2UL) == 0, "T82 判据3: ftruncate 缩短到 2 -> 0");
+    ck_u(u_get8((uint32)(a - U_BASE) + 0u), (unsigned long)'h',
+         "T82 判据3: 截短后窗口第 1 字节 h");
+    ck_u(u_get8((uint32)(a - U_BASE) + 1u), (unsigned long)'e',
+         "T82 判据3: 截短后窗口第 2 字节 e");
+    ck_u(u_get8((uint32)(a - U_BASE) + 2u), 0UL,
+         "T82 判据3: 截短后窗口第 3 字节清零");
+    ck(t82_trunc(c, fd, 4096UL) == 0, "T82 判据3: ftruncate 增长回 4096 -> 0");
+    ck(t82_pw(c, fd, "x", 1UL, 3UL) == 1, "T82 判据3: pwrite x@3 -> 1");
+    ck_u(u_get8((uint32)(a - U_BASE) + 3u), (unsigned long)'x',
+         "T82 判据3: 增长后 pwrite@3 窗口见 x");
+    g_user[(uint32)(a - U_BASE) + 10u] = (uint8)'M';
+    ck(t82_unmap(c, a, 4096UL) == 0, "T82 判据3: munmap 共享映射 -> 0");
+    ck(t82_pr(c, fd, 1UL, 10UL) == 1, "T82 判据3: pread 1@10 -> 1");
+    ck_u(u_get8(T82_RD + 0u), (unsigned long)'M',
+         "T82 判据3: munmap 写回对象读到 M");
+    a2 = t82_map(c, fd, 4096UL, (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                 (unsigned long)T_MAP_SHARED, 4096UL);
+    ck(a2 > a, "T82 判据3: 越 EOF offset=4096 映射成功且地址在后");
+    ck_u(u_get8((uint32)(a2 - U_BASE) + 0u), 0UL,
+         "T82 判据3: 越 EOF 映射首字节 0");
+    ck_u(u_get8((uint32)(a2 - U_BASE) + 4095u), 0UL,
+         "T82 判据3: 越 EOF 映射尾字节 0");
+    ck(t82_unmap(c, a2, 4096UL) == 0, "T82 判据3: munmap 越 EOF 共享映射 -> 0");
+
+    /* ---- 判据4：只读共享映射 ---- */
+    fresh(c);
+    fd = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(fd >= 3, "T82 判据4: memfd 落 fd");
+    ck(t82_trunc(c, fd, 4096UL) == 0, "T82 判据4: ftruncate 4096 -> 0");
+    ck(t82_pw(c, fd, "aaaa", 4UL, 0UL) == 4, "T82 判据4: pwrite aaaa -> 4");
+    a = t82_map(c, fd, 4096UL, (unsigned long)T_PROT_READ,
+                (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(a, base, "T82 判据4: 只读共享映射成功");
+    ck_u(u_get8((uint32)(a - U_BASE) + 0u), (unsigned long)'a',
+         "T82 判据4: 初始装载 a");
+    ck(t82_pw(c, fd, "bbbb", 4UL, 0UL) == 4, "T82 判据4: pwrite bbbb -> 4");
+    ck_u(u_get8((uint32)(a - U_BASE) + 0u), (unsigned long)'b',
+         "T82 判据4: pwrite 后只读共享窗口读到新内容");
+    g_user[(uint32)(a - U_BASE) + 0u] = (uint8)'X';
+    (void)call(c, T_NR_MSYNC, a, 4096UL, (unsigned long)T_MS_SYNC, 0UL);
+    ck_ret(c, 0, "T82 判据4: 只读共享 msync -> 0");
+    ck(t82_pr(c, fd, 4UL, 0UL) == 4, "T82 判据4: pread 4 -> 4");
+    ck_u(u_get8(T82_RD + 0u), (unsigned long)'b',
+         "T82 判据4: 只读窗口改动不回写对象");
+    ck(t82_unmap(c, a, 4096UL) == 0, "T82 判据4: munmap 只读共享 -> 0");
+    ck(t82_pr(c, fd, 4UL, 0UL) == 4, "T82 判据4: munmap 后 pread 4 -> 4");
+    ck_u(u_get8(T82_RD + 0u), (unsigned long)'b',
+         "T82 判据4: munmap 后对象仍 bbbb");
+
+    /* ---- 判据5：F_SEAL_WRITE / FUTURE_WRITE 交互 ---- */
+    fresh(c);
+    fd = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(fd >= 3, "T82 判据5a: memfd 落 fd");
+    ck(t82_trunc(c, fd, 4096UL) == 0, "T82 判据5a: ftruncate 4096 -> 0");
+    a = t82_map(c, fd, 4096UL, (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(a, base, "T82 判据5a: 共享映射成功");
+    ck(t82_add(c, fd, (unsigned long)T82_SEAL_WRITE) == -T_EBUSY,
+       "T82 判据5a: 共享映射在时 F_SEAL_WRITE -> -EBUSY");
+    ck(t82_get(c, fd) == 0, "T82 判据5a: 被拒后 seals 不变 0");
+    ck(t82_add(c, fd, (unsigned long)T82_SEAL_FUTURE_WRITE) == 0,
+       "T82 判据5a: FUTURE_WRITE 有共享映射也 -> 0");
+    ck(t82_get(c, fd) == 16, "T82 判据5a: seals=16");
+    ck(t82_unmap(c, a, 4096UL) == 0, "T82 判据5a: munmap -> 0");
+    ck(t82_add(c, fd, (unsigned long)T82_SEAL_WRITE) == 0,
+       "T82 判据5a: munmap 后加 WRITE -> 0");
+    ck(t82_get(c, fd) == 24, "T82 判据5a: seals=24");
+
+    fresh(c);
+    fd = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(fd >= 3, "T82 判据5b: memfd 落 fd");
+    ck(t82_trunc(c, fd, 4096UL) == 0, "T82 判据5b: ftruncate 4096 -> 0");
+    a = t82_map(c, fd, 4096UL, (unsigned long)T_PROT_READ,
+                (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(a, base, "T82 判据5b: 只读共享映射成功");
+    ck(t82_add(c, fd, (unsigned long)T82_SEAL_WRITE) == -T_EBUSY,
+       "T82 判据5b: 只读共享映射也拦 F_SEAL_WRITE -> -EBUSY");
+    ck(t82_get(c, fd) == 0, "T82 判据5b: 被拒后 seals 仍 0");
+    ck(t82_unmap(c, a, 4096UL) == 0, "T82 判据5b: munmap -> 0");
+    ck(t82_add(c, fd, (unsigned long)T82_SEAL_WRITE) == 0,
+       "T82 判据5b: munmap 后加 WRITE -> 0");
+    ck(t82_get(c, fd) == 8, "T82 判据5b: seals=8");
+
+    fresh(c);
+    fd = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(fd >= 3, "T82 判据5c: memfd 落 fd");
+    ck(t82_trunc(c, fd, 4096UL) == 0, "T82 判据5c: ftruncate 4096 -> 0");
+    a = t82_map(c, fd, 4096UL, (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                (unsigned long)T_MAP_PRIVATE, 0UL);
+    ck_u(a, base, "T82 判据5c: 私有映射成功");
+    ck(t82_add(c, fd, (unsigned long)T82_SEAL_WRITE) == 0,
+       "T82 判据5c: 仅私有映射 F_SEAL_WRITE -> 0");
+    ck(t82_get(c, fd) == 8, "T82 判据5c: seals=8");
+
+    fresh(c);
+    fd = t82_memfd(c, 0UL);
+    ck(fd >= 3, "T82 判据5d: memfd(无 ALLOW) 落 fd");
+    ck(t82_trunc(c, fd, 4096UL) == 0, "T82 判据5d: ftruncate 4096 -> 0");
+    a = t82_map(c, fd, 4096UL, (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(a, base, "T82 判据5d: 无 ALLOW 仍可共享映射");
+    ck(t82_add(c, fd, (unsigned long)T82_SEAL_WRITE) == -T_EPERM,
+       "T82 判据5d: F_SEAL_SEAL 先判 -> -EPERM");
+
+    fresh(c);
+    fd = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(fd >= 3, "T82 判据5e: memfd 落 fd");
+    ck(t82_trunc(c, fd, 4096UL) == 0, "T82 判据5e: ftruncate 4096 -> 0");
+    a = t82_map(c, fd, 4096UL, (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(a, base, "T82 判据5e: 共享映射成功");
+    ck(t82_add(c, fd, 0x40UL) == -T_EINVAL,
+       "T82 判据5e: 未知封印位先于 -EBUSY -> -EINVAL");
+    ck(t82_get(c, fd) == 0, "T82 判据5e: seals 仍 0");
+
+    fresh(c);
+    t82_pipe(c, &pr, &pw);
+    ck(t82_add(c, pr, (unsigned long)T82_SEAL_WRITE) == -T_EPERM,
+       "T82 判据5f: 只读管道读端 F_ADD_SEALS -> -EPERM（只读先判）");
+
+    fresh(c);
+    fd = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(fd >= 3, "T82 判据5g: memfd 落 fd");
+    ck(t82_trunc(c, fd, 4096UL) == 0, "T82 判据5g: ftruncate 4096 -> 0");
+    ck(t82_add(c, fd, (unsigned long)T82_SEAL_WRITE) == 0,
+       "T82 判据5g: 无映射先加 WRITE -> 0");
+    a = t82_map(c, fd, 4096UL, (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                (unsigned long)T_MAP_SHARED, 0UL);
+    ck_ret(c, -T_EPERM, "T82 判据5g: F_SEAL_WRITE 后可写共享映射 -> -EPERM");
+    a = t82_map(c, fd, 4096UL, (unsigned long)T_PROT_READ,
+                (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(a, base, "T82 判据5g: F_SEAL_WRITE 后只读共享映射仍成功");
+    ck(t82_unmap(c, a, 4096UL) == 0, "T82 判据5g: munmap -> 0");
+
+    fresh(c);
+    fd = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(fd >= 3, "T82 判据5h: memfd 落 fd");
+    ck(t82_trunc(c, fd, 4096UL) == 0, "T82 判据5h: ftruncate 4096 -> 0");
+    ck(t82_add(c, fd, (unsigned long)T82_SEAL_FUTURE_WRITE) == 0,
+       "T82 判据5h: 加 FUTURE_WRITE -> 0");
+    ck(t82_get(c, fd) == 16, "T82 判据5h: seals=16");
+    a = t82_map(c, fd, 4096UL, (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                (unsigned long)T_MAP_SHARED, 0UL);
+    ck_ret(c, -T_EPERM,
+           "T82 判据5h: F_SEAL_FUTURE_WRITE 后可写共享映射 -> -EPERM");
+    a = t82_map(c, fd, 4096UL, (unsigned long)T_PROT_READ,
+                (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(a, base, "T82 判据5h: F_SEAL_FUTURE_WRITE 后只读共享映射仍成功");
+    ck(t82_unmap(c, a, 4096UL) == 0, "T82 判据5h: munmap -> 0");
+
+    /* ---- 判据6：映射与对象生命周期 ---- */
+    fresh(c);
+    fd = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(fd >= 3, "T82 判据6: memfd 落 fd");
+    ck(t82_trunc(c, fd, 4096UL) == 0, "T82 判据6: ftruncate 4096 -> 0");
+    ck(t82_pw(c, fd, "abcd", 4UL, 0UL) == 4, "T82 判据6: pwrite abcd -> 4");
+    a = t82_map(c, fd, 4096UL, (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(a, base, "T82 判据6: 共享映射成功");
+    t82_close(c, fd);
+    f2 = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(f2 >= 3, "T82 判据6: 共享映射在时对象未回收（第 1 槽仍占）");
+    f3 = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(f3 == -T_ENFILE, "T82 判据6: 对象槽满 -> -ENFILE");
+    t82_close(c, f2);
+    f2 = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(f2 >= 3, "T82 判据6: 关掉第二个 fd 后又能建");
+    g_user[(uint32)(a - U_BASE) + 0u] = (uint8)'K';
+    (void)call(c, T_NR_MSYNC, a, 4096UL, (unsigned long)T_MS_SYNC, 0UL);
+    ck_ret(c, 0, "T82 判据6: fd 已关 maprefs 仍在，msync 写回 -> 0");
+    ck(t82_unmap(c, a, 4096UL) == 0, "T82 判据6: munmap 释放 maprefs -> 0");
+    t82_close(c, f2);
+    f2 = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    f3 = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck((f2 >= 3) && (f3 >= 3), "T82 判据6: munmap 后对象回收，两槽都可用");
+
+    fresh(c);
+    fd = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(fd >= 3, "T82 判据6p: memfd 落 fd");
+    ck(t82_trunc(c, fd, 4096UL) == 0, "T82 判据6p: ftruncate 4096 -> 0");
+    a = t82_map(c, fd, 4096UL, (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                (unsigned long)T_MAP_PRIVATE, 0UL);
+    ck_u(a, base, "T82 判据6p: 私有映射成功");
+    t82_close(c, fd);
+    f2 = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    f3 = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck((f2 >= 3) && (f3 >= 3),
+       "T82 判据6p: 私有映射不占 maprefs，关 fd 后两槽都可用");
+
+    fresh(c);
+    fd = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(fd >= 3, "T82 判据6r: memfd 落 fd");
+    ck(t82_trunc(c, fd, 4096UL) == 0, "T82 判据6r: ftruncate 4096 -> 0");
+    a = t82_map(c, fd, 4096UL, (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(a, base, "T82 判据6r: 共享映射成功");
+    fresh(c);
+    f2 = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    f3 = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck((f2 >= 3) && (f3 >= 3),
+       "T82 判据6r: 进程槽重置归还 maprefs，两槽都可用");
+
+    /* ---- 判据7：下沉路径（sendfile / splice） ---- */
+    fresh(c);
+    fd = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(fd >= 3, "T82 判据7a: memfd 落 fd");
+    ck(t82_trunc(c, fd, 4096UL) == 0, "T82 判据7a: ftruncate 4096 -> 0");
+    ck(t82_pw(c, fd, "abcd", 4UL, 0UL) == 4, "T82 判据7a: pwrite abcd -> 4");
+    a = t82_map(c, fd, 4096UL, (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(a, base, "T82 判据7a: 共享映射成功");
+    g_user[(uint32)(a - U_BASE) + 0u] = (uint8)'S';
+    t82_pipe(c, &pr, &pw);
+    (void)call(c, T_NR_SENDFILE64, (unsigned long)pw, (unsigned long)fd,
+               0UL, 4UL);
+    ck_ret(c, 4, "T82 判据7a: sendfile memfd->pipe 搬 4 字节");
+    memset(&g_user[T82_RD], 0, 16u);
+    (void)call(c, T_NR_READ, (unsigned long)pr, u_ptr(T82_RD), 4UL, 0UL);
+    ck_ret(c, 4, "T82 判据7a: 管道读回 4 字节");
+    ck_u(u_get8(T82_RD + 0u), (unsigned long)'S',
+         "T82 判据7a: 入口先 flush，读到窗口改后的 S");
+
+    fresh(c);
+    fd = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(fd >= 3, "T82 判据7b: 源 memfd 落 fd");
+    ck(t82_trunc(c, fd, 4096UL) == 0, "T82 判据7b: 源 ftruncate 4096 -> 0");
+    ck(t82_pw(c, fd, "abcd", 4UL, 0UL) == 4, "T82 判据7b: 源 pwrite abcd -> 4");
+    f2 = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck((f2 >= 3) && (f2 != fd), "T82 判据7b: 目标 memfd 落 fd");
+    a = t82_map(c, f2, 4096UL, (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(a, base, "T82 判据7b: 目标共享映射成功");
+    (void)call(c, T_NR_SENDFILE64, (unsigned long)f2, (unsigned long)fd,
+               0UL, 4UL);
+    ck_ret(c, 4, "T82 判据7b: sendfile memfd->memfd 搬 4 字节");
+    ck_u(u_get8((uint32)(a - U_BASE) + 0u), (unsigned long)'a',
+         "T82 判据7b: 目标窗口装入 a");
+    ck_u(u_get8((uint32)(a - U_BASE) + 3u), (unsigned long)'d',
+         "T82 判据7b: 目标窗口装入 d");
+    g_user[(uint32)(a - U_BASE) + 0u] = (uint8)'X';
+    (void)call(c, T_NR_LSEEK, (unsigned long)f2, 4UL, 0UL, 0UL);
+    ck_ret(c, 4, "T82 判据7b: 目标 lseek 4 -> 4");
+    (void)call(c, T_NR_LSEEK, (unsigned long)fd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T82 判据7b: 源 lseek 0 -> 0");
+    (void)call(c, T_NR_SENDFILE64, (unsigned long)f2, (unsigned long)fd,
+               0UL, 1UL);
+    ck_ret(c, 1, "T82 判据7b: sendfile 再搬 1 字节");
+    ck_u(u_get8((uint32)(a - U_BASE) + 0u), (unsigned long)'X',
+         "T82 判据7b: 入口 flush 保住窗口改的 X");
+    ck_u(u_get8((uint32)(a - U_BASE) + 4u), (unsigned long)'a',
+         "T82 判据7b: 第 5 字节写入 a");
+
+    fresh(c);
+    fd = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(fd >= 3, "T82 判据7c: memfd 落 fd");
+    ck(t82_trunc(c, fd, 4096UL) == 0, "T82 判据7c: ftruncate 4096 -> 0");
+    ck(t82_pw(c, fd, "abcd", 4UL, 0UL) == 4, "T82 判据7c: pwrite abcd -> 4");
+    a = t82_map(c, fd, 4096UL, (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(a, base, "T82 判据7c: 共享映射成功");
+    g_user[(uint32)(a - U_BASE) + 0u] = (uint8)'V';
+    t82_pipe(c, &pr, &pw);
+    (void)call6(c, T_NR_SPLICE, (unsigned long)fd, 0UL, (unsigned long)pw,
+                0UL, 4UL, 0UL);
+    ck_ret(c, 4, "T82 判据7c: splice memfd->pipe 搬 4 字节");
+    memset(&g_user[T82_RD], 0, 16u);
+    (void)call(c, T_NR_READ, (unsigned long)pr, u_ptr(T82_RD), 4UL, 0UL);
+    ck_ret(c, 4, "T82 判据7c: 管道读回 4 字节");
+    ck_u(u_get8(T82_RD + 0u), (unsigned long)'V',
+         "T82 判据7c: 入口先 flush，读到窗口改后的 V");
+
+    fresh(c);
+    fd = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(fd >= 3, "T82 判据7d: memfd 落 fd");
+    ck(t82_trunc(c, fd, 4096UL) == 0, "T82 判据7d: ftruncate 4096 -> 0");
+    ck(t82_pw(c, fd, "abcd", 4UL, 0UL) == 4, "T82 判据7d: pwrite abcd -> 4");
+    a = t82_map(c, fd, 4096UL, (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(a, base, "T82 判据7d: 共享映射成功");
+    g_user[(uint32)(a - U_BASE) + 0u] = (uint8)'Y';
+    t82_pipe(c, &pr, &pw);
+    u_put_str(T82_DAT, "wxyz");
+    (void)call(c, T_NR_WRITE, (unsigned long)pw, u_ptr(T82_DAT), 4UL, 0UL);
+    ck_ret(c, 4, "T82 判据7d: 管道写入 4 字节");
+    (void)call(c, T_NR_LSEEK, (unsigned long)fd, 4UL, 0UL, 0UL);
+    ck_ret(c, 4, "T82 判据7d: memfd lseek 4 -> 4");
+    (void)call6(c, T_NR_SPLICE, (unsigned long)pr, 0UL, (unsigned long)fd,
+                0UL, 4UL, 0UL);
+    ck_ret(c, 4, "T82 判据7d: splice pipe->memfd 搬 4 字节");
+    ck_u(u_get8((uint32)(a - U_BASE) + 0u), (unsigned long)'Y',
+         "T82 判据7d: 入口 flush 保住窗口改的 Y");
+    ck_u(u_get8((uint32)(a - U_BASE) + 4u), (unsigned long)'w',
+         "T82 判据7d: 第 5 字节写入 w");
+    ck_u(u_get8((uint32)(a - U_BASE) + 7u), (unsigned long)'z',
+         "T82 判据7d: 第 8 字节写入 z");
+
+    /* ---- 判据8：错误与伪造防护 ---- */
+    fresh(c);
+    fd = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(fd >= 3, "T82 判据8a: memfd 落 fd");
+    ck(t82_trunc(c, fd, 4096UL) == 0, "T82 判据8a: ftruncate 4096 -> 0");
+    a = t82_map(c, fd, 4096UL, (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(a, base, "T82 判据8a: 第一条共享映射成功");
+    a2 = t82_map(c, fd, 4096UL, (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                 (unsigned long)T_MAP_SHARED, 0UL);
+    ck(a2 > a, "T82 判据8a: 第二条共享映射成功");
+    (void)t82_map(c, fd, 4096UL, (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                  (unsigned long)T_MAP_SHARED, 0UL);
+    ck_ret(c, -T_ENOMEM, "T82 判据8a: 第三条共享映射槽满 -> -ENOMEM");
+    ck(t82_unmap(c, a, 4096UL) == 0, "T82 判据8a: munmap 第一条 -> 0");
+    ck(t82_unmap(c, a2, 4096UL) == 0, "T82 判据8a: munmap 第二条 -> 0");
+
+    fresh(c);
+    fd = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(fd >= 3, "T82 判据8b: memfd 落 fd");
+    ck(t82_trunc(c, fd, 4096UL) == 0, "T82 判据8b: ftruncate 4096 -> 0");
+    ck(t82_pw(c, fd, "abcd", 4UL, 0UL) == 4, "T82 判据8b: pwrite abcd -> 4");
+    g_to_budget = 0;
+    (void)t82_map(c, fd, 4096UL, (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                  (unsigned long)T_MAP_SHARED, 0UL);
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT, "T82 判据8b: 装载窗口 copy_to_user 失败 -> -EFAULT");
+    ck(t82_add(c, fd, (unsigned long)T82_SEAL_WRITE) == 0,
+       "T82 判据8b: 失败后 fmap 记账回滚，无共享映射 -> WRITE 封印成功");
+
+    fresh(c);
+    fd = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(fd >= 3, "T82 判据8c: memfd 落 fd");
+    ck(t82_trunc(c, fd, 4096UL) == 0, "T82 判据8c: ftruncate 4096 -> 0");
+    ck(t82_pw(c, fd, "abcd", 4UL, 0UL) == 4, "T82 判据8c: pwrite abcd -> 4");
+    a = t82_map(c, fd, 4096UL, (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(a, base, "T82 判据8c: 共享映射成功");
+    g_from_budget = 0;
+    (void)t82_map(c, fd, 4096UL, (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                  (unsigned long)T_MAP_PRIVATE, 0UL);
+    g_from_budget = -1;
+    ck_ret(c, -T_EFAULT,
+           "T82 判据8c: 私有映射前 flush 共享映射 copy_from_user 失败 -> -EFAULT");
+    ck(t82_unmap(c, a, 4096UL) == 0, "T82 判据8c: 收尾 munmap -> 0");
+
+    fresh(c);
+    fd = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(fd >= 3, "T82 判据8d: memfd 落 fd");
+    ck(t82_trunc(c, fd, 4096UL) == 0, "T82 判据8d: ftruncate 4096 -> 0");
+    ck(t82_pw(c, fd, "abcd", 4UL, 0UL) == 4, "T82 判据8d: pwrite abcd -> 4");
+    a = t82_map(c, fd, 4096UL, (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(a, base, "T82 判据8d: 共享映射成功");
+    g_from_budget = 0;
+    (void)call(c, T_NR_READ, (unsigned long)fd, u_ptr(T82_RD), 4UL, 0UL);
+    g_from_budget = -1;
+    ck_ret(c, -T_EFAULT, "T82 判据8d: read 前 flush 失败 -> -EFAULT");
+    g_from_budget = 0;
+    u_put_str(T82_DAT, "QQ");
+    (void)call(c, T_NR_PWRITE64, (unsigned long)fd, u_ptr(T82_DAT), 2UL, 0UL);
+    g_from_budget = -1;
+    ck_ret(c, -T_EFAULT, "T82 判据8d: pwrite 前 flush 失败 -> -EFAULT");
+    g_to_budget = 0;
+    u_put_str(T82_DAT, "QQ");
+    (void)call(c, T_NR_PWRITE64, (unsigned long)fd, u_ptr(T82_DAT), 2UL, 0UL);
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT,
+           "T82 判据8d: pwrite 后 reload 首个 copy_to_user 失败 -> -EFAULT");
+    ck(t82_trunc(c, fd, 2UL) == 0, "T82 判据8d: 截短到 2 -> 0");
+    g_to_budget = 1;
+    u_put_str(T82_DAT, "RR");
+    (void)call(c, T_NR_PWRITE64, (unsigned long)fd, u_ptr(T82_DAT), 2UL, 0UL);
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT,
+           "T82 判据8d: reload 首块成功、零填充块 copy_to_user 失败 -> -EFAULT");
+    ck(t82_unmap(c, a, 4096UL) == 0, "T82 判据8d: 收尾 munmap -> 0");
+
+    /* ---- 判据8e：共享映射 len<size 的装载/冲刷/回装按 len 截断 ---- */
+    fresh(c);
+    fd = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(fd >= 3, "T82 判据8e: memfd 落 fd");
+    ck(t82_trunc(c, fd, 4096UL) == 0, "T82 判据8e: ftruncate 4096 -> 0");
+    ck(t82_pw(c, fd, "abcdefgh", 8UL, 0UL) == 8, "T82 判据8e: pwrite -> 8");
+    a = t82_map(c, fd, 128UL, (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(a, base, "T82 判据8e: 共享映射 len=128 成功");
+    ck_u(u_get8((uint32)(a - U_BASE) + 0u), (unsigned long)'a',
+         "T82 判据8e: 装载按 len 截断，首字节 a");
+    g_user[(uint32)(a - U_BASE) + 0u] = (uint8)'Q';
+    ck(t82_pr(c, fd, 8UL, 0UL) == 8, "T82 判据8e: pread 8 -> 8");
+    ck_u(u_get8(T82_RD + 0u), (unsigned long)'Q',
+         "T82 判据8e: 冲刷按 len 截断，窗口改的 Q 进对象");
+    ck(t82_pw(c, fd, "ZZZZ", 4UL, 0UL) == 4, "T82 判据8e: pwrite ZZZZ -> 4");
+    ck_u(u_get8((uint32)(a - U_BASE) + 0u), (unsigned long)'Z',
+         "T82 判据8e: 回装按 len 截断，窗口见 Z");
+    ck(t82_unmap(c, a, 4096UL) == 0, "T82 判据8e: 收尾 munmap -> 0");
+
+    /* ---- 判据8f：MAP_FIXED+私有 的地址判序与堆游标抵顶 ---- */
+    fresh(c);
+    fd = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(fd >= 3, "T82 判据8f: memfd 落 fd");
+    ck(t82_trunc(c, fd, 4096UL) == 0, "T82 判据8f: ftruncate 4096 -> 0");
+    (void)t82_map_at(c, base + 1UL, fd, 4096UL, (unsigned long)T_PROT_READ,
+                     (unsigned long)(T_MAP_PRIVATE | T_MAP_FIXED), 0UL);
+    ck_ret(c, -T_EINVAL, "T82 判据8f: MAP_FIXED 未页对齐 -> -EINVAL");
+    (void)t82_map_at(c, base + 0x1E0000UL, fd, 4096UL,
+                     (unsigned long)T_PROT_READ,
+                     (unsigned long)(T_MAP_PRIVATE | T_MAP_FIXED), 0UL);
+    ck_ret(c, -T_EINVAL, "T82 判据8f: MAP_FIXED 落在窗口顶之外 -> -EINVAL");
+    (void)t82_map_at(c, base + 0x1DF000UL, fd, 4096UL,
+                     (unsigned long)T_PROT_READ,
+                     (unsigned long)(T_MAP_PRIVATE | T_MAP_FIXED), 0UL);
+    ck_u(c->ret, base + 0x1DF000UL,
+         "T82 判据8f: MAP_FIXED 钉在窗口顶前最后一页成功");
+    (void)t82_map(c, fd, 64UL, (unsigned long)T_PROT_READ,
+                  (unsigned long)T_MAP_PRIVATE, 0UL);
+    ck_ret(c, -T_ENOMEM, "T82 判据8f: 堆游标抵顶后再映射 -> -ENOMEM");
+
+    /* ---- 判据8g：装载数据成功、零填充块 copy_to_user 失败 ---- */
+    fresh(c);
+    fd = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(fd >= 3, "T82 判据8g: memfd 落 fd");
+    ck(t82_trunc(c, fd, 4UL) == 0, "T82 判据8g: ftruncate 4 -> 0");
+    ck(t82_pw(c, fd, "abcd", 4UL, 0UL) == 4, "T82 判据8g: pwrite abcd -> 4");
+    g_to_budget = 1;
+    (void)t82_map(c, fd, 4096UL, (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                  (unsigned long)T_MAP_SHARED, 0UL);
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT, "T82 判据8g: 零填充块失败 -> -EFAULT");
+    ck(t82_add(c, fd, (unsigned long)T82_SEAL_WRITE) == 0,
+       "T82 判据8g: 失败回滚后 fmap 槽已归还");
+
+    /* ---- 判据8h：munmap 写回失败保留记账，重试成功 ---- */
+    fresh(c);
+    fd = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(fd >= 3, "T82 判据8h: memfd 落 fd");
+    ck(t82_trunc(c, fd, 4096UL) == 0, "T82 判据8h: ftruncate 4096 -> 0");
+    ck(t82_pw(c, fd, "abcd", 4UL, 0UL) == 4, "T82 判据8h: pwrite abcd -> 4");
+    a = t82_map(c, fd, 4096UL, (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(a, base, "T82 判据8h: 共享映射成功");
+    g_user[(uint32)(a - U_BASE) + 0u] = (uint8)'M';
+    g_from_budget = 0;
+    (void)t82_unmap(c, a, 4096UL);
+    g_from_budget = -1;
+    ck_ret(c, -T_EFAULT, "T82 判据8h: munmap 写回失败 -> -EFAULT");
+    ck(t82_add(c, fd, (unsigned long)T82_SEAL_WRITE) == -T_EBUSY,
+       "T82 判据8h: 写回失败后映射记账仍在 -> -EBUSY");
+    ck(t82_unmap(c, a, 4096UL) == 0, "T82 判据8h: 重试 munmap -> 0");
+    ck(t82_pr(c, fd, 4UL, 0UL) == 4, "T82 判据8h: 重试后 pread 4 -> 4");
+    ck_u(u_get8(T82_RD + 0u), (unsigned long)'M',
+         "T82 判据8h: 窗口改的 M 已写回对象");
+
+    /* ---- 判据8i：sendfile 源/目标冲刷失败与目标回装失败 ---- */
+    fresh(c);
+    fd = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(fd >= 3, "T82 判据8i: memfd 落 fd");
+    ck(t82_trunc(c, fd, 4096UL) == 0, "T82 判据8i: ftruncate 4096 -> 0");
+    ck(t82_pw(c, fd, "abcd", 4UL, 0UL) == 4, "T82 判据8i: pwrite abcd -> 4");
+    a = t82_map(c, fd, 4096UL, (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(a, base, "T82 判据8i: 源共享映射成功");
+    t82_pipe(c, &pr, &pw);
+    g_from_budget = 0;
+    (void)call(c, T_NR_SENDFILE64, (unsigned long)pw, (unsigned long)fd,
+               0UL, 4UL);
+    g_from_budget = -1;
+    ck_ret(c, -T_EFAULT, "T82 判据8i: sendfile 源 memfd 冲刷失败 -> -EFAULT");
+    ck(t82_unmap(c, a, 4096UL) == 0, "T82 判据8i: 收尾 munmap -> 0");
+
+    fresh(c);
+    fd = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(fd >= 3, "T82 判据8i: 源 memfd 落 fd");
+    ck(t82_trunc(c, fd, 4096UL) == 0, "T82 判据8i: 源 ftruncate 4096 -> 0");
+    ck(t82_pw(c, fd, "abcd", 4UL, 0UL) == 4, "T82 判据8i: 源 pwrite abcd -> 4");
+    f2 = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck((f2 >= 3) && (f2 != fd), "T82 判据8i: 目标 memfd 落 fd");
+    ck(t82_trunc(c, f2, 4096UL) == 0, "T82 判据8i: 目标 ftruncate 4096 -> 0");
+    a = t82_map(c, f2, 4096UL, (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(a, base, "T82 判据8i: 目标共享映射成功");
+    g_from_budget = 0;
+    (void)call(c, T_NR_SENDFILE64, (unsigned long)f2, (unsigned long)fd,
+               0UL, 4UL);
+    g_from_budget = -1;
+    ck_ret(c, -T_EFAULT, "T82 判据8i: sendfile 目标 memfd 冲刷失败 -> -EFAULT");
+    g_to_budget = 0;
+    (void)call(c, T_NR_SENDFILE64, (unsigned long)f2, (unsigned long)fd,
+               0UL, 4UL);
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT, "T82 判据8i: sendfile 目标 memfd 回装失败 -> -EFAULT");
+    ck(t82_unmap(c, a, 4096UL) == 0, "T82 判据8i: 收尾 munmap -> 0");
+
+    /* ---- 判据8j：ftruncate 冲刷/回装失败 ---- */
+    fresh(c);
+    fd = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(fd >= 3, "T82 判据8j: memfd 落 fd");
+    ck(t82_trunc(c, fd, 4096UL) == 0, "T82 判据8j: ftruncate 4096 -> 0");
+    ck(t82_pw(c, fd, "abcd", 4UL, 0UL) == 4, "T82 判据8j: pwrite abcd -> 4");
+    a = t82_map(c, fd, 4096UL, (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(a, base, "T82 判据8j: 共享映射成功");
+    g_from_budget = 0;
+    (void)t82_trunc(c, fd, 2048UL);
+    g_from_budget = -1;
+    ck_ret(c, -T_EFAULT, "T82 判据8j: ftruncate 冲刷失败 -> -EFAULT");
+    g_to_budget = 0;
+    (void)t82_trunc(c, fd, 2048UL);
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT, "T82 判据8j: ftruncate 回装失败 -> -EFAULT");
+    ck(t82_unmap(c, a, 4096UL) == 0, "T82 判据8j: 收尾 munmap -> 0");
+
+    /* ---- 判据8k：fallocate PUNCH/KEEP_SIZE 冲刷与回装失败 ---- */
+    fresh(c);
+    fd = t82_memfd(c, (unsigned long)T82_MFD_ALLOW_SEALING);
+    ck(fd >= 3, "T82 判据8k: memfd 落 fd");
+    ck(t82_trunc(c, fd, 4096UL) == 0, "T82 判据8k: ftruncate 4096 -> 0");
+    ck(t82_pw(c, fd, "abcd", 4UL, 0UL) == 4, "T82 判据8k: pwrite abcd -> 4");
+    a = t82_map(c, fd, 4096UL, (unsigned long)(T_PROT_READ | T_PROT_WRITE),
+                (unsigned long)T_MAP_SHARED, 0UL);
+    ck_u(a, base, "T82 判据8k: 共享映射成功");
+    g_from_budget = 0;
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0x03UL, 0UL, 4UL);
+    g_from_budget = -1;
+    ck_ret(c, -T_EFAULT, "T82 判据8k: PUNCH 冲刷失败 -> -EFAULT");
+    g_to_budget = 0;
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0x03UL, 0UL, 4UL);
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT, "T82 判据8k: PUNCH 回装失败 -> -EFAULT");
+    g_from_budget = 0;
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0x01UL, 0UL, 8UL);
+    g_from_budget = -1;
+    ck_ret(c, -T_EFAULT, "T82 判据8k: KEEP_SIZE 冲刷失败 -> -EFAULT");
+    g_to_budget = 0;
+    (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0x01UL, 0UL, 8UL);
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT, "T82 判据8k: KEEP_SIZE 回装失败 -> -EFAULT");
+    ck(t82_unmap(c, a, 4096UL) == 0, "T82 判据8k: 收尾 munmap -> 0");
+}
+#endif /* ARKRTOS_USE_PAGING_FILEMAP == 1 */
+
+static void __attribute__((unused)) t_t82(t_ctx *c)
+{
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    t_t82_body(c);
+#else
+    (void)c;
+#endif
+}
+/* T82-END */
 /* END T70COV */
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
@@ -63929,6 +64693,7 @@ int main(void)
     t_t78(&c);
     t_t79(&c);
     t_t80(&c);
+    t_t82(&c);
 #if (ARKRTOS_USE_PAGING_DEMAND == 1)
     t_mapfixed(&c);
 #endif
