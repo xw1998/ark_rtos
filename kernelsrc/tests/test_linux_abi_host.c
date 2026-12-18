@@ -45615,6 +45615,1495 @@ static void t_t74(t_ctx *c)
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 #if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+/* ================================================================ T75：fanotify 受限真实现
+ * 判据见 docs/Linux二进制100%兼容-T75-fanotify受限真实现-选型与判据.md：
+ *   init 判序（admin/no-report/白名单/组合/event_f_flags/MNT/池满）、
+ *   mark 判序与 4 槽表、事件格式 24B metadata + FID/DFID_NAME/TARGET_FID、
+ *   事件源（OPEN/CLOSE/ACCESS/MODIFY/ATTRIB/DELETE_SELF/RENAME/CREATE）、
+ *   合并与 8 槽溢出、read 装不下/EFAULT/溢出读序/阻塞重放、
+ *   AIO POLL + epoll_pwait + ppoll 就绪面。 */
+#define T75_NR_FANOTIFY_INIT (262u)
+#define T75_NR_FANOTIFY_MARK (263u)
+
+#define T75_BUF   (0x3E0000u)
+#define T75_P1    (0x3E1000u)
+#define T75_P2    (0x3E1100u)
+#define T75_P3    (0x3E1200u)
+#define T75_P4    (0x3E1280u)
+#define T75_DAT   (0x3E1300u)
+#define T75_TS    (0x3E1400u)
+#define T75_FDS   (0x3E1500u)
+#define T75_POLL  (0x3E1600u)
+#define T75_EPIN  (0x3E1700u)
+#define T75_EPOUT (0x3E1800u)
+
+static void t75_mocks(void)
+{
+    g_stat_rc = 0;
+    g_stat_size = 0u;
+    g_stat_mode = 0u;
+    g_stat_uid = 0u;
+    g_stat_gid = 0u;
+    g_stat_mtime = 0u;
+    memset(g_stat_path, 0, sizeof(g_stat_path));
+    g_meta_rc = 0;
+    g_chmod_calls = 0;
+    g_chown_calls = 0;
+    g_utimes_calls = 0;
+    memset(g_meta_path, 0, sizeof(g_meta_path));
+    g_meta_mode = 0u;
+    g_meta_uid = 0u;
+    g_meta_gid = 0u;
+    g_meta_mtime = 0u;
+    g_file_len = 0u;
+    g_read_rc = 0;
+    memset(g_read_path, 0, sizeof(g_read_path));
+    g_synth_any = 0;
+    g_write_rc = 0;
+    g_write_calls = 0;
+    g_wlen = 0u;
+    memset(g_write_path, 0, sizeof(g_write_path));
+    g_vfs_rc = 0;
+    g_vfs_last = 0;
+    memset(g_vfs_path, 0, sizeof(g_vfs_path));
+    memset(g_vfs_path2, 0, sizeof(g_vfs_path2));
+    g_vfs_trunc_len = 0u;
+    g_vfs_mode = 0u;
+    g_dir_open_rc = 0;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    g_from_budget = -1;
+    g_to_budget = -1;
+    arkrtos_current_task_id = 7;
+}
+
+static void t75_begin(t_ctx *c)
+{
+    fresh(c);
+    t75_mocks();
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    g_stat_size = 100u;
+}
+
+static int32 t75_r(t_ctx *c)
+{
+    return (c->ret_written != 0) ? (int32)c->ret : (int32)(-999);
+}
+
+static void t75_ck_ret(int32 got, int32 want, const char *what)
+{
+    ck_u((unsigned long)(uint32)got, (unsigned long)(uint32)want, what);
+}
+
+static void t75_ckf(const char *what, const char *sub, unsigned long got,
+                    unsigned long want)
+{
+    char b[192];
+
+    (void)snprintf(b, sizeof(b), "%s/%s", what, sub);
+    ck_u(got, want, b);
+}
+
+static void t75_ck64(const char *what, const char *sub,
+                     unsigned long long got, unsigned long long want)
+{
+    char b[192];
+
+    (void)snprintf(b, sizeof(b), "%s/%s", what, sub);
+    g_checks++;
+    if(got != want)
+    {
+        g_fails++;
+        printf("FAIL %s (line %d)\n", b, __LINE__);
+    }
+}
+
+static void t75_path(uint32 off, const char *s)
+{
+    memset(&g_user[off], 0, 64u);
+    u_put_str(off, s);
+}
+
+static int32 t75_init(t_ctx *c, uint32 flags, uint32 evf)
+{
+    (void)call(c, T75_NR_FANOTIFY_INIT, (unsigned long)flags,
+               (unsigned long)evf, 0UL, 0UL);
+    return t75_r(c);
+}
+
+static int32 t75_mark(t_ctx *c, int32 fd, uint32 flags, uint32 mask,
+                      int32 dirfd, uint32 path_off)
+{
+    (void)call5(c, T75_NR_FANOTIFY_MARK, (unsigned long)(uint32)fd,
+                (unsigned long)flags, (unsigned long)mask,
+                (unsigned long)dirfd, u_ptr(path_off));
+    return t75_r(c);
+}
+
+static int32 t75_mark_null(t_ctx *c, int32 fd, uint32 flags, uint32 mask,
+                           int32 dirfd)
+{
+    (void)call5(c, T75_NR_FANOTIFY_MARK, (unsigned long)(uint32)fd,
+                (unsigned long)flags, (unsigned long)mask,
+                (unsigned long)dirfd, 0UL);
+    return t75_r(c);
+}
+
+static int32 t75_open(t_ctx *c, uint32 path_off, uint32 oflags)
+{
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(path_off),
+               (unsigned long)oflags, 0UL);
+    return t75_r(c);
+}
+
+static int32 t75_close(t_ctx *c, int32 fd)
+{
+    (void)call(c, T_NR_CLOSE, (unsigned long)(uint32)fd, 0UL, 0UL, 0UL);
+    return t75_r(c);
+}
+
+static int32 t75_read(t_ctx *c, int32 fd, uint32 want)
+{
+    memset(&g_user[T75_BUF], 0, 2048u);
+    (void)call(c, T_NR_READ, (unsigned long)(uint32)fd, u_ptr(T75_BUF),
+               (unsigned long)want, 0UL);
+    return t75_r(c);
+}
+
+static int32 t75_read_null(t_ctx *c, int32 fd, uint32 want)
+{
+    (void)call(c, T_NR_READ, (unsigned long)(uint32)fd, 0UL,
+               (unsigned long)want, 0UL);
+    return t75_r(c);
+}
+
+static uint32 t75_le16(uint32 off)
+{
+    return (uint32)((uint32)u_get8(off) |
+                    ((uint32)u_get8(off + 1u) << 8));
+}
+
+static unsigned long long t75_fnv(const char *s)
+{
+    unsigned long long h = 1469598103934665603ULL;
+
+    while(*s != 0)
+    {
+        h ^= (unsigned long long)(uint8)(*s);
+        h *= 1099511628211ULL;
+        s++;
+    }
+    return h;
+}
+
+static void t75_ev_chk(uint32 off, uint32 want_len, uint32 want_mask,
+                       uint32 want_pid, const char *what)
+{
+    t75_ckf(what, "len", (unsigned long)u_get32(off), (unsigned long)want_len);
+    t75_ckf(what, "version", (unsigned long)u_get8(off + 4u), 3UL);
+    t75_ckf(what, "pad", (unsigned long)u_get8(off + 5u), 0UL);
+    t75_ckf(what, "metadata_len", (unsigned long)t75_le16(off + 6u), 24UL);
+    t75_ckf(what, "mask.lo", (unsigned long)u_get32(off + 8u),
+            (unsigned long)want_mask);
+    t75_ckf(what, "mask.hi", (unsigned long)u_get32(off + 12u), 0UL);
+    t75_ckf(what, "fd", (unsigned long)u_get32(off + 16u),
+            0xFFFFFFFFUL);
+    t75_ckf(what, "pid", (unsigned long)u_get32(off + 20u),
+            (unsigned long)want_pid);
+}
+
+static void t75_fid_chk(uint32 off, uint32 want_type, const char *path,
+                        const char *what)
+{
+    static const uint8 fsid[8] = { 0x41u, 0x52u, 0x4Bu, 0x46u,
+                                   0x53u, 0x49u, 0x44u, 0x01u };
+    uint32 i;
+
+    t75_ckf(what, "fid.type", (unsigned long)u_get8(off),
+            (unsigned long)want_type);
+    t75_ckf(what, "fid.pad", (unsigned long)u_get8(off + 1u), 0UL);
+    t75_ckf(what, "fid.len", (unsigned long)t75_le16(off + 2u), 28UL);
+    for(i = 0u; i < 8u; i++)
+    {
+        t75_ckf(what, "fid.fsid", (unsigned long)u_get8(off + 4u + i),
+                (unsigned long)fsid[i]);
+    }
+    t75_ckf(what, "fid.handle_bytes", (unsigned long)u_get32(off + 12u), 8UL);
+    t75_ckf(what, "fid.handle_type", (unsigned long)u_get32(off + 16u), 1UL);
+    t75_ck64(what, "fid.hash", u_get64(off + 20u), t75_fnv(path));
+}
+
+static void t75_dfid_chk(uint32 off, uint32 want_type, const char *dir,
+                         const char *name, const char *what)
+{
+    static const uint8 fsid[8] = { 0x41u, 0x52u, 0x4Bu, 0x46u,
+                                   0x53u, 0x49u, 0x44u, 0x01u };
+    uint32 nl = 0u;
+    uint32 padded;
+    uint32 i;
+
+    while(name[nl] != 0)
+    {
+        nl++;
+    }
+    padded = (nl + 4u) & ~3u;
+    t75_ckf(what, "dfid.type", (unsigned long)u_get8(off),
+            (unsigned long)want_type);
+    t75_ckf(what, "dfid.pad", (unsigned long)u_get8(off + 1u), 0UL);
+    t75_ckf(what, "dfid.len", (unsigned long)t75_le16(off + 2u),
+            28UL + (unsigned long)padded);
+    for(i = 0u; i < 8u; i++)
+    {
+        t75_ckf(what, "dfid.fsid", (unsigned long)u_get8(off + 4u + i),
+                (unsigned long)fsid[i]);
+    }
+    t75_ckf(what, "dfid.handle_bytes", (unsigned long)u_get32(off + 12u), 8UL);
+    t75_ckf(what, "dfid.handle_type", (unsigned long)u_get32(off + 16u), 1UL);
+    t75_ck64(what, "dfid.hash", u_get64(off + 20u), t75_fnv(dir));
+    for(i = 0u; i < padded; i++)
+    {
+        unsigned long want = (i < nl) ? (unsigned long)(uint8)name[i] : 0UL;
+
+        t75_ckf(what, "dfid.name", (unsigned long)u_get8(off + 28u + i),
+                want);
+    }
+}
+
+static void t75_init_args(t_ctx *c)
+{
+    static const uint32 admin_flags[] = {
+        0x4u, 0x8u, 0x10u, 0x20u, 0x40u, 0x80u, 0x100u, 0x2000u
+    };
+    static const uint32 no_rep[] = { 0u, 1u, 2u, 3u };
+    static const uint32 bad_flags[] = {
+        0x8200u, 0x10200u, 0x4200u, 0x800u, 0x1200u, 0x1C00u
+    };
+    static const uint32 bad_evf[] = {
+        0x3u, 0x4u, 0x8u, 0x10u, 0x100u, 0x200u, 0x2000u, 0x4000u,
+        0x10000u, 0x20000u, 0x800000u
+    };
+    static const uint32 ok_evf[] = {
+        0u, 1u, 2u, 0x400u, 0x800u, 0x1000u, 0x8000u, 0x1C9C00u,
+        0x1C9C01u, 0x1C9C02u
+    };
+    static const uint32 ok_flags[] = {
+        0x200u, 0x400u, 0x600u, 0xC00u, 0xE00u, 0x1E00u, 0x202u, 0x201u
+    };
+    uint32 i;
+
+    t75_begin(c);
+    for(i = 0u; i < (uint32)(sizeof(admin_flags) / sizeof(admin_flags[0])); i++)
+    {
+        t75_ck_ret(t75_init(c, admin_flags[i] | 0x200u, 0u), -T_EPERM,
+                   "T75 init admin 位 -EPERM");
+    }
+    for(i = 0u; i < (uint32)(sizeof(no_rep) / sizeof(no_rep[0])); i++)
+    {
+        t75_ck_ret(t75_init(c, no_rep[i], 0u), -T_EPERM,
+                   "T75 init 无 report 位 -EPERM");
+    }
+    for(i = 0u; i < (uint32)(sizeof(bad_flags) / sizeof(bad_flags[0])); i++)
+    {
+        t75_ck_ret(t75_init(c, bad_flags[i], 0u), -T_EINVAL,
+                   "T75 init flags 非法组合 -EINVAL");
+    }
+    for(i = 0u; i < (uint32)(sizeof(bad_evf) / sizeof(bad_evf[0])); i++)
+    {
+        t75_ck_ret(t75_init(c, 0x200u, bad_evf[i]), -T_EINVAL,
+                   "T75 init event_f_flags 非法 -EINVAL");
+    }
+    t75_ck_ret(t75_init(c, 0x4000u, 0u), -T_ENOSYS,
+               "T75 init REPORT_MNT 单开 -ENOSYS");
+    for(i = 0u; i < (uint32)(sizeof(ok_evf) / sizeof(ok_evf[0])); i++)
+    {
+        int32 fd = t75_init(c, 0x200u, ok_evf[i]);
+
+        ck(fd >= 3, "T75 init event_f_flags 合法建 fd");
+        t75_ck_ret(t75_close(c, fd), 0, "T75 init event_f_flags 关 fd");
+    }
+    for(i = 0u; i < (uint32)(sizeof(ok_flags) / sizeof(ok_flags[0])); i++)
+    {
+        int32 fd = t75_init(c, ok_flags[i], 0u);
+
+        ck(fd >= 3, "T75 init flags 合法建 fd");
+        t75_ck_ret(t75_close(c, fd), 0, "T75 init flags 关 fd");
+    }
+}
+
+static void t75_fd_ops(t_ctx *c)
+{
+    int32 fd;
+    int32 fd2;
+    int32 fd3;
+
+    t75_begin(c);
+    fd = t75_init(c, 0x202u, 0u);
+    ck(fd >= 3, "T75 fd_ops 建组 fd");
+    (void)fcntl_call(c, (unsigned long)(uint32)fd, T_F_GETFD, 0UL);
+    ck_ret(c, 0, "T75 fd_ops F_GETFD=0");
+    (void)fcntl_call(c, (unsigned long)(uint32)fd, T_F_GETFL, 0UL);
+    ck_ret(c, 0x802, "T75 fd_ops F_GETFL=0x802");
+    (void)call(c, T_NR_LSEEK, (unsigned long)(uint32)fd, 0UL,
+               (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, 0, "T75 lseek SET 0 -> 0");
+    (void)call(c, T_NR_LSEEK, (unsigned long)(uint32)fd, 0UL,
+               (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, 0, "T75 lseek CUR 0 -> 0");
+    (void)call(c, T_NR_LSEEK, (unsigned long)(uint32)fd, 0UL,
+               (unsigned long)T_SEEK_END, 0UL);
+    ck_ret(c, -T_EINVAL, "T75 lseek END -> -EINVAL");
+    (void)call(c, T_NR_LSEEK, (unsigned long)(uint32)fd, 5UL,
+               (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, -T_EINVAL, "T75 lseek SET 5 -> -EINVAL");
+    g_user[T75_DAT] = (uint8)'x';
+    (void)call(c, T_NR_WRITE, (unsigned long)(uint32)fd, u_ptr(T75_DAT), 1UL,
+               0UL);
+    ck_ret(c, -T_EINVAL, "T75 write fan fd -> -EINVAL");
+    t75_ck_ret(t75_read(c, fd, 100u), -T_EAGAIN, "T75 nop 空读 -> -EAGAIN");
+    t75_ck_ret(t75_read_null(c, fd, 100u), -T_EFAULT,
+               "T75 read ua=NULL -> -EFAULT");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 关组 fd");
+    t75_ck_ret(t75_read(c, fd, 100u), -T_EBADF, "T75 关后读 -> -EBADF");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x20u, T_AT_FDCWD, T75_P1), -T_EBADF,
+               "T75 关后 mark -> -EBADF");
+    t75_ck_ret(t75_close(c, fd), -T_EBADF, "T75 关后 close -> -EBADF");
+
+    fd = t75_init(c, 0x201u, 0u);
+    ck(fd >= 3, "T75 CLOEXEC 建组 fd");
+    (void)fcntl_call(c, (unsigned long)(uint32)fd, T_F_GETFD, 0UL);
+    ck_ret(c, 1, "T75 CLOEXEC F_GETFD=1");
+    (void)fcntl_call(c, (unsigned long)(uint32)fd, T_F_GETFL, 0UL);
+    ck_ret(c, 0x2, "T75 CLOEXEC F_GETFL=0x2");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 CLOEXEC 关 fd");
+
+    fd = t75_init(c, 0x202u, 0u);
+    ck(fd >= 3, "T75 NONBLOCK 建组 fd");
+    (void)fcntl_call(c, (unsigned long)(uint32)fd, T_F_GETFD, 0UL);
+    ck_ret(c, 0, "T75 NONBLOCK F_GETFD=0");
+    (void)fcntl_call(c, (unsigned long)(uint32)fd, T_F_GETFL, 0UL);
+    ck_ret(c, 0x802, "T75 NONBLOCK F_GETFL=0x802");
+    t75_ck_ret(t75_read(c, fd, 100u), -T_EAGAIN,
+               "T75 NONBLOCK 空读 -> -EAGAIN");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 NONBLOCK 关 fd");
+
+    t75_begin(c);
+    fd  = t75_init(c, 0x202u, 0u);
+    fd2 = t75_init(c, 0x202u, 0u);
+    ck(fd >= 3 && fd2 >= 3 && fd != fd2, "T75 两组池建两个 fd");
+    t75_ck_ret(t75_init(c, 0x202u, 0u), -T_ENFILE, "T75 第三组 -ENFILE");
+    t75_path(T75_P1, "/a");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x20u, T_AT_FDCWD, T75_P1), 0,
+               "T75 组池 mark 建表");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 组池关组 fd");
+    fd3 = t75_init(c, 0x202u, 0u);
+    ck(fd3 >= 3, "T75 组池关后可再建");
+    t75_ck_ret(t75_mark(c, fd3, 2u, 0x20u, T_AT_FDCWD, T75_P1), -T_ENOENT,
+               "T75 组释放后 mark 表已清");
+    t75_ck_ret(t75_close(c, fd3), 0, "T75 关新组 fd");
+    t75_ck_ret(t75_mark(c, fd2, 2u, 0x20u, T_AT_FDCWD, T75_P1), -T_ENOENT,
+               "T75 另一组 mark 表为空");
+    t75_ck_ret(t75_close(c, fd2), 0, "T75 关第二组 fd");
+}
+
+static void t75_mark_args(t_ctx *c)
+{
+    int32  fd;
+    uint32 rfd;
+    uint32 wfd;
+    uint32 rfd2;
+    uint32 wfd2;
+
+    t75_begin(c);
+    fd = t75_init(c, 0x202u, 0u);
+    ck(fd >= 3, "T75 mark_args 建组 fd");
+    t75_path(T75_P1, "/a");
+    t75_ck_ret(t75_mark(c, fd, 0x800u, 1u, T_AT_FDCWD, T75_P1), -T_EINVAL,
+               "T75 mark flags 超 0x7FF -EINVAL");
+    t75_ck_ret(t75_mark(c, fd, 0x3u, 1u, T_AT_FDCWD, T75_P1), -T_EINVAL,
+               "T75 mark cmd=ADD|REMOVE -EINVAL");
+    t75_ck_ret(t75_mark(c, fd, 0u, 1u, T_AT_FDCWD, T75_P1), -T_EINVAL,
+               "T75 mark cmd 缺失 -EINVAL");
+    t75_ck_ret(t75_mark(c, fd, 0x110u, 1u, T_AT_FDCWD, T75_P1), -T_EINVAL,
+               "T75 mark MOUNT|FILESYSTEM 冲突 -EINVAL");
+    t75_ck_ret(t75_mark(c, fd, 0x11u, 1u, T_AT_FDCWD, T75_P1), -T_EPERM,
+               "T75 mark FILESYSTEM -EPERM");
+    t75_ck_ret(t75_mark(c, fd, 0x101u, 1u, T_AT_FDCWD, T75_P1), -T_EPERM,
+               "T75 mark MOUNT -EPERM");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0u, T_AT_FDCWD, T75_P1), -T_EINVAL,
+               "T75 mark ADD mask=0 -EINVAL");
+    t75_ck_ret(t75_mark(c, fd, 2u, 0u, T_AT_FDCWD, T75_P1), -T_EINVAL,
+               "T75 mark REMOVE mask=0 -EINVAL");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x2000u, T_AT_FDCWD, T75_P1), -T_EINVAL,
+               "T75 mark mask=0x2000 越界 -EINVAL");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x100000u, T_AT_FDCWD, T75_P1), -T_EINVAL,
+               "T75 mark mask=0x100000 越界 -EINVAL");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x800000u, T_AT_FDCWD, T75_P1), -T_EINVAL,
+               "T75 mark mask=0x800000 越界 -EINVAL");
+    t75_ck_ret(t75_mark(c, fd, 0x421u, 0x20u, T_AT_FDCWD, T75_P1), -T_EINVAL,
+               "T75 mark IGNORE+IGNORED_MASK 冲突 -EINVAL");
+    t75_ck_ret(t75_mark(c, 99, 1u, 0x2000u, T_AT_FDCWD, T75_P1), -T_EINVAL,
+               "T75 mark mask 越界先于坏 fd -EINVAL");
+    t75_ck_ret(t75_mark(c, 99, 1u, 0x20u, T_AT_FDCWD, T75_P1), -T_EBADF,
+               "T75 mark 坏 fd 99 -EBADF");
+    t75_ck_ret(t75_mark(c, (int32)-1, 1u, 0x20u, T_AT_FDCWD, T75_P1),
+               -T_EBADF, "T75 mark fd=-1 -EBADF");
+    t75_ck_ret(t75_mark(c, 1, 1u, 0x20u, T_AT_FDCWD, T75_P1), -T_EINVAL,
+               "T75 mark fd<=2 -EINVAL");
+    (void)call(c, T_NR_PIPE2, u_ptr(T75_FDS), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T75 mark_args 建管道");
+    rfd = u_get32(T75_FDS);
+    wfd = u_get32(T75_FDS + 4u);
+    t75_ck_ret(t75_mark(c, (int32)rfd, 1u, 0x20u, T_AT_FDCWD, T75_P1),
+               -T_EINVAL, "T75 mark 管道 fd -EINVAL");
+    t75_ck_ret(t75_close(c, (int32)rfd), 0, "T75 mark_args 关管道读端");
+    t75_ck_ret(t75_close(c, (int32)wfd), 0, "T75 mark_args 关管道写端");
+    t75_ck_ret(t75_mark_null(c, fd, 0x80u, 0u, T_AT_FDCWD), 0,
+               "T75 mark FLUSH path=NULL -> 0");
+    t75_ck_ret(t75_mark(c, fd, 0x88u, 0u, T_AT_FDCWD, T75_P1), -T_EINVAL,
+               "T75 mark FLUSH 带多余位 -EINVAL");
+    t75_ck_ret(t75_mark(c, fd, 0x81u, 0x20u, T_AT_FDCWD, T75_P1), -T_EINVAL,
+               "T75 mark FLUSH|ADD 组合 -EINVAL");
+    t75_ck_ret(t75_mark_null(c, fd, 1u, 0x20u, T_AT_FDCWD), -T_EFAULT,
+               "T75 mark path=NULL -> -EFAULT");
+    t75_path(T75_P1, "");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x20u, T_AT_FDCWD, T75_P1), -T_ENOENT,
+               "T75 mark 空路径 -ENOENT");
+    g_stat_rc = -1;
+    t75_path(T75_P1, "/no/x");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x20u, T_AT_FDCWD, T75_P1), -T_ENOENT,
+               "T75 mark 不存在路径 -ENOENT");
+    g_stat_rc = 0;
+    t75_path(T75_P1, "/a");
+    t75_ck_ret(t75_mark(c, fd, 0x9u, 0x20u, T_AT_FDCWD, T75_P1), -T_ENOTDIR,
+               "T75 mark ONLYDIR 套普通文件 -ENOTDIR");
+    t75_path(T75_P1, "f");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x20u, 999, T75_P1), -T_EBADF,
+               "T75 mark 相对路径坏 dirfd -EBADF");
+    (void)call(c, T_NR_PIPE2, u_ptr(T75_FDS), 0UL, 0UL, 0UL);
+    rfd2 = u_get32(T75_FDS);
+    wfd2 = u_get32(T75_FDS + 4u);
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x20u, (int32)rfd2, T75_P1), -T_ENOTDIR,
+               "T75 mark 管道当 dirfd -ENOTDIR");
+    t75_ck_ret(t75_close(c, (int32)rfd2), 0, "T75 mark_args 关管道读端2");
+    t75_ck_ret(t75_close(c, (int32)wfd2), 0, "T75 mark_args 关管道写端2");
+    g_stat_rc = -1;
+    t75_path(T75_P1, "/memfd:");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x20u, T_AT_FDCWD, T75_P1), -T_ENOENT,
+               "T75 mark /memfd: 无名 -ENOENT");
+    t75_path(T75_P1, "/memfd:t75m");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x20u, T_AT_FDCWD, T75_P1), 0,
+               "T75 mark /memfd:<name> 接受");
+    t75_ck_ret(t75_mark(c, fd, 2u, 0x20u, T_AT_FDCWD, T75_P1), 0,
+               "T75 mark /memfd:<name> REMOVE");
+    g_stat_rc = 0;
+    t75_ck_ret(t75_close(c, fd), 0, "T75 mark_args 关组 fd");
+}
+
+static void t75_mark_table(t_ctx *c)
+{
+    int32  fd;
+    int32  ffd;
+    int32  dfd;
+    uint32 i;
+    char   mbuf[32];
+
+    /* ① 同路径 ADD 覆盖（不 OR） */
+    t75_begin(c);
+    fd = t75_init(c, 0x202u, 0u);
+    t75_path(T75_P1, "/a");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x20u, T_AT_FDCWD, T75_P1), 0,
+               "T75 表① ADD /a 0x20");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x2u, T_AT_FDCWD, T75_P1), 0,
+               "T75 表① 同路径覆盖 mask=0x2");
+    ffd = t75_open(c, T75_P1, 0u);
+    ck(ffd >= 3, "T75 表① 开 /a");
+    t75_ck_ret(t75_close(c, ffd), 0, "T75 表① 关 /a");
+    t75_ck_ret(t75_read(c, fd, 100u), -T_EAGAIN,
+               "T75 表① 覆盖后 OPEN 不命中");
+    t75_ck_ret(t75_mark(c, fd, 2u, 0x20u, T_AT_FDCWD, T75_P1), 0,
+               "T75 表① REMOVE /a");
+    t75_ck_ret(t75_mark(c, fd, 2u, 0x20u, T_AT_FDCWD, T75_P1), -T_ENOENT,
+               "T75 表① 二次 REMOVE -ENOENT");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 表① 关 fd");
+
+    /* ② 新路径带 EVICTABLE 可以 */
+    t75_begin(c);
+    fd = t75_init(c, 0x202u, 0u);
+    t75_path(T75_P1, "/me");
+    t75_ck_ret(t75_mark(c, fd, 0x201u, 0x20u, T_AT_FDCWD, T75_P1), 0,
+               "T75 表② 新路径 EVICTABLE 接受");
+    t75_ck_ret(t75_mark(c, fd, 2u, 0x20u, T_AT_FDCWD, T75_P1), 0,
+               "T75 表② REMOVE");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 表② 关 fd");
+
+    /* ③ 4 槽上限 / EVICTABLE 冲突 / FLUSH */
+    t75_begin(c);
+    fd = t75_init(c, 0x202u, 0u);
+    for(i = 1u; i <= 4u; i++)
+    {
+        (void)snprintf(mbuf, sizeof(mbuf), "/m%u", (unsigned)i);
+        t75_path(T75_P1, mbuf);
+        t75_ck_ret(t75_mark(c, fd, 1u, 0x20u, T_AT_FDCWD, T75_P1), 0,
+                   "T75 表③ 建 4 槽 mark");
+    }
+    t75_path(T75_P1, "/m5");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x20u, T_AT_FDCWD, T75_P1), -T_ENOSPC,
+               "T75 表③ 第 5 条 -ENOSPC");
+    t75_path(T75_P1, "/m1");
+    t75_ck_ret(t75_mark(c, fd, 0x201u, 0x20u, T_AT_FDCWD, T75_P1), -T_EEXIST,
+               "T75 表③ 已有 mark + EVICTABLE -EEXIST");
+    t75_ck_ret(t75_mark_null(c, fd, 0x80u, 0u, T_AT_FDCWD), 0,
+               "T75 表③ FLUSH -> 0");
+    t75_ck_ret(t75_mark(c, fd, 2u, 0x20u, T_AT_FDCWD, T75_P1), -T_ENOENT,
+               "T75 表③ FLUSH 后 REMOVE -ENOENT");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x20u, T_AT_FDCWD, T75_P1), 0,
+               "T75 表③ FLUSH 后可重建");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 表③ 关 fd");
+
+    /* ④ IGNORED_MASK 只扣事件不改 mask */
+    t75_begin(c);
+    fd = t75_init(c, 0x202u, 0u);
+    t75_path(T75_P1, "/ig");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x30u, T_AT_FDCWD, T75_P1), 0,
+               "T75 表④ ADD mask=0x30");
+    t75_ck_ret(t75_mark(c, fd, 0x21u, 0x20u, T_AT_FDCWD, T75_P1), 0,
+               "T75 表④ 加 IGNORED_MASK=0x20");
+    ffd = t75_open(c, T75_P1, 0u);
+    ck(ffd >= 3, "T75 表④ 开 /ig");
+    t75_ck_ret(t75_close(c, ffd), 0, "T75 表④ 关 /ig");
+    t75_ck_ret(t75_read(c, fd, 200u), 52, "T75 表④ 事件 52B");
+    t75_ev_chk(T75_BUF, 52u, 0x10u, 7u, "T75 表④ ev");
+    t75_fid_chk(T75_BUF + 24u, 1u, "/ig", "T75 表④ ev");
+    t75_ck_ret(t75_read(c, fd, 200u), -T_EAGAIN, "T75 表④ 队列空");
+    t75_ck_ret(t75_mark(c, fd, 2u, 0x20u, T_AT_FDCWD, T75_P1), 0,
+               "T75 表④ REMOVE");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 表④ 关 fd");
+
+    /* ⑤ IGNORE 位的新建路径：mask 保持 0 直到再普通 ADD */
+    t75_begin(c);
+    fd = t75_init(c, 0x202u, 0u);
+    t75_path(T75_P1, "/ign");
+    t75_ck_ret(t75_mark(c, fd, 0x401u, 0x20u, T_AT_FDCWD, T75_P1), 0,
+               "T75 表⑤ IGNORE ADD");
+    ffd = t75_open(c, T75_P1, 0u);
+    ck(ffd >= 3, "T75 表⑤ 开 /ign");
+    t75_ck_ret(t75_close(c, ffd), 0, "T75 表⑤ 关 /ign");
+    t75_ck_ret(t75_read(c, fd, 200u), -T_EAGAIN,
+               "T75 表⑤ IGNORE 建表不产生事件");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x20u, T_AT_FDCWD, T75_P1), 0,
+               "T75 表⑤ 普通 ADD 覆盖");
+    ffd = t75_open(c, T75_P1, 0u);
+    ck(ffd >= 3, "T75 表⑤ 再开 /ign");
+    t75_ck_ret(t75_close(c, ffd), 0, "T75 表⑤ 再关 /ign");
+    t75_ck_ret(t75_read(c, fd, 200u), 52, "T75 表⑤ OPEN 事件 52B");
+    t75_ev_chk(T75_BUF, 52u, 0x20u, 7u, "T75 表⑤ ev");
+    t75_fid_chk(T75_BUF + 24u, 1u, "/ign", "T75 表⑤ ev");
+    t75_ck_ret(t75_read(c, fd, 200u), -T_EAGAIN, "T75 表⑤ 队列空");
+    t75_ck_ret(t75_mark(c, fd, 2u, 0x20u, T_AT_FDCWD, T75_P1), 0,
+               "T75 表⑤ REMOVE");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 表⑤ 关 fd");
+
+    /* ⑥ ONDIR：目录 mark 无 ONDIR 不收，加 ONDIR 后 open/close 都收 */
+    t75_begin(c);
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+    fd = t75_init(c, 0x202u, 0u);
+    t75_path(T75_P1, "/d");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x20u, T_AT_FDCWD, T75_P1), 0,
+               "T75 表⑥ ADD /d 0x20");
+    dfd = t75_open(c, T75_P1, 0u);
+    ck(dfd >= 3, "T75 表⑥ 开目录");
+    t75_ck_ret(t75_close(c, dfd), 0, "T75 表⑥ 关目录");
+    t75_ck_ret(t75_read(c, fd, 100u), -T_EAGAIN,
+               "T75 表⑥ 无 ONDIR 不收目录事件");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x40000030u, T_AT_FDCWD, T75_P1), 0,
+               "T75 表⑥ ADD ONDIR|OPEN|CLOSE_NOWRITE");
+    dfd = t75_open(c, T75_P1, 0u);
+    ck(dfd >= 3, "T75 表⑥ 再开目录");
+    t75_ck_ret(t75_read(c, fd, 200u), 52, "T75 表⑥ OPEN|ONDIR 52B");
+    t75_ev_chk(T75_BUF, 52u, 0x40000020u, 7u, "T75 表⑥ open ev");
+    t75_fid_chk(T75_BUF + 24u, 1u, "/d", "T75 表⑥ open ev");
+    t75_ck_ret(t75_close(c, dfd), 0, "T75 表⑥ 再关目录");
+    t75_ck_ret(t75_read(c, fd, 200u), 52, "T75 表⑥ CLOSE|ONDIR 52B");
+    t75_ev_chk(T75_BUF, 52u, 0x40000010u, 7u, "T75 表⑥ close ev");
+    t75_fid_chk(T75_BUF + 24u, 1u, "/d", "T75 表⑥ close ev");
+    t75_ck_ret(t75_read(c, fd, 200u), -T_EAGAIN, "T75 表⑥ 队列空");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 表⑥ 关 fd");
+}
+
+static void t75_ev_fid(t_ctx *c)
+{
+    int32 fd;
+    int32 ffd;
+    int32 dfd;
+
+    /* ① FID 组：open 0x20 + close 0x10 同 payload 合并成 0x30 */
+    t75_begin(c);
+    fd = t75_init(c, 0x202u, 0u);
+    t75_path(T75_P1, "/a");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x30u, T_AT_FDCWD, T75_P1), 0,
+               "T75 fid① ADD 0x30");
+    ffd = t75_open(c, T75_P1, 0u);
+    ck(ffd >= 3, "T75 fid① 开 /a");
+    t75_ck_ret(t75_close(c, ffd), 0, "T75 fid① 关 /a");
+    t75_ck_ret(t75_read(c, fd, 200u), 52, "T75 fid① 合并后 52B");
+    t75_ev_chk(T75_BUF, 52u, 0x30u, 7u, "T75 fid① ev");
+    t75_fid_chk(T75_BUF + 24u, 1u, "/a", "T75 fid① ev");
+    t75_ck_ret(t75_read(c, fd, 200u), -T_EAGAIN, "T75 fid① 队列空");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 fid① 关 fd");
+
+    /* ② DIR_FID-only 组发普通 FID */
+    t75_begin(c);
+    fd = t75_init(c, 0x402u, 0u);
+    t75_path(T75_P1, "/a");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x20u, T_AT_FDCWD, T75_P1), 0,
+               "T75 fid② ADD 0x20");
+    ffd = t75_open(c, T75_P1, 0u);
+    ck(ffd >= 3, "T75 fid② 开 /a");
+    t75_ck_ret(t75_close(c, ffd), 0, "T75 fid② 关 /a");
+    t75_ck_ret(t75_read(c, fd, 200u), 52, "T75 fid② DIR_FID-only 52B");
+    t75_ev_chk(T75_BUF, 52u, 0x20u, 7u, "T75 fid② ev");
+    t75_fid_chk(T75_BUF + 24u, 1u, "/a", "T75 fid② ev");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 fid② 关 fd");
+
+    /* ③ DIR_FID|NAME：文件发 DFID_NAME */
+    t75_begin(c);
+    fd = t75_init(c, 0xE02u, 0u);
+    t75_path(T75_P1, "/d/f");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x20u, T_AT_FDCWD, T75_P1), 0,
+               "T75 fid③ ADD /d/f");
+    ffd = t75_open(c, T75_P1, 0u);
+    ck(ffd >= 3, "T75 fid③ 开 /d/f");
+    t75_ck_ret(t75_close(c, ffd), 0, "T75 fid③ 关 /d/f");
+    t75_ck_ret(t75_read(c, fd, 200u), 56, "T75 fid③ DFID_NAME 56B");
+    t75_ev_chk(T75_BUF, 56u, 0x20u, 7u, "T75 fid③ ev");
+    t75_dfid_chk(T75_BUF + 24u, 2u, "/d", "f", "T75 fid③ ev");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 fid③ 关 fd");
+
+    /* ④ 目录自身 DFID "."：open/close 各一条 */
+    t75_begin(c);
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+    fd = t75_init(c, 0xC02u, 0u);
+    t75_path(T75_P1, "/d");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x40000030u, T_AT_FDCWD, T75_P1), 0,
+               "T75 fid④ ADD /d ONDIR|OPEN|CLOSE_NOWRITE");
+    dfd = t75_open(c, T75_P1, 0u);
+    ck(dfd >= 3, "T75 fid④ 开 /d");
+    t75_ck_ret(t75_read(c, fd, 200u), 56, "T75 fid④ open DFID 56B");
+    t75_ev_chk(T75_BUF, 56u, 0x40000020u, 7u, "T75 fid④ open ev");
+    t75_dfid_chk(T75_BUF + 24u, 2u, "/d", ".", "T75 fid④ open ev");
+    t75_ck_ret(t75_close(c, dfd), 0, "T75 fid④ 关 /d");
+    t75_ck_ret(t75_read(c, fd, 200u), 56, "T75 fid④ close DFID 56B");
+    t75_ev_chk(T75_BUF, 56u, 0x40000010u, 7u, "T75 fid④ close ev");
+    t75_dfid_chk(T75_BUF + 24u, 2u, "/d", ".", "T75 fid④ close ev");
+    t75_ck_ret(t75_read(c, fd, 200u), -T_EAGAIN, "T75 fid④ 队列空");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 fid④ 关 fd");
+
+    /* ⑤ 父目录 ON_CHILD|CREATE 收 mkdir 事件 */
+    t75_begin(c);
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+    fd = t75_init(c, 0xC02u, 0u);
+    t75_path(T75_P1, "/d");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x08000100u, T_AT_FDCWD, T75_P1), 0,
+               "T75 fid⑤ ADD ON_CHILD|CREATE");
+    t75_path(T75_P2, "/d/sub");
+    (void)call(c, T_NR_MKDIRAT, (unsigned long)T_AT_FDCWD, u_ptr(T75_P2),
+               0UL, 0UL);
+    ck_ret(c, 0, "T75 fid⑤ mkdirat /d/sub");
+    t75_ck_ret(t75_read(c, fd, 200u), 56, "T75 fid⑤ CREATE DFID 56B");
+    t75_ev_chk(T75_BUF, 56u, 0x100u, 7u, "T75 fid⑤ ev");
+    t75_dfid_chk(T75_BUF + 24u, 2u, "/d", "sub", "T75 fid⑤ ev");
+    t75_ck_ret(t75_read(c, fd, 200u), -T_EAGAIN, "T75 fid⑤ 队列空");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 fid⑤ 关 fd");
+
+    /* ⑥ TARGET_FID：DFID_NAME + 对象 FID 共 84B */
+    t75_begin(c);
+    fd = t75_init(c, 0x1E02u, 0u);
+    t75_path(T75_P1, "/d/f");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x20u, T_AT_FDCWD, T75_P1), 0,
+               "T75 fid⑥ ADD /d/f");
+    ffd = t75_open(c, T75_P1, 0u);
+    ck(ffd >= 3, "T75 fid⑥ 开 /d/f");
+    t75_ck_ret(t75_close(c, ffd), 0, "T75 fid⑥ 关 /d/f");
+    t75_ck_ret(t75_read(c, fd, 200u), 84, "T75 fid⑥ TARGET_FID 84B");
+    t75_ev_chk(T75_BUF, 84u, 0x20u, 7u, "T75 fid⑥ ev");
+    t75_dfid_chk(T75_BUF + 24u, 2u, "/d", "f", "T75 fid⑥ ev");
+    t75_fid_chk(T75_BUF + 56u, 1u, "/d/f", "T75 fid⑥ ev");
+    t75_ck_ret(t75_read(c, fd, 200u), -T_EAGAIN, "T75 fid⑥ 队列空");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 fid⑥ 关 fd");
+}
+
+static void t75_ev_src(t_ctx *c)
+{
+    int32 fd;
+    int32 ffd;
+    int32 rfd;
+    int32 mfd;
+
+    (void)rfd;
+
+    /* ① ACCESS：文件读到数据 */
+    t75_begin(c);
+    fd = t75_init(c, 0x202u, 0u);
+    t75_path(T75_P1, "/a");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x1u, T_AT_FDCWD, T75_P1), 0,
+               "T75 src① ADD ACCESS");
+    ffd = t75_open(c, T75_P1, 0u);
+    ck(ffd >= 3, "T75 src① 开 /a");
+    memcpy(g_file, "data", 4u);
+    g_file_len = 4u;
+    (void)call(c, T_NR_READ, (unsigned long)(uint32)ffd, u_ptr(T75_DAT), 4UL,
+               0UL);
+    ck_ret(c, 4, "T75 src① 读文件 4 字节");
+    t75_ck_ret(t75_read(c, fd, 200u), 52, "T75 src① ACCESS 52B");
+    t75_ev_chk(T75_BUF, 52u, 0x1u, 7u, "T75 src① ev");
+    t75_fid_chk(T75_BUF + 24u, 1u, "/a", "T75 src① ev");
+    (void)call(c, T_NR_READ, (unsigned long)(uint32)ffd, u_ptr(T75_DAT), 4UL,
+               0UL);
+    ck_ret(c, 0, "T75 src① 文件 EOF 回 0");
+    t75_ck_ret(t75_read(c, fd, 200u), -T_EAGAIN, "T75 src① EOF 不发 ACCESS");
+    t75_ck_ret(t75_close(c, ffd), 0, "T75 src① 关 /a");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 src① 关 fd");
+
+    /* ② unlink → DELETE_SELF + DROP mark */
+    t75_begin(c);
+    fd = t75_init(c, 0x202u, 0u);
+    t75_path(T75_P1, "/a");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x400u, T_AT_FDCWD, T75_P1), 0,
+               "T75 src② ADD DELETE_SELF");
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T75_P1),
+               0UL, 0UL);
+    ck_ret(c, 0, "T75 src② unlink /a");
+    t75_ck_ret(t75_read(c, fd, 200u), 52, "T75 src② DELETE_SELF 52B");
+    t75_ev_chk(T75_BUF, 52u, 0x400u, 7u, "T75 src② ev");
+    t75_fid_chk(T75_BUF + 24u, 1u, "/a", "T75 src② ev");
+    t75_ck_ret(t75_mark(c, fd, 2u, 0x20u, T_AT_FDCWD, T75_P1), -T_ENOENT,
+               "T75 src② DROP 后 mark 已清");
+    t75_ck_ret(t75_read(c, fd, 200u), -T_EAGAIN, "T75 src② 队列空");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 src② 关 fd");
+
+    /* ③ x86 unlinkat 无父 DELETE 事件（边界） */
+    t75_begin(c);
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+    fd = t75_init(c, 0x202u, 0u);
+    t75_path(T75_P1, "/d");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x08000200u, T_AT_FDCWD, T75_P1), 0,
+               "T75 src③ ADD 父 ON_CHILD|DELETE");
+    t75_path(T75_P2, "/d/f");
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T75_P2),
+               0UL, 0UL);
+    ck_ret(c, 0, "T75 src③ unlink /d/f");
+    t75_ck_ret(t75_read(c, fd, 200u), -T_EAGAIN,
+               "T75 src③ x86 unlinkat 不产生父 DELETE 事件");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 src③ 关 fd");
+
+    /* ④ rmdir 目录自身 ONDIR|DELETE_SELF */
+    t75_begin(c);
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+    fd = t75_init(c, 0x202u, 0u);
+    t75_path(T75_P1, "/dd");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x40000400u, T_AT_FDCWD, T75_P1), 0,
+               "T75 src④ ADD /dd ONDIR|DELETE_SELF");
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T75_P1),
+               (unsigned long)T_AT_REMOVEDIR, 0UL);
+    ck_ret(c, 0, "T75 src④ rmdir /dd");
+    t75_ck_ret(t75_read(c, fd, 200u), 52, "T75 src④ DELETE_SELF 52B");
+    t75_ev_chk(T75_BUF, 52u, 0x40000400u, 7u, "T75 src④ ev");
+    t75_fid_chk(T75_BUF + 24u, 1u, "/dd", "T75 src④ ev");
+    t75_ck_ret(t75_mark(c, fd, 2u, 0x20u, T_AT_FDCWD, T75_P1), -T_ENOENT,
+               "T75 src④ DROP 后 mark 已清");
+    t75_ck_ret(t75_read(c, fd, 200u), -T_EAGAIN, "T75 src④ 队列空");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 src④ 关 fd");
+
+    /* ⑤ truncate：MODIFY|ATTRIB；VFS 失败不发事件 */
+    t75_begin(c);
+    fd = t75_init(c, 0x202u, 0u);
+    t75_path(T75_P1, "/a");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x6u, T_AT_FDCWD, T75_P1), 0,
+               "T75 src⑤ ADD MODIFY|ATTRIB");
+    (void)call(c, T_NR_TRUNCATE, u_ptr(T75_P1), 123UL, 0UL, 0UL);
+    ck_ret(c, 0, "T75 src⑤ truncate /a");
+    ck(g_vfs_trunc_len == 123u && g_vfs_last == 't',
+       "T75 src⑤ VFS 收到 truncate 长度 123");
+    t75_ck_ret(t75_read(c, fd, 200u), 52, "T75 src⑤ MODIFY|ATTRIB 52B");
+    t75_ev_chk(T75_BUF, 52u, 0x6u, 7u, "T75 src⑤ ev");
+    t75_fid_chk(T75_BUF + 24u, 1u, "/a", "T75 src⑤ ev");
+    g_vfs_rc = -1;
+    (void)call(c, T_NR_TRUNCATE, u_ptr(T75_P1), 5UL, 0UL, 0UL);
+    ck(t75_r(c) < 0, "T75 src⑤ VFS 失败 truncate 回负");
+    t75_ck_ret(t75_read(c, fd, 200u), -T_EAGAIN,
+               "T75 src⑤ truncate 失败不发事件");
+    g_vfs_rc = 0;
+    t75_ck_ret(t75_close(c, fd), 0, "T75 src⑤ 关 fd");
+
+    /* ⑥ ftruncate（仅 FILEMAP 档 O_RDWR 打开后真的能改长度） */
+    t75_begin(c);
+    fd = t75_init(c, 0x202u, 0u);
+    t75_path(T75_P1, "/a");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x6u, T_AT_FDCWD, T75_P1), 0,
+               "T75 src⑥ ADD MODIFY|ATTRIB");
+#if ARKRTOS_USE_PAGING_FILEMAP == 1
+    ffd = t75_open(c, T75_P1, T_O_RDWR);
+    ck(ffd >= 3, "T75 src⑥ O_RDWR 开 /a");
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)(uint32)ffd, 7UL, 0UL, 0UL);
+    ck_ret(c, 0, "T75 src⑥ ftruncate /a 7");
+    ck(g_vfs_trunc_len == 7u, "T75 src⑥ VFS 收到 ftruncate 长度 7");
+    t75_ck_ret(t75_read(c, fd, 200u), 52, "T75 src⑥ ftruncate 事件 52B");
+    t75_ev_chk(T75_BUF, 52u, 0x6u, 7u, "T75 src⑥ ev");
+    rfd = t75_open(c, T75_P1, 0u);
+    ck(rfd >= 3, "T75 src⑥ O_RDONLY 开 /a");
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)(uint32)rfd, 3UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T75 src⑥ 只读 fd ftruncate -EINVAL");
+    t75_ck_ret(t75_read(c, fd, 200u), -T_EAGAIN,
+               "T75 src⑥ 只读 fd ftruncate 不发事件");
+    t75_ck_ret(t75_close(c, rfd), 0, "T75 src⑥ 关只读 fd");
+    t75_ck_ret(t75_close(c, ffd), 0, "T75 src⑥ 关读写 fd");
+#endif
+    t75_ck_ret(t75_close(c, fd), 0, "T75 src⑥ 关 fd");
+
+    /* ⑦ 元数据三件套：ATTRIB */
+    t75_begin(c);
+    fd = t75_init(c, 0x202u, 0u);
+    t75_path(T75_P1, "/a");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x4u, T_AT_FDCWD, T75_P1), 0,
+               "T75 src⑦ ADD ATTRIB");
+    (void)call(c, T_NR_FCHMODAT, (unsigned long)T_AT_FDCWD, u_ptr(T75_P1),
+               0644UL, 0UL);
+    ck_ret(c, 0, "T75 src⑦ fchmodat");
+    t75_ck_ret(t75_read(c, fd, 200u), 52, "T75 src⑦ chmod ATTRIB 52B");
+    t75_ev_chk(T75_BUF, 52u, 0x4u, 7u, "T75 src⑦ chmod ev");
+    (void)call5(c, T_NR_FCHOWNAT, (unsigned long)T_AT_FDCWD, u_ptr(T75_P1),
+                1UL, 2UL, 0UL);
+    ck_ret(c, 0, "T75 src⑦ fchownat");
+    t75_ck_ret(t75_read(c, fd, 200u), 52, "T75 src⑦ chown ATTRIB 52B");
+    t75_ev_chk(T75_BUF, 52u, 0x4u, 7u, "T75 src⑦ chown ev");
+    (void)call(c, T_NR_UTIMENSAT, (unsigned long)T_AT_FDCWD, u_ptr(T75_P1),
+               0UL, 0UL);
+    ck_ret(c, 0, "T75 src⑦ utimensat NULL times");
+    t75_ck_ret(t75_read(c, fd, 200u), 52, "T75 src⑦ utimensat ATTRIB 52B");
+    t75_ev_chk(T75_BUF, 52u, 0x4u, 7u, "T75 src⑦ utimensat ev");
+    g_meta_rc = -1;
+    (void)call(c, T_NR_FCHMODAT, (unsigned long)T_AT_FDCWD, u_ptr(T75_P1),
+               0644UL, 0UL);
+    ck(t75_r(c) < 0, "T75 src⑦ 元数据失败回负");
+    t75_ck_ret(t75_read(c, fd, 200u), -T_EAGAIN,
+               "T75 src⑦ 元数据失败不发事件");
+    g_meta_rc = 0;
+    t75_ck_ret(t75_close(c, fd), 0, "T75 src⑦ 关 fd");
+
+    /* ⑧ memfd：合成路径 /memfd:<name> 的 MODIFY */
+    t75_begin(c);
+    g_stat_rc = -1;
+    fd = t75_init(c, 0x202u, 0u);
+    t75_path(T75_P1, "/memfd:t75m");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x2u, T_AT_FDCWD, T75_P1), 0,
+               "T75 src⑧ ADD /memfd:t75m MODIFY");
+    t75_path(T75_P2, "t75m");
+    (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T75_P2), 0UL, 0UL, 0UL);
+    ck(c->ret_written != 0 && (int32)c->ret >= 3, "T75 src⑧ memfd_create");
+    mfd = (int32)c->ret;
+    g_user[T75_DAT] = (uint8)'x';
+    (void)call(c, T_NR_WRITE, (unsigned long)(uint32)mfd, u_ptr(T75_DAT), 1UL,
+               0UL);
+    ck_ret(c, 1, "T75 src⑧ memfd 写 1 字节");
+    t75_ck_ret(t75_read(c, fd, 200u), 52, "T75 src⑧ memfd MODIFY 52B");
+    t75_ev_chk(T75_BUF, 52u, 0x2u, 7u, "T75 src⑧ ev");
+    t75_fid_chk(T75_BUF + 24u, 1u, "/memfd:t75m", "T75 src⑧ ev");
+    t75_ck_ret(t75_read(c, fd, 200u), -T_EAGAIN, "T75 src⑧ 队列空");
+    t75_ck_ret(t75_close(c, mfd), 0, "T75 src⑧ 关 memfd");
+    g_stat_rc = 0;
+    t75_ck_ret(t75_close(c, fd), 0, "T75 src⑧ 关 fd");
+}
+
+static void t75_rename(t_ctx *c)
+{
+    int32 fd;
+
+    /* ① DFID 组 + ALL：RENAME 88B + MOVED_FROM 56B + MOVED_TO 56B */
+    t75_begin(c);
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+    fd = t75_init(c, 0xE02u, 0u);
+    t75_path(T75_P1, "/d");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x180000C0u, T_AT_FDCWD, T75_P1), 0,
+               "T75 ren① ADD /d RENAME|FROM|TO");
+    t75_path(T75_P1, "/d/f");
+    t75_path(T75_P2, "/d/g");
+    (void)call(c, T_NR_RENAMEAT, (unsigned long)T_AT_FDCWD, u_ptr(T75_P1),
+               (unsigned long)T_AT_FDCWD, u_ptr(T75_P2));
+    ck_ret(c, 0, "T75 ren① renameat /d/f -> /d/g");
+    t75_ck_ret(t75_read(c, fd, 200u), 200, "T75 ren① 三条共 200B");
+    t75_ev_chk(T75_BUF + 0u, 88u, 0x10000000u, 7u, "T75 ren① rename");
+    t75_dfid_chk(T75_BUF + 24u, 10u, "/d", "f", "T75 ren① rename.old");
+    t75_dfid_chk(T75_BUF + 56u, 12u, "/d", "g", "T75 ren① rename.new");
+    t75_ev_chk(T75_BUF + 88u, 56u, 0x40u, 7u, "T75 ren① from");
+    t75_dfid_chk(T75_BUF + 112u, 2u, "/d", "f", "T75 ren① from");
+    t75_ev_chk(T75_BUF + 144u, 56u, 0x80u, 7u, "T75 ren① to");
+    t75_dfid_chk(T75_BUF + 168u, 2u, "/d", "g", "T75 ren① to");
+    t75_ck_ret(t75_read(c, fd, 200u), -T_EAGAIN, "T75 ren① 队列空");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 ren① 关 fd");
+
+    /* ② 不给 RENAME 位：只有 FROM/TO 两条 */
+    t75_begin(c);
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+    fd = t75_init(c, 0xE02u, 0u);
+    t75_path(T75_P1, "/d");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x080000C0u, T_AT_FDCWD, T75_P1), 0,
+               "T75 ren② ADD /d FROM|TO");
+    t75_path(T75_P1, "/d/f");
+    t75_path(T75_P2, "/d/g");
+    (void)call(c, T_NR_RENAMEAT, (unsigned long)T_AT_FDCWD, u_ptr(T75_P1),
+               (unsigned long)T_AT_FDCWD, u_ptr(T75_P2));
+    ck_ret(c, 0, "T75 ren② renameat");
+    t75_ck_ret(t75_read(c, fd, 200u), 112, "T75 ren② 两条共 112B");
+    t75_ev_chk(T75_BUF + 0u, 56u, 0x40u, 7u, "T75 ren② from");
+    t75_dfid_chk(T75_BUF + 24u, 2u, "/d", "f", "T75 ren② from");
+    t75_ev_chk(T75_BUF + 56u, 56u, 0x80u, 7u, "T75 ren② to");
+    t75_dfid_chk(T75_BUF + 80u, 2u, "/d", "g", "T75 ren② to");
+    t75_ck_ret(t75_read(c, fd, 200u), -T_EAGAIN, "T75 ren② 队列空");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 ren② 关 fd");
+
+    /* ③ MOVE_SELF：rename 后 mark 路径迁移到 /b */
+    t75_begin(c);
+    fd = t75_init(c, 0x202u, 0u);
+    t75_path(T75_P1, "/a");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x800u, T_AT_FDCWD, T75_P1), 0,
+               "T75 ren③ ADD /a MOVE_SELF");
+    t75_path(T75_P2, "/b");
+    (void)call(c, T_NR_RENAMEAT, (unsigned long)T_AT_FDCWD, u_ptr(T75_P1),
+               (unsigned long)T_AT_FDCWD, u_ptr(T75_P2));
+    ck_ret(c, 0, "T75 ren③ renameat /a -> /b");
+    t75_ck_ret(t75_read(c, fd, 200u), 52, "T75 ren③ MOVE_SELF 52B");
+    t75_ev_chk(T75_BUF, 52u, 0x800u, 7u, "T75 ren③ ev");
+    t75_fid_chk(T75_BUF + 24u, 1u, "/a", "T75 ren③ ev");
+    t75_ck_ret(t75_mark(c, fd, 2u, 0x20u, T_AT_FDCWD, T75_P1), -T_ENOENT,
+               "T75 ren③ 旧路径 REMOVE -ENOENT");
+    t75_ck_ret(t75_mark(c, fd, 2u, 0x20u, T_AT_FDCWD, T75_P2), 0,
+               "T75 ren③ 新路径 REMOVE -> 0");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 ren③ 关 fd");
+}
+
+static void t75_merge(t_ctx *c)
+{
+    int32  fd;
+    int32  fa;
+    int32  fb;
+    uint32 i;
+    char   mbuf[32];
+
+    /* ① 0x30 合并 open+close 成一条 0x30 */
+    t75_begin(c);
+    fd = t75_init(c, 0x202u, 0u);
+    t75_path(T75_P1, "/a");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x30u, T_AT_FDCWD, T75_P1), 0,
+               "T75 merge① ADD 0x30");
+    fa = t75_open(c, T75_P1, 0u);
+    ck(fa >= 3, "T75 merge① 开 /a");
+    t75_ck_ret(t75_close(c, fa), 0, "T75 merge① 关 /a");
+    t75_ck_ret(t75_read(c, fd, 200u), 52, "T75 merge① 合并后 52B");
+    t75_ev_chk(T75_BUF, 52u, 0x30u, 7u, "T75 merge① ev");
+    t75_fid_chk(T75_BUF + 24u, 1u, "/a", "T75 merge① ev");
+    t75_ck_ret(t75_read(c, fd, 200u), -T_EAGAIN, "T75 merge① 队列空");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 merge① 关 fd");
+
+    /* ② 只监视 OPEN：两次 open 同对象合并仍 1 条 */
+    t75_begin(c);
+    fd = t75_init(c, 0x202u, 0u);
+    t75_path(T75_P1, "/a");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x20u, T_AT_FDCWD, T75_P1), 0,
+               "T75 merge② ADD 0x20");
+    fa = t75_open(c, T75_P1, 0u);
+    fb = t75_open(c, T75_P1, 0u);
+    ck(fa >= 3 && fb >= 3, "T75 merge② 开两次 /a");
+    t75_ck_ret(t75_close(c, fa), 0, "T75 merge② 关 fa");
+    t75_ck_ret(t75_close(c, fb), 0, "T75 merge② 关 fb");
+    t75_ck_ret(t75_read(c, fd, 200u), 52, "T75 merge② 同对象合并 52B");
+    t75_ev_chk(T75_BUF, 52u, 0x20u, 7u, "T75 merge② ev");
+    t75_fid_chk(T75_BUF + 24u, 1u, "/a", "T75 merge② ev");
+    t75_ck_ret(t75_read(c, fd, 200u), -T_EAGAIN, "T75 merge② 队列空");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 merge② 关 fd");
+
+    /* ③ 不同对象不合并（两条 52B） */
+    t75_begin(c);
+    fd = t75_init(c, 0x202u, 0u);
+    t75_path(T75_P1, "/a");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x20u, T_AT_FDCWD, T75_P1), 0,
+               "T75 merge③ ADD /a");
+    t75_path(T75_P2, "/b");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x20u, T_AT_FDCWD, T75_P2), 0,
+               "T75 merge③ ADD /b");
+    fa = t75_open(c, T75_P1, 0u);
+    fb = t75_open(c, T75_P2, 0u);
+    ck(fa >= 3 && fb >= 3, "T75 merge③ 开 /a /b");
+    t75_ck_ret(t75_close(c, fa), 0, "T75 merge③ 关 fa");
+    t75_ck_ret(t75_close(c, fb), 0, "T75 merge③ 关 fb");
+    t75_ck_ret(t75_read(c, fd, 200u), 104, "T75 merge③ 两条共 104B");
+    t75_ev_chk(T75_BUF + 0u, 52u, 0x20u, 7u, "T75 merge③ ev0");
+    t75_fid_chk(T75_BUF + 24u, 1u, "/a", "T75 merge③ ev0");
+    t75_ev_chk(T75_BUF + 52u, 52u, 0x20u, 7u, "T75 merge③ ev1");
+    t75_fid_chk(T75_BUF + 76u, 1u, "/b", "T75 merge③ ev1");
+    t75_ck_ret(t75_read(c, fd, 200u), -T_EAGAIN, "T75 merge③ 队列空");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 merge③ 关 fd");
+
+    /* ④ 8 槽满 → overflow，8 条读完后合成 24B 溢出事件 */
+    t75_begin(c);
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+    fd = t75_init(c, 0xC02u, 0u);
+    t75_path(T75_P1, "/d");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x08000100u, T_AT_FDCWD, T75_P1), 0,
+               "T75 merge④ ADD ON_CHILD|CREATE");
+    for(i = 1u; i <= 9u; i++)
+    {
+        (void)snprintf(mbuf, sizeof(mbuf), "/d/c%u", (unsigned)i);
+        t75_path(T75_P2, mbuf);
+        (void)call(c, T_NR_MKDIRAT, (unsigned long)T_AT_FDCWD,
+                   u_ptr(T75_P2), 0UL, 0UL);
+        ck_ret(c, 0, "T75 merge④ mkdirat /d/cN");
+    }
+    t75_ck_ret(t75_read(c, fd, 2000u), 448, "T75 merge④ 8 条共 448B");
+    for(i = 0u; i < 8u; i++)
+    {
+        (void)snprintf(mbuf, sizeof(mbuf), "c%u", (unsigned)(i + 1u));
+        t75_ev_chk(T75_BUF + (i * 56u), 56u, 0x100u, 7u, "T75 merge④ ev");
+        t75_dfid_chk(T75_BUF + (i * 56u) + 24u, 2u, "/d", mbuf,
+                     "T75 merge④ ev");
+    }
+    t75_ck_ret(t75_read(c, fd, 64u), 24, "T75 merge④ 溢出事件 24B");
+    t75_ev_chk(T75_BUF, 24u, 0x4000u, 0u, "T75 merge④ overflow");
+    t75_ck_ret(t75_read(c, fd, 64u), -T_EAGAIN, "T75 merge④ 溢出已清");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 merge④ 关 fd");
+}
+
+static void t75_read_cases(t_ctx *c)
+{
+    int32  fd;
+    int32  fa;
+    int32  fb;
+    uint32 i;
+    char   mbuf[32];
+
+    /* ① want 装不下首条：不消费 + EINVAL */
+    t75_begin(c);
+    fd = t75_init(c, 0x202u, 0u);
+    t75_path(T75_P1, "/a");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x20u, T_AT_FDCWD, T75_P1), 0,
+               "T75 read① ADD /a");
+    fa = t75_open(c, T75_P1, 0u);
+    ck(fa >= 3, "T75 read① 开 /a");
+    t75_ck_ret(t75_close(c, fa), 0, "T75 read① 关 /a");
+    t75_ck_ret(t75_read(c, fd, 0u),   -T_EINVAL, "T75 read① want=0 -EINVAL");
+    t75_ck_ret(t75_read(c, fd, 4u),   -T_EINVAL, "T75 read① want=4 -EINVAL");
+    t75_ck_ret(t75_read(c, fd, 10u),  -T_EINVAL, "T75 read① want=10 -EINVAL");
+    t75_ck_ret(t75_read(c, fd, 30u),  -T_EINVAL, "T75 read① want=30 -EINVAL");
+    t75_ck_ret(t75_read(c, fd, 51u),  -T_EINVAL, "T75 read① want=51 -EINVAL");
+    t75_ck_ret(t75_read(c, fd, 200u), 52, "T75 read① 装得下后读到 52B");
+    t75_ev_chk(T75_BUF, 52u, 0x20u, 7u, "T75 read① ev");
+    t75_fid_chk(T75_BUF + 24u, 1u, "/a", "T75 read① ev");
+    t75_ck_ret(t75_read(c, fd, 200u), -T_EAGAIN, "T75 read① 队列空");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 read① 关 fd");
+
+    /* ② ua=NULL：空队列/有事件都 EFAULT，事件不丢 */
+    t75_begin(c);
+    fd = t75_init(c, 0x202u, 0u);
+    t75_ck_ret(t75_read_null(c, fd, 100u), -T_EFAULT,
+               "T75 read② 空队列 ua=NULL -EFAULT");
+    t75_path(T75_P1, "/a");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x20u, T_AT_FDCWD, T75_P1), 0,
+               "T75 read② ADD /a");
+    fa = t75_open(c, T75_P1, 0u);
+    ck(fa >= 3, "T75 read② 开 /a");
+    t75_ck_ret(t75_read_null(c, fd, 100u), -T_EFAULT,
+               "T75 read② 有事件 ua=NULL -EFAULT");
+    t75_ck_ret(t75_read(c, fd, 200u), 52, "T75 read② 事件仍在 52B");
+    t75_ev_chk(T75_BUF, 52u, 0x20u, 7u, "T75 read② ev");
+    t75_fid_chk(T75_BUF + 24u, 1u, "/a", "T75 read② ev");
+    t75_ck_ret(t75_close(c, fa), 0, "T75 read② 关 /a");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 read② 关 fd");
+
+    /* ③ copy_to_user 失败：首条 EFAULT 不消费 */
+    t75_begin(c);
+    fd = t75_init(c, 0x202u, 0u);
+    t75_path(T75_P1, "/a");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x20u, T_AT_FDCWD, T75_P1), 0,
+               "T75 read③ ADD /a");
+    fa = t75_open(c, T75_P1, 0u);
+    ck(fa >= 3, "T75 read③ 开 /a");
+    g_to_budget = 0;
+    t75_ck_ret(t75_read(c, fd, 200u), -T_EFAULT,
+               "T75 read③ copy_to_user 失败 -EFAULT");
+    g_to_budget = -1;
+    t75_ck_ret(t75_read(c, fd, 200u), 52, "T75 read③ 事件未消费 52B");
+    t75_ev_chk(T75_BUF, 52u, 0x20u, 7u, "T75 read③ ev");
+    t75_fid_chk(T75_BUF + 24u, 1u, "/a", "T75 read③ ev");
+    t75_ck_ret(t75_close(c, fa), 0, "T75 read③ 关 /a");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 read③ 关 fd");
+
+    /* ④ 两条事件只装得下第一条：短读后下一条还在 */
+    t75_begin(c);
+    fd = t75_init(c, 0x202u, 0u);
+    t75_path(T75_P1, "/a");
+    fb = 0;
+    (void)fb;
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x20u, T_AT_FDCWD, T75_P1), 0,
+               "T75 read④ ADD /a");
+    t75_path(T75_P3, "/b");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x20u, T_AT_FDCWD, T75_P3), 0,
+               "T75 read④ ADD /b");
+    fa = t75_open(c, T75_P1, 0u);
+    fb = t75_open(c, T75_P3, 0u);
+    ck(fa >= 3 && fb >= 3, "T75 read④ 开 /a /b");
+    t75_ck_ret(t75_close(c, fa), 0, "T75 read④ 关 fa");
+    t75_ck_ret(t75_close(c, fb), 0, "T75 read④ 关 fb");
+    t75_ck_ret(t75_read(c, fd, 60u), 52, "T75 read④ 只装下第一条 52B");
+    t75_ev_chk(T75_BUF, 52u, 0x20u, 7u, "T75 read④ ev0");
+    t75_fid_chk(T75_BUF + 24u, 1u, "/a", "T75 read④ ev0");
+    t75_ck_ret(t75_read(c, fd, 200u), 52, "T75 read④ 第二条 52B");
+    t75_ev_chk(T75_BUF, 52u, 0x20u, 7u, "T75 read④ ev1");
+    t75_fid_chk(T75_BUF + 24u, 1u, "/b", "T75 read④ ev1");
+    t75_ck_ret(t75_read(c, fd, 200u), -T_EAGAIN, "T75 read④ 队列空");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 read④ 关 fd");
+
+    /* ⑤ 溢出读序：want<24 EINVAL；copy 失败 EFAULT 不清；成功后清 */
+    t75_begin(c);
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+    fd = t75_init(c, 0xC02u, 0u);
+    t75_path(T75_P1, "/d");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x08000100u, T_AT_FDCWD, T75_P1), 0,
+               "T75 read⑤ ADD ON_CHILD|CREATE");
+    for(i = 1u; i <= 9u; i++)
+    {
+        (void)snprintf(mbuf, sizeof(mbuf), "/d/c%u", (unsigned)i);
+        t75_path(T75_P2, mbuf);
+        (void)call(c, T_NR_MKDIRAT, (unsigned long)T_AT_FDCWD,
+                   u_ptr(T75_P2), 0UL, 0UL);
+        ck_ret(c, 0, "T75 read⑤ mkdirat /d/cN");
+    }
+    t75_ck_ret(t75_read(c, fd, 2000u), 448, "T75 read⑤ 排空 8 条 448B");
+    for(i = 0u; i < 8u; i++)
+    {
+        t75_ev_chk(T75_BUF + (i * 56u), 56u, 0x100u, 7u, "T75 read⑤ ev");
+    }
+    t75_ck_ret(t75_read(c, fd, 10u), -T_EINVAL,
+               "T75 read⑤ want=10 读溢出 -EINVAL");
+    g_to_budget = 0;
+    t75_ck_ret(t75_read(c, fd, 64u), -T_EFAULT,
+               "T75 read⑤ 溢出 copy 失败 -EFAULT");
+    g_to_budget = -1;
+    t75_ck_ret(t75_read(c, fd, 64u), 24, "T75 read⑤ 溢出事件 24B");
+    t75_ev_chk(T75_BUF, 24u, 0x4000u, 0u, "T75 read⑤ overflow");
+    t75_ck_ret(t75_read(c, fd, 64u), -T_EAGAIN, "T75 read⑤ 溢出已清");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 read⑤ 关 fd");
+
+    /* ⑥ 阻塞路径：待投递信号 EINTR；无信号 EAGAIN；有重放端口时 RETRY */
+    t75_begin(c);
+    fd = t75_init(c, 0x200u, 0u);
+    ck(fd >= 3, "T75 read⑥ 建阻塞组 fd");
+    ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0,
+       "T75 read⑥ 装 SIGUSR1 处理函数");
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    ck_ret(c, 0, "T75 read⑥ 投递 SIGUSR1");
+    g_block_calls = 0;
+    t75_ck_ret(t75_read(c, fd, 200u), -T_EINTR,
+               "T75 read⑥ 阻塞读遇信号回 -EINTR");
+    ck_u((unsigned long)g_block_calls, 0u, "T75 read⑥ 有信号不睡");
+    ck(sig_install_act(c, 10u, 1UL, 0UL, 0UL) == 0,
+       "T75 read⑥ 把 SIGUSR1 改成 SIG_IGN");
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    g_block_calls = 0;
+    t75_ck_ret(t75_read(c, fd, 200u), -T_EAGAIN,
+               "T75 read⑥ 无重放端口阻塞读 -EAGAIN");
+#if (ARKRTOS_USE_LINUX_FUTEX == 1) || (ARKRTOS_USE_LINUX_SELECT == 1) || \
+    (ARKRTOS_USE_LINUX_SOCKET == 1)
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    (void)t75_read(c, fd, 200u);
+    ck(c->ret_written == 0, "T75 read⑥ 有重放端口回 RETRY(不写 ret)");
+    ck_u((unsigned long)g_block_calls, 1u, "T75 read⑥ 阻塞睡一个时间片");
+    g_restart_rc = -1;
+#endif
+    t75_ck_ret(t75_close(c, fd), 0, "T75 read⑥ 关 fd");
+}
+
+static void t75_poll(t_ctx *c)
+{
+    int32                fd;
+    int32                ffd;
+    unsigned long long   ctx;
+    unsigned long long   ev_data;
+    unsigned long long   ev_res;
+
+    t75_begin(c);
+    fd = t75_init(c, 0x202u, 0u);
+    t75_path(T75_P1, "/a");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x20u, T_AT_FDCWD, T75_P1), 0,
+               "T75 poll ADD /a");
+
+    /* AIO POLL：无事件不完成，open 后有事件升 POLLIN；POLLOUT 永不就绪 */
+    u_put64(T9_CTX_OFF, 0ull);
+    (void)call(c, T_NR_IO_SETUP, 4UL, u_ptr(T9_CTX_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T75 poll io_setup 4");
+    ctx = u_get64(T9_CTX_OFF);
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_POLL, (uint32)fd, 1UL, 0ull, 0, 0xA5ull, 0u,
+            0u);
+    t75_ck_ret(t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1,
+               "T75 poll AIO POLLIN 提交");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 0UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    ck_ret(c, 0, "T75 poll AIO 空队列不完成");
+    ffd = t75_open(c, T75_P1, 0u);
+    ck(ffd >= 3, "T75 poll 开 /a");
+    t75_ck_ret(t75_close(c, ffd), 0, "T75 poll 关 /a");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 0UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    ck_ret(c, 1, "T75 poll AIO POLLIN 就绪完成 1 条");
+    ev_data = u_get64(T9_EV_OFF);
+    ev_res  = u_get64(T9_EV_OFF + 16u);
+    t75_ck64("T75 poll", "aio.data", ev_data, 0xA5ull);
+    t75_ck64("T75 poll", "aio.res", ev_res, 1ull);
+    t75_ck_ret(t75_read(c, fd, 200u), 52, "T75 poll 排空事件 52B");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_POLL, (uint32)fd, 4UL, 0ull, 0, 0xA6ull, 0u,
+            0u);
+    t75_ck_ret(t9_submit(c, ctx, T9_IOCB_OFF, 1u), 1,
+               "T75 poll AIO POLLOUT 提交");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 0UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    ck_ret(c, 0, "T75 poll fanotify 无 POLLOUT 不完成");
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    {
+        int32 ep;
+
+        (void)call(c, T_NR_EPOLL_CREATE1, 0UL, 0UL, 0UL, 0UL);
+        ck(c->ret_written != 0 && (int32)c->ret >= 3, "T75 poll epoll_create1");
+        ep = (int32)c->ret;
+        u_put32(T75_EPIN, T_EPOLLIN);
+        u_put64(T75_EPIN + 4u, 0x55AA1234ull);
+        (void)call(c, T_NR_EPOLL_CTL, (unsigned long)(uint32)ep,
+                   (unsigned long)T_EPOLL_CTL_ADD, (unsigned long)(uint32)fd,
+                   u_ptr(T75_EPIN));
+        ck_ret(c, 0, "T75 poll epoll_ctl ADD fan fd");
+        (void)call(c, T_NR_EPOLL_PWAIT, (unsigned long)(uint32)ep,
+                   u_ptr(T75_EPOUT), 4UL, 0UL);
+        ck_ret(c, 0, "T75 poll epoll_pwait 超时 0 无事件 -> 0");
+        ffd = t75_open(c, T75_P1, 0u);
+        ck(ffd >= 3, "T75 poll 再开 /a(epoll)");
+        t75_ck_ret(t75_close(c, ffd), 0, "T75 poll 再关 /a(epoll)");
+        (void)call(c, T_NR_EPOLL_PWAIT, (unsigned long)(uint32)ep,
+                   u_ptr(T75_EPOUT), 4UL, 0UL);
+        ck_ret(c, 1, "T75 poll epoll_pwait 就绪 -> 1");
+        ck_u((unsigned long)u_get32(T75_EPOUT), T_EPOLLIN,
+             "T75 poll epoll events = EPOLLIN");
+        t75_ck64("T75 poll", "ep.data", u_get64(T75_EPOUT + 4u),
+                 0x55AA1234ull);
+        t75_ck_ret(t75_read(c, fd, 200u), 52, "T75 poll 排空(epoll) 52B");
+
+        u_put32(T75_POLL, (uint32)fd);
+        u_put32(T75_POLL + 4u, T_POLLIN);
+        memset(&g_user[T75_TS], 0, 16u);
+        (void)call5(c, T_NR_PPOLL, u_ptr(T75_POLL), 1UL, u_ptr(T75_TS), 0UL,
+                    0UL);
+        ck_ret(c, 0, "T75 poll ppoll 超时 0 无事件 -> 0");
+        ffd = t75_open(c, T75_P1, 0u);
+        ck(ffd >= 3, "T75 poll 再开 /a(ppoll)");
+        t75_ck_ret(t75_close(c, ffd), 0, "T75 poll 再关 /a(ppoll)");
+        u_put32(T75_POLL + 4u, T_POLLIN);
+        memset(&g_user[T75_TS], 0, 16u);
+        (void)call5(c, T_NR_PPOLL, u_ptr(T75_POLL), 1UL, u_ptr(T75_TS), 0UL,
+                    0UL);
+        ck_ret(c, 1, "T75 poll ppoll 就绪 -> 1");
+        ck_u((unsigned long)(u_get32(T75_POLL + 4u) >> 16), T_POLLIN,
+             "T75 poll ppoll revents = POLLIN");
+        t75_ck_ret(t75_read(c, fd, 200u), 52, "T75 poll 排空(ppoll) 52B");
+        (void)call(c, T_NR_CLOSE, (unsigned long)(uint32)ep, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T75 poll 关 epoll fd");
+    }
+#endif
+    t75_ck_ret(t75_close(c, fd), 0, "T75 poll 关组 fd");
+}
+
+static void t75_extra(t_ctx *c)
+{
+    int32  fd;
+    int32  dfd;
+    int32  ffd;
+    int32  i;
+    uint32 off;
+    struct t_iov v;
+
+    /* ① dup 共享组引用计数（lx_obj_inc FANOTIFY） */
+    t75_begin(c);
+    fd = t75_init(c, 0x202u, 0u);
+    ck(fd >= 3, "T75 extra 建组 fd");
+    (void)call(c, T_NR_DUP, (unsigned long)(uint32)fd, 0UL, 0UL, 0UL);
+    ck(c->ret_written != 0 && (int32)c->ret >= 3 && (int32)c->ret != fd,
+       "T75 extra dup 组 fd");
+    dfd = (int32)c->ret;
+    t75_ck_ret(t75_close(c, dfd), 0, "T75 extra 关 dup fd");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 extra 关原 fd");
+
+    /* ② hook_parent 未命中分支：非目录 / 路径不符 / 无 ON_CHILD / mask 不命中 */
+    t75_begin(c);
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    fd = t75_init(c, 0x202u, 0u);
+    t75_path(T75_P1, "/file");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x08000100u, T_AT_FDCWD, T75_P1), 0,
+               "T75 extra 文件 mark ON_CHILD|CREATE");
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+    t75_path(T75_P1, "/other");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x08000100u, T_AT_FDCWD, T75_P1), 0,
+               "T75 extra 目录 mark /other");
+    t75_path(T75_P1, "/d");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x20u, T_AT_FDCWD, T75_P1), 0,
+               "T75 extra /d 无 ON_CHILD");
+    t75_path(T75_P1, "/e");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x08000020u, T_AT_FDCWD, T75_P1), 0,
+               "T75 extra /e ON_CHILD|OPEN");
+    t75_path(T75_P2, "/d/sub");
+    (void)call(c, T_NR_MKDIRAT, (unsigned long)T_AT_FDCWD, u_ptr(T75_P2),
+               0UL, 0UL);
+    ck_ret(c, 0, "T75 extra mkdir /d/sub");
+    t75_path(T75_P2, "/e/x");
+    (void)call(c, T_NR_MKDIRAT, (unsigned long)T_AT_FDCWD, u_ptr(T75_P2),
+               0UL, 0UL);
+    ck_ret(c, 0, "T75 extra mkdir /e/x");
+    t75_ck_ret(t75_read(c, fd, 200u), -T_EAGAIN,
+               "T75 extra parent 未命中不产事件");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 extra parent 关 fd");
+
+    /* ③ DFID 组 rename 未命中分支 */
+    t75_begin(c);
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    fd = t75_init(c, 0xE02u, 0u);
+    t75_path(T75_P1, "/src/f");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x180000C0u, T_AT_FDCWD, T75_P1), 0,
+               "T75 extra file mark /src/f");
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+    t75_path(T75_P1, "/other");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x180000C0u, T_AT_FDCWD, T75_P1), 0,
+               "T75 extra dir mark /other");
+    t75_path(T75_P1, "/src");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x100u, T_AT_FDCWD, T75_P1), 0,
+               "T75 extra dir mark /src CREATE");
+    t75_path(T75_P1, "/dst");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x80u, T_AT_FDCWD, T75_P1), 0,
+               "T75 extra dir mark /dst MOVED_TO");
+    t75_path(T75_P1, "/src/f");
+    t75_path(T75_P2, "/dst/g");
+    (void)call(c, T_NR_RENAMEAT, (unsigned long)T_AT_FDCWD, u_ptr(T75_P1),
+               (unsigned long)T_AT_FDCWD, u_ptr(T75_P2));
+    ck_ret(c, 0, "T75 extra rename /src/f -> /dst/g");
+    t75_ck_ret(t75_read(c, fd, 200u), -T_EAGAIN,
+               "T75 extra rename 未命中不产事件");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 extra rename 关 fd");
+
+    /* ④ 目录 MOVE_SELF 不带 ONDIR：不发事件、路径仍迁移 */
+    t75_begin(c);
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+    fd = t75_init(c, 0x202u, 0u);
+    t75_path(T75_P1, "/mv");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x800u, T_AT_FDCWD, T75_P1), 0,
+               "T75 extra dir mark /mv MOVE_SELF");
+    t75_path(T75_P2, "/mv2");
+    (void)call(c, T_NR_RENAMEAT, (unsigned long)T_AT_FDCWD, u_ptr(T75_P1),
+               (unsigned long)T_AT_FDCWD, u_ptr(T75_P2));
+    ck_ret(c, 0, "T75 extra rename /mv -> /mv2");
+    t75_ck_ret(t75_read(c, fd, 200u), -T_EAGAIN,
+               "T75 extra 目录 MOVE_SELF 无 ONDIR 不发");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 extra dir MOVE_SELF 关 fd");
+
+    /* ⑤ 多条事件读到第二条 copy 失败：返回已装部分 */
+    t75_begin(c);
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+    fd = t75_init(c, 0xE02u, 0u);
+    t75_path(T75_P1, "/q");
+    t75_ck_ret(t75_mark(c, fd, 1u, 0x08000100u, T_AT_FDCWD, T75_P1), 0,
+               "T75 extra /q ON_CHILD|CREATE");
+    t75_path(T75_P2, "/q/a");
+    (void)call(c, T_NR_MKDIRAT, (unsigned long)T_AT_FDCWD, u_ptr(T75_P2),
+               0UL, 0UL);
+    ck_ret(c, 0, "T75 extra mkdir /q/a");
+    t75_path(T75_P2, "/q/b");
+    (void)call(c, T_NR_MKDIRAT, (unsigned long)T_AT_FDCWD, u_ptr(T75_P2),
+               0UL, 0UL);
+    ck_ret(c, 0, "T75 extra mkdir /q/b");
+    g_to_budget = 1;
+    t75_ck_ret(t75_read(c, fd, 200u), 56,
+               "T75 extra 第二条事件 copy 失败返回已装 56B");
+    g_to_budget = -1;
+    t75_ck_ret(t75_read(c, fd, 200u), 56, "T75 extra 剩余事件 56B");
+    t75_ck_ret(t75_read(c, fd, 200u), -T_EAGAIN, "T75 extra 队列空");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 extra budget 关 fd");
+
+    /* ⑥ fd 表满：init 安装失败回滚组槽 */
+    t75_begin(c);
+    for(i = 0; i < 8; i++)
+    {
+        t75_path(T75_P1, "/a");
+        ffd = t75_open(c, T75_P1, 0u);
+        ck(ffd >= 3, "T75 extra open 占 fd");
+    }
+    t75_path(T75_P1, "/a");
+    ffd = t75_open(c, T75_P1, 0u);
+    t75_ck_ret(ffd, -T_ENFILE, "T75 extra fd 表满 open -ENFILE");
+    t75_ck_ret(t75_init(c, 0x202u, 0u), -T_ENFILE,
+               "T75 extra fd 表满 init -ENFILE");
+    for(i = 3; i <= 10; i++)
+    {
+        t75_ck_ret(t75_close(c, i), 0, "T75 extra 关占位 fd");
+    }
+
+    /* ⑦ preadv 错误路径的 ACCESS 钩子 */
+    t75_begin(c);
+    t75_path(T75_P1, "/a");
+    fd = t75_open(c, T75_P1, 0u);
+    ck(fd >= 3, "T75 extra preadv 开 /a");
+    g_synth_any = 1;
+
+    off = (uint32)(U_SIZE - 8u);
+    v.base = u_ptr(T75_DAT + 0x400u);
+    v.len  = 1UL;
+    u_put(off, &v, (uint32)sizeof(v));
+    (void)call(c, T_NR_PREADV, (unsigned long)(uint32)fd, u_ptr(off), 2UL,
+               0UL);
+    ck_ret(c, 1, "T75 extra preadv 第二 iovec 越窗返回已读");
+
+    off = T75_DAT + 0x500u;
+    v.base = u_ptr(T75_DAT + 0x600u);
+    v.len  = 1UL;
+    u_put(off, &v, (uint32)sizeof(v));
+    v.base = u_ptr(T75_DAT + 0x600u);
+    v.len  = 0x80000000UL;
+    u_put(off + (uint32)sizeof(v), &v, (uint32)sizeof(v));
+    (void)call(c, T_NR_PREADV, (unsigned long)(uint32)fd, u_ptr(off), 2UL,
+               0UL);
+    ck_ret(c, 1, "T75 extra preadv 第二段超长返回已读");
+
+    off = T75_DAT + 0x700u;
+    v.base = u_ptr(T75_DAT + 0x800u);
+    v.len  = 200UL;
+    u_put(off, &v, (uint32)sizeof(v));
+    (void)call(c, T_NR_PREADV, (unsigned long)(uint32)fd, u_ptr(off), 1UL,
+               0xFFFFFF9BUL);
+    ck_ret(c, 128, "T75 extra preadv 偏移回绕返回已读");
+    t75_ck_ret(t75_close(c, fd), 0, "T75 extra preadv 关 fd");
+}
+
+static void t_t75(t_ctx *c)
+{
+    t75_init_args(c);
+    t75_fd_ops(c);
+    t75_mark_args(c);
+    t75_mark_table(c);
+    t75_ev_fid(c);
+    t75_ev_src(c);
+    t75_rename(c);
+    t75_merge(c);
+    t75_read_cases(c);
+    t75_extra(c);
+    t75_poll(c);
+}
+
+#endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
+
+#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
 /* ================================================== T29：landlock(444/445/446)
  * 受限真实现：只拦 lx_open_core 的文件 open 入口、只认 READ_FILE/WRITE_FILE 两位、
  * 只认 PATH_BENEATH 规则、ABI 版本=1。判据见
@@ -46669,11 +48158,17 @@ static void t_t31(t_ctx *c)
     (void)call(c, T30_NR_FANOTIFY_INIT, 0x10UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_EPERM, "T31 fanotify_init(UNLIMITED_QUEUE) -EPERM");
     (void)call(c, T30_NR_FANOTIFY_INIT, 0x400UL, 0UL, 0UL, 0UL);
-    ck_ret(c, -T_EPERM, "T31 fanotify_init(DIR_FID 单独) -EPERM");
+    ck(c->ret_written != 0 && (int32)c->ret >= 3, "T31 fanotify_init(DIR_FID 单独) 建 fd");
+    (void)call(c, T_NR_CLOSE, (unsigned long)(int32)c->ret, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T31 fanotify_init(DIR_FID 单独) 关 fd");
     (void)call(c, T30_NR_FANOTIFY_INIT, 0x400UL | 0x800UL, 0UL, 0UL, 0UL);
-    ck_ret(c, -T_ENOSYS, "T31 fanotify_init(DIR_FID+NAME) -ENOSYS(能走判序、无事件源)");
+    ck(c->ret_written != 0 && (int32)c->ret >= 3, "T31 fanotify_init(DIR_FID+NAME) 建 fd");
+    (void)call(c, T_NR_CLOSE, (unsigned long)(int32)c->ret, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T31 fanotify_init(DIR_FID+NAME) 关 fd");
     (void)call(c, T30_NR_FANOTIFY_INIT, 0x200UL, 0UL, 0UL, 0UL);
-    ck_ret(c, -T_ENOSYS, "T31 fanotify_init(REPORT_FID) -ENOSYS");
+    ck(c->ret_written != 0 && (int32)c->ret >= 3, "T31 fanotify_init(REPORT_FID) 建 fd");
+    (void)call(c, T_NR_CLOSE, (unsigned long)(int32)c->ret, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T31 fanotify_init(REPORT_FID) 关 fd");
 
     /* mark：逐条判序 */
     (void)call(c, T30_NR_FANOTIFY_MARK, 0UL, 0x1UL, 0UL, 0UL);
@@ -58752,6 +60247,7 @@ int main(void)
     t_t72(&c);
     t_t73(&c);
     t_t74(&c);
+    t_t75(&c);
 #if (ARKRTOS_USE_PAGING_DEMAND == 1)
     t_mapfixed(&c);
 #endif

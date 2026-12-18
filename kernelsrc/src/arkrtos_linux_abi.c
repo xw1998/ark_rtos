@@ -1082,6 +1082,7 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_FD_SECMEM                (18u)   /* T26：memfd_secret 对象 fd */
 #define LX_FD_PERF                  (19u)   /* T28：perf_event 对象 fd */
 #define LX_FD_LANDLOCK              (20u)   /* T29：landlock 规则集对象 fd */
+#define LX_FD_FANOTIFY              (21u)   /* T75：fanotify 组 fd（受限真实现） */
 /* socketpair 的地址族：只做本机域，与套接字档无关，永远可用。 */
 #define LX_AF_UNIX                  (1)
 /* socketpair 也用到 type/flags 这几个常量；套接字档关掉时它们不在 LX_AF_INET
@@ -2432,6 +2433,60 @@ static void lx_ino_hook_rename(const char *opath, const char *npath);
 #define LX_INO_NOTE_RENAME(o, n)            ((void)0)
 #endif /* ARKRTOS_USE_LINUX_SELECT == 1 */
 
+/* ---- T75：fanotify 受限真实现（八档全编入，不挂 SELECT/SOCKET 守卫） ----
+ * 组对象池 + 每组件 4 槽 mark + 8 槽事件队列都在静态 .bss（2 组约 4.4KB）。
+ * 事件由本文件各入口在成功点经 lx_fan_hook_* 排队（与 inotify 钩子并行）；
+ * 布局是 24B fanotify_event_metadata + 28B FID / DFID_NAME / TARGET_FID。 */
+#define LX_FAN_MAX                  (2u)
+#define LX_FAN_MARK_MAX             (4u)
+#define LX_FAN_EVQ_MAX              (8u)
+#define LX_FAN_EV_MAX               (224u)
+
+typedef struct
+{
+    uint8  used;
+    uint8  isdir;
+    uint8  pad[2];
+    uint32 mask;
+    uint32 ignored_mask;
+    uint32 flags;
+    char   path[LX_PATH_MAX];
+} lx_fan_mark_t;
+
+typedef struct
+{
+    uint16 len;
+    int32  pid;
+    uint8  raw[LX_FAN_EV_MAX];
+} lx_fan_ev_t;
+
+typedef struct
+{
+    uint8         used;
+    uint8         refs;
+    uint8         ev_head;
+    uint8         ev_cnt;
+    uint8         overflow;
+    uint8         pad0;
+    uint16        fid_mode;
+    uint32        init_flags;
+    lx_fan_mark_t marks[LX_FAN_MARK_MAX];
+    lx_fan_ev_t   ev[LX_FAN_EVQ_MAX];
+} lx_fan_t;
+
+static lx_fan_t s_fan[LX_FAN_MAX];
+
+static int32 lx_fan_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want);
+static void lx_fan_hook_self(const char *path, uint32 mask);
+static void lx_fan_hook_parent(const char *path, uint32 mask, uint32 cookie,
+                               uint8 isdir);
+static void lx_fan_hook_drop(const char *path);
+static void lx_fan_hook_rename(const char *opath, const char *npath);
+#define LX_FAN_NOTE_SELF(p, m)              lx_fan_hook_self((p), (m))
+#define LX_FAN_NOTE_PARENT(p, m, c, d)      lx_fan_hook_parent((p), (m), (c), (d))
+#define LX_FAN_NOTE_DROP(p)                 lx_fan_hook_drop((p))
+#define LX_FAN_NOTE_RENAME(o, n)            lx_fan_hook_rename((o), (n))
+
 /* memfd：匿名内存文件。整份内容在 .bss 里，容量固定 LX_MEMFD_BYTES ——
  * 不假装能长到任意长度；写满回短写 / -ENOSPC，与「卷只有这么点空间」同一
  * 口径。 */
@@ -3201,6 +3256,7 @@ static void lx_obj_inc(uint8 kind, uint8 idx)
     case LX_FD_EPOLL: if((idx < LX_EP_MAX) && (s_ep[idx].used != 0u)) { s_ep[idx].refs++; } return;
     case LX_FD_INOTIFY: if((idx < LX_INO_MAX) && (s_ino[idx].used != 0u)) { s_ino[idx].refs++; } return;
 #endif
+    case LX_FD_FANOTIFY: if((idx < LX_FAN_MAX) && (s_fan[idx].used != 0u)) { s_fan[idx].refs++; } return;
     case LX_FD_MEMFD: if((idx < LX_MEMFD_MAX) && (s_memfd[idx].used != 0u)) { s_memfd[idx].refs++; } return;
     case LX_FD_PIDFD: if((idx < LX_PIDFD_MAX) && (s_pidfd[idx].used != 0u)) { s_pidfd[idx].refs++; } return;
     case LX_FD_MQ: if((idx < LX_MQ_MAX) && (s_mq[idx].used != 0u)) { s_mq[idx].refs++; } return;
@@ -3263,6 +3319,22 @@ static void lx_obj_dec(uint8 kind, uint8 idx)
         }
         return;
 #endif
+    case LX_FD_FANOTIFY:
+        if((idx < LX_FAN_MAX) && (s_fan[idx].used != 0u) && (s_fan[idx].refs > 0u))
+        {
+            s_fan[idx].refs--;
+            if(s_fan[idx].refs == 0u)
+            {
+                uint32 z;
+                uint8 *pz = (uint8 *)&s_fan[idx];
+
+                for(z = 0u; z < (uint32)sizeof(lx_fan_t); z++)
+                {
+                    pz[z] = 0u;
+                }
+            }
+        }
+        return;
     case LX_FD_MEMFD:
         if((idx < LX_MEMFD_MAX) && (s_memfd[idx].used != 0u) && (s_memfd[idx].refs > 0u))
         {
@@ -10339,6 +10411,7 @@ static int32 lx_open_core(char *path, uint32 flags)
     s_fd[i].cloexec = ((flags & (uint32)LX_O_CLOEXEC) != 0u) ? 1u : 0u;
     s_fd[i].used = 1u;
     LX_INO_NOTE_SELF(path, LX_IN_OPEN);
+    LX_FAN_NOTE_SELF(path, LX_IN_OPEN);
 
     return (int32)(3u + i);
 }
@@ -11904,14 +11977,17 @@ static int32 lx_close(void *p_ctx)
         }
         if(s_fd[idx].kind == LX_FD_FILE)
         {
-            LX_INO_NOTE_SELF(s_fd[idx].path,
-                             (s_fd[idx].wr != 0u)
-                                 ? (uint32)LX_IN_CLOSE_WRITE
-                                 : (uint32)LX_IN_CLOSE_NOWRITE);
+            uint32 cm = (s_fd[idx].wr != 0u)
+                            ? (uint32)LX_IN_CLOSE_WRITE
+                            : (uint32)LX_IN_CLOSE_NOWRITE;
+
+            LX_INO_NOTE_SELF(s_fd[idx].path, cm);
+            LX_FAN_NOTE_SELF(s_fd[idx].path, cm);
         }
         else if(s_fd[idx].kind == LX_FD_DIR)
         {
             LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_CLOSE_NOWRITE);
+            LX_FAN_NOTE_SELF(s_fd[idx].path, LX_IN_CLOSE_NOWRITE);
         }
         lx_std_set(fd, -1);
         (void)lx_fd_release(lx_proc_cur(), (uint32)idx);
@@ -11935,14 +12011,17 @@ static int32 lx_close(void *p_ctx)
 
     if(s_fd[idx].kind == LX_FD_FILE)
     {
-        LX_INO_NOTE_SELF(s_fd[idx].path,
-                         (s_fd[idx].wr != 0u)
-                             ? (uint32)LX_IN_CLOSE_WRITE
-                             : (uint32)LX_IN_CLOSE_NOWRITE);
+        uint32 cm = (s_fd[idx].wr != 0u)
+                        ? (uint32)LX_IN_CLOSE_WRITE
+                        : (uint32)LX_IN_CLOSE_NOWRITE;
+
+        LX_INO_NOTE_SELF(s_fd[idx].path, cm);
+        LX_FAN_NOTE_SELF(s_fd[idx].path, cm);
     }
     else if(s_fd[idx].kind == LX_FD_DIR)
     {
         LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_CLOSE_NOWRITE);
+        LX_FAN_NOTE_SELF(s_fd[idx].path, LX_IN_CLOSE_NOWRITE);
     }
     (void)lx_fd_release(lx_proc_cur(), (uint32)idx);
     return 0;
@@ -11989,6 +12068,20 @@ static int32 lx_seek_core(int32 fd, long long off, uint32 whence,
         {
             return -LX_EBADF;
         }
+    }
+    if(s_fd[idx].kind == (uint8)LX_FD_FANOTIFY)
+    {
+        /* T75：fanotify 无文件游标；lseek(0, SEEK_SET/CUR) 返回 0，其余 EINVAL。 */
+        if(((whence == (uint32)LX_SEEK_SET) || (whence == (uint32)LX_SEEK_CUR)) &&
+           (off == 0))
+        {
+            if(p_out != 0)
+            {
+                *p_out = 0;
+            }
+            return 0;
+        }
+        return -LX_EINVAL;
     }
     if((s_fd[idx].kind != LX_FD_FILE) && (s_fd[idx].kind != LX_FD_MEMFD))
     {
@@ -12506,6 +12599,8 @@ static int32 lx_read_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
     {
     case LX_FD_MEMFD:
         return lx_memfd_read_at(idx, ua, want, lx_ofd_f(&s_fd[idx])->off, 1u);
+    case LX_FD_FANOTIFY:
+        return lx_fan_read(p_ctx, idx, ua, want);
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     case LX_FD_EVENTFD:
         return lx_evfd_read(p_ctx, idx, ua, want, 0);
@@ -12598,6 +12693,7 @@ static int32 lx_read_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
     if(done > 0u)
     {
         LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
+        LX_FAN_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
     }
     return (int32)done;
 }
@@ -12706,12 +12802,18 @@ static int32 lx_write_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
     case LX_FD_MEMFD:
         {
             uint32 wpos = lx_ofd_f(&s_fd[idx])->off;
+            int32  wrc;
 
             if((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_APPEND) != 0u)
             {
                 wpos = lx_memfd_size(idx);
             }
-            return lx_memfd_write_at(idx, ua, want, wpos, 1u);
+            wrc = lx_memfd_write_at(idx, ua, want, wpos, 1u);
+            if(wrc > 0)
+            {
+                LX_FAN_NOTE_SELF(s_fd[idx].path, LX_IN_MODIFY);
+            }
+            return wrc;
         }
     case LX_FD_SOCKPAIR:
         {
@@ -12732,6 +12834,8 @@ static int32 lx_write_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
 #endif
     case LX_FD_INOTIFY:
         return -LX_EBADF;   /* T48：inotify fd 是 O_RDONLY，写回 -EBADF（Linux 实测） */
+    case LX_FD_FANOTIFY:
+        return -LX_EINVAL;  /* T75：fanotify fd 写回 -EINVAL（WSL 6.18 实测） */
     case LX_FD_TIMERFD:
     case LX_FD_SIGNALFD:
     case LX_FD_EPOLL:
@@ -14634,6 +14738,7 @@ static int32 lx_pread64(void *p_ctx)
             if(done > 0u)
             {
                 LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
+                LX_FAN_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
             }
             return (done > 0u) ? (int32)done : -LX_EINVAL;
         }
@@ -14642,6 +14747,7 @@ static int32 lx_pread64(void *p_ctx)
             if(done > 0u)
             {
                 LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
+                LX_FAN_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
             }
             return (done > 0u) ? (int32)done : -LX_EIO;
         }
@@ -14654,6 +14760,7 @@ static int32 lx_pread64(void *p_ctx)
             if(done > 0u)
             {
                 LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
+                LX_FAN_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
             }
             return (done > 0u) ? (int32)done : -LX_EFAULT;
         }
@@ -14667,6 +14774,7 @@ static int32 lx_pread64(void *p_ctx)
     if(done > 0u)
     {
         LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
+        LX_FAN_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
     }
     return (int32)done;
 }
@@ -15471,7 +15579,9 @@ static int32 lx_unlinkat_core(int32 dirfd, char *path, uint32 flags)
     LX_INO_NOTE_PARENT(path, LX_IN_DELETE, 0u,
                        ((flags & (uint32)LX_AT_REMOVEDIR) != 0u) ? 1u : 0u);
     LX_INO_NOTE_SELF(path, LX_IN_DELETE_SELF);
+    LX_FAN_NOTE_SELF(path, LX_IN_DELETE_SELF);
     LX_INO_NOTE_DROP(path);
+    LX_FAN_NOTE_DROP(path);
     return 0;
 }
 
@@ -15516,6 +15626,7 @@ static int32 lx_mkdirat_core(int32 dirfd, char *path)
         return lx_vfs_to_errno(rc);
     }
     LX_INO_NOTE_PARENT(path, LX_IN_CREATE, 0u, 1u);
+    LX_FAN_NOTE_PARENT(path, LX_IN_CREATE, 0u, 1u);
     return 0;
 }
 
@@ -15563,6 +15674,7 @@ static int32 lx_renameat_core(int32 oldfd, char *opath, int32 newfd,
         return lx_vfs_to_errno(rc);
     }
     LX_INO_NOTE_RENAME(opath, npath);
+    LX_FAN_NOTE_RENAME(opath, npath);
     return 0;
 }
 
@@ -15609,8 +15721,11 @@ static int32 lx_arm_unlink(void *p_ctx)
         return lx_vfs_to_errno(rc);
     }
     LX_INO_NOTE_PARENT(path, LX_IN_DELETE, 0u, 0u);
+    LX_FAN_NOTE_PARENT(path, LX_IN_DELETE, 0u, 0u);
     LX_INO_NOTE_SELF(path, LX_IN_DELETE_SELF);
+    LX_FAN_NOTE_SELF(path, LX_IN_DELETE_SELF);
     LX_INO_NOTE_DROP(path);
+    LX_FAN_NOTE_DROP(path);
     return 0;
 }
 
@@ -15634,6 +15749,7 @@ static int32 lx_arm_mkdir(void *p_ctx)
         return lx_vfs_to_errno(rc);
     }
     LX_INO_NOTE_PARENT(path, LX_IN_CREATE, 0u, 1u);
+    LX_FAN_NOTE_PARENT(path, LX_IN_CREATE, 0u, 1u);
     return 0;
 }
 
@@ -15657,8 +15773,11 @@ static int32 lx_arm_rmdir(void *p_ctx)
         return lx_vfs_to_errno(rc);
     }
     LX_INO_NOTE_PARENT(path, LX_IN_DELETE, 0u, 1u);
+    LX_FAN_NOTE_PARENT(path, LX_IN_DELETE, 0u, 1u);
     LX_INO_NOTE_SELF(path, LX_IN_DELETE_SELF);
+    LX_FAN_NOTE_SELF(path, LX_IN_DELETE_SELF);
     LX_INO_NOTE_DROP(path);
+    LX_FAN_NOTE_DROP(path);
     return 0;
 }
 
@@ -15688,6 +15807,7 @@ static int32 lx_arm_rename(void *p_ctx)
         return lx_vfs_to_errno(rc);
     }
     LX_INO_NOTE_RENAME(opath, npath);
+    LX_FAN_NOTE_RENAME(opath, npath);
     return 0;
 }
 
@@ -15716,6 +15836,7 @@ static int32 lx_truncate(void *p_ctx)
         return lx_vfs_to_errno(rc);
     }
     LX_INO_NOTE_SELF(path, (uint32)LX_IN_MODIFY | (uint32)LX_IN_ATTRIB);
+    LX_FAN_NOTE_SELF(path, (uint32)LX_IN_MODIFY | (uint32)LX_IN_ATTRIB);
     return 0;
 }
 
@@ -15832,6 +15953,7 @@ static int32 lx_ftruncate_core(lx_fd_t *f, lx_u64 len64)
     }
     f->size = len;
     LX_INO_NOTE_SELF(f->path, (uint32)LX_IN_MODIFY | (uint32)LX_IN_ATTRIB);
+    LX_FAN_NOTE_SELF(f->path, (uint32)LX_IN_MODIFY | (uint32)LX_IN_ATTRIB);
     return 0;
 }
 
@@ -15995,6 +16117,7 @@ static int32 lx_chmod_apply(const char *path, uint32 mode)
         return lx_vfs_to_errno(rc);
     }
     LX_INO_NOTE_SELF(path, LX_IN_ATTRIB);
+    LX_FAN_NOTE_SELF(path, LX_IN_ATTRIB);
     return 0;
 }
 
@@ -16074,6 +16197,7 @@ static int32 lx_chown_apply(const char *path, uint32 uid, uint32 gid)
         return lx_vfs_to_errno(rc);
     }
     LX_INO_NOTE_SELF(path, LX_IN_ATTRIB);
+    LX_FAN_NOTE_SELF(path, LX_IN_ATTRIB);
     return 0;
 }
 
@@ -17904,6 +18028,7 @@ static int32 lx_preadv(void *p_ctx)
             if(total > 0)
             {
                 LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
+                LX_FAN_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
             }
             return (total > 0) ? total : -LX_EFAULT;
         }
@@ -17912,6 +18037,7 @@ static int32 lx_preadv(void *p_ctx)
             if(total > 0)
             {
                 LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
+                LX_FAN_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
             }
             return (total > 0) ? total : -LX_EINVAL;
         }
@@ -17930,6 +18056,7 @@ static int32 lx_preadv(void *p_ctx)
                 if(total > 0)
                 {
                     LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
+                    LX_FAN_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
                 }
                 return (total > 0) ? total : -LX_EINVAL;
             }
@@ -17938,6 +18065,7 @@ static int32 lx_preadv(void *p_ctx)
                 if(total > 0)
                 {
                     LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
+                    LX_FAN_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
                 }
                 return (total > 0) ? total : -LX_EIO;
             }
@@ -17946,6 +18074,7 @@ static int32 lx_preadv(void *p_ctx)
                 if(total > 0)
                 {
                     LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
+                    LX_FAN_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
                 }
                 return total;
             }
@@ -17955,6 +18084,7 @@ static int32 lx_preadv(void *p_ctx)
                 if(total > 0)
                 {
                     LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
+                    LX_FAN_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
                 }
                 return (total > 0) ? total : -LX_EFAULT;
             }
@@ -17963,6 +18093,7 @@ static int32 lx_preadv(void *p_ctx)
             if(got < n)
             {
                 LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
+                LX_FAN_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
                 return total;       /* 这一段到文件尾：短读即停 */
             }
         }
@@ -17972,6 +18103,7 @@ static int32 lx_preadv(void *p_ctx)
     if(total > 0)
     {
         LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
+        LX_FAN_NOTE_SELF(s_fd[idx].path, LX_IN_ACCESS);
     }
     return total;
 }
@@ -19633,6 +19765,7 @@ static int32 lx_utimensat(void *p_ctx, uint8 layout)
             return lx_vfs_to_errno(rc);
         }
         LX_INO_NOTE_SELF(path, LX_IN_ATTRIB);
+        LX_FAN_NOTE_SELF(path, LX_IN_ATTRIB);
         return 0;
     }
 
@@ -19673,6 +19806,7 @@ static int32 lx_utimensat(void *p_ctx, uint8 layout)
             return lx_vfs_to_errno(rc);
         }
         LX_INO_NOTE_SELF(path, LX_IN_ATTRIB);
+        LX_FAN_NOTE_SELF(path, LX_IN_ATTRIB);
         return 0;
     }
     /* 具体的时刻：VFS 的 mtime 是 32 位秒，装不下的值按上限夹住。2038 之后
@@ -19685,6 +19819,7 @@ static int32 lx_utimensat(void *p_ctx, uint8 layout)
         return lx_vfs_to_errno(rc);
     }
     LX_INO_NOTE_SELF(path, LX_IN_ATTRIB);
+    LX_FAN_NOTE_SELF(path, LX_IN_ATTRIB);
     return 0;
 }
 
@@ -19864,6 +19999,7 @@ static int32 lx_filemap_sync(lx_filemap_t *p_m)
             goto out;
         }
         LX_INO_NOTE_SELF(p_m->path, LX_IN_MODIFY);
+        LX_FAN_NOTE_SELF(p_m->path, LX_IN_MODIFY);
     }
     rc = 0;
 out:
@@ -23498,6 +23634,17 @@ static uint8 lx_sel_rd_ready(int32 fd)
             }
             return 0u;
         }
+    case LX_FD_FANOTIFY:
+        {
+            uint8 oi = s_fd[idx].pipe;
+
+            if((oi < LX_FAN_MAX) && (s_fan[oi].used != 0u) &&
+               ((s_fan[oi].ev_cnt > 0u) || (s_fan[oi].overflow != 0u)))
+            {
+                return 1u;
+            }
+            return 0u;
+        }
     case LX_FD_PIDFD:
         /* T27：目标退出即持续就绪（可读，POLLIN）；活着时永不就绪。 */
         return lx_pidfd_gone((int32)s_fd[idx].pipe) ? 1u : 0u;
@@ -23587,6 +23734,7 @@ static uint8 lx_sel_wr_ready(int32 fd)
     case LX_FD_SIGNALFD:
     case LX_FD_EPOLL:
     case LX_FD_INOTIFY:
+    case LX_FD_FANOTIFY:
     case LX_FD_PIDFD:
         return 0u;          /* 只读对象不可写 */
     default:
@@ -26086,7 +26234,29 @@ static int32 lx_memfd_create(void *p_ctx)
         s_memfd[oi].used = 0u;
         return fd;
     }
-    s_fd[fd - 3].path[0] = 0;
+    /* T75：memfd 无 VFS 节点，给一个合成命名空间键 "/memfd:<name>"
+     * 供 fanotify mark/事件匹配；不改变 memfd 其余对象语义。 */
+    {
+        uint32 pi = 0u;
+        uint32 cap = (uint32)sizeof(s_fd[fd - 3].path);
+        const char *pfx = "/memfd:";
+        while((pi + 1u < cap) && (pfx[pi] != 0))
+        {
+            s_fd[fd - 3].path[pi] = pfx[pi];
+            pi++;
+        }
+        if(cap > (7u + 1u))
+        {
+            uint32 ni = 0u;
+            while((pi + 1u < cap) && (name[ni] != 0))
+            {
+                s_fd[fd - 3].path[pi] = name[ni];
+                pi++;
+                ni++;
+            }
+        }
+        s_fd[fd - 3].path[pi] = 0;
+    }
     return fd;
 }
 
@@ -36055,27 +36225,39 @@ static int32 lx_unsup_precheck(uint32 num, void *p_ctx)
     return 0;
 }
 
-/* ---- T31：fanotify_init(262) / fanotify_mark(263) 判序订正 ----
- * fs/notify/fanotify/ 永远编进内核，fanotify_init 第一条是能力检查，不是
- * 「没这个号」。本层 capget 全 0（无任何 capability），所以常见调用在能力
- * 门就 -EPERM；能走到「建组」的那一小块（无 CAP_SYS_ADMIN 但 fid_mode 合法）
- * 如实 -ENOSYS —— 本层没有 fsnotify 事件源，给个假 fd 比拒绝更糟。 */
+/* ---- T75：fanotify 受限真实现 ----
+ * 按 WSL2 6.18 实测（t75_probe1..9）：fanotify_init 8 步判序后建组 fd；
+ * fanotify_mark 判序后维护每组件 4 槽 mark；事件由本文件各入口的
+ * LX_FAN_NOTE_* 钩子（与 inotify 钩子并行）排队，布局 24B metadata +
+ * FID(28B) / DFID_NAME / DFID_NAME+TARGET_FID；同对象同 pid 连续合并；
+ * 8 槽队列满丢新事件并置 overflow，排空后下一次 read 合成一条 24B 溢出事件。 */
 #define LX_FAN_CLOEXEC              (0x1u)
 #define LX_FAN_NONBLOCK             (0x2u)
 #define LX_FAN_CLASS_CONTENT        (0x4u)
 #define LX_FAN_CLASS_PRE_CONTENT    (0x8u)
 #define LX_FAN_UNLIMITED_QUEUE      (0x10u)
 #define LX_FAN_UNLIMITED_MARKS      (0x20u)
+#define LX_FAN_ENABLE_AUDIT         (0x40u)
 #define LX_FAN_REPORT_PIDFD         (0x80u)
 #define LX_FAN_REPORT_TID           (0x100u)
 #define LX_FAN_REPORT_FID           (0x200u)
 #define LX_FAN_REPORT_DIR_FID       (0x400u)
 #define LX_FAN_REPORT_NAME          (0x800u)
 #define LX_FAN_REPORT_TARGET_FID    (0x1000u)
-/* FANOTIFY_ADMIN_INIT_FLAGS = CLASS_CONTENT|CLASS_PRE_CONTENT|REPORT_TID|
- * REPORT_PIDFD|UNLIMITED_QUEUE|UNLIMITED_MARKS = 0x1BC（无 CAP_SYS_ADMIN 时
- * 带任一即 -EPERM）。 */
-#define LX_FAN_ADMIN_INIT_FLAGS     (0x1BCu)
+#define LX_FAN_REPORT_MNT           (0x4000u)
+#define LX_FAN_REPORT_FD_ERROR      (0x2000u)
+/* FANOTIFY_ADMIN_INIT_FLAGS = CLASS_CONTENT|CLASS_PRE_CONTENT|UNLIMITED_QUEUE|
+ * UNLIMITED_MARKS|ENABLE_AUDIT|REPORT_PIDFD|REPORT_TID|REPORT_FD_ERROR =
+ * 0x21FC（无 CAP_SYS_ADMIN 时带任一即 -EPERM）。 */
+#define LX_FAN_ADMIN_INIT_FLAGS     (0x21FCu)
+#define LX_FAN_REPORT_ANY           (0x7E00u)   /* FID|DIR_FID|NAME|TARGET|MNT */
+#define LX_FAN_INIT_WHITELIST       (0x5E03u)   /* CLOEXEC|NONBLOCK|REPORT 五位 */
+#define LX_FAN_FID_MODE_BITS        (0x1E00u)
+#define LX_FAN_Q_OVERFLOW           (0x4000u)
+#define LX_FAN_EVENT_ON_CHILD       (0x08000000u)
+#define LX_FAN_RENAME               (0x10000000u)
+#define LX_FAN_ONDIR                (0x40000000u)
+
 #define LX_FAN_MARK_ADD             (0x1u)
 #define LX_FAN_MARK_REMOVE          (0x2u)
 #define LX_FAN_MARK_DONT_FOLLOW     (0x4u)
@@ -36090,31 +36272,740 @@ static int32 lx_unsup_precheck(uint32 num, void *p_ctx)
 #define LX_FAN_MARK_TYPE_BITS       (0x110u)   /* MOUNT|FILESYSTEM */
 #define LX_FAN_MARK_CMD_BITS        (0x83u)    /* ADD|REMOVE|FLUSH */
 #define LX_FAN_MARK_FLAGS           (0x7FFu)   /* 11 位，与 HWEIGHT32 自洽 */
-#define LX_FAN_VALID_MASK           (0x48079FFFu)
+#define LX_FAN_VALID_MASK           (0x58079FFFu)
+
+static void lx_fan_wr16(uint8 *p, uint32 v)
+{
+    p[0] = (uint8)(v & 0xFFu);
+    p[1] = (uint8)((v >> 8) & 0xFFu);
+}
+
+static void lx_fan_wr32(uint8 *p, uint32 v)
+{
+    p[0] = (uint8)(v & 0xFFu);
+    p[1] = (uint8)((v >> 8) & 0xFFu);
+    p[2] = (uint8)((v >> 16) & 0xFFu);
+    p[3] = (uint8)((v >> 24) & 0xFFu);
+}
+
+static void lx_fan_wr64(uint8 *p, lx_u64 v)
+{
+    uint32 k;
+
+    for(k = 0u; k < 8u; k++)
+    {
+        p[k] = (uint8)((v >> (8u * k)) & 0xFFu);
+    }
+}
+
+static lx_u64 lx_fan_rd64(const uint8 *p)
+{
+    lx_u64  v = 0u;
+    uint32  k;
+
+    for(k = 0u; k < 8u; k++)
+    {
+        v |= ((lx_u64)p[k]) << (8u * k);
+    }
+    return v;
+}
+
+static uint32 lx_fan_peq(const uint8 *a, const uint8 *b, uint32 n)
+{
+    uint32 i;
+
+    for(i = 0u; i < n; i++)
+    {
+        if(a[i] != b[i])
+        {
+            return 0u;
+        }
+    }
+    return 1u;
+}
+
+static int32 lx_fan_pid(void)
+{
+#if (ARKRTOS_USE_LINUX_THREAD == 1)
+    return lx_tgid_of_current();
+#else
+    return (int32)arkrtos_current_task_id;
+#endif
+}
+
+static lx_u64 lx_fan_hash64(const char *s)
+{
+    lx_u64 h = 1469598103934665603ULL;
+
+    if(s != 0)
+    {
+        while(*s != 0)
+        {
+            h ^= (lx_u64)(uint8)(*s);
+            h *= 1099511628211ULL;
+            s++;
+        }
+    }
+    return h;
+}
+
+static void lx_fan_put_fsid(uint8 *p)
+{
+    p[0] = 0x41u;
+    p[1] = 0x52u;
+    p[2] = 0x4Bu;
+    p[3] = 0x46u;
+    p[4] = 0x53u;
+    p[5] = 0x49u;
+    p[6] = 0x44u;
+    p[7] = 0x01u;
+}
+
+/* FID 信息：type 1/10/12/2 共用 28B 头（type+pad+len，fsid[8]，handle 16B）。 */
+static uint32 lx_fan_put_fid(uint8 *p, uint32 type, const char *path)
+{
+    p[0] = (uint8)type;
+    p[1] = 0u;
+    lx_fan_wr16(p + 2, 28u);
+    lx_fan_put_fsid(p + 4);
+    lx_fan_wr32(p + 12, 8u);
+    lx_fan_wr32(p + 16, 1u);
+    lx_fan_wr64(p + 20, lx_fan_hash64(path));
+    return 28u;
+}
+
+/* DFID_NAME（或 rename 的 OLD/NEW_DFID_NAME）：28B 头 + 名字（含 NUL 补齐到 4B）。 */
+static uint32 lx_fan_put_dfid(uint8 *p, uint32 type, const char *dirpath,
+                              const char *name)
+{
+    uint32 nl = 0u;
+    uint32 padded;
+    uint32 total;
+    uint32 k;
+
+    while((nl < (uint32)(LX_PATH_MAX - 1u)) && (name[nl] != 0))
+    {
+        nl++;
+    }
+    padded = (nl + 4u) & ~3u;
+    total  = 28u + padded;
+    p[0] = (uint8)type;
+    p[1] = 0u;
+    lx_fan_wr16(p + 2, total);
+    lx_fan_put_fsid(p + 4);
+    lx_fan_wr32(p + 12, 8u);
+    lx_fan_wr32(p + 16, 1u);
+    lx_fan_wr64(p + 20, lx_fan_hash64(dirpath));
+    for(k = 0u; k < padded; k++)
+    {
+        p[28u + k] = 0u;
+    }
+    for(k = 0u; k < nl; k++)
+    {
+        p[28u + k] = (uint8)name[k];
+    }
+    return total;
+}
+
+static uint8 lx_fan_is_dfid(uint16 fid_mode)
+{
+    return (((fid_mode & (uint16)(LX_FAN_REPORT_DIR_FID | LX_FAN_REPORT_NAME)) ==
+             (uint16)(LX_FAN_REPORT_DIR_FID | LX_FAN_REPORT_NAME)) != 0u) ? 1u : 0u;
+}
+
+/* 把 path 拆成父目录（写进 parent）与 basename（返回 path 内的偏移）。
+ * 返回 1 表示找到 '/'，0 表示相对名。 */
+static uint8 lx_fan_split(const char *path, char *parent, uint32 parent_size,
+                          uint32 *p_base)
+{
+    uint32 len = 0u;
+    uint32 i = 0u;
+    uint32 last = 0xFFFFFFFFu;
+
+    while((path[len] != 0) && (len < (uint32)LX_PATH_MAX - 1u))
+    {
+        if(path[len] == '/')
+        {
+            last = len;
+        }
+        len++;
+    }
+    if(last == 0xFFFFFFFFu)
+    {
+        if(parent_size > 1u)
+        {
+            parent[0] = '.';
+            parent[1] = 0;
+        }
+        *p_base = 0u;
+        return 0u;
+    }
+    if(last == 0u)
+    {
+        if(parent_size > 1u)
+        {
+            parent[0] = '/';
+            parent[1] = 0;
+        }
+    }
+    else
+    {
+        for(i = 0u; (i < last) && (i + 1u < parent_size); i++)
+        {
+            parent[i] = path[i];
+        }
+        parent[i] = 0;
+    }
+    *p_base = last + 1u;
+    return 1u;
+}
+
+static void lx_fan_ev_build(uint8 *buf, uint16 len, uint32 mask, int32 pid)
+{
+    lx_fan_wr32(buf + 0, (uint32)len);
+    buf[4] = 3u;
+    buf[5] = 0u;
+    lx_fan_wr16(buf + 6, 24u);
+    lx_fan_wr64(buf + 8, (lx_u64)mask);
+    lx_fan_wr32(buf + 16, 0xFFFFFFFFu);
+    lx_fan_wr32(buf + 20, (uint32)pid);
+}
+
+static void lx_fan_push_ev(int32 gi, const uint8 *buf, uint32 len)
+{
+    lx_fan_t    *g = &s_fan[gi];
+    lx_fan_ev_t *e;
+    uint32      idx;
+    uint32      k;
+    int32       pid;
+
+    pid = (int32)((uint32)buf[20] | ((uint32)buf[21] << 8) |
+                  ((uint32)buf[22] << 16) | ((uint32)buf[23] << 24));
+    if((uint32)g->ev_cnt >= (uint32)LX_FAN_EVQ_MAX)
+    {
+        g->overflow = 1u;
+        return;
+    }
+    if(g->ev_cnt > 0u)
+    {
+        idx = ((uint32)g->ev_head + (uint32)g->ev_cnt - 1u) %
+              (uint32)LX_FAN_EVQ_MAX;
+        e = &g->ev[idx];
+        if((e->pid == pid) && ((uint32)e->len == len) && (len > 24u) &&
+           (lx_fan_peq(e->raw + 24u, buf + 24u, len - 24u) != 0u))
+        {
+            lx_fan_wr64(e->raw + 8, lx_fan_rd64(e->raw + 8) |
+                                    lx_fan_rd64(buf + 8));
+            return;
+        }
+    }
+    idx = ((uint32)g->ev_head + (uint32)g->ev_cnt) % (uint32)LX_FAN_EVQ_MAX;
+    e = &g->ev[idx];
+    for(k = 0u; k < len; k++)
+    {
+        e->raw[k] = buf[k];
+    }
+    e->len = (uint16)len;
+    e->pid = pid;
+    g->ev_cnt++;
+}
+
+/* 按组的 fid_mode 拼一条事件：DFID_NAME 组带 parent handle+name（自身目录 "."），
+ * TARGET 组追加对象自身 FID；FID/DIR_FID-only 组只发对象自身 FID。 */
+static void lx_fan_emit(int32 gi, const lx_fan_mark_t *m, uint8 child,
+                        const char *obj_path, const char *dir_path,
+                        const char *name, uint32 evmask)
+{
+    lx_fan_t    *g = &s_fan[gi];
+    uint8       buf[LX_FAN_EV_MAX];
+    uint32      off = 24u;
+    char        parent[LX_PATH_MAX];
+    uint32      bpos = 0u;
+    const char  *dp = dir_path;
+    const char  *nm = name;
+
+    if(lx_fan_is_dfid(g->fid_mode) != 0u)
+    {
+        if(child == 0u)
+        {
+            if(m->isdir != 0u)
+            {
+                dp = obj_path;
+                nm = ".";
+            }
+            else
+            {
+                (void)lx_fan_split(obj_path, parent,
+                                   (uint32)sizeof(parent), &bpos);
+                dp = parent;
+                nm = obj_path + bpos;
+            }
+        }
+        off += lx_fan_put_dfid(buf + off, 2u, dp, nm);
+        if((g->fid_mode & (uint16)LX_FAN_REPORT_TARGET_FID) != 0u)
+        {
+            off += lx_fan_put_fid(buf + off, 1u, obj_path);
+        }
+    }
+    else
+    {
+        off += lx_fan_put_fid(buf + off, 1u, obj_path);
+    }
+    lx_fan_ev_build(buf, (uint16)off, evmask, lx_fan_pid());
+    lx_fan_push_ev(gi, buf, off);
+}
+
+static void lx_fan_emit_rename(int32 gi, const char *oparent, const char *obase,
+                               const char *nparent, const char *nbase,
+                               uint32 evmask)
+{
+    uint8  buf[LX_FAN_EV_MAX];
+    uint32 off = 24u;
+
+    off += lx_fan_put_dfid(buf + off, 10u, oparent, obase);
+    off += lx_fan_put_dfid(buf + off, 12u, nparent, nbase);
+    lx_fan_ev_build(buf, (uint16)off, evmask, lx_fan_pid());
+    lx_fan_push_ev(gi, buf, off);
+}
+
+static void lx_fan_hook_self(const char *path, uint32 mask)
+{
+    int32  gi;
+    uint32 mi;
+
+    if(path == 0)
+    {
+        return;
+    }
+    for(gi = 0; gi < (int32)LX_FAN_MAX; gi++)
+    {
+        lx_fan_t *g = &s_fan[gi];
+
+        if(g->used == 0u)
+        {
+            continue;
+        }
+        for(mi = 0u; mi < (uint32)LX_FAN_MARK_MAX; mi++)
+        {
+            lx_fan_mark_t *m = &g->marks[mi];
+            uint32 hit;
+
+            if(m->used == 0u)
+            {
+                continue;
+            }
+            if(lx_streq(m->path, path) == 0u)
+            {
+                continue;
+            }
+            if((m->isdir != 0u) &&
+               ((m->mask & (uint32)LX_FAN_ONDIR) == 0u))
+            {
+                continue;
+            }
+            hit = mask & m->mask & ~m->ignored_mask;
+            if(hit == 0u)
+            {
+                continue;
+            }
+            lx_fan_emit(gi, m, 0u, path, 0, 0,
+                        hit | ((m->isdir != 0u) ?
+                               (uint32)LX_FAN_ONDIR : 0u));
+        }
+    }
+}
+
+static void lx_fan_hook_parent(const char *path, uint32 mask, uint32 cookie,
+                               uint8 isdir)
+{
+    char   parent[LX_PATH_MAX];
+    uint32 base = 0u;
+    int32  gi;
+    uint32 mi;
+
+    (void)cookie;
+    (void)isdir;
+    if(path == 0)
+    {
+        return;
+    }
+    if(lx_fan_split(path, parent, (uint32)sizeof(parent), &base) == 0u)
+    {
+        return;
+    }
+    for(gi = 0; gi < (int32)LX_FAN_MAX; gi++)
+    {
+        lx_fan_t *g = &s_fan[gi];
+
+        if(g->used == 0u)
+        {
+            continue;
+        }
+        for(mi = 0u; mi < (uint32)LX_FAN_MARK_MAX; mi++)
+        {
+            lx_fan_mark_t *m = &g->marks[mi];
+            uint32 hit;
+
+            if(m->used == 0u)
+            {
+                continue;
+            }
+            if(m->isdir == 0u)
+            {
+                continue;
+            }
+            if(lx_streq(m->path, parent) == 0u)
+            {
+                continue;
+            }
+            if((m->mask & (uint32)LX_FAN_EVENT_ON_CHILD) == 0u)
+            {
+                continue;
+            }
+            hit = mask & m->mask & ~m->ignored_mask;
+            if(hit == 0u)
+            {
+                continue;
+            }
+            lx_fan_emit(gi, m, 1u, path, parent, path + base, hit);
+        }
+    }
+}
+
+static void lx_fan_hook_drop(const char *path)
+{
+    int32  gi;
+    uint32 mi;
+
+    if(path == 0)
+    {
+        return;
+    }
+    for(gi = 0; gi < (int32)LX_FAN_MAX; gi++)
+    {
+        lx_fan_t *g = &s_fan[gi];
+
+        if(g->used == 0u)
+        {
+            continue;
+        }
+        for(mi = 0u; mi < (uint32)LX_FAN_MARK_MAX; mi++)
+        {
+            lx_fan_mark_t *m = &g->marks[mi];
+
+            if(m->used == 0u)
+            {
+                continue;
+            }
+            if(lx_streq(m->path, path) == 0u)
+            {
+                continue;
+            }
+            m->used = 0u;
+            m->mask = 0u;
+            m->ignored_mask = 0u;
+            m->path[0] = 0;
+        }
+    }
+}
+
+static void lx_fan_hook_rename(const char *opath, const char *npath)
+{
+    char   oparent[LX_PATH_MAX];
+    char   nparent[LX_PATH_MAX];
+    uint32 obase = 0u;
+    uint32 nbase = 0u;
+    uint8  have_o;
+    uint8  have_n;
+    int32  gi;
+    uint32 mi;
+
+    if((opath == 0) || (npath == 0))
+    {
+        return;
+    }
+    have_o = lx_fan_split(opath, oparent, (uint32)sizeof(oparent), &obase);
+    have_n = lx_fan_split(npath, nparent, (uint32)sizeof(nparent), &nbase);
+    for(gi = 0; gi < (int32)LX_FAN_MAX; gi++)
+    {
+        lx_fan_t *g = &s_fan[gi];
+
+        if(g->used == 0u)
+        {
+            continue;
+        }
+        if((lx_fan_is_dfid(g->fid_mode) != 0u) &&
+           (have_o != 0u) && (have_n != 0u))
+        {
+            for(mi = 0u; mi < (uint32)LX_FAN_MARK_MAX; mi++)
+            {
+                lx_fan_mark_t *m = &g->marks[mi];
+                uint32 hit;
+
+                if((m->used == 0u) || (m->isdir == 0u))
+                {
+                    continue;
+                }
+                if(lx_streq(m->path, oparent) == 0u)
+                {
+                    continue;
+                }
+                if((m->mask & (uint32)LX_FAN_EVENT_ON_CHILD) == 0u)
+                {
+                    continue;
+                }
+                hit = (uint32)LX_FAN_RENAME & m->mask & ~m->ignored_mask;
+                if(hit != 0u)
+                {
+                    lx_fan_emit_rename(gi, oparent, opath + obase,
+                                       nparent, npath + nbase, hit);
+                }
+            }
+        }
+        if(have_o != 0u)
+        {
+            for(mi = 0u; mi < (uint32)LX_FAN_MARK_MAX; mi++)
+            {
+                lx_fan_mark_t *m = &g->marks[mi];
+                uint32 hit;
+
+                if((m->used == 0u) || (m->isdir == 0u))
+                {
+                    continue;
+                }
+                if(lx_streq(m->path, oparent) == 0u)
+                {
+                    continue;
+                }
+                if((m->mask & (uint32)LX_FAN_EVENT_ON_CHILD) == 0u)
+                {
+                    continue;
+                }
+                hit = (uint32)LX_IN_MOVED_FROM & m->mask & ~m->ignored_mask;
+                if(hit != 0u)
+                {
+                    lx_fan_emit(gi, m, 1u, opath, oparent, opath + obase,
+                                hit);
+                }
+            }
+        }
+        if(have_n != 0u)
+        {
+            for(mi = 0u; mi < (uint32)LX_FAN_MARK_MAX; mi++)
+            {
+                lx_fan_mark_t *m = &g->marks[mi];
+                uint32 hit;
+
+                if((m->used == 0u) || (m->isdir == 0u))
+                {
+                    continue;
+                }
+                if(lx_streq(m->path, nparent) == 0u)
+                {
+                    continue;
+                }
+                if((m->mask & (uint32)LX_FAN_EVENT_ON_CHILD) == 0u)
+                {
+                    continue;
+                }
+                hit = (uint32)LX_IN_MOVED_TO & m->mask & ~m->ignored_mask;
+                if(hit != 0u)
+                {
+                    lx_fan_emit(gi, m, 1u, npath, nparent, npath + nbase,
+                                hit);
+                }
+            }
+        }
+        for(mi = 0u; mi < (uint32)LX_FAN_MARK_MAX; mi++)
+        {
+            lx_fan_mark_t *m = &g->marks[mi];
+            uint32 hit;
+
+            if(m->used == 0u)
+            {
+                continue;
+            }
+            if(lx_streq(m->path, opath) == 0u)
+            {
+                continue;
+            }
+            if((m->isdir == 0u) ||
+               ((m->mask & (uint32)LX_FAN_ONDIR) != 0u))
+            {
+                hit = (uint32)LX_IN_MOVE_SELF & m->mask & ~m->ignored_mask;
+                if(hit != 0u)
+                {
+                    lx_fan_emit(gi, m, 0u, opath, 0, 0,
+                                hit | ((m->isdir != 0u) ?
+                                       (uint32)LX_FAN_ONDIR : 0u));
+                }
+            }
+            lx_copy_str(m->path, (uint32)sizeof(m->path), npath);
+        }
+    }
+}
+
+static int32 lx_fan_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
+{
+    uint8      oi = s_fd[idx].pipe;
+    lx_fan_t  *g;
+    uint32     written = 0u;
+
+    if((oi >= LX_FAN_MAX) || (s_fan[oi].used == 0u))
+    {
+        return -LX_EBADF;
+    }
+    g = &s_fan[oi];
+    if(ua == 0u)
+    {
+        return -LX_EFAULT;
+    }
+    if(g->ev_cnt > 0u)
+    {
+        while(g->ev_cnt > 0u)
+        {
+            lx_fan_ev_t *e = &g->ev[g->ev_head];
+            uint32 rec = (uint32)e->len;
+
+            if(rec > (want - written))
+            {
+                if(written == 0u)
+                {
+                    return -LX_EINVAL;      /* 首条装不下：不消费 */
+                }
+                break;
+            }
+            if(arkrtos_copy_to_user((void *)(unsigned long)(ua + written),
+                                    e->raw, rec) != 0)
+            {
+                if(written == 0u)
+                {
+                    return -LX_EFAULT;
+                }
+                break;
+            }
+            g->ev_head = (uint8)(((uint32)g->ev_head + 1u) %
+                                 (uint32)LX_FAN_EVQ_MAX);
+            g->ev_cnt--;
+            written += rec;
+        }
+        return (int32)written;
+    }
+    if(g->overflow != 0u)
+    {
+        uint8 buf[24];
+
+        if(want < 24u)
+        {
+            return -LX_EINVAL;
+        }
+        lx_fan_ev_build(buf, 24u, (uint32)LX_FAN_Q_OVERFLOW, 0);
+        if(arkrtos_copy_to_user((void *)ua, buf, 24u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        g->overflow = 0u;
+        return 24;
+    }
+    if((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u)
+    {
+        return -LX_EAGAIN;
+    }
+    if(lx_sig_pending_unblocked() != 0u)
+    {
+        return -LX_EINTR;
+    }
+    if(arkrtos_port_svc_restart(p_ctx) != 0)
+    {
+        return -LX_EAGAIN;
+    }
+    (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
+    return LX_RET_RETRY;
+}
 
 static int32 lx_fanotify_init(void *p_ctx)
 {
     uint32 flags         = (uint32)(ARKRTOS_SVC_ARG(p_ctx, 0u) & 0xFFFFFFFFul);
     uint32 event_f_flags = (uint32)(ARKRTOS_SVC_ARG(p_ctx, 1u) & 0xFFFFFFFFul);
+    int32  oi;
+    int32  fd;
+    uint32 fl;
+    uint32 k;
 
-    (void)event_f_flags;
-    /* 本层无 CAP_SYS_ADMIN：带任一 admin 位即 -EPERM。 */
+    /* 判序按 WSL 6.18 实测：admin → 无 report 位 → 未知位 → MNT 组合 →
+     * NAME 需 DIR_FID → TARGET 需 FID|DIR_FID|NAME → event_f_flags → MNT。 */
     if((flags & (uint32)LX_FAN_ADMIN_INIT_FLAGS) != 0u)
     {
         return -LX_EPERM;
     }
-    /* 需要一份「完整」的 fid_mode：DIR_FID 必须配 NAME，或带 FAN_REPORT_FID。
-     * 不完整（如只有 DIR_FID）与「全空」都 -EPERM。 */
-    if(((flags & (uint32)LX_FAN_REPORT_DIR_FID) != 0u) &&
-       ((flags & (uint32)LX_FAN_REPORT_NAME) != 0u))
+    if((flags & (uint32)LX_FAN_REPORT_ANY) == 0u)
     {
-        return -LX_ENOSYS;      /* 能走到建组：本层没有 fsnotify 事件源 */
+        return -LX_EPERM;
     }
-    if((flags & (uint32)LX_FAN_REPORT_FID) != 0u)
+    if((flags & ~(uint32)LX_FAN_INIT_WHITELIST) != 0u)
     {
-        return -LX_ENOSYS;
+        return -LX_EINVAL;
     }
-    return -LX_EPERM;
+    if(((flags & (uint32)LX_FAN_REPORT_MNT) != 0u) &&
+       ((flags & (uint32)LX_FAN_FID_MODE_BITS) != 0u))
+    {
+        return -LX_EINVAL;
+    }
+    if(((flags & (uint32)LX_FAN_REPORT_NAME) != 0u) &&
+       ((flags & (uint32)LX_FAN_REPORT_DIR_FID) == 0u))
+    {
+        return -LX_EINVAL;
+    }
+    if(((flags & (uint32)LX_FAN_REPORT_TARGET_FID) != 0u) &&
+       ((flags & (uint32)LX_FAN_FID_MODE_BITS) !=
+        (uint32)LX_FAN_FID_MODE_BITS))
+    {
+        return -LX_EINVAL;
+    }
+    if(((event_f_flags & ~0x1C9C03u) != 0u) ||
+       ((event_f_flags & 3u) == 3u))
+    {
+        return -LX_EINVAL;
+    }
+    if((flags & (uint32)LX_FAN_REPORT_MNT) != 0u)
+    {
+        return -LX_ENOSYS;      /* 无 mount ns / attach-detach 事件源（边界） */
+    }
+    for(oi = 0; oi < (int32)LX_FAN_MAX; oi++)
+    {
+        if(s_fan[oi].used == 0u)
+        {
+            break;
+        }
+    }
+    if(oi >= (int32)LX_FAN_MAX)
+    {
+        return -LX_ENFILE;
+    }
+    for(k = 0u; k < (uint32)sizeof(lx_fan_t); k++)
+    {
+        ((uint8 *)&s_fan[oi])[k] = 0u;
+    }
+    s_fan[oi].used       = 1u;
+    s_fan[oi].refs       = 1u;
+    s_fan[oi].fid_mode   = (uint16)(flags & (uint32)LX_FAN_FID_MODE_BITS);
+    s_fan[oi].init_flags = flags;
+    fl = 0u;
+    if((flags & (uint32)LX_FAN_NONBLOCK) != 0u)
+    {
+        fl |= (uint32)LX_FOBJ_NONBLOCK;
+    }
+    if((flags & (uint32)LX_FAN_CLOEXEC) != 0u)
+    {
+        fl |= (uint32)LX_FOBJ_CLOEXEC;
+    }
+    fd = lx_fd_install((uint8)LX_FD_FANOTIFY, (uint8)oi, fl);
+    if(fd < 0)
+    {
+        s_fan[oi].used = 0u;
+        return fd;
+    }
+    return fd;
 }
 
 static int32 lx_fanotify_mark(void *p_ctx)
@@ -36122,9 +37013,22 @@ static int32 lx_fanotify_mark(void *p_ctx)
     int32  fd    = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
     uint32 flags = (uint32)(ARKRTOS_SVC_ARG(p_ctx, 1u) & 0xFFFFFFFFul);
     unsigned long umask = ARKRTOS_SVC_ARG(p_ctx, 2u);
+    int32  dirfd = (int32)ARKRTOS_SVC_ARG(p_ctx, 3u);
     uint32 mask;
     uint32 mark_type;
     uint32 cmd;
+    char   path[LX_PATH_MAX];
+    uint32 size = 0u;
+    uint32 mode = 0u;
+    int32  idx;
+    int32  oi;
+    int32  rc;
+    uint32 mi;
+    uint32 slot = 0xFFFFFFFFu;
+    uint8  isdir;
+    uint8  has_ignore;
+    lx_fan_t      *g;
+    lx_fan_mark_t *m;
 
 #if defined(__SIZEOF_LONG__) && (__SIZEOF_LONG__ > 4)
     if((uint32)(umask >> 32) != 0u)
@@ -36168,16 +37072,134 @@ static int32 lx_fanotify_mark(void *p_ctx)
     {
         return -LX_EINVAL;
     }
-    /* fdget：fd 不存在 -EBADF；合法但不是 fanotify fd（本层从不建 fanotify
-     * fd）走 f_op 判别 → -EINVAL。0/1/2 恒为已打开的控制台对象，也算「合法
-     * 非 fanotify」。 */
     if(fd < 0) { return -LX_EBADF; }
     if(fd <= 2)
     {
         return -LX_EINVAL;
     }
-    if(lx_fd_find(fd) < 0) { return -LX_EBADF; }
-    return -LX_EINVAL;
+    idx = lx_fd_find(fd);
+    if(idx < 0) { return -LX_EBADF; }
+    if(s_fd[idx].kind != (uint8)LX_FD_FANOTIFY)
+    {
+        return -LX_EINVAL;
+    }
+    oi = (int32)s_fd[idx].pipe;
+    if((oi < 0) || (oi >= (int32)LX_FAN_MAX) || (s_fan[oi].used == 0u))
+    {
+        return -LX_EBADF;
+    }
+    g = &s_fan[oi];
+    if(cmd == (uint32)LX_FAN_MARK_FLUSH)
+    {
+        for(mi = 0u; mi < (uint32)LX_FAN_MARK_MAX; mi++)
+        {
+            g->marks[mi].used = 0u;
+            g->marks[mi].mask = 0u;
+            g->marks[mi].ignored_mask = 0u;
+            g->marks[mi].path[0] = 0;
+        }
+        return 0;
+    }
+    rc = lx_copy_path(p_ctx, 4u, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    rc = lx_dirfd_check(dirfd, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(arkrtos_vfs_app_stat(path, &size, &mode) < 0)
+    {
+        /* T75 边界：memfd 为合成命名空间 "/memfd:<name>"，VFS 无节点；
+         * 仅当路径形如 "/memfd:<非空>" 时按普通文件接受 mark。 */
+        if((path[0] == '/') && (path[1] == 'm') && (path[2] == 'e') &&
+           (path[3] == 'm') && (path[4] == 'f') && (path[5] == 'd') &&
+           (path[6] == ':') && (path[7] != 0))
+        {
+            size = 0u;
+            mode = (uint32)ARKRTOS_VFS_S_IFREG;
+        }
+        else
+        {
+            return -LX_ENOENT;
+        }
+    }
+    isdir = ((mode & (uint32)ARKRTOS_VFS_S_IFDIR) != 0u) ? 1u : 0u;
+    if(((flags & (uint32)LX_FAN_MARK_ONLYDIR) != 0u) && (isdir == 0u))
+    {
+        return -LX_ENOTDIR;
+    }
+    if((flags & ((uint32)LX_FAN_MARK_MOUNT |
+                 (uint32)LX_FAN_MARK_FILESYSTEM)) != 0u)
+    {
+        return -LX_EPERM;
+    }
+    for(mi = 0u; mi < (uint32)LX_FAN_MARK_MAX; mi++)
+    {
+        if((g->marks[mi].used != 0u) &&
+           (lx_streq(g->marks[mi].path, path) != 0u))
+        {
+            slot = mi;
+            break;
+        }
+    }
+    if(cmd == (uint32)LX_FAN_MARK_REMOVE)
+    {
+        if(slot == 0xFFFFFFFFu)
+        {
+            return -LX_ENOENT;
+        }
+        m = &g->marks[slot];
+        m->used = 0u;
+        m->mask = 0u;
+        m->ignored_mask = 0u;
+        m->path[0] = 0;
+        return 0;
+    }
+    has_ignore = (((flags & (uint32)LX_FAN_MARK_IGNORED_MASK) != 0u) ||
+                  ((flags & (uint32)LX_FAN_MARK_IGNORE) != 0u)) ? 1u : 0u;
+    if(slot == 0xFFFFFFFFu)
+    {
+        for(mi = 0u; mi < (uint32)LX_FAN_MARK_MAX; mi++)
+        {
+            if(g->marks[mi].used == 0u)
+            {
+                slot = mi;
+                break;
+            }
+        }
+        if(slot == 0xFFFFFFFFu)
+        {
+            return -LX_ENOSPC;
+        }
+        m = &g->marks[slot];
+        m->used = 1u;
+        m->mask = 0u;
+        m->ignored_mask = 0u;
+        lx_copy_str(m->path, (uint32)sizeof(m->path), path);
+    }
+    else
+    {
+        m = &g->marks[slot];
+        if((flags & (uint32)LX_FAN_MARK_EVICTABLE) != 0u)
+        {
+            return -LX_EEXIST;      /* 已有 mark 上加 EVICTABLE */
+        }
+    }
+    m->isdir = isdir;
+    m->flags = flags;
+    if(has_ignore != 0u)
+    {
+        m->ignored_mask = mask;
+    }
+    else
+    {
+        m->mask = mask;
+        m->ignored_mask = 0u;
+    }
+    return 0;
 }
 
 /* 号表分派。返回非 0 表示「这次调用已经结束、调用方直接 return 1」——只有
@@ -37478,6 +38500,7 @@ static uint8 lx_aio_poll_kind_ok(int32 idx)
     case LX_FD_SOCKPAIR:
     case LX_FD_MQ:
     case LX_FD_PIDFD:
+    case LX_FD_FANOTIFY:
         return 1u;
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     case LX_FD_INOTIFY:
@@ -37590,6 +38613,17 @@ static uint16 lx_aio_poll_revents(uint32 fd, uint16 mask)
             if(lx_pidfd_gone((int32)s_fd[idx].pipe) != 0u)
             {
                 raw |= (uint16)LX_AIO_POLLIN;
+            }
+            break;
+        case LX_FD_FANOTIFY:
+            {
+                uint8 oi = s_fd[idx].pipe;
+
+                if((oi < LX_FAN_MAX) && (s_fan[oi].used != 0u) &&
+                   ((s_fan[oi].ev_cnt > 0u) || (s_fan[oi].overflow != 0u)))
+                {
+                    raw |= (uint16)LX_AIO_POLLIN;
+                }
             }
             break;
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
@@ -37865,6 +38899,7 @@ static int32 lx_aio_precheck(const uint8 *iocb, uint16 op, int32 idx)
         switch(kind)
         {
         case LX_FD_INOTIFY:
+        case LX_FD_FANOTIFY:
         case LX_FD_EPOLL:
         case LX_FD_PIDFD:
         case LX_FD_SECMEM:
