@@ -69,3 +69,9 @@ WSL 6.18 实测读数（x86_64 内核 6.18.58.1-microsoft-standard-WSL2，用户
 - `kernelsrc/src/arkrtos_linux_abi.c`：`LX_MNT_*`/`LX_MS_MGC_*`/`LX_MS_NOUSER` 常量；`lx_mount_priv()`/`lx_umount2_priv()`/`lx_chroot_priv()` 三处理函数；`s_lx_unsup[]` 删除 39/40/51 三行（24→21 行）；`lx_unsup_precheck` 删除 umount2 分支（只留 swapon）；`lx_dispatch` 加三个 case。
 - `kernelsrc/tests/test_linux_abi_host.c`：`T_NR_UMOUNT2`/`T_NR_CHROOT` 宏、`t_t78` 用例（含反假绿）与 main 接线；T30 旧 mount 断言订正。
 - 路线图 §3/§3.2/§7 与 `docs/已知限制.md` 回填。
+
+## 4. 实现附记（读数后事实订正，不改 §2 判据数值）
+
+1. 宿主为 mingw32 32 位 x86（`unsigned long` 仅 32 位），`flags >> 32` 在 32 位宿主触发 shift-count-overflow/UB；实现改为 `(flags & ~0xFFFFFFFFul) != 0ul`（32 位宿主恒假，64 位 LA64 目标仍能捕获 >32 位 flags）。因此 §2 判据 4 的 `0x100000000`/`0x8000000000000000`/`0xdeadbeef00000000` 三个 >32 位用例在 32 位宿主不可表达，由 64 位目标编译面覆盖（WSL 读数已记 §1.1），宿主 `t_t78` 不构造该用例、不假绿。
+2. §1.2 边界 13 的旧断言订正事实落点：`mount` 空路径旧断言在 T2f（非 T30），由 `-EPERM` 改为 `-ENOENT`；T30 旧 `umount2(NULL)` 由 `-EPERM` 改为 `-EFAULT`；T30 `chroot` 用例前补 `g_stat_mode = T_ST_IFDIR | T_ST_0755` 以保留 `-EPERM`（能力门终判）断言，语义与判据 13 一致。
+3. 实测读数（2026-12-18）：八档宿主 default **12205**（较 T77 +56）/ socket **18316**（+56）/ 64 **17756**（+56）/ fork **12991**（+55，非 FORK 档 ptrace 断言不计）/ combo **18482**（+56）/ sigio **12205**（+56）/ sigio_socket **18497**（+56）/ sigio_64 **17937**（+56）checks、0 failed，八档构建 0 告警（仅既有 `ARKRTOS_IMAGE_SIGN_KEY` 重复定义提示）；覆盖率 13 档并集 **97.68%**（基线 97.60 保持、未 `--update`）；`linux_abi_gate` 14 passed / 0 failed；`warn_gate` 322 TU 零告警；`icount_stack_gate` 10 passed / 0 failed；全量 `ci_gate.py --jobs 8 --timeout 2400` **141 passed / 2 failed / 0 skipped**（失败：`api-doc` 因 17 个用户 WIP 导致 `docs/api/Ark RTOS API参考.md` stale，预期失败不提交；`imx6ul-linux` 同 T74/T75/T76/T77 既有失败：`QEMU-A7-LINUX-GATE FAIL (reading)`，输出为 `[W] clobber round=84/85` 等既有数字，根因 `arkrtos_log.c` 在 17 个用户 WIP 清单内本批未改，按先例如实记录，非本批功能回归；其余 141 项含 `linux-abi-host`/`warn-clean`/`coverage-host`/`icount-stack`/`doc-index`/`single-address-source` 全过）。

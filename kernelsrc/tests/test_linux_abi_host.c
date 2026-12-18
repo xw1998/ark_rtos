@@ -223,7 +223,9 @@ int main(void)
 #define T_NR_SETDOMAINNAME (162u)
 #define T_NR_EPOLL_CREATE1 (20u)
 #define T_NR_GETXATTR      (8u)
+#define T_NR_UMOUNT2       (39u)
 #define T_NR_MOUNT         (40u)
+#define T_NR_CHROOT        (51u)
 #define T_NR_REBOOT        (142u)
 /* T3 信号面（2026-12-11）：sigaltstack / rt_sigtimedwait / rt_sigqueueinfo。 */
 #define T_NR_SIGALTSTACK       (132u)
@@ -11750,7 +11752,7 @@ static void t_compat_t2f(t_ctx *c)
                u_ptr(T_DATA_OFF), 16UL);
     ck_ret(c, -T_ENOENT, "getxattr 空路径 → -ENOENT（路径先解析）");
     (void)call(c, T_NR_MOUNT, 0UL, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL);
-    ck_ret(c, -T_EPERM, "mount → -EPERM（特权/子系统）");
+    ck_ret(c, -T_ENOENT, "mount 空路径 -> -ENOENT（T78 判序对齐，Linux 同序）");
     (void)call(c, T_NR_REBOOT, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_EPERM, "reboot → -EPERM");
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
@@ -49280,6 +49282,185 @@ static void t_t77(t_ctx *c)
 #endif
 }
 
+/* ================================================== T78：特权表态号判序对齐
+ * mount(40)/umount2(39)/chroot(51) 按 WSL2 6.18 实测与 Linux 6.12/7.3 源码
+ * 把能力门之前的判序对齐（字符串/数据拷贝 -> 路径存在性 -> flags/目录/权限
+ * -> -EPERM），不造挂载/卸载/chroot 效果；其余 21 行表态号保持原表态。
+ * 判据见 docs/Linux二进制100%兼容-T78-特权表态号判序对齐-选型与判据.md §2。 */
+static void t_t78(t_ctx *c)
+{
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+    g_stat_path[0] = 0;
+
+    /* ---- mount：type/dev/data 拷贝先于路径（Linux SYSCALL_DEFINE5 序） ---- */
+    u_put_str(T_PATH_OFF, "/dir");
+    (void)call5(c, T_NR_MOUNT, 0UL, u_ptr(T_PATH_OFF), u_ptr(U_SIZE), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T78: mount type 坏指针 -> -EFAULT");
+    (void)call5(c, T_NR_MOUNT, u_ptr(U_SIZE), u_ptr(T_PATH_OFF),
+                u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T78: mount dev 坏指针 -> -EFAULT");
+    (void)call5(c, T_NR_MOUNT, 0UL, u_ptr(T_PATH_OFF), 0UL, 0UL, u_ptr(U_SIZE));
+    ck_ret(c, -T_EFAULT, "T78: mount data 坏指针 -> -EFAULT");
+
+    /* type/dev 超过层内 cap（64）无 NUL -> Linux strndup_user 的 -EINVAL */
+    memset(&g_user[T_STR_OFF], 'A', 65u);
+    (void)call5(c, T_NR_MOUNT, 0UL, u_ptr(T_PATH_OFF), u_ptr(T_STR_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T78: mount type 超 cap 无 NUL -> -EINVAL");
+    (void)call5(c, T_NR_MOUNT, u_ptr(T_STR_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T78: mount dev 超 cap 无 NUL -> -EINVAL");
+
+    /* ---- mount 路径：不要求目录，缺失 -ENOENT ---- */
+    (void)call5(c, T_NR_MOUNT, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T78: mount dir NULL -> -EFAULT");
+    u_put_str(T_PATH_OFF, "");
+    (void)call5(c, T_NR_MOUNT, 0UL, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "T78: mount 空路径 -> -ENOENT");
+    g_stat_rc = -1;
+    u_put_str(T_PATH_OFF, "/no_such");
+    (void)call5(c, T_NR_MOUNT, 0UL, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "T78: mount 路径不存在 -> -ENOENT");
+    (void)call5(c, T_NR_MOUNT, 0UL, u_ptr(T_PATH_OFF), 0UL, 0x80000000UL, 0UL);
+    ck_ret(c, -T_ENOENT, "T78: mount 不存在路径 + MS_NOUSER -> -ENOENT（路径先）");
+    g_stat_rc = 0;
+
+    /* 普通文件路径照 Linux 不拦（/etc/passwd 实测 EPERM） */
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    u_put_str(T_PATH_OFF, "/dir");
+    (void)call5(c, T_NR_MOUNT, 0UL, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T78: mount 普通文件路径 -> -EPERM");
+    ck(strcmp(g_stat_path, "/dir") == 0,
+       "T78: mount 把归一后的路径交给 VFS stat");
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+
+    /* ---- mount flags：MS_MGC 剥魔法 -> MS_NOUSER / 高位 -> -EINVAL ---- */
+    (void)call5(c, T_NR_MOUNT, 0UL, u_ptr(T_PATH_OFF), 0UL, 0x80000000UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T78: mount MS_NOUSER -> -EINVAL");
+    (void)call5(c, T_NR_MOUNT, 0UL, u_ptr(T_PATH_OFF), 0UL, 0xc0ed0000UL, 0UL);
+    ck_ret(c, -T_EPERM, "T78: mount MS_MGC_VAL 剥魔法 -> -EPERM");
+    (void)call5(c, T_NR_MOUNT, 0UL, u_ptr(T_PATH_OFF), 0UL, 0xc0ed0001UL, 0UL);
+    ck_ret(c, -T_EPERM, "T78: mount MS_MGC 标志位保留低 16 位 -> -EPERM");
+    (void)call5(c, T_NR_MOUNT, 0UL, u_ptr(T_PATH_OFF), 0UL, 0x40000000UL, 0UL);
+    ck_ret(c, -T_EPERM, "T78: mount 合法 flags -> -EPERM");
+
+    /* 不写用户内存：data 哨兵不被踩 */
+    g_user[T_DATA_OFF] = 0x5Au;
+    u_put_str(T_STR_OFF, "opts");
+    (void)call5(c, T_NR_MOUNT, 0UL, u_ptr(T_PATH_OFF), 0UL, 0UL,
+                u_ptr(T_STR_OFF));
+    ck_ret(c, -T_EPERM, "T78: mount 合法 data 指针 -> -EPERM");
+    ck_u((unsigned long)g_user[T_DATA_OFF], 0x5Au, "T78: mount 不改用户内存");
+
+    /* ---- umount2：flags 白名单先于路径 ---- */
+    g_stat_rc = -1;
+    u_put_str(T_PATH_OFF, "/no_such");
+    (void)call(c, T_NR_UMOUNT2, u_ptr(T_PATH_OFF), 0xdeadbeefUL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T78: umount2 非法 flags 先于路径 -> -EINVAL");
+    (void)call(c, T_NR_UMOUNT2, u_ptr(T_PATH_OFF), 0x10UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T78: umount2 0x10 非法 flags -> -EINVAL");
+    (void)call(c, T_NR_UMOUNT2, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "T78: umount2 路径不存在 -> -ENOENT");
+    (void)call(c, T_NR_UMOUNT2, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T78: umount2 NULL 路径 -> -EFAULT");
+    u_put_str(T_PATH_OFF, "");
+    (void)call(c, T_NR_UMOUNT2, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "T78: umount2 空路径 -> -ENOENT");
+    g_stat_rc = 0;
+    u_put_str(T_PATH_OFF, "dir");
+    (void)call(c, T_NR_UMOUNT2, u_ptr(T_PATH_OFF), 0x0fUL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T78: umount2 相对路径 + 白名单 flags -> -EPERM");
+    ck(strcmp(g_stat_path, "/dir") == 0,
+       "T78: umount2 相对路径按 cwd 归一为 /dir");
+    memset(&g_user[T_PATH_OFF], 'B', 65u);
+    (void)call(c, T_NR_UMOUNT2, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENAMETOOLONG, "T78: umount2 路径超长 -> -ENAMETOOLONG");
+
+    /* ---- chroot：路径类型 -> 执行位 -> EPERM ---- */
+    u_put_str(T_PATH_OFF, "/dir");
+    (void)call(c, T_NR_CHROOT, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T78: chroot NULL 路径 -> -EFAULT");
+    g_stat_rc = -1;
+    (void)call(c, T_NR_CHROOT, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "T78: chroot 不存在 -> -ENOENT");
+    g_stat_rc = 0;
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    (void)call(c, T_NR_CHROOT, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOTDIR, "T78: chroot 普通文件 -> -ENOTDIR");
+    g_stat_mode = (uint32)T_ST_IFDIR;               /* 0666 目录：无 x 位 */
+    (void)call(c, T_NR_CHROOT, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EACCES, "T78: chroot 无执行位目录 -> -EACCES");
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+    (void)call(c, T_NR_CHROOT, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T78: chroot 合法目录 -> -EPERM");
+    ck(strcmp(g_stat_path, "/dir") == 0,
+       "T78: chroot 把归一后路径交给 VFS stat");
+    u_put_str(T_PATH_OFF, "dir");
+    (void)call(c, T_NR_CHROOT, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T78: chroot 相对路径 -> -EPERM");
+    ck(strcmp(g_stat_path, "/dir") == 0,
+       "T78: chroot 相对路径归一为 /dir");
+    u_put_str(T_PATH_OFF, "");
+    (void)call(c, T_NR_CHROOT, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "T78: chroot 空路径 -> -ENOENT");
+
+    /* ---- 其余 21 行表态号保持原表态 ---- */
+    (void)call(c, 41UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T78: pivot_root(41) 保持 -EPERM");
+    (void)call(c, 58UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T78: vhangup(58) 保持 -EPERM");
+    (void)call(c, 89UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T78: acct(89) 保持 -EPERM");
+    (void)call(c, 104UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T78: kexec_load(104) 保持 -EPERM");
+    (void)call(c, 105UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T78: init_module(105) 保持 -EPERM");
+    (void)call(c, 106UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T78: delete_module(106) 保持 -EPERM");
+    (void)call(c, T_NR_REBOOT, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T78: reboot(142) 保持 -EPERM");
+    (void)call(c, 224UL, 0UL, 0x80000UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T78: swapon(224) 非法 flags -> -EINVAL");
+    (void)call(c, 224UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T78: swapon(224) 合法 flags -> -EPERM");
+    (void)call(c, 225UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T78: swapoff(225) 保持 -EPERM");
+    (void)call(c, 273UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T78: finit_module(273) 保持 -EPERM");
+    (void)call(c, 294UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T78: kexec_file_load(294) 保持 -EPERM");
+    (void)call(c, 42UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T78: nfsservctl(42) 保持 -ENOSYS");
+    (void)call(c, 244UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T78: arch_specific_syscall(244) 保持 -ENOSYS");
+    (void)call(c, 288UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T78: pkey_mprotect(288) 保持 -ENOSYS");
+    (void)call(c, 289UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T78: pkey_alloc(289) 保持 -ENOSYS");
+    (void)call(c, 290UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T78: pkey_free(290) 保持 -ENOSYS");
+#if (ARKRTOS_USE_PAGING_SHM != 1)
+    {
+        uint32 i;
+
+        for(i = 194u; i <= 197u; i++)
+        {
+            (void)call(c, i, 0UL, 0UL, 0UL, 0UL);
+            ck_ret(c, -T_ENOSYS, "T78: 非 SHM 档 shm*(194-197) 保持 -ENOSYS");
+        }
+    }
+#endif
+#if (ARKRTOS_USE_LINUX_FORK != 1)
+    (void)call(c, 117UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T78: 非 FORK 档 ptrace(117) 保持 -ENOSYS");
+#endif
+
+    /* 收尾：夹具还原 */
+    g_stat_rc = 0;
+    g_stat_mode = 0u;
+    u_put_str(T_PATH_OFF, "");
+}
+
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 #if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
@@ -49722,7 +49903,7 @@ static void t_t30(t_ctx *c)
     (void)call(c, T30_NR_UMOUNT2, u_ptr(T_PATH_OFF), 0x80000000UL, 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "T30: umount2(bit31) -> -EINVAL");
     (void)call(c, T30_NR_UMOUNT2, 0UL, 0x1UL, 0UL, 0UL);
-    ck_ret(c, -T_EPERM, "T30: umount2(名=NULL) -> -EPERM（本层不解析路径，见文档边界）");
+    ck_ret(c, -T_EFAULT, "T30: umount2(名=NULL) -> -EFAULT（T78 判序对齐，Linux 同序）");
 
     /* ---- swapon(224)：mm/swapfile.c 第一行 flags 白名单，同样是 EINVAL 先于 EPERM ---- */
     u_put_str(T_PATH_OFF, "/swap");
@@ -49740,8 +49921,10 @@ static void t_t30(t_ctx *c)
     ck_ret(c, -T_EPERM, "T30: mount -> -EPERM");
     (void)call(c, T30_NR_PIVOT_ROOT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
     ck_ret(c, -T_EPERM, "T30: pivot_root -> -EPERM（may_mount 就是第一行）");
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
     (void)call(c, T30_NR_CHROOT, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
-    ck_ret(c, -T_EPERM, "T30: chroot -> -EPERM");
+    ck_ret(c, -T_EPERM, "T30: chroot 合法目录 -> -EPERM（T78 判序对齐，能力门）");
+    g_stat_mode = 0u;
     (void)call(c, T30_NR_VHANGUP, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_EPERM, "T30: vhangup -> -EPERM（capable 是第一条）");
     (void)call(c, T30_NR_ACCT, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
@@ -62433,6 +62616,7 @@ int main(void)
     t_t75(&c);
     t_t76(&c);
     t_t77(&c);
+    t_t78(&c);
 #if (ARKRTOS_USE_PAGING_DEMAND == 1)
     t_mapfixed(&c);
 #endif

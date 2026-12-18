@@ -36841,11 +36841,8 @@ typedef struct
 
 static const lx_unsup_t s_lx_unsup[] =
 {
-    {   39u, -LX_EPERM  },   /* umount2 */
-    {   40u, -LX_EPERM  },   /* mount */
     {   41u, -LX_EPERM  },   /* pivot_root */
     {   42u, -LX_ENOSYS },   /* nfsservctl */
-    {   51u, -LX_EPERM  },   /* chroot */
     {   58u, -LX_EPERM  },   /* vhangup */
     {   89u, -LX_EPERM  },   /* acct */
     {  104u, -LX_EPERM  },   /* kexec_load */
@@ -36891,19 +36888,17 @@ static int32 lx_unsup_lookup(uint32 num)
     return 0;
 }
 
-/* 表态号里有两个号的 Linux 第一判是「参数白名单」，判在能力门之前——
+/* 表态号里 swapon(224) 的 Linux 第一判是「参数白名单」，判在能力门之前——
  * 所以不能一律回 -EPERM，否则坏参数会拿到 EPERM 而不是 EINVAL。
  *
- *   umount2(39)：fs/namespace.c ksys_umount() 第一行
- *     `if (flags & ~(MNT_FORCE|MNT_DETACH|MNT_EXPIRE|UMOUNT_NOFOLLOW)) return -EINVAL;`
- *     MNT_FORCE=1 / MNT_DETACH=2 / MNT_EXPIRE=4 / UMOUNT_NOFOLLOW=8；
- *     白名单过了才走 user_path_at() 与 can_umount() 的 may_mount() -> -EPERM。
  *   swapon(224)：mm/swapfile.c SYSCALL_DEFINE2(swapon) 第一行
  *     `if (swap_flags & ~SWAP_FLAGS_VALID) return -EINVAL;`
  *     SWAP_FLAGS_VALID = PRIO_MASK(0x7fff)|PREFER(0x8000)|DISCARD(0x10000)
  *     |DISCARD_ONCE(0x20000)|DISCARD_PAGES(0x40000)；同样判在 capable() 之前。
  * 其余表态号的 Linux 第一判就是能力门（capable/ns_capable/may_mount），
- * 本层 capget 全 0 时 -EPERM 即正确答复，不需要前置校验。 */
+ * 本层 capget 全 0 时 -EPERM 即正确答复，不需要前置校验。
+ * （umount2(39) 原在此处只判 flags；T78 起与 mount(40)/chroot(51) 一起由
+ * 各自处理函数做完整的能力门前判序，见下方 lx_mount_priv 等。） */
 #define LX_MNT_FORCE                (0x00000001ul)
 #define LX_MNT_DETACH               (0x00000002ul)
 #define LX_MNT_EXPIRE               (0x00000004ul)
@@ -36921,20 +36916,166 @@ static int32 lx_unsup_lookup(uint32 num)
                                      LX_SWAP_FLAG_DISCARD_ONCE | \
                                      LX_SWAP_FLAG_DISCARD_PAGES)
 
-/* 表态号的前置参数判序：只有上面这两个号有「判在能力门之前」的参数闸门。
+/* ---- T78：§3.2 剩余表态号判序对齐（mount/umount2/chroot）----
+ * WSL2 6.18 探针 + Linux 6.12/7.3 源码判序：能力门（恒 EPERM）之前的参
+ * 数/字符串/数据拷贝、路径解析与存在性、flags/目录/权限校验都是真判，
+ * 按顺序先回 EFAULT/ENOENT/ENOTDIR/EACCES/EINVAL，全部通过才 -EPERM。
+ * 本层不造挂载/卸载/chroot 效果（永远不返回 0，不写任何状态）。 */
+#define LX_MS_MGC_MSK               (0xffff0000ul)
+#define LX_MS_MGC_VAL               (0xc0ed0000ul)
+#define LX_MS_NOUSER                (0x80000000ul)
+
+/* mount 的 type/dev 字符串：NULL 允许；坏指针 -EFAULT；cap 内无 NUL 按
+ * Linux strndup_user 回 -EINVAL（不是路径类的 -ENAMETOOLONG）。 */
+static int32 lx_mount_str(unsigned long uaddr)
+{
+    char tmp[LX_PATH_MAX];
+    int32 rc;
+
+    if(uaddr == 0u)
+    {
+        return 0;
+    }
+    rc = lx_copy_user_str(uaddr, tmp, (uint32)sizeof(tmp));
+    if(rc == -LX_ENAMETOOLONG)
+    {
+        return -LX_EINVAL;
+    }
+    return rc;
+}
+
+/* mount 的 data：NULL 允许；非 NULL 只验首字节可读（Linux 整页首字节不可读
+ * 才 EFAULT，本层不解析选项内容）。 */
+static int32 lx_mount_data(unsigned long uaddr)
+{
+    uint8 b = 0u;
+
+    if(uaddr == 0u)
+    {
+        return 0;
+    }
+    if(arkrtos_copy_from_user(&b, (const void *)(unsigned long)uaddr, 1u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    return 0;
+}
+
+static int32 lx_mount_priv(void *p_ctx)
+{
+    char path[LX_PATH_MAX];
+    arkrtos_vfs_app_meta_t meta;
+    unsigned long flags;
+    int32 rc;
+
+    rc = lx_mount_str(ARKRTOS_SVC_ARG(p_ctx, 2u));   /* type */
+    if(rc != 0)
+    {
+        return rc;
+    }
+    rc = lx_mount_str(ARKRTOS_SVC_ARG(p_ctx, 0u));   /* dev_name */
+    if(rc != 0)
+    {
+        return rc;
+    }
+    rc = lx_mount_data(ARKRTOS_SVC_ARG(p_ctx, 4u));  /* data */
+    if(rc != 0)
+    {
+        return rc;
+    }
+    rc = lx_copy_path(p_ctx, 1u, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    rc = lx_dirfd_check((int32)LX_AT_FDCWD, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(arkrtos_vfs_app_stat_meta(path, &meta) < 0)
+    {
+        return -LX_ENOENT;
+    }
+    flags = ARKRTOS_SVC_ARG(p_ctx, 3u);
+    if((flags & LX_MS_MGC_MSK) == LX_MS_MGC_VAL)
+    {
+        flags &= ~LX_MS_MGC_MSK;
+    }
+    if((flags & ~0xFFFFFFFFul) != 0ul)
+    {
+        return -LX_EINVAL;
+    }
+    if((flags & LX_MS_NOUSER) != 0ul)
+    {
+        return -LX_EINVAL;
+    }
+    return -LX_EPERM;
+}
+
+static int32 lx_umount2_priv(void *p_ctx)
+{
+    char path[LX_PATH_MAX];
+    arkrtos_vfs_app_meta_t meta;
+    unsigned long flags = ARKRTOS_SVC_ARG(p_ctx, 1u) & 0xFFFFFFFFul;
+    int32 rc;
+
+    if((flags & ~LX_UMOUNT_FLAGS_VALID) != 0ul)
+    {
+        return -LX_EINVAL;
+    }
+    rc = lx_copy_path(p_ctx, 0u, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    rc = lx_dirfd_check((int32)LX_AT_FDCWD, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(arkrtos_vfs_app_stat_meta(path, &meta) < 0)
+    {
+        return -LX_ENOENT;
+    }
+    return -LX_EPERM;
+}
+
+static int32 lx_chroot_priv(void *p_ctx)
+{
+    char path[LX_PATH_MAX];
+    arkrtos_vfs_app_meta_t meta;
+    int32 rc;
+
+    rc = lx_copy_path(p_ctx, 0u, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    rc = lx_dirfd_check((int32)LX_AT_FDCWD, path, (uint32)sizeof(path));
+    if(rc != 0)
+    {
+        return rc;
+    }
+    if(arkrtos_vfs_app_stat_meta(path, &meta) < 0)
+    {
+        return -LX_ENOENT;
+    }
+    if((meta.mode & (uint32)ARKRTOS_VFS_S_IFDIR) == 0u)
+    {
+        return -LX_ENOTDIR;
+    }
+    if((meta.mode & 0x49u) == 0u)
+    {
+        return -LX_EACCES;
+    }
+    return -LX_EPERM;
+}
+
+/* 表态号的前置参数判序：只剩 swapon 一个号有「判在能力门之前」的参数闸门。
  * 返回 0 表示「没有前置否决」，交回表态表给 errno。 */
 static int32 lx_unsup_precheck(uint32 num, void *p_ctx)
 {
-    if(num == (uint32)LX_SYS_UMOUNT2)
-    {
-        unsigned long flags = ARKRTOS_SVC_ARG(p_ctx, 1u) & 0xFFFFFFFFul;
-
-        if((flags & ~LX_UMOUNT_FLAGS_VALID) != 0ul)
-        {
-            return -LX_EINVAL;
-        }
-        return 0;
-    }
     if(num == (uint32)LX_SYS_SWAPON)
     {
         unsigned long flags = ARKRTOS_SVC_ARG(p_ctx, 1u) & 0xFFFFFFFFul;
@@ -48178,6 +48319,15 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         break;
     case LX_SYS_USERFAULTFD:
         rc = lx_userfaultfd(p_svc_ctx);
+        break;
+    case LX_SYS_UMOUNT2:
+        rc = lx_umount2_priv(p_svc_ctx);
+        break;
+    case LX_SYS_MOUNT:
+        rc = lx_mount_priv(p_svc_ctx);
+        break;
+    case LX_SYS_CHROOT:
+        rc = lx_chroot_priv(p_svc_ctx);
         break;
 #if (ARKRTOS_USE_LINUX_FORK == 1)
     case LX_SYS_PTRACE:
