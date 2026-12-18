@@ -1491,6 +1491,7 @@ static uint32 g_file_len;
 static int32  g_read_rc;
 static int    g_synth_any;
 static char   g_read_path[64];
+static int    g_read_fail_after = -1;
 
 int32 arkrtos_vfs_read_at(const char *path, uint8 *buf, uint32 len, uint32 off,
                           uint32 *out_len)
@@ -1504,6 +1505,15 @@ int32 arkrtos_vfs_read_at(const char *path, uint8 *buf, uint32 len, uint32 off,
     }
     memcpy(g_read_path, path, n);
     g_read_path[n] = 0;
+    if(g_read_fail_after >= 0)
+    {
+        if(g_read_fail_after == 0)
+        {
+            g_read_fail_after = -1;
+            return -1;
+        }
+        g_read_fail_after--;
+    }
 
     if(g_read_rc != 0)
     {
@@ -1974,10 +1984,11 @@ uint32 arkrtos_log_ring_dump(void (*put)(const char *data, uint32 len, void *arg
  * 产物构建里 arkrtos_log.c 的真实实现会顶掉它们（本文件只在宿主用例里编译）。 */
 static char   g_ring_buf[256];
 static uint32 g_ring_len;
+static uint32 g_ring_cap = 256u;
 
 uint32 arkrtos_log_ring_capacity(void)
 {
-    return (uint32)sizeof(g_ring_buf);
+    return g_ring_cap;
 }
 
 uint32 arkrtos_log_ring_used(void)
@@ -62461,6 +62472,893 @@ static void t_t70cov(t_ctx *c)
 
 }
 
+/* T79-BEGIN */
+/* T79 覆盖率并集补全：可补路径逐个落断言，结构性不可达单列清单。 */
+
+#define T79_NR_MEMFD_CREATE (279u)
+#define T79_NR_UNLINKAT     (35u)
+#define T79_NR_LINKAT       (37u)
+#define T79_NR_FTRUNCATE    (46u)
+#define T79_NR_UNSHARE      (97u)
+#define T79_NR_SYSLOG       (116u)
+#define T79_NR_KILL         (129u)
+#define T79_NR_RT_SIGTIMEDWAIT (137u)
+#define T79_NR_CLOCK_GETTIME64 (403u)
+#define T79_NR_UTIMENSAT64  (412u)
+#define T79_NR_ARM_UNLINK   (4016u)
+#define T79_NR_ARM_MKDIR    (4017u)
+#define T79_NR_ARM_RMDIR    (4018u)
+#define T79_NR_ARM_RENAME   (4020u)
+
+#define T79_F_OFD_SETLK     (37u)
+#define T79_F_OFD_SETLKW    (38u)
+#define T79_F_GETLK         (5u)
+#define T79_F_SETLK         (6u)
+#define T79_F_SETLEASE      (1024u)
+#define T79_F_SET_RW_HINT   (1036u)
+#define T79_F_SETOWN        (8u)
+#define T79_F_SETFL         (4u)
+
+#define T79_O_ASYNC         (0x2000u)
+#define T79_RESOLVE_IN_ROOT (0x10ul)
+#define T79_BAD_HANDLER     (0x1000UL)
+#define T79_BAD_RESTORER    (0x2000UL)
+
+static void t79_reset(t_ctx *c)
+{
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1234567u;
+    g_stat_rc = 0;
+    g_stat_size = 1000u;
+    g_stat_mode = 0u;
+    g_stat_path[0] = 0;
+    g_meta_rc = 0;
+    g_vfs_rc = 0;
+    g_vfs_last = 0;
+    g_dir_open_rc = 0;
+    g_ring_len = 0u;
+    g_ring_cap = 256u;
+    g_read_fail_after = -1;
+    g_read_rc = 0;
+    g_synth_any = 0;
+    g_from_budget = -1;
+    g_to_budget = -1;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    g_block_ms = 0u;
+    g_wake_calls = 0;
+    g_wake_last = 0;
+    g_file_len = 0u;
+    g_write_rc = 0;
+    g_write_calls = 0;
+}
+
+static int32 t79_open(t_ctx *c, const char *path, unsigned long flags)
+{
+    g_stat_rc = 0;
+    g_stat_size = 1000u;
+    u_put_str(T_PATH_OFF, path);
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T_PATH_OFF), flags, 0UL);
+    return (int32)c->ret;
+}
+
+/* memfd write 的 EFAULT（拷贝失败、且非 ua==0 早退） */
+static void __attribute__((unused)) t79_memfd(t_ctx *c)
+{
+    int32 fd;
+
+    t79_reset(c);
+    u_put_str(T_PATH_OFF, "m79");
+    (void)call(c, T79_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 3, "memfd_create 返回首槽 fd 3");
+    fd = (int32)c->ret;
+    g_from_budget = 0;
+    (void)call(c, T_NR_WRITE, (unsigned long)fd, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, -T_EFAULT, "memfd write 拷贝失败回 -EFAULT");
+    g_from_budget = -1;
+}
+
+/* 管道阻塞写重放：已写 done>0 后用 ua==0 续写，优先交付已写入字节 */
+#if !defined(ARKRTOS_HOST_NO_PORT_RESTART) && !defined(ARKRTOS_HOST_PORT_RESTART_VAR)
+/* 这一档没有重放端口，整段不编。 */
+#else
+static void __attribute__((unused)) t79_pipe_done(t_ctx *c)
+{
+    uint32 fds[2];
+    uint32 i;
+
+    t79_reset(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "pipe2 建管道");
+    u_get(T_DATA_OFF, fds, 8u);
+    g_restart_rc = 0;
+    for(i = 0u; i < 300u; i++)
+    {
+        g_user[T_STR_OFF + i] = (uint8)(i & 0xFFu);
+    }
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T_STR_OFF),
+               300UL, 0UL);
+    ck_pending(c, "写 300 字节进 256 管道：满后登记重放");
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[1], 0UL, 300UL, 0UL);
+    ck_ret(c, 256, "重放后 ua==0：已写入的 256 字节优先交付");
+    g_restart_rc = -1;
+}
+#endif
+
+/* fcntl 记录锁：无效任务身份 / OFD 冲突无身份 / F_GETLK 写回失败 */
+static void __attribute__((unused)) t79_fcntl_lock(t_ctx *c)
+{
+    int32  fd3;
+
+#if (ARKRTOS_USE_LINUX_FORK != 1)
+    uint32 fds[2];
+    int32  fd4;
+
+    /* 1) 任务号 0：lx_rslk_forget 早退 + 管道 fd 拒绝 */
+    t79_reset(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "记录锁用例：建管道");
+    u_get(T_DATA_OFF, fds, 8u);
+    arkrtos_current_task_id = 0;
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 0, 10, 0u);
+    (void)fcntl_call(c, (unsigned long)fds[0], T_F_SETLK, u_ptr(T_FLK_OFF));
+    ck_ret(c, -T_EINVAL, "任务 0 对管道加锁：forget 早退后 -EINVAL");
+    arkrtos_current_task_id = 7;
+
+    /* 2) OFD 锁冲突且任务号 0：lx_rslk_sleep 不假装睡过 -> -EAGAIN */
+    t79_reset(c);
+    fd3 = t79_open(c, "/f79_ofd", 0UL);
+    ck((fd3 >= 3), "打开 fd3");
+    u_put_str(T_PATH_OFF, "/f79_ofd");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck((c->ret >= 3), "同路径再开 fd4");
+    fd4 = (int32)c->ret;
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 0, 10, 0u);
+    (void)fcntl_call(c, (unsigned long)fd4, T79_F_OFD_SETLK,
+                     u_ptr(T_FLK_OFF));
+    ck_ret(c, 0, "fd4 的 OFD 写锁成功");
+    arkrtos_current_task_id = 0;
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 0, 10, 0u);
+    (void)fcntl_call(c, (unsigned long)fd3, T79_F_OFD_SETLKW,
+                     u_ptr(T_FLK_OFF));
+    ck_ret(c, -T_EAGAIN, "任务 0 OFD 锁冲突：无身份不睡，回 -EAGAIN");
+    arkrtos_current_task_id = 7;
+#endif
+
+    /* 3) F_GETLK 成功路径的 copy_to_user 失败 -> -EFAULT */
+    t79_reset(c);
+    fd3 = t79_open(c, "/f79_getlk", 0UL);
+    ck((fd3 >= 3), "打开 F_GETLK 文件");
+    u_flock(T_FLK_OFF, T_WRLCK, T_SEEK_SET, 0, 10, 0u);
+    g_to_budget = 0;
+    (void)fcntl_call(c, (unsigned long)fd3, T79_F_GETLK, u_ptr(T_FLK_OFF));
+    ck_ret(c, -T_EFAULT, "F_GETLK 写回失败回 -EFAULT");
+    g_to_budget = -1;
+}
+
+/* flock 冲突时已有未屏蔽待投递信号 -> -EINTR */
+static void __attribute__((unused)) t79_flock(t_ctx *c)
+{
+    int32 fd3;
+    int32 fd4;
+
+    t79_reset(c);
+    fd3 = t79_open(c, "/flk79", 0UL);
+    ck((fd3 >= 3), "flock：打开 fd3");
+    fd4 = t79_open(c, "/flk79", 0UL);
+    ck((fd4 >= 3), "flock：同路径开 fd4");
+    (void)call(c, T_NR_FLOCK, (unsigned long)fd3, (unsigned long)T_LOCK_EX,
+               0UL, 0UL);
+    ck_ret(c, 0, "fd3 整文件写锁成功");
+    ck(sig_install_act(c, 10u, T79_BAD_HANDLER, T79_BAD_RESTORER, 0UL) == 0,
+       "装一个投递不到的处理函数（pending 留存）");
+    (void)call(c, T79_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    ck_ret(c, 0, "给自己投 SIGUSR1");
+    (void)call(c, T_NR_FLOCK, (unsigned long)fd4, (unsigned long)T_LOCK_EX,
+               0UL, 0UL);
+    ck_ret(c, -T_EINTR, "不同 OFD 冲突且有未屏蔽待投递信号：-EINTR");
+}
+
+/* 租约：同路径残影扫描跳过非文件 fd；租约降级时写打开残影回 -EAGAIN */
+static void __attribute__((unused)) t79_lease(t_ctx *c)
+{
+    uint32 fds[2];
+    int32  fd3;
+
+    /* 1) 同路径之外有管道 fd：has_other_open 扫到非文件 fd 走 continue */
+    t79_reset(c);
+    fd3 = t79_open(c, "/lease79", 0UL);
+    ck((fd3 >= 3), "lease：打开文件 fd3");
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "lease：建管道");
+    u_get(T_DATA_OFF, fds, 8u);
+    (void)fcntl_call(c, (unsigned long)fd3, T79_F_SETLEASE,
+                     (unsigned long)T_WRLCK);
+    ck_ret(c, 0, "管道 fd 不拦写租约：F_SETLEASE(WRLCK) 成功");
+
+    /* 2) OFD 写打开后降级为读租约：写打开残影让降级 -EAGAIN */
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    int32  fd4;
+    t79_reset(c);
+    fd3 = t79_open(c, "/lease79b", T_O_RDWR);
+    ck((fd3 >= 3), "lease2：O_RDWR 打开 fd3");
+    (void)fcntl_call(c, (unsigned long)fd3, T79_F_SETLEASE,
+                     (unsigned long)T_WRLCK);
+    ck_ret(c, 0, "F_SETLEASE(WRLCK) 成功");
+    (void)call(c, T_NR_DUP, (unsigned long)fd3, 0UL, 0UL, 0UL);
+    ck((c->ret >= 3), "dup 得 fd4（共享 O_RDWR）");
+    fd4 = (int32)c->ret;
+    (void)fcntl_call(c, (unsigned long)fd3, T79_F_SETLEASE,
+                     (unsigned long)T_RDLCK);
+    ck_ret(c, -T_EAGAIN, "同路径还有 O_RDWR fd，降级读租约回 -EAGAIN");
+    (void)fd4;
+#endif
+}
+
+/* 路径写寿命提示表满 -> -ENOSPC */
+static void __attribute__((unused)) t79_fhint(t_ctx *c)
+{
+    char  path[16];
+    int32 fd;
+    uint32 i;
+
+    t79_reset(c);
+    u_put64(T_DATA_OFF, 0ull);
+    for(i = 0u; i < 8u; i++)
+    {
+        path[0] = '/'; path[1] = 'h'; path[2] = '7'; path[3] = '9';
+        path[4] = '_'; path[5] = (char)('0' + (int)i); path[6] = 0;
+        fd = t79_open(c, path, 0UL);
+        ck((fd >= 3), "fhint：打开第 i 个路径");
+        (void)fcntl_call(c, (unsigned long)fd, T79_F_SET_RW_HINT,
+                         u_ptr(T_DATA_OFF));
+        ck_ret(c, 0, "F_SET_RW_HINT 写入表项");
+        (void)call(c, T_NR_CLOSE, (unsigned long)fd, 0UL, 0UL, 0UL);
+    }
+    fd = t79_open(c, "/h79_8", 0UL);
+    ck((fd >= 3), "fhint：打开第 9 个路径");
+    (void)fcntl_call(c, (unsigned long)fd, T79_F_SET_RW_HINT,
+                     u_ptr(T_DATA_OFF));
+    ck_ret(c, -T_ENOSPC, "第 9 条路径提示：表满回 -ENOSPC");
+}
+
+/* pread64 / preadv 半路 VFS 读失败：已读部分照常交付 */
+static void __attribute__((unused)) t79_pread(t_ctx *c)
+{
+    int32 fd;
+
+    t79_reset(c);
+    fd = t79_open(c, "/p79.bin", 0UL);
+    ck((fd >= 3), "pread：只读打开文件");
+    g_synth_any = 1;
+    g_read_fail_after = 1;
+    (void)call(c, T_NR_PREAD64, (unsigned long)fd, u_ptr(T_DATA_OFF),
+               300UL, 0UL);
+    ck_ret(c, 128, "pread64 第二块读失败：返回已读 128");
+    g_read_fail_after = -1;
+    g_synth_any = 0;
+
+    t79_reset(c);
+    fd = t79_open(c, "/pv79.bin", 0UL);
+    ck((fd >= 3), "preadv：只读打开文件");
+    t_iov_set(0u, u_ptr(T_DATA_OFF), 300UL);
+    g_synth_any = 1;
+    g_read_fail_after = 1;
+    (void)call(c, T_NR_PREADV, (unsigned long)fd, u_ptr(T_IOV_OFF), 1UL, 0UL);
+    ck_ret(c, 128, "preadv 第二块读失败：返回已读 128");
+    g_read_fail_after = -1;
+    g_synth_any = 0;
+}
+
+/* 时间写回 EFAULT / ARM 伪号 VFS 错 / unlinkat 非法 flags / ftruncate NOTE /
+ * linkat 空新路径 / openat2 IN_ROOT 回退 / unshare 未知位 */
+static void __attribute__((unused)) t79_misc(t_ctx *c)
+{
+    int32  rc;
+
+    /* clock_gettime64 写回失败 */
+    t79_reset(c);
+    g_to_budget = 0;
+    (void)call(c, T79_NR_CLOCK_GETTIME64, (unsigned long)T_CLOCK_MONOTONIC,
+               u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "clock_gettime64 写回失败回 -EFAULT");
+    g_to_budget = -1;
+
+    /* ARM 伪号：VFS 失败 -> lx_vfs_to_errno(-1) = -ENOENT */
+    t79_reset(c);
+    g_vfs_rc = -1;
+    u_put_str(T_PATH_OFF, "/a");
+    (void)call(c, T79_NR_ARM_UNLINK, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "ARM unlink VFS 错回 -ENOENT");
+    (void)call(c, T79_NR_ARM_MKDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "ARM mkdir VFS 错回 -ENOENT");
+    (void)call(c, T79_NR_ARM_RMDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "ARM rmdir VFS 错回 -ENOENT");
+    u_put_str(T_OLD_OFF, "/a");
+    u_put_str(T_PATH_OFF, "/b");
+    (void)call(c, T79_NR_ARM_RENAME, u_ptr(T_OLD_OFF), u_ptr(T_PATH_OFF),
+               0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "ARM rename VFS 错回 -ENOENT");
+    g_vfs_rc = 0;
+
+    /* unlinkat 非法 flags */
+    t79_reset(c);
+    u_put_str(T_PATH_OFF, "/a");
+    (void)call(c, T79_NR_UNLINKAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T_PATH_OFF), 0x100UL, 0UL);
+    ck_ret(c, -T_EINVAL, "unlinkat 非法 flags 回 -EINVAL");
+
+    /* ftruncate 成功：路径级 NOTE 落点（只有 FILEMAP 档能 O_RDWR 打开） */
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
+    int32  fd;
+    t79_reset(c);
+    fd = t79_open(c, "/t79.trunc", T_O_RDWR);
+    ck((fd >= 3), "ftruncate：打开文件");
+    g_vfs_rc = 0;
+    (void)call(c, T79_NR_FTRUNCATE, (unsigned long)fd, 10UL, 0UL, 0UL);
+    ck_ret(c, 0, "ftruncate 成功回 0");
+    ck_u((unsigned long)g_vfs_trunc_len, 10u, "VFS 收到长度 10");
+#endif
+
+    /* linkat 新路径为空：copy_path 失败 */
+    t79_reset(c);
+    u_put_str(T_PATH_OFF, "/a");
+    (void)call5(c, T79_NR_LINKAT, (unsigned long)T_AT_FDCWD,
+                u_ptr(T_PATH_OFF), (unsigned long)T_AT_FDCWD, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "linkat 新路径为空回 -EFAULT");
+
+    /* openat2 IN_ROOT：相对路径 a/.. 弹回根 */
+    t79_reset(c);
+    u_put_str(T_PATH_OFF, "a/..");
+    u_put64(T_DATA_OFF + 0u, 0ull);
+    u_put64(T_DATA_OFF + 8u, 0ull);
+    u_put64(T_DATA_OFF + 16u, T79_RESOLVE_IN_ROOT);
+    (void)call(c, T_NR_OPENAT2, (unsigned long)T_AT_FDCWD,
+               u_ptr(T_PATH_OFF), u_ptr(T_DATA_OFF), 24UL);
+    ck(c->ret_written != 0, "openat2 IN_ROOT 归一化走到根");
+    rc = (int32)c->ret;
+    ck(((rc >= 3) || (rc < 0)), "openat2 IN_ROOT 打开目录或拒绝");
+
+    /* unshare 未知位 */
+    t79_reset(c);
+    (void)call(c, T79_NR_UNSHARE, 0x80000000UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "unshare 未知位回 -EINVAL");
+}
+
+/* rt_sigtimedwait：无任务身份 / SIGIO sentinel 载荷 */
+static void __attribute__((unused)) t79_sigtw(t_ctx *c)
+{
+    t79_reset(c);
+    arkrtos_current_task_id = 0;
+    (void)call(c, T_NR_RT_SIGTIMEDWAIT, u_ptr(T_OLDMSK_OFF),
+               u_ptr(T_STK_OUT_OFF), 0UL, 8UL);
+    ck_ret(c, -T_ENOSYS, "任务号 0 的 sigtimedwait 回 -ENOSYS");
+    arkrtos_current_task_id = 7;
+
+#if (ARKRTOS_USE_LINUX_SIGIO == 1)
+    {
+        uint32 fds[2];
+
+        t79_reset(c);
+        (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF),
+                   (unsigned long)T_O_NONBLOCK, 0UL, 0UL);
+        ck_ret(c, 0, "sigtw SIGIO：建管道");
+        u_get(T_DATA_OFF, fds, 8u);
+        (void)fcntl_call(c, (unsigned long)fds[0], T79_F_SETOWN, 0UL);
+        ck_ret(c, 0, "F_SETOWN(0)：主人是自己");
+        (void)fcntl_call(c, (unsigned long)fds[0], T79_F_SETFL,
+                         (unsigned long)(T_O_NONBLOCK | T79_O_ASYNC));
+        ck_ret(c, 0, "F_SETFL 打开 O_ASYNC");
+        ck(sig_install_act(c, 29u, T_HANDLER, T_RESTORER, 0UL) == 0,
+           "安装 SIGIO 处理器");
+        u_put64(T_SET_OFF, 1ull << 28u);
+        (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T_SET_OFF), 0UL, 8UL);
+        ck_ret(c, 0, "先屏蔽 SIGIO");
+        u_put_str(T_STR_OFF, "y");
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T_STR_OFF),
+                   1UL, 0UL);
+        ck_ret(c, 1, "写管道触发 SIGIO（被屏蔽，pending 留存）");
+        u_put64(T_OLDMSK_OFF, 0ull);
+        (void)call(c, T_NR_RT_SIGTIMEDWAIT, u_ptr(T_OLDMSK_OFF),
+                   u_ptr(T_DATA_OFF), 0UL, 8UL);
+        ck_ret(c, 29, "sigtimedwait 取到 SIGIO 并回 29");
+    }
+#endif
+}
+
+/* utimensat_time64：W64 两份 timespec 正常读入 + 写窗口外 EFAULT */
+static void __attribute__((unused)) t79_utimens(t_ctx *c)
+{
+    t79_reset(c);
+    u_put_str(T_PATH_OFF, "/u79");
+    u_put64(T_DATA_OFF + 0u, 1ull);
+    u_put64(T_DATA_OFF + 8u, 0ull);
+    u_put64(T_DATA_OFF + 16u, 1ull);
+    u_put64(T_DATA_OFF + 24u, 0ull);
+    (void)call(c, T79_NR_UTIMENSAT64, (unsigned long)T_AT_FDCWD,
+               u_ptr(T_PATH_OFF), u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, 0, "utimensat_time64 两份 W64 timespec 正常");
+
+    t79_reset(c);
+    u_put_str(T_PATH_OFF, "/u79");
+    (void)call(c, T79_NR_UTIMENSAT64, (unsigned long)T_AT_FDCWD,
+               u_ptr(T_PATH_OFF), u_ptr((uint32)(U_SIZE + 0x1000u)), 0UL);
+    ck_ret(c, -T_EFAULT, "utimensat_time64 窗口外指针回 -EFAULT");
+}
+
+/* syslog 快照：容量上界截断 + 尾部长截断 */
+static void __attribute__((unused)) t79_syslog(t_ctx *c)
+{
+    t79_reset(c);
+    g_ring_cap = 5000u;
+    g_ring_len = 0u;
+    (void)call(c, T_NR_SYSLOG, 3UL, u_ptr(T_DATA_OFF), 64UL, 0UL);
+    ck_ret(c, 0, "syslog 环容量 >4096 时截到 4096，空环回 0");
+
+    t79_reset(c);
+    g_ring_cap = 256u;
+    g_ring_len = 300u;
+    (void)call(c, T_NR_SYSLOG, 3UL, u_ptr(T_DATA_OFF), 300UL, 0UL);
+    ck_ret(c, 256, "syslog 快照只装得下 256，返回 256");
+}
+
+/* sem 旧 id（序号对不上）：semctl 回 -EINVAL */
+static void __attribute__((unused)) t79_sem_oldid(t_ctx *c)
+{
+    int32 oldid;
+    int32 newid;
+
+    t79_reset(c);
+    (void)call(c, T_NR_SEMGET, 0x7931UL, 1UL,
+               (unsigned long)(T_IPC_CREAT | 0600u), 0UL);
+    oldid = (int32)c->ret;
+    ck((oldid > 0), "semget 建集合");
+    (void)call(c, T_NR_SEMCTL, (unsigned long)oldid, 0UL,
+               (unsigned long)T_IPC_RMID, 0UL);
+    ck_ret(c, 0, "semctl RMID 删除集合");
+    (void)call(c, T_NR_SEMGET, 0x7931UL, 1UL,
+               (unsigned long)(T_IPC_CREAT | 0600u), 0UL);
+    newid = (int32)c->ret;
+    ck((newid > 0), "同 key 再建集合");
+    ck((newid != oldid), "新集合 id 与旧 id 不同（序号递增）");
+    (void)call(c, T_NR_SEMCTL, (unsigned long)oldid, 0UL,
+               (unsigned long)T_SEM_GETVAL, 0UL);
+    ck_ret(c, -T_EINVAL, "旧 sem id 用 semctl 查询 -> -EINVAL");
+}
+
+/* SysV msg/sem 与密钥环序号 15 位回绕：各 32768 轮创建/清除，0->1 分支必走一次 */
+static void __attribute__((unused)) t79_ipc_seq(t_ctx *c)
+{
+    uint32 k;
+    uint32 okm = 0u;
+    uint32 oks = 0u;
+    uint32 okk = 0u;
+    int32  id;
+
+    t79_reset(c);
+    for(k = 0u; k < 32768u; k++)
+    {
+        (void)call(c, T_NR_MSGGET, 0x7932UL,
+                   (unsigned long)(T_IPC_CREAT | 0600u), 0UL, 0UL);
+        id = (int32)c->ret;
+        if(id > 0)
+        {
+            okm++;
+            (void)call(c, T_NR_MSGCTL, (unsigned long)id,
+                       (unsigned long)T_IPC_RMID, 0UL, 0UL);
+        }
+    }
+    ck_u((unsigned long)okm, 32768UL, "msgget/msgctl(RMID) 32768 轮成功（序号回绕）");
+
+    for(k = 0u; k < 32768u; k++)
+    {
+        (void)call(c, T_NR_SEMGET, 0x7933UL, 1UL,
+                   (unsigned long)(T_IPC_CREAT | 0600u), 0UL);
+        id = (int32)c->ret;
+        if(id > 0)
+        {
+            oks++;
+            (void)call(c, T_NR_SEMCTL, (unsigned long)id, 0UL,
+                       (unsigned long)T_IPC_RMID, 0UL);
+        }
+    }
+    ck_u((unsigned long)oks, 32768UL, "semget/semctl(RMID) 32768 轮成功（序号回绕）");
+
+    u_put_str(T_PATH_OFF, "user");
+    u_put_str(T_OLD_OFF, "k79");
+    u_put(T_DATA_OFF, "x", 1u);
+    for(k = 0u; k < 32768u; k++)
+    {
+        (void)call5(c, T_NR_ADD_KEY, u_ptr(T_PATH_OFF), u_ptr(T_OLD_OFF),
+                    u_ptr(T_DATA_OFF), 1UL, 0UL);
+        if((int32)c->ret > 0)
+        {
+            okk++;
+            (void)call5(c, T_NR_KEYCTL, (unsigned long)T14_K_CLEAR,
+                        0UL, 0UL, 0UL, 0UL);
+        }
+    }
+    ck_u((unsigned long)okk, 32768UL, "add_key/keyctl(CLEAR) 32768 轮成功（序号回绕）");
+}
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+/* 合法但不是 socket 的 fd（标准流控制台）：socket 调用一律 -ENOTSOCK */
+static void __attribute__((unused)) t79_sock_nonsock(t_ctx *c)
+{
+    t79_reset(c);
+    memset(&g_user[T_DATA_OFF], 0, 64u);
+    (void)call6x(c, T_NR_RECVFROM, 0UL, u_ptr(T_DATA_OFF), 16UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOTSOCK, "recvfrom 控制台 fd -> -ENOTSOCK");
+    (void)call5(c, T_NR_SETSOCKOPT, 0UL, 1UL, 4UL, u_ptr(T_DATA_OFF), 4UL);
+    ck_ret(c, -T_ENOTSOCK, "setsockopt 控制台 fd -> -ENOTSOCK");
+    (void)call(c, T_NR_SHUTDOWN, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOTSOCK, "shutdown 控制台 fd -> -ENOTSOCK");
+    memset(&g_user[T_DATA_OFF], 0, 64u);
+    (void)call(c, T_NR_RECVMSG, 0UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ENOTSOCK, "recvmsg 控制台 fd -> -ENOTSOCK");
+}
+#endif
+
+#if ((ARKRTOS_USE_PAGING_FILEMAP == 1) && (ARKRTOS_USE_PAGING_DEMAND == 1))
+/* 文件映射 + MAP_FIXED：目标地址装不下 len -> -ENOMEM */
+static void __attribute__((unused)) t79_mmap_fixed(t_ctx *c)
+{
+    int32 fd;
+    unsigned long want = U_BASE + (unsigned long)(U_SIZE / 2u);
+
+    t79_reset(c);
+    fd = t79_open(c, "/m79mm", 0UL);
+    ck((fd >= 3), "mmap MAP_FIXED：只读打开文件");
+    (void)call6x(c, T_NR_MMAP, want, 0xFFFFF000UL, (unsigned long)T_PROT_READ,
+                 (unsigned long)(T_MAP_PRIVATE | T_MAP_FIXED),
+                 (unsigned long)fd, 0UL);
+    ck_ret(c, -T_ENOMEM, "mmap 文件 + MAP_FIXED 长度超出窗口 -> -ENOMEM");
+}
+#endif
+
+#if (ARKRTOS_USE_LINUX_FUTEX == 1)
+/* futex_waitv：首次进入前 / 重放槽上已有未屏蔽信号 -> -EINTR */
+static void __attribute__((unused)) t79_futex_eintr(t_ctx *c)
+{
+    unsigned long w0 = u_ptr(0x10u);
+
+    /* 首次进入前 pending -> -EINTR */
+    t79_reset(c);
+    u_put32(0x10u, 9u);
+    wv_put(T15_WV_OFF, 0u, 9u, (unsigned long long)w0,
+           (uint32)T_FUTEX2_32, 0u);
+    ck(sig_install_act(c, 10u, T79_BAD_HANDLER, T79_BAD_RESTORER, 0UL) == 0,
+       "waitv：装一个投递不到的处理函数");
+    (void)call(c, T79_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    ck_ret(c, 0, "waitv：给自己投 SIGUSR1");
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL, 0UL, 1UL);
+    ck_ret(c, -T_EINTR, "waitv 首次进入前已有 pending -> -EINTR");
+
+    /* 重放分支上有 pending -> -EINTR 并释放槽 */
+    t79_reset(c);
+    u_put32(0x10u, 9u);
+    wv_put(T15_WV_OFF, 0u, 9u, (unsigned long long)w0,
+           (uint32)T_FUTEX2_32, 0u);
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL, 0UL, 1UL);
+    ck_ret(c, 0, "waitv 正常登记阻塞");
+    ck(g_block_calls == 1, "waitv 真的阻塞了一次");
+    ck(sig_install_act(c, 10u, T79_BAD_HANDLER, T79_BAD_RESTORER, 0UL) == 0,
+       "waitv 重放：装一个投递不到的处理函数");
+    (void)call(c, T79_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    ck_ret(c, 0, "waitv 重放：给自己投 SIGUSR1");
+    (void)call5(c, T_NR_FUTEX_WAITV, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINTR, "waitv 重放槽上已有 pending -> -EINTR");
+    (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAKE, 1UL, 0UL);
+    ck_ret(c, 0, "waitv EINTR 已释放槽：WAKE 无等待者");
+    g_restart_rc = -1;
+}
+#endif
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+/* kill 跨进程投递：sig==0 存在性探测 / sig 越界 */
+static void __attribute__((unused)) t79_kill_peer(t_ctx *c)
+{
+    t79_reset(c);
+    g_elf_fork_calls = 0;
+    g_elf_fork_rc    = ARKRTOS_ELF_OK;
+    g_elf_fork_child = 2;
+    arkrtos_task_table[1].generation = 0u;
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    t13_bind(c, 7);
+    arkrtos_current_task_id = 7;
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "\u8de8\u8fdb\u7a0b kill\uff1aclone \u5f97\u5b50\u4efb\u52a1 2");
+    (void)call(c, T_NR_KILL, 2UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "kill(2, 0)\uff1a\u5b58\u5728\u7684\u5b50\u8fdb\u7a0b\u5b58\u5728\u6027\u63a2\u6d4b\u56de 0");
+    (void)call(c, T_NR_KILL, 2UL, 64UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "kill(2, 64)\uff1a\u4fe1\u53f7\u53f7\u8d8a\u754c\u56de -EINVAL");
+    g_elf_fork_calls = 0;
+    g_elf_fork_rc    = ARKRTOS_ELF_OK;
+    g_elf_fork_child = 2;
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 0, 0u, 0u);
+    t79_reset(c);
+}
+#endif
+
+/* io_getevents \u8d85\u65f6\u8f6c\u6362\uff1anative timespec \u6ea2\u51fa\u5939\u5230\u4e0a\u9650 / \u8d1f ns \u5728\u533a\u95f4\u5185\u6309\u52a0\u6cd5\u6c42\u503c */
+static void __attribute__((unused)) t79_aio_tmo(t_ctx *c)
+{
+    unsigned long long ctx;
+
+    t79_reset(c);
+    ctx = t50_setup(c);
+    t50_ts_native(T50_TS_OFF, 2147483, 2000000000);
+    t50_get(c, T_NR_IO_GETEVENTS, ctx, 0UL, 0UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF));
+    ck_ret(c, 0, "timeout \u6ea2\u51fa\u4e0a\u9650\u5939\u5230 0x7FFFFFFF\uff0cmin0 nr0 \u56de 0");
+    t50_ts_native(T50_TS_OFF, 1, -1);
+    t50_get(c, T_NR_IO_GETEVENTS, ctx, 0UL, 0UL, u_ptr(T50_EV_OFF),
+            u_ptr(T50_TS_OFF));
+    ck_ret(c, 0, "timeout \u8d1f ns \u5728\u533a\u95f4\u5185\uff0cmin0 nr0 \u56de 0");
+    t79_reset(c);
+}
+
+#if (T_ABI_ILP32 == 0)
+/* SysV msgsnd \u6d88\u606f\u5934 long\uff08LP64 \u6863\uff09\uff1a\u9ad8 32 \u4f4d\u975e 0 \u7684\u7c7b\u578b\u53f7\u5fc5\u987b\u56de -EINVAL */
+static void __attribute__((unused)) t79_msq_hi(t_ctx *c)
+{
+    int32 q;
+
+    t79_reset(c);
+    (void)call(c, T_NR_MSGGET, 0x7941UL,
+               (unsigned long)(T_IPC_CREAT | 0600u), 0UL, 0UL);
+    q = (int32)c->ret;
+    ck((q > 0), "LP64\uff1amsgget \u5efa\u961f\u5217");
+    u_put32(T_DATA_OFF, 1u);
+    u_put32(T_DATA_OFF + 4u, 1u);
+    (void)call(c, T_NR_MSGSND, (unsigned long)q, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "LP64\uff1a\u6d88\u606f\u7c7b\u578b\u9ad8 32 \u4f4d\u975e 0 -> -EINVAL");
+    t79_reset(c);
+}
+#endif
+
+static void __attribute__((unused)) t79_uffd_arg0(t_ctx *c)
+{
+    int32 fd;
+
+    fresh(c);
+    fd = t76_fd(c, 0x1u);
+    ck(fd >= 3, "T79 uffd \u53c2\u6570\u9762\uff1a\u5efa uffd fd");
+    ck_ret(c, t76_api_ok(c, fd), 0);
+    t76_ckr(t76_io(c, fd, T76_UFFDIO_REGISTER, 0UL), -T_EFAULT,
+            "T79 UFFDIO_REGISTER arg=0 -> -EFAULT");
+    t76_ckr(t76_io(c, fd, T76_UFFDIO_UNREGISTER, 0UL), -T_EFAULT,
+            "T79 UFFDIO_UNREGISTER arg=0 -> -EFAULT");
+    t76_ckr(t76_io(c, fd, T76_UFFDIO_WAKE, 0UL), -T_EFAULT,
+            "T79 UFFDIO_WAKE arg=0 -> -EFAULT");
+    t76_ckr(t76_io(c, fd, T76_UFFDIO_ZEROPAGE, 0UL), -T_EFAULT,
+            "T79 UFFDIO_ZEROPAGE arg=0 -> -EFAULT");
+    t76_ckr(t76_io(c, fd, T76_UFFDIO_WRITEPROTECT, 0UL), -T_EFAULT,
+            "T79 UFFDIO_WRITEPROTECT arg=0 -> -EFAULT");
+    t76_ckr(t76_io(c, fd, T76_UFFDIO_CONTINUE, 0UL), -T_EFAULT,
+            "T79 UFFDIO_CONTINUE arg=0 -> -EFAULT");
+    (void)t76_close(c, fd);
+}
+
+static void __attribute__((unused)) t79_rseq_budget(t_ctx *c)
+{
+    unsigned long start_ip = 0x02001000UL;
+    unsigned long abort_ip = 0x02001100UL;
+
+    fresh(c);
+    (void)call(c, T_NR_RSEQ, u_ptr(T_RSEQ_OFF), 32UL, 0UL, 0UL);
+    ck_ret(c, 0, "T79 rseq \u9884\u7b97\u6ce8\u5165\uff1a\u6ce8\u518c");
+    u_put32(T_RSEQ_CS_OFF + 0u, 0u);
+    u_put32(T_RSEQ_CS_OFF + 4u, 0u);
+    u_put64(T_RSEQ_CS_OFF + 8u, (unsigned long long)start_ip);
+    u_put64(T_RSEQ_CS_OFF + 16u, 0x20ull);
+    u_put64(T_RSEQ_CS_OFF + 24u, (unsigned long long)abort_ip);
+    u_put64(T_RSEQ_OFF + 8u, (unsigned long long)u_ptr(T_RSEQ_CS_OFF));
+    c->reg[T_UREG_ERA] = start_ip + 8UL;
+    g_from_budget = 0;
+    ck(arkrtos_linux_abi_rseq_preempt(c) == 0u,
+       "T79 rseq \u8bfb rseq \u533a\u5931\u8d25\uff08\u9884\u7b97\uff09\u8fd4\u56de 0");
+    g_from_budget = -1;
+    ck(u_get64(T_RSEQ_OFF + 8u) == (unsigned long long)u_ptr(T_RSEQ_CS_OFF),
+       "T79 rseq \u8bfb\u5931\u8d25\u4e0d\u6e05 rseq_cs");
+    g_to_budget = 0;
+    ck(arkrtos_linux_abi_rseq_preempt(c) == 0u,
+       "T79 rseq \u6e05 rseq_cs \u5199\u5931\u8d25\u8fd4\u56de 0");
+    g_to_budget = -1;
+    ck_u(c->reg[T_UREG_ERA], start_ip + 8UL, "T79 rseq \u5199\u5931\u8d25\u4e0d\u6539 PC");
+    (void)call(c, T_NR_RSEQ, 0UL, 32UL, 0UL, 0UL);
+    t79_reset(c);
+}
+
+/* T79：io_uring FUTEX_WAITV 元素拷贝成功但 futex 字读取失败（copy 预算注入）
+ * → 同步回 -EFAULT，并确认全局 futexv 元素池槽已释放（随后正常 WAITV 仍可挂起）。 */
+static void __attribute__((unused)) t79_uring_waitv_efault(t_ctx *c)
+{
+    int32 b;
+    int32 hit = 0;
+
+    for(b = 0; b <= 14; b++)
+    {
+        int ring;
+        unsigned long sq;
+        unsigned long cq;
+        unsigned long sqe;
+        uint32 ct;
+        t70_spec s;
+
+        fresh(c);
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        u_put32(T73_W0_OFF, 5u);
+        t73_wv_put(T73_WV0_OFF, 0u, 5ull,
+                   (unsigned long long)u_ptr(T73_W0_OFF), T73_FL_U32, 0u);
+        s = t73_wv_spec(T73_WV0_OFF, 1u, 0x7A01ull + (unsigned long long)b);
+        g_from_budget = b;
+        ct = t71_push(c, ring, sq, cq, sqe, &s, 0ull);
+        g_from_budget = -1;
+        if((t19_cq_tail(cq) > ct) &&
+           ((int32)t19_cqe_res(cq, ct & 15u) == -T_EFAULT))
+        {
+            hit++;
+            t73_cqe_is(cq, ct & 15u, -T_EFAULT, s.ud,
+                       "T79 WAITV 读失败 CQE -EFAULT");
+            s = t73_wv_spec(T73_WV0_OFF, 1u, 0x7A40ull);
+            t73_pend(c, ring, sq, cq, sqe, &s, 0ull,
+                     "T79 WAITV 失败后元素池槽已释放，可再挂起");
+        }
+    }
+    ck(hit >= 1, "T79 WAITV 预算注入可命中字读失败路径");
+    fresh(c);
+}
+
+#if (ARKRTOS_USE_LINUX_FORK == 1) && (ARKRTOS_USE_EXIT_CODE == 1)
+/* T79：挂起 WAITID 的子进程被杀且退出码未上报（exit_code_set=0）-> 扫描探测
+ * 返回 -EIO -> CQE res=-EIO 并清条目。 */
+static void __attribute__((unused)) t79_uring_wid_scan_eio(t_ctx *c)
+{
+    int ring;
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    uint32 ct;
+    int32 r;
+    t70_spec s;
+
+    t74_fork_init(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_clone1(c);
+    s = t74_wid_spec(2, T74_P_PID, 0ull, (uint32)T_WEXITED, 0x7A41ull);
+    t73_pend(c, ring, sq, cq, sqe, &s, 0ull, "T79 WAITID 活子挂起");
+    ct = t19_cq_tail(cq);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 0, 0u, 0u);
+    r = t73_enter0(c, ring);
+    t73_ckr(r, 0, "T79 WAITID 扫描 -EIO enter0 返 0");
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+         "T79 WAITID 扫描 -EIO 写 1 条 CQE");
+    t73_cqe_is(cq, ct & 15u, -T_EIO, 0x7A41ull,
+               "T79 WAITID 扫描 退出码未上报 -> CQE -EIO");
+    fresh(c);
+}
+#endif
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+/* STREAM 两条各带 3 个 SCM_RIGHTS 的报文一次 recvmsg 合并取 fd：接收数组只有
+ * LX_SP_SCM_FD_MAX=4，第 5 个起装不下 -> 多余 fd 引用就地归还并置 MSG_CTRUNC。 */
+static void __attribute__((unused)) t79_scm_over(t_ctx *c)
+{
+    int ring;
+    unsigned long sq_va, cq_va, sqe_va;
+    int32 fds[2];
+    int32 pf[3];
+    uint32 k;
+    unsigned long clen = (unsigned long)(T63_RIGHTS_LEN + 8u);
+
+    t79_reset(c);
+    ring = t52_ring(c, &sq_va, &cq_va, &sqe_va);
+    t62_pair(c, (uint32)(T_SOCK_STREAM | T_SOCK_NONBLOCK), fds);
+    t62_is(t62_sys(c, T_NR_PIPE2, u_ptr(T63_FDS_OFF + 16u), 0UL, 0UL, 0UL), 0,
+           "T79 SCM over: pipe2 建源管道");
+    pf[0] = (int32)u_get32(T63_FDS_OFF + 16u);
+    pf[1] = (int32)u_get32(T63_FDS_OFF + 20u);
+    /* 关掉写端腾出 fd 槽：进程 fd 表只有 LX_MAX_FD=8，下面还要装 4 个新 fd */
+    t62_is(t62_sys(c, T_NR_CLOSE, (unsigned long)pf[1], 0UL, 0UL, 0UL), 0,
+           "T79 SCM over: 关源管道写端");
+    pf[1] = pf[0];
+    pf[2] = pf[0];
+    for(k = 0u; k < 2u; k++)
+    {
+        memcpy(&g_user[T63_BUF_OFF], (k == 0u) ? "a" : "b", 1u);
+        t62_iov1(T63_IOV_OFF, u_ptr(T63_BUF_OFF), 1UL);
+        t63_cmsg(T63_CTL_OFF, clen, (uint32)T_SOL_SOCKET, T63_SCM_RIGHTS);
+        u_put32(T63_CTL_OFF + T63_CMSG_DAT_OFF + 0u, (uint32)pf[0]);
+        u_put32(T63_CTL_OFF + T63_CMSG_DAT_OFF + 4u, (uint32)pf[1]);
+        u_put32(T63_CTL_OFF + T63_CMSG_DAT_OFF + 8u, (uint32)pf[2]);
+        t63_set_msg(0UL, 0UL, 1UL, u_ptr(T63_CTL_OFF), clen, 0u);
+        t62_is(t63_io(c, ring, sq_va, cq_va, sqe_va, T63_OP_SENDMSG, fds[0],
+                      1u, 0u, 0x3F501ull + k), 1,
+               "T79 SCM over: SENDMSG 1 字节 + 3 个 SCM_RIGHTS");
+    }
+    memset(&g_user[T63_RCTL_OFF], 0, 128u);
+    memset(&g_user[T63_RBUF_OFF], 0, 16u);
+    t62_iov1(T63_IOV_OFF, u_ptr(T63_RBUF_OFF), 8UL);
+    t63_set_msg(0UL, 0UL, 1UL, u_ptr(T63_RCTL_OFF), 128UL,
+                (uint32)T_MSG_DONTWAIT);
+    t62_is(t63_io(c, ring, sq_va, cq_va, sqe_va, T63_OP_RECVMSG, fds[1],
+                  8u, (uint32)T_MSG_DONTWAIT, 0x3F503ull), 2,
+           "T79 SCM over: 一次 RECVMSG 收下两条报文 2 字节");
+    ck(((uint32)u_get32(T63_MSG_OFF + T_MSG_OFF_FLAGS) &
+        (uint32)T63_MSG_CTRUNC) != 0u,
+       "T79 SCM over: 第 5 个 fd 装不下 -> msg_flags 含 MSG_CTRUNC");
+    ck(t63_rctl_len() > (unsigned long long)T63_RIGHTS_LEN,
+       "T79 SCM over: 已交付的 4 个 fd 写进 control");
+    {
+        uint32 nf = 4u;
+        uint32 j;
+        int32 good = 1;
+
+        for(j = 0u; j < nf; j++)
+        {
+            int32 nfd = (int32)u_get32(T63_RCTL_OFF + T63_CMSG_DAT_OFF + j * 4u);
+            if(nfd < 3) { good = 0; }
+        }
+        ck(good != 0, "T79 SCM over: 交付的前 4 个 fd 均有效(>=3)");
+        for(j = 0u; j < nf; j++)
+        {
+            int32 nfd = (int32)u_get32(T63_RCTL_OFF + T63_CMSG_DAT_OFF + j * 4u);
+            (void)t62_sys(c, T_NR_CLOSE, (unsigned long)nfd, 0UL, 0UL, 0UL);
+        }
+    }
+    t79_reset(c);
+}
+#endif
+
+static void __attribute__((unused)) t_t79(t_ctx *c)
+{
+    t79_memfd(c);
+#if defined(ARKRTOS_HOST_NO_PORT_RESTART) || defined(ARKRTOS_HOST_PORT_RESTART_VAR)
+    t79_pipe_done(c);
+#endif
+    t79_fcntl_lock(c);
+    t79_flock(c);
+    t79_lease(c);
+    t79_fhint(c);
+    t79_pread(c);
+    t79_misc(c);
+    t79_sigtw(c);
+    t79_utimens(c);
+    t79_syslog(c);
+    t79_sem_oldid(c);
+    t79_ipc_seq(c);
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    t79_kill_peer(c);
+#endif
+    t79_aio_tmo(c);
+#if (T_ABI_ILP32 == 0)
+    t79_msq_hi(c);
+#endif
+    t79_uffd_arg0(c);
+    t79_rseq_budget(c);
+    t79_uring_waitv_efault(c);
+#if (ARKRTOS_USE_LINUX_FORK == 1) && (ARKRTOS_USE_EXIT_CODE == 1)
+    t79_uring_wid_scan_eio(c);
+#endif
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    t79_sock_nonsock(c);
+    t79_scm_over(c);
+#endif
+#if ((ARKRTOS_USE_PAGING_FILEMAP == 1) && (ARKRTOS_USE_PAGING_DEMAND == 1))
+    t79_mmap_fixed(c);
+#endif
+#if (ARKRTOS_USE_LINUX_FUTEX == 1)
+    t79_futex_eintr(c);
+#endif
+    t79_reset(c);
+}
+/* T79-END */
 /* END T70COV */
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
@@ -62617,6 +63515,7 @@ int main(void)
     t_t76(&c);
     t_t77(&c);
     t_t78(&c);
+    t_t79(&c);
 #if (ARKRTOS_USE_PAGING_DEMAND == 1)
     t_mapfixed(&c);
 #endif
