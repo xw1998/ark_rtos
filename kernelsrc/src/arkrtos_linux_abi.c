@@ -3032,6 +3032,15 @@ typedef struct
     uint8  msg_post_oi;     /* T70：目标环下标（自环时等于源环 oi） */
     lx_u64 msg_post_ud;     /* T70：目标 CQE user_data = sqe off@8 */
     int32  msg_post_res;    /* T70：目标 CQE res = (int32)sqe len@24 */
+    /* T83：阻塞字节流向量写的跨重放进度（仅 pipe / STREAM socketpair） */
+    uint8  objw_valid;      /* 1 = objw_* 有效（上一条 WRITEV 以 LX_RET_RETRY 挂起） */
+    uint8  objw_op;         /* 上一条 SQE 的 opcode（WRITEV） */
+    int32  objw_fd;         /* 上一条 SQE 的 fd@4 */
+    lx_u64 objw_ud;         /* 上一条 SQE 的 user_data@32 */
+    lx_u64 objw_off;        /* 上一条 SQE 的 off@8 */
+    lx_u64 objw_addr;       /* 上一条 SQE 的 addr@16（iovec 数组地址） */
+    uint32 objw_len;        /* 上一条 SQE 的 len@24（iov 个数） */
+    uint32 objw_skip;       /* 已完整写完的整段字节前缀长度 */
 } lx_uring_t;
 
 static lx_uring_t s_uring[LX_URING_MAX];
@@ -3864,10 +3873,74 @@ static int32 lx_memfd_write_at(int32 idx, unsigned long ua, uint32 want,
  * 读：计数为 0 时阻塞（按时间片重放，与管道/pselect 同一条约定）；否则
  * 一次取走整份计数（EFD_SEMAPHORE 时取 1）。写：把 8 字节加进计数，
  * 溢出按 Linux 的口径 EAGAIN（非阻塞）/ 阻塞到能加进去为止。 */
-static int32 lx_evfd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want,
-                          int32 nb_only)
+/* T83：取走计数（不碰用户缓冲、不触发 edge consume）——单次读与向量读
+ * 共用。返回 1 = 取到（*p_out 为计数）、0 = 空且已按阻塞/信号口径回错误
+ * 或 LX_RET_RETRY。 */
+static int32 lx_evfd_take_f(void *p_ctx, const lx_fd_t *f, int32 nb_only,
+                            lx_u64 *p_out)
 {
-    uint8 oi = s_fd[idx].pipe;
+    uint8 oi = f->pipe;
+
+    if((oi >= LX_EVFD_MAX) || (s_evfd[oi].used == 0u))
+    {
+        return -LX_EBADF;
+    }
+    if(s_evfd[oi].count > 0u)
+    {
+        if(s_evfd[oi].sema != 0u)
+        {
+            *p_out = 1u;
+            s_evfd[oi].count--;
+        }
+        else
+        {
+            *p_out = s_evfd[oi].count;
+            s_evfd[oi].count = 0u;
+        }
+        return 1;
+    }
+    if((nb_only != 0) ||
+       ((lx_ofd_f(f)->fl & (uint16)LX_O_NONBLOCK) != 0u))
+    {
+        return -LX_EAGAIN;
+    }
+    if(lx_sig_pending_unblocked() != 0u)
+    {
+        return -LX_EINTR;
+    }
+    if(arkrtos_port_svc_restart(p_ctx) != 0)
+    {
+        return -LX_EAGAIN;
+    }
+    (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
+    return LX_RET_RETRY;
+}
+
+/* T83：拷贝失败时按现有单次读口径还原计数。 */
+static void lx_evfd_restore_f(const lx_fd_t *f, lx_u64 out)
+{
+    uint8 oi = f->pipe;
+
+    if(oi >= LX_EVFD_MAX)
+    {
+        return;
+    }
+    if(s_evfd[oi].sema != 0u)
+    {
+        s_evfd[oi].count++;
+    }
+    else
+    {
+        s_evfd[oi].count = out;
+    }
+}
+
+static int32 lx_evfd_read_f(void *p_ctx, const lx_fd_t *f, int32 idx,
+                            unsigned long ua, uint32 want, int32 nb_only)
+{
+    uint8  oi = f->pipe;
+    lx_u64 out = 0u;
+    int32  r;
 
     if((oi >= LX_EVFD_MAX) || (s_evfd[oi].used == 0u))
     {
@@ -3879,62 +3952,35 @@ static int32 lx_evfd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want,
     }
     /* T47：ua==0 不在这里早判——空计数先回 -EAGAIN、计数>0 才 -EFAULT
      * （与 Linux eventfd_read 一致，WSL 6.18 实测）。 */
-    for(;;)
+    r = lx_evfd_take_f(p_ctx, f, nb_only, &out);
+    if((r == LX_RET_RETRY) || (r < 0))
     {
-        lx_u64 out;
-
-        if(s_evfd[oi].count > 0u)
-        {
-            if(ua == 0u)
-            {
-                return -LX_EFAULT;
-            }
-            if(s_evfd[oi].sema != 0u)
-            {
-                out = 1u;
-                s_evfd[oi].count--;
-            }
-            else
-            {
-                out = s_evfd[oi].count;
-                s_evfd[oi].count = 0u;
-            }
-            if(arkrtos_copy_to_user((void *)ua, &out, 8u) != 0)
-            {
-                if(s_evfd[oi].sema != 0u)
-                {
-                    s_evfd[oi].count++;
-                }
-                else
-                {
-                    s_evfd[oi].count = out;
-                }
-                return -LX_EFAULT;
-            }
-            lx_ep_edge_consume(idx);
-            return 8;
-        }
-        if((nb_only != 0) ||
-           ((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u))
-        {
-            return -LX_EAGAIN;
-        }
-        if(lx_sig_pending_unblocked() != 0u)
-        {
-            return -LX_EINTR;
-        }
-        if(arkrtos_port_svc_restart(p_ctx) != 0)
-        {
-            return -LX_EAGAIN;
-        }
-        (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
-        return LX_RET_RETRY;
+        return r;
     }
+    if(ua == 0u)
+    {
+        lx_evfd_restore_f(f, out);
+        return -LX_EFAULT;
+    }
+    if(arkrtos_copy_to_user((void *)ua, &out, 8u) != 0)
+    {
+        lx_evfd_restore_f(f, out);
+        return -LX_EFAULT;
+    }
+    lx_ep_edge_consume(idx);
+    return 8;
 }
 
-static int32 lx_evfd_write(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
+static int32 lx_evfd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want,
+                          int32 nb_only)
 {
-    uint8  oi = s_fd[idx].pipe;
+    return lx_evfd_read_f(p_ctx, &s_fd[idx], idx, ua, want, nb_only);
+}
+
+static int32 lx_evfd_write_f(void *p_ctx, const lx_fd_t *f,
+                             unsigned long ua, uint32 want)
+{
+    uint8  oi = f->pipe;
     lx_u64 v;
 
     if((oi >= LX_EVFD_MAX) || (s_evfd[oi].used == 0u))
@@ -3961,7 +4007,7 @@ static int32 lx_evfd_write(void *p_ctx, int32 idx, unsigned long ua, uint32 want
     {
         /* 加不进去：计数已经是 64 位上限。非阻塞 EAGAIN，阻塞按时间片重放
          * 等一次读走（Linux 也是这样，只是它等得足够快）。 */
-        if((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u)
+        if((lx_ofd_f(f)->fl & (uint16)LX_O_NONBLOCK) != 0u)
         {
             return -LX_EAGAIN;
         }
@@ -3978,6 +4024,11 @@ static int32 lx_evfd_write(void *p_ctx, int32 idx, unsigned long ua, uint32 want
     }
     s_evfd[oi].count += v;
     return 8;
+}
+
+static int32 lx_evfd_write(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
+{
+    return lx_evfd_write_f(p_ctx, &s_fd[idx], ua, want);
 }
 
 /* --------------------------------------------------------- timerfd 本体
@@ -4006,9 +4057,9 @@ static void lx_tfd_update(lx_tfd_t *p_t, uint32 now)
 /* T48：共享取走原语 —— 先更新到期计数；ticks==0 回 0；否则清零并交出 ticks
  * （返回 1）。read(2) 与 AIO 都在拷贝前先取走：Linux 实测拷贝失败（EFAULT）
  * 时 ticks 已被消费，不还回。 */
-static int32 lx_tfd_take(int32 idx, lx_u64 *p_out)
+static int32 lx_tfd_take_f(const lx_fd_t *f, lx_u64 *p_out)
 {
-    uint8 oi = s_fd[idx].pipe;
+    uint8 oi = f->pipe;
 
     if((oi >= LX_TFD_MAX) || (s_tfd[oi].used == 0u))
     {
@@ -4024,7 +4075,13 @@ static int32 lx_tfd_take(int32 idx, lx_u64 *p_out)
     return 1;
 }
 
-static int32 lx_tfd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
+static int32 lx_tfd_take(int32 idx, lx_u64 *p_out)
+{
+    return lx_tfd_take_f(&s_fd[idx], p_out);
+}
+
+static int32 lx_tfd_read_f(void *p_ctx, const lx_fd_t *f,
+                           unsigned long ua, uint32 want)
 {
     if(want < 8u)
     {
@@ -4035,7 +4092,7 @@ static int32 lx_tfd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
         lx_u64 out = 0u;
         int32  r;
 
-        r = lx_tfd_take(idx, &out);
+        r = lx_tfd_take_f(f, &out);
         if(r < 0)
         {
             return r;
@@ -4049,7 +4106,7 @@ static int32 lx_tfd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
             }
             return 8;
         }
-        if((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u)
+        if((lx_ofd_f(f)->fl & (uint16)LX_O_NONBLOCK) != 0u)
         {
             return -LX_EAGAIN;
         }
@@ -4066,6 +4123,11 @@ static int32 lx_tfd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
     }
 }
 
+static int32 lx_tfd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
+{
+    return lx_tfd_read_f(p_ctx, &s_fd[idx], ua, want);
+}
+
 /* -------------------------------------------------------- signalfd 本体
  * 读：把「待投递 ∩ 关注」里最小号的那个信号取走，铺一个 128 字节的
  * signalfd_siginfo（signo 一个 u32、errno、code 三个前缀，其余清零）。
@@ -4074,9 +4136,9 @@ static int32 lx_tfd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
 /* T48：共享取走原语 —— 在 pending ∩ mask 中取最小号信号，清 pending 位并
  * 铺 128 字节 siginfo（info[0]=signo，其余 0）；有信号返回信号号，否则 0。
  * 先出队再拷贝：Linux 实测拷贝失败（EFAULT）时信号已消费，不回滚。 */
-static int32 lx_sfd_take(int32 idx, uint8 *info)
+static int32 lx_sfd_take_f(const lx_fd_t *f, uint8 *info)
 {
-    uint8  oi = s_fd[idx].pipe;
+    uint8  oi = f->pipe;
     uint32 ready;
     uint32 sig;
     uint32 i;
@@ -4102,7 +4164,13 @@ static int32 lx_sfd_take(int32 idx, uint8 *info)
     return 0;
 }
 
-static int32 lx_sfd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
+static int32 lx_sfd_take(int32 idx, uint8 *info)
+{
+    return lx_sfd_take_f(&s_fd[idx], info);
+}
+
+static int32 lx_sfd_read_f(void *p_ctx, const lx_fd_t *f,
+                           unsigned long ua, uint32 want)
 {
     if(want < LX_SFD_SIGINFO_BYTES)
     {
@@ -4113,7 +4181,7 @@ static int32 lx_sfd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
         uint8 info[LX_SFD_SIGINFO_BYTES];
         int32 r;
 
-        r = lx_sfd_take(idx, info);
+        r = lx_sfd_take_f(f, info);
         if(r < 0)
         {
             return r;
@@ -4128,7 +4196,7 @@ static int32 lx_sfd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
             }
             return (int32)LX_SFD_SIGINFO_BYTES;
         }
-        if((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u)
+        if((lx_ofd_f(f)->fl & (uint16)LX_O_NONBLOCK) != 0u)
         {
             return -LX_EAGAIN;
         }
@@ -4143,6 +4211,11 @@ static int32 lx_sfd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
         (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
         return LX_RET_RETRY;
     }
+}
+
+static int32 lx_sfd_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
+{
+    return lx_sfd_read_f(p_ctx, &s_fd[idx], ua, want);
 }
 
 /* --------------------------------------------------------- inotify 本体
@@ -5292,9 +5365,11 @@ static int32 lx_pipe_sleep(void *p_ctx, int32 me, int32 pi, uint8 dir, uint32 do
  *   * 空而写端还在 -> O_NONBLOCK 回 -EAGAIN，否则挂起等下一位写者；
  *   * 有未屏蔽信号待投递 -> -EINTR（Linux 的阻塞读同样被信号打断）。
  * 返回值可能是 LX_RET_RETRY：那表示「这次调用还没结束」。 */
-static int32 lx_pipe_read_pi(void *p_ctx, int32 idx, int32 pi,
-                             unsigned long ua, uint32 want, int32 nb_only)
+static int32 lx_pipe_read_ex(void *p_ctx, const lx_fd_t *f, int32 idx, int32 pi,
+                             unsigned long ua, uint32 want, int32 nb_only,
+                             uint8 *kbuf)
 {
+    (void)idx;
     int32  me = (int32)arkrtos_current_task_id;
     uint8  buf[LX_IO_CHUNK];
     uint32 done = 0u;
@@ -5337,7 +5412,14 @@ static int32 lx_pipe_read_pi(void *p_ctx, int32 idx, int32 pi,
                 buf[k] = s_pipe[pi].buf[tail];
                 tail = (uint16)(((uint32)tail + 1u) % (uint32)LX_PIPE_BUF);
             }
-            if(arkrtos_copy_to_user((void *)(unsigned long)(ua + done), buf, n) != 0)
+            if(kbuf != 0)
+            {
+                for(k = 0u; k < n; k++)
+                {
+                    kbuf[done + k] = buf[k];
+                }
+            }
+            else if(arkrtos_copy_to_user((void *)(unsigned long)(ua + done), buf, n) != 0)
             {
                 lx_pipe_forget(me);
                 if(done > 0u)
@@ -5368,7 +5450,7 @@ static int32 lx_pipe_read_pi(void *p_ctx, int32 idx, int32 pi,
         return 0;                   /* EOF */
     }
     if((nb_only != 0) ||
-       ((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u))
+       ((f != 0) && ((lx_ofd_f(f)->fl & (uint16)LX_O_NONBLOCK) != 0u)))
     {
         lx_pipe_forget(me);
         return -LX_EAGAIN;
@@ -5379,6 +5461,13 @@ static int32 lx_pipe_read_pi(void *p_ctx, int32 idx, int32 pi,
         return -LX_EINTR;
     }
     return lx_pipe_sleep(p_ctx, me, pi, 0u, 0u);
+}
+
+static int32 lx_pipe_read_pi(void *p_ctx, int32 idx, int32 pi,
+                             unsigned long ua, uint32 want, int32 nb_only)
+{
+    return lx_pipe_read_ex(p_ctx, (idx >= 0) ? &s_fd[idx] : 0, idx, pi,
+                           ua, want, nb_only, 0);
 }
 
 static int32 lx_pipe_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
@@ -5394,7 +5483,7 @@ static int32 lx_pipe_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
  *   * 阻塞写是**写全**的：超过 256 字节的块分段等空间，直到 want 都进去；
  *   * 有未屏蔽信号 -> 已写部分优先回短写，一字节没写才回 -EINTR。
  * 返回值可能是 LX_RET_RETRY（见 lx_pipe_sleep）。 */
-static int32 lx_pipe_write_pi(void *p_ctx, int32 idx, int32 pi,
+static int32 lx_pipe_write_ex(void *p_ctx, const lx_fd_t *f, int32 pi,
                               unsigned long ua, uint32 want, int32 nb_only)
 {
     int32  me = (int32)arkrtos_current_task_id;
@@ -5492,7 +5581,7 @@ static int32 lx_pipe_write_pi(void *p_ctx, int32 idx, int32 pi,
          * 拿到的仍是 -EPIPE，不会把已写字节说成没写。留着两份判据只会多出
          * 一段在宿主上永远走不到的死代码。 */
         if((nb_only != 0) ||
-           ((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u))
+           ((f != 0) && ((lx_ofd_f(f)->fl & (uint16)LX_O_NONBLOCK) != 0u)))
         {
             lx_pipe_forget(me);
             return (done > 0u) ? (int32)done : -LX_EAGAIN;
@@ -5515,6 +5604,13 @@ static int32 lx_pipe_write_pi(void *p_ctx, int32 idx, int32 pi,
             return rc;
         }
     }
+}
+
+static int32 lx_pipe_write_pi(void *p_ctx, int32 idx, int32 pi,
+                              unsigned long ua, uint32 want, int32 nb_only)
+{
+    return lx_pipe_write_ex(p_ctx, (idx >= 0) ? &s_fd[idx] : 0, pi,
+                            ua, want, nb_only);
 }
 
 static int32 lx_pipe_write(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
@@ -29057,11 +29153,748 @@ static int32 lx_uring_memfd_write(const lx_fd_t *f, unsigned long ua,
     return (int32)n;
 }
 
+/* T83：io_uring 向量读写的 iovec 校验/散布/拼接助手。
+ *   lx_uring_iov_total：读完整张 iovec 表（坏指针 -EFAULT），单段 > 0x7FFFFFFF
+ *     或总计 > MAX_RW_COUNT(0x7FFFF000) → -EINVAL；*p_total 给总字节数，
+ *     *p_nz 给非零段数。
+ *   lx_uring_scatter：把内核缓冲 src 的前 n 字节按 iovec 顺序铺到用户各段。
+ *   lx_uring_gather ：把用户各段按顺序拼进内核缓冲 dst（总长 total）。 */
+static int32 lx_uring_iov_total(unsigned long uvec, uint32 cnt,
+                                uint32 *p_total, uint32 *p_nz)
+{
+    uint32 i;
+    lx_u64 tot = 0ull;
+    uint32 nz = 0u;
+
+    for(i = 0u; i < cnt; i++)
+    {
+        unsigned long b = 0ul;
+        unsigned long l = 0ul;
+
+        if(lx_iov_get(uvec, i, &b, &l) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        if(l == 0ul)
+        {
+            continue;
+        }
+        if(l > 0x7FFFFFFFul)
+        {
+            return -LX_EINVAL;
+        }
+        tot += (lx_u64)l;
+        if(tot > 0x7FFFF000ull)
+        {
+            return -LX_EINVAL;
+        }
+        nz++;
+    }
+    *p_total = (uint32)tot;
+    *p_nz = nz;
+    return 0;
+}
+
+static int32 lx_uring_scatter(unsigned long uvec, uint32 cnt,
+                              const uint8 *src, uint32 n)
+{
+    uint32 i;
+    uint32 off = 0u;
+
+    for(i = 0u; (i < cnt) && (off < n); i++)
+    {
+        unsigned long b = 0ul;
+        unsigned long l = 0ul;
+        uint32 take;
+
+        if(lx_iov_get(uvec, i, &b, &l) != 0)
+        {
+            return -1;
+        }
+        if(l == 0ul)
+        {
+            continue;
+        }
+        take = ((uint32)l < (n - off)) ? (uint32)l : (n - off);
+        if(arkrtos_copy_to_user((void *)(unsigned long)b, src + off, take) != 0)
+        {
+            return -1;
+        }
+        off += take;
+    }
+    return 0;
+}
+
+static int32 lx_uring_gather(unsigned long uvec, uint32 cnt,
+                             uint8 *dst, uint32 total)
+{
+    uint32 i;
+    uint32 off = 0u;
+
+    for(i = 0u; (i < cnt) && (off < total); i++)
+    {
+        unsigned long b = 0ul;
+        unsigned long l = 0ul;
+        uint32 take;
+
+        if(lx_iov_get(uvec, i, &b, &l) != 0)
+        {
+            return -1;
+        }
+        if(l == 0ul)
+        {
+            continue;
+        }
+        take = ((uint32)l < (total - off)) ? (uint32)l : (total - off);
+        if(arkrtos_copy_from_user(dst + off, (const void *)(unsigned long)b,
+                                  take) != 0)
+        {
+            return -1;
+        }
+        off += take;
+    }
+    return 0;
+}
+
+/* T83：阻塞定长对象（timerfd/signalfd）向量读的「空」路径——非阻塞/信号/
+ * 重启/睡一个时间片回 LX_RET_RETRY，与各单次读同一口径。 */
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+static int32 lx_obj_wait_retry(void *p_ctx, const lx_fd_t *f)
+{
+    if((lx_ofd_f(f)->fl & (uint16)LX_O_NONBLOCK) != 0u)
+    {
+        return -LX_EAGAIN;
+    }
+    if(lx_sig_pending_unblocked() != 0u)
+    {
+        return -LX_EINTR;
+    }
+    if(arkrtos_port_svc_restart(p_ctx) != 0)
+    {
+        return -LX_EAGAIN;
+    }
+    (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
+    return LX_RET_RETRY;
+}
+#endif
+
+/* T83：对象向量写跨重放的进度记录（只有阻塞字节流 pipe/STREAM 用）。 */
+static uint32 lx_uring_objw_take(int32 oi, uint8 opcode, int32 fd,
+                                 lx_u64 ud, lx_u64 off, lx_u64 addr,
+                                 uint32 len)
+{
+    uint32 skip = 0u;
+
+    if(s_uring[oi].objw_valid != 0u)
+    {
+        if((s_uring[oi].objw_op == opcode) && (s_uring[oi].objw_fd == fd) &&
+           (s_uring[oi].objw_ud == ud) && (s_uring[oi].objw_off == off) &&
+           (s_uring[oi].objw_addr == addr) && (s_uring[oi].objw_len == len))
+        {
+            skip = s_uring[oi].objw_skip;
+        }
+        s_uring[oi].objw_valid = 0u;
+    }
+    return skip;
+}
+
+static void lx_uring_objw_save(int32 oi, uint8 opcode, int32 fd, lx_u64 ud,
+                               lx_u64 off, lx_u64 addr, uint32 len,
+                               uint32 skip)
+{
+    s_uring[oi].objw_valid = 1u;
+    s_uring[oi].objw_op    = opcode;
+    s_uring[oi].objw_fd    = fd;
+    s_uring[oi].objw_ud    = ud;
+    s_uring[oi].objw_off   = off;
+    s_uring[oi].objw_addr  = addr;
+    s_uring[oi].objw_len   = len;
+    s_uring[oi].objw_skip  = skip;
+}
+
+/* T83：io_uring READ/WRITE 分派到非寻址对象（pipe / socketpair / eventfd /
+ * timerfd / signalfd）。off 规则：pipe/eventfd/timerfd/signalfd 忽略；
+ * socketpair 非 0 且非 ~0 → -ESPIPE；其余对象继续 -EOPNOTSUPP。 */
+static int32 lx_uring_obj_rw(void *p_ctx, const lx_fd_t *f, int32 idx,
+                             unsigned long ua, uint32 len, lx_u64 off,
+                             uint8 is_write)
+{
+    uint8 kind = f->kind;
+
+    if((kind == LX_FD_PIPE_R) || (kind == LX_FD_PIPE_W))
+    {
+        if(is_write != 0u)
+        {
+            if(kind != LX_FD_PIPE_W)
+            {
+                return -LX_EBADF;
+            }
+            return lx_pipe_write_ex(p_ctx, f, (int32)f->pipe, ua, len, 0);
+        }
+        if(kind != LX_FD_PIPE_R)
+        {
+            return -LX_EBADF;
+        }
+        return lx_pipe_read_ex(p_ctx, f, idx, (int32)f->pipe, ua, len, 0, 0);
+    }
+    if(kind == LX_FD_SOCKPAIR)
+    {
+        uint8 sp = f->pipe;
+        uint8 ep = f->wr;
+
+        if((off != 0ull) && (off != (lx_u64)~0ull))
+        {
+            return -LX_ESPIPE;
+        }
+        if((sp >= LX_SP_MAX) || (s_sp[sp].used == 0u) || (ep > 1u))
+        {
+            return -LX_EBADF;
+        }
+        if(is_write != 0u)
+        {
+            int32 rc = lx_sp_write_f(p_ctx, f, ua, len, 0u, 0, 0);
+
+            if((rc >= 0) && ((uint32)rc == len))
+            {
+                int32 pr = lx_sp_scm_record(sp, ep, len, 0, 0u, 0u, 0);
+
+                if(pr < 0)
+                {
+                    return pr;
+                }
+            }
+            return rc;
+        }
+        {
+            int32 rc = lx_sp_read_f(p_ctx, f, ua, len, 0u, 0, 0);
+
+            if(rc > 0)
+            {
+                uint8 whole = (s_sp[sp].stype != (uint8)LX_SOCK_STREAM) ? 1u : 0u;
+
+                lx_sp_scm_discard(sp, ep, (uint32)rc, whole);
+            }
+            return rc;
+        }
+    }
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    if(kind == LX_FD_EVENTFD)
+    {
+        if(is_write != 0u)
+        {
+            return lx_evfd_write_f(p_ctx, f, ua, len);
+        }
+        return lx_evfd_read_f(p_ctx, f, idx, ua, len, 0);
+    }
+    if(kind == LX_FD_TIMERFD)
+    {
+        if(is_write != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        return lx_tfd_read_f(p_ctx, f, ua, len);
+    }
+    if(kind == LX_FD_SIGNALFD)
+    {
+        if(is_write != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        return lx_sfd_read_f(p_ctx, f, ua, len);
+    }
+#else
+    (void)idx;
+#endif
+    return -LX_EOPNOTSUPP;
+}
+
+/* T83：io_uring READV/WRITEV 分派到非寻址对象。
+ *   * pipe / STREAM：读一次性取当前可用量（≤256）再散布；写逐段落对象原语
+ *     （阻塞时记 objw_skip 跨重放跳过已完整段）；
+ *   * DGRAM / SEQPACKET：读先 MSG_PEEK 整条再散布、随后非 PEEK 消费整条；
+ *     写先拼接成整条再入队（> LX_PIPE_BUF → -EMSGSIZE）；
+ *   * eventfd/timerfd/signalfd：定长 8/128 字节取走后散布；eventfd 散布
+ *     失败还原计数，timerfd/signalfd 不还回；WRITEV 按各自口径 -EINVAL。
+ * 语义依据见 T83 判据文档 §1.1。 */
+static int32 lx_uring_obj_rwv(void *p_ctx, int32 oi, const lx_fd_t *f,
+                              int32 idx, int32 raw_fd, unsigned long uvec,
+                              uint32 cnt, lx_u64 off, uint8 is_write,
+                              uint8 opcode, lx_u64 ud)
+{
+    uint8  kind = f->kind;
+    uint32 total = 0u;
+    uint32 nz = 0u;
+
+    if(cnt > LX_IOV_MAX)
+    {
+        return -LX_EINVAL;
+    }
+    if((kind == LX_FD_PIPE_R) || (kind == LX_FD_PIPE_W))
+    {
+        int32 rc;
+
+        if(is_write != 0u)
+        {
+            uint32 skip;
+            uint32 written;
+            uint32 cum = 0u;
+            uint32 i;
+
+            if(kind != LX_FD_PIPE_W)
+            {
+                return -LX_EBADF;
+            }
+            if(cnt == 0u)
+            {
+                return 0;
+            }
+            rc = lx_uring_iov_total(uvec, cnt, &total, &nz);
+            if(rc != 0)
+            {
+                return rc;
+            }
+            if(nz == 0u)
+            {
+                return 0;
+            }
+            skip = lx_uring_objw_take(oi, opcode, raw_fd, ud, off,
+                                      (lx_u64)uvec, cnt);
+            written = skip;
+            for(i = 0u; i < cnt; i++)
+            {
+                unsigned long b = 0ul;
+                unsigned long l = 0ul;
+
+                (void)lx_iov_get(uvec, i, &b, &l);
+                if(l == 0ul)
+                {
+                    continue;
+                }
+                if((cum + (uint32)l) <= skip)
+                {
+                    cum += (uint32)l;
+                    continue;
+                }
+                rc = lx_pipe_write_ex(p_ctx, f, (int32)f->pipe, b,
+                                      (uint32)l, 0);
+                if(rc == LX_RET_RETRY)
+                {
+                    lx_uring_objw_save(oi, opcode, raw_fd, ud, off,
+                                       (lx_u64)uvec, cnt, cum);
+                    return LX_RET_RETRY;
+                }
+                if(rc < 0)
+                {
+                    return (written > 0u) ? (int32)written : rc;
+                }
+                written += (uint32)rc;
+                cum += (uint32)l;
+                if((uint32)rc < (uint32)l)
+                {
+                    break;
+                }
+            }
+            return (int32)written;
+        }
+        if(kind != LX_FD_PIPE_R)
+        {
+            return -LX_EBADF;
+        }
+        if(cnt == 0u)
+        {
+            return 0;
+        }
+        rc = lx_uring_iov_total(uvec, cnt, &total, &nz);
+        if(rc != 0)
+        {
+            return rc;
+        }
+        if(nz == 0u)
+        {
+            return 0;
+        }
+        {
+            uint8  tmp[LX_PIPE_BUF];
+            uint32 want = (total > (uint32)LX_PIPE_BUF) ?
+                          (uint32)LX_PIPE_BUF : total;
+
+            rc = lx_pipe_read_ex(p_ctx, f, idx, (int32)f->pipe, 0ul, want,
+                                 0, tmp);
+            if(rc == LX_RET_RETRY)
+            {
+                return rc;
+            }
+            if(rc < 0)
+            {
+                return rc;
+            }
+            if((rc > 0) &&
+               (lx_uring_scatter(uvec, cnt, tmp, (uint32)rc) != 0))
+            {
+                return -LX_EFAULT;
+            }
+        }
+        return rc;
+    }
+    if(kind == LX_FD_SOCKPAIR)
+    {
+        uint8 sp = f->pipe;
+        uint8 ep = f->wr;
+        uint8 stype;
+        int32 rc;
+
+        if((off != 0ull) && (off != (lx_u64)~0ull))
+        {
+            return -LX_ESPIPE;
+        }
+        if((sp >= LX_SP_MAX) || (s_sp[sp].used == 0u) || (ep > 1u))
+        {
+            return -LX_EBADF;
+        }
+        stype = s_sp[sp].stype;
+        if(cnt == 0u)
+        {
+            return 0;
+        }
+        rc = lx_uring_iov_total(uvec, cnt, &total, &nz);
+        if(rc != 0)
+        {
+            return rc;
+        }
+        if(nz == 0u)
+        {
+            return 0;
+        }
+        if(stype == (uint8)LX_SOCK_STREAM)
+        {
+            if(is_write != 0u)
+            {
+                uint32 skip;
+                uint32 written;
+                uint32 cum = 0u;
+                uint32 i;
+
+                skip = lx_uring_objw_take(oi, opcode, raw_fd, ud, off,
+                                          (lx_u64)uvec, cnt);
+                written = skip;
+                for(i = 0u; i < cnt; i++)
+                {
+                    unsigned long b = 0ul;
+                    unsigned long l = 0ul;
+
+                    (void)lx_iov_get(uvec, i, &b, &l);
+                    if(l == 0ul)
+                    {
+                        continue;
+                    }
+                    if((cum + (uint32)l) <= skip)
+                    {
+                        cum += (uint32)l;
+                        continue;
+                    }
+                    rc = lx_sp_write_f(p_ctx, f, b, (uint32)l, 0u, 0, 0);
+                    if(rc == LX_RET_RETRY)
+                    {
+                        lx_uring_objw_save(oi, opcode, raw_fd, ud, off,
+                                           (lx_u64)uvec, cnt, cum);
+                        return LX_RET_RETRY;
+                    }
+                    if(rc < 0)
+                    {
+                        return (written > 0u) ? (int32)written : rc;
+                    }
+                    written += (uint32)rc;
+                    cum += (uint32)l;
+                    if((uint32)rc < (uint32)l)
+                    {
+                        break;
+                    }
+                    {
+                        int32 pr = lx_sp_scm_record(sp, ep, (uint32)l, 0,
+                                                    0u, 0u, 0);
+
+                        if(pr < 0)
+                        {
+                            return pr;
+                        }
+                    }
+                }
+                return (int32)written;
+            }
+            {
+                uint8  tmp[LX_PIPE_BUF];
+                uint32 want = (total > (uint32)LX_PIPE_BUF) ?
+                              (uint32)LX_PIPE_BUF : total;
+
+                rc = lx_sp_read_f(p_ctx, f, 0ul, want, 0u, tmp, 0);
+                if(rc == LX_RET_RETRY)
+                {
+                    return rc;
+                }
+                if(rc < 0)
+                {
+                    return rc;
+                }
+                if(rc > 0)
+                {
+                    if(lx_uring_scatter(uvec, cnt, tmp, (uint32)rc) != 0)
+                    {
+                        return -LX_EFAULT;
+                    }
+                    lx_sp_scm_discard(sp, ep, (uint32)rc, 0u);
+                }
+                return rc;
+            }
+        }
+        if(is_write != 0u)
+        {
+            uint8 tmp[LX_PIPE_BUF];
+
+            if(total > (uint32)LX_PIPE_BUF)
+            {
+                return -LX_EMSGSIZE;
+            }
+            if(lx_uring_gather(uvec, cnt, tmp, total) != 0)
+            {
+                return -LX_EFAULT;
+            }
+            rc = lx_sp_write_f(p_ctx, f, 0ul, total, 0u, tmp, 0);
+            if(rc == LX_RET_RETRY)
+            {
+                return rc;
+            }
+            if(rc < 0)
+            {
+                return rc;
+            }
+            if((uint32)rc == total)
+            {
+                int32 pr = lx_sp_scm_record(sp, ep, total, 0, 0u, 0u, 0);
+
+                if(pr < 0)
+                {
+                    return pr;
+                }
+            }
+            return rc;
+        }
+        {
+            uint8  tmp[LX_PIPE_BUF];
+            uint8  sink[LX_PIPE_BUF];
+            int32  rpi = lx_sp_rch(sp, ep);
+            uint32 mlen;
+            uint32 ret;
+
+            rc = lx_sp_read_f(p_ctx, f, 0ul, (uint32)LX_PIPE_BUF,
+                              (uint32)LX_MSG_PEEK, tmp, 0);
+            if(rc == LX_RET_RETRY)
+            {
+                return rc;
+            }
+            if(rc < 0)
+            {
+                return rc;
+            }
+            mlen = (uint32)rc;
+            if(mlen == 0u)
+            {
+                if((rpi < 0) || (s_pipe[rpi].dg_n == 0u))
+                {
+                    return 0;       /* EOF / SHUT_WR：队列空 */
+                }
+                /* 零长报文：PEEK 返回 0 且不消费，用一次非 PEEK 读消费掉。 */
+                (void)lx_sp_read_f(p_ctx, f, 0ul, 1u, 0u, 0, 0);
+                lx_sp_scm_discard(sp, ep, 0u, 1u);
+                return 0;
+            }
+            ret = (total < mlen) ? total : mlen;
+            if(lx_uring_scatter(uvec, cnt, tmp, ret) != 0)
+            {
+                return -LX_EFAULT;
+            }
+            rc = lx_sp_read_f(p_ctx, f, 0ul, mlen, 0u, sink, 0);
+            if(rc == LX_RET_RETRY)
+            {
+                return rc;
+            }
+            if(rc < 0)
+            {
+                return rc;
+            }
+            lx_sp_scm_discard(sp, ep, ret, 1u);
+            return (int32)ret;
+        }
+    }
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    if(kind == LX_FD_EVENTFD)
+    {
+        uint8 oi2 = f->pipe;
+
+        if((oi2 >= LX_EVFD_MAX) || (s_evfd[oi2].used == 0u))
+        {
+            return -LX_EBADF;
+        }
+        if(is_write != 0u)
+        {
+            uint32 k;
+
+            if(cnt == 0u)
+            {
+                return 0;
+            }
+            for(k = 0u; k < cnt; k++)
+            {
+                unsigned long b = 0ul;
+                unsigned long l = 0ul;
+
+                if(lx_iov_get(uvec, k, &b, &l) != 0)
+                {
+                    return -LX_EFAULT;
+                }
+            }
+            return -LX_EINVAL;
+        }
+        if(cnt == 0u)
+        {
+            return 0;
+        }
+        {
+            int32 rc = lx_uring_iov_total(uvec, cnt, &total, &nz);
+
+            if(rc != 0)
+            {
+                return rc;
+            }
+        }
+        if(total < 8u)
+        {
+            return -LX_EINVAL;
+        }
+        {
+            lx_u64 out = 0u;
+            uint8  tmp[8];
+            int32  r;
+
+            r = lx_evfd_take_f(p_ctx, f, 0, &out);
+            if((r == LX_RET_RETRY) || (r < 0))
+            {
+                return r;
+            }
+            lx_uring_le64_put(tmp, out);
+            if(lx_uring_scatter(uvec, cnt, tmp, 8u) != 0)
+            {
+                lx_evfd_restore_f(f, out);
+                return -LX_EFAULT;
+            }
+            lx_ep_edge_consume(idx);
+            return 8;
+        }
+    }
+    if(kind == LX_FD_TIMERFD)
+    {
+        uint8 oi2 = f->pipe;
+        uint8 tmp[8];
+
+        if((oi2 >= LX_TFD_MAX) || (s_tfd[oi2].used == 0u))
+        {
+            return -LX_EBADF;
+        }
+        if(is_write != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if(cnt == 0u)
+        {
+            return 0;
+        }
+        {
+            int32 rc = lx_uring_iov_total(uvec, cnt, &total, &nz);
+
+            if(rc != 0)
+            {
+                return rc;
+            }
+        }
+        if(total < 8u)
+        {
+            return -LX_EINVAL;
+        }
+        {
+            lx_u64 out = 0u;
+            int32  r = lx_tfd_take_f(f, &out);
+
+            if(r < 0)
+            {
+                return r;
+            }
+            if(r > 0)
+            {
+                lx_uring_le64_put(tmp, out);
+                if(lx_uring_scatter(uvec, cnt, tmp, 8u) != 0)
+                {
+                    return -LX_EFAULT;
+                }
+                return 8;
+            }
+            return lx_obj_wait_retry(p_ctx, f);
+        }
+    }
+    if(kind == LX_FD_SIGNALFD)
+    {
+        uint8  oi2 = f->pipe;
+        uint8  info[LX_SFD_SIGINFO_BYTES];
+        int32  r;
+
+        if((oi2 >= LX_SFD_MAX) || (s_sfd[oi2].used == 0u))
+        {
+            return -LX_EBADF;
+        }
+        if(is_write != 0u)
+        {
+            return -LX_EINVAL;
+        }
+        if(cnt == 0u)
+        {
+            return 0;
+        }
+        {
+            int32 rc = lx_uring_iov_total(uvec, cnt, &total, &nz);
+
+            if(rc != 0)
+            {
+                return rc;
+            }
+        }
+        if(total < (uint32)LX_SFD_SIGINFO_BYTES)
+        {
+            return -LX_EINVAL;
+        }
+        r = lx_sfd_take_f(f, info);
+        if(r < 0)
+        {
+            return r;
+        }
+        if(r > 0)
+        {
+            if(lx_uring_scatter(uvec, cnt, info,
+                                (uint32)LX_SFD_SIGINFO_BYTES) != 0)
+            {
+                return -LX_EFAULT;
+            }
+            return (int32)LX_SFD_SIGINFO_BYTES;
+        }
+        return lx_obj_wait_retry(p_ctx, f);
+    }
+#endif
+    return -LX_EOPNOTSUPP;
+}
+
 /* READ/WRITE 本体（T52 改为按 lx_fd_t 快照）：pos == ~0ull 表示走 fd 当前
- * 偏移并推进，否则按 pread/pwrite 语义在给定偏移上做、不动 fd 游标。只接
- * regular file（读）与 memfd（读写）。 */
-static int32 lx_uring_rw(const lx_fd_t *f, unsigned long ua, uint32 len,
-                         lx_u64 off, uint8 is_write)
+ * 偏移并推进，否则按 pread/pwrite 语义在给定偏移上做、不动 fd 游标。
+ * T83：regular file / memfd 走原分支，其余非寻址对象走 lx_uring_obj_rw。 */
+static int32 lx_uring_rw(void *p_ctx, const lx_fd_t *f, int32 idx,
+                         unsigned long ua, uint32 len, lx_u64 off,
+                         uint8 is_write)
 {
     uint8  advance = 0u;
     uint32 pos;
@@ -29070,8 +29903,10 @@ static int32 lx_uring_rw(const lx_fd_t *f, unsigned long ua, uint32 len,
 
     if((f->kind != LX_FD_FILE) && (f->kind != LX_FD_MEMFD))
     {
-        return -LX_EOPNOTSUPP;      /* pipe/socket/对象类不做 */
+        return lx_uring_obj_rw(p_ctx, f, idx, ua, len, off, is_write);
     }
+    (void)p_ctx;
+    (void)idx;
     if(is_write != 0u)
     {
         if(f->kind != LX_FD_MEMFD)
@@ -29147,9 +29982,12 @@ static int32 lx_uring_rw(const lx_fd_t *f, unsigned long ua, uint32 len,
     return (int32)done;
 }
 
-/* READV/WRITEV：逐段落到 lx_uring_rw，短读/短写即停。 */
-static int32 lx_uring_rwv(const lx_fd_t *f, unsigned long uvec, uint32 cnt,
-                          lx_u64 off, uint8 is_write)
+/* READV/WRITEV：regular file / memfd 逐段落到 lx_uring_rw、短读/短写即停；
+ * T83：其余非寻址对象走 lx_uring_obj_rwv。 */
+static int32 lx_uring_rwv(void *p_ctx, int32 oi, const lx_fd_t *f, int32 idx,
+                          int32 raw_fd, unsigned long uvec, uint32 cnt,
+                          lx_u64 off, uint8 is_write, uint8 opcode,
+                          lx_u64 ud)
 {
     uint32 i;
     uint32 pos;
@@ -29158,8 +29996,15 @@ static int32 lx_uring_rwv(const lx_fd_t *f, unsigned long uvec, uint32 cnt,
 
     if((f->kind != LX_FD_FILE) && (f->kind != LX_FD_MEMFD))
     {
-        return -LX_EOPNOTSUPP;
+        return lx_uring_obj_rwv(p_ctx, oi, f, idx, raw_fd, uvec, cnt, off,
+                                is_write, opcode, ud);
     }
+    (void)p_ctx;
+    (void)oi;
+    (void)idx;
+    (void)raw_fd;
+    (void)opcode;
+    (void)ud;
     if((is_write != 0u) && (f->kind != LX_FD_MEMFD))
     {
         return -LX_EOPNOTSUPP;
@@ -29203,7 +30048,8 @@ static int32 lx_uring_rwv(const lx_fd_t *f, unsigned long uvec, uint32 cnt,
         {
             return (total > 0) ? total : -LX_EINVAL;
         }
-        rc = lx_uring_rw(f, base, (uint32)blen, (lx_u64)pos, is_write);
+        rc = lx_uring_rw(p_ctx, f, idx, base, (uint32)blen, (lx_u64)pos,
+                         is_write);
         if(rc < 0)
         {
             return (total > 0) ? total : rc;
@@ -29226,7 +30072,8 @@ static int32 lx_uring_rwv(const lx_fd_t *f, unsigned long uvec, uint32 cnt,
  * 每段必须完整落在 [base, base+blen] 内，零长段 -EFAULT（与普通 READV 跳过零长
  * 段不同）；单段 > 32 位或总长 > MAX_RW_COUNT(0x7FFFF000) → -EINVAL；先整体校验
  * 再逐段复用 lx_uring_rw，短读/短写即停；off=~0 走 OFD 游标并推进。 */
-static int32 lx_uring_rwv_fixed(const lx_fd_t *f, unsigned long uvec, uint32 cnt,
+static int32 lx_uring_rwv_fixed(void *p_ctx, const lx_fd_t *f,
+                                unsigned long uvec, uint32 cnt,
                                 lx_u64 off, uint8 is_write,
                                 unsigned long base, unsigned long blen)
 {
@@ -29288,7 +30135,7 @@ static int32 lx_uring_rwv_fixed(const lx_fd_t *f, unsigned long uvec, uint32 cnt
         int32 rc;
 
         (void)lx_iov_get(uvec, i, &b, &l);
-        rc = lx_uring_rw(f, b, (uint32)l, (lx_u64)pos, is_write);
+        rc = lx_uring_rw(p_ctx, f, -1, b, (uint32)l, (lx_u64)pos, is_write);
         if(rc < 0)
         {
             return (total > 0) ? total : rc;
@@ -31439,28 +32286,38 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
         {
             return -LX_EBADF;
         }
-        return lx_uring_rw(f, (unsigned long)addr, len, off, 0u);
+        return lx_uring_rw(p_ctx, f,
+                           (is_fixed != 0u) ? -1 : lx_fd_find(fd),
+                           (unsigned long)addr, len, off, 0u);
     case LX_URING_OP_WRITE:
         f = lx_uring_pick_file(oi, is_fixed, fd);
         if(f == 0)
         {
             return -LX_EBADF;
         }
-        return lx_uring_rw(f, (unsigned long)addr, len, off, 1u);
+        return lx_uring_rw(p_ctx, f,
+                           (is_fixed != 0u) ? -1 : lx_fd_find(fd),
+                           (unsigned long)addr, len, off, 1u);
     case LX_URING_OP_READV:
         f = lx_uring_pick_file(oi, is_fixed, fd);
         if(f == 0)
         {
             return -LX_EBADF;
         }
-        return lx_uring_rwv(f, (unsigned long)addr, len, off, 0u);
+        return lx_uring_rwv(p_ctx, oi, f,
+                            (is_fixed != 0u) ? -1 : lx_fd_find(fd), fd,
+                            (unsigned long)addr, len, off, 0u, opcode,
+                            lx_uring_le64(sqe + 32u));
     case LX_URING_OP_WRITEV:
         f = lx_uring_pick_file(oi, is_fixed, fd);
         if(f == 0)
         {
             return -LX_EBADF;
         }
-        return lx_uring_rwv(f, (unsigned long)addr, len, off, 1u);
+        return lx_uring_rwv(p_ctx, oi, f,
+                            (is_fixed != 0u) ? -1 : lx_fd_find(fd), fd,
+                            (unsigned long)addr, len, off, 1u, opcode,
+                            lx_uring_le64(sqe + 32u));
     /* T71：io_uring PIPE(62) —— addr@16=int[2] 写回 fd/槽号、rw_flags@28=pipe_flags
      * （白名单 O_CLOEXEC|O_NONBLOCK|O_DIRECT；0x80 O_NOTIFICATION_PIPE → -ENOPKG）、
      * file_index@44 固定槽（1-based，读端槽 fi-1、写端槽 fi；ALLOC 取最低两个空槽）、
@@ -31704,7 +32561,7 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
         {
             return -LX_EFAULT;
         }
-        return lx_uring_rwv_fixed(f, uvec, len, off,
+        return lx_uring_rwv_fixed(p_ctx, f, uvec, len, off,
                                   (opcode == LX_URING_OP_WRITEV_FIXED) ? 1u : 0u,
                                   s_uring[oi].bv[bindex].base,
                                   s_uring[oi].bv[bindex].len);
@@ -31733,11 +32590,9 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
         {
             return -LX_EBADF;
         }
-        if(len == 0u)
-        {
-            return 0;
-        }
-        return lx_uring_rw(f, ua, len, off,
+        return lx_uring_rw(p_ctx, f,
+                           (is_fixed != 0u) ? -1 : lx_fd_find(fd),
+                           ua, len, off,
                            (opcode == LX_URING_OP_WRITE_FIXED) ? 1u : 0u);
     }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)

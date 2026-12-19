@@ -59,16 +59,44 @@
 
 ### 4.1 实现与测试落地
 
-（读数后回填）
+- 生产（`kernelsrc/src/arkrtos_linux_abi.c`）：`lx_uring_t` 增 `objw_*` 向量写跨重放进度；`lx_pipe_read_ex`/`lx_pipe_write_ex` 基于 `lx_fd_t` 判 `O_NONBLOCK`、`idx<0` 跳过 edge consume、支持内核缓冲；`lx_evfd_take_f`/`lx_evfd_read_f`/`lx_evfd_write_f`、`lx_tfd_take_f`/`lx_tfd_read_f`、`lx_sfd_take_f`/`lx_sfd_read_f`；`lx_uring_iov_total`/`lx_uring_gather`/`lx_uring_scatter` 做 iovec 预检、拼接与散布；`lx_uring_obj_rw`/`lx_uring_obj_rwv` 按 fd kind 分派（pipe / socketpair STREAM·DGRAM·SEQPACKET / eventfd / timerfd / signalfd，其余 `-EOPNOTSUPP`）；`lx_uring_rw`/`lx_uring_rwv` 接入对象分支；`lx_uring_exec` 的 READ/WRITE/READV/WRITEV/READ_FIXED/WRITE_FIXED 分支透传 `p_ctx`/`idx`/`user_data`。
+- 测试（`kernelsrc/tests/test_linux_abi_host.c`）：新增 `t_t83` 及子函数（`t83_pipe_basic`/`t83_fixed`/`t83_pipe_block`/`t83_evfd`/`t83_tfd_sfd`/`t83_sockpair`/`t83_extra`），按档位宏守卫，`main` 在 `t_t82(&c);` 后接线 `t_t83(&c);`；§2 判据 1–10 逐条落断言。补测覆盖的可达边界：pipe READV 全零/非阻塞空读/WRITEV 短写 256/第二段 `-EAGAIN` 回已写 256；STREAM READV `off=5` `-ESPIPE`、`cnt=0`、坏 uvec `-EFAULT`、全零、坏目标址 `-EFAULT`；STREAM 非阻塞空 READV `-EAGAIN`、WRITEV 第二段满短写 256、预填后短写 56、SO_PASSCRED 写满队列第 5 次 `-EAGAIN`、WRITEV 5 段第 5 段 SCM 满 `-EAGAIN`；DGRAM WRITEV 首段零长、非阻塞满队列 `-EAGAIN`、非阻塞空 READV `-EAGAIN`、零长报文消费、`SHUT_WR` 后 EOF；epoll fd 的 READ/WRITE/READV/WRITEV `-EOPNOTSUPP`；eventfd 非阻塞空 READV `-EAGAIN`；timerfd/signalfd 坏 uvec `-EFAULT`；阻塞 timerfd READV 遇未屏蔽挂起信号 `-EINTR`、端口不可重放 `-EAGAIN` 且不睡；阻塞态（`t83_pipe_block`）补 STREAM 空 READV、DGRAM 满队列 WRITEV、DGRAM 空 READV 的 push→pending→对端动作→重放 CQE 路径。
+- 八档宿主结果（0 failed、0 告警）：default **12502** / socket **19299** / 64 **18741** / combo **19754** / fork **13351** / sigio **12502** / sigio_socket **19487** / sigio_64 **18929** checks。
 
 ### 4.2 门禁与覆盖率
 
-（读数后回填）
+- `linux_abi_gate.py`：14 passed / 0 failed（LINUX-ABI-GATE OK）。
+- `warn_gate.py`：322 TU 零告警（WARN-GATE OK）。
+- `icount_stack_gate.py`：10 passed / 0 failed（ICOUNT-STACK-GATE OK）。
+- `coverage_gate.py --jobs 8`：OK（83 个模块均不低于基线，`arkrtos_linux_abi` 显示 97.88%；基线 97.60 不变、未 `--update`、未改 `tools/coverage_gate.py`）。
+- 13 档并集（`collect_t78_cov.py` + `analyze_t78_cov.py`）：**97.8788%**（21087/21544，未覆盖 **457** 行）；T83 落地前为 97.7302%（21055/21544，未覆盖 489 行），本批补测覆盖 32 行。T83 新增未覆盖行 10 行全部为结构性防御行（§4.3），其余 447 行为 T82 及更早批既有未覆盖行清单随行号平移。
+- 全量 `ci_gate.py --jobs 8 --timeout 2400` 按用户指示留 T83–T85 全部功能完成后统一跑（§2 判据 13）。
 
 ### 4.3 新增未覆盖行清单与结构性证据
 
-（读数后回填）
+T83 新增代码剩余未覆盖 10 行（行号以当前 `kernelsrc/src/arkrtos_linux_abi.c` 为准）：
+
+| 行号 | 代码 | 结构性不可达证据 |
+|------|------|------------------|
+| 29351 | `lx_uring_obj_rw` socketpair 分支 `return -LX_EBADF;` | 守卫 `(sp >= LX_SP_MAX) || (s_sp[sp].used == 0u) || (ep > 1u)`：`lx_uring_pick_file` 返回的 `LX_FD_SOCKPAIR` fd 由 `lx_sp_create` 建立，`f->pipe` 必在 `s_sp[]` 有效槽内、`f->wr ∈ {0,1}`，fd 存活期间对象槽不释放，fd 表无损坏路径可触发。 |
+| 29552 | `lx_uring_obj_rwv` socketpair 分支 `return -LX_EBADF;` | 同上，同一 fd 表不变式。 |
+| 29676 | DGRAM/SEQPACKET WRITEV `lx_sp_scm_record` 失败 `return pr;` | `lx_sp_scm_record` 仅在 `SO_PASSCRED` 置位且 SCM 队列满（`LX_SP_SCM_MAX=4`）时返回 `-EAGAIN`；DGRAM/SEQPACKET 报文队列条数上限 `LX_SP_DG_MAX=4` 与 SCM 队列上限同值，每条成功报文各记一条 SCM 且消费时同步移出，队列满（4 条）时 `lx_sp_write_f` 先于记录返回 `-EAGAIN`/`LX_RET_RETRY`，故 `pr<0` 无到达路径（队列上限同值造成）。 |
+| 29718 | DGRAM/SEQPACKET READV PEEK 成功后消费读 `return rc;`（`LX_RET_RETRY`） | PEEK 刚返回非零报文且对象非阻塞标志未变时，同任务内无其他执行流抢占，消费读必立即成功；阻塞 PEEK 已在前面返回 `LX_RET_RETRY`，故消费读不会转 RETRY。 |
+| 29722 | DGRAM/SEQPACKET READV 消费读 `rc < 0` `return rc;` | 同上：PEEK 已确认队列头有报文，消费者只有本任务，单线程宿主模型下消费读无失败路径（slot 守卫已过、PEEK 与消费间无并发关闭）。 |
+| 29735 | eventfd 分支 slot 守卫 `return -LX_EBADF;` | `LX_FD_EVENTFD` fd 的 `f->pipe` 由 `lx_evfd_create` 分配且对象槽在 fd 存活期间有效，fd 表不变式不可破坏。 |
+| 29800 | timerfd 分支 slot 守卫 `return -LX_EBADF;` | 同上（`LX_FD_TIMERFD` / `s_tfd[]`）。 |
+| 29850 | signalfd 分支 slot 守卫 `return -LX_EBADF;` | 同上（`LX_FD_SIGNALFD` / `s_sfd[]`）。 |
+| 29828 | timerfd 向量读 `lx_tfd_take_f` 返回 `r < 0` `return r;` | `lx_tfd_take_f` 仅在 slot 无效时返回负值（`-EBADF`），slot 有效性已由前面同一守卫检查，`r<0` 不可达；合法返回只有 0/1。 |
+| 29875 | signalfd 向量读 `lx_sfd_take_f` 返回 `r < 0` `return r;` | 同上，`lx_sfd_take_f` 负返回只来自 slot 守卫，前面已检查。 |
+
+其余相邻未覆盖行不属本批新增：`30111`（T71 冻结的 `lx_uring_rwv_fixed` 总长 `>0x7FFFF000` `-EINVAL`，注册缓冲表 `bv[]` 单缓冲上限使该分支在宿主无法构造）；`30954`（T57 `LX_URING_OP_SHUTDOWN` 的 `f->pipe >= LX_SP_MAX` 守卫，socketpair fd 表不变式）；`29043–29146`（T82 `lx_uring_buf_probe` 的防御/档位未跑行，仍在 T82 判据 §4.3 清单内）；更早批行沿用 T79/T80/T82 清单。
 
 ### 4.4 与 WSL 差异/订正
 
-（读数后回填）
+- **阻塞模型**：WSL 6.18 对空 pipe / 空 eventfd / 满队列 DGRAM 的阻塞 io_uring 提交是 arm poll 变 PENDING、数据到达再写 CQE；本层按 T62 既有口径用 `LX_RET_RETRY` 同步内联整条重放，重放期间不写 CQE（§1.2 边界 1，不假装异步 poll arm）。
+- **DGRAM 报文长度**：WSL 允许 200000 字节报文；本层沿用 `LX_PIPE_BUF=256`，WRITEV 总长超限 `-EMSGSIZE`（§1.2 边界 4）。
+- **DGRAM/SEQPACKET SCM 满分支**：因 `LX_SP_DG_MAX == LX_SP_SCM_MAX == 4`，`lx_sp_scm_record` 失败在 DGRAM 向量写不可达，新增未覆盖行按结构性证据入库（§4.3）。
+- **向量读散布失败**：pipe/STREAM 已取走字节不退回（同 T47/T48 AIO 口径）；DGRAM/SEQPACKET 先 PEEK 后散布，失败保留报文；eventfd 散布失败还原计数（semaphore `count++` 或还原原值）；timerfd/signalfd 先出队不还回（§1.2 边界 3/5/6）。
+- **`off` 规则**：pipe/eventfd/timerfd/signalfd 忽略 `off`；socketpair `off!=0 && off!=~0` → `-ESPIPE`；`off=0`/`~0` 成功，与 WSL 6.18 探针一致。
+- **`READV_FIXED`/`WRITEV_FIXED`**：T71 冻结口径不变，FILE/MEMFD 之外仍 `-EOPNOTSUPP`（含 pipe/socketpair/eventfd 对象），T71 旧断言未回归。
+- **档位**：eventfd/timerfd/signalfd 对象路径仅 `ARKRTOS_USE_LINUX_SELECT=1` 档编入；socketpair 仅 `ARKRTOS_USE_LINUX_SOCKET=1` 档编入；非对应档 fd 不可创建，io_uring 分支如实 `-EOPNOTSUPP`。

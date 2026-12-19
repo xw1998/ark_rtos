@@ -27080,6 +27080,7 @@ static void t_t19(t_ctx *c)
     int mfd;
     int ffd;
     int pfd;
+    int wfd;
 
     /* ===== setup：参数判序 ===== */
     fresh(c);
@@ -27289,14 +27290,21 @@ static void t_t19(t_ctx *c)
     ck_ret(c, 0, "T19b: pipe2 成功");
     u_get(T_DATA_OFF, pipefds, 8u);
     pfd = (int)pipefds[0];
+    wfd = (int)pipefds[1];
 
     /* --- READ 的类型/参数面 --- */
     ck_u(t19_one(c, fd, sq_va, cq_va, sqe_va, T19_OP_READ, 99, 0ull, data,
                  4u, 0x101ull, 0u),
          (unsigned long)(-T_EBADF), "T19b: READ 坏 fd -> -EBADF");
+    /* T83：管道读由 io_uring READ 支持（先经 syscall 写入 4 字节） */
+    u_put32(T19_DATA_OFF, 0x64636261u);
+    (void)call(c, T_NR_WRITE, (unsigned long)wfd, data, 4UL, 0UL);
+    ck_ret(c, 4, "T19b: pipe write -> 4");
+    u_put32(T19_DATA_OFF, 0u);
     ck_u(t19_one(c, fd, sq_va, cq_va, sqe_va, T19_OP_READ, pfd, 0ull, data,
                  4u, 0x102ull, 1u),
-         (unsigned long)(-T_EOPNOTSUPP), "T19b: READ 管道 -> -EOPNOTSUPP");
+         4u, "T19b: READ 管道 -> 4");
+    ck_u(u_get32(T19_DATA_OFF), 0x64636261u, "T19b: READ 管道内容 = abcd");
     ck_u(t19_one(c, fd, sq_va, cq_va, sqe_va, T19_OP_WRITE, ffd, 0ull, data,
                  4u, 0x103ull, 2u),
          (unsigned long)(-T_EOPNOTSUPP), "T19b: WRITE 普通文件 -> -EOPNOTSUPP");
@@ -27339,9 +27347,19 @@ static void t_t19(t_ctx *c)
     ck_u(t19_one(c, fd, sq_va, cq_va, sqe_va, T19_OP_READV, 99, 0ull,
                  u_ptr(T19_VEC_OFF), 1u, 0x120ull, 3u),
          (unsigned long)(-T_EBADF), "T19b: READV 坏 fd -> -EBADF");
+    /* T83：管道读由 io_uring READV 支持（2+2 段） */
+    u_put32(T19_DATA_OFF, 0x64636261u);
+    (void)call(c, T_NR_WRITE, (unsigned long)wfd, data, 4UL, 0UL);
+    ck_ret(c, 4, "T19b: pipe write #2 -> 4");
+    memset(&g_user[T19_DATA_OFF], 0, 16u);
+    u_put32(T19_VEC_OFF + 0u, (uint32)u_ptr(T19_DATA_OFF));
+    u_put32(T19_VEC_OFF + 4u, 2u);
+    u_put32(T19_VEC_OFF + 8u, (uint32)u_ptr(T19_DATA_OFF + 2u));
+    u_put32(T19_VEC_OFF + 12u, 2u);
     ck_u(t19_one(c, fd, sq_va, cq_va, sqe_va, T19_OP_READV, pfd, 0ull,
-                 u_ptr(T19_VEC_OFF), 1u, 0x121ull, 4u),
-         (unsigned long)(-T_EOPNOTSUPP), "T19b: READV 管道 -> -EOPNOTSUPP");
+                 u_ptr(T19_VEC_OFF), 2u, 0x121ull, 4u),
+         4u, "T19b: READV 管道 -> 4");
+    ck_u(u_get32(T19_DATA_OFF), 0x64636261u, "T19b: READV 管道内容 = abcd");
     ck_u(t19_one(c, fd, sq_va, cq_va, sqe_va, T19_OP_READV, mfd, 0ull,
                  u_ptr(T19_VEC_OFF), 1025u, 0x122ull, 5u),
          (unsigned long)(-T_EINVAL), "T19b: READV 段数超上限 -> -EINVAL");
@@ -64536,6 +64554,1881 @@ static void __attribute__((unused)) t_t82(t_ctx *c)
 }
 /* T82-END */
 /* END T70COV */
+/* T83-BEGIN */
+/* T83：io_uring READ/WRITE/READV/WRITEV 接入非寻址对象（pipe / socketpair /
+ * eventfd / timerfd / signalfd）。判据见 docs 的 T83 选型与判据文档。 */
+#define T83_OP_READ          (22u)
+#define T83_OP_WRITE         (23u)
+#define T83_OP_READV         (1u)
+#define T83_OP_WRITEV        (2u)
+#define T83_OP_READ_FIXED    (4u)
+#define T83_OP_WRITE_FIXED   (5u)
+#define T83_OP_READV_FIXED   (60u)
+#define T83_OP_WRITEV_FIXED  (61u)
+#define T83_FIXED_FILE       (0x1u)
+#define T83_NR_SOCKETPAIR    (199u)
+#define T83_NR_EVENTFD2      (19u)
+#define T83_NR_TIMERFD_CREATE  (85u)
+#define T83_NR_TIMERFD_SETTIME (86u)
+#define T83_NR_SIGNALFD4     (74u)
+#define T83_AF_UNIX          (1u)
+#define T83_SOCK_STREAM      (1u)
+#define T83_SOCK_DGRAM       (2u)
+#define T83_SOCK_SEQPACKET   (5u)
+#define T83_SOCK_NONBLOCK    (0x800u)
+#define T83_O_NONBLOCK       (0x800u)
+#define T83_EFD_SEMAPHORE    (1u)
+#define T83_EFD_NONBLOCK     (0x800u)
+#define T83_TFD_NONBLOCK     (0x800u)
+#define T83_SFD_NONBLOCK     (0x800u)
+#define T83_IOV_MAX          (1024u)
+#define T83_FDS      (0xA0000u)
+#define T83_FX_FDS   (0xA0080u)
+#define T83_FX_IOV   (0xA00C0u)
+#define T83_DATA     (0xA0100u)
+#define T83_IOV      (0xA0200u)
+#define T83_B2       (0xA1000u)
+#define T83_BIG      (0xA2000u)
+#define T83_MSG      (0xA3000u)
+#define T83_RCTL     (0xA3100u)
+#define T83_SFD      (0xA3200u)
+#define T83_TMS      (0xA3300u)
+#define T83_VAL      (0xA3400u)
+#define T83_MASK     (0xA3480u)
+#define T83_BAD      (u_ptr((uint32)U_SIZE + 0x100u))
+
+static int32 __attribute__((unused)) t83_eq(uint32 off, const char *s, uint32 n)
+{
+    uint32 i;
+
+    for(i = 0u; i < n; i++)
+    {
+        if(g_user[off + i] != (uint8)s[i])
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int32 __attribute__((unused)) t83_eqc(uint32 off, char ch, uint32 n)
+{
+    uint32 i;
+
+    for(i = 0u; i < n; i++)
+    {
+        if(g_user[off + i] != (uint8)ch)
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void __attribute__((unused)) t83_fill(uint32 off, char ch, uint32 n)
+{
+    memset(&g_user[off], (int)(unsigned char)ch, (size_t)n);
+}
+
+static void __attribute__((unused)) t83_pipe(t_ctx *c, uint32 flags,
+                                             int32 *pr, int32 *pw)
+{
+    (void)call(c, T_NR_PIPE2, u_ptr(T83_FDS), (unsigned long)flags, 0UL, 0UL);
+    ck_ret(c, 0, "T83: pipe2 -> 0");
+    *pr = (int32)u_get32(T83_FDS);
+    *pw = (int32)u_get32(T83_FDS + 4u);
+}
+
+static void __attribute__((unused)) t83_sp(t_ctx *c, int32 type,
+                                           int32 *pa, int32 *pb)
+{
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    (void)call(c, T83_NR_SOCKETPAIR, (unsigned long)T83_AF_UNIX,
+               (unsigned long)type, 0UL, u_ptr(T83_FDS));
+    ck_ret(c, 0, "T83: socketpair -> 0");
+    *pa = (int32)u_get32(T83_FDS);
+    *pb = (int32)u_get32(T83_FDS + 4u);
+#else
+    (void)c;
+    (void)type;
+    *pa = -1;
+    *pb = -1;
+#endif
+}
+
+static int32 __attribute__((unused)) t83_go_b(t_ctx *c, int ring,
+    unsigned long sq, unsigned long cq, unsigned long sqe,
+    uint8 opcode, int32 fd, unsigned long long off,
+    unsigned long long addr, uint32 len, unsigned long long ud,
+    uint8 flags, uint16 bindex)
+{
+    t70_spec s = t70_def(opcode, fd, ud);
+
+    s.off = off;
+    s.addr = addr;
+    s.len = len;
+    s.flags = flags;
+    s.bindex = bindex;
+    return t71_go(c, ring, sq, cq, sqe, &s);
+}
+
+static int32 __attribute__((unused)) t83_go(t_ctx *c, int ring,
+    unsigned long sq, unsigned long cq, unsigned long sqe,
+    uint8 opcode, int32 fd, unsigned long long off,
+    unsigned long long addr, uint32 len, unsigned long long ud,
+    uint8 flags)
+{
+    return t83_go_b(c, ring, sq, cq, sqe, opcode, fd, off, addr, len, ud,
+                    flags, 0u);
+}
+
+static uint32 __attribute__((unused)) t83_push(t_ctx *c, int ring,
+    unsigned long sq, unsigned long cq, unsigned long sqe,
+    uint8 opcode, int32 fd, unsigned long long off,
+    unsigned long long addr, uint32 len, unsigned long long ud,
+    uint8 flags)
+{
+    t70_spec s = t70_def(opcode, fd, ud);
+
+    s.off = off;
+    s.addr = addr;
+    s.len = len;
+    s.flags = flags;
+    return t71_push(c, ring, sq, cq, sqe, &s, 0ull);
+}
+
+static void __attribute__((unused)) t83_pipe_basic(t_ctx *c)
+{
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    int   ring;
+    int32 pr;
+    int32 pw;
+    int32 npr;
+    int32 npw;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t83_pipe(c, 0u, &pr, &pw);
+
+    /* WRITE 忽略非零 off；syscall READ 取回 */
+    u_put_str(T83_DATA, "abcd");
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITE, pw, 123ull,
+              (unsigned long long)u_ptr(T83_DATA), 4u, 0x8301ull, 0u) == 4,
+       "T83: uring WRITE pipe off=123 -> 4");
+    memset(&g_user[T83_B2], 0, 16u);
+    (void)call(c, T_NR_READ, (unsigned long)pr, u_ptr(T83_B2), 16UL, 0UL);
+    ck_ret(c, 4, "T83: syscall READ 收到 4 字节");
+    ck(t83_eq(T83_B2, "abcd", 4u), "T83: uring WRITE 内容送达 pipe 读端");
+
+    /* syscall WRITE，uring READ（off=~0） */
+    u_put_str(T83_DATA, "wxyz");
+    (void)call(c, T_NR_WRITE, (unsigned long)pw, u_ptr(T83_DATA), 4UL, 0UL);
+    ck_ret(c, 4, "T83: syscall WRITE pipe -> 4");
+    memset(&g_user[T83_B2], 0, 16u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READ, pr, ~0ull,
+              (unsigned long long)u_ptr(T83_B2), 4u, 0x8302ull, 0u) == 4,
+       "T83: uring READ pipe off=~0 -> 4");
+    ck(t83_eq(T83_B2, "wxyz", 4u), "T83: uring READ 从 pipe 读出 wxyz");
+
+    /* len==0 / addr==0 */
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READ, pr, 0ull, 0ull, 0u,
+              0x8303ull, 0u) == 0,
+       "T83: uring READ len=0 addr=0 -> 0");
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITE, pw, 0ull, 0ull, 0u,
+              0x8304ull, 0u) == 0,
+       "T83: uring WRITE len=0 addr=0 -> 0");
+
+    /* ua==0 有数据才 -EFAULT；不消费 */
+    u_put_str(T83_DATA, "data");
+    (void)call(c, T_NR_WRITE, (unsigned long)pw, u_ptr(T83_DATA), 4UL, 0UL);
+    ck_ret(c, 4, "T83: syscall WRITE data -> 4");
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READ, pr, 0ull, 0ull, 4u,
+              0x8305ull, 0u) == -T_EFAULT,
+       "T83: uring READ addr=0 有数据 -> -EFAULT");
+    memset(&g_user[T83_B2], 0, 16u);
+    (void)call(c, T_NR_READ, (unsigned long)pr, u_ptr(T83_B2), 16UL, 0UL);
+    ck_ret(c, 4, "T83: addr=0 失败不消费");
+    ck(t83_eq(T83_B2, "data", 4u), "T83: -EFAULT 后数据仍在 pipe");
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITE, pw, 0ull, 0ull, 4u,
+              0x8306ull, 0u) == -T_EFAULT,
+       "T83: uring WRITE addr=0 -> -EFAULT");
+
+    /* 方向错 */
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READ, pw, 0ull,
+              (unsigned long long)u_ptr(T83_DATA), 4u, 0x8307ull, 0u) ==
+       -T_EBADF,
+       "T83: uring READ 写端 -> -EBADF");
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITE, pr, 0ull,
+              (unsigned long long)u_ptr(T83_DATA), 4u, 0x8308ull, 0u) ==
+       -T_EBADF,
+       "T83: uring WRITE 读端 -> -EBADF");
+
+    /* 空阻塞读：无重放端口 → -ENOSYS 且不登记不睡 */
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READ, pr, 0ull,
+              (unsigned long long)u_ptr(T83_DATA), 16u, 0x8309ull, 0u) ==
+       -T_ENOSYS,
+       "T83: 空 pipe 阻塞读（无重放端口）-> -ENOSYS");
+    ck(g_block_calls == 0, "T83: -ENOSYS 时不登记、不睡");
+
+    /* 非阻塞 pipe */
+    t83_pipe(c, T83_O_NONBLOCK, &npr, &npw);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READ, npr, 0ull,
+              (unsigned long long)u_ptr(T83_B2), 16u, 0x830Aull, 0u) ==
+       -T_EAGAIN,
+       "T83: 非阻塞空 pipe READ -> -EAGAIN");
+    t83_fill(T83_BIG, 'q', 256u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITE, npw, 7ull,
+              (unsigned long long)u_ptr(T83_BIG), 256u, 0x830Bull, 0u) == 256,
+       "T83: 非阻塞 pipe 写 256 -> 256");
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITE, npw, 7ull,
+              (unsigned long long)u_ptr(T83_BIG), 1u, 0x830Cull, 0u) ==
+       -T_EAGAIN,
+       "T83: 非阻塞 pipe 满写 1 -> -EAGAIN");
+    (void)call(c, T_NR_CLOSE, (unsigned long)npw, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T83: close npw -> 0");
+    memset(&g_user[T83_B2], 0, 256u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READ, npr, 0ull,
+              (unsigned long long)u_ptr(T83_B2), 256u, 0x830Dull, 0u) == 256,
+       "T83: 关写端后 READ 256 -> 256");
+    ck(t83_eqc(T83_B2, 'q', 256u), "T83: 256 字节全是 q");
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READ, npr, 0ull,
+              (unsigned long long)u_ptr(T83_B2), 16u, 0x830Eull, 0u) == 0,
+       "T83: 关写端读空 -> 0 EOF");
+
+    /* 关读端后写 -> -EPIPE（并置 SIGPIPE pending） */
+    (void)call(c, T_NR_CLOSE, (unsigned long)pr, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T83: close pr -> 0");
+    u_put_str(T83_DATA, "z");
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITE, pw, 0ull,
+              (unsigned long long)u_ptr(T83_DATA), 1u, 0x830Full, 0u) ==
+       -T_EPIPE,
+       "T83: 关读端后 uring WRITE -> -EPIPE");
+
+    /* ---------------- 向量读写 ---------------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t83_pipe(c, 0u, &pr, &pw);
+
+    u_put_str(T83_DATA, "abcdef");
+    (void)call(c, T_NR_WRITE, (unsigned long)pw, u_ptr(T83_DATA), 6UL, 0UL);
+    ck_ret(c, 6, "T83: syscall WRITE abcdef -> 6");
+    t52_iov(T83_IOV, 0u, u_ptr(T83_B2), 2u);
+    t52_iov(T83_IOV, 1u, u_ptr(T83_B2 + 2u), 2u);
+    t52_iov(T83_IOV, 2u, u_ptr(T83_B2 + 4u), 2u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, pr, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 3u, 0x8310ull, 0u) == 6,
+       "T83: uring READV pipe 3x2 -> 6");
+    ck(t83_eq(T83_B2, "abcdef", 6u), "T83: READV 3x2 散布 abcdef");
+
+    u_put_str(T83_DATA, "123456");
+    (void)call(c, T_NR_WRITE, (unsigned long)pw, u_ptr(T83_DATA), 6UL, 0UL);
+    ck_ret(c, 6, "T83: syscall WRITE 123456 -> 6");
+    t52_iov(T83_IOV, 0u, u_ptr(T83_B2), 2u);
+    t52_iov(T83_IOV, 1u, u_ptr(T83_B2 + 2u), 2u);
+    memset(&g_user[T83_B2], 0, 8u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, pr, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 2u, 0x8311ull, 0u) == 4,
+       "T83: READV 只取 4 字节 -> 4");
+    ck(t83_eq(T83_B2, "1234", 4u), "T83: READV 取到 1234");
+    memset(&g_user[T83_B2], 0, 8u);
+    (void)call(c, T_NR_READ, (unsigned long)pr, u_ptr(T83_B2), 16UL, 0UL);
+    ck_ret(c, 2, "T83: 剩余 2 字节由 syscall READ 取回");
+    ck(t83_eq(T83_B2, "56", 2u), "T83: 剩余内容 56");
+
+    /* 有数据即短读，不睡 */
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    u_put_str(T83_DATA, "gh");
+    (void)call(c, T_NR_WRITE, (unsigned long)pw, u_ptr(T83_DATA), 2UL, 0UL);
+    ck_ret(c, 2, "T83: syscall WRITE gh -> 2");
+    t52_iov(T83_IOV, 0u, u_ptr(T83_B2), 2u);
+    t52_iov(T83_IOV, 1u, u_ptr(T83_B2 + 2u), 2u);
+    memset(&g_user[T83_B2], 0, 8u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, pr, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 2u, 0x8312ull, 0u) == 2,
+       "T83: READV 有 2 字节即短读 -> 2");
+    ck(g_block_calls == 0, "T83: 有数据时不睡");
+    ck(t83_eq(T83_B2, "gh", 2u), "T83: READV 取到 gh");
+
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, pr, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 0u, 0x8313ull, 0u) == 0,
+       "T83: READV cnt=0 -> 0");
+
+    /* 坏 iovec 数组指针：-EFAULT 不消费 */
+    u_put_str(T83_DATA, "zz");
+    (void)call(c, T_NR_WRITE, (unsigned long)pw, u_ptr(T83_DATA), 2UL, 0UL);
+    ck_ret(c, 2, "T83: syscall WRITE zz -> 2");
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, pr, 0ull,
+              (unsigned long long)T83_BAD, 1u, 0x8314ull, 0u) == -T_EFAULT,
+       "T83: READV 坏 iovec 数组指针 -> -EFAULT");
+    memset(&g_user[T83_B2], 0, 8u);
+    (void)call(c, T_NR_READ, (unsigned long)pr, u_ptr(T83_B2), 16UL, 0UL);
+    ck_ret(c, 2, "T83: 坏 iovec 不消费");
+    ck(t83_eq(T83_B2, "zz", 2u), "T83: 数据仍为 zz");
+
+    /* 零长段 + 有效段 */
+    u_put_str(T83_DATA, "xyz");
+    (void)call(c, T_NR_WRITE, (unsigned long)pw, u_ptr(T83_DATA), 3UL, 0UL);
+    ck_ret(c, 3, "T83: syscall WRITE xyz -> 3");
+    t52_iov(T83_IOV, 0u, u_ptr(T83_B2), 0u);
+    t52_iov(T83_IOV, 1u, u_ptr(T83_B2), 3u);
+    memset(&g_user[T83_B2], 0, 8u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, pr, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 2u, 0x8315ull, 0u) == 3,
+       "T83: iov0 零长 + iov1 3 -> 3");
+    ck(t83_eq(T83_B2, "xyz", 3u), "T83: 零长段跳过，取到 xyz");
+
+    /* 第二段坏址：已消费不还 */
+    u_put_str(T83_DATA, "abc");
+    (void)call(c, T_NR_WRITE, (unsigned long)pw, u_ptr(T83_DATA), 3UL, 0UL);
+    ck_ret(c, 3, "T83: syscall WRITE abc -> 3");
+    t52_iov(T83_IOV, 0u, u_ptr(T83_B2), 2u);
+    t52_iov(T83_IOV, 1u, T83_BAD, 2u);
+    memset(&g_user[T83_B2], 0, 8u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, pr, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 2u, 0x8316ull, 0u) ==
+       -T_EFAULT,
+       "T83: READV 第二段坏址 -> -EFAULT");
+    ck(t83_eq(T83_B2, "ab", 2u), "T83: 已散布的第一段 ab 保留");
+
+    /* WRITEV */
+    u_put_str(T83_DATA, "abcd");
+    t52_iov(T83_IOV, 0u, u_ptr(T83_DATA), 2u);
+    t52_iov(T83_IOV, 1u, u_ptr(T83_DATA + 2u), 2u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITEV, pw, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 2u, 0x8317ull, 0u) == 4,
+       "T83: uring WRITEV pipe 2+2 -> 4");
+    memset(&g_user[T83_B2], 0, 8u);
+    (void)call(c, T_NR_READ, (unsigned long)pr, u_ptr(T83_B2), 16UL, 0UL);
+    ck_ret(c, 4, "T83: syscall READ 收到 WRITEV 4 字节");
+    ck(t83_eq(T83_B2, "abcd", 4u), "T83: WRITEV 2+2 拼成 abcd");
+
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITEV, pw, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 0u, 0x8318ull, 0u) == 0,
+       "T83: WRITEV cnt=0 -> 0");
+    t52_iov(T83_IOV, 0u, u_ptr(T83_B2), 0u);
+    t52_iov(T83_IOV, 1u, u_ptr(T83_B2 + 4u), 0u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITEV, pw, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 2u, 0x8319ull, 0u) == 0,
+       "T83: WRITEV 全零长 -> 0");
+
+    /* 方向错 */
+    t52_iov(T83_IOV, 0u, u_ptr(T83_B2), 2u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, pw, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 1u, 0x831Aull, 0u) ==
+       -T_EBADF,
+       "T83: uring READV 写端 -> -EBADF");
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITEV, pr, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 1u, 0x831Bull, 0u) ==
+       -T_EBADF,
+       "T83: uring WRITEV 读端 -> -EBADF");
+
+    /* iov 长度/数量越界 */
+    t52_iov(T83_IOV, 0u, u_ptr(T83_DATA), 0x80000000u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITEV, pw, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 1u, 0x831Cull, 0u) ==
+       -T_EINVAL,
+       "T83: 单段 len 0x80000000 -> -EINVAL");
+    t52_iov(T83_IOV, 0u, u_ptr(T83_DATA), 0x40000000u);
+    t52_iov(T83_IOV, 1u, u_ptr(T83_DATA), 0x40000000u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITEV, pw, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 2u, 0x831Dull, 0u) ==
+       -T_EINVAL,
+       "T83: 两段总长超限 -> -EINVAL");
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITEV, pw, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), T83_IOV_MAX + 1u,
+              0x831Eull, 0u) == -T_EINVAL,
+       "T83: cnt>IOV_MAX -> -EINVAL");
+
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 7;
+}
+
+static void __attribute__((unused)) t83_fixed(t_ctx *c)
+{
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    int   ring;
+    int32 pr;
+    int32 pw;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t83_pipe(c, 0u, &pr, &pw);
+
+    t52_iov(T83_FX_IOV, 0u, u_ptr(T83_BIG), 64u);
+    t52_reg_ck(c, ring, 0u, u_ptr(T83_FX_IOV), 1u, 0,
+               "T83: REGISTER_BUFFERS 1 -> 0");
+    u_put32(T83_FX_FDS, (uint32)pr);
+    u_put32(T83_FX_FDS + 4u, (uint32)pw);
+    t52_reg_ck(c, ring, 2u, u_ptr(T83_FX_FDS), 2u, 0,
+               "T83: REGISTER_FILES 2 -> 0");
+
+    /* WRITE_FIXED 到固定槽 1（写端） */
+    u_put_str(T83_BIG, "abcd");
+    ck(t83_go_b(c, ring, sq, cq, sqe, T83_OP_WRITE_FIXED, 1, 0ull,
+                (unsigned long long)u_ptr(T83_BIG), 4u, 0x8320ull,
+                T83_FIXED_FILE, 0u) == 4,
+       "T83: WRITE_FIXED 到 pipe 写端槽 1 -> 4");
+    memset(&g_user[T83_B2], 0, 8u);
+    (void)call(c, T_NR_READ, (unsigned long)pr, u_ptr(T83_B2), 16UL, 0UL);
+    ck_ret(c, 4, "T83: syscall READ 收到 WRITE_FIXED 4 字节");
+    ck(t83_eq(T83_B2, "abcd", 4u), "T83: WRITE_FIXED 内容为 abcd");
+
+    /* READ_FIXED 从固定槽 0（读端） */
+    u_put_str(T83_DATA, "wxyz");
+    (void)call(c, T_NR_WRITE, (unsigned long)pw, u_ptr(T83_DATA), 4UL, 0UL);
+    ck_ret(c, 4, "T83: syscall WRITE wxyz -> 4");
+    memset(&g_user[T83_BIG], 0, 16u);
+    ck(t83_go_b(c, ring, sq, cq, sqe, T83_OP_READ_FIXED, 0, 0ull,
+                (unsigned long long)u_ptr(T83_BIG), 4u, 0x8321ull,
+                T83_FIXED_FILE, 0u) == 4,
+       "T83: READ_FIXED 从 pipe 读端槽 0 -> 4");
+    ck(t83_eq(T83_BIG, "wxyz", 4u), "T83: READ_FIXED 读入注册缓冲 wxyz");
+
+    /* 注册缓冲越界 / bindex 越界 -> -EFAULT */
+    ck(t83_go_b(c, ring, sq, cq, sqe, T83_OP_READ_FIXED, 0, 0ull,
+                (unsigned long long)u_ptr(T83_BIG + 60u), 8u, 0x8322ull,
+                T83_FIXED_FILE, 0u) == -T_EFAULT,
+       "T83: READ_FIXED 超出注册缓冲 -> -EFAULT");
+    ck(t83_go_b(c, ring, sq, cq, sqe, T83_OP_READ_FIXED, 0, 0ull,
+                (unsigned long long)u_ptr(T83_BIG), 4u, 0x8323ull,
+                T83_FIXED_FILE, 1u) == -T_EFAULT,
+       "T83: READ_FIXED bindex 越界 -> -EFAULT");
+
+    /* 方向错 */
+    ck(t83_go_b(c, ring, sq, cq, sqe, T83_OP_WRITE_FIXED, 0, 0ull,
+                (unsigned long long)u_ptr(T83_BIG), 4u, 0x8324ull,
+                T83_FIXED_FILE, 0u) == -T_EBADF,
+       "T83: WRITE_FIXED 到 pipe 读端 -> -EBADF");
+    ck(t83_go_b(c, ring, sq, cq, sqe, T83_OP_READ_FIXED, 1, 0ull,
+                (unsigned long long)u_ptr(T83_BIG), 4u, 0x8325ull,
+                T83_FIXED_FILE, 0u) == -T_EBADF,
+       "T83: READ_FIXED 从 pipe 写端 -> -EBADF");
+
+    /* READV_FIXED/WRITEV_FIXED 仍按 T71 冻结：对象 -> -EOPNOTSUPP */
+    t52_iov(T83_IOV, 0u, u_ptr(T83_BIG), 4u);
+    ck(t83_go_b(c, ring, sq, cq, sqe, T83_OP_READV_FIXED, 0, 0ull,
+                (unsigned long long)u_ptr(T83_IOV), 1u, 0x8326ull,
+                T83_FIXED_FILE, 0u) == -T_EOPNOTSUPP,
+       "T83: READV_FIXED 对 pipe -> -EOPNOTSUPP");
+    ck(t83_go_b(c, ring, sq, cq, sqe, T83_OP_WRITEV_FIXED, 1, 0ull,
+                (unsigned long long)u_ptr(T83_IOV), 1u, 0x8327ull,
+                T83_FIXED_FILE, 0u) == -T_EOPNOTSUPP,
+       "T83: WRITEV_FIXED 对 pipe -> -EOPNOTSUPP");
+
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 7;
+}
+
+static void __attribute__((unused)) t83_pipe_block(t_ctx *c)
+{
+#if defined(ARKRTOS_HOST_NO_PORT_RESTART) || defined(ARKRTOS_HOST_PORT_RESTART_VAR)
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    int   ring;
+    int32 pr;
+    int32 pw;
+    uint32 pos;
+    uint32 ct;
+
+    /* (a) 管道阻塞空读：挂起 -> 另一任务写 -> 重放拿到 5 字节 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t83_pipe(c, 0u, &pr, &pw);
+    pos = t19_sq_head(sq);
+    ct = t83_push(c, ring, sq, cq, sqe, T83_OP_READ, pr, 0ull,
+                  (unsigned long long)u_ptr(T83_DATA), 16u, 0x8321ull, 0u);
+    ck_pending(c, "T83: 空 pipe 阻塞读挂起（未写回）");
+    ck_u((unsigned long)t19_sq_head(sq), (unsigned long)pos,
+         "T83: 挂起时 sq_head 不推进");
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+         "T83: 挂起时无 CQE");
+    ck_u((unsigned long)g_block_calls, 1u, "T83: 睡了一个时间片");
+    /* 同任务模拟另一执行流：fork 档 fd 表按任务分槽，不切任务号 */
+    u_put_str(T83_B2, "hello");
+    (void)call(c, T_NR_WRITE, (unsigned long)pw, u_ptr(T83_B2), 5UL, 0UL);
+    ck_ret(c, 5, "T83: 另一任务写 5 字节");
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 1UL, 0UL, 0UL,
+                0UL);
+    ck_ret(c, 1, "T83: 重放 enter 提交 1 条");
+    ck_u((unsigned long)t19_sq_head(sq), (unsigned long)(pos + 1u),
+         "T83: 重放后 sq_head+1");
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+         "T83: 重放后多 1 个 CQE");
+    ck_u((unsigned long)t19_cqe_res(cq, ct & 15u), 5UL,
+         "T83: 重放 CQE.res = 5");
+    ck(t19_cqe_ud(cq, ct & 15u) == 0x8321ull, "T83: 重放 CQE.user_data");
+    ck(t83_eq(T83_DATA, "hello", 5u), "T83: 重放读到 hello");
+    ck_u((unsigned long)g_block_calls, 1u, "T83: 重放不再睡");
+
+    /* (b) 满管道阻塞写：重放不重复不多写 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t83_pipe(c, 0u, &pr, &pw);
+    t83_fill(T83_BIG, 'f', 256u);
+    (void)call(c, T_NR_WRITE, (unsigned long)pw, u_ptr(T83_BIG), 256UL, 0UL);
+    ck_ret(c, 256, "T83: 预填 256 字节");
+    u_put_str(T83_DATA, "0123456789");
+    pos = t19_sq_head(sq);
+    ct = t83_push(c, ring, sq, cq, sqe, T83_OP_WRITE, pw, 0ull,
+                  (unsigned long long)u_ptr(T83_DATA), 10u, 0x8322ull, 0u);
+    ck_pending(c, "T83: 满 pipe 阻塞写挂起");
+    ck_u((unsigned long)g_block_calls, 1u, "T83: 满 pipe 写睡一次");
+    /* 同任务模拟另一执行流：fork 档 fd 表按任务分槽，不切任务号 */
+    (void)call(c, T_NR_READ, (unsigned long)pr, u_ptr(T83_BIG), 256UL, 0UL);
+    ck_ret(c, 256, "T83: 另一任务读空 256");
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 1UL, 0UL, 0UL,
+                0UL);
+    ck_ret(c, 1, "T83: 满写重放 enter 提交 1 条");
+    ck_u((unsigned long)t19_sq_head(sq), (unsigned long)(pos + 1u),
+         "T83: 满写重放 sq_head+1");
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+         "T83: 满写重放多 1 个 CQE");
+    ck_u((unsigned long)t19_cqe_res(cq, ct & 15u), 10UL,
+         "T83: 满写重放 CQE.res = 10");
+    ck(t19_cqe_ud(cq, ct & 15u) == 0x8322ull, "T83: 满写重放 CQE.user_data");
+    memset(&g_user[T83_B2], 0, 16u);
+    (void)call(c, T_NR_READ, (unsigned long)pr, u_ptr(T83_B2), 16UL, 0UL);
+    ck_ret(c, 10, "T83: 重放后读到 10 字节");
+    ck(t83_eq(T83_B2, "0123456789", 10u), "T83: 写重放不重复不多写");
+    ck_u((unsigned long)g_block_calls, 1u, "T83: 满写重放不再睡");
+
+    /* (c) WRITEV 跨重放：已完整写完的段不重复 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t83_pipe(c, 0u, &pr, &pw);
+    t83_fill(T83_BIG, 'x', 252u);
+    (void)call(c, T_NR_WRITE, (unsigned long)pw, u_ptr(T83_BIG), 252UL, 0UL);
+    ck_ret(c, 252, "T83: 预填 252 字节");
+    u_put_str(T83_B2, "abcdefgh");
+    t52_iov(T83_IOV, 0u, u_ptr(T83_B2), 4u);
+    t52_iov(T83_IOV, 1u, u_ptr(T83_B2 + 4u), 4u);
+    pos = t19_sq_head(sq);
+    ct = t83_push(c, ring, sq, cq, sqe, T83_OP_WRITEV, pw, 0ull,
+                  (unsigned long long)u_ptr(T83_IOV), 2u, 0x8323ull, 0u);
+    ck_pending(c, "T83: WRITEV 跨重放挂起");
+    ck_u((unsigned long)g_block_calls, 1u, "T83: WRITEV 阻塞睡一次");
+    /* 同任务模拟另一执行流：fork 档 fd 表按任务分槽，不切任务号 */
+    memset(&g_user[T83_DATA], 0, 256u);
+    (void)call(c, T_NR_READ, (unsigned long)pr, u_ptr(T83_DATA), 256UL, 0UL);
+    ck_ret(c, 256, "T83: 另一任务读 256 字节");
+    ck(t83_eqc(T83_DATA, 'x', 252u), "T83: 前 252 字节为 x");
+    ck(t83_eq(T83_DATA + 252u, "abcd", 4u), "T83: 第 1 段 abcd 已写入");
+    (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 1UL, 0UL, 0UL,
+                0UL);
+    ck_ret(c, 1, "T83: WRITEV 重放 enter 提交 1 条");
+    ck_u((unsigned long)t19_cqe_res(cq, ct & 15u), 8UL,
+         "T83: WRITEV 重放 CQE.res = 8");
+    ck(t19_cqe_ud(cq, ct & 15u) == 0x8323ull, "T83: WRITEV 重放 CQE.user_data");
+    memset(&g_user[T83_DATA], 0, 16u);
+    (void)call(c, T_NR_READ, (unsigned long)pr, u_ptr(T83_DATA), 16UL, 0UL);
+    ck_ret(c, 4, "T83: 重放后第 2 段 4 字节");
+    ck(t83_eq(T83_DATA, "efgh", 4u), "T83: 第 1 段未重复写，第 2 段为 efgh");
+    ck_u((unsigned long)g_block_calls, 1u, "T83: WRITEV 重放不再睡");
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    {
+        int32 sa;
+        int32 sb;
+
+        /* (d1) STREAM 空读挂起重放 */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t83_sp(c, T83_SOCK_STREAM, &sa, &sb);
+        pos = t19_sq_head(sq);
+        ct = t83_push(c, ring, sq, cq, sqe, T83_OP_READ, sb, 0ull,
+                      (unsigned long long)u_ptr(T83_DATA), 16u, 0x8401ull, 0u);
+        ck_pending(c, "T83: STREAM 空读挂起");
+        ck_u((unsigned long)g_block_calls, 1u, "T83: STREAM 空读睡一次");
+        /* 同任务模拟另一执行流：fork 档 fd 表按任务分槽，不切任务号 */
+        u_put_str(T83_B2, "xyz");
+        (void)call(c, T_NR_WRITE, (unsigned long)sa, u_ptr(T83_B2), 3UL, 0UL);
+        ck_ret(c, 3, "T83: 另一任务向 STREAM 写 3 字节");
+        (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 1UL, 0UL,
+                    0UL, 0UL);
+        ck_ret(c, 1, "T83: STREAM 空读重放 enter 提交 1 条");
+        ck_u((unsigned long)t19_cqe_res(cq, ct & 15u), 3UL,
+             "T83: STREAM 重放 CQE.res = 3");
+        ck(t19_cqe_ud(cq, ct & 15u) == 0x8401ull,
+           "T83: STREAM 重放 CQE.user_data");
+        ck(t83_eq(T83_DATA, "xyz", 3u), "T83: STREAM 重放读到 xyz");
+
+        /* (d2) STREAM WRITEV 跨重放 */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t83_sp(c, T83_SOCK_STREAM, &sa, &sb);
+        t83_fill(T83_BIG, 'x', 252u);
+        (void)call(c, T_NR_WRITE, (unsigned long)sa, u_ptr(T83_BIG), 252UL,
+                   0UL);
+        ck_ret(c, 252, "T83: STREAM 预填 252 字节");
+        u_put_str(T83_B2, "abcdefgh");
+        t52_iov(T83_IOV, 0u, u_ptr(T83_B2), 4u);
+        t52_iov(T83_IOV, 1u, u_ptr(T83_B2 + 4u), 4u);
+        pos = t19_sq_head(sq);
+        ct = t83_push(c, ring, sq, cq, sqe, T83_OP_WRITEV, sa, 0ull,
+                      (unsigned long long)u_ptr(T83_IOV), 2u, 0x8402ull, 0u);
+        ck_pending(c, "T83: STREAM WRITEV 挂起");
+        ck_u((unsigned long)g_block_calls, 1u, "T83: STREAM WRITEV 睡一次");
+        /* 同任务模拟另一执行流：fork 档 fd 表按任务分槽，不切任务号 */
+        memset(&g_user[T83_DATA], 0, 256u);
+        (void)call(c, T_NR_READ, (unsigned long)sb, u_ptr(T83_DATA), 256UL,
+                   0UL);
+        ck_ret(c, 256, "T83: 另一任务读 STREAM 256 字节");
+        ck(t83_eqc(T83_DATA, 'x', 252u), "T83: STREAM 前 252 字节为 x");
+        ck(t83_eq(T83_DATA + 252u, "abcd", 4u),
+           "T83: STREAM 第 1 段 abcd 已写入");
+        (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 1UL, 0UL,
+                    0UL, 0UL);
+        ck_ret(c, 1, "T83: STREAM WRITEV 重放 enter 提交 1 条");
+        ck_u((unsigned long)t19_cqe_res(cq, ct & 15u), 8UL,
+             "T83: STREAM WRITEV 重放 CQE.res = 8");
+        ck(t19_cqe_ud(cq, ct & 15u) == 0x8402ull,
+           "T83: STREAM WRITEV 重放 CQE.user_data");
+        memset(&g_user[T83_DATA], 0, 16u);
+        (void)call(c, T_NR_READ, (unsigned long)sb, u_ptr(T83_DATA), 16UL,
+                   0UL);
+        ck_ret(c, 4, "T83: STREAM 重放后第 2 段 4 字节");
+        ck(t83_eq(T83_DATA, "efgh", 4u),
+           "T83: STREAM 第 1 段未重复写，第 2 段为 efgh");
+        ck_u((unsigned long)g_block_calls, 1u, "T83: STREAM WRITEV 重放不再睡");
+
+        /* (d3) STREAM READV 空阻塞挂起重放 */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t83_sp(c, T83_SOCK_STREAM, &sa, &sb);
+        t52_iov(T83_IOV, 0u, u_ptr(T83_DATA), 2u);
+        t52_iov(T83_IOV, 1u, u_ptr(T83_DATA + 2u), 2u);
+        pos = t19_sq_head(sq);
+        ct = t83_push(c, ring, sq, cq, sqe, T83_OP_READV, sb, 0ull,
+                      (unsigned long long)u_ptr(T83_IOV), 2u, 0x8403ull, 0u);
+        ck_pending(c, "T83: STREAM 空 READV 挂起");
+        ck_u((unsigned long)g_block_calls, 1u, "T83: STREAM 空 READV 睡一次");
+        u_put_str(T83_B2, "hi");
+        (void)call(c, T_NR_WRITE, (unsigned long)sa, u_ptr(T83_B2), 2UL, 0UL);
+        ck_ret(c, 2, "T83: 另一任务向 STREAM 写 2 字节");
+        (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 1UL, 0UL,
+                    0UL, 0UL);
+        ck_ret(c, 1, "T83: STREAM READV 重放 enter 提交 1 条");
+        ck_u((unsigned long)t19_sq_head(sq), (unsigned long)(pos + 1u),
+             "T83: STREAM READV 重放 sq_head+1");
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+             "T83: STREAM READV 重放多 1 个 CQE");
+        ck_u((unsigned long)t19_cqe_res(cq, ct & 15u), 2UL,
+             "T83: STREAM READV 重放 CQE.res = 2");
+        ck(t19_cqe_ud(cq, ct & 15u) == 0x8403ull,
+           "T83: STREAM READV 重放 CQE.user_data");
+        ck(t83_eq(T83_DATA, "hi", 2u), "T83: STREAM READV 重放读到 hi");
+        ck_u((unsigned long)g_block_calls, 1u, "T83: STREAM READV 重放不再睡");
+
+        /* (d4) DGRAM 队列满 WRITEV 挂起 -> 对端读走 -> 重放 */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t83_sp(c, T83_SOCK_DGRAM, &sa, &sb);
+        {
+            int k;
+
+            for(k = 0; k < 4; k++)
+            {
+                u_put_str(T83_DATA, "q");
+                (void)call(c, T_NR_WRITE, (unsigned long)sa, u_ptr(T83_DATA),
+                           1UL, 0UL);
+                ck_ret(c, 1, "T83: 阻塞 DGRAM 预填 1 条");
+            }
+        }
+        u_put_str(T83_B2, "r");
+        t52_iov(T83_IOV, 0u, u_ptr(T83_B2), 1u);
+        pos = t19_sq_head(sq);
+        ct = t83_push(c, ring, sq, cq, sqe, T83_OP_WRITEV, sa, 0ull,
+                      (unsigned long long)u_ptr(T83_IOV), 1u, 0x8404ull, 0u);
+        ck_pending(c, "T83: DGRAM 队列满 WRITEV 挂起");
+        ck_u((unsigned long)g_block_calls, 1u, "T83: DGRAM WRITEV 睡一次");
+        {
+            int k;
+
+            memset(&g_user[T83_DATA], 0, 8u);
+            for(k = 0; k < 4; k++)
+            {
+                (void)call(c, T_NR_READ, (unsigned long)sb, u_ptr(T83_DATA),
+                           16UL, 0UL);
+                ck_ret(c, 1, "T83: 另一任务读走 1 条 DGRAM");
+            }
+        }
+        (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 1UL, 0UL,
+                    0UL, 0UL);
+        ck_ret(c, 1, "T83: DGRAM WRITEV 重放 enter 提交 1 条");
+        ck_u((unsigned long)t19_sq_head(sq), (unsigned long)(pos + 1u),
+             "T83: DGRAM WRITEV 重放 sq_head+1");
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+             "T83: DGRAM WRITEV 重放多 1 个 CQE");
+        ck_u((unsigned long)t19_cqe_res(cq, ct & 15u), 1UL,
+             "T83: DGRAM WRITEV 重放 CQE.res = 1");
+        ck(t19_cqe_ud(cq, ct & 15u) == 0x8404ull,
+           "T83: DGRAM WRITEV 重放 CQE.user_data");
+        memset(&g_user[T83_DATA], 0, 8u);
+        (void)call(c, T_NR_READ, (unsigned long)sb, u_ptr(T83_DATA), 16UL, 0UL);
+        ck_ret(c, 1, "T83: 重放后 DGRAM 收到 1 字节");
+        ck(t83_eq(T83_DATA, "r", 1u), "T83: DGRAM 重放内容 r");
+        ck_u((unsigned long)g_block_calls, 1u, "T83: DGRAM WRITEV 重放不再睡");
+
+        /* (d5) DGRAM 空 READV 挂起 -> 对端写 -> 重放 */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t83_sp(c, T83_SOCK_DGRAM, &sa, &sb);
+        t52_iov(T83_IOV, 0u, u_ptr(T83_DATA), 2u);
+        t52_iov(T83_IOV, 1u, u_ptr(T83_DATA + 2u), 2u);
+        pos = t19_sq_head(sq);
+        ct = t83_push(c, ring, sq, cq, sqe, T83_OP_READV, sb, 0ull,
+                      (unsigned long long)u_ptr(T83_IOV), 2u, 0x8405ull, 0u);
+        ck_pending(c, "T83: DGRAM 空 READV 挂起");
+        ck_u((unsigned long)g_block_calls, 1u, "T83: DGRAM 空 READV 睡一次");
+        u_put_str(T83_B2, "hi");
+        (void)call(c, T_NR_WRITE, (unsigned long)sa, u_ptr(T83_B2), 2UL, 0UL);
+        ck_ret(c, 2, "T83: 另一任务向 DGRAM 写 2 字节");
+        (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 1UL, 0UL,
+                    0UL, 0UL);
+        ck_ret(c, 1, "T83: DGRAM READV 重放 enter 提交 1 条");
+        ck_u((unsigned long)t19_sq_head(sq), (unsigned long)(pos + 1u),
+             "T83: DGRAM READV 重放 sq_head+1");
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+             "T83: DGRAM READV 重放多 1 个 CQE");
+        ck_u((unsigned long)t19_cqe_res(cq, ct & 15u), 2UL,
+             "T83: DGRAM READV 重放 CQE.res = 2");
+        ck(t19_cqe_ud(cq, ct & 15u) == 0x8405ull,
+           "T83: DGRAM READV 重放 CQE.user_data");
+        ck(t83_eq(T83_DATA, "hi", 2u), "T83: DGRAM READV 重放读到 hi");
+        ck_u((unsigned long)g_block_calls, 1u, "T83: DGRAM READV 重放不再睡");
+    }
+#endif
+
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 7;
+#else
+    (void)c;
+#endif
+}
+
+static void __attribute__((unused)) t83_evfd(t_ctx *c)
+{
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    int   ring;
+    int32 efd;
+    int32 efdn;
+    int32 efdm;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    (void)call(c, T83_NR_EVENTFD2, 0UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T83: eventfd2(0) -> fd");
+    efd = (int32)c->ret;
+
+    u_put64(T83_DATA, 5ull);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITE, efd, 123ull,
+              (unsigned long long)u_ptr(T83_DATA), 8u, 0x8501ull, 0u) == 8,
+       "T83: uring WRITE eventfd off=123 -> 8");
+    (void)call(c, T_NR_READ, (unsigned long)efd, u_ptr(T83_VAL), 8UL, 0UL);
+    ck_ret(c, 8, "T83: syscall READ eventfd -> 8");
+    ck_u((unsigned long)u_get64(T83_VAL), 5UL, "T83: eventfd 计数 = 5");
+
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITE, efd, 0ull,
+              (unsigned long long)u_ptr(T83_DATA), 4u, 0x8502ull, 0u) ==
+       -T_EINVAL,
+       "T83: uring WRITE eventfd len=4 -> -EINVAL");
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITE, efd, 0ull, 0ull, 8u,
+              0x8503ull, 0u) == -T_EFAULT,
+       "T83: uring WRITE eventfd addr=0 -> -EFAULT");
+    u_put64(T83_DATA, 0xFFFFFFFFFFFFFFFFull);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITE, efd, 0ull,
+              (unsigned long long)u_ptr(T83_DATA), 8u, 0x8504ull, 0u) ==
+       -T_EINVAL,
+       "T83: uring WRITE eventfd ~0 -> -EINVAL");
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READ, efd, 0ull,
+              (unsigned long long)u_ptr(T83_DATA), 4u, 0x8505ull, 0u) ==
+       -T_EINVAL,
+       "T83: uring READ eventfd len=4 -> -EINVAL");
+    u_put64(T83_VAL, 5ull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efd, u_ptr(T83_VAL), 8UL, 0UL);
+    ck_ret(c, 8, "T83: syscall WRITE eventfd 5 -> 8");
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READ, efd, 0ull,
+              (unsigned long long)u_ptr(T83_DATA), 4u, 0x8506ull, 0u) ==
+       -T_EINVAL,
+       "T83: READ len=4 不消费计数");
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READ, efd, 0ull,
+              (unsigned long long)u_ptr(T83_DATA), 16u, 0x8507ull, 0u) == 8,
+       "T83: uring READ eventfd len=16 -> 8");
+    ck_u((unsigned long)u_get64(T83_DATA), 5UL,
+         "T83: READ len=16 得到计数 5");
+
+    (void)call(c, T83_NR_EVENTFD2, 0UL, (unsigned long)T83_EFD_NONBLOCK, 0UL,
+               0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T83: 非阻塞 eventfd2 -> fd");
+    efdn = (int32)c->ret;
+
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, efdn, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 0u, 0x8508ull, 0u) == 0,
+       "T83: eventfd READV cnt=0 -> 0");
+    u_put64(T83_VAL, 7ull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efdn, u_ptr(T83_VAL), 8UL, 0UL);
+    ck_ret(c, 8, "T83: syscall WRITE efdn 7 -> 8");
+    t52_iov(T83_IOV, 0u, u_ptr(T83_DATA), 4u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, efdn, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 1u, 0x8509ull, 0u) ==
+       -T_EINVAL,
+       "T83: eventfd READV total=4 -> -EINVAL");
+    (void)call(c, T_NR_READ, (unsigned long)efdn, u_ptr(T83_VAL), 8UL, 0UL);
+    ck_ret(c, 8, "T83: READV total=4 不消费计数");
+    ck_u((unsigned long)u_get64(T83_VAL), 7UL, "T83: 计数仍为 7");
+    u_put64(T83_VAL, 7ull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efdn, u_ptr(T83_VAL), 8UL, 0UL);
+    ck_ret(c, 8, "T83: 再写 efdn 7 -> 8");
+    memset(&g_user[T83_DATA], 0, 16u);
+    t52_iov(T83_IOV, 0u, u_ptr(T83_DATA), 4u);
+    t52_iov(T83_IOV, 1u, u_ptr(T83_DATA + 4u), 4u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, efdn, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 2u, 0x850Aull, 0u) == 8,
+       "T83: eventfd READV 4+4 -> 8");
+    ck_u((unsigned long)u_get32(T83_DATA), 7UL,
+         "T83: eventfd READV 值低 4 字节 = 7");
+    ck_u((unsigned long)u_get32(T83_DATA + 4u), 0UL,
+         "T83: eventfd READV 值高 4 字节 = 0");
+    (void)call(c, T_NR_READ, (unsigned long)efdn, u_ptr(T83_VAL), 8UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T83: eventfd READV 读走后空 -> -EAGAIN");
+
+    /* 坏 uvec / 第二段坏址还原计数 */
+    u_put64(T83_VAL, 6ull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efdn, u_ptr(T83_VAL), 8UL, 0UL);
+    ck_ret(c, 8, "T83: 写 efdn 6 -> 8");
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, efdn, 0ull,
+              (unsigned long long)T83_BAD, 1u, 0x850Bull, 0u) == -T_EFAULT,
+       "T83: eventfd READV 坏 uvec -> -EFAULT");
+    t52_iov(T83_IOV, 0u, u_ptr(T83_DATA), 4u);
+    t52_iov(T83_IOV, 1u, T83_BAD, 4u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, efdn, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 2u, 0x850Cull, 0u) ==
+       -T_EFAULT,
+       "T83: eventfd READV 第二段坏址 -> -EFAULT");
+    (void)call(c, T_NR_READ, (unsigned long)efdn, u_ptr(T83_VAL), 8UL, 0UL);
+    ck_ret(c, 8, "T83: 散布失败还原计数后可读");
+    ck_u((unsigned long)u_get64(T83_VAL), 6UL, "T83: 还原后的计数 = 6");
+
+    /* 满计数 uring WRITE -> -EAGAIN */
+    u_put64(T83_VAL, 0xFFFFFFFFFFFFFFFEull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efdn, u_ptr(T83_VAL), 8UL, 0UL);
+    ck_ret(c, 8, "T83: 写近上限 -> 8");
+    u_put64(T83_VAL, 1ull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efdn, u_ptr(T83_VAL), 8UL, 0UL);
+    ck_ret(c, 8, "T83: 补 1 到顶 -> 8");
+    u_put64(T83_DATA, 1ull);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITE, efdn, 0ull,
+              (unsigned long long)u_ptr(T83_DATA), 8u, 0x850Dull, 0u) ==
+       -T_EAGAIN,
+       "T83: 满计数 uring WRITE -> -EAGAIN");
+
+    /* SEMAPHORE */
+    (void)call(c, T83_NR_EVENTFD2, 3UL,
+               (unsigned long)(T83_EFD_SEMAPHORE | T83_EFD_NONBLOCK), 0UL,
+               0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T83: sem eventfd2 -> fd");
+    efdm = (int32)c->ret;
+    memset(&g_user[T83_DATA], 0, 16u);
+    t52_iov(T83_IOV, 0u, u_ptr(T83_DATA), 4u);
+    t52_iov(T83_IOV, 1u, u_ptr(T83_DATA + 4u), 4u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, efdm, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 2u, 0x850Eull, 0u) == 8,
+       "T83: sem READV 4+4 -> 8");
+    ck_u((unsigned long)u_get32(T83_DATA), 1UL,
+         "T83: sem READV 值低 4 字节 = 1");
+    ck_u((unsigned long)u_get32(T83_DATA + 4u), 0UL,
+         "T83: sem READV 值高 4 字节 = 0");
+    (void)call(c, T_NR_READ, (unsigned long)efdm, u_ptr(T83_VAL), 8UL, 0UL);
+    ck_ret(c, 8, "T83: sem 第 2 次读 -> 8");
+    ck_u((unsigned long)u_get64(T83_VAL), 1UL, "T83: sem 值 1");
+    (void)call(c, T_NR_READ, (unsigned long)efdm, u_ptr(T83_VAL), 8UL, 0UL);
+    ck_ret(c, 8, "T83: sem 第 3 次读 -> 8");
+    ck_u((unsigned long)u_get64(T83_VAL), 1UL, "T83: sem 值 1");
+    (void)call(c, T_NR_READ, (unsigned long)efdm, u_ptr(T83_VAL), 8UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T83: sem 耗尽 -> -EAGAIN");
+
+    /* WRITEV */
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITEV, efdn, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 0u, 0x850Full, 0u) == 0,
+       "T83: eventfd WRITEV cnt=0 -> 0");
+    t52_iov(T83_IOV, 0u, u_ptr(T83_DATA), 8u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITEV, efdn, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 1u, 0x8510ull, 0u) ==
+       -T_EINVAL,
+       "T83: eventfd WRITEV cnt=1 -> -EINVAL");
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITEV, efdn, 0ull,
+              (unsigned long long)T83_BAD, 1u, 0x8511ull, 0u) == -T_EFAULT,
+       "T83: eventfd WRITEV 坏 uvec -> -EFAULT");
+
+#if defined(ARKRTOS_HOST_NO_PORT_RESTART) || defined(ARKRTOS_HOST_PORT_RESTART_VAR)
+    {
+        uint32 pos;
+        uint32 ct;
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        (void)call(c, T83_NR_EVENTFD2, 0UL, 0UL, 0UL, 0UL);
+        ck(c->ret_written && ((int32)c->ret >= 3),
+           "T83: 阻塞 eventfd2 -> fd");
+        efd = (int32)c->ret;
+        pos = t19_sq_head(sq);
+        ct = t83_push(c, ring, sq, cq, sqe, T83_OP_READ, efd, 0ull,
+                      (unsigned long long)u_ptr(T83_DATA), 8u, 0x8512ull, 0u);
+        ck_pending(c, "T83: 空 eventfd 阻塞读挂起");
+        ck_u((unsigned long)t19_sq_head(sq), (unsigned long)pos,
+             "T83: eventfd 挂起 sq_head 不推进");
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+             "T83: eventfd 挂起无 CQE");
+        ck_u((unsigned long)g_block_calls, 1u, "T83: eventfd 读睡一次");
+        /* 同任务模拟另一执行流：fork 档 fd 表按任务分槽，不切任务号 */
+        u_put64(T83_B2, 9ull);
+        (void)call(c, T_NR_WRITE, (unsigned long)efd, u_ptr(T83_B2), 8UL,
+                   0UL);
+        ck_ret(c, 8, "T83: 另一任务写 eventfd 9");
+        (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 1UL, 0UL,
+                    0UL, 0UL);
+        ck_ret(c, 1, "T83: eventfd 重放 enter 提交 1 条");
+        ck_u((unsigned long)t19_sq_head(sq), (unsigned long)(pos + 1u),
+             "T83: eventfd 重放 sq_head+1");
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+             "T83: eventfd 重放多 1 个 CQE");
+        ck_u((unsigned long)t19_cqe_res(cq, ct & 15u), 8UL,
+             "T83: eventfd 重放 CQE.res = 8");
+        ck(t19_cqe_ud(cq, ct & 15u) == 0x8512ull,
+           "T83: eventfd 重放 CQE.user_data");
+        ck_u((unsigned long)u_get64(T83_DATA), 9UL,
+             "T83: eventfd 重放读到 9");
+        ck_u((unsigned long)g_block_calls, 1u, "T83: eventfd 重放不再睡");
+    }
+#endif
+
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 7;
+#else
+    (void)c;
+#endif
+}
+
+static void __attribute__((unused)) t83_tfd_sfd(t_ctx *c)
+{
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    uint32 saved_ms = g_ms;
+    int   ring;
+    int32 tfd;
+    int32 sfd;
+
+    /* ---------------- timerfd ---------------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    g_ms = 1000u;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    (void)call(c, T83_NR_TIMERFD_CREATE, 1UL,
+               (unsigned long)T83_TFD_NONBLOCK, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T83: timerfd_create -> fd");
+    tfd = (int32)c->ret;
+    u_put32(T83_TMS + 0u, 0u);
+    u_put32(T83_TMS + 4u, 100000000u);
+    u_put32(T83_TMS + 8u, 0u);
+    u_put32(T83_TMS + 12u, 5000000u);
+    (void)call(c, T83_NR_TIMERFD_SETTIME, (unsigned long)tfd, 0UL,
+               u_ptr(T83_TMS), 0UL);
+    ck_ret(c, 0, "T83: timerfd_settime -> 0");
+
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READ, tfd, 0ull,
+              (unsigned long long)u_ptr(T83_DATA), 4u, 0x8601ull, 0u) ==
+       -T_EINVAL,
+       "T83: uring READ timerfd len=4 -> -EINVAL");
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITE, tfd, 0ull,
+              (unsigned long long)u_ptr(T83_DATA), 8u, 0x8602ull, 0u) ==
+       -T_EINVAL,
+       "T83: uring WRITE timerfd -> -EINVAL");
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITEV, tfd, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 0u, 0x8603ull, 0u) ==
+       -T_EINVAL,
+       "T83: timerfd WRITEV cnt=0 -> -EINVAL");
+    t52_iov(T83_IOV, 0u, u_ptr(T83_DATA), 8u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITEV, tfd, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 1u, 0x8604ull, 0u) ==
+       -T_EINVAL,
+       "T83: timerfd WRITEV cnt=1 -> -EINVAL");
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, tfd, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 0u, 0x8605ull, 0u) == 0,
+       "T83: timerfd READV cnt=0 -> 0");
+    t52_iov(T83_IOV, 0u, u_ptr(T83_DATA), 4u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, tfd, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 1u, 0x8606ull, 0u) ==
+       -T_EINVAL,
+       "T83: timerfd READV total=4 -> -EINVAL");
+    t52_iov(T83_IOV, 0u, u_ptr(T83_DATA), 4u);
+    t52_iov(T83_IOV, 1u, u_ptr(T83_DATA + 4u), 4u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, tfd, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 2u, 0x8607ull, 0u) ==
+       -T_EAGAIN,
+       "T83: timerfd READV 未到期 -> -EAGAIN");
+    g_ms = 1006u;
+    memset(&g_user[T83_DATA], 0, 16u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READ, tfd, 0ull,
+              (unsigned long long)u_ptr(T83_DATA), 8u, 0x8608ull, 0u) == 8,
+       "T83: timerfd 到期 READ -> 8");
+    ck_u((unsigned long)u_get64(T83_DATA), 1UL,
+         "T83: timerfd 到期次数 = 1");
+
+    /* READV 消费到期 tick（一次性 5ms） */
+    u_put32(T83_TMS + 0u, 0u);
+    u_put32(T83_TMS + 4u, 0u);
+    u_put32(T83_TMS + 8u, 0u);
+    u_put32(T83_TMS + 12u, 5000000u);
+    g_ms = 2000u;
+    (void)call(c, T83_NR_TIMERFD_SETTIME, (unsigned long)tfd, 0UL,
+               u_ptr(T83_TMS), 0UL);
+    ck_ret(c, 0, "T83: timerfd 重置 5ms 一次性 -> 0");
+    g_ms = 2006u;
+    memset(&g_user[T83_DATA], 0, 16u);
+    t52_iov(T83_IOV, 0u, u_ptr(T83_DATA), 4u);
+    t52_iov(T83_IOV, 1u, u_ptr(T83_DATA + 4u), 4u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, tfd, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 2u, 0x8609ull, 0u) == 8,
+       "T83: timerfd READV 到期 -> 8");
+    ck_u((unsigned long)u_get32(T83_DATA), 1UL,
+         "T83: timerfd READV 值低 4 字节 = 1");
+    ck_u((unsigned long)u_get32(T83_DATA + 4u), 0UL,
+         "T83: timerfd READV 值高 4 字节 = 0");
+
+    /* 散布失败：tick 已取走不还 */
+    g_ms = 3000u;
+    (void)call(c, T83_NR_TIMERFD_SETTIME, (unsigned long)tfd, 0UL,
+               u_ptr(T83_TMS), 0UL);
+    ck_ret(c, 0, "T83: timerfd 再设 5ms -> 0");
+    g_ms = 3006u;
+    t52_iov(T83_IOV, 0u, T83_BAD, 8u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, tfd, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 1u, 0x860Aull, 0u) ==
+       -T_EFAULT,
+       "T83: timerfd READV 坏址 -> -EFAULT");
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READ, tfd, 0ull,
+              (unsigned long long)u_ptr(T83_DATA), 8u, 0x860Bull, 0u) ==
+       -T_EAGAIN,
+       "T83: timerfd 散布失败 tick 不还 -> -EAGAIN");
+
+    /* ---------------- signalfd ---------------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    u_put32(T83_MASK, 0x200u);
+    u_put32(T83_MASK + 4u, 0u);
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T83_MASK), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "T83: 屏蔽 SIGUSR1 -> 0");
+    (void)call(c, T83_NR_SIGNALFD4, (unsigned long)-1, u_ptr(T83_MASK),
+               (unsigned long)T_SIGSET_BYTES,
+               (unsigned long)T83_SFD_NONBLOCK);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T83: signalfd4 -> fd");
+    sfd = (int32)c->ret;
+
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READ, sfd, 0ull,
+              (unsigned long long)u_ptr(T83_SFD), 4u, 0x8610ull, 0u) ==
+       -T_EINVAL,
+       "T83: uring READ signalfd len=4 -> -EINVAL");
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READ, sfd, 0ull,
+              (unsigned long long)u_ptr(T83_SFD), 16u, 0x8611ull, 0u) ==
+       -T_EINVAL,
+       "T83: uring READ signalfd len=16 -> -EINVAL");
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITE, sfd, 0ull,
+              (unsigned long long)u_ptr(T83_DATA), 128u, 0x8612ull, 0u) ==
+       -T_EINVAL,
+       "T83: uring WRITE signalfd -> -EINVAL");
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITEV, sfd, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 0u, 0x8613ull, 0u) ==
+       -T_EINVAL,
+       "T83: signalfd WRITEV cnt=0 -> -EINVAL");
+    t52_iov(T83_IOV, 0u, u_ptr(T83_DATA), 128u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITEV, sfd, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 1u, 0x8614ull, 0u) ==
+       -T_EINVAL,
+       "T83: signalfd WRITEV cnt=1 -> -EINVAL");
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, sfd, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 0u, 0x8615ull, 0u) == 0,
+       "T83: signalfd READV cnt=0 -> 0");
+    t52_iov(T83_IOV, 0u, u_ptr(T83_DATA), 8u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, sfd, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 1u, 0x8616ull, 0u) ==
+       -T_EINVAL,
+       "T83: signalfd READV total=8 -> -EINVAL");
+    t52_iov(T83_IOV, 0u, u_ptr(T83_DATA), 128u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, sfd, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 1u, 0x8617ull, 0u) ==
+       -T_EAGAIN,
+       "T83: signalfd READV 无信号 -> -EAGAIN");
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    ck_ret(c, 0, "T83: kill SIGUSR1 -> 0");
+    memset(&g_user[T83_SFD], 0, 128u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READ, sfd, 0ull,
+              (unsigned long long)u_ptr(T83_SFD), 128u, 0x8618ull, 0u) == 128,
+       "T83: uring READ signalfd -> 128");
+    ck_u((unsigned long)u_get32(T83_SFD), 10UL,
+         "T83: signalfd_siginfo signo = 10");
+
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    ck_ret(c, 0, "T83: 再 kill SIGUSR1 -> 0");
+    memset(&g_user[T83_DATA], 0, 128u);
+    t52_iov(T83_IOV, 0u, u_ptr(T83_DATA), 128u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, sfd, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 1u, 0x8619ull, 0u) == 128,
+       "T83: signalfd READV -> 128");
+    ck_u((unsigned long)u_get32(T83_DATA), 10UL,
+         "T83: signalfd READV signo = 10");
+    ck_u((unsigned long)u_get32(T83_DATA + 4u), 0UL,
+         "T83: signalfd READV 其余字段为 0");
+
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    ck_ret(c, 0, "T83: 第三次 kill SIGUSR1 -> 0");
+    t52_iov(T83_IOV, 0u, T83_BAD, 128u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, sfd, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 1u, 0x861Aull, 0u) ==
+       -T_EFAULT,
+       "T83: signalfd READV 坏址 -> -EFAULT");
+    (void)call(c, T_NR_READ, (unsigned long)sfd, u_ptr(T83_SFD), 128UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T83: signalfd 散布失败信号不还 -> -EAGAIN");
+
+#if defined(ARKRTOS_HOST_NO_PORT_RESTART) || defined(ARKRTOS_HOST_PORT_RESTART_VAR)
+    {
+        uint32 pos;
+        uint32 ct;
+
+        /* timerfd 阻塞 READV 挂起 → 时间前进 → 重放 */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        g_ms = 4000u;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        (void)call(c, T83_NR_TIMERFD_CREATE, 1UL, 0UL, 0UL, 0UL);
+        ck(c->ret_written && ((int32)c->ret >= 3),
+           "T83: 阻塞 timerfd_create -> fd");
+        tfd = (int32)c->ret;
+        u_put32(T83_TMS + 0u, 0u);
+        u_put32(T83_TMS + 4u, 100000000u);
+        u_put32(T83_TMS + 8u, 0u);
+        u_put32(T83_TMS + 12u, 5000000u);
+        (void)call(c, T83_NR_TIMERFD_SETTIME, (unsigned long)tfd, 0UL,
+                   u_ptr(T83_TMS), 0UL);
+        ck_ret(c, 0, "T83: 阻塞 timerfd settime -> 0");
+        t52_iov(T83_IOV, 0u, u_ptr(T83_DATA), 4u);
+        t52_iov(T83_IOV, 1u, u_ptr(T83_DATA + 4u), 4u);
+        pos = t19_sq_head(sq);
+        ct = t83_push(c, ring, sq, cq, sqe, T83_OP_READV, tfd, 0ull,
+                      (unsigned long long)u_ptr(T83_IOV), 2u, 0x8701ull, 0u);
+        ck_pending(c, "T83: 未到期 timerfd READV 挂起");
+        ck_u((unsigned long)t19_sq_head(sq), (unsigned long)pos,
+             "T83: timerfd 挂起 sq_head 不推进");
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+             "T83: timerfd 挂起无 CQE");
+        ck_u((unsigned long)g_block_calls, 1u, "T83: timerfd READV 睡一次");
+        g_ms = 4006u;
+        (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 1UL, 0UL,
+                    0UL, 0UL);
+        ck_ret(c, 1, "T83: timerfd READV 重放 enter 提交 1 条");
+        ck_u((unsigned long)t19_sq_head(sq), (unsigned long)(pos + 1u),
+             "T83: timerfd READV 重放 sq_head+1");
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+             "T83: timerfd READV 重放多 1 个 CQE");
+        ck_u((unsigned long)t19_cqe_res(cq, ct & 15u), 8UL,
+             "T83: timerfd READV 重放 CQE.res = 8");
+        ck(t19_cqe_ud(cq, ct & 15u) == 0x8701ull,
+           "T83: timerfd READV 重放 CQE.user_data");
+        ck_u((unsigned long)u_get32(T83_DATA), 1UL,
+             "T83: timerfd READV 重放值 = 1");
+
+        /* signalfd 阻塞 READV 挂起 → 投递 SIGUSR1 → 重放 */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        u_put32(T83_MASK, 0x200u);
+        u_put32(T83_MASK + 4u, 0u);
+        (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T83_MASK), 0UL,
+                   (unsigned long)T_SIGSET_BYTES);
+        ck_ret(c, 0, "T83: 阻塞档屏蔽 SIGUSR1 -> 0");
+        (void)call(c, T83_NR_SIGNALFD4, (unsigned long)-1, u_ptr(T83_MASK),
+                   (unsigned long)T_SIGSET_BYTES, 0UL);
+        ck(c->ret_written && ((int32)c->ret >= 3),
+           "T83: 阻塞 signalfd4 -> fd");
+        sfd = (int32)c->ret;
+        t52_iov(T83_IOV, 0u, u_ptr(T83_DATA), 128u);
+        pos = t19_sq_head(sq);
+        ct = t83_push(c, ring, sq, cq, sqe, T83_OP_READV, sfd, 0ull,
+                      (unsigned long long)u_ptr(T83_IOV), 1u, 0x8702ull, 0u);
+        ck_pending(c, "T83: 无信号 signalfd READV 挂起");
+        ck_u((unsigned long)g_block_calls, 1u, "T83: signalfd READV 睡一次");
+        (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+        ck_ret(c, 0, "T83: kill SIGUSR1 -> 0");
+        memset(&g_user[T83_DATA], 0, 128u);
+        (void)call5(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 1UL, 0UL,
+                    0UL, 0UL);
+        ck_ret(c, 1, "T83: signalfd READV 重放 enter 提交 1 条");
+        ck_u((unsigned long)t19_sq_head(sq), (unsigned long)(pos + 1u),
+             "T83: signalfd READV 重放 sq_head+1");
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+             "T83: signalfd READV 重放多 1 个 CQE");
+        ck_u((unsigned long)t19_cqe_res(cq, ct & 15u), 128UL,
+             "T83: signalfd READV 重放 CQE.res = 128");
+        ck(t19_cqe_ud(cq, ct & 15u) == 0x8702ull,
+           "T83: signalfd READV 重放 CQE.user_data");
+        ck_u((unsigned long)u_get32(T83_DATA), 10UL,
+             "T83: signalfd READV 重放 signo = 10");
+    }
+#endif
+
+    g_ms = saved_ms;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 7;
+#else
+    (void)c;
+#endif
+}
+
+static void __attribute__((unused)) t83_sockpair(t_ctx *c)
+{
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    int   ring;
+    int32 sa;
+    int32 sb;
+
+    /* ---------------- STREAM ---------------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t83_sp(c, T83_SOCK_STREAM, &sa, &sb);
+
+    u_put_str(T83_DATA, "abcd");
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITE, sa, 0ull,
+              (unsigned long long)u_ptr(T83_DATA), 4u, 0x8801ull, 0u) == 4,
+       "T83: uring WRITE STREAM -> 4");
+    memset(&g_user[T83_B2], 0, 8u);
+    (void)call(c, T_NR_READ, (unsigned long)sb, u_ptr(T83_B2), 16UL, 0UL);
+    ck_ret(c, 4, "T83: syscall READ STREAM -> 4");
+    ck(t83_eq(T83_B2, "abcd", 4u), "T83: STREAM 内容 abcd");
+
+    u_put_str(T83_DATA, "wxyz");
+    (void)call(c, T_NR_WRITE, (unsigned long)sa, u_ptr(T83_DATA), 4UL, 0UL);
+    ck_ret(c, 4, "T83: syscall WRITE STREAM -> 4");
+    memset(&g_user[T83_B2], 0, 8u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READ, sb, ~0ull,
+              (unsigned long long)u_ptr(T83_B2), 4u, 0x8802ull, 0u) == 4,
+       "T83: uring READ STREAM off=~0 -> 4");
+    ck(t83_eq(T83_B2, "wxyz", 4u), "T83: STREAM 读出 wxyz");
+
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READ, sb, 5ull,
+              (unsigned long long)u_ptr(T83_B2), 4u, 0x8803ull, 0u) ==
+       -T_ESPIPE,
+       "T83: socketpair READ off=5 -> -ESPIPE");
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITE, sa, 5ull,
+              (unsigned long long)u_ptr(T83_DATA), 4u, 0x8804ull, 0u) ==
+       -T_ESPIPE,
+       "T83: socketpair WRITE off=5 -> -ESPIPE");
+
+    u_put_str(T83_DATA, "abcd");
+    t52_iov(T83_IOV, 0u, u_ptr(T83_DATA), 2u);
+    t52_iov(T83_IOV, 1u, u_ptr(T83_DATA + 2u), 2u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITEV, sa, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 2u, 0x8805ull, 0u) == 4,
+       "T83: STREAM WRITEV 2+2 -> 4");
+    t52_iov(T83_IOV, 0u, u_ptr(T83_B2), 2u);
+    t52_iov(T83_IOV, 1u, u_ptr(T83_B2 + 2u), 2u);
+    memset(&g_user[T83_B2], 0, 8u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, sb, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 2u, 0x8806ull, 0u) == 4,
+       "T83: STREAM READV 2+2 -> 4");
+    ck(t83_eq(T83_B2, "abcd", 4u), "T83: STREAM READV 读出 abcd");
+
+    /* ---------------- DGRAM ---------------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t83_sp(c, T83_SOCK_DGRAM | T83_SOCK_NONBLOCK, &sa, &sb);
+
+    u_put_str(T83_DATA, "hello");
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITE, sa, 0ull,
+              (unsigned long long)u_ptr(T83_DATA), 5u, 0x8810ull, 0u) == 5,
+       "T83: uring WRITE DGRAM hello -> 5");
+    memset(&g_user[T83_B2], 0, 8u);
+    (void)call(c, T_NR_READ, (unsigned long)sb, u_ptr(T83_B2), 16UL, 0UL);
+    ck_ret(c, 5, "T83: syscall READ DGRAM -> 5");
+    ck(t83_eq(T83_B2, "hello", 5u), "T83: DGRAM 内容 hello");
+
+    /* 报文边界：want 小于报文时截断且整条出队 */
+    u_put_str(T83_DATA, "hello");
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITE, sa, 0ull,
+              (unsigned long long)u_ptr(T83_DATA), 5u, 0x8811ull, 0u) == 5,
+       "T83: uring WRITE DGRAM 再写 hello -> 5");
+    memset(&g_user[T83_B2], 0, 8u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READ, sb, 0ull,
+              (unsigned long long)u_ptr(T83_B2), 3u, 0x8812ull, 0u) == 3,
+       "T83: DGRAM READ len=3 -> 3");
+    ck(t83_eq(T83_B2, "hel", 3u), "T83: DGRAM 截断读出 hel");
+    (void)call(c, T_NR_READ, (unsigned long)sb, u_ptr(T83_B2), 16UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T83: DGRAM 整条报文已出队 -> -EAGAIN");
+
+    /* DGRAM READV 3x2 整条散布 */
+    u_put_str(T83_DATA, "abcdef");
+    (void)call(c, T_NR_WRITE, (unsigned long)sa, u_ptr(T83_DATA), 6UL, 0UL);
+    ck_ret(c, 6, "T83: syscall WRITE DGRAM abcdef -> 6");
+    t52_iov(T83_IOV, 0u, u_ptr(T83_B2), 2u);
+    t52_iov(T83_IOV, 1u, u_ptr(T83_B2 + 2u), 2u);
+    t52_iov(T83_IOV, 2u, u_ptr(T83_B2 + 4u), 2u);
+    memset(&g_user[T83_B2], 0, 8u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, sb, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 3u, 0x8813ull, 0u) == 6,
+       "T83: DGRAM READV 3x2 -> 6");
+    ck(t83_eq(T83_B2, "abcdef", 6u), "T83: DGRAM READV 读出 abcdef");
+
+    /* DGRAM READV 短于报文：截断并整条出队 */
+    u_put_str(T83_DATA, "abcdef");
+    (void)call(c, T_NR_WRITE, (unsigned long)sa, u_ptr(T83_DATA), 6UL, 0UL);
+    ck_ret(c, 6, "T83: syscall WRITE DGRAM 再写 abcdef -> 6");
+    t52_iov(T83_IOV, 0u, u_ptr(T83_B2), 2u);
+    memset(&g_user[T83_B2], 0, 8u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, sb, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 1u, 0x8814ull, 0u) == 2,
+       "T83: DGRAM READV total=2 -> 2");
+    ck(t83_eq(T83_B2, "ab", 2u), "T83: DGRAM READV 截断得 ab");
+    (void)call(c, T_NR_READ, (unsigned long)sb, u_ptr(T83_B2), 16UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T83: DGRAM READV 后整条出队 -> -EAGAIN");
+
+    /* DGRAM READV 散布失败不消费 */
+    u_put_str(T83_DATA, "xyz");
+    (void)call(c, T_NR_WRITE, (unsigned long)sa, u_ptr(T83_DATA), 3UL, 0UL);
+    ck_ret(c, 3, "T83: syscall WRITE DGRAM xyz -> 3");
+    t52_iov(T83_IOV, 0u, T83_BAD, 3u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, sb, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 1u, 0x8815ull, 0u) ==
+       -T_EFAULT,
+       "T83: DGRAM READV 坏址 -> -EFAULT");
+    memset(&g_user[T83_B2], 0, 8u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READ, sb, 0ull,
+              (unsigned long long)u_ptr(T83_B2), 16u, 0x8816ull, 0u) == 3,
+       "T83: DGRAM READV 失败后报文仍在 -> 3");
+    ck(t83_eq(T83_B2, "xyz", 3u), "T83: DGRAM 报文仍为 xyz");
+
+    /* DGRAM WRITEV 拼接整条 */
+    u_put_str(T83_DATA, "abcd");
+    t52_iov(T83_IOV, 0u, u_ptr(T83_DATA), 2u);
+    t52_iov(T83_IOV, 1u, u_ptr(T83_DATA + 2u), 2u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITEV, sa, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 2u, 0x8817ull, 0u) == 4,
+       "T83: DGRAM WRITEV 2+2 -> 4");
+    memset(&g_user[T83_B2], 0, 8u);
+    (void)call(c, T_NR_READ, (unsigned long)sb, u_ptr(T83_B2), 16UL, 0UL);
+    ck_ret(c, 4, "T83: syscall READ DGRAM WRITEV -> 4");
+    ck(t83_eq(T83_B2, "abcd", 4u), "T83: DGRAM WRITEV 拼成 abcd");
+
+    /* DGRAM WRITEV 超 256 -> -EMSGSIZE；坏源址 -> -EFAULT */
+    t52_iov(T83_IOV, 0u, u_ptr(T83_BIG), 257u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITEV, sa, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 1u, 0x8818ull, 0u) ==
+       -T_EMSGSIZE,
+       "T83: DGRAM WRITEV total=257 -> -EMSGSIZE");
+    t52_iov(T83_IOV, 0u, T83_BAD, 4u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITEV, sa, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 1u, 0x8819ull, 0u) ==
+       -T_EFAULT,
+       "T83: DGRAM WRITEV 坏源址 -> -EFAULT");
+
+    /* ---------------- SEQPACKET ---------------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t83_sp(c, T83_SOCK_SEQPACKET | T83_SOCK_NONBLOCK, &sa, &sb);
+
+    u_put_str(T83_DATA, "pq");
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITE, sa, 0ull,
+              (unsigned long long)u_ptr(T83_DATA), 2u, 0x8820ull, 0u) == 2,
+       "T83: SEQPACKET uring WRITE -> 2");
+    memset(&g_user[T83_B2], 0, 8u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READ, sb, 0ull,
+              (unsigned long long)u_ptr(T83_B2), 8u, 0x8821ull, 0u) == 2,
+       "T83: SEQPACKET uring READ -> 2");
+    ck(t83_eq(T83_B2, "pq", 2u), "T83: SEQPACKET 内容 pq");
+
+    u_put_str(T83_DATA, "abcd");
+    t52_iov(T83_IOV, 0u, u_ptr(T83_DATA), 2u);
+    t52_iov(T83_IOV, 1u, u_ptr(T83_DATA + 2u), 2u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITEV, sa, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 2u, 0x8822ull, 0u) == 4,
+       "T83: SEQPACKET WRITEV 2+2 -> 4");
+    t52_iov(T83_IOV, 0u, u_ptr(T83_B2), 2u);
+    t52_iov(T83_IOV, 1u, u_ptr(T83_B2 + 2u), 2u);
+    memset(&g_user[T83_B2], 0, 8u);
+    ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, sb, 0ull,
+              (unsigned long long)u_ptr(T83_IOV), 2u, 0x8823ull, 0u) == 4,
+       "T83: SEQPACKET READV 2+2 -> 4");
+    ck(t83_eq(T83_B2, "abcd", 4u), "T83: SEQPACKET READV 读出 abcd");
+
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 7;
+#else
+    (void)c;
+#endif
+}
+
+static void __attribute__((unused)) t83_extra(t_ctx *c)
+{
+    /* pipe：READV 全零 / 非阻塞空读 / WRITEV 满与短写 */
+    {
+        unsigned long sq;
+        unsigned long cq;
+        unsigned long sqe;
+        int   ring;
+        int32 pr;
+        int32 pw;
+        int32 npr;
+        int32 npw;
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = -1;
+        g_block_calls = 0;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t83_pipe(c, 0u, &pr, &pw);
+
+        t52_iov(T83_IOV, 0u, u_ptr(T83_B2), 0u);
+        t52_iov(T83_IOV, 1u, u_ptr(T83_B2 + 4u), 0u);
+        ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, pr, 0ull,
+                  (unsigned long long)u_ptr(T83_IOV), 2u, 0x8901ull, 0u) == 0,
+           "T83: pipe READV 全零 iov -> 0");
+
+        t83_pipe(c, T83_O_NONBLOCK, &npr, &npw);
+        t52_iov(T83_IOV, 0u, u_ptr(T83_B2), 8u);
+        ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, npr, 0ull,
+                  (unsigned long long)u_ptr(T83_IOV), 1u, 0x8902ull, 0u) ==
+           -T_EAGAIN,
+           "T83: 非阻塞空 pipe READV -> -EAGAIN");
+
+        t83_fill(T83_BIG, 'p', 300u);
+        t52_iov(T83_IOV, 0u, u_ptr(T83_BIG), 300u);
+        ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITEV, npw, 0ull,
+                  (unsigned long long)u_ptr(T83_IOV), 1u, 0x8903ull, 0u) ==
+           256,
+           "T83: 非阻塞 pipe WRITEV 300 -> 短写 256");
+        memset(&g_user[T83_B2], 0, 256u);
+        (void)call(c, T_NR_READ, (unsigned long)npr, u_ptr(T83_B2), 256UL, 0UL);
+        ck_ret(c, 256, "T83: 排空 pipe 256");
+
+        t52_iov(T83_IOV, 0u, u_ptr(T83_BIG), 256u);
+        t52_iov(T83_IOV, 1u, u_ptr(T83_DATA), 1u);
+        ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITEV, npw, 0ull,
+                  (unsigned long long)u_ptr(T83_IOV), 2u, 0x8904ull, 0u) ==
+           256,
+           "T83: pipe WRITEV 第二段 -EAGAIN 返回已写 256");
+
+        g_restart_rc = -1;
+        g_block_calls = 0;
+        arkrtos_current_task_id = 7;
+    }
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    /* STREAM / DGRAM / SEQPACKET 可达路径与 SCM 满队列 */
+    {
+        unsigned long sq;
+        unsigned long cq;
+        unsigned long sqe;
+        int   ring;
+        int32 sa;
+        int32 sb;
+        int   k;
+
+        /* STREAM READV：off 非零、cnt=0、坏 uvec、全零 iov、坏目标址 */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = -1;
+        g_block_calls = 0;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t83_sp(c, T83_SOCK_STREAM, &sa, &sb);
+
+        t52_iov(T83_IOV, 0u, u_ptr(T83_B2), 2u);
+        ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, sb, 5ull,
+                  (unsigned long long)u_ptr(T83_IOV), 1u, 0x8920ull, 0u) ==
+           -T_ESPIPE,
+           "T83: STREAM READV off=5 -> -ESPIPE");
+        ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, sb, 0ull,
+                  (unsigned long long)u_ptr(T83_IOV), 0u, 0x8921ull, 0u) == 0,
+           "T83: STREAM READV cnt=0 -> 0");
+        ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, sb, 0ull,
+                  (unsigned long long)T83_BAD, 1u, 0x8922ull, 0u) == -T_EFAULT,
+           "T83: STREAM READV 坏 uvec -> -EFAULT");
+        t52_iov(T83_IOV, 0u, u_ptr(T83_B2), 0u);
+        t52_iov(T83_IOV, 1u, u_ptr(T83_B2 + 4u), 0u);
+        ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, sb, 0ull,
+                  (unsigned long long)u_ptr(T83_IOV), 2u, 0x8923ull, 0u) == 0,
+           "T83: STREAM READV 全零 iov -> 0");
+        u_put_str(T83_DATA, "xy");
+        (void)call(c, T_NR_WRITE, (unsigned long)sa, u_ptr(T83_DATA), 2UL, 0UL);
+        ck_ret(c, 2, "T83: STREAM 写入 xy");
+        t52_iov(T83_IOV, 0u, T83_BAD, 2u);
+        ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, sb, 0ull,
+                  (unsigned long long)u_ptr(T83_IOV), 1u, 0x8924ull, 0u) ==
+           -T_EFAULT,
+           "T83: STREAM READV 坏目标址 -> -EFAULT");
+
+        /* STREAM 非阻塞：空 READV -EAGAIN / WRITEV 第二段满回已写 / 短写 */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = -1;
+        g_block_calls = 0;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t83_sp(c, T83_SOCK_STREAM | T83_SOCK_NONBLOCK, &sa, &sb);
+        t52_iov(T83_IOV, 0u, u_ptr(T83_B2), 8u);
+        ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, sb, 0ull,
+                  (unsigned long long)u_ptr(T83_IOV), 1u, 0x8925ull, 0u) ==
+           -T_EAGAIN,
+           "T83: 非阻塞空 STREAM READV -> -EAGAIN");
+        t83_fill(T83_BIG, 'm', 256u);
+        t52_iov(T83_IOV, 0u, u_ptr(T83_BIG), 256u);
+        t52_iov(T83_IOV, 1u, u_ptr(T83_DATA), 1u);
+        ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITEV, sa, 0ull,
+                  (unsigned long long)u_ptr(T83_IOV), 2u, 0x8926ull, 0u) ==
+           256,
+           "T83: STREAM WRITEV 第二段 -EAGAIN 返回已写 256");
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = -1;
+        g_block_calls = 0;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t83_sp(c, T83_SOCK_STREAM | T83_SOCK_NONBLOCK, &sa, &sb);
+        t83_fill(T83_BIG, 'm', 200u);
+        (void)call(c, T_NR_WRITE, (unsigned long)sa, u_ptr(T83_BIG), 200UL, 0UL);
+        ck_ret(c, 200, "T83: 非阻塞 STREAM 预填 200");
+        t52_iov(T83_IOV, 0u, u_ptr(T83_BIG), 100u);
+        ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITEV, sa, 0ull,
+                  (unsigned long long)u_ptr(T83_IOV), 1u, 0x8927ull, 0u) ==
+           56,
+           "T83: 非阻塞 STREAM WRITEV 短写 56");
+
+        /* SCM 队列满：标量 WRITE / STREAM WRITEV 记录失败 -> -EAGAIN */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = -1;
+        g_block_calls = 0;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t83_sp(c, T83_SOCK_STREAM, &sa, &sb);
+        u_put32(T83_VAL, 1u);
+        (void)call6(c, T_NR_SETSOCKOPT, (unsigned long)sa,
+                    (unsigned long)T_SOL_SOCKET, 16UL, u_ptr(T83_VAL), 4UL, 0UL);
+        ck_ret(c, 0, "T83: STREAM SO_PASSCRED -> 0");
+        u_put_str(T83_DATA, "z");
+        for(k = 0; k < 4; k++)
+        {
+            ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITE, sa, 0ull,
+                      (unsigned long long)u_ptr(T83_DATA), 1u,
+                      0x8930ull + (unsigned long long)k, 0u) == 1,
+               "T83: STREAM 带凭证 WRITE 1 字节 -> 1");
+        }
+        ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITE, sa, 0ull,
+                  (unsigned long long)u_ptr(T83_DATA), 1u, 0x8934ull, 0u) ==
+           -T_EAGAIN,
+           "T83: SCM 队列满 标量 WRITE -> -EAGAIN");
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = -1;
+        g_block_calls = 0;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t83_sp(c, T83_SOCK_STREAM, &sa, &sb);
+        u_put32(T83_VAL, 1u);
+        (void)call6(c, T_NR_SETSOCKOPT, (unsigned long)sa,
+                    (unsigned long)T_SOL_SOCKET, 16UL, u_ptr(T83_VAL), 4UL, 0UL);
+        ck_ret(c, 0, "T83: STREAM2 SO_PASSCRED -> 0");
+        u_put_str(T83_DATA, "abcde");
+        for(k = 0; k < 5; k++)
+        {
+            t52_iov(T83_IOV, (uint32)k, u_ptr(T83_DATA + (uint32)k), 1u);
+        }
+        ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITEV, sa, 0ull,
+                  (unsigned long long)u_ptr(T83_IOV), 5u, 0x8935ull, 0u) ==
+           -T_EAGAIN,
+           "T83: STREAM WRITEV 第 5 段 SCM 满 -> -EAGAIN");
+
+        /* DGRAM：gather 首段零长 / 非阻塞空 READV / 零长报文 / SHUT_WR EOF */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = -1;
+        g_block_calls = 0;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t83_sp(c, T83_SOCK_DGRAM | T83_SOCK_NONBLOCK, &sa, &sb);
+
+        u_put_str(T83_DATA, "hi");
+        t52_iov(T83_IOV, 0u, u_ptr(T83_DATA), 0u);
+        t52_iov(T83_IOV, 1u, u_ptr(T83_DATA), 2u);
+        ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITEV, sa, 0ull,
+                  (unsigned long long)u_ptr(T83_IOV), 2u, 0x8960ull, 0u) == 2,
+           "T83: DGRAM WRITEV 首段零长 -> 2");
+        memset(&g_user[T83_B2], 0, 8u);
+        (void)call(c, T_NR_READ, (unsigned long)sb, u_ptr(T83_B2), 16UL, 0UL);
+        ck_ret(c, 2, "T83: syscall READ DGRAM 得 2 字节");
+        ck(t83_eq(T83_B2, "hi", 2u), "T83: DGRAM 首段零长拼出 hi");
+
+        t52_iov(T83_IOV, 0u, u_ptr(T83_B2), 8u);
+        ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, sb, 0ull,
+                  (unsigned long long)u_ptr(T83_IOV), 1u, 0x8961ull, 0u) ==
+           -T_EAGAIN,
+           "T83: 非阻塞空 DGRAM READV -> -EAGAIN");
+
+        /* DGRAM 非阻塞满队列 WRITEV -> -EAGAIN（覆盖向量写负返回分支） */
+        {
+            uint32 qi;
+
+            t52_iov(T83_IOV, 0u, u_ptr(T83_B2), 2u);
+            for(qi = 0u; qi < 4u; qi++)
+            {
+                ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITEV, sa, 0ull,
+                          (unsigned long long)u_ptr(T83_IOV), 1u,
+                          0x8964ull + (unsigned long long)qi, 0u) == 2,
+                   "T83: DGRAM WRITEV 填满队列 -> 2");
+            }
+            ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITEV, sa, 0ull,
+                      (unsigned long long)u_ptr(T83_IOV), 1u, 0x8968ull, 0u) ==
+               -T_EAGAIN,
+               "T83: 非阻塞满 DGRAM WRITEV -> -EAGAIN");
+            memset(&g_user[T83_B2], 0, 8u);
+            for(qi = 0u; qi < 4u; qi++)
+            {
+                (void)call(c, T_NR_READ, (unsigned long)sb, u_ptr(T83_B2), 16UL, 0UL);
+                ck_ret(c, 2, "T83: syscall READ 清空 DGRAM 队列");
+            }
+        }
+
+        (void)call(c, T_NR_WRITE, (unsigned long)sa, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T83: DGRAM 写零长报文 -> 0");
+        memset(&g_user[T83_B2], 0, 8u);
+        ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, sb, 0ull,
+                  (unsigned long long)u_ptr(T83_IOV), 1u, 0x8962ull, 0u) == 0,
+           "T83: DGRAM READV 零长报文 -> 0");
+        ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, sb, 0ull,
+                  (unsigned long long)u_ptr(T83_IOV), 1u, 0x8963ull, 0u) ==
+           -T_EAGAIN,
+           "T83: 零长报文已消费 -> -EAGAIN");
+
+        (void)call(c, T_NR_SHUTDOWN, (unsigned long)sa, 1UL, 0UL, 0UL);
+        ck_ret(c, 0, "T83: DGRAM sa shutdown(SHUT_WR) -> 0");
+        ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, sb, 0ull,
+                  (unsigned long long)u_ptr(T83_IOV), 1u, 0x8964ull, 0u) == 0,
+           "T83: DGRAM SHUT_WR 后 READV -> 0 EOF");
+
+        g_restart_rc = -1;
+        g_block_calls = 0;
+        arkrtos_current_task_id = 7;
+    }
+#endif
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    /* 未支持 fd kind / 定长对象向量读空路径与参数错 */
+    {
+        unsigned long sq;
+        unsigned long cq;
+        unsigned long sqe;
+        int   ring;
+        int32 epfd;
+        int32 efd;
+        int32 tfd;
+        int32 sfd;
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = -1;
+        g_block_calls = 0;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        (void)call(c, T_NR_EPOLL_CREATE1, 0UL, 0UL, 0UL, 0UL);
+        ck(c->ret_written && ((int32)c->ret >= 3), "T83: epoll_create1 -> fd");
+        epfd = (int32)c->ret;
+        ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READ, epfd, 0ull,
+                  (unsigned long long)u_ptr(T83_DATA), 8u, 0x8970ull, 0u) ==
+           -T_EOPNOTSUPP,
+           "T83: uring READ epoll -> -EOPNOTSUPP");
+        ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITE, epfd, 0ull,
+                  (unsigned long long)u_ptr(T83_DATA), 8u, 0x8971ull, 0u) ==
+           -T_EOPNOTSUPP,
+           "T83: uring WRITE epoll -> -EOPNOTSUPP");
+        t52_iov(T83_IOV, 0u, u_ptr(T83_DATA), 8u);
+        ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, epfd, 0ull,
+                  (unsigned long long)u_ptr(T83_IOV), 1u, 0x8972ull, 0u) ==
+           -T_EOPNOTSUPP,
+           "T83: uring READV epoll -> -EOPNOTSUPP");
+        ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITEV, epfd, 0ull,
+                  (unsigned long long)u_ptr(T83_IOV), 1u, 0x8973ull, 0u) ==
+           -T_EOPNOTSUPP,
+           "T83: uring WRITEV epoll -> -EOPNOTSUPP");
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = -1;
+        g_block_calls = 0;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        (void)call(c, T83_NR_EVENTFD2, 0UL, (unsigned long)T83_EFD_NONBLOCK,
+                   0UL, 0UL);
+        ck(c->ret_written && ((int32)c->ret >= 3),
+           "T83: 非阻塞 eventfd2 -> fd");
+        efd = (int32)c->ret;
+        t52_iov(T83_IOV, 0u, u_ptr(T83_B2), 8u);
+        ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, efd, 0ull,
+                  (unsigned long long)u_ptr(T83_IOV), 1u, 0x8974ull, 0u) ==
+           -T_EAGAIN,
+           "T83: 空 eventfd 非阻塞 READV -> -EAGAIN");
+
+        (void)call(c, T83_NR_TIMERFD_CREATE, 1UL,
+                   (unsigned long)T83_TFD_NONBLOCK, 0UL, 0UL);
+        ck(c->ret_written && ((int32)c->ret >= 3),
+           "T83: 非阻塞 timerfd_create -> fd");
+        tfd = (int32)c->ret;
+        ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, tfd, 0ull,
+                  (unsigned long long)T83_BAD, 1u, 0x8975ull, 0u) == -T_EFAULT,
+           "T83: timerfd READV 坏 uvec -> -EFAULT");
+
+        u_put32(T83_MASK, 0x200u);
+        u_put32(T83_MASK + 4u, 0u);
+        (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T83_MASK), 0UL,
+                   (unsigned long)T_SIGSET_BYTES);
+        ck_ret(c, 0, "T83: 屏蔽 SIGUSR1 -> 0");
+        (void)call(c, T83_NR_SIGNALFD4, (unsigned long)-1, u_ptr(T83_MASK),
+                   (unsigned long)T_SIGSET_BYTES,
+                   (unsigned long)T83_SFD_NONBLOCK);
+        ck(c->ret_written && ((int32)c->ret >= 3), "T83: 非阻塞 signalfd4 -> fd");
+        sfd = (int32)c->ret;
+        ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, sfd, 0ull,
+                  (unsigned long long)T83_BAD, 1u, 0x8976ull, 0u) == -T_EFAULT,
+           "T83: signalfd READV 坏 uvec -> -EFAULT");
+
+        /* 定长对象空向量读：pending 信号 -EINTR / 端口不可重放 -EAGAIN */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = -1;
+        g_block_calls = 0;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0,
+           "T83: SIGUSR1 安装不可达处理器");
+        u_put32(T83_MASK, 0u);
+        u_put32(T83_MASK + 4u, 0u);
+        (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T83_MASK), 0UL,
+                   (unsigned long)T_SIGSET_BYTES);
+        ck_ret(c, 0, "T83: 清空信号掩码 -> 0");
+        (void)call(c, T83_NR_TIMERFD_CREATE, 1UL, 0UL, 0UL, 0UL);
+        ck(c->ret_written && ((int32)c->ret >= 3),
+           "T83: 阻塞 timerfd_create -> fd");
+        tfd = (int32)c->ret;
+        (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+        ck_ret(c, 0, "T83: kill SIGUSR1 -> 0");
+        t52_iov(T83_IOV, 0u, u_ptr(T83_B2), 8u);
+        ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, tfd, 0ull,
+                  (unsigned long long)u_ptr(T83_IOV), 1u, 0x8977ull, 0u) ==
+           -T_EINTR,
+           "T83: timerfd READV 遇 pending 信号 -> -EINTR");
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = -1;
+        g_block_calls = 0;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        (void)call(c, T83_NR_TIMERFD_CREATE, 1UL, 0UL, 0UL, 0UL);
+        ck(c->ret_written && ((int32)c->ret >= 3),
+           "T83: 阻塞 timerfd2 -> fd");
+        tfd = (int32)c->ret;
+        t52_iov(T83_IOV, 0u, u_ptr(T83_B2), 8u);
+        ck(t83_go(c, ring, sq, cq, sqe, T83_OP_READV, tfd, 0ull,
+                  (unsigned long long)u_ptr(T83_IOV), 1u, 0x8978ull, 0u) ==
+           -T_EAGAIN,
+           "T83: timerfd READV 端口不可重放 -> -EAGAIN");
+        ck_u((unsigned long)g_block_calls, 0u, "T83: -EAGAIN 时不睡");
+
+        g_restart_rc = -1;
+        g_block_calls = 0;
+        arkrtos_current_task_id = 7;
+    }
+#endif
+}
+
+static void __attribute__((unused)) t_t83(t_ctx *c)
+{
+    t83_pipe_basic(c);
+    t83_fixed(c);
+    t83_pipe_block(c);
+    t83_evfd(c);
+    t83_tfd_sfd(c);
+    t83_sockpair(c);
+    t83_extra(c);
+    (void)c;
+}
+/* T83-END */
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 int main(void)
@@ -64694,6 +66587,7 @@ int main(void)
     t_t79(&c);
     t_t80(&c);
     t_t82(&c);
+    t_t83(&c);
 #if (ARKRTOS_USE_PAGING_DEMAND == 1)
     t_mapfixed(&c);
 #endif
