@@ -1430,6 +1430,7 @@ int32 __wrap_arkrtos_port_svc_exec_frame(void *p, unsigned long entry,
 int32 arkrtos_current_task_id = 7;
 
 static uint32 g_ms = 1234567u;
+static uint32 g_ms_step = 0u;   /* T89：每次取时自增（默认 0，旧断言不变） */
 static int32  g_exit_code = -1;
 static int    g_exit_calls;
 static char   g_putc[512];
@@ -1437,7 +1438,10 @@ static uint32 g_putc_len;
 
 uint32 arkrtos_kernel_get_time(void)
 {
-    return g_ms;
+    uint32 ret = g_ms;
+
+    g_ms += g_ms_step;
+    return ret;
 }
 
 void arkrtos_thread_exit_code_internal(int32 code)
@@ -4453,7 +4457,7 @@ static void t_compat_t2(t_ctx *c)
     (void)call(c, T_NR_SETPGID, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, 0, "setpgid(0, 0) 成功（自己当组长）");
     (void)call(c, T_NR_SETPGID, 999UL, 0UL, 0UL, 0UL);
-    ck_ret(c, -T_EPERM, "setpgid 改别人的组 -EPERM（没有权限模型）");
+    ck_ret(c, -T_ESRCH, "T89 setpgid 目标进程不存在 -ESRCH");
     (void)call(c, T_NR_SETPGID, 0UL, 999UL, 0UL, 0UL);
     ck_ret(c, -T_EPERM, "setpgid 加入别人的组 -EPERM");
     (void)call(c, T_NR_GETPGID, 999UL, 0UL, 0UL, 0UL);
@@ -14348,6 +14352,42 @@ static void t_t25(t_ctx *c)
     ck_u((unsigned long)u_get32(T25_ATTR + 4u), 42ul, "T25 程序返回报文首 4 字节 42");
     ck_u((unsigned long)u_get32(T25_ATTR + 8u), 4ul, "T25 data_size_in 原样回填");
     ck_u((unsigned long)u_get32(T25_ATTR + 36u), 0ul, "T25 duration 如实 0");
+    /* T89：duration 是前后两次取时的毫秒差 * 1e6（g_ms_step 每取一次 +5） */
+    g_ms_step = 5u;
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)pfd);
+    t25_au32(8u, 4u);
+    t25_aptr(16u, u_ptr(T25_PKT));
+    t25_au32(32u, 1u);
+    (void)t25_call(c, T_BPF_PROG_TEST_RUN, 68u);
+    ck_ret(c, 0, "T89 TEST_RUN 计时档 → 0");
+    ck_u((unsigned long)u_get32(T25_ATTR + 36u), 5000000ul,
+         "T89 duration = 5ms * 1000000");
+    ck_u((unsigned long)u_get32(T25_ATTR + 4u), 42ul,
+         "T89 计时档返回值仍为 42");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)pfd);
+    t25_au32(8u, 4u);
+    t25_aptr(16u, u_ptr(T25_PKT));
+    t25_au32(32u, 1u);
+    (void)t25_call(c, T_BPF_PROG_TEST_RUN, 68u);
+    ck_ret(c, 0, "T89 第二次 TEST_RUN 计时档 → 0");
+    ck_u((unsigned long)u_get32(T25_ATTR + 36u), 5000000ul,
+         "T89 第二次 duration 独立重算 5ms*1e6");
+    ck_u((unsigned long)u_get32(T25_ATTR + 4u), 42ul,
+         "T89 第二次计时档返回值仍为 42");
+    /* T89：毫秒差 *1e6 超过 u32 时饱和到 0xFFFFFFFF（不截断回绕） */
+    g_ms_step = 5000u;
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)pfd);
+    t25_au32(8u, 4u);
+    t25_aptr(16u, u_ptr(T25_PKT));
+    t25_au32(32u, 1u);
+    (void)t25_call(c, T_BPF_PROG_TEST_RUN, 68u);
+    ck_ret(c, 0, "T89 饱和计时档 TEST_RUN → 0");
+    ck_u((unsigned long)u_get32(T25_ATTR + 36u), 0xFFFFFFFFul,
+         "T89 duration 饱和到 u32 上限 0xFFFFFFFF");
+    g_ms_step = 0u;
     /* 换一个报文 → 返回值跟着变（证明真的读了报文，不是常量） */
     t25_zero(T25_PKT, 16u);
     g_user[T25_PKT + 3u] = 0x07u;
@@ -21542,7 +21582,9 @@ static void t_t23b(t_ctx *c)
 #define T_SEC_F_LOG         (1u << 1)
 #define T_SEC_F_SPEC        (1u << 2)
 #define T_SEC_F_LISTENER    (1u << 3)
+#define T_SEC_F_NEW_LISTENER_VAL (1u << 3)
 #define T_SEC_F_TSYNC_ESRCH (1u << 4)
+#define T_SEC_F_WAIT_KILLABLE (1u << 5)
 #define T_SEC_F_BOGUS       (1u << 6)
 
 #define T_SEC_KILL_PROCESS  (0x80000000u)
@@ -22003,9 +22045,16 @@ static void t_t24(t_ctx *c)
     (void)(call(c, T_NR_SECCOMP, T_SEC_FILTER, T_SEC_F_SPEC,
                    u_ptr(T_DATA_OFF), 0UL));
     ck_ret(c, -T_EACCES, "T24 FILTER|SPEC_ALLOW -EACCES");
+    (void)(call(c, T_NR_SECCOMP, T_SEC_FILTER, T_SEC_F_WAIT_KILLABLE,
+                   u_ptr(T_DATA_OFF), 0UL));
+    ck_ret(c, -T_EINVAL, "T24 FILTER|WAIT_KILLABLE 缺 NEW_LISTENER -EINVAL");
+    (void)(call(c, T_NR_SECCOMP, T_SEC_FILTER,
+                   (unsigned long)(T_SEC_F_NEW_LISTENER_VAL | T_SEC_F_TSYNC),
+                   u_ptr(T_DATA_OFF), 0UL));
+    ck_ret(c, -T_EINVAL, "T24 FILTER|NEW_LISTENER|TSYNC -EINVAL");
     (void)(call(c, T_NR_SECCOMP, T_SEC_FILTER, T_SEC_F_LISTENER,
                    u_ptr(T_DATA_OFF), 0UL));
-    ck_ret(c, -T_EINVAL, "T24 FILTER|NEW_LISTENER -EINVAL");
+    ck_ret(c, 3, "T89 FILTER|NEW_LISTENER 返回监听器 fd 3");
     (void)(call(c, T_NR_SECCOMP, T_SEC_FILTER, T_SEC_F_TSYNC_ESRCH,
                    u_ptr(T_DATA_OFF), 0UL));
     ck_ret(c, -T_EINVAL, "T24 TSYNC_ESRCH 缺 TSYNC -EINVAL");
@@ -22014,9 +22063,7 @@ static void t_t24(t_ctx *c)
     ck_ret(c, -T_EINVAL, "T24 未知 flag -EINVAL");
 
     sec_install(c, 1u);
-    ck_ret(c, 0, "T24 第 2 个滤镜");
-    sec_install(c, 1u);
-    ck_ret(c, 0, "T24 第 3 个滤镜");
+    ck_ret(c, 0, "T24 第 3 个滤镜（NEW_LISTENER 占第 2 槽）");
     sec_install(c, 1u);
     ck_ret(c, -T_ENOMEM, "T24 第 4 个滤镜 -ENOMEM");
 
@@ -25252,7 +25299,7 @@ static void t_t13(t_ctx *c)
     ck_ret(c, -T_ECHILD, "T88: waitid WSTOPPED|WCONTINUED|WNOHANG 无儿子 -> ECHILD");
     (void)call5(c, T_NR_WAITID, 2UL, 0UL, u_ptr(T13_INFO_OFF),
                 (unsigned long)T_WEXITED, 0UL);
-    ck_ret(c, -T_EINVAL, "T13: waitid P_PGID 未实现 -> EINVAL");
+    ck_ret(c, -T_ECHILD, "T89: waitid P_PGID 无匹配子进程 -> ECHILD");
     (void)call5(c, T_NR_WAITID, 1UL, 0UL, u_ptr(T13_INFO_OFF),
                 (unsigned long)T_WEXITED, 0UL);
     ck_ret(c, -T_EINVAL, "T13: waitid P_PID 的 id<=0 -> EINVAL");
@@ -27159,7 +27206,7 @@ static void t_t27(t_ctx *c)
     ck_ret(c, -T_ECHILD, "T27: waitid P_PIDFD(自己不是儿子) -> -ECHILD");
     (void)call5(c, T_NR_WAITID, 2UL, 0UL, u_ptr(T13_INFO_OFF),
                 (unsigned long)T_WEXITED, 0UL);
-    ck_ret(c, -T_EINVAL, "T27: waitid P_PGID 仍未实现 -> -EINVAL");
+    ck_ret(c, -T_ECHILD, "T89: T27 waitid P_PGID 无子 -> -ECHILD");
     u_put_str(T_PATH_OFF, "m");
     (void)call(c, T_NR_MEMFD_CREATE, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
     mfd = (int32)c->ret;
@@ -70463,6 +70510,751 @@ static void __attribute__((unused)) t87_sock_node(t_ctx *c)
 }
 #endif /* ARKRTOS_USE_LINUX_SOCKET == 1 */
 
+/* ================================================== T89：§3.2 剩余语义欠账 II
+ * seccomp NEW_LISTENER/USER_NOTIF 监听器状态机、SIGIO F_OWNER_PGRP 扇出、
+ * 进程组/会话（setpgid/getsid/setsid/kill(0)/kill(-pgid)/waitid(P_PGID)）。
+ * 判据见 docs/Linux二进制100%兼容-T89-§3.2剩余语义欠账收口II-选型与判据.md §2。 */
+#define T_SN_IOC_RECV      (0xC0502100u)
+#define T_SN_IOC_SEND      (0xC0182101u)
+#define T_SN_IOC_ID_VALID  (0x40082102u)
+#define T_SN_IOC_ADDFD     (0x40182103u)
+#define T_SN_IOC_SET_FLAGS (0x40082104u)
+#define T_SN_FLAG_CONTINUE (1u)
+#define T89_SBUF_OFF       (T_DATA_OFF + 0x400u)
+#define T89_IBUF_OFF       (T_DATA_OFF + 0x440u)
+#define T89_RECV_OFF       (T_DATA_OFF + 0x500u)
+
+/* 4 条滤镜：取 seccomp_data.nr；GETPID 走 USER_NOTIF，其余 ALLOW。 */
+static void t89_notif_prog(void)
+{
+    sec_insn(0u, (uint16)(T_BPF_LD | T_BPF_W | T_BPF_ABS), 0u, 0u, 0u);
+    sec_insn(1u, (uint16)(T_BPF_JMP | T_BPF_JEQ | T_BPF_K), 0u, 1u,
+             (uint32)T_NR_GETPID);
+    sec_insn(2u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u,
+             (uint32)T_SEC_USER_NOTIF);
+    sec_insn(3u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u,
+             (uint32)T_SEC_ALLOW);
+}
+
+static void t89_install_listener(t_ctx *c, unsigned long extra)
+{
+    t89_notif_prog();
+    sec_fprog(4u);
+    (void)call(c, T_NR_SECCOMP, (unsigned long)T_SEC_FILTER,
+               (unsigned long)((unsigned long)T_SEC_F_LISTENER | extra),
+               u_ptr(T_DATA_OFF), 0UL);
+}
+
+static void t89_sn_ioc(t_ctx *c, unsigned long fd, uint32 cmd,
+                       unsigned long arg)
+{
+    (void)call(c, T_NR_IOCTL, fd, (unsigned long)cmd, arg, 0UL);
+}
+
+/* 24B struct seccomp_notif_resp：id@0(u64) / val@8(u32) / err@16(i32) /
+ * flags@20(u32)。 */
+static void t89_send(t_ctx *c, unsigned long fd, unsigned long long id,
+                     int32 val, int32 err, uint32 flags)
+{
+    u_put64(T89_SBUF_OFF, id);
+    u_put32(T89_SBUF_OFF + 8u, (uint32)val);
+    u_put32(T89_SBUF_OFF + 12u, 0u);
+    u_put32(T89_SBUF_OFF + 16u, (uint32)err);
+    u_put32(T89_SBUF_OFF + 20u, flags);
+    t89_sn_ioc(c, fd, T_SN_IOC_SEND, u_ptr(T89_SBUF_OFF));
+}
+
+static void t89_id_pack(unsigned long long id)
+{
+    u_put64(T89_IBUF_OFF, id);
+}
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+/* 用 PPOLL 读监听器 revents（0 超时）。返回 revents 低 16 位。 */
+static uint32 t89_ppoll(t_ctx *c, int32 fd)
+{
+    uint32 out;
+
+    u_put32(T_IOV_OFF + 0u, (uint32)fd);
+    u_put32(T_IOV_OFF + 4u, T_POLLIN);
+    memset(&g_user[T_TIME_OFF], 0, 16u);
+    (void)call5(c, T_NR_PPOLL, u_ptr(T_IOV_OFF), 1UL,
+                u_ptr(T_TIME_OFF), 0UL, 0UL);
+    out = u_get32(T_IOV_OFF + 4u);
+    return (out >> 16) & 0xFFFFu;
+}
+#endif
+
+#if (ARKRTOS_USE_LINUX_FORK == 1) || (ARKRTOS_USE_LINUX_FUTEX == 1) || \
+    (ARKRTOS_USE_LINUX_SELECT == 1) || (ARKRTOS_USE_LINUX_SOCKET == 1)
+static void t89_state_machine(t_ctx *c)
+{
+    uint32 id1;
+
+    /* 1) fresh 后通知 id 从 1 重新开始（首次取到 id==1） */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    t89_install_listener(c, 0UL);
+    ck_ret(c, 3, "T89 listener fd=3");
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T89 USER_NOTIF 首入挂起");
+    ck_u((unsigned long)g_block_calls, 1UL, "T89 首入阻塞睡一次");
+    memset(&g_user[T89_RECV_OFF], 0, 80u);
+    t89_sn_ioc(c, 3UL, T_SN_IOC_RECV, u_ptr(T89_RECV_OFF));
+    ck_ret(c, 0, "T89 NOTIF_RECV 取到 80B");
+    ck_u((unsigned long)u_get64(T89_RECV_OFF), 1UL, "T89 fresh 后 id=1");
+    ck_u((unsigned long)u_get32(T89_RECV_OFF + 8u), 7UL, "T89 notif.pid=7");
+    ck_u((unsigned long)u_get32(T89_RECV_OFF + 12u), 0UL, "T89 notif.flags=0");
+    ck_u((unsigned long)u_get32(T89_RECV_OFF + 16u), (unsigned long)T_NR_GETPID,
+         "T89 notif.data.nr=GETPID");
+
+    /* 2) 再 fresh 一轮：id 仍然从 1 起（reset 清 s_sn_id） */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = 0;
+    t89_install_listener(c, 0UL);
+    ck_ret(c, 3, "T89 第二次 listener fd=3");
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T89 第二次 USER_NOTIF 挂起");
+    memset(&g_user[T89_RECV_OFF], 0, 80u);
+    t89_sn_ioc(c, 3UL, T_SN_IOC_RECV, u_ptr(T89_RECV_OFF));
+    ck_ret(c, 0, "T89 第二次 NOTIF_RECV");
+    ck_u((unsigned long)u_get64(T89_RECV_OFF), 1UL,
+         "T89 reset 后通知 id 归零重计");
+
+    /* 3) 完整状态机：挂起 → poll → RECV → 错误应答 → 值应答 → CONTINUE
+     *    → restart 失败 -ENOSYS */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    g_wake_calls = 0;
+    g_wake_last = 0;
+    t89_install_listener(c, 0UL);
+    ck_ret(c, 3, "T89 状态机 listener fd=3");
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T89 状态机首入挂起");
+    ck_u((unsigned long)g_block_calls, 1UL, "T89 状态机挂起睡一次");
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    ck_u((unsigned long)t89_ppoll(c, 3), (unsigned long)T_POLLIN,
+         "T89 state0 poll 读就绪 POLLIN");
+    ck_ret(c, 1, "T89 state0 poll 返回 1");
+#endif
+    t89_sn_ioc(c, 3UL, T_SN_IOC_RECV, 0UL);
+    ck_ret(c, -T_EFAULT, "T89 NOTIF_RECV(NULL) -EFAULT");
+    memset(&g_user[T89_RECV_OFF], 0, 80u);
+    t89_sn_ioc(c, 3UL, T_SN_IOC_RECV, u_ptr(T89_RECV_OFF));
+    ck_ret(c, 0, "T89 NOTIF_RECV -> 0");
+    ck_u((unsigned long)u_get64(T89_RECV_OFF), 1UL, "T89 notif.id=1");
+    ck_u((unsigned long)u_get32(T89_RECV_OFF + 8u), 7UL, "T89 notif.pid=7");
+    ck_u((unsigned long)u_get32(T89_RECV_OFF + 12u), 0UL,
+         "T89 notif.flags=0");
+    ck_u((unsigned long)u_get32(T89_RECV_OFF + 16u), (unsigned long)T_NR_GETPID,
+         "T89 notif.data.nr=GETPID");
+    id1 = (uint32)u_get64(T89_RECV_OFF);
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    ck_u((unsigned long)t89_ppoll(c, 3), 0UL,
+         "T89 state1 poll 读就绪归 0");
+    ck_ret(c, 0, "T89 state1 poll 返回 0");
+#endif
+    /* T89：已取走未应答（state=1）时重放目标调用仍挂起、不写返回值 */
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T89 state1 未应答重放仍挂起");
+    t89_id_pack((unsigned long long)id1);
+    t89_sn_ioc(c, 3UL, T_SN_IOC_ID_VALID, u_ptr(T89_IBUF_OFF));
+    ck_ret(c, 0, "T89 ID_VALID(有效 id) -> 0");
+    t89_id_pack(0xDEADBEEFull);
+    t89_sn_ioc(c, 3UL, T_SN_IOC_ID_VALID, u_ptr(T89_IBUF_OFF));
+    ck_ret(c, -T_ENOENT, "T89 ID_VALID(非法 id) -ENOENT");
+    t89_sn_ioc(c, 3UL, T_SN_IOC_ID_VALID, 0UL);
+    ck_ret(c, -T_EFAULT, "T89 ID_VALID(NULL) -EFAULT");
+    t89_send(c, 3UL, (unsigned long long)id1, 0, 0, 2u);
+    ck_ret(c, -T_EINVAL, "T89 NOTIF_SEND flags=2 -EINVAL");
+    t89_send(c, 3UL, (unsigned long long)id1, 1, 0, T_SN_FLAG_CONTINUE);
+    ck_ret(c, -T_EINVAL, "T89 CONTINUE 带 val -EINVAL");
+    t89_send(c, 3UL, (unsigned long long)id1, 0, -T_EPERM, T_SN_FLAG_CONTINUE);
+    ck_ret(c, -T_EINVAL, "T89 CONTINUE 带 error -EINVAL");
+    t89_send(c, 3UL, (unsigned long long)id1, 0, -T_EPERM, 0u);
+    ck_ret(c, 0, "T89 NOTIF_SEND(error=-EPERM) -> 0");
+    ck_u((unsigned long)g_wake_calls, 1UL, "T89 NOTIF_SEND 唤醒等待任务");
+    ck_u((unsigned long)g_wake_last, 7UL, "T89 唤醒的是通知 pid=7");
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T89 重放挂起 GETPID 得到 -EPERM");
+    t89_id_pack((unsigned long long)id1);
+    t89_sn_ioc(c, 3UL, T_SN_IOC_ID_VALID, u_ptr(T89_IBUF_OFF));
+    ck_ret(c, -T_ENOENT, "T89 已应答 id ID_VALID -ENOENT");
+    t89_send(c, 3UL, (unsigned long long)id1, 0, 0, 0u);
+    ck_ret(c, -T_ENOENT, "T89 已应答 id 重复 SEND -ENOENT");
+
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T89 第二次挂起");
+    memset(&g_user[T89_RECV_OFF], 0, 80u);
+    t89_sn_ioc(c, 3UL, T_SN_IOC_RECV, u_ptr(T89_RECV_OFF));
+    ck_ret(c, 0, "T89 第二次 NOTIF_RECV -> 0");
+    id1 = (uint32)u_get64(T89_RECV_OFF);
+    ck_u((unsigned long)id1, 2UL, "T89 通知 id 单调递增到 2");
+    t89_send(c, 3UL, (unsigned long long)id1, 42, 0, 0u);
+    ck_ret(c, 0, "T89 NOTIF_SEND(val=42) -> 0");
+    ck_u((unsigned long)g_wake_calls, 2UL, "T89 第二次 SEND 再唤醒一次");
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 42, "T89 重放挂起 GETPID 得到 42");
+
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T89 第三次挂起");
+    memset(&g_user[T89_RECV_OFF], 0, 80u);
+    t89_sn_ioc(c, 3UL, T_SN_IOC_RECV, u_ptr(T89_RECV_OFF));
+    ck_ret(c, 0, "T89 第三次 NOTIF_RECV -> 0");
+    id1 = (uint32)u_get64(T89_RECV_OFF);
+    ck_u((unsigned long)id1, 3UL, "T89 通知 id 递增到 3");
+    t89_send(c, 3UL, (unsigned long long)id1, 0, 0, T_SN_FLAG_CONTINUE);
+    ck_ret(c, 0, "T89 NOTIF_SEND(CONTINUE) -> 0");
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "T89 CONTINUE 放行真 GETPID 返回 7");
+    t89_id_pack((unsigned long long)id1);
+    t89_sn_ioc(c, 3UL, T_SN_IOC_ID_VALID, u_ptr(T89_IBUF_OFF));
+    ck_ret(c, -T_ENOENT, "T89 CONTINUE 应答后 ID_VALID -ENOENT");
+
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T89 第四次挂起");
+    memset(&g_user[T89_RECV_OFF], 0, 80u);
+    t89_sn_ioc(c, 3UL, T_SN_IOC_RECV, u_ptr(T89_RECV_OFF));
+    ck_ret(c, 0, "T89 第四次 NOTIF_RECV -> 0");
+    id1 = (uint32)u_get64(T89_RECV_OFF);
+    ck_u((unsigned long)id1, 4UL, "T89 通知 id 递增到 4");
+    g_restart_rc = -1;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T89 restart 失败重放 -ENOSYS");
+    t89_id_pack((unsigned long long)id1);
+    t89_sn_ioc(c, 3UL, T_SN_IOC_ID_VALID, u_ptr(T89_IBUF_OFF));
+    ck_ret(c, -T_ENOENT, "T89 restart 失败清槽后 ID_VALID -ENOENT");
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T89 restart 失败不占槽 -ENOSYS");
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    ck_u((unsigned long)t89_ppoll(c, 3), 0UL,
+         "T89 restart 失败后无残留就绪通知");
+    ck_ret(c, 0, "T89 poll 无残留返回 0");
+#endif
+
+    /* 4) RECV 没有待决通知：restart 不可用 -ENOSYS / 可重放则挂起 / 信号 -EINTR */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    t89_install_listener(c, 0UL);
+    ck_ret(c, 3, "T89 空通知 listener fd=3");
+    memset(&g_user[T89_RECV_OFF], 0, 80u);
+    t89_sn_ioc(c, 3UL, T_SN_IOC_RECV, u_ptr(T89_RECV_OFF));
+    ck_ret(c, -T_ENOSYS, "T89 RECV 无通知 restart 不可用 -ENOSYS");
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    t89_sn_ioc(c, 3UL, T_SN_IOC_RECV, u_ptr(T89_RECV_OFF));
+    ck_pending(c, "T89 RECV 无通知挂起（LX_RET_RETRY）");
+    ck_u((unsigned long)g_block_calls, 1UL, "T89 RECV 无通知睡了 1 次");
+    g_restart_rc = -1;
+    ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0,
+       "T89 RECV EINTR 前装一个投递不到的处理函数");
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    t89_sn_ioc(c, 3UL, T_SN_IOC_RECV, u_ptr(T89_RECV_OFF));
+    ck_ret(c, -T_EINTR, "T89 RECV 无通知遇到待投递信号 -EINTR");
+    ck(sig_install_act(c, 10u, 1UL, 0UL, 0UL) == 0,
+       "T89 RECV EINTR 后把 SIGUSR1 改回 SIG_IGN");
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+
+    /* 5) 用户缓冲越界：RECV 写回 / SEND 读入 / ID_VALID 读入 各自 -EFAULT */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    t89_install_listener(c, 0UL);
+    ck_ret(c, 3, "T89 越界缓冲 listener fd=3");
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T89 越界缓冲前挂起一条通知");
+    t89_sn_ioc(c, 3UL, T_SN_IOC_RECV, u_ptr((uint32)U_SIZE + 0x1000u));
+    ck_ret(c, -T_EFAULT, "T89 RECV 写回越界缓冲 -EFAULT");
+    t89_sn_ioc(c, 3UL, T_SN_IOC_SEND, u_ptr((uint32)U_SIZE + 0x1000u));
+    ck_ret(c, -T_EFAULT, "T89 SEND 读入越界缓冲 -EFAULT");
+    t89_sn_ioc(c, 3UL, T_SN_IOC_ID_VALID, u_ptr((uint32)U_SIZE + 0x1000u));
+    ck_ret(c, -T_EFAULT, "T89 ID_VALID 读入越界缓冲 -EFAULT");
+    /* 越界没改状态：正常 RECV 仍能取到那条通知 */
+    memset(&g_user[T89_RECV_OFF], 0, 80u);
+    t89_sn_ioc(c, 3UL, T_SN_IOC_RECV, u_ptr(T89_RECV_OFF));
+    ck_ret(c, 0, "T89 越界失败后 RECV 仍能取走通知");
+    g_restart_rc = 0;
+}
+#endif /* FORK/FUTEX/SELECT/SOCKET */
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+/* 一个监听的 4 个通知槽用满后，第 5 个等待者得到 -ENOMEM。 */
+static void t89_notif_full(t_ctx *c)
+{
+    uint32 k;
+    int32  pid_k;
+
+    t74_fork_init(c);
+    t89_install_listener(c, 0UL);
+    ck_ret(c, 3, "T89 满槽 listener fd=3");
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T89 父任务占通知槽 0");
+    ck_u((unsigned long)g_block_calls, 1UL, "T89 父任务挂起睡一次");
+    for(k = 0u; k < 4u; k++)
+    {
+        pid_k = (int32)(k + 2u);
+        arkrtos_current_task_id = 7;
+        g_elf_fork_child = pid_k;
+        arkrtos_task_table[(uint32)pid_k - 1u].generation = 0u;
+        t13_tcb_set(pid_k, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+        (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, pid_k, "T89 fork 子进程");
+        arkrtos_current_task_id = pid_k;
+        (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+        if(k < 3u)
+        {
+            ck_pending(c, "T89 子任务占通知槽挂起");
+        }
+        else
+        {
+            ck_ret(c, -T_ENOMEM, "T89 通知槽 4 个用满第 5 个 -ENOMEM");
+        }
+    }
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    fresh(c);
+    arkrtos_current_task_id = 7;
+}
+#endif /* ARKRTOS_USE_LINUX_FORK == 1 */
+
+#if (ARKRTOS_USE_LINUX_SIGIO == 1)
+static void t89_sigio_pgrp(t_ctx *c)
+{
+    uint32 fds[2];
+    int32  rd;
+    int32  wr;
+    uint32 cnt0;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF),
+               (unsigned long)T_O_NONBLOCK, 0UL, 0UL);
+    ck_ret(c, 0, "T89 D pipe2 -> 0");
+    u_get(T_DATA_OFF, fds, 8u);
+    rd = (int32)fds[0];
+    wr = (int32)fds[1];
+    u_put32(T_DATA_OFF + 0x100u, T_F_OWNER_PGRP);
+    u_put32(T_DATA_OFF + 0x104u, 7u);
+    (void)fcntl_call(c, (unsigned long)rd, T_F_SETOWN_EX,
+                     u_ptr(T_DATA_OFF + 0x100u));
+    ck_ret(c, 0, "T89 D SETOWN_EX{PGRP,7} -> 0");
+    (void)fcntl_call(c, (unsigned long)rd, T_F_GETOWN, 0UL);
+    ck_ret(c, -7, "T89 D PGRP 后 F_GETOWN 回 -7");
+    u_put32(T_DATA_OFF + 0x104u, 999999u);
+    (void)fcntl_call(c, (unsigned long)rd, T_F_SETOWN_EX,
+                     u_ptr(T_DATA_OFF + 0x100u));
+    ck_ret(c, -T_ESRCH, "T89 D 不存在组 F_SETOWN_EX -ESRCH");
+    u_put32(T_DATA_OFF + 0x104u, 7u);
+    (void)fcntl_call(c, (unsigned long)rd, T_F_SETOWN_EX,
+                     u_ptr(T_DATA_OFF + 0x100u));
+    ck_ret(c, 0, "T89 D 恢复 PGRP 7");
+    (void)fcntl_call(c, (unsigned long)rd, T_F_SETFL,
+                     (unsigned long)(T_O_NONBLOCK | T_O_ASYNC));
+    ck_ret(c, 0, "T89 D 读端打开 O_ASYNC");
+    (void)fcntl_call(c, (unsigned long)rd, T_F_SETSIG, 10UL);
+    ck_ret(c, 0, "T89 D 读端 F_SETSIG(10)");
+    ck(sig_install_flags(c, 10u, T_HANDLER, T_RESTORER, 0UL,
+                         T_SA_SIGINFO) == 0,
+       "T89 D SA_SIGINFO 安装 SIGUSR1(10)");
+    u_put_str(T_STR_OFF, "y");
+    cnt0 = arkrtos_linux_abi_sigio_sent();
+    (void)call(c, T_NR_WRITE, (unsigned long)wr, u_ptr(T_STR_OFF), 1UL, 0UL);
+    ck_u(c->ret, 10u, "T89 D 写管道 PGRP 扇出投递信号号 10");
+    ck_u((unsigned long)(arkrtos_linux_abi_sigio_sent() - cnt0), 1u,
+         "T89 D PGRP 扇出命中 1 个成员计数 +1");
+    ck_u((unsigned long)u_get32(T_FSP_OFF + T_SI_OFF + 0u), 10u,
+         "T89 D si_signo=10");
+    ck_u((unsigned long)u_get32(T_FSP_OFF + T_SI_OFF + 8u), 1u,
+         "T89 D si_code=POLL_IN");
+    ck_u((unsigned long)u_get32(T_FSP_OFF + T_SI_OFF + T_SI_BAND), 0x41u,
+         "T89 D si_band=POLLIN|POLLRDNORM");
+    ck_u((unsigned long)u_get32(T_FSP_OFF + T_SI_OFF + T_SI_FD),
+         (unsigned long)(uint32)rd, "T89 D si_fd=读端号");
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+}
+#endif /* ARKRTOS_USE_LINUX_SIGIO == 1 */
+
+static void t_t89(t_ctx *c)
+{
+    uint32 i;
+    arkrtos_task_status_t saved_status[ARKRTOS_TASK_MAX_NUM];
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    uint32 saved_gen[ARKRTOS_TASK_MAX_NUM];
+#endif
+
+    for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        saved_status[i] = arkrtos_task_table[i].status;
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+        saved_gen[i] = arkrtos_task_table[i].generation;
+#endif
+    }
+
+    /* A. 全档：NEW_LISTENER 参数/fd 面与 ioctl 边界 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    /* T89：任务还没有进程槽时 getpgid/getsid 也以自身号为默认 */
+    (void)call(c, T_NR_GETPGID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "T89 A 无进程槽 getpgid(0)=7");
+    (void)call(c, T_NR_GETSID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "T89 A 无进程槽 getsid(0)=7");
+#endif
+    /* T89：tkill 走 lx_sig_send 的同进程路径，非法信号号 -EINVAL */
+    (void)call(c, T_NR_TKILL, 7UL, 32UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T89 A tkill(self,32) -EINVAL");
+    sec_insn(0u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ALLOW);
+    sec_install(c, 1u);
+    ck_ret(c, 0, "T89 A 基线 ALLOW 滤镜");
+    t89_notif_prog();
+    sec_fprog(4u);
+    (void)call(c, T_NR_SECCOMP, (unsigned long)T_SEC_FILTER,
+               (unsigned long)(T_SEC_F_LISTENER | T_SEC_F_TSYNC),
+               u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "T89 A NEW_LISTENER|TSYNC -EINVAL");
+    t89_notif_prog();
+    sec_fprog(4u);
+    (void)call(c, T_NR_SECCOMP, (unsigned long)T_SEC_FILTER,
+               (unsigned long)T_SEC_F_WAIT_KILLABLE,
+               u_ptr(T_DATA_OFF), 0UL);
+    ck_ret(c, -T_EINVAL, "T89 A WAIT_KILLABLE 缺 NEW_LISTENER -EINVAL");
+    t89_install_listener(c, 0UL);
+    ck_ret(c, 3, "T89 A NEW_LISTENER 返回监听器 fd 3");
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, 2, "T89 A 监听器 F_GETFL=O_RDWR(2)");
+    (void)call(c, T_NR_READ, 3UL, u_ptr(T89_RECV_OFF), 80UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T89 A 监听器 read -EINVAL");
+    (void)call(c, T_NR_WRITE, 3UL, u_ptr(T89_RECV_OFF), 8UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T89 A 监听器 write -EINVAL");
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESPIPE, "T89 A 监听器 lseek -ESPIPE");
+    (void)call(c, T_NR_IOCTL, 3UL, 0x12345678UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T89 A 监听器未知 ioctl -EINVAL");
+    t89_sn_ioc(c, 3UL, T_SN_IOC_RECV, 0UL);
+    ck_ret(c, -T_EFAULT, "T89 A NOTIF_RECV(NULL) -EFAULT");
+    t89_sn_ioc(c, 3UL, T_SN_IOC_SET_FLAGS, 0UL);
+    ck_ret(c, 0, "T89 A NOTIF_SET_FLAGS(0) -> 0");
+    t89_sn_ioc(c, 3UL, T_SN_IOC_SET_FLAGS, 1UL);
+    ck_ret(c, 0, "T89 A NOTIF_SET_FLAGS(1) -> 0");
+    t89_sn_ioc(c, 3UL, T_SN_IOC_SET_FLAGS, 2UL);
+    ck_ret(c, -T_EINVAL, "T89 A NOTIF_SET_FLAGS(2) -EINVAL");
+    t89_sn_ioc(c, 3UL, T_SN_IOC_ADDFD, 0UL);
+    ck_ret(c, -T_EOPNOTSUPP, "T89 A NOTIF_ADDFD -EOPNOTSUPP");
+    t89_sn_ioc(c, 3UL, T_SN_IOC_SEND, 0UL);
+    ck_ret(c, -T_EFAULT, "T89 A NOTIF_SEND(NULL) -EFAULT");
+    t89_send(c, 3UL, 0xDEADBEEFull, 0, 0, 0u);
+    ck_ret(c, -T_ENOENT, "T89 A NOTIF_SEND(坏 id) -ENOENT");
+    t89_sn_ioc(c, 3UL, T_SN_IOC_ID_VALID, 0UL);
+    ck_ret(c, -T_EFAULT, "T89 A NOTIF_ID_VALID(NULL) -EFAULT");
+    t89_id_pack(0xDEADBEEFull);
+    t89_sn_ioc(c, 3UL, T_SN_IOC_ID_VALID, u_ptr(T89_IBUF_OFF));
+    ck_ret(c, -T_ENOENT, "T89 A NOTIF_ID_VALID(非法 id) -ENOENT");
+    t89_install_listener(c, 0UL);
+    ck_ret(c, -T_EBUSY, "T89 A 已有监听器再 NEW_LISTENER -EBUSY");
+    sec_insn(0u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ALLOW);
+    sec_install(c, 1u);
+    ck_ret(c, 0, "T89 A 监听器存在时第 3 个普通滤镜仍成功");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T89 A 关闭监听器 fd");
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T89 A 关监听器后 USER_NOTIF 回 -ENOSYS");
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+
+    /* B. USER_NOTIF 状态机：可重放档跑完整链路，其余档验默认 -ENOSYS */
+#if (ARKRTOS_USE_LINUX_FORK == 1) || (ARKRTOS_USE_LINUX_FUTEX == 1) || \
+    (ARKRTOS_USE_LINUX_SELECT == 1) || (ARKRTOS_USE_LINUX_SOCKET == 1)
+    t89_state_machine(c);
+#else
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    t89_install_listener(c, 0UL);
+    ck_ret(c, 3, "T89 B 非重放档 listener fd 3");
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T89 B restart 不可用 GETPID -ENOSYS");
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T89 B 不入队、不残留通知");
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+#endif
+
+    /* D. SIGIO F_OWNER_PGRP 扇出 */
+#if (ARKRTOS_USE_LINUX_SIGIO == 1)
+    t89_sigio_pgrp(c);
+#endif
+
+    /* E. FORK 档进程组/会话、kill 扇出、waitid P_PGID */
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    t89_notif_full(c);
+
+    {
+        /* E1 setpgid/getpgid/getsid/setsid 基本判据 */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = -1;
+        (void)call(c, T_NR_SETPGID, 999UL, 0UL, 0UL, 0UL);
+        ck_ret(c, -T_ESRCH, "T89 E1 setpgid(999,0) -ESRCH");
+        (void)call(c, T_NR_SETPGID, 0UL, 999UL, 0UL, 0UL);
+        ck_ret(c, -T_EPERM, "T89 E1 setpgid(0,999) -EPERM");
+        (void)call(c, T_NR_SETPGID, 0UL, (unsigned long)(int32)(-1), 0UL, 0UL);
+        ck_ret(c, -T_EINVAL, "T89 E1 setpgid(0,-1) -EINVAL");
+        (void)call(c, T_NR_SETPGID, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T89 E1 setpgid(0,0) -> 0");
+        (void)call(c, T_NR_GETPGID, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 7, "T89 E1 getpgid(0)=7");
+        (void)call(c, T_NR_GETSID, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 7, "T89 E1 getsid(0)=7");
+        (void)call(c, T_NR_GETPGID, 999UL, 0UL, 0UL, 0UL);
+        ck_ret(c, -T_ESRCH, "T89 E1 getpgid(999) -ESRCH");
+        (void)call(c, T_NR_GETSID, 999UL, 0UL, 0UL, 0UL);
+        ck_ret(c, -T_ESRCH, "T89 E1 getsid(999) -ESRCH");
+    }
+
+    {
+        /* E2 fork 继承 + 子改组 + 跨会话 -EPERM */
+        t74_fork_init(c);
+        t74_clone1(c);
+        arkrtos_task_table[6].status = ARKRTOS_TASK_READY;
+        arkrtos_current_task_id = 7;
+        (void)call(c, T_NR_GETPGID, 2UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 7, "T89 E2 子继承 pgid 7");
+        (void)call(c, T_NR_GETSID, 2UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 7, "T89 E2 子继承 sid 7");
+        (void)call(c, T_NR_TKILL, 2UL, 32UL, 0UL, 0UL);
+        ck_ret(c, -T_EINVAL, "T89 E2 跨进程 tkill(子,32) -EINVAL");
+        (void)call(c, T_NR_SETPGID, 2UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T89 E2 父 setpgid(child,0) -> 0");
+        (void)call(c, T_NR_GETPGID, 2UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 2, "T89 E2 子自成组");
+        (void)call(c, T_NR_SETPGID, 2UL, 7UL, 0UL, 0UL);
+        ck_ret(c, 0, "T89 E2 子加回父组 7");
+        (void)call(c, T_NR_GETPGID, 2UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 7, "T89 E2 子回组 7");
+        (void)call(c, T_NR_SETPGID, 2UL, 999UL, 0UL, 0UL);
+        ck_ret(c, -T_EPERM, "T89 E2 setpgid 到不存在组 -EPERM");
+        arkrtos_current_task_id = 2;
+        (void)call(c, T_NR_SETPGID, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T89 E2 子 setpgid(0,0) -> 0");
+        (void)call(c, T_NR_GETPGID, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 2, "T89 E2 子 getpgid=2");
+        (void)call(c, T_NR_SETPGID, 0UL, 7UL, 0UL, 0UL);
+        ck_ret(c, 0, "T89 E2 子 setpgid(0,7) -> 0");
+        (void)call(c, T_NR_GETPGID, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 7, "T89 E2 子 getpgid=7");
+        (void)call(c, T_NR_SETSID, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 2, "T89 E2 setsid -> 2");
+        (void)call(c, T_NR_GETPGID, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 2, "T89 E2 setsid 后 getpgid=2");
+        (void)call(c, T_NR_GETSID, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 2, "T89 E2 setsid 后 getsid=2");
+        arkrtos_current_task_id = 7;
+        (void)call(c, T_NR_SETPGID, 2UL, 7UL, 0UL, 0UL);
+        ck_ret(c, -T_EPERM, "T89 E2 异会话父 setpgid 子 -EPERM");
+        arkrtos_current_task_id = 2;
+        (void)call(c, T_NR_SETPGID, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T89 E2 子会话复位 setpgid(0,0)");
+        arkrtos_current_task_id = 7;
+    }
+
+    {
+        /* E3 kill(0)/kill(-pgid)/kill(0,SIGUSR1) 扇出 */
+        t74_fork_init(c);
+        t74_clone1(c);
+        arkrtos_task_table[6].status = ARKRTOS_TASK_READY;
+        arkrtos_current_task_id = 7;
+        (void)call(c, T_NR_KILL, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T89 E3 kill(0,0) -> 0");
+        (void)call(c, T_NR_KILL, (unsigned long)(int32)(-7), 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T89 E3 kill(-7,0) -> 0");
+        (void)call(c, T_NR_KILL, (unsigned long)(int32)(-999999), 0UL,
+                   0UL, 0UL);
+        ck_ret(c, -T_ESRCH, "T89 E3 kill(-999999,0) -ESRCH");
+        (void)call(c, T_NR_KILL, (unsigned long)(int32)(-1), 0UL, 0UL, 0UL);
+        ck_ret(c, -T_ESRCH, "T89 E3 kill(-1,0) 诚实边界 -ESRCH");
+        (void)call(c, T_NR_KILL, 999UL, 32UL, 0UL, 0UL);
+        ck_ret(c, -T_EINVAL, "T89 E3 kill(999,32) -EINVAL");
+        (void)call(c, T_NR_KILL, 0UL, 32UL, 0UL, 0UL);
+        ck_ret(c, -T_EINVAL, "T89 E3 kill(0,32) -EINVAL");
+        g_exit_calls = 0;
+        g_exit_code = -1;
+        g_exit_bysig = 0;
+        (void)call(c, T_NR_KILL, 0UL, 10UL, 0UL, 0UL);
+        ck_ret(c, 0, "T89 E3 kill(0,SIGUSR1) -> 0");
+        ck_u((unsigned long)g_exit_calls, 1UL,
+             "T89 E3 对当前任务投递一次退出");
+        ck_u((unsigned long)g_exit_bysig, 10UL,
+             "T89 E3 当前任务死于 SIGUSR1");
+        arkrtos_current_task_id = 2;
+        (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+        ck_u((unsigned long)g_exit_calls, 2UL,
+             "T89 E3 组内子进程也被扇出 SIGUSR1");
+        ck_u((unsigned long)g_exit_bysig, 10UL,
+             "T89 E3 子进程死因同为 SIGUSR1");
+        arkrtos_current_task_id = 7;
+        g_exit_calls = 0;
+        g_exit_code = -1;
+        g_exit_bysig = 0;
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = -1;
+    }
+
+    {
+        /* E4 waitid(P_PGID)：无子 / 非法参数 / 活子 WNOHANG / 退出回收 */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = -1;
+        (void)call5(c, T_NR_WAITID, 2UL, 0UL, u_ptr(T13_INFO_OFF),
+                    (unsigned long)(T_WEXITED | T_WNOHANG), 0UL);
+        ck_ret(c, -T_ECHILD, "T89 E4 无子 waitid(P_PGID,0) -ECHILD");
+        (void)call5(c, T_NR_WAITID, 2UL, (unsigned long)(int32)(-1),
+                    u_ptr(T13_INFO_OFF),
+                    (unsigned long)(T_WEXITED | T_WNOHANG), 0UL);
+        ck_ret(c, -T_EINVAL, "T89 E4 waitid(P_PGID,-1) -EINVAL");
+        (void)call5(c, T_NR_WAITID, 9UL, 2UL, u_ptr(T13_INFO_OFF),
+                    (unsigned long)(T_WEXITED | T_WNOHANG), 0UL);
+        ck_ret(c, -T_EINVAL, "T89 E4 waitid(idtype=9) -EINVAL");
+        t74_fork_init(c);
+        t74_clone1(c);
+        memset(&g_user[T13_INFO_OFF], 0xFF, 128u);
+        (void)call5(c, T_NR_WAITID, 2UL, 3UL, u_ptr(T13_INFO_OFF),
+                    (unsigned long)(T_WEXITED | T_WNOHANG), 0UL);
+        ck_ret(c, -T_ECHILD, "T89 E4 P_PGID 3 无匹配子 -ECHILD");
+        (void)call5(c, T_NR_WAITID, 2UL, 0UL, u_ptr(T13_INFO_OFF),
+                    (unsigned long)(T_WEXITED | T_WNOHANG), 0UL);
+        ck_ret(c, 0, "T89 E4 活子 WNOHANG -> 0");
+        ck_u((unsigned long)u_get32(T13_INFO_OFF + 0u), 0UL,
+             "T89 E4 WNOHANG 清零 si_signo");
+        ck_u((unsigned long)u_get32(T13_INFO_OFF + T13_SI_PID), 0UL,
+             "T89 E4 WNOHANG 清零 si_pid");
+        t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 9, 1u, 0u);
+        memset(&g_user[T13_INFO_OFF], 0xFF, 128u);
+        (void)call5(c, T_NR_WAITID, 2UL, 0UL, u_ptr(T13_INFO_OFF),
+                    (unsigned long)T_WEXITED, 0UL);
+        ck_ret(c, 0, "T89 E4 P_PGID 回收退出子 -> 0");
+        ck_u((unsigned long)u_get32(T13_INFO_OFF + 0u), 17UL,
+             "T89 E4 si_signo=SIGCHLD(17)");
+        ck_u((unsigned long)u_get32(T13_INFO_OFF + 4u), 0UL,
+             "T89 E4 si_errno=0");
+        ck_u((unsigned long)u_get32(T13_INFO_OFF + 8u), 1UL,
+             "T89 E4 si_code=CLD_EXITED(1)");
+        ck_u((unsigned long)u_get32(T13_INFO_OFF + T13_SI_PID), 2UL,
+             "T89 E4 si_pid=2");
+        ck_u((unsigned long)u_get32(T13_INFO_OFF + T13_SI_STATUS), 9UL,
+             "T89 E4 si_status=9");
+        (void)call5(c, T_NR_WAITID, 2UL, 0UL, u_ptr(T13_INFO_OFF),
+                    (unsigned long)(T_WEXITED | T_WNOHANG), 0UL);
+        ck_ret(c, -T_ECHILD, "T89 E4 回收后再 waitid(P_PGID) -ECHILD");
+    }
+
+    {
+        /* E5 io_uring WAITID P_PGID */
+        unsigned long sq;
+        unsigned long cq;
+        unsigned long sqe;
+        int ring;
+        t70_spec s;
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = -1;
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        s = t74_wid_spec(0, T74_P_PGID, 0ull, (uint32)T_WEXITED, 0x5200ull);
+        t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_ECHILD,
+                "T89 E5 uring WAITID P_PGID 无子 -ECHILD");
+        s = t74_wid_spec((int32)(-1), T74_P_PGID, 0ull,
+                         (uint32)T_WEXITED, 0x5201ull);
+        t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_EINVAL,
+                "T89 E5 uring WAITID P_PGID id=-1 -EINVAL");
+        t74_fork_init(c);
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t74_clone1(c);
+        s = t74_wid_spec(3, T74_P_PGID, 0ull,
+                         (uint32)(T_WEXITED | T_WNOHANG), 0x5203ull);
+        t74_ck1(c, ring, sq, cq, sqe, &s, 0, -T_ECHILD,
+                "T89 E5 uring WAITID P_PGID 3 无匹配子 -ECHILD");
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        s = t74_wid_spec(0, T74_P_PGID,
+                         (unsigned long long)u_ptr(T74_INFO_OFF),
+                         (uint32)(T_WEXITED | T_WNOHANG), 0x5202ull);
+        t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+                "T89 E5 uring WAITID P_PGID 活子 WNOHANG -> 0");
+        ck_u((unsigned long)u_get32(T74_INFO_OFF + 0u), 0UL,
+             "T89 E5 uring WNOHANG 清零 siginfo");
+    }
+
+    {
+        /* E6 监听器槽（LX_SN_MAX=2）用满后第三个进程 -ENFILE；
+         * fd 表满时 NEW_LISTENER 走安装失败回滚。 */
+        uint32 fi;
+
+        fresh(c);
+        arkrtos_current_task_id = 5;
+        g_restart_rc = -1;
+        t89_install_listener(c, 0UL);
+        ck_ret(c, 3, "T89 E6 进程 5 监听器 fd 3");
+        arkrtos_current_task_id = 7;
+        t89_install_listener(c, 0UL);
+        ck_ret(c, 3, "T89 E6 进程 7 监听器 fd 3");
+        arkrtos_current_task_id = 9;
+        t89_install_listener(c, 0UL);
+        ck_ret(c, -T_ENFILE, "T89 E6 第三进程监听器槽满 -ENFILE");
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = -1;
+        g_stat_rc = 0;
+        g_stat_size = 0u;
+        g_stat_mode = 0u;
+        u_put_str(T_PATH_OFF, "/tmp/t89fd");
+        for(fi = 0u; fi < 8u; fi++)
+        {
+            (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF),
+                       0UL, 0UL);
+        }
+        t89_install_listener(c, 0UL);
+        ck_ret(c, -T_ENFILE, "T89 E6 fd 表满 NEW_LISTENER -ENFILE");
+        (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T89 E6 关掉一个 fd");
+        t89_install_listener(c, 0UL);
+        ck_ret(c, 3, "T89 E6 槽位回滚后可再建 listener");
+    }
+#endif /* ARKRTOS_USE_LINUX_FORK == 1 */
+
+    /* 收尾 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    g_exit_calls = 0;
+    g_exit_code = -1;
+    g_exit_bysig = 0;
+    for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        arkrtos_task_table[i].status = saved_status[i];
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+        arkrtos_task_table[i].generation = saved_gen[i];
+#endif
+    }
+}
+
 /* T86-END */
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
@@ -70626,6 +71418,7 @@ int main(void)
     t_t84(&c);
     t_t85(&c);
     t_t86(&c);
+    t_t89(&c);
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     t87_sock_node(&c);
 #endif

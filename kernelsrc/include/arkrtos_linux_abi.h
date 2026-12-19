@@ -119,6 +119,12 @@ uint32 arkrtos_linux_abi_fail(uint32 idx, uint32 *p_nr, int32 *p_ret, uint32 *p_
 *          仅目标不存在才拒；保留该接口兼容旧读数）；reset 清零
 */
 uint32 arkrtos_linux_abi_sigio_pgrp_refused(void);
+
+/**
+* @brief 读「SIGIO 真投递」计数（T40/T89，仅 SIGIO 档）
+* @return 管道变可读时向主人（PID 或 PGRP 扇出命中成员）真投出去的 SIGIO 次数；reset 清零
+*/
+uint32 arkrtos_linux_abi_sigio_sent(void);
 #endif
 #endif /* ARKRTOS_LINUX_ABI_SYSSTAT */
 

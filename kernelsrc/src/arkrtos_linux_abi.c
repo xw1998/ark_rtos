@@ -957,9 +957,10 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_WEXITED                  (4u)        /* 只等「退出」这一种事件 */
 #define LX_WNOWAIT                  (0x01000000u) /* 只读不回收 */
 /* waitid 的 idtype（Linux：P_ALL=0 P_PID=1 P_PGID=2 P_PIDFD=3）。
- * 实现前两个与 P_PIDFD；P_PGID 本层无进程组退出语义，如实 -EINVAL。 */
+ * T89 起 P_PGID 按进程组有效 pgid 匹配子进程（组号取自进程槽，0 = 自身）。 */
 #define LX_P_ALL                    (0)
 #define LX_P_PID                    (1)
+#define LX_P_PGID                   (2)
 #define LX_P_PIDFD                  (3)
 /* siginfo.si_code 里 SIGCHLD 的两种终态（Linux linux/sched.h）。 */
 #define LX_CLD_EXITED               (1u)
@@ -1112,6 +1113,7 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_FD_FANOTIFY              (21u)   /* T75：fanotify 组 fd（受限真实现） */
 #define LX_FD_USERFAULTFD           (22u)   /* T76：userfaultfd 对象 fd（受限真实现） */
 #define LX_FD_UNIX                  (23u)   /* T84：命名 AF_UNIX socket 对象 fd */
+#define LX_FD_SECNOTIF             (24u)   /* T89：seccomp USER_NOTIF 监听器对象 fd */
 /* socketpair 的地址族：只做本机域，与套接字档无关，永远可用。 */
 #define LX_AF_UNIX                  (1)
 /* socketpair 也用到 type/flags 这几个常量；套接字档关掉时它们不在 LX_AF_INET
@@ -2302,6 +2304,43 @@ typedef struct
     uint32 k;
 } lx_bpf_insn_t;
 
+/* T89：seccomp USER_NOTIF 监听器（受限真实现，见 T89 文档 §1.2）。
+ *   s_sn[] 是监听器对象表（LX_FD_SECNOTIF 的 fd 用 pipe 一格记下标）；
+ *   每个监听器有 LX_SN_NOTIF_MAX 格待决通知（state: 0 待取走/1 已取走待应答/
+ *   2 已应答待重放）；id 单调递增不回绕 0（不模拟内核全局 id 空间）。 */
+#define LX_SECCOMP_USER_NOTIF_FLAG_CONTINUE (1u)
+#define LX_SN_MAX                   (2u)
+#define LX_SN_NOTIF_MAX             (4u)
+#define LX_SEC_IOC_NOTIF_RECV       (0xC0502100u)
+#define LX_SEC_IOC_NOTIF_SEND       (0xC0182101u)
+#define LX_SEC_IOC_NOTIF_ID_VALID   (0x40082102u)
+#define LX_SEC_IOC_NOTIF_ADDFD      (0x40182103u)
+#define LX_SEC_IOC_NOTIF_SET_FLAGS  (0x40082104u)
+
+typedef struct
+{
+    uint8  used;
+    uint8  state;
+    uint8  cont;
+    uint8  pad0;
+    int32  pid;
+    int32  error;
+    int32  val;
+    unsigned long long id;
+    uint8  data[LX_SEC_DATA_BYTES];
+} lx_sn_notif_t;
+
+typedef struct
+{
+    uint8  used;
+    uint8  refs;
+    uint16 flags;
+    lx_sn_notif_t notif[LX_SN_NOTIF_MAX];
+} lx_sn_t;
+
+static lx_sn_t s_sn[LX_SN_MAX];
+static unsigned long long s_sn_id;
+
 /* classic BPF 的类别 / 模式 / 操作码（值取自 linux/bpf_common.h 与 filter.h）。
  * 用 LX_BPF_ 前缀而不是 BPF_ ：宿主工具链的系统头里可能已有 BPF_* 宏，
  * 重名会是一个静默的字典误伤。 */
@@ -2366,6 +2405,8 @@ typedef struct
      * 0 表示「就是自己」（getpgid/getsid 读它时换成当前号返回）。不用 1 号
      * 当默认值：那会假装存在一个 init 进程组。 */
     int32          pgid;
+    /* T89：会话号（0 = 自己）。与 pgid 同一口径：记录号，不模拟内核会话对象。 */
+    int32          sid;
     /* prctl(PR_SET_NAME)：Linux 里 comm 是 16 字节（含 NUL）。全 0 表示
      * 「没设过」，PR_GET_NAME 就回空串而不是编一个任务名出来。 */
     char           comm[LX_COMM_MAX];
@@ -2415,6 +2456,10 @@ typedef struct
     uint8          sec_n;
     uint16         sec_len[LX_SEC_MAX_FILTER];
     uint32         sec_off[LX_SEC_MAX_FILTER];
+    /* T89：seccomp USER_NOTIF 监听器槽号（-1 = 没有监听器）与 WAIT_KILLABLE 标记。
+     * fork 继承；exec 保留（execve 不调 lx_proc_zero）。 */
+    int8           sec_listen;
+    uint8          sec_wait_killable;
     /* T29：landlock。ll_idx 每格是 s_ll[] 的槽号；restrict_self 只追加、不撤销。
      * fork 继承；exec 保留（execve 不调 lx_proc_zero）。 */
     uint8          ll_n;
@@ -3004,7 +3049,7 @@ static lx_xattr_t s_xattr[LX_XATTR_MAX];
 #define LX_URING_WAITID_EVENTS      (0xEu)  /* T74：WSTOPPED|WEXITED|WCONTINUED */
 #define LX_URING_P_ALL              (0)     /* T74：P_ALL */
 #define LX_URING_P_PID              (1)     /* T74：P_PID */
-#define LX_URING_P_PGID             (2)     /* T74：P_PGID（未实现 → -ECHILD） */
+#define LX_URING_P_PGID             (2)     /* T74：P_PGID（T89 起按进程组匹配） */
 #define LX_URING_P_PIDFD            (3)     /* T74：P_PIDFD */
 #define LX_URING_WAITID_SIGCHLD     (17u)   /* T74：SIGCHLD */
 #define LX_URING_WAITID_CLD_EXITED  (1u)    /* T74：CLD_EXITED */
@@ -3490,6 +3535,7 @@ static void lx_obj_inc(uint8 kind, uint8 idx)
     {
     case LX_FD_SOCKPAIR: return;    /* 管道计数由 lx_sp_end_add 记，不双计 */
     case LX_FD_UNIX: lx_unx_obj_inc(idx); return;
+    case LX_FD_SECNOTIF: if((idx < (uint8)LX_SN_MAX) && (s_sn[idx].used != 0u)) { s_sn[idx].refs++; } return;
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     case LX_FD_EVENTFD: if((idx < LX_EVFD_MAX) && (s_evfd[idx].used != 0u)) { s_evfd[idx].refs++; } return;
     case LX_FD_TIMERFD: if((idx < LX_TFD_MAX) && (s_tfd[idx].used != 0u)) { s_tfd[idx].refs++; } return;
@@ -3704,6 +3750,39 @@ static void lx_obj_dec(uint8 kind, uint8 idx)
             {
                 s_ll[idx].used    = 0u;
                 s_ll[idx].n_rules = 0u;
+            }
+        }
+        return;
+    case LX_FD_SECNOTIF:
+        if((idx < LX_SN_MAX) && (s_sn[idx].used != 0u) && (s_sn[idx].refs > 0u))
+        {
+            s_sn[idx].refs--;
+            if(s_sn[idx].refs == 0u)
+            {
+                uint32 k;
+                uint32 p;
+
+                s_sn[idx].used = 0u;
+                s_sn[idx].flags = 0u;
+                for(k = 0u; k < (uint32)LX_SN_NOTIF_MAX; k++)
+                {
+                    s_sn[idx].notif[k].used = 0u;
+                    s_sn[idx].notif[k].state = 0u;
+                    s_sn[idx].notif[k].cont = 0u;
+                    s_sn[idx].notif[k].pid = 0;
+                    s_sn[idx].notif[k].error = 0;
+                    s_sn[idx].notif[k].val = 0;
+                    s_sn[idx].notif[k].id = 0ull;
+                }
+                /* 监听器槽回收时把还指着它的进程 sec_listen 清掉，防槽复用误指。 */
+                for(p = 0u; p < (uint32)LX_PROC_MAX; p++)
+                {
+                    if(s_proc[p].sec_listen == (int8)idx)
+                    {
+                        s_proc[p].sec_listen = -1;
+                        s_proc[p].sec_wait_killable = 0u;
+                    }
+                }
             }
         }
         return;
@@ -4743,6 +4822,8 @@ static void lx_proc_zero(uint32 slot)
     /* T24：seccomp 状态随槽复用清零；指令池在全量 reset 里整块回收。 */
     s_proc[slot].sec_mode = LX_SEC_MODE_OFF;
     s_proc[slot].sec_n    = 0u;
+    s_proc[slot].sec_listen = -1;
+    s_proc[slot].sec_wait_killable = 0u;
     /* T29：landlock 层列表随槽复用清零，并把层持有的 ruleset 引用还回去
      * （fd 表那一份引用已在上面的 fd 循环里按对象类 fd 归还）。 */
     for(i = 0u; i < (uint32)s_proc[slot].ll_n; i++)
@@ -4822,6 +4903,7 @@ static void lx_proc_zero(uint32 slot)
     /* T2a：换程序 = 新进程，comm / 进程组 / dumpable 都回到默认。pgid = 0
      * 在 getpgid 里读作「自己」，dumpable 默认 1（Linux 同义）。 */
     s_proc[slot].pgid     = 0;
+    s_proc[slot].sid      = 0;
     s_proc[slot].dumpable = 1u;
     s_proc[slot].nice     = 0;
     s_proc[slot].ioprio   = 0u;
@@ -4941,6 +5023,100 @@ static lx_proc_t *lx_proc_curp(void)
 }
 
 
+/* T89：进程组 / 会话模型的共用判定（本内核没有独立的组/会话对象：
+ * pgid / sid 是每个进程槽记住的号，0 表示「就是自己」；没有进程槽的任务
+ * 同样以自身任务号为默认）。 */
+static int32 lx_pid_is_living(int32 pid)
+{
+    if((pid <= 0) || (pid > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return 0;
+    }
+    if(pid == (int32)arkrtos_current_task_id)
+    {
+        return 1;           /* 调用者自己恒算活着（宿主档任务表默认全 INVALID） */
+    }
+    return (arkrtos_task_table[pid - 1].status != ARKRTOS_TASK_INVALID) ? 1 : 0;
+}
+
+static int32 lx_proc_eff_pgid(int32 pid)
+{
+    int32 pg = 0;
+
+    if(pid <= 0)
+    {
+        return 0;
+    }
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    {
+        int32 slot = lx_proc_find(pid);
+
+        if(slot >= 0)
+        {
+            pg = s_proc[(uint32)slot].pgid;
+        }
+        else if(pid == (int32)arkrtos_current_task_id)
+        {
+            pg = lx_proc_curp()->pgid;
+        }
+    }
+#else
+    if(pid == (int32)arkrtos_current_task_id)
+    {
+        pg = lx_proc_curp()->pgid;
+    }
+#endif
+    return (pg == 0) ? pid : pg;
+}
+
+static int32 lx_proc_eff_sid(int32 pid)
+{
+    int32 sd = 0;
+
+    if(pid <= 0)
+    {
+        return 0;
+    }
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    {
+        int32 slot = lx_proc_find(pid);
+
+        if(slot >= 0)
+        {
+            sd = s_proc[(uint32)slot].sid;
+        }
+        else if(pid == (int32)arkrtos_current_task_id)
+        {
+            sd = lx_proc_curp()->sid;
+        }
+    }
+#else
+    if(pid == (int32)arkrtos_current_task_id)
+    {
+        sd = lx_proc_curp()->sid;
+    }
+#endif
+    return (sd == 0) ? pid : sd;
+}
+
+static int32 lx_pgrp_exists(int32 pg)
+{
+    int32 i;
+
+    if(pg <= 0)
+    {
+        return 0;
+    }
+    for(i = 1; i <= (int32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        if((lx_pid_is_living(i) != 0) && (lx_proc_eff_pgid(i) == pg))
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* 32 项动作表：1..31 有效，0 号不用。一个任务一份（fd 表也是这个口径：
  * 本版本一次只跑一个 ELF 程序）。 */
 static uint32 s_sig_delivered;      /* 真投递进处理函数的次数 */
@@ -5008,6 +5184,214 @@ static void lx_ret(void *p_ctx, int32 value)
 static void lx_ret_ptr(void *p_ctx, unsigned long value)
 {
     arkrtos_port_svc_set_ret(p_ctx, value);
+}
+
+/* T89：seccomp USER_NOTIF 监听器 fd 的 ioctl（受限真实现，口径见 T89 文档）。
+ * s_sn[oi] 由 lx_seccomp 的 NEW_LISTENER 建好，oi 存在 s_fd[idx].pipe 里。 */
+static int32 lx_sn_has_pending_idx(uint8 oi)
+{
+    uint32 k;
+
+    if((oi >= (uint8)LX_SN_MAX) || (s_sn[oi].used == 0u))
+    {
+        return 0;
+    }
+    for(k = 0u; k < (uint32)LX_SN_NOTIF_MAX; k++)
+    {
+        if((s_sn[oi].notif[k].used != 0u) && (s_sn[oi].notif[k].state == 0u))
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static uint32 lx_sn_rd32(const uint8 *p, uint32 off)
+{
+    return (uint32)p[off] | ((uint32)p[off + 1u] << 8) |
+           ((uint32)p[off + 2u] << 16) | ((uint32)p[off + 3u] << 24);
+}
+
+static void lx_sn_wr32(uint8 *p, uint32 off, uint32 v)
+{
+    p[off]      = (uint8)(v & 0xFFu);
+    p[off + 1u] = (uint8)((v >> 8) & 0xFFu);
+    p[off + 2u] = (uint8)((v >> 16) & 0xFFu);
+    p[off + 3u] = (uint8)((v >> 24) & 0xFFu);
+}
+
+static void lx_sn_wr64(uint8 *p, uint32 off, unsigned long long v)
+{
+    lx_sn_wr32(p, off, (uint32)(v & 0xFFFFFFFFull));
+    lx_sn_wr32(p, off + 4u, (uint32)((v >> 32) & 0xFFFFFFFFull));
+}
+
+static unsigned long long lx_sn_rd64(const uint8 *p, uint32 off)
+{
+    return (unsigned long long)lx_sn_rd32(p, off) |
+           ((unsigned long long)lx_sn_rd32(p, off + 4u) << 32);
+}
+
+static int32 lx_sn_ioctl(void *p_ctx, int32 idx, uint32 cmd, unsigned long arg)
+{
+    uint32 oi;
+    uint32 k;
+    lx_sn_t *sn;
+
+    if((idx < 0) || (s_fd[idx].kind != (uint8)LX_FD_SECNOTIF))
+    {
+        return -LX_ENOTTY;
+    }
+    oi = (uint32)s_fd[idx].pipe;
+    if((oi >= (uint32)LX_SN_MAX) || (s_sn[oi].used == 0u))
+    {
+        return -LX_ENOTTY;
+    }
+    /* 引用一次就绪谓词：非 SELECT 档它没有别的调用点（防 unused-function）。 */
+    (void)lx_sn_has_pending_idx((uint8)oi);
+    sn = &s_sn[oi];
+
+    switch(cmd)
+    {
+    case LX_SEC_IOC_NOTIF_RECV:
+    {
+        uint8 out[80];
+        lx_sn_notif_t *nf = (lx_sn_notif_t *)0;
+        uint32 j;
+
+        if(arg == 0ul)
+        {
+            return -LX_EFAULT;
+        }
+        for(k = 0u; k < (uint32)LX_SN_NOTIF_MAX; k++)
+        {
+            if((sn->notif[k].used != 0u) && (sn->notif[k].state == 0u))
+            {
+                nf = &sn->notif[k];
+                break;
+            }
+        }
+        if(nf == (lx_sn_notif_t *)0)
+        {
+            if(lx_sig_pending_unblocked() != 0u)
+            {
+                return -LX_EINTR;
+            }
+            if(arkrtos_port_svc_restart(p_ctx) != 0)
+            {
+                return -LX_ENOSYS;
+            }
+            (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
+            return LX_RET_RETRY;
+        }
+        for(j = 0u; j < 80u; j++)
+        {
+            out[j] = 0u;
+        }
+        lx_sn_wr64(out, 0u, nf->id);
+        lx_sn_wr32(out, 8u, (uint32)nf->pid);
+        lx_sn_wr32(out, 12u, 0u);
+        for(j = 0u; j < (uint32)LX_SEC_DATA_BYTES; j++)
+        {
+            out[16u + j] = nf->data[j];
+        }
+        if(arkrtos_copy_to_user((void *)arg, out, 80u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        nf->state = 1u;
+        return 0;
+    }
+    case LX_SEC_IOC_NOTIF_SEND:
+    {
+        uint8 buf[24];
+        unsigned long long id;
+        uint32 val;
+        int32 err;
+        uint32 flags;
+        lx_sn_notif_t *nf = (lx_sn_notif_t *)0;
+
+        if(arg == 0ul)
+        {
+            return -LX_EFAULT;
+        }
+        if(arkrtos_copy_from_user(buf, (const void *)arg, 24u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        id    = lx_sn_rd64(buf, 0u);
+        val   = lx_sn_rd32(buf, 8u);
+        err   = (int32)lx_sn_rd32(buf, 16u);
+        flags = lx_sn_rd32(buf, 20u);
+        for(k = 0u; k < (uint32)LX_SN_NOTIF_MAX; k++)
+        {
+            if((sn->notif[k].used != 0u) && (sn->notif[k].state != 2u) &&
+               (sn->notif[k].id == id))
+            {
+                nf = &sn->notif[k];
+                break;
+            }
+        }
+        if(nf == (lx_sn_notif_t *)0)
+        {
+            return -LX_ENOENT;
+        }
+        if((flags != 0u) &&
+           (flags != (uint32)LX_SECCOMP_USER_NOTIF_FLAG_CONTINUE))
+        {
+            return -LX_EINVAL;
+        }
+        if((flags == (uint32)LX_SECCOMP_USER_NOTIF_FLAG_CONTINUE) &&
+           ((val != 0u) || (err != 0)))
+        {
+            return -LX_EINVAL;
+        }
+        nf->val   = (int32)val;
+        nf->error = err;
+        nf->cont  = (flags == (uint32)LX_SECCOMP_USER_NOTIF_FLAG_CONTINUE) ? 1u : 0u;
+        nf->state = 2u;
+        if(nf->pid > 0)
+        {
+            (void)arkrtos_task_wakeup_internal(nf->pid);
+        }
+        return 0;
+    }
+    case LX_SEC_IOC_NOTIF_ID_VALID:
+    {
+        uint8 buf[8];
+        unsigned long long id;
+
+        if(arg == 0ul)
+        {
+            return -LX_EFAULT;
+        }
+        if(arkrtos_copy_from_user(buf, (const void *)arg, 8u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        id = lx_sn_rd64(buf, 0u);
+        for(k = 0u; k < (uint32)LX_SN_NOTIF_MAX; k++)
+        {
+            if((sn->notif[k].used != 0u) && (sn->notif[k].state < 2u) &&
+               (sn->notif[k].id == id))
+            {
+                return 0;
+            }
+        }
+        return -LX_ENOENT;
+    }
+    case LX_SEC_IOC_NOTIF_SET_FLAGS:
+        if((arg != 0ul) &&
+           (arg != (unsigned long)LX_SECCOMP_USER_NOTIF_FLAG_CONTINUE))
+        {
+            return -LX_EINVAL;
+        }
+        return 0;
+    case LX_SEC_IOC_NOTIF_ADDFD:
+        return -LX_EOPNOTSUPP;
+    default:
+        return -LX_EINVAL;
+    }
 }
 
 /**
@@ -5468,6 +5852,44 @@ static void lx_async_notify_pipe(int32 pi)
             if(signo == 0u)
             {
                 signo = 29u;
+            }
+            if(lx_ofd_f(&s_proc[slot].fd[i])->owner_type == (uint8)LX_F_OWNER_PGRP)
+            {
+                /* T89：F_OWNER_PGRP 跨进程扇出 —— 同进程组每个活进程投一份。
+                 * 扇出后直接返回：一个管道只投一轮（fork 继承的副本不重复投）。 */
+                int32 t;
+                int32 grp = (int32)lx_ofd_f(&s_proc[slot].fd[i])->owner;
+
+                for(t = 1; t <= (int32)ARKRTOS_TASK_MAX_NUM; t++)
+                {
+                    if((lx_pid_is_living(t) != 0) &&
+                       (lx_proc_eff_pgid(t) == grp))
+                    {
+                        int32 src = lx_sig_send(t, signo, LX_SI_USER);
+
+                        s_sigio_sent++;
+                        if(src == 0)
+                        {
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+                            int32 tslot = lx_proc_find(t);
+
+                            if(tslot >= 0)
+                            {
+                                lx_sig_detail((uint32)tslot, signo,
+                                              LX_SI_POLL_IN, 0, (int32)(i + 3u));
+                            }
+                            else if(t == (int32)arkrtos_current_task_id)
+                            {
+                                lx_sig_detail(slot, signo,
+                                              LX_SI_POLL_IN, 0, (int32)(i + 3u));
+                            }
+#else
+                            lx_sig_detail(slot, signo, LX_SI_POLL_IN, 0, (int32)(i + 3u));
+#endif
+                        }
+                    }
+                }
+                return;
             }
             s_sigio_sent++;
             (void)lx_sig_send((int32)lx_ofd_f(&s_proc[slot].fd[i])->owner, signo, LX_SI_USER);
@@ -9357,7 +9779,7 @@ static int32 lx_fd_owner_cmd(int32 idx, uint32 cmd, int32 who)
     if(who < 0)
     {
         id = (who == (-2147483647 - 1)) ? 0 : -who;
-        if(lx_owner_exists(id) == 0)
+        if(lx_pgrp_exists(id) == 0)
         {
             return -LX_ESRCH;
         }
@@ -9442,9 +9864,15 @@ static int32 lx_fd_owner_ex_cmd(int32 idx, uint32 cmd, unsigned long arg)
     }
     /* T88（WSL 6.18 实测）：{type,0} 成功且保留传入的 type；非 0 的 pid/pgrp
      * 在设置时就校验存在性（不存在 -ESRCH）；PGRP 不再拒绝。 */
-    if((pid != 0u) && (lx_owner_exists((int32)pid) == 0))
+    if(pid != 0u)
     {
-        return -LX_ESRCH;
+        int32 ok = (typ == (uint32)LX_F_OWNER_PGRP) ?
+                   lx_pgrp_exists((int32)pid) : lx_owner_exists((int32)pid);
+
+        if(ok == 0)
+        {
+            return -LX_ESRCH;
+        }
     }
     lx_ofd_f(&s_fd[idx])->owner      = (int32)pid;
     lx_ofd_f(&s_fd[idx])->owner_type = (uint8)typ;
@@ -10573,10 +11001,48 @@ static int32 lx_sig_send(int32 pid, uint32 sig, int32 code)
     return 0;
 }
 
+/* T89：kill(2) 的进程组语义。pid==0 发给自己的有效进程组；pid<-1 发给组
+ * -pid；pid==-1 保留诚实边界（不做全系统广播，-ESRCH）；pid>0 单发。 */
 static int32 lx_kill(void *p_ctx)
 {
-    return lx_sig_send((int32)ARKRTOS_SVC_ARG(p_ctx, 0u),
-                       (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u), LX_SI_USER);
+    int32  pid  = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    uint32 sig  = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+    int32  self = (int32)arkrtos_current_task_id;
+    long long grp;
+    int32  t;
+    int32  hit = 0;
+    int32  ok  = 0;
+
+    if(sig >= (uint32)LX_NSIG)
+    {
+        return -LX_EINVAL;
+    }
+    if((pid != 0) && (pid >= -1))
+    {
+        return lx_sig_send(pid, sig, LX_SI_USER);
+    }
+    grp = (pid == 0) ? (long long)lx_proc_eff_pgid(self) : (-(long long)pid);
+    for(t = 1; t <= (int32)ARKRTOS_TASK_MAX_NUM; t++)
+    {
+        if((lx_pid_is_living(t) != 0) && ((long long)lx_proc_eff_pgid(t) == grp))
+        {
+            hit = 1;
+            if(sig == 0u)
+            {
+                return 0;
+            }
+            if(lx_sig_send(t, sig, LX_SI_USER) == 0)
+            {
+                ok = 1;
+            }
+        }
+    }
+    if((hit == 0) || (ok == 0))
+    {
+        s_sig_refused++;
+        return -LX_ESRCH;
+    }
+    return 0;
 }
 
 static int32 lx_tkill(void *p_ctx)
@@ -13592,6 +14058,13 @@ static void lx_proc_fork_child(uint32 slot, int32 child, int32 parent)
          * 把自己洗白）。切片指向同一块只读指令池。 */
         s_proc[slot].sec_mode = s_proc[(uint32)pslot].sec_mode;
         s_proc[slot].sec_n    = s_proc[(uint32)pslot].sec_n;
+        /* T89：监听器 / WAIT_KILLABLE 与有效进程组/会话随 fork 继承。 */
+        s_proc[slot].sec_listen = s_proc[(uint32)pslot].sec_listen;
+        s_proc[slot].sec_wait_killable = s_proc[(uint32)pslot].sec_wait_killable;
+        s_proc[slot].pgid = (s_proc[(uint32)pslot].pgid != 0) ?
+                            s_proc[(uint32)pslot].pgid : parent;
+        s_proc[slot].sid  = (s_proc[(uint32)pslot].sid != 0) ?
+                            s_proc[(uint32)pslot].sid : parent;
         for(i = 0u; i < (uint32)LX_SEC_MAX_FILTER; i++)
         {
             s_proc[slot].sec_off[i] = s_proc[(uint32)pslot].sec_off[i];
@@ -14229,6 +14702,11 @@ static int32 lx_ioctl(void *p_ctx)
     case LX_UFFDIO_CONTINUE:
     case LX_UFFDIO_POISON:
     default:
+        /* T89：seccomp USER_NOTIF 监听器 fd 的 ioctl 先分派。 */
+        if((idx >= 0) && (s_fd[idx].kind == (uint8)LX_FD_SECNOTIF))
+        {
+            return lx_sn_ioctl(p_ctx, idx, cmd, arg);
+        }
         /* T76：userfaultfd fd 上的未知 cmd 也交给 helper（API 前先回
          * -EINVAL，API 后 helper 自己回 -ENOTTY）；非 uffd fd 在 helper
          * 开头同样回 -ENOTTY，行为与原 default 一致。 */
@@ -14454,6 +14932,7 @@ static int32 lx_read_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
     case LX_FD_BPF_MAP:
     case LX_FD_BPF_PROG:
     case LX_FD_SECMEM:
+    case LX_FD_SECNOTIF:
         return -LX_EINVAL;
     default:
         break;
@@ -14670,6 +15149,7 @@ static int32 lx_write_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
     case LX_FD_BPF_PROG:
     case LX_FD_SECMEM:
     case LX_FD_PERF:
+    case LX_FD_SECNOTIF:
         return -LX_EINVAL;
     default:
         break;
@@ -19764,21 +20244,99 @@ static int32 lx_prctl(void *p_ctx)
  *   - setsid 把自己放进新会话（pgid = 自己），返回自己的号。
  * 不这么做的话，daemon 化的程序第一步就死在 setsid 上；这么做至少让「一个
  * 任务就是一组一会话」这件事前后自洽。 */
+/* T89：把目标进程槽的 pgid/sid 写成 v（目标没有槽时只对当前任务写）。 */
+static void lx_proc_store_pgid(int32 pid, int32 v)
+{
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    int32 slot = lx_proc_find(pid);
+
+    if(slot >= 0)
+    {
+        s_proc[(uint32)slot].pgid = v;
+        return;
+    }
+#endif
+    if(pid == (int32)arkrtos_current_task_id)
+    {
+        lx_proc_curp()->pgid = v;
+    }
+}
+
+static void lx_proc_store_sid(int32 pid, int32 v)
+{
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    int32 slot = lx_proc_find(pid);
+
+    if(slot >= 0)
+    {
+        s_proc[(uint32)slot].sid = v;
+        return;
+    }
+#endif
+    if(pid == (int32)arkrtos_current_task_id)
+    {
+        lx_proc_curp()->sid = v;
+    }
+}
+
 static int32 lx_setpgid(void *p_ctx)
 {
     int32 pid  = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
     int32 pgid = (int32)ARKRTOS_SVC_ARG(p_ctx, 1u);
     int32 self = (int32)arkrtos_current_task_id;
 
-    if((pid != 0) && (pid != self))
+    if(pid == 0)
     {
-        return -LX_EPERM;           /* 没有权限模型：不去改别人 */
+        pid = self;
     }
-    if((pgid != 0) && (pgid != self))
+    if(lx_pid_is_living(pid) == 0)
     {
-        return -LX_EPERM;           /* 只能自成一组的组长 */
+        return -LX_ESRCH;
     }
-    lx_proc_curp()->pgid = 0;       /* 0 = 自己 */
+    if(pgid < 0)
+    {
+        return -LX_EINVAL;
+    }
+    if(pgid == 0)
+    {
+        pgid = pid;
+    }
+    if(pid != self)
+    {
+        int32 own = 0;
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+        uint32 i;
+
+        for(i = 0u; i < (uint32)LX_MAX_CHILD; i++)
+        {
+            if((s_child[i].used != 0u) && (s_child[i].parent == self) &&
+               (s_child[i].pid == pid))
+            {
+                own = 1;
+                break;
+            }
+        }
+        if(own == 0)
+        {
+            int32 slot = lx_proc_find(pid);
+
+            if((slot >= 0) && (s_proc[(uint32)slot].ppid == self))
+            {
+                own = 1;
+            }
+        }
+#endif
+        if((own == 0) ||
+           (lx_proc_eff_sid(pid) != lx_proc_eff_sid(self)))
+        {
+            return -LX_EPERM;
+        }
+    }
+    if((pgid != pid) && (lx_pgrp_exists(pgid) == 0))
+    {
+        return -LX_EPERM;
+    }
+    lx_proc_store_pgid(pid, (pgid == pid) ? 0 : pgid);
     return 0;
 }
 
@@ -19786,27 +20344,42 @@ static int32 lx_getpgid(void *p_ctx)
 {
     int32 pid  = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
     int32 self = (int32)arkrtos_current_task_id;
-    int32 pg;
 
-    if((pid != 0) && (pid != self))
+    if(pid == 0)
+    {
+        pid = self;
+    }
+    if(lx_pid_is_living(pid) == 0)
     {
         return -LX_ESRCH;
     }
-    pg = lx_proc_curp()->pgid;
-    return (pg == 0) ? self : pg;
+    return lx_proc_eff_pgid(pid);
 }
 
 static int32 lx_getsid(void *p_ctx)
 {
-    /* 会话号在这个模型里与组号同源（一个任务 = 一组 = 一会话）。 */
-    return lx_getpgid(p_ctx);
+    int32 pid  = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
+    int32 self = (int32)arkrtos_current_task_id;
+
+    if(pid == 0)
+    {
+        pid = self;
+    }
+    if(lx_pid_is_living(pid) == 0)
+    {
+        return -LX_ESRCH;
+    }
+    return lx_proc_eff_sid(pid);
 }
 
 static int32 lx_setsid(void *p_ctx)
 {
+    int32 self = (int32)arkrtos_current_task_id;
+
     (void)p_ctx;
-    lx_proc_curp()->pgid = 0;       /* 新会话：自己当组长 */
-    return (int32)arkrtos_current_task_id;
+    lx_proc_store_pgid(self, 0);    /* 新会话：自己当组长（0 = 自己） */
+    lx_proc_store_sid(self, 0);
+    return self;
 }
 /* getresuid(148) / getresgid(150)：本内核只有 0 号身份，三个出参都写 0。
  * Linux 允许任一指针为 NULL（只问其中几个），非 NULL 的写 0；坏指针 -EFAULT。 */
@@ -24312,7 +24885,7 @@ static int32 lx_wait4(void *p_ctx)
  * 与 wait4 共用同一张子进程记账 s_child[] 和同一条「置 WAIT + 重放」阻塞
  * 通路（本内核在 SVC 里不能真正睡下），差别只在**出参形态**与**语义**：
  *   1) 成功返回 0（不是 pid），结果写进 128 字节的 siginfo_t；
- *   2) idtype 只认 P_ALL(0) 与 P_PID(1)；P_PGID / P_PIDFD 一律 -EINVAL
+ *   2) idtype 认 P_ALL(0) / P_PID(1) / P_PGID(2，T89) / P_PIDFD(3)；其余 -EINVAL
  *      （本内核没有进程组与 pidfd 这套对象，不拿「差不多」放过去）；
  *   3) options 只认 WEXITED / WNOHANG / WNOWAIT；WUNTRACED/WCONTINUED/
  *      WSTOPPED 一旦出现就 -EINVAL —— 本内核没有作业控制，假装能等「停止/
@@ -24333,6 +24906,8 @@ static int32 lx_waitid(void *p_ctx)
     uint32 options  = (uint32)ARKRTOS_SVC_ARG(p_ctx, 3u);
     int32  me       = (int32)arkrtos_current_task_id;
     uint32 want_pid = 0u;
+    uint32 want_pgid = 0u;
+    uint8  match_pgid = 0u;
 
     if((options & ~(uint32)(LX_WNOHANG | LX_WEXITED | LX_WSTOPPED |
                             LX_WCONTINUED | LX_WNOWAIT)) != 0u)
@@ -24358,6 +24933,16 @@ static int32 lx_waitid(void *p_ctx)
         }
         want_pid = (uint32)id;
     }
+    else if(idtype == (int32)LX_P_PGID)
+    {
+        /* T89：id<0 -EINVAL；id==0 取自身有效 pgid；id>0 取该组号。 */
+        if(id < 0)
+        {
+            return -LX_EINVAL;
+        }
+        want_pgid = (id == 0) ? (uint32)lx_proc_eff_pgid(me) : (uint32)id;
+        match_pgid = 1u;
+    }
     else if(idtype == (int32)LX_P_PIDFD)
     {
         int32 oi27;
@@ -24379,7 +24964,7 @@ static int32 lx_waitid(void *p_ctx)
     }
     else
     {
-        return -LX_EINVAL;          /* P_PGID 未实现 */
+        return -LX_EINVAL;
     }
 
     if(me <= 0)
@@ -24421,6 +25006,11 @@ static int32 lx_waitid(void *p_ctx)
                 continue;           /* 别人的儿子：不认 */
             }
             if((want_pid != 0u) && ((uint32)s_child[i].pid != want_pid))
+            {
+                continue;
+            }
+            if((match_pgid != 0u) &&
+               ((uint32)lx_proc_eff_pgid(s_child[i].pid) != want_pgid))
             {
                 continue;
             }
@@ -24586,7 +25176,8 @@ static int32 lx_waitid(void *p_ctx)
  * 但不等待/不阻塞：返回 1（命中退出子，slot/pid/killed/status 由出参
  * 带出；不回收槽，由调用方按 WNOWAIT 决定）、2（没有任何可等子）、
  * -LX_EIO（退出码未上报，非 WNOWAIT 已清槽）、0（有活子但无事件）。 */
-static int32 lx_uring_waitid_probe(int32 me, uint32 want_pid, uint32 options,
+static int32 lx_uring_waitid_probe(int32 me, uint32 want_pid, uint32 want_pgid,
+                                   uint32 options,
                                    int32 *p_slot, int32 *p_pid,
                                    int32 *p_killed, uint32 *p_status)
 {
@@ -24608,6 +25199,11 @@ static int32 lx_uring_waitid_probe(int32 me, uint32 want_pid, uint32 options,
             continue;
         }
         if((want_pid != 0u) && ((uint32)s_child[i].pid != want_pid))
+        {
+            continue;
+        }
+        if((want_pgid != 0u) &&
+           ((uint32)lx_proc_eff_pgid(s_child[i].pid) != want_pgid))
         {
             continue;
         }
@@ -26607,6 +27203,8 @@ static uint8 lx_sel_rd_ready(int32 fd)
     case LX_FD_PIDFD:
         /* T27：目标退出即持续就绪（可读，POLLIN）；活着时永不就绪。 */
         return lx_pidfd_gone((int32)s_fd[idx].pipe) ? 1u : 0u;
+    case LX_FD_SECNOTIF:
+        return (lx_sn_has_pending_idx(s_fd[idx].pipe) != 0) ? 1u : 0u;
     default:
         break;
     }
@@ -26696,6 +27294,7 @@ static uint8 lx_sel_wr_ready(int32 fd)
     case LX_FD_FANOTIFY:
     case LX_FD_USERFAULTFD:
     case LX_FD_PIDFD:
+    case LX_FD_SECNOTIF:
         return 0u;          /* 只读对象不可写 */
     default:
         break;
@@ -35535,6 +36134,7 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
         int32  idtype = (int32)len;
         unsigned long infop = (unsigned long)off;
         uint32 want_pid = 0u;
+        uint32 want_pgid = 0u;
 
         if((addr != 0ull) || (f28 != 0u) || (addr3 != 0ull) ||
            (ioprio != 0u) || (pers != 0u))
@@ -35568,7 +36168,13 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
         }
         else if(idtype == (int32)LX_URING_P_PGID)
         {
-            return -LX_ECHILD;      /* P_PGID 未实现 */
+            /* T89：id<0 -EINVAL；id==0 取自身有效 pgid；id>0 取该组号。 */
+            if(id < 0)
+            {
+                return -LX_EINVAL;
+            }
+            want_pgid = (id == 0) ? (uint32)lx_proc_eff_pgid((int32)arkrtos_current_task_id)
+                                  : (uint32)id;
         }
         else if(idtype == (int32)LX_URING_P_PIDFD)
         {
@@ -35605,7 +36211,7 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
             {
                 return -LX_ECHILD;
             }
-            ps = lx_uring_waitid_probe(me, want_pid, options,
+            ps = lx_uring_waitid_probe(me, want_pid, want_pgid, options,
                                        &slot, &pid, &killed, &status);
             if(ps == 1)
             {
@@ -35662,7 +36268,8 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
             s_uring[oi].wid[wslot].used = 1u;
             s_uring[oi].wid[wslot].idtype = (uint8)idtype;
             s_uring[oi].wid[wslot].options = options;
-            s_uring[oi].wid[wslot].pid = (int32)want_pid;
+            s_uring[oi].wid[wslot].pid = (int32)((idtype == (int32)LX_URING_P_PGID)
+                                                  ? want_pgid : want_pid);
             s_uring[oi].wid[wslot].infop = infop;
             s_uring[oi].wid[wslot].submitter = me;
             s_uring[oi].wid[wslot].user_data = lx_uring_le64(sqe + 32u);
@@ -35671,6 +36278,7 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
 #else
         (void)infop;          /* 非 FORK 档不到探测与分配，显式消除告警 */
         (void)want_pid;
+        (void)want_pgid;
         return -LX_ECHILD;
 #endif
     }
@@ -36137,7 +36745,10 @@ static uint32 lx_uring_wid_scan(int32 oi, uint32 cq_head, uint32 cq_tail)
         {
             continue;
         }
-        ps = lx_uring_waitid_probe(w->submitter, (uint32)w->pid, w->options,
+        ps = lx_uring_waitid_probe(w->submitter,
+                                   (w->idtype == (uint8)LX_URING_P_PGID) ? 0u : (uint32)w->pid,
+                                   (w->idtype == (uint8)LX_URING_P_PGID) ? (uint32)w->pid : 0u,
+                                   w->options,
                                    &slot, &pid, &killed, &status);
         if(ps == 1)
         {
@@ -43921,6 +44532,7 @@ static int32 lx_aio_precheck(const uint8 *iocb, uint16 op, int32 idx)
         case LX_FD_BPF_PROG:
         case LX_FD_PERF:
         case LX_FD_LANDLOCK:
+        case LX_FD_SECNOTIF:
             return -LX_EINVAL;  /* 无 read_iter / write_iter，提交期就回错 */
         case LX_FD_TIMERFD:
         case LX_FD_SIGNALFD:
@@ -49249,9 +49861,15 @@ static int32 lx_seccomp(void *p_ctx)
         {
             return -LX_EINVAL;
         }
-        if((flags & (LX_SECCOMP_FLAG_NEW_LISTENER | LX_SECCOMP_FLAG_WAIT_KILLABLE)) != 0u)
+        if(((flags & LX_SECCOMP_FLAG_NEW_LISTENER) != 0u) &&
+           ((flags & LX_SECCOMP_FLAG_TSYNC) != 0u))
         {
-            return -LX_EINVAL;      /* 没有 USER_NOTIF 监听器这条路 */
+            return -LX_EINVAL;      /* NEW_LISTENER 与 TSYNC 互斥 */
+        }
+        if(((flags & LX_SECCOMP_FLAG_WAIT_KILLABLE) != 0u) &&
+           ((flags & LX_SECCOMP_FLAG_NEW_LISTENER) == 0u))
+        {
+            return -LX_EINVAL;      /* WAIT_KILLABLE 只跟 NEW_LISTENER 一起用 */
         }
         if((flags & (LX_SECCOMP_FLAG_LOG | LX_SECCOMP_FLAG_SPEC_ALLOW)) != 0u)
         {
@@ -49302,6 +49920,53 @@ static int32 lx_seccomp(void *p_ctx)
         if(lx_sec_verify(&s_sec_pool[off], flen) != 0)
         {
             return -LX_EINVAL;
+        }
+        if((flags & LX_SECCOMP_FLAG_NEW_LISTENER) != 0u)
+        {
+            int32  sn_oi;
+            int32  nfd;
+            uint32 z;
+
+            if(pr->sec_listen >= 0)
+            {
+                return -LX_EBUSY;   /* 本进程已有监听器 */
+            }
+            for(sn_oi = 0; sn_oi < (int32)LX_SN_MAX; sn_oi++)
+            {
+                if(s_sn[sn_oi].used == 0u)
+                {
+                    break;
+                }
+            }
+            if(sn_oi >= (int32)LX_SN_MAX)
+            {
+                return -LX_ENFILE;  /* 监听器槽满 */
+            }
+            for(z = 0u; z < (uint32)sizeof(s_sn[sn_oi]); z++)
+            {
+                ((uint8 *)&s_sn[sn_oi])[z] = 0u;
+            }
+            s_sn[sn_oi].used = 1u;
+            s_sn[sn_oi].refs = 1u;
+            s_sn[sn_oi].flags = 1u;
+            nfd = lx_fd_install((uint8)LX_FD_SECNOTIF, (uint8)sn_oi, 0u);
+            if(nfd < 0)
+            {
+                for(z = 0u; z < (uint32)sizeof(s_sn[sn_oi]); z++)
+                {
+                    ((uint8 *)&s_sn[sn_oi])[z] = 0u;
+                }
+                return nfd;
+            }
+            pr->sec_off[pr->sec_n] = off;
+            pr->sec_len[pr->sec_n] = (uint16)flen;
+            pr->sec_n++;
+            pr->sec_mode = LX_SEC_MODE_FILTER;
+            s_sec_pool_used += flen;
+            pr->sec_listen = (int8)sn_oi;
+            pr->sec_wait_killable =
+                ((flags & LX_SECCOMP_FLAG_WAIT_KILLABLE) != 0u) ? 1u : 0u;
+            return nfd;
         }
         pr->sec_off[pr->sec_n] = off;
         pr->sec_len[pr->sec_n] = (uint16)flen;
@@ -49492,9 +50157,102 @@ static uint32 lx_sec_guard(void *p_svc_ctx, uint32 num)
         return 1u;
 
     case LX_SECCOMP_RET_USER_NOTIF:
-        /* T88：没有监听器（本内核没有 seccomp notify 对象）：Linux 回 -ENOSYS。 */
-        lx_ret(p_svc_ctx, -LX_ENOSYS);
+    {
+        /* T89：有监听器就按通知状态机走（口径见 T89 文档 §1.1）；没有监听器
+         * 仍照 T88 回 -ENOSYS。 */
+        int32   me = (int32)arkrtos_current_task_id;
+        int32   oi = (int32)pr->sec_listen;
+        int32   k;
+        lx_sn_t *sn;
+
+        if((oi < 0) || (oi >= (int32)LX_SN_MAX) || (s_sn[oi].used == 0u))
+        {
+            lx_ret(p_svc_ctx, -LX_ENOSYS);
+            return 1u;
+        }
+        sn = &s_sn[oi];
+        for(k = 0; k < (int32)LX_SN_NOTIF_MAX; k++)
+        {
+            if((sn->notif[k].used != 0u) && (sn->notif[k].pid == me))
+            {
+                break;
+            }
+        }
+        if(k < (int32)LX_SN_NOTIF_MAX)
+        {
+            if(sn->notif[k].state == 2u)
+            {
+                uint8 cont = sn->notif[k].cont;
+                int32 err  = sn->notif[k].error;
+                int32 val  = sn->notif[k].val;
+
+                sn->notif[k].used  = 0u;
+                sn->notif[k].state = 0u;
+                sn->notif[k].cont  = 0u;
+                sn->notif[k].pid   = 0;
+                sn->notif[k].error = 0;
+                sn->notif[k].val   = 0;
+                sn->notif[k].id    = 0ull;
+                if(cont != 0u)
+                {
+                    return 0u;          /* CONTINUE：放行真 syscall */
+                }
+                lx_ret(p_svc_ctx, (err != 0) ? err : val);
+                return 1u;
+            }
+            if(arkrtos_port_svc_restart(p_svc_ctx) != 0)
+            {
+                sn->notif[k].used  = 0u;
+                sn->notif[k].state = 0u;
+                sn->notif[k].pid   = 0;
+                sn->notif[k].id    = 0ull;
+                lx_ret(p_svc_ctx, -LX_ENOSYS);
+                return 1u;
+            }
+            (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
+            return 1u;              /* 不写 ret：重放入口再求值 */
+        }
+        for(k = 0; k < (int32)LX_SN_NOTIF_MAX; k++)
+        {
+            if(sn->notif[k].used == 0u)
+            {
+                break;
+            }
+        }
+        if(k >= (int32)LX_SN_NOTIF_MAX)
+        {
+            lx_ret(p_svc_ctx, -LX_ENOMEM);
+            return 1u;
+        }
+        if(arkrtos_port_svc_restart(p_svc_ctx) != 0)
+        {
+            lx_ret(p_svc_ctx, -LX_ENOSYS);
+            return 1u;
+        }
+        {
+            uint32 j;
+
+            s_sn_id++;
+            if(s_sn_id == 0ull)
+            {
+                s_sn_id++;
+            }
+            sn->notif[k].used  = 1u;
+            sn->notif[k].state = 0u;
+            sn->notif[k].cont  = 0u;
+            sn->notif[k].pad0  = 0u;
+            sn->notif[k].pid   = me;
+            sn->notif[k].error = 0;
+            sn->notif[k].val   = 0;
+            sn->notif[k].id    = s_sn_id;
+            for(j = 0u; j < (uint32)LX_SEC_DATA_BYTES; j++)
+            {
+                sn->notif[k].data[j] = sd[j];
+            }
+        }
+        (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
         return 1u;
+    }
 
     case LX_SECCOMP_RET_LOG:
         /* 没有 audit：只计数，不凭空断言「记了一条日志」。 */
@@ -50421,6 +51179,10 @@ static int32 lx_bpf_prog_test_run(unsigned long uattr, const uint8 *a, uint32 si
         uint32 runs = (rep == 0u) ? 1u : rep;
         uint32 k;
         uint32 ret = 0u;
+        uint32 t0 = arkrtos_kernel_get_time();
+        uint32 t1;
+        uint32 dt;
+        unsigned long long ns;
 
         for(k = 0u; k < runs; k++)
         {
@@ -50428,7 +51190,18 @@ static int32 lx_bpf_prog_test_run(unsigned long uattr, const uint8 *a, uint32 si
                               (uint32)s_bpf_prog[pi].insn_cnt,
                               pkt, dsize);
         }
+        t1 = arkrtos_kernel_get_time();
+        dt = (t1 >= t0) ? (t1 - t0) : 0u;
+        ns = (unsigned long long)dt * 1000000ull;
+        if(ns > 0xFFFFFFFFull)
+        {
+            ns = 0xFFFFFFFFull;
+        }
         rc = lx_bpf_put_user32(uattr, 4u, ret);
+        if(rc == 0)
+        {
+            rc = lx_bpf_put_user32(uattr, 36u, (uint32)ns);
+        }
     }
     if(rc != 0)
     {
@@ -50439,7 +51212,7 @@ static int32 lx_bpf_prog_test_run(unsigned long uattr, const uint8 *a, uint32 si
     {
         return rc;
     }
-    return lx_bpf_put_user32(uattr, 36u, 0u);   /* duration：不做纳秒计时 */
+    return rc;
 }
 
 static int32 lx_bpf_next_id(unsigned long uattr, const uint8 *a, uint32 size,
@@ -52048,6 +52821,11 @@ uint32 arkrtos_linux_abi_sigio_pgrp_refused(void)
 {
     return s_sigio_pgrp_refused;
 }
+
+uint32 arkrtos_linux_abi_sigio_sent(void)
+{
+    return s_sigio_sent;
+}
 #endif
 #endif /* ARKRTOS_LINUX_ABI_SYSSTAT */
 
@@ -52350,6 +53128,15 @@ void arkrtos_linux_abi_reset(void)
     s_console_rw_hint = 0u;
     /* T24：seccomp 指令池：换镜像即全部作废。 */
     s_sec_pool_used = 0u;
+    /* T89：seccomp USER_NOTIF 监听器槽与通知 id 一并归零。 */
+    for(i = 0u; i < (uint32)LX_SN_MAX; i++)
+    {
+        for(k = 0u; k < (uint32)sizeof(s_sn[i]); k++)
+        {
+            ((uint8 *)&s_sn[i])[k] = 0u;
+        }
+    }
+    s_sn_id = 0ull;
 #if (ARKRTOS_USE_LINUX_FORK == 1)
     for(i = 0u; i < (uint32)LX_PROC_MAX; i++)
     {

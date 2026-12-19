@@ -2619,11 +2619,25 @@ fd becomes readable (including EOF after every writer closed)** and nothing else
   as Linux `SIGIO` (Linux does not promise one per byte either);
 * no real-time signal queueing (`sigqueue`); `SA_SIGINFO` three-argument dispatch and
   `si_band` / `si_fd` now exist (U-31, section 8.19), and `SIGIO` is still plain signal 29;
-* process groups are accepted since T88 (Linux semantics): there is no separate group
-  model here, a live task with that id counts as the group existing (`owner_type=PGRP`,
-  `F_GETOWN` returns a negative value); a missing target is `-ESRCH` and **nothing is
-  recorded as if it had worked**. `F_SETOWN(0)` clears the owner; no real cross-task
-  SIGIO delivery.")
+* process groups are accepted since T88 (Linux semantics) and since T89 there is a real
+  process-group/session record (`lx_proc_t.sid`, `lx_proc_eff_pgid`/`lx_proc_eff_sid`):
+  a negative `F_SETOWN` is checked against effective pgid existence, a missing target is
+  `-ESRCH` and **nothing is recorded as if it had worked**; `F_SETOWN(0)` clears the owner.
+  **Since T89 SIGIO fans out for `F_OWNER_PGRP` across processes**: every live process with
+  effective `pgid == owner` receives `SIGIO` and `arkrtos_linux_abi_sigio_sent()` is
+  incremented (the writable direction, real-time queueing and edge de-duplication are still
+  out); `setpgid`/`getpgid`/`getsid`/`setsid`, `kill(0)`/`kill(-pgid)` and `P_PGID` in
+  `waitid` / io_uring `WAITID` share the same rules (no uid/permission model, `kill(-1)`
+  stays `-ESRCH`, `setsid` does not distinguish a group leader, cross-process semantics only
+  in the `ARKRTOS_USE_LINUX_FORK=1` tier).
+
+**T89 seccomp listeners and `bpf duration`.** `seccomp(SECCOMP_SET_MODE_FILTER)` with
+`SECCOMP_FILTER_FLAG_NEW_LISTENER(0x08)` returns a listener fd (`LX_FD_SECNOTIF(24)`, listener
+pool `LX_SN_MAX=2`, notification pool `LX_SN_NOTIF_MAX=4`), with ioctls
+`SECCOMP_IOCTL_NOTIF_RECV/SEND/ID_VALID/SET_FLAGS` (`NOTIF_ADDFD` honestly
+`-EOPNOTSUPP`); without a listener `RET_USER_NOTIF` still returns `-ENOSYS`.
+`bpf(BPF_PROG_TEST_RUN)` `duration` is really timed with the 1 ms monotonic clock into
+uattr offset 36 (0 below 1 ms; no faked nanosecond precision).")
 
 **Why scan the fd table instead of keeping a registry.** The truth is the fd slot itself: does
 this pipe read end carry `O_ASYNC` and an owner? A registry would need synchronisation in

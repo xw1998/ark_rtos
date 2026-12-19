@@ -2364,9 +2364,21 @@ EOF」，等价上界 `0xFFFFFFFF`；`start + len` 加出溢出也按到 EOF 收
   档（Linux 也不保证「每个字节一次」）；
 * 实时信号排队（`sigqueue`）不做；`SA_SIGINFO` 的三参派发与 `si_band` / `si_fd`
   在 U-31 已做（§8.19），`SIGIO` 仍是普通信号 29；
-* 进程组（`F_SETOWN` 传负值）**T88 起按 Linux 语义接受**：本层没有独立进程组模型，
-  同号任务活着即等价于该组存在（`owner_type=PGRP`，`F_GETOWN` 回负数）；目标不存在一律
-  `-ESRCH`，不假装登记上了。`F_SETOWN(0)` 清主人；不做跨任务真实 SIGIO 投递。
+* 进程组（`F_SETOWN` 传负值）**T88 起按 Linux 语义接受，T89 起有进程组/会话记录**
+  （`lx_proc_t.sid`、`lx_proc_eff_pgid`/`lx_proc_eff_sid`）：`F_SETOWN` 负值按有效 pgid 存在性校验，
+  目标不存在一律 `-ESRCH`，不假装登记上了；`F_SETOWN(0)` 清主人。**T89 起 SIGIO 按
+  `F_OWNER_PGRP` 跨进程扇出**：对有效 `pgid == owner` 的活进程逐个投递 `SIGIO` 并累加
+  `arkrtos_linux_abi_sigio_sent()`（仍不做可写方向、实时排队与边缘去重）；`setpgid`/`getpgid`/
+  `getsid`/`setsid`、`kill(0)`/`kill(-pgid)` 与 `waitid`/io_uring `WAITID` 的 `P_PGID` 共用同一口径
+  （无 uid/权限模型，`kill(-1)` 保持 `-ESRCH`，`setsid` 不区分是否已是组长，跨进程语义仅
+  `ARKRTOS_USE_LINUX_FORK=1` 档）。
+
+**T89 的 seccomp 监听器与 `bpf duration`。** `seccomp(SECCOMP_SET_MODE_FILTER)` 带
+`SECCOMP_FILTER_FLAG_NEW_LISTENER(0x08)` 时返回监听器 fd（`LX_FD_SECNOTIF(24)`，监听器槽
+`LX_SN_MAX=2`、通知槽 `LX_SN_NOTIF_MAX=4`），ioctl 走 `SECCOMP_IOCTL_NOTIF_RECV/SEND/ID_VALID/
+SET_FLAGS`（`NOTIF_ADDFD` 如实 `-EOPNOTSUPP`）；无监听器时 `RET_USER_NOTIF` 仍 `-ENOSYS`。
+`bpf(BPF_PROG_TEST_RUN)` 的 `duration` 用 1 ms 粒度单调时钟真实计时写 uattr offset 36
+（<1 ms 为 0，不伪造纳秒精度）。
 
 **为什么是「扫描 fd 表」而不是「注册表」。** 通知的判据是「这个管道读端现在有没有
 `O_ASYNC` 和主人」，真源就是 fd 槽本身。另建一张注册表就必须在 `close` / `dup` /
