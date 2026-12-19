@@ -60,4 +60,13 @@
 
 ## 4. 实现附记（读数后填写，不改 §2 判据数值）
 
-（待实现与门禁完成后回填。）
+### 4.1 实现与测试落地
+
+- 生产（`kernelsrc/src/arkrtos_linux_abi.c`）：新增 `LX_FD_UNIX(23)`、命名对象池 `s_unx[LX_UNX_MAX=8]` 与序号 `s_unx_seq`、`lx_unx_*` 命名 socket 创建/bind/listen/accept/connect/地址写回/解绑/关闭清理助手；STREAM/SEQPACKET connect 成功把客户端 fd 原地转 `LX_FD_SOCKPAIR(ep=0)`、accept4 生成 `LX_FD_SOCKPAIR(ep=1)`，DGRAM 在 `socket()` 时分配端点对；`lx_sp_t` 增每端点 `loc`/`peer` 地址元数据、`lx_pipe_t` 增每报文 `dg_src` 来源地址环；`lx_sp_op_local`/`lx_sockop` 分派 `LX_FD_UNIX` 与命名 SOCKPAIR 的 getsockname/getpeername/sendto/recvfrom/setsockopt/getsockopt/shutdown；`lx_unlinkat_core` 接入 `lx_unx_unbind_path` 摘名；`lx_obj_kind`/`lx_obj_inc`/`lx_obj_dec`、`lx_fd_release`、dup、`arkrtos_linux_abi_reset` 同步。
+- 测试（`kernelsrc/tests/test_linux_abi_host.c`）：新增 `t_t84` 及子函数（`t84_a_create`/`t84_b_bind`/`t84_c_listen`/`t84_d_stream`/`t84_e_block`/`t84_f_seqpacket`/`t84_g_life`/`t84_h_dgram`/`t84_i_opts`/`t84_j_dup`/`t84_k_cap`/`t84_l_raw`），`#if (ARKRTOS_USE_LINUX_SOCKET == 1)` 守卫，`main` 在 `t_t83(&c);` 后接线 `t_t84(&c);`；§2 判据 1–12 逐条落断言，补测覆盖创建/地址错误面、阻塞 accept 与阻塞 connect 重放（pending 满 4）、pending/端点/命名槽/EMFILE 容量边界、监听生命周期与摘名、DGRAM 路由与来源地址、选项与截断、dup 共享、RAW 最小面与匿名 socketpair 拒绝面。
+- 宿主结果（0 failed、0 告警）：default **12502** / socket **20071** / 64 **19513** checks；其余五档与三门禁、13 档并集、全量 `ci_gate.py` 按用户指示留 T84–T85 全部功能完成后统一跑。
+- 订正：`unlinkat` 路径缓冲 `LX_PATH_MAX=64`，带前导 `/` 的 63 字符路径为上限、64 字符起 `-ENAMETOOLONG`；因此 `lx_unx_unbind_path` 的 `len > 107` 分支经 unlinkat 不可达（路径已被拷贝层拒绝），列入结构性不可达候选。
+
+### 4.2 结构性不可达候选（待统一覆盖率重跑核对）
+
+- `lx_unx_fd_op` switch default；`lx_unx_bind`/`lx_unx_listen` 的 SOCKPAIR `sp` 无效 `-EBADF` 防御；`lx_unx_connect` 的 EBADF/ENOTSOCK 重复防御；accept 路径 `lx_fd_bind_ofd` 的 `-ENFILE`（8 fd 上限下 OFD 池不可耗尽）；`lx_sa_out_payload` 的 `lenp` 回写 `copy_to_user` 失败分支；`lx_unx_unbind_path` 的 `len==0 || len>107` 分支。

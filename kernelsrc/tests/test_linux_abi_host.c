@@ -427,6 +427,8 @@ int main(void)
 #define T_EMFILE            (24)
 #define T_ENOTSOCK          (88)
 #define T_EMSGSIZE          (90)
+#define T_EPROTOTYPE        (91)
+#define T_EADDRINUSE        (98)
 #define T_ENOPROTOOPT       (92)
 #define T_EPROTONOSUPPORT   (93)
 #define T_ESOCKTNOSUPPORT   (94)
@@ -66429,6 +66431,1676 @@ static void __attribute__((unused)) t_t83(t_ctx *c)
     (void)c;
 }
 /* T83-END */
+/* T84-BEGIN：命名 AF_UNIX socket */
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+
+#define T84_AF_UNIX         (1UL)
+#define T84_SOCK_RAW        (3UL)
+#define T84_SOCK_SEQPACKET  (5UL)
+#define T84_MSG_PEEK        (2UL)
+#define T84_MSG_TRUNC       (0x20UL)
+#define T84_SO_PASSCRED     (16UL)
+#define T84_SA              (0xB0000u)
+#define T84_SA2             (0xB0200u)
+#define T84_SAOUT           (0xB0400u)
+#define T84_LEN             (0xB0600u)
+#define T84_BUF             (0xB0700u)
+#define T84_BUF2            (0xB0900u)
+#define T84_VAL             (0xB0B00u)
+#define T84_TS              (0xB0B40u)
+#define T84_PATH            (0xB0C00u)
+#define T84_RDFDS           (0xB0D00u)
+#define T84_WRFDS           (0xB0D40u)
+#define T84_BAD             (u_ptr((uint32)U_SIZE + 0x100u))
+
+static void __attribute__((unused)) t84_reset(t_ctx *c)
+{
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    g_vfs_rc = 0;
+    g_net_reply = 0;
+    g_from_budget = -1;
+    g_to_budget = -1;
+}
+
+static int32 __attribute__((unused)) t84_ret(t_ctx *c, const char *what)
+{
+    ck(c->ret_written != 0, what);
+    if(c->ret_written == 0)
+    {
+        return -9999;
+    }
+    return (int32)c->ret;
+}
+
+static int32 __attribute__((unused)) t84_sock(t_ctx *c, unsigned long type,
+                                              unsigned long proto,
+                                              const char *what)
+{
+    (void)call(c, T_NR_SOCKET, T84_AF_UNIX, type, proto, 0UL);
+    ck(c->ret_written != 0 && (int32)c->ret >= 3, what);
+    return c->ret_written ? (int32)c->ret : -9999;
+}
+
+static int32 __attribute__((unused)) t84_bind(t_ctx *c, int32 fd,
+                                              unsigned long ua, unsigned long alen,
+                                              const char *what)
+{
+    (void)call(c, T_NR_BIND, (unsigned long)fd, ua, alen, 0UL);
+    return t84_ret(c, what);
+}
+
+static int32 __attribute__((unused)) t84_listen(t_ctx *c, int32 fd,
+                                                unsigned long backlog,
+                                                const char *what)
+{
+    (void)call(c, T_NR_LISTEN, (unsigned long)fd, backlog, 0UL, 0UL);
+    return t84_ret(c, what);
+}
+
+static int32 __attribute__((unused)) t84_connect(t_ctx *c, int32 fd,
+                                                 unsigned long ua, unsigned long alen,
+                                                 const char *what)
+{
+    (void)call(c, T_NR_CONNECT, (unsigned long)fd, ua, alen, 0UL);
+    return t84_ret(c, what);
+}
+
+static int32 __attribute__((unused)) t84_accept(t_ctx *c, int32 fd, const char *what)
+{
+    (void)call(c, T_NR_ACCEPT, (unsigned long)fd, 0UL, 0UL, 0UL);
+    return t84_ret(c, what);
+}
+
+static int32 __attribute__((unused)) t84_close(t_ctx *c, int32 fd, const char *what)
+{
+    (void)call(c, T_NR_CLOSE, (unsigned long)fd, 0UL, 0UL, 0UL);
+    return t84_ret(c, what);
+}
+
+static int32 __attribute__((unused)) t84_read(t_ctx *c, int32 fd, uint32 off,
+                                              uint32 len, const char *what)
+{
+    (void)call(c, T_NR_READ, (unsigned long)fd, u_ptr(off), (unsigned long)len, 0UL);
+    return t84_ret(c, what);
+}
+
+static int32 __attribute__((unused)) t84_write(t_ctx *c, int32 fd, uint32 off,
+                                               uint32 len, const char *what)
+{
+    (void)call(c, T_NR_WRITE, (unsigned long)fd, u_ptr(off), (unsigned long)len, 0UL);
+    return t84_ret(c, what);
+}
+
+static int32 __attribute__((unused)) t84_sendto(t_ctx *c, int32 fd, uint32 off,
+                                                uint32 len, unsigned long flags,
+                                                unsigned long addr, unsigned long alen,
+                                                const char *what)
+{
+    (void)call6(c, T_NR_SENDTO, (unsigned long)fd, u_ptr(off),
+                (unsigned long)len, flags, addr, alen);
+    return t84_ret(c, what);
+}
+
+static int32 __attribute__((unused)) t84_recvfrom(t_ctx *c, int32 fd, uint32 off,
+                                                  uint32 len, unsigned long flags,
+                                                  unsigned long addr, unsigned long lenp,
+                                                  const char *what)
+{
+    (void)call6(c, T_NR_RECVFROM, (unsigned long)fd, u_ptr(off),
+                (unsigned long)len, flags, addr, lenp);
+    return t84_ret(c, what);
+}
+
+static int32 __attribute__((unused)) t84_name(t_ctx *c, uint32 nr, int32 fd,
+                                              uint32 out, uint32 cap,
+                                              const char *what)
+{
+    memset(&g_user[out], 0xEE, 160u);
+    u_put32(T84_LEN, cap);
+    (void)call(c, nr, (unsigned long)fd, u_ptr(out), u_ptr(T84_LEN), 0UL);
+    return t84_ret(c, what);
+}
+
+static int32 __attribute__((unused)) t84_accept_out(t_ctx *c, uint32 nr, int32 fd,
+                                                    uint32 out, uint32 cap,
+                                                    unsigned long flags,
+                                                    const char *what)
+{
+    memset(&g_user[out], 0xEE, 160u);
+    u_put32(T84_LEN, cap);
+    if(nr == T_NR_ACCEPT4)
+    {
+        (void)call(c, nr, (unsigned long)fd, u_ptr(out), u_ptr(T84_LEN), flags);
+    }
+    else
+    {
+        (void)call(c, nr, (unsigned long)fd, u_ptr(out), u_ptr(T84_LEN), 0UL);
+    }
+    return t84_ret(c, what);
+}
+
+static int32 __attribute__((unused)) t84_recvfrom_out(t_ctx *c, int32 fd,
+                                                      uint32 off, uint32 len,
+                                                      unsigned long flags,
+                                                      uint32 cap,
+                                                      const char *what)
+{
+    memset(&g_user[T84_SAOUT], 0xEE, 160u);
+    u_put32(T84_LEN, cap);
+    (void)call6(c, T_NR_RECVFROM, (unsigned long)fd, u_ptr(off),
+                (unsigned long)len, flags, u_ptr(T84_SAOUT), u_ptr(T84_LEN));
+    return t84_ret(c, what);
+}
+
+static int32 __attribute__((unused)) t84_unlink(t_ctx *c, const char *path,
+                                                unsigned long flags,
+                                                const char *what)
+{
+    u_put_str(T84_PATH, path);
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T84_PATH),
+               flags, 0UL);
+    return t84_ret(c, what);
+}
+
+static uint32 __attribute__((unused)) t84_sa_path(uint32 off, const char *path)
+{
+    uint32 n = (uint32)strlen(path);
+    uint32 i;
+
+    g_user[off + 0u] = 1u;
+    g_user[off + 1u] = 0u;
+    for(i = 0u; i < n; i++)
+    {
+        g_user[off + 2u + i] = (uint8)path[i];
+    }
+    g_user[off + 2u + n] = 0u;
+    return 2u + n + 1u;
+}
+
+static uint32 __attribute__((unused)) t84_sa_abs(uint32 off, const char *name)
+{
+    uint32 n = (uint32)strlen(name);
+    uint32 i;
+
+    g_user[off + 0u] = 1u;
+    g_user[off + 1u] = 0u;
+    g_user[off + 2u] = 0u;
+    for(i = 0u; i < n; i++)
+    {
+        g_user[off + 3u + i] = (uint8)name[i];
+    }
+    return 3u + n;
+}
+
+static uint32 __attribute__((unused)) t84_sa_long(uint32 off, uint32 n,
+                                                  uint32 tail_nul)
+{
+    uint32 i;
+
+    g_user[off + 0u] = 1u;
+    g_user[off + 1u] = 0u;
+    for(i = 0u; i < n; i++)
+    {
+        g_user[off + 2u + i] = (uint8)('a' + (i % 26u));
+    }
+    if(tail_nul != 0u)
+    {
+        g_user[off + 2u + n] = 0u;
+    }
+    return 2u + n + tail_nul;
+}
+
+static uint32 __attribute__((unused)) t84_sa_auto(uint32 off)
+{
+    g_user[off + 0u] = 1u;
+    g_user[off + 1u] = 0u;
+    return 2u;
+}
+
+static void __attribute__((unused)) t84_is_str(uint32 off, const char *s,
+                                               uint32 n, const char *what)
+{
+    ck(memcmp(&g_user[off], s, (size_t)n) == 0, what);
+}
+
+static void __attribute__((unused)) t84_is_path(uint32 off, const char *path,
+                                                const char *what)
+{
+    uint32 n = (uint32)strlen(path);
+
+    ck((g_user[off + 0u] == 1u) && (g_user[off + 1u] == 0u) &&
+       (memcmp(&g_user[off + 2u], path, (size_t)n) == 0) &&
+       (g_user[off + 2u + n] == 0u), what);
+}
+
+static void __attribute__((unused)) t84_is_abs(uint32 off, const char *name,
+                                               const char *what)
+{
+    uint32 n = (uint32)strlen(name);
+
+    ck((g_user[off + 0u] == 1u) && (g_user[off + 1u] == 0u) &&
+       (g_user[off + 2u] == 0u) &&
+       (memcmp(&g_user[off + 3u], name, (size_t)n) == 0), what);
+}
+
+static void __attribute__((unused)) t84_is_long(uint32 off, uint32 n,
+                                                const char *what)
+{
+    uint32 i;
+    uint8 ok = 1u;
+
+    if((g_user[off + 0u] != 1u) || (g_user[off + 1u] != 0u))
+    {
+        ok = 0u;
+    }
+    for(i = 0u; (i < n) && (ok != 0u); i++)
+    {
+        if(g_user[off + 2u + i] != (uint8)('a' + (i % 26u)))
+        {
+            ok = 0u;
+        }
+    }
+    ck(ok != 0u, what);
+}
+
+static void __attribute__((unused)) t84_is_auto(uint32 off, uint32 seq,
+                                                const char *what)
+{
+    ck((g_user[off + 0u] == 1u) && (g_user[off + 1u] == 0u) &&
+       (g_user[off + 2u] == 0u) &&
+       (g_user[off + 3u] == (uint8)(seq & 0xFFu)) &&
+       (g_user[off + 4u] == (uint8)((seq >> 8) & 0xFFu)) &&
+       (g_user[off + 5u] == (uint8)((seq >> 16) & 0xFFu)) &&
+       (g_user[off + 6u] == (uint8)((seq >> 24) & 0xFFu)) &&
+       (g_user[off + 7u] == 0x54u), what);
+}
+
+static void __attribute__((unused)) t84_len(uint32 want, const char *what)
+{
+    ck_u((unsigned long)u_get32(T84_LEN), (unsigned long)want, what);
+}
+
+static void __attribute__((unused)) t84_put(uint32 off, const char *s, uint32 n)
+{
+    memcpy(&g_user[off], s, (size_t)n);
+}
+
+/* ---- A：创建与属性 ---- */
+static void __attribute__((unused)) t84_a_create(t_ctx *c)
+{
+    int32 fd;
+
+    t84_reset(c);
+    fd = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: socket STREAM -> fd");
+    ck(fd == 3, "T84: socket STREAM 是 fd3");
+    fd = t84_sock(c, T_SOCK_DGRAM, 0UL, "T84: socket DGRAM -> fd");
+    ck(fd == 4, "T84: socket DGRAM 是 fd4");
+    fd = t84_sock(c, T84_SOCK_SEQPACKET, 0UL, "T84: socket SEQPACKET -> fd");
+    ck(fd == 5, "T84: socket SEQPACKET 是 fd5");
+    fd = t84_sock(c, T84_SOCK_RAW, 0UL, "T84: socket RAW -> fd");
+    ck(fd == 6, "T84: socket RAW 是 fd6");
+    fd = t84_sock(c, T_SOCK_STREAM, 1UL, "T84: socket STREAM proto=1 -> fd");
+    ck(fd == 7, "T84: socket STREAM proto=1 是 fd7");
+
+    (void)call(c, T_NR_SOCKET, T84_AF_UNIX, 4UL, 0UL, 0UL);
+    ck_ret(c, -T_ESOCKTNOSUPPORT, "T84: socket type=4 -> -ESOCKTNOSUPPORT");
+    (void)call(c, T_NR_SOCKET, T84_AF_UNIX, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESOCKTNOSUPPORT, "T84: socket type=0 -> -ESOCKTNOSUPPORT");
+    (void)call(c, T_NR_SOCKET, T84_AF_UNIX, 15UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T84: socket type=15 -> -EINVAL");
+    (void)call(c, T_NR_SOCKET, T84_AF_UNIX, T_SOCK_STREAM, 6UL, 0UL);
+    ck_ret(c, -T_EPROTONOSUPPORT, "T84: socket proto=6 -> -EPROTONOSUPPORT");
+
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, (int32)T_O_RDWR, "T84: STREAM fd3 F_GETFL=O_RDWR");
+    (void)fcntl_call(c, 3UL, T_F_GETFD, 0UL);
+    ck_ret(c, 0, "T84: STREAM fd3 F_GETFD=0");
+
+    fd = t84_sock(c, T_SOCK_STREAM | T_SOCK_NONBLOCK | T_SOCK_CLOEXEC, 0UL,
+                  "T84: socket STREAM|NONBLOCK|CLOEXEC -> fd");
+    ck(fd == 8, "T84: 带标志的 socket 是 fd8");
+    (void)fcntl_call(c, 8UL, T_F_GETFL, 0UL);
+    ck_ret(c, (int32)(T_O_RDWR | T_O_NONBLOCK),
+           "T84: fd8 F_GETFL=O_RDWR|O_NONBLOCK");
+    (void)fcntl_call(c, 8UL, T_F_GETFD, 0UL);
+    ck_ret(c, (int32)T_FD_CLOEXEC, "T84: fd8 F_GETFD=CLOEXEC");
+
+    fd = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: socket 第 7 个 -> fd");
+    ck(fd == 9, "T84: socket 第 7 个是 fd9");
+    fd = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: socket 第 8 个 -> fd");
+    ck(fd == 10, "T84: socket 第 8 个是 fd10");
+    (void)call(c, T_NR_SOCKET, T84_AF_UNIX, T_SOCK_STREAM, 0UL, 0UL);
+    ck_ret(c, -T_EMFILE, "T84: 第 9 个 socket -> -EMFILE");
+}
+
+/* ---- B：bind 地址解析与重名 ---- */
+static void __attribute__((unused)) t84_b_bind(t_ctx *c)
+{
+    int32 s1;
+    int32 s2;
+    int32 s3;
+    int32 s4;
+    int32 s5;
+    int32 s6;
+
+    t84_reset(c);
+    s1 = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: bind 用例 s1");
+    s2 = t84_sock(c, T_SOCK_DGRAM, 0UL, "T84: bind 用例 s2");
+    s3 = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: bind 用例 s3");
+    s4 = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: bind 用例 s4");
+    s5 = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: bind 用例 s5");
+
+    (void)call(c, T_NR_BIND, (unsigned long)s1, 0UL, 6UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T84: bind NULL 地址 -> -EFAULT");
+    (void)call(c, T_NR_BIND, (unsigned long)s1, u_ptr(T84_SA), 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T84: bind alen=0 -> -EINVAL");
+    (void)call(c, T_NR_BIND, (unsigned long)s1, u_ptr(T84_SA), 1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T84: bind alen=1 -> -EINVAL");
+
+    g_user[T84_SA + 0u] = 2u;
+    g_user[T84_SA + 1u] = 0u;
+    (void)call(c, T_NR_BIND, (unsigned long)s1, u_ptr(T84_SA), 2UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T84: bind 非 AF_UNIX -> -EINVAL");
+
+    g_user[T84_SA + 0u] = 1u;
+    g_user[T84_SA + 1u] = 0u;
+    g_user[T84_SA + 2u] = 0u;
+    g_user[T84_SA + 3u] = 0u;
+    (void)call(c, T_NR_BIND, (unsigned long)s1, u_ptr(T84_SA), 4UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T84: bind 全零抽象名 -> -EINVAL");
+
+    (void)t84_sa_path(T84_SA, "/b1");
+    (void)call(c, T_NR_BIND, (unsigned long)s1, u_ptr(T84_SA), 111UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T84: bind alen=111 -> -EINVAL");
+    (void)call(c, T_NR_BIND, (unsigned long)s1, T84_BAD, 6UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T84: bind 坏地址 -> -EFAULT");
+
+    (void)t84_sa_path(T84_SA, "/b1");
+    (void)t84_bind(c, s1, u_ptr(T84_SA), 6UL, "T84: bind /b1 -> 0");
+    (void)t84_name(c, T_NR_GETSOCKNAME, s1, T84_SAOUT, 100u,
+                   "T84: getsockname /b1 -> 0");
+    t84_len(6u, "T84: getsockname /b1 总长 6");
+    t84_is_path(T84_SAOUT, "/b1", "T84: getsockname /b1 内容");
+    ck(g_user[T84_SAOUT + 6u] == 0xEEu, "T84: getsockname 不越写 cap 之外");
+
+    (void)t84_sa_path(T84_SA, "/b2");
+    (void)t84_bind(c, s1, u_ptr(T84_SA), 6UL, "T84: 已绑定再 bind -> -EINVAL");
+    ck_ret(c, -T_EINVAL, "T84: 已绑定再 bind 是 -EINVAL");
+
+    (void)t84_sa_path(T84_SA, "/b1");
+    (void)t84_bind(c, s2, u_ptr(T84_SA), 6UL, "T84: DGRAM 绑重名 -> -EADDRINUSE");
+    ck_ret(c, -T_EADDRINUSE, "T84: 重名 bind 是 -EADDRINUSE");
+    (void)t84_sa_path(T84_SA, "/b2");
+    (void)t84_bind(c, s2, u_ptr(T84_SA), 6UL, "T84: DGRAM 绑 /b2 -> 0");
+
+    (void)t84_sa_abs(T84_SA, "ab");
+    (void)t84_bind(c, s3, u_ptr(T84_SA), 5UL, "T84: bind 抽象 ab -> 0");
+    (void)t84_name(c, T_NR_GETSOCKNAME, s3, T84_SAOUT, 100u,
+                   "T84: getsockname 抽象 ab -> 0");
+    t84_len(5u, "T84: 抽象 getsockname 总长 5");
+    t84_is_abs(T84_SAOUT, "ab", "T84: 抽象 getsockname 内容");
+    ck(g_user[T84_SAOUT + 5u] == 0xEEu, "T84: 抽象 getsockname 不越写");
+
+    (void)t84_sa_abs(T84_SA, "ab");
+    (void)t84_bind(c, s4, u_ptr(T84_SA), 5UL, "T84: 抽象重名 -> -EADDRINUSE");
+    ck_ret(c, -T_EADDRINUSE, "T84: 抽象重名是 -EADDRINUSE");
+
+    (void)t84_sa_long(T84_SA2, 107u, 1u);
+    (void)t84_bind(c, s4, u_ptr(T84_SA2), 110UL, "T84: bind 107 字节路径 -> 0");
+    (void)t84_name(c, T_NR_GETSOCKNAME, s4, T84_SAOUT, 200u,
+                   "T84: getsockname 107 字节路径 -> 0");
+    t84_len(110u, "T84: 107 字节路径 getsockname 总长 110");
+    t84_is_long(T84_SAOUT, 107u, "T84: 107 字节路径内容");
+    ck(g_user[T84_SAOUT + 2u + 107u] == 0u, "T84: 107 字节路径尾 NUL");
+    ck(g_user[T84_SAOUT + 110u] == 0xEEu, "T84: 107 字节路径不越写");
+
+    (void)t84_sa_long(T84_SA2, 108u, 0u);
+    (void)t84_bind(c, s5, u_ptr(T84_SA2), 110UL, "T84: 108 字节无 NUL -> -EINVAL");
+    ck_ret(c, -T_EINVAL, "T84: 108 字节无 NUL 路径是 -EINVAL");
+
+    (void)t84_sa_auto(T84_SA);
+    (void)t84_bind(c, s5, u_ptr(T84_SA), 2UL, "T84: 空地址 bind 自动命名 -> 0");
+    (void)t84_name(c, T_NR_GETSOCKNAME, s5, T84_SAOUT, 100u,
+                   "T84: 自动名 getsockname -> 0");
+    t84_len(8u, "T84: 自动名 getsockname 总长 8");
+    t84_is_auto(T84_SAOUT, 1u, "T84: 自动名内容");
+    ck(g_user[T84_SAOUT + 8u] == 0xEEu, "T84: 自动名 getsockname 不越写");
+
+    s6 = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: 抽象 108 字节用例 s6");
+    g_user[T84_SA + 0u] = 1u;
+    g_user[T84_SA + 1u] = 0u;
+    g_user[T84_SA + 2u] = 0u;
+    memset(&g_user[T84_SA + 3u], 'x', 107u);
+    (void)call(c, T_NR_BIND, (unsigned long)s6, u_ptr(T84_SA), 110UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T84: 抽象名 108 字节 -> -EINVAL");
+}
+
+/* ---- C：listen ---- */
+static void __attribute__((unused)) t84_c_listen(t_ctx *c)
+{
+    int32 s1;
+    int32 s2;
+    int32 s3;
+    int32 s4;
+    int32 s5;
+    int32 s6;
+
+    t84_reset(c);
+    s1 = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: listen 用例 s1");
+    s2 = t84_sock(c, T84_SOCK_SEQPACKET, 0UL, "T84: listen 用例 s2");
+    s3 = t84_sock(c, T_SOCK_DGRAM, 0UL, "T84: listen 用例 s3");
+    s4 = t84_sock(c, T84_SOCK_RAW, 0UL, "T84: listen 用例 s4");
+    s5 = t84_sock(c, T_SOCK_DGRAM, 0UL, "T84: listen 用例 s5");
+    s6 = t84_sock(c, T84_SOCK_RAW, 0UL, "T84: listen 用例 s6");
+
+    (void)t84_listen(c, s1, 4UL, "T84: 未绑定 listen -> -EINVAL");
+    ck_ret(c, -T_EINVAL, "T84: 未绑定 listen 是 -EINVAL");
+
+    (void)t84_sa_path(T84_SA, "/l1");
+    (void)t84_bind(c, s1, u_ptr(T84_SA), 6UL, "T84: s1 bind /l1 -> 0");
+    (void)t84_listen(c, s1, 4UL, "T84: listen backlog=4 -> 0");
+    (void)t84_listen(c, s1, 0UL, "T84: listen backlog=0 -> 0");
+    (void)t84_listen(c, s1, (unsigned long)-1L, "T84: listen backlog=-1 -> 0");
+
+    (void)t84_sa_path(T84_SA, "/l2");
+    (void)t84_bind(c, s2, u_ptr(T84_SA), 6UL, "T84: SEQPACKET bind /l2 -> 0");
+    (void)t84_listen(c, s2, 1UL, "T84: SEQPACKET listen -> 0");
+
+    (void)t84_sa_path(T84_SA, "/l3");
+    (void)t84_bind(c, s3, u_ptr(T84_SA), 6UL, "T84: DGRAM bind /l3 -> 0");
+    (void)t84_listen(c, s3, 1UL, "T84: 已绑定 DGRAM listen -> -EOPNOTSUPP");
+    ck_ret(c, -T_EOPNOTSUPP, "T84: DGRAM listen 是 -EOPNOTSUPP");
+
+    (void)t84_sa_path(T84_SA, "/l4");
+    (void)t84_bind(c, s4, u_ptr(T84_SA), 6UL, "T84: RAW bind /l4 -> 0");
+    (void)t84_listen(c, s4, 1UL, "T84: RAW listen -> -EOPNOTSUPP");
+    ck_ret(c, -T_EOPNOTSUPP, "T84: RAW listen 是 -EOPNOTSUPP");
+
+    (void)t84_listen(c, s5, 1UL, "T84: 未绑定 DGRAM listen -> -EOPNOTSUPP");
+    ck_ret(c, -T_EOPNOTSUPP, "T84: 未绑定 DGRAM listen 是 -EOPNOTSUPP");
+    (void)t84_listen(c, s6, 1UL, "T84: 未绑定 RAW listen -> -EOPNOTSUPP");
+    ck_ret(c, -T_EOPNOTSUPP, "T84: 未绑定 RAW listen 是 -EOPNOTSUPP");
+}
+
+/* ---- D：STREAM 连接、地址回报与收发 ---- */
+static void __attribute__((unused)) t84_d_stream(t_ctx *c)
+{
+    int32 srv;
+    int32 cli;
+    int32 s2;
+    int32 dg;
+    int32 acc;
+
+    t84_reset(c);
+    srv = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: stream 用例 srv");
+    cli = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: stream 用例 cli");
+    s2 = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: stream 用例 s2");
+    dg = t84_sock(c, T_SOCK_DGRAM, 0UL, "T84: stream 用例 dg");
+
+    (void)t84_sa_path(T84_SA, "/s");
+    (void)t84_bind(c, srv, u_ptr(T84_SA), 5UL, "T84: srv bind /s -> 0");
+    (void)t84_listen(c, srv, 4UL, "T84: srv listen -> 0");
+
+    (void)t84_sa_path(T84_SA, "/nope");
+    (void)t84_connect(c, cli, u_ptr(T84_SA), 8UL, "T84: connect /nope -> -ENOENT");
+    ck_ret(c, -T_ENOENT, "T84: connect 不存在的名字是 -ENOENT");
+
+    (void)t84_sa_path(T84_SA, "/d2");
+    (void)t84_bind(c, s2, u_ptr(T84_SA), 6UL, "T84: s2 bind /d2 -> 0");
+    (void)t84_connect(c, cli, u_ptr(T84_SA), 6UL, "T84: connect 未 listen -> -ECONNREFUSED");
+    ck_ret(c, -T_ECONNREFUSED, "T84: connect 未 listen 是 -ECONNREFUSED");
+
+    (void)t84_sa_path(T84_SA, "/dg");
+    (void)t84_bind(c, dg, u_ptr(T84_SA), 6UL, "T84: DGRAM bind /dg -> 0");
+    (void)t84_connect(c, cli, u_ptr(T84_SA), 6UL, "T84: STREAM connect DGRAM -> -EPROTOTYPE");
+    ck_ret(c, -T_EPROTOTYPE, "T84: 类型不符 connect 是 -EPROTOTYPE");
+
+    (void)t84_sa_path(T84_SA, "/c");
+    (void)t84_bind(c, cli, u_ptr(T84_SA), 5UL, "T84: cli bind /c -> 0");
+    (void)t84_sa_path(T84_SA, "/s");
+    (void)t84_connect(c, cli, u_ptr(T84_SA), 5UL, "T84: cli connect /s -> 0");
+
+    (void)t84_name(c, T_NR_GETSOCKNAME, cli, T84_SAOUT, 100u,
+                   "T84: cli getsockname -> 0");
+    t84_len(5u, "T84: cli getsockname 总长 5");
+    t84_is_path(T84_SAOUT, "/c", "T84: cli getsockname 是 /c");
+    (void)t84_name(c, T_NR_GETPEERNAME, cli, T84_SAOUT, 100u,
+                   "T84: cli getpeername -> 0");
+    t84_len(5u, "T84: cli getpeername 总长 5");
+    t84_is_path(T84_SAOUT, "/s", "T84: cli getpeername 是 /s");
+
+    acc = t84_accept_out(c, T_NR_ACCEPT, srv, T84_SAOUT, 100u, 0UL,
+                         "T84: accept -> fd");
+    ck(acc == 7, "T84: accept 返回 fd7");
+    t84_len(5u, "T84: accept 地址总长 5");
+    t84_is_path(T84_SAOUT, "/c", "T84: accept 对端地址是 /c");
+    ck(g_user[T84_SAOUT + 5u] == 0xEEu, "T84: accept 地址不越写");
+
+    (void)t84_name(c, T_NR_GETSOCKNAME, acc, T84_SAOUT, 100u,
+                   "T84: acc getsockname -> 0");
+    t84_len(5u, "T84: acc getsockname 总长 5");
+    t84_is_path(T84_SAOUT, "/s", "T84: acc getsockname 是 /s");
+    (void)t84_name(c, T_NR_GETPEERNAME, acc, T84_SAOUT, 100u,
+                   "T84: acc getpeername -> 0");
+    t84_len(5u, "T84: acc getpeername 总长 5");
+    t84_is_path(T84_SAOUT, "/c", "T84: acc getpeername 是 /c");
+    (void)t84_listen(c, acc, 1UL, "T84: 已连接 STREAM listen -> -EINVAL");
+    ck_ret(c, -T_EINVAL, "T84: 已连接 STREAM listen 是 -EINVAL");
+
+    t84_put(T84_BUF, "hi", 2u);
+    (void)t84_write(c, cli, T84_BUF, 2u, "T84: cli write hi -> 2");
+    ck_ret(c, 2, "T84: cli write 返回 2");
+    (void)t84_read(c, acc, T84_BUF2, 2u, "T84: acc read hi -> 2");
+    ck_ret(c, 2, "T84: acc read 返回 2");
+    t84_is_str(T84_BUF2, "hi", 2u, "T84: acc 读到 hi");
+
+    t84_put(T84_BUF, "yo", 2u);
+    (void)t84_write(c, acc, T84_BUF, 2u, "T84: acc write yo -> 2");
+    ck_ret(c, 2, "T84: acc write 返回 2");
+    (void)t84_read(c, cli, T84_BUF2, 2u, "T84: cli read yo -> 2");
+    ck_ret(c, 2, "T84: cli read 返回 2");
+    t84_is_str(T84_BUF2, "yo", 2u, "T84: cli 读到 yo");
+
+    (void)t84_sa_path(T84_SA, "/s");
+    (void)t84_sendto(c, cli, T84_BUF, 2u, 0UL, u_ptr(T84_SA), 5UL,
+                     "T84: 已连接 STREAM sendto 带地址 -> -EISCONN");
+    ck_ret(c, -T_EISCONN, "T84: 已连接 STREAM sendto 带地址是 -EISCONN");
+    (void)t84_connect(c, cli, u_ptr(T84_SA), 5UL, "T84: 重复 connect -> -EISCONN");
+    ck_ret(c, -T_EISCONN, "T84: 重复 connect 是 -EISCONN");
+    (void)t84_connect(c, cli, 0UL, 0UL, "T84: connect(0,0) -> -EISCONN");
+    ck_ret(c, -T_EISCONN, "T84: connect(0,0) 是 -EISCONN");
+    (void)t84_sa_path(T84_SA, "/x");
+    (void)t84_bind(c, cli, u_ptr(T84_SA), 5UL, "T84: 已连接 STREAM bind -> -EINVAL");
+    ck_ret(c, -T_EINVAL, "T84: 已连接 STREAM bind 是 -EINVAL");
+
+    /* 未绑定客户端：对端地址长度 2（只有 family） */
+    t84_reset(c);
+    srv = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: stream2 srv");
+    cli = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: stream2 cli");
+    (void)t84_sa_path(T84_SA, "/s2");
+    (void)t84_bind(c, srv, u_ptr(T84_SA), 6UL, "T84: stream2 srv bind /s2 -> 0");
+    (void)t84_listen(c, srv, 4UL, "T84: stream2 srv listen -> 0");
+    (void)t84_sa_path(T84_SA, "/s2");
+    (void)t84_connect(c, cli, u_ptr(T84_SA), 6UL, "T84: stream2 connect -> 0");
+
+    (void)t84_name(c, T_NR_GETSOCKNAME, cli, T84_SAOUT, 100u,
+                   "T84: 未绑定 cli getsockname -> 0");
+    t84_len(2u, "T84: 未绑定 cli getsockname 总长 2");
+    ck(g_user[T84_SAOUT + 2u] == 0xEEu, "T84: 未绑定 cli getsockname 只写 2 字节");
+
+    acc = t84_accept_out(c, T_NR_ACCEPT, srv, T84_SAOUT, 100u, 0UL,
+                         "T84: stream2 accept -> fd");
+    ck(acc == 5, "T84: stream2 accept 返回 fd5");
+    t84_len(2u, "T84: stream2 accept 地址总长 2");
+    ck(g_user[T84_SAOUT + 2u] == 0xEEu, "T84: stream2 accept 只写 2 字节");
+    (void)t84_name(c, T_NR_GETPEERNAME, acc, T84_SAOUT, 100u,
+                   "T84: stream2 acc getpeername -> 0");
+    t84_len(2u, "T84: stream2 acc getpeername 总长 2");
+    ck(g_user[T84_SAOUT + 2u] == 0xEEu, "T84: stream2 acc getpeername 只写 2 字节");
+    (void)t84_name(c, T_NR_GETSOCKNAME, acc, T84_SAOUT, 100u,
+                   "T84: stream2 acc getsockname -> 0");
+    t84_len(6u, "T84: stream2 acc getsockname 总长 6");
+    t84_is_path(T84_SAOUT, "/s2", "T84: stream2 acc getsockname 是 /s2");
+}
+
+/* ---- E：阻塞重放与 accept 标志 ---- */
+static void __attribute__((unused)) t84_e_block(t_ctx *c)
+{
+    int32 srv;
+    int32 cli;
+    int32 acc;
+    int32 cli2;
+
+    t84_reset(c);
+    srv = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: block srv");
+    (void)t84_sa_path(T84_SA, "/s4");
+    (void)t84_bind(c, srv, u_ptr(T84_SA), 6UL, "T84: block srv bind /s4 -> 0");
+    (void)t84_listen(c, srv, 4UL, "T84: block srv listen -> 0");
+
+    g_restart_rc = -1;
+    (void)t84_accept(c, srv, "T84: 无 pending 且不可重放 accept -> -EAGAIN");
+    ck_ret(c, -T_EAGAIN, "T84: 不可重放 accept 是 -EAGAIN");
+    ck_u((unsigned long)g_block_calls, 0u, "T84: -EAGAIN 时 accept 不睡");
+
+    g_restart_rc = 0;
+    (void)call(c, T_NR_ACCEPT, (unsigned long)srv, 0UL, 0UL, 0UL);
+    ck_pending(c, "T84: 可重放 accept 挂起");
+    ck_u((unsigned long)g_block_calls, 1u, "T84: accept 挂起睡一次");
+
+    arkrtos_current_task_id = 8;
+    cli = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: block cli");
+    (void)t84_sa_path(T84_SA, "/s4");
+    (void)t84_connect(c, cli, u_ptr(T84_SA), 6UL, "T84: block cli connect /s4 -> 0");
+    arkrtos_current_task_id = 7;
+
+    (void)call(c, T_NR_ACCEPT, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 5, "T84: accept 重放接到 fd5");
+    ck_u((unsigned long)g_block_calls, 1u, "T84: accept 重放不再睡");
+
+    t84_put(T84_BUF, "ab", 2u);
+    (void)t84_write(c, cli, T84_BUF, 2u, "T84: block cli write ab -> 2");
+    ck_ret(c, 2, "T84: block cli write 返回 2");
+    (void)t84_read(c, 5, T84_BUF2, 2u, "T84: block fd5 read ab -> 2");
+    ck_ret(c, 2, "T84: block fd5 read 返回 2");
+    t84_is_str(T84_BUF2, "ab", 2u, "T84: block fd5 读到 ab");
+
+    /* E2：非阻塞监听 + accept4 标志 */
+    t84_reset(c);
+    srv = t84_sock(c, T_SOCK_STREAM | T_SOCK_NONBLOCK, 0UL, "T84: block2 srv");
+    (void)t84_sa_path(T84_SA, "/a4");
+    (void)t84_bind(c, srv, u_ptr(T84_SA), 6UL, "T84: block2 srv bind /a4 -> 0");
+    (void)t84_listen(c, srv, 4UL, "T84: block2 srv listen -> 0");
+
+    (void)t84_accept(c, srv, "T84: 非阻塞空 accept -> -EAGAIN");
+    ck_ret(c, -T_EAGAIN, "T84: 非阻塞空 accept 是 -EAGAIN");
+    u_put32(T84_LEN, 0u);
+    (void)call(c, T_NR_ACCEPT4, (unsigned long)srv, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T84: 非阻塞空 accept4(0) 是 -EAGAIN");
+    (void)call(c, T_NR_ACCEPT4, (unsigned long)srv, 0UL, 0UL, 0x10000UL);
+    ck_ret(c, -T_EINVAL, "T84: accept4 非法标志 -> -EINVAL");
+
+    cli = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: block2 cli");
+    (void)t84_sa_path(T84_SA, "/a4");
+    (void)t84_connect(c, cli, u_ptr(T84_SA), 6UL, "T84: block2 cli connect -> 0");
+    (void)call(c, T_NR_ACCEPT4, (unsigned long)srv, 0UL, 0UL, 0x10000UL);
+    ck_ret(c, -T_EINVAL, "T84: 有 pending 时 accept4 非法标志仍 -EINVAL");
+
+    acc = t84_accept_out(c, T_NR_ACCEPT4, srv, T84_SAOUT, 100u,
+                         T_SOCK_NONBLOCK | T_SOCK_CLOEXEC,
+                         "T84: accept4 NONBLOCK|CLOEXEC -> fd");
+    ck(acc == 5, "T84: accept4 返回 fd5（非法标志未消耗 pending）");
+    t84_len(2u, "T84: accept4 未绑定客户端地址总长 2");
+    (void)fcntl_call(c, 5UL, T_F_GETFL, 0UL);
+    ck_ret(c, (int32)(T_O_RDWR | T_O_NONBLOCK), "T84: accept4 fd F_GETFL");
+    (void)fcntl_call(c, 5UL, T_F_GETFD, 0UL);
+    ck_ret(c, (int32)T_FD_CLOEXEC, "T84: accept4 fd F_GETFD=CLOEXEC");
+
+    cli2 = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: block2 cli2");
+    (void)t84_connect(c, cli2, u_ptr(T84_SA), 6UL, "T84: block2 cli2 connect -> 0");
+
+    u_put32(T84_LEN, 0u);
+    (void)call(c, T_NR_ACCEPT, (unsigned long)srv, u_ptr(T84_SAOUT), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T84: accept 地址非空但 lenp=0 -> -EFAULT");
+    u_put32(T84_LEN, 100u);
+    (void)call(c, T_NR_ACCEPT, (unsigned long)srv, T84_BAD, u_ptr(T84_LEN), 0UL);
+    ck_ret(c, -T_EFAULT, "T84: accept 地址写不回 -> -EFAULT");
+    (void)call(c, T_NR_ACCEPT, (unsigned long)srv, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "T84: 前述失败不消耗 pending，accept 接到 fd7");
+}
+
+/* ---- F：SEQPACKET 报文边界 ---- */
+static void __attribute__((unused)) t84_f_seqpacket(t_ctx *c)
+{
+    int32 srv;
+    int32 cli;
+    int32 acc;
+
+    t84_reset(c);
+    srv = t84_sock(c, T84_SOCK_SEQPACKET, 0UL, "T84: seq srv");
+    cli = t84_sock(c, T84_SOCK_SEQPACKET, 0UL, "T84: seq cli");
+    (void)t84_sa_path(T84_SA, "/q1");
+    (void)t84_bind(c, srv, u_ptr(T84_SA), 6UL, "T84: seq srv bind /q1 -> 0");
+    (void)t84_listen(c, srv, 2UL, "T84: seq srv listen -> 0");
+    (void)t84_sa_path(T84_SA, "/cq");
+    (void)t84_bind(c, cli, u_ptr(T84_SA), 6UL, "T84: seq cli bind /cq -> 0");
+    (void)t84_sa_path(T84_SA, "/q1");
+    (void)t84_connect(c, cli, u_ptr(T84_SA), 6UL, "T84: seq cli connect /q1 -> 0");
+
+    acc = t84_accept_out(c, T_NR_ACCEPT, srv, T84_SAOUT, 100u, 0UL,
+                         "T84: seq accept -> fd");
+    ck(acc == 5, "T84: seq accept 返回 fd5");
+    t84_len(6u, "T84: seq accept 地址总长 6");
+    t84_is_path(T84_SAOUT, "/cq", "T84: seq accept 对端地址 /cq");
+    ck(g_user[T84_SAOUT + 6u] == 0xEEu, "T84: seq accept 不越写");
+
+    (void)t84_name(c, T_NR_GETSOCKNAME, acc, T84_SAOUT, 100u, "T84: seq acc getname -> 0");
+    t84_len(6u, "T84: seq acc getname 总长 6");
+    t84_is_path(T84_SAOUT, "/q1", "T84: seq acc getname /q1");
+    (void)t84_name(c, T_NR_GETPEERNAME, acc, T84_SAOUT, 100u, "T84: seq acc getpeer -> 0");
+    t84_len(6u, "T84: seq acc getpeer 总长 6");
+    t84_is_path(T84_SAOUT, "/cq", "T84: seq acc getpeer /cq");
+    (void)t84_name(c, T_NR_GETPEERNAME, cli, T84_SAOUT, 100u, "T84: seq cli getpeer -> 0");
+    t84_len(6u, "T84: seq cli getpeer 总长 6");
+    t84_is_path(T84_SAOUT, "/q1", "T84: seq cli getpeer /q1");
+    (void)t84_name(c, T_NR_GETSOCKNAME, cli, T84_SAOUT, 100u, "T84: seq cli getname -> 0");
+    t84_len(6u, "T84: seq cli getname 总长 6");
+    t84_is_path(T84_SAOUT, "/cq", "T84: seq cli getname /cq");
+
+    t84_put(T84_BUF, "ab", 2u);
+    (void)t84_write(c, cli, T84_BUF, 2u, "T84: seq cli write ab -> 2");
+    ck_ret(c, 2, "T84: seq write ab 返回 2");
+    t84_put(T84_BUF, "cd", 2u);
+    (void)t84_write(c, cli, T84_BUF, 2u, "T84: seq cli write cd -> 2");
+    ck_ret(c, 2, "T84: seq write cd 返回 2");
+    (void)t84_read(c, acc, T84_BUF2, 2u, "T84: seq acc read ab -> 2");
+    ck_ret(c, 2, "T84: seq read ab 返回 2");
+    t84_is_str(T84_BUF2, "ab", 2u, "T84: seq 首报文 ab");
+    (void)t84_read(c, acc, T84_BUF2, 2u, "T84: seq acc read cd -> 2");
+    ck_ret(c, 2, "T84: seq read cd 返回 2");
+    t84_is_str(T84_BUF2, "cd", 2u, "T84: seq 次报文 cd");
+
+    (void)t84_sa_path(T84_SA, "/q1");
+    (void)t84_sendto(c, cli, T84_BUF, 2u, 0UL, u_ptr(T84_SA), 6UL,
+                     "T84: 已连接 SEQPACKET sendto 带地址 -> -EISCONN");
+    ck_ret(c, -T_EISCONN, "T84: SEQPACKET sendto 带地址是 -EISCONN");
+
+    t84_put(T84_BUF, "abcdef", 6u);
+    (void)t84_write(c, cli, T84_BUF, 6u, "T84: seq cli write abcdef -> 6");
+    ck_ret(c, 6, "T84: seq write abcdef 返回 6");
+    (void)t84_recvfrom(c, acc, T84_BUF2, 3u, T84_MSG_TRUNC, 0UL, 0UL,
+                       "T84: seq recvfrom MSG_TRUNC 截断 -> 6");
+    ck_ret(c, 6, "T84: seq MSG_TRUNC 返回原长 6");
+    t84_is_str(T84_BUF2, "abc", 3u, "T84: seq MSG_TRUNC 只拷 3 字节");
+
+    t84_put(T84_BUF, "uvwxyz", 6u);
+    (void)t84_write(c, cli, T84_BUF, 6u, "T84: seq cli write uvwxyz -> 6");
+    ck_ret(c, 6, "T84: seq write uvwxyz 返回 6");
+    (void)t84_read(c, acc, T84_BUF2, 3u, "T84: seq read 定长 3 -> 3");
+    ck_ret(c, 3, "T84: seq read 定长返 3");
+    t84_is_str(T84_BUF2, "uvw", 3u, "T84: seq read 只取 3 字节");
+}
+
+/* ---- G：生命周期、摘名与自动命名 ---- */
+static void __attribute__((unused)) t84_g_life(t_ctx *c)
+{
+    int32 srv;
+    int32 cli;
+    int32 acc;
+    int32 s5;
+    int32 s7;
+    int32 s8;
+    int32 s9;
+    int32 s10;
+    char  lp[112];
+    uint32 i;
+
+    t84_reset(c);
+    srv = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: life srv");
+    (void)t84_sa_path(T84_SA, "/g1");
+    (void)t84_bind(c, srv, u_ptr(T84_SA), 6UL, "T84: life srv bind /g1 -> 0");
+    (void)t84_listen(c, srv, 4UL, "T84: life srv listen -> 0");
+    (void)t84_close(c, srv, "T84: life close srv -> 0");
+
+    cli = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: life cli 复用 fd3");
+    (void)t84_sa_path(T84_SA, "/g1");
+    (void)t84_connect(c, cli, u_ptr(T84_SA), 6UL, "T84: connect 已关 srv -> -ECONNREFUSED");
+    ck_ret(c, -T_ECONNREFUSED, "T84: close 后 connect 是 -ECONNREFUSED");
+
+    s5 = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: life s5");
+    (void)t84_sa_path(T84_SA, "/g1");
+    (void)t84_bind(c, s5, u_ptr(T84_SA), 6UL, "T84: 已关 srv 名字仍占 -> -EADDRINUSE");
+    ck_ret(c, -T_EADDRINUSE, "T84: close 后名字仍 -EADDRINUSE");
+
+    (void)t84_unlink(c, "/g1", 0UL, "T84: unlink /g1 -> 0");
+    ck_ret(c, 0, "T84: unlink /g1 返回 0");
+    (void)t84_sa_path(T84_SA, "/g1");
+    (void)t84_bind(c, s5, u_ptr(T84_SA), 6UL, "T84: unlink 后 bind /g1 -> 0");
+    (void)t84_listen(c, s5, 4UL, "T84: unlink 后 listen -> 0");
+    (void)t84_sa_path(T84_SA, "/g1");
+    (void)t84_connect(c, cli, u_ptr(T84_SA), 6UL, "T84: unlink 后 connect /g1 -> 0");
+    acc = t84_accept(c, s5, "T84: life accept -> fd");
+    ck(acc == 5, "T84: life accept 返回 fd5");
+
+    s7 = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: life s7");
+    (void)t84_sa_path(T84_SA, "/g2");
+    (void)t84_bind(c, s7, u_ptr(T84_SA), 6UL, "T84: life s7 bind /g2 -> 0");
+    (void)t84_listen(c, s7, 4UL, "T84: life s7 listen -> 0");
+    (void)t84_unlink(c, "/g2", 0UL, "T84: unlink 仍开着的 /g2 -> 0");
+    ck_ret(c, 0, "T84: unlink 活着的名字返回 0");
+    s8 = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: life s8");
+    (void)t84_sa_path(T84_SA, "/g2");
+    (void)t84_bind(c, s8, u_ptr(T84_SA), 6UL, "T84: 摘名后新 bind /g2 -> 0");
+    (void)t84_listen(c, s7, 1UL, "T84: 被摘名的 s7 listen -> -EINVAL");
+    ck_ret(c, -T_EINVAL, "T84: 被摘名的 s7 listen 是 -EINVAL");
+
+    s9 = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: life s9");
+    (void)t84_sa_path(T84_SA, "/g3");
+    (void)t84_bind(c, s9, u_ptr(T84_SA), 6UL, "T84: life s9 bind /g3 -> 0");
+    (void)t84_unlink(c, "/g4", 0UL, "T84: unlink 不存在的 /g4 -> 0");
+    ck_ret(c, 0, "T84: unlink 不存在名字返回 0");
+    s10 = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: life s10");
+    (void)t84_sa_path(T84_SA, "/g3");
+    (void)t84_bind(c, s10, u_ptr(T84_SA), 6UL, "T84: 重绑 /g3 -> -EADDRINUSE");
+    ck_ret(c, -T_EADDRINUSE, "T84: /g3 仍占名 -EADDRINUSE");
+    (void)t84_unlink(c, "/g4", 2UL, "T84: unlink flags=2 -> -EINVAL");
+    ck_ret(c, -T_EINVAL, "T84: unlink 非法 flags 是 -EINVAL");
+
+    lp[0] = '/';
+    for(i = 1u; i < 63u; i++)
+    {
+        lp[i] = 'q';
+    }
+    lp[63] = '\0';
+    (void)t84_unlink(c, lp, 0UL, "T84: unlink 63 字符路径 -> 0");
+    ck_ret(c, 0, "T84: unlink 63 字符路径走 VFS 返回 0");
+    lp[63] = 'q';
+    lp[64] = '\0';
+    (void)t84_unlink(c, lp, 0UL, "T84: unlink 64 字符路径 -> -ENAMETOOLONG");
+    ck_ret(c, -T_ENAMETOOLONG, "T84: unlink 64 字符路径是 -ENAMETOOLONG");
+    for(i = 0u; i < 108u; i++)
+    {
+        lp[i] = 'q';
+    }
+    lp[108] = '\0';
+    (void)t84_unlink(c, lp, 0UL, "T84: unlink 108 字符超长路径 -> -ENAMETOOLONG");
+    ck_ret(c, -T_ENAMETOOLONG, "T84: unlink 108 字符路径是 -ENAMETOOLONG");
+
+    /* 场景 2：空地址自动命名后跨 connect 对上 */
+    t84_reset(c);
+    srv = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: life2 srv");
+    (void)t84_sa_auto(T84_SA);
+    (void)t84_bind(c, srv, u_ptr(T84_SA), 2UL, "T84: 自动命名 bind -> 0");
+    (void)t84_listen(c, srv, 4UL, "T84: 自动命名 listen -> 0");
+    (void)t84_name(c, T_NR_GETSOCKNAME, srv, T84_SAOUT, 100u,
+                   "T84: 自动命名 getsockname -> 0");
+    t84_len(8u, "T84: 自动命名 getsockname 总长 8");
+    t84_is_auto(T84_SAOUT, 1u, "T84: 自动命名内容");
+    cli = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: life2 cli");
+    (void)t84_connect(c, cli, u_ptr(T84_SAOUT), 8UL, "T84: 用自动名 connect -> 0");
+    acc = t84_accept(c, srv, "T84: 自动名 accept -> fd");
+    ck(acc == 5, "T84: 自动名 accept 返回 fd5");
+    t84_put(T84_BUF, "zz", 2u);
+    (void)t84_write(c, cli, T84_BUF, 2u, "T84: 自动名 cli write zz -> 2");
+    ck_ret(c, 2, "T84: 自动名 write 返回 2");
+    (void)t84_read(c, acc, T84_BUF2, 2u, "T84: 自动名 acc read zz -> 2");
+    ck_ret(c, 2, "T84: 自动名 read 返回 2");
+    t84_is_str(T84_BUF2, "zz", 2u, "T84: 自动名读到 zz");
+
+    /* 场景 3：监听者关闭时挂起连接被清理 */
+    t84_reset(c);
+    srv = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: life3 srv");
+    (void)t84_sa_path(T84_SA, "/p1");
+    (void)t84_bind(c, srv, u_ptr(T84_SA), 6UL, "T84: life3 bind /p1 -> 0");
+    (void)t84_listen(c, srv, 2UL, "T84: life3 listen -> 0");
+    cli = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: life3 cli");
+    (void)t84_sa_path(T84_SA, "/p1");
+    (void)t84_connect(c, cli, u_ptr(T84_SA), 6UL, "T84: life3 connect /p1 -> 0");
+    (void)t84_close(c, srv, "T84: life3 close srv -> 0");
+    t84_put(T84_BUF, "zz", 2u);
+    (void)t84_write(c, cli, T84_BUF, 2u, "T84: 监听者关闭后 cli write -> -EPIPE");
+    ck_ret(c, -T_EPIPE, "T84: 监听者关闭后 write 是 -EPIPE");
+    (void)t84_read(c, cli, T84_BUF2, 2u, "T84: 监听者关闭后 cli read -> 0");
+    ck_ret(c, 0, "T84: 监听者关闭后 read 返回 0（EOF）");
+    (void)t84_unlink(c, "/p1", 0UL, "T84: life3 unlink /p1 -> 0");
+    srv = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: life3 新 srv 复用 fd3");
+    ck(srv == 3, "T84: life3 新 srv 拿到 fd3");
+    (void)t84_sa_path(T84_SA, "/p1");
+    (void)t84_bind(c, srv, u_ptr(T84_SA), 6UL, "T84: life3 被清槽后 bind /p1 -> 0");
+    (void)t84_listen(c, srv, 1UL, "T84: life3 新 srv listen -> 0");
+}
+
+/* ---- H：命名 DGRAM ---- */
+static void __attribute__((unused)) t84_h_dgram(t_ctx *c)
+{
+    int32 d1;
+    int32 d2;
+    int32 du;
+    int32 ss;
+    int32 d3;
+    int32 d4;
+    int32 d5;
+    uint32 i;
+
+    t84_reset(c);
+    d1 = t84_sock(c, T_SOCK_DGRAM | T_SOCK_NONBLOCK, 0UL, "T84: dgram d1");
+    d2 = t84_sock(c, T_SOCK_DGRAM | T_SOCK_NONBLOCK, 0UL, "T84: dgram d2");
+    (void)t84_sa_path(T84_SA, "/d1");
+    (void)t84_bind(c, d1, u_ptr(T84_SA), 6UL, "T84: d1 bind /d1 -> 0");
+    (void)t84_sa_path(T84_SA, "/d2");
+    (void)t84_bind(c, d2, u_ptr(T84_SA), 6UL, "T84: d2 bind /d2 -> 0");
+
+    (void)t84_sa_path(T84_SA, "/dx");
+    (void)t84_bind(c, d1, u_ptr(T84_SA), 6UL, "T84: d1 重绑 -> -EINVAL");
+    ck_ret(c, -T_EINVAL, "T84: DGRAM 重绑是 -EINVAL");
+
+    (void)t84_write(c, d1, T84_BUF, 2u, "T84: 未连接 DGRAM write -> -ENOTCONN");
+    ck_ret(c, -T_ENOTCONN, "T84: 未连接 DGRAM write 是 -ENOTCONN");
+    (void)t84_sendto(c, d1, T84_BUF, 2u, 0UL, 0UL, 0UL,
+                     "T84: 未连接 DGRAM sendto(NULL) -> -ENOTCONN");
+    ck_ret(c, -T_ENOTCONN, "T84: DGRAM sendto NULL 是 -ENOTCONN");
+
+    (void)t84_sa_path(T84_SA, "/nope");
+    (void)t84_sendto(c, d1, T84_BUF, 2u, 0UL, u_ptr(T84_SA), 8UL,
+                     "T84: sendto 不存在名字 -> -ENOENT");
+    ck_ret(c, -T_ENOENT, "T84: sendto 不存在名字是 -ENOENT");
+
+    t84_put(T84_BUF, "abc", 3u);
+    (void)t84_sa_path(T84_SA, "/d2");
+    (void)t84_sendto(c, d1, T84_BUF, 3u, 0UL, u_ptr(T84_SA), 6UL,
+                     "T84: d1 sendto /d2 abc -> 3");
+    ck_ret(c, 3, "T84: d1 sendto 返回 3");
+    (void)t84_recvfrom_out(c, d2, T84_BUF2, 3u, 0UL, 108u,
+                           "T84: d2 recvfrom -> 3");
+    ck_ret(c, 3, "T84: d2 recvfrom 返回 3");
+    t84_is_str(T84_BUF2, "abc", 3u, "T84: d2 收到 abc");
+    t84_len(6u, "T84: d2 recvfrom 来源总长 6");
+    t84_is_path(T84_SAOUT, "/d1", "T84: d2 recvfrom 来源 /d1");
+    ck(g_user[T84_SAOUT + 6u] == 0xEEu, "T84: recvfrom 来源不越写");
+
+    t84_put(T84_BUF, "xy", 2u);
+    (void)t84_sa_path(T84_SA, "/d2");
+    (void)t84_sendto(c, d1, T84_BUF, 2u, 0UL, u_ptr(T84_SA), 6UL,
+                     "T84: d1 sendto /d2 xy -> 2");
+    ck_ret(c, 2, "T84: d1 sendto xy 返回 2");
+    (void)t84_recvfrom_out(c, d2, T84_BUF2, 2u, T84_MSG_PEEK, 108u,
+                           "T84: d2 recvfrom PEEK -> 2");
+    ck_ret(c, 2, "T84: d2 PEEK 返回 2");
+    t84_is_str(T84_BUF2, "xy", 2u, "T84: d2 PEEK 内容 xy");
+    t84_len(6u, "T84: d2 PEEK 来源总长 6");
+    t84_is_path(T84_SAOUT, "/d1", "T84: d2 PEEK 来源 /d1");
+    (void)t84_recvfrom_out(c, d2, T84_BUF2, 2u, 0UL, 108u,
+                           "T84: d2 recvfrom 正式取走 -> 2");
+    ck_ret(c, 2, "T84: d2 正式取走返回 2");
+    t84_is_str(T84_BUF2, "xy", 2u, "T84: d2 正式取走内容 xy");
+    t84_len(6u, "T84: d2 正式取走来源总长 6");
+    t84_is_path(T84_SAOUT, "/d1", "T84: d2 正式取走来源 /d1");
+    (void)t84_recvfrom(c, d2, T84_BUF2, 2u, 0UL, 0UL, 0UL,
+                       "T84: d2 空队列 recvfrom -> -EAGAIN");
+    ck_ret(c, -T_EAGAIN, "T84: 非阻塞空队列 recvfrom 是 -EAGAIN");
+
+    du = t84_sock(c, T_SOCK_DGRAM | T_SOCK_NONBLOCK, 0UL, "T84: dgram du");
+    t84_put(T84_BUF, "q", 1u);
+    (void)t84_sa_path(T84_SA, "/d2");
+    (void)t84_sendto(c, du, T84_BUF, 1u, 0UL, u_ptr(T84_SA), 6UL,
+                     "T84: 未绑定 du sendto /d2 q -> 1");
+    ck_ret(c, 1, "T84: 未绑定 du sendto 返回 1");
+    (void)t84_recvfrom_out(c, d2, T84_BUF2, 1u, 0UL, 108u,
+                           "T84: d2 收未绑定来源 -> 1");
+    ck_ret(c, 1, "T84: d2 收未绑定来源返回 1");
+    t84_is_str(T84_BUF2, "q", 1u, "T84: d2 收到 q");
+    t84_len(2u, "T84: 未绑定来源总长 2");
+    ck(g_user[T84_SAOUT + 2u] == 0xEEu, "T84: 未绑定来源只写 2 字节");
+
+    ss = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: dgram ss");
+    (void)t84_sa_path(T84_SA, "/st");
+    (void)t84_bind(c, ss, u_ptr(T84_SA), 6UL, "T84: ss bind /st -> 0");
+
+    (void)t84_sa_path(T84_SA, "/nope");
+    (void)t84_connect(c, du, u_ptr(T84_SA), 8UL, "T84: DGRAM connect 不存在 -> -ENOENT");
+    ck_ret(c, -T_ENOENT, "T84: DGRAM connect 不存在名字是 -ENOENT");
+    (void)t84_sa_path(T84_SA, "/st");
+    (void)t84_connect(c, du, u_ptr(T84_SA), 6UL, "T84: DGRAM connect STREAM -> -EPROTOTYPE");
+    ck_ret(c, -T_EPROTOTYPE, "T84: DGRAM connect STREAM 是 -EPROTOTYPE");
+    (void)t84_sa_path(T84_SA, "/d2");
+    (void)t84_connect(c, du, u_ptr(T84_SA), 6UL, "T84: du connect /d2 -> 0");
+    (void)t84_connect(c, du, u_ptr(T84_SA), 6UL, "T84: du 重复 connect /d2 -> 0");
+    (void)t84_name(c, T_NR_GETSOCKNAME, du, T84_SAOUT, 100u,
+                   "T84: 未绑定 du getsockname -> 0");
+    t84_len(2u, "T84: 未绑定 du getsockname 总长 2");
+    ck(g_user[T84_SAOUT + 2u] == 0xEEu, "T84: 未绑定 du getsockname 只写 2 字节");
+    (void)t84_name(c, T_NR_GETPEERNAME, du, T84_SAOUT, 100u,
+                   "T84: du getpeername -> 0");
+    t84_len(6u, "T84: du getpeername 总长 6");
+    t84_is_path(T84_SAOUT, "/d2", "T84: du getpeername /d2");
+
+    t84_put(T84_BUF, "hi", 2u);
+    (void)t84_write(c, du, T84_BUF, 2u, "T84: du write hi -> 2");
+    ck_ret(c, 2, "T84: du write 返回 2");
+    (void)t84_recvfrom_out(c, d2, T84_BUF2, 2u, 0UL, 108u,
+                           "T84: d2 收 du 的 hi -> 2");
+    ck_ret(c, 2, "T84: d2 收 du 返回 2");
+    t84_is_str(T84_BUF2, "hi", 2u, "T84: d2 收到 hi");
+    t84_len(2u, "T84: du 未绑定来源总长 2");
+    ck(g_user[T84_SAOUT + 2u] == 0xEEu, "T84: du 来源只写 2 字节");
+
+    (void)t84_sa_path(T84_SA, "/d1");
+    (void)t84_connect(c, d2, u_ptr(T84_SA), 6UL, "T84: d2 connect /d1 -> 0");
+    (void)t84_name(c, T_NR_GETPEERNAME, d2, T84_SAOUT, 100u,
+                   "T84: d2 getpeername -> 0");
+    t84_len(6u, "T84: d2 getpeername 总长 6");
+    t84_is_path(T84_SAOUT, "/d1", "T84: d2 getpeername /d1");
+    t84_put(T84_BUF, "rt", 2u);
+    (void)t84_write(c, d2, T84_BUF, 2u, "T84: d2 write rt -> 2");
+    ck_ret(c, 2, "T84: d2 write 返回 2");
+    (void)t84_recvfrom_out(c, d1, T84_BUF2, 2u, 0UL, 108u,
+                           "T84: d1 recvfrom rt -> 2");
+    ck_ret(c, 2, "T84: d1 收 rt 返回 2");
+    t84_is_str(T84_BUF2, "rt", 2u, "T84: d1 收到 rt");
+    t84_len(6u, "T84: d1 recvfrom 来源总长 6");
+    t84_is_path(T84_SAOUT, "/d2", "T84: d1 recvfrom 来源 /d2");
+
+    memset(&g_user[T84_BUF], 'z', 257u);
+    (void)t84_sa_path(T84_SA, "/d2");
+    (void)t84_sendto(c, du, T84_BUF, 257u, 0UL, u_ptr(T84_SA), 6UL,
+                     "T84: sendto 257 字节 -> -EMSGSIZE");
+    ck_ret(c, -T_EMSGSIZE, "T84: sendto 257 字节是 -EMSGSIZE");
+    (void)t84_write(c, du, T84_BUF, 257u, "T84: write 257 字节 -> -EMSGSIZE");
+    ck_ret(c, -T_EMSGSIZE, "T84: write 257 字节是 -EMSGSIZE");
+
+    t84_put(T84_BUF, "x", 1u);
+    (void)t84_sa_path(T84_SA, "/d1");
+    for(i = 0u; i < 4u; i++)
+    {
+        (void)t84_sendto(c, du, T84_BUF, 1u, 0UL, u_ptr(T84_SA), 6UL,
+                         "T84: 队列填满第 N 条 -> 1");
+        ck_ret(c, 1, "T84: DGRAM 入队返回 1");
+    }
+    (void)t84_sendto(c, du, T84_BUF, 1u, 0UL, u_ptr(T84_SA), 6UL,
+                     "T84: 队列满第 5 条 -> -EAGAIN");
+    ck_ret(c, -T_EAGAIN, "T84: 队列满 sendto 是 -EAGAIN");
+    for(i = 0u; i < 4u; i++)
+    {
+        (void)t84_recvfrom(c, d1, T84_BUF2, 8u, 0UL, 0UL, 0UL,
+                           "T84: 清空队列第 N 条 -> 1");
+        ck_ret(c, 1, "T84: 清空队列返回 1");
+    }
+    (void)t84_recvfrom(c, d1, T84_BUF2, 8u, 0UL, 0UL, 0UL,
+                       "T84: 队列空再收 -> -EAGAIN");
+    ck_ret(c, -T_EAGAIN, "T84: 清空后 recvfrom 是 -EAGAIN");
+    (void)t84_sendto(c, du, T84_BUF, 1u, 0UL, u_ptr(T84_SA), 6UL,
+                     "T84: 腾空后再发 -> 1");
+    ck_ret(c, 1, "T84: 腾空后 sendto 返回 1");
+    (void)t84_recvfrom(c, d1, T84_BUF2, 8u, 0UL, 0UL, 0UL,
+                       "T84: 收下腾空后的那条 -> 1");
+    ck_ret(c, 1, "T84: 收到腾空后的报文返回 1");
+
+    t84_put(T84_BUF, "abcdef", 6u);
+    (void)t84_sa_path(T84_SA, "/d1");
+    (void)t84_sendto(c, du, T84_BUF, 6u, 0UL, u_ptr(T84_SA), 6UL,
+                     "T84: 发 6 字节用于截断 -> 6");
+    ck_ret(c, 6, "T84: 发 6 字节返回 6");
+    (void)t84_recvfrom(c, d1, T84_BUF2, 3u, T84_MSG_TRUNC, 0UL, 0UL,
+                       "T84: recvfrom MSG_TRUNC -> 6");
+    ck_ret(c, 6, "T84: DGRAM MSG_TRUNC 返回原长 6");
+    t84_is_str(T84_BUF2, "abc", 3u, "T84: DGRAM MSG_TRUNC 只拷 3 字节");
+    (void)t84_sendto(c, du, T84_BUF, 6u, 0UL, u_ptr(T84_SA), 6UL,
+                     "T84: 再发 6 字节 -> 6");
+    ck_ret(c, 6, "T84: 再发 6 字节返回 6");
+    (void)t84_recvfrom(c, d1, T84_BUF2, 3u, 0UL, 0UL, 0UL,
+                       "T84: recvfrom 无 TRUNC 截断 -> 3");
+    ck_ret(c, 3, "T84: DGRAM 无 TRUNC 返 3");
+    t84_is_str(T84_BUF2, "abc", 3u, "T84: DGRAM 无 TRUNC 拷 3 字节");
+    (void)t84_recvfrom(c, d1, T84_BUF2, 3u, 0UL, 0UL, 0UL,
+                       "T84: 截断丢弃后队列空 -> -EAGAIN");
+    ck_ret(c, -T_EAGAIN, "T84: 截断整条出队后 recvfrom 是 -EAGAIN");
+
+    d3 = t84_sock(c, T_SOCK_DGRAM, 0UL, "T84: dgram d3");
+    (void)call(c, T_NR_SHUTDOWN, (unsigned long)d3, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOTCONN, "T84: 未连接 DGRAM shutdown -> -ENOTCONN");
+
+    (void)t84_close(c, d1, "T84: close d1 -> 0");
+    (void)t84_sa_path(T84_SA, "/d1");
+    (void)t84_sendto(c, du, T84_BUF, 1u, 0UL, u_ptr(T84_SA), 6UL,
+                     "T84: d1 关闭后 sendto -> -ECONNREFUSED");
+    ck_ret(c, -T_ECONNREFUSED, "T84: d1 关闭后 sendto 是 -ECONNREFUSED");
+    (void)t84_write(c, d2, T84_BUF, 2u, "T84: 对端关闭后 d2 write -> -ECONNREFUSED");
+    ck_ret(c, -T_ECONNREFUSED, "T84: 对端关闭后 DGRAM write 是 -ECONNREFUSED");
+
+    d4 = t84_sock(c, T_SOCK_DGRAM | T_SOCK_NONBLOCK, 0UL, "T84: dgram d4 复用 fd3");
+    ck(d4 == 3, "T84: d4 复用 fd3");
+    (void)t84_sa_path(T84_SA, "/d1");
+    (void)t84_bind(c, d4, u_ptr(T84_SA), 6UL, "T84: d1 关闭后名字仍占 -> -EADDRINUSE");
+    ck_ret(c, -T_EADDRINUSE, "T84: d1 关闭后名字仍 -EADDRINUSE");
+    (void)t84_unlink(c, "/d1", 0UL, "T84: unlink /d1 -> 0");
+    (void)t84_sa_path(T84_SA, "/d1");
+    (void)t84_bind(c, d4, u_ptr(T84_SA), 6UL, "T84: 摘名后 bind /d1 -> 0");
+
+    (void)call(c, T_NR_GETSOCKNAME, (unsigned long)d2, 0UL, u_ptr(T84_LEN), 0UL);
+    ck_ret(c, -T_EFAULT, "T84: getsockname addr=0 -> -EFAULT");
+    (void)call(c, T_NR_GETSOCKNAME, (unsigned long)d2, u_ptr(T84_SAOUT), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T84: getsockname lenp=0 -> -EFAULT");
+
+    (void)t84_name(c, T_NR_GETSOCKNAME, d2, T84_SAOUT, 1u,
+                   "T84: getsockname cap=1 -> 0");
+    t84_len(6u, "T84: cap=1 时总长仍回 6");
+    ck(g_user[T84_SAOUT + 0u] == 1u, "T84: cap=1 写入首字节 family");
+    ck(g_user[T84_SAOUT + 1u] == 0xEEu, "T84: cap=1 只写 1 字节");
+    (void)t84_name(c, T_NR_GETSOCKNAME, d2, T84_SAOUT, 4u,
+                   "T84: getsockname cap=4 -> 0");
+    t84_len(6u, "T84: cap=4 时总长仍回 6");
+    ck((g_user[T84_SAOUT + 0u] == 1u) && (g_user[T84_SAOUT + 1u] == 0u) &&
+       (g_user[T84_SAOUT + 2u] == (uint8)'/') &&
+       (g_user[T84_SAOUT + 3u] == (uint8)'d'), "T84: cap=4 写入前 4 字节");
+    ck(g_user[T84_SAOUT + 4u] == 0xEEu, "T84: cap=4 不写第 5 字节");
+    (void)t84_name(c, T_NR_GETSOCKNAME, d2, T84_SAOUT, 0u,
+                   "T84: getsockname cap=0 -> 0");
+    t84_len(6u, "T84: cap=0 时总长仍回 6");
+    ck(g_user[T84_SAOUT + 0u] == 0xEEu, "T84: cap=0 不写 addr");
+    (void)t84_name(c, T_NR_GETSOCKNAME, d2, T84_SAOUT, 100u,
+                   "T84: getsockname cap=100 -> 0");
+    t84_len(6u, "T84: cap=100 总长 6");
+    t84_is_path(T84_SAOUT, "/d2", "T84: cap=100 内容 /d2");
+    ck(g_user[T84_SAOUT + 6u] == 0xEEu, "T84: cap=100 不越写");
+
+    u_put32(T84_VAL, 0u);
+    u_put32(T84_LEN, 4u);
+    (void)call6(c, T_NR_GETSOCKOPT, (unsigned long)d2, (unsigned long)T_SOL_SOCKET,
+                T84_SO_PASSCRED, u_ptr(T84_VAL), u_ptr(T84_LEN), 0UL);
+    ck_ret(c, 0, "T84: SOCKPAIR getsockopt SO_PASSCRED -> 0");
+    ck(u_get32(T84_VAL) == 0u, "T84: SO_PASSCRED 默认 0");
+    t84_len(4u, "T84: SO_PASSCRED optlen 回写 4");
+
+    (void)t84_unlink(c, "/d1", 0UL, "T84: d4 仍开时摘名 /d1 -> 0");
+    (void)t84_close(c, d4, "T84: 摘名后 close d4 -> 0");
+    d5 = t84_sock(c, T_SOCK_DGRAM | T_SOCK_NONBLOCK, 0UL, "T84: dgram d5");
+    ck(d5 == 3, "T84: d5 复用 fd3");
+    (void)t84_sa_path(T84_SA, "/d1");
+    (void)t84_bind(c, d5, u_ptr(T84_SA), 6UL, "T84: close d4 后 bind /d1 -> 0");
+}
+
+/* ---- I：未连接 socket 的选项与 select 行为 ---- */
+static void __attribute__((unused)) t84_i_opts(t_ctx *c)
+{
+    int32 s;
+    uint32 i;
+
+    t84_reset(c);
+    s = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: opts s");
+
+    (void)call(c, T_NR_GETSOCKNAME, (unsigned long)s, 0UL, u_ptr(T84_LEN), 0UL);
+    ck_ret(c, -T_EFAULT, "T84: opts getsockname addr=0 -> -EFAULT");
+    (void)call(c, T_NR_GETSOCKNAME, (unsigned long)s, u_ptr(T84_SAOUT), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T84: opts getsockname lenp=0 -> -EFAULT");
+    (void)t84_name(c, T_NR_GETSOCKNAME, s, T84_SAOUT, 100u,
+                   "T84: 未绑定 STREAM getsockname -> 0");
+    t84_len(2u, "T84: 未绑定 STREAM getsockname 总长 2");
+    ck(g_user[T84_SAOUT + 2u] == 0xEEu, "T84: 未绑定 STREAM getsockname 只写 2 字节");
+
+    (void)t84_name(c, T_NR_GETPEERNAME, s, T84_SAOUT, 100u,
+                   "T84: 未连接 getpeername -> -ENOTCONN");
+    ck_ret(c, -T_ENOTCONN, "T84: 未连接 getpeername 是 -ENOTCONN");
+    (void)t84_read(c, s, T84_BUF, 1u, "T84: 未连接 STREAM read -> -ENOTCONN");
+    ck_ret(c, -T_ENOTCONN, "T84: 未连接 read 是 -ENOTCONN");
+    (void)t84_write(c, s, T84_BUF, 1u, "T84: 未连接 STREAM write -> -ENOTCONN");
+    ck_ret(c, -T_ENOTCONN, "T84: 未连接 write 是 -ENOTCONN");
+    (void)t84_sendto(c, s, T84_BUF, 1u, 0UL, 0UL, 0UL,
+                     "T84: 未连接 STREAM sendto -> -ENOTCONN");
+    ck_ret(c, -T_ENOTCONN, "T84: 未连接 sendto 是 -ENOTCONN");
+    (void)t84_recvfrom(c, s, T84_BUF, 1u, 0UL, 0UL, 0UL,
+                       "T84: 未连接 STREAM recvfrom -> -ENOTCONN");
+    ck_ret(c, -T_ENOTCONN, "T84: 未连接 recvfrom 是 -ENOTCONN");
+    (void)call(c, T_NR_SHUTDOWN, (unsigned long)s, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOTCONN, "T84: 未连接 STREAM shutdown -> -ENOTCONN");
+
+    u_put32(T84_VAL, 0xAAAAAAAAu);
+    u_put32(T84_LEN, 4u);
+    (void)call6(c, T_NR_GETSOCKOPT, (unsigned long)s, (unsigned long)T_SOL_SOCKET,
+                (unsigned long)T_SO_TYPE, u_ptr(T84_VAL), u_ptr(T84_LEN), 0UL);
+    ck_ret(c, 0, "T84: fd getsockopt SO_TYPE -> 0");
+    ck_u((unsigned long)u_get32(T84_VAL), (unsigned long)T_SOCK_STREAM,
+         "T84: SO_TYPE 回 1");
+    t84_len(4u, "T84: SO_TYPE optlen 回写 4");
+
+    u_put32(T84_LEN, 4u);
+    (void)call6(c, T_NR_GETSOCKOPT, (unsigned long)s, (unsigned long)T_SOL_SOCKET,
+                (unsigned long)T_SO_DOMAIN, u_ptr(T84_VAL), u_ptr(T84_LEN), 0UL);
+    ck_ret(c, 0, "T84: fd getsockopt SO_DOMAIN -> 0");
+    ck_u((unsigned long)u_get32(T84_VAL), (unsigned long)T84_AF_UNIX,
+         "T84: SO_DOMAIN 回 AF_UNIX");
+
+    u_put32(T84_VAL, 0xAAAAAAAAu);
+    u_put32(T84_LEN, 4u);
+    (void)call6(c, T_NR_GETSOCKOPT, (unsigned long)s, (unsigned long)T_SOL_SOCKET,
+                (unsigned long)T_SO_ERROR, u_ptr(T84_VAL), u_ptr(T84_LEN), 0UL);
+    ck_ret(c, 0, "T84: fd getsockopt SO_ERROR -> 0");
+    ck_u((unsigned long)u_get32(T84_VAL), 0UL, "T84: SO_ERROR 回 0");
+
+    (void)call6(c, T_NR_GETSOCKOPT, (unsigned long)s, (unsigned long)T_SOL_SOCKET,
+                (unsigned long)T_SO_RCVBUF, u_ptr(T84_VAL), u_ptr(T84_LEN), 0UL);
+    ck_ret(c, -T_ENOPROTOOPT, "T84: fd getsockopt SO_RCVBUF -> -ENOPROTOOPT");
+    (void)call6(c, T_NR_GETSOCKOPT, (unsigned long)s, 2UL,
+                (unsigned long)T_SO_TYPE, u_ptr(T84_VAL), u_ptr(T84_LEN), 0UL);
+    ck_ret(c, -T_ENOPROTOOPT, "T84: fd getsockopt 非法 level -> -ENOPROTOOPT");
+    (void)call6(c, T_NR_GETSOCKOPT, (unsigned long)s, (unsigned long)T_SOL_SOCKET,
+                (unsigned long)T_SO_TYPE, 0UL, u_ptr(T84_LEN), 0UL);
+    ck_ret(c, -T_EFAULT, "T84: fd getsockopt val=0 -> -EFAULT");
+
+    u_put32(T84_VAL, 1u);
+    (void)call6(c, T_NR_SETSOCKOPT, (unsigned long)s, (unsigned long)T_SOL_SOCKET,
+                T84_SO_PASSCRED, u_ptr(T84_VAL), 4UL, 0UL);
+    ck_ret(c, 0, "T84: fd setsockopt SO_PASSCRED -> 0");
+    (void)call6(c, T_NR_SETSOCKOPT, (unsigned long)s, (unsigned long)T_SOL_SOCKET,
+                T84_SO_PASSCRED, u_ptr(T84_VAL), 3UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T84: fd setsockopt optlen=3 -> -EINVAL");
+    (void)call6(c, T_NR_SETSOCKOPT, (unsigned long)s, (unsigned long)T_SOL_SOCKET,
+                T84_SO_PASSCRED, 0UL, 4UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T84: fd setsockopt optval=0 -> -EFAULT");
+    (void)call6(c, T_NR_SETSOCKOPT, (unsigned long)s, (unsigned long)T_SOL_SOCKET,
+                (unsigned long)T_SO_REUSEADDR, u_ptr(T84_VAL), 4UL, 0UL);
+    ck_ret(c, -T_ENOPROTOOPT, "T84: fd setsockopt SO_REUSEADDR -> -ENOPROTOOPT");
+    (void)call6(c, T_NR_SETSOCKOPT, (unsigned long)s, 2UL,
+                T84_SO_PASSCRED, u_ptr(T84_VAL), 4UL, 0UL);
+    ck_ret(c, -T_ENOPROTOOPT, "T84: fd setsockopt 非法 level -> -ENOPROTOOPT");
+
+    (void)t84_sa_path(T84_SA, "/opt");
+    (void)t84_bind(c, s, u_ptr(T84_SA), 7UL, "T84: opts bind /opt -> 0");
+    (void)t84_name(c, T_NR_GETSOCKNAME, s, T84_SAOUT, 1u,
+                   "T84: /opt getsockname cap=1 -> 0");
+    t84_len(7u, "T84: /opt cap=1 总长 7");
+    ck((g_user[T84_SAOUT + 0u] == 1u) && (g_user[T84_SAOUT + 1u] == 0xEEu),
+       "T84: /opt cap=1 只写首字节");
+    (void)t84_name(c, T_NR_GETSOCKNAME, s, T84_SAOUT, 4u,
+                   "T84: /opt getsockname cap=4 -> 0");
+    t84_len(7u, "T84: /opt cap=4 总长 7");
+    ck((g_user[T84_SAOUT + 0u] == 1u) && (g_user[T84_SAOUT + 1u] == 0u) &&
+       (g_user[T84_SAOUT + 2u] == (uint8)'/') &&
+       (g_user[T84_SAOUT + 3u] == (uint8)'o'), "T84: /opt cap=4 写前 4 字节");
+    ck(g_user[T84_SAOUT + 4u] == 0xEEu, "T84: /opt cap=4 不越写");
+    (void)t84_name(c, T_NR_GETSOCKNAME, s, T84_SAOUT, 0u,
+                   "T84: /opt getsockname cap=0 -> 0");
+    t84_len(7u, "T84: /opt cap=0 总长 7");
+    ck(g_user[T84_SAOUT + 0u] == 0xEEu, "T84: /opt cap=0 不写 addr");
+    (void)t84_name(c, T_NR_GETSOCKNAME, s, T84_SAOUT, 100u,
+                   "T84: /opt getsockname cap=100 -> 0");
+    t84_len(7u, "T84: /opt cap=100 总长 7");
+    t84_is_path(T84_SAOUT, "/opt", "T84: /opt cap=100 内容 /opt");
+    ck(g_user[T84_SAOUT + 7u] == 0xEEu, "T84: /opt cap=100 不越写");
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    u_put32(T84_RDFDS, 8u);
+    u_put32(T84_WRFDS, 8u);
+    u_put32(T84_TS, 0u);
+    u_put32(T84_TS + 4u, 0u);
+    (void)call6(c, T_NR_PSELECT6, 4UL, u_ptr(T84_RDFDS), u_ptr(T84_WRFDS),
+                0UL, u_ptr(T84_TS), 0UL);
+    ck_ret(c, 0, "T84: pselect6 对 LX_FD_UNIX -> 0");
+    ck_u((unsigned long)u_get32(T84_RDFDS), 0u, "T84: pselect6 清读就绪位");
+    ck_u((unsigned long)u_get32(T84_WRFDS), 0u, "T84: pselect6 清写就绪位");
+#endif
+    (void)i;
+}
+
+/* ---- J：dup 共享命名对象 ---- */
+static void __attribute__((unused)) t84_j_dup(t_ctx *c)
+{
+    int32 s1;
+    int32 srv;
+    int32 cli;
+    int32 acc;
+    int32 du;
+    int32 d1;
+    int32 d2;
+    int32 d3;
+
+    /* J1：dup 监听 fd 后关原 fd，名字与监听仍有效 */
+    t84_reset(c);
+    s1 = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: dup J1 s1");
+    (void)t84_sa_path(T84_SA, "/j1");
+    (void)t84_bind(c, s1, u_ptr(T84_SA), 6UL, "T84: dup J1 bind /j1 -> 0");
+    (void)call(c, T_NR_DUP, (unsigned long)s1, 0UL, 0UL, 0UL);
+    ck_ret(c, 4, "T84: dup 监听 fd 拿 fd4");
+    (void)t84_close(c, s1, "T84: dup J1 close 原 fd3 -> 0");
+    (void)t84_name(c, T_NR_GETSOCKNAME, 4, T84_SAOUT, 100u,
+                   "T84: dup 后 getsockname -> 0");
+    t84_len(6u, "T84: dup 后 getsockname 总长 6");
+    t84_is_path(T84_SAOUT, "/j1", "T84: dup 后 getsockname 仍是 /j1");
+    (void)t84_listen(c, 4, 4UL, "T84: dup 后 listen -> 0");
+    cli = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: dup J1 cli 复用 fd3");
+    (void)t84_sa_path(T84_SA, "/j1");
+    (void)t84_connect(c, cli, u_ptr(T84_SA), 6UL, "T84: dup J1 connect -> 0");
+    acc = t84_accept(c, 4, "T84: dup J1 accept -> fd");
+    ck(acc == 5, "T84: dup J1 accept 返回 fd5");
+    t84_put(T84_BUF, "ab", 2u);
+    (void)t84_write(c, cli, T84_BUF, 2u, "T84: dup J1 cli write ab -> 2");
+    ck_ret(c, 2, "T84: dup J1 write 返回 2");
+    (void)t84_read(c, acc, T84_BUF2, 2u, "T84: dup J1 acc read ab -> 2");
+    ck_ret(c, 2, "T84: dup J1 read 返回 2");
+    t84_is_str(T84_BUF2, "ab", 2u, "T84: dup J1 读到 ab");
+
+    /* J2：dup 连接端后关原 fd，另一副本仍共享连接 */
+    t84_reset(c);
+    srv = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: dup J2 srv");
+    (void)t84_sa_path(T84_SA, "/j2");
+    (void)t84_bind(c, srv, u_ptr(T84_SA), 6UL, "T84: dup J2 bind /j2 -> 0");
+    (void)t84_listen(c, srv, 4UL, "T84: dup J2 listen -> 0");
+    cli = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: dup J2 cli");
+    (void)t84_connect(c, cli, u_ptr(T84_SA), 6UL, "T84: dup J2 connect -> 0");
+    acc = t84_accept(c, srv, "T84: dup J2 accept -> fd");
+    ck(acc == 5, "T84: dup J2 accept 返回 fd5");
+    (void)call(c, T_NR_DUP, (unsigned long)cli, 0UL, 0UL, 0UL);
+    ck_ret(c, 6, "T84: dup 连接端拿 fd6");
+    (void)t84_close(c, cli, "T84: dup J2 close 原 cli fd4 -> 0");
+    t84_put(T84_BUF, "hi", 2u);
+    (void)t84_write(c, acc, T84_BUF, 2u, "T84: dup J2 acc write hi -> 2");
+    ck_ret(c, 2, "T84: dup J2 acc write 返回 2");
+    (void)t84_read(c, 6, T84_BUF2, 2u, "T84: dup J2 fd6 read hi -> 2");
+    ck_ret(c, 2, "T84: dup J2 fd6 read 返回 2");
+    t84_is_str(T84_BUF2, "hi", 2u, "T84: dup J2 fd6 读到 hi");
+    (void)t84_close(c, 6, "T84: dup J2 close fd6 -> 0");
+    (void)t84_write(c, acc, T84_BUF, 2u, "T84: dup J2 对端全关 write -> -EPIPE");
+    ck_ret(c, -T_EPIPE, "T84: dup J2 对端全关 write 是 -EPIPE");
+    (void)t84_read(c, acc, T84_BUF2, 2u, "T84: dup J2 对端全关 read -> 0");
+    ck_ret(c, 0, "T84: dup J2 对端全关 read 返回 EOF");
+
+    /* J3：DGRAM 关闭/摘名后的槽释放 */
+    t84_reset(c);
+    d1 = t84_sock(c, T_SOCK_DGRAM, 0UL, "T84: dup J3 d1");
+    (void)t84_sa_path(T84_SA, "/jd");
+    (void)t84_bind(c, d1, u_ptr(T84_SA), 6UL, "T84: dup J3 d1 bind /jd -> 0");
+    (void)t84_close(c, d1, "T84: dup J3 close d1 -> 0");
+    du = t84_sock(c, T_SOCK_DGRAM, 0UL, "T84: dup J3 du 复用 fd3");
+    (void)t84_sa_path(T84_SA, "/jd");
+    (void)t84_sendto(c, du, T84_BUF, 1u, 0UL, u_ptr(T84_SA), 6UL,
+                     "T84: dup J3 发往已关 DGRAM -> -ECONNREFUSED");
+    ck_ret(c, -T_ECONNREFUSED, "T84: dup J3 发往已关 DGRAM 是 -ECONNREFUSED");
+    d2 = t84_sock(c, T_SOCK_DGRAM, 0UL, "T84: dup J3 d2");
+    (void)t84_sa_path(T84_SA, "/jd");
+    (void)t84_bind(c, d2, u_ptr(T84_SA), 6UL, "T84: dup J3 名字仍占 -> -EADDRINUSE");
+    ck_ret(c, -T_EADDRINUSE, "T84: dup J3 重绑名字 -EADDRINUSE");
+    (void)t84_unlink(c, "/jd", 0UL, "T84: dup J3 unlink /jd -> 0");
+    (void)t84_sa_path(T84_SA, "/jd");
+    (void)t84_bind(c, d2, u_ptr(T84_SA), 6UL, "T84: dup J3 摘名后 bind /jd -> 0");
+    (void)t84_unlink(c, "/jd", 0UL, "T84: dup J3 d2 仍开时 unlink -> 0");
+    (void)t84_close(c, d2, "T84: dup J3 close d2 -> 0");
+    d3 = t84_sock(c, T_SOCK_DGRAM, 0UL, "T84: dup J3 d3 复用 fd4");
+    ck(d3 == 4, "T84: dup J3 d3 复用 fd4");
+    (void)t84_sa_path(T84_SA, "/jd");
+    (void)t84_bind(c, d3, u_ptr(T84_SA), 6UL, "T84: dup J3 槽释放后 bind /jd -> 0");
+}
+
+/* ---- K：容量上限（命名槽 8 / sp 4 / fd 8） ---- */
+static void __attribute__((unused)) t84_k_cap(t_ctx *c)
+{
+    char  nm[8];
+    int32 fd;
+    int32 srv;
+    int32 cli;
+    int32 acc;
+    int32 dg;
+    int32 d;
+    int32 d1;
+    int32 d2;
+    int32 d3;
+    int32 d4;
+    int32 t;
+    uint32 i;
+
+    /* K1：8 个命名槽用完 -> ENFILE */
+    t84_reset(c);
+    for(i = 0u; i < 8u; i++)
+    {
+        nm[0] = '/';
+        nm[1] = 'k';
+        nm[2] = (char)('0' + (int)i);
+        nm[3] = '\0';
+        fd = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: cap K1 socket");
+        (void)t84_sa_path(T84_SA, nm);
+        (void)t84_bind(c, fd, u_ptr(T84_SA), 6UL, "T84: cap K1 bind /k0../k7 -> 0");
+        (void)t84_close(c, fd, "T84: cap K1 close -> 0");
+    }
+    fd = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: cap K1 第 9 个 socket");
+    (void)t84_sa_path(T84_SA, "/k8");
+    (void)t84_bind(c, fd, u_ptr(T84_SA), 6UL, "T84: 命名槽满 bind -> -ENFILE");
+    ck_ret(c, -T_ENFILE, "T84: 命名槽满 bind 是 -ENFILE");
+    (void)t84_name(c, T_NR_GETSOCKNAME, fd, T84_SAOUT, 100u,
+                   "T84: 槽满 bind 失败后 getsockname -> 0");
+    t84_len(2u, "T84: 槽满失败后 getsockname 总长 2");
+    ck(g_user[T84_SAOUT + 2u] == 0xEEu, "T84: 槽满失败未绑定");
+    (void)t84_sa_path(T84_SA, "/k9");
+    (void)t84_bind(c, fd, u_ptr(T84_SA), 6UL, "T84: 仍满 bind /k9 -> -ENFILE");
+    ck_ret(c, -T_ENFILE, "T84: 仍满 bind 是 -ENFILE");
+    dg = t84_sock(c, T_SOCK_DGRAM, 0UL, "T84: cap K1 DGRAM socket");
+    (void)t84_sa_path(T84_SA, "/kd");
+    (void)t84_bind(c, dg, u_ptr(T84_SA), 6UL, "T84: 槽满 DGRAM bind -> -ENFILE");
+    ck_ret(c, -T_ENFILE, "T84: 槽满 DGRAM bind 是 -ENFILE");
+    (void)t84_unlink(c, "/k0", 0UL, "T84: cap K1 unlink /k0 -> 0");
+    (void)t84_sa_path(T84_SA, "/k8");
+    (void)t84_bind(c, fd, u_ptr(T84_SA), 6UL, "T84: 释放槽后 bind /k8 -> 0");
+
+    /* K2：4 个 sp 用完 -> connect ENFILE */
+    t84_reset(c);
+    srv = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: cap K2 srv");
+    (void)t84_sa_path(T84_SA, "/sp");
+    (void)t84_bind(c, srv, u_ptr(T84_SA), 6UL, "T84: cap K2 srv bind /sp -> 0");
+    (void)t84_listen(c, srv, 4UL, "T84: cap K2 srv listen -> 0");
+    for(i = 0u; i < 4u; i++)
+    {
+        cli = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: cap K2 cli");
+        (void)t84_sa_path(T84_SA, "/sp");
+        (void)t84_connect(c, cli, u_ptr(T84_SA), 6UL, "T84: cap K2 connect -> 0");
+        acc = t84_accept(c, srv, "T84: cap K2 accept -> fd");
+        ck(acc == (int32)(5 + i), "T84: cap K2 accept fd 递增");
+        (void)t84_close(c, cli, "T84: cap K2 close cli -> 0");
+    }
+    cli = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: cap K2 第 5 个 cli");
+    (void)t84_sa_path(T84_SA, "/sp");
+    (void)t84_connect(c, cli, u_ptr(T84_SA), 6UL, "T84: sp 满 connect -> -ENFILE");
+    ck_ret(c, -T_ENFILE, "T84: sp 满 connect 是 -ENFILE");
+    (void)t84_name(c, T_NR_GETSOCKNAME, cli, T84_SAOUT, 100u,
+                   "T84: sp 满失败后 getsockname -> 0");
+    t84_len(2u, "T84: sp 满失败后 getsockname 总长 2");
+    ck(g_user[T84_SAOUT + 2u] == 0xEEu, "T84: sp 满失败 fd 未变");
+    (void)t84_close(c, 5, "T84: cap K2 close acc fd5 -> 0");
+    (void)t84_sa_path(T84_SA, "/sp");
+    (void)t84_connect(c, cli, u_ptr(T84_SA), 6UL, "T84: 释放 sp 后 connect -> 0");
+    acc = t84_accept(c, srv, "T84: cap K2 accept 复用 fd5 -> fd");
+    ck(acc == 5, "T84: cap K2 accept 复用 fd5");
+
+    /* K3：4 个 pending 满 -> 阻塞 connect 重放 */
+    t84_reset(c);
+    srv = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: cap K3 srv");
+    (void)t84_sa_path(T84_SA, "/pq");
+    (void)t84_bind(c, srv, u_ptr(T84_SA), 6UL, "T84: cap K3 srv bind /pq -> 0");
+    (void)t84_listen(c, srv, 4UL, "T84: cap K3 srv listen -> 0");
+    for(i = 0u; i < 4u; i++)
+    {
+        d = t84_sock(c, T_SOCK_STREAM | T_SOCK_NONBLOCK, 0UL, "T84: cap K3 cli");
+        (void)t84_sa_path(T84_SA, "/pq");
+        (void)t84_connect(c, d, u_ptr(T84_SA), 6UL, "T84: cap K3 NONBLOCK connect -> 0");
+    }
+
+    arkrtos_current_task_id = 8;
+    d = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: cap K3 第 5 个阻塞 cli");
+    (void)t84_sa_path(T84_SA, "/pq");
+    g_restart_rc = -1;
+    (void)t84_connect(c, d, u_ptr(T84_SA), 6UL,
+                      "T84: pending 满阻塞 connect 不可重放 -> -EAGAIN");
+    ck_ret(c, -T_EAGAIN, "T84: pending 满不可重放 connect 是 -EAGAIN");
+    ck_u((unsigned long)g_block_calls, 0u, "T84: -EAGAIN 时不睡");
+    g_restart_rc = 0;
+    (void)call(c, T_NR_CONNECT, (unsigned long)d, u_ptr(T84_SA), 6UL, 0UL);
+    ck_pending(c, "T84: pending 满 connect 挂起");
+    ck_u((unsigned long)g_block_calls, 1u, "T84: pending 满 connect 睡一次");
+
+    arkrtos_current_task_id = 7;
+    acc = t84_accept(c, srv, "T84: cap K3 task7 accept -> fd");
+    ck(acc == 9, "T84: cap K3 accept 拿到 fd9");
+    (void)t84_close(c, acc, "T84: cap K3 close fd9 -> 0");
+    (void)t84_close(c, 4, "T84: cap K3 close cli fd4 -> 0");
+
+    arkrtos_current_task_id = 8;
+    (void)call(c, T_NR_CONNECT, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T84: task8 connect 重放成功");
+    ck_u((unsigned long)g_block_calls, 1u, "T84: connect 重放不再睡");
+
+    arkrtos_current_task_id = 7;
+    acc = t84_accept(c, srv, "T84: cap K3 重放后 accept -> fd");
+    ck(acc == 4, "T84: cap K3 重放后 accept 复用 fd4");
+
+    /* K4：4 个 DGRAM 占满 sp */
+    t84_reset(c);
+    d1 = t84_sock(c, T_SOCK_DGRAM, 0UL, "T84: cap K4 d1");
+    d2 = t84_sock(c, T_SOCK_DGRAM, 0UL, "T84: cap K4 d2");
+    d3 = t84_sock(c, T_SOCK_DGRAM, 0UL, "T84: cap K4 d3");
+    d4 = t84_sock(c, T_SOCK_DGRAM, 0UL, "T84: cap K4 d4");
+    ck(d1 == 3 && d2 == 4 && d3 == 5 && d4 == 6, "T84: cap K4 四个 DGRAM 是 fd3..6");
+    (void)call(c, T_NR_SOCKET, T84_AF_UNIX, T_SOCK_DGRAM, 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "T84: 第 5 个 DGRAM -> -ENFILE");
+    t = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: cap K4 STREAM 不受 DGRAM 槽影响");
+    ck(t == 7, "T84: 第 5 个槽 fd7 给 STREAM");
+    (void)t84_close(c, d1, "T84: cap K4 close d1 -> 0");
+    t = t84_sock(c, T_SOCK_DGRAM, 0UL, "T84: cap K4 释放 sp 后 DGRAM 复用 fd3");
+    ck(t == 3, "T84: cap K4 新 DGRAM 复用 fd3");
+
+    /* K5：accept 建 fd 时表满 -> EMFILE 且 pending 不消耗 */
+    t84_reset(c);
+    srv = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: cap K5 srv");
+    (void)t84_sa_path(T84_SA, "/em");
+    (void)t84_bind(c, srv, u_ptr(T84_SA), 6UL, "T84: cap K5 srv bind /em -> 0");
+    (void)t84_listen(c, srv, 4UL, "T84: cap K5 srv listen -> 0");
+    for(i = 0u; i < 4u; i++)
+    {
+        d = t84_sock(c, T_SOCK_STREAM | T_SOCK_NONBLOCK, 0UL, "T84: cap K5 cli");
+        (void)t84_sa_path(T84_SA, "/em");
+        (void)t84_connect(c, d, u_ptr(T84_SA), 6UL, "T84: cap K5 NONBLOCK connect -> 0");
+    }
+    t = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: cap K5 dummy fd8");
+    ck(t == 8, "T84: cap K5 dummy1 是 fd8");
+    t = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: cap K5 dummy fd9");
+    ck(t == 9, "T84: cap K5 dummy2 是 fd9");
+    t = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: cap K5 dummy fd10");
+    ck(t == 10, "T84: cap K5 dummy3 是 fd10");
+    (void)t84_accept(c, srv, "T84: fd 表满 accept -> -EMFILE");
+    ck_ret(c, -T_EMFILE, "T84: fd 表满 accept 是 -EMFILE");
+    (void)t84_close(c, 10, "T84: cap K5 close fd10 -> 0");
+    acc = t84_accept(c, srv, "T84: 腾槽后 accept -> fd");
+    ck(acc == 10, "T84: 腾槽后 accept 返回 fd10");
+}
+
+/* ---- L：RAW 语义、匿名 socketpair 的拒绝面 ---- */
+static void __attribute__((unused)) t84_l_raw(t_ctx *c)
+{
+    int32 r1;
+    int32 s2;
+    int32 r3;
+    int32 d;
+
+    t84_reset(c);
+    r1 = t84_sock(c, T84_SOCK_RAW, 0UL, "T84: raw r1");
+    (void)t84_sa_path(T84_SA, "/r1");
+    (void)t84_bind(c, r1, u_ptr(T84_SA), 6UL, "T84: raw r1 bind /r1 -> 0");
+    (void)t84_name(c, T_NR_GETSOCKNAME, r1, T84_SAOUT, 100u,
+                   "T84: raw getsockname -> 0");
+    t84_len(6u, "T84: raw getsockname 总长 6");
+    t84_is_path(T84_SAOUT, "/r1", "T84: raw getsockname /r1");
+    (void)t84_listen(c, r1, 1UL, "T84: raw listen -> -EOPNOTSUPP");
+    ck_ret(c, -T_EOPNOTSUPP, "T84: raw listen 是 -EOPNOTSUPP");
+
+    (void)call(c, T_NR_CONNECT, (unsigned long)r1, 0UL, 6UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T84: raw connect NULL 地址 -> -EFAULT");
+    (void)t84_connect(c, r1, u_ptr(T84_SA), 1UL, "T84: raw connect alen=1 -> -EINVAL");
+    ck_ret(c, -T_EINVAL, "T84: raw connect alen=1 是 -EINVAL");
+    (void)t84_sa_auto(T84_SA);    (void)t84_connect(c, r1, u_ptr(T84_SA), 2UL,
+                      "T84: raw connect 自动地址 alen=2 -> -EINVAL");
+    ck_ret(c, -T_EINVAL, "T84: raw connect 自动地址是 -EINVAL");
+
+    (void)t84_sa_path(T84_SA, "/nope");
+    (void)t84_connect(c, r1, u_ptr(T84_SA), 8UL,
+                      "T84: raw connect /nope -> -ENOENT");
+    ck_ret(c, -T_ENOENT, "T84: raw connect /nope 是 -ENOENT");
+
+    (void)t84_sa_path(T84_SA, "/r1");
+    (void)t84_connect(c, r1, u_ptr(T84_SA), 6UL, "T84: raw 自连 1 -> 0");
+    ck_ret(c, 0, "T84: raw 自连 1 是 0");
+    (void)t84_connect(c, r1, u_ptr(T84_SA), 6UL, "T84: raw 自连 2 -> 0");
+    ck_ret(c, 0, "T84: raw 自连 2 是 0");
+
+    (void)t84_name(c, T_NR_GETPEERNAME, r1, T84_SAOUT, 100u,
+                   "T84: raw getpeername -> -ENOTCONN");
+    ck_ret(c, -T_ENOTCONN, "T84: raw getpeername 是 -ENOTCONN");
+    (void)t84_sendto(c, r1, T84_BUF, 2UL, 0UL, 0UL, 0UL,
+                     "T84: raw sendto 无地址 -> -ENOTCONN");
+    ck_ret(c, -T_ENOTCONN, "T84: raw sendto 是 -ENOTCONN");
+    (void)t84_recvfrom(c, r1, T84_BUF2, 4u, 0UL, 0UL, 0UL,
+                       "T84: raw recvfrom -> -ENOTCONN");
+    ck_ret(c, -T_ENOTCONN, "T84: raw recvfrom 是 -ENOTCONN");
+    (void)call(c, T_NR_SHUTDOWN, (unsigned long)r1, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOTCONN, "T84: raw shutdown 是 -ENOTCONN");
+    (void)t84_write(c, r1, T84_BUF, 2u, "T84: raw write -> -ENOTCONN");
+    ck_ret(c, -T_ENOTCONN, "T84: raw write 是 -ENOTCONN");
+    (void)t84_read(c, r1, T84_BUF2, 2u, "T84: raw read -> -ENOTCONN");
+    ck_ret(c, -T_ENOTCONN, "T84: raw read 是 -ENOTCONN");
+
+    s2 = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: raw 用例 s2 STREAM");
+    (void)t84_sa_path(T84_SA, "/r2");
+    (void)t84_bind(c, s2, u_ptr(T84_SA), 6UL, "T84: s2 bind /r2 -> 0");
+    ck_ret(c, 0, "T84: s2 bind /r2 是 0");
+    (void)t84_connect(c, r1, u_ptr(T84_SA), 6UL,
+                      "T84: raw connect STREAM /r2 -> -EPROTOTYPE");
+    ck_ret(c, -T_EPROTOTYPE, "T84: raw connect STREAM 目标 是 -EPROTOTYPE");
+
+    r3 = t84_sock(c, T84_SOCK_RAW, 0UL, "T84: raw r3");
+    (void)t84_sa_path(T84_SA, "/r3");
+    (void)t84_bind(c, r3, u_ptr(T84_SA), 6UL, "T84: raw r3 bind /r3 -> 0");
+    ck_ret(c, 0, "T84: raw r3 bind /r3 是 0");
+    (void)t84_close(c, r3, "T84: raw r3 close -> 0");
+    ck_ret(c, 0, "T84: raw r3 close 是 0");
+    (void)t84_connect(c, r1, u_ptr(T84_SA), 6UL,
+                      "T84: raw connect 已关闭 /r3 -> -ECONNREFUSED");
+    ck_ret(c, -T_ECONNREFUSED, "T84: raw connect 已关闭 /r3 是 -ECONNREFUSED");
+    (void)t84_unlink(c, "/r3", 0UL, "T84: unlink /r3 -> 0");
+    ck_ret(c, 0, "T84: unlink /r3 是 0");
+
+    memset(&g_user[T84_SA], 0, 8u);
+    (void)call(c, T_NR_SOCKETPAIR, T84_AF_UNIX, T_SOCK_STREAM, 0UL,
+               u_ptr(T84_SA));
+    ck_ret(c, 0, "T84: 匿名 socketpair(AF_UNIX, STREAM) -> 0");
+    ck(u_get32(T84_SA) == 5u, "T84: socketpair sv[0] 是 fd5");
+    ck(u_get32(T84_SA + 4u) == 6u, "T84: socketpair sv[1] 是 fd6");
+    (void)t84_sa_path(T84_SA, "/xx");
+    (void)t84_bind(c, 5, u_ptr(T84_SA), 5UL,
+                   "T84: 匿名 socketpair bind -> -ENOTSOCK");
+    ck_ret(c, -T_ENOTSOCK, "T84: 匿名 socketpair bind 是 -ENOTSOCK");
+    (void)t84_listen(c, 5, 1UL, "T84: 匿名 socketpair listen -> -ENOTSOCK");
+    ck_ret(c, -T_ENOTSOCK, "T84: 匿名 socketpair listen 是 -ENOTSOCK");
+    (void)t84_sa_path(T84_SA, "/r1");
+    (void)t84_connect(c, 5, u_ptr(T84_SA), 6UL,
+                      "T84: 匿名 socketpair connect -> -ENOTSOCK");
+    ck_ret(c, -T_ENOTSOCK, "T84: 匿名 socketpair connect 是 -ENOTSOCK");
+    (void)t84_name(c, T_NR_GETSOCKNAME, 5, T84_SAOUT, 100u,
+                   "T84: 匿名 socketpair getsockname -> 0");
+    ck_ret(c, 0, "T84: 匿名 socketpair getsockname 是 0");
+    t84_len(2u, "T84: 匿名 socketpair getsockname 总长 2");
+    ck(g_user[T84_SAOUT + 2u] == 0xEEu,
+       "T84: 匿名 socketpair getsockname 尾部哨兵未动");
+
+    d = t84_sock(c, T_SOCK_DGRAM, 0UL, "T84: raw 用例 d DGRAM");
+    (void)t84_sa_path(T84_SA, "/nope");
+    (void)t84_connect(c, d, u_ptr(T84_SA), 8UL,
+                      "T84: dgram SOCKPAIR connect /nope -> -ENOENT");
+    ck_ret(c, -T_ENOENT, "T84: dgram SOCKPAIR connect /nope 是 -ENOENT");
+    (void)t84_sa_path(T84_SA, "/r1");
+    (void)t84_connect(c, d, u_ptr(T84_SA), 6UL,
+                      "T84: dgram connect RAW 目标 -> -EPROTOTYPE");
+    ck_ret(c, -T_EPROTOTYPE, "T84: dgram connect RAW 目标是 -EPROTOTYPE");
+    (void)t84_sa_auto(T84_SA);
+    (void)t84_connect(c, d, u_ptr(T84_SA), 2UL,
+                      "T84: dgram connect 自动地址 -> -EINVAL");
+    ck_ret(c, -T_EINVAL, "T84: dgram connect 自动地址是 -EINVAL");
+
+    (void)t84_close(c, d, "T84: raw 用例 close d -> 0");
+    ck_ret(c, 0, "T84: raw 用例 close d 是 0");
+    (void)t84_close(c, 6, "T84: raw 用例 close fd6 -> 0");
+    ck_ret(c, 0, "T84: raw 用例 close fd6 是 0");
+    (void)t84_close(c, 5, "T84: raw 用例 close fd5 -> 0");
+    ck_ret(c, 0, "T84: raw 用例 close fd5 是 0");
+    (void)t84_close(c, s2, "T84: raw 用例 close s2 -> 0");
+    ck_ret(c, 0, "T84: raw 用例 close s2 是 0");
+    (void)t84_close(c, r1, "T84: raw 用例 close r1 -> 0");
+    ck_ret(c, 0, "T84: raw 用例 close r1 是 0");
+}
+#endif /* ARKRTOS_USE_LINUX_SOCKET == 1 */
+
+static void __attribute__((unused)) t_t84(t_ctx *c)
+{
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    t84_a_create(c);
+    t84_b_bind(c);
+    t84_c_listen(c);
+    t84_d_stream(c);
+    t84_e_block(c);
+    t84_f_seqpacket(c);
+    t84_g_life(c);
+    t84_h_dgram(c);
+    t84_i_opts(c);
+    t84_j_dup(c);
+    t84_k_cap(c);
+    t84_l_raw(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    g_vfs_rc = 0;
+    g_net_reply = 0;
+    g_from_budget = -1;
+    g_to_budget = -1;
+#else
+    (void)c;
+#endif
+}
+/* T84-END */
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 int main(void)
@@ -66588,6 +68260,7 @@ int main(void)
     t_t80(&c);
     t_t82(&c);
     t_t83(&c);
+    t_t84(&c);
 #if (ARKRTOS_USE_PAGING_DEMAND == 1)
     t_mapfixed(&c);
 #endif

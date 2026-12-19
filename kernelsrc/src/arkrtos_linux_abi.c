@@ -894,6 +894,7 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_ESOCKTNOSUPPORT          (94)
 #define LX_EOPNOTSUPP               (95)
 #define LX_EAFNOSUPPORT             (97)
+#define LX_EADDRINUSE               (98)
 #define LX_ECONNABORTED             (103)
 #define LX_ECONNRESET               (104)
 #define LX_ENOBUFS                  (105)
@@ -1087,6 +1088,7 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_FD_LANDLOCK              (20u)   /* T29：landlock 规则集对象 fd */
 #define LX_FD_FANOTIFY              (21u)   /* T75：fanotify 组 fd（受限真实现） */
 #define LX_FD_USERFAULTFD           (22u)   /* T76：userfaultfd 对象 fd（受限真实现） */
+#define LX_FD_UNIX                  (23u)   /* T84：命名 AF_UNIX socket 对象 fd */
 /* socketpair 的地址族：只做本机域，与套接字档无关，永远可用。 */
 #define LX_AF_UNIX                  (1)
 /* socketpair 也用到 type/flags 这几个常量；套接字档关掉时它们不在 LX_AF_INET
@@ -1101,6 +1103,7 @@ static uint32 lx_nr_norm(uint32 nr)
 /* T23：socketpair 报文与端点操作所需常量。SOCK_SEQPACKET 与套接字档无关，
  * 永远可用；MSG_* / SOL_SOCKET / SO_* 在套接字档已定义时走兜底，不重复。 */
 #define LX_SOCK_SEQPACKET           (5)
+#define LX_SOCK_RAW                 (3)
 /* MSG_* 在套接字档只预置了 DONTWAIT，PEEK/TRUNC/NOSIGNAL 仍要逐条兜底；
  * 分开 #ifndef，避免「DONTWAIT 已定义」把整块连带跳过。 */
 #ifndef LX_MSG_DONTWAIT
@@ -1183,6 +1186,15 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_PIDFD_MAX                (2u)
 /* socketpair 对象池：每个占两条管道（ab/ba），上限 4 对。 */
 #define LX_SP_MAX                   (4u)
+/* T84：命名 AF_UNIX socket 对象池与地址上限。LX_UNX_MAX 是同时存在的绑定名
+ * 个数（第 9 个 bind 如实 -ENFILE）；LX_UNX_PEND_MAX 是监听挂起队列深度；
+ * LX_UNX_ADDR_MAX 是 sun_path 缓冲（含结尾 NUL），LX_UNX_SOCKADDR_MAX 是
+ * sockaddr_un 总长上限（2 + 108）。 */
+#define LX_UNX_MAX                  (8u)
+#define LX_UNX_PEND_MAX             (4u)
+#define LX_UNX_ADDR_MAX             (108u)
+#define LX_UNX_SOCKADDR_MAX         (110u)
+#define LX_UNX_NONE                 (0xFFu)
 
 /* 各对象创建时的标志位（数值与 Linux 的 asm-generic 一致；几个族的
  * NONBLOCK/CLOEXEC 恰好同值，但这里仍按族各写一份，读代码时不必反查）。 */
@@ -1660,6 +1672,9 @@ typedef struct
     uint8  pok;
     uint8  pbits;
 #endif
+    /* T84：命名 AF_UNIX socket 的 SOCK_* 类型（STREAM/DGRAM/SEQPACKET/RAW）。
+     * 无条件编译；普通的非 unix fd 恒为 0。 */
+    uint8  uxtype;
     char   path[LX_PATH_MAX];
 } lx_fd_t;
 
@@ -1823,6 +1838,10 @@ typedef struct
     uint8   scm_head;
     uint8   scm_n;
     lx_scm_t scm[LX_SP_SCM_MAX];
+    /* T84：命名 AF_UNIX DGRAM 每条报文的来源地址（payload 长度 0..108；
+     * 长度 0 表示未绑定，输出时只剩 sa_family=AF_UNIX、alen=2）。 */
+    uint8   dg_src_plen[LX_SP_DG_MAX];
+    uint8   dg_src[LX_SP_DG_MAX][LX_UNX_ADDR_MAX];
 } lx_pipe_t;
 
 /* 阻塞等待登记（每个任务最多一处，U-26）。**不放任务自己的进程槽里**：
@@ -1889,8 +1908,123 @@ typedef struct
     uint8 shut_wr;  /* bit0=端点A、bit1=端点B：该端点已 shutdown(SHUT_WR) */
     uint8 passcred; /* T34：bit0=端点A、bit1=端点B：该端点置了 SO_PASSCRED */
     int32 peer_pid; /* T34：socketpair 创建时的任务号（SO_PEERCRED 快照） */
+    /* T84：命名 AF_UNIX 扩展。is_unix=1 表示这条对象挂在命名地址池上或由
+     * 命名 socket 创建；unx_idx 指向它占用的 s_unx 槽（未绑定为 LX_UNX_NONE）。
+     * loc 是本端点 getsockname 的地址载荷（不含 family 两字节），peer 是
+     * getpeername 的地址载荷；plen=0 时输出只剩 family、总长 2。 */
+    uint8 is_unix;
+    uint8 unx_idx;
+    uint8 loc_plen[2];
+    uint8 loc[2][LX_UNX_ADDR_MAX];
+    uint8 peer_ok[2];
+    uint8 peer_plen[2];
+    uint8 peer[2][LX_UNX_ADDR_MAX];
 } lx_sp_t;
 static lx_sp_t s_sp[LX_SP_MAX];
+/* T84：命名 AF_UNIX socket 名字对象池。一个名字在 bind 时占一格，refs 记
+ * 当前有多少个 fd/连接端指着它；fd 关掉后名字仍占（closed=1），直到 unlink
+ * 或全量复位。sp 是绑定后的 DGRAM 对象下标（STREAM 监听为 -1）。 */
+typedef struct
+{
+    uint8 used;
+    uint8 bound;
+    uint8 listening;
+    uint8 closed;
+    uint8 abs;          /* 1 = 抽象名字（sun_path[0] == 0） */
+    uint8 stype;        /* LX_SOCK_STREAM / DGRAM / SEQPACKET / RAW */
+    uint8 namelen;      /* 载荷长度（含 pathname 的结尾 NUL） */
+    uint8 refs;
+    uint8 pend_n;
+    int8  sp;
+    uint8 pend[LX_UNX_PEND_MAX];
+    uint8 name[LX_UNX_ADDR_MAX];
+} lx_unx_t;
+static lx_unx_t s_unx[LX_UNX_MAX];
+static uint32 s_unx_seq;
+static void lx_sp_fd_drop(uint8 sp, uint8 dir);
+static int32 lx_sp_addr_out(unsigned long addr, unsigned long lenp);
+
+static void lx_unx_slot_init(uint8 u)
+{
+    uint32 a;
+
+    if(u >= LX_UNX_MAX) { return; }
+    s_unx[u].used = 0u;
+    s_unx[u].bound = 0u;
+    s_unx[u].listening = 0u;
+    s_unx[u].closed = 0u;
+    s_unx[u].abs = 0u;
+    s_unx[u].stype = 0u;
+    s_unx[u].namelen = 0u;
+    s_unx[u].refs = 0u;
+    s_unx[u].pend_n = 0u;
+    s_unx[u].sp = -1;
+    for(a = 0u; a < LX_UNX_PEND_MAX; a++) { s_unx[u].pend[a] = 0u; }
+    for(a = 0u; a < LX_UNX_ADDR_MAX; a++) { s_unx[u].name[a] = 0u; }
+}
+
+static void lx_unx_slot_free(uint8 u)
+{
+    lx_unx_slot_init(u);
+}
+
+static void lx_unx_obj_inc(uint8 u)
+{
+    if((u < LX_UNX_MAX) && (s_unx[u].used != 0u)) { s_unx[u].refs++; }
+}
+
+static void lx_unx_obj_dec(uint8 u)
+{
+    uint8 k;
+    uint8 n;
+
+    if((u >= LX_UNX_MAX) || (s_unx[u].used == 0u) || (s_unx[u].refs == 0u)) { return; }
+    s_unx[u].refs--;
+    if(s_unx[u].refs != 0u) { return; }
+    if(s_unx[u].bound != 0u)
+    {
+        s_unx[u].closed = 1u;
+        s_unx[u].listening = 0u;
+        n = s_unx[u].pend_n;
+        for(k = 0u; k < n; k++)
+        {
+            uint8 psp = s_unx[u].pend[k];
+
+            s_unx[u].pend[k] = 0u;
+            s_unx[u].pend_n = (uint8)(n - 1u - k);
+            lx_sp_fd_drop(psp, 1u);
+        }
+        s_unx[u].pend_n = 0u;
+    }
+    if((s_unx[u].used != 0u) && (s_unx[u].bound == 0u) && (s_unx[u].sp < 0))
+    {
+        lx_unx_slot_free(u);
+    }
+}
+
+static void lx_unx_sp_freed(uint8 sp)
+{
+    uint32 u;
+
+    for(u = 0u; u < LX_UNX_MAX; u++)
+    {
+        if((s_unx[u].used != 0u) && (s_unx[u].sp == (int8)sp))
+        {
+            s_unx[u].sp = -1;
+            if(s_unx[u].bound != 0u)
+            {
+                s_unx[u].closed = 1u;
+                s_unx[u].listening = 0u;
+            }
+            else if(s_unx[u].refs == 0u)
+            {
+                lx_unx_slot_free((uint8)u);
+            }
+            break;
+        }
+    }
+}
+
 /* 定义在管道段：socketpair 复用管道的唤醒与读写本体。 */
 static void lx_pipe_wake(int32 pi, uint8 dir);
 static void lx_sp_end_add(uint8 sp, uint8 dir);
@@ -3326,6 +3460,7 @@ static void lx_obj_inc(uint8 kind, uint8 idx)
     switch(kind)
     {
     case LX_FD_SOCKPAIR: return;    /* 管道计数由 lx_sp_end_add 记，不双计 */
+    case LX_FD_UNIX: lx_unx_obj_inc(idx); return;
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     case LX_FD_EVENTFD: if((idx < LX_EVFD_MAX) && (s_evfd[idx].used != 0u)) { s_evfd[idx].refs++; } return;
     case LX_FD_TIMERFD: if((idx < LX_TFD_MAX) && (s_tfd[idx].used != 0u)) { s_tfd[idx].refs++; } return;
@@ -3353,6 +3488,7 @@ static void lx_obj_dec(uint8 kind, uint8 idx)
     switch(kind)
     {
     case LX_FD_SOCKPAIR: return;    /* 管道计数由 lx_sp_end_drop 记，不双计 */
+    case LX_FD_UNIX: lx_unx_obj_dec(idx); return;
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     case LX_FD_EVENTFD:
         if((idx < LX_EVFD_MAX) && (s_evfd[idx].used != 0u) && (s_evfd[idx].refs > 0u))
@@ -4561,7 +4697,7 @@ static void lx_proc_zero(uint32 slot)
         {
             if(s_proc[slot].fd[i].kind == LX_FD_SOCKPAIR)
             {
-                lx_sp_end_drop(s_proc[slot].fd[i].pipe, s_proc[slot].fd[i].wr);
+                lx_sp_fd_drop(s_proc[slot].fd[i].pipe, s_proc[slot].fd[i].wr);
             }
             else if(lx_obj_kind(s_proc[slot].fd[i].kind) != 0u)
             {
@@ -4604,6 +4740,7 @@ static void lx_proc_zero(uint32 slot)
         s_proc[slot].fd[i].path[0] = 0;
         s_proc[slot].fd[i].wr   = 0u;
         s_proc[slot].fd[i].cloexec = 0u;
+        s_proc[slot].fd[i].uxtype = 0u;
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
         s_proc[slot].fd[i].net    = 0u;
         s_proc[slot].fd[i].stype  = 0u;
@@ -5084,6 +5221,7 @@ static void lx_fd_clone_fromp(const lx_fd_t *srcf, uint32 dst)
     s_fd[dst].wr      = srcf->wr;
     s_fd[dst].cloexec = 0u;     /* Linux：dup 出来的副本不带 FD_CLOEXEC */
     s_fd[dst].size    = srcf->size;
+    s_fd[dst].uxtype  = srcf->uxtype;
     /* T38：dup 出来的是**同一份打开文件描述**（偏移 / 状态标志 / owner 都在
      * s_ofd 条目里，ofdi 与 ofd 原样复制，引用 +1），flock 因此共享一把锁。 */
     s_fd[dst].ofdi    = srcf->ofdi;
@@ -5162,6 +5300,7 @@ static uint32 lx_sock_refs(uint32 slot, uint32 handle)
 static int32 lx_pipe_alloc(void)
 {
     uint32 i;
+    uint32 k;
 
     for(i = 0u; i < LX_PIPE_MAX; i++)
     {
@@ -5172,6 +5311,11 @@ static int32 lx_pipe_alloc(void)
             s_pipe[i].dg_n = 0u;
             s_pipe[i].scm_head = 0u;
             s_pipe[i].scm_n = 0u;
+            for(k = 0u; k < LX_SP_DG_MAX; k++)
+            {
+                s_pipe[i].dg_len[k] = 0u;
+                s_pipe[i].dg_src_plen[k] = 0u;
+            }
             return (int32)i;
         }
     }
@@ -5761,6 +5905,8 @@ static void lx_sp_end_add(uint8 sp, uint8 dir)
 static void lx_sp_end_drop(uint8 sp, uint8 dir)
 {
     int32 ab, ba, rpi, wpi;
+    uint32 k;
+    uint8 was_unix;
 
     if((sp >= LX_SP_MAX) || (s_sp[sp].used == 0u)) { return; }
     ab = (int32)s_sp[sp].ab;
@@ -5782,6 +5928,12 @@ static void lx_sp_end_drop(uint8 sp, uint8 dir)
     {
         s_pipe[ab].used = 0u; s_pipe[ab].count = 0u;
         s_pipe[ab].head = 0u; s_pipe[ab].tail = 0u;
+        s_pipe[ab].dg_head = 0u; s_pipe[ab].dg_n = 0u;
+        for(k = 0u; k < LX_SP_DG_MAX; k++)
+        {
+            s_pipe[ab].dg_len[k] = 0u;
+            s_pipe[ab].dg_src_plen[k] = 0u;
+        }
         lx_scm_flush_pipe(ab);
     }
     if((ba >= 0) && (ba < (int32)LX_PIPE_MAX) && (s_pipe[ba].used != 0u) &&
@@ -5789,13 +5941,55 @@ static void lx_sp_end_drop(uint8 sp, uint8 dir)
     {
         s_pipe[ba].used = 0u; s_pipe[ba].count = 0u;
         s_pipe[ba].head = 0u; s_pipe[ba].tail = 0u;
+        s_pipe[ba].dg_head = 0u; s_pipe[ba].dg_n = 0u;
+        for(k = 0u; k < LX_SP_DG_MAX; k++)
+        {
+            s_pipe[ba].dg_len[k] = 0u;
+            s_pipe[ba].dg_src_plen[k] = 0u;
+        }
         lx_scm_flush_pipe(ba);
     }
     if(((ab < 0) || (s_pipe[ab].used == 0u)) &&
        ((ba < 0) || (s_pipe[ba].used == 0u)))
     {
+        was_unix = s_sp[sp].is_unix;
         s_sp[sp].used = 0u;
+        s_sp[sp].is_unix = 0u;
+        s_sp[sp].unx_idx = LX_UNX_NONE;
+        s_sp[sp].loc_plen[0] = 0u;
+        s_sp[sp].loc_plen[1] = 0u;
+        s_sp[sp].peer_ok[0] = 0u;
+        s_sp[sp].peer_ok[1] = 0u;
+        s_sp[sp].peer_plen[0] = 0u;
+        s_sp[sp].peer_plen[1] = 0u;
+        if(was_unix != 0u) { lx_unx_sp_freed(sp); }
     }
+}
+
+/* T84：关一个端点的引用；命名 DGRAM 只有一个 fd 端（ep0），关掉它时 ep1 只是
+ * 初始化时记的占位，必须一起退掉，否则两条管道永远各剩一半、对象槽泄漏。 */
+static void lx_sp_fd_drop(uint8 sp, uint8 dir)
+{
+    int32 ab, ba;
+
+    if((sp >= LX_SP_MAX) || (s_sp[sp].used == 0u)) { return; }
+    if((dir == 0u) && (s_sp[sp].is_unix != 0u) &&
+       (s_sp[sp].stype == (uint8)LX_SOCK_DGRAM))
+    {
+        ab = (int32)s_sp[sp].ab;
+        ba = (int32)s_sp[sp].ba;
+        lx_sp_end_drop(sp, dir);
+        if((s_sp[sp].used != 0u) &&
+           (((ab < 0) || (ab >= (int32)LX_PIPE_MAX) || (s_pipe[ab].used == 0u) ||
+             (s_pipe[ab].writers == 0u)) ||
+            ((ba < 0) || (ba >= (int32)LX_PIPE_MAX) || (s_pipe[ba].used == 0u) ||
+             (s_pipe[ba].readers == 0u))))
+        {
+            lx_sp_end_drop(sp, 1u);
+        }
+        return;
+    }
+    lx_sp_end_drop(sp, dir);
 }
 
 /* --------------------------------------------- T31：socketpair 上的控制消息（SCM）
@@ -5865,7 +6059,7 @@ static void lx_scm_ref_dec(const lx_fd_t *f)
     }
     else if(kind == LX_FD_SOCKPAIR)
     {
-        lx_sp_end_drop(f->pipe, f->wr);
+        lx_sp_fd_drop(f->pipe, f->wr);
     }
     else if(lx_obj_kind(kind) != 0u)
     {
@@ -6157,6 +6351,74 @@ static uint8 lx_scm_peek_cred(int32 pi, uint32 nbytes, uint8 whole_msg, int32 *p
 
 #endif
 
+/* T84：清空一个 s_sp 槽（含命名地址扩展字段）。 */
+static void lx_sp_clear(uint32 sp)
+{
+    uint32 e;
+    uint32 a;
+
+    if(sp >= LX_SP_MAX) { return; }
+    s_sp[sp].used = 0u;
+    s_sp[sp].ab = 0u;
+    s_sp[sp].ba = 0u;
+    s_sp[sp].stype = 0u;
+    s_sp[sp].shut_rd = 0u;
+    s_sp[sp].shut_wr = 0u;
+    s_sp[sp].passcred = 0u;
+    s_sp[sp].peer_pid = 0;
+    s_sp[sp].is_unix = 0u;
+    s_sp[sp].unx_idx = LX_UNX_NONE;
+    for(e = 0u; e < 2u; e++)
+    {
+        s_sp[sp].loc_plen[e] = 0u;
+        s_sp[sp].peer_ok[e] = 0u;
+        s_sp[sp].peer_plen[e] = 0u;
+        for(a = 0u; a < LX_UNX_ADDR_MAX; a++)
+        {
+            s_sp[sp].loc[e][a] = 0u;
+            s_sp[sp].peer[e][a] = 0u;
+        }
+    }
+}
+
+/* T84：分配一对管道并初始化 s_sp 槽（原 lx_socketpair 的内联块抽出来，
+ * 命名 AF_UNIX 的连接与 DGRAM 对象也走同一份）。成功返回 sp 下标，失败为负。 */
+static int32 lx_sp_new(uint8 stype)
+{
+    int32 sp;
+    int32 ab;
+    int32 ba;
+
+    for(sp = 0; sp < (int32)LX_SP_MAX; sp++)
+    {
+        if(s_sp[sp].used == 0u) { break; }
+    }
+    if(sp >= (int32)LX_SP_MAX) { return -LX_ENFILE; }
+
+    ab = lx_pipe_alloc();
+    if(ab < 0) { return -LX_ENFILE; }
+    s_pipe[ab].used = 1u;       /* 先占住：lx_pipe_alloc 不置 used，否则 ba 会拿回同一条 */
+    ba = lx_pipe_alloc();
+    if(ba < 0) { s_pipe[ab].used = 0u; return -LX_ENFILE; }
+
+    /* ab：A 写 / B 读 → writers=1(A)、readers=1(B)
+     * ba：B 写 / A 读 → writers=1(B)、readers=1(A) */
+    s_pipe[ab].used = 1u; s_pipe[ab].readers = 1u; s_pipe[ab].writers = 1u;
+    s_pipe[ab].head = 0u; s_pipe[ab].tail = 0u; s_pipe[ab].count = 0u;
+    s_pipe[ab].dg_head = 0u; s_pipe[ab].dg_n = 0u;
+    s_pipe[ba].used = 1u; s_pipe[ba].readers = 1u; s_pipe[ba].writers = 1u;
+    s_pipe[ba].head = 0u; s_pipe[ba].tail = 0u; s_pipe[ba].count = 0u;
+    s_pipe[ba].dg_head = 0u; s_pipe[ba].dg_n = 0u;
+
+    lx_sp_clear((uint32)sp);
+    s_sp[sp].used = 1u;
+    s_sp[sp].ab = (uint8)ab;
+    s_sp[sp].ba = (uint8)ba;
+    s_sp[sp].stype = stype;
+    s_sp[sp].peer_pid = (int32)arkrtos_current_task_id;
+    return sp;
+}
+
 static int32 lx_socketpair(void *p_ctx)
 {
     uint32 domain = (uint32)ARKRTOS_SVC_ARG(p_ctx, 0u);
@@ -6183,35 +6445,10 @@ static int32 lx_socketpair(void *p_ctx)
     }
     if(proto != 0u) { return -LX_EPROTONOSUPPORT; }
 
-    for(sp = 0; sp < (int32)LX_SP_MAX; sp++)
-    {
-        if(s_sp[sp].used == 0u) { break; }
-    }
-    if(sp >= (int32)LX_SP_MAX) { return -LX_ENFILE; }
-
-    ab = lx_pipe_alloc();
-    if(ab < 0) { return -LX_ENFILE; }
-    s_pipe[ab].used = 1u;       /* 先占住：lx_pipe_alloc 不置 used，否则 ba 会拿回同一条 */
-    ba = lx_pipe_alloc();
-    if(ba < 0) { s_pipe[ab].used = 0u; return -LX_ENFILE; }
-
-    /* ab：A 写 / B 读 → writers=1(A)、readers=1(B)
-     * ba：B 写 / A 读 → writers=1(B)、readers=1(A) */
-    s_pipe[ab].used = 1u; s_pipe[ab].readers = 1u; s_pipe[ab].writers = 1u;
-    s_pipe[ab].head = 0u; s_pipe[ab].tail = 0u; s_pipe[ab].count = 0u;
-    s_pipe[ab].dg_head = 0u; s_pipe[ab].dg_n = 0u;
-    s_pipe[ba].used = 1u; s_pipe[ba].readers = 1u; s_pipe[ba].writers = 1u;
-    s_pipe[ba].head = 0u; s_pipe[ba].tail = 0u; s_pipe[ba].count = 0u;
-    s_pipe[ba].dg_head = 0u; s_pipe[ba].dg_n = 0u;
-
-    s_sp[sp].used = 1u;
-    s_sp[sp].ab = (uint8)ab;
-    s_sp[sp].ba = (uint8)ba;
-    s_sp[sp].stype = (uint8)stype;
-    s_sp[sp].shut_rd = 0u;
-    s_sp[sp].shut_wr = 0u;
-    s_sp[sp].passcred = 0u;
-    s_sp[sp].peer_pid = (int32)arkrtos_current_task_id;
+    sp = lx_sp_new((uint8)stype);
+    if(sp < 0) { return sp; }
+    ab = (int32)s_sp[sp].ab;
+    ba = (int32)s_sp[sp].ba;
 
     i0 = lx_fd_free_idx();
     if(i0 < 0)
@@ -6247,11 +6484,13 @@ static int32 lx_socketpair(void *p_ctx)
     s_fd[i0].used = 1u; s_fd[i0].kind = LX_FD_SOCKPAIR; s_fd[i0].pipe = (uint8)sp;
     s_fd[i0].wr = 0u; s_fd[i0].size = 0u;
     s_fd[i0].path[0] = 0;
+    s_fd[i0].uxtype = 0u;
     s_fd[i0].cloexec = ((type & (uint32)LX_SOCK_CLOEXEC) != 0u) ? 1u : 0u;
 
     s_fd[i1].used = 1u; s_fd[i1].kind = LX_FD_SOCKPAIR; s_fd[i1].pipe = (uint8)sp;
     s_fd[i1].wr = 1u; s_fd[i1].size = 0u;
     s_fd[i1].path[0] = 0;
+    s_fd[i1].uxtype = 0u;
     s_fd[i1].cloexec = s_fd[i0].cloexec;
 
     fds[0] = (int32)(3 + i0);
@@ -6341,6 +6580,11 @@ static int32 lx_sp_scm_record(uint8 sp, uint8 ep, uint32 nbytes,
     uint8 has_cred = 0u;
     int32 ccpid = 0;
 
+    if((sp < LX_SP_MAX) && (s_sp[sp].used != 0u) && (s_sp[sp].is_unix != 0u) &&
+       (s_sp[sp].stype == (uint8)LX_SOCK_DGRAM))
+    {
+        return 0;
+    }
     if(has_explicit != 0u)
     {
         has_cred = 1u;
@@ -6456,6 +6700,388 @@ static int32 lx_kb_in(uint8 *kbuf, unsigned long ua, uint32 off,
         return 0;
     }
     return (arkrtos_copy_from_user(dst, (const void *)(unsigned long)(ua + off), n) != 0) ? -1 : 0;
+}
+
+/* ------------------------------------------------- T84：命名 AF_UNIX 地址与操作
+ * 地址载荷 = sockaddr_un 去掉 family 两字节后的部分：pathname 含结尾 NUL，
+ * 抽象名以首字节 0 开头且长度即有效长度。下面的助手全是无条件编译的：
+ * socketpair 与命名 DGRAM 的读写/端点操作路径都要用它们。 */
+
+/* 按用户给的 alen 容量把 AF_UNIX 地址写回用户表（截断但回写真实总长）。 */
+static int32 lx_sa_out_payload(unsigned long addr, unsigned long lenp,
+                               const uint8 *payload, uint32 plen)
+{
+    uint8  buf[LX_UNX_SOCKADDR_MAX];
+    uint32 alen;
+    uint32 total;
+    uint32 n;
+    uint32 i;
+
+    if((addr == 0ul) || (lenp == 0ul)) { return -LX_EFAULT; }
+    if(arkrtos_copy_from_user(&alen, (const void *)lenp, 4u) != 0) { return -LX_EFAULT; }
+    if(plen > (uint32)LX_UNX_ADDR_MAX) { plen = (uint32)LX_UNX_ADDR_MAX; }
+    total = 2u + plen;
+    buf[0] = (uint8)((uint32)LX_AF_UNIX & 0xFFu);
+    buf[1] = (uint8)(((uint32)LX_AF_UNIX >> 8) & 0xFFu);
+    for(i = 0u; i < plen; i++) { buf[2u + i] = payload[i]; }
+    n = (alen < total) ? alen : total;
+    if(n > 0u)
+    {
+        if(arkrtos_copy_to_user((void *)addr, buf, n) != 0) { return -LX_EFAULT; }
+    }
+    if(arkrtos_copy_to_user((void *)lenp, &total, 4u) != 0) { return -LX_EFAULT; }
+    return 0;
+}
+
+static int32 lx_unx_find_name(const uint8 *payload, uint32 plen)
+{
+    uint32 i;
+
+    for(i = 0u; i < LX_UNX_MAX; i++)
+    {
+        if((s_unx[i].used != 0u) && (s_unx[i].bound != 0u) &&
+           ((uint32)s_unx[i].namelen == plen))
+        {
+            uint32 k;
+            uint8 same = 1u;
+
+            for(k = 0u; k < plen; k++)
+            {
+                if(s_unx[i].name[k] != payload[k]) { same = 0u; break; }
+            }
+            if(same != 0u) { return (int32)i; }
+        }
+    }
+    return -1;
+}
+
+/* 解析用户给的 sockaddr_un。allow_auto=1 且 alen==2 时自动生成一个唯一的
+ * 6 字节抽象名（getsockname 总长 8）。成功填 payload/plen/abs；错误为负 errno。 */
+static int32 lx_unx_sa_in(unsigned long ua, uint32 alen, uint8 allow_auto,
+                          uint8 *payload, uint32 *p_plen, uint8 *p_abs)
+{
+    uint8  buf[LX_UNX_SOCKADDR_MAX];
+    uint32 paylen;
+    uint32 l;
+    uint32 i;
+
+    if(ua == 0ul) { return -LX_EFAULT; }
+    if((alen < 2u) || (alen > (uint32)LX_UNX_SOCKADDR_MAX)) { return -LX_EINVAL; }
+    if(arkrtos_copy_from_user(buf, (const void *)ua, alen) != 0) { return -LX_EFAULT; }
+    if(((uint32)buf[0] | ((uint32)buf[1] << 8)) != (uint32)LX_AF_UNIX) { return -LX_EINVAL; }
+    if(alen == 2u)
+    {
+        if(allow_auto == 0u) { return -LX_EINVAL; }
+        for(;;)
+        {
+            uint32 seq = ++s_unx_seq;
+            uint8  cand[6];
+
+            cand[0] = 0u;
+            cand[1] = (uint8)(seq & 0xFFu);
+            cand[2] = (uint8)((seq >> 8) & 0xFFu);
+            cand[3] = (uint8)((seq >> 16) & 0xFFu);
+            cand[4] = (uint8)((seq >> 24) & 0xFFu);
+            cand[5] = 0x54u;
+            if(lx_unx_find_name(cand, 6u) < 0)
+            {
+                for(i = 0u; i < 6u; i++) { payload[i] = cand[i]; }
+                *p_plen = 6u;
+                *p_abs = 1u;
+                return 0;
+            }
+        }
+    }
+    paylen = alen - 2u;
+    if(buf[2] == 0u)
+    {
+        uint8 nz = 0u;
+
+        for(i = 0u; i < paylen; i++)
+        {
+            if(buf[2u + i] != 0u) { nz = 1u; break; }
+        }
+        if(nz == 0u) { return -LX_EINVAL; }
+        if(paylen > (uint32)(LX_UNX_ADDR_MAX - 1u)) { return -LX_EINVAL; }
+        for(i = 0u; i < paylen; i++) { payload[i] = buf[2u + i]; }
+        *p_plen = paylen;
+        *p_abs = 1u;
+        return 0;
+    }
+    l = 0u;
+    while((l < paylen) && (buf[2u + l] != 0u)) { l++; }
+    if(l == 0u) { return -LX_EINVAL; }
+    if(l > (uint32)(LX_UNX_ADDR_MAX - 1u)) { return -LX_EINVAL; }
+    for(i = 0u; i < l; i++) { payload[i] = buf[2u + i]; }
+    payload[l] = 0u;
+    *p_plen = l + 1u;
+    *p_abs = 0u;
+    return 0;
+}
+
+/* 端点地址输出：命名 unix 走 loc/peer 载荷；匿名 socketpair 保持原实现。 */
+static int32 lx_sp_addr_out_ep(uint8 sp, uint8 ep, uint8 peer,
+                               unsigned long addr, unsigned long lenp)
+{
+    int32 rpi;
+    int32 wpi;
+
+    if((sp >= LX_SP_MAX) || (s_sp[sp].used == 0u)) { return -LX_EBADF; }
+    if(s_sp[sp].is_unix != 0u)
+    {
+        if(peer != 0u)
+        {
+            if(s_sp[sp].peer_ok[ep] == 0u) { return -LX_ENOTCONN; }
+            return lx_sa_out_payload(addr, lenp, s_sp[sp].peer[ep],
+                                     (uint32)s_sp[sp].peer_plen[ep]);
+        }
+        return lx_sa_out_payload(addr, lenp, s_sp[sp].loc[ep],
+                                 (uint32)s_sp[sp].loc_plen[ep]);
+    }
+    if(peer != 0u)
+    {
+        rpi = lx_sp_rch(sp, ep);
+        wpi = lx_sp_wch(sp, ep);
+        if((s_pipe[wpi].readers == 0u) && (s_pipe[rpi].writers == 0u))
+        {
+            return -LX_ENOTCONN;
+        }
+    }
+    return lx_sp_addr_out(addr, lenp);
+}
+
+/* 取本次读/收对应的来源地址：命名 DGRAM 看队首报文的 dg_src；连接型看 peer。 */
+static void lx_sp_src_snapshot(uint8 sp, uint8 ep, uint8 *src, uint32 *p_plen)
+{
+    uint32 i;
+
+    *p_plen = 0u;
+    if((sp >= LX_SP_MAX) || (s_sp[sp].used == 0u) || (s_sp[sp].is_unix == 0u)) { return; }
+    if(s_sp[sp].stype == (uint8)LX_SOCK_DGRAM)
+    {
+        int32 rpi = lx_sp_rch(sp, ep);
+
+        if((rpi >= 0) && (rpi < (int32)LX_PIPE_MAX) &&
+           (s_pipe[rpi].used != 0u) && (s_pipe[rpi].dg_n > 0u))
+        {
+            uint8  head = s_pipe[rpi].dg_head;
+            uint32 plen = (uint32)s_pipe[rpi].dg_src_plen[head];
+
+            if(plen > (uint32)LX_UNX_ADDR_MAX) { plen = (uint32)LX_UNX_ADDR_MAX; }
+            *p_plen = plen;
+            for(i = 0u; i < plen; i++) { src[i] = s_pipe[rpi].dg_src[head][i]; }
+        }
+        return;
+    }
+    if(s_sp[sp].peer_ok[ep] != 0u)
+    {
+        uint32 plen = (uint32)s_sp[sp].peer_plen[ep];
+
+        if(plen > (uint32)LX_UNX_ADDR_MAX) { plen = (uint32)LX_UNX_ADDR_MAX; }
+        *p_plen = plen;
+        for(i = 0u; i < plen; i++) { src[i] = s_sp[sp].peer[ep][i]; }
+    }
+}
+
+/* 命名 AF_UNIX DGRAM 的发送本体（write/sendto/sendmsg 共用）。connected=1
+ * 表示已连接写到固定对端（错误回 ECONNREFUSED），0 表示按目标名字解析。 */
+static int32 lx_unx_dgram_send(void *p_ctx, int32 me, uint8 sp, uint8 ep,
+                               unsigned long ua, uint32 want, uint32 flags,
+                               uint8 *kbuf, uint8 nb,
+                               const uint8 *to, uint32 tolen, uint8 connected)
+{
+    int32 t;
+    uint8 tsp;
+    int32 tpi;
+    uint8 tmp[LX_PIPE_BUF];
+    uint32 j;
+    uint32 slot;
+
+    (void)flags;
+    if((sp >= LX_SP_MAX) || (s_sp[sp].used == 0u))
+    {
+        lx_pipe_forget(me);
+        return -LX_EBADF;
+    }
+    t = lx_unx_find_name(to, tolen);
+    if(t < 0)
+    {
+        lx_pipe_forget(me);
+        return (connected != 0u) ? -LX_ECONNREFUSED : -LX_ENOENT;
+    }
+    if(s_unx[t].stype != (uint8)LX_SOCK_DGRAM)
+    {
+        lx_pipe_forget(me);
+        return -LX_EPROTOTYPE;
+    }
+    if((s_unx[t].closed != 0u) || (s_unx[t].sp < 0) ||
+       (s_unx[t].sp >= (int8)LX_SP_MAX) ||
+       (s_sp[(uint8)s_unx[t].sp].used == 0u))
+    {
+        lx_pipe_forget(me);
+        return -LX_ECONNREFUSED;
+    }
+    tsp = (uint8)s_unx[t].sp;
+    tpi = lx_sp_rch(tsp, 0u);
+    if((tpi < 0) || (tpi >= (int32)LX_PIPE_MAX) || (s_pipe[tpi].used == 0u))
+    {
+        lx_pipe_forget(me);
+        return -LX_ECONNREFUSED;
+    }
+    if(want > (uint32)LX_PIPE_BUF)
+    {
+        lx_pipe_forget(me);
+        return -LX_EMSGSIZE;
+    }
+    if((s_pipe[tpi].dg_n >= LX_SP_DG_MAX) ||
+       ((uint32)s_pipe[tpi].count + want > (uint32)LX_PIPE_BUF))
+    {
+        if(nb != 0u) { lx_pipe_forget(me); return -LX_EAGAIN; }
+        if(lx_sig_pending_unblocked() != 0u) { lx_pipe_forget(me); return -LX_EINTR; }
+        return lx_pipe_sleep(p_ctx, me, tpi, 1u, 0u);
+    }
+    if(want > 0u)
+    {
+        if(lx_kb_in(kbuf, ua, 0u, tmp, want) != 0)
+        {
+            lx_pipe_forget(me);
+            return -LX_EFAULT;
+        }
+        for(j = 0u; j < want; j++)
+        {
+            s_pipe[tpi].buf[s_pipe[tpi].head] = tmp[j];
+            s_pipe[tpi].head = (uint16)(((uint32)s_pipe[tpi].head + 1u) %
+                                        (uint32)LX_PIPE_BUF);
+            s_pipe[tpi].count++;
+        }
+    }
+    slot = ((uint32)s_pipe[tpi].dg_head + (uint32)s_pipe[tpi].dg_n) %
+           (uint32)LX_SP_DG_MAX;
+    s_pipe[tpi].dg_len[slot] = (uint16)want;
+    s_pipe[tpi].dg_src_plen[slot] = s_sp[sp].loc_plen[ep];
+    for(j = 0u; j < (uint32)s_sp[sp].loc_plen[ep]; j++)
+    {
+        s_pipe[tpi].dg_src[slot][j] = s_sp[sp].loc[ep][j];
+    }
+    s_pipe[tpi].dg_n++;
+    lx_pipe_forget(me);
+    lx_pipe_wake(tpi, 0u);
+    return (int32)want;
+}
+
+/* T84：未绑定/未连接的命名 socket（LX_FD_UNIX）上的端点操作：getsockname
+ * 回绑定名，其余连接型操作如实 -ENOTCONN；setsockopt/getsockopt 只认
+ * SOL_SOCKET 的 SO_TYPE/SO_DOMAIN/SO_ERROR/SO_PASSCRED。 */
+static int32 lx_unx_fd_op(void *p_ctx, int32 idx, uint32 op)
+{
+    uint8 u = s_fd[idx].pipe;
+
+    switch(op)
+    {
+    case 0u: /* getsockname */
+        {
+            unsigned long addr = ARKRTOS_SVC_ARG(p_ctx, 1u);
+            unsigned long lenp = ARKRTOS_SVC_ARG(p_ctx, 2u);
+
+            if((u < LX_UNX_MAX) && (s_unx[u].used != 0u) && (s_unx[u].namelen != 0u))
+            {
+                return lx_sa_out_payload(addr, lenp, s_unx[u].name,
+                                         (uint32)s_unx[u].namelen);
+            }
+            return lx_sa_out_payload(addr, lenp, (const uint8 *)0, 0u);
+        }
+    case 1u: /* getpeername */
+    case 2u: /* sendto */
+    case 3u: /* recvfrom */
+    case 6u: /* shutdown */
+        return -LX_ENOTCONN;
+    case 4u: /* setsockopt */
+        {
+            uint32 level = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+            uint32 opt   = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+            unsigned long optval = ARKRTOS_SVC_ARG(p_ctx, 3u);
+            unsigned long optlen = ARKRTOS_SVC_ARG(p_ctx, 4u);
+            int32 v = 0;
+
+            if((level != (uint32)LX_SOL_SOCKET) || (opt != (uint32)LX_SO_PASSCRED))
+            {
+                return -LX_ENOPROTOOPT;
+            }
+            if(optlen < 4ul) { return -LX_EINVAL; }
+            if((optval == 0ul) ||
+               (arkrtos_copy_from_user(&v, (const void *)optval, 4u) != 0))
+            {
+                return -LX_EFAULT;
+            }
+            return 0;
+        }
+    case 5u: /* getsockopt */
+        {
+            uint32 level = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
+            uint32 opt   = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+            unsigned long val = ARKRTOS_SVC_ARG(p_ctx, 3u);
+            unsigned long lenp = ARKRTOS_SVC_ARG(p_ctx, 4u);
+            uint32 v;
+            uint32 four = 4u;
+
+            if(level != (uint32)LX_SOL_SOCKET) { return -LX_ENOPROTOOPT; }
+            if(val == 0ul) { return -LX_EFAULT; }
+            if(opt == (uint32)LX_SO_TYPE) { v = (uint32)s_fd[idx].uxtype; }
+            else if(opt == (uint32)LX_SO_DOMAIN) { v = (uint32)LX_AF_UNIX; }
+            else if(opt == (uint32)LX_SO_ERROR) { v = 0u; }
+            else { return -LX_ENOPROTOOPT; }
+            if(arkrtos_copy_to_user((void *)val, &v, 4u) != 0)
+            {
+                return -LX_EFAULT;
+            }
+            if((lenp != 0ul) &&
+               (arkrtos_copy_to_user((void *)lenp, &four, 4u) != 0))
+            {
+                return -LX_EFAULT;
+            }
+            return 0;
+        }
+    default:
+        break;
+    }
+    return -LX_EINVAL;
+}
+
+/* unlinkat 摘掉一个 pathname 命名 socket：VFS 里本来就没有这个文件，命中
+ * 命名池就把绑定名释放并回 0。返回 1 表示确有一个 unix 名字被摘掉。 */
+static uint8 lx_unx_unbind_path(const char *path)
+{
+    uint32 len = 0u;
+    uint32 u;
+
+    while((len < (uint32)LX_UNX_ADDR_MAX) && (path[len] != 0)) { len++; }
+    if((len == 0u) || (len > (uint32)(LX_UNX_ADDR_MAX - 1u))) { return 0u; }
+    for(u = 0u; u < LX_UNX_MAX; u++)
+    {
+        if((s_unx[u].used != 0u) && (s_unx[u].bound != 0u) &&
+           (s_unx[u].abs == 0u) && ((uint32)s_unx[u].namelen == len + 1u))
+        {
+            uint32 k;
+            uint8 same = 1u;
+
+            for(k = 0u; k < len; k++)
+            {
+                if(s_unx[u].name[k] != (uint8)path[k]) { same = 0u; break; }
+            }
+            if(same != 0u)
+            {
+                s_unx[u].bound = 0u;
+                s_unx[u].listening = 0u;
+                s_unx[u].closed = 0u;
+                if((s_unx[u].refs == 0u) && (s_unx[u].sp < 0))
+                {
+                    lx_unx_slot_free((uint8)u);
+                }
+                return 1u;
+            }
+        }
+    }
+    return 0u;
 }
 
 static int32 lx_sp_read_f(void *p_ctx, const lx_fd_t *f,
@@ -6624,6 +7250,19 @@ static int32 lx_sp_write_f(void *p_ctx, const lx_fd_t *f,
                   ((lx_ofd_f(f)->fl & (uint16)LX_O_NONBLOCK) != 0u) ||
                   ((flags & (uint32)LX_MSG_DONTWAIT) != 0u)) ? 1u : 0u);
     nosig = ((flags & (uint32)LX_MSG_NOSIGNAL) != 0u) ? 1u : 0u;
+
+    /* T84：命名 DGRAM 没有对端的两条管道方向语义，写走目标收件队列。 */
+    if((s_sp[sp].is_unix != 0u) && (s_sp[sp].stype == (uint8)LX_SOCK_DGRAM))
+    {
+        if(s_sp[sp].peer_ok[ep] == 0u)
+        {
+            lx_pipe_forget(me);
+            return -LX_ENOTCONN;
+        }
+        return lx_unx_dgram_send(p_ctx, me, sp, ep, ua, want, flags, kbuf, nb,
+                                 s_sp[sp].peer[ep],
+                                 (uint32)s_sp[sp].peer_plen[ep], 1u);
+    }
 
     /* 本端 SHUT_WR：再也写不出去。 */
     if((s_sp[sp].shut_wr & epbit) != 0u)
@@ -6796,35 +7435,42 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
     uint8 ep = s_fd[idx].wr;
     uint8 epbit = lx_sp_epbit(ep);
     uint8 peerbit = lx_sp_epbit((uint8)(ep ^ 1u));
-    int32 rpi = lx_sp_rch(sp, ep);
-    int32 wpi = lx_sp_wch(sp, ep);
 
     switch(op)
     {
     case 0u: /* getsockname */
     case 1u: /* getpeername */
-        {
-            unsigned long addr = ARKRTOS_SVC_ARG(p_ctx, 1u);
-            unsigned long lenp = ARKRTOS_SVC_ARG(p_ctx, 2u);
-
-            if(op == 1u)
-            {
-                /* 对端两向都没人了 -> 没有 peer。 */
-                if((s_pipe[wpi].readers == 0u) && (s_pipe[rpi].writers == 0u))
-                {
-                    return -LX_ENOTCONN;
-                }
-            }
-            return lx_sp_addr_out(addr, lenp);
-        }
+        return lx_sp_addr_out_ep(sp, ep, (uint8)((op == 1u) ? 1u : 0u),
+                                 ARKRTOS_SVC_ARG(p_ctx, 1u),
+                                 ARKRTOS_SVC_ARG(p_ctx, 2u));
     case 2u: /* sendto */
         {
             unsigned long ubuf = ARKRTOS_SVC_ARG(p_ctx, 1u);
             uint32 len = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
             uint32 flags = (uint32)ARKRTOS_SVC_ARG(p_ctx, 3u);
             unsigned long addr = ARKRTOS_SVC_ARG(p_ctx, 4u);
+            uint32 addrlen = (uint32)ARKRTOS_SVC_ARG(p_ctx, 5u);
 
-            if(addr != 0ul) { return -LX_EISCONN; }   /* 已连接，不再收目的地址 */
+            if(addr != 0ul)
+            {
+                if((s_sp[sp].is_unix != 0u) && (s_sp[sp].stype == (uint8)LX_SOCK_DGRAM))
+                {
+                    uint8 payload[LX_UNX_ADDR_MAX];
+                    uint32 plen = 0u;
+                    uint8 pabs = 0u;
+                    uint8 nb;
+                    int32 src = lx_unx_sa_in(addr, addrlen, 0u, payload, &plen, &pabs);
+
+                    if(src < 0) { return src; }
+                    (void)pabs;
+                    nb = (uint8)((((lx_ofd_f(&s_fd[idx])->fl & (uint16)LX_O_NONBLOCK) != 0u) ||
+                                  ((flags & (uint32)LX_MSG_DONTWAIT) != 0u)) ? 1u : 0u);
+                    return lx_unx_dgram_send(p_ctx, (int32)arkrtos_current_task_id,
+                                             sp, ep, ubuf, len, flags, 0, nb,
+                                             payload, plen, 0u);
+                }
+                return -LX_EISCONN;   /* 已连接，不再收目的地址 */
+            }
             {
                 int32 wrc = lx_sp_write(p_ctx, idx, ubuf, len, flags, 0, 0);
 
@@ -6844,8 +7490,12 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
             uint32 flags = (uint32)ARKRTOS_SVC_ARG(p_ctx, 3u);
             unsigned long addr = ARKRTOS_SVC_ARG(p_ctx, 4u);
             unsigned long lenp = ARKRTOS_SVC_ARG(p_ctx, 5u);
-            int32 rc = lx_sp_read(p_ctx, idx, ubuf, len, flags, 0, 0);
+            uint8 src[LX_UNX_ADDR_MAX];
+            uint32 srclen = 0u;
+            int32 rc;
 
+            if(s_sp[sp].is_unix != 0u) { lx_sp_src_snapshot(sp, ep, src, &srclen); }
+            rc = lx_sp_read(p_ctx, idx, ubuf, len, flags, 0, 0);
             if((rc > 0) && ((flags & (uint32)LX_MSG_PEEK) == 0u))
             {
                 uint8 whole = (s_sp[sp].stype != (uint8)LX_SOCK_STREAM) ? 1u : 0u;
@@ -6853,7 +7503,8 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
                 lx_sp_scm_discard(sp, ep, (uint32)rc, whole);
             }
             if((rc < 0) || (addr == 0ul)) { return rc; }
-            (void)lx_sp_addr_out(addr, lenp);
+            if(s_sp[sp].is_unix != 0u) { (void)lx_sa_out_payload(addr, lenp, src, srclen); }
+            else { (void)lx_sp_addr_out(addr, lenp); }
             return rc;
         }
     case 4u: /* setsockopt：本层只接 SOL_SOCKET/SO_PASSCRED（T34） */
@@ -6953,6 +7604,11 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
         uint32 how = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
 
         (void)peerbit;
+        if((s_sp[sp].is_unix != 0u) && (s_sp[sp].stype == (uint8)LX_SOCK_DGRAM) &&
+           (s_sp[sp].peer_ok[ep] == 0u))
+        {
+            return -LX_ENOTCONN;
+        }
         return lx_sp_shutdown_ep(sp, ep, how);
     }
     default:
@@ -10931,7 +11587,7 @@ static uint32 lx_fd_release(uint32 slot, uint32 idx)
     {
         /* 退这条端点：它读的那条 readers-1、写的那条 writers-1，对侧据此
          * 读到 EOF / 写回 -EPIPE。两条都空了就把管道与对象槽一起释放。 */
-        lx_sp_end_drop(s_proc[slot].fd[idx].pipe, s_proc[slot].fd[idx].wr);
+        lx_sp_fd_drop(s_proc[slot].fd[idx].pipe, s_proc[slot].fd[idx].wr);
     }
     if(lx_obj_kind(s_proc[slot].fd[idx].kind) != 0u)
     {
@@ -10976,6 +11632,7 @@ static uint32 lx_fd_release(uint32 slot, uint32 idx)
     s_proc[slot].fd[idx].path[0] = 0;
     s_proc[slot].fd[idx].wr = 0u;
     s_proc[slot].fd[idx].cloexec = 0u;
+    s_proc[slot].fd[idx].uxtype = 0u;
     s_proc[slot].fd[idx].ofdi = 0u;
     s_proc[slot].fd[idx].ofd = 0u;
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
@@ -11337,6 +11994,368 @@ static int32 lx_sock_me_ok(void)
     return me;
 }
 
+/* ------------------------------------------------- T84：命名 AF_UNIX socket
+ * socket(AF_UNIX)/bind/listen/accept/connect 的本地实现（仅套接字档编译）。
+ * 地址池 s_unx 与管道/sp 对象共用，路径名不进 VFS。 */
+
+static int32 lx_unx_socket_create(uint32 raw_type, uint32 proto)
+{
+    uint32 type = raw_type & ~(uint32)(LX_SOCK_NONBLOCK | LX_SOCK_CLOEXEC);
+    int32  fd;
+    int32  idx;
+
+    if(type >= (uint32)LX_SOCK_MAX) { return -LX_EINVAL; }
+    if((type != (uint32)LX_SOCK_STREAM) && (type != (uint32)LX_SOCK_DGRAM) &&
+       (type != (uint32)LX_SOCK_SEQPACKET) && (type != (uint32)LX_SOCK_RAW))
+    {
+        return -LX_ESOCKTNOSUPPORT;
+    }
+    if((proto != 0u) && (proto != 1u)) { return -LX_EPROTONOSUPPORT; }
+    fd = lx_sock_alloc_fd();
+    if(fd < 0) { return fd; }
+    idx = fd - 3;
+    if(lx_fd_bind_ofd((uint32)idx,
+                      (uint16)((uint32)LX_O_RDWR |
+                      (((raw_type & (uint32)LX_SOCK_NONBLOCK) != 0u) ?
+                       (uint32)LX_O_NONBLOCK : 0u)), 0u, 0) < 0)
+    {
+        return -LX_ENFILE;
+    }
+    s_fd[idx].used = 1u;
+    s_fd[idx].kind = LX_FD_UNIX;
+    s_fd[idx].pipe = LX_UNX_NONE;
+    s_fd[idx].wr = 0u;
+    s_fd[idx].size = 0u;
+    s_fd[idx].path[0] = 0;
+    s_fd[idx].cloexec = ((raw_type & (uint32)LX_SOCK_CLOEXEC) != 0u) ? 1u : 0u;
+    s_fd[idx].uxtype = (uint8)type;
+    s_fd[idx].net = 0u;
+    s_fd[idx].stype = 0u;
+    s_fd[idx].sflags = 0u;
+    s_fd[idx].pok = 0u;
+    s_fd[idx].pbits = 0u;
+    if(type == (uint32)LX_SOCK_DGRAM)
+    {
+        int32 sprc = lx_sp_new((uint8)type);
+
+        if(sprc < 0)
+        {
+            lx_ofd_unref_by_idx(s_fd[idx].ofdi);
+            s_fd[idx].ofdi = 0u;
+            s_fd[idx].ofd = 0u;
+            s_fd[idx].used = 0u;
+            s_fd[idx].kind = LX_FD_FILE;
+            s_fd[idx].uxtype = 0u;
+            return sprc;
+        }
+        s_sp[sprc].is_unix = 1u;
+        s_sp[sprc].unx_idx = LX_UNX_NONE;
+        s_sp[sprc].peer_pid = (int32)arkrtos_current_task_id;
+        s_fd[idx].kind = LX_FD_SOCKPAIR;
+        s_fd[idx].pipe = (uint8)sprc;
+        s_fd[idx].wr = 0u;
+    }
+    return fd;
+}
+
+static int32 lx_unx_bind(int32 aidx, unsigned long uaddr, uint32 alen)
+{
+    uint8  payload[LX_UNX_ADDR_MAX];
+    uint32 plen = 0u;
+    uint8  pabs = 0u;
+    int32  rc;
+    int32  u;
+
+    if(s_fd[aidx].kind == LX_FD_UNIX)
+    {
+        uint32 k;
+
+        if(s_fd[aidx].pipe != LX_UNX_NONE) { return -LX_EINVAL; }
+        rc = lx_unx_sa_in(uaddr, alen, 1u, payload, &plen, &pabs);
+        if(rc < 0) { return rc; }
+        if(lx_unx_find_name(payload, plen) >= 0) { return -LX_EADDRINUSE; }
+        for(u = 0; u < (int32)LX_UNX_MAX; u++)
+        {
+            if(s_unx[u].used == 0u) { break; }
+        }
+        if(u >= (int32)LX_UNX_MAX) { return -LX_ENFILE; }
+        lx_unx_slot_init((uint8)u);
+        s_unx[u].used = 1u;
+        s_unx[u].bound = 1u;
+        s_unx[u].listening = 0u;
+        s_unx[u].closed = 0u;
+        s_unx[u].abs = pabs;
+        s_unx[u].stype = s_fd[aidx].uxtype;
+        s_unx[u].namelen = (uint8)plen;
+        for(k = 0u; k < plen; k++) { s_unx[u].name[k] = payload[k]; }
+        s_unx[u].refs = 1u;
+        s_unx[u].sp = -1;
+        s_unx[u].pend_n = 0u;
+        s_fd[aidx].pipe = (uint8)u;
+        return 0;
+    }
+    if(s_fd[aidx].kind == LX_FD_SOCKPAIR)
+    {
+        uint8  sp = s_fd[aidx].pipe;
+        uint32 k;
+
+        if((sp >= LX_SP_MAX) || (s_sp[sp].used == 0u)) { return -LX_EBADF; }
+        if(s_sp[sp].is_unix == 0u) { return -LX_ENOTSOCK; }
+        if(s_sp[sp].stype != (uint8)LX_SOCK_DGRAM) { return -LX_EINVAL; }
+        if(s_sp[sp].unx_idx != LX_UNX_NONE) { return -LX_EINVAL; }
+        rc = lx_unx_sa_in(uaddr, alen, 1u, payload, &plen, &pabs);
+        if(rc < 0) { return rc; }
+        if(lx_unx_find_name(payload, plen) >= 0) { return -LX_EADDRINUSE; }
+        for(u = 0; u < (int32)LX_UNX_MAX; u++)
+        {
+            if(s_unx[u].used == 0u) { break; }
+        }
+        if(u >= (int32)LX_UNX_MAX) { return -LX_ENFILE; }
+        lx_unx_slot_init((uint8)u);
+        s_unx[u].used = 1u;
+        s_unx[u].bound = 1u;
+        s_unx[u].listening = 0u;
+        s_unx[u].closed = 0u;
+        s_unx[u].abs = pabs;
+        s_unx[u].stype = (uint8)LX_SOCK_DGRAM;
+        s_unx[u].namelen = (uint8)plen;
+        for(k = 0u; k < plen; k++) { s_unx[u].name[k] = payload[k]; }
+        s_unx[u].refs = 0u;
+        s_unx[u].sp = (int8)sp;
+        s_unx[u].pend_n = 0u;
+        s_sp[sp].unx_idx = (uint8)u;
+        s_sp[sp].loc_plen[0] = (uint8)plen;
+        s_sp[sp].loc_plen[1] = (uint8)plen;
+        for(k = 0u; k < plen; k++)
+        {
+            s_sp[sp].loc[0][k] = payload[k];
+            s_sp[sp].loc[1][k] = payload[k];
+        }
+        return 0;
+    }
+    return -LX_ENOTSOCK;
+}
+
+static int32 lx_unx_listen(int32 aidx)
+{
+    if(s_fd[aidx].kind == LX_FD_UNIX)
+    {
+        uint8 u = s_fd[aidx].pipe;
+
+        if((s_fd[aidx].uxtype == (uint8)LX_SOCK_RAW) ||
+           (s_fd[aidx].uxtype == (uint8)LX_SOCK_DGRAM))
+        {
+            return -LX_EOPNOTSUPP;
+        }
+        if((u >= LX_UNX_MAX) || (s_unx[u].used == 0u) || (s_unx[u].bound == 0u))
+        {
+            return -LX_EINVAL;
+        }
+        s_unx[u].listening = 1u;
+        s_unx[u].closed = 0u;
+        return 0;
+    }
+    if(s_fd[aidx].kind == LX_FD_SOCKPAIR)
+    {
+        uint8 sp = s_fd[aidx].pipe;
+
+        if((sp >= LX_SP_MAX) || (s_sp[sp].used == 0u)) { return -LX_EBADF; }
+        if(s_sp[sp].is_unix == 0u) { return -LX_ENOTSOCK; }
+        if(s_sp[sp].stype == (uint8)LX_SOCK_DGRAM) { return -LX_EOPNOTSUPP; }
+        return -LX_EINVAL;
+    }
+    return -LX_ENOTSOCK;
+}
+
+static int32 lx_unx_accept(void *p_ctx, int32 me, int32 aidx,
+                           unsigned long uaddr, unsigned long ulenp,
+                           uint32 flags, uint8 with_flags)
+{
+    uint8  u = s_fd[aidx].pipe;
+    uint8  sp;
+    int32  fd;
+    int32  idx;
+    int32  rc;
+
+    if((u >= LX_UNX_MAX) || (s_unx[u].used == 0u) || (s_unx[u].bound == 0u) ||
+       (s_unx[u].listening == 0u) || (s_unx[u].closed != 0u))
+    {
+        return -LX_EINVAL;
+    }
+    if((with_flags != 0u) &&
+       ((flags & ~(uint32)(LX_SOCK_NONBLOCK | LX_SOCK_CLOEXEC)) != 0u))
+    {
+        return -LX_EINVAL;
+    }
+    if((uaddr != 0ul) && (ulenp == 0ul)) { return -LX_EFAULT; }
+    if(s_unx[u].pend_n == 0u)
+    {
+        if((lx_ofd_f(&s_fd[aidx])->fl & (uint16)LX_O_NONBLOCK) != 0u)
+        {
+            return -LX_EAGAIN;
+        }
+        return lx_sock_replay(p_ctx, me);
+    }
+    sp = s_unx[u].pend[0];
+    if(uaddr != 0ul)
+    {
+        rc = lx_sa_out_payload(uaddr, ulenp, s_sp[sp].peer[1],
+                               (uint32)s_sp[sp].peer_plen[1]);
+        if(rc < 0) { return rc; }
+    }
+    fd = lx_sock_alloc_fd();
+    if(fd < 0) { return fd; }
+    idx = fd - 3;
+    if(lx_fd_bind_ofd((uint32)idx,
+                      (uint16)((uint32)LX_O_RDWR |
+                      (((with_flags != 0u) && ((flags & (uint32)LX_SOCK_NONBLOCK) != 0u)) ?
+                       (uint32)LX_O_NONBLOCK : 0u)), 0u, 0) < 0)
+    {
+        return -LX_ENFILE;
+    }
+    {
+        uint8 k;
+
+        for(k = 1u; k < s_unx[u].pend_n; k++)
+        {
+            s_unx[u].pend[k - 1u] = s_unx[u].pend[k];
+        }
+        s_unx[u].pend_n--;
+    }
+    s_fd[idx].used = 1u;
+    s_fd[idx].kind = LX_FD_SOCKPAIR;
+    s_fd[idx].pipe = sp;
+    s_fd[idx].wr = 1u;
+    s_fd[idx].size = 0u;
+    s_fd[idx].path[0] = 0;
+    s_fd[idx].cloexec = ((with_flags != 0u) &&
+                         ((flags & (uint32)LX_SOCK_CLOEXEC) != 0u)) ? 1u : 0u;
+    s_fd[idx].uxtype = 0u;
+    s_fd[idx].net = 0u;
+    s_fd[idx].stype = 0u;
+    s_fd[idx].sflags = 0u;
+    s_fd[idx].pok = 0u;
+    s_fd[idx].pbits = 0u;
+    return fd;
+}
+
+static int32 lx_unx_connect(void *p_ctx, int32 me, int32 aidx,
+                            unsigned long uaddr, uint32 alen)
+{
+    uint8  payload[LX_UNX_ADDR_MAX];
+    uint32 plen = 0u;
+    uint8  pabs = 0u;
+    int32  t;
+    int32  rc;
+
+    if(s_fd[aidx].kind == LX_FD_UNIX)
+    {
+        uint8  type = s_fd[aidx].uxtype;
+        uint8  cu = s_fd[aidx].pipe;
+        int32  sp;
+        uint32 k;
+
+        rc = lx_unx_sa_in(uaddr, alen, 0u, payload, &plen, &pabs);
+        if(rc < 0) { return rc; }
+        (void)pabs;
+        t = lx_unx_find_name(payload, plen);
+        if(t < 0) { return -LX_ENOENT; }
+        if(s_unx[t].stype != type) { return -LX_EPROTOTYPE; }
+        if(type == (uint8)LX_SOCK_RAW)
+        {
+            if(s_unx[t].closed != 0u) { return -LX_ECONNREFUSED; }
+            return 0;
+        }
+        if((s_unx[t].closed != 0u) || (s_unx[t].listening == 0u))
+        {
+            return -LX_ECONNREFUSED;
+        }
+        if(s_unx[t].pend_n >= LX_UNX_PEND_MAX)
+        {
+            if((lx_ofd_f(&s_fd[aidx])->fl & (uint16)LX_O_NONBLOCK) != 0u)
+            {
+                return -LX_EAGAIN;
+            }
+            return lx_sock_replay(p_ctx, me);
+        }
+        sp = lx_sp_new(type);
+        if(sp < 0) { return sp; }
+        s_sp[sp].is_unix = 1u;
+        s_sp[sp].unx_idx = LX_UNX_NONE;
+        s_sp[sp].peer_pid = (int32)arkrtos_current_task_id;
+        if((cu != LX_UNX_NONE) && (cu < LX_UNX_MAX) &&
+           (s_unx[cu].used != 0u) && (s_unx[cu].bound != 0u))
+        {
+            s_sp[sp].loc_plen[0] = s_unx[cu].namelen;
+            for(k = 0u; k < (uint32)s_unx[cu].namelen; k++)
+            {
+                s_sp[sp].loc[0][k] = s_unx[cu].name[k];
+            }
+            s_sp[sp].unx_idx = cu;
+            s_unx[cu].refs = 0u;
+            s_sp[sp].peer_ok[1] = 1u;
+            s_sp[sp].peer_plen[1] = s_unx[cu].namelen;
+            for(k = 0u; k < (uint32)s_unx[cu].namelen; k++)
+            {
+                s_sp[sp].peer[1][k] = s_unx[cu].name[k];
+            }
+        }
+        else
+        {
+            s_sp[sp].loc_plen[0] = 0u;
+            s_sp[sp].peer_ok[1] = 1u;
+            s_sp[sp].peer_plen[1] = 0u;
+        }
+        s_sp[sp].peer_ok[0] = 1u;
+        s_sp[sp].peer_plen[0] = s_unx[t].namelen;
+        for(k = 0u; k < (uint32)s_unx[t].namelen; k++)
+        {
+            s_sp[sp].peer[0][k] = s_unx[t].name[k];
+        }
+        s_sp[sp].loc_plen[1] = s_unx[t].namelen;
+        for(k = 0u; k < (uint32)s_unx[t].namelen; k++)
+        {
+            s_sp[sp].loc[1][k] = s_unx[t].name[k];
+        }
+        s_unx[t].pend[s_unx[t].pend_n] = (uint8)sp;
+        s_unx[t].pend_n++;
+        s_fd[aidx].kind = LX_FD_SOCKPAIR;
+        s_fd[aidx].pipe = (uint8)sp;
+        s_fd[aidx].wr = 0u;
+        return 0;
+    }
+    if(s_fd[aidx].kind == LX_FD_SOCKPAIR)
+    {
+        uint8  sp = s_fd[aidx].pipe;
+        uint8  ep = s_fd[aidx].wr;
+        uint32 k;
+
+        if((sp >= LX_SP_MAX) || (s_sp[sp].used == 0u)) { return -LX_EBADF; }
+        if(s_sp[sp].is_unix == 0u) { return -LX_ENOTSOCK; }
+        if(s_sp[sp].stype != (uint8)LX_SOCK_DGRAM) { return -LX_EISCONN; }
+        rc = lx_unx_sa_in(uaddr, alen, 0u, payload, &plen, &pabs);
+        if(rc < 0) { return rc; }
+        (void)pabs;
+        t = lx_unx_find_name(payload, plen);
+        if(t < 0) { return -LX_ENOENT; }
+        if(s_unx[t].stype != (uint8)LX_SOCK_DGRAM) { return -LX_EPROTOTYPE; }
+        if((s_unx[t].closed != 0u) || (s_unx[t].sp < 0) ||
+           (s_unx[t].sp >= (int8)LX_SP_MAX) ||
+           (s_sp[(uint8)s_unx[t].sp].used == 0u))
+        {
+            return -LX_ECONNREFUSED;
+        }
+        s_sp[sp].peer_ok[ep] = 1u;
+        s_sp[sp].peer_plen[ep] = s_unx[t].namelen;
+        for(k = 0u; k < (uint32)s_unx[t].namelen; k++)
+        {
+            s_sp[sp].peer[ep][k] = s_unx[t].name[k];
+        }
+        return 0;
+    }
+    return -LX_ENOTSOCK;
+}
+
 /* ------------------------------ socket(2) */
 /* T61：socket 参数判序（WSL 6.18 实测，与 io_uring SOCKET(45) 共用）：
  * type 掩掉 NONBLOCK/CLOEXEC 后 >= SOCK_MAX -EINVAL → domain 非 AF_INET
@@ -11426,6 +12445,10 @@ static int32 lx_socket(void *p_ctx)
         return -LX_ENOSYS;
     }
     lx_sock_load(me, p_ctx, r);
+    if(r[0] == (uint32)LX_AF_UNIX)
+    {
+        return lx_unx_socket_create(r[1], r[2]);
+    }
     return lx_sock_create_core(p_ctx, me, (int32)r[0], r[1], r[2]);
 }
 
@@ -11447,6 +12470,12 @@ static int32 lx_bind(void *p_ctx)
     }
     lx_sock_load(me, p_ctx, r);
 
+    idx = lx_any_idx((int32)r[0]);
+    if((idx >= 0) && ((s_fd[idx].kind == LX_FD_UNIX) ||
+                      (s_fd[idx].kind == LX_FD_SOCKPAIR)))
+    {
+        return lx_unx_bind(idx, (unsigned long)r[1], r[2]);
+    }
     idx = lx_sock_idx((int32)r[0]);
     if(idx < 0)
     {
@@ -11479,6 +12508,12 @@ static int32 lx_listen(void *p_ctx)
     }
     lx_sock_load(me, p_ctx, r);
 
+    idx = lx_any_idx((int32)r[0]);
+    if((idx >= 0) && ((s_fd[idx].kind == LX_FD_UNIX) ||
+                      (s_fd[idx].kind == LX_FD_SOCKPAIR)))
+    {
+        return lx_unx_listen(idx);
+    }
     idx = lx_sock_idx((int32)r[0]);
     if(idx < 0)
     {
@@ -11524,6 +12559,15 @@ static int32 lx_accept(void *p_ctx, uint8 with_flags)
     }
     lx_sock_load(me, p_ctx, r);
 
+    {
+        int32 aidx = lx_any_idx((int32)r[0]);
+
+        if((aidx >= 0) && (s_fd[aidx].kind == LX_FD_UNIX))
+        {
+            return lx_unx_accept(p_ctx, me, aidx, (unsigned long)r[1],
+                                 (unsigned long)r[2], r[3], with_flags);
+        }
+    }
     if((s_sockctx[me - 1].armed != 0u) && (s_sockctx[me - 1].step == 1u))
     {
         /* 上一轮已经把 accept 做完了：这一步只补地址查询。 */
@@ -11633,6 +12677,15 @@ static int32 lx_connect(void *p_ctx)
     }
     lx_sock_load(me, p_ctx, r);
 
+    idx = lx_any_idx((int32)r[0]);
+    if((idx >= 0) && ((s_fd[idx].kind == LX_FD_UNIX) ||
+                      ((s_fd[idx].kind == LX_FD_SOCKPAIR) &&
+                       (s_fd[idx].pipe < LX_SP_MAX) &&
+                       (s_sp[s_fd[idx].pipe].used != 0u) &&
+                       (s_sp[s_fd[idx].pipe].is_unix != 0u))))
+    {
+        return lx_unx_connect(p_ctx, me, idx, (unsigned long)r[1], r[2]);
+    }
     idx = lx_sock_idx((int32)r[0]);
     if(idx < 0)
     {
@@ -12235,6 +13288,14 @@ static int32 lx_sockop(void *p_ctx, uint32 op)
 
     if(idx >= 0) { return lx_sp_op_local(p_ctx, idx, op); }
     if(idx == -LX_EBADF) { return -LX_EBADF; }
+    {
+        int32 aidx = lx_any_idx(fd);
+
+        if((aidx >= 0) && (s_fd[aidx].kind == LX_FD_UNIX))
+        {
+            return lx_unx_fd_op(p_ctx, aidx, op);
+        }
+    }
     (void)sp; (void)ep;
     /* 不是 socketpair 端点：交给 net 层。这里**不**再按 live 的 a0 预先判
      * 断 fd 好不好——阻塞 socket 的重放轮里，分发下来的 a0 已被写成上一轮的
@@ -12311,6 +13372,7 @@ static void lx_proc_fork_child(uint32 slot, int32 child, int32 parent)
                 s_proc[slot].fd[i].sflags = 0u;
                 s_proc[slot].fd[i].pok    = 0u;
                 s_proc[slot].fd[i].pbits  = 0u;
+                s_proc[slot].fd[i].uxtype = 0u;
                 s_proc[slot].fd[i].ofdi   = 0u;
                 s_proc[slot].fd[i].ofd    = 0u;
                 continue;
@@ -12323,6 +13385,7 @@ static void lx_proc_fork_child(uint32 slot, int32 child, int32 parent)
                 s_proc[slot].fd[i].used = 0u;
                 s_proc[slot].fd[i].kind = LX_FD_FILE;
                 s_proc[slot].fd[i].pipe = 0u;
+                s_proc[slot].fd[i].uxtype = 0u;
                 s_proc[slot].fd[i].ofdi = 0u;
                 s_proc[slot].fd[i].ofd  = 0u;
                 continue;
@@ -13054,6 +14117,8 @@ static int32 lx_read_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
      * 的语义见本体；epoll/pidfd 不可读（Linux 同 -EINVAL）。 */
     switch(s_fd[idx].kind)
     {
+    case LX_FD_UNIX:
+        return -LX_ENOTCONN;
     case LX_FD_MEMFD:
         return lx_memfd_read_at(idx, ua, want, lx_ofd_f(&s_fd[idx])->off, 1u);
     case LX_FD_FANOTIFY:
@@ -13258,6 +14323,8 @@ static int32 lx_write_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
     /* 新对象类的写：memfd 真写；eventfd 累加计数；其余只读对象 -EINVAL。 */
     switch(s_fd[idx].kind)
     {
+    case LX_FD_UNIX:
+        return -LX_ENOTCONN;
     case LX_FD_MEMFD:
         {
             uint32 wpos = lx_ofd_f(&s_fd[idx])->off;
@@ -13981,6 +15048,44 @@ static int32 lx_sp_sendmsg_f(void *p_ctx, const lx_fd_t *f, lx_msg_t *m,
     int32   wpi;
     int32   rc;
 
+    /* T84：命名 DGRAM 按名字/已连接对端投递；控制消息不支持。 */
+    if((f->pipe < LX_SP_MAX) && (s_sp[f->pipe].used != 0u) &&
+       (s_sp[f->pipe].is_unix != 0u) &&
+       (s_sp[f->pipe].stype == (uint8)LX_SOCK_DGRAM))
+    {
+        uint8  payload[LX_UNX_ADDR_MAX];
+        uint32 plen = 0u;
+        uint8  pabs = 0u;
+        uint8  conn = 0u;
+        uint8  nb;
+        uint32 j;
+
+        sp = f->pipe;
+        ep = f->wr;
+        if((m->control != 0ul) && (m->controllen != 0ul)) { return -LX_EOPNOTSUPP; }
+        if((m->name != 0ul) && (m->namelen != 0ul))
+        {
+            rc = lx_unx_sa_in(m->name, (uint32)m->namelen, 0u, payload, &plen, &pabs);
+            if(rc < 0) { return rc; }
+            (void)pabs;
+        }
+        else
+        {
+            if(s_sp[sp].peer_ok[ep] == 0u) { return -LX_ENOTCONN; }
+            conn = 1u;
+            plen = (uint32)s_sp[sp].peer_plen[ep];
+            for(j = 0u; j < plen; j++) { payload[j] = s_sp[sp].peer[ep][j]; }
+        }
+        rc = lx_msg_sum(m, &total);
+        if(rc < 0) { return rc; }
+        if(lx_msg_gather(m, total) != 0) { return -LX_EFAULT; }
+        nb = (uint8)((((lx_ofd_f(f)->fl & (uint16)LX_O_NONBLOCK) != 0u) ||
+                      ((flags & (uint32)LX_MSG_DONTWAIT) != 0u)) ? 1u : 0u);
+        return lx_unx_dgram_send(p_ctx, (int32)arkrtos_current_task_id, sp, ep,
+                                 0ul, total, flags, s_msg_buf, nb,
+                                 payload, plen, conn);
+    }
+
     if((m->name != 0ul) && (m->namelen != 0ul)) { return -LX_EISCONN; }
 
     rc = lx_cmsg_parse_send(m, snaps, &nfd, &hcred, &cpid);
@@ -14050,6 +15155,8 @@ static int32 lx_sp_recvmsg_f(void *p_ctx, const lx_fd_t *f, lx_msg_t *m,
     uint32 nfds = 0u;
     uint8  over = 0u;
     int32  rc;
+    uint8  src[LX_UNX_ADDR_MAX];
+    uint32 srclen = 0u;
 
     if((f->pipe >= LX_SP_MAX) || (s_sp[f->pipe].used == 0u)) { return -LX_EBADF; }
     sp = f->pipe;
@@ -14064,6 +15171,7 @@ static int32 lx_sp_recvmsg_f(void *p_ctx, const lx_fd_t *f, lx_msg_t *m,
     whole_msg = (s_sp[sp].stype != (uint8)LX_SOCK_STREAM) ? 1u : 0u;
     recv_pc = ((s_sp[sp].passcred & lx_sp_epbit(ep)) != 0u) ? 1u : 0u;
 
+    if(s_sp[sp].is_unix != 0u) { lx_sp_src_snapshot(sp, ep, src, &srclen); }
     rc = lx_sp_read_f(p_ctx, f, 0ul, want, flags, s_msg_buf, 0);
     if(rc < 0) { return rc; }
     res = (uint32)rc;
@@ -14151,7 +15259,15 @@ static int32 lx_sp_recvmsg_f(void *p_ctx, const lx_fd_t *f, lx_msg_t *m,
     /* 来源地址：AF_UNIX 匿名对 → sa_family=AF_UNIX、addrlen=2 */
     if((m->name != 0ul) && (m->namelen != 0ul))
     {
-        (void)lx_sp_addr_out(m->name, umsg + (unsigned long)LX_MSG_OFF_NAMELEN);
+        if(s_sp[sp].is_unix != 0u)
+        {
+            (void)lx_sa_out_payload(m->name, umsg + (unsigned long)LX_MSG_OFF_NAMELEN,
+                                    src, srclen);
+        }
+        else
+        {
+            (void)lx_sp_addr_out(m->name, umsg + (unsigned long)LX_MSG_OFF_NAMELEN);
+        }
     }
 
     {
@@ -14252,6 +15368,11 @@ static int32 lx_sendmsg_core(void *p_ctx, int32 me, int32 fd, unsigned long umsg
     spidx = lx_sp_fd(fd, &sp, &ep);
     if(spidx >= 0) { return lx_sp_sendmsg(p_ctx, spidx, &m, flags); }
     if(spidx == -LX_EBADF) { return spidx; }
+    {
+        int32 aidx = lx_any_idx(fd);
+
+        if((aidx >= 0) && (s_fd[aidx].kind == LX_FD_UNIX)) { return -LX_ENOTCONN; }
+    }
     idx = lx_sock_idx(fd);
     if(idx < 0)
     {
@@ -14362,6 +15483,11 @@ static int32 lx_recvmsg_core(void *p_ctx, int32 me, int32 fd, unsigned long umsg
     spidx = lx_sp_fd(fd, &sp, &ep);
     if(spidx >= 0) { return lx_sp_recvmsg(p_ctx, spidx, &m, umsg, flags); }
     if(spidx == -LX_EBADF) { return spidx; }
+    {
+        int32 aidx = lx_any_idx(fd);
+
+        if((aidx >= 0) && (s_fd[aidx].kind == LX_FD_UNIX)) { return -LX_ENOTCONN; }
+    }
     idx = lx_sock_idx(fd);
     if(idx < 0)
     {
@@ -16011,6 +17137,7 @@ static int32 lx_getdents64(void *p_ctx)
 static int32 lx_unlinkat_core(int32 dirfd, char *path, uint32 flags)
 {
     int32 rc;
+    uint8 was_unx = 0u;
 
     if((flags & ~(uint32)LX_AT_REMOVEDIR) != 0u)
     {
@@ -16031,10 +17158,12 @@ static int32 lx_unlinkat_core(int32 dirfd, char *path, uint32 flags)
     }
     else
     {
+        was_unx = lx_unx_unbind_path(path);
         rc = arkrtos_vfs_app_unlink(path);
     }
     if(rc < 0)
     {
+        if(was_unx != 0u) { return 0; }
         return lx_vfs_to_errno(rc);
     }
     LX_INO_NOTE_PARENT(path, LX_IN_DELETE, 0u,
@@ -50484,6 +51613,7 @@ void arkrtos_linux_abi_on_task_exit(int32 task_id)
 void arkrtos_linux_abi_reset(void)
 {
     uint32 i;
+    uint32 k;
     uint32 slot;
 
     /* 计数与直方图一起归零。两份读数描述的是「当前这份镜像发了什么」——
@@ -50627,7 +51757,19 @@ void arkrtos_linux_abi_reset(void)
         s_pipe[i].head    = 0u;
         s_pipe[i].tail    = 0u;
         s_pipe[i].count   = 0u;
+        s_pipe[i].dg_head = 0u;
+        s_pipe[i].dg_n    = 0u;
+        s_pipe[i].scm_head = 0u;
+        s_pipe[i].scm_n    = 0u;
+        for(k = 0u; k < LX_SP_DG_MAX; k++)
+        {
+            s_pipe[i].dg_len[k] = 0u;
+            s_pipe[i].dg_src_plen[k] = 0u;
+        }
     }
+    for(i = 0u; i < LX_UNX_MAX; i++) { lx_unx_slot_init((uint8)i); }
+    s_unx_seq = 0u;
+    for(i = 0u; i < LX_SP_MAX; i++) { lx_sp_clear(i); }
     /* 管道等待登记是任务自己的：换程序就该视为没在等（上一个程序的等待
      * 在重放时会拿一个已经不存在的 fd 去判）。 */
     for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
