@@ -1314,6 +1314,123 @@ static void test_task_exit(void)
     arkrtos_current_task_id = 1;
 }
 
+
+/* ============================================================
+ * 9. 命名 socket 节点（AF_UNIX bind 的落盘点）
+ *
+ * 链路是完整的：门面的 app_sock_bind -> ark_vfs_sock_bind -> 核心
+ * 自己的 socket 表；stat / readdir / open / mkdir / rmdir / rename /
+ * chmod / chown / utimes / unlink 都打在同一张表上。验证三件事：
+ *   1) 节点的生命周期由 bind/unlink/release/umount 管，不泄漏；
+ *   2) 与普通文件/目录冲突时一律 EXIST，不会覆盖别人的名字；
+ *   3) open 报 NXIO（它不是一个能读写的文件），stat 报 IFSOCK。
+ * ============================================================ */
+static void test_socket_nodes(void)
+{
+    arkrtos_vfs_app_meta_t meta;
+    char name[ARK_VFS_NAME_MAX];
+    uint32 mode;
+    uint32 size;
+    int32 h;
+    int32 rc;
+    int n;
+
+    env_reset();
+    CK_I(arkrtos_vfs_app_mkdir("/tmp"), 0);
+    CK_I(arkrtos_vfs_write_file("/tmp/f", (const uint8 *)"x", 1u), 0);
+
+    /* 参数与父目录错误 */
+    CK_I(arkrtos_vfs_app_sock_bind(NULL), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_app_sock_bind(""), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_app_sock_release(NULL), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_app_sock_release(""), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_app_sock_bind("/nope/s"), ARK_E_NOENT);
+    CK_I(arkrtos_vfs_app_sock_bind("/tmp/f/s"), ARK_E_NOTDIR);
+    CK_I(arkrtos_vfs_app_sock_bind("/tmp/f"), ARK_E_EXIST);
+    CK_I(arkrtos_vfs_app_sock_bind("/tmp"), ARK_E_EXIST);
+
+    /* 正常创建：默认权限 0777，类型位是 IFSOCK */
+    CK_I(arkrtos_vfs_app_sock_bind("/tmp/s1"), 0);
+    CK_I(arkrtos_vfs_app_sock_bind("/tmp/s1"), ARK_E_EXIST);
+    memset(&meta, 0, sizeof(meta));
+    CK_I(arkrtos_vfs_app_stat_meta("/tmp/s1", &meta), 0);
+    CK_I(meta.size, 0u);
+    CK((meta.mode & ARKRTOS_VFS_S_IFMT) == ARKRTOS_VFS_S_IFSOCK);
+    CK_I(meta.mode & 0777u, 0777u);
+    CK_I(arkrtos_vfs_app_stat("/tmp/s1", &size, &mode), 0);
+    CK_I(size, 0u);
+    CK((mode & ARKRTOS_VFS_S_IFMT) == ARKRTOS_VFS_S_IFSOCK);
+
+    /* open 不能把它当文件打开 */
+    CK_I(arkrtos_vfs_app_open("/tmp/s1", ARKRTOS_VFS_O_RDONLY), ARK_E_NXIO);
+    CK_I(arkrtos_vfs_app_open("/tmp/s1",
+                              ARKRTOS_VFS_O_RDONLY | ARKRTOS_VFS_O_DIRECTORY),
+         ARK_E_NXIO);
+
+    /* readdir 能看到它，并且带 IFSOCK 类型位 */
+    h = arkrtos_vfs_app_open("/tmp",
+                             ARKRTOS_VFS_O_RDONLY | ARKRTOS_VFS_O_DIRECTORY);
+    CK(h > 0);
+    n = 0;
+    while ((rc = arkrtos_vfs_app_readdir(h, name, (uint32)sizeof(name),
+                                        &mode, &size)) == 0)
+    {
+        if (strcmp(name, "s1") == 0)
+        {
+            CK((mode & ARKRTOS_VFS_S_IFMT) == ARKRTOS_VFS_S_IFSOCK);
+            CK_I(size, 0u);
+            n++;
+        }
+    }
+    CK_I(rc, 1);
+    CK_I(n, 1);
+    CK_I(arkrtos_vfs_app_close(h), 0);
+
+    /* 目录/文件类操作在 socket 节点上的回答 */
+    CK_I(arkrtos_vfs_app_mkdir("/tmp/s1"), ARK_E_EXIST);
+    CK_I(arkrtos_vfs_app_rmdir("/tmp/s1"), ARK_E_NOTDIR);
+    CK_I(arkrtos_vfs_app_rename("/tmp/s1", "/tmp/f"), ARK_E_EXIST);
+    CK_I(arkrtos_vfs_app_rename("/tmp/s1", "/tmp/s2"), 0);
+    CK_I(arkrtos_vfs_app_stat("/tmp/s1", NULL, NULL), ARK_E_NOENT);
+    CK_I(arkrtos_vfs_app_stat("/tmp/s2", &size, &mode), 0);
+    CK((mode & ARKRTOS_VFS_S_IFMT) == ARKRTOS_VFS_S_IFSOCK);
+
+    /* 元数据可改，类型位保持不变 */
+    CK_I(arkrtos_vfs_app_chmod("/tmp/s2", 0750u), 0);
+    memset(&meta, 0, sizeof(meta));
+    CK_I(arkrtos_vfs_app_stat_meta("/tmp/s2", &meta), 0);
+    CK((meta.mode & ARKRTOS_VFS_S_IFMT) == ARKRTOS_VFS_S_IFSOCK);
+    CK_I(meta.mode & 0777u, 0750u);
+    CK_I(arkrtos_vfs_app_chown("/tmp/s2", 11u, 22u), 0);
+    CK_I(arkrtos_vfs_app_stat_meta("/tmp/s2", &meta), 0);
+    CK_I(meta.uid, 11u);
+    CK_I(meta.gid, 22u);
+    CK_I(arkrtos_vfs_app_utimes("/tmp/s2", 12345u), 0);
+    CK_I(arkrtos_vfs_app_stat_meta("/tmp/s2", &meta), 0);
+    CK_I(meta.mtime, 12345u);
+
+    /* unlink 删除 socket 节点；release 也删，且重复释放报 NOENT */
+    CK_I(arkrtos_vfs_app_unlink("/tmp/s2"), 0);
+    CK_I(arkrtos_vfs_app_stat("/tmp/s2", NULL, NULL), ARK_E_NOENT);
+    CK_I(arkrtos_vfs_app_sock_release("/tmp/s2"), ARK_E_NOENT);
+    CK_I(arkrtos_vfs_app_sock_bind("/tmp/s3"), 0);
+    CK_I(arkrtos_vfs_app_sock_release("/tmp/s3"), 0);
+    CK_I(arkrtos_vfs_app_stat("/tmp/s3", NULL, NULL), ARK_E_NOENT);
+
+    /* 卸载挂载点会清掉属于它的 socket 节点，槽位随之回收 */
+    CK_I(ark_vfs_mount("rw", "/sockmnt", ark_ramfs_fs(), NULL, 0u, NULL),
+         ARK_VFS_OK);
+    CK_I(arkrtos_vfs_app_sock_bind("/sockmnt/s"), 0);
+    CK_I(arkrtos_vfs_app_stat("/sockmnt/s", NULL, &mode), 0);
+    CK_I(arkrtos_vfs_umount("/sockmnt"), 0);
+    CK_I(arkrtos_vfs_app_stat("/sockmnt/s", NULL, NULL), ARK_E_NOENT);
+    CK_I(ark_vfs_mount("rw", "/sockmnt", ark_ramfs_fs(), NULL, 0u, NULL),
+         ARK_VFS_OK);
+    CK_I(arkrtos_vfs_app_sock_bind("/sockmnt/s"), 0);
+    CK_I(arkrtos_vfs_app_unlink("/sockmnt/s"), 0);
+    CK_I(arkrtos_vfs_umount("/sockmnt"), 0);
+}
+
 /* ============================================================
  * main
  * ============================================================ */
@@ -1335,6 +1452,7 @@ int main(void)
     test_app_seek();
     test_app_dirs();
     test_task_exit();
+    test_socket_nodes();
 
     if (g_fails == 0)
     {

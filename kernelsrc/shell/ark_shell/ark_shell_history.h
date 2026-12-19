@@ -13,6 +13,8 @@
 extern "C" {
 #endif
 
+#if ARK_SHELL_ENABLE_HISTORY
+
 /* ============================================================
  * history_t - History system data structure
  *
@@ -40,11 +42,18 @@ int history_up(history_t *hist, line_editor_t *le);
 /* Press down arrow: show next history command. Returns 0=ok, -1=at newest */
 int history_down(history_t *hist, line_editor_t *le);
 
+#if ARK_SHELL_ENABLE_HISTORY_SEARCH
 /* Search history (for Ctrl+R). Returns matching command pointer, NULL if not found */
 const char *history_search(const history_t *hist, const char *keyword);
+#endif
 
 #ifdef __cplusplus
 }
 #endif
+
+#else /* ARK_SHELL_ENABLE_HISTORY */
+/* History is compiled out: no type, no entry points, no callers. */
+typedef int ark_shell_history_disabled_t;
+#endif /* ARK_SHELL_ENABLE_HISTORY */
 
 #endif /* ARK_SHELL_HISTORY_H */

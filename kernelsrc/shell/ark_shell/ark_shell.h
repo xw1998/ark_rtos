@@ -67,7 +67,9 @@ typedef int (*ark_shell_gate_fn)(const char *name);
 
 typedef struct ark_shell_s {
     line_editor_t     editor;                              /* Line editor */
+#if ARK_SHELL_ENABLE_HISTORY
     history_t         history;                             /* Command history */
+#endif
     ark_shell_state_t state;                               /* State machine current state */
     int               ctrl_c_flag;                         /* Ctrl+C interrupt flag */
     uart_mode_t       uart_mode;                           /* Current UART working mode */

@@ -136,15 +136,51 @@ extern "C" {
 /* ---- ESC Timeout (milliseconds) ---- */
 #define ARK_SHELL_ESC_TIMEOUT_MS      50
 
-/* ---- Feature Switches (1=enable, 0=disable) ---- */
-#define ARK_SHELL_ENABLE_HISTORY      1      /* Command history */
-#ifndef ARK_SHELL_ENABLE_AUTOCOMPLETE
-#define ARK_SHELL_ENABLE_AUTOCOMPLETE 1  /* Tab autocomplete.  #ifndef-guarded so a
-                                          * build may override it (a completer keeps
-                                          * a candidate table in RAM). */
+/* ---- Feature Switches (1=enable, 0=disable) ----
+ * Every switch is #ifndef-guarded and falls back to its Kconfig symbol
+ * (ARKRTOS_SHELL_*, generated into arkrtos_autoconf.h) when the compiler
+ * line does not set the ARK_SHELL_ENABLE_* macro directly.  Turning a
+ * switch off compiles the feature out: history drops the command ring and
+ * arrow-key navigation, history search drops Ctrl+R (and is forced off
+ * whenever history itself is off), autocomplete drops the Tab probe, and
+ * color turns every escape sequence into an empty string. */
+#ifndef ARK_SHELL_ENABLE_HISTORY
+#if defined(ARKRTOS_SHELL_HISTORY) && (ARKRTOS_SHELL_HISTORY == 0)
+#define ARK_SHELL_ENABLE_HISTORY      0
+#else
+#define ARK_SHELL_ENABLE_HISTORY      1
 #endif
-#define ARK_SHELL_ENABLE_HISTORY_SEARCH 0    /* Ctrl+R history search */
-#define ARK_SHELL_ENABLE_COLOR        1      /* ANSI color output */
+#endif
+
+#ifndef ARK_SHELL_ENABLE_AUTOCOMPLETE
+#if defined(ARKRTOS_SHELL_AUTOCOMPLETE) && (ARKRTOS_SHELL_AUTOCOMPLETE == 0)
+#define ARK_SHELL_ENABLE_AUTOCOMPLETE 0
+#else
+#define ARK_SHELL_ENABLE_AUTOCOMPLETE 1
+#endif
+#endif
+
+#ifndef ARK_SHELL_ENABLE_HISTORY_SEARCH
+#if !ARK_SHELL_ENABLE_HISTORY
+#define ARK_SHELL_ENABLE_HISTORY_SEARCH 0
+#elif defined(ARKRTOS_SHELL_HISTORY_SEARCH)
+#define ARK_SHELL_ENABLE_HISTORY_SEARCH (ARKRTOS_SHELL_HISTORY_SEARCH ? 1 : 0)
+#else
+#define ARK_SHELL_ENABLE_HISTORY_SEARCH 1
+#endif
+#endif
+#if !ARK_SHELL_ENABLE_HISTORY && ARK_SHELL_ENABLE_HISTORY_SEARCH
+#undef ARK_SHELL_ENABLE_HISTORY_SEARCH
+#define ARK_SHELL_ENABLE_HISTORY_SEARCH 0
+#endif
+
+#ifndef ARK_SHELL_ENABLE_COLOR
+#if defined(ARKRTOS_SHELL_COLOR) && (ARKRTOS_SHELL_COLOR == 0)
+#define ARK_SHELL_ENABLE_COLOR        0
+#else
+#define ARK_SHELL_ENABLE_COLOR        1
+#endif
+#endif
 
 /* ---- Color Definitions ---- */
 #if ARK_SHELL_ENABLE_COLOR

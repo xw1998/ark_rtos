@@ -379,7 +379,9 @@ static const expect_cmd_t g_expect[] = {
     { "pwd", cmd_pwd, "Print the working directory", 1 },
     { "cd", cmd_cd, "Change the working directory: cd [dir]", 2 },
     { "df", cmd_df, "Show mount points and volume usage", 1 },
-    { "history", cmd_history, "Show the command history", 1 },
+#if ARK_SHELL_ENABLE_HISTORY
+    { "history", cmd_history, "Show the command history: history [-c]", 2 },
+#endif
     { "uname", cmd_uname, "System and build information: uname [-a]", 2 },
     { "free", cmd_free, "Memory summary (kernel image pool + kernel RAM window)", 1 },
     { "which", cmd_which, "Resolve an alias to the real command: which <command>", 2 },

@@ -1674,6 +1674,44 @@ config ARKRTOS_SHELL_AUTH_TRIES
 	  backoff: on a slow serial line a delay only makes guessing cheaper
 	  per unit time.
 
+config ARKRTOS_SHELL_HISTORY
+	bool "Command history (ring buffer + Up/Down navigation)"
+	default y
+	depends on ARKRTOS_USE_SHELL
+	help
+	  Keep the last ARK_SHELL_HISTORY_CAPACITY command lines (8 entries
+	  of 128 bytes, 1 KiB of kernel RAM), recall them with Up/Down or
+	  Ctrl+P/Ctrl+N, and register the 'history' command (history [-c]).
+	  Off compiles the ring, the navigation keys and the command out
+	  entirely - the History switch in ark_shell_config.h drops to 0.
+
+config ARKRTOS_SHELL_HISTORY_SEARCH
+	bool "Ctrl+R reverse history search"
+	default y
+	depends on ARKRTOS_USE_SHELL && ARKRTOS_SHELL_HISTORY
+	help
+	  Search the command history incrementally with Ctrl+R.  Off removes
+	  the search buffer from the shell instance and turns Ctrl+R back
+	  into an unhandled key.
+
+config ARKRTOS_SHELL_AUTOCOMPLETE
+	bool "Tab completion (command names + external completer)"
+	default y
+	depends on ARKRTOS_USE_SHELL
+	help
+	  Complete the word under the cursor on Tab: command names and, when
+	  the kernel installs one, an external completer (VFS paths).  Off
+	  compiles the Tab handler out; the word is left untouched.
+
+config ARKRTOS_SHELL_COLOR
+	bool "ANSI color prompt / status output"
+	default y
+	depends on ARKRTOS_USE_SHELL
+	help
+	  Wrap the prompt, error and info strings in ANSI colour escapes.
+	  Off makes every colour string empty, which is what a serial log
+	  capture wants.
+
 endmenu
 
 menu "Reliability and operations"

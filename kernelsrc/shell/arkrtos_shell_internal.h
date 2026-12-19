@@ -175,7 +175,9 @@ int cmd_fault(int argc, char *argv[]);
 int cmd_free(int argc, char *argv[]);
 int cmd_fs(int argc, char *argv[]);
 int cmd_guard(int argc, char *argv[]);
+#if ARK_SHELL_ENABLE_HISTORY
 int cmd_history(int argc, char *argv[]);
+#endif
 int cmd_hwsafe(int argc, char *argv[]);
 int cmd_info(int argc, char *argv[]);
 int cmd_install(int argc, char *argv[]);

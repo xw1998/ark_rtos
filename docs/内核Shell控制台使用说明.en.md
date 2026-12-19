@@ -69,6 +69,25 @@ ark@arkrtos:~$
   redrawn. To wait for the device to be ready, wait for the prompt or for silence, not for the
   banner.
 
+### 2.2 Trimmable Shell feature switches
+
+The interactive Shell features are trimmable: the master switches live in Kconfig (Shell menu of
+`config/kconfig/Kconfig.features`, all `depends on ARKRTOS_USE_SHELL`), and the
+`ARK_SHELL_ENABLE_*` macros in `ark_shell_config.h` are `#ifndef`-guarded and fall back to the
+generated Kconfig symbols, so `-DARK_SHELL_ENABLE_*` on the compiler line also overrides them.
+
+| Kconfig symbol (default in `config/arkrtos_defconfig`) | `ark_shell_config.h` macro | Default | Effect when off |
+|---|---|---|---|
+| `ARKRTOS_SHELL_HISTORY` (`y`) | `ARK_SHELL_ENABLE_HISTORY` | 1 | the history buffer (8 entries x 128 B, about 1 KB RAM) and its struct field disappear; the `history` command is not registered; Up/Down and Ctrl+P/N stop browsing history and Ctrl+R is forced off |
+| `ARKRTOS_SHELL_HISTORY_SEARCH` (`y`, depends on HISTORY) | `ARK_SHELL_ENABLE_HISTORY_SEARCH` | 1 | Ctrl+R incremental search and the saved line are compiled out; always 0 when `ARK_SHELL_ENABLE_HISTORY=0` |
+| `ARKRTOS_SHELL_AUTOCOMPLETE` (`y`) | `ARK_SHELL_ENABLE_AUTOCOMPLETE` | 1 | the whole Tab completion (command/path candidates and column layout) is compiled out |
+| `ARKRTOS_SHELL_COLOR` (`y`) | `ARK_SHELL_ENABLE_COLOR` | 1 | the four ANSI colour strings (prompt/error/info/reset) become empty, emitting no escape sequences |
+
+Turning a switch off is a real compile-out, not a runtime skip: struct members, command-table
+entries and branches all disappear with `#if`. Regenerate
+`kernelsrc/include/arkrtos_autoconf.h` with `tools/kconfig/genconfig.py` after changing Kconfig;
+the verification procedure is in `docs/Kconfig配置系统.en.md`.
+
 ## 3. Command overview
 
 | Command | Usage | Meaning |
@@ -105,7 +124,7 @@ ark@arkrtos:~$
 | `ps` | `ps` | overview of kernel tasks and installed images (**no TTY / CPU-time fields**: the kernel does not keep such accounts) |
 | `free` | `free` | memory overview: kernel RAM window and image pool (there is no kernel heap, so `used` / `free` print `n/a`) |
 | `uname` | `uname [-a]` | system and build information (architecture / version / build time) |
-| `history` | `history` | print command history with numbers |
+| `history` | `history [-c]` | print command history with numbers; `-c` clears it (entries, cursor and the saved search line) |
 | `which` | `which <command>` | resolve an alias to the real command |
 | `man` | `man <command>` | same as `help <command>`, prints one command's usage |
 | `dmesg` | `dmesg [-c]` | print the kernel log ring (oldest → newest); `-c` clears after printing |
@@ -165,6 +184,12 @@ line, an extra prompt appears on screen and an empty entry lands in history.
 Self-test (the PC simulator suffices): capture the echoed bytes and render them as VT100; after
 typing `ls` the screen must show `ark> ls`, not `ark> s`; after `echo hi` and Enter the prompt
 must appear only once.
+
+**Interactive keys**: Up/Down (`ESC A`/`ESC B`) and Ctrl+P/Ctrl+N browse history; Ctrl+R starts an
+incremental substring history search (the matching line is placed in the line editor, Enter runs it);
+Tab completes commands and paths, listing multiple candidates in columns; Left/Right, Home/End,
+Ctrl+A/Ctrl+E, Ctrl+U/Ctrl+K, Ctrl+W, Delete and Ctrl+D follow Linux terminal conventions. Every key is
+subject to the trim switches in section 2.2.
 
 ### 3.3 Which file implements which command
 
@@ -328,7 +353,8 @@ A few rules:
    so enable only one in a demo.
 2. `reboot` resets the whole device (`AIRCR.SYSRESETREQ`), it is not a soft task restart.
 3. The history buffer was reduced from the upstream 32 entries to 8 (`ark_shell_config.h`) to
-   make room in kernel RAM.
+   make room in kernel RAM; if history is not needed, turn off `ARKRTOS_SHELL_HISTORY` per section
+   2.2 to save the whole 1 KB buffer as well.
 4. Unknown or multi-byte input passes through byte by byte; Chinese input is not echoed
    correctly.
 

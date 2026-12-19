@@ -1956,6 +1956,7 @@ typedef struct
     int8  sp;
     uint8 pend[LX_UNX_PEND_MAX];
     uint8 name[LX_UNX_ADDR_MAX];
+    char  abs_path[LX_PATH_MAX];    /* T87：pathname bind 归一化后的绝对路径 */
 } lx_unx_t;
 static lx_unx_t s_unx[LX_UNX_MAX];
 static uint32 s_unx_seq;
@@ -1979,6 +1980,7 @@ static void lx_unx_slot_init(uint8 u)
     s_unx[u].sp = -1;
     for(a = 0u; a < LX_UNX_PEND_MAX; a++) { s_unx[u].pend[a] = 0u; }
     for(a = 0u; a < LX_UNX_ADDR_MAX; a++) { s_unx[u].name[a] = 0u; }
+    for(a = 0u; a < (uint32)LX_PATH_MAX; a++) { s_unx[u].abs_path[a] = 0; }
 }
 
 static void lx_unx_slot_free(uint8 u)
@@ -7097,18 +7099,39 @@ static uint8 lx_unx_unbind_path(const char *path)
     if((len == 0u) || (len > (uint32)(LX_UNX_ADDR_MAX - 1u))) { return 0u; }
     for(u = 0u; u < LX_UNX_MAX; u++)
     {
+        uint8 hit = 0u;
+
         if((s_unx[u].used != 0u) && (s_unx[u].bound != 0u) &&
-           (s_unx[u].abs == 0u) && ((uint32)s_unx[u].namelen == len + 1u))
+           (s_unx[u].abs == 0u))
         {
             uint32 k;
-            uint8 same = 1u;
 
-            for(k = 0u; k < len; k++)
+            if(((uint32)s_unx[u].namelen == len + 1u) &&
+               (s_unx[u].name[0] == (uint8)path[0]))
             {
-                if(s_unx[u].name[k] != (uint8)path[k]) { same = 0u; break; }
+                hit = 1u;
+                for(k = 0u; k < len; k++)
+                {
+                    if(s_unx[u].name[k] != (uint8)path[k]) { hit = 0u; break; }
+                }
             }
-            if(same != 0u)
+            /* T87：相对路径 bind 时 name 存的是原样相对名，VFS 节点却按
+             * 绝对路径建立；用归一化后的绝对路径再匹配一次。 */
+            if((hit == 0u) && (s_unx[u].abs_path[0] != 0) &&
+               (s_unx[u].abs_path[0] == path[0]))
             {
+                k = 0u;
+                hit = 1u;
+                while((k < len) && (s_unx[u].abs_path[k] == path[k])) { k++; }
+                if((k != len) || (s_unx[u].abs_path[k] != 0)) { hit = 0u; }
+            }
+            if(hit != 0u)
+            {
+                /* T87：摘名同时释放 VFS socket 节点（抽象名没有节点）。 */
+                if((s_unx[u].abs == 0u) && (s_unx[u].abs_path[0] != 0))
+                {
+                    (void)arkrtos_vfs_app_sock_release(s_unx[u].abs_path);
+                }
                 s_unx[u].bound = 0u;
                 s_unx[u].listening = 0u;
                 s_unx[u].closed = 0u;
@@ -11434,7 +11457,12 @@ static int32 lx_open_core(char *path, uint32 flags)
     /* 目录只能只读打开（Linux 同义：对目录 O_WRONLY/O_RDWR/O_CREAT/O_TRUNC
      * 一律 -EISDIR）。只读打开得到一个 LX_FD_DIR 句柄：read/write 回 -EISDIR、
      * lseek 回 -ESPIPE、getdents64 认它，游标记在 off 格里。 */
-    if((mode & ARKRTOS_VFS_S_IFDIR) != 0u)
+    if((mode & (uint32)ARKRTOS_VFS_S_IFMT) == (uint32)ARKRTOS_VFS_S_IFSOCK)
+    {
+        /* 命名 socket 节点（T87）：Linux 对 socket 节点 open 回 -ENXIO。 */
+        return -LX_ENXIO;
+    }
+    if((mode & (uint32)ARKRTOS_VFS_S_IFMT) == (uint32)ARKRTOS_VFS_S_IFDIR)
     {
         isdir = 1u;
         if(((flags & LX_O_ACCMODE) != 0u) || ((flags & LX_O_CREAT) != 0u) ||
@@ -12097,14 +12125,18 @@ static int32 lx_unx_socket_create(uint32 raw_type, uint32 proto)
     return fd;
 }
 
-/* T86：AF_UNIX 命名路径与 VFS 冲突判定。
- * 本层没有 socket inode 创建能力（诚实边界 4），但 bind/connect 时要像
- * Linux 的 unix_bind / unix_dgram_connect 一样看 VFS 现有条目：
- *   bind   目标已存在 → -EADDRINUSE；父目录不存在 → -ENOENT；
- *          父路径存在但不是目录 → -ENOTDIR；否则放行。
+/* T87：AF_UNIX 命名路径与 VFS 共存（T86 判据 §1.2 边界 4 升级）。
+ * bind 时由 ark_vfs 落一个 socket 类型节点（arkrtos_vfs_app_sock_bind）：
+ *   目标已存在（文件/目录/socket）→ EEXIST → -EADDRINUSE；父不存在 → -ENOENT；
+ *   父路径存在但不是目录 → -ENOTDIR；否则建节点并绑定成功。
  *   connect 名字表没命中时：VFS 有该路径 → -ECONNREFUSED；VFS 也没有 → -ENOENT。
- * 抽象名（sun_path[0]==0）不落文件系统，bind 直接跳过，connect 沿用 -ENOENT。 */
+ * 抽象名（sun_path[0]==0）不落文件系统，bind 直接跳过，connect 沿用 -ENOENT。
+ * 节点在 unlink/节点消失时随名字一并释放（app_sock_release）。 */
 static int32 lx_path_normalize(const char *in, char *out, uint32 cap);
+/* T87：VFS 错误码与 lx_vfs_to_errno 的正式定义在本文件后段；bind 检查点在前，
+ * 这里先给同值声明（LX_VFS_EEXIST 与后段 #define 的替换表相同，重复定义合法）。 */
+#define LX_VFS_EEXIST               (-7)
+static int32 lx_vfs_to_errno(int32 arc);
 
 /* 把 pathname 地址载荷解析成归一化的绝对路径（相对路径经当前进程 cwd）。
  * 载荷是 sockaddr_un 去掉 family 两字节后的部分，pathname 以 NUL 结尾。 */
@@ -12150,43 +12182,40 @@ static int32 lx_unx_vfs_resolve(const uint8 *payload, uint32 plen,
     return lx_path_normalize(raw, out, cap);
 }
 
-static int32 lx_unx_vfs_bind_chk(const uint8 *payload, uint32 plen, uint8 pabs)
+static int32 lx_unx_vfs_bind_chk(const uint8 *payload, uint32 plen, uint8 pabs,
+                                 char *full_out, uint32 full_cap)
 {
     char full[LX_UNX_ADDR_MAX + LX_PATH_MAX + 4u];
-    char parent[LX_UNX_ADDR_MAX + LX_PATH_MAX + 4u];
-    arkrtos_vfs_app_meta_t meta;
     int32  rc;
-    uint32 cut = 0u;
     uint32 k;
 
+    if(full_out != 0)
+    {
+        if(full_cap > 0u) { full_out[0] = 0; }
+    }
     if(pabs != 0u) { return 0; }
     rc = lx_unx_vfs_resolve(payload, plen, full, (uint32)sizeof(full));
     if(rc < 0) { return rc; }
-    if(arkrtos_vfs_app_stat_meta(full, &meta) == 0)
+    /* T87：pathname 绑定要落 VFS 节点，受 VFS 路径上限（LX_PATH_MAX，含 NUL）
+     * 约束；超限如实 -ENAMETOOLONG，不是跳过节点。 */
+    for(k = 0u; full[k] != 0; k++) { }
+    if((k + 1u) > (uint32)LX_PATH_MAX) { return -LX_ENAMETOOLONG; }
+    /* T87：真正的 VFS 冲突判定与节点创建都在 ark_vfs 里完成。已有任何
+     * 条目（文件/目录/socket）→ EEXIST → -EADDRINUSE；父不存在 → ENOENT；
+     * 父不是目录 → ENOTDIR。 */
+    rc = arkrtos_vfs_app_sock_bind(full);
+    if(rc < 0)
     {
-        return -LX_EADDRINUSE;
+        if(rc == (int32)LX_VFS_EEXIST) { return -LX_EADDRINUSE; }
+        return lx_vfs_to_errno(rc);
     }
-    for(k = 0u; full[k] != 0; k++)
+    if((full_out != 0) && (full_cap > 0u))
     {
-        if(full[k] == '/') { cut = k; }
-    }
-    if(cut == 0u)
-    {
-        parent[0] = '/';
-        parent[1] = 0;
-    }
-    else
-    {
-        for(k = 0u; k < cut; k++) { parent[k] = full[k]; }
-        parent[cut] = 0;
-    }
-    if(arkrtos_vfs_app_stat_meta(parent, &meta) != 0)
-    {
-        return -LX_ENOENT;
-    }
-    if((meta.mode & (uint32)ARKRTOS_VFS_S_IFDIR) == 0u)
-    {
-        return -LX_ENOTDIR;
+        for(k = 0u; (full[k] != 0) && ((k + 1u) < full_cap); k++)
+        {
+            full_out[k] = full[k];
+        }
+        full_out[k] = 0;
     }
     return 0;
 }
@@ -12210,6 +12239,7 @@ static int32 lx_unx_vfs_conn_chk(const uint8 *payload, uint32 plen, uint8 pabs)
 static int32 lx_unx_bind(int32 aidx, unsigned long uaddr, uint32 alen)
 {
     uint8  payload[LX_UNX_ADDR_MAX];
+    char   full[LX_UNX_ADDR_MAX + LX_PATH_MAX + 4u];
     uint32 plen = 0u;
     uint8  pabs = 0u;
     int32  rc;
@@ -12223,13 +12253,13 @@ static int32 lx_unx_bind(int32 aidx, unsigned long uaddr, uint32 alen)
         rc = lx_unx_sa_in(uaddr, alen, 1u, payload, &plen, &pabs);
         if(rc < 0) { return rc; }
         if(lx_unx_find_name(payload, plen) >= 0) { return -LX_EADDRINUSE; }
-        rc = lx_unx_vfs_bind_chk(payload, plen, pabs);
-        if(rc < 0) { return rc; }
         for(u = 0; u < (int32)LX_UNX_MAX; u++)
         {
             if(s_unx[u].used == 0u) { break; }
         }
         if(u >= (int32)LX_UNX_MAX) { return -LX_ENFILE; }
+        rc = lx_unx_vfs_bind_chk(payload, plen, pabs, full, (uint32)sizeof(full));
+        if(rc < 0) { return rc; }
         lx_unx_slot_init((uint8)u);
         s_unx[u].used = 1u;
         s_unx[u].bound = 1u;
@@ -12239,6 +12269,14 @@ static int32 lx_unx_bind(int32 aidx, unsigned long uaddr, uint32 alen)
         s_unx[u].stype = s_fd[aidx].uxtype;
         s_unx[u].namelen = (uint8)plen;
         for(k = 0u; k < plen; k++) { s_unx[u].name[k] = payload[k]; }
+        if(pabs == 0u)
+        {
+            uint32 flen = 0u;
+
+            /* bind_chk 已保证 full 含 NUL 不超过 LX_PATH_MAX，即 abs_path 容量。 */
+            while(full[flen] != 0) { flen++; }
+            for(k = 0u; k <= flen; k++) { s_unx[u].abs_path[k] = full[k]; }
+        }
         s_unx[u].refs = 1u;
         s_unx[u].sp = -1;
         s_unx[u].pend_n = 0u;
@@ -12257,13 +12295,13 @@ static int32 lx_unx_bind(int32 aidx, unsigned long uaddr, uint32 alen)
         rc = lx_unx_sa_in(uaddr, alen, 1u, payload, &plen, &pabs);
         if(rc < 0) { return rc; }
         if(lx_unx_find_name(payload, plen) >= 0) { return -LX_EADDRINUSE; }
-        rc = lx_unx_vfs_bind_chk(payload, plen, pabs);
-        if(rc < 0) { return rc; }
         for(u = 0; u < (int32)LX_UNX_MAX; u++)
         {
             if(s_unx[u].used == 0u) { break; }
         }
         if(u >= (int32)LX_UNX_MAX) { return -LX_ENFILE; }
+        rc = lx_unx_vfs_bind_chk(payload, plen, pabs, full, (uint32)sizeof(full));
+        if(rc < 0) { return rc; }
         lx_unx_slot_init((uint8)u);
         s_unx[u].used = 1u;
         s_unx[u].bound = 1u;
@@ -12276,6 +12314,14 @@ static int32 lx_unx_bind(int32 aidx, unsigned long uaddr, uint32 alen)
         s_unx[u].refs = 0u;
         s_unx[u].sp = (int8)sp;
         s_unx[u].pend_n = 0u;
+        if(pabs == 0u)
+        {
+            uint32 flen = 0u;
+
+            /* bind_chk 已保证 full 含 NUL 不超过 LX_PATH_MAX，即 abs_path 容量。 */
+            while(full[flen] != 0) { flen++; }
+            for(k = 0u; k <= flen; k++) { s_unx[u].abs_path[k] = full[k]; }
+        }
         s_sp[sp].unx_idx = (uint8)u;
         s_sp[sp].loc_plen[0] = (uint8)plen;
         s_sp[sp].loc_plen[1] = (uint8)plen;
@@ -16575,6 +16621,7 @@ static int32 lx_pread64(void *p_ctx)
 #define LX_DT_CHR                   (2u)
 #define LX_DT_DIR                   (4u)
 #define LX_DT_REG                   (8u)
+#define LX_DT_SOCK                  (12u)
 /* linux_dirent64 的头：d_ino(8) + d_off(8) + d_reclen(2) + d_type(1)。 */
 #define LX_DIRENT_HDR               (19u)
 /* Linux 的 getdents64 缓冲下限：装不下一个最短目录项就 -EINVAL。 */
@@ -16599,6 +16646,7 @@ static int32 lx_pread64(void *p_ctx)
 #define LX_VFS_ENOSYS               (-12)
 #define LX_VFS_ENAMETOOLONG         (-13)
 #define LX_VFS_ELOOP                (-14)
+#define LX_VFS_ENXIO                (-16)
 
 /* 进程的 umask。Linux 是「文件创建时按它清位」；本层没有按 mode 建文件的
  * 路径（openat 建文件是 -EROFS、VFS 的 mkdir 不带 mode），所以它只被记账
@@ -16649,7 +16697,7 @@ static uint32 lx_stat_fill(uint8 *p, uint8 layout, uint32 mode, uint32 size,
                            uint32 uid, uint32 gid, uint32 mtime)
 {
     uint32 blocks = ((size + 511u) / 512u);
-    uint32 nlink  = ((mode & (uint32)ARKRTOS_VFS_S_IFDIR) != 0u) ? 2u : 1u;
+    uint32 nlink  = (((mode & (uint32)ARKRTOS_VFS_S_IFMT) == (uint32)ARKRTOS_VFS_S_IFDIR) ? 2u : 1u);
 
     if(layout == (uint8)LX_ST_LP64)
     {
@@ -16750,6 +16798,7 @@ static int32 lx_vfs_to_errno(int32 arc)
     case LX_VFS_ENOSYS:         return -LX_ENOSYS;
     case LX_VFS_ENAMETOOLONG:   return -LX_ENAMETOOLONG;
     case LX_VFS_ELOOP:          return -LX_ELOOP;
+    case LX_VFS_ENXIO:          return -LX_ENXIO;
     case LX_VFS_EIO:
     default:                    return -LX_EIO;
     }
@@ -17191,6 +17240,7 @@ static uint32 lx_dt_of(uint32 mode)
     case ARKRTOS_VFS_S_IFREG:   return (uint32)LX_DT_REG;
     case ARKRTOS_VFS_S_IFDIR:   return (uint32)LX_DT_DIR;
     case ARKRTOS_VFS_S_IFCHR:   return (uint32)LX_DT_CHR;
+    case ARKRTOS_VFS_S_IFSOCK:  return (uint32)LX_DT_SOCK;
     default:                    return (uint32)LX_DT_UNKNOWN;
     }
 }
@@ -17433,7 +17483,7 @@ static int32 lx_renameat_core(int32 oldfd, char *opath, int32 newfd,
         uint8  isdir = 0u;
 
         if((arkrtos_vfs_app_stat(opath, &rsize, &rmode) == 0) &&
-           ((rmode & (uint32)ARKRTOS_VFS_S_IFDIR) != 0u))
+           ((rmode & (uint32)ARKRTOS_VFS_S_IFMT) == (uint32)ARKRTOS_VFS_S_IFDIR))
         {
             isdir = 1u;
         }
@@ -17585,7 +17635,7 @@ static int32 lx_arm_rename(void *p_ctx)
         uint8  isdir = 0u;
 
         if((arkrtos_vfs_app_stat(opath, &rsize, &rmode) == 0) &&
-           ((rmode & (uint32)ARKRTOS_VFS_S_IFDIR) != 0u))
+           ((rmode & (uint32)ARKRTOS_VFS_S_IFMT) == (uint32)ARKRTOS_VFS_S_IFDIR))
         {
             isdir = 1u;
         }
@@ -20372,7 +20422,7 @@ static int32 lx_chdir(void *p_ctx)
     {
         return -LX_ENOENT;
     }
-    if((meta.mode & (uint32)ARKRTOS_VFS_S_IFDIR) == 0u)
+    if((meta.mode & (uint32)ARKRTOS_VFS_S_IFMT) != (uint32)ARKRTOS_VFS_S_IFDIR)
     {
         return -LX_ENOTDIR;
     }
@@ -27521,7 +27571,7 @@ static int32 lx_inotify_add_watch(void *p_ctx)
         return -LX_EINVAL;
     }
     if(((mask & (uint32)LX_IN_ONLYDIR) != 0u) &&
-       ((mode & (uint32)ARKRTOS_VFS_S_IFDIR) == 0u))
+       ((mode & (uint32)ARKRTOS_VFS_S_IFMT) != (uint32)ARKRTOS_VFS_S_IFDIR))
     {
         return -LX_ENOTDIR;
     }
@@ -27547,7 +27597,7 @@ static int32 lx_inotify_add_watch(void *p_ctx)
                     evmask |= (s_ino[oi].w[i].mask & (uint32)LX_IN_ALL_EVENTS);
                 }
                 s_ino[oi].w[i].mask = evmask | oneshot;
-                s_ino[oi].w[i].isdir = ((mode & (uint32)ARKRTOS_VFS_S_IFDIR) != 0u)
+                s_ino[oi].w[i].isdir = ((mode & (uint32)ARKRTOS_VFS_S_IFMT) == (uint32)ARKRTOS_VFS_S_IFDIR)
                                      ? 1u : 0u;
                 return (int32)(i + 1u);
             }
@@ -27571,7 +27621,7 @@ static int32 lx_inotify_add_watch(void *p_ctx)
     s_ino[oi].w[i].used = 1u;
     s_ino[oi].w[i].wd   = (int32)(i + 1u);
     s_ino[oi].w[i].mask = evmask | oneshot;
-    s_ino[oi].w[i].isdir = ((mode & (uint32)ARKRTOS_VFS_S_IFDIR) != 0u)
+    s_ino[oi].w[i].isdir = ((mode & (uint32)ARKRTOS_VFS_S_IFMT) == (uint32)ARKRTOS_VFS_S_IFDIR)
                          ? 1u : 0u;
     lx_copy_str(s_ino[oi].w[i].path, (uint32)sizeof(s_ino[oi].w[i].path), path);
     return (int32)(i + 1u);
@@ -40062,7 +40112,7 @@ static int32 lx_chroot_priv(void *p_ctx)
     {
         return -LX_ENOENT;
     }
-    if((meta.mode & (uint32)ARKRTOS_VFS_S_IFDIR) == 0u)
+    if((meta.mode & (uint32)ARKRTOS_VFS_S_IFMT) != (uint32)ARKRTOS_VFS_S_IFDIR)
     {
         return -LX_ENOTDIR;
     }
@@ -40991,7 +41041,7 @@ static int32 lx_fanotify_mark(void *p_ctx)
             return -LX_ENOENT;
         }
     }
-    isdir = ((mode & (uint32)ARKRTOS_VFS_S_IFDIR) != 0u) ? 1u : 0u;
+    isdir = (((mode & (uint32)ARKRTOS_VFS_S_IFMT) == (uint32)ARKRTOS_VFS_S_IFDIR) ? 1u : 0u);
     if(((flags & (uint32)LX_FAN_MARK_ONLYDIR) != 0u) && (isdir == 0u))
     {
         return -LX_ENOTDIR;

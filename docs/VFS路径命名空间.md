@@ -64,7 +64,19 @@ int32 arkrtos_vfs_close(fd);
 int32 arkrtos_vfs_remove(path);
 int32 arkrtos_vfs_list(dir, cb, arg);
 const char *arkrtos_vfs_error_name(rc);
+int32 arkrtos_vfs_app_sock_bind(const char *path);   /* 建命名 socket 节点 */
+int32 arkrtos_vfs_app_sock_release(const char *path); /* 删命名 socket 节点 */
 ```
+
+### 命名 socket 节点（AF_UNIX pathname 的落盘点，T87）
+
+`ark_vfs` 核心自带一张小表（`ARK_VFS_MAX_SOCKS=8`）保存命名 socket 节点，不要求各文件系统支持特殊文件：
+
+- `arkrtos_vfs_app_sock_bind(path)` / `ark_vfs_sock_bind(path)`：建节点；目标已被文件/目录/socket 占用 `ARK_E_EXIST`，父目录不存在 `ARK_E_NOENT`，父路径非目录 `ARK_E_NOTDIR`，只读挂载 `ARK_E_ROFS`，表满 `ARK_E_FULL`，编译裁掉 `ARK_E_NOSYS`。
+- `stat` / `stat_meta` / `readdir` 报 `ARKRTOS_VFS_S_IFSOCK`（`0xC000`，默认权限 0777、size 0）；`open` 报 `ARK_E_NXIO`（`-16`），它不承载数据。
+- `rename` / `chmod` / `chown` / `utimes` 对节点生效并保持类型位；`mkdir` 报 `ARK_E_EXIST`、`rmdir` 报 `ARK_E_NOTDIR`；`unlink` 与 `umount`（清掉属于该挂载点的节点）会回收节点和槽位。
+- 开关：`ARK_VFS_ENABLE_SOCK_NODES`（默认 1；置 0 把节点表与全部节点路径编掉，公共入口返回 `ARK_E_NOSYS`）。
+- Linux ABI 层：AF_UNIX pathname `bind` 落 VFS 节点，`unlinkat`/解绑释放；受 `LX_PATH_MAX=64`（含 NUL）约束，绝对路径超过 63 字符返回 `-ENAMETOOLONG`；抽象名不落 VFS。
 
 错误一律用 ark_vfs 的负错误码，符号名由 `arkrtos_vfs_error_name()` 附加；
 **报告时数字永远保留**，符号只是附加说明。

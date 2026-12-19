@@ -247,6 +247,18 @@ int32 arkrtos_vfs_app_unlink(const char *path)
     return ARKRTOS_VFS_ENOSYS;
 }
 
+int32 arkrtos_vfs_app_sock_bind(const char *path)
+{
+    (void)path;
+    return ARKRTOS_VFS_ENOSYS;
+}
+
+int32 arkrtos_vfs_app_sock_release(const char *path)
+{
+    (void)path;
+    return ARKRTOS_VFS_ENOSYS;
+}
+
 int32 arkrtos_vfs_app_mkdir(const char *path)
 {
     (void)path;
@@ -301,7 +313,8 @@ typedef char arkrtos_vfs_enosys_check[(ARKRTOS_VFS_ENOSYS == ARK_E_NOSYS) ? 1 : 
  * 目录当普通文件，或者反过来。 */
 typedef char arkrtos_vfs_sif_check[((ARKRTOS_VFS_S_IFDIR == ARK_S_IFDIR) &&
                                   (ARKRTOS_VFS_S_IFREG == ARK_S_IFREG) &&
-                                  (ARKRTOS_VFS_S_IFCHR == ARK_S_IFCHR)) ? 1 : -1];
+                                  (ARKRTOS_VFS_S_IFCHR == ARK_S_IFCHR) &&
+                                  (ARKRTOS_VFS_S_IFSOCK == ARK_S_IFSOCK)) ? 1 : -1];
 
 /* 权限位同样是透传的：两边不同值，App 读到的 rwx 就会与内核理解的不是一回事。 */
 typedef char arkrtos_vfs_sperm_check[((ARKRTOS_VFS_S_IRUSR == ARK_S_IRUSR) &&
@@ -1254,6 +1267,24 @@ int32 arkrtos_vfs_app_unlink(const char *path)
         return ARK_E_INVAL;
     }
     return ark_vfs_unlink(path);
+}
+
+int32 arkrtos_vfs_app_sock_bind(const char *path)
+{
+    if ((g_vfs_ready == 0u) || (path == NULL) || (path[0] == '\0'))
+    {
+        return ARK_E_INVAL;
+    }
+    return ark_vfs_sock_bind(path);
+}
+
+int32 arkrtos_vfs_app_sock_release(const char *path)
+{
+    if ((g_vfs_ready == 0u) || (path == NULL) || (path[0] == '\0'))
+    {
+        return ARK_E_INVAL;
+    }
+    return ark_vfs_sock_release(path);
 }
 
 int32 arkrtos_vfs_app_mkdir(const char *path)

@@ -49,6 +49,24 @@
 #define ARK_VFS_MERGE_MOUNTS    1
 #endif
 
+/** @brief Compile in the named socket node table (POSIX AF_UNIX pathname
+ *  sockets without a filesystem behind them).
+ *
+ *  A socket node is a leaf that lives in the core's own small table: bind
+ *  creates it, unlink removes it, stat/readdir report it as ARK_S_IFSOCK,
+ *  and open() refuses it with ARK_E_NXIO.  Set to 0 to compile the table and
+ *  every socket-node path out completely: the public entry points then
+ *  return ARK_E_NOSYS and nothing else changes. */
+#ifndef ARK_VFS_ENABLE_SOCK_NODES
+#define ARK_VFS_ENABLE_SOCK_NODES 1
+#endif
+
+/** @brief How many socket nodes can exist at once (only used when
+ *  ARK_VFS_ENABLE_SOCK_NODES is 1). */
+#ifndef ARK_VFS_MAX_SOCKS
+#define ARK_VFS_MAX_SOCKS       8
+#endif
+
 #if ARK_VFS_MERGE_MOUNTS && (ARK_VFS_MAX_MOUNTS > 8)
 #error "ARK_VFS_MERGE_MOUNTS packs the child-mount set into a uint8_t; widen the mask or lower ARK_VFS_MAX_MOUNTS."
 #endif

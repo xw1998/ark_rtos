@@ -21,14 +21,30 @@
 #if (SHELL_ENABLE == 1)
 
 /* ============================================================
- * history：打印命令历史（最旧 → 最新）
+ * history：打印命令历史（最旧 → 最新）；history -c 清空历史
  * ============================================================ */
+#if ARK_SHELL_ENABLE_HISTORY
 int cmd_history(int argc, char *argv[])
 {
     int i;
 
-    (void)argc;
-    (void)argv;
+    if((argc >= 2) && (strcmp(argv[1], "-c") == 0))
+    {
+        if(argc > 2)
+        {
+            ark_shell_printf("usage: history [-c]\r\n");
+            return -1;
+        }
+        g_shell.history.count = 0;
+        g_shell.history.current_index = 0;
+        g_shell.history.saved_line[0] = '\0';
+        return 0;
+    }
+    if(argc > 1)
+    {
+        ark_shell_printf("usage: history [-c]\r\n");
+        return -1;
+    }
 
     for(i = 0; i < g_shell.history.count; i++)
     {
@@ -36,6 +52,7 @@ int cmd_history(int argc, char *argv[])
     }
     return 0;
 }
+#endif /* ARK_SHELL_ENABLE_HISTORY */
 
 /* ============================================================
  * uname：系统与构建信息

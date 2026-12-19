@@ -70,7 +70,20 @@ int32 arkrtos_vfs_close(fd);
 int32 arkrtos_vfs_remove(path);
 int32 arkrtos_vfs_list(dir, cb, arg);
 const char *arkrtos_vfs_error_name(rc);
+int32 arkrtos_vfs_app_sock_bind(const char *path);   /* create a named socket node */
+int32 arkrtos_vfs_app_sock_release(const char *path); /* remove a named socket node */
 ```
+
+### Named socket nodes (where AF_UNIX pathnames land, T87)
+
+The ark_vfs core keeps its own small table (`ARK_VFS_MAX_SOCKS=8`) of named socket nodes, so no filesystem
+has to grow a special file type:
+
+- `arkrtos_vfs_app_sock_bind(path)` / `ark_vfs_sock_bind(path)` creates a node: `ARK_E_EXIST` if a file/directory/socket already occupies the path, `ARK_E_NOENT` if the parent is missing, `ARK_E_NOTDIR` if the parent is not a directory, `ARK_E_ROFS` on a read-only mount, `ARK_E_FULL` when the table is full, `ARK_E_NOSYS` when compiled out.
+- `stat` / `stat_meta` / `readdir` report `ARKRTOS_VFS_S_IFSOCK` (`0xC000`, default mode 0777, size 0); `open` returns `ARK_E_NXIO` (`-16`) - the node carries no data.
+- `rename` / `chmod` / `chown` / `utimes` work on the node and keep the type bits; `mkdir` gives `ARK_E_EXIST`, `rmdir` gives `ARK_E_NOTDIR`; `unlink` and `umount` (which clears nodes belonging to that mount) recycle the node and its slot.
+- Switch: `ARK_VFS_ENABLE_SOCK_NODES` (default 1; 0 compiles the table and every node path out and the public entries return `ARK_E_NOSYS`).
+- Linux ABI layer: AF_UNIX pathname `bind` creates the VFS node, `unlinkat` / unbind releases it; bounded by `LX_PATH_MAX=64` (with NUL), so absolute paths longer than 63 chars return `-ENAMETOOLONG`; abstract names never touch VFS.
 
 Errors are always ark_vfs negative codes; the symbolic name comes from
 `arkrtos_vfs_error_name()` as an addition — **the number is always kept in reports**, the symbol is

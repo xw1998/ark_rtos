@@ -411,8 +411,10 @@ static int register_kernel_commands(void)
     g_cmd_table[idx++] = ARK_SHELL_CMD("df", cmd_df,
         "Show mount points and volume usage", 1);
 #endif /* ARKRTOS_USE_VFS */
+#if ARK_SHELL_ENABLE_HISTORY
     g_cmd_table[idx++] = ARK_SHELL_CMD("history", cmd_history,
-        "Show the command history", 1);
+        "Show the command history: history [-c]", 2);
+#endif
     g_cmd_table[idx++] = ARK_SHELL_CMD("uname", cmd_uname,
         "System and build information: uname [-a]", 2);
 #if (ARKRTOS_USE_LINUX_ABI == 1) && (ARKRTOS_LINUX_ABI_SYSSTAT == 1)

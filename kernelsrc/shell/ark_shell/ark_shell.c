@@ -174,7 +174,9 @@ void ark_shell_init(ark_shell_t *shell, uint32_t baudrate)
     shell_set_status(shell, 0);
     shell_build_prompt(shell);
     line_editor_init(&shell->editor, shell->prompt_buf);
+#if ARK_SHELL_ENABLE_HISTORY
     history_init(&shell->history);
+#endif
 
     /* Initialize state machine */
     shell->state          = STATE_NORMAL;
@@ -219,7 +221,9 @@ void ark_shell_execute_line(ark_shell_t *shell)
     line = line_editor_get_string(&shell->editor);
 
     /* Add to history (empty lines are skipped) */
+#if ARK_SHELL_ENABLE_HISTORY
     history_add(&shell->history, line);
+#endif
 
     shell_send_newline();
 
@@ -282,12 +286,14 @@ static int shell_handle_ctrl(ark_shell_t *shell, char ch)
         platform_uart_send_string("\r\n(reverse-i-search): ");
         return 0;
 #endif
+#if ARK_SHELL_ENABLE_HISTORY
     case 'n':  /* Ctrl+N: next history (same as Down arrow) */
         history_down(&shell->history, &shell->editor);
         return 0;
     case 'p':  /* Ctrl+P: previous history (same as Up arrow) */
         history_up(&shell->history, &shell->editor);
         return 0;
+#endif
     case 'u':  /* Ctrl+U: delete to home */
         line_editor_delete_to_home(&shell->editor);
         return 0;
@@ -325,10 +331,14 @@ static void shell_handle_esc_sequence(ark_shell_t *shell)
         if (len == 2) {
             switch (fin) {
             case 'A':  /* Up arrow */
+#if ARK_SHELL_ENABLE_HISTORY
                 history_up(&shell->history, &shell->editor);
+#endif
                 break;
             case 'B':  /* Down arrow */
+#if ARK_SHELL_ENABLE_HISTORY
                 history_down(&shell->history, &shell->editor);
+#endif
                 break;
             case 'C':  /* Right arrow */
                 line_editor_move_right(&shell->editor);

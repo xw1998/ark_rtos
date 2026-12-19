@@ -2332,6 +2332,13 @@ static void t_vfs(void)
     CK(out_has("hello.txt"));
     CK(out_has("3"));
 
+    reset_all();
+    (void)vnode_new("/sock", ARKRTOS_VFS_S_IFSOCK | 0777u);
+    rc = RUN(cmd_vfs_ls, "ls", "-l", "/sock");
+    CK_I(rc, 0);
+    CK(out_has("srwxrwxrwx"));
+    CK(out_has("sock"));
+
     /* grouped options, path first, and the two usage refusals */
     reset_all();
     rc = RUN(cmd_vfs_ls, "ls", "/", "-l");
@@ -2822,6 +2829,13 @@ static void t_vfs(void)
     rc = RUN(cmd_vfs_stat, "stat", "/c");
     CK_I(rc, 0);
     CK(out_has("Type: character device"));
+
+    reset_all();
+    (void)vnode_new("/s", ARKRTOS_VFS_S_IFSOCK | 0777u);
+    rc = RUN(cmd_vfs_stat, "stat", "/s");
+    CK_I(rc, 0);
+    CK(out_has("Type: socket"));
+    CK(out_has("Mode: srwxrwxrwx"));
 
     reset_all();
     (void)vnode_new("/u", 0u);

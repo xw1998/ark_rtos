@@ -64,7 +64,8 @@ enum {
     ARK_E_NOSYS          = -12,  /* this filesystem does not implement that call */
     ARK_E_NAMETOOLONG    = -13,
     ARK_E_LOOP            = -14,  /* path had too many '..' for its own depth */
-    ARK_E_BUSY            = -15   /* e.g. unmounting while files are still open */
+    ARK_E_BUSY            = -15,  /* e.g. unmounting while files are still open */
+    ARK_E_NXIO            = -16   /* open() on a named socket node */
 };
 
 /** @brief Open flags (bit mask). */
@@ -88,9 +89,10 @@ enum {
 
 /** @brief File type bits in ark_vfs_stat_t.mode. */
 enum {
-    ARK_S_IFDIR = 0x4000,
-    ARK_S_IFREG = 0x8000,
-    ARK_S_IFCHR = 0x2000     /* a device node - what /dev entries are */
+    ARK_S_IFDIR  = 0x4000,
+    ARK_S_IFREG  = 0x8000,
+    ARK_S_IFCHR  = 0x2000,   /* a device node - what /dev entries are */
+    ARK_S_IFSOCK = 0xC000    /* a named socket node - what AF_UNIX paths are */
 };
 
 /** @brief Access bits in ark_vfs_stat_t.mode, laid out like the POSIX rwx
@@ -126,6 +128,7 @@ enum {
                              ARK_S_IROTH | ARK_S_IXOTH)
 #define ARK_S_DEFAULT_CHR   (ARK_S_IRUSR | ARK_S_IWUSR | ARK_S_IRGRP | \
                              ARK_S_IWGRP | ARK_S_IROTH | ARK_S_IWOTH)
+#define ARK_S_DEFAULT_SOCK  (ARK_S_IRWXU | ARK_S_IRWXG | ARK_S_IRWXO)
 
 /** @brief Filesystem capability bits an fsdrv declares. */
 enum {
@@ -425,6 +428,31 @@ int32_t ark_vfs_read_all(const char *path, void *buf, ark_size_t max,
 int32_t ark_vfs_write_all(const char *path, const void *buf, ark_size_t len);
 /** @brief 1 if the path exists (file or directory), 0 if not, <0 on a real error. */
 int32_t ark_vfs_exists(const char *path);
+
+/**
+* @brief Create a named socket node at @p path (POSIX bind(2) on AF_UNIX).
+*
+* The node is a leaf kept by the core itself, so it works on every mount
+* without asking the filesystem to grow a special file type.  stat() and
+* readdir() report it as ARK_S_IFSOCK; open() refuses it with ARK_E_NXIO.
+*
+* @return ARK_VFS_OK, ARK_E_EXIST when anything (file, directory or socket)
+*         already occupies the path, ARK_E_NOENT when the parent directory
+*         does not exist, ARK_E_NOTDIR when the parent is not a directory,
+*         ARK_E_ROFS on a read-only mount, ARK_E_FULL when the socket table
+*         is full, ARK_E_NOSYS when compiled out.
+*/
+int32_t ark_vfs_sock_bind(const char *path);
+
+/**
+* @brief Remove the named socket node at @p path (POSIX unlink(2) on one).
+* @return ARK_VFS_OK, ARK_E_NOENT when no socket node is there, ARK_E_ROFS
+*         on a read-only mount, ARK_E_NOSYS when compiled out.
+*/
+int32_t ark_vfs_sock_release(const char *path);
+
+/** @brief 1 if a named socket node exists at @p path, 0 if not, <0 on error. */
+int32_t ark_vfs_sock_exists(const char *path);
 
 /**
 * @brief Normalise @p path into @p out.

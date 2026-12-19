@@ -9,6 +9,8 @@
 #include "platform.h"
 #include <string.h>
 
+#if ARK_SHELL_ENABLE_HISTORY
+
 /* ============================================================
  * Helper: copy string (length-limited, ensures '\0' termination)
  * ============================================================ */
@@ -188,6 +190,32 @@ int history_down(history_t *hist, line_editor_t *le)
  *
  * Logic: Scan from newest to oldest, return first match containing keyword
  * ============================================================ */
+#if ARK_SHELL_ENABLE_HISTORY_SEARCH
+/* Local substring search: avoid libc strstr so tiny bare-metal libc shims
+ * (which may not link strstr) still build with history search enabled. */
+static int history_contains(const char *haystack, const char *needle)
+{
+    const char *h;
+    const char *a;
+    const char *n;
+
+    if (needle[0] == '\0') {
+        return 1;
+    }
+    for (h = haystack; *h != '\0'; h++) {
+        a = h;
+        n = needle;
+        while ((*a != '\0') && (*n != '\0') && (*a == *n)) {
+            a++;
+            n++;
+        }
+        if (*n == '\0') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 const char *history_search(const history_t *hist, const char *keyword)
 {
     int i;
@@ -203,10 +231,16 @@ const char *history_search(const history_t *hist, const char *keyword)
           : (ARK_SHELL_HISTORY_CAPACITY - 1);
 
     for (i = start; i >= 0; i--) {
-        if (strstr(hist->buf[i], keyword) != NULL) {
+        if (history_contains(hist->buf[i], keyword)) {
             return hist->buf[i];
         }
     }
 
     return NULL;
 }
+#endif /* ARK_SHELL_ENABLE_HISTORY_SEARCH */
+
+#else /* ARK_SHELL_ENABLE_HISTORY */
+/* Compiled out: an explicit type keeps the translation unit non-empty. */
+typedef int ark_shell_history_disabled_t;
+#endif /* ARK_SHELL_ENABLE_HISTORY */

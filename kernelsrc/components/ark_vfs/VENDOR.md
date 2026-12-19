@@ -6,10 +6,10 @@
 | 项 | 值 |
 |---|---|
 | 来源 | `D:/工作/git_project/ark_vfs` |
-| 源 commit | `ee87f55b44ccc9e9374c24fa090410145d25c350` |
+| 源 commit | `197a108845f6997745b02f112dfc6aa8dc8598b8` |
 | 工作区 | 干净 |
-| 同步日期 | 2026-11-12 |
-| 文件数 | 11 |
+| 同步日期 | 2026-12-19 |
+| 文件数 | 12 |
 
 复制范围：`include/` → `include/`、`src/` → `src/`、
 `ports/arkrtos/` → `port/`。

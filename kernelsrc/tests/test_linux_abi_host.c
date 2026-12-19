@@ -401,6 +401,7 @@ int main(void)
 #define T_EFAULT            (14)
 #define T_EBUSY             (16)
 #define T_EXDEV             (18)
+#define T_ENXIO             (6)
 #define T_EISDIR            (21)
 #define T_EINVAL            (22)
 #define T_ENFILE            (23)
@@ -1851,6 +1852,134 @@ static char   g_vfs_path[64];
 static char   g_vfs_path2[64];
 static uint32 g_vfs_trunc_len;
 static uint32 g_vfs_mode;
+
+/* T87：命名 socket 节点桩。与真实 ark_vfs 的 sock_bind 同口径：目标已
+ * 占用 -> -7；父不存在 -> -1；父非目录 -> -6；成功则记入节点表。 */
+#define STUB_SOCK_MAX (16u)
+static char   g_sock_paths[STUB_SOCK_MAX][64];
+static uint32 g_sock_count;
+static int32  g_sock_bind_calls;
+static int32  g_sock_release_calls;
+static char   g_sock_last[64];
+
+static void __attribute__((unused)) stub_sock_clear(void)
+{
+    g_sock_count = 0u;
+    g_sock_bind_calls = 0;
+    g_sock_release_calls = 0;
+    g_sock_last[0] = 0;
+}
+
+static int stub_sock_find(const char *path)
+{
+    uint32 i;
+
+    for(i = 0u; i < g_sock_count; i++)
+    {
+        if(strcmp(g_sock_paths[i], path) == 0)
+        {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static int32 stub_meta_probe(const char *path, uint32 *mode)
+{
+    int ri;
+
+    if(mode != (uint32 *)0) { *mode = 0u; }
+    ri = stub_stat_rule_find(path);
+    if(ri >= 0)
+    {
+        if(g_stat_rules[ri].rc != 0)
+        {
+            return g_stat_rules[ri].rc;
+        }
+        if(mode != (uint32 *)0) { *mode = g_stat_rules[ri].mode; }
+        return 0;
+    }
+    if(g_stat_rc != 0)
+    {
+        return g_stat_rc;
+    }
+    if(mode != (uint32 *)0) { *mode = g_stat_mode; }
+    return 0;
+}
+
+int32 arkrtos_vfs_app_sock_bind(const char *path)
+{
+    char parent[64];
+    uint32 mode = 0u;
+    uint32 cut = 0u;
+    uint32 k;
+    size_t n;
+
+    g_sock_bind_calls++;
+    n = strlen(path);
+    if(n >= sizeof(g_sock_last)) { n = sizeof(g_sock_last) - 1u; }
+    memcpy(g_sock_last, path, n);
+    g_sock_last[n] = 0;
+    if(stub_sock_find(path) >= 0)
+    {
+        return -7;
+    }
+    if(stub_meta_probe(path, &mode) == 0)
+    {
+        return -7;
+    }
+    for(k = 0u; path[k] != 0; k++)
+    {
+        if(path[k] == '/') { cut = k; }
+    }
+    if(cut == 0u)
+    {
+        parent[0] = '/';
+        parent[1] = 0;
+    }
+    else
+    {
+        for(k = 0u; k < cut; k++) { parent[k] = path[k]; }
+        parent[cut] = 0;
+    }
+    if(stub_meta_probe(parent, &mode) != 0)
+    {
+        return -1;
+    }
+    if((mode & (uint32)ARKRTOS_VFS_S_IFDIR) == 0u)
+    {
+        return -6;
+    }
+    if(g_sock_count >= STUB_SOCK_MAX)
+    {
+        return -3;
+    }
+    n = strlen(path);
+    if(n >= sizeof(g_sock_paths[0])) { n = sizeof(g_sock_paths[0]) - 1u; }
+    memcpy(g_sock_paths[g_sock_count], path, n);
+    g_sock_paths[g_sock_count][n] = 0;
+    g_sock_count++;
+    return 0;
+}
+
+int32 arkrtos_vfs_app_sock_release(const char *path)
+{
+    int idx;
+
+    g_sock_release_calls++;
+    idx = stub_sock_find(path);
+    if(idx < 0)
+    {
+        return -1;
+    }
+    g_sock_count--;
+    if((uint32)idx != g_sock_count)
+    {
+        memcpy(g_sock_paths[idx], g_sock_paths[g_sock_count],
+               sizeof(g_sock_paths[0]));
+    }
+    return 0;
+}
 
 static void g_vfs_rec(char what, const char *path)
 {
@@ -66676,6 +66805,7 @@ static void __attribute__((unused)) t84_reset(t_ctx *c)
     g_stat_mtime = 0u;
     stub_stat_rule_clear();
     stub_stat_rule_add("/", 0, (uint32)ARKRTOS_VFS_S_IFDIR);
+    stub_sock_clear();
 }
 
 static int32 __attribute__((unused)) t84_ret(t_ctx *c, const char *what)
@@ -67061,14 +67191,31 @@ static void __attribute__((unused)) t84_b_bind(t_ctx *c)
     (void)t84_bind(c, s4, u_ptr(T84_SA), 5UL, "T84: 抽象重名 -> -EADDRINUSE");
     ck_ret(c, -T_EADDRINUSE, "T84: 抽象重名是 -EADDRINUSE");
 
+    /* T87：pathname 绑定落 VFS socket 节点，受 VFS 路径上限（含 NUL 64 字节，
+     * 即 63 字符）约束，107 字节路径如实 -ENAMETOOLONG 且不占名字（未绑定）。 */
     (void)t84_sa_long(T84_SA2, 107u, 1u);
-    (void)t84_bind(c, s4, u_ptr(T84_SA2), 110UL, "T84: bind 107 字节路径 -> 0");
+    (void)t84_bind(c, s4, u_ptr(T84_SA2), 110UL, "T84: bind 107 字节路径 -> -ENAMETOOLONG");
+    ck_ret(c, -T_ENAMETOOLONG, "T84: 107 字节路径 bind 是 -ENAMETOOLONG");
     (void)t84_name(c, T_NR_GETSOCKNAME, s4, T84_SAOUT, 200u,
-                   "T84: getsockname 107 字节路径 -> 0");
-    t84_len(110u, "T84: 107 字节路径 getsockname 总长 110");
-    t84_is_long(T84_SAOUT, 107u, "T84: 107 字节路径内容");
-    ck(g_user[T84_SAOUT + 2u + 107u] == 0u, "T84: 107 字节路径尾 NUL");
-    ck(g_user[T84_SAOUT + 110u] == 0xEEu, "T84: 107 字节路径不越写");
+                   "T84: 107 字节路径未绑定 getsockname -> 0");
+    t84_len(2u, "T84: 107 字节路径失败后 getsockname 总长 2");
+    /* 63 字符（/ + 62）是 VFS 上限内的最长相对路径：能建节点并摘掉。 */
+    (void)t84_sa_long(T84_SA2, 62u, 1u);
+    (void)t84_bind(c, s4, u_ptr(T84_SA2), 65UL, "T84: bind 63 字符路径 -> 0");
+    ck_ret(c, 0, "T84: 63 字符路径 bind 返回 0");
+    (void)t84_name(c, T_NR_GETSOCKNAME, s4, T84_SAOUT, 200u,
+                   "T84: getsockname 63 字符路径 -> 0");
+    t84_len(65u, "T84: 63 字符路径 getsockname 总长 65");
+    {
+        char p63[64];
+        uint32 bi;
+
+        p63[0] = '/';
+        for(bi = 0u; bi < 62u; bi++) { p63[1u + bi] = (char)('a' + (bi % 26u)); }
+        p63[63] = 0;
+        (void)t84_unlink(c, p63, 0UL, "T84: unlink 63 字符路径 -> 0");
+        ck_ret(c, 0, "T84: 63 字符 socket 节点 unlink 返回 0");
+    }
 
     (void)t84_sa_long(T84_SA2, 108u, 0u);
     (void)t84_bind(c, s5, u_ptr(T84_SA2), 110UL, "T84: 108 字节无 NUL -> -EINVAL");
@@ -69706,6 +69853,8 @@ static void __attribute__((unused)) t86_unx_vfs(t_ctx *c)
     alen = (unsigned long)t84_sa_path(T86_SA, "rel");
     ck(t84_bind(c, fd, u_ptr(T86_SA), alen, "T86: K8 bind 相对路径") == 0,
        "T86: 相对路径 binds 到 cwd 下父目录存在 -> 0");
+    ck(strcmp(g_sock_last, "/dir/rel") == 0,
+       "T87: bind 把 cwd 归一化后的绝对路径交给 VFS socket 节点");
     fd2 = t84_sock(c, T86_SOCK_STREAM, 0UL, "T86: K8 建 socket 2");
     alen = (unsigned long)t84_sa_path(T86_SA, "rel");
     ck(t84_bind(c, fd2, u_ptr(T86_SA), alen, "T86: K8 重复 bind 相对路径") ==
@@ -69930,6 +70079,63 @@ static void __attribute__((unused)) t_t86(t_ctx *c)
 #endif
     (void)c;
 }
+
+/* T87：VFS 命名 socket 节点在 Linux ABI 层的语义（T87-END 前新增）。
+ *   1) open 一个 S_IFSOCK 节点回 -ENXIO（Linux 同义；且 S_IFSOCK 含 S_IFDIR
+ *      的 0x4000 位，这里同时钉住「不再被误判成目录」）；
+ *   2) getdents64 里 S_IFSOCK 条目 d_type = DT_SOCK(12)。 */
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+static void __attribute__((unused)) t87_sock_node(t_ctx *c)
+{
+    char name[16];
+
+    /* open socket 节点 -> -ENXIO */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 0u;
+    g_stat_mode = (uint32)(ARKRTOS_VFS_S_IFSOCK | 0777u);
+    stub_stat_rule_clear();
+    stub_stat_rule_add("/", 0, (uint32)ARKRTOS_VFS_S_IFDIR);
+    stub_stat_rule_add("/sock", 0, (uint32)(ARKRTOS_VFS_S_IFSOCK | 0777u));
+    u_put_str(T_PATH_OFF, "/sock");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ENXIO, "T87: open S_IFSOCK 节点 -> -ENXIO");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_RDWR, 0UL);
+    ck_ret(c, -T_ENXIO, "T87: O_RDWR 打开 S_IFSOCK 仍是 -ENXIO（不误判目录）");
+    stub_stat_rule_clear();
+
+    /* getdents64 里 socket 条目 d_type = DT_SOCK(12) */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 0u;
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+    g_dir_open_rc = 0;
+    g_dir_count = 1u;
+    g_dir_cursor = 0u;
+    g_dir_set(0u, "sock", (uint32)(ARKRTOS_VFS_S_IFSOCK | 0777u), 0u);
+    u_put_str(T_PATH_OFF, "/dir");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "T87: 打开含 socket 条目的目录 fd 3");
+    memset(&g_user[T_DIRENT_OFF], 0, 64u);
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 64UL, 0UL);
+    ck_ret(c, 24, "T87: getdents64 一条 socket 条目 24 字节");
+    ck_u(u_get8(T_DIRENT_OFF + 18u), 12u, "T87: socket 条目 d_type = DT_SOCK(12)");
+    u_get(T_DIRENT_OFF + 19u, name, 5u);
+    ck(strcmp(name, "sock") == 0, "T87: socket 条目的名字在 d_name@19");
+
+    /* 还原全局桩状态，避免影响后续 t_cov_edges 等用例 */
+    stub_stat_rule_clear();
+    stub_stat_rule_add("/", 0, (uint32)ARKRTOS_VFS_S_IFDIR);
+    g_stat_rc = 0;
+    g_stat_size = 0u;
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    g_dir_count = 0u;
+    g_dir_cursor = 0u;
+    g_dir_open_rc = 0;
+}
+#endif /* ARKRTOS_USE_LINUX_SOCKET == 1 */
+
 /* T86-END */
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
@@ -70093,6 +70299,9 @@ int main(void)
     t_t84(&c);
     t_t85(&c);
     t_t86(&c);
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    t87_sock_node(&c);
+#endif
 #if (ARKRTOS_USE_PAGING_DEMAND == 1)
     t_mapfixed(&c);
 #endif

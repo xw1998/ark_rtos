@@ -56,6 +56,23 @@ ark@arkrtos:~$
 - 横幅**只在启动时出现一次**；每条命令执行完只重画 `ark@arkrtos:~$ ` 提示符。等设备就绪请等提示符或
   等静默，不要等横幅。
 
+### 2.2 Shell 功能裁切开关
+
+Shell 的交互类功能是可裁切的：总开关在 Kconfig（`config/kconfig/Kconfig.features` 的 Shell 菜单，
+均 `depends on ARKRTOS_USE_SHELL`），`ark_shell_config.h` 的 `ARK_SHELL_ENABLE_*` 用 `#ifndef`
+回退到生成的 Kconfig 符号，因此也可以在编译行用 `-DARK_SHELL_ENABLE_*` 直接覆盖。
+
+| Kconfig 符号（`config/arkrtos_defconfig` 默认） | `ark_shell_config.h` 宏 | 默认 | 关闭后的效果 |
+|---|---|---|---|
+| `ARKRTOS_SHELL_HISTORY`（`y`） | `ARK_SHELL_ENABLE_HISTORY` | 1 | 历史缓冲（8 条 × 128 B，约 1 KB RAM）与该字段从结构体里消失；`history` 命令不注册；↑/↓ 与 Ctrl+P/N 不再翻历史，Ctrl+R 随之强制关闭 |
+| `ARKRTOS_SHELL_HISTORY_SEARCH`（`y`，依赖 HISTORY） | `ARK_SHELL_ENABLE_HISTORY_SEARCH` | 1 | Ctrl+R 增量搜索与保存行不编译；`ARK_SHELL_ENABLE_HISTORY=0` 时无条件为 0 |
+| `ARKRTOS_SHELL_AUTOCOMPLETE`（`y`） | `ARK_SHELL_ENABLE_AUTOCOMPLETE` | 1 | Tab 补全（命令/路径候选与按列排布）整段编译掉 |
+| `ARKRTOS_SHELL_COLOR`（`y`） | `ARK_SHELL_ENABLE_COLOR` | 1 | 提示符/错误/信息四组 ANSI 颜色宏变空串，不输出任何颜色转义 |
+
+关闭任何一项是真正编出（不是运行期跳过）：结构体成员、命令表条目和分支代码都随 `#if` 消失。
+`tools/kconfig/genconfig.py` 重新生成 `kernelsrc/include/arkrtos_autoconf.h` 后生效；校验办法见
+`docs/Kconfig配置系统.md`。
+
 ## 3. 命令一览
 
 | 命令 | 用法 | 说明 |
@@ -92,7 +109,7 @@ ark@arkrtos:~$
 | `ps` | `ps` | 内核任务与已安装镜像的概览（**无 TTY / CPU 时间字段**：内核不记这笔账） |
 | `free` | `free` | 内存概览：内核 RAM 窗口与镜像池（内核无堆，`used` / `free` 打 `n/a`） |
 | `uname` | `uname [-a]` | 系统与构建信息（架构 / 版本 / 构建时间） |
-| `history` | `history` | 打印历史命令（含编号） |
+| `history` | `history [-c]` | 打印历史命令（含编号）；`-c` 清空历史（含编号/游标/搜索保存行） |
 | `which` | `which <command>` | 解析别名到真实命令 |
 | `man` | `man <command>` | 等价 `help <command>`，打印某命令的用法 |
 | `dmesg` | `dmesg [-c]` | 打印内核日志环（最旧→最新）；`-c` 打印后清空 |
@@ -141,6 +158,11 @@ ark@arkrtos:~$
 
 自测方法（PC 模拟器即可）：把回显字节抓下来按 VT100 渲染，输入 `ls` 后屏幕上应当
 是 `ark> ls`，而不是 `ark> s`；输入 `echo hi` 后回车，提示符只应出现一次。
+
+**交互按键**：↑/↓（`ESC A`/`ESC B`）与 Ctrl+P/Ctrl+N 在历史里上下翻；Ctrl+R 进入按子串的增量历史搜索
+（匹配到的行先填在行编辑器里，回车执行）；Tab 补全命令与路径，多个候选按列排布；←/→、Home/End、
+Ctrl+A/Ctrl+E、Ctrl+U/Ctrl+K、Ctrl+W、Delete、Ctrl+D 按 Linux 终端习惯工作。每个按键都受 §2.2 的
+裁切开关约束。
 
 ### 3.3 命令实现在哪个文件
 
@@ -287,7 +309,7 @@ will not start at boot
 1. **PC2 复用**：内核 `"led2"`（蓝灯）与用户态驱动 `BLED_DRV` 注册的 `"BLED"` 是同一个物理灯，
    两者同时跑会互相覆盖显示，演示时只启用其中一个。
 2. `reboot` 是整机复位（`AIRCR.SYSRESETREQ`），不是软重启任务。
-3. 历史命令缓冲已从上游的 32 条降为 8 条（`ark_shell_config.h`），为内核 RAM 让路。
+3. 历史命令缓冲已从上游的 32 条降为 8 条（`ark_shell_config.h`），为内核 RAM 让路；不需要历史可按 §2.2 用 Kconfig 关掉 `ARKRTOS_SHELL_HISTORY`，连 1 KB 缓冲一起省掉。
 4. 未知字符/多字节输入按字节透传，中文输入不会被正确回显。
 
 ## 日志格式（dmesg 风格）

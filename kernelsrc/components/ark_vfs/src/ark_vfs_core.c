@@ -35,6 +35,25 @@ static struct ark_vfs_mnt    g_mounts[ARK_VFS_MAX_MOUNTS];
 static uint8_t               g_mount_used[ARK_VFS_MAX_MOUNTS];
 static struct ark_vfs_fd_slot g_fds[ARK_VFS_MAX_FDS];
 
+#if ARK_VFS_ENABLE_SOCK_NODES
+/* Named socket nodes live here, in the core, not in a filesystem: every
+ * mount gets them for free and no fsdrv has to learn a new file type. */
+struct ark_vfs_sock_node {
+    uint8_t              used;
+    struct ark_vfs_mnt  *mnt;
+    char                 path[ARK_VFS_PATH_MAX];
+    uint32_t             mode;
+    uint32_t             uid;
+    uint32_t             gid;
+    uint32_t             mtime;
+};
+static struct ark_vfs_sock_node g_socks[ARK_VFS_MAX_SOCKS];
+/* Per-open-directory merge state for sockets: which directory was opened
+ * and how far the socket walk has got.  Same reasoning as g_dir_mask. */
+static char                  g_dir_path[ARK_VFS_MAX_FDS][ARK_VFS_PATH_MAX];
+static uint8_t               g_dir_sock_idx[ARK_VFS_MAX_FDS];
+#endif
+
 #if ARK_VFS_MERGE_MOUNTS
 /* Per-directory merge state, indexed by fd.  A bitmask of the child mounts
  * (bit i = g_mounts[i]) and the cursor used to walk them.  Kept out of
@@ -108,7 +127,23 @@ void ark_vfs_init(const ark_vfs_hooks_t *hooks)
         g_dir_mask[i] = 0u;
         g_dir_idx[i] = 0u;
 #endif
+#if ARK_VFS_ENABLE_SOCK_NODES
+        g_dir_path[i][0] = '\0';
+        g_dir_sock_idx[i] = 0u;
+#endif
     }
+#if ARK_VFS_ENABLE_SOCK_NODES
+    for (i = 0; i < ARK_VFS_MAX_SOCKS; i++)
+    {
+        g_socks[i].used = 0u;
+        g_socks[i].mnt = NULL;
+        g_socks[i].path[0] = '\0';
+        g_socks[i].mode = 0u;
+        g_socks[i].uid = 0u;
+        g_socks[i].gid = 0u;
+        g_socks[i].mtime = 0u;
+    }
+#endif
     g_open_count = 0u;
 
     if (hooks != NULL)
@@ -143,6 +178,14 @@ void ark_vfs_deinit(void)
             (void)ark_vfs_umount(g_mounts[i].target);
         }
     }
+#if ARK_VFS_ENABLE_SOCK_NODES
+    for (i = 0; i < ARK_VFS_MAX_SOCKS; i++)
+    {
+        g_socks[i].used = 0u;
+        g_socks[i].mnt = NULL;
+        g_socks[i].path[0] = '\0';
+    }
+#endif
     ark_p_memset(&g_hooks, 0, (ark_size_t)sizeof(g_hooks));
     g_inited = 0u;
 }
@@ -478,6 +521,17 @@ int32_t ark_vfs_umount(const char *target)
         mnt->be->close(mnt->be);
     }
 
+#if ARK_VFS_ENABLE_SOCK_NODES
+    for (i = 0; i < ARK_VFS_MAX_SOCKS; i++)
+    {
+        if ((g_socks[i].used != 0u) && (g_socks[i].mnt == mnt))
+        {
+            g_socks[i].used = 0u;
+            g_socks[i].mnt = NULL;
+            g_socks[i].path[0] = '\0';
+        }
+    }
+#endif
     for (i = 0; i < ARK_VFS_MAX_MOUNTS; i++)
     {
         if (&g_mounts[i] == mnt)
@@ -655,6 +709,122 @@ static int ark_p_shadowed(const char *name, uint8_t mask)
 }
 #endif /* ARK_VFS_MERGE_MOUNTS */
 
+#if ARK_VFS_ENABLE_SOCK_NODES
+/* ------------------------------------------------------------
+ * Named socket node helpers
+ * ------------------------------------------------------------ */
+
+static int32_t ark_p_sock_find(const char *norm)
+{
+    int i;
+
+    for (i = 0; i < ARK_VFS_MAX_SOCKS; i++)
+    {
+        if ((g_socks[i].used != 0u) &&
+            (ark_p_strcmp(g_socks[i].path, norm) == 0))
+        {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* Split a normalised path into its parent directory (also normalised). */
+static int32_t ark_p_path_parent(const char *norm, char *parent,
+                                 ark_size_t cap)
+{
+    ark_size_t len = ark_p_strlen(norm);
+    ark_size_t cut;
+
+    if ((norm[0] != '/') || (len <= 1u))
+    {
+        return ARK_E_INVAL;
+    }
+    cut = len;
+    while ((cut > 0u) && (norm[cut - 1u] != '/'))
+    {
+        cut--;
+    }
+    if (cut <= 1u)
+    {
+        if (cap < 2u)
+        {
+            return ARK_E_NAMETOOLONG;
+        }
+        parent[0] = '/';
+        parent[1] = '\0';
+        return ARK_VFS_OK;
+    }
+    if (cut > cap)
+    {
+        return ARK_E_NAMETOOLONG;
+    }
+    ark_p_memcpy(parent, norm, cut - 1u);
+    parent[cut - 1u] = '\0';
+    return ARK_VFS_OK;
+}
+
+static const char *ark_p_path_base(const char *norm)
+{
+    ark_size_t len = ark_p_strlen(norm);
+    ark_size_t i = len;
+
+    while ((i > 0u) && (norm[i - 1u] != '/'))
+    {
+        i--;
+    }
+    return norm + i;
+}
+
+static void ark_p_sock_fill_stat(const struct ark_vfs_sock_node *n,
+                                 struct ark_vfs_stat *st)
+{
+    st->mode = n->mode;
+    st->size = 0;
+    st->mtime = n->mtime;
+    st->uid = n->uid;
+    st->gid = n->gid;
+}
+
+/* The parent of a node to be created or renamed must exist and be a
+ * directory (and cannot itself be a socket leaf). */
+static int32_t ark_p_sock_parent_ok(const char *parent_norm)
+{
+    char rel[ARK_VFS_PATH_MAX];
+    struct ark_vfs_mnt *pmnt = NULL;
+    struct ark_vfs_stat pst;
+    int32_t r;
+
+    if (ark_p_sock_find(parent_norm) >= 0)
+    {
+        return ARK_E_NOTDIR;
+    }
+    r = ark_vfs_resolve(parent_norm, &pmnt, rel);
+    if (r != ARK_VFS_OK)
+    {
+        return r;
+    }
+    if (rel[0] == '\0')
+    {
+        return ARK_VFS_OK;      /* the mount root is always a directory */
+    }
+    if (pmnt->fs->stat == NULL)
+    {
+        return ARK_E_NOSYS;
+    }
+    r = pmnt->fs->stat(pmnt, rel, &pst);
+    if (r != ARK_VFS_OK)
+    {
+        return r;
+    }
+    if ((pst.mode & (uint32_t)ARK_S_IFMT) != (uint32_t)ARK_S_IFDIR)
+    {
+        return ARK_E_NOTDIR;
+    }
+    return ARK_VFS_OK;
+}
+#endif /* ARK_VFS_ENABLE_SOCK_NODES */
+
 /* ------------------------------------------------------------
  * fd table
  * ------------------------------------------------------------ */
@@ -676,6 +846,10 @@ static int32_t ark_p_fd_alloc(struct ark_vfs_mnt *mnt, struct ark_vfs_file *file
 #if ARK_VFS_MERGE_MOUNTS
             g_dir_mask[i] = 0u;
             g_dir_idx[i] = 0u;
+#endif
+#if ARK_VFS_ENABLE_SOCK_NODES
+            g_dir_path[i][0] = '\0';
+            g_dir_sock_idx[i] = 0u;
 #endif
             g_open_count++;
             return i;
@@ -722,6 +896,23 @@ int32_t ark_vfs_open(const char *path, int flags)
 
     token = ark_p_enter();
 
+#if ARK_VFS_ENABLE_SOCK_NODES
+    {
+        char norm[ARK_VFS_PATH_MAX];
+
+        r = ark_vfs_normalize(path, norm, (ark_size_t)sizeof(norm));
+        if (r != ARK_VFS_OK)
+        {
+            ark_p_exit(token);
+            return r;
+        }
+        if (ark_p_sock_find(norm) >= 0)
+        {
+            ark_p_exit(token);
+            return ARK_E_NXIO;
+        }
+    }
+#endif
     r = ark_vfs_resolve(path, &mnt, rel);
     if (r != ARK_VFS_OK)
     {
@@ -792,6 +983,18 @@ int32_t ark_vfs_open(const char *path, int flags)
             g_dir_mask[fd] = ark_p_dir_mask(dirnorm);
             g_dir_idx[fd] = 0u;
         }
+    }
+#endif
+#if ARK_VFS_ENABLE_SOCK_NODES
+    if (is_dir != 0)
+    {
+        char dirnorm[ARK_VFS_PATH_MAX];
+
+        if (ark_vfs_normalize(path, dirnorm, (ark_size_t)sizeof(dirnorm)) == ARK_VFS_OK)
+        {
+            (void)ark_p_strcpy(g_dir_path[fd], (ark_size_t)sizeof(g_dir_path[fd]), dirnorm);
+        }
+        g_dir_sock_idx[fd] = 0u;
     }
 #endif
 
@@ -948,6 +1151,26 @@ int32_t ark_vfs_stat(const char *path, struct ark_vfs_stat *st)
         return ARK_E_INVAL;
     }
     token = ark_p_enter();
+#if ARK_VFS_ENABLE_SOCK_NODES
+    {
+        char norm[ARK_VFS_PATH_MAX];
+        int32_t si;
+
+        r = ark_vfs_normalize(path, norm, (ark_size_t)sizeof(norm));
+        if (r != ARK_VFS_OK)
+        {
+            ark_p_exit(token);
+            return r;
+        }
+        si = ark_p_sock_find(norm);
+        if (si >= 0)
+        {
+            ark_p_sock_fill_stat(&g_socks[si], st);
+            ark_p_exit(token);
+            return ARK_VFS_OK;
+        }
+    }
+#endif
     r = ark_vfs_resolve(path, &mnt, rel);
     if (r != ARK_VFS_OK)
     {
@@ -1001,6 +1224,18 @@ int32_t ark_vfs_mkdir(const char *path)
         ark_p_exit(token);
         return ARK_E_EXIST;     /* the mount root is already a directory */
     }
+#if ARK_VFS_ENABLE_SOCK_NODES
+    {
+        char norm[ARK_VFS_PATH_MAX];
+
+        if ((ark_vfs_normalize(path, norm, (ark_size_t)sizeof(norm)) == ARK_VFS_OK) &&
+            (ark_p_sock_find(norm) >= 0))
+        {
+            ark_p_exit(token);
+            return ARK_E_EXIST;
+        }
+    }
+#endif
     if (mnt->fs->mkdir == NULL)
     {
         ark_p_exit(token);
@@ -1035,6 +1270,25 @@ int32_t ark_vfs_unlink(const char *path)
         ark_p_exit(token);
         return ARK_E_INVAL;     /* cannot remove a mount point this way */
     }
+#if ARK_VFS_ENABLE_SOCK_NODES
+    {
+        char norm[ARK_VFS_PATH_MAX];
+
+        if (ark_vfs_normalize(path, norm, (ark_size_t)sizeof(norm)) == ARK_VFS_OK)
+        {
+            int32_t si = ark_p_sock_find(norm);
+
+            if (si >= 0)
+            {
+                g_socks[si].used = 0u;
+                g_socks[si].mnt = NULL;
+                g_socks[si].path[0] = '\0';
+                ark_p_exit(token);
+                return ARK_VFS_OK;
+            }
+        }
+    }
+#endif
     if (mnt->fs->unlink == NULL)
     {
         ark_p_exit(token);
@@ -1070,6 +1324,18 @@ int32_t ark_vfs_rmdir(const char *path)
         ark_p_exit(token);
         return ARK_E_INVAL;     /* cannot remove a mount point this way */
     }
+#if ARK_VFS_ENABLE_SOCK_NODES
+    {
+        char norm[ARK_VFS_PATH_MAX];
+
+        if ((ark_vfs_normalize(path, norm, (ark_size_t)sizeof(norm)) == ARK_VFS_OK) &&
+            (ark_p_sock_find(norm) >= 0))
+        {
+            ark_p_exit(token);
+            return ARK_E_NOTDIR;
+        }
+    }
+#endif
     if (mnt->fs->stat == NULL)
     {
         ark_p_exit(token);
@@ -1138,6 +1404,64 @@ int32_t ark_vfs_rename(const char *old_path, const char *new_path)
         ark_p_exit(token);
         return ARK_E_INVAL;
     }
+#if ARK_VFS_ENABLE_SOCK_NODES
+    {
+        char old_norm[ARK_VFS_PATH_MAX];
+        char new_norm[ARK_VFS_PATH_MAX];
+        int32_t oi = -1;
+        int32_t ni = -1;
+
+        if ((ark_vfs_normalize(old_path, old_norm, (ark_size_t)sizeof(old_norm)) == ARK_VFS_OK) &&
+            (ark_vfs_normalize(new_path, new_norm, (ark_size_t)sizeof(new_norm)) == ARK_VFS_OK))
+        {
+            oi = ark_p_sock_find(old_norm);
+            ni = ark_p_sock_find(new_norm);
+        }
+        if ((ni >= 0) && (oi < 0))
+        {
+            ark_p_exit(token);
+            return ARK_E_EXIST;
+        }
+        if (oi >= 0)
+        {
+            char parent[ARK_VFS_PATH_MAX];
+
+            if (ni >= 0)
+            {
+                ark_p_exit(token);
+                return ARK_E_EXIST;
+            }
+            if (new_mnt->fs->stat != NULL)
+            {
+                struct ark_vfs_stat nst;
+
+                if (new_mnt->fs->stat(new_mnt, new_rel, &nst) == ARK_VFS_OK)
+                {
+                    ark_p_exit(token);
+                    return ARK_E_EXIST;
+                }
+            }
+            r = ark_p_path_parent(new_norm, parent, (ark_size_t)sizeof(parent));
+            if (r == ARK_VFS_OK)
+            {
+                r = ark_p_sock_parent_ok(parent);
+            }
+            if (r != ARK_VFS_OK)
+            {
+                ark_p_exit(token);
+                return r;
+            }
+            r = ark_p_strcpy(g_socks[oi].path, (ark_size_t)sizeof(g_socks[oi].path), new_norm);
+            if (r < 0)
+            {
+                ark_p_exit(token);
+                return r;
+            }
+            ark_p_exit(token);
+            return ARK_VFS_OK;
+        }
+    }
+#endif
     if (old_mnt->fs->rename == NULL)
     {
         ark_p_exit(token);
@@ -1176,6 +1500,23 @@ int32_t ark_vfs_chmod(const char *path, uint32_t mode)
         ark_p_exit(token);
         return ARK_E_INVAL;     /* the mount root is not a changeable node */
     }
+#if ARK_VFS_ENABLE_SOCK_NODES
+    {
+        char norm[ARK_VFS_PATH_MAX];
+
+        if (ark_vfs_normalize(path, norm, (ark_size_t)sizeof(norm)) == ARK_VFS_OK)
+        {
+            int32_t si = ark_p_sock_find(norm);
+
+            if (si >= 0)
+            {
+                g_socks[si].mode = (uint32_t)(ARK_S_IFSOCK | (mode & (uint32_t)ARK_S_PERM));
+                ark_p_exit(token);
+                return ARK_VFS_OK;
+            }
+        }
+    }
+#endif
     if (mnt->fs->chmod == NULL)
     {
         ark_p_exit(token);
@@ -1219,6 +1560,24 @@ int32_t ark_vfs_chown(const char *path, uint32_t uid, uint32_t gid)
         ark_p_exit(token);
         return ARK_E_INVAL;
     }
+#if ARK_VFS_ENABLE_SOCK_NODES
+    {
+        char norm[ARK_VFS_PATH_MAX];
+
+        if (ark_vfs_normalize(path, norm, (ark_size_t)sizeof(norm)) == ARK_VFS_OK)
+        {
+            int32_t si = ark_p_sock_find(norm);
+
+            if (si >= 0)
+            {
+                g_socks[si].uid = uid;
+                g_socks[si].gid = gid;
+                ark_p_exit(token);
+                return ARK_VFS_OK;
+            }
+        }
+    }
+#endif
     if (mnt->fs->chown == NULL)
     {
         ark_p_exit(token);
@@ -1253,6 +1612,23 @@ int32_t ark_vfs_utimes(const char *path, uint32_t mtime)
         ark_p_exit(token);
         return ARK_E_INVAL;     /* the mount root is not a changeable node */
     }
+#if ARK_VFS_ENABLE_SOCK_NODES
+    {
+        char norm[ARK_VFS_PATH_MAX];
+
+        if (ark_vfs_normalize(path, norm, (ark_size_t)sizeof(norm)) == ARK_VFS_OK)
+        {
+            int32_t si = ark_p_sock_find(norm);
+
+            if (si >= 0)
+            {
+                g_socks[si].mtime = mtime;
+                ark_p_exit(token);
+                return ARK_VFS_OK;
+            }
+        }
+    }
+#endif
     if (mnt->fs->utimes == NULL)
     {
         ark_p_exit(token);
@@ -1466,6 +1842,42 @@ int32_t ark_vfs_readdir(int fd, struct ark_vfs_dirent *ent)
         }
     }
 #endif
+#if ARK_VFS_ENABLE_SOCK_NODES
+    while ((int)g_dir_sock_idx[fd] < ARK_VFS_MAX_SOCKS)
+    {
+        int si = (int)g_dir_sock_idx[fd];
+        char parent[ARK_VFS_PATH_MAX];
+        const char *base;
+        ark_size_t nlen;
+
+        g_dir_sock_idx[fd] = (uint8_t)(si + 1);
+        if (g_socks[si].used == 0u)
+        {
+            continue;
+        }
+        if (ark_p_path_parent(g_socks[si].path, parent, (ark_size_t)sizeof(parent)) != ARK_VFS_OK)
+        {
+            continue;
+        }
+        if (ark_p_strcmp(parent, g_dir_path[fd]) != 0)
+        {
+            continue;
+        }
+        base = ark_p_path_base(g_socks[si].path);
+        nlen = ark_p_strlen(base);
+        if ((nlen == 0u) || ((nlen + 1u) > (ark_size_t)ARK_VFS_NAME_MAX))
+        {
+            continue;
+        }
+        ark_p_memcpy(ent->name, base, nlen + 1u);
+        ent->mode = g_socks[si].mode;
+        ent->size = 0;
+        ent->uid = g_socks[si].uid;
+        ent->gid = g_socks[si].gid;
+        ark_p_exit(token);
+        return ARK_VFS_OK;
+    }
+#endif
     ark_p_exit(token);
     return ARK_E_NOENT;
 }
@@ -1597,6 +2009,164 @@ int32_t ark_vfs_exists(const char *path)
     return r;
 }
 
+int32_t ark_vfs_sock_bind(const char *path)
+{
+#if ARK_VFS_ENABLE_SOCK_NODES
+    char norm[ARK_VFS_PATH_MAX];
+    char parent[ARK_VFS_PATH_MAX];
+    char rel[ARK_VFS_PATH_MAX];
+    struct ark_vfs_mnt *mnt = NULL;
+    int32_t r;
+    int i;
+    void *token;
+
+    token = ark_p_enter();
+    r = ark_vfs_normalize(path, norm, (ark_size_t)sizeof(norm));
+    if (r != ARK_VFS_OK)
+    {
+        ark_p_exit(token);
+        return r;
+    }
+    r = ark_vfs_resolve(norm, &mnt, rel);
+    if (r != ARK_VFS_OK)
+    {
+        ark_p_exit(token);
+        return r;
+    }
+    if (rel[0] == '\0')
+    {
+        ark_p_exit(token);
+        return ARK_E_EXIST;     /* the mount root is a directory */
+    }
+    if ((mnt->flags & ARK_MNT_RO) != 0u)
+    {
+        ark_p_exit(token);
+        return ARK_E_ROFS;
+    }
+    if (ark_p_sock_find(norm) >= 0)
+    {
+        ark_p_exit(token);
+        return ARK_E_EXIST;
+    }
+    if (mnt->fs->stat != NULL)
+    {
+        struct ark_vfs_stat st;
+
+        r = mnt->fs->stat(mnt, rel, &st);
+        if (r == ARK_VFS_OK)
+        {
+            ark_p_exit(token);
+            return ARK_E_EXIST;
+        }
+        if ((r != ARK_E_NOENT) && (r != ARK_E_NOSYS))
+        {
+            ark_p_exit(token);
+            return r;
+        }
+    }
+    r = ark_p_path_parent(norm, parent, (ark_size_t)sizeof(parent));
+    if (r == ARK_VFS_OK)
+    {
+        r = ark_p_sock_parent_ok(parent);
+    }
+    if (r != ARK_VFS_OK)
+    {
+        ark_p_exit(token);
+        return r;
+    }
+    for (i = 0; i < ARK_VFS_MAX_SOCKS; i++)
+    {
+        if (g_socks[i].used == 0u)
+        {
+            break;
+        }
+    }
+    if (i >= ARK_VFS_MAX_SOCKS)
+    {
+        ark_p_exit(token);
+        return ARK_E_FULL;
+    }
+    g_socks[i].used = 1u;
+    g_socks[i].mnt = mnt;
+    (void)ark_p_strcpy(g_socks[i].path, (ark_size_t)sizeof(g_socks[i].path), norm);
+    g_socks[i].mode = (uint32_t)(ARK_S_IFSOCK | ARK_S_DEFAULT_SOCK);
+    g_socks[i].uid = 0u;
+    g_socks[i].gid = 0u;
+    g_socks[i].mtime = ark_vfs_now_sec();
+    ark_p_exit(token);
+    return ARK_VFS_OK;
+#else
+    (void)path;
+    return ARK_E_NOSYS;
+#endif
+}
+
+int32_t ark_vfs_sock_release(const char *path)
+{
+#if ARK_VFS_ENABLE_SOCK_NODES
+    char norm[ARK_VFS_PATH_MAX];
+    char rel[ARK_VFS_PATH_MAX];
+    struct ark_vfs_mnt *mnt = NULL;
+    int32_t r;
+    int32_t si;
+    void *token;
+
+    token = ark_p_enter();
+    r = ark_vfs_normalize(path, norm, (ark_size_t)sizeof(norm));
+    if (r != ARK_VFS_OK)
+    {
+        ark_p_exit(token);
+        return r;
+    }
+    si = ark_p_sock_find(norm);
+    if (si < 0)
+    {
+        ark_p_exit(token);
+        return ARK_E_NOENT;
+    }
+    r = ark_vfs_resolve(norm, &mnt, rel);
+    if (r != ARK_VFS_OK)
+    {
+        ark_p_exit(token);
+        return r;
+    }
+    if ((mnt->flags & ARK_MNT_RO) != 0u)
+    {
+        ark_p_exit(token);
+        return ARK_E_ROFS;
+    }
+    g_socks[si].used = 0u;
+    g_socks[si].mnt = NULL;
+    g_socks[si].path[0] = '\0';
+    ark_p_exit(token);
+    return ARK_VFS_OK;
+#else
+    (void)path;
+    return ARK_E_NOSYS;
+#endif
+}
+
+int32_t ark_vfs_sock_exists(const char *path)
+{
+#if ARK_VFS_ENABLE_SOCK_NODES
+    char norm[ARK_VFS_PATH_MAX];
+    int32_t r;
+    void *token;
+
+    token = ark_p_enter();
+    r = ark_vfs_normalize(path, norm, (ark_size_t)sizeof(norm));
+    if (r == ARK_VFS_OK)
+    {
+        r = (ark_p_sock_find(norm) >= 0) ? 1 : 0;
+    }
+    ark_p_exit(token);
+    return r;
+#else
+    (void)path;
+    return ARK_E_NOSYS;
+#endif
+}
+
 /* ------------------------------------------------------------
  * Diagnostics
  * ------------------------------------------------------------ */
@@ -1626,6 +2196,7 @@ const char *ark_vfs_error_name(int32_t err)
     case ARK_E_NAMETOOLONG: return "name too long";
     case ARK_E_LOOP:        return "path escapes its root";
     case ARK_E_BUSY:        return "busy";
+    case ARK_E_NXIO:        return "no such device or address";
     default:                return "unknown";
     }
 }

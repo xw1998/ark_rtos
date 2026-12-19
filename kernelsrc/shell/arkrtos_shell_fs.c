@@ -1081,7 +1081,7 @@ static int vfs_comp_cb(const char *name, const arkrtos_vfs_stat_t *st, void *arg
     if (strncmp(name, c->base, (size_t)c->base_len) != 0) {
         return 0;
     }
-    is_dir = ((st->mode & ARKRTOS_VFS_S_IFDIR) != 0u);
+    is_dir = ((st->mode & ARKRTOS_VFS_S_IFMT) == ARKRTOS_VFS_S_IFDIR) ? 1u : 0u;
     if ((c->prefix_len + strlen(name) + (is_dir ? 2u : 1u)) > ARK_SHELL_LINE_SIZE) {
         return 0;   /* would not fit; skip rather than truncate into a wrong path */
     }
@@ -1207,10 +1207,14 @@ static const char *perm_string(uint32 mode, char *out)
     static const char rwx[3] = { 'r', 'w', 'x' };
     uint32 i;
 
-    if((mode & ARKRTOS_VFS_S_IFDIR) != 0u)      { out[0] = 'd'; }
-    else if((mode & ARKRTOS_VFS_S_IFCHR) != 0u) { out[0] = 'c'; }
-    else if((mode & ARKRTOS_VFS_S_IFREG) != 0u) { out[0] = '-'; }
-    else                                        { out[0] = '?'; }
+    switch(mode & ARKRTOS_VFS_S_IFMT)
+    {
+    case ARKRTOS_VFS_S_IFDIR:  out[0] = 'd'; break;
+    case ARKRTOS_VFS_S_IFCHR:  out[0] = 'c'; break;
+    case ARKRTOS_VFS_S_IFREG:  out[0] = '-'; break;
+    case ARKRTOS_VFS_S_IFSOCK: out[0] = 's'; break;
+    default:                   out[0] = '?'; break;
+    }
 
     for(i = 0u; i < 9u; i++)
     {
@@ -1245,7 +1249,7 @@ static int vfs_ls_cb(const char *name, const arkrtos_vfs_stat_t *st, void *arg)
     else
     {
         ark_shell_printf("  %-20s %8u%s\r\n", name, (unsigned)st->size,
-                         ((st->mode & ARKRTOS_VFS_S_IFDIR) != 0u) ? "  <dir>" : "");
+                         ((st->mode & ARKRTOS_VFS_S_IFMT) == ARKRTOS_VFS_S_IFDIR) ? "  <dir>" : (""));
     }
     c->count++;
     return 0;
@@ -1449,7 +1453,8 @@ int cmd_vfs_ls(int argc, char *argv[])
     {
         struct ark_vfs_stat fst;
 
-        if((ark_vfs_stat(vpath, &fst) == 0) && ((fst.mode & ARK_S_IFDIR) == 0u))
+        if((ark_vfs_stat(vpath, &fst) == 0) &&
+           ((fst.mode & ARKRTOS_VFS_S_IFMT) != ARKRTOS_VFS_S_IFDIR))
         {
             if(ctx.longfmt != 0u)
             {
@@ -1596,7 +1601,8 @@ int cmd_vfs_rm(int argc, char *argv[])
             continue;
         }
         /* rm removes files, not directories - that is rmdir's job. */
-        if((ark_vfs_stat(vpath, &st) == 0) && ((st.mode & ARK_S_IFDIR) != 0u))
+        if((ark_vfs_stat(vpath, &st) == 0) &&
+            ((st.mode & ARKRTOS_VFS_S_IFMT) == ARKRTOS_VFS_S_IFDIR))
         {
             ark_shell_printf("\r\nrm: %s: Is a directory\r\n", argv[i]);
             failed = 1;
@@ -1757,7 +1763,8 @@ int cmd_vfs_cp(int argc, char *argv[])
      * lands inside it under the source basename, as on Linux.  Any other
      * shape is used verbatim - a missing destination is a new file name,
      * never a guess about which directory was meant. */
-    if((ark_vfs_stat(vdst, &st) == 0) && ((st.mode & ARK_S_IFDIR) != 0u))
+    if((ark_vfs_stat(vdst, &st) == 0) &&
+       ((st.mode & ARKRTOS_VFS_S_IFMT) == ARKRTOS_VFS_S_IFDIR))
     {
         const char *base = path_basename(vsrc);
         uint32 len  = (uint32)strlen(vdst);
@@ -2037,17 +2044,21 @@ int cmd_vfs_stat(int argc, char *argv[])
     {
         return vfs_fail("stat", rc);
     }
-    if((st.mode & ARK_S_IFDIR) != 0u)
+    if((st.mode & ARKRTOS_VFS_S_IFMT) == ARKRTOS_VFS_S_IFDIR)
     {
         type = "directory";
     }
-    else if((st.mode & ARK_S_IFCHR) != 0u)
+    else if((st.mode & ARKRTOS_VFS_S_IFMT) == ARKRTOS_VFS_S_IFCHR)
     {
         type = "character device";
     }
-    else if((st.mode & ARK_S_IFREG) != 0u)
+    else if((st.mode & ARKRTOS_VFS_S_IFMT) == ARKRTOS_VFS_S_IFREG)
     {
         type = "regular file";
+    }
+    else if((st.mode & ARKRTOS_VFS_S_IFMT) == ARKRTOS_VFS_S_IFSOCK)
+    {
+        type = "socket";
     }
     else
     {
@@ -2063,7 +2074,7 @@ int cmd_vfs_stat(int argc, char *argv[])
         ark_shell_printf("  Owner: uid=%u gid=%u\r\n",
                          (unsigned)st.uid, (unsigned)st.gid);
     }
-    if((st.mode & ARK_S_IFDIR) == 0u)
+    if((st.mode & ARKRTOS_VFS_S_IFMT) != ARKRTOS_VFS_S_IFDIR)
     {
         ark_shell_printf("  Size: %u bytes\r\n", (unsigned)st.size);
     }
@@ -2110,7 +2121,7 @@ static int mini_auto_stat(const char *path, uint32 *size, uint32 *is_dir,
     }
     if(is_dir != 0)
     {
-        *is_dir = ((mode & ARKRTOS_VFS_S_IFDIR) != 0u) ? 1u : 0u;
+        *is_dir = ((mode & ARKRTOS_VFS_S_IFMT) == ARKRTOS_VFS_S_IFDIR) ? 1u : 0u;
     }
     return 0;
 #else

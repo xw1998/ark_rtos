@@ -252,6 +252,7 @@ const char *arkrtos_vfs_error_name(int32 rc);
 #define ARKRTOS_VFS_S_IFCHR      (0x2000u)
 #define ARKRTOS_VFS_S_IFDIR      (0x4000u)
 #define ARKRTOS_VFS_S_IFREG      (0x8000u)
+#define ARKRTOS_VFS_S_IFSOCK     (0xC000u)
 #define ARKRTOS_VFS_S_IFMT       (0xF000u)
 
 /** @brief 权限位，布局与 POSIX 的 rwx 三元组一致，数值与 ark_vfs 的
@@ -404,6 +405,25 @@ int32 arkrtos_vfs_app_utimes(const char *path, uint32 mtime_sec);
 
 /** @brief 删除一个文件（目录不可用这个入口删） */
 int32 arkrtos_vfs_app_unlink(const char *path);
+
+/**
+* @brief 创建一个命名 socket 节点（AF_UNIX 的 bind 落盘点）。
+* @param path 归一化前也可，交由 ark_vfs 归一化
+* @return 0=成功；ARK_E_EXIST 已被文件/目录/socket 占用；
+*         ARK_E_NOENT 父目录不存在；ARK_E_NOTDIR 父路径不是目录；
+*         ARK_E_ROFS 只读挂载；ARK_E_FULL socket 表已满；
+*         编译裁掉 socket 节点时返回 ARKRTOS_VFS_ENOSYS
+* @note  节点由 ark_vfs 核心自己保存，所有挂载点通用；stat/readdir 报
+*        ARKRTOS_VFS_S_IFSOCK，open 报 ARK_E_NXIO。
+*/
+int32 arkrtos_vfs_app_sock_bind(const char *path);
+
+/**
+* @brief 删除一个命名 socket 节点（AF_UNIX 的 unlink 落盘点）。
+* @return 0=成功；ARK_E_NOENT 该路径没有 socket 节点；ARK_E_ROFS；
+*         编译裁掉时返回 ARKRTOS_VFS_ENOSYS
+*/
+int32 arkrtos_vfs_app_sock_release(const char *path);
 
 /**
 * @brief 在命名空间里建一个目录（只一层，父目录必须已存在）

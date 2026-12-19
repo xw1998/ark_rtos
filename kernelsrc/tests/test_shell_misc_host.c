@@ -658,6 +658,7 @@ static void test_devid(void)
 
 /* ------------------------------------------------------------ tests */
 
+#if ARK_SHELL_ENABLE_HISTORY
 static void test_history(void)
 {
     cap_reset();
@@ -675,7 +676,34 @@ static void test_history(void)
     cap_reset();
     CK_I(call1(cmd_history, "history"), 0);
     CK_I(out_count("\r\n"), 0);
+
+    /* history -c clears the ring and resets the view position */
+    g_shell.history.count = 2;
+    g_shell.history.current_index = 1;
+    snprintf(g_shell.history.saved_line, sizeof(g_shell.history.saved_line), "saved");
+    cap_reset();
+    CK_I(call2(cmd_history, "history", "-c"), 0);
+    CK_I(g_shell.history.count, 0);
+    CK_I(g_shell.history.current_index, 0);
+    CK_I(out_count("\r\n"), 0);
+
+    /* bad arguments are refused with the usage line, history untouched */
+    g_shell.history.count = 1;
+    snprintf(g_shell.history.buf[0], sizeof(g_shell.history.buf[0]), "pwd");
+    cap_reset();
+    CK_I(call2(cmd_history, "history", "-x"), -1);
+    CK(out_has("usage: history [-c]\r\n"));
+    CK_I(g_shell.history.count, 1);
+    cap_reset();
+    CK_I(call2(cmd_history, "history", "-c"), 0);
+    g_shell.history.count = 1;
+    cap_reset();
+    CK_I(call3(cmd_history, "history", "-c", "extra"), -1);
+    CK(out_has("usage: history [-c]\r\n"));
+    CK_I(g_shell.history.count, 1);
+    g_shell.history.count = 0;
 }
+#endif /* ARK_SHELL_ENABLE_HISTORY */
 
 static void test_uname(void)
 {
@@ -1059,7 +1087,9 @@ static void test_lxstat(void)
 
 int main(void)
 {
+#if ARK_SHELL_ENABLE_HISTORY
     test_history();
+#endif
     test_uname();
     test_free();
     test_ps();
