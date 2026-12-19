@@ -76,7 +76,7 @@ Numbers follow `asm-generic` (shared by LoongArch / RISC-V / ARM64):
 | 93 | `exit` | `arkrtos_thread_exit_code_internal()` | `exit code 7` |
 | 94 | `exit_group` | same (single-threaded) | same |
 | 96 | `set_tid_address` | remember the address, return the task id (not involved in futex; see 8.4) | same path as getpid |
-| 98 | `futex` | eleven ops: `WAIT`/`WAKE`/`REQUEUE`/`CMP_REQUEUE`/`WAIT_BITSET`/`WAKE_BITSET` with timeout and bitsets, the PI trio `LOCK_PI`/`UNLOCK_PI`/`TRYLOCK_PI` and the condition-variable PI variants `WAIT_REQUEUE_PI`/`CMP_REQUEUE_PI`; key = physical frame + offset in page (`ARKRTOS_USE_LINUX_FUTEX`, 8.4 / 8.4b / 8.4c) | `futex(WAIT) on a different value == -EAGAIN -> -11 ok` / `futex(WAIT) returned 0 after being woken -> 0 ok` / `futex2 bitset waker saw 1, woke only matching (bits=7) -> 7 ok` / `futex(WAIT) with 50 ms timeout == -ETIMEDOUT -> -110 ok` / `futex LOCK_PI on a free word == 0 -> 0 ok` / `futex LOCK_PI twice == -EDEADLK -> -35 ok` / `futex TRYLOCK_PI on an owned word == -EAGAIN -> -11 ok` |
+| 98 | `futex` | twelve ops: `WAIT`/`WAKE`/`WAKE_OP`/`REQUEUE`/`CMP_REQUEUE`/`WAIT_BITSET`/`WAKE_BITSET` with timeout and bitsets, the PI trio `LOCK_PI`/`UNLOCK_PI`/`TRYLOCK_PI` and the condition-variable PI variants `WAIT_REQUEUE_PI`/`CMP_REQUEUE_PI`; key = physical frame + offset in page (`ARKRTOS_USE_LINUX_FUTEX`, 8.4 / 8.4b / 8.4c) | `futex(WAIT) on a different value == -EAGAIN -> -11 ok` / `futex(WAIT) returned 0 after being woken -> 0 ok` / `futex2 bitset waker saw 1, woke only matching (bits=7) -> 7 ok` / `futex(WAIT) with 50 ms timeout == -ETIMEDOUT -> -110 ok` / `futex LOCK_PI on a free word == 0 -> 0 ok` / `futex LOCK_PI twice == -EDEADLK -> -35 ok` / `futex TRYLOCK_PI on an owned word == -EAGAIN -> -11 ok` |
 | 99 | `set_robust_list` | register the chain of locks that must be settled if the owner dies: non-null head, 8-byte aligned, length fits `next/futex_offset/pending`, else `-EINVAL` (8.4b) | `set_robust_list with a short length == -EINVAL -> -22 ok` / `set_robust_list on a well formed head == 0 -> 0 ok` |
 | 100 | `get_robust_list` | own pid only (there is no second process identity to query); a foreign pid honestly returns `-ESRCH`, a null out-pointer `-EFAULT` (8.4b) | `get_robust_list(self) == 0 -> 0 ok` / `get_robust_list reports the length we registered -> 24 ok` / `get_robust_list on a foreign pid == -ESRCH -> -3 ok` |
 | 101 | `nanosleep` | `(rqtp, rmtp)` relative sleep: a negative field or `tv_nsec >= 1e9` is `-EINVAL` on entry; 0 ns returns 0 at once; otherwise the call parks in 100 ms slices (`LX_RET_RETRY`) with the **deadline pinned on first entry** so a replay never extends it; an unblocked pending signal gives `-EINTR` with the remaining time written back to `rmtp` (a failed write-back returns `-EFAULT`, which overrides `-EINTR`), see 1.4 | host: `0 ns -> 0`, `1 ns` sleeps 1 ms, 250 ms in three slices 100/100/50, plus one reading each for `-EINVAL`/`-EFAULT`/`-EINTR` |
@@ -335,7 +335,7 @@ return value is a separate port primitive
 exist (`ARKRTOS_USE_LINUX_SOCKET` / `ARKRTOS_USE_LINUX_SELECT`, default off, 2026-11-24,
 sections 8.9 / 8.8), and threads exist (`clone(CLONE_THREAD)`, `ARKRTOS_USE_LINUX_THREAD`,
 default off, section 8.10). Still unsupported: the fd classes of `futex`
-(eleven futex ops plus robust-list cleanup exist behind `ARKRTOS_USE_LINUX_FUTEX`,
+(twelve futex ops plus robust-list cleanup exist behind `ARKRTOS_USE_LINUX_FUTEX`,
 default off, sections 8.4 / 8.4b / 8.4c). File-backed `mmap`
 exists (section 8.5), page-level write protection exists (section 8.6), and real
 `mmap` semantics `MAP_FIXED` exists in the demand tier (section 8.7) - it accepts
@@ -350,7 +350,7 @@ QEMU LA64). `SA_SIGINFO` three-argument dispatch with `siginfo_t` / `ucontext_t`
 exists (U-31, section 8.19, 2026-11-27). There is still no preemptive delivery, no
 real-time signal and no `sigqueue` queueing (section 7). fd inheritance exists in the fork tier: each process owns
 its fd table and a pipe end holds its own reference count (section 4/8). `futex`
-has eleven ops behind a switch (sections 8.4 / 8.4b / 8.4c, default off): the key is the
+has twelve ops behind a switch (sections 8.4 / 8.4b / 8.4c, default off): the key is the
 physical frame plus the offset, since a VA means different frames in parent and
 child; WAIT / WAKE / REQUEUE / CMP_REQUEUE / WAIT_BITSET / WAKE_BITSET work, as
 do the PI trio LOCK_PI / UNLOCK_PI / TRYLOCK_PI, robust-list cleanup
@@ -897,7 +897,7 @@ reads its start timestamp before releasing the child to sleep 60 ms - otherwise
 `blocking wait4 waited 2 ms`, which looks like wait4 did not block. With both
 fixed the fork+cow+shm tier is stable 3/3 and the default tier 5/5.
 
-### 8.4 `futex`: eleven ops (`ARKRTOS_USE_LINUX_FUTEX`, 2026-11-23, extended 2026-11-24, 2026-11-26 and 2026-11-27, QEMU LA64)
+### 8.4 `futex`: twelve ops (`ARKRTOS_USE_LINUX_FUTEX`, 2026-11-23, extended 2026-11-24, 2026-11-26, 2026-11-27 and 2026-12-19, QEMU LA64)
 
 `clone` creates a second execution stream and `MAP_SHARED` lets both sides see the
 same memory, but "sleep until this word changes" was still missing - without it
@@ -906,7 +906,7 @@ kernel does not synchronise for you, it only parks a task while the word still
 matches and wakes it when someone asks, so the common path stays in user mode.
 
 With `ARKRTOS_USE_LINUX_FUTEX` on (`depends on ARKRTOS_USE_LINUX_ABI`), number 98
-lands in four batches, eleven ops in total. The first (2026-11-23) is the minimal
+lands in five batches, twelve ops in total. The first (2026-11-23) is the minimal
 tier: `FUTEX_WAIT` / `FUTEX_WAKE`. The second (2026-11-24) adds what the glibc
 condvar actually walks: `FUTEX_REQUEUE` / `FUTEX_CMP_REQUEUE` /
 `FUTEX_WAIT_BITSET` / `FUTEX_WAKE_BITSET`, plus `timeout` and `-ETIMEDOUT`. The
@@ -916,13 +916,23 @@ third (2026-11-26) adds the PI trio the default glibc mutex walks: `FUTEX_LOCK_P
 `FUTEX_CMP_REQUEUE_PI` (see 8.4c). Missing any of
 `WAIT_BITSET|CLOCK_REALTIME` + `CMP_REQUEUE` leaves pthread condvars unable to
 run; missing the PI trio stops every default `pthread_mutex` dead - so each batch
-was done whole rather than piece by piece.
+was done whole rather than piece by piece. The fifth batch (2026-12-19, T86) is
+`FUTEX_WAKE_OP`(5): `val3` is encoded as Linux `FUTEX_OP`
+`((op&0xf)<<28)|((cmp&0xf)<<24)|((oparg&0xfff)<<12)|(cmparg&0xfff)` (bit 3 of op is
+`OPARG_SHIFT`, `oparg = 1 << oparg`); op supports `SET(0)/ADD(1)/OR(2)/ANDN(3)/XOR(4)`,
+cmp supports `FALSE(0)/EQ(1)/NE(2)/LT(3)/LE(4)/GT(5)/GE(6)` (signed 32-bit compare).
+It reads the old value at `uaddr2`, computes and writes back the new value
+(copy_from_user -> compute -> copy_to_user, a **non-atomic** RMW), wakes at most
+the 4th argument's count of waiters on `uaddr2` when the compare holds, always
+wakes at most `val` waiters on `uaddr1`, and returns the total woken across both
+keys; unknown op/cmp or no key at `uaddr2` -> `-ENOSYS`, negative val / 4th
+argument -> `-EINVAL`, bad `uaddr2` -> `-EFAULT`.
 
 | Item | Current state |
 |---|---|
-| ops | `WAIT`(0) / `WAKE`(1) / `REQUEUE`(3) / `CMP_REQUEUE`(4) / `WAIT_BITSET`(9) / `WAKE_BITSET`(10). `FUTEX_PRIVATE_FLAG`(128) is **accepted and stripped** - the key is physical anyway, so private and inter-process are the same thing here; `FUTEX_CLOCK_REALTIME`(256) is only legal with `WAIT_BITSET`, and since this machine has no wall clock it honestly returns `-ENOSYS` **when a timeout is present** (uptime is never passed off as an absolute instant); the PI trio `LOCK_PI`(6)/`UNLOCK_PI`(7)/`TRYLOCK_PI`(8) is covered in 8.4b and the
+| ops | `WAIT`(0) / `WAKE`(1) / `WAKE_OP`(5) / `REQUEUE`(3) / `CMP_REQUEUE`(4) / `WAIT_BITSET`(9) / `WAKE_BITSET`(10). `WAKE_OP` arrived in T86 (op/cmp encoding, non-atomic `uaddr2` read-modify-write, compare-gated wake on `uaddr2` plus `val`-limited wake on `uaddr1`; boundaries in the intro above and T86 criteria section 1.2); `FUTEX_PRIVATE_FLAG`(128) is **accepted and stripped** - the key is physical anyway, so private and inter-process are the same thing here; `FUTEX_CLOCK_REALTIME`(256) is only legal with `WAIT_BITSET`, and since this machine has no wall clock it honestly returns `-ENOSYS` **when a timeout is present** (uptime is never passed off as an absolute instant); the PI trio `LOCK_PI`(6)/`UNLOCK_PI`(7)/`TRYLOCK_PI`(8) is covered in 8.4b and the
 condition-variable PI variants `WAIT_REQUEUE_PI`(11)/`CMP_REQUEUE_PI`(12) in 8.4c;
-still honestly `-ENOSYS` are `FUTEX_FD`(2), `WAKE_OP`(5), 13/14 and the fd
+still honestly `-ENOSYS` are `FUTEX_FD`(2), 13/14 and the fd
 classes - no guessing |
 | key | **physical frame number + offset in page**, not the VA. Each process owns its own 8 KB pair window, so the same VA names different frames in parent and child; a VA key would let two unrelated processes wake each other on the same address - a bug that reports no error and only wakes one waiter too many. Outside the window (stack, kernel direct map) no frame resolves, so it is `-ENOSYS` rather than a fake VA key |
 | sleep | no infinite sleep exists here: the task registers, calls `arkrtos_task_block_in_critical(LX_WAIT_SLICE_MS = 100 ms)` and `arkrtos_port_svc_restart()`, the same restartable-syscall path as 8.1. On wake it checks `s_futex_woke` first (someone called, return 0), then the registered deadline (reached means `-ETIMEDOUT`), otherwise re-reads the word: changed means woken, unchanged means another slice. **Without a timeout it never times out** (as in Linux). The timeout is stored as a **deadline**, not a duration: a relative timeout counts from the first entry only, because re-adding it on every slice replay would never expire. `WAIT` takes the timeout as **relative**, `WAIT_BITSET` as an **absolute** instant (as in Linux; this kernel's clock is monotonic milliseconds). A port without restart support returns `-ENOSYS` and clears the slot - it never pretends it slept. On a replay `a0` has already been clobbered to 0 by the return value (trap 2), so which word to read and what value to expect come from the registered copy, never from the replayed arguments |
@@ -1192,7 +1202,7 @@ the kernel writes the mutex word **to the waiter's tid on the spot** and then wa
 
 | Item | Current state |
 |---|---|
-| ops | `WAIT_REQUEUE_PI`(11) / `CMP_REQUEUE_PI`(12), eleven ops together with the earlier nine. Both share the 8.4b word layout (low 30 bits owner tid / bit31 `WAITERS` / bit30 `OWNER_DIED`); `FUTEX_PRIVATE_FLAG` is accepted and stripped as before |
+| ops | `WAIT_REQUEUE_PI`(11) / `CMP_REQUEUE_PI`(12), twelve ops together with the earlier ten. Both share the 8.4b word layout (low 30 bits owner tid / bit31 `WAITERS` / bit30 `OWNER_DIED`); `FUTEX_PRIVATE_FLAG` is accepted and stripped as before |
 | waiter registration | `uaddr2` must be **held by someone**, otherwise `-EINVAL` at once - the requeue target is a PI lock somebody grips, and without an owner there is no position to hand over (Linux judges the same way); before registering, bit `WAITERS` is set on `uaddr2`, otherwise the owner's `UNLOCK_PI` would never know it has to hand over. The wait slot carries one extra flag, `s_futex_rqpi`: rqpi waiters are PI class too, so a plain `WAKE` / `REQUEUE` **does not touch them** (the class test is `s_futex_pi`), and only `CMP_REQUEUE_PI` moves the whole queue by `s_futex_rqpi` |
 | hand-over | `CMP_REQUEUE_PI` does, in order: check that the word at `uaddr` equals `val3` (else `-EAGAIN`) -> check `uaddr2` has an owner (else `-EINVAL`) -> **first** wake up to `nr_wake` ordinary waiters on `uaddr` (same order as Linux: wake before moving, or the woken task races in and rewrites the word) -> pick the rqpi waiter with the highest `base_priority` as the head, write `head tid` into `uaddr2` (`OWNER_DIED` carried over verbatim; `WAITERS` kept only when more rqpi waiters remain and this call is allowed to move them) -> wake the head -> move the rest (up to `nr_requeue`) onto `uaddr2`, updating key, address, expected value and owner (the owner is the new head, so priority inheritance lands on whoever really grips the lock) |
 | return value | **woken plus requeued** (head included), the `man futex` "woken up or requeued" convention: with `nr_wake=0` the caller can still tell from the return value whether the move succeeded |

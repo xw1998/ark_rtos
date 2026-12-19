@@ -971,6 +971,24 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_FUTEX_WAKE               (1u)
 #define LX_FUTEX_REQUEUE            (3u)
 #define LX_FUTEX_CMP_REQUEUE        (4u)
+/* T86：WAKE_OP(5)。val3 是 Linux 的 FUTEX_OP 编码：
+ *   ((op & 0xf) << 28) | ((cmp & 0xf) << 24) | ((oparg & 0xfff) << 12) |
+ *   (cmparg & 0xfff)
+ * op 位 3 = FUTEX_OP_OPARG_SHIFT（oparg = 1 << oparg）。 */
+#define LX_FUTEX_WAKE_OP            (5u)
+#define LX_FUTEX_OP_OPARG_SHIFT     (8u)
+#define LX_FUTEX_OP_SET             (0u)
+#define LX_FUTEX_OP_ADD             (1u)
+#define LX_FUTEX_OP_OR              (2u)
+#define LX_FUTEX_OP_ANDN            (3u)
+#define LX_FUTEX_OP_XOR             (4u)
+#define LX_FUTEX_OP_CMP_FALSE       (0u)
+#define LX_FUTEX_OP_CMP_EQ          (1u)
+#define LX_FUTEX_OP_CMP_NE          (2u)
+#define LX_FUTEX_OP_CMP_LT          (3u)
+#define LX_FUTEX_OP_CMP_LE          (4u)
+#define LX_FUTEX_OP_CMP_GT          (5u)
+#define LX_FUTEX_OP_CMP_GE          (6u)
 #define LX_FUTEX_WAIT_BITSET        (9u)
 #define LX_FUTEX_WAKE_BITSET        (10u)
 #define LX_FUTEX_PRIVATE_FLAG       (128u)
@@ -1079,7 +1097,7 @@ static uint32 lx_nr_norm(uint32 nr)
 /* T10：POSIX 消息队列的端点（180-185/418/419）。pipe 一格装 s_mq 的下标。 */
 #define LX_FD_MQ                    (14u)
 /* T19：io_uring 对象（425/426/427）。pipe 一格装 s_uring 的下标；
- * 属对象类 fd（kind >= LX_FD_EVENTFD），fork 不复制。 */
+ * 属对象类 fd（kind >= LX_FD_EVENTFD），T86 起 fork 继承并按引用计数共享。 */
 #define LX_FD_URING                 (15u)
 #define LX_FD_BPF_MAP               (16u)   /* T25：bpf map 对象 fd */
 #define LX_FD_BPF_PROG              (17u)   /* T25：bpf 程序对象 fd */
@@ -3448,8 +3466,8 @@ static lx_mq_wait_t s_mq_wait[ARKRTOS_TASK_MAX_NUM];
 
 static uint8 lx_sig_pending_unblocked(void);
 
-/* kind 是不是「对象类」（6..12、15..17）。fork 复制 fd 表时这些槽不进子进程：净层
- * 没有跨进程共享对象的语义，给一个指向父对象的假句柄比拒绝更糟。 */
+/* kind 是不是「对象类」（6..12、15..17）。T86 起 fork 复制 fd 表时这些槽保留，
+ * 由 lx_obj_inc 给底层对象加一个引用；关闭按引用计数归还。 */
 static uint8 lx_obj_kind(uint8 kind)
 {
     return (kind >= (uint8)LX_FD_EVENTFD) ? 1u : 0u;
@@ -5270,12 +5288,11 @@ static void lx_fd_clone(uint32 dst, uint32 src)
 }
 
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
-/* 同一个 net 句柄在这个进程里被几个 fd 槽指着（U-30：dup 出来的副本）。
- *
- * 不做独立的引用计数表：fd 表只有 LX_MAX_FD 格，扫一遍比维护一张必须在
- * dup / close / close_all / 槽重置 / fork 五处同步的计数器更难出错。fork
- * 之后子进程的 socket 槽是空的（不跨进程继承），所以计数天然只在本进程内
- * 成立，与 Linux 的「file 引用计数跨 fork 共享」这条偏差无关。
+/* 同一个 net 句柄被几个 fd 槽指着（U-30：dup 出来的副本；T86：fork 出来的
+ * 子进程槽）。不做独立引用计数表：fd 表只有 LX_MAX_FD 格，扫一遍比维护一张
+ * 必须在 dup / close / close_all / 槽重置 / fork 五处同步的计数器更难出错。
+ * FORK 档里父子进程槽共享同一个 net 句柄（Linux 的 file 引用计数跨 fork 共
+ * 享），所以必须扫描全部进程槽；非 FORK 档只有唯一一份进程状态，只扫本槽。
  *
  * 调用点交进来的句柄来自一个 LX_FD_SOCKET 槽，lx_sock_fill 保证它非 0，
  * 所以这里不重复判 0（那一支永远走不到，是死代码）。 */
@@ -5283,7 +5300,28 @@ static uint32 lx_sock_refs(uint32 slot, uint32 handle)
 {
     uint32 i;
     uint32 n = 0u;
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    uint32 s;
 
+    (void)slot;
+    for(s = 0u; s < (uint32)LX_PROC_MAX; s++)
+    {
+        if(s_proc_used[s] == 0u)
+        {
+            continue;
+        }
+        for(i = 0u; i < LX_MAX_FD; i++)
+        {
+            if((s_proc[s].fd[i].used != 0u) &&
+               (s_proc[s].fd[i].kind == LX_FD_SOCKET) &&
+               ((uint32)s_proc[s].fd[i].net == handle))
+            {
+                n++;
+            }
+        }
+    }
+#else
+    (void)slot;
     for(i = 0u; i < LX_MAX_FD; i++)
     {
         if((s_proc[slot].fd[i].used != 0u) &&
@@ -5293,6 +5331,7 @@ static uint32 lx_sock_refs(uint32 slot, uint32 handle)
             n++;
         }
     }
+#endif
     return n;
 }
 #endif /* ARKRTOS_USE_LINUX_SOCKET == 1 */
@@ -12058,6 +12097,116 @@ static int32 lx_unx_socket_create(uint32 raw_type, uint32 proto)
     return fd;
 }
 
+/* T86：AF_UNIX 命名路径与 VFS 冲突判定。
+ * 本层没有 socket inode 创建能力（诚实边界 4），但 bind/connect 时要像
+ * Linux 的 unix_bind / unix_dgram_connect 一样看 VFS 现有条目：
+ *   bind   目标已存在 → -EADDRINUSE；父目录不存在 → -ENOENT；
+ *          父路径存在但不是目录 → -ENOTDIR；否则放行。
+ *   connect 名字表没命中时：VFS 有该路径 → -ECONNREFUSED；VFS 也没有 → -ENOENT。
+ * 抽象名（sun_path[0]==0）不落文件系统，bind 直接跳过，connect 沿用 -ENOENT。 */
+static int32 lx_path_normalize(const char *in, char *out, uint32 cap);
+
+/* 把 pathname 地址载荷解析成归一化的绝对路径（相对路径经当前进程 cwd）。
+ * 载荷是 sockaddr_un 去掉 family 两字节后的部分，pathname 以 NUL 结尾。 */
+static int32 lx_unx_vfs_resolve(const uint8 *payload, uint32 plen,
+                                char *out, uint32 cap)
+{
+    char   raw[LX_UNX_ADDR_MAX + LX_PATH_MAX + 4u];
+    uint32 rlen = 0u;
+    uint32 i;
+    uint32 olen = 0u;
+
+    while((rlen < plen) && (payload[rlen] != 0u)) { rlen++; }
+    if(rlen == 0u) { return -LX_EINVAL; }
+    if(payload[0] == (uint8)'/')
+    {
+        if(rlen >= (uint32)sizeof(raw)) { return -LX_ENAMETOOLONG; }
+        for(i = 0u; i < rlen; i++) { raw[i] = (char)payload[i]; }
+        raw[rlen] = 0;
+    }
+    else
+    {
+        const char *cwd = lx_proc_curp()->cwd;
+
+        if(cwd[0] == 0) { cwd = "/"; }
+        for(olen = 0u; (cwd[olen] != 0) && (olen < ((uint32)sizeof(raw) - 1u)); olen++)
+        {
+            raw[olen] = cwd[olen];
+        }
+        if((olen == 0u) || (raw[olen - 1u] != '/'))
+        {
+            if(olen >= ((uint32)sizeof(raw) - 1u)) { return -LX_ENAMETOOLONG; }
+            raw[olen] = '/';
+            olen++;
+        }
+        for(i = 0u; i < rlen; i++)
+        {
+            if(olen >= ((uint32)sizeof(raw) - 1u)) { return -LX_ENAMETOOLONG; }
+            raw[olen] = (char)payload[i];
+            olen++;
+        }
+        raw[olen] = 0;
+    }
+    return lx_path_normalize(raw, out, cap);
+}
+
+static int32 lx_unx_vfs_bind_chk(const uint8 *payload, uint32 plen, uint8 pabs)
+{
+    char full[LX_UNX_ADDR_MAX + LX_PATH_MAX + 4u];
+    char parent[LX_UNX_ADDR_MAX + LX_PATH_MAX + 4u];
+    arkrtos_vfs_app_meta_t meta;
+    int32  rc;
+    uint32 cut = 0u;
+    uint32 k;
+
+    if(pabs != 0u) { return 0; }
+    rc = lx_unx_vfs_resolve(payload, plen, full, (uint32)sizeof(full));
+    if(rc < 0) { return rc; }
+    if(arkrtos_vfs_app_stat_meta(full, &meta) == 0)
+    {
+        return -LX_EADDRINUSE;
+    }
+    for(k = 0u; full[k] != 0; k++)
+    {
+        if(full[k] == '/') { cut = k; }
+    }
+    if(cut == 0u)
+    {
+        parent[0] = '/';
+        parent[1] = 0;
+    }
+    else
+    {
+        for(k = 0u; k < cut; k++) { parent[k] = full[k]; }
+        parent[cut] = 0;
+    }
+    if(arkrtos_vfs_app_stat_meta(parent, &meta) != 0)
+    {
+        return -LX_ENOENT;
+    }
+    if((meta.mode & (uint32)ARKRTOS_VFS_S_IFDIR) == 0u)
+    {
+        return -LX_ENOTDIR;
+    }
+    return 0;
+}
+
+static int32 lx_unx_vfs_conn_chk(const uint8 *payload, uint32 plen, uint8 pabs)
+{
+    char full[LX_UNX_ADDR_MAX + LX_PATH_MAX + 4u];
+    arkrtos_vfs_app_meta_t meta;
+    int32 rc;
+
+    if(pabs != 0u) { return -LX_ENOENT; }
+    rc = lx_unx_vfs_resolve(payload, plen, full, (uint32)sizeof(full));
+    if(rc < 0) { return rc; }
+    if(arkrtos_vfs_app_stat_meta(full, &meta) == 0)
+    {
+        return -LX_ECONNREFUSED;
+    }
+    return -LX_ENOENT;
+}
+
 static int32 lx_unx_bind(int32 aidx, unsigned long uaddr, uint32 alen)
 {
     uint8  payload[LX_UNX_ADDR_MAX];
@@ -12074,6 +12223,8 @@ static int32 lx_unx_bind(int32 aidx, unsigned long uaddr, uint32 alen)
         rc = lx_unx_sa_in(uaddr, alen, 1u, payload, &plen, &pabs);
         if(rc < 0) { return rc; }
         if(lx_unx_find_name(payload, plen) >= 0) { return -LX_EADDRINUSE; }
+        rc = lx_unx_vfs_bind_chk(payload, plen, pabs);
+        if(rc < 0) { return rc; }
         for(u = 0; u < (int32)LX_UNX_MAX; u++)
         {
             if(s_unx[u].used == 0u) { break; }
@@ -12106,6 +12257,8 @@ static int32 lx_unx_bind(int32 aidx, unsigned long uaddr, uint32 alen)
         rc = lx_unx_sa_in(uaddr, alen, 1u, payload, &plen, &pabs);
         if(rc < 0) { return rc; }
         if(lx_unx_find_name(payload, plen) >= 0) { return -LX_EADDRINUSE; }
+        rc = lx_unx_vfs_bind_chk(payload, plen, pabs);
+        if(rc < 0) { return rc; }
         for(u = 0; u < (int32)LX_UNX_MAX; u++)
         {
             if(s_unx[u].used == 0u) { break; }
@@ -12257,9 +12410,8 @@ static int32 lx_unx_connect(void *p_ctx, int32 me, int32 aidx,
 
         rc = lx_unx_sa_in(uaddr, alen, 0u, payload, &plen, &pabs);
         if(rc < 0) { return rc; }
-        (void)pabs;
         t = lx_unx_find_name(payload, plen);
-        if(t < 0) { return -LX_ENOENT; }
+        if(t < 0) { return lx_unx_vfs_conn_chk(payload, plen, pabs); }
         if(s_unx[t].stype != type) { return -LX_EPROTOTYPE; }
         if(type == (uint8)LX_SOCK_RAW)
         {
@@ -13240,6 +13392,7 @@ static void lx_sock_close_all(uint32 slot)
 {
     uint32 i;
     uint32 j;
+    uint32 k;
     uint32 n = 0u;
     uint32 seen[LX_MAX_FD];     /* 已经发过 CLOSE 的句柄 */
 
@@ -13250,6 +13403,7 @@ static void lx_sock_close_all(uint32 slot)
     for(i = 0u; i < LX_MAX_FD; i++)
     {
         uint32 handle = (uint32)s_proc[slot].fd[i].net;
+        uint32 local = 0u;
 
         if((s_proc[slot].fd[i].used == 0u) ||
            (s_proc[slot].fd[i].kind != LX_FD_SOCKET) ||
@@ -13271,6 +13425,22 @@ static void lx_sock_close_all(uint32 slot)
             continue;
         }
         seen[n++] = handle;
+        /* T86：fork 出来的子进程槽也指着同一个句柄。本槽退出时只有当它
+         * 是该句柄的全局最后一份引用（本槽本地计数 == 全局计数）才通知
+         * 协议栈关掉；父/子还有别的槽拿着就留给最后退出的那一方。 */
+        for(k = 0u; k < LX_MAX_FD; k++)
+        {
+            if((s_proc[slot].fd[k].used != 0u) &&
+               (s_proc[slot].fd[k].kind == LX_FD_SOCKET) &&
+               ((uint32)s_proc[slot].fd[k].net == handle))
+            {
+                local++;
+            }
+        }
+        if(lx_sock_refs(slot, handle) > local)
+        {
+            continue;
+        }
         (void)arkrtos_net_call(ARKRTOS_NET_SUB_CLOSE, handle, 0u, 0u, 0u, 0u);
     }
 }
@@ -13360,38 +13530,36 @@ static void lx_proc_fork_child(uint32 slot, int32 child, int32 parent)
             {
                 continue;
             }
+            /* T86：fork 继承父进程全部 fd —— Linux 的 copy_files() 对 fd 表
+             * 逐项复制、共享同一份 struct file（引用计数 +1）。对象类 fd 与
+             * socket 也一样：保留槽位，按种类把底层对象的引用加一。 */
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
             if(s_proc[slot].fd[i].kind == LX_FD_SOCKET)
             {
-                /* 净层没有 dup：套接字不跨 fork 继承。子进程看到一个空槽，
-                 * 之后用它回 -EBADF —— 不给一个属于父进程的假句柄。 */
-                s_proc[slot].fd[i].used   = 0u;
-                s_proc[slot].fd[i].kind   = LX_FD_FILE;
-                s_proc[slot].fd[i].net    = 0u;
-                s_proc[slot].fd[i].stype  = 0u;
-                s_proc[slot].fd[i].sflags = 0u;
-                s_proc[slot].fd[i].pok    = 0u;
-                s_proc[slot].fd[i].pbits  = 0u;
-                s_proc[slot].fd[i].uxtype = 0u;
-                s_proc[slot].fd[i].ofdi   = 0u;
-                s_proc[slot].fd[i].ofd    = 0u;
+                /* net 句柄跨 fork 共享：双方都保留槽。最后一份 close /
+                 * 退出时由 lx_sock_refs 的全局扫描决定何时发 CLOSE。 */
+                lx_ofd_ref_by_idx(s_proc[slot].fd[i].ofdi);
                 continue;
             }
 #endif
+            if(s_proc[slot].fd[i].kind == LX_FD_SOCKPAIR)
+            {
+                /* 端点按方向再加一个读者/写者（与 dup 同口径）；最后一份
+                 * 关闭才让对侧看到 EOF/EPIPE。 */
+                lx_ofd_ref_by_idx(s_proc[slot].fd[i].ofdi);
+                lx_sp_end_add(s_proc[slot].fd[i].pipe, s_proc[slot].fd[i].wr);
+                continue;
+            }
             if(lx_obj_kind(s_proc[slot].fd[i].kind) != 0u)
             {
-                /* T3：对象类 fd 不跨 fork 继承（与套接字同一条口径）。子进程
-                 * 拿到一个指向父对象的假句柄，比明确 -EBADF 更糟。 */
-                s_proc[slot].fd[i].used = 0u;
-                s_proc[slot].fd[i].kind = LX_FD_FILE;
-                s_proc[slot].fd[i].pipe = 0u;
-                s_proc[slot].fd[i].uxtype = 0u;
-                s_proc[slot].fd[i].ofdi = 0u;
-                s_proc[slot].fd[i].ofd  = 0u;
+                /* T86：对象类 fd 保留槽并给底层对象加引用；关闭按引用计数
+                 * 归还，最后一份才回收对象槽。 */
+                lx_ofd_ref_by_idx(s_proc[slot].fd[i].ofdi);
+                lx_obj_inc(s_proc[slot].fd[i].kind, s_proc[slot].fd[i].pipe);
                 continue;
             }
             /* T38：继承下来的槽与父进程共享同一份打开文件描述（偏移 / 状态
-             * 标志 / owner 互见），引用 +1；上面被清空的 socket/对象槽不引用。 */
+             * 标志 / owner 互见），引用 +1。 */
             lx_ofd_ref_by_idx(s_proc[slot].fd[i].ofdi);
             if((s_proc[slot].fd[i].kind == LX_FD_FILE) ||
                (s_proc[slot].fd[i].kind == LX_FD_DIR))
@@ -25336,6 +25504,81 @@ static int32 lx_futex(void *p_ctx, uint8 layout)
             return -LX_EINVAL;
         }
         return lx_futex_wake_key(key, want, mask);
+    }
+
+    /* ---- WAKE_OP(5) ---- */
+    if(op == (uint32)LX_FUTEX_WAKE_OP)
+    {
+        int32  want1 = (int32)val;
+        int32  want2 = (int32)(uint32)ARKRTOS_SVC_ARG(p_ctx, 3u);
+        unsigned long uaddr2 = ARKRTOS_SVC_ARG(p_ctx, 4u);
+        uint32 val3 = (uint32)ARKRTOS_SVC_ARG(p_ctx, 5u);
+        unsigned long key2;
+        uint32 opc;
+        uint32 cmpc;
+        uint32 oparg;
+        uint32 cmparg;
+        uint32 cur = 0u;
+        uint32 nv;
+        int32  cond = 0;
+        int32  woke;
+
+        if((want1 < 0) || (want2 < 0) || (uaddr2 == 0ul))
+        {
+            return -LX_EINVAL;
+        }
+        key2 = lx_futex_key(uaddr2);
+        if(key2 == ~0UL)
+        {
+            return -LX_ENOSYS;
+        }
+        if(arkrtos_copy_from_user(&cur, (const void *)uaddr2, 4u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        opc    = (val3 >> 28) & 0xFu;
+        cmpc   = (val3 >> 24) & 0xFu;
+        oparg  = (val3 >> 12) & 0xFFFu;
+        cmparg = val3 & 0xFFFu;
+        if((opc & (uint32)LX_FUTEX_OP_OPARG_SHIFT) != 0u)
+        {
+            opc &= ~(uint32)LX_FUTEX_OP_OPARG_SHIFT;
+            if(oparg >= 32u)
+            {
+                return -LX_EINVAL;
+            }
+            oparg = (uint32)1u << oparg;
+        }
+        switch(opc)
+        {
+        case LX_FUTEX_OP_SET:  nv = oparg; break;
+        case LX_FUTEX_OP_ADD:  nv = cur + oparg; break;
+        case LX_FUTEX_OP_OR:   nv = cur | oparg; break;
+        case LX_FUTEX_OP_ANDN: nv = cur & ~oparg; break;
+        case LX_FUTEX_OP_XOR:  nv = cur ^ oparg; break;
+        default: return -LX_ENOSYS;
+        }
+        switch(cmpc)
+        {
+        case LX_FUTEX_OP_CMP_FALSE: cond = 0; break;
+        case LX_FUTEX_OP_CMP_EQ:    cond = ((int32)cur == (int32)cmparg); break;
+        case LX_FUTEX_OP_CMP_NE:    cond = ((int32)cur != (int32)cmparg); break;
+        case LX_FUTEX_OP_CMP_LT:    cond = ((int32)cur <  (int32)cmparg); break;
+        case LX_FUTEX_OP_CMP_LE:    cond = ((int32)cur <= (int32)cmparg); break;
+        case LX_FUTEX_OP_CMP_GT:    cond = ((int32)cur >  (int32)cmparg); break;
+        case LX_FUTEX_OP_CMP_GE:    cond = ((int32)cur >= (int32)cmparg); break;
+        default: return -LX_ENOSYS;
+        }
+        if(arkrtos_copy_to_user((void *)uaddr2, &nv, 4u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        woke = lx_futex_wake_key(key, want1, (uint32)LX_FUTEX_BITSET_ALL);
+        if(cond != 0)
+        {
+            woke += lx_futex_wake_key(key2, want2, (uint32)LX_FUTEX_BITSET_ALL);
+        }
+        return woke;
     }
 
     /* ---- REQUEUE / CMP_REQUEUE ---- */

@@ -763,6 +763,24 @@ static int g_to_budget = -1;
  * 上没跑过 App 的任务一致），个别用例把它改成非零去验归还路径。 */
 int32 g_space_of_val;
 
+#if (ARKRTOS_USE_LINUX_FORK == 1) && (ARKRTOS_USE_PAGING == 1)
+/* T85/T86：fork 档的宿主分页空间桩变量。FORK 与 FUTEX/SELECT/SOCKET 组合
+ * 构建时，下面 Block A 也会编入，所以变量必须独立于 Block B 定义在这里
+ * （任务表在 Block A 唯一一份）。 */
+#define T85_SIM_SPACES      (4u)
+static uint8  g_sim_win[T85_SIM_SPACES][U_SIZE];
+static uint32 g_sim_task_space[ARKRTOS_TASK_MAX_NUM];
+uint8  g_sim_task_space_on;
+uint32 g_sim_cur_space;
+uint32 g_sim_act_calls;
+uint32 g_sim_act_last;
+uint32 g_sim_act_fail;
+uint32 g_sim_xcopy_calls;
+int32  g_sim_copy_budget = -1;
+static int32 t85_sim_copy(arkrtos_task_t *p_task, const void *kern,
+                          const void *user, uint32 len, uint8 write);
+#endif
+
 static int32 host_copy_from(void *dst, const void *usrc, uint32 len)
 {
     unsigned long a = (unsigned long)(uintptr_t)usrc;
@@ -902,7 +920,7 @@ int32 arkrtos_task_wakeup_internal(int32 task_id)
 }
 
 #if (ARKRTOS_USE_LINUX_FUTEX == 1) || (ARKRTOS_USE_LINUX_SELECT == 1) || \
-    (ARKRTOS_USE_LINUX_SOCKET == 1)
+    (ARKRTOS_USE_LINUX_SOCKET == 1) || (ARKRTOS_USE_LINUX_FORK == 1)
 /* ---------------- futex / pselect6 的前提桩 ----------------
  * 本档只链接 linux_abi.c；futex 的键要走分页后端与任务表，这三组符号由用例
  * 自己给：窗口就是模拟用户内存那一块（这样 copy_from_user 也能用），每对
@@ -958,6 +976,17 @@ uint32 arkrtos_paging_pair_total(void)
 
 uint32 arkrtos_paging_space_of(arkrtos_task_t *p_task)
 {
+#if (ARKRTOS_USE_LINUX_FORK == 1) && (ARKRTOS_USE_PAGING == 1)
+    if(g_sim_task_space_on != 0u)
+    {
+        if((p_task >= &arkrtos_task_table[0]) &&
+           (p_task < &arkrtos_task_table[ARKRTOS_TASK_MAX_NUM]))
+        {
+            uint32 idx = (uint32)(p_task - arkrtos_task_table);
+            return g_sim_task_space[idx];
+        }
+    }
+#endif
     (void)p_task;
     return (uint32)g_space_of_val;
 }
@@ -975,11 +1004,13 @@ uint32 arkrtos_paging_pair_pa(uint32 space, uint32 idx)
 /* 端口能力由用例直接给：本档用 -DARKRTOS_HOST_NO_PORT_RESTART=1 把
  * linux_abi.c 的缺省实现整段去掉（--wrap 管不到同一目标里的定义），
  * g_restart_rc 逐段控制「会不会重放」。 */
+#if !defined(ARKRTOS_HOST_PORT_RESTART_VAR)
 int32 arkrtos_port_svc_restart(void *p_exc_ctx)
 {
     (void)p_exc_ctx;
     return g_restart_rc;
 }
+#endif
 #endif
 
 #if (ARKRTOS_USE_PAGING == 1)
@@ -1008,41 +1039,11 @@ arkrtos_task_t arkrtos_task_table[ARKRTOS_TASK_MAX_NUM];
 #endif
 
 #if (ARKRTOS_USE_PAGING == 1) && (ARKRTOS_USE_LINUX_FUTEX != 1) && \
-    (ARKRTOS_USE_LINUX_SELECT != 1) && (ARKRTOS_USE_LINUX_SOCKET != 1)
-#if (ARKRTOS_USE_LINUX_FORK == 1)
-/* T85：process_vm_readv/writev 跨进程的宿主分页空间桩。
- * 每个空间一份独立后备窗口（g_sim_win），让「切到目标空间再拷贝」
- * 真落到目标空间而不是父进程的 g_user；activate 记账切到哪、有没有
- * 恢复；g_sim_act_fail 可造装不上空间的失败面；g_sim_task_space_on
- * 打开后 arkrtos_paging_space_of 按任务查表（默认仍走 g_space_of_val）。 */
-#define T85_SIM_SPACES      (4u)
-arkrtos_task_t arkrtos_task_table[ARKRTOS_TASK_MAX_NUM];
-static uint8  g_sim_win[T85_SIM_SPACES][U_SIZE];
-static uint32 g_sim_task_space[ARKRTOS_TASK_MAX_NUM];
-uint8  g_sim_task_space_on;
-uint32 g_sim_cur_space;
-uint32 g_sim_act_calls;
-uint32 g_sim_act_last;
-uint32 g_sim_act_fail;
-uint32 g_sim_xcopy_calls;
-int32  g_sim_copy_budget = -1;
-static int32 t85_sim_copy(arkrtos_task_t *p_task, const void *kern,
-                          const void *user, uint32 len, uint8 write);
-#endif
+    (ARKRTOS_USE_LINUX_SELECT != 1) && (ARKRTOS_USE_LINUX_SOCKET != 1) && \
+    (ARKRTOS_USE_LINUX_FORK != 1)
 
 uint32 arkrtos_paging_space_of(arkrtos_task_t *p_task)
 {
-#if (ARKRTOS_USE_LINUX_FORK == 1)
-    if(g_sim_task_space_on != 0u)
-    {
-        if((p_task >= &arkrtos_task_table[0]) &&
-           (p_task < &arkrtos_task_table[ARKRTOS_TASK_MAX_NUM]))
-        {
-            uint32 idx = (uint32)(p_task - arkrtos_task_table);
-            return g_sim_task_space[idx];
-        }
-    }
-#endif
     (void)p_task;
     return (uint32)g_space_of_val;
 }
@@ -1179,8 +1180,7 @@ int32 arkrtos_copy_to_user_task(arkrtos_task_t *p_task, void *udst,
 }
 #endif /* FORK && PAGING */
 
-#if (ARKRTOS_USE_LINUX_FORK == 1) && (ARKRTOS_USE_LINUX_FUTEX != 1) && \
-    (ARKRTOS_USE_LINUX_SELECT != 1) && (ARKRTOS_USE_LINUX_SOCKET != 1)
+#if (ARKRTOS_USE_LINUX_FORK == 1)
 /* ---------------- fork / clone3 的前提桩（T12） ----------------
  * FORK 档只链接 linux_abi.c：任务表与「真正 fork 一份地址空间」的装载器
  * 都由用例给。clone 的落点只是 plumb 一个子任务号 + 一个空间号，子进程
@@ -1217,7 +1217,7 @@ int32 arkrtos_elf_fork(void *p_svc_ctx, int32 *p_child_task,
  * 本档只链接 linux_abi.c：任务表、就绪队列、内核 deadline 类都由用例给。
  * 断言看两件事：翻译出来的内核优先级对不对、有没有按策略去调 dl_*。 */
 #if !((ARKRTOS_USE_LINUX_FUTEX == 1) || (ARKRTOS_USE_LINUX_SELECT == 1) || \
-      (ARKRTOS_USE_LINUX_SOCKET == 1))
+      (ARKRTOS_USE_LINUX_SOCKET == 1) || (ARKRTOS_USE_LINUX_FORK == 1))
 arkrtos_task_t arkrtos_task_table[ARKRTOS_TASK_MAX_NUM];
 int32 g_sched_reprio_calls;
 int32 g_sched_reprio_idx;
@@ -1509,6 +1509,60 @@ static uint32 g_stat_gid;
 static uint32 g_stat_mtime;
 static char   g_stat_path[64];
 
+/* T86：按路径的 VFS 规则表（AF_UNIX bind/connect 的 VFS 判定用）。
+ * 命中规则时覆盖默认的 g_stat_*；不命中回退旧口径。规则表为 0 时与旧行为
+ * 完全一致。 */
+#define STUB_STAT_RULES (4u)
+typedef struct { char path[128]; int32 rc; uint32 mode; } stub_stat_rule_t;
+static stub_stat_rule_t g_stat_rules[STUB_STAT_RULES];
+static uint32 g_stat_rule_n;
+
+static void __attribute__((unused)) stub_stat_rule_clear(void)
+{
+    g_stat_rule_n = 0u;
+}
+
+static void __attribute__((unused)) stub_stat_rule_add(const char *path, int32 rc, uint32 mode)
+{
+    uint32 i;
+    size_t n = strlen(path);
+    if(n >= sizeof(g_stat_rules[0].path))
+    {
+        n = sizeof(g_stat_rules[0].path) - 1u;
+    }
+    for(i = 0u; i < g_stat_rule_n; i++)
+    {
+        if(strcmp(g_stat_rules[i].path, path) == 0)
+        {
+            g_stat_rules[i].rc = rc;
+            g_stat_rules[i].mode = mode;
+            return;
+        }
+    }
+    if(g_stat_rule_n >= STUB_STAT_RULES)
+    {
+        return;
+    }
+    memcpy(g_stat_rules[g_stat_rule_n].path, path, n);
+    g_stat_rules[g_stat_rule_n].path[n] = 0;
+    g_stat_rules[g_stat_rule_n].rc = rc;
+    g_stat_rules[g_stat_rule_n].mode = mode;
+    g_stat_rule_n++;
+}
+
+static int stub_stat_rule_find(const char *path)
+{
+    uint32 i;
+    for(i = 0u; i < g_stat_rule_n; i++)
+    {
+        if(strcmp(g_stat_rules[i].path, path) == 0)
+        {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
 static void stub_stat_record(const char *path)
 {
     size_t n = strlen(path);
@@ -1533,6 +1587,18 @@ int32 arkrtos_vfs_app_stat_meta(const char *path, arkrtos_vfs_app_meta_t *out)
     out->uid = 0u;
     out->gid = 0u;
     out->mtime = 0u;
+    {
+        int ri = stub_stat_rule_find(path);
+        if(ri >= 0)
+        {
+            if(g_stat_rules[ri].rc != 0)
+            {
+                return g_stat_rules[ri].rc;
+            }
+            out->mode = g_stat_rules[ri].mode;
+            return 0;
+        }
+    }
     if(g_stat_rc != 0)
     {
         return g_stat_rc;
@@ -48629,9 +48695,9 @@ static void t76_life(t_ctx *c)
     ck_ret(c, 2, "T76 life clone 出子任务 2");
     arkrtos_current_task_id = 2;
     (void)fcntl_call(c, (unsigned long)(uint32)fd, T_F_GETFL, 0UL);
-    ck_ret(c, -T_EBADF, "T76 life 子进程 F_GETFL -> -EBADF");
+    ck_ret(c, (int32)T_O_NONBLOCK, "T76 life 子进程继承 uffd fd（F_GETFL 与父同）");
     (void)call(c, T_NR_CLOSE, (unsigned long)(uint32)fd, 0UL, 0UL, 0UL);
-    ck_ret(c, -T_EBADF, "T76 life 子进程 close -> -EBADF");
+    ck_ret(c, 0, "T76 life 子进程 close 继承 fd -> 0");
     arkrtos_current_task_id = 7;
     (void)fcntl_call(c, (unsigned long)(uint32)fd, T_F_GETFL, 0UL);
     ck_ret(c, (int32)T_O_NONBLOCK, "T76 life 父进程 fd 仍可用");
@@ -66602,6 +66668,14 @@ static void __attribute__((unused)) t84_reset(t_ctx *c)
     g_net_reply = 0;
     g_from_budget = -1;
     g_to_budget = -1;
+    g_stat_rc = -1;
+    g_stat_size = 0u;
+    g_stat_mode = 0u;
+    g_stat_uid = 0u;
+    g_stat_gid = 0u;
+    g_stat_mtime = 0u;
+    stub_stat_rule_clear();
+    stub_stat_rule_add("/", 0, (uint32)ARKRTOS_VFS_S_IFDIR);
 }
 
 static int32 __attribute__((unused)) t84_ret(t_ctx *c, const char *what)
@@ -68425,6 +68499,9 @@ static void __attribute__((unused)) t_t84(t_ctx *c)
     g_net_reply = 0;
     g_from_budget = -1;
     g_to_budget = -1;
+    g_stat_rc = 0;
+    g_stat_mode = 0u;
+    stub_stat_rule_clear();
 #else
     (void)c;
 #endif
@@ -68887,6 +68964,973 @@ static void __attribute__((unused)) t_t85(t_ctx *c)
 }
 #endif
 /* T85-END */
+/* T86-BEGIN：fork 继承对象类 fd / AF_UNIX-VFS 冲突 / futex WAKE_OP */
+#define T86_FDS        (0xD0000u)
+#define T86_BUF        (0xD0200u)
+#define T86_DATA       (0xD0300u)
+#define T86_PATH       (0xD0400u)
+#define T86_ATTR       (0xD0500u)
+#define T86_OUT        (0xD0800u)
+#define T86_SA         (0xD1000u)
+#define T86_SAOUT      (0xD1200u)
+#define T86_LEN        (0xD1400u)
+#define T86_NR_SOCKETPAIR     (199u)
+#define T86_NR_EVENTFD2       (19u)
+#define T86_NR_SIGNALFD4      (74u)
+#define T86_NR_TIMERFD_CREATE (85u)
+#define T86_NR_EPOLL_CREATE1  (20u)
+#define T86_NR_MEMFD_CREATE   (279u)
+#define T86_NR_PIDFD_SEND_SIGNAL (424u)
+#define T86_NR_PIDFD_OPEN     (434u)
+#define T86_NR_MQ_OPEN        (180u)
+#define T86_NR_MQ_UNLINK      (181u)
+#define T86_NR_MQ_GETSETATTR  (185u)
+#define T86_NR_IO_URING_SETUP (425u)
+#define T86_AF_UNIX           (1u)
+#define T86_SOCK_STREAM       (1u)
+#define T86_SOCK_DGRAM        (2u)
+#define T86_FUTEX_WAKE_OP     (5u)
+#define T86_U1                (0x30u)
+#define T86_U2                (0x2030u)
+#define T86_NOKEY             (0xE030u)
+#define T86_O_EXCL            (0x80u)
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+static void __attribute__((unused)) t86_fork_reset(t_ctx *c)
+{
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    g_from_budget = -1;
+    g_to_budget = -1;
+    g_vfs_rc = 0;
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    g_net_reply = 0;
+#endif
+    g_elf_fork_calls = 0;
+    g_elf_fork_rc = ARKRTOS_ELF_OK;
+    g_elf_fork_child = 2;
+    arkrtos_task_table[1].generation = 0u;
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    arkrtos_task_table[6].generation = 0u;
+    t13_tcb_set(7, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    t13_bind(c, 7);
+    arkrtos_current_task_id = 7;
+}
+
+static void __attribute__((unused)) t86_clone(t_ctx *c, const char *what)
+{
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, what);
+}
+
+static int32 __attribute__((unused)) t86_close(t_ctx *c, int32 fd,
+                                               const char *what)
+{
+    (void)call(c, T_NR_CLOSE, (unsigned long)(uint32)fd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, what);
+    return (int32)c->ret;
+}
+
+/* A：管道继承 */
+static void __attribute__((unused)) t86_fork_pipe(t_ctx *c)
+{
+    t86_fork_reset(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T86_FDS), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T86: pipe2 -> 0");
+    ck_u((unsigned long)u_get32(T86_FDS), 3u, "T86: 管道读端 fd 3");
+    ck_u((unsigned long)u_get32(T86_FDS + 4u), 4u, "T86: 管道写端 fd 4");
+
+    t86_clone(c, "T86: 管道 fork clone -> 2");
+
+    arkrtos_current_task_id = 2;
+    u_put_str(T86_DATA, "abcd");
+    (void)call(c, T_NR_WRITE, 4UL, u_ptr(T86_DATA), 4UL, 0UL);
+    ck_ret(c, 4, "T86: 子进程经继承的管道写端写 4 字节");
+
+    arkrtos_current_task_id = 7;
+    memset(&g_user[T86_OUT], 0, 8u);
+    (void)call(c, T_NR_READ, 3UL, u_ptr(T86_OUT), 4UL, 0UL);
+    ck_ret(c, 4, "T86: 父进程读到了子进程写进管道的 4 字节");
+    ck(memcmp(&g_user[T86_OUT], "abcd", 4u) == 0, "T86: 管道继承数据一致");
+
+    (void)t86_close(c, 4, "T86: 父进程先关自己的写端");
+    arkrtos_current_task_id = 2;
+    (void)t86_close(c, 4, "T86: 子进程关继承来的写端");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_READ, 3UL, u_ptr(T86_OUT), 4UL, 0UL);
+    ck_ret(c, 0, "T86: 两边写端都关后父进程读端回 EOF");
+    (void)t86_close(c, 3, "T86: 收尾关管道读端");
+}
+
+/* B：SOCKPAIR 继承（SOCKET 档） */
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+static void __attribute__((unused)) t86_fork_sockpair(t_ctx *c)
+{
+    uint32 i;
+
+    t86_fork_reset(c);
+    (void)call(c, T86_NR_SOCKETPAIR, (unsigned long)T86_AF_UNIX,
+               (unsigned long)T86_SOCK_STREAM, 0UL, u_ptr(T86_FDS));
+    ck_ret(c, 0, "T86: socketpair(STREAM) -> 0");
+    ck_u((unsigned long)u_get32(T86_FDS), 3u, "T86: socketpair fd[0] = 3");
+    ck_u((unsigned long)u_get32(T86_FDS + 4u), 4u, "T86: socketpair fd[1] = 4");
+
+    t86_clone(c, "T86: socketpair fork clone -> 2");
+
+    arkrtos_current_task_id = 2;
+    u_put_str(T86_DATA, "hello!");
+    (void)call(c, T_NR_WRITE, 3UL, u_ptr(T86_DATA), 6UL, 0UL);
+    ck_ret(c, 6, "T86: 子进程经继承的 socketpair 端点写 6 字节");
+    arkrtos_current_task_id = 7;
+    memset(&g_user[T86_OUT], 0, 8u);
+    (void)call(c, T_NR_READ, 4UL, u_ptr(T86_OUT), 6UL, 0UL);
+    ck_ret(c, 6, "T86: 父进程从对端读到 6 字节");
+    ck(memcmp(&g_user[T86_OUT], "hello!", 6u) == 0, "T86: socketpair 继承数据一致");
+
+    arkrtos_current_task_id = 2;
+    (void)t86_close(c, 3, "T86: 子进程关继承的 fd 3");
+    (void)t86_close(c, 4, "T86: 子进程关继承的 fd 4");
+    arkrtos_current_task_id = 7;
+    (void)t86_close(c, 4, "T86: 父进程关对端 fd 4（此时再无读端）");
+    u_put_str(T86_DATA, "abcd");
+    (void)call(c, T_NR_WRITE, 3UL, u_ptr(T86_DATA), 4UL, 0UL);
+    ck_ret(c, -T_EPIPE, "T86: 对端全部关闭后写 socketpair 回 -EPIPE");
+    (void)t86_close(c, 3, "T86: 收尾关 fd 3");
+
+    /* 池满：LX_SP_MAX=4 对占满 8 个 fd，第 5 对 -ENFILE */
+    t86_fork_reset(c);
+    for(i = 0u; i < 4u; i++)
+    {
+        (void)call(c, T86_NR_SOCKETPAIR, (unsigned long)T86_AF_UNIX,
+                   (unsigned long)T86_SOCK_STREAM, 0UL, u_ptr(T86_FDS));
+        ck_ret(c, 0, "T86: socketpair 池未满时成功");
+        ck_u((unsigned long)u_get32(T86_FDS), (unsigned long)(3u + 2u * i),
+             "T86: socketpair fd[0] 递增");
+        ck_u((unsigned long)u_get32(T86_FDS + 4u), (unsigned long)(4u + 2u * i),
+             "T86: socketpair fd[1] 递增");
+    }
+    (void)call(c, T86_NR_SOCKETPAIR, (unsigned long)T86_AF_UNIX,
+               (unsigned long)T86_SOCK_STREAM, 0UL, u_ptr(T86_FDS));
+    ck_ret(c, -T_ENFILE, "T86: 第 5 对 socketpair 池满回 -ENFILE");
+}
+
+/* C：AF_INET socket 跨 fork 共享句柄与 CLOSE 时机 */
+static void __attribute__((unused)) t86_fork_afinet(t_ctx *c)
+{
+    int32 r;
+
+    /* C1：父先关，子仍是持有者，最后一份关闭才向 net 发 CLOSE */
+    t86_fork_reset(c);
+    net_reset();
+    g_restart_rc = 0;
+    g_net_handle = 55;
+    r = sock_run(c, T_NR_SOCKET, T_AF_INET, T_SOCK_STREAM, 0UL, 0UL, 0UL, 0UL);
+    ck(r == 3, "T86: AF_INET socket -> fd 3");
+    t86_clone(c, "T86: AF_INET socket fork clone -> 2");
+
+    net_reset();
+    (void)t86_close(c, 3, "T86: 父进程关 socket fd 3");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_CLOSE], 0u,
+         "T86: 子进程仍持有句柄时父 close 不发 CLOSE");
+
+    arkrtos_current_task_id = 2;
+    net_reset();
+    u_put_str(T86_DATA, "x");
+    r = sock_run(c, T_NR_WRITE, 3UL, u_ptr(T86_DATA), 1UL, 0UL, 0UL, 0UL);
+    ck(r == 0, "T86: 子进程经继承的 fd 写 socket");
+    ck_u(g_net_arg[0], 55u, "T86: 子进程用的是共享 net 句柄 55");
+
+    net_reset();
+    (void)t86_close(c, 3, "T86: 子进程关 socket fd 3");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_CLOSE], 1u,
+         "T86: 最后一份关闭才向 net 发 CLOSE");
+    ck_u(g_net_arg[0], 55u, "T86: CLOSE 交的是共享句柄 55");
+
+    /* C2：子进程退出时父进程还持有，on_task_exit 不发 CLOSE */
+    t86_fork_reset(c);
+    net_reset();
+    g_restart_rc = 0;
+    g_net_handle = 66;
+    r = sock_run(c, T_NR_SOCKET, T_AF_INET, T_SOCK_STREAM, 0UL, 0UL, 0UL, 0UL);
+    ck(r == 3, "T86: C2 socket -> fd 3");
+    t86_clone(c, "T86: C2 socket fork clone -> 2");
+    net_reset();
+    arkrtos_linux_abi_on_task_exit(2);
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_CLOSE], 0u,
+         "T86: 子进程退出而父仍持有，不发 CLOSE");
+    arkrtos_current_task_id = 7;
+    net_reset();
+    (void)t86_close(c, 3, "T86: C2 父进程关 fd 3");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_CLOSE], 1u,
+         "T86: 父进程收尾关闭时才发 CLOSE");
+    ck_u(g_net_arg[0], 66u, "T86: C2 CLOSE 交的是句柄 66");
+
+    /* C3：父进程退出而子进程仍持有，on_task_exit 不发 CLOSE */
+    t86_fork_reset(c);
+    net_reset();
+    g_restart_rc = 0;
+    g_net_handle = 77;
+    r = sock_run(c, T_NR_SOCKET, T_AF_INET, T_SOCK_STREAM, 0UL, 0UL, 0UL, 0UL);
+    ck(r == 3, "T86: C3 socket -> fd 3");
+    t86_clone(c, "T86: C3 socket fork clone -> 2");
+    net_reset();
+    arkrtos_linux_abi_on_task_exit(7);
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_CLOSE], 0u,
+         "T86: 父进程退出而子仍持有，不发 CLOSE");
+    arkrtos_current_task_id = 2;
+    net_reset();
+    (void)t86_close(c, 3, "T86: C3 子进程关 fd 3");
+    ck_u(g_net_opn[ARKRTOS_NET_SUB_CLOSE], 1u,
+         "T86: 父退出后子关闭是最后一份，发 CLOSE");
+    ck_u(g_net_arg[0], 77u, "T86: C3 CLOSE 交的是句柄 77");
+}
+#endif /* ARKRTOS_USE_LINUX_SOCKET == 1 */
+
+/* D：memfd 继承 */
+static void __attribute__((unused)) t86_fork_memfd(t_ctx *c)
+{
+    t86_fork_reset(c);
+    u_put_str(T86_PATH, "m86");
+    (void)call(c, T86_NR_MEMFD_CREATE, u_ptr(T86_PATH), 0UL, 0UL, 0UL);
+    ck_ret(c, 3, "T86: memfd_create -> fd 3");
+    u_put_str(T86_DATA, "ABCD");
+    (void)call(c, T_NR_PWRITE64, 3UL, u_ptr(T86_DATA), 4UL, 0UL);
+    ck_ret(c, 4, "T86: memfd pwrite 4 字节");
+
+    t86_clone(c, "T86: memfd fork clone -> 2");
+
+    arkrtos_current_task_id = 2;
+    memset(&g_user[T86_OUT], 0, 8u);
+    (void)call(c, T_NR_PREAD64, 3UL, u_ptr(T86_OUT), 4UL, 0UL);
+    ck_ret(c, 4, "T86: 子进程经继承 fd 读 memfd 4 字节");
+    ck(memcmp(&g_user[T86_OUT], "ABCD", 4u) == 0, "T86: 子进程读到父写入的 ABCD");
+    (void)t86_close(c, 3, "T86: 子进程关 memfd 副本");
+
+    arkrtos_current_task_id = 7;
+    u_put_str(T86_DATA, "EF");
+    (void)call(c, T_NR_PWRITE64, 3UL, u_ptr(T86_DATA), 2UL, 4UL);
+    ck_ret(c, 2, "T86: 子进程关闭后父进程仍可写 memfd");
+    memset(&g_user[T86_OUT], 0, 8u);
+    (void)call(c, T_NR_PREAD64, 3UL, u_ptr(T86_OUT), 6UL, 0UL);
+    ck_ret(c, 6, "T86: 父进程读回 6 字节");
+    ck(memcmp(&g_user[T86_OUT], "ABCDEF", 6u) == 0,
+       "T86: 父子写的内容在同一 memfd 上");
+    (void)t86_close(c, 3, "T86: 父进程关 memfd");
+
+    /* 最后引用归还：对象槽可复用，但池上限仍是 2 */
+    u_put_str(T86_PATH, "m86a");
+    (void)call(c, T86_NR_MEMFD_CREATE, u_ptr(T86_PATH), 0UL, 0UL, 0UL);
+    ck_ret(c, 3, "T86: 回收后新建第 1 个 memfd -> fd 3");
+    u_put_str(T86_PATH, "m86b");
+    (void)call(c, T86_NR_MEMFD_CREATE, u_ptr(T86_PATH), 0UL, 0UL, 0UL);
+    ck_ret(c, 4, "T86: 新建第 2 个 memfd -> fd 4");
+    u_put_str(T86_PATH, "m86c");
+    (void)call(c, T86_NR_MEMFD_CREATE, u_ptr(T86_PATH), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "T86: 第 3 个 memfd 池满回 -ENFILE");
+}
+
+/* E：pidfd 继承与错误码 */
+static void __attribute__((unused)) t86_fork_pidfd(t_ctx *c)
+{
+    int32 fd;
+
+    t86_fork_reset(c);
+    (void)call(c, T86_NR_PIDFD_OPEN, 2UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 3, "T86: pidfd_open(2) -> fd 3");
+
+    t86_clone(c, "T86: pidfd fork clone -> 2");
+
+    arkrtos_current_task_id = 2;
+    (void)call(c, T86_NR_PIDFD_SEND_SIGNAL, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T86: 子进程用继承的 pidfd 指向自己，探测信号回 0");
+    (void)t86_close(c, 3, "T86: 子进程关 pidfd 副本");
+
+    arkrtos_current_task_id = 7;
+    (void)call(c, T86_NR_PIDFD_SEND_SIGNAL, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T86: 子进程关副本后父进程 pidfd 仍可用");
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 0, 0u, 0u);
+    (void)call(c, T86_NR_PIDFD_SEND_SIGNAL, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T86: 目标退出后 pidfd_send_signal -> -ESRCH");
+    (void)call(c, T86_NR_PIDFD_SEND_SIGNAL, 3UL, 32UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T86: 目标已退出时 sig=32 参数校验仍先回 -EINVAL");
+    (void)call(c, T86_NR_PIDFD_SEND_SIGNAL, 3UL, 9UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T86: 目标已退出时合法信号仍判目标不存在 -ESRCH");
+    (void)t86_close(c, 3, "T86: 父进程关 pidfd");
+
+    /* pidfd_open 的参数/池口径 */
+    t86_fork_reset(c);
+    (void)call(c, T86_NR_PIDFD_OPEN, 7UL, 0x800UL, 0UL, 0UL);
+    ck_ret(c, 3, "T86: pidfd_open(self, NONBLOCK) -> fd 3");
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, 0x802, "T86: pidfd NONBLOCK 落到 fd（F_GETFL=0x802）");
+    (void)call(c, T86_NR_PIDFD_SEND_SIGNAL, 3UL, 0UL, 0UL, 1UL);
+    ck_ret(c, -T_EINVAL, "T86: pidfd_send_signal flags!=0 -> -EINVAL");
+    (void)call(c, T86_NR_PIDFD_SEND_SIGNAL, 3UL, 32UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T86: pidfd_send_signal sig=32 -> -EINVAL");
+    (void)call(c, T86_NR_PIDFD_SEND_SIGNAL, 99UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T86: pidfd_send_signal 坏 fd -> -EBADF");
+    (void)call(c, T86_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 4, "T86: 第 2 个 pidfd -> fd 4");
+    (void)call(c, T86_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "T86: 第 3 个 pidfd 池满回 -ENFILE");
+    (void)call(c, T86_NR_PIDFD_OPEN, 7UL, 1UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T86: pidfd_open flags=1 -> -EINVAL");
+    (void)call(c, T86_NR_PIDFD_OPEN, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T86: pidfd_open pid=0 -> -EINVAL");
+    (void)call(c, T86_NR_PIDFD_OPEN,
+               (unsigned long)(ARKRTOS_TASK_MAX_NUM + 1u), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T86: pidfd_open 越界 pid -> -ESRCH");
+
+    /* 非 pidfd 的 fd 交给 send_signal：先判 flags，再 lookup 回 -EINVAL */
+    (void)call(c, T_NR_PIPE2, u_ptr(T86_FDS), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T86: 造一根管道做非 pidfd fd");
+    fd = (int32)u_get32(T86_FDS);
+    (void)call(c, T86_NR_PIDFD_SEND_SIGNAL, (unsigned long)fd, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T86: pidfd_send_signal 非 pidfd -> -EINVAL");
+}
+
+/* F：mq 继承、unlink 与池上限 */
+static void __attribute__((unused)) t86_fork_mq(t_ctx *c)
+{
+    uint32 w = (uint32)T_LXLONG;
+    uint32 i;
+
+    t86_fork_reset(c);
+    u_put_str(T86_PATH, "/q86");
+    (void)call(c, T86_NR_MQ_OPEN, u_ptr(T86_PATH),
+               (unsigned long)(T_O_RDWR | T_O_CREAT), 0600UL, 0UL);
+    ck_ret(c, 3, "T86: mq_open(/q86, CREAT) -> fd 3");
+    t10_attr(T10_ATTR_OUT, 0xDEADu, 0xDEADu, 0xDEADu);
+    (void)call(c, T86_NR_MQ_GETSETATTR, 3UL, 0UL, u_ptr(T10_ATTR_OUT), 0UL);
+    ck_ret(c, 0, "T86: mq_getsetattr 读旧属性 -> 0");
+    ck_u((unsigned long)t10_rlong(T10_ATTR_OUT), 0UL,
+         "T86: mq 旧属性 flags=0（阻塞）");
+    ck_u((unsigned long)t10_rlong(T10_ATTR_OUT + w), 8UL,
+         "T86: mq 默认 maxmsg=8");
+    ck_u((unsigned long)t10_rlong(T10_ATTR_OUT + 2u * w), 64UL,
+         "T86: mq 默认 msgsize=64");
+    ck_u((unsigned long)t10_rlong(T10_ATTR_OUT + 3u * w), 0UL,
+         "T86: mq 旧属性 curmsgs=0");
+
+    t10_attr(T10_ATTR_IN, T_O_NONBLOCK, 0u, 0u);
+    (void)call(c, T86_NR_MQ_GETSETATTR, 3UL, u_ptr(T10_ATTR_IN), 0UL, 0UL);
+    ck_ret(c, 0, "T86: mq_getsetattr 设置 O_NONBLOCK -> 0");
+    t10_attr(T10_ATTR_OUT, 0u, 0u, 0u);
+    (void)call(c, T86_NR_MQ_GETSETATTR, 3UL, 0UL, u_ptr(T10_ATTR_OUT), 0UL);
+    ck_ret(c, 0, "T86: mq_getsetattr 再读旧属性 -> 0");
+    ck_u((unsigned long)t10_rlong(T10_ATTR_OUT), (unsigned long)T_O_NONBLOCK,
+         "T86: mq 旧属性 flags=O_NONBLOCK");
+    t10_attr(T10_ATTR_IN, 0u, 0u, 0u);
+    (void)call(c, T86_NR_MQ_GETSETATTR, 3UL, u_ptr(T10_ATTR_IN), 0UL, 0UL);
+    ck_ret(c, 0, "T86: mq_getsetattr 清回阻塞 -> 0");
+
+    (void)call(c, T86_NR_MQ_OPEN, u_ptr(T86_PATH), (unsigned long)T_O_RDWR,
+               0600UL, 0UL);
+    ck_ret(c, 4, "T86: 同名 mq_open（不带 CREAT）-> fd 4");
+    (void)call(c, T86_NR_MQ_OPEN, u_ptr(T86_PATH),
+               (unsigned long)(T_O_RDWR | T_O_CREAT | T86_O_EXCL), 0600UL, 0UL);
+    ck_ret(c, -T_EEXIST, "T86: 同名 CREAT|EXCL -> -EEXIST");
+    u_put_str(T86_PATH, "/qmiss");
+    (void)call(c, T86_NR_MQ_OPEN, u_ptr(T86_PATH), (unsigned long)T_O_RDWR,
+               0600UL, 0UL);
+    ck_ret(c, -T_ENOENT, "T86: 不存在名字不带 CREAT -> -ENOENT");
+
+    t86_clone(c, "T86: mq fork clone -> 2");
+
+    arkrtos_current_task_id = 2;
+    (void)t86_close(c, 3, "T86: 子进程关 mq fd 3");
+    (void)t86_close(c, 4, "T86: 子进程关 mq fd 4");
+    arkrtos_current_task_id = 7;
+    t10_attr(T10_ATTR_OUT, 0u, 0u, 0u);
+    (void)call(c, T86_NR_MQ_GETSETATTR, 3UL, 0UL, u_ptr(T10_ATTR_OUT), 0UL);
+    ck_ret(c, 0, "T86: 子进程关副本后父进程 mq fd 仍可用");
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, 2, "T86: 父 mq fd 的 F_GETFL 保持 O_RDWR");
+
+    u_put_str(T86_PATH, "/q86");
+    (void)call(c, T86_NR_MQ_UNLINK, u_ptr(T86_PATH), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T86: mq_unlink 已存在名字 -> 0");
+    (void)call(c, T86_NR_MQ_UNLINK, u_ptr(T86_PATH), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENOENT, "T86: 再次 mq_unlink -> -ENOENT");
+    (void)call(c, T86_NR_MQ_OPEN, u_ptr(T86_PATH), (unsigned long)T_O_RDWR,
+               0600UL, 0UL);
+    ck_ret(c, -T_ENOENT, "T86: unlink 后不带 CREAT 打开 -> -ENOENT");
+    (void)t86_close(c, 3, "T86: 父进程关 mq fd 3");
+    (void)t86_close(c, 4, "T86: 父进程关 mq fd 4");
+    u_put_str(T86_PATH, "/q86");
+    (void)call(c, T86_NR_MQ_OPEN, u_ptr(T86_PATH),
+               (unsigned long)(T_O_RDWR | T_O_CREAT), 0600UL, 0UL);
+    ck_ret(c, 3, "T86: unlink 且最后引用关闭后可重新建同名 mq -> fd 3");
+
+    /* 池满：LX_MQ_MAX=4 */
+    t86_fork_reset(c);
+    for(i = 0u; i < 4u; i++)
+    {
+        char nm[8];
+        nm[0] = '/';
+        nm[1] = 'q';
+        nm[2] = (char)('0' + (int)i);
+        nm[3] = 0;
+        u_put_str(T86_PATH, nm);
+        (void)call(c, T86_NR_MQ_OPEN, u_ptr(T86_PATH),
+                   (unsigned long)(T_O_RDWR | T_O_CREAT), 0600UL, 0UL);
+        ck_ret(c, (int32)(3u + i), "T86: 第 1..4 个 mq 依次建成功");
+    }
+    u_put_str(T86_PATH, "/q9");
+    (void)call(c, T86_NR_MQ_OPEN, u_ptr(T86_PATH),
+               (unsigned long)(T_O_RDWR | T_O_CREAT), 0600UL, 0UL);
+    ck_ret(c, -T_ENFILE, "T86: 第 5 个 mq 池满回 -ENFILE");
+}
+
+/* G：io_uring 继承与池上限 */
+static void __attribute__((unused)) t86_fork_uring(t_ctx *c)
+{
+    uint32 i;
+
+    t86_fork_reset(c);
+    memset(&g_user[T86_ATTR], 0, 120u);
+    (void)call(c, T86_NR_IO_URING_SETUP, 8UL, u_ptr(T86_ATTR), 0UL, 0UL);
+    ck_ret(c, 3, "T86: io_uring_setup(8) -> fd 3");
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, 2, "T86: io_uring fd 的 F_GETFL=O_RDWR");
+
+    t86_clone(c, "T86: io_uring fork clone -> 2");
+
+    arkrtos_current_task_id = 2;
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, 2, "T86: 子进程看到继承的 io_uring fd");
+    (void)t86_close(c, 3, "T86: 子进程关 io_uring fd");
+    arkrtos_current_task_id = 7;
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, 2, "T86: 子进程关后父进程 io_uring fd 仍可用");
+    (void)t86_close(c, 3, "T86: 父进程关 io_uring fd");
+
+    t86_fork_reset(c);
+    for(i = 0u; i < 4u; i++)
+    {
+        memset(&g_user[T86_ATTR], 0, 120u);
+        (void)call(c, T86_NR_IO_URING_SETUP, 8UL, u_ptr(T86_ATTR), 0UL, 0UL);
+        ck_ret(c, (int32)(3u + i), "T86: 第 1..4 个 io_uring 依次建成功");
+    }
+    memset(&g_user[T86_ATTR], 0, 120u);
+    (void)call(c, T86_NR_IO_URING_SETUP, 8UL, u_ptr(T86_ATTR), 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "T86: 第 5 个 io_uring 池满回 -ENFILE");
+}
+
+/* H：landlock 继承与池上限 */
+static void __attribute__((unused)) t86_fork_landlock(t_ctx *c)
+{
+    t86_fork_reset(c);
+    ck(t29_create(c, T29_FS_READ, 8u) == 3,
+       "T86: landlock_create_ruleset -> fd 3");
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, 2, "T86: landlock fd 的 F_GETFL=O_RDWR");
+
+    t86_clone(c, "T86: landlock fork clone -> 2");
+
+    arkrtos_current_task_id = 2;
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, 2, "T86: 子进程看到继承的 landlock fd");
+    (void)t86_close(c, 3, "T86: 子进程关 landlock fd");
+    arkrtos_current_task_id = 7;
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, 2, "T86: 子进程关后父 landlock fd 仍可用");
+    (void)t86_close(c, 3, "T86: 父进程关 landlock fd");
+
+    t86_fork_reset(c);
+    ck(t29_create(c, T29_FS_READ, 8u) == 3, "T86: 第 1 个 landlock -> fd 3");
+    ck(t29_create(c, T29_FS_READ, 8u) == 4, "T86: 第 2 个 landlock -> fd 4");
+    ck(t29_create(c, T29_FS_READ, 8u) == -T_ENFILE,
+       "T86: 第 3 个 landlock 池满回 -ENFILE");
+}
+
+/* I：userfaultfd 继承与池上限 */
+static void __attribute__((unused)) t86_fork_uffd(t_ctx *c)
+{
+    int32 fd;
+
+    t86_fork_reset(c);
+    fd = t76_fd(c, 0x801u);
+    ck(fd == 3, "T86: userfaultfd(0x801) -> fd 3");
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, 0x800, "T86: uffd NONBLOCK 落到 fl（0x800）");
+    t86_clone(c, "T86: uffd fork clone -> 2");
+
+    arkrtos_current_task_id = 2;
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, 0x800, "T86: 子进程看到继承的 uffd 及其 fl");
+    (void)t86_close(c, 3, "T86: 子进程关 uffd fd");
+    arkrtos_current_task_id = 7;
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, 0x800, "T86: 子进程关后父 uffd fd 仍可用");
+    (void)t86_close(c, 3, "T86: 父进程关 uffd fd");
+
+    t86_fork_reset(c);
+    ck(t76_fd(c, 0x1u) == 3, "T86: 阻塞 uffd -> fd 3");
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, 0, "T86: 阻塞 uffd 的 F_GETFL=0");
+    ck(t76_fd(c, 0x1u) == 4, "T86: 第 2 个 uffd -> fd 4");
+    ck(t76_fd(c, 0x1u) == -T_ENFILE, "T86: 第 3 个 uffd 池满回 -ENFILE");
+    ck(t76_fd(c, 0x2u) == -T_EINVAL, "T86: uffd 未知 flags -> -EINVAL");
+    ck(t76_fd(c, 0x0u) == -T_EPERM, "T86: uffd 无 USER_MODE_ONLY -> -EPERM");
+}
+
+/* J：事件族对象 fd 继承（SELECT 档） */
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+static void __attribute__((unused)) t86_fork_events(t_ctx *c)
+{
+    uint32 i;
+
+    /* eventfd：子写、父读、最后关闭 */
+    t86_fork_reset(c);
+    (void)call(c, T86_NR_EVENTFD2, 0UL, 0x800UL, 0UL, 0UL);
+    ck_ret(c, 3, "T86: eventfd2(NONBLOCK) -> fd 3");
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, 0x802, "T86: eventfd 的 F_GETFL=0x802");
+    t86_clone(c, "T86: eventfd fork clone -> 2");
+
+    arkrtos_current_task_id = 2;
+    u_put64(T86_DATA, 5ull);
+    (void)call(c, T_NR_WRITE, 3UL, u_ptr(T86_DATA), 8UL, 0UL);
+    ck_ret(c, 8, "T86: 子进程经继承的 eventfd 写 8 字节");
+    (void)t86_close(c, 3, "T86: 子进程关 eventfd 副本");
+    arkrtos_current_task_id = 7;
+    memset(&g_user[T86_OUT], 0, 8u);
+    (void)call(c, T_NR_READ, 3UL, u_ptr(T86_OUT), 8UL, 0UL);
+    ck_ret(c, 8, "T86: 父进程读到子进程写入的计数");
+    ck(u_get64(T86_OUT) == 5ull, "T86: eventfd 计数为 5");
+    (void)call(c, T_NR_READ, 3UL, u_ptr(T86_OUT), 8UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T86: 非阻塞 eventfd 再读 -> -EAGAIN");
+    (void)t86_close(c, 3, "T86: 父进程关 eventfd");
+
+    t86_fork_reset(c);
+    for(i = 0u; i < 4u; i++)
+    {
+        (void)call(c, T86_NR_EVENTFD2, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, (int32)(3u + i), "T86: 第 1..4 个 eventfd 依次建成功");
+    }
+    (void)call(c, T86_NR_EVENTFD2, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "T86: 第 5 个 eventfd 池满回 -ENFILE");
+
+    /* timerfd_create：继承 fl 并对半关闭 */
+    t86_fork_reset(c);
+    (void)call(c, T86_NR_TIMERFD_CREATE, 1UL, 0x800UL, 0UL, 0UL);
+    ck_ret(c, 3, "T86: timerfd_create(MONOTONIC, NONBLOCK) -> fd 3");
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, 0x802, "T86: timerfd 的 F_GETFL=0x802");
+    t86_clone(c, "T86: timerfd fork clone -> 2");
+    arkrtos_current_task_id = 2;
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, 0x802, "T86: 子进程看到继承的 timerfd fd");
+    (void)t86_close(c, 3, "T86: 子进程关 timerfd 副本");
+    arkrtos_current_task_id = 7;
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, 0x802, "T86: 子进程关后父 timerfd fd 仍可用");
+    (void)t86_close(c, 3, "T86: 父进程关 timerfd");
+
+    t86_fork_reset(c);
+    for(i = 0u; i < 4u; i++)
+    {
+        (void)call(c, T86_NR_TIMERFD_CREATE, 1UL, 0UL, 0UL, 0UL);
+        ck_ret(c, (int32)(3u + i), "T86: 第 1..4 个 timerfd 依次建成功");
+    }
+    (void)call(c, T86_NR_TIMERFD_CREATE, 1UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "T86: 第 5 个 timerfd 池满回 -ENFILE");
+
+    /* signalfd4：继承与池上限 */
+    t86_fork_reset(c);
+    u_put32(T86_ATTR, 0u);
+    u_put32(T86_ATTR + 4u, 0u);
+    (void)call6(c, T86_NR_SIGNALFD4, (unsigned long)-1L, u_ptr(T86_ATTR), 8UL,
+                0x800UL, 0UL, 0UL);
+    ck_ret(c, 3, "T86: signalfd4(-1, 8B, NONBLOCK) -> fd 3");
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, 0x802, "T86: signalfd 的 F_GETFL=0x802");
+    t86_clone(c, "T86: signalfd fork clone -> 2");
+    arkrtos_current_task_id = 2;
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, 0x802, "T86: 子进程看到继承的 signalfd fd");
+    (void)t86_close(c, 3, "T86: 子进程关 signalfd 副本");
+    arkrtos_current_task_id = 7;
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, 0x802, "T86: 子进程关后父 signalfd fd 仍可用");
+    (void)t86_close(c, 3, "T86: 父进程关 signalfd");
+
+    t86_fork_reset(c);
+    u_put32(T86_ATTR, 0u);
+    u_put32(T86_ATTR + 4u, 0u);
+    (void)call(c, T86_NR_SIGNALFD4, (unsigned long)-1L, u_ptr(T86_ATTR), 8UL, 0UL);
+    ck_ret(c, 3, "T86: 第 1 个 signalfd -> fd 3");
+    (void)call(c, T86_NR_SIGNALFD4, (unsigned long)-1L, u_ptr(T86_ATTR), 8UL, 0UL);
+    ck_ret(c, 4, "T86: 第 2 个 signalfd -> fd 4");
+    (void)call(c, T86_NR_SIGNALFD4, (unsigned long)-1L, u_ptr(T86_ATTR), 8UL, 0UL);
+    ck_ret(c, -T_ENFILE, "T86: 第 3 个 signalfd 池满回 -ENFILE");
+
+    /* epoll_create1：继承与池上限 */
+    t86_fork_reset(c);
+    (void)call(c, T86_NR_EPOLL_CREATE1, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 3, "T86: epoll_create1(0) -> fd 3");
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, 2, "T86: epoll fd 的 F_GETFL=O_RDWR");
+    t86_clone(c, "T86: epoll fork clone -> 2");
+    arkrtos_current_task_id = 2;
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, 2, "T86: 子进程看到继承的 epoll fd");
+    (void)t86_close(c, 3, "T86: 子进程关 epoll 副本");
+    arkrtos_current_task_id = 7;
+    (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
+    ck_ret(c, 2, "T86: 子进程关后父 epoll fd 仍可用");
+    (void)t86_close(c, 3, "T86: 父进程关 epoll");
+
+    t86_fork_reset(c);
+    (void)call(c, T86_NR_EPOLL_CREATE1, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 3, "T86: 第 1 个 epoll -> fd 3");
+    (void)call(c, T86_NR_EPOLL_CREATE1, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 4, "T86: 第 2 个 epoll -> fd 4");
+    (void)call(c, T86_NR_EPOLL_CREATE1, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "T86: 第 3 个 epoll 池满回 -ENFILE");
+}
+#endif /* ARKRTOS_USE_LINUX_SELECT == 1 */
+
+static void __attribute__((unused)) t86_fork_core(t_ctx *c)
+{
+    t86_fork_pipe(c);
+    t86_fork_memfd(c);
+    t86_fork_pidfd(c);
+    t86_fork_mq(c);
+    t86_fork_uring(c);
+    t86_fork_landlock(c);
+    t86_fork_uffd(c);
+}
+#endif /* ARKRTOS_USE_LINUX_FORK == 1 */
+
+/* K：AF_UNIX 命名路径与 VFS 冲突/connect 判定（SOCKET 档） */
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+static void __attribute__((unused)) t86_unx_rules_base(void)
+{
+    stub_stat_rule_clear();
+    stub_stat_rule_add("/", 0, (uint32)ARKRTOS_VFS_S_IFDIR);
+}
+
+static void __attribute__((unused)) t86_unx_vfs(t_ctx *c)
+{
+    int32 fd;
+    int32 fd2;
+    unsigned long alen;
+
+    /* K1：bind 目标在 VFS 已存在 -> -EADDRINUSE，且不占 s_unx 槽 */
+    t84_reset(c);
+    stub_stat_rule_add("/file", 0, (uint32)ARKRTOS_VFS_S_IFREG);
+    fd = t84_sock(c, T84_SOCK_RAW, 0UL, "T86: K1 建 socket");
+    alen = (unsigned long)t84_sa_path(T86_SA, "/file");
+    ck(t84_bind(c, fd, u_ptr(T86_SA), alen, "T86: K1 bind") == -T_EADDRINUSE,
+       "T86: bind 到 VFS 已存在路径 -> -EADDRINUSE");
+    (void)t84_close(c, fd, "T86: K1 关 socket");
+    /* 摘掉 VFS 条目后同名 bind 成功 -> 失败那次没占 s_unx 槽 */
+    t86_unx_rules_base();
+    fd = t84_sock(c, T84_SOCK_RAW, 0UL, "T86: K1 重建 socket");
+    alen = (unsigned long)t84_sa_path(T86_SA, "/file");
+    ck(t84_bind(c, fd, u_ptr(T86_SA), alen, "T86: K1 再 bind") == 0,
+       "T86: VFS 冲突失败未占 s_unx 名表，同名可再绑定");
+
+    /* K2：父目录不存在 -> -ENOENT */
+    t84_reset(c);
+    fd = t84_sock(c, T84_SOCK_RAW, 0UL, "T86: K2 建 socket");
+    alen = (unsigned long)t84_sa_path(T86_SA, "/nodir/s");
+    ck(t84_bind(c, fd, u_ptr(T86_SA), alen, "T86: K2 bind") == -T_ENOENT,
+       "T86: bind 父目录不存在 -> -ENOENT");
+
+    /* K3：父路径存在但不是目录 -> -ENOTDIR */
+    t84_reset(c);
+    stub_stat_rule_add("/file", 0, (uint32)ARKRTOS_VFS_S_IFREG);
+    fd = t84_sock(c, T84_SOCK_RAW, 0UL, "T86: K3 建 socket");
+    alen = (unsigned long)t84_sa_path(T86_SA, "/file/s");
+    ck(t84_bind(c, fd, u_ptr(T86_SA), alen, "T86: K3 bind") == -T_ENOTDIR,
+       "T86: bind 父路径不是目录 -> -ENOTDIR");
+
+    /* K4：父目录存在且目标不存在 -> 成功 */
+    t84_reset(c);
+    stub_stat_rule_add("/ok", 0, (uint32)ARKRTOS_VFS_S_IFDIR);
+    fd = t84_sock(c, T86_SOCK_STREAM, 0UL, "T86: K4 建 socket");
+    alen = (unsigned long)t84_sa_path(T86_SA, "/ok/s");
+    ck(t84_bind(c, fd, u_ptr(T86_SA), alen, "T86: K4 bind") == 0,
+       "T86: bind 父目录存在且目标不存在 -> 0");
+
+    /* K5：抽象名跳过 VFS 判定 */
+    t84_reset(c);
+    fd = t84_sock(c, T84_SOCK_RAW, 0UL, "T86: K5 建 socket");
+    alen = (unsigned long)t84_sa_abs(T86_SA, "abstract");
+    ck(t84_bind(c, fd, u_ptr(T86_SA), alen, "T86: K5 bind 抽象名") == 0,
+       "T86: 抽象名 bind 跳过 VFS 判定成功");
+
+    /* K6：命名 DGRAM（LX_FD_SOCKPAIR 端点）bind 走同一 VFS 判定；
+     * 匿名 socketpair 仍按 T84 口径 -ENOTSOCK，不在此列。 */
+    t84_reset(c);
+    stub_stat_rule_add("/file", 0, (uint32)ARKRTOS_VFS_S_IFREG);
+    stub_stat_rule_add("/ok", 0, (uint32)ARKRTOS_VFS_S_IFDIR);
+    fd = t84_sock(c, T86_SOCK_DGRAM, 0UL, "T86: K6 建命名 DGRAM socket");
+    alen = (unsigned long)t84_sa_path(T86_SA, "/file");
+    ck(t84_bind(c, fd, u_ptr(T86_SA), alen, "T86: K6 bind 已存在路径") ==
+       -T_EADDRINUSE, "T86: DGRAM bind 到 VFS 已存在路径 -> -EADDRINUSE");
+    alen = (unsigned long)t84_sa_path(T86_SA, "/ok/dgram");
+    ck(t84_bind(c, fd, u_ptr(T86_SA), alen, "T86: K6 bind 可落路径") == 0,
+       "T86: DGRAM bind 到父存在且目标不存在路径 -> 0");
+
+    /* K7：connect 到 VFS 已有路径 -> -ECONNREFUSED；VFS 无 -> -ENOENT */
+    t84_reset(c);
+    stub_stat_rule_add("/file", 0, (uint32)ARKRTOS_VFS_S_IFREG);
+    fd = t84_sock(c, T86_SOCK_STREAM, 0UL, "T86: K7 建 socket");
+    alen = (unsigned long)t84_sa_path(T86_SA, "/file");
+    ck(t84_connect(c, fd, u_ptr(T86_SA), alen, "T86: K7 connect 已有路径") ==
+       -T_ECONNREFUSED, "T86: connect 到 VFS 已存在但未绑定路径 -> -ECONNREFUSED");
+    t86_unx_rules_base();
+    alen = (unsigned long)t84_sa_path(T86_SA, "/missing");
+    ck(t84_connect(c, fd, u_ptr(T86_SA), alen, "T86: K7 connect 不存在路径") ==
+       -T_ENOENT, "T86: connect 到 VFS 与名字表都不存在的路径 -> -ENOENT");
+    alen = (unsigned long)t84_sa_abs(T86_SA, "nobody");
+    ck(t84_connect(c, fd, u_ptr(T86_SA), alen, "T86: K7 connect 抽象名") ==
+       -T_ENOENT, "T86: connect 抽象名未命中保持 -ENOENT");
+
+    /* K8：相对路径按当前进程 cwd 归一化后判定 */
+    t84_reset(c);
+    stub_stat_rule_clear();
+    stub_stat_rule_add("/", 0, (uint32)ARKRTOS_VFS_S_IFDIR);
+    stub_stat_rule_add("/dir", 0, (uint32)ARKRTOS_VFS_S_IFDIR);
+    u_put_str(T86_PATH, "/dir");
+    (void)call(c, T_NR_CHDIR, u_ptr(T86_PATH), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T86: K8 chdir /dir -> 0");
+    fd = t84_sock(c, T86_SOCK_STREAM, 0UL, "T86: K8 建 socket 1");
+    alen = (unsigned long)t84_sa_path(T86_SA, "rel");
+    ck(t84_bind(c, fd, u_ptr(T86_SA), alen, "T86: K8 bind 相对路径") == 0,
+       "T86: 相对路径 binds 到 cwd 下父目录存在 -> 0");
+    fd2 = t84_sock(c, T86_SOCK_STREAM, 0UL, "T86: K8 建 socket 2");
+    alen = (unsigned long)t84_sa_path(T86_SA, "rel");
+    ck(t84_bind(c, fd2, u_ptr(T86_SA), alen, "T86: K8 重复 bind 相对路径") ==
+       -T_EADDRINUSE, "T86: 相对路径同名二次 bind -> -EADDRINUSE");
+    (void)fd2;
+}
+#endif /* ARKRTOS_USE_LINUX_SOCKET == 1 */
+
+/* L：futex WAKE_OP（FUTEX 档） */
+#if (ARKRTOS_USE_LINUX_FUTEX == 1)
+static void __attribute__((unused)) t86_fx_reset(t_ctx *c)
+{
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    g_wake_calls = 0;
+    g_wake_last = 0;
+    g_from_budget = -1;
+    g_to_budget = -1;
+    u_put32(T86_U1, 5u);
+    u_put32(T86_U2, 10u);
+}
+
+static uint32 __attribute__((unused)) t86_fx_op(uint32 op, uint32 cmp,
+                                                 uint32 oparg, uint32 cmparg)
+{
+    return ((op & 0xFu) << 28) | ((cmp & 0xFu) << 24) |
+           ((oparg & 0xFFFu) << 12) | (cmparg & 0xFFFu);
+}
+
+static void __attribute__((unused)) t86_fx_wait_at(t_ctx *c, int32 task,
+                                                   unsigned long ua, uint32 val)
+{
+    arkrtos_current_task_id = task;
+    (void)call(c, T_NR_FUTEX, ua, (unsigned long)T_FUTEX_WAIT,
+               (unsigned long)val, 0UL);
+    ck_ret(c, 0, "T86: futex WAIT 登记成功");
+    arkrtos_current_task_id = 7;
+}
+
+static void __attribute__((unused)) t86_fx_wakeop(t_ctx *c, unsigned long u1,
+                                                  long want1, long want2,
+                                                  unsigned long u2, uint32 v3)
+{
+    (void)call6(c, T_NR_FUTEX, u1, (unsigned long)T86_FUTEX_WAKE_OP,
+                (unsigned long)want1, (unsigned long)want2, u2,
+                (unsigned long)v3);
+}
+
+static void __attribute__((unused)) t86_futex_wake_op(t_ctx *c)
+{
+    static const struct
+    {
+        uint32 oldv;
+        uint32 cmp;
+        uint32 cmparg;
+        int32  want_cond;
+        const char *what;
+    } t86_cmp_cases[10] =
+    {
+        { 5u, 0u, 5u, 0, "CMP_FALSE" },
+        { 5u, 1u, 5u, 1, "CMP_EQ 真" },
+        { 5u, 1u, 4u, 0, "CMP_EQ 假" },
+        { 5u, 2u, 4u, 1, "CMP_NE 真" },
+        { 5u, 3u, 6u, 1, "CMP_LT 真" },
+        { 5u, 4u, 5u, 1, "CMP_LE 真" },
+        { 5u, 5u, 4u, 1, "CMP_GT 真" },
+        { 5u, 6u, 6u, 0, "CMP_GE 假" },
+        { 0xFFFFFFFFu, 3u, 0u, 1, "CMP_LT 有符号 -1 < 0" },
+        { 0xFFFFFFFFu, 5u, 0u, 0, "CMP_GT 有符号 -1 > 0 假" }
+    };
+    uint32 k;
+
+    /* L1：无等待者时 op 写回 uaddr2 并返回 0 */
+    t86_fx_reset(c);
+    u_put32(T86_U2, 10u);
+    t86_fx_wakeop(c, u_ptr(T86_U1), 0, 0, u_ptr(T86_U2), t86_fx_op(0u, 0u, 42u, 0u));
+    ck_ret(c, 0, "T86: WAKE_OP(SET) 无等待者返回 0");
+    ck_u((unsigned long)u_get32(T86_U2), 42u, "T86: WAKE_OP SET 写回 42");
+    t86_fx_wakeop(c, u_ptr(T86_U1), 0, 0, u_ptr(T86_U2), t86_fx_op(1u, 0u, 5u, 0u));
+    ck_ret(c, 0, "T86: WAKE_OP(ADD) 返回 0");
+    ck_u((unsigned long)u_get32(T86_U2), 47u, "T86: WAKE_OP ADD 42+5=47");
+    t86_fx_wakeop(c, u_ptr(T86_U1), 0, 0, u_ptr(T86_U2), t86_fx_op(2u, 0u, 0x100u, 0u));
+    ck_ret(c, 0, "T86: WAKE_OP(OR) 返回 0");
+    ck_u((unsigned long)u_get32(T86_U2), 303u, "T86: WAKE_OP OR 47|0x100=303");
+    t86_fx_wakeop(c, u_ptr(T86_U1), 0, 0, u_ptr(T86_U2), t86_fx_op(3u, 0u, 0x2Fu, 0u));
+    ck_ret(c, 0, "T86: WAKE_OP(ANDN) 返回 0");
+    ck_u((unsigned long)u_get32(T86_U2), 256u, "T86: WAKE_OP ANDN 303&~0x2F=256");
+    t86_fx_wakeop(c, u_ptr(T86_U1), 0, 0, u_ptr(T86_U2), t86_fx_op(4u, 0u, 0x3C0u, 0u));
+    ck_ret(c, 0, "T86: WAKE_OP(XOR) 返回 0");
+    ck_u((unsigned long)u_get32(T86_U2), 704u, "T86: WAKE_OP XOR 256^0x3C0=704");
+    t86_fx_wakeop(c, u_ptr(T86_U1), 0, 0, u_ptr(T86_U2), t86_fx_op(1u | 8u, 0u, 3u, 0u));
+    ck_ret(c, 0, "T86: WAKE_OP(ADD|SHIFT) 返回 0");
+    ck_u((unsigned long)u_get32(T86_U2), 712u, "T86: WAKE_OP SHIFT oparg=1<<3=8 -> 712");
+
+    /* L2：未知 op / cmp、shift 越界、负参数与错误指针 */
+    t86_fx_wakeop(c, u_ptr(T86_U1), 0, 0, u_ptr(T86_U2), t86_fx_op(5u, 0u, 1u, 0u));
+    ck_ret(c, -T_ENOSYS, "T86: WAKE_OP 未知 op -> -ENOSYS");
+    ck_u((unsigned long)u_get32(T86_U2), 712u, "T86: 未知 op 不写回 uaddr2");
+    t86_fx_wakeop(c, u_ptr(T86_U1), 0, 0, u_ptr(T86_U2), t86_fx_op(0u, 7u, 1u, 0u));
+    ck_ret(c, -T_ENOSYS, "T86: WAKE_OP 未知 cmp -> -ENOSYS");
+    ck_u((unsigned long)u_get32(T86_U2), 712u, "T86: 未知 cmp 不写回 uaddr2");
+    t86_fx_wakeop(c, u_ptr(T86_U1), 0, 0, u_ptr(T86_U2), t86_fx_op(1u | 8u, 0u, 32u, 0u));
+    ck_ret(c, -T_EINVAL, "T86: WAKE_OP SHIFT oparg=32 -> -EINVAL");
+    t86_fx_wakeop(c, u_ptr(T86_U1), -1, 0, u_ptr(T86_U2), t86_fx_op(0u, 0u, 1u, 0u));
+    ck_ret(c, -T_EINVAL, "T86: WAKE_OP want1 为负 -> -EINVAL");
+    t86_fx_wakeop(c, u_ptr(T86_U1), 0, -1, u_ptr(T86_U2), t86_fx_op(0u, 0u, 1u, 0u));
+    ck_ret(c, -T_EINVAL, "T86: WAKE_OP want2 为负 -> -EINVAL");
+    t86_fx_wakeop(c, u_ptr(T86_U1), 0, 0, 0UL, t86_fx_op(0u, 0u, 1u, 0u));
+    ck_ret(c, -T_EINVAL, "T86: WAKE_OP uaddr2=0 -> -EINVAL");
+    t86_fx_wakeop(c, u_ptr(T86_U1), 0, 0, u_ptr(T86_NOKEY), t86_fx_op(0u, 0u, 1u, 0u));
+    ck_ret(c, -T_ENOSYS, "T86: WAKE_OP uaddr2 无键 -> -ENOSYS");
+    t86_fx_wakeop(c, u_ptr(T86_NOKEY), 0, 0, u_ptr(T86_U2), t86_fx_op(0u, 0u, 1u, 0u));
+    ck_ret(c, -T_ENOSYS, "T86: WAKE_OP uaddr1 无键 -> -ENOSYS");
+    t86_fx_wakeop(c, u_ptr(T86_NOKEY), -1, 0, u_ptr(T86_U2), t86_fx_op(0u, 0u, 1u, 0u));
+    ck_ret(c, -T_ENOSYS, "T86: WAKE_OP uaddr1 无键先于参数校验 -> -ENOSYS");
+
+    g_from_budget = 0;
+    t86_fx_wakeop(c, u_ptr(T86_U1), 0, 0, u_ptr(T86_U2), t86_fx_op(0u, 0u, 1u, 0u));
+    g_from_budget = -1;
+    ck_ret(c, -T_EFAULT, "T86: WAKE_OP 读 uaddr2 失败 -> -EFAULT");
+    g_to_budget = 0;
+    t86_fx_wakeop(c, u_ptr(T86_U1), 0, 0, u_ptr(T86_U2), t86_fx_op(0u, 0u, 1u, 0u));
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT, "T86: WAKE_OP 写 uaddr2 失败 -> -EFAULT");
+
+    /* L3：cmp 各条件控制 uaddr2 上的等待者是否被唤醒 */
+    for(k = 0u; k < 10u; k++)
+    {
+        t86_fx_reset(c);
+        u_put32(T86_U2, t86_cmp_cases[k].oldv);
+        t86_fx_wait_at(c, 8, u_ptr(T86_U1), 5u);
+        t86_fx_wait_at(c, 9, u_ptr(T86_U2), t86_cmp_cases[k].oldv);
+        g_wake_calls = 0;
+        g_wake_last = 0;
+        arkrtos_current_task_id = 7;
+        t86_fx_wakeop(c, u_ptr(T86_U1), 0, 1, u_ptr(T86_U2),
+                      t86_fx_op(0u, t86_cmp_cases[k].cmp, 99u,
+                                t86_cmp_cases[k].cmparg));
+        ck_ret(c, t86_cmp_cases[k].want_cond,
+               t86_cmp_cases[k].what);
+        ck_u((unsigned long)u_get32(T86_U2), 99u,
+             "T86: WAKE_OP 无条件写回 uaddr2");
+        if(t86_cmp_cases[k].want_cond != 0)
+        {
+            ck_u((unsigned long)g_wake_calls, 1u,
+                 "T86: 条件为真时只唤醒 uaddr2 一个等待者");
+            ck_u((unsigned long)g_wake_last, 9u,
+                 "T86: 条件为真时叫的是等待 uaddr2 的任务 9");
+        }
+        else
+        {
+            ck_u((unsigned long)g_wake_calls, 0u,
+                 "T86: 条件为假时一个都不唤醒");
+        }
+    }
+
+    /* L4：额度分配：uaddr1 与 uaddr2 各自受 want 限制 */
+    t86_fx_reset(c);
+    u_put32(T86_U1, 5u);
+    u_put32(T86_U2, 5u);
+    t86_fx_wait_at(c, 8, u_ptr(T86_U1), 5u);
+    t86_fx_wait_at(c, 9, u_ptr(T86_U1), 5u);
+    t86_fx_wait_at(c, 10, u_ptr(T86_U2), 5u);
+    g_wake_calls = 0;
+    g_wake_last = 0;
+    t86_fx_wakeop(c, u_ptr(T86_U1), 1, 1, u_ptr(T86_U2), t86_fx_op(0u, 1u, 7u, 5u));
+    ck_ret(c, 2, "T86: WAKE_OP 两键各唤醒 1 个，返回总数 2");
+    ck_u((unsigned long)g_wake_calls, 2u, "T86: 只叫醒两个任务");
+    ck_u((unsigned long)g_wake_last, 10u, "T86: 两个键各 1 个，最后叫醒任务 10");
+    /* 被叫醒的任务 8/10 重放 WAIT 销账（同 Linux 被唤醒后脱离等待队列） */
+    arkrtos_current_task_id = 8;
+    (void)call(c, T_NR_FUTEX, u_ptr(T86_U1), (unsigned long)T_FUTEX_WAIT,
+               5UL, 0UL);
+    ck_ret(c, 0, "T86: 任务 8 被叫醒后重放 WAIT 销账");
+    arkrtos_current_task_id = 10;
+    (void)call(c, T_NR_FUTEX, u_ptr(T86_U2), (unsigned long)T_FUTEX_WAIT,
+               5UL, 0UL);
+    ck_ret(c, 0, "T86: 任务 10 被叫醒后重放 WAIT 销账");
+    arkrtos_current_task_id = 7;
+    ck_u((unsigned long)u_get32(T86_U2), 7u, "T86: cmp 用旧值 5==5 判真后写回 7");
+    /* uaddr1 还剩任务 9：再 WAKE 一次应当叫醒它 */
+    g_wake_calls = 0;
+    g_wake_last = 0;
+    (void)call(c, T_NR_FUTEX, u_ptr(T86_U1), (unsigned long)T_FUTEX_WAKE,
+               1UL, 0UL);
+    ck_ret(c, 1, "T86: 额度为 1 时 uaddr1 上剩余 1 个等待者");
+    ck_u((unsigned long)g_wake_last, 9u, "T86: 第二次 WAKE 叫醒剩下的任务 9");
+
+    /* L5：条件真但 want2=0：只写回不唤醒 uaddr2 */
+    t86_fx_reset(c);
+    u_put32(T86_U2, 5u);
+    t86_fx_wait_at(c, 10, u_ptr(T86_U2), 5u);
+    g_wake_calls = 0;
+    g_wake_last = 0;
+    t86_fx_wakeop(c, u_ptr(T86_U1), 0, 0, u_ptr(T86_U2), t86_fx_op(0u, 1u, 8u, 5u));
+    ck_ret(c, 0, "T86: want1=want2=0 返回 0");
+    ck_u((unsigned long)g_wake_calls, 0u, "T86: want 为 0 不叫醒任何任务");
+    ck_u((unsigned long)u_get32(T86_U2), 8u, "T86: want 为 0 仍写回 uaddr2");
+}
+#endif /* ARKRTOS_USE_LINUX_FUTEX == 1 */
+
+static void __attribute__((unused)) t_t86(t_ctx *c)
+{
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    t86_fork_core(c);
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    t86_fork_pipe(c);
+    t86_fork_sockpair(c);
+    t86_fork_afinet(c);
+#endif
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    t86_fork_events(c);
+#endif
+#endif
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    t86_unx_vfs(c);
+#endif
+#if (ARKRTOS_USE_LINUX_FUTEX == 1)
+    t86_futex_wake_op(c);
+#endif
+    (void)c;
+}
+/* T86-END */
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 int main(void)
@@ -69048,6 +70092,7 @@ int main(void)
     t_t83(&c);
     t_t84(&c);
     t_t85(&c);
+    t_t86(&c);
 #if (ARKRTOS_USE_PAGING_DEMAND == 1)
     t_mapfixed(&c);
 #endif

@@ -73,7 +73,7 @@ PLV3 空间并跳 `e_entry`（见 [MMU进程模型与ELF装载.md](MMU进程模�
 | 93 | `exit` | `arkrtos_thread_exit_code_internal()` | `exit code 7` |
 | 94 | `exit_group` | 同上（单线程程序等价） | 同上 |
 | 96 | `set_tid_address` | 记住地址、返本任务 id（不参与 futex；futex 见 §8.4） | `getpid==task id>0 -> 1 ok` 同路径 |
-| 98 | `futex` | 十一档 op：`WAIT`/`WAKE`/`REQUEUE`/`CMP_REQUEUE`/`WAIT_BITSET`/`WAKE_BITSET`（含超时与位集）+ PI 三档 `LOCK_PI`/`UNLOCK_PI`/`TRYLOCK_PI` + 条件变量的 PI 变体 `WAIT_REQUEUE_PI`/`CMP_REQUEUE_PI`，键 = 物理帧 + 页内偏移（`ARKRTOS_USE_LINUX_FUTEX`，§8.4 / §8.4b / §8.4c） | `futex(WAIT) on a different value == -EAGAIN -> -11 ok` / `futex(WAIT) returned 0 after being woken -> 0 ok` / `futex2 bitset waker saw 1, woke only matching (bits=7) -> 7 ok` / `futex(WAIT) with 50 ms timeout == -ETIMEDOUT -> -110 ok` / `futex LOCK_PI on a free word == 0 -> 0 ok` / `futex LOCK_PI twice == -EDEADLK -> -35 ok` / `futex TRYLOCK_PI on an owned word == -EAGAIN -> -11 ok` |
+| 98 | `futex` | 十二档 op：`WAIT`/`WAKE`/`WAKE_OP`/`REQUEUE`/`CMP_REQUEUE`/`WAIT_BITSET`/`WAKE_BITSET`（含超时与位集）+ PI 三档 `LOCK_PI`/`UNLOCK_PI`/`TRYLOCK_PI` + 条件变量的 PI 变体 `WAIT_REQUEUE_PI`/`CMP_REQUEUE_PI`，键 = 物理帧 + 页内偏移（`ARKRTOS_USE_LINUX_FUTEX`，§8.4 / §8.4b / §8.4c） | `futex(WAIT) on a different value == -EAGAIN -> -11 ok` / `futex(WAIT) returned 0 after being woken -> 0 ok` / `futex2 bitset waker saw 1, woke only matching (bits=7) -> 7 ok` / `futex(WAIT) with 50 ms timeout == -ETIMEDOUT -> -110 ok` / `futex LOCK_PI on a free word == 0 -> 0 ok` / `futex LOCK_PI twice == -EDEADLK -> -35 ok` / `futex TRYLOCK_PI on an owned word == -EAGAIN -> -11 ok` |
 | 99 | `set_robust_list` | 登记「持有者死掉时要替我交代的锁链」：链头非空、8 字节对齐、长度装得下 `next/futex_offset/pending` 三格，否则 `-EINVAL`（§8.4b） | `set_robust_list with a short length == -EINVAL -> -22 ok` / `set_robust_list on a well formed head == 0 -> 0 ok` |
 | 100 | `get_robust_list` | 只认自己（本内核没有可查询的第二个进程身份），别人的 pid 如实 `-ESRCH`；出参指针为空 `-EFAULT`（§8.4b） | `get_robust_list(self) == 0 -> 0 ok` / `get_robust_list reports the length we registered -> 24 ok` / `get_robust_list on a foreign pid == -ESRCH -> -3 ok` |
 | 101 | `nanosleep` | `(rqtp, rmtp)` 相对睡眠：`tv_nsec >= 1e9` 或负值进入时就 `-EINVAL`；0 ns 立刻返 0；按 100 ms 时间片挂起重放（`LX_RET_RETRY`），**截止点在第一次进入时算死**，重放不顺延；未屏蔽待投递信号时 `-EINTR` 并把剩余时间写回 `rmtp`（写不回去则 `-EFAULT` 盖过 `-EINTR`），见 §1.4 | 宿主：`0 ns -> 0`、`1 ns` 睡 1 ms、250 ms 分三段 100/100/50、`-EINVAL`/`-EFAULT`/`-EINTR` 各一条 |
@@ -393,7 +393,7 @@ T2d 批补的 7 个号分两组：**五个 time64 变体**（`clock_gettime64` 4
 | 信号 | **已有跨任务投递**（`kill`/`tkill`/`tgkill` 按 pid 定位目标进程，2026-11-23，QEMU LA64 实跑）；`SA_SIGINFO` 三参派发与 `siginfo_t` / `ucontext_t` 已有（U-31，§8.19，2026-11-27）；仍无抢占式投递、无实时信号、无 `sigqueue` 排队（§7） | 跨任务靠「置目标 `sig_pending` + 目标卡在阻塞 `wait4` 时唤醒」，铺帧仍在目标自己下一次系统调用返回时做；抢占式入口还没有 |
 | `fd` 继承 | **已有**（fork 档每进程 fd 表 + 管道对象引用计数，2026-11-23）；`dup`(23) / `dup3`(24) 已有（U-30，§8.12，2026-11-27）；64 位号表里没有 `dup2`，glibc 用 `dup3` 实现 | 见 §4 与 §8 |
 | `socket` / `select` | **已有**（`ARKRTOS_USE_LINUX_SOCKET` / `ARKRTOS_USE_LINUX_SELECT`，默认关；2026-11-24，QEMU LA64 第八/七档实跑） | 13 个 socket 号 + `pselect6`(242) 进号表，底层接 lwIP 与 fd 表的 `kind` 分派；见 §8.9 / §8.8 |
-| `futex` | **已有十一档 op**（`ARKRTOS_USE_LINUX_FUTEX`，默认关；WAIT/WAKE 2026-11-23、`REQUEUE`/`CMP_REQUEUE`/`WAIT_BITSET`/`WAKE_BITSET` 与相对/绝对超时 2026-11-24、PI 三档 `LOCK_PI`/`UNLOCK_PI`/`TRYLOCK_PI` 与 robust list 清理 2026-11-26、条件变量 PI 变体 `WAIT_REQUEUE_PI`/`CMP_REQUEUE_PI` 2026-11-27，QEMU LA64 实跑） | 值没变就睡、变了就叫；位集、改挂、`-ETIMEDOUT`、优先级继承、持有者死亡交接、条件变量整队搬运与直接交接都按 Linux 语义；键 = 物理帧 + 页内偏移；仍无 `WAKE_OP`/FD 类 op（如实 `-ENOSYS`）、无墙钟（`FUTEX_CLOCK_REALTIME` 带超时回 `-ENOSYS`）；见 §8.4 / §8.4b / §8.4c |
+| `futex` | **已有十二档 op**（`ARKRTOS_USE_LINUX_FUTEX`，默认关；WAIT/WAKE 2026-11-23、`REQUEUE`/`CMP_REQUEUE`/`WAIT_BITSET`/`WAKE_BITSET` 与相对/绝对超时 2026-11-24、PI 三档 `LOCK_PI`/`UNLOCK_PI`/`TRYLOCK_PI` 与 robust list 清理 2026-11-26、条件变量 PI 变体 `WAIT_REQUEUE_PI`/`CMP_REQUEUE_PI` 2026-11-27、`WAKE_OP`(5) 2026-12-19，QEMU LA64 实跑其中十一档/宿主档实跑全部十二档） | 值没变就睡、变了就叫；位集、改挂、`-ETIMEDOUT`、优先级继承、持有者死亡交接、条件变量整队搬运与直接交接都按 Linux 语义；`WAKE_OP` 按 Linux `FUTEX_OP` 编码（op/cmp/oparg/cmparg + `OPARG_SHIFT`）对 `uaddr2` 做读-改-写（copy_from_user → 计算 → copy_to_user 的**非原子** RMW），按比较结果决定是否唤醒 `uaddr2` 等待者并总是唤醒 `uaddr1` 等待者；键 = 物理帧 + 页内偏移；仍无 FD 类 op（如实 `-ENOSYS`）、无墙钟（`FUTEX_CLOCK_REALTIME` 带超时回 `-ENOSYS`）；见 §8.4 / §8.4b / §8.4c |
 | 真 `mmap` 语义（文件映射/`MAP_FIXED`/权限位） | **文件映射已有**（`ARKRTOS_USE_PAGING_FILEMAP`，§8.5）、**`MAP_FIXED` 已有**（按需分页档，§8.7，只认匿名私有）、**页级写保护已有**（`ARKRTOS_USE_PAGING_MPROTECT`，§8.6）；匿名共享 `MAP_SHARED` 只随 `fork` 继承、无 `shm_open`（§8.3）；`PROT_EXEC` / `PROT_NONE` 仍只记账不强制 | 窗口式分配器（§4）；LA64 这条通路没有 NR/NX，做不出硬件不可执行 |
 | 多线程 | **已有**（`ARKRTOS_USE_LINUX_THREAD`，默认关；2026-11-24，QEMU LA64 第九档实跑） | `clone(CLONE_THREAD)` 造一组共用地址空间的任务；`exit_group` 收整组、`getpid` 回 tgid；见 §8.10 |
 
@@ -863,26 +863,32 @@ COW 只管「fork 之后各写各的」这一半；要让父子看见彼此的�
 —— 否则「子已经跑掉一部分」会让读数偶尔变成 `blocking wait4 waited 2 ms`，
 看起来像 wait4 没阻塞。改完 fork+cow+shm 档 3/3 连跑稳定。
 
-### 8.4 `futex`：十一档 op（`ARKRTOS_USE_LINUX_FUTEX`，2026-11-23 起，2026-11-24 扩到第二档，2026-11-26 扩到 PI 三档，2026-11-27 扩到条件变量的 PI 变体，QEMU LA64 实跑）
+### 8.4 `futex`：十二档 op（`ARKRTOS_USE_LINUX_FUTEX`，2026-11-23 起，2026-11-24 扩到第二档，2026-11-26 扩到 PI 三档，2026-11-27 扩到条件变量的 PI 变体，2026-12-19 扩到 `WAKE_OP`，QEMU LA64 实跑）
 
 `clone` 造出了第二条执行流，`MAP_SHARED` 让两边看见同一块内存，但**「等一个值变了再继续」**还缺一块：
 没有它，pthread 的 mutex / condvar / sem 一个都起不来。futex 就是这块砖——它不是「内核替你同步」，
 而是「值没变我就睡，变了就叫我」：绝大部分同步操作在用户态完成，只在真的要让出 CPU 时才进内核。
 
-打开 `ARKRTOS_USE_LINUX_FUTEX`（`depends on ARKRTOS_USE_LINUX_ABI`）后，98 号落四批共十一档：
+打开 `ARKRTOS_USE_LINUX_FUTEX`（`depends on ARKRTOS_USE_LINUX_ABI`）后，98 号落五批共十二档：
 第一批是 `FUTEX_WAIT` / `FUTEX_WAKE`（2026-11-23）；第二批是把 glibc 的 condvar 真正走的那条路
 补齐——`FUTEX_REQUEUE` / `FUTEX_CMP_REQUEUE` / `FUTEX_WAIT_BITSET` / `FUTEX_WAKE_BITSET`
 （2026-11-24），外加 `timeout` 与 `-ETIMEDOUT`；第三批是 glibc 默认互斥走的 PI 三档
 `FUTEX_LOCK_PI` / `FUTEX_UNLOCK_PI` / `FUTEX_TRYLOCK_PI`（2026-11-26，细节见 §8.4b）；第四批是
 **PI 互斥配条件变量**那条路——`FUTEX_WAIT_REQUEUE_PI` / `FUTEX_CMP_REQUEUE_PI`（2026-11-27，
-细节见 §8.4c）。
+细节见 §8.4c）；第五批是 `FUTEX_WAKE_OP`(5)（2026-12-19，T86）：`val3` 按 Linux `FUTEX_OP`
+编码 `((op&0xf)<<28)|((cmp&0xf)<<24)|((oparg&0xfff)<<12)|(cmparg&0xfff)`（op 位 3 =
+`OPARG_SHIFT`，`oparg = 1 << oparg`），op 支持 `SET(0)/ADD(1)/OR(2)/ANDN(3)/XOR(4)`，cmp 支持
+`FALSE(0)/EQ(1)/NE(2)/LT(3)/LE(4)/GT(5)/GE(6)`（有符号 32 位比较）；读 `uaddr2` 旧值算新值写回
+（copy_from_user → 计算 → copy_to_user 的读-改-写，**非原子** RMW），按比较结果唤醒 `uaddr2`
+至多第 4 参个等待者，并总是唤醒 `uaddr1` 至多 `val` 个，返回两键唤醒总数；未知 op/cmp、
+`uaddr2` 无键 → `-ENOSYS`，负 val/第 4 参 → `-EINVAL`，坏 `uaddr2` → `-EFAULT`。
 缺 `WAIT_BITSET|CLOCK_REALTIME` + `CMP_REQUEUE` 里的任何一个，pthread 的 condvar 就仍然
 跑不起来；缺 PI 三档，`pthread_mutex` 的默认配置一碰就停摆——所以这几批都是按「glibc 走哪条路」
 一次做全的。
 
 | 项 | 现状 |
 |---|---|
-| op | `WAIT`(0) / `WAKE`(1) / `REQUEUE`(3) / `CMP_REQUEUE`(4) / `WAIT_BITSET`(9) / `WAKE_BITSET`(10)。`FUTEX_PRIVATE_FLAG`(128) **接受但剥掉**——本实现的键本来就是物理的，私有与进程间是同一件事；`FUTEX_CLOCK_REALTIME`(256) 只允许配 `WAIT_BITSET`，且因本机没有墙钟，**带超时时如实回 `-ENOSYS`**（不拿开机时长冒充绝对时刻）；PI 三档 `LOCK_PI`(6)/`UNLOCK_PI`(7)/`TRYLOCK_PI`(8) 见 §8.4b，条件变量的 PI 变体 `WAIT_REQUEUE_PI`(11)/`CMP_REQUEUE_PI`(12) 见 §8.4c；仍如实 `-ENOSYS` 的是 `FUTEX_FD`(2)/`WAKE_OP`(5) 与 13/14——不猜 |
+| op | `WAIT`(0) / `WAKE`(1) / `WAKE_OP`(5) / `REQUEUE`(3) / `CMP_REQUEUE`(4) / `WAIT_BITSET`(9) / `WAKE_BITSET`(10)。`FUTEX_PRIVATE_FLAG`(128) **接受但剥掉**——本实现的键本来就是物理的，私有与进程间是同一件事；`FUTEX_CLOCK_REALTIME`(256) 只允许配 `WAIT_BITSET`，且因本机没有墙钟，**带超时时如实回 `-ENOSYS`**（不拿开机时长冒充绝对时刻）；PI 三档 `LOCK_PI`(6)/`UNLOCK_PI`(7)/`TRYLOCK_PI`(8) 见 §8.4b，条件变量的 PI 变体 `WAIT_REQUEUE_PI`(11)/`CMP_REQUEUE_PI`(12) 见 §8.4c；`WAKE_OP`(5) 为 T86 新增（op/cmp 编码、`uaddr2` 读-改-写非原子、按比较结果唤醒 `uaddr2` 并按 `val` 唤醒 `uaddr1`，边界见导语与 T86 文档 §1.2）；仍如实 `-ENOSYS` 的是 `FUTEX_FD`(2) 与 13/14——不猜 |
 | 键 | **物理帧号 + 页内偏移**，不是 VA。每个进程有自己的 8 KB 对窗口，同一个 VA 在父子身上指不同帧；拿 VA 当键会让两个无关进程在同一个 VA 上互相叫醒——那种错法不报错，只偶发多醒。窗口之外（栈、内核直映射区）查不到帧 ⇒ 如实 `-ENOSYS`，不拿 VA 冒充 |
 | 睡眠 | 本内核没有无限睡眠：登记后 `arkrtos_task_block_in_critical(LX_WAIT_SLICE_MS=100 ms)` + `arkrtos_port_svc_restart()`，与 §8.1 同一条可重启系统调用通路。醒来先看 `s_futex_woke`（有人叫过就回 0），再看登记下来的截止时刻（到了就回 `-ETIMEDOUT`），否则重读一次字：值变了就当被叫醒，没变继续睡一个时间片；**不传 timeout 时永不超时**（与 Linux 一致）。超时存的是**截止时刻**、不是时长：相对超时只从第一次进入算起，每次时间片重放重新加一遍的话永远也到不了期。`WAIT` 的 `timeout` 是**相对**的，`WAIT_BITSET` 的 `timeout` 是**绝对**时刻（与 Linux 一致，本内核时钟是单调毫秒）。端口不支持重放时回 `-ENOSYS` 并清槽，**绝不假装睡过**。重放的那一次 a0 已被返回值清成 0（见坑 ②），所以「读哪个字、期望值是多少」都用登记下来的那一份，而不是重放时读到的参数 |
 | `-EAGAIN` / `-EINTR` | 入口读到的字 != `val` ⇒ 立即 `-EAGAIN`（不睡）；有未屏蔽待投递信号 ⇒ 立即 `-EINTR`。重放那一次也再查一遍信号，所以信号能把已经睡着的等待者叫回来 |
@@ -1082,7 +1088,7 @@ robust 参数面 / 退出清理的记账），跨进程面留给 QEMU 那 37 条
 
 | 项 | 现状 |
 |---|---|
-| op | `WAIT_REQUEUE_PI`(11) / `CMP_REQUEUE_PI`(12)，与前面九档并集十一档。两者共用 §8.4b 的字布局（低 30 位持有者 tid / bit31 `WAITERS` / bit30 `OWNER_DIED`）；`FUTEX_PRIVATE_FLAG` 同样接受并剥掉 |
+| op | `WAIT_REQUEUE_PI`(11) / `CMP_REQUEUE_PI`(12)，与前面十档并集十二档。两者共用 §8.4b 的字布局（低 30 位持有者 tid / bit31 `WAITERS` / bit30 `OWNER_DIED`）；`FUTEX_PRIVATE_FLAG` 同样接受并剥掉 |
 | 等待者登记 | `uaddr2` 必须**有人持有**，否则当场 `-EINVAL`——`requeue` 的目标是一把有人攥着的 PI 锁，没人持有就没有「接手」的位置（Linux 同判）；登记前把 `uaddr2` 的 `WAITERS` 位置 1，否则持有者的 `UNLOCK_PI` 永远不知道要交接。等待槽里多记一位 `s_futex_rqpi`：rqpi 也是 PI 类，普通 `WAKE` / `REQUEUE` **不碰它**（判据统一用 `s_futex_pi`），只有 `CMP_REQUEUE_PI` 按 `s_futex_rqpi` 整队搬 |
 | 搬运 | `CMP_REQUEUE_PI` 依次：核对 `uaddr` 上的字等于 `val3`（不等 `-EAGAIN`）→ 核对 `uaddr2` 有人持有（否则 `-EINVAL`）→ **先**按 `nr_wake` 叫醒 `uaddr` 上的普通等待者（与 Linux 同序：先唤醒再搬，否则被叫醒的会抢先改字）→ 在 rqpi 等待者里挑基准优先级最高的当排头，把 `uaddr2` 的字写成 `排头 tid`（`OWNER_DIED` 原样带过，队里还有 rqpi 等待者且本次允许搬才留 `WAITERS`）→ 叫醒排头 → 其余在 `nr_requeue` 限额内改挂到 `uaddr2`（键、地址、期望值、持有者全部更新，持有者记成新排头，优先级继承算在真正攥锁的人头上） |
 | 返回值 | **唤醒数加搬运数**（含排头），与 `man futex` 的 "woken up or requeued" 同口径：`nr_wake=0` 时调用方也能从返回值看出有没有搬成功 |

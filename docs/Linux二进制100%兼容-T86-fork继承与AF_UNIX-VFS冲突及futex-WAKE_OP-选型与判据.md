@@ -55,4 +55,46 @@
 
 ## 4. 实现附记（读数后填写，不改 §2 判据数值）
 
-（待统一门禁后回填）
+### 4.1 实现与测试落地
+
+- 生产（`kernelsrc/src/arkrtos_linux_abi.c`）：
+  - `lx_proc_fork_child`（约 13530–13586 行）：删掉「SOCKET/对象类 fd 清空」分支，改为按 Linux `copy_files()` 语义保留槽位并加引用——`LX_FD_SOCKET` 保留槽 + `lx_ofd_ref_by_idx`（13538–13545）；`LX_FD_SOCKPAIR` 保留槽 + `lx_ofd_ref_by_idx` + `lx_sp_end_add(pipe, wr)` 同方向再计一个读者/写者（13546–13554）；`lx_obj_kind(kind) != 0` 的对象类 fd（eventfd/timerfd/signalfd/epoll/inotify/fanotify/userfaultfd/memfd/pidfd/mq/io_uring/bpf/secmem/perf/landlock/AF_UNIX）保留槽 + `lx_ofd_ref_by_idx` + `lx_obj_inc(kind, pipe)`（13555–13563）；文件/目录/管道维持既有继承逻辑。
+  - `lx_sock_refs`（约 5300–5335 行）：FORK 档（`ARKRTOS_USE_LINUX_FORK == 1`）扫描**全部进程槽**，只有最后一份引用退槽才认为句柄可关闭；`lx_sock_close_all`（约 13392–13443 行）同理只在本槽是该 net 句柄全局最后引用者时发 CLOSE。
+  - AF_UNIX VFS 判定：新增 `lx_path_normalize` 与 `lx_unx_vfs_resolve`/`lx_unx_vfs_bind_chk`/`lx_unx_vfs_conn_chk`（约 12100–12210 行），`lx_unx_bind`（12226/12260 行两处）与 `lx_unx_connect`（12412–12414 行）接入；bind 已存在路径 → `-EADDRINUSE`（不占 `s_unx` 槽）、父目录不存在 → `-ENOENT`、父路径非目录 → `-ENOTDIR`；connect 名字表未命中且 VFS 存在路径 → `-ECONNREFUSED`、VFS 也无 → `-ENOENT`；抽象名跳过 VFS 判定。
+  - `lx_futex`（约 25509–25583 行）：新增 `LX_FUTEX_WAKE_OP`(5) 与 `FUTEX_OP` 编码常量（974–991 行），解析 `val3` 的 op 0..4 / cmp 0..6 / `OPARG_SHIFT`，按 `copy_from_user` → 计算 → `copy_to_user` 对 `uaddr2` 读-改-写，按有符号 32 位比较结果唤醒 `uaddr2` 至多第 4 参个等待者并总是唤醒 `uaddr1` 至多 `val` 个，返回唤醒总数；未知 op/cmp 或 `uaddr2` 无键 → `-ENOSYS`，负 val/第 4 参 → `-EINVAL`，坏 `uaddr2` → `-EFAULT`。
+- 测试（`kernelsrc/tests/test_linux_abi_host.c`）：
+  - 宿主 VFS 桩新增按路径规则表 `stub_stat_rule_add()`/`stub_stat_rule_clear()`（`STUB_STAT_RULES = 4`，规则表为空时保持既有默认行为），T86 用例用规则表构造「路径已存在 / 父目录存在且是目录 / 父路径是普通文件 / 不存在」四种 VFS 状态。
+  - 新增 `t_t86` 及子函数（`#if ARKRTOS_LINUX_ABI_ARM_EABI != 1`，`main` 在 `t_t85(&c);` 后接线）：FORK 档 `t86_fork_core`（`t86_fork_pipe`/`t86_fork_memfd`/`t86_fork_pidfd`/`t86_fork_mq`/`t86_fork_uring`/`t86_fork_landlock`/`t86_fork_uffd`）；FORK+SOCKET 档 `t86_fork_pipe`/`t86_fork_sockpair`/`t86_fork_afinet`；FORK+SELECT 档 `t86_fork_events`（eventfd/timerfd/signalfd）；SOCKET 档 `t86_unx_vfs`（K1–K8：bind 冲突/父目录缺失/非目录/可落路径/抽象名/DGRAM/SOCKPAIR 同一判定、connect VFS 区分 `-ECONNREFUSED`/`-ENOENT`/抽象名、cwd 归一化）；FUTEX 档 `t86_futex_wake_op`（L1–L8：op SET/ADD/OR/ANDN/XOR、`OPARG_SHIFT`、cmp 十组含 `0xFFFFFFFF` 有符号比较、双键唤醒数与返回总数、无等待者仍写回、`-EINVAL`/`-ENOSYS`/`-EFAULT`）。
+  - 本轮修复组合档编译期暴露的 4 处 T86 测试调用参数错误（`sock_run` 1 处多传一个 `0UL`、`signalfd4` 3 处 `call` 多传 1 个参数值），并把测试文件内 56 行 `\r\r\n` 双 CR 行尾归一回 CRLF（内容不变；修复后 `format_gate` 739 文件 F1–F4 全清）。
+  - 宿主 13 档统一重跑（全部 rc=0、0 failed、0 告警）：linuxabi **12502** / linuxabi64 **12695** / linuxabi64sock **19622** / linuxabifilemap **12944** / linuxabiselect **15862** / linuxabisocket **20180** / linuxabisched **12625** / linuxabiarm **124**（ARM-HOST） / linuxabiarmfilemap **124**（ARM-HOST） / linuxabisigio **12690** / linuxabifutex **13568** / linuxabifork **13552** / linuxabioff 0 failed（LINUX-ABI HOST OFF OK）。相对 T85：socket 20142→20180（+38）、fork 13443→13552（+109，新增 fork 继承与组合断言）。
+  - 组合档补充验证（13 标准档无 FORK+SOCKET 联合档）：用 linuxabisocket 与 linuxabifork 的 defs 去重合成编译临时组合档（放在工作区外的临时目录），T86 用例 0 FAIL（`t86_fork_sockpair`/`t86_fork_afinet`/`t86_fork_events`/`t86_unx_vfs` 等全过）；组合档 `--coverage` 构建 + gcov 显示 `lx_proc_fork_child` 的 13549–13551 各命中 2 次。该组合档不是标准档，另有 123 条既有 T62–T84 用例在本组合配置下的假设冲突 FAIL（如无任务身份时 shutdown 期望 `-ENOSYS` 等），非 T86 引入，不计入三门禁读数。
+
+### 4.2 门禁与覆盖率
+
+- `linux_abi_gate.py`：14 passed / 0 failed（LINUX-ABI-GATE OK）；其中 QEMU LA64 档沿用既有 15 条 check，T86 的 WAKE_OP 由宿主 FUTEX 档断言覆盖。
+- `warn_gate.py`：322 TU 零告警（WARN-GATE OK）。
+- `icount_stack_gate.py`：10 passed / 0 failed（ICOUNT-STACK-GATE OK）。
+- `coverage_gate.py --jobs 8`：OK（83 个模块均不低于基线，`arkrtos_linux_abi` 显示 97.88%；基线 97.60 不变、未 `--update`、未改 `tools/coverage_gate.py`）。
+- 13 档并集（`collect_t78_cov.py` + `analyze_t78_cov.py`，12 有效档 + linuxabioff 无覆盖）：**97.8719%**（21845/22320，未覆盖 **475** 行，源文件 52360 行）。对照 T85 的 97.8760%（21750/22222，未覆盖 472）：T86 新增可执行行 98 行，其中 95 行被 13 档覆盖、3 行结构性不可达（§4.3）；剩余 472 行 = T82 判据 §4.3 的 446 行平移 + T83 判据 §4.3 的 10 行平移 + T84 判据 §4.3 的 16 行平移（T85 新增 0 未覆盖）。
+- 全量 `ci_gate.py --jobs 8 --timeout 2400`：142 passed / 1 failed / 0 skipped（仅 `api-doc` 失败：17 个用户 WIP 导致 `docs/api/Ark RTOS API参考.md` stale，既有预期失败不提交；其余 142 项含 `linux-abi-host`/`warn-clean`/`coverage-host`/`icount-stack`/`doc-index`/`format` 全过）。
+
+### 4.3 本批新增未覆盖行清单与结构性证据
+
+T86 新增代码剩余未覆盖 3 行（行号以当前 `kernelsrc/src/arkrtos_linux_abi.c` 为准，与 `cov_t78_uncovered.txt` 交叉核对一致）：
+
+| 行号 | 代码 | 结构性不可达证据 |
+|------|------|------------------|
+| 13549 | `lx_ofd_ref_by_idx(s_proc[slot].fd[i].ofdi);` | 13 个标准档没有 FORK+SOCKET 联合档：该分支只在 `ARKRTOS_USE_LINUX_FORK == 1` 且 `ARKRTOS_USE_LINUX_SOCKET == 1` 时编入，而 linuxabifork 不开 SOCKET、linuxabisocket/linuxabi64sock 不开 FORK。已用临时组合档验证：T86 用例 0 FAIL，组合档 gcov 中本行命中 2 次（§4.1）。 |
+| 13550 | `lx_sp_end_add(s_proc[slot].fd[i].pipe, s_proc[slot].fd[i].wr);` | 同 13549，`LX_FD_SOCKPAIR` 继承分支，标准档配置结构性缺组合档。 |
+| 13551 | `continue;` | 同 13549。 |
+
+其余 472 行不属本批新增：沿用 T82 判据 §4.3（446 行）、T83 判据 §4.3（10 行）、T84 判据 §4.3（16 行）清单随行号平移，逐行证据见对应文档；其中 13574（`lx_proc_fork_child` 管道 `pi < 0 || ... || s_pipe[pi].used == 0` 守卫 `continue`）为 T85 既有未覆盖守卫行，随清单平移，非本批新增。
+
+### 4.4 与 WSL 差异/订正
+
+- **§1.1 口径订正（不改 §2 判据数值）**：§1.1 所写「socketpair / 命名 DGRAM 的 bind 走同一 VFS 判定」按 T84 口径明确为：匿名 socketpair（无名字绑定）`bind` 仍按 T84 行为 `-ENOTSOCK`；命名 DGRAM（经 `socket(AF_UNIX, SOCK_DGRAM)` 创建、底层为 `LX_FD_SOCKPAIR` 端点且可带名字）的 `bind` 走同一 VFS 判定。K6 用例按该口径断言。
+- **fork 共享语义**：本层按引用计数共享底层对象与 net 句柄，父子同时读写时的并发由服务任务串行化，不声称完整 Linux 套接字锁（§1.2 边界 1）。
+- **任务绑定对象**：io_uring/fanotify/userfaultfd 继承后共享同一对象引用与关闭计数，但 submitter/owner 字段仍是单任务假设（§1.2 边界 2）。
+- **AF_UNIX 与 VFS**：不创建 VFS socket inode，冲突判定只检查 bind/connect 时刻 VFS 的既有条目，不做与 VFS 的原子互斥；并发 bind 同一路径由 `s_unx` 表顺序判定保证（§1.2 边界 4）。
+- **WAKE_OP**：`uaddr2` 读-改-写为 `copy_from_user` → 计算 → `copy_to_user` 的非原子 RMW；键仍限 futex 键窗口；不支持 `FUTEX_CLOCK_REALTIME` 超时（§1.2 边界 6）。
+- **宿主桩**：VFS 为按路径规则表桩（`STUB_STAT_RULES = 4`），net 层为记录调用型桩，只验证何时发 CLOSE 而非 lwIP 真关闭（§1.2 边界 7）。
