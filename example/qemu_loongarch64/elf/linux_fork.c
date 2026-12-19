@@ -1355,8 +1355,9 @@ static void sched_probe(void)
  *
  * 这一段证「登记 -> 开关 -> 投递」三步真的过了内核：
  *   1) 控制台本体没有可登记的主人：F_GETOWN 回 0，F_SETOWN 回 -EINVAL；
- *   2) 管道读端 F_SETOWN 0 是「认给自己」，F_GETOWN 原样读回任务号；
- *      进程组（负值）一律 -EINVAL，不假装支持；
+ *   2) 管道读端 F_SETOWN 正数是任务号（本层 pid 与任务号同一套编号）、
+ *      负数是进程组（同号任务活着即存在）、0 清主人；F_GETOWN 原样
+ *      读回（进程组回负数），目标不存在一律 -ESRCH；
  *   3) O_ASYNC 置位后写一个字节，SIGIO(29) 必须在这次 write 的返回路径
  *      上进 handler；rt_sigreturn 之后 write 自己的返回值仍是字节数 ——
  *      信号既不吞返回值也不吞数据；
@@ -1478,17 +1479,34 @@ static void sio_probe(void)
     sio_check("setown on console -> EINVAL",
               lx3(LX_FCNTL, 1, LX_F_SETOWN, 0), -LX_EINVAL);
 
-    /* ---- 2) 管道读端的登记语义 ---- */
+    /* ---- 2) 管道读端的登记语义（T88 按 Linux 语义：正数=任务号、负数=进程组、
+     * 0 清主人；目标不存在一律 -ESRCH） ---- */
     fds[0] = -1;
     fds[1] = -1;
     sio_check("pipe2",
               lx2(LX_PIPE2, (lx_long)(unsigned long)fds, LX_O_NONBLOCK), 0);
     sio_check("setown to self",
-              lx3(LX_FCNTL, fds[0], LX_F_SETOWN, 0), 0);
+              lx3(LX_FCNTL, fds[0], LX_F_SETOWN, pid), 0);
     sio_check("getown reads back the task id",
               lx3(LX_FCNTL, fds[0], LX_F_GETOWN, 0), pid);
-    sio_check("setown process group -> EINVAL",
-              lx3(LX_FCNTL, fds[0], LX_F_SETOWN, -7), -LX_EINVAL);
+    sio_check("setown process group -> 0",
+              lx3(LX_FCNTL, fds[0], LX_F_SETOWN, -pid), 0);
+    sio_check("getown reads back -pid",
+              lx3(LX_FCNTL, fds[0], LX_F_GETOWN, 0), -pid);
+    sio_check("setown missing process group -> ESRCH",
+              lx3(LX_FCNTL, fds[0], LX_F_SETOWN, -99999), -LX_ESRCH);
+    sio_check("getown keeps -pid after ESRCH",
+              lx3(LX_FCNTL, fds[0], LX_F_GETOWN, 0), -pid);
+    sio_check("setown to self again",
+              lx3(LX_FCNTL, fds[0], LX_F_SETOWN, pid), 0);
+    sio_check("getown reads back self again",
+              lx3(LX_FCNTL, fds[0], LX_F_GETOWN, 0), pid);
+    sio_check("setown 0 clears the owner",
+              lx3(LX_FCNTL, fds[0], LX_F_SETOWN, 0), 0);
+    sio_check("getown is 0 after clear",
+              lx3(LX_FCNTL, fds[0], LX_F_GETOWN, 0), 0);
+    sio_check("setown restores self",
+              lx3(LX_FCNTL, fds[0], LX_F_SETOWN, pid), 0);
 
     /* ---- 3) O_ASYNC 置位，dup 共享同一份 file description ---- */
     sio_check("setfl O_ASYNC",

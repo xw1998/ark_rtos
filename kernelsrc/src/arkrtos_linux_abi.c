@@ -950,6 +950,8 @@ static uint32 lx_nr_norm(uint32 nr)
                              LX_CLONE_CHILD_SETTID | LX_CLONE_CHILD_CLEARTID)
 #define LX_WNOHANG                  (1u)
 #define LX_WUNTRACED                (2u)
+#define LX_WSTOPPED                 (2u)        /* waitid：与 WUNTRACED 同值 */
+#define LX_WCONTINUED               (8u)
 #define LX___WALL                   (0x40000000u)
 #define LX___WCLONE                 (0x80000000u)
 #define LX_WEXITED                  (4u)        /* 只等「退出」这一种事件 */
@@ -962,6 +964,9 @@ static uint32 lx_nr_norm(uint32 nr)
 /* siginfo.si_code 里 SIGCHLD 的两种终态（Linux linux/sched.h）。 */
 #define LX_CLD_EXITED               (1u)
 #define LX_CLD_KILLED               (2u)
+#define LX_CLD_TRAPPED              (4u)
+#define LX_CLD_STOPPED              (5u)
+#define LX_CLD_CONTINUED            (6u)
 #endif
 #if (ARKRTOS_USE_LINUX_FUTEX == 1)
 /* futex 落的六档 op。FUTEX_PRIVATE_FLAG 接受但本实现不区分（键已经落在
@@ -1264,6 +1269,8 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_INO_EVHDR                (16u)
 #define LX_MFD_CLOEXEC              (1u)
 #define LX_MFD_ALLOW_SEALING        (2u)
+#define LX_MFD_NOEXEC_SEAL          (0x08u)   /* T88：隐含 ALLOW_SEALING，初始封 EXEC */
+#define LX_MFD_EXEC                 (0x10u)   /* T88：与 NOEXEC_SEAL 互斥 */
 /* memfd_secret 的 flags 是 O_* 值（不是 MFD_*）：内核只放行这两位 */
 #define LX_SEC_FLAG_RDWR            (0x2u)
 #define LX_SEC_FLAG_CLOEXEC         (0x80000u)
@@ -2742,6 +2749,7 @@ typedef struct
      * 时记下 pidfd_open 时的注册代次（与 s_child[] 同一口径），三个入口都
      * 按代次核对；不开 fork 时任务表没有 generation 字段，按 pid 判即可。 */
     uint32 generation;
+    uint8  mreleased;       /* T88：process_mrelease 已成功归还过（再调 -ESRCH） */
 } lx_pidfd_t;
 
 typedef struct
@@ -3352,6 +3360,7 @@ static void lx_uring_clear_tables(int32 oi);
 #define LX_BPF_VAL_MAX              (64u)
 #define LX_BPF_INSNS_MAX            (256u)
 #define LX_BPF_PKT_MAX              (512u)
+#define LX_BPF_TEST_REP_MAX         (100000u)  /* T88：TEST_RUN rep 循环上限 */
 #define LX_BPF_NAME_MAX             (16u)
 #define LX_BPF_MEM_SLOTS            (16u)
 #define LX_BPF_INFO_BYTES           (96u)
@@ -3606,6 +3615,7 @@ static void lx_obj_dec(uint8 kind, uint8 idx)
                 s_pidfd[idx].used = 0u;
                 s_pidfd[idx].pid = 0;
                 s_pidfd[idx].generation = 0u;
+                s_pidfd[idx].mreleased = 0u;
             }
         }
         return;
@@ -4940,7 +4950,7 @@ static uint32 s_sig_no_restorer;    /* 装处理函数时没给 restorer */
 static uint32 s_sig_stop_ignored;   /* 默认动作是「挂起」但本内核没有作业控制 */
 #if (ARKRTOS_USE_LINUX_SIGIO == 1)
 static uint32 s_sigio_sent;         /* 管道变可读时真投出去的 SIGIO 次数 */
-static uint32 s_sigio_pgrp_refused; /* F_SETOWN 给负参数（进程组）被拒的次数 */
+static uint32 s_sigio_pgrp_refused; /* F_SETOWN 给负参数（进程组）因目标不存在被拒的次数 */
 #endif
 /* 信号帧的暂存（头 + 整帧快照）。投递路径在内核里不嵌套（一次只有一条
  * 系统调用在返回），所以一块静态缓冲就够，不在内核栈上开 1 KB。 */
@@ -9297,45 +9307,85 @@ static void lx_flock_ofd_closed(uint32 slot, uint32 idx)
 
 #if (ARKRTOS_USE_LINUX_SIGIO == 1)
 /* U-29 的两条 cmd。语义写死在这里，不靠读者从行为里猜：
- *   F_SETOWN(fd, 0)     主人是调用者自己（Linux 同义）；
- *   F_SETOWN(fd, pid>0) 主人是这个任务号。**不校验存活**：Linux 也是在投递
- *                       那一刻才看得出「主人没了」，提前退 -ESRCH 会让
- *                       「先设主人、稍后才 fork 出主人」这种顺序直接失败；
- *   F_SETOWN(fd, pid<0) 进程组。内核里没有进程组，回 -EINVAL 并单独计数 ——
- *                       当成自己是最坏的一种「看起来成功了」：信号会发错人；
- *   F_GETOWN            回主人，没有主人回 0。
+ *   F_SETOWN(fd, 0)     清主人（Linux 同义：owner=0）；
+ *   F_SETOWN(fd, pid>0) 主人是这个任务号；设置时校验存在性（不存在 -ESRCH）；
+ *   F_SETOWN(fd, pid<0) 进程组，记 -pid 并存 PGRP 类型；存在性同样校验，
+ *                       不存在 -ESRCH（WSL 6.18 实测：负 pid 不是 -EINVAL）；
+ *   F_GETOWN            回主人，没有主人回 0；PGRP 类型回负数。
  * 0..2 没有别名时是控制台本体、没有槽可记：F_SETOWN 回 -EINVAL（不假装记下了
  * 一个永远不会生效的主人），F_GETOWN 回 0。
  */
+/* T88：主人存在性（WSL 6.18 实测：不存在的 pid / pgrp 在设置时就 -ESRCH）。
+ * 本内核没有进程组：每个活任务等价于自己是组长，pgrp 存在 ⇔ 该号任务活着；
+ * 调用者自己恒算存在（宿主档任务表默认全 INVALID，测试靠这条豁免自己）。 */
+static int32 lx_owner_exists(int32 id)
+{
+    if((id <= 0) || (id > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return 0;
+    }
+    if(id == (int32)arkrtos_current_task_id)
+    {
+        return 1;
+    }
+    return (arkrtos_task_table[id - 1].status != ARKRTOS_TASK_INVALID) ? 1 : 0;
+}
+
 static int32 lx_fd_owner_cmd(int32 idx, uint32 cmd, int32 who)
 {
-    if(cmd == (uint32)LX_F_GETOWN)
-    {
-        return (idx < 0) ? 0 : (int32)lx_ofd_f(&s_fd[idx])->owner;
-    }
+    lx_ofd_t *p_ofd;
+    int32     id;
+
     if(idx < 0)
     {
-        return -LX_EINVAL;
+        return (cmd == (uint32)LX_F_GETOWN) ? 0 : -LX_EINVAL;
+    }
+    p_ofd = lx_ofd_f(&s_fd[idx]);
+    if(cmd == (uint32)LX_F_GETOWN)
+    {
+        if(p_ofd->owner == 0)
+        {
+            return 0;
+        }
+        /* 进程组用负数对外表示（Linux F_GETOWN 同义）。 */
+        if(p_ofd->owner_type == (uint8)LX_F_OWNER_PGRP)
+        {
+            return -p_ofd->owner;
+        }
+        return (int32)p_ofd->owner;
     }
     if(who < 0)
     {
-        s_sigio_pgrp_refused++;
-        return -LX_EINVAL;
+        id = (who == (-2147483647 - 1)) ? 0 : -who;
+        if(lx_owner_exists(id) == 0)
+        {
+            return -LX_ESRCH;
+        }
+        p_ofd->owner = id;
+        p_ofd->owner_type = (uint8)LX_F_OWNER_PGRP;
+        return 0;
     }
     if(who == 0)
     {
-        who = (int32)arkrtos_current_task_id;
+        p_ofd->owner = 0;
+        p_ofd->owner_type = (uint8)LX_F_OWNER_PID;
+        return 0;
     }
-    lx_ofd_f(&s_fd[idx])->owner = who;
-    lx_ofd_f(&s_fd[idx])->owner_type = (uint8)LX_F_OWNER_PID;
+    if(lx_owner_exists(who) == 0)
+    {
+        return -LX_ESRCH;
+    }
+    p_ofd->owner = who;
+    p_ofd->owner_type = (uint8)LX_F_OWNER_PID;
     return 0;
 }
 
 /* T40：F_SETOWN_EX / F_GETOWN_EX。struct f_owner_ex = { int type; int pid; }，
  * ILP32 与 LP64 都是 8 字节（按小端逐字节搬，不把宿主结构体布局带进来）。
- * 判序：指针/拷贝 -EFAULT → type 白名单 -EINVAL → PGRP 无进程组 -EINVAL
- * （与 F_SETOWN 负参数同一个计数）→ 负 pid -EINVAL → 存主人与类型。
- * pid=0 清主人（type 归 F_OWNER_TID）；与 U-29 同口径不校验主人存活。 */
+ * 判序：指针/拷贝 -EFAULT → type 白名单 -EINVAL → 无槽 -EINVAL →
+ * 存在性校验（pid!=0 且不存在 -ESRCH；WSL 6.18 实测负 pid 也是 -ESRCH，
+ * 不是 -EINVAL）→ 存主人与类型。{type,0} 成功且保留 type（置 owner=0）；
+ * GETOWN_EX 原样回登记时的 type。 */
 static int32 lx_fd_owner_ex_cmd(int32 idx, uint32 cmd, unsigned long arg)
 {
     uint8  buf[8];
@@ -9350,11 +9400,10 @@ static int32 lx_fd_owner_ex_cmd(int32 idx, uint32 cmd, unsigned long arg)
         typ   = 0u;
         if(idx >= 0)
         {
+            /* T88：按登记时的 type 原样回（pid=0 也保留 type；只有从没设过
+             * 主人的 OFD 才是 type=0）。 */
             owner = (int32)lx_ofd_f(&s_fd[idx])->owner;
-            if(owner != 0)
-            {
-                typ = (uint32)lx_ofd_f(&s_fd[idx])->owner_type;
-            }
+            typ   = (uint32)lx_ofd_f(&s_fd[idx])->owner_type;
         }
         v = typ;
         buf[0] = (uint8)v;
@@ -9387,28 +9436,18 @@ static int32 lx_fd_owner_ex_cmd(int32 idx, uint32 cmd, unsigned long arg)
     {
         return -LX_EINVAL;
     }
-    if((idx < 0) || (typ == (uint32)LX_F_OWNER_PGRP))
-    {
-        if(typ == (uint32)LX_F_OWNER_PGRP)
-        {
-            s_sigio_pgrp_refused++;
-        }
-        return -LX_EINVAL;
-    }
-    if(((int32)pid) < 0)
+    if(idx < 0)
     {
         return -LX_EINVAL;
     }
-    if(pid == 0u)
+    /* T88（WSL 6.18 实测）：{type,0} 成功且保留传入的 type；非 0 的 pid/pgrp
+     * 在设置时就校验存在性（不存在 -ESRCH）；PGRP 不再拒绝。 */
+    if((pid != 0u) && (lx_owner_exists((int32)pid) == 0))
     {
-        lx_ofd_f(&s_fd[idx])->owner      = 0;
-        lx_ofd_f(&s_fd[idx])->owner_type = (uint8)LX_F_OWNER_TID;
+        return -LX_ESRCH;
     }
-    else
-    {
-        lx_ofd_f(&s_fd[idx])->owner      = (int32)pid;
-        lx_ofd_f(&s_fd[idx])->owner_type = (uint8)typ;
-    }
+    lx_ofd_f(&s_fd[idx])->owner      = (int32)pid;
+    lx_ofd_f(&s_fd[idx])->owner_type = (uint8)typ;
     return 0;
 }
 
@@ -13797,6 +13836,51 @@ static int32 lx_seek_core(int32 fd, long long off, uint32 whence,
         if(p_out != 0)
         {
             *p_out = 0;
+        }
+        return 0;
+    }
+    if(s_fd[idx].kind == (uint8)LX_FD_DIR)
+    {
+        /* T88：目录游标就是 getdents64 用的 OFD->off（32 位已发条目数）。
+         * SEEK_END 只在 off==0 时回 LLONG_MAX（Linux 目录游标不透明，
+         * EOF 即 LLONG_MAX）；置 0xFFFFFFFF 后 getdents64 扫到 readdir 失败
+         * 会归一化回末尾并回 0。 */
+        long long cur = (long long)lx_ofd_f(&s_fd[idx])->off;
+
+        switch(whence)
+        {
+        case LX_SEEK_SET:
+            base = off;
+            break;
+        case LX_SEEK_CUR:
+            base = cur + off;
+            break;
+        case LX_SEEK_END:
+            if(off != 0)
+            {
+                return -LX_EINVAL;
+            }
+            lx_ofd_f(&s_fd[idx])->off = 0xFFFFFFFFu;
+            if(p_out != 0)
+            {
+                *p_out = 0x7FFFFFFFFFFFFFFFLL;
+            }
+            return 0;
+        default:
+            return -LX_EINVAL;
+        }
+        if(base < 0)
+        {
+            return -LX_EINVAL;
+        }
+        if(base > 0xFFFFFFFFLL)
+        {
+            return -LX_EOVERFLOW;
+        }
+        lx_ofd_f(&s_fd[idx])->off = (uint32)base;
+        if(p_out != 0)
+        {
+            *p_out = base;
         }
         return 0;
     }
@@ -24036,6 +24120,7 @@ static int32 lx_wait4(void *p_ctx)
     int32  me      = (int32)arkrtos_current_task_id;
 
     if((options & ~((uint32)LX_WNOHANG | (uint32)LX_WUNTRACED |
+                    (uint32)LX_WCONTINUED |
                     (uint32)LX___WALL | (uint32)LX___WCLONE)) != 0u)
     {
         return -LX_EINVAL;
@@ -24249,11 +24334,14 @@ static int32 lx_waitid(void *p_ctx)
     int32  me       = (int32)arkrtos_current_task_id;
     uint32 want_pid = 0u;
 
-    if((options & ~(uint32)(LX_WNOHANG | LX_WEXITED | LX_WNOWAIT)) != 0u)
+    if((options & ~(uint32)(LX_WNOHANG | LX_WEXITED | LX_WSTOPPED |
+                            LX_WCONTINUED | LX_WNOWAIT)) != 0u)
     {
         return -LX_EINVAL;
     }
-    if((options & (uint32)LX_WEXITED) == 0u)
+    /* T88：至少给一种事件（WEXITED / WSTOPPED / WCONTINUED）之一。 */
+    if((options & (uint32)(LX_WEXITED | LX_WSTOPPED |
+                           LX_WCONTINUED)) == 0u)
     {
         return -LX_EINVAL;
     }
@@ -24315,7 +24403,9 @@ static int32 lx_waitid(void *p_ctx)
         int32  found_slot  = -1;
         int32  found_pid   = 0;
         int32  found_killed = 0;
+        int32  found_stop  = 0;
         uint32 found_status = 0u;
+        uint32 found_code  = 0u;
 
         crit = ARKRTOS_ENTER_CRITICAL();
         for(i = 0u; i < (uint32)LX_MAX_CHILD; i++)
@@ -24352,7 +24442,28 @@ static int32 lx_waitid(void *p_ctx)
 
             if(p_task->status != ARKRTOS_TASK_INVALID)
             {
+                /* T88：WSTOPPED 时上报被跟踪子进程的 ptrace 停点
+                 * （Linux：si_code = CLD_TRAPPED，si_status = 停信号）。 */
+                if((options & (uint32)LX_WSTOPPED) != 0u)
+                {
+                    lx_ptrace_t *pt = lx_pt_slot(s_child[i].pid);
+
+                    if((pt != 0) && (pt->tracer == me) &&
+                       (pt->stopped != 0u) && (pt->reported == 0u))
+                    {
+                        found_slot   = (int32)i;
+                        found_pid    = s_child[i].pid;
+                        found_stop   = 1;
+                        found_code   = (uint32)LX_CLD_TRAPPED;
+                        found_status = (uint32)pt->stop_sig;
+                        break;
+                    }
+                }
                 continue;               /* 还活着，没有可报的退出 */
+            }
+            if((options & (uint32)LX_WEXITED) == 0u)
+            {
+                continue;               /* 只要停点/继续：不报退出事件 */
             }
 
             #if (ARKRTOS_USE_EXIT_CODE == 1)
@@ -24373,6 +24484,8 @@ static int32 lx_waitid(void *p_ctx)
             found_killed = (p_task->exit_by_signal != 0u) ? 1 : 0;
             found_status = (uint32)p_task->exit_code & 0xFFu;
             #endif
+            found_code = (found_killed != 0) ? (uint32)LX_CLD_KILLED
+                                             : (uint32)LX_CLD_EXITED;
             break;
         }
         ARKRTOS_EXIT_CRITICAL(crit);
@@ -24390,9 +24503,7 @@ static int32 lx_waitid(void *p_ctx)
                 }
                 lx_sig_wr32(info, LX_SI_OFF_SIGNO, (uint32)LX_SIGCHLD_FLAG);
                 lx_sig_wr32(info, LX_SI_OFF_ERRNO, 0u);
-                lx_sig_wr32(info, LX_SI_OFF_CODE,
-                            (found_killed != 0) ? (uint32)LX_CLD_KILLED
-                                                : (uint32)LX_CLD_EXITED);
+                lx_sig_wr32(info, LX_SI_OFF_CODE, found_code);
                 lx_sig_wr32(info, LX_SI_OFF_PID, (uint32)found_pid);
                 lx_sig_wr32(info, LX_SI_OFF_UID, 0u);
                 lx_sig_wr32(info, LX_SI_OFF_STATUS, found_status);
@@ -24406,9 +24517,26 @@ static int32 lx_waitid(void *p_ctx)
             }
             if((options & (uint32)LX_WNOWAIT) == 0u)
             {
-                crit = ARKRTOS_ENTER_CRITICAL();
-                s_child[(uint32)found_slot].used = 0u;
-                ARKRTOS_EXIT_CRITICAL(crit);
+                if(found_stop != 0)
+                {
+                    /* 停点事件：不改 s_child（子进程还活着），只标成已上报。 */
+                    crit = ARKRTOS_ENTER_CRITICAL();
+                    {
+                        lx_ptrace_t *pt2 = lx_pt_slot(found_pid);
+
+                        if(pt2 != 0)
+                        {
+                            pt2->reported = 1u;
+                        }
+                    }
+                    ARKRTOS_EXIT_CRITICAL(crit);
+                }
+                else
+                {
+                    crit = ARKRTOS_ENTER_CRITICAL();
+                    s_child[(uint32)found_slot].used = 0u;
+                    ARKRTOS_EXIT_CRITICAL(crit);
+                }
             }
             return 0;                   /* waitid 成功回 0，不是 pid */
         }
@@ -25839,7 +25967,7 @@ static int32 lx_futex(void *p_ctx, uint8 layout)
  *   2) flags 必须带 FUTEX_32（4 字节字），只允许再带 FUTEX_PRIVATE_FLAG；
  *      __reserved 必须为 0；uaddr 必须 4 字节对齐；同一 uaddr 不许重复；
  *   3) 依次核对每个字 == 期望值，任一不等立刻 -EAGAIN（不登记）；
- *   4) 键无效（窗口外 / 未驻留）如实 -ENOSYS —— 不拿 VA 当键；
+ *   4) 键无效（窗口外 / 未驻留）如实 -EFAULT（T88，Linux 实测）—— 不拿 VA 当键；
  *   5) 槽满 -ENOMEM；到点 -ETIMEDOUT；有未屏蔽信号 -EINTR。
  * 与 Linux 不同的边界（写进文档）：REQUEUE 不搬 waitv 的等待者（它们等的
  * 是一组键而不是单键队列）；本机没有无限睡眠，按 LX_WAIT_SLICE_MS 时间片
@@ -26044,7 +26172,7 @@ static int32 lx_futex_waitv(void *p_ctx)
         }
         if(lx_futex_key_task(me, (unsigned long)uaddr) == ~0UL)
         {
-            return -LX_ENOSYS;
+            return -LX_EFAULT;      /* T88：未驻留/窗口外地址（Linux 实测 -EFAULT） */
         }
         s_fw[slot].addr[i] = (unsigned long)uaddr;
         s_fw[slot].val[i]  = (uint32)uval;
@@ -29086,7 +29214,14 @@ static int32 lx_memfd_create(void *p_ctx)
     int32  fd;
     int32  rc;
 
-    if((flags & ~(uint32)(LX_MFD_CLOEXEC | LX_MFD_ALLOW_SEALING)) != 0u)
+    /* T88：flags 四位白名单；NOEXEC_SEAL 与 EXEC 同时给 -EINVAL（WSL 6.18 实测）。 */
+    if((flags & ~(uint32)(LX_MFD_CLOEXEC | LX_MFD_ALLOW_SEALING |
+                          LX_MFD_NOEXEC_SEAL | LX_MFD_EXEC)) != 0u)
+    {
+        return -LX_EINVAL;
+    }
+    if(((flags & (uint32)LX_MFD_NOEXEC_SEAL) != 0u) &&
+       ((flags & (uint32)LX_MFD_EXEC) != 0u))
     {
         return -LX_EINVAL;
     }
@@ -29111,9 +29246,18 @@ static int32 lx_memfd_create(void *p_ctx)
     s_memfd[oi].maprefs = 0u;
     s_memfd[oi].size = 0u;
     /* T35：无 ALLOW_SEALING 时初始即 F_SEAL_SEAL（F_GET_SEALS 回 1，不能再加）；
-     * 带 ALLOW_SEALING 时初始 0。 */
-    s_memfd[oi].seals = ((flags & (uint32)LX_MFD_ALLOW_SEALING) != 0u)
-                        ? 0u : (uint32)LX_F_SEAL_SEAL;
+     * 带 ALLOW_SEALING 时初始 0。
+     * T88（WSL 6.18 实测）：NOEXEC_SEAL 隐含 ALLOW_SEALING，初始只封 F_SEAL_EXEC(32)，
+     * 不带 F_SEAL_SEAL；EXEC 与普通路径同口径（无 ALLOW 时 F_SEAL_SEAL）。 */
+    if((flags & (uint32)LX_MFD_NOEXEC_SEAL) != 0u)
+    {
+        s_memfd[oi].seals = (uint32)LX_F_SEAL_EXEC;
+    }
+    else
+    {
+        s_memfd[oi].seals = ((flags & (uint32)LX_MFD_ALLOW_SEALING) != 0u)
+                            ? 0u : (uint32)LX_F_SEAL_SEAL;
+    }
     fd = lx_fd_install((uint8)LX_FD_MEMFD, (uint8)oi,
                        ((flags & (uint32)LX_MFD_CLOEXEC) != 0u)
                        ? (uint32)LX_FOBJ_CLOEXEC : 0u);
@@ -29840,10 +29984,6 @@ static int32 lx_secmem_mmap(void *p_ctx, int32 idx, uint32 len, uint32 flags)
     {
         return -LX_EINVAL;      /* 内核：VM_SHARED 没置位就 -EINVAL */
     }
-    if((flags & LX_MAP_FIXED) != 0u)
-    {
-        return -LX_ENOSYS;      /* 本层没有「就在指定地址」的安装路 */
-    }
     if(((uoff & 0xFFFu) != 0u) || ((len & 0xFFFu) != 0u) || (uoff != 0u))
     {
         return -LX_EINVAL;
@@ -29856,21 +29996,52 @@ static int32 lx_secmem_mmap(void *p_ctx, int32 idx, uint32 len, uint32 flags)
     {
         return -LX_ENOMEM;      /* 本层一对象一映射，见文档边界 */
     }
-    if(s_heap_cur == 0u)
+    if((flags & LX_MAP_FIXED) != 0u)
     {
-        s_heap_cur = base;
+#if (ARKRTOS_USE_PAGING_DEMAND == 1)
+        /* T88：按需缺页档才真有「就在指定地址」的安装路（paging_discard 先
+         * 把这些对上的旧内容清掉再占住）；其余档如实 -ENOSYS。 */
+        int32 drc;
+
+        start = (unsigned long)ARKRTOS_SVC_ARG(p_ctx, 0u);
+        if((start == 0ul) || ((start & 0xFFFul) != 0ul) ||
+           (start < base) || (start > limit) ||
+           ((unsigned long)len > (limit - start)))
+        {
+            return -LX_EINVAL;
+        }
+        end = lx_align_up(start + (unsigned long)len);
+        if((end == 0ul) || (end > limit) || (end < start))
+        {
+            return -LX_ENOMEM;
+        }
+        drc = arkrtos_port_paging_discard(start, end - start);
+        if(drc != 0)
+        {
+            return (drc == -2) ? -LX_ENOMEM : -LX_EINVAL;
+        }
+#else
+        return -LX_ENOSYS;      /* 本层没有「就在指定地址」的安装路 */
+#endif
     }
-    start = lx_align_up(s_heap_cur);
-    if((start == 0u) || (start > limit) ||
-       (len > (limit - start)) ||
-       ((start + (unsigned long)len) < start))
+    else
     {
-        return -LX_ENOMEM;
-    }
-    end = lx_align_up(start + (unsigned long)len);
-    if((end == 0u) || (end > limit))
-    {
-        return -LX_ENOMEM;
+        if(s_heap_cur == 0u)
+        {
+            s_heap_cur = base;
+        }
+        start = lx_align_up(s_heap_cur);
+        if((start == 0u) || (start > limit) ||
+           (len > (limit - start)) ||
+           ((start + (unsigned long)len) < start))
+        {
+            return -LX_ENOMEM;
+        }
+        end = lx_align_up(start + (unsigned long)len);
+        if((end == 0u) || (end > limit))
+        {
+            return -LX_ENOMEM;
+        }
     }
     /* secretmem 的页在语义上是刚分配的零页：把窗口里复用的旧内容清掉。 */
     for(zk = 0u; zk < (uint32)sizeof(zbuf); zk++)
@@ -29892,7 +30063,10 @@ static int32 lx_secmem_mmap(void *p_ctx, int32 idx, uint32 len, uint32 flags)
         }
         done += n;
     }
-    s_heap_cur = end;
+    if(end > s_heap_cur)
+    {
+        s_heap_cur = end;
+    }
     s_secmem[oi].map_va  = start;
     s_secmem[oi].map_len = len;
     lx_ret_ptr(p_ctx, start);
@@ -37488,6 +37662,7 @@ static int32 lx_pidfd_open(void *p_ctx)
     s_pidfd[oi].used = 1u;
     s_pidfd[oi].refs = 1u;
     s_pidfd[oi].pid  = pid;
+    s_pidfd[oi].mreleased = 0u;
 #if (ARKRTOS_USE_LINUX_FORK == 1)
     s_pidfd[oi].generation = arkrtos_task_table[pid - 1].generation;
 #endif
@@ -38065,6 +38240,10 @@ static int32 lx_process_mrelease(void *p_ctx)
     {
         return -LX_EBUSY;           /* 还活着，轮不到提前归还 */
     }
+    if(s_pidfd[oi].mreleased != 0u)
+    {
+        return -LX_ESRCH;           /* T88：第二次成功归还后与 Linux 同义 -ESRCH */
+    }
 #if (ARKRTOS_USE_PAGING == 1)
     {
         uint32 space = arkrtos_paging_space_of(&arkrtos_task_table[pid - 1]);
@@ -38072,6 +38251,7 @@ static int32 lx_process_mrelease(void *p_ctx)
 
         if(space == 0u)
         {
+            s_pidfd[oi].mreleased = 1u;
             return 0;               /* 从没占过帧 */
         }
         rc = arkrtos_paging_space_release(space);
@@ -38085,6 +38265,7 @@ static int32 lx_process_mrelease(void *p_ctx)
         }
     }
 #endif
+    s_pidfd[oi].mreleased = 1u;
     return 0;
 }
 
@@ -40882,10 +41063,8 @@ static int32 lx_fanotify_init(void *p_ctx)
     {
         return -LX_EINVAL;
     }
-    if((flags & (uint32)LX_FAN_REPORT_MNT) != 0u)
-    {
-        return -LX_ENOSYS;      /* 无 mount ns / attach-detach 事件源（边界） */
-    }
+    /* T88：REPORT_MNT 接受并记进 init_flags（WSL 6.18 实测单开成功）；
+     * 事件源仍不带挂载信息，文档写边界。 */
     for(oi = 0; oi < (int32)LX_FAN_MAX; oi++)
     {
         if(s_fan[oi].used == 0u)
@@ -47860,9 +48039,10 @@ static int32 lx_file_handle_ns(void *p_ctx)
  * 8 KB 边界（lx_pair_up）。4 KB 的段会独占一整对。
  *
  * 诚实边界（同时写进 docs/Linux二进制100%兼容-口径与路线图.md §3.2）：
- *   - shmat 只支持「内核挑地址」；shmaddr!=0、SHM_RDONLY、SHM_RND、
- *     SHM_REMAP、SHM_EXEC 一律 -EINVAL —— 本层还没验证「整对只读共享」与
- *     「就地重映射」，悄悄忽略旗标只会让程序以为拿到只读段其实可写；
+ *   - shmat 支持内核挑地址与指定地址（SHM_RND）；SHM_RDONLY 仍 -EINVAL
+ *     （同一裸内存窗口做不到只读共享）；SHM_EXEC 如实 -EACCES（非 root 需
+ *     CAP_SYS_ADMIN）；T88 起 SHM_REMAP 做子集实现：仅替换本任务自己的、
+ *     恰好连续铺满目标段的 shm 挂载，覆盖不齐 / 有别的东西 -EINVAL；
  *   - nattch 统计的是 shmat 次数，fork 继承来的映射不另记（Linux 里
  *     nattch 也不随 fork 增加）；子进程继承来的段映射仍是共享的（fork 的
  *     space_clone 保留 MAP_SHARED 标记，不触发写时复制）；
@@ -48164,6 +48344,7 @@ static int32 lx_shmat(void *p_ctx)
     unsigned long uaddr = ARKRTOS_SVC_ARG(p_ctx, 1u);
     uint32 flg          = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
     int32  qi           = lx_shm_lookup(id);
+    int32  me           = (int32)arkrtos_current_task_id;
     unsigned long base;
     unsigned long limit;
     unsigned long va;
@@ -48179,13 +48360,118 @@ static int32 lx_shmat(void *p_ctx)
     {
         return -LX_EIDRM;
     }
-    /* 只读共享 / 就地重映射 / 可执行共享这一版都没做：收下旗标会让程序以为
-     * 拿到「只读段」其实可写，比 -EINVAL 危险得多。SHM_RND 是纯地址对齐，
-     * 本层能如实做（见下）。 */
-    if((flg & ((uint32)LX_SHM_RDONLY | (uint32)LX_SHM_REMAP |
-               (uint32)LX_SHM_EXEC)) != 0u)
+    /* T88（WSL 6.18 实测）：
+     *   - SHM_RDONLY 本层仍做不到真只读（同一裸内存窗口无法只读共享）→ -EINVAL；
+     *   - SHM_EXEC 非 root 的答复是 -EACCES（需要 CAP_SYS_ADMIN）→ 如实 -EACCES；
+     *   - SHM_REMAP：本层子集实现 —— 目标地址必须完整由「本任务自己的 shm 挂载
+     *     记录」连续铺满（按 att.va 顺序首尾相接），校验通过后先逐段卸载旧挂载
+     *     （与 shmdt 同口径减 nattch / 处理 removed），再在新地址挂载；覆盖不齐
+     *     或有别的东西 → 如实 -EINVAL（不半状态）。
+     *   - SHM_RND 是纯地址对齐，本层能如实做（见下）。 */
+    if((flg & (uint32)LX_SHM_RDONLY) != 0u)
     {
         return -LX_EINVAL;
+    }
+    if((flg & (uint32)LX_SHM_EXEC) != 0u)
+    {
+        return -LX_EACCES;
+    }
+    base  = lx_heap_base();
+    limit = lx_heap_end();
+    len   = s_shm[qi].len;
+    space = arkrtos_port_paging_space();
+    if((flg & (uint32)LX_SHM_REMAP) != 0u)
+    {
+        unsigned long cur;
+        unsigned long need_end;
+        uint32 q;
+        uint32 aa;
+        int32  hit;
+
+        if(uaddr == 0ul)
+        {
+            return -LX_EINVAL;          /* REMAP 必须给目标地址 */
+        }
+        va = uaddr;
+        if((va & (LX_SHM_LBA - 1ul)) != 0ul)
+        {
+            return -LX_EINVAL;
+        }
+        if((va < base) || (va > limit) ||
+           ((unsigned long)len > (limit - va)))
+        {
+            return -LX_EINVAL;
+        }
+        /* 第一遍只校验：目标段必须由本任务自己的挂载首尾相接铺满。 */
+        cur = va;
+        need_end = va + (unsigned long)len;
+        while(cur < need_end)
+        {
+            hit = 0;
+            for(q = 0u; q < LX_SHM_MAX; q++)
+            {
+                if(s_shm[q].used == 0u)
+                {
+                    continue;
+                }
+                for(aa = 0u; aa < LX_SHM_ATT_MAX; aa++)
+                {
+                    lx_shm_att_t *at = &s_shm_att[q][aa];
+
+                    if((at->used == 0u) || (at->task != me) ||
+                       (at->space != space) || (at->va != cur))
+                    {
+                        continue;
+                    }
+                    if((at->len == 0ul) || (at->len > (need_end - cur)))
+                    {
+                        return -LX_EINVAL;  /* 对不齐：不切半条挂载 */
+                    }
+                    cur += at->len;
+                    hit = 1;
+                    break;
+                }
+                if(hit != 0)
+                {
+                    break;
+                }
+            }
+            if(hit == 0)
+            {
+                return -LX_EINVAL;
+            }
+        }
+        /* 第二遍才动：逐段卸载旧挂载（与 shmdt 同口径）。 */
+        for(q = 0u; q < LX_SHM_MAX; q++)
+        {
+            if(s_shm[q].used == 0u)
+            {
+                continue;
+            }
+            for(aa = 0u; aa < LX_SHM_ATT_MAX; aa++)
+            {
+                lx_shm_att_t *at = &s_shm_att[q][aa];
+
+                if((at->used == 0u) || (at->task != me) ||
+                   (at->space != space) || (at->va < va) ||
+                   (at->va >= need_end))
+                {
+                    continue;
+                }
+                (void)arkrtos_port_paging_unmap_foreign(at->space, at->va,
+                                                        at->len);
+                at->used = 0u;
+                if(s_shm[q].nattch != 0u)
+                {
+                    s_shm[q].nattch--;
+                }
+                s_shm[q].dtime = (uint32)arkrtos_kernel_get_time();
+                if((s_shm[q].removed != 0u) && (s_shm[q].nattch == 0u))
+                {
+                    lx_shm_wipe(q);
+                }
+            }
+        }
     }
     if(s_shm[qi].nattch >= (uint8)LX_SHM_ATT_MAX)
     {
@@ -48202,10 +48488,6 @@ static int32 lx_shmat(void *p_ctx)
     {
         return -LX_ENOMEM;
     }
-    base  = lx_heap_base();
-    limit = lx_heap_end();
-    len   = s_shm[qi].len;
-    space = arkrtos_port_paging_space();
     if(uaddr != 0ul)
     {
         if((flg & (uint32)LX_SHM_RND) != 0u)
@@ -49210,8 +49492,9 @@ static uint32 lx_sec_guard(void *p_svc_ctx, uint32 num)
         return 1u;
 
     case LX_SECCOMP_RET_USER_NOTIF:
-        /* 没有监听器：内核在这条路上放行。 */
-        return 0u;
+        /* T88：没有监听器（本内核没有 seccomp notify 对象）：Linux 回 -ENOSYS。 */
+        lx_ret(p_svc_ctx, -LX_ENOSYS);
+        return 1u;
 
     case LX_SECCOMP_RET_LOG:
         /* 没有 audit：只计数，不凭空断言「记了一条日志」。 */
@@ -50122,9 +50405,9 @@ static int32 lx_bpf_prog_test_run(unsigned long uattr, const uint8 *a, uint32 si
     {
         return -LX_EINVAL;
     }
-    if(rep > 1u)
+    if(rep > (uint32)LX_BPF_TEST_REP_MAX)
     {
-        return -LX_EINVAL;                  /* 不做重复计时 */
+        return -LX_EINVAL;                  /* T88：rep 上限（防无限循环） */
     }
     if(dsize != 0u)
     {
@@ -50133,10 +50416,20 @@ static int32 lx_bpf_prog_test_run(unsigned long uattr, const uint8 *a, uint32 si
             return -LX_EFAULT;
         }
     }
-    rc = lx_bpf_put_user32(uattr, 4u,
-                           lx_bpf_exec(s_bpf_prog[pi].insn,
-                                       (uint32)s_bpf_prog[pi].insn_cnt,
-                                       pkt, dsize));
+    {
+        /* T88：rep 次重复执行（0 与 Linux 同义按 1 次），retval 取最后一次。 */
+        uint32 runs = (rep == 0u) ? 1u : rep;
+        uint32 k;
+        uint32 ret = 0u;
+
+        for(k = 0u; k < runs; k++)
+        {
+            ret = lx_bpf_exec(s_bpf_prog[pi].insn,
+                              (uint32)s_bpf_prog[pi].insn_cnt,
+                              pkt, dsize);
+        }
+        rc = lx_bpf_put_user32(uattr, 4u, ret);
+    }
     if(rc != 0)
     {
         return rc;

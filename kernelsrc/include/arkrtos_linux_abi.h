@@ -115,8 +115,8 @@ uint32 arkrtos_linux_abi_fail(uint32 idx, uint32 *p_nr, int32 *p_ret, uint32 *p_
 #if (ARKRTOS_USE_LINUX_SIGIO == 1)
 /**
 * @brief 读「进程组主人被拒」计数（T40，仅 SIGIO 档）
-* @return F_SETOWN 负参数与 F_SETOWN_EX 的 F_OWNER_PGRP 被 -EINVAL 拒绝的
-*          累计次数；reset 清零
+* @return 进程组目标因不存在被 -ESRCH 拒绝的累计次数（T88 起进程组本身被接受，
+*          仅目标不存在才拒；保留该接口兼容旧读数）；reset 清零
 */
 uint32 arkrtos_linux_abi_sigio_pgrp_refused(void);
 #endif

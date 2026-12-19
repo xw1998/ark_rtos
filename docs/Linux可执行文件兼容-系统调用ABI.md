@@ -2364,8 +2364,9 @@ EOF」，等价上界 `0xFFFFFFFF`；`start + len` 加出溢出也按到 EOF 收
   档（Linux 也不保证「每个字节一次」）；
 * 实时信号排队（`sigqueue`）不做；`SA_SIGINFO` 的三参派发与 `si_band` / `si_fd`
   在 U-31 已做（§8.19），`SIGIO` 仍是普通信号 29；
-* 进程组（`F_SETOWN` 传负值）不做：Linux 允许把通知发给进程组，本层没有进程组模型，
-  负值一律 `-EINVAL` 并计数 `s_sigio_pgrp_refused`，**不假装登记上了**。
+* 进程组（`F_SETOWN` 传负值）**T88 起按 Linux 语义接受**：本层没有独立进程组模型，
+  同号任务活着即等价于该组存在（`owner_type=PGRP`，`F_GETOWN` 回负数）；目标不存在一律
+  `-ESRCH`，不假装登记上了。`F_SETOWN(0)` 清主人；不做跨任务真实 SIGIO 投递。
 
 **为什么是「扫描 fd 表」而不是「注册表」。** 通知的判据是「这个管道读端现在有没有
 `O_ASYNC` 和主人」，真源就是 fd 槽本身。另建一张注册表就必须在 `close` / `dup` /

@@ -2619,8 +2619,11 @@ fd becomes readable (including EOF after every writer closed)** and nothing else
   as Linux `SIGIO` (Linux does not promise one per byte either);
 * no real-time signal queueing (`sigqueue`); `SA_SIGINFO` three-argument dispatch and
   `si_band` / `si_fd` now exist (U-31, section 8.19), and `SIGIO` is still plain signal 29;
-* no process groups: `F_SETOWN` with a negative value is `-EINVAL` and bumps
-  `s_sigio_pgrp_refused` - **it is never recorded as if it had worked**.
+* process groups are accepted since T88 (Linux semantics): there is no separate group
+  model here, a live task with that id counts as the group existing (`owner_type=PGRP`,
+  `F_GETOWN` returns a negative value); a missing target is `-ESRCH` and **nothing is
+  recorded as if it had worked**. `F_SETOWN(0)` clears the owner; no real cross-task
+  SIGIO delivery.")
 
 **Why scan the fd table instead of keeping a registry.** The truth is the fd slot itself: does
 this pipe read end carry `O_ASYNC` and an owner? A registry would need synchronisation in

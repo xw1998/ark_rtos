@@ -2309,6 +2309,17 @@ static void fresh(t_ctx *c)
     ctx_init(c);
 }
 
+#if (ARKRTOS_USE_LINUX_SIGIO == 1)
+/* T88：owner 存在性口径 —— 宿主档任务表默认全 INVALID，需要某号存在时显式标 READY。reset 不清任务表。 */
+static void t88_mark(uint32 id)
+{
+    if((id >= 1u) && (id <= (uint32)ARKRTOS_TASK_MAX_NUM))
+    {
+        arkrtos_task_table[id - 1u].status = ARKRTOS_TASK_READY;
+    }
+}
+#endif
+
 /* 显式前置声明：-Wmissing-prototypes 要求全局函数定义前有原型。 */
 uint32 arkrtos_log_ring_capacity(void);
 uint32 arkrtos_log_ring_used(void);
@@ -10627,32 +10638,54 @@ static void t_async_io(t_ctx *c)
 
     (void)call(c, T_NR_FCNTL, (unsigned long)rd, (unsigned long)T_F_SETOWN,
                0UL, 0UL);
-    ck_ret(c, 0, "F_SETOWN(fd, 0) 认定自己");
+    ck_ret(c, 0, "T88 F_SETOWN(fd, 0) 清主人");
+    (void)call(c, T_NR_FCNTL, (unsigned long)rd, (unsigned long)T_F_GETOWN,
+               0UL, 0UL);
+    ck_ret(c, 0, "T88 F_SETOWN(0) 后 F_GETOWN 回 0");
+    (void)call(c, T_NR_FCNTL, (unsigned long)rd, (unsigned long)T_F_SETOWN,
+               (unsigned long)arkrtos_current_task_id, 0UL);
+    ck_ret(c, 0, "F_SETOWN 到调用者自己");
     (void)call(c, T_NR_FCNTL, (unsigned long)rd, (unsigned long)T_F_GETOWN,
                0UL, 0UL);
     ck_ret(c, (int32)arkrtos_current_task_id, "F_GETOWN 读回自己");
 
     (void)call(c, T_NR_FCNTL, (unsigned long)rd, (unsigned long)T_F_SETOWN,
                (unsigned long)(int32)-7, 0UL);
-    ck_ret(c, -T_EINVAL, "F_SETOWN 进程组回 -EINVAL");
+    ck_ret(c, 0, "T88 F_SETOWN(-7) 进程组（自己活着）回 0");
     (void)call(c, T_NR_FCNTL, (unsigned long)rd, (unsigned long)T_F_GETOWN,
                0UL, 0UL);
-    ck_ret(c, (int32)arkrtos_current_task_id, "进程组被拒后主人不变");
+    ck_ret(c, -7, "T88 进程组被拒后 F_GETOWN 读回 -7");
+    (void)call(c, T_NR_FCNTL, (unsigned long)rd, (unsigned long)T_F_SETOWN,
+               (unsigned long)(int32)-999999, 0UL);
+    ck_ret(c, -T_ESRCH, "T88 不存在的进程组 -ESRCH");
+    (void)call(c, T_NR_FCNTL, (unsigned long)rd, (unsigned long)T_F_GETOWN,
+               0UL, 0UL);
+    ck_ret(c, -7, "T88 进程组被拒后主人不变");
+    (void)call(c, T_NR_FCNTL, (unsigned long)rd, (unsigned long)T_F_SETOWN,
+               (unsigned long)arkrtos_current_task_id, 0UL);
+    ck_ret(c, 0, "T88 回到调用者自己");
 
     /* 主人设成别的任务号：写进管道也不给自己铺帧（跨任务投递走 pending）。 */
+    t88_mark(9u);
     (void)call(c, T_NR_FCNTL, (unsigned long)rd, (unsigned long)T_F_SETOWN,
-               99UL, 0UL);
-    ck_ret(c, 0, "F_SETOWN 到 99");
+               9UL, 0UL);
+    ck_ret(c, 0, "F_SETOWN 到 9");
     (void)call(c, T_NR_FCNTL, (unsigned long)rd, (unsigned long)T_F_GETOWN,
                0UL, 0UL);
-    ck_ret(c, 99, "F_GETOWN 读回 99");
+    ck_ret(c, 9, "F_GETOWN 读回 9");
+    (void)call(c, T_NR_FCNTL, (unsigned long)rd, (unsigned long)T_F_SETOWN,
+               10UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T88 F_SETOWN 到不存在的 10 -> -ESRCH");
+    (void)call(c, T_NR_FCNTL, (unsigned long)rd, (unsigned long)T_F_GETOWN,
+               0UL, 0UL);
+    ck_ret(c, 9, "T88 被拒后 F_GETOWN 仍 9");
     u_put_str(T_STR_OFF, "z");
     (void)call(c, T_NR_WRITE, (unsigned long)wr, u_ptr(T_STR_OFF), 1UL, 0UL);
     ck_ret(c, 1, "主人不是自己时写成功");
     ck_u(c->reg[T_UREG_ERA], 0u, "主人不是自己时不铺信号帧");
 
     (void)call(c, T_NR_FCNTL, (unsigned long)rd, (unsigned long)T_F_SETOWN,
-               0UL, 0UL);
+               (unsigned long)arkrtos_current_task_id, 0UL);
     ck_ret(c, 0, "F_SETOWN 回到自己");
     (void)call(c, T_NR_FCNTL, (unsigned long)rd, (unsigned long)T_F_SETFL,
                (unsigned long)(T_O_NONBLOCK | T_O_ASYNC), 0UL);
@@ -10687,12 +10720,13 @@ static void t_async_io(t_ctx *c)
     ck(((uint32)c->ret & T_O_ASYNC) != 0u, "dup 副本也看到 O_ASYNC 被开回");
 
     /* 主人登记同样共享（F_SETOWN 改的是 file description，不是那一个 fd） */
-    (void)call(c, T_NR_FCNTL, 7UL, (unsigned long)T_F_SETOWN, 99UL, 0UL);
+    t88_mark(9u);
+    (void)call(c, T_NR_FCNTL, 7UL, (unsigned long)T_F_SETOWN, 9UL, 0UL);
     (void)call(c, T_NR_FCNTL, (unsigned long)rd, (unsigned long)T_F_GETOWN,
                0UL, 0UL);
-    ck_ret(c, 99, "原 fd 读回副本上登记的主人");
+    ck_ret(c, 9, "原 fd 读回副本上登记的主人");
     (void)call(c, T_NR_FCNTL, (unsigned long)rd, (unsigned long)T_F_SETOWN,
-               0UL, 0UL);
+               (unsigned long)arkrtos_current_task_id, 0UL);
     (void)call(c, T_NR_FCNTL, 7UL, (unsigned long)T_F_GETOWN, 0UL, 0UL);
     ck_ret(c, (int32)arkrtos_current_task_id, "副本读回原 fd 上登记的主人");
 
@@ -10705,7 +10739,7 @@ static void t_async_io(t_ctx *c)
     rd = (int32)fds[0];
     wr = (int32)fds[1];
     (void)call(c, T_NR_FCNTL, (unsigned long)rd, (unsigned long)T_F_SETOWN,
-               0UL, 0UL);
+               (unsigned long)arkrtos_current_task_id, 0UL);
     (void)call(c, T_NR_FCNTL, (unsigned long)rd, (unsigned long)T_F_SETFL,
                (unsigned long)(T_O_NONBLOCK | T_O_ASYNC), 0UL);
     ck(sig_install_act(c, 29u, T_HANDLER, T_RESTORER, 0UL) == 0,
@@ -10727,7 +10761,7 @@ static void t_async_io(t_ctx *c)
     rd = (int32)fds[0];
     wr = (int32)fds[1];
     (void)call(c, T_NR_FCNTL, (unsigned long)rd, (unsigned long)T_F_SETOWN,
-               0UL, 0UL);
+               (unsigned long)arkrtos_current_task_id, 0UL);
     (void)call(c, T_NR_FCNTL, (unsigned long)rd, (unsigned long)T_F_SETFL,
                (unsigned long)(T_O_NONBLOCK | T_O_ASYNC), 0UL);
     (void)call(c, T_NR_FCNTL, (unsigned long)rd, (unsigned long)T_F_SETFL,
@@ -10768,7 +10802,7 @@ static void t_async_io(t_ctx *c)
     rd = (int32)fds[0];
     wr = (int32)fds[1];
     (void)call(c, T_NR_FCNTL, (unsigned long)rd, (unsigned long)T_F_SETOWN,
-               0UL, 0UL);
+               (unsigned long)arkrtos_current_task_id, 0UL);
     (void)call(c, T_NR_FCNTL, (unsigned long)rd, (unsigned long)T_F_SETFL,
                (unsigned long)(T_O_NONBLOCK | T_O_ASYNC), 0UL);
     ck(sig_install_act(c, 29u, T_HANDLER, T_RESTORER, 0UL) == 0,
@@ -10786,7 +10820,7 @@ static void t_async_io(t_ctx *c)
     rd = (int32)fds[0];
     wr = (int32)fds[1];
     (void)call(c, T_NR_FCNTL, (unsigned long)rd, (unsigned long)T_F_SETOWN,
-               0UL, 0UL);
+               (unsigned long)arkrtos_current_task_id, 0UL);
     (void)call(c, T_NR_FCNTL, (unsigned long)rd, (unsigned long)T_F_SETFL,
                (unsigned long)(T_O_NONBLOCK | T_O_ASYNC), 0UL);
     u_put_str(T_STR_OFF, "e");
@@ -10884,7 +10918,8 @@ static void t_t40(t_ctx *c)
     (void)fcntl_call(c, (unsigned long)rd, T_F_GETOWN_EX,
                      u_ptr(T_DATA_OFF + 0x100u));
     ck_ret(c, 0, "T40 判据4: GETOWN_EX {TID,0} 回 0");
-    ck_u(u_get32(T_DATA_OFF + 0x100u), 0u, "T40 判据4: pid=0 清成 type=0");
+    ck_u(u_get32(T_DATA_OFF + 0x100u), T_F_OWNER_TID,
+         "T88 T40 判据4: {TID,0} 保留 type=TID");
     ck_u(u_get32(T_DATA_OFF + 0x104u), 0u, "T40 判据4: pid=0 清成 pid=0");
     (void)fcntl_call(c, (unsigned long)rd, T_F_GETOWN, 0UL);
     ck_ret(c, 0, "T40 判据4: F_GETOWN 同步回 0");
@@ -10899,38 +10934,45 @@ static void t_t40(t_ctx *c)
     (void)fcntl_call(c, (unsigned long)rd, T_F_GETOWN_EX,
                      u_ptr(T_DATA_OFF + 0x100u));
     ck_ret(c, 0, "T40 判据4: GETOWN_EX {PID,0} 回 0");
-    ck_u(u_get32(T_DATA_OFF + 0x100u), 0u, "T40 判据4: {PID,0} 清成 type=0");
+    ck_u(u_get32(T_DATA_OFF + 0x100u), T_F_OWNER_PID,
+         "T88 T40 判据4: {PID,0} 保留 type=PID");
     ck_u(u_get32(T_DATA_OFF + 0x104u), 0u, "T40 判据4: {PID,0} 清成 pid=0");
 
+    t88_mark(9u);
     u_put32(T_DATA_OFF + 0x100u, T_F_OWNER_TID);
+    u_put32(T_DATA_OFF + 0x104u, 9u);
+    (void)fcntl_call(c, (unsigned long)rd, T_F_SETOWN_EX,
+                     u_ptr(T_DATA_OFF + 0x100u));
+    ck_ret(c, 0, "T88 T40 判据4: SETOWN_EX {TID,9} 回 0");
+    u_put32(T_DATA_OFF + 0x100u, 0xA5A5A5A5u);
+    u_put32(T_DATA_OFF + 0x104u, 0x5A5A5A5Au);
+    (void)fcntl_call(c, (unsigned long)rd, T_F_GETOWN_EX,
+                     u_ptr(T_DATA_OFF + 0x100u));
+    ck_ret(c, 0, "T88 T40 判据4: GETOWN_EX {TID,9} 回 0");
+    ck_u(u_get32(T_DATA_OFF + 0x100u), T_F_OWNER_TID, "T40 判据4: 读回 type=TID");
+    ck_u(u_get32(T_DATA_OFF + 0x104u), 9u, "T88 T40 判据4: 读回 pid=9");
+    (void)fcntl_call(c, (unsigned long)rd, T_F_GETOWN, 0UL);
+    ck_ret(c, 9, "T88 T40 判据4: F_GETOWN 同步回 9");
     u_put32(T_DATA_OFF + 0x104u, 99u);
     (void)fcntl_call(c, (unsigned long)rd, T_F_SETOWN_EX,
                      u_ptr(T_DATA_OFF + 0x100u));
-    ck_ret(c, 0, "T40 判据4: SETOWN_EX {TID,99} 回 0");
-    u_put32(T_DATA_OFF + 0x100u, 0xA5A5A5A5u);
-    u_put32(T_DATA_OFF + 0x104u, 0x5A5A5A5Au);
-    (void)fcntl_call(c, (unsigned long)rd, T_F_GETOWN_EX,
-                     u_ptr(T_DATA_OFF + 0x100u));
-    ck_ret(c, 0, "T40 判据4: GETOWN_EX {TID,99} 回 0");
-    ck_u(u_get32(T_DATA_OFF + 0x100u), T_F_OWNER_TID, "T40 判据4: 读回 type=TID");
-    ck_u(u_get32(T_DATA_OFF + 0x104u), 99u, "T40 判据4: 读回 pid=99");
-    (void)fcntl_call(c, (unsigned long)rd, T_F_GETOWN, 0UL);
-    ck_ret(c, 99, "T40 判据4: F_GETOWN 同步回 99");
+    ck_ret(c, -T_ESRCH, "T88 T40 判据4: SETOWN_EX {TID,99} 不存在 -ESRCH");
 
+    t88_mark(12u);
     u_put32(T_DATA_OFF + 0x100u, T_F_OWNER_PID);
-    u_put32(T_DATA_OFF + 0x104u, 42u);
+    u_put32(T_DATA_OFF + 0x104u, 12u);
     (void)fcntl_call(c, (unsigned long)rd, T_F_SETOWN_EX,
                      u_ptr(T_DATA_OFF + 0x100u));
-    ck_ret(c, 0, "T40 判据4: SETOWN_EX {PID,42} 回 0");
+    ck_ret(c, 0, "T88 T40 判据4: SETOWN_EX {PID,12} 回 0");
     u_put32(T_DATA_OFF + 0x100u, 0xA5A5A5A5u);
     u_put32(T_DATA_OFF + 0x104u, 0x5A5A5A5Au);
     (void)fcntl_call(c, (unsigned long)rd, T_F_GETOWN_EX,
                      u_ptr(T_DATA_OFF + 0x100u));
-    ck_ret(c, 0, "T40 判据4: GETOWN_EX {PID,42} 回 0");
+    ck_ret(c, 0, "T88 T40 判据4: GETOWN_EX {PID,12} 回 0");
     ck_u(u_get32(T_DATA_OFF + 0x100u), T_F_OWNER_PID, "T40 判据4: 读回 type=PID");
-    ck_u(u_get32(T_DATA_OFF + 0x104u), 42u, "T40 判据4: 读回 pid=42");
+    ck_u(u_get32(T_DATA_OFF + 0x104u), 12u, "T88 T40 判据4: 读回 pid=12");
     (void)fcntl_call(c, (unsigned long)rd, T_F_GETOWN, 0UL);
-    ck_ret(c, 42, "T40 判据4: F_GETOWN 同步回 42");
+    ck_ret(c, 12, "T88 T40 判据4: F_GETOWN 同步回 12");
 
     u_put32(T_DATA_OFF + 0x100u, T_F_OWNER_PID);
     u_put32(T_DATA_OFF + 0x104u, 0u);
@@ -10942,51 +10984,72 @@ static void t_t40(t_ctx *c)
     (void)fcntl_call(c, (unsigned long)rd, T_F_GETOWN_EX,
                      u_ptr(T_DATA_OFF + 0x100u));
     ck_ret(c, 0, "T40 判据4: 清后 GETOWN_EX 回 0");
-    ck_u(u_get32(T_DATA_OFF + 0x100u), 0u, "T40 判据4: 清后 type=0");
+    ck_u(u_get32(T_DATA_OFF + 0x100u), T_F_OWNER_PID,
+         "T88 T40 判据4: 清后 type 保留 PID");
     ck_u(u_get32(T_DATA_OFF + 0x104u), 0u, "T40 判据4: 清后 pid=0");
 
     /* ---------- 3. 旧命令 F_SETOWN 补类型（判据 5） ---------- */
     (void)fcntl_call(c, (unsigned long)rd, T_F_SETOWN, 0UL);
-    ck_ret(c, 0, "T40 判据5: F_SETOWN(fd,0) 回 0");
+    ck_ret(c, 0, "T88 T40 判据5: F_SETOWN(fd,0) 清主人回 0");
     u_put32(T_DATA_OFF + 0x100u, 0xA5A5A5A5u);
     u_put32(T_DATA_OFF + 0x104u, 0x5A5A5A5Au);
     (void)fcntl_call(c, (unsigned long)rd, T_F_GETOWN_EX,
                      u_ptr(T_DATA_OFF + 0x100u));
-    ck_ret(c, 0, "T40 判据5: F_SETOWN(0) 后 GETOWN_EX");
+    ck_ret(c, 0, "T88 T40 判据5: F_SETOWN(0) 后 GETOWN_EX");
     ck_u(u_get32(T_DATA_OFF + 0x100u), T_F_OWNER_PID,
-         "T40 判据5: 旧命令补记 type=F_OWNER_PID");
-    ck_u(u_get32(T_DATA_OFF + 0x104u), self,
-         "T40 判据5: F_SETOWN(0) 后 pid=自己");
+         "T88 T40 判据5: F_SETOWN(0) 补记 type=F_OWNER_PID");
+    ck_u(u_get32(T_DATA_OFF + 0x104u), 0u,
+         "T88 T40 判据5: F_SETOWN(0) 后 pid=0");
 
+    (void)fcntl_call(c, (unsigned long)rd, T_F_SETOWN, (unsigned long)self);
+    ck_ret(c, 0, "T88 T40 判据5: F_SETOWN(fd,self) 回 0");
+    u_put32(T_DATA_OFF + 0x100u, 0xA5A5A5A5u);
+    u_put32(T_DATA_OFF + 0x104u, 0x5A5A5A5Au);
+    (void)fcntl_call(c, (unsigned long)rd, T_F_GETOWN_EX,
+                     u_ptr(T_DATA_OFF + 0x100u));
+    ck_ret(c, 0, "T88 T40 判据5: F_SETOWN(self) 后 GETOWN_EX");
+    ck_u(u_get32(T_DATA_OFF + 0x100u), T_F_OWNER_PID,
+         "T88 T40 判据5: F_SETOWN(self) type=PID");
+    ck_u(u_get32(T_DATA_OFF + 0x104u), self, "T88 T40 判据5: F_SETOWN(self) pid=self");
+
+    t88_mark(9u);
+    (void)fcntl_call(c, (unsigned long)rd, T_F_SETOWN, 9UL);
+    ck_ret(c, 0, "T88 T40 判据5: F_SETOWN(fd,9) 回 0");
+    u_put32(T_DATA_OFF + 0x100u, 0xA5A5A5A5u);
+    u_put32(T_DATA_OFF + 0x104u, 0x5A5A5A5Au);
+    (void)fcntl_call(c, (unsigned long)rd, T_F_GETOWN_EX,
+                     u_ptr(T_DATA_OFF + 0x100u));
+    ck_ret(c, 0, "T88 T40 判据5: F_SETOWN(9) 后 GETOWN_EX");
+    ck_u(u_get32(T_DATA_OFF + 0x100u), T_F_OWNER_PID,
+         "T88 T40 判据5: F_SETOWN(9) type=PID");
+    ck_u(u_get32(T_DATA_OFF + 0x104u), 9u, "T88 T40 判据5: F_SETOWN(9) pid=9");
     (void)fcntl_call(c, (unsigned long)rd, T_F_SETOWN, 99UL);
-    ck_ret(c, 0, "T40 判据5: F_SETOWN(fd,99) 回 0");
-    u_put32(T_DATA_OFF + 0x100u, 0xA5A5A5A5u);
-    u_put32(T_DATA_OFF + 0x104u, 0x5A5A5A5Au);
-    (void)fcntl_call(c, (unsigned long)rd, T_F_GETOWN_EX,
-                     u_ptr(T_DATA_OFF + 0x100u));
-    ck_ret(c, 0, "T40 判据5: F_SETOWN(99) 后 GETOWN_EX");
-    ck_u(u_get32(T_DATA_OFF + 0x100u), T_F_OWNER_PID,
-         "T40 判据5: F_SETOWN(99) type=PID");
-    ck_u(u_get32(T_DATA_OFF + 0x104u), 99u, "T40 判据5: F_SETOWN(99) pid=99");
+    ck_ret(c, -T_ESRCH, "T88 T40 判据5: F_SETOWN(99) -> -ESRCH");
 
+    t88_mark(18u);
     u_put32(T_DATA_OFF + 0x100u, T_F_OWNER_TID);
-    u_put32(T_DATA_OFF + 0x104u, 88u);
+    u_put32(T_DATA_OFF + 0x104u, 18u);
     (void)fcntl_call(c, (unsigned long)rd, T_F_SETOWN_EX,
                      u_ptr(T_DATA_OFF + 0x100u));
-    ck_ret(c, 0, "T40 判据5: 先记 {TID,88}");
+    ck_ret(c, 0, "T88 T40 判据5: 先记 {TID,18}");
     (void)fcntl_call(c, (unsigned long)rd, T_F_SETOWN,
-                     (unsigned long)(int32)-7);
-    ck_ret(c, -T_EINVAL, "T40 判据5: F_SETOWN(-7) 仍 -EINVAL");
+                     (unsigned long)(int32)-999999);
+    ck_ret(c, -T_ESRCH, "T88 T40 判据5: F_SETOWN(-999999) 不存在进程组 -ESRCH");
     u_put32(T_DATA_OFF + 0x100u, 0xA5A5A5A5u);
     u_put32(T_DATA_OFF + 0x104u, 0x5A5A5A5Au);
     (void)fcntl_call(c, (unsigned long)rd, T_F_GETOWN_EX,
                      u_ptr(T_DATA_OFF + 0x100u));
-    ck_ret(c, 0, "T40 判据5: 被拒后 GETOWN_EX");
+    ck_ret(c, 0, "T88 T40 判据5: 被拒后 GETOWN_EX");
     ck_u(u_get32(T_DATA_OFF + 0x100u), T_F_OWNER_TID,
-         "T40 判据5: 被拒后 type 不变");
-    ck_u(u_get32(T_DATA_OFF + 0x104u), 88u, "T40 判据5: 被拒后 pid 不变");
+         "T88 T40 判据5: 被拒后 type 不变");
+    ck_u(u_get32(T_DATA_OFF + 0x104u), 18u, "T88 T40 判据5: 被拒后 pid 不变");
     (void)fcntl_call(c, (unsigned long)rd, T_F_GETOWN, 0UL);
-    ck_ret(c, 88, "T40 判据5: 被拒后 F_GETOWN 仍 88");
+    ck_ret(c, 18, "T88 T40 判据5: 被拒后 F_GETOWN 仍 18");
+    (void)fcntl_call(c, (unsigned long)rd, T_F_SETOWN,
+                     (unsigned long)(int32)-7);
+    ck_ret(c, 0, "T88 T40 判据5: F_SETOWN(-7) 进程组回 0");
+    (void)fcntl_call(c, (unsigned long)rd, T_F_GETOWN, 0UL);
+    ck_ret(c, -7, "T88 T40 判据5: F_SETOWN(-7) 后 F_GETOWN 回 -7");
 
     /* ---------- 4. F_SETSIG / F_GETSIG 闭环（判据 6） ---------- */
     (void)fcntl_call(c, (unsigned long)rd, T_F_SETSIG, 0UL);
@@ -11021,11 +11084,12 @@ static void t_t40(t_ctx *c)
     ck_ret(c, 31, "T40 判据2: 64 被拒后读数不变");
 
     /* ---------- 5. 错误路径不丢状态 + PGRP 计数（判据 2/11） ---------- */
+    t88_mark(18u);
     u_put32(T_DATA_OFF + 0x100u, T_F_OWNER_TID);
-    u_put32(T_DATA_OFF + 0x104u, 88u);
+    u_put32(T_DATA_OFF + 0x104u, 18u);
     (void)fcntl_call(c, (unsigned long)rd, T_F_SETOWN_EX,
                      u_ptr(T_DATA_OFF + 0x100u));
-    ck_ret(c, 0, "T40 判据11: 基线 {TID,88}");
+    ck_ret(c, 0, "T88 T40 判据11: 基线 {TID,18}");
     (void)fcntl_call(c, (unsigned long)rd, T_F_SETSIG, 10UL);
     ck_ret(c, 0, "T40 判据11: 基线 sig=10");
 
@@ -11042,18 +11106,22 @@ static void t_t40(t_ctx *c)
     ck_ret(c, -T_EINVAL, "T40 判据2: type=0xFFFFFFFF -> -EINVAL");
 
     u_put32(T_DATA_OFF + 0x100u, T_F_OWNER_PGRP);
-    u_put32(T_DATA_OFF + 0x104u, 88u);
+    u_put32(T_DATA_OFF + 0x104u, 999999u);
     (void)fcntl_call(c, (unsigned long)rd, T_F_SETOWN_EX,
                      u_ptr(T_DATA_OFF + 0x100u));
-    ck_ret(c, -T_EINVAL, "T40 判据2: F_OWNER_PGRP -> -EINVAL");
-    ck_u(arkrtos_linux_abi_sigio_pgrp_refused() - cnt0, 1u,
-         "T40 判据2: PGRP 被拒计入 s_sigio_pgrp_refused");
+    ck_ret(c, -T_ESRCH, "T88 T40 判据2: 不存在的 F_OWNER_PGRP -> -ESRCH");
+    u_put32(T_DATA_OFF + 0x104u, 0xFFFFFFFFu);
+    (void)fcntl_call(c, (unsigned long)rd, T_F_SETOWN_EX,
+                     u_ptr(T_DATA_OFF + 0x100u));
+    ck_ret(c, -T_ESRCH, "T88 T40 判据2: F_OWNER_PGRP pid=-1 -> -ESRCH");
+    ck_u(arkrtos_linux_abi_sigio_pgrp_refused() - cnt0, 0u,
+         "T88 T40 PGRP 不再计入拒绝计数");
 
     u_put32(T_DATA_OFF + 0x100u, T_F_OWNER_PID);
     u_put32(T_DATA_OFF + 0x104u, 0xFFFFFFFFu);
     (void)fcntl_call(c, (unsigned long)rd, T_F_SETOWN_EX,
                      u_ptr(T_DATA_OFF + 0x100u));
-    ck_ret(c, -T_EINVAL, "T40 判据2: pid=-1 -> -EINVAL");
+    ck_ret(c, -T_ESRCH, "T88 T40 判据2: pid=-1 -> -ESRCH");
 
     (void)fcntl_call(c, (unsigned long)rd, T_F_SETOWN_EX, 0x100UL);
     ck_ret(c, -T_EFAULT, "T40 判据11: 坏指针被拒");
@@ -11065,9 +11133,28 @@ static void t_t40(t_ctx *c)
     ck_ret(c, 0, "T40 判据11: 逐条坏输入后 GETOWN_EX");
     ck_u(u_get32(T_DATA_OFF + 0x100u), T_F_OWNER_TID,
          "T40 判据11: type 保持 TID");
-    ck_u(u_get32(T_DATA_OFF + 0x104u), 88u, "T40 判据11: pid 保持 88");
+    ck_u(u_get32(T_DATA_OFF + 0x104u), 18u, "T88 T40 判据11: pid 保持 18");
     (void)fcntl_call(c, (unsigned long)rd, T_F_GETSIG, 0UL);
     ck_ret(c, 10, "T40 判据11: sig 保持 10");
+
+    /* T88：PGRP 正测（存在任务号 18 当组长） */
+    u_put32(T_DATA_OFF + 0x100u, T_F_OWNER_PGRP);
+    u_put32(T_DATA_OFF + 0x104u, 18u);
+    (void)fcntl_call(c, (unsigned long)rd, T_F_SETOWN_EX,
+                     u_ptr(T_DATA_OFF + 0x100u));
+    ck_ret(c, 0, "T88 T40 判据11: F_OWNER_PGRP 18 -> 0");
+    u_put32(T_DATA_OFF + 0x100u, 0xA5A5A5A5u);
+    u_put32(T_DATA_OFF + 0x104u, 0x5A5A5A5Au);
+    (void)fcntl_call(c, (unsigned long)rd, T_F_GETOWN_EX,
+                     u_ptr(T_DATA_OFF + 0x100u));
+    ck_ret(c, 0, "T88 T40 判据11: PGRP 后 GETOWN_EX");
+    ck_u(u_get32(T_DATA_OFF + 0x100u), T_F_OWNER_PGRP,
+         "88 T40 判据11: type=PGRP");
+    ck_u(u_get32(T_DATA_OFF + 0x104u), 18u, "88 T40 判据11: pid=18");
+    (void)fcntl_call(c, (unsigned long)rd, T_F_GETOWN, 0UL);
+    ck_ret(c, -18, "88 T40 判据11: F_GETOWN 回 -18");
+    ck_u(arkrtos_linux_abi_sigio_pgrp_refused() - cnt0, 0u,
+         "88 T40 判据11: PGRP 正测不计拒绝数");
 
     /* ---------- 6. dup 共享 OFD 两格（判据 7） ---------- */
     fresh(c);
@@ -11078,10 +11165,11 @@ static void t_t40(t_ctx *c)
     rd = (int32)fds[0];
     (void)call(c, T_NR_DUP, (unsigned long)rd, 0UL, 0UL, 0UL);
     ck_ret(c, 5, "T40 判据7: dup 读端拿到 5");
+    t88_mark(17u);
     u_put32(T_DATA_OFF + 0x100u, T_F_OWNER_TID);
-    u_put32(T_DATA_OFF + 0x104u, 77u);
+    u_put32(T_DATA_OFF + 0x104u, 17u);
     (void)fcntl_call(c, 5UL, T_F_SETOWN_EX, u_ptr(T_DATA_OFF + 0x100u));
-    ck_ret(c, 0, "T40 判据7: dup 副本 SETOWN_EX {TID,77}");
+    ck_ret(c, 0, "88 T40 判据7: dup 副本 SETOWN_EX {TID,17}");
     u_put32(T_DATA_OFF + 0x100u, 0xA5A5A5A5u);
     u_put32(T_DATA_OFF + 0x104u, 0x5A5A5A5Au);
     (void)fcntl_call(c, (unsigned long)rd, T_F_GETOWN_EX,
@@ -11089,9 +11177,9 @@ static void t_t40(t_ctx *c)
     ck_ret(c, 0, "T40 判据7: 原 fd GETOWN_EX");
     ck_u(u_get32(T_DATA_OFF + 0x100u), T_F_OWNER_TID,
          "T40 判据7: 原 fd 读到共享 type");
-    ck_u(u_get32(T_DATA_OFF + 0x104u), 77u, "T40 判据7: 原 fd 读到共享 pid");
+    ck_u(u_get32(T_DATA_OFF + 0x104u), 17u, "88 T40 判据7: 原 fd 读到共享 pid");
     (void)fcntl_call(c, (unsigned long)rd, T_F_GETOWN, 0UL);
-    ck_ret(c, 77, "T40 判据7: 原 fd F_GETOWN 读到共享主人");
+    ck_ret(c, 17, "88 T40 判据7: 原 fd F_GETOWN 读到共享主人");
     (void)fcntl_call(c, 5UL, T_F_SETSIG, 10UL);
     ck_ret(c, 0, "T40 判据7: dup 副本 SETSIG(10)");
     (void)fcntl_call(c, (unsigned long)rd, T_F_GETSIG, 0UL);
@@ -11158,8 +11246,8 @@ static void t_t40(t_ctx *c)
     u_get(T_DATA_OFF, fds, 8u);
     rd = (int32)fds[0];
     wr = (int32)fds[1];
-    (void)fcntl_call(c, (unsigned long)rd, T_F_SETOWN, 0UL);
-    ck_ret(c, 0, "T40 判据8 默认: F_SETOWN(0)");
+    (void)fcntl_call(c, (unsigned long)rd, T_F_SETOWN, (unsigned long)self);
+    ck_ret(c, 0, "T88 T40 判据8 默认: F_SETOWN(self)");
     (void)fcntl_call(c, (unsigned long)rd, T_F_SETFL,
                      (unsigned long)(T_O_NONBLOCK | T_O_ASYNC));
     ck_ret(c, 0, "T40 判据8 默认: 打开 O_ASYNC");
@@ -11219,20 +11307,23 @@ static void t_t40(t_ctx *c)
                (unsigned long)T_O_NONBLOCK, 0UL, 0UL);
     u_get(T_DATA_OFF, fds, 8u);
     rd = (int32)fds[0];
+    t88_mark(12u);
     u_put32(T_DATA_OFF + 0x100u, T_F_OWNER_PID);
-    u_put32(T_DATA_OFF + 0x104u, 42u);
+    u_put32(T_DATA_OFF + 0x104u, 12u);
     (void)fcntl_call(c, (unsigned long)rd, T_F_SETOWN_EX,
                      u_ptr(T_DATA_OFF + 0x100u));
-    ck_ret(c, 0, "T40 判据12: 基线 SETOWN_EX {PID,42}");
+    ck_ret(c, 0, "88 T40 判据12: 基线 SETOWN_EX {PID,12}");
     (void)fcntl_call(c, (unsigned long)rd, T_F_SETSIG, 10UL);
     ck_ret(c, 0, "T40 判据12: 基线 SETSIG(10)");
     u_put32(T_DATA_OFF + 0x100u, T_F_OWNER_PGRP);
-    u_put32(T_DATA_OFF + 0x104u, 42u);
+    u_put32(T_DATA_OFF + 0x104u, 12u);
     (void)fcntl_call(c, (unsigned long)rd, T_F_SETOWN_EX,
                      u_ptr(T_DATA_OFF + 0x100u));
-    ck_ret(c, -T_EINVAL, "T40 判据12: PGRP 累计计数");
-    ck(arkrtos_linux_abi_sigio_pgrp_refused() >= 1u,
-       "T40 判据12: 计数非零");
+    ck_ret(c, 0, "88 T40 判据12: PGRP 12 成功");
+    (void)fcntl_call(c, (unsigned long)rd, T_F_GETOWN, 0UL);
+    ck_ret(c, -12, "88 T40 判据12: GETOWN 回 -12");
+    ck_u(arkrtos_linux_abi_sigio_pgrp_refused(), 0u,
+         "88 T40 判据12: PGRP 不计拒绝数");
 
     arkrtos_linux_abi_reset();
     ck_u(arkrtos_linux_abi_sigio_pgrp_refused(), 0u,
@@ -11379,7 +11470,7 @@ static void t_siginfo(t_ctx *c)
     ck(sig_install_flags(c, 29u, T_HANDLER, T_RESTORER, 0UL,
                          T_SA_SIGINFO) == 0, "SA_SIGINFO 安装 SIGIO");
     (void)call(c, T_NR_FCNTL, (unsigned long)rd, (unsigned long)T_F_SETOWN,
-               0UL, 0UL);
+               (unsigned long)arkrtos_current_task_id, 0UL);
     (void)call(c, T_NR_FCNTL, (unsigned long)rd, (unsigned long)T_F_SETFL,
                (unsigned long)(T_O_NONBLOCK | T_O_ASYNC), 0UL);
     u_put_str(T_STR_OFF, "y");
@@ -12288,8 +12379,45 @@ static void t_meta_dir(t_ctx *c)
     ck_ret(c, -T_EISDIR, "目录 fd read 回 -EISDIR");
     (void)call(c, T_NR_WRITE, 3UL, u_ptr(T_DATA_OFF), 4UL, 0UL);
     ck_ret(c, -T_EISDIR, "目录 fd write 回 -EISDIR");
+    /* T88：目录游标可寻（WSL 6.18 实测），游标就是 getdents64 的 OFD->off。 */
     (void)call(c, T_NR_LSEEK, 3UL, 0UL, (unsigned long)T_SEEK_SET, 0UL);
-    ck_ret(c, -T_ESPIPE, "目录 fd lseek 回 -ESPIPE");
+    ck_ret(c, 0, "T88 目录 lseek SET 0 -> 0");
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, 0, "T88 目录 lseek CUR 0 -> 0");
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, (unsigned long)T_SEEK_END, 0UL);
+    ck_ret(c, -T_EOVERFLOW, "T88 目录 lseek END -> 32 位通道 -EOVERFLOW");
+    (void)calln5(c, T_NR_LLSEEK, 3UL, 0UL, 0UL, u_ptr(T_DATA_OFF),
+                 (unsigned long)T_SEEK_END);
+    ck_ret(c, 0, "T88 目录 _llseek END -> 0");
+    ck_u((unsigned long)u_get32(T_DATA_OFF), 0xFFFFFFFFu,
+         "T88 _llseek END 低 32 位全 1");
+    ck_u((unsigned long)u_get32(T_DATA_OFF + 4u), 0x7FFFFFFFu,
+         "T88 _llseek END 高 32 位 0x7FFFFFFF");
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 256UL, 0UL);
+    ck_ret(c, 0, "T88 END 后 getdents64 归一化到末尾 -> 0");
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, 0, "T88 目录 lseek 归零 -> 0");
+    (void)call(c, T_NR_LSEEK, 3UL, 2UL, (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, 2, "T88 目录 lseek SET 2 -> 2");
+    memset(&g_user[T_DIRENT_OFF], 0, 256u);
+    (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 256UL, 0UL);
+    ck_ret(c, 32, "T88 游标 2 起 getdents64 只读到 b.bin 32 字节");
+    u_get(T_DIRENT_OFF + 19u, name, 6u);
+    ck(strcmp(name, "b.bin") == 0, "T88 游标 2 从 b.bin 开始");
+    (void)call(c, T_NR_LSEEK, 3UL, (unsigned long)(int32)-1,
+               (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, -T_EINVAL, "T88 目录 lseek SET -1 -> -EINVAL");
+    (void)call(c, T_NR_LSEEK, 3UL, 3UL, (unsigned long)T_SEEK_END, 0UL);
+    ck_ret(c, -T_EINVAL, "T88 目录 lseek END 3 -> -EINVAL");
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, 7UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T88 目录 lseek 未知 whence -> -EINVAL");
+    (void)call(c, T_NR_LSEEK, 3UL, 5UL, (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, 5, "T88 目录 lseek SET 5 -> 5");
+    (void)call(c, T_NR_LSEEK, 3UL, (unsigned long)(int32)-3,
+               (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, 2, "T88 目录 lseek CUR -3 -> 2");
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, (unsigned long)T_SEEK_SET, 0UL);
+    ck_ret(c, 0, "T88 目录游标回到 0");
 
     memset(&g_user[T_DIRENT_OFF], 0, 256u);
     (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 256UL, 0UL);
@@ -13547,9 +13675,86 @@ static void t_t26(t_ctx *c)
     ck_ret(c, -T_EINVAL, "T26 映射长度非页对齐 -EINVAL");
     (void)t26_mmap(c, 0UL, 4096UL, prot, (unsigned long)T_MAP_SHARED, (unsigned long)sfd, 4096UL);
     ck_ret(c, -T_EINVAL, "T26 映射偏移非 0 -EINVAL（单页对象）");
+#if (ARKRTOS_USE_PAGING_DEMAND == 1)
+    {
+        int32 sfd_fix;
+        unsigned long fx = U_BASE + ((unsigned long)U_SIZE / 2UL);
+
+        /* T88：DEMAND 档 MAP_FIXED 有真实安装路（paging_discard 先清后占）。
+         * 用另一个 secret 对象，不动 sfd 的映射状态。 */
+        (void)call(c, T_NR_MEMFD_SECRET, (unsigned long)T_SEC_FLAG_RDWR, 0UL, 0UL, 0UL);
+        sfd_fix = (int32)c->ret;
+        ck(sfd_fix >= 3, "T88 T26 MAP_FIXED 建第二个 secret fd");
+        (void)call(c, T_NR_FTRUNCATE, (unsigned long)sfd_fix, 4096UL, 0UL, 0UL);
+        ck_ret(c, 0, "T88 T26 MAP_FIXED 对象 ftruncate(4096)");
+        g_discard_calls = 0u;
+        g_discard_rc = 0;
+        g_discard_va = 0UL;
+        g_discard_len = 0UL;
+        (void)t26_mmap(c, fx, 4096UL, prot,
+                       (unsigned long)(T_MAP_SHARED | T_MAP_FIXED),
+                       (unsigned long)sfd_fix, 0UL);
+        ck_u(c->ret, fx, "T88 T26 MAP_FIXED 返回请求地址");
+        ck(g_discard_calls == 1u, "T88 T26 MAP_FIXED 走端口 discard 一次");
+        ck_u((unsigned long)g_discard_va, fx, "T88 T26 discard 起址 = 请求地址");
+        ck_u((unsigned long)g_discard_len, 4096UL, "T88 T26 discard 长度 4096");
+        (void)t26_mmap(c, fx + 0x1000UL, 4096UL, prot,
+                       (unsigned long)(T_MAP_SHARED | T_MAP_FIXED),
+                       (unsigned long)sfd_fix, 0UL);
+        ck_ret(c, -T_ENOMEM, "T88 T26 MAP_FIXED 二次映射同对象 -ENOMEM");
+        (void)call(c, T_NR_CLOSE, (unsigned long)sfd_fix, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T88 T26 关第二个 secret fd");
+    }
+    {
+        int32 sfd_fix2;
+
+        (void)call(c, T_NR_MEMFD_SECRET, (unsigned long)T_SEC_FLAG_RDWR, 0UL, 0UL, 0UL);
+        sfd_fix2 = (int32)c->ret;
+        ck(sfd_fix2 >= 3, "T88 T26 MAP_FIXED 建第三个 secret fd");
+        (void)call(c, T_NR_FTRUNCATE, (unsigned long)sfd_fix2, 4096UL, 0UL, 0UL);
+        g_discard_calls = 0u;
+        (void)t26_mmap(c, 0UL, 4096UL, prot,
+                       (unsigned long)(T_MAP_SHARED | T_MAP_FIXED),
+                       (unsigned long)sfd_fix2, 0UL);
+        ck_ret(c, -T_EINVAL, "T88 T26 MAP_FIXED 地址 0 -> -EINVAL");
+        (void)t26_mmap(c, U_BASE + ((unsigned long)U_SIZE / 2UL) + 0x101UL,
+                       4096UL, prot,
+                       (unsigned long)(T_MAP_SHARED | T_MAP_FIXED),
+                       (unsigned long)sfd_fix2, 0UL);
+        ck_ret(c, -T_EINVAL, "T88 T26 MAP_FIXED 未页对齐 -> -EINVAL");
+        ck(g_discard_calls == 0u, "T88 T26 参数非法不叫端口");
+        (void)call(c, T_NR_CLOSE, (unsigned long)sfd_fix2, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T88 T26 关第三个 secret fd");
+    }
+    {
+        int32 sfd_fix3;
+        unsigned long fx3 = U_BASE + ((unsigned long)U_SIZE / 2UL) + 0x2000UL;
+
+        (void)call(c, T_NR_MEMFD_SECRET, (unsigned long)T_SEC_FLAG_RDWR, 0UL, 0UL, 0UL);
+        sfd_fix3 = (int32)c->ret;
+        ck(sfd_fix3 >= 3, "T88 T26 MAP_FIXED 建第四个 secret fd");
+        (void)call(c, T_NR_FTRUNCATE, (unsigned long)sfd_fix3, 4096UL, 0UL, 0UL);
+        g_discard_calls = 0u;
+        g_discard_rc = -2;
+        (void)t26_mmap(c, fx3, 4096UL, prot,
+                       (unsigned long)(T_MAP_SHARED | T_MAP_FIXED),
+                       (unsigned long)sfd_fix3, 0UL);
+        ck_ret(c, -T_ENOMEM, "T88 T26 MAP_FIXED discard -2 -> -ENOMEM");
+        ck(g_discard_calls == 1u, "T88 T26 discard -2 调了一次端口");
+        g_discard_rc = -1;
+        (void)t26_mmap(c, fx3, 4096UL, prot,
+                       (unsigned long)(T_MAP_SHARED | T_MAP_FIXED),
+                       (unsigned long)sfd_fix3, 0UL);
+        ck_ret(c, -T_EINVAL, "T88 T26 MAP_FIXED discard -1 -> -EINVAL");
+        g_discard_rc = 0;
+        (void)call(c, T_NR_CLOSE, (unsigned long)sfd_fix3, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T88 T26 关第四个 secret fd");
+    }
+#else
     (void)t26_mmap(c, 0UL, 4096UL, prot,
                    (unsigned long)(T_MAP_SHARED | T_MAP_FIXED), (unsigned long)sfd, 0UL);
     ck_ret(c, -T_ENOSYS, "T26 MAP_FIXED -ENOSYS（本层无就地安装路）");
+#endif
 
     /* ---- D: 成功映射与内容语义 ---- */
     (void)t26_mmap(c, 0UL, 4096UL, prot, (unsigned long)T_MAP_SHARED, (unsigned long)sfd, 0UL);
@@ -14184,7 +14389,24 @@ static void t_t25(t_ctx *c)
     t25_aptr(16u, u_ptr(T25_PKT));
     t25_au32(32u, 2u);
     (void)t25_call(c, T_BPF_PROG_TEST_RUN, 68u);
-    ck_ret(c, -T_EINVAL, "T25 repeat>1 -EINVAL（不做重复计时）");
+    ck_ret(c, 0, "T88 T25 repeat=2 → 0");
+    ck_u((unsigned long)u_get32(T25_ATTR + 4u), 42ul,
+         "T88 T25 repeat=2 取末次 retval 42");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)pfd);
+    t25_au32(8u, 4u);
+    t25_aptr(16u, u_ptr(T25_PKT));
+    (void)t25_call(c, T_BPF_PROG_TEST_RUN, 68u);
+    ck_ret(c, 0, "T88 T25 repeat=0 → 按 1 次执行回 0");
+    ck_u((unsigned long)u_get32(T25_ATTR + 4u), 42ul,
+         "T88 T25 repeat=0 retval 42");
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)pfd);
+    t25_au32(8u, 4u);
+    t25_aptr(16u, u_ptr(T25_PKT));
+    t25_au32(32u, 100001u);
+    (void)t25_call(c, T_BPF_PROG_TEST_RUN, 68u);
+    ck_ret(c, -T_EINVAL, "T88 T25 repeat>100000 → -EINVAL");
     t25_zero(T25_ATTR, 128u);
     t25_au32(0u, (uint32)pfd);
     t25_au32(8u, 4u);
@@ -21754,7 +21976,7 @@ static void t_t24(t_ctx *c)
     sec_install(c, 4u);
     ck_ret(c, 0, "T24 装 USER_NOTIF 滤镜");
     (void)(call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL));
-    ck_ret(c, 7, "T24 USER_NOTIF 无监听器 → 放行（getpid=7）");
+    ck_ret(c, -T_ENOSYS, "T88 T24 USER_NOTIF 无监听器 → -ENOSYS");
 
     fresh(c);
     sec_insn(0u, (uint16)(T_BPF_LD | T_BPF_W | T_BPF_ABS), 0u, 0u, 0u);
@@ -24471,6 +24693,9 @@ static void t_t12(t_ctx *c)
 #define T_ECHILD             (10)
 #define T_CLD_EXITED         (1u)
 #define T_CLD_KILLED         (2u)
+#define T_CLD_TRAPPED        (4u)
+#define T_WSTOPPED           (2u)
+#define T_WCONTINUED         (8u)
 
 /* siginfo_t 里 si_pid / si_status 的字节偏移跟目标 ABI 走。 */
 #if (T_ABI_ILP32 == 1)
@@ -25017,8 +25242,14 @@ static void t_t13(t_ctx *c)
     (void)call5(c, T_NR_WAITID, 0UL, 0UL, u_ptr(T13_INFO_OFF), 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "T13: waitid 没给 WEXITED -> EINVAL");
     (void)call5(c, T_NR_WAITID, 0UL, 0UL, u_ptr(T13_INFO_OFF),
-                (unsigned long)(T_WEXITED | 2UL), 0UL);
-    ck_ret(c, -T_EINVAL, "T13: waitid 带 WUNTRACED -> EINVAL");
+                (unsigned long)(T_WEXITED | T_WSTOPPED), 0UL);
+    ck_ret(c, -T_ECHILD, "T88: waitid WSTOPPED 合法、无儿子 -> ECHILD");
+    (void)call5(c, T_NR_WAITID, 0UL, 0UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)T_WSTOPPED, 0UL);
+    ck_ret(c, -T_ECHILD, "T88: waitid 只带 WSTOPPED 无儿子 -> ECHILD");
+    (void)call5(c, T_NR_WAITID, 0UL, 0UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)(T_WSTOPPED | T_WCONTINUED | T_WNOHANG), 0UL);
+    ck_ret(c, -T_ECHILD, "T88: waitid WSTOPPED|WCONTINUED|WNOHANG 无儿子 -> ECHILD");
     (void)call5(c, T_NR_WAITID, 2UL, 0UL, u_ptr(T13_INFO_OFF),
                 (unsigned long)T_WEXITED, 0UL);
     ck_ret(c, -T_EINVAL, "T13: waitid P_PGID 未实现 -> EINVAL");
@@ -25041,6 +25272,14 @@ static void t_t13(t_ctx *c)
                 (unsigned long)(T_WEXITED | T_WNOHANG), 0UL);
     ck_ret(c, 0, "T13: waitid 活着 + WNOHANG -> 0");
     ck_u(u_get32(T13_INFO_OFF + T13_SI_PID), 0u, "T13: infop 被清零");
+    for(i = 0u; i < 32u; i++)
+    {
+        g_user[T13_INFO_OFF + i] = 0xFFu;
+    }
+    (void)call5(c, T_NR_WAITID, 0UL, 0UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)(T_WEXITED | T_WSTOPPED | T_WCONTINUED | T_WNOHANG),
+                0UL);
+    ck_ret(c, 0, "T88: waitid WSTOPPED|WCONTINUED|WNOHANG 活子 -> 0");
     (void)call5(c, T_NR_WAITID, 1UL, 2UL, u_ptr(T13_INFO_OFF),
                 (unsigned long)T_WEXITED, 0UL);
     ck_ret(c, -T_EAGAIN, "T13: waitid 儿子活着要阻塞（无重放）-> EAGAIN");
@@ -25063,6 +25302,10 @@ static void t_t13(t_ctx *c)
     /* 被信号杀死 + WNOWAIT 读两次 */
     (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
     t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 9, 1u, 1u);
+    /* T88：只带 WSTOPPED 看僵尸儿子：不报退出事件（仍活着/已退出但没要 WEXITED） */
+    (void)call5(c, T_NR_WAITID, 1UL, 2UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)(T_WSTOPPED | T_WNOHANG), 0UL);
+    ck_ret(c, 0, "T88: waitid WSTOPPED 对僵尸儿子不报退出 -> 0");
     (void)call5(c, T_NR_WAITID, 0UL, 0UL, u_ptr(T13_INFO_OFF),
                 (unsigned long)(T_WEXITED | T_WNOWAIT), 0UL);
     ck_ret(c, 0, "T13: WNOWAIT 第一次回 0");
@@ -25874,16 +26117,28 @@ static void t_t15(t_ctx *c)
 #endif
     (void)call(c, T_NR_PROCESS_MRELEASE, (unsigned long)pfd, 0UL, 0UL, 0UL);
     ck_ret(c, 0, "T15: process_mrelease 已退出进程 → 0");
+    (void)call(c, T_NR_PROCESS_MRELEASE, (unsigned long)pfd, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T88 T15: process_mrelease 二次调用 → -ESRCH");
 #if (ARKRTOS_USE_PAGING == 1)
     ck(g_release_calls == 1, "T15: process_mrelease 真的调了一次归还");
     ck_u((unsigned long)g_release_space, 0x55UL, "T15: 归还的是目标任务的空间号");
     g_space_of_val = 0;
     g_release_calls = 0;
     /* 没占过帧：没有可归还的，直接 0，也不去调归还接口 */
+    (void)call(c, T_NR_CLOSE, (unsigned long)pfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T88 T15: 关旧 pidfd");
+    (void)call(c, T_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T88 T15: 重开 pidfd(self)");
+    pfd = (int32)c->ret;
     (void)call(c, T_NR_PROCESS_MRELEASE, (unsigned long)pfd, 0UL, 0UL, 0UL);
     ck_ret(c, 0, "T15: process_mrelease 没有空间 → 0");
     ck(g_release_calls == 0, "T15: 没有空间时不调归还接口");
     /* 调用者正站在窗口里：如实 -EBUSY */
+    (void)call(c, T_NR_CLOSE, (unsigned long)pfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T88 T15: 关 pidfd");
+    (void)call(c, T_NR_PIDFD_OPEN, 7UL, 0UL, 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T88 T15: 再开 pidfd(self)");
+    pfd = (int32)c->ret;
     g_space_of_val = 0x66;
     g_release_rc = -3;
     (void)call(c, T_NR_PROCESS_MRELEASE, (unsigned long)pfd, 0UL, 0UL, 0UL);
@@ -25989,7 +26244,10 @@ static void t_t15f(t_ctx *c)
     wv_put(T15_WV_OFF, 0u, 9u, (unsigned long long)wnf,
            (uint32)T_FUTEX2_32, 0u);
     (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL, 0UL, 1UL);
-    ck_ret(c, -T_ENOSYS, "T15f: waitv 未驻留页（键无效）→ -ENOSYS");
+    ck_ret(c, -T_EFAULT, "T88 T15f: waitv 未驻留页（键无效）→ -EFAULT");
+    wv_put(T15_WV_OFF, 0u, 9u, 0ull, (uint32)T_FUTEX2_32, 0u);
+    (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL, 0UL, 1UL);
+    ck_ret(c, -T_EFAULT, "T88 T15f: waitv uaddr=NULL → -EFAULT");
 
     /* 两段同一个地址：Linux 也拒 */
     wv_put(T15_WV_OFF, 0u, 9u, (unsigned long long)w0, (uint32)T_FUTEX2_32, 0u);
@@ -46279,8 +46537,14 @@ static void t75_init_args(t_ctx *c)
         t75_ck_ret(t75_init(c, 0x200u, bad_evf[i]), -T_EINVAL,
                    "T75 init event_f_flags 非法 -EINVAL");
     }
-    t75_ck_ret(t75_init(c, 0x4000u, 0u), -T_ENOSYS,
-               "T75 init REPORT_MNT 单开 -ENOSYS");
+    {
+        int32 fd = t75_init(c, 0x4000u, 0u);
+
+        ck(fd >= 3, "T88 T75 init REPORT_MNT 单开建 fd");
+        t75_ck_ret(t75_close(c, fd), 0, "T88 T75 init REPORT_MNT 关 fd");
+    }
+    t75_ck_ret(t75_init(c, 0x4200u, 0u), -T_EINVAL,
+               "T88 T75 init REPORT_MNT|REPORT_FID -> -EINVAL");
     for(i = 0u; i < (uint32)(sizeof(ok_evf) / sizeof(ok_evf[0])); i++)
     {
         int32 fd = t75_init(c, 0x200u, ok_evf[i]);
@@ -49101,7 +49365,7 @@ static void t77_attach_flow(t_ctx *c)
     ck_ret(c, 0, "T77: wait4(__WCLONE|WNOHANG) -> 0");
     (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
                (unsigned long)T_WNOHANG | T77_WCONTINUED, 0UL);
-    ck_ret(c, -T_EINVAL, "T77: wait4(WCONTINUED) -> -EINVAL");
+    ck_ret(c, 0, "T88 T77: wait4(WCONTINUED|WNOHANG) 子活着 -> 0");
 
     /* SEIZE + INTERRUPT 后 restart 不可用：入口停点回滚、如实 -ENOSYS */
     t77_setup(c);
@@ -49140,6 +49404,15 @@ static void t77_attach_flow(t_ctx *c)
     ck_u((unsigned long)g_block_calls, 2u, "T77: 降级时不睡");
     g_restart_rc = 0;
     arkrtos_current_task_id = 7;
+    memset(&g_user[T13_INFO_OFF], 0xFF, 32u);
+    (void)call5(c, T_NR_WAITID, 0UL, 0UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)(T_WEXITED | T_WSTOPPED | T_WNOWAIT), 0UL);
+    ck_ret(c, 0, "T88 T77: waitid(WSTOPPED|WNOWAIT) 报停点 -> 0");
+    ck_u(u_get32(T13_INFO_OFF + 8u), (unsigned long)T_CLD_TRAPPED,
+         "T88 T77: si_code = CLD_TRAPPED");
+    ck_u(u_get32(T13_INFO_OFF + T13_SI_STATUS), (unsigned long)T77_SIGSTOP_S,
+         "T88 T77: si_status = 停信号 19");
+    ck_u(u_get32(T13_INFO_OFF + T13_SI_PID), 2u, "T88 T77: si_pid = 2");
     (void)call(c, T_NR_WAIT4, 0UL, 8UL, (unsigned long)T_WNOHANG, 0UL);
     ck_ret(c, -T_EFAULT, "T77: 停点上报 status 越界 -> -EFAULT");
     (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
@@ -49194,6 +49467,25 @@ static void t77_attach_flow(t_ctx *c)
     (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, 2, "T77: CONT 后再执行 getpid");
     arkrtos_current_task_id = 7;
+
+    /* T88：waitid 不带 WNOWAIT 报停点后标记已上报（不回收 s_child） */
+    t77_setup(c);
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T88 T77: ATTACH 2 -> 0");
+    g_restart_rc = 0;
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T88 T77: 入口停点挂起");
+    arkrtos_current_task_id = 7;
+    memset(&g_user[T13_INFO_OFF], 0xFF, 32u);
+    (void)call5(c, T_NR_WAITID, 1UL, 2UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)(T_WEXITED | T_WSTOPPED), 0UL);
+    ck_ret(c, 0, "T88 T77: waitid(WSTOPPED) 不带 WNOWAIT 报停点 -> 0");
+    ck_u(u_get32(T13_INFO_OFF + 8u), (unsigned long)T_CLD_TRAPPED,
+         "T88 T77: 不带 WNOWAIT 也回 CLD_TRAPPED");
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 0, "T88 T77: waitid 报过后 wait4 不重报");
 }
 
 /* 返回点停点：带 handler 的信号、restart 回滚、SIG_IGN/默认忽略、SIGSTOP */
@@ -53664,6 +53956,8 @@ static void t_t34(t_ctx *c)
 #define T35_SEAL_FUTURE_WRITE  (16u)
 #define T35_SEAL_EXEC          (32u)
 #define T35_MFD_ALLOW_SEALING  (2u)
+#define T35_MFD_NOEXEC_SEAL    (0x08u)
+#define T35_MFD_EXEC           (0x10u)
 #define T35_DAT                (0x28000u)
 #define T35_RD                 (0x28400u)
 #define T35_PIPEFD             (0x28800u)
@@ -54162,7 +54456,39 @@ static void t_t35(t_ctx *c)
     ck_ret(c, 4, "T35 判据16: sendfile dst pread 4");
     ck(memcmp(&g_user[T35_RD], "ABCD", 4u) == 0, "T35 判据16: sendfile 内容 ABCD");
 
+    /* ---- T88：MFD_NOEXEC_SEAL / MFD_EXEC 旗标与初始封印 ---- */
     fresh(c);
+    fd = t35_memfd(c, T35_MFD_NOEXEC_SEAL);
+    ck(fd >= 3, "T88 T35: memfd(NOEXEC_SEAL) 落 fd");
+    ck_u((unsigned long)t35_get(c, fd), 32u,
+         "T88 T35: NOEXEC_SEAL 初始 F_GET_SEALS=32（隐含 ALLOW）");
+    t35_add(c, fd, T35_SEAL_SEAL);
+    ck_ret(c, 0, "T88 T35: NOEXEC_SEAL 后可加 SEAL_SEAL");
+    ck_u((unsigned long)t35_get(c, fd), 33u, "T88 T35: 加 SEAL_SEAL 后 0x21");
+
+    fresh(c);
+    fd = t35_memfd(c, (unsigned long)(T35_MFD_NOEXEC_SEAL | T35_MFD_ALLOW_SEALING));
+    ck(fd >= 3, "T88 T35: memfd(NOEXEC_SEAL|ALLOW) 落 fd");
+    ck_u((unsigned long)t35_get(c, fd), 32u,
+         "T88 T35: NOEXEC_SEAL|ALLOW 初始仍 32");
+
+    fresh(c);
+    fd = t35_memfd(c, T35_MFD_EXEC);
+    ck(fd >= 3, "T88 T35: memfd(EXEC) 落 fd");
+    ck_u((unsigned long)t35_get(c, fd), 1u,
+         "T88 T35: EXEC 未带 ALLOW 初始 F_SEAL_SEAL=1");
+    t35_add(c, fd, T35_SEAL_SEAL);
+    ck_ret(c, -T_EPERM, "T88 T35: EXEC 无 ALLOW 加封印 -> -EPERM");
+
+    fresh(c);
+    fd = t35_memfd(c, (unsigned long)(T35_MFD_EXEC | T35_MFD_ALLOW_SEALING));
+    ck(fd >= 3, "T88 T35: memfd(EXEC|ALLOW) 落 fd");
+    ck_u((unsigned long)t35_get(c, fd), 0u, "T88 T35: EXEC|ALLOW 初始 0");
+
+    fresh(c);
+    ck(t35_memfd(c, (unsigned long)(T35_MFD_NOEXEC_SEAL | T35_MFD_EXEC)) == -T_EINVAL,
+       "T88 T35: NOEXEC_SEAL|EXEC 同带给 -EINVAL");
+    ck(t35_memfd(c, 0x20UL) == -T_EINVAL, "T88 T35: 未知位 0x20 给 -EINVAL");
 }
 
 
@@ -63202,8 +63528,9 @@ static void __attribute__((unused)) t79_sigtw(t_ctx *c)
                    (unsigned long)T_O_NONBLOCK, 0UL, 0UL);
         ck_ret(c, 0, "sigtw SIGIO：建管道");
         u_get(T_DATA_OFF, fds, 8u);
-        (void)fcntl_call(c, (unsigned long)fds[0], T79_F_SETOWN, 0UL);
-        ck_ret(c, 0, "F_SETOWN(0)：主人是自己");
+        (void)fcntl_call(c, (unsigned long)fds[0], T79_F_SETOWN,
+                         (unsigned long)arkrtos_current_task_id);
+        ck_ret(c, 0, "F_SETOWN(self)：主人是自己");
         (void)fcntl_call(c, (unsigned long)fds[0], T79_F_SETFL,
                          (unsigned long)(T_O_NONBLOCK | T79_O_ASYNC));
         ck_ret(c, 0, "F_SETFL 打开 O_ASYNC");

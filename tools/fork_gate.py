@@ -37,7 +37,7 @@
      fork+COW 84 条、fork+COW+SHM 92 条、再加 futex 179 条、再加 filemap 199 条、
      再加 mprotect 210 条、再加 select 226 条、再加 socket 274 条、再加 thread
      310 条、末档（再叠进程配额）322 条；数字已含十档都编的 LOCK 段 32 条，
-     `[sched]` 63 / `[sio]` 38 / `[rseq]` 16（线程档 20）另计。
+     `[sched]` 63 / `[sio]` 46 / `[rseq]` 16（线程档 20）另计。
      check 全 ` ok`（一条 FAIL 都不许）、
      `PASS: child ran in its own space, exit 42 reaped`、`exit code 0`；
      `[fork] parent pid=` 与 `[fork] child pid=` 两个数必须不同；并且同一次
@@ -112,8 +112,12 @@
      「登记、开关、投递真的过了内核」，不证投递时机（那由宿主用例用可控 tick
      断言）。必现读数十条：`getown on console is 0 -> 0 ok`（控制台本体没有
      可登记的主人）、`setown on console -> EINVAL -> -22 ok`、`getown reads
-     back the task id -> <pid> ok`（F_SETOWN 0 = 认给自己）、`setown process
-     group -> EINVAL -> -22 ok`（本层不做进程组，必须如实拒）、`getfl reports
+     back the task id -> <pid> ok`（T88：F_SETOWN 正数 = 任务号）、`setown
+     process group -> 0 -> 0 ok` 与 `getown reads back -pid -> -<pid> ok`
+     （T88：负数 = 进程组，本层同号任务活着即存在）、`setown missing process
+     group -> ESRCH -> -3 ok`（不存在的进程组当场 -ESRCH）、`setown 0 clears
+     the owner -> 0 ok` 与 `getown is 0 after clear -> 0 ok`（T88：F_SETOWN 0
+     清主人）、`getfl reports
      O_ASYNC -> 1 ok`、`dup shares the owner -> <pid> ok` 与 `dup shares
      O_ASYNC -> 1 ok`（同一份 file description 双向共享）、`SIGIO handler ran
      -> 1 ok` 与 `SIGIO signo is 29 -> 29 ok`（投递与信号号）、`clearing
@@ -278,10 +282,12 @@ LOCK_CHECKS = 32
 SCHED_CHECKS = 63
 # SIGIO 段（U-29，十档都在，与 LOCK/SCHED 段同型）：24 条读数。U-31 追加
 # 14 条（SA_SIGINFO 三参派发：SIGIO 的 siginfo/ucontext 6 条 + SIGPIPE 的
-# siginfo 8 条），合计 38 条。夹具里没有默认动作（不装 handler = 结束任务）
-# 那一条 —— 它会中途杀掉任务，读数全丢；那一条由宿主用例
+# siginfo 8 条），合计 38 条。T88 按 Linux 语义补 8 条（F_SETOWN 正数=任务号
+# 重复设置、负数=进程组回读 -pid、不存在的进程组 -ESRCH 且原主人不变、
+# F_SETOWN 0 清主人再恢复），合计 46 条。夹具里没有默认动作（不装 handler =
+# 结束任务）那一条 —— 它会中途杀掉任务，读数全丢；那一条由宿主用例
 # test_linux_abi_host.c 的 t_async_io 第 7 节断言。
-SIGIO_CHECKS = 38
+SIGIO_CHECKS = 46
 # [rseq] 段（U-33）：夹具本身 16 条；开了 CLONE_THREAD 的档多出 tick 抢占中止
 # 的四条（兄弟线程 clone>0 / 中止发生 / rseq_cs 被清 / 兄弟线程跑到底）= 20 条。
 RSEQ_CHECKS = 16
@@ -1520,8 +1526,14 @@ def judge(text, expect_checks=EXPECT_FORK_CHECKS, cow=False, shm=False,
             "控制台本体没有 F_GETOWN 通路（回了非 0）",
         "setown on console -> EINVAL -> -22 ok":
             "控制台本体居然能登记主人（Linux 回 -EINVAL）",
-        "setown process group -> EINVAL -> -22 ok":
-            "进程组（负值）登记被接受了（本层不支持进程组，必须如实拒）",
+        "setown process group -> 0 -> 0 ok":
+            "进程组（负值）登记被拒了（T88 按 Linux 语义：同号任务活着即存在）",
+        "setown missing process group -> ESRCH -> -3 ok":
+            "不存在的进程组没有当场回 -ESRCH",
+        "setown 0 clears the owner -> 0 ok":
+            "F_SETOWN(0) 没有清主人的返回 0",
+        "getown is 0 after clear -> 0 ok":
+            "F_SETOWN(0) 之后 F_GETOWN 仍读出旧主人",
         "setfl O_ASYNC -> 0 ok": "F_SETFL 打开 O_ASYNC 失败",
         "getfl reports O_ASYNC -> 1 ok":
             "F_GETFL 没读回 O_ASYNC（开关只写在参数里，没进 fd 状态）",
@@ -1562,6 +1574,24 @@ def judge(text, expect_checks=EXPECT_FORK_CHECKS, cow=False, shm=False,
                  "[sio] dup shares the owner -> " + t + " ok") != 1:
             problems.append("缺 `[sio] dup shares the owner -> %s ok`"
                             "（dup 副本的主人登记没共享）" % own)
+    if m_own:
+        own = m_own.group(1)
+        for line, why in (
+            ("setown to self -> 0 ok",
+             "F_SETOWN(self) 没成功"),
+            ("setown to self again -> 0 ok",
+             "F_SETOWN(self) 恢复设置失败"),
+            ("getown reads back self again -> %s ok" % own,
+             "恢复后 F_GETOWN 没读回任务号"),
+            ("getown reads back -pid -> -%s ok" % own,
+             "F_GETOWN 对进程组没回负数 -pid"),
+            ("getown keeps -pid after ESRCH -> -%s ok" % own,
+             "-ESRCH 之后原进程组主人被改动了"),
+            ("setown restores self -> 0 ok",
+             "从清主人状态恢复 self 失败"),
+        ):
+            if count(lambda s2, t=line: s2.strip() == "[sio] " + t) != 1:
+                problems.append("缺 `[sio] %s`" % line)
     if futex:
         # 子进程号会随前面的用例复用（6 / 12 / 15 都出现过，档位不同 pid
         # 就不一样），所以这几条只判「形态」：确实是某一次 reap 读数且 ok。
