@@ -50,8 +50,42 @@
 
 ### 4.1 实现与测试落地
 
-（待实现后回填）
+- 生产（`kernelsrc/src/arkrtos_linux_abi.c`）：`lx_process_vm` 判序改为 flags → iov 数范围（`<0` 或 `>1024` → `-EINVAL`）→ 任一方 0 早退返回 0 → pid 判定；FORK 档（`ARKRTOS_USE_LINUX_FORK == 1`）非自身目标按 `arkrtos_task_table[pid-1].status != ARKRTOS_TASK_INVALID` + `lx_proc_find(pid) >= 0` 判存活（`-ESRCH`）、目标 `dumpable == 0` → `-EPERM`，取目标任务指针与 `arkrtos_paging_space_of()`；新增 `lx_pvm_xcopy`，每块 `LX_IO_CHUNK = 128` 字节在 `ARKRTOS_ENTER_CRITICAL()`/`ARKRTOS_EXIT_CRITICAL()` 内完成 `prev = arkrtos_paging_space_current()` → `arkrtos_paging_space_activate(space)` → 单块 `arkrtos_copy_from_user_task()`/`arkrtos_copy_to_user_task()` → 恢复 `prev`，失败按 `total > 0 ? total : -EFAULT` 返回；非 FORK 档保持 `pid != self → -ESRCH` 逐位不变。
+- 测试（`kernelsrc/tests/test_linux_abi_host.c`）：新增 `t_t85` 及子函数（`t85_reset_sim`/`t85_child`/`t85_a_order`/`t85_b_self`/`t85_c_cross_rw`/`t85_d_dumpable`/`t85_e_fail`，`#if (ARKRTOS_USE_LINUX_FORK == 1)` 守卫，`main` 在 `t_t84(&c);` 后接线 `t_t85(&c);`），以「每空间独立后备窗口 + activate/恢复记账」宿主分页桩验证 §2 判据 1–8；`t85_e_fail` 末尾补 readv 本地 iovec 越窗 `-EFAULT`（断言 `activate` 次数与当前空间恢复）与两段本地 iovec 部分成功（首段落到本地缓冲、返回 4、`activate` 次数 2、当前空间恢复）两条下游失败路径。
+- T84 可达分支补测（同批统一补齐）：新增 `t84_m_extra(c)`（位于 `#if (ARKRTOS_USE_LINUX_SOCKET == 1)` 守卫内、`t_t84` 接线），覆盖 M1（DGRAM sendto STREAM 目标 `-EPROTOTYPE`、坏用户缓冲 `-EFAULT`、坏 `optval`/`optlen` `-EFAULT`、未监听 STREAM accept `-EINVAL`）、M2（DGRAM 关闭后 `-ECONNREFUSED`）、M3（pending 队列 4 满后非阻塞 connect `-EAGAIN`）、M4（sendmsg/recvmsg 的 msg_name 发送与来源地址回写、已连接 sendmsg、未连接无 name `-ENOTCONN`、非空 control `-EOPNOTSUPP`、坏 msg_name/iovec 表/基址 `-EFAULT`、满队列 `T_MSG_DONTWAIT` `-EAGAIN`、阻塞满队列 `ck_pending` 重放、挂起信号 `-EINTR` 且不睡眠）。
+- 宿主八档结果（全部 exit=0、0 failed、0 告警）：default **12502** / socket **20142** / 64 **19584** / combo **20597** / fork **13443** / sigio **12502** / sigio_socket **20330** / sigio_64 **19772** checks（T83 后为 default 12502 / socket 19299 / 64 18741 / combo 19754 / fork 13351 / sigio 12502 / sigio_socket 19487 / sigio_64 18929；socket 系各档 +843、fork +92、combo +843，来自 `t84_m_extra` 与 T85 readv 新断言）。
 
-### 4.2 结构性不可达候选（待统一覆盖率重跑核对）
+### 4.2 门禁与覆盖率
 
-（待实现后回填）
+- `linux_abi_gate.py`：14 passed / 0 failed（LINUX-ABI-GATE OK）。
+- `warn_gate.py`：322 TU 零告警（WARN-GATE OK）；本轮 `arkrtos_linux_abi_reset` 内层 9 处、`lx_pselect6`/`lx_userfaultfd`/`lx_semctl` 三处块内 `k` 声明的 `-Wshadow` 已清理，`t85_sim_copy` 读方向改为 union 消除 `-Wcast-qual`。
+- `icount_stack_gate.py`：10 passed / 0 failed（ICOUNT-STACK-GATE OK）。
+- `coverage_gate.py --jobs 8`：OK（83 个模块均不低于基线，`arkrtos_linux_abi` 显示 97.88%；基线 97.60 不变、未 `--update`、未改 `tools/coverage_gate.py`）。
+- 13 档并集（`collect_t78_cov.py` + `analyze_t78_cov.py`，12 有效档 + linuxabi 合并）：**97.8760%**（21750/22222，未覆盖 **472** 行，源文件 52117 行）；对照 T83 的 97.8788%（21087/21544，未覆盖 457）：T84/T85 新增可执行行 678 行，其中 16 行结构性不可达（全为 T84 守卫/记账行，§4.3），T85 新增行 0 未覆盖；T84/T85 补测共覆盖 34 行（506→472）。剩余 472 = T82 判据 §4.3 的 446 行平移 + T83 判据 §4.3 的 10 行平移 + 本批 T84 新增 16 行。
+- 全量 `ci_gate.py --jobs 8 --timeout 2400`：142 passed / 1 failed / 0 skipped（仅 `api-doc` 失败：17 个用户 WIP 导致 `docs/api/Ark RTOS API参考.md` stale，既有预期失败不提交；其余 142 项含 `linux-abi-host`/`warn-clean`/`coverage-host`/`icount-stack`/`doc-index` 全过）
+
+### 4.3 本批新增未覆盖行清单与结构性证据
+
+T84 新增代码剩余未覆盖 16 行（行号以当前 `kernelsrc/src/arkrtos_linux_abi.c` 为准）；T85 新增代码无未覆盖行：
+
+| 行号 | 代码 | 结构性不可达证据 |
+|------|------|------------------|
+| 6776 | `lx_unx_sa_in` 自动命名 `for(;;)` 的 `{` | gcov 行表把循环起始花括号记成独立行，该循环本身已执行（`alen==2` 自动抽象名用例覆盖循环体），花括号行非真实分支。 |
+| 6903–6904 | `lx_unx_dgram_send` `sp >= LX_SP_MAX || used == 0` → `-EBADF` | 调用方（`lx_sp_sendmsg_f`/`lx_sp_write_f` 的 `LX_FD_UNIX` 分支）已校验 `sp` 与 `s_sp[sp].used`，fd 存活期间对象槽不释放，无到达路径。 |
+| 6928–6929 | `lx_unx_dgram_send` 目标 `tpi` 无效 → `-ECONNREFUSED` | 正常 DGRAM 创建即由 `lx_sp_new` 建好端点的读管道；只有未绑定/已关闭目标走 `-ECONNREFUSED`（测试已覆盖），已绑定目标的 `tpi` 在对象存活期间恒有效。 |
+| 7044–7045, 7047 | `lx_unx_fd_op` switch `default: break;` 与末尾 `return -EINVAL` | `op` 取值只有 0..6，全部有 `case` 分支，default 不可达。 |
+| 7104–7105 | `lx_sp_read_f` 读管道 `rpi` 无效 → `-EBADF` | `sp`/`ep` 来自 fd 表且端点存活，`lx_sp_new`/`lx_sp_create` 恒建立双方向管道，fd 表不变式不可破坏。 |
+| 12022 | `lx_unx_socket_create` `lx_fd_bind_ofd` 失败 → `-ENFILE` | 本层 fd 上限 8，第 9 个 socket 在 fd 分配处先 `-EMFILE`，OFD 池不可耗尽。 |
+| 12136 | `lx_unx_bind` 末尾 `-ENOTSOCK` | 分派层只把 AF_UNIX/UNIX socket 送到该函数，非 socket 不可达。 |
+| 12167 | `lx_unx_listen` 末尾 `-ENOTSOCK` | 同上，分派层保证 fd 为 UNIX socket 或 SOCKPAIR。 |
+| 12214 | `lx_unx_accept` `lx_fd_bind_ofd` 失败 → `-ENFILE` | 同 12022：fd 上限 8 先 `-EMFILE`，OFD 池不变式。 |
+| 12356 | `lx_unx_connect` 末尾 `-ENOTSOCK` | 同 12136，分派层保证类型。 |
+
+其余 456 行不属本批新增：沿用 T82 判据 §4.3（446 行）与 T83 判据 §4.3（10 行）清单随行号平移，逐行证据见对应文档；T79/T80 清单进一步经文档引用链覆盖。
+
+### 4.4 与 WSL 差异/订正
+
+- **权限模型**：WSL 6.18 按 `ptrace_may_access()` 判 uid/gid/capability；本层只有 `dumpable == 0 → -EPERM`（与 `pidfd_getfd` 同口径），其余允许，不声称全量 ptrace 判定（§1.2 边界 2）。
+- **存活与代次**：本层按任务表 `status` + `lx_proc_find` 判存活，不比对 pid 代次（`process_vm_*` 天然无代次）；已退出/未绑定进程槽 → `-ESRCH` 与 WSL 一致。
+- **宿主桩口径**：跨空间由「每空间一份独立后备窗口」模拟，验证调用路径、判序、权限、空间切换与恢复，不是硬件 TLB/页表隔离的实测（§1.2 边界 7）。
+- **非分页档**：`ARKRTOS_USE_PAGING != 1` 时跨空间拷贝接口为返回 -1 的宏，非自身目标如实 `-EFAULT`（§1.2 边界 6）。

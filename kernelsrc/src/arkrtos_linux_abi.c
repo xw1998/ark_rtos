@@ -37390,10 +37390,43 @@ static int32 lx_pidfd_getfd(void *p_ctx)
     return (int32)(3 + dst);
 }
 
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+/* T85：在临界区内切到目标地址空间做单块跨进程拷贝，完事恢复原空间。
+ * 装不上目标空间就一个字节都不搬（-1）；拷贝失败同样 -1，由调用方
+ * 按「已搬运字节数或 -EFAULT」返回。 */
+static int32 lx_pvm_xcopy(arkrtos_task_t *p_task, uint32 space, uint8 write_dir,
+                          uint8 *buf, unsigned long raddr, uint32 n)
+{
+    int32  rc;
+    uint32 crit = ARKRTOS_ENTER_CRITICAL();
+    uint32 prev = arkrtos_paging_space_current();
+
+    if(arkrtos_paging_space_activate(space) != 0)
+    {
+        ARKRTOS_EXIT_CRITICAL(crit);
+        return -1;
+    }
+    if(write_dir != 0u)
+    {
+        rc = arkrtos_copy_to_user_task(p_task, (void *)raddr, buf, n);
+    }
+    else
+    {
+        rc = arkrtos_copy_from_user_task(p_task, buf, (const void *)raddr, n);
+    }
+    (void)arkrtos_paging_space_activate(prev);
+    ARKRTOS_EXIT_CRITICAL(crit);
+    return (rc == 0) ? 0 : -1;
+}
+#endif
+
 /* ------------------------------------------------- process_vm_readv/writev
- * 本层只有一个地址空间：只接受 pid == 当前任务，其余 -ESRCH；复制走
- * copy_from_user/copy_to_user，越界即 -EFAULT。iov 逐段配对，短段立刻切到
- * 下一段，返回实际搬运的字节数。 */
+ * 判序与 WSL 6.18 探针对齐：flags -> iov 数范围 -> 任一方 0 早退回 0 ->
+ * pid 判定。非 FORK 档只有一个地址空间：只接受 pid == 当前任务，其余
+ * -ESRCH。FORK 档对非自身目标按「任务槽活着 + 已绑定进程槽 + dumpable」
+ * 判定（-ESRCH / -EPERM），再在临界区内切到目标地址空间，用
+ * arkrtos_copy_*_user_task 逐块搬运并恢复原空间；失败如实 -EFAULT 或已
+ * 搬运字节数，不伪造跨空间读取。 */
 static int32 lx_process_vm(void *p_ctx, uint8 write_dir)
 {
     int32  pid   = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
@@ -37412,20 +37445,54 @@ static int32 lx_process_vm(void *p_ctx, uint8 write_dir)
     int32  li = 0;
     int32  ri = 0;
     int32  total = 0;
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    arkrtos_task_t *ptask = 0;
+    uint32 tspace = 0u;
+#endif
 
     if(flags != 0u)
     {
         return -LX_EINVAL;
-    }
-    if(pid != (int32)arkrtos_current_task_id)
-    {
-        return -LX_ESRCH;
     }
     if((lcnt < 0) || (rcnt < 0) ||
        ((uint32)lcnt > (uint32)LX_IOV_MAX) ||
        ((uint32)rcnt > (uint32)LX_IOV_MAX))
     {
         return -LX_EINVAL;
+    }
+    /* 任一方 iov 数为 0：WSL 6.18 实测返回 0，且先于 pid 查找
+     * （badpid + 0 + 0 -> 0）。范围非法已在上一步拒绝。 */
+    if((lcnt == 0) || (rcnt == 0))
+    {
+        return 0;
+    }
+    if(pid != (int32)arkrtos_current_task_id)
+    {
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+        int32 tslot;
+
+        if((pid <= 0) || (pid > (int32)ARKRTOS_TASK_MAX_NUM))
+        {
+            return -LX_ESRCH;
+        }
+        if(arkrtos_task_table[pid - 1].status == ARKRTOS_TASK_INVALID)
+        {
+            return -LX_ESRCH;   /* 已退出 / 从未注册 */
+        }
+        tslot = lx_proc_find(pid);
+        if(tslot < 0)
+        {
+            return -LX_ESRCH;   /* 任务没有进程状态，够不到 */
+        }
+        if(s_proc[(uint32)tslot].dumpable == 0u)
+        {
+            return -LX_EPERM;   /* 与 pidfd_getfd 同口径 */
+        }
+        ptask  = &arkrtos_task_table[pid - 1];
+        tspace = arkrtos_paging_space_of(ptask);
+#else
+        return -LX_ESRCH;
+#endif
     }
     for(;;)
     {
@@ -37475,6 +37542,17 @@ static int32 lx_process_vm(void *p_ctx, uint8 write_dir)
             {
                 return (total > 0) ? total : -LX_EFAULT;
             }
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+            if(ptask != 0)
+            {
+                if(lx_pvm_xcopy(ptask, tspace, 1u, buf,
+                                rbase + rdone, n) != 0)
+                {
+                    return (total > 0) ? total : -LX_EFAULT;
+                }
+            }
+            else
+#endif
             if(arkrtos_copy_to_user((void *)(rbase + rdone), buf, n) != 0)
             {
                 return (total > 0) ? total : -LX_EFAULT;
@@ -37482,14 +37560,31 @@ static int32 lx_process_vm(void *p_ctx, uint8 write_dir)
         }
         else
         {
-            if(arkrtos_copy_from_user(buf,
-                                      (const void *)(rbase + rdone), n) != 0)
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+            if(ptask != 0)
             {
-                return (total > 0) ? total : -LX_EFAULT;
+                if(lx_pvm_xcopy(ptask, tspace, 0u, buf,
+                                rbase + rdone, n) != 0)
+                {
+                    return (total > 0) ? total : -LX_EFAULT;
+                }
+                if(arkrtos_copy_to_user((void *)(lbase + ldone), buf, n) != 0)
+                {
+                    return (total > 0) ? total : -LX_EFAULT;
+                }
             }
-            if(arkrtos_copy_to_user((void *)(lbase + ldone), buf, n) != 0)
+            else
+#endif
             {
-                return (total > 0) ? total : -LX_EFAULT;
+                if(arkrtos_copy_from_user(buf,
+                                          (const void *)(rbase + rdone), n) != 0)
+                {
+                    return (total > 0) ? total : -LX_EFAULT;
+                }
+                if(arkrtos_copy_to_user((void *)(lbase + ldone), buf, n) != 0)
+                {
+                    return (total > 0) ? total : -LX_EFAULT;
+                }
             }
         }
         ldone += n;
@@ -51814,8 +51909,6 @@ void arkrtos_linux_abi_reset(void)
      * 但对象表要清干净，否则上一个程序遗留的环会占住表项、让 setup 撞 -ENFILE）。 */
     for(i = 0u; i < (uint32)LX_URING_MAX; i++)
     {
-        uint32 k;
-
         for(k = 0u; k < (uint32)sizeof(s_uring[i]); k++)
         {
             ((uint8 *)&s_uring[i])[k] = 0u;
@@ -51835,8 +51928,6 @@ void arkrtos_linux_abi_reset(void)
      * 撞上 -ENFILE（表项被上一个程序的残骸占住）。 */
     for(i = 0u; i < (uint32)LX_BPF_MAP_MAX; i++)
     {
-        uint32 k;
-
         for(k = 0u; k < (uint32)sizeof(s_bpf_map[i]); k++)
         {
             ((uint8 *)&s_bpf_map[i])[k] = 0u;
@@ -51844,8 +51935,6 @@ void arkrtos_linux_abi_reset(void)
     }
     for(i = 0u; i < (uint32)LX_BPF_PROG_MAX; i++)
     {
-        uint32 k;
-
         for(k = 0u; k < (uint32)sizeof(s_bpf_prog[i]); k++)
         {
             ((uint8 *)&s_bpf_prog[i])[k] = 0u;
@@ -51857,8 +51946,6 @@ void arkrtos_linux_abi_reset(void)
      * 不清就会让下一个程序撞上 -ENFILE。 */
     for(i = 0u; i < (uint32)LX_SECMEM_MAX; i++)
     {
-        uint32 k;
-
         for(k = 0u; k < (uint32)sizeof(s_secmem[i]); k++)
         {
             ((uint8 *)&s_secmem[i])[k] = 0u;
@@ -51870,8 +51957,6 @@ void arkrtos_linux_abi_reset(void)
      * 的残骸占住）。 */
     for(i = 0u; i < (uint32)LX_PIDFD_MAX; i++)
     {
-        uint32 k;
-
         for(k = 0u; k < (uint32)sizeof(s_pidfd[i]); k++)
         {
             ((uint8 *)&s_pidfd[i])[k] = 0u;
@@ -51882,8 +51967,6 @@ void arkrtos_linux_abi_reset(void)
      * 但对象池的 used/refs/seq 还挂着，不清会让下一个程序撞 -ENFILE）。 */
     for(i = 0u; i < (uint32)LX_PERF_MAX; i++)
     {
-        uint32 k;
-
         for(k = 0u; k < (uint32)sizeof(s_perf[i]); k++)
         {
             ((uint8 *)&s_perf[i])[k] = 0u;
@@ -51895,8 +51978,6 @@ void arkrtos_linux_abi_reset(void)
      * 对象池的 used/refs/n_rules 还挂着，不清会让下一个程序撞 -ENFILE。 */
     for(i = 0u; i < (uint32)LX_LL_MAX; i++)
     {
-        uint32 k;
-
         for(k = 0u; k < (uint32)sizeof(s_ll[i]); k++)
         {
             ((uint8 *)&s_ll[i])[k] = 0u;
@@ -51906,8 +51987,6 @@ void arkrtos_linux_abi_reset(void)
     /* T76：userfaultfd 对象池随镜像作废（fd 表已由 lx_proc_zero 清空）。 */
     for(i = 0u; i < (uint32)LX_UFFD_MAX; i++)
     {
-        uint32 k;
-
         for(k = 0u; k < (uint32)sizeof(s_uffd[i]); k++)
         {
             ((uint8 *)&s_uffd[i])[k] = 0u;
@@ -51920,7 +51999,6 @@ void arkrtos_linux_abi_reset(void)
      * 会让它撞上同一个 cookie 拿到别人的完成事件）。 */
     for(i = 0u; i < (uint32)LX_AIO_CTX_MAX; i++)
     {
-        uint32 k;
         s_aio[i].used      = 0u;
         s_aio[i].cookie    = 0ull;
         s_aio[i].nr_events = 0u;

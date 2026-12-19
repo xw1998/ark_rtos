@@ -1009,8 +1009,40 @@ arkrtos_task_t arkrtos_task_table[ARKRTOS_TASK_MAX_NUM];
 
 #if (ARKRTOS_USE_PAGING == 1) && (ARKRTOS_USE_LINUX_FUTEX != 1) && \
     (ARKRTOS_USE_LINUX_SELECT != 1) && (ARKRTOS_USE_LINUX_SOCKET != 1)
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+/* T85：process_vm_readv/writev 跨进程的宿主分页空间桩。
+ * 每个空间一份独立后备窗口（g_sim_win），让「切到目标空间再拷贝」
+ * 真落到目标空间而不是父进程的 g_user；activate 记账切到哪、有没有
+ * 恢复；g_sim_act_fail 可造装不上空间的失败面；g_sim_task_space_on
+ * 打开后 arkrtos_paging_space_of 按任务查表（默认仍走 g_space_of_val）。 */
+#define T85_SIM_SPACES      (4u)
+arkrtos_task_t arkrtos_task_table[ARKRTOS_TASK_MAX_NUM];
+static uint8  g_sim_win[T85_SIM_SPACES][U_SIZE];
+static uint32 g_sim_task_space[ARKRTOS_TASK_MAX_NUM];
+uint8  g_sim_task_space_on;
+uint32 g_sim_cur_space;
+uint32 g_sim_act_calls;
+uint32 g_sim_act_last;
+uint32 g_sim_act_fail;
+uint32 g_sim_xcopy_calls;
+int32  g_sim_copy_budget = -1;
+static int32 t85_sim_copy(arkrtos_task_t *p_task, const void *kern,
+                          const void *user, uint32 len, uint8 write);
+#endif
+
 uint32 arkrtos_paging_space_of(arkrtos_task_t *p_task)
 {
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    if(g_sim_task_space_on != 0u)
+    {
+        if((p_task >= &arkrtos_task_table[0]) &&
+           (p_task < &arkrtos_task_table[ARKRTOS_TASK_MAX_NUM]))
+        {
+            uint32 idx = (uint32)(p_task - arkrtos_task_table);
+            return g_sim_task_space[idx];
+        }
+    }
+#endif
     (void)p_task;
     return (uint32)g_space_of_val;
 }
@@ -1038,15 +1070,122 @@ uint32 arkrtos_paging_pair_pa(uint32 space, uint32 idx)
 }
 #endif
 
+#if (ARKRTOS_USE_LINUX_FORK == 1) && (ARKRTOS_USE_PAGING == 1)
+/* T85：按空间隔离的宿主拷贝桩。判据与真机 arkrtos_paging_user_copy 同口径：
+ * -2 无用户窗口/内核任务；-4 当前装着的不是目标任务的地址空间；-3 地址不在
+ * 允许窗口内（写方向只认数据窗口 rom 只读）或拷贝预算耗尽。 */
+static int32 t85_sim_copy(arkrtos_task_t *p_task, const void *kern,
+                          const void *user, uint32 len, uint8 write)
+{
+    unsigned long uva = (unsigned long)(uintptr_t)user;
+    uint32 space;
+    unsigned long off;
+
+    if((p_task == 0) || (p_task->is_priv != 0u))
+    {
+        return -2;
+    }
+    if((p_task->rom_start == 0ul) && (p_task->ram_start == 0ul))
+    {
+        return -2;
+    }
+    space = arkrtos_paging_space_of(p_task);
+    if(space != g_sim_cur_space)
+    {
+        return -4;
+    }
+    if(space >= T85_SIM_SPACES)
+    {
+        return -3;
+    }
+    if((uva >= p_task->ram_start) &&
+       ((uva - p_task->ram_start) < (unsigned long)p_task->ram_size) &&
+       ((unsigned long)len <=
+        ((unsigned long)p_task->ram_size - (uva - p_task->ram_start))))
+    {
+        /* 数据窗口可读可写 */
+    }
+    else if((write == 0u) && (uva >= p_task->rom_start) &&
+            ((uva - p_task->rom_start) < (unsigned long)p_task->rom_size) &&
+            ((unsigned long)len <=
+             ((unsigned long)p_task->rom_size - (uva - p_task->rom_start))))
+    {
+        /* 代码窗口只读 */
+    }
+    else
+    {
+        return -3;
+    }
+    if((uva < U_BASE) || ((uva - U_BASE) > (unsigned long)U_SIZE))
+    {
+        return -3;
+    }
+    off = uva - U_BASE;
+    if((unsigned long)len > ((unsigned long)U_SIZE - off))
+    {
+        return -3;
+    }
+    if(g_sim_copy_budget == 0)
+    {
+        return -3;
+    }
+    if(g_sim_copy_budget > 0)
+    {
+        g_sim_copy_budget--;
+    }
+    if(write != 0u)
+    {
+        memcpy(&g_sim_win[space][off], kern, (size_t)len);
+    }
+    else
+    {
+        union { const void *c; void *v; } dst;
+
+        dst.c = kern;
+        memcpy(dst.v, &g_sim_win[space][off], (size_t)len);
+    }
+    return 0;
+}
+
+uint32 arkrtos_paging_space_current(void)
+{
+    return g_sim_cur_space;
+}
+
+int32 arkrtos_paging_space_activate(uint32 space)
+{
+    g_sim_act_calls++;
+    g_sim_act_last = space;
+    if((g_sim_act_fail != 0u) || (space >= T85_SIM_SPACES))
+    {
+        return -1;
+    }
+    g_sim_cur_space = space;
+    return 0;
+}
+
+int32 arkrtos_copy_from_user_task(arkrtos_task_t *p_task, void *dst,
+                                  const void *usrc, uint32 len)
+{
+    g_sim_xcopy_calls++;
+    return t85_sim_copy(p_task, dst, usrc, len, 0u);
+}
+
+int32 arkrtos_copy_to_user_task(arkrtos_task_t *p_task, void *udst,
+                                const void *src, uint32 len)
+{
+    g_sim_xcopy_calls++;
+    return t85_sim_copy(p_task, src, udst, len, 1u);
+}
+#endif /* FORK && PAGING */
+
 #if (ARKRTOS_USE_LINUX_FORK == 1) && (ARKRTOS_USE_LINUX_FUTEX != 1) && \
     (ARKRTOS_USE_LINUX_SELECT != 1) && (ARKRTOS_USE_LINUX_SOCKET != 1)
 /* ---------------- fork / clone3 的前提桩（T12） ----------------
  * FORK 档只链接 linux_abi.c：任务表与「真正 fork 一份地址空间」的装载器
  * 都由用例给。clone 的落点只是 plumb 一个子任务号 + 一个空间号，子进程
  * 现场由装载器在真机上改；这里断言的是「翻译层把 clone3 的字段摆对了」，
- * 不是「真 fork 能跑」。 */
-arkrtos_task_t arkrtos_task_table[ARKRTOS_TASK_MAX_NUM];
-
+ * 不是「真 fork 能跑」。任务表 arkrtos_task_table 在上面的 T85 分页桩块里定义。 */
 int32  g_elf_fork_calls;
 int32  g_elf_fork_rc = ARKRTOS_ELF_OK;
 int32  g_elf_fork_child = 2;
@@ -68072,7 +68211,196 @@ static void __attribute__((unused)) t84_l_raw(t_ctx *c)
     (void)t84_close(c, r1, "T84: raw 用例 close r1 -> 0");
     ck_ret(c, 0, "T84: raw 用例 close r1 是 0");
 }
+
+static void __attribute__((unused)) t84_m_extra(t_ctx *c)
+{
+    int32 d1;
+    int32 d2;
+    int32 d3;
+    int32 st;
+    int32 srv;
+    int32 cl1;
+    int32 cl2;
+    int32 cl3;
+    int32 cl4;
+    int32 cl5;
+    uint32 i;
+
+    /* M1：sendto 目标类型不对 / 坏缓冲、getsockopt 坏指针、未监听 accept */
+    t84_reset(c);
+    d1 = t84_sock(c, T_SOCK_DGRAM | T_SOCK_NONBLOCK, 0UL, "T84: M1 d1");
+    st = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: M1 st");
+    (void)t84_sa_path(T84_SA, "/m1");
+    (void)t84_bind(c, d1, u_ptr(T84_SA), 6UL, "T84: M1 d1 bind /m1 -> 0");
+    (void)t84_sa_path(T84_SA, "/mst");
+    (void)t84_bind(c, st, u_ptr(T84_SA), 7UL, "T84: M1 st bind /mst -> 0");
+
+    t84_put(T84_BUF, "pq", 2u);
+    (void)t84_sa_path(T84_SA, "/mst");
+    (void)t84_sendto(c, d1, T84_BUF, 2u, 0UL, u_ptr(T84_SA), 7UL,
+                     "T84: DGRAM sendto STREAM 目标 -> -EPROTOTYPE");
+    ck_ret(c, -T_EPROTOTYPE, "T84: DGRAM sendto STREAM 目标是 -EPROTOTYPE");
+
+    (void)t84_sa_path(T84_SA, "/m1");
+    (void)call6(c, T_NR_SENDTO, (unsigned long)d1, T84_BAD, 2UL, 0UL,
+                u_ptr(T84_SA), 6UL);
+    ck_ret(c, -T_EFAULT, "T84: DGRAM sendto 坏用户缓冲 -> -EFAULT");
+
+    (void)call6(c, T_NR_GETSOCKOPT, (unsigned long)st,
+                (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_TYPE,
+                T84_BAD, u_ptr(T84_LEN), 0UL);
+    ck_ret(c, -T_EFAULT, "T84: getsockopt val 不可写 -> -EFAULT");
+    (void)call6(c, T_NR_GETSOCKOPT, (unsigned long)st,
+                (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_TYPE,
+                u_ptr(T84_VAL), T84_BAD, 0UL);
+    ck_ret(c, -T_EFAULT, "T84: getsockopt lenp 不可写 -> -EFAULT");
+
+    (void)t84_accept(c, st, "T84: 未监听 STREAM accept -> -EINVAL");
+    ck_ret(c, -T_EINVAL, "T84: 未监听 STREAM accept 是 -EINVAL");
+
+    /* M2：DGRAM connect 到已关闭的名字 -> -ECONNREFUSED */
+    t84_reset(c);
+    d1 = t84_sock(c, T_SOCK_DGRAM | T_SOCK_NONBLOCK, 0UL, "T84: M2 d1");
+    (void)t84_sa_path(T84_SA, "/mc");
+    (void)t84_bind(c, d1, u_ptr(T84_SA), 6UL, "T84: M2 d1 bind /mc -> 0");
+    (void)t84_close(c, d1, "T84: M2 close d1 -> 0");
+    d2 = t84_sock(c, T_SOCK_DGRAM | T_SOCK_NONBLOCK, 0UL, "T84: M2 d2");
+    (void)t84_sa_path(T84_SA, "/mc");
+    (void)t84_connect(c, d2, u_ptr(T84_SA), 6UL,
+                      "T84: DGRAM connect 已关闭名字 -> -ECONNREFUSED");
+    ck_ret(c, -T_ECONNREFUSED, "T84: DGRAM connect 已关闭名字是 -ECONNREFUSED");
+
+    /* M3：监听挂起队列满（LX_UNX_PEND_MAX=4），第 5 个非阻塞 connect -> -EAGAIN */
+    t84_reset(c);
+    srv = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: M3 srv");
+    (void)t84_sa_path(T84_SA, "/ps");
+    (void)t84_bind(c, srv, u_ptr(T84_SA), 6UL, "T84: M3 srv bind /ps -> 0");
+    (void)t84_listen(c, srv, 8UL, "T84: M3 srv listen -> 0");
+    cl1 = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: M3 cl1");
+    (void)t84_connect(c, cl1, u_ptr(T84_SA), 6UL, "T84: M3 cl1 connect -> 0");
+    ck_ret(c, 0, "T84: M3 cl1 connect 是 0");
+    cl2 = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: M3 cl2");
+    (void)t84_connect(c, cl2, u_ptr(T84_SA), 6UL, "T84: M3 cl2 connect -> 0");
+    ck_ret(c, 0, "T84: M3 cl2 connect 是 0");
+    cl3 = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: M3 cl3");
+    (void)t84_connect(c, cl3, u_ptr(T84_SA), 6UL, "T84: M3 cl3 connect -> 0");
+    ck_ret(c, 0, "T84: M3 cl3 connect 是 0");
+    cl4 = t84_sock(c, T_SOCK_STREAM, 0UL, "T84: M3 cl4");
+    (void)t84_connect(c, cl4, u_ptr(T84_SA), 6UL, "T84: M3 cl4 connect -> 0");
+    ck_ret(c, 0, "T84: M3 cl4 connect 是 0");
+    cl5 = t84_sock(c, T_SOCK_STREAM | T_SOCK_NONBLOCK, 0UL, "T84: M3 cl5");
+    (void)t84_connect(c, cl5, u_ptr(T84_SA), 6UL,
+                      "T84: 非阻塞 connect 挂起队列满 -> -EAGAIN");
+    ck_ret(c, -T_EAGAIN, "T84: 非阻塞 connect 挂起队列满是 -EAGAIN");
+
+    /* M4：命名 DGRAM 的 sendmsg / recvmsg 全支 */
+    t84_reset(c);
+    d1 = t84_sock(c, T_SOCK_DGRAM | T_SOCK_NONBLOCK, 0UL, "T84: M4 d1");
+    d2 = t84_sock(c, T_SOCK_DGRAM | T_SOCK_NONBLOCK, 0UL, "T84: M4 d2");
+    d3 = t84_sock(c, T_SOCK_DGRAM, 0UL, "T84: M4 d3");
+    (void)t84_sa_path(T84_SA, "/s1");
+    (void)t84_bind(c, d1, u_ptr(T84_SA), 6UL, "T84: M4 d1 bind /s1 -> 0");
+    (void)t84_sa_path(T84_SA, "/s2");
+    (void)t84_bind(c, d2, u_ptr(T84_SA), 6UL, "T84: M4 d2 bind /s2 -> 0");
+
+    /* 未连接 DGRAM sendmsg 带 msg_name -> 目标队列 */
+    u_put_str(T_IO_OFF, "hi");
+    t_iov_set(0u, u_ptr(T_IO_OFF), 2UL);
+    (void)t84_sa_path(T84_SA, "/s2");
+    msg_build(T_MSG_A_OFF, u_ptr(T84_SA), 6UL, u_ptr(T_IOV_OFF), 1UL,
+              0UL, 0UL, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)d1, u_ptr(T_MSG_A_OFF), 0UL, 0UL);
+    ck_ret(c, 2, "T84: DGRAM sendmsg 带 msg_name -> 2");
+
+    /* 目标 recvmsg 带 msg_name：数据 + 来源地址写回 */
+    memset(&g_user[T84_SAOUT], 0xEE, 160u);
+    memset(&g_user[T84_BUF2], 0, 8u);
+    t_iov_set(0u, u_ptr(T84_BUF2), 8UL);
+    msg_build(T_MSG_A_OFF, u_ptr(T84_SAOUT), 108UL, u_ptr(T_IOV_OFF), 1UL,
+              0UL, 0UL, 0UL);
+    (void)call(c, T_NR_RECVMSG, (unsigned long)d2, u_ptr(T_MSG_A_OFF), 0UL, 0UL);
+    ck_ret(c, 2, "T84: DGRAM recvmsg 带 msg_name -> 2");
+    t84_is_str(T84_BUF2, "hi", 2u, "T84: DGRAM recvmsg 收到 hi");
+    ck_u((unsigned long)u_get32(T_MSG_A_OFF + T_MSG_OFF_NAMELEN), 6u,
+         "T84: DGRAM recvmsg 来源总长写回 6");
+    t84_is_path(T84_SAOUT, "/s1", "T84: DGRAM recvmsg 来源 /s1");
+
+    /* 已连接 DGRAM sendmsg 不带 name -> 发到固定对端 */
+    (void)t84_sa_path(T84_SA, "/s2");
+    (void)t84_connect(c, d1, u_ptr(T84_SA), 6UL, "T84: M4 d1 connect /s2 -> 0");
+    ck_ret(c, 0, "T84: M4 d1 connect /s2 是 0");
+    u_put_str(T_IO_OFF, "ok");
+    t_iov_set(0u, u_ptr(T_IO_OFF), 2UL);
+    msg_build(T_MSG_A_OFF, 0UL, 0UL, u_ptr(T_IOV_OFF), 1UL, 0UL, 0UL, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)d1, u_ptr(T_MSG_A_OFF), 0UL, 0UL);
+    ck_ret(c, 2, "T84: 已连接 DGRAM sendmsg 无 name -> 2");
+    (void)t84_recvfrom(c, d2, T84_BUF2, 8u, 0UL, 0UL, 0UL,
+                       "T84: M4 d2 recvfrom -> 2");
+    ck_ret(c, 2, "T84: M4 d2 收到已连接 sendmsg 的 2 字节");
+    t84_is_str(T84_BUF2, "ok", 2u, "T84: M4 d2 收到 ok");
+
+    /* 未连接 DGRAM sendmsg 无 name -> -ENOTCONN */
+    u_put_str(T_IO_OFF, "zz");
+    t_iov_set(0u, u_ptr(T_IO_OFF), 2UL);
+    msg_build(T_MSG_A_OFF, 0UL, 0UL, u_ptr(T_IOV_OFF), 1UL, 0UL, 0UL, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)d3, u_ptr(T_MSG_A_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ENOTCONN, "T84: 未连接 DGRAM sendmsg 无 name -> -ENOTCONN");
+
+    /* 控制消息非空 -> -EOPNOTSUPP */
+    msg_build(T_MSG_A_OFF, 0UL, 0UL, u_ptr(T_IOV_OFF), 1UL, u_ptr(T84_VAL), 4UL, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)d3, u_ptr(T_MSG_A_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EOPNOTSUPP, "T84: DGRAM sendmsg 带控制消息 -> -EOPNOTSUPP");
+
+    /* 坏 msg_name 指针 -> -EFAULT */
+    (void)t84_sa_path(T84_SA, "/s2");
+    msg_build(T_MSG_A_OFF, T84_BAD, 6UL, u_ptr(T_IOV_OFF), 1UL, 0UL, 0UL, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)d3, u_ptr(T_MSG_A_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T84: DGRAM sendmsg 坏 msg_name -> -EFAULT");
+
+    /* 坏 iovec 表指针 -> -EFAULT */
+    msg_build(T_MSG_A_OFF, u_ptr(T84_SA), 6UL, T84_BAD, 1UL, 0UL, 0UL, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)d3, u_ptr(T_MSG_A_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T84: DGRAM sendmsg 坏 iovec 表 -> -EFAULT");
+
+    /* iovec 基址不可读（gather 失败） -> -EFAULT */
+    t_iov_set(0u, T84_BAD, 2UL);
+    msg_build(T_MSG_A_OFF, u_ptr(T84_SA), 6UL, u_ptr(T_IOV_OFF), 1UL, 0UL, 0UL, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)d3, u_ptr(T_MSG_A_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T84: DGRAM sendmsg 坏 iovec 基址 -> -EFAULT");
+
+    /* 填满 d2 队列（4 条），MSG_DONTWAIT 满队列 -> -EAGAIN */
+    u_put_str(T_IO_OFF, "x");
+    t_iov_set(0u, u_ptr(T_IO_OFF), 1UL);
+    (void)t84_sa_path(T84_SA, "/s2");
+    for(i = 0u; i < 4u; i++)
+    {
+        (void)t84_sendto(c, d3, T_IO_OFF, 1u, 0UL, u_ptr(T84_SA), 6UL,
+                         "T84: M4 填满 d2 队列第 N 条 -> 1");
+        ck_ret(c, 1, "T84: M4 DGRAM 入队返回 1");
+    }
+    msg_build(T_MSG_A_OFF, u_ptr(T84_SA), 6UL, u_ptr(T_IOV_OFF), 1UL, 0UL, 0UL, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)d3, u_ptr(T_MSG_A_OFF),
+               T_MSG_DONTWAIT, 0UL);
+    ck_ret(c, -T_EAGAIN, "T84: 满队列 sendmsg MSG_DONTWAIT -> -EAGAIN");
+
+    /* 阻塞满队列：登记重放挂起；有未屏蔽待投递信号 -> -EINTR */
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    (void)call(c, T_NR_SENDMSG, (unsigned long)d3, u_ptr(T_MSG_A_OFF), 0UL, 0UL);
+    ck_pending(c, "T84: 满队列阻塞 sendmsg 挂起");
+    ck_u((unsigned long)g_block_calls, 1u, "T84: 满队列 sendmsg 挂起睡一次");
+    ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0,
+       "T84: M4 给 SIGUSR1 装不可投递处理函数");
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+    g_block_calls = 0;
+    (void)call(c, T_NR_SENDMSG, (unsigned long)d3, u_ptr(T_MSG_A_OFF), 0UL, 0UL);
+    ck_ret(c, -T_EINTR, "T84: 满队列 sendmsg 遇待投递信号 -> -EINTR");
+    ck_u((unsigned long)g_block_calls, 0u, "T84: -EINTR 时不睡");
+    ck(sig_install_act(c, 10u, 1UL, 0UL, 0UL) == 0, "T84: M4 把 SIGUSR1 改成 SIG_IGN");
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+}
 #endif /* ARKRTOS_USE_LINUX_SOCKET == 1 */
+
 
 static void __attribute__((unused)) t_t84(t_ctx *c)
 {
@@ -68089,6 +68417,7 @@ static void __attribute__((unused)) t_t84(t_ctx *c)
     t84_j_dup(c);
     t84_k_cap(c);
     t84_l_raw(c);
+    t84_m_extra(c);
     arkrtos_current_task_id = 7;
     g_restart_rc = -1;
     g_block_calls = 0;
@@ -68101,6 +68430,463 @@ static void __attribute__((unused)) t_t84(t_ctx *c)
 #endif
 }
 /* T84-END */
+/* T85-BEGIN：process_vm_readv/writev 跨进程（FORK 档） */
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+#define T85_LIOV     (0xC0000u)
+#define T85_RIOV     (0xC0100u)
+#define T85_LBUF     (0xC0200u)
+#define T85_RBUF     (0xC0600u)
+#define T85_OFF_A    (0x1000u)
+#define T85_OFF_B    (0x2000u)
+#define T85_ROM_OFF  (U_SIZE / 4u)
+
+static void t85_reset_sim(void)
+{
+    uint32 i;
+
+    memset(arkrtos_task_table, 0, sizeof(arkrtos_task_table));
+    for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        g_sim_task_space[i] = 0u;
+    }
+    g_sim_task_space_on = 1u;
+    g_sim_cur_space     = 0u;
+    g_sim_act_calls     = 0u;
+    g_sim_act_last      = 0u;
+    g_sim_act_fail      = 0u;
+    g_sim_xcopy_calls   = 0u;
+    g_sim_copy_budget   = -1;
+}
+
+/* 造一个活儿子（pid 2）并绑定进程槽，窗口：ram=[U_BASE, +ram_size)，
+ * rom=[U_BASE+ram_size, +U_SIZE/4)，其余地址是空洞；空间号 g_sim_task_space[1]。 */
+static void t85_child(t_ctx *c, uint32 space, uint32 ram_size)
+{
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T85: clone 出儿子 pid=2");
+    t13_bind(c, 2);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    arkrtos_current_task_id = 7;
+    arkrtos_task_table[1].ram_start = U_BASE;
+    arkrtos_task_table[1].ram_size  = ram_size;
+    arkrtos_task_table[1].rom_start = U_BASE + (unsigned long)ram_size;
+    arkrtos_task_table[1].rom_size  = (uint32)(U_SIZE / 4u);
+    arkrtos_task_table[1].is_priv   = 0u;
+    g_sim_task_space[1] = space;
+    g_sim_task_space[6] = 0u;
+}
+
+static void t85_a_order(t_ctx *c)
+{
+    fresh(c);
+    t85_reset_sim();
+    arkrtos_current_task_id = 7;
+    memset(&g_user[T85_LBUF], 0, 16);
+    memset(&g_user[T85_RBUF], 0, 16);
+    u_put_str(T85_LBUF, "AAAA");
+    iov_put(T85_LIOV, u_ptr(T85_LBUF), 4u);
+    iov_put(T85_RIOV, u_ptr(T85_RBUF), 4u);
+
+    (void)call6x(c, T_NR_PROCESS_VM_READV, 7UL, u_ptr(T85_LIOV), 0UL,
+                u_ptr(T85_RIOV), 0UL, 1UL);
+    ck_ret(c, -T_EINVAL, "T85: flags!=0 且双方 0 iov -> -EINVAL（flags 最先）");
+    (void)call6x(c, T_NR_PROCESS_VM_WRITEV, 7UL, u_ptr(T85_LIOV), 1UL,
+                u_ptr(T85_RIOV), 1UL, 1UL);
+    ck_ret(c, -T_EINVAL, "T85: flags!=0 -> -EINVAL");
+    (void)call5(c, T_NR_PROCESS_VM_READV, 7UL, u_ptr(T85_LIOV),
+                0xFFFFFFFFUL, u_ptr(T85_RIOV), 1UL);
+    ck_ret(c, -T_EINVAL, "T85: lcnt<0 -> -EINVAL");
+    (void)call5(c, T_NR_PROCESS_VM_READV, 7UL, u_ptr(T85_LIOV), 1UL,
+                u_ptr(T85_RIOV), 0xFFFFFFFFUL);
+    ck_ret(c, -T_EINVAL, "T85: rcnt<0 -> -EINVAL");
+    (void)call5(c, T_NR_PROCESS_VM_READV, 7UL, u_ptr(T85_LIOV), 1025UL,
+                u_ptr(T85_RIOV), 1UL);
+    ck_ret(c, -T_EINVAL, "T85: lcnt>IOV_MAX -> -EINVAL");
+    (void)call5(c, T_NR_PROCESS_VM_READV, 7UL, u_ptr(T85_LIOV), 1UL,
+                u_ptr(T85_RIOV), 1025UL);
+    ck_ret(c, -T_EINVAL, "T85: rcnt>IOV_MAX -> -EINVAL");
+    (void)call5(c, T_NR_PROCESS_VM_READV, 7UL, u_ptr(T85_LIOV), 1025UL,
+                u_ptr(T85_RIOV), 0UL);
+    ck_ret(c, -T_EINVAL, "T85: 范围非法先于 0 早退 -> -EINVAL");
+
+    (void)call5(c, T_NR_PROCESS_VM_READV, 7UL, u_ptr(T85_LIOV), 0UL,
+                u_ptr(T85_RIOV), 0UL);
+    ck_ret(c, 0, "T85: 双方 0 iov -> 0");
+    (void)call5(c, T_NR_PROCESS_VM_READV, 7UL, 0UL, 0UL, 0UL, 1UL);
+    ck_ret(c, 0, "T85: lcnt=0（坏指针也不访问）-> 0");
+    (void)call5(c, T_NR_PROCESS_VM_WRITEV, 7UL, u_ptr(T85_LIOV), 1UL,
+                0UL, 0UL);
+    ck_ret(c, 0, "T85: rcnt=0 -> 0");
+    (void)call5(c, T_NR_PROCESS_VM_READV, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T85: pid=0 + 双方 0 iov -> 0（先于 pid 查找）");
+    (void)call5(c, T_NR_PROCESS_VM_WRITEV, 8UL, 0UL, 0UL, 0UL, 1UL);
+    ck_ret(c, 0, "T85: 坏 pid + 任一方 0 -> 0");
+
+    (void)call5(c, T_NR_PROCESS_VM_READV, 0UL, u_ptr(T85_LIOV), 1UL,
+                u_ptr(T85_RIOV), 1UL);
+    ck_ret(c, -T_ESRCH, "T85: pid=0 -> -ESRCH");
+    (void)call5(c, T_NR_PROCESS_VM_READV, 0xFFFFFFFFUL, u_ptr(T85_LIOV), 1UL,
+                u_ptr(T85_RIOV), 1UL);
+    ck_ret(c, -T_ESRCH, "T85: pid=-1 -> -ESRCH");
+    (void)call5(c, T_NR_PROCESS_VM_READV,
+                (unsigned long)ARKRTOS_TASK_MAX_NUM + 1UL,
+                u_ptr(T85_LIOV), 1UL, u_ptr(T85_RIOV), 1UL);
+    ck_ret(c, -T_ESRCH, "T85: pid 越界 -> -ESRCH");
+    (void)call5(c, T_NR_PROCESS_VM_READV, 8UL, u_ptr(T85_LIOV), 1UL,
+                u_ptr(T85_RIOV), 1UL);
+    ck_ret(c, -T_ESRCH, "T85: 任务槽 INVALID -> -ESRCH");
+    arkrtos_task_table[3].status = ARKRTOS_TASK_READY;
+    (void)call5(c, T_NR_PROCESS_VM_READV, 4UL, u_ptr(T85_LIOV), 1UL,
+                u_ptr(T85_RIOV), 1UL);
+    ck_ret(c, -T_ESRCH, "T85: 活任务但未绑定进程槽 -> -ESRCH");
+    ck(g_sim_act_calls == 0u, "T85: 判序失败/早退都没切空间");
+    ck(g_sim_xcopy_calls == 0u, "T85: 判序失败/早退都没调跨空间拷贝");
+    ck(g_user[T85_RBUF] == 0u, "T85: 目标窗口哨兵未被改");
+}
+
+static void t85_b_self(t_ctx *c)
+{
+    fresh(c);
+    t85_reset_sim();
+    arkrtos_current_task_id = 7;
+    u_put_str(T85_LBUF, "XY");
+    memset(&g_user[T85_RBUF], 0, 8);
+    iov_put(T85_LIOV, u_ptr(T85_LBUF), 2u);
+    iov_put(T85_RIOV, u_ptr(T85_RBUF), 2u);
+    (void)call5(c, T_NR_PROCESS_VM_WRITEV, 7UL, u_ptr(T85_LIOV), 1UL,
+                u_ptr(T85_RIOV), 1UL);
+    ck_ret(c, 2, "T85: self writev -> 2");
+    ck(g_user[T85_RBUF] == 'X' && g_user[T85_RBUF + 1u] == 'Y',
+       "T85: self writev 写到当前窗口");
+    memset(&g_user[T85_LBUF], 0, 8);
+    (void)call5(c, T_NR_PROCESS_VM_READV, 7UL, u_ptr(T85_LIOV), 1UL,
+                u_ptr(T85_RIOV), 1UL);
+    ck_ret(c, 2, "T85: self readv -> 2");
+    ck(g_user[T85_LBUF] == 'X', "T85: self readv 读回当前窗口");
+    ck(g_sim_act_calls == 0u && g_sim_xcopy_calls == 0u,
+       "T85: self 路径不切空间、不走跨进程拷贝");
+
+    /* 自身 dumpable=0 仍允许读写自己 */
+    (void)call(c, T_NR_PRCTL, (unsigned long)T_PR_SET_DUMPABLE, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T85: 自身 PR_SET_DUMPABLE 0 -> 0");
+    (void)call5(c, T_NR_PROCESS_VM_WRITEV, 7UL, u_ptr(T85_LIOV), 1UL,
+                u_ptr(T85_RIOV), 1UL);
+    ck_ret(c, 2, "T85: 自身 dumpable=0 仍可 writev 自己");
+    (void)call(c, T_NR_PRCTL, (unsigned long)T_PR_SET_DUMPABLE, 1UL, 0UL, 0UL);
+}
+
+static void t85_c_cross_rw(t_ctx *c)
+{
+    uint32 i;
+
+    fresh(c);
+    t85_reset_sim();
+    arkrtos_current_task_id = 7;
+    t85_child(c, 1u, (uint32)(U_SIZE / 4u));
+    memset(&g_sim_win[1][T85_OFF_A], 0, 320);
+    memset(&g_sim_win[1][T85_OFF_B], 0, 320);
+    memset(&g_user[T85_LBUF], 0, 320);
+    memset(&g_user[T85_RBUF], 0xCC, 16);
+    memcpy(&g_sim_win[1][T85_OFF_A], "CHILD", 5);
+
+    /* readv(child)：读目标空间窗口，不是父的 g_user */
+    iov_put(T85_LIOV, u_ptr(T85_LBUF), 5u);
+    iov_put(T85_RIOV, u_ptr(T85_OFF_A), 5u);
+    g_sim_act_calls = 0u;
+    g_sim_xcopy_calls = 0u;
+    (void)call5(c, T_NR_PROCESS_VM_READV, 2UL, u_ptr(T85_LIOV), 1UL,
+                u_ptr(T85_RIOV), 1UL);
+    ck_ret(c, 5, "T85: 跨进程 readv -> 5");
+    ck(memcmp(&g_user[T85_LBUF], "CHILD", 5u) == 0,
+       "T85: 跨进程 readv 读到子进程窗口字节");
+    ck(g_sim_act_calls == 2u && g_sim_act_last == 0u &&
+       g_sim_cur_space == 0u,
+       "T85: readv 切到目标空间 1 并恢复 0");
+    ck(g_sim_xcopy_calls == 1u, "T85: readv 走一次目标空间拷贝");
+
+    /* writev(child)：写到子进程窗口，父当前窗口哨兵不动 */
+    memcpy(&g_user[T85_LBUF], "PAREN", 5);
+    iov_put(T85_LIOV, u_ptr(T85_LBUF), 5u);
+    iov_put(T85_RIOV, u_ptr(T85_OFF_B), 5u);
+    g_sim_act_calls = 0u;
+    g_sim_xcopy_calls = 0u;
+    (void)call5(c, T_NR_PROCESS_VM_WRITEV, 2UL, u_ptr(T85_LIOV), 1UL,
+                u_ptr(T85_RIOV), 1UL);
+    ck_ret(c, 5, "T85: 跨进程 writev -> 5");
+    ck(memcmp(&g_sim_win[1][T85_OFF_B], "PAREN", 5u) == 0,
+       "T85: 跨进程 writev 真写进子进程窗口");
+    ck(g_user[T85_RBUF] == 0xCCu, "T85: 父当前窗口未被写给子进程的数据污染");
+    ck(g_sim_act_calls == 2u && g_sim_act_last == 0u &&
+       g_sim_cur_space == 0u,
+       "T85: writev 切到目标空间 1 并恢复 0");
+
+    /* 300 字节按 128 分块：3 块 -> 3 次 xcopy，6 次 activate */
+    for(i = 0u; i < 300u; i++)
+    {
+        g_sim_win[1][T85_OFF_A + i] = (uint8)(i & 0xFFu);
+    }
+    memset(&g_user[T85_LBUF], 0, 320);
+    iov_put(T85_LIOV, u_ptr(T85_LBUF), 300u);
+    iov_put(T85_RIOV, u_ptr(T85_OFF_A), 300u);
+    g_sim_act_calls = 0u;
+    g_sim_xcopy_calls = 0u;
+    (void)call5(c, T_NR_PROCESS_VM_READV, 2UL, u_ptr(T85_LIOV), 1UL,
+                u_ptr(T85_RIOV), 1UL);
+    ck_ret(c, 300, "T85: 跨进程 300 字节 -> 300");
+    ck(g_sim_xcopy_calls == 3u, "T85: 300 字节按 128 分 3 块");
+    ck(g_sim_act_calls == 6u && g_sim_cur_space == 0u,
+       "T85: 每块切空间后恢复，共 6 次 activate");
+    ck(g_user[T85_LBUF] == 0x00u && g_user[T85_LBUF + 127u] == 127u &&
+       g_user[T85_LBUF + 128u] == 128u && g_user[T85_LBUF + 255u] == 255u &&
+       g_user[T85_LBUF + 299u] == (uint8)(299u & 0xFFu),
+       "T85: 跨进程 300 字节内容逐块一致");
+
+    /* 多段本地 iovec + 单段远端 */
+    for(i = 0u; i < 128u; i++)
+    {
+        g_user[T85_LBUF + i] = (uint8)(0xA0u + (i & 0x3Fu));
+        g_sim_win[1][T85_OFF_B + i] = 0u;
+    }
+    iov_put(T85_LIOV, u_ptr(T85_LBUF), 64u);
+    iov_put(T85_LIOV + 8u, u_ptr(T85_LBUF + 64u), 64u);
+    iov_put(T85_RIOV, u_ptr(T85_OFF_B), 128u);
+    (void)call5(c, T_NR_PROCESS_VM_WRITEV, 2UL, u_ptr(T85_LIOV), 2UL,
+                u_ptr(T85_RIOV), 1UL);
+    ck_ret(c, 128, "T85: 两段本地 iovec 跨进程 writev -> 128");
+    ck(memcmp(&g_sim_win[1][T85_OFF_B], &g_user[T85_LBUF], 128u) == 0,
+       "T85: 两段本地 iovec 按序写入子进程窗口");
+    ck(g_sim_cur_space == 0u, "T85: 多段搬运结束恢复空间");
+
+    /* 目标代码窗口只读：readv 允许，writev 拒绝 */
+    memcpy(&g_sim_win[1][T85_ROM_OFF + 0x10u], "ROMDATA", 7);
+    iov_put(T85_LIOV, u_ptr(T85_LBUF), 7u);
+    iov_put(T85_RIOV, u_ptr(T85_ROM_OFF + 0x10u), 7u);
+    (void)call5(c, T_NR_PROCESS_VM_READV, 2UL, u_ptr(T85_LIOV), 1UL,
+                u_ptr(T85_RIOV), 1UL);
+    ck_ret(c, 7, "T85: 读目标 rom 窗口 -> 7");
+    ck(memcmp(&g_user[T85_LBUF], "ROMDATA", 7u) == 0,
+       "T85: 读目标 rom 窗口内容一致");
+    memcpy(&g_user[T85_LBUF], "XXXXXXX", 7);
+    (void)call5(c, T_NR_PROCESS_VM_WRITEV, 2UL, u_ptr(T85_LIOV), 1UL,
+                u_ptr(T85_RIOV), 1UL);
+    ck_ret(c, -T_EFAULT, "T85: 写目标 rom 窗口 -> -EFAULT");
+    ck(memcmp(&g_sim_win[1][T85_ROM_OFF + 0x10u], "ROMDATA", 7u) == 0,
+       "T85: 写目标 rom 被拒后内容未变");
+    ck(g_sim_cur_space == 0u, "T85: 写 rom 失败后空间仍恢复");
+}
+
+static void t85_d_dumpable(t_ctx *c)
+{
+    fresh(c);
+    t85_reset_sim();
+    arkrtos_current_task_id = 7;
+    t85_child(c, 1u, (uint32)(U_SIZE / 4u));
+    memcpy(&g_sim_win[1][T85_OFF_A], "KEEP", 4);
+    memset(&g_user[T85_LBUF], 0, 16);
+    u_put_str(T85_LBUF, "ZZZZ");
+    iov_put(T85_LIOV, u_ptr(T85_LBUF), 4u);
+    iov_put(T85_RIOV, u_ptr(T85_OFF_A), 4u);
+
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_PRCTL, (unsigned long)T_PR_SET_DUMPABLE, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T85: 儿子 PR_SET_DUMPABLE 0 -> 0");
+    arkrtos_current_task_id = 7;
+    g_sim_act_calls = 0u;
+    g_sim_xcopy_calls = 0u;
+    (void)call5(c, T_NR_PROCESS_VM_READV, 2UL, u_ptr(T85_LIOV), 1UL,
+                u_ptr(T85_RIOV), 1UL);
+    ck_ret(c, -T_EPERM, "T85: 跨进程 readv 目标 dumpable=0 -> -EPERM");
+    (void)call5(c, T_NR_PROCESS_VM_WRITEV, 2UL, u_ptr(T85_LIOV), 1UL,
+                u_ptr(T85_RIOV), 1UL);
+    ck_ret(c, -T_EPERM, "T85: 跨进程 writev 目标 dumpable=0 -> -EPERM");
+    ck(memcmp(&g_sim_win[1][T85_OFF_A], "KEEP", 4u) == 0,
+       "T85: dumpable=0 拒绝时目标窗口未改");
+    ck(memcmp(&g_user[T85_LBUF], "ZZZZ", 4u) == 0,
+       "T85: dumpable=0 拒绝时当前窗口未改");
+    ck(g_sim_act_calls == 0u && g_sim_xcopy_calls == 0u,
+       "T85: dumpable=0 在切空间之前就被拒绝");
+}
+
+static void t85_e_fail(t_ctx *c)
+{
+    /* 目标地址落在窗口之外 */
+    fresh(c);
+    t85_reset_sim();
+    arkrtos_current_task_id = 7;
+    t85_child(c, 1u, (uint32)(U_SIZE / 4u));
+    u_put_str(T85_LBUF, "ABCD");
+    iov_put(T85_LIOV, u_ptr(T85_LBUF), 4u);
+    iov_put(T85_RIOV, u_ptr(U_SIZE / 2u), 4u);
+    (void)call5(c, T_NR_PROCESS_VM_READV, 2UL, u_ptr(T85_LIOV), 1UL,
+                u_ptr(T85_RIOV), 1UL);
+    ck_ret(c, -T_EFAULT, "T85: 跨进程 readv 目标地址在窗口外 -> -EFAULT");
+    (void)call5(c, T_NR_PROCESS_VM_WRITEV, 2UL, u_ptr(T85_LIOV), 1UL,
+                u_ptr(T85_RIOV), 1UL);
+    ck_ret(c, -T_EFAULT, "T85: 跨进程 writev 目标地址在窗口外 -> -EFAULT");
+    ck(g_sim_cur_space == 0u, "T85: 越窗失败后空间恢复");
+
+    /* activate(target) 失败：零字节搬运，不调 copy_*_user_task */
+    iov_put(T85_RIOV, u_ptr(T85_OFF_A), 4u);
+    g_sim_act_calls = 0u;
+    g_sim_xcopy_calls = 0u;
+    g_sim_act_fail = 1u;
+    (void)call5(c, T_NR_PROCESS_VM_WRITEV, 2UL, u_ptr(T85_LIOV), 1UL,
+                u_ptr(T85_RIOV), 1UL);
+    ck_ret(c, -T_EFAULT, "T85: activate(目标) 失败 -> -EFAULT");
+    ck(g_sim_act_calls == 1u && g_sim_act_last == 1u,
+       "T85: activate 失败止于第一次切空间");
+    ck(g_sim_xcopy_calls == 0u, "T85: activate 失败时一个字节都不搬");
+    ck(g_sim_cur_space == 0u, "T85: activate 失败不改当前空间");
+    g_sim_act_fail = 0u;
+
+    /* 拷贝失败：空间照常恢复 */
+    g_sim_act_calls = 0u;
+    g_sim_xcopy_calls = 0u;
+    g_sim_copy_budget = 0;
+    (void)call5(c, T_NR_PROCESS_VM_WRITEV, 2UL, u_ptr(T85_LIOV), 1UL,
+                u_ptr(T85_RIOV), 1UL);
+    ck_ret(c, -T_EFAULT, "T85: 跨进程拷贝失败 -> -EFAULT");
+    ck(g_sim_act_calls == 2u && g_sim_act_last == 0u &&
+       g_sim_cur_space == 0u, "T85: 拷贝失败后仍切回原空间");
+    ck(g_sim_xcopy_calls == 1u, "T85: 拷贝失败路径确实调了一次目标拷贝");
+    g_sim_copy_budget = -1;
+
+    /* 多段中后段失败：返回已搬运字节数（部分成功），前段已落目标空间 */
+    fresh(c);
+    t85_reset_sim();
+    arkrtos_current_task_id = 7;
+    t85_child(c, 1u, 0x1000u);       /* ram=[0,0x1000)，rom=[0x1000,..) */
+    memset(&g_sim_win[1][0x0FFC], 0, 16);
+    u_put_str(T85_LBUF, "ABCDEFGH");
+    iov_put(T85_LIOV, u_ptr(T85_LBUF), 4u);
+    iov_put(T85_LIOV + 8u, u_ptr(T85_LBUF + 4u), 4u);
+    /* 远端单段从 ram 末 4 字节起 8 字节：第二块写完越进 rom（写被拒） */
+    iov_put(T85_RIOV, u_ptr(0x0FFCu), 8u);
+    (void)call5(c, T_NR_PROCESS_VM_WRITEV, 2UL, u_ptr(T85_LIOV), 2UL,
+                u_ptr(T85_RIOV), 1UL);
+    ck_ret(c, 4, "T85: 第二块写目标 rom 被拒 -> 返回已搬运 4");
+    ck(memcmp(&g_sim_win[1][0x0FFC], "ABCD", 4u) == 0,
+       "T85: 部分成功的第一段已写进目标窗口");
+    ck(g_user[T85_LBUF] == 'A' && g_user[T85_LBUF + 4u] == 'E',
+       "T85: 部分成功失败时当前窗口内容未被破坏");
+    ck(g_sim_cur_space == 0u, "T85: 部分成功结束恢复空间");
+
+    /* 远端第二段 iovec 指向窗口外：先搬第一段再失败，返回部分字节数 */
+    fresh(c);
+    t85_reset_sim();
+    arkrtos_current_task_id = 7;
+    t85_child(c, 1u, (uint32)(U_SIZE / 4u));
+    memset(&g_sim_win[1][T85_OFF_A], 0, 16);
+    u_put_str(T85_LBUF, "WXYZ");
+    iov_put(T85_LIOV, u_ptr(T85_LBUF), 8u);
+    iov_put(T85_RIOV, u_ptr(T85_OFF_A), 4u);
+    u_put32(T85_RIOV + 8u, (uint32)(U_BASE + U_SIZE + 0x100u));
+    u_put32(T85_RIOV + 12u, 4u);
+    (void)call5(c, T_NR_PROCESS_VM_WRITEV, 2UL, u_ptr(T85_LIOV), 1UL,
+                u_ptr(T85_RIOV), 2UL);
+    ck_ret(c, 4, "T85: 远端第二段越窗 -> 返回已搬运 4");
+    ck(memcmp(&g_sim_win[1][T85_OFF_A], "WXYZ", 4u) == 0,
+       "T85: 部分成功前段内容正确");
+    ck(g_sim_cur_space == 0u, "T85: 远端 iovec 失败后空间恢复");
+
+    /* 坏本地/远端 iovec 指针 */
+    iov_put(T85_LIOV, u_ptr(T85_LBUF), 4u);
+    iov_put(T85_RIOV, u_ptr(T85_OFF_A), 4u);
+    (void)call5(c, T_NR_PROCESS_VM_READV, 2UL, u_ptr(U_SIZE + 0x100u), 1UL,
+                u_ptr(T85_RIOV), 1UL);
+    ck_ret(c, -T_EFAULT, "T85: 跨进程本地 iovec 越窗 -> -EFAULT");
+    (void)call5(c, T_NR_PROCESS_VM_READV, 2UL, u_ptr(T85_LIOV), 1UL,
+                u_ptr(U_SIZE + 0x100u), 1UL);
+    ck_ret(c, -T_EFAULT, "T85: 跨进程远端 iovec 越窗 -> -EFAULT");
+
+    /* 目标内核任务（is_priv）/ 无用户窗口：分页层拒绝 -> -EFAULT */
+    arkrtos_task_table[1].is_priv = 1u;
+    (void)call5(c, T_NR_PROCESS_VM_READV, 2UL, u_ptr(T85_LIOV), 1UL,
+                u_ptr(T85_RIOV), 1UL);
+    ck_ret(c, -T_EFAULT, "T85: 目标 is_priv!=0 -> -EFAULT");
+    arkrtos_task_table[1].is_priv = 0u;
+    arkrtos_task_table[1].ram_start = 0ul;
+    arkrtos_task_table[1].rom_start = 0ul;
+    (void)call5(c, T_NR_PROCESS_VM_READV, 2UL, u_ptr(T85_LIOV), 1UL,
+                u_ptr(T85_RIOV), 1UL);
+    ck_ret(c, -T_EFAULT, "T85: 目标无用户窗口 -> -EFAULT");
+    ck(g_sim_cur_space == 0u, "T85: 分页层拒绝后空间恢复");
+
+    /* 目标退出后再调用 -> -ESRCH */
+    arkrtos_task_table[1].ram_start = U_BASE;
+    arkrtos_task_table[1].ram_size = (uint32)(U_SIZE / 4u);
+    arkrtos_task_table[1].rom_start = U_BASE + (unsigned long)(U_SIZE / 4u);
+    arkrtos_task_table[1].rom_size = (uint32)(U_SIZE / 4u);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 0, 0u, 0u);
+    g_sim_act_calls = 0u;
+    (void)call5(c, T_NR_PROCESS_VM_READV, 2UL, u_ptr(T85_LIOV), 1UL,
+                u_ptr(T85_RIOV), 1UL);
+    ck_ret(c, -T_ESRCH, "T85: 目标退出后 -> -ESRCH");
+    ck(g_sim_act_calls == 0u, "T85: 目标已退出不切空间");
+
+    /* 前一段合法部分成功写入的 "WXYZ" 在此后的失败用例里不得被改写 */
+    ck(memcmp(&g_sim_win[1][T85_OFF_A], "WXYZ", 4u) == 0,
+       "T85: 失败用例未污染目标窗口哨兵");
+
+
+    /* readv 下游失败：目标空间拷贝成功、本地 copy_to_user 失败 -> -EFAULT */
+    fresh(c);
+    t85_reset_sim();
+    arkrtos_current_task_id = 7;
+    t85_child(c, 1u, (uint32)(U_SIZE / 4u));
+    memcpy(&g_sim_win[1][T85_OFF_B], "PQRS", 4);
+    iov_put(T85_LIOV, u_ptr(U_SIZE + 0x100u), 4u);
+    iov_put(T85_RIOV, u_ptr(T85_OFF_B), 4u);
+    g_sim_act_calls = 0u;
+    g_sim_xcopy_calls = 0u;
+    (void)call5(c, T_NR_PROCESS_VM_READV, 2UL, u_ptr(T85_LIOV), 1UL,
+                u_ptr(T85_RIOV), 1UL);
+    ck_ret(c, -T_EFAULT, "T85: readv 本地 iovec 越窗 -> -EFAULT");
+    ck(g_sim_xcopy_calls == 1u, "T85: readv 本地失败前已从目标空间拷贝一块");
+    ck(g_sim_cur_space == 0u, "T85: readv 本地失败后空间恢复");
+
+    /* readv 部分成功：第一段 4 字节落到本地，第二段本地越窗 -> 返回 4 */
+    fresh(c);
+    t85_reset_sim();
+    arkrtos_current_task_id = 7;
+    t85_child(c, 1u, (uint32)(U_SIZE / 4u));
+    memcpy(&g_sim_win[1][T85_OFF_B], "12345678", 8);
+    memset(&g_user[T85_LBUF], 0, 16);
+    iov_put(T85_LIOV, u_ptr(T85_LBUF), 4u);
+    iov_put(T85_LIOV + 8u, u_ptr(U_SIZE + 0x100u), 4u);
+    iov_put(T85_RIOV, u_ptr(T85_OFF_B), 8u);
+    g_sim_xcopy_calls = 0u;
+    (void)call5(c, T_NR_PROCESS_VM_READV, 2UL, u_ptr(T85_LIOV), 2UL,
+                u_ptr(T85_RIOV), 1UL);
+    ck_ret(c, 4, "T85: readv 第二段本地越窗 -> 返回已搬运 4");
+    ck(memcmp(&g_user[T85_LBUF], "1234", 4u) == 0,
+       "T85: readv 部分成功第一段已落本地");
+    ck(g_sim_xcopy_calls == 2u, "T85: readv 部分成功搬了两块");
+    ck(g_sim_cur_space == 0u, "T85: readv 部分成功结束恢复空间");
+}
+
+static void __attribute__((unused)) t_t85(t_ctx *c)
+{
+    t85_a_order(c);
+    t85_b_self(c);
+    t85_c_cross_rw(c);
+    t85_d_dumpable(c);
+    t85_e_fail(c);
+    arkrtos_current_task_id = 7;
+    g_sim_task_space_on = 0u;
+    g_sim_cur_space = 0u;
+    g_sim_act_fail = 0u;
+    g_sim_copy_budget = -1;
+    g_from_budget = -1;
+    g_to_budget = -1;
+}
+#else
+static void __attribute__((unused)) t_t85(t_ctx *c)
+{
+    (void)c;
+}
+#endif
+/* T85-END */
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
 int main(void)
@@ -68261,6 +69047,7 @@ int main(void)
     t_t82(&c);
     t_t83(&c);
     t_t84(&c);
+    t_t85(&c);
 #if (ARKRTOS_USE_PAGING_DEMAND == 1)
     t_mapfixed(&c);
 #endif
