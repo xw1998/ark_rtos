@@ -115,3 +115,10 @@
 - 对 §2.3 字面的订正（不改 §2 冻结数值，仅记实测口径）：§2.3 写「无 `SA_RESTART` handler、`SIG_DFL`/`SIG_IGN` 时回 `-EINTR`」是简化说法，实测实现语义为——`SIG_IGN` 被吞后不打断（挂起后阻塞读继续走重放/挂起路径）；`SIG_DFL`（如 `SIGUSR1`）在 `kill` 返回路径退出记账；用户 handler 投递后入口 `a0`=信号号（10）；`SA_RESTART` 判定先跳过低位 `SIG_IGN`/`SIG_DFL` 再按高位用户 handler 判定（对应 `lx_sig_restart_want`）；`PTRACE_INTERRUPT` 停点 `stop_sig=SIGTRAP(5)`；补测用 `PIPE2` 填满 fd 表覆盖 `lx_fd_install` 失败回滚。
 - 已知差异（与 §1.2 一致，实测后未改口径）：① ptrace 仍有 17 项 `-EOPNOTSUPP`，`GETEVENTMSG` 恒 0，`SECCOMP_GET_*` 恒 `-EACCES`；② `SO_PEERSEC` 恒 `-ENOPROTOOPT`、`SO_PEERGROUPS` 成功长度 0、pidfd 受 `LX_PIDFD_MAX=2` 约束；③ `SA_RESTART` 仅端口支持 restart 且在非 ptrace 停点时生效、黑名单 27 号不重启；④ 作业控制只有 `SIGSTOP`/`SIGCONT`/`SIGKILL` 三条路径、无终端停止语义；⑤ 目录 `SEEK_END` 固定以 `LLONG_MAX` 为尾；⑥ `fanotify` 挂载载荷、`memfd_secret` 硬件级保密、`userfaultfd` 缺页事件源、21 行 `s_lx_unsup[]`、`seccomp` 对自有 SVC 入口不生效、`io_uring WAITID` 不接作业事件、`kill(-1)` 仍 `-ESRCH` 等结构性不可兑现项维持。
 
+
+## 5. 后续订正（T92）
+
+本节只记录后续批次对旧口径的订正，不改上方冻结判据数值。
+
+- **§1.2 第 4 条作业控制**：「只有 `SIGSTOP`…无 `SIGTSTP`/`SIGTTIN`/`SIGTTOU` 终端停止语义」已过时：T92 起 `SIGTSTP`(20)/`SIGTTIN`(21)/`SIGTTOU`(22) 在 FORK 档默认动作同样经 `lx_job_stop` 停住（`WSTOPSIG` 为对应信号），`SIGCONT` 清除目标与本任务未决停止位 19..22（阻塞 pending 的停止信号被丢弃）；仍为进程级、仍无 tty job control 源（不自动发 `SIGTTIN`/`SIGTTOU`）。
+- **§1.2 第 6 条与 §4.5 的 `kill(-1)`**：「`kill(-1)` 仍 `-ESRCH`」已过时：T92 起 FORK 档 `kill(-1)` 广播给除自身与任务 1 外的存活任务（`sig==0` 做存在性探测），无目标才 `-ESRCH`；非 FORK 档行为不变，仍 `-ESRCH`（不冒充广播）。

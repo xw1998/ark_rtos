@@ -700,10 +700,12 @@ LSX 档只验 `$vr0`：它的 128 位图案已经把低 64 位那一份（`$f0`�
   §8.19）：`SA_SIGINFO` 时 handler 收 `(signo, siginfo_t *, ucontext_t *)`，
   `si_code` / `si_pid` / `si_band` / `si_fd` 按来源填；同一信号**不排队**（只留
   最后一次来源），`si_uid` 恒 0。
-- 作业控制类（`SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`）的默认动作按忽略处理：
+- 作业控制类（`SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`）在非 FORK 档的默认动作按忽略处理：
   没有「另一个进程」可以停。**T90 起 FORK 档实现简化作业控制**：`SIGSTOP`（`SIG_DFL`）停住、
   `SIGCONT` 继续、`SIGKILL` 杀停住进程，`wait4` `WUNTRACED`/`WCONTINUED` 与 `waitid`
-  `CLD_STOPPED`/`CLD_CONTINUED` 上报；仍无终端停止语义。
+  `CLD_STOPPED`/`CLD_CONTINUED` 上报；**T92 起** `SIGTSTP`(20)/`SIGTTIN`(21)/`SIGTTOU`(22) 默认
+  动作同样停住（`WSTOPSIG` 为对应信号），`SIGCONT` 还会清除目标与本任务未决的停止位 19..22
+  （阻塞 pending 的停止信号被丢弃）；仍无终端 job control 源（不因后台读写 tty 自动发 `SIGTTIN`/`SIGTTOU`）。
 - 帧里带 FPU 区（528 B 档实跑验过）；LSX 档整块 1040 B 也一起拷，且**向量区已单独
   实测**（两条判据见上）。LASX（`$xr0..$xr31`）未保存。
 
@@ -2373,7 +2375,8 @@ EOF」，等价上界 `0xFFFFFFFF`；`start + len` 加出溢出也按到 EOF 收
   `F_OWNER_PGRP` 跨进程扇出**：对有效 `pgid == owner` 的活进程逐个投递 `SIGIO` 并累加
   `arkrtos_linux_abi_sigio_sent()`（仍不做可写方向、实时排队与边缘去重）；`setpgid`/`getpgid`/
   `getsid`/`setsid`、`kill(0)`/`kill(-pgid)` 与 `waitid`/io_uring `WAITID` 的 `P_PGID` 共用同一口径
-  （无 uid/权限模型，`kill(-1)` 保持 `-ESRCH`，`setsid` 不区分是否已是组长，跨进程语义仅
+  （无 uid/权限模型，`kill(-1)` 自 T92 起在 FORK 档广播给除自身与任务 1 外的存活任务、无目标仍
+  `-ESRCH`，非 FORK 档保持 `-ESRCH`，`setsid` 不区分是否已是组长，跨进程语义仅
   `ARKRTOS_USE_LINUX_FORK=1` 档）。
 
 **T89 的 seccomp 监听器与 `bpf duration`。** `seccomp(SECCOMP_SET_MODE_FILTER)` 带
@@ -2983,4 +2986,4 @@ U-31 给帧加了 `siginfo` + `ucontext` 两块固定区（560 B）之后，`s_s
   两者都在，但**不要**因此把这一层读成「有完整的进程模型」：调度与优先级仍是
   内核全局单份，`fd` 表在 fork 档才分进程（默认档全局单份），写时复制只在
   `ARKRTOS_USE_PAGING_COW` 档（且栈页强制私有），线程只在
-  `ARKRTOS_USE_LINUX_THREAD` 档（§8.10，默认关）；作业控制自 T90 起在 FORK 档为简化真实现（`SIGSTOP`/`SIGCONT`/`SIGKILL`）。
+  `ARKRTOS_USE_LINUX_THREAD` 档（§8.10，默认关）；作业控制自 T90 起在 FORK 档为简化真实现（`SIGSTOP`/`SIGCONT`/`SIGKILL`），自 T92 起补入 `SIGTSTP`/`SIGTTIN`/`SIGTTOU` 默认停止与 `SIGCONT` 清未决停止位（仍是进程级、无 tty 源）。

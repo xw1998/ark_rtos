@@ -1056,8 +1056,18 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_SO_REUSEADDR             (2)
 #define LX_SO_TYPE                  (3)
 #define LX_SO_ERROR                 (4)
+#define LX_SO_DONTROUTE             (5)
+#define LX_SO_BROADCAST             (6)
 #define LX_SO_SNDBUF                (7)
 #define LX_SO_RCVBUF                (8)
+#define LX_SO_KEEPALIVE             (9)
+#define LX_SO_OOBINLINE             (10)
+#define LX_SO_PRIORITY              (12)
+#define LX_SO_LINGER                (13)
+#define LX_SO_RCVLOWAT              (18)
+#define LX_SO_SNDLOWAT              (19)
+#define LX_SO_ACCEPTCONN            (30)
+#define LX_SO_PROTOCOL              (38)
 #define LX_SO_PASSCRED              (16)
 #define LX_SO_PEERCRED              (17)
 #define LX_SO_PEERSEC               (31)
@@ -1151,8 +1161,21 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_SOL_SOCKET               (1)
 #endif
 #ifndef LX_SO_TYPE
+#define LX_SO_REUSEADDR             (2)
 #define LX_SO_TYPE                  (3)
 #define LX_SO_ERROR                 (4)
+#define LX_SO_DONTROUTE             (5)
+#define LX_SO_BROADCAST             (6)
+#define LX_SO_SNDBUF                (7)
+#define LX_SO_RCVBUF                (8)
+#define LX_SO_KEEPALIVE             (9)
+#define LX_SO_OOBINLINE             (10)
+#define LX_SO_PRIORITY              (12)
+#define LX_SO_LINGER                (13)
+#define LX_SO_RCVLOWAT              (18)
+#define LX_SO_SNDLOWAT              (19)
+#define LX_SO_ACCEPTCONN            (30)
+#define LX_SO_PROTOCOL              (38)
 #define LX_SO_PASSCRED              (16)
 #define LX_SO_PEERCRED              (17)
 #define LX_SO_PEERSEC               (31)
@@ -1950,6 +1973,18 @@ typedef struct
     uint8 shut_wr;  /* bit0=端点A、bit1=端点B：该端点已 shutdown(SHUT_WR) */
     uint8 passcred; /* T34：bit0=端点A、bit1=端点B：该端点置了 SO_PASSCRED */
     uint8 passpidfd; /* T90：bit0=端点A、bit1=端点B：该端点置了 SO_PASSPIDFD */
+    /* T92：每端点常用 SOL_SOCKET 选项（下标 0=端点A、1=端点B）。布尔项归一
+     * 为 0/1；sndbuf/rcvbuf 单位为字节并沿用 Linux 默认 212992。 */
+    int32  opt_reuseaddr[2];
+    int32  opt_dontroute[2];
+    int32  opt_broadcast[2];
+    int32  opt_keepalive[2];
+    int32  opt_oobinline[2];
+    int32  opt_priority[2];
+    int32  linger_onoff[2];
+    int32  linger_sec[2];
+    uint32 sndbuf[2];
+    uint32 rcvbuf[2];
     int32 peer_pid; /* T34：socketpair 创建时的任务号（SO_PEERCRED 快照） */
     /* T84：命名 AF_UNIX 扩展。is_unix=1 表示这条对象挂在命名地址池上或由
      * 命名 socket 创建；unx_idx 指向它占用的 s_unx 槽（未绑定为 LX_UNX_NONE）。
@@ -2845,6 +2880,7 @@ typedef struct
     uint8  used;
     uint8  refs;
     uint8  disabled;
+    uint8  running;     /* 本段 anchor 起点起是否有效运行（自身 enabled 且 leader enabled） */
     uint8  leader;      /* 所属事件组 leader 槽号；自身为 leader 或独立事件时 NO_LEADER */
     uint32 type;
     uint32 config;
@@ -2859,6 +2895,7 @@ static lx_secmem_t s_secmem[LX_SECMEM_MAX];
 static lx_pidfd_t s_pidfd[LX_PIDFD_MAX];
 static lx_perf_t  s_perf[LX_PERF_MAX];
 static uint32     s_perf_seq;
+static void lx_perf_apply_state(uint8 oi);
 
 /* T29：landlock 规则集。每条 path-beneath 规则存一个归一化绝对目录串与允许位；
  * handled 是 create 时声明的『本层管哪些 access 位』，allowed 必须是 handled 子集。 */
@@ -3778,6 +3815,8 @@ static void lx_obj_dec(uint8 kind, uint8 idx)
                        (s_perf[pj].leader == (uint8)idx))
                     {
                         s_perf[pj].leader = (uint8)LX_PERF_NO_LEADER;
+                        /* leader 关闭即脱离组：原本被 leader 冻结的成员恢复自身状态 */
+                        lx_perf_apply_state((uint8)pj);
                     }
                 }
             }
@@ -6880,6 +6919,20 @@ static void lx_sp_clear(uint32 sp)
     s_sp[sp].shut_wr = 0u;
     s_sp[sp].passcred = 0u;
     s_sp[sp].passpidfd = 0u;
+    for(e = 0u; e < 2u; e++)
+    {
+        s_sp[sp].opt_reuseaddr[e] = 0;
+        s_sp[sp].opt_dontroute[e] = 0;
+        s_sp[sp].opt_broadcast[e] = 0;
+        s_sp[sp].opt_keepalive[e] = 0;
+        s_sp[sp].opt_oobinline[e] = 0;
+        s_sp[sp].opt_priority[e]  = 0;
+        s_sp[sp].linger_onoff[e]  = 0;
+        s_sp[sp].linger_sec[e]    = 0;
+        s_sp[sp].sndbuf[e]        = 212992u;
+        s_sp[sp].rcvbuf[e]        = 212992u;
+        /* 下面 loc/peer 清零循环沿用同一个 e */
+    }
     s_sp[sp].peer_pid = 0;
     s_sp[sp].is_unix = 0u;
     s_sp[sp].unx_idx = LX_UNX_NONE;
@@ -8096,7 +8149,7 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
             else { (void)lx_sp_addr_out(addr, lenp); }
             return rc;
         }
-    case 4u: /* setsockopt：本层接 SOL_SOCKET/SO_PASSCRED（T34）与 SO_PASSPIDFD（T90） */
+    case 4u: /* setsockopt（T92）：SOL_SOCKET 常用选项 + PASSCRED/T34 + PASSPIDFD/T90 */
         {
             uint32 level = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
             uint32 opt   = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
@@ -8104,10 +8157,36 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
             unsigned long optlen = ARKRTOS_SVC_ARG(p_ctx, 4u);
             int32 v = 0;
 
-            if((level != (uint32)LX_SOL_SOCKET) ||
-               ((opt != (uint32)LX_SO_PASSCRED) &&
-                (opt != (uint32)LX_SO_PASSPIDFD)))
+            if(level != (uint32)LX_SOL_SOCKET)
             {
+                return -LX_ENOPROTOOPT;
+            }
+            if(opt == (uint32)LX_SO_LINGER)
+            {
+                int32 lg[2];
+
+                if(optlen < 8ul) { return -LX_EINVAL; }
+                if((optval == 0ul) ||
+                   (arkrtos_copy_from_user(lg, (const void *)optval, 8u) != 0))
+                {
+                    return -LX_EFAULT;
+                }
+                s_sp[sp].linger_onoff[ep] = lg[0];
+                s_sp[sp].linger_sec[ep]   = lg[1];
+                return 0;
+            }
+            if((opt != (uint32)LX_SO_PASSCRED) &&
+               (opt != (uint32)LX_SO_PASSPIDFD) &&
+               (opt != (uint32)LX_SO_REUSEADDR) &&
+               (opt != (uint32)LX_SO_DONTROUTE) &&
+               (opt != (uint32)LX_SO_BROADCAST) &&
+               (opt != (uint32)LX_SO_KEEPALIVE) &&
+               (opt != (uint32)LX_SO_OOBINLINE) &&
+               (opt != (uint32)LX_SO_PRIORITY) &&
+               (opt != (uint32)LX_SO_SNDBUF) &&
+               (opt != (uint32)LX_SO_RCVBUF))
+            {
+                /* 只读项（TYPE/PROTOCOL/ACCEPTCONN/ERROR/SNDLOWAT）与未知项 */
                 return -LX_ENOPROTOOPT;
             }
             if(optlen < 4ul) { return -LX_EINVAL; }
@@ -8116,15 +8195,58 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
             {
                 return -LX_EFAULT;
             }
-            if(opt == (uint32)LX_SO_PASSPIDFD)
+            switch(opt)
             {
+            case (uint32)LX_SO_PASSCRED:
+                if(v != 0) { s_sp[sp].passcred |= epbit; }
+                else       { s_sp[sp].passcred &= (uint8)(~epbit); }
+                return 0;
+            case (uint32)LX_SO_PASSPIDFD:
                 if(v != 0) { s_sp[sp].passpidfd |= epbit; }
                 else       { s_sp[sp].passpidfd &= (uint8)(~epbit); }
                 return 0;
+            case (uint32)LX_SO_REUSEADDR:
+                s_sp[sp].opt_reuseaddr[ep] = (v != 0) ? 1 : 0;
+                return 0;
+            case (uint32)LX_SO_DONTROUTE:
+                s_sp[sp].opt_dontroute[ep] = (v != 0) ? 1 : 0;
+                return 0;
+            case (uint32)LX_SO_BROADCAST:
+                s_sp[sp].opt_broadcast[ep] = (v != 0) ? 1 : 0;
+                return 0;
+            case (uint32)LX_SO_KEEPALIVE:
+                s_sp[sp].opt_keepalive[ep] = (v != 0) ? 1 : 0;
+                return 0;
+            case (uint32)LX_SO_OOBINLINE:
+                s_sp[sp].opt_oobinline[ep] = (v != 0) ? 1 : 0;
+                return 0;
+            case (uint32)LX_SO_PRIORITY:
+                if((v < 0) || (v > 6)) { return -LX_EPERM; }
+                s_sp[sp].opt_priority[ep] = v;
+                return 0;
+            case (uint32)LX_SO_SNDBUF:
+            case (uint32)LX_SO_RCVBUF:
+                {
+                    uint32 x = (uint32)v;
+                    uint32 floor = (opt == (uint32)LX_SO_SNDBUF) ? 4608u : 2304u;
+
+                    if(x > 8388608u) { x = 8388608u; }
+                    x *= 2u;
+                    if(x > 8388608u) { x = 8388608u; }
+                    if(x < floor) { x = floor; }
+                    if(opt == (uint32)LX_SO_SNDBUF)
+                    {
+                        s_sp[sp].sndbuf[ep] = x;
+                    }
+                    else
+                    {
+                        s_sp[sp].rcvbuf[ep] = x;
+                    }
+                }
+                return 0;
+            default:
+                return -LX_ENOPROTOOPT;
             }
-            if(v != 0) { s_sp[sp].passcred |= epbit; }
-            else       { s_sp[sp].passcred &= (uint8)(~epbit); }
-            return 0;
         }
     case 5u: /* getsockopt */
         {
@@ -8132,8 +8254,6 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
             uint32 opt   = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
             unsigned long val = ARKRTOS_SVC_ARG(p_ctx, 3u);
             unsigned long lenp = ARKRTOS_SVC_ARG(p_ctx, 4u);
-            uint32 v;
-            uint32 four = 4u;
 
             if(level != (uint32)LX_SOL_SOCKET) { return -LX_ENOPROTOOPT; }
             /* T90：无 LSM，SO_PEERSEC 恒无安全标签。 */
@@ -8269,21 +8389,81 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
                 }
                 return 0;
             }
-            if(val == 0ul) { return -LX_EFAULT; }
-            if(opt == (uint32)LX_SO_TYPE) { v = (uint32)s_sp[sp].stype; }
-            else if(opt == (uint32)LX_SO_DOMAIN) { v = (uint32)LX_AF_UNIX; }
-            else if(opt == (uint32)LX_SO_ERROR) { v = 0u; }
-            else { return -LX_ENOPROTOOPT; }
-            if(arkrtos_copy_to_user((void *)(unsigned long)val, &v, 4u) != 0)
+            if(opt == (uint32)LX_SO_LINGER)
             {
-                return -LX_EFAULT;
+                int32 len = 0;
+                int32 lg[2];
+                uint32 n;
+                int32 nl;
+
+                if(lenp == 0ul) { return -LX_EFAULT; }
+                if(arkrtos_copy_from_user(&len, (const void *)lenp, 4u) != 0)
+                {
+                    return -LX_EFAULT;
+                }
+                if(len < 0) { return -LX_EINVAL; }
+                n = ((uint32)len > 8u) ? 8u : (uint32)len;
+                lg[0] = s_sp[sp].linger_onoff[ep];
+                lg[1] = s_sp[sp].linger_sec[ep];
+                if(n > 0u)
+                {
+                    if((val == 0ul) ||
+                       (arkrtos_copy_to_user((void *)val, lg, n) != 0))
+                    {
+                        return -LX_EFAULT;
+                    }
+                }
+                nl = (int32)n;
+                if(arkrtos_copy_to_user((void *)lenp, &nl, 4u) != 0)
+                {
+                    return -LX_EFAULT;
+                }
+                return 0;
             }
-            if((lenp != 0ul) &&
-               (arkrtos_copy_to_user((void *)(unsigned long)lenp, &four, 4u) != 0))
             {
-                return -LX_EFAULT;
+                int32 v = 0;
+                int32 len = 0;
+                uint32 n;
+                int32 nl;
+
+                if(opt == (uint32)LX_SO_TYPE) { v = (int32)s_sp[sp].stype; }
+                else if(opt == (uint32)LX_SO_DOMAIN) { v = (int32)LX_AF_UNIX; }
+                else if(opt == (uint32)LX_SO_ERROR) { v = 0; }
+                else if(opt == (uint32)LX_SO_REUSEADDR) { v = s_sp[sp].opt_reuseaddr[ep]; }
+                else if(opt == (uint32)LX_SO_DONTROUTE) { v = s_sp[sp].opt_dontroute[ep]; }
+                else if(opt == (uint32)LX_SO_BROADCAST) { v = s_sp[sp].opt_broadcast[ep]; }
+                else if(opt == (uint32)LX_SO_KEEPALIVE) { v = s_sp[sp].opt_keepalive[ep]; }
+                else if(opt == (uint32)LX_SO_OOBINLINE) { v = s_sp[sp].opt_oobinline[ep]; }
+                else if(opt == (uint32)LX_SO_PRIORITY) { v = s_sp[sp].opt_priority[ep]; }
+                else if(opt == (uint32)LX_SO_SNDBUF) { v = (int32)s_sp[sp].sndbuf[ep]; }
+                else if(opt == (uint32)LX_SO_RCVBUF) { v = (int32)s_sp[sp].rcvbuf[ep]; }
+                else if(opt == (uint32)LX_SO_RCVLOWAT) { v = 1; }
+                else if(opt == (uint32)LX_SO_SNDLOWAT) { v = 1; }
+                else if(opt == (uint32)LX_SO_PROTOCOL) { v = 0; }
+                else if(opt == (uint32)LX_SO_ACCEPTCONN) { v = 0; }
+                else { return -LX_ENOPROTOOPT; }
+                if(lenp == 0ul) { return -LX_EFAULT; }
+                if(arkrtos_copy_from_user(&len, (const void *)lenp, 4u) != 0)
+                {
+                    return -LX_EFAULT;
+                }
+                if(len < 0) { return -LX_EINVAL; }
+                n = ((uint32)len > 4u) ? 4u : (uint32)len;
+                if(n > 0u)
+                {
+                    if((val == 0ul) ||
+                       (arkrtos_copy_to_user((void *)val, &v, n) != 0))
+                    {
+                        return -LX_EFAULT;
+                    }
+                }
+                nl = (int32)n;
+                if(arkrtos_copy_to_user((void *)lenp, &nl, 4u) != 0)
+                {
+                    return -LX_EFAULT;
+                }
+                return 0;
             }
-            return 0;
         }
     case 6u: /* shutdown */
     {
@@ -10828,6 +11008,14 @@ static uint32 lx_sig_bit(uint32 sig)
     return (uint32)1u << (sig - 1u);
 }
 
+/* T92：作业控制停止信号（SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU = 19..22）的位掩码。
+ * SIGCONT 到达时要丢弃这些尚未投递的停止位（WSL 6.18 实测）。 */
+static uint32 lx_sig_stop_mask(void)
+{
+    return lx_sig_bit((uint32)LX_SIGSTOP) | lx_sig_bit(20u) |
+           lx_sig_bit(21u) | lx_sig_bit(22u);
+}
+
 /* 置一个待投递信号位。投递点仍然是「系统调用返回用户态之前」，所以这里
  * 只登记：默认动作结束任务（退出码 128 + signo）、装了处理器就进处理函数、
  * 忽略则只记一次。管道写端无人读时的 SIGPIPE（13）走的就是这一条 ——
@@ -11167,6 +11355,10 @@ static int32 lx_sig_send(int32 pid, uint32 sig, int32 code)
                 lx_sig_detail((uint32)slot, sig, code,
                               (int32)arkrtos_current_task_id, -1);
                 s_proc[(uint32)slot].sig_pending |= lx_sig_bit(sig);
+                if(sig == (uint32)LX_SIGCONT)
+                {
+                    s_proc[(uint32)slot].sig_pending &= ~lx_sig_stop_mask();
+                }
                 if(s_job[pid - 1].stopped != 0u)
                 {
                     /* T90：停住的进程只认继续与致命信号：SIGCONT 清停住状态
@@ -11213,11 +11405,16 @@ static int32 lx_sig_send(int32 pid, uint32 sig, int32 code)
     lx_sig_detail(lx_proc_cur(), sig, code,
                   (int32)arkrtos_current_task_id, -1);
     s_sig_pending |= lx_sig_bit(sig);
+    if(sig == (uint32)LX_SIGCONT)
+    {
+        s_sig_pending &= ~lx_sig_stop_mask();
+    }
     return 0;
 }
 
-/* T89：kill(2) 的进程组语义。pid==0 发给自己的有效进程组；pid<-1 发给组
- * -pid；pid==-1 保留诚实边界（不做全系统广播，-ESRCH）；pid>0 单发。 */
+/* T89/T92：kill(2) 语义。pid>0 单发；pid==0 发给自己的有效进程组；pid<-1
+ * 发给组 -pid；pid==-1 广播给除自身与 1 之外的所有存活任务（T92，单 uid 0
+ * 模型无权限检查）。 */
 static int32 lx_kill(void *p_ctx)
 {
     int32  pid  = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
@@ -11232,9 +11429,43 @@ static int32 lx_kill(void *p_ctx)
     {
         return -LX_EINVAL;
     }
-    if((pid != 0) && (pid >= -1))
+    if(pid >= 1)
     {
         return lx_sig_send(pid, sig, LX_SI_USER);
+    }
+    if(pid == -1)
+    {
+        /* T92：kill(-1) 广播。非 FORK 档除自身外没有可达存活任务，自然 -ESRCH。 */
+        for(t = 1; t <= (int32)ARKRTOS_TASK_MAX_NUM; t++)
+        {
+            if((t == self) || (t == 1))
+            {
+                continue;
+            }
+            if(lx_pid_is_living(t) == 0)
+            {
+                continue;
+            }
+            hit = 1;
+            if(sig == 0u)
+            {
+                continue;
+            }
+            if(lx_sig_send(t, sig, LX_SI_USER) == 0)
+            {
+                ok = 1;
+            }
+        }
+        if(sig == 0u)
+        {
+            ok = hit;
+        }
+        if((hit == 0) || (ok == 0))
+        {
+            s_sig_refused++;
+            return -LX_ESRCH;
+        }
+        return 0;
     }
     grp = (pid == 0) ? (long long)lx_proc_eff_pgid(self) : (-(long long)pid);
     for(t = 1; t <= (int32)ARKRTOS_TASK_MAX_NUM; t++)
@@ -14855,7 +15086,7 @@ static int32 lx_dup2(void *p_ctx)
 #define LX_PERF_FMT_ID                 (4ull)
 #define LX_PERF_FMT_GROUP              (8ull)
 #define LX_PERF_FMT_LOST               (16ull)
-#define LX_PERF_FMT_SUPPORTED        (LX_PERF_FMT_TOTAL_TIME_ENABLED | LX_PERF_FMT_TOTAL_TIME_RUNNING | LX_PERF_FMT_GROUP)
+#define LX_PERF_FMT_SUPPORTED        (LX_PERF_FMT_TOTAL_TIME_ENABLED | LX_PERF_FMT_TOTAL_TIME_RUNNING | LX_PERF_FMT_ID | LX_PERF_FMT_GROUP | LX_PERF_FMT_LOST)
 
 #define LX_PERF_FLAG_FD_CLOEXEC      (8u)    /* PERF_FLAG_FD_CLOEXEC */
 #define LX_PERF_FLAG_MASK            (8u)
@@ -30678,10 +30909,81 @@ static lx_u64 lx_perf_now_ns(void)
     return (lx_u64)arkrtos_kernel_get_time() * 1000000ull;
 }
 
-/* 当前计数（ns）。enabled 时 accum + (now - anchor)，disabled 时只有 accum。 */
+/* 事件有效运行状态：自身 enabled（disabled==0）且（无 leader 或 leader enabled）。 */
+static uint8 lx_perf_eff_run(uint8 oi)
+{
+    const lx_perf_t *p = &s_perf[oi];
+    uint8 l;
+
+    if(p->disabled != 0u)
+    {
+        return 0u;
+    }
+    l = p->leader;
+    if(l != (uint8)LX_PERF_NO_LEADER)
+    {
+        if((l < (uint8)LX_PERF_MAX) && (s_perf[l].used != 0u) &&
+           (s_perf[l].disabled != 0u))
+        {
+            return 0u;
+        }
+    }
+    return 1u;
+}
+
+/* 结算当前段：running 时把 (now - anchor) 计入 accum，并把 anchor 拨到 now。 */
+static void lx_perf_sync(lx_perf_t *p)
+{
+    lx_u64 now = lx_perf_now_ns();
+
+    if(p->running != 0u)
+    {
+        p->accum_ns += (now - p->anchor_ns);
+    }
+    p->anchor_ns = now;
+}
+
+/* 状态翻转后重算 running：仅在 0/1 切换时把 anchor 拨到 now（避免重复累计）。 */
+static void lx_perf_apply_state(uint8 oi)
+{
+    lx_perf_t *p = &s_perf[oi];
+    uint8 r = lx_perf_eff_run(oi);
+
+    if(r != p->running)
+    {
+        p->running   = r;
+        p->anchor_ns = lx_perf_now_ns();
+    }
+}
+
+/* leader 状态变化时联动组成员（成员 disabled 位不变，只按 leader 状态重算运行）。 */
+static void lx_perf_propagate(uint8 oi)
+{
+    uint32 j;
+
+    if(s_perf[oi].leader != (uint8)LX_PERF_NO_LEADER)
+    {
+        return;
+    }
+    for(j = 0u; j < (uint32)LX_PERF_MAX; j++)
+    {
+        if((j == (uint32)oi) || (s_perf[j].used == 0u) ||
+           (s_perf[j].refs == 0u))
+        {
+            continue;
+        }
+        if(s_perf[j].leader == oi)
+        {
+            lx_perf_sync(&s_perf[j]);
+            lx_perf_apply_state((uint8)j);
+        }
+    }
+}
+
+/* 当前计数（ns）。running 时 accum + (now - anchor)，否则只有 accum。 */
 static lx_u64 lx_perf_value_ns(const lx_perf_t *p)
 {
-    if(p->disabled != 0u)
+    if(p->running == 0u)
     {
         return p->accum_ns;
     }
@@ -30830,7 +31132,7 @@ static int32 lx_perf_event_open(void *p_ctx)
         leader = goi;
     }
 
-    /* C7：read_format 只支持 TOTAL_TIME_ENABLED/RUNNING 两位。 */
+    /* C7：read_format 支持 TE/TR/ID/GROUP/LOST（T92）；其余位不接受。 */
     if((read_format & ~(lx_u64)LX_PERF_FMT_SUPPORTED) != 0ull)
     {
         return -LX_EOPNOTSUPP;
@@ -30868,10 +31170,20 @@ static int32 lx_perf_event_open(void *p_ctx)
     s_perf[oi].config        = config;
     s_perf[oi].read_format   = read_format;
     s_perf[oi].disabled      = (disabled != 0u) ? 1u : 0u;
+    s_perf[oi].running       = 0u;
     s_perf[oi].accum_ns      = 0ull;
     s_perf[oi].anchor_ns     = lx_perf_now_ns();
     s_perf[oi].period        = 0ull;
     s_perf[oi].leader        = leader;
+    if(disabled == 0u)
+    {
+        if((leader == (uint8)LX_PERF_NO_LEADER) ||
+           ((leader < (uint8)LX_PERF_MAX) && (s_perf[leader].used != 0u) &&
+            (s_perf[leader].disabled == 0u)))
+        {
+            s_perf[oi].running = 1u;
+        }
+    }
     s_perf[oi].seq           = s_perf_seq++;
     s_perf[oi].id            = ((uint32)(oi + 1) << 16) | (uint32)(s_perf[oi].seq & 0xFFFFu);
     fd = lx_fd_install((uint8)LX_FD_PERF, (uint8)oi,
@@ -30910,8 +31222,9 @@ static void lx_perf_wr64(uint8 *out, uint32 n, lx_u64 v)
 static int32 lx_perf_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
 {
     uint8   oi = s_fd[idx].pipe;
+    lx_u64  fmt;
     lx_u64  val;
-    uint8   out[40];
+    uint8   out[8u + 8u + 8u + (LX_PERF_MAX * 24u)];
     uint32  n = 0u;
     uint32  k;
 
@@ -30920,11 +31233,12 @@ static int32 lx_perf_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
     {
         return -LX_EBADF;
     }
+    fmt = s_perf[oi].read_format;
     val = lx_perf_read_one(oi);
-    if((s_perf[oi].read_format & (lx_u64)LX_PERF_FMT_GROUP) != 0ull)
+    if((fmt & (lx_u64)LX_PERF_FMT_GROUP) != 0ull)
     {
-        /* 整组读：u64 nr，再按本 fd 的 read_format 写 TE/TR（取 leader 值），
-         * 再 leader 值 + 成员值（成员按槽号升序）。leader 已关时只剩自己。 */
+        /* 整组读（T92）：u64 nr，再按本 fd 的 read_format 写 TE/TR（取 leader 值），
+         * 再 leader 先、成员按槽号升序，每项 [value][ID?][LOST?]。leader 已关时只剩自己。 */
         uint8  g = (s_perf[oi].leader != (uint8)LX_PERF_NO_LEADER)
                    ? s_perf[oi].leader : oi;
         uint8  gok = ((g < (uint8)LX_PERF_MAX) && (s_perf[g].used != 0u) &&
@@ -30955,56 +31269,84 @@ static int32 lx_perf_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
             }
         }
         nr++;                       /* leader 自身 */
-        for(k = 0u; k < 8u; k++)
-        {
-            out[k] = (uint8)((nr >> (8u * k)) & 0xFFull);
-        }
-        n = 8u;
-        if((s_perf[oi].read_format & (lx_u64)LX_PERF_FMT_TOTAL_TIME_ENABLED) != 0ull)
+        lx_perf_wr64(out, n, nr);
+        n += 8u;
+        if((fmt & (lx_u64)LX_PERF_FMT_TOTAL_TIME_ENABLED) != 0ull)
         {
             lx_perf_wr64(out, n, gval);
             n += 8u;
         }
-        if((s_perf[oi].read_format & (lx_u64)LX_PERF_FMT_TOTAL_TIME_RUNNING) != 0ull)
+        if((fmt & (lx_u64)LX_PERF_FMT_TOTAL_TIME_RUNNING) != 0ull)
         {
             lx_perf_wr64(out, n, gval);
             n += 8u;
         }
         lx_perf_wr64(out, n, gval);
         n += 8u;
-        for(j = 0u; j < (uint32)LX_PERF_MAX; j++)
+        if((fmt & (lx_u64)LX_PERF_FMT_ID) != 0ull)
         {
-            if((j == (uint32)g) || (s_perf[j].used == 0u) ||
-               (s_perf[j].refs == 0u))
+            lx_perf_wr64(out, n, (lx_u64)s_perf[g].id);
+            n += 8u;
+        }
+        if((fmt & (lx_u64)LX_PERF_FMT_LOST) != 0ull)
+        {
+            lx_perf_wr64(out, n, 0ull);
+            n += 8u;
+        }
+        for(k = 0u; k < (uint32)LX_PERF_MAX; k++)
+        {
+            if((k == (uint32)g) || (s_perf[k].used == 0u) ||
+               (s_perf[k].refs == 0u))
             {
                 continue;
             }
-            if(s_perf[j].leader == g)
+            if(s_perf[k].leader == g)
             {
-                lx_perf_wr64(out, n, lx_perf_read_one((uint8)j));
+                lx_perf_wr64(out, n, lx_perf_read_one((uint8)k));
                 n += 8u;
+                if((fmt & (lx_u64)LX_PERF_FMT_ID) != 0ull)
+                {
+                    lx_perf_wr64(out, n, (lx_u64)s_perf[k].id);
+                    n += 8u;
+                }
+                if((fmt & (lx_u64)LX_PERF_FMT_LOST) != 0ull)
+                {
+                    lx_perf_wr64(out, n, 0ull);
+                    n += 8u;
+                }
             }
         }
     }
     else
     {
-        lx_perf_wr64(out, 0u, val);
-        n = 8u;
-        if((s_perf[oi].read_format & (lx_u64)LX_PERF_FMT_TOTAL_TIME_ENABLED) != 0ull)
+        /* 单事件读（T92）：[value][TE?][TR?][ID?][LOST?]；LOST 本层无采样环恒 0。 */
+        lx_perf_wr64(out, n, val);
+        n += 8u;
+        if((fmt & (lx_u64)LX_PERF_FMT_TOTAL_TIME_ENABLED) != 0ull)
         {
             /* 本层没有「被抢占调度」概念，enabled == running == 累计经过量。 */
             lx_perf_wr64(out, n, val);
             n += 8u;
         }
-        if((s_perf[oi].read_format & (lx_u64)LX_PERF_FMT_TOTAL_TIME_RUNNING) != 0ull)
+        if((fmt & (lx_u64)LX_PERF_FMT_TOTAL_TIME_RUNNING) != 0ull)
         {
             lx_perf_wr64(out, n, val);
+            n += 8u;
+        }
+        if((fmt & (lx_u64)LX_PERF_FMT_ID) != 0ull)
+        {
+            lx_perf_wr64(out, n, (lx_u64)s_perf[oi].id);
+            n += 8u;
+        }
+        if((fmt & (lx_u64)LX_PERF_FMT_LOST) != 0ull)
+        {
+            lx_perf_wr64(out, n, 0ull);
             n += 8u;
         }
     }
     if(want < n)
     {
-        return -LX_EINVAL;          /* read 次数结构长度不够，Linux 同 */
+        return -LX_ENOSPC;          /* read 缓冲小于计数结构长度，WSL 6.18 实测 ENOSPC */
     }
     if(ua == 0ul)
     {
@@ -31032,20 +31374,25 @@ static int32 lx_perf_ioctl(int32 idx, uint32 cmd, unsigned long arg)
     case LX_PERF_IOC_ENABLE:
         if(p->disabled != 0u)
         {
-            p->anchor_ns = lx_perf_now_ns();
-            p->disabled  = 0u;
+            lx_perf_sync(p);
+            p->disabled = 0u;
+            lx_perf_apply_state(oi);
+            lx_perf_propagate(oi);
         }
         return 0;
     case LX_PERF_IOC_DISABLE:
         if(p->disabled == 0u)
         {
-            p->accum_ns += (lx_perf_now_ns() - p->anchor_ns);
-            p->disabled  = 1u;
+            lx_perf_sync(p);
+            p->disabled = 1u;
+            lx_perf_apply_state(oi);
+            lx_perf_propagate(oi);
         }
         return 0;
     case LX_PERF_IOC_RESET:
-        p->accum_ns  = 0ull;
-        p->anchor_ns = lx_perf_now_ns();
+        /* T92：只清本 fd 自身的累计（leader RESET 不清成员，WSL 6.18 实测）。 */
+        lx_perf_sync(p);
+        p->accum_ns = 0ull;
         return 0;
     case LX_PERF_IOC_REFRESH:
         return 0;           /* 计数器型事件：无溢出通知，空操作 */

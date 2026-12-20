@@ -757,7 +757,7 @@ void linux_main(unsigned long sp)
         rc = lx4(LX_SOCKETPAIR, LX_AF_UNIX, LX_SOCK_STREAM, 0,
                  (lx_long)(unsigned long)sp);
         spair_check("socketpair(STREAM) rc(opt)", rc, 0);
-        s_sv[0] = 0; s_sv[1] = 0;
+        s_sv[0] = 0; s_sv[1] = 4;
         rc = lx5(LX_GETSOCKOPT, sp[0], LX_SOL_SOCKET, LX_SO_TYPE,
                  (lx_long)(unsigned long)&s_sv[0], (lx_long)(unsigned long)&s_sv[1]);
         spair_check("getsockopt SO_TYPE rc", rc, 0);

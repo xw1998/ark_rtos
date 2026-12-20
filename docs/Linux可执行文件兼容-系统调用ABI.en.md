@@ -704,11 +704,14 @@ out of its next syscall. Self-delivery still goes through the same path.
   `(signo, siginfo_t *, ucontext_t *)`, with `si_code` / `si_pid` / `si_band` /
   `si_fd` filled by source; the same signal is **not queued** (only its latest
   source is kept) and `si_uid` is always 0.
-- Stop-family defaults are treated as ignored: there is no other process to stop.
-  **Since T90 the FORK tier has simplified job control**: `SIGSTOP` (`SIG_DFL`) stops,
-  `SIGCONT` continues, `SIGKILL` kills a stopped process, and `wait4`
-  `WUNTRACED`/`WCONTINUED` plus `waitid` `CLD_STOPPED`/`CLD_CONTINUED` report it;
-  terminal-stop semantics are still absent.
+- In non-FORK tiers the stop-family defaults (`SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`) are treated as ignored:
+  there is no other process to stop. **Since T90 the FORK tier has simplified job control**:
+  `SIGSTOP` (`SIG_DFL`) stops, `SIGCONT` continues, `SIGKILL` kills a stopped process, and `wait4`
+  `WUNTRACED`/`WCONTINUED` plus `waitid` `CLD_STOPPED`/`CLD_CONTINUED` report it.
+  **Since T92** `SIGTSTP`(20)/`SIGTTIN`(21)/`SIGTTOU`(22) also stop by default (`WSTOPSIG` is that
+  signal), and `SIGCONT` clears pending stop bits 19..22 of the target and of the caller (a blocked
+  pending stop signal is discarded); there is still no tty job-control source (no automatic
+  `SIGTTIN`/`SIGTTOU` on background tty I/O).
 - The frame includes the FPU area (measured on the 528 B profile); with the LSX
   profile the whole 1040 B block is copied too and the **vector area is measured
   separately** (two checks above). LASX (`$xr0..$xr31`) is not saved.
@@ -2636,8 +2639,9 @@ fd becomes readable (including EOF after every writer closed)** and nothing else
   effective `pgid == owner` receives `SIGIO` and `arkrtos_linux_abi_sigio_sent()` is
   incremented (the writable direction, real-time queueing and edge de-duplication are still
   out); `setpgid`/`getpgid`/`getsid`/`setsid`, `kill(0)`/`kill(-pgid)` and `P_PGID` in
-  `waitid` / io_uring `WAITID` share the same rules (no uid/permission model, `kill(-1)`
-  stays `-ESRCH`, `setsid` does not distinguish a group leader, cross-process semantics only
+  `waitid` / io_uring `WAITID` share the same rules (no uid/permission model; since T92 `kill(-1)` broadcasts in the FORK tier to all live
+  tasks except self and task 1 and still returns `-ESRCH` when no target exists, while non-FORK tiers
+  stay `-ESRCH`; `setsid` does not distinguish a group leader, cross-process semantics only
   in the `ARKRTOS_USE_LINUX_FORK=1` tier).
 
 **T89 seccomp listeners and `bpf duration`.** `seccomp(SECCOMP_SET_MODE_FILTER)` with
@@ -3244,4 +3248,5 @@ per-process only in the fork tier (kernel-global by default), copy-on-write
 exists only in the `ARKRTOS_USE_PAGING_COW` tier (with private stack pages), and
 threads exist only in the `ARKRTOS_USE_LINUX_THREAD` tier (section 8.10, default off),
 and job control is a simplified real implementation in the FORK tier since T90
-(`SIGSTOP`/`SIGCONT`/`SIGKILL`).
+(`SIGSTOP`/`SIGCONT`/`SIGKILL`), with `SIGTSTP`/`SIGTTIN`/`SIGTTOU` default stops and `SIGCONT`
+clearing pending stop bits added since T92 (still process-level with no tty source).

@@ -20938,6 +20938,9 @@ static void t_t6b(t_ctx *c)
 #ifndef T_SOL_SOCKET
 #define T_SOL_SOCKET        (1u)
 #endif
+#ifndef T_LEN_OFF
+#define T_LEN_OFF           (T_DATA_OFF + 0x420u)
+#endif
 #ifndef T_SO_TYPE
 #define T_SO_TYPE           (3u)
 #endif
@@ -21164,27 +21167,42 @@ static void t_t23(t_ctx *c)
     ck_ret(c, 0, "T23 socketpair(STREAM) 建对（opt）");
     u_get(T_DATA_OFF, fds, 8u);
     u_put32(T_DATA_OFF, 0u);
-    (void)call(c, T_NR_GETSOCKOPT, (unsigned long)fds[0], (unsigned long)T_SOL_SOCKET,
-               (unsigned long)T_SO_TYPE, u_ptr(T_DATA_OFF));
+    u_put32(T_LEN_OFF, 4u);
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_TYPE,
+                u_ptr(T_DATA_OFF), u_ptr(T_LEN_OFF));
     ck_ret(c, 0, "T23 getsockopt(SO_TYPE) → 0");
     ck_u((unsigned long)u_get32(T_DATA_OFF), 1u, "T23 SO_TYPE STREAM=1");
-    (void)call(c, T_NR_GETSOCKOPT, (unsigned long)fds[0], (unsigned long)T_SOL_SOCKET,
-               (unsigned long)T_SO_DOMAIN, u_ptr(T_DATA_OFF));
+    ck_u((unsigned long)u_get32(T_LEN_OFF), 4u, "T23 SO_TYPE len 回填 4");
+    u_put32(T_DATA_OFF, 0u);
+    u_put32(T_LEN_OFF, 4u);
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_DOMAIN,
+                u_ptr(T_DATA_OFF), u_ptr(T_LEN_OFF));
     ck_ret(c, 0, "T23 getsockopt(SO_DOMAIN) → 0");
     ck_u((unsigned long)u_get32(T_DATA_OFF), 1u, "T23 SO_DOMAIN AF_UNIX=1");
-    (void)call(c, T_NR_GETSOCKOPT, (unsigned long)fds[0], (unsigned long)T_SOL_SOCKET,
-               (unsigned long)T_SO_ERROR, u_ptr(T_DATA_OFF));
+    u_put32(T_DATA_OFF, 0u);
+    u_put32(T_LEN_OFF, 4u);
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_ERROR,
+                u_ptr(T_DATA_OFF), u_ptr(T_LEN_OFF));
     ck_ret(c, 0, "T23 getsockopt(SO_ERROR) → 0");
     ck_u((unsigned long)u_get32(T_DATA_OFF), 0u, "T23 SO_ERROR=0");
-    (void)call(c, T_NR_GETSOCKOPT, (unsigned long)fds[0], (unsigned long)T_SOL_SOCKET,
-               99UL, u_ptr(T_DATA_OFF));
+    u_put32(T_LEN_OFF, 4u);
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                (unsigned long)T_SOL_SOCKET, 99UL,
+                u_ptr(T_DATA_OFF), u_ptr(T_LEN_OFF));
     ck_ret(c, -T_ENOPROTOOPT, "T23 getsockopt 未知 opt -ENOPROTOOPT");
-    (void)call(c, T_NR_GETSOCKOPT, (unsigned long)fds[0], 2UL,
-               (unsigned long)T_SO_TYPE, u_ptr(T_DATA_OFF));
+    u_put32(T_LEN_OFF, 4u);
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0], 2UL,
+                (unsigned long)T_SO_TYPE, u_ptr(T_DATA_OFF),
+                u_ptr(T_LEN_OFF));
     ck_ret(c, -T_ENOPROTOOPT, "T23 getsockopt level!=SOL_SOCKET -ENOPROTOOPT");
-    (void)call(c, T_NR_SETSOCKOPT, (unsigned long)fds[0], (unsigned long)T_SOL_SOCKET,
-               (unsigned long)T_SO_TYPE, u_ptr(T_DATA_OFF));
-    ck_ret(c, -T_ENOPROTOOPT, "T23 setsockopt 一律 -ENOPROTOOPT");
+    u_put32(T_DATA_OFF, 0u);
+    (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[0],
+                (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_TYPE,
+                u_ptr(T_DATA_OFF), 4UL);
+    ck_ret(c, -T_ENOPROTOOPT, "T23 setsockopt 只读 SO_TYPE -ENOPROTOOPT");
 
     fresh(c);
     (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
@@ -21192,8 +21210,10 @@ static void t_t23(t_ctx *c)
     ck_ret(c, 0, "T23 socketpair(DGRAM) 建对（SO_TYPE）");
     u_get(T_DATA_OFF, fds, 8u);
     u_put32(T_DATA_OFF, 0u);
-    (void)call(c, T_NR_GETSOCKOPT, (unsigned long)fds[0], (unsigned long)T_SOL_SOCKET,
-               (unsigned long)T_SO_TYPE, u_ptr(T_DATA_OFF));
+    u_put32(T_LEN_OFF, 4u);
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_TYPE,
+                u_ptr(T_DATA_OFF), u_ptr(T_LEN_OFF));
     ck_ret(c, 0, "T23 getsockopt(DGRAM SO_TYPE) → 0");
     ck_u((unsigned long)u_get32(T_DATA_OFF), 2u, "T23 SO_TYPE DGRAM=2");
 
@@ -21203,8 +21223,10 @@ static void t_t23(t_ctx *c)
     ck_ret(c, 0, "T23 socketpair(SEQPACKET) 建对（SO_TYPE）");
     u_get(T_DATA_OFF, fds, 8u);
     u_put32(T_DATA_OFF, 0u);
-    (void)call(c, T_NR_GETSOCKOPT, (unsigned long)fds[0], (unsigned long)T_SOL_SOCKET,
-               (unsigned long)T_SO_TYPE, u_ptr(T_DATA_OFF));
+    u_put32(T_LEN_OFF, 4u);
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_TYPE,
+                u_ptr(T_DATA_OFF), u_ptr(T_LEN_OFF));
     ck_ret(c, 0, "T23 getsockopt(SEQPACKET SO_TYPE) → 0");
     ck_u((unsigned long)u_get32(T_DATA_OFF), 5u, "T23 SO_TYPE SEQPACKET=5");
 
@@ -21506,11 +21528,13 @@ static void t_t23b(t_ctx *c)
                (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
     ck_ret(c, 0, "T23b socketpair(STREAM) 建对（getsockopt EFAULT）");
     u_get(T_DATA_OFF, fds, 8u);
+    u_put32(T_LEN_OFF, 4u);
     g_to_budget = 0;
-    (void)call(c, T_NR_GETSOCKOPT, (unsigned long)fds[0], (unsigned long)T_SOL_SOCKET,
-               (unsigned long)T_SO_TYPE, u_ptr(T_DATA_OFF));
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0], (unsigned long)T_SOL_SOCKET,
+                (unsigned long)T_SO_TYPE, u_ptr(T_DATA_OFF), u_ptr(T_LEN_OFF));
     g_to_budget = -1;
     ck_ret(c, -T_EFAULT, "T23b getsockopt 写值拷贝失败回 -EFAULT");
+    u_put32(T_LEN_OFF, 4u);
     g_to_budget = 1;
     (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0], (unsigned long)T_SOL_SOCKET,
                 (unsigned long)T_SO_TYPE, u_ptr(T_DATA_OFF), u_ptr(T_TIME_OFF));
@@ -27342,6 +27366,9 @@ static void t_t27(t_ctx *c)
 #define T_PERF_SW_DUMMY        (9u)
 #define T_PERF_FMT_TIME_ENABLED (1ull)
 #define T_PERF_FMT_TIME_RUNNING (2ull)
+#define T_PERF_FMT_ID           (4ull)
+#define T_PERF_FMT_GROUP        (8ull)
+#define T_PERF_FMT_LOST         (16ull)
 #define T_PERF_FLAG_FD_CLOEXEC (8u)
 #define T_PERF_IOC_ENABLE      (0x2400u)      /* _IO('$',0) */
 #define T_PERF_IOC_DISABLE     (0x2401u)      /* _IO('$',1) */
@@ -27518,9 +27545,10 @@ static void t_t28(t_ctx *c)
          "T28: read_format=GROUP nr=1");
     (void)call(c, T_NR_CLOSE, (unsigned long)fd, 0UL, 0UL, 0UL);
     ck_ret(c, 0, "T28: 关掉 GROUP fd");
-    (void)t28_try(c, T_PERF_TYPE_SOFTWARE, T_PERF_SW_CPU_CLOCK, 4ull, 0ull,
-                  T28_ATTR_SIZE);
-    ck_ret(c, -T_EOPNOTSUPP, "T28: read_format=ID -> -EOPNOTSUPP");
+    fd = t28_sw(c, T_PERF_SW_CPU_CLOCK, 4ull, 0ull);
+    ck(fd >= 3, "T28: read_format=ID -> fd");
+    (void)call(c, T_NR_READ, (unsigned long)fd, u_ptr(T28_BUF_OFF), 16UL, 0UL);
+    ck_ret(c, 16, "T28: read_format=ID 读回 16 字节");
     fd = t28_sw(c, T_PERF_SW_CPU_CLOCK, T_PERF_FMT_TIME_ENABLED, 0ull);
     ck(fd >= 3, "T28: read_format=TOTAL_TIME_ENABLED -> fd");
 
@@ -27552,7 +27580,7 @@ static void t_t28(t_ctx *c)
     v2 = t28_read8(c, fd);
     ck(v2 == v1 + 4000000ull, "B1: 时间前进 4ms，读数同步 +4e6 ns");
     (void)call(c, T_NR_READ, (unsigned long)fd, u_ptr(T28_BUF_OFF), 7UL, 0UL);
-    ck_ret(c, -T_EINVAL, "T28: read want<8 -> -EINVAL");
+    ck_ret(c, -T_ENOSPC, "T28: read want<8 -> -ENOSPC");
     (void)call(c, T_NR_READ, (unsigned long)fd, 0UL, 8UL, 0UL);
     ck_ret(c, -T_EFAULT, "T28: read 用户指针为空 -> -EFAULT");
     (void)call(c, T_NR_READ, 99UL, u_ptr(T28_BUF_OFF), 8UL, 0UL);
@@ -27573,9 +27601,9 @@ static void t_t28(t_ctx *c)
     ck(u_get64(T28_BUF_OFF + 16u) == 10000000ull,
        "T28: time_running == value");
     (void)call(c, T_NR_READ, (unsigned long)fd, u_ptr(T28_BUF_OFF), 23UL, 0UL);
-    ck_ret(c, -T_EINVAL, "T28: read_format=3 但 want<24 -> -EINVAL");
+    ck_ret(c, -T_ENOSPC, "T28: read_format=3 但 want<24 -> -ENOSPC");
     (void)call(c, T_NR_READ, (unsigned long)fd, u_ptr(T28_BUF_OFF), 16UL, 0UL);
-    ck_ret(c, -T_EINVAL, "T28: read_format=3 但 want=16 -> -EINVAL");
+    ck_ret(c, -T_ENOSPC, "T28: read_format=3 但 want=16 -> -ENOSPC");
 
     /* SW_DUMMY 恒 0：时间走多远都必须是 0（Linux 同义，不是「没实现」）。 */
     fresh(c);
@@ -71108,7 +71136,7 @@ static void t_t89(t_ctx *c)
                    0UL, 0UL);
         ck_ret(c, -T_ESRCH, "T89 E3 kill(-999999,0) -ESRCH");
         (void)call(c, T_NR_KILL, (unsigned long)(int32)(-1), 0UL, 0UL, 0UL);
-        ck_ret(c, -T_ESRCH, "T89 E3 kill(-1,0) 诚实边界 -ESRCH");
+        ck_ret(c, 0, "T89 E3 kill(-1,0) 有存活目标（T92 广播）-> 0");
         (void)call(c, T_NR_KILL, 999UL, 32UL, 0UL, 0UL);
         ck_ret(c, -T_EINVAL, "T89 E3 kill(999,32) -EINVAL");
         (void)call(c, T_NR_KILL, 0UL, 32UL, 0UL, 0UL);
@@ -72431,11 +72459,11 @@ static void t_t91(t_ctx *c)
              "T91 perf: TR 取 leader 冻结值");
         ck_u((unsigned long)u_get64(T28_BUF_OFF + 24u), 0u,
              "T91 perf: leader 值冻结 0");
-        ck_u((unsigned long)u_get64(T28_BUF_OFF + 32u), 2000000u,
-             "T91 perf: 成员值 2ms");
+        ck_u((unsigned long)u_get64(T28_BUF_OFF + 32u), 0u,
+             "T91 perf: leader 禁用时成员不累计（T92）");
         (void)call(c, T_NR_READ, (unsigned long)pfd, u_ptr(T28_BUF_OFF),
                    32UL, 0UL);
-        ck_ret(c, -T_EINVAL, "T91 perf: want<组结构长 -> -EINVAL");
+        ck_ret(c, -T_ENOSPC, "T91 perf: want<组结构长 -> -ENOSPC");
     }
     {
         int32 pfd;
@@ -72568,11 +72596,14 @@ static void t_t91(t_ctx *c)
              "T91 perf: 未 ENABLE 的成员仍冻结 0");
     }
     {
+        int32 ifd;
+
         fresh(c);
         arkrtos_current_task_id = 7;
-        (void)t28_try(c, T_PERF_TYPE_SOFTWARE, T_PERF_SW_CPU_CLOCK, 4ull, 0ull,
-                      T28_ATTR_SIZE);
-        ck_ret(c, -T_EOPNOTSUPP, "T91 perf: read_format=ID 仍 -EOPNOTSUPP");
+        ifd = t91_perf_open(c, T_PERF_SW_CPU_CLOCK, 4ull, 0ull, -1);
+        ck(ifd >= 3, "T91 perf: read_format=ID 开成功（T92）");
+        (void)call(c, T_NR_CLOSE, (unsigned long)ifd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T91 perf: 关掉 ID fd");
     }
 
     /* ---------- A2：租约在 unlink/rmdir/rename 路径上打破 ---------- */
@@ -73014,6 +73045,1112 @@ static void t_t91(t_ctx *c)
     }
 }
 
+/* ================================================== T92：§3.2 剩余语义欠账收口 V
+ * 判据见 docs/Linux二进制100%兼容-T92-§3.2剩余语义欠账收口V-选型与判据.md。
+ * 四块：perf 读格式与事件组传播、作业控制其余停止信号与 SIGCONT 清 pending、
+ * kill(-1) 广播、socketpair SOL_SOCKET 选项（作业控制/kill 广播只在 FORK 档）。 */
+#define T92_SO_TYPE        (3u)
+#define T92_SO_ERROR       (4u)
+#define T92_SO_REUSEADDR   (2u)
+#define T92_SO_DONTROUTE   (5u)
+#define T92_SO_BROADCAST   (6u)
+#define T92_SO_SNDBUF      (7u)
+#define T92_SO_RCVBUF      (8u)
+#define T92_SO_KEEPALIVE   (9u)
+#define T92_SO_OOBINLINE   (10u)
+#define T92_SO_PRIORITY    (12u)
+#define T92_SO_LINGER      (13u)
+#define T92_SO_RCVLOWAT    (18u)
+#define T92_SO_SNDLOWAT    (19u)
+#define T92_SO_ACCEPTCONN  (30u)
+#define T92_SO_PEERSEC     (31u)
+#define T92_SO_PROTOCOL    (38u)
+#define T92_SO_DOMAIN      (39u)
+#define T92_VAL_OFF        (0x5B00u)
+#define T92_LG_OFF         (0x5C00u)
+#define T92_ID_OFF         (0x5D00u)
+
+static void t92_get(t_ctx *c, int32 fd, uint32 opt, uint32 len)
+{
+    u_put32(T_LEN_OFF, len);
+    memset(&g_user[T92_VAL_OFF], 0xEE, 32u);
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fd,
+                (unsigned long)T_SOL_SOCKET, (unsigned long)opt,
+                u_ptr(T92_VAL_OFF), u_ptr(T_LEN_OFF));
+}
+
+static void t92_set(t_ctx *c, int32 fd, uint32 opt, int32 v, uint32 len)
+{
+    u_put32(T92_VAL_OFF, (uint32)v);
+    (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fd,
+                (unsigned long)T_SOL_SOCKET, (unsigned long)opt,
+                u_ptr(T92_VAL_OFF), (unsigned long)len);
+}
+
+static void t_t92(t_ctx *c)
+{
+    uint32 i;
+    uint32 saved_stat_mode    = g_stat_mode;
+    uint32 saved_stat_size    = g_stat_size;
+    int32  saved_stat_rc      = g_stat_rc;
+    uint32 saved_ms           = g_ms;
+    uint32 saved_frame_bytes  = g_frame_bytes;
+    uint32 saved_ring_len     = g_ring_len;
+    int32  saved_vfs_rc       = g_vfs_rc;
+    arkrtos_task_status_t saved_status[ARKRTOS_TASK_MAX_NUM];
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    uint32 saved_gen[ARKRTOS_TASK_MAX_NUM];
+#endif
+
+    for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        saved_status[i] = arkrtos_task_table[i].status;
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+        saved_gen[i] = arkrtos_task_table[i].generation;
+#endif
+    }
+
+    /* ---------- A1：perf 读格式（TE/TR/ID/LOST） ---------- */
+    {
+        int32 fd;
+        unsigned long long lid;
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_ms = 1000u;
+        fd = t91_perf_open(c, T_PERF_SW_CPU_CLOCK,
+                           T_PERF_FMT_TIME_ENABLED | T_PERF_FMT_TIME_RUNNING |
+                           T_PERF_FMT_ID | T_PERF_FMT_LOST, 0ull, -1);
+        ck(fd >= 3, "T92 perf: 单事件 TE|TR|ID|LOST 开 fd");
+        g_ms = 1002u;
+        memset(&g_user[T92_VAL_OFF], 0xEE, 64u);
+        (void)call(c, T_NR_READ, (unsigned long)fd, u_ptr(T92_VAL_OFF),
+                   40UL, 0UL);
+        ck_ret(c, 40, "T92 perf: 单事件 TE|TR|ID|LOST 读 40 字节");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 0u), 2000000u,
+             "T92 perf: 单事件 value=2ms");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 8u), 2000000u,
+             "T92 perf: 单事件 TE=2ms");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 16u), 2000000u,
+             "T92 perf: 单事件 TR=2ms");
+        lid = u_get64(T92_VAL_OFF + 24u);
+        ck(lid != 0ull, "T92 perf: 单事件 ID 非 0");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 32u), 0u,
+             "T92 perf: 单事件 LOST=0");
+        (void)call(c, T_NR_IOCTL, (unsigned long)fd,
+                   (unsigned long)T_PERF_IOC_ID, u_ptr(T92_ID_OFF), 0UL);
+        ck_ret(c, 0, "T92 perf: PERF_EVENT_IOC_ID -> 0");
+        ck(u_get64(T92_ID_OFF) == lid, "T92 perf: 读结构 ID 与 IOC_ID 一致");
+        (void)call(c, T_NR_READ, (unsigned long)fd, u_ptr(T92_VAL_OFF),
+                   39UL, 0UL);
+        ck_ret(c, -T_ENOSPC, "T92 perf: want 小于结构长 -> -ENOSPC");
+        (void)call(c, T_NR_READ, (unsigned long)fd, 0UL, 40UL, 0UL);
+        ck_ret(c, -T_EFAULT, "T92 perf: ua=NULL want 够 -> -EFAULT");
+    }
+    {
+        int32 fd;
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_ms = 1000u;
+        fd = t91_perf_open(c, T_PERF_SW_CPU_CLOCK, T_PERF_FMT_ID, 0ull, -1);
+        ck(fd >= 3, "T92 perf: 单事件 ID 开 fd");
+        g_ms = 1002u;
+        (void)call(c, T_NR_READ, (unsigned long)fd, u_ptr(T92_VAL_OFF),
+                   8UL, 0UL);
+        ck_ret(c, -T_ENOSPC, "T92 perf: 只读 ID 时 want=8 -> -ENOSPC");
+        memset(&g_user[T92_VAL_OFF], 0xEE, 32u);
+        (void)call(c, T_NR_READ, (unsigned long)fd, u_ptr(T92_VAL_OFF),
+                   16UL, 0UL);
+        ck_ret(c, 16, "T92 perf: 只读 ID 时 want=16 -> 16 字节");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 0u), 2000000u,
+             "T92 perf: ID 格式 value=2ms");
+        ck(u_get64(T92_VAL_OFF + 8u) != 0ull, "T92 perf: ID 格式 ID 非 0");
+    }
+    {
+        int32 fd;
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_ms = 1000u;
+        fd = t91_perf_open(c, T_PERF_SW_CPU_CLOCK, T_PERF_FMT_LOST, 0ull, -1);
+        ck(fd >= 3, "T92 perf: 单事件 LOST 开 fd");
+        g_ms = 1002u;
+        memset(&g_user[T92_VAL_OFF], 0xEE, 32u);
+        (void)call(c, T_NR_READ, (unsigned long)fd, u_ptr(T92_VAL_OFF),
+                   16UL, 0UL);
+        ck_ret(c, 16, "T92 perf: 单事件 LOST 读 16 字节");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 0u), 2000000u,
+             "T92 perf: LOST 格式 value=2ms");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 8u), 0u,
+             "T92 perf: LOST 格式 lost=0");
+    }
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    t28_try(c, T_PERF_TYPE_SOFTWARE, T_PERF_SW_CPU_CLOCK, 32ull, 0ull,
+            T28_ATTR_SIZE);
+    ck_ret(c, -T_EOPNOTSUPP, "T92 perf: read_format 未知位 0x20 -> -EOPNOTSUPP");
+
+    /* ---------- A2：perf 事件组读结构 ---------- */
+    {
+        int32 pfd;
+        int32 mfd;
+        unsigned long long lid;
+        unsigned long long mid;
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_ms = 5000u;
+        pfd = t91_perf_open(c, T_PERF_SW_CPU_CLOCK,
+                            T_PERF_FMT_GROUP | T_PERF_FMT_TIME_ENABLED |
+                            T_PERF_FMT_TIME_RUNNING | T_PERF_FMT_ID |
+                            T_PERF_FMT_LOST, 0ull, -1);
+        ck(pfd >= 3, "T92 perf: 组 leader(fmt31) 开 fd");
+        mfd = t91_perf_open(c, T_PERF_SW_TASK_CLOCK, 0ull, 0ull, pfd);
+        ck(mfd >= 3, "T92 perf: 组成员(fmt0) 开 fd");
+        g_ms = 5002u;
+        memset(&g_user[T92_VAL_OFF], 0xEE, 128u);
+        (void)call(c, T_NR_READ, (unsigned long)pfd, u_ptr(T92_VAL_OFF),
+                   72UL, 0UL);
+        ck_ret(c, 72, "T92 perf: 组 fmt31 读 72 字节");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 0u), 2u,
+             "T92 perf: 组 nr=2");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 8u), 2000000u,
+             "T92 perf: 组 TE 取 leader=2ms");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 16u), 2000000u,
+             "T92 perf: 组 TR 取 leader=2ms");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 24u), 2000000u,
+             "T92 perf: 组 leader value=2ms");
+        lid = u_get64(T92_VAL_OFF + 32u);
+        ck(lid != 0ull, "T92 perf: 组 leader ID 非 0");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 40u), 0u,
+             "T92 perf: 组 leader LOST=0");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 48u), 2000000u,
+             "T92 perf: 组成员 value=2ms");
+        mid = u_get64(T92_VAL_OFF + 56u);
+        ck((mid != 0ull) && (mid != lid),
+           "T92 perf: 组成员 ID 非 0 且异于 leader");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 64u), 0u,
+             "T92 perf: 组成员 LOST=0");
+        (void)call(c, T_NR_IOCTL, (unsigned long)pfd,
+                   (unsigned long)T_PERF_IOC_ID, u_ptr(T92_ID_OFF), 0UL);
+        ck_ret(c, 0, "T92 perf: leader IOC_ID -> 0");
+        ck(u_get64(T92_ID_OFF) == lid,
+           "T92 perf: 组 leader ID 与 IOC_ID 一致");
+        (void)call(c, T_NR_IOCTL, (unsigned long)mfd,
+                   (unsigned long)T_PERF_IOC_ID, u_ptr(T92_ID_OFF), 0UL);
+        ck_ret(c, 0, "T92 perf: 成员 IOC_ID -> 0");
+        ck(u_get64(T92_ID_OFF) == mid,
+           "T92 perf: 组成员 ID 与 IOC_ID 一致");
+        (void)call(c, T_NR_READ, (unsigned long)pfd, u_ptr(T92_VAL_OFF),
+                   71UL, 0UL);
+        ck_ret(c, -T_ENOSPC, "T92 perf: 组读 want=71 -> -ENOSPC");
+        (void)call(c, T_NR_CLOSE, (unsigned long)mfd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T92 perf: 关闭组成员 fd");
+        memset(&g_user[T92_VAL_OFF], 0xEE, 128u);
+        (void)call(c, T_NR_READ, (unsigned long)pfd, u_ptr(T92_VAL_OFF),
+                   48UL, 0UL);
+        ck_ret(c, 48, "T92 perf: 成员关闭后组读 48 字节");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 0u), 1u,
+             "T92 perf: 成员关闭后 nr=1");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 8u), 2000000u,
+             "T92 perf: 成员关闭后 TE=2ms");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 16u), 2000000u,
+             "T92 perf: 成员关闭后 TR=2ms");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 24u), 2000000u,
+             "T92 perf: 成员关闭后 leader value=2ms");
+        ck(u_get64(T92_VAL_OFF + 32u) == lid,
+           "T92 perf: 成员关闭后 leader ID 不变");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 40u), 0u,
+             "T92 perf: 成员关闭后 LOST=0");
+    }
+    {
+        int32 pfd;
+        int32 mfd;
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_ms = 5000u;
+        pfd = t91_perf_open(c, T_PERF_SW_CPU_CLOCK,
+                            T_PERF_FMT_GROUP | T_PERF_FMT_ID |
+                            T_PERF_FMT_LOST, 0ull, -1);
+        ck(pfd >= 3, "T92 perf: 组 leader(fmt28) 开 fd");
+        mfd = t91_perf_open(c, T_PERF_SW_TASK_CLOCK, 0ull, 0ull, pfd);
+        ck(mfd >= 3, "T92 perf: 组 fmt28 成员开 fd");
+        g_ms = 5002u;
+        memset(&g_user[T92_VAL_OFF], 0xEE, 128u);
+        (void)call(c, T_NR_READ, (unsigned long)pfd, u_ptr(T92_VAL_OFF),
+                   56UL, 0UL);
+        ck_ret(c, 56, "T92 perf: 组 fmt28 读 56 字节");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 0u), 2u,
+             "T92 perf: fmt28 nr=2");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 8u), 2000000u,
+             "T92 perf: fmt28 leader value=2ms");
+        ck(u_get64(T92_VAL_OFF + 16u) != 0ull,
+           "T92 perf: fmt28 leader ID 非 0");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 24u), 0u,
+             "T92 perf: fmt28 leader LOST=0");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 32u), 2000000u,
+             "T92 perf: fmt28 成员 value=2ms");
+        ck(u_get64(T92_VAL_OFF + 40u) != 0ull,
+           "T92 perf: fmt28 成员 ID 非 0");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 48u), 0u,
+             "T92 perf: fmt28 成员 LOST=0");
+    }
+
+    /* ---------- A3：perf 事件组使能/关闭/复位传播 ---------- */
+    {
+        int32 pfd;
+        int32 mfd;
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_ms = 5000u;
+        pfd = t91_perf_open(c, T_PERF_SW_CPU_CLOCK, T_PERF_FMT_GROUP,
+                            1ull, -1);
+        ck(pfd >= 3, "T92 perf 传播1: leader 开 fd");
+        mfd = t91_perf_open(c, T_PERF_SW_TASK_CLOCK, 0ull, 0ull, pfd);
+        ck(mfd >= 3, "T92 perf 传播1: 成员开 fd");
+        g_ms = 5002u;
+        (void)call(c, T_NR_READ, (unsigned long)pfd, u_ptr(T92_VAL_OFF),
+                   24UL, 0UL);
+        ck_ret(c, 24, "T92 perf 传播1: 初始读 24 字节");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 0u), 2u,
+             "T92 perf 传播1: nr=2");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 8u), 0u,
+             "T92 perf 传播1: leader disabled value=0");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 16u), 0u,
+             "T92 perf 传播1: leader disabled 成员 value=0");
+        (void)call(c, T_NR_IOCTL, (unsigned long)pfd,
+                   (unsigned long)T_PERF_IOC_ENABLE, 0UL, 0UL);
+        ck_ret(c, 0, "T92 perf 传播1: ENABLE leader -> 0");
+        g_ms = 5004u;
+        (void)call(c, T_NR_READ, (unsigned long)pfd, u_ptr(T92_VAL_OFF),
+                   24UL, 0UL);
+        ck_ret(c, 24, "T92 perf 传播1: ENABLE 后读 24 字节");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 8u), 2000000u,
+             "T92 perf 传播1: ENABLE 后 leader=2ms");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 16u), 2000000u,
+             "T92 perf 传播1: ENABLE 后成员=2ms");
+        (void)call(c, T_NR_IOCTL, (unsigned long)pfd,
+                   (unsigned long)T_PERF_IOC_DISABLE, 0UL, 0UL);
+        ck_ret(c, 0, "T92 perf 传播1: DISABLE leader -> 0");
+        g_ms = 5007u;
+        (void)call(c, T_NR_READ, (unsigned long)pfd, u_ptr(T92_VAL_OFF),
+                   24UL, 0UL);
+        ck_ret(c, 24, "T92 perf 传播1: DISABLE 后读 24 字节");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 8u), 2000000u,
+             "T92 perf 传播1: DISABLE 后 leader 冻结在 2ms");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 16u), 2000000u,
+             "T92 perf 传播1: DISABLE 后成员冻结在 2ms");
+        (void)call(c, T_NR_IOCTL, (unsigned long)pfd,
+                   (unsigned long)T_PERF_IOC_ENABLE, 0UL, 0UL);
+        ck_ret(c, 0, "T92 perf 传播1: 再次 ENABLE leader -> 0");
+        g_ms = 5009u;
+        (void)call(c, T_NR_READ, (unsigned long)pfd, u_ptr(T92_VAL_OFF),
+                   24UL, 0UL);
+        ck_ret(c, 24, "T92 perf 传播1: 再次 ENABLE 后读 24 字节");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 8u), 4000000u,
+             "T92 perf 传播1: 再次 ENABLE 后 leader=4ms");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 16u), 4000000u,
+             "T92 perf 传播1: 再次 ENABLE 后成员=4ms");
+        (void)call(c, T_NR_IOCTL, (unsigned long)pfd,
+                   (unsigned long)T_PERF_IOC_RESET, 0UL, 0UL);
+        ck_ret(c, 0, "T92 perf 传播1: RESET leader -> 0");
+        g_ms = 5010u;
+        (void)call(c, T_NR_READ, (unsigned long)pfd, u_ptr(T92_VAL_OFF),
+                   24UL, 0UL);
+        ck_ret(c, 24, "T92 perf 传播1: RESET 后读 24 字节");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 8u), 1000000u,
+             "T92 perf 传播1: RESET 后 leader=1ms");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 16u), 5000000u,
+             "T92 perf 传播1: RESET 不清成员，成员=5ms");
+    }
+    {
+        int32 pfd;
+        int32 mfd;
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_ms = 5000u;
+        pfd = t91_perf_open(c, T_PERF_SW_CPU_CLOCK, T_PERF_FMT_GROUP,
+                            1ull, -1);
+        ck(pfd >= 3, "T92 perf 传播2: leader 开 fd");
+        mfd = t91_perf_open(c, T_PERF_SW_TASK_CLOCK, 0ull, 1ull, pfd);
+        ck(mfd >= 3, "T92 perf 传播2: 成员开 fd(disabled)");
+        (void)call(c, T_NR_IOCTL, (unsigned long)mfd,
+                   (unsigned long)T_PERF_IOC_ENABLE, 0UL, 0UL);
+        ck_ret(c, 0, "T92 perf 传播2: ENABLE 成员（leader disabled）-> 0");
+        g_ms = 5002u;
+        (void)call(c, T_NR_READ, (unsigned long)pfd, u_ptr(T92_VAL_OFF),
+                   24UL, 0UL);
+        ck_ret(c, 24, "T92 perf 传播2: 读 24 字节");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 8u), 0u,
+             "T92 perf 传播2: leader 仍 disabled value=0");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 16u), 0u,
+             "T92 perf 传播2: 成员被 leader 冻结 value=0");
+        (void)call(c, T_NR_IOCTL, (unsigned long)pfd,
+                   (unsigned long)T_PERF_IOC_ENABLE, 0UL, 0UL);
+        ck_ret(c, 0, "T92 perf 传播2: ENABLE leader -> 0");
+        g_ms = 5004u;
+        (void)call(c, T_NR_READ, (unsigned long)pfd, u_ptr(T92_VAL_OFF),
+                   24UL, 0UL);
+        ck_ret(c, 24, "T92 perf 传播2: ENABLE leader 后读 24 字节");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 8u), 2000000u,
+             "T92 perf 传播2: leader=2ms");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 16u), 2000000u,
+             "T92 perf 传播2: 成员解冻=2ms");
+    }
+    {
+        int32 pfd;
+        int32 mfd;
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_ms = 6000u;
+        pfd = t91_perf_open(c, T_PERF_SW_CPU_CLOCK, T_PERF_FMT_GROUP,
+                            1ull, -1);
+        ck(pfd >= 3, "T92 perf 传播3: leader 开 fd");
+        mfd = t91_perf_open(c, T_PERF_SW_TASK_CLOCK, 0ull, 1ull, pfd);
+        ck(mfd >= 3, "T92 perf 传播3: 成员开 fd(disabled)");
+        (void)call(c, T_NR_IOCTL, (unsigned long)pfd,
+                   (unsigned long)T_PERF_IOC_ENABLE, 0UL, 0UL);
+        ck_ret(c, 0, "T92 perf 传播3: 先 ENABLE leader -> 0");
+        g_ms = 6002u;
+        (void)call(c, T_NR_READ, (unsigned long)pfd, u_ptr(T92_VAL_OFF),
+                   24UL, 0UL);
+        ck_ret(c, 24, "T92 perf 传播3: 读 24 字节");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 8u), 2000000u,
+             "T92 perf 传播3: leader=2ms");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 16u), 0u,
+             "T92 perf 传播3: 成员自身 disabled 仍 0");
+        (void)call(c, T_NR_IOCTL, (unsigned long)mfd,
+                   (unsigned long)T_PERF_IOC_ENABLE, 0UL, 0UL);
+        ck_ret(c, 0, "T92 perf 传播3: 再 ENABLE 成员 -> 0");
+        g_ms = 6004u;
+        (void)call(c, T_NR_READ, (unsigned long)pfd, u_ptr(T92_VAL_OFF),
+                   24UL, 0UL);
+        ck_ret(c, 24, "T92 perf 传播3: 成员解冻后读 24 字节");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 8u), 4000000u,
+             "T92 perf 传播3: leader=4ms");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 16u), 2000000u,
+             "T92 perf 传播3: 成员=2ms");
+    }
+    {
+        int32 pfd;
+        int32 mfd;
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_ms = 1000u;
+        pfd = t91_perf_open(c, T_PERF_SW_CPU_CLOCK, T_PERF_FMT_GROUP,
+                            0ull, -1);
+        ck(pfd >= 3, "T92 perf 释放: leader 开 fd");
+        mfd = t91_perf_open(c, T_PERF_SW_TASK_CLOCK, T_PERF_FMT_GROUP,
+                            0ull, pfd);
+        ck(mfd >= 3, "T92 perf 释放: 成员开 fd");
+        (void)call(c, T_NR_CLOSE, (unsigned long)pfd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T92 perf 释放: 关 leader fd -> 0");
+        g_ms = 1002u;
+        memset(&g_user[T92_VAL_OFF], 0xEE, 64u);
+        (void)call(c, T_NR_READ, (unsigned long)mfd, u_ptr(T92_VAL_OFF),
+                   16UL, 0UL);
+        ck_ret(c, 16, "T92 perf 释放: 成员独立读 16 字节");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 0u), 1u,
+             "T92 perf 释放: nr=1");
+        ck_u((unsigned long)u_get64(T92_VAL_OFF + 8u), 2000000u,
+             "T92 perf 释放: 成员自身 value=2ms");
+    }
+
+    /* ---------- A4：自身 SIGCONT 清 pending 停止位 ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    u_put32(T_SET_OFF, (1u << 19) | (1u << 17));
+    (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T_SET_OFF), 0UL,
+               (unsigned long)T_SIGSET_BYTES);
+    ck_ret(c, 0, "T92 sig: 屏蔽 SIGTSTP 与 SIGCONT");
+    (void)call(c, T_NR_KILL, 7UL, 20UL, 0UL, 0UL);
+    ck_ret(c, 0, "T92 sig: 给自己投 SIGTSTP");
+    memset(&g_user[T_DATA_OFF], 0xEE, 16u);
+    (void)call(c, T_NR_RT_SIGPENDING, u_ptr(T_DATA_OFF), 8UL, 0UL, 0UL);
+    ck_ret(c, 0, "T92 sig: rt_sigpending -> 0");
+    ck_u((unsigned long)u_get32(T_DATA_OFF), 1u << 19,
+         "T92 sig: 阻塞的 SIGTSTP 在 pending 中");
+    (void)call(c, T_NR_KILL, 7UL, 18UL, 0UL, 0UL);
+    ck_ret(c, 0, "T92 sig: 给自己投 SIGCONT");
+    memset(&g_user[T_DATA_OFF], 0xEE, 16u);
+    (void)call(c, T_NR_RT_SIGPENDING, u_ptr(T_DATA_OFF), 8UL, 0UL, 0UL);
+    ck_ret(c, 0, "T92 sig: rt_sigpending(SIGCONT 后) -> 0");
+    ck_u((unsigned long)u_get32(T_DATA_OFF), 1u << 17,
+         "T92 sig: SIGCONT 清掉 pending 里的停止位");
+
+    /* ---------- A5：kill(-1) 无目标 ---------- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        arkrtos_task_table[i].status = ARKRTOS_TASK_INVALID;
+    }
+    (void)call(c, T_NR_KILL, (unsigned long)(int32)(-1), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T92 kill: kill(-1,0) 无目标 -> -ESRCH");
+    (void)call(c, T_NR_KILL, (unsigned long)(int32)(-1), 10UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T92 kill: kill(-1,10) 无目标 -> -ESRCH");
+    for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        arkrtos_task_table[i].status = saved_status[i];
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+        arkrtos_task_table[i].generation = saved_gen[i];
+#endif
+    }
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    /* ---------- B1：停止信号 20/21/22 的作业控制 ---------- */
+    {
+        uint32 k;
+        uint32 sig;
+        uint32 st;
+
+        for(k = 0u; k < 3u; k++)
+        {
+            sig = 20u + k;
+            t77_setup(c);
+            g_restart_rc = 0;
+            g_block_calls = 0;
+            g_exit_calls = 0;
+            g_exit_bysig = 0;
+            (void)call(c, T_NR_KILL, 2UL, (unsigned long)sig, 0UL, 0UL);
+            ck_ret(c, 0, "T92 job: 向子任务 2 发停止信号 -> 0");
+            arkrtos_current_task_id = 2;
+            (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+            ck_ret(c, 2, "T92 job: 停住后子任务 2 getpid 写回 2");
+            ck_u((unsigned long)g_block_calls, 1u, "T92 job: 停住睡一次");
+            st = arkrtos_linux_abi_job_state(2);
+            ck((st & 1u) != 0u, "T92 job: stopped=1");
+            ck_u((unsigned long)((st >> 8) & 0xFFu), (unsigned long)sig,
+                 "T92 job: stop_sig 与信号号一致");
+            ck((st & 0x10000u) != 0u, "T92 job: entry_resume=1");
+            arkrtos_current_task_id = 7;
+            (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+                       (unsigned long)(T_WNOHANG | T_WSTOPPED), 0UL);
+            ck_ret(c, 2, "T92 job: wait4 WSTOPPED 报停住");
+            ck_u((unsigned long)u_get32(T77_STATUS_OFF),
+                 ((unsigned long)sig << 8) | 0x7Fu,
+                 "T92 job: 停住状态字 (sig<<8)|0x7f");
+            (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+                       (unsigned long)(T_WNOHANG | T_WSTOPPED), 0UL);
+            ck_ret(c, 0, "T92 job: 已报停住不重报");
+            arkrtos_current_task_id = 2;
+            g_block_calls = 0;
+            (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+            ck(c->ret_written == 0, "T92 job: 停住入口重放不写回");
+            ck_u((unsigned long)g_block_calls, 1u,
+                 "T92 job: 停住入口重放再睡一次");
+            ck((arkrtos_linux_abi_job_state(2) & 1u) != 0u,
+               "T92 job: 停住入口重放仍保持停住");
+            arkrtos_current_task_id = 7;
+            (void)call(c, T_NR_KILL, 2UL, 18UL, 0UL, 0UL);
+            ck_ret(c, 0, "T92 job: SIGCONT 继续 -> 0");
+            st = arkrtos_linux_abi_job_state(2);
+            ck((st & 1u) == 0u, "T92 job: SIGCONT 清 stopped");
+            ck((st & 4u) != 0u, "T92 job: SIGCONT 置 cont_pending");
+            (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+                       (unsigned long)(T_WNOHANG | T_WCONTINUED), 0UL);
+            ck_ret(c, 2, "T92 job: wait4 WCONTINUED 报继续");
+            ck_u((unsigned long)u_get32(T77_STATUS_OFF), 0xFFFFu,
+                 "T92 job: 继续状态字 0xFFFF");
+            ck((arkrtos_linux_abi_job_state(2) & 4u) == 0u,
+               "T92 job: wait4 消费 cont_pending");
+            arkrtos_current_task_id = 2;
+            (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+            ck_ret(c, 2, "T92 job: 继续后入口重放写回 2");
+            ck((arkrtos_linux_abi_job_state(2) & 0x10000u) == 0u,
+               "T92 job: 重放后 entry_resume 清 0");
+            arkrtos_current_task_id = 7;
+        }
+    }
+    /* ---------- B2：被阻塞的停止信号由 SIGCONT 清 pending ---------- */
+    {
+        t77_setup(c);
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        arkrtos_current_task_id = 2;
+        u_put32(T_SET_OFF, (1u << 19) | (1u << 17));
+        (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T_SET_OFF), 0UL,
+                   (unsigned long)T_SIGSET_BYTES);
+        ck_ret(c, 0, "T92 job: 子任务 2 屏蔽 SIGTSTP/SIGCONT");
+        arkrtos_current_task_id = 7;
+        (void)call(c, T_NR_KILL, 2UL, 20UL, 0UL, 0UL);
+        ck_ret(c, 0, "T92 job: 向子任务 2 发被阻塞的 SIGTSTP -> 0");
+        ck((arkrtos_linux_abi_job_state(2) & 1u) == 0u,
+           "T92 job: 被阻塞的 SIGTSTP 不置 stopped");
+        arkrtos_current_task_id = 2;
+        memset(&g_user[T_DATA_OFF], 0xEE, 16u);
+        (void)call(c, T_NR_RT_SIGPENDING, u_ptr(T_DATA_OFF), 8UL, 0UL, 0UL);
+        ck_ret(c, 0, "T92 job: 子任务 2 rt_sigpending -> 0");
+        ck_u((unsigned long)u_get32(T_DATA_OFF), 1u << 19,
+             "T92 job: 被阻塞的 SIGTSTP 留在 pending");
+        arkrtos_current_task_id = 7;
+        (void)call(c, T_NR_KILL, 2UL, 18UL, 0UL, 0UL);
+        ck_ret(c, 0, "T92 job: SIGCONT 清 pending 停止位 -> 0");
+        ck((arkrtos_linux_abi_job_state(2) & 1u) == 0u,
+           "T92 job: SIGCONT 后仍非 stopped");
+        arkrtos_current_task_id = 2;
+        memset(&g_user[T_DATA_OFF], 0xEE, 16u);
+        (void)call(c, T_NR_RT_SIGPENDING, u_ptr(T_DATA_OFF), 8UL, 0UL, 0UL);
+        ck_ret(c, 0, "T92 job: SIGCONT 后 rt_sigpending -> 0");
+        ck_u((unsigned long)u_get32(T_DATA_OFF), 1u << 17,
+             "T92 job: sig_pending 只剩 SIGCONT 位");
+        ck_u((unsigned long)g_block_calls, 0u, "T92 job: 全程未挂起");
+        arkrtos_current_task_id = 7;
+    }
+    /* ---------- B3：kill(-1) 广播（跳过自身与任务 1） ---------- */
+    {
+        for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
+        {
+            arkrtos_task_table[i].status = ARKRTOS_TASK_INVALID;
+        }
+        t77_setup(c);
+        arkrtos_task_table[0].status = ARKRTOS_TASK_READY;
+        u_put32(T_SET_OFF, 0x200u);
+        (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T_SET_OFF), 0UL,
+                   (unsigned long)T_SIGSET_BYTES);
+        ck_ret(c, 0, "T92 kill: 任务 7 屏蔽 SIGUSR1");
+        arkrtos_current_task_id = 2;
+        (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T_SET_OFF), 0UL,
+                   (unsigned long)T_SIGSET_BYTES);
+        ck_ret(c, 0, "T92 kill: 任务 2 屏蔽 SIGUSR1");
+        arkrtos_current_task_id = 1;
+        (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, u_ptr(T_SET_OFF), 0UL,
+                   (unsigned long)T_SIGSET_BYTES);
+        ck_ret(c, 0, "T92 kill: 任务 1 屏蔽 SIGUSR1");
+        arkrtos_current_task_id = 7;
+        (void)call(c, T_NR_KILL, (unsigned long)(int32)(-1), 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T92 kill: kill(-1,0) 有目标 -> 0");
+        (void)call(c, T_NR_KILL, (unsigned long)(int32)(-1), 10UL, 0UL, 0UL);
+        ck_ret(c, 0, "T92 kill: kill(-1,SIGUSR1) 有目标 -> 0");
+        arkrtos_current_task_id = 2;
+        memset(&g_user[T_DATA_OFF], 0xEE, 16u);
+        (void)call(c, T_NR_RT_SIGPENDING, u_ptr(T_DATA_OFF), 8UL, 0UL, 0UL);
+        ck_ret(c, 0, "T92 kill: 任务 2 rt_sigpending -> 0");
+        ck_u((unsigned long)u_get32(T_DATA_OFF), 0x200u,
+             "T92 kill: 任务 2 收到广播的 SIGUSR1");
+        arkrtos_current_task_id = 1;
+        memset(&g_user[T_DATA_OFF], 0xEE, 16u);
+        (void)call(c, T_NR_RT_SIGPENDING, u_ptr(T_DATA_OFF), 8UL, 0UL, 0UL);
+        ck_ret(c, 0, "T92 kill: 任务 1 rt_sigpending -> 0");
+        ck_u((unsigned long)u_get32(T_DATA_OFF), 0u,
+             "T92 kill: 任务 1 被跳过不收到广播");
+        arkrtos_current_task_id = 7;
+        memset(&g_user[T_DATA_OFF], 0xEE, 16u);
+        (void)call(c, T_NR_RT_SIGPENDING, u_ptr(T_DATA_OFF), 8UL, 0UL, 0UL);
+        ck_ret(c, 0, "T92 kill: 任务 7 rt_sigpending -> 0");
+        ck_u((unsigned long)u_get32(T_DATA_OFF), 0u,
+             "T92 kill: 发送者自身被跳过");
+        arkrtos_task_table[1].status = ARKRTOS_TASK_INVALID;
+        (void)call(c, T_NR_KILL, (unsigned long)(int32)(-1), 0UL, 0UL, 0UL);
+        ck_ret(c, -T_ESRCH, "T92 kill: 只剩任务1与自身 -> -ESRCH");
+    }
+#endif /* ARKRTOS_USE_LINUX_FORK == 1 */
+
+    /* ---------- C：socketpair 的 SOL_SOCKET 选项 ---------- */
+    {
+        int32 fds[2];
+        int32 fds2[2];
+        uint32 bi;
+        static const uint32 bopts[5] = {
+            T92_SO_REUSEADDR, T92_SO_DONTROUTE, T92_SO_BROADCAST,
+            T92_SO_KEEPALIVE, T92_SO_OOBINLINE
+        };
+        static const uint32 ropts[6] = {
+            T92_SO_TYPE, T92_SO_DOMAIN, T92_SO_PROTOCOL,
+            T92_SO_ACCEPTCONN, T92_SO_ERROR, T92_SO_SNDLOWAT
+        };
+        static const uint32 dopt[15] = {
+            T92_SO_TYPE, T92_SO_DOMAIN, T92_SO_ERROR, T92_SO_PROTOCOL,
+            T92_SO_ACCEPTCONN, T92_SO_REUSEADDR, T92_SO_DONTROUTE,
+            T92_SO_BROADCAST, T92_SO_KEEPALIVE, T92_SO_OOBINLINE,
+            T92_SO_PRIORITY, T92_SO_SNDBUF, T92_SO_RCVBUF,
+            T92_SO_RCVLOWAT, T92_SO_SNDLOWAT
+        };
+        static const uint32 dwant[15] = {
+            1u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+            212992u, 212992u, 1u, 1u
+        };
+        static const char *const dname[15] = {
+            "TYPE", "DOMAIN", "ERROR", "PROTOCOL", "ACCEPTCONN",
+            "REUSEADDR", "DONTROUTE", "BROADCAST", "KEEPALIVE",
+            "OOBINLINE", "PRIORITY", "SNDBUF", "RCVBUF",
+            "RCVLOWAT", "SNDLOWAT"
+        };
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+                   (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+        ck_ret(c, 0, "T92 sock: socketpair(STREAM) 建对");
+        u_get(T_DATA_OFF, fds, 8u);
+        ck(fds[0] >= 3 && fds[1] >= 3 && fds[0] != fds[1],
+           "T92 sock: socketpair 两个不同 fd");
+
+        /* 默认值矩阵 */
+        for(i = 0u; i < 15u; i++)
+        {
+            t92_get(c, fds[0], dopt[i], 4u);
+            ck_ret(c, 0, dname[i]);
+            ck_u((unsigned long)u_get32(T92_VAL_OFF),
+                 (unsigned long)dwant[i], dname[i]);
+            ck_u((unsigned long)u_get32(T_LEN_OFF), 4u, dname[i]);
+        }
+        /* 默认 LINGER */
+        u_put32(T_LEN_OFF, 8u);
+        memset(&g_user[T92_LG_OFF], 0xEE, 16u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T92_SO_LINGER,
+                    u_ptr(T92_LG_OFF), u_ptr(T_LEN_OFF));
+        ck_ret(c, 0, "T92 sock: 默认 LINGER -> 0");
+        ck_u((unsigned long)u_get32(T_LEN_OFF), 8u,
+             "T92 sock: LINGER len 回填 8");
+        ck_u((unsigned long)u_get32(T92_LG_OFF), 0u,
+             "T92 sock: 默认 linger.onoff=0");
+        ck_u((unsigned long)u_get32(T92_LG_OFF + 4u), 0u,
+             "T92 sock: 默认 linger.sec=0");
+
+        /* getsockopt len=2 只写 2 字节 */
+        u_put32(T92_VAL_OFF, 0xEEEEEEEEu);
+        u_put32(T_LEN_OFF, 2u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T92_SO_TYPE,
+                    u_ptr(T92_VAL_OFF), u_ptr(T_LEN_OFF));
+        ck_ret(c, 0, "T92 sock: getsockopt len=2 -> 0");
+        ck_u((unsigned long)u_get32(T_LEN_OFF), 2u, "T92 sock: len=2 写回 2");
+        ck_u((unsigned long)u_get8(T92_VAL_OFF), 1u,
+             "T92 sock: len=2 写前 2 字节");
+        ck_u((unsigned long)u_get8(T92_VAL_OFF + 1u), 0u,
+             "T92 sock: len=2 第 2 字节为 0");
+        ck_u((unsigned long)u_get8(T92_VAL_OFF + 2u), 0xEEu,
+             "T92 sock: len=2 不越过 len 写");
+        /* lenp NULL */
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T92_SO_TYPE,
+                    u_ptr(T92_VAL_OFF), 0UL);
+        ck_ret(c, -T_EFAULT, "T92 sock: getsockopt lenp=NULL -> -EFAULT");
+        /* val NULL len=4 */
+        u_put32(T_LEN_OFF, 4u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T92_SO_TYPE,
+                    0UL, u_ptr(T_LEN_OFF));
+        ck_ret(c, -T_EFAULT, "T92 sock: getsockopt val=NULL -> -EFAULT");
+        /* lenp 坏指针（窗口外） */
+        u_put32(T_LEN_OFF, 4u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T92_SO_TYPE,
+                    u_ptr(T92_VAL_OFF), 0x100UL);
+        ck_ret(c, -T_EFAULT, "T92 sock: getsockopt lenp 坏指针 -> -EFAULT");
+        /* LINGER lenp 坏指针 */
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T92_SO_LINGER,
+                    u_ptr(T92_LG_OFF), 0x100UL);
+        ck_ret(c, -T_EFAULT, "T92 sock: LINGER lenp 坏指针 -> -EFAULT");
+        /* len 负数 */
+        u_put32(T_LEN_OFF, 0xFFFFFFFFu);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T92_SO_TYPE,
+                    u_ptr(T92_VAL_OFF), u_ptr(T_LEN_OFF));
+        ck_ret(c, -T_EINVAL, "T92 sock: getsockopt len<0 -> -EINVAL");
+        /* 未知 opt */
+        u_put32(T_LEN_OFF, 4u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, 99UL,
+                    u_ptr(T92_VAL_OFF), u_ptr(T_LEN_OFF));
+        ck_ret(c, -T_ENOPROTOOPT,
+               "T92 sock: getsockopt 未知 opt -> -ENOPROTOOPT");
+        /* level 非 SOL_SOCKET */
+        u_put32(T_LEN_OFF, 4u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0], 2UL,
+                    (unsigned long)T92_SO_TYPE, u_ptr(T92_VAL_OFF),
+                    u_ptr(T_LEN_OFF));
+        ck_ret(c, -T_ENOPROTOOPT,
+               "T92 sock: getsockopt level!=SOL_SOCKET -> -ENOPROTOOPT");
+        /* SO_PEERSEC */
+        u_put32(T_LEN_OFF, 4u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T92_SO_PEERSEC,
+                    u_ptr(T92_VAL_OFF), u_ptr(T_LEN_OFF));
+        ck_ret(c, -T_ENOPROTOOPT,
+               "T92 sock: getsockopt SO_PEERSEC -> -ENOPROTOOPT");
+        /* len=0 val=NULL */
+        u_put32(T_LEN_OFF, 0u);
+        memset(&g_user[T92_VAL_OFF], 0xEE, 16u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T92_SO_TYPE,
+                    0UL, u_ptr(T_LEN_OFF));
+        ck_ret(c, 0, "T92 sock: getsockopt len=0 val=NULL -> 0");
+        ck_u((unsigned long)u_get32(T_LEN_OFF), 0u, "T92 sock: len=0 回填 0");
+        ck_u((unsigned long)u_get32(T92_VAL_OFF), 0xEEEEEEEEu,
+             "T92 sock: len=0 不写 val");
+
+        /* 布尔选项：非 0 归一为 1、端点独立、可清 0 */
+        for(bi = 0u; bi < 5u; bi++)
+        {
+            t92_set(c, fds[0], bopts[bi], 5, 4u);
+            ck_ret(c, 0, "T92 sock: 布尔 setsockopt 非 0 -> 0");
+            t92_get(c, fds[0], bopts[bi], 4u);
+            ck_ret(c, 0, "T92 sock: 布尔 getsockopt -> 0");
+            ck_u((unsigned long)u_get32(T92_VAL_OFF), 1u,
+                 "T92 sock: 布尔归一为 1");
+            t92_get(c, fds[1], bopts[bi], 4u);
+            ck_ret(c, 0, "T92 sock: 对端布尔 getsockopt -> 0");
+            ck_u((unsigned long)u_get32(T92_VAL_OFF), 0u,
+                 "T92 sock: 布尔按端点独立");
+            t92_set(c, fds[0], bopts[bi], 0, 4u);
+            ck_ret(c, 0, "T92 sock: 布尔清 0 -> 0");
+            t92_get(c, fds[0], bopts[bi], 4u);
+            ck_ret(c, 0, "T92 sock: 清 0 后 getsockopt -> 0");
+            ck_u((unsigned long)u_get32(T92_VAL_OFF), 0u,
+                 "T92 sock: 布尔清 0 生效");
+        }
+        /* SO_PRIORITY 0..6 */
+        t92_set(c, fds[0], T92_SO_PRIORITY, 6, 4u);
+        ck_ret(c, 0, "T92 sock: SO_PRIORITY=6 -> 0");
+        t92_get(c, fds[0], T92_SO_PRIORITY, 4u);
+        ck_ret(c, 0, "T92 sock: SO_PRIORITY 读回 -> 0");
+        ck_u((unsigned long)u_get32(T92_VAL_OFF), 6u, "T92 sock: SO_PRIORITY=6");
+        t92_set(c, fds[0], T92_SO_PRIORITY, 7, 4u);
+        ck_ret(c, -T_EPERM, "T92 sock: SO_PRIORITY=7 -> -EPERM");
+        t92_set(c, fds[0], T92_SO_PRIORITY, -1, 4u);
+        ck_ret(c, -T_EPERM, "T92 sock: SO_PRIORITY=-1 -> -EPERM");
+        t92_get(c, fds[0], T92_SO_PRIORITY, 4u);
+        ck_ret(c, 0, "T92 sock: SO_PRIORITY 读回 -> 0");
+        ck_u((unsigned long)u_get32(T92_VAL_OFF), 6u,
+             "T92 sock: 拒绝后 SO_PRIORITY 仍为 6");
+
+        /* SNDBUF / RCVBUF 钳位公式 */
+        {
+            static const uint32 sv[7] = {
+                1000u, 0u, 100000u, 0xFFFFFFFFu, 2147483647u, 8388608u,
+                5000u
+            };
+            static const uint32 sw[7] = {
+                4608u, 4608u, 200000u, 8388608u, 8388608u, 8388608u,
+                10000u
+            };
+            static const uint32 rv[5] = {
+                1000u, 0u, 100000u, 0xFFFFFFFFu, 2147483647u
+            };
+            static const uint32 rw[5] = {
+                2304u, 2304u, 200000u, 8388608u, 8388608u
+            };
+            uint32 k;
+
+            for(k = 0u; k < 7u; k++)
+            {
+                t92_set(c, fds[0], T92_SO_SNDBUF, (int32)sv[k], 4u);
+                ck_ret(c, 0, "T92 sock: setsockopt SNDBUF -> 0");
+                t92_get(c, fds[0], T92_SO_SNDBUF, 4u);
+                ck_ret(c, 0, "T92 sock: getsockopt SNDBUF -> 0");
+                ck_u((unsigned long)u_get32(T92_VAL_OFF),
+                     (unsigned long)sw[k], "T92 sock: SNDBUF 钳位公式");
+            }
+            for(k = 0u; k < 5u; k++)
+            {
+                t92_set(c, fds[0], T92_SO_RCVBUF, (int32)rv[k], 4u);
+                ck_ret(c, 0, "T92 sock: setsockopt RCVBUF -> 0");
+                t92_get(c, fds[0], T92_SO_RCVBUF, 4u);
+                ck_ret(c, 0, "T92 sock: getsockopt RCVBUF -> 0");
+                ck_u((unsigned long)u_get32(T92_VAL_OFF),
+                     (unsigned long)rw[k], "T92 sock: RCVBUF 钳位公式");
+            }
+        }
+
+        /* LINGER 读写 */
+        u_put32(T92_LG_OFF + 0u, 1u);
+        u_put32(T92_LG_OFF + 4u, 3u);
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T92_SO_LINGER,
+                    u_ptr(T92_LG_OFF), 7UL);
+        ck_ret(c, -T_EINVAL,
+               "T92 sock: setsockopt LINGER optlen=7 -> -EINVAL");
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T92_SO_LINGER,
+                    u_ptr(T92_LG_OFF), 8UL);
+        ck_ret(c, 0, "T92 sock: setsockopt LINGER {1,3} -> 0");
+        memset(&g_user[T92_LG_OFF], 0xEE, 16u);
+        u_put32(T_LEN_OFF, 8u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T92_SO_LINGER,
+                    u_ptr(T92_LG_OFF), u_ptr(T_LEN_OFF));
+        ck_ret(c, 0, "T92 sock: getsockopt LINGER len=8 -> 0");
+        ck_u((unsigned long)u_get32(T_LEN_OFF), 8u,
+             "T92 sock: LINGER len=8 写回 8");
+        ck_u((unsigned long)u_get32(T92_LG_OFF), 1u,
+             "T92 sock: LINGER onoff=1");
+        ck_u((unsigned long)u_get32(T92_LG_OFF + 4u), 3u,
+             "T92 sock: LINGER sec=3");
+        memset(&g_user[T92_LG_OFF], 0xEE, 16u);
+        u_put32(T_LEN_OFF, 4u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T92_SO_LINGER,
+                    u_ptr(T92_LG_OFF), u_ptr(T_LEN_OFF));
+        ck_ret(c, 0, "T92 sock: getsockopt LINGER len=4 -> 0");
+        ck_u((unsigned long)u_get32(T_LEN_OFF), 4u,
+             "T92 sock: LINGER len=4 写回 4");
+        ck_u((unsigned long)u_get32(T92_LG_OFF), 1u,
+             "T92 sock: LINGER len=4 读回 onoff=1");
+        ck_u((unsigned long)u_get8(T92_LG_OFF + 4u), 0xEEu,
+             "T92 sock: LINGER len=4 不写 sec");
+        memset(&g_user[T92_LG_OFF], 0xEE, 16u);
+        u_put32(T_LEN_OFF, 7u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T92_SO_LINGER,
+                    u_ptr(T92_LG_OFF), u_ptr(T_LEN_OFF));
+        ck_ret(c, 0, "T92 sock: getsockopt LINGER len=7 -> 0");
+        ck_u((unsigned long)u_get32(T_LEN_OFF), 7u,
+             "T92 sock: LINGER len=7 写回 7");
+        ck_u((unsigned long)u_get8(T92_LG_OFF), 1u,
+             "T92 sock: LINGER len=7 首字节 onoff=1");
+        ck_u((unsigned long)u_get8(T92_LG_OFF + 4u), 3u,
+             "T92 sock: LINGER len=7 第 5 字节 sec=3");
+        ck_u((unsigned long)u_get8(T92_LG_OFF + 7u), 0xEEu,
+             "T92 sock: LINGER len=7 不写第 8 字节");
+        memset(&g_user[T92_LG_OFF], 0xEE, 16u);
+        u_put32(T_LEN_OFF, 16u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T92_SO_LINGER,
+                    u_ptr(T92_LG_OFF), u_ptr(T_LEN_OFF));
+        ck_ret(c, 0, "T92 sock: getsockopt LINGER len=16 -> 0");
+        ck_u((unsigned long)u_get32(T_LEN_OFF), 8u,
+             "T92 sock: LINGER len=16 写回 8");
+        ck_u((unsigned long)u_get32(T92_LG_OFF), 1u,
+             "T92 sock: LINGER len=16 onoff=1");
+        ck_u((unsigned long)u_get32(T92_LG_OFF + 4u), 3u,
+             "T92 sock: LINGER len=16 sec=3");
+        ck_u((unsigned long)u_get8(T92_LG_OFF + 8u), 0xEEu,
+             "T92 sock: LINGER len=16 不写第 9 字节");
+        /* LINGER len=0 val=NULL -> 0 且长度写回 0 */
+        u_put32(T_LEN_OFF, 0u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T92_SO_LINGER,
+                    0UL, u_ptr(T_LEN_OFF));
+        ck_ret(c, 0, "T92 sock: getsockopt LINGER len=0 val=NULL -> 0");
+        ck_u((unsigned long)u_get32(T_LEN_OFF), 0u,
+             "T92 sock: LINGER len=0 写回 0");
+        /* LINGER lenp NULL -> EFAULT */
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T92_SO_LINGER,
+                    u_ptr(T92_LG_OFF), 0UL);
+        ck_ret(c, -T_EFAULT, "T92 sock: getsockopt LINGER lenp=NULL -> -EFAULT");
+        /* LINGER val NULL len=8 -> EFAULT */
+        u_put32(T_LEN_OFF, 8u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T92_SO_LINGER,
+                    0UL, u_ptr(T_LEN_OFF));
+        ck_ret(c, -T_EFAULT, "T92 sock: getsockopt LINGER val=NULL -> -EFAULT");
+        /* LINGER len<0 -> EINVAL */
+        u_put32(T_LEN_OFF, 0xFFFFFFFFu);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T92_SO_LINGER,
+                    u_ptr(T92_LG_OFF), u_ptr(T_LEN_OFF));
+        ck_ret(c, -T_EINVAL, "T92 sock: getsockopt LINGER len<0 -> -EINVAL");
+
+        /* setsockopt LINGER 参数校验 */
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T92_SO_LINGER,
+                    0UL, 8UL);
+        ck_ret(c, -T_EFAULT,
+               "T92 sock: setsockopt LINGER val=NULL len=8 -> -EFAULT");
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T92_SO_LINGER,
+                    0UL, 7UL);
+        ck_ret(c, -T_EINVAL,
+               "T92 sock: setsockopt LINGER val=NULL len=7 -> -EINVAL");
+        /* 改 {1,5} */
+        u_put32(T92_LG_OFF + 0u, 1u);
+        u_put32(T92_LG_OFF + 4u, 5u);
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T92_SO_LINGER,
+                    u_ptr(T92_LG_OFF), 8UL);
+        ck_ret(c, 0, "T92 sock: setsockopt LINGER {1,5} -> 0");
+        memset(&g_user[T92_LG_OFF], 0xEE, 16u);
+        u_put32(T_LEN_OFF, 8u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T92_SO_LINGER,
+                    u_ptr(T92_LG_OFF), u_ptr(T_LEN_OFF));
+        ck_ret(c, 0, "T92 sock: getsockopt LINGER {1,5} -> 0");
+        ck_u((unsigned long)u_get32(T92_LG_OFF), 1u,
+             "T92 sock: LINGER 新 onoff=1");
+        ck_u((unsigned long)u_get32(T92_LG_OFF + 4u), 5u,
+             "T92 sock: LINGER 新 sec=5");
+
+        /* setsockopt 通用参数校验 */
+        t92_set(c, fds[0], T92_SO_REUSEADDR, 1, 0u);
+        ck_ret(c, -T_EINVAL, "T92 sock: setsockopt optlen=0 -> -EINVAL");
+        t92_set(c, fds[0], T92_SO_REUSEADDR, 1, 2u);
+        ck_ret(c, -T_EINVAL, "T92 sock: setsockopt optlen=2 -> -EINVAL");
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T92_SO_REUSEADDR,
+                    0UL, 4UL);
+        ck_ret(c, -T_EFAULT, "T92 sock: setsockopt val=NULL len=4 -> -EFAULT");
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T92_SO_REUSEADDR,
+                    0UL, 0UL);
+        ck_ret(c, -T_EINVAL, "T92 sock: setsockopt val=NULL len=0 -> -EINVAL");
+        t92_set(c, fds[0], 99u, 1, 4u);
+        ck_ret(c, -T_ENOPROTOOPT, "T92 sock: setsockopt 未知 opt -> -ENOPROTOOPT");
+        u_put32(T92_VAL_OFF, 1u);
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[0], 2UL,
+                    (unsigned long)T92_SO_REUSEADDR,
+                    u_ptr(T92_VAL_OFF), 4UL);
+        ck_ret(c, -T_ENOPROTOOPT,
+               "T92 sock: setsockopt level!=SOL_SOCKET -> -ENOPROTOOPT");
+        for(bi = 0u; bi < 6u; bi++)
+        {
+            t92_set(c, fds[0], ropts[bi], 7, 4u);
+            ck_ret(c, -T_ENOPROTOOPT,
+                   "T92 sock: setsockopt 只读项 -> -ENOPROTOOPT");
+        }
+        t92_get(c, fds[0], T92_SO_TYPE, 4u);
+        ck_ret(c, 0, "T92 sock: 只读项被拒后 TYPE 读 -> 0");
+        ck_u((unsigned long)u_get32(T92_VAL_OFF), 1u,
+             "T92 sock: TYPE 仍为 STREAM");
+        t92_get(c, fds[0], T92_SO_DOMAIN, 4u);
+        ck_ret(c, 0, "T92 sock: DOMAIN 读 -> 0");
+        ck_u((unsigned long)u_get32(T92_VAL_OFF), 1u,
+             "T92 sock: DOMAIN 仍为 AF_UNIX");
+
+        /* 端点独立：fd0 的改动不影响 fd1；LINGER 也按端点独立 */
+        t92_set(c, fds[0], T92_SO_REUSEADDR, 1, 4u);
+        ck_ret(c, 0, "T92 sock: fd0 REUSEADDR=1 -> 0");
+        t92_set(c, fds[0], T92_SO_SNDBUF, 4096, 4u);
+        ck_ret(c, 0, "T92 sock: fd0 SNDBUF=4096 -> 0");
+        t92_set(c, fds[0], T92_SO_PRIORITY, 2, 4u);
+        ck_ret(c, 0, "T92 sock: fd0 PRIORITY=2 -> 0");
+        u_put32(T92_LG_OFF + 0u, 1u);
+        u_put32(T92_LG_OFF + 4u, 3u);
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T92_SO_LINGER,
+                    u_ptr(T92_LG_OFF), 8UL);
+        ck_ret(c, 0, "T92 sock: fd0 LINGER {1,3} -> 0");
+        t92_get(c, fds[0], T92_SO_REUSEADDR, 4u);
+        ck_ret(c, 0, "T92 sock: fd0 REUSEADDR 读 -> 0");
+        ck_u((unsigned long)u_get32(T92_VAL_OFF), 1u,
+             "T92 sock: fd0 REUSEADDR=1");
+        t92_get(c, fds[1], T92_SO_REUSEADDR, 4u);
+        ck_ret(c, 0, "T92 sock: fd1 REUSEADDR 读 -> 0");
+        ck_u((unsigned long)u_get32(T92_VAL_OFF), 0u,
+             "T92 sock: fd1 REUSEADDR 仍 0");
+        t92_get(c, fds[0], T92_SO_SNDBUF, 4u);
+        ck_ret(c, 0, "T92 sock: fd0 SNDBUF 读 -> 0");
+        ck_u((unsigned long)u_get32(T92_VAL_OFF), 8192u,
+             "T92 sock: fd0 SNDBUF=8192");
+        t92_get(c, fds[1], T92_SO_SNDBUF, 4u);
+        ck_ret(c, 0, "T92 sock: fd1 SNDBUF 读 -> 0");
+        ck_u((unsigned long)u_get32(T92_VAL_OFF), 212992u,
+             "T92 sock: fd1 SNDBUF 仍 212992");
+        t92_get(c, fds[0], T92_SO_PRIORITY, 4u);
+        ck_ret(c, 0, "T92 sock: fd0 PRIORITY 读 -> 0");
+        ck_u((unsigned long)u_get32(T92_VAL_OFF), 2u,
+             "T92 sock: fd0 PRIORITY=2");
+        t92_get(c, fds[1], T92_SO_PRIORITY, 4u);
+        ck_ret(c, 0, "T92 sock: fd1 PRIORITY 读 -> 0");
+        ck_u((unsigned long)u_get32(T92_VAL_OFF), 0u,
+             "T92 sock: fd1 PRIORITY 仍 0");
+        u_put32(T_LEN_OFF, 8u);
+        memset(&g_user[T92_LG_OFF], 0xEE, 16u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[1],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T92_SO_LINGER,
+                    u_ptr(T92_LG_OFF), u_ptr(T_LEN_OFF));
+        ck_ret(c, 0, "T92 sock: fd1 LINGER 读 -> 0");
+        ck_u((unsigned long)u_get32(T92_LG_OFF), 0u,
+             "T92 sock: fd1 linger.onoff=0");
+        ck_u((unsigned long)u_get32(T92_LG_OFF + 4u), 0u,
+             "T92 sock: fd1 linger.sec=0");
+
+        /* 关两端并重建：选项回到默认值 */
+        (void)call(c, T_NR_CLOSE, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T92 sock: 关 fd0 -> 0");
+        (void)call(c, T_NR_CLOSE, (unsigned long)fds[1], 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T92 sock: 关 fd1 -> 0");
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+                   (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+        ck_ret(c, 0, "T92 sock: 重建 socketpair -> 0");
+        u_get(T_DATA_OFF, fds2, 8u);
+        ck(fds2[0] >= 3 && fds2[1] >= 3 && fds2[0] != fds2[1],
+           "T92 sock: 重建后两个不同 fd");
+        t92_get(c, fds2[0], T92_SO_REUSEADDR, 4u);
+        ck_ret(c, 0, "T92 sock: 重建后 REUSEADDR 读 -> 0");
+        ck_u((unsigned long)u_get32(T92_VAL_OFF), 0u,
+             "T92 sock: 重建后 REUSEADDR=0");
+        t92_get(c, fds2[0], T92_SO_SNDBUF, 4u);
+        ck_ret(c, 0, "T92 sock: 重建后 SNDBUF 读 -> 0");
+        ck_u((unsigned long)u_get32(T92_VAL_OFF), 212992u,
+             "T92 sock: 重建后 SNDBUF=212992");
+        t92_get(c, fds2[0], T92_SO_PRIORITY, 4u);
+        ck_ret(c, 0, "T92 sock: 重建后 PRIORITY 读 -> 0");
+        ck_u((unsigned long)u_get32(T92_VAL_OFF), 0u,
+             "T92 sock: 重建后 PRIORITY=0");
+        u_put32(T_LEN_OFF, 8u);
+        memset(&g_user[T92_LG_OFF], 0xEE, 16u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds2[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T92_SO_LINGER,
+                    u_ptr(T92_LG_OFF), u_ptr(T_LEN_OFF));
+        ck_ret(c, 0, "T92 sock: 重建后 LINGER 读 -> 0");
+        ck_u((unsigned long)u_get32(T92_LG_OFF), 0u,
+             "T92 sock: 重建后 linger.onoff=0");
+        ck_u((unsigned long)u_get32(T92_LG_OFF + 4u), 0u,
+             "T92 sock: 重建后 linger.sec=0");
+
+        /* DGRAM：TYPE=2、默认缓冲 212992、SNDBUF 钳位 */
+        (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+                   (unsigned long)T_SOCK_DGRAM, 0UL, u_ptr(T_DATA_OFF));
+        ck_ret(c, 0, "T92 sock: socketpair(DGRAM) -> 0");
+        u_get(T_DATA_OFF, fds, 8u);
+        ck(fds[0] >= 3 && fds[1] >= 3 && fds[0] != fds[1],
+           "T92 sock: DGRAM 两个不同 fd");
+        t92_get(c, fds[0], T92_SO_TYPE, 4u);
+        ck_ret(c, 0, "T92 sock: DGRAM TYPE 读 -> 0");
+        ck_u((unsigned long)u_get32(T92_VAL_OFF), 2u, "T92 sock: DGRAM TYPE=2");
+        t92_get(c, fds[0], T92_SO_SNDBUF, 4u);
+        ck_ret(c, 0, "T92 sock: DGRAM SNDBUF 读 -> 0");
+        ck_u((unsigned long)u_get32(T92_VAL_OFF), 212992u,
+             "T92 sock: DGRAM SNDBUF=212992");
+        t92_get(c, fds[0], T92_SO_RCVBUF, 4u);
+        ck_ret(c, 0, "T92 sock: DGRAM RCVBUF 读 -> 0");
+        ck_u((unsigned long)u_get32(T92_VAL_OFF), 212992u,
+             "T92 sock: DGRAM RCVBUF=212992");
+        t92_set(c, fds[0], T92_SO_SNDBUF, 4096, 4u);
+        ck_ret(c, 0, "T92 sock: DGRAM SNDBUF=4096 -> 0");
+        t92_get(c, fds[0], T92_SO_SNDBUF, 4u);
+        ck_ret(c, 0, "T92 sock: DGRAM SNDBUF 读回 -> 0");
+        ck_u((unsigned long)u_get32(T92_VAL_OFF), 8192u,
+             "T92 sock: DGRAM SNDBUF=8192");
+    }
+
+    /* 收尾：把本组改过的夹具全局恢复原值，别漏到后面的用例 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    g_exit_calls = 0;
+    g_exit_code = -1;
+    g_exit_bysig = 0;
+    g_stat_mode = saved_stat_mode;
+    g_stat_size = saved_stat_size;
+    g_stat_rc = saved_stat_rc;
+    g_ms = saved_ms;
+    g_frame_bytes = saved_frame_bytes;
+    g_ring_len = saved_ring_len;
+    g_vfs_rc = saved_vfs_rc;
+    for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        arkrtos_task_table[i].status = saved_status[i];
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+        arkrtos_task_table[i].generation = saved_gen[i];
+#endif
+    }
+}
+
 /* T86-END */
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
@@ -73180,6 +74317,7 @@ int main(void)
     t_t89(&c);
     t_t90(&c);
     t_t91(&c);
+    t_t92(&c);
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     t87_sock_node(&c);
 #endif

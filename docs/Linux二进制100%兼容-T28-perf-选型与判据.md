@@ -138,3 +138,11 @@
 特权族 14 号（`-EPERM` 是能力检查的正确答复）、`userfaultfd`/`ptrace`/`fanotify_*`/
 `pkey_*`/`landlock_*`/`nfsservctl`/`arch_specific_syscall`（缺子系统或架构未编，
 Linux 自己回 `-ENOSYS`）、`perf` 的硬件/采样/组/继承面（`-EOPNOTSUPP`）。
+
+## 6. 后续订正（T92）
+
+本节只记录后续批次对旧口径的订正，不改上方冻结判据数值。
+
+- **C6 `group_fd` 面**：T91 起支持事件组（`group_fd` 指向 leader 的 PERF fd；非 PERF/已关 fd `-EBADF`、指向成员 `-EINVAL`）；T92 起 leader 的 `ENABLE`/`DISABLE`/`RESET` 传播到成员（`RESET` 只清 leader 自身累计，原本 `disabled=1` 的成员仍需自行 `ENABLE`）。
+- **C7 `read_format` 白名单**：T91 追加 `PERF_FORMAT_GROUP`(8)；T92 追加 `PERF_FORMAT_ID`(4) 与 `PERF_FORMAT_LOST`(16)，现支持 `TE|TR|ID|GROUP|LOST`（0x1F），其余位仍 `-EOPNOTSUPP`。单事件读按本 fd 格式追加 `[value][TE?][TR?][id?][lost=0?]`；带 `GROUP` 位读整组 `[nr][TE?][TR?]` + leader 先各 `[value][ID?][LOST?]`。
+- **C9 `read` 语义**：缓冲小于应写字节数（`want < n`）自 T91 起由 `-EINVAL` 改为 `-ENOSPC`（判序：先算结构长度 `want < n → -ENOSPC`，再 `ua == 0 → -EFAULT`，再拷贝失败 `-EFAULT`）。
