@@ -76165,11 +76165,27 @@ static void t_t94(t_ctx *c)
         t94_get(c, s, T94_SOL_SOCKET, T94_SO_PEERSEC, 4u);
         ck_ret(c, -T_ENOPROTOOPT, "T94 B: PEERSEC -> -ENOPROTOOPT");
         t94_get(c, s, T94_SOL_SOCKET, T94_SO_PEERCRED, 12u);
-        ck_ret(c, -T_ENOPROTOOPT, "T94 B: PEERCRED -> -ENOPROTOOPT");
+        ck_ret(c, 0, "T94 B(订正 T95): PEERCRED 未连接 -> 0");
+        ck_u((unsigned long)u_get32(T93_LEN_OFF), 12UL,
+             "T94 B(订正 T95): PEERCRED len=12");
+        ck_u((unsigned long)u_get32(T93_VAL_OFF), 0UL,
+             "T94 B(订正 T95): PEERCRED pid=0");
+        ck_u((unsigned long)u_get32(T93_VAL_OFF + 4u), 0xFFFFFFFFUL,
+             "T94 B(订正 T95): PEERCRED uid=-1");
+        ck_u((unsigned long)u_get32(T93_VAL_OFF + 8u), 0xFFFFFFFFUL,
+             "T94 B(订正 T95): PEERCRED gid=-1");
         t94_get(c, s, T94_SOL_SOCKET, T94_SO_PEERGROUPS, 4u);
-        ck_ret(c, -T_ENOPROTOOPT, "T94 B: PEERGROUPS -> -ENOPROTOOPT");
+        ck_ret(c, -T_ENODATA, "T94 B(订正 T95): PEERGROUPS -> -ENODATA");
+        ck_u((unsigned long)u_get32(T93_LEN_OFF), 4UL,
+             "T94 B(订正 T95): PEERGROUPS 未写 lenp");
+        ck_u((unsigned long)g_user[T93_VAL_OFF], 0xEEUL,
+             "T94 B(订正 T95): PEERGROUPS 未写 val");
         t94_get(c, s, T94_SOL_SOCKET, T94_SO_PEERPIDFD, 4u);
-        ck_ret(c, -T_ENOPROTOOPT, "T94 B: PEERPIDFD -> -ENOPROTOOPT");
+        ck_ret(c, -T_ENODATA, "T94 B(订正 T95): PEERPIDFD -> -ENODATA");
+        ck_u((unsigned long)u_get32(T93_LEN_OFF), 4UL,
+             "T94 B(订正 T95): PEERPIDFD 未写 lenp");
+        ck_u((unsigned long)g_user[T93_VAL_OFF], 0xEEUL,
+             "T94 B(订正 T95): PEERPIDFD 未写 val");
 
         /* 判据4：ACCEPTCONN 随 listen 变化，bind/listen 不改选项 */
         t94_setint(c, s, T94_SO_REUSEADDR, 1);
@@ -76466,6 +76482,702 @@ static void t_t94(t_ctx *c)
 }
 
 
+/* ================================================== T95：§3.2 剩余语义欠账收口 VIII
+ * 未连接/监听命名 AF_UNIX 的 SO_PEERCRED/SO_PEERGROUPS/SO_PEERPIDFD 两态、
+ * io_uring WAITID 接 ptrace 停点 CLD_TRAPPED（FORK 档）、DGRAM/SEQPACKET
+ * 低水位不阻塞与 STREAM 对照。判据见
+ * docs/Linux二进制100%兼容-T95-§3.2剩余语义欠账收口VIII-选型与判据.md §2。 */
+#define T95_SOL_SOCKET     (1u)
+#define T95_SO_PEERCRED    (17u)
+#define T95_SO_PEERSEC     (31u)
+#define T95_SO_PEERGROUPS  (59u)
+#define T95_SO_PEERPIDFD   (77u)
+#define T95_VAL_OFF        (0x5F80u)
+#define T95_LEN_OFF        (0x5FA0u)
+#define T95_SA             (0xB2000u)
+
+static uint32 __attribute__((unused)) t95_all_ee(uint32 off, uint32 n)
+{
+    uint32 i;
+
+    for(i = 0u; i < n; i++)
+    {
+        if(g_user[off + i] != 0xEEu) { return 0u; }
+    }
+    return 1u;
+}
+
+static void __attribute__((unused)) t95_get(t_ctx *c, int32 fd, uint32 opt,
+                                            int32 len)
+{
+    memset(&g_user[T95_VAL_OFF], 0xEE, 16u);
+    u_put32(T95_LEN_OFF, (uint32)len);
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fd,
+                (unsigned long)T95_SOL_SOCKET, (unsigned long)opt,
+                u_ptr(T95_VAL_OFF), u_ptr(T95_LEN_OFF));
+}
+
+static void __attribute__((unused)) t95_ro_set(t_ctx *c, int32 fd,
+                                               const char *what)
+{
+    static const uint32 ro[4] = {
+        T95_SO_PEERSEC, T95_SO_PEERCRED, T95_SO_PEERGROUPS, T95_SO_PEERPIDFD
+    };
+    uint32 i;
+
+    for(i = 0u; i < 4u; i++)
+    {
+        u_put32(T93_VAL_OFF, 1u);
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fd,
+                    (unsigned long)T95_SOL_SOCKET, (unsigned long)ro[i],
+                    u_ptr(T93_VAL_OFF), 4UL);
+        ck_ret(c, -T_ENOPROTOOPT, what);
+    }
+}
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+static void __attribute__((unused)) t95_unconn_peer(t_ctx *c, int32 fd,
+                                                    const char *what)
+{
+    t95_get(c, fd, T95_SO_PEERSEC, 4);
+    ck_ret(c, -T_ENOPROTOOPT, what);
+
+    t95_get(c, fd, T95_SO_PEERCRED, 12);
+    ck_ret(c, 0, what);
+    ck_u((unsigned long)u_get32(T95_LEN_OFF), 12UL, what);
+    ck_u((unsigned long)u_get32(T95_VAL_OFF), 0UL, what);
+    ck_u((unsigned long)u_get32(T95_VAL_OFF + 4u), 0xFFFFFFFFUL, what);
+    ck_u((unsigned long)u_get32(T95_VAL_OFF + 8u), 0xFFFFFFFFUL, what);
+    ck_u((unsigned long)g_user[T95_VAL_OFF + 12u], 0xEEUL, what);
+
+    t95_get(c, fd, T95_SO_PEERCRED, 2);
+    ck_ret(c, 0, what);
+    ck_u((unsigned long)u_get32(T95_LEN_OFF), 2UL, what);
+    ck((g_user[T95_VAL_OFF] == 0u) && (g_user[T95_VAL_OFF + 1u] == 0u) &&
+       (g_user[T95_VAL_OFF + 2u] == 0xEEu), what);
+
+    t95_get(c, fd, T95_SO_PEERCRED, 0);
+    ck_ret(c, 0, what);
+    ck_u((unsigned long)u_get32(T95_LEN_OFF), 0UL, what);
+    ck(t95_all_ee(T95_VAL_OFF, 16u) != 0u, what);
+
+    t95_get(c, fd, T95_SO_PEERCRED, -1);
+    ck_ret(c, -T_EINVAL, what);
+    ck_u((unsigned long)u_get32(T95_LEN_OFF), 0xFFFFFFFFUL, what);
+    ck(t95_all_ee(T95_VAL_OFF, 16u) != 0u, what);
+
+    memset(&g_user[T95_VAL_OFF], 0xEE, 16u);
+    u_put32(T95_LEN_OFF, 12u);
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fd,
+                (unsigned long)T95_SOL_SOCKET, (unsigned long)T95_SO_PEERCRED,
+                u_ptr(T95_VAL_OFF), 0UL);
+    ck_ret(c, -T_EFAULT, what);
+    ck(t95_all_ee(T95_VAL_OFF, 16u) != 0u, what);
+
+    u_put32(T95_LEN_OFF, 12u);
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fd,
+                (unsigned long)T95_SOL_SOCKET, (unsigned long)T95_SO_PEERCRED,
+                0UL, u_ptr(T95_LEN_OFF));
+    ck_ret(c, -T_EFAULT, what);
+    ck_u((unsigned long)u_get32(T95_LEN_OFF), 12UL, what);
+
+    t95_get(c, fd, T95_SO_PEERGROUPS, 4);
+    ck_ret(c, -T_ENODATA, what);
+    ck_u((unsigned long)u_get32(T95_LEN_OFF), 4UL, what);
+    ck(t95_all_ee(T95_VAL_OFF, 16u) != 0u, what);
+
+    t95_get(c, fd, T95_SO_PEERPIDFD, 4);
+    ck_ret(c, -T_ENODATA, what);
+    ck_u((unsigned long)u_get32(T95_LEN_OFF), 4UL, what);
+    ck(t95_all_ee(T95_VAL_OFF, 16u) != 0u, what);
+
+    t95_ro_set(c, fd, what);
+}
+
+static void __attribute__((unused)) t95_listen_peer(t_ctx *c, int32 fd,
+                                                    const char *what)
+{
+    int32 pfd;
+    int32 pfd2;
+
+    t95_get(c, fd, T95_SO_PEERCRED, 12);
+    ck_ret(c, 0, what);
+    ck_u((unsigned long)u_get32(T95_LEN_OFF), 12UL, what);
+    ck_u((unsigned long)u_get32(T95_VAL_OFF), 7UL, what);
+    ck_u((unsigned long)u_get32(T95_VAL_OFF + 4u), 0UL, what);
+    ck_u((unsigned long)u_get32(T95_VAL_OFF + 8u), 0UL, what);
+    ck_u((unsigned long)g_user[T95_VAL_OFF + 12u], 0xEEUL, what);
+
+    t95_get(c, fd, T95_SO_PEERGROUPS, 4);
+    ck_ret(c, 0, what);
+    ck_u((unsigned long)u_get32(T95_LEN_OFF), 0UL, what);
+    ck(t95_all_ee(T95_VAL_OFF, 16u) != 0u, what);
+
+    t95_get(c, fd, T95_SO_PEERGROUPS, 2);
+    ck_ret(c, -T_ERANGE, what);
+    ck_u((unsigned long)u_get32(T95_LEN_OFF), 0UL, what);
+    ck(t95_all_ee(T95_VAL_OFF, 16u) != 0u, what);
+
+    memset(&g_user[T95_VAL_OFF], 0xEE, 16u);
+    u_put32(T95_LEN_OFF, 4u);
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fd,
+                (unsigned long)T95_SOL_SOCKET, (unsigned long)T95_SO_PEERGROUPS,
+                u_ptr(T95_VAL_OFF), 0UL);
+    ck_ret(c, -T_EFAULT, what);
+
+    u_put32(T95_LEN_OFF, 4u);
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fd,
+                (unsigned long)T95_SOL_SOCKET, (unsigned long)T95_SO_PEERGROUPS,
+                0UL, u_ptr(T95_LEN_OFF));
+    ck_ret(c, -T_EFAULT, what);
+    ck_u((unsigned long)u_get32(T95_LEN_OFF), 4UL, what);
+
+    t95_get(c, fd, T95_SO_PEERGROUPS, -1);
+    ck_ret(c, -T_EINVAL, what);
+
+    t95_get(c, fd, T95_SO_PEERPIDFD, 4);
+    ck_ret(c, 0, what);
+    ck_u((unsigned long)u_get32(T95_LEN_OFF), 4UL, what);
+    pfd = (int32)u_get32(T95_VAL_OFF);
+    ck(pfd >= 3, what);
+    ck_u((unsigned long)g_user[T95_VAL_OFF + 4u], 0xEEUL, what);
+    (void)call(c, T_NR_CLOSE, (unsigned long)pfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, what);
+
+    t95_get(c, fd, T95_SO_PEERPIDFD, 2);
+    ck_ret(c, 0, what);
+    ck_u((unsigned long)u_get32(T95_LEN_OFF), 2UL, what);
+    pfd2 = (int32)(u_get32(T95_VAL_OFF) & 0xFFFFu);
+    ck(pfd2 >= 3, what);
+    ck((g_user[T95_VAL_OFF + 2u] == 0xEEu) &&
+       (g_user[T95_VAL_OFF + 3u] == 0xEEu), what);
+    (void)call(c, T_NR_CLOSE, (unsigned long)pfd2, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, what);
+
+    t95_get(c, fd, T95_SO_PEERPIDFD, 0);
+    ck_ret(c, 0, what);
+    ck_u((unsigned long)u_get32(T95_LEN_OFF), 0UL, what);
+    ck(t95_all_ee(T95_VAL_OFF, 16u) != 0u, what);
+
+    memset(&g_user[T95_VAL_OFF], 0xEE, 16u);
+    u_put32(T95_LEN_OFF, 4u);
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fd,
+                (unsigned long)T95_SOL_SOCKET, (unsigned long)T95_SO_PEERPIDFD,
+                u_ptr(T95_VAL_OFF), 0UL);
+    ck_ret(c, -T_EFAULT, what);
+
+    u_put32(T95_LEN_OFF, 4u);
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fd,
+                (unsigned long)T95_SOL_SOCKET, (unsigned long)T95_SO_PEERPIDFD,
+                0UL, u_ptr(T95_LEN_OFF));
+    ck_ret(c, -T_EFAULT, what);
+
+    t95_get(c, fd, T95_SO_PEERPIDFD, -1);
+    ck_ret(c, -T_EINVAL, what);
+
+    t95_get(c, fd, T95_SO_PEERSEC, 4);
+    ck_ret(c, -T_ENOPROTOOPT, what);
+
+    /* T95：拷贝失败与 pidfd 写回失败回滚分支（补齐 T94 同类覆盖口径）。 */
+    u_put32(T95_LEN_OFF, 12u);
+    g_from_budget = 0;
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fd,
+                (unsigned long)T95_SOL_SOCKET, (unsigned long)T95_SO_PEERCRED,
+                u_ptr(T95_VAL_OFF), u_ptr(T95_LEN_OFF));
+    g_from_budget = -1;
+    ck_ret(c, -T_EFAULT, what);
+
+    u_put32(T95_LEN_OFF, 12u);
+    g_to_budget = 1;
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fd,
+                (unsigned long)T95_SOL_SOCKET, (unsigned long)T95_SO_PEERCRED,
+                u_ptr(T95_VAL_OFF), u_ptr(T95_LEN_OFF));
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT, what);
+
+    u_put32(T95_LEN_OFF, 4u);
+    g_from_budget = 0;
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fd,
+                (unsigned long)T95_SOL_SOCKET, (unsigned long)T95_SO_PEERGROUPS,
+                u_ptr(T95_VAL_OFF), u_ptr(T95_LEN_OFF));
+    g_from_budget = -1;
+    ck_ret(c, -T_EFAULT, what);
+
+    u_put32(T95_LEN_OFF, 2u);
+    g_to_budget = 0;
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fd,
+                (unsigned long)T95_SOL_SOCKET, (unsigned long)T95_SO_PEERGROUPS,
+                u_ptr(T95_VAL_OFF), u_ptr(T95_LEN_OFF));
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT, what);
+
+    u_put32(T95_LEN_OFF, 4u);
+    g_to_budget = 0;
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fd,
+                (unsigned long)T95_SOL_SOCKET, (unsigned long)T95_SO_PEERGROUPS,
+                u_ptr(T95_VAL_OFF), u_ptr(T95_LEN_OFF));
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT, what);
+
+    u_put32(T95_LEN_OFF, 4u);
+    g_from_budget = 0;
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fd,
+                (unsigned long)T95_SOL_SOCKET, (unsigned long)T95_SO_PEERPIDFD,
+                u_ptr(T95_VAL_OFF), u_ptr(T95_LEN_OFF));
+    g_from_budget = -1;
+    ck_ret(c, -T_EFAULT, what);
+
+    u_put32(T95_LEN_OFF, 0u);
+    g_to_budget = 0;
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fd,
+                (unsigned long)T95_SOL_SOCKET, (unsigned long)T95_SO_PEERPIDFD,
+                u_ptr(T95_VAL_OFF), u_ptr(T95_LEN_OFF));
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT, what);
+
+    u_put32(T95_LEN_OFF, 4u);
+    g_to_budget = 1;
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fd,
+                (unsigned long)T95_SOL_SOCKET, (unsigned long)T95_SO_PEERPIDFD,
+                u_ptr(T95_VAL_OFF), u_ptr(T95_LEN_OFF));
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT, what);
+
+    t95_ro_set(c, fd, what);
+}
+#endif /* ARKRTOS_USE_LINUX_SOCKET == 1 */
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+static void __attribute__((unused)) t95_stop_ptrace(t_ctx *c)
+{
+    t77_setup(c);
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T95 C: ATTACH 2 -> 0");
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    g_block_ms = 0u;
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T95 C: 目标入口停点挂起");
+    ck_u((unsigned long)g_block_calls, 1u, "T95 C: 入口停点睡一次");
+    arkrtos_current_task_id = 7;
+}
+
+static void __attribute__((unused)) t95_enter_stop(t_ctx *c)
+{
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T95 C: 目标入口停点挂起");
+    ck_u((unsigned long)g_block_calls, 1u, "T95 C: 入口停点睡一次");
+    arkrtos_current_task_id = 7;
+}
+
+static int __attribute__((unused)) t95_prep_base(t_ctx *c, unsigned long *sq,
+                                                 unsigned long *cq,
+                                                 unsigned long *sqe)
+{
+    int ring;
+
+    t74_fork_init(c);
+    t13_tcb_set(7, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    t13_tcb_set(3, (int32)ARKRTOS_TASK_INVALID, 0, 0u, 0u);
+    ring = t52_ring(c, sq, cq, sqe);
+    t74_clone1(c);
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    g_block_ms = 0u;
+    g_exit_calls = 0;
+    g_exit_bysig = 0;
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T95 C: ATTACH 2 -> 0");
+    return ring;
+}
+
+static int __attribute__((unused)) t95_prep_stop(t_ctx *c, unsigned long *sq,
+                                                 unsigned long *cq,
+                                                 unsigned long *sqe)
+{
+    int ring = t95_prep_base(c, sq, cq, sqe);
+
+    t95_enter_stop(c);
+    return ring;
+}
+#endif /* ARKRTOS_USE_LINUX_FORK == 1 */
+
+static void t_t95(t_ctx *c)
+{
+    uint32 i;
+    uint32 saved_stat_mode    = g_stat_mode;
+    uint32 saved_stat_size    = g_stat_size;
+    int32  saved_stat_rc      = g_stat_rc;
+    uint32 saved_ms           = g_ms;
+    uint32 saved_ms_step      = g_ms_step;
+    uint32 saved_frame_bytes  = g_frame_bytes;
+    uint32 saved_ring_len     = g_ring_len;
+    int32  saved_vfs_rc       = g_vfs_rc;
+    int32  saved_wake_calls   = g_wake_calls;
+    int32  saved_wake_last    = g_wake_last;
+    uint32 saved_block_ms     = g_block_ms;
+    arkrtos_task_status_t saved_status[ARKRTOS_TASK_MAX_NUM];
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    uint32 saved_gen[ARKRTOS_TASK_MAX_NUM];
+#endif
+    int32 fds[2];
+
+    for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        saved_status[i] = arkrtos_task_table[i].status;
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+        saved_gen[i] = arkrtos_task_table[i].generation;
+#endif
+    }
+
+    /* ---------------- A1：DGRAM 低水位不阻塞（全档） ---------------- */
+    {
+        t93_scene(c);
+        t93_mkpair(c, fds, (unsigned long)T_SOCK_DGRAM,
+                   "T95 A1: socketpair(DGRAM) -> 0");
+        t93_setint(c, fds[0], T93_SO_RCVLOWAT, 5, 4UL);
+        ck_ret(c, 0, "T95 A1: RCVLOWAT=5 -> 0");
+        t93_getopt(c, fds[0], T93_SO_RCVLOWAT, 4u);
+        ck_ret(c, 0, "T95 A1: RCVLOWAT 读回 -> 0");
+        ck_u((unsigned long)u_get32(T93_LEN_OFF), 4UL, "T95 A1: RCVLOWAT len=4");
+        ck_u((unsigned long)u_get32(T93_VAL_OFF), 5UL, "T95 A1: RCVLOWAT=5");
+        t93_fill(T93_SBUF_OFF, 3u);
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T93_SBUF_OFF),
+                   3UL, 0UL);
+        ck_ret(c, 3, "T95 A1: DGRAM 写 3 字节 -> 3");
+        g_block_calls = 0;
+        memset(&g_user[T93_DBUF_OFF], 0, 16u);
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
+                   16UL, 0UL);
+        ck_ret(c, 3, "T95 A1: DGRAM 3<lowat5 立即读回 3 字节");
+        ck_u((unsigned long)g_block_calls, 0u, "T95 A1: DGRAM 低水位不阻塞");
+        ck(t93_bytes_ok(T93_DBUF_OFF, 3u) != 0u, "T95 A1: 3 字节内容正确");
+    }
+
+    /* ---------------- A2：SEQPACKET 低水位不阻塞（全档） ---------------- */
+    {
+        t93_scene(c);
+        t93_mkpair(c, fds, (unsigned long)T_SOCK_SEQPACKET,
+                   "T95 A2: socketpair(SEQPACKET) -> 0");
+        t93_setint(c, fds[0], T93_SO_RCVLOWAT, 5, 4UL);
+        ck_ret(c, 0, "T95 A2: RCVLOWAT=5 -> 0");
+        t93_getopt(c, fds[0], T93_SO_RCVLOWAT, 4u);
+        ck_ret(c, 0, "T95 A2: RCVLOWAT 读回 -> 0");
+        ck_u((unsigned long)u_get32(T93_LEN_OFF), 4UL, "T95 A2: RCVLOWAT len=4");
+        ck_u((unsigned long)u_get32(T93_VAL_OFF), 5UL, "T95 A2: RCVLOWAT=5");
+        t93_fill(T93_SBUF_OFF, 3u);
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T93_SBUF_OFF),
+                   3UL, 0UL);
+        ck_ret(c, 3, "T95 A2: SEQPACKET 写 3 字节 -> 3");
+        g_block_calls = 0;
+        memset(&g_user[T93_DBUF_OFF], 0, 16u);
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
+                   16UL, 0UL);
+        ck_ret(c, 3, "T95 A2: SEQPACKET 3<lowat5 立即读回 3 字节");
+        ck_u((unsigned long)g_block_calls, 0u,
+             "T95 A2: SEQPACKET 低水位不阻塞");
+        ck(t93_bytes_ok(T93_DBUF_OFF, 3u) != 0u, "T95 A2: 3 字节内容正确");
+    }
+
+    /* ---------------- A3：STREAM 低水位阻塞对照（全档） ---------------- */
+    {
+        t93_scene(c);
+        t93_mkpair(c, fds, (unsigned long)T_SOCK_STREAM,
+                   "T95 A3: socketpair(STREAM) -> 0");
+        t93_setint(c, fds[0], T93_SO_RCVLOWAT, 5, 4UL);
+        ck_ret(c, 0, "T95 A3: RCVLOWAT=5 -> 0");
+        t93_set_tv(c, fds[0], T93_SO_RCVTIMEO, 0, 150000, T93_TV_SZ);
+        ck_ret(c, 0, "T95 A3: RCVTIMEO=150ms -> 0");
+        t93_fill(T93_SBUF_OFF, 3u);
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T93_SBUF_OFF),
+                   3UL, 0UL);
+        ck_ret(c, 3, "T95 A3: STREAM 写 3 字节 -> 3");
+#if (T93_CAN_REPLAY == 1)
+        g_block_calls = 0;
+        g_block_ms = 0u;
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
+                   16UL, 0UL);
+        t93_pend(c, "T95 A3: STREAM 3<lowat5 第一次读挂起");
+        ck_u((unsigned long)g_block_calls, 1u, "T95 A3: 挂起睡一次");
+        ck_u((unsigned long)g_block_ms, 100u, "T95 A3: 睡眠片 100ms");
+        g_ms += 160u;
+        memset(&g_user[T93_DBUF_OFF], 0, 16u);
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
+                   16UL, 0UL);
+        ck_ret(c, 3, "T95 A3: 超时返回已到 3 字节");
+        ck_u((unsigned long)g_block_calls, 1u, "T95 A3: 超时那次不再睡");
+        ck(t93_bytes_ok(T93_DBUF_OFF, 3u) != 0u,
+           "T95 A3: 3 字节内容正确");
+#else
+        g_block_calls = 0;
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
+                   16UL, 0UL);
+        ck_ret(c, -T_ENOSYS, "T95 A3: 端口不能重放 -> -ENOSYS");
+        ck_u((unsigned long)g_block_calls, 0u, "T95 A3: -ENOSYS 不睡");
+#endif
+    }
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    /* ---------------- B1：未绑定 STREAM 的 SO_PEER*（SOCKET 档） -------- */
+    {
+        int32 s;
+
+        t84_reset(c);
+        s = t84_sock(c, T_SOCK_STREAM, 0UL, "T95 B1: socket(STREAM) -> fd3");
+        ck(s == 3, "T95 B1: socket 是 fd3");
+        t95_unconn_peer(c, s, "T95 B1: 未绑定 STREAM");
+    }
+
+    /* ---------------- B2：未绑定 DGRAM/SEQPACKET 的 SO_PEER* ------------ */
+    {
+        int32 s;
+
+        t84_reset(c);
+        s = t84_sock(c, T_SOCK_DGRAM, 0UL, "T95 B2: socket(DGRAM) -> fd3");
+        t95_unconn_peer(c, s, "T95 B2: 未绑定 DGRAM");
+        t84_reset(c);
+        s = t84_sock(c, T_SOCK_SEQPACKET, 0UL,
+                     "T95 B2: socket(SEQPACKET) -> fd3");
+        t95_unconn_peer(c, s, "T95 B2: 未绑定 SEQPACKET");
+    }
+
+    /* ---------------- B3：bind 未 listen 仍按未连接 ---------------------- */
+    {
+        int32 s;
+
+        t84_reset(c);
+        s = t84_sock(c, T_SOCK_STREAM, 0UL, "T95 B3: socket(STREAM) -> fd3");
+        (void)t84_sa_path(T95_SA, "/t95b");
+        (void)t84_bind(c, s, u_ptr(T95_SA), 8UL, "T95 B3: bind /t95b -> 0");
+        ck_ret(c, 0, "T95 B3: bind /t95b 返回 0");
+        t95_unconn_peer(c, s, "T95 B3: bind 未 listen");
+    }
+
+    /* ---------------- B4：监听 STREAM 的 SO_PEER* ------------------------ */
+    {
+        int32 s;
+
+        t84_reset(c);
+        s = t84_sock(c, T_SOCK_STREAM, 0UL, "T95 B4: socket(STREAM) -> fd3");
+        (void)t84_sa_path(T95_SA, "/t95l");
+        (void)t84_bind(c, s, u_ptr(T95_SA), 8UL, "T95 B4: bind /t95l -> 0");
+        ck_ret(c, 0, "T95 B4: bind /t95l 返回 0");
+        (void)t84_listen(c, s, 4UL, "T95 B4: listen -> 0");
+        ck_ret(c, 0, "T95 B4: listen 返回 0");
+        t95_listen_peer(c, s, "T95 B4: 监听 STREAM");
+    }
+#endif /* ARKRTOS_USE_LINUX_SOCKET == 1 */
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    /* ---------------- C1：直接 waitid 与 wait4 共享 ptrace 停点状态 ------ */
+    {
+        t95_stop_ptrace(c);
+        memset(&g_user[T13_INFO_OFF], 0xFF, 128u);
+        (void)call5(c, T_NR_WAITID, (unsigned long)T93_P_PID, 2UL,
+                    u_ptr(T13_INFO_OFF),
+                    (unsigned long)(T_WEXITED | T_WSTOPPED | T_WNOWAIT), 0UL);
+        ck_ret(c, 0, "T95 C1: waitid(WSTOPPED|WNOWAIT) -> 0");
+        t93_si_chk(T13_INFO_OFF, T_CLD_TRAPPED, T77_SIGSTOP_S, 2u,
+                   "T95 C1: waitid 报 ptrace 停点 CLD_TRAPPED");
+        u_put32(T77_STATUS_OFF, 0xEEEEEEEEu);
+        (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+                   (unsigned long)T_WNOHANG, 0UL);
+        ck_ret(c, 2, "T95 C1: WNOWAIT 后 wait4(WNOHANG) 仍报 2");
+        ck_u((unsigned long)u_get32(T77_STATUS_OFF),
+             (unsigned long)((T77_SIGSTOP_S << 8) | 0x7Fu),
+             "T95 C1: wait4 停点状态字");
+        memset(&g_user[T13_INFO_OFF], 0xFF, 128u);
+        (void)call5(c, T_NR_WAITID, (unsigned long)T93_P_PID, 2UL,
+                    u_ptr(T13_INFO_OFF),
+                    (unsigned long)(T_WEXITED | T_WSTOPPED | T_WNOWAIT |
+                                    T_WNOHANG), 0UL);
+        ck_ret(c, 0, "T95 C1: reported=1 再 waitid -> 0");
+        t93_si_zero_chk(T13_INFO_OFF, "T95 C1: 已报停点 waitid 写全零");
+        (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+                   (unsigned long)T_WNOHANG, 0UL);
+        ck_ret(c, 0, "T95 C1: 已消费停点 wait4 -> 0");
+
+        t95_stop_ptrace(c);
+        memset(&g_user[T13_INFO_OFF], 0xFF, 128u);
+        (void)call5(c, T_NR_WAITID, (unsigned long)T93_P_PID, 2UL,
+                    u_ptr(T13_INFO_OFF),
+                    (unsigned long)(T_WEXITED | T_WNOHANG), 0UL);
+        ck_ret(c, 0, "T95 C1: 无 WSTOPPED 负向 waitid -> 0");
+        t93_si_zero_chk(T13_INFO_OFF, "T95 C1: 负向 waitid 写全零");
+        u_put32(T77_STATUS_OFF, 0xEEEEEEEEu);
+        (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+                   (unsigned long)T_WNOHANG, 0UL);
+        ck_ret(c, 2, "T95 C1: 负向 waitid 未消费停点 wait4 仍报 2");
+        ck_u((unsigned long)u_get32(T77_STATUS_OFF),
+             (unsigned long)((T77_SIGSTOP_S << 8) | 0x7Fu),
+             "T95 C1: 负向后 wait4 状态字");
+    }
+
+    /* ---------------- C2：io_uring WAITID prep 路径接 ptrace 停点 -------- */
+    {
+        t70_spec s;
+        int ring;
+        unsigned long sq;
+        unsigned long cq;
+        unsigned long sqe;
+
+        ring = t95_prep_stop(c, &sq, &cq, &sqe);
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        s = t74_wid_spec(2, T74_P_PID,
+                         (unsigned long long)u_ptr(T74_INFO_OFF),
+                         (uint32)(T_WEXITED | T_WNOHANG), 0x6A01ull);
+        t74_ck1(c, ring, sq, cq, sqe, &s, 0ull, 0,
+                "T95 C2: prep 负向 waitid(WEXITED|WNOHANG) -> 0");
+        t93_si_zero_chk(T74_INFO_OFF, "T95 C2: prep 负向写全零 siginfo");
+        u_put32(T77_STATUS_OFF, 0xEEEEEEEEu);
+        (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+                   (unsigned long)T_WNOHANG, 0UL);
+        ck_ret(c, 2, "T95 C2: prep 负向未消费停点 wait4 仍报 2");
+
+        ring = t95_prep_stop(c, &sq, &cq, &sqe);
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        s = t74_wid_spec(2, T74_P_PID,
+                         (unsigned long long)u_ptr(T74_INFO_OFF),
+                         (uint32)(T_WEXITED | T_WSTOPPED | T_WNOWAIT),
+                         0x6A02ull);
+        t74_ck1(c, ring, sq, cq, sqe, &s, 0ull, 0,
+                "T95 C2: prep waitid(WSTOPPED|WNOWAIT) -> 0");
+        t93_si_chk(T74_INFO_OFF, T_CLD_TRAPPED, T77_SIGSTOP_S, 2u,
+                   "T95 C2: prep WNOWAIT 停点 siginfo");
+        u_put32(T77_STATUS_OFF, 0xEEEEEEEEu);
+        (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+                   (unsigned long)T_WNOHANG, 0UL);
+        ck_ret(c, 2, "T95 C2: prep WNOWAIT 后 wait4 仍报 2");
+        ck_u((unsigned long)u_get32(T77_STATUS_OFF),
+             (unsigned long)((T77_SIGSTOP_S << 8) | 0x7Fu),
+             "T95 C2: prep WNOWAIT 后 wait4 状态字");
+
+        ring = t95_prep_stop(c, &sq, &cq, &sqe);
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        s = t74_wid_spec(2, T74_P_PID,
+                         (unsigned long long)u_ptr(T74_INFO_OFF),
+                         (uint32)(T_WEXITED | T_WSTOPPED), 0x6A03ull);
+        t74_ck1(c, ring, sq, cq, sqe, &s, 0ull, 0,
+                "T95 C2: prep waitid(WSTOPPED) -> 0");
+        t93_si_chk(T74_INFO_OFF, T_CLD_TRAPPED, T77_SIGSTOP_S, 2u,
+                   "T95 C2: prep 停点消费 siginfo");
+        (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+                   (unsigned long)T_WNOHANG, 0UL);
+        ck_ret(c, 0, "T95 C2: prep 消费后 wait4 -> 0");
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        s = t74_wid_spec(2, T74_P_PID,
+                         (unsigned long long)u_ptr(T74_INFO_OFF),
+                         (uint32)(T_WEXITED | T_WSTOPPED | T_WNOHANG),
+                         0x6A04ull);
+        t74_ck1(c, ring, sq, cq, sqe, &s, 0ull, 0,
+                "T95 C2: prep 已消费再 waitid(WSTOPPED|WNOHANG) -> 0");
+        t93_si_zero_chk(T74_INFO_OFF, "T95 C2: prep 已消费再 waitid 写全零");
+        t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 5, 1u, 0u);
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        s = t74_wid_spec(2, T74_P_PID,
+                         (unsigned long long)u_ptr(T74_INFO_OFF),
+                         (uint32)T_WEXITED, 0x6A05ull);
+        t74_ck1(c, ring, sq, cq, sqe, &s, 0ull, 0,
+                "T95 C2: prep 停点消费后退出 waitid(WEXITED) -> 0");
+        t93_si_chk(T74_INFO_OFF, T_CLD_EXITED, 5u, 2u,
+                   "T95 C2: prep 退出 siginfo CLD_EXITED status=5");
+    }
+
+    /* ---------------- C3：io_uring WAITID scan 路径接 ptrace 停点 -------- */
+    {
+        t70_spec s;
+        int ring;
+        unsigned long sq;
+        unsigned long cq;
+        unsigned long sqe;
+        uint32 ct;
+
+        /* S1：非 WNOWAIT 消费停点 */
+        ring = t95_prep_base(c, &sq, &cq, &sqe);
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        s = t74_wid_spec(2, T74_P_PID,
+                         (unsigned long long)u_ptr(T74_INFO_OFF),
+                         (uint32)(T_WEXITED | T_WSTOPPED), 0x6B01ull);
+        t73_pend(c, ring, sq, cq, sqe, &s, 0ull,
+                 "T95 C3 S1: 停住非 WNOWAIT 挂起");
+        t95_enter_stop(c);
+        ct = t19_cq_tail(cq);
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        (void)t73_enter0(c, ring);
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+             "T95 C3 S1: 停住事件 CQE 1 条");
+        t73_cqe_is(cq, ct & 15u, 0, 0x6B01ull, "T95 C3 S1: CQE res=0");
+        t93_si_chk(T74_INFO_OFF, T_CLD_TRAPPED, T77_SIGSTOP_S, 2u,
+                   "T95 C3 S1: 停住事件 siginfo");
+        (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+                   (unsigned long)T_WNOHANG, 0UL);
+        ck_ret(c, 0, "T95 C3 S1: scan 已消费停点 wait4 -> 0");
+
+        /* S2：WNOWAIT 保留 reported */
+        ring = t95_prep_base(c, &sq, &cq, &sqe);
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        s = t74_wid_spec(2, T74_P_PID,
+                         (unsigned long long)u_ptr(T74_INFO_OFF),
+                         (uint32)(T_WEXITED | T_WSTOPPED | T_WNOWAIT),
+                         0x6B11ull);
+        t73_pend(c, ring, sq, cq, sqe, &s, 0ull,
+                 "T95 C3 S2: 停住 WNOWAIT 挂起");
+        t95_enter_stop(c);
+        ct = t19_cq_tail(cq);
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        (void)t73_enter0(c, ring);
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+             "T95 C3 S2: 停住 WNOWAIT CQE 1 条");
+        t73_cqe_is(cq, ct & 15u, 0, 0x6B11ull,
+                   "T95 C3 S2: CQE res=0");
+        t93_si_chk(T74_INFO_OFF, T_CLD_TRAPPED, T77_SIGSTOP_S, 2u,
+                   "T95 C3 S2: 停住 WNOWAIT siginfo");
+        u_put32(T77_STATUS_OFF, 0xEEEEEEEEu);
+        (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+                   (unsigned long)T_WNOHANG, 0UL);
+        ck_ret(c, 2, "T95 C3 S2: WNOWAIT 后 wait4 仍报 2");
+        ck_u((unsigned long)u_get32(T77_STATUS_OFF),
+             (unsigned long)((T77_SIGSTOP_S << 8) | 0x7Fu),
+             "T95 C3 S2: wait4 状态字");
+        (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+                   (unsigned long)T_WNOHANG, 0UL);
+        ck_ret(c, 0, "T95 C3 S2: 再 wait4 -> 0");
+    }
+#endif /* ARKRTOS_USE_LINUX_FORK == 1 */
+
+    /* 收尾：把本组改过的夹具全局恢复原值，别漏到后面的用例 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    g_exit_calls = 0;
+    g_exit_code = -1;
+    g_exit_bysig = 0;
+    g_stat_mode = saved_stat_mode;
+    g_stat_size = saved_stat_size;
+    g_stat_rc = saved_stat_rc;
+    g_ms = saved_ms;
+    g_ms_step = saved_ms_step;
+    g_frame_bytes = saved_frame_bytes;
+    g_ring_len = saved_ring_len;
+    g_vfs_rc = saved_vfs_rc;
+    g_wake_calls = saved_wake_calls;
+    g_wake_last = saved_wake_last;
+    g_block_ms = saved_block_ms;
+    for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        arkrtos_task_table[i].status = saved_status[i];
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+        arkrtos_task_table[i].generation = saved_gen[i];
+#endif
+    }
+}
+
 /* T86-END */
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
@@ -76635,6 +77347,7 @@ int main(void)
     t_t92(&c);
     t_t93(&c);
     t_t94(&c);
+    t_t95(&c);
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     t87_sock_node(&c);
 #endif

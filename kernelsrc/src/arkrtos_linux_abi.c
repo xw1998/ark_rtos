@@ -2072,6 +2072,7 @@ typedef struct
     uint8 refs;
     uint8 pend_n;
     int8  sp;
+    int32 listen_pid;   /* T95：listen() 时的任务号（监听端 PEER* 凭证） */
     uint8 pend[LX_UNX_PEND_MAX];
     uint8 name[LX_UNX_ADDR_MAX];
     char  abs_path[LX_PATH_MAX];    /* T87：pathname bind 归一化后的绝对路径 */
@@ -2096,6 +2097,7 @@ static void lx_unx_slot_init(uint8 u)
     s_unx[u].refs = 0u;
     s_unx[u].pend_n = 0u;
     s_unx[u].sp = -1;
+    s_unx[u].listen_pid = 0;
     for(a = 0u; a < LX_UNX_PEND_MAX; a++) { s_unx[u].pend[a] = 0u; }
     for(a = 0u; a < LX_UNX_ADDR_MAX; a++) { s_unx[u].name[a] = 0u; }
     for(a = 0u; a < (uint32)LX_PATH_MAX; a++) { s_unx[u].abs_path[a] = 0; }
@@ -8007,6 +8009,9 @@ static int32 lx_sockopt_get(const lx_sockopt_t *o, uint32 opt,
     }
 }
 
+/* T95：前向声明（定义在本函数之后），供监听端 SO_PEERPIDFD 使用。 */
+static int32 lx_pidfd_new_for(int32 pid, int32 self);
+
 /* T84：未绑定/未连接的命名 socket（LX_FD_UNIX）上的端点操作：getsockname
  * 回绑定名，其余连接型操作如实 -ENOTCONN；setsockopt/getsockopt（T94 起）
  * 走与 socketpair 同一份 SOL_SOCKET 选项面（存 OFD 的 uopt）。 */
@@ -8051,12 +8056,142 @@ static int32 lx_unx_fd_op(void *p_ctx, int32 idx, uint32 op)
             unsigned long lenp = ARKRTOS_SVC_ARG(p_ctx, 4u);
 
             if(level != (uint32)LX_SOL_SOCKET) { return -LX_EOPNOTSUPP; }
-            if((opt == (uint32)LX_SO_PEERSEC) ||
-               (opt == (uint32)LX_SO_PEERCRED) ||
+            if(opt == (uint32)LX_SO_PEERSEC)
+            {
+                return -LX_ENOPROTOOPT;
+            }
+            if((opt == (uint32)LX_SO_PEERCRED) ||
                (opt == (uint32)LX_SO_PEERGROUPS) ||
                (opt == (uint32)LX_SO_PEERPIDFD))
             {
-                return -LX_ENOPROTOOPT;
+                uint8 listening = 0u;
+
+                if((u < LX_UNX_MAX) && (s_unx[u].used != 0u) &&
+                   (s_unx[u].bound != 0u) && (s_unx[u].listening != 0u) &&
+                   (s_unx[u].stype == (uint8)LX_SOCK_STREAM))
+                {
+                    listening = 1u;
+                }
+                if(opt == (uint32)LX_SO_PEERCRED)
+                {
+                    int32 len = 0;
+                    int32 obj[3];
+                    uint32 n;
+
+                    if(lenp == 0ul) { return -LX_EFAULT; }
+                    if(arkrtos_copy_from_user(&len, (const void *)lenp, 4u) != 0)
+                    {
+                        return -LX_EFAULT;
+                    }
+                    if(len < 0) { return -LX_EINVAL; }
+                    if(listening != 0u)
+                    {
+                        obj[0] = s_unx[u].listen_pid;
+                        obj[1] = 0;
+                        obj[2] = 0;
+                    }
+                    else
+                    {
+                        obj[0] = 0;
+                        obj[1] = -1;
+                        obj[2] = -1;
+                    }
+                    n = ((uint32)len > 12u) ? 12u : (uint32)len;
+                    if(n > 0u)
+                    {
+                        if((val == 0ul) ||
+                           (arkrtos_copy_to_user((void *)val, obj, n) != 0))
+                        {
+                            return -LX_EFAULT;
+                        }
+                    }
+                    {
+                        int32 nl = (int32)n;
+
+                        if(arkrtos_copy_to_user((void *)lenp, &nl, 4u) != 0)
+                        {
+                            return -LX_EFAULT;
+                        }
+                    }
+                    return 0;
+                }
+                if(listening == 0u) { return -LX_ENODATA; }
+                if(opt == (uint32)LX_SO_PEERGROUPS)
+                {
+                    int32 len = 0;
+                    int32 nl = 0;
+
+                    if(lenp == 0ul) { return -LX_EFAULT; }
+                    if(arkrtos_copy_from_user(&len, (const void *)lenp, 4u) != 0)
+                    {
+                        return -LX_EFAULT;
+                    }
+                    if(len < 0) { return -LX_EINVAL; }
+                    if(len < 4)
+                    {
+                        if(arkrtos_copy_to_user((void *)lenp, &nl, 4u) != 0)
+                        {
+                            return -LX_EFAULT;
+                        }
+                        return -LX_ERANGE;
+                    }
+                    if(val == 0ul) { return -LX_EFAULT; }
+                    if(arkrtos_copy_to_user((void *)lenp, &nl, 4u) != 0)
+                    {
+                        return -LX_EFAULT;
+                    }
+                    return 0;
+                }
+                {
+                    int32 len = 0;
+                    uint32 n;
+                    uint8 buf[4];
+                    int32 nfd;
+                    int32 rslot;
+                    int32 ridx;
+                    int32 nl;
+
+                    if(lenp == 0ul) { return -LX_EFAULT; }
+                    if(arkrtos_copy_from_user(&len, (const void *)lenp, 4u) != 0)
+                    {
+                        return -LX_EFAULT;
+                    }
+                    if(len < 0) { return -LX_EINVAL; }
+                    n = ((uint32)len > 4u) ? 4u : (uint32)len;
+                    nl = (int32)n;
+                    if(n == 0u)
+                    {
+                        if(arkrtos_copy_to_user((void *)lenp, &nl, 4u) != 0)
+                        {
+                            return -LX_EFAULT;
+                        }
+                        return 0;
+                    }
+                    if(val == 0ul) { return -LX_EFAULT; }
+                    nfd = lx_pidfd_new_for(s_unx[u].listen_pid,
+                                           (int32)arkrtos_current_task_id);
+                    if(nfd < 0) { return nfd; }
+                    buf[0] = (uint8)((uint32)nfd & 0xFFu);
+                    buf[1] = (uint8)(((uint32)nfd >> 8) & 0xFFu);
+                    buf[2] = (uint8)(((uint32)nfd >> 16) & 0xFFu);
+                    buf[3] = (uint8)(((uint32)nfd >> 24) & 0xFFu);
+                    if((arkrtos_copy_to_user((void *)val, buf, n) != 0) ||
+                       (arkrtos_copy_to_user((void *)lenp, &nl, 4u) != 0))
+                    {
+                        ridx = lx_fd_find(nfd);
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+                        rslot = lx_proc_find((int32)arkrtos_current_task_id);
+#else
+                        rslot = (int32)lx_proc_cur();
+#endif
+                        if((ridx >= 0) && (rslot >= 0))
+                        {
+                            (void)lx_fd_release((uint32)rslot, (uint32)ridx);
+                        }
+                        return -LX_EFAULT;
+                    }
+                    return 0;
+                }
             }
             if(opt == (uint32)LX_SO_TYPE)
             {
@@ -8741,11 +8876,16 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
             if(level != (uint32)LX_SOL_SOCKET) { return -LX_EOPNOTSUPP; }
             /* T90：无 LSM，SO_PEERSEC 恒无安全标签。 */
             if(opt == (uint32)LX_SO_PEERSEC) { return -LX_ENOPROTOOPT; }
+            /* T95：命名 AF_UNIX 对象（is_unix=1，socketpair 恒为 0）尚未
+             * 连接（含未绑定与 bind 未连接 DGRAM）按 Linux 未连接语义：
+             * PEERCRED 报 {0,-1,-1}，PEERGROUPS/PEERPIDFD 回 -ENODATA。 */
             if(opt == (uint32)LX_SO_PEERCRED)
             {
                 int32 len = 0;
                 int32 obj[3];
                 uint32 n;
+                uint8 unconn = ((s_sp[sp].is_unix != 0u) &&
+                                (s_sp[sp].peer_ok[ep] == 0u)) ? 1u : 0u;
 
                 if(lenp == 0ul) { return -LX_EFAULT; }
                 if(arkrtos_copy_from_user(&len, (const void *)lenp, 4u) != 0)
@@ -8753,9 +8893,9 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
                     return -LX_EFAULT;
                 }
                 if(len < 0) { return -LX_EINVAL; }
-                obj[0] = s_sp[sp].peer_pid;
-                obj[1] = 0;
-                obj[2] = 0;
+                obj[0] = (unconn != 0u) ? 0 : s_sp[sp].peer_pid;
+                obj[1] = (unconn != 0u) ? -1 : 0;
+                obj[2] = (unconn != 0u) ? -1 : 0;
                 n = ((uint32)len > 12u) ? 12u : (uint32)len;
                 if(n > 0u)
                 {
@@ -8782,6 +8922,11 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
                 int32 len = 0;
                 int32 nl = 0;
 
+                if((s_sp[sp].is_unix != 0u) &&
+                   (s_sp[sp].peer_ok[ep] == 0u))
+                {
+                    return -LX_ENODATA;
+                }
                 if(lenp == 0ul) { return -LX_EFAULT; }
                 if(arkrtos_copy_from_user(&len, (const void *)lenp, 4u) != 0)
                 {
@@ -8815,6 +8960,11 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
                 int32 ridx;
                 int32 nl;
 
+                if((s_sp[sp].is_unix != 0u) &&
+                   (s_sp[sp].peer_ok[ep] == 0u))
+                {
+                    return -LX_ENODATA;
+                }
                 if(lenp == 0ul) { return -LX_EFAULT; }
                 if(arkrtos_copy_from_user(&len, (const void *)lenp, 4u) != 0)
                 {
@@ -13801,6 +13951,7 @@ static int32 lx_unx_listen(int32 aidx)
         }
         s_unx[u].listening = 1u;
         s_unx[u].closed = 0u;
+        s_unx[u].listen_pid = (int32)arkrtos_current_task_id;
         return 0;
     }
     if(s_fd[aidx].kind == LX_FD_SOCKPAIR)
@@ -26543,7 +26694,9 @@ static int32 lx_waitid(void *p_ctx)
 /* T74：io_uring WAITID 的同步探测 —— 与 lx_waitid 同一张 s_child[] 记账口径，
  * 但不等待/不阻塞：返回 1（命中退出子，slot/pid/killed/status 由出参
  * 带出；不回收槽，由调用方按 WNOWAIT 决定）、2（没有任何可等子）、
- * -LX_EIO（退出码未上报，非 WNOWAIT 已清槽）、0（有活子但无事件）。 */
+ * -LX_EIO（退出码未上报，非 WNOWAIT 已清槽）、0（有活子但无事件）。
+ * T95：活子分支先报 ptrace 停点（WSTOPPED 且 tracer==me/stopped/reported==0
+ * → CLD_TRAPPED、job_kind=3，与 lx_waitid 同判序、共用 pt->reported）。 */
 static int32 lx_uring_waitid_probe(int32 me, uint32 want_pid, uint32 want_pgid,
                                    uint32 options,
                                    int32 *p_slot, int32 *p_pid,
@@ -26590,6 +26743,24 @@ static int32 lx_uring_waitid_probe(int32 me, uint32 want_pid, uint32 want_pgid,
         if(p_task->status != ARKRTOS_TASK_INVALID)
         {
             any_child = 1;
+            /* T95：ptrace 停点（FORK 档）——要求 WSTOPPED、tracer 是自己、
+             * 已停且未上报；位于作业事件之前，与 lx_waitid 同口径。 */
+            if((options & (uint32)LX_URING_WAITID_WSTOPPED) != 0u)
+            {
+                lx_ptrace_t *pt = lx_pt_slot(s_child[i].pid);
+
+                if((pt != 0) && (pt->tracer == me) &&
+                   (pt->stopped != 0u) && (pt->reported == 0u))
+                {
+                    *p_slot     = (int32)i;
+                    *p_pid      = s_child[i].pid;
+                    *p_status   = (uint32)pt->stop_sig;
+                    *p_code     = (int32)LX_CLD_TRAPPED;
+                    *p_job_kind = 3;
+                    ARKRTOS_EXIT_CRITICAL(crit);
+                    return 1;
+                }
+            }
             /* T93：作业控制停住/继续事件（与 lx_waitid 同口径）。 */
             if(((options & (uint32)LX_URING_WAITID_WSTOPPED) != 0u) &&
                (s_job[s_child[i].pid - 1].stopped != 0u) &&
@@ -37846,6 +38017,18 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
                             s_job[pid - 1].cont_pending = 0u;
                         }
                     }
+                    else if(job_kind == 3)
+                    {
+                        if((pid > 0) && (pid <= (int32)ARKRTOS_TASK_MAX_NUM))
+                        {
+                            lx_ptrace_t *pt2 = lx_pt_slot(pid);
+
+                            if(pt2 != 0)
+                            {
+                                pt2->reported = 1u;
+                            }
+                        }
+                    }
                     else if((slot >= 0) && (slot < (int32)LX_MAX_CHILD))
                     {
                         s_child[(uint32)slot].used = 0u;
@@ -38399,6 +38582,18 @@ static uint32 lx_uring_wid_scan(int32 oi, uint32 cq_head, uint32 cq_tail)
                     if((pid > 0) && (pid <= (int32)ARKRTOS_TASK_MAX_NUM))
                     {
                         s_job[pid - 1].cont_pending = 0u;
+                    }
+                }
+                else if(job_kind == 3)
+                {
+                    if((pid > 0) && (pid <= (int32)ARKRTOS_TASK_MAX_NUM))
+                    {
+                        lx_ptrace_t *pt2 = lx_pt_slot(pid);
+
+                        if(pt2 != 0)
+                        {
+                            pt2->reported = 1u;
+                        }
                     }
                 }
                 else if((slot >= 0) && (slot < (int32)LX_MAX_CHILD))
