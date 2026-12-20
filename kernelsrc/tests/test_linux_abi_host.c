@@ -77178,6 +77178,1363 @@ static void t_t95(t_ctx *c)
     }
 }
 
+/* ================================================== T96：§3.2 剩余语义欠账收口 IX
+ * A 组（SOCKET 档）：SO_PASSPIDFD 投递 SCM_PIDFD（发送时门控、cred→rights→pidfd
+ * 顺序、MSG_PEEK 每次新建、MSG_CMSG_CLOEXEC、CTRUNC 与不分配 fd、主动 SCM_PIDFD
+ * 拒绝）；B 组（全五档）：SO_PEEK_OFF 选项面与 STREAM / DGRAM / SEQPACKET 的
+ * MSG_PEEK 偏移推进及非 PEEK 消费递减。判据见
+ * docs/Linux二进制100%兼容-T96-§3.2剩余语义欠账收口IX-选型与判据.md §2。 */
+
+#define T96_SOL_SOCKET       (1u)
+#define T96_SO_PASSCRED      (16u)
+#define T96_SO_PASSPIDFD     (76u)
+#define T96_SO_PEEK_OFF      (42u)
+#define T96_MSG_PEEK         (0x2u)
+#define T96_MSG_TRUNC        (0x20u)
+#define T96_MSG_DONTWAIT     (0x40u)
+#define T96_MSG_CTRUNC       (0x08u)
+#define T96_MSG_CMSG_CLOEXEC (0x40000000u)
+#define T96_F_GETFD          (1u)
+#define T96_NR_CLOSE         (57u)
+#define T96_NR_PIPE2         (59u)
+#define T96_NR_SOCKETPAIR    (199u)
+#define T96_NR_SENDTO        (206u)
+#define T96_NR_RECVFROM      (207u)
+#define T96_NR_SETSOCKOPT    (208u)
+#define T96_NR_GETSOCKOPT    (209u)
+#define T96_NR_SENDMSG       (211u)
+#define T96_NR_RECVMSG       (212u)
+#define T96_AF_UNIX          (1u)
+#define T96_SOCK_STREAM      (1u)
+#define T96_SOCK_DGRAM       (2u)
+#define T96_SOCK_SEQPACKET   (5u)
+#define T96_SOCK_NONBLOCK    (0x800u)
+#define T96_EAGAIN           (11)
+#define T96_EFAULT           (14)
+#define T96_EINVAL           (22)
+#define T96_ENOTSOCK         (88)
+
+#define T96_MSG_OFF          (0x6000u)
+#define T96_IOV_OFF          (0x6100u)
+#define T96_CTL_OFF          (0x6200u)
+#define T96_RCTL_OFF         (0x6400u)
+#define T96_DATA_OFF         (0x6600u)
+#define T96_RDATA_OFF        (0x6800u)
+#define T96_VAL_OFF          (0x6A00u)
+#define T96_LEN_OFF          (0x6A40u)
+#define T96_FDS_OFF          (0x6A80u)
+#define T96_PFDS_OFF         (0x6A90u)
+
+#if (T_ABI_ILP32 == 1)
+#define T96_CMSG_HDR         (12u)
+#define T96_CMSG_ALIGN       (4u)
+#define T96_CMSG_LEVEL_OFF   (4u)
+#define T96_CMSG_TYPE_OFF    (8u)
+#else
+#define T96_CMSG_HDR         (16u)
+#define T96_CMSG_ALIGN       (8u)
+#define T96_CMSG_LEVEL_OFF   (8u)
+#define T96_CMSG_TYPE_OFF    (12u)
+#endif
+#define T96_CMSG_ALIGNUP(n)  (((n) + (T96_CMSG_ALIGN - 1u)) & ~(T96_CMSG_ALIGN - 1u))
+#define T96_CMSG_DATOFF      (T96_CMSG_ALIGNUP(T96_CMSG_HDR))
+#define T96_CMSG_LEN(n)      (T96_CMSG_DATOFF + (n))
+#define T96_CMSG_SPACE(n)    (T96_CMSG_DATOFF + T96_CMSG_ALIGNUP(n))
+
+static void t96_scene(t_ctx *c)
+{
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    g_block_ms = 0u;
+    g_wake_calls = 0;
+    g_wake_last = 0;
+    g_ms = 1000u;
+    g_ms_step = 0u;
+}
+
+static void t96_mkpair(t_ctx *c, int32 *fds, unsigned long type,
+                       const char *what)
+{
+    memset(&g_user[T96_FDS_OFF], 0, 8u);
+    (void)call(c, T96_NR_SOCKETPAIR, (unsigned long)T96_AF_UNIX, type, 0UL,
+               u_ptr(T96_FDS_OFF));
+    ck_ret(c, 0, what);
+    u_get(T96_FDS_OFF, fds, 8u);
+}
+
+static void t96_setint(t_ctx *c, int32 fd, uint32 opt, int32 v,
+                       unsigned long len)
+{
+    u_put32(T96_VAL_OFF, (uint32)v);
+    (void)call5(c, T96_NR_SETSOCKOPT, (unsigned long)fd,
+                (unsigned long)T96_SOL_SOCKET, (unsigned long)opt,
+                u_ptr(T96_VAL_OFF), len);
+}
+
+static void t96_getopt(t_ctx *c, int32 fd, uint32 opt, uint32 len)
+{
+    memset(&g_user[T96_VAL_OFF], 0xEE, 8u);
+    u_put32(T96_LEN_OFF, len);
+    (void)call5(c, T96_NR_GETSOCKOPT, (unsigned long)fd,
+                (unsigned long)T96_SOL_SOCKET, (unsigned long)opt,
+                u_ptr(T96_VAL_OFF), u_ptr(T96_LEN_OFF));
+}
+
+static void t96_setopt(t_ctx *c, int32 fd, uint32 opt, int32 v,
+                       const char *what)
+{
+    t96_setint(c, fd, opt, v, 4UL);
+    ck_ret(c, 0, what);
+}
+
+static int32 t96_getint(t_ctx *c, int32 fd, uint32 opt, const char *what)
+{
+    t96_getopt(c, fd, opt, 4u);
+    ck_ret(c, 0, what);
+    ck_u((unsigned long)u_get32(T96_LEN_OFF), 4UL, what);
+    return (int32)u_get32(T96_VAL_OFF);
+}
+
+static void t96_off_is(t_ctx *c, int32 fd, int32 want, const char *what)
+{
+    int32 got = t96_getint(c, fd, T96_SO_PEEK_OFF, what);
+
+    ck(got == want, what);
+}
+
+static void t96_bfill(uint32 off, const char *s, uint32 n)
+{
+    memcpy(&g_user[off], s, (size_t)n);
+}
+
+static void t96_bwrite(t_ctx *c, int32 fd, const char *s, const char *what)
+{
+    uint32 n = (uint32)strlen(s);
+
+    t96_bfill(T96_DATA_OFF, s, n);
+    (void)call5(c, T96_NR_SENDTO, (unsigned long)fd, u_ptr(T96_DATA_OFF),
+                (unsigned long)n, 0UL, 0UL);
+    ck_ret(c, (int32)n, what);
+}
+
+static void t96_bchk(t_ctx *c, int32 fd, uint32 len, unsigned long flags,
+                     const char *want_data, int32 want_rc, const char *what)
+{
+    uint32 dn = (uint32)strlen(want_data);
+    uint32 copied;
+    uint32 i;
+    uint32 bad = 0u;
+
+    memset(&g_user[T96_RDATA_OFF], 0, 64u);
+    (void)call5(c, T96_NR_RECVFROM, (unsigned long)fd, u_ptr(T96_RDATA_OFF),
+                (unsigned long)len, flags, 0UL);
+    ck_ret(c, want_rc, what);
+    if(want_rc <= 0) { return; }
+    copied = ((uint32)want_rc < len) ? (uint32)want_rc : len;
+    if(copied > dn) { copied = dn; }
+    for(i = 0u; i < copied; i++)
+    {
+        if(g_user[T96_RDATA_OFF + i] != (uint8)want_data[i]) { bad = 1u; }
+    }
+    ck(bad == 0u, what);
+}
+
+static const char *t96_tag(char *buf, uint32 cap, const char *a, const char *b)
+{
+    uint32 i = 0u;
+    uint32 j;
+
+    for(j = 0u; (a[j] != '\0') && ((i + 1u) < cap); j++) { buf[i++] = a[j]; }
+    for(j = 0u; (b[j] != '\0') && ((i + 1u) < cap); j++) { buf[i++] = b[j]; }
+    buf[i] = '\0';
+    return buf;
+}
+
+static void t96_stream_setup(t_ctx *c, int32 *fds, int32 off, const char *s,
+                             const char *what)
+{
+    t96_scene(c);
+    t96_mkpair(c, fds, (unsigned long)(T96_SOCK_STREAM | T96_SOCK_NONBLOCK),
+               what);
+    if(off != -1) { t96_setopt(c, fds[1], T96_SO_PEEK_OFF, off, what); }
+    if((s != 0) && (s[0] != '\0')) { t96_bwrite(c, fds[0], s, what); }
+}
+
+static void t96_dg_setup(t_ctx *c, int32 *fds, unsigned long stype,
+                         int32 off, const char *s1, const char *s2,
+                         const char *what)
+{
+    t96_scene(c);
+    t96_mkpair(c, fds, stype | (unsigned long)T96_SOCK_NONBLOCK, what);
+    if(off != -1) { t96_setopt(c, fds[1], T96_SO_PEEK_OFF, off, what); }
+    if((s1 != 0) && (s1[0] != '\0')) { t96_bwrite(c, fds[0], s1, what); }
+    if((s2 != 0) && (s2[0] != '\0')) { t96_bwrite(c, fds[0], s2, what); }
+}
+
+/* ---------------- B 组：SO_PEEK_OFF 选项面与语义（全五档） ---------------- */
+
+static void t96_b1(t_ctx *c)
+{
+    static const int32 vals[5] = { 0, 2, 5, -2, 0x7FFFFFFF };
+    int32 fds[2];
+    int32 pf[2];
+    int32 rc;
+    uint32 i;
+
+    t96_scene(c);
+    t96_mkpair(c, fds, (unsigned long)(T96_SOCK_STREAM | T96_SOCK_NONBLOCK),
+               "T96 B1: socketpair");
+    rc = t96_getint(c, fds[1], T96_SO_PEEK_OFF, "T96 B1: 默认 PEEK_OFF");
+    ck(rc == -1, "T96 B1: 默认 PEEK_OFF = -1");
+    for(i = 0u; i < 5u; i++)
+    {
+        const char *msg = "T96 B1: set/get PEEK_OFF 原样往返";
+
+        t96_setint(c, fds[1], T96_SO_PEEK_OFF, vals[i], 4UL);
+        ck_ret(c, 0, msg);
+        rc = t96_getint(c, fds[1], T96_SO_PEEK_OFF, msg);
+        ck(rc == vals[i], msg);
+    }
+    t96_setint(c, fds[1], T96_SO_PEEK_OFF, 3, 2UL);
+    ck_ret(c, -T96_EINVAL, "T96 B1: optlen=2 -EINVAL");
+    t96_setint(c, fds[1], T96_SO_PEEK_OFF, 3, 3UL);
+    ck_ret(c, -T96_EINVAL, "T96 B1: optlen=3 -EINVAL");
+    (void)call5(c, T96_NR_SETSOCKOPT, (unsigned long)fds[1],
+                (unsigned long)T96_SOL_SOCKET, (unsigned long)T96_SO_PEEK_OFF,
+                0UL, 4UL);
+    ck_ret(c, -T96_EFAULT, "T96 B1: optval=NULL -EFAULT");
+    t96_setint(c, fds[1], T96_SO_PEEK_OFF, 0x11223344, 4UL);
+    ck_ret(c, 0, "T96 B1: set 0x11223344");
+    t96_getopt(c, fds[1], T96_SO_PEEK_OFF, 2u);
+    ck_ret(c, 0, "T96 B1: get len=2 返回 0");
+    ck_u((unsigned long)u_get32(T96_LEN_OFF), 2UL, "T96 B1: get len=2 lenp 写回 2");
+    ck_u((unsigned long)g_user[T96_VAL_OFF], 0x44UL, "T96 B1: get len=2 低字节 0x44");
+    ck_u((unsigned long)g_user[T96_VAL_OFF + 1u], 0x33UL, "T96 B1: get len=2 次字节 0x33");
+    ck_u((unsigned long)g_user[T96_VAL_OFF + 2u], 0xEEUL, "T96 B1: get len=2 哨兵保留");
+    ck_u((unsigned long)g_user[T96_VAL_OFF + 3u], 0xEEUL, "T96 B1: get len=2 哨兵保留 3");
+    (void)call(c, T96_NR_PIPE2, u_ptr(T96_PFDS_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T96 B1: pipe2");
+    u_get(T96_PFDS_OFF, pf, 8u);
+    t96_setint(c, pf[0], T96_SO_PEEK_OFF, 1, 4UL);
+    ck_ret(c, -T96_ENOTSOCK, "T96 B1: 管道 set PEEK_OFF -ENOTSOCK");
+    t96_getopt(c, pf[0], T96_SO_PEEK_OFF, 4u);
+    ck_ret(c, -T96_ENOTSOCK, "T96 B1: 管道 get PEEK_OFF -ENOTSOCK");
+}
+
+static void t96_b2(t_ctx *c)
+{
+    int32 fds[2];
+    int32 k;
+
+    /* S1 off=-2 peek 从 0 返回全量、off 保持负值 */
+    t96_stream_setup(c, fds, -2, "ABCDEFG", "T96 B2 S1: 负 off");
+    t96_bchk(c, fds[1], 63u, (unsigned long)T96_MSG_PEEK, "ABCDEFG", 7,
+             "T96 B2 S1: off=-2 peek 全量");
+    t96_off_is(c, fds[1], -2, "T96 B2 S1: off 保持 -2");
+
+    /* S2 off=5 非 PEEK 递减：读 k=1..4 -> 4/3/2/1 */
+    for(k = 1; k <= 4; k++)
+    {
+        const char *msg = "T96 B2 S2: off=5 普通读递减";
+
+        t96_stream_setup(c, fds, 5, "ABCDEFGH", msg);
+        t96_bchk(c, fds[1], (uint32)k, 0UL, "ABCDEFGH", k, msg);
+        t96_off_is(c, fds[1], 5 - k, msg);
+    }
+
+    /* S3 off=2 普通读 7 -> 0（从头读） */
+    t96_stream_setup(c, fds, 2, "ABCDEFG", "T96 B2 S3: off=2 读 7");
+    t96_bchk(c, fds[1], 7u, 0UL, "ABCDEFG", 7, "T96 B2 S3: off=2 读 7");
+    t96_off_is(c, fds[1], 0, "T96 B2 S3: off=2 读 7 后 off=0");
+
+    /* S4 off=2 peek2 -> "CD" off=4；普通读 2 -> "AB" off=2 */
+    t96_stream_setup(c, fds, 2, "ABCDEFG", "T96 B2 S4: off=2");
+    t96_bchk(c, fds[1], 2u, (unsigned long)T96_MSG_PEEK, "CD", 2,
+             "T96 B2 S4: off=2 peek2");
+    t96_off_is(c, fds[1], 4, "T96 B2 S4: peek2 后 off=4");
+    t96_bchk(c, fds[1], 2u, 0UL, "AB", 2, "T96 B2 S4: 普通读 2");
+    t96_off_is(c, fds[1], 2, "T96 B2 S4: 普通读 2 后 off=2");
+
+    /* S5 off=2 peek63 -> "CDEFG" 5 off=7；普通读 7 -> 7 off=0 */
+    t96_stream_setup(c, fds, 2, "ABCDEFG", "T96 B2 S5: off=2");
+    t96_bchk(c, fds[1], 63u, (unsigned long)T96_MSG_PEEK, "CDEFG", 5,
+             "T96 B2 S5: off=2 peek63");
+    t96_off_is(c, fds[1], 7, "T96 B2 S5: peek63 后 off=7");
+    t96_bchk(c, fds[1], 7u, 0UL, "ABCDEFG", 7, "T96 B2 S5: 普通读 7");
+    t96_off_is(c, fds[1], 0, "T96 B2 S5: 普通读 7 后 off=0");
+
+    /* S6 off=0 peek2 -> "AB" off=2；peek8 -> "CDEFGHIJ" off=10；再 peek -> EAGAIN */
+    t96_stream_setup(c, fds, 0, "ABCDEFGHIJ", "T96 B2 S6: off=0");
+    t96_bchk(c, fds[1], 2u, (unsigned long)T96_MSG_PEEK, "AB", 2,
+             "T96 B2 S6: peek2");
+    t96_off_is(c, fds[1], 2, "T96 B2 S6: peek2 后 off=2");
+    t96_bchk(c, fds[1], 8u, (unsigned long)T96_MSG_PEEK, "CDEFGHIJ", 8,
+             "T96 B2 S6: peek8");
+    t96_off_is(c, fds[1], 10, "T96 B2 S6: peek8 后 off=10");
+    t96_bchk(c, fds[1], 63u, (unsigned long)T96_MSG_PEEK, "", -T96_EAGAIN,
+             "T96 B2 S6: 越过末尾 peek63 EAGAIN");
+    t96_off_is(c, fds[1], 10, "T96 B2 S6: EAGAIN 后 off 不变");
+
+    /* S7 off=0 peek5 "HELLO" off=5；新写 "XY" peek63 -> "XY" off=7；再 peek EAGAIN */
+    t96_stream_setup(c, fds, 0, "HELLO", "T96 B2 S7: off=0");
+    t96_bchk(c, fds[1], 5u, (unsigned long)T96_MSG_PEEK, "HELLO", 5,
+             "T96 B2 S7: peek5");
+    t96_off_is(c, fds[1], 5, "T96 B2 S7: peek5 后 off=5");
+    t96_bwrite(c, fds[0], "XY", "T96 B2 S7: 新写 XY");
+    t96_bchk(c, fds[1], 63u, (unsigned long)T96_MSG_PEEK, "XY", 2,
+             "T96 B2 S7: 新写后 peek63");
+    t96_off_is(c, fds[1], 7, "T96 B2 S7: 新写后 off=7");
+    t96_bchk(c, fds[1], 63u, (unsigned long)T96_MSG_PEEK, "", -T96_EAGAIN,
+             "T96 B2 S7: 再 peek63 EAGAIN");
+    t96_off_is(c, fds[1], 7, "T96 B2 S7: EAGAIN 后 off=7");
+
+    /* S8 want=0 peek -> 0 不改 off */
+    t96_stream_setup(c, fds, 1, "ABC", "T96 B2 S8: want=0");
+    t96_bchk(c, fds[1], 0u, (unsigned long)T96_MSG_PEEK, "", 0,
+             "T96 B2 S8: want=0 peek");
+    t96_off_is(c, fds[1], 1, "T96 B2 S8: want=0 peek 后 off 不变");
+
+    /* S9 写端关闭且 off=10 越过 3 字节 -> peek 0 off=10 */
+    t96_stream_setup(c, fds, 10, "ABC", "T96 B2 S9: 写端关");
+    (void)call(c, T96_NR_CLOSE, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T96 B2 S9: close 写端");
+    t96_bchk(c, fds[1], 63u, (unsigned long)T96_MSG_PEEK, "", 0,
+             "T96 B2 S9: 写端关 off=10 peek 0");
+    t96_off_is(c, fds[1], 10, "T96 B2 S9: off 仍 10");
+
+    /* S10 写端活且 off=3=长度 -> EAGAIN off=3 */
+    t96_stream_setup(c, fds, 3, "ABC", "T96 B2 S10: off=3");
+    t96_bchk(c, fds[1], 63u, (unsigned long)T96_MSG_PEEK, "", -T96_EAGAIN,
+             "T96 B2 S10: off=3 peek63 EAGAIN");
+    t96_off_is(c, fds[1], 3, "T96 B2 S10: off 仍 3");
+
+    /* S11 空队列非阻塞普通读 EAGAIN 不改 off */
+    t96_stream_setup(c, fds, 5, "", "T96 B2 S11: 空队列");
+    t96_bchk(c, fds[1], 63u, 0UL, "", -T96_EAGAIN,
+             "T96 B2 S11: 空队列普通读 EAGAIN");
+    t96_off_is(c, fds[1], 5, "T96 B2 S11: EAGAIN 后 off 仍 5");
+
+    /* S12 off=-3 普通读 2 -> "AB" off 保持 -3 */
+    t96_stream_setup(c, fds, -3, "ABCDEFG", "T96 B2 S12: 负 off");
+    t96_bchk(c, fds[1], 2u, 0UL, "AB", 2, "T96 B2 S12: 负 off 普通读 2");
+    t96_off_is(c, fds[1], -3, "T96 B2 S12: 负 off 保持 -3");
+
+    /* S13 off=2 普通读 3 -> "HEL" off=0 */
+    t96_stream_setup(c, fds, 2, "HELLO", "T96 B2 S13: off=2 读 3");
+    t96_bchk(c, fds[1], 3u, 0UL, "HEL", 3, "T96 B2 S13: 普通读 3");
+    t96_off_is(c, fds[1], 0, "T96 B2 S13: 读 3 后 off=0");
+
+    /* S14 off=2 普通读 want=0 -> 0 不改 off */
+    t96_stream_setup(c, fds, 2, "ABC", "T96 B2 S14: 普通读 want=0");
+    t96_bchk(c, fds[1], 0u, 0UL, "", 0, "T96 B2 S14: want=0 普通读");
+    t96_off_is(c, fds[1], 2, "T96 B2 S14: want=0 普通读后 off=2");
+}
+
+static void t96_b3(t_ctx *c, unsigned long stype, const char *tag)
+{
+    int32 fds[2];
+    char mb[128];
+    const char *m;
+
+    /* 单报文 "ABCDEFG" */
+    m = t96_tag(mb, 128u, tag, " 单报文 off=2 peek63->普通读");
+    t96_dg_setup(c, fds, stype, 2, "ABCDEFG", 0, m);
+    t96_bchk(c, fds[1], 63u, (unsigned long)T96_MSG_PEEK, "CDEFG", 5, m);
+    t96_off_is(c, fds[1], 7, m);
+    m = t96_tag(mb, 128u, tag, " 单报文 peek 后普通读 63");
+    t96_bchk(c, fds[1], 63u, 0UL, "ABCDEFG", 7, m);
+    t96_off_is(c, fds[1], 0, m);
+
+    m = t96_tag(mb, 128u, tag, " 单报文 off=2 peek2");
+    t96_dg_setup(c, fds, stype, 2, "ABCDEFG", 0, m);
+    t96_bchk(c, fds[1], 2u, (unsigned long)T96_MSG_PEEK, "CD", 2, m);
+    t96_off_is(c, fds[1], 4, m);
+
+    m = t96_tag(mb, 128u, tag, " 单报文 off=2 peek2|TRUNC");
+    t96_dg_setup(c, fds, stype, 2, "ABCDEFG", 0, m);
+    t96_bchk(c, fds[1], 2u, (unsigned long)(T96_MSG_PEEK | T96_MSG_TRUNC),
+             "CD", 5, m);
+    t96_off_is(c, fds[1], 4, m);
+
+    m = t96_tag(mb, 128u, tag, " 单报文 off=5 普通读 2");
+    t96_dg_setup(c, fds, stype, 5, "ABCDEFG", 0, m);
+    t96_bchk(c, fds[1], 2u, 0UL, "AB", 2, m);
+    t96_off_is(c, fds[1], 0, m);
+
+    m = t96_tag(mb, 128u, tag, " 单报文 off=3 普通读 3");
+    t96_dg_setup(c, fds, stype, 3, "ABCDEFG", 0, m);
+    t96_bchk(c, fds[1], 3u, 0UL, "ABC", 3, m);
+    t96_off_is(c, fds[1], 0, m);
+
+    /* 两报文 "AAA" + "BBBB" */
+    m = t96_tag(mb, 128u, tag, " 两报文 off=1 peek 跨报文");
+    t96_dg_setup(c, fds, stype, 1, "AAA", "BBBB", m);
+    t96_bchk(c, fds[1], 2u, (unsigned long)T96_MSG_PEEK, "AA", 2, m);
+    t96_off_is(c, fds[1], 3, m);
+    t96_bchk(c, fds[1], 63u, (unsigned long)T96_MSG_PEEK, "BBBB", 4, m);
+    t96_off_is(c, fds[1], 7, m);
+    t96_bchk(c, fds[1], 63u, (unsigned long)T96_MSG_PEEK, "", -T96_EAGAIN, m);
+    t96_off_is(c, fds[1], 7, m);
+
+    m = t96_tag(mb, 128u, tag, " 两报文 off=0 peek5 再 peek63");
+    t96_dg_setup(c, fds, stype, 0, "AAA", "BBBB", m);
+    t96_bchk(c, fds[1], 5u, (unsigned long)T96_MSG_PEEK, "AAA", 3, m);
+    t96_off_is(c, fds[1], 3, m);
+    t96_bchk(c, fds[1], 63u, (unsigned long)T96_MSG_PEEK, "BBBB", 4, m);
+    t96_off_is(c, fds[1], 7, m);
+
+    m = t96_tag(mb, 128u, tag, " 消费首报文后 off=2 peek63");
+    t96_dg_setup(c, fds, stype, -1, "AAA", "BBBB", m);
+    t96_bchk(c, fds[1], 3u, 0UL, "AAA", 3, m);
+    t96_setopt(c, fds[1], T96_SO_PEEK_OFF, 2, m);
+    t96_bchk(c, fds[1], 63u, (unsigned long)T96_MSG_PEEK, "BB", 2, m);
+    t96_off_is(c, fds[1], 4, m);
+
+    /* 普通读出队首报文按 mlen 递减 */
+    m = t96_tag(mb, 128u, tag, " 两报文 off=7 读3 递减");
+    t96_dg_setup(c, fds, stype, 7, "AAA", "BBBB", m);
+    t96_bchk(c, fds[1], 3u, 0UL, "AAA", 3, m);
+    t96_off_is(c, fds[1], 4, m);
+
+    m = t96_tag(mb, 128u, tag, " 两报文 off=5 读3 递减");
+    t96_dg_setup(c, fds, stype, 5, "AAA", "BBBB", m);
+    t96_bchk(c, fds[1], 3u, 0UL, "AAA", 3, m);
+    t96_off_is(c, fds[1], 2, m);
+
+    m = t96_tag(mb, 128u, tag, " 两报文 off=5 读2 递减");
+    t96_dg_setup(c, fds, stype, 5, "AAA", "BBBB", m);
+    t96_bchk(c, fds[1], 2u, 0UL, "AA", 2, m);
+    t96_off_is(c, fds[1], 2, m);
+
+    m = t96_tag(mb, 128u, tag, " 两报文 off=4 读3 递减");
+    t96_dg_setup(c, fds, stype, 4, "AAA", "BBBB", m);
+    t96_bchk(c, fds[1], 3u, 0UL, "AAA", 3, m);
+    t96_off_is(c, fds[1], 1, m);
+
+    m = t96_tag(mb, 128u, tag, " 两报文 off=7 读7 递减");
+    t96_dg_setup(c, fds, stype, 7, "AAA", "BBBB", m);
+    t96_bchk(c, fds[1], 7u, 0UL, "AAA", 3, m);
+    t96_off_is(c, fds[1], 4, m);
+
+    /* 负 off 普通读 2 -> off 保持 -2 */
+    m = t96_tag(mb, 128u, tag, " 负 off 普通读 2");
+    t96_dg_setup(c, fds, stype, -2, "ABC", 0, m);
+    t96_bchk(c, fds[1], 2u, 0UL, "AB", 2, m);
+    t96_off_is(c, fds[1], -2, m);
+
+    /* 写端关闭且 off 越过数据：DGRAM EAGAIN / SEQPACKET 0，off 不变 */
+    m = t96_tag(mb, 128u, tag, " 写端关 off=5 peek63");
+    t96_dg_setup(c, fds, stype, 5, "ABC", 0, m);
+    (void)call(c, T96_NR_CLOSE, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, m);
+    t96_bchk(c, fds[1], 63u, (unsigned long)T96_MSG_PEEK, "",
+             (stype == (unsigned long)T96_SOCK_DGRAM) ? -T96_EAGAIN : 0, m);
+    t96_off_is(c, fds[1], 5, m);
+
+    /* 写端活 off=3(=长度) / off=5(>长度) peek63 -> EAGAIN，off 不变 */
+    m = t96_tag(mb, 128u, tag, " 写端活 off=3 peek63");
+    t96_dg_setup(c, fds, stype, 3, "ABC", 0, m);
+    t96_bchk(c, fds[1], 63u, (unsigned long)T96_MSG_PEEK, "", -T96_EAGAIN, m);
+    t96_off_is(c, fds[1], 3, m);
+
+    m = t96_tag(mb, 128u, tag, " 写端活 off=5 peek63");
+    t96_dg_setup(c, fds, stype, 5, "ABC", 0, m);
+    t96_bchk(c, fds[1], 63u, (unsigned long)T96_MSG_PEEK, "", -T96_EAGAIN, m);
+    t96_off_is(c, fds[1], 5, m);
+
+    /* B4：非 PEEK 忽略 offset；want=0 早退不动 off */
+    m = t96_tag(mb, 128u, tag, " 非 PEEK 忽略 offset");
+    t96_dg_setup(c, fds, stype, 3, "ABC", 0, m);
+    t96_bchk(c, fds[1], 63u, 0UL, "ABC", 3, m);
+    t96_off_is(c, fds[1], 0, m);
+
+    m = t96_tag(mb, 128u, tag, " want=0 PEEK 不动 off");
+    t96_dg_setup(c, fds, stype, 1, "ABC", 0, m);
+    t96_bchk(c, fds[1], 0u, (unsigned long)T96_MSG_PEEK, "", 0, m);
+    t96_off_is(c, fds[1], 1, m);
+
+    m = t96_tag(mb, 128u, tag, " want=0 普通读不动 off");
+    t96_dg_setup(c, fds, stype, 1, "ABC", 0, m);
+    t96_bchk(c, fds[1], 0u, 0UL, "", 0, m);
+    t96_off_is(c, fds[1], 1, m);
+}
+
+/* ---------------- A 组：SO_PASSPIDFD / SCM_PIDFD（SOCKET 档） ---------------- */
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+static void t96_iov1(uint32 off, uint32 base, uint32 len)
+{
+    u_put32(off, base);
+    u_put32(off + 4u, len);
+}
+
+static void t96_cmsg_put(uint32 off, unsigned long clen, uint32 level, uint32 typ)
+{
+    msg_field_put(off, clen);
+    u_put32(off + T96_CMSG_LEVEL_OFF, level);
+    u_put32(off + T96_CMSG_TYPE_OFF, typ);
+}
+
+static unsigned long t96_cmsg_len(uint32 off)
+{
+#if (T_ABI_ILP32 == 1)
+    return (unsigned long)u_get32(off);
+#else
+    return (unsigned long)u_get64(off);
+#endif
+}
+
+static unsigned long t96_msg_clen(void)
+{
+#if (T_ABI_ILP32 == 1)
+    return (unsigned long)u_get32(T96_MSG_OFF + T_MSG_OFF_CONTROLLEN);
+#else
+    return (unsigned long)u_get64(T96_MSG_OFF + T_MSG_OFF_CONTROLLEN);
+#endif
+}
+
+static uint32 t96_msg_flags(void)
+{
+    return u_get32(T96_MSG_OFF + T_MSG_OFF_FLAGS);
+}
+
+static void t96_send1(t_ctx *c, int32 fd, const char *s, uint32 ctl_off,
+                      uint32 ctl_len)
+{
+    uint32 n = (uint32)strlen(s);
+    unsigned long control = 0ul;
+
+    t96_bfill(T96_DATA_OFF, s, n);
+    t96_iov1(T96_IOV_OFF, (uint32)u_ptr(T96_DATA_OFF), n);
+    if(ctl_off != 0u) { control = u_ptr(ctl_off); }
+    msg_build(T96_MSG_OFF, 0UL, 0UL, u_ptr(T96_IOV_OFF), 1UL, control,
+              (unsigned long)ctl_len, 0u);
+    (void)call(c, T96_NR_SENDMSG, (unsigned long)fd, u_ptr(T96_MSG_OFF), 0UL, 0UL);
+}
+
+static void t96_recv1(t_ctx *c, int32 fd, uint32 want, uint32 flags,
+                      uint32 ctl_off, uint32 ctl_cap)
+{
+    unsigned long control = 0ul;
+    unsigned long clen = 0ul;
+
+    memset(&g_user[T96_RDATA_OFF], 0, 64u);
+    if(ctl_off != 0u)
+    {
+        memset(&g_user[ctl_off], 0xAA, 256u);
+        control = u_ptr(ctl_off);
+        clen = (unsigned long)ctl_cap;
+    }
+    t96_iov1(T96_IOV_OFF, (uint32)u_ptr(T96_RDATA_OFF), want);
+    msg_build(T96_MSG_OFF, 0UL, 0UL, u_ptr(T96_IOV_OFF), 1UL, control, clen,
+              flags);
+    (void)call(c, T96_NR_RECVMSG, (unsigned long)fd, u_ptr(T96_MSG_OFF),
+               (unsigned long)flags, 0UL);
+}
+
+static void t96_a1(t_ctx *c)
+{
+    int32 fds[2];
+    int32 pfd;
+    int32 rc;
+    uint32 i;
+
+    t96_scene(c);
+    t96_mkpair(c, fds, (unsigned long)(T96_SOCK_STREAM | T96_SOCK_NONBLOCK),
+               "T96 A1: socketpair");
+    ck((fds[0] == 3) && (fds[1] == 4), "T96 A1: socketpair fd 3/4");
+    t96_getopt(c, fds[1], T96_SO_PASSPIDFD, 4u);
+    ck_ret(c, 0, "T96 A1: 默认 getsockopt PASSPIDFD 返回 0");
+    ck_u((unsigned long)u_get32(T96_LEN_OFF), 4UL, "T96 A1: 默认 lenp=4");
+    ck_u((unsigned long)u_get32(T96_VAL_OFF), 0UL, "T96 A1: 默认 val=0");
+    t96_setint(c, fds[1], T96_SO_PASSPIDFD, 5, 4UL);
+    ck_ret(c, 0, "T96 A1: set 5 返回 0");
+    rc = t96_getint(c, fds[1], T96_SO_PASSPIDFD, "T96 A1: set 5 读回");
+    ck(rc == 1, "T96 A1: set 5 归一为 1");
+    t96_setint(c, fds[1], T96_SO_PASSPIDFD, 0, 4UL);
+    ck_ret(c, 0, "T96 A1: set 0 返回 0");
+    rc = t96_getint(c, fds[1], T96_SO_PASSPIDFD, "T96 A1: set 0 读回");
+    ck(rc == 0, "T96 A1: set 0 读回 0");
+    t96_setint(c, fds[1], T96_SO_PASSPIDFD, 1, 3UL);
+    ck_ret(c, -T96_EINVAL, "T96 A1: optlen=3 -EINVAL");
+    (void)call5(c, T96_NR_SETSOCKOPT, (unsigned long)fds[1],
+                (unsigned long)T96_SOL_SOCKET, (unsigned long)T96_SO_PASSPIDFD,
+                0UL, 4UL);
+    ck_ret(c, -T96_EFAULT, "T96 A1: optval=NULL -EFAULT");
+
+    for(i = 0u; i < 2u; i++)
+    {
+        const char *msg = (i == 0u) ? "T96 A1: 仅收端开 pidfd cmsg" :
+                                      "T96 A1: 收发都开 pidfd cmsg";
+
+        t96_scene(c);
+        t96_mkpair(c, fds, (unsigned long)(T96_SOCK_STREAM | T96_SOCK_NONBLOCK),
+                   msg);
+        t96_setopt(c, fds[1], T96_SO_PASSPIDFD, 1, msg);
+        if(i != 0u) { t96_setopt(c, fds[0], T96_SO_PASSPIDFD, 1, msg); }
+        t96_send1(c, fds[0], "Z", 0u, 0u);
+        ck_ret(c, 1, msg);
+        t96_recv1(c, fds[1], 1u, 0u, T96_RCTL_OFF, 256u);
+        ck_ret(c, 1, msg);
+        ck(t96_msg_flags() == 0u, msg);
+        ck_u(t96_msg_clen(), (unsigned long)T96_CMSG_SPACE(4), msg);
+        ck(g_user[T96_RDATA_OFF] == (uint8)'Z', msg);
+        ck_u(t96_cmsg_len(T96_RCTL_OFF), (unsigned long)T96_CMSG_LEN(4), msg);
+        ck_u((unsigned long)u_get32(T96_RCTL_OFF + T96_CMSG_LEVEL_OFF), 1UL, msg);
+        ck_u((unsigned long)u_get32(T96_RCTL_OFF + T96_CMSG_TYPE_OFF), 4UL, msg);
+        pfd = (int32)u_get32(T96_RCTL_OFF + T96_CMSG_DATOFF);
+        ck(pfd >= 3, msg);
+        (void)call(c, T96_NR_CLOSE, (unsigned long)pfd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, msg);
+    }
+
+    /* 仅发送端开：不触发投递，不分配 fd */
+    t96_scene(c);
+    t96_mkpair(c, fds, (unsigned long)(T96_SOCK_STREAM | T96_SOCK_NONBLOCK),
+               "T96 A1: 仅发端开");
+    t96_setopt(c, fds[0], T96_SO_PASSPIDFD, 1, "T96 A1: 仅发端开");
+    t96_send1(c, fds[0], "Z", 0u, 0u);
+    ck_ret(c, 1, "T96 A1: 仅发端开 send");
+    t96_recv1(c, fds[1], 1u, 0u, T96_RCTL_OFF, 256u);
+    ck_ret(c, 1, "T96 A1: 仅发端开 n=1");
+    ck(t96_msg_flags() == 0u, "T96 A1: 仅发端开无 CTRUNC");
+    ck_u(t96_msg_clen(), 0UL, "T96 A1: 仅发端开 controllen=0");
+    ck_u((unsigned long)u_get32(T96_RCTL_OFF), 0xAAAAAAAAUL,
+         "T96 A1: 仅发端开不写 control");
+    (void)call(c, T96_NR_PIPE2, u_ptr(T96_PFDS_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T96 A1: 仅发端开 pipe2");
+    ck_u((unsigned long)u_get32(T96_PFDS_OFF), 5UL, "T96 A1: 仅发端开 fd 连续 5");
+    ck_u((unsigned long)u_get32(T96_PFDS_OFF + 4u), 6UL,
+         "T96 A1: 仅发端开 fd 连续 6");
+
+    /* 先 send 后开收端：发送时门控，不补投递、不分配 fd */
+    t96_scene(c);
+    t96_mkpair(c, fds, (unsigned long)(T96_SOCK_STREAM | T96_SOCK_NONBLOCK),
+               "T96 A1: 先写后开收端");
+    t96_send1(c, fds[0], "Q", 0u, 0u);
+    ck_ret(c, 1, "T96 A1: 先写后开 send");
+    t96_setopt(c, fds[1], T96_SO_PASSPIDFD, 1, "T96 A1: 先写后开收端");
+    t96_recv1(c, fds[1], 1u, 0u, T96_RCTL_OFF, 256u);
+    ck_ret(c, 1, "T96 A1: 先写后开 n=1");
+    ck(t96_msg_flags() == 0u, "T96 A1: 先写后开无 CTRUNC");
+    ck_u(t96_msg_clen(), 0UL, "T96 A1: 先写后开 controllen=0");
+    ck_u((unsigned long)u_get32(T96_RCTL_OFF), 0xAAAAAAAAUL,
+         "T96 A1: 先写后开不写 control");
+    (void)call(c, T96_NR_PIPE2, u_ptr(T96_PFDS_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T96 A1: 先写后开 pipe2");
+    ck_u((unsigned long)u_get32(T96_PFDS_OFF), 5UL, "T96 A1: 先写后开 fd 连续 5");
+    ck_u((unsigned long)u_get32(T96_PFDS_OFF + 4u), 6UL,
+         "T96 A1: 先写后开 fd 连续 6");
+
+    /* MSG_CMSG_CLOEXEC */
+    t96_scene(c);
+    t96_mkpair(c, fds, (unsigned long)(T96_SOCK_STREAM | T96_SOCK_NONBLOCK),
+               "T96 A1: CLOEXEC");
+    t96_setopt(c, fds[1], T96_SO_PASSPIDFD, 1, "T96 A1: CLOEXEC");
+    t96_send1(c, fds[0], "Z", 0u, 0u);
+    ck_ret(c, 1, "T96 A1: CLOEXEC send");
+    t96_recv1(c, fds[1], 1u, (uint32)T96_MSG_CMSG_CLOEXEC, T96_RCTL_OFF, 256u);
+    ck_ret(c, 1, "T96 A1: CLOEXEC n=1");
+    ck_u((unsigned long)u_get32(T96_RCTL_OFF + T96_CMSG_TYPE_OFF), 4UL,
+         "T96 A1: CLOEXEC type=4");
+    pfd = (int32)u_get32(T96_RCTL_OFF + T96_CMSG_DATOFF);
+    ck(pfd >= 3, "T96 A1: CLOEXEC pidfd>=3");
+    (void)fcntl_call(c, (unsigned long)pfd, T96_F_GETFD, 0UL);
+    ck_ret(c, 1, "T96 A1: MSG_CMSG_CLOEXEC 后 FD_CLOEXEC=1");
+    (void)call(c, T96_NR_CLOSE, (unsigned long)pfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T96 A1: CLOEXEC close pidfd");
+
+    t96_scene(c);
+    t96_mkpair(c, fds, (unsigned long)(T96_SOCK_STREAM | T96_SOCK_NONBLOCK),
+               "T96 A1: 不带 CLOEXEC");
+    t96_setopt(c, fds[1], T96_SO_PASSPIDFD, 1, "T96 A1: 不带 CLOEXEC");
+    t96_send1(c, fds[0], "Z", 0u, 0u);
+    ck_ret(c, 1, "T96 A1: 不带 CLOEXEC send");
+    t96_recv1(c, fds[1], 1u, 0u, T96_RCTL_OFF, 256u);
+    ck_ret(c, 1, "T96 A1: 不带 CLOEXEC n=1");
+    pfd = (int32)u_get32(T96_RCTL_OFF + T96_CMSG_DATOFF);
+    ck(pfd >= 3, "T96 A1: 不带 CLOEXEC pidfd>=3");
+    (void)fcntl_call(c, (unsigned long)pfd, T96_F_GETFD, 0UL);
+    ck_ret(c, 0, "T96 A1: 不带 MSG_CMSG_CLOEXEC 后 FD_CLOEXEC=0");
+    (void)call(c, T96_NR_CLOSE, (unsigned long)pfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T96 A1: close pidfd");
+}
+
+static void t96_a2(t_ctx *c)
+{
+    int32 fds[2];
+    int32 pf[2];
+    int32 pfd;
+    uint32 off1;
+    uint32 off2;
+    unsigned long total;
+
+    t96_scene(c);
+    t96_mkpair(c, fds, (unsigned long)(T96_SOCK_STREAM | T96_SOCK_NONBLOCK),
+               "T96 A2: socketpair");
+    (void)call(c, T96_NR_PIPE2, u_ptr(T96_PFDS_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T96 A2: pipe2");
+    u_get(T96_PFDS_OFF, pf, 8u);
+    ck((pf[0] == 5) && (pf[1] == 6), "T96 A2: pipe2 fd 5/6");
+    t96_setopt(c, fds[1], T96_SO_PASSCRED, 1, "T96 A2: 收端 PASSCRED=1");
+    t96_setopt(c, fds[1], T96_SO_PASSPIDFD, 1, "T96 A2: 收端 PASSPIDFD=1");
+    memset(&g_user[T96_CTL_OFF], 0, 64u);
+    t96_cmsg_put(T96_CTL_OFF, T96_CMSG_LEN(4), 1u, 1u);
+    u_put32(T96_CTL_OFF + T96_CMSG_DATOFF, (uint32)pf[0]);
+    t96_send1(c, fds[0], "Q", T96_CTL_OFF, T96_CMSG_SPACE(4));
+    ck_ret(c, 1, "T96 A2: sendmsg rights 返回 1");
+    t96_recv1(c, fds[1], 1u, 0u, T96_RCTL_OFF, 256u);
+    ck_ret(c, 1, "T96 A2: recvmsg 返回 1");
+    ck(t96_msg_flags() == 0u, "T96 A2: 三 cmsg 无 CTRUNC");
+    total = (unsigned long)T96_CMSG_SPACE(12) + (unsigned long)T96_CMSG_SPACE(4) +
+            (unsigned long)T96_CMSG_SPACE(4);
+    ck_u(t96_msg_clen(), total, "T96 A2: controllen=SPACE(12)+SPACE(4)+SPACE(4)");
+    /* cmsg1: SCM_CREDENTIALS(2) */
+    ck_u(t96_cmsg_len(T96_RCTL_OFF), (unsigned long)T96_CMSG_LEN(12),
+         "T96 A2: cmsg1 len=LEN(12)");
+    ck_u((unsigned long)u_get32(T96_RCTL_OFF + T96_CMSG_LEVEL_OFF), 1UL,
+         "T96 A2: cmsg1 level=1");
+    ck_u((unsigned long)u_get32(T96_RCTL_OFF + T96_CMSG_TYPE_OFF), 2UL,
+         "T96 A2: cmsg1 type=2");
+    ck_u((unsigned long)u_get32(T96_RCTL_OFF + T96_CMSG_DATOFF), 7UL,
+         "T96 A2: cred pid=7");
+    ck_u((unsigned long)u_get32(T96_RCTL_OFF + T96_CMSG_DATOFF + 4u), 0UL,
+         "T96 A2: cred uid=0");
+    ck_u((unsigned long)u_get32(T96_RCTL_OFF + T96_CMSG_DATOFF + 8u), 0UL,
+         "T96 A2: cred gid=0");
+    /* cmsg2: SCM_RIGHTS(1) */
+    off1 = (uint32)T96_CMSG_ALIGNUP(T96_CMSG_LEN(12));
+    ck_u(t96_cmsg_len(T96_RCTL_OFF + off1), (unsigned long)T96_CMSG_LEN(4),
+         "T96 A2: cmsg2 len=LEN(4)");
+    ck_u((unsigned long)u_get32(T96_RCTL_OFF + off1 + T96_CMSG_LEVEL_OFF), 1UL,
+         "T96 A2: cmsg2 level=1");
+    ck_u((unsigned long)u_get32(T96_RCTL_OFF + off1 + T96_CMSG_TYPE_OFF), 1UL,
+         "T96 A2: cmsg2 type=1");
+    pfd = (int32)u_get32(T96_RCTL_OFF + off1 + T96_CMSG_DATOFF);
+    ck(pfd >= 3, "T96 A2: rights fd>=3");
+    (void)call(c, T96_NR_CLOSE, (unsigned long)pfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T96 A2: close rights fd=0");
+    /* cmsg3: SCM_PIDFD(4) */
+    off2 = off1 + (uint32)T96_CMSG_SPACE(4);
+    ck_u(t96_cmsg_len(T96_RCTL_OFF + off2), (unsigned long)T96_CMSG_LEN(4),
+         "T96 A2: cmsg3 len=LEN(4)");
+    ck_u((unsigned long)u_get32(T96_RCTL_OFF + off2 + T96_CMSG_LEVEL_OFF), 1UL,
+         "T96 A2: cmsg3 level=1");
+    ck_u((unsigned long)u_get32(T96_RCTL_OFF + off2 + T96_CMSG_TYPE_OFF), 4UL,
+         "T96 A2: cmsg3 type=4");
+    pfd = (int32)u_get32(T96_RCTL_OFF + off2 + T96_CMSG_DATOFF);
+    ck(pfd >= 3, "T96 A2: pidfd>=3");
+    (void)call(c, T96_NR_CLOSE, (unsigned long)pfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T96 A2: close pidfd=0");
+
+    /* 不带 rights：只有 cred -> pidfd 两条 */
+    t96_scene(c);
+    t96_mkpair(c, fds, (unsigned long)(T96_SOCK_STREAM | T96_SOCK_NONBLOCK),
+               "T96 A2: 无 rights socketpair");
+    t96_setopt(c, fds[1], T96_SO_PASSCRED, 1, "T96 A2: 无 rights PASSCRED=1");
+    t96_setopt(c, fds[1], T96_SO_PASSPIDFD, 1, "T96 A2: 无 rights PASSPIDFD=1");
+    t96_send1(c, fds[0], "Q", 0u, 0u);
+    ck_ret(c, 1, "T96 A2: 无 rights send");
+    t96_recv1(c, fds[1], 1u, 0u, T96_RCTL_OFF, 256u);
+    ck_ret(c, 1, "T96 A2: 无 rights n=1");
+    ck(t96_msg_flags() == 0u, "T96 A2: 无 rights 无 CTRUNC");
+    total = (unsigned long)T96_CMSG_SPACE(12) + (unsigned long)T96_CMSG_SPACE(4);
+    ck_u(t96_msg_clen(), total, "T96 A2: 无 rights controllen=SPACE(12)+SPACE(4)");
+    ck_u(t96_cmsg_len(T96_RCTL_OFF), (unsigned long)T96_CMSG_LEN(12),
+         "T96 A2: 无 rights cmsg1 len=LEN(12)");
+    ck_u((unsigned long)u_get32(T96_RCTL_OFF + T96_CMSG_TYPE_OFF), 2UL,
+         "T96 A2: 无 rights cmsg1 type=2");
+    off1 = (uint32)T96_CMSG_ALIGNUP(T96_CMSG_LEN(12));
+    ck_u(t96_cmsg_len(T96_RCTL_OFF + off1), (unsigned long)T96_CMSG_LEN(4),
+         "T96 A2: 无 rights cmsg2 len=LEN(4)");
+    ck_u((unsigned long)u_get32(T96_RCTL_OFF + off1 + T96_CMSG_TYPE_OFF), 4UL,
+         "T96 A2: 无 rights cmsg2 type=4");
+    pfd = (int32)u_get32(T96_RCTL_OFF + off1 + T96_CMSG_DATOFF);
+    ck(pfd >= 3, "T96 A2: 无 rights pidfd>=3");
+    (void)call(c, T96_NR_CLOSE, (unsigned long)pfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T96 A2: 无 rights close pidfd=0");
+}
+
+static void t96_a3(t_ctx *c)
+{
+    static const unsigned long stypes[2] = {
+        (unsigned long)T96_SOCK_DGRAM, (unsigned long)T96_SOCK_SEQPACKET
+    };
+    static const char *const names[2] = {
+        "T96 A3: DGRAM 投递 pidfd", "T96 A3: SEQPACKET 投递 pidfd"
+    };
+    int32 fds[2];
+    int32 pfd;
+    uint32 i;
+
+    for(i = 0u; i < 2u; i++)
+    {
+        const char *msg = names[i];
+
+        t96_scene(c);
+        t96_mkpair(c, fds, stypes[i] | (unsigned long)T96_SOCK_NONBLOCK, msg);
+        t96_setopt(c, fds[1], T96_SO_PASSPIDFD, 1, msg);
+        t96_bwrite(c, fds[0], "HELLO", msg);
+        t96_recv1(c, fds[1], 5u, 0u, T96_RCTL_OFF, 256u);
+        ck_ret(c, 5, msg);
+        ck(t96_msg_flags() == 0u, msg);
+        ck_u(t96_msg_clen(), (unsigned long)T96_CMSG_SPACE(4), msg);
+        ck_u(t96_cmsg_len(T96_RCTL_OFF), (unsigned long)T96_CMSG_LEN(4), msg);
+        ck_u((unsigned long)u_get32(T96_RCTL_OFF + T96_CMSG_LEVEL_OFF), 1UL, msg);
+        ck_u((unsigned long)u_get32(T96_RCTL_OFF + T96_CMSG_TYPE_OFF), 4UL, msg);
+        pfd = (int32)u_get32(T96_RCTL_OFF + T96_CMSG_DATOFF);
+        ck(pfd >= 3, msg);
+        (void)call(c, T96_NR_CLOSE, (unsigned long)pfd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, msg);
+    }
+
+    /* 用户态主动带 SCM_PIDFD -> -EINVAL */
+    t96_scene(c);
+    t96_mkpair(c, fds, (unsigned long)(T96_SOCK_STREAM | T96_SOCK_NONBLOCK),
+               "T96 A3: 主动 SCM_PIDFD");
+    memset(&g_user[T96_CTL_OFF], 0, 64u);
+    t96_cmsg_put(T96_CTL_OFF, T96_CMSG_LEN(4), 1u, 4u);
+    u_put32(T96_CTL_OFF + T96_CMSG_DATOFF, 7u);
+    t96_send1(c, fds[0], "X", T96_CTL_OFF, T96_CMSG_SPACE(4));
+    ck_ret(c, -T96_EINVAL, "T96 A3: 主动 SCM_PIDFD -> -EINVAL");
+}
+
+static void t96_a4(t_ctx *c)
+{
+    int32 fds[2];
+    int32 fd1;
+    int32 fd2;
+    int32 fd3;
+
+    /* MSG_PEEK 每次新建 pidfd；普通读仍投递；消费后不再投递 */
+    t96_scene(c);
+    t96_mkpair(c, fds, (unsigned long)(T96_SOCK_STREAM | T96_SOCK_NONBLOCK),
+               "T96 A4: PEEK");
+    t96_setopt(c, fds[1], T96_SO_PASSPIDFD, 1, "T96 A4: PEEK");
+    t96_send1(c, fds[0], "Z", 0u, 0u);
+    ck_ret(c, 1, "T96 A4: PEEK send");
+    t96_recv1(c, fds[1], 1u, (uint32)T96_MSG_PEEK, T96_RCTL_OFF, 256u);
+    ck_ret(c, 1, "T96 A4: 首次 PEEK n=1");
+    ck(t96_msg_flags() == 0u, "T96 A4: 首次 PEEK 无 CTRUNC");
+    ck_u(t96_msg_clen(), (unsigned long)T96_CMSG_SPACE(4),
+         "T96 A4: 首次 PEEK controllen=SPACE(4)");
+    ck_u((unsigned long)u_get32(T96_RCTL_OFF + T96_CMSG_TYPE_OFF), 4UL,
+         "T96 A4: 首次 PEEK type=4");
+    fd1 = (int32)u_get32(T96_RCTL_OFF + T96_CMSG_DATOFF);
+    ck(fd1 >= 3, "T96 A4: 首次 PEEK pidfd>=3");
+    t96_recv1(c, fds[1], 1u, (uint32)T96_MSG_PEEK, T96_RCTL_OFF, 256u);
+    ck_ret(c, 1, "T96 A4: 二次 PEEK n=1");
+    ck_u(t96_msg_clen(), (unsigned long)T96_CMSG_SPACE(4),
+         "T96 A4: 二次 PEEK controllen=SPACE(4)");
+    ck_u((unsigned long)u_get32(T96_RCTL_OFF + T96_CMSG_TYPE_OFF), 4UL,
+         "T96 A4: 二次 PEEK type=4");
+    fd2 = (int32)u_get32(T96_RCTL_OFF + T96_CMSG_DATOFF);
+    ck((fd2 >= 3) && (fd2 != fd1), "T96 A4: 二次 PEEK 新 pidfd");
+    (void)call(c, T96_NR_CLOSE, (unsigned long)fd1, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T96 A4: close 首次 pidfd");
+    (void)call(c, T96_NR_CLOSE, (unsigned long)fd2, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T96 A4: close 二次 pidfd");
+    t96_recv1(c, fds[1], 1u, 0u, T96_RCTL_OFF, 256u);
+    ck_ret(c, 1, "T96 A4: PEEK 后普通读 n=1");
+    ck(t96_msg_flags() == 0u, "T96 A4: PEEK 后普通读无 CTRUNC");
+    ck_u(t96_msg_clen(), (unsigned long)T96_CMSG_SPACE(4),
+         "T96 A4: PEEK 后普通读 controllen=SPACE(4)");
+    ck_u((unsigned long)u_get32(T96_RCTL_OFF + T96_CMSG_TYPE_OFF), 4UL,
+         "T96 A4: PEEK 后普通读 type=4");
+    fd3 = (int32)u_get32(T96_RCTL_OFF + T96_CMSG_DATOFF);
+    ck(fd3 >= 3, "T96 A4: PEEK 后普通读 pidfd>=3");
+    (void)call(c, T96_NR_CLOSE, (unsigned long)fd3, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T96 A4: close 普通读 pidfd");
+    t96_recv1(c, fds[1], 1u, 0u, T96_RCTL_OFF, 256u);
+    ck_ret(c, -T96_EAGAIN, "T96 A4: 消费后再读 -> -EAGAIN");
+
+    /* control=NULL：n=1、CTRUNC、写回 0、不分配 fd */
+    t96_scene(c);
+    t96_mkpair(c, fds, (unsigned long)(T96_SOCK_STREAM | T96_SOCK_NONBLOCK),
+               "T96 A4: control=NULL");
+    t96_setopt(c, fds[1], T96_SO_PASSPIDFD, 1, "T96 A4: control=NULL");
+    t96_send1(c, fds[0], "Z", 0u, 0u);
+    ck_ret(c, 1, "T96 A4: control=NULL send");
+    t96_recv1(c, fds[1], 1u, 0u, 0u, 0u);
+    ck_ret(c, 1, "T96 A4: control=NULL n=1");
+    ck((t96_msg_flags() & (uint32)T96_MSG_CTRUNC) != 0u,
+       "T96 A4: control=NULL 置 CTRUNC");
+    ck_u(t96_msg_clen(), 0UL, "T96 A4: control=NULL 写回 controllen=0");
+    (void)call(c, T96_NR_PIPE2, u_ptr(T96_PFDS_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T96 A4: control=NULL pipe2");
+    ck_u((unsigned long)u_get32(T96_PFDS_OFF), 5UL, "T96 A4: control=NULL fd 5");
+    ck_u((unsigned long)u_get32(T96_PFDS_OFF + 4u), 6UL,
+         "T96 A4: control=NULL fd 6");
+
+    /* 非 NULL control 但 cap=0：CTRUNC、写回 0、不写缓冲、不分配 fd */
+    t96_scene(c);
+    t96_mkpair(c, fds, (unsigned long)(T96_SOCK_STREAM | T96_SOCK_NONBLOCK),
+               "T96 A4: cap=0");
+    t96_setopt(c, fds[1], T96_SO_PASSPIDFD, 1, "T96 A4: cap=0");
+    t96_send1(c, fds[0], "Z", 0u, 0u);
+    ck_ret(c, 1, "T96 A4: cap=0 send");
+    t96_recv1(c, fds[1], 1u, 0u, T96_RCTL_OFF, 0u);
+    ck_ret(c, 1, "T96 A4: cap=0 n=1");
+    ck((t96_msg_flags() & (uint32)T96_MSG_CTRUNC) != 0u,
+       "T96 A4: cap=0 置 CTRUNC");
+    ck_u(t96_msg_clen(), 0UL, "T96 A4: cap=0 写回 controllen=0");
+    ck_u((unsigned long)u_get32(T96_RCTL_OFF), 0xAAAAAAAAUL,
+         "T96 A4: cap=0 不写 control");
+    (void)call(c, T96_NR_PIPE2, u_ptr(T96_PFDS_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T96 A4: cap=0 pipe2");
+    ck_u((unsigned long)u_get32(T96_PFDS_OFF), 5UL, "T96 A4: cap=0 fd 5");
+    ck_u((unsigned long)u_get32(T96_PFDS_OFF + 4u), 6UL, "T96 A4: cap=0 fd 6");
+
+#if (T_ABI_ILP32 == 0)
+    int32 pf[2];
+    int32 pfd;
+    uint32 k;
+    /* LP64 截断矩阵（仅 PIDFD 需求） */
+    {
+        static const uint32 small_cap[3] = { 0u, 8u, 16u };
+
+        for(k = 0u; k < 3u; k++)
+        {
+            const char *msg = "T96 A4 LP64: cap<20 CTRUNC 无 cmsg 不分配 fd";
+
+            t96_scene(c);
+            t96_mkpair(c, fds, (unsigned long)(T96_SOCK_STREAM | T96_SOCK_NONBLOCK),
+                       msg);
+            t96_setopt(c, fds[1], T96_SO_PASSPIDFD, 1, msg);
+            t96_send1(c, fds[0], "Z", 0u, 0u);
+            ck_ret(c, 1, msg);
+            t96_recv1(c, fds[1], 1u, 0u, T96_RCTL_OFF, small_cap[k]);
+            ck_ret(c, 1, msg);
+            ck((t96_msg_flags() & (uint32)T96_MSG_CTRUNC) != 0u, msg);
+            ck_u(t96_msg_clen(), 0UL, msg);
+            ck_u((unsigned long)u_get32(T96_RCTL_OFF), 0xAAAAAAAAUL, msg);
+            ck_u((unsigned long)u_get32(T96_RCTL_OFF + 4u), 0xAAAAAAAAUL, msg);
+            (void)call(c, T96_NR_PIPE2, u_ptr(T96_PFDS_OFF), 0UL, 0UL, 0UL);
+            ck_ret(c, 0, msg);
+            ck_u((unsigned long)u_get32(T96_PFDS_OFF), 5UL, msg);
+            ck_u((unsigned long)u_get32(T96_PFDS_OFF + 4u), 6UL, msg);
+        }
+    }
+    {
+        static const uint32 fit_cap[2] = { 20u, 23u };
+
+        for(k = 0u; k < 2u; k++)
+        {
+            const char *msg = "T96 A4 LP64: cap 20/23 交付 pidfd 且无 CTRUNC";
+
+            t96_scene(c);
+            t96_mkpair(c, fds, (unsigned long)(T96_SOCK_STREAM | T96_SOCK_NONBLOCK),
+                       msg);
+            t96_setopt(c, fds[1], T96_SO_PASSPIDFD, 1, msg);
+            t96_send1(c, fds[0], "Z", 0u, 0u);
+            ck_ret(c, 1, msg);
+            t96_recv1(c, fds[1], 1u, 0u, T96_RCTL_OFF, fit_cap[k]);
+            ck_ret(c, 1, msg);
+            ck((t96_msg_flags() & (uint32)T96_MSG_CTRUNC) == 0u, msg);
+            ck_u(t96_msg_clen(), (unsigned long)fit_cap[k], msg);
+            ck_u(t96_cmsg_len(T96_RCTL_OFF), (unsigned long)T96_CMSG_LEN(4), msg);
+            ck_u((unsigned long)u_get32(T96_RCTL_OFF + T96_CMSG_LEVEL_OFF), 1UL, msg);
+            ck_u((unsigned long)u_get32(T96_RCTL_OFF + T96_CMSG_TYPE_OFF), 4UL, msg);
+            pfd = (int32)u_get32(T96_RCTL_OFF + T96_CMSG_DATOFF);
+            ck(pfd >= 3, msg);
+            (void)call(c, T96_NR_CLOSE, (unsigned long)pfd, 0UL, 0UL, 0UL);
+            ck_ret(c, 0, msg);
+            if(fit_cap[k] > 20u)
+            {
+                ck_u((unsigned long)g_user[T96_RCTL_OFF + 20u], 0xAAUL, msg);
+                ck_u((unsigned long)g_user[T96_RCTL_OFF + 21u], 0xAAUL, msg);
+                ck_u((unsigned long)g_user[T96_RCTL_OFF + 22u], 0xAAUL, msg);
+            }
+        }
+    }
+    {
+        static const uint32 big_cap[3] = { 24u, 25u, 32u };
+
+        for(k = 0u; k < 3u; k++)
+        {
+            const char *msg = "T96 A4 LP64: cap 24/25/32 写回 24 交付 fd";
+
+            t96_scene(c);
+            t96_mkpair(c, fds, (unsigned long)(T96_SOCK_STREAM | T96_SOCK_NONBLOCK),
+                       msg);
+            t96_setopt(c, fds[1], T96_SO_PASSPIDFD, 1, msg);
+            t96_send1(c, fds[0], "Z", 0u, 0u);
+            ck_ret(c, 1, msg);
+            t96_recv1(c, fds[1], 1u, 0u, T96_RCTL_OFF, big_cap[k]);
+            ck_ret(c, 1, msg);
+            ck((t96_msg_flags() & (uint32)T96_MSG_CTRUNC) == 0u, msg);
+            ck_u(t96_msg_clen(), (unsigned long)T96_CMSG_SPACE(4), msg);
+            ck_u(t96_cmsg_len(T96_RCTL_OFF), (unsigned long)T96_CMSG_LEN(4), msg);
+            ck_u((unsigned long)u_get32(T96_RCTL_OFF + T96_CMSG_TYPE_OFF), 4UL, msg);
+            pfd = (int32)u_get32(T96_RCTL_OFF + T96_CMSG_DATOFF);
+            ck(pfd >= 3, msg);
+            (void)call(c, T96_NR_CLOSE, (unsigned long)pfd, 0UL, 0UL, 0UL);
+            ck_ret(c, 0, msg);
+            if(big_cap[k] > 24u)
+            {
+                ck_u((unsigned long)g_user[T96_RCTL_OFF + 24u], 0xAAUL, msg);
+                ck_u((unsigned long)g_user[T96_RCTL_OFF + 25u], 0xAAUL, msg);
+                ck_u((unsigned long)g_user[T96_RCTL_OFF + 31u], 0xAAUL, msg);
+            }
+        }
+    }
+    /* cred + rights + pidfd：cap=20 只有截断的 cred；cap=36 cred 占 32 余 4<20 -> CTRUNC */
+    {
+        const char *msg = "T96 A4 LP64: cred+rights+pidfd cap=20 只有截断 cred";
+
+        t96_scene(c);
+        t96_mkpair(c, fds, (unsigned long)(T96_SOCK_STREAM | T96_SOCK_NONBLOCK),
+                   msg);
+        (void)call(c, T96_NR_PIPE2, u_ptr(T96_PFDS_OFF), 0UL, 0UL, 0UL);
+        ck_ret(c, 0, msg);
+        u_get(T96_PFDS_OFF, pf, 8u);
+        ck((pf[0] == 5) && (pf[1] == 6), msg);
+        t96_setopt(c, fds[1], T96_SO_PASSCRED, 1, msg);
+        t96_setopt(c, fds[1], T96_SO_PASSPIDFD, 1, msg);
+        memset(&g_user[T96_CTL_OFF], 0, 64u);
+        t96_cmsg_put(T96_CTL_OFF, T96_CMSG_LEN(4), 1u, 1u);
+        u_put32(T96_CTL_OFF + T96_CMSG_DATOFF, (uint32)pf[0]);
+        t96_send1(c, fds[0], "Q", T96_CTL_OFF, T96_CMSG_SPACE(4));
+        ck_ret(c, 1, msg);
+        t96_recv1(c, fds[1], 1u, 0u, T96_RCTL_OFF, 20u);
+        ck_ret(c, 1, msg);
+        ck((t96_msg_flags() & (uint32)T96_MSG_CTRUNC) != 0u, msg);
+        ck_u(t96_msg_clen(), 20UL, msg);
+        ck_u(t96_cmsg_len(T96_RCTL_OFF), 20UL, msg);
+        ck_u((unsigned long)u_get32(T96_RCTL_OFF + T96_CMSG_LEVEL_OFF), 1UL, msg);
+        ck_u((unsigned long)u_get32(T96_RCTL_OFF + T96_CMSG_TYPE_OFF), 2UL, msg);
+        ck_u((unsigned long)u_get32(T96_RCTL_OFF + T96_CMSG_DATOFF), 7UL, msg);
+        ck_u((unsigned long)u_get32(T96_RCTL_OFF + 20u), 0xAAAAAAAAUL, msg);
+        (void)call(c, T96_NR_PIPE2, u_ptr(T96_PFDS_OFF), 0UL, 0UL, 0UL);
+        ck_ret(c, 0, msg);
+        ck_u((unsigned long)u_get32(T96_PFDS_OFF), 7UL, msg);
+        ck_u((unsigned long)u_get32(T96_PFDS_OFF + 4u), 8UL, msg);
+    }
+    {
+        const char *msg = "T96 A4 LP64: cred+rights+pidfd cap=36 只有 cred";
+
+        t96_scene(c);
+        t96_mkpair(c, fds, (unsigned long)(T96_SOCK_STREAM | T96_SOCK_NONBLOCK),
+                   msg);
+        (void)call(c, T96_NR_PIPE2, u_ptr(T96_PFDS_OFF), 0UL, 0UL, 0UL);
+        ck_ret(c, 0, msg);
+        u_get(T96_PFDS_OFF, pf, 8u);
+        ck((pf[0] == 5) && (pf[1] == 6), msg);
+        t96_setopt(c, fds[1], T96_SO_PASSCRED, 1, msg);
+        t96_setopt(c, fds[1], T96_SO_PASSPIDFD, 1, msg);
+        memset(&g_user[T96_CTL_OFF], 0, 64u);
+        t96_cmsg_put(T96_CTL_OFF, T96_CMSG_LEN(4), 1u, 1u);
+        u_put32(T96_CTL_OFF + T96_CMSG_DATOFF, (uint32)pf[0]);
+        t96_send1(c, fds[0], "Q", T96_CTL_OFF, T96_CMSG_SPACE(4));
+        ck_ret(c, 1, msg);
+        t96_recv1(c, fds[1], 1u, 0u, T96_RCTL_OFF, 36u);
+        ck_ret(c, 1, msg);
+        ck((t96_msg_flags() & (uint32)T96_MSG_CTRUNC) != 0u, msg);
+        ck_u(t96_msg_clen(), 32UL, msg);
+        ck_u(t96_cmsg_len(T96_RCTL_OFF), (unsigned long)T96_CMSG_LEN(12), msg);
+        ck_u((unsigned long)u_get32(T96_RCTL_OFF + T96_CMSG_LEVEL_OFF), 1UL, msg);
+        ck_u((unsigned long)u_get32(T96_RCTL_OFF + T96_CMSG_TYPE_OFF), 2UL, msg);
+        ck_u((unsigned long)u_get32(T96_RCTL_OFF + T96_CMSG_DATOFF), 7UL, msg);
+        ck_u((unsigned long)u_get32(T96_RCTL_OFF + T96_CMSG_DATOFF + 4u), 0UL, msg);
+        ck_u((unsigned long)u_get32(T96_RCTL_OFF + T96_CMSG_DATOFF + 8u), 0UL, msg);
+        ck_u((unsigned long)u_get32(T96_RCTL_OFF + 32u), 0xAAAAAAAAUL, msg);
+        (void)call(c, T96_NR_PIPE2, u_ptr(T96_PFDS_OFF), 0UL, 0UL, 0UL);
+        ck_ret(c, 0, msg);
+        ck_u((unsigned long)u_get32(T96_PFDS_OFF), 7UL, msg);
+        ck_u((unsigned long)u_get32(T96_PFDS_OFF + 4u), 8UL, msg);
+    }
+#endif /* T_ABI_ILP32 == 0 */
+}
+#endif /* ARKRTOS_USE_LINUX_SOCKET == 1 */
+
+
+/* ---------------- T96 补测：内核写出失败 / 阻塞窥视 / pidfd 分配与写回失败 ---------------- */
+
+static void t96_big(char *buf, uint32 n, char ch)
+{
+    uint32 i;
+
+    for(i = 0u; i < n; i++) { buf[i] = ch; }
+    buf[n] = '\0';
+}
+
+/* 内核缓冲写出失败（g_to_budget 预算桩）：
+ * STREAM peek 首块写失败 -EFAULT、第二块写失败短返回并推进 offset；
+ * DGRAM/SEQPACKET peek 同样两种。 */
+static void t96_kb_fail(t_ctx *c)
+{
+    int32 fds[2];
+    char big[301];
+
+    t96_big(big, 300u, 'A');
+    t96_stream_setup(c, fds, 0, "", "T96 KB: STREAM 建对");
+    t96_bfill(T96_DATA_OFF, big, 300u);
+    (void)call5(c, T96_NR_SENDTO, (unsigned long)fds[0], u_ptr(T96_DATA_OFF),
+                300UL, 0UL, 0UL);
+    ck_ret(c, 300, "T96 KB: STREAM 写 300 字节");
+    g_to_budget = 0;
+    (void)call5(c, T96_NR_RECVFROM, (unsigned long)fds[1], u_ptr(T96_RDATA_OFF),
+                300UL, (unsigned long)T96_MSG_PEEK, 0UL);
+    ck_ret(c, -T96_EFAULT, "T96 KB: STREAM peek 首块写失败 -EFAULT");
+    g_to_budget = 1;
+    (void)call5(c, T96_NR_RECVFROM, (unsigned long)fds[1], u_ptr(T96_RDATA_OFF),
+                300UL, (unsigned long)T96_MSG_PEEK, 0UL);
+    ck_ret(c, 128, "T96 KB: STREAM peek 第二块写失败返回已写 128");
+    g_to_budget = -1;
+    t96_off_is(c, fds[1], 128, "T96 KB: STREAM peek 部分写后 off=128");
+    (void)call5(c, T96_NR_RECVFROM, (unsigned long)fds[1], u_ptr(T96_RDATA_OFF),
+                300UL, (unsigned long)T96_MSG_PEEK, 0UL);
+    ck_ret(c, 172, "T96 KB: STREAM peek off=128 续读 172");
+    t96_off_is(c, fds[1], 300, "T96 KB: STREAM peek off=300");
+
+    /* 非 PEEK 读部分写失败（预算桩）：off 按已写字节递减 */
+    t96_setint(c, fds[1], T96_SO_PEEK_OFF, 200, 4UL);
+    g_to_budget = 1;
+    (void)call5(c, T96_NR_RECVFROM, (unsigned long)fds[1], u_ptr(T96_RDATA_OFF),
+                300UL, 0UL, 0UL);
+    ck_ret(c, 128, "T96 KB: STREAM 普通读第二块写失败返回已写 128");
+    g_to_budget = -1;
+    t96_off_is(c, fds[1], 72, "T96 KB: STREAM 普通读部分写失败 off=72");
+}
+
+static void t96_kb_fail_dg(t_ctx *c, unsigned long stype, const char *tag)
+{
+    int32 fds[2];
+    char big[201];
+
+    t96_big(big, 200u, 'B');
+    t96_dg_setup(c, fds, stype, 0, "", 0, tag);
+    t96_bfill(T96_DATA_OFF, big, 200u);
+    (void)call5(c, T96_NR_SENDTO, (unsigned long)fds[0], u_ptr(T96_DATA_OFF),
+                200UL, 0UL, 0UL);
+    ck_ret(c, 200, tag);
+    g_to_budget = 0;
+    (void)call5(c, T96_NR_RECVFROM, (unsigned long)fds[1], u_ptr(T96_RDATA_OFF),
+                200UL, (unsigned long)T96_MSG_PEEK, 0UL);
+    ck_ret(c, -T96_EFAULT, tag);
+    g_to_budget = 1;
+    (void)call5(c, T96_NR_RECVFROM, (unsigned long)fds[1], u_ptr(T96_RDATA_OFF),
+                200UL, (unsigned long)T96_MSG_PEEK, 0UL);
+    ck_ret(c, 128, tag);
+    g_to_budget = -1;
+    t96_off_is(c, fds[1], 128, tag);
+    (void)call5(c, T96_NR_RECVFROM, (unsigned long)fds[1], u_ptr(T96_RDATA_OFF),
+                200UL, (unsigned long)T96_MSG_PEEK, 0UL);
+    ck_ret(c, 72, tag);
+    t96_off_is(c, fds[1], 200, tag);
+}
+
+static void t96_blk_arm(t_ctx *c, const char *what)
+{
+    ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0, what);
+    (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+}
+
+static void t96_blk_clear(t_ctx *c, const char *what)
+{
+    ck(sig_install_act(c, 10u, 1UL, 0UL, 0UL) == 0, what);
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+}
+
+/* 阻塞窥视的 EINTR / 超时 / 重放路径：STREAM 空队列 peek；SEQPACKET off 越过数据。 */
+static void t96_blk_peek(t_ctx *c)
+{
+    int32 fds[2];
+
+    /* STREAM：空队列、off=0、MSG_PEEK */
+    t96_scene(c);
+    t96_mkpair(c, fds, (unsigned long)T96_SOCK_STREAM,
+               "T96 BLK: STREAM socketpair");
+    t96_setopt(c, fds[1], T96_SO_PEEK_OFF, 0, "T96 BLK: STREAM off=0");
+    t93_set_tv(c, fds[1], T93_SO_RCVTIMEO, 0, 150000, T93_TV_SZ);
+    ck_ret(c, 0, "T96 BLK: STREAM RCVTIMEO=150ms");
+    t96_blk_arm(c, "T96 BLK: 装 SIGUSR1");
+    g_block_calls = 0;
+    (void)call5(c, T96_NR_RECVFROM, (unsigned long)fds[1],
+                u_ptr(T96_RDATA_OFF), 5UL, (unsigned long)T96_MSG_PEEK, 0UL);
+    ck_ret(c, -T_EINTR, "T96 BLK: STREAM peek 遇信号 -EINTR");
+    ck(g_block_calls == 0, "T96 BLK: STREAM peek -EINTR 不睡");
+    t96_blk_clear(c, "T96 BLK: 销掉 SIGUSR1");
+#if (T93_CAN_REPLAY == 1)
+    g_block_calls = 0;
+    g_block_ms = 0u;
+    (void)call5(c, T96_NR_RECVFROM, (unsigned long)fds[1],
+                u_ptr(T96_RDATA_OFF), 5UL, (unsigned long)T96_MSG_PEEK, 0UL);
+    t93_pend(c, "T96 BLK: STREAM peek 空队列挂起");
+    ck_u((unsigned long)g_block_calls, 1u, "T96 BLK: STREAM peek 睡一次");
+    ck_u((unsigned long)g_block_ms, 100u, "T96 BLK: STREAM peek 睡眠片 100ms");
+    g_ms += 160u;
+    (void)call5(c, T96_NR_RECVFROM, (unsigned long)fds[1],
+                u_ptr(T96_RDATA_OFF), 5UL, (unsigned long)T96_MSG_PEEK, 0UL);
+    ck_ret(c, -T96_EAGAIN, "T96 BLK: STREAM peek 超时 -EAGAIN");
+    ck_u((unsigned long)g_block_calls, 1u, "T96 BLK: STREAM peek 超时不再睡");
+#else
+    g_block_calls = 0;
+    (void)call5(c, T96_NR_RECVFROM, (unsigned long)fds[1],
+                u_ptr(T96_RDATA_OFF), 5UL, (unsigned long)T96_MSG_PEEK, 0UL);
+    ck_ret(c, -T_ENOSYS, "T96 BLK: STREAM peek 不能重放 -ENOSYS");
+    ck_u((unsigned long)g_block_calls, 0u, "T96 BLK: STREAM peek -ENOSYS 不睡");
+#endif
+
+    /* SEQPACKET：有报文但 off=3 越过 2 字节数据 */
+    t96_scene(c);
+    t96_mkpair(c, fds, (unsigned long)T96_SOCK_SEQPACKET,
+               "T96 BLK: SEQPACKET socketpair");
+    t96_setopt(c, fds[1], T96_SO_PEEK_OFF, 3, "T96 BLK: SEQPACKET off=3");
+    t96_bwrite(c, fds[0], "AB", "T96 BLK: SEQPACKET 写 AB");
+    t93_set_tv(c, fds[1], T93_SO_RCVTIMEO, 0, 150000, T93_TV_SZ);
+    ck_ret(c, 0, "T96 BLK: SEQPACKET RCVTIMEO=150ms");
+    t96_blk_arm(c, "T96 BLK: SEQPACKET 装 SIGUSR1");
+    g_block_calls = 0;
+    (void)call5(c, T96_NR_RECVFROM, (unsigned long)fds[1],
+                u_ptr(T96_RDATA_OFF), 63UL, (unsigned long)T96_MSG_PEEK, 0UL);
+    ck_ret(c, -T_EINTR, "T96 BLK: SEQPACKET 越界 peek 遇信号 -EINTR");
+    ck(g_block_calls == 0, "T96 BLK: SEQPACKET 越界 peek -EINTR 不睡");
+    t96_blk_clear(c, "T96 BLK: SEQPACKET 销掉 SIGUSR1");
+#if (T93_CAN_REPLAY == 1)
+    g_block_calls = 0;
+    g_block_ms = 0u;
+    (void)call5(c, T96_NR_RECVFROM, (unsigned long)fds[1],
+                u_ptr(T96_RDATA_OFF), 63UL, (unsigned long)T96_MSG_PEEK, 0UL);
+    t93_pend(c, "T96 BLK: SEQPACKET 越界 peek 挂起");
+    ck_u((unsigned long)g_block_calls, 1u, "T96 BLK: SEQPACKET 越界 peek 睡一次");
+    ck_u((unsigned long)g_block_ms, 100u, "T96 BLK: SEQPACKET 越界 peek 睡眠片 100ms");
+    g_ms += 160u;
+    (void)call5(c, T96_NR_RECVFROM, (unsigned long)fds[1],
+                u_ptr(T96_RDATA_OFF), 63UL, (unsigned long)T96_MSG_PEEK, 0UL);
+    ck_ret(c, -T96_EAGAIN, "T96 BLK: SEQPACKET 越界 peek 超时 -EAGAIN");
+    ck_u((unsigned long)g_block_calls, 1u, "T96 BLK: SEQPACKET 越界 peek 超时不再睡");
+#else
+    g_block_calls = 0;
+    (void)call5(c, T96_NR_RECVFROM, (unsigned long)fds[1],
+                u_ptr(T96_RDATA_OFF), 63UL, (unsigned long)T96_MSG_PEEK, 0UL);
+    ck_ret(c, -T_ENOSYS, "T96 BLK: SEQPACKET 越界 peek 不能重放 -ENOSYS");
+    ck_u((unsigned long)g_block_calls, 0u, "T96 BLK: SEQPACKET 越界 peek -ENOSYS 不睡");
+#endif
+}
+
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+static void t96_a5(t_ctx *c)
+{
+    int32 fds[2];
+    int32 fd1;
+    int32 fd2;
+    uint32 k;
+    uint32 all_aa = 1u;
+
+    /* pidfd 表耗尽：第三次 PEEK 分配失败 -> CTRUNC、无 cmsg、不占 fd */
+    t96_scene(c);
+    t96_mkpair(c, fds, (unsigned long)(T96_SOCK_STREAM | T96_SOCK_NONBLOCK),
+               "T96 A5: socketpair");
+    t96_setopt(c, fds[1], T96_SO_PASSPIDFD, 1, "T96 A5: 收端 PASSPIDFD=1");
+    t96_send1(c, fds[0], "Q", 0u, 0u);
+    ck_ret(c, 1, "T96 A5: send 1");
+    t96_recv1(c, fds[1], 1u, (uint32)T96_MSG_PEEK, T96_RCTL_OFF, 256u);
+    ck_ret(c, 1, "T96 A5: PEEK1 n=1");
+    fd1 = (int32)u_get32(T96_RCTL_OFF + T96_CMSG_DATOFF);
+    ck(fd1 >= 3, "T96 A5: PEEK1 pidfd>=3");
+    t96_recv1(c, fds[1], 1u, (uint32)T96_MSG_PEEK, T96_RCTL_OFF, 256u);
+    ck_ret(c, 1, "T96 A5: PEEK2 n=1");
+    fd2 = (int32)u_get32(T96_RCTL_OFF + T96_CMSG_DATOFF);
+    ck((fd2 >= 3) && (fd2 != fd1), "T96 A5: PEEK2 新 pidfd");
+    memset(&g_user[T96_RCTL_OFF], 0xAA, 64u);
+    t96_recv1(c, fds[1], 1u, (uint32)T96_MSG_PEEK, T96_RCTL_OFF, 256u);
+    ck_ret(c, 1, "T96 A5: PEEK3 仍读回数据");
+    ck((t96_msg_flags() & (uint32)T96_MSG_CTRUNC) != 0u,
+       "T96 A5: pidfd 表耗尽置 CTRUNC");
+    ck_u(t96_msg_clen(), 0UL, "T96 A5: pidfd 表耗尽 controllen=0");
+    for(k = 0u; k < 32u; k++)
+    {
+        if(g_user[T96_RCTL_OFF + k] != 0xAAu) { all_aa = 0u; }
+    }
+    ck(all_aa != 0u, "T96 A5: pidfd 表耗尽不写 control");
+    (void)call(c, T96_NR_CLOSE, (unsigned long)fd1, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T96 A5: close fd1");
+    (void)call(c, T96_NR_CLOSE, (unsigned long)fd2, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T96 A5: close fd2");
+    (void)call(c, T96_NR_CLOSE, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+    (void)call(c, T96_NR_CLOSE, (unsigned long)fds[1], 0UL, 0UL, 0UL);
+}
+
+/* recvmsg 写 control 失败（g_to_budget 预算桩）：写头失败与写 payload 失败
+ * 都回滚已分配 pidfd（下一次成功投递拿到最小空号 fd=5）。 */
+static void t96_a6(t_ctx *c)
+{
+    int32 fds[2];
+    int32 pfd;
+    int32 rc;
+
+    /* 写 cmsg 头失败：数据 scatter(1 次)成功后 hdr 第一笔写失败 */
+    t96_scene(c);
+    t96_mkpair(c, fds, (unsigned long)(T96_SOCK_STREAM | T96_SOCK_NONBLOCK),
+               "T96 A6: 写头失败");
+    t96_setopt(c, fds[1], T96_SO_PASSPIDFD, 1, "T96 A6: PASSPIDFD=1");
+    t96_send1(c, fds[0], "W", 0u, 0u);
+    ck_ret(c, 1, "T96 A6: send 1");
+    memset(&g_user[T96_RCTL_OFF], 0xAA, 64u);
+    g_to_budget = 1;
+    t96_recv1(c, fds[1], 1u, (uint32)T96_MSG_PEEK, T96_RCTL_OFF, 256u);
+    g_to_budget = -1;
+    rc = (int32)c->ret;
+    ck(rc == 1, "T96 A6: 写头失败仍返回数据 n=1");
+    ck_u((unsigned long)g_user[T96_RCTL_OFF], 0xAAUL,
+         "T96 A6: 写头失败 control 未被改写");
+    t96_recv1(c, fds[1], 1u, (uint32)T96_MSG_PEEK, T96_RCTL_OFF, 256u);
+    ck_ret(c, 1, "T96 A6: 回滚后 PEEK 成功");
+    pfd = (int32)u_get32(T96_RCTL_OFF + T96_CMSG_DATOFF);
+    ck(pfd == 5, "T96 A6: 写头失败回滚后 pidfd 复用 fd=5");
+    (void)call(c, T96_NR_CLOSE, (unsigned long)pfd, 0UL, 0UL, 0UL);
+    (void)call(c, T96_NR_CLOSE, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+    (void)call(c, T96_NR_CLOSE, (unsigned long)fds[1], 0UL, 0UL, 0UL);
+
+    /* 写 payload 失败：scatter(1)+hdr 三笔(3)成功，第 5 笔 payload 失败 */
+    t96_scene(c);
+    t96_mkpair(c, fds, (unsigned long)(T96_SOCK_STREAM | T96_SOCK_NONBLOCK),
+               "T96 A6: 写 payload 失败");
+    t96_setopt(c, fds[1], T96_SO_PASSPIDFD, 1, "T96 A6: PASSPIDFD=1");
+    t96_send1(c, fds[0], "V", 0u, 0u);
+    ck_ret(c, 1, "T96 A6: send 1");
+    memset(&g_user[T96_RCTL_OFF], 0xAA, 64u);
+    g_to_budget = 4;
+    t96_recv1(c, fds[1], 1u, (uint32)T96_MSG_PEEK, T96_RCTL_OFF, 256u);
+    g_to_budget = -1;
+    rc = (int32)c->ret;
+    ck(rc == 1, "T96 A6: 写 payload 失败仍返回数据 n=1");
+    ck_u((unsigned long)u_get32(T96_RCTL_OFF + T96_CMSG_TYPE_OFF), 4UL,
+         "T96 A6: 写 payload 失败前 cmsg 头已写入 type=4");
+    t96_recv1(c, fds[1], 1u, (uint32)T96_MSG_PEEK, T96_RCTL_OFF, 256u);
+    ck_ret(c, 1, "T96 A6: 回滚后 PEEK 成功");
+    pfd = (int32)u_get32(T96_RCTL_OFF + T96_CMSG_DATOFF);
+    ck(pfd == 5, "T96 A6: 写 payload 失败回滚后 pidfd 复用 fd=5");
+    (void)call(c, T96_NR_CLOSE, (unsigned long)pfd, 0UL, 0UL, 0UL);
+    (void)call(c, T96_NR_CLOSE, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+    (void)call(c, T96_NR_CLOSE, (unsigned long)fds[1], 0UL, 0UL, 0UL);
+}
+
+#endif /* ARKRTOS_USE_LINUX_SOCKET == 1 */
+
+static void t_t96(t_ctx *c)
+{
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    t96_a1(c);
+    t96_a2(c);
+    t96_a3(c);
+    t96_a4(c);
+    t96_a5(c);
+    t96_a6(c);
+#endif
+    t96_b1(c);
+    t96_b2(c);
+    t96_b3(c, (unsigned long)T96_SOCK_DGRAM, "T96 B3 DGRAM");
+    t96_b3(c, (unsigned long)T96_SOCK_SEQPACKET, "T96 B3 SEQPACKET");
+    t96_kb_fail(c);
+    t96_kb_fail_dg(c, (unsigned long)T96_SOCK_DGRAM, "T96 KB DGRAM");
+    t96_kb_fail_dg(c, (unsigned long)T96_SOCK_SEQPACKET, "T96 KB SEQPACKET");
+    t96_blk_peek(c);
+}
+
 /* T86-END */
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
@@ -77348,6 +78705,7 @@ int main(void)
     t_t93(&c);
     t_t94(&c);
     t_t95(&c);
+    t_t96(&c);
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     t87_sock_node(&c);
 #endif

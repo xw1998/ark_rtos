@@ -1077,6 +1077,7 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_SO_PEERGROUPS            (59)
 #define LX_SO_PASSPIDFD             (76)
 #define LX_SO_PEERPIDFD             (77)
+#define LX_SO_PEEK_OFF              (42)
 #define LX_SO_DOMAIN                (39)
 #define LX_MSG_DONTWAIT             (0x40u)
 #endif
@@ -1187,6 +1188,7 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_SO_PEERGROUPS            (59)
 #define LX_SO_PASSPIDFD             (76)
 #define LX_SO_PEERPIDFD             (77)
+#define LX_SO_PEEK_OFF              (42)
 #define LX_SO_DOMAIN                (39)
 #endif
 /* T31：socketpair 控制消息（SCM）与 recvmsg 的 msg_flags。数值与 Linux uapi 一致。
@@ -1198,6 +1200,7 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_MSG_WAITFORONE           (0x10000u)
 #define LX_SCM_RIGHTS               (1)
 #define LX_SCM_CREDENTIALS          (2)
+#define LX_SCM_PIDFD                (4)
 /* Linux 的 SCM_MAX_FD=253，是单条消息最多能带的 fd 数（scm_fp_copy 的硬上限）。 */
 #define LX_SCM_MAX_FD               (253u)
 /* 本层 socketpair 控制消息的排队上限与单条消息最多带的 fd 数。判序照内核，
@@ -1767,6 +1770,7 @@ typedef struct
     uint32 sndtimeo_ms;
     int32  passcred;
     int32  passpidfd;
+    int32  peek_off;
 } lx_sockopt_t;
 
 static void lx_sockopt_init(lx_sockopt_t *o)
@@ -1788,6 +1792,7 @@ static void lx_sockopt_init(lx_sockopt_t *o)
     o->sndtimeo_ms   = 0u;
     o->passcred      = 0;
     o->passpidfd     = 0;
+    o->peek_off      = -1;
 }
 
 /* T38：打开文件描述条目。off/fl/owner 是 Linux struct file 里本层可见的
@@ -7342,6 +7347,7 @@ static int32 lx_sp_scm_record(uint8 sp, uint8 ep, uint32 nbytes,
     else if((wpi >= 0) && (wpi < (int32)LX_PIPE_MAX) &&
             ((s_sp[sp].opt[ep].passcred != 0) ||
              (s_sp[sp].opt[ep ^ 1u].passcred != 0) ||
+             (s_sp[sp].opt[ep ^ 1u].passpidfd != 0) ||
              (s_pipe[wpi].readers == 0u)) && (nbytes > 0u))
     {
         has_cred = 1u;
@@ -7822,6 +7828,7 @@ static int32 lx_sockopt_set(lx_sockopt_t *o, uint32 opt,
     }
     if((opt != (uint32)LX_SO_PASSCRED) &&
        (opt != (uint32)LX_SO_PASSPIDFD) &&
+       (opt != (uint32)LX_SO_PEEK_OFF) &&
        (opt != (uint32)LX_SO_REUSEADDR) &&
        (opt != (uint32)LX_SO_DONTROUTE) &&
        (opt != (uint32)LX_SO_BROADCAST) &&
@@ -7848,6 +7855,9 @@ static int32 lx_sockopt_set(lx_sockopt_t *o, uint32 opt,
         return 0;
     case (uint32)LX_SO_PASSPIDFD:
         o->passpidfd = (v != 0) ? 1 : 0;
+        return 0;
+    case (uint32)LX_SO_PEEK_OFF:
+        o->peek_off = v;
         return 0;
     case (uint32)LX_SO_REUSEADDR:
         o->reuseaddr = (v != 0) ? 1 : 0;
@@ -7993,6 +8003,7 @@ static int32 lx_sockopt_get(const lx_sockopt_t *o, uint32 opt,
 
         if(opt == (uint32)LX_SO_PASSCRED) { v = o->passcred; }
         else if(opt == (uint32)LX_SO_PASSPIDFD) { v = o->passpidfd; }
+        else if(opt == (uint32)LX_SO_PEEK_OFF) { v = o->peek_off; }
         else if(opt == (uint32)LX_SO_REUSEADDR) { v = o->reuseaddr; }
         else if(opt == (uint32)LX_SO_DONTROUTE) { v = o->dontroute; }
         else if(opt == (uint32)LX_SO_BROADCAST) { v = o->broadcast; }
@@ -8294,6 +8305,8 @@ static int32 lx_sp_read_f(void *p_ctx, const lx_fd_t *f,
     int32  rpi;
     uint8  nb;
     uint8  peek = ((flags & (uint32)LX_MSG_PEEK) != 0u) ? 1u : 0u;
+    int32  poff = -1;
+    uint8  sp_peek = 0u;
 
     if((sp >= LX_SP_MAX) || (s_sp[sp].used == 0u)) { lx_pipe_forget(me); return -LX_EBADF; }
     rpi = lx_sp_rch(sp, ep);
@@ -8302,6 +8315,8 @@ static int32 lx_sp_read_f(void *p_ctx, const lx_fd_t *f,
         lx_pipe_forget(me);
         return -LX_EBADF;
     }
+    poff = s_sp[sp].opt[ep].peek_off;
+    sp_peek = ((peek != 0u) && (poff >= 0)) ? 1u : 0u;
     if((s_sp[sp].shut_rd & epbit) != 0u) { lx_pipe_forget(me); return 0; }
     if(want == 0u) { lx_pipe_forget(me); return 0; }
     /* T47：ua==0 不早判——空/EOF/EAGAIN 先回，有数据才由 lx_kb_out 的
@@ -8322,6 +8337,67 @@ static int32 lx_sp_read_f(void *p_ctx, const lx_fd_t *f,
         target = ((uint32)lowat < want) ? (uint32)lowat : want;
         tmo = lx_sp_timeout_ms(s_sp[sp].opt[ep].rcvtimeo_sec,
                                s_sp[sp].opt[ep].rcvtimeo_ms);
+        /* T96：SO_PEEK_OFF >= 0 且 MSG_PEEK 时，从已排队字节偏移 poff 处
+         * 窥视（不消费、不按低水位阻塞），每次成功推进 offset。 */
+        if(sp_peek != 0u)
+        {
+            uint32 cnt = (uint32)s_pipe[rpi].count;
+            uint32 avail = (cnt > (uint32)poff) ? (cnt - (uint32)poff) : 0u;
+            uint32 take = (want < avail) ? want : avail;
+
+            if(take == 0u)
+            {
+                if((s_pipe[rpi].writers == 0u) ||
+                   ((s_sp[sp].shut_wr & peerbit) != 0u))
+                {
+                    lx_pipe_forget(me);
+                    return 0;
+                }
+                if(nb != 0u) { lx_pipe_forget(me); return -LX_EAGAIN; }
+                if(lx_sig_pending_unblocked() != 0u) { lx_pipe_forget(me); return -LX_EINTR; }
+                if(lx_pipe_wait_expired(me, rpi, 0u) != 0u)
+                {
+                    lx_pipe_forget(me);
+                    return -LX_EAGAIN;
+                }
+                return lx_pipe_sleep_to(p_ctx, me, rpi, 0u, 0u, tmo);
+            }
+            {
+                uint8  tmp[LX_IO_CHUNK];
+                uint32 pked = 0u;
+                uint16 tail = (uint16)(((uint32)s_pipe[rpi].tail + (uint32)poff) %
+                                       lx_pipe_cap(rpi));
+
+                while(pked < take)
+                {
+                    uint32 n = take - pked;
+                    uint32 k;
+
+                    if(n > (uint32)LX_IO_CHUNK) { n = (uint32)LX_IO_CHUNK; }
+                    for(k = 0u; k < n; k++)
+                    {
+                        tmp[k] = s_pipe[rpi].buf[tail];
+                        tail = (uint16)(((uint32)tail + 1u) % lx_pipe_cap(rpi));
+                    }
+                    if(lx_kb_out(kbuf, ua, pked, tmp, n) != 0)
+                    {
+                        lx_pipe_forget(me);
+                        if(pked > 0u)
+                        {
+                            s_sp[sp].opt[ep].peek_off = poff + (int32)pked;
+                            lx_pipe_wake(rpi, 1u);
+                            return (int32)pked;
+                        }
+                        return -LX_EFAULT;
+                    }
+                    pked += n;
+                }
+                s_sp[sp].opt[ep].peek_off = poff + (int32)take;
+                lx_pipe_forget(me);
+                lx_pipe_wake(rpi, 1u);
+                return (int32)take;
+            }
+        }
         /* T93：低水位门槛（先等够 target 再消费，不预消费）。 */
         if((uint32)s_pipe[rpi].count < target)
         {
@@ -8398,7 +8474,17 @@ static int32 lx_sp_read_f(void *p_ctx, const lx_fd_t *f,
             if(lx_kb_out(kbuf, ua, done, buf, n) != 0)
             {
                 lx_pipe_forget(me);
-                if(done > 0u) { lx_pipe_wake(rpi, 1u); return (int32)done; }
+                if(done > 0u)
+                {
+                    if((peek == 0u) && (s_sp[sp].opt[ep].peek_off > 0))
+                    {
+                        s_sp[sp].opt[ep].peek_off =
+                            ((uint32)s_sp[sp].opt[ep].peek_off > done) ?
+                            (s_sp[sp].opt[ep].peek_off - (int32)done) : 0;
+                    }
+                    lx_pipe_wake(rpi, 1u);
+                    return (int32)done;
+                }
                 return -LX_EFAULT;
             }
             if(peek != 0u) { done += n; break; }   /* MSG_PEEK：读走但不消费 */
@@ -8406,7 +8492,18 @@ static int32 lx_sp_read_f(void *p_ctx, const lx_fd_t *f,
             s_pipe[rpi].count = (uint16)((uint32)s_pipe[rpi].count - n);
             done += n;
         }
-        if(done > 0u) { lx_pipe_forget(me); lx_pipe_wake(rpi, 1u); return (int32)done; }
+        if(done > 0u)
+        {
+            if((peek == 0u) && (s_sp[sp].opt[ep].peek_off > 0))
+            {
+                s_sp[sp].opt[ep].peek_off =
+                    ((uint32)s_sp[sp].opt[ep].peek_off > done) ?
+                    (s_sp[sp].opt[ep].peek_off - (int32)done) : 0;
+            }
+            lx_pipe_forget(me);
+            lx_pipe_wake(rpi, 1u);
+            return (int32)done;
+        }
         if((s_pipe[rpi].writers == 0u) || ((s_sp[sp].shut_wr & peerbit) != 0u))
         {
             lx_pipe_forget(me);
@@ -8417,6 +8514,103 @@ static int32 lx_sp_read_f(void *p_ctx, const lx_fd_t *f,
         return lx_pipe_sleep(p_ctx, me, rpi, 0u, 0u);
     }
 
+    /* T96：DGRAM/SEQPACKET 的 MSG_PEEK + SO_PEEK_OFF：offset 跨报文累计，
+     * 不跨报文边界，不消费、不出队。 */
+    if(sp_peek != 0u)
+    {
+        if(s_pipe[rpi].dg_n > 0u)
+        {
+            uint8  head = s_pipe[rpi].dg_head;
+            uint32 acc = 0u;
+            uint32 idx;
+            uint8  hit = 0u;
+            uint32 within = 0u;
+            uint32 mlen = 0u;
+
+            for(idx = 0u; idx < (uint32)s_pipe[rpi].dg_n; idx++)
+            {
+                uint8  di = (uint8)(((uint32)head + idx) % (uint32)LX_SP_DG_MAX);
+                uint32 dlen = (uint32)s_pipe[rpi].dg_len[di];
+
+                if((uint32)poff < (acc + dlen))
+                {
+                    hit = 1u;
+                    within = (uint32)poff - acc;
+                    mlen = dlen;
+                    break;
+                }
+                acc += dlen;
+            }
+            if(hit != 0u)
+            {
+                uint32 remain = mlen - within;
+                uint32 take = (want < remain) ? want : remain;
+
+                if(take > 0u)
+                {
+                    uint8  tmp[LX_IO_CHUNK];
+                    uint16 tail = (uint16)(((uint32)s_pipe[rpi].tail + acc + within) %
+                                           lx_pipe_cap(rpi));
+                    uint32 done = 0u;
+
+                    while(done < take)
+                    {
+                        uint32 n = take - done;
+                        uint32 k;
+
+                        if(n > (uint32)LX_IO_CHUNK) { n = (uint32)LX_IO_CHUNK; }
+                        for(k = 0u; k < n; k++)
+                        {
+                            tmp[k] = s_pipe[rpi].buf[tail];
+                            tail = (uint16)(((uint32)tail + 1u) % lx_pipe_cap(rpi));
+                        }
+                        if(lx_kb_out(kbuf, ua, done, tmp, n) != 0)
+                        {
+                            lx_pipe_forget(me);
+                            if(done > 0u)
+                            {
+                                s_sp[sp].opt[ep].peek_off = poff + (int32)done;
+                                return (int32)done;
+                            }
+                            return -LX_EFAULT;
+                        }
+                        done += n;
+                    }
+                    s_sp[sp].opt[ep].peek_off = poff + (int32)take;
+                }
+                lx_pipe_forget(me);
+                if(want < remain)
+                {
+                    return ((flags & (uint32)LX_MSG_TRUNC) != 0u) ?
+                           (int32)remain : (int32)take;
+                }
+                return (int32)remain;
+            }
+            /* poff 落在已排队字节之后：DGRAM 一律 EAGAIN，SEQPACKET 写端
+             * 已关回 EOF，否则按既有非阻塞/信号/超时判序。 */
+            if(s_sp[sp].stype == (uint8)LX_SOCK_DGRAM)
+            {
+                lx_pipe_forget(me);
+                return -LX_EAGAIN;
+            }
+            if((s_pipe[rpi].writers == 0u) ||
+               ((s_sp[sp].shut_wr & peerbit) != 0u))
+            {
+                lx_pipe_forget(me);
+                return 0;
+            }
+            if(nb != 0u) { lx_pipe_forget(me); return -LX_EAGAIN; }
+            if(lx_sig_pending_unblocked() != 0u) { lx_pipe_forget(me); return -LX_EINTR; }
+            if(lx_pipe_wait_expired(me, rpi, 0u) != 0u)
+            {
+                lx_pipe_forget(me);
+                return -LX_EAGAIN;
+            }
+            return lx_pipe_sleep_to(p_ctx, me, rpi, 0u, 0u,
+                                    lx_sp_timeout_ms(s_sp[sp].opt[ep].rcvtimeo_sec,
+                                                     s_sp[sp].opt[ep].rcvtimeo_ms));
+        }
+    }
     /* SOCK_DGRAM / SOCK_SEQPACKET：按报文边界收发。 */
     if(s_pipe[rpi].dg_n > 0u)
     {
@@ -8459,6 +8653,12 @@ static int32 lx_sp_read_f(void *p_ctx, const lx_fd_t *f,
             s_pipe[rpi].count = (uint16)((uint32)s_pipe[rpi].count - mlen);
             s_pipe[rpi].dg_head = (uint8)(((uint32)head + 1u) % (uint32)LX_SP_DG_MAX);
             s_pipe[rpi].dg_n--;
+            if(s_sp[sp].opt[ep].peek_off > 0)
+            {
+                s_sp[sp].opt[ep].peek_off =
+                    ((uint32)s_sp[sp].opt[ep].peek_off > mlen) ?
+                    (s_sp[sp].opt[ep].peek_off - (int32)mlen) : 0;
+            }
             lx_pipe_wake(rpi, 1u);
         }
         lx_pipe_forget(me);
@@ -17034,6 +17234,8 @@ static int32 lx_sp_recvmsg_f(void *p_ctx, const lx_fd_t *f, lx_msg_t *m,
     uint8  peek;
     uint8  whole_msg;
     uint8  recv_pc;
+    uint8  recv_pp;
+    uint32 ctl_used = 0u;
     uint8  ctrunc = 0u;
     uint8  hcred = 0u;
     int32  cpid = 0;
@@ -17057,6 +17259,7 @@ static int32 lx_sp_recvmsg_f(void *p_ctx, const lx_fd_t *f, lx_msg_t *m,
     peek = ((flags & (uint32)LX_MSG_PEEK) != 0u) ? 1u : 0u;
     whole_msg = (s_sp[sp].stype != (uint8)LX_SOCK_STREAM) ? 1u : 0u;
     recv_pc = (s_sp[sp].opt[ep].passcred != 0) ? 1u : 0u;
+    recv_pp = (s_sp[sp].opt[ep].passpidfd != 0) ? 1u : 0u;
 
     if(s_sp[sp].is_unix != 0u) { lx_sp_src_snapshot(sp, ep, src, &srclen); }
     rc = lx_sp_read_f(p_ctx, f, 0ul, want, flags, s_msg_buf, 0);
@@ -17073,19 +17276,21 @@ static int32 lx_sp_recvmsg_f(void *p_ctx, const lx_fd_t *f, lx_msg_t *m,
                                &hcred, &cpid);
             if(over != 0u) { ctrunc = 1u; }
         }
-        else if(recv_pc != 0u)
+        else if((recv_pc != 0u) || (recv_pp != 0u))
         {
             /* PEEK：只读不消费，重复 PEEK 仍能拿到同一份凭证 */
             hcred = lx_scm_peek_cred(rpi, res, whole_msg, &cpid);
         }
     }
 
-    if((res > 0u) && ((recv_pc != 0u) || (nfds > 0u) || (ctrunc != 0u)))
+    if((res > 0u) && ((recv_pc != 0u) || ((recv_pp != 0u) && (hcred != 0u)) ||
+                      (nfds > 0u) || (ctrunc != 0u)))
     {
         if(m->control == 0ul)
         {
             /* control==NULL：该交付的凭证/fd 都丢弃并置 MSG_CTRUNC（镜像 put_cmsg/scm_destroy） */
-            if((recv_pc != 0u) || (nfds > 0u)) { ctrunc = 1u; }
+            if((recv_pc != 0u) || (nfds > 0u) ||
+               ((recv_pp != 0u) && (hcred != 0u))) { ctrunc = 1u; }
             {
                 uint32 j;
 
@@ -17132,12 +17337,95 @@ static int32 lx_sp_recvmsg_f(void *p_ctx, const lx_fd_t *f, lx_msg_t *m,
                 if(inst > 0u)
                 {
                     (void)lx_cmsg_write_rights(m, newfds, inst, ctl_off);
+                    {
+                        uint32 step = (uint32)LX_CMSG_SPACE(inst * 4u);
+
+                        if(step > ctl_rem) { step = ctl_rem; }
+                        ctl_off += step;
+                        ctl_rem -= step;
+                    }
                 }
                 else
                 {
                     ctrunc = 1u;
                 }
             }
+            /* T96：SCM_PIDFD 排在 cred/rights 之后，仅接收端开启 SO_PASSPIDFD
+             * 且本次消息带凭证记录时投递；剩余空间不足 CMSG_LEN(4) 时置
+             * CTRUNC 且不分配 fd（WSL 6.18 实测口径）。 */
+            if((res > 0u) && (recv_pp != 0u) && (hcred != 0u) && (cpid > 0))
+            {
+                if(ctl_rem < (uint32)LX_CMSG_LEN(4))
+                {
+                    ctrunc = 1u;
+                }
+                else
+                {
+                    int32 nfd = lx_pidfd_new_for(cpid,
+                                                 (int32)arkrtos_current_task_id);
+
+                    if(nfd < 0)
+                    {
+                        ctrunc = 1u;
+                    }
+                    else
+                    {
+                        uint8 pb[4];
+                        int32 ridx;
+                        int32 rslot;
+                        int32 werr = 0;
+
+                        if((flags & (uint32)LX_MSG_CMSG_CLOEXEC) != 0u)
+                        {
+                            ridx = lx_fd_find(nfd);
+                            if(ridx >= 0) { s_fd[ridx].cloexec = 1u; }
+                        }
+                        pb[0] = (uint8)((uint32)nfd & 0xFFu);
+                        pb[1] = (uint8)(((uint32)nfd >> 8) & 0xFFu);
+                        pb[2] = (uint8)(((uint32)nfd >> 16) & 0xFFu);
+                        pb[3] = (uint8)(((uint32)nfd >> 24) & 0xFFu);
+                        if(lx_cmsg_hdr_out(m->control + (unsigned long)ctl_off,
+                                           (unsigned long)LX_CMSG_LEN(4),
+                                           (uint32)LX_SOL_SOCKET,
+                                           (uint32)LX_SCM_PIDFD) != 0)
+                        {
+                            werr = 1;
+                        }
+                        if((werr == 0) &&
+                           (arkrtos_copy_to_user(
+                               (void *)(m->control + (unsigned long)ctl_off +
+                                        (unsigned long)LX_CMSG_DATOFF),
+                               pb, 4u) != 0))
+                        {
+                            werr = 1;
+                        }
+                        if(werr != 0)
+                        {
+                            ridx = lx_fd_find(nfd);
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+                            rslot = lx_proc_find((int32)arkrtos_current_task_id);
+#else
+                            rslot = (int32)lx_proc_cur();
+#endif
+                            if((ridx >= 0) && (rslot >= 0))
+                            {
+                                (void)lx_fd_release((uint32)rslot,
+                                                    (uint32)ridx);
+                            }
+                            ctrunc = 1u;
+                        }
+                        else
+                        {
+                            uint32 step = (uint32)LX_CMSG_SPACE(4);
+
+                            if(step > ctl_rem) { step = ctl_rem; }
+                            ctl_off += step;
+                            ctl_rem -= step;
+                        }
+                    }
+                }
+            }
+            ctl_used = ctl_off;
         }
     }
 
@@ -17162,6 +17450,22 @@ static int32 lx_sp_recvmsg_f(void *p_ctx, const lx_fd_t *f, lx_msg_t *m,
 
         (void)arkrtos_copy_to_user((void *)(umsg + (unsigned long)LX_MSG_OFF_FLAGS), &fl, 4u);
     }
+    /* T96：msg_controllen 写回本次实际消耗的控制缓冲字节数（无 cmsg 为 0）。 */
+#if (LX_ABI_ILP32 == 1)
+    {
+        uint32 cl32 = ctl_used;
+
+        (void)arkrtos_copy_to_user((void *)(umsg + (unsigned long)LX_MSG_OFF_CONTROLLEN),
+                                   &cl32, 4u);
+    }
+#else
+    {
+        unsigned long long cl64 = (unsigned long long)ctl_used;
+
+        (void)arkrtos_copy_to_user((void *)(umsg + (unsigned long)LX_MSG_OFF_CONTROLLEN),
+                                   &cl64, 8u);
+    }
+#endif
     return (int32)res;
 }
 
