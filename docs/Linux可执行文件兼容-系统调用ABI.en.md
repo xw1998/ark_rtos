@@ -693,7 +693,7 @@ out of its next syscall. Self-delivery still goes through the same path.
   syscall interrupted by a user handler with `SA_RESTART` is transparently replayed
   when the port supports `arkrtos_port_svc_restart` and the call is not at a ptrace
   stop; 27 sleep/wait syscalls are blacklisted and never restart, and without port
-  restart support the call stays `-EINTR` (T90 section 1.2). **The alternate signal stack `sigaltstack`(132 / ARM 186) and
+  restart support the call stays `-EINTR` (T90 section 1.2). **Since T91 `syslog(READ)` on an empty ring also blocks/replays**: when the port supports `arkrtos_port_svc_restart` an empty ring replays instead of returning 0, and an unblocked pending signal yields `-EINTR` first (`len==0`/`READ_ALL`/`READ_CLEAR` do not block; T91 section 1.2). **The alternate signal stack `sigaltstack`(132 / ARM 186) and
   `SA_ONSTACK` are supported** (2026-12-11, T3): once a stack is armed, a frame
   for an `SA_ONSTACK` handler really lands on `ss_sp..ss_sp+ss_size`, and
   `uc_stack` reports that range (with `SS_ONSTACK` while the handler runs);
@@ -2432,7 +2432,7 @@ number look better.
 
 **Boundaries.** (1) No deadlock detection: a cyclic `F_SETLKW` wait sleeps until some lock
 is released or a signal arrives, `EDEADLK` is never returned; (2) no OFD locks
-(`F_OFD_SETLK`) and no leases (`F_SETLEASE`); (3) one table of 8 slots (`-ENOLCK`), not one
+(`F_OFD_SETLK`); leases `F_SETLEASE`/`F_GETLEASE` have been a limited real implementation since T41 (routes section 3.2; since T91 `unlink`/`rename` also trigger break); (3) one table of 8 slots (`-ENOLCK`), not one
 per inode; (4) no `/proc/locks`; (5) only the 64-bit `struct flock` (LA64 is the only Linux
 ABI carrier here; the 32-bit 16-byte layout has no carrier); (6) single core: two processes
 sleeping on the same lock at once is unverified (wake is broadcast and the decision is made
@@ -3209,7 +3209,7 @@ This is the minimal syscall set that lets a static program run, not a Linux
 compatibility layer: no Linux `/proc` (ptrace has been a FORK-tier control-plane
 limited real implementation since T77, and **since T90 it also has a 7-item subset**:
 `GETSIGMASK`/`SETSIGMASK`/`GETSIGINFO`/`SETSIGINFO`/`GETEVENTMSG`/`SECCOMP_GET_FILTER`/
-`SECCOMP_GET_METADATA`; the other 17 stay `-EOPNOTSUPP`). Pipes are **blocking by default**
+`SECCOMP_GET_METADATA`; the other 17 stay `-EOPNOTSUPP`). **Since T91 five more**: `PEEKTEXT`/`PEEKDATA`/`POKETEXT`/`POKEDATA` (whole-word moves in this layer's user window, bad address `-EIO`) and `PEEKSIGINFO` (`SHARED` queue only, 128 B `siginfo`, no write-back of `nr`); the remaining 12 stay `-EOPNOTSUPP`. Pipes are **blocking by default**
 (section 6 / 8.15, with an `O_NONBLOCK` mode), and cross-task blocking reads and
 writes are measured in the fork tier. The real-time behaviour is unchanged — every
 Linux-ABI path completes synchronously inside the SVC with no extra thread and no

@@ -23,7 +23,7 @@ watch 排队事件；`read` 按 Linux `struct inotify_event` 布局（16B 头 + 
 | 事件源：路径事件钩子 | 所有文件系统变更入口都不发事件 | **改（受限真实现）** | 在 `arkrtos_linux_abi.c` 内所有 VFS/文件读写入口的**成功返回点**挂钩：`openat/openat2`（`IN_OPEN`）、`read/readv`/`pread64/preadv/preadv2`（`IN_ACCESS`）、`close`（`IN_CLOSE_WRITE`/`IN_CLOSE_NOWRITE`）、`unlinkat`/`unlink`/`rmdir`（父目录 `IN_DELETE`[+`IN_ISDIR`]、自身 `IN_DELETE_SELF`、随后 `IN_IGNORED` 并撤销 watch）、`mkdirat`/`mkdir`（父目录 `IN_CREATE\|IN_ISDIR`）、`renameat`/`renameat2`/`rename`（双父目录 `IN_MOVED_FROM`/`IN_MOVED_TO` 同 cookie + 自身 `IN_MOVE_SELF` 且 watch 路径跟随）、`truncate`/`ftruncate`（`IN_MODIFY\|IN_ATTRIB`）、`chmod`/`chown` 各族（`IN_ATTRIB`）、`utimensat`（`IN_ATTRIB`，`UTIME_OMIT` 不发）、`filemap_sync` 写回成功（`IN_MODIFY`）。失败路径（`rc<0`）一个事件都不发 |
 | `add_watch` 的 flag 判序 | `mask & LX_IN_ALL_EVENTS == 0 → mask = LX_IN_ALL_EVENTS`，其余位被静默吞掉；同路径复用直接覆盖 mask | **改（受限真实现）** | `fs/notify/inotify/inotify_user.c` `inotify_add_watch()`：`mask & ~ALL_INOTIFY_BITS → -EINVAL`；`IN_MASK_CREATE \| IN_MASK_ADD → -EINVAL`；`IN_ONLYDIR` 且非目录 → `-ENOTDIR`；已有 watch 且 `IN_MASK_CREATE` → `-EEXIST`；已有 watch 且 `IN_MASK_ADD` → 旧 mask 或上新事件位；否则替换；存 mask 时去掉 `IN_MASK_ADD`/`IN_MASK_CREATE` 控制位，`IN_ONESHOT` 记进 watch（首条事件投递后撤销并发 `IN_IGNORED`） |
 | 就绪语义 | `lx_sel_rd_ready` 对 `LX_FD_INOTIFY` 恒 0 | **改（随批接通）** | `epoll`/`poll`/`select` 的读就绪＝该 inotify 对象 `ev_cnt > 0`（水平触发，同 T3 其它对象）；写就绪仍 0 |
-| 显式 `rm_watch` 的 `IN_IGNORED` | 旧断言：`rm_watch` 后 `read` 期待 `-EAGAIN` | **不做（保旧断言）** | 内核 `rm_watch` 会经 `fsnotify_destroy_mark` 排一条 `IN_IGNORED`；但 T3 已冻结的宿主断言在 `rm_watch` 后要求 `-EAGAIN`，本批不改旧判据、不破旧测试；`IN_IGNORED` 只在 oneshot 自动撤销、unlink/rmdir 删除自身监视时发。写入边界 |
+| 显式 `rm_watch` 的 `IN_IGNORED` | 旧断言：`rm_watch` 后 `read` 期待 `-EAGAIN` | **不做（保旧断言）** | 内核 `rm_watch` 会经 `fsnotify_destroy_mark` 排一条 `IN_IGNORED`；但 T3 已冻结的宿主断言在 `rm_watch` 后要求 `-EAGAIN`，本批不改旧判据、不破旧测试；`IN_IGNORED` 只在 oneshot 自动撤销、unlink/rmdir 删除自身监视时发。**T91 订正**：改为显式 `rm_watch` 成功时也补排一条 `IN_IGNORED`（`wd` 为被撤 watch、`cookie=0`、`name=0`，失败不排），T3 旧断言已同步订正为读到 `IN_IGNORED` 后再读 `-EAGAIN`（见 [T91 判据](Linux二进制100%兼容-T91-§3.2剩余语义欠账收口IV-选型与判据.md) §1.2）。写入边界 |
 | `open(O_CREAT)` 建文件 | 本层 open 不支持 `O_CREAT` 建文件（非文件写 `-EROFS`） | **不做（不可达）** | 没有建文件入口就不会有「open 创建」触发的 `IN_CREATE`；`IN_CREATE` 只来自 `mkdir`（带 `IN_ISDIR`）。写入边界 |
 | 文件写路径 `write` | 普通文件写一律 `-EROFS`；FILEMAP 档只走映射写回 | **不做（不可达）** | 文件内容变更只有 `msync` 写回与 `truncate` 两条路，`IN_MODIFY` 即来自这两处（写回、改长度）；没有普通 `write` 成功路径可挂。写入边界 |
 | 递归/子树监视与 fanotify | 无；fanotify 两号 T31 已按判序 `-EPERM`/`-EINVAL` | **不做** | inotify 本来不递归（父目录 watch 也只收直接子项事件）；fanotify 需要常驻文件系统通知源，留后 |
@@ -35,7 +35,7 @@ watch 排队事件；`read` 按 Linux `struct inotify_event` 布局（16B 头 + 
 1. **事件只在 Linux-ABI 层自身入口成功返回后发出**：只覆盖 §1.1 列出的入口；不是 VFS 内核级订阅，内核其它子系统（任务/端口内部直接调 VFS 的路径）不经这层钩子。
 2. **无 `open(O_CREAT)` 建文件**：本层 open 不创建文件，故没有 open 路径的 `IN_CREATE`；`IN_CREATE` 只由 `mkdirat`/`mkdir` 发出并带 `IN_ISDIR`；没有 `IN_CLOSE_WRITE` 来自「新建并写入」组合，只来自以 `O_RDWR` 打开（FILEMAP 档 `wr=1`）的 fd 关闭。
 3. **文件写只有两条路**：普通文件 `write` 恒 `-EROFS`；内容修改来自 FILEMAP 写回（`msync` → `filemap_sync` 成功写整文件时发 `IN_MODIFY`）与 `truncate`/`ftruncate`（发 `IN_MODIFY\|IN_ATTRIB`）。写回时 `n==0`（整段在 EOF 之后）不发事件。
-4. **显式 `rm_watch` 不排队 `IN_IGNORED`**（保 T3 旧断言）；`IN_IGNORED` 只在 ① `IN_ONESHOT` 的 watch 命中第一条事件后自动撤销时、② `unlink`/`rmdir` 删掉被监视对象自身时发出（先 `IN_DELETE_SELF` 再 `IN_IGNORED`）。
+4. **显式 `rm_watch` 不排队 `IN_IGNORED`**（保 T3 旧断言）；`IN_IGNORED` 只在 ① `IN_ONESHOT` 的 watch 命中第一条事件后自动撤销时、② `unlink`/`rmdir` 删掉被监视对象自身时发出（先 `IN_DELETE_SELF` 再 `IN_IGNORED`）。 **T91 订正**：显式 `rm_watch` 成功时也在清槽前补排一条 `IN_IGNORED`（`wd` 为被撤 watch、`cookie=0`、`name=0`；坏 fd/非 inotify/wd 越界/已删不排），T3 旧断言已同步订正（见 T91 判据文档 §1.2）。
 5. **队列容量 8 条、名字 ≤31 字节**：`LX_INO_NAME_MAX=32`（含结尾 NUL，记录 `len` 为按 4 字节对齐后的长度，0 表示无名字）；`LX_INO_EVQ_MAX=8`。每条 watch 事件与跨 inotify 实例广播：同一个路径被多个 inotify 实例的 watch 命中时各自排队（当前 `LX_INO_MAX=1`）。
 6. **队列满语义**：满时丢弃**新事件**；若队尾尚非 `IN_Q_OVERFLOW`，把队尾改写为 `{wd=-1, mask=IN_Q_OVERFLOW, cookie=0, len=0}` 并置 `overflow` 标记；标记为 1 期间后续事件一律丢弃；读到（取出）`IN_Q_OVERFLOW` 记录时清标记。不伪造被丢事件的内容。
 7. **`read` 缓冲语义**：`want<16` 仍 `-EINVAL`（既有）；`ua==0` `-EFAULT`（既有）；**首条记录**装不下（头 16B + 名字）→ `-EINVAL` 且不消费；后续记录装不下即停并返回已拷贝字节数；`copy_to_user` 失败时，首条 → `-EFAULT` 不消费，后续 → 停止并返回已拷贝字节数（已消费记录不退回）。队列空保持既有：非阻塞 `-EAGAIN`、阻塞时间片重放/`-EINTR`。
@@ -66,7 +66,7 @@ watch 排队事件；`read` 按 Linux `struct inotify_event` 布局（16B 头 + 
   - `lx_chmod_apply` ~14155 / `lx_chown_apply` ~14229（成功后 `IN_ATTRIB`）。
   - `lx_utimensat` ~17242（两处 utimes 成功后 `IN_ATTRIB`，UTIME_OMIT 不发）。
   - `lx_filemap_sync` ~17452（`arkrtos_vfs_write_file` 成功后且 `n!=0` 发 `IN_MODIFY`）。
-  - `lx_inotify_init1` ~22016（清零队列/overflow）、`lx_inotify_add_watch` ~22049（flag 判序）、`lx_ino_hook_*` 实现 ~22125 附近、`lx_inotify_rm_watch` ~22125（保持不排 `IN_IGNORED`）。
+  - `lx_inotify_init1` ~22016（清零队列/overflow）、`lx_inotify_add_watch` ~22049（flag 判序）、`lx_ino_hook_*` 实现 ~22125 附近、`lx_inotify_rm_watch` ~22125（原「保持不排 `IN_IGNORED`」，**T91 订正**：校验通过后、清槽前 `lx_ino_ev_push(oi, wd, LX_IN_IGNORED, 0u, 0)` 补排一条 `IN_IGNORED`）。
   - `lx_sel_rd_ready` ~21042（`LX_FD_INOTIFY` → `ev_cnt>0`）。
   - `arkrtos_linux_abi_reset` ~35200+（确保清 `s_ino` 队列；随对象池清理）。
 - `kernelsrc/tests/test_linux_abi_host.c`（CRLF-pure）：`t_t36()` 放在 `#endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */` 之前、main 中 `t_t35(&c);` 后接 `t_t36(&c);`；常量/偏移沿用既有 `T_NR_*` 与 `T_*` 辅助；VFS mock 现有变量（`g_stat_rc`/`g_stat_mode`/`g_vfs_rc`/`g_file`/`g_file_len`）即可驱动。
@@ -100,7 +100,7 @@ watch 排队事件；`read` 按 Linux `struct inotify_event` 布局（16B 头 + 
 14. **非目标路径不发事件**：watch `/a`，对 `/b` 做 open/mkdir/unlink/truncate/chmod 均不产生队列事件（`read` `-EAGAIN`）；watch 父目录 `/d`，对 `/d2/x` 的操作不命中 `/d`。
 15. **epoll/poll/select 就绪**：`epoll_create1` + `epoll_ctl(ADD)` 加 inotify fd，`eventfd` 或生产事件前 `epoll_wait(timeout=0)` 无就绪；产生一条事件后 `epoll_wait(0)` 报该 fd 就绪（`EPOLLIN`）；读空后 `epoll_wait(0)` 不再就绪；`poll`/`select` 同口径（用已有 poll/pselect 引用即可）。
 16. **重置与对象回收**：`inotify_init1` 初始无事件（新 fd `read` `-EAGAIN`）；关闭最后一个引用（`close`/`dup` 后）再新建 inotify 得到干净队列（无上一实例残余事件）；`arkrtos_linux_abi_reset()` 后无残留。
-17. **旧断言不回归**：T3 既有 inotify 用例（`add_watch` 无事件位默认 `ALL_EVENTS`、同路径复用 wd、`rm_watch` 后 `read` `-EAGAIN`、坏 wd `-EINVAL`、非 inotify `-EINVAL`、坏 fd `-EBADF` 等）原样通过。
+17. **旧断言不回归**：T3 既有 inotify 用例（`add_watch` 无事件位默认 `ALL_EVENTS`、同路径复用 wd、坏 wd `-EINVAL`、非 inotify `-EINVAL`、坏 fd `-EBADF` 等）原样通过。**T91 订正**：原「`rm_watch` 后 `read` `-EAGAIN`」一条按内核语义改为 `rm_watch` 回 0 → `read(16)` 回 16 且 `wd` 命中、`mask=IN_IGNORED`、`cookie=0`、`len=0` → 再读 `-EAGAIN`（见 T91 判据文档 §2.6）。
 18. **覆盖率**：`coverage_gate.py` 的 `arkrtos_linux_abi` 并集 **≥ 97.60（基线只许上提，禁止 `--update`）**（本轮先按用户指示不每层跑全量门禁，最终统一跑并回填读数）。
 19. **子门禁（每批快速验证）**：`linux_abi_gate` 14 passed；`warn_gate` 零告警；四档宿主构建/用例全绿；全量 `ci_gate --jobs 1` 在长期目标收尾时统一跑并如实记录（`api-doc` 用户 WIP 留红）。
 
@@ -119,5 +119,5 @@ watch 排队事件；`read` 按 Linux `struct inotify_event` 布局（16B 头 + 
 11. `rename` 后 watch 还指老路径，或两条事件 cookie 不一致/为 0：判据 8 红。
 12. `mkdirk` 事件不带 `IN_ISDIR` 或名字区没有按 4 字节对齐/NUL 结尾：判据 6 红。
 13. `sel_rd_ready` 不随队列变化（写死 0 或恒 1）：判据 15 红。
-14. 显式 `rm_watch` 后补了 `IN_IGNORED` 把旧断言（`-EAGAIN`）弄红：判据 17 红。
+14. 显式 `rm_watch` 后补了 `IN_IGNORED` 把旧断言（`-EAGAIN`）弄红：判据 17 红。（**T91 订正**：旧判据已按内核语义订正为期待 `IN_IGNORED`；反假绿改为「`rm_watch` 成功却不排 `IN_IGNORED`、或 `wd/mask/cookie/len` 不对、或失败路径也排事件」判红。）
 15. 对象回收不清队列，新 inotify 读到上一实例的事件：判据 16 红。

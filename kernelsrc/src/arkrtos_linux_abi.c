@@ -2839,12 +2839,13 @@ static lx_memfd_t s_memfd[LX_MEMFD_MAX];
 /* T28：perf_event 对象。软件事件：value 由单调时钟真实兑现（ns）；disabled 期间
  * 冻结、enabled 期间随墙钟增长；anchor_ns 是本段起点，accum_ns 是历次 enabled 段
  * 的累计。read_format 只支持 TOTAL_TIME_ENABLED/RUNNING 两位。 */
+#define LX_PERF_NO_LEADER        (0xFFu)
 typedef struct
 {
     uint8  used;
     uint8  refs;
     uint8  disabled;
-    uint8  pad;
+    uint8  leader;      /* 所属事件组 leader 槽号；自身为 leader 或独立事件时 NO_LEADER */
     uint32 type;
     uint32 config;
     uint32 id;
@@ -3767,7 +3768,18 @@ static void lx_obj_dec(uint8 kind, uint8 idx)
             s_perf[idx].refs--;
             if(s_perf[idx].refs == 0u)
             {
+                uint32 pj;
+
                 s_perf[idx].used = 0u;
+                /* 槽位被释放：指向它的成员清掉 leader 关系，避免槽复用后串组 */
+                for(pj = 0u; pj < (uint32)LX_PERF_MAX; pj++)
+                {
+                    if((s_perf[pj].used != 0u) &&
+                       (s_perf[pj].leader == (uint8)idx))
+                    {
+                        s_perf[pj].leader = (uint8)LX_PERF_NO_LEADER;
+                    }
+                }
             }
         }
         return;
@@ -14843,7 +14855,7 @@ static int32 lx_dup2(void *p_ctx)
 #define LX_PERF_FMT_ID                 (4ull)
 #define LX_PERF_FMT_GROUP              (8ull)
 #define LX_PERF_FMT_LOST               (16ull)
-#define LX_PERF_FMT_SUPPORTED        (LX_PERF_FMT_TOTAL_TIME_ENABLED | LX_PERF_FMT_TOTAL_TIME_RUNNING)
+#define LX_PERF_FMT_SUPPORTED        (LX_PERF_FMT_TOTAL_TIME_ENABLED | LX_PERF_FMT_TOTAL_TIME_RUNNING | LX_PERF_FMT_GROUP)
 
 #define LX_PERF_FLAG_FD_CLOEXEC      (8u)    /* PERF_FLAG_FD_CLOEXEC */
 #define LX_PERF_FLAG_MASK            (8u)
@@ -18233,6 +18245,9 @@ static int32 lx_unlinkat_core(int32 dirfd, char *path, uint32 flags)
     {
         return rc;
     }
+    /* T91：unlink/rmdir 是写路径，先打破该路径上的文件租约（同 open 口径），
+     * 再落 VFS。 */
+    lx_lease_break_path(path, 1u);
     if((flags & (uint32)LX_AT_REMOVEDIR) != 0u)
     {
         rc = arkrtos_vfs_app_rmdir(path);
@@ -18339,6 +18354,9 @@ static int32 lx_renameat_core(int32 oldfd, char *opath, int32 newfd,
     {
         return rc;
     }
+    /* T91：rename 对 old/new 两路径都先打破租约。 */
+    lx_lease_break_path(opath, 1u);
+    lx_lease_break_path(npath, 1u);
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     {
         uint32 rsize = 0u;
@@ -18405,6 +18423,7 @@ static int32 lx_arm_unlink(void *p_ctx)
     {
         return -LX_ENOENT;
     }
+    lx_lease_break_path(path, 1u);
     rc = arkrtos_vfs_app_unlink(path);
     if(rc < 0)
     {
@@ -18457,6 +18476,7 @@ static int32 lx_arm_rmdir(void *p_ctx)
     {
         return -LX_ENOENT;
     }
+    lx_lease_break_path(path, 1u);
     rc = arkrtos_vfs_app_rmdir(path);
     if(rc < 0)
     {
@@ -18491,6 +18511,8 @@ static int32 lx_arm_rename(void *p_ctx)
     {
         return -LX_ENOENT;
     }
+    lx_lease_break_path(opath, 1u);
+    lx_lease_break_path(npath, 1u);
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     {
         uint32 rsize = 0u;
@@ -24610,6 +24632,7 @@ static int32 lx_ptrace(void *p_ctx)
     uint8         info[LX_SIGINFO_BYTES];
     int32         tslot;
     uint32        bi;
+    uint32        sz;
 
     if((me <= 0) || (me > (int32)ARKRTOS_TASK_MAX_NUM))
     {
@@ -24803,9 +24826,163 @@ static int32 lx_ptrace(void *p_ctx)
         return 0;
     case LX_PTRACE_PEEKTEXT:
     case LX_PTRACE_PEEKDATA:
-    case LX_PTRACE_PEEKUSER:
+        if((p == 0) || (p->tracer != me))
+        {
+            return -LX_ESRCH;
+        }
+        {
+            uint32        pi;
+            uint32        lim;
+            unsigned long word = 0ul;
+
+            /* T91：按本层用户窗口读一个机器字。真机坏地址返回 -1/EIO。 */
+            sz = (LX_ABI_ILP32 == 1) ? 4u : 8u;
+            if(arkrtos_copy_from_user(mbuf, (const void *)addr, sz) != 0)
+            {
+                return -LX_EIO;
+            }
+            lim = (sz < (uint32)sizeof(unsigned long)) ?
+                  sz : (uint32)sizeof(unsigned long);
+            for(pi = 0u; pi < lim; pi++)
+            {
+                word |= ((unsigned long)mbuf[pi]) << (8u * pi);
+            }
+            lx_ret_ptr(p_ctx, word);
+            return LX_RET_PTR_DONE;
+        }
     case LX_PTRACE_POKETEXT:
     case LX_PTRACE_POKEDATA:
+        if((p == 0) || (p->tracer != me))
+        {
+            return -LX_ESRCH;
+        }
+        {
+            uint32 pi;
+            uint32 lim;
+
+            sz = (LX_ABI_ILP32 == 1) ? 4u : 8u;
+            for(pi = 0u; pi < sz; pi++)
+            {
+                mbuf[pi] = 0u;
+            }
+            lim = (sz < (uint32)sizeof(unsigned long)) ?
+                  sz : (uint32)sizeof(unsigned long);
+            for(pi = 0u; pi < lim; pi++)
+            {
+                mbuf[pi] = (uint8)((data >> (8u * pi)) & 0xFFul);
+            }
+            if(arkrtos_copy_to_user((void *)addr, mbuf, sz) != 0)
+            {
+                return -LX_EIO;
+            }
+            return 0;
+        }
+    case LX_PTRACE_PEEKSIGINFO:
+        if((p == 0) || (p->tracer != me))
+        {
+            return -LX_ESRCH;
+        }
+        if(addr == 0ul)
+        {
+            return -LX_EFAULT;
+        }
+        /* 16B 参数结构：{u64 off; u32 flags; s32 nr;}（WSL 6.18 实测）。 */
+        if(arkrtos_copy_from_user(info, (const void *)addr, 16u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        {
+            lx_u64 off = (lx_u64)info[0] |
+                         ((lx_u64)info[1] << 8) |
+                         ((lx_u64)info[2] << 16) |
+                         ((lx_u64)info[3] << 24) |
+                         ((lx_u64)info[4] << 32) |
+                         ((lx_u64)info[5] << 40) |
+                         ((lx_u64)info[6] << 48) |
+                         ((lx_u64)info[7] << 56);
+            uint32 flags = (uint32)info[8] | ((uint32)info[9] << 8) |
+                           ((uint32)info[10] << 16) | ((uint32)info[11] << 24);
+            int32  nr = (int32)((uint32)info[12] | ((uint32)info[13] << 8) |
+                                ((uint32)info[14] << 16) |
+                                ((uint32)info[15] << 24));
+            int32  n = 0;
+            uint32 sig;
+            lx_u64 seen = 0ull;
+
+            if((flags & ~1u) != 0u)
+            {
+                return -LX_EINVAL;
+            }
+            if(nr < 0)
+            {
+                return -LX_EINVAL;
+            }
+            if(nr == 0)
+            {
+                return 0;
+            }
+            if(data == 0ul)
+            {
+                return -LX_EFAULT;
+            }
+            if(flags == 0u)
+            {
+                return 0;           /* 私有队列本层恒空 */
+            }
+            tslot = lx_proc_find(pid);
+            if(tslot < 0)
+            {
+                return -LX_ESRCH;
+            }
+            for(sig = 1u; (sig < (uint32)LX_NSIG) && (n < nr); sig++)
+            {
+                if((s_proc[tslot].sig_pending & lx_sig_bit(sig)) == 0u)
+                {
+                    continue;
+                }
+                seen++;
+                if(seen <= off)
+                {
+                    continue;
+                }
+                for(bi = 0u; bi < LX_SIGINFO_BYTES; bi++)
+                {
+                    info[bi] = 0u;
+                }
+                lx_sig_wr32(info, LX_SI_OFF_SIGNO, sig);
+                lx_sig_wr32(info, LX_SI_OFF_ERRNO, 0u);
+                {
+                    const lx_sigdetail_t *d = &s_proc[tslot].si[sig];
+
+                    lx_sig_wr32(info, LX_SI_OFF_CODE, (uint32)(int32)d->code);
+                    if((int32)d->code == LX_SI_POLL_IN)
+                    {
+#if (LX_ABI_ILP32 == 1)
+                        lx_sig_wr32(info, LX_SI_OFF_BAND,
+                                    (uint32)LX_SI_BAND_IN);
+#else
+                        lx_sig_wr64(info, LX_SI_OFF_BAND, LX_SI_BAND_IN);
+#endif
+                        lx_sig_wr32(info, LX_SI_OFF_FD, (uint32)d->fd);
+                    }
+                    else
+                    {
+                        lx_sig_wr32(info, LX_SI_OFF_PID, (uint32)d->pid);
+                        lx_sig_wr32(info, LX_SI_OFF_UID, 0u);
+                    }
+                }
+                if(arkrtos_copy_to_user(
+                       (void *)(data + (unsigned long)n *
+                                (unsigned long)LX_SIGINFO_BYTES),
+                       info, LX_SIGINFO_BYTES) != 0)
+                {
+                    return -LX_EFAULT;
+                }
+                n++;
+            }
+            return n;               /* 不写回 a.nr（Linux 同） */
+        }
+    case LX_PTRACE_PEEKUSER:
     case LX_PTRACE_POKEUSER:
     case LX_PTRACE_SINGLESTEP:
     case LX_PTRACE_GETREGS:
@@ -24817,7 +24994,6 @@ static int32 lx_ptrace(void *p_ctx)
     case LX_PTRACE_GETREGSET:
     case LX_PTRACE_SETREGSET:
     case LX_PTRACE_LISTEN:
-    case LX_PTRACE_PEEKSIGINFO:
         if((p == 0) || (p->tracer != me))
         {
             return -LX_ESRCH;
@@ -28788,6 +28964,9 @@ static int32 lx_inotify_init1(void *p_ctx)
     return fd;
 }
 
+static void lx_ino_ev_push(int32 oi, int32 wd, uint32 mask, uint32 cookie,
+                           const char *name);
+
 static int32 lx_inotify_add_watch(void *p_ctx)
 {
     int32  fd   = (int32)ARKRTOS_SVC_ARG(p_ctx, 0u);
@@ -28925,6 +29104,8 @@ static int32 lx_inotify_rm_watch(void *p_ctx)
     {
         return -LX_EINVAL;
     }
+    /* T91：显式 rm_watch 与 oneshot 自动撤销同口径：清槽前补一条 IN_IGNORED。 */
+    lx_ino_ev_push(oi, wd, (uint32)LX_IN_IGNORED, 0u, 0);
     s_ino[oi].w[wd - 1].used = 0u;
     s_ino[oi].w[wd - 1].mask = 0u;
     s_ino[oi].w[wd - 1].isdir = 0u;
@@ -30526,6 +30707,8 @@ static int32 lx_perf_event_open(void *p_ctx)
     int32  selfpid;
     int32  oi;
     int32  fd;
+    int32  gidx;
+    uint8  leader = (uint8)LX_PERF_NO_LEADER;
     uint32 k;
     const uint8 *pb;
 
@@ -30624,10 +30807,27 @@ static int32 lx_perf_event_open(void *p_ctx)
         return -LX_EOPNOTSUPP;
     }
 
-    /* C6：不做事件组。 */
+    /* C6：事件组（group_fd 指向已开 leader）。指向非 perf/已关 fd -> -EBADF，
+     * 指向成员（本身已有 leader）-> -EINVAL，与 WSL 6.18 实测一致。 */
     if(group != -1)
     {
-        return -LX_EOPNOTSUPP;
+        uint8 goi;
+
+        gidx = lx_fd_find(group);
+        if((gidx < 0) || (s_fd[gidx].kind != (uint8)LX_FD_PERF))
+        {
+            return -LX_EBADF;
+        }
+        goi = s_fd[gidx].pipe;
+        if((goi >= (uint8)LX_PERF_MAX) || (s_perf[goi].used == 0u))
+        {
+            return -LX_EBADF;
+        }
+        if(s_perf[goi].leader != (uint8)LX_PERF_NO_LEADER)
+        {
+            return -LX_EINVAL;
+        }
+        leader = goi;
     }
 
     /* C7：read_format 只支持 TOTAL_TIME_ENABLED/RUNNING 两位。 */
@@ -30671,6 +30871,7 @@ static int32 lx_perf_event_open(void *p_ctx)
     s_perf[oi].accum_ns      = 0ull;
     s_perf[oi].anchor_ns     = lx_perf_now_ns();
     s_perf[oi].period        = 0ull;
+    s_perf[oi].leader        = leader;
     s_perf[oi].seq           = s_perf_seq++;
     s_perf[oi].id            = ((uint32)(oi + 1) << 16) | (uint32)(s_perf[oi].seq & 0xFFFFu);
     fd = lx_fd_install((uint8)LX_FD_PERF, (uint8)oi,
@@ -30685,11 +30886,32 @@ static int32 lx_perf_event_open(void *p_ctx)
     return fd;
 }
 
+static lx_u64 lx_perf_read_one(uint8 oi)
+{
+    /* PERF_COUNT_SW_DUMMY 在 Linux 里就是「永远 0」（它是给事件组当锚点用的
+     * 占位事件）；所以这里不是我算不出来就给 0，而是按定义恒 0。 */
+    if(s_perf[oi].config == (uint32)LX_PERF_SW_DUMMY)
+    {
+        return 0ull;
+    }
+    return lx_perf_value_ns(&s_perf[oi]);
+}
+
+static void lx_perf_wr64(uint8 *out, uint32 n, lx_u64 v)
+{
+    uint32 k;
+
+    for(k = 0u; k < 8u; k++)
+    {
+        out[n + k] = (uint8)((v >> (8u * k)) & 0xFFull);
+    }
+}
+
 static int32 lx_perf_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
 {
     uint8   oi = s_fd[idx].pipe;
     lx_u64  val;
-    uint8   out[24];
+    uint8   out[40];
     uint32  n = 0u;
     uint32  k;
 
@@ -30698,37 +30920,87 @@ static int32 lx_perf_read(void *p_ctx, int32 idx, unsigned long ua, uint32 want)
     {
         return -LX_EBADF;
     }
-    /* PERF_COUNT_SW_DUMMY 在 Linux 里就是「永远 0」（它是给事件组当锚点用的
-     * 占位事件）；所以这里不是我算不出来就给 0，而是按定义恒 0。 */
-    if(s_perf[oi].config == (uint32)LX_PERF_SW_DUMMY)
+    val = lx_perf_read_one(oi);
+    if((s_perf[oi].read_format & (lx_u64)LX_PERF_FMT_GROUP) != 0ull)
     {
-        val = 0ull;
+        /* 整组读：u64 nr，再按本 fd 的 read_format 写 TE/TR（取 leader 值），
+         * 再 leader 值 + 成员值（成员按槽号升序）。leader 已关时只剩自己。 */
+        uint8  g = (s_perf[oi].leader != (uint8)LX_PERF_NO_LEADER)
+                   ? s_perf[oi].leader : oi;
+        uint8  gok = ((g < (uint8)LX_PERF_MAX) && (s_perf[g].used != 0u) &&
+                      (s_perf[g].refs > 0u)) ? 1u : 0u;
+        lx_u64 gval;
+        lx_u64 nr = 0ull;
+        uint32 j;
+
+        if(gok == 0u)
+        {
+            g = oi;
+            gval = val;
+        }
+        else
+        {
+            gval = lx_perf_read_one(g);
+        }
+        for(j = 0u; j < (uint32)LX_PERF_MAX; j++)
+        {
+            if((j == (uint32)g) || (s_perf[j].used == 0u) ||
+               (s_perf[j].refs == 0u))
+            {
+                continue;
+            }
+            if(s_perf[j].leader == g)
+            {
+                nr++;
+            }
+        }
+        nr++;                       /* leader 自身 */
+        for(k = 0u; k < 8u; k++)
+        {
+            out[k] = (uint8)((nr >> (8u * k)) & 0xFFull);
+        }
+        n = 8u;
+        if((s_perf[oi].read_format & (lx_u64)LX_PERF_FMT_TOTAL_TIME_ENABLED) != 0ull)
+        {
+            lx_perf_wr64(out, n, gval);
+            n += 8u;
+        }
+        if((s_perf[oi].read_format & (lx_u64)LX_PERF_FMT_TOTAL_TIME_RUNNING) != 0ull)
+        {
+            lx_perf_wr64(out, n, gval);
+            n += 8u;
+        }
+        lx_perf_wr64(out, n, gval);
+        n += 8u;
+        for(j = 0u; j < (uint32)LX_PERF_MAX; j++)
+        {
+            if((j == (uint32)g) || (s_perf[j].used == 0u) ||
+               (s_perf[j].refs == 0u))
+            {
+                continue;
+            }
+            if(s_perf[j].leader == g)
+            {
+                lx_perf_wr64(out, n, lx_perf_read_one((uint8)j));
+                n += 8u;
+            }
+        }
     }
     else
     {
-        val = lx_perf_value_ns(&s_perf[oi]);
-    }
-    for(k = 0u; k < 8u; k++)
-    {
-        out[k] = (uint8)((val >> (8u * k)) & 0xFFull);
-    }
-    n = 8u;
-    if((s_perf[oi].read_format & (lx_u64)LX_PERF_FMT_TOTAL_TIME_ENABLED) != 0ull)
-    {
-        /* 本层没有「被抢占调度」概念，enabled == running == 累计经过量。 */
-        for(k = 0u; k < 8u; k++)
+        lx_perf_wr64(out, 0u, val);
+        n = 8u;
+        if((s_perf[oi].read_format & (lx_u64)LX_PERF_FMT_TOTAL_TIME_ENABLED) != 0ull)
         {
-            out[n + k] = (uint8)((val >> (8u * k)) & 0xFFull);
+            /* 本层没有「被抢占调度」概念，enabled == running == 累计经过量。 */
+            lx_perf_wr64(out, n, val);
+            n += 8u;
         }
-        n += 8u;
-    }
-    if((s_perf[oi].read_format & (lx_u64)LX_PERF_FMT_TOTAL_TIME_RUNNING) != 0ull)
-    {
-        for(k = 0u; k < 8u; k++)
+        if((s_perf[oi].read_format & (lx_u64)LX_PERF_FMT_TOTAL_TIME_RUNNING) != 0ull)
         {
-            out[n + k] = (uint8)((val >> (8u * k)) & 0xFFull);
+            lx_perf_wr64(out, n, val);
+            n += 8u;
         }
-        n += 8u;
     }
     if(want < n)
     {
@@ -50127,6 +50399,21 @@ static int32 lx_syslog(void *p_ctx)
         if(len == 0)
         {
             return 0;
+        }
+        if((type == (uint32)LX_SYSLOG_ACTION_READ) && (got == 0u))
+        {
+            /* T91：READ 空环阻塞。可投递挂起信号优先 -EINTR；端口支持重放则
+             * 睡一个时间片后返回 LX_RET_RETRY（重放时重新取快照）；端口不
+             * 支持时保持旧口径落到下面回 0，不假阻塞。 */
+            if(lx_sig_pending_unblocked() != 0u)
+            {
+                return -LX_EINTR;
+            }
+            if(arkrtos_port_svc_restart(p_ctx) == 0)
+            {
+                (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
+                return LX_RET_RETRY;
+            }
         }
         if(got > (uint32)len)
         {

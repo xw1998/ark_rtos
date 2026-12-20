@@ -692,7 +692,7 @@ LSX 档只验 `$vr0`：它的 128 位图案已经把低 64 位那一份（`$f0`�
   pending（`kill` 返 0 但 handler 不跑）。
 - 无实时信号（1..31 之外一律 `-EINVAL`）。**T90 起 `SA_RESTART` 已实现**：被带 `SA_RESTART` 的用户
   handler 信号打断的可重启 syscall，在端口支持 `arkrtos_port_svc_restart` 且非 ptrace 停点时透明重放；
-  27 个睡眠/等待类 syscall 列黑名单不重启，端口不支持时保持 `-EINTR`（见 T90 文档 §1.2）。**备用信号栈 `sigaltstack`(132/ARM 186) 与 `SA_ONSTACK`
+  27 个睡眠/等待类 syscall 列黑名单不重启，端口不支持时保持 `-EINTR`（见 T90 文档 §1.2）。**T91 起 `syslog(READ)` 空环也走阻塞重放**：端口支持 `arkrtos_port_svc_restart` 时空环不返回 0 而重放，有未屏蔽未决信号先回 `-EINTR`（`len==0`/`READ_ALL`/`READ_CLEAR` 不阻塞，见 T91 文档 §1.2）。**备用信号栈 `sigaltstack`(132/ARM 186) 与 `SA_ONSTACK`
   已支持**（2026-12-11，T3）：装备用栈后带 `SA_ONSTACK` 的 handler 帧真铺在
   `ss_sp..ss_sp+ss_size` 上，`uc_stack` 如实写栈区间并在处理期间带 `SS_ONSTACK`；
   `rt_sigtimedwait`(137/421) 与 `rt_sigqueueinfo`(138) / `rt_tgsigqueueinfo`(240)
@@ -2208,7 +2208,7 @@ EOF」，等价上界 `0xFFFFFFFF`；`start + len` 加出溢出也按到 EOF 收
 即证据）；不为了凑数字把它们改成死代码或塞 `#if` 假分支。
 
 **边界。** ① 无死锁检测：`F_SETLKW` 的环回等待会一直睡到别的锁释放或被信号打断，
-`EDEADLK` 不回；② 无 OFD 锁（`F_OFD_SETLK`）、无租约（`F_SETLEASE`）；③ 全表 8 格
+`EDEADLK` 不回；② 无 OFD 锁（`F_OFD_SETLK`）；租约 `F_SETLEASE`/`F_GETLEASE` 自 T41 起为受限真实现（见路线图 §3.2，T91 起 `unlink`/`rename` 也接 break）；③ 全表 8 格
 （`-ENOLCK`），不按 inode 分表；④ 无 `/proc/locks`；⑤ 只认 64 位 `struct flock`（LA64 是
 本层唯一的 Linux ABI 载体，32 位的 16 字节布局没有载体）；⑥ 单核：两个进程同时睡在同一
 把锁上未验（唤醒是全叫、判定在重放，原理上不会丢）。
@@ -2928,7 +2928,7 @@ U-31 给帧加了 `siginfo` + `ucontext` 两块固定区（560 B）之后，`s_s
 ## 12 边界
 
 - 这一层的定位是「**能跑通静态程序的最小系统调用集合**」，不是 Linux 兼容层
-  的完整实现。没有 `/proc`（Ark 自己的 procfs 另算）；ptrace 自 T77 起为 FORK 档控制面受限真实现，**T90 起再加 7 项子集**（`GETSIGMASK`/`SETSIGMASK`/`GETSIGINFO`/`SETSIGINFO`/`GETEVENTMSG`/`SECCOMP_GET_FILTER`/`SECCOMP_GET_METADATA`，其余 17 项仍 `-EOPNOTSUPP`）。ELF interpreter
+  的完整实现。没有 `/proc`（Ark 自己的 procfs 另算）；ptrace 自 T77 起为 FORK 档控制面受限真实现，**T90 起再加 7 项子集**（`GETSIGMASK`/`SETSIGMASK`/`GETSIGINFO`/`SETSIGINFO`/`GETEVENTMSG`/`SECCOMP_GET_FILTER`/`SECCOMP_GET_METADATA`，其余 17 项仍 `-EOPNOTSUPP`）。**T91 起再加 5 项**：`PEEKTEXT`/`PEEKDATA`/`POKETEXT`/`POKEDATA`（本层用户窗口的整字宽搬运，坏地址 `-EIO`）与 `PEEKSIGINFO`（只做 `SHARED` 队列，128B `siginfo`，不写回 `nr`），其余 12 项仍 `-EOPNOTSUPP`。ELF interpreter
   另有一档：`ARKRTOS_USE_DYNLOAD` 打开后走自研 `ld-ark.so`（见
   [动态链接与PT_INTERP](动态链接与PT_INTERP.md)），但那是「能跑自研夹具」，不是
   「能跑 glibc 产物」。

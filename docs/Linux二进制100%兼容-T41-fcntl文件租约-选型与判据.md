@@ -38,7 +38,7 @@
 | 关闭释放 | `lx_fd_release` 无租约 | **改（释放同 owner 同路径）** | 在清 path 之前（紧邻既有 `lx_rslk_release_path`）：释放本槽所属任务在该路径上的租约（真机 lease 随 close 失效） |
 | 进程槽重置 / reset | 无 | **改（清表）** | `lx_proc_zero` 调 `lx_lease_release_slot(slot)`（FORK 档按任务→槽映射清该任务的租约，非 FORK 档清全部）；`arkrtos_linux_abi_reset` 兜底清空 `s_lease[]` |
 | T40 异步通知 / 记录锁 / flock | 已实现 | **不动** | 不改既有语义；T40 文档中「不改动不在本批的 F_SETLEASE/F_GETLEASE」边界由本批更新 |
-| unlink / rename / 其他写路径 | 存在 | **本批不接** | 本层 unlink/rename 未接 break，如实写为边界；不做 lease-break-time 阻塞等待 |
+| unlink / rename / 其他写路径 | 存在 | **本批不接**（**T91 订正**：`unlink`/`rename` 已接 break） | 本层 unlink/rename 未接 break，如实写为边界；不做 lease-break-time 阻塞等待。**T91 订正**：`lx_unlinkat_core`/`lx_renameat_core` 与 ARM 入口 `lx_arm_unlink`/`lx_arm_rmdir`/`lx_arm_rename` 在 VFS 调用前对路径调 `lx_lease_break_path(..., 1u)`（`rename` 对 old/new 各一次；前置参数校验失败不 break）；`open(O_TRUNC)` 等其余写路径仍不接（见 [T91 判据](Linux二进制100%兼容-T91-§3.2剩余语义欠账收口IV-选型与判据.md) §1.2） |
 
 ### 1.2 诚实边界
 
@@ -67,7 +67,7 @@
 7. **close 释放粒度是任务 + 路径**：本层失去的 fd 只要路径匹配就释放该任务在该路径上
    的租约（不区分是不是最初那个 fd / 是否还有 dup 副本）；`lx_proc_zero` 也清。
 8. **不接写路径**：`unlink` / `rename` / `open(O_TRUNC)` 等不触发 break（其中
-   `open` 的 `O_TRUNC` 本身在 `lx_open_core` 前置就回 `-EROFS`，不放行）。
+   `open` 的 `O_TRUNC` 本身在 `lx_open_core` 前置就回 `-EROFS`，不放行）。 **T91 订正**：`unlink` / `rename`（含 ARM 入口）自 T91 起在 VFS 调用前调 `lx_lease_break_path(..., 1u)` 触发 break，写/读租约都被打破；`open(O_TRUNC)` 等其余写路径仍不接（见 T91 判据文档 §1.2）。
 9. **无 `/proc/locks` 租约视图、无 SIGIO 排队/实时信号**：租约打破通知走普通信号位。
 10. **F_SETLEASE 不受 SIGIO 编译开关限制**：两条命令在所有档编译（信号投递本身全档
     都存在）；关 SIGIO 档时只是没有 `O_ASYNC`/`F_SETOWN` 那套异步 I/O 登记，不影响租约。

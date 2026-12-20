@@ -17255,6 +17255,14 @@ static void t_events(t_ctx *c)
     ck_ret(c, 0, "rm_watch 2 → 0");
     (void)call(c, T_NR_INOTIFY_RM_WATCH, (unsigned long)ino, 2UL, 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "rm_watch 已删项 → -EINVAL");
+    /* T91：显式 rm_watch 会向队列补一条 IN_IGNORED（wd=2）。 */
+    memset(&g_user[T_OBJ_OFF], 0, 16u);
+    (void)call(c, T_NR_READ, (unsigned long)ino, u_ptr(T_OBJ_OFF), 16UL, 0UL);
+    ck_ret(c, 16, "rm_watch 1 补 IN_IGNORED（wd 2）");
+    ck(u_get32(T_OBJ_OFF + 0u) == 2u, "rm_watch 事件 wd=2");
+    ck(u_get32(T_OBJ_OFF + 4u) == 0x8000u, "rm_watch 事件 mask=IN_IGNORED");
+    ck(u_get32(T_OBJ_OFF + 8u) == 0u, "rm_watch 事件 cookie=0");
+    ck(u_get32(T_OBJ_OFF + 12u) == 0u, "rm_watch 事件 namelen=0");
     (void)call(c, T_NR_READ, (unsigned long)ino, u_ptr(T_OBJ_OFF), 16UL, 0UL);
     ck_ret(c, -T_EAGAIN, "inotify 无事件 → -EAGAIN");
     g_stat_rc = -1;
@@ -17846,8 +17854,13 @@ static void t_t36(t_ctx *c)
     ck_ret(c, -T_EINVAL, "T36 F: 已被 unlink 撤掉的 wd2 → -EINVAL");
     (void)t36_rm(c, ino, 1);
     ck_ret(c, 0, "T36 F: rm_watch 1 → 0");
+    memset(&g_user[T36_BUF], 0xEE, 16u);
+    (void)t36_rd(c, ino, T36_BUF, 16UL);
+    ck_ret(c, 16, "T36 F: 显式 rm_watch 补 IN_IGNORED");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_IGNORED, 0u, 0u,
+               "T36 F: rm_watch IN_IGNORED");
     (void)t36_rd(c, ino, T36_BUF, 64UL);
-    ck_ret(c, -T_EAGAIN, "T36 F: 显式 rm_watch 不排 IGNORED");
+    ck_ret(c, -T_EAGAIN, "T36 F: 显式 rm_watch 后队列空");
     fresh(c);
     t36_mocks();
     ino = t36_init(c);
@@ -27495,10 +27508,16 @@ static void t_t28(t_ctx *c)
              T28_ATTR_SIZE);
     (void)call5(c, T_NR_PERF_EVENT_OPEN, u_ptr(T28_ATTR_OFF), 0UL,
                 (unsigned long)(int32)(-1), 0UL, 0UL);
-    ck_ret(c, -T_EOPNOTSUPP, "T28: group!=-1 -> -EOPNOTSUPP");
-    (void)t28_try(c, T_PERF_TYPE_SOFTWARE, T_PERF_SW_CPU_CLOCK, 8ull, 0ull,
-                  T28_ATTR_SIZE);
-    ck_ret(c, -T_EOPNOTSUPP, "T28: read_format=GROUP -> -EOPNOTSUPP");
+    ck_ret(c, -T_EBADF, "T28: group=0(非 perf fd) -> -EBADF");
+    fd = t28_sw(c, T_PERF_SW_CPU_CLOCK, 8ull, 0ull);
+    ck(fd >= 3, "T28: read_format=GROUP -> fd");
+    memset(&g_user[T28_BUF_OFF], 0, 16u);
+    (void)call(c, T_NR_READ, (unsigned long)fd, u_ptr(T28_BUF_OFF), 16UL, 0UL);
+    ck_ret(c, 16, "T28: read_format=GROUP 单事件读回 16 字节");
+    ck_u((unsigned long)u_get64(T28_BUF_OFF), 1u,
+         "T28: read_format=GROUP nr=1");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T28: 关掉 GROUP fd");
     (void)t28_try(c, T_PERF_TYPE_SOFTWARE, T_PERF_SW_CPU_CLOCK, 4ull, 0ull,
                   T28_ATTR_SIZE);
     ck_ret(c, -T_EOPNOTSUPP, "T28: read_format=ID -> -EOPNOTSUPP");
@@ -49256,10 +49275,9 @@ static void t77_basic(t_ctx *c)
 {
     static const unsigned long unsup[] =
     {
-        T77_PEEKTEXT, T77_PEEKDATA, T77_PEEKUSER, T77_POKETEXT, T77_POKEDATA,
-        T77_POKEUSER, T77_SINGLESTEP, T77_GETREGS, T77_SETREGS,
+        T77_PEEKUSER, T77_POKEUSER, T77_SINGLESTEP, T77_GETREGS, T77_SETREGS,
         T77_GETFPREGS, T77_SETFPREGS, T77_GETFPXREGS, T77_SETFPXREGS,
-        T77_GETREGSET, T77_SETREGSET, T77_LISTEN, T77_PEEKSIGINFO
+        T77_GETREGSET, T77_SETREGSET, T77_LISTEN
     };
     uint32 i;
 
@@ -64443,6 +64461,11 @@ static void t80_inotify(t_ctx *c)
     ck_ret(c, 0, "T80 I3: 关 fd");
     (void)t36_rm(c, ino, 1);
     ck_ret(c, 0, "T80 I3: rm_watch 1 -> 0");
+    memset(&g_user[T36_BUF], 0xEE, 16u);
+    (void)t36_rd(c, ino, T36_BUF, 16UL);
+    ck_ret(c, 16, "T80 I3: rm_watch 补 IGNORED");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_IGNORED, 0u, 0u,
+               "T80 I3: rm_watch IN_IGNORED wd=1");
     g_stat_mode = 0u;
     wd = t36_watch(c, ino, "/x", T36_IN_OPEN);
     ck(wd == 1, "T80 I3: 重新 watch /x -> wd 1");
@@ -72278,6 +72301,719 @@ static void t_t90(t_ctx *c)
     }
 }
 
+/* ================================================== T91：§3.2 剩余语义欠账收口 IV
+ * 判据见 docs/Linux二进制100%兼容-T91-§3.2剩余语义欠账收口IV-选型与判据.md。
+ * 五块：perf 事件组、租约在 unlink/rmdir/rename 路径上打破、syslog 空环阻塞
+ * 读、inotify 显式 rm_watch 补 IN_IGNORED、ptrace PEEK/POKE 与 PEEKSIGINFO/
+ * SETSIGMASK（仅 FORK 档）。 */
+#define T91_ARGS_OFF   (0x5200u)
+#define T91_PSI_OFF    (0x5300u)
+#define T91_PATH2_OFF  (0x5500u)
+#define T91_MASK_OFF   (0x5600u)
+#define T91_MEM_OFF    (0x5900u)
+
+/* 按软件事件 attr 开一个 perf fd（group = -1 为独立事件）。 */
+static int32 t91_perf_open(t_ctx *c, uint32 config, unsigned long long read_format,
+                           unsigned long long flags, int32 group)
+{
+    t28_attr(T_PERF_TYPE_SOFTWARE, config, 0ull, 0ull, read_format, flags,
+             T28_ATTR_SIZE);
+    (void)call5(c, T_NR_PERF_EVENT_OPEN, u_ptr(T28_ATTR_OFF), 0UL,
+                (unsigned long)(int32)(-1), (unsigned long)(int32)group, 0UL);
+    if(c->ret_written == 0)
+    {
+        return -999;
+    }
+    return (int32)c->ret;
+}
+
+/* 打开 path 并在任务 7 名下给它设租约（SIGIO 设 SIG_IGN，不要信号帧）。 */
+static int32 t91_lease_setup(t_ctx *c, const char *path, uint32 type)
+{
+    int32 fd;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_stat_mode = 0u;
+    g_stat_rc = 0;
+    g_stat_size = 4096u;
+    g_vfs_rc = 0;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    ck(sig_install_act(c, 29u, 1UL, 0UL, 0u) == 0,
+       "T91 租约: SIGIO 设 SIG_IGN");
+    fd = open_as(c, 7, path, 4096u);
+    if(fd < 3)
+    {
+        return -1;
+    }
+    (void)fcntl_call(c, (unsigned long)fd, T_F_SETLEASE, (unsigned long)type);
+    if((c->ret_written == 0) || ((int32)c->ret != 0))
+    {
+        return -1;
+    }
+    return fd;
+}
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+/* struct ptrace_peeksiginfo_args：{u64 off; u32 flags; s32 nr;}。 */
+static void t91_psi_args(uint32 off, unsigned long long soff, uint32 flags,
+                         int32 nr)
+{
+    u_put64(off + 0u, soff);
+    u_put32(off + 8u, flags);
+    u_put32(off + 12u, (uint32)nr);
+}
+#endif
+
+static void t_t91(t_ctx *c)
+{
+    uint32 i;
+    uint32 saved_stat_mode    = g_stat_mode;
+    uint32 saved_stat_size    = g_stat_size;
+    int32  saved_stat_rc      = g_stat_rc;
+    uint32 saved_ms           = g_ms;
+    uint32 saved_frame_bytes  = g_frame_bytes;
+    uint32 saved_ring_len     = g_ring_len;
+    int32  saved_vfs_rc       = g_vfs_rc;
+    arkrtos_task_status_t saved_status[ARKRTOS_TASK_MAX_NUM];
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    uint32 saved_gen[ARKRTOS_TASK_MAX_NUM];
+#endif
+
+    for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        saved_status[i] = arkrtos_task_table[i].status;
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+        saved_gen[i] = arkrtos_task_table[i].generation;
+#endif
+    }
+
+    /* ---------- A1：perf 事件组（group_fd / GROUP 读结构） ---------- */
+    {
+        int32 pfd;
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_ms = 5000u;
+        pfd = t91_perf_open(c, T_PERF_SW_CPU_CLOCK, 0ull, 0ull, 0);
+        ck_ret(c, -T_EBADF, "T91 perf: group=0(非 perf fd) -> -EBADF");
+        pfd = t91_perf_open(c, T_PERF_SW_CPU_CLOCK, 0ull, 0ull, -1);
+        ck(pfd >= 3, "T91 perf: 单开一个 leader -> fd");
+        (void)call(c, T_NR_CLOSE, (unsigned long)pfd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T91 perf: 关 leader fd -> 0");
+        (void)t91_perf_open(c, T_PERF_SW_CPU_CLOCK, 0ull, 0ull, pfd);
+        ck_ret(c, -T_EBADF, "T91 perf: 已关 fd 当 group -> -EBADF");
+    }
+    {
+        int32 pfd;
+        int32 mfd;
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_ms = 5000u;
+        pfd = t91_perf_open(c, T_PERF_SW_CPU_CLOCK, 11ull, 1ull, -1);
+        ck(pfd >= 3, "T91 perf: leader(TE|TR|GROUP, disabled) -> fd");
+        mfd = t91_perf_open(c, T_PERF_SW_TASK_CLOCK, 0ull, 0ull, pfd);
+        ck(mfd >= 3, "T91 perf: 挂到 leader 的成员 -> fd");
+        (void)t91_perf_open(c, T_PERF_SW_CPU_CLOCK, 0ull, 0ull, mfd);
+        ck_ret(c, -T_EINVAL, "T91 perf: group 指向成员 -> -EINVAL");
+        g_ms = 5002u;
+        memset(&g_user[T28_BUF_OFF], 0, 48u);
+        (void)call(c, T_NR_READ, (unsigned long)pfd, u_ptr(T28_BUF_OFF),
+                   48UL, 0UL);
+        ck_ret(c, 40, "T91 perf: GROUP|TE|TR 读回 40 字节");
+        ck_u((unsigned long)u_get64(T28_BUF_OFF + 0u), 2u,
+             "T91 perf: 组读 nr=2");
+        ck_u((unsigned long)u_get64(T28_BUF_OFF + 8u), 0u,
+             "T91 perf: TE 取 leader 冻结值");
+        ck_u((unsigned long)u_get64(T28_BUF_OFF + 16u), 0u,
+             "T91 perf: TR 取 leader 冻结值");
+        ck_u((unsigned long)u_get64(T28_BUF_OFF + 24u), 0u,
+             "T91 perf: leader 值冻结 0");
+        ck_u((unsigned long)u_get64(T28_BUF_OFF + 32u), 2000000u,
+             "T91 perf: 成员值 2ms");
+        (void)call(c, T_NR_READ, (unsigned long)pfd, u_ptr(T28_BUF_OFF),
+                   32UL, 0UL);
+        ck_ret(c, -T_EINVAL, "T91 perf: want<组结构长 -> -EINVAL");
+    }
+    {
+        int32 pfd;
+        int32 mfd;
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_ms = 5000u;
+        pfd = t91_perf_open(c, T_PERF_SW_CPU_CLOCK, 8ull, 0ull, -1);
+        ck(pfd >= 3, "T91 perf: leader(GROUP, enabled) -> fd");
+        mfd = t91_perf_open(c, T_PERF_SW_TASK_CLOCK, 0ull, 0ull, pfd);
+        ck(mfd >= 3, "T91 perf: 成员（enabled）-> fd");
+        g_ms = 5003u;
+        memset(&g_user[T28_BUF_OFF], 0, 32u);
+        (void)call(c, T_NR_READ, (unsigned long)pfd, u_ptr(T28_BUF_OFF),
+                   24UL, 0UL);
+        ck_ret(c, 24, "T91 perf: GROUP 读回 nr+leader+成员 24 字节");
+        ck_u((unsigned long)u_get64(T28_BUF_OFF + 0u), 2u,
+             "T91 perf: 组读 nr=2（enabled）");
+        ck_u((unsigned long)u_get64(T28_BUF_OFF + 8u), 3000000u,
+             "T91 perf: leader 值 3ms");
+        ck_u((unsigned long)u_get64(T28_BUF_OFF + 16u), 3000000u,
+             "T91 perf: 成员值 3ms");
+    }
+    {
+        int32 pfd;
+        int32 mfd;
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_ms = 5000u;
+        pfd = t91_perf_open(c, T_PERF_SW_CPU_CLOCK, 8ull, 0ull, -1);
+        ck(pfd >= 3, "T91 perf: leader(GROUP) -> fd");
+        mfd = t91_perf_open(c, T_PERF_SW_TASK_CLOCK, 11ull, 0ull, pfd);
+        ck(mfd >= 3, "T91 perf: 成员(TE|TR|GROUP) -> fd");
+        g_ms = 5004u;
+        memset(&g_user[T28_BUF_OFF], 0, 48u);
+        (void)call(c, T_NR_READ, (unsigned long)mfd, u_ptr(T28_BUF_OFF),
+                   40UL, 0UL);
+        ck_ret(c, 40, "T91 perf: 读成员按本 fd 的 read_format 出 40 字节");
+        ck_u((unsigned long)u_get64(T28_BUF_OFF + 0u), 2u,
+             "T91 perf: 成员组读 nr=2");
+        ck_u((unsigned long)u_get64(T28_BUF_OFF + 8u), 4000000u,
+             "T91 perf: 成员 TE=leader 4ms");
+        ck_u((unsigned long)u_get64(T28_BUF_OFF + 16u), 4000000u,
+             "T91 perf: 成员 TR=leader 4ms");
+        ck_u((unsigned long)u_get64(T28_BUF_OFF + 24u), 4000000u,
+             "T91 perf: 成员组读 leader 4ms");
+        ck_u((unsigned long)u_get64(T28_BUF_OFF + 32u), 4000000u,
+             "T91 perf: 成员值 4ms");
+    }
+    {
+        int32 pfd;
+        int32 mfd;
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_ms = 5000u;
+        pfd = t91_perf_open(c, T_PERF_SW_CPU_CLOCK, 8ull, 0ull, -1);
+        ck(pfd >= 3, "T91 perf: leader(GROUP) -> fd");
+        mfd = t91_perf_open(c, T_PERF_SW_TASK_CLOCK, 0ull, 0ull, pfd);
+        ck(mfd >= 3, "T91 perf: 成员 -> fd");
+        (void)call(c, T_NR_CLOSE, (unsigned long)mfd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T91 perf: 关成员 fd");
+        g_ms = 5002u;
+        memset(&g_user[T28_BUF_OFF], 0, 32u);
+        (void)call(c, T_NR_READ, (unsigned long)pfd, u_ptr(T28_BUF_OFF),
+                   16UL, 0UL);
+        ck_ret(c, 16, "T91 perf: 成员关闭后组只剩 leader（16 字节）");
+        ck_u((unsigned long)u_get64(T28_BUF_OFF + 0u), 1u,
+             "T91 perf: 组读 nr=1");
+        ck_u((unsigned long)u_get64(T28_BUF_OFF + 8u), 2000000u,
+             "T91 perf: leader 值 2ms");
+    }
+    {
+        int32 pfd;
+        int32 mfd;
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_ms = 5000u;
+        pfd = t91_perf_open(c, T_PERF_SW_CPU_CLOCK, 11ull, 0ull, -1);
+        ck(pfd >= 3, "T91 perf: leader(TE|TR|GROUP) -> fd");
+        mfd = t91_perf_open(c, T_PERF_SW_TASK_CLOCK, 0ull, 0ull, pfd);
+        ck(mfd >= 3, "T91 perf: 成员 -> fd");
+        (void)call(c, T_NR_CLOSE, (unsigned long)mfd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T91 perf: 关成员 fd");
+        g_ms = 5002u;
+        memset(&g_user[T28_BUF_OFF], 0, 32u);
+        (void)call(c, T_NR_READ, (unsigned long)pfd, u_ptr(T28_BUF_OFF),
+                   32UL, 0UL);
+        ck_ret(c, 32, "T91 perf: 成员关闭后 TE|TR|GROUP 读 32 字节");
+        ck_u((unsigned long)u_get64(T28_BUF_OFF + 0u), 1u,
+             "T91 perf: 组读 nr=1");
+        ck_u((unsigned long)u_get64(T28_BUF_OFF + 8u), 2000000u,
+             "T91 perf: TE=leader 2ms");
+        ck_u((unsigned long)u_get64(T28_BUF_OFF + 16u), 2000000u,
+             "T91 perf: TR=leader 2ms");
+        ck_u((unsigned long)u_get64(T28_BUF_OFF + 24u), 2000000u,
+             "T91 perf: leader 值 2ms");
+    }
+    {
+        int32 pfd;
+        int32 mfd;
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_ms = 5000u;
+        pfd = t91_perf_open(c, T_PERF_SW_CPU_CLOCK, 11ull, 1ull, -1);
+        ck(pfd >= 3, "T91 perf: leader(TE|TR|GROUP, disabled) -> fd");
+        mfd = t91_perf_open(c, T_PERF_SW_TASK_CLOCK, 0ull, 1ull, pfd);
+        ck(mfd >= 3, "T91 perf: 成员(disabled) -> fd");
+        (void)call(c, T_NR_IOCTL, (unsigned long)pfd,
+                   (unsigned long)T_PERF_IOC_ENABLE, 0UL, 0UL);
+        ck_ret(c, 0, "T91 perf: ENABLE leader -> 0");
+        g_ms = 5002u;
+        memset(&g_user[T28_BUF_OFF], 0, 48u);
+        (void)call(c, T_NR_READ, (unsigned long)pfd, u_ptr(T28_BUF_OFF),
+                   40UL, 0UL);
+        ck_ret(c, 40, "T91 perf: ENABLE 后组读 40 字节");
+        ck_u((unsigned long)u_get64(T28_BUF_OFF + 0u), 2u,
+             "T91 perf: 组读 nr=2");
+        ck_u((unsigned long)u_get64(T28_BUF_OFF + 8u), 2000000u,
+             "T91 perf: TE 随 leader 解冻 2ms");
+        ck_u((unsigned long)u_get64(T28_BUF_OFF + 16u), 2000000u,
+             "T91 perf: TR 随 leader 解冻 2ms");
+        ck_u((unsigned long)u_get64(T28_BUF_OFF + 24u), 2000000u,
+             "T91 perf: leader 值 2ms");
+        ck_u((unsigned long)u_get64(T28_BUF_OFF + 32u), 0u,
+             "T91 perf: 未 ENABLE 的成员仍冻结 0");
+    }
+    {
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        (void)t28_try(c, T_PERF_TYPE_SOFTWARE, T_PERF_SW_CPU_CLOCK, 4ull, 0ull,
+                      T28_ATTR_SIZE);
+        ck_ret(c, -T_EOPNOTSUPP, "T91 perf: read_format=ID 仍 -EOPNOTSUPP");
+    }
+
+    /* ---------- A2：租约在 unlink/rmdir/rename 路径上打破 ---------- */
+    {
+        int32 lfd;
+
+        lfd = t91_lease_setup(c, "/t91l1.txt", T_WRLCK);
+        ck(lfd >= 3, "T91 租约: /t91l1.txt 设 WRLCK");
+        u_put_str(T_PATH_OFF, "/t91l1.txt");
+        (void)call(c, T_NR_UNLINKAT, (unsigned long)T_AT_FDCWD,
+                   u_ptr(T_PATH_OFF), 0UL, 0UL);
+        ck_ret(c, 0, "T91 租约: unlinkat 成功回 0");
+        (void)fcntl_call(c, (unsigned long)lfd, T_F_GETLEASE, 0UL);
+        ck_ret(c, (int32)T_UNLCK, "T91 租约: unlinkat 打破 WRLCK");
+
+        lfd = t91_lease_setup(c, "/t91l2.txt", T_RDLCK);
+        ck(lfd >= 3, "T91 租约: /t91l2.txt 设 RDLCK");
+        u_put_str(T_PATH_OFF, "/t91l2.txt");
+        (void)call(c, T_NR_UNLINKAT, (unsigned long)T_AT_FDCWD,
+                   u_ptr(T_PATH_OFF), 0UL, 0UL);
+        ck_ret(c, 0, "T91 租约: unlinkat 成功回 0（RDLCK）");
+        (void)fcntl_call(c, (unsigned long)lfd, T_F_GETLEASE, 0UL);
+        ck_ret(c, (int32)T_UNLCK, "T91 租约: unlinkat 打破 RDLCK");
+
+        lfd = t91_lease_setup(c, "/t91r1.txt", T_WRLCK);
+        ck(lfd >= 3, "T91 租约: /t91r1.txt 设 WRLCK");
+        u_put_str(T_PATH_OFF, "/t91r1.txt");
+        u_put_str(T91_PATH2_OFF, "/t91r1n.txt");
+        (void)call(c, T_NR_RENAMEAT, (unsigned long)T_AT_FDCWD,
+                   u_ptr(T_PATH_OFF), (unsigned long)T_AT_FDCWD,
+                   u_ptr(T91_PATH2_OFF));
+        ck_ret(c, 0, "T91 租约: renameat 成功回 0（旧路径）");
+        (void)fcntl_call(c, (unsigned long)lfd, T_F_GETLEASE, 0UL);
+        ck_ret(c, (int32)T_UNLCK, "T91 租约: rename 打破旧路径租约");
+
+        lfd = t91_lease_setup(c, "/t91r2n.txt", T_WRLCK);
+        ck(lfd >= 3, "T91 租约: /t91r2n.txt 设 WRLCK");
+        u_put_str(T_PATH_OFF, "/t91r2.txt");
+        u_put_str(T91_PATH2_OFF, "/t91r2n.txt");
+        (void)call(c, T_NR_RENAMEAT, (unsigned long)T_AT_FDCWD,
+                   u_ptr(T_PATH_OFF), (unsigned long)T_AT_FDCWD,
+                   u_ptr(T91_PATH2_OFF));
+        ck_ret(c, 0, "T91 租约: renameat 成功回 0（新路径）");
+        (void)fcntl_call(c, (unsigned long)lfd, T_F_GETLEASE, 0UL);
+        ck_ret(c, (int32)T_UNLCK, "T91 租约: rename 打破新路径租约");
+
+        lfd = t91_lease_setup(c, "/t91u.txt", T_WRLCK);
+        ck(lfd >= 3, "T91 租约: /t91u.txt 设 WRLCK");
+        u_put_str(T_PATH_OFF, "/t91u.txt");
+        (void)call(c, T_NR_UNLINKAT, (unsigned long)T_AT_FDCWD,
+                   u_ptr(T_PATH_OFF), 0x4UL, 0UL);
+        ck_ret(c, -T_EINVAL, "T91 租约: unlinkat 未知 flag -> -EINVAL");
+        (void)fcntl_call(c, (unsigned long)lfd, T_F_GETLEASE, 0UL);
+        ck_ret(c, (int32)T_WRLCK, "T91 租约: 参数失败不打破租约");
+
+        lfd = t91_lease_setup(c, "/t91v1.txt", T_WRLCK);
+        ck(lfd >= 3, "T91 租约: /t91v1.txt 设 WRLCK");
+        u_put_str(T_PATH_OFF, "/t91v1.txt");
+        u_put_str(T91_PATH2_OFF, "/t91v1n.txt");
+        (void)call5(c, T_NR_RENAMEAT2, (unsigned long)T_AT_FDCWD,
+                    u_ptr(T_PATH_OFF), (unsigned long)T_AT_FDCWD,
+                    u_ptr(T91_PATH2_OFF), 1UL);
+        ck_ret(c, -T_EINVAL, "T91 租约: renameat2 flags!=0 -> -EINVAL");
+        (void)fcntl_call(c, (unsigned long)lfd, T_F_GETLEASE, 0UL);
+        ck_ret(c, (int32)T_WRLCK, "T91 租约: renameat2 失败不打破租约");
+
+        lfd = t91_lease_setup(c, "/rel91.txt", T_WRLCK);
+        ck(lfd >= 3, "T91 租约: /rel91.txt 设 WRLCK");
+        u_put_str(T_PATH_OFF, "rel91.txt");
+        u_put_str(T91_PATH2_OFF, "rel91n.txt");
+        (void)call(c, T_NR_UNLINKAT, 77UL, u_ptr(T_PATH_OFF), 0UL, 0UL);
+        ck_ret(c, -T_EBADF, "T91 租约: unlinkat 坏 dirfd -> -EBADF");
+        (void)fcntl_call(c, (unsigned long)lfd, T_F_GETLEASE, 0UL);
+        ck_ret(c, (int32)T_WRLCK, "T91 租约: unlinkat 坏 dirfd 不打破租约");
+        (void)call(c, T_NR_RENAMEAT, 77UL, u_ptr(T_PATH_OFF),
+                   (unsigned long)T_AT_FDCWD, u_ptr(T91_PATH2_OFF));
+        ck_ret(c, -T_EBADF, "T91 租约: renameat 坏旧 dirfd -> -EBADF");
+        (void)fcntl_call(c, (unsigned long)lfd, T_F_GETLEASE, 0UL);
+        ck_ret(c, (int32)T_WRLCK, "T91 租约: renameat 坏旧 dirfd 不打破租约");
+        (void)call(c, T_NR_RENAMEAT, (unsigned long)T_AT_FDCWD,
+                   u_ptr(T_PATH_OFF), 77UL, u_ptr(T91_PATH2_OFF));
+        ck_ret(c, -T_EBADF, "T91 租约: renameat 坏新 dirfd -> -EBADF");
+        (void)fcntl_call(c, (unsigned long)lfd, T_F_GETLEASE, 0UL);
+        ck_ret(c, (int32)T_WRLCK, "T91 租约: renameat 坏新 dirfd 不打破租约");
+
+        /* ARM 伪号在非 ARM 档同样分派 */
+        lfd = t91_lease_setup(c, "/t91a1.txt", T_WRLCK);
+        ck(lfd >= 3, "T91 租约: /t91a1.txt 设 WRLCK");
+        u_put_str(T_PATH_OFF, "/t91a1.txt");
+        (void)call(c, T_NR_ARM_UNLINK, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T91 租约: ARM unlink 成功回 0");
+        (void)fcntl_call(c, (unsigned long)lfd, T_F_GETLEASE, 0UL);
+        ck_ret(c, (int32)T_UNLCK, "T91 租约: ARM unlink 打破租约");
+
+        lfd = t91_lease_setup(c, "/t91a2", T_RDLCK);
+        ck(lfd >= 3, "T91 租约: /t91a2 设 RDLCK");
+        u_put_str(T_PATH_OFF, "/t91a2");
+        (void)call(c, T_NR_ARM_RMDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T91 租约: ARM rmdir 成功回 0");
+        (void)fcntl_call(c, (unsigned long)lfd, T_F_GETLEASE, 0UL);
+        ck_ret(c, (int32)T_UNLCK, "T91 租约: ARM rmdir 打破 RDLCK");
+
+        lfd = t91_lease_setup(c, "/t91a3.txt", T_WRLCK);
+        ck(lfd >= 3, "T91 租约: /t91a3.txt 设 WRLCK");
+        u_put_str(T_PATH_OFF, "/t91a3.txt");
+        u_put_str(T91_PATH2_OFF, "/t91a3n.txt");
+        (void)call(c, T_NR_ARM_RENAME, u_ptr(T_PATH_OFF),
+                   u_ptr(T91_PATH2_OFF), 0UL, 0UL);
+        ck_ret(c, 0, "T91 租约: ARM rename 成功回 0（旧路径）");
+        (void)fcntl_call(c, (unsigned long)lfd, T_F_GETLEASE, 0UL);
+        ck_ret(c, (int32)T_UNLCK, "T91 租约: ARM rename 打破旧路径租约");
+
+        lfd = t91_lease_setup(c, "/t91a4n.txt", T_WRLCK);
+        ck(lfd >= 3, "T91 租约: /t91a4n.txt 设 WRLCK");
+        u_put_str(T_PATH_OFF, "/t91a4.txt");
+        u_put_str(T91_PATH2_OFF, "/t91a4n.txt");
+        (void)call(c, T_NR_ARM_RENAME, u_ptr(T_PATH_OFF),
+                   u_ptr(T91_PATH2_OFF), 0UL, 0UL);
+        ck_ret(c, 0, "T91 租约: ARM rename 成功回 0（新路径）");
+        (void)fcntl_call(c, (unsigned long)lfd, T_F_GETLEASE, 0UL);
+        ck_ret(c, (int32)T_UNLCK, "T91 租约: ARM rename 打破新路径租约");
+
+        /* 投递：unlinkat 打破租约并向持有人（当前任务）铺 SIGIO 帧 */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_stat_mode = 0u;
+        g_stat_rc = 0;
+        g_stat_size = 4096u;
+        g_vfs_rc = 0;
+        g_restart_rc = -1;
+        g_frame_bytes = T_FRAME_BYTES;
+        ck(sig_install_flags(c, 29u, T_HANDLER, T_RESTORER, 0UL,
+                             T_SA_SIGINFO) == 0,
+           "T91 租约: 安装 SIGIO(29) 处理函数（SA_SIGINFO）");
+        lfd = open_as(c, 7, "/t91i.txt", 4096u);
+        ck(lfd >= 3, "T91 租约: 打开 /t91i.txt");
+        (void)fcntl_call(c, (unsigned long)lfd, T_F_SETLEASE,
+                         (unsigned long)T_WRLCK);
+        ck_ret(c, 0, "T91 租约: 设 WRLCK");
+        u_put_str(T_PATH_OFF, "/t91i.txt");
+        (void)call(c, T_NR_UNLINKAT, (unsigned long)T_AT_FDCWD,
+                   u_ptr(T_PATH_OFF), 0UL, 0UL);
+        ck_ret(c, 29, "T91 租约: unlinkat 打破租约投递 SIGIO(29)");
+        ck_u(c->reg[T_UREG_ERA], T_HANDLER, "T91 租约: era 指向 SIGIO handler");
+        ck_u(c->reg[T_UREG_RA], T_RESTORER, "T91 租约: ra 指向 restorer");
+        ck_u(u_get32(T_FSP_OFF + T_SI_OFF + 0u), 29u,
+             "T91 租约: si_signo=29");
+        ck_u(u_get32(T_FSP_OFF + T_SI_OFF + 8u), 128u,
+             "T91 租约: si_code=SI_KERNEL(128)");
+        (void)fcntl_call(c, (unsigned long)lfd, T_F_GETLEASE, 0UL);
+        ck_ret(c, (int32)T_UNLCK, "T91 租约: 投递后租约已清");
+    }
+
+    /* ---------- A3：syslog 空环 READ 阻塞 ---------- */
+    {
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_ring_len = 0u;
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        (void)call(c, T_NR_SYSLOG, 2UL, u_ptr(T11_BUF_OFF), 64UL, 0UL);
+#if defined(ARKRTOS_HOST_PORT_RESTART_VAR) || defined(ARKRTOS_HOST_NO_PORT_RESTART)
+        ck_pending(c, "T91 syslog: 空环 READ 登记重放（不写 a0）");
+        ck_u((unsigned long)g_block_calls, 1u,
+             "T91 syslog: 空环 READ 睡一个时间片");
+#else
+        ck_ret(c, 0, "T91 syslog: 端口不支持 restart 时空环 READ 回 0");
+        ck(g_block_calls == 0, "T91 syslog: 不支持 restart 时不睡");
+#endif
+        g_restart_rc = -1;
+        g_block_calls = 0;
+        (void)call(c, T_NR_SYSLOG, 2UL, u_ptr(T11_BUF_OFF), 64UL, 0UL);
+        ck_ret(c, 0, "T91 syslog: restart 不支持/失败时空环 READ 回 0");
+        ck(g_block_calls == 0, "T91 syslog: 未登记重放时不睡");
+
+        memcpy(g_ring_buf, "hi", 2u);
+        g_ring_len = 2u;
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        memset(&g_user[T11_BUF_OFF], 0, 8u);
+        (void)call(c, T_NR_SYSLOG, 2UL, u_ptr(T11_BUF_OFF), 64UL, 0UL);
+        ck_ret(c, 2, "T91 syslog: 非空环 READ 立即读回 2 字节");
+        ck_u((unsigned long)u_get8(T11_BUF_OFF), (unsigned long)'h',
+             "T91 syslog: READ 首字节 h");
+        ck_u((unsigned long)u_get8(T11_BUF_OFF + 1u), (unsigned long)'i',
+             "T91 syslog: READ 次字节 i");
+        ck(g_block_calls == 0, "T91 syslog: 有数据时不睡");
+
+        g_ring_len = 0u;
+        g_restart_rc = -1;
+        g_block_calls = 0;
+        (void)call(c, T_NR_SYSLOG, 2UL, u_ptr(T11_BUF_OFF), 0UL, 0UL);
+        ck_ret(c, 0, "T91 syslog: len=0 空环 READ 回 0");
+        ck(g_block_calls == 0, "T91 syslog: len=0 不睡");
+
+        g_ring_len = 0u;
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        (void)call(c, T_NR_SYSLOG, 3UL, u_ptr(T11_BUF_OFF), 64UL, 0UL);
+        ck_ret(c, 0, "T91 syslog: 空环 READ_ALL 仍回 0（不阻塞）");
+        ck(g_block_calls == 0, "T91 syslog: READ_ALL 不睡");
+
+        /* 有未屏蔽待投递信号时优先 -EINTR，不登记重放 */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_ring_len = 0u;
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        g_frame_bytes = T_FRAME_BYTES;
+        ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0,
+           "T91 syslog: SIGUSR1 装投递不到的处理函数");
+        (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+        g_block_calls = 0;
+        (void)call(c, T_NR_SYSLOG, 2UL, u_ptr(T11_BUF_OFF), 64UL, 0UL);
+        ck_ret(c, -T_EINTR, "T91 syslog: 空环 READ 遇待投递信号 -> -EINTR");
+        ck(g_block_calls == 0, "T91 syslog: 有信号要处理时不睡");
+        ck(sig_install_act(c, 10u, 1UL, 0UL, 0UL) == 0,
+           "T91 syslog: SIGUSR1 改 SIG_IGN");
+        (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    }
+
+    /* ---------- A4：inotify 显式 rm_watch 补 IN_IGNORED ---------- */
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    {
+        int32 ino;
+        int32 fd2;
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        t36_mocks();
+        ino = t36_init(c);
+        ck(ino >= 3, "T91 inotify: init -> fd");
+        ck(t36_watch(c, ino, "/a", T36_IN_DELETE) == 1,
+           "T91 inotify: watch /a -> wd 1");
+        ck(t36_watch(c, ino, "/b", T36_IN_DELETE) == 2,
+           "T91 inotify: watch /b -> wd 2");
+        ck(t36_rm(c, 99, 1) == -T_EBADF,
+           "T91 inotify: rm_watch 坏 fd -> -EBADF");
+        ck(t36_rd(c, ino, T36_BUF, 64UL) == -T_EAGAIN,
+           "T91 inotify: 坏 fd 不排事件");
+        fd2 = t36_open(c, "/t91f.txt", T_O_RDONLY);
+        ck(fd2 >= 3, "T91 inotify: 打开普通文件 fd");
+        ck(t36_rm(c, fd2, 1) == -T_EINVAL,
+           "T91 inotify: rm_watch 非 inotify fd -> -EINVAL");
+        ck(t36_rd(c, ino, T36_BUF, 64UL) == -T_EAGAIN,
+           "T91 inotify: 非 inotify fd 不排事件");
+        ck(t36_rm(c, ino, 3) == -T_EINVAL,
+           "T91 inotify: rm_watch 越界 wd -> -EINVAL");
+        ck(t36_rd(c, ino, T36_BUF, 64UL) == -T_EAGAIN,
+           "T91 inotify: 越界 wd 不排事件");
+        ck(t36_rm(c, ino, 0) == -T_EINVAL,
+           "T91 inotify: rm_watch wd=0 -> -EINVAL");
+        ck(t36_rd(c, ino, T36_BUF, 64UL) == -T_EAGAIN,
+           "T91 inotify: wd=0 不排事件");
+        ck(t36_rm(c, ino, 2) == 0, "T91 inotify: rm_watch wd 2 -> 0");
+        memset(&g_user[T36_BUF], 0xEE, 24u);
+        ck(t36_rd(c, ino, T36_BUF, 16UL) == 16,
+           "T91 inotify: rm_watch 补一条 16 字节事件");
+        t36_ck_hdr(T36_BUF, 2, T36_IN_IGNORED, 0u, 0u,
+                   "T91 inotify: rm_watch IN_IGNORED wd=2");
+        ck(t36_rd(c, ino, T36_BUF, 64UL) == -T_EAGAIN,
+           "T91 inotify: IGNORED 读完后队列空");
+        ck(t36_rm(c, ino, 2) == -T_EINVAL,
+           "T91 inotify: 同一 wd 再 rm_watch -> -EINVAL");
+        ck(t36_rd(c, ino, T36_BUF, 64UL) == -T_EAGAIN,
+           "T91 inotify: 失败 rm_watch 不排事件");
+    }
+#endif
+
+    /* ---------- B：ptrace PEEK/POKE/PEEKSIGINFO/SETSIGMASK ---------- */
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    {
+        t77_setup(c);
+
+        /* 未跟踪：PEEKDATA / POKEDATA / PEEKSIGINFO 都 -ESRCH */
+        (void)t77_call(c, T77_PEEKDATA, 2, 0UL, 0UL);
+        ck_ret(c, -T_ESRCH, "T91 ptrace: 未跟踪 PEEKDATA -> -ESRCH");
+        (void)t77_call(c, T77_POKEDATA, 2, 0UL, 0UL);
+        ck_ret(c, -T_ESRCH, "T91 ptrace: 未跟踪 POKEDATA -> -ESRCH");
+        t91_psi_args(T91_ARGS_OFF, 0ull, 1u, 4);
+        (void)t77_call(c, T77_PEEKSIGINFO, 2, u_ptr(T91_ARGS_OFF),
+                       u_ptr(T91_PSI_OFF));
+        ck_ret(c, -T_ESRCH, "T91 ptrace: 未跟踪 PEEKSIGINFO -> -ESRCH");
+
+        (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+        ck_ret(c, 0, "T91 ptrace: ATTACH 2 -> 0");
+
+        /* PEEK / POKE 按机器字读写 */
+        memset(&g_user[T91_MEM_OFF], 0, 32u);
+        u_put32(T91_MEM_OFF, 0x12345678u);
+        (void)t77_call(c, T77_PEEKDATA, 2, u_ptr(T91_MEM_OFF), 0UL);
+        ck((c->ret_written != 0) && (c->ret == 0x12345678UL),
+           "T91 ptrace: PEEKDATA 读回字");
+        (void)t77_call(c, T77_PEEKTEXT, 2, u_ptr(T91_MEM_OFF), 0UL);
+        ck((c->ret_written != 0) && (c->ret == 0x12345678UL),
+           "T91 ptrace: PEEKTEXT 读回字");
+        (void)t77_call(c, T77_POKEDATA, 2, u_ptr(T91_MEM_OFF),
+                       (unsigned long)0xAABBCCDDUL);
+        ck_ret(c, 0, "T91 ptrace: POKEDATA -> 0");
+        ck_u((unsigned long)u_get32(T91_MEM_OFF), 0xAABBCCDDu,
+             "T91 ptrace: POKEDATA 写入内存");
+        (void)t77_call(c, T77_POKETEXT, 2, u_ptr(T91_MEM_OFF + 4u),
+                       (unsigned long)0x01020304UL);
+        ck_ret(c, 0, "T91 ptrace: POKETEXT -> 0");
+        (void)t77_call(c, T77_PEEKDATA, 2, u_ptr(T91_MEM_OFF + 4u), 0UL);
+        ck((c->ret_written != 0) && (c->ret == 0x01020304UL),
+           "T91 ptrace: POKETEXT 后可读回");
+
+        /* 坏地址：空指针 / 窗口末 / 跨越窗口末端 */
+        (void)t77_call(c, T77_PEEKDATA, 2, 0UL, 0UL);
+        ck_ret(c, -T_EIO, "T91 ptrace: PEEKDATA NULL -> -EIO");
+        (void)t77_call(c, T77_PEEKDATA, 2, u_ptr(U_SIZE), 0UL);
+        ck_ret(c, -T_EIO, "T91 ptrace: PEEKDATA 窗口外 -> -EIO");
+        u_put32(U_SIZE - 4u, 0xDEADBEEFu);
+        (void)t77_call(c, T77_POKEDATA, 2, u_ptr(U_SIZE),
+                       (unsigned long)0x11223344UL);
+        ck_ret(c, -T_EIO, "T91 ptrace: POKEDATA 窗口外 -> -EIO");
+        (void)t77_call(c, T77_POKEDATA, 2, u_ptr(U_SIZE - 2u),
+                       (unsigned long)0x11223344UL);
+        ck_ret(c, -T_EIO, "T91 ptrace: POKEDATA 跨窗口末端 -> -EIO");
+        ck_u((unsigned long)u_get32(U_SIZE - 4u), 0xDEADBEEFu,
+             "T91 ptrace: 失败写入不动内存");
+
+        /* 非 tracer 任务：同三类请求都 -ESRCH */
+        arkrtos_current_task_id = 5;
+        (void)t77_call(c, T77_PEEKDATA, 2, u_ptr(T91_MEM_OFF), 0UL);
+        ck_ret(c, -T_ESRCH, "T91 ptrace: 非 tracer PEEKDATA -> -ESRCH");
+        (void)t77_call(c, T77_POKEDATA, 2, u_ptr(T91_MEM_OFF), 0UL);
+        ck_ret(c, -T_ESRCH, "T91 ptrace: 非 tracer POKEDATA -> -ESRCH");
+        (void)t77_call(c, T77_PEEKSIGINFO, 2, u_ptr(T91_ARGS_OFF),
+                       u_ptr(T91_PSI_OFF));
+        ck_ret(c, -T_ESRCH, "T91 ptrace: 非 tracer PEEKSIGINFO -> -ESRCH");
+        arkrtos_current_task_id = 7;
+
+        /* PEEKSIGINFO 参数面 */
+        (void)t77_call(c, T77_PEEKSIGINFO, 2, 0UL, u_ptr(T91_PSI_OFF));
+        ck_ret(c, -T_EFAULT, "T91 ptrace: PEEKSIGINFO args=NULL -> -EFAULT");
+        t91_psi_args(T91_ARGS_OFF, 0ull, 2u, 4);
+        (void)t77_call(c, T77_PEEKSIGINFO, 2, u_ptr(T91_ARGS_OFF),
+                       u_ptr(T91_PSI_OFF));
+        ck_ret(c, -T_EINVAL, "T91 ptrace: PEEKSIGINFO flags 未知位 -> -EINVAL");
+        t91_psi_args(T91_ARGS_OFF, 0ull, 1u, -1);
+        (void)t77_call(c, T77_PEEKSIGINFO, 2, u_ptr(T91_ARGS_OFF),
+                       u_ptr(T91_PSI_OFF));
+        ck_ret(c, -T_EINVAL, "T91 ptrace: PEEKSIGINFO nr<0 -> -EINVAL");
+        t91_psi_args(T91_ARGS_OFF, 0ull, 1u, 0);
+        (void)t77_call(c, T77_PEEKSIGINFO, 2, u_ptr(T91_ARGS_OFF), 0UL);
+        ck_ret(c, 0, "T91 ptrace: PEEKSIGINFO nr=0 -> 0");
+        t91_psi_args(T91_ARGS_OFF, 0ull, 0u, 4);
+        (void)t77_call(c, T77_PEEKSIGINFO, 2, u_ptr(T91_ARGS_OFF),
+                       u_ptr(T91_PSI_OFF));
+        ck_ret(c, 0, "T91 ptrace: PEEKSIGINFO flags=0 -> 0（私有队列恒空）");
+        t91_psi_args(T91_ARGS_OFF, 0ull, 1u, 2);
+        (void)t77_call(c, T77_PEEKSIGINFO, 2, u_ptr(T91_ARGS_OFF), 0UL);
+        ck_ret(c, -T_EFAULT, "T91 ptrace: PEEKSIGINFO 输出=NULL -> -EFAULT");
+        t91_psi_args(T91_ARGS_OFF, 0ull, 1u, 4);
+        (void)t77_call(c, T77_PEEKSIGINFO, 2, u_ptr(U_SIZE - 8u),
+                       u_ptr(T91_PSI_OFF));
+        ck_ret(c, -T_EFAULT,
+               "T91 ptrace: PEEKSIGINFO args 跨界 -> -EFAULT");
+
+        /* SETSIGMASK 屏蔽 10/12，KILL 只置 pending，PEEKSIGINFO 按号升序取 */
+        u_put64(T91_MASK_OFF, (1ull << 9) | (1ull << 11));
+        (void)t77_call(c, T77_SETSIGMASK, 2, 8UL, u_ptr(T91_MASK_OFF));
+        ck_ret(c, 0, "T91 ptrace: SETSIGMASK 屏蔽 SIGUSR1/SIGUSR2 -> 0");
+        (void)call(c, T_NR_KILL, 2UL, 10UL, 0UL, 0UL);
+        ck_ret(c, 0, "T91 ptrace: KILL 2 SIGUSR1 -> 0");
+        (void)call(c, T_NR_KILL, 2UL, 12UL, 0UL, 0UL);
+        ck_ret(c, 0, "T91 ptrace: KILL 2 SIGUSR2 -> 0");
+        memset(&g_user[T91_PSI_OFF], 0xEE, 256u);
+        t91_psi_args(T91_ARGS_OFF, 0ull, 1u, 8);
+        (void)t77_call(c, T77_PEEKSIGINFO, 2, u_ptr(T91_ARGS_OFF),
+                       u_ptr(T91_PSI_OFF));
+        ck_ret(c, 2, "T91 ptrace: PEEKSIGINFO 取到 2 条待投递信号");
+        ck_u((unsigned long)u_get32(T91_PSI_OFF + 0u), 10u,
+             "T91 ptrace: 条0 si_signo=10");
+        ck_u((unsigned long)u_get32(T91_PSI_OFF + 4u), 0u,
+             "T91 ptrace: 条0 si_errno=0");
+        ck_u((unsigned long)u_get32(T91_PSI_OFF + 8u), 0u,
+             "T91 ptrace: 条0 si_code=SI_USER(0)");
+        ck_u((unsigned long)u_get32(T91_PSI_OFF + T_SI_PID), 7u,
+             "T91 ptrace: 条0 si_pid=发送者 7");
+        ck_u((unsigned long)u_get32(T91_PSI_OFF + T_SI_PID + 4u), 0u,
+             "T91 ptrace: 条0 si_uid=0");
+        ck_u((unsigned long)u_get32(T91_PSI_OFF + 128u + 0u), 12u,
+             "T91 ptrace: 条1 si_signo=12");
+        ck_u((unsigned long)u_get32(T91_PSI_OFF + 128u + 4u), 0u,
+             "T91 ptrace: 条1 si_errno=0");
+        ck_u((unsigned long)u_get32(T91_PSI_OFF + 128u + 8u), 0u,
+             "T91 ptrace: 条1 si_code=0");
+        ck_u((unsigned long)u_get32(T91_PSI_OFF + 128u + T_SI_PID), 7u,
+             "T91 ptrace: 条1 si_pid=7");
+        ck_u((unsigned long)u_get32(T91_ARGS_OFF + 12u), 8u,
+             "T91 ptrace: PEEKSIGINFO 不写回 a.nr");
+        memset(&g_user[T91_PSI_OFF], 0xEE, 256u);
+        t91_psi_args(T91_ARGS_OFF, 1ull, 1u, 8);
+        (void)t77_call(c, T77_PEEKSIGINFO, 2, u_ptr(T91_ARGS_OFF),
+                       u_ptr(T91_PSI_OFF));
+        ck_ret(c, 1, "T91 ptrace: PEEKSIGINFO off=1 只回 1 条");
+        ck_u((unsigned long)u_get32(T91_PSI_OFF + 0u), 12u,
+             "T91 ptrace: off=1 条0 si_signo=12");
+        t91_psi_args(T91_ARGS_OFF, 10ull, 1u, 8);
+        (void)t77_call(c, T77_PEEKSIGINFO, 2, u_ptr(T91_ARGS_OFF),
+                       u_ptr(T91_PSI_OFF));
+        ck_ret(c, 0, "T91 ptrace: PEEKSIGINFO off 超出总数 -> 0");
+        t91_psi_args(T91_ARGS_OFF, 0ull, 0u, 8);
+        (void)t77_call(c, T77_PEEKSIGINFO, 2, u_ptr(T91_ARGS_OFF),
+                       u_ptr(T91_PSI_OFF));
+        ck_ret(c, 0, "T91 ptrace: PEEKSIGINFO flags=0 不返回 pending -> 0");
+        /* 输出缓冲只剩 128 字节：第一条写得下，第二条跨界 -> -EFAULT。 */
+        t91_psi_args(T91_ARGS_OFF, 0ull, 1u, 8);
+        (void)t77_call(c, T77_PEEKSIGINFO, 2, u_ptr(T91_ARGS_OFF),
+                       u_ptr(U_SIZE - 128u));
+        ck_ret(c, -T_EFAULT, "T91 ptrace: PEEKSIGINFO 第二条跨界 -> -EFAULT");
+    }
+#endif
+
+    /* ---- 夹具还原 ---- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    g_exit_calls = 0;
+    g_exit_code = -1;
+    g_exit_bysig = 0;
+    g_stat_mode = saved_stat_mode;
+    g_stat_size = saved_stat_size;
+    g_stat_rc = saved_stat_rc;
+    g_ms = saved_ms;
+    g_frame_bytes = saved_frame_bytes;
+    g_ring_len = saved_ring_len;
+    g_vfs_rc = saved_vfs_rc;
+    for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        arkrtos_task_table[i].status = saved_status[i];
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+        arkrtos_task_table[i].generation = saved_gen[i];
+#endif
+    }
+}
+
 /* T86-END */
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
@@ -72443,6 +73179,7 @@ int main(void)
     t_t86(&c);
     t_t89(&c);
     t_t90(&c);
+    t_t91(&c);
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     t87_sock_node(&c);
 #endif
