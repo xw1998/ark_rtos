@@ -712,6 +712,8 @@ out of its next syscall. Self-delivery still goes through the same path.
   signal), and `SIGCONT` clears pending stop bits 19..22 of the target and of the caller (a blocked
   pending stop signal is discarded); there is still no tty job-control source (no automatic
   `SIGTTIN`/`SIGTTOU` on background tty I/O).
+  **Since T93** `io_uring` `WAITID` reports `CLD_STOPPED`/`CLD_CONTINUED` with the same rules as
+  `waitid` (FORK tier; kept under `WNOWAIT`, consumed without it, job events do not reap children).
 - The frame includes the FPU area (measured on the 528 B profile); with the LSX
   profile the whole 1040 B block is copied too and the **vector area is measured
   separately** (two checks above). LASX (`$xr0..$xr31`) is not saved.
@@ -3249,4 +3251,9 @@ exists only in the `ARKRTOS_USE_PAGING_COW` tier (with private stack pages), and
 threads exist only in the `ARKRTOS_USE_LINUX_THREAD` tier (section 8.10, default off),
 and job control is a simplified real implementation in the FORK tier since T90
 (`SIGSTOP`/`SIGCONT`/`SIGKILL`), with `SIGTSTP`/`SIGTTIN`/`SIGTTOU` default stops and `SIGCONT`
-clearing pending stop bits added since T92 (still process-level with no tty source).
+clearing pending stop bits added since T92 (still process-level with no tty source). Since T93 socketpair implements `SO_RCVLOWAT`/`SO_RCVTIMEO`/`SO_SNDTIMEO` low-watermark
+blocking reads and send/receive timeouts, STREAM capacity follows the writer's `SO_SNDBUF`
+(`clamp(sndbuf/2, 256, 8192)`, `SO_RCVBUF` does not affect capacity), `io_uring` `WAITID`
+reports `CLD_STOPPED`/`CLD_CONTINUED` in the FORK tier like `waitid`, and the root cause of
+the pre-existing `imx6ul-linux` FAIL (`ARKRTOS_USE_LOG == 0` lock-free stub lacking a
+scheduler pin) is fixed.

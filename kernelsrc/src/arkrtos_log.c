@@ -622,6 +622,9 @@ int32 arkrtos_console_puts(const char *s)
 {
     int32  held;
     uint32 n = 0u;
+#if (ARKRTOS_USE_LOG == 0)
+    uint32 pinned = 0u;
+#endif
 
     if(s == 0)
     {
@@ -629,12 +632,30 @@ int32 arkrtos_console_puts(const char *s)
     }
 
     held = arkrtos_console_lock();
+#if (ARKRTOS_USE_LOG == 0)
+    /* 日志关档时 arkrtos_console_lock() 是不拿锁的桩（宿主用例把返回 0 钉死），
+     * 但「一行 = 一次调用」的原子性不能随日志开关丢掉：写者被节拍换出后，
+     * 另一个任务的行会插进这一行中间（实见 [LX] exec 被 [LX] hello 劈成两截，
+     * 门禁按行读判缺）。无锁档在这里自己压住任务切换；中断上下文不压
+     * ——那里本来就不发生任务切换。 */
+    if(arkrtos_interrupt_nest == 0u)
+    {
+        arkrtos_sched_lock_internal();
+        pinned = 1u;
+    }
+#endif
     while(*s != '\0')
     {
         arkrtos_board_putc(*s);     /* 板级出口负责 '\n' -> "\r\n" */
         s++;
         n++;
     }
+#if (ARKRTOS_USE_LOG == 0)
+    if(pinned != 0u)
+    {
+        arkrtos_sched_relax_internal();
+    }
+#endif
     if(held != 0)
     {
         arkrtos_console_unlock();

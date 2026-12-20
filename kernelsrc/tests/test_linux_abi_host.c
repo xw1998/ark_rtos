@@ -21370,8 +21370,11 @@ static void t_t23b(t_ctx *c)
     ck_ret(c, 0, "T23b socketpair(STREAM|NONBLOCK) 建对（写 EAGAIN）");
     u_get(T_DATA_OFF, fds, 8u);
     for(i = 0u; i < 256u; i++) { g_user[T_STR_OFF + i] = (uint8)0x41u; }
-    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 256UL, 0UL);
-    ck_ret(c, 256, "T23b STREAM NONBLOCK 写满 256");
+    for(i = 0u; i < 32u; i++)
+    {
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 256UL, 0UL);
+        ck_ret(c, 256, "T23b STREAM NONBLOCK 写满 8192");
+    }
     (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 1UL, 0UL);
     ck_ret(c, -T_EAGAIN, "T23b STREAM NONBLOCK 满缓冲再写 -EAGAIN");
 
@@ -21383,8 +21386,11 @@ static void t_t23b(t_ctx *c)
     ck_ret(c, 0, "T23b socketpair(STREAM) 建对（写 EINTR）");
     u_get(T_DATA_OFF, fds, 8u);
     for(i = 0u; i < 256u; i++) { g_user[T_STR_OFF + i] = (uint8)0x41u; }
-    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 256UL, 0UL);
-    ck_ret(c, 256, "T23b STREAM 写满 256（写 EINTR 前置）");
+    for(i = 0u; i < 32u; i++)
+    {
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 256UL, 0UL);
+        ck_ret(c, 256, "T23b STREAM 写满 8192（写 EINTR 前置）");
+    }
     ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0,
        "T23b STREAM 写侧给 SIGUSR1 装投递不到的处理函数");
     (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
@@ -21403,9 +21409,16 @@ static void t_t23b(t_ctx *c)
     ck_ret(c, 0, "T23b socketpair(STREAM) 建对（写降级 done>0）");
     u_get(T_DATA_OFF, fds, 8u);
     for(i = 0u; i < 300u; i++) { g_user[T_STR_OFF + i] = (uint8)(i & 0xFFu); }
+    for(i = 0u; i < 31u; i++)
+    {
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 256UL, 0UL);
+        ck_ret(c, 256, "T23b STREAM 写满 8192（短写前置）");
+    }
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 156UL, 0UL);
+    ck_ret(c, 156, "T23b STREAM 写满 8192（短写前置补 156）");
     g_block_calls = 0;
     (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 300UL, 0UL);
-    ck_ret(c, 256, "T23b STREAM 300 字节写满 256 后无重放端口：回已写 256（短写）");
+    ck_ret(c, 100, "T23b STREAM 300 字节写满 8192 后无重放端口：回已写 100（短写）");
     ck(g_block_calls == 0, "T23b 写降级时不睡");
 
     /* ---- 11) STREAM 写：满缓冲 + 降级（done==0）→ -ENOSYS ---- */
@@ -21416,8 +21429,11 @@ static void t_t23b(t_ctx *c)
     ck_ret(c, 0, "T23b socketpair(STREAM) 建对（写降级 done==0）");
     u_get(T_DATA_OFF, fds, 8u);
     for(i = 0u; i < 256u; i++) { g_user[T_STR_OFF + i] = (uint8)0x41u; }
-    (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 256UL, 0UL);
-    ck_ret(c, 256, "T23b STREAM 写满 256（写降级 done==0 前置）");
+    for(i = 0u; i < 32u; i++)
+    {
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 256UL, 0UL);
+        ck_ret(c, 256, "T23b STREAM 写满 8192（写降级 done==0 前置）");
+    }
     g_block_calls = 0;
     (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_STR_OFF), 1UL, 0UL);
     ck_ret(c, -T_ENOSYS, "T23b STREAM 满缓冲写无重放端口回 -ENOSYS");
@@ -65914,6 +65930,7 @@ static void __attribute__((unused)) t83_pipe_block(t_ctx *c)
     {
         int32 sa;
         int32 sb;
+        int   rk;
 
         /* (d1) STREAM 空读挂起重放 */
         fresh(c);
@@ -65940,17 +65957,22 @@ static void __attribute__((unused)) t83_pipe_block(t_ctx *c)
            "T83: STREAM 重放 CQE.user_data");
         ck(t83_eq(T83_DATA, "xyz", 3u), "T83: STREAM 重放读到 xyz");
 
-        /* (d2) STREAM WRITEV 跨重放 */
+        /* (d2) STREAM WRITEV 跨重放（T93：默认 cap 8192，设 SO_SNDBUF=1000
+         * 取最小 cap 2304，预填 2300 后第 1 段 4 字节刚好填满、第 2 段阻塞） */
         fresh(c);
         arkrtos_current_task_id = 7;
         g_restart_rc = 0;
         g_block_calls = 0;
         ring = t52_ring(c, &sq, &cq, &sqe);
         t83_sp(c, T83_SOCK_STREAM, &sa, &sb);
-        t83_fill(T83_BIG, 'x', 252u);
-        (void)call(c, T_NR_WRITE, (unsigned long)sa, u_ptr(T83_BIG), 252UL,
+        u_put32(T83_VAL, 1000u);
+        (void)call6(c, T_NR_SETSOCKOPT, (unsigned long)sa,
+                    (unsigned long)T_SOL_SOCKET, 7UL, u_ptr(T83_VAL), 4UL, 0UL);
+        ck_ret(c, 0, "T83: STREAM SO_SNDBUF=1000 -> 0");
+        t83_fill(T83_BIG, 'x', 2300u);
+        (void)call(c, T_NR_WRITE, (unsigned long)sa, u_ptr(T83_BIG), 2300UL,
                    0UL);
-        ck_ret(c, 252, "T83: STREAM 预填 252 字节");
+        ck_ret(c, 2300, "T83: STREAM 预填 2300 字节");
         u_put_str(T83_B2, "abcdefgh");
         t52_iov(T83_IOV, 0u, u_ptr(T83_B2), 4u);
         t52_iov(T83_IOV, 1u, u_ptr(T83_B2 + 4u), 4u);
@@ -65959,11 +65981,21 @@ static void __attribute__((unused)) t83_pipe_block(t_ctx *c)
                       (unsigned long long)u_ptr(T83_IOV), 2u, 0x8402ull, 0u);
         ck_pending(c, "T83: STREAM WRITEV 挂起");
         ck_u((unsigned long)g_block_calls, 1u, "T83: STREAM WRITEV 睡一次");
-        /* 同任务模拟另一执行流：fork 档 fd 表按任务分槽，不切任务号 */
+        /* 同任务模拟另一执行流：fork 档 fd 表按任务分槽，不切任务号；
+         * cap=2304 按 256 字节逐包读空，最后一包为 252 个 x + abcd */
+        for(rk = 0; rk < 8; rk++)
+        {
+            memset(&g_user[T83_DATA], 0, 256u);
+            (void)call(c, T_NR_READ, (unsigned long)sb, u_ptr(T83_DATA),
+                       256UL, 0UL);
+            ck_ret(c, 256, "T83: 另一任务读 STREAM 256 字节");
+            ck(t83_eqc(T83_DATA, 'x', 256u),
+               "T83: STREAM 满包 256 字节为 x");
+        }
         memset(&g_user[T83_DATA], 0, 256u);
         (void)call(c, T_NR_READ, (unsigned long)sb, u_ptr(T83_DATA), 256UL,
                    0UL);
-        ck_ret(c, 256, "T83: 另一任务读 STREAM 256 字节");
+        ck_ret(c, 256, "T83: 另一任务读 STREAM 最后一包 256 字节");
         ck(t83_eqc(T83_DATA, 'x', 252u), "T83: STREAM 前 252 字节为 x");
         ck(t83_eq(T83_DATA + 252u, "abcd", 4u),
            "T83: STREAM 第 1 段 abcd 已写入");
@@ -66912,6 +66944,15 @@ static void __attribute__((unused)) t83_extra(t_ctx *c)
                   (unsigned long long)u_ptr(T83_IOV), 1u, 0x8925ull, 0u) ==
            -T_EAGAIN,
            "T83: 非阻塞空 STREAM READV -> -EAGAIN");
+        /* T93：默认 cap 8192，设 SO_SNDBUF=1000 取最小 cap 2304 后预填 2048 */
+        u_put32(T83_VAL, 1000u);
+        (void)call6(c, T_NR_SETSOCKOPT, (unsigned long)sa,
+                    (unsigned long)T_SOL_SOCKET, 7UL, u_ptr(T83_VAL), 4UL, 0UL);
+        ck_ret(c, 0, "T83: 非阻塞 STREAM SO_SNDBUF=1000 -> 0");
+        t83_fill(T83_BIG, 'm', 2048u);
+        (void)call(c, T_NR_WRITE, (unsigned long)sa, u_ptr(T83_BIG), 2048UL,
+                   0UL);
+        ck_ret(c, 2048, "T83: 非阻塞 STREAM 预填 2048");
         t83_fill(T83_BIG, 'm', 256u);
         t52_iov(T83_IOV, 0u, u_ptr(T83_BIG), 256u);
         t52_iov(T83_IOV, 1u, u_ptr(T83_DATA), 1u);
@@ -66926,9 +66967,15 @@ static void __attribute__((unused)) t83_extra(t_ctx *c)
         g_block_calls = 0;
         ring = t52_ring(c, &sq, &cq, &sqe);
         t83_sp(c, T83_SOCK_STREAM | T83_SOCK_NONBLOCK, &sa, &sb);
-        t83_fill(T83_BIG, 'm', 200u);
-        (void)call(c, T_NR_WRITE, (unsigned long)sa, u_ptr(T83_BIG), 200UL, 0UL);
-        ck_ret(c, 200, "T83: 非阻塞 STREAM 预填 200");
+        /* T93：设 SO_SNDBUF=1000 取 cap 2304，预填 2248 后写 100 只进 56 */
+        u_put32(T83_VAL, 1000u);
+        (void)call6(c, T_NR_SETSOCKOPT, (unsigned long)sa,
+                    (unsigned long)T_SOL_SOCKET, 7UL, u_ptr(T83_VAL), 4UL, 0UL);
+        ck_ret(c, 0, "T83: 非阻塞 STREAM2 SO_SNDBUF=1000 -> 0");
+        t83_fill(T83_BIG, 'm', 2248u);
+        (void)call(c, T_NR_WRITE, (unsigned long)sa, u_ptr(T83_BIG), 2248UL,
+                   0UL);
+        ck_ret(c, 2248, "T83: 非阻塞 STREAM 预填 2248");
         t52_iov(T83_IOV, 0u, u_ptr(T83_BIG), 100u);
         ck(t83_go(c, ring, sq, cq, sqe, T83_OP_WRITEV, sa, 0ull,
                   (unsigned long long)u_ptr(T83_IOV), 1u, 0x8927ull, 0u) ==
@@ -74151,6 +74198,1631 @@ static void t_t92(t_ctx *c)
     }
 }
 
+/* ================================================== T93：§3.2 剩余语义欠账收口
+ * socketpair 低水位阻塞读与 SO_RCVTIMEO、SO_SNDTIMEO 写超时、STREAM 容量随
+ * SO_SNDBUF、SOL_SOCKET 选项语义、SO_LINGER 关闭实测，以及 FORK 档 io_uring
+ * WAITID 作业事件（停住/继续/退出）。判据见
+ * docs/Linux二进制100%兼容-T93-§3.2剩余语义欠账收口VI-选型与判据.md §2。 */
+#define T93_SO_SNDBUF        (7u)
+#define T93_SO_RCVBUF        (8u)
+#define T93_SO_LINGER        (13u)
+#define T93_SO_RCVLOWAT      (18u)
+#define T93_SO_SNDLOWAT      (19u)
+#define T93_SO_RCVTIMEO      (20u)
+#define T93_SO_SNDTIMEO      (21u)
+#define T93_EDOM             (33)
+#define T93_P_PID            (1u)
+#define T93_CLD_STOPPED      (5u)
+#define T93_CLD_CONTINUED    (6u)
+#define T93_SIGTSTP          (20u)
+#define T93_SIGCONT_NUM      (18u)
+#define T93_VAL_OFF          (0x5E00u)
+#define T93_TV_OFF           (0x5E40u)
+#define T93_LEN_OFF          (0x5E80u)
+#define T93_FDS_OFF          (0x5F00u)
+#define T93_SBUF_OFF         (0x20000u)
+#define T93_DBUF_OFF         (0x24000u)
+#define T93_TV_SZ            ((T_ABI_ILP32 == 1) ? 8u : 16u)
+
+/* 端口能否重放由用例控制：NO_PORT_RESTART 档由用例给桩，PORT_RESTART_VAR
+ * 档由实现读 g_restart_rc；两档都没有时缺省实现恒回 -1（-ENOSYS 分支）。 */
+#if defined(ARKRTOS_HOST_NO_PORT_RESTART) || defined(ARKRTOS_HOST_PORT_RESTART_VAR)
+#define T93_CAN_REPLAY       (1)
+#else
+#define T93_CAN_REPLAY       (0)
+#endif
+
+#if (T93_CAN_REPLAY == 1)
+static void t93_pend(t_ctx *c, const char *what)
+{
+    g_checks++;
+    if(c->ret_written != 0)
+    {
+        g_fails++;
+        printf("FAIL %s: ret written %d, want pending (line %d)\n",
+               what, (int)(int32)c->ret, __LINE__);
+    }
+}
+#endif
+
+static uint8 t93_pat(uint32 i)
+{
+    return (uint8)((((i >> 8) * 17u) + (i & 0xFFu)) & 0xFFu);
+}
+
+static void t93_fill(uint32 off, uint32 n)
+{
+    uint32 i;
+
+    for(i = 0u; i < n; i++) { g_user[off + i] = t93_pat(i); }
+}
+
+static uint8 t93_bytes_ok(uint32 off, uint32 n)
+{
+    uint32 i;
+
+    for(i = 0u; i < n; i++)
+    {
+        if(g_user[off + i] != t93_pat(i)) { return 0u; }
+    }
+    return 1u;
+}
+
+static void t93_mkpair(t_ctx *c, int32 *fds, unsigned long type,
+                       const char *what)
+{
+    memset(&g_user[T93_FDS_OFF], 0, 8u);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX, type, 0UL,
+               u_ptr(T93_FDS_OFF));
+    ck_ret(c, 0, what);
+    u_get(T93_FDS_OFF, fds, 8u);
+}
+
+static void t93_setint(t_ctx *c, int32 fd, uint32 opt, int32 v,
+                       unsigned long len)
+{
+    u_put32(T93_VAL_OFF, (uint32)v);
+    (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fd,
+                (unsigned long)T_SOL_SOCKET, (unsigned long)opt,
+                u_ptr(T93_VAL_OFF), len);
+}
+
+static void t93_getopt(t_ctx *c, int32 fd, uint32 opt, uint32 len)
+{
+    memset(&g_user[T93_VAL_OFF], 0xEE, 8u);
+    u_put32(T93_LEN_OFF, len);
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fd,
+                (unsigned long)T_SOL_SOCKET, (unsigned long)opt,
+                u_ptr(T93_VAL_OFF), u_ptr(T93_LEN_OFF));
+}
+
+static void t93_tv_put(int32 sec, int32 usec)
+{
+#if (T_ABI_ILP32 == 1)
+    u_put32(T93_TV_OFF, (uint32)sec);
+    u_put32(T93_TV_OFF + 4u, (uint32)usec);
+#else
+    u_put64(T93_TV_OFF, (unsigned long long)(long long)sec);
+    u_put64(T93_TV_OFF + 8u, (unsigned long long)(long long)usec);
+#endif
+}
+
+static void t93_set_tv(t_ctx *c, int32 fd, uint32 opt, int32 sec, int32 usec,
+                       unsigned long len)
+{
+    t93_tv_put(sec, usec);
+    (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fd,
+                (unsigned long)T_SOL_SOCKET, (unsigned long)opt,
+                u_ptr(T93_TV_OFF), len);
+}
+
+static void t93_get_tv(t_ctx *c, int32 fd, uint32 opt, uint32 len)
+{
+    memset(&g_user[T93_VAL_OFF], 0xEE, 16u);
+    u_put32(T93_LEN_OFF, len);
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fd,
+                (unsigned long)T_SOL_SOCKET, (unsigned long)opt,
+                u_ptr(T93_VAL_OFF), u_ptr(T93_LEN_OFF));
+}
+
+static long long t93_tv_sec(uint32 off)
+{
+#if (T_ABI_ILP32 == 1)
+    return (long long)(int32)u_get32(off);
+#else
+    return (long long)u_get64(off);
+#endif
+}
+
+static long long t93_tv_usec(uint32 off)
+{
+#if (T_ABI_ILP32 == 1)
+    return (long long)(int32)u_get32(off + 4u);
+#else
+    return (long long)u_get64(off + 8u);
+#endif
+}
+
+static void t93_fl(t_ctx *c, int32 fd, unsigned long fl, const char *what)
+{
+    (void)fcntl_call(c, (unsigned long)fd, T_F_SETFL, fl);
+    ck_ret(c, 0, what);
+}
+
+static void t93_scene(t_ctx *c)
+{
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    g_block_ms = 0u;
+    g_wake_calls = 0;
+    g_wake_last = 0;
+    g_ms = 1000u;
+    g_ms_step = 0u;
+}
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+static void t93_si_chk(uint32 off, uint32 code, uint32 status,
+                       uint32 pid, const char *what)
+{
+    g_checks++;
+    if((u_get32(off + 0u) != 17u) || (u_get32(off + 4u) != 0u) ||
+       (u_get32(off + 8u) != code) ||
+       (u_get32(off + T13_SI_PID) != pid) ||
+       (u_get32(off + T13_SI_PID + 4u) != 0u) ||
+       (u_get32(off + T13_SI_STATUS) != status))
+    {
+        g_fails++;
+        printf("FAIL %s: signo=%u errno=%u code=%u pid=%u uid=%u status=%u"
+               " want code=%u pid=%u status=%u (line %d)\n", what,
+               (unsigned)u_get32(off + 0u), (unsigned)u_get32(off + 4u),
+               (unsigned)u_get32(off + 8u),
+               (unsigned)u_get32(off + T13_SI_PID),
+               (unsigned)u_get32(off + T13_SI_PID + 4u),
+               (unsigned)u_get32(off + T13_SI_STATUS),
+               (unsigned)code, (unsigned)pid, (unsigned)status, __LINE__);
+    }
+}
+
+static void t93_si_zero_chk(uint32 off, const char *what)
+{
+    uint32 i;
+
+    g_checks++;
+    for(i = 0u; i < 128u; i++)
+    {
+        if(g_user[off + i] != 0u)
+        {
+            g_fails++;
+            printf("FAIL %s: siginfo[%u]=%u want 0 (line %d)\n",
+                   what, (unsigned)i, (unsigned)g_user[off + i], __LINE__);
+            return;
+        }
+    }
+}
+
+static void t93_job_chk(int32 tid, uint32 stopped, uint32 reported,
+                        uint32 cont, const char *what)
+{
+    uint32 st = (uint32)arkrtos_linux_abi_job_state(tid);
+    uint32 want = stopped | (reported << 1) | (cont << 2);
+
+    ck_u((unsigned long)(st & 7u), (unsigned long)want, what);
+}
+
+/* 让子任务 2 进入作业停住态（SIGTSTP 在它下一次系统调用返回时生效）。 */
+static void t93_stop_child(t_ctx *c)
+{
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    g_exit_calls = 0;
+    g_exit_bysig = 0;
+    (void)call(c, T_NR_KILL, 2UL, (unsigned long)T93_SIGTSTP, 0UL, 0UL);
+    ck_ret(c, 0, "T93: KILL 2 SIGTSTP -> 0");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T93: 停住子任务 GETPID -> 2");
+    ck_u((unsigned long)g_block_calls, 1u, "T93: 停住子任务睡一次");
+    arkrtos_current_task_id = 7;
+}
+#endif /* ARKRTOS_USE_LINUX_FORK == 1 */
+
+static void t_t93(t_ctx *c)
+{
+    uint32 i;
+    uint32 saved_stat_mode    = g_stat_mode;
+    uint32 saved_stat_size    = g_stat_size;
+    int32  saved_stat_rc      = g_stat_rc;
+    uint32 saved_ms           = g_ms;
+    uint32 saved_ms_step      = g_ms_step;
+    uint32 saved_frame_bytes  = g_frame_bytes;
+    uint32 saved_ring_len     = g_ring_len;
+    int32  saved_vfs_rc       = g_vfs_rc;
+    int32  saved_wake_calls   = g_wake_calls;
+    int32  saved_wake_last    = g_wake_last;
+    uint32 saved_block_ms     = g_block_ms;
+    arkrtos_task_status_t saved_status[ARKRTOS_TASK_MAX_NUM];
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    uint32 saved_gen[ARKRTOS_TASK_MAX_NUM];
+#endif
+    int32  fds[2];
+    uint32 saved_close_ms;
+
+    for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        saved_status[i] = arkrtos_task_table[i].status;
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+        saved_gen[i] = arkrtos_task_table[i].generation;
+#endif
+    }
+
+    /* ---------------- A1：SOL_SOCKET 选项语义（全档） ---------------- */
+    {
+        t93_scene(c);
+        t93_mkpair(c, fds, (unsigned long)T_SOCK_STREAM,
+                   "T93 A1: socketpair(STREAM) -> 0");
+
+        t93_getopt(c, fds[0], T93_SO_RCVLOWAT, 4u);
+        ck_ret(c, 0, "T93 A1: 默认 RCVLOWAT 读 -> 0");
+        ck_u((unsigned long)u_get32(T93_LEN_OFF), 4u,
+             "T93 A1: 默认 RCVLOWAT len=4");
+        ck_u((unsigned long)u_get32(T93_VAL_OFF), 1u,
+             "T93 A1: 默认 RCVLOWAT=1");
+
+        t93_getopt(c, fds[0], T93_SO_SNDLOWAT, 4u);
+        ck_ret(c, 0, "T93 A1: 默认 SNDLOWAT 读 -> 0");
+        ck_u((unsigned long)u_get32(T93_LEN_OFF), 4u,
+             "T93 A1: 默认 SNDLOWAT len=4");
+        ck_u((unsigned long)u_get32(T93_VAL_OFF), 1u,
+             "T93 A1: 默认 SNDLOWAT=1");
+
+        t93_get_tv(c, fds[0], T93_SO_RCVTIMEO, T93_TV_SZ);
+        ck_ret(c, 0, "T93 A1: 默认 RCVTIMEO 读 -> 0");
+        ck_u((unsigned long)u_get32(T93_LEN_OFF), T93_TV_SZ,
+             "T93 A1: 默认 RCVTIMEO len=sizeof(timeval)");
+        ck((t93_tv_sec(T93_VAL_OFF) == 0LL) &&
+           (t93_tv_usec(T93_VAL_OFF) == 0LL),
+           "T93 A1: 默认 RCVTIMEO={0,0}");
+
+        t93_get_tv(c, fds[0], T93_SO_SNDTIMEO, T93_TV_SZ);
+        ck_ret(c, 0, "T93 A1: 默认 SNDTIMEO 读 -> 0");
+        ck_u((unsigned long)u_get32(T93_LEN_OFF), T93_TV_SZ,
+             "T93 A1: 默认 SNDTIMEO len=sizeof(timeval)");
+        ck((t93_tv_sec(T93_VAL_OFF) == 0LL) &&
+           (t93_tv_usec(T93_VAL_OFF) == 0LL),
+           "T93 A1: 默认 SNDTIMEO={0,0}");
+
+        t93_setint(c, fds[0], T93_SO_RCVLOWAT, 0, 4UL);
+        ck_ret(c, 0, "T93 A1: RCVLOWAT=0 -> 0");
+        t93_getopt(c, fds[0], T93_SO_RCVLOWAT, 4u);
+        ck_ret(c, 0, "T93 A1: RCVLOWAT=0 读回 -> 0");
+        ck_u((unsigned long)u_get32(T93_VAL_OFF), 1u,
+             "T93 A1: RCVLOWAT=0 规范成 1");
+
+        t93_setint(c, fds[0], T93_SO_RCVLOWAT, 5, 4UL);
+        ck_ret(c, 0, "T93 A1: RCVLOWAT=5 -> 0");
+        t93_getopt(c, fds[0], T93_SO_RCVLOWAT, 4u);
+        ck_ret(c, 0, "T93 A1: RCVLOWAT=5 读回 -> 0");
+        ck_u((unsigned long)u_get32(T93_VAL_OFF), 5u,
+             "T93 A1: RCVLOWAT=5");
+
+        t93_setint(c, fds[0], T93_SO_RCVLOWAT, -1, 4UL);
+        ck_ret(c, 0, "T93 A1: RCVLOWAT=-1 -> 0");
+        t93_getopt(c, fds[0], T93_SO_RCVLOWAT, 4u);
+        ck_ret(c, 0, "T93 A1: RCVLOWAT=-1 读回 -> 0");
+        ck_u((unsigned long)u_get32(T93_VAL_OFF), 0x7FFFFFFFu,
+             "T93 A1: RCVLOWAT=-1 钳到 0x7FFFFFFF");
+
+        t93_setint(c, fds[0], T93_SO_RCVLOWAT, 0x7FFFFFFF, 4UL);
+        ck_ret(c, 0, "T93 A1: RCVLOWAT=0x7FFFFFFF -> 0");
+        t93_getopt(c, fds[0], T93_SO_RCVLOWAT, 4u);
+        ck_ret(c, 0, "T93 A1: RCVLOWAT=0x7FFFFFFF 读回 -> 0");
+        ck_u((unsigned long)u_get32(T93_VAL_OFF), 0x7FFFFFFFu,
+             "T93 A1: RCVLOWAT=0x7FFFFFFF 保真");
+
+        t93_setint(c, fds[0], T93_SO_RCVLOWAT, (int32)(-2147483647 - 1),
+                   4UL);
+        ck_ret(c, 0, "T93 A1: RCVLOWAT=INT_MIN -> 0");
+        t93_getopt(c, fds[0], T93_SO_RCVLOWAT, 4u);
+        ck_ret(c, 0, "T93 A1: RCVLOWAT=INT_MIN 读回 -> 0");
+        ck_u((unsigned long)u_get32(T93_VAL_OFF), 0x7FFFFFFFu,
+             "T93 A1: RCVLOWAT=INT_MIN 钳到 0x7FFFFFFF");
+
+        t93_setint(c, fds[0], T93_SO_RCVLOWAT, 5, 4UL);
+        ck_ret(c, 0, "T93 A1: RCVLOWAT=5（短读前置）-> 0");
+        t93_getopt(c, fds[0], T93_SO_RCVLOWAT, 2u);
+        ck_ret(c, 0, "T93 A1: RCVLOWAT 短读 len=2 -> 0");
+        ck_u((unsigned long)u_get32(T93_LEN_OFF), 2u,
+             "T93 A1: RCVLOWAT 短读 len 回填 2");
+        ck_u((unsigned long)g_user[T93_VAL_OFF], 5u,
+             "T93 A1: RCVLOWAT 短读 byte0=5");
+        ck_u((unsigned long)g_user[T93_VAL_OFF + 1u], 0u,
+             "T93 A1: RCVLOWAT 短读 byte1=0");
+        ck_u((unsigned long)g_user[T93_VAL_OFF + 2u], 0xEEu,
+             "T93 A1: RCVLOWAT 短读不越界写");
+
+        t93_setint(c, fds[0], T93_SO_SNDLOWAT, 5, 4UL);
+        ck_ret(c, -T_ENOPROTOOPT,
+               "T93 A1: SNDLOWAT 只读 set -> -ENOPROTOOPT");
+
+        t93_setint(c, fds[0], T93_SO_RCVLOWAT, 5, 2UL);
+        ck_ret(c, -T_EINVAL, "T93 A1: RCVLOWAT set len=2 -> -EINVAL");
+        t93_setint(c, fds[0], T93_SO_RCVLOWAT, 5, 0UL);
+        ck_ret(c, -T_EINVAL, "T93 A1: RCVLOWAT set len=0 -> -EINVAL");
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET,
+                    (unsigned long)T93_SO_RCVLOWAT, 0UL, 4UL);
+        ck_ret(c, -T_EFAULT, "T93 A1: RCVLOWAT set optval=0 -> -EFAULT");
+
+        t93_set_tv(c, fds[0], T93_SO_RCVTIMEO, 0, 150000, 4UL);
+        ck_ret(c, -T_EINVAL, "T93 A1: RCVTIMEO set len=4 -> -EINVAL");
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET,
+                    (unsigned long)T93_SO_RCVTIMEO, 0UL,
+                    (unsigned long)T93_TV_SZ);
+        ck_ret(c, -T_EFAULT, "T93 A1: RCVTIMEO set optval=0 -> -EFAULT");
+        t93_set_tv(c, fds[0], T93_SO_RCVTIMEO, 0, -1, T93_TV_SZ);
+        ck_ret(c, -T93_EDOM, "T93 A1: RCVTIMEO usec=-1 -> -EDOM");
+        t93_set_tv(c, fds[0], T93_SO_RCVTIMEO, 0, 1000000, T93_TV_SZ);
+        ck_ret(c, -T93_EDOM, "T93 A1: RCVTIMEO usec=1000000 -> -EDOM");
+
+        t93_set_tv(c, fds[0], T93_SO_RCVTIMEO, -5, 0, T93_TV_SZ);
+        ck_ret(c, 0, "T93 A1: RCVTIMEO sec=-5 -> 0");
+        t93_get_tv(c, fds[0], T93_SO_RCVTIMEO, T93_TV_SZ);
+        ck_ret(c, 0, "T93 A1: RCVTIMEO sec=-5 读回 -> 0");
+        ck((t93_tv_sec(T93_VAL_OFF) == 0LL) &&
+           (t93_tv_usec(T93_VAL_OFF) == 0LL),
+           "T93 A1: RCVTIMEO sec<0 归零");
+
+        t93_set_tv(c, fds[0], T93_SO_RCVTIMEO, -5, 100, T93_TV_SZ);
+        ck_ret(c, 0, "T93 A1: RCVTIMEO sec=-5 usec=100 -> 0");
+        t93_get_tv(c, fds[0], T93_SO_RCVTIMEO, T93_TV_SZ);
+        ck_ret(c, 0, "T93 A1: RCVTIMEO sec=-5 usec=100 读回 -> 0");
+        ck((t93_tv_sec(T93_VAL_OFF) == 0LL) &&
+           (t93_tv_usec(T93_VAL_OFF) == 0LL),
+           "T93 A1: RCVTIMEO sec<0 整个归零");
+
+        t93_set_tv(c, fds[0], T93_SO_RCVTIMEO, 2, 500000, T93_TV_SZ);
+        ck_ret(c, 0, "T93 A1: RCVTIMEO={2,500000} -> 0");
+        t93_set_tv(c, fds[0], T93_SO_RCVTIMEO, 0, 0, T93_TV_SZ);
+        ck_ret(c, 0, "T93 A1: RCVTIMEO 清零 -> 0");
+        t93_get_tv(c, fds[0], T93_SO_RCVTIMEO, T93_TV_SZ);
+        ck_ret(c, 0, "T93 A1: RCVTIMEO 清零读回 -> 0");
+        ck((t93_tv_sec(T93_VAL_OFF) == 0LL) &&
+           (t93_tv_usec(T93_VAL_OFF) == 0LL),
+           "T93 A1: RCVTIMEO 清零后 {0,0}");
+
+        t93_set_tv(c, fds[0], T93_SO_RCVTIMEO, 0, 999999, T93_TV_SZ);
+        ck_ret(c, 0, "T93 A1: RCVTIMEO={0,999999} -> 0");
+        t93_get_tv(c, fds[0], T93_SO_RCVTIMEO, T93_TV_SZ);
+        ck_ret(c, 0, "T93 A1: RCVTIMEO={0,999999} 读回 -> 0");
+        ck((t93_tv_sec(T93_VAL_OFF) == 1LL) &&
+           (t93_tv_usec(T93_VAL_OFF) == 0LL),
+           "T93 A1: RCVTIMEO={0,999999} 进位成 {1,0}");
+
+        t93_set_tv(c, fds[0], T93_SO_RCVTIMEO, 0, 200000, T93_TV_SZ);
+        ck_ret(c, 0, "T93 A1: RCVTIMEO={0,200000} -> 0");
+        t93_get_tv(c, fds[0], T93_SO_RCVTIMEO, T93_TV_SZ);
+        ck_ret(c, 0, "T93 A1: RCVTIMEO={0,200000} 读回 -> 0");
+        ck((t93_tv_sec(T93_VAL_OFF) == 0LL) &&
+           (t93_tv_usec(T93_VAL_OFF) == 200000LL),
+           "T93 A1: RCVTIMEO={0,200000} 保真");
+
+        t93_set_tv(c, fds[0], T93_SO_RCVTIMEO, 1, 200000, T93_TV_SZ);
+        ck_ret(c, 0, "T93 A1: RCVTIMEO={1,200000} -> 0");
+        t93_get_tv(c, fds[0], T93_SO_RCVTIMEO, 2u);
+        ck_ret(c, 0, "T93 A1: RCVTIMEO 短读 len=2 -> 0");
+        ck_u((unsigned long)u_get32(T93_LEN_OFF), 2u,
+             "T93 A1: RCVTIMEO 短读 len 回填 2");
+        ck_u((unsigned long)g_user[T93_VAL_OFF], 1u,
+             "T93 A1: RCVTIMEO 短读 byte0=1");
+        ck_u((unsigned long)g_user[T93_VAL_OFF + 1u], 0u,
+             "T93 A1: RCVTIMEO 短读 byte1=0");
+        ck_u((unsigned long)g_user[T93_VAL_OFF + 2u], 0xEEu,
+             "T93 A1: RCVTIMEO 短读不越界写");
+
+        t93_get_tv(c, fds[0], T93_SO_RCVTIMEO, 0u);
+        ck_ret(c, 0, "T93 A1: RCVTIMEO len=0 -> 0");
+        ck_u((unsigned long)u_get32(T93_LEN_OFF), 0u,
+             "T93 A1: RCVTIMEO len=0 回填 0");
+        ck_u((unsigned long)g_user[T93_VAL_OFF], 0xEEu,
+             "T93 A1: RCVTIMEO len=0 不写 val");
+
+        t93_set_tv(c, fds[0], T93_SO_SNDTIMEO, 3, 250000, T93_TV_SZ);
+        ck_ret(c, 0, "T93 A1: SNDTIMEO={3,250000} -> 0");
+        t93_get_tv(c, fds[0], T93_SO_SNDTIMEO, T93_TV_SZ);
+        ck_ret(c, 0, "T93 A1: SNDTIMEO 读回 -> 0");
+        ck((t93_tv_sec(T93_VAL_OFF) == 3LL) &&
+           (t93_tv_usec(T93_VAL_OFF) == 250000LL),
+           "T93 A1: SNDTIMEO={3,250000} 保真");
+        t93_set_tv(c, fds[0], T93_SO_SNDTIMEO, 0, 1000000, T93_TV_SZ);
+        ck_ret(c, -T93_EDOM, "T93 A1: SNDTIMEO usec=1000000 -> -EDOM");
+
+        /* T93 A1：getsockopt 收发超时的 EFAULT 分支 */
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET,
+                    (unsigned long)T93_SO_RCVTIMEO,
+                    u_ptr(T93_VAL_OFF), 0x100UL);
+        ck_ret(c, -T_EFAULT, "T93 A1: RCVTIMEO get lenp 坏指针 -> -EFAULT");
+        u_put32(T93_LEN_OFF, (uint32)T93_TV_SZ);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET,
+                    (unsigned long)T93_SO_SNDTIMEO,
+                    0UL, u_ptr(T93_LEN_OFF));
+        ck_ret(c, -T_EFAULT, "T93 A1: SNDTIMEO get val=0 len>0 -> -EFAULT");
+        u_put32(T93_LEN_OFF, (uint32)T93_TV_SZ);
+        g_to_budget = 1;
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET,
+                    (unsigned long)T93_SO_RCVTIMEO,
+                    u_ptr(T93_VAL_OFF), u_ptr(T93_LEN_OFF));
+        g_to_budget = -1;
+        ck_ret(c, -T_EFAULT, "T93 A1: RCVTIMEO get 回写 lenp 失败 -> -EFAULT");
+    }
+
+    /* ---------------- A2：低水位阻塞读 + SO_RCVTIMEO ---------------- */
+    {
+        /* S1：3 < lowat5，150ms 超时返回已到的 3 字节 */
+        t93_scene(c);
+        t93_mkpair(c, fds, (unsigned long)T_SOCK_STREAM,
+                   "T93 A2 S1: socketpair(STREAM) -> 0");
+        t93_setint(c, fds[0], T93_SO_RCVLOWAT, 5, 4UL);
+        ck_ret(c, 0, "T93 A2 S1: RCVLOWAT=5 -> 0");
+        t93_set_tv(c, fds[0], T93_SO_RCVTIMEO, 0, 150000, T93_TV_SZ);
+        ck_ret(c, 0, "T93 A2 S1: RCVTIMEO=150ms -> 0");
+        t93_fill(T93_SBUF_OFF, 3u);
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T93_SBUF_OFF),
+                   3UL, 0UL);
+        ck_ret(c, 3, "T93 A2 S1: 写 3 字节 -> 3");
+#if (T93_CAN_REPLAY == 1)
+        g_block_calls = 0;
+        g_block_ms = 0u;
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
+                   16UL, 0UL);
+        t93_pend(c, "T93 A2 S1: 3<lowat5 第一次读挂起");
+        ck_u((unsigned long)g_block_calls, 1u, "T93 A2 S1: 挂起睡一次");
+        ck_u((unsigned long)g_block_ms, 100u, "T93 A2 S1: 睡眠片 100ms");
+        g_ms += 100u;
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
+                   16UL, 0UL);
+        t93_pend(c, "T93 A2 S1: 未到 150ms 再挂起");
+        ck_u((unsigned long)g_block_calls, 2u, "T93 A2 S1: 再睡一次");
+        g_ms += 60u;
+        memset(&g_user[T93_DBUF_OFF], 0, 16u);
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
+                   16UL, 0UL);
+        ck_ret(c, 3, "T93 A2 S1: 超时返回已到 3 字节");
+        ck_u((unsigned long)g_block_calls, 2u, "T93 A2 S1: 超时那次不再睡");
+        ck(t93_bytes_ok(T93_DBUF_OFF, 3u) != 0u,
+           "T93 A2 S1: 3 字节内容正确");
+        t93_fl(c, fds[0], T_O_NONBLOCK, "T93 A2 S1: 置 O_NONBLOCK -> 0");
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
+                   16UL, 0UL);
+        ck_ret(c, -T_EAGAIN, "T93 A2 S1: 读空后 NONBLOCK -> -EAGAIN");
+#else
+        g_block_calls = 0;
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
+                   16UL, 0UL);
+        ck_ret(c, -T_ENOSYS, "T93 A2 S1: 端口不能重放 -> -ENOSYS");
+        ck_u((unsigned long)g_block_calls, 0u, "T93 A2 S1: -ENOSYS 不睡");
+#endif
+
+        /* S2：2 < lowat5，超时返回 2 字节 */
+        t93_scene(c);
+        t93_mkpair(c, fds, (unsigned long)T_SOCK_STREAM,
+                   "T93 A2 S2: socketpair(STREAM) -> 0");
+        t93_setint(c, fds[0], T93_SO_RCVLOWAT, 5, 4UL);
+        ck_ret(c, 0, "T93 A2 S2: RCVLOWAT=5 -> 0");
+        t93_set_tv(c, fds[0], T93_SO_RCVTIMEO, 0, 150000, T93_TV_SZ);
+        ck_ret(c, 0, "T93 A2 S2: RCVTIMEO=150ms -> 0");
+        t93_fill(T93_SBUF_OFF, 2u);
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T93_SBUF_OFF),
+                   2UL, 0UL);
+        ck_ret(c, 2, "T93 A2 S2: 写 2 字节 -> 2");
+#if (T93_CAN_REPLAY == 1)
+        g_block_calls = 0;
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
+                   16UL, 0UL);
+        t93_pend(c, "T93 A2 S2: 2<lowat5 读挂起");
+        ck_u((unsigned long)g_block_calls, 1u, "T93 A2 S2: 挂起睡一次");
+        g_ms += 160u;
+        memset(&g_user[T93_DBUF_OFF], 0, 16u);
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
+                   16UL, 0UL);
+        ck_ret(c, 2, "T93 A2 S2: 超时返回已到 2 字节");
+        ck(t93_bytes_ok(T93_DBUF_OFF, 2u) != 0u,
+           "T93 A2 S2: 2 字节内容正确");
+        t93_fl(c, fds[0], T_O_NONBLOCK, "T93 A2 S2: 置 O_NONBLOCK -> 0");
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
+                   16UL, 0UL);
+        ck_ret(c, -T_EAGAIN, "T93 A2 S2: 读空后 NONBLOCK -> -EAGAIN");
+#else
+        g_block_calls = 0;
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
+                   16UL, 0UL);
+        ck_ret(c, -T_ENOSYS, "T93 A2 S2: 端口不能重放 -> -ENOSYS");
+        ck_u((unsigned long)g_block_calls, 0u, "T93 A2 S2: -ENOSYS 不睡");
+#endif
+
+        /* S3：空缓冲等到超时 -EAGAIN */
+        t93_scene(c);
+        t93_mkpair(c, fds, (unsigned long)T_SOCK_STREAM,
+                   "T93 A2 S3: socketpair(STREAM) -> 0");
+        t93_setint(c, fds[0], T93_SO_RCVLOWAT, 5, 4UL);
+        ck_ret(c, 0, "T93 A2 S3: RCVLOWAT=5 -> 0");
+        t93_set_tv(c, fds[0], T93_SO_RCVTIMEO, 0, 150000, T93_TV_SZ);
+        ck_ret(c, 0, "T93 A2 S3: RCVTIMEO=150ms -> 0");
+#if (T93_CAN_REPLAY == 1)
+        g_block_calls = 0;
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
+                   16UL, 0UL);
+        t93_pend(c, "T93 A2 S3: 空缓冲读挂起");
+        ck_u((unsigned long)g_block_calls, 1u, "T93 A2 S3: 挂起睡一次");
+        g_ms += 160u;
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
+                   16UL, 0UL);
+        ck_ret(c, -T_EAGAIN, "T93 A2 S3: 空缓冲等到超时 -> -EAGAIN");
+#else
+        g_block_calls = 0;
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
+                   16UL, 0UL);
+        ck_ret(c, -T_ENOSYS, "T93 A2 S3: 端口不能重放 -> -ENOSYS");
+        ck_u((unsigned long)g_block_calls, 0u, "T93 A2 S3: -ENOSYS 不睡");
+#endif
+
+        /* S4a：6 >= lowat5，读 4 立即返回 */
+        t93_scene(c);
+        t93_mkpair(c, fds, (unsigned long)T_SOCK_STREAM,
+                   "T93 A2 S4a: socketpair(STREAM) -> 0");
+        t93_setint(c, fds[0], T93_SO_RCVLOWAT, 5, 4UL);
+        ck_ret(c, 0, "T93 A2 S4a: RCVLOWAT=5 -> 0");
+        t93_fill(T93_SBUF_OFF, 6u);
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T93_SBUF_OFF),
+                   6UL, 0UL);
+        ck_ret(c, 6, "T93 A2 S4a: 写 6 字节 -> 6");
+        g_block_calls = 0;
+        memset(&g_user[T93_DBUF_OFF], 0, 16u);
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
+                   4UL, 0UL);
+        ck_ret(c, 4, "T93 A2 S4a: 6>=lowat5 读 4 立即返回 4");
+        ck_u((unsigned long)g_block_calls, 0u, "T93 A2 S4a: 不睡");
+        ck(t93_bytes_ok(T93_DBUF_OFF, 4u) != 0u,
+           "T93 A2 S4a: 4 字节内容正确");
+
+        /* S4b：want=3 小于 lowat5，3>=lowat 语义下 target=min(5,3)=3 */
+        t93_scene(c);
+        t93_mkpair(c, fds, (unsigned long)T_SOCK_STREAM,
+                   "T93 A2 S4b: socketpair(STREAM) -> 0");
+        t93_setint(c, fds[0], T93_SO_RCVLOWAT, 5, 4UL);
+        ck_ret(c, 0, "T93 A2 S4b: RCVLOWAT=5 -> 0");
+        t93_fill(T93_SBUF_OFF, 6u);
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T93_SBUF_OFF),
+                   6UL, 0UL);
+        ck_ret(c, 6, "T93 A2 S4b: 写 6 字节 -> 6");
+        g_block_calls = 0;
+        memset(&g_user[T93_DBUF_OFF], 0, 16u);
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
+                   3UL, 0UL);
+        ck_ret(c, 3, "T93 A2 S4b: want=3 立即返回 3");
+        ck_u((unsigned long)g_block_calls, 0u, "T93 A2 S4b: 不睡");
+        ck(t93_bytes_ok(T93_DBUF_OFF, 3u) != 0u,
+           "T93 A2 S4b: 3 字节内容正确");
+
+        /* S5：NONBLOCK 3 < lowat5 按已有字节短读 */
+        t93_scene(c);
+        t93_mkpair(c, fds,
+                   (unsigned long)(T_SOCK_STREAM | T_SOCK_NONBLOCK),
+                   "T93 A2 S5: socketpair(STREAM|NONBLOCK) -> 0");
+        t93_setint(c, fds[0], T93_SO_RCVLOWAT, 5, 4UL);
+        ck_ret(c, 0, "T93 A2 S5: RCVLOWAT=5 -> 0");
+        t93_fill(T93_SBUF_OFF, 3u);
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T93_SBUF_OFF),
+                   3UL, 0UL);
+        ck_ret(c, 3, "T93 A2 S5: 写 3 字节 -> 3");
+        g_block_calls = 0;
+        memset(&g_user[T93_DBUF_OFF], 0, 16u);
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
+                   16UL, 0UL);
+        ck_ret(c, 3, "T93 A2 S5: NONBLOCK 3<lowat5 短读 3");
+        ck_u((unsigned long)g_block_calls, 0u, "T93 A2 S5: 非阻塞不睡");
+        ck(t93_bytes_ok(T93_DBUF_OFF, 3u) != 0u,
+           "T93 A2 S5: 3 字节内容正确");
+
+        /* S6a：写端 SHUT_WR 后不等低水位 */
+        t93_scene(c);
+        t93_mkpair(c, fds, (unsigned long)T_SOCK_STREAM,
+                   "T93 A2 S6a: socketpair(STREAM) -> 0");
+        t93_setint(c, fds[0], T93_SO_RCVLOWAT, 5, 4UL);
+        ck_ret(c, 0, "T93 A2 S6a: RCVLOWAT=5 -> 0");
+        t93_set_tv(c, fds[0], T93_SO_RCVTIMEO, 0, 150000, T93_TV_SZ);
+        ck_ret(c, 0, "T93 A2 S6a: RCVTIMEO=150ms -> 0");
+        t93_fill(T93_SBUF_OFF, 3u);
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T93_SBUF_OFF),
+                   3UL, 0UL);
+        ck_ret(c, 3, "T93 A2 S6a: 写 3 字节 -> 3");
+        (void)call(c, T_NR_SHUTDOWN, (unsigned long)fds[1], 1UL, 0UL, 0UL);
+        ck_ret(c, 0, "T93 A2 S6a: shutdown(fd1, SHUT_WR) -> 0");
+        g_block_calls = 0;
+        memset(&g_user[T93_DBUF_OFF], 0, 16u);
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
+                   16UL, 0UL);
+        ck_ret(c, 3, "T93 A2 S6a: 写端 SHUT_WR 后短读 3");
+        ck_u((unsigned long)g_block_calls, 0u, "T93 A2 S6a: 不睡");
+        ck(t93_bytes_ok(T93_DBUF_OFF, 3u) != 0u,
+           "T93 A2 S6a: 3 字节内容正确");
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
+                   16UL, 0UL);
+        ck_ret(c, 0, "T93 A2 S6a: 再读 -> 0（EOF）");
+        ck_u((unsigned long)g_block_calls, 0u, "T93 A2 S6a: EOF 不睡");
+
+        /* S6b：对端 close 后不等低水位 */
+        t93_scene(c);
+        t93_mkpair(c, fds, (unsigned long)T_SOCK_STREAM,
+                   "T93 A2 S6b: socketpair(STREAM) -> 0");
+        t93_setint(c, fds[0], T93_SO_RCVLOWAT, 5, 4UL);
+        ck_ret(c, 0, "T93 A2 S6b: RCVLOWAT=5 -> 0");
+        t93_set_tv(c, fds[0], T93_SO_RCVTIMEO, 0, 150000, T93_TV_SZ);
+        ck_ret(c, 0, "T93 A2 S6b: RCVTIMEO=150ms -> 0");
+        t93_fill(T93_SBUF_OFF, 3u);
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T93_SBUF_OFF),
+                   3UL, 0UL);
+        ck_ret(c, 3, "T93 A2 S6b: 写 3 字节 -> 3");
+        (void)call(c, T_NR_CLOSE, (unsigned long)fds[1], 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T93 A2 S6b: close(fd1) -> 0");
+        g_block_calls = 0;
+        memset(&g_user[T93_DBUF_OFF], 0, 16u);
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
+                   16UL, 0UL);
+        ck_ret(c, 3, "T93 A2 S6b: 对端 close 后短读 3");
+        ck_u((unsigned long)g_block_calls, 0u, "T93 A2 S6b: 不睡");
+        ck(t93_bytes_ok(T93_DBUF_OFF, 3u) != 0u,
+           "T93 A2 S6b: 3 字节内容正确");
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
+                   16UL, 0UL);
+        ck_ret(c, 0, "T93 A2 S6b: 再读 -> 0（EOF）");
+
+        /* S7：5 == lowat5 立即返回 */
+        t93_scene(c);
+        t93_mkpair(c, fds, (unsigned long)T_SOCK_STREAM,
+                   "T93 A2 S7: socketpair(STREAM) -> 0");
+        t93_setint(c, fds[0], T93_SO_RCVLOWAT, 5, 4UL);
+        ck_ret(c, 0, "T93 A2 S7: RCVLOWAT=5 -> 0");
+        t93_fill(T93_SBUF_OFF, 5u);
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T93_SBUF_OFF),
+                   5UL, 0UL);
+        ck_ret(c, 5, "T93 A2 S7: 写 5 字节 -> 5");
+        g_block_calls = 0;
+        memset(&g_user[T93_DBUF_OFF], 0, 16u);
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
+                   16UL, 0UL);
+        ck_ret(c, 5, "T93 A2 S7: 5==lowat5 立即返回 5");
+        ck_u((unsigned long)g_block_calls, 0u, "T93 A2 S7: 不睡");
+        ck(t93_bytes_ok(T93_DBUF_OFF, 5u) != 0u,
+           "T93 A2 S7: 5 字节内容正确");
+
+        /* S8：0<count<target 遇未屏蔽 pending 信号 → -EINTR（不睡） */
+        t93_scene(c);
+        t93_mkpair(c, fds, (unsigned long)T_SOCK_STREAM,
+                   "T93 A2 S8: socketpair(STREAM) -> 0");
+        t93_setint(c, fds[0], T93_SO_RCVLOWAT, 5, 4UL);
+        ck_ret(c, 0, "T93 A2 S8: RCVLOWAT=5 -> 0");
+        t93_fill(T93_SBUF_OFF, 3u);
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T93_SBUF_OFF),
+                   3UL, 0UL);
+        ck_ret(c, 3, "T93 A2 S8: 写 3 字节 -> 3");
+        ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0,
+           "T93 A2 S8: 给 SIGUSR1 装投递不到的处理函数");
+        (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+        g_block_calls = 0;
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
+                   16UL, 0UL);
+        ck_ret(c, -T_EINTR, "T93 A2 S8: 3<lowat5 读遇未屏蔽信号 -> -EINTR");
+        ck_u((unsigned long)g_block_calls, 0u, "T93 A2 S8: 有信号要处理时不睡");
+        ck(sig_install_act(c, 10u, 1UL, 0UL, 0UL) == 0,
+           "T93 A2 S8: SIGUSR1 改 SIG_IGN 销账");
+        (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+
+        /* S9：DGRAM 空队列读遇到超时 -> -EAGAIN */
+        t93_scene(c);
+        t93_mkpair(c, fds, (unsigned long)T_SOCK_DGRAM,
+                   "T93 A2 S9: socketpair(DGRAM) -> 0");
+        t93_set_tv(c, fds[0], T93_SO_RCVTIMEO, 0, 150000, T93_TV_SZ);
+        ck_ret(c, 0, "T93 A2 S9: RCVTIMEO=150ms -> 0");
+#if (T93_CAN_REPLAY == 1)
+        g_block_calls = 0;
+        g_block_ms = 0u;
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
+                   16UL, 0UL);
+        t93_pend(c, "T93 A2 S9: DGRAM 空读挂起");
+        ck_u((unsigned long)g_block_calls, 1u, "T93 A2 S9: 挂起睡一次");
+        ck_u((unsigned long)g_block_ms, 100u, "T93 A2 S9: 睡眠片 100ms");
+        g_ms += 160u;
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
+                   16UL, 0UL);
+        ck_ret(c, -T_EAGAIN, "T93 A2 S9: DGRAM 空读等到超时 -> -EAGAIN");
+#else
+        g_block_calls = 0;
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
+                   16UL, 0UL);
+        ck_ret(c, -T_ENOSYS, "T93 A2 S9: 端口不能重放 -> -ENOSYS");
+        ck_u((unsigned long)g_block_calls, 0u, "T93 A2 S9: -ENOSYS 不睡");
+#endif
+
+        /* S10：任务号非法时挂起直接回 -EAGAIN（不假装睡过） */
+        t93_scene(c);
+        t93_mkpair(c, fds, (unsigned long)T_SOCK_STREAM,
+                   "T93 A2 S10: socketpair(STREAM) -> 0");
+        arkrtos_current_task_id = 0;
+        g_block_calls = 0;
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T93_DBUF_OFF),
+                   16UL, 0UL);
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+        /* fork 档：非法任务号在入口拿到一份空的进程状态（fd 表也是空的），
+         * 读在 fd 查找处就回 -EBADF，走不到挂起路径；不睡是共同判据。 */
+        ck_ret(c, -T_EBADF, "T93 A2 S10: 任务号 0 在 fork 档回 -EBADF");
+#else
+        ck_ret(c, -T_EAGAIN, "T93 A2 S10: 任务号 0 阻塞读回 -EAGAIN");
+#endif
+        ck_u((unsigned long)g_block_calls, 0u, "T93 A2 S10: 不睡");
+        arkrtos_current_task_id = 7;
+    }
+
+    /* ---------------- A3：SO_SNDTIMEO 写超时 ---------------- */
+    {
+        /* W1：满缓冲、一字节未写出，超时 -EAGAIN */
+        t93_scene(c);
+        t93_mkpair(c, fds,
+                   (unsigned long)(T_SOCK_STREAM | T_SOCK_NONBLOCK),
+                   "T93 A3 W1: socketpair(STREAM|NONBLOCK) -> 0");
+        t93_fill(T93_SBUF_OFF, 8192u);
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   8192UL, 0UL);
+        ck_ret(c, 8192, "T93 A3 W1: NONBLOCK 写满 8192 -> 8192");
+        t93_set_tv(c, fds[0], T93_SO_SNDTIMEO, 0, 150000, T93_TV_SZ);
+        ck_ret(c, 0, "T93 A3 W1: SNDTIMEO=150ms -> 0");
+        t93_fl(c, fds[0], 0UL, "T93 A3 W1: 置阻塞 -> 0");
+#if (T93_CAN_REPLAY == 1)
+        g_block_calls = 0;
+        g_block_ms = 0u;
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   1UL, 0UL);
+        t93_pend(c, "T93 A3 W1: 满缓冲写挂起");
+        ck_u((unsigned long)g_block_calls, 1u, "T93 A3 W1: 挂起睡一次");
+        ck_u((unsigned long)g_block_ms, 100u, "T93 A3 W1: 睡眠片 100ms");
+        g_ms += 160u;
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   1UL, 0UL);
+        ck_ret(c, -T_EAGAIN, "T93 A3 W1: 写等待超时 -> -EAGAIN");
+        memset(&g_user[T93_DBUF_OFF], 0, 16u);
+        (void)call(c, T_NR_READ, (unsigned long)fds[1], u_ptr(T93_DBUF_OFF),
+                   8192UL, 0UL);
+        ck_ret(c, 8192, "T93 A3 W1: 读回 8192 -> 8192");
+        ck(t93_bytes_ok(T93_DBUF_OFF, 8192u) != 0u,
+           "T93 A3 W1: 8192 字节内容正确");
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   1UL, 0UL);
+        ck_ret(c, 1, "T93 A3 W1: 腾空后写 1 -> 1");
+#else
+        g_block_calls = 0;
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   1UL, 0UL);
+        ck_ret(c, -T_ENOSYS, "T93 A3 W1: 端口不能重放 -> -ENOSYS");
+        ck_u((unsigned long)g_block_calls, 0u, "T93 A3 W1: -ENOSYS 不睡");
+#endif
+
+        /* W2：已写出 100 字节后超时，按已写部分短写回 100 */
+        t93_scene(c);
+        t93_mkpair(c, fds,
+                   (unsigned long)(T_SOCK_STREAM | T_SOCK_NONBLOCK),
+                   "T93 A3 W2: socketpair(STREAM|NONBLOCK) -> 0");
+        t93_fill(T93_SBUF_OFF, 8192u);
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   8192UL, 0UL);
+        ck_ret(c, 8192, "T93 A3 W2: NONBLOCK 写满 8192 -> 8192");
+        memset(&g_user[T93_DBUF_OFF], 0, 16u);
+        (void)call(c, T_NR_READ, (unsigned long)fds[1], u_ptr(T93_DBUF_OFF),
+                   100UL, 0UL);
+        ck_ret(c, 100, "T93 A3 W2: 先读走 100 -> 100");
+        t93_set_tv(c, fds[0], T93_SO_SNDTIMEO, 0, 150000, T93_TV_SZ);
+        ck_ret(c, 0, "T93 A3 W2: SNDTIMEO=150ms -> 0");
+        t93_fl(c, fds[0], 0UL, "T93 A3 W2: 置阻塞 -> 0");
+#if (T93_CAN_REPLAY == 1)
+        g_block_calls = 0;
+        g_block_ms = 0u;
+        t93_fill(T93_SBUF_OFF, 200u);
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   200UL, 0UL);
+        t93_pend(c, "T93 A3 W2: 写 200 只容 100 后挂起");
+        ck_u((unsigned long)g_block_calls, 1u, "T93 A3 W2: 挂起睡一次");
+        ck_u((unsigned long)g_block_ms, 100u, "T93 A3 W2: 睡眠片 100ms");
+        g_ms += 160u;
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   200UL, 0UL);
+        ck_ret(c, 100, "T93 A3 W2: 写等待超时返回已写 100（短写）");
+        memset(&g_user[T93_DBUF_OFF], 0, 16u);
+        (void)call(c, T_NR_READ, (unsigned long)fds[1], u_ptr(T93_DBUF_OFF),
+                   1024UL, 0UL);
+        ck_ret(c, 1024, "T93 A3 W2: 读回 1024 -> 1024");
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   1UL, 0UL);
+        ck_ret(c, 1, "T93 A3 W2: 腾空后写 1 -> 1");
+#else
+        g_block_calls = 0;
+        t93_fill(T93_SBUF_OFF, 200u);
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   200UL, 0UL);
+        ck_ret(c, 100, "T93 A3 W2: 端口不能重放时已写部分照实回 100");
+        ck_u((unsigned long)g_block_calls, 0u, "T93 A3 W2: 不睡");
+#endif
+    }
+
+    /* W3：DGRAM 满队列阻塞写超时 -> -EAGAIN */
+    {
+        t93_scene(c);
+        t93_mkpair(c, fds, (unsigned long)T_SOCK_DGRAM,
+                   "T93 A3 W3: socketpair(DGRAM) -> 0");
+        t93_fill(T93_SBUF_OFF, 1u);
+        for(i = 0u; i < 4u; i++)
+        {
+            (void)call(c, T_NR_WRITE, (unsigned long)fds[0],
+                       u_ptr(T93_SBUF_OFF), 1UL, 0UL);
+            ck_ret(c, 1, "T93 A3 W3: DGRAM 写满 4 条");
+        }
+        t93_set_tv(c, fds[0], T93_SO_SNDTIMEO, 0, 150000, T93_TV_SZ);
+        ck_ret(c, 0, "T93 A3 W3: SNDTIMEO=150ms -> 0");
+#if (T93_CAN_REPLAY == 1)
+        g_block_calls = 0;
+        g_block_ms = 0u;
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   1UL, 0UL);
+        t93_pend(c, "T93 A3 W3: DGRAM 满队列写挂起");
+        ck_u((unsigned long)g_block_calls, 1u, "T93 A3 W3: 挂起睡一次");
+        ck_u((unsigned long)g_block_ms, 100u, "T93 A3 W3: 睡眠片 100ms");
+        g_ms += 160u;
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   1UL, 0UL);
+        ck_ret(c, -T_EAGAIN, "T93 A3 W3: DGRAM 写等待超时 -> -EAGAIN");
+#else
+        g_block_calls = 0;
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   1UL, 0UL);
+        ck_ret(c, -T_ENOSYS, "T93 A3 W3: 端口不能重放 -> -ENOSYS");
+        ck_u((unsigned long)g_block_calls, 0u, "T93 A3 W3: -ENOSYS 不睡");
+#endif
+    }
+
+    /* ---------------- B：STREAM 容量随 SO_SNDBUF ---------------- */
+    {
+        /* B1：默认容量 8192 */
+        t93_scene(c);
+        t93_mkpair(c, fds,
+                   (unsigned long)(T_SOCK_STREAM | T_SOCK_NONBLOCK),
+                   "T93 B1: socketpair(STREAM|NONBLOCK) -> 0");
+        t93_fill(T93_SBUF_OFF, 8192u);
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   8192UL, 0UL);
+        ck_ret(c, 8192, "T93 B1: 写 8192 -> 8192");
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   1UL, 0UL);
+        ck_ret(c, -T_EAGAIN, "T93 B1: 满后再写 1 -> -EAGAIN");
+        memset(&g_user[T93_DBUF_OFF], 0, 16u);
+        (void)call(c, T_NR_READ, (unsigned long)fds[1], u_ptr(T93_DBUF_OFF),
+                   8192UL, 0UL);
+        ck_ret(c, 8192, "T93 B1: 读回 8192 -> 8192");
+        ck(t93_bytes_ok(T93_DBUF_OFF, 8192u) != 0u,
+           "T93 B1: 8192 字节内容正确");
+        (void)call(c, T_NR_READ, (unsigned long)fds[1], u_ptr(T93_DBUF_OFF),
+                   1UL, 0UL);
+        ck_ret(c, -T_EAGAIN, "T93 B1: 读空后再读 -> -EAGAIN");
+
+        /* B2：SNDBUF=4096 -> 读回 8192、容量 4096 */
+        t93_scene(c);
+        t93_mkpair(c, fds,
+                   (unsigned long)(T_SOCK_STREAM | T_SOCK_NONBLOCK),
+                   "T93 B2: socketpair(STREAM|NONBLOCK) -> 0");
+        t93_setint(c, fds[0], T93_SO_SNDBUF, 4096, 4UL);
+        ck_ret(c, 0, "T93 B2: SNDBUF=4096 -> 0");
+        t93_getopt(c, fds[0], T93_SO_SNDBUF, 4u);
+        ck_ret(c, 0, "T93 B2: SNDBUF 读回 -> 0");
+        ck_u((unsigned long)u_get32(T93_LEN_OFF), 4u,
+             "T93 B2: SNDBUF len=4");
+        ck_u((unsigned long)u_get32(T93_VAL_OFF), 8192u,
+             "T93 B2: SNDBUF 读回 8192");
+        t93_fill(T93_SBUF_OFF, 4096u);
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   4096UL, 0UL);
+        ck_ret(c, 4096, "T93 B2: 写 4096 -> 4096");
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   1UL, 0UL);
+        ck_ret(c, -T_EAGAIN, "T93 B2: 容量 4096 满 -> -EAGAIN");
+        memset(&g_user[T93_DBUF_OFF], 0, 16u);
+        (void)call(c, T_NR_READ, (unsigned long)fds[1], u_ptr(T93_DBUF_OFF),
+                   4096UL, 0UL);
+        ck_ret(c, 4096, "T93 B2: 读回 4096 -> 4096");
+        ck(t93_bytes_ok(T93_DBUF_OFF, 4096u) != 0u,
+           "T93 B2: 4096 字节内容正确");
+
+        /* B3：SNDBUF=1000 触底 4608 -> 容量 2304 */
+        t93_scene(c);
+        t93_mkpair(c, fds,
+                   (unsigned long)(T_SOCK_STREAM | T_SOCK_NONBLOCK),
+                   "T93 B3: socketpair(STREAM|NONBLOCK) -> 0");
+        t93_setint(c, fds[0], T93_SO_SNDBUF, 1000, 4UL);
+        ck_ret(c, 0, "T93 B3: SNDBUF=1000 -> 0");
+        t93_getopt(c, fds[0], T93_SO_SNDBUF, 4u);
+        ck_ret(c, 0, "T93 B3: SNDBUF 读回 -> 0");
+        ck_u((unsigned long)u_get32(T93_VAL_OFF), 4608u,
+             "T93 B3: SNDBUF 触底 4608");
+        t93_fill(T93_SBUF_OFF, 2304u);
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   2304UL, 0UL);
+        ck_ret(c, 2304, "T93 B3: 写 2304 -> 2304");
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   1UL, 0UL);
+        ck_ret(c, -T_EAGAIN, "T93 B3: 容量 2304 满 -> -EAGAIN");
+        memset(&g_user[T93_DBUF_OFF], 0, 16u);
+        (void)call(c, T_NR_READ, (unsigned long)fds[1], u_ptr(T93_DBUF_OFF),
+                   2304UL, 0UL);
+        ck_ret(c, 2304, "T93 B3: 读回 2304 -> 2304");
+        ck(t93_bytes_ok(T93_DBUF_OFF, 2304u) != 0u,
+           "T93 B3: 2304 字节内容正确");
+
+        /* B4：SNDBUF=100000 -> 读回 200000、容量封顶 8192 */
+        t93_scene(c);
+        t93_mkpair(c, fds,
+                   (unsigned long)(T_SOCK_STREAM | T_SOCK_NONBLOCK),
+                   "T93 B4: socketpair(STREAM|NONBLOCK) -> 0");
+        t93_setint(c, fds[0], T93_SO_SNDBUF, 100000, 4UL);
+        ck_ret(c, 0, "T93 B4: SNDBUF=100000 -> 0");
+        t93_getopt(c, fds[0], T93_SO_SNDBUF, 4u);
+        ck_ret(c, 0, "T93 B4: SNDBUF 读回 -> 0");
+        ck_u((unsigned long)u_get32(T93_VAL_OFF), 200000u,
+             "T93 B4: SNDBUF 加倍成 200000");
+        t93_fill(T93_SBUF_OFF, 8192u);
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   8192UL, 0UL);
+        ck_ret(c, 8192, "T93 B4: 写 8192 -> 8192");
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   1UL, 0UL);
+        ck_ret(c, -T_EAGAIN, "T93 B4: 容量封顶 8192 -> -EAGAIN");
+        memset(&g_user[T93_DBUF_OFF], 0, 16u);
+        (void)call(c, T_NR_READ, (unsigned long)fds[1], u_ptr(T93_DBUF_OFF),
+                   8192UL, 0UL);
+        ck_ret(c, 8192, "T93 B4: 读回 8192 -> 8192");
+        ck(t93_bytes_ok(T93_DBUF_OFF, 8192u) != 0u,
+           "T93 B4: 8192 字节内容正确");
+
+        /* B5：RCVBUF=4096 只存不改写容量 */
+        t93_scene(c);
+        t93_mkpair(c, fds,
+                   (unsigned long)(T_SOCK_STREAM | T_SOCK_NONBLOCK),
+                   "T93 B5: socketpair(STREAM|NONBLOCK) -> 0");
+        t93_setint(c, fds[0], T93_SO_RCVBUF, 4096, 4UL);
+        ck_ret(c, 0, "T93 B5: RCVBUF=4096 -> 0");
+        t93_getopt(c, fds[0], T93_SO_RCVBUF, 4u);
+        ck_ret(c, 0, "T93 B5: RCVBUF 读回 -> 0");
+        ck_u((unsigned long)u_get32(T93_VAL_OFF), 8192u,
+             "T93 B5: RCVBUF 读回 8192");
+        t93_fill(T93_SBUF_OFF, 8192u);
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   8192UL, 0UL);
+        ck_ret(c, 8192, "T93 B5: RCVBUF 不改容量，仍能写 8192");
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   1UL, 0UL);
+        ck_ret(c, -T_EAGAIN, "T93 B5: 满后再写 1 -> -EAGAIN");
+
+        /* B6：DGRAM 容量仍 256 */
+        t93_scene(c);
+        t93_mkpair(c, fds,
+                   (unsigned long)(T_SOCK_DGRAM | T_SOCK_NONBLOCK),
+                   "T93 B6: socketpair(DGRAM|NONBLOCK) -> 0");
+        t93_fill(T93_SBUF_OFF, 256u);
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   256UL, 0UL);
+        ck_ret(c, 256, "T93 B6: DGRAM 写 256 -> 256");
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   1UL, 0UL);
+        ck_ret(c, -T_EAGAIN, "T93 B6: DGRAM 满后再写 1 -> -EAGAIN");
+        memset(&g_user[T93_DBUF_OFF], 0, 16u);
+        (void)call(c, T_NR_READ, (unsigned long)fds[1], u_ptr(T93_DBUF_OFF),
+                   256UL, 0UL);
+        ck_ret(c, 256, "T93 B6: DGRAM 读回 256 -> 256");
+        ck(t93_bytes_ok(T93_DBUF_OFF, 256u) != 0u,
+           "T93 B6: 256 字节内容正确");
+
+        /* B7：普通 pipe 容量不受影响仍 256 */
+        t93_scene(c);
+        memset(&g_user[T93_FDS_OFF], 0, 8u);
+        (void)call(c, T_NR_PIPE2, u_ptr(T93_FDS_OFF),
+                   (unsigned long)T_O_NONBLOCK, 0UL, 0UL);
+        ck_ret(c, 0, "T93 B7: pipe2(O_NONBLOCK) -> 0");
+        u_get(T93_FDS_OFF, fds, 8u);
+        t93_fill(T93_SBUF_OFF, 256u);
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T93_SBUF_OFF),
+                   256UL, 0UL);
+        ck_ret(c, 256, "T93 B7: pipe 写 256 -> 256");
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T93_SBUF_OFF),
+                   1UL, 0UL);
+        ck_ret(c, -T_EAGAIN, "T93 B7: pipe 满后再写 1 -> -EAGAIN");
+
+        /* B8：关闭重建后容量回默认 8192 */
+        t93_scene(c);
+        t93_mkpair(c, fds,
+                   (unsigned long)(T_SOCK_STREAM | T_SOCK_NONBLOCK),
+                   "T93 B8: 首个 socketpair(STREAM|NONBLOCK) -> 0");
+        t93_setint(c, fds[0], T93_SO_SNDBUF, 4096, 4UL);
+        ck_ret(c, 0, "T93 B8: SNDBUF=4096 -> 0");
+        t93_fill(T93_SBUF_OFF, 8192u);
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   4096UL, 0UL);
+        ck_ret(c, 4096, "T93 B8: 首对写 4096 -> 4096");
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   1UL, 0UL);
+        ck_ret(c, -T_EAGAIN, "T93 B8: 首对容量 4096 满 -> -EAGAIN");
+        (void)call(c, T_NR_CLOSE, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T93 B8: close(fd0) -> 0");
+        (void)call(c, T_NR_CLOSE, (unsigned long)fds[1], 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T93 B8: close(fd1) -> 0");
+        t93_mkpair(c, fds,
+                   (unsigned long)(T_SOCK_STREAM | T_SOCK_NONBLOCK),
+                   "T93 B8: 重建 socketpair(STREAM|NONBLOCK) -> 0");
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   8192UL, 0UL);
+        ck_ret(c, 8192, "T93 B8: 重建后写 8192 -> 8192");
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   1UL, 0UL);
+        ck_ret(c, -T_EAGAIN, "T93 B8: 重建后容量回 8192 -> -EAGAIN");
+
+        /* B9：已有排队数据时改小 SNDBUF 触发紧凑重排 */
+        t93_scene(c);
+        t93_mkpair(c, fds,
+                   (unsigned long)(T_SOCK_STREAM | T_SOCK_NONBLOCK),
+                   "T93 B9: socketpair(STREAM|NONBLOCK) -> 0");
+        t93_fill(T93_SBUF_OFF, 4096u);
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   3000UL, 0UL);
+        ck_ret(c, 3000, "T93 B9: 先写 3000 -> 3000");
+        t93_setint(c, fds[0], T93_SO_SNDBUF, 4096, 4UL);
+        ck_ret(c, 0, "T93 B9: SNDBUF=4096 触发重排 -> 0");
+        t93_getopt(c, fds[0], T93_SO_SNDBUF, 4u);
+        ck_ret(c, 0, "T93 B9: SNDBUF 读回 -> 0");
+        ck_u((unsigned long)u_get32(T93_VAL_OFF), 8192u,
+             "T93 B9: SNDBUF 读回 8192");
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0],
+                   u_ptr(T93_SBUF_OFF + 3000u), 1096UL, 0UL);
+        ck_ret(c, 1096, "T93 B9: 重排后再写 1096 -> 1096");
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   1UL, 0UL);
+        ck_ret(c, -T_EAGAIN, "T93 B9: 容量 4096 满 -> -EAGAIN");
+        memset(&g_user[T93_DBUF_OFF], 0, 16u);
+        (void)call(c, T_NR_READ, (unsigned long)fds[1], u_ptr(T93_DBUF_OFF),
+                   4096UL, 0UL);
+        ck_ret(c, 4096, "T93 B9: 重排后读回 4096 -> 4096");
+        ck(t93_bytes_ok(T93_DBUF_OFF, 4096u) != 0u,
+           "T93 B9: 重排后 4096 字节顺序正确");
+
+        /* B10：非空且 count>nc 保持旧容量，排空后新容量生效 */
+        t93_scene(c);
+        t93_mkpair(c, fds,
+                   (unsigned long)(T_SOCK_STREAM | T_SOCK_NONBLOCK),
+                   "T93 B10: socketpair(STREAM|NONBLOCK) -> 0");
+        t93_fill(T93_SBUF_OFF, 8192u);
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   5000UL, 0UL);
+        ck_ret(c, 5000, "T93 B10: 先写 5000 -> 5000");
+        t93_setint(c, fds[0], T93_SO_SNDBUF, 4096, 4UL);
+        ck_ret(c, 0, "T93 B10: 非空 count>nc 改 SNDBUF -> 0");
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0],
+                   u_ptr(T93_SBUF_OFF + 5000u), 3192UL, 0UL);
+        ck_ret(c, 3192, "T93 B10: 保持旧容量 8192 再写 3192 -> 3192");
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   1UL, 0UL);
+        ck_ret(c, -T_EAGAIN, "T93 B10: 旧容量 8192 满 -> -EAGAIN");
+        (void)call(c, T_NR_READ, (unsigned long)fds[1], u_ptr(T93_DBUF_OFF),
+                   8192UL, 0UL);
+        ck_ret(c, 8192, "T93 B10: 读空 8192 -> 8192");
+        ck(t93_bytes_ok(T93_DBUF_OFF, 8192u) != 0u,
+           "T93 B10: 8192 字节顺序正确");
+        t93_setint(c, fds[0], T93_SO_SNDBUF, 4096, 4UL);
+        ck_ret(c, 0, "T93 B10: 排空后改 SNDBUF=4096 -> 0");
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   4096UL, 0UL);
+        ck_ret(c, 4096, "T93 B10: 排空后容量变 4096 写 4096 -> 4096");
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   1UL, 0UL);
+        ck_ret(c, -T_EAGAIN, "T93 B10: 新容量 4096 满 -> -EAGAIN");
+    }
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    /* ---------------- C：FORK 档 io_uring WAITID 作业事件 ---------------- */
+    {
+        uint32 st;
+
+        /* C1：直接 waitid 报停住/继续/退出 */
+        t77_setup(c);
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        g_exit_calls = 0;
+        g_exit_bysig = 0;
+        t93_stop_child(c);
+        t93_job_chk(2, 1u, 0u, 0u, "T93 C1: 停住后 job_state stopped=1");
+        st = arkrtos_linux_abi_job_state(2);
+        ck_u((unsigned long)((st >> 8) & 0xFFu), 20u,
+             "T93 C1: stop_sig=20");
+        ck((st & 0x10000u) != 0u, "T93 C1: entry_resume=1");
+
+        memset(&g_user[T13_INFO_OFF], 0xFF, 128u);
+        (void)call5(c, T_NR_WAITID, (unsigned long)T93_P_PID, 2UL,
+                    u_ptr(T13_INFO_OFF),
+                    (unsigned long)(T_WEXITED | T_WNOHANG), 0UL);
+        ck_ret(c, 0, "T93 C1: 负向 waitid(WEXITED|WNOHANG) 停住子 -> 0");
+        t93_si_zero_chk(T13_INFO_OFF, "T93 C1: 负向 waitid 写全零 siginfo");
+        t93_job_chk(2, 1u, 0u, 0u, "T93 C1: 负向 waitid 不改 job_state");
+
+        memset(&g_user[T13_INFO_OFF], 0xFF, 128u);
+        (void)call5(c, T_NR_WAITID, (unsigned long)T93_P_PID, 2UL,
+                    u_ptr(T13_INFO_OFF),
+                    (unsigned long)(T_WEXITED | T_WSTOPPED | T_WNOWAIT), 0UL);
+        ck_ret(c, 0, "T93 C1: waitid(WSTOPPED|WNOWAIT) -> 0");
+        t93_si_chk(T13_INFO_OFF, T93_CLD_STOPPED, 20u, 2u,
+                   "T93 C1: waitid 停住 siginfo");
+        t93_job_chk(2, 1u, 0u, 0u, "T93 C1: WNOWAIT 不置 reported");
+
+        memset(&g_user[T13_INFO_OFF], 0xFF, 128u);
+        (void)call5(c, T_NR_WAITID, (unsigned long)T93_P_PID, 2UL,
+                    u_ptr(T13_INFO_OFF),
+                    (unsigned long)(T_WEXITED | T_WSTOPPED), 0UL);
+        ck_ret(c, 0, "T93 C1: waitid(WSTOPPED) -> 0");
+        t93_si_chk(T13_INFO_OFF, T93_CLD_STOPPED, 20u, 2u,
+                   "T93 C1: waitid 停住消费 siginfo");
+        t93_job_chk(2, 1u, 1u, 0u, "T93 C1: waitid 消费后 reported=1");
+
+        memset(&g_user[T13_INFO_OFF], 0xFF, 128u);
+        (void)call5(c, T_NR_WAITID, (unsigned long)T93_P_PID, 2UL,
+                    u_ptr(T13_INFO_OFF),
+                    (unsigned long)(T_WEXITED | T_WSTOPPED | T_WNOHANG), 0UL);
+        ck_ret(c, 0, "T93 C1: 已报停住再 waitid -> 0");
+        t93_si_zero_chk(T13_INFO_OFF, "T93 C1: 已报停住再 waitid 写全零");
+        t93_job_chk(2, 1u, 1u, 0u, "T93 C1: 已报停住再 waitid 不改状态");
+
+        (void)call(c, T_NR_KILL, 2UL, (unsigned long)T93_SIGCONT_NUM,
+                   0UL, 0UL);
+        ck_ret(c, 0, "T93 C1: KILL 2 SIGCONT -> 0");
+        t93_job_chk(2, 0u, 0u, 1u, "T93 C1: SIGCONT 清停住置 cont_pending");
+
+        memset(&g_user[T13_INFO_OFF], 0xFF, 128u);
+        (void)call5(c, T_NR_WAITID, (unsigned long)T93_P_PID, 2UL,
+                    u_ptr(T13_INFO_OFF),
+                    (unsigned long)(T_WEXITED | T_WSTOPPED | T_WNOHANG), 0UL);
+        ck_ret(c, 0, "T93 C1: 负向 waitid 不报继续 -> 0");
+        t93_si_zero_chk(T13_INFO_OFF, "T93 C1: 负向 waitid 继续写全零");
+        t93_job_chk(2, 0u, 0u, 1u, "T93 C1: 负向 waitid 不改继续状态");
+
+        memset(&g_user[T13_INFO_OFF], 0xFF, 128u);
+        (void)call5(c, T_NR_WAITID, (unsigned long)T93_P_PID, 2UL,
+                    u_ptr(T13_INFO_OFF),
+                    (unsigned long)(T_WEXITED | T_WCONTINUED | T_WNOWAIT),
+                    0UL);
+        ck_ret(c, 0, "T93 C1: waitid(WCONTINUED|WNOWAIT) -> 0");
+        t93_si_chk(T13_INFO_OFF, T93_CLD_CONTINUED, 18u, 2u,
+                   "T93 C1: waitid 继续 siginfo");
+        t93_job_chk(2, 0u, 0u, 1u, "T93 C1: WNOWAIT 不清 cont_pending");
+
+        memset(&g_user[T13_INFO_OFF], 0xFF, 128u);
+        (void)call5(c, T_NR_WAITID, (unsigned long)T93_P_PID, 2UL,
+                    u_ptr(T13_INFO_OFF),
+                    (unsigned long)(T_WEXITED | T_WCONTINUED), 0UL);
+        ck_ret(c, 0, "T93 C1: waitid(WCONTINUED) -> 0");
+        t93_si_chk(T13_INFO_OFF, T93_CLD_CONTINUED, 18u, 2u,
+                   "T93 C1: waitid 继续消费 siginfo");
+        t93_job_chk(2, 0u, 0u, 0u, "T93 C1: waitid 消费清 cont_pending");
+
+        t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 7, 1u, 0u);
+        memset(&g_user[T13_INFO_OFF], 0xFF, 128u);
+        (void)call5(c, T_NR_WAITID, (unsigned long)T93_P_PID, 2UL,
+                    u_ptr(T13_INFO_OFF), (unsigned long)T_WEXITED, 0UL);
+        ck_ret(c, 0, "T93 C1: waitid(WEXITED) 僵尸子 -> 0");
+        t93_si_chk(T13_INFO_OFF, T_CLD_EXITED, 7u, 2u,
+                   "T93 C1: waitid 退出 siginfo");
+        memset(&g_user[T13_INFO_OFF], 0xFF, 128u);
+        (void)call5(c, T_NR_WAITID, (unsigned long)T93_P_PID, 2UL,
+                    u_ptr(T13_INFO_OFF),
+                    (unsigned long)(T_WEXITED | T_WNOHANG), 0UL);
+        ck_ret(c, -T_ECHILD, "T93 C1: 退出槽已清再 waitid -> -ECHILD");
+    }
+
+    /* C2：io_uring WAITID prep 路径：停住/继续/退出/负向 */
+    {
+        t70_spec s;
+        int ring;
+        unsigned long sq;
+        unsigned long cq;
+        unsigned long sqe;
+
+        t74_fork_init(c);
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t74_clone1(c);
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        g_exit_calls = 0;
+        g_exit_bysig = 0;
+        t93_stop_child(c);
+
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        s = t74_wid_spec(2, T74_P_PID,
+                         (unsigned long long)u_ptr(T74_INFO_OFF),
+                         (uint32)(T_WEXITED | T_WNOHANG), 0x6001ull);
+        t74_ck1(c, ring, sq, cq, sqe, &s, 0ull, 0,
+                "T93 C2: prep 负向 waitid(WEXITED|WNOHANG) -> 0");
+        t93_si_zero_chk(T74_INFO_OFF, "T93 C2: prep 负向写全零 siginfo");
+        t93_job_chk(2, 1u, 0u, 0u, "T93 C2: prep 负向不改 job_state");
+
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        s = t74_wid_spec(2, T74_P_PID,
+                         (unsigned long long)u_ptr(T74_INFO_OFF),
+                         (uint32)(T_WEXITED | T_WSTOPPED | T_WNOWAIT),
+                         0x6002ull);
+        t74_ck1(c, ring, sq, cq, sqe, &s, 0ull, 0,
+                "T93 C2: prep waitid(WSTOPPED|WNOWAIT) -> 0");
+        t93_si_chk(T74_INFO_OFF, T93_CLD_STOPPED, 20u, 2u,
+                   "T93 C2: prep 停住 siginfo");
+        t93_job_chk(2, 1u, 0u, 0u, "T93 C2: prep WNOWAIT 不置 reported");
+
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        s = t74_wid_spec(2, T74_P_PID,
+                         (unsigned long long)u_ptr(T74_INFO_OFF),
+                         (uint32)(T_WEXITED | T_WSTOPPED), 0x6003ull);
+        t74_ck1(c, ring, sq, cq, sqe, &s, 0ull, 0,
+                "T93 C2: prep waitid(WSTOPPED) -> 0");
+        t93_si_chk(T74_INFO_OFF, T93_CLD_STOPPED, 20u, 2u,
+                   "T93 C2: prep 停住消费 siginfo");
+        t93_job_chk(2, 1u, 1u, 0u, "T93 C2: prep 消费后 reported=1");
+
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        s = t74_wid_spec(2, T74_P_PID,
+                         (unsigned long long)u_ptr(T74_INFO_OFF),
+                         (uint32)(T_WEXITED | T_WSTOPPED | T_WNOHANG),
+                         0x6004ull);
+        t74_ck1(c, ring, sq, cq, sqe, &s, 0ull, 0,
+                "T93 C2: prep 已报停住再 waitid -> 0");
+        t93_si_zero_chk(T74_INFO_OFF, "T93 C2: prep 已报停住写全零");
+        t93_job_chk(2, 1u, 1u, 0u, "T93 C2: prep 已报停住不改状态");
+
+        (void)call(c, T_NR_KILL, 2UL, (unsigned long)T93_SIGCONT_NUM,
+                   0UL, 0UL);
+        ck_ret(c, 0, "T93 C2: KILL 2 SIGCONT -> 0");
+        t93_job_chk(2, 0u, 0u, 1u, "T93 C2: SIGCONT 清停住置 cont_pending");
+
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        s = t74_wid_spec(2, T74_P_PID,
+                         (unsigned long long)u_ptr(T74_INFO_OFF),
+                         (uint32)(T_WEXITED | T_WSTOPPED | T_WNOHANG),
+                         0x6005ull);
+        t74_ck1(c, ring, sq, cq, sqe, &s, 0ull, 0,
+                "T93 C2: prep 负向不报继续 -> 0");
+        t93_si_zero_chk(T74_INFO_OFF, "T93 C2: prep 负向继续写全零");
+        t93_job_chk(2, 0u, 0u, 1u, "T93 C2: prep 负向不改继续状态");
+
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        s = t74_wid_spec(2, T74_P_PID,
+                         (unsigned long long)u_ptr(T74_INFO_OFF),
+                         (uint32)(T_WEXITED | T_WCONTINUED | T_WNOWAIT),
+                         0x6006ull);
+        t74_ck1(c, ring, sq, cq, sqe, &s, 0ull, 0,
+                "T93 C2: prep waitid(WCONTINUED|WNOWAIT) -> 0");
+        t93_si_chk(T74_INFO_OFF, T93_CLD_CONTINUED, 18u, 2u,
+                   "T93 C2: prep 继续 siginfo");
+        t93_job_chk(2, 0u, 0u, 1u, "T93 C2: prep WNOWAIT 不清 cont_pending");
+
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        s = t74_wid_spec(2, T74_P_PID,
+                         (unsigned long long)u_ptr(T74_INFO_OFF),
+                         (uint32)(T_WEXITED | T_WCONTINUED), 0x6007ull);
+        t74_ck1(c, ring, sq, cq, sqe, &s, 0ull, 0,
+                "T93 C2: prep waitid(WCONTINUED) -> 0");
+        t93_si_chk(T74_INFO_OFF, T93_CLD_CONTINUED, 18u, 2u,
+                   "T93 C2: prep 继续消费 siginfo");
+        t93_job_chk(2, 0u, 0u, 0u, "T93 C2: prep 消费清 cont_pending");
+
+        t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 11, 1u, 0u);
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        s = t74_wid_spec(2, T74_P_PID,
+                         (unsigned long long)u_ptr(T74_INFO_OFF),
+                         (uint32)T_WEXITED, 0x6008ull);
+        t74_ck1(c, ring, sq, cq, sqe, &s, 0ull, 0,
+                "T93 C2: prep waitid(WEXITED) 僵尸子 -> 0");
+        t93_si_chk(T74_INFO_OFF, T_CLD_EXITED, 11u, 2u,
+                   "T93 C2: prep 退出 siginfo");
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        s = t74_wid_spec(2, T74_P_PID,
+                         (unsigned long long)u_ptr(T74_INFO_OFF),
+                         (uint32)(T_WEXITED | T_WNOHANG), 0x6009ull);
+        t74_ck1(c, ring, sq, cq, sqe, &s, 0ull, -T_ECHILD,
+                "T93 C2: prep 退出槽已清 -> -ECHILD");
+    }
+
+    /* C3：io_uring WAITID prep 路径：被信号杀 */
+    {
+        t70_spec s;
+        int ring;
+        unsigned long sq;
+        unsigned long cq;
+        unsigned long sqe;
+
+        t74_fork_init(c);
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t74_clone1(c);
+        t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 9, 1u, 1u);
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        s = t74_wid_spec(2, T74_P_PID,
+                         (unsigned long long)u_ptr(T74_INFO_OFF),
+                         (uint32)T_WEXITED, 0x600Aull);
+        t74_ck1(c, ring, sq, cq, sqe, &s, 0ull, 0,
+                "T93 C2: prep 信号杀 waitid(WEXITED) -> 0");
+        t93_si_chk(T74_INFO_OFF, T_CLD_KILLED, 9u, 2u,
+                   "T93 C2: prep 信号杀 siginfo");
+    }
+
+    /* C4 S1：io_uring WAITID scan 停住非 WNOWAIT */
+    {
+        t70_spec s;
+        int ring;
+        unsigned long sq;
+        unsigned long cq;
+        unsigned long sqe;
+        uint32 ct;
+
+        t74_fork_init(c);
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t74_clone1(c);
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        g_exit_calls = 0;
+        g_exit_bysig = 0;
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        s = t74_wid_spec(2, T74_P_PID,
+                         (unsigned long long)u_ptr(T74_INFO_OFF),
+                         (uint32)(T_WEXITED | T_WSTOPPED), 0x6101ull);
+        t73_pend(c, ring, sq, cq, sqe, &s, 0ull,
+                 "T93 C4 S1: 停住非 WNOWAIT 挂起");
+        t93_stop_child(c);
+        ct = t19_cq_tail(cq);
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        (void)t73_enter0(c, ring);
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+             "T93 C4 S1: 停住事件 CQE 1 条");
+        t73_cqe_is(cq, ct & 15u, 0, 0x6101ull,
+                   "T93 C4 S1: 停住事件 CQE res=0");
+        t93_si_chk(T74_INFO_OFF, T93_CLD_STOPPED, 20u, 2u,
+                   "T93 C4 S1: 停住事件 siginfo");
+        t93_job_chk(2, 1u, 1u, 0u, "T93 C4 S1: 停住事件消费停住状态");
+    }
+
+    /* C4 S2：io_uring WAITID scan 停住 WNOWAIT */
+    {
+        t70_spec s;
+        int ring;
+        unsigned long sq;
+        unsigned long cq;
+        unsigned long sqe;
+        uint32 ct;
+
+        t74_fork_init(c);
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t74_clone1(c);
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        g_exit_calls = 0;
+        g_exit_bysig = 0;
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        s = t74_wid_spec(2, T74_P_PID,
+                         (unsigned long long)u_ptr(T74_INFO_OFF),
+                         (uint32)(T_WEXITED | T_WSTOPPED | T_WNOWAIT),
+                         0x6111ull);
+        t73_pend(c, ring, sq, cq, sqe, &s, 0ull,
+                 "T93 C4 S2: 停住 WNOWAIT 挂起");
+        t93_stop_child(c);
+        ct = t19_cq_tail(cq);
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        (void)t73_enter0(c, ring);
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+             "T93 C4 S2: 停住 WNOWAIT CQE 1 条");
+        t73_cqe_is(cq, ct & 15u, 0, 0x6111ull,
+                   "T93 C4 S2: 停住 WNOWAIT CQE res=0");
+        t93_si_chk(T74_INFO_OFF, T93_CLD_STOPPED, 20u, 2u,
+                   "T93 C4 S2: 停住 WNOWAIT siginfo");
+        t93_job_chk(2, 1u, 0u, 0u, "T93 C4 S2: WNOWAIT 不置 reported");
+    }
+
+    /* C4 S3：io_uring WAITID scan 继续非 WNOWAIT */
+    {
+        t70_spec s;
+        int ring;
+        unsigned long sq;
+        unsigned long cq;
+        unsigned long sqe;
+        uint32 ct;
+
+        t74_fork_init(c);
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t74_clone1(c);
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        g_exit_calls = 0;
+        g_exit_bysig = 0;
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        s = t74_wid_spec(2, T74_P_PID,
+                         (unsigned long long)u_ptr(T74_INFO_OFF),
+                         (uint32)(T_WEXITED | T_WCONTINUED), 0x6121ull);
+        t73_pend(c, ring, sq, cq, sqe, &s, 0ull,
+                 "T93 C4 S3: 继续非 WNOWAIT 挂起");
+        t93_stop_child(c);
+        (void)call(c, T_NR_KILL, 2UL, (unsigned long)T93_SIGCONT_NUM,
+                   0UL, 0UL);
+        ck_ret(c, 0, "T93 C4 S3: KILL 2 SIGCONT -> 0");
+        ct = t19_cq_tail(cq);
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        (void)t73_enter0(c, ring);
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+             "T93 C4 S3: 继续事件 CQE 1 条");
+        t73_cqe_is(cq, ct & 15u, 0, 0x6121ull,
+                   "T93 C4 S3: 继续事件 CQE res=0");
+        t93_si_chk(T74_INFO_OFF, T93_CLD_CONTINUED, 18u, 2u,
+                   "T93 C4 S3: 继续事件 siginfo");
+        t93_job_chk(2, 0u, 0u, 0u, "T93 C4 S3: 继续事件消费 cont_pending");
+    }
+
+    /* C4 S4：io_uring WAITID scan 继续 WNOWAIT */
+    {
+        t70_spec s;
+        int ring;
+        unsigned long sq;
+        unsigned long cq;
+        unsigned long sqe;
+        uint32 ct;
+
+        t74_fork_init(c);
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t74_clone1(c);
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        g_exit_calls = 0;
+        g_exit_bysig = 0;
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        s = t74_wid_spec(2, T74_P_PID,
+                         (unsigned long long)u_ptr(T74_INFO_OFF),
+                         (uint32)(T_WEXITED | T_WCONTINUED | T_WNOWAIT),
+                         0x6131ull);
+        t73_pend(c, ring, sq, cq, sqe, &s, 0ull,
+                 "T93 C4 S4: 继续 WNOWAIT 挂起");
+        t93_stop_child(c);
+        (void)call(c, T_NR_KILL, 2UL, (unsigned long)T93_SIGCONT_NUM,
+                   0UL, 0UL);
+        ck_ret(c, 0, "T93 C4 S4: KILL 2 SIGCONT -> 0");
+        ct = t19_cq_tail(cq);
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        (void)t73_enter0(c, ring);
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+             "T93 C4 S4: 继续 WNOWAIT CQE 1 条");
+        t73_cqe_is(cq, ct & 15u, 0, 0x6131ull,
+                   "T93 C4 S4: 继续 WNOWAIT CQE res=0");
+        t93_si_chk(T74_INFO_OFF, T93_CLD_CONTINUED, 18u, 2u,
+                   "T93 C4 S4: 继续 WNOWAIT siginfo");
+        t93_job_chk(2, 0u, 0u, 1u, "T93 C4 S4: WNOWAIT 不清 cont_pending");
+    }
+
+    /* C4 S5：io_uring WAITID scan 负向（不报停住/继续）与退出回收 */
+    {
+        t70_spec s;
+        int ring;
+        unsigned long sq;
+        unsigned long cq;
+        unsigned long sqe;
+        uint32 ct;
+
+        t74_fork_init(c);
+        ring = t52_ring(c, &sq, &cq, &sqe);
+        t74_clone1(c);
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        g_exit_calls = 0;
+        g_exit_bysig = 0;
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        s = t74_wid_spec(2, T74_P_PID,
+                         (unsigned long long)u_ptr(T74_INFO_OFF),
+                         (uint32)T_WEXITED, 0x6141ull);
+        t73_pend(c, ring, sq, cq, sqe, &s, 0ull,
+                 "T93 C4 S5: 仅 WEXITED 挂起");
+        t93_stop_child(c);
+        ct = t19_cq_tail(cq);
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        (void)t73_enter0(c, ring);
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+             "T93 C4 S5: 停住不满足 WEXITED，无 CQE");
+        t93_job_chk(2, 1u, 0u, 0u, "T93 C4 S5: 停住状态保持不变");
+        (void)call(c, T_NR_KILL, 2UL, (unsigned long)T93_SIGCONT_NUM,
+                   0UL, 0UL);
+        ck_ret(c, 0, "T93 C4 S5: KILL 2 SIGCONT -> 0");
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        (void)t73_enter0(c, ring);
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+             "T93 C4 S5: 继续不满足 WEXITED，无 CQE");
+        t93_job_chk(2, 0u, 0u, 1u, "T93 C4 S5: 继续状态保持不变");
+        t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 13, 1u, 0u);
+        memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+        (void)t73_enter0(c, ring);
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+             "T93 C4 S5: 退出事件 CQE 1 条");
+        t73_cqe_is(cq, ct & 15u, 0, 0x6141ull,
+                   "T93 C4 S5: 退出事件 CQE res=0");
+        t93_si_chk(T74_INFO_OFF, T_CLD_EXITED, 13u, 2u,
+                   "T93 C4 S5: 退出事件 siginfo");
+        (void)t73_enter0(c, ring);
+        ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+             "T93 C4 S5: 事件已清，再 enter 不再出 CQE");
+    }
+#endif /* ARKRTOS_USE_LINUX_FORK == 1 */
+
+    /* ---------------- D：SO_LINGER={1,2} close 立即返回、不推进时间 ------- */
+    {
+        t93_scene(c);
+        t93_mkpair(c, fds,
+                   (unsigned long)(T_SOCK_STREAM | T_SOCK_NONBLOCK),
+                   "T93 D: socketpair(STREAM|NONBLOCK) -> 0");
+        t93_fill(T93_SBUF_OFF, 8192u);
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T93_SBUF_OFF),
+                   8192UL, 0UL);
+        ck_ret(c, 8192, "T93 D: 写满 8192 -> 8192");
+        u_put32(T93_VAL_OFF, 1u);
+        u_put32(T93_VAL_OFF + 4u, 2u);
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, (unsigned long)T93_SO_LINGER,
+                    u_ptr(T93_VAL_OFF), 8UL);
+        ck_ret(c, 0, "T93 D: SO_LINGER={1,2} -> 0");
+        t93_getopt(c, fds[0], T93_SO_LINGER, 8u);
+        ck_ret(c, 0, "T93 D: SO_LINGER 读回 -> 0");
+        ck_u((unsigned long)u_get32(T93_LEN_OFF), 8u,
+             "T93 D: SO_LINGER len=8");
+        ck_u((unsigned long)u_get32(T93_VAL_OFF), 1u,
+             "T93 D: linger.onoff=1");
+        ck_u((unsigned long)u_get32(T93_VAL_OFF + 4u), 2u,
+             "T93 D: linger.sec=2");
+        saved_close_ms = g_ms;
+        (void)call(c, T_NR_CLOSE, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T93 D: SO_LINGER 下 close(fd0) -> 0");
+        ck_u((unsigned long)g_ms, (unsigned long)saved_close_ms,
+             "T93 D: SO_LINGER close 不推进时间");
+    }
+
+    /* 收尾：把本组改过的夹具全局恢复原值，别漏到后面的用例 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    g_exit_calls = 0;
+    g_exit_code = -1;
+    g_exit_bysig = 0;
+    g_stat_mode = saved_stat_mode;
+    g_stat_size = saved_stat_size;
+    g_stat_rc = saved_stat_rc;
+    g_ms = saved_ms;
+    g_ms_step = saved_ms_step;
+    g_frame_bytes = saved_frame_bytes;
+    g_ring_len = saved_ring_len;
+    g_vfs_rc = saved_vfs_rc;
+    g_wake_calls = saved_wake_calls;
+    g_wake_last = saved_wake_last;
+    g_block_ms = saved_block_ms;
+    for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        arkrtos_task_table[i].status = saved_status[i];
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+        arkrtos_task_table[i].generation = saved_gen[i];
+#endif
+    }
+}
+
 /* T86-END */
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
@@ -74318,6 +75990,7 @@ int main(void)
     t_t90(&c);
     t_t91(&c);
     t_t92(&c);
+    t_t93(&c);
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     t87_sock_node(&c);
 #endif

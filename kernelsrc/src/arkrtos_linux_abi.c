@@ -877,6 +877,7 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_ENOTTY                   (25)
 #define LX_ESPIPE                   (29)
 #define LX_ERANGE                   (34)
+#define LX_EDOM                     (33)    /* T93：SO_RCVTIMEO/SNDTIMEO 非法 usec */
 #define LX_EOVERFLOW                (75)
 #define LX_EEXIST                   (17)    /* 建已存在的名字 */
 #define LX_ENOTDIR                  (20)    /* 路径中有一段不是目录 */
@@ -1064,6 +1065,8 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_SO_OOBINLINE             (10)
 #define LX_SO_PRIORITY              (12)
 #define LX_SO_LINGER                (13)
+#define LX_SO_RCVTIMEO              (20)
+#define LX_SO_SNDTIMEO              (21)
 #define LX_SO_RCVLOWAT              (18)
 #define LX_SO_SNDLOWAT              (19)
 #define LX_SO_ACCEPTCONN            (30)
@@ -1172,6 +1175,8 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_SO_OOBINLINE             (10)
 #define LX_SO_PRIORITY              (12)
 #define LX_SO_LINGER                (13)
+#define LX_SO_RCVTIMEO              (20)
+#define LX_SO_SNDTIMEO              (21)
 #define LX_SO_RCVLOWAT              (18)
 #define LX_SO_SNDLOWAT              (19)
 #define LX_SO_ACCEPTCONN            (30)
@@ -1355,6 +1360,8 @@ static uint32 lx_nr_norm(uint32 nr)
  * 等空间、非阻塞写返回短写。这一条在文档里写死，不假装一次原子写完。 */
 #define LX_PIPE_MAX                 (8u)   /* socketpair 一条占两条，见 LX_SP_MAX */
 #define LX_PIPE_BUF                 (256u)
+/* T93：socketpair STREAM 的环形缓冲上限（普通 pipe/报文仍是 LX_PIPE_BUF）。 */
+#define LX_SP_RING_MAX              (8192u)
 
 /* ---------------------------------------------------------------- 信号 */
 
@@ -1892,7 +1899,8 @@ typedef struct
     uint16 head;
     uint16 tail;
     uint16 count;
-    uint8  buf[LX_PIPE_BUF];
+    uint16 cap;         /* T93：环形容量（普通 pipe/报文=LX_PIPE_BUF，STREAM 随 SO_SNDBUF） */
+    uint8  buf[LX_SP_RING_MAX];
     /* socketpair 报文边界（SOCK_DGRAM/SEQPACKET）：这条管道里排队的报文
      * 长度按环形递增；字节本体仍连续存放在 buf 里，条数受 LX_SP_DG_MAX 约束。
      * 字节流（SOCK_STREAM/普通 pipe）永远不碰这三个字段。 */
@@ -1920,8 +1928,9 @@ typedef struct
     uint8  used;        /* 1 = 这个任务正挂在一处管道等待上 */
     uint8  dir;         /* 0 = 读端在等，1 = 写端在等 */
     uint8  pi;          /* s_pipe 的下标 */
-    uint8  pad;
+    uint8  timed;       /* T93：1 = 本次等待带截止时刻（SO_RCVTIMEO/SO_SNDTIMEO） */
     uint32 done;        /* 写：已经写进去的字节数；读：恒 0 */
+    uint32 deadline;    /* T93：截止时刻（arkrtos_kernel_get_time 毫秒口径） */
 } lx_pipe_wait_t;
 
 #if (ARKRTOS_USE_PAGING_FILEMAP == 1)
@@ -1961,6 +1970,15 @@ static lx_child_t s_child[LX_MAX_CHILD];
 #endif
 /* 管道对象独立于 fd 表：一条管道被两个 fd 引用，fd 关掉一半时管道还要在。 */
 static lx_pipe_t s_pipe[LX_PIPE_MAX];
+/* T93：这条管道的环形容量（未初始化的槽回落到 LX_PIPE_BUF，不除零）。 */
+static uint32 lx_pipe_cap(int32 pi)
+{
+    uint32 c;
+
+    if((pi < 0) || (pi >= (int32)LX_PIPE_MAX)) { return (uint32)LX_PIPE_BUF; }
+    c = (uint32)s_pipe[pi].cap;
+    return (c != 0u) ? c : (uint32)LX_PIPE_BUF;
+}
 /* socketpair 对象：ab 是 A->B 的管道、ba 是 B->A 的管道。
  * 两个 16 位下标足够（LX_PIPE_MAX=8），但要能表达负数错误码时另算。 */
 typedef struct
@@ -1985,6 +2003,12 @@ typedef struct
     int32  linger_sec[2];
     uint32 sndbuf[2];
     uint32 rcvbuf[2];
+    /* T93：每端点低水位与收发超时（sec/ms 分开存，读回 usec = ms*1000）。 */
+    int32  rcvlowat[2];
+    uint32 rcvtimeo_sec[2];
+    uint32 rcvtimeo_ms[2];
+    uint32 sndtimeo_sec[2];
+    uint32 sndtimeo_ms[2];
     int32 peer_pid; /* T34：socketpair 创建时的任务号（SO_PEERCRED 快照） */
     /* T84：命名 AF_UNIX 扩展。is_unix=1 表示这条对象挂在命名地址池上或由
      * 命名 socket 创建；unx_idx 指向它占用的 s_unx 槽（未绑定为 LX_UNX_NONE）。
@@ -5822,6 +5846,7 @@ static int32 lx_pipe_alloc(void)
         if(s_pipe[i].used == 0u)
         {
             s_pipe[i].rw_hint = 0u;
+            s_pipe[i].cap     = (uint16)LX_PIPE_BUF;
             s_pipe[i].dg_head = 0u;
             s_pipe[i].dg_n = 0u;
             s_pipe[i].scm_head = 0u;
@@ -6045,13 +6070,81 @@ static int32 lx_pipe_sleep(void *p_ctx, int32 me, int32 pi, uint8 dir, uint32 do
         return -LX_ENOSYS;          /* 端口不能重放：如实拒绝，不含糊地回 0 */
     }
     crit = ARKRTOS_ENTER_CRITICAL();
-    s_pipe_wait[me - 1].used = 1u;
-    s_pipe_wait[me - 1].dir  = dir;
-    s_pipe_wait[me - 1].pi   = (uint8)pi;
-    s_pipe_wait[me - 1].done = done;
+    s_pipe_wait[me - 1].used     = 1u;
+    s_pipe_wait[me - 1].dir      = dir;
+    s_pipe_wait[me - 1].pi       = (uint8)pi;
+    s_pipe_wait[me - 1].timed    = 0u;
+    s_pipe_wait[me - 1].done     = done;
+    s_pipe_wait[me - 1].deadline = 0u;
     ARKRTOS_EXIT_CRITICAL(crit);
     (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
     return LX_RET_RETRY;
+}
+
+/* T93：带相对毫秒超时的挂起（SO_RCVTIMEO / SO_SNDTIMEO 用）。timeout_ms==0
+ * 与 lx_pipe_sleep 等价；重放时沿用第一次登记的截止时刻，不重新起算。 */
+static int32 lx_pipe_sleep_to(void *p_ctx, int32 me, int32 pi, uint8 dir,
+                              uint32 done, uint32 timeout_ms)
+{
+    uint32 crit;
+    uint32 deadline = 0u;
+    uint8  timed = 0u;
+    uint32 now;
+
+    if((me <= 0) || (me > (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        return -LX_EAGAIN;
+    }
+    if(arkrtos_port_svc_restart(p_ctx) != 0)
+    {
+        return -LX_ENOSYS;
+    }
+    crit = ARKRTOS_ENTER_CRITICAL();
+    if((s_pipe_wait[me - 1].used != 0u) &&
+       (s_pipe_wait[me - 1].dir == dir) &&
+       ((int32)s_pipe_wait[me - 1].pi == pi) &&
+       (s_pipe_wait[me - 1].timed != 0u))
+    {
+        timed = 1u;
+        deadline = s_pipe_wait[me - 1].deadline;
+    }
+    else if(timeout_ms != 0u)
+    {
+        timed = 1u;
+        now = arkrtos_kernel_get_time();
+        if(timeout_ms > 0x7FFFFF00u) { timeout_ms = 0x7FFFFF00u; }
+        deadline = now + timeout_ms;
+        if((int32)(deadline - now) < 0) { deadline = now; }
+    }
+    s_pipe_wait[me - 1].used     = 1u;
+    s_pipe_wait[me - 1].dir      = dir;
+    s_pipe_wait[me - 1].pi       = (uint8)pi;
+    s_pipe_wait[me - 1].timed    = timed;
+    s_pipe_wait[me - 1].done     = done;
+    s_pipe_wait[me - 1].deadline = deadline;
+    ARKRTOS_EXIT_CRITICAL(crit);
+    (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
+    return LX_RET_RETRY;
+}
+
+/* T93：本次带超时的阻塞等待是否已到截止时刻（只认同一次等待登记）。 */
+static uint8 lx_pipe_wait_expired(int32 me, int32 pi, uint8 dir)
+{
+    uint8  expired = 0u;
+    uint32 crit;
+
+    if((me <= 0) || (me > (int32)ARKRTOS_TASK_MAX_NUM)) { return 0u; }
+    crit = ARKRTOS_ENTER_CRITICAL();
+    if((s_pipe_wait[me - 1].used != 0u) &&
+       (s_pipe_wait[me - 1].dir == dir) &&
+       ((int32)s_pipe_wait[me - 1].pi == pi) &&
+       (s_pipe_wait[me - 1].timed != 0u) &&
+       ((int32)(arkrtos_kernel_get_time() - s_pipe_wait[me - 1].deadline) >= 0))
+    {
+        expired = 1u;
+    }
+    ARKRTOS_EXIT_CRITICAL(crit);
+    return expired;
 }
 
 /* ---------------------------------------------------------------- 管道读写 */
@@ -6107,7 +6200,7 @@ static int32 lx_pipe_read_ex(void *p_ctx, const lx_fd_t *f, int32 idx, int32 pi,
             for(k = 0u; k < n; k++)
             {
                 buf[k] = s_pipe[pi].buf[tail];
-                tail = (uint16)(((uint32)tail + 1u) % (uint32)LX_PIPE_BUF);
+                tail = (uint16)(((uint32)tail + 1u) % lx_pipe_cap(pi));
             }
             if(kbuf != 0)
             {
@@ -6233,9 +6326,9 @@ static int32 lx_pipe_write_ex(void *p_ctx, const lx_fd_t *f, int32 pi,
             }
             return -LX_EFAULT;
         }
-        while((done < want) && (s_pipe[pi].count < (uint16)LX_PIPE_BUF))
+        while((done < want) && ((uint32)s_pipe[pi].count < lx_pipe_cap(pi)))
         {
-            uint32 space = (uint32)LX_PIPE_BUF - (uint32)s_pipe[pi].count;
+            uint32 space = lx_pipe_cap(pi) - (uint32)s_pipe[pi].count;
             uint32 n = want - done;
             uint32 k;
 
@@ -6260,7 +6353,7 @@ static int32 lx_pipe_write_ex(void *p_ctx, const lx_fd_t *f, int32 pi,
             for(k = 0u; k < n; k++)
             {
                 s_pipe[pi].buf[s_pipe[pi].head] = buf[k];
-                s_pipe[pi].head = (uint16)(((uint32)s_pipe[pi].head + 1u) % (uint32)LX_PIPE_BUF);
+                s_pipe[pi].head = (uint16)(((uint32)s_pipe[pi].head + 1u) % lx_pipe_cap(pi));
                 s_pipe[pi].count++;
             }
             done += n;
@@ -6931,6 +7024,11 @@ static void lx_sp_clear(uint32 sp)
         s_sp[sp].linger_sec[e]    = 0;
         s_sp[sp].sndbuf[e]        = 212992u;
         s_sp[sp].rcvbuf[e]        = 212992u;
+        s_sp[sp].rcvlowat[e]      = 1;
+        s_sp[sp].rcvtimeo_sec[e]  = 0u;
+        s_sp[sp].rcvtimeo_ms[e]   = 0u;
+        s_sp[sp].sndtimeo_sec[e]  = 0u;
+        s_sp[sp].sndtimeo_ms[e]   = 0u;
         /* 下面 loc/peer 清零循环沿用同一个 e */
     }
     s_sp[sp].peer_pid = 0;
@@ -6947,6 +7045,17 @@ static void lx_sp_clear(uint32 sp)
             s_sp[sp].peer[e][a] = 0u;
         }
     }
+}
+
+/* T93：由写入端 SO_SNDBUF 算环形容量：Linux 有效容量约 sndbuf/2，
+ * 下限 LX_PIPE_BUF、上限 LX_SP_RING_MAX。 */
+static uint16 lx_sp_cap_of(uint32 sndbuf)
+{
+    uint32 c = sndbuf / 2u;
+
+    if(c < (uint32)LX_PIPE_BUF) { c = (uint32)LX_PIPE_BUF; }
+    if(c > (uint32)LX_SP_RING_MAX) { c = (uint32)LX_SP_RING_MAX; }
+    return (uint16)c;
 }
 
 /* T84：分配一对管道并初始化 s_sp 槽（原 lx_socketpair 的内联块抽出来，
@@ -6983,6 +7092,11 @@ static int32 lx_sp_new(uint8 stype)
     s_sp[sp].ab = (uint8)ab;
     s_sp[sp].ba = (uint8)ba;
     s_sp[sp].stype = stype;
+    if(stype == (uint8)LX_SOCK_STREAM)
+    {
+        s_pipe[ab].cap = lx_sp_cap_of(s_sp[sp].sndbuf[0]);
+        s_pipe[ba].cap = lx_sp_cap_of(s_sp[sp].sndbuf[1]);
+    }
     s_sp[sp].peer_pid = (int32)arkrtos_current_task_id;
     return sp;
 }
@@ -7133,6 +7247,55 @@ static uint8 lx_sp_epbit(uint8 ep)
     return (ep != 0u) ? (uint8)2u : (uint8)1u;
 }
 
+/* T93：写入端 SO_SNDBUF 改变后同步它写的那条管道容量。非空时把已排队
+ * 字节按新容量紧凑重排（新容量装不下时先保持旧容量，等排空后再设）。 */
+static void lx_sp_set_wcap(uint8 sp, uint8 ep, uint32 sndbuf)
+{
+    int32  wpi = lx_sp_wch(sp, ep);
+    uint16 nc  = lx_sp_cap_of(sndbuf);
+
+    if((wpi < 0) || (wpi >= (int32)LX_PIPE_MAX) || (s_pipe[wpi].used == 0u))
+    {
+        return;
+    }
+    if(s_pipe[wpi].cap == nc) { return; }
+    if(s_pipe[wpi].count == 0u)
+    {
+        s_pipe[wpi].cap  = nc;
+        s_pipe[wpi].head = 0u;
+        s_pipe[wpi].tail = 0u;
+        return;
+    }
+    if((uint32)s_pipe[wpi].count <= (uint32)nc)
+    {
+        uint32 old = lx_pipe_cap(wpi);
+        uint16 tail = s_pipe[wpi].tail;
+        uint16 c    = s_pipe[wpi].count;
+        uint16 i;
+
+        for(i = 0u; i < c; i++)
+        {
+            s_pipe[wpi].buf[i] = s_pipe[wpi].buf[tail];
+            tail = (uint16)(((uint32)tail + 1u) % old);
+        }
+        s_pipe[wpi].cap  = nc;
+        s_pipe[wpi].tail = 0u;
+        s_pipe[wpi].head = ((uint32)c >= (uint32)nc) ? 0u : c;
+    }
+}
+
+/* T93：sec/ms 换成毫秒超时（0 = 永不超时），上限钳到 0x7FFFFF00。 */
+static uint32 lx_sp_timeout_ms(uint32 sec, uint32 ms)
+{
+    uint32 t;
+
+    if((sec == 0u) && (ms == 0u)) { return 0u; }
+    if(sec > (0x7FFFFF00u / 1000u)) { return 0x7FFFFF00u; }
+    t = sec * 1000u + ms;
+    if(t > 0x7FFFFF00u) { t = 0x7FFFFF00u; }
+    return t;
+}
+
 /* T34：一次成功写入后记一条带/不带凭证的 SCM 记录。显式 SCM_CREDENTIALS 优先
  * （pid==0 归一成当前任务）；否则发送端或接收端任一置了 SO_PASSCRED（或对端
  * 已无读者）时自动补 {当前任务,0,0}（镜像 maybe_add_creds）。既无凭证又无 fd
@@ -7234,10 +7397,10 @@ static uint8 lx_sp_wr_ready(int32 idx)
     if(s_pipe[wpi].readers == 0u) { return 1u; }
     if(s_sp[sp].stype == (uint8)LX_SOCK_STREAM)
     {
-        return (s_pipe[wpi].count < (uint16)LX_PIPE_BUF) ? 1u : 0u;
+        return ((uint32)s_pipe[wpi].count < lx_pipe_cap(wpi)) ? 1u : 0u;
     }
     return ((s_pipe[wpi].dg_n < LX_SP_DG_MAX) &&
-            (s_pipe[wpi].count < (uint16)LX_PIPE_BUF)) ? 1u : 0u;
+            ((uint32)s_pipe[wpi].count < lx_pipe_cap(wpi))) ? 1u : 0u;
 }
 
 
@@ -7502,7 +7665,7 @@ static int32 lx_unx_dgram_send(void *p_ctx, int32 me, uint8 sp, uint8 ep,
         return -LX_EMSGSIZE;
     }
     if((s_pipe[tpi].dg_n >= LX_SP_DG_MAX) ||
-       ((uint32)s_pipe[tpi].count + want > (uint32)LX_PIPE_BUF))
+       ((uint32)s_pipe[tpi].count + want > lx_pipe_cap(tpi)))
     {
         if(nb != 0u) { lx_pipe_forget(me); return -LX_EAGAIN; }
         if(lx_sig_pending_unblocked() != 0u) { lx_pipe_forget(me); return -LX_EINTR; }
@@ -7519,7 +7682,7 @@ static int32 lx_unx_dgram_send(void *p_ctx, int32 me, uint8 sp, uint8 ep,
         {
             s_pipe[tpi].buf[s_pipe[tpi].head] = tmp[j];
             s_pipe[tpi].head = (uint16)(((uint32)s_pipe[tpi].head + 1u) %
-                                        (uint32)LX_PIPE_BUF);
+                                        lx_pipe_cap(tpi));
             s_pipe[tpi].count++;
         }
     }
@@ -7705,6 +7868,73 @@ static int32 lx_sp_read_f(void *p_ctx, const lx_fd_t *f,
     {
         uint32 done = 0u;
         uint8  buf[LX_IO_CHUNK];
+        int32  lowat = s_sp[sp].rcvlowat[ep];
+        uint32 target;
+        uint32 tmo;
+
+        if(lowat < 1) { lowat = 1; }
+        target = ((uint32)lowat < want) ? (uint32)lowat : want;
+        tmo = lx_sp_timeout_ms(s_sp[sp].rcvtimeo_sec[ep],
+                               s_sp[sp].rcvtimeo_ms[ep]);
+        /* T93：低水位门槛（先等够 target 再消费，不预消费）。 */
+        if((uint32)s_pipe[rpi].count < target)
+        {
+            if(nb != 0u)
+            {
+                if(s_pipe[rpi].count == 0u)
+                {
+                    lx_pipe_forget(me);
+                    if((s_pipe[rpi].writers == 0u) ||
+                       ((s_sp[sp].shut_wr & peerbit) != 0u))
+                    {
+                        return 0;       /* EOF */
+                    }
+                    return -LX_EAGAIN;
+                }
+                /* 非阻塞有部分数据：按已有字节短读（下方搬运循环处理） */
+            }
+            else if((s_pipe[rpi].writers == 0u) ||
+                    ((s_sp[sp].shut_wr & peerbit) != 0u))
+            {
+                if(s_pipe[rpi].count == 0u)
+                {
+                    lx_pipe_forget(me);
+                    return 0;           /* EOF */
+                }
+                /* 写端已关且有部分数据：不再等，按已有字节返回 */
+            }
+            else if(s_pipe[rpi].count == 0u)
+            {
+                if(lx_sig_pending_unblocked() != 0u)
+                {
+                    lx_pipe_forget(me);
+                    return -LX_EINTR;
+                }
+                if(lx_pipe_wait_expired(me, rpi, 0u) != 0u)
+                {
+                    lx_pipe_forget(me);
+                    return -LX_EAGAIN;
+                }
+                return lx_pipe_sleep_to(p_ctx, me, rpi, 0u, 0u, tmo);
+            }
+            else
+            {
+                /* 0 < count < target：阻塞等够，或等到 EOF/信号/超时 */
+                if(lx_sig_pending_unblocked() != 0u)
+                {
+                    lx_pipe_forget(me);
+                    return -LX_EINTR;
+                }
+                if(lx_pipe_wait_expired(me, rpi, 0u) != 0u)
+                {
+                    /* 超时：返回已到达的部分字节（WSL 实测 r=3, errno 不变） */
+                }
+                else
+                {
+                    return lx_pipe_sleep_to(p_ctx, me, rpi, 0u, 0u, tmo);
+                }
+            }
+        }
 
         while((done < want) && (s_pipe[rpi].count > 0u))
         {
@@ -7717,7 +7947,7 @@ static int32 lx_sp_read_f(void *p_ctx, const lx_fd_t *f,
             for(k = 0u; k < n; k++)
             {
                 buf[k] = s_pipe[rpi].buf[tail];
-                tail = (uint16)(((uint32)tail + 1u) % (uint32)LX_PIPE_BUF);
+                tail = (uint16)(((uint32)tail + 1u) % lx_pipe_cap(rpi));
             }
             if(lx_kb_out(kbuf, ua, done, buf, n) != 0)
             {
@@ -7763,7 +7993,7 @@ static int32 lx_sp_read_f(void *p_ctx, const lx_fd_t *f,
                 for(j = 0u; j < k; j++)
                 {
                     buf[j] = s_pipe[rpi].buf[tail];
-                    tail = (uint16)(((uint32)tail + 1u) % (uint32)LX_PIPE_BUF);
+                    tail = (uint16)(((uint32)tail + 1u) % lx_pipe_cap(rpi));
                 }
                 if(lx_kb_out(kbuf, ua, off, buf, k) != 0)
                 {
@@ -7777,7 +8007,7 @@ static int32 lx_sp_read_f(void *p_ctx, const lx_fd_t *f,
         {
             /* 整条报文出队：不管 want 比它长还是短，多余的字节都丢弃。 */
             uint16 tail = (uint16)(((uint32)s_pipe[rpi].tail + mlen) %
-                                    (uint32)LX_PIPE_BUF);
+                                    lx_pipe_cap(rpi));
 
             s_pipe[rpi].tail = tail;
             s_pipe[rpi].count = (uint16)((uint32)s_pipe[rpi].count - mlen);
@@ -7785,6 +8015,7 @@ static int32 lx_sp_read_f(void *p_ctx, const lx_fd_t *f,
             s_pipe[rpi].dg_n--;
             lx_pipe_wake(rpi, 1u);
         }
+        lx_pipe_forget(me);
         if(want < mlen)
         {
             return ((flags & (uint32)LX_MSG_TRUNC) != 0u) ? (int32)mlen : (int32)want;
@@ -7802,7 +8033,14 @@ static int32 lx_sp_read_f(void *p_ctx, const lx_fd_t *f,
     if((s_sp[sp].shut_wr & peerbit) != 0u) { lx_pipe_forget(me); return 0; }
     if(nb != 0u) { lx_pipe_forget(me); return -LX_EAGAIN; }
     if(lx_sig_pending_unblocked() != 0u) { lx_pipe_forget(me); return -LX_EINTR; }
-    return lx_pipe_sleep(p_ctx, me, rpi, 0u, 0u);
+    if(lx_pipe_wait_expired(me, rpi, 0u) != 0u)
+    {
+        lx_pipe_forget(me);
+        return -LX_EAGAIN;
+    }
+    return lx_pipe_sleep_to(p_ctx, me, rpi, 0u, 0u,
+                            lx_sp_timeout_ms(s_sp[sp].rcvtimeo_sec[ep],
+                                             s_sp[sp].rcvtimeo_ms[ep]));
 }
 
 /* T62：按普通下标调用的薄封装（原签名保留，语义不变）。 */
@@ -7882,9 +8120,9 @@ static int32 lx_sp_write_f(void *p_ctx, const lx_fd_t *f,
         done = lx_pipe_resume(me, wpi, 1u);
         for(;;)
         {
-            while((done < want) && (s_pipe[wpi].count < (uint16)LX_PIPE_BUF))
+            while((done < want) && ((uint32)s_pipe[wpi].count < lx_pipe_cap(wpi)))
             {
-                uint32 space = (uint32)LX_PIPE_BUF - (uint32)s_pipe[wpi].count;
+                uint32 space = lx_pipe_cap(wpi) - (uint32)s_pipe[wpi].count;
                 uint32 n = want - done;
                 uint32 k;
 
@@ -7899,7 +8137,7 @@ static int32 lx_sp_write_f(void *p_ctx, const lx_fd_t *f,
                 for(k = 0u; k < n; k++)
                 {
                     s_pipe[wpi].buf[s_pipe[wpi].head] = buf[k];
-                    s_pipe[wpi].head = (uint16)(((uint32)s_pipe[wpi].head + 1u) % (uint32)LX_PIPE_BUF);
+                    s_pipe[wpi].head = (uint16)(((uint32)s_pipe[wpi].head + 1u) % lx_pipe_cap(wpi));
                     s_pipe[wpi].count++;
                 }
                 done += n;
@@ -7915,8 +8153,15 @@ static int32 lx_sp_write_f(void *p_ctx, const lx_fd_t *f,
             }
             if(nb != 0u) { lx_pipe_forget(me); return (done > 0u) ? (int32)done : -LX_EAGAIN; }
             if(lx_sig_pending_unblocked() != 0u) { lx_pipe_forget(me); return (done > 0u) ? (int32)done : -LX_EINTR; }
+            if(lx_pipe_wait_expired(me, wpi, 1u) != 0u)
             {
-                int32 rc = lx_pipe_sleep(p_ctx, me, wpi, 1u, done);
+                lx_pipe_forget(me);
+                return (done > 0u) ? (int32)done : -LX_EAGAIN;
+            }
+            {
+                int32 rc = lx_pipe_sleep_to(p_ctx, me, wpi, 1u, done,
+                    lx_sp_timeout_ms(s_sp[sp].sndtimeo_sec[ep],
+                                     s_sp[sp].sndtimeo_ms[ep]));
 
                 if((rc < 0) && (done > 0u)) { return (int32)done; }
                 return rc;
@@ -7932,11 +8177,18 @@ static int32 lx_sp_write_f(void *p_ctx, const lx_fd_t *f,
     }
     if((ua == 0u) && (kbuf == 0) && (want != 0u)) { lx_pipe_forget(me); return -LX_EFAULT; }
     if((s_pipe[wpi].dg_n >= LX_SP_DG_MAX) ||
-       ((uint32)s_pipe[wpi].count + want > (uint32)LX_PIPE_BUF))
+       ((uint32)s_pipe[wpi].count + want > lx_pipe_cap(wpi)))
     {
         if(nb != 0u) { lx_pipe_forget(me); return -LX_EAGAIN; }
         if(lx_sig_pending_unblocked() != 0u) { lx_pipe_forget(me); return -LX_EINTR; }
-        return lx_pipe_sleep(p_ctx, me, wpi, 1u, 0u);
+        if(lx_pipe_wait_expired(me, wpi, 1u) != 0u)
+        {
+            lx_pipe_forget(me);
+            return -LX_EAGAIN;
+        }
+        return lx_pipe_sleep_to(p_ctx, me, wpi, 1u, 0u,
+                                lx_sp_timeout_ms(s_sp[sp].sndtimeo_sec[ep],
+                                                 s_sp[sp].sndtimeo_ms[ep]));
     }
     if(want > 0u)
     {
@@ -7953,7 +8205,7 @@ static int32 lx_sp_write_f(void *p_ctx, const lx_fd_t *f,
         for(j = 0u; j < want; j++)
         {
             s_pipe[wpi].buf[s_pipe[wpi].head] = tmp[j];
-            s_pipe[wpi].head = (uint16)(((uint32)s_pipe[wpi].head + 1u) % (uint32)LX_PIPE_BUF);
+            s_pipe[wpi].head = (uint16)(((uint32)s_pipe[wpi].head + 1u) % lx_pipe_cap(wpi));
             s_pipe[wpi].count++;
         }
     }
@@ -8175,6 +8427,55 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
                 s_sp[sp].linger_sec[ep]   = lg[1];
                 return 0;
             }
+            if((opt == (uint32)LX_SO_RCVTIMEO) || (opt == (uint32)LX_SO_SNDTIMEO))
+            {
+                int32  tv[4];
+                uint32 sz = (LX_ABI_ILP32 == 1) ? 8u : 16u;
+                long long sec;
+                long long usec;
+                uint32 ms;
+                uint32 s32;
+                uint32 m32 = 0u;
+
+                if(optlen < (unsigned long)sz) { return -LX_EINVAL; }
+                if((optval == 0ul) ||
+                   (arkrtos_copy_from_user(tv, (const void *)optval, sz) != 0))
+                {
+                    return -LX_EFAULT;
+                }
+                if(LX_ABI_ILP32 == 1)
+                {
+                    sec  = (long long)tv[0];
+                    usec = (long long)tv[1];
+                }
+                else
+                {
+                    sec  = ((long long)tv[1] << 32) | (long long)(uint32)tv[0];
+                    usec = ((long long)tv[3] << 32) | (long long)(uint32)tv[2];
+                }
+                if((usec < 0LL) || (usec >= 1000000LL)) { return -LX_EDOM; }
+                if(sec < 0LL) { sec = 0LL; usec = 0LL; }
+                ms = (uint32)((usec + 999LL) / 1000LL);
+                s32 = (sec > 0x7FFFFFFFLL) ? 0x7FFFFFFFu : (uint32)sec;
+                if(ms >= 1000u)
+                {
+                    if(s32 > (0x7FFFFFFFu - (ms / 1000u))) { s32 = 0x7FFFFFFFu; }
+                    else { s32 += ms / 1000u; }
+                    ms %= 1000u;
+                }
+                m32 = ms;
+                if(opt == (uint32)LX_SO_RCVTIMEO)
+                {
+                    s_sp[sp].rcvtimeo_sec[ep] = s32;
+                    s_sp[sp].rcvtimeo_ms[ep]  = m32;
+                }
+                else
+                {
+                    s_sp[sp].sndtimeo_sec[ep] = s32;
+                    s_sp[sp].sndtimeo_ms[ep]  = m32;
+                }
+                return 0;
+            }
             if((opt != (uint32)LX_SO_PASSCRED) &&
                (opt != (uint32)LX_SO_PASSPIDFD) &&
                (opt != (uint32)LX_SO_REUSEADDR) &&
@@ -8184,7 +8485,8 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
                (opt != (uint32)LX_SO_OOBINLINE) &&
                (opt != (uint32)LX_SO_PRIORITY) &&
                (opt != (uint32)LX_SO_SNDBUF) &&
-               (opt != (uint32)LX_SO_RCVBUF))
+               (opt != (uint32)LX_SO_RCVBUF) &&
+               (opt != (uint32)LX_SO_RCVLOWAT))
             {
                 /* 只读项（TYPE/PROTOCOL/ACCEPTCONN/ERROR/SNDLOWAT）与未知项 */
                 return -LX_ENOPROTOOPT;
@@ -8237,11 +8539,24 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
                     if(opt == (uint32)LX_SO_SNDBUF)
                     {
                         s_sp[sp].sndbuf[ep] = x;
+                        if(s_sp[sp].stype == (uint8)LX_SOCK_STREAM)
+                        {
+                            lx_sp_set_wcap(sp, ep, x);
+                        }
                     }
                     else
                     {
                         s_sp[sp].rcvbuf[ep] = x;
                     }
+                }
+                return 0;
+            case (uint32)LX_SO_RCVLOWAT:
+                {
+                    uint32 x = (uint32)v;
+
+                    if(x > 0x7FFFFFFFu) { x = 0x7FFFFFFFu; }
+                    if(x == 0u) { x = 1u; }
+                    s_sp[sp].rcvlowat[ep] = (int32)x;
                 }
                 return 0;
             default:
@@ -8420,6 +8735,62 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
                 }
                 return 0;
             }
+            if((opt == (uint32)LX_SO_RCVTIMEO) || (opt == (uint32)LX_SO_SNDTIMEO))
+            {
+                int32  len = 0;
+                int32  tv[4];
+                uint32 sz = (LX_ABI_ILP32 == 1) ? 8u : 16u;
+                uint32 secv;
+                uint32 usecv;
+                uint32 n;
+                int32  nl;
+
+                if(lenp == 0ul) { return -LX_EFAULT; }
+                if(arkrtos_copy_from_user(&len, (const void *)lenp, 4u) != 0)
+                {
+                    return -LX_EFAULT;
+                }
+                if(len < 0) { return -LX_EINVAL; }
+                if(opt == (uint32)LX_SO_RCVTIMEO)
+                {
+                    secv  = s_sp[sp].rcvtimeo_sec[ep];
+                    usecv = s_sp[sp].rcvtimeo_ms[ep] * 1000u;
+                }
+                else
+                {
+                    secv  = s_sp[sp].sndtimeo_sec[ep];
+                    usecv = s_sp[sp].sndtimeo_ms[ep] * 1000u;
+                }
+                if(LX_ABI_ILP32 == 1)
+                {
+                    tv[0] = (int32)secv;
+                    tv[1] = (int32)usecv;
+                    tv[2] = 0;
+                    tv[3] = 0;
+                }
+                else
+                {
+                    tv[0] = (int32)(secv & 0xFFFFFFFFu);
+                    tv[1] = (int32)((unsigned long long)secv >> 32);
+                    tv[2] = (int32)(usecv & 0xFFFFFFFFu);
+                    tv[3] = (int32)((unsigned long long)usecv >> 32);
+                }
+                n = ((uint32)len > sz) ? sz : (uint32)len;
+                if(n > 0u)
+                {
+                    if((val == 0ul) ||
+                       (arkrtos_copy_to_user((void *)val, tv, n) != 0))
+                    {
+                        return -LX_EFAULT;
+                    }
+                }
+                nl = (int32)n;
+                if(arkrtos_copy_to_user((void *)lenp, &nl, 4u) != 0)
+                {
+                    return -LX_EFAULT;
+                }
+                return 0;
+            }
             {
                 int32 v = 0;
                 int32 len = 0;
@@ -8437,7 +8808,7 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
                 else if(opt == (uint32)LX_SO_PRIORITY) { v = s_sp[sp].opt_priority[ep]; }
                 else if(opt == (uint32)LX_SO_SNDBUF) { v = (int32)s_sp[sp].sndbuf[ep]; }
                 else if(opt == (uint32)LX_SO_RCVBUF) { v = (int32)s_sp[sp].rcvbuf[ep]; }
-                else if(opt == (uint32)LX_SO_RCVLOWAT) { v = 1; }
+                else if(opt == (uint32)LX_SO_RCVLOWAT) { v = s_sp[sp].rcvlowat[ep]; }
                 else if(opt == (uint32)LX_SO_SNDLOWAT) { v = 1; }
                 else if(opt == (uint32)LX_SO_PROTOCOL) { v = 0; }
                 else if(opt == (uint32)LX_SO_ACCEPTCONN) { v = 0; }
@@ -8607,7 +8978,7 @@ static int32 lx_sendfile64(void *p_ctx)
 
         if(out_kind == LX_FD_PIPE_W)
         {
-            uint32 space = (uint32)LX_PIPE_BUF - (uint32)s_pipe[out_pi].count;
+            uint32 space = lx_pipe_cap(out_pi) - (uint32)s_pipe[out_pi].count;
             if(space == 0u) { break; }
             if(want > space) { want = space; }
         }
@@ -8679,7 +9050,7 @@ static int32 lx_sendfile64(void *p_ctx)
             {
                 s_pipe[out_pi].buf[s_pipe[out_pi].head] = kbuf[k];
                 s_pipe[out_pi].head = (uint16)(((uint32)s_pipe[out_pi].head + 1u) %
-                                               (uint32)LX_PIPE_BUF);
+                                               lx_pipe_cap(out_pi));
                 s_pipe[out_pi].count++;
             }
             lx_pipe_wake(out_pi, 0u);
@@ -26129,7 +26500,8 @@ static int32 lx_waitid(void *p_ctx)
 static int32 lx_uring_waitid_probe(int32 me, uint32 want_pid, uint32 want_pgid,
                                    uint32 options,
                                    int32 *p_slot, int32 *p_pid,
-                                   int32 *p_killed, uint32 *p_status)
+                                   uint32 *p_status, int32 *p_code,
+                                   int32 *p_job_kind)
 {
     uint32 crit;
     uint32 i;
@@ -26171,6 +26543,30 @@ static int32 lx_uring_waitid_probe(int32 me, uint32 want_pid, uint32 want_pgid,
         if(p_task->status != ARKRTOS_TASK_INVALID)
         {
             any_child = 1;
+            /* T93：作业控制停住/继续事件（与 lx_waitid 同口径）。 */
+            if(((options & (uint32)LX_URING_WAITID_WSTOPPED) != 0u) &&
+               (s_job[s_child[i].pid - 1].stopped != 0u) &&
+               (s_job[s_child[i].pid - 1].reported == 0u))
+            {
+                *p_slot     = (int32)i;
+                *p_pid      = s_child[i].pid;
+                *p_status   = (uint32)s_job[s_child[i].pid - 1].stop_sig;
+                *p_code     = (int32)LX_CLD_STOPPED;
+                *p_job_kind = 1;
+                ARKRTOS_EXIT_CRITICAL(crit);
+                return 1;
+            }
+            if(((options & (uint32)LX_URING_WAITID_WCONTINUED) != 0u) &&
+               (s_job[s_child[i].pid - 1].cont_pending != 0u))
+            {
+                *p_slot     = (int32)i;
+                *p_pid      = s_child[i].pid;
+                *p_status   = (uint32)LX_SIGCONT;
+                *p_code     = (int32)LX_CLD_CONTINUED;
+                *p_job_kind = 2;
+                ARKRTOS_EXIT_CRITICAL(crit);
+                return 1;
+            }
             continue;               /* 还活着 */
         }
         if((options & (uint32)LX_WEXITED) == 0u)
@@ -26191,12 +26587,14 @@ static int32 lx_uring_waitid_probe(int32 me, uint32 want_pid, uint32 want_pgid,
         *p_slot = (int32)i;
         *p_pid = s_child[i].pid;
 #if (ARKRTOS_USE_EXIT_CODE == 1)
-        *p_killed = (p_task->exit_by_signal != 0u) ? 1 : 0;
         *p_status = (uint32)p_task->exit_code & 0xFFu;
+        *p_code = (p_task->exit_by_signal != 0u) ? (int32)LX_CLD_KILLED
+                                                 : (int32)LX_CLD_EXITED;
 #else
-        *p_killed = 0;
         *p_status = 0u;
+        *p_code = (int32)LX_CLD_EXITED;
 #endif
+        *p_job_kind = 0;
         ARKRTOS_EXIT_CRITICAL(crit);
         return 1;
     }
@@ -28264,7 +28662,7 @@ static uint8 lx_sel_wr_ready(int32 fd)
         if((pi >= 0) && (pi < (int32)LX_PIPE_MAX) && (s_pipe[pi].used != 0u))
         {
             if((s_pipe[pi].readers == 0u) ||
-               (s_pipe[pi].count < (uint16)LX_PIPE_BUF))
+               ((uint32)s_pipe[pi].count < lx_pipe_cap(pi)))
             {
                 return 1u;
             }
@@ -32308,7 +32706,7 @@ static void lx_uring_link_cancel_head(int32 oi)
 
 #if (ARKRTOS_USE_LINUX_FORK == 1)
 /* T74：写 WAITID 的 128 字节 siginfo（同 lx_waitid 布局）；写不进 -EFAULT。 */
-static int32 lx_uring_wid_info(unsigned long infop, int32 pid, int32 killed,
+static int32 lx_uring_wid_info(unsigned long infop, int32 pid, int32 code,
                                uint32 status)
 {
     uint8  info[LX_SIGINFO_BYTES];
@@ -32320,9 +32718,7 @@ static int32 lx_uring_wid_info(unsigned long infop, int32 pid, int32 killed,
     }
     lx_sig_wr32(info, LX_SI_OFF_SIGNO, (uint32)LX_URING_WAITID_SIGCHLD);
     lx_sig_wr32(info, LX_SI_OFF_ERRNO, 0u);
-    lx_sig_wr32(info, LX_SI_OFF_CODE,
-                (killed != 0) ? (uint32)LX_URING_WAITID_CLD_KILLED
-                              : (uint32)LX_URING_WAITID_CLD_EXITED);
+    lx_sig_wr32(info, LX_SI_OFF_CODE, (uint32)code);
     lx_sig_wr32(info, LX_SI_OFF_PID, (uint32)pid);
     lx_sig_wr32(info, LX_SI_OFF_UID, 0u);
     lx_sig_wr32(info, LX_SI_OFF_STATUS, status);
@@ -37363,7 +37759,8 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
             int32  me = (int32)arkrtos_current_task_id;
             int32  slot = -1;
             int32  pid = 0;
-            int32  killed = 0;
+            int32  code = 0;
+            int32  job_kind = 0;
             uint32 status = 0u;
             int32  ps;
             uint32 wslot = LX_URING_WAITID_MAX;
@@ -37374,12 +37771,12 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
                 return -LX_ECHILD;
             }
             ps = lx_uring_waitid_probe(me, want_pid, want_pgid, options,
-                                       &slot, &pid, &killed, &status);
+                                       &slot, &pid, &status, &code, &job_kind);
             if(ps == 1)
             {
                 if(infop != 0ul)
                 {
-                    if(lx_uring_wid_info(infop, pid, killed, status) < 0)
+                    if(lx_uring_wid_info(infop, pid, code, status) < 0)
                     {
                         return -LX_EFAULT;  /* 写不进不回收槽 */
                     }
@@ -37388,7 +37785,21 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
                 {
                     uint32 crit = ARKRTOS_ENTER_CRITICAL();
 
-                    if((slot >= 0) && (slot < (int32)LX_MAX_CHILD))
+                    if(job_kind == 1)
+                    {
+                        if((pid > 0) && (pid <= (int32)ARKRTOS_TASK_MAX_NUM))
+                        {
+                            s_job[pid - 1].reported = 1u;
+                        }
+                    }
+                    else if(job_kind == 2)
+                    {
+                        if((pid > 0) && (pid <= (int32)ARKRTOS_TASK_MAX_NUM))
+                        {
+                            s_job[pid - 1].cont_pending = 0u;
+                        }
+                    }
+                    else if((slot >= 0) && (slot < (int32)LX_MAX_CHILD))
                     {
                         s_child[(uint32)slot].used = 0u;
                     }
@@ -37899,7 +38310,8 @@ static uint32 lx_uring_wid_scan(int32 oi, uint32 cq_head, uint32 cq_tail)
         lx_uring_wid_t *w = &s_uring[oi].wid[i];
         int32  slot = -1;
         int32  pid = 0;
-        int32  killed = 0;
+        int32  code = 0;
+        int32  job_kind = 0;
         uint32 status = 0u;
         int32  ps;
 
@@ -37911,12 +38323,12 @@ static uint32 lx_uring_wid_scan(int32 oi, uint32 cq_head, uint32 cq_tail)
                                    (w->idtype == (uint8)LX_URING_P_PGID) ? 0u : (uint32)w->pid,
                                    (w->idtype == (uint8)LX_URING_P_PGID) ? (uint32)w->pid : 0u,
                                    w->options,
-                                   &slot, &pid, &killed, &status);
+                                   &slot, &pid, &status, &code, &job_kind);
         if(ps == 1)
         {
             if(w->infop != 0ul)
             {
-                if(lx_uring_wid_info(w->infop, pid, killed, status) < 0)
+                if(lx_uring_wid_info(w->infop, pid, code, status) < 0)
                 {
                     cq_tail = lx_uring_emit_cqe(oi, cq_head, cq_tail,
                                                 w->user_data, -LX_EFAULT, 0u);
@@ -37928,7 +38340,21 @@ static uint32 lx_uring_wid_scan(int32 oi, uint32 cq_head, uint32 cq_tail)
             {
                 uint32 crit = ARKRTOS_ENTER_CRITICAL();
 
-                if((slot >= 0) && (slot < (int32)LX_MAX_CHILD))
+                if(job_kind == 1)
+                {
+                    if((pid > 0) && (pid <= (int32)ARKRTOS_TASK_MAX_NUM))
+                    {
+                        s_job[pid - 1].reported = 1u;
+                    }
+                }
+                else if(job_kind == 2)
+                {
+                    if((pid > 0) && (pid <= (int32)ARKRTOS_TASK_MAX_NUM))
+                    {
+                        s_job[pid - 1].cont_pending = 0u;
+                    }
+                }
+                else if((slot >= 0) && (slot < (int32)LX_MAX_CHILD))
                 {
                     s_child[(uint32)slot].used = 0u;
                 }
@@ -44259,7 +44685,7 @@ static int32 lx_splice_sp_to_pipe(void *p_ctx, const lx_fd_t *fin,
     while(done < len)
     {
         uint32 want  = len - done;
-        uint32 space = (uint32)LX_PIPE_BUF - (uint32)s_pipe[out_pi].count;
+        uint32 space = lx_pipe_cap(out_pi) - (uint32)s_pipe[out_pi].count;
         uint32 avail = (uint32)s_pipe[rpi].count;
         uint32 lim;
         uint32 n;
@@ -44280,8 +44706,8 @@ static int32 lx_splice_sp_to_pipe(void *p_ctx, const lx_fd_t *fin,
         for(k = 0u; k < n; k++)
         {
             s_pipe[out_pi].buf[head] = s_pipe[rpi].buf[tail];
-            head = (uint16)(((uint32)head + 1u) % (uint32)LX_PIPE_BUF);
-            tail = (uint16)(((uint32)tail + 1u) % (uint32)LX_PIPE_BUF);
+            head = (uint16)(((uint32)head + 1u) % lx_pipe_cap(out_pi));
+            tail = (uint16)(((uint32)tail + 1u) % lx_pipe_cap(rpi));
         }
         s_pipe[rpi].tail    = tail;
         s_pipe[rpi].count   = (uint16)((uint32)s_pipe[rpi].count - n);
@@ -44303,7 +44729,7 @@ static int32 lx_splice_sp_to_pipe(void *p_ctx, const lx_fd_t *fin,
     }
     if((nb != 0u) || (nb_only != 0u)) { lx_pipe_forget(me); return -LX_EAGAIN; }
     if(lx_sig_pending_unblocked() != 0u) { lx_pipe_forget(me); return -LX_EINTR; }
-    if(s_pipe[out_pi].count >= (uint16)LX_PIPE_BUF)
+    if((uint32)s_pipe[out_pi].count >= lx_pipe_cap(out_pi))
     {
         return lx_pipe_sleep(p_ctx, me, out_pi, 1u, 0u);
     }
@@ -44381,7 +44807,7 @@ static int32 lx_splice_core(void *p_ctx, const lx_fd_t *fin,
 
         if(out_kind == LX_FD_PIPE_W)
         {
-            uint32 space = (uint32)LX_PIPE_BUF - (uint32)s_pipe[out_pi].count;
+            uint32 space = lx_pipe_cap(out_pi) - (uint32)s_pipe[out_pi].count;
 
             if(s_pipe[out_pi].readers == 0u)
             {
@@ -44413,7 +44839,7 @@ static int32 lx_splice_core(void *p_ctx, const lx_fd_t *fin,
             for(k = 0u; k < got; k++)
             {
                 kbuf[k] = s_pipe[in_pi].buf[tail];
-                tail = (uint16)(((uint32)tail + 1u) % (uint32)LX_PIPE_BUF);
+                tail = (uint16)(((uint32)tail + 1u) % lx_pipe_cap(in_pi));
             }
             if(got > 0u)
             {
@@ -44455,7 +44881,7 @@ static int32 lx_splice_core(void *p_ctx, const lx_fd_t *fin,
                 s_pipe[out_pi].buf[s_pipe[out_pi].head] = kbuf[k];
                 s_pipe[out_pi].head =
                     (uint16)(((uint32)s_pipe[out_pi].head + 1u) %
-                             (uint32)LX_PIPE_BUF);
+                             lx_pipe_cap(out_pi));
                 s_pipe[out_pi].count++;
             }
             lx_pipe_wake(out_pi, 0u);
@@ -44741,7 +45167,7 @@ static int32 lx_tee_core(void *p_ctx, const lx_fd_t *fin,
         lx_sig_raise(13u);
         return -LX_EPIPE;
     }
-    space = (uint32)LX_PIPE_BUF - (uint32)s_pipe[out_pi].count;
+    space = lx_pipe_cap(out_pi) - (uint32)s_pipe[out_pi].count;
     n = (uint32)s_pipe[in_pi].count;
     if(n > space) { n = space; }
     if(n > len)   { n = len; }
@@ -44775,9 +45201,9 @@ static int32 lx_tee_core(void *p_ctx, const lx_fd_t *fin,
     {
         s_pipe[out_pi].buf[s_pipe[out_pi].head] = s_pipe[in_pi].buf[tail];
         s_pipe[out_pi].head = (uint16)(((uint32)s_pipe[out_pi].head + 1u) %
-                                       (uint32)LX_PIPE_BUF);
+                                       lx_pipe_cap(out_pi));
         s_pipe[out_pi].count++;
-        tail = (uint16)(((uint32)tail + 1u) % (uint32)LX_PIPE_BUF);
+        tail = (uint16)(((uint32)tail + 1u) % lx_pipe_cap(in_pi));
     }
     lx_pipe_wake(out_pi, 0u);
     return (int32)n;
@@ -44862,7 +45288,7 @@ static int32 lx_vmsplice(void *p_ctx)
         }
         while(done < (uint32)len)
         {
-            uint32 space = (uint32)LX_PIPE_BUF - (uint32)s_pipe[pi].count;
+            uint32 space = lx_pipe_cap(pi) - (uint32)s_pipe[pi].count;
             uint32 n = (uint32)len - done;
             uint32 k;
 
@@ -44879,7 +45305,7 @@ static int32 lx_vmsplice(void *p_ctx)
             {
                 s_pipe[pi].buf[s_pipe[pi].head] = kbuf[k];
                 s_pipe[pi].head = (uint16)(((uint32)s_pipe[pi].head + 1u) %
-                                           (uint32)LX_PIPE_BUF);
+                                           lx_pipe_cap(pi));
                 s_pipe[pi].count++;
             }
             done  += n;
@@ -45349,7 +45775,7 @@ static uint16 lx_aio_poll_revents(uint32 fd, uint16 mask)
                     {
                         raw = (uint16)(LX_AIO_POLLOUT | LX_AIO_POLLERR);
                     }
-                    else if(s_pipe[pi].count < (uint16)LX_PIPE_BUF)
+                    else if((uint32)s_pipe[pi].count < lx_pipe_cap(pi))
                     {
                         raw |= (uint16)LX_AIO_POLLOUT;
                     }

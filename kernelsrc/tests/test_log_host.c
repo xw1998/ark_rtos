@@ -701,6 +701,48 @@ int main(void)
     ck_eq_u((unsigned long)arkrtos_log_ring_used(), 0ul, "log off: ring used is 0");
     arkrtos_log_ring_clear();
     ck_eq_u((unsigned long)arkrtos_log_ring_dump(0, 0), 0ul, "log off: ring dump answers 0");
+
+    /* 整行写口在日志关档也要保持「一行」原子性：
+     * 任务上下文压一次调度器，写完整串再放开；中断上下文不压。 */
+    {
+        int pin_before   = g_sched_lock_calls;
+        int relax_before = g_sched_relax_calls;
+
+        g_out_len = 0;
+        g_out[0] = '\0';
+        ck_eq_u((unsigned long)(int32)arkrtos_console_puts("line\n"), 5ul,
+                "log off: puts reports the bytes it handed to the board");
+        ck_eq_u((unsigned long)(strcmp(g_out, "line\n") == 0), 1ul,
+                "log off: the whole line left in one piece");
+        ck_eq_u((unsigned long)g_sched_lock_calls, (unsigned long)(pin_before + 1),
+                "log off: a task writer pins the scheduler for the whole line");
+        ck_eq_u((unsigned long)g_sched_relax_calls,
+                (unsigned long)(relax_before + 1),
+                "log off: releasing the line relaxes the scheduler once");
+
+        g_out_len = 0;
+        g_out[0] = '\0';
+        pin_before   = g_sched_lock_calls;
+        relax_before = g_sched_relax_calls;
+        arkrtos_interrupt_nest = 1u;
+        ck_eq_u((unsigned long)(int32)arkrtos_console_puts("isr\n"), 4ul,
+                "log off: ISR puts reports the bytes");
+        ck_eq_u((unsigned long)(strcmp(g_out, "isr\n") == 0), 1ul,
+                "log off: the ISR line left in one piece");
+        ck_eq_u((unsigned long)g_sched_lock_calls, (unsigned long)pin_before,
+                "log off: an ISR writer never pins the scheduler");
+        ck_eq_u((unsigned long)g_sched_relax_calls, (unsigned long)relax_before,
+                "log off: an ISR writer never relaxes the scheduler");
+        arkrtos_interrupt_nest = 0u;
+
+        g_out_len = 0;
+        g_out[0] = '\0';
+        ck_eq_u((unsigned long)(int32)arkrtos_console_puts(0),
+                (unsigned long)(uint32)ARKRTOS_LOG_ERR_PARAM,
+                "log off: a null line is refused");
+        ck_eq_u((unsigned long)g_out_len, 0ul,
+                "log off: and nothing is written");
+    }
     printf("LOG-HOST OFF OK  %d checks\n", g_checks);
 #endif
 
