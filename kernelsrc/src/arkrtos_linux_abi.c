@@ -7755,6 +7755,57 @@ static int32 lx_sockopt_put_int(int32 v, unsigned long val, unsigned long lenp)
     return 0;
 }
 
+/* T97：AF_UNIX 本地层 SO_PEERSEC 默认标签输出（WSL2 6.18 实测口径）。
+ * 判序：lenp 空 -> -EFAULT；len<0 -> -EINVAL；cap 不足 -> 写回需要长度并
+ * -ERANGE（缓冲一字节不动）；cap 足够 -> 先写回需要长度再拷贝标签（val
+ * 空/坏指针 -> -EFAULT，lenp 已写回）。 */
+static int32 lx_peersec_get(const char *p_label, uint32 need,
+                            unsigned long p_val, unsigned long p_lenp)
+{
+    int32 len = 0;
+    int32 nl  = (int32)need;
+
+    if(p_lenp == 0ul) { return -LX_EFAULT; }
+    if(arkrtos_copy_from_user(&len, (const void *)p_lenp, 4u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    if(len < 0) { return -LX_EINVAL; }
+    if((uint32)len < need)
+    {
+        if(arkrtos_copy_to_user((void *)p_lenp, &nl, 4u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        return -LX_ERANGE;
+    }
+    if(arkrtos_copy_to_user((void *)p_lenp, &nl, 4u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    if((p_val == 0ul) ||
+       (arkrtos_copy_to_user((void *)p_val, p_label, need) != 0))
+    {
+        return -LX_EFAULT;
+    }
+    return 0;
+}
+
+/* T97：SOCK_DGRAM 的 SO_PEERSEC。WSL2 6.18 实测：先读 lenp（空/坏 ->
+ * -EFAULT）、len<0 -> -EINVAL，随后恒 -ENOPROTOOPT，且不写 lenp/缓冲。 */
+static int32 lx_peersec_dgram(unsigned long p_lenp)
+{
+    int32 len = 0;
+
+    if(p_lenp == 0ul) { return -LX_EFAULT; }
+    if(arkrtos_copy_from_user(&len, (const void *)p_lenp, 4u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    if(len < 0) { return -LX_EINVAL; }
+    return -LX_ENOPROTOOPT;
+}
+
 /* T94：SOL_SOCKET 选项 setsockopt 公共实现（socketpair 端点与未连接命名
  * AF_UNIX fd 共用；判序与 T92/T93 一致）。只处理本地可兑现的选项；
  * SO_TYPE/SO_ERROR/SO_ACCEPTCONN/SO_PROTOCOL/SO_SNDLOWAT 与未知项 -ENOPROTOOPT。 */
@@ -7763,6 +7814,18 @@ static int32 lx_sockopt_set(lx_sockopt_t *o, uint32 opt,
 {
     int32 v = 0;
 
+    /* T97：SO_PEERSEC 不可写；判序 optlen<4 -> EINVAL 先于指针检查，
+     * 指针空/坏 -> EFAULT，有效值 -> ENOPROTOOPT（WSL2 6.18 实测）。 */
+    if(opt == (uint32)LX_SO_PEERSEC)
+    {
+        if(optlen < 4ul) { return -LX_EINVAL; }
+        if((optval == 0ul) ||
+           (arkrtos_copy_from_user(&v, (const void *)optval, 4u) != 0))
+        {
+            return -LX_EFAULT;
+        }
+        return -LX_ENOPROTOOPT;
+    }
     if(opt == (uint32)LX_SO_LINGER)
     {
         int32 lg[2];
@@ -8069,7 +8132,13 @@ static int32 lx_unx_fd_op(void *p_ctx, int32 idx, uint32 op)
             if(level != (uint32)LX_SOL_SOCKET) { return -LX_EOPNOTSUPP; }
             if(opt == (uint32)LX_SO_PEERSEC)
             {
-                return -LX_ENOPROTOOPT;
+                /* T97：未连接/已绑定/监听命名 fd 回默认未标记标签；
+                 * DGRAM 恒 -ENOPROTOOPT（WSL2 6.18 实测）。 */
+                if(s_fd[idx].uxtype == (uint8)LX_SOCK_DGRAM)
+                {
+                    return lx_peersec_dgram(lenp);
+                }
+                return lx_peersec_get("unlabeled", 10u, val, lenp);
             }
             if((opt == (uint32)LX_SO_PEERCRED) ||
                (opt == (uint32)LX_SO_PEERGROUPS) ||
@@ -9074,8 +9143,16 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
             unsigned long lenp = ARKRTOS_SVC_ARG(p_ctx, 4u);
 
             if(level != (uint32)LX_SOL_SOCKET) { return -LX_EOPNOTSUPP; }
-            /* T90：无 LSM，SO_PEERSEC 恒无安全标签。 */
-            if(opt == (uint32)LX_SO_PEERSEC) { return -LX_ENOPROTOOPT; }
+            /* T97：已连接端点（socketpair / 命名连接/accept 端）回默认
+             * 标签 "kernel"（7 字节含 NUL）；DGRAM 恒 -ENOPROTOOPT。 */
+            if(opt == (uint32)LX_SO_PEERSEC)
+            {
+                if(s_sp[sp].stype == (uint8)LX_SOCK_DGRAM)
+                {
+                    return lx_peersec_dgram(lenp);
+                }
+                return lx_peersec_get("kernel", 7u, val, lenp);
+            }
             /* T95：命名 AF_UNIX 对象（is_unix=1，socketpair 恒为 0）尚未
              * 连接（含未绑定与 bind 未连接 DGRAM）按 Linux 未连接语义：
              * PEERCRED 报 {0,-1,-1}，PEERGROUPS/PEERPIDFD 回 -ENODATA。 */
@@ -25578,6 +25655,9 @@ static int32 lx_clone3(void *p_ctx)
 #define LX_PTRACE_SETSIGMASK    (0x420bu)
 #define LX_PTRACE_SECCOMP_GET_FILTER   (0x420cu)
 #define LX_PTRACE_SECCOMP_GET_METADATA (0x420du)
+#define LX_PTRACE_GET_SYSCALL_INFO     (0x420eu)
+#define LX_PTRACE_SI_NONE              (0u)
+#define LX_PTRACE_SI_ENTRY             (1u)
 #define LX_PTRACE_O_TRACESYSGOOD (0x1u)
 #define LX_PTRACE_O_KNOWN       (0x3000FFu)
 
@@ -25599,6 +25679,10 @@ typedef struct
     uint32 gen;             /* 登记时任务代次，代次不匹配视为未跟踪 */
     uint8  sinfo[LX_SIGINFO_BYTES]; /* T90：SETSIGINFO 存下的 siginfo_t */
     uint8  sinfo_set;
+    uint8  sysstop;         /* T97：当前停点是系统调用入口停点 */
+    uint8  sysinfo;         /* T97：sys_nr/sys_args 有效 */
+    lx_u64 sys_nr;          /* T97：入口停点捕获的规范化系统调用号 */
+    lx_u64 sys_args[6];     /* T97：入口停点捕获的 6 个实参 */
 } lx_ptrace_t;
 
 static lx_ptrace_t s_pt[ARKRTOS_TASK_MAX_NUM];
@@ -25606,6 +25690,7 @@ static lx_ptrace_t s_pt[ARKRTOS_TASK_MAX_NUM];
 static void lx_pt_clear(uint32 idx)
 {
     lx_ptrace_t *p = &s_pt[idx];
+    uint32       k;
 
     p->used           = 0u;
     p->opts           = 0u;
@@ -25622,6 +25707,13 @@ static void lx_pt_clear(uint32 idx)
     p->stop_sig       = 0u;
     p->gen            = 0u;
     p->sinfo_set      = 0u;
+    p->sysstop        = 0u;
+    p->sysinfo        = 0u;
+    p->sys_nr         = 0ull;
+    for(k = 0u; k < 6u; k++)
+    {
+        p->sys_args[k] = 0ull;
+    }
 }
 
 static lx_ptrace_t *lx_pt_slot(int32 tid)
@@ -25721,6 +25813,17 @@ static void lx_pt_on_exit(int32 task_id)
         (void)arkrtos_task_wakeup_internal(tr);
     }
     ARKRTOS_EXIT_CRITICAL(crit);
+}
+
+/* T97：8 字节小端写入（ptrace_syscall_info 的 u64 字段；ILP32/LP64 共用）。 */
+static void lx_pt_wr64(uint8 *p, uint32 off, lx_u64 v)
+{
+    uint32 k;
+
+    for(k = 0u; k < 8u; k++)
+    {
+        p[off + k] = (uint8)((v >> (8u * k)) & 0xFFull);
+    }
 }
 
 static int32 lx_ptrace(void *p_ctx)
@@ -25873,6 +25976,8 @@ static int32 lx_ptrace(void *p_ctx)
         p->entry_stop     = 0u;
         p->at_return      = 0u;
         p->attach_pending = 0u;
+        p->sysstop        = 0u;
+        p->sysinfo        = 0u;
         p->syscall_step   = (req == LX_PTRACE_SYSCALL) ? 1u : 0u;
         ARKRTOS_EXIT_CRITICAL(crit);
         if(data != 0ul)
@@ -25907,6 +26012,8 @@ static int32 lx_ptrace(void *p_ctx)
         crit = ARKRTOS_ENTER_CRITICAL();
         p->stopped  = 0u;
         p->reported = 0u;
+        p->sysstop  = 0u;
+        p->sysinfo  = 0u;
         ARKRTOS_EXIT_CRITICAL(crit);
         (void)lx_sig_send(pid, (uint32)LX_SIGKILL, LX_SI_USER);
         lx_pt_wake(pid);
@@ -25928,6 +26035,52 @@ static int32 lx_ptrace(void *p_ctx)
         p->opts = (uint8)data;
         ARKRTOS_EXIT_CRITICAL(crit);
         return 0;
+    case LX_PTRACE_GET_SYSCALL_INFO:
+        {
+            uint8  obuf[80];
+            uint32 full;
+            uint32 n;
+            uint32 oi;
+
+            /* T97：WSL2 6.18 实测口径——目标未停在 ptrace 停点回 -ESRCH；
+             * 返回值恒为该 op 的完整长度（ENTRY 80 / NONE 24），实际复制
+             * min(size, 完整长度) 字节；size==0 不校验指针也不碰缓冲。 */
+            if((p == 0) || (p->tracer != me) || (p->stopped == 0u))
+            {
+                return -LX_ESRCH;
+            }
+            for(oi = 0u; oi < 80u; oi++)
+            {
+                obuf[oi] = 0u;
+            }
+            if((p->sysstop != 0u) && (p->sysinfo != 0u))
+            {
+                uint32 ai;
+
+                obuf[0] = (uint8)LX_PTRACE_SI_ENTRY;
+                full = 80u;
+                lx_pt_wr64(obuf, 24u, p->sys_nr);
+                for(ai = 0u; ai < 6u; ai++)
+                {
+                    lx_pt_wr64(obuf, 32u + (ai * 8u), p->sys_args[ai]);
+                }
+            }
+            else
+            {
+                obuf[0] = (uint8)LX_PTRACE_SI_NONE;
+                full = 24u;
+            }
+            lx_sig_wr32(obuf, 4u, (uint32)LX_SECCOMP_AUDIT_ARCH);
+            /* ip@8 / sp@16 无用户态寄存器上下文，保持 0。 */
+            n = (addr < (unsigned long)full) ? (uint32)addr : full;
+            if((n > 0u) &&
+               ((data == 0ul) ||
+                (arkrtos_copy_to_user((void *)data, obuf, n) != 0)))
+            {
+                return -LX_EFAULT;
+            }
+            return (int32)full;
+        }
     case LX_PTRACE_PEEKTEXT:
     case LX_PTRACE_PEEKDATA:
         if((p == 0) || (p->tracer != me))
@@ -26278,6 +26431,7 @@ static uint8 lx_ptrace_entry(void *p_svc_ctx)
     lx_ptrace_t *p;
     uint32       crit;
     uint32       sig;
+    uint32       k;
 
     p = lx_pt_slot(tid);
     if(p == 0)
@@ -26330,6 +26484,8 @@ static uint8 lx_ptrace_entry(void *p_svc_ctx)
     {
         sig = p->stop_sig;
         p->attach_pending = 0u;
+        p->sysstop = 0u;
+        p->sysinfo = 0u;
     }
     else
     {
@@ -26337,6 +26493,15 @@ static uint8 lx_ptrace_entry(void *p_svc_ctx)
               ? ((uint32)0x80u | (uint32)LX_SIGTRAP)
               : (uint32)LX_SIGTRAP;
         p->syscall_step = 0u;
+        /* T97：入口停点捕获规范化号与 6 个实参供 GET_SYSCALL_INFO。 */
+        p->sysstop = 1u;
+        p->sysinfo = 1u;
+        p->sys_nr = (lx_u64)lx_nr_norm(
+                        arkrtos_port_linux_syscall_num(p_svc_ctx));
+        for(k = 0u; k < 6u; k++)
+        {
+            p->sys_args[k] = (lx_u64)ARKRTOS_SVC_ARG(p_svc_ctx, k);
+        }
     }
     p->stopped    = 1u;
     p->reported   = 0u;
@@ -26354,6 +26519,8 @@ static uint8 lx_ptrace_entry(void *p_svc_ctx)
         p->stopped    = 0u;
         p->reported   = 0u;
         p->entry_stop = 0u;
+        p->sysstop    = 0u;
+        p->sysinfo    = 0u;
         ARKRTOS_EXIT_CRITICAL(crit);
         lx_ret(p_svc_ctx, -LX_ENOSYS);
         return 1u;
@@ -26388,6 +26555,8 @@ static uint8 lx_ptrace_return_hook(void *p_svc_ctx, int32 rc)
     p->reported   = 0u;
     p->at_return  = 1u;
     p->entry_stop = 0u;
+    p->sysstop    = 0u;
+    p->sysinfo    = 0u;
     p->stop_sig   = sig;
     p->resume     = 1u;
     p->resume_rc  = rc;
@@ -26404,6 +26573,8 @@ static uint8 lx_ptrace_return_hook(void *p_svc_ctx, int32 rc)
         p->reported  = 0u;
         p->at_return = 0u;
         p->resume    = 0u;
+        p->sysstop   = 0u;
+        p->sysinfo   = 0u;
         ARKRTOS_EXIT_CRITICAL(crit);
         return 0u;
     }

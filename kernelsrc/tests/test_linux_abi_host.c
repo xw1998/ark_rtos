@@ -71704,12 +71704,25 @@ static void t_t90(t_ctx *c)
                     u_ptr(T90_VAL_OFF), 4UL);
         ck_ret(c, -T_ENOPROTOOPT, "T90 sock: setsockopt 未知 opt -> -ENOPROTOOPT");
 
-        u_put32(T90_LEN_OFF, 4u);
+        u_put32(T90_VAL_OFF, 0xEEEEEEEEu);
+        u_put32(T90_VAL_OFF + 4u, 0xEEEEEEEEu);
+        u_put32(T90_LEN_OFF, 7u);
         (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
                     (unsigned long)T_SOL_SOCKET,
                     (unsigned long)T90_SO_PEERSEC,
                     u_ptr(T90_VAL_OFF), u_ptr(T90_LEN_OFF));
-        ck_ret(c, -T_ENOPROTOOPT, "T90 sock: SO_PEERSEC -> -ENOPROTOOPT");
+        ck_ret(c, 0, "T90 sock(T97 订正): SO_PEERSEC -> 0");
+        ck_u(u_get32(T90_LEN_OFF), 7u, "T90 sock(T97 订正): SO_PEERSEC 长度 7");
+        ck_u(u_get32(T90_VAL_OFF), 0x6E72656BUL,
+             "T90 sock(T97 订正): SO_PEERSEC 前 4 字节 = \"kern\"");
+        ck_u((unsigned long)g_user[T90_VAL_OFF + 4u], 0x65UL,
+             "T90 sock(T97 订正): SO_PEERSEC 第 5 字节 = e");
+        ck_u((unsigned long)g_user[T90_VAL_OFF + 5u], 0x6CUL,
+             "T90 sock(T97 订正): SO_PEERSEC 第 6 字节 = l");
+        ck_u((unsigned long)g_user[T90_VAL_OFF + 6u], 0UL,
+             "T90 sock(T97 订正): SO_PEERSEC 第 7 字节 = NUL");
+        ck_u((unsigned long)g_user[T90_VAL_OFF + 7u], 0xEEUL,
+             "T90 sock(T97 订正): SO_PEERSEC 第 8 字节哨兵保留");
 
         u_put32(T90_LEN_OFF, 4u);
         (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
@@ -73829,13 +73842,18 @@ static void t_t92(t_ctx *c)
                     u_ptr(T_LEN_OFF));
         ck_ret(c, -T_EOPNOTSUPP,
                "T94 T92 sock: getsockopt 非法 level -> -EOPNOTSUPP");
-        /* SO_PEERSEC */
+        /* SO_PEERSEC（T97 订正：socketpair STREAM 默认 kernel/7） */
+        u_put32(T92_VAL_OFF, 0xA5A5A5A5u);
         u_put32(T_LEN_OFF, 4u);
         (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
                     (unsigned long)T_SOL_SOCKET, (unsigned long)T92_SO_PEERSEC,
                     u_ptr(T92_VAL_OFF), u_ptr(T_LEN_OFF));
-        ck_ret(c, -T_ENOPROTOOPT,
-               "T92 sock: getsockopt SO_PEERSEC -> -ENOPROTOOPT");
+        ck_ret(c, -T_ERANGE,
+               "T92 sock(T97 订正): getsockopt SO_PEERSEC cap=4 -> -ERANGE");
+        ck_u(u_get32(T_LEN_OFF), 7u,
+             "T92 sock(T97 订正): SO_PEERSEC -ERANGE 写回 7");
+        ck_u(u_get32(T92_VAL_OFF), 0xA5A5A5A5UL,
+             "T92 sock(T97 订正): SO_PEERSEC cap 不足缓冲不动");
         /* len=0 val=NULL */
         u_put32(T_LEN_OFF, 0u);
         memset(&g_user[T92_VAL_OFF], 0xEE, 16u);
@@ -76163,7 +76181,11 @@ static void t_t94(t_ctx *c)
              "T94 B: len=2 第 3 字节哨兵保留");
 
         t94_get(c, s, T94_SOL_SOCKET, T94_SO_PEERSEC, 4u);
-        ck_ret(c, -T_ENOPROTOOPT, "T94 B: PEERSEC -> -ENOPROTOOPT");
+        ck_ret(c, -T_ERANGE, "T94 B(T97 订正): PEERSEC cap=4 -> -ERANGE");
+        ck_u((unsigned long)u_get32(T93_LEN_OFF), 10UL,
+             "T94 B(T97 订正): PEERSEC len 写回 10");
+        ck_u((unsigned long)g_user[T93_VAL_OFF], 0xEEUL,
+             "T94 B(T97 订正): PEERSEC cap 不足缓冲哨兵保留");
         t94_get(c, s, T94_SOL_SOCKET, T94_SO_PEERCRED, 12u);
         ck_ret(c, 0, "T94 B(订正 T95): PEERCRED 未连接 -> 0");
         ck_u((unsigned long)u_get32(T93_LEN_OFF), 12UL,
@@ -76537,10 +76559,23 @@ static void __attribute__((unused)) t95_ro_set(t_ctx *c, int32 fd,
 
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
 static void __attribute__((unused)) t95_unconn_peer(t_ctx *c, int32 fd,
+                                                    uint32 is_dgram,
                                                     const char *what)
 {
     t95_get(c, fd, T95_SO_PEERSEC, 4);
-    ck_ret(c, -T_ENOPROTOOPT, what);
+    /* T97 订正：DGRAM 恒 -ENOPROTOOPT（lenp/缓冲不动）；STREAM/SEQPACKET
+     * 未连接命名 fd 回默认未标记标签 10 字节 -> cap=4 是 -ERANGE。 */
+    if(is_dgram != 0u)
+    {
+        ck_ret(c, -T_ENOPROTOOPT, what);
+        ck_u((unsigned long)u_get32(T95_LEN_OFF), 4UL, what);
+    }
+    else
+    {
+        ck_ret(c, -T_ERANGE, what);
+        ck_u((unsigned long)u_get32(T95_LEN_OFF), 10UL, what);
+    }
+    ck_u((unsigned long)g_user[T95_VAL_OFF], 0xEEUL, what);
 
     t95_get(c, fd, T95_SO_PEERCRED, 12);
     ck_ret(c, 0, what);
@@ -76676,7 +76711,10 @@ static void __attribute__((unused)) t95_listen_peer(t_ctx *c, int32 fd,
     ck_ret(c, -T_EINVAL, what);
 
     t95_get(c, fd, T95_SO_PEERSEC, 4);
-    ck_ret(c, -T_ENOPROTOOPT, what);
+    /* T97 订正：监听 STREAM 仍未连接，回默认未标记标签 10 字节 -> -ERANGE。 */
+    ck_ret(c, -T_ERANGE, what);
+    ck_u((unsigned long)u_get32(T95_LEN_OFF), 10UL, what);
+    ck_u((unsigned long)g_user[T95_VAL_OFF], 0xEEUL, what);
 
     /* T95：拷贝失败与 pidfd 写回失败回滚分支（补齐 T94 同类覆盖口径）。 */
     u_put32(T95_LEN_OFF, 12u);
@@ -76930,7 +76968,7 @@ static void t_t95(t_ctx *c)
         t84_reset(c);
         s = t84_sock(c, T_SOCK_STREAM, 0UL, "T95 B1: socket(STREAM) -> fd3");
         ck(s == 3, "T95 B1: socket 是 fd3");
-        t95_unconn_peer(c, s, "T95 B1: 未绑定 STREAM");
+        t95_unconn_peer(c, s, 0u, "T95 B1: 未绑定 STREAM");
     }
 
     /* ---------------- B2：未绑定 DGRAM/SEQPACKET 的 SO_PEER* ------------ */
@@ -76939,11 +76977,11 @@ static void t_t95(t_ctx *c)
 
         t84_reset(c);
         s = t84_sock(c, T_SOCK_DGRAM, 0UL, "T95 B2: socket(DGRAM) -> fd3");
-        t95_unconn_peer(c, s, "T95 B2: 未绑定 DGRAM");
+        t95_unconn_peer(c, s, 1u, "T95 B2: 未绑定 DGRAM");
         t84_reset(c);
         s = t84_sock(c, T_SOCK_SEQPACKET, 0UL,
                      "T95 B2: socket(SEQPACKET) -> fd3");
-        t95_unconn_peer(c, s, "T95 B2: 未绑定 SEQPACKET");
+        t95_unconn_peer(c, s, 0u, "T95 B2: 未绑定 SEQPACKET");
     }
 
     /* ---------------- B3：bind 未 listen 仍按未连接 ---------------------- */
@@ -76955,7 +76993,7 @@ static void t_t95(t_ctx *c)
         (void)t84_sa_path(T95_SA, "/t95b");
         (void)t84_bind(c, s, u_ptr(T95_SA), 8UL, "T95 B3: bind /t95b -> 0");
         ck_ret(c, 0, "T95 B3: bind /t95b 返回 0");
-        t95_unconn_peer(c, s, "T95 B3: bind 未 listen");
+        t95_unconn_peer(c, s, 0u, "T95 B3: bind 未 listen");
     }
 
     /* ---------------- B4：监听 STREAM 的 SO_PEER* ------------------------ */
@@ -78535,6 +78573,821 @@ static void t_t96(t_ctx *c)
     t96_blk_peek(c);
 }
 
+/* ================================================== T97：§3.2 剩余语义欠账收口 X
+ * AF_UNIX 本地层 SO_PEERSEC 默认标签（socketpair/命名 STREAM/SEQPACKET/DGRAM）
+ * 与 ptrace PTRACE_GET_SYSCALL_INFO（FORK 档）。判据见
+ * docs/Linux二进制100%兼容-T97-§3.2剩余语义欠账收口X-选型与判据.md §2。 */
+#define T97_SOL_SOCKET         (1u)
+#define T97_SO_PEERSEC         (31u)
+#define T97_SOCK_STREAM_T      (1u)
+#define T97_SOCK_DGRAM_T       (2u)
+#define T97_SOCK_SEQPACKET_T   (5u)
+#define T97_PTRACE_GET_SYSCALL_INFO (0x420eu)
+#define T97_AUDIT_ARCH         (0xC0000102u)
+#define T97_VAL_OFF            (0x1F1000u)
+#define T97_LEN_OFF            (0x1F1040u)
+#define T97_SA                 (0x1F1100u)
+#define T97_GSI_OFF            (0x1F1400u)
+#define T97_GSI_LEN            (104u)
+#define T97_BAD                (u_ptr((uint32)U_SIZE + 0x100u))
+
+static uint32 __attribute__((unused)) t97_all_byte(uint32 off, uint32 n,
+                                                   uint8 v)
+{
+    uint32 i;
+
+    for(i = 0u; i < n; i++)
+    {
+        if(g_user[off + i] != v) { return 0u; }
+    }
+    return 1u;
+}
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+static void __attribute__((unused)) t97_getsec(t_ctx *c, int32 fd,
+                                               unsigned long val,
+                                               unsigned long lenp)
+{
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fd,
+                (unsigned long)T97_SOL_SOCKET, (unsigned long)T97_SO_PEERSEC,
+                val, lenp);
+}
+
+static void __attribute__((unused)) t97_setsec(t_ctx *c, int32 fd, uint32 level,
+                                               unsigned long val,
+                                               unsigned long len)
+{
+    (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fd, (unsigned long)level,
+                (unsigned long)T97_SO_PEERSEC, val, len);
+}
+
+/* 期望整段成功：lenp 初值 need、返回 0、标签含 NUL 正好 need 字节、
+ * 第 need 字节哨兵 0xEE 保留。 */
+static void __attribute__((unused)) t97_sec_ok(t_ctx *c, int32 fd,
+                                               const char *label, uint32 need,
+                                               const char *what)
+{
+    uint32 i;
+
+    memset(&g_user[T97_VAL_OFF], 0xEE, 32u);
+    u_put32(T97_LEN_OFF, need);
+    t97_getsec(c, fd, u_ptr(T97_VAL_OFF), u_ptr(T97_LEN_OFF));
+    ck_ret(c, 0, what);
+    ck_u((unsigned long)u_get32(T97_LEN_OFF), (unsigned long)need, what);
+    for(i = 0u; i < need; i++)
+    {
+        ck((uint32)g_user[T97_VAL_OFF + i] == (uint32)(uint8)label[i], what);
+    }
+    ck((uint32)g_user[T97_VAL_OFF + need] == 0xEEu, what);
+}
+
+/* A 组：socketpair 各类型默认标签与参数/错误序 */
+static void __attribute__((unused)) t97_a(t_ctx *c)
+{
+    static const uint32       caps[3] = { 0u, 1u, 4u };
+    static const unsigned long optlens[4] = { 0UL, 1UL, 2UL, 3UL };
+    int32  fds[2];
+    uint32 i;
+
+    /* A1：socketpair STREAM -> kernel/7；shutdown 与对端 close 后不变 */
+    t84_reset(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T97_SOCK_STREAM_T, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T97 A1: socketpair STREAM -> 0");
+    u_get(T_DATA_OFF, fds, 8u);
+    t97_sec_ok(c, fds[0], "kernel", 7u, "T97 A1: STREAM 端 0 kernel/7");
+    t97_sec_ok(c, fds[1], "kernel", 7u, "T97 A1: STREAM 端 1 kernel/7");
+    (void)call(c, T_NR_SHUTDOWN, (unsigned long)fds[0], 1UL, 0UL, 0UL);
+    ck_ret(c, 0, "T97 A1: shutdown(SHUT_WR) -> 0");
+    t97_sec_ok(c, fds[0], "kernel", 7u, "T97 A1: shutdown 后仍 kernel/7");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[1], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T97 A1: close 对端 -> 0");
+    t97_sec_ok(c, fds[0], "kernel", 7u, "T97 A1: 对端 close 后仍 kernel/7");
+
+    /* A2：STREAM 参数与错误序 */
+    memset(&g_user[T97_VAL_OFF], 0xEE, 32u);
+    u_put32(T97_LEN_OFF, 7u);
+    t97_getsec(c, fds[0], u_ptr(T97_VAL_OFF), 0UL);
+    ck_ret(c, -T_EFAULT, "T97 A2: STREAM lenp=NULL -> -EFAULT");
+    u_put32(T97_LEN_OFF, 0xFFFFFFFFu);
+    t97_getsec(c, fds[0], u_ptr(T97_VAL_OFF), u_ptr(T97_LEN_OFF));
+    ck_ret(c, -T_EINVAL, "T97 A2: STREAM len=-1 -> -EINVAL");
+    ck_u((unsigned long)u_get32(T97_LEN_OFF), 0xFFFFFFFFUL,
+         "T97 A2: len=-1 不改 lenp");
+    u_put32(T97_LEN_OFF, 7u);
+    t97_getsec(c, fds[0], u_ptr(T97_VAL_OFF), T97_BAD);
+    ck_ret(c, -T_EFAULT, "T97 A2: STREAM lenp 坏指针 -> -EFAULT");
+    for(i = 0u; i < 3u; i++)
+    {
+        memset(&g_user[T97_VAL_OFF], 0xEE, 32u);
+        u_put32(T97_LEN_OFF, caps[i]);
+        t97_getsec(c, fds[0], u_ptr(T97_VAL_OFF), u_ptr(T97_LEN_OFF));
+        ck_ret(c, -T_ERANGE, "T97 A2: STREAM cap 不足 -> -ERANGE");
+        ck_u((unsigned long)u_get32(T97_LEN_OFF), 7UL,
+             "T97 A2: STREAM cap 不足写回 7");
+        ck(t97_all_byte(T97_VAL_OFF, 32u, 0xEEu) != 0u,
+           "T97 A2: STREAM -ERANGE 缓冲不动");
+    }
+    memset(&g_user[T97_VAL_OFF], 0xEE, 32u);
+    u_put32(T97_LEN_OFF, 64u);
+    t97_getsec(c, fds[0], 0UL, u_ptr(T97_LEN_OFF));
+    ck_ret(c, -T_EFAULT, "T97 A2: STREAM cap 够 val=NULL -> -EFAULT");
+    ck_u((unsigned long)u_get32(T97_LEN_OFF), 7UL,
+         "T97 A2: STREAM val=NULL 仍写回 7");
+    ck(t97_all_byte(T97_VAL_OFF, 32u, 0xEEu) != 0u,
+       "T97 A2: STREAM val=NULL 缓冲不动");
+    u_put32(T97_LEN_OFF, 64u);
+    t97_getsec(c, fds[0], T97_BAD, u_ptr(T97_LEN_OFF));
+    ck_ret(c, -T_EFAULT, "T97 A2: STREAM cap 够 val 坏指针 -> -EFAULT");
+    ck_u((unsigned long)u_get32(T97_LEN_OFF), 7UL,
+         "T97 A2: STREAM val 坏指针仍写回 7");
+    /* lenp 写回失败的两条分支（g_to_budget=0 让 copy_to_user 失败） */
+    g_to_budget = 0;
+    u_put32(T97_LEN_OFF, 4u);
+    t97_getsec(c, fds[0], u_ptr(T97_VAL_OFF), u_ptr(T97_LEN_OFF));
+    ck_ret(c, -T_EFAULT, "T97 A2: -ERANGE 路径 lenp 写回失败 -> -EFAULT");
+    u_put32(T97_LEN_OFF, 7u);
+    t97_getsec(c, fds[0], u_ptr(T97_VAL_OFF), u_ptr(T97_LEN_OFF));
+    ck_ret(c, -T_EFAULT, "T97 A2: 成功路径 lenp 写回失败 -> -EFAULT");
+    g_to_budget = -1;
+
+    /* setsockopt 错误序 */
+    u_put32(T97_VAL_OFF, 1u);
+    for(i = 0u; i < 4u; i++)
+    {
+        t97_setsec(c, fds[0], T97_SOL_SOCKET, u_ptr(T97_VAL_OFF), optlens[i]);
+        ck_ret(c, -T_EINVAL, "T97 A2: setsockopt optlen<4 -> -EINVAL");
+    }
+    t97_setsec(c, fds[0], T97_SOL_SOCKET, 0UL, 2UL);
+    ck_ret(c, -T_EINVAL, "T97 A2: setsockopt optlen=2 val=NULL -> -EINVAL");
+    t97_setsec(c, fds[0], T97_SOL_SOCKET, 0UL, 4UL);
+    ck_ret(c, -T_EFAULT, "T97 A2: setsockopt optlen=4 val=NULL -> -EFAULT");
+    t97_setsec(c, fds[0], T97_SOL_SOCKET, T97_BAD, 4UL);
+    ck_ret(c, -T_EFAULT, "T97 A2: setsockopt optlen=4 val 坏指针 -> -EFAULT");
+    u_put32(T97_VAL_OFF, 1u);
+    t97_setsec(c, fds[0], T97_SOL_SOCKET, u_ptr(T97_VAL_OFF), 4UL);
+    ck_ret(c, -T_ENOPROTOOPT, "T97 A2: setsockopt optlen=4 -> -ENOPROTOOPT");
+    t97_setsec(c, fds[0], T97_SOL_SOCKET, u_ptr(T97_VAL_OFF), 8UL);
+    ck_ret(c, -T_ENOPROTOOPT, "T97 A2: setsockopt optlen=8 -> -ENOPROTOOPT");
+    t97_setsec(c, fds[0], 999u, u_ptr(T97_VAL_OFF), 2UL);
+    ck_ret(c, -T_EOPNOTSUPP,
+           "T97 A2: setsockopt 非法 level optlen=2 -> -EOPNOTSUPP");
+    t97_setsec(c, fds[0], 999u, u_ptr(T97_VAL_OFF), 4UL);
+    ck_ret(c, -T_EOPNOTSUPP,
+           "T97 A2: setsockopt 非法 level optlen=4 -> -EOPNOTSUPP");
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0], 999UL,
+                (unsigned long)T97_SO_PEERSEC, 0UL, 0UL);
+    ck_ret(c, -T_EOPNOTSUPP, "T97 A2: getsockopt 非法 level -> -EOPNOTSUPP");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T97 A2: close 端 0 -> 0");
+
+    /* A3：socketpair DGRAM 恒 -ENOPROTOOPT（lenp/缓冲不动） */
+    t84_reset(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T97_SOCK_DGRAM_T, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T97 A3: socketpair DGRAM -> 0");
+    u_get(T_DATA_OFF, fds, 8u);
+    memset(&g_user[T97_VAL_OFF], 0xEE, 32u);
+    u_put32(T97_LEN_OFF, 4u);
+    t97_getsec(c, fds[0], u_ptr(T97_VAL_OFF), u_ptr(T97_LEN_OFF));
+    ck_ret(c, -T_ENOPROTOOPT, "T97 A3: DGRAM PEERSEC -> -ENOPROTOOPT");
+    ck_u((unsigned long)u_get32(T97_LEN_OFF), 4UL,
+         "T97 A3: DGRAM -ENOPROTOOPT 不改 lenp");
+    ck(t97_all_byte(T97_VAL_OFF, 32u, 0xEEu) != 0u,
+       "T97 A3: DGRAM -ENOPROTOOPT 缓冲不动");
+    t97_getsec(c, fds[0], u_ptr(T97_VAL_OFF), 0UL);
+    ck_ret(c, -T_EFAULT, "T97 A3: DGRAM lenp=NULL -> -EFAULT");
+    t97_getsec(c, fds[0], u_ptr(T97_VAL_OFF), T97_BAD);
+    ck_ret(c, -T_EFAULT, "T97 A3: DGRAM lenp 坏指针 -> -EFAULT");
+    u_put32(T97_LEN_OFF, 0xFFFFFFFFu);
+    t97_getsec(c, fds[0], u_ptr(T97_VAL_OFF), u_ptr(T97_LEN_OFF));
+    ck_ret(c, -T_EINVAL, "T97 A3: DGRAM len=-1 -> -EINVAL");
+    ck_u((unsigned long)u_get32(T97_LEN_OFF), 0xFFFFFFFFUL,
+         "T97 A3: DGRAM len=-1 不改 lenp");
+    u_put32(T97_LEN_OFF, 0u);
+    t97_getsec(c, fds[0], u_ptr(T97_VAL_OFF), u_ptr(T97_LEN_OFF));
+    ck_ret(c, -T_ENOPROTOOPT, "T97 A3: DGRAM len=0 -> -ENOPROTOOPT");
+    ck_u((unsigned long)u_get32(T97_LEN_OFF), 0UL,
+         "T97 A3: DGRAM len=0 不改 lenp");
+    t97_setsec(c, fds[0], T97_SOL_SOCKET, 0UL, 2UL);
+    ck_ret(c, -T_EINVAL, "T97 A3: DGRAM setsockopt optlen=2 val=NULL -> -EINVAL");
+    u_put32(T97_VAL_OFF, 1u);
+    t97_setsec(c, fds[0], T97_SOL_SOCKET, 0UL, 4UL);
+    ck_ret(c, -T_EFAULT, "T97 A3: DGRAM setsockopt optlen=4 val=NULL -> -EFAULT");
+    t97_setsec(c, fds[0], T97_SOL_SOCKET, u_ptr(T97_VAL_OFF), 4UL);
+    ck_ret(c, -T_ENOPROTOOPT,
+           "T97 A3: DGRAM setsockopt optlen=4 -> -ENOPROTOOPT");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T97 A3: close 端 0 -> 0");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[1], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T97 A3: close 端 1 -> 0");
+
+    /* A4：socketpair SEQPACKET -> kernel/7 */
+    t84_reset(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T97_SOCK_SEQPACKET_T, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, 0, "T97 A4: socketpair SEQPACKET -> 0");
+    u_get(T_DATA_OFF, fds, 8u);
+    t97_sec_ok(c, fds[0], "kernel", 7u, "T97 A4: SEQPACKET 端 0 kernel/7");
+    t97_sec_ok(c, fds[1], "kernel", 7u, "T97 A4: SEQPACKET 端 1 kernel/7");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T97 A4: close 端 0 -> 0");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[1], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T97 A4: close 端 1 -> 0");
+}
+
+/* 命名 fd 的 setsockopt PEERSEC 错误序（A 组同口径） */
+static void __attribute__((unused)) t97_named_set_err(t_ctx *c, int32 fd,
+                                                      const char *what)
+{
+    static const unsigned long optlens[4] = { 0UL, 1UL, 2UL, 3UL };
+    uint32 i;
+
+    u_put32(T97_VAL_OFF, 1u);
+    for(i = 0u; i < 4u; i++)
+    {
+        t97_setsec(c, fd, T97_SOL_SOCKET, u_ptr(T97_VAL_OFF), optlens[i]);
+        ck_ret(c, -T_EINVAL, what);
+    }
+    t97_setsec(c, fd, T97_SOL_SOCKET, 0UL, 2UL);
+    ck_ret(c, -T_EINVAL, what);
+    t97_setsec(c, fd, T97_SOL_SOCKET, 0UL, 4UL);
+    ck_ret(c, -T_EFAULT, what);
+    t97_setsec(c, fd, T97_SOL_SOCKET, T97_BAD, 4UL);
+    ck_ret(c, -T_EFAULT, what);
+    u_put32(T97_VAL_OFF, 1u);
+    t97_setsec(c, fd, T97_SOL_SOCKET, u_ptr(T97_VAL_OFF), 4UL);
+    ck_ret(c, -T_ENOPROTOOPT, what);
+    t97_setsec(c, fd, T97_SOL_SOCKET, u_ptr(T97_VAL_OFF), 8UL);
+    ck_ret(c, -T_ENOPROTOOPT, what);
+    t97_setsec(c, fd, 999u, u_ptr(T97_VAL_OFF), 2UL);
+    ck_ret(c, -T_EOPNOTSUPP, what);
+    t97_setsec(c, fd, 999u, u_ptr(T97_VAL_OFF), 4UL);
+    ck_ret(c, -T_EOPNOTSUPP, what);
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fd, 999UL,
+                (unsigned long)T97_SO_PEERSEC, 0UL, 0UL);
+    ck_ret(c, -T_EOPNOTSUPP, what);
+}
+
+/* B 组：命名 AF_UNIX socket（STREAM/SEQPACKET/DGRAM） */
+static void __attribute__((unused)) t97_b(t_ctx *c)
+{
+    int32  srv;
+    int32  cl;
+    int32  af;
+    uint32 alen;
+
+    /* B1：fresh STREAM -> unlabeled/10 */
+    t84_reset(c);
+    srv = t84_sock(c, T97_SOCK_STREAM_T, 0UL, "T97 B1: socket(STREAM) -> fd3");
+    ck(srv == 3, "T97 B1: 命名 STREAM 是 fd3");
+    t97_sec_ok(c, srv, "unlabeled", 10u, "T97 B1: STREAM fresh unlabeled/10");
+    memset(&g_user[T97_VAL_OFF], 0xEE, 32u);
+    u_put32(T97_LEN_OFF, 4u);
+    t97_getsec(c, srv, u_ptr(T97_VAL_OFF), u_ptr(T97_LEN_OFF));
+    ck_ret(c, -T_ERANGE, "T97 B1: STREAM cap=4 -> -ERANGE");
+    ck_u((unsigned long)u_get32(T97_LEN_OFF), 10UL,
+         "T97 B1: STREAM cap=4 写回 10");
+    ck(t97_all_byte(T97_VAL_OFF, 32u, 0xEEu) != 0u,
+       "T97 B1: STREAM -ERANGE 缓冲不动");
+    t97_named_set_err(c, srv, "T97 B1: 命名 STREAM setsockopt 错误序");
+    (void)t84_close(c, srv, "T97 B1: close -> 0");
+    ck_ret(c, 0, "T97 B1: close 返回 0");
+
+    /* B2：bound 未 listen 仍 unlabeled/10 */
+    t84_reset(c);
+    srv = t84_sock(c, T97_SOCK_STREAM_T, 0UL, "T97 B2: socket(STREAM) -> fd3");
+    (void)t84_sa_path(T97_SA, "/t97b");
+    (void)t84_bind(c, srv, u_ptr(T97_SA), 8UL, "T97 B2: bind /t97b -> 0");
+    ck_ret(c, 0, "T97 B2: bind 返回 0");
+    t97_sec_ok(c, srv, "unlabeled", 10u, "T97 B2: bind 未 listen unlabeled/10");
+    (void)t84_close(c, srv, "T97 B2: close -> 0");
+    ck_ret(c, 0, "T97 B2: close 返回 0");
+
+    /* B3：listening / connect / accept */
+    t84_reset(c);
+    srv = t84_sock(c, T97_SOCK_STREAM_T, 0UL, "T97 B3: socket(STREAM) -> fd3");
+    alen = t84_sa_path(T97_SA, "/t97l");
+    (void)t84_bind(c, srv, u_ptr(T97_SA), (unsigned long)alen,
+                   "T97 B3: bind /t97l -> 0");
+    ck_ret(c, 0, "T97 B3: bind 返回 0");
+    (void)t84_listen(c, srv, 4UL, "T97 B3: listen -> 0");
+    ck_ret(c, 0, "T97 B3: listen 返回 0");
+    t97_sec_ok(c, srv, "unlabeled", 10u, "T97 B3: listening 端 unlabeled/10");
+    cl = t84_sock(c, T97_SOCK_STREAM_T, 0UL, "T97 B3: socket(cli) -> fd4");
+    (void)t84_connect(c, cl, u_ptr(T97_SA), (unsigned long)alen,
+                      "T97 B3: connect -> 0");
+    ck_ret(c, 0, "T97 B3: connect 返回 0");
+    t97_sec_ok(c, cl, "kernel", 7u, "T97 B3: connect 端 kernel/7");
+    af = t84_accept(c, srv, "T97 B3: accept -> fd");
+    ck(af >= 3, "T97 B3: accept 返回新 fd");
+    t97_sec_ok(c, af, "kernel", 7u, "T97 B3: accept 端 kernel/7");
+    t97_sec_ok(c, srv, "unlabeled", 10u,
+               "T97 B3: accept 后监听端仍 unlabeled/10");
+    (void)t84_close(c, af, "T97 B3: close accept fd -> 0");
+    ck_ret(c, 0, "T97 B3: close accept fd 返回 0");
+    (void)t84_close(c, cl, "T97 B3: close cli fd -> 0");
+    ck_ret(c, 0, "T97 B3: close cli fd 返回 0");
+    (void)t84_close(c, srv, "T97 B3: close srv fd -> 0");
+    ck_ret(c, 0, "T97 B3: close srv fd 返回 0");
+
+    /* B4：SEQPACKET fresh / connect / accept */
+    t84_reset(c);
+    srv = t84_sock(c, T97_SOCK_SEQPACKET_T, 0UL,
+                   "T97 B4: socket(SEQPACKET) -> fd3");
+    t97_sec_ok(c, srv, "unlabeled", 10u, "T97 B4: SEQPACKET fresh unlabeled/10");
+    (void)t84_close(c, srv, "T97 B4: close -> 0");
+    ck_ret(c, 0, "T97 B4: close 返回 0");
+    t84_reset(c);
+    srv = t84_sock(c, T97_SOCK_SEQPACKET_T, 0UL,
+                   "T97 B4: socket(SEQPACKET) -> fd3");
+    alen = t84_sa_path(T97_SA, "/t97q");
+    (void)t84_bind(c, srv, u_ptr(T97_SA), (unsigned long)alen,
+                   "T97 B4: bind /t97q -> 0");
+    ck_ret(c, 0, "T97 B4: bind 返回 0");
+    (void)t84_listen(c, srv, 4UL, "T97 B4: listen -> 0");
+    ck_ret(c, 0, "T97 B4: listen 返回 0");
+    t97_sec_ok(c, srv, "unlabeled", 10u, "T97 B4: listening 端 unlabeled/10");
+    cl = t84_sock(c, T97_SOCK_SEQPACKET_T, 0UL, "T97 B4: socket(cli) -> fd4");
+    (void)t84_connect(c, cl, u_ptr(T97_SA), (unsigned long)alen,
+                      "T97 B4: connect -> 0");
+    ck_ret(c, 0, "T97 B4: connect 返回 0");
+    t97_sec_ok(c, cl, "kernel", 7u, "T97 B4: connect 端 kernel/7");
+    af = t84_accept(c, srv, "T97 B4: accept -> fd");
+    ck(af >= 3, "T97 B4: accept 返回新 fd");
+    t97_sec_ok(c, af, "kernel", 7u, "T97 B4: accept 端 kernel/7");
+    t97_sec_ok(c, srv, "unlabeled", 10u,
+               "T97 B4: accept 后监听端仍 unlabeled/10");
+    (void)t84_close(c, af, "T97 B4: close accept fd -> 0");
+    ck_ret(c, 0, "T97 B4: close accept fd 返回 0");
+    (void)t84_close(c, cl, "T97 B4: close cli fd -> 0");
+    ck_ret(c, 0, "T97 B4: close cli fd 返回 0");
+    (void)t84_close(c, srv, "T97 B4: close srv fd -> 0");
+    ck_ret(c, 0, "T97 B4: close srv fd 返回 0");
+
+    /* B5：命名 DGRAM 恒 -ENOPROTOOPT（fresh/bound/connected）与 setsockopt 错误序 */
+    t84_reset(c);
+    srv = t84_sock(c, T97_SOCK_DGRAM_T, 0UL, "T97 B5: socket(DGRAM) -> fd3");
+    memset(&g_user[T97_VAL_OFF], 0xEE, 32u);
+    u_put32(T97_LEN_OFF, 4u);
+    t97_getsec(c, srv, u_ptr(T97_VAL_OFF), u_ptr(T97_LEN_OFF));
+    ck_ret(c, -T_ENOPROTOOPT, "T97 B5: DGRAM fresh -> -ENOPROTOOPT");
+    ck_u((unsigned long)u_get32(T97_LEN_OFF), 4UL,
+         "T97 B5: DGRAM fresh 不改 lenp");
+    ck(t97_all_byte(T97_VAL_OFF, 32u, 0xEEu) != 0u,
+       "T97 B5: DGRAM fresh 缓冲不动");
+    t97_named_set_err(c, srv, "T97 B5: 命名 DGRAM setsockopt 错误序");
+    alen = t84_sa_path(T97_SA, "/t97d");
+    (void)t84_bind(c, srv, u_ptr(T97_SA), (unsigned long)alen,
+                   "T97 B5: bind /t97d -> 0");
+    ck_ret(c, 0, "T97 B5: bind 返回 0");
+    memset(&g_user[T97_VAL_OFF], 0xEE, 32u);
+    u_put32(T97_LEN_OFF, 4u);
+    t97_getsec(c, srv, u_ptr(T97_VAL_OFF), u_ptr(T97_LEN_OFF));
+    ck_ret(c, -T_ENOPROTOOPT, "T97 B5: DGRAM bound -> -ENOPROTOOPT");
+    ck_u((unsigned long)u_get32(T97_LEN_OFF), 4UL,
+         "T97 B5: DGRAM bound 不改 lenp");
+    cl = t84_sock(c, T97_SOCK_DGRAM_T, 0UL, "T97 B5: socket(cli DGRAM) -> fd4");
+    (void)t84_connect(c, cl, u_ptr(T97_SA), (unsigned long)alen,
+                      "T97 B5: DGRAM connect -> 0");
+    ck_ret(c, 0, "T97 B5: DGRAM connect 返回 0");
+    memset(&g_user[T97_VAL_OFF], 0xEE, 32u);
+    u_put32(T97_LEN_OFF, 4u);
+    t97_getsec(c, cl, u_ptr(T97_VAL_OFF), u_ptr(T97_LEN_OFF));
+    ck_ret(c, -T_ENOPROTOOPT, "T97 B5: DGRAM connected -> -ENOPROTOOPT");
+    ck_u((unsigned long)u_get32(T97_LEN_OFF), 4UL,
+         "T97 B5: DGRAM connected 不改 lenp");
+    memset(&g_user[T97_VAL_OFF], 0xEE, 32u);
+    u_put32(T97_LEN_OFF, 4u);
+    t97_getsec(c, srv, u_ptr(T97_VAL_OFF), u_ptr(T97_LEN_OFF));
+    ck_ret(c, -T_ENOPROTOOPT, "T97 B5: DGRAM 服务端 bound -> -ENOPROTOOPT");
+    ck_u((unsigned long)u_get32(T97_LEN_OFF), 4UL,
+         "T97 B5: DGRAM 服务端不改 lenp");
+    (void)t84_close(c, cl, "T97 B5: close cli fd -> 0");
+    ck_ret(c, 0, "T97 B5: close cli fd 返回 0");
+    (void)t84_close(c, srv, "T97 B5: close srv fd -> 0");
+    ck_ret(c, 0, "T97 B5: close srv fd 返回 0");
+}
+#endif /* ARKRTOS_USE_LINUX_SOCKET == 1 */
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+static void __attribute__((unused)) t97_gsi(t_ctx *c, int32 pid,
+                                            unsigned long size,
+                                            unsigned long data)
+{
+    (void)t77_call(c, T97_PTRACE_GET_SYSCALL_INFO, pid, size, data);
+}
+
+/* 只校验前 8 字节（op/pad/arch）：size=8 或 12 时后面的字节仍是哨兵。 */
+static void __attribute__((unused)) t97_head8(t_ctx *c, uint32 off, uint32 op,
+                                              const char *what)
+{
+    (void)c;
+    ck_u((unsigned long)g_user[off], (unsigned long)op, what);
+    ck_u((unsigned long)g_user[off + 1u], 0UL, what);
+    ck_u((unsigned long)g_user[off + 2u], 0UL, what);
+    ck_u((unsigned long)g_user[off + 3u], 0UL, what);
+    ck_u((unsigned long)u_get32(off + 4u), (unsigned long)T97_AUDIT_ARCH, what);
+}
+
+/* 完整 24 字节头：op/pad/arch/ip/stack（本层 ip/sp 恒 0）。 */
+static void __attribute__((unused)) t97_hdr(t_ctx *c, uint32 off, uint32 op,
+                                            const char *what)
+{
+    t97_head8(c, off, op, what);
+    ck_u((unsigned long)u_get32(off + 8u), 0UL, what);
+    ck_u((unsigned long)u_get32(off + 12u), 0UL, what);
+    ck_u((unsigned long)u_get32(off + 16u), 0UL, what);
+    ck_u((unsigned long)u_get32(off + 20u), 0UL, what);
+}
+
+/* C1：关系与错误（未跟踪 / tracer 非自己 / 目标 running / 已退出 -> -ESRCH） */
+static void __attribute__((unused)) t97_c_err(t_ctx *c)
+{
+    uint32 off = T97_GSI_OFF;
+
+    /* ① 未跟踪目标 */
+    t77_setup(c);
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 96UL, u_ptr(off));
+    ck_ret(c, -T_ESRCH, "T97 C1: 未跟踪目标 GSI -> -ESRCH");
+    ck(t97_all_byte(off, T97_GSI_LEN, 0xEEu) != 0u,
+       "T97 C1: 未跟踪 -ESRCH 不碰缓冲");
+
+    /* ② tracer 非自己 */
+    t77_setup(c);
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T97 C1: ATTACH 2 -> 0");
+    arkrtos_current_task_id = 1;
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 96UL, u_ptr(off));
+    ck_ret(c, -T_ESRCH, "T97 C1: tracer 非自己 GSI -> -ESRCH");
+    ck(t97_all_byte(off, T97_GSI_LEN, 0xEEu) != 0u,
+       "T97 C1: tracer 非自己不碰缓冲");
+    arkrtos_current_task_id = 7;
+
+    /* ③ SEIZE 后目标未停 */
+    t77_setup(c);
+    (void)t77_call(c, T77_SEIZE, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T97 C1: SEIZE 2 -> 0");
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 96UL, u_ptr(off));
+    ck_ret(c, -T_ESRCH, "T97 C1: SEIZE 未停 GSI -> -ESRCH");
+    ck(t97_all_byte(off, T97_GSI_LEN, 0xEEu) != 0u,
+       "T97 C1: SEIZE 未停不碰缓冲");
+
+    /* ④ CONT 后目标 running */
+    t77_setup(c);
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T97 C1: ATTACH 2 -> 0");
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T97 C1: ATTACH 初始停挂起");
+    arkrtos_current_task_id = 7;
+    (void)t77_call(c, T77_CONT, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T97 C1: CONT 2 -> 0");
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 96UL, u_ptr(off));
+    ck_ret(c, -T_ESRCH, "T97 C1: CONT 后 running GSI -> -ESRCH");
+    ck(t97_all_byte(off, T97_GSI_LEN, 0xEEu) != 0u,
+       "T97 C1: CONT 后 running 不碰缓冲");
+
+    /* ⑤ 目标已退出 */
+    t77_setup(c);
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T97 C1: ATTACH 2 -> 0");
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 0, 0u, 0u);
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 96UL, u_ptr(off));
+    ck_ret(c, -T_ESRCH, "T97 C1: 目标已退出 GSI -> -ESRCH");
+    ck(t97_all_byte(off, T97_GSI_LEN, 0xEEu) != 0u,
+       "T97 C1: 目标已退出不碰缓冲");
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+}
+
+/* C2：NONE（ATTACH/SEIZE 初始停、信号投递返回点）恒 24；size 截断语义 */
+static void __attribute__((unused)) t97_c_none_attach(t_ctx *c)
+{
+    uint32 off = T97_GSI_OFF;
+
+    /* ① ATTACH 初始停（SIGSTOP） */
+    t77_setup(c);
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T97 C2: ATTACH 2 -> 0");
+    (void)t77_call(c, T77_SETOPTIONS, 2, 0UL, 1UL);
+    ck_ret(c, 0, "T97 C2: SETOPTIONS TRACESYSGOOD -> 0");
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T97 C2: ATTACH 初始停挂起");
+    arkrtos_current_task_id = 7;
+
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 0UL, 0UL);
+    ck_ret(c, 24, "T97 C2: size=0 data=NULL -> 24");
+    ck(t97_all_byte(off, T97_GSI_LEN, 0xEEu) != 0u,
+       "T97 C2: size=0 不碰缓冲");
+
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 1UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T97 C2: size=1 data=NULL -> -EFAULT");
+    ck(t97_all_byte(off, T97_GSI_LEN, 0xEEu) != 0u,
+       "T97 C2: size=1 data=NULL 不碰缓冲");
+
+    t97_gsi(c, 2, 1UL, T97_BAD);
+    ck_ret(c, -T_EFAULT, "T97 C2: size=1 坏指针 -> -EFAULT");
+
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 8UL, u_ptr(off));
+    ck_ret(c, 24, "T97 C2: size=8 -> 24");
+    t97_head8(c, off, 0u, "T97 C2: size=8 只写头 8 字节");
+    ck(t97_all_byte(off + 8u, T97_GSI_LEN - 8u, 0xEEu) != 0u,
+       "T97 C2: size=8 余下哨兵");
+
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 24UL, u_ptr(off));
+    ck_ret(c, 24, "T97 C2: size=24 -> 24");
+    t97_hdr(c, off, 0u, "T97 C2: size=24 全头 op=NONE");
+    ck(t97_all_byte(off + 24u, T97_GSI_LEN - 24u, 0xEEu) != 0u,
+       "T97 C2: size=24 余下哨兵");
+
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 96UL, u_ptr(off));
+    ck_ret(c, 24, "T97 C2: size=96 仍返回 24");
+    t97_hdr(c, off, 0u, "T97 C2: size=96 头 op=NONE");
+    ck(t97_all_byte(off + 24u, T97_GSI_LEN - 24u, 0xEEu) != 0u,
+       "T97 C2: size=96 不越写");
+
+    (void)t77_call(c, T77_CONT, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T97 C2: CONT 2 -> 0");
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 96UL, u_ptr(off));
+    ck_ret(c, -T_ESRCH, "T97 C2: CONT 后 GSI -> -ESRCH");
+    ck(t97_all_byte(off, T97_GSI_LEN, 0xEEu) != 0u,
+       "T97 C2: CONT 后 -ESRCH 不碰缓冲");
+
+    /* ② SEIZE + INTERRUPT 初始停（SIGTRAP）同样 NONE/24 */
+    t77_setup(c);
+    (void)t77_call(c, T77_SEIZE, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T97 C2: SEIZE 2 -> 0");
+    (void)t77_call(c, T77_INTERRUPT, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T97 C2: INTERRUPT 2 -> 0");
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T97 C2: SEIZE+INTERRUPT 初始停挂起");
+    arkrtos_current_task_id = 7;
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 24UL, u_ptr(off));
+    ck_ret(c, 24, "T97 C2: INTERRUPT 初始停 size=24 -> 24");
+    t97_hdr(c, off, 0u, "T97 C2: INTERRUPT 初始停 op=NONE");
+    ck(t97_all_byte(off + 24u, T97_GSI_LEN - 24u, 0xEEu) != 0u,
+       "T97 C2: INTERRUPT 初始停余下哨兵");
+    (void)t77_call(c, T77_CONT, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T97 C2: CONT 2 -> 0");
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 24UL, u_ptr(off));
+    ck_ret(c, -T_ESRCH, "T97 C2: CONT 后 GSI -> -ESRCH");
+    ck(t97_all_byte(off, T97_GSI_LEN, 0xEEu) != 0u,
+       "T97 C2: CONT 后 -ESRCH 不碰缓冲");
+}
+
+/* C3：ENTRY（op=1/80）与截断；带与不带 TRACESYSGOOD 两种入口停 */
+static void __attribute__((unused)) t97_c_entry(t_ctx *c)
+{
+    static const unsigned long args[6] = {
+        0x11UL, 0x22UL, 0x33UL, 0x44UL, 0x55UL, 0UL
+    };
+    uint32 off = T97_GSI_OFF;
+    uint32 ai;
+
+    /* ① TRACESYSGOOD：入口停 -> ENTRY / nr 999 / args 原样 */
+    t77_setup(c);
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T97 C3: ATTACH 2 -> 0");
+    (void)t77_call(c, T77_SETOPTIONS, 2, 0UL, 1UL);
+    ck_ret(c, 0, "T97 C3: SETOPTIONS TRACESYSGOOD -> 0");
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T97 C3: ATTACH 初始停挂起");
+    arkrtos_current_task_id = 7;
+    (void)t77_call(c, T77_SYSCALL, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T97 C3: PTRACE_SYSCALL 2 -> 0");
+    arkrtos_current_task_id = 2;
+    (void)call5(c, 999UL, args[0], args[1], args[2], args[3], args[4]);
+    ck_pending(c, "T97 C3: 入口停点挂起（坏号 999）");
+    arkrtos_current_task_id = 7;
+
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 96UL, u_ptr(off));
+    ck_ret(c, 80, "T97 C3: ENTRY size=96 -> 80");
+    t97_hdr(c, off, 1u, "T97 C3: ENTRY 头 op=1/arch/ip=sp=0");
+    ck_u((unsigned long)u_get32(off + 24u), 999UL, "T97 C3: nr 低 32 位=999");
+    ck_u((unsigned long)u_get32(off + 28u), 0UL, "T97 C3: nr 高 32 位=0");
+    for(ai = 0u; ai < 6u; ai++)
+    {
+        ck_u((unsigned long)u_get32(off + 32u + 8u * ai), args[ai],
+             "T97 C3: args 低 32 位");
+        ck_u((unsigned long)u_get32(off + 36u + 8u * ai), 0UL,
+             "T97 C3: args 高 32 位=0");
+    }
+    ck(t97_all_byte(off + 80u, T97_GSI_LEN - 80u, 0xEEu) != 0u,
+       "T97 C3: 80 字节后不写");
+
+    /* 截断：只写 min(size, 80)，返回恒 80 */
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 4UL, u_ptr(off));
+    ck_ret(c, 80, "T97 C3: size=4 -> 80");
+    ck_u((unsigned long)g_user[off], 1UL, "T97 C3: size=4 写 op=ENTRY");
+    ck_u((unsigned long)g_user[off + 1u], 0UL, "T97 C3: size=4 padding 为 0");
+    ck_u((unsigned long)g_user[off + 2u], 0UL, "T97 C3: size=4 padding 为 0");
+    ck_u((unsigned long)g_user[off + 3u], 0UL, "T97 C3: size=4 padding 为 0");
+    ck(t97_all_byte(off + 4u, T97_GSI_LEN - 4u, 0xEEu) != 0u,
+       "T97 C3: size=4 余下哨兵");
+
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 8UL, u_ptr(off));
+    ck_ret(c, 80, "T97 C3: size=8 -> 80");
+    t97_head8(c, off, 1u, "T97 C3: size=8 写 op+arch");
+    ck(t97_all_byte(off + 8u, T97_GSI_LEN - 8u, 0xEEu) != 0u,
+       "T97 C3: size=8 余下哨兵");
+
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 12UL, u_ptr(off));
+    ck_ret(c, 80, "T97 C3: size=12 -> 80");
+    t97_head8(c, off, 1u, "T97 C3: size=12 写 op+arch");
+    ck_u((unsigned long)u_get32(off + 8u), 0UL, "T97 C3: size=12 再写 ip 低 4");
+    ck(t97_all_byte(off + 12u, T97_GSI_LEN - 12u, 0xEEu) != 0u,
+       "T97 C3: size=12 余下哨兵");
+
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 24UL, u_ptr(off));
+    ck_ret(c, 80, "T97 C3: size=24 -> 80");
+    t97_hdr(c, off, 1u, "T97 C3: size=24 只写头");
+    ck(t97_all_byte(off + 24u, T97_GSI_LEN - 24u, 0xEEu) != 0u,
+       "T97 C3: size=24 余下哨兵");
+
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 55UL, u_ptr(off));
+    ck_ret(c, 80, "T97 C3: size=55 -> 80");
+    ck_u((unsigned long)g_user[off + 54u], 0UL, "T97 C3: size=55 第 55 字节为 0");
+    ck(t97_all_byte(off + 55u, T97_GSI_LEN - 55u, 0xEEu) != 0u,
+       "T97 C3: size=55 余下哨兵");
+
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 96UL, u_ptr(off));
+    ck_ret(c, 80, "T97 C3: size=96 -> 80");
+    t97_hdr(c, off, 1u, "T97 C3: size=96 头 op=ENTRY");
+    ck(t97_all_byte(off + 80u, T97_GSI_LEN - 80u, 0xEEu) != 0u,
+       "T97 C3: size=96 不越写");
+
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 0UL, 0UL);
+    ck_ret(c, 80, "T97 C3: size=0 data=NULL -> 80");
+    ck(t97_all_byte(off, T97_GSI_LEN, 0xEEu) != 0u,
+       "T97 C3: size=0 不碰缓冲");
+
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 1UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T97 C3: size=1 data=NULL -> -EFAULT");
+    ck(t97_all_byte(off, T97_GSI_LEN, 0xEEu) != 0u,
+       "T97 C3: size=1 data=NULL 不碰缓冲");
+
+    t97_gsi(c, 2, 1UL, T97_BAD);
+    ck_ret(c, -T_EFAULT, "T97 C3: size=1 坏指针 -> -EFAULT");
+
+    (void)t77_call(c, T77_CONT, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T97 C3: CONT 2 -> 0");
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 96UL, u_ptr(off));
+    ck_ret(c, -T_ESRCH, "T97 C3: CONT 后 GSI -> -ESRCH");
+    ck(t97_all_byte(off, T97_GSI_LEN, 0xEEu) != 0u,
+       "T97 C3: CONT 后 -ESRCH 不碰缓冲");
+
+    /* ② 不带 TRACESYSGOOD：入口停 sig=SIGTRAP，GSI 仍 ENTRY / nr=getpid */
+    t77_setup(c);
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T97 C3b: ATTACH 2 -> 0");
+    (void)t77_call(c, T77_SETOPTIONS, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T97 C3b: SETOPTIONS 无选项 -> 0");
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T97 C3b: ATTACH 初始停挂起");
+    arkrtos_current_task_id = 7;
+    (void)t77_call(c, T77_SYSCALL, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T97 C3b: PTRACE_SYSCALL 2 -> 0");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T97 C3b: 入口停点挂起（无 TRACESYSGOOD）");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T97 C3b: wait4 报入口停点");
+    ck_u(u_get32(T77_STATUS_OFF), (T77_SIGTRAP_S << 8) | 0x7Fu,
+         "T97 C3b: 入口停 status = (SIGTRAP<<8)|0x7f");
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 96UL, u_ptr(off));
+    ck_ret(c, 80, "T97 C3b: ENTRY size=96 -> 80");
+    t97_hdr(c, off, 1u, "T97 C3b: ENTRY 头 op=1");
+    ck_u((unsigned long)u_get32(off + 24u), (unsigned long)T_NR_GETPID,
+         "T97 C3b: nr = getpid(172)");
+    ck_u((unsigned long)u_get32(off + 28u), 0UL, "T97 C3b: nr 高 32 位=0");
+    for(ai = 0u; ai < 6u; ai++)
+    {
+        ck_u((unsigned long)u_get32(off + 32u + 8u * ai), 0UL,
+             "T97 C3b: args 低 32 位=0");
+        ck_u((unsigned long)u_get32(off + 36u + 8u * ai), 0UL,
+             "T97 C3b: args 高 32 位=0");
+    }
+    ck(t97_all_byte(off + 80u, T97_GSI_LEN - 80u, 0xEEu) != 0u,
+       "T97 C3b: 80 字节后不写");
+    (void)t77_call(c, T77_CONT, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T97 C3b: CONT 2 -> 0");
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 96UL, u_ptr(off));
+    ck_ret(c, -T_ESRCH, "T97 C3b: CONT 后 GSI -> -ESRCH");
+    ck(t97_all_byte(off, T97_GSI_LEN, 0xEEu) != 0u,
+       "T97 C3b: CONT 后 -ESRCH 不碰缓冲");
+}
+
+/* C4：信号投递返回点停（at_return）同样 NONE/24 */
+static void __attribute__((unused)) t97_c_sig_none(t_ctx *c)
+{
+    uint32 off = T97_GSI_OFF;
+
+    t77_setup(c);
+    arkrtos_current_task_id = 2;
+    ck(sig_install_act(c, T77_SIGUSR1, T_HANDLER, T_RESTORER, 0UL) == 0,
+       "T97 C4: 任务 2 装 SIGUSR1 处理函数");
+    arkrtos_current_task_id = 7;
+    (void)t77_call(c, T77_SEIZE, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T97 C4: SEIZE 2 -> 0");
+    (void)call(c, T_NR_KILL, 2UL, (unsigned long)T77_SIGUSR1, 0UL, 0UL);
+    ck_ret(c, 0, "T97 C4: 向被跟踪目标发 SIGUSR1");
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    g_wake_calls = 0;
+    g_wake_last = 0;
+    arkrtos_current_task_id = 2;
+    c->reserve_bytes = 0u;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T97 C4: 返回点停住时返回值已写");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T97 C4: wait4 报返回点停点");
+    ck_u(u_get32(T77_STATUS_OFF), (T77_SIGUSR1 << 8) | 0x7Fu,
+         "T97 C4: 返回点停 status = (SIGUSR1<<8)|0x7f");
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 8UL, u_ptr(off));
+    ck_ret(c, 24, "T97 C4: 返回点停 size=8 -> 24");
+    t97_head8(c, off, 0u, "T97 C4: 返回点停 op=NONE");
+    ck(t97_all_byte(off + 8u, T97_GSI_LEN - 8u, 0xEEu) != 0u,
+       "T97 C4: size=8 余下哨兵");
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 0UL, 0UL);
+    ck_ret(c, 24, "T97 C4: size=0 data=NULL -> 24");
+    ck(t97_all_byte(off, T97_GSI_LEN, 0xEEu) != 0u,
+       "T97 C4: size=0 不碰缓冲");
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 24UL, u_ptr(off));
+    ck_ret(c, 24, "T97 C4: size=24 -> 24");
+    t97_hdr(c, off, 0u, "T97 C4: 返回点停 op=NONE");
+    ck(t97_all_byte(off + 24u, T97_GSI_LEN - 24u, 0xEEu) != 0u,
+       "T97 C4: size=24 余下哨兵");
+    (void)t77_call(c, T77_CONT, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T97 C4: CONT 2 -> 0");
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 96UL, u_ptr(off));
+    ck_ret(c, -T_ESRCH, "T97 C4: CONT 后 GSI -> -ESRCH");
+    ck(t97_all_byte(off, T97_GSI_LEN, 0xEEu) != 0u,
+       "T97 C4: CONT 后 -ESRCH 不碰缓冲");
+}
+#endif /* ARKRTOS_USE_LINUX_FORK == 1 */
+
+static void t_t97(t_ctx *c)
+{
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    t97_a(c);
+    t97_b(c);
+#endif
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    t97_c_err(c);
+    t97_c_none_attach(c);
+    t97_c_entry(c);
+    t97_c_sig_none(c);
+#endif
+    (void)c;
+}
+
 /* T86-END */
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
@@ -78706,6 +79559,7 @@ int main(void)
     t_t94(&c);
     t_t95(&c);
     t_t96(&c);
+    t_t97(&c);
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     t87_sock_node(&c);
 #endif
