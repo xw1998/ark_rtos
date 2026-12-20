@@ -2377,7 +2377,7 @@ EOF」，等价上界 `0xFFFFFFFF`；`start + len` 加出溢出也按到 EOF 收
   `arkrtos_linux_abi_sigio_sent()`（仍不做可写方向、实时排队与边缘去重）；`setpgid`/`getpgid`/
   `getsid`/`setsid`、`kill(0)`/`kill(-pgid)` 与 `waitid`/io_uring `WAITID` 的 `P_PGID` 共用同一口径
   （无 uid/权限模型，`kill(-1)` 自 T92 起在 FORK 档广播给除自身与任务 1 外的存活任务、无目标仍
-  `-ESRCH`，非 FORK 档保持 `-ESRCH`，`setsid` 不区分是否已是组长，跨进程语义仅
+  `-ESRCH`，非 FORK 档保持 `-ESRCH`，`setsid` 自 T94 起对进程组长（`pgid == self`）返回 `-EPERM`、非组长仍返回自身会话号，跨进程语义仅
   `ARKRTOS_USE_LINUX_FORK=1` 档）。
 
 **T89 的 seccomp 监听器与 `bpf duration`。** `seccomp(SECCOMP_SET_MODE_FILTER)` 带
@@ -2988,3 +2988,5 @@ U-31 给帧加了 `siginfo` + `ucontext` 两块固定区（560 B）之后，`s_s
   内核全局单份，`fd` 表在 fork 档才分进程（默认档全局单份），写时复制只在
   `ARKRTOS_USE_PAGING_COW` 档（且栈页强制私有），线程只在
   `ARKRTOS_USE_LINUX_THREAD` 档（§8.10，默认关）；作业控制自 T90 起在 FORK 档为简化真实现（`SIGSTOP`/`SIGCONT`/`SIGKILL`），自 T92 起补入 `SIGTSTP`/`SIGTTIN`/`SIGTTOU` 默认停止与 `SIGCONT` 清未决停止位（仍是进程级、无 tty 源）。socketpair 自 T93 起实现 `SO_RCVLOWAT`/`SO_RCVTIMEO`/`SO_SNDTIMEO` 低水位与收发超时、STREAM 容量随写入端 `SO_SNDBUF` 变化（`clamp(sndbuf/2, 256, 8192)`，`SO_RCVBUF` 不影响容量），`io_uring` `WAITID` 自 T93 起在 FORK 档与 `waitid` 同口径上报 `CLD_STOPPED`/`CLD_CONTINUED`；`imx6ul-linux` 既有 FAIL 的根因（`ARKRTOS_USE_LOG == 0` 无锁桩缺调度 pin）自 T93 起修复。
+
+**T94 的 SOL_SOCKET 选项面与 setsid 组长检查。** 未绑定/未连接/监听命名 `AF_UNIX` fd 自 T94 起与 socketpair 同口径支持 `SOL_SOCKET` 选项面（默认 `SO_SNDBUF`/`SO_RCVBUF`=212992、`SO_RCVLOWAT`/`SO_SNDLOWAT`=1；`SO_ACCEPTCONN` 随 `listen` 变 1；选项存在 OFD 上使 dup/SCM 共享并随 `connect` 迁移到 socketpair 端点、STREAM 容量按迁移的 `SO_SNDBUF`，`accept` 不继承；未连接 fd 的 `SO_PEER*` 仍 `-ENOPROTOOPT`）；非法 `level`（`level != SOL_SOCKET`）在 AF_UNIX 本地路径按实测返回 `-EOPNOTSUPP(95)`（AF_INET net 路径维持原语义）；`setsid()` 对进程组长返回 `-EPERM(1)`。

@@ -122,3 +122,10 @@
 
 - **§1.2 第 4 条作业控制**：「只有 `SIGSTOP`…无 `SIGTSTP`/`SIGTTIN`/`SIGTTOU` 终端停止语义」已过时：T92 起 `SIGTSTP`(20)/`SIGTTIN`(21)/`SIGTTOU`(22) 在 FORK 档默认动作同样经 `lx_job_stop` 停住（`WSTOPSIG` 为对应信号），`SIGCONT` 清除目标与本任务未决停止位 19..22（阻塞 pending 的停止信号被丢弃）；仍为进程级、仍无 tty job control 源（不自动发 `SIGTTIN`/`SIGTTOU`）。
 - **§1.2 第 6 条与 §4.5 的 `kill(-1)`**：「`kill(-1)` 仍 `-ESRCH`」已过时：T92 起 FORK 档 `kill(-1)` 广播给除自身与任务 1 外的存活任务（`sig==0` 做存在性探测），无目标才 `-ESRCH`；非 FORK 档行为不变，仍 `-ESRCH`（不冒充广播）。
+
+## 6. 后续订正（T94）
+
+本节只记录后续批次对旧口径的订正，不改上方冻结判据数值。
+
+- **§1.1 socket 凭证选项的「其余非 `PASSCRED` 仍 `-ENOPROTOOPT`」**：自 T92/T94 起 socketpair 端点与未连接/监听命名 `AF_UNIX` fd 支持扩展后的 `SOL_SOCKET` 选项白名单（T92 常用项、T93 低水位/超时、T94 完整面），不再一律 `-ENOPROTOOPT`；未连接命名 `AF_UNIX` fd 上的 `SO_PEERSEC`/`SO_PEERCRED`/`SO_PEERGROUPS`/`SO_PEERPIDFD` 自 T94 起返回 `-ENOPROTOOPT`（T90 的 socketpair 路径口径保留不变）。
+- **ABI 文档旧句「`setsid` 不区分是否已是组长」**：T94 起 `setsid()` 对进程组长（`pgid == self`）返回 `-EPERM(1)`，非组长行为不变。

@@ -2643,7 +2643,7 @@ fd becomes readable (including EOF after every writer closed)** and nothing else
   out); `setpgid`/`getpgid`/`getsid`/`setsid`, `kill(0)`/`kill(-pgid)` and `P_PGID` in
   `waitid` / io_uring `WAITID` share the same rules (no uid/permission model; since T92 `kill(-1)` broadcasts in the FORK tier to all live
   tasks except self and task 1 and still returns `-ESRCH` when no target exists, while non-FORK tiers
-  stay `-ESRCH`; `setsid` does not distinguish a group leader, cross-process semantics only
+  stay `-ESRCH`; since T94 `setsid` returns `-EPERM` for a process group leader (`pgid == self`) while non-leaders still return their own session id; cross-process semantics only
   in the `ARKRTOS_USE_LINUX_FORK=1` tier).
 
 **T89 seccomp listeners and `bpf duration`.** `seccomp(SECCOMP_SET_MODE_FILTER)` with
@@ -3257,3 +3257,5 @@ blocking reads and send/receive timeouts, STREAM capacity follows the writer's `
 reports `CLD_STOPPED`/`CLD_CONTINUED` in the FORK tier like `waitid`, and the root cause of
 the pre-existing `imx6ul-linux` FAIL (`ARKRTOS_USE_LOG == 0` lock-free stub lacking a
 scheduler pin) is fixed.
+
+**T94 SOL_SOCKET option surface and setsid group-leader check.** Since T94, unbound/unconnected/listening named `AF_UNIX` fds support the same `SOL_SOCKET` option surface as socketpairs (defaults `SO_SNDBUF`/`SO_RCVBUF`=212992, `SO_RCVLOWAT`/`SO_SNDLOWAT`=1; `SO_ACCEPTCONN` becomes 1 after `listen`; options live on the OFD so dup/SCM share them and `connect` migrates them to the socketpair endpoint with STREAM capacity following the migrated `SO_SNDBUF`, `accept` does not inherit; `SO_PEER*` on unconnected fds still returns `-ENOPROTOOPT`); an illegal `level` (`level != SOL_SOCKET`) on the local AF_UNIX path returns `-EOPNOTSUPP(95)` as measured (the AF_INET net path is unchanged); `setsid()` returns `-EPERM(1)` for a process group leader.

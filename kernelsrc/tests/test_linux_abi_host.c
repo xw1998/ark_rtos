@@ -4463,7 +4463,7 @@ static void t_compat_t2(t_ctx *c)
     (void)call(c, T_NR_GETPGID, 999UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_ESRCH, "getpgid 没登记过的进程 -ESRCH");
     (void)call(c, T_NR_SETSID, 0UL, 0UL, 0UL, 0UL);
-    ck(c->ret >= 1, "setsid() 回新的会话号");
+    ck_ret(c, -T_EPERM, "T94 setsid 进程组长 -EPERM");
     (void)call(c, T_NR_GETPGID, 0UL, 0UL, 0UL, 0UL);
     ck(c->ret >= 1, "setsid 之后 getpgid 仍是自己的号");
 
@@ -21197,7 +21197,7 @@ static void t_t23(t_ctx *c)
     (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0], 2UL,
                 (unsigned long)T_SO_TYPE, u_ptr(T_DATA_OFF),
                 u_ptr(T_LEN_OFF));
-    ck_ret(c, -T_ENOPROTOOPT, "T23 getsockopt level!=SOL_SOCKET -ENOPROTOOPT");
+    ck_ret(c, -T_EOPNOTSUPP, "T94 T23 getsockopt 非法 level -> -EOPNOTSUPP");
     u_put32(T_DATA_OFF, 0u);
     (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[0],
                 (unsigned long)T_SOL_SOCKET, (unsigned long)T_SO_TYPE,
@@ -53113,7 +53113,7 @@ static void t_t34(t_ctx *c)
 
         (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)a, 6UL,
                     (unsigned long)T_SO_PASSCRED, u_ptr(T34_VAL), 4UL);
-        ck_ret(c, -T_ENOPROTOOPT, "T34 判据2: 未知 level=6 -> -ENOPROTOOPT");
+        ck_ret(c, -T_EOPNOTSUPP, "T94 T34 判据2: 未知 level=6 -> -EOPNOTSUPP");
 
         (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)a,
                     (unsigned long)T_SOL_SOCKET, 99UL, u_ptr(T34_VAL), 4UL);
@@ -68468,12 +68468,16 @@ static void __attribute__((unused)) t84_i_opts(t_ctx *c)
     ck_ret(c, 0, "T84: fd getsockopt SO_ERROR -> 0");
     ck_u((unsigned long)u_get32(T84_VAL), 0UL, "T84: SO_ERROR 回 0");
 
+    u_put32(T84_VAL, 0xAAAAAAAAu);
+    u_put32(T84_LEN, 4u);
     (void)call6(c, T_NR_GETSOCKOPT, (unsigned long)s, (unsigned long)T_SOL_SOCKET,
                 (unsigned long)T_SO_RCVBUF, u_ptr(T84_VAL), u_ptr(T84_LEN), 0UL);
-    ck_ret(c, -T_ENOPROTOOPT, "T84: fd getsockopt SO_RCVBUF -> -ENOPROTOOPT");
+    ck_ret(c, 0, "T84: fd getsockopt SO_RCVBUF -> 0");
+    ck_u((unsigned long)u_get32(T84_VAL), 212992UL, "T84: SO_RCVBUF 默认 212992");
+    t84_len(4u, "T84: SO_RCVBUF optlen 回写 4");
     (void)call6(c, T_NR_GETSOCKOPT, (unsigned long)s, 2UL,
                 (unsigned long)T_SO_TYPE, u_ptr(T84_VAL), u_ptr(T84_LEN), 0UL);
-    ck_ret(c, -T_ENOPROTOOPT, "T84: fd getsockopt 非法 level -> -ENOPROTOOPT");
+    ck_ret(c, -T_EOPNOTSUPP, "T84: fd getsockopt 非法 level -> -EOPNOTSUPP");
     (void)call6(c, T_NR_GETSOCKOPT, (unsigned long)s, (unsigned long)T_SOL_SOCKET,
                 (unsigned long)T_SO_TYPE, 0UL, u_ptr(T84_LEN), 0UL);
     ck_ret(c, -T_EFAULT, "T84: fd getsockopt val=0 -> -EFAULT");
@@ -68488,12 +68492,19 @@ static void __attribute__((unused)) t84_i_opts(t_ctx *c)
     (void)call6(c, T_NR_SETSOCKOPT, (unsigned long)s, (unsigned long)T_SOL_SOCKET,
                 T84_SO_PASSCRED, 0UL, 4UL, 0UL);
     ck_ret(c, -T_EFAULT, "T84: fd setsockopt optval=0 -> -EFAULT");
+    u_put32(T84_VAL, 1u);
     (void)call6(c, T_NR_SETSOCKOPT, (unsigned long)s, (unsigned long)T_SOL_SOCKET,
                 (unsigned long)T_SO_REUSEADDR, u_ptr(T84_VAL), 4UL, 0UL);
-    ck_ret(c, -T_ENOPROTOOPT, "T84: fd setsockopt SO_REUSEADDR -> -ENOPROTOOPT");
+    ck_ret(c, 0, "T84: fd setsockopt SO_REUSEADDR -> 0");
+    u_put32(T84_VAL, 0xBBBBBBBBu);
+    u_put32(T84_LEN, 4u);
+    (void)call6(c, T_NR_GETSOCKOPT, (unsigned long)s, (unsigned long)T_SOL_SOCKET,
+                (unsigned long)T_SO_REUSEADDR, u_ptr(T84_VAL), u_ptr(T84_LEN), 0UL);
+    ck_ret(c, 0, "T84: fd getsockopt SO_REUSEADDR -> 0");
+    ck_u((unsigned long)u_get32(T84_VAL), 1UL, "T84: SO_REUSEADDR 读回 1");
     (void)call6(c, T_NR_SETSOCKOPT, (unsigned long)s, 2UL,
                 T84_SO_PASSCRED, u_ptr(T84_VAL), 4UL, 0UL);
-    ck_ret(c, -T_ENOPROTOOPT, "T84: fd setsockopt 非法 level -> -ENOPROTOOPT");
+    ck_ret(c, -T_EOPNOTSUPP, "T84: fd setsockopt 非法 level -> -EOPNOTSUPP");
 
     (void)t84_sa_path(T84_SA, "/opt");
     (void)t84_bind(c, s, u_ptr(T84_SA), 7UL, "T84: opts bind /opt -> 0");
@@ -73816,8 +73827,8 @@ static void t_t92(t_ctx *c)
         (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0], 2UL,
                     (unsigned long)T92_SO_TYPE, u_ptr(T92_VAL_OFF),
                     u_ptr(T_LEN_OFF));
-        ck_ret(c, -T_ENOPROTOOPT,
-               "T92 sock: getsockopt level!=SOL_SOCKET -> -ENOPROTOOPT");
+        ck_ret(c, -T_EOPNOTSUPP,
+               "T94 T92 sock: getsockopt 非法 level -> -EOPNOTSUPP");
         /* SO_PEERSEC */
         u_put32(T_LEN_OFF, 4u);
         (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
@@ -74047,8 +74058,8 @@ static void t_t92(t_ctx *c)
         (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[0], 2UL,
                     (unsigned long)T92_SO_REUSEADDR,
                     u_ptr(T92_VAL_OFF), 4UL);
-        ck_ret(c, -T_ENOPROTOOPT,
-               "T92 sock: setsockopt level!=SOL_SOCKET -> -ENOPROTOOPT");
+        ck_ret(c, -T_EOPNOTSUPP,
+               "T94 T92 sock: setsockopt 非法 level -> -EOPNOTSUPP");
         for(bi = 0u; bi < 6u; bi++)
         {
             t92_set(c, fds[0], ropts[bi], 7, 4u);
@@ -75823,6 +75834,638 @@ static void t_t93(t_ctx *c)
     }
 }
 
+/* ================================================== T94：§3.2 剩余语义欠账收口 VII
+ * 未连接/监听的命名 AF_UNIX fd 完整 SOL_SOCKET 选项面、选项并存 OFD 在 dup/fork
+ * 间共享并随 connect 迁移、accept 新 fd 不继承监听端选项、非法 level 一律
+ * -EOPNOTSUPP、setsid 进程组长 -EPERM。判据见
+ * docs/Linux二进制100%兼容-T94-§3.2剩余语义欠账收口VII-选型与判据.md §2。
+ * 注：命名 AF_UNIX fd 的实现与 T84 辅助仅在 ARKRTOS_USE_LINUX_SOCKET==1 档编译，
+ * 相关断言按同一门控包裹；socketpair/dup/setsid 段全档。 */
+#define T94_SOL_SOCKET     (1u)
+#define T94_AF_UNIX        (1u)
+#define T94_SO_REUSEADDR   (2u)
+#define T94_SO_TYPE        (3u)
+#define T94_SO_ERROR       (4u)
+#define T94_SO_DONTROUTE   (5u)
+#define T94_SO_BROADCAST   (6u)
+#define T94_SO_SNDBUF      (7u)
+#define T94_SO_RCVBUF      (8u)
+#define T94_SO_KEEPALIVE   (9u)
+#define T94_SO_OOBINLINE   (10u)
+#define T94_SO_PRIORITY    (12u)
+#define T94_SO_LINGER      (13u)
+#define T94_SO_PASSCRED    (16u)
+#define T94_SO_PEERCRED    (17u)
+#define T94_SO_RCVLOWAT    (18u)
+#define T94_SO_SNDLOWAT    (19u)
+#define T94_SO_RCVTIMEO    (20u)
+#define T94_SO_SNDTIMEO    (21u)
+#define T94_SO_ACCEPTCONN  (30u)
+#define T94_SO_PEERSEC     (31u)
+#define T94_SO_PROTOCOL    (38u)
+#define T94_SO_DOMAIN      (39u)
+#define T94_SO_PEERGROUPS  (59u)
+#define T94_SO_PASSPIDFD   (76u)
+#define T94_SO_PEERPIDFD   (77u)
+#define T94_EDOM           (33)
+#define T94_SA             (0xB2000u)
+
+static void __attribute__((unused)) t94_set(t_ctx *c, int32 fd, uint32 level,
+                                            uint32 opt, unsigned long optval,
+                                            unsigned long optlen)
+{
+    (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fd, (unsigned long)level,
+                (unsigned long)opt, optval, optlen);
+}
+
+/* getsockopt：先把 val 铺 8 字节 0xEE 哨兵、lenp 写 len 再调；调用后读
+ * T93_LEN_OFF 看写回长度。 */
+static void __attribute__((unused)) t94_get(t_ctx *c, int32 fd, uint32 level,
+                                            uint32 opt, uint32 len)
+{
+    memset(&g_user[T93_VAL_OFF], 0xEE, 8u);
+    u_put32(T93_LEN_OFF, len);
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fd, (unsigned long)level,
+                (unsigned long)opt, u_ptr(T93_VAL_OFF), u_ptr(T93_LEN_OFF));
+}
+
+static void __attribute__((unused)) t94_setint(t_ctx *c, int32 fd, uint32 opt,
+                                               int32 v)
+{
+    u_put32(T93_VAL_OFF, (uint32)v);
+    t94_set(c, fd, T94_SOL_SOCKET, opt, u_ptr(T93_VAL_OFF), 4UL);
+}
+
+static void __attribute__((unused)) t94_chk_int(t_ctx *c, int32 fd, uint32 opt,
+                                                int32 want, const char *what)
+{
+    t94_get(c, fd, T94_SOL_SOCKET, opt, 4u);
+    ck_ret(c, 0, what);
+    ck_u((unsigned long)u_get32(T93_VAL_OFF), (unsigned long)(uint32)want, what);
+}
+
+/* 判据1：非法 level=2/6 的 setsockopt/getsockopt 都回 -EOPNOTSUPP，且不写
+ * val（预填 0xA5A5A5A5）与 lenp。 */
+static void __attribute__((unused)) t94_bad_level(t_ctx *c, int32 fd,
+                                                  const char *what)
+{
+    static const uint32 badlvl[2] = { 2u, 6u };
+    uint32 i;
+
+    for(i = 0u; i < 2u; i++)
+    {
+        u_put32(T93_VAL_OFF, 0xA5A5A5A5u);
+        u_put32(T93_LEN_OFF, 4u);
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fd,
+                    (unsigned long)badlvl[i], (unsigned long)T94_SO_REUSEADDR,
+                    u_ptr(T93_VAL_OFF), 4UL);
+        ck_ret(c, -T_EOPNOTSUPP, what);
+        ck_u((unsigned long)u_get32(T93_VAL_OFF), 0xA5A5A5A5UL, what);
+        memset(&g_user[T93_VAL_OFF], 0xA5, 8u);
+        u_put32(T93_LEN_OFF, 4u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fd,
+                    (unsigned long)badlvl[i], (unsigned long)T94_SO_TYPE,
+                    u_ptr(T93_VAL_OFF), u_ptr(T93_LEN_OFF));
+        ck_ret(c, -T_EOPNOTSUPP, what);
+        ck_u((unsigned long)u_get32(T93_LEN_OFF), 4UL, what);
+        ck((g_user[T93_VAL_OFF] == 0xA5u) && (g_user[T93_VAL_OFF + 7u] == 0xA5u),
+           what);
+    }
+}
+
+/* 判据1：SOL_SOCKET 层未知 opt=99 与只读项 setsockopt 仍 -ENOPROTOOPT；
+ * SO_SNDLOWAT get 恒 1、SO_PROTOCOL get 恒 0。 */
+static void __attribute__((unused)) t94_ro_opts(t_ctx *c, int32 fd,
+                                                const char *what)
+{
+    static const uint32 ro[5] = {
+        T94_SO_TYPE, T94_SO_ERROR, T94_SO_PROTOCOL,
+        T94_SO_ACCEPTCONN, T94_SO_SNDLOWAT
+    };
+    uint32 i;
+
+    u_put32(T93_VAL_OFF, 1u);
+    t94_set(c, fd, T94_SOL_SOCKET, 99u, u_ptr(T93_VAL_OFF), 4UL);
+    ck_ret(c, -T_ENOPROTOOPT, what);
+    t94_get(c, fd, T94_SOL_SOCKET, 99u, 4u);
+    ck_ret(c, -T_ENOPROTOOPT, what);
+    for(i = 0u; i < 5u; i++)
+    {
+        u_put32(T93_VAL_OFF, 1u);
+        t94_set(c, fd, T94_SOL_SOCKET, ro[i], u_ptr(T93_VAL_OFF), 4UL);
+        ck_ret(c, -T_ENOPROTOOPT, what);
+    }
+    t94_get(c, fd, T94_SOL_SOCKET, T94_SO_SNDLOWAT, 4u);
+    ck_ret(c, 0, what);
+    ck_u((unsigned long)u_get32(T93_VAL_OFF), 1UL, what);
+    t94_get(c, fd, T94_SOL_SOCKET, T94_SO_PROTOCOL, 4u);
+    ck_ret(c, 0, what);
+    ck_u((unsigned long)u_get32(T93_VAL_OFF), 0UL, what);
+}
+
+static void t_t94(t_ctx *c)
+{
+    uint32 i;
+    uint32 saved_stat_mode    = g_stat_mode;
+    uint32 saved_stat_size    = g_stat_size;
+    int32  saved_stat_rc      = g_stat_rc;
+    uint32 saved_ms           = g_ms;
+    uint32 saved_ms_step      = g_ms_step;
+    uint32 saved_frame_bytes  = g_frame_bytes;
+    uint32 saved_ring_len     = g_ring_len;
+    int32  saved_vfs_rc       = g_vfs_rc;
+    int32  saved_wake_calls   = g_wake_calls;
+    int32  saved_wake_last    = g_wake_last;
+    uint32 saved_block_ms     = g_block_ms;
+    arkrtos_task_status_t saved_status[ARKRTOS_TASK_MAX_NUM];
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    uint32 saved_gen[ARKRTOS_TASK_MAX_NUM];
+#endif
+    int32 fds[2];
+
+    for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        saved_status[i] = arkrtos_task_table[i].status;
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+        saved_gen[i] = arkrtos_task_table[i].generation;
+#endif
+    }
+
+    /* ---------------- A1：非法 level 与只读项（socketpair，全档） -------- */
+    {
+        t93_scene(c);
+        t93_mkpair(c, fds, (unsigned long)T_SOCK_STREAM,
+                   "T94 A1: socketpair(STREAM) -> 0");
+        t94_bad_level(c, fds[0], "T94 A1 SP STREAM: 非法 level");
+        t94_bad_level(c, fds[1], "T94 A1 SP STREAM 对端: 非法 level");
+        t94_ro_opts(c, fds[0], "T94 A1 SP STREAM: 只读/未知 opt");
+
+        t93_mkpair(c, fds, (unsigned long)T_SOCK_DGRAM,
+                   "T94 A1: socketpair(DGRAM) -> 0");
+        t94_bad_level(c, fds[0], "T94 A1 SP DGRAM: 非法 level");
+        t94_ro_opts(c, fds[0], "T94 A1 SP DGRAM: 只读/未知 opt");
+    }
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    /* ---------------- A2：非法 level 与只读项（命名 AF_UNIX 三态） ------- */
+    {
+        int32 s;
+
+        t84_reset(c);
+        s = t84_sock(c, T_SOCK_STREAM, 0UL, "T94 A2: socket(STREAM) -> fd3");
+        ck(s == 3, "T94 A2: socket 是 fd3");
+        t94_bad_level(c, s, "T94 A2 未绑定: 非法 level");
+        t94_ro_opts(c, s, "T94 A2 未绑定: 只读/未知 opt");
+
+        (void)t84_sa_path(T94_SA, "/t94a");
+        (void)t84_bind(c, s, u_ptr(T94_SA), 8UL, "T94 A2: bind /t94a -> 0");
+        ck_ret(c, 0, "T94 A2: bind /t94a 返回 0");
+        t94_bad_level(c, s, "T94 A2 bind 后: 非法 level");
+        t94_ro_opts(c, s, "T94 A2 bind 后: 只读/未知 opt");
+
+        (void)t84_listen(c, s, 4UL, "T94 A2: listen -> 0");
+        ck_ret(c, 0, "T94 A2: listen 返回 0");
+        t94_bad_level(c, s, "T94 A2 listen 后: 非法 level");
+        t94_ro_opts(c, s, "T94 A2 listen 后: 只读/未知 opt");
+    }
+
+    /* ---------------- B：未连接命名 AF_UNIX fd 默认值/读写/ACCEPTCONN ---- */
+    {
+        int32 s;
+
+        t84_reset(c);
+        s = t84_sock(c, T_SOCK_STREAM, 0UL, "T94 B: socket(STREAM) -> fd3");
+
+        /* 判据2：默认值 */
+        t94_chk_int(c, s, T94_SO_SNDBUF, 212992, "T94 B: 默认 SNDBUF=212992");
+        t94_chk_int(c, s, T94_SO_RCVBUF, 212992, "T94 B: 默认 RCVBUF=212992");
+        t94_chk_int(c, s, T94_SO_RCVLOWAT, 1, "T94 B: 默认 RCVLOWAT=1");
+        t94_chk_int(c, s, T94_SO_SNDLOWAT, 1, "T94 B: 默认 SNDLOWAT=1");
+        t94_chk_int(c, s, T94_SO_REUSEADDR, 0, "T94 B: 默认 REUSEADDR=0");
+        t94_chk_int(c, s, T94_SO_PASSCRED, 0, "T94 B: 默认 PASSCRED=0");
+        t94_chk_int(c, s, T94_SO_PASSPIDFD, 0, "T94 B: 默认 PASSPIDFD=0");
+        t94_chk_int(c, s, T94_SO_PROTOCOL, 0, "T94 B: 默认 PROTOCOL=0");
+        t94_chk_int(c, s, T94_SO_ACCEPTCONN, 0, "T94 B: 默认 ACCEPTCONN=0");
+        t94_chk_int(c, s, T94_SO_ERROR, 0, "T94 B: 默认 ERROR=0");
+        t94_chk_int(c, s, T94_SO_TYPE, (int32)T_SOCK_STREAM,
+                    "T94 B: 默认 TYPE=STREAM");
+        t94_chk_int(c, s, T94_SO_DOMAIN, (int32)T94_AF_UNIX,
+                    "T94 B: 默认 DOMAIN=AF_UNIX");
+        t94_get(c, s, T94_SOL_SOCKET, T94_SO_LINGER, 8u);
+        ck_ret(c, 0, "T94 B: 默认 LINGER 读 -> 0");
+        ck_u((unsigned long)u_get32(T93_LEN_OFF), 8UL, "T94 B: LINGER len=8");
+        ck_u((unsigned long)u_get32(T93_VAL_OFF), 0UL, "T94 B: linger.onoff=0");
+        ck_u((unsigned long)u_get32(T93_VAL_OFF + 4u), 0UL, "T94 B: linger.sec=0");
+        t93_get_tv(c, s, T94_SO_RCVTIMEO, T93_TV_SZ);
+        ck_ret(c, 0, "T94 B: 默认 RCVTIMEO 读 -> 0");
+        ck_u((unsigned long)u_get32(T93_LEN_OFF), (unsigned long)T93_TV_SZ,
+             "T94 B: RCVTIMEO len=sizeof(timeval)");
+        ck((t93_tv_sec(T93_VAL_OFF) == 0) && (t93_tv_usec(T93_VAL_OFF) == 0),
+           "T94 B: 默认 RCVTIMEO={0,0}");
+        t93_get_tv(c, s, T94_SO_SNDTIMEO, T93_TV_SZ);
+        ck_ret(c, 0, "T94 B: 默认 SNDTIMEO 读 -> 0");
+        ck_u((unsigned long)u_get32(T93_LEN_OFF), (unsigned long)T93_TV_SZ,
+             "T94 B: SNDTIMEO len=sizeof(timeval)");
+        ck((t93_tv_sec(T93_VAL_OFF) == 0) && (t93_tv_usec(T93_VAL_OFF) == 0),
+           "T94 B: 默认 SNDTIMEO={0,0}");
+
+        /* 判据3：读写与判序 */
+        t94_setint(c, s, T94_SO_REUSEADDR, 1);
+        ck_ret(c, 0, "T94 B: set REUSEADDR=1 -> 0");
+        t94_chk_int(c, s, T94_SO_REUSEADDR, 1, "T94 B: REUSEADDR 读回 1");
+        t94_setint(c, s, T94_SO_SNDBUF, 4096);
+        ck_ret(c, 0, "T94 B: set SNDBUF=4096 -> 0");
+        t94_chk_int(c, s, T94_SO_SNDBUF, 8192, "T94 B: SNDBUF 4096->8192");
+        t94_setint(c, s, T94_SO_SNDBUF, 100);
+        ck_ret(c, 0, "T94 B: set SNDBUF=100 -> 0");
+        t94_chk_int(c, s, T94_SO_SNDBUF, 4608, "T94 B: SNDBUF 100->4608");
+        t94_setint(c, s, T94_SO_RCVBUF, 4096);
+        ck_ret(c, 0, "T94 B: set RCVBUF=4096 -> 0");
+        t94_chk_int(c, s, T94_SO_RCVBUF, 8192, "T94 B: RCVBUF 4096->8192");
+        t94_setint(c, s, T94_SO_RCVLOWAT, 0);
+        ck_ret(c, 0, "T94 B: set RCVLOWAT=0 -> 0");
+        t94_chk_int(c, s, T94_SO_RCVLOWAT, 1, "T94 B: RCVLOWAT 0->1");
+        t94_setint(c, s, T94_SO_RCVLOWAT, 5);
+        ck_ret(c, 0, "T94 B: set RCVLOWAT=5 -> 0");
+        t94_chk_int(c, s, T94_SO_RCVLOWAT, 5, "T94 B: RCVLOWAT=5");
+
+        u_put32(T93_VAL_OFF, 1u);
+        u_put32(T93_VAL_OFF + 4u, 2u);
+        t94_set(c, s, T94_SOL_SOCKET, T94_SO_LINGER, u_ptr(T93_VAL_OFF), 8UL);
+        ck_ret(c, 0, "T94 B: set LINGER={1,2} -> 0");
+        t94_get(c, s, T94_SOL_SOCKET, T94_SO_LINGER, 8u);
+        ck_ret(c, 0, "T94 B: get LINGER -> 0");
+        ck_u((unsigned long)u_get32(T93_LEN_OFF), 8UL, "T94 B: LINGER len=8");
+        ck_u((unsigned long)u_get32(T93_VAL_OFF), 1UL, "T94 B: LINGER onoff=1");
+        ck_u((unsigned long)u_get32(T93_VAL_OFF + 4u), 2UL, "T94 B: LINGER sec=2");
+
+        t93_set_tv(c, s, T94_SO_RCVTIMEO, 0, 200000, (unsigned long)T93_TV_SZ);
+        ck_ret(c, 0, "T94 B: set RCVTIMEO={0,200000} -> 0");
+        t93_get_tv(c, s, T94_SO_RCVTIMEO, T93_TV_SZ);
+        ck_ret(c, 0, "T94 B: get RCVTIMEO -> 0");
+        ck_u((unsigned long)u_get32(T93_LEN_OFF), (unsigned long)T93_TV_SZ,
+             "T94 B: RCVTIMEO len=sizeof(timeval)");
+        ck((t93_tv_sec(T93_VAL_OFF) == 0) && (t93_tv_usec(T93_VAL_OFF) == 200000),
+           "T94 B: RCVTIMEO 读回 {0,200000}");
+
+        t94_setint(c, s, T94_SO_PASSCRED, 1);
+        ck_ret(c, 0, "T94 B: set PASSCRED=1 -> 0");
+        t94_chk_int(c, s, T94_SO_PASSCRED, 1, "T94 B: PASSCRED 读回 1");
+        t94_setint(c, s, T94_SO_PASSCRED, 0);
+        ck_ret(c, 0, "T94 B: set PASSCRED=0 -> 0");
+        t94_chk_int(c, s, T94_SO_PASSCRED, 0, "T94 B: PASSCRED 读回 0");
+        t94_setint(c, s, T94_SO_PASSPIDFD, 1);
+        ck_ret(c, 0, "T94 B: set PASSPIDFD=1 -> 0");
+        t94_chk_int(c, s, T94_SO_PASSPIDFD, 1, "T94 B: PASSPIDFD 读回 1");
+
+        t94_setint(c, s, T94_SO_PRIORITY, -1);
+        ck_ret(c, -T_EPERM, "T94 B: PRIORITY=-1 -> -EPERM");
+        t94_setint(c, s, T94_SO_PRIORITY, 7);
+        ck_ret(c, -T_EPERM, "T94 B: PRIORITY=7 -> -EPERM");
+        t94_setint(c, s, T94_SO_PRIORITY, 6);
+        ck_ret(c, 0, "T94 B: PRIORITY=6 -> 0");
+        t94_chk_int(c, s, T94_SO_PRIORITY, 6, "T94 B: PRIORITY 读回 6");
+
+        u_put32(T93_VAL_OFF, 1u);
+        t94_set(c, s, T94_SOL_SOCKET, T94_SO_SNDLOWAT, u_ptr(T93_VAL_OFF), 4UL);
+        ck_ret(c, -T_ENOPROTOOPT, "T94 B: set SNDLOWAT 只读 -> -ENOPROTOOPT");
+
+        u_put32(T93_VAL_OFF, 1u);
+        t94_set(c, s, T94_SOL_SOCKET, T94_SO_LINGER, u_ptr(T93_VAL_OFF), 3UL);
+        ck_ret(c, -T_EINVAL, "T94 B: LINGER optlen=3 -> -EINVAL");
+        t94_set(c, s, T94_SOL_SOCKET, T94_SO_REUSEADDR, u_ptr(T93_VAL_OFF), 3UL);
+        ck_ret(c, -T_EINVAL, "T94 B: REUSEADDR optlen=3 -> -EINVAL");
+
+        t94_set(c, s, T94_SOL_SOCKET, T94_SO_REUSEADDR, 0UL, 4UL);
+        ck_ret(c, -T_EFAULT, "T94 B: REUSEADDR optval=NULL -> -EFAULT");
+        t94_set(c, s, T94_SOL_SOCKET, T94_SO_PASSCRED, 0UL, 4UL);
+        ck_ret(c, -T_EFAULT, "T94 B: PASSCRED optval=NULL -> -EFAULT");
+        t94_set(c, s, T94_SOL_SOCKET, T94_SO_LINGER, 0UL, 8UL);
+        ck_ret(c, -T_EFAULT, "T94 B: LINGER optval=NULL -> -EFAULT");
+
+        t93_set_tv(c, s, T94_SO_RCVTIMEO, 0, -1, (unsigned long)T93_TV_SZ);
+        ck_ret(c, -T94_EDOM, "T94 B: RCVTIMEO usec=-1 -> -EDOM");
+        t93_set_tv(c, s, T94_SO_RCVTIMEO, 0, 1000000, (unsigned long)T93_TV_SZ);
+        ck_ret(c, -T94_EDOM, "T94 B: RCVTIMEO usec=1000000 -> -EDOM");
+        t93_set_tv(c, s, T94_SO_RCVTIMEO, 0, 0, 4UL);
+        ck_ret(c, -T_EINVAL, "T94 B: RCVTIMEO optlen=4 -> -EINVAL");
+
+        /* getsockopt len=2：写回 2，只写前 2 字节，第 3 字节哨兵保留 */
+        t94_setint(c, s, T94_SO_REUSEADDR, 1);
+        ck_ret(c, 0, "T94 B: 截断前 set REUSEADDR=1 -> 0");
+        t94_get(c, s, T94_SOL_SOCKET, T94_SO_REUSEADDR, 2u);
+        ck_ret(c, 0, "T94 B: get REUSEADDR len=2 -> 0");
+        ck_u((unsigned long)u_get32(T93_LEN_OFF), 2UL, "T94 B: len=2 写回 2");
+        ck_u((unsigned long)g_user[T93_VAL_OFF], 1UL, "T94 B: len=2 首字节=1");
+        ck_u((unsigned long)g_user[T93_VAL_OFF + 1u], 0UL,
+             "T94 B: len=2 第 2 字节=0");
+        ck_u((unsigned long)g_user[T93_VAL_OFF + 2u], 0xEEUL,
+             "T94 B: len=2 第 3 字节哨兵保留");
+
+        t94_get(c, s, T94_SOL_SOCKET, T94_SO_PEERSEC, 4u);
+        ck_ret(c, -T_ENOPROTOOPT, "T94 B: PEERSEC -> -ENOPROTOOPT");
+        t94_get(c, s, T94_SOL_SOCKET, T94_SO_PEERCRED, 12u);
+        ck_ret(c, -T_ENOPROTOOPT, "T94 B: PEERCRED -> -ENOPROTOOPT");
+        t94_get(c, s, T94_SOL_SOCKET, T94_SO_PEERGROUPS, 4u);
+        ck_ret(c, -T_ENOPROTOOPT, "T94 B: PEERGROUPS -> -ENOPROTOOPT");
+        t94_get(c, s, T94_SOL_SOCKET, T94_SO_PEERPIDFD, 4u);
+        ck_ret(c, -T_ENOPROTOOPT, "T94 B: PEERPIDFD -> -ENOPROTOOPT");
+
+        /* 判据4：ACCEPTCONN 随 listen 变化，bind/listen 不改选项 */
+        t94_setint(c, s, T94_SO_REUSEADDR, 1);
+        ck_ret(c, 0, "T94 B: 生命周期 set REUSEADDR=1 -> 0");
+        t94_setint(c, s, T94_SO_SNDBUF, 4096);
+        ck_ret(c, 0, "T94 B: 生命周期 set SNDBUF=4096 -> 0");
+        t94_setint(c, s, T94_SO_RCVLOWAT, 5);
+        ck_ret(c, 0, "T94 B: 生命周期 set RCVLOWAT=5 -> 0");
+        t94_chk_int(c, s, T94_SO_ACCEPTCONN, 0, "T94 B: 未绑定 ACCEPTCONN=0");
+
+        (void)t84_sa_path(T94_SA, "/t94b");
+        (void)t84_bind(c, s, u_ptr(T94_SA), 8UL, "T94 B: bind /t94b -> 0");
+        ck_ret(c, 0, "T94 B: bind /t94b 返回 0");
+        t94_chk_int(c, s, T94_SO_ACCEPTCONN, 0, "T94 B: bind 后 ACCEPTCONN=0");
+        t94_chk_int(c, s, T94_SO_REUSEADDR, 1, "T94 B: bind 后 REUSEADDR=1");
+        t94_chk_int(c, s, T94_SO_SNDBUF, 8192, "T94 B: bind 后 SNDBUF=8192");
+        t94_chk_int(c, s, T94_SO_RCVLOWAT, 5, "T94 B: bind 后 RCVLOWAT=5");
+        t94_chk_int(c, s, T94_SO_TYPE, (int32)T_SOCK_STREAM,
+                    "T94 B: bind 后 TYPE=STREAM");
+        t94_chk_int(c, s, T94_SO_DOMAIN, (int32)T94_AF_UNIX,
+                    "T94 B: bind 后 DOMAIN=AF_UNIX");
+
+        (void)t84_listen(c, s, 4UL, "T94 B: listen -> 0");
+        ck_ret(c, 0, "T94 B: listen 返回 0");
+        t94_chk_int(c, s, T94_SO_ACCEPTCONN, 1, "T94 B: listen 后 ACCEPTCONN=1");
+        t94_chk_int(c, s, T94_SO_TYPE, (int32)T_SOCK_STREAM,
+                    "T94 B: listen 后 TYPE=STREAM");
+        t94_chk_int(c, s, T94_SO_DOMAIN, (int32)T94_AF_UNIX,
+                    "T94 B: listen 后 DOMAIN=AF_UNIX");
+        t94_chk_int(c, s, T94_SO_REUSEADDR, 1, "T94 B: listen 后 REUSEADDR=1");
+        t94_chk_int(c, s, T94_SO_SNDBUF, 8192, "T94 B: listen 后 SNDBUF=8192");
+        t94_chk_int(c, s, T94_SO_RCVLOWAT, 5, "T94 B: listen 后 RCVLOWAT=5");
+    }
+
+    /* ---------------- C：connect 迁移与 accept 不继承 -------------------- */
+    {
+        int32 srv;
+        int32 cli;
+        int32 acc;
+
+        t84_reset(c);
+        srv = t84_sock(c, T_SOCK_STREAM, 0UL, "T94 C: srv socket -> fd3");
+        ck(srv == 3, "T94 C: srv 是 fd3");
+        t94_setint(c, srv, T94_SO_REUSEADDR, 1);
+        ck_ret(c, 0, "T94 C: srv set REUSEADDR=1 -> 0");
+        t94_setint(c, srv, T94_SO_SNDBUF, 1000);
+        ck_ret(c, 0, "T94 C: srv set SNDBUF=1000 -> 0");
+        t94_chk_int(c, srv, T94_SO_SNDBUF, 4608, "T94 C: srv SNDBUF 1000->4608");
+        t94_setint(c, srv, T94_SO_RCVLOWAT, 7);
+        ck_ret(c, 0, "T94 C: srv set RCVLOWAT=7 -> 0");
+        (void)t84_sa_path(T94_SA, "/t94c");
+        (void)t84_bind(c, srv, u_ptr(T94_SA), 8UL, "T94 C: srv bind /t94c -> 0");
+        ck_ret(c, 0, "T94 C: srv bind 返回 0");
+        (void)t84_listen(c, srv, 4UL, "T94 C: srv listen -> 0");
+        ck_ret(c, 0, "T94 C: srv listen 返回 0");
+
+        cli = t84_sock(c, T_SOCK_STREAM, 0UL, "T94 C: cli socket -> fd4");
+        ck(cli == 4, "T94 C: cli 是 fd4");
+        t94_setint(c, cli, T94_SO_REUSEADDR, 1);
+        ck_ret(c, 0, "T94 C: cli set REUSEADDR=1 -> 0");
+        t94_setint(c, cli, T94_SO_SNDBUF, 4096);
+        ck_ret(c, 0, "T94 C: cli set SNDBUF=4096 -> 0");
+        t94_chk_int(c, cli, T94_SO_SNDBUF, 8192, "T94 C: cli 连接前 SNDBUF=8192");
+        t94_setint(c, cli, T94_SO_RCVLOWAT, 5);
+        ck_ret(c, 0, "T94 C: cli set RCVLOWAT=5 -> 0");
+        t93_set_tv(c, cli, T94_SO_RCVTIMEO, 0, 200000,
+                   (unsigned long)T93_TV_SZ);
+        ck_ret(c, 0, "T94 C: cli set RCVTIMEO={0,200000} -> 0");
+
+        (void)t84_sa_path(T94_SA, "/t94c");
+        (void)t84_connect(c, cli, u_ptr(T94_SA), 8UL,
+                          "T94 C: cli connect /t94c -> 0");
+        ck_ret(c, 0, "T94 C: cli connect 返回 0");
+
+        t94_chk_int(c, cli, T94_SO_REUSEADDR, 1, "T94 C: connect 后 REUSEADDR=1");
+        t94_chk_int(c, cli, T94_SO_SNDBUF, 8192, "T94 C: connect 后 SNDBUF=8192");
+        t94_chk_int(c, cli, T94_SO_RCVLOWAT, 5, "T94 C: connect 后 RCVLOWAT=5");
+        t93_get_tv(c, cli, T94_SO_RCVTIMEO, T93_TV_SZ);
+        ck_ret(c, 0, "T94 C: connect 后 get RCVTIMEO -> 0");
+        ck((t93_tv_sec(T93_VAL_OFF) == 0) && (t93_tv_usec(T93_VAL_OFF) == 200000),
+           "T94 C: connect 后 RCVTIMEO={0,200000}");
+        t94_chk_int(c, cli, T94_SO_TYPE, (int32)T_SOCK_STREAM,
+                    "T94 C: connect 后 TYPE=STREAM");
+        t94_chk_int(c, cli, T94_SO_DOMAIN, (int32)T94_AF_UNIX,
+                    "T94 C: connect 后 DOMAIN=AF_UNIX");
+        t94_chk_int(c, cli, T94_SO_ACCEPTCONN, 0,
+                    "T94 C: connect 后 ACCEPTCONN=0");
+
+        /* STREAM 客户端写容量 = SO_SNDBUF(8192)/2 = 4096，区别于默认 8192 */
+        t93_fl(c, cli, T_O_NONBLOCK, "T94 C: cli 设 O_NONBLOCK -> 0");
+        t93_fill(T93_SBUF_OFF, 4096u);
+        (void)call(c, T_NR_WRITE, (unsigned long)cli, u_ptr(T93_SBUF_OFF),
+                   4096UL, 0UL);
+        ck_ret(c, 4096, "T94 C: 写满 4096 -> 4096");
+        (void)call(c, T_NR_WRITE, (unsigned long)cli, u_ptr(T93_SBUF_OFF),
+                   1UL, 0UL);
+        ck_ret(c, -T_EAGAIN, "T94 C: 第 4097 字节 -> -EAGAIN");
+
+        acc = t84_accept(c, srv, "T94 C: accept -> fd");
+        ck(acc == 5, "T94 C: accept 是 fd5");
+        t94_chk_int(c, acc, T94_SO_SNDBUF, 212992,
+                    "T94 C: accept SNDBUF=212992");
+        t94_chk_int(c, acc, T94_SO_RCVBUF, 212992,
+                    "T94 C: accept RCVBUF=212992");
+        t94_chk_int(c, acc, T94_SO_RCVLOWAT, 1, "T94 C: accept RCVLOWAT=1");
+        t94_chk_int(c, acc, T94_SO_REUSEADDR, 0, "T94 C: accept REUSEADDR=0");
+        t94_chk_int(c, acc, T94_SO_ACCEPTCONN, 0, "T94 C: accept ACCEPTCONN=0");
+        t94_chk_int(c, acc, T94_SO_TYPE, (int32)T_SOCK_STREAM,
+                    "T94 C: accept TYPE=STREAM");
+        t94_chk_int(c, srv, T94_SO_SNDBUF, 4608, "T94 C: srv 仍 SNDBUF=4608");
+        t94_chk_int(c, srv, T94_SO_RCVLOWAT, 7, "T94 C: srv 仍 RCVLOWAT=7");
+        t94_chk_int(c, srv, T94_SO_REUSEADDR, 1, "T94 C: srv 仍 REUSEADDR=1");
+    }
+#endif /* ARKRTOS_USE_LINUX_SOCKET == 1 */
+
+    /* ---------------- D1：dup 共享 OFD（socketpair，全档） --------------- */
+    {
+        int32 d;
+
+        t93_scene(c);
+        t93_mkpair(c, fds, (unsigned long)T_SOCK_STREAM,
+                   "T94 D1: socketpair(STREAM) -> 0");
+        t94_setint(c, fds[0], T94_SO_REUSEADDR, 1);
+        ck_ret(c, 0, "T94 D1: set REUSEADDR=1 -> 0");
+        t94_setint(c, fds[0], T94_SO_SNDBUF, 4096);
+        ck_ret(c, 0, "T94 D1: set SNDBUF=4096 -> 0");
+        t94_chk_int(c, fds[0], T94_SO_SNDBUF, 8192, "T94 D1: SNDBUF=8192");
+        t94_setint(c, fds[0], T94_SO_RCVLOWAT, 5);
+        ck_ret(c, 0, "T94 D1: set RCVLOWAT=5 -> 0");
+
+        (void)call(c, T_NR_DUP, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+        ck((c->ret_written != 0) && ((int32)c->ret >= 3) &&
+           ((int32)c->ret != fds[0]) && ((int32)c->ret != fds[1]),
+           "T94 D1: dup 回新 fd");
+        d = (int32)c->ret;
+        t94_setint(c, d, T94_SO_REUSEADDR, 0);
+        ck_ret(c, 0, "T94 D1: 经 dup fd set REUSEADDR=0 -> 0");
+        t94_setint(c, d, T94_SO_RCVLOWAT, 9);
+        ck_ret(c, 0, "T94 D1: 经 dup fd set RCVLOWAT=9 -> 0");
+        t94_setint(c, d, T94_SO_SNDBUF, 100);
+        ck_ret(c, 0, "T94 D1: 经 dup fd set SNDBUF=100 -> 0");
+        t94_chk_int(c, d, T94_SO_SNDBUF, 4608, "T94 D1: dup fd SNDBUF=4608");
+        t94_chk_int(c, fds[0], T94_SO_REUSEADDR, 0, "T94 D1: 原 fd REUSEADDR=0");
+        t94_chk_int(c, fds[0], T94_SO_RCVLOWAT, 9, "T94 D1: 原 fd RCVLOWAT=9");
+        t94_chk_int(c, fds[0], T94_SO_SNDBUF, 4608, "T94 D1: 原 fd SNDBUF=4608");
+        (void)call(c, T_NR_CLOSE, (unsigned long)d, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T94 D1: close dup fd -> 0");
+        t94_chk_int(c, fds[0], T94_SO_REUSEADDR, 0,
+                    "T94 D1: close 后原 fd REUSEADDR=0");
+        t94_chk_int(c, fds[0], T94_SO_RCVLOWAT, 9,
+                    "T94 D1: close 后原 fd RCVLOWAT=9");
+        t94_chk_int(c, fds[0], T94_SO_SNDBUF, 4608,
+                    "T94 D1: close 后原 fd SNDBUF=4608");
+    }
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    /* ---------------- D2：dup 共享 OFD（未连接命名 AF_UNIX） ------------- */
+    {
+        int32 s;
+        int32 d;
+
+        t84_reset(c);
+        s = t84_sock(c, T_SOCK_STREAM, 0UL, "T94 D2: socket(STREAM) -> fd3");
+        t94_setint(c, s, T94_SO_REUSEADDR, 1);
+        ck_ret(c, 0, "T94 D2: set REUSEADDR=1 -> 0");
+        t94_setint(c, s, T94_SO_SNDBUF, 4096);
+        ck_ret(c, 0, "T94 D2: set SNDBUF=4096 -> 0");
+        t94_setint(c, s, T94_SO_RCVLOWAT, 5);
+        ck_ret(c, 0, "T94 D2: set RCVLOWAT=5 -> 0");
+        (void)call(c, T_NR_DUP, (unsigned long)s, 0UL, 0UL, 0UL);
+        ck((c->ret_written != 0) && ((int32)c->ret == 4),
+           "T94 D2: dup 回 fd4");
+        d = (int32)c->ret;
+        t94_setint(c, d, T94_SO_REUSEADDR, 0);
+        ck_ret(c, 0, "T94 D2: 经 dup fd set REUSEADDR=0 -> 0");
+        t94_setint(c, d, T94_SO_RCVLOWAT, 9);
+        ck_ret(c, 0, "T94 D2: 经 dup fd set RCVLOWAT=9 -> 0");
+        t94_setint(c, d, T94_SO_SNDBUF, 100);
+        ck_ret(c, 0, "T94 D2: 经 dup fd set SNDBUF=100 -> 0");
+        t94_chk_int(c, d, T94_SO_SNDBUF, 4608, "T94 D2: dup fd SNDBUF=4608");
+        t94_chk_int(c, s, T94_SO_REUSEADDR, 0, "T94 D2: 原 fd REUSEADDR=0");
+        t94_chk_int(c, s, T94_SO_RCVLOWAT, 9, "T94 D2: 原 fd RCVLOWAT=9");
+        t94_chk_int(c, s, T94_SO_SNDBUF, 4608, "T94 D2: 原 fd SNDBUF=4608");
+        (void)call(c, T_NR_CLOSE, (unsigned long)d, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T94 D2: close dup fd -> 0");
+        t94_chk_int(c, s, T94_SO_REUSEADDR, 0,
+                    "T94 D2: close 后原 fd REUSEADDR=0");
+        t94_chk_int(c, s, T94_SO_RCVLOWAT, 9,
+                    "T94 D2: close 后原 fd RCVLOWAT=9");
+        t94_chk_int(c, s, T94_SO_SNDBUF, 4608,
+                    "T94 D2: close 后原 fd SNDBUF=4608");
+    }
+#endif /* ARKRTOS_USE_LINUX_SOCKET == 1 */
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    /* ---------------- D3：fork 跨进程共享 OFD（FORK 档，socketpair） ----- */
+    {
+        t86_fork_reset(c);
+        t93_mkpair(c, fds, (unsigned long)T_SOCK_STREAM,
+                   "T94 D3: socketpair(STREAM) -> 0");
+        t94_setint(c, fds[0], T94_SO_REUSEADDR, 1);
+        ck_ret(c, 0, "T94 D3: 父 set REUSEADDR=1 -> 0");
+        t94_setint(c, fds[0], T94_SO_RCVLOWAT, 5);
+        ck_ret(c, 0, "T94 D3: 父 set RCVLOWAT=5 -> 0");
+        t86_clone(c, "T94 D3: clone -> 2");
+
+        arkrtos_current_task_id = 2;
+        t94_chk_int(c, fds[0], T94_SO_REUSEADDR, 1,
+                    "T94 D3: 子读回 REUSEADDR=1");
+        t94_chk_int(c, fds[0], T94_SO_RCVLOWAT, 5,
+                    "T94 D3: 子读回 RCVLOWAT=5");
+        t94_setint(c, fds[0], T94_SO_REUSEADDR, 0);
+        ck_ret(c, 0, "T94 D3: 子 set REUSEADDR=0 -> 0");
+        t94_setint(c, fds[0], T94_SO_SNDBUF, 100);
+        ck_ret(c, 0, "T94 D3: 子 set SNDBUF=100 -> 0");
+        t94_setint(c, fds[0], T94_SO_RCVLOWAT, 9);
+        ck_ret(c, 0, "T94 D3: 子 set RCVLOWAT=9 -> 0");
+        t94_chk_int(c, fds[0], T94_SO_SNDBUF, 4608, "T94 D3: 子 SNDBUF=4608");
+
+        arkrtos_current_task_id = 7;
+        t94_chk_int(c, fds[0], T94_SO_REUSEADDR, 0,
+                    "T94 D3: 父见 REUSEADDR=0");
+        t94_chk_int(c, fds[0], T94_SO_RCVLOWAT, 9, "T94 D3: 父见 RCVLOWAT=9");
+        t94_chk_int(c, fds[0], T94_SO_SNDBUF, 4608, "T94 D3: 父见 SNDBUF=4608");
+        t94_setint(c, fds[0], T94_SO_RCVLOWAT, 3);
+        ck_ret(c, 0, "T94 D3: 父 set RCVLOWAT=3 -> 0");
+
+        arkrtos_current_task_id = 2;
+        t94_chk_int(c, fds[0], T94_SO_RCVLOWAT, 3, "T94 D3: 子见 RCVLOWAT=3");
+        arkrtos_current_task_id = 7;
+    }
+#endif /* ARKRTOS_USE_LINUX_FORK == 1 */
+
+    /* ---------------- E：setsid 组长 -EPERM（全档） ---------------------- */
+    {
+        t93_scene(c);
+        arkrtos_task_table[1].status = ARKRTOS_TASK_READY; /* pid 2 活着 */
+
+        (void)call(c, T_NR_SETSID, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, -T_EPERM, "T94 E: 组长 setsid -> -EPERM");
+        (void)call(c, T_NR_GETPGID, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 7, "T94 E: 拒后 getpgid=7");
+
+        (void)call(c, T_NR_SETPGID, 0UL, 2UL, 0UL, 0UL);
+        ck_ret(c, 0, "T94 E: setpgid(0,2) -> 0");
+        (void)call(c, T_NR_GETPGID, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 2, "T94 E: 非组长 getpgid=2");
+
+        (void)call(c, T_NR_SETSID, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 7, "T94 E: 非组长 setsid -> 7");
+        (void)call(c, T_NR_GETPGID, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 7, "T94 E: setsid 后 getpgid=7");
+        (void)call(c, T_NR_GETSID, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 7, "T94 E: setsid 后 getsid=7");
+
+        (void)call(c, T_NR_SETPGID, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T94 E: setpgid(0,0) 成组长 -> 0");
+        (void)call(c, T_NR_GETPGID, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 7, "T94 E: 组长 getpgid=7");
+        (void)call(c, T_NR_SETSID, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, -T_EPERM, "T94 E: 组长再 setsid -> -EPERM");
+        (void)call(c, T_NR_GETPGID, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 7, "T94 E: -EPERM 后 getpgid 仍 7");
+        (void)call(c, T_NR_GETSID, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 7, "T94 E: -EPERM 后 getsid 仍 7");
+    }
+
+    /* 收尾：把本组改过的夹具全局恢复原值，别漏到后面的用例 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    g_exit_calls = 0;
+    g_exit_code = -1;
+    g_exit_bysig = 0;
+    g_stat_mode = saved_stat_mode;
+    g_stat_size = saved_stat_size;
+    g_stat_rc = saved_stat_rc;
+    g_ms = saved_ms;
+    g_ms_step = saved_ms_step;
+    g_frame_bytes = saved_frame_bytes;
+    g_ring_len = saved_ring_len;
+    g_vfs_rc = saved_vfs_rc;
+    g_wake_calls = saved_wake_calls;
+    g_wake_last = saved_wake_last;
+    g_block_ms = saved_block_ms;
+    for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        arkrtos_task_table[i].status = saved_status[i];
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+        arkrtos_task_table[i].generation = saved_gen[i];
+#endif
+    }
+}
+
+
 /* T86-END */
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
@@ -75991,6 +76634,7 @@ int main(void)
     t_t91(&c);
     t_t92(&c);
     t_t93(&c);
+    t_t94(&c);
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     t87_sock_node(&c);
 #endif

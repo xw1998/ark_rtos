@@ -73,3 +73,9 @@
 - 统一覆盖率重跑（T85 批）后 T84 新增代码剩余未覆盖 **16 行**，逐行证据见 [Linux二进制100%兼容-T85-process_vm_readv-writev跨进程-选型与判据](Linux二进制100%兼容-T85-process_vm_readv-writev跨进程-选型与判据.md) §4.3：`lx_unx_sa_in` 自动命名循环花括号记账行（6776）、`lx_unx_dgram_send` sp 无效防御（6903–6904）与目标读管道防御（6928–6929）、`lx_unx_fd_op` switch default（7044–7045/7047）、`lx_sp_read_f` 读管道守卫（7104–7105）、`lx_unx_socket_create`/`lx_unx_accept` 的 `lx_fd_bind_ofd` 失败 `-ENFILE`（12022/12214）、`lx_unx_bind`/`lx_unx_listen`/`lx_unx_connect` 末尾 `-ENOTSOCK`（12136/12167/12356）。
 - 订正：`lx_unx_unbind_path` 的 `len==0 || len>107` 与 `lx_sa_out_payload` 的 `lenp` 回写失败分支经统一重跑已由既有用例/新用例覆盖（不在未覆盖清单），此前候选撤销。
 - 测试可达分支已在 T85 统一批次补齐（`t84_m_extra`），覆盖率与门禁读数见 T85 判据 §4.2。
+## 5. 后续订正（T94）
+
+T94（2026-12-20，判据文档 `Linux二进制100%兼容-T94-§3.2剩余语义欠账收口VII-选型与判据.md`）对本文的订正，不改上方冻结判据数值：
+
+- §1.2 第 11 条：未绑定/未连接/监听命名 `AF_UNIX` fd（`lx_unx_fd_op`）自 T94 起补齐完整 `SOL_SOCKET` 选项面（默认 `SNDBUF`/`RCVBUF`=212992、`RCVLOWAT`/`SNDLOWAT`=1、`LINGER`/`TIMEO`，读写归一与判序，选项存 OFD 使 dup/SCM 共享并随 `connect` 迁移、`SO_ACCEPTCONN` 随 `listen` 变 1），不再只认 `SO_PASSCRED` 与 `SO_TYPE`/`SO_DOMAIN`/`SO_ERROR`；未连接 fd 的 `SO_PEER*` 仍 `-ENOPROTOOPT`。
+- 非法 `level`（`level != SOL_SOCKET`）自 T94 起在命名 `AF_UNIX` fd 上按 WSL2 6.18 实测返回 `-EOPNOTSUPP(95)`（原为 `-ENOPROTOOPT`）；`t84_i_opts` 4 处旧断言已同步订正。

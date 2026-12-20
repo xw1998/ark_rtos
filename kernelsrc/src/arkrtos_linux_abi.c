@@ -1744,6 +1744,52 @@ typedef struct
     char   path[LX_PATH_MAX];
 } lx_fd_t;
 
+/* T94：socket 端点的 SOL_SOCKET 常用选项集合（T92/T93 从 lx_sp_t 抽出）。
+ * 未连接命名 AF_UNIX fd 存在 OFD 上（lx_ofd_t.uopt，dup/fork 共享）；
+ * socketpair 每端点各一份（lx_sp_t.opt[2]）。布尔项归一为 0/1；
+ * sndbuf/rcvbuf 单位为字节，默认沿用 Linux 的 212992。 */
+typedef struct
+{
+    int32  reuseaddr;
+    int32  dontroute;
+    int32  broadcast;
+    int32  keepalive;
+    int32  oobinline;
+    int32  priority;
+    int32  linger_onoff;
+    int32  linger_sec;
+    uint32 sndbuf;
+    uint32 rcvbuf;
+    int32  rcvlowat;
+    uint32 rcvtimeo_sec;
+    uint32 rcvtimeo_ms;
+    uint32 sndtimeo_sec;
+    uint32 sndtimeo_ms;
+    int32  passcred;
+    int32  passpidfd;
+} lx_sockopt_t;
+
+static void lx_sockopt_init(lx_sockopt_t *o)
+{
+    o->reuseaddr     = 0;
+    o->dontroute     = 0;
+    o->broadcast     = 0;
+    o->keepalive     = 0;
+    o->oobinline     = 0;
+    o->priority      = 0;
+    o->linger_onoff  = 0;
+    o->linger_sec    = 0;
+    o->sndbuf        = 212992u;
+    o->rcvbuf        = 212992u;
+    o->rcvlowat      = 1;
+    o->rcvtimeo_sec  = 0u;
+    o->rcvtimeo_ms   = 0u;
+    o->sndtimeo_sec  = 0u;
+    o->sndtimeo_ms   = 0u;
+    o->passcred      = 0;
+    o->passpidfd     = 0;
+}
+
 /* T38：打开文件描述条目。off/fl/owner 是 Linux struct file 里本层可见的
  * 那几项：dup / fork 继承 / pidfd_getfd / SCM 快照共享同一份。refs 归零才
  * 回收（close 最后一个引用的 fd 才真关）。id 是单调递增的 ofd 号，fd 槽里
@@ -1771,6 +1817,9 @@ typedef struct
      * 被截断；独立后 SEEK_SET/CUR/END 都按 64 位记录，getdents64 按它跳过
      * 已发条目。 */
     unsigned long long dir_off;
+    /* T94：未连接命名 AF_UNIX socket 的 SOL_SOCKET 选项（存在 OFD 上，
+     * dup/fork/SCM 快照共享同一份；connect 时迁到 socketpair 端点后不再读）。 */
+    lx_sockopt_t uopt;
 } lx_ofd_t;
 
 static lx_ofd_t s_ofd[LX_OFD_MAX];
@@ -1818,6 +1867,7 @@ static int32 lx_ofd_alloc(uint16 fl, uint32 off, int32 owner)
             s_ofd[i].sigio_signo = 0u;
             s_ofd[i].rw_hint     = 0u;
             s_ofd[i].dir_off     = 0ull;
+            lx_sockopt_init(&s_ofd[i].uopt);
             return (int32)i;
         }
     }
@@ -1860,6 +1910,7 @@ static void lx_ofd_unref_by_idx(uint8 ofdi)
         s_ofd[ofdi].sigio_signo = 0u;
         s_ofd[ofdi].rw_hint     = 0u;
         s_ofd[ofdi].dir_off     = 0ull;
+        lx_sockopt_init(&s_ofd[ofdi].uopt);
         if(dead_id != 0u)
         {
             lx_rslk_release_ofd(dead_id);
@@ -1989,26 +2040,9 @@ typedef struct
     uint8 stype;    /* LX_SOCK_STREAM / SOCK_DGRAM / SOCK_SEQPACKET */
     uint8 shut_rd;  /* bit0=端点A、bit1=端点B：该端点已 shutdown(SHUT_RD) */
     uint8 shut_wr;  /* bit0=端点A、bit1=端点B：该端点已 shutdown(SHUT_WR) */
-    uint8 passcred; /* T34：bit0=端点A、bit1=端点B：该端点置了 SO_PASSCRED */
-    uint8 passpidfd; /* T90：bit0=端点A、bit1=端点B：该端点置了 SO_PASSPIDFD */
-    /* T92：每端点常用 SOL_SOCKET 选项（下标 0=端点A、1=端点B）。布尔项归一
-     * 为 0/1；sndbuf/rcvbuf 单位为字节并沿用 Linux 默认 212992。 */
-    int32  opt_reuseaddr[2];
-    int32  opt_dontroute[2];
-    int32  opt_broadcast[2];
-    int32  opt_keepalive[2];
-    int32  opt_oobinline[2];
-    int32  opt_priority[2];
-    int32  linger_onoff[2];
-    int32  linger_sec[2];
-    uint32 sndbuf[2];
-    uint32 rcvbuf[2];
-    /* T93：每端点低水位与收发超时（sec/ms 分开存，读回 usec = ms*1000）。 */
-    int32  rcvlowat[2];
-    uint32 rcvtimeo_sec[2];
-    uint32 rcvtimeo_ms[2];
-    uint32 sndtimeo_sec[2];
-    uint32 sndtimeo_ms[2];
+    /* T94：每端点 SOL_SOCKET 选项（下标 0=端点A、1=端点B；T92 常用选项、
+     * T93 低水位与收发超时、T34/T90 凭证开关统一收进 lx_sockopt_t）。 */
+    lx_sockopt_t opt[2];
     int32 peer_pid; /* T34：socketpair 创建时的任务号（SO_PEERCRED 快照） */
     /* T84：命名 AF_UNIX 扩展。is_unix=1 表示这条对象挂在命名地址池上或由
      * 命名 socket 创建；unx_idx 指向它占用的 s_unx 槽（未绑定为 LX_UNX_NONE）。
@@ -7010,25 +7044,9 @@ static void lx_sp_clear(uint32 sp)
     s_sp[sp].stype = 0u;
     s_sp[sp].shut_rd = 0u;
     s_sp[sp].shut_wr = 0u;
-    s_sp[sp].passcred = 0u;
-    s_sp[sp].passpidfd = 0u;
     for(e = 0u; e < 2u; e++)
     {
-        s_sp[sp].opt_reuseaddr[e] = 0;
-        s_sp[sp].opt_dontroute[e] = 0;
-        s_sp[sp].opt_broadcast[e] = 0;
-        s_sp[sp].opt_keepalive[e] = 0;
-        s_sp[sp].opt_oobinline[e] = 0;
-        s_sp[sp].opt_priority[e]  = 0;
-        s_sp[sp].linger_onoff[e]  = 0;
-        s_sp[sp].linger_sec[e]    = 0;
-        s_sp[sp].sndbuf[e]        = 212992u;
-        s_sp[sp].rcvbuf[e]        = 212992u;
-        s_sp[sp].rcvlowat[e]      = 1;
-        s_sp[sp].rcvtimeo_sec[e]  = 0u;
-        s_sp[sp].rcvtimeo_ms[e]   = 0u;
-        s_sp[sp].sndtimeo_sec[e]  = 0u;
-        s_sp[sp].sndtimeo_ms[e]   = 0u;
+        lx_sockopt_init(&s_sp[sp].opt[e]);
         /* 下面 loc/peer 清零循环沿用同一个 e */
     }
     s_sp[sp].peer_pid = 0;
@@ -7094,8 +7112,8 @@ static int32 lx_sp_new(uint8 stype)
     s_sp[sp].stype = stype;
     if(stype == (uint8)LX_SOCK_STREAM)
     {
-        s_pipe[ab].cap = lx_sp_cap_of(s_sp[sp].sndbuf[0]);
-        s_pipe[ba].cap = lx_sp_cap_of(s_sp[sp].sndbuf[1]);
+        s_pipe[ab].cap = lx_sp_cap_of(s_sp[sp].opt[0].sndbuf);
+        s_pipe[ba].cap = lx_sp_cap_of(s_sp[sp].opt[1].sndbuf);
     }
     s_sp[sp].peer_pid = (int32)arkrtos_current_task_id;
     return sp;
@@ -7305,8 +7323,6 @@ static int32 lx_sp_scm_record(uint8 sp, uint8 ep, uint32 nbytes,
                               uint8 has_explicit, int32 cpid)
 {
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
-    uint8 epbit = lx_sp_epbit(ep);
-    uint8 peerbit = lx_sp_epbit((uint8)(ep ^ 1u));
     int32 wpi = lx_sp_wch(sp, ep);
     uint8 has_cred = 0u;
     int32 ccpid = 0;
@@ -7322,8 +7338,8 @@ static int32 lx_sp_scm_record(uint8 sp, uint8 ep, uint32 nbytes,
         ccpid = (cpid == 0) ? (int32)arkrtos_current_task_id : cpid;
     }
     else if((wpi >= 0) && (wpi < (int32)LX_PIPE_MAX) &&
-            (((s_sp[sp].passcred & epbit) != 0u) ||
-             ((s_sp[sp].passcred & peerbit) != 0u) ||
+            ((s_sp[sp].opt[ep].passcred != 0) ||
+             (s_sp[sp].opt[ep ^ 1u].passcred != 0) ||
              (s_pipe[wpi].readers == 0u)) && (nbytes > 0u))
     {
         has_cred = 1u;
@@ -7700,9 +7716,300 @@ static int32 lx_unx_dgram_send(void *p_ctx, int32 me, uint8 sp, uint8 ep,
     return (int32)want;
 }
 
+/* T94：标量 int32 输出（getsockopt 的 len 截断与 lenp 写回口径与 T92 一致：
+ * lenp 必填、len<0 -EINVAL、n=min(len,4)、n>0 才写 val、写回 n）。 */
+static int32 lx_sockopt_put_int(int32 v, unsigned long val, unsigned long lenp)
+{
+    int32 len = 0;
+    uint32 n;
+    int32 nl;
+
+    if(lenp == 0ul) { return -LX_EFAULT; }
+    if(arkrtos_copy_from_user(&len, (const void *)lenp, 4u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    if(len < 0) { return -LX_EINVAL; }
+    n = ((uint32)len > 4u) ? 4u : (uint32)len;
+    if(n > 0u)
+    {
+        if((val == 0ul) ||
+           (arkrtos_copy_to_user((void *)val, &v, n) != 0))
+        {
+            return -LX_EFAULT;
+        }
+    }
+    nl = (int32)n;
+    if(arkrtos_copy_to_user((void *)lenp, &nl, 4u) != 0)
+    {
+        return -LX_EFAULT;
+    }
+    return 0;
+}
+
+/* T94：SOL_SOCKET 选项 setsockopt 公共实现（socketpair 端点与未连接命名
+ * AF_UNIX fd 共用；判序与 T92/T93 一致）。只处理本地可兑现的选项；
+ * SO_TYPE/SO_ERROR/SO_ACCEPTCONN/SO_PROTOCOL/SO_SNDLOWAT 与未知项 -ENOPROTOOPT。 */
+static int32 lx_sockopt_set(lx_sockopt_t *o, uint32 opt,
+                            unsigned long optval, unsigned long optlen)
+{
+    int32 v = 0;
+
+    if(opt == (uint32)LX_SO_LINGER)
+    {
+        int32 lg[2];
+
+        if(optlen < 8ul) { return -LX_EINVAL; }
+        if((optval == 0ul) ||
+           (arkrtos_copy_from_user(lg, (const void *)optval, 8u) != 0))
+        {
+            return -LX_EFAULT;
+        }
+        o->linger_onoff = lg[0];
+        o->linger_sec   = lg[1];
+        return 0;
+    }
+    if((opt == (uint32)LX_SO_RCVTIMEO) || (opt == (uint32)LX_SO_SNDTIMEO))
+    {
+        int32  tv[4];
+        uint32 sz = (LX_ABI_ILP32 == 1) ? 8u : 16u;
+        long long sec;
+        long long usec;
+        uint32 ms;
+        uint32 s32;
+        uint32 m32 = 0u;
+
+        if(optlen < (unsigned long)sz) { return -LX_EINVAL; }
+        if((optval == 0ul) ||
+           (arkrtos_copy_from_user(tv, (const void *)optval, sz) != 0))
+        {
+            return -LX_EFAULT;
+        }
+        if(LX_ABI_ILP32 == 1)
+        {
+            sec  = (long long)tv[0];
+            usec = (long long)tv[1];
+        }
+        else
+        {
+            sec  = ((long long)tv[1] << 32) | (long long)(uint32)tv[0];
+            usec = ((long long)tv[3] << 32) | (long long)(uint32)tv[2];
+        }
+        if((usec < 0LL) || (usec >= 1000000LL)) { return -LX_EDOM; }
+        if(sec < 0LL) { sec = 0LL; usec = 0LL; }
+        ms = (uint32)((usec + 999LL) / 1000LL);
+        s32 = (sec > 0x7FFFFFFFLL) ? 0x7FFFFFFFu : (uint32)sec;
+        if(ms >= 1000u)
+        {
+            if(s32 > (0x7FFFFFFFu - (ms / 1000u))) { s32 = 0x7FFFFFFFu; }
+            else { s32 += ms / 1000u; }
+            ms %= 1000u;
+        }
+        m32 = ms;
+        if(opt == (uint32)LX_SO_RCVTIMEO)
+        {
+            o->rcvtimeo_sec = s32;
+            o->rcvtimeo_ms  = m32;
+        }
+        else
+        {
+            o->sndtimeo_sec = s32;
+            o->sndtimeo_ms  = m32;
+        }
+        return 0;
+    }
+    if((opt != (uint32)LX_SO_PASSCRED) &&
+       (opt != (uint32)LX_SO_PASSPIDFD) &&
+       (opt != (uint32)LX_SO_REUSEADDR) &&
+       (opt != (uint32)LX_SO_DONTROUTE) &&
+       (opt != (uint32)LX_SO_BROADCAST) &&
+       (opt != (uint32)LX_SO_KEEPALIVE) &&
+       (opt != (uint32)LX_SO_OOBINLINE) &&
+       (opt != (uint32)LX_SO_PRIORITY) &&
+       (opt != (uint32)LX_SO_SNDBUF) &&
+       (opt != (uint32)LX_SO_RCVBUF) &&
+       (opt != (uint32)LX_SO_RCVLOWAT))
+    {
+        /* 只读项（TYPE/PROTOCOL/ACCEPTCONN/ERROR/SNDLOWAT）与未知项 */
+        return -LX_ENOPROTOOPT;
+    }
+    if(optlen < 4ul) { return -LX_EINVAL; }
+    if((optval == 0ul) ||
+       (arkrtos_copy_from_user(&v, (const void *)optval, 4u) != 0))
+    {
+        return -LX_EFAULT;
+    }
+    switch(opt)
+    {
+    case (uint32)LX_SO_PASSCRED:
+        o->passcred = (v != 0) ? 1 : 0;
+        return 0;
+    case (uint32)LX_SO_PASSPIDFD:
+        o->passpidfd = (v != 0) ? 1 : 0;
+        return 0;
+    case (uint32)LX_SO_REUSEADDR:
+        o->reuseaddr = (v != 0) ? 1 : 0;
+        return 0;
+    case (uint32)LX_SO_DONTROUTE:
+        o->dontroute = (v != 0) ? 1 : 0;
+        return 0;
+    case (uint32)LX_SO_BROADCAST:
+        o->broadcast = (v != 0) ? 1 : 0;
+        return 0;
+    case (uint32)LX_SO_KEEPALIVE:
+        o->keepalive = (v != 0) ? 1 : 0;
+        return 0;
+    case (uint32)LX_SO_OOBINLINE:
+        o->oobinline = (v != 0) ? 1 : 0;
+        return 0;
+    case (uint32)LX_SO_PRIORITY:
+        if((v < 0) || (v > 6)) { return -LX_EPERM; }
+        o->priority = v;
+        return 0;
+    case (uint32)LX_SO_SNDBUF:
+    case (uint32)LX_SO_RCVBUF:
+        {
+            uint32 x = (uint32)v;
+            uint32 floor = (opt == (uint32)LX_SO_SNDBUF) ? 4608u : 2304u;
+
+            if(x > 8388608u) { x = 8388608u; }
+            x *= 2u;
+            if(x > 8388608u) { x = 8388608u; }
+            if(x < floor) { x = floor; }
+            if(opt == (uint32)LX_SO_SNDBUF) { o->sndbuf = x; }
+            else { o->rcvbuf = x; }
+        }
+        return 0;
+    case (uint32)LX_SO_RCVLOWAT:
+        {
+            uint32 x = (uint32)v;
+
+            if(x > 0x7FFFFFFFu) { x = 0x7FFFFFFFu; }
+            if(x == 0u) { x = 1u; }
+            o->rcvlowat = (int32)x;
+        }
+        return 0;
+    default:
+        return -LX_ENOPROTOOPT;
+    }
+}
+
+/* T94：SOL_SOCKET 选项 getsockopt 公共实现（与 lx_sockopt_set 同一面）。
+ * 结构化项按输入 len 截断并写回 n；标量经 lx_sockopt_put_int。 */
+static int32 lx_sockopt_get(const lx_sockopt_t *o, uint32 opt,
+                            unsigned long val, unsigned long lenp)
+{
+    if(opt == (uint32)LX_SO_LINGER)
+    {
+        int32 len = 0;
+        int32 lg[2];
+        uint32 n;
+        int32 nl;
+
+        if(lenp == 0ul) { return -LX_EFAULT; }
+        if(arkrtos_copy_from_user(&len, (const void *)lenp, 4u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        if(len < 0) { return -LX_EINVAL; }
+        n = ((uint32)len > 8u) ? 8u : (uint32)len;
+        lg[0] = o->linger_onoff;
+        lg[1] = o->linger_sec;
+        if(n > 0u)
+        {
+            if((val == 0ul) ||
+               (arkrtos_copy_to_user((void *)val, lg, n) != 0))
+            {
+                return -LX_EFAULT;
+            }
+        }
+        nl = (int32)n;
+        if(arkrtos_copy_to_user((void *)lenp, &nl, 4u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        return 0;
+    }
+    if((opt == (uint32)LX_SO_RCVTIMEO) || (opt == (uint32)LX_SO_SNDTIMEO))
+    {
+        int32  len = 0;
+        int32  tv[4];
+        uint32 sz = (LX_ABI_ILP32 == 1) ? 8u : 16u;
+        uint32 secv;
+        uint32 usecv;
+        uint32 n;
+        int32  nl;
+
+        if(lenp == 0ul) { return -LX_EFAULT; }
+        if(arkrtos_copy_from_user(&len, (const void *)lenp, 4u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        if(len < 0) { return -LX_EINVAL; }
+        if(opt == (uint32)LX_SO_RCVTIMEO)
+        {
+            secv  = o->rcvtimeo_sec;
+            usecv = o->rcvtimeo_ms * 1000u;
+        }
+        else
+        {
+            secv  = o->sndtimeo_sec;
+            usecv = o->sndtimeo_ms * 1000u;
+        }
+        if(LX_ABI_ILP32 == 1)
+        {
+            tv[0] = (int32)secv;
+            tv[1] = (int32)usecv;
+            tv[2] = 0;
+            tv[3] = 0;
+        }
+        else
+        {
+            tv[0] = (int32)(secv & 0xFFFFFFFFu);
+            tv[1] = (int32)((unsigned long long)secv >> 32);
+            tv[2] = (int32)(usecv & 0xFFFFFFFFu);
+            tv[3] = (int32)((unsigned long long)usecv >> 32);
+        }
+        n = ((uint32)len > sz) ? sz : (uint32)len;
+        if(n > 0u)
+        {
+            if((val == 0ul) ||
+               (arkrtos_copy_to_user((void *)val, tv, n) != 0))
+            {
+                return -LX_EFAULT;
+            }
+        }
+        nl = (int32)n;
+        if(arkrtos_copy_to_user((void *)lenp, &nl, 4u) != 0)
+        {
+            return -LX_EFAULT;
+        }
+        return 0;
+    }
+    {
+        int32 v = 0;
+
+        if(opt == (uint32)LX_SO_PASSCRED) { v = o->passcred; }
+        else if(opt == (uint32)LX_SO_PASSPIDFD) { v = o->passpidfd; }
+        else if(opt == (uint32)LX_SO_REUSEADDR) { v = o->reuseaddr; }
+        else if(opt == (uint32)LX_SO_DONTROUTE) { v = o->dontroute; }
+        else if(opt == (uint32)LX_SO_BROADCAST) { v = o->broadcast; }
+        else if(opt == (uint32)LX_SO_KEEPALIVE) { v = o->keepalive; }
+        else if(opt == (uint32)LX_SO_OOBINLINE) { v = o->oobinline; }
+        else if(opt == (uint32)LX_SO_PRIORITY) { v = o->priority; }
+        else if(opt == (uint32)LX_SO_SNDBUF) { v = (int32)o->sndbuf; }
+        else if(opt == (uint32)LX_SO_RCVBUF) { v = (int32)o->rcvbuf; }
+        else if(opt == (uint32)LX_SO_RCVLOWAT) { v = o->rcvlowat; }
+        else if(opt == (uint32)LX_SO_SNDLOWAT) { v = 1; }
+        else if(opt == (uint32)LX_SO_PROTOCOL) { v = 0; }
+        else { return -LX_ENOPROTOOPT; }
+        return lx_sockopt_put_int(v, val, lenp);
+    }
+}
+
 /* T84：未绑定/未连接的命名 socket（LX_FD_UNIX）上的端点操作：getsockname
- * 回绑定名，其余连接型操作如实 -ENOTCONN；setsockopt/getsockopt 只认
- * SOL_SOCKET 的 SO_TYPE/SO_DOMAIN/SO_ERROR/SO_PASSCRED。 */
+ * 回绑定名，其余连接型操作如实 -ENOTCONN；setsockopt/getsockopt（T94 起）
+ * 走与 socketpair 同一份 SOL_SOCKET 选项面（存 OFD 的 uopt）。 */
 static int32 lx_unx_fd_op(void *p_ctx, int32 idx, uint32 op)
 {
     uint8 u = s_fd[idx].pipe;
@@ -7726,51 +8033,55 @@ static int32 lx_unx_fd_op(void *p_ctx, int32 idx, uint32 op)
     case 3u: /* recvfrom */
     case 6u: /* shutdown */
         return -LX_ENOTCONN;
-    case 4u: /* setsockopt */
+    case 4u: /* setsockopt（T94）：SOL_SOCKET 完整选项面存 OFD */
         {
             uint32 level = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
             uint32 opt   = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
             unsigned long optval = ARKRTOS_SVC_ARG(p_ctx, 3u);
             unsigned long optlen = ARKRTOS_SVC_ARG(p_ctx, 4u);
-            int32 v = 0;
 
-            if((level != (uint32)LX_SOL_SOCKET) || (opt != (uint32)LX_SO_PASSCRED))
-            {
-                return -LX_ENOPROTOOPT;
-            }
-            if(optlen < 4ul) { return -LX_EINVAL; }
-            if((optval == 0ul) ||
-               (arkrtos_copy_from_user(&v, (const void *)optval, 4u) != 0))
-            {
-                return -LX_EFAULT;
-            }
-            return 0;
+            if(level != (uint32)LX_SOL_SOCKET) { return -LX_EOPNOTSUPP; }
+            return lx_sockopt_set(&lx_ofd_f(&s_fd[idx])->uopt, opt, optval, optlen);
         }
-    case 5u: /* getsockopt */
+    case 5u: /* getsockopt（T94）：未连接命名 AF_UNIX fd */
         {
             uint32 level = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
             uint32 opt   = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
             unsigned long val = ARKRTOS_SVC_ARG(p_ctx, 3u);
             unsigned long lenp = ARKRTOS_SVC_ARG(p_ctx, 4u);
-            uint32 v;
-            uint32 four = 4u;
 
-            if(level != (uint32)LX_SOL_SOCKET) { return -LX_ENOPROTOOPT; }
-            if(val == 0ul) { return -LX_EFAULT; }
-            if(opt == (uint32)LX_SO_TYPE) { v = (uint32)s_fd[idx].uxtype; }
-            else if(opt == (uint32)LX_SO_DOMAIN) { v = (uint32)LX_AF_UNIX; }
-            else if(opt == (uint32)LX_SO_ERROR) { v = 0u; }
-            else { return -LX_ENOPROTOOPT; }
-            if(arkrtos_copy_to_user((void *)val, &v, 4u) != 0)
+            if(level != (uint32)LX_SOL_SOCKET) { return -LX_EOPNOTSUPP; }
+            if((opt == (uint32)LX_SO_PEERSEC) ||
+               (opt == (uint32)LX_SO_PEERCRED) ||
+               (opt == (uint32)LX_SO_PEERGROUPS) ||
+               (opt == (uint32)LX_SO_PEERPIDFD))
             {
-                return -LX_EFAULT;
+                return -LX_ENOPROTOOPT;
             }
-            if((lenp != 0ul) &&
-               (arkrtos_copy_to_user((void *)lenp, &four, 4u) != 0))
+            if(opt == (uint32)LX_SO_TYPE)
             {
-                return -LX_EFAULT;
+                return lx_sockopt_put_int((int32)s_fd[idx].uxtype, val, lenp);
             }
-            return 0;
+            if(opt == (uint32)LX_SO_DOMAIN)
+            {
+                return lx_sockopt_put_int((int32)LX_AF_UNIX, val, lenp);
+            }
+            if(opt == (uint32)LX_SO_ERROR)
+            {
+                return lx_sockopt_put_int(0, val, lenp);
+            }
+            if(opt == (uint32)LX_SO_ACCEPTCONN)
+            {
+                int32 ac = 0;
+
+                if((u < LX_UNX_MAX) && (s_unx[u].used != 0u) &&
+                   (s_unx[u].bound != 0u) && (s_unx[u].listening != 0u))
+                {
+                    ac = 1;
+                }
+                return lx_sockopt_put_int(ac, val, lenp);
+            }
+            return lx_sockopt_get(&lx_ofd_f(&s_fd[idx])->uopt, opt, val, lenp);
         }
     default:
         break;
@@ -7868,14 +8179,14 @@ static int32 lx_sp_read_f(void *p_ctx, const lx_fd_t *f,
     {
         uint32 done = 0u;
         uint8  buf[LX_IO_CHUNK];
-        int32  lowat = s_sp[sp].rcvlowat[ep];
+        int32  lowat = s_sp[sp].opt[ep].rcvlowat;
         uint32 target;
         uint32 tmo;
 
         if(lowat < 1) { lowat = 1; }
         target = ((uint32)lowat < want) ? (uint32)lowat : want;
-        tmo = lx_sp_timeout_ms(s_sp[sp].rcvtimeo_sec[ep],
-                               s_sp[sp].rcvtimeo_ms[ep]);
+        tmo = lx_sp_timeout_ms(s_sp[sp].opt[ep].rcvtimeo_sec,
+                               s_sp[sp].opt[ep].rcvtimeo_ms);
         /* T93：低水位门槛（先等够 target 再消费，不预消费）。 */
         if((uint32)s_pipe[rpi].count < target)
         {
@@ -8039,8 +8350,8 @@ static int32 lx_sp_read_f(void *p_ctx, const lx_fd_t *f,
         return -LX_EAGAIN;
     }
     return lx_pipe_sleep_to(p_ctx, me, rpi, 0u, 0u,
-                            lx_sp_timeout_ms(s_sp[sp].rcvtimeo_sec[ep],
-                                             s_sp[sp].rcvtimeo_ms[ep]));
+                            lx_sp_timeout_ms(s_sp[sp].opt[ep].rcvtimeo_sec,
+                                             s_sp[sp].opt[ep].rcvtimeo_ms));
 }
 
 /* T62：按普通下标调用的薄封装（原签名保留，语义不变）。 */
@@ -8160,8 +8471,8 @@ static int32 lx_sp_write_f(void *p_ctx, const lx_fd_t *f,
             }
             {
                 int32 rc = lx_pipe_sleep_to(p_ctx, me, wpi, 1u, done,
-                    lx_sp_timeout_ms(s_sp[sp].sndtimeo_sec[ep],
-                                     s_sp[sp].sndtimeo_ms[ep]));
+                    lx_sp_timeout_ms(s_sp[sp].opt[ep].sndtimeo_sec,
+                                     s_sp[sp].opt[ep].sndtimeo_ms));
 
                 if((rc < 0) && (done > 0u)) { return (int32)done; }
                 return rc;
@@ -8187,8 +8498,8 @@ static int32 lx_sp_write_f(void *p_ctx, const lx_fd_t *f,
             return -LX_EAGAIN;
         }
         return lx_pipe_sleep_to(p_ctx, me, wpi, 1u, 0u,
-                                lx_sp_timeout_ms(s_sp[sp].sndtimeo_sec[ep],
-                                                 s_sp[sp].sndtimeo_ms[ep]));
+                                lx_sp_timeout_ms(s_sp[sp].opt[ep].sndtimeo_sec,
+                                                 s_sp[sp].opt[ep].sndtimeo_ms));
     }
     if(want > 0u)
     {
@@ -8327,7 +8638,6 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
 {
     uint8 sp = s_fd[idx].pipe;
     uint8 ep = s_fd[idx].wr;
-    uint8 epbit = lx_sp_epbit(ep);
     uint8 peerbit = lx_sp_epbit((uint8)(ep ^ 1u));
 
     switch(op)
@@ -8401,184 +8711,40 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
             else { (void)lx_sp_addr_out(addr, lenp); }
             return rc;
         }
-    case 4u: /* setsockopt（T92）：SOL_SOCKET 常用选项 + PASSCRED/T34 + PASSPIDFD/T90 */
+    case 4u: /* setsockopt（T94）：SOL_SOCKET 选项走公共助手 */
         {
             uint32 level = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
             uint32 opt   = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
             unsigned long optval = ARKRTOS_SVC_ARG(p_ctx, 3u);
             unsigned long optlen = ARKRTOS_SVC_ARG(p_ctx, 4u);
-            int32 v = 0;
+            int32 rc;
 
             if(level != (uint32)LX_SOL_SOCKET)
             {
-                return -LX_ENOPROTOOPT;
+                return -LX_EOPNOTSUPP;
             }
-            if(opt == (uint32)LX_SO_LINGER)
+            rc = lx_sockopt_set(&s_sp[sp].opt[ep], opt, optval, optlen);
+            if((rc == 0) && (opt == (uint32)LX_SO_SNDBUF) &&
+               (s_sp[sp].stype == (uint8)LX_SOCK_STREAM))
             {
-                int32 lg[2];
-
-                if(optlen < 8ul) { return -LX_EINVAL; }
-                if((optval == 0ul) ||
-                   (arkrtos_copy_from_user(lg, (const void *)optval, 8u) != 0))
-                {
-                    return -LX_EFAULT;
-                }
-                s_sp[sp].linger_onoff[ep] = lg[0];
-                s_sp[sp].linger_sec[ep]   = lg[1];
-                return 0;
+                lx_sp_set_wcap(sp, ep, s_sp[sp].opt[ep].sndbuf);
             }
-            if((opt == (uint32)LX_SO_RCVTIMEO) || (opt == (uint32)LX_SO_SNDTIMEO))
-            {
-                int32  tv[4];
-                uint32 sz = (LX_ABI_ILP32 == 1) ? 8u : 16u;
-                long long sec;
-                long long usec;
-                uint32 ms;
-                uint32 s32;
-                uint32 m32 = 0u;
-
-                if(optlen < (unsigned long)sz) { return -LX_EINVAL; }
-                if((optval == 0ul) ||
-                   (arkrtos_copy_from_user(tv, (const void *)optval, sz) != 0))
-                {
-                    return -LX_EFAULT;
-                }
-                if(LX_ABI_ILP32 == 1)
-                {
-                    sec  = (long long)tv[0];
-                    usec = (long long)tv[1];
-                }
-                else
-                {
-                    sec  = ((long long)tv[1] << 32) | (long long)(uint32)tv[0];
-                    usec = ((long long)tv[3] << 32) | (long long)(uint32)tv[2];
-                }
-                if((usec < 0LL) || (usec >= 1000000LL)) { return -LX_EDOM; }
-                if(sec < 0LL) { sec = 0LL; usec = 0LL; }
-                ms = (uint32)((usec + 999LL) / 1000LL);
-                s32 = (sec > 0x7FFFFFFFLL) ? 0x7FFFFFFFu : (uint32)sec;
-                if(ms >= 1000u)
-                {
-                    if(s32 > (0x7FFFFFFFu - (ms / 1000u))) { s32 = 0x7FFFFFFFu; }
-                    else { s32 += ms / 1000u; }
-                    ms %= 1000u;
-                }
-                m32 = ms;
-                if(opt == (uint32)LX_SO_RCVTIMEO)
-                {
-                    s_sp[sp].rcvtimeo_sec[ep] = s32;
-                    s_sp[sp].rcvtimeo_ms[ep]  = m32;
-                }
-                else
-                {
-                    s_sp[sp].sndtimeo_sec[ep] = s32;
-                    s_sp[sp].sndtimeo_ms[ep]  = m32;
-                }
-                return 0;
-            }
-            if((opt != (uint32)LX_SO_PASSCRED) &&
-               (opt != (uint32)LX_SO_PASSPIDFD) &&
-               (opt != (uint32)LX_SO_REUSEADDR) &&
-               (opt != (uint32)LX_SO_DONTROUTE) &&
-               (opt != (uint32)LX_SO_BROADCAST) &&
-               (opt != (uint32)LX_SO_KEEPALIVE) &&
-               (opt != (uint32)LX_SO_OOBINLINE) &&
-               (opt != (uint32)LX_SO_PRIORITY) &&
-               (opt != (uint32)LX_SO_SNDBUF) &&
-               (opt != (uint32)LX_SO_RCVBUF) &&
-               (opt != (uint32)LX_SO_RCVLOWAT))
-            {
-                /* 只读项（TYPE/PROTOCOL/ACCEPTCONN/ERROR/SNDLOWAT）与未知项 */
-                return -LX_ENOPROTOOPT;
-            }
-            if(optlen < 4ul) { return -LX_EINVAL; }
-            if((optval == 0ul) ||
-               (arkrtos_copy_from_user(&v, (const void *)optval, 4u) != 0))
-            {
-                return -LX_EFAULT;
-            }
-            switch(opt)
-            {
-            case (uint32)LX_SO_PASSCRED:
-                if(v != 0) { s_sp[sp].passcred |= epbit; }
-                else       { s_sp[sp].passcred &= (uint8)(~epbit); }
-                return 0;
-            case (uint32)LX_SO_PASSPIDFD:
-                if(v != 0) { s_sp[sp].passpidfd |= epbit; }
-                else       { s_sp[sp].passpidfd &= (uint8)(~epbit); }
-                return 0;
-            case (uint32)LX_SO_REUSEADDR:
-                s_sp[sp].opt_reuseaddr[ep] = (v != 0) ? 1 : 0;
-                return 0;
-            case (uint32)LX_SO_DONTROUTE:
-                s_sp[sp].opt_dontroute[ep] = (v != 0) ? 1 : 0;
-                return 0;
-            case (uint32)LX_SO_BROADCAST:
-                s_sp[sp].opt_broadcast[ep] = (v != 0) ? 1 : 0;
-                return 0;
-            case (uint32)LX_SO_KEEPALIVE:
-                s_sp[sp].opt_keepalive[ep] = (v != 0) ? 1 : 0;
-                return 0;
-            case (uint32)LX_SO_OOBINLINE:
-                s_sp[sp].opt_oobinline[ep] = (v != 0) ? 1 : 0;
-                return 0;
-            case (uint32)LX_SO_PRIORITY:
-                if((v < 0) || (v > 6)) { return -LX_EPERM; }
-                s_sp[sp].opt_priority[ep] = v;
-                return 0;
-            case (uint32)LX_SO_SNDBUF:
-            case (uint32)LX_SO_RCVBUF:
-                {
-                    uint32 x = (uint32)v;
-                    uint32 floor = (opt == (uint32)LX_SO_SNDBUF) ? 4608u : 2304u;
-
-                    if(x > 8388608u) { x = 8388608u; }
-                    x *= 2u;
-                    if(x > 8388608u) { x = 8388608u; }
-                    if(x < floor) { x = floor; }
-                    if(opt == (uint32)LX_SO_SNDBUF)
-                    {
-                        s_sp[sp].sndbuf[ep] = x;
-                        if(s_sp[sp].stype == (uint8)LX_SOCK_STREAM)
-                        {
-                            lx_sp_set_wcap(sp, ep, x);
-                        }
-                    }
-                    else
-                    {
-                        s_sp[sp].rcvbuf[ep] = x;
-                    }
-                }
-                return 0;
-            case (uint32)LX_SO_RCVLOWAT:
-                {
-                    uint32 x = (uint32)v;
-
-                    if(x > 0x7FFFFFFFu) { x = 0x7FFFFFFFu; }
-                    if(x == 0u) { x = 1u; }
-                    s_sp[sp].rcvlowat[ep] = (int32)x;
-                }
-                return 0;
-            default:
-                return -LX_ENOPROTOOPT;
-            }
+            return rc;
         }
-    case 5u: /* getsockopt */
+    case 5u: /* getsockopt（T94）：通用选项走公共助手，其余按 socketpair 上下文 */
         {
             uint32 level = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
             uint32 opt   = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
             unsigned long val = ARKRTOS_SVC_ARG(p_ctx, 3u);
             unsigned long lenp = ARKRTOS_SVC_ARG(p_ctx, 4u);
 
-            if(level != (uint32)LX_SOL_SOCKET) { return -LX_ENOPROTOOPT; }
+            if(level != (uint32)LX_SOL_SOCKET) { return -LX_EOPNOTSUPP; }
             /* T90：无 LSM，SO_PEERSEC 恒无安全标签。 */
             if(opt == (uint32)LX_SO_PEERSEC) { return -LX_ENOPROTOOPT; }
-            if((opt == (uint32)LX_SO_PASSCRED) || (opt == (uint32)LX_SO_PEERCRED) ||
-               (opt == (uint32)LX_SO_PASSPIDFD))
+            if(opt == (uint32)LX_SO_PEERCRED)
             {
                 int32 len = 0;
                 int32 obj[3];
-                uint32 osz = 4u;
                 uint32 n;
 
                 if(lenp == 0ul) { return -LX_EFAULT; }
@@ -8587,24 +8753,10 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
                     return -LX_EFAULT;
                 }
                 if(len < 0) { return -LX_EINVAL; }
-                if(opt == (uint32)LX_SO_PASSCRED)
-                {
-                    obj[0] = ((s_sp[sp].passcred & epbit) != 0u) ? 1 : 0;
-                    osz = 4u;
-                }
-                else if(opt == (uint32)LX_SO_PASSPIDFD)
-                {
-                    obj[0] = ((s_sp[sp].passpidfd & epbit) != 0u) ? 1 : 0;
-                    osz = 4u;
-                }
-                else
-                {
-                    obj[0] = s_sp[sp].peer_pid;
-                    obj[1] = 0;
-                    obj[2] = 0;
-                    osz = 12u;
-                }
-                n = ((uint32)len > osz) ? osz : (uint32)len;
+                obj[0] = s_sp[sp].peer_pid;
+                obj[1] = 0;
+                obj[2] = 0;
+                n = ((uint32)len > 12u) ? 12u : (uint32)len;
                 if(n > 0u)
                 {
                     if((val == 0ul) ||
@@ -8704,137 +8856,23 @@ static int32 lx_sp_op_local(void *p_ctx, int32 idx, uint32 op)
                 }
                 return 0;
             }
-            if(opt == (uint32)LX_SO_LINGER)
+            if(opt == (uint32)LX_SO_TYPE)
             {
-                int32 len = 0;
-                int32 lg[2];
-                uint32 n;
-                int32 nl;
-
-                if(lenp == 0ul) { return -LX_EFAULT; }
-                if(arkrtos_copy_from_user(&len, (const void *)lenp, 4u) != 0)
-                {
-                    return -LX_EFAULT;
-                }
-                if(len < 0) { return -LX_EINVAL; }
-                n = ((uint32)len > 8u) ? 8u : (uint32)len;
-                lg[0] = s_sp[sp].linger_onoff[ep];
-                lg[1] = s_sp[sp].linger_sec[ep];
-                if(n > 0u)
-                {
-                    if((val == 0ul) ||
-                       (arkrtos_copy_to_user((void *)val, lg, n) != 0))
-                    {
-                        return -LX_EFAULT;
-                    }
-                }
-                nl = (int32)n;
-                if(arkrtos_copy_to_user((void *)lenp, &nl, 4u) != 0)
-                {
-                    return -LX_EFAULT;
-                }
-                return 0;
+                return lx_sockopt_put_int((int32)s_sp[sp].stype, val, lenp);
             }
-            if((opt == (uint32)LX_SO_RCVTIMEO) || (opt == (uint32)LX_SO_SNDTIMEO))
+            if(opt == (uint32)LX_SO_DOMAIN)
             {
-                int32  len = 0;
-                int32  tv[4];
-                uint32 sz = (LX_ABI_ILP32 == 1) ? 8u : 16u;
-                uint32 secv;
-                uint32 usecv;
-                uint32 n;
-                int32  nl;
-
-                if(lenp == 0ul) { return -LX_EFAULT; }
-                if(arkrtos_copy_from_user(&len, (const void *)lenp, 4u) != 0)
-                {
-                    return -LX_EFAULT;
-                }
-                if(len < 0) { return -LX_EINVAL; }
-                if(opt == (uint32)LX_SO_RCVTIMEO)
-                {
-                    secv  = s_sp[sp].rcvtimeo_sec[ep];
-                    usecv = s_sp[sp].rcvtimeo_ms[ep] * 1000u;
-                }
-                else
-                {
-                    secv  = s_sp[sp].sndtimeo_sec[ep];
-                    usecv = s_sp[sp].sndtimeo_ms[ep] * 1000u;
-                }
-                if(LX_ABI_ILP32 == 1)
-                {
-                    tv[0] = (int32)secv;
-                    tv[1] = (int32)usecv;
-                    tv[2] = 0;
-                    tv[3] = 0;
-                }
-                else
-                {
-                    tv[0] = (int32)(secv & 0xFFFFFFFFu);
-                    tv[1] = (int32)((unsigned long long)secv >> 32);
-                    tv[2] = (int32)(usecv & 0xFFFFFFFFu);
-                    tv[3] = (int32)((unsigned long long)usecv >> 32);
-                }
-                n = ((uint32)len > sz) ? sz : (uint32)len;
-                if(n > 0u)
-                {
-                    if((val == 0ul) ||
-                       (arkrtos_copy_to_user((void *)val, tv, n) != 0))
-                    {
-                        return -LX_EFAULT;
-                    }
-                }
-                nl = (int32)n;
-                if(arkrtos_copy_to_user((void *)lenp, &nl, 4u) != 0)
-                {
-                    return -LX_EFAULT;
-                }
-                return 0;
+                return lx_sockopt_put_int((int32)LX_AF_UNIX, val, lenp);
             }
+            if(opt == (uint32)LX_SO_ERROR)
             {
-                int32 v = 0;
-                int32 len = 0;
-                uint32 n;
-                int32 nl;
-
-                if(opt == (uint32)LX_SO_TYPE) { v = (int32)s_sp[sp].stype; }
-                else if(opt == (uint32)LX_SO_DOMAIN) { v = (int32)LX_AF_UNIX; }
-                else if(opt == (uint32)LX_SO_ERROR) { v = 0; }
-                else if(opt == (uint32)LX_SO_REUSEADDR) { v = s_sp[sp].opt_reuseaddr[ep]; }
-                else if(opt == (uint32)LX_SO_DONTROUTE) { v = s_sp[sp].opt_dontroute[ep]; }
-                else if(opt == (uint32)LX_SO_BROADCAST) { v = s_sp[sp].opt_broadcast[ep]; }
-                else if(opt == (uint32)LX_SO_KEEPALIVE) { v = s_sp[sp].opt_keepalive[ep]; }
-                else if(opt == (uint32)LX_SO_OOBINLINE) { v = s_sp[sp].opt_oobinline[ep]; }
-                else if(opt == (uint32)LX_SO_PRIORITY) { v = s_sp[sp].opt_priority[ep]; }
-                else if(opt == (uint32)LX_SO_SNDBUF) { v = (int32)s_sp[sp].sndbuf[ep]; }
-                else if(opt == (uint32)LX_SO_RCVBUF) { v = (int32)s_sp[sp].rcvbuf[ep]; }
-                else if(opt == (uint32)LX_SO_RCVLOWAT) { v = s_sp[sp].rcvlowat[ep]; }
-                else if(opt == (uint32)LX_SO_SNDLOWAT) { v = 1; }
-                else if(opt == (uint32)LX_SO_PROTOCOL) { v = 0; }
-                else if(opt == (uint32)LX_SO_ACCEPTCONN) { v = 0; }
-                else { return -LX_ENOPROTOOPT; }
-                if(lenp == 0ul) { return -LX_EFAULT; }
-                if(arkrtos_copy_from_user(&len, (const void *)lenp, 4u) != 0)
-                {
-                    return -LX_EFAULT;
-                }
-                if(len < 0) { return -LX_EINVAL; }
-                n = ((uint32)len > 4u) ? 4u : (uint32)len;
-                if(n > 0u)
-                {
-                    if((val == 0ul) ||
-                       (arkrtos_copy_to_user((void *)val, &v, n) != 0))
-                    {
-                        return -LX_EFAULT;
-                    }
-                }
-                nl = (int32)n;
-                if(arkrtos_copy_to_user((void *)lenp, &nl, 4u) != 0)
-                {
-                    return -LX_EFAULT;
-                }
-                return 0;
+                return lx_sockopt_put_int(0, val, lenp);
             }
+            if(opt == (uint32)LX_SO_ACCEPTCONN)
+            {
+                return lx_sockopt_put_int(0, val, lenp);
+            }
+            return lx_sockopt_get(&s_sp[sp].opt[ep], opt, val, lenp);
         }
     case 6u: /* shutdown */
     {
@@ -13892,6 +13930,13 @@ static int32 lx_unx_connect(void *p_ctx, int32 me, int32 aidx,
         s_sp[sp].is_unix = 1u;
         s_sp[sp].unx_idx = LX_UNX_NONE;
         s_sp[sp].peer_pid = (int32)arkrtos_current_task_id;
+        /* T94：未连接时存在 OFD 上的选项随 connect 迁到客户端端点（ep=0），
+         * STREAM 写管道容量按迁移来的 SO_SNDBUF 同步。 */
+        s_sp[sp].opt[0] = lx_ofd_f(&s_fd[aidx])->uopt;
+        if(type == (uint8)LX_SOCK_STREAM)
+        {
+            lx_sp_set_wcap((uint8)sp, 0u, s_sp[sp].opt[0].sndbuf);
+        }
         if((cu != LX_UNX_NONE) && (cu < LX_UNX_MAX) &&
            (s_unx[cu].used != 0u) && (s_unx[cu].bound != 0u))
         {
@@ -16860,7 +16905,7 @@ static int32 lx_sp_recvmsg_f(void *p_ctx, const lx_fd_t *f, lx_msg_t *m,
     want = (total > LX_MSG_BUF_MAX) ? LX_MSG_BUF_MAX : total;
     peek = ((flags & (uint32)LX_MSG_PEEK) != 0u) ? 1u : 0u;
     whole_msg = (s_sp[sp].stype != (uint8)LX_SOCK_STREAM) ? 1u : 0u;
-    recv_pc = ((s_sp[sp].passcred & lx_sp_epbit(ep)) != 0u) ? 1u : 0u;
+    recv_pc = (s_sp[sp].opt[ep].passcred != 0) ? 1u : 0u;
 
     if(s_sp[sp].is_unix != 0u) { lx_sp_src_snapshot(sp, ep, src, &srclen); }
     rc = lx_sp_read_f(p_ctx, f, 0ul, want, flags, s_msg_buf, 0);
@@ -21300,6 +21345,8 @@ static int32 lx_setsid(void *p_ctx)
     int32 self = (int32)arkrtos_current_task_id;
 
     (void)p_ctx;
+    /* T94：进程组长不能当新会话的领头人（Linux 实测 -EPERM）。 */
+    if(lx_proc_eff_pgid(self) == self) { return -LX_EPERM; }
     lx_proc_store_pgid(self, 0);    /* 新会话：自己当组长（0 = 自己） */
     lx_proc_store_sid(self, 0);
     return self;
