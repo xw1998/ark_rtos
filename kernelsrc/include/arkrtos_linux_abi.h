@@ -128,6 +128,15 @@ uint32 arkrtos_linux_abi_sigio_sent(void);
 #endif
 #endif /* ARKRTOS_LINUX_ABI_SYSSTAT */
 
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+/* T90：作业控制只读观测钩子（测试用，先例同 T89 的 sigio 钩子）。
+ * job_state 返回位图：bit0 stopped，bit1 reported，bit2 cont_pending，
+ * bit8..15 stop_sig，bit16 entry_resume；非法任务号返回 0。
+ * stop_ignored 返回「停信号被忽略」累计计数（端口不支持重放）；reset 清零。 */
+uint32 arkrtos_linux_abi_job_state(int32 task_id);
+uint32 arkrtos_linux_abi_stop_ignored(void);
+#endif
+
 /**
 * @brief 清空每次 exec 都必须重置的状态（进程槽的 fd 表/信号状态、堆游标）
 * @details 由 ELF 装载器在起跑前调用：exec 换的是当前任务的镜像，fd 表按
@@ -187,6 +196,10 @@ void arkrtos_linux_abi_rseq_cpu_update(int32 task_id);
 #define arkrtos_linux_abi_on_task_exit(id) ((void)0)
 #define arkrtos_linux_abi_rseq_preempt(f)  (0u)
 #define arkrtos_linux_abi_rseq_cpu_update(t) ((void)0)
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+#define arkrtos_linux_abi_job_state(id)  (0u)
+#define arkrtos_linux_abi_stop_ignored() (0u)
+#endif
 
 #endif /* ARKRTOS_USE_LINUX_ABI */
 

@@ -215,7 +215,9 @@ everything else is 0 and recorded in the [known limitations](已知限制.en.md)
 `DT_REG=8`/`DT_DIR=4`/`DT_CHR=2`/`DT_UNKNOWN=0`.
 
 **The directory cursor lives in the fd's `off` cell** (number of entries already
-returned); `getdents64` re-opens with `app_open(O_RDONLY|O_DIRECTORY)` and skips to
+returned; **T90 correction**: it is now a per-OFD 64-bit `dir_off`, `lseek`/`llseek`
+and `getdents64` no longer truncate to 32 bits, and `SEEK_END` uses `LLONG_MAX` as
+the directory end); `getdents64` re-opens with `app_open(O_RDONLY|O_DIRECTORY)` and skips to
 that cursor each time. The cost is O(n^2); the benefit is that no lower-layer
 handle has to be attached to the fd cell, where it would leak across `fork` and
 exit. Directory entries are few, so the trade is worth it; it is recorded in the
@@ -687,8 +689,11 @@ target's `sig_pending`; if the target is parked in a blocking `wait4`,
 out of its next syscall. Self-delivery still goes through the same path.
 - **No preemptive delivery**: only at the syscall return point. A program that
   never enters the kernel keeps the signal pending (`kill` returns 0, no handler).
-- No real-time signals and no `SA_RESTART` semantics (an interrupted syscall is
-  not retried). **The alternate signal stack `sigaltstack`(132 / ARM 186) and
+- No real-time signals. **Since T90 `SA_RESTART` is implemented**: a restartable
+  syscall interrupted by a user handler with `SA_RESTART` is transparently replayed
+  when the port supports `arkrtos_port_svc_restart` and the call is not at a ptrace
+  stop; 27 sleep/wait syscalls are blacklisted and never restart, and without port
+  restart support the call stays `-EINTR` (T90 section 1.2). **The alternate signal stack `sigaltstack`(132 / ARM 186) and
   `SA_ONSTACK` are supported** (2026-12-11, T3): once a stack is armed, a frame
   for an `SA_ONSTACK` handler really lands on `ss_sp..ss_sp+ss_size`, and
   `uc_stack` reports that range (with `SS_ONSTACK` while the handler runs);
@@ -700,6 +705,10 @@ out of its next syscall. Self-delivery still goes through the same path.
   `si_fd` filled by source; the same signal is **not queued** (only its latest
   source is kept) and `si_uid` is always 0.
 - Stop-family defaults are treated as ignored: there is no other process to stop.
+  **Since T90 the FORK tier has simplified job control**: `SIGSTOP` (`SIG_DFL`) stops,
+  `SIGCONT` continues, `SIGKILL` kills a stopped process, and `wait4`
+  `WUNTRACED`/`WCONTINUED` plus `waitid` `CLD_STOPPED`/`CLD_CONTINUED` report it;
+  terminal-stop semantics are still absent.
 - The frame includes the FPU area (measured on the 528 B profile); with the LSX
   profile the whole 1040 B block is copied too and the **vector area is measured
   separately** (two checks above). LASX (`$xr0..$xr31`) is not saved.
@@ -3197,7 +3206,10 @@ none of `arkrtos_elf_thread`, `arkrtos_port_paging_thread_frame` and the four
 ## 12 Boundaries
 
 This is the minimal syscall set that lets a static program run, not a Linux
-compatibility layer: no ptrace, no Linux `/proc`. Pipes are **blocking by default**
+compatibility layer: no Linux `/proc` (ptrace has been a FORK-tier control-plane
+limited real implementation since T77, and **since T90 it also has a 7-item subset**:
+`GETSIGMASK`/`SETSIGMASK`/`GETSIGINFO`/`SETSIGINFO`/`GETEVENTMSG`/`SECCOMP_GET_FILTER`/
+`SECCOMP_GET_METADATA`; the other 17 stay `-EOPNOTSUPP`). Pipes are **blocking by default**
 (section 6 / 8.15, with an `O_NONBLOCK` mode), and cross-task blocking reads and
 writes are measured in the fork tier. The real-time behaviour is unchanged — every
 Linux-ABI path completes synchronously inside the SVC with no extra thread and no
@@ -3231,4 +3243,5 @@ model: scheduling and priorities are still kernel-global, the fd table is
 per-process only in the fork tier (kernel-global by default), copy-on-write
 exists only in the `ARKRTOS_USE_PAGING_COW` tier (with private stack pages), and
 threads exist only in the `ARKRTOS_USE_LINUX_THREAD` tier (section 8.10, default off),
-and there is no job control.
+and job control is a simplified real implementation in the FORK tier since T90
+(`SIGSTOP`/`SIGCONT`/`SIGKILL`).

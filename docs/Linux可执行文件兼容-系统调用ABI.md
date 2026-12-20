@@ -197,7 +197,7 @@ VFS 不提供 inode 号，也没有 atime/ctime；编一个出来会让 `make` �
 `d_type@18`(1) `d_name@19`；`d_reclen` 按 8 字节对齐向上取整，
 `d_type` 是 `DT_REG=8`/`DT_DIR=4`/`DT_CHR=2`/`DT_UNKNOWN=0`。
 
-**目录游标放在 fd 的 `off` 格里**（值是「已发出的条目数」），`getdents64`
+**目录游标放在 fd 的 `off` 格里**（值是「已发出的条目数」；**T90 订正**：改为每 OFD 独立的 64 位 `dir_off`，`lseek`/`llseek` 与 `getdents64` 不再截断 32 位，`SEEK_END` 以 `LLONG_MAX` 为目录尾），`getdents64`
 每次 `app_open(O_RDONLY|O_DIRECTORY)` 再跳到游标处往下取。代价是 O(n²)，
 好处是不必在 fd 格里再挂一个会跨 `fork`/退出泄漏的下层句柄。目录项少，这个
 取舍划算；已写进 [已知限制](已知限制.md)。
@@ -690,8 +690,9 @@ LSX 档只验 `$vr0`：它的 128 位图案已经把低 64 位那一份（`$f0`�
   同任务自我投递仍走同一条路（pid == 自己）。
 - **无抢占式投递**：只在系统调用返回点送。程序若一直不调系统调用，信号就一直
   pending（`kill` 返 0 但 handler 不跑）。
-- 无实时信号（1..31 之外一律 `-EINVAL`）、无 `SA_RESTART` 语义（被信号打断的
-  系统调用不会自动重试）。**备用信号栈 `sigaltstack`(132/ARM 186) 与 `SA_ONSTACK`
+- 无实时信号（1..31 之外一律 `-EINVAL`）。**T90 起 `SA_RESTART` 已实现**：被带 `SA_RESTART` 的用户
+  handler 信号打断的可重启 syscall，在端口支持 `arkrtos_port_svc_restart` 且非 ptrace 停点时透明重放；
+  27 个睡眠/等待类 syscall 列黑名单不重启，端口不支持时保持 `-EINTR`（见 T90 文档 §1.2）。**备用信号栈 `sigaltstack`(132/ARM 186) 与 `SA_ONSTACK`
   已支持**（2026-12-11，T3）：装备用栈后带 `SA_ONSTACK` 的 handler 帧真铺在
   `ss_sp..ss_sp+ss_size` 上，`uc_stack` 如实写栈区间并在处理期间带 `SS_ONSTACK`；
   `rt_sigtimedwait`(137/421) 与 `rt_sigqueueinfo`(138) / `rt_tgsigqueueinfo`(240)
@@ -700,7 +701,9 @@ LSX 档只验 `$vr0`：它的 128 位图案已经把低 64 位那一份（`$f0`�
   `si_code` / `si_pid` / `si_band` / `si_fd` 按来源填；同一信号**不排队**（只留
   最后一次来源），`si_uid` 恒 0。
 - 作业控制类（`SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`）的默认动作按忽略处理：
-  没有「另一个进程」可以停。
+  没有「另一个进程」可以停。**T90 起 FORK 档实现简化作业控制**：`SIGSTOP`（`SIG_DFL`）停住、
+  `SIGCONT` 继续、`SIGKILL` 杀停住进程，`wait4` `WUNTRACED`/`WCONTINUED` 与 `waitid`
+  `CLD_STOPPED`/`CLD_CONTINUED` 上报；仍无终端停止语义。
 - 帧里带 FPU 区（528 B 档实跑验过）；LSX 档整块 1040 B 也一起拷，且**向量区已单独
   实测**（两条判据见上）。LASX（`$xr0..$xr31`）未保存。
 
@@ -2925,7 +2928,7 @@ U-31 给帧加了 `siginfo` + `ucontext` 两块固定区（560 B）之后，`s_s
 ## 12 边界
 
 - 这一层的定位是「**能跑通静态程序的最小系统调用集合**」，不是 Linux 兼容层
-  的完整实现。没有 ptrace、没有 `/proc`（Ark 自己的 procfs 另算）。ELF interpreter
+  的完整实现。没有 `/proc`（Ark 自己的 procfs 另算）；ptrace 自 T77 起为 FORK 档控制面受限真实现，**T90 起再加 7 项子集**（`GETSIGMASK`/`SETSIGMASK`/`GETSIGINFO`/`SETSIGINFO`/`GETEVENTMSG`/`SECCOMP_GET_FILTER`/`SECCOMP_GET_METADATA`，其余 17 项仍 `-EOPNOTSUPP`）。ELF interpreter
   另有一档：`ARKRTOS_USE_DYNLOAD` 打开后走自研 `ld-ark.so`（见
   [动态链接与PT_INTERP](动态链接与PT_INTERP.md)），但那是「能跑自研夹具」，不是
   「能跑 glibc 产物」。
@@ -2980,4 +2983,4 @@ U-31 给帧加了 `siginfo` + `ucontext` 两块固定区（560 B）之后，`s_s
   两者都在，但**不要**因此把这一层读成「有完整的进程模型」：调度与优先级仍是
   内核全局单份，`fd` 表在 fork 档才分进程（默认档全局单份），写时复制只在
   `ARKRTOS_USE_PAGING_COW` 档（且栈页强制私有），线程只在
-  `ARKRTOS_USE_LINUX_THREAD` 档（§8.10，默认关），没有作业控制。
+  `ARKRTOS_USE_LINUX_THREAD` 档（§8.10，默认关）；作业控制自 T90 起在 FORK 档为简化真实现（`SIGSTOP`/`SIGCONT`/`SIGKILL`）。

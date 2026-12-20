@@ -70,4 +70,48 @@
 
 ## 4. 实现附记（读数后填写，不改 §2 判据数值）
 
-起批前冻结；实现完成后统一多核复跑门禁并回填。
+全部改动完成后统一多核复跑门禁；下面只记落地结果与实测读数，不改 §2 判据数值。
+
+### 4.1 实现与测试落地
+
+- **生产实现**（`kernelsrc/src/arkrtos_linux_abi.c`，+714/-38 行；`kernelsrc/include/arkrtos_linux_abi.h` +13 行）：
+  1. **目录游标 64 位（全档）**：`lx_ofd_t` 增独立字段 `unsigned long long dir_off`，`getdents64` 与 `lseek`/`llseek` 的目录分支改为读/写 `dir_off`，`SEEK_SET`/`SEEK_CUR`/`SEEK_END` 以 `LLONG_MAX` 为目录尾且 `off>0` 的 `SEEK_END` 拒绝（`-EINVAL`），不再受 32 位 `off` 与 0xFFFFFFFF 上限约束；普通文件/管道仍走原 `off`。
+  2. **socket 凭证四选项（SOCKET 档）**：常量 `LX_SO_PEERSEC(31)`/`LX_SO_PEERGROUPS(59)`/`LX_SO_PASSPIDFD(76)`/`LX_SO_PEERPIDFD(77)`；`lx_sp_t` 增 `passpidfd` 位；新增 `lx_pidfd_new_for(pid)` 复用 `lx_pidfd_open` 建槽（空槽满 `-ENFILE`、`lx_fd_install` 失败回滚）；`lx_sp_op_local` 实现 `SO_PASSPIDFD`（setsockopt/getsockopt 与 `SO_PASSCRED` 同判序）、`SO_PEERPIDFD`（`lenp`/`len`/`val` 判序 + 分配 pidfd + 小端截断写出 + 拷贝失败经 `lx_fd_find` + `lx_fd_release` 回滚 fd）、`SO_PEERSEC` 恒 `-ENOPROTOOPT`、`SO_PEERGROUPS` 判序（`len<4` 写回 len=0 回 `-ERANGE`、成功写回 len=0）。
+  3. **`SA_RESTART`（全档）**：`LX_SA_RESTART(0x10000000)`；新增 `lx_restart_blocked(num)` 27 条睡眠/等待类黑名单与 `lx_sig_restart_want()`（取 pending 最低未屏蔽信号，`SIG_IGN`/`SIG_DFL` 跳过，用户 handler 带 `SA_RESTART` 才返回 1）；`lx_finish` 在 `rc == -LX_EINTR` 且非黑名单、非 ptrace 停点、`lx_sig_restart_want()!=0` 时调 `arkrtos_port_svc_restart`，成功则不写 ret 直接投递信号并返回由入口重放，端口不支持时保持 `-EINTR`。
+  4. **ptrace 7 项子集（FORK 档）**：`lx_ptrace_t` 增 `sinfo[LX_SIGINFO_BYTES]`/`sinfo_set`（`lx_pt_clear` 清位）；`lx_ptrace` 从 unsup 24 项移出 7 项单独实现——`GETSIGMASK`/`SETSIGMASK`（`addr!=8` `-EINVAL`、`data==0` `-EFAULT`、8 字节低 4 位 `sig_blocked` 高 4 位 0；SET 清 `SIGKILL`/`SIGSTOP` 位）、`GETSIGINFO`/`SETSIGINFO`（128B 存取与 `sinfo_set`）、`GETEVENTMSG`（写 0）、`SECCOMP_GET_FILTER`/`SECCOMP_GET_METADATA`（`-EACCES`）；其余 17 项仍 `-EOPNOTSUPP`。
+  5. **作业控制（FORK 档）**：新增 `lx_job_t` 与 `s_job[]`；`lx_job_stop`（临界区置 `stopped/stop_sig/reported/cont_pending/entry_resume/resume_rc`，restart 成功阻塞当前 syscall，失败回滚）；`lx_sig_pick` 对 `SIG_DFL` 的 `SIGSTOP` 走作业停住；`lx_job_entry` 在 `arkrtos_linux_abi_try` 入口处理停住重放与 `entry_resume` 写回；`lx_sig_send` 跨任务路径对停住目标处理 `SIGCONT`（清 `stopped/reported` 置 `cont_pending` 唤醒）与 `SIGKILL`；`lx_wait4` 在 `WUNTRACED`/`WCONTINUED` 下报 `(stop_sig<<8)|0x7F` / `0xFFFF`；`lx_waitid` 报 `CLD_STOPPED(5)`/`CLD_CONTINUED(6)` 并按 `WNOWAIT` 决定是否消费；`on_task_exit`/`reset` 清 `s_job`。
+- **测试落地**（`kernelsrc/tests/test_linux_abi_host.c`，+1027/-3 行）：新增 `t_t90` 分组（A. 全档目录游标 64 位、`SA_RESTART` 与黑名单；B. SOCKET 档 socket 凭证四选项；C. FORK 档 ptrace 7 项与作业控制全链路）并同步 `t77_basic` `unsup[]` 缩减为 17 项。补测两处：① SOCKET 档以 `PIPE2` 填满 fd 表后调 `SO_PEERPIDFD` 触发 `lx_fd_install` 失败回滚（覆盖 `lx_pidfd_new_for` 回滚 4 行），关 fd 后连续两次成功验证槽位未泄漏；② FORK 档停住状态下再进系统调用，入口重放端口成功后继续睡、不写回（覆盖 `lx_job_entry` 停住重放成功路径 3 行）。
+
+### 4.2 门禁与覆盖率
+
+- **13 档覆盖率并集**（8 线程重采集）：`inst=23119 ex=22618 uncovered=501 pct=97.8330%`（T89 读数 22305/22797=97.8418% 之后新增 T90 行 + 补测；基线 97.60 不变、未 `--update`）。分档：`linuxabi` 91.59%、`linuxabifork` 93.07%、`linuxabi64` 91.69%、`linuxabifutex` 94.12%、`linuxabifilemap` 91.75%、`linuxabiselect` 94.55%、`linuxabisocket` 97.30%、`linuxabi64sock` 96.90%、`linuxabisched` 91.76%、`linuxabiarm` 10.16%、`linuxabiarmfilemap` 10.06%、`linuxabisigio` 91.69%（`linuxabioff` 无 gcov，按既有口径排除）。
+- **单门禁（全部改动完成后串行复跑，不并发以免共用构建目录假红）**：`format_gate.py` **rc=0，739 own files clean**；`warn_gate.py` **rc=0，322 个宿主可编 TU 零告警**；`linux_abi_gate.py` **14 passed, 0 failed，LINUX-ABI-GATE OK**；`icount_stack_gate.py` **10 passed, 0 failed，ICOUNT-STACK-GATE OK**；`coverage_gate.py --jobs 8` **COVERAGE-GATE OK（83 个模块；`arkrtos_linux_abi` 97.83%，基线 97.60%）**。
+- **全量 `ci_gate.py --jobs 8 --timeout 2400`**：**141 passed / 2 failed / 0 skipped**（本地档）；141 项含 `linux-abi-host`（12633 checks, 0 failed）/`fork`/`warn-clean`/`coverage-host`/`icount-stack`/`doc-index`/`format`/`la32-mcu` 等全过。两项失败与 T89 同因、均为既有非本批回归：`api-doc`（17 个用户 WIP 致 `docs/api/Ark RTOS API参考.md` stale）、`imx6ul-linux`（用户 WIP 串口输出交错断行）。不宣称全绿，不动用户 WIP。
+
+### 4.3 本批新增未覆盖行清单与结构性证据
+
+方法：`git diff -U0 -- kernelsrc/src/arkrtos_linux_abi.c` 取新增行集合，与 13 档并集未覆盖行求交。T90 新增 714 行中未覆盖 **10 行**（补测前 17 行；本轮补测覆盖 7 行：`8001–8004`、`12155–12157`），剩余逐行归类如下（全部为结构性不可达，无「忘了写用例」的余项）：
+
+| 行号 | 函数 | 代码 | 结构性证据 |
+|---|---|---|---|
+| 7992–7994 | `lx_pidfd_new_for` | FORK 分支 `s_pidfd[oi].generation = ...` | 仅 `ARKRTOS_USE_LINUX_FORK==1` 档编译，且唯一能在 13 档矩阵中调到的入口是 `SO_PEERPIDFD`（socketpair 路径）。13 档矩阵里唯一 FORK 档 `linuxabifork` 未开 `ARKRTOS_USE_LINUX_SOCKET`（socketpair 不可用），唯一开 SOCKET 的档 FORK 关，走 `#else` 的 `generation = 0u`（8005）；不修改 `tools/coverage_gate.py` 的档位宏矩阵就无法构造 FORK+SOCKET 联合档。 |
+| 8248 | `lx_sp_op_local` | FORK 分支 `rslot = lx_proc_find(...)`（`SO_PEERPIDFD` 拷贝失败回滚） | 同上：该行只在 FORK 档编译，而 FORK 档（`linuxabifork`）无 SOCKET、到不了 socketpair 的 `SO_PEERPIDFD` 拷贝失败回滚路径；SOCKET 档 FORK 关，编入的是 8250 的 `lx_proc_cur()` 分支。回滚逻辑由 `PIPE2` 填满 fd 表 + `SO_PEERPIDFD` 的补测在 SOCKET 档覆盖（8001–8004）。 |
+| 11473 | `lx_job_stop` | `if((tid <= 0) \|\| (tid > ARKRTOS_TASK_MAX_NUM)) return 0u;` | 防御性入口校验：`lx_job_stop` 只在 `lx_sig_pick`（投递路径）被调用，真实系统调用路径上 `arkrtos_current_task_id` 恒为 `1..ARKRTOS_TASK_MAX_NUM`；越界任务号没有公开注入钩子。 |
+| 14633 | `lx_seek_core` | DIR 分支 SEEK_CUR `if(cur < (-0x7FFFFFFFFFFFFFFFLL - 1) - off) return -LX_EINVAL;` | 不变式不可达：`cur` 取自 `dir_off`（`unsigned long long` 转 `long long`），而 `dir_off` 只写 `(unsigned long long)base` 且各分支在 `base<0` 时已回 `-EINVAL`、`SEEK_END` 的 `off>0` 已拒绝，故 `cur` 恒在 `[0, LLONG_MAX]`；`off<0` 时右侧为负，`cur < 负数` 永假。 |
+| 24842 | `lx_ptrace` (`GETSIGMASK`) | `if(tslot < 0) return -LX_ESRCH;` | `lx_ptrace` 入口已校验 `(pid<=0)\|\|(pid>MAX)\|\|task_table[pid-1].status==INVALID\|\|(lx_proc_find(pid)<0)` → `-LX_ESRCH`；同一调用内 `lx_proc_find(pid)` 结果不会为负，switch 内重复检查不可达。 |
+| 24871 | `lx_ptrace` (`SETSIGMASK`) | `if(tslot < 0) return -LX_ESRCH;` | 同上（入口已判型）。 |
+| 24918 / 24922 | `lx_ptrace` (`GETSIGINFO`) | `if((int32)d->code == LX_SI_POLL_IN)` 内的 BAND / FD 写入 | `LX_SI_POLL_IN` 只由 `lx_async_notify_pipe` 经 `lx_sig_detail` 写入，而该函数整体在 `#if ARKRTOS_USE_LINUX_SIGIO == 1` 下编译；`lx_ptrace` 只在 FORK 档编入，13 档矩阵中 FORK 档 `linuxabifork` 未开 SIGIO，SIGIO 档 `linuxabisigio` 未开 FORK 不编 `lx_ptrace`（JSON 覆盖数据验证 24918/24922 只在 `linuxabifork` 实例化），两条件不可同时在标准 13 档成立。 |
+
+### 4.4 随语义同步更新的夹具、头文件与索引
+
+- 测试夹具：`t_t90` 内的 `T90_*` 缓冲区偏移常量、`T90_SA_RESTART`/`T90_SO_*`/`T90_CLD_*`/`T90_P_PID` 常量与 `calln5` 调用，全部按 `ARKRTOS_USE_LINUX_SOCKET`/`ARKRTOS_USE_LINUX_FORK` 档位宏守卫（全档段不加守卫）。
+- 头文件：新增 FORK 档观测钩子 `arkrtos_linux_abi_job_state(int32 task_id)`（位图 bit0 stopped/bit1 reported/bit2 cont_pending/bit3 entry_resume）与 `arkrtos_linux_abi_stop_ignored()`（停信号被忽略累计计数），关 ABI 档对应 0 宏；默认档零体积变化。
+- 解析器/门禁：未改 `tools/coverage_gate.py`、`tools/linux_abi_gate.py`、`tools/ci_gate.py` 与基线文件；未 `--update`；门禁串行复跑。
+- 索引：`docs/README.md`/`docs/README.en.md` 已记录 T90 判据文档条目（`73a6952`）；本文档 §4 按冻结后读数回填，不修改 §0–§3 判据数值。
+
+### 4.5 与 WSL 差异 / 订正
+
+- 语义对照口径仍为 WSL2 6.18 探针（`t90_probe1..8.c`）实测：目录游标上限、`SO_PEERPIDFD` 长度语义、`SO_PEERGROUPS` `-ERANGE` 判序、`SA_RESTART` 对睡眠类 syscall 不重启、`GETSIGMASK` 长度 `-EINVAL`、`SETSIGMASK` 对 `SIGKILL`/`SIGSTOP` 位静默清除、`GETEVENTMSG` 写 0、`SECCOMP_*GET` 回 `-EACCES`、`WCONTINUED`/`CLD_*` 状态字。
+- 对 §2.3 字面的订正（不改 §2 冻结数值，仅记实测口径）：§2.3 写「无 `SA_RESTART` handler、`SIG_DFL`/`SIG_IGN` 时回 `-EINTR`」是简化说法，实测实现语义为——`SIG_IGN` 被吞后不打断（挂起后阻塞读继续走重放/挂起路径）；`SIG_DFL`（如 `SIGUSR1`）在 `kill` 返回路径退出记账；用户 handler 投递后入口 `a0`=信号号（10）；`SA_RESTART` 判定先跳过低位 `SIG_IGN`/`SIG_DFL` 再按高位用户 handler 判定（对应 `lx_sig_restart_want`）；`PTRACE_INTERRUPT` 停点 `stop_sig=SIGTRAP(5)`；补测用 `PIPE2` 填满 fd 表覆盖 `lx_fd_install` 失败回滚。
+- 已知差异（与 §1.2 一致，实测后未改口径）：① ptrace 仍有 17 项 `-EOPNOTSUPP`，`GETEVENTMSG` 恒 0，`SECCOMP_GET_*` 恒 `-EACCES`；② `SO_PEERSEC` 恒 `-ENOPROTOOPT`、`SO_PEERGROUPS` 成功长度 0、pidfd 受 `LX_PIDFD_MAX=2` 约束；③ `SA_RESTART` 仅端口支持 restart 且在非 ptrace 停点时生效、黑名单 27 号不重启；④ 作业控制只有 `SIGSTOP`/`SIGCONT`/`SIGKILL` 三条路径、无终端停止语义；⑤ 目录 `SEEK_END` 固定以 `LLONG_MAX` 为尾；⑥ `fanotify` 挂载载荷、`memfd_secret` 硬件级保密、`userfaultfd` 缺页事件源、21 行 `s_lx_unsup[]`、`seccomp` 对自有 SVC 入口不生效、`io_uring WAITID` 不接作业事件、`kill(-1)` 仍 `-ESRCH` 等结构性不可兑现项维持。
+

@@ -49259,9 +49259,7 @@ static void t77_basic(t_ctx *c)
         T77_PEEKTEXT, T77_PEEKDATA, T77_PEEKUSER, T77_POKETEXT, T77_POKEDATA,
         T77_POKEUSER, T77_SINGLESTEP, T77_GETREGS, T77_SETREGS,
         T77_GETFPREGS, T77_SETFPREGS, T77_GETFPXREGS, T77_SETFPXREGS,
-        T77_GETEVENTMSG, T77_GETSIGINFO, T77_SETSIGINFO, T77_GETREGSET,
-        T77_SETREGSET, T77_LISTEN, T77_PEEKSIGINFO, T77_GETSIGMASK,
-        T77_SETSIGMASK, T77_SECCOMP_GET_FILTER, T77_SECCOMP_GET_METADATA
+        T77_GETREGSET, T77_SETREGSET, T77_LISTEN, T77_PEEKSIGINFO
     };
     uint32 i;
 
@@ -71255,6 +71253,1031 @@ static void t_t89(t_ctx *c)
     }
 }
 
+/* ================================================== T90：语义欠账收口 III
+ * 目录游标 64 位 / socket 凭证（PASSPIDFD/PEERPIDFD/PEERGROUPS/PEERSEC）/
+ * SA_RESTART / ptrace 子集（sig mask/siginfo/eventmsg/seccomp）/ 作业控制。
+ * 判据见 docs/Linux二进制100%兼容-T90-目录游标64位-socket凭证-SA_RESTART-ptrace子集-作业控制-选型与判据.md §2。 */
+#define T90_SI_OFF          (0x1000u)
+#define T90_SI2_OFF         (0x1100u)
+#define T90_MASK_OFF        (0x1200u)
+#define T90_VAL_OFF         (0x1240u)
+#define T90_LEN_OFF         (0x1260u)
+#define T90_SA_RESTART      (0x10000000UL)
+#define T90_SO_PEERSEC      (31u)
+#define T90_SO_PEERGROUPS   (59u)
+#define T90_SO_PASSPIDFD    (76u)
+#define T90_SO_PEERPIDFD    (77u)
+#define T90_CLD_STOPPED     (5u)
+#define T90_CLD_CONTINUED   (6u)
+#define T90_P_PID           (1u)
+
+static void t_t90(t_ctx *c)
+{
+    uint32 i;
+    uint32 saved_stat_mode = g_stat_mode;
+    uint32 saved_ms = g_ms;
+    uint32 saved_frame_bytes = g_frame_bytes;
+    arkrtos_task_status_t saved_status[ARKRTOS_TASK_MAX_NUM];
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    uint32 saved_gen[ARKRTOS_TASK_MAX_NUM];
+#endif
+
+    for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        saved_status[i] = arkrtos_task_table[i].status;
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+        saved_gen[i] = arkrtos_task_table[i].generation;
+#endif
+    }
+
+    /* A1. 全档：目录游标 64 位 -- _llseek 承载，2^32 与 LLONG_MAX 不被截断 */
+    {
+        uint8 name[8];
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = -1;
+        g_stat_rc = 0;
+        g_stat_size = 0u;
+        g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+        g_dir_open_rc = 0;
+        g_dir_count = 3u;
+        g_dir_cursor = 0u;
+        g_dir_close_calls = 0;
+        g_dir_set(0u, "a.txt", (uint32)(T_ST_IFREG | T_ST_0644), 100u);
+        g_dir_set(1u, "sub", (uint32)(T_ST_IFDIR | T_ST_0755), 64u);
+        g_dir_set(2u, "b.bin", (uint32)(T_ST_IFREG | T_ST_0644), 2000u);
+        u_put_str(T_PATH_OFF, "/dir");
+        (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+        ck_ret(c, 3, "T90 dir: 打开 /dir 得 fd 3");
+
+        (void)calln5(c, T_NR_LLSEEK, 3UL, 1UL, 0UL, u_ptr(T90_SI_OFF),
+                     (unsigned long)T_SEEK_SET);
+        ck_ret(c, 0, "T90 dir: _llseek SET 2^32 -> 0");
+        ck(u_get64(T90_SI_OFF) == 4294967296ull,
+           "T90 dir: 游标 2^32 64 位读回");
+        (void)calln5(c, T_NR_LLSEEK, 3UL, 0UL, 0UL, u_ptr(T90_SI_OFF),
+                     (unsigned long)T_SEEK_CUR);
+        ck_ret(c, 0, "T90 dir: _llseek CUR 0 -> 0");
+        ck(u_get64(T90_SI_OFF) == 4294967296ull,
+           "T90 dir: CUR 保留 2^32");
+        (void)calln5(c, T_NR_LLSEEK, 3UL, 0xFFFFFFFFUL, 0xFFFFFFFFUL,
+                     u_ptr(T90_SI_OFF), (unsigned long)T_SEEK_SET);
+        ck_ret(c, -T_EINVAL, "T90 dir: _llseek SET -1 -> -EINVAL");
+        (void)calln5(c, T_NR_LLSEEK, 3UL, 0x7FFFFFFFUL, 0xFFFFFFFFUL,
+                     u_ptr(T90_SI_OFF), (unsigned long)T_SEEK_SET);
+        ck_ret(c, 0, "T90 dir: _llseek SET LLONG_MAX -> 0");
+        ck(u_get64(T90_SI_OFF) == 0x7FFFFFFFFFFFFFFFull,
+           "T90 dir: LLONG_MAX 写回");
+        (void)calln5(c, T_NR_LLSEEK, 3UL, 0UL, 1UL, u_ptr(T90_SI_OFF),
+                     (unsigned long)T_SEEK_CUR);
+        ck_ret(c, -T_EINVAL, "T90 dir: LLONG_MAX 后 CUR +1 溢出 -> -EINVAL");
+        (void)calln5(c, T_NR_LLSEEK, 3UL, 0UL, 1UL, u_ptr(T90_SI_OFF),
+                     (unsigned long)T_SEEK_END);
+        ck_ret(c, -T_EINVAL, "T90 dir: _llseek END +1 -> -EINVAL");
+        (void)calln5(c, T_NR_LLSEEK, 3UL, 0xFFFFFFFFUL, 0xFFFFFFFFUL,
+                     u_ptr(T90_SI_OFF), (unsigned long)T_SEEK_END);
+        ck_ret(c, 0, "T90 dir: _llseek END -1 -> 0");
+        ck(u_get64(T90_SI_OFF) == 0x7FFFFFFFFFFFFFFEull,
+           "T90 dir: END -1 -> LLONG_MAX-1");
+        (void)calln5(c, T_NR_LLSEEK, 3UL, 0UL, 0UL, u_ptr(T90_SI_OFF),
+                     (unsigned long)T_SEEK_END);
+        ck_ret(c, 0, "T90 dir: _llseek END 0 -> 0");
+        ck(u_get64(T90_SI_OFF) == 0x7FFFFFFFFFFFFFFFull,
+           "T90 dir: END 0 -> LLONG_MAX");
+
+        (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 256UL, 0UL);
+        ck_ret(c, 0, "T90 dir: LLONG_MAX 游标 getdents64 -> 0");
+
+        (void)calln5(c, T_NR_LLSEEK, 3UL, 0UL, 0UL, u_ptr(T90_SI_OFF),
+                     (unsigned long)T_SEEK_SET);
+        ck_ret(c, 0, "T90 dir: 游标归零 -> 0");
+        memset(&g_user[T_DIRENT_OFF], 0, 256u);
+        (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 256UL, 0UL);
+        ck_ret(c, 88, "T90 dir: 归零后 getdents64 合计 88 字节");
+        ck((u_get64(T_DIRENT_OFF + 8u) == 1ull) &&
+           (u_get64(T_DIRENT_OFF + 32u + 8u) == 2ull) &&
+           (u_get64(T_DIRENT_OFF + 56u + 8u) == 3ull),
+           "T90 dir: d_off 依次 1/2/3");
+
+        (void)calln5(c, T_NR_LLSEEK, 3UL, 0UL, 2UL, u_ptr(T90_SI_OFF),
+                     (unsigned long)T_SEEK_SET);
+        ck_ret(c, 0, "T90 dir: 游标置 2 -> 0");
+        memset(&g_user[T_DIRENT_OFF], 0, 256u);
+        (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 256UL, 0UL);
+        ck_ret(c, 32, "T90 dir: 游标 2 起只读 b.bin 32 字节");
+        u_get(T_DIRENT_OFF + 19u, name, 6u);
+        ck(strcmp((const char *)name, "b.bin") == 0, "T90 dir: 游标 2 从 b.bin 开始");
+
+        (void)calln5(c, T_NR_LLSEEK, 3UL, 0UL, 0UL, u_ptr(T90_SI_OFF),
+                     (unsigned long)T_SEEK_SET);
+        ck_ret(c, 0, "T90 dir: 再归零 -> 0");
+        (void)call(c, T_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 256UL, 0UL);
+        ck_ret(c, 88, "T90 dir: 可重读全部 88 字节");
+    }
+
+    /* A2. 全档：SA_RESTART 与信号默认动作
+     *
+     * 宿主是单线程：处理函数可投递时 kill 自己的返回路径就会把信号投递掉
+     * （a0 被改写成信号号）。要让它留下来打断下一次阻塞读，先在 kill 时把
+     * 帧长报成 0（投递失败、pending 位留下），读的时候仍报 0 观察返回码，
+     * 之后再恢复帧长让 handler 真正投递。 */
+    {
+        int32 fds[2];
+
+        /* nanosleep 在黑名单：SA_RESTART 也不重启 */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = 0;
+        g_ms = 1000000u;
+        g_frame_bytes = T_FRAME_BYTES;
+        g_block_calls = 0;
+        ck(sig_install_flags(c, 10u, T_HANDLER, T_RESTORER, 0UL,
+                             T90_SA_RESTART) == 0,
+           "T90 rest: 安装 SA_RESTART SIGUSR1");
+        ck(c->reg[T_UREG_ERA] == 0u, "T90 rest: 安装动作不投递");
+        g_frame_bytes = 0u;
+        (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+        ck_ret(c, 0, "T90 rest: 挂起 SIGUSR1");
+        u_put32(T_DATA_OFF, 10u);
+        u_put32(T_DATA_OFF + 4u, 0u);
+        (void)call(c, T_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+        ck_ret(c, -T_EINTR, "T90 rest: nanosleep 黑名单不重启回 -EINTR");
+        ck_u(c->reg[T_UREG_ERA], 0u, "T90 rest: nanosleep 帧不可铺时 ERA 不动");
+        ck(g_block_calls == 0, "T90 rest: nanosleep 不睡");
+        g_frame_bytes = T_FRAME_BYTES;
+        (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+        ck_u(c->reg[T_UREG_ERA], T_HANDLER, "T90 rest: nanosleep 后进 handler");
+        ck_ret(c, 10, "T90 rest: handler 入口 a0=信号号");
+
+        /* 空管道读：能否透明重启由端口档位决定 */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_ms = 1000000u;
+        g_frame_bytes = T_FRAME_BYTES;
+        g_block_calls = 0;
+        g_restart_rc = 0;
+        (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T90 rest: 建空管道");
+        u_get(T_DATA_OFF, fds, 8u);
+        ck(sig_install_flags(c, 10u, T_HANDLER, T_RESTORER, 0UL,
+                             T90_SA_RESTART) == 0,
+           "T90 rest: 管道前装 SIGUSR1 handler");
+        g_frame_bytes = 0u;
+        (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+        ck_ret(c, 0, "T90 rest: 挂起 SIGUSR1（管道）");
+#if (ARKRTOS_USE_LINUX_FORK == 1) || (ARKRTOS_USE_LINUX_FUTEX == 1) || \
+    (ARKRTOS_USE_LINUX_SELECT == 1) || (ARKRTOS_USE_LINUX_SOCKET == 1)
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T90_VAL_OFF),
+                   1UL, 0UL);
+        ck(c->ret_written == 0, "T90 rest: SA_RESTART 读透明重启不写 ret");
+        ck_u(c->reg[T_UREG_ERA], 0u, "T90 rest: 透明重启不投 handler 帧");
+        ck(g_block_calls == 0, "T90 rest: 重启不睡");
+#else
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T90_VAL_OFF),
+                   1UL, 0UL);
+        ck_ret(c, -T_EINTR, "T90 rest: 无重放端口读回 -EINTR");
+#endif
+        g_frame_bytes = T_FRAME_BYTES;
+        (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+        ck_u(c->reg[T_UREG_ERA], T_HANDLER, "T90 rest: 重启前投递 handler");
+        ck_ret(c, 10, "T90 rest: handler 入口 a0=信号号（重启）");
+
+        /* 端口不支持重启：读回 -EINTR 并照常投递。
+         * 先 fresh：上一次投递进了 handler，harness 不会自动 rt_sigreturn，
+         * 该信号的屏蔽位还留着，不重置就看不到 pending。 */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_ms = 1000000u;
+        g_frame_bytes = T_FRAME_BYTES;
+        g_block_calls = 0;
+        g_restart_rc = -1;
+        (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T90 rest: 建空管道（不支持重启）");
+        u_get(T_DATA_OFF, fds, 8u);
+        ck(sig_install_flags(c, 10u, T_HANDLER, T_RESTORER, 0UL,
+                             T90_SA_RESTART) == 0,
+           "T90 rest: 端口不重启前装 SIGUSR1 handler");
+        c->reg[T_UREG_ERA] = 0u;
+        g_frame_bytes = 0u;
+        (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+        ck_ret(c, 0, "T90 rest: 再挂起 SIGUSR1");
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T90_VAL_OFF),
+                   1UL, 0UL);
+        ck_ret(c, -T_EINTR, "T90 rest: 端口不支持重启时读回 -EINTR");
+        ck_u(c->reg[T_UREG_ERA], 0u, "T90 rest: 帧不可铺时 ERA 不动");
+        g_frame_bytes = T_FRAME_BYTES;
+        (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+        ck_u(c->reg[T_UREG_ERA], T_HANDLER, "T90 rest: -EINTR 后仍进 handler");
+
+        /* 无 SA_RESTART handler：不重启 */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_ms = 1000000u;
+        g_frame_bytes = T_FRAME_BYTES;
+        g_block_calls = 0;
+        g_restart_rc = 0;
+        (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T90 rest: 建管道（无 SA_RESTART）");
+        u_get(T_DATA_OFF, fds, 8u);
+        ck(sig_install_flags(c, 10u, T_HANDLER, T_RESTORER, 0UL, 0UL) == 0,
+           "T90 rest: 安装无 SA_RESTART handler");
+        g_frame_bytes = 0u;
+        (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+        ck_ret(c, 0, "T90 rest: 挂起 SIGUSR1（无 SA_RESTART）");
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T90_VAL_OFF),
+                   1UL, 0UL);
+        ck_ret(c, -T_EINTR, "T90 rest: 无 SA_RESTART 读回 -EINTR");
+        g_frame_bytes = T_FRAME_BYTES;
+        (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+        ck_u(c->reg[T_UREG_ERA], T_HANDLER, "T90 rest: 无 SA_RESTART 仍进 handler");
+
+        /* SIG_IGN：信号在 kill 返回时就被吞掉，不打断后续阻塞读 */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_ms = 1000000u;
+        g_frame_bytes = T_FRAME_BYTES;
+        g_block_calls = 0;
+        g_restart_rc = 0;
+        (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T90 rest: 建管道（SIG_IGN）");
+        u_get(T_DATA_OFF, fds, 8u);
+        ck(sig_install_flags(c, 10u, 1UL, 0UL, 0UL, 0UL) == 0,
+           "T90 rest: 把 SIGUSR1 设为 SIG_IGN");
+        (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+        ck_ret(c, 0, "T90 rest: 挂起被忽略的 SIGUSR1");
+#if (ARKRTOS_USE_LINUX_FORK == 1) || (ARKRTOS_USE_LINUX_FUTEX == 1) || \
+    (ARKRTOS_USE_LINUX_SELECT == 1) || (ARKRTOS_USE_LINUX_SOCKET == 1)
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T90_VAL_OFF),
+                   1UL, 0UL);
+        ck(c->ret_written == 0, "T90 rest: SIG_IGN 不打断阻塞读（重放挂起）");
+        ck_u((unsigned long)g_block_calls, 1u, "T90 rest: SIG_IGN 走睡眠一次");
+#else
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T90_VAL_OFF),
+                   1UL, 0UL);
+        ck_ret(c, -T_ENOSYS, "T90 rest: 无重放端口 SIG_IGN 读回 -ENOSYS");
+#endif
+
+        /* SIG_DFL(SIGUSR1)：kill 返回路径上按信号死亡记账 */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_ms = 1000000u;
+        g_frame_bytes = T_FRAME_BYTES;
+        g_block_calls = 0;
+        g_restart_rc = 0;
+        g_exit_calls = 0;
+        g_exit_bysig = 0;
+        ck(sig_install_flags(c, 10u, 0UL, 0UL, 0UL, 0UL) == 0,
+           "T90 rest: SIGUSR1 设为 SIG_DFL");
+        (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+        ck_ret(c, 0, "T90 rest: 投递默认终止的 SIGUSR1");
+        ck_u((unsigned long)g_exit_calls, 1u, "T90 rest: SIG_DFL 退出桩记一次");
+        ck_u((unsigned long)g_exit_bysig, 10u, "T90 rest: 死亡信号为 SIGUSR1");
+        g_restart_rc = -1;
+    }
+
+    /* B. SOCKET 档：socketpair 凭证选项 */
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    {
+        int32 fds[2];
+        int32 pfd;
+
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = -1;
+        (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+                   (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+        ck_ret(c, 0, "T90 sock: socketpair 建对");
+        u_get(T_DATA_OFF, fds, 8u);
+
+        u_put32(T90_VAL_OFF, 1u);
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET,
+                    (unsigned long)T90_SO_PASSPIDFD,
+                    u_ptr(T90_VAL_OFF), 4UL);
+        ck_ret(c, 0, "T90 sock: setsockopt PASSPIDFD=1 -> 0");
+        u_put32(T90_VAL_OFF, 0xA5A5A5A5u);
+        u_put32(T90_LEN_OFF, 4u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET,
+                    (unsigned long)T90_SO_PASSPIDFD,
+                    u_ptr(T90_VAL_OFF), u_ptr(T90_LEN_OFF));
+        ck_ret(c, 0, "T90 sock: getsockopt PASSPIDFD -> 0");
+        ck_u(u_get32(T90_VAL_OFF), 1u, "T90 sock: PASSPIDFD 读回 1");
+        ck_u(u_get32(T90_LEN_OFF), 4u, "T90 sock: PASSPIDFD 长度 4");
+        u_put32(T90_VAL_OFF, 0u);
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET,
+                    (unsigned long)T90_SO_PASSPIDFD,
+                    u_ptr(T90_VAL_OFF), 4UL);
+        ck_ret(c, 0, "T90 sock: setsockopt PASSPIDFD=0 -> 0");
+        u_put32(T90_VAL_OFF, 0xA5A5A5A5u);
+        u_put32(T90_LEN_OFF, 4u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET,
+                    (unsigned long)T90_SO_PASSPIDFD,
+                    u_ptr(T90_VAL_OFF), u_ptr(T90_LEN_OFF));
+        ck_ret(c, 0, "T90 sock: getsockopt PASSPIDFD=0 -> 0");
+        ck_u(u_get32(T90_VAL_OFF), 0u, "T90 sock: PASSPIDFD 读回 0");
+
+        u_put32(T90_VAL_OFF, 1u);
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET,
+                    (unsigned long)T90_SO_PASSPIDFD,
+                    u_ptr(T90_VAL_OFF), 3UL);
+        ck_ret(c, -T_EINVAL, "T90 sock: PASSPIDFD optlen=3 -> -EINVAL");
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET,
+                    (unsigned long)T90_SO_PASSPIDFD, 0UL, 4UL);
+        ck_ret(c, -T_EFAULT, "T90 sock: PASSPIDFD optval=NULL -> -EFAULT");
+        (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET, 99UL,
+                    u_ptr(T90_VAL_OFF), 4UL);
+        ck_ret(c, -T_ENOPROTOOPT, "T90 sock: setsockopt 未知 opt -> -ENOPROTOOPT");
+
+        u_put32(T90_LEN_OFF, 4u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET,
+                    (unsigned long)T90_SO_PEERSEC,
+                    u_ptr(T90_VAL_OFF), u_ptr(T90_LEN_OFF));
+        ck_ret(c, -T_ENOPROTOOPT, "T90 sock: SO_PEERSEC -> -ENOPROTOOPT");
+
+        u_put32(T90_LEN_OFF, 4u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET,
+                    (unsigned long)T90_SO_PEERGROUPS,
+                    u_ptr(T90_VAL_OFF), u_ptr(T90_LEN_OFF));
+        ck_ret(c, 0, "T90 sock: SO_PEERGROUPS len=4 -> 0");
+        ck_u(u_get32(T90_LEN_OFF), 0u, "T90 sock: SO_PEERGROUPS 长度写回 0");
+        u_put32(T90_LEN_OFF, 2u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET,
+                    (unsigned long)T90_SO_PEERGROUPS,
+                    u_ptr(T90_VAL_OFF), u_ptr(T90_LEN_OFF));
+        ck_ret(c, -T_ERANGE, "T90 sock: SO_PEERGROUPS len=2 -> -ERANGE");
+        ck_u(u_get32(T90_LEN_OFF), 0u, "T90 sock: SO_PEERGROUPS ERANGE 写回 0");
+        u_put32(T90_LEN_OFF, 4u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET,
+                    (unsigned long)T90_SO_PEERGROUPS, 0UL, u_ptr(T90_LEN_OFF));
+        ck_ret(c, -T_EFAULT, "T90 sock: SO_PEERGROUPS val=NULL -> -EFAULT");
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET,
+                    (unsigned long)T90_SO_PEERGROUPS,
+                    u_ptr(T90_VAL_OFF), 0UL);
+        ck_ret(c, -T_EFAULT, "T90 sock: SO_PEERGROUPS lenp=NULL -> -EFAULT");
+
+        u_put32(T90_LEN_OFF, 0u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET,
+                    (unsigned long)T90_SO_PEERPIDFD, 0UL, u_ptr(T90_LEN_OFF));
+        ck_ret(c, 0, "T90 sock: SO_PEERPIDFD len=0 -> 0");
+        ck_u(u_get32(T90_LEN_OFF), 0u, "T90 sock: SO_PEERPIDFD len=0 写回 0");
+        u_put32(T90_LEN_OFF, 4u);
+        u_put32(T90_VAL_OFF, 0xFFFFFFFFu);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET,
+                    (unsigned long)T90_SO_PEERPIDFD,
+                    u_ptr(T90_VAL_OFF), u_ptr(T90_LEN_OFF));
+        ck_ret(c, 0, "T90 sock: SO_PEERPIDFD len=4 -> 0");
+        pfd = (int32)u_get32(T90_VAL_OFF);
+        ck(pfd >= 3, "T90 sock: SO_PEERPIDFD 返回有效 fd");
+        ck_u(u_get32(T90_LEN_OFF), 4u, "T90 sock: SO_PEERPIDFD 写回长度 4");
+        (void)call(c, T_NR_CLOSE, (unsigned long)pfd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T90 sock: 关闭 SO_PEERPIDFD 返回的 fd");
+        u_put32(T90_LEN_OFF, 2u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET,
+                    (unsigned long)T90_SO_PEERPIDFD,
+                    u_ptr(T90_VAL_OFF), u_ptr(T90_LEN_OFF));
+        ck_ret(c, 0, "T90 sock: SO_PEERPIDFD len=2 截断 -> 0");
+        ck_u(u_get32(T90_LEN_OFF), 2u, "T90 sock: SO_PEERPIDFD 截断写回 2");
+        u_put32(T90_LEN_OFF, 4u);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET,
+                    (unsigned long)T90_SO_PEERPIDFD, 0UL, u_ptr(T90_LEN_OFF));
+        ck_ret(c, -T_EFAULT, "T90 sock: SO_PEERPIDFD val=NULL -> -EFAULT");
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET,
+                    (unsigned long)T90_SO_PEERPIDFD,
+                    u_ptr(T90_VAL_OFF), 0UL);
+        ck_ret(c, -T_EFAULT, "T90 sock: SO_PEERPIDFD lenp=NULL -> -EFAULT");
+        u_put32(T90_LEN_OFF, 0xFFFFFFFFu);
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET,
+                    (unsigned long)T90_SO_PEERPIDFD,
+                    u_ptr(T90_VAL_OFF), u_ptr(T90_LEN_OFF));
+        ck_ret(c, -T_EINVAL, "T90 sock: SO_PEERPIDFD len=-1 -> -EINVAL");
+
+        /* 截断分支留下的一枚 pidfd 先关掉，释放槽位 */
+        pfd = (int32)(u_get32(T90_VAL_OFF) & 0xFFFFu);
+        (void)call(c, T_NR_CLOSE, (unsigned long)pfd, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T90 sock: 关闭截断用例留下的 pidfd");
+
+        /* 拷贝失败与 pidfd 槽位边界 */
+        u_put32(T90_LEN_OFF, 4u);
+        g_from_budget = 0;
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET,
+                    (unsigned long)T90_SO_PEERGROUPS,
+                    u_ptr(T90_VAL_OFF), u_ptr(T90_LEN_OFF));
+        g_from_budget = -1;
+        ck_ret(c, -T_EFAULT, "T90 sock: SO_PEERGROUPS lenp 读取失败 -> -EFAULT");
+        u_put32(T90_LEN_OFF, 2u);
+        g_to_budget = 0;
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET,
+                    (unsigned long)T90_SO_PEERGROUPS,
+                    u_ptr(T90_VAL_OFF), u_ptr(T90_LEN_OFF));
+        g_to_budget = -1;
+        ck_ret(c, -T_EFAULT, "T90 sock: SO_PEERGROUPS ERANGE 长度写回失败 -> -EFAULT");
+        u_put32(T90_LEN_OFF, 4u);
+        g_to_budget = 0;
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET,
+                    (unsigned long)T90_SO_PEERGROUPS,
+                    u_ptr(T90_VAL_OFF), u_ptr(T90_LEN_OFF));
+        g_to_budget = -1;
+        ck_ret(c, -T_EFAULT, "T90 sock: SO_PEERGROUPS 成功路径写回失败 -> -EFAULT");
+        u_put32(T90_LEN_OFF, 4u);
+        g_from_budget = 0;
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET,
+                    (unsigned long)T90_SO_PEERPIDFD,
+                    u_ptr(T90_VAL_OFF), u_ptr(T90_LEN_OFF));
+        g_from_budget = -1;
+        ck_ret(c, -T_EFAULT, "T90 sock: SO_PEERPIDFD lenp 读取失败 -> -EFAULT");
+        u_put32(T90_LEN_OFF, 0u);
+        g_to_budget = 0;
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET,
+                    (unsigned long)T90_SO_PEERPIDFD,
+                    u_ptr(T90_VAL_OFF), u_ptr(T90_LEN_OFF));
+        g_to_budget = -1;
+        ck_ret(c, -T_EFAULT, "T90 sock: SO_PEERPIDFD len=0 写回失败 -> -EFAULT");
+        u_put32(T90_LEN_OFF, 4u);
+        g_to_budget = 0;
+        (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                    (unsigned long)T_SOL_SOCKET,
+                    (unsigned long)T90_SO_PEERPIDFD,
+                    u_ptr(T90_VAL_OFF), u_ptr(T90_LEN_OFF));
+        g_to_budget = -1;
+        ck_ret(c, -T_EFAULT, "T90 sock: SO_PEERPIDFD 写回失败回收 fd -> -EFAULT");
+
+        {
+            int32 pfd1;
+            int32 pfd2;
+            int32 pfd3;
+            int32 sfds[2];
+
+            u_put32(T90_LEN_OFF, 4u);
+            u_put32(T90_VAL_OFF, 0xFFFFFFFFu);
+            (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                        (unsigned long)T_SOL_SOCKET,
+                        (unsigned long)T90_SO_PEERPIDFD,
+                        u_ptr(T90_VAL_OFF), u_ptr(T90_LEN_OFF));
+            ck_ret(c, 0, "T90 sock: 第一枚 pidfd -> 0");
+            pfd1 = (int32)u_get32(T90_VAL_OFF);
+            ck(pfd1 >= 3, "T90 sock: 第一枚 pidfd 有效");
+            u_put32(T90_LEN_OFF, 4u);
+            u_put32(T90_VAL_OFF, 0xFFFFFFFFu);
+            (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                        (unsigned long)T_SOL_SOCKET,
+                        (unsigned long)T90_SO_PEERPIDFD,
+                        u_ptr(T90_VAL_OFF), u_ptr(T90_LEN_OFF));
+            ck_ret(c, 0, "T90 sock: 第二枚 pidfd -> 0");
+            pfd2 = (int32)u_get32(T90_VAL_OFF);
+            ck((pfd2 >= 3) && (pfd2 != pfd1), "T90 sock: 第二枚 pidfd 有效且不同于第一枚");
+            u_put32(T90_LEN_OFF, 4u);
+            (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                        (unsigned long)T_SOL_SOCKET,
+                        (unsigned long)T90_SO_PEERPIDFD,
+                        u_ptr(T90_VAL_OFF), u_ptr(T90_LEN_OFF));
+            ck_ret(c, -T_ENFILE, "T90 sock: pidfd 槽满第三枚 -> -ENFILE");
+            (void)call(c, T_NR_CLOSE, (unsigned long)pfd1, 0UL, 0UL, 0UL);
+            ck_ret(c, 0, "T90 sock: 关第一枚 pidfd");
+            (void)call(c, T_NR_CLOSE, (unsigned long)pfd2, 0UL, 0UL, 0UL);
+            ck_ret(c, 0, "T90 sock: 关第二枚 pidfd");
+            u_put32(T90_LEN_OFF, 4u);
+            (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                        (unsigned long)T_SOL_SOCKET,
+                        (unsigned long)T90_SO_PEERPIDFD,
+                        u_ptr(T90_VAL_OFF), u_ptr(T90_LEN_OFF));
+            ck_ret(c, 0, "T90 sock: 释放后再取 pidfd -> 0");
+            pfd3 = (int32)u_get32(T90_VAL_OFF);
+            ck(pfd3 >= 3, "T90 sock: 第三枚 pidfd 有效");
+            (void)call(c, T_NR_CLOSE, (unsigned long)pfd3, 0UL, 0UL, 0UL);
+            ck_ret(c, 0, "T90 sock: 关第三枚 pidfd");
+
+            /* fd 表满：pidfd_new_for 里的 lx_fd_install 失败回滚槽位 */
+            {
+                int32 fullfd[6];
+                int32 k;
+
+                for(k = 0; k < 3; k++)
+                {
+                    u_put32(T_DATA_OFF, 0xFFFFFFFFu);
+                    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+                    ck_ret(c, 0, "T90 sock: 填满 fd 表用 pipe2 -> 0");
+                    u_get(T_DATA_OFF, &fullfd[k * 2], 8u);
+                }
+                u_put32(T90_LEN_OFF, 4u);
+                u_put32(T90_VAL_OFF, 0xFFFFFFFFu);
+                (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                            (unsigned long)T_SOL_SOCKET,
+                            (unsigned long)T90_SO_PEERPIDFD,
+                            u_ptr(T90_VAL_OFF), u_ptr(T90_LEN_OFF));
+                ck_ret(c, -T_ENFILE, "T90 sock: fd 表满 PEERPIDFD -> -ENFILE");
+                for(k = 0; k < 6; k++)
+                {
+                    (void)call(c, T_NR_CLOSE, (unsigned long)fullfd[k],
+                               0UL, 0UL, 0UL);
+                    ck_ret(c, 0, "T90 sock: 关填表 pipe fd");
+                }
+                /* 回滚释放了 pidfd 槽：连续两次都能成功（槽 0 没泄漏） */
+                for(k = 0; k < 2; k++)
+                {
+                    u_put32(T90_LEN_OFF, 4u);
+                    u_put32(T90_VAL_OFF, 0xFFFFFFFFu);
+                    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                                (unsigned long)T_SOL_SOCKET,
+                                (unsigned long)T90_SO_PEERPIDFD,
+                                u_ptr(T90_VAL_OFF), u_ptr(T90_LEN_OFF));
+                    ck_ret(c, 0, "T90 sock: 填表失败回滚后再取 pidfd -> 0");
+                    pfd1 = (int32)u_get32(T90_VAL_OFF);
+                    ck(pfd1 >= 3, "T90 sock: 回滚后再取 pidfd 有效");
+                    (void)call(c, T_NR_CLOSE, (unsigned long)pfd1, 0UL, 0UL, 0UL);
+                    ck_ret(c, 0, "T90 sock: 关回滚后再取的 pidfd");
+                }
+            }
+
+            arkrtos_current_task_id = 0;
+            (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+                       (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+            arkrtos_current_task_id = 7;
+            ck_ret(c, 0, "T90 sock: 无身份时建 socketpair（peer_pid 快照 0）");
+            u_get(T_DATA_OFF, sfds, 8u);
+            u_put32(T90_LEN_OFF, 4u);
+            (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)sfds[0],
+                        (unsigned long)T_SOL_SOCKET,
+                        (unsigned long)T90_SO_PEERPIDFD,
+                        u_ptr(T90_VAL_OFF), u_ptr(T90_LEN_OFF));
+            ck_ret(c, 0, "T90 sock: peer_pid=0 回落自身 -> 0");
+            pfd1 = (int32)u_get32(T90_VAL_OFF);
+            ck(pfd1 >= 3, "T90 sock: 回落自身返回有效 pidfd");
+            (void)call(c, T_NR_CLOSE, (unsigned long)pfd1, 0UL, 0UL, 0UL);
+            ck_ret(c, 0, "T90 sock: 关回落自身的 pidfd");
+            arkrtos_current_task_id = 0;
+            u_put32(T90_LEN_OFF, 4u);
+            (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)sfds[0],
+                        (unsigned long)T_SOL_SOCKET,
+                        (unsigned long)T90_SO_PEERPIDFD,
+                        u_ptr(T90_VAL_OFF), u_ptr(T90_LEN_OFF));
+            arkrtos_current_task_id = 7;
+            ck_ret(c, -T_ESRCH, "T90 sock: 无任务身份 PEERPIDFD 无 pid 可用 -> -ESRCH");
+            (void)call(c, T_NR_CLOSE, (unsigned long)sfds[0], 0UL, 0UL, 0UL);
+            ck_ret(c, 0, "T90 sock: 关无身份 socketpair 端点 0");
+            (void)call(c, T_NR_CLOSE, (unsigned long)sfds[1], 0UL, 0UL, 0UL);
+            ck_ret(c, 0, "T90 sock: 关无身份 socketpair 端点 1");
+        }
+    }
+#endif /* ARKRTOS_USE_LINUX_SOCKET == 1 */
+
+    /* C. FORK 档：ptrace 子集与作业控制 */
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    {
+        uint32 mask;
+        uint8  pat;
+        uint32 st;
+
+        t77_setup(c);
+        (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+        ck_ret(c, 0, "T90 pt: ATTACH 2 -> 0");
+
+        u_put64(T90_MASK_OFF, (1ULL << 9) | (1ULL << 8) | (1ULL << 18));
+        (void)t77_call(c, T77_SETSIGMASK, 2, 8UL, u_ptr(T90_MASK_OFF));
+        ck_ret(c, 0, "T90 pt: SETSIGMASK -> 0");
+        u_put64(T90_MASK_OFF, 0xFFFFFFFFFFFFFFFFull);
+        (void)t77_call(c, T77_GETSIGMASK, 2, 8UL, u_ptr(T90_MASK_OFF));
+        ck_ret(c, 0, "T90 pt: GETSIGMASK -> 0");
+        mask = u_get32(T90_MASK_OFF);
+        ck_u(mask, 0x200u, "T90 pt: GETSIGMASK 保留 SIGUSR1、清 KILL/STOP");
+        ck_u(u_get32(T90_MASK_OFF + 4u), 0u, "T90 pt: GETSIGMASK 高 32 位为 0");
+        (void)t77_call(c, T77_GETSIGMASK, 2, 4UL, u_ptr(T90_MASK_OFF));
+        ck_ret(c, -T_EINVAL, "T90 pt: GETSIGMASK addr!=8 -> -EINVAL");
+        (void)t77_call(c, T77_SETSIGMASK, 2, 4UL, u_ptr(T90_MASK_OFF));
+        ck_ret(c, -T_EINVAL, "T90 pt: SETSIGMASK addr!=8 -> -EINVAL");
+        (void)t77_call(c, T77_GETSIGMASK, 2, 8UL, 0UL);
+        ck_ret(c, -T_EFAULT, "T90 pt: GETSIGMASK data=NULL -> -EFAULT");
+        (void)t77_call(c, T77_SETSIGMASK, 2, 8UL, 0UL);
+        ck_ret(c, -T_EFAULT, "T90 pt: SETSIGMASK data=NULL -> -EFAULT");
+
+        memset(&g_user[T90_VAL_OFF], 0xAA, 8u);
+        (void)t77_call(c, T77_GETEVENTMSG, 2, 0UL, u_ptr(T90_VAL_OFF));
+        ck_ret(c, 0, "T90 pt: GETEVENTMSG -> 0");
+        ck_u(u_get32(T90_VAL_OFF), 0u, "T90 pt: GETEVENTMSG 写 0");
+        (void)t77_call(c, T77_GETEVENTMSG, 2, 0UL, 0UL);
+        ck_ret(c, -T_EFAULT, "T90 pt: GETEVENTMSG data=NULL -> -EFAULT");
+
+        (void)t77_call(c, T77_SECCOMP_GET_FILTER, 2, 0UL, 0UL);
+        ck_ret(c, -T_EACCES, "T90 pt: SECCOMP_GET_FILTER -> -EACCES");
+        (void)t77_call(c, T77_SECCOMP_GET_METADATA, 2, 0UL, 0UL);
+        ck_ret(c, -T_EACCES, "T90 pt: SECCOMP_GET_METADATA -> -EACCES");
+
+        (void)t77_call(c, T77_INTERRUPT, 2, 0UL, 0UL);
+        ck_ret(c, 0, "T90 pt: INTERRUPT 2 -> 0");
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        arkrtos_current_task_id = 2;
+        (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+        ck(c->ret_written == 0, "T90 pt: 目标入口停点挂起");
+        arkrtos_current_task_id = 7;
+
+        memset(&g_user[T90_SI_OFF], 0, 128u);
+        (void)t77_call(c, T77_GETSIGINFO, 2, 0UL, u_ptr(T90_SI_OFF));
+        ck_ret(c, 0, "T90 pt: GETSIGINFO -> 0");
+        ck_u(u_get32(T90_SI_OFF + 0u), (unsigned long)T77_SIGTRAP_S,
+             "T90 pt: GETSIGINFO signo=INTERRUPT 的 SIGTRAP");
+        (void)t77_call(c, T77_GETSIGINFO, 2, 0UL, 0UL);
+        ck_ret(c, -T_EFAULT, "T90 pt: GETSIGINFO data=NULL -> -EFAULT");
+        (void)t77_call(c, T77_SETSIGINFO, 2, 0UL, 0UL);
+        ck_ret(c, -T_EFAULT, "T90 pt: SETSIGINFO data=NULL -> -EFAULT");
+
+        for(i = 0u; i < 128u; i++)
+        {
+            g_user[T90_SI_OFF + i] = (uint8)(i ^ 0x5Au);
+        }
+        (void)t77_call(c, T77_SETSIGINFO, 2, 0UL, u_ptr(T90_SI_OFF));
+        ck_ret(c, 0, "T90 pt: SETSIGINFO -> 0");
+        memset(&g_user[T90_SI2_OFF], 0, 128u);
+        (void)t77_call(c, T77_GETSIGINFO, 2, 0UL, u_ptr(T90_SI2_OFF));
+        ck_ret(c, 0, "T90 pt: GETSIGINFO 读回 SETSIGINFO -> 0");
+        pat = 1u;
+        for(i = 0u; i < 128u; i++)
+        {
+            if(g_user[T90_SI2_OFF + i] != (uint8)(i ^ 0x5Au))
+            {
+                pat = 0u;
+                break;
+            }
+        }
+        ck(pat != 0u, "T90 pt: GETSIGINFO 128 字节原样读回");
+
+        /* 作业控制：SIGSTOP 停住、wait4/waitid 上报、SIGCONT 继续、SIGKILL 清停 */
+        t77_setup(c);
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        g_exit_calls = 0;
+        g_exit_bysig = 0;
+        (void)call(c, T_NR_KILL, 2UL, 19UL, 0UL, 0UL);
+        ck_ret(c, 0, "T90 job: 向子任务 2 发 SIGSTOP");
+        arkrtos_current_task_id = 2;
+        (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 2, "T90 job: 子任务 2 getpid 返回值已写");
+        ck_u((unsigned long)g_block_calls, 1u, "T90 job: SIGSTOP 挂起睡一次");
+        st = arkrtos_linux_abi_job_state(2);
+        ck_u((unsigned long)(st & 0x7u), 1u, "T90 job: job_state stopped=1");
+        ck_u((unsigned long)((st >> 8) & 0xFFu), 19u, "T90 job: stop_sig=19");
+        ck((st & 0x10000u) != 0u, "T90 job: entry_resume=1");
+        arkrtos_current_task_id = 7;
+        (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+                   (unsigned long)(T_WNOHANG | T_WSTOPPED), 0UL);
+        ck_ret(c, 2, "T90 job: wait4 WUNTRACED 报停住子进程");
+        ck_u(u_get32(T77_STATUS_OFF), (19UL << 8) | 0x7Fu,
+             "T90 job: 停住状态字 (19<<8)|0x7f");
+        ck((arkrtos_linux_abi_job_state(2) & 2u) != 0u,
+           "T90 job: reported=1");
+        (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+                   (unsigned long)(T_WNOHANG | T_WSTOPPED), 0UL);
+        ck_ret(c, 0, "T90 job: 已报停住不重报");
+
+        /* 停住状态下再次进系统调用：入口重放端口成功，继续睡、不写回 */
+        arkrtos_current_task_id = 2;
+        g_block_calls = 0;
+        (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+        ck(c->ret_written == 0, "T90 job: 停住入口重放成功不写回");
+        ck_u((unsigned long)g_block_calls, 1u, "T90 job: 停住入口重放成功再睡一次");
+        ck((arkrtos_linux_abi_job_state(2) & 1u) != 0u,
+           "T90 job: 入口重放成功仍保持停住");
+        arkrtos_current_task_id = 7;
+
+        (void)call(c, T_NR_KILL, 2UL, 18UL, 0UL, 0UL);
+        ck_ret(c, 0, "T90 job: 向停住子任务发 SIGCONT");
+        st = arkrtos_linux_abi_job_state(2);
+        ck((st & 1u) == 0u, "T90 job: SIGCONT 清 stopped");
+        ck((st & 4u) != 0u, "T90 job: SIGCONT 置 cont_pending");
+        (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+                   (unsigned long)(T_WNOHANG | T_WCONTINUED), 0UL);
+        ck_ret(c, 2, "T90 job: wait4 WCONTINUED 报继续");
+        ck_u(u_get32(T77_STATUS_OFF), 0xFFFFu, "T90 job: 继续状态字 0xFFFF");
+        ck((arkrtos_linux_abi_job_state(2) & 4u) == 0u,
+           "T90 job: wait4 消费 cont_pending");
+        arkrtos_current_task_id = 2;
+        (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 2, "T90 job: 继续后入口重放写回原返回值 2");
+        ck((arkrtos_linux_abi_job_state(2) & 0x10000u) == 0u,
+           "T90 job: 重放后 entry_resume 清 0");
+        arkrtos_current_task_id = 7;
+
+        (void)call(c, T_NR_KILL, 2UL, 19UL, 0UL, 0UL);
+        ck_ret(c, 0, "T90 job: 再发 SIGSTOP");
+        arkrtos_current_task_id = 2;
+        (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+        arkrtos_current_task_id = 7;
+        memset(&g_user[T13_INFO_OFF], 0xFF, 32u);
+        (void)call5(c, T_NR_WAITID, (unsigned long)T90_P_PID, 2UL,
+                    u_ptr(T13_INFO_OFF),
+                    (unsigned long)(T_WEXITED | T_WSTOPPED | T_WNOHANG), 0UL);
+        ck_ret(c, 0, "T90 job: waitid(WSTOPPED) 报停住 -> 0");
+        ck_u(u_get32(T13_INFO_OFF + 8u), (unsigned long)T90_CLD_STOPPED,
+             "T90 job: waitid si_code=CLD_STOPPED");
+        ck_u(u_get32(T13_INFO_OFF + T13_SI_STATUS), 19u,
+             "T90 job: waitid si_status=19");
+        ck_u(u_get32(T13_INFO_OFF + T13_SI_PID), 2u, "T90 job: waitid si_pid=2");
+
+        (void)call(c, T_NR_KILL, 2UL, 18UL, 0UL, 0UL);
+        ck_ret(c, 0, "T90 job: 再发 SIGCONT");
+        memset(&g_user[T13_INFO_OFF], 0xFF, 32u);
+        (void)call5(c, T_NR_WAITID, (unsigned long)T90_P_PID, 2UL,
+                    u_ptr(T13_INFO_OFF),
+                    (unsigned long)(T_WEXITED | T_WCONTINUED | T_WNOHANG), 0UL);
+        ck_ret(c, 0, "T90 job: waitid(WCONTINUED) 报继续 -> 0");
+        ck_u(u_get32(T13_INFO_OFF + 8u), (unsigned long)T90_CLD_CONTINUED,
+             "T90 job: waitid si_code=CLD_CONTINUED");
+        ck_u(u_get32(T13_INFO_OFF + T13_SI_STATUS), 18u,
+             "T90 job: waitid si_status=SIGCONT");
+        ck_u(u_get32(T13_INFO_OFF + T13_SI_PID), 2u,
+             "T90 job: waitid cont si_pid=2");
+        arkrtos_current_task_id = 2;
+        (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 2, "T90 job: waitid 继续后重放返回 2");
+        arkrtos_current_task_id = 7;
+
+        (void)call(c, T_NR_KILL, 2UL, 19UL, 0UL, 0UL);
+        ck_ret(c, 0, "T90 job: 第三次发 SIGSTOP");
+        arkrtos_current_task_id = 2;
+        (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+        arkrtos_current_task_id = 7;
+        st = arkrtos_linux_abi_job_state(2);
+        ck((st & 1u) != 0u, "T90 job: 再次停住");
+        (void)call(c, T_NR_KILL, 2UL, 9UL, 0UL, 0UL);
+        ck_ret(c, 0, "T90 job: 向停住子任务发 SIGKILL");
+        st = arkrtos_linux_abi_job_state(2);
+        ck(((st & 1u) == 0u) && ((st & 4u) == 0u),
+           "T90 job: SIGKILL 清 stopped/cont");
+        g_exit_calls = 0;
+        g_exit_bysig = 0;
+        arkrtos_current_task_id = 2;
+        (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+        ck_u((unsigned long)g_exit_calls, 1u, "T90 job: SIGKILL 入口重放后退出一次");
+        ck_u((unsigned long)g_exit_bysig, 9u, "T90 job: 退出信号为 SIGKILL");
+        arkrtos_current_task_id = 7;
+
+        t77_setup(c);
+        g_restart_rc = -1;
+        g_block_calls = 0;
+        ck_u((unsigned long)arkrtos_linux_abi_stop_ignored(), 0u,
+             "T90 job: fresh 后 stop_ignored=0");
+        (void)call(c, T_NR_KILL, 2UL, 19UL, 0UL, 0UL);
+        ck_ret(c, 0, "T90 job: 发 SIGSTOP（无重放端口）");
+        arkrtos_current_task_id = 2;
+        (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 2, "T90 job: 无重放端口 getpid 正常返回");
+        ck_u((unsigned long)arkrtos_linux_abi_stop_ignored(), 1u,
+             "T90 job: stop_ignored 计数 1");
+        ck_u(arkrtos_linux_abi_job_state(2), 0u,
+             "T90 job: 停住状态回滚为 0");
+        ck(g_block_calls == 0, "T90 job: 无重放端口不睡");
+        arkrtos_current_task_id = 7;
+
+        /* ptrace 未跟踪目标与拷贝失败边界 */
+        {
+            t77_setup(c);
+
+            (void)t77_call(c, T77_GETSIGMASK, 2, 8UL, u_ptr(T90_MASK_OFF));
+            ck_ret(c, -T_ESRCH, "T90 pt: 未跟踪 GETSIGMASK -> -ESRCH");
+            (void)t77_call(c, T77_SETSIGMASK, 2, 8UL, u_ptr(T90_MASK_OFF));
+            ck_ret(c, -T_ESRCH, "T90 pt: 未跟踪 SETSIGMASK -> -ESRCH");
+            (void)t77_call(c, T77_GETSIGINFO, 2, 0UL, u_ptr(T90_SI_OFF));
+            ck_ret(c, -T_ESRCH, "T90 pt: 未跟踪 GETSIGINFO -> -ESRCH");
+            (void)t77_call(c, T77_SETSIGINFO, 2, 0UL, u_ptr(T90_SI_OFF));
+            ck_ret(c, -T_ESRCH, "T90 pt: 未跟踪 SETSIGINFO -> -ESRCH");
+            (void)t77_call(c, T77_GETEVENTMSG, 2, 0UL, u_ptr(T90_VAL_OFF));
+            ck_ret(c, -T_ESRCH, "T90 pt: 未跟踪 GETEVENTMSG -> -ESRCH");
+
+            (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+            ck_ret(c, 0, "T90 pt: 再 ATTACH 2 -> 0");
+            u_put64(T90_MASK_OFF, 0ULL);
+            g_to_budget = 0;
+            (void)t77_call(c, T77_GETSIGMASK, 2, 8UL, u_ptr(T90_MASK_OFF));
+            g_to_budget = -1;
+            ck_ret(c, -T_EFAULT, "T90 pt: GETSIGMASK 写回失败 -> -EFAULT");
+            g_from_budget = 0;
+            (void)t77_call(c, T77_SETSIGMASK, 2, 8UL, u_ptr(T90_MASK_OFF));
+            g_from_budget = -1;
+            ck_ret(c, -T_EFAULT, "T90 pt: SETSIGMASK 读取失败 -> -EFAULT");
+            g_to_budget = 0;
+            (void)t77_call(c, T77_GETSIGINFO, 2, 0UL, u_ptr(T90_SI_OFF));
+            g_to_budget = -1;
+            ck_ret(c, -T_EFAULT, "T90 pt: GETSIGINFO 写回失败 -> -EFAULT");
+            g_from_budget = 0;
+            (void)t77_call(c, T77_SETSIGINFO, 2, 0UL, u_ptr(T90_SI_OFF));
+            g_from_budget = -1;
+            ck_ret(c, -T_EFAULT, "T90 pt: SETSIGINFO 读取失败 -> -EFAULT");
+            g_to_budget = 0;
+            (void)t77_call(c, T77_GETEVENTMSG, 2, 0UL, u_ptr(T90_VAL_OFF));
+            g_to_budget = -1;
+            ck_ret(c, -T_EFAULT, "T90 pt: GETEVENTMSG 写回失败 -> -EFAULT");
+        }
+
+        /* ptrace 目标由别的任务跟踪：当前不是 tracer */
+        {
+            t77_setup(c);
+            arkrtos_current_task_id = 2;
+            (void)t77_call(c, T77_SEIZE, 7, 0UL, 0UL);
+            ck_ret(c, 0, "T90 pt: 任务 2 SEIZE 7 -> 0");
+            arkrtos_current_task_id = 7;
+            (void)t77_call(c, T77_GETSIGMASK, 7, 8UL, u_ptr(T90_MASK_OFF));
+            ck_ret(c, -T_ESRCH, "T90 pt: 非 tracer GETSIGMASK -> -ESRCH");
+            (void)t77_call(c, T77_SETSIGMASK, 7, 8UL, u_ptr(T90_MASK_OFF));
+            ck_ret(c, -T_ESRCH, "T90 pt: 非 tracer SETSIGMASK -> -ESRCH");
+            (void)t77_call(c, T77_GETSIGINFO, 7, 0UL, u_ptr(T90_SI_OFF));
+            ck_ret(c, -T_ESRCH, "T90 pt: 非 tracer GETSIGINFO -> -ESRCH");
+            (void)t77_call(c, T77_SETSIGINFO, 7, 0UL, u_ptr(T90_SI_OFF));
+            ck_ret(c, -T_ESRCH, "T90 pt: 非 tracer SETSIGINFO -> -ESRCH");
+            (void)t77_call(c, T77_GETEVENTMSG, 7, 0UL, u_ptr(T90_VAL_OFF));
+            ck_ret(c, -T_ESRCH, "T90 pt: 非 tracer GETEVENTMSG -> -ESRCH");
+            t77_setup(c);
+        }
+
+        /* 作业状态观测钩子：越界任务号回 0 */
+        ck_u((unsigned long)arkrtos_linux_abi_job_state(0), 0u,
+             "T90 job: job_state(0) 越界回 0");
+        ck_u((unsigned long)arkrtos_linux_abi_job_state(
+                 (int32)ARKRTOS_TASK_MAX_NUM + 1), 0u,
+             "T90 job: job_state(MAX+1) 越界回 0");
+
+        /* wait4 状态写回失败：不置 reported，重试仍能报停住 */
+        {
+            t77_setup(c);
+            g_restart_rc = 0;
+            g_block_calls = 0;
+            (void)call(c, T_NR_KILL, 2UL, 19UL, 0UL, 0UL);
+            ck_ret(c, 0, "T90 job: 写回失败场景发 SIGSTOP");
+            arkrtos_current_task_id = 2;
+            (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+            ck_ret(c, 2, "T90 job: 写回失败场景子任务停住");
+            arkrtos_current_task_id = 7;
+            g_to_budget = 0;
+            (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+                       (unsigned long)(T_WNOHANG | T_WSTOPPED), 0UL);
+            g_to_budget = -1;
+            ck_ret(c, -T_EFAULT, "T90 job: wait4 状态写回失败 -> -EFAULT");
+            ck((arkrtos_linux_abi_job_state(2) & 2u) == 0u,
+               "T90 job: 写回失败不置 reported");
+            (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+                       (unsigned long)(T_WNOHANG | T_WSTOPPED), 0UL);
+            ck_ret(c, 2, "T90 job: 重试 wait4 正常报停住");
+            ck((arkrtos_linux_abi_job_state(2) & 2u) != 0u,
+               "T90 job: 重试后 reported=1");
+        }
+
+        /* 入口停住但端口不支持重放：清状态并回 -ENOSYS */
+        {
+            t77_setup(c);
+            g_restart_rc = 0;
+            g_block_calls = 0;
+            (void)call(c, T_NR_KILL, 2UL, 19UL, 0UL, 0UL);
+            ck_ret(c, 0, "T90 job: 入口回滚场景发 SIGSTOP");
+            arkrtos_current_task_id = 2;
+            (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+            ck_ret(c, 2, "T90 job: 入口回滚场景首次停住写回 2");
+            ck((arkrtos_linux_abi_job_state(2) & 1u) != 0u,
+               "T90 job: 入口回滚场景 stopped=1");
+            arkrtos_current_task_id = 7;
+            g_restart_rc = -1;
+            arkrtos_current_task_id = 2;
+            (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+            ck_ret(c, -T_ENOSYS, "T90 job: 入口停住无重放端口 -> -ENOSYS");
+            ck_u((unsigned long)arkrtos_linux_abi_job_state(2), 0u,
+                 "T90 job: 入口回滚清停住状态");
+            arkrtos_current_task_id = 7;
+            g_restart_rc = -1;
+        }
+
+        /* SA_RESTART 判定：低位 SIG_IGN（再配 DFL）跳过，高位 SA_RESTART handler 命中 */
+        {
+            int32 fds2[2];
+
+            t77_setup(c);
+            arkrtos_current_task_id = 7;
+            g_ms = 1000000u;
+            g_restart_rc = -1;
+            g_block_calls = 0;
+            g_frame_bytes = T_FRAME_BYTES;
+            (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+            ck_ret(c, 0, "T90 rest: 重启判定建空管道");
+            u_get(T_DATA_OFF, fds2, 8u);
+            ck(sig_install_flags(c, 10u, 1UL, 0UL, 0UL, 0UL) == 0,
+               "T90 rest: 重启判定 SIGUSR1=SIG_IGN");
+            ck(sig_install_flags(c, 29u, T_HANDLER, T_RESTORER, 0UL,
+                                 T90_SA_RESTART) == 0,
+               "T90 rest: 重启判定 SIGIO 带 SA_RESTART handler");
+            arkrtos_current_task_id = 2;
+            (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+            ck_ret(c, 0, "T90 rest: 任务 2 向 7 挂起 SIGUSR1(IGN)");
+            (void)call(c, T_NR_KILL, 7UL, 29UL, 0UL, 0UL);
+            ck_ret(c, 0, "T90 rest: 任务 2 向 7 挂起 SIGIO");
+            arkrtos_current_task_id = 7;
+            g_frame_bytes = 0u;
+            (void)call(c, T_NR_READ, (unsigned long)fds2[0],
+                       u_ptr(T90_VAL_OFF), 1UL, 0UL);
+            ck_ret(c, -T_EINTR, "T90 rest: IGN 在前 SA_RESTART 在后读回 -EINTR");
+            g_frame_bytes = T_FRAME_BYTES;
+
+            t77_setup(c);
+            arkrtos_current_task_id = 7;
+            g_ms = 1000000u;
+            g_restart_rc = -1;
+            g_block_calls = 0;
+            g_frame_bytes = T_FRAME_BYTES;
+            (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+            ck_ret(c, 0, "T90 rest: DFL 判定建空管道");
+            u_get(T_DATA_OFF, fds2, 8u);
+            ck(sig_install_flags(c, 29u, T_HANDLER, T_RESTORER, 0UL,
+                                 T90_SA_RESTART) == 0,
+               "T90 rest: DFL 判定 SIGIO 带 SA_RESTART handler");
+            arkrtos_current_task_id = 2;
+            (void)call(c, T_NR_KILL, 7UL, 17UL, 0UL, 0UL);
+            ck_ret(c, 0, "T90 rest: 任务 2 向 7 挂起 SIGCHLD(DFL)");
+            (void)call(c, T_NR_KILL, 7UL, 29UL, 0UL, 0UL);
+            ck_ret(c, 0, "T90 rest: 任务 2 向 7 挂起 SIGIO(DFL 场景)");
+            arkrtos_current_task_id = 7;
+            g_frame_bytes = 0u;
+            (void)call(c, T_NR_READ, (unsigned long)fds2[0],
+                       u_ptr(T90_VAL_OFF), 1UL, 0UL);
+            ck_ret(c, -T_EINTR, "T90 rest: DFL 在前 SA_RESTART 在后读回 -EINTR");
+            g_frame_bytes = T_FRAME_BYTES;
+        }
+
+        /* 停住且有 wait4 登记：非 CONT/KILL 信号也唤醒目标 */
+        {
+            t77_setup(c);
+            g_restart_rc = 0;
+            g_block_calls = 0;
+            g_wake_calls = 0;
+            g_wake_last = 0;
+            g_elf_fork_child = 3;
+            t13_tcb_set(3, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+            arkrtos_task_table[2].generation = 0u;
+            arkrtos_current_task_id = 2;
+            (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+            ck_ret(c, 3, "T90 job: 任务 2 clone 出子任务 3");
+            g_block_calls = 0;
+            (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF), 0UL, 0UL);
+            ck_u((unsigned long)g_block_calls, 1u,
+                 "T90 job: 任务 2 wait4 登记并睡一次");
+            arkrtos_current_task_id = 7;
+            (void)call(c, T_NR_KILL, 2UL, 19UL, 0UL, 0UL);
+            ck_ret(c, 0, "T90 job: wait 场景向 2 发 SIGSTOP");
+            arkrtos_current_task_id = 2;
+            (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+            ck_ret(c, 2, "T90 job: wait 场景子任务 2 停住");
+            arkrtos_current_task_id = 7;
+            ck((arkrtos_linux_abi_job_state(2) & 1u) != 0u,
+               "T90 job: wait 场景 stopped=1");
+            g_wake_calls = 0;
+            g_wake_last = 0;
+            (void)call(c, T_NR_KILL, 2UL, 10UL, 0UL, 0UL);
+            ck_ret(c, 0, "T90 job: 停住时发非 CONT/KILL 信号返回 0");
+            ck_u((unsigned long)g_wake_calls, 1u,
+                 "T90 job: 停住且有 wait4 登记时唤醒一次");
+            ck_u((unsigned long)g_wake_last, 2u, "T90 job: 唤醒目标是任务 2");
+            g_elf_fork_child = 2;
+        }
+    }
+#endif /* ARKRTOS_USE_LINUX_FORK == 1 */
+
+    /* 收尾：把本组改过的夹具全局恢复原值，别漏到后面的 t_cov_edges */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    g_exit_calls = 0;
+    g_exit_code = -1;
+    g_exit_bysig = 0;
+    g_stat_mode = saved_stat_mode;
+    g_ms = saved_ms;
+    g_frame_bytes = saved_frame_bytes;
+    for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        arkrtos_task_table[i].status = saved_status[i];
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+        arkrtos_task_table[i].generation = saved_gen[i];
+#endif
+    }
+}
+
 /* T86-END */
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
@@ -71419,6 +72442,7 @@ int main(void)
     t_t85(&c);
     t_t86(&c);
     t_t89(&c);
+    t_t90(&c);
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     t87_sock_node(&c);
 #endif
