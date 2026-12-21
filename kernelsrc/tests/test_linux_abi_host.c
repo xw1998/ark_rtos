@@ -79388,6 +79388,618 @@ static void t_t97(t_ctx *c)
     (void)c;
 }
 
+/* ================================================== T98：§3.2 剩余语义欠账收口 XI
+ * ① AF_INET SO_PEERSEC（socket 档）：未连接/仅绑定/监听中的 TCP 回默认标签
+ *    "unlabeled"/10，已连接 TCP 与 UDP 回 -ENOPROTOOPT；setsockopt 判序。
+ * ② ptrace PTRACE_SYSCALL 返回停点与 GET_SYSCALL_INFO op=EXIT（FORK 档）。
+ * 判据见 docs/Linux二进制100%兼容-T98-§3.2剩余语义欠账收口XI-选型与判据.md §2。 */
+#define T98_SI_EXIT            (2u)
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+/* 已连接 TCP / UDP 的 SO_PEERSEC：读 lenp 后恒 -ENOPROTOOPT，lenp 与缓冲都不动。 */
+static void __attribute__((unused)) t98_sec_eno(t_ctx *c, int32 fd,
+                                                const char *what)
+{
+    memset(&g_user[T97_VAL_OFF], 0xEE, 32u);
+    u_put32(T97_LEN_OFF, 10u);
+    t97_getsec(c, fd, u_ptr(T97_VAL_OFF), u_ptr(T97_LEN_OFF));
+    ck_ret(c, -T_ENOPROTOOPT, what);
+    ck_u((unsigned long)u_get32(T97_LEN_OFF), 10UL, what);
+    ck(t97_all_byte(T97_VAL_OFF, 32u, 0xEEu) != 0u, what);
+    memset(&g_user[T97_VAL_OFF], 0xEE, 32u);
+    u_put32(T97_LEN_OFF, 4u);
+    t97_getsec(c, fd, u_ptr(T97_VAL_OFF), u_ptr(T97_LEN_OFF));
+    ck_ret(c, -T_ENOPROTOOPT, what);
+    ck_u((unsigned long)u_get32(T97_LEN_OFF), 4UL, what);
+    ck(t97_all_byte(T97_VAL_OFF, 32u, 0xEEu) != 0u, what);
+}
+
+static void __attribute__((unused)) t98_inet_sec(t_ctx *c)
+{
+    static const uint32 caps[2] = { 0u, 4u };
+    static const unsigned long optlens[4] = { 0UL, 1UL, 2UL, 3UL };
+    unsigned long sa   = u_ptr(T_SA_OFF);
+    unsigned long valp = u_ptr(T97_VAL_OFF);
+    unsigned long lenp = u_ptr(T97_LEN_OFF);
+    int32 fd;
+    int32 fd2;
+    int32 r;
+    uint32 i;
+
+    /* A1：fresh TCP -> unlabeled/10；错误序；bind/listen 后仍 unlabeled */
+    fresh(c);
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    g_net_handle = 5;
+    r = sock_run(c, T_NR_SOCKET, T_AF_INET, T_SOCK_STREAM, 0UL, 0UL, 0UL, 0UL);
+    ck(r == 3, "T98 A1: AF_INET STREAM 建 socket -> fd 3");
+    fd = r;
+    net_reset();
+    t97_sec_ok(c, fd, "unlabeled", 10u, "T98 A1: fresh TCP unlabeled/10");
+    ck_u(g_net_calls, 0u, "T98 A1: PEERSEC 本地答复不发 net 请求");
+
+    memset(&g_user[T97_VAL_OFF], 0xEE, 32u);
+    u_put32(T97_LEN_OFF, 10u);
+    t97_getsec(c, fd, valp, 0UL);
+    ck_ret(c, -T_EFAULT, "T98 A1: lenp=NULL -> -EFAULT");
+    ck(t97_all_byte(T97_VAL_OFF, 32u, 0xEEu) != 0u,
+       "T98 A1: lenp=NULL 不碰缓冲");
+    u_put32(T97_LEN_OFF, 0xFFFFFFFFu);
+    t97_getsec(c, fd, valp, lenp);
+    ck_ret(c, -T_EINVAL, "T98 A1: len=-1 -> -EINVAL");
+    ck_u((unsigned long)u_get32(T97_LEN_OFF), 0xFFFFFFFFUL,
+         "T98 A1: len=-1 不改 lenp");
+    u_put32(T97_LEN_OFF, 10u);
+    t97_getsec(c, fd, valp, T97_BAD);
+    ck_ret(c, -T_EFAULT, "T98 A1: lenp 坏指针 -> -EFAULT");
+    for(i = 0u; i < 2u; i++)
+    {
+        memset(&g_user[T97_VAL_OFF], 0xEE, 32u);
+        u_put32(T97_LEN_OFF, caps[i]);
+        t97_getsec(c, fd, valp, lenp);
+        ck_ret(c, -T_ERANGE, "T98 A1: cap 不足 -> -ERANGE");
+        ck_u((unsigned long)u_get32(T97_LEN_OFF), 10UL,
+             "T98 A1: cap 不足写回 10");
+        ck(t97_all_byte(T97_VAL_OFF, 32u, 0xEEu) != 0u,
+           "T98 A1: cap 不足缓冲不动");
+    }
+    memset(&g_user[T97_VAL_OFF], 0xEE, 32u);
+    u_put32(T97_LEN_OFF, 64u);
+    t97_getsec(c, fd, 0UL, lenp);
+    ck_ret(c, -T_EFAULT, "T98 A1: cap 够 val=NULL -> -EFAULT");
+    ck_u((unsigned long)u_get32(T97_LEN_OFF), 10UL,
+         "T98 A1: val=NULL 仍写回 10");
+    ck(t97_all_byte(T97_VAL_OFF, 32u, 0xEEu) != 0u,
+       "T98 A1: val=NULL 缓冲不动");
+    u_put32(T97_LEN_OFF, 64u);
+    t97_getsec(c, fd, T97_BAD, lenp);
+    ck_ret(c, -T_EFAULT, "T98 A1: 坏缓冲 -> -EFAULT");
+    ck_u((unsigned long)u_get32(T97_LEN_OFF), 10UL,
+         "T98 A1: 坏缓冲仍写回 10");
+    t97_getsec(c, fd, 0UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T98 A1: val/lenp 都 NULL -> -EFAULT");
+
+    sa_put(T_SA_OFF, 0x7F000001u, 0x1F90u);
+    net_reset();
+    r = sock_run(c, T_NR_BIND, (unsigned long)fd, sa, 16UL, 0UL, 0UL, 0UL);
+    ck(r == 0, "T98 A1: bind -> 0");
+    net_reset();
+    t97_sec_ok(c, fd, "unlabeled", 10u, "T98 A1: bound TCP unlabeled/10");
+    net_reset();
+    r = sock_run(c, T_NR_LISTEN, (unsigned long)fd, 4UL, 0UL, 0UL, 0UL, 0UL);
+    ck(r == 0, "T98 A1: listen -> 0");
+    net_reset();
+    t97_sec_ok(c, fd, "unlabeled", 10u, "T98 A1: listening TCP unlabeled/10");
+    memset(&g_user[T97_VAL_OFF], 0xEE, 32u);
+    u_put32(T97_LEN_OFF, 4u);
+    t97_getsec(c, fd, valp, lenp);
+    ck_ret(c, -T_ERANGE, "T98 A1: listening cap=4 -> -ERANGE");
+    ck_u((unsigned long)u_get32(T97_LEN_OFF), 10UL,
+         "T98 A1: listening cap=4 写回 10");
+    ck(t97_all_byte(T97_VAL_OFF, 32u, 0xEEu) != 0u,
+       "T98 A1: listening cap=4 缓冲不动");
+    memset(&g_user[T97_VAL_OFF], 0xEE, 32u);
+    u_put32(T97_LEN_OFF, 64u);
+    t97_getsec(c, fd, 0UL, lenp);
+    ck_ret(c, -T_EFAULT, "T98 A1: listening buf=NULL -> -EFAULT");
+    ck_u((unsigned long)u_get32(T97_LEN_OFF), 10UL,
+         "T98 A1: listening buf=NULL 仍写回 10");
+
+    /* accept 出的新连接已连接 -> ENOPROTOOPT；监听 fd 不变仍 unlabeled */
+    net_reset();
+    g_net_handle = 43;
+    r = sock_run(c, T_NR_ACCEPT, (unsigned long)fd, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck(r == 4, "T98 A1: accept -> 新 fd 4");
+    fd2 = r;
+    t98_sec_eno(c, fd2, "T98 A1: accepted TCP -> -ENOPROTOOPT");
+    memset(&g_user[T97_VAL_OFF], 0xEE, 32u);
+    u_put32(T97_LEN_OFF, 0xFFFFFFF0u);
+    t97_getsec(c, fd2, valp, lenp);
+    ck_ret(c, -T_EINVAL, "T98 A1: accepted len=-16 -> -EINVAL");
+    ck_u((unsigned long)u_get32(T97_LEN_OFF), 0xFFFFFFF0UL,
+         "T98 A1: accepted len=-16 不改 lenp");
+    t97_getsec(c, fd2, valp, 0UL);
+    ck_ret(c, -T_EFAULT, "T98 A1: accepted lenp=NULL -> -EFAULT");
+    t97_sec_ok(c, fd, "unlabeled", 10u,
+               "T98 A1: accept 后监听 fd 仍 unlabeled/10");
+
+    /* A2：客户端 connect 前 unlabeled、成功后 ENOPROTOOPT；非阻塞连接中仍 unlabeled */
+    fresh(c);
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    g_net_handle = 21;
+    r = sock_run(c, T_NR_SOCKET, T_AF_INET, T_SOCK_STREAM, 0UL, 0UL, 0UL, 0UL);
+    ck(r == 3, "T98 A2: 客户端 socket -> fd 3");
+    fd = r;
+    net_reset();
+    t97_sec_ok(c, fd, "unlabeled", 10u, "T98 A2: client fresh unlabeled/10");
+    sa_put(T_SA_OFF, 0x7F000001u, 8080u);
+    net_reset();
+    g_net_rc = 0;
+    r = sock_run(c, T_NR_CONNECT, (unsigned long)fd, sa, 16UL, 0UL, 0UL, 0UL);
+    ck(r == 0, "T98 A2: connect -> 0");
+    net_reset();
+    t98_sec_eno(c, fd, "T98 A2: connected TCP -> -ENOPROTOOPT");
+
+    fresh(c);
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    g_net_handle = 27;
+    r = sock_run(c, T_NR_SOCKET, T_AF_INET,
+                 T_SOCK_STREAM | T_SOCK_NONBLOCK, 0UL, 0UL, 0UL, 0UL);
+    ck(r == 3, "T98 A2b: 非阻塞客户端 socket -> fd 3");
+    net_reset();
+    g_net_rc = ARKRTOS_NET_EINPROGRESS;
+    r = sock_run(c, T_NR_CONNECT, 3UL, sa, 16UL, 0UL, 0UL, 0UL);
+    ck(r == -T_EINPROGRESS, "T98 A2b: 非阻塞 connect -> -EINPROGRESS");
+    net_reset();
+    t97_sec_ok(c, 3, "unlabeled", 10u,
+               "T98 A2b: 连接中 TCP 仍 unlabeled/10");
+
+    /* A3：UDP 各状态 ENOPROTOOPT；setsockopt 判序 */
+    fresh(c);
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    g_net_handle = 6;
+    r = sock_run(c, T_NR_SOCKET, T_AF_INET, T_SOCK_DGRAM, 0UL, 0UL, 0UL, 0UL);
+    ck(r == 3, "T98 A3: UDP socket -> fd 3");
+    fd = r;
+    net_reset();
+    t98_sec_eno(c, fd, "T98 A3: UDP fresh -> -ENOPROTOOPT");
+    memset(&g_user[T97_VAL_OFF], 0xEE, 32u);
+    u_put32(T97_LEN_OFF, 0xFFFFFFF0u);
+    t97_getsec(c, fd, valp, lenp);
+    ck_ret(c, -T_EINVAL, "T98 A3: UDP len=-16 -> -EINVAL");
+    t97_getsec(c, fd, valp, 0UL);
+    ck_ret(c, -T_EFAULT, "T98 A3: UDP lenp=NULL -> -EFAULT");
+    sa_put(T_SA_OFF, 0x7F000001u, 0x1F90u);
+    net_reset();
+    r = sock_run(c, T_NR_CONNECT, (unsigned long)fd, sa, 16UL, 0UL, 0UL, 0UL);
+    ck(r == 0, "T98 A3: UDP connect -> 0");
+    net_reset();
+    t98_sec_eno(c, fd, "T98 A3: UDP connected -> -ENOPROTOOPT");
+    ck_u(g_net_calls, 0u, "T98 A3: UDP PEERSEC 不发 net 请求");
+
+    /* A4：setsockopt(SOL_SOCKET, SO_PEERSEC) 判序 */
+    fresh(c);
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    g_net_handle = 8;
+    r = sock_run(c, T_NR_SOCKET, T_AF_INET, T_SOCK_STREAM, 0UL, 0UL, 0UL, 0UL);
+    ck(r == 3, "T98 A4: setsockopt 前置 socket -> fd 3");
+    fd = r;
+    net_reset();
+    for(i = 0u; i < 4u; i++)
+    {
+        t97_setsec(c, fd, T97_SOL_SOCKET, 0UL, optlens[i]);
+        ck_ret(c, -T_EINVAL, "T98 A4: optlen<4 先于指针 -> -EINVAL");
+    }
+    t97_setsec(c, fd, T97_SOL_SOCKET, 0UL, 4UL);
+    ck_ret(c, -T_EFAULT, "T98 A4: optlen=4 val=NULL -> -EFAULT");
+    t97_setsec(c, fd, T97_SOL_SOCKET, T97_BAD, 4UL);
+    ck_ret(c, -T_EFAULT, "T98 A4: optlen=4 坏指针 -> -EFAULT");
+    t97_setsec(c, fd, T97_SOL_SOCKET, valp, 4UL);
+    ck_ret(c, -T_ENOPROTOOPT, "T98 A4: optlen=4 有效值 -> -ENOPROTOOPT");
+    t97_setsec(c, fd, T97_SOL_SOCKET, valp, 64UL);
+    ck_ret(c, -T_ENOPROTOOPT, "T98 A4: optlen=64 有效值 -> -ENOPROTOOPT");
+    ck_u(g_net_calls, 0u, "T98 A4: setsockopt(SO_PEERSEC) 不发 net 请求");
+}
+#endif /* ARKRTOS_USE_LINUX_SOCKET == 1 */
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+/* P1：入口停 -> SYSCALL 释放 -> 返回停（EXIT/33）-> 重放 -> 下一次入口停 */
+static void __attribute__((unused)) t98_ptrace_syscall_exit(t_ctx *c)
+{
+    uint32 off = T97_GSI_OFF;
+
+    t77_setup(c);
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T98 P1: ATTACH 2 -> 0");
+    (void)t77_call(c, T77_SETOPTIONS, 2, 0UL, 1UL);
+    ck_ret(c, 0, "T98 P1: SETOPTIONS TRACESYSGOOD -> 0");
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T98 P1: ATTACH 初始停挂起");
+    arkrtos_current_task_id = 7;
+    (void)t77_call(c, T77_SYSCALL, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T98 P1: SYSCALL 释放初始停 -> 0");
+
+    /* 入口停 */
+    arkrtos_current_task_id = 2;
+    g_block_calls = 0;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T98 P1: 入口停挂起");
+    ck_u((unsigned long)g_block_calls, 1u, "T98 P1: 入口停睡一次");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T98 P1: wait4 报入口停");
+    ck_u(u_get32(T77_STATUS_OFF), (0x85UL << 8) | 0x7FUL,
+         "T98 P1: 入口停 status=0x857f");
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 96UL, u_ptr(off));
+    ck_ret(c, 80, "T98 P1: 入口停 GSI -> 80");
+    t97_hdr(c, off, 1u, "T98 P1: 入口停 op=ENTRY");
+    ck_u((unsigned long)u_get32(off + 24u), (unsigned long)T_NR_GETPID,
+         "T98 P1: 入口停 nr=getpid");
+
+    /* 释放入口停（SYSCALL）-> 目标执行完系统调用后停在返回点 */
+    (void)t77_call(c, T77_SYSCALL, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T98 P1: SYSCALL 释放入口停 -> 0");
+    arkrtos_current_task_id = 7;
+    g_block_calls = 0;
+    g_wake_calls = 0;
+    g_wake_last = 0;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T98 P1: tracer wait4 阻塞");
+    ck_u((unsigned long)g_block_calls, 1u, "T98 P1: tracer wait4 睡一次");
+    arkrtos_current_task_id = 2;
+    g_block_calls = 0;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T98 P1: 返回停时返回值已写回 2");
+    ck_u((unsigned long)g_block_calls, 1u, "T98 P1: 返回停睡一次");
+    ck(g_wake_calls >= 1, "T98 P1: 返回停唤醒 tracer");
+    ck(g_wake_last == 7, "T98 P1: 被唤醒的是 tracer 7");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T98 P1: wait4 报返回停");
+    ck_u(u_get32(T77_STATUS_OFF), (0x85UL << 8) | 0x7FUL,
+         "T98 P1: 返回停 status=0x857f");
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 96UL, u_ptr(off));
+    ck_ret(c, 33, "T98 P1: 返回停 GSI -> 33");
+    t97_hdr(c, off, 2u, "T98 P1: 返回停头 op=EXIT/arch/ip=sp=0");
+    ck_u((unsigned long)u_get32(off + 24u), 2UL, "T98 P1: rval 低 32 位=2");
+    ck_u((unsigned long)u_get32(off + 28u), 0UL, "T98 P1: rval 高 32 位=0");
+    ck_u((unsigned long)g_user[off + 32u], 0UL, "T98 P1: is_error=0");
+    ck(t97_all_byte(off + 33u, T97_GSI_LEN - 33u, 0xEEu) != 0u,
+       "T98 P1: 33 字节后不写");
+
+    /* 截断与指针判序（返回恒 33） */
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 32UL, u_ptr(off));
+    ck_ret(c, 33, "T98 P1: size=32 -> 33");
+    t97_hdr(c, off, 2u, "T98 P1: size=32 头 op=EXIT");
+    ck_u((unsigned long)u_get32(off + 24u), 2UL, "T98 P1: size=32 写 rval");
+    ck(t97_all_byte(off + 32u, T97_GSI_LEN - 32u, 0xEEu) != 0u,
+       "T98 P1: size=32 不写 is_error");
+
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 8UL, u_ptr(off));
+    ck_ret(c, 33, "T98 P1: size=8 -> 33");
+    t97_head8(c, off, 2u, "T98 P1: size=8 写 op+arch");
+    ck(t97_all_byte(off + 8u, T97_GSI_LEN - 8u, 0xEEu) != 0u,
+       "T98 P1: size=8 余下哨兵");
+
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 0UL, 0UL);
+    ck_ret(c, 33, "T98 P1: size=0 data=NULL -> 33");
+    ck(t97_all_byte(off, T97_GSI_LEN, 0xEEu) != 0u,
+       "T98 P1: size=0 不碰缓冲");
+
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 1UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T98 P1: size=1 data=NULL -> -EFAULT");
+    ck(t97_all_byte(off, T97_GSI_LEN, 0xEEu) != 0u,
+       "T98 P1: size=1 data=NULL 不碰缓冲");
+    t97_gsi(c, 2, 1UL, T97_BAD);
+    ck_ret(c, -T_EFAULT, "T98 P1: size=1 坏指针 -> -EFAULT");
+
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 33UL, u_ptr(off));
+    ck_ret(c, 33, "T98 P1: size=33 -> 33");
+    ck_u((unsigned long)g_user[off + 32u], 0UL, "T98 P1: size=33 写 is_error");
+    ck(t97_all_byte(off + 33u, T97_GSI_LEN - 33u, 0xEEu) != 0u,
+       "T98 P1: size=33 第 34 字节起哨兵");
+
+    /* SYSCALL 释放返回停 -> 重放写回返回值不重执行 -> 下一次入口停 */
+    (void)t77_call(c, T77_SYSCALL, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T98 P1: SYSCALL 释放返回停 -> 0");
+    arkrtos_current_task_id = 2;
+    g_block_calls = 0;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T98 P1: 返回停释放后重放写回 2");
+    ck(g_block_calls == 0, "T98 P1: 无挂起信号时重放不再停");
+    arkrtos_current_task_id = 7;
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 96UL, u_ptr(off));
+    ck_ret(c, -T_ESRCH, "T98 P1: 重放后目标不再停 -> -ESRCH");
+    ck(t97_all_byte(off, T97_GSI_LEN, 0xEEu) != 0u,
+       "T98 P1: -ESRCH 不碰缓冲");
+
+    arkrtos_current_task_id = 2;
+    g_block_calls = 0;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T98 P1: SYSCALL 后下一次系统调用入口停");
+    ck_u((unsigned long)g_block_calls, 1u, "T98 P1: 下一次入口停睡一次");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T98 P1: wait4 报下一次入口停");
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 96UL, u_ptr(off));
+    ck_ret(c, 80, "T98 P1: 下一次入口停 GSI -> 80");
+    t97_hdr(c, off, 1u, "T98 P1: 下一次入口停 op=ENTRY");
+
+    /* CONT 释放入口停：不产生返回停 */
+    (void)t77_call(c, T77_CONT, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T98 P1: CONT 释放入口停 -> 0");
+    arkrtos_current_task_id = 2;
+    g_block_calls = 0;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T98 P1: CONT 后系统调用正常返回");
+    ck(g_block_calls == 0, "T98 P1: CONT 不产生返回停");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 0, "T98 P1: CONT 后无停点可报");
+}
+
+/* P2：错误返回 rval 符号扩展 + is_error=1；无 TRACESYSGOOD 时 status=SIGTRAP */
+static void __attribute__((unused)) t98_ptrace_exit_err(t_ctx *c)
+{
+    uint32 off = T97_GSI_OFF;
+
+    t77_setup(c);
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T98 P2: ATTACH 2 -> 0");
+    (void)t77_call(c, T77_SETOPTIONS, 2, 0UL, 1UL);
+    ck_ret(c, 0, "T98 P2: SETOPTIONS TRACESYSGOOD -> 0");
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T98 P2: ATTACH 初始停挂起");
+    arkrtos_current_task_id = 7;
+    (void)t77_call(c, T77_SYSCALL, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T98 P2: SYSCALL 释放初始停 -> 0");
+
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_CLOSE, 999UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T98 P2: 入口停挂起（close 坏 fd）");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T98 P2: wait4 报入口停");
+    ck_u(u_get32(T77_STATUS_OFF), (0x85UL << 8) | 0x7FUL,
+         "T98 P2: 入口停 status=0x857f");
+    (void)t77_call(c, T77_SYSCALL, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T98 P2: SYSCALL 释放入口停 -> 0");
+
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_CLOSE, 999UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T98 P2: close 坏 fd -> -EBADF（返回停时已写回）");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T98 P2: wait4 报返回停");
+    ck_u(u_get32(T77_STATUS_OFF), (0x85UL << 8) | 0x7FUL,
+         "T98 P2: 返回停 status=0x857f");
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 96UL, u_ptr(off));
+    ck_ret(c, 33, "T98 P2: 错误返回 GSI -> 33");
+    t97_hdr(c, off, 2u, "T98 P2: 错误返回 op=EXIT");
+    ck_u((unsigned long)u_get32(off + 24u), 0xFFFFFFF7UL,
+         "T98 P2: rval 低 32 位=-EBADF");
+    ck_u((unsigned long)u_get32(off + 28u), 0xFFFFFFFFUL,
+         "T98 P2: rval 高 32 位符号扩展");
+    ck_u((unsigned long)g_user[off + 32u], 1UL, "T98 P2: is_error=1");
+    (void)t77_call(c, T77_CONT, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T98 P2: CONT 释放返回停 -> 0");
+    arkrtos_current_task_id = 2;
+    g_block_calls = 0;
+    (void)call(c, T_NR_CLOSE, 999UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T98 P2: 重放写回 -EBADF");
+    ck(g_block_calls == 0, "T98 P2: 重放不再停");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 0, "T98 P2: 重放后无停点可报");
+
+    /* 不带 TRACESYSGOOD：入口/返回停都用纯 SIGTRAP */
+    t77_setup(c);
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T98 P2b: ATTACH 2 -> 0");
+    (void)t77_call(c, T77_SETOPTIONS, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T98 P2b: SETOPTIONS 无选项 -> 0");
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T98 P2b: ATTACH 初始停挂起");
+    arkrtos_current_task_id = 7;
+    (void)t77_call(c, T77_SYSCALL, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T98 P2b: SYSCALL 释放初始停 -> 0");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T98 P2b: 入口停挂起");
+    arkrtos_current_task_id = 7;
+    (void)t77_call(c, T77_SYSCALL, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T98 P2b: SYSCALL 释放入口停 -> 0");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T98 P2b: 返回停写回 2");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T98 P2b: wait4 报返回停");
+    ck_u(u_get32(T77_STATUS_OFF), (T77_SIGTRAP_S << 8) | 0x7Fu,
+         "T98 P2b: 返回停 status = (SIGTRAP<<8)|0x7f");
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 96UL, u_ptr(off));
+    ck_ret(c, 33, "T98 P2b: 返回停 GSI -> 33");
+    t97_hdr(c, off, 2u, "T98 P2b: 返回停 op=EXIT");
+    ck_u((unsigned long)g_user[off + 32u], 0UL, "T98 P2b: is_error=0");
+}
+
+/* P3：返回停之后有挂起信号 -> 按 Linux 顺序再停信号投递返回点 */
+static void __attribute__((unused)) t98_ptrace_exit_sig(t_ctx *c)
+{
+    uint32 off = T97_GSI_OFF;
+
+    t77_setup(c);
+    arkrtos_current_task_id = 2;
+    ck(sig_install_act(c, T77_SIGUSR1, T_HANDLER, T_RESTORER, 0UL) == 0,
+       "T98 P3: 任务 2 装 SIGUSR1 处理函数");
+    arkrtos_current_task_id = 7;
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T98 P3: ATTACH 2 -> 0");
+    (void)t77_call(c, T77_SETOPTIONS, 2, 0UL, 1UL);
+    ck_ret(c, 0, "T98 P3: SETOPTIONS TRACESYSGOOD -> 0");
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T98 P3: ATTACH 初始停挂起");
+    arkrtos_current_task_id = 7;
+    (void)t77_call(c, T77_SYSCALL, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T98 P3: SYSCALL 释放初始停 -> 0");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T98 P3: 入口停挂起");
+    arkrtos_current_task_id = 7;
+    (void)t77_call(c, T77_SYSCALL, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T98 P3: SYSCALL 释放入口停 -> 0");
+
+    /* 挂起 SIGUSR1 后完成系统调用 -> 先报返回停 */
+    (void)call(c, T_NR_KILL, 2UL, (unsigned long)T77_SIGUSR1, 0UL, 0UL);
+    ck_ret(c, 0, "T98 P3: 向被跟踪目标发 SIGUSR1");
+    arkrtos_current_task_id = 2;
+    g_block_calls = 0;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T98 P3: 返回停写回 2");
+    ck_u((unsigned long)g_block_calls, 1u, "T98 P3: 返回停睡一次");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T98 P3: wait4 报返回停");
+    ck_u(u_get32(T77_STATUS_OFF), (0x85UL << 8) | 0x7FUL,
+         "T98 P3: 返回停 status=0x857f");
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 96UL, u_ptr(off));
+    ck_ret(c, 33, "T98 P3: 返回停 GSI -> 33");
+    ck_u((unsigned long)g_user[off + 32u], 0UL, "T98 P3: is_error=0");
+
+    /* 释放返回停：有挂起信号 -> 停在信号投递返回点（GSI=NONE/24） */
+    (void)t77_call(c, T77_SYSCALL, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T98 P3: SYSCALL 释放返回停 -> 0");
+    arkrtos_current_task_id = 2;
+    g_block_calls = 0;
+    c->reserve_bytes = 0u;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_u((unsigned long)g_block_calls, 1u, "T98 P3: 信号返回停睡一次");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T98 P3: wait4 报信号返回停");
+    ck_u(u_get32(T77_STATUS_OFF), (T77_SIGUSR1 << 8) | 0x7Fu,
+         "T98 P3: 信号返回停 status=(SIGUSR1<<8)|0x7f");
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 24UL, u_ptr(off));
+    ck_ret(c, 24, "T98 P3: 信号返回停 GSI -> 24");
+    t97_hdr(c, off, 0u, "T98 P3: 信号返回停 op=NONE");
+
+    /* 释放信号返回停：重放投递进 handler */
+    (void)t77_call(c, T77_CONT, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T98 P3: CONT 释放信号返回停 -> 0");
+    arkrtos_current_task_id = 2;
+    c->reserve_bytes = 0u;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_u(c->ret, (unsigned long)T77_SIGUSR1, "T98 P3: 重放投信号 a0=信号号");
+    ck_u(c->reg[T_UREG_ERA], T_HANDLER, "T98 P3: 重放后 era 指向处理函数");
+    ck_u((unsigned long)c->reserve_bytes, (unsigned long)T_FRAME_TOTAL,
+         "T98 P3: 重放后铺帧");
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T98 P3: 信号投递后下一次 getpid 正常");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 0, "T98 P3: 投递后无停点可报");
+}
+
+/* P4：返回停 restart 不可用 -> 回滚不留停点，正常返回 */
+static void __attribute__((unused)) t98_ptrace_exit_rb(t_ctx *c)
+{
+    t77_setup(c);
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T98 P4: ATTACH 2 -> 0");
+    (void)t77_call(c, T77_SETOPTIONS, 2, 0UL, 1UL);
+    ck_ret(c, 0, "T98 P4: SETOPTIONS TRACESYSGOOD -> 0");
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T98 P4: ATTACH 初始停挂起");
+    arkrtos_current_task_id = 7;
+    (void)t77_call(c, T77_SYSCALL, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T98 P4: SYSCALL 释放初始停 -> 0");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T98 P4: 入口停挂起");
+    arkrtos_current_task_id = 7;
+    (void)t77_call(c, T77_SYSCALL, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T98 P4: SYSCALL 释放入口停 -> 0");
+    g_restart_rc = -1;
+    arkrtos_current_task_id = 2;
+    g_block_calls = 0;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T98 P4: 回滚后系统调用正常返回 2");
+    ck(g_block_calls == 0, "T98 P4: 回滚路径不假装停过");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 0, "T98 P4: 回滚后没有停点可报");
+    g_restart_rc = 0;
+    arkrtos_current_task_id = 2;
+    g_block_calls = 0;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T98 P4: 回滚后下一次调用正常（不残留返回停）");
+    ck(g_block_calls == 0, "T98 P4: 回滚不残留停点");
+}
+#endif /* ARKRTOS_USE_LINUX_FORK == 1 */
+
+static void t_t98(t_ctx *c)
+{
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    t98_inet_sec(c);
+#endif
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    t98_ptrace_syscall_exit(c);
+    t98_ptrace_exit_err(c);
+    t98_ptrace_exit_sig(c);
+    t98_ptrace_exit_rb(c);
+#endif
+    (void)c;
+}
+
 /* T86-END */
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
@@ -79560,6 +80172,7 @@ int main(void)
     t_t95(&c);
     t_t96(&c);
     t_t97(&c);
+    t_t98(&c);
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     t87_sock_node(&c);
 #endif

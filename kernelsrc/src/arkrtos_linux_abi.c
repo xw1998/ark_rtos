@@ -1740,6 +1740,10 @@ typedef struct
     uint8  sflags;
     uint8  pok;
     uint8  pbits;
+    /* T98：AF_INET socket 状态：0=fresh/bound、1=listening、2=connected
+     * （SO_PEERSEC 判据：未连接/监听中的 TCP 回 "unlabeled"，已连接 TCP
+     * 与 UDP 回 -ENOPROTOOPT，WSL2 6.18 实测）。 */
+    uint8  inet_state;
 #endif
     /* T84：命名 AF_UNIX socket 的 SOCK_* 类型（STREAM/DGRAM/SEQPACKET/RAW）。
      * 无条件编译；普通的非 unix fd 恒为 0。 */
@@ -13808,9 +13812,10 @@ static int32 lx_sock_fill(uint32 idx, int32 handle, uint32 stype, uint32 sflags)
     s_fd[idx].stype   = (uint8)stype;
     s_fd[idx].sflags  = (uint8)sflags;
     s_fd[idx].cloexec = ((sflags & (uint32)LX_SOCKF_CLOEXEC) != 0u) ? 1u : 0u;
-    s_fd[idx].pok     = 0u;
-    s_fd[idx].pbits   = 0u;
-    s_fd[idx].used    = 1u;
+    s_fd[idx].pok        = 0u;
+    s_fd[idx].pbits      = 0u;
+    s_fd[idx].inet_state = 0u;
+    s_fd[idx].used       = 1u;
     return 0;
 }
 
@@ -13977,6 +13982,7 @@ static int32 lx_unx_socket_create(uint32 raw_type, uint32 proto)
     s_fd[idx].sflags = 0u;
     s_fd[idx].pok = 0u;
     s_fd[idx].pbits = 0u;
+    s_fd[idx].inet_state = 0u;
     if(type == (uint32)LX_SOCK_DGRAM)
     {
         int32 sprc = lx_sp_new((uint8)type);
@@ -14614,6 +14620,10 @@ static int32 lx_listen(void *p_ctx)
     }
     rc = lx_sock_submit(p_ctx, me, ARKRTOS_NET_SUB_LISTEN, (uint32)s_fd[idx].net,
                         backlog, 0u, 0u, 0u, &res);
+    if(rc == 0)
+    {
+        s_fd[idx].inet_state = 1u;  /* T98：监听中 */
+    }
     return (rc == 0) ? 0 : rc;
 }
 
@@ -14703,6 +14713,8 @@ static int32 lx_accept(void *p_ctx, uint8 with_flags)
             {
                 return -LX_ENFILE;
             }
+            /* T98：accept 得到的新连接本身就是已连接态。 */
+            s_fd[(uint32)(newfd - 3)].inet_state = 2u;
         }
         if(r[1] == 0u)
         {
@@ -14790,6 +14802,10 @@ static int32 lx_connect(void *p_ctx)
             return rc;
         }
         return lx_sock_replay_ms(p_ctx, me, (uint32)LX_SOCK_POLL_MS);
+    }
+    if(rc == 0)
+    {
+        s_fd[idx].inet_state = 2u;  /* T98：已连接 */
     }
     return (rc == 0) ? 0 : rc;
 }
@@ -14949,6 +14965,22 @@ static int32 lx_setsockopt(void *p_ctx)
     {
         return -LX_ENOPROTOOPT;
     }
+    /* T98：SO_PEERSEC 不可写。WSL2 6.18 AF_INET 实测：optlen<4 -> -EINVAL
+     * 先于指针检查；指针空/坏 -> -EFAULT；有效值 -> -ENOPROTOOPT。 */
+    if((int32)r[2] == LX_SO_PEERSEC)
+    {
+        if(r[4] < 4u)
+        {
+            return -LX_EINVAL;
+        }
+        if((r[3] == 0u) ||
+           (arkrtos_copy_from_user(&val, (const void *)(arkrtos_uptr_t)r[3],
+                                   4u) != 0))
+        {
+            return -LX_EFAULT;
+        }
+        return -LX_ENOPROTOOPT;
+    }
     nopt = lx_sock_opt_net((int32)r[2]);
     if(nopt < 0)
     {
@@ -15008,6 +15040,19 @@ static int32 lx_getsockopt(void *p_ctx)
     if((int32)r[1] != LX_SOL_SOCKET)
     {
         return -LX_ENOPROTOOPT;
+    }
+    /* T98：AF_INET SO_PEERSEC（WSL2 6.18 实测）。未连接/仅 bind/监听中的
+     * TCP 回默认标签 "unlabeled"（10 字节含 NUL，判序同 lx_peersec_get）；已
+     * 连接 TCP 与 UDP 走 lx_peersec_dgram（先读 lenp，随后恒 -ENOPROTOOPT，
+     * 不写 lenp/缓冲）。 */
+    if((int32)r[2] == LX_SO_PEERSEC)
+    {
+        if((s_fd[idx].stype != (uint8)LX_SOCK_STREAM) ||
+           (s_fd[idx].inet_state == 2u))
+        {
+            return lx_peersec_dgram(r[4]);
+        }
+        return lx_peersec_get("unlabeled", 10u, r[3], r[4]);
     }
     if(r[3] == 0u)
     {
@@ -25658,6 +25703,7 @@ static int32 lx_clone3(void *p_ctx)
 #define LX_PTRACE_GET_SYSCALL_INFO     (0x420eu)
 #define LX_PTRACE_SI_NONE              (0u)
 #define LX_PTRACE_SI_ENTRY             (1u)
+#define LX_PTRACE_SI_EXIT              (2u)
 #define LX_PTRACE_O_TRACESYSGOOD (0x1u)
 #define LX_PTRACE_O_KNOWN       (0x3000FFu)
 
@@ -25681,8 +25727,13 @@ typedef struct
     uint8  sinfo_set;
     uint8  sysstop;         /* T97：当前停点是系统调用入口停点 */
     uint8  sysinfo;         /* T97：sys_nr/sys_args 有效 */
+    uint8  exit_step;       /* T98：入口停点经 PTRACE_SYSCALL 释放后待出返回停点 */
+    uint8  exit_stop;       /* T98：当前停点是系统调用返回停点 */
+    uint8  sys_iserr;       /* T98：返回停点 is_error */
+    uint8  resume_sigrestore; /* T98：resume 重放时要恢复的 pending 位（信号停） */
     lx_u64 sys_nr;          /* T97：入口停点捕获的规范化系统调用号 */
     lx_u64 sys_args[6];     /* T97：入口停点捕获的 6 个实参 */
+    lx_u64 sys_rval;        /* T98：返回停点 rval（符号扩展 64 位） */
 } lx_ptrace_t;
 
 static lx_ptrace_t s_pt[ARKRTOS_TASK_MAX_NUM];
@@ -25709,6 +25760,11 @@ static void lx_pt_clear(uint32 idx)
     p->sinfo_set      = 0u;
     p->sysstop        = 0u;
     p->sysinfo        = 0u;
+    p->exit_step      = 0u;
+    p->exit_stop      = 0u;
+    p->sys_iserr      = 0u;
+    p->resume_sigrestore = 0u;
+    p->sys_rval       = 0ull;
     p->sys_nr         = 0ull;
     for(k = 0u; k < 6u; k++)
     {
@@ -25970,16 +26026,38 @@ static int32 lx_ptrace(void *p_ctx)
         {
             return -LX_EIO;
         }
-        crit = ARKRTOS_ENTER_CRITICAL();
-        p->stopped        = 0u;
-        p->reported       = 0u;
-        p->entry_stop     = 0u;
-        p->at_return      = 0u;
-        p->attach_pending = 0u;
-        p->sysstop        = 0u;
-        p->sysinfo        = 0u;
-        p->syscall_step   = (req == LX_PTRACE_SYSCALL) ? 1u : 0u;
-        ARKRTOS_EXIT_CRITICAL(crit);
+        {
+            uint8 was_entry = p->sysstop;
+            uint8 want_sys  = (req == LX_PTRACE_SYSCALL) ? 1u : 0u;
+
+            crit = ARKRTOS_ENTER_CRITICAL();
+            p->stopped        = 0u;
+            p->reported       = 0u;
+            p->entry_stop     = 0u;
+            p->at_return      = 0u;
+            p->attach_pending = 0u;
+            p->sysstop        = 0u;
+            p->sysinfo        = 0u;
+            p->exit_stop      = 0u;
+            p->exit_step      = 0u;
+            p->sys_iserr      = 0u;
+            p->sys_rval       = 0ull;
+            p->syscall_step   = 0u;
+            /* T98：从入口停点释放且用 PTRACE_SYSCALL -> 本次系统调用返回
+             * 时再停一次（exit_step）；其它停点释放 -> 下一个入口再停。 */
+            if(want_sys != 0u)
+            {
+                if(was_entry != 0u)
+                {
+                    p->exit_step = 1u;
+                }
+                else
+                {
+                    p->syscall_step = 1u;
+                }
+            }
+            ARKRTOS_EXIT_CRITICAL(crit);
+        }
         if(data != 0ul)
         {
             (void)lx_sig_send(pid, (uint32)data, LX_SI_USER);
@@ -26010,10 +26088,14 @@ static int32 lx_ptrace(void *p_ctx)
             return -LX_ESRCH;
         }
         crit = ARKRTOS_ENTER_CRITICAL();
-        p->stopped  = 0u;
-        p->reported = 0u;
-        p->sysstop  = 0u;
-        p->sysinfo  = 0u;
+        p->stopped   = 0u;
+        p->reported  = 0u;
+        p->sysstop   = 0u;
+        p->sysinfo   = 0u;
+        p->exit_stop = 0u;
+        p->exit_step = 0u;
+        p->sys_iserr = 0u;
+        p->sys_rval  = 0ull;
         ARKRTOS_EXIT_CRITICAL(crit);
         (void)lx_sig_send(pid, (uint32)LX_SIGKILL, LX_SI_USER);
         lx_pt_wake(pid);
@@ -26053,7 +26135,16 @@ static int32 lx_ptrace(void *p_ctx)
             {
                 obuf[oi] = 0u;
             }
-            if((p->sysstop != 0u) && (p->sysinfo != 0u))
+            if(p->exit_stop != 0u)
+            {
+                /* T98：返回停点 op=EXIT，完整长度 33（rval@24 有符号 64 位、
+                 * is_error@32），WSL2 6.18 实测。 */
+                obuf[0] = (uint8)LX_PTRACE_SI_EXIT;
+                full = 33u;
+                lx_pt_wr64(obuf, 24u, p->sys_rval);
+                obuf[32] = (uint8)((p->sys_iserr != 0u) ? 1u : 0u);
+            }
+            else if((p->sysstop != 0u) && (p->sysinfo != 0u))
             {
                 uint32 ai;
 
@@ -26423,6 +26514,8 @@ static int32 lx_ptrace(void *p_ctx)
     }
 }
 
+static uint8 lx_ptrace_return_hook(void *p_svc_ctx, int32 rc);
+
 /* 入口停点钩子：在 try 的号规范化之后、seccomp 之前调用。
  * 返回 1 表示本次调用已由停点/重放接管（try 直接返回）。 */
 static uint8 lx_ptrace_entry(void *p_svc_ctx)
@@ -26443,18 +26536,37 @@ static uint8 lx_ptrace_entry(void *p_svc_ctx)
         int32  rrc;
         uint32 rsig;
 
+        uint8  from_sig;
+
         crit = ARKRTOS_ENTER_CRITICAL();
         rrc  = p->resume_rc;
         rsig = p->stop_sig;
+        from_sig = p->resume_sigrestore;
         p->resume = 0u;
-        /* 返回点停住时那个信号已从 pending 摘下；重放要把这一位放回去，
-         * 否则 lx_signal_deliver 找不到它，信号就被停点吞了。 */
-        if((rsig > 0u) && (rsig < (uint32)LX_NSIG))
+        p->resume_sigrestore = 0u;
+        p->exit_stop = 0u;
+        p->exit_step = 0u;
+        p->sys_iserr = 0u;
+        p->sys_rval  = 0ull;
+        /* 信号返回停点住时那个信号已从 pending 摘下；重放要把这一位放回去，
+         * 否则 lx_signal_deliver 找不到它，信号就被停点吞了。T98 的返回
+         * 停点（exit_stop）没有可恢复的信号，靠 resume_sigrestore 区分。 */
+        if((from_sig != 0u) &&
+           (rsig > 0u) && (rsig < (uint32)LX_NSIG))
         {
             s_sig_pending |= lx_sig_bit(rsig);
         }
         ARKRTOS_EXIT_CRITICAL(crit);
         lx_ret(p_svc_ctx, rrc);
+        if(from_sig == 0u)
+        {
+            /* T98：从返回停点释放后若此时有挂起信号，先停信号返回点（Linux
+             * 顺序：syscall-exit-stop 之后才是 signal-delivery-stop）。 */
+            if(lx_ptrace_return_hook(p_svc_ctx, rrc) != 0u)
+            {
+                return 1u;
+            }
+        }
         p->replay = 1u;
         (void)lx_signal_deliver(p_svc_ctx, rrc);
         p->replay = 0u;
@@ -26486,6 +26598,10 @@ static uint8 lx_ptrace_entry(void *p_svc_ctx)
         p->attach_pending = 0u;
         p->sysstop = 0u;
         p->sysinfo = 0u;
+        p->exit_stop = 0u;
+        p->exit_step = 0u;
+        p->sys_iserr = 0u;
+        p->sys_rval  = 0ull;
     }
     else
     {
@@ -26507,6 +26623,10 @@ static uint8 lx_ptrace_entry(void *p_svc_ctx)
     p->reported   = 0u;
     p->entry_stop = 1u;
     p->at_return  = 0u;
+    p->exit_stop  = 0u;
+    p->exit_step  = 0u;
+    p->sys_iserr  = 0u;
+    p->sys_rval   = 0ull;
     p->stop_sig   = sig;
     if((p->tracer > 0) && (p->tracer <= (int32)ARKRTOS_TASK_MAX_NUM) &&
        (s_lx_wait[p->tracer - 1] != 0u))
@@ -26557,9 +26677,14 @@ static uint8 lx_ptrace_return_hook(void *p_svc_ctx, int32 rc)
     p->entry_stop = 0u;
     p->sysstop    = 0u;
     p->sysinfo    = 0u;
+    p->exit_stop  = 0u;
+    p->exit_step  = 0u;
+    p->sys_iserr  = 0u;
+    p->sys_rval   = 0ull;
     p->stop_sig   = sig;
     p->resume     = 1u;
     p->resume_rc  = rc;
+    p->resume_sigrestore = 1u;
     if((p->tracer > 0) && (p->tracer <= (int32)ARKRTOS_TASK_MAX_NUM) &&
        (s_lx_wait[p->tracer - 1] != 0u))
     {
@@ -26575,6 +26700,62 @@ static uint8 lx_ptrace_return_hook(void *p_svc_ctx, int32 rc)
         p->resume    = 0u;
         p->sysstop   = 0u;
         p->sysinfo   = 0u;
+        ARKRTOS_EXIT_CRITICAL(crit);
+        return 0u;
+    }
+    (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
+    ARKRTOS_EXIT_CRITICAL(crit);
+    return 1u;
+}
+
+/* T98：系统调用返回停点（PTRACE_SYSCALL 释放入口停点后置 exit_step）。在
+ * lx_finish 写完返回值之后、信号返回点停点之前调用；返回 1 表示本次调用在
+ * 返回点停住（与返回点停点同样用 resume 重放：下次入口写回同一返回值并投
+ * 递信号，不重新执行系统调用）。 */
+static uint8 lx_ptrace_exit_hook(void *p_svc_ctx, int32 rc)
+{
+    int32        tid = (int32)arkrtos_current_task_id;
+    lx_ptrace_t *p;
+    uint32       crit;
+
+    p = lx_pt_slot(tid);
+    if((p == 0) || (p->replay != 0u) || (p->exit_step == 0u))
+    {
+        return 0u;
+    }
+    crit = ARKRTOS_ENTER_CRITICAL();
+    p->exit_step  = 0u;
+    p->stopped    = 1u;
+    p->reported   = 0u;
+    p->entry_stop = 0u;
+    p->at_return  = 0u;
+    p->exit_stop  = 1u;
+    p->sysstop    = 0u;
+    p->sysinfo    = 0u;
+    p->stop_sig   = ((p->opts & (uint8)LX_PTRACE_O_TRACESYSGOOD) != 0u)
+                    ? ((uint32)0x80u | (uint32)LX_SIGTRAP)
+                    : (uint32)LX_SIGTRAP;
+    p->sys_rval   = (lx_u64)(long long)rc;
+    p->sys_iserr  = ((rc < 0) && (rc >= -4095)) ? 1u : 0u;
+    p->resume     = 1u;
+    p->resume_rc  = rc;
+    p->resume_sigrestore = 0u;
+    if((p->tracer > 0) && (p->tracer <= (int32)ARKRTOS_TASK_MAX_NUM) &&
+       (s_lx_wait[p->tracer - 1] != 0u))
+    {
+        (void)arkrtos_task_wakeup_internal(p->tracer);
+    }
+    if(arkrtos_port_svc_restart(p_svc_ctx) != 0)
+    {
+        /* 回滚：端口不给重放，清停点按正常返回走 */
+        p->stopped   = 0u;
+        p->reported  = 0u;
+        p->exit_stop = 0u;
+        p->exit_step = 0u;
+        p->resume    = 0u;
+        p->resume_rc = 0;
+        p->sys_iserr = 0u;
+        p->sys_rval  = 0ull;
         ARKRTOS_EXIT_CRITICAL(crit);
         return 0u;
     }
@@ -36217,6 +36398,8 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
             {
                 return -LX_ENFILE;
             }
+            /* T98：accept 得到的新连接本身就是已连接态。 */
+            s_fd[(uint32)(newfd - 3)].inet_state = 2u;
             if(ua != 0ul)
             {
                 s_sockctx[me - 1].res  = newh;
@@ -55048,6 +55231,12 @@ static void lx_finish(void *p_svc_ctx, uint32 num, int32 rc)
     }
     lx_ret(p_svc_ctx, rc);
 #if (ARKRTOS_USE_LINUX_FORK == 1)
+    /* T98：PTRACE_SYSCALL 的系统调用返回停点（先于信号返回点停点）。返回 1
+     * 表示已由停点接管本次返回。 */
+    if(lx_ptrace_exit_hook(p_svc_ctx, rc) != 0u)
+    {
+        return;
+    }
     /* T77：返回点停点（有可投递挂起信号且本任务被跟踪时，先停住，信号
      * 改在下次入口重放时投递）。返回 1 表示已由停点接管本次返回。 */
     if(lx_ptrace_return_hook(p_svc_ctx, rc) != 0u)
