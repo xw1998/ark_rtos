@@ -25789,6 +25789,86 @@ static lx_ptrace_t *lx_pt_slot(int32 tid)
     return &s_pt[tid - 1];
 }
 
+/* T99：非父 tracer 的 tracee 停点查询（调用方持临界区）。
+ * 与 s_child[] 无关：只看 s_pt[] 里由 me 跟踪、存活着、已停未报且匹配过滤
+ * 条件的任务。命中返回 tid（>0），否则 0。 */
+static int32 lx_pt_tracee_stop(int32 me, int32 want_pid, uint8 match_pgid,
+                               uint32 want_pgid)
+{
+    int32 i;
+
+    for(i = 0; i < (int32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        int32        tid = i + 1;
+        lx_ptrace_t *pt  = lx_pt_slot(tid);
+
+        if(pt == (lx_ptrace_t *)0)
+        {
+            continue;
+        }
+        if(pt->tracer != me)
+        {
+            continue;
+        }
+        if((pt->stopped == 0u) || (pt->reported != 0u))
+        {
+            continue;
+        }
+        if(arkrtos_task_table[i].status == ARKRTOS_TASK_INVALID)
+        {
+            continue;
+        }
+        if((want_pid > 0) && (tid != want_pid))
+        {
+            continue;
+        }
+        if((match_pgid != 0u) && ((uint32)lx_proc_eff_pgid(tid) != want_pgid))
+        {
+            continue;
+        }
+        return tid;
+    }
+    return 0;
+}
+
+/* T99：是否存在由 me 跟踪且仍存活的 tracee（不看停点/上报；调用方持临界区）。
+ * wait4/waitid 用它决定是否该阻塞/回 0 而不是 -ECHILD —— 非父 tracer 的
+ * tracee 不在 s_child[] 里，原来的「没有可等子」判定会误回 -ECHILD。 */
+static int32 lx_pt_tracee_alive(int32 me, int32 want_pid, uint8 match_pgid,
+                                uint32 want_pgid)
+{
+    int32 i;
+
+    for(i = 0; i < (int32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        int32        tid = i + 1;
+        lx_ptrace_t *pt  = lx_pt_slot(tid);
+
+        if(pt == (lx_ptrace_t *)0)
+        {
+            continue;
+        }
+        if(pt->tracer != me)
+        {
+            continue;
+        }
+        if(arkrtos_task_table[i].status == ARKRTOS_TASK_INVALID)
+        {
+            continue;
+        }
+        if((want_pid > 0) && (tid != want_pid))
+        {
+            continue;
+        }
+        if((match_pgid != 0u) && ((uint32)lx_proc_eff_pgid(tid) != want_pgid))
+        {
+            continue;
+        }
+        return 1;
+    }
+    return 0;
+}
+
 static void lx_pt_wake(int32 tid)
 {
     uint32 crit;
@@ -26815,6 +26895,36 @@ static int32 lx_wait4(void *p_ctx)
         int32  alive = 0;
 
         crit = ARKRTOS_ENTER_CRITICAL();
+        /* T99：非父 tracer 的停点先扫 s_pt[]（tracee 不在 s_child[] 里）。
+         * 命中的停点与既有被跟踪子进程同形上报：不受 WNOHANG/WUNTRACED 限，
+         * status = (stop_sig<<8)|0x7f，写状态成功后才置 reported。 */
+        {
+            int32 st99 = lx_pt_tracee_stop(me, pid, 0u, 0u);
+
+            if(st99 > 0)
+            {
+                lx_ptrace_t *pt99 = lx_pt_slot(st99);
+                uint32 stop_status = (pt99->stop_sig << 8) | 0x7Fu;
+
+                ARKRTOS_EXIT_CRITICAL(crit);
+                if(ustatus != 0ul)
+                {
+                    if(arkrtos_copy_to_user((void *)(unsigned long)ustatus,
+                                            &stop_status, 4u) != 0)
+                    {
+                        return -LX_EFAULT;
+                    }
+                }
+                crit = ARKRTOS_ENTER_CRITICAL();
+                pt99 = lx_pt_slot(st99);
+                if(pt99 != 0)
+                {
+                    pt99->reported = 1u;
+                }
+                ARKRTOS_EXIT_CRITICAL(crit);
+                return st99;
+            }
+        }
         for(i = 0u; i < (uint32)LX_MAX_CHILD; i++)
         {
             arkrtos_task_t *p_task;
@@ -26976,6 +27086,19 @@ static int32 lx_wait4(void *p_ctx)
             return st;
         }
 
+        if(alive == 0)
+        {
+            /* T99：没有 s_child 命中，但可能还活着自己的非父 tracee。 */
+            if(lx_pt_tracee_alive(me, pid, 0u, 0u) != 0)
+            {
+                if((options & (uint32)LX_WNOHANG) != 0u)
+                {
+                    ARKRTOS_EXIT_CRITICAL(crit);
+                    return 0;
+                }
+                alive = 1;
+            }
+        }
         if(alive == 0)
         {
             ARKRTOS_EXIT_CRITICAL(crit);
@@ -27232,6 +27355,31 @@ static int32 lx_waitid(void *p_ctx)
             found_code = (found_killed != 0) ? (uint32)LX_CLD_KILLED
                                              : (uint32)LX_CLD_EXITED;
             break;
+        }
+        /* T99：非父 tracer 的停点（tracee 不在 s_child[] 里）。WSTOPPED 才报，
+         * 与儿子停点同形：si_code=CLD_TRAPPED、si_status=停信号；found_slot=0
+         * 只是哨兵（后续非 WNOWAIT 的 found_stop 分支只置 pt->reported，不动
+         * s_child），不回收任何记账。 */
+        if((found_slot < 0) && ((options & (uint32)LX_WSTOPPED) != 0u))
+        {
+            int32 st99 = lx_pt_tracee_stop(me, (int32)want_pid, match_pgid,
+                                           want_pgid);
+
+            if(st99 > 0)
+            {
+                lx_ptrace_t *pt99 = lx_pt_slot(st99);
+
+                found_slot   = 0;
+                found_pid    = st99;
+                found_stop   = 1;
+                found_code   = (uint32)LX_CLD_TRAPPED;
+                found_status = (uint32)pt99->stop_sig;
+            }
+        }
+        if((any_child == 0) &&
+           (lx_pt_tracee_alive(me, (int32)want_pid, match_pgid, want_pgid) != 0))
+        {
+            any_child = 1;
         }
         ARKRTOS_EXIT_CRITICAL(crit);
 
@@ -55256,6 +55404,18 @@ int32 arkrtos_linux_abi_try(void *p_svc_ctx)
 
     if(num == 0xFFFFFFFFu)
     {
+        /* T99：Ark 自有 SVC 入口也过 seccomp 闸门。num 已说明「不是 Linux
+         * 号」，再读一次端口给出的自有号：给出合法自有号时按自有号求值
+         * （无过滤器时 lx_sec_guard 恒返回 0，行为零变化）。 */
+        uint32 own = ARKRTOS_SVC_NUM(p_svc_ctx);
+
+        if(own != 0xFFFFFFFFu)
+        {
+            if(lx_sec_guard(p_svc_ctx, own) != 0u)
+            {
+                return 1;   /* 已写返回值或任务已被杀：不再交回 Ark 号表 */
+            }
+        }
         return 0;       /* 不是 Linux ABI 调用，交回 Ark 号表 */
     }
 

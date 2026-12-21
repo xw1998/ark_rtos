@@ -1294,6 +1294,7 @@ typedef struct
 {
     unsigned long arg[6];
     uint32 nr;
+    uint32 own_nr;              /* T99：ARKRTOS_SVC_NUM 给出的自有 SVC 号 */
     int    is_linux;
     unsigned long ret;
     int    ret_written;
@@ -1349,6 +1350,13 @@ uint32 arkrtos_port_linux_syscall_num(void *p)
     t_ctx *c = (t_ctx *)p;
 
     return c->is_linux ? c->nr : 0xFFFFFFFFu;
+}
+
+uint32 arkrtos_port_syscall_num(void *p)
+{
+    t_ctx *c = (t_ctx *)p;
+
+    return c->own_nr;
 }
 
 unsigned long arkrtos_port_svc_user_reg(void *p, uint32 id)
@@ -80000,6 +80008,254 @@ static void t_t98(t_ctx *c)
     (void)c;
 }
 
+/* ================================================== T99：seccomp 自有 SVC 入口
+ * + ptrace 非父 tracer 的 wait4/waitid 停点上报（判据见
+ * docs/Linux二进制100%兼容-T99-§3.2剩余语义欠账收口XII-选型与判据.md §2）。 */
+#define T99_OWN_NR       (0x100u)
+#define T99_OWN_NR2      (0x101u)
+#define T99_OWN_ARG_HIT  (0x1111UL)
+#define T99_OWN_ARG_MISS (0x2222UL)
+
+/* is_linux=0：端口说「不是 Linux 号」，但 ARKRTOS_SVC_NUM 给出自有 SVC 号。 */
+static int t99_own_call(t_ctx *c, uint32 own_nr, unsigned long a0,
+                        unsigned long a1, unsigned long a2, unsigned long a3)
+{
+    c->nr = 0u;
+    c->is_linux = 0;
+    c->own_nr = own_nr;
+    c->arg[0] = a0;
+    c->arg[1] = a1;
+    c->arg[2] = a2;
+    c->arg[3] = a3;
+    c->arg[4] = 0UL;
+    c->arg[5] = 0UL;
+    c->ret = 0xDEADBEEFUL;
+    c->ret_written = 0;
+    return (int)arkrtos_linux_abi_try(c);
+}
+
+static void t99_seccomp_own_svc(t_ctx *c)
+{
+    /* A1：无过滤器 -> 自有 SVC 原样交回 Ark 号表（返回 0、不写 ret） */
+    fresh(c);
+    g_exit_bysig = 0;
+    ck(t99_own_call(c, T99_OWN_NR, T99_OWN_ARG_HIT, 0UL, 0UL, 0UL) == 0,
+       "T99 A1: 无过滤器自有 SVC 返回 0（交回 Ark 号表）");
+    ck(c->ret_written == 0, "T99 A1: 无过滤器自有 SVC 不写 ret");
+
+    /* A2：BPF 滤镜 nr==0x100 && args[0]低32==0x1111 -> ERRNO|EPERM，其余放行 */
+    fresh(c);
+    sec_insn(0u, (uint16)(T_BPF_LD | T_BPF_W | T_BPF_ABS), 0u, 0u, 0u);
+    sec_insn(1u, (uint16)(T_BPF_JMP | T_BPF_JEQ | T_BPF_K), 0u, 4u,
+             (uint32)T99_OWN_NR);
+    sec_insn(2u, (uint16)(T_BPF_LD | T_BPF_W | T_BPF_ABS), 0u, 0u, 16u);
+    sec_insn(3u, (uint16)(T_BPF_JMP | T_BPF_JEQ | T_BPF_K), 0u, 1u,
+             (uint32)T99_OWN_ARG_HIT);
+    sec_insn(4u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ERRNO | 1u);
+    sec_insn(5u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ALLOW);
+    sec_insn(6u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ALLOW);
+    sec_install(c, 7u);
+    ck_ret(c, 0, "T99 A2: 装「自有 SVC 0x100+arg0 命中 -> EPERM」滤镜");
+    ck(t99_own_call(c, T99_OWN_NR, T99_OWN_ARG_HIT, 0UL, 0UL, 0UL) == 1,
+       "T99 A2: 命中返回 1（已处理）");
+    ck_ret(c, -T_EPERM, "T99 A2: 自有 SVC 命中 ERRNO|1 -> -EPERM");
+    ck(t99_own_call(c, T99_OWN_NR, T99_OWN_ARG_MISS, 0UL, 0UL, 0UL) == 0,
+       "T99 A3: 同号不同参放行返回 0");
+    ck(c->ret_written == 0, "T99 A3: 同号不同参不写 ret");
+    ck(t99_own_call(c, T99_OWN_NR2, T99_OWN_ARG_HIT, 0UL, 0UL, 0UL) == 0,
+       "T99 A3: 异号同参放行返回 0");
+    ck(c->ret_written == 0, "T99 A3: 异号同参不写 ret");
+    (void)call(c, T_NR_GETUID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T99 A3: 同滤镜下 Linux getuid 仍正常返回 0");
+
+    /* A4：STRICT 下自有 SVC（非 read/write/_exit/rt_sigreturn）被 SIGSYS 杀 */
+    fresh(c);
+    (void)call(c, T_NR_SECCOMP, T_SEC_STRICT, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T99 A4: 进入 STRICT -> 0");
+    g_exit_bysig = 0;
+    ck(t99_own_call(c, T99_OWN_NR, 0UL, 0UL, 0UL, 0UL) == 1,
+       "T99 A4: STRICT 下自有 SVC 返回 1（已拦）");
+    sec_ck_killed(c, 31, "T99 A4: STRICT 下自有 SVC 被 SIGSYS 杀");
+}
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+/* W 组：任务 5 为父 clone 出子任务 2；任务 7 是非父 tracer（ATTACH 2）。
+ * 非父 tracee 不在 s_child[] 里，停点必须从 s_pt[] 报；走 wait4/waitid。 */
+static void __attribute__((unused)) t99_wait_nonparent(t_ctx *c)
+{
+    /* W1：构造 P=5 / C=2 / T=7；T ATTACH 2；2 入口停（SIGSTOP=19）。 */
+    fresh(c);
+    arkrtos_current_task_id = 5;
+    g_ms = 1000u;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    g_block_ms = 0u;
+    g_wake_calls = 0;
+    g_wake_last = 0;
+    g_exit_calls = 0;
+    g_exit_bysig = 0;
+    g_elf_fork_calls = 0;
+    g_elf_fork_rc = ARKRTOS_ELF_OK;
+    g_elf_fork_child = 2;
+    arkrtos_task_table[1].generation = 0u;
+    arkrtos_task_table[2].generation = 0u;
+    t13_tcb_set(5, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    t13_tcb_set(7, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    t13_bind(c, 5);
+    arkrtos_current_task_id = 5;
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T99 W1: 5 号 clone 出子任务 2");
+    t13_bind(c, 7);
+    arkrtos_current_task_id = 7;
+    g_block_calls = 0;
+    g_wake_calls = 0;
+    g_wake_last = 0;
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T99 W1: 非父 tracer 7 ATTACH 2 -> 0");
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T99 W1: 任务 2 入口停挂起");
+    g_restart_rc = -1;
+    arkrtos_current_task_id = 7;
+
+    /* W2：waitid(WSTOPPED|WNOWAIT) 报 CLD_TRAPPED（P_ALL 与 P_PGID 两条匹配路），
+     * WNOWAIT 不置 reported。 */
+    memset(&g_user[T13_INFO_OFF], 0xFF, 32u);
+    (void)call5(c, T_NR_WAITID, 0UL, 0UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)(T_WEXITED | T_WSTOPPED | T_WNOWAIT), 0UL);
+    ck_ret(c, 0, "T99 W2: 非父 tracer waitid(P_ALL,WSTOPPED|WNOWAIT) -> 0");
+    ck_u(u_get32(T13_INFO_OFF + 8u), (unsigned long)T_CLD_TRAPPED,
+         "T99 W2: si_code = CLD_TRAPPED");
+    ck_u(u_get32(T13_INFO_OFF + T13_SI_STATUS), (unsigned long)T77_SIGSTOP_S,
+         "T99 W2: si_status = SIGSTOP(19)");
+    ck_u(u_get32(T13_INFO_OFF + T13_SI_PID), 2u, "T99 W2: si_pid = 2");
+    /* 任务 2 经 t13_bind(5) 建过槽且从父 5 继承了生效组号 5；用组号 5 命中
+     * match_pgid 分支，用不匹配的组号 2 验证 -ECHILD。 */
+    memset(&g_user[T13_INFO_OFF], 0xFF, 32u);
+    (void)call5(c, T_NR_WAITID, 2UL, 5UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)(T_WEXITED | T_WSTOPPED | T_WNOWAIT), 0UL);
+    ck_ret(c, 0, "T99 W2: waitid(P_PGID,5,WNOWAIT) -> 0");
+    ck_u(u_get32(T13_INFO_OFF + T13_SI_PID), 2u, "T99 W2: P_PGID si_pid = 2");
+    ck_u(u_get32(T13_INFO_OFF + T13_SI_STATUS), (unsigned long)T77_SIGSTOP_S,
+         "T99 W2: P_PGID si_status = 19");
+    memset(&g_user[T13_INFO_OFF], 0xFF, 32u);
+    (void)call5(c, T_NR_WAITID, 2UL, 2UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)(T_WEXITED | T_WSTOPPED | T_WNOWAIT), 0UL);
+    ck_ret(c, -T_ECHILD, "T99 W2: P_PGID,2 不匹配 tracee -> -ECHILD");
+
+    /* W3：wait4 报停点（WNOWAIT 后仍可报），已报后 WNOHANG -> 0（存活 tracee） */
+    memset(&g_user[T77_STATUS_OFF], 0xFF, 8u);
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T99 W3: 非父 tracer wait4 报 tracee 停点 pid=2");
+    ck_u(u_get32(T77_STATUS_OFF), (T77_SIGSTOP_S << 8) | 0x7Fu,
+         "T99 W3: 停点 status = (SIGSTOP<<8)|0x7f");
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 0, "T99 W3: 停点已报、仍有存活 tracee -> WNOHANG 0");
+
+    /* W4：tracee 的父 5（非 tracer）不越权报停点 */
+    arkrtos_current_task_id = 5;
+    memset(&g_user[T77_STATUS_OFF], 0xFF, 8u);
+    (void)call(c, T_NR_WAIT4, 2UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 0, "T99 W4: 父 5 (非 tracer) wait4 WNOHANG -> 0");
+    ck_u(u_get32(T77_STATUS_OFF), 0xFFFFFFFFu, "T99 W4: 不越权写 status");
+
+    /* W5：pid 过滤不匹配 tracee -> -ECHILD */
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 3UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, -T_ECHILD, "T99 W5: pid=3 不匹配 tracee -> -ECHILD");
+
+    /* W6：CONT 释放停点，目标 getpid 正常；存活 tracee 的阻塞 wait4 走重放 */
+    (void)t77_call(c, T77_CONT, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T99 W6: CONT 2 -> 0");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T99 W6: CONT 后任务 2 getpid 返回 2");
+    arkrtos_current_task_id = 7;
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    g_block_ms = 0u;
+    (void)call(c, T_NR_WAIT4, 2UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T99 W6: 存活 tracee 阻塞 wait4 睡一觉（与 T77 同形）");
+    ck_u((unsigned long)g_block_calls, 1u, "T99 W6: 阻塞 wait4 睡一次");
+    ck_u((unsigned long)g_block_ms, 100u, "T99 W6: 阻塞 wait4 时间片 100ms");
+    g_restart_rc = -1;
+
+    /* W7：INTERRUPT 再停（SIGTRAP=5）-> wait4 报 (SIGTRAP<<8)|0x7f ->
+     * DETACH 后不再计活子 -> -ECHILD */
+    (void)t77_call(c, T77_INTERRUPT, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T99 W7: INTERRUPT 2 -> 0");
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T99 W7: 任务 2 INTERRUPT 入口停挂起");
+    g_restart_rc = -1;
+    arkrtos_current_task_id = 7;
+    memset(&g_user[T77_STATUS_OFF], 0xFF, 8u);
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T99 W7: INTERRUPT 停点上报 pid=2");
+    ck_u(u_get32(T77_STATUS_OFF), (T77_SIGTRAP_S << 8) | 0x7Fu,
+         "T99 W7: INTERRUPT 停点 status = (SIGTRAP<<8)|0x7f");
+    (void)t77_call(c, T77_DETACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T99 W7: DETACH 2 -> 0");
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, -T_ECHILD, "T99 W7: DETACH 后 wait4 -> -ECHILD");
+
+    /* W8：再 ATTACH + 入口停；waitid 非 WNOWAIT 置 reported；pid 不匹配 -ECHILD；
+     * 已报后 WNOHANG waitid 零写 infop。 */
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T99 W8: 再 ATTACH 2 -> 0");
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T99 W8: 任务 2 再次入口停");
+    g_restart_rc = -1;
+    arkrtos_current_task_id = 7;
+    memset(&g_user[T13_INFO_OFF], 0xFF, 32u);
+    (void)call5(c, T_NR_WAITID, 1UL, 3UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)(T_WSTOPPED | T_WNOHANG), 0UL);
+    ck_ret(c, -T_ECHILD, "T99 W8: waitid(P_PID,3) 不匹配 tracee -> -ECHILD");
+    memset(&g_user[T13_INFO_OFF], 0xFF, 32u);
+    (void)call5(c, T_NR_WAITID, 0UL, 0UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)(T_WEXITED | T_WSTOPPED), 0UL);
+    ck_ret(c, 0, "T99 W8: waitid(WSTOPPED, 非 WNOWAIT) 报 tracee 停点 -> 0");
+    ck_u(u_get32(T13_INFO_OFF + 8u), (unsigned long)T_CLD_TRAPPED,
+         "T99 W8: si_code = CLD_TRAPPED");
+    ck_u(u_get32(T13_INFO_OFF + T13_SI_STATUS), (unsigned long)T77_SIGSTOP_S,
+         "T99 W8: si_status = 19");
+    ck_u(u_get32(T13_INFO_OFF + T13_SI_PID), 2u, "T99 W8: si_pid = 2");
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 0, "T99 W8: 已由 waitid 置 reported 后 wait4 -> 0");
+    memset(&g_user[T13_INFO_OFF], 0xFF, 32u);
+    (void)call5(c, T_NR_WAITID, 0UL, 0UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)(T_WEXITED | T_WSTOPPED | T_WNOHANG), 4UL);
+    ck_ret(c, 0, "T99 W8: 停点已报、WNOHANG waitid -> 0");
+    ck_u(u_get32(T13_INFO_OFF + 0u), 0u, "T99 W8: WNOHANG 无事件清零 si_signo");
+    ck_u(u_get32(T13_INFO_OFF + T13_SI_PID), 0u,
+         "T99 W8: WNOHANG 无事件清零 si_pid");
+}
+#endif /* ARKRTOS_USE_LINUX_FORK == 1 */
+
+static void t_t99(t_ctx *c)
+{
+    t99_seccomp_own_svc(c);
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    t99_wait_nonparent(c);
+#endif
+    (void)c;
+}
+
 /* T86-END */
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
@@ -80173,6 +80429,7 @@ int main(void)
     t_t96(&c);
     t_t97(&c);
     t_t98(&c);
+    t_t99(&c);
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     t87_sock_node(&c);
 #endif
