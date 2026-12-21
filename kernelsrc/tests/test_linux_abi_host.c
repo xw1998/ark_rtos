@@ -80294,6 +80294,470 @@ static void t_t99(t_ctx *c)
     (void)c;
 }
 
+/* ================================================== T100：ptrace 非父 tracer
+ * tracee 退出事件（wait4/waitid）与 io_uring WAITID 非父 tracee 事件
+ * （判据见 docs/Linux二进制100%兼容-T100-§3.2剩余语义欠账收口XIII-选型与判据.md §2）。 */
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+/* 任务 5 为父 clone 出子任务 2；tracer（7 或 5）ATTACH 2。 */
+static void __attribute__((unused)) t100_setup_nonparent(t_ctx *c, int32 tracer)
+{
+    fresh(c);
+    arkrtos_current_task_id = 5;
+    g_ms = 1000u;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    g_block_ms = 0u;
+    g_wake_calls = 0;
+    g_wake_last = 0;
+    g_exit_calls = 0;
+    g_exit_bysig = 0;
+    g_elf_fork_calls = 0;
+    g_elf_fork_rc = ARKRTOS_ELF_OK;
+    g_elf_fork_child = 2;
+    arkrtos_task_table[1].generation = 0u;
+    arkrtos_task_table[4].generation = 0u;
+    arkrtos_task_table[6].generation = 0u;
+    t13_tcb_set(5, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    t13_tcb_set(7, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    t13_bind(c, 5);
+    arkrtos_current_task_id = 5;
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T100 setup: 5 clone 出子任务 2");
+    t13_bind(c, tracer);
+    arkrtos_current_task_id = tracer;
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T100 setup: tracer ATTACH 2 -> 0");
+}
+
+static void __attribute__((unused)) t100_exit2(int32 code, uint32 set,
+                                               uint32 sig)
+{
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, code, set, sig);
+    arkrtos_linux_abi_on_task_exit(2);
+}
+
+/* U 组夹具：任务 5 为父 clone 出 2；任务 7 绑槽 + 建环 + ATTACH 2。 */
+static int __attribute__((unused)) t100_uring_base(t_ctx *c,
+                                                   unsigned long *sq,
+                                                   unsigned long *cq,
+                                                   unsigned long *sqe)
+{
+    int ring;
+
+    fresh(c);
+    arkrtos_current_task_id = 5;
+    g_ms = 1000u;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    g_block_ms = 0u;
+    g_wake_calls = 0;
+    g_wake_last = 0;
+    g_exit_calls = 0;
+    g_exit_bysig = 0;
+    g_elf_fork_calls = 0;
+    g_elf_fork_rc = ARKRTOS_ELF_OK;
+    g_elf_fork_child = 2;
+    arkrtos_task_table[1].generation = 0u;
+    arkrtos_task_table[4].generation = 0u;
+    arkrtos_task_table[6].generation = 0u;
+    t13_tcb_set(5, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    t13_tcb_set(7, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    t13_bind(c, 5);
+    arkrtos_current_task_id = 5;
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T100 U: 5 clone 出子任务 2");
+    t13_bind(c, 7);
+    arkrtos_current_task_id = 7;
+    ring = t52_ring(c, sq, cq, sqe);
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T100 U: tracer 7 ATTACH 2 -> 0");
+    return ring;
+}
+
+static void __attribute__((unused)) t100_uring_stop(t_ctx *c)
+{
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    g_block_ms = 0u;
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T100 U: 任务 2 入口停挂起");
+    g_restart_rc = -1;
+    arkrtos_current_task_id = 7;
+}
+
+/* E 组：非父 tracer tracee 退出事件。 */
+static void __attribute__((unused)) t100_wait_nonparent_exit(t_ctx *c)
+{
+    /* E1 正常退出 wait4；父仍独立经 s_child 回收 */
+    t100_setup_nonparent(c, 7);
+    t100_exit2(0x2A, 1u, 0u);
+    memset(&g_user[T77_STATUS_OFF], 0xFF, 8u);
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T100 E1: 非父 tracer wait4 报 tracee 退出 pid=2");
+    ck_u((unsigned long)u_get32(T77_STATUS_OFF), (unsigned long)(0x2Au << 8),
+         "T100 E1: 正常退出 status=(code<<8)");
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, -T_ECHILD, "T100 E1: 退出事件消费后再 wait4 -> -ECHILD");
+    arkrtos_current_task_id = 5;
+    memset(&g_user[T77_STATUS_OFF], 0xFF, 8u);
+    (void)call(c, T_NR_WAIT4, 2UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T100 E1: 父 5 仍可经 s_child 回收 pid=2");
+    ck_u((unsigned long)u_get32(T77_STATUS_OFF), (unsigned long)(0x2Au << 8),
+         "T100 E1: 父 5 status=(0x2A<<8)");
+    arkrtos_current_task_id = 7;
+
+    /* E2 信号终止 wait4 */
+    t100_setup_nonparent(c, 7);
+    t100_exit2(9, 1u, 1u);
+    memset(&g_user[T77_STATUS_OFF], 0xFF, 8u);
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T100 E2: 信号终止 wait4 报 pid=2");
+    ck_u((unsigned long)u_get32(T77_STATUS_OFF), 9UL,
+         "T100 E2: 信号终止 status=9");
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, -T_ECHILD, "T100 E2: 消费后再 wait4 -> -ECHILD");
+
+    /* E3 waitid WNOWAIT/WEXITED/过滤/any_child/消费 */
+    t100_setup_nonparent(c, 7);
+    t100_exit2(7, 1u, 0u);
+    memset(&g_user[T13_INFO_OFF], 0xFF, 128u);
+    (void)call5(c, T_NR_WAITID, 1UL, 2UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)(T_WEXITED | T_WNOWAIT), 0UL);
+    ck_ret(c, 0, "T100 E3: waitid(P_PID,2,WEXITED|WNOWAIT) -> 0");
+    t93_si_chk(T13_INFO_OFF, T_CLD_EXITED, 7u, 2u,
+               "T100 E3: WNOWAIT siginfo CLD_EXITED status=7");
+    memset(&g_user[T13_INFO_OFF], 0xFF, 128u);
+    (void)call5(c, T_NR_WAITID, 1UL, 2UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)(T_WEXITED | T_WNOWAIT), 0UL);
+    ck_ret(c, 0, "T100 E3: 第二次 WNOWAIT 仍 -> 0");
+    t93_si_chk(T13_INFO_OFF, T_CLD_EXITED, 7u, 2u,
+               "T100 E3: WNOWAIT 二次仍保留 status=7");
+    memset(&g_user[T13_INFO_OFF], 0xFF, 128u);
+    (void)call5(c, T_NR_WAITID, 1UL, 2UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)(T_WSTOPPED | T_WNOHANG), 0UL);
+    ck_ret(c, 0, "T100 E3: waitid(WSTOPPED|WNOHANG) -> 0");
+    t93_si_zero_chk(T13_INFO_OFF, "T100 E3: 无 WEXITED 时 any_child 写零且不消费");
+    memset(&g_user[T13_INFO_OFF], 0xFF, 128u);
+    (void)call5(c, T_NR_WAITID, 1UL, 3UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)(T_WEXITED | T_WNOHANG), 0UL);
+    ck_ret(c, -T_ECHILD, "T100 E3: P_PID,3 不匹配 -> -ECHILD");
+    memset(&g_user[T13_INFO_OFF], 0xFF, 128u);
+    (void)call5(c, T_NR_WAITID, 0UL, 0UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)T_WEXITED, 0UL);
+    ck_ret(c, 0, "T100 E3: P_ALL WEXITED 消费 -> 0");
+    t93_si_chk(T13_INFO_OFF, T_CLD_EXITED, 7u, 2u,
+               "T100 E3: 消费 siginfo status=7");
+    memset(&g_user[T13_INFO_OFF], 0xFF, 128u);
+    (void)call5(c, T_NR_WAITID, 0UL, 0UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)(T_WEXITED | T_WNOHANG), 0UL);
+    ck_ret(c, -T_ECHILD, "T100 E3: 消费后 waitid -> -ECHILD");
+
+    /* E4 信号终止 waitid */
+    t100_setup_nonparent(c, 7);
+    t100_exit2(11, 1u, 1u);
+    memset(&g_user[T13_INFO_OFF], 0xFF, 128u);
+    (void)call5(c, T_NR_WAITID, 0UL, 0UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)T_WEXITED, 0UL);
+    ck_ret(c, 0, "T100 E4: 信号终止 waitid -> 0");
+    t93_si_chk(T13_INFO_OFF, T_CLD_KILLED, 11u, 2u,
+               "T100 E4: si_code=CLD_KILLED status=11");
+
+    /* E5 exit_code_set=0 口径 */
+#if (ARKRTOS_USE_EXIT_CODE == 1)
+    t100_setup_nonparent(c, 7);
+    t100_exit2(0, 0u, 0u);
+    memset(&g_user[T77_STATUS_OFF], 0xFF, 8u);
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, -T_EIO, "T100 E5: wait4 code_set=0 -> -EIO");
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, -T_ECHILD, "T100 E5: wait4 -EIO 已消费 -> -ECHILD");
+
+    t100_setup_nonparent(c, 7);
+    t100_exit2(0, 0u, 0u);
+    memset(&g_user[T13_INFO_OFF], 0xFF, 128u);
+    (void)call5(c, T_NR_WAITID, 1UL, 2UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)(T_WEXITED | T_WNOWAIT), 0UL);
+    ck_ret(c, -T_EIO, "T100 E5: waitid WNOWAIT code_set=0 -> -EIO");
+    (void)call5(c, T_NR_WAITID, 1UL, 2UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)T_WEXITED, 0UL);
+    ck_ret(c, -T_EIO, "T100 E5: waitid 非 WNOWAIT code_set=0 -> -EIO 并消费");
+    (void)call5(c, T_NR_WAITID, 1UL, 2UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)(T_WEXITED | T_WNOHANG), 0UL);
+    ck_ret(c, -T_ECHILD, "T100 E5: 消费后 waitid -> -ECHILD");
+#endif
+
+    /* E6 父 tracer 不双报 */
+    t100_setup_nonparent(c, 5);
+    t100_exit2(3, 1u, 0u);
+    arkrtos_current_task_id = 5;
+    memset(&g_user[T77_STATUS_OFF], 0xFF, 8u);
+    (void)call(c, T_NR_WAIT4, 2UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T100 E6: 父 tracer wait4 走 s_child 报 pid=2");
+    ck_u((unsigned long)u_get32(T77_STATUS_OFF), (unsigned long)(3u << 8),
+         "T100 E6: status=(3<<8)");
+    (void)call(c, T_NR_WAIT4, 2UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, -T_ECHILD, "T100 E6: s_child 消费后 -> -ECHILD");
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, -T_ECHILD, "T100 E6: 无待报退出项被错误登记 -> -ECHILD");
+    arkrtos_current_task_id = 7;
+
+    /* E7 tracer 退出清理待报项 */
+    t100_setup_nonparent(c, 7);
+    t100_exit2(5, 1u, 0u);
+    arkrtos_linux_abi_on_task_exit(7);
+    t13_tcb_set(7, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    arkrtos_current_task_id = 7;
+    memset(&g_user[T77_STATUS_OFF], 0xFF, 8u);
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, -T_ECHILD, "T100 E7: tracer 退出后待报项清除 -> -ECHILD");
+
+    /* E8 代次失效清理 */
+    t100_setup_nonparent(c, 7);
+    t100_exit2(5, 1u, 0u);
+    arkrtos_task_table[1].generation = 9u;
+    memset(&g_user[T77_STATUS_OFF], 0xFF, 8u);
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, -T_ECHILD, "T100 E8: 槽位代次变化 -> -ECHILD");
+    ck_u((unsigned long)u_get32(T77_STATUS_OFF), 0xFFFFFFFFu,
+         "T100 E8: 代次失效不写 status");
+    arkrtos_task_table[1].generation = 0u;
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, -T_ECHILD, "T100 E8: 恢复代次后事件已清 -> -ECHILD");
+
+    /* E9 拷贝失败不消费 + P_PGID 匹配 */
+    t100_setup_nonparent(c, 7);
+    t100_exit2(5, 1u, 0u);
+    (void)call(c, T_NR_WAIT4, 0UL, 1UL, (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, -T_EFAULT, "T100 E9: 坏状态指针 -> -EFAULT");
+    memset(&g_user[T13_INFO_OFF], 0xFF, 128u);
+    (void)call5(c, T_NR_WAITID, 2UL, 5UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)T_WEXITED, 0UL);
+    ck_ret(c, 0, "T100 E9: P_PGID,5 命中 -> 0");
+    t93_si_chk(T13_INFO_OFF, T_CLD_EXITED, 5u, 2u,
+               "T100 E9: P_PGID 命中 siginfo status=5 pid=2");
+
+    t100_setup_nonparent(c, 7);
+    t100_exit2(5, 1u, 0u);
+    (void)call5(c, T_NR_WAITID, 2UL, 2UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)(T_WEXITED | T_WNOHANG), 0UL);
+    ck_ret(c, -T_ECHILD, "T100 E9: P_PGID,2 不匹配 -> -ECHILD");
+}
+
+/* U 组：io_uring WAITID 非父 tracee 停点/退出事件。 */
+static void __attribute__((unused)) t100_uring_nonparent(t_ctx *c)
+{
+    t70_spec s;
+    int ring;
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    uint32 ct;
+    int32 res;
+
+    /* U1 停点 prep（WNOWAIT） */
+    ring = t100_uring_base(c, &sq, &cq, &sqe);
+    t100_uring_stop(c);
+    memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+    s = t74_wid_spec(2, T74_P_PID,
+                     (unsigned long long)u_ptr(T74_INFO_OFF),
+                     (uint32)(T_WEXITED | T_WSTOPPED | T_WNOWAIT),
+                     0x7A01ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0ull, 0,
+            "T100 U1: prep 停点 WNOWAIT -> 0");
+    t93_si_chk(T74_INFO_OFF, T_CLD_TRAPPED, T77_SIGSTOP_S, 2u,
+               "T100 U1: prep 停点 siginfo");
+    memset(&g_user[T77_STATUS_OFF], 0xFF, 8u);
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T100 U1: WNOWAIT 后 wait4 仍报 2");
+    ck_u((unsigned long)u_get32(T77_STATUS_OFF),
+         (unsigned long)((T77_SIGSTOP_S << 8) | 0x7Fu),
+         "T100 U1: wait4 停点状态字");
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 0, "T100 U1: reported 共享后 wait4 -> 0");
+
+    /* U2 停点 scan（非 WNOWAIT）与负向 */
+    ring = t100_uring_base(c, &sq, &cq, &sqe);
+    t100_uring_stop(c);
+    memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+    s = t74_wid_spec(3, T74_P_PID,
+                     (unsigned long long)u_ptr(T74_INFO_OFF),
+                     (uint32)(T_WSTOPPED | T_WNOHANG), 0x7A11ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0ull, -T_ECHILD,
+            "T100 U2: P_PID,3 不匹配停点 -> -ECHILD");
+    /* 非停点选项不消费停点：挂起 WEXITED，enter 后仍无 CQE */
+    memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+    s = t74_wid_spec(2, T74_P_PID,
+                     (unsigned long long)u_ptr(T74_INFO_OFF),
+                     (uint32)T_WEXITED, 0x7A12ull);
+    t73_pend(c, ring, sq, cq, sqe, &s, 0ull,
+             "T100 U2: 非停点选项 WAITID 挂起");
+    ct = t19_cq_tail(cq);
+    memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+    res = t73_enter0(c, ring);
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+         "T100 U2: 非停点选项 scan 无事件仍挂起");
+    (void)res;
+    /* WEXITED|WNOHANG：prep 直接 res=0、info 全零、停点保留 */
+    s = t74_wid_spec(2, T74_P_PID,
+                     (unsigned long long)u_ptr(T74_INFO_OFF),
+                     (uint32)(T_WEXITED | T_WNOHANG), 0x7A13ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0ull, 0,
+            "T100 U2: WEXITED|WNOHANG prep -> 0");
+    t93_si_zero_chk(T74_INFO_OFF, "T100 U2: WNOHANG 写全零、停点未消费");
+    memset(&g_user[T77_STATUS_OFF], 0xFF, 8u);
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T100 U2: 非停点选项后 wait4 仍报停点 2");
+    ck_u((unsigned long)u_get32(T77_STATUS_OFF),
+         (unsigned long)((T77_SIGSTOP_S << 8) | 0x7Fu),
+         "T100 U2: wait4 停点状态字");
+    /* 停住后 scan 报停点（非 WNOWAIT 置 reported） */
+    ring = t100_uring_base(c, &sq, &cq, &sqe);
+    memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+    s = t74_wid_spec(2, T74_P_PID,
+                     (unsigned long long)u_ptr(T74_INFO_OFF),
+                     (uint32)(T_WEXITED | T_WSTOPPED), 0x7A14ull);
+    t73_pend(c, ring, sq, cq, sqe, &s, 0ull,
+             "T100 U2: 停住前 WSTOPPED 挂起");
+    ct = t19_cq_tail(cq);
+    t100_uring_stop(c);
+    memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+    (void)t73_enter0(c, ring);
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+         "T100 U2: 停住后 CQE 1 条");
+    t73_cqe_is(cq, ct & 15u, 0, 0x7A14ull, "T100 U2: 停点 CQE res=0");
+    t93_si_chk(T74_INFO_OFF, T_CLD_TRAPPED, T77_SIGSTOP_S, 2u,
+               "T100 U2: scan 停点 siginfo");
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 0, "T100 U2: scan 已报停点后 wait4 -> 0");
+
+    /* U3 退出 prep（WNOWAIT/消费/ECHILD） */
+    ring = t100_uring_base(c, &sq, &cq, &sqe);
+    t100_exit2(6, 1u, 0u);
+    memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+    s = t74_wid_spec(2, T74_P_PID,
+                     (unsigned long long)u_ptr(T74_INFO_OFF),
+                     (uint32)(T_WEXITED | T_WNOWAIT), 0x7A21ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0ull, 0,
+            "T100 U3: 退出 prep WNOWAIT -> 0");
+    t93_si_chk(T74_INFO_OFF, T_CLD_EXITED, 6u, 2u,
+               "T100 U3: prep WNOWAIT siginfo status=6");
+    memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+    s = t74_wid_spec(2, T74_P_PID,
+                     (unsigned long long)u_ptr(T74_INFO_OFF),
+                     (uint32)(T_WEXITED | T_WNOWAIT), 0x7A22ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0ull, 0,
+            "T100 U3: 第二次 WNOWAIT -> 0");
+    t93_si_chk(T74_INFO_OFF, T_CLD_EXITED, 6u, 2u,
+               "T100 U3: WNOWAIT 二次仍 status=6");
+    memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+    s = t74_wid_spec(2, T74_P_PID,
+                     (unsigned long long)u_ptr(T74_INFO_OFF),
+                     (uint32)T_WEXITED, 0x7A23ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0ull, 0,
+            "T100 U3: 非 WNOWAIT 消费 -> 0");
+    t93_si_chk(T74_INFO_OFF, T_CLD_EXITED, 6u, 2u,
+               "T100 U3: 消费 siginfo status=6");
+    s = t74_wid_spec(2, T74_P_PID,
+                     (unsigned long long)u_ptr(T74_INFO_OFF),
+                     (uint32)(T_WEXITED | T_WNOHANG), 0x7A24ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0ull, -T_ECHILD,
+            "T100 U3: 消费后 WNOHANG -> -ECHILD");
+
+    /* U4 退出 scan（活 tracee 挂起 -> 退出）+ 活 tracee WNOHANG 补判 */
+    ring = t100_uring_base(c, &sq, &cq, &sqe);
+    memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+    s = t74_wid_spec(2, T74_P_PID,
+                     (unsigned long long)u_ptr(T74_INFO_OFF),
+                     (uint32)T_WEXITED, 0x7A31ull);
+    t73_pend(c, ring, sq, cq, sqe, &s, 0ull,
+             "T100 U4: 活 tracee WAITID 挂起");
+    ct = t19_cq_tail(cq);
+    t100_exit2(8, 1u, 0u);
+    memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+    (void)t73_enter0(c, ring);
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+         "T100 U4: 退出后 CQE 1 条");
+    t73_cqe_is(cq, ct & 15u, 0, 0x7A31ull, "T100 U4: 退出 CQE res=0");
+    t93_si_chk(T74_INFO_OFF, T_CLD_EXITED, 8u, 2u,
+               "T100 U4: scan 退出 siginfo status=8");
+    s = t74_wid_spec(2, T74_P_PID,
+                     (unsigned long long)u_ptr(T74_INFO_OFF),
+                     (uint32)(T_WEXITED | T_WNOHANG), 0x7A32ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0ull, -T_ECHILD,
+            "T100 U4: 消费后 WNOHANG -> -ECHILD");
+
+    ring = t100_uring_base(c, &sq, &cq, &sqe);
+    memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+    s = t74_wid_spec(2, T74_P_PID,
+                     (unsigned long long)u_ptr(T74_INFO_OFF),
+                     (uint32)(T_WEXITED | T_WNOHANG), 0x7A33ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0ull, 0,
+            "T100 U4: 活 tracee WNOHANG -> 0");
+    t93_si_zero_chk(T74_INFO_OFF, "T100 U4: 活 tracee WNOHANG 写全零");
+
+    /* U5 信号终止 + exit_code_set=0 */
+    ring = t100_uring_base(c, &sq, &cq, &sqe);
+    t100_exit2(11, 1u, 1u);
+    memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+    s = t74_wid_spec(2, T74_P_PID,
+                     (unsigned long long)u_ptr(T74_INFO_OFF),
+                     (uint32)T_WEXITED, 0x7A41ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0ull, 0,
+            "T100 U5: 信号终止 WAITID -> 0");
+    t93_si_chk(T74_INFO_OFF, T_CLD_KILLED, 11u, 2u,
+               "T100 U5: 信号终止 CLD_KILLED status=11");
+
+#if (ARKRTOS_USE_EXIT_CODE == 1)
+    ring = t100_uring_base(c, &sq, &cq, &sqe);
+    t100_exit2(0, 0u, 0u);
+    s = t74_wid_spec(2, T74_P_PID,
+                     (unsigned long long)u_ptr(T74_INFO_OFF),
+                     (uint32)(T_WEXITED | T_WNOWAIT), 0x7A51ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0ull, -T_EIO,
+            "T100 U5: code_set=0 WNOWAIT -> -EIO");
+    s = t74_wid_spec(2, T74_P_PID,
+                     (unsigned long long)u_ptr(T74_INFO_OFF),
+                     (uint32)T_WEXITED, 0x7A52ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0ull, -T_EIO,
+            "T100 U5: code_set=0 非 WNOWAIT -> -EIO 并消费");
+    s = t74_wid_spec(2, T74_P_PID,
+                     (unsigned long long)u_ptr(T74_INFO_OFF),
+                     (uint32)(T_WEXITED | T_WNOHANG), 0x7A53ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0ull, -T_ECHILD,
+            "T100 U5: 消费后 WNOHANG -> -ECHILD");
+#endif
+}
+#endif /* ARKRTOS_USE_LINUX_FORK == 1 */
+
+static void t_t100(t_ctx *c)
+{
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    t100_wait_nonparent_exit(c);
+    t100_uring_nonparent(c);
+#endif
+    (void)c;
+}
+
 /* T86-END */
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
@@ -80468,6 +80932,7 @@ int main(void)
     t_t97(&c);
     t_t98(&c);
     t_t99(&c);
+    t_t100(&c);
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     t87_sock_node(&c);
 #endif

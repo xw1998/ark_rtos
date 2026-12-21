@@ -25738,6 +25738,35 @@ typedef struct
 
 static lx_ptrace_t s_pt[ARKRTOS_TASK_MAX_NUM];
 
+/* T100：非父 tracer 的 tracee 退出待报项（独立于 s_pt[]，避免与 s_child[]
+ * 的父子退出账双报，也不改 s_pt[] 槽位语义）。按 tracee 任务号槽位存放，
+ * generation 变化即作废。 */
+typedef struct
+{
+    uint8  used;
+    uint8  by_signal;       /* 1 = 被信号杀死（code 存信号号） */
+    uint8  code_set;        /* 1 = 退出码已上报 */
+    int32  tracer;
+    uint32 gen;
+    uint32 pgid;            /* 退出登记时抄下的生效组号 */
+    int32  code;
+} lx_pt_exit_t;
+
+static lx_pt_exit_t s_pt_exit[ARKRTOS_TASK_MAX_NUM];
+
+static void lx_pt_exit_clear(uint32 idx)
+{
+    lx_pt_exit_t *e = &s_pt_exit[idx];
+
+    e->used      = 0u;
+    e->by_signal = 0u;
+    e->code_set  = 0u;
+    e->tracer    = 0;
+    e->gen       = 0u;
+    e->pgid      = 0u;
+    e->code      = 0;
+}
+
 static void lx_pt_clear(uint32 idx)
 {
     lx_ptrace_t *p = &s_pt[idx];
@@ -25869,6 +25898,66 @@ static int32 lx_pt_tracee_alive(int32 me, int32 want_pid, uint8 match_pgid,
     return 0;
 }
 
+/* T100：tracer 是否就是该 tracee 在 s_child[] 里登记的父（代次一致）。
+ * 是则退出事件由 s_child[] 路径上报，s_pt_exit[] 不登记，绝不双报。 */
+static int32 lx_pt_is_parent_of(int32 tracer, int32 tid, uint32 gen)
+{
+    uint32 i;
+
+    for(i = 0u; i < (uint32)LX_MAX_CHILD; i++)
+    {
+        if(s_child[i].used == 0u)
+        {
+            continue;
+        }
+        if((s_child[i].parent == tracer) && (s_child[i].pid == tid) &&
+           (s_child[i].generation == gen))
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* T100：非父 tracer 的 tracee 退出待报项查询（调用方持临界区）。
+ * 过滤 used / tracer==me / 代次仍匹配（不匹配则清残留）/ pid / pgid 条件；
+ * 命中返回 tid（>0），否则 0。 */
+static int32 lx_pt_tracee_exit(int32 me, int32 want_pid, uint8 match_pgid,
+                               uint32 want_pgid)
+{
+    int32 i;
+
+    for(i = 0; i < (int32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        int32         tid = i + 1;
+        lx_pt_exit_t *e   = &s_pt_exit[i];
+
+        if(e->used == 0u)
+        {
+            continue;
+        }
+        if(e->tracer != me)
+        {
+            continue;
+        }
+        if(e->gen != arkrtos_task_table[i].generation)
+        {
+            lx_pt_exit_clear((uint32)i);    /* 槽位被复用：待报项作废 */
+            continue;
+        }
+        if((want_pid > 0) && (tid != want_pid))
+        {
+            continue;
+        }
+        if((match_pgid != 0u) && (e->pgid != want_pgid))
+        {
+            continue;
+        }
+        return tid;
+    }
+    return 0;
+}
+
 static void lx_pt_wake(int32 tid)
 {
     uint32 crit;
@@ -25921,9 +26010,38 @@ static void lx_pt_on_exit(int32 task_id)
 
     if((task_id > 0) && (task_id <= (int32)ARKRTOS_TASK_MAX_NUM))
     {
-        if(s_pt[task_id - 1].used != 0u)
+        lx_ptrace_t *old = lx_pt_slot(task_id);
+
+        if(old != (lx_ptrace_t *)0)
         {
-            tr = s_pt[task_id - 1].tracer;
+            tr = old->tracer;
+        }
+        /* T100：退出契约是 status 已为 INVALID、exit_code 已写好；只在这种
+         * 调用里登记非父 tracer 的待报退出项（mock 的非 INVALID 调用不登记）。 */
+        if((arkrtos_task_table[task_id - 1].status == ARKRTOS_TASK_INVALID) &&
+           (tr > 0) && (tr <= (int32)ARKRTOS_TASK_MAX_NUM) &&
+           (tr != task_id) &&
+           (arkrtos_task_table[tr - 1].status != ARKRTOS_TASK_INVALID) &&
+           (lx_pt_is_parent_of(tr, task_id,
+                               arkrtos_task_table[task_id - 1].generation) == 0))
+        {
+            lx_pt_exit_t *e = &s_pt_exit[task_id - 1];
+
+            e->used      = 1u;
+            e->tracer    = tr;
+            e->gen       = arkrtos_task_table[task_id - 1].generation;
+            e->pgid      = (uint32)lx_proc_eff_pgid(task_id);
+            #if (ARKRTOS_USE_EXIT_CODE == 1)
+            e->by_signal = (arkrtos_task_table[task_id - 1].exit_by_signal != 0u)
+                           ? 1u : 0u;
+            e->code_set  = (arkrtos_task_table[task_id - 1].exit_code_set != 0u)
+                           ? 1u : 0u;
+            e->code      = (int32)arkrtos_task_table[task_id - 1].exit_code;
+            #else
+            e->by_signal = 0u;
+            e->code_set  = 1u;
+            e->code      = 0;
+            #endif
         }
         lx_pt_clear((uint32)task_id - 1u);
     }
@@ -25941,6 +26059,14 @@ static void lx_pt_on_exit(int32 task_id)
            (arkrtos_task_table[pti].status != ARKRTOS_TASK_INVALID))
         {
             (void)arkrtos_task_wakeup_internal(other);
+        }
+    }
+    /* T100：tracer 退出：清掉挂在他名下的待报退出项。 */
+    for(pti = 0u; pti < (uint32)ARKRTOS_TASK_MAX_NUM; pti++)
+    {
+        if((s_pt_exit[pti].used != 0u) && (s_pt_exit[pti].tracer == task_id))
+        {
+            lx_pt_exit_clear(pti);
         }
     }
     if((tr > 0) && (tr <= (int32)ARKRTOS_TASK_MAX_NUM) && (tr != task_id) &&
@@ -26925,6 +27051,48 @@ static int32 lx_wait4(void *p_ctx)
                 return st99;
             }
         }
+        /* T100：非父 tracer 的 tracee 退出事件（tracee 不在 s_child[] 里）。
+         * 与 s_child 退出分支同口径编码 status；copy 失败 EFAULT 不消费；
+         * 成功才清项；exit_code_set==0 清项回 -EIO；不受 WNOHANG 限。 */
+        {
+            int32 ex100 = lx_pt_tracee_exit(me, pid, 0u, 0u);
+
+            if(ex100 > 0)
+            {
+                lx_pt_exit_t *e100 = &s_pt_exit[ex100 - 1];
+                uint8  esig = e100->by_signal;
+                int32  ecode = e100->code;
+                uint32 estatus;
+
+                if(e100->code_set == 0u)
+                {
+                    lx_pt_exit_clear((uint32)ex100 - 1u);
+                    ARKRTOS_EXIT_CRITICAL(crit);
+                    return -LX_EIO;
+                }
+                if(esig != 0u)
+                {
+                    estatus = (uint32)ecode & 0x7Fu;
+                }
+                else
+                {
+                    estatus = (((uint32)ecode & 0xFFu) << 8);
+                }
+                ARKRTOS_EXIT_CRITICAL(crit);
+                if(ustatus != 0ul)
+                {
+                    if(arkrtos_copy_to_user((void *)(unsigned long)ustatus,
+                                            &estatus, 4u) != 0)
+                    {
+                        return -LX_EFAULT;
+                    }
+                }
+                crit = ARKRTOS_ENTER_CRITICAL();
+                lx_pt_exit_clear((uint32)ex100 - 1u);
+                ARKRTOS_EXIT_CRITICAL(crit);
+                return ex100;
+            }
+        }
         for(i = 0u; i < (uint32)LX_MAX_CHILD; i++)
         {
             arkrtos_task_t *p_task;
@@ -27376,6 +27544,43 @@ static int32 lx_waitid(void *p_ctx)
                 found_status = (uint32)pt99->stop_sig;
             }
         }
+        /* T100：非父 tracer 的 tracee 退出事件。found_slot=0 只是哨兵
+         * （非 WNOWAIT 的 found_job_kind==4 分支只清 s_pt_exit，不动 s_child）。 */
+        if(found_slot < 0)
+        {
+            int32 ex100 = lx_pt_tracee_exit(me, (int32)want_pid, match_pgid,
+                                            want_pgid);
+
+            if(ex100 > 0)
+            {
+                if((options & (uint32)LX_WEXITED) != 0u)
+                {
+                    lx_pt_exit_t *e100 = &s_pt_exit[ex100 - 1];
+
+                    if(e100->code_set == 0u)
+                    {
+                        if((options & (uint32)LX_WNOWAIT) == 0u)
+                        {
+                            lx_pt_exit_clear((uint32)ex100 - 1u);
+                        }
+                        ARKRTOS_EXIT_CRITICAL(crit);
+                        return -LX_EIO;
+                    }
+                    found_slot     = 0;
+                    found_pid      = ex100;
+                    found_stop     = 0;
+                    found_job_kind = 4;
+                    found_status   = (uint32)e100->code & 0xFFu;
+                    found_code     = (e100->by_signal != 0u)
+                                     ? (uint32)LX_CLD_KILLED
+                                     : (uint32)LX_CLD_EXITED;
+                }
+                else
+                {
+                    any_child = 1;
+                }
+            }
+        }
         if((any_child == 0) &&
            (lx_pt_tracee_alive(me, (int32)want_pid, match_pgid, want_pgid) != 0))
         {
@@ -27427,6 +27632,16 @@ static int32 lx_waitid(void *p_ctx)
                     if((found_pid > 0) && (found_pid <= (int32)ARKRTOS_TASK_MAX_NUM))
                     {
                         s_job[found_pid - 1].cont_pending = 0u;
+                    }
+                    ARKRTOS_EXIT_CRITICAL(crit);
+                }
+                else if(found_job_kind == 4)
+                {
+                    /* T100：非父 tracee 退出事件：清待报退出项，不动 s_child。 */
+                    crit = ARKRTOS_ENTER_CRITICAL();
+                    if((found_pid > 0) && (found_pid <= (int32)ARKRTOS_TASK_MAX_NUM))
+                    {
+                        lx_pt_exit_clear((uint32)found_pid - 1u);
                     }
                     ARKRTOS_EXIT_CRITICAL(crit);
                 }
@@ -27619,6 +27834,70 @@ static int32 lx_uring_waitid_probe(int32 me, uint32 want_pid, uint32 want_pgid,
         *p_job_kind = 0;
         ARKRTOS_EXIT_CRITICAL(crit);
         return 1;
+    }
+    /* T100：非父 tracer 的 tracee 停点/退出事件（tracee 不在 s_child[] 里，
+     * 与直接 waitid 共用 s_pt[].reported 和 s_pt_exit[]）。 */
+    if((options & (uint32)LX_URING_WAITID_WSTOPPED) != 0u)
+    {
+        int32 st100 = lx_pt_tracee_stop(me, (int32)want_pid,
+                                        (want_pgid != 0u) ? 1u : 0u,
+                                        want_pgid);
+
+        if(st100 > 0)
+        {
+            lx_ptrace_t *pt100 = lx_pt_slot(st100);
+
+            if(pt100 != (lx_ptrace_t *)0)
+            {
+                *p_slot     = -1;
+                *p_pid      = st100;
+                *p_status   = (uint32)pt100->stop_sig;
+                *p_code     = (int32)LX_CLD_TRAPPED;
+                *p_job_kind = 3;
+                ARKRTOS_EXIT_CRITICAL(crit);
+                return 1;
+            }
+        }
+    }
+    {
+        int32 ex100 = lx_pt_tracee_exit(me, (int32)want_pid,
+                                        (want_pgid != 0u) ? 1u : 0u,
+                                        want_pgid);
+
+        if(ex100 > 0)
+        {
+            if((options & (uint32)LX_URING_WAITID_WEXITED) != 0u)
+            {
+                lx_pt_exit_t *e100 = &s_pt_exit[ex100 - 1];
+
+                if(e100->code_set == 0u)
+                {
+                    if((options & (uint32)LX_URING_WAITID_WNOWAIT) == 0u)
+                    {
+                        lx_pt_exit_clear((uint32)ex100 - 1u);
+                    }
+                    ARKRTOS_EXIT_CRITICAL(crit);
+                    return -LX_EIO;
+                }
+                *p_slot     = -1;
+                *p_pid      = ex100;
+                *p_status   = (uint32)e100->code & 0xFFu;
+                *p_code     = (e100->by_signal != 0u) ? (int32)LX_CLD_KILLED
+                                                      : (int32)LX_CLD_EXITED;
+                *p_job_kind = 4;
+                ARKRTOS_EXIT_CRITICAL(crit);
+                return 1;
+            }
+            any_child = 1;
+        }
+    }
+    if(any_child == 0)
+    {
+        if(lx_pt_tracee_alive(me, (int32)want_pid,
+                              (want_pgid != 0u) ? 1u : 0u, want_pgid) != 0)
+        {
+            any_child = 1;
+        }
     }
     ARKRTOS_EXIT_CRITICAL(crit);
     return (any_child == 0) ? 2 : 0;
@@ -38835,6 +39114,14 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
                             }
                         }
                     }
+                    else if(job_kind == 4)
+                    {
+                        /* T100：非父 tracee 退出事件：清待报退出项，不动 s_child。 */
+                        if((pid > 0) && (pid <= (int32)ARKRTOS_TASK_MAX_NUM))
+                        {
+                            lx_pt_exit_clear((uint32)pid - 1u);
+                        }
+                    }
                     else if((slot >= 0) && (slot < (int32)LX_MAX_CHILD))
                     {
                         s_child[(uint32)slot].used = 0u;
@@ -39400,6 +39687,14 @@ static uint32 lx_uring_wid_scan(int32 oi, uint32 cq_head, uint32 cq_tail)
                         {
                             pt2->reported = 1u;
                         }
+                    }
+                }
+                else if(job_kind == 4)
+                {
+                    /* T100：非父 tracee 退出事件：清待报退出项，不动 s_child。 */
+                    if((pid > 0) && (pid <= (int32)ARKRTOS_TASK_MAX_NUM))
+                    {
+                        lx_pt_exit_clear((uint32)pid - 1u);
                     }
                 }
                 else if((slot >= 0) && (slot < (int32)LX_MAX_CHILD))
@@ -55941,6 +56236,7 @@ void arkrtos_linux_abi_reset(void)
         s_proc_of_task[i] = 0u;
         s_lx_wait[i]      = 0u;
         lx_pt_clear(i);     /* T77：跟踪关系整表清零 */
+        lx_pt_exit_clear(i); /* T100：非父 tracee 退出待报表整表清零 */
         {
             uint32 jk;      /* T90：作业控制状态整表清零 */
 
