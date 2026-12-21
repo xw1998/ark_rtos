@@ -80557,6 +80557,24 @@ static void __attribute__((unused)) t100_wait_nonparent_exit(t_ctx *c)
     (void)call5(c, T_NR_WAITID, 2UL, 2UL, u_ptr(T13_INFO_OFF),
                 (unsigned long)(T_WEXITED | T_WNOHANG), 0UL);
     ck_ret(c, -T_ECHILD, "T100 E9: P_PGID,2 不匹配 -> -ECHILD");
+
+    /* W10 补测：他人名下的待报退出项对非 owner tracer 不可见（e->tracer != me） */
+    t100_setup_nonparent(c, 7);
+    t100_exit2(5, 1u, 0u);
+    arkrtos_current_task_id = 5;
+    memset(&g_user[T77_STATUS_OFF], 0xFF, 8u);
+    (void)call(c, T_NR_WAIT4, 2UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T100 W10: 父 5 经 s_child 回收、不误取他人待报项");
+    ck_u((unsigned long)u_get32(T77_STATUS_OFF), (unsigned long)(5u << 8),
+         "T100 W10: 父 5 status=(5<<8)");
+    arkrtos_current_task_id = 7;
+    memset(&g_user[T77_STATUS_OFF], 0xFF, 8u);
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T100 W10: 原 tracer 7 仍可取到待报退出项");
+    ck_u((unsigned long)u_get32(T77_STATUS_OFF), (unsigned long)(5u << 8),
+         "T100 W10: tracer 7 status=(5<<8)");
 }
 
 /* U 组：io_uring WAITID 非父 tracee 停点/退出事件。 */
@@ -80746,6 +80764,23 @@ static void __attribute__((unused)) t100_uring_nonparent(t_ctx *c)
     t74_ck1(c, ring, sq, cq, sqe, &s, 0ull, -T_ECHILD,
             "T100 U5: 消费后 WNOHANG -> -ECHILD");
 #endif
+
+    /* W10 补测：无 WEXITED 的 WAITID 遇待报非父退出项置 any_child（不消费） */
+    ring = t100_uring_base(c, &sq, &cq, &sqe);
+    t100_exit2(4, 1u, 0u);
+    memset(&g_user[T74_INFO_OFF], 0xFF, 128u);
+    s = t74_wid_spec(2, T74_P_PID,
+                     (unsigned long long)u_ptr(T74_INFO_OFF),
+                     (uint32)(T_WSTOPPED | T_WNOHANG), 0x7A41ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0ull, 0,
+            "T100 W10: 无 WEXITED 遇待报退出项 any_child -> 0");
+    t93_si_zero_chk(T74_INFO_OFF, "T100 W10: 写全零、退出项未消费");
+    memset(&g_user[T77_STATUS_OFF], 0xFF, 8u);
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T100 W10: wait4 仍报 2");
+    ck_u((unsigned long)u_get32(T77_STATUS_OFF), (unsigned long)(4u << 8),
+         "T100 W10: status=(4<<8)");
 }
 #endif /* ARKRTOS_USE_LINUX_FORK == 1 */
 
