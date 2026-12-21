@@ -2375,8 +2375,9 @@ typedef struct
  *   - RET_TRACE 无 tracer → -ENOSYS，RET_USER_NOTIF 无监听器 → 放行（都是
  *     Linux 在自己没有 tracer/listener 时的答复），RET_TRAP 投 SIGSYS 并让本次
  *     调用返回 -ENOSYS；
- *   - seccomp_data.instruction_pointer 如实填 0（本层拿不到用户 PC），只用
- *     nr / arch / args 的过滤器不受影响。 */
+ *   - seccomp_data.instruction_pointer 取 trap 帧里的用户 PC（端口原语
+ *     arkrtos_port_svc_user_reg(LX_UREG_ERA)）；端口返回 0 时如实填 0。
+ *     32 位目标高 32 位零扩展为 0，64 位目标取高 32 位。 */
 #define LX_SEC_MODE_OFF             (0u)
 #define LX_SEC_MODE_STRICT          (1u)
 #define LX_SEC_MODE_FILTER          (2u)
@@ -53060,7 +53061,19 @@ static uint32 lx_sec_guard(void *p_svc_ctx, uint32 num)
     }
     lx_sec_store32(sd, 0u, num);
     lx_sec_store32(sd, 4u, (uint32)LX_SECCOMP_AUDIT_ARCH);
-    /* instruction_pointer 保持 0：本层拿不到用户 PC（docs §3.2 写明）。 */
+    /* instruction_pointer（T101）：取 trap 帧里的用户 PC。端口没实现或桩返回 0
+     * 时如实填 0；32 位目标的高 32 位零扩展为 0（与 Linux ARM 把 32 位 PC 赋给
+     * __u64 同口径），64 位目标先扩到 64 位再移位（32 位宿主移位越界是 UB）。 */
+    {
+        unsigned long ip = arkrtos_port_svc_user_reg(p_svc_ctx, LX_UREG_ERA);
+        lx_sec_store32(sd, 8u, (uint32)(ip & 0xFFFFFFFFUL));
+#if (LX_ABI_ILP32 == 1)
+        lx_sec_store32(sd, 12u, 0u);
+#else
+        lx_sec_store32(sd, 12u,
+            (uint32)(((unsigned long long)ip >> 32) & 0xFFFFFFFFull));
+#endif
+    }
     for(i = 0u; i < 6u; i++)
     {
         unsigned long av = ARKRTOS_SVC_ARG(p_svc_ctx, i);

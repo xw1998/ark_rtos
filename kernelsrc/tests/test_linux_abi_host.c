@@ -80793,6 +80793,78 @@ static void t_t100(t_ctx *c)
     (void)c;
 }
 
+/* ================================================== T101：seccomp_data
+ * instruction_pointer 填 trap 帧真实用户 PC（判据见
+ * docs/Linux二进制100%兼容-T101-§3.2剩余语义欠账收口XIV-选型与判据.md §2）。 */
+static void t101_seccomp_ip(t_ctx *c)
+{
+    /* A1：低 32 位命中 -> ERRNO|EPERM */
+    fresh(c);
+    c->reg[0] = 0x55667788UL;
+    sec_insn(0u, (uint16)(T_BPF_LD | T_BPF_W | T_BPF_ABS), 0u, 0u, 8u);
+    sec_insn(1u, (uint16)(T_BPF_JMP | T_BPF_JEQ | T_BPF_K), 0u, 1u,
+             0x55667788u);
+    sec_insn(2u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ERRNO | 1u);
+    sec_insn(3u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ALLOW);
+    sec_install(c, 4u);
+    ck_ret(c, 0, "T101 A1: 装「ip 低32 命中 -> EPERM」滤镜");
+    (void)call(c, T_NR_GETUID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T101 A1: ip 低32 命中 -> -EPERM（已拦）");
+
+    /* A2：低 32 位不匹配 -> 放行（getuid 正常返回 0） */
+    c->reg[0] = 0x11223344UL;
+    ck(call(c, T_NR_GETUID, 0UL, 0UL, 0UL, 0UL) == 1,
+       "T101 A2: 放行由 Linux 入口处理返回 1");
+    ck_ret(c, 0, "T101 A2: ip 低32 不匹配 -> getuid 正常返回 0");
+
+    /* A3：高 32 位零扩展（0x80000000 不得符号扩展成 0xFFFFFFFF） */
+    fresh(c);
+    c->reg[0] = 0x80000000UL;
+    sec_insn(0u, (uint16)(T_BPF_LD | T_BPF_W | T_BPF_ABS), 0u, 0u, 12u);
+    sec_insn(1u, (uint16)(T_BPF_JMP | T_BPF_JEQ | T_BPF_K), 0u, 1u, 0u);
+    sec_insn(2u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ALLOW);
+    sec_insn(3u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ERRNO | 1u);
+    sec_install(c, 4u);
+    ck_ret(c, 0, "T101 A3: 装「ip 高32 == 0 才放行」滤镜");
+    (void)call(c, T_NR_GETUID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T101 A3: ip 高32 零扩展为 0 -> getuid 正常返回 0");
+
+    /* A4：端口/帧给 0 时如实填 0（不编造） */
+    fresh(c);
+    c->reg[0] = 0UL;
+    sec_insn(0u, (uint16)(T_BPF_LD | T_BPF_W | T_BPF_ABS), 0u, 0u, 8u);
+    sec_insn(1u, (uint16)(T_BPF_JMP | T_BPF_JEQ | T_BPF_K), 1u, 0u, 0u);
+    sec_insn(2u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ERRNO | 1u);
+    sec_insn(3u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ALLOW);
+    sec_install(c, 4u);
+    ck_ret(c, 0, "T101 A4: 装「ip 低32 == 0 才放行」滤镜");
+    (void)call(c, T_NR_GETUID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T101 A4: ip 低32 为 0 如实填 0 -> getuid 正常返回 0");
+
+    /* A5：自有 SVC 入口同样看到 ip（与 Linux 号入口共用 lx_sec_guard） */
+    fresh(c);
+    sec_insn(0u, (uint16)(T_BPF_LD | T_BPF_W | T_BPF_ABS), 0u, 0u, 8u);
+    sec_insn(1u, (uint16)(T_BPF_JMP | T_BPF_JEQ | T_BPF_K), 0u, 1u,
+             0x0BADF00Du);
+    sec_insn(2u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ERRNO | 1u);
+    sec_insn(3u, (uint16)(T_BPF_RET | T_BPF_K), 0u, 0u, T_SEC_ALLOW);
+    sec_install(c, 4u);
+    ck_ret(c, 0, "T101 A5: 装「ip 低32 == 0x0BADF00D -> EPERM」滤镜");
+    c->reg[0] = 0x0BADF00DUL;
+    ck(t99_own_call(c, T99_OWN_NR, 0UL, 0UL, 0UL, 0UL) == 1,
+       "T101 A5: 自有 SVC 命中 ip 返回 1（已拦）");
+    ck_ret(c, -T_EPERM, "T101 A5: 自有 SVC 命中 ip -> -EPERM");
+    c->reg[0] = 0x12345678UL;
+    ck(t99_own_call(c, T99_OWN_NR, 0UL, 0UL, 0UL, 0UL) == 0,
+       "T101 A5: 自有 SVC ip 不匹配返回 0（交回 Ark 号表）");
+    ck(c->ret_written == 0, "T101 A5: 自有 SVC 放行不写 ret");
+}
+
+static void t_t101(t_ctx *c)
+{
+    t101_seccomp_ip(c);
+}
+
 /* T86-END */
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
@@ -80968,6 +81040,7 @@ int main(void)
     t_t98(&c);
     t_t99(&c);
     t_t100(&c);
+    t_t101(&c);
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     t87_sock_node(&c);
 #endif
