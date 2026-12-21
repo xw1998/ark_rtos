@@ -80244,6 +80244,44 @@ static void __attribute__((unused)) t99_wait_nonparent(t_ctx *c)
     ck_u(u_get32(T13_INFO_OFF + 0u), 0u, "T99 W8: WNOHANG 无事件清零 si_signo");
     ck_u(u_get32(T13_INFO_OFF + T13_SI_PID), 0u,
          "T99 W8: WNOHANG 无事件清零 si_pid");
+
+    /* W9：T99 helper 过滤分支补测——他人 tracer 的活槽（stop/alive 的
+     * tracer != me）与已失效任务的槽（status == INVALID，代次仍匹配）。 */
+    t13_tcb_set(3, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    arkrtos_task_table[2].generation = 0u;
+    t13_bind(c, 3);
+    arkrtos_current_task_id = 5;
+    (void)t77_call(c, T77_ATTACH, 3, 0UL, 0UL);
+    ck_ret(c, 0, "T99 W9: 5 ATTACH 3 -> 0");
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 3UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, -T_ECHILD, "T99 W9: 他人 tracer 槽(3) 不计入 -> -ECHILD");
+    /* 任务 2 未报停点后失效，代次不变：stop/alive 两路都在
+     * status == INVALID 处跳过，wait4 -> -ECHILD 且不写 status。 */
+    (void)t77_call(c, T77_CONT, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T99 W9: CONT 2 -> 0");
+    (void)t77_call(c, T77_INTERRUPT, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T99 W9: INTERRUPT 2 -> 0");
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T99 W9: 任务 2 INTERRUPT 停点挂起");
+    g_restart_rc = -1;
+    arkrtos_current_task_id = 7;
+    {
+        int32 st_save = (int32)arkrtos_task_table[1].status;
+
+        arkrtos_task_table[1].status = ARKRTOS_TASK_INVALID;
+        memset(&g_user[T77_STATUS_OFF], 0xFF, 8u);
+        (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF),
+                   (unsigned long)T_WNOHANG, 0UL);
+        ck_ret(c, -T_ECHILD, "T99 W9: tracee 任务失效 -> -ECHILD");
+        ck_u(u_get32(T77_STATUS_OFF), 0xFFFFFFFFu,
+             "T99 W9: 失效 tracee 不写 status");
+        arkrtos_task_table[1].status = (arkrtos_task_status_t)st_save;
+    }
 }
 #endif /* ARKRTOS_USE_LINUX_FORK == 1 */
 
