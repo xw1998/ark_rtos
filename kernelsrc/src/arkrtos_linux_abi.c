@@ -25735,6 +25735,8 @@ typedef struct
     lx_u64 sys_nr;          /* T97：入口停点捕获的规范化系统调用号 */
     lx_u64 sys_args[6];     /* T97：入口停点捕获的 6 个实参 */
     lx_u64 sys_rval;        /* T98：返回停点 rval（符号扩展 64 位） */
+    lx_u64 sys_ip;          /* T102：停点捕获的 trap 帧用户 PC */
+    lx_u64 sys_sp;          /* T102：停点捕获的 trap 帧用户 SP */
 } lx_ptrace_t;
 
 static lx_ptrace_t s_pt[ARKRTOS_TASK_MAX_NUM];
@@ -25795,6 +25797,8 @@ static void lx_pt_clear(uint32 idx)
     p->sys_iserr      = 0u;
     p->resume_sigrestore = 0u;
     p->sys_rval       = 0ull;
+    p->sys_ip         = 0ull;
+    p->sys_sp         = 0ull;
     p->sys_nr         = 0ull;
     for(k = 0u; k < 6u; k++)
     {
@@ -26076,6 +26080,18 @@ static void lx_pt_on_exit(int32 task_id)
         (void)arkrtos_task_wakeup_internal(tr);
     }
     ARKRTOS_EXIT_CRITICAL(crit);
+}
+
+/* T102：端口返回的 unsigned long 转 64 位槽位值。32 位目标零扩展为 0
+ * （与 T101 seccomp_data.instruction_pointer 同口径，不符号扩展）；64 位目标
+ * 先扩到 64 位再移位（32 位宿主直接 >>32 是 UB / FORCE64 档告警）。 */
+static lx_u64 lx_pt_reg64(unsigned long v)
+{
+#if (LX_ABI_ILP32 == 1)
+    return (lx_u64)(v & 0xFFFFFFFFUL);
+#else
+    return (lx_u64)v;
+#endif
 }
 
 /* T97：8 字节小端写入（ptrace_syscall_info 的 u64 字段；ILP32/LP64 共用）。 */
@@ -26369,7 +26385,10 @@ static int32 lx_ptrace(void *p_ctx)
                 full = 24u;
             }
             lx_sig_wr32(obuf, 4u, (uint32)LX_SECCOMP_AUDIT_ARCH);
-            /* ip@8 / sp@16 无用户态寄存器上下文，保持 0。 */
+            /* T102：ip@8 / sp@16 置为停点捕获的 trap 帧用户 PC/SP；端口返回 0
+             * 时如实填 0。三路 op（NONE/ENTRY/EXIT）共用同一头部布局。 */
+            lx_pt_wr64(obuf, 8u, p->sys_ip);
+            lx_pt_wr64(obuf, 16u, p->sys_sp);
             n = (addr < (unsigned long)full) ? (uint32)addr : full;
             if((n > 0u) &&
                ((data == 0ul) ||
@@ -26755,6 +26774,8 @@ static uint8 lx_ptrace_entry(void *p_svc_ctx)
         p->exit_step = 0u;
         p->sys_iserr = 0u;
         p->sys_rval  = 0ull;
+        p->sys_ip    = 0ull;
+        p->sys_sp    = 0ull;
         /* 信号返回停点住时那个信号已从 pending 摘下；重放要把这一位放回去，
          * 否则 lx_signal_deliver 找不到它，信号就被停点吞了。T98 的返回
          * 停点（exit_stop）没有可恢复的信号，靠 resume_sigrestore 区分。 */
@@ -26809,6 +26830,11 @@ static uint8 lx_ptrace_entry(void *p_svc_ctx)
         p->exit_step = 0u;
         p->sys_iserr = 0u;
         p->sys_rval  = 0ull;
+        /* T102：初始停 op=NONE 也填头部的 ip/sp（当前 trap 帧用户 PC/SP）。 */
+        p->sys_ip = lx_pt_reg64(arkrtos_port_svc_user_reg(p_svc_ctx,
+                                                          LX_UREG_ERA));
+        p->sys_sp = lx_pt_reg64(arkrtos_port_svc_user_reg(p_svc_ctx,
+                                                          LX_UREG_SP));
     }
     else
     {
@@ -26825,6 +26851,11 @@ static uint8 lx_ptrace_entry(void *p_svc_ctx)
         {
             p->sys_args[k] = (lx_u64)ARKRTOS_SVC_ARG(p_svc_ctx, k);
         }
+        /* T102：入口停点捕获 trap 帧用户 PC/SP 供 GET_SYSCALL_INFO 头部。 */
+        p->sys_ip = lx_pt_reg64(arkrtos_port_svc_user_reg(p_svc_ctx,
+                                                          LX_UREG_ERA));
+        p->sys_sp = lx_pt_reg64(arkrtos_port_svc_user_reg(p_svc_ctx,
+                                                          LX_UREG_SP));
     }
     p->stopped    = 1u;
     p->reported   = 0u;
@@ -26848,6 +26879,8 @@ static uint8 lx_ptrace_entry(void *p_svc_ctx)
         p->entry_stop = 0u;
         p->sysstop    = 0u;
         p->sysinfo    = 0u;
+        p->sys_ip     = 0ull;
+        p->sys_sp     = 0ull;
         ARKRTOS_EXIT_CRITICAL(crit);
         lx_ret(p_svc_ctx, -LX_ENOSYS);
         return 1u;
@@ -26888,6 +26921,11 @@ static uint8 lx_ptrace_return_hook(void *p_svc_ctx, int32 rc)
     p->exit_step  = 0u;
     p->sys_iserr  = 0u;
     p->sys_rval   = 0ull;
+    /* T102：信号返回停 op=NONE 同样填头部的 ip/sp。 */
+    p->sys_ip = lx_pt_reg64(arkrtos_port_svc_user_reg(p_svc_ctx,
+                                                      LX_UREG_ERA));
+    p->sys_sp = lx_pt_reg64(arkrtos_port_svc_user_reg(p_svc_ctx,
+                                                      LX_UREG_SP));
     p->stop_sig   = sig;
     p->resume     = 1u;
     p->resume_rc  = rc;
@@ -26907,6 +26945,8 @@ static uint8 lx_ptrace_return_hook(void *p_svc_ctx, int32 rc)
         p->resume    = 0u;
         p->sysstop   = 0u;
         p->sysinfo   = 0u;
+        p->sys_ip    = 0ull;
+        p->sys_sp    = 0ull;
         ARKRTOS_EXIT_CRITICAL(crit);
         return 0u;
     }
@@ -26944,6 +26984,11 @@ static uint8 lx_ptrace_exit_hook(void *p_svc_ctx, int32 rc)
                     : (uint32)LX_SIGTRAP;
     p->sys_rval   = (lx_u64)(long long)rc;
     p->sys_iserr  = ((rc < 0) && (rc >= -4095)) ? 1u : 0u;
+    /* T102：返回停 op=EXIT 也填头部的 ip/sp（当前 trap 帧用户 PC/SP）。 */
+    p->sys_ip = lx_pt_reg64(arkrtos_port_svc_user_reg(p_svc_ctx,
+                                                      LX_UREG_ERA));
+    p->sys_sp = lx_pt_reg64(arkrtos_port_svc_user_reg(p_svc_ctx,
+                                                      LX_UREG_SP));
     p->resume     = 1u;
     p->resume_rc  = rc;
     p->resume_sigrestore = 0u;
@@ -26963,6 +27008,8 @@ static uint8 lx_ptrace_exit_hook(void *p_svc_ctx, int32 rc)
         p->resume_rc = 0;
         p->sys_iserr = 0u;
         p->sys_rval  = 0ull;
+        p->sys_ip    = 0ull;
+        p->sys_sp    = 0ull;
         ARKRTOS_EXIT_CRITICAL(crit);
         return 0u;
     }

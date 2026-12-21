@@ -80865,6 +80865,126 @@ static void t_t101(t_ctx *c)
     t101_seccomp_ip(c);
 }
 
+/* ================================================== T102：ptrace
+ * PTRACE_GET_SYSCALL_INFO 头部 ip@8/sp@16 填 trap 帧用户 PC/SP（判据见
+ * docs/Linux二进制100%兼容-T102-§3.2剩余语义欠账收口XV-选型与判据.md §2）。 */
+static void t102_gsi_ip_sp(t_ctx *c)
+{
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    uint32 off = T97_GSI_OFF;
+
+    /* A1：ENTRY 停点 ip/sp 命中 trap 帧 */
+    t77_setup(c);
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    c->reg[T_UREG_ERA] = 0x55667788UL;
+    c->reg[T_UREG_SP]  = 0x7FF00000UL;
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T102 A1: ATTACH 2 -> 0");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T102 A1: 初始停挂起");
+    arkrtos_current_task_id = 7;
+    (void)t77_call(c, T77_SYSCALL, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T102 A1: SYSCALL 释放初始停 -> 0");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T102 A1: 入口停挂起");
+    arkrtos_current_task_id = 7;
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 96UL, u_ptr(off));
+    ck_ret(c, 80, "T102 A1: ENTRY GSI -> 80");
+    ck_u((unsigned long)g_user[off], 1UL, "T102 A1: op=ENTRY");
+    ck_u((unsigned long)u_get32(off + 4u), (unsigned long)T97_AUDIT_ARCH,
+         "T102 A1: arch");
+    ck_u((unsigned long)u_get32(off + 8u), 0x55667788UL, "T102 A1: ip 低32");
+    ck_u((unsigned long)u_get32(off + 12u), 0UL, "T102 A1: ip 高32=0");
+    ck_u((unsigned long)u_get32(off + 16u), 0x7FF00000UL, "T102 A1: sp 低32");
+    ck_u((unsigned long)u_get32(off + 20u), 0UL, "T102 A1: sp 高32=0");
+    ck_u((unsigned long)u_get32(off + 24u), (unsigned long)T_NR_GETPID,
+         "T102 A1: nr 不变");
+    ck_u((unsigned long)u_get32(off + 32u), 0UL, "T102 A1: args[0]=0");
+
+    /* A2：EXIT 返回停 ip/sp 随当前 trap 帧变化 */
+    (void)t77_call(c, T77_SYSCALL, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T102 A2: SYSCALL 释放入口停 -> 0");
+    c->reg[T_UREG_ERA] = 0x12345678UL;
+    c->reg[T_UREG_SP]  = 0x7FEFF000UL;
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T102 A2: 返回停写回 2");
+    arkrtos_current_task_id = 7;
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 96UL, u_ptr(off));
+    ck_ret(c, 33, "T102 A2: EXIT GSI -> 33");
+    ck_u((unsigned long)g_user[off], 2UL, "T102 A2: op=EXIT");
+    ck_u((unsigned long)u_get32(off + 8u), 0x12345678UL,
+         "T102 A2: ip 低32 随帧变化");
+    ck_u((unsigned long)u_get32(off + 12u), 0UL, "T102 A2: ip 高32=0");
+    ck_u((unsigned long)u_get32(off + 16u), 0x7FEFF000UL,
+         "T102 A2: sp 低32 随帧变化");
+    ck_u((unsigned long)u_get32(off + 20u), 0UL, "T102 A2: sp 高32=0");
+    ck_u((unsigned long)u_get32(off + 24u), 2UL, "T102 A2: rval=2");
+    ck_u((unsigned long)g_user[off + 32u], 0UL, "T102 A2: is_error=0");
+
+    /* A3：NONE 初始停也填头部 ip/sp */
+    t77_setup(c);
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    c->reg[T_UREG_ERA] = 0x0000A000UL;
+    c->reg[T_UREG_SP]  = 0x7FF80000UL;
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T102 A3: ATTACH 2 -> 0");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T102 A3: 初始停挂起");
+    arkrtos_current_task_id = 7;
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 24UL, u_ptr(off));
+    ck_ret(c, 24, "T102 A3: NONE GSI -> 24");
+    ck_u((unsigned long)g_user[off], 0UL, "T102 A3: op=NONE");
+    ck_u((unsigned long)u_get32(off + 4u), (unsigned long)T97_AUDIT_ARCH,
+         "T102 A3: arch");
+    ck_u((unsigned long)u_get32(off + 8u), 0x0000A000UL, "T102 A3: ip 低32");
+    ck_u((unsigned long)u_get32(off + 12u), 0UL, "T102 A3: ip 高32=0");
+    ck_u((unsigned long)u_get32(off + 16u), 0x7FF80000UL, "T102 A3: sp 低32");
+    ck_u((unsigned long)u_get32(off + 20u), 0UL, "T102 A3: sp 高32=0");
+
+    /* A4：端口返回 0 如实填 0；size=8 不越写 */
+    t77_setup(c);
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T102 A4: ATTACH 2 -> 0");
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T102 A4: 初始停挂起");
+    arkrtos_current_task_id = 7;
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 8UL, u_ptr(off));
+    ck_ret(c, 24, "T102 A4: size=8 NONE GSI -> 24");
+    t97_head8(c, off, 0u, "T102 A4: size=8 只写头 8 字节");
+    ck(t97_all_byte(off + 8u, T97_GSI_LEN - 8u, 0xEEu) != 0u,
+       "T102 A4: size=8 偏移 8 起保持哨兵");
+    memset(&g_user[off], 0xEE, T97_GSI_LEN);
+    t97_gsi(c, 2, 24UL, u_ptr(off));
+    ck_ret(c, 24, "T102 A4: size=24 NONE GSI -> 24");
+    ck_u((unsigned long)u_get32(off + 8u), 0UL, "T102 A4: ip 端口 0 如实 0");
+    ck_u((unsigned long)u_get32(off + 12u), 0UL, "T102 A4: ip 高32=0");
+    ck_u((unsigned long)u_get32(off + 16u), 0UL, "T102 A4: sp 端口 0 如实 0");
+    ck_u((unsigned long)u_get32(off + 20u), 0UL, "T102 A4: sp 高32=0");
+    ck(t97_all_byte(off + 24u, T97_GSI_LEN - 24u, 0xEEu) != 0u,
+       "T102 A4: size=24 偏移 24 起保持哨兵");
+#else
+    (void)c;
+#endif
+}
+
+static void t_t102(t_ctx *c)
+{
+    t102_gsi_ip_sp(c);
+}
+
 /* T86-END */
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
@@ -81041,6 +81161,7 @@ int main(void)
     t_t99(&c);
     t_t100(&c);
     t_t101(&c);
+    t_t102(&c);
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     t87_sock_node(&c);
 #endif
