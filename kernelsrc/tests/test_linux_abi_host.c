@@ -81181,7 +81181,7 @@ static void t103_epoll_closed(t_ctx *c)
     int32 ep;
     int32 pr;
     int32 pw;
-    uint32 saved_id;
+    int32 saved_id;
 
     fresh(c);
     arkrtos_current_task_id = 7;
@@ -81260,7 +81260,7 @@ static void __attribute__((unused)) t103_perf_group_leader_gone(t_ctx *c)
 static void __attribute__((unused)) t103_readv_sock_ensys(t_ctx *c)
 {
     int32 sfd;
-    unsigned long saved;
+    int32 saved;
 
     int32 r;
 
