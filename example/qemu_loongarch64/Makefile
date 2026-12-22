@@ -589,12 +589,14 @@ LXSIG_SIGNED := $(BUILD)/linux_signal.signed.elf
 LXSIG_H   := $(BUILD)/linux_signal_blob.h
 
 # 信号夹具在 LSX 档下要额外带 -mlsx 与 LX_SIG_LSX，才能验证向量寄存器区
-# 是否也在信号帧里（默认档只验证浮点寄存器区）。
-ARK_LSX_ON := $(findstring ARKRTOS_USE_LSX=1,$(EXTRA_CFLAGS))
-ifeq ($(ARK_LSX_ON),)
-LXSIG_EXTRA :=
-else
+# 是否也在信号帧里。T105 起 qemu_loongarch64 板级默认开 LSX（defconfig
+# ARKRTOS_USE_LSX=y + genboard guard 头），所以默认就带 -mlsx；只有
+# EXTRA_CFLAGS 显式写 ARKRTOS_USE_LSX=0 的关档才退回只验 FPR 区。
+ARK_LSX_OFF := $(findstring ARKRTOS_USE_LSX=0,$(EXTRA_CFLAGS))
+ifeq ($(ARK_LSX_OFF),)
 LXSIG_EXTRA := -mlsx -DLX_SIG_LSX=1
+else
+LXSIG_EXTRA :=
 endif
 
 $(LXSIG_ELF): $(LXSIG_SRC)

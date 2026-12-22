@@ -255,8 +255,24 @@ config ARKRTOS_USE_FPU
 	  glibc 静态二进制 fe.elf 里生产使用的指令，经同一套 objdump 反汇编
 	  确认，并用 .word 往返 assembler/objdump 验证一致。
 
-	  已知边界：LSX/LASX 向量寄存器**不**保存。发行版基线二进制用
-	  不到 LSX，真用到会落 Ecode=13 INE，是显式故障而不是静默算错。
+	  FCSR 已按任务保存（帧偏移 512）。LSX 向量寄存器由 ARKRTOS_USE_LSX
+	  单独控制（本板默认开，帧 528 -> 1040）；LASX（$xr）仍故意不置
+	  EUEN.ASXE、不保存，用到会落 Ecode=13 INE，是显式故障而不是静默算错。
+
+config ARKRTOS_USE_LSX
+	bool "LSX vector register context (LoongArch)"
+	default n
+	help
+	  LoongArch 128 位 LSX 向量寄存器（$vr0..$vr31）按任务保存：需要在
+	  ARKRTOS_USE_FPU=1 之上，把 trap 帧从 528 字节扩到 1040 字节（$vr 存于
+	  528 + 16*i，i=0..31），并在 start.S 里置 EUEN.SXE=1。LASX（$xr）仍故意
+	  不置 ASXE（bit2）也不保存：用到 LASX 的代码落 Ecode=13 INE 显式故障，
+	  而不是跨任务静默算错。
+
+	  qemu_loongarch64 板默认开：发行版基线二进制（如 Debian loong64
+	  busybox-static）直接使用 vld/vst 等 LSX 指令，不开 SXE 会在第一条
+	  向量指令处落故障。生成头用 #ifndef 守卫，需要关档时可加
+	  EXTRA_CFLAGS="-DARKRTOS_USE_LSX=0" 压回；其它板/裸配置的默认仍是 0。
 
 config ARKRTOS_USE_MPU
 	bool "ARM MPU"

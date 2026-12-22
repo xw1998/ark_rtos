@@ -174,9 +174,10 @@ EXPECT_PIPE_CHECKS = 30
 # 函数、hits/signo、嵌套 hits/depth/rc、block/query/unblock、sigsetsize、
 # SIGKILL、无 restorer、被拒动作未装上、别的 pid、sig=99、tgkill 的
 # tgid!=tid、SIG_IGN 静音、还原 SIG_DFL、浮点寄存器区（handler 里看到 / 
-# sigreturn 之后恢复）= 31 条。LSX 档另有两条向量区判据，那两条只在
-# EXTRA_CFLAGS=-DARKRTOS_USE_LSX=1 的构建里存在（本门禁跑默认档，因此
-# 默认档恒 31 条；LSX 档实跑同为 31 条，只是最后两条换成 vr0 的两条）。
+# sigreturn 之后恢复）= 31 条。LSX 档另有两条向量区判据（最后两条换成
+# vr0 的两条，条数仍 31）。T105 起 qemu_loongarch64 板级默认开 LSX，
+# 默认档信号夹具就带 -mlsx；只有 EXTRA_CFLAGS 显式写 ARKRTOS_USE_LSX=0
+# 的关档才退回只验 FPR 区。本门禁断言条数不变。
 EXPECT_SIG_CHECKS = 31
 # dup 夹具（linux_dup.c）的 check 条数：dup 拿新号 / 走副本写读 / 关掉源后
 # 副本仍在 / 两端全关 EOF / dup3 的两个失败面（EBADF、old==new 的 EINVAL）/

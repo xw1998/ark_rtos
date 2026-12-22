@@ -18,24 +18,32 @@ LSX 的 32 个向量寄存器（$vr0..$vr31，每个 128 位）在 FPU 档里**�
      本门禁因此要求**同一条路径上的前置对照**（装完立刻存、不经切换，
      必须 bad=0）与**两份不同图案**（任一任务被对方覆盖就必然不符）。
 
-判据（全过才 0）
-----------------
-  A. `switch-default`：`arkrtos_config.h` 里 `ARKRTOS_USE_LSX` 默认 0，
-     且有「LSX=1 需要 FPU=1」的 `#error`（没有 FPR 区就没有地方挂向量区）。
+判据（全过才 0，共 7 项）
+------------------------
+  A1. `switch-default`：`arkrtos_config.h` 里 `ARKRTOS_USE_LSX` 裸默认 0，
+      且有「LSX=1 需要 FPU=1」的 `#error`（没有 FPR 区就没有地方挂向量区）。
+  A2. `board-enable`：qemu_loongarch64 板级默认开——defconfig 有
+      `ARKRTOS_USE_LSX=y`、Kconfig 有 `config ARKRTOS_USE_LSX`、生成的
+      `arkrtos_board_config.h` 是 guard 形式（`#ifndef` / `#define ... 1` /
+      `#endif`，命令行 `-DARKRTOS_USE_LSX=0` 仍能压回），且
+      `genboard.py --board qemu_loongarch64 --check` 通过。
   B. `frame-size`：`arkrtos_context.S` 在开档时 `LA_FRAME_BYTES 1040`、
      `arkrtos_port.c` 对应 `LA_FR_SIZE (1040u)` / `LA_FR_WORDS (130u)`；
      两个文件的向量区偏移都必须是 `528 + 16*i`（i=0..31）各 32 条，
      即「保存」与「恢复」覆盖同一组槽位（槽位对不上就是第 2 类假绿）。
   C. `euen`：`start.S` 在开关下置 EUEN 的 bit1（SXE），且**不置 bit2**
      （ASXE）——帧里没有 $xr，开 ASXE 会变成静默算错。
-  D. `default-build`：默认档全量重建 + QEMU 实跑，日志里**一条 `[lsx]`
-     都不许有**（关档夹具必须没编进去），同时 `[fcsr]` 的 PASS 行仍在。
-  E. `lsx-build`：开档全量重建 + QEMU 实跑，读数为
-     两条 `[lsx] pre bad=0`（A/B 各一，前置对照）、
+  D. `default-build`：默认档（无 EXTRA_CFLAGS）全量重建 + QEMU 实跑，
+     读数为两条 `[lsx] pre bad=0`（A/B 各一，前置对照）、
      一条 `[lsx] A bad=0 rounds=50 | B bad=0 rounds=50 -> PASS`，
      且 `[fcsr]` 的 PASS 行仍在（新功能不许搞坏邻居）。
+  E. `off-build`：`EXTRA_CFLAGS="-DARKRTOS_USE_LSX=0"` 全量重建 + QEMU
+     实跑，日志里**一条 `[lsx]` 都不许有**（反向对照：证明 `[lsx]` 行
+     确实来自开关而不是夹具无条件编入），同时 `[fcsr]` 的 PASS 行仍在。
   F. 解析器自检：把好日志按四种坏法改动（删 PASS 行、rounds 50->49、
-     bad=0->bad=1、删掉一条 pre 行），每种都必须被判红。
+     bad=0->bad=1、删掉一条 pre 行），每种都必须被判红；关档解析器
+     `judge_off` 同步自检（好日志判绿，掺一条 `[lsx]` 或删 `[fcsr]`
+     PASS 判红）。
 
 不覆盖：LASX（$xr0..$xr31）。帧里没有 256 位向量区，EUEN.ASXE 故意不开，
 用到 LASX 的代码落 Ecode=13 INE（显式故障，不是静默算错）。真机也没跑过：
@@ -133,6 +141,34 @@ def check_switch_default():
     else:
         ok("switch-default", "默认 0 + 依赖 FPU 的 #error 都在")
 
+# ---------------------------------------------------------- A2 板级默认开
+
+def check_board_enable():
+    kconf = read_text("config/kconfig/board/Kconfig.qemu_loongarch64")
+    if not re.search(r"^config\s+ARKRTOS_USE_LSX\b", kconf, re.M):
+        bad("board-enable", "Kconfig.qemu_loongarch64 里没有 config ARKRTOS_USE_LSX")
+        return
+    defcfg = read_text("config/qemu_loongarch64_defconfig")
+    if not re.search(r"^ARKRTOS_USE_LSX=y\s*$", defcfg, re.M):
+        bad("board-enable", "qemu_loongarch64_defconfig 里没有 ARKRTOS_USE_LSX=y")
+        return
+    hdr = read_text("board/qemu_loongarch64/arkrtos_board_config.h")
+    m = re.search(
+        r"#ifndef ARKRTOS_USE_LSX\s*\n#define ARKRTOS_USE_LSX\s+(\d+)\s*\n#endif",
+        hdr)
+    if not m:
+        bad("board-enable", "生成头不是 guard 形式的 ARKRTOS_USE_LSX（要 #ifndef/#define/#endif）")
+        return
+    if m.group(1) != "1":
+        bad("board-enable", "生成头里板级默认值是 %s（应为 1）" % m.group(1))
+        return
+    rc, out = run([sys.executable, "tools/kconfig/genboard.py",
+                   "--board", "qemu_loongarch64", "--check"])
+    if rc != 0:
+        bad("board-enable", "genboard --check 失败：\n%s" % out[-300:])
+        return
+    ok("board-enable", "Kconfig 符号 + defconfig=y + 生成头 guard 为 1 + genboard --check 通过")
+
 
 # ---------------------------------------------------------------- B 帧布局
 
@@ -200,7 +236,7 @@ def build(flags):
     return run(["make", "-f", MK, "-j8"], env=env)
 
 
-def run_qemu(qemu, seconds):
+def run_qemu(qemu, seconds, need_lsx=True):
     """串口走管道而不是 -serial file:：file 后端块缓冲，进程被 kill 时最后
     一个不满 4 KB 的块会丢，读数会变成抽签。"""
     cmd = [qemu, "-machine", "virt", "-kernel", ELF_NAME,
@@ -221,10 +257,18 @@ def run_qemu(qemu, seconds):
     th.start()
 
     deadline = time.time() + seconds
+    fcsr_at = None
     while time.time() < deadline:
         joined = b"".join(chunks)
-        if joined.count(b"[lsx]") >= 1 and joined.count(b"[fcsr]") >= 1:
-            break
+        if need_lsx:
+            if joined.count(b"[lsx]") >= 1 and joined.count(b"[fcsr]") >= 1:
+                break
+        else:
+            if b"[fcsr]" in joined:
+                if fcsr_at is None:
+                    fcsr_at = time.time()
+                elif time.time() - fcsr_at > 1.5:
+                    break
         time.sleep(0.05)
     time.sleep(0.6)
     p.kill()
@@ -236,7 +280,7 @@ def run_qemu(qemu, seconds):
     return read_text_bytes(data)
 
 
-def judge_default(text):
+def judge_off(text):
     lines = text.splitlines()
     lsx = [ln for ln in lines if ln.startswith("[lsx]")]
     fcsr = [ln for ln in lines if ln.startswith("[fcsr]")]
@@ -244,7 +288,7 @@ def judge_default(text):
     if lsx:
         problems.append("关档日志里有 %d 条 [lsx]（夹具没被开关包住）" % len(lsx))
     if not any("-> PASS" in ln for ln in fcsr):
-        problems.append("关档 [fcsr] 没有 PASS 行（默认档本身就不工作了）")
+        problems.append("关档 [fcsr] 没有 PASS 行（关档本身就不工作了）")
     return problems
 
 
@@ -275,43 +319,44 @@ def judge_lsx(text):
 
 
 def check_builds(qemu, seconds, no_build):
-    # D. 默认档（--no-build 时跳过：构建目录里很可能正是开档镜像）
+    # D. 默认档（板级默认已开 LSX；--no-build 时直接用构建目录里的镜像）
     if not no_build:
         rc, out = build("")
         if rc != 0:
             bad("default-build", "默认档重建失败：\n%s" % out[-400:])
             return
-        if not os.path.isfile(os.path.join(BUILD_DIR, ELF_NAME)):
-            bad("default-build", "构建目录里没有 %s" % ELF_NAME)
-            return
-        text = run_qemu(qemu, seconds)
-        if text is None:
-            bad("default-build", "QEMU 没写出串口（%d 秒内）" % seconds)
-            return
-        problems = judge_default(text)
+    if not os.path.isfile(os.path.join(BUILD_DIR, ELF_NAME)):
+        bad("default-build", "构建目录里没有 %s" % ELF_NAME)
+        return
+    text = run_qemu(qemu, seconds, need_lsx=True)
+    if text is None:
+        bad("default-build", "QEMU 没写出串口（%d 秒内）" % seconds)
+    else:
+        problems = judge_lsx(text)
         if problems:
             bad("default-build", problems[0])
         else:
-            ok("default-build", "默认档 QEMU 实跑：0 条 [lsx]、[fcsr] PASS 仍在")
+            for ln in text.splitlines():
+                if ln.startswith("[lsx]"):
+                    print("      | %s" % ln)
+            ok("default-build", "默认档 QEMU 实跑：前置 bad=0 两条 + 跨切换 PASS 一条 + [fcsr] PASS")
 
-    # E. 开档
-    if not no_build:
-        rc, out = build("-DARKRTOS_USE_LSX=1")
-        if rc != 0:
-            bad("lsx-build", "开档重建失败：\n%s" % out[-400:])
-            return
-    text = run_qemu(qemu, seconds)
+    # E. 关档（反向对照：-DARKRTOS_USE_LSX=0 压回 0）
+    if no_build:
+        return
+    rc, out = build("-DARKRTOS_USE_LSX=0")
+    if rc != 0:
+        bad("off-build", "关档重建失败：\n%s" % out[-400:])
+        return
+    text = run_qemu(qemu, seconds, need_lsx=False)
     if text is None:
-        bad("lsx-build", "QEMU 没写出串口（%d 秒内）" % seconds)
+        bad("off-build", "QEMU 没写出串口（%d 秒内）" % seconds)
         return
-    problems = judge_lsx(text)
+    problems = judge_off(text)
     if problems:
-        bad("lsx-build", problems[0])
+        bad("off-build", problems[0])
         return
-    for ln in text.splitlines():
-        if ln.startswith("[lsx]"):
-            print("      | %s" % ln)
-    ok("lsx-build", "开档 QEMU 实跑：前置 bad=0 两条 + 跨切换 PASS 一条")
+    ok("off-build", "关档 QEMU 实跑：0 条 [lsx]、[fcsr] PASS 仍在")
 
 
 # ---------------------------------------------------------------- F 解析器自检
@@ -333,12 +378,28 @@ def check_parser_selfcheck():
             "[lsx] pre bad=0 out0=3 pat0=3 out16=4 pat16=4\n", "")),
     ]
     miss = [name for name, text in mutations if not judge_lsx(text)]
+    good_off = "\n".join([
+        "[fcsr] A rm=1 bad=0 rounds=50 | B rm=2 bad=0 rounds=50 -> PASS (FCSR per task)",
+        "",
+    ])
+    off_mutations = [
+        ("关档日志掺一条 [lsx] pre", good_off + "[lsx] pre bad=0 out0=1 pat0=1 out16=2 pat16=2\n"),
+        ("关档日志掺一条 [lsx] PASS", good_off +
+         "[lsx] A bad=0 rounds=50 | B bad=0 rounds=50 -> PASS (vr0..vr31 per task)\n"),
+        ("关档日志删 [fcsr] PASS",
+         "[fcsr] A rm=1 bad=0 rounds=50 | B rm=2 bad=0 rounds=50 -> FAIL\n"),
+    ]
+    miss_off = [name for name, text in off_mutations if not judge_off(text)]
     if judge_lsx(good):
         bad("parser-selfcheck", "好日志被判红了：%s" % judge_lsx(good)[0])
+    elif judge_off(good_off):
+        bad("parser-selfcheck", "好关档日志被判红了：%s" % judge_off(good_off)[0])
     elif miss:
         bad("parser-selfcheck", "这几种坏法没被判红：%s" % ", ".join(miss))
+    elif miss_off:
+        bad("parser-selfcheck", "关档这几种坏法没被判红：%s" % ", ".join(miss_off))
     else:
-        ok("parser-selfcheck", "好日志判绿；4 种坏法（缺 PASS / rounds / bad / 缺 pre）全判红")
+        ok("parser-selfcheck", "开档好日志判绿 + 4 种坏法全判红；关档好日志判绿 + 3 种坏法全判红")
 
 
 def main():
@@ -350,6 +411,7 @@ def main():
 
     print("== LSX 上下文门禁（ARKRTOS_USE_LSX）==")
     check_switch_default()
+    check_board_enable()
     check_frame_layout()
     check_euen()
     check_parser_selfcheck()
