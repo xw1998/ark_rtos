@@ -3431,6 +3431,38 @@ has no programmable-stub cases on the host** (the "six blocking paths" test that
 not exist for `sbuf` yet) -- that is a **known gap**, recorded rather than papered over; the `utest` suite
 that `shell_check.py` drives has no blocking-send case for `sbuf` either.
 
+### 5.31 LSX vector register context (U-19, 2026-11-21; board default on for `qemu_loongarch64` since T105)
+
+`ARKRTOS_USE_LSX` saves the 32 128-bit LSX vector registers `$vr0..$vr31` per task: the trap frame
+grows from 528 to **1040** bytes (`528 + 16*i` -> `$vr{i}`, 16-byte aligned), `start.S` sets
+`EUEN.SXE` (bit 1) and deliberately leaves `EUEN.ASXE` (bit 2) clear, so LASX raises an explicit
+`Ecode=13 INE` instead of silently corrupting another task. `arkrtos_config.h` keeps a bare default
+of 0 with the `ARKRTOS_USE_FPU=1` `#error` guard.
+
+Since T105 (2026-12-22) the `qemu_loongarch64` board enables it by default: `config ARKRTOS_USE_LSX`
+in `Kconfig.qemu_loongarch64`, `ARKRTOS_USE_LSX=y` in `config/qemu_loongarch64_defconfig`, and a
+guard-form `#ifndef / #define ... 1 / #endif` in the generated `board/qemu_loongarch64/arkrtos_board_config.h`,
+so `EXTRA_CFLAGS="-DARKRTOS_USE_LSX=0"` still forces it back to 0 without warnings. `tools/lsx_gate.py`
+now has seven checks (`switch-default` / `board-enable` / `frame-size` / `euen` / `parser-selfcheck` /
+`default-build` / `off-build`) and reads `7 passed, 0 failed` / `LSX-GATE OK`: the default build emits
+two `[lsx] pre bad=0` lines, `[lsx] A bad=0 rounds=50 | B bad=0 rounds=50 -> PASS (vr0..vr31 per task across switches)`
+and the `[fcsr]` PASS line, while the `-DARKRTOS_USE_LSX=0` build emits zero `[lsx]` lines with
+`[fcsr]` PASS still present. Both builds are warning-free.
+
+Distribution static binary reading (T105): the unpacked Debian official
+`busybox-static_1.38.0-3+b2_loong64.deb` binary (signed, 2,111,248 B) on the default-LSX image
+(`WIN_VA=0x120000000 EXTRA_CFLAGS="-DARKRTOS_LINUX_ABI_SYSSTAT=1"`) ran `echo ark-lsx-ok` -> `ark-lsx-ok`,
+no-arg -> `BusyBox v1.38.0 (Debian 1:1.38.0-3+b2) multi-call binary.` plus the full usage/applet list,
+and `cat /mnt/ram/hello.txt` -> `ark la64 vfs ok`; all three end with `finished after 0 ms (space 1, exit code 0)`,
+with zero `app fault` lines and `lxstat handled=20 enosys=1 efault=0 other=2 mprotect=1`. The same busybox on the
+`-DARKRTOS_USE_LSX=0` image still faults explicitly with `app fault ecode=16 era=0x120005958`, proving the
+success comes from SXE and the frame save. Details in
+[Linux二进制100%兼容-T105-LSX向量上下文与发行版静态二进制-选型与判据](Linux二进制100%兼容-T105-LSX向量上下文与发行版静态二进制-选型与判据.md) section 4.
+
+Boundaries: LASX is not saved (`ASXE` stays 0); each task stack grows by 512 bytes; readings come from
+`qemu-system-loongarch64`, not silicon; the user-mode filesystem is still read-only and `lxstat enosys=1`
+is busybox's own probe, not frozen to 0.
+
 ### 5.35 Device identity on QEMU (SEC-G13, 2026-11-27)
 
 **Build** (the ten-tier build plus one more switch, everything else unchanged):

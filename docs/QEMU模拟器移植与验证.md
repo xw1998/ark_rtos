@@ -6682,7 +6682,7 @@ PROP 跳 `fdt_pad4(len)` 并查越界、BEGIN_NODE 查 `MAX_DEPTH + 1`——全�
 结论分档：**编译通过（0 告警）+ QEMU 端到端 PASS（phandle / 路径两条分支都跑到）+ 静态门禁全绿，
 未上板**（QEMU 算上板，不是真机）。
 
-### 5.31 LSX 向量寄存器上下文（U-19，2026-11-21）
+### 5.31 LSX 向量寄存器上下文（U-19，2026-11-21；T105 起 `qemu_loongarch64` 板级默认开启）
 
 #### 5.31.1 缺口：FPU 档只存了一半的浮点上下文
 
@@ -6757,14 +6757,29 @@ timeout 20 "D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-loongarch64.exe" \
 改回后 `grep -c NEGCTRL-LSX` 为 0。这条对照说明判据真的能红，而不是「本来就红
 不了」。
 
-**默认档逐字节不变**：`git worktree add /d/tmp/ark_base HEAD` 拉一份基线，两边都
+**T105（2026-12-22）：板级默认开启 + 发行版静态二进制读数**：`qemu_loongarch64` 的 Kconfig/defconfig 加入
+`ARKRTOS_USE_LSX`（genboard 以 guard 形式生成 `#ifndef / #define ... 1 / #endif`，`EXTRA_CFLAGS="-DARKRTOS_USE_LSX=0"`
+仍可无告警压回 0），`arkrtos_config.h` 裸默认仍 0。默认档（无 EXTRA_CFLAGS，不加 `-DARKRTOS_USE_LSX=1`）重建
+0 Warning，QEMU 读数同上；`-DARKRTOS_USE_LSX=0` 重建 0 Warning，日志 0 条 `[lsx]`、`[fcsr]` PASS 仍在。
+`tools/lsx_gate.py` 扩为七项（新增 `board-enable`，D/E 改为默认档须出两条 `[lsx] pre` + 跨切换 PASS + `[fcsr]` PASS、
+关档须 0 条 `[lsx]` + `[fcsr]` PASS），实测 `7 passed, 0 failed` / `LSX-GATE OK`。Debian 官方
+`busybox-static_1.38.0-3+b2_loong64` 解出件（签名 2,111,248 B）在默认 LSX 镜像
+（`WIN_VA=0x120000000 EXTRA_CFLAGS="-DARKRTOS_LINUX_ABI_SYSSTAT=1"`）上实跑：`echo ark-lsx-ok` -> `ark-lsx-ok`；
+无参 -> `BusyBox v1.38.0 (Debian 1:1.38.0-3+b2) multi-call binary.` 加完整 usage；`cat /mnt/ram/hello.txt` ->
+`ark la64 vfs ok`；三条均 `finished after 0 ms (space 1, exit code 0)`，`app fault` 0 条，
+`lxstat handled=20 enosys=1 efault=0 other=2 mprotect=1`。同一 busybox 在 `-DARKRTOS_USE_LSX=0` 镜像上仍落
+`app fault ecode=16 era=0x120005958`（显式故障），证明读数来自 SXE 与帧保存。详见
+[Linux二进制100%兼容-T105-LSX向量上下文与发行版静态二进制-选型与判据](Linux二进制100%兼容-T105-LSX向量上下文与发行版静态二进制-选型与判据.md) §4。
+
+**裸默认档逐字节不变（T105 前读数；T105 起改的是 `qemu_loongarch64` 板级默认）**：`git worktree add /d/tmp/ark_base HEAD` 拉一份基线，两边都
 `make clean` 后以 `SOURCE_DATE_EPOCH=1700000000` 构建，再 `objcopy --strip-debug`，
 新树与基线树的 sha256 前 24 位都是 `3e6858e8be2816dfafef1b10`。
 
-**门禁**：`tools/lsx_gate.py` 六项（`switch-default` / `frame-size` / `euen` /
-`parser-selfcheck` / `default-build` / `lsx-build`），实测 `6 passed, 0 failed` /
-`LSX-GATE OK`；`--no-build` 只跑现成镜像，`parser-selfcheck` 用四种坏日志变异证明
-解析器不是恒绿。
+**门禁**：T105 起 `tools/lsx_gate.py` 七项（`switch-default` / `board-enable` /
+`frame-size` / `euen` / `parser-selfcheck` / `default-build` / `off-build`），实测
+`7 passed, 0 failed` / `LSX-GATE OK`；默认档走 `default-build`、关档走 `off-build`，
+`parser-selfcheck` 对开档/关档两个解析器都做坏日志变异证明不是恒绿；`--no-build` 只跑
+现成镜像（默认档解析）。早先的 `lsx-build` 名目在 T105 改名为 `default-build`（默认开）。
 
 #### 5.31.4 边界（不许读成更多）
 

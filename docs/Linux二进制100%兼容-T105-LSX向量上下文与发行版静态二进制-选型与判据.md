@@ -66,3 +66,44 @@
 - 回填：本判据 §4；`docs/欠账盘点.md` §八（blob 法）；路线图（CRLF）；`docs/已知限制.md`/`.en.md`；`docs/QEMU模拟器移植与验证.md`/`.en.md` 5.31；`docs/功能开关.md`/`.en.md`；`docs/真实Linux二进制-需求清单与差距.md`/`.en.md` 5.7；如加证据行则同步 `tools/evidence_levels.tsv` 与 `docs/验证载体分级.md` 中英。
 
 ## 4. 实现附记（读数后填写，不改 §2 判据数值）
+
+- 冻结提交 `501b3e2`（T105 判据文档 + README 中英索引）；实现提交 `823a18c`（Kconfig/defconfig/genboard/生成头/Makefile/lsx_gate/linux_abi_gate 注释，7 文件 +147/-51）。
+- 板级默认开：`config/kconfig/board/Kconfig.qemu_loongarch64` 新增 `config ARKRTOS_USE_LSX`（bool，default n），`config/qemu_loongarch64_defconfig` 增加 `ARKRTOS_USE_LSX=y`，`tools/kconfig/genboard.py` 以 guard 模式生成 `board/qemu_loongarch64/arkrtos_board_config.h`（`#ifndef ARKRTOS_USE_LSX` / `#define ARKRTOS_USE_LSX 1` / `#endif`）；`python tools/kconfig/genboard.py --board qemu_loongarch64 --check` 输出 `is up to date`。`arkrtos_config.h` 裸默认仍 0、FPU 依赖 `#error` 保留。
+- 构建（两档都 0 Warning）：
+  - 默认档（`WIN_VA=0x120000000 EXTRA_CFLAGS="-DARKRTOS_LINUX_ABI_SYSSTAT=1"`，无显式 LSX 宏）：`make -f example/qemu_loongarch64/Makefile -j8` RC=0，`grep -ci warning` = 0；
+  - 关档（同参数再加 `-DARKRTOS_USE_LSX=0`）：RC=0，`grep -ci warning` = 0。
+- `tools/lsx_gate.py`（7 项）：`7 passed, 0 failed` / `LSX-GATE OK`——`switch-default` / `board-enable` / `frame-size` / `euen` / `parser-selfcheck` / `default-build` / `off-build`。默认档 QEMU 读数：两条 `[lsx] pre bad=0`（`out0=2779054080 pat0=2779054080 out16=3048542224 pat16=3048542224` 与 `out0=1515847680 pat0=1515847680 out16=1246367760 pat16=1246367760`）、`[lsx] A bad=0 rounds=50 | B bad=0 rounds=50 -> PASS (vr0..vr31 per task across switches)`，`[fcsr]` PASS 仍在；关档 `-DARKRTOS_USE_LSX=0` 日志 `[lsx]` 0 条、`[fcsr]` PASS 仍在。
+- 发行版静态二进制正控（Debian `busybox-static_1.38.0-3+b2_loong64.deb` 直接解出件签名 2,111,248 B，`fs put: ok, 2111248 bytes in /busybox`；镜像 = 默认档 + `WIN_VA=0x120000000` + `EXTRA_CFLAGS="-DARKRTOS_LINUX_ABI_SYSSTAT=1"`）：
+  - `exec /mnt/ram/busybox echo ark-lsx-ok`：stdout `ark-lsx-ok`，`[ELF] /mnt/ram/busybox: finished after 0 ms (space 1, exit code 0)`；
+  - `exec /mnt/ram/busybox`：stdout 首行 `BusyBox v1.38.0 (Debian 1:1.38.0-3+b2) multi-call binary.` + 完整 usage 与 applet 列表，`finished after 0 ms (space 1, exit code 0)`；
+  - `exec /mnt/ram/busybox cat /mnt/ram/hello.txt`：stdout `ark la64 vfs ok`，`finished after 0 ms (space 1, exit code 0)`；
+  - 全程 `app fault` 0 条。
+  - 注：本次读数里 `finished` 行的 `space` 字段为 `1`（预验证另一次启动读到 `space 0`）；该字段是 ELF 装载时取得的空闲分页空间槽号，随启动时序而变，不是 LSX 语义；`exit code 0` 与 stdout 与 §2 一致，§2 冻结原文不改，此处如实记录实际读数。
+  - `lxstat`：
+    ```
+    lxstat: handled=20 enosys=1 efault=0 other=2 mprotect=1
+      nr 214 brk                x5
+      nr  96 set_tid_address    x1
+      nr  99 set_robust_list    x1
+      nr 293 rseq               x1
+      nr 261 prlimit64          x1
+      nr 278 getrandom          x1
+      nr  78 ?                x1
+      nr 226 mprotect           x1
+      nr 167 ?                x1
+      nr 174 getuid             x1
+      nr  56 openat             x1
+      nr  71 ?                x1
+      nr 222 mmap               x1
+      nr  63 read               x2
+      nr  64 write              x1
+      nr 215 munmap             x1
+      (+2 calls on numbers past the 16-slot table)
+    fail: last 3 of 3 negative returns (oldest first)
+      nr 4294967295 ?                ret -38 arg 20200100 00000018 00000000
+      nr  78 ?                ret -2 arg ffffff9c 201c2080 203faee0
+      nr  71 ?                ret -9 arg 00000001 00000003 00000000
+    ```
+- 关 LSX 负对照（同一签名 busybox，`-DARKRTOS_USE_LSX=0 -DARKRTOS_LINUX_ABI_SYSSTAT=1` + `WIN_VA=0x120000000` 镜像）：`exec /mnt/ram/busybox echo ark-lsx-ok` 未打印 `ark-lsx-ok`、无 `finished`/exit code，持续落显式故障 `[LA64U] app fault ecode=16(other) badv=0x00000000 era=0x20005958 plv=3`，伴随 `full era=0x00000001_0x20005958`（即 `0x120005958`）；日志计 `app fault` 1588 条（窗口截断）。
+- 局部校验：`ci_gate.check_encoding_eol()` → `ok encoding` / `ok mixed-eol`；`check_doc_index()` → `ok doc-index all 212 docs pages are indexed (zh + en)`。
+- 未跑：全量 `ci_gate` 与 13 档覆盖率并集（按 §1.2 等用户明确确认）；未改 `coverage_gate.py` / `coverage_baseline.json`。

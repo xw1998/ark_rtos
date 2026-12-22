@@ -286,7 +286,7 @@ direct write ok
 3. `exit code 3` 是程序自己 `return 3`，不是「退出码通路有 bug」。
 4. FCSR（舍入模式与异常使能位）**已经按任务保存**（§5.5：QEMU 实跑 PASS，加上
    「去掉存取两行」的对照跑 FAIL）；**LSX（`$vr0..$vr31`）已于 2026-11-21 按任务保存**
-   （§5.7，开关 `ARKRTOS_USE_LSX` 缺省 0，帧 528 -> 1040）；LASX（`$xr0..$xr31`）
+   （§5.7，开关 `ARKRTOS_USE_LSX` 裸默认 0、T105 起 `qemu_loongarch64` 板级默认 1，帧 528 -> 1040）；LASX（`$xr0..$xr31`）
    仍**不保存**，真用到会落 `Ecode=13 INE` 显式故障。
 5. 上传通道实测 2 151–2 240 B/s，623 760 B 要 278–339 s。走串口而不是「编进镜像」，
    是因为 2 MB Flash 窗口 / 512 KB 内核池的几何硬墙装不下这个二进制（§3 与
@@ -431,7 +431,7 @@ TASK:4009 task 4 exits (self kill)
 （`arkrtos_port_resume_task`，它从不由自己保存）在反汇编里逐条核过。
 
 **LSX 已于 2026-11-21 补上**（§5.7）：`$vr0..$vr31` 按任务保存，开关
-`ARKRTOS_USE_LSX` 缺省 0，帧 528 -> 1040。**仍然没做的**是 LASX
+`ARKRTOS_USE_LSX` 裸默认 0、T105 起 `qemu_loongarch64` 板级默认 1，帧 528 -> 1040。**仍然没做的**是 LASX
 （`$xr0..$xr31`）：`EUEN.ASXE` 故意保持 0，用到会落 `Ecode=13 INE`——显式故障，
 不是静默算错。
 
@@ -475,24 +475,27 @@ TASK:4009 task 4 exits (self kill)
 
 ---
 
-### 5.7 LSX 向量寄存器上下文（2026-11-21）
+### 5.7 LSX 向量寄存器上下文（2026-11-21；T105 起 `qemu_loongarch64` 板级默认开启）
 
 判据：两个任务各持一份 32 x 16 B 的图案，每轮 `vld` 全量装 `$vr0..$vr31`、被切走、
 再 `vst` 存回并与自己的图案逐字比对，50 轮后两边 `bad` 都是 0。
 
 | 项 | 读数 / 规则 |
 | --- | --- |
-| 开关 | `ARKRTOS_USE_LSX`（默认 0，依赖 `ARKRTOS_USE_FPU=1`，不满足是编译期 `#error`） |
+| 开关 | `ARKRTOS_USE_LSX`（裸默认 0，依赖 `ARKRTOS_USE_FPU=1`，不满足是编译期 `#error`；T105 起 `qemu_loongarch64` 板级默认 1，生成头为 guard 形式，`-DARKRTOS_USE_LSX=0` 可压回 0） |
 | 帧布局 | GPR/ERA/PRMD `0..255`；FPR `256..511` + FCSR@512；向量区 **`528 + 16*i` -> `$vr{i}`**，帧长 **1040** |
 | `EUEN` | bit0 FPE（已有）+ **bit1 SXE = 1**；bit2 **ASXE 故意 0** |
 | QEMU 读数 | `[lsx] pre bad=0 ...` 两条（前置对照：装完立刻存、不经切换）+ `[lsx] A bad=0 rounds=50 \| B bad=0 rounds=50 -> PASS (vr0..vr31 per task across switches)` |
 | 反假绿 | 两处 `#if (ARKRTOS_USE_LSX == 1)` 改 `#if 0` => `bad=50` / `bad=49` FAIL，而 `pre` 仍 `bad=0`（失败只出在跨切换那一步）；已还原 |
-| 默认档 | 固定 `SOURCE_DATE_EPOCH` + `--strip-debug` 后与打开前同 sha256（`3e6858e8…`），即**逐字节不变** |
-| 门禁 | `tools/lsx_gate.py` 六项（`switch-default` / `frame-size` / `euen` / `parser-selfcheck` / `default-build` / `lsx-build`） |
+| 裸默认档 | 固定 `SOURCE_DATE_EPOCH` + `--strip-debug` 后与打开前同 sha256（`3e6858e8…`），即**逐字节不变**（T105 前读数；T105 起改的是 `qemu_loongarch64` 板级默认，裸默认仍 0） |
+| 发行版二进制（T105） | Debian 官方 `busybox-static_1.38.0-3+b2_loong64` 解出件（签名 2,111,248 B）在板级默认 LSX 镜像实跑：`echo ark-lsx-ok` 输出 `ark-lsx-ok`、无参用法输出 `BusyBox v1.38.0 (Debian 1:1.38.0-3+b2) multi-call binary.`、`cat /mnt/ram/hello.txt` 输出 `ark la64 vfs ok`，三条均 `finished after 0 ms (space 1, exit code 0)`，`app fault` 0 条；`lxstat handled=20 enosys=1 efault=0 other=2 mprotect=1`；关 LSX 对照在同一 busybox 上仍落 `app fault ecode=16 era=0x120005958` |
+| 门禁 | `tools/lsx_gate.py` 七项（`switch-default` / `board-enable` / `frame-size` / `euen` / `parser-selfcheck` / `default-build` / `off-build`）；T105 起默认档须出 `[lsx]` 两条 pre + 跨切换 PASS + `[fcsr]` PASS，`-DARKRTOS_USE_LSX=0` 关档须 0 条 `[lsx]` + `[fcsr]` PASS |
 
 **边界**：LASX 仍不保存（`ASXE = 0`，用到落 `Ecode=13 INE` 显式故障；`xvst` 要
 32 字节对齐而帧基址只保证 16 字节）；每个任务栈 +512 字节由使用者按余量判断；
-读数来自 QEMU，不是真机。细节见
+T105 起 `qemu_loongarch64` 板级默认开（Kconfig `ARKRTOS_USE_LSX` + defconfig=y + genboard guard 头），
+`-DARKRTOS_USE_LSX=0` 可压回；用户态文件系统仍只读（写文件 applet 不承诺），
+`lxstat enosys=1` 是 busybox 自带探测、不冻结为 0；读数来自 QEMU，不是真机。细节见
 [QEMU模拟器移植与验证](QEMU模拟器移植与验证.md) §5.31。
 
 ---
@@ -712,6 +715,8 @@ py -3 tools/realbin_gate.py        # 7 项，全过打印 REALBIN-GATE OK
    建页表、native SVC 参数块（还是 `uint32[]`，宽 VA 下 App 必须走 Linux ABI 传指针）、
    glibc 形态的 TCB（`tcbhead_t`/`dtv`）、`R_LARCH_TLS_TPREL64` 重定位。
    静态 TLS 落位（§5.4）、FCSR（§5.5）与 LSX 向量寄存器（§5.7）都已有读数；
+   T105 起 `qemu_loongarch64` 板级默认开 LSX，Debian 官方 `busybox-static` 1.38.0-3+b2
+   （loong64）已实跑出 `echo`/无参用法/`cat` 输出与 exit code 0、`lxstat efault=0`（§5.7）；
    只剩 LASX（`$xr0..$xr31`）不保存，用到落 `Ecode=13 INE`。
 3. `[lxstat]` 的读数是**合成触发**的少量号（当前是信号演示的 7 个），不是真实分布（见 §8）。
 4. 探针不解析 `PT_NOTE`、不读 `.gnu.attributes`（ABI 标记）、不判 `RELRO`
