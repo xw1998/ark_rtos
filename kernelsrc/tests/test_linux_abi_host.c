@@ -80985,6 +80985,1741 @@ static void t_t102(t_ctx *c)
     t102_gsi_ip_sp(c);
 }
 
+
+/* ================= T103：R 类 330 行宿主补测 ================= */
+
+#define T103_TF_MULTI (0x40u)
+#define T103_FRAME_OFF (0xE0000u)
+
+static void __attribute__((unused)) t103_call6(t_ctx *c, uint32 nr,
+    unsigned long a0, unsigned long a1, unsigned long a2, unsigned long a3,
+    unsigned long a4, unsigned long a5)
+{
+    c->nr = nr;
+    c->is_linux = 1;
+    c->arg[0] = a0;
+    c->arg[1] = a1;
+    c->arg[2] = a2;
+    c->arg[3] = a3;
+    c->arg[4] = a4;
+    c->arg[5] = a5;
+    c->ret = 0xDEADBEEFUL;
+    c->ret_written = 0;
+    (void)arkrtos_linux_abi_try(c);
+}
+
+static void t103_sig_unlink(t_ctx *c)
+{
+    fresh(c);
+    memset(&g_user[T_STK_OUT_OFF], 0, 32u);
+    (void)call(c, T_NR_SIGALTSTACK, 0UL, u_ptr(T_STK_OUT_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T103 alt: sigaltstack(NULL,oss) -> 0");
+    ck_u((unsigned long)u_get32(T_STK_OUT_OFF + T_STK_OFF_FLAGS), 2UL,
+         "T103 alt: 未装备用栈 flags=SS_DISABLE");
+
+    fresh(c);
+    u_put_str(T_PATH_OFF, "/t103u");
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T103 unlinkat: 非法 flags -> -EINVAL");
+}
+
+static void t103_sockopt(t_ctx *c)
+{
+    int32 fds[2];
+
+    t93_scene(c);
+    t93_mkpair(c, fds, (unsigned long)T_SOCK_STREAM, "T103 sockopt: mkpair");
+    /* SO_LINGER len=0 -> 只写 lenp，让这次 copy_to_user 失败 */
+    memset(&g_user[T93_VAL_OFF], 0xEE, 8u);
+    u_put32(T93_LEN_OFF, 0u);
+    g_to_budget = 0;
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                (unsigned long)T_SOL_SOCKET, 13UL,
+                u_ptr(T93_VAL_OFF), u_ptr(T93_LEN_OFF));
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT, "T103 sockopt: SO_LINGER lenp 写失败 -EFAULT");
+    /* SO_PEERCRED len=0 -> 只写 lenp，同上 */
+    memset(&g_user[T93_VAL_OFF], 0xEE, 8u);
+    u_put32(T93_LEN_OFF, 0u);
+    g_to_budget = 0;
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                (unsigned long)T_SOL_SOCKET, 17UL,
+                u_ptr(T93_VAL_OFF), u_ptr(T93_LEN_OFF));
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT, "T103 sockopt: SO_PEERCRED lenp 写失败 -EFAULT");
+}
+
+static void t103_sockopt_unknown(t_ctx *c)
+{
+    int32 fds[2];
+
+    t93_scene(c);
+    t93_mkpair(c, fds, (unsigned long)T_SOCK_STREAM, "T103 opt: mkpair");
+    u_put32(T93_VAL_OFF, 1u);
+    (void)call5(c, T_NR_SETSOCKOPT, (unsigned long)fds[0],
+                (unsigned long)T_SOL_SOCKET, 0x7777UL,
+                u_ptr(T93_VAL_OFF), 4UL);
+    ck_ret(c, -T_ENOPROTOOPT,
+           "T103 opt: 未知 SOL_SOCKET 选项 setsockopt -> -ENOPROTOOPT");
+    memset(&g_user[T93_VAL_OFF], 0xEE, 8u);
+    u_put32(T93_LEN_OFF, 4u);
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                (unsigned long)T_SOL_SOCKET, 0x7777UL,
+                u_ptr(T93_VAL_OFF), u_ptr(T93_LEN_OFF));
+    ck_ret(c, -T_ENOPROTOOPT,
+           "T103 opt: 未知 SOL_SOCKET 选项 getsockopt -> -ENOPROTOOPT");
+}
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+static void t103_peersec_dgram(t_ctx *c)
+{
+    int32 d1;
+
+    t84_reset(c);
+    d1 = t84_sock(c, T_SOCK_DGRAM | T_SOCK_NONBLOCK, 0UL,
+                  "T103 peersec: dgram d1");
+    (void)t84_sa_path(T84_SA, "/d1");
+    (void)t84_bind(c, d1, u_ptr(T84_SA), 6UL, "T103 peersec: d1 bind /d1");
+    memset(&g_user[T93_VAL_OFF], 0xEE, 8u);
+    u_put32(T93_LEN_OFF, 4u);
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)d1,
+                (unsigned long)T_SOL_SOCKET, 31UL,
+                u_ptr(T93_VAL_OFF), u_ptr(T93_LEN_OFF));
+    ck_ret(c, -T_ENOPROTOOPT,
+           "T103 peersec: DGRAM SO_PEERSEC len=4 -> -ENOPROTOOPT");
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)d1,
+                (unsigned long)T_SOL_SOCKET, 31UL,
+                u_ptr(T93_VAL_OFF), 0UL);
+    ck_ret(c, -T_EFAULT,
+           "T103 peersec: DGRAM SO_PEERSEC lenp=NULL -> -EFAULT");
+    u_put32(T93_LEN_OFF, 0xFFFFFFFFu);
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)d1,
+                (unsigned long)T_SOL_SOCKET, 31UL,
+                u_ptr(T93_VAL_OFF), u_ptr(T93_LEN_OFF));
+    ck_ret(c, -T_EINVAL,
+           "T103 peersec: DGRAM SO_PEERSEC len=-1 -> -EINVAL");
+}
+#endif
+
+static void t103_vfs_errno(t_ctx *c)
+{
+    fresh(c);
+    u_put_str(T_PATH_OFF, "/a.txt");
+    g_vfs_rc = -16;
+    (void)call(c, T_NR_UNLINKAT, (unsigned long)T_AT_FDCWD,
+               u_ptr(T_PATH_OFF), 0UL, 0UL);
+    g_vfs_rc = 0;
+    ck_ret(c, -T_ENXIO, "T103 vfs: VFS ENXIO -> -ENXIO");
+}
+
+static void t103_bpf_test_run(t_ctx *c)
+{
+    int32 pfd;
+
+    fresh(c);
+    t25_lic();
+    t25_insn(0u, (uint16)(T_BPF_LD | T_BPF_W | T_BPF_ABS), 0u, 0u, 0u);
+    t25_insn(1u, (uint16)(T_BPF_RET | T_BPF_A), 0u, 0u, 0u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, T_BPF_PROG_SOCKFLT);
+    t25_au32(4u, 2u);
+    t25_aptr(8u, u_ptr(T25_INS));
+    t25_aptr(16u, u_ptr(T25_LIC));
+    (void)t25_call(c, T_BPF_PROG_LOAD, 72u);
+    pfd = (int32)c->ret;
+    ck(pfd >= 3, "T103 bpf: PROG_LOAD 落地");
+    t25_zero(T25_PKT, 16u);
+    g_user[T25_PKT + 3u] = 0x2Au;
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)pfd);
+    t25_au32(8u, 4u);
+    t25_aptr(16u, u_ptr(T25_PKT));
+    t25_au32(32u, 1u);
+    g_to_budget = 2;
+    (void)t25_call(c, T_BPF_PROG_TEST_RUN, 68u);
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT,
+           "T103 bpf: TEST_RUN data_size 回填失败 -> -EFAULT");
+}
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+static void t103_inotify_holes(t_ctx *c)
+{
+    int32 ino;
+    int32 wd1;
+    int32 wd2;
+    uint32 i;
+    char longp[64];
+
+    fresh(c);
+    t36_mocks();
+    ino = t36_init(c);
+    ck(ino >= 3, "T103 ino: inotify_init1 落地");
+    g_stat_mode = 0u;
+    wd1 = t36_watch(c, ino, "/a", T36_IN_OPEN);
+    ck(wd1 >= 1, "T103 ino: watch /a 落地");
+    g_stat_mode = (uint32)ARKRTOS_VFS_S_IFDIR;
+    wd2 = t36_watch(c, ino, "/d", T36_IN_CREATE);
+    ck((wd2 >= 1) && (wd2 != wd1), "T103 ino: watch /d 拿到另一个 wd");
+    (void)t36_rm(c, ino, wd1);
+    ck_ret(c, 0, "T103 ino: rm_watch 第一项 -> 0");
+    (void)t36_mkdir(c, "/d/x");
+    ck_ret(c, 0, "T103 ino: mkdir /d/x 触发 parent 钩子");
+    (void)t36_unlink(c, "/d/x", (uint32)T_AT_REMOVEDIR);
+    ck_ret(c, 0, "T103 ino: rmdir /d/x 触发 drop 钩子");
+    for(i = 0u; i < 63u; i++) { longp[i] = 'a'; }
+    longp[63] = '\0';
+    g_stat_mode = 0u;
+    (void)t36_watch(c, ino, longp, T36_IN_OPEN);
+    ck_ret(c, -T_ENAMETOOLONG,
+           "T103 ino: 63 字符相对路径 -> -ENAMETOOLONG");
+}
+
+static void t103_epoll_closed(t_ctx *c)
+{
+    int32 ep;
+    int32 pr;
+    int32 pw;
+    uint32 saved_id;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ep = t37_ep_create(c);
+    pr = t37_pipe(c, &pw);
+    t37_ep_ctl(c, ep, T_EPOLL_CTL_ADD, pr, T_EPOLLIN | T_EPOLLOUT, 0x33ull);
+    ck_ret(c, 0, "T103 ep: ADD 管道读端");
+    (void)call(c, T_NR_CLOSE, (unsigned long)pr, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T103 ep: 关闭被监视的读端");
+    t37_wait(c, ep, 4);
+    ck_ret(c, 0, "T103 ep: 被监视 fd 已关闭 -> wait 0 个事件");
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ep = t37_ep_create(c);
+    t37_ep_ctl(c, ep, T_EPOLL_CTL_ADD, 0, T_EPOLLIN | T_EPOLLOUT, 0x44ull);
+    ck_ret(c, 0, "T103 ep: ADD fd 0（未别名）");
+    t37_wait(c, ep, 4);
+    ck_ret(c, 1, "T103 ep: fd 0 未别名 stdin EOF 就绪 -> 1");
+    ck_u((unsigned long)t37_evt(0), T_EPOLLIN, "T103 ep: fd 0 事件位 EPOLLIN");
+
+    fresh(c);
+    ep = t37_ep_create(c);
+    memset(&g_user[T93_VAL_OFF], 0, 8u);
+    saved_id = arkrtos_current_task_id;
+    arkrtos_current_task_id = 0u;
+    (void)call6x(c, T_NR_EPOLL_PWAIT, (unsigned long)ep, u_ptr(T37_EPOUT),
+                 4UL, 0UL, u_ptr(T93_VAL_OFF), 8UL);
+    arkrtos_current_task_id = saved_id;
+    ck_ret(c, 0, "T103 ep: pwait sigmask + task 0 -> 0");
+}
+#endif
+
+
+static void __attribute__((unused)) t103_peerpidfd_rollback(t_ctx *c)
+{
+    int32 fds[2];
+
+    t93_scene(c);
+    t93_mkpair(c, fds, (unsigned long)T_SOCK_STREAM, "T103 pidfd: mkpair");
+    memset(&g_user[T93_VAL_OFF], 0xEE, 4u);
+    u_put32(T93_LEN_OFF, 4u);
+    g_to_budget = 0;
+    (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)fds[0],
+                (unsigned long)T_SOL_SOCKET, 77UL,
+                u_ptr(T93_VAL_OFF), u_ptr(T93_LEN_OFF));
+    g_to_budget = -1;
+    ck_ret(c, -T_EFAULT,
+           "T103 pidfd: SO_PEERPIDFD 写用户失败回收 pidfd -> -EFAULT");
+}
+
+static void __attribute__((unused)) t103_perf_group_leader_gone(t_ctx *c)
+{
+    int32 pfd;
+    int32 mfd;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 5000u;
+    pfd = t91_perf_open(c, T_PERF_SW_CPU_CLOCK, 8ull, 0ull, -1);
+    ck(pfd >= 3, "T103 perf: leader(GROUP) -> fd");
+    mfd = t91_perf_open(c, T_PERF_SW_TASK_CLOCK, 8ull, 0ull, pfd);
+    ck(mfd >= 3, "T103 perf: member(GROUP) -> fd");
+    (void)call(c, T_NR_CLOSE, (unsigned long)pfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T103 perf: 关闭 leader");
+    g_ms = 5003u;
+    memset(&g_user[T28_BUF_OFF], 0, 16u);
+    (void)call(c, T_NR_READ, (unsigned long)mfd, u_ptr(T28_BUF_OFF),
+               16UL, 0UL);
+    ck_ret(c, 16, "T103 perf: leader 已关仍可按 GROUP 读回 16 字节");
+    ck_u((unsigned long)u_get64(T28_BUF_OFF + 0u), 1u,
+         "T103 perf: 组读 nr=1（只剩成员自己）");
+}
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1) && (T_ABI_ILP32 == 1)
+static void __attribute__((unused)) t103_readv_sock_ensys(t_ctx *c)
+{
+    int32 sfd;
+    unsigned long saved;
+
+    int32 r;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    g_net_pending = 1;
+    g_net_handle = 5;
+    r = sock_run(c, T_NR_SOCKET, (unsigned long)T_AF_INET,
+                 (unsigned long)T_SOCK_STREAM, 0UL, 0UL, 0UL, 0UL);
+    ck(r >= 3, "T103 readv: AF_INET socket 落地");
+    sfd = r;
+    t9_iov(0u, u_ptr(T_DATA_OFF), 4ull);
+    saved = arkrtos_current_task_id;
+    arkrtos_current_task_id = 0u;
+    (void)call(c, T_NR_READV, (unsigned long)sfd, u_ptr(T9_IOV_OFF),
+               1UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T103 readv: SOCKET 对象走通用读 -> -ENOSYS");
+    (void)call(c, T_NR_WRITEV, (unsigned long)sfd, u_ptr(T9_IOV_OFF),
+               1UL, 0UL);
+    ck_ret(c, -T_ENOSYS, "T103 writev: SOCKET 对象走通用写 -> -ENOSYS");
+    arkrtos_current_task_id = saved;
+}
+#endif
+
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1) && (T_ABI_ILP32 == 1)
+static void __attribute__((unused)) t103_msg_addr_out_efault(t_ctx *c)
+{
+    int32 r;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    g_net_handle = 71;
+    r = sock_run(c, T_NR_SOCKET, (unsigned long)T_AF_INET,
+                 (unsigned long)T_SOCK_DGRAM, 0UL, 0UL, 0UL, 0UL);
+    ck(r >= 3, "T103 msgaddr: AF_INET dgram socket 落地");
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_RDAT), 8u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, 0u, 0u, 0u);
+    u_put32(T31_MSG + 0u, (uint32)u_ptr(T31_NAME));
+    u_put32(T31_MSG + 4u, 16u);
+    net_reset();
+    g_net_bytes = 5;
+    g_from_budget = 11;
+    (void)call(c, T_NR_RECVMSG, (unsigned long)r, u_ptr(T31_MSG),
+               0UL, 0UL);
+    g_from_budget = -1;
+    ck_ret(c, -T_EFAULT,
+           "T103 msgaddr: 读不回来源地址缓冲容量 -> -EFAULT");
+}
+
+static void __attribute__((unused)) t103_cmsg_rights_efault(t_ctx *c)
+{
+    int32 fds[2];
+    int32 pf[2];
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    t31_pair(c, T_SOCK_STREAM, fds);
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T103 cmsgr: 建管道");
+    u_get(T_DATA_OFF, pf, 8u);
+    t31_cmsg(T31_CTL, 16u, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+    u_put32(T31_CTL + 12u, (uint32)pf[0]);
+    memcpy(&g_user[T31_DAT], "hi", 2u);
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_DAT), 2u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u,
+            (uint32)u_ptr(T31_CTL), 16u, 0u);
+    (void)call(c, T_NR_SENDMSG, (unsigned long)fds[0], u_ptr(T31_MSG),
+               0UL, 0UL);
+    ck_ret(c, 2, "T103 cmsgr: sendmsg 带 1 个 SCM_RIGHTS");
+    t31_iov1(T31_IOV, (uint32)u_ptr(T31_RDAT), 16u);
+    t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u,
+            (uint32)u_ptr(U_SIZE - 12u), 16u, 0u);
+    (void)call(c, T_NR_RECVMSG, (unsigned long)fds[1], u_ptr(T31_MSG),
+               0UL, 0UL);
+    ck_ret(c, 2, "T103 cmsgr: 控制缓冲尾部写 fd 失败仍交回数据");
+}
+#endif
+
+static void __attribute__((unused)) t103_aio_file_chunk(t_ctx *c)
+{
+    unsigned long long ctx = 0ull;
+    unsigned long long t64;
+    int32 ffd;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_file_len = 4096u;
+    g_synth_any = 0;
+    g_read_rc = 0;
+    g_read_fail_after = -1;
+    u_put64(T9_CTX_OFF, 0ull);
+    (void)call(c, T_NR_IO_SETUP, 4UL, u_ptr(T9_CTX_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T103 aio: io_setup(4) -> 0");
+    ctx = u_get64(T9_CTX_OFF);
+    ffd = open_as(c, 7, "/t103aio.txt", 4096u);
+    ck(ffd >= 3, "T103 aio: 打开普通文件");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)ffd,
+            u_ptr(T9_BUF_OFF), 200ull, 0, 0ull, 0u, 0u);
+    (void)t9_submit(c, ctx, T9_IOCB_OFF, 1u);
+    ck_ret(c, 1, "T103 aio: 提交 200 字节 PREAD");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    ck_ret(c, 1, "T103 aio: 取到 1 条完成事件");
+    t64 = u_get64(T9_EV_OFF + 16u);
+    ck_u((unsigned long)t64, 200UL, "T103 aio: 文件 PREAD 200 字节全搬完");
+}
+
+
+static void __attribute__((unused)) t103_sigreturn_off_altstack(t_ctx *c)
+{
+    uint32 foff;
+
+    fresh(c);
+    ck(sig_install_flags(c, 12u, T_HANDLER, T_RESTORER, 0UL, T_SA_ONSTACK) == 0,
+       "T103 sigret: 安装带 SA_ONSTACK 的 SIGUSR2");
+    sig_stk_put(T_STK_IN_OFF, u_ptr(T_ALT_OFF), 0u, (unsigned long)T_ALT_SIZE);
+    (void)call(c, T_NR_SIGALTSTACK, u_ptr(T_STK_IN_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T103 sigret: 装备用栈");
+    (void)call(c, T_NR_KILL, 7UL, 12UL, 0UL, 0UL);
+    foff = (uint32)((((unsigned long)T_ALT_OFF + (unsigned long)T_ALT_SIZE) -
+                     (unsigned long)T_FRAME_TOTAL) & ~0xFUL);
+    ck_u(c->reg[T_UREG_SP], u_ptr(foff), "T103 sigret: 帧铺在备用栈上");
+    memcpy(&g_user[T103_FRAME_OFF], &g_user[foff], (size_t)T_FRAME_TOTAL);
+    c->reg[T_UREG_SP] = u_ptr(T103_FRAME_OFF);
+    (void)call(c, T_NR_RT_SIGRETURN, 0UL, 0UL, 0UL, 0UL);
+    ck(c->import_calls == 1, "T103 sigret: rt_sigreturn 装回快照");
+    (void)call(c, T_NR_SIGALTSTACK, 0UL, u_ptr(T_STK_OUT_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T103 sigret: 查询备用栈");
+    ck_u((unsigned long)u_get32(T_STK_OUT_OFF + T_STK_OFF_FLAGS), 0UL,
+         "T103 sigret: sp 脱离备用栈后 flags 回 0");
+}
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+static void __attribute__((unused)) t103_ep_edge_consume_other(t_ctx *c)
+{
+    int32 ep;
+    int32 efd1;
+    int32 efd2;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ep = t37_ep_create(c);
+    efd1 = t37_ev_create(c);
+    efd2 = t37_ev_create(c);
+    t37_ep_ctl(c, ep, T_EPOLL_CTL_ADD, efd1,
+               T_EPOLLIN | T37_EPOLLET, 0x101ull);
+    ck_ret(c, 0, "T103 epet: ADD efd1 ET");
+    t37_ep_ctl(c, ep, T_EPOLL_CTL_ADD, efd2,
+               T_EPOLLIN | T37_EPOLLET, 0x102ull);
+    ck_ret(c, 0, "T103 epet: ADD efd2 ET");
+    t37_ev_write(c, efd1);
+    t37_ev_write(c, efd2);
+    t37_wait(c, ep, 4);
+    ck_ret(c, 2, "T103 epet: 两条 ET 事件都就绪");
+    t37_ev_drain(c, efd1);
+    t37_wait(c, ep, 4);
+    ck_ret(c, 0, "T103 epet: 读空 efd1 不误清 efd2 的 et_last");
+    t37_ev_drain(c, efd2);
+    t37_ev_write(c, efd2);
+    t37_wait(c, ep, 4);
+    ck_ret(c, 1, "T103 epet: efd2 重新写后再报 1 条");
+    ck_u((unsigned long)t37_dat(0), 0x102UL, "T103 epet: 事件 data 对得上");
+}
+#endif
+
+#if defined(ARKRTOS_HOST_NO_PORT_RESTART) || defined(ARKRTOS_HOST_PORT_RESTART_VAR)
+static void __attribute__((unused)) t103_uring_timeout_multi_nextms(t_ctx *c)
+{
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    int ring;
+    t70_spec s;
+    uint32 ct;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_ts(T74_TS2_OFF, 0ll, 0ll);
+    s = t74_tmo_spec(T74_TS2_OFF, T103_TF_MULTI, 0u, 0x4A01ull);
+    ct = t74_submit(c, ring, sq, cq, sqe, &s, 0, 1u, 1u, 0u);
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+         "T103 tmom: 零间隔 MULTISHOT 立即出 CQE");
+    t73_ckr((int32)t19_cqe_res(cq, ct & 15u), -T74_ETIME,
+            "T103 tmom: CQE.res = -ETIME");
+    ck_u((unsigned long)t70_cqe_flags(cq, ct & 15u), 2UL,
+         "T103 tmom: CQE.flags = IORING_CQE_F_MORE");
+    (void)t19_cq_drain(cq);
+    t103_call6(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 0UL, 2UL, 1UL,
+               0UL, 0UL);
+    ck_pending(c, "T103 tmom: GETEVENTS 无可用事件 -> 挂起重放");
+    ck(g_block_calls == 1, "T103 tmom: 进阻塞等待一次");
+    ck_u((unsigned long)g_block_ms, 1UL,
+         "T103 tmom: 已到期截止夹到 1ms");
+    g_restart_rc = -1;
+    fresh(c);
+}
+#endif
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+static void __attribute__((unused)) t103_uring_mshot_socketpair(t_ctx *c)
+{
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    int ring;
+    t70_spec s;
+    int32 p0;
+    int32 p1;
+    uint32 ct;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_sockpair(c, &p0, &p1);
+    s = t74_prov(1u, 0ull, u_ptr(T74_BUF_BASE), 8u, 6u, 0x4B01ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0, "T103 mshs: 提供 1 个缓冲");
+    s = t74_mshot_spec(p1, 6u, 0x4B02ull);
+    t73_pend(c, ring, sq, cq, sqe, &s, 0,
+             "T103 mshs: 空 socketpair 上 multishot 挂起");
+    ct = t19_cq_tail(cq);
+    (void)t73_enter0(c, ring);
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+         "T103 mshs: 仍空再进 enter 无 CQE");
+    memcpy(&g_user[T74_DATA_OFF], "ABCD", 4u);
+    (void)call(c, T_NR_WRITE, (unsigned long)p0, u_ptr(T74_DATA_OFF), 4UL,
+               0UL);
+    ck_ret(c, 4, "T103 mshs: 对端写 4 字节");
+    (void)t73_enter0(c, ring);
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 2u),
+         "T103 mshs: 有数据后补出 2 条 CQE（收完 + 无缓冲）");
+    ck_u((unsigned long)t19_cqe_res(cq, ct & 15u), 4UL,
+         "T103 mshs: CQE.res = 4");
+    ck_u((unsigned long)t73_cqe_flags(cq, ct & 15u), 3UL,
+         "T103 mshs: flags = F_MORE|F_BUFFER|bid0");
+    ck(memcmp(&g_user[T74_BUF_BASE], "ABCD", 4u) == 0,
+       "T103 mshs: 数据落进缓冲");
+    ck_u((unsigned long)t19_cqe_res(cq, (ct + 1u) & 15u), (unsigned long)(-T_ENOBUFS),
+         "T103 mshs: 缓冲组空 -> 第 2 条 CQE.res = -ENOBUFS");
+    ck_u((unsigned long)t73_cqe_flags(cq, (ct + 1u) & 15u), 0UL,
+         "T103 mshs: 第 2 条 CQE.flags = 0");
+    fresh(c);
+}
+
+#if (T_ABI_ILP32 == 1)
+static void __attribute__((unused)) t103_uring_obj_rwv_scm_full(t_ctx *c)
+{
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    int ring;
+    t70_spec s;
+    int32 p0;
+    int32 p1;
+    int32 res;
+    uint32 k;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_sockpair(c, &p0, &p1);
+    u_put32(T74_DATA_OFF, 1u);
+    (void)call6(c, T_NR_SETSOCKOPT, (unsigned long)p1,
+                (unsigned long)T_SOL_SOCKET, (unsigned long)T62_SO_PASSCRED,
+                u_ptr(T74_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, 0, "T103 scm: 接收端开 SO_PASSCRED");
+    t9_iov(0u, u_ptr(T74_DATA_OFF), 1ull);
+    for(k = 0u; k < 4u; k++)
+    {
+        s = t70_def(T19_OP_WRITEV, p0, 0x4C00ull + (unsigned long long)k);
+        s.addr = u_ptr(T9_IOV_OFF);
+        s.len = 1u;
+        s.off = 0ull;
+        res = t73_one(c, ring, sq, cq, sqe, &s, 0);
+        t73_ckr(res, 1, "T103 scm: 前 4 次 WRITEV 带凭据成功");
+    }
+    s = t70_def(T19_OP_WRITEV, p0, 0x4C04ull);
+    s.addr = u_ptr(T9_IOV_OFF);
+    s.len = 1u;
+    s.off = 0ull;
+    res = t73_one(c, ring, sq, cq, sqe, &s, 0);
+    t73_ckr(res, -T_EAGAIN, "T103 scm: 第 5 条凭据压满 -> -EAGAIN");
+    fresh(c);
+}
+#endif
+#endif
+
+static void __attribute__((unused)) t103_uring_link_timeout_sat(t_ctx *c)
+{
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    int ring;
+    t70_spec h;
+    t70_spec l;
+    uint32 ct;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_ts(T67_TS_OFF, 5ll, 0ll);
+    t74_ts(T74_TS2_OFF, 0x7FFFFFFFFFFFFFFFll, 2000000000ll);
+    h = t74_tmo_spec(T67_TS_OFF, 0u, 4u, 0x4D01ull);
+    l = t74_lt_spec(T74_TS2_OFF, 0u, 0u, 0x4D02ull);
+    ct = t74_link_batch(c, ring, sq, cq, sqe, &h, &l);
+    ck_ret(c, 2, "T103 ltsat: 饱和秒 nsec 归一批 enter 返 2");
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+         "T103 ltsat: 登记 linkto 挂起无 CQE");
+    fresh(c);
+}
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+static void __attribute__((unused)) t103_uring_cancel_poll_epw(t_ctx *c)
+{
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    int ring;
+    int32 pfd[2];
+    int32 ep;
+    int32 efd;
+    t70_spec s;
+    uint32 ct;
+    uint32 n;
+    int32 mr;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t66_pipe(c, pfd);
+    t66_pending(c, ring, sq, cq, sqe, pfd[0], T66_POLLIN, 0u, 0x4E01ull,
+                "T103 can: POLL_ADD 挂起");
+    n = t73_can(c, ring, sq, cq, sqe, 0u, 0, 0x4E99ull, 0u, 0x4E02ull,
+                &mr, &ct);
+    ck_u((unsigned long)n, 1u, "T103 can: ud 不匹配仅主 CQE");
+    t73_ckr(mr, -T_ENOENT, "T103 can: ud 不匹配 -> -ENOENT");
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    ep = t37_ep_create(c);
+    efd = t37_ev_create(c);
+    t72_ep_add(c, ep, efd, T72_EPOLLIN, 0x4E10ull);
+    memset(&g_user[T72_EPBUF_OFF], 0, 32u);
+    s = t70_def(T72_OP_EPOLL_WAIT, ep, 0x4E11ull);
+    s.addr = (unsigned long long)u_ptr(T72_EPBUF_OFF);
+    s.len = 4u;
+    ct = t71_push(c, ring, sq, cq, sqe, &s, 0ull);
+    ck_u(t19_cq_tail(cq), ct, "T103 can: EPOLL_WAIT 挂起无 CQE");
+    n = t73_can(c, ring, sq, cq, sqe, T73_F_ANY, 0, 0ull, 0u, 0x4E12ull,
+                &mr, &ct);
+    ck_u((unsigned long)n, 2u, "T103 can: ANY 命中 epw -> 主+追加");
+    t73_ckr(mr, 1, "T103 can: ANY 命中 epw 主 CQE res=1");
+    t73_cqe_is(cq, (ct + 1u) & 15u, -T73_ECANCELED, 0x4E11ull,
+               "T103 can: 追加 CQE ud=0x4E11 res=-ECANCELED");
+    fresh(c);
+}
+#endif
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1) || (ARKRTOS_USE_LINUX_SELECT == 1) || \
+    defined(ARKRTOS_HOST_NO_PORT_RESTART) || defined(ARKRTOS_HOST_PORT_RESTART_VAR)
+static void __attribute__((unused)) t103_uring_link_timeout_wrap(t_ctx *c)
+{
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    int ring;
+    t70_spec h;
+    t70_spec l;
+    uint32 ct;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    g_block_ms = 0u;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_ts(T67_TS_OFF, 5ll, 0ll);
+    /* ABS 绝对到期：ssec*1000+snsec/1e6 = 0x800003E8，相对 now=1000 正好差
+     * 0x80000000（int32 为 INT_MIN）：扫描判负不触发，next_ms 判 d<=0 夹到 1。 */
+    t74_ts(T74_TS2_OFF, 2147484ll, 648000000ll);
+    h = t74_tmo_spec(T67_TS_OFF, 0u, 4u, 0x4F11ull);
+    l = t74_lt_spec(T74_TS2_OFF, 1u, 0u, 0x4F12ull);
+    ct = t74_link_batch(c, ring, sq, cq, sqe, &h, &l);
+    ck_ret(c, 2, "T103 ltw: ABS 回绕 LINK_TIMEOUT 登记入表");
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+         "T103 ltw: 登记当次无 CQE");
+    t103_call6(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 0UL, 1UL, 1UL,
+               0UL, 0UL);
+    ck_pending(c, "T103 ltw: 无就绪事件 -> 进入 GETEVENTS 等待");
+    ck_u((unsigned long)g_block_calls, 1UL, "T103 ltw: 进阻塞等待一次");
+    ck_u((unsigned long)g_block_ms, 1UL,
+         "T103 ltw: linkto 负差夹到 1ms");
+    g_restart_rc = -1;
+    fresh(c);
+}
+
+static void __attribute__((unused)) t103_uring_enter_resume(t_ctx *c)
+{
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    int ring;
+    int32 pr;
+    int32 pw;
+    t70_spec arr[2];
+    t70_spec s;
+    uint32 ct;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_pipe(c, &pr, &pw);
+    arr[0] = t70_def(T19_OP_NOP, -1, 0x4F21ull);
+    arr[1] = t70_def(22u, pr, 0x4F22ull);
+    arr[1].addr = u_ptr(T74_DATA_OFF);
+    arr[1].len = 1u;
+    ct = t74_submit(c, ring, sq, cq, sqe, arr, 0, 2u, 0u, 0u);
+    ck_pending(c, "T103 eres: NOP 出 CQE 后阻塞读 -> RETRY");
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+         "T103 eres: RETRY 前把已完成 NOP 的 tail 写回");
+    ck_u((unsigned long)t19_sq_head(sq), 1UL,
+         "T103 eres: sq_head 停在阻塞读那条");
+    /* 再补一条 NOP 到 pos=2/slot=2；带 submit=2 重进：resume_left=1 应收口到 1。 */
+    s = t70_def(T19_OP_NOP, -1, 0x4F23ull);
+    t74_fill(sqe, 2u, &s, 0ull);
+    t19_sq_arr(sq, 7u, 2u, 2u);
+    t19_sq_tail(sq, 3u);
+    t103_call6(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 2UL, 0UL, 0UL,
+               0UL, 0UL);
+    ck_pending(c, "T103 eres: 收口到 1 条仍阻塞 -> RETRY");
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+         "T103 eres: 多出的 NOP 没被提交（无新 CQE）");
+    g_restart_rc = -1;
+    fresh(c);
+}
+#endif
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+static void __attribute__((unused)) t103_uring_mshot_fd_closed(t_ctx *c)
+{
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    int ring;
+    t70_spec s;
+    int32 p0;
+    int32 p1;
+    uint32 ct;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_sockpair(c, &p0, &p1);
+    s = t74_prov(1u, 0ull, u_ptr(T74_BUF_BASE), 8u, 6u, 0x4F31ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0, "T103 mscl: 提供 1 个缓冲");
+    s = t74_mshot_spec(p1, 6u, 0x4F32ull);
+    t73_pend(c, ring, sq, cq, sqe, &s, 0, "T103 mscl: multishot 挂起");
+    ct = t19_cq_tail(cq);
+    (void)call(c, T_NR_CLOSE, (unsigned long)p1, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T103 mscl: 关掉 multishot 的 fd");
+    (void)t73_enter0(c, ring);
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+         "T103 mscl: fd 失效 -> 补 1 条 -EBADF CQE 并清条目");
+    t73_cqe_is(cq, ct & 15u, -T_EBADF, 0x4F32ull,
+               "T103 mscl: CQE res=-EBADF ud 回显");
+    fresh(c);
+}
+#endif
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+static void __attribute__((unused)) t103_unx_autobind_retry(t_ctx *c)
+{
+    int32  s1;
+    int32  s2;
+    int32  s3;
+    uint32 seq;
+
+    t84_reset(c);
+    s1 = t84_sock(c, T_SOCK_STREAM | T_SOCK_NONBLOCK, 0UL,
+                  "T103 autobind: s1 socket");
+    (void)t84_sa_auto(T84_SA);
+    ck(t84_bind(c, s1, u_ptr(T84_SA), 2UL,
+                "T103 autobind: s1 空地址 bind") == 0,
+       "T103 autobind: s1 自动绑名成功");
+    ck(t84_name(c, T_NR_GETSOCKNAME, s1, T84_SAOUT, 100u,
+                "T103 autobind: s1 getsockname") == 0,
+       "T103 autobind: s1 取到地址");
+    t84_len(8u, "T103 autobind: s1 地址长 8");
+    seq = ((uint32)g_user[T84_SAOUT + 3u]) |
+          ((uint32)g_user[T84_SAOUT + 4u] << 8) |
+          ((uint32)g_user[T84_SAOUT + 5u] << 16) |
+          ((uint32)g_user[T84_SAOUT + 6u] << 24);
+
+    /* 先手动占住自动生成器的下一个候选名，逼它走重试分支 */
+    g_user[T84_SA + 0u] = 1u;
+    g_user[T84_SA + 1u] = 0u;
+    g_user[T84_SA + 2u] = 0u;
+    g_user[T84_SA + 3u] = (uint8)((seq + 1u) & 0xFFu);
+    g_user[T84_SA + 4u] = (uint8)(((seq + 1u) >> 8) & 0xFFu);
+    g_user[T84_SA + 5u] = (uint8)(((seq + 1u) >> 16) & 0xFFu);
+    g_user[T84_SA + 6u] = (uint8)(((seq + 1u) >> 24) & 0xFFu);
+    g_user[T84_SA + 7u] = 0x54u;
+    s2 = t84_sock(c, T_SOCK_STREAM | T_SOCK_NONBLOCK, 0UL,
+                  "T103 autobind: s2 socket");
+    ck(t84_bind(c, s2, u_ptr(T84_SA), 8UL,
+                "T103 autobind: s2 占住候选名") == 0,
+       "T103 autobind: s2 显式抽象名绑成功");
+
+    s3 = t84_sock(c, T_SOCK_STREAM | T_SOCK_NONBLOCK, 0UL,
+                  "T103 autobind: s3 socket");
+    (void)t84_sa_auto(T84_SA);
+    ck(t84_bind(c, s3, u_ptr(T84_SA), 2UL,
+                "T103 autobind: s3 撞名后重试") == 0,
+       "T103 autobind: s3 第二轮拿到唯一名");
+    ck(t84_name(c, T_NR_GETSOCKNAME, s3, T84_SAOUT, 100u,
+                "T103 autobind: s3 getsockname") == 0,
+       "T103 autobind: s3 取到地址");
+    t84_len(8u, "T103 autobind: s3 地址长 8");
+    t84_is_auto(T84_SAOUT, seq + 2u, "T103 autobind: s3 seq 前进到 seq+2");
+}
+#endif /* ARKRTOS_USE_LINUX_SOCKET == 1 */
+
+static void __attribute__((unused)) t103_bpf_array_exist(t_ctx *c)
+{
+    int32 mfd;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    t25_map_attr(T_BPF_TYPE_ARRAY, 4u, 8u, 4u);
+    (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T103 bpf: ARRAY map 建好");
+    mfd = (int32)c->ret;
+    t25_zero(T25_KEY, 4u);
+    t25_zero(T25_VAL, 8u);
+    u_put32(T25_KEY, 1u);
+    t25_zero(T25_ATTR, 128u);
+    t25_au32(0u, (uint32)mfd);
+    t25_aptr(8u, u_ptr(T25_KEY));
+    t25_aptr(16u, u_ptr(T25_VAL));
+    t25_au32(24u, T_BPF_EXIST);
+    (void)t25_call(c, T_BPF_MAP_UPDATE, 32u);
+    ck_ret(c, 0,
+           "T103 bpf: ARRAY 每个下标都存在，EXIST -> 0");
+}
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+static void __attribute__((unused)) t103_aio_evfd_vec_errs(t_ctx *c)
+{
+    unsigned long long ctx;
+    int32  efd1;
+    int32  efd2;
+    int32  r;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ctx = t47_setup(c);
+
+    (void)call(c, T_NR_EVENTFD2, 0UL, (unsigned long)T_EFD_NONBLOCK, 0UL,
+               0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T103 evfd: eventfd2 efd1");
+    efd1 = (int32)c->ret;
+    u_put64(T47_BUF2_OFF, 1ull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efd1, u_ptr(T47_BUF2_OFF),
+               8UL, 0UL);
+    ck_ret(c, 8, "T103 evfd: efd1 写 1");
+
+    /* 预算 3：首轮 vec_get 失败 -> -EFAULT，计数不被消费 */
+    t47_iov(0u, u_ptr(T47_BUF_OFF), 8ull);
+    g_from_budget = 3;
+    r = t47_sub(c, ctx, T9_IOCB_PREADV, (uint32)efd1,
+                u_ptr(T47_IOV_OFF), 1ull, 0);
+    g_from_budget = -1;
+    ck_u((unsigned long)(uint32)r, 1UL, "T103 evfd: 首轮坏表提交成功 1");
+    ck_u(t47_ev(c, ctx), t47_neg(T_EFAULT),
+         "T103 evfd: 首轮 vec_get 失败 -> -EFAULT");
+
+    /* 非 semaphore：预算 4，第二轮回读表失败，计数回滚 */
+    u_put64(T47_BUF2_OFF, 1ull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efd1, u_ptr(T47_BUF2_OFF),
+               8UL, 0UL);
+    ck_ret(c, 8, "T103 evfd: efd1 再写 1（计数 2）");
+    t47_iov(0u, u_ptr(T47_BUF_OFF), 8ull);
+    g_from_budget = 4;
+    r = t47_sub(c, ctx, T9_IOCB_PREADV, (uint32)efd1,
+                u_ptr(T47_IOV_OFF), 1ull, 0);
+    g_from_budget = -1;
+    ck_u((unsigned long)(uint32)r, 1UL, "T103 evfd: 非 sema 预算 4 提交成功");
+    ck_u(t47_ev(c, ctx), t47_neg(T_EFAULT),
+         "T103 evfd: 非 sema 第二遍失败 -> -EFAULT");
+    u_put64(T47_BUF_OFF, 0ull);
+    (void)call(c, T_NR_READ, (unsigned long)efd1, u_ptr(T47_BUF_OFF),
+               8UL, 0UL);
+    ck_ret(c, 8, "T103 evfd: 回滚后可正常读 8 字节");
+    ck_u((unsigned long)u_get64(T47_BUF_OFF), 2UL,
+         "T103 evfd: 非 sema 计数回滚为 2");
+
+    /* semaphore：预算 4，第二遍失败后计数 +1 回滚 */
+    (void)call(c, T_NR_EVENTFD2, 0UL,
+               (unsigned long)(T_EFD_NONBLOCK | T_EFD_SEMAPHORE), 0UL, 0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T103 evfd: eventfd2 efd2");
+    efd2 = (int32)c->ret;
+    u_put64(T47_BUF2_OFF, 1ull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efd2, u_ptr(T47_BUF2_OFF),
+               8UL, 0UL);
+    ck_ret(c, 8, "T103 evfd: efd2 写 1");
+    t47_iov(0u, u_ptr(T47_BUF_OFF), 8ull);
+    g_from_budget = 4;
+    r = t47_sub(c, ctx, T9_IOCB_PREADV, (uint32)efd2,
+                u_ptr(T47_IOV_OFF), 1ull, 0);
+    g_from_budget = -1;
+    ck_u((unsigned long)(uint32)r, 1UL, "T103 evfd: sema 预算 4 提交成功");
+    ck_u(t47_ev(c, ctx), t47_neg(T_EFAULT),
+         "T103 evfd: sema 第二遍失败 -> -EFAULT");
+    u_put64(T47_BUF_OFF, 0ull);
+    (void)call(c, T_NR_READ, (unsigned long)efd2, u_ptr(T47_BUF_OFF),
+               8UL, 0UL);
+    ck_ret(c, 8, "T103 evfd: sema 回滚后可正常读 8 字节");
+    ck_u((unsigned long)u_get64(T47_BUF_OFF), 1UL,
+         "T103 evfd: sema 计数回滚为 1");
+}
+#endif /* ARKRTOS_USE_LINUX_SELECT == 1 */
+
+static void __attribute__((unused)) t103_aio_rw_short(t_ctx *c)
+{
+    unsigned long long ctx;
+    int32 ffd;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_file_len = 50u;
+    g_synth_any = 0;
+    g_read_rc = 0;
+    g_read_fail_after = -1;
+    u_put64(T9_CTX_OFF, 0ull);
+    (void)call(c, T_NR_IO_SETUP, 4UL, u_ptr(T9_CTX_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T103 aioshort: io_setup(4) -> 0");
+    ctx = u_get64(T9_CTX_OFF);
+    ffd = open_as(c, 7, "/t103short.txt", 4096u);
+    ck(ffd >= 3, "T103 aioshort: 打开普通文件");
+    t9_iocb(T9_IOCB_OFF, T9_IOCB_PREAD, (uint32)ffd,
+            u_ptr(T9_BUF_OFF), 200ull, 0, 0ull, 0u, 0u);
+    (void)t9_submit(c, ctx, T9_IOCB_OFF, 1u);
+    ck_ret(c, 1, "T103 aioshort: 提交 200 字节 PREAD");
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 1UL, 1UL,
+                u_ptr(T9_EV_OFF), 0UL);
+    ck_ret(c, 1, "T103 aioshort: 取到 1 条完成事件");
+    ck_u((unsigned long)u_get64(T9_EV_OFF + 16u), 50UL,
+         "T103 aioshort: 源文件只有 50 字节 -> 短读 50");
+}
+
+static void __attribute__((unused)) t103_aio_sp_vec_read_err(t_ctx *c)
+{
+    unsigned long long ctx;
+    int32  fds[2];
+    int32  r;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ctx = t47_setup(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)(T_SOCK_DGRAM | T_SOCK_NONBLOCK), 0UL,
+               u_ptr(T47_FD_OFF));
+    ck_ret(c, 0, "T103 spvec: socketpair DGRAM NONBLOCK");
+    u_get(T47_FD_OFF, fds, 8u);
+    u_put(T47_BUF_OFF, "HELLO", 5u);
+    (void)t47_sub(c, ctx, T9_IOCB_PWRITE, (uint32)fds[0],
+                  u_ptr(T47_BUF_OFF), 5ull, 0);
+    ck_u(t47_ev(c, ctx), 5UL, "T103 spvec: DGRAM 写 5");
+    t47_iov(0u, u_ptr(T47_BUF2_OFF), 8ull);
+    g_from_budget = 3;
+    r = t47_sub(c, ctx, T9_IOCB_PREADV, (uint32)fds[1],
+                u_ptr(T47_IOV_OFF), 1ull, 0);
+    g_from_budget = -1;
+    ck_u((unsigned long)(uint32)r, 1UL, "T103 spvec: PREADV 提交成功 1");
+    ck_u(t47_ev(c, ctx), t47_neg(T_EFAULT),
+         "T103 spvec: 读表坏 -> -EFAULT");
+    (void)t47_sub(c, ctx, T9_IOCB_PREAD, (uint32)fds[1],
+                  u_ptr(T47_BUF2_OFF), 8ull, 0);
+    ck_u(t47_ev(c, ctx), 5UL, "T103 spvec: 报文未被消费，仍读回 5");
+    ck_u(u_get8(T47_BUF2_OFF), (unsigned long)'H',
+         "T103 spvec: 首字节 H");
+}
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+static void __attribute__((unused)) t103_aio_tfd_sfd_vecsum_errs(t_ctx *c)
+{
+    unsigned long long ctx;
+    int32  tfd;
+    int32  sfd;
+    int32  r;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ctx = t48_setup(c);
+    tfd = t48_make_tfd(c);
+    t48_iov(0u, u_ptr(T48_BUF_OFF), 4ull);
+    t48_iov(1u, u_ptr(T48_BUF_OFF + 0x20u), 4ull);
+    g_from_budget = 4;
+    r = t48_sub(c, ctx, T9_IOCB_PREADV, (uint32)tfd,
+                u_ptr(T48_IOV_OFF), 2ull, 0);
+    g_from_budget = -1;
+    ck_u((unsigned long)(uint32)r, 1UL, "T103 tfdsfd: tfd 提交成功 1");
+    ck_u(t48_ev(c, ctx), t47_neg(T_EFAULT),
+         "T103 tfdsfd: tfd 完成期 vec_sum 坏表 -> -EFAULT");
+
+    t48_block_usr1(c);
+    sfd = t48_make_sfd(c);
+    t48_iov(0u, u_ptr(T48_BUF_OFF), 4ull);
+    t48_iov(1u, u_ptr(T48_BUF_OFF + 0x20u), 4ull);
+    g_from_budget = 4;
+    r = t48_sub(c, ctx, T9_IOCB_PREADV, (uint32)sfd,
+                u_ptr(T48_IOV_OFF), 2ull, 0);
+    g_from_budget = -1;
+    ck_u((unsigned long)(uint32)r, 1UL, "T103 tfdsfd: sfd 提交成功 1");
+    ck_u(t48_ev(c, ctx), t47_neg(T_EFAULT),
+         "T103 tfdsfd: sfd 完成期 vec_sum 坏表 -> -EFAULT");
+}
+#endif /* ARKRTOS_USE_LINUX_SELECT == 1 */
+
+static void __attribute__((unused)) t103_aio_poll_replace_fd(t_ctx *c)
+{
+    unsigned long long ctx;
+    int32  fds[2];
+    int32  r;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ctx = t47_setup(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T47_FD_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T103 aiopoll: 建空管道");
+    u_get(T47_FD_OFF, fds, 8u);
+    r = t47_sub(c, ctx, T9_IOCB_POLL, (uint32)fds[0], 1UL, 0ull, 0);
+    ck_u((unsigned long)(uint32)r, 1UL, "T103 aiopoll: 空管道 POLL 挂起");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T103 aiopoll: 关读端");
+    (void)call(c, T_NR_CLOSE, (unsigned long)fds[1], 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T103 aiopoll: 关写端");
+    t25_map_attr(T_BPF_TYPE_ARRAY, 4u, 8u, 4u);
+    (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
+    ck(c->ret_written && ((int32)c->ret == fds[0]),
+       "T103 aiopoll: BPF map 复用最小 fd 号");
+    t50_ts_native(T50_TS_OFF, 0, 0);
+    (void)call5(c, T_NR_IO_GETEVENTS, (unsigned long)ctx, 0UL, 1UL,
+                u_ptr(T47_EV_OFF), u_ptr(T50_TS_OFF));
+    ck_ret(c, 0, "T103 aiopoll: 原 fd 换成 BPF map，pend 扫描走 default");
+}
+
+static void __attribute__((unused)) t103_splice_iter_again(t_ctx *c)
+{
+    int32 src[2];
+    int32 dst[2];
+    uint32 i;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_PIPE2, u_ptr(T47_FD_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T103 splice: 建源管道");
+    u_get(T47_FD_OFF, src, 8u);
+    (void)call(c, T_NR_PIPE2, u_ptr(T47_FD_OFF + 8u), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T103 splice: 建目标管道");
+    u_get(T47_FD_OFF + 8u, dst, 8u);
+    for(i = 0u; i < 200u; i++)
+    {
+        g_user[T58_BUF_OFF + i] = (uint8)('a' + (i % 26u));
+    }
+    (void)call(c, T_NR_WRITE, (unsigned long)src[1], u_ptr(T58_BUF_OFF),
+               200UL, 0UL);
+    ck_ret(c, 200, "T103 splice: 源管道写 200 字节");
+    t103_call6(c, T_NR_SPLICE, (unsigned long)src[0], 0UL,
+               (unsigned long)dst[1], 0UL, 200UL, 0UL);
+    ck_ret(c, 200, "T103 splice: len=200 > 128 分两轮搬完");
+    (void)call(c, T_NR_READ, (unsigned long)dst[0],
+               u_ptr(T58_BUF_OFF + 0x200u), 256UL, 0UL);
+    ck_ret(c, 200, "T103 splice: 目标管道读出 200 字节");
+}
+
+static void __attribute__((unused)) t103_uring_splice_memfd_full(t_ctx *c)
+{
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    unsigned long long ud;
+    int ring;
+    int mfd;
+    int32 dst[2];
+    uint32 i;
+    uint32 r;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    mfd = t52_new_memfd(c, "t103sm");
+    for(i = 0u; i < 64u; i++)
+    {
+        g_user[T58_BUF_OFF + i] = (uint8)('A' + (i % 26u));
+    }
+    (void)call(c, T_NR_WRITE, (unsigned long)mfd, u_ptr(T58_BUF_OFF),
+               64UL, 0UL);
+    ck_ret(c, 64, "T103 splm: memfd 写 64 字节");
+    (void)call(c, T_NR_LSEEK, (unsigned long)mfd, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T103 splm: memfd 回开头");
+    t58_pipe(c, dst, "T103 splm: 建目标管道");
+    for(i = 0u; i < 256u; i++)
+    {
+        g_user[T58_BUF_OFF + 0x100u + i] = (uint8)i;
+    }
+    (void)call(c, T_NR_WRITE, (unsigned long)dst[1],
+               u_ptr(T58_BUF_OFF + 0x100u), 256UL, 0UL);
+    ck_ret(c, 256, "T103 splm: 目标管道写满 256 字节");
+    ud = 0ull;
+    r = t58_io(c, ring, sq, cq, sqe, T58_OP_SPLICE, dst[1], mfd,
+               T58_NULL_OFF, T58_NULL_OFF, 8u, 0u, 0u, 0u, 0u,
+               0x1035ull, &ud);
+    ck_u((unsigned long)r, (unsigned long)(-T_EAGAIN),
+         "T103 splm: 源有数据目标满 + nb_only -> -EAGAIN");
+    ck(ud == 0x1035ull, "T103 splm: CQE.user_data 回显");
+}
+
+static void __attribute__((unused)) t103_sendfile_loop(t_ctx *c)
+{
+    int32 ffd;
+    int32 dst[2];
+    uint32 i;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_file_len = 4096u;
+    g_synth_any = 0;
+    g_read_rc = 0;
+    g_read_fail_after = -1;
+    for(i = 0u; i < 4096u; i++)
+    {
+        g_file[i] = (uint8)(i & 0xFFu);
+    }
+    ffd = open_as(c, 7, "/t103sf.txt", 4096u);
+    ck(ffd >= 3, "T103 sfl: 打开普通文件");
+    (void)call(c, T_NR_PIPE2, u_ptr(T47_FD_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T103 sfl: 建目标管道");
+    u_get(T47_FD_OFF, dst, 8u);
+    (void)call(c, T_NR_SENDFILE64, (unsigned long)dst[1],
+               (unsigned long)ffd, 0UL, 200UL);
+    ck_ret(c, 200, "T103 sfl: count=200 分两轮搬完");
+    (void)call(c, T_NR_READ, (unsigned long)dst[0], u_ptr(T58_BUF_OFF),
+               256UL, 0UL);
+    ck_ret(c, 200, "T103 sfl: 目标管道读到 200 字节");
+    ck_u((unsigned long)g_user[T58_BUF_OFF], 0UL, "T103 sfl: 首字节 0");
+    ck_u((unsigned long)g_user[T58_BUF_OFF + 199u], 199UL,
+         "T103 sfl: 末字节 199");
+}
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+static void __attribute__((unused)) t103_uring_accept_addr_replay(t_ctx *c)
+{
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    int ring;
+    int32 lfd;
+    t70_spec s;
+    uint32 pos;
+    uint32 ct;
+    uint32 ct2;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    lfd = t64_socket(c, ring, sq, cq, sqe, 11, T_SOCK_STREAM);
+    t62_is(lfd, 4, "T103 acc-rep: 监听 net SOCKET -> fd 4");
+    net_reset();
+    g_net_peer_pending = 1;
+    g_net_handle = 62;
+    memset(&g_user[T64_SA_OFF], 0, 16u);
+    u_put32(T64_LEN_OFF, 16u);
+    s = t70_def(T64_OP_ACCEPT, lfd, 0xA101ull);
+    s.off = (unsigned long long)u_ptr(T64_LEN_OFF);
+    s.addr = (unsigned long long)u_ptr(T64_SA_OFF);
+    pos = t19_sq_head(sq);
+    ct = t19_cq_drain(cq);
+    (void)t71_push(c, ring, sq, cq, sqe, &s, 0);
+    ck_pending(c, "T103 acc-rep: GETPEERNAME 回 EPENDING -> 提交挂起");
+    ck_u((unsigned long)t19_sq_head(sq), (unsigned long)pos,
+         "T103 acc-rep: 挂起时 sq_head 退回当前 SQE");
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+         "T103 acc-rep: 挂起时无 CQE");
+    ck(g_block_calls == 1, "T103 acc-rep: 重放等待一次时间片");
+    ck_u((unsigned long)g_net_opn[ARKRTOS_NET_SUB_ACCEPT], 1u,
+         "T103 acc-rep: 首轮 SUB_ACCEPT 恰一次");
+    ck_u((unsigned long)g_net_opn[ARKRTOS_NET_SUB_GETPEERNAME], 1u,
+         "T103 acc-rep: 首轮 SUB_GETPEERNAME 恰一次");
+    ct2 = t71_push(c, ring, sq, cq, sqe, &s, 0);
+    ck_u((unsigned long)ct2, (unsigned long)ct,
+         "T103 acc-rep: 重放落同一 CQE 槽");
+    ck_ret(c, 1, "T103 acc-rep: 重放提交 enter 完成");
+    ck_u((unsigned long)t19_sq_head(sq), (unsigned long)(pos + 1u),
+         "T103 acc-rep: 完成后 sq_head 前进 1");
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)(ct + 1u),
+         "T103 acc-rep: 完成写回 1 条 CQE");
+    t62_is((int32)t19_cqe_res(cq, ct & 15u), 5,
+           "T103 acc-rep: 重放复用已接连接 -> fd 5");
+    ck(t19_cqe_ud(cq, ct & 15u) == 0xA101ull,
+       "T103 acc-rep: CQE.user_data 回显");
+    ck_u((unsigned long)g_net_opn[ARKRTOS_NET_SUB_ACCEPT], 1u,
+         "T103 acc-rep: 重放不重复 SUB_ACCEPT");
+    ck_u((unsigned long)g_net_opn[ARKRTOS_NET_SUB_GETPEERNAME], 2u,
+         "T103 acc-rep: GETPEERNAME 第二轮成功");
+    ck_u((unsigned long)u_get32(T64_LEN_OFF), 16u,
+         "T103 acc-rep: *addrlen 回写 16");
+    ck_u((unsigned long)sa_ip(T64_SA_OFF), 0x0A000001u,
+         "T103 acc-rep: 回填 IP 10.0.0.1");
+    ck_u((unsigned long)sa_port(T64_SA_OFF), 8080u,
+         "T103 acc-rep: 回填端口 8080");
+    g_restart_rc = -1;
+    fresh(c);
+}
+
+static void __attribute__((unused)) t103_uring_accept_fetch_efault(t_ctx *c)
+{
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    int ring;
+    int32 lfd;
+    t70_spec s;
+    uint32 ct;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    lfd = t64_socket(c, ring, sq, cq, sqe, 11, T_SOCK_STREAM);
+    t62_is(lfd, 4, "T103 acc-fetch: 监听 net SOCKET -> fd 4");
+    net_reset();
+    g_net_handle = 62;
+    memset(&g_user[T64_SA_OFF], 0, 16u);
+    u_put32(T64_LEN_OFF, 16u);
+    s = t70_def(T64_OP_ACCEPT, lfd, 0xA102ull);
+    s.off = (unsigned long long)u_ptr(T64_LEN_OFF);
+    s.addr = (unsigned long long)u_ptr(T64_SA_OFF);
+    ct = t19_cq_drain(cq);
+    g_from_budget = 8;
+    (void)t71_push(c, ring, sq, cq, sqe, &s, 0);
+    g_from_budget = -1;
+    t62_is((int32)t19_cqe_res(cq, ct & 15u), -T_EFAULT,
+           "T103 acc-fetch: 地址回读半路失败 -> -EFAULT");
+    ck_u((unsigned long)g_net_opn[ARKRTOS_NET_SUB_ACCEPT], 1u,
+         "T103 acc-fetch: SUB_ACCEPT 一次");
+    ck_u((unsigned long)g_net_opn[ARKRTOS_NET_SUB_GETPEERNAME], 1u,
+         "T103 acc-fetch: GETPEERNAME 一次");
+    ck_u((unsigned long)g_net_opn[ARKRTOS_NET_SUB_CLOSE], 1u,
+         "T103 acc-fetch: 失败回滚 best-effort SUB_CLOSE");
+    ck_u((unsigned long)g_net_arg[0], 62u,
+         "T103 acc-fetch: SUB_CLOSE 关的是新句柄 62");
+    (void)call(c, T_NR_CLOSE, 5UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T103 acc-fetch: 新 fd 已归还（close(5) -EBADF）");
+    g_restart_rc = -1;
+    fresh(c);
+}
+
+static void __attribute__((unused)) t103_uring_accept_out_efault(t_ctx *c)
+{
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    int ring;
+    int32 lfd;
+    t70_spec s;
+    uint32 pos;
+    uint32 ct;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    lfd = t64_socket(c, ring, sq, cq, sqe, 11, T_SOCK_STREAM);
+    t62_is(lfd, 4, "T103 acc-out: 监听 net SOCKET -> fd 4");
+    net_reset();
+    g_net_handle = 62;
+    memset(&g_user[T64_SA_OFF], 0, 16u);
+    u_put32(T64_LEN_OFF, 16u);
+    s = t70_def(T64_OP_ACCEPT, lfd, 0xA103ull);
+    s.off = (unsigned long long)u_ptr(T64_LEN_OFF);
+    s.addr = (unsigned long long)u_ptr(T64_SA_OFF);
+    pos = t19_sq_head(sq);
+    ct = t19_cq_drain(cq);
+    g_to_budget = 0;
+    (void)t71_push(c, ring, sq, cq, sqe, &s, 0);
+    g_to_budget = -1;
+    ck_u((unsigned long)g_net_opn[ARKRTOS_NET_SUB_CLOSE], 1u,
+         "T103 acc-out: 写回失败回滚 best-effort SUB_CLOSE");
+    ck_u((unsigned long)g_net_arg[0], 62u,
+         "T103 acc-out: SUB_CLOSE 关的是新句柄 62");
+    (void)call(c, T_NR_CLOSE, 5UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EBADF, "T103 acc-out: 新 fd 已归还（close(5) -EBADF）");
+    ck_u((unsigned long)t19_sq_head(sq), (unsigned long)pos,
+         "T103 acc-out: 写回全失败时 sq_head 不动");
+    ck_u((unsigned long)t19_cq_tail(cq), (unsigned long)ct,
+         "T103 acc-out: 写回全失败时 cq_tail 不动");
+    g_restart_rc = -1;
+    fresh(c);
+}
+
+static void __attribute__((unused)) t103_uring_accept_emfile(t_ctx *c)
+{
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    int ring;
+    int32 lfd;
+    int32 r;
+    t70_spec s;
+    uint32 ct;
+    uint32 k;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    lfd = t64_socket(c, ring, sq, cq, sqe, 11, T_SOCK_STREAM);
+    t62_is(lfd, 4, "T103 acc-emf: 监听 net SOCKET -> fd 4");
+    for(k = 0u; k < 6u; k++)
+    {
+        net_reset();
+        g_net_handle = 20 + (int32)k;
+        r = sock_run(c, T_NR_SOCKET, T_AF_INET, T_SOCK_STREAM, 0UL, 0UL, 0UL,
+                     0UL);
+        t62_is(r, 5 + (int32)k, "T103 acc-emf: 填满 fd 槽（5..10）");
+    }
+    net_reset();
+    g_net_handle = 62;
+    memset(&g_user[T64_SA_OFF], 0, 16u);
+    u_put32(T64_LEN_OFF, 16u);
+    s = t70_def(T64_OP_ACCEPT, lfd, 0xA104ull);
+    s.off = (unsigned long long)u_ptr(T64_LEN_OFF);
+    s.addr = (unsigned long long)u_ptr(T64_SA_OFF);
+    ct = t19_cq_drain(cq);
+    (void)t71_push(c, ring, sq, cq, sqe, &s, 0);
+    t62_is((int32)t19_cqe_res(cq, ct & 15u), -T_EMFILE,
+           "T103 acc-emf: fd 槽用满 -> ACCEPT -EMFILE");
+    ck_u((unsigned long)g_net_opn[ARKRTOS_NET_SUB_ACCEPT], 0u,
+         "T103 acc-emf: 分配失败不发 SUB_ACCEPT");
+    g_restart_rc = -1;
+    fresh(c);
+}
+
+static void __attribute__((unused)) t103_uring_recv_pbuf_net(t_ctx *c)
+{
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    int ring;
+    t70_spec s;
+    int32 sfd;
+    int32 res;
+    uint32 idx;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    net_reset();
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    g_net_handle = 11;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    sfd = (int32)sock_run(c, T_NR_SOCKET, T_AF_INET,
+                          T_SOCK_STREAM | T_SOCK_NONBLOCK,
+                          0UL, 0UL, 0UL, 0UL);
+    t62_is(sfd, 4, "T103 rpbf: net SOCKET -> fd 4");
+    net_reset();
+    g_net_bytes = 4;
+    s = t74_prov(1u, 40ull, (unsigned long long)u_ptr(T74_BUF_BASE), 8u, 7u,
+                 0x6001ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T103 rpbf: 提供 1 个缓冲 bid40");
+    s = t74_recv_spec(sfd, 0u, 7u, 0u, 0x6002ull);
+    res = t73_one(c, ring, sq, cq, sqe, &s, 0);
+    t73_ckr(res, 4, "T103 rpbf: 选出缓冲收 4 字节");
+    idx = (t19_cq_tail(cq) - 1u) & 15u;
+    ck_u((unsigned long)t70_cqe_flags(cq, idx), 0x280001UL,
+         "T103 rpbf: CQE.flags = F_BUFFER | bid<<16");
+    ck(memcmp(&g_user[T74_BUF_BASE], "hell", 4u) == 0,
+       "T103 rpbf: 数据落进选中的缓冲");
+    s = t74_prov(1u, 41ull, (unsigned long long)u_ptr(T74_BUF_BASE), 8u, 7u,
+                 0x6003ull);
+    t74_ck1(c, ring, sq, cq, sqe, &s, 0, 0,
+            "T103 rpbf: 再提供 1 个缓冲 bid41");
+    g_net_rc = ARKRTOS_NET_ECONNRESET;
+    s = t74_recv_spec(sfd, 0u, 7u, 0u, 0x6004ull);
+    res = t73_one(c, ring, sq, cq, sqe, &s, 0);
+    t73_ckr(res, -T_ECONNRESET,
+            "T103 rpbf: net RECV 出错原样回 -ECONNRESET");
+    g_net_rc = 0;
+    g_restart_rc = -1;
+    fresh(c);
+}
+
+#if (T_ABI_ILP32 == 1)
+static void __attribute__((unused)) t103_uring_obj_rwv_scm_full_dgram(t_ctx *c)
+{
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    int ring;
+    t70_spec s;
+    int32 fds[2];
+    int32 res;
+    uint32 k;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t62_pair(c, T_SOCK_DGRAM, fds);
+    u_put32(T74_DATA_OFF, 1u);
+    (void)call6(c, T_NR_SETSOCKOPT, (unsigned long)fds[1],
+                (unsigned long)T_SOL_SOCKET, (unsigned long)T62_SO_PASSCRED,
+                u_ptr(T74_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, 0, "T103 scmd: 接收端开 SO_PASSCRED");
+    /* 0-byte sendmsg with explicit SCM_CREDENTIALS: enqueues a zero-length DGRAM
+     * and one SCM record (remain=0). Then recvfrom(fds[1], 1 byte) consumes the
+     * zero-length DGRAM with rc==0 (no discard), so SCM queue reaches 4 while the
+     * DGRAM queue is emptied; the following 1-byte WRITEV reaches scm_record EAGAIN. */
+    t63_cmsg(T63_CTL_OFF, (unsigned long)T62_CMSG_CRED_LEN,
+             (uint32)T_SOL_SOCKET, T62_SCM_CREDENTIALS);
+    u_put32(T63_CTL_OFF + T63_CMSG_DAT_OFF + 0u, 0u);
+    u_put32(T63_CTL_OFF + T63_CMSG_DAT_OFF + 4u, 0u);
+    u_put32(T63_CTL_OFF + T63_CMSG_DAT_OFF + 8u, 0u);
+    t63_set_msg(0UL, 0UL, 0UL, u_ptr(T63_CTL_OFF),
+                (unsigned long)T62_CMSG_CRED_LEN, 0u);
+    for(k = 0u; k < 4u; k++)
+    {
+        (void)call6(c, T_NR_SENDMSG, (unsigned long)fds[0],
+                    u_ptr(T63_MSG_OFF), 0UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T103 scmd: zero-byte SCM_CREDENTIALS sendmsg -> 0");
+    }
+    for(k = 0u; k < 4u; k++)
+    {
+        (void)call6(c, T_NR_RECVFROM, (unsigned long)fds[1],
+                    u_ptr(T74_DATA_OFF), 1UL, 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T103 scmd: zero-length datagram recvfrom -> 0");
+    }
+    t9_iov(0u, u_ptr(T74_DATA_OFF), 1ull);
+    s = t70_def(T19_OP_WRITEV, fds[0], 0x5C04ull);
+    s.addr = (unsigned long long)u_ptr(T9_IOV_OFF);
+    s.len = 1u;
+    s.off = 0ull;
+    res = t73_one(c, ring, sq, cq, sqe, &s, 0);
+    t73_ckr(res, -T_EAGAIN, "T103 scmd: 第 5 条凭据压满 -> -EAGAIN");
+    fresh(c);
+}
+#endif
+
+static void __attribute__((unused)) t103_uring_socket_fixed_err(t_ctx *c)
+{
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    int ring;
+    uint32 r;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    net_reset();
+    g_restart_rc = 0;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t61_reg_empty4(c, ring);
+    g_net_handle = 0;
+    r = t61_extra(c, ring, sq, cq, sqe, (int32)T_AF_INET,
+                  (unsigned long long)T_SOCK_STREAM, 0u, 0u, 1u, 0u, 0u,
+                  0ull, 0u, 0x6101ull);
+    t62_is((int32)r, -T_EIO, "T103 skfix: 固定槽 SOCKET 建失败 -> -EIO");
+    ck_u((unsigned long)g_net_opn[ARKRTOS_NET_SUB_SOCKET], 1u,
+         "T103 skfix: 问了一次 SUB_SOCKET");
+    g_restart_rc = -1;
+    fresh(c);
+}
+
+static void __attribute__((unused)) t103_uring_sendmsg_enosys(t_ctx *c)
+{
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    int ring;
+    int32 fds[2];
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    g_block_calls = 0;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t62_pair(c, T_SOCK_STREAM, fds);
+    t62_iov1(T63_IOV_OFF, u_ptr(T63_RBUF_OFF), 5UL);
+    t63_set_msg(0UL, 0UL, 1UL, 0UL, 0UL, 0u);
+    t62_is(t63_io(c, ring, sq, cq, sqe, T63_OP_RECVMSG, fds[0], 5u, 0u,
+                  0x6301ull), -T_EAGAIN,
+           "T103 smsgen: 空 STREAM socketpair RECVMSG 无重放端口 -> -EAGAIN");
+    ck(g_block_calls == 0, "T103 smsgen: 无重放端口不登记等待");
+    fresh(c);
+}
+
+static void __attribute__((unused)) t103_uring_recv_sp_enosys(t_ctx *c)
+{
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    int ring;
+    t70_spec s;
+    int32 p0;
+    int32 p1;
+    int32 res;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_sockpair(c, &p0, &p1);
+    s = t70_def(T74_OP_RECV, p1, 0x6302ull);
+    s.addr = (unsigned long long)u_ptr(T74_BUF_BASE);
+    s.len = 8u;
+    res = t73_one(c, ring, sq, cq, sqe, &s, 0);
+    t73_ckr(res, -T_EAGAIN,
+            "T103 rspe: 空 STREAM socketpair RECV 无重放端口 -> -EAGAIN");
+    fresh(c);
+}
+#endif /* ARKRTOS_USE_LINUX_SOCKET == 1 */
+
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+static void __attribute__((unused)) t103_rename_dir_note(t_ctx *c)
+{
+    fresh(c);
+    g_stat_mode = (uint32)ARKRTOS_VFS_S_IFDIR;
+    g_stat_rc = 0;
+    g_vfs_rc = 0;
+    u_put_str(T_PATH_OFF, "/t103r_a");
+    u_put_str(T_OLD_OFF, "/t103r_b");
+    (void)call(c, T_NR_ARM_RENAME, u_ptr(T_PATH_OFF), u_ptr(T_OLD_OFF),
+               0UL, 0UL);
+    ck_ret(c, 0, "T103 rndir: arm rename dir -> 0");
+    ck(g_vfs_last == 'r', "T103 rndir: arm rename app_rename");
+    ck(strcmp(g_stat_path, "/t103r_a") == 0, "T103 rndir: stat path");
+    g_stat_mode = 0u;
+    fresh(c);
+}
+#endif /* ARKRTOS_USE_LINUX_SELECT == 1 */
+
+
+static void __attribute__((unused)) t103_aio_vec_trunc(t_ctx *c)
+{
+    unsigned long long ctx;
+    int32  fds[2];
+    int32  r;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ctx = t47_setup(c);
+    (void)call(c, T_NR_PIPE2, u_ptr(T47_FD_OFF), (unsigned long)T_O_NONBLOCK,
+               0UL, 0UL);
+    ck_ret(c, 0, "T103 vec-trunc: 建非阻塞管道");
+    u_get(T47_FD_OFF, fds, 8u);
+    u_put(T47_BUF2_OFF, "Z", 1u);
+    (void)call(c, T_NR_WRITE, (unsigned long)fds[1], u_ptr(T47_BUF2_OFF),
+               1UL, 0UL);
+    ck_ret(c, 1, "T103 vec-trunc: 管道写 1 字节");
+    t47_iov(0u, u_ptr(T47_BUF_OFF), 0x7FFFFF00ull);
+    r = t47_sub(c, ctx, T9_IOCB_PREADV, (uint32)fds[0],
+                u_ptr(T47_IOV_OFF), 1ull, 0);
+    ck_u((unsigned long)(uint32)r, 1UL,
+         "T103 vec-trunc: 超大 iov 长度通过提交期检查");
+    ck_u(t47_ev(c, ctx), 1UL,
+         "T103 vec-trunc: 完成期按 LX_AIO_MAX_RW 截断后读 1 字节");
+    ck_u(u_get8(T47_BUF_OFF), (unsigned long)'Z',
+         "T103 vec-trunc: 数据落用户缓冲");
+
+}
+
+static void __attribute__((unused)) t103_fd_table_full(t_ctx *c)
+{
+    uint32 k;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    for(k = 0u; k < 4u; k++)
+    {
+        (void)call(c, T_NR_PIPE2, u_ptr(T47_FD_OFF), 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T103 fd-full: 第 k 条 pipe2 占满 8 槽");
+    }
+    (void)call(c, T_NR_DUP, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "T103 fd-full: 表满 dup(0) -> -ENFILE");
+    (void)call(c, T_NR_DUP3, 0UL, 1UL, 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "T103 fd-full: 表满 dup3(0,1,0) -> -ENFILE");
+}
+
+#if (T_ABI_ILP32 == 0) && (ARKRTOS_USE_LINUX_SELECT == 1)
+static void __attribute__((unused)) t103_aio_vec_sat64(t_ctx *c)
+{
+    unsigned long long ctx;
+    int32  efd;
+    int32  tfd;
+    int32  fds[2];
+    int32  r;
+
+    /* 1) eventfd 向量读：total 饱和到 0xFFFFFFFF，按 8 字节计数散布 */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ctx = t47_setup(c);
+    (void)call(c, T_NR_EVENTFD2, 0UL, (unsigned long)T_EFD_NONBLOCK, 0UL,
+               0UL);
+    ck(c->ret_written && ((int32)c->ret >= 3), "T103 sat64: eventfd2");
+    efd = (int32)c->ret;
+    u_put64(T47_BUF2_OFF, 1ull);
+    (void)call(c, T_NR_WRITE, (unsigned long)efd, u_ptr(T47_BUF2_OFF),
+               8UL, 0UL);
+    ck_ret(c, 8, "T103 sat64: eventfd 写 1");
+    u_put64(T47_BUF_OFF, 0ull);
+    t47_iov(0u, u_ptr(T47_BUF_OFF), 0x100000000ull);
+    r = t47_sub(c, ctx, T9_IOCB_PREADV, (uint32)efd,
+                u_ptr(T47_IOV_OFF), 1ull, 0);
+    ck_u((unsigned long)(uint32)r, 1UL, "T103 sat64: evfd PREADV 提交成功");
+    ck_u(t47_ev(c, ctx), 8UL, "T103 sat64: evfd 饱和 total 后仍读 8 字节");
+    ck_u((unsigned long)u_get64(T47_BUF_OFF), 1UL,
+         "T103 sat64: evfd 计数值落缓冲");
+
+    /* 2) timerfd 向量读：total 饱和后通过 <8 判定，未 arm -> -EAGAIN */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ctx = t48_setup(c);
+    tfd = t48_make_tfd(c);
+    t48_iov(0u, u_ptr(T48_BUF_OFF), 0x100000000ull);
+    r = t48_sub(c, ctx, T9_IOCB_PREADV, (uint32)tfd,
+                u_ptr(T48_IOV_OFF), 1ull, 0);
+    ck_u((unsigned long)(uint32)r, 1UL, "T103 sat64: tfd PREADV 提交成功");
+    ck_u(t48_ev(c, ctx), t47_neg(T_EAGAIN),
+         "T103 sat64: tfd 饱和 total 后未到期 -> -EAGAIN");
+
+    /* 3) socketpair 向量读：total 饱和到 0xFFFFFFFF -> 超报文缓冲 -EMSGSIZE */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    ctx = t47_setup(c);
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)(T_SOCK_DGRAM | T_SOCK_NONBLOCK), 0UL,
+               u_ptr(T47_FD_OFF));
+    ck_ret(c, 0, "T103 sat64: socketpair DGRAM NONBLOCK");
+    u_get(T47_FD_OFF, fds, 8u);
+    t47_iov(0u, u_ptr(T47_BUF2_OFF), 0x100000000ull);
+    r = t47_sub(c, ctx, T9_IOCB_PREADV, (uint32)fds[1],
+                u_ptr(T47_IOV_OFF), 1ull, 0);
+    ck_u((unsigned long)(uint32)r, 1UL, "T103 sat64: sp PREADV 提交成功");
+    ck_u(t47_ev(c, ctx), t47_neg(T_EAGAIN),
+         "T103 sat64: sp 饱和 total 后空队列 -> -EAGAIN");
+}
+#endif /* (T_ABI_ILP32 == 0) && (ARKRTOS_USE_LINUX_SELECT == 1) */
+static void t_t103(t_ctx *c)
+{
+    t103_sig_unlink(c);
+    t103_sockopt(c);
+    t103_sockopt_unknown(c);
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    t103_peersec_dgram(c);
+#endif
+    t103_vfs_errno(c);
+    t103_peerpidfd_rollback(c);
+    t103_perf_group_leader_gone(c);
+#if (ARKRTOS_USE_LINUX_SOCKET == 1) && (T_ABI_ILP32 == 1)
+    t103_readv_sock_ensys(c);
+#endif
+#if (ARKRTOS_USE_LINUX_SOCKET == 1) && (T_ABI_ILP32 == 1)
+    t103_msg_addr_out_efault(c);
+    t103_cmsg_rights_efault(c);
+#endif
+    t103_aio_file_chunk(c);
+    t103_bpf_test_run(c);
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    t103_inotify_holes(c);
+    t103_epoll_closed(c);
+#endif
+    t103_sigreturn_off_altstack(c);
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    t103_ep_edge_consume_other(c);
+#endif
+#if defined(ARKRTOS_HOST_NO_PORT_RESTART) || defined(ARKRTOS_HOST_PORT_RESTART_VAR)
+    t103_uring_timeout_multi_nextms(c);
+#endif
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    t103_uring_mshot_socketpair(c);
+#endif
+#if (ARKRTOS_USE_LINUX_SOCKET == 1) && (T_ABI_ILP32 == 1)
+    t103_uring_obj_rwv_scm_full(c);
+#endif
+    t103_uring_link_timeout_sat(c);
+#if (ARKRTOS_USE_LINUX_SOCKET == 1) || (ARKRTOS_USE_LINUX_SELECT == 1) || \
+    defined(ARKRTOS_HOST_NO_PORT_RESTART) || defined(ARKRTOS_HOST_PORT_RESTART_VAR)
+    t103_uring_link_timeout_wrap(c);
+    t103_uring_enter_resume(c);
+#endif
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    t103_uring_cancel_poll_epw(c);
+#endif
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    t103_uring_mshot_fd_closed(c);
+    t103_unx_autobind_retry(c);
+#endif
+    t103_bpf_array_exist(c);
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    t103_aio_evfd_vec_errs(c);
+#endif
+    t103_aio_rw_short(c);
+    t103_aio_sp_vec_read_err(c);
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    t103_aio_tfd_sfd_vecsum_errs(c);
+#endif
+    t103_aio_poll_replace_fd(c);
+    t103_splice_iter_again(c);
+    t103_uring_splice_memfd_full(c);
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
+    t103_uring_accept_addr_replay(c);
+    t103_uring_accept_fetch_efault(c);
+    t103_uring_accept_out_efault(c);
+    t103_uring_accept_emfile(c);
+    t103_uring_recv_pbuf_net(c);
+#if (T_ABI_ILP32 == 1)
+    t103_uring_obj_rwv_scm_full_dgram(c);
+#endif
+    t103_uring_socket_fixed_err(c);
+    t103_uring_sendmsg_enosys(c);
+    t103_uring_recv_sp_enosys(c);
+#endif
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    t103_rename_dir_note(c);
+#endif
+    t103_sendfile_loop(c);
+    t103_aio_vec_trunc(c);
+    t103_fd_table_full(c);
+#if (T_ABI_ILP32 == 0) && (ARKRTOS_USE_LINUX_SELECT == 1)
+    t103_aio_vec_sat64(c);
+#endif
+}
+
 /* T86-END */
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
@@ -81162,6 +82897,7 @@ int main(void)
     t_t100(&c);
     t_t101(&c);
     t_t102(&c);
+    t_t103(&c);
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     t87_sock_node(&c);
 #endif
