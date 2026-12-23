@@ -49,7 +49,7 @@
 #define RWDEMO_WAIT_LIMIT_MS    50u   /* 与门禁判据同一个数，改这里要改那边 */
 #define RWDEMO_READER_PRIO      10u
 #define RWDEMO_WRITER_PRIO      10u
-#define RWDEMO_STACK_BYTES      (512u * 4u)
+#define RWDEMO_STACK_BYTES      (1024u * 4u)
 
 /* ---- 系统调用：只用到控制台写与退出码两条 ----
  * 与 hello.c 同一套约定：a0 = 参数块指针；参数块是 32 位字（本板窗口

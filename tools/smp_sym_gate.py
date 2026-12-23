@@ -564,6 +564,15 @@ def judge(text):
 SYMTK_LXKILL_RE = re.compile(r"^\[lxkill\] group exit victims=(\d+) "
                              r"waited=(\d+) skipped=(\d+)$")
 
+# 跨核 exit_group 的回收产物（check() 打出的 `[fork] [xc] ... reaped -> <pid> ok`）
+# 里那个号是**子任务号**，由本次启动到该夹具为止注册过多少个内核任务决定
+# （T105 加了两个 LSX 演示任务后 16 变 18，T107 板级默认开 LASX 后多两个
+# LASX 演示任务又变 20）。夹具自己已经 check(got == want == 子 pid)，门禁
+# 只判「有一行、号为正、结果为 ok」，不得把运行时号写死成 16——否则夹具
+# 全绿也会被门禁判缺读数。
+SYMTK_XC_REAPED_RE = re.compile(
+    r"^\[fork\] \[xc\] cross-core exit_group reaped -> (\d+) ok$")
+
 # 完整档必须在串口里出现的行：判据（judge_symtk）与停机条件（run_qemu 的
 # stop_all）共用同一份清单——两处各写一份，就会出现「停机等 A、判据要 B」
 # 的错位假红（2026-12-07 实际踩过）。
@@ -574,12 +583,13 @@ SYMTK_REQUIRED = [
     ("[sig] PASS", "[sig] PASS"),
     ("[xc] thread really ran on cpu1 -> 1 ok",
      "[xc] 线程真的在次核上跑过"),
-    ("[xc] cross-core exit_group reaped -> 16 ok",
-     "[xc] 跨核 exit_group 回收"),
     ("[xc] cross-core exit_group code 8 -> 8 ok",
      "[xc] 跨核 exit_group 退出码"),
 ]
-SYMTK_STOP = [t for t, _ in SYMTK_REQUIRED] + ["[lxkill] group exit victims="]
+# 停机词：回收行用前缀（号不固定），其余与判据共用。
+SYMTK_STOP = ([t for t, _ in SYMTK_REQUIRED]
+              + ["[xc] cross-core exit_group reaped -> ",
+                 "[lxkill] group exit victims="])
 
 def judge_symtk(text):
     """第二个 profile：完整演示档的判据。空列表 = 通过。"""
@@ -587,6 +597,16 @@ def judge_symtk(text):
     for token, label in SYMTK_REQUIRED:
         if token not in text:
             problems.append("缺少 %s" % label)
+
+    reaped = [int(m.group(1))
+              for m in (SYMTK_XC_REAPED_RE.match(ln.strip())
+                        for ln in text.splitlines()) if m]
+    if not reaped:
+        problems.append("缺少 [xc] 跨核 exit_group 回收读数（"
+                        "reaped -> <pid> ok）")
+    elif max(reaped) < 1:
+        problems.append("[xc] 跨核 exit_group 回收号不是正数（%d）"
+                        % max(reaped))
 
     if "FAIL" in text:
         problems.append("串口出现 FAIL")
@@ -650,6 +670,10 @@ def judge_self_check():
         ("skipped 非零", tk_good.replace("skipped=0", "skipped=1")),
         ("缺 [xc] 次核读数",
          tk_good.replace("[xc] thread really ran on cpu1 -> 1 ok\n", "")),
+        ("缺 [xc] 回收读数",
+         tk_good.replace("[fork] [xc] cross-core exit_group reaped -> 16 ok\n", "")),
+        ("回收号非正数",
+         tk_good.replace("reaped -> 16 ok", "reaped -> 0 ok")),
         ("缺 [lxkill]", tk_good.replace(
             "[lxkill] group exit victims=1 waited=1 skipped=0\n", "")),
         ("出现 FAIL", tk_good + "[fork] x -> 1 FAIL (want 0)\n"),

@@ -492,7 +492,7 @@ $(POSIX_RW_ELF): $(POSIX_RW_SRCS)
 	@mkdir -p $(BUILD)
 	$(CC) $(ARCH_FLAGS) -O2 -ffreestanding -nostdlib -nostartfiles -fno-builtin \
 	      -ffunction-sections -fdata-sections \
-	      -DARKRTOS_POSIX_THREAD_MAX=4 -DARKRTOS_POSIX_STACK_WORDS=512 \
+	      -DARKRTOS_POSIX_THREAD_MAX=4 -DARKRTOS_POSIX_STACK_WORDS=1024 \
 	      -Ikernelsrc/include -Ikernelsrc/sdk/posix -Ikernelsrc/sdk/app_sdk \
 	      -Wl,--gc-sections -Wl,-Ttext=$(WIN_ELF_BASE) -Wl,-e,_start \
 	      -Wl,--strip-all -Wl,-z,max-page-size=4096 \
