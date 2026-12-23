@@ -89,8 +89,36 @@
 
 ### 4.1 实现落点
 
-（待回填）
+- `config/kconfig/Kconfig.features`：`config ARKRTOS_ARKVM_STACK_BYTES` 的 `default 3072` → `default 6144`（range 1024 16384 不变）。
+- `config/kconfig/Kconfig.net`：`config ARKRTOS_NET_TASK_STACK_WORDS` 的 `default 1024` → `default 2048`（range 128 4096 不变）。
+- `config/arkrtos_defconfig`：`ARKRTOS_NET_TASK_STACK_WORDS=1024` → `ARKRTOS_NET_TASK_STACK_WORDS=2048`。
+- `kernelsrc/include/arkrtos_autoconf.h`：经 `tools/kconfig/genconfig.py --defconfig config/arkrtos_defconfig --out kernelsrc/include/arkrtos_autoconf.h` 重生成（197 symbols），只变两行：`#define ARKRTOS_ARKVM_STACK_BYTES (3072)` → `(6144)`、`#define ARKRTOS_NET_TASK_STACK_WORDS (1024)` → `(2048)`；未手改。
+- `kernelsrc/include/arkrtos_net.h`：fallback `#define ARKRTOS_NET_TASK_STACK_WORDS (1024u)` → `(2048u)`。
+- `kernelsrc/components/arkvm/arkrtos_arkvm.c`：fallback `#define ARKRTOS_ARKVM_STACK_BYTES 3072u` → `6144u`。
+- `example/qemu_loongarch64/net_demo.c`：`#define NET_DEMO_STACK 512u` → `1024u`（注释改为「4 KB 栈：LASX 陷阱帧 2080 B，2 KB 不够」）。
+- 未改：qemu_loongarch64 板级默认 `ARKRTOS_USE_LASX=1`；四个门禁脚本（`tools/arkvm_gate.py`、`tools/crypto_gate.py`、`tools/net_virtio_gate.py`、`tools/icount_stack_gate.py`）与其中的源码 pin；`kernelsrc/components/lwip/port/sys_arch.c`；其它板 defconfig（stm32/minimal 显式 `NET_TASK_STACK_WORDS=384`、mps2 用命令行 `-D` 覆盖）；§1.2 第 2 条列出的其它同因小栈点；`tools/coverage_gate.py` / `tools/coverage_baseline.json`；用户 17 个 WIP 文件与未跟踪 WIP。
+- 提交：冻结 `89da4ee`（T109 判据 + `docs/README.md`/`docs/README.en.md` 索引）；实现 `d3e0c8e`（上述 7 文件，8 insertions / 8 deletions）。
 
 ### 4.2 读数
 
-（待回填）
+**干净工作树对照（§2 判据 1，均不含用户 WIP）**：
+
+| 工作树 / 档 | arkvm | crypto | net-virtio | icount-stack |
+|---|---|---|---|---|
+| T104 `93d9e92` | `ARKVM-GATE OK` | `CRYPTO-GATE OK` | `NET-VIRTIO-GATE OK: 10 项全过` | `ICOUNT-STACK-GATE OK`，10 passed / 0 failed，tcpip 读数 `total=8192 used=1416`（17%） |
+| HEAD `c51a896` | FAIL：guest 输出缺 `[event] wait=0 bits=1`；串口 `[STK] task 16: stack bottom flag overwritten` + `[VM] all 1 instances busy` | FAIL：封装件没跑出 guest 输出（`hello, ark_vm`）；`[STK] task 16` + `[VM] all 1 instances busy` | FAIL 3 项不成立：qemu-run（缺 seq 1/2/3 reply、`ping: 3/3 ok`、stats、done）、pcap（无 ARP reply / 无 echo req/rep）、no-nic（send failed 序列空） | `9 passed, 1 failed`：qemu-shift5 缺 `[fork] PASS`，非演示任务 task 17 栈底被踩 |
+| HEAD + `-DARKRTOS_USE_LASX=0` | `ARKVM-GATE OK`（loongarch64 PASS，7/7 自检） | 未单独复跑（与 arkvm 同 task 16 同因） | `NET-VIRTIO-GATE OK: 10 项全过` | `ICOUNT-STACK-GATE OK`，10 passed / 0 failed，tcpip 读数 `total=8192 used=3292`（40%） |
+
+**task 身份映射（十档构建 ELF 6161120 B 的 `nm -n`）**：task 17 entry `0x266af0` = `arkrtos_net_task`（`kernelsrc/src/arkrtos_net.c`，prio 14，`ARKRTOS_NET_TASK_STACK_WORDS` 1024 字 = 4 KB）；task 16 = VM 宿主任务（`kernelsrc/components/arkvm/arkrtos_arkvm.c`，`ARKRTOS_ARKVM_STACK_BYTES` 3072 B）；net 档串口 `[boot] net task=16`（`example/qemu_loongarch64/net_demo.c` 的 `NET_DEMO_STACK` 512u = 2 KB）。net 档另见 `[STK] task 19`（prio 8 entry `0x29b910`，身份未最终确认，疑 lwIP/tcpip 侧任务），作为同因旁证记录、不在本批修复范围。
+
+**修复后读数（干净 worktree，提交 `d3e0c8e`，四项串行各跑 1 次全部通过，无间歇失败）**：
+
+- `python tools/arkvm_gate.py`（全 4 档）：`loongarch64: PASS（第 1 次启动）`、`riscv32: PASS（第 1 次启动）`、`mps2_an386: PASS（第 1 次启动）`、`mps2_an386_nolinux: PASS（第 1 次启动）`；每档「日志变异自检 7/7 抓到」；`跨目标一致性：PASS`、`跨目标判据变异自检 1/1 抓到`；**`ARKVM-GATE OK`**（退出码 0）。（预演 worktree 只跑了 `--target loongarch64`，同样 `ARKVM-GATE OK`。）
+- `python tools/crypto_gate.py`：宿主用例 `host/crypto: PASS`、`host/cryptoreq: PASS`；python selftest `12 checks, 0 fails`；跨语言对拍 PASS；关档自证 `USE_CRYPTO=0 时目标文件零符号` PASS；QEMU LA64 端到端 PASS（封装件同读数 + 篡改件停在 verify）；日志变异自检 5/5 抓到；**`CRYPTO-GATE OK`**（退出码 0）。
+- `python tools/net_virtio_gate.py`：10 项全过（default-off / kconfig-wired / features-guard / makefile-wired / build-on / qemu-run 六类读数 / pcap 9 帧 MAC `52:54:00:12:34:56` id=16722 / no-nic 三次 send failed + `0-3 FAIL` / self-check 10 种坏日志坏 pcap 全判红 / restore 复位默认档）；**`NET-VIRTIO-GATE OK: 10 项全过`**（退出码 0）。
+- `python tools/icount_stack_gate.py`：源码 pin 4 项 ok（`stack-value-pair` 两个取值 = 2048 / 512，`stack-socket-cond`，`lwip-task-stack`，`thread-new-bound`）；解析器自检 10 种合成日志 ok；`tier-build` 十档镜像 6161120 B；`qemu-shift5` 45 s 无 FATAL、`[fork] PASS`、fork 后仍跑多轮；`stack-check-ok`；`tcpip-stack-headroom` **task 12 tcpip 栈 total=8192 used=4132（50%）free=4060**；`restore-default-build`；**`10 passed, 0 failed`**、**`ICOUNT-STACK-GATE OK`**（退出码 0）。对照读数说明：LASX=0 档 3292（40%）、T104 1416（17%），差异来自 LASX 帧开销与任务集合不同，仍满足 <90% 判据。
+- **默认档构建告警**：同一干净 worktree 上 `make -f example/qemu_loongarch64/Makefile clean` 后默认档全量构建 rc=0，输出中 `warning` 计数 **0**。
+- 预演 worktree（HEAD + 同 7 文件改动）四项读数与上述一致（`ICOUNT-STACK-GATE OK` 同读数 used=4132，50%）。
+- `ci_gate.check_encoding_eol()`、`ci_gate.check_doc_index()` 通过（见回填提交）。
+- **未跑**：全量 `ci_gate` 与 13 档覆盖率并集（按 §1.2 第 6 条，须用户明确确认；本批不改生产 C 代码，只改栈预算常量与生成头）。
+- 读数来自 QEMU（L2），不是真机；未改 §2 判据数值。

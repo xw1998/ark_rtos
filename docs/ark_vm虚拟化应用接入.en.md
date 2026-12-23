@@ -36,7 +36,7 @@ A `menu "Application VM (ark_vm)"` menu is appended to `config/kconfig/Kconfig.f
 | `ARKRTOS_USE_ARKVM` | **n** | master switch; `depends on ARKRTOS_USE_VFS` (images are read from VFS) |
 | `ARKRTOS_ARKVM_SHELL` | y | registers the `vm` command. **Deliberately has no `depends`**: it only gates one shell entry and is not coupled to the VM core; with a `depends` that is not satisfied, Kconfig forces the symbol to n and the command silently disappears |
 | `ARKRTOS_ARKVM_ARENA_BYTES` | 20480 | linear arena per instance (8192..262144) |
-| `ARKRTOS_ARKVM_STACK_BYTES` | 3072 | kernel stack of the VM task (guest stack lives inside the arena) |
+| `ARKRTOS_ARKVM_STACK_BYTES` | 6144 | kernel stack of the VM task (guest stack lives inside the arena; raised 3072->6144 in T109 for the 2080-byte LASX frame) |
 | `ARKRTOS_ARKVM_IMAGE_MAX` | 24576 | maximum `.arkvm` file size (load buffer is static) |
 | `ARKRTOS_ARKVM_TASK_PRIORITY` | 20 | VM task priority (numerically larger than shell's 14, i.e. lower priority) |
 | `ARKRTOS_ARKVM_MAX` | 1 | concurrent instances (1..4) |
@@ -579,7 +579,7 @@ describe "all three demos run on QEMU":
 | Item | QEMU default | Note |
 |---|---|---|
 | `ARKRTOS_ARKVM_ARENA_BYTES` | 16384 | per-instance arena |
-| `ARKRTOS_ARKVM_STACK_BYTES` | 3072 | host task stack (2 KB measured insufficient) |
+| `ARKRTOS_ARKVM_STACK_BYTES` | 6144 | host task stack (2 KB / 3 KB measured insufficient under the 2080-byte LASX frame; raised 3072->6144 in T109) |
 | `ARKRTOS_ARKVM_IMAGE_MAX` | 16384 | load buffer cap (largest demo is 12 192 B) |
 | `g_arkvm_svc` | ~3060 | service call frame, fixed by the artifact |
 | `ARK_RAMFS_FILE_CAP` | 16384 | per-file ramfs cap (the default 512 B cannot hold a `.arkvm`) |

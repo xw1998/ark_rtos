@@ -33,7 +33,7 @@ arena 又是静态数组、落在本任务的内存窗口里，打开 MPU/PMP �
 | `ARKRTOS_USE_ARKVM` | **n** | 总开关；`depends on ARKRTOS_USE_VFS`（VM 要从 VFS 读镜像） |
 | `ARKRTOS_ARKVM_SHELL` | y | 注册 `vm` 命令。**故意不加 `depends`**：它只控制一条 shell 入口，与 VM 本体无耦合；带 `depends` 时依赖不满足会被 Kconfig 强制 n，命令直接消失（实现期踩过） |
 | `ARKRTOS_ARKVM_ARENA_BYTES` | 20480 | 每实例线性 arena（最小 8192，最大 262144） |
-| `ARKRTOS_ARKVM_STACK_BYTES` | 3072 | VM 任务自己的内核栈（不含 guest 栈，guest 栈在 arena 里） |
+| `ARKRTOS_ARKVM_STACK_BYTES` | 6144 | VM 任务自己的内核栈（不含 guest 栈，guest 栈在 arena 里；T109 起 3072→6144，LASX 帧 2080 B） |
 | `ARKRTOS_ARKVM_IMAGE_MAX` | 24576 | 单个 `.arkvm` 文件大小上限（装载缓冲是静态的） |
 | `ARKRTOS_ARKVM_TASK_PRIORITY` | 20 | VM 任务优先级（**数值大于** shell 的 14，即更低优先） |
 | `ARKRTOS_ARKVM_MAX` | 1 | 并发实例数（1..4） |
@@ -534,7 +534,7 @@ MCU 档的旋钮全在 `example/qemu_mps2_an386/Makefile` 顶部，默认档是
 | 项 | QEMU 默认档 | 说明 |
 |---|---|---|
 | `ARKRTOS_ARKVM_ARENA_BYTES` | 16384 | 每实例 arena |
-| `ARKRTOS_ARKVM_STACK_BYTES` | 3072 | VM 宿主任务栈（2 KB 实测不够） |
+| `ARKRTOS_ARKVM_STACK_BYTES` | 6144 | VM 宿主任务栈（2 KB / 3 KB 实测不够，LASX 帧 2080 B；T109 起 3072→6144） |
 | `ARKRTOS_ARKVM_IMAGE_MAX` | 16384 | 装载缓冲上限（最大示例 12 192 B） |
 | `g_arkvm_svc` | ≈3060 | 系统服务调用帧，随产物固定 |
 | `ARK_RAMFS_FILE_CAP` | 16384 | ramfs 单文件上限（默认 512 B 装不下） |
