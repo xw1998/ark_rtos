@@ -121,8 +121,13 @@
 
 **未决项（如实留开放，不合并结论）**：① `[sig] lsx vr0 restored = 0 FAIL` 在慢 tick 下的精确时序机制（已排除 handler 慢、export 大小、调度帧拷贝缺角、LASX 对齐四种候选，但未构造出最小复现）；② 历史 `h_0` 的 `[rseq] PASS + [sig] FAIL` 组合未复现、未解释。建议后续单开一批。
 
-### 4.3 全量门禁与 13 档覆盖率并集
+### 4.3 全量门禁与 13 档覆盖率并集（2026-12-24 用户确认后复跑）
 
-- **未跑**（本批纯调查 + 文档批，不改生产代码；按 §1.2 第 7 条须用户明确确认后才跑）。
-- 既有读数沿用 T109 全量复跑（`d7c6c7c`，2026-12-23）：`ci_gate.py --jobs 8 --timeout 2400` → 141 passed / 2 failed / 0 skipped（`api-doc` 既有预期 + `smp-sym` 既有间歇——即本批归因对象）；`coverage_gate` → `COVERAGE-GATE OK`（83 模块，`arkrtos_linux_abi` 98.14%，基线 97.60 未改、未 `--update`）；13 档并集 24136/24594 = 98.1378%（未覆盖 458 行）。
-- 读数来自 QEMU（L2），不是真机；未改 §2 判据数值。
+- **触发**：用户 2026-12-24 指令「确认，跑一遍全量 ci_gate 和 13 档覆盖率并集，读数回填文档后再推送我」。在主工作区 HEAD `1875d51` 上跑（相对 `d7c6c7c` 只有 docs 改动、无代码差异；`git status --porcelain` 仍 93 行，17 个用户 WIP 未提交、未触碰）。
+- **`python tools/coverage_gate.py --jobs 8 --timeout 2400`** → **`COVERAGE-GATE OK  (83 个模块，行覆盖率均不低于基线)`**（83 个 `ok` 行）。`arkrtos_linux_abi` 逐档：linuxabi 91.39% / linuxabifork 93.43% / linuxabi64 91.48% / linuxabi64sock 97.37% / linuxabifutex 94.08% / linuxabifilemap 91.55% / linuxabiselect 94.62% / linuxabisocket 97.65% / linuxabisched 91.55% / linuxabiarm 9.89% / linuxabiarmfilemap 9.80% / linuxabisigio 91.48%，linuxabioff 空目标；基线 97.60 未改、未 `--update`。
+- **13 档覆盖率并集**（`arkrtos_linux_abi.c`，与 T107/T108/T109 同一口径 `cov_union.py`）→ **24136/24594 = 98.1378%**，未覆盖 **458** 行（385 组），与 T107/T108/T109 完全持平（T110 不改 `kernelsrc`，预期不变，实测一致）。逐档 `ex/inst`：linuxabi 15212/16645、linuxabifork 17170/18378、linuxabi64 15350/16780、linuxabifutex 16418/17451、linuxabifilemap 15679/17127、linuxabiselect 17817/18830、linuxabisocket 20493/20987、linuxabi64sock 20440/20992、linuxabisched 15532/16965、linuxabiarm 1651/16690、linuxabiarmfilemap 1684/17176、linuxabisigio 15346/16775、linuxabioff 空目标。
+- **`python tools/ci_gate.py --jobs 8 --timeout 2400`（local profile）** → **140 passed / 3 failed / 0 skipped**。3 项 FAIL：
+  - `api-doc`：`reference is stale, regenerate and commit it`（用户 17 个 WIP 头文件尚未提交，既有预期，不提交、不改判据）。
+  - `smp-sym`：`tick=1000 ms=75503 d_ms=500 ms_svc=75503 svc_ok`、`[B] woke, round=152 tick=151006`、`[A] round=152 tick=152006 d_tick=1000 ms=76003` → **75.5 s/1000 tick ≈ 13 tick/s**，正是本批判据 §2 第 2 条的慢 tick 表征，既有间歇（T110 归因对象），不是新回归。
+  - `musl-dyn`：串口只到 `hello from musl loongarch64, argc=1` + `direct write ok` + `TASK:5030 task 10 exits (self kill)`（`/lib/libc.so` 870064 B、`[STK] task 14: stack bottom flag overwritten`），缺 `exit code 3` / `enosys=0` / `efault=0` 读数（固定 `--wait 8` 窗口内没跑完）；**同分位单独复跑 `python tools/realbin_musl_gate.py` → 5 passed, 0 failed、`MUSL-DYN-GATE OK (5 checks)`**（interp-window libc.so 870032 B ≤ INTERP_SIZE 1048576 B、17% 余量 / fixture / kernel / entry 0x12017bb0c = INTERP_BASE + 0x7bb0c / exec 五项全 PASS，与 T109 读数一致）。判为并行 `--jobs 8` 负载下的瞬时失败（与 §4.2 慢 tick 机制同源：宿主 CPU 被并行 QEMU 占满，固定墙钟等待窗口内 guest 没推进到 exit code 3），不是 T110 改动的回归（T110 零代码改动）。
+- 读数来自 QEMU（L2），不是真机；未改 §2 判据数值；`ci_gate.check_encoding_eol()` 与 `check_doc_index()` 通过。
