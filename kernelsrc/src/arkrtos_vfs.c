@@ -92,6 +92,14 @@ int32 arkrtos_vfs_write_file(const char *path, const uint8 *buf, uint32 len)
     return ARKRTOS_VFS_ENOSYS;
 }
 
+int32 arkrtos_vfs_write_at(const char *path, const uint8 *buf, uint32 len,
+                         uint32 off, uint32 *out_len)
+{
+    (void)path; (void)buf; (void)len; (void)off;
+    if (out_len != NULL) { *out_len = 0u; }
+    return ARKRTOS_VFS_ENOSYS;
+}
+
 int32 arkrtos_vfs_open_read(const char *path)
 {
     (void)path;
@@ -274,6 +282,12 @@ int32 arkrtos_vfs_app_rmdir(const char *path)
 int32 arkrtos_vfs_app_rename(const char *old_path, const char *new_path)
 {
     (void)old_path; (void)new_path;
+    return ARKRTOS_VFS_ENOSYS;
+}
+
+int32 arkrtos_vfs_app_writable(const char *path)
+{
+    (void)path;
     return ARKRTOS_VFS_ENOSYS;
 }
 
@@ -699,6 +713,20 @@ int32 arkrtos_vfs_write_file(const char *path, const uint8 *buf, uint32 len)
 {
     if ((path == NULL) || ((buf == NULL) && (len != 0u))) { return ARK_E_INVAL; }
     return ark_vfs_write_all(path, buf, len);
+}
+
+int32 arkrtos_vfs_write_at(const char *path, const uint8 *buf, uint32 len,
+                         uint32 off, uint32 *out_len)
+{
+    ark_size_t got = 0u;
+    int32 rc;
+
+    if (out_len != NULL) { *out_len = 0u; }
+    if ((path == NULL) || ((buf == NULL) && (len != 0u))) { return ARK_E_INVAL; }
+    rc = ark_vfs_write_at(path, (const void *)buf, (ark_size_t)len,
+                          (ark_off_t)off, &got);
+    if (out_len != NULL) { *out_len = (uint32)got; }
+    return rc;
 }
 
 int32 arkrtos_vfs_remove(const char *path)
@@ -1313,6 +1341,24 @@ int32 arkrtos_vfs_app_rename(const char *old_path, const char *new_path)
         return ARK_E_INVAL;
     }
     return ark_vfs_rename(old_path, new_path);
+}
+
+int32 arkrtos_vfs_app_writable(const char *path)
+{
+    struct ark_vfs_mnt *mnt = NULL;
+    int32 rc;
+
+    if ((g_vfs_ready == 0u) || (path == NULL) || (path[0] == '\0'))
+    {
+        return ARK_E_INVAL;
+    }
+    rc = ark_vfs_resolve(path, &mnt, NULL);
+    if (rc != ARK_VFS_OK) { return rc; }
+    if ((mnt != NULL) && ((mnt->flags & ARK_MNT_RO) != 0u))
+    {
+        return ARK_E_ROFS;
+    }
+    return ARK_VFS_OK;
 }
 
 void arkrtos_vfs_app_task_exit(uint32 task_id)

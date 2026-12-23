@@ -265,7 +265,7 @@ static const ark_vfs_fsdrv_t g_devfs = {
     devfs_mount, NULL,
     devfs_open, devfs_close, NULL, NULL, NULL,
     devfs_stat, NULL, NULL, NULL, NULL, devfs_readdir, NULL,
-    NULL, NULL, NULL, NULL
+    NULL, NULL, NULL, NULL, NULL
 };
 
 /* ---- lfs 替身 ---- */
@@ -382,7 +382,7 @@ const ark_vfs_fsdrv_t arkrtos_vfs_lfs_fsdrv = {
     lfs_open, lfs_close, lfs_read, lfs_write, lfs_seek,
     lfs_stat, lfs_unlink, lfs_mkdir, lfs_rename,
     lfs_opendir, lfs_readdir, lfs_closedir,
-    NULL, NULL, lfs_truncate, NULL
+    NULL, NULL, lfs_truncate, NULL, NULL
 };
 
 /* ============================================================

@@ -264,6 +264,19 @@ typedef struct ark_vfs_fsdrv {
      *  the caller can only tell them apart if we say so.
      */
     int32_t  (*utimes)(struct ark_vfs_mnt *mnt, const char *rel, uint32_t mtime);
+
+    /** @brief Write @p len bytes at @p off into @p rel (stateless, no open
+     *  handle).  NULL -> the core falls back to open(RDWR)+lseek+write+close.
+     *
+     *  Filesystems whose write path is a sequential, truncating stream (the
+     *  littlefs bridge) cannot honour an open-for-write handle without
+     *  destroying the file, so they implement this callback directly instead.
+     *  A short write is reported through @p out_written; an error leaves
+     *  @p out_written at the number of bytes actually written (0 on failure).
+     */
+    int32_t  (*write_at)(struct ark_vfs_mnt *mnt, const char *rel,
+                         const void *buf, ark_size_t len, ark_off_t off,
+                         ark_size_t *out_written);
 } ark_vfs_fsdrv_t;
 
 /** @brief A mount point (also the handle a filesystem gets back). */
@@ -426,6 +439,20 @@ int32_t ark_vfs_read_all(const char *path, void *buf, ark_size_t max,
                          ark_size_t *out_len);
 /** @brief Write a whole file, creating or truncating it. */
 int32_t ark_vfs_write_all(const char *path, const void *buf, ark_size_t len);
+
+/** @brief Write @p len bytes at byte offset @p off into @p path.
+ *
+ *  Stateless: the core resolves the path on every call and never opens a
+ *  write handle, so it works on filesystems whose write stream truncates.
+ *  The file must already exist (pwrite(2) on a closed/never-opened file has
+ *  no fd to name it); growing past the old end fills the gap with zeros.
+ *
+ *  @return ARK_VFS_OK, ARK_E_NOENT when the file or its parent is missing,
+ *          ARK_E_ISDIR on a directory, ARK_E_ROFS on a read-only mount,
+ *          ARK_E_NOSPC when the filesystem cannot hold that many bytes.
+ */
+int32_t ark_vfs_write_at(const char *path, const void *buf, ark_size_t len,
+                         ark_off_t off, ark_size_t *out_written);
 /** @brief 1 if the path exists (file or directory), 0 if not, <0 on a real error. */
 int32_t ark_vfs_exists(const char *path);
 

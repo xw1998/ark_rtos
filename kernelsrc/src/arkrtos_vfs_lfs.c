@@ -476,6 +476,43 @@ static int32_t lfs_truncate(struct ark_vfs_mnt *mnt, struct ark_vfs_file *f,
     return ARK_VFS_OK;
 }
 
+/* 按偏移写（无句柄）。本驱动的 open 写句柄必然先截断且只能顺序写，不能
+ * 拿它承担 pwrite 这类随机写，所以这里不复用 open/write，而是走
+ * arkrtos_fs_write_at()：不截断、随机偏移、跨 EOF 补零、单次调用即提交。
+ * 文件必须已经存在（与 POSIX pwrite 一致，不在这里创建）。 */
+static int32_t lfs_write_at(struct ark_vfs_mnt *mnt, const char *rel,
+                            const void *buf, ark_size_t len, ark_off_t off,
+                            ark_size_t *out_written)
+{
+    char abs[LFS_PATH_MAX];
+    uint32 size = 0u;
+    uint32 is_dir = 0u;
+    int32_t rc;
+
+    if (out_written != NULL) { *out_written = 0u; }
+    if ((mnt == NULL) || (rel == NULL) || ((buf == NULL) && (len > 0u)))
+    {
+        return ARK_E_INVAL;
+    }
+    if (off < 0) { return ARK_E_INVAL; }
+    if ((mnt->flags & ARK_MNT_RO) != 0u) { return ARK_E_ROFS; }
+    rc = p_abs(rel, abs, (uint32_t)sizeof(abs));
+    if (rc != ARK_VFS_OK) { return rc; }
+    if (rel[0] == '\0') { return ARK_E_ISDIR; }
+    if (arkrtos_fs_stat_path(abs, &size, &is_dir) != 0) { return ARK_E_NOENT; }
+    if (is_dir != 0u) { return ARK_E_ISDIR; }
+    if (len == 0u) { return ARK_VFS_OK; }
+    if (off > (ark_off_t)0xFFFFFFFFll) { return ARK_E_INVAL; }
+    if (arkrtos_fs_write_at(abs, (const uint8 *)buf, (uint32)len, (uint32)off) != 0)
+    {
+        if (arkrtos_fs_last_is_nospc() != 0u) { return ARK_E_NOSPC; }
+        if (arkrtos_fs_last_is_noent() != 0u) { return ARK_E_NOENT; }
+        return p_io("write_at", abs);
+    }
+    if (out_written != NULL) { *out_written = len; }
+    return ARK_VFS_OK;
+}
+
 static int32_t lfs_closedir(struct ark_vfs_mnt *mnt, struct ark_vfs_file *d)
 {
     (void)mnt;
@@ -505,7 +542,8 @@ const ark_vfs_fsdrv_t arkrtos_vfs_lfs_fsdrv = {
     NULL,               /* chmod: littlefs 没有访问位可改           */
     NULL,               /* chown: 也没有属主可改                    */
     lfs_truncate,       /* 改长度：见上面的理由                      */
-    NULL                /* utimes: littlefs 不存时间戳              */
+    NULL,               /* utimes: littlefs 不存时间戳              */
+    lfs_write_at        /* 按偏移写：见上面的理由                    */
 };
 
 #else   /* VFS / VFS_LFS / FS 三者不全开 */

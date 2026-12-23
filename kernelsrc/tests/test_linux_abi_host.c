@@ -2119,6 +2119,75 @@ int32 arkrtos_vfs_app_truncate_path(const char *path, uint32 size)
     return g_vfs_rc;
 }
 
+/* T106：写路径桩。arkrtos_vfs_write_at 记下最后一次写的路径/偏移/长度，
+ * 并把内容落进 g_file（后续 read_at / 断言读得到）；g_write_at_rc 非 0 时
+ * 直接拒。app_writable 用 g_stub_mount_ro 模拟只读挂载（与 mount_info 的
+ * out->ro 同源），g_stub_writable_rc 可单独摆非只读错误码。 */
+static int32  g_write_at_calls;
+static int32  g_write_at_rc;
+static char   g_write_at_path[64];
+static uint32 g_write_at_off;
+static uint32 g_write_at_len;
+static int32  g_stub_writable_rc;
+static uint32 g_stub_mount_ro;
+
+int32 arkrtos_vfs_write_at(const char *path, const uint8 *buf, uint32 len,
+                           uint32 off, uint32 *out_len)
+{
+    size_t n = strlen(path);
+    uint32 end;
+
+    if(n >= sizeof(g_write_at_path))
+    {
+        n = sizeof(g_write_at_path) - 1u;
+    }
+    memcpy(g_write_at_path, path, n);
+    g_write_at_path[n] = 0;
+    g_write_at_calls++;
+    g_write_at_off = off;
+    g_write_at_len = len;
+    if(g_write_at_rc != 0)
+    {
+        if(out_len != (uint32 *)0) { *out_len = 0u; }
+        return g_write_at_rc;
+    }
+    if(g_stub_mount_ro != 0u)
+    {
+        if(out_len != (uint32 *)0) { *out_len = 0u; }
+        return -9;
+    }
+    if(buf == (const uint8 *)0)
+    {
+        if(out_len != (uint32 *)0) { *out_len = 0u; }
+        return 0;
+    }
+    end = off + len;
+    if(end > (uint32)sizeof(g_file))
+    {
+        end = (uint32)sizeof(g_file);
+    }
+    if(off < end)
+    {
+        memcpy(&g_file[off], buf, (size_t)(end - off));
+    }
+    if(end > g_file_len)
+    {
+        g_file_len = end;
+    }
+    if(out_len != (uint32 *)0) { *out_len = len; }
+    return 0;
+}
+
+int32 arkrtos_vfs_app_writable(const char *path)
+{
+    (void)path;
+    if(g_stub_mount_ro != 0u)
+    {
+        return -9;
+    }
+    return g_stub_writable_rc;
+}
+
 /* T43：VFS 挂载表桩（openat2 RESOLVE_NO_XDEV 用）。默认对齐 arkrtos_vfs_init
  * 挂的 {"/", "/dev"}；用例可用 stub_mounts_reset()/stub_mounts_add() 配置。 */
 static char   g_stub_mounts[4][64] = { "/", "/dev" };
@@ -2143,7 +2212,7 @@ int32 arkrtos_vfs_mount_info(uint32 idx, arkrtos_vfs_mount_info_t *out)
     out->target[n] = 0;
     out->fs = "ramfs";
     out->source = (const char *)0;
-    out->ro = 0u;
+    out->ro = g_stub_mount_ro;
     return 0;
 }
 
@@ -2579,15 +2648,26 @@ static void t_open_close(t_ctx *c)
     ck_ret(c, -T_ENAMETOOLONG, "openat 无 NUL 回 -ENAMETOOLONG");
 
     u_put_str(T_PATH_OFF, "/a.txt");
+    g_vfs_rc = 0;
+    g_stub_mount_ro = 0u;
+    g_stub_writable_rc = 0;
     (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF),
                (unsigned long)T_O_WRONLY, 0UL);
-    ck_ret(c, -T_EROFS, "写打开回 -EROFS");
+    ck_ret(c, 3, "T106 写打开 O_WRONLY 成功给 fd 3");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T106 关掉 O_WRONLY 的 fd");
     (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF),
                (unsigned long)T_O_CREAT, 0UL);
-    ck_ret(c, -T_EROFS, "O_CREAT 回 -EROFS");
+    ck_ret(c, 3, "T106 已存在文件 O_CREAT 成功给 fd 3");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T106 关掉 O_CREAT 的 fd");
+    g_vfs_last = 0;
     (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF),
                (unsigned long)T_O_TRUNC, 0UL);
-    ck_ret(c, -T_EROFS, "O_TRUNC 回 -EROFS");
+    ck_ret(c, 3, "T106 O_TRUNC 成功给 fd 3");
+    ck(g_vfs_last == 't', "T106 O_TRUNC 走 app_truncate_path");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T106 关掉 O_TRUNC 的 fd");
 
     g_stat_rc = -1;
     (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
@@ -4829,9 +4909,10 @@ static void t_compat_t2b(t_ctx *c)
 /* 分组 8c：T2c —— 内务族（sync / syncfs / sync_file_range / readahead /
  * fadvise64 / fallocate / mincore / rt_sigpending / renameat2）
  *
- * 这一组的判据是「只读卷 + 无 swap + 无 RTC」这三条事实下的**真实**答复，
- * 不是「有号就回 0」：刷盘类必须真的没有脏页才算成功，fallocate 只要想改
- * 长度就必须 -EROFS，mincore 报「在核」是因为本机根本没有换出通路。 */
+ * 这一组的判据是「无 swap + 无 RTC」这些事实下的**真实**答复，不是「有号就
+ * 回 0」：刷盘类必须真的没有脏页才算成功；T106 起普通文件 fallocate(mode=0)
+ * 走 truncate 真的把长度补到 off+len（只读挂载才 -EROFS）；mincore 报「在核」
+ * 是因为本机根本没有换出通路。 */
 static void t_compat_t2c(t_ctx *c)
 {
     int32  fd;
@@ -4894,7 +4975,7 @@ static void t_compat_t2c(t_ctx *c)
     (void)call(c, T_NR_FADVISE64, (unsigned long)fd, 0UL, 0UL, 4UL);
     ck_ret(c, 0, "fadvise64 DONTNEED 回 0（不丢页是合法实现）");
 
-    /* ---- fallocate：只读卷上一切合法请求都是 -EROFS ---- */
+    /* ---- fallocate：坏 fd / 模式判序 / T106 普通文件扩长度 ---- */
     (void)call(c, T_NR_FALLOCATE, 99UL, 0UL, 0UL, 4096UL);
     ck_ret(c, -T_EBADF, "fallocate 坏 fd -EBADF");
     (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0x40UL, 0UL, 4096UL);
@@ -4903,10 +4984,14 @@ static void t_compat_t2c(t_ctx *c)
     ck_ret(c, -T_EOPNOTSUPP, "PUNCH_HOLE 缺 KEEP_SIZE -EOPNOTSUPP");
     (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0UL, 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "fallocate len=0 -EINVAL");
+    g_vfs_rc = 0;
+    g_vfs_last = 0;
     (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0UL, 0UL, 4096UL);
-    ck_ret(c, -T_EROFS, "fallocate mode=0 想扩长度 -EROFS（只读卷）");
+    ck_ret(c, 0, "T106 fallocate mode=0 扩长度回 0（走 truncate）");
+    ck(g_vfs_last == 't' && g_vfs_trunc_len == 4096u,
+       "T106 fallocate mode=0 把长度交给 app_truncate_path(4096)");
     (void)call(c, T_NR_FALLOCATE, (unsigned long)fd, 0x03UL, 0UL, 4096UL);
-    ck_ret(c, -T_EROFS, "PUNCH_HOLE|KEEP_SIZE 也 -EROFS");
+    ck_ret(c, 0, "T106 PUNCH_HOLE|KEEP_SIZE 回 0（不改长度）");
 
     /* ---- mincore：窗口内逐页报「在核」 ---- */
     (void)call(c, T_NR_MINCORE, U_BASE + 1UL, 0x1000UL, u_ptr(T_DATA_OFF), 0UL);
@@ -5338,15 +5423,19 @@ static void t_filemap(t_ctx *c)
     }
     g_stat_size = 300u;
 
-    /* 9) 普通文件 write 如实 -ENOSYS（不装作写进去了） */
+    /* 9) T106：普通文件 write 经 write_at 落盘 */
     (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF),
                (unsigned long)T_O_RDWR, 0UL);
     {
         int wfd = (int32)c->ret;
 
         u_put(T_DATA_OFF, "abcd", 4u);
+        g_write_at_calls = 0;
+        g_write_at_len = 0u;
         (void)call(c, T_NR_WRITE, (unsigned long)wfd, u_ptr(T_DATA_OFF), 4UL, 0UL);
-        ck_ret(c, -T_ENOSYS, "普通文件 write 回 -ENOSYS（内容只走映射写回）");
+        ck_ret(c, 4, "T106 普通文件 write 回 4（经 write_at 落盘）");
+        ck(g_write_at_calls >= 1 && g_write_at_len == 4u,
+           "T106 普通文件 write 走 arkrtos_vfs_write_at");
     }
 
     /* 10) 文件映射 + MAP_FIXED：glibc 的 _dl_map_segments 先 mmap 第一段，
@@ -11969,6 +12058,8 @@ static void t_compat_t2f(t_ctx *c)
     g_file_len = 300u;
     g_read_rc = 0;
     g_synth_any = 0;
+    g_stub_mount_ro = 0u;
+    g_stub_writable_rc = 0;
     for(i = 0u; i < g_file_len; i++)
     {
         g_file[i] = (uint8)(i & 0xFFu);
@@ -11985,7 +12076,7 @@ static void t_compat_t2f(t_ctx *c)
     (void)call(c, T_NR_PWRITE64, (unsigned long)fd, 0UL, 4UL, 0UL);
     ck_ret(c, -T_EFAULT, "pwrite64 空缓冲 → -EFAULT");
     (void)call(c, T_NR_PWRITE64, (unsigned long)fd, u_ptr(T_DATA_OFF), 4UL, 0UL);
-    ck_ret(c, -T_EROFS, "pwrite64 只读卷 → -EROFS（Linux 同义）");
+    ck_ret(c, -T_EBADF, "T106 pwrite64 只读 fd → -EBADF（Linux 同义）");
 
     /* ---------------- preadv：两段按偏移读 ---------------- */
     t_iov_set(0u, u_ptr(T_DATA_OFF), 8UL);
@@ -12005,7 +12096,7 @@ static void t_compat_t2f(t_ctx *c)
 
     /* ---------------- pwritev / pwritev2 ---------------- */
     (void)call(c, T_NR_PWRITEV, (unsigned long)fd, u_ptr(T_IOV_OFF), 2UL, 0UL);
-    ck_ret(c, -T_EROFS, "pwritev 只读卷 → -EROFS");
+    ck_ret(c, -T_EBADF, "T106 pwritev 只读 fd → -EBADF");
     (void)call(c, T_NR_PWRITEV, (unsigned long)fd, 0x40UL, 2UL, 0UL);
     ck_ret(c, -T_EFAULT, "pwritev 坏 iovec → -EFAULT");
     (void)call(c, T_NR_PWRITEV, (unsigned long)fd, u_ptr(T_IOV_OFF), 1025UL, 0UL);
@@ -12137,7 +12228,7 @@ static void t_compat_t2f(t_ctx *c)
     (void)call(c, T_NR_PWRITEV, (unsigned long)fds[1], u_ptr(T_IOV_OFF), 1UL, 0UL);
     ck_ret(c, -T_ESPIPE, "pwritev 管道 → -ESPIPE");
     (void)call5(c, T_NR_PWRITEV2, (unsigned long)fd, u_ptr(T_IOV_OFF), 1UL, 0UL, 0UL);
-    ck_ret(c, -T_EROFS, "pwritev2 flags=0 退回 pwritev（只读卷 -EROFS）");
+    ck_ret(c, -T_EBADF, "T106 pwritev2 flags=0 退回 pwritev（只读 fd -EBADF）");
 
     /* ------------- T2f 补：preadv 的短读/跨段/坏指针口径 ------------- */
     g_file_len = 300u;
@@ -12621,7 +12712,7 @@ static void t_meta_dir(t_ctx *c)
     ck_ret(c, 0, "faccessat(F_OK) 回 0");
     (void)call(c, T_NR_FACCESSAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
                2UL, 0UL);
-    ck_ret(c, -T_EACCES, "faccessat(W_OK) 恒拒 -EACCES（VFS 写一律 -EROFS）");
+    ck_ret(c, 0, "T106 faccessat(W_OK) 在可写挂载上回 0");
     (void)call(c, T_NR_FACCESSAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
                1UL, 0UL);
     ck_ret(c, -T_EACCES, "faccessat(X_OK) 在 0644 上 -EACCES");
@@ -15734,7 +15825,7 @@ static void t_cov_edges(t_ctx *c)
     t_iov_set(0u, u_ptr(T_DATA_OFF + 0x100u), 300UL);
     (void)call(c, T_NR_WRITEV, (unsigned long)fds[1], u_ptr(T_IOV_OFF), 1UL, 0UL);
     ck_ret(c, 256, "writev 写管道满 256 字节后短写停住");
-    /* 文件写：本层没有直接写文件内容的通道，如实 -ENOSYS */
+    /* T106：文件写经 write_at 落盘 */
     u_put_str(T_PATH_OFF, "/w.txt");
     (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF),
                (unsigned long)T_O_RDWR, 0UL);
@@ -15742,7 +15833,7 @@ static void t_cov_edges(t_ctx *c)
     {
         t_iov_set(0u, u_ptr(T_DATA_OFF), 4UL);
         (void)call(c, T_NR_WRITEV, (unsigned long)c->ret, u_ptr(T_IOV_OFF), 1UL, 0UL);
-        ck_ret(c, -T_ENOSYS, "writev 写文件 -ENOSYS（不假装空写）");
+        ck_ret(c, 4, "T106 writev 写文件回 4（经 write_at 落盘）");
     }
 
 #endif
@@ -15784,7 +15875,7 @@ static void t_cov_edges(t_ctx *c)
 #endif
 
 #if (ARKRTOS_USE_PAGING_FILEMAP == 1) && (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
-    /* ---- 可写 fd（仅 FILEMAP 档）：写文件内容如实 -ENOSYS、ftruncate 失败翻 errno ---- */
+    /* ---- 可写 fd（仅 FILEMAP 档）：T106 写文件内容经 write_at、ftruncate 失败翻 errno ---- */
     fresh(c);
     g_stat_rc = 0;
     g_stat_size = 300u;
@@ -15796,7 +15887,7 @@ static void t_cov_edges(t_ctx *c)
     ck_ret(c, 3, "FILEMAP 边角：O_RDWR 打开已存在文件");
     t_iov_set(0u, u_ptr(T_DATA_OFF), 4UL);
     (void)call(c, T_NR_WRITEV, 3UL, u_ptr(T_IOV_OFF), 1UL, 0UL);
-    ck_ret(c, -T_ENOSYS, "writev 写文件内容 -ENOSYS（只有映射写回一条路）");
+    ck_ret(c, 4, "T106 writev 写文件内容经 write_at 落盘");
     g_vfs_rc = -9;
     (void)call(c, T_NR_FTRUNCATE, 3UL, 64UL, 0UL, 0UL);
     ck_ret(c, -T_EROFS, "ftruncate VFS 失败翻 -EROFS");
@@ -17653,10 +17744,17 @@ static void t_t36(t_ctx *c)
     t36_ck_hdr(T36_BUF, 1, T36_IN_CLOSE_WRITE, 0u, 0u,
                "T36 B: CLOSE_WRITE 头");
 #else
-    (void)t36_open(c, "/a", T_O_RDWR);
-    ck_ret(c, -T_EROFS, "T36 B: 非 FILEMAP 档 O_RDWR → -EROFS");
+    fd = t36_open(c, "/a", T_O_RDWR);
+    ck(fd >= 3, "T106 T36 B: 非 FILEMAP 档 O_RDWR 打开成功");
     (void)t36_rd(c, ino, T36_BUF, 64UL);
-    ck_ret(c, -T_EAGAIN, "T36 B: 失败的 O_RDWR 不发事件");
+    ck_ret(c, 16, "T106 T36 B: O_RDWR open → IN_OPEN");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_OPEN, 0u, 0u, "T106 T36 B: O_RDWR OPEN 头");
+    (void)t36_close(c, fd);
+    ck_ret(c, 0, "T106 T36 B: O_RDWR close");
+    (void)t36_rd(c, ino, T36_BUF, 64UL);
+    ck_ret(c, 16, "T106 T36 B: 可写 fd 关闭 → IN_CLOSE_WRITE");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_CLOSE_WRITE, 0u, 0u,
+               "T106 T36 B: CLOSE_WRITE 头");
 #endif
 
     /* ---- C（判据 3）：add_watch 判序 / 控制位 / 槽满 ---- */
@@ -18017,10 +18115,15 @@ static void t_t36(t_ctx *c)
                "T36 H: ftruncate 头");
     (void)t36_close(c, fd);
 #else
-    (void)t36_open(c, "/a", T_O_RDWR);
-    ck_ret(c, -T_EROFS, "T36 H: 非 FILEMAP 档 O_RDWR → -EROFS");
-    (void)t36_rd(c, ino, T36_BUF, 64UL);
-    ck_ret(c, -T_EAGAIN, "T36 H: 失败的 O_RDWR 不发事件");
+    fd = t36_open(c, "/a", T_O_RDWR);
+    ck(fd >= 3, "T106 T36 H: 非 FILEMAP 档 O_RDWR 打开");
+    (void)call(c, T_NR_FTRUNCATE, (unsigned long)fd, 2UL, 0UL, 0UL);
+    ck_ret(c, 0, "T106 T36 H: ftruncate 可写 fd → 0");
+    (void)t36_rd(c, ino, T36_BUF, 16UL);
+    ck_ret(c, 16, "T106 T36 H: ftruncate 发 MODIFY|ATTRIB");
+    t36_ck_hdr(T36_BUF, 1, T36_IN_MODIFY | T36_IN_ATTRIB, 0u, 0u,
+               "T106 T36 H: ftruncate 头");
+    (void)t36_close(c, fd);
 #endif
 
 #if (ARKRTOS_USE_PAGING_FILEMAP == 1)
@@ -29620,12 +29723,15 @@ static void t_t54(t_ctx *c)
     ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
          "T54 A: OPENAT buf_index=1 -> -EINVAL");
 
-    /* 只读卷写旗标 O_WRONLY -> -EROFS */
+    /* T106：写旗标 O_WRONLY 可写打开 -> 新 fd */
     r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_OPENAT,
                    (int32)T_AT_FDCWD, 0ull, u_ptr(T54_PATH_OFF), 0u,
                    0x5408ull, 0u, 0u, 0u, 1u, &ud);
-    ck_u((unsigned long)r, (unsigned long)(-T_EROFS),
-         "T54 A: OPENAT 只读卷写旗标 -> -EROFS");
+    ck((int32)r >= 3, "T106 T54 A: OPENAT O_WRONLY 回新 fd（写打开）");
+    if((int32)r >= 3)
+    {
+        (void)call(c, T_NR_CLOSE, (unsigned long)r, 0UL, 0UL, 0UL);
+    }
 
     /* ================= B. STATX(21) ================= */
     fresh(c);
@@ -29787,7 +29893,7 @@ static void t_t54(t_ctx *c)
     ck_u((unsigned long)r, (unsigned long)(-T_EINVAL),
          "T54 C: FALLOCATE buf_index=1 -> -EINVAL");
 
-    /* 只读普通文件合法参数 -> -EROFS */
+    /* T106：普通文件 KEEP_SIZE 合法参数 -> 0 */
     u_put_str(T54_PATH_OFF, "/t54ro.txt");
     (void)call(c, T_NR_OPENAT, u_ptr(T54_PATH_OFF), u_ptr(T54_PATH_OFF),
                0UL, 0UL);
@@ -29797,8 +29903,8 @@ static void t_t54(t_ctx *c)
     r = t54_one_ex(c, fd, sq_va, cq_va, sqe_va, T54_OP_FALLOCATE,
                    ffd, 0ull, 16ull, 1u,
                    0x5428ull, 0u, 0u, 0u, 0u, &ud);
-    ck_u((unsigned long)r, (unsigned long)(-T_EROFS),
-         "T54 C: FALLOCATE 只读普通文件 -> -EROFS");
+    ck_u((unsigned long)r, 0u,
+         "T106 T54 C: FALLOCATE KEEP_SIZE 回 0");
 
     /* ================= D. FADVISE(24) ================= */
     fresh(c);
@@ -50504,9 +50610,12 @@ static void t_t29(t_ctx *c)
     f = t29_open(c, "/z", 1u, 0UL);
     ck(f >= 3, "T29: 目录 open 不受 READ_FILE 限制");
     (void)call(c, T_NR_CLOSE, (unsigned long)f, 0UL, 0UL, 0UL);
-    /* 写 open 在只读卷上先撞 -EROFS，landlock 的 WRITE 面走不到 */
-    (void)t29_open(c, "/z/f", 0u, (unsigned long)T_O_WRONLY);
-    ck_ret(c, -T_EROFS, "T29: 写 open 先回 -EROFS（只读卷）");
+    /* T106：写 open 成功；本层 handled 只有 READ，WRITE 请求权不归它管 → 放行 */
+    g_stub_mount_ro = 0u;
+    g_stub_writable_rc = 0;
+    f = t29_open(c, "/z/f", 0u, (unsigned long)T_O_WRONLY);
+    ck(f >= 3, "T106 T29: 只 handled READ 的层不拦写 open（放行）");
+    (void)call(c, T_NR_CLOSE, (unsigned long)f, 0UL, 0UL, 0UL);
 
     /* 根目录规则覆盖任意深度路径 */
     fresh(c);
@@ -54720,8 +54829,8 @@ static void t_t38(t_ctx *c)
     ck_ret(c, (int32)(T_O_RDONLY | T_O_APPEND),
            "T38: F_GETFL 经 OFD 共享（fd3 读回 O_APPEND）");
     (void)call(c, T_NR_WRITE, 3UL, u_ptr(T38_BUF), 2UL, 0UL);
-    ck_ret(c, -T_ENOSYS,
-           "T38: 普通文件写仍如实 -ENOSYS（O_APPEND 不改边界）");
+    ck_ret(c, -T_EBADF,
+           "T106 T38: 只读 fd 写回 -EBADF（O_APPEND 不改边界）");
     (void)fcntl_call(c, 4UL, T_F_SETFL, 0UL);
     ck_ret(c, 0, "T38: F_SETFL(4,0) 清标志 -> 0");
     (void)fcntl_call(c, 3UL, T_F_GETFL, 0UL);
@@ -56179,9 +56288,12 @@ static void t_t41(t_ctx *c)
     (void)fcntl_call(c, 3UL, T_F_SETLEASE, (unsigned long)T_UNLCK);
     ck_ret(c, -T_EAGAIN, "T41 判据5(FILEMAP): 已被打破后再解锁 -EAGAIN");
 #else
-    ck_ret(c, -T_EROFS, "T41 判据5: 非 FILEMAP 档 O_RDWR 被 -EROFS 拒绝");
+    ck(c->ret_written && ((int32)c->ret >= 4),
+       "T106 T41 判据5: 非 FILEMAP 档写打开成功");
     (void)fcntl_call(c, 3UL, T_F_GETLEASE, 0UL);
-    ck_ret(c, T_RDLCK, "T41 判据5: 被拒的写打开不打破读租约");
+    ck_ret(c, T_UNLCK, "T106 T41 判据5: 写打开打破读租约");
+    (void)fcntl_call(c, 3UL, T_F_SETLEASE, (unsigned long)T_UNLCK);
+    ck_ret(c, -T_EAGAIN, "T106 T41 判据5: 已被打破后再解锁 -EAGAIN");
 #endif
 
     /* ---------- 5. truncate / ftruncate 触发 break（判据 6） ---------- */
@@ -82720,6 +82832,327 @@ static void t_t103(t_ctx *c)
 #endif
 }
 
+
+/* T106：Linux ABI 用户态文件系统写能力。宿主五档都跑：可写打开旗标、
+ * write/writev 经 arkrtos_vfs_write_at 落盘并推进 OFD 偏移、pwrite 不改
+ * 偏移、O_APPEND 以现场 size 为起点、SEEK_END 取实时长度、access(W_OK)、
+ * fallocate 三种口径、只读 fd -EBADF、只读挂载 -EROFS。 */
+static void t_t106(t_ctx *c)
+{
+    /* ---- A. 可写打开旗标 ---- */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_mode = 0u;
+    g_stat_size = 0u;
+    g_file_len = 0u;
+    g_vfs_rc = 0;
+    g_vfs_last = 0;
+    g_stub_mount_ro = 0u;
+    g_stub_writable_rc = 0;
+    g_write_at_calls = 0;
+    g_write_at_rc = 0;
+    g_write_rc = 0;
+    g_write_calls = 0;
+    u_put_str(T_PATH_OFF, "/t106.txt");
+
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_WRONLY, 0UL);
+    ck_ret(c, 3, "T106: O_WRONLY 打开已存在文件给 fd 3");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T106: 关掉 O_WRONLY fd");
+
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_RDWR, 0UL);
+    ck_ret(c, 3, "T106: O_RDWR 打开已存在文件给 fd 3");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T106: 关掉 O_RDWR fd");
+
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)(T_O_CREAT | 0x80u | T_O_WRONLY), 0UL);
+    ck_ret(c, -T_EEXIST, "T106: O_CREAT|O_EXCL 目标已存在回 -EEXIST");
+
+    g_vfs_last = 0;
+    g_vfs_trunc_len = 0xFFFFFFFFu;
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_TRUNC, 0UL);
+    ck_ret(c, 3, "T106: O_TRUNC 打开成功给 fd 3");
+    ck(g_vfs_last == 't' && g_vfs_trunc_len == 0u,
+       "T106: O_TRUNC 经 app_truncate_path 截到 0");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)(T_O_APPEND | T_O_WRONLY), 0UL);
+    ck_ret(c, 3, "T106: O_APPEND 打开成功给 fd 3");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+
+    /* 文件不存在 + O_CREAT：经 write_file(len=0) 建空文件 */
+    g_stat_rc = -1;
+    g_write_calls = 0;
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)(T_O_CREAT | T_O_WRONLY), 0UL);
+    ck_ret(c, 3, "T106: O_CREAT 建新文件成功给 fd 3");
+    ck(g_write_calls == 1 && strcmp(g_write_path, "/t106.txt") == 0,
+       "T106: O_CREAT 建文件走 app write_file");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_WRONLY, 0UL);
+    ck_ret(c, -T_ENOENT, "T106: 不存在且无 O_CREAT 回 -ENOENT");
+    g_stub_mount_ro = 1u;
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)(T_O_CREAT | T_O_WRONLY), 0UL);
+    ck_ret(c, -T_EROFS, "T106: 只读挂载上 O_CREAT 回 -EROFS");
+    g_stub_mount_ro = 0u;
+    g_stat_rc = 0;
+    g_stat_size = 0u;
+
+    /* ---- B. write 经 write_at 落盘并推进 OFD 偏移 ---- */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_mode = 0u;
+    g_stat_size = 0u;
+    g_file_len = 0u;
+    g_write_at_calls = 0;
+    g_write_at_rc = 0;
+    g_write_at_off = 0xFFFFFFFFu;
+    g_write_at_len = 0u;
+    g_write_at_path[0] = 0;
+    u_put_str(T_PATH_OFF, "/t106.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_RDWR, 0UL);
+    ck_ret(c, 3, "T106: 写用例打开 fd 3");
+
+    u_put(T_DATA_OFF, "abcd", 4u);
+    (void)call(c, T_NR_WRITE, 3UL, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, 4, "T106: write 4 字节回 4");
+    ck(g_write_at_calls == 1 && g_write_at_off == 0u && g_write_at_len == 4u,
+       "T106: write 经 arkrtos_vfs_write_at(path, 4B, off=0)");
+    ck(strcmp(g_write_at_path, "/t106.txt") == 0,
+       "T106: write_at 收到打开时的命名空间路径");
+    ck(g_file_len == 4u && memcmp(g_file, "abcd", 4u) == 0,
+       "T106: write 内容落进文件桩");
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, 4, "T106: write 后 OFD 偏移推进到 4");
+
+    u_put(T_DATA_OFF + 0x40u, "ef", 2u);
+    (void)call(c, T_NR_WRITE, 3UL, u_ptr(T_DATA_OFF + 0x40u), 2UL, 0UL);
+    ck_ret(c, 2, "T106: 第二次 write 2 字节回 2");
+    ck(g_write_at_off == 4u && g_file_len == 6u,
+       "T106: 第二次 write 从偏移 4 接着写");
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, 6, "T106: 偏移推进到 6");
+
+    (void)call(c, T_NR_WRITE, 3UL, 0UL, 4UL, 0UL);
+    ck_ret(c, -T_EFAULT, "T106: write 空缓冲 -EFAULT");
+    (void)call(c, T_NR_WRITE, 3UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T106: write 长度 0 回 0");
+
+    g_write_at_rc = -9;
+    (void)call(c, T_NR_WRITE, 3UL, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, -T_EROFS, "T106: write_at 回只读错误翻成 -EROFS");
+    g_write_at_rc = 0;
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+
+    /* ---- C. writev 逐段经 write_at ---- */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_mode = 0u;
+    g_stat_size = 0u;
+    g_file_len = 0u;
+    g_write_at_calls = 0;
+    g_write_at_rc = 0;
+    u_put_str(T_PATH_OFF, "/t106.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_RDWR, 0UL);
+    ck_ret(c, 3, "T106: writev 用例打开 fd 3");
+    u_put(T_DATA_OFF, "WXYZ", 4u);
+    u_put(T_DATA_OFF + 0x20u, "12", 2u);
+    t_iov_set(0u, u_ptr(T_DATA_OFF), 4UL);
+    t_iov_set(1u, u_ptr(T_DATA_OFF + 0x20u), 2UL);
+    (void)call(c, T_NR_WRITEV, 3UL, u_ptr(T_IOV_OFF), 2UL, 0UL);
+    ck_ret(c, 6, "T106: writev 两段共 6 字节");
+    ck(g_write_at_calls >= 2 && g_file_len == 6u,
+       "T106: writev 逐段调 write_at 并落盘");
+    ck(memcmp(g_file, "WXYZ12", 6u) == 0,
+       "T106: writev 两段按顺序落盘");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+
+    /* ---- D. pwrite64 / pwritev / pwritev2 不推进 OFD 偏移 ---- */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_mode = 0u;
+    g_stat_size = 0u;
+    g_file_len = 0u;
+    g_write_at_calls = 0;
+    g_write_at_rc = 0;
+    u_put_str(T_PATH_OFF, "/t106.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_RDWR, 0UL);
+    ck_ret(c, 3, "T106: pwrite 用例打开 fd 3");
+    u_put(T_DATA_OFF, "abcd", 4u);
+    (void)call(c, T_NR_WRITE, 3UL, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, 4, "T106: 先写 4 字节把 OFD 偏移推到 4");
+
+    u_put(T_DATA_OFF + 0x40u, "XY", 2u);
+    (void)call(c, T_NR_PWRITE64, 3UL, u_ptr(T_DATA_OFF + 0x40u), 2UL, 10UL);
+    ck_ret(c, 2, "T106: pwrite64 偏移 10 写 2 字节回 2");
+    ck(g_write_at_off == 10u && g_file_len == 12u,
+       "T106: pwrite64 写 at 指定偏移并把文件撑到 12");
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, 4, "T106: pwrite64 不推进 OFD 偏移（仍为 4）");
+
+    t_iov_set(0u, u_ptr(T_DATA_OFF + 0x40u), 2UL);
+    (void)call(c, T_NR_PWRITEV, 3UL, u_ptr(T_IOV_OFF), 1UL, 20UL);
+    ck_ret(c, 2, "T106: pwritev 偏移 20 写 2 字节回 2");
+    ck(g_write_at_off == 20u && g_file_len == 22u,
+       "T106: pwritev 写 at 指定偏移并把文件撑到 22");
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, 4, "T106: pwritev 不推进 OFD 偏移（仍为 4）");
+
+    (void)call5(c, T_NR_PWRITEV2, 3UL, u_ptr(T_IOV_OFF), 1UL, 30UL, 1UL);
+    ck_ret(c, -T_EOPNOTSUPP, "T106: pwritev2 flags!=0 回 -EOPNOTSUPP");
+    (void)call5(c, T_NR_PWRITEV2, 3UL, u_ptr(T_IOV_OFF), 1UL, 30UL, 0UL);
+    ck_ret(c, 2, "T106: pwritev2 flags=0 退回 pwritev 写 2 字节");
+    ck(g_write_at_off == 30u && g_file_len == 32u,
+       "T106: pwritev2 写到偏移 30");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+
+    /* ---- E. O_APPEND 以现场 size 为起点 ---- */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_mode = 0u;
+    g_stat_size = 10u;
+    g_file_len = 10u;
+    g_write_at_calls = 0;
+    g_write_at_rc = 0;
+    u_put_str(T_PATH_OFF, "/t106.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)(T_O_WRONLY | T_O_APPEND), 0UL);
+    ck_ret(c, 3, "T106: O_APPEND 打开 fd 3");
+    u_put(T_DATA_OFF, "ZZ", 2u);
+    (void)call(c, T_NR_WRITE, 3UL, u_ptr(T_DATA_OFF), 2UL, 0UL);
+    ck_ret(c, 2, "T106: O_APPEND write 2 字节回 2");
+    ck(g_write_at_off == 10u && g_file_len == 12u,
+       "T106: O_APPEND 从现场 size=10 开始写");
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, 12, "T106: O_APPEND 写后偏移 = size + 写入量");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+
+    /* ---- F. lseek(SEEK_END) 取实时长度 ---- */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_mode = 0u;
+    g_stat_size = 7u;
+    g_file_len = 7u;
+    u_put_str(T_PATH_OFF, "/t106.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_RDONLY, 0UL);
+    ck_ret(c, 3, "T106: SEEK_END 用例打开 fd 3");
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, (unsigned long)T_SEEK_END, 0UL);
+    ck_ret(c, 7, "T106: lseek(SEEK_END) 回打开时的长度 7");
+    g_stat_size = 13u;
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, (unsigned long)T_SEEK_END, 0UL);
+    ck_ret(c, 13, "T106: 文件变长后 lseek(SEEK_END) 回实时长度 13");
+    g_stat_rc = -1;
+    (void)call(c, T_NR_LSEEK, 3UL, 0UL, (unsigned long)T_SEEK_END, 0UL);
+    ck_ret(c, 7, "T106: stat 失败时 SEEK_END 回退到打开时的长度快照");
+    g_stat_rc = 0;
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+
+    /* ---- G. access(W_OK) 看挂载可写 ---- */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_size = 0u;
+    g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    g_stub_mount_ro = 0u;
+    g_stub_writable_rc = 0;
+    u_put_str(T_PATH_OFF, "/t106.txt");
+    (void)call(c, T_NR_FACCESSAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               2UL, 0UL);
+    ck_ret(c, 0, "T106: 可写挂载上 faccessat(W_OK) 回 0");
+    g_stub_writable_rc = -9;
+    (void)call(c, T_NR_FACCESSAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               2UL, 0UL);
+    ck_ret(c, -T_EROFS, "T106: 只读挂载上 faccessat(W_OK) 回 -EROFS");
+    g_stub_writable_rc = 0;
+
+    /* ---- H. fallocate ---- */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_mode = 0u;
+    g_stat_size = 4u;
+    g_file_len = 4u;
+    g_vfs_rc = 0;
+    g_vfs_last = 0;
+    u_put_str(T_PATH_OFF, "/t106.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_RDWR, 0UL);
+    ck_ret(c, 3, "T106: fallocate 用例打开 fd 3");
+    g_vfs_last = 0;
+    g_vfs_trunc_len = 0u;
+    (void)call(c, T_NR_FALLOCATE, 3UL, 0UL, 0UL, 16UL);
+    ck_ret(c, 0, "T106: fallocate(mode=0) 扩长度回 0");
+    ck(g_vfs_last == 't' && g_vfs_trunc_len == 16u,
+       "T106: fallocate(mode=0) 走 app_truncate_path 到 off+len");
+    g_vfs_last = 0;
+    (void)call(c, T_NR_FALLOCATE, 3UL, 0x01UL, 0UL, 16UL);
+    ck_ret(c, 0, "T106: fallocate(KEEP_SIZE) 回 0");
+    ck(g_vfs_last == 0, "T106: KEEP_SIZE 不调 truncate");
+    (void)call(c, T_NR_FALLOCATE, 3UL, 0x10UL, 0UL, 16UL);
+    ck_ret(c, -T_EOPNOTSUPP, "T106: fallocate(ZERO_RANGE) 回 -EOPNOTSUPP");
+    (void)call(c, T_NR_FALLOCATE, 3UL, 0x40UL, 0UL, 16UL);
+    ck_ret(c, -T_EOPNOTSUPP, "T106: fallocate 未知位回 -EOPNOTSUPP");
+    g_stat_size = 16u;
+    g_vfs_last = 0;
+    (void)call(c, T_NR_FALLOCATE, 3UL, 0UL, 0UL, 16UL);
+    ck_ret(c, 0, "T106: fallocate 目标不超过当前长度回 0");
+    ck(g_vfs_last == 0, "T106: 不需要扩长时不调 truncate");
+    g_vfs_rc = -9;
+    (void)call(c, T_NR_FALLOCATE, 3UL, 0UL, 0UL, 32UL);
+    ck_ret(c, -T_EROFS, "T106: fallocate 扩长时 truncate 失败翻 -EROFS");
+    g_vfs_rc = 0;
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+
+    /* ---- I. 只读 fd：write / pwrite / pwritev 一律 -EBADF ---- */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_mode = 0u;
+    g_stat_size = 4u;
+    g_file_len = 4u;
+    u_put_str(T_PATH_OFF, "/t106.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_RDONLY, 0UL);
+    ck_ret(c, 3, "T106: 只读打开 fd 3");
+    u_put(T_DATA_OFF, "abcd", 4u);
+    (void)call(c, T_NR_WRITE, 3UL, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, -T_EBADF, "T106: 只读 fd 上 write 回 -EBADF");
+    (void)call(c, T_NR_PWRITE64, 3UL, u_ptr(T_DATA_OFF), 4UL, 0UL);
+    ck_ret(c, -T_EBADF, "T106: 只读 fd 上 pwrite64 回 -EBADF");
+    t_iov_set(0u, u_ptr(T_DATA_OFF), 4UL);
+    (void)call(c, T_NR_PWRITEV, 3UL, u_ptr(T_IOV_OFF), 1UL, 0UL);
+    ck_ret(c, -T_EBADF, "T106: 只读 fd 上 pwritev 回 -EBADF");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+
+    /* ---- J. 只读挂载负向：写打开 -EROFS、读打开照常 ---- */
+    fresh(c);
+    g_stat_rc = 0;
+    g_stat_mode = 0u;
+    g_stat_size = 0u;
+    g_stub_mount_ro = 1u;
+    g_stub_writable_rc = 0;
+    u_put_str(T_PATH_OFF, "/t106.txt");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_WRONLY, 0UL);
+    ck_ret(c, -T_EROFS, "T106: 只读挂载上 O_WRONLY 回 -EROFS");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_RDWR, 0UL);
+    ck_ret(c, -T_EROFS, "T106: 只读挂载上 O_RDWR 回 -EROFS");
+    (void)call(c, T_NR_OPENAT, (unsigned long)T_AT_FDCWD, u_ptr(T_PATH_OFF),
+               (unsigned long)T_O_RDONLY, 0UL);
+    ck_ret(c, 3, "T106: 只读挂载上 O_RDONLY 照常打开 fd 3");
+    (void)call(c, T_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    g_stub_mount_ro = 0u;
+}
+
 /* T86-END */
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
@@ -82898,6 +83331,7 @@ int main(void)
     t_t101(&c);
     t_t102(&c);
     t_t103(&c);
+    t_t106(&c);
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     t87_sock_node(&c);
 #endif

@@ -1993,6 +1993,102 @@ int32_t ark_vfs_write_all(const char *path, const void *buf, ark_size_t len)
     return ARK_VFS_OK;
 }
 
+int32_t ark_vfs_write_at(const char *path, const void *buf, ark_size_t len,
+                         ark_off_t off, ark_size_t *out_written)
+{
+    char rel[ARK_VFS_PATH_MAX];
+    struct ark_vfs_mnt *mnt = NULL;
+    ark_size_t written = 0u;
+    int32_t r;
+    void *token;
+
+    if (out_written != NULL)
+    {
+        *out_written = 0u;
+    }
+    if ((path == NULL) || ((buf == NULL) && (len > 0u)) || (off < 0))
+    {
+        return ARK_E_INVAL;
+    }
+
+    token = ark_p_enter();
+    r = ark_vfs_resolve(path, &mnt, rel);
+    if (r != ARK_VFS_OK)
+    {
+        ark_p_exit(token);
+        return r;
+    }
+    if (rel[0] == '\0')
+    {
+        ark_p_exit(token);
+        return ARK_E_ISDIR;
+    }
+    if ((mnt->flags & ARK_MNT_RO) != 0u)
+    {
+        ark_p_exit(token);
+        return ARK_E_ROFS;
+    }
+    if (mnt->fs->write_at != NULL)
+    {
+        r = mnt->fs->write_at(mnt, rel, buf, len, off, &written);
+        ark_p_exit(token);
+        if (out_written != NULL)
+        {
+            *out_written = written;
+        }
+        return r;
+    }
+    /* The lock is a plain (non-recursive) hook: drop it before calling the
+     * public API below, or a locking hook deadlocks on itself. */
+    ark_p_exit(token);
+
+    if (len == 0u)
+    {
+        return ARK_VFS_OK;
+    }
+    {
+        int fd = ark_vfs_open(path, ARK_O_RDWR);
+        if (fd < 0)
+        {
+            return fd;
+        }
+        if (off != 0)
+        {
+            int32_t pos = ark_vfs_lseek(fd, off, ARK_SEEK_SET);
+            if (pos < 0)
+            {
+                (void)ark_vfs_close(fd);
+                return pos;
+            }
+        }
+        while (written < len)
+        {
+            ark_ssize_t put = ark_vfs_write(fd, (const uint8_t *)buf + written,
+                                            len - written);
+            if (put < 0)
+            {
+                (void)ark_vfs_close(fd);
+                if (out_written != NULL)
+                {
+                    *out_written = written;
+                }
+                return (int32_t)put;
+            }
+            if (put == 0)
+            {
+                break;
+            }
+            written += (ark_size_t)put;
+        }
+        r = ark_vfs_close(fd);
+        if (out_written != NULL)
+        {
+            *out_written = written;
+        }
+        return (r == ARK_VFS_OK) ? ARK_VFS_OK : ARK_E_IO;
+    }
+}
+
 int32_t ark_vfs_exists(const char *path)
 {
     struct ark_vfs_stat st;

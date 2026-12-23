@@ -381,7 +381,8 @@ const ark_vfs_fsdrv_t ark_vfs_arkrtos_devfs = {
     NULL,               /* chmod: a device node has no access bits      */
     NULL,               /* chown: and no owner to change                */
     NULL,               /* truncate: a device has no length to set      */
-    NULL                /* utimes: a device node keeps no time          */
+    NULL,               /* utimes: a device node keeps no time          */
+    NULL                /* write_at: devices have no byte offset to write */
 };
 
 #endif  /* ARKRTOS_USE_VFS */

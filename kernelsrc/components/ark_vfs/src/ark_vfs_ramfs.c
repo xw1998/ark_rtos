@@ -888,7 +888,8 @@ static const ark_vfs_fsdrv_t g_ramfs = {
     ramfs_chmod,
     ramfs_chown,
     ramfs_truncate,
-    ramfs_utimes
+    ramfs_utimes,
+    NULL                /* write_at: core falls back to open+lseek+write */
 };
 
 const ark_vfs_fsdrv_t *ark_ramfs_fs(void)

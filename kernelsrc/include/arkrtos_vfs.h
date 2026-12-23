@@ -193,6 +193,20 @@ int32 arkrtos_vfs_close(int32 fd);
  *         容量不够这类短写由底层返回负码，不会给你“写了一半=成功”。 */
 int32 arkrtos_vfs_write_file(const char *path, const uint8 *buf, uint32 len);
 
+/**
+* @brief 按偏移写一段字节（无句柄，一次性解析路径、写、返回）。
+* @param path 路径；buf 源缓冲；len 要写的字节数；off 文件内起始偏移
+* @param out_len 收实际写入的字节数（短写时 < len，可为 NULL）
+* @return 0=成功；负值为 ark_vfs 错误码（ARK_E_NOENT 文件不存在、
+*         ARK_E_ISDIR、ARK_E_ROFS 只读挂载、ARK_E_NOSPC 装不下）
+* @note  为什么需要它：littlefs 桥的写句柄打开即截断且只能顺序写，
+*        不能拿它承担 pwrite 这类随机写；门面直接走 ark_vfs_write_at()，
+*        对实现 write_at 回调的后端不截断、跨 EOF 补零、单次调用即提交。
+*        文件必须已经存在（与 POSIX pwrite 一致，不在这里创建）。
+*/
+int32 arkrtos_vfs_write_at(const char *path, const uint8 *buf, uint32 len,
+                         uint32 off, uint32 *out_len);
+
 /** @brief 删除一个文件 */
 int32 arkrtos_vfs_remove(const char *path);
 
@@ -462,6 +476,15 @@ int32 arkrtos_vfs_app_truncate(int32 handle, uint32 size);
 *         目录 ARK_E_ISDIR；只读挂载 ARK_E_ROFS；文件系统不支持 ARK_E_NOSYS
 */
 int32 arkrtos_vfs_app_truncate_path(const char *path, uint32 size);
+
+/**
+* @brief 问这个路径所在的挂载点是否可写（只读挂载 -> ARK_E_ROFS）。
+* @return 0=可写；ARK_E_ROFS 只读挂载；ARK_E_NOENT 没有挂载点覆盖该路径；
+*         其余为 ark_vfs 错误码
+* @note  只看挂载标志，不看文件是否存在（调用方自己 stat）。ABI 层的
+*        open 写意图与 access(W_OK) 用它把「只读卷」与「文件不存在」分开报。
+*/
+int32 arkrtos_vfs_app_writable(const char *path);
 
 /**
 * @brief 关掉 task_id 名下全部句柄。任务退出/崩溃路径调用。

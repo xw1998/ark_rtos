@@ -5603,6 +5603,151 @@ static void lx_copy_str(char *dst, uint32 cap, const char *src)
     dst[i] = 0;
 }
 
+#if (ARKRTOS_USE_DYNLOAD != 1)
+/* 窗口里那份 ELF 镜像占到哪（不含），0 = 量不出来。
+ *
+ * 堆基点原先定在窗口中点（镜像在下半、堆与映射在上半）。真实发行版的静态
+ * 二进制会把这个假设撑破：busybox 1.36.1（2.1 MB）的数据段落在中点以上，
+ * 堆从窗口中点往上长正好盖住 .data.rel.ro 里的 printf 跳转表 —— `ls -l`
+ * 打印第一行时 vfprintf 从被踩的表里读出 0x21 跳飞（实测现场 PC=0x21、
+ * BADV=0x21、跳转表被写成 stat 类数据、字节表完好）。所以堆基点必须让到
+ * 镜像后面：窗口基址上就是文件偏移 0 的那一段（静态可执行文件的标准布局），
+ * ELF 头与程序头表都在内存里，读出来取 max(p_vaddr + p_memsz) 即可。
+ * 读不到 ELF 魔数（第一段没把偏移 0 放进窗口、或当前不是用户任务）时回 0，
+ * 调用方退回窗口中点 —— 行为与改之前一致。 */
+static unsigned long s_img_end;      /* 量出来的镜像末尾（0 = 还没量） */
+static uint8         s_img_end_done; /* 1 = 量过了（结果在 s_img_end） */
+
+static uint16 lx_img_le16(const uint8 *p)
+{
+    return (uint16)((uint16)p[0] | (uint16)((uint16)p[1] << 8));
+}
+
+static uint32 lx_img_le32(const uint8 *p)
+{
+    return ((uint32)p[0]) | ((uint32)p[1] << 8) |
+           ((uint32)p[2] << 16) | ((uint32)p[3] << 24);
+}
+
+static unsigned long lx_img_le64(const uint8 *p)
+{
+    return (unsigned long)lx_img_le32(p) |
+           ((unsigned long)lx_img_le32(p + 4) << 16 << 16);
+}
+
+static unsigned long lx_image_end(void)
+{
+    uint8 eh[64];
+    uint8 ph[56];
+    unsigned long win_base = (unsigned long)ARKRTOS_ELF_WINDOW_BASE;
+    unsigned long win_end  = win_base + (unsigned long)ARKRTOS_ELF_WINDOW_SIZE;
+    unsigned long best = 0ul;
+    unsigned long phoff;
+    uint32 phentsize;
+    uint32 phnum;
+    uint32 is64;
+    uint32 i;
+
+    if(s_img_end_done != 0u)
+    {
+        return s_img_end;
+    }
+    s_img_end_done = 1u;
+    if(arkrtos_copy_from_user(eh, (const void *)win_base, 64u) != 0)
+    {
+        return 0ul;
+    }
+    if((eh[0] != 0x7Fu) || (eh[1] != (uint8)'E') ||
+       (eh[2] != (uint8)'L') || (eh[3] != (uint8)'F'))
+    {
+        return 0ul;
+    }
+    is64 = (eh[4] == 2u) ? 1u : 0u;
+    if(is64 != 0u)
+    {
+        phoff     = lx_img_le64(&eh[32]);
+        phentsize = (uint32)lx_img_le16(&eh[54]);
+        phnum     = (uint32)lx_img_le16(&eh[56]);
+        if(phentsize < 56u)
+        {
+            return 0ul;
+        }
+    }
+    else
+    {
+        phoff     = (unsigned long)lx_img_le32(&eh[28]);
+        phentsize = (uint32)lx_img_le16(&eh[42]);
+        phnum     = (uint32)lx_img_le16(&eh[44]);
+        if(phentsize < 32u)
+        {
+            return 0ul;
+        }
+    }
+    if((phnum == 0u) || (phnum > 64u))
+    {
+        return 0ul;
+    }
+    for(i = 0u; i < phnum; i++)
+    {
+        unsigned long at;
+        unsigned long vaddr;
+        unsigned long memsz;
+        unsigned long seg_end;
+        uint32 ptype;
+
+        if(phoff > (win_end - win_base))
+        {
+            return 0ul;
+        }
+        at = win_base + phoff + (unsigned long)i * (unsigned long)phentsize;
+        if((at < win_base) || (at > (win_end - (unsigned long)phentsize)))
+        {
+            return 0ul;
+        }
+        if(arkrtos_copy_from_user(ph, (const void *)at, phentsize) != 0)
+        {
+            return 0ul;
+        }
+        ptype = lx_img_le32(&ph[0]);
+        if(ptype != 1u)     /* PT_LOAD */
+        {
+            continue;
+        }
+        if(is64 != 0u)
+        {
+            vaddr = lx_img_le64(&ph[16]);
+            memsz = lx_img_le64(&ph[40]);
+        }
+        else
+        {
+            vaddr = (unsigned long)lx_img_le32(&ph[8]);
+            memsz = (unsigned long)lx_img_le32(&ph[20]);
+        }
+        seg_end = vaddr + memsz;
+        if((seg_end < vaddr) || (seg_end > win_end))
+        {
+            return 0ul;
+        }
+        if(seg_end > best)
+        {
+            best = seg_end;
+        }
+    }
+    if(best <= win_base)
+    {
+        return 0ul;
+    }
+    /* 8 KB 对齐：LA64 端口一个映射对就是 8 KB（见 lx_pair_up 的注释）。 */
+    best = (best + 0x1FFFul) & ~0x1FFFul;
+    if(best > win_end)
+    {
+        return 0ul;
+    }
+    s_img_end = best;
+    return s_img_end;
+}
+#endif /* ARKRTOS_USE_DYNLOAD != 1 */
+
 static unsigned long lx_heap_base(void)
 {
 #if (ARKRTOS_USE_DYNLOAD == 1)
@@ -5610,8 +5755,19 @@ static unsigned long lx_heap_base(void)
     return (unsigned long)ARKRTOS_ELF_INTERP_BASE +
            (unsigned long)ARKRTOS_ELF_INTERP_SIZE;
 #else
-    return (unsigned long)ARKRTOS_ELF_WINDOW_BASE +
-           ((unsigned long)ARKRTOS_ELF_WINDOW_SIZE / 2u);
+    unsigned long mid = (unsigned long)ARKRTOS_ELF_WINDOW_BASE +
+                        ((unsigned long)ARKRTOS_ELF_WINDOW_SIZE / 2u);
+    unsigned long img = lx_image_end();
+    unsigned long limit = (unsigned long)ARKRTOS_ELF_WINDOW_BASE +
+                          ((unsigned long)ARKRTOS_ELF_WINDOW_SIZE -
+                           (128u * 1024u));
+
+    /* 镜像越过中点时让到镜像后面（见 lx_image_end 的注释）。 */
+    if((img > mid) && (img < limit))
+    {
+        return img;
+    }
+    return mid;
 #endif
 }
 
@@ -13318,21 +13474,55 @@ static int32 lx_dirfd_check(int32 dirfd, char *path, uint32 cap);
 /* 打开一个**已经解析成绝对路径**的名字。openat / openat2 共用这一段。 */
 /* T29：landlock 执法函数定义在文件后段，open 入口在前段，这里前向声明。 */
 static int32 lx_ll_check(const char *path, uint32 need);
+/* T106：VFS 错误码 → POSIX errno（定义在本文件后段），open 写路径在前段用到。 */
+static int32 lx_vfs_to_errno(int32 arc);
+/* T106 写路径在此处用到的 VFS 错误码（与后段 LX_VFS_* 同值，重复定义合法）。 */
+#define LX_VFS_ENOENT               (-1)
+#define LX_VFS_EROFS                (-9)
 
 static int32 lx_open_core(char *path, uint32 flags)
 {
-    uint32 size  = 0u;
-    uint32 mode  = 0u;
-    uint32 isdir = 0u;      /* 1 = 打开的是目录（只能只读，给 LX_FD_DIR 句柄） */
-    uint32 wr    = 0u;      /* 1 = 本次以 O_RDWR 打开（只有 FILEMAP 档会给 1） */
+    uint32 size   = 0u;
+    uint32 mode   = 0u;
+    uint32 isdir  = 0u;     /* 1 = 打开的是目录（只能只读，给 LX_FD_DIR 句柄） */
+    uint32 wr     = 0u;     /* 1 = 本次以可写打开（写路径，或 FILEMAP 档 O_RDWR） */
+    uint32 accm   = flags & (uint32)LX_O_ACCMODE;
+    uint32 wrflag = ((accm != (uint32)LX_O_RDONLY) ||
+                     ((flags & (uint32)(LX_O_CREAT | LX_O_TRUNC)) != 0u))
+                    ? 1u : 0u;
+    int32  st_rc;
     uint32 i;
 
     /* 路径是**命名空间**路径（/mnt/ram/xxx 是挂载点），必须走 VFS 门面；
      * arkrtos_fs_stat_path() 解的是卷内路径，拿错一层问就会把一个存在
      * 的文件报成 -ENOENT（2026-11-19 在 QEMU 上撞到的就是这个）。 */
-    if(arkrtos_vfs_app_stat(path, &size, &mode) < 0)
+    st_rc = arkrtos_vfs_app_stat(path, &size, &mode);
+    if(st_rc < 0)
     {
-        return -LX_ENOENT;
+        /* T106：O_CREAT 建空文件（与 Linux 同义：父目录不存在回 -ENOENT、
+         * 只读挂载回 -EROFS）。建文件走整文件覆盖写（len=0），建完按普通
+         * 文件继续走下面的打开流程。 */
+        if((st_rc == LX_VFS_ENOENT) && ((flags & (uint32)LX_O_CREAT) != 0u))
+        {
+            int32 crc;
+
+            crc = arkrtos_vfs_app_writable(path);
+            if(crc != 0)
+            {
+                return lx_vfs_to_errno(crc);
+            }
+            crc = arkrtos_vfs_write_file(path, NULL, 0u);
+            if(crc != 0)
+            {
+                return lx_vfs_to_errno(crc);
+            }
+            size = 0u;
+            mode = (uint32)ARKRTOS_VFS_S_IFREG | 0644u;
+        }
+        else
+        {
+            return -LX_ENOENT;
+        }
     }
 
     /* 目录只能只读打开（Linux 同义：对目录 O_WRONLY/O_RDWR/O_CREAT/O_TRUNC
@@ -13354,25 +13544,32 @@ static int32 lx_open_core(char *path, uint32 flags)
     }
     else
     {
-        /* 这台板上的用户态文件系统是只读的（文件由内核侧写进去）。想写就
-         * 明确回 -EROFS，而不是给一个"能打开、写不进去"的句柄。
-         *
-         * U-21 只放开一个例外：FILEMAP 档下打开一个**已存在**的文件时
-         * O_RDWR 合法 —— 可写共享映射要求 fd 以读写打开（Linux 语义），
-         * 没有它就验不了写回。O_CREAT / O_TRUNC / O_WRONLY 仍然 -EROFS：
-         * 建文件与截断不在这一档的语义里，写内容也只走映射写回这一条路。 */
-#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
-        if(((flags & LX_O_ACCMODE) == LX_O_RDWR) &&
-           ((flags & (LX_O_CREAT | LX_O_TRUNC)) == 0u))
+        /* T106：普通文件可写打开。先问挂载点是否可写（RO 挂载 → -EROFS，
+         * 与 Linux 在只读挂载上 open 写同义），再处理 O_EXCL / O_TRUNC；
+         * FILEMAP 档的 O_RDWR（无 CREAT/TRUNC）也在这里，wr=1 同样成立。 */
+        if(wrflag != 0u)
         {
+            int32 wrc = arkrtos_vfs_app_writable(path);
+
+            if(wrc != 0)
+            {
+                return lx_vfs_to_errno(wrc);
+            }
+            if(((flags & (uint32)LX_O_CREAT) != 0u) &&
+               ((flags & (uint32)LX_O_EXCL) != 0u))
+            {
+                return -LX_EEXIST;
+            }
+            if((flags & (uint32)LX_O_TRUNC) != 0u)
+            {
+                wrc = arkrtos_vfs_app_truncate_path(path, 0u);
+                if(wrc != 0)
+                {
+                    return lx_vfs_to_errno(wrc);
+                }
+                size = 0u;
+            }
             wr = 1u;
-        }
-        else
-#endif
-        if(((flags & LX_O_ACCMODE) != 0u) || ((flags & LX_O_CREAT) != 0u) ||
-           ((flags & LX_O_TRUNC) != 0u))
-        {
-            return -LX_EROFS;
         }
     }
 
@@ -13381,7 +13578,6 @@ static int32 lx_open_core(char *path, uint32 flags)
     if(isdir == 0u)
     {
         uint32 need = 0u;
-        uint32 accm = flags & (uint32)LX_O_ACCMODE;
         int32  lret;
 
         if((accm == (uint32)LX_O_RDONLY) || (accm == (uint32)LX_O_RDWR))
@@ -13419,8 +13615,22 @@ static int32 lx_open_core(char *path, uint32 flags)
     }
 
     {
-        uint16 fl = (uint16)((wr != 0u) ? LX_O_RDWR : LX_O_RDONLY);
+        uint16 fl;
 
+        /* T106：fl 按真实访问模式给（O_WRONLY/O_RDWR/O_RDONLY），写权限检查
+         * 在 write/pwrite 入口按它判 -EBADF。 */
+        if(accm == (uint32)LX_O_WRONLY)
+        {
+            fl = (uint16)LX_O_WRONLY;
+        }
+        else if(accm == (uint32)LX_O_RDWR)
+        {
+            fl = (uint16)LX_O_RDWR;
+        }
+        else
+        {
+            fl = (uint16)LX_O_RDONLY;
+        }
         if((flags & (uint32)LX_O_APPEND) != 0u)
         {
             fl |= (uint16)LX_O_APPEND;
@@ -15803,10 +16013,26 @@ static int32 lx_seek_core(int32 fd, long long off, uint32 whence,
         break;
     case LX_SEEK_END:
         /* memfd 的长度不在 fd 快照里（多个 fd/dup 共用同一份对象），
-         * 现场问对象；文件仍用打开时的 size 快照。 */
-        base = (s_fd[idx].kind == LX_FD_MEMFD)
-             ? (long long)lx_memfd_size(idx)
-             : (long long)s_fd[idx].size;
+         * 现场问对象；T106 起普通文件也现场问 VFS（写入后长度会变），
+         * 问不到再回退打开时的 size 快照。 */
+        if(s_fd[idx].kind == LX_FD_MEMFD)
+        {
+            base = (long long)lx_memfd_size(idx);
+        }
+        else
+        {
+            uint32 rsz = 0u;
+            uint32 rmd = 0u;
+
+            if(arkrtos_vfs_app_stat(s_fd[idx].path, &rsz, &rmd) == 0)
+            {
+                base = (long long)rsz;
+            }
+            else
+            {
+                base = (long long)s_fd[idx].size;
+            }
+        }
         break;
     default:
         return -LX_EINVAL;
@@ -16491,8 +16717,55 @@ static int32 lx_console_out(unsigned long ua, uint32 want)
     return (int32)want;
 }
 
+/* T106：普通文件按偏移写（无状态，按路径每块重新解析）。按 LX_IO_CHUNK
+ * 分块把用户缓冲拷进内核，再经 arkrtos_vfs_write_at() 落盘（littlefs 的
+ * write_at 回调不截断、跨 EOF 补零、单次调用即提交）。已写 done>0 时后续
+ * 出错按短写返回 done；pos+done 溢出 32 位回 -EINVAL。 */
+static int32 lx_file_write_at(int32 idx, unsigned long ua, uint32 want,
+                              uint32 pos)
+{
+    uint8  buf[LX_IO_CHUNK];
+    uint32 done = 0u;
+
+    while(done < want)
+    {
+        uint32 n = want - done;
+        uint32 put = 0u;
+        int32  rc;
+
+        if(n > LX_IO_CHUNK)
+        {
+            n = LX_IO_CHUNK;
+        }
+        if((pos > (0xFFFFFFFFu - done)) ||
+           ((pos + done) > (0xFFFFFFFFu - n)))
+        {
+            return (done > 0u) ? (int32)done : -LX_EINVAL;
+        }
+        if(arkrtos_copy_from_user(buf, (const void *)(ua + done), n) != 0)
+        {
+            return (done > 0u) ? (int32)done : -LX_EFAULT;
+        }
+        rc = arkrtos_vfs_write_at(s_fd[idx].path, buf, n, pos + done, &put);
+        if(rc != 0)
+        {
+            return (done > 0u) ? (int32)done : lx_vfs_to_errno(rc);
+        }
+        if(put == 0u)
+        {
+            break;
+        }
+        done += put;
+        if(put < n)
+        {
+            break;
+        }
+    }
+    return (int32)done;
+}
+
 /* write 的本体，理由与 lx_read_body() 相同（writev 要复用同一份语义：
- * 控制台整行加锁、管道阻塞、文件写 -ENOSYS）。 */
+ * 控制台整行加锁、管道阻塞、文件写落盘）。 */
 static int32 lx_write_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
                            uint32 allow_sock)
 {
@@ -16586,12 +16859,59 @@ static int32 lx_write_body(void *p_ctx, int32 fd, unsigned long ua, uint32 want,
     default:
         break;
     }
-    /* 文件写仍是 -EROFS（openat 就不让可写打开）；这条路只认管道写端。
-     * U-21 的 O_RDWR fd 也不走这里：文件内容的写只有「映射 + 写回」一条
-     * 路，这里如实回 -ENOSYS，而不是给一个看似成功的空写。 */
+    /* T106：普通文件写。只读 fd（O_RDONLY 打开）回 -EBADF（Linux 同义）；
+     * O_APPEND 以现场 size 为起点，其余按 OFD 游标写；写成功推进游标并
+     * 更新 size 快照。 */
     if(s_fd[idx].kind == LX_FD_FILE)
     {
-        return -LX_ENOSYS;
+        lx_ofd_t *ofd = lx_ofd_f(&s_fd[idx]);
+        uint32    pos;
+        int32     wrc;
+
+        if((ofd->fl & (uint16)LX_O_ACCMODE) == (uint16)LX_O_RDONLY)
+        {
+            return -LX_EBADF;
+        }
+        if(want == 0u)
+        {
+            return 0;
+        }
+        if(ua == 0u)
+        {
+            return -LX_EFAULT;
+        }
+        if((ofd->fl & (uint16)LX_O_APPEND) != 0u)
+        {
+            uint32 asz = 0u;
+            uint32 amd = 0u;
+
+            if(arkrtos_vfs_app_stat(s_fd[idx].path, &asz, &amd) == 0)
+            {
+                pos = asz;
+            }
+            else
+            {
+                pos = ofd->off;
+            }
+        }
+        else
+        {
+            pos = ofd->off;
+        }
+        wrc = lx_file_write_at(idx, ua, want, pos);
+        if(wrc > 0)
+        {
+            uint32 end = pos + (uint32)wrc;
+
+            ofd->off = end;
+            if(end > s_fd[idx].size)
+            {
+                s_fd[idx].size = end;
+            }
+            LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_MODIFY);
+            LX_FAN_NOTE_SELF(s_fd[idx].path, LX_IN_MODIFY);
+        }
+        return wrc;
     }
     if(s_fd[idx].kind == LX_FD_CONSOLE)
     {
@@ -19947,8 +20267,8 @@ static int32 lx_ftruncate(void *p_ctx)
     return lx_ftruncate_core(&s_fd[idx], (lx_u64)len);
 }
 
-/* access(2) / faccessat(48)。本层所有程序都是 uid 0，且文件系统对写一律
- * -EROFS，所以三条判据是：W_OK 恒拒（说「可写」就是撒谎）、X_OK 看任一
+/* access(2) / faccessat(48)。本层所有程序都是 uid 0，三条判据：
+ * W_OK 问挂载点是否可写（RO 挂载回 -EROFS，与 Linux 同义）、X_OK 看任一
  * 执行位（Linux 的 root 语义）、R_OK 只看存在。 */
 static int32 lx_access_core(const char *path, uint32 amode)
 {
@@ -19965,7 +20285,12 @@ static int32 lx_access_core(const char *path, uint32 amode)
     }
     if((amode & (uint32)LX_W_OK) != 0u)
     {
-        return -LX_EACCES;
+        int32 wrc = arkrtos_vfs_app_writable(path);
+
+        if(wrc != 0)
+        {
+            return lx_vfs_to_errno(wrc);
+        }
     }
     if((amode & (uint32)LX_X_OK) != 0u)
     {
@@ -22052,7 +22377,31 @@ static int32 lx_pwrite64(void *p_ctx)
     }
     if(s_fd[idx].kind == LX_FD_FILE)
     {
-        return -LX_EROFS;
+        lx_ofd_t *ofd = lx_ofd_f(&s_fd[idx]);
+        uint32    pos = ARKRTOS_SVC_ARG(p_ctx, 3u);
+        int32     wrc;
+
+        if((ofd->fl & (uint16)LX_O_ACCMODE) == (uint16)LX_O_RDONLY)
+        {
+            return -LX_EBADF;
+        }
+        if(want == 0u)
+        {
+            return 0;
+        }
+        wrc = lx_file_write_at(idx, ua, want, pos);
+        if(wrc > 0)
+        {
+            uint32 end = pos + (uint32)wrc;
+
+            if(end > s_fd[idx].size)
+            {
+                s_fd[idx].size = end;
+            }
+            LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_MODIFY);
+            LX_FAN_NOTE_SELF(s_fd[idx].path, LX_IN_MODIFY);
+        }
+        return wrc;
     }
     if(s_fd[idx].kind == LX_FD_DIR)
     {
@@ -22209,7 +22558,64 @@ static int32 lx_pwritev(void *p_ctx)
     }
     if(s_fd[idx].kind == LX_FD_FILE)
     {
-        return -LX_EROFS;
+        lx_ofd_t *ofd = lx_ofd_f(&s_fd[idx]);
+        uint32 pos = ARKRTOS_SVC_ARG(p_ctx, 3u);
+        int32  total = 0;
+        int32  i;
+
+        if((ofd->fl & (uint16)LX_O_ACCMODE) == (uint16)LX_O_RDONLY)
+        {
+            return -LX_EBADF;
+        }
+        for(i = 0; i < cnt; i++)
+        {
+            unsigned long base = 0ul;
+            unsigned long len  = 0ul;
+            int32 wrc;
+
+            if(lx_iov_get(uvec, (uint32)i, &base, &len) != 0)
+            {
+                return (total > 0) ? total : -LX_EFAULT;
+            }
+            if(len > 0x7FFFFFFFul)
+            {
+                return (total > 0) ? total : -LX_EINVAL;
+            }
+            if(len == 0ul)
+            {
+                continue;
+            }
+            if(pos > (0xFFFFFFFFu - (uint32)len))
+            {
+                return (total > 0) ? total : -LX_EINVAL;
+            }
+            wrc = lx_file_write_at(idx, base, (uint32)len, pos);
+            if(wrc > 0)
+            {
+                uint32 end = pos + (uint32)wrc;
+
+                total += wrc;
+                pos   += (uint32)wrc;
+                if(end > s_fd[idx].size)
+                {
+                    s_fd[idx].size = end;
+                }
+            }
+            if(wrc < 0)
+            {
+                return (total > 0) ? total : wrc;
+            }
+            if((unsigned long)wrc < len)
+            {
+                break;
+            }
+        }
+        if(total > 0)
+        {
+            LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_MODIFY);
+            LX_FAN_NOTE_SELF(s_fd[idx].path, LX_IN_MODIFY);
+        }
+        return total;
     }
     if(s_fd[idx].kind == LX_FD_DIR)
     {
@@ -22218,7 +22624,8 @@ static int32 lx_pwritev(void *p_ctx)
     return -LX_ESPIPE;
 }
 
-/* preadv2(286) / pwritev2(287)：RWF_* 旗标一条都不认，如实 -EOPNOTSUPP
+/* preadv2(286) / pwritev2(287)
+：RWF_* 旗标一条都不认，如实 -EOPNOTSUPP
  * （Linux 在不支持这些旗标的文件系统上也回这个），然后退回 v1 那条路。 */
 static int32 lx_preadv2(void *p_ctx)
 {
@@ -23471,7 +23878,54 @@ static int32 lx_fallocate_core(int32 idx, uint32 mode, long off, long len)
     {
         return -LX_EINVAL;
     }
-    return -LX_EROFS;
+    /* T106：普通文件（非 memfd）。ZERO_RANGE/COLLAPSE_RANGE/INSERT_RANGE
+     * 如实 -EOPNOTSUPP；KEEP_SIZE 回 0（不做真实块预留）；mode 0 按需把
+     * 文件长度补到 off+len（走 truncate 路径）。非文件对象保持原判。 */
+    if(idx < 0)
+    {
+        return -LX_EBADF;
+    }
+    if(s_fd[idx].kind != LX_FD_FILE)
+    {
+        return -LX_EROFS;
+    }
+    if((mode & (uint32)(0x08u | 0x10u | 0x20u)) != 0u)
+    {
+        return -LX_EOPNOTSUPP;
+    }
+    if((mode & 0x01u) != 0u)
+    {
+        return 0;
+    }
+    {
+        uint32 sz = 0u;
+        uint32 md = 0u;
+        unsigned long long end = (unsigned long long)(unsigned long)off +
+                                 (unsigned long long)(unsigned long)len;
+
+        if(end > 0xFFFFFFFFull)
+        {
+            return -LX_EINVAL;
+        }
+        if(arkrtos_vfs_app_stat(s_fd[idx].path, &sz, &md) < 0)
+        {
+            return -LX_ENOENT;
+        }
+        if(end > (unsigned long long)sz)
+        {
+            int32 trc = arkrtos_vfs_app_truncate_path(s_fd[idx].path,
+                                                      (uint32)end);
+
+            if(trc != 0)
+            {
+                return lx_vfs_to_errno(trc);
+            }
+            s_fd[idx].size = (uint32)end;
+            LX_INO_NOTE_SELF(s_fd[idx].path, LX_IN_MODIFY);
+            LX_FAN_NOTE_SELF(s_fd[idx].path, LX_IN_MODIFY);
+        }
+    }
+    return 0;
 }
 
 static int32 lx_fallocate(void *p_ctx)
@@ -42794,6 +43248,10 @@ static int32 lx_execve_core(void *p_ctx, uint32 path_arg, uint32 argv_arg,
 
     /* 新镜像的 brk/mmap 从窗口内那块堆的起点重新开始；旧游标属于旧镜像。 */
     s_heap_cur = 0ul;
+#if (ARKRTOS_USE_DYNLOAD != 1)
+    s_img_end = 0ul;
+    s_img_end_done = 0u;
+#endif
 
     /* Linux 语义：execve 之后带 FD_CLOEXEC 的 fd 全部消失。放在换帧之后，
      * 因为这是整条路径上唯一不可能失败的收尾 —— 装载已经成功、旧镜像回不去
@@ -55756,7 +56214,6 @@ int32 arkrtos_linux_abi_try(void *p_svc_ctx)
 {
     uint32 num = arkrtos_port_linux_syscall_num(p_svc_ctx);
     int32  rc  = 0;
-
     if(num == 0xFFFFFFFFu)
     {
         /* T99：Ark 自有 SVC 入口也过 seccomp 闸门。num 已说明「不是 Linux
@@ -55836,7 +56293,7 @@ int32 arkrtos_linux_abi_try(void *p_svc_ctx)
 
     if(lx_dispatch(p_svc_ctx, num, &rc) != 0)
     {
-        return 1;       /* exit 族 / default：返回码已写、调用已结束 */
+        return 1;
     }
 
     lx_finish(p_svc_ctx, num, rc);
@@ -56609,6 +57066,10 @@ void arkrtos_linux_abi_reset(void)
 #endif
 
     s_heap_cur = 0u;
+#if (ARKRTOS_USE_DYNLOAD != 1)
+    s_img_end = 0ul;
+    s_img_end_done = 0u;
+#endif
 
     /* umask 是进程属性：换程序就回到初始值（0，且本层不施用于任何地方）。 */
     s_umask = 0u;
