@@ -179,7 +179,13 @@ extern void arkrtos_board_puthex(uint32 val);
 #define LA_FR_GPR_WORDS     (32u)
 
 #if (ARKRTOS_USE_FPU == 1)
-#if (ARKRTOS_USE_LSX == 1)
+#if (ARKRTOS_USE_LASX == 1)
+/* 在 LSX 档（1040 字节）之后再加 1024 字节 LASX 槽区（32 x 32 字节，
+ * 起点按 32 字节对齐取 1040 或 1056，见 arkrtos_context.S 的宏）。
+ * 帧长 2080 = 260 * 8，仍是 16 的倍数（sp 的对齐不变）。 */
+#define LA_FR_WORDS         (260u)  /* 2080 字节 = 260 * 8 */
+#define LA_FR_SIZE          (2080u)
+#elif (ARKRTOS_USE_LSX == 1)
 /* 528 字节（32 GPR + ERA/PRMD + 32 FPR + FCSR）+ 512 字节向量区
  * （528 + 16*i -> $vr{i}）。C 侧只用到 SIZE，向量区不进字索引。 */
 #define LA_FR_WORDS         (130u)  /* 1040 字节 = 130 * 8 */

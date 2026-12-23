@@ -120,7 +120,7 @@ extern int32 arkrtos_arktcp_demo_register(void);
 
 /* 任务栈：LoongArch 没有硬件压栈，只有软件帧，512 字（4 KB）很宽裕。
  * 栈必须是静态的（QEMU 上也没有堆分配器可用）。 */
-#define TASK_STACK_WORDS     512u
+#define TASK_STACK_WORDS     1024u
 /* 实测深度 984 B（在线水位 low=top-984，另有 QEMU monitor 直读逐字节核对，
  * 见 docs/QEMU模拟器移植与验证.md §5.13.4 复核）：这块栈在启动之后仍要承接
  * 空闲上下文的陷阱帧与调用深度。1 KB（256 字）实测只剩 28 B 余量、128 字实测
@@ -249,8 +249,8 @@ static void task_b(void)
 #define FCSR_RZ      (1u)
 #define FCSR_RP      (2u)
 
-static uint32 s_fcsr_stack_a[512];
-static uint32 s_fcsr_stack_b[512];
+static uint32 s_fcsr_stack_a[1024];
+static uint32 s_fcsr_stack_b[1024];
 static volatile uint32 s_fcsr_a_bad;
 static volatile uint32 s_fcsr_b_bad;
 static volatile uint32 s_fcsr_a_rounds;
@@ -378,8 +378,8 @@ static void task_fcsr_b(void)
 #define LSX_ROUNDS      (50u)
 #define LSX_WORDS       (128u)          /* 32 个寄存器 x 4 个 32 位字 */
 
-static uint32 s_lsx_stack_a[512];
-static uint32 s_lsx_stack_b[512];
+static uint32 s_lsx_stack_a[1024];
+static uint32 s_lsx_stack_b[1024];
 static volatile uint32 s_lsx_a_bad;
 static volatile uint32 s_lsx_b_bad;
 static volatile uint32 s_lsx_a_rounds;
@@ -573,6 +573,212 @@ static void task_lsx_b(void)
     }
 }
 #endif /* ARKRTOS_USE_LSX */
+
+/* ============================================================
+ * LASX 上下文自检：$xr0..$xr31（每个 256 位）是不是按任务保存（T107）
+ * @details 打开 ARKRTOS_USE_LASX 后帧长从 1040 涨到 2080（槽区 1040..2079，
+ *          起点按 32 字节对齐取 1040 或 1056），EUEN.ASXE 同时置位。本自检
+ *          与 LSX 同形：两个任务各拿一份 1024 字节图案（32 x 32 字节），
+ *          每轮 xvld 全量装进 $xr0..$xr31 -> 睡 1 ms（一定被切走）-> xvst
+ *          全量存回 -> 与自己的图案逐字比对。若 ASXE 没开，第一条 xvld 就
+ *          落 Ecode=13 INE（显式故障，不是静默算错）；若槽没保存/没恢复，
+ *          对方任务装进去的图案盖在自己身上，存回来就与自己的图案不符。
+ *          判据三条：两边 bad 都为 0；两边 rounds 都跑满；前置对照
+ *          （装完立刻存、不经切换）bad=0 排掉「xvld/xvst 本身写错」。
+ * ============================================================ */
+#if (ARKRTOS_USE_LASX == 1)
+#define LASX_ROUNDS     (50u)
+#define LASX_WORDS      (256u)          /* 32 个寄存器 x 8 个 32 位字 */
+
+static uint32 s_lasx_stack_a[1024];
+static uint32 s_lasx_stack_b[1024];
+static volatile uint32 s_lasx_a_bad;
+static volatile uint32 s_lasx_b_bad;
+static volatile uint32 s_lasx_a_rounds;
+static volatile uint32 s_lasx_b_rounds;
+static volatile uint32 s_lasx_a_done;
+
+/* 32 字节对齐是 xvld/xvst 的硬要求（不对齐落 ALE，不是静默偏移）。 */
+static uint32 s_lasx_pat_a[LASX_WORDS] __attribute__((aligned(32)));
+static uint32 s_lasx_pat_b[LASX_WORDS] __attribute__((aligned(32)));
+static uint32 s_lasx_out_a[LASX_WORDS] __attribute__((aligned(32)));
+static uint32 s_lasx_out_b[LASX_WORDS] __attribute__((aligned(32)));
+
+static void lasx_load_all(const void *base)
+{
+    __asm__ volatile(
+    "xvld $xr0, %0, 0\n"
+    "xvld $xr1, %0, 32\n"
+    "xvld $xr2, %0, 64\n"
+    "xvld $xr3, %0, 96\n"
+    "xvld $xr4, %0, 128\n"
+    "xvld $xr5, %0, 160\n"
+    "xvld $xr6, %0, 192\n"
+    "xvld $xr7, %0, 224\n"
+    "xvld $xr8, %0, 256\n"
+    "xvld $xr9, %0, 288\n"
+    "xvld $xr10, %0, 320\n"
+    "xvld $xr11, %0, 352\n"
+    "xvld $xr12, %0, 384\n"
+    "xvld $xr13, %0, 416\n"
+    "xvld $xr14, %0, 448\n"
+    "xvld $xr15, %0, 480\n"
+    "xvld $xr16, %0, 512\n"
+    "xvld $xr17, %0, 544\n"
+    "xvld $xr18, %0, 576\n"
+    "xvld $xr19, %0, 608\n"
+    "xvld $xr20, %0, 640\n"
+    "xvld $xr21, %0, 672\n"
+    "xvld $xr22, %0, 704\n"
+    "xvld $xr23, %0, 736\n"
+    "xvld $xr24, %0, 768\n"
+    "xvld $xr25, %0, 800\n"
+    "xvld $xr26, %0, 832\n"
+    "xvld $xr27, %0, 864\n"
+    "xvld $xr28, %0, 896\n"
+    "xvld $xr29, %0, 928\n"
+    "xvld $xr30, %0, 960\n"
+    "xvld $xr31, %0, 992\n"
+        : : "r"(base) : "memory");
+}
+
+static void lasx_store_all(void *base)
+{
+    __asm__ volatile(
+    "xvst $xr0, %0, 0\n"
+    "xvst $xr1, %0, 32\n"
+    "xvst $xr2, %0, 64\n"
+    "xvst $xr3, %0, 96\n"
+    "xvst $xr4, %0, 128\n"
+    "xvst $xr5, %0, 160\n"
+    "xvst $xr6, %0, 192\n"
+    "xvst $xr7, %0, 224\n"
+    "xvst $xr8, %0, 256\n"
+    "xvst $xr9, %0, 288\n"
+    "xvst $xr10, %0, 320\n"
+    "xvst $xr11, %0, 352\n"
+    "xvst $xr12, %0, 384\n"
+    "xvst $xr13, %0, 416\n"
+    "xvst $xr14, %0, 448\n"
+    "xvst $xr15, %0, 480\n"
+    "xvst $xr16, %0, 512\n"
+    "xvst $xr17, %0, 544\n"
+    "xvst $xr18, %0, 576\n"
+    "xvst $xr19, %0, 608\n"
+    "xvst $xr20, %0, 640\n"
+    "xvst $xr21, %0, 672\n"
+    "xvst $xr22, %0, 704\n"
+    "xvst $xr23, %0, 736\n"
+    "xvst $xr24, %0, 768\n"
+    "xvst $xr25, %0, 800\n"
+    "xvst $xr26, %0, 832\n"
+    "xvst $xr27, %0, 864\n"
+    "xvst $xr28, %0, 896\n"
+    "xvst $xr29, %0, 928\n"
+    "xvst $xr30, %0, 960\n"
+    "xvst $xr31, %0, 992\n"
+        : : "r"(base) : "memory");
+}
+
+static void lasx_fill_pattern(uint32 *p, uint32 seed)
+{
+    uint32 i;
+
+    for(i = 0u; i < LASX_WORDS; i++)
+    {
+        p[i] = seed ^ (i * 0x01010101u);
+    }
+}
+
+static void lasx_self_loop(const uint32 *pat, uint32 *out,
+                           volatile uint32 *p_bad, volatile uint32 *p_rounds)
+{
+    uint32 i;
+    uint32 k;
+    uint32 diff;
+
+    for(k = 0u; k < LASX_WORDS; k++)
+    {
+        out[k] = 0u;
+    }
+    lasx_load_all(pat);
+    lasx_store_all(out);
+    diff = 0u;
+    for(k = 0u; k < LASX_WORDS; k++)
+    {
+        if(out[k] != pat[k])
+        {
+            diff++;
+        }
+    }
+
+    ARKRTOS_CONSOLE_PRINTF("[lasx] pre bad=%lu out0=%lu pat0=%lu out32=%lu pat32=%lu\n", (unsigned long)(diff), (unsigned long)((uint32)out[0]), (unsigned long)((uint32)pat[0]), (unsigned long)((uint32)out[32]), (unsigned long)((uint32)pat[32]));
+
+    for(i = 0u; i < LASX_ROUNDS; i++)
+    {
+        for(k = 0u; k < LASX_WORDS; k++)
+        {
+            out[k] = 0u;
+        }
+        lasx_load_all(pat);
+        arkrtos_task_wait_internal(1u);        /* 1 ms，一定被切走 */
+        lasx_store_all(out);
+        diff = 0u;
+        for(k = 0u; k < LASX_WORDS; k++)
+        {
+            if(out[k] != pat[k])
+            {
+                diff++;
+            }
+        }
+        if(diff != 0u)
+        {
+            (*p_bad)++;
+        }
+        (*p_rounds)++;
+    }
+}
+
+static void task_lasx_a(void)
+{
+    lasx_self_loop(s_lasx_pat_a, s_lasx_out_a, &s_lasx_a_bad, &s_lasx_a_rounds);
+    s_lasx_a_done = 1u;
+    for(;;)
+    {
+        arkrtos_task_wait_internal(1000u);
+    }
+}
+
+static void task_lasx_b(void)
+{
+    uint32 guard;
+
+    lasx_self_loop(s_lasx_pat_b, s_lasx_out_b, &s_lasx_b_bad, &s_lasx_b_rounds);
+    for(guard = 0u; (s_lasx_a_done == 0u) && (guard < 500u); guard++)
+    {
+        arkrtos_task_wait_internal(1u);
+    }
+
+    int32 held = DEMO_LINE_LOCK();
+
+    ARKRTOS_CONSOLE_PRINTF("[lasx] A bad=%lu rounds=%lu | B bad=%lu rounds=%lu", (unsigned long)(s_lasx_a_bad), (unsigned long)(s_lasx_a_rounds), (unsigned long)(s_lasx_b_bad), (unsigned long)(s_lasx_b_rounds));
+    if((s_lasx_a_bad == 0u) && (s_lasx_b_bad == 0u) &&
+       (s_lasx_a_rounds == LASX_ROUNDS) && (s_lasx_b_rounds == LASX_ROUNDS))
+    {
+        ARKRTOS_CONSOLE_PRINTF(" -> PASS (xr0..xr31 per task across switches)\n");
+    }
+    else
+    {
+        ARKRTOS_CONSOLE_PRINTF(" -> FAIL (256-bit vector regs leaked between tasks)\n");
+    }
+    DEMO_LINE_UNLOCK(held);
+
+    for(;;)
+    {
+        arkrtos_task_wait_internal(1000u);
+    }
+}
+#endif /* ARKRTOS_USE_LASX */
 
 /* ============================================================
  * 任务 D：存储栈自检（块设备 → littlefs → VFS → procfs）
@@ -1143,7 +1349,7 @@ static LA_APP_CODE void la_app_task(void)
  * 守卫打开时应该看到一行 [STK] task N: ... 且该任务被摘除（task 里 INVALID）；
  * 守卫关闭时这整段不参与编译，行为与之前逐字节相同。
  * 写的是它自己的栈底字，不会碰到别人的栈。 */
-#define STKGUARD_STACK_WORDS   512u   /* 与 A/B 同档：LA64 一帧 256 B + 调用链 */
+#define STKGUARD_STACK_WORDS   1024u   /* 与 A/B 同档：LA64 一帧 256 B + 调用链 */
 static uint32 s_stack_guard_demo[STKGUARD_STACK_WORDS];
 
 static void task_stack_guard_demo(void)
@@ -2590,6 +2796,17 @@ int main(void)
                                 sizeof(s_lsx_stack_a), 17u, 0u);
     (void)arkrtos_task_register(task_lsx_b, s_lsx_stack_b,
                                 sizeof(s_lsx_stack_b), 17u, 0u);
+    #endif
+
+    #if (ARKRTOS_USE_LASX == 1)
+    /* LASX 上下文自检（$xr0..$xr31）：两份不同图案交替装填，切换后各归各。
+     * 图案必须先填好，再注册任务。优先级 17。 */
+    lasx_fill_pattern(s_lasx_pat_a, 0xC3C30000u);
+    lasx_fill_pattern(s_lasx_pat_b, 0x3C3C0000u);
+    (void)arkrtos_task_register(task_lasx_a, s_lasx_stack_a,
+                                sizeof(s_lasx_stack_a), 17u, 0u);
+    (void)arkrtos_task_register(task_lasx_b, s_lasx_stack_b,
+                                sizeof(s_lasx_stack_b), 17u, 0u);
     #endif
 
 #if (ARKRTOS_USE_STACK_GUARD == 1)

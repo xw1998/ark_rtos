@@ -38,13 +38,23 @@ _start:
 #endif
 
 #if (ARKRTOS_USE_LSX == 1)
-    /* EUEN.SXE（bit1）= 1：向量指令开关。必须在任何用户代码之前打开，
-     * 同时**只开 SXE、不开 ASXE（bit2）** —— 帧里只保存 128 位的 $vr，
-     * 打开 LASX 却不保存 $xr 会变成跨任务静默算错；不开这一位，
-     * 用到 LASX 的代码落 Ecode=13 INE，是显式故障。
+    /* EUEN.SXE（bit1）= 1：向量指令开关。必须在任何用户代码之前打开。
+     * ASXE（bit2）由 ARKRTOS_USE_LASX 单独控制（见下面一段）：关档下
+     * 不置这一位，用到 LASX 的代码落 Ecode=13 INE，是显式故障而不是
+     * 跨任务静默算错。
      * 依赖 ARKRTOS_USE_FPU（FPE 同一条 CSR，上面那段已先行设置）。 */
     csrrd   $t0, 0x2
     ori     $t1, $zero, 0x2
+    or      $t0, $t0, $t1
+    csrwr   $t0, 0x2
+#endif
+
+#if (ARKRTOS_USE_LASX == 1)
+    /* EUEN.ASXE（bit2）= 1：256 位向量指令开关。帧里已经按任务保存/恢复
+     * $xr0..$xr31（见 arkrtos_context.S 的 LA_FP_SAVE/LA_FP_RESTORE），
+     * 打开这一位才是安全的；依赖 ARKRTOS_USE_LSX（SXE 同一条 CSR）。 */
+    csrrd   $t0, 0x2
+    ori     $t1, $zero, 0x4
     or      $t0, $t0, $t1
     csrwr   $t0, 0x2
 #endif

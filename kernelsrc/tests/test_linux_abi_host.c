@@ -2588,11 +2588,12 @@ static void t_entry(t_ctx *c)
         ck_u(arkrtos_linux_abi_fail(0u, (uint32 *)0, (int32 *)0, (uint32 *)0),
              1u, "允许三个出参全空");
 
-        /* 不认识的号也进环（记 0xFFFFFFFF：号本身就是不认识的）。 */
+        /* 不认识的号也进环，记的是**真实号**（T107 订正：旧代码在这里写死
+         * 0xFFFFFFFF 占位，把 lxstat 里「哪一号没实现」的唯一线索抹掉了）。 */
         (void)call(c, 300u, 0UL, 0UL, 0UL, 0UL);
         ck_u(arkrtos_linux_abi_fail_count(), 2u, "未知号也进环");
         (void)arkrtos_linux_abi_fail(1u, &nr, &ret, arg);
-        ck_u(nr, 0xFFFFFFFFu, "未知号在环里记成 0xFFFFFFFF");
+        ck_u(nr, 300u, "未知号在环里记成真实号 300（不再写 0xFFFFFFFF 占位）");
         ck(ret == -T_ENOSYS, "未知号的返回值是 -ENOSYS");
 
         /* 绕圈：再打 10 次坏 fd，环里永远只有最近 8 条，最老的是第 3 条。 */
@@ -83153,6 +83154,43 @@ static void t_t106(t_ctx *c)
     g_stub_mount_ro = 0u;
 }
 
+/* T107：set_robust_list / get_robust_list 与 futex 档无关。musl 的进程启动
+ * 代码无条件调用 set_robust_list；futex 关档时这个号以前落进 default 回
+ * -ENOSYS（正是 T106 busybox lxstat enosys=1 的真实来源，不是「程序探测」）。 */
+static void t_t107(t_ctx *c)
+{
+    fresh(c);
+    arkrtos_current_task_id = 7;
+
+    (void)call(c, T_NR_SET_ROBUST_LIST, u_ptr(0x300u), 8UL, 0UL, 0UL);
+    ck_ret(c, -22, "T107: set_robust_list 长度不足回 -EINVAL");
+    (void)call(c, T_NR_SET_ROBUST_LIST, u_ptr(0x302u), 12UL, 0UL, 0UL);
+    ck_ret(c, -22, "T107: set_robust_list 未对齐回 -EINVAL");
+    (void)call(c, T_NR_SET_ROBUST_LIST, 0UL, 12UL, 0UL, 0UL);
+    ck_ret(c, -22, "T107: set_robust_list 空指针回 -EINVAL");
+    (void)call(c, T_NR_SET_ROBUST_LIST, u_ptr(0x300u), 12UL, 0UL, 0UL);
+    ck_ret(c, 0, "T107: set_robust_list 正常登记回 0（不再 -ENOSYS）");
+
+    u_put32(0x380u, 0u);
+    u_put32(0x384u, 0u);
+    (void)call(c, T_NR_GET_ROBUST_LIST, 7UL, u_ptr(0x380u), u_ptr(0x384u), 0UL);
+    ck_ret(c, 0, "T107: get_robust_list 查自己回 0");
+    ck_u(u_get32(0x380u), (unsigned long)u_ptr(0x300u),
+         "T107: get_robust_list 回读链头");
+    ck_u(u_get32(0x384u), 12UL, "T107: get_robust_list 回读长度");
+    (void)call(c, T_NR_GET_ROBUST_LIST, 9UL, u_ptr(0x380u), u_ptr(0x384u), 0UL);
+    ck_ret(c, -3, "T107: get_robust_list 别的 pid 回 -ESRCH");
+
+    /* 退出清槽：任务号复用后新任务读不到旧任务的链头。 */
+    arkrtos_linux_abi_on_task_exit(7);
+    u_put32(0x380u, 0xdeadbeefu);
+    u_put32(0x384u, 0xdeadbeefu);
+    (void)call(c, T_NR_GET_ROBUST_LIST, 7UL, u_ptr(0x380u), u_ptr(0x384u), 0UL);
+    ck_ret(c, 0, "T107: 退出后 get_robust_list 仍回 0");
+    ck_u(u_get32(0x380u), 0UL, "T107: 退出后链头清零（任务号复用不串）");
+    ck_u(u_get32(0x384u), 0UL, "T107: 退出后长度清零");
+}
+
 /* T86-END */
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
@@ -83332,6 +83370,7 @@ int main(void)
     t_t102(&c);
     t_t103(&c);
     t_t106(&c);
+    t_t107(&c);
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     t87_sock_node(&c);
 #endif

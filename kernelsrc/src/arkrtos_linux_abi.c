@@ -1018,13 +1018,15 @@ static uint32 lx_nr_norm(uint32 nr)
 #define LX_FUTEX_TID_MASK           (0x3FFFFFFFu)
 #define LX_FUTEX_WAITERS            (0x80000000u)
 #define LX_FUTEX_OWNER_DIED         (0x40000000u)
-/* robust list 的条数上限：与 Linux 的 ROBUST_LIST_LIMIT 同口径。链表被用户
- * 写坏（自环）时退出路径照样要能走完，不能在里面转不出来。 */
+#endif
+
+/* T107：robust list 的两个常量与 futex 档无关（set/get_robust_list 无条件
+ * 编译，见下方定义处）。条数上限与 Linux 的 ROBUST_LIST_LIMIT 同口径：
+ * 链表被用户写坏（自环）时退出路径照样要能走完，不能在里面转不出来。 */
 #define LX_ROBUST_LIST_LIMIT        (2048)
 /* struct robust_list_head 是三个机器字（list / futex_offset /
  * list_op_pending）。长度按 sizeof(void *) 算，32 位与 64 位端口各自正确。 */
 #define LX_ROBUST_HEAD_MIN          ((uint32)(sizeof(void *) * 3u))
-#endif
 
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
 /* pselect6 落点的最大描述符号数：0=stdin / 1=stdout / 2=stderr，
@@ -2277,11 +2279,16 @@ static void lx_fw_release(int32 slot)
         s_fw[slot].deadline = 0u;
     }
 }
+#endif
+
 /* robust list：每个任务自己那一份（链头 + 调用方报的长度）。任务号会被
- * 复用，退出时必须清掉，否则新任务会拿别人的链去改别人的字。 */
+ * 复用，退出时必须清掉，否则新任务会拿别人的链去改别人的字。
+ * T107：数组与 set/get_robust_list 都不在 futex 档里 —— 登记这个动作本身
+ * 与 futex 无关（Linux 上它永远成功，musl 的进程启动代码无条件调用一次），
+ * 只是 futex 关档时退出路径没有 robust 清理（没有 FUTEX_OWNER_DIED 可表达），
+ * 如实列为边界。 */
 static unsigned long s_robust_head[ARKRTOS_TASK_MAX_NUM];
 static uint32  s_robust_len[ARKRTOS_TASK_MAX_NUM];
-#endif
 
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
 /* 每个任务最多一次 pselect6 阻塞：登记截止时刻（内核毫秒；0 也合法，所以用
@@ -30092,6 +30099,13 @@ static void lx_robust_exit(int32 task_id)
     }
 }
 
+#endif /* ARKRTOS_USE_LINUX_FUTEX == 1 */
+
+/* T107：set_robust_list(99) / get_robust_list(100) 从 futex 档里拿出来，
+ * 无条件编译。T106 的 busybox 读数里 lxstat enosys=1 的真实号就是 99：
+ * musl 启动时无条件 set_robust_list，futex 关档时这个号落进 default 回
+ * -ENOSYS，被旧占位符误读成「busybox 自带探测」。 */
+
 /* set_robust_list(99)：登记链头。长度装不下结构、指针没对齐、指针为空一律
  * -EINVAL（Linux 同）—— 不猜调用方想干什么。 */
 static int32 lx_robust_set(unsigned long head, uint32 len)
@@ -30153,7 +30167,6 @@ static int32 lx_robust_get(void *p_ctx)
     }
     return 0;
 }
-#endif /* ARKRTOS_USE_LINUX_FUTEX == 1 */
 
 #if (ARKRTOS_USE_LINUX_THREAD == 1)
 /* 线程退出：把 CLONE_CHILD_CLEARTID 给的字清零，再唤醒一个等待者。
@@ -55579,17 +55592,15 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
          * 是副作用）。开关关掉时同样如此。 */
         rc = (int32)arkrtos_current_task_id;
         break;
-#if (ARKRTOS_USE_LINUX_FUTEX == 1)
+    /* T107：登记链头与 futex 档无关（Linux 同，永远成功）。futex 关档时
+     * 退出路径不做 robust 清理，但登记本身仍成立、get 仍回读得到。 */
     case LX_SYS_SET_ROBUST_LIST:
-        /* 退出时按这条链把还挂着的字标成「持有者已死」。没有 futex 档时这条
-         * 链没有语义（连 FUTEX_OWNER_DIED 都无法表达），如实 -ENOSYS。 */
         rc = lx_robust_set(ARKRTOS_SVC_ARG(p_svc_ctx, 0u),
                            (uint32)ARKRTOS_SVC_ARG(p_svc_ctx, 1u));
         break;
     case LX_SYS_GET_ROBUST_LIST:
         rc = lx_robust_get(p_svc_ctx);
         break;
-#endif
 #if (ARKRTOS_USE_LINUX_THREAD == 1)
     case LX_SYS_EXIT_GROUP:
         /* exit_group(94)：整组一起走。分派器在两个号之间分得清，因为号就是
@@ -56038,8 +56049,11 @@ static int32 lx_dispatch(void *p_svc_ctx, uint32 num, int32 *p_rc)
         {
             s_stat[LX_STAT_ENOSYS]++;
             #if (ARKRTOS_LINUX_ABI_SYSSTAT == 1)
-            /* 不认识的号：记 0xFFFFFFFF（这里没有「规范化之后的号」可记）。 */
-            lx_note_fail(0xFFFFFFFFu, -LX_ENOSYS, p_svc_ctx);
+            /* 记**规范化之后的真实号**：这里 `num` 就是走到 default 的那个号，
+             * 记成 0xFFFFFFFF 占位会把「到底是哪一号没实现」这条唯一的诊断
+             * 线索抹掉（T105/T106 的 lxstat 里 `nr 4294967295 ret -38` 就是
+             * 这么来的，被误读成程序在探测未实现号）。 */
+            lx_note_fail(num, -LX_ENOSYS, p_svc_ctx);
             #endif
             lx_ret(p_svc_ctx, -LX_ENOSYS);
             return 1;
@@ -56485,6 +56499,13 @@ void arkrtos_linux_abi_on_task_exit(int32 task_id)
     lx_robust_exit(task_id);
     lx_futex_forget(task_id);
 #endif
+    /* T107：登记槽与 futex 档无关，任务号会被复用，退出必须清（futex 档
+     * 下 lx_robust_exit 已清过，这里是关档与兜底）。 */
+    if((task_id > 0) && (task_id <= (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        s_robust_head[(uint32)task_id - 1u] = 0ul;
+        s_robust_len[(uint32)task_id - 1u]  = 0u;
+    }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     lx_sel_forget(task_id);
 #endif
@@ -56642,6 +56663,13 @@ void arkrtos_linux_abi_on_task_exit(int32 task_id)
     lx_robust_exit(task_id);
     lx_futex_forget(task_id);
 #endif
+    /* T107：登记槽与 futex 档无关，任务号会被复用，退出必须清（futex 档
+     * 下 lx_robust_exit 已清过，这里是关档与兜底）。 */
+    if((task_id > 0) && (task_id <= (int32)ARKRTOS_TASK_MAX_NUM))
+    {
+        s_robust_head[(uint32)task_id - 1u] = 0ul;
+        s_robust_len[(uint32)task_id - 1u]  = 0u;
+    }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     lx_sel_forget(task_id);
 #endif
@@ -56777,14 +56805,18 @@ void arkrtos_linux_abi_reset(void)
         s_futex_timed[i]    = 0u;
         s_futex_pi[i]       = 0u;
         s_futex_pi_owner[i] = 0;
-        s_robust_head[i]    = 0ul;
-        s_robust_len[i]     = 0u;
     }
     for(i = 0u; i < (uint32)LX_FW_SLOTS; i++)
     {
         lx_fw_release((int32)i);
     }
 #endif
+    /* T107：robust 登记槽与 futex 档无关，换镜像一并归零。 */
+    for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
+    {
+        s_robust_head[i] = 0ul;
+        s_robust_len[i]  = 0u;
+    }
 #if (ARKRTOS_USE_LINUX_SELECT == 1)
     for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
     {

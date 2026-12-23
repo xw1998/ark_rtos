@@ -256,8 +256,9 @@ config ARKRTOS_USE_FPU
 	  确认，并用 .word 往返 assembler/objdump 验证一致。
 
 	  FCSR 已按任务保存（帧偏移 512）。LSX 向量寄存器由 ARKRTOS_USE_LSX
-	  单独控制（本板默认开，帧 528 -> 1040）；LASX（$xr）仍故意不置
-	  EUEN.ASXE、不保存，用到会落 Ecode=13 INE，是显式故障而不是静默算错。
+	  单独控制（本板默认开，帧 528 -> 1040）；LASX（$xr）由
+	  ARKRTOS_USE_LASX 单独控制（本板默认开，帧 1040 -> 2080，置
+	  EUEN.ASXE）。
 
 config ARKRTOS_USE_LSX
 	bool "LSX vector register context (LoongArch)"
@@ -265,14 +266,29 @@ config ARKRTOS_USE_LSX
 	help
 	  LoongArch 128 位 LSX 向量寄存器（$vr0..$vr31）按任务保存：需要在
 	  ARKRTOS_USE_FPU=1 之上，把 trap 帧从 528 字节扩到 1040 字节（$vr 存于
-	  528 + 16*i，i=0..31），并在 start.S 里置 EUEN.SXE=1。LASX（$xr）仍故意
-	  不置 ASXE（bit2）也不保存：用到 LASX 的代码落 Ecode=13 INE 显式故障，
-	  而不是跨任务静默算错。
+	  528 + 16*i，i=0..31），并在 start.S 里置 EUEN.SXE=1。LASX（$xr）由
+	  ARKRTOS_USE_LASX 单独控制（默认关时仍不置 ASXE、不保存：用到 LASX 的
+	  代码落 Ecode=13 INE 显式故障，而不是跨任务静默算错）。
 
 	  qemu_loongarch64 板默认开：发行版基线二进制（如 Debian loong64
 	  busybox-static）直接使用 vld/vst 等 LSX 指令，不开 SXE 会在第一条
 	  向量指令处落故障。生成头用 #ifndef 守卫，需要关档时可加
 	  EXTRA_CFLAGS="-DARKRTOS_USE_LSX=0" 压回；其它板/裸配置的默认仍是 0。
+
+config ARKRTOS_USE_LASX
+	bool "LASX (256-bit) vector register context (LoongArch)"
+	depends on ARKRTOS_USE_LSX
+	default n
+	help
+	  LoongArch 256 位 LASX 向量寄存器（$xr0..$xr31）按任务保存：需要在
+	  ARKRTOS_USE_LSX=1 之上，把 trap 帧从 1040 字节扩到 2080 字节，槽区
+	  落在 1040..2079（xvst/xvld 要求 32 字节对齐，起点按帧基址的 16 字节
+	  相位取 1040 或 1056），并在 start.S 与次核入口置 EUEN.ASXE=1（bit2）。
+
+	  关档（默认）时帧长仍 1040、EUEN.ASXE 仍为 0：真实 LASX 指令落
+	  Ecode=13 INE 这个显式故障，不会静默算错。qemu_loongarch64 板默认开，
+	  生成头用 #ifndef 守卫，需要关档时可加 EXTRA_CFLAGS="-DARKRTOS_USE_LASX=0"
+	  压回。
 
 config ARKRTOS_USE_MPU
 	bool "ARM MPU"

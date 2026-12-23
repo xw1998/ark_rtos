@@ -146,10 +146,13 @@
  * 字节、按任务保存 $f0..$f31（eentry / 就地切换 / resume_task 三处统一
  * 存取）。FCSR 已按任务保存（帧偏移 512）；LSX 向量寄存器由
  * ARKRTOS_USE_LSX 单独控制（本板默认开，帧 528 -> 1040，$vr 存于
- * 528 + 16*i）；LASX（$xr）仍故意不置 ASXE、不保存，见 Kconfig 的 help。
+ * 528 + 16*i）；LASX（$xr）由 ARKRTOS_USE_LASX 单独控制（本板默认开，
+ * 帧 1040 -> 2080，槽区 1040..2079 按 32 字节对齐取 1040/1056 起，
+ * 启动置 EUEN.ASXE），见 Kconfig 的 help。
  *
- * LSX 写成 guard（#ifndef）而不是 override：命令行 -DARKRTOS_USE_LSX=0
- * 仍能无告警地压回 0，可裁剪性不丢；其它板/裸配置的默认仍是 0。
+ * LSX/LASX 都写成 guard（#ifndef）而不是 override：命令行
+ * -DARKRTOS_USE_LSX=0 / -DARKRTOS_USE_LASX=0 仍能无告警地压回 0，
+ * 可裁剪性不丢；其它板/裸配置的默认仍是 0。
  *
  * 特权分离打开：port 里建立静态 TLB 映射并打开 CRMD.PG，内核页 PLV0、
  * App 页 PLV3。MPU 仍然关掉 —— LoongArch 没有 MPU。
@@ -163,6 +166,9 @@
 #define ARKRTOS_USE_FPU              1
 #ifndef ARKRTOS_USE_LSX
 #define ARKRTOS_USE_LSX              1
+#endif
+#ifndef ARKRTOS_USE_LASX
+#define ARKRTOS_USE_LASX             1
 #endif
 #undef  ARKRTOS_USE_MPU
 #define ARKRTOS_USE_MPU              0
@@ -367,7 +373,7 @@
 #define ARKRTOS_DEMO_HWSAFE          0
 #endif
 #undef  ARKRTOS_TIMER_TASK_STACK_WORDS
-#define ARKRTOS_TIMER_TASK_STACK_WORDS (512)
+#define ARKRTOS_TIMER_TASK_STACK_WORDS (1024)
 #ifndef ARKRTOS_USE_SMP
 #define ARKRTOS_USE_SMP              0
 #endif

@@ -41,7 +41,10 @@
 *
 *          **帧长不是常量**：上面 256 字节是 GPR/ERA/PRMD 部分，一项不动；
 *          打开 ARKRTOS_USE_FPU 后在其上追加 32 个 FPR（256 + 8*i -> $f{i}），
-*          总长 528。所有「开帧 / 撤帧」的相对计算都走 LA_FRAME_BYTES，
+*          总长 528；再开 ARKRTOS_USE_LSX 追加 32 个 LSX（528 + 16*i -> $vr{i}），
+*          总长 1040；再开 ARKRTOS_USE_LASX 追加 32 个 LASX（槽区 1040..2079，
+*          起点按 32 字节对齐取 1040 或 1056，32 条 xvst/xvld），总长 2080。
+*          所有「开帧 / 撤帧」的相对计算都走 LA_FRAME_BYTES，
 *          恢复路径靠 ld.d $sp,$s0,16 取栈指针，不依赖帧长常量。
 *
 *          **s0 在帧内被当作帧指针**：它是 callee-saved，跨 C 调用不会被改掉，
@@ -66,7 +69,9 @@
  * @note 基址用宏参数而不是固定寄存器：eentry 用 $s0，SMP 与 resume 用 $sp。
  * ============================================================ */
 #if (ARKRTOS_USE_FPU == 1)
-#if (ARKRTOS_USE_LSX == 1)
+#if (ARKRTOS_USE_LASX == 1)
+#define LA_FRAME_BYTES          2080
+#elif (ARKRTOS_USE_LSX == 1)
 #define LA_FRAME_BYTES          1040
 #else
 #define LA_FRAME_BYTES          528
@@ -140,6 +145,51 @@
     vst     $vr29, \base, 992
     vst     $vr30, \base, 1008
     vst     $vr31, \base, 1024
+#endif
+#if (ARKRTOS_USE_LASX == 1)
+    /* LASX：$xr{i} 占 32 字节，xvst/xvld 要求 32 字节对齐。帧基址只保证
+     * 16 字节（eentry 的 sp、stack_init 的 top 都按 16 对齐），而帧长 2080
+     * 是 32 的倍数，所以基址要么 32 对齐（槽区起点 base+1056），要么偏 16
+     * （起点 base+1040）。这里借 $t0 把「base+1056 向下取整到 32」算出来：
+     * 两种情形分别得到 1056 / 1040，32 条 xvst 都落在这 1024 字节内、
+     * 不越出帧尾（最大 1056 + 992 + 32 = 2080 = 帧长）。
+     * $t0 在四个调用点（eentry / 次核入口 / 立即切换 / 恢复）原值都已存进
+     * 88 槽，之后由帧重新装回，借用不伤活值。 */
+    addi.d  $t0, \base, 1056
+    srli.d  $t0, $t0, 5
+    slli.d  $t0, $t0, 5
+    xvst    $xr0, $t0, 0
+    xvst    $xr1, $t0, 32
+    xvst    $xr2, $t0, 64
+    xvst    $xr3, $t0, 96
+    xvst    $xr4, $t0, 128
+    xvst    $xr5, $t0, 160
+    xvst    $xr6, $t0, 192
+    xvst    $xr7, $t0, 224
+    xvst    $xr8, $t0, 256
+    xvst    $xr9, $t0, 288
+    xvst    $xr10, $t0, 320
+    xvst    $xr11, $t0, 352
+    xvst    $xr12, $t0, 384
+    xvst    $xr13, $t0, 416
+    xvst    $xr14, $t0, 448
+    xvst    $xr15, $t0, 480
+    xvst    $xr16, $t0, 512
+    xvst    $xr17, $t0, 544
+    xvst    $xr18, $t0, 576
+    xvst    $xr19, $t0, 608
+    xvst    $xr20, $t0, 640
+    xvst    $xr21, $t0, 672
+    xvst    $xr22, $t0, 704
+    xvst    $xr23, $t0, 736
+    xvst    $xr24, $t0, 768
+    xvst    $xr25, $t0, 800
+    xvst    $xr26, $t0, 832
+    xvst    $xr27, $t0, 864
+    xvst    $xr28, $t0, 896
+    xvst    $xr29, $t0, 928
+    xvst    $xr30, $t0, 960
+    xvst    $xr31, $t0, 992
 #endif
     /* FCSR 也是线程上下文：舍入模式（RM，bit[9:8]）决定同一条 FP 指令
      * 算出的结果，异常使能位决定 FP 异常是否陷进来。槽位一直预留在
@@ -225,6 +275,45 @@
     vld     $vr30, \base, 1008
     vld     $vr31, \base, 1024
 #endif
+#if (ARKRTOS_USE_LASX == 1)
+    /* 与保存同一套对齐算式：恢复的 32 条必须与保存的 32 条落在同一组槽位
+     * （基址的 16 字节相位一致，所以算出来的起点也一样）。 */
+    addi.d  $t0, \base, 1056
+    srli.d  $t0, $t0, 5
+    slli.d  $t0, $t0, 5
+    xvld    $xr0, $t0, 0
+    xvld    $xr1, $t0, 32
+    xvld    $xr2, $t0, 64
+    xvld    $xr3, $t0, 96
+    xvld    $xr4, $t0, 128
+    xvld    $xr5, $t0, 160
+    xvld    $xr6, $t0, 192
+    xvld    $xr7, $t0, 224
+    xvld    $xr8, $t0, 256
+    xvld    $xr9, $t0, 288
+    xvld    $xr10, $t0, 320
+    xvld    $xr11, $t0, 352
+    xvld    $xr12, $t0, 384
+    xvld    $xr13, $t0, 416
+    xvld    $xr14, $t0, 448
+    xvld    $xr15, $t0, 480
+    xvld    $xr16, $t0, 512
+    xvld    $xr17, $t0, 544
+    xvld    $xr18, $t0, 576
+    xvld    $xr19, $t0, 608
+    xvld    $xr20, $t0, 640
+    xvld    $xr21, $t0, 672
+    xvld    $xr22, $t0, 704
+    xvld    $xr23, $t0, 736
+    xvld    $xr24, $t0, 768
+    xvld    $xr25, $t0, 800
+    xvld    $xr26, $t0, 832
+    xvld    $xr27, $t0, 864
+    xvld    $xr28, $t0, 896
+    xvld    $xr29, $t0, 928
+    xvld    $xr30, $t0, 960
+    xvld    $xr31, $t0, 992
+#endif
     /* FCSR 最后恢复：先让 32 个 FPR（与 32 个向量寄存器）落位，再切
      * 舍入/异常使能，免得「异常使能已打开、FPR 还没装完」这种中间态。 */
     ld.d    $t0, \base, 512
@@ -239,6 +328,36 @@
 .macro LA_FP_RESTORE base
 .endm
 #endif
+
+/* T107：LASX 帧长 2080 超过 addi.d 的 12 位有符号立即数范围（-2048..2047），
+ * 开帧/撤帧/由帧算原 sp 都拆成两步（2047 + 余数；立即数上限 2047，写 2048 会溢出）；只用目标寄存器，不借
+ * 任何临时寄存器，入口处活寄存器原样保留。LSX 及以下档走原来的单条指令。 */
+.macro LA_FRAME_OPEN
+.if (LA_FRAME_BYTES > 2047)
+    addi.d  $sp, $sp, -2047
+    addi.d  $sp, $sp, -(LA_FRAME_BYTES - 2047)
+.else
+    addi.d  $sp, $sp, -LA_FRAME_BYTES
+.endif
+.endm
+
+.macro LA_FRAME_CLOSE
+.if (LA_FRAME_BYTES > 2047)
+    addi.d  $sp, $sp, 2047
+    addi.d  $sp, $sp, (LA_FRAME_BYTES - 2047)
+.else
+    addi.d  $sp, $sp, LA_FRAME_BYTES
+.endif
+.endm
+
+.macro LA_FRAME_OFF dst, src
+.if (LA_FRAME_BYTES > 2047)
+    addi.d  \dst, \src, 2047
+    addi.d  \dst, \dst, (LA_FRAME_BYTES - 2047)
+.else
+    addi.d  \dst, \src, LA_FRAME_BYTES
+.endif
+.endm
 
 /* ============================================================
  * 唯一异常入口
@@ -256,14 +375,14 @@ eentry:
      * 线程可能正拿 t0 当循环指针）。所以先按最终帧大小开 256 字节、把 t0
      * 存进它自己的槽（88），再借 t0 读 CSR.TID；确认是核 0 就把帧撤掉、
      * 原样落回下面的单核路径（指令与关档逐条相同）。 */
-    addi.d  $sp, $sp, -LA_FRAME_BYTES
+    LA_FRAME_OPEN
     st.d    $t0, $sp, 88
     csrrd   $t0, 0x40
     bnez    $t0, la_smp_trap_entry
     ld.d    $t0, $sp, 88
-    addi.d  $sp, $sp, LA_FRAME_BYTES
+    LA_FRAME_CLOSE
 #endif
-    addi.d  $sp, $sp, -LA_FRAME_BYTES
+    LA_FRAME_OPEN
     st.d    $ra, $sp, 0
     st.d    $tp, $sp, 8
     /* t0 必须**先于**它被借用作临时寄存器存进帧：下面要用 t0 算「异常
@@ -272,7 +391,7 @@ eentry:
      * 活值放在 t0 里的循环（例如 blk 驱动整卷填 0xFF）会拿着错指针继续
      * 写，一路写到任务栈上。实测就是这样把栈整片写成 0xFF 后停机的。 */
     st.d    $t0, $sp, 88            /* 原始 t0，先存 */
-    addi.d  $t0, $sp, LA_FRAME_BYTES
+    LA_FRAME_OFF $t0, $sp
     st.d    $t0, $sp, 16            /* 帧里的 sp 槽 = 异常发生时的原始 sp */
     st.d    $s0, $sp, 168           /* s0 即将被借用作帧指针，先存原值 */
     move    $s0, $sp                /* s0 = 帧指针 */
@@ -404,7 +523,7 @@ la_smp_trap_entry:
     st.d    $ra, $sp, 0
     st.d    $tp, $sp, 8
     st.d    $t1, $sp, 96
-    addi.d  $t1, $sp, LA_FRAME_BYTES
+    LA_FRAME_OFF $t1, $sp
     st.d    $t1, $sp, 16           /* 帧里的 sp 槽 = 被打断时的原始 sp */
     st.d    $a0, $sp, 24
     st.d    $a1, $sp, 32
@@ -469,7 +588,7 @@ la_smp_trap_entry:
     bnez    $t6, 1f                 /* frame < 基址：普通栈 */
     sltu    $t6, $s1, $t5
     beqz    $t6, 1f                 /* frame >= 栈顶：普通栈 */
-    addi.d  $sp, $s1, LA_FRAME_BYTES /* 嵌套：接着被打断的栈往下用 */
+    LA_FRAME_OFF $sp, $s1 /* 嵌套：接着被打断的栈往下用 */
     b       2f
 1:
     move    $sp, $t5                /* 非嵌套：切到本核 trap 栈顶 */
@@ -602,9 +721,17 @@ arkrtos_smp_secondary_entry:
     csrwr   $t1, 0x2
 #endif
 #if (ARKRTOS_USE_LSX == 1)
-    /* EUEN.SXE（bit 1）= 1：与 start.S 同一理由（只开 SXE、不开 ASXE）。 */
+    /* EUEN.SXE（bit 1）= 1：与 start.S 同一理由。 */
     csrrd   $t1, 0x2
     ori     $t2, $zero, 0x2
+    or      $t1, $t1, $t2
+    csrwr   $t1, 0x2
+#endif
+#if (ARKRTOS_USE_LASX == 1)
+    /* EUEN.ASXE（bit 2）= 1：与 start.S 同一理由，次核自己的 CSR 状态不会
+     * 从主核继承过来。帧里已经保存/恢复 $xr0..$xr31，打开才是安全的。 */
+    csrrd   $t1, 0x2
+    ori     $t2, $zero, 0x4
     or      $t1, $t1, $t2
     csrwr   $t1, 0x2
 #endif
@@ -647,11 +774,11 @@ arkrtos_smp_secondary_entry:
     .globl  arkrtos_port_switch_task_inline
     .align  2
 arkrtos_port_switch_task_inline:
-    addi.d  $sp, $sp, -LA_FRAME_BYTES
+    LA_FRAME_OPEN
     st.d    $ra, $sp, 0
     st.d    $tp, $sp, 8
     st.d    $t0, $sp, 88            /* 原始 t0，理由同 eentry */
-    addi.d  $t0, $sp, LA_FRAME_BYTES
+    LA_FRAME_OFF $t0, $sp
     st.d    $t0, $sp, 16
     st.d    $s0, $sp, 168
     move    $s0, $sp

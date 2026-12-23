@@ -74,8 +74,9 @@
  *        528 -> 1040），并在启动时置 EUEN.SXE = 1。默认 0：帧长、
  *        镜像与行为与打开前逐字节相同。
  *        只在 LoongArch 上有意义（其它架构没有任何指令读这个宏）。
- *        LASX（$xr0..$xr31）**故意不打开 ASXE**：打开而不保存会变成
- *        跨任务静默算错，不如让它落 Ecode=13 INE 这个显式故障。
+ *        LASX（$xr0..$xr31）由 ARKRTOS_USE_LASX 单独控制，默认 0：
+ *        关档下不置 EUEN.ASXE，用到 LASX 的代码落 Ecode=13 INE 这个显式
+ *        故障（不是跨任务静默算错）。
  *        依赖 ARKRTOS_USE_FPU=1（向量区挂在 FPR 区之后）。
  * ============================================================ */
 #ifndef ARKRTOS_USE_LSX
@@ -86,6 +87,24 @@
 /* 向量区挂在 FPR 区之后，且 EUEN 是同一张 CSR：没有 FPU 就没有地方放
  * 512 字节向量区，静默降级会变成「开了 SXE 却不保存」的跨任务算错。 */
 #error "ARKRTOS_USE_LSX=1 需要 ARKRTOS_USE_FPU=1（向量区挂在 FPR 区之后）"
+#endif
+
+/* ============================================================
+ * LoongArch LASX 向量寄存器上下文（256 位）
+ * @brief 打开后 trap 帧在 LSX 区之后再追加 32 个 256 位向量寄存器
+ *        （$xr0..$xr31，槽区落在 1040..2079，起点按 32 字节对齐取 1040
+ *        或 1056，共 1024 字节；帧长 1040 -> 2080），并在启动时置
+ *        EUEN.ASXE = 1（bit2）。默认 0：关档下帧长、镜像与行为与打开前
+ *        逐字节相同，且 ASXE 保持 0，真实 LASX 指令落 Ecode=13 INE。
+ *        依赖 ARKRTOS_USE_LSX=1（LASX 区挂在 LSX 区之后，帧布局同一条链；
+ *        没有 LSX 区就没有「LSX 档帧长 1040」这个基准）。
+ * ============================================================ */
+#ifndef ARKRTOS_USE_LASX
+#define ARKRTOS_USE_LASX            0
+#endif
+
+#if (ARKRTOS_USE_LASX == 1) && (ARKRTOS_USE_LSX == 0)
+#error "ARKRTOS_USE_LASX=1 需要 ARKRTOS_USE_LSX=1（LASX 区挂在 LSX 区之后）"
 #endif
 
 /* ============================================================
