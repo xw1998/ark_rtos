@@ -27,7 +27,7 @@
 *          写端全关读回 EOF。
 *          信号（signal）已做**同一任务自我投递**的最小一档：rt_sigaction /
 *          rt_sigprocmask / kill / tkill / tgkill / rt_sigreturn，处理函数在
-*          用户栈上拿一份**整份 trap 帧快照**（32 B 头 + 256/528/1040 B，
+*          用户栈上拿一份**整份 trap 帧快照**（32 B 头 + 256/528/1040/2080 B，
 *          帧长由端口报），返回地址指向程序自己给的 restorer；
 *          不做跨任务投递、不做实时信号、不做作业控制（SIGSTOP 一类按忽略
 *          处理并单独计数）、没有 SIGPIPE 的默认动作。
@@ -1386,7 +1386,7 @@ static uint32 lx_nr_norm(uint32 nr)
 /* 信号帧铺在用户栈上：4 个 8 字节字的头 + **整份 trap 帧**的快照，16 字节
  * 对齐。magic 是第一道校验：rt_sigreturn 只认自己铺的帧，栈被改坏就回
  * -EFAULT。头里第三个字是帧长，第四个是快照字节数——帧长随 port 变
- * （带 FPU 528、LSX 1040），所以不能在两头各写一个常量。
+ * （带 FPU 528、LSX 1040、LASX 2080），所以不能在两头各写一个常量。
  *
  * 为什么快照是整帧而不只是 era/sp/ra/tp：处理函数是普通 C 函数，会把
  * $t0 一类的临时寄存器改成自己的东西；只恢复四个寄存器的话，被打断的
@@ -1399,9 +1399,11 @@ static uint32 lx_nr_norm(uint32 nr)
  * ABI（帧长与字段语义才是）；写在这里，不留给编译器猜。 */
 #define LX_SIGFRAME_HDR_WORDS       (4u)
 #define LX_SIGFRAME_HDR_BYTES       ((uint32)LX_SIGFRAME_HDR_WORDS * 8u)
-/* 快照缓冲的上限（字）：LSX 档 130 字 = 1040 字节是当前最大的一档。
+/* 快照缓冲的上限（字）：LASX 档 260 字 = 2080 字节是当前最大的一档
+ * （LSX 130 字 = 1040 字节次之；T107 把 LASX 帧加进来后这里必须跟着涨，
+ * 否则所有信号投递都会因为超过上限而被拒，pending 位一直留着）。
  * 端口报出比它还大的帧时**不投递**并把 pending 位留着，绝不截断快照。 */
-#define LX_SIGFRAME_MAX_WORDS       (130u)
+#define LX_SIGFRAME_MAX_WORDS       (260u)
 
 /* U-31：帧里头的后面跟着两块真 ABI 结构——`siginfo_t`（128 字节）与
  * `ucontext_t`。handler 的第二个、第三个参数分别指向它们，
@@ -22568,7 +22570,6 @@ static int32 lx_pwritev(void *p_ctx)
         lx_ofd_t *ofd = lx_ofd_f(&s_fd[idx]);
         uint32 pos = ARKRTOS_SVC_ARG(p_ctx, 3u);
         int32  total = 0;
-        int32  i;
 
         if((ofd->fl & (uint16)LX_O_ACCMODE) == (uint16)LX_O_RDONLY)
         {

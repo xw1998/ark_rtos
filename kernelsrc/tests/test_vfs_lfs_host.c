@@ -95,6 +95,7 @@ static uint8 g_f_mkdir;
 static uint8 g_f_list;
 static uint8 g_f_trunc_nospc;
 static uint8 g_f_trunc_io;
+static uint8 g_f_write_at;
 
 static void fs_fail(int32 err, uint8 noent, uint8 nospc)
 {
@@ -170,6 +171,7 @@ static void fs_reset(void)
 
     g_f_stat_io = 0u;
     g_f_open_write = 0u;
+    g_f_write_at = 0u;
     g_f_open_write_noent = 0u;
     g_f_write_next = 0u;
     g_f_close_write = 0u;
@@ -503,6 +505,43 @@ int32 arkrtos_fs_truncate(const char *path, uint32 size)
     return 0;
 }
 
+/* T106：按偏移写（lfs_write_at 的后端）。真实现不截断、随机偏移、跨 EOF
+ * 补零；桩照同样的语义落到节点表上，好让用例读回来验内容。 */
+int32 arkrtos_fs_write_at(const char *path, const uint8 *buf, uint32 len,
+                          uint32 off)
+{
+    int    i;
+    uint32 end;
+
+    if (g_f_write_at != 0u)
+    {
+        fs_fail(-5, 0u, 0u);
+        return -1;
+    }
+    i = fs_find(path);
+    if (i < 0)
+    {
+        fs_fail(FS_ERR_NOENT, 1u, 0u);
+        return -1;
+    }
+    end = off + len;
+    if (end > FS_DATA_MAX)
+    {
+        fs_fail(FS_ERR_NOSPC, 0u, 1u);
+        return -1;
+    }
+    if (off > g_nodes[i].size)
+    {
+        memset(g_nodes[i].data + g_nodes[i].size, 0, off - g_nodes[i].size);
+    }
+    if (len > 0u)
+    {
+        memcpy(g_nodes[i].data + off, buf, len);
+    }
+    if (end > g_nodes[i].size) { g_nodes[i].size = end; }
+    return 0;
+}
+
 /* ------------------------------------------------------------
  * 用例
  * ------------------------------------------------------------ */
@@ -543,6 +582,7 @@ static void test_driver_table(void)
     CK(arkrtos_vfs_lfs_fsdrv.chmod == NULL);
     CK(arkrtos_vfs_lfs_fsdrv.chown == NULL);
     CK(arkrtos_vfs_lfs_fsdrv.truncate != NULL);
+    CK(arkrtos_vfs_lfs_fsdrv.write_at != NULL);
     CK(arkrtos_vfs_lfs_fsdrv.opendir != NULL);
     CK(arkrtos_vfs_lfs_fsdrv.closedir != NULL);
 }
@@ -1094,6 +1134,85 @@ static void test_truncate(void)
     }
 }
 
+/* T106：按偏移写（lfs_write_at）——不截断、随机偏移、跨 EOF 补零、单次提交 */
+static void test_write_at(void)
+{
+    ark_size_t got;
+    int i;
+
+    mnt_reset();
+    fs_reset();
+    (void)fs_seed_file("/t.txt", "0123456789");
+    CK(arkrtos_fs_mkdir("/td") == 0);
+
+    /* 参数面：空 mnt / 空 rel / 空 buf 非零长 / 负偏移 / 只读挂载 */
+    got = 99u;
+    CK_I(arkrtos_vfs_lfs_fsdrv.write_at(NULL, "t.txt", "x", 1u, 0, &got),
+         ARK_E_INVAL);
+    CK_I(got, 0u);
+    CK_I(arkrtos_vfs_lfs_fsdrv.write_at(&g_mnt, NULL, "x", 1u, 0, &got),
+         ARK_E_INVAL);
+    CK_I(arkrtos_vfs_lfs_fsdrv.write_at(&g_mnt, "t.txt", NULL, 1u, 0, &got),
+         ARK_E_INVAL);
+    CK_I(arkrtos_vfs_lfs_fsdrv.write_at(&g_mnt, "t.txt", "x", 1u, -1, &got),
+         ARK_E_INVAL);
+    g_mnt.flags = ARK_MNT_RO;
+    CK_I(arkrtos_vfs_lfs_fsdrv.write_at(&g_mnt, "t.txt", "x", 1u, 0, &got),
+         ARK_E_ROFS);
+    g_mnt.flags = 0u;
+
+    /* 根 / 目录 / 不存在 */
+    CK_I(arkrtos_vfs_lfs_fsdrv.write_at(&g_mnt, "", "x", 1u, 0, &got),
+         ARK_E_ISDIR);
+    CK_I(arkrtos_vfs_lfs_fsdrv.write_at(&g_mnt, "td", "x", 1u, 0, &got),
+         ARK_E_ISDIR);
+    CK_I(arkrtos_vfs_lfs_fsdrv.write_at(&g_mnt, "nope", "x", 1u, 0, &got),
+         ARK_E_NOENT);
+
+    /* 空写：合法，不动文件 */
+    CK_I(arkrtos_vfs_lfs_fsdrv.write_at(&g_mnt, "t.txt", NULL, 0u, 0, &got),
+         ARK_VFS_OK);
+    CK_I(got, 0u);
+
+    /* 偏移超出 32 位：拒绝而不是截断 */
+    CK_I(arkrtos_vfs_lfs_fsdrv.write_at(&g_mnt, "t.txt", "x", 1u,
+                                        (ark_off_t)0x100000000ll, &got),
+         ARK_E_INVAL);
+
+    /* 随机偏移写：不截断、中间不变、out_written 回长度 */
+    got = 99u;
+    CK_I(arkrtos_vfs_lfs_fsdrv.write_at(&g_mnt, "t.txt", "AB", 2u, 3, &got),
+         ARK_VFS_OK);
+    CK_I(got, 2u);
+    i = fs_find("/t.txt");
+    CK(i >= 0);
+    if (i >= 0)
+    {
+        CK_I(g_nodes[i].size, 10u);
+        CK(memcmp(g_nodes[i].data, "012AB56789", 10) == 0);
+    }
+
+    /* out_written 可以为 NULL；跨 EOF 写把文件补长、中间补零 */
+    CK_I(arkrtos_vfs_lfs_fsdrv.write_at(&g_mnt, "t.txt", "Z", 1u, 14, NULL),
+         ARK_VFS_OK);
+    i = fs_find("/t.txt");
+    CK(i >= 0);
+    if (i >= 0)
+    {
+        CK_I(g_nodes[i].size, 15u);
+        CK(g_nodes[i].data[14] == 'Z');
+        CK(g_nodes[i].data[10] == 0 && g_nodes[i].data[13] == 0);
+    }
+
+    /* 写失败：NOSPC / IO 原样翻出来 */
+    CK_I(arkrtos_vfs_lfs_fsdrv.write_at(&g_mnt, "t.txt", "xxxx", 4u, 510, &got),
+         ARK_E_NOSPC);
+    g_f_write_at = 1u;
+    CK_I(arkrtos_vfs_lfs_fsdrv.write_at(&g_mnt, "t.txt", "x", 1u, 0, &got),
+         ARK_E_IO);
+    g_f_write_at = 0u;
+}
+
 int main(void)
 {
     test_driver_table();
@@ -1107,6 +1226,7 @@ int main(void)
     test_unlink_mkdir_rename();
     test_opendir_readdir();
     test_truncate();
+    test_write_at();
 
     if (g_fails != 0)
     {

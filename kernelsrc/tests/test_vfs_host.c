@@ -519,6 +519,7 @@ static void test_not_ready(void)
     CK_I(arkrtos_vfs_app_unlink("/tmp/f"), ARK_E_INVAL);
     CK_I(arkrtos_vfs_app_rename("/a", "/b"), ARK_E_INVAL);
     CK_I(arkrtos_vfs_app_truncate_path("/tmp/f", 0u), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_app_writable("/tmp/f"), ARK_E_INVAL);
     {
         arkrtos_vfs_space_t sp;
         CK_I(arkrtos_vfs_app_statfs("/tmp/x", &sp), ARK_E_INVAL);
@@ -899,6 +900,67 @@ static void test_facade_io(void)
  * 4b. 空间几何：arkrtos_vfs_app_statfs 门面
  *     —— 覆盖后端 NULL / 非 NULL、各文件系统类型映射与失败通路。
  * ============================================================ */
+/* T106：按偏移写门面与挂载可写判定 */
+static void test_facade_write_at(void)
+{
+    uint8 buf[16];
+    uint32 len;
+    uint32 size;
+    int32 rc;
+
+    env_reset();
+    CK_I(arkrtos_vfs_write_file("/tmp/a.txt", (const uint8 *)"hello", 5u), 0);
+
+    /* 按偏移写：不截断、随机偏移、out_len 回写入字节数 */
+    len = 99u;
+    rc = arkrtos_vfs_write_at("/tmp/a.txt", (const uint8 *)"XY", 2u, 1u, &len);
+    CK_I(rc, 0);
+    CK_I(len, 2u);
+    memset(buf, 0, sizeof(buf));
+    len = 99u;
+    CK_I(arkrtos_vfs_read_file("/tmp/a.txt", buf, (uint32)sizeof(buf), &len), 0);
+    CK_I(len, 5u);
+    CK(memcmp(buf, "hXYlo", 5) == 0);
+
+    /* out_len 可以为 NULL；跨 EOF 写把文件补长、中间补零 */
+    CK_I(arkrtos_vfs_write_at("/tmp/a.txt", (const uint8 *)"Z", 1u, 7u, NULL), 0);
+    CK_I(arkrtos_vfs_size("/tmp/a.txt", &size), 0);
+    CK_I(size, 8u);
+    memset(buf, 0xFF, sizeof(buf));
+    len = 0u;
+    CK_I(arkrtos_vfs_read_file("/tmp/a.txt", buf, (uint32)sizeof(buf), &len), 0);
+    CK_I(len, 8u);
+    CK(memcmp(buf, "hXYlo", 5) == 0 && buf[5] == 0u && buf[6] == 0u &&
+       buf[7] == 'Z');
+
+    /* 参数：空路径 / 空缓冲非零长 / 空缓冲零长合法 / 不存在的文件 */
+    CK_I(arkrtos_vfs_write_at(NULL, buf, 1u, 0u, &len), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_write_at("/tmp/a.txt", NULL, 1u, 0u, &len), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_write_at("/tmp/a.txt", NULL, 0u, 0u, &len), 0);
+    CK_I(len, 0u);
+    CK_I(arkrtos_vfs_write_at("/nope", buf, 1u, 0u, &len), ARK_E_NOENT);
+
+    /* 挂载可写判定：可写挂载点 OK，只读挂载 EROFS，参数空/过长的路径各报各的。
+     * resolve 只看挂载点前缀、不查文件是否存在，所以 /nope 落在可写根挂载上。 */
+    CK_I(arkrtos_vfs_app_writable("/tmp/a.txt"), 0);
+    CK_I(arkrtos_vfs_app_writable(NULL), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_app_writable(""), ARK_E_INVAL);
+    CK_I(arkrtos_vfs_app_writable("/nope"), 0);
+    {
+        char longp[80];
+        uint32 i;
+        for (i = 0u; i < (uint32)sizeof(longp) - 1u; i++) { longp[i] = 'a'; }
+        longp[0] = '/';
+        longp[sizeof(longp) - 1u] = '\0';
+        CK_I(arkrtos_vfs_app_writable(longp), ARK_E_NAMETOOLONG);
+    }
+    CK_I(ark_vfs_mount("ro", "/ro", ark_ramfs_fs(), NULL, ARK_MNT_RO, NULL),
+         ARK_VFS_OK);
+    CK_I(arkrtos_vfs_app_writable("/ro"), ARK_E_ROFS);
+    CK_I(arkrtos_vfs_app_writable("/ro/a.txt"), ARK_E_ROFS);
+    CK_I(arkrtos_vfs_umount("/ro"), 0);
+}
+
 static void test_app_statfs(void)
 {
     arkrtos_vfs_space_t sp;
@@ -1447,6 +1509,7 @@ int main(void)
     test_mount_info();
     test_mount_volume();
     test_facade_io();
+    test_facade_write_at();
     test_app_statfs();
     test_app_open();
     test_app_seek();

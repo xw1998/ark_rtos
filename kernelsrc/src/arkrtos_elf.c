@@ -2773,9 +2773,10 @@ int32 arkrtos_elf_exec_space(const char *path, int32 argc, char *argv[],
 #if (ARKRTOS_USE_LINUX_FORK == 1)
 /* fork 用的内核静态栈：只为了让 arkrtos_task_register() 有地方写它的初始帧。
  * 真正的栈指针在下面被改成「父任务这次系统调用的 trap 帧 VA」，于是这块
- * 内存只活到本次调用结束，子任务永远不会执行到它上面。2 KB 足够放下本
- * 端口最大的一种帧（LSX 档 1040 字节）加对齐与栈底保护字。 */
-#define ELF_FORK_SCRATCH_WORDS   (512u)
+ * 内存只活到本次调用结束，子任务永远不会执行到它上面。4 KB 足够放下本
+ * 端口最大的一种帧（LASX 档 2080 字节，T107 起是最大一档）加 16 字节
+ * 对齐与栈底保护字。2 KB（512 字）在 LASX 帧下会从缓冲前面越界 32 字节。 */
+#define ELF_FORK_SCRATCH_WORDS   (1024u)
 static uint32 s_elf_fork_scratch[ELF_FORK_SCRATCH_WORDS];
 
 /**

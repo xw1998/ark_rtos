@@ -172,9 +172,17 @@ fail: last 7 of 7 negative returns (oldest first)
 - `lsx_gate` `off-build` FAIL：单独传 `-DARKRTOS_USE_LSX=0` 会命中 `LASX=1 && LSX=0` 的 `#error`（板级默认 LASX=1）→ 关 LSX 档必须同时传 `-DARKRTOS_USE_LASX=0`，docstring 与用例已写明。
 - `lsx_gate` `lasx-off-build` FAIL：关 LASX 档的 `[lsx]` 判据误调了要求 LASX 的 `judge_lsx` → 参数化 `judge_lsx(text, need_lasx=True)`，关 LASX 档传 `False`。
 
-### 4.4 未跑 / 边界
+### 4.4 全量门禁 / 覆盖率并集读数与边界（2026-12-23 用户确认后复跑）
 
-- 全量 `ci_gate` 与 13 档覆盖率并集**未跑**（按 §1.2 等用户明确确认）；未改 `tools/coverage_gate.py`、`tools/coverage_baseline.json`、未 `--update`（基线 97.60 不变）。
+- **13 档覆盖率并集（`arkrtos_linux_abi`）**：**24136/24594 = 98.1378%**，未覆盖 **458** 行（与 T104 终态 458 行持平）。T104 终态为 23918/24376 = 98.1211%、未覆盖 458；本批 T106/T107 新增生产代码 218 行，仅 `lx_image_end()` 的 5753 一行未覆盖（`if(best > win_end) return 0ul;`）：`win_end = 0x02400000` 8K 对齐，且上一段已保证 `best <= win_end`，`(best + 0x1FFF) & ~0x1FFF` 恒 ≤ `win_end`，该分支宿主不可构造；按 T104 §2.2 持续判据口径登记为「宿主不可构造」（已写进 `docs/欠账盘点.md` §8.1），不改生产分支造覆盖、不改门禁、不 `--update`（基线 97.60 不变）。
+- **`coverage_gate`**：经全量 `ci_gate` 的 `coverage-host` 项复跑 → `COVERAGE-GATE OK`（83 个模块均不低于基线；`linuxabi` 档 91.39% = 15212/16645）。
+- **全量 `ci_gate.py --jobs 8 --timeout 2400`（local profile）**：**136 passed / 7 failed / 0 skipped**。7 项 FAIL 分两类：
+  - `api-doc`：既有预期失败（用户未提交的 WIP 头文件致 `docs/api/Ark RTOS API参考.md` stale），与 T107 无关。
+  - `smp-sym` / `posix-rw` / `arkvm` / `crypto` / `net-virtio` / `icount-stack`：6 项 LA64 QEMU 门禁，失败面全部落在用户未提交的 SMP / 分页 WIP 改动范围（`arkrtos_port.c` 的 `s_pg_app_space` 每核缓存与 `la_switch_prepare` 判据、`arkrtos_task.c` 的每核调度锁、`arkrtos_log.c` 的每核控制台 pin），本批未改这些文件；`posix-rw` 单独复跑同样在 `0x02008018`/`0x0200801c` 落 `ecode=13 INE`（`smp_sym_gate.py` 与 `posix_rwlock_gate.py` 也是用户 WIP 文件）。本批 T107 相关门禁全部为绿：`warn-clean`（322 TU 零告警）、`linux-abi`（QEMU 15 checks + exit 7）、`linux-abi-host`（14486 checks 0 failed）、`linux-abi-cov`（100.00%）、`fork`（十档 QEMU 全过）、`elf`、`elf-host`、`encoding`、`mixed-eol`、`format`、`doc-index`、`coverage-host`；另 `tools/lsx_gate.py` 8 passed / 0 failed。
+- **本批收口修正（不改 §2 判据数值）**：
+  - 首轮全量 `ci_gate` 暴露 T107 遗留回归：`LX_SIGFRAME_MAX_WORDS` 仍是 130 字（LSX 档上限），LASX 帧 260 字超限导致所有信号投递被拒 → 改 260（注释同步）；`linux-abi` / `linux-abi-host` / `fork` 随之由红转绿。
+  - `ELF_FORK_SCRATCH_WORDS` 512 → 1024（`arkrtos_elf.c`，blob 法只提交该处 7 行，不带用户 WIP）；宿主测试 `fbytes` 上限用例 1041 → 2081；`lx_pwritev()` 内层重复声明 `int32 i;` 删除（-Wshadow 告警）。
+  - T106 覆盖率补测（只改宿主测试，不动生产 / 门禁 / 基线）：`test_linux_abi_host.c` 新增 `t_t106_cov`（A–G 七节：`lx_image_end` 拒绝与成功、`open` 的 `O_CREAT`/`O_TRUNC` 失败、`lx_file_write_at` 分块/溢出/预算/零进展/短写/指定调用失败、`O_APPEND` 的 stat 失败回退 OFD 游标、`pwritev` 各分支、`fallocate` 非槽位与 stat 失败），`arkrtos_vfs_write_at` 桩加三个默认 0 的旋钮（默认行为不变）；`test_vfs_host.c` / `test_vfs_lfs_host.c` 补 vfs 门面 `write_at`/`app_writable` 与 littlefs `write_at` 桩用例。补测后 `linuxabi` 档 90.98% → 91.39%，13 档并集 97.8613%（未覆盖 526）→ 98.1378%（未覆盖 458）。
 - 关 LASX 档（`-DARKRTOS_USE_LASX=0`）不生成 `xvst`/`xvld`、不置 ASXE，`[lasx]` 读数 0 条而 `[lsx]`/`[fcsr]` 仍 PASS，证明 `[lasx]` 读数来自开关。
 - 本批读数来自 QEMU，不是真机；帧 2080 的栈要求由板级开关与 example 栈调大兜住（§1.2 第 3 条）。
 - `ci_gate.check_encoding_eol()` 与 `check_doc_index()` 通过（见回填提交说明）。
