@@ -499,7 +499,7 @@ against its own pattern. After 50 rounds both sides report `bad == 0`.
 | Distribution binary (T105) | the unpacked Debian official `busybox-static_1.38.0-3+b2_loong64` (signed, 2,111,248 B) on the board-default-LSX image: `echo ark-lsx-ok` prints `ark-lsx-ok`, the no-arg usage prints `BusyBox v1.38.0 (Debian 1:1.38.0-3+b2) multi-call binary.`, `cat /mnt/ram/hello.txt` prints `ark la64 vfs ok`; all three end with `finished after 0 ms (space 1, exit code 0)`, zero `app fault` lines; `lxstat handled=20 enosys=1 efault=0 other=2 mprotect=1`; the LSX-off control on the same busybox still faults with `app fault ecode=16 era=0x120005958` |
 | Gate | `tools/lsx_gate.py`, seven items (`switch-default` / `board-enable` / `frame-size` / `euen` / `parser-selfcheck` / `default-build` / `off-build`); since T105 the default build must emit two `[lsx]` pre lines, the cross-switch PASS line and the `[fcsr]` PASS line, while `-DARKRTOS_USE_LSX=0` must emit zero `[lsx]` lines with `[fcsr]` PASS still present |
 
-**Boundaries**: since T105 the `qemu_loongarch64` board enables LSX by default (Kconfig `ARKRTOS_USE_LSX` + defconfig=y + genboard guard header) and `-DARKRTOS_USE_LSX=0` forces it off; the user-mode filesystem stays read-only (write applets are not promised) and `lxstat enosys=1` is busybox's own probe, not frozen to 0; LASX is still not saved (`ASXE = 0`; a real `xv` instruction raises
+**Boundaries**: since T105 the `qemu_loongarch64` board enables LSX by default (Kconfig `ARKRTOS_USE_LSX` + defconfig=y + genboard guard header) and `-DARKRTOS_USE_LSX=0` forces it off; the user-mode filesystem has been writable since T106 (write applets have busybox readings, see T106 section 4) and `lxstat enosys=1` is busybox's own probe, not frozen to 0; LASX is still not saved (`ASXE = 0`; a real `xv` instruction raises
 `Ecode=13 INE`, and `xvst` needs 32-byte alignment while the frame base only
 guarantees 16); every task stack grows by 512 bytes, judged by the caller's headroom;
 the readings come from QEMU, not silicon. Details in
@@ -730,6 +730,7 @@ check compiles to 2736 B of text instead of 2792 B. Kernel side 0 B,
    has produced `echo`/no-arg/`cat` stdout with exit code 0 and `lxstat efault=0` (§5.7).
    Static TLS placement (§5.4), FCSR (§5.5) and LSX vector registers (§5.7) all have
    readings now; only LASX (`$xr0..$xr31`) is still unsaved, raising `Ecode=13 INE`.
+   Since T106 the user-mode filesystem is writable: `ark_vfs_write_at` / `arkrtos_vfs_write_at` facades + a littlefs `write_at` callback, `open` write intents, `write`/`pwrite`/`SEEK_END`/`access(W_OK)`/`fallocate` are wired, and the same busybox ran `mkdir`/`echo >`/`cat`/append/`ls -l`/`cp`/`mv`/`rm`/`rmdir` all with exit code 0; still no real inodes (old fds follow the path snapshot after unlink/rename), `O_EXCL` is not atomic, no permission model (see [T106](Linux二进制100%兼容-T106-用户态文件系统写能力-选型与判据.md) section 4).
 3. The `[lxstat]` numbers are **synthetic** (currently the signal demo's 7), not a real profile.
 4. The probe does not parse `PT_NOTE` or `.gnu.attributes` (ABI flags), and the
    `RELRO=True` field is descriptive, not a blocker.

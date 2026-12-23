@@ -494,7 +494,7 @@ TASK:4009 task 4 exits (self kill)
 **边界**：LASX 仍不保存（`ASXE = 0`，用到落 `Ecode=13 INE` 显式故障；`xvst` 要
 32 字节对齐而帧基址只保证 16 字节）；每个任务栈 +512 字节由使用者按余量判断；
 T105 起 `qemu_loongarch64` 板级默认开（Kconfig `ARKRTOS_USE_LSX` + defconfig=y + genboard guard 头），
-`-DARKRTOS_USE_LSX=0` 可压回；用户态文件系统仍只读（写文件 applet 不承诺），
+`-DARKRTOS_USE_LSX=0` 可压回；用户态文件系统自 T106 起可写（写文件 applet 已有 busybox 读数，见 T106 文档 §4），
 `lxstat enosys=1` 是 busybox 自带探测、不冻结为 0；读数来自 QEMU，不是真机。细节见
 [QEMU模拟器移植与验证](QEMU模拟器移植与验证.md) §5.31。
 
@@ -718,6 +718,7 @@ py -3 tools/realbin_gate.py        # 7 项，全过打印 REALBIN-GATE OK
    T105 起 `qemu_loongarch64` 板级默认开 LSX，Debian 官方 `busybox-static` 1.38.0-3+b2
    （loong64）已实跑出 `echo`/无参用法/`cat` 输出与 exit code 0、`lxstat efault=0`（§5.7）；
    只剩 LASX（`$xr0..$xr31`）不保存，用到落 `Ecode=13 INE`。
+   T106 起用户态文件系统可写：`ark_vfs_write_at` / `arkrtos_vfs_write_at` 门面 + littlefs `write_at` 回调，`open` 写意图、`write`/`pwrite`/`SEEK_END`/`access(W_OK)`/`fallocate` 已接上，同一份 busybox 实跑 `mkdir`/`echo >`/`cat`/追加/`ls -l`/`cp`/`mv`/`rm`/`rmdir` 全 exit code 0；仍无真实 inode（unlink/rename 后旧 fd 按路径快照）、`O_EXCL` 非原子、无权限模型（见 [T106](Linux二进制100%兼容-T106-用户态文件系统写能力-选型与判据.md) §4）。
 3. `[lxstat]` 的读数是**合成触发**的少量号（当前是信号演示的 7 个），不是真实分布（见 §8）。
 4. 探针不解析 `PT_NOTE`、不读 `.gnu.attributes`（ABI 标记）、不判 `RELRO`
    到「能否强制」这一层——`RELRO=True` 只是描述，不构成 blocker。

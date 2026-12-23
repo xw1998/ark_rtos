@@ -6793,6 +6793,20 @@ timeout 20 "D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-loongarch64.exe" \
    由使用者按余量判断（QEMU 板的栈本来就宽裕）。
 4. 只有 LA64 port 消费这个宏；LA32 / RV32 / ARM 档不产生任何指令，镜像不变。
 
+### 5.37 Linux ABI 用户态文件系统写能力与堆基点修复（T106，2026-12-23）
+
+**缺口**：T105 时 Linux ABI 的用户态文件系统仍只读——`lx_open_core()` 对普通文件的任何写意图回 `-EROFS`、`lx_write_body()` 的 `LX_FD_FILE` 回 `-ENOSYS`、`pwrite64`/`pwritev` 回 `-EROFS`、`access(W_OK)` 恒 `-EACCES`、`fallocate` 回 `-EROFS`，busybox 的 `mkdir`/`cp`/`mv`/`rm` 等写 applet 都跑不起来。
+
+**实现**（`071aeef`，12 文件 +1221/-92）：
+
+- VFS：`ark_vfs_fsdrv_t` 新增可选 `write_at` 回调与 `ark_vfs_write_at()` 门面（RO 挂载 `ARK_E_ROFS`、目录 `ARK_E_ISDIR`、无回调退出锁后走 `open(ARK_O_RDWR)`/`lseek`/`write`/`close` 回退）；littlefs 桥新增 `lfs_write_at()` 注册到 `arkrtos_vfs_lfs_fsdrv.write_at`，走既有 `arkrtos_fs_write_at()`（`LFS_O_RDWR|LFS_O_CREAT`、不截断、随机偏移写、跨 EOF 补零、单次提交）；新增 `arkrtos_vfs_write_at()` 与 `arkrtos_vfs_app_writable()` 门面；devfs/ldrvfs/procfs/ramfs 初始化器补 `write_at = NULL`。
+- Linux ABI：`lx_open_core()` 接受 `O_WRONLY`/`O_RDWR`/`O_CREAT`/`O_TRUNC`/`O_APPEND`/`O_EXCL` 写意图（`O_CREAT` 缺失先 `app_writable` 再 `write_file(path, NULL, 0)` 建空文件，`O_TRUNC` 调 `app_truncate_path(path, 0)`，`O_EXCL` 已存在 `-EEXIST`，RO 挂载 `-EROFS`，目录仍 `-EISDIR`）；新增 `lx_file_write_at()`（按 `LX_IO_CHUNK` 分块 `copy_from_user` → `arkrtos_vfs_write_at`，短写返已写）；`lx_write_body` 的 `LX_FD_FILE` 分支（只读 fd `-EBADF`、`O_APPEND` 现场取 size、推进 OFD 偏移与 size）；`pwrite64`/`pwritev` 写 `LX_FD_FILE` 不改 OFD 偏移；`pwritev2` 非零 flags 仍 `-EOPNOTSUPP`；`SEEK_END` 现场 `app_stat` 取实时长度；`access(W_OK)` 判挂载可写；`fallocate(mode 0)` 超长时 `truncate_path(off+len)`、`KEEP_SIZE` 回 0、未知位/`PUNCH_HOLE` 无 `KEEP_SIZE` 回 `-EOPNOTSUPP`。
+- 一并修复的既有根因：`lx_heap_base()` 原固定返回窗口中点（`0x120200000`）。2.1 MB 的 Debian 官方 busybox LOAD2 段 `vaddr 0x120208f20 / memsz 0xfb38` 末尾到 `0x120218a58`，越过中点；堆从 `0x120200000` 向上长，`ls -l` 非空目录时 glibc malloc 的路径字符串（`0x120209020` 起）盖在 `.data.rel.ro` 的 printf 跳转表 `0x1202090e0` 上，`vfprintf` 从被踩表读出 `0x21` 跳飞（现场 `PC=0x21`、`BADV=0x21`、`CRMD=0x17`、`ESTAT=0`，寄存器吻合 `__vfprintf_internal` 的 `%lu` 分派点 `0x120089020`；跳转表被写成 stat 类数据 `0x81a4`/`0x000a0000`）。修法：新增 `lx_image_end()` 从窗口基址用 `arkrtos_copy_from_user` 读 ELF 头/程序头表取 `max(p_vaddr+p_memsz)` 并 8 KB 对齐（兼容 ELF32/64，读不到 ELF 魔数退回 0），`lx_heap_base()` 取 `max(中点, 镜像末尾)`（limit = `WIN_BASE+WINDOW_SIZE-128K`），`arkrtos_linux_abi_reset()` 与 execve 清缓存。T105 镜像同样复现（既有 bug，非 T106 引入）。
+
+**QEMU 读数**（同一签名 Debian 官方 `busybox-static` 2,111,248 B，sha256 `a66abe2d…62503d4`，执行路径 `/mnt/ram/busybox`；`WIN_VA=0x120000000 EXTRA_CFLAGS="-DARKRTOS_LINUX_ABI_SYSSTAT=1"`，板级默认 LSX）：`mkdir /mnt/ram/d1` → exit code 0；`ls -l /mnt/ram` → `total 3452` 15 项含 `d1`；`sh -c "echo ark-t106 > .../f.txt"` → 0；`cat f.txt` → `ark-t106`；`sh -c "echo more >> .../f.txt"` → 0；`cat f.txt` → `ark-t106` / `more`；`ls -l .../d1` → `f.txt` 大小 14；`cp f.txt g.txt` → 0 且 `cat g.txt` 与源一致；`mv g.txt h.txt` → 0 且 `ls` 有 `h.txt` 无 `g.txt`；`rm f.txt h.txt` → 0；`rmdir d1` → 0；全程 `app fault` 0 条。反假绿：`sh -c "echo x > /dev/null"` → `sh: line 0: can't create /dev/null: nonexistent directory`，exit code 1。`lxstat handled=27 enosys=1 efault=0 other=2 mprotect=1`。两档构建 0 Warning，`tools/lsx_gate.py` 复跑 7 passed / 0 failed。详见 [Linux二进制100%兼容-T106-用户态文件系统写能力-选型与判据](Linux二进制100%兼容-T106-用户态文件系统写能力-选型与判据.md) §4。
+
+**边界**：写是「按路径每块重新解析」，没有真实 inode（unlink/rename 后旧 fd 仍按路径快照）；`O_EXCL` 只在 ABI 层先 stat，非原子；ramfs 每文件 512 B / 8 文件 / 16 目录，`p_ensure_parents` 自动建父目录；无权限模型（uid/gid 恒 0）；`copy_file_range`/`splice`/`sendfile`/AIO 写仍 `-EROFS`/`-EOPNOTSUPP`；`fallocate` 不做真实块预留；`ls -l` 目录 size 655360 是既有 littlefs `lfs_stat` 现象；`lxstat enosys=1` 是 busybox 自带探测；读数来自 QEMU 不是真机。
+
 ### 5.32 ELF 演示任务的 4 KB 栈不够（2026-11-21）
 
 **现象**：dyn 演示档偶发卡在第二轮动态链接演示之前，串口上先出现一条
