@@ -48,7 +48,7 @@
 #define ARKRTOS_ARKVM_ARENA_BYTES       20480u   /* 每实例 arena 字节数 */
 #endif
 #ifndef ARKRTOS_ARKVM_STACK_BYTES
-#define ARKRTOS_ARKVM_STACK_BYTES       3072u    /* VM 宿主任务栈 */
+#define ARKRTOS_ARKVM_STACK_BYTES       6144u    /* VM 宿主任务栈 */
 #endif
 #ifndef ARKRTOS_ARKVM_IMAGE_MAX
 #define ARKRTOS_ARKVM_IMAGE_MAX         24576u   /* .arkvm 装载缓冲上限 */

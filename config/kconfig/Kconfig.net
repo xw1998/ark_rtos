@@ -46,7 +46,7 @@ config ARKRTOS_NET_MAX_SOCKETS
 
 config ARKRTOS_NET_TASK_STACK_WORDS
 	int "Network service task stack (words)"
-	default 1024
+	default 2048
 	range 128 4096
 	help
 	  The service task runs real lwIP functions (lwip_recvfrom / lwip_send /

@@ -71,7 +71,7 @@
 
 #define NET_DEMO_COUNT      3u          /* 发几次 echo request */
 #define NET_DEMO_PAYLOAD    32u         /* 每次的负载字节数（对齐用 4 的倍数） */
-#define NET_DEMO_STACK      512u        /* 2 KB 栈：只打日志与等回调 */
+#define NET_DEMO_STACK      1024u       /* 4 KB 栈：LASX 陷阱帧 2080 B，2 KB 不够 */
 #define NET_DEMO_PRIO       13u
 /* 周期 250 ms，每次发完等两个周期（500 ms）。QEMU 上往返在毫秒级，
  * 留 500 ms 是给 ARP（第一发之前要先解析 10.0.2.2 的 MAC）。 */

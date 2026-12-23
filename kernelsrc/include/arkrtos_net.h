@@ -38,7 +38,7 @@ extern "C" {
  * 再也不回（调用方看到的是「一直等不到数据」的超时，而不是一个错误码）。
  * 4 KB 是实测跑完 TCP/UDP 收发与 accept 都留有余量的档位。 */
 #ifndef ARKRTOS_NET_TASK_STACK_WORDS
-#define ARKRTOS_NET_TASK_STACK_WORDS (1024u)
+#define ARKRTOS_NET_TASK_STACK_WORDS (2048u)
 #endif
 
 /**

@@ -2421,7 +2421,7 @@ config ARKRTOS_ARKVM_ARENA_BYTES
 
 config ARKRTOS_ARKVM_STACK_BYTES
 	int "Host task stack for the interpreter (bytes)"
-	default 3072
+	default 6144
 	range 1024 16384
 	depends on ARKRTOS_USE_ARKVM
 	help
