@@ -120,5 +120,13 @@
 - **默认档构建告警**：同一干净 worktree 上 `make -f example/qemu_loongarch64/Makefile clean` 后默认档全量构建 rc=0，输出中 `warning` 计数 **0**。
 - 预演 worktree（HEAD + 同 7 文件改动）四项读数与上述一致（`ICOUNT-STACK-GATE OK` 同读数 used=4132，50%）。
 - `ci_gate.check_encoding_eol()`、`ci_gate.check_doc_index()` 通过（见回填提交）。
-- **未跑**：全量 `ci_gate` 与 13 档覆盖率并集（按 §1.2 第 6 条，须用户明确确认；本批不改生产 C 代码，只改栈预算常量与生成头）。
+- 全量 `ci_gate` 与 13 档覆盖率并集已按 §1.2 第 6 条在 2026-12-23 用户确认后复跑，读数见 §4.3。
 - 读数来自 QEMU（L2），不是真机；未改 §2 判据数值。
+
+### 4.3 全量门禁与 13 档覆盖率并集（2026-12-23 用户确认后复跑）
+
+- `ci_gate.py --jobs 8 --timeout 2400` → **141 passed / 2 failed / 0 skipped（local profile）**。2 项失败均为既有项、与 T109 改动无关：① `api-doc`：`reference is stale, regenerate and commit it`（用户 17 个 WIP 头文件尚未提交，既有预期，不提交、不改判据）；② `smp-sym`：`tick=1000 ms=68502 d_ms=500 ms_svc=68502 svc_ok`（输出停在 `[B] woke, round=140 tick=139004` 附近，属 T103/已知限制已记载的既有间歇，T108 复跑 6 次中出现 5 次；本批未改 smp-sym 相关代码；本轮未跑第二次全量、未单独复跑 smp-sym 声称修复）。T109 相关与基线门禁全绿：`arkvm`（LA64 + RV32 QEMU，`ARKVM-GATE` 项）、`crypto`、`net-virtio`（`NET-VIRTIO-GATE OK: 10 项全过`）、`icount-stack`（10 passed, 0 failed、tcpip used=4132 / 50%）、`warn-clean`（322 个宿主可编 TU）、`analyzer`（70 TU analysed、0 diagnostic）、`la64-build`（0 warning / 0 error）、`linux-abi-host`（14486 checks, 0 failed）、`config-generated`、`features-switches`（137 gate(s)）、`coverage-host`（83 个宿主模块）、`encoding` / `mixed-eol` / `format` / `doc-index` / `evidence-levels` / `remote-ci`。
+- `coverage_gate.py --jobs 8 --timeout 2400` → **`COVERAGE-GATE OK  (83 个模块，行覆盖率均不低于基线)`**；`ok arkrtos_linux_abi 98.14%  (基线 97.60%)`。未改 `tools/coverage_gate.py` / `tools/coverage_baseline.json`、未 `--update`。
+- 13 档覆盖率并集（`arkrtos_linux_abi.c`，与 T107/T108 同一并集脚本口径）**24136/24594 = 98.1378%**，未覆盖 458 行，与 T107/T108 持平（T109 不改 `kernelsrc` linux ABI 生产代码，只改栈预算常量与生成头，预期不变，实测一致）。逐档（本轮 `coverage_gate` 日志）：`linuxabi` 91.39%、`linuxabifork` 93.43%、`linuxabi64` 91.48%、`linuxabioff` 空目标、`linuxabifutex` 94.08%、`linuxabifilemap` 91.55%、`linuxabiselect` 94.62%、`linuxabisocket` 97.65%、`linuxabi64sock` 97.37%、`linuxabisched` 91.55%、`linuxabiarm` 9.89%、`linuxabiarmfilemap` 9.80%、`linuxabisigio` 91.48%。
+- `ci_gate.check_encoding_eol()`、`ci_gate.check_doc_index()` 通过。
+- 读数仍来自 QEMU（L2），不是真机；未改 §2 判据数值。
