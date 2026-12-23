@@ -63,8 +63,34 @@
 
 ### 4.1 实现落点
 
-（待回填）
+- `example/qemu_loongarch64/Makefile`：`POSIX_RW_ELF` 规则 `-DARKRTOS_POSIX_STACK_WORDS=512` → `1024`。
+- `example/qemu_loongarch64/elf/posix_rw.c`：`RWDEMO_STACK_BYTES` `(512u * 4u)` → `(1024u * 4u)`。
+- `tools/smp_sym_gate.py`：新增 `SYMTK_XC_REAPED_RE`（`^\[fork\] \[xc\] cross-core exit_group reaped -> (\d+) ok$`）；`SYMTK_REQUIRED` 删掉写死的 `-> 16 ok` 条目；`SYMTK_STOP` 并入前缀 `"[xc] cross-core exit_group reaped -> "`；`judge_symtk()` 要求至少一行匹配且号 > 0（缺行 / 号非正数各自报缺）；`judge_self_check()` 增「缺 [xc] 回收读数」「回收号非正数」两个坏样本。提交走 blob 法，工作区保留用户 docstring 那一行 WIP（提交后 `git diff --numstat -- tools/smp_sym_gate.py` = `1 1`）。
+- 未改：内核 SDK 默认 `ARKRTOS_POSIX_STACK_WORDS=256`、4 个 defconfig、autoconf、`tools/coverage_gate.py` / `tools/coverage_baseline.json`、其它 4 项 WIP 门禁、用户 17 个 WIP 文件。
+- 提交：冻结 `08e5291`（T108 判据 + README 中英索引）；实现 `15ef8bf`（`example/qemu_loongarch64/Makefile`、`example/qemu_loongarch64/elf/posix_rw.c`、`tools/smp_sym_gate.py`）。
 
 ### 4.2 读数
 
-（待回填）
+**干净工作树对照（§2 判据 1，不含用户 WIP）**：
+
+| 工作树 / 档 | `tools/posix_rwlock_gate.py` | `build/qemu_la64_symtk` 完整串口（smp-sym 判据） |
+|---|---|---|
+| T104 `93d9e92` | `POSIX-RW-GATE OK` | — |
+| T105 实现 `823a18c` | `POSIX-RW-GATE OK` | — |
+| T106 实现 `071aeef` | `POSIX-RW-GATE OK` | `[fork] [xc] cross-core exit_group reaped -> 18 ok`；`[fork] PASS`、`[sig] PASS`、`[lxkill] group exit victims=1 waited=1 skipped=0` 齐全，无 FAIL/FATAL |
+| HEAD `030776e`（LASX 默认 1） | FAIL：`[LA64U] app fault ecode=13(INE:insn-not-exist) badv=0x00000000 era=0x02008018 plv=3` + `FATAL: estat=d0800 ecode=0x0000000d era=200801c badv=0 badi=29c00061` | `[fork] [xc] cross-core exit_group reaped -> 20 ok`；`[fork] PASS`、`[sig] PASS` 齐全，无 FAIL/FATAL |
+| HEAD `030776e` + `-DARKRTOS_USE_LASX=0` 对照 | `POSIX-RW-GATE OK` | `[fork] [xc] cross-core exit_group reaped -> 18 ok`；`[fork] PASS`、`[sig] PASS`、`[lxkill]` 齐全，无 FAIL/FATAL |
+
+（`posix_rw.elf` 段布局：`.text 0x02000000 (0x24d0)`、`.data 0x02008000 (0x18)`、`.bss 0x02008018 (0x23f8)`，`era` 恰为 `.bss` 起点。）
+
+**修复后读数（干净 worktree）**：
+
+- `python tools/posix_rwlock_gate.py` → 退出码 0，`POSIX-RW-GATE OK`，5 个日志变异自检全 caught（`overlap0` / `violations` / `rounds` / `slow-writer` / `no-done`）；同镜像串口读数 `[posixrw] readers read_rounds=82 overlap_hits=61`、`[posixrw] writer rounds=20 max_wait_ms=3 violations=0 lock_rc=0`、`[posixrw] done destroy_rc=0`、`[posixrw] joined after 140 ms`（§2 判据 2 成立）。
+- `python tools/smp_sym_gate.py`：
+  - 解析器自检 `ok: 解析器自检（6+6 个坏样本全部判红，两个正样本判绿）`（原 12 个坏样本 + 新增「缺 [xc] 回收读数」「回收号非正数」2 个）；
+  - 第一个 profile `ok: [sym] cpu1 user_in=1 sw=2 cur=4294967295 tick=3207`；
+  - 第二个 profile（19 开关完整档）`ok: [lxkill] group exit victims=1 waited=1 skipped=0`；
+  - 最终 `SMP-SYM-GATE OK (static anchors + object symbols + QEMU -smp 2 user task on secondary core + cross-core exit_group)`（退出码 0）。
+  - **诚实记录间歇**：修复后复跑该门禁共 6 次——1 次 `SMP-SYM-GATE OK`（上述），5 次失败，失败形态各不相同：4 次报「缺少 [sig] PASS; 串口出现 FAIL」，1 次早期 `FATAL`（完整档读数几乎全缺）；另有 3 次直接抓完整串口：1 次停在 `[pipe] PASS` 之后无新输出（挂起），2 次停在 `kill: switch did not take (id=21) -> entry returns`。这些停点每次不同，属 T103 判据文档 §4 已记载的 smp-sym 门禁既有间歇（约 1/30 在 `[B] woke, round≈157` 挂起）；本批只改判据解析与 POSIX 夹具栈，不声称修复该间歇（§1.2 第 3 条已写明）。
+- `ci_gate.check_encoding_eol()`、`ci_gate.check_doc_index()` 通过（见回填提交）。
+- 本批读数来自 QEMU（L2），不是真机；未跑全量 `ci_gate` 与 13 档覆盖率并集（须用户确认）。
