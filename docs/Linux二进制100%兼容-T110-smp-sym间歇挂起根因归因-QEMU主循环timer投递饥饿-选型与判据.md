@@ -1,0 +1,96 @@
+# T110：smp-sym 既有间歇挂起根因归因——QEMU 主循环 timer 投递饥饿（选型与判据，起批前冻结）
+
+日期：2026-12-23　　起批前冻结，读数出来不改本文判据。
+
+## 0. 一句话
+
+按用户指令「继续开新批：把 smp-sym 那个既有间歇挂死点查清，看到底是哪一步停住的」：在干净 worktree（detached `d7c6c7c`）的 symtk 档镜像上加**活体仪表**（内核侧每 500 tick 打一次 timer-handler 墙钟计时 `[T110T]`，宿主侧每 2.5 s 采样串口行数 / `[A] round` 速率 / 全机 CPU%，并人为拉起 14 个 host spinner 压满宿主 CPU 做对照），把「间歇挂死」定性为——
+
+**不是 guest 停住，是宿主侧 CPU 饱和把 QEMU 主循环的 timer 投递饿住**：QEMU 在 Windows 上主循环等事件走毫秒级 `g_poll`，稳态 tick 率约 690/s（名义 2000/s，`[A] round` 1.40–1.53 s/1000 tick）；宿主 CPU 一旦被占满，主循环线程被剥到接近 0 CPU，timer 投递崩塌到 32–60 tick/s（guest 时间被拉慢 11–30×）；撤掉负载 2 s 内恢复 700 tick/s。慢 tick 同窗里两条历史 FAIL 1:1 复现（`[rseq] tick preemption aborted the critical section = 0 FAIL`、`[sig] lsx vr0 restored after sigreturn = 0 FAIL`），快 tick 的对照运行两条都 PASS。门禁 220 s 超时缺 token 与夹具 3000 ms 超时，都是这条外因的下游表现。
+
+本批为**纯调查 + 文档归因批**：不改生产代码、测试、门禁脚本与 QEMU/宿主，不声称修掉间歇挂起；只把根因、证据链、未决项与冻结判据写死。
+
+## 1. 选型
+
+### 1.1 逐条选型依据
+
+- **调查载体（只读，不进主工作区）**：`git worktree add --detach` 建干净工作树（HEAD `d7c6c7c`，不含用户 17 个 WIP 改动），在 symtk 档（19 个 `SYMTK_DEFS` 宏）构建 `ark_qemu_la64.elf`，只在该工作树里以**未提交**调试改动（4 文件 +263 行：`example/qemu_loongarch64/main.c`、`kernelsrc/port/loongarch/la64/arkrtos_port.c`、`kernelsrc/src/arkrtos_smp_sched.c`、`kernelsrc/src/arkrtos_task.c`）加仪表：
+  - `[T110T] c0 n=500 rd_dt500= hsum500= hmax=`——主核每第 500 次 timer 中断打一行：`rdtime.d`（100 MHz ≈ 10 ns 计数，校准：probe15 串口两次收行间隔 20.18 s 对 `rd_dt500=2038497470` 即 20.38 s）算「500 tick 的墙钟跨度 / 这 500 次 `arkrtos_kernel_tick_handler()` 的墙钟合计与最大单次」；
+  - `[T110]`（每 2000 次 timer 中断的任务表/运行核状态）、`[T110W]`（stall 与 timer 重装）、`[T110E]`（异常事件环）、异常表 ANOM 打印——用于确认「停住」时 guest 侧没有卡在 handler 里。
+  - 仪表是墙钟读数（`rdtime.d`），包含被宿主挂起的时间，不是 CPU 时间——饱和窗口里 `hsum/hmax` 会跟着变大，读法见 §2 反假绿第 ③ 条。
+- **宿主侧采样（probe12–15）**：每 2.5 s 打 `lines`（串口累计行）、`host=`（`psutil.cpu_percent(None)` 全机口径，只作趋势）、`rate=`（由最近两条 `[A] round` 的 round 差换算，每 round 1000 tick）。对照手段：`K=14` 个 `python -c "while True: pass"` spinner 在指定时间窗口拉起、窗口结束 kill。`qemu_tot` 取自 `psutil.Process.cpu_times()` 单线程读数，全程 0.0%、已弃用不作证据。
+- **probe14（K=14，load_start=12.5 s，load_dur=16.7 s，总 76 s）——稳态 / 慢 tick / 恢复三段齐全的对照运行**：
+
+  | 阶段 | 宿主 | `[A]` round 间隔 | `[T110T]` 读数 | 串口 |
+  |---|---|---|---|---|
+  | 负载前（t≤12.5 s） | host 53–68% | 1.40–1.53 s/1000 tick（rate 636–715/s） | — | 每 2.5 s 增 30–160 行 |
+  | 负载中（t=12.5–29.2 s） | host 100% | round 8（t=11.9）→ round 9（t=28.6）= **16.74 s/1000 tick**（≈60 tick/s） | n=9000：`rd_dt500=1571769470`（**15.72 s/500 tick ≈ 32 tick/s**）、`hsum500=2219500`（≈22.2 ms / 500 次，均 ≈44 µs，占该窗 0.14%）、`hmax=284060`（≈2.84 ms） | 17 s 只从 1158 增到 1162 行（+4 行） |
+  | 负载撤掉（t≥29.2 s） | host 50–58% | 2.03 s 后回到 1.45 s/1000 tick，随后 668–706/s | n=10000：`rd_dt500=71376250`（**0.71 s/500 tick ≈ 700 tick/s**） | 每 2.5 s 增 30–32 行 |
+  | 夹具结果（同一镜像） | — | — | — | `[rseq] tick preemption aborted the critical section = 1 ok`、`[rseq] PASS`；`[sig] lsx vr0 restored after sigreturn = 1 ok`、`[sig] PASS` |
+
+  该次运行三段都干净：负载前正常、负载中 tick 崩塌 11× 且 handler 合计仅 22.2 ms（**时间不在 handler 里**）、撤负载 2 s 内恢复、夹具在快 tick 段都过。
+- **probe15（K=14，load_start=0.2 s，load_dur=40 s，总 75 s）——慢 tick 与两条夹具 FAIL 同现**：
+  - `rate` 全程 38–48/s（host 87–100%）；LOAD OFF 后 host 仍 87–100%（外部负载未消），`rate` 只慢慢涨到 106→178/s（不恢复）。
+  - `[T110T]` 窗口（串口时间）：n=500 `rd_dt500=589499860`（5.89 s/500）、n=1000 `rd_dt500=2038497470`（20.38 s/500 ≈ 24.5 tick/s，`hsum500=272719890` ≈ 2.73 s，`hmax=43902110` ≈ 0.439 s）、n=1500 `rd_dt500=1538566820`（15.39 s/500，`hsum500=599385470` ≈ 5.99 s，`hmax=75715790` ≈ 0.757 s）……直到窗口后段回到 0.75–0.92 s/500（543–664 tick/s）。饱和窗口里 `hsum/hmax` 的墙钟读数随宿主挂起而变大，但 handler 代码是定长路径（无自旋、无等待），没有把 20.38 s 吃进来的结构。
+  - 夹具结果：`[rseq] tick preemption aborted the critical section = 0 FAIL (want 1)`（t=2.887）、`[sig] lsx vr0 seen in handler = 1 ok` 但 `[sig] lsx vr0 restored after sigreturn = 0 FAIL (want 1)`（t=5.6）→ `[rseq] FAIL: 1 checks failed`、`[sig] FAIL: 1 checks failed`，两者与慢 tick 同步出现。
+- **历史日志汇总（本批 probe 之前的 `e_`/`f_`/`g_`/`h_` 串口日志，逐次如实）**：
+  - `e_0`/`e_1`：`[sig]` FAIL（restored=0）；`e_3`：PASS；`e_2`：停在 `[A] round=116 tick=116006 d_tick=1000 ms=58003`（**58 s/1000 tick ≈ 17 tick/s**），夹具 3000 ms 超时未报（只 2 行 `finished after`）。
+  - `f_0`/`f_2`/`f_4`/`f_5`：PASS；`f_1`：`[rseq] tick preemption aborted the critical section = 0 FAIL`；`f_3`：`[rseq]`/`[sig]`/`[pipe]`/`[dup]` 全部 `finished after 3000 ms, exit code (not reported)`（tick 慢到夹具超时，另见 `[T110E]` 事件环）。
+  - `g_0`–`g_5`：6 次全部 `[sig] lsx vr0 restored = 0 FAIL`；其中 `g_0`/`g_1`/`g_2`/`g_4` 同时 `[rseq] tick preemption = 0 FAIL`，`g_3`/`g_5` 只有 `[sig]` FAIL。
+  - `h_0`（未带 `[T110T]` 仪表的旧镜像）：`[rseq] PASS` 且 `[sig] lsx vr0 restored = 0 FAIL`——历史里存在「rseq 过、sig 挂」的组合，本批两次带仪表的运行没复现该组合（probe14 两者 PASS、probe15 两者 FAIL），列为未决。
+- **QEMU 侧机制（只读源码核对）**：主循环 timer 投递在 Windows 走 `g_poll` 毫秒级超时，稳态 tick ~690/s（名义 2000/s，对应 `[A]` 1.40–1.53 s/1000 tick）；宿主 CPU 饱和时主循环线程几乎拿不到 CPU（前序 probe 实测其 CPU 落到 0–1%），timer 回调链（`loongarch_cpu_update_irq/HARD`、`helper_idle` 真 halt、`helper_csrwr_ticlr` async 清 IS 等）无从被驱动 → guest 看到的是「两次 tick 之间隔了十几到二十秒」。
+- **夹具与内核代码核对（只读，未改）**：
+  - `example/qemu_loongarch64/elf/linux_rseq.c`：两同优先级线程 6M/20M spin，依赖 10-tick 时间片抢占才会出 `tick preemption aborted the critical section = 1`——慢 tick 下时间片被拉长，该检查落 0 是时间口径的必然，不是内核 rseq 语义回归。
+  - 信号帧与上下文路径（`arkrtos_linux_abi.c` 的 `lx_sig_build_frame`/`lx_rt_sigreturn`/`lx_sig_install`、`la_smp_trap_c`、`arkrtos_context.S` 的 `LA_FP_SAVE/RESTORE` 含 32 条 LSX vr 与 LASX 槽区、`sms_sym_switch`/`arkrtos_sched_activate`）：`LX_SIGFRAME_MAX_WORDS 260`、`arkrtos_port_svc_frame_bytes()`=`LA_FR_SIZE` 2080/1040、export/import 按 `LA_FR_WORDS` 整帧拷贝并保留 PRMD 低 2 位、调度只改 `stack_ptr` 不拷帧——**未发现缺角**，排除「帧拷贝丢向量」「调度帧预算不够」「LASX 对齐算错」三类候选。
+  - `docs/Linux可执行文件兼容-系统调用ABI.md` §「实测读数（[sig] 行，QEMU LA64）」已记载过「`frame_bytes` 恒返 528 → seen=1 ok / restored=0 FAIL / exit code 1」这种同形态读数（那次是变异快照的假绿反证）；本次是间歇出现且与慢 tick 同现。
+- **probe13 的「未恢复」已被证伪**：上一轮 K=14 45 s 的 probe13 在 LOAD OFF 后 44 s tick 率没恢复，本轮 probe14 在负载窗口只有 16.7 s 时 2.03 s 内恢复到 700 tick/s；probe15 显示 LOAD OFF 后 `host` 仍 87–100%（外部 ivl/cc1/svchost 等未消）时 tick 只从 38/s 缓慢升到 178/s——「是否恢复」取决于宿主 CPU 解放与否，不是 guest 慢态残留。
+- **结论与落点**：smp-sym 间歇挂起的停点是「宿主没把 QEMU 主循环/vCPU 线程排上 → timer 投递断档 → guest 时间被拉慢 11–30× → 门禁 220 s 超时缺 token / 夹具 3000 ms 超时未报」。根因在宿主 + QEMU-Windows 主循环调度，不在 guest 可修范围；本批落点因此是**调查结论 + 文档归因**，不改代码不改门禁不改 QEMU（`tools/smp_sym_gate.py` 还是用户 WIP 只读文件）。
+
+### 1.2 诚实边界
+
+1. **纯调查 + 文档批**：不改生产代码、测试、构建、门禁脚本、覆盖率基线（97.60 不变、未 `--update`）；交付是本文档 + 索引/限制/路线图/欠账盘点回填。
+2. **不修 QEMU / 宿主**：不改 QEMU 源码、不改 Windows 进程优先级或 CPU 亲和、不写宿主动脚本；不声称修掉间歇挂起，只给根因归因与证据链。
+3. **不改 `tools/smp_sym_gate.py`**：它是用户 17 个 WIP 之一（只读），不改它的 220 s 超时、判据与解析器；不改 `example/qemu_loongarch64/elf/linux_rseq.c`、`linux_signal.c` 夹具；不改任何用户 WIP 与未跟踪文件（主工作区 `git status --porcelain` 保持 93 行）。
+4. **`[sig] lsx vr0 restored=0 FAIL` 不定性为独立缺陷，也不定性为纯夹具问题**：已确认它与慢 tick 同现（probe15 FAIL / probe14 PASS；历史 e_0/e_1/g_* 等 FAIL），但「慢 tick 下一次 sigreturn 为何读回 handler 之前的值」的精确时序机制未定论（已排除 handler 慢、export 大小、调度帧拷贝缺角、LASX 对齐四种候选），列为**未决项**，建议后续单开一批。
+5. **`[rseq] PASS + [sig] FAIL` 组合未解释**：历史 `h_0` 一次出现，本批两次带仪表运行未复现；两者是否同根留作未决，不合并、不推定。
+6. **仪表不提交**：`[T110T]`/`[T110]`/`[T110W]`/`[T110E]` 调试改动只在干净 worktree 以未提交形式存在，绝不进主工作区、绝不提交；probe 脚本与日志留在临时目录、不入库。
+7. **不自行跑全量门禁与覆盖率**：不自行跑全量 `ci_gate` / 13 档覆盖率并集（须用户明确确认）；只跑文档相关的编码/换行/索引检查。
+8. **QEMU 只证明到 L2**：全部读数来自 QEMU LA64 虚拟板（Windows 宿主），不声称真机；宿主为 Windows + Git Bash 环境，Linux 宿主上的 QEMU 主循环行为不在本批读数范围。
+9. **读数口径**：`[A] round` 每 round 1000 tick（`d_tick=1000`），tick 率由 round 间隔换算；`rdtime.d` 100 MHz ≈ 10 ns 计数（校准：probe15 串口间隔 20.18 s 对 `rd_dt500=2038497470` = 20.38 s），`hsum/hmax` 是墙钟不是 CPU 时间；`host%` 用 `psutil.cpu_percent(None)` 全机口径（偶发 >100% 只作趋势）；`qemu_tot` 单线程读数失真（0.0%）已弃用；spinner 为 14 个 `python -c "while True: pass"`。
+10. **不含本机路径**：新增/修改的文档不写本机绝对路径、工具链路径、探针路径；逐文件 `git add`，绝不 `git add .`/`git add -A`，只推 `origin master`；README/欠账盘点/已知限制 LF，`docs/Linux二进制100%兼容-口径与路线图.md` CRLF；中文页与英文页同步；`ci_gate.check_encoding_eol()` 与 `check_doc_index()` 通过。
+
+## 2. 判据（正向 + 反假绿，数值冻结）
+
+1. **稳态口径（正向）**：symtk 档镜像无外加负载时 `[A] round` 间隔 **1.40–1.53 s/1000 tick**（≈660–715 tick/s；名义 2000/s），probe14/probe15 负载前 `rate` 读数 636–715/s。
+2. **慢 tick 复现口径（正向，数值冻结）**：14 个 host spinner 压满宿主 CPU 时——① 串口行 17 s 窗口只增 4 行（probe14：1158→1162）；② `[A]` 相邻 round 间隔 **16.74 s/1000 tick**（≈60 tick/s）；③ `[T110T]` `rd_dt500=1571769470`（**15.72 s/500 tick ≈ 32 tick/s**）；④ 同一窗口 timer handler `hsum500=2219500`（≈22.2 ms / 500 次，均 ≈44 µs，占窗口 0.14%）、`hmax=284060`（≈2.84 ms）→ 时间不在 handler 里。
+3. **恢复口径（正向）**：撤掉负载（LOAD OFF）后 **2.03 s 内** `[A]` 回到 1.45 s/1000 tick，下一窗 `rd_dt500=71376250`（**≈0.71 s/500 tick ≈ 700 tick/s**）；宿主仍有外部负载（host 87–100%）时 tick 只从 38/s 缓慢升到 178/s，不算「未恢复」的 guest 证据。
+4. **夹具同步 FAIL 口径**：慢 tick 下 `[rseq] tick preemption aborted the critical section = 0 FAIL (want 1)` 复现（probe15 t=2.887；历史 f_1、g_0/g_1/g_2/g_4）；`[sig] lsx vr0 seen in handler = 1 ok` 但 `restored after sigreturn = 0 FAIL (want 1)` 复现（probe15 t=5.6；历史 e_0/e_1/g_0..g_5/h_0）；快 tick 的 probe14 两者都 PASS（`= 1 ok` + `[rseq] PASS` + `[sig] PASS`）。
+5. **反假绿**：
+   - 不得以「拉长超时 / 重跑到绿」掩盖根因，不声称已修掉间歇挂起；
+   - 不把 14 个 spinner 写成 QEMU 线程或写错归属（它们是 14 个 host Python 进程，目的是占满宿主 CPU）；
+   - 不把 `rdtime` 墙钟读数（`hsum/hmax`）说成 CPU 时间——饱和窗口里它含宿主挂起的时间；
+   - 不用 `qemu_tot` 单线程读数（全程 0.0%，失真）作证据；
+   - 历史日志逐次如实记录（含 1 次 `[rseq] PASS + [sig] FAIL` 组合与 `e_2`/`f_3` 两次夹具超时未报的挂起），不挑绿的一次写；
+   - 不改 `tools/smp_sym_gate.py`（用户 WIP），不改 `tools/coverage_gate.py` / `tools/coverage_baseline.json` / 不 `--update`，不跑全量门禁冒充证据；不碰用户 17 个 WIP 文件与未跟踪 WIP。
+6. **文档一致性**：本判据 §4 回填；`docs/已知限制.md`/`.en.md`、`docs/欠账盘点.md`（blob 法，`git diff --numstat` 保持 `2 2`）、`docs/Linux二进制100%兼容-口径与路线图.md`（CRLF）、`docs/README.md`/`docs/README.en.md` 索引同步；`check_encoding_eol()`、`check_doc_index()` 通过。
+7. **提交流程**：冻结提交只含 T110 判据文档 + 两个 README 索引；回填提交只含 T110 §4 与各文档；均逐文件 `git add`，不 `git add .`，不碰用户 WIP，只推 `origin master`。
+
+## 3. 交付物
+
+- 本判据冻结文档 + `docs/README.md`/`docs/README.en.md` 索引行（先推 gitee 冻结）。
+- 调查读数（均在干净 worktree 的调试镜像上取得、不提交）：probe12–15 宿主采样、`[T110T]`/`[T110]`/`[T110W]`/`[T110E]` 仪表读数、历史 e/f/g/h 日志汇总、QEMU 主循环机制核对、信号帧/上下文代码只读核对。
+- 回填：本判据 §4；`docs/已知限制.md`/`.en.md`；`docs/欠账盘点.md`（blob 法）；`docs/Linux二进制100%兼容-口径与路线图.md`（CRLF）。
+
+## 4. 实现附记（读数后填写，不改 §2 判据数值）
+
+### 4.1 实现落点
+
+- 待回填。
+
+### 4.2 读数
+
+- 待回填。
+
+### 4.3 全量门禁与 13 档覆盖率并集
+
+- 待回填。
