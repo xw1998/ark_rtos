@@ -286,8 +286,7 @@ direct write ok
 3. `exit code 3` 是程序自己 `return 3`，不是「退出码通路有 bug」。
 4. FCSR（舍入模式与异常使能位）**已经按任务保存**（§5.5：QEMU 实跑 PASS，加上
    「去掉存取两行」的对照跑 FAIL）；**LSX（`$vr0..$vr31`）已于 2026-11-21 按任务保存**
-   （§5.7，开关 `ARKRTOS_USE_LSX` 裸默认 0、T105 起 `qemu_loongarch64` 板级默认 1，帧 528 -> 1040）；LASX（`$xr0..$xr31`）
-   仍**不保存**，真用到会落 `Ecode=13 INE` 显式故障。
+   （§5.7，开关 `ARKRTOS_USE_LSX` 裸默认 0、T105 起 `qemu_loongarch64` 板级默认 1，帧 528 -> 1040）；**LASX（`$xr0..$xr31`）自 T107 起也按任务保存**（§5.38，开关 `ARKRTOS_USE_LASX` 裸默认 0、`qemu_loongarch64` 板级默认 1，帧 1040 -> 2080）。
 5. 上传通道实测 2 151–2 240 B/s，623 760 B 要 278–339 s。走串口而不是「编进镜像」，
    是因为 2 MB Flash 窗口 / 512 KB 内核池的几何硬墙装不下这个二进制（§3 与
    `tools/realbin_probe.py` 文件头）。
@@ -373,8 +372,8 @@ TASK:4009 task 4 exits (self kill)
 2. 内核静态装载器仍不做 `R_LARCH_TLS_TPREL64`（静态 local-exec 不需要它）；
    自研 `ld-ark.so` 侧已经在做（2026-11-21，§5.6）。`set_tid_address`（96 号）**已实现**：
    `arkrtos_linux_abi.c` 只回报本任务的 tid，不往用户内存写一个字（本内核的 futex
-   只有 WAIT/WAKE 最小一档，没有 robust list，登记的指针没有消费者；替程序清 tid
-   变量是副作用）。
+   只有 WAIT/WAKE 最小一档，robust list 登记自 T107 起可登记/回读（不依赖 futex 档），
+   但无 futex 档时退出清理不跑、登记的指针没有消费者；替程序清 tid 变量是副作用）。
 3. `PT_TLS` 块被镜像背书时我们**不**替程序建 TLS 块——那是它自己的 C 运行时的事。
 
 ---
@@ -431,8 +430,9 @@ TASK:4009 task 4 exits (self kill)
 （`arkrtos_port_resume_task`，它从不由自己保存）在反汇编里逐条核过。
 
 **LSX 已于 2026-11-21 补上**（§5.7）：`$vr0..$vr31` 按任务保存，开关
-`ARKRTOS_USE_LSX` 裸默认 0、T105 起 `qemu_loongarch64` 板级默认 1，帧 528 -> 1040。**仍然没做的**是 LASX
-（`$xr0..$xr31`）：`EUEN.ASXE` 故意保持 0，用到会落 `Ecode=13 INE`——显式故障，
+`ARKRTOS_USE_LSX` 裸默认 0、T105 起 `qemu_loongarch64` 板级默认 1，帧 528 -> 1040。**LASX
+（`$xr0..$xr31`）自 T107 起也已保存**（§5.38）：开关 `ARKRTOS_USE_LASX` 裸默认 0、`qemu_loongarch64`
+板级默认 1，帧 1040 -> 2080，`EUEN.ASXE` 置位；关 LASX 档时 ASXE 保持 0，用到落 `Ecode=13 INE`——显式故障，
 不是静默算错。
 
 ---
@@ -484,19 +484,18 @@ TASK:4009 task 4 exits (self kill)
 | --- | --- |
 | 开关 | `ARKRTOS_USE_LSX`（裸默认 0，依赖 `ARKRTOS_USE_FPU=1`，不满足是编译期 `#error`；T105 起 `qemu_loongarch64` 板级默认 1，生成头为 guard 形式，`-DARKRTOS_USE_LSX=0` 可压回 0） |
 | 帧布局 | GPR/ERA/PRMD `0..255`；FPR `256..511` + FCSR@512；向量区 **`528 + 16*i` -> `$vr{i}`**，帧长 **1040** |
-| `EUEN` | bit0 FPE（已有）+ **bit1 SXE = 1**；bit2 **ASXE 故意 0** |
+| `EUEN` | bit0 FPE（已有）+ **bit1 SXE = 1**；bit2 ASXE 在 LSX 档仍 0，自 T107 起在 LASX 档置 1（见 §5.38） |
 | QEMU 读数 | `[lsx] pre bad=0 ...` 两条（前置对照：装完立刻存、不经切换）+ `[lsx] A bad=0 rounds=50 \| B bad=0 rounds=50 -> PASS (vr0..vr31 per task across switches)` |
 | 反假绿 | 两处 `#if (ARKRTOS_USE_LSX == 1)` 改 `#if 0` => `bad=50` / `bad=49` FAIL，而 `pre` 仍 `bad=0`（失败只出在跨切换那一步）；已还原 |
 | 裸默认档 | 固定 `SOURCE_DATE_EPOCH` + `--strip-debug` 后与打开前同 sha256（`3e6858e8…`），即**逐字节不变**（T105 前读数；T105 起改的是 `qemu_loongarch64` 板级默认，裸默认仍 0） |
 | 发行版二进制（T105） | Debian 官方 `busybox-static_1.38.0-3+b2_loong64` 解出件（签名 2,111,248 B）在板级默认 LSX 镜像实跑：`echo ark-lsx-ok` 输出 `ark-lsx-ok`、无参用法输出 `BusyBox v1.38.0 (Debian 1:1.38.0-3+b2) multi-call binary.`、`cat /mnt/ram/hello.txt` 输出 `ark la64 vfs ok`，三条均 `finished after 0 ms (space 1, exit code 0)`，`app fault` 0 条；`lxstat handled=20 enosys=1 efault=0 other=2 mprotect=1`；关 LSX 对照在同一 busybox 上仍落 `app fault ecode=16 era=0x120005958` |
-| 门禁 | `tools/lsx_gate.py` 七项（`switch-default` / `board-enable` / `frame-size` / `euen` / `parser-selfcheck` / `default-build` / `off-build`）；T105 起默认档须出 `[lsx]` 两条 pre + 跨切换 PASS + `[fcsr]` PASS，`-DARKRTOS_USE_LSX=0` 关档须 0 条 `[lsx]` + `[fcsr]` PASS |
+| 门禁 | `tools/lsx_gate.py` 七项（`switch-default` / `board-enable` / `frame-size` / `euen` / `parser-selfcheck` / `default-build` / `off-build`；T107 起扩为八项，加 `lasx-off-build` 并双向校验 `[lsx]`/`[lasx]`，见 §5.38）；T105 起默认档须出 `[lsx]` 两条 pre + 跨切换 PASS + `[fcsr]` PASS，`-DARKRTOS_USE_LSX=0` 关档须 0 条 `[lsx]` + `[fcsr]` PASS |
 
-**边界**：LASX 仍不保存（`ASXE = 0`，用到落 `Ecode=13 INE` 显式故障；`xvst` 要
-32 字节对齐而帧基址只保证 16 字节）；每个任务栈 +512 字节由使用者按余量判断；
+**边界**：LASX 自 T107 起按任务保存（§5.38：开关 `ARKRTOS_USE_LASX` 裸默认 0、`qemu_loongarch64` 板级默认 1，帧 1040 -> 2080，`EUEN.ASXE` 置位，槽区 32 字节对齐；关 LASX 档时 ASXE 保持 0，用到落 `Ecode=13 INE` 显式故障）；每个任务栈 +512 字节由使用者按余量判断（开 LASX 再加 1024 字节，栈须 ≥ 2080 字节）；
 T105 起 `qemu_loongarch64` 板级默认开（Kconfig `ARKRTOS_USE_LSX` + defconfig=y + genboard guard 头），
-`-DARKRTOS_USE_LSX=0` 可压回；用户态文件系统自 T106 起可写（写文件 applet 已有 busybox 读数，见 T106 文档 §4），
-`lxstat enosys=1` 是 busybox 自带探测、不冻结为 0；读数来自 QEMU，不是真机。细节见
-[QEMU模拟器移植与验证](QEMU模拟器移植与验证.md) §5.31。
+`-DARKRTOS_USE_LSX=0` 可压回；用户态文件系统自 T106 起可写（写文件 applet 已有 busybox 读数，见 T106 文档 §4）；
+T107 订正：T105/T106 读到的 `lxstat enosys=1` 不是 busybox 自带探测，而是号 99 `set_robust_list` 在 futex 关档时落 default 回 `-ENOSYS`、旧失败环又把它抹成 `0xFFFFFFFF` 所致；T107 把 `set/get_robust_list` 移出 FUTEX 档、失败环改记真实号后，同一份 busybox 复跑 `lxstat handled=15 enosys=0 efault=0 other=1 mprotect=1`（§5.38）；读数来自 QEMU，不是真机。细节见
+[QEMU模拟器移植与验证](QEMU模拟器移植与验证.md) §5.31 / §5.38。
 
 ---
 
@@ -632,8 +631,9 @@ fail: last 4 of 4 negative returns (oldest first)
 三条口径：
 
 - **只记负返回**：成功调用不进环（否则 8 条槽会被 `write`/`brk` 冲掉）；「未知号」
-  走另一条路 —— 它进直方图的 `enosys`/`overflow`，并以 `0xFFFFFFFF` 单独记一条，
-  所以「我们不认识这个号」同样能对上 `ret`。
+  走另一条路 —— 它进直方图的 `enosys`/`overflow`，并以规范化后的真实号单独记一条
+  （T107 前写死占位符 `0xFFFFFFFF`，会把所有未知号抹成同一个值，`lxstat enosys=1` 因此被误读；
+  T107 起记真实号），所以「我们不认识这个号」同样能对上 `ret`。
 - **环形覆盖，不静默丢**：`fail_slots()` 是环里现有条数（≤ 8），`fail_count()` 是
   累计次数（单调）；两者不等就说明绕过圈，`lxstat` 打的是 `last N of M`。
 - **顺序是最老在前**：`fail(0)` 是现存最老的一条。宿主用例写成「打一圈」：
@@ -717,7 +717,8 @@ py -3 tools/realbin_gate.py        # 7 项，全过打印 REALBIN-GATE OK
    静态 TLS 落位（§5.4）、FCSR（§5.5）与 LSX 向量寄存器（§5.7）都已有读数；
    T105 起 `qemu_loongarch64` 板级默认开 LSX，Debian 官方 `busybox-static` 1.38.0-3+b2
    （loong64）已实跑出 `echo`/无参用法/`cat` 输出与 exit code 0、`lxstat efault=0`（§5.7）；
-   只剩 LASX（`$xr0..$xr31`）不保存，用到落 `Ecode=13 INE`。
+   T107 起 LASX（`$xr0..$xr31`）也按任务保存（帧 2080、`EUEN.ASXE` 置位，§5.38），
+   同一份 busybox 复跑 `lxstat handled=15 enosys=0 efault=0 other=1 mprotect=1`。
    T106 起用户态文件系统可写：`ark_vfs_write_at` / `arkrtos_vfs_write_at` 门面 + littlefs `write_at` 回调，`open` 写意图、`write`/`pwrite`/`SEEK_END`/`access(W_OK)`/`fallocate` 已接上，同一份 busybox 实跑 `mkdir`/`echo >`/`cat`/追加/`ls -l`/`cp`/`mv`/`rm`/`rmdir` 全 exit code 0；仍无真实 inode（unlink/rename 后旧 fd 按路径快照）、`O_EXCL` 非原子、无权限模型（见 [T106](Linux二进制100%兼容-T106-用户态文件系统写能力-选型与判据.md) §4）。
 3. `[lxstat]` 的读数是**合成触发**的少量号（当前是信号演示的 7 个），不是真实分布（见 §8）。
 4. 探针不解析 `PT_NOTE`、不读 `.gnu.attributes`（ABI 标记）、不判 `RELRO`
@@ -743,8 +744,8 @@ py -3 tools/realbin_gate.py        # 7 项，全过打印 REALBIN-GATE OK
 
 1. **补 `R_LARCH_TLS_TPREL64` 重定位**（中小）：让「程序自己立 TCB」这条路径上的
    重定位收齐，判据仍是既有夹具 + 真实二进制不回归。（`set_tid_address` 原来列在
-   这里，现已实现，只剩「不写用户内存」这条明确语义；robust futex 清理除外，本内核的
-   futex 只有 WAIT/WAKE 最小一档。）
+   这里，现已实现，只剩「不写用户内存」这条明确语义；robust list 登记自 T107 起可登记/回读，
+   但 futex 关档时退出清理不跑，本内核的 futex 只有 WAIT/WAKE 最小一档。）
 2. **`PT_INTERP` + `ld.so` 动态档**（项目级，需单独立项）：带一套用户态动态装载器
    与 libc 兼容面，不是补一个缺口（§7 说明为什么不自研 `ld.so` 去配 glibc）。
 

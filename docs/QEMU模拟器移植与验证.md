@@ -6697,7 +6697,7 @@ PROP 跳 `fdt_pad4(len)` 并查越界、BEGIN_NODE 查 `MAX_DEPTH + 1`——全�
 |---|---|---|---|
 | 0 | FPE | 浮点单元 | 1（`start.S` 早就置了） |
 | 1 | SXE | 128 位向量（LSX） | **1（本轮置；关档不置）** |
-| 2 | ASXE | 256 位向量（LASX） | **故意 0** |
+| 2 | ASXE | 256 位向量（LASX） | T105 时故意 0；**T107 起置 1 并保存 `$xr0..$xr31`（见 §5.38）** |
 
 不置 SXE 时向量指令不落错答案，而是落显式故障（`Ecode=13 INE`）。置了 SXE 却不
 保存，就是**跨任务静默算错**。这两条只能二选一，不能「开着好看」。
@@ -6786,9 +6786,10 @@ timeout 20 "D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-loongarch64.exe" \
 1. 读数来自 `qemu-system-loongarch64`，**不是真机**。16 字节对齐落 ALE 的语义、
    真片上的 icache/dcache 一致性都要真机能证；这一档自检里没有 `dbar`/`ibar`，
    因为切任务走的是 `ertn` 路径而不是自改代码。
-2. **LASX 不保存**：`EUEN.ASXE` 故意保持 0，用到 `xvst`/`xvld` 落 `Ecode=13 INE`，
-   是显式故障而不是静默算错。真要做得先改开帧路径（`xvst` 要 32 字节对齐，现在
-   帧基址只保证 16 字节），属另一轮工作量。
+2. **LASX 在 T105 时不保存**：`EUEN.ASXE` 当时故意保持 0，用到 `xvst`/`xvld` 落
+   `Ecode=13 INE`，是显式故障而不是静默算错。**T107 起已保存**：帧长 2080、槽区
+   1040..2079（`xvst`/`xvld` 的 32 字节对齐由开帧后现场对齐算式保证）、ASXE 置位，
+   见 §5.38。
 3. 每个任务的栈预算 +512 字节。板级 `*_TASK_STACK_WORDS` 常量没有自动加，开档时
    由使用者按余量判断（QEMU 板的栈本来就宽裕）。
 4. 只有 LA64 port 消费这个宏；LA32 / RV32 / ARM 档不产生任何指令，镜像不变。
@@ -6805,7 +6806,31 @@ timeout 20 "D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-loongarch64.exe" \
 
 **QEMU 读数**（同一签名 Debian 官方 `busybox-static` 2,111,248 B，sha256 `a66abe2d…62503d4`，执行路径 `/mnt/ram/busybox`；`WIN_VA=0x120000000 EXTRA_CFLAGS="-DARKRTOS_LINUX_ABI_SYSSTAT=1"`，板级默认 LSX）：`mkdir /mnt/ram/d1` → exit code 0；`ls -l /mnt/ram` → `total 3452` 15 项含 `d1`；`sh -c "echo ark-t106 > .../f.txt"` → 0；`cat f.txt` → `ark-t106`；`sh -c "echo more >> .../f.txt"` → 0；`cat f.txt` → `ark-t106` / `more`；`ls -l .../d1` → `f.txt` 大小 14；`cp f.txt g.txt` → 0 且 `cat g.txt` 与源一致；`mv g.txt h.txt` → 0 且 `ls` 有 `h.txt` 无 `g.txt`；`rm f.txt h.txt` → 0；`rmdir d1` → 0；全程 `app fault` 0 条。反假绿：`sh -c "echo x > /dev/null"` → `sh: line 0: can't create /dev/null: nonexistent directory`，exit code 1。`lxstat handled=27 enosys=1 efault=0 other=2 mprotect=1`。两档构建 0 Warning，`tools/lsx_gate.py` 复跑 7 passed / 0 failed。详见 [Linux二进制100%兼容-T106-用户态文件系统写能力-选型与判据](Linux二进制100%兼容-T106-用户态文件系统写能力-选型与判据.md) §4。
 
-**边界**：写是「按路径每块重新解析」，没有真实 inode（unlink/rename 后旧 fd 仍按路径快照）；`O_EXCL` 只在 ABI 层先 stat，非原子；ramfs 每文件 512 B / 8 文件 / 16 目录，`p_ensure_parents` 自动建父目录；无权限模型（uid/gid 恒 0）；`copy_file_range`/`splice`/`sendfile`/AIO 写仍 `-EROFS`/`-EOPNOTSUPP`；`fallocate` 不做真实块预留；`ls -l` 目录 size 655360 是既有 littlefs `lfs_stat` 现象；`lxstat enosys=1` 是 busybox 自带探测；读数来自 QEMU 不是真机。
+**边界**：写是「按路径每块重新解析」，没有真实 inode（unlink/rename 后旧 fd 仍按路径快照）；`O_EXCL` 只在 ABI 层先 stat，非原子；ramfs 每文件 512 B / 8 文件 / 16 目录，`p_ensure_parents` 自动建父目录；无权限模型（uid/gid 恒 0）；`copy_file_range`/`splice`/`sendfile`/AIO 写仍 `-EROFS`/`-EOPNOTSUPP`；`fallocate` 不做真实块预留；`ls -l` 目录 size 655360 是既有 littlefs `lfs_stat` 现象；`lxstat enosys=1` 在 T106 当时被记为 busybox 自带探测，**T107 已订正并修复**（真实号 99 `set_robust_list`，见 §5.38）；读数来自 QEMU 不是真机。
+
+### 5.38 LASX 向量上下文保存与 `lxstat enosys=1` 修复（T107，2026-12-23）
+
+**缺口**：§5.31 的 LSX 只保存 128 位的 `$vr0..$vr31`，`EUEN.ASXE` 保持 0，真实 LASX 指令落 `Ecode=13 INE`；T105/T106 的 `lxstat` 读数是 `enosys=1`，当时被解释成「busybox 自带探测」，实际是失败环写死占位符 `0xFFFFFFFF` 把号抹掉了。
+
+**LASX 入帧**（帧长从 LSX 档 1040 涨到 **2080**）：
+
+- 布局：GPR 0..255、FPR 256..511、FCSR 512、LSX 528..1039（`528 + 16*i`）、**LASX 槽区 1040..2079**（32 个寄存器 × 32 字节）；`arkrtos_port.c` 对应 `LA_FR_SIZE (2080u)` / `LA_FR_WORDS (260u)`。
+- `xvst`/`xvld` 硬性要求 32 字节对齐：保存与恢复各用一条对齐算式 `addi.d $t0, $base, 1056; srli.d $t0, $t0, 5; slli.d $t0, $t0, 5`（基址 32 对齐得 1056、偏 16 得 1040，两种帧基址都落 32 对齐槽区；最大偏移 992+32 不越界），随后各 32 条 `xvst`/`xvld $xrN, $t0, 32*N`；`$t0` 原值已在帧偏移 88 保存，借用安全。
+- EUEN：`start.S` 与次核入口 `arkrtos_smp_secondary_entry` 在 LASX 档置 `ASXE`（`ori $t1/$t2, $zero, 0x4`）；LSX 段仍只置 SXE（`0x2`）。
+- 立即数上限：`addi.d` 的 12 位有符号立即数上限是 2047，2080 直接溢出；开帧/撤帧/由帧算原 sp 改为 `LA_FRAME_OPEN`/`LA_FRAME_CLOSE`/`LA_FRAME_OFF` 三个宏，LASX 档拆成 2047+33 两步（只用目标寄存器，不借临时寄存器），LSX 及以下档仍是一条指令。
+- 栈：帧在任务栈上（`eentry` 与 `arkrtos_port_switch_task_inline` 都 `sp -= LA_FRAME_BYTES`），2080 字节超过原来 512 字（2048 字节）栈，example 夹具的 `TASK_STACK_WORDS`、`s_fcsr_stack_a/b`、`s_lsx_stack_a/b`、`STKGUARD_STACK_WORDS`、`s_lasx_stack_a/b` 全部调到 1024 字，`ARKRTOS_TIMER_TASK_STACK_WORDS` 512→1024 并重新生成板级头。
+- 开关：`ARKRTOS_USE_LASX`（`arkrtos_config.h` 裸默认 0，`(ARKRTOS_USE_LASX == 1) && (ARKRTOS_USE_LSX == 0)` → `#error`）；`Kconfig.qemu_loongarch64` 新增 `config ARKRTOS_USE_LASX`，`config/qemu_loongarch64_defconfig` 加 `ARKRTOS_USE_LASX=y`，`tools/kconfig/genboard.py` guard 列表加 LASX（生成头 `#ifndef` 默认 1，`-DARKRTOS_USE_LASX=0` 可无告警压回）。
+
+**`lxstat enosys=1` 根因与修法**：诊断探针 `exec /mnt/ram/busybox echo hi` 后 `lxstat` 的失败环最后两条是 `nr 99 set_robust_list ret -38 arg 2021a100 00000018 00000000` 与 `nr 78 ? ret -2 ...`——真实未实现号是 **99 `set_robust_list`**（musl 启动无条件调用，len=24）。`set_robust_list`/`get_robust_list` 的 `case`、`lx_robust_set`/`lx_robust_get`、`s_robust_head/len` 数组与 `LX_ROBUST_LIST_LIMIT`/`LX_ROBUST_HEAD_MIN` 宏全在 `#if (ARKRTOS_USE_LINUX_FUTEX == 1)` 块里，而 `qemu_loongarch64` 未开 futex 档（默认 0）→ 号 99 落 `lx_dispatch` default 回 `-ENOSYS`；default 分支写死 `lx_note_fail(0xFFFFFFFFu, ...)`，把号记成 `nr 4294967295`，才被误读成「busybox 自带探测」。修法：把登记路径（数组、宏、`lx_robust_set`/`lx_robust_get`、两个 `case`）移出 FUTEX 档无条件编译；`lx_robust_exit`（退出时按链标 `FUTEX_OWNER_DIED`）仍留 FUTEX 档；`arkrtos_linux_abi_on_task_exit` 两个分支与 `arkrtos_linux_abi_reset` 在 FUTEX 块后无条件清 `s_robust_head/len`（任务号会被复用）；default 失败环改记 `num`（真实号）。
+
+**宿主测试**：`t_t107` 覆盖 `set_robust_list` 参数校验（长度不足/未对齐/空指针 → `-22`、正常 → `0`）、`get_robust_list` 查自己回读链头与长度、查别的 pid → `-3`、`on_task_exit(7)` 后回读为 0 且槽清零；原「未知号记成 0xFFFFFFFF」断言订正为真实号 300。五档宿主 `-Wall -Wextra -Werror` 0 Warning / 0 failed：default 14437 / fork 16973 / 64 14667 / socket 23832 / 64sock 23378 checks。
+
+**QEMU 读数**（同一签名 Debian 官方 `busybox-static` 2,111,248 B，sha256 `a66abe2d…62503d4`，执行路径 `/mnt/ram/busybox`；`WIN_VA=0x120000000 EXTRA_CFLAGS="-DARKRTOS_LINUX_ABI_SYSSTAT=1"`，板级默认 LSX + LASX）：
+
+- `tools/lsx_gate.py` **8 passed / 0 failed**（`switch-default` / `board-enable` / `frame-size` / `euen` / `parser-selfcheck` / `default-build` / `off-build` / `lasx-off-build`），三档构建 0 Warning；默认档读数两条 `[lsx] pre bad=0`、两条 `[lasx] pre bad=0`、`[lsx] A bad=0 rounds=50 | B bad=0 rounds=50 -> PASS (vr0..vr31 per task)`、`[lasx] A bad=0 rounds=50 | B bad=0 rounds=50 -> PASS (xr0..xr31 per task across switches)`、`[fcsr]` PASS；关 LASX 档（`-DARKRTOS_USE_LASX=0`）0 条 `[lasx]` 且 `[lsx]` PASS 仍在；关 LSX 档（`-DARKRTOS_USE_LSX=0 -DARKRTOS_USE_LASX=0`，只传 LSX=0 会被依赖 `#error` 拦下）0 条 `[lsx]`/`[lasx]`。
+- `exec /mnt/ram/busybox echo hi` → `hi`、`exit code 0`；随后 `lxstat: handled=15 enosys=0 efault=0 other=1 mprotect=1`，逐条 `nr 214 brk x5 / nr 96 set_tid_address x1 / nr 99 set_robust_list x1 / nr 293 rseq x1 / nr 261 prlimit64 x1 / nr 278 getrandom x1 / nr 78 ? x1 / nr 226 mprotect x1 / nr 167 ? x1 / nr 174 getuid x1 / nr 64 write x1 / nr 94 exit_group x1`，失败环只剩 `nr 78 ? ret -2`；全程 `app fault` 0 条。
+
+**边界**：LASX 只保存/恢复 `$xr0..$xr31` 寄存器内容，不含其它 LASX 控制/状态寄存器，不声称内核内使用 LASX；帧 2080 要求任务栈 ≥ 2080 字节（未调栈的配置开 LASX 可能栈溢出，靠裸默认 0 兜住）；futex 关档时无 robust 退出清理（无 `FUTEX_OWNER_DIED` 可表达），登记与回读成立；其它未实现号仍回 `-ENOSYS` 并记真实号；读数来自 QEMU 不是真机。详见 [Linux二进制100%兼容-T107-LASX向量上下文与lxstat-enosys修复-选型与判据](Linux二进制100%兼容-T107-LASX向量上下文与lxstat-enosys修复-选型与判据.md) §4。
 
 ### 5.32 ELF 演示任务的 4 KB 栈不够（2026-11-21）
 

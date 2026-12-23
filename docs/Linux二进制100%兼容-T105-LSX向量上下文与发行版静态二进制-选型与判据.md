@@ -107,3 +107,11 @@
 - 关 LSX 负对照（同一签名 busybox，`-DARKRTOS_USE_LSX=0 -DARKRTOS_LINUX_ABI_SYSSTAT=1` + `WIN_VA=0x120000000` 镜像）：`exec /mnt/ram/busybox echo ark-lsx-ok` 未打印 `ark-lsx-ok`、无 `finished`/exit code，持续落显式故障 `[LA64U] app fault ecode=16(other) badv=0x00000000 era=0x20005958 plv=3`，伴随 `full era=0x00000001_0x20005958`（即 `0x120005958`）；日志计 `app fault` 1588 条（窗口截断）。
 - 局部校验：`ci_gate.check_encoding_eol()` → `ok encoding` / `ok mixed-eol`；`check_doc_index()` → `ok doc-index all 212 docs pages are indexed (zh + en)`。
 - 未跑：全量 `ci_gate` 与 13 档覆盖率并集（按 §1.2 等用户明确确认）；未改 `coverage_gate.py` / `coverage_baseline.json`。
+
+---
+
+## 5. 后续订正（T107，不改 §2 判据数值）
+
+- 本文 §4 把 `lxstat enosys=1` 读作「busybox 自带探测」并记成 `nr 4294967295`，属误读：真实未实现号是 99 `set_robust_list`（musl 启动无条件调用，`ARKRTOS_USE_LINUX_FUTEX` 关档时落 dispatch default 回 `-ENOSYS`），旧失败环写死占位符 `0xFFFFFFFF` 把号抹掉了。T107 把 `set_robust_list`/`get_robust_list` 移出 FUTEX 档、失败环改记真实号后，同一份签名 busybox 复跑 `lxstat handled=15 enosys=0 efault=0 other=1 mprotect=1`（见 [T107](Linux二进制100%兼容-T107-LASX向量上下文与lxstat-enosys修复-选型与判据.md) §4 与 [QEMU模拟器移植与验证](QEMU模拟器移植与验证.md) §5.38）。
+- 本文 §4 把 LASX（`$xr0..$xr31`）列为「不保存、`EUEN.ASXE=0`、用到落 `Ecode=13 INE`」的边界，T107 起已按任务保存（开关 `ARKRTOS_USE_LASX`，`qemu_loongarch64` 板级默认 1，帧 1040 -> 2080，`EUEN.ASXE` 置位），关 LASX 档时仍保持原边界。
+- §2 判据数值与本文其余读数原样保留。

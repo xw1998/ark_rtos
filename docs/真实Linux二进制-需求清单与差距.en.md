@@ -262,8 +262,7 @@ instrument before trusting the instrument**.
 4. FCSR (rounding mode and exception-enable bits) **is saved per task now** (§5.5:
    QEMU PASS plus a control run with the save/restore lines removed that prints
    FAIL). **LSX (`$vr0..$vr31`) is saved per task since 2026-11-21** (§5.7, switch
-   `ARKRTOS_USE_LSX`, bare default 0, board default 1 on `qemu_loongarch64` since T105, frame 528 -> 1040); LASX (`$xr0..$xr31`) is still
-   **not saved** and a real LSX instruction raises an explicit `Ecode=13 INE`.
+   `ARKRTOS_USE_LSX`, bare default 0, board default 1 on `qemu_loongarch64` since T105, frame 528 -> 1040); **LASX (`$xr0..$xr31`) is saved per task since T107** (§5.38, switch `ARKRTOS_USE_LASX`, bare default 0, board default 1 on `qemu_loongarch64`, frame 1040 -> 2080).
 5. The upload path measures 2 151-2 240 B/s, so 623 760 B takes 278-339 s. It goes over
    the serial console instead of "embedded into the image" because the 2 MB flash
    window / 512 KB kernel pool geometry cannot hold this binary (see the header of
@@ -360,8 +359,9 @@ The built-in fixture still passes in the same profile: `[tls] finished after
    static local-exec path does not need it); the repo's own `ld-ark.so` does it
    now (2026-11-21, §5.6). `set_tid_address` (number
    96) **is implemented**: it only reports the caller's tid and writes nothing to
-   user memory (this kernel has only the WAIT/WAKE futex tier and no robust list,
-   so the registered pointer has no consumer).
+   user memory (this kernel has only the WAIT/WAKE futex tier; robust-list registration
+   can be set and read back since T107, but without the futex tier exit-time cleanup
+   does not run, so the registered pointer has no consumer).
 3. When the `PT_TLS` block is fully image-backed we do **not** build a TLS block
    for the program; that is its own C runtime's job.
 
@@ -429,9 +429,7 @@ entry) and the one restore-only site (`arkrtos_port_resume_task`, which never sa
 were each verified in the disassembly.
 
 **LSX landed on 2026-11-21** (§5.7): `$vr0..$vr31` are saved per task, switch
-`ARKRTOS_USE_LSX`, bare default 0, board default 1 on `qemu_loongarch64` since T105, frame 528 -> 1040. **Still not done** is LASX
-(`$xr0..$xr31`): `EUEN.ASXE` is deliberately left 0, so a real LASX instruction
-raises `Ecode=13 INE` — an explicit fault, not a silent wrong answer.
+`ARKRTOS_USE_LSX`, bare default 0, board default 1 on `qemu_loongarch64` since T105, frame 528 -> 1040. **LASX (`$xr0..$xr31`) is saved per task since T107** (§5.38): switch `ARKRTOS_USE_LASX`, bare default 0, board default 1 on `qemu_loongarch64`, frame 1040 -> 2080, `EUEN.ASXE` set; with LASX off, ASXE stays 0 and a real LASX instruction raises `Ecode=13 INE` — an explicit fault, not a silent wrong answer.
 
 ---
 
@@ -492,18 +490,15 @@ against its own pattern. After 50 rounds both sides report `bad == 0`.
 | --- | --- |
 | Switch | `ARKRTOS_USE_LSX` (bare default 0, requires `ARKRTOS_USE_FPU=1`; otherwise a compile-time `#error`; since T105 the `qemu_loongarch64` board default is 1 via a guard-form generated header, and `-DARKRTOS_USE_LSX=0` forces it back to 0) |
 | Frame layout | GPR/ERA/PRMD `0..255`; FPR `256..511` + FCSR@512; vector area **`528 + 16*i` -> `$vr{i}`**, frame length **1040** |
-| `EUEN` | bit0 FPE (already set) + **bit1 SXE = 1**; bit2 **ASXE deliberately 0** |
+| `EUEN` | bit0 FPE (already set) + **bit1 SXE = 1**; bit2 ASXE stays 0 in the LSX profile and is set in the LASX profile since T107 (see §5.38) |
 | QEMU reading | two `[lsx] pre bad=0 ...` lines (control: load and store immediately, no switch) + `[lsx] A bad=0 rounds=50 \| B bad=0 rounds=50 -> PASS (vr0..vr31 per task across switches)` |
 | Negative control | flipping both `#if (ARKRTOS_USE_LSX == 1)` to `#if 0` gives `bad=50` / `bad=49` FAIL while `pre` stays `bad=0` (the failure is exactly the switch path); reverted afterwards |
 | Bare default profile | with fixed `SOURCE_DATE_EPOCH` and `--strip-debug` the sha256 equals the pre-switch image (`3e6858e8...`), i.e. **byte-identical** (reading before T105; since T105 the change is the `qemu_loongarch64` board default, the bare default stays 0) |
 | Distribution binary (T105) | the unpacked Debian official `busybox-static_1.38.0-3+b2_loong64` (signed, 2,111,248 B) on the board-default-LSX image: `echo ark-lsx-ok` prints `ark-lsx-ok`, the no-arg usage prints `BusyBox v1.38.0 (Debian 1:1.38.0-3+b2) multi-call binary.`, `cat /mnt/ram/hello.txt` prints `ark la64 vfs ok`; all three end with `finished after 0 ms (space 1, exit code 0)`, zero `app fault` lines; `lxstat handled=20 enosys=1 efault=0 other=2 mprotect=1`; the LSX-off control on the same busybox still faults with `app fault ecode=16 era=0x120005958` |
-| Gate | `tools/lsx_gate.py`, seven items (`switch-default` / `board-enable` / `frame-size` / `euen` / `parser-selfcheck` / `default-build` / `off-build`); since T105 the default build must emit two `[lsx]` pre lines, the cross-switch PASS line and the `[fcsr]` PASS line, while `-DARKRTOS_USE_LSX=0` must emit zero `[lsx]` lines with `[fcsr]` PASS still present |
+| Gate | `tools/lsx_gate.py`, seven items (`switch-default` / `board-enable` / `frame-size` / `euen` / `parser-selfcheck` / `default-build` / `off-build`; since T107 eight items, adding `lasx-off-build` and checking `[lsx]`/`[lasx]` both ways, see §5.38); since T105 the default build must emit two `[lsx]` pre lines, the cross-switch PASS line and the `[fcsr]` PASS line, while `-DARKRTOS_USE_LSX=0` must emit zero `[lsx]` lines with `[fcsr]` PASS still present |
 
-**Boundaries**: since T105 the `qemu_loongarch64` board enables LSX by default (Kconfig `ARKRTOS_USE_LSX` + defconfig=y + genboard guard header) and `-DARKRTOS_USE_LSX=0` forces it off; the user-mode filesystem has been writable since T106 (write applets have busybox readings, see T106 section 4) and `lxstat enosys=1` is busybox's own probe, not frozen to 0; LASX is still not saved (`ASXE = 0`; a real `xv` instruction raises
-`Ecode=13 INE`, and `xvst` needs 32-byte alignment while the frame base only
-guarantees 16); every task stack grows by 512 bytes, judged by the caller's headroom;
-the readings come from QEMU, not silicon. Details in
-[QEMU模拟器移植与验证](QEMU模拟器移植与验证.md) §5.31 (Chinese page).
+**Boundaries**: LASX is saved per task since T107 (§5.38: switch `ARKRTOS_USE_LASX`, bare default 0, board default 1 on `qemu_loongarch64`, frame 1040 -> 2080, `EUEN.ASXE` set, slot area 32-byte aligned; with LASX off, ASXE stays 0 and a real `xv` instruction raises `Ecode=13 INE`); every task stack grows by 512 bytes, judged by the caller's headroom (plus 1024 bytes with LASX on, stack must be >= 2080 bytes); since T105 the `qemu_loongarch64` board enables LSX by default (Kconfig `ARKRTOS_USE_LSX` + defconfig=y + genboard guard header) and `-DARKRTOS_USE_LSX=0` forces it off; the user-mode filesystem has been writable since T106 (write applets have busybox readings, see T106 section 4); T107 correction: the `lxstat enosys=1` read in T105/T106 was not busybox's own probe but syscall 99 `set_robust_list` falling into the default branch with the futex tier off and the old failure ring rewriting it as `0xFFFFFFFF`; after T107 moved `set/get_robust_list` out of the FUTEX guard and recorded the real number, the same busybox reran `lxstat handled=15 enosys=0 efault=0 other=1 mprotect=1` (§5.38); the readings come from QEMU, not silicon. Details in
+[QEMU模拟器移植与验证](QEMU模拟器移植与验证.md) §5.31 / §5.38 (Chinese page).
 
 ---
 
@@ -638,8 +633,10 @@ Three rules:
 
 - **Negative returns only**: successful calls do not enter the ring (the 8 slots would
   otherwise be flushed by `write`/`brk`). Unknown numbers take the other path - they show
-  up in the histogram's `enosys`/`overflow` and are also recorded once as `0xFFFFFFFF`, so
-  "we do not know this number" can be matched to a `ret` as well.
+  up in the histogram's `enosys`/`overflow` and are also recorded once under the real
+  normalised number (before T107 the ring wrote a fixed `0xFFFFFFFF` placeholder, which
+  collapsed every unknown number into one value and caused the `lxstat enosys=1`
+  misreading), so "we do not know this number" can be matched to a `ret` as well.
 - **Ring with overwrite, never silently dropped**: `fail_slots()` is how many are present
   (<= 8), `fail_count()` is the monotonic total; if they differ the ring has wrapped and
   `lxstat` prints `last N of M`.
@@ -729,7 +726,8 @@ check compiles to 2736 B of text instead of 2792 B. Kernel side 0 B,
    Since T105 the `qemu_loongarch64` board enables LSX by default and the Debian official `busybox-static` 1.38.0-3+b2 (loong64)
    has produced `echo`/no-arg/`cat` stdout with exit code 0 and `lxstat efault=0` (§5.7).
    Static TLS placement (§5.4), FCSR (§5.5) and LSX vector registers (§5.7) all have
-   readings now; only LASX (`$xr0..$xr31`) is still unsaved, raising `Ecode=13 INE`.
+   readings now; since T107 LASX (`$xr0..$xr31`) is saved too (frame 2080, `EUEN.ASXE`
+   set, §5.38), and the same busybox reran `lxstat handled=15 enosys=0 efault=0 other=1 mprotect=1`.
    Since T106 the user-mode filesystem is writable: `ark_vfs_write_at` / `arkrtos_vfs_write_at` facades + a littlefs `write_at` callback, `open` write intents, `write`/`pwrite`/`SEEK_END`/`access(W_OK)`/`fallocate` are wired, and the same busybox ran `mkdir`/`echo >`/`cat`/append/`ls -l`/`cp`/`mv`/`rm`/`rmdir` all with exit code 0; still no real inodes (old fds follow the path snapshot after unlink/rename), `O_EXCL` is not atomic, no permission model (see [T106](Linux二进制100%兼容-T106-用户态文件系统写能力-选型与判据.md) section 4).
 3. The `[lxstat]` numbers are **synthetic** (currently the signal demo's 7), not a real profile.
 4. The probe does not parse `PT_NOTE` or `.gnu.attributes` (ABI flags), and the

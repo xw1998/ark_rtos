@@ -66,3 +66,115 @@
 - 回填：本判据 §4；`docs/欠账盘点.md`（blob 法）；路线图（CRLF）；`docs/已知限制.md`/`.en.md`；`docs/QEMU模拟器移植与验证.md`/`.en.md`；`docs/功能开关.md`/`.en.md`；`docs/真实Linux二进制-需求清单与差距.md`/`.en.md`；T105/T106 相关表述订正；如加证据行则同步 `tools/evidence_levels.tsv` 与 `docs/验证载体分级.md` 中英。
 
 ## 4. 实现附记（读数后填写，不改 §2 判据数值）
+
+### 4.1 实现落点
+
+- `arkrtos_context.S`：`LA_FRAME_BYTES` 在 LASX 档为 2080（`arkrtos_port.c` 同步 `LA_FR_SIZE (2080u)` / `LA_FR_WORDS (260u)`，`arkrtos_port.c` 走 blob 法提交，不带用户 WIP）；`LA_FP_SAVE`/`LA_FP_RESTORE` 在 FCSR 之前插入 LASX 段（对齐算式 `addi.d $t0,$base,1056; srli.d $t0,$t0,5; slli.d $t0,$t0,5` + 32 条 `xvst`/`xvld $xr{i}, $t0, 32*i`）；`start.S` 与次核入口 LASX 段置 `EUEN.ASXE`（0x4），LSX 段仍只置 SXE（0x2）。
+- 开关：`arkrtos_config.h` 新增 `ARKRTOS_USE_LASX` 裸默认 0，`LASX=1 && LSX=0` 直接 `#error`；`Kconfig.qemu_loongarch64` 新增 `config ARKRTOS_USE_LASX`，`config/qemu_loongarch64_defconfig` 加 `ARKRTOS_USE_LASX=y`，`tools/kconfig/genboard.py` guard 列表加 `ARKRTOS_USE_LASX` 并重新生成 `board/qemu_loongarch64/arkrtos_board_config.h`。
+- 栈：`example/qemu_loongarch64/main.c` `TASK_STACK_WORDS 1024u`、`s_fcsr_stack_a/b`、`s_lsx_stack_a/b`、`STKGUARD_STACK_WORDS 1024u`、`s_lasx_stack_a/b` 各 1024 字；`config/qemu_loongarch64_defconfig` `ARKRTOS_TIMER_TASK_STACK_WORDS=1024`。
+- 夹具：`LASX_ROUNDS 50`、`LASX_WORDS 256`，`lasx_load_all`/`lasx_store_all`/`lasx_fill_pattern`/`lasx_self_loop`/`task_lasx_a/b`（与 LSX 夹具同构，两个任务各一份不同图案，注册优先级 17）。
+- `arkrtos_linux_abi.c`：`s_robust_head/len`、`LX_ROBUST_LIST_LIMIT`/`LX_ROBUST_HEAD_MIN`、`lx_robust_set`/`lx_robust_get` 与 dispatch 两个 `case` 移出 `#if (ARKRTOS_USE_LINUX_FUTEX == 1)` 无条件编译；`lx_robust_exit` 仍留 FUTEX 档；`arkrtos_linux_abi_on_task_exit` 两分支与 `arkrtos_linux_abi_reset` 无条件清槽；default 分支 `lx_note_fail(0xFFFFFFFFu, ...)` 改为 `lx_note_fail(num, ...)`。
+- 宿主测试：新增 `t_t107`（`set_robust_list` 长度不足/未对齐/空指针 → `-22`、正常 → `0`；`get_robust_list` 回读与跨 pid `-3`；`on_task_exit(7)` 后回读为 0 且槽清零），原「未知号记成 0xFFFFFFFF」断言订正为真实号 300。
+- `tools/lsx_gate.py`：扩为八项，新增 `lasx-off-build`（`-DARKRTOS_USE_LASX=0` 重建 + QEMU）；关 LSX 档（`off-build`）同时传 `-DARKRTOS_USE_LSX=0 -DARKRTOS_USE_LASX=0`（只传 LSX=0 会命中 §2.1 刻意保留的依赖 `#error`）；`judge_lsx(text, need_lasx=True)` 参数化，关 LASX 档传 `False`。
+
+### 4.2 读数
+
+**宿主五档（`-Werror`，0 Warning）**：
+
+```
+== linuxabi rc=0 == LINUX-ABI HOST OK 14437 checks, 0 failed
+== linuxabifork rc=0 == LINUX-ABI HOST OK 16973 checks, 0 failed
+== linuxabi64 rc=0 == LINUX-ABI HOST OK 14667 checks, 0 failed
+== linuxabisocket rc=0 == LINUX-ABI HOST OK 23832 checks, 0 failed
+== linuxabi64sock rc=0 == LINUX-ABI HOST OK 23378 checks, 0 failed
+```
+
+**`tools/lsx_gate.py`（默认 + 关 LSX + 关 LASX 三档构建 0 Warning）**：
+
+```
+PASS  switch-default           LSX/LASX 默认 0 + 两条 #error 依赖检查都在
+PASS  board-enable             Kconfig 符号 + defconfig=y（LSX 与 LASX）+ 生成头 guard 为 1 + genboard --check 通过
+PASS  frame-size               帧长 LASX 2080 / LSX 1040；vst/vld 各 32 条覆盖 528 + 16*i；xvst/xvld 各 32 条覆盖 32*i (xr0..xr31, 32-byte slots)，对齐算式保存/恢复各 1 次
+PASS  euen                     开机与次核入口：LSX 段只置 SXE、LASX 段置 ASXE
+PASS  parser-selfcheck         开档好日志判绿 + 8 种坏法全判红；关档好日志判绿 + 4 种坏法全判红
+      | [lsx] pre bad=0 out0=2779054080 pat0=2779054080 out16=3048542224 pat16=3048542224
+      | [lsx] pre bad=0 out0=1515847680 pat0=1515847680 out16=1246367760 pat16=1246367760
+      | [lasx] pre bad=0 out0=3284336640 pat0=3284336640 out32=3823312928 pat32=3823312928
+      | [lasx] pre bad=0 out0=1010565120 pat0=1010565120 out32=471605280 pat32=471605280
+      | [lsx] A bad=0 rounds=50 | B bad=0 rounds=50 -> PASS (vr0..vr31 per task across switches)
+      | [lasx] A bad=0 rounds=50 | B bad=0 rounds=50 -> PASS (xr0..xr31 per task across switches)
+PASS  default-build            默认档 QEMU 实跑：LSX 与 LASX 各两条 pre bad=0 + 一条跨切换 PASS + [fcsr] PASS
+PASS  off-build                关档 QEMU 实跑：0 条 [lsx]/[lasx]、[fcsr] PASS 仍在
+PASS  lasx-off-build           关 LASX 档 QEMU 实跑：0 条 [lasx]、[lsx] PASS 与 [fcsr] PASS 仍在
+------------------------------------------------------------
+8 passed, 0 failed
+LSX-GATE OK
+```
+
+**QEMU SYSSTAT 镜像（`WIN_VA=0x120000000 EXTRA_CFLAGS="-DARKRTOS_LINUX_ABI_SYSSTAT=1"`，0 Warning；同一份签名 Debian 官方 busybox，sha256 `a66abe2d…62503d4`）**：
+
+```
+=== CMD: exec /mnt/ram/busybox echo hi ===
+hi
+[ELF] /mnt/ram/busybox: finished after 20 ms (space 0, exit code 0)
+=== CMD: lxstat ===
+lxstat: handled=15 enosys=0 efault=0 other=1 mprotect=1
+  nr 214 brk                x5
+  nr  96 set_tid_address    x1
+  nr  99 set_robust_list    x1
+  nr 293 rseq               x1
+  nr 261 prlimit64          x1
+  nr 278 getrandom          x1
+  nr  78 ?                x1
+  nr 226 mprotect           x1
+  nr 167 ?                x1
+  nr 174 getuid             x1
+  nr  64 write              x1
+  nr  94 exit_group         x1
+fail: last 1 of 1 negative returns (oldest first)
+  nr  78 ?                ret -2 arg ffffff9c 201c2080 203faee0
+```
+
+全程 `app fault` 0 条。满足 §2.5：`enosys=0`、`efault=0`、`mprotect=1`，失败环不再有 `nr 99 set_robust_list` 与 `nr 4294967295`，`nr 99 set_robust_list x1` 计入 `handled`。
+
+**T106 写 applet 回归（同一 SYSSTAT 镜像、同一签名 busybox）**：
+
+```
+=== CMD: exec /mnt/ram/busybox mkdir /mnt/ram/d1 ===
+[ELF] /mnt/ram/busybox: finished after 0 ms (space 0, exit code 0)
+=== CMD: exec /mnt/ram/busybox sh -c "echo ark-t107 > /mnt/ram/d1/f.txt" ===
+[ELF] /mnt/ram/busybox: finished after 20 ms (space 0, exit code 0)
+=== CMD: exec /mnt/ram/busybox cat /mnt/ram/d1/f.txt ===
+ark-t107
+[ELF] /mnt/ram/busybox: finished after 20 ms (space 0, exit code 0)
+=== CMD: exec /mnt/ram/busybox ls -l /mnt/ram/d1 ===
+total 1
+-rw-r--r--    0 0        0                9 Jan  1 00:00 f.txt
+[ELF] /mnt/ram/busybox: finished after 20 ms (space 0, exit code 0)
+=== CMD: lxstat ===
+lxstat: handled=24 enosys=0 efault=0 other=7 mprotect=1
+fail: last 7 of 7 negative returns (oldest first)
+  nr  78 ?                ret -2 arg ffffff9c 201c2080 203faee0
+  nr 113 clock_gettime      ret -22 arg 00000005 203fbcf8 00000000
+  nr  29 ioctl              ret -25 arg 00000001 802c542a 203fbcc8
+  nr  29 ioctl              ret -25 arg 00000001 802c542a 203fb958
+  nr  56 openat             ret -2 arg ffffff9c 201a86b0 00000000
+  nr  56 openat             ret -2 arg ffffff9c 201a8690 00000000
+  nr  56 openat             ret -2 arg ffffff9c 201bd748 00080000
+```
+
+`mkdir`/`sh -c "echo >"`/`cat`/`ls -l` 四条均 exit code 0（`cat` 回读 `ark-t107`、`ls -l` 显示 9 字节），`app fault` 0 条，`lxstat` 仍 `enosys=0`、`efault=0`；证明 T106 写路径未回归，且 T107 改动后 `enosys` 仍为 0。
+
+### 4.3 实测踩坑
+
+- `addi.d` 12 位有符号立即数上限是 **2047**（不是 2048）：直接写 `addi.d $sp, $sp, -2080` 报 `Fatal error: Immediate overflow. arg: -2080`，改写 `2048` 仍报 `Immediate overflow. arg: 2048`；新增 `LA_FRAME_OPEN`/`LA_FRAME_CLOSE`/`LA_FRAME_OFF` 宏按 `LA_FRAME_BYTES > 2047` 拆成 `2047 + 余数`（LASX 档 `-2047` 再 `-33` / `+2047` 再 `+33`），替换全部 8 处（eentry SMP 开/关帧、eentry 主开帧、`$t0=$sp+帧长`、次核入口 `$t1`、嵌套 `$sp,$s1`、`arkrtos_port_switch_task_inline` 开帧与其 `$t0`）；宏只用现成的 `$t0`，不借临时寄存器，eentry 入口活寄存器不被破坏。
+- `lsx_gate` 首轮 `euen` FAIL：`re.search` 命中的首个 LASX 块是保存段而不是次核入口 → 改 `re.findall` 任一 LASX 块含 `ori $t2,$zero,0x4` + `csrwr $t1,0x2`。
+- `lsx_gate` `off-build` FAIL：单独传 `-DARKRTOS_USE_LSX=0` 会命中 `LASX=1 && LSX=0` 的 `#error`（板级默认 LASX=1）→ 关 LSX 档必须同时传 `-DARKRTOS_USE_LASX=0`，docstring 与用例已写明。
+- `lsx_gate` `lasx-off-build` FAIL：关 LASX 档的 `[lsx]` 判据误调了要求 LASX 的 `judge_lsx` → 参数化 `judge_lsx(text, need_lasx=True)`，关 LASX 档传 `False`。
+
+### 4.4 未跑 / 边界
+
+- 全量 `ci_gate` 与 13 档覆盖率并集**未跑**（按 §1.2 等用户明确确认）；未改 `tools/coverage_gate.py`、`tools/coverage_baseline.json`、未 `--update`（基线 97.60 不变）。
+- 关 LASX 档（`-DARKRTOS_USE_LASX=0`）不生成 `xvst`/`xvld`、不置 ASXE，`[lasx]` 读数 0 条而 `[lsx]`/`[fcsr]` 仍 PASS，证明 `[lasx]` 读数来自开关。
+- 本批读数来自 QEMU，不是真机；帧 2080 的栈要求由板级开关与 example 栈调大兜住（§1.2 第 3 条）。
+- `ci_gate.check_encoding_eol()` 与 `check_doc_index()` 通过（见回填提交说明）。
