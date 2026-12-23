@@ -93,4 +93,10 @@
   - 最终 `SMP-SYM-GATE OK (static anchors + object symbols + QEMU -smp 2 user task on secondary core + cross-core exit_group)`（退出码 0）。
   - **诚实记录间歇**：修复后复跑该门禁共 6 次——1 次 `SMP-SYM-GATE OK`（上述），5 次失败，失败形态各不相同：4 次报「缺少 [sig] PASS; 串口出现 FAIL」，1 次早期 `FATAL`（完整档读数几乎全缺）；另有 3 次直接抓完整串口：1 次停在 `[pipe] PASS` 之后无新输出（挂起），2 次停在 `kill: switch did not take (id=21) -> entry returns`。这些停点每次不同，属 T103 判据文档 §4 已记载的 smp-sym 门禁既有间歇（约 1/30 在 `[B] woke, round≈157` 挂起）；本批只改判据解析与 POSIX 夹具栈，不声称修复该间歇（§1.2 第 3 条已写明）。
 - `ci_gate.check_encoding_eol()`、`ci_gate.check_doc_index()` 通过（见回填提交）。
-- 本批读数来自 QEMU（L2），不是真机；未跑全量 `ci_gate` 与 13 档覆盖率并集（须用户确认）。
+- 本批读数来自 QEMU（L2），不是真机；全量 `ci_gate` 与 13 档覆盖率并集见 §4.3（2026-12-23 用户确认后复跑）。
+
+### 4.3 全量门禁与 13 档覆盖率并集（2026-12-23 用户确认后复跑）
+
+- `ci_gate.py --jobs 8 --timeout 2400` → **137 passed / 6 failed / 0 skipped（local profile）：`smp-sym`、`posix-rw` 已由 T108 修复转绿，`coverage-host` 83 个宿主模块达到钉住的下限、`warn-clean`/`la64-build`（0 warning / 0 error）均 ok；6 项失败 = 既有预期的 `api-doc`（用户 17 个 WIP 头文件 stale）+ 用户「先不管」的 4 项 WIP 门禁（`arkvm` `ck=24012`、`crypto` `vm run /mnt/ram/hello_arkvm.bad`、`net-virtio` pcap 缺 echo seq 2/3、`icount-stack` 非演示任务栈底被踩 task 17）+ `analyzer` 环境假红（本次调用把 `ARK_ANALYZER_CC` 设成了 PATH 上不存在的名字，`find_cc()` 直接采用该值致 `subprocess` 抛 `WinError 2`、0.2 s 失败；改指本机真实 riscv64 GCC 10.2.0 后单独复跑 `tools/analyzer_gate.py` → `ANALYZER-GATE OK (70 TU, 0 diagnostic, 2 self-check probes fired)`，未重跑第二次全量门禁）**。
+- 13 档覆盖率并集（`arkrtos_linux_abi.c`）**24136/24594 = 98.1378%**，未覆盖 458 行，与 T107 读数持平（本批不改 `kernelsrc` 生产代码，预期不变，实测一致）；未改 `tools/coverage_gate.py` / `tools/coverage_baseline.json`、未 `--update`。逐档：`linuxabi` 91.39%、`linuxabifork` 93.43%、`linuxabi64` 91.48%、`linuxabioff` 空档、`linuxabifutex` 94.08%、`linuxabifilemap` 91.55%、`linuxabiselect` 94.62%、`linuxabisocket` 97.65%、`linuxabi64sock` 97.37%、`linuxabisched` 91.55%、`linuxabiarm` 9.89%、`linuxabiarmfilemap` 9.80%、`linuxabisigio` 91.48%。
+- 读数仍来自 QEMU（L2），不是真机；未改 §2 判据数值。
