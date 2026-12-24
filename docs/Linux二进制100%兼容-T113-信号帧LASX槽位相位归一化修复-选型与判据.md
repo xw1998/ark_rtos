@@ -98,5 +98,16 @@
 2. **`[rseq]` 慢 tick FAIL 未复现**：本批 slow 2 次均为 `[rseq] PASS`，T110 登记的慢 tick `[rseq] tick preemption aborted the critical section = 0 FAIL` 属独立既有项，本批不判、不声称修掉。
 3. 只验 QEMU LA64 虚拟板（L2），**不声称真机**。
 4. 只改信号帧 `export/import` 两函数；fork/clone/upcall 等其它整帧拷贝点不验不改、不声称覆盖。
-5. **未跑全量 `ci_gate` / 13 档覆盖率并集**（须用户明确确认）；主工作区 `git status --porcelain` 保持 230，用户 WIP 原样。
+5. 全量 `ci_gate` / 13 档覆盖率并集在用户确认后复跑，读数见 §4.5；主工作区 `git status --porcelain` 保持 230，用户 WIP 原样。
 6. `example/qemu_loongarch64/Makefile` 夹具规则缺 `EXTRA_CFLAGS` 依赖（T112 已登记）本批仍未修，仍只登记。
+
+
+### 4.5 全量门禁与 13 档覆盖率并集（用户确认后复跑，2026-12-24）
+
+- **口径**：HEAD `fd4e13e`（工作树 = 该提交 + 既有 16 个未提交 WIP 与 214 个未跟踪 WIP，未动）；在进程树外由 WMI `Win32_Process.Create` 拉起 Git Bash 跑（树内受运行时注入影响不可跑，见 T111 §4.3）；环境为 `source env.sh` + `PATH` 前置 `ucrt64/bin`、`ARK_ANALYZER_CC` 指 `riscv64-unknown-elf-gcc-10.2.0`、`PYTHONUTF8=1`、`TMP/TEMP/TMPDIR` 用 Windows 绝对路径；**Python 直接调用**。注：若像前几批那样套 `env -u PYTHONHOME -u PYTHONPATH python` 包装，msys2 的 `env` 会把 `TMP/TEMP/TMPDIR` 从子进程环境里丢掉 → `tempfile` 退到 `C:\Windows\Temp` 权限拒绝、宿主门禁大面积假红；本次首次尝试即此因作废（日志废弃、未作读数），改为直接调用后复跑。
+- **`tools/ci_gate.py --jobs 8 --timeout 2400`**（22:42:07–23:05:10）→ **142 passed / 1 failed / 0 skipped（local profile）**。唯一 FAIL：
+  - `api-doc`：`reference is stale, regenerate and commit it`。该门禁按实现会把 `docs/api/Ark RTOS_API参考.md` 重生成到工作树再 `git diff`；本次差异来自用户未提交 WIP `kernelsrc/port/loongarch/la64/arkrtos_port.c` 的 `arkrtos_port_paging_install_space_window` 注释（7 行 + / 4 行 −），属既有 WIP 欠账，非 T113 回归；门禁写出的生成结果已按规则还原，未提交。
+  - 其余与 T113 相关的项全绿：`linux-abi`、`linux-abi-cov`、`linux-abi-host`、`la64-build`、`warn-clean`、`smp-sym`、`coverage-host`、`icount-stack`、`fork`、`musl-dyn`、`analyzer`、`encoding`、`doc-index` 等。
+- **`tools/coverage_gate.py --jobs 8 --timeout 2400`**（23:05:10–23:06:19）→ `COVERAGE-GATE OK`（83 个模块，行覆盖率均不低于基线；`arkrtos_linux_abi` 98.14%，基线 97.60 未改、未 `--update`）。
+- **同 HEAD 13 档覆盖率并集**（并行 157 个用例 / 8 个子进程）：逐档 `linuxabi` 91.39%（ex=15212 inst=16645）、`linuxabifork` 93.43%（17170/18378）、`linuxabi64` 91.48%（15350/16780）、`linuxabioff` 空目标、`linuxabifutex` 94.08%（16418/17451）、`linuxabifilemap` 91.55%（15679/17127）、`linuxabiselect` 94.62%（17817/18830）、`linuxabisocket` 97.65%（20493/20987）、`linuxabi64sock` 97.37%（20440/20992）、`linuxabisched` 91.55%（15532/16965）、`linuxabiarm` 9.89%（1651/16690）、`linuxabiarmfilemap` 9.80%（1684/17176）、`linuxabisigio` 91.48%（15346/16775）→ **UNION 98.14% ex=24136 inst=24594**，未覆盖 458 行 / 385 组（逐档与并集均与 T110/T111 读数持平）。
+- **口径**：§4.4 第 5 条「未跑全量」是交付当时的状态，本小节是用户 2026-12-24 确认后的复跑读数；不声称全量 0 失败，唯一 FAIL `api-doc` 如实记录且不属 T113 回归。
