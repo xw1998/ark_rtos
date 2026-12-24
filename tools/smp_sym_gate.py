@@ -36,6 +36,15 @@
                                  --qemu D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-loongarch64.exe
 
 退出码 0 = 全过；1 = 有断言失败（缺工具链是 FAIL，不是跳过）。
+
+超时判据（T111）
+----------------
+等待串口的超时不是按墙钟，而是按**客端 tick 预算**（`--ticks`，默认 60000，
+约 3.2× 历史 PASS 完成 tick 13531–18790）：宿主 CPU 饱和时 QEMU 主循环 timer
+投递被饿住、guest 时间被拉慢 11–30×（T110 归因），旧墙钟口径会在 guest 仍在
+推进时把门禁切掉造成假红；tick 预算下只要 guest 还在推进就继续等。只有
+`--stall-seconds`（默认 90）墙钟内一个 tick 都不进（真停住 / tick 源缺失）
+才按墙钟结束。
 """
 
 import argparse
@@ -63,6 +72,13 @@ BOARD_DIR = "board/qemu_loongarch64"
 PORT_DIR = "kernelsrc/port/loongarch/la64"
 BUILD_REL = "build/qemu_la64_sym"
 ELF_NAME = "ark_qemu_la64.elf"
+
+# 等待判据（T111）：QEMU 串口等完成的超时按**客端 tick 预算**算，不按墙钟。
+# 60000 tick 约为历史 4 次 PASS 完成读数（13531–18790 tick）的 3.2×；慢 tick 下
+# 60 tick/s 时等待墙钟可达 ~1000 s 是有意为之（guest 仍在推进就不切）。
+TICK_BUDGET = 60000
+# 零推进看门狗：这么久墙钟内一个 tick 都没进才判真停（fail-safe，不判耗时）。
+STALL_SECONDS = 90
 
 # 完整对称档：四个开关一起开。CPU_NUM=2 是 QEMU `-smp 2` 的上限。
 SYM_DEFS = [
@@ -480,8 +496,9 @@ def build_image(build_rel=BUILD_REL, defs=None):
     return True, ""
 
 
-def run_qemu(qemu, seconds=120, build_rel=BUILD_REL,
-             stop_token=b"[sym] cpu1 user_in=", stop_all=None):
+def run_qemu(qemu, ticks=TICK_BUDGET, build_rel=BUILD_REL,
+             stop_token=b"[sym] cpu1 user_in=", stop_all=None,
+             stall_seconds=STALL_SECONDS):
     """用管道收串口（file 后端被 kill 时会丢最后一块，实测过）。
 
     stop_all 给一组 token 时，**全部到齐**才停（2026-12-07 修）：完整档里
@@ -489,6 +506,9 @@ def run_qemu(qemu, seconds=120, build_rel=BUILD_REL,
     但 `[fork] PASS` 还要再跑几十行才打出来——早先按单个 [xc] token 停机会
     在「0.5 s 尾巴」里把 PASS 行切掉，表现为偶发的「缺少 [fork] PASS」
     假红（串口里没有任何 FAIL）。
+
+    超时判据（T111）：等的是客端 tick 预算（wait_serial），不是墙钟——宿主
+    被压慢时 guest 仍在推进就不再被切；只有零推进看门狗按墙钟。
     """
     cwd = os.path.join(ROOT, build_rel)
     cmd = [qemu, "-machine", "virt", "-m", "128M", "-smp", "2",
@@ -513,12 +533,11 @@ def run_qemu(qemu, seconds=120, build_rel=BUILD_REL,
     # 就打出来的（实测出现在 tick 数百），此时点数的 [sym] 读数还要再等十几秒。
     # 早期版本按它退出，导致串口里根本没有 [sym] 行、门禁误判红。
     need = [stop_token] if stop_all is None else list(stop_all)
-    deadline = time.time() + seconds
-    while time.time() < deadline:
-        blob = b"".join(chunks)
-        if all(t in blob for t in need):
-            break
-        time.sleep(0.05)
+    done, tick_delta, reason = wait_serial(
+        lambda: b"".join(chunks), need, ticks, stall_seconds)
+    if not done:
+        print("... qemu wait ended by %s at tick +%d (tick budget %d)"
+              % (reason, tick_delta, ticks))
     time.sleep(0.5)
     p.kill()
     p.wait()
@@ -528,6 +547,64 @@ def run_qemu(qemu, seconds=120, build_rel=BUILD_REL,
 
 SYM_RE = re.compile(r"^\[sym\] cpu1 user_in=(\d+) sw=(\d+) cur=(\d+) "
                     r"tick=(\d+)$")
+
+
+# ---- 等待判据（T111）：客端 tick 预算 + 零推进看门狗 --------------------
+# 客端 tick 的第二个来源：主循环任务每 1000 tick 打一行 [A]。
+TICK_A_RE = re.compile(r"^\[A\] round=\d+ tick=(\d+)\b", re.M)
+
+
+def serial_tick(text):
+    """取串口里最大的客端 tick 读数（bytes / str 都认），没有则 0。
+
+    来源两条取 max：`[A] round=<n> tick=<t>`（每 1000 tick 一行）与
+    `[sym] cpu1 user_in=... tick=<t>`（次核读数 6 行）。
+    """
+    if isinstance(text, (bytes, bytearray)):
+        text = text.decode("utf-8", "replace")
+    best = 0
+    for m in TICK_A_RE.finditer(text):
+        v = int(m.group(1))
+        if v > best:
+            best = v
+    for ln in text.splitlines():
+        m = SYM_RE.match(ln.strip())
+        if m:
+            v = int(m.group(4))
+            if v > best:
+                best = v
+    return best
+
+
+def wait_serial(blob_of, need, ticks=TICK_BUDGET,
+                stall_seconds=STALL_SECONDS, clock=time.time,
+                sleep=time.sleep, tick_of=None):
+    """等串口收齐 need，超时判据是客端 tick 预算。返回 (done, tick_delta, reason)。
+
+    reason ∈ {"ok", "ticks", "stall"}：
+      * "ok"    —— 全部 token 到齐；
+      * "ticks" —— 客端 tick 相对起始读数的推进 >= ticks（仍在推进但没等到）；
+      * "stall" —— stall_seconds 墙钟内一个 tick 都没进（真停住 / tick 源缺失）。
+    tick 源粒度 1000 tick（[A] 行）；起始读数记作基线 0。
+    """
+    if tick_of is None:
+        tick_of = serial_tick
+    tick0 = tick_of(blob_of())
+    last_tick = tick0
+    last_move = clock()
+    while True:
+        blob = blob_of()
+        tk = tick_of(blob)
+        if tk > last_tick:
+            last_tick = tk
+            last_move = clock()
+        if all(t in blob for t in need):
+            return True, last_tick - tick0, "ok"
+        if last_tick - tick0 >= ticks:
+            return False, last_tick - tick0, "ticks"
+        if clock() - last_move >= stall_seconds:
+            return False, last_tick - tick0, "stall"
+        sleep(0.05)
 
 
 def judge(text):
@@ -697,12 +774,87 @@ def judge_self_check():
     print("ok: 解析器自检（6+6 个坏样本全部判红，两个正样本判绿）")
     return True
 
+def wait_self_check():
+    """等待判据自检（T111）：4 组——慢 tick 预算内完成 / tick 预算耗尽 /
+    零推进看门狗 / serial_tick 解析。纯宿主，不起 QEMU。"""
+    bad = []
+
+    # ① 慢 tick：每步墙钟 +1 s、tick = 2*t；token 在 tick >= 400 出现。
+    st = [0.0]
+
+    def clk1():
+        return st[0]
+
+    def slp1(_dt):
+        st[0] += 1.0
+
+    done, delta, reason = wait_serial(
+        lambda: (b"tok" if 2 * int(st[0]) >= 400 else b""),
+        [b"tok"], 100000, 90, clk1, slp1,
+        tick_of=lambda _b: 2 * int(st[0]))
+    if (done, delta, reason) != (True, 400, "ok") or st[0] < 200.0:
+        bad.append("慢 tick 样本：%r wall=%.0fs"
+                   % ((done, delta, reason), st[0]))
+
+    # ② tick 预算耗尽：每秒 +1000 tick，budget 5000 / stall 600 -> ticks。
+    st2 = [0.0]
+
+    def clk2():
+        return st2[0]
+
+    def slp2(_dt):
+        st2[0] += 1.0
+
+    done, delta, reason = wait_serial(
+        lambda: b"", [b"tok"], 5000, 600, clk2, slp2,
+        tick_of=lambda _b: int(1000 * st2[0]))
+    if (done, delta, reason) != (False, 5000, "ticks") or st2[0] != 5.0:
+        bad.append("tick 预算样本：%r wall=%.0fs"
+                   % ((done, delta, reason), st2[0]))
+
+    # ③ 零推进看门狗：串口固定不涨，stall 30 -> stall。
+    st3 = [0.0]
+    fixed = b"[A] round=0 tick=77 d_tick=1000 ms=0 svc_ok\n"
+
+    def clk3():
+        return st3[0]
+
+    def slp3(_dt):
+        st3[0] += 1.0
+
+    done, delta, reason = wait_serial(
+        lambda: fixed, [b"tok"], 100000, 30, clk3, slp3)
+    if (done, delta, reason) != (False, 0, "stall"):
+        bad.append("零推进样本：%r" % ((done, delta, reason),))
+
+    # ④ serial_tick 解析。
+    a = "[A] round=15 tick=15009 d_tick=1000 ms=7000 svc_ok\n"
+    b = b"[sym] cpu1 user_in=6 sw=12 cur=4294967295 tick=16375\n"
+    both = ("[A] round=4 tick=4321 d_tick=1000 ms=2000 svc_ok\n"
+            "[sym] cpu1 user_in=1 sw=2 cur=4294967295 tick=100\n")
+    for label, txt, want in (("[A] 行", a, 15009),
+                             ("bytes [sym] 行", b, 16375),
+                             ("两行取最大", both, 4321),
+                             ("无 tick", "hello\n", 0)):
+        got = serial_tick(txt)
+        if got != want:
+            bad.append("serial_tick %s: got %d want %d"
+                       % (label, got, want))
+
+    if bad:
+        print("SMP-SYM-GATE FAIL: 等待判据自检失败：%s" % "; ".join(bad))
+        return False
+    print("ok: 等待判据自检（慢 tick 预算内完成 / tick 预算耗尽 / "
+          "零推进看门狗 / tick 解析 4 组）")
+    return True
+
 
 def main():
     ap = argparse.ArgumentParser(description="Symmetrical SMP (BKL) gate")
     ap.add_argument("--la64", default=None)
     ap.add_argument("--qemu", default=None)
-    ap.add_argument("--seconds", type=int, default=120)
+    ap.add_argument("--ticks", type=int, default=TICK_BUDGET)
+    ap.add_argument("--stall-seconds", type=int, default=STALL_SECONDS)
     args = ap.parse_args()
 
     la = find_la64(args.la64)
@@ -718,6 +870,8 @@ def main():
 
     if not judge_self_check():
         return 1
+    if not wait_self_check():
+        return 1
     if not pin_static():
         return 1
     if not pin_object(la):
@@ -730,8 +884,9 @@ def main():
         print("SMP-SYM-GATE FAIL: 镜像编不过\n%s" % detail)
         return 1
 
-    print("... running qemu -smp 2 (<= %ds)" % args.seconds)
-    text = run_qemu(qemu, args.seconds)
+    print("... running qemu -smp 2 (<= %d ticks guest, stall %ds wall)"
+          % (args.ticks, args.stall_seconds))
+    text = run_qemu(qemu, args.ticks, stall_seconds=args.stall_seconds)
     problems = judge(text)
     if problems:
         print("SMP-SYM-GATE FAIL: 串口读数不达标：%s" % "; ".join(problems))
@@ -743,6 +898,7 @@ def main():
                for ln in text.splitlines() if SYM_RE.match(ln.strip()))
     print("ok: [sym] cpu1 user_in=%d sw=%d cur=%d tick=%d"
           % best)
+    print("ok: profile1 end tick=%d" % serial_tick(text))
 
     # ---- profile 2：完整演示档（19 开关）+ 跨核 exit_group 正向读数 ----
     print("... building %s (19-switch symmetric profile)" % SYMTK_BUILD_REL)
@@ -750,10 +906,11 @@ def main():
     if not okb:
         print("SMP-SYM-GATE FAIL: 完整档镜像编不过\n%s" % detail)
         return 1
-    print("... running qemu -smp 2 (%s, <= %ds)"
-          % (SYMTK_BUILD_REL, max(args.seconds, 220)))
-    text2 = run_qemu(qemu, max(args.seconds, 220), SYMTK_BUILD_REL,
-                     stop_all=[t.encode() for t in SYMTK_STOP])
+    print("... running qemu -smp 2 (%s, <= %d ticks guest, stall %ds wall)"
+          % (SYMTK_BUILD_REL, args.ticks, args.stall_seconds))
+    text2 = run_qemu(qemu, args.ticks, SYMTK_BUILD_REL,
+                     stop_all=[t.encode() for t in SYMTK_STOP],
+                     stall_seconds=args.stall_seconds)
     problems = judge_symtk(text2)
     if problems:
         print("SMP-SYM-GATE FAIL: 完整档读数不达标：%s" % "; ".join(problems))
@@ -764,6 +921,7 @@ def main():
              for ln in text2.splitlines() if SYMTK_LXKILL_RE.match(ln.strip()))
     print("ok: [lxkill] group exit victims=%d waited=%d skipped=%d"
           % km)
+    print("ok: profile2 end tick=%d" % serial_tick(text2))
     print("SMP-SYM-GATE OK (static anchors + object symbols + QEMU -smp 2 "
           "user task on secondary core + cross-core exit_group)")
     return 0
