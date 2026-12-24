@@ -3037,6 +3037,10 @@ int32 arkrtos_port_paging_clone_frame(void *p_exc_ctx, uint32 space)
 }
 
 #if (ARKRTOS_USE_LINUX_THREAD == 1)
+#if (ARKRTOS_USE_LASX == 1)
+/* 定义在本文件后部（与信号帧路径共用同一选槽算式）；这里先声明。 */
+static uint32 la_lasx_slot_word(const void *p_frame);
+#endif
 /**
 * @brief 在子线程自己的用户栈上造它的初始 trap 帧（U-25）
 * @param p_exc_ctx 父线程这次系统调用的 trap 帧（模板）
@@ -3151,10 +3155,36 @@ int32 arkrtos_port_paging_thread_frame(void *p_exc_ctx, uint32 space,
         }
     }
 
+#if (ARKRTOS_USE_LASX == 1)
+    {
+        uint32 slot_src;
+        uint32 slot_dst;
+
+        /* T114：父子帧基址可能相差 16 字节（mod 32 相位翻转），LASX 块
+         * 不能整帧线性搬。前缀字 0..129（GPR/ERA/PRMD/FPR/FCSR/LSX）
+         * 线性，字 130..259 先清 0，再按目标帧 va 的相位把源帧槽位搬
+         * 过去。 */
+        slot_src = la_lasx_slot_word(p_exc_ctx);
+        slot_dst = la_lasx_slot_word((const void *)va);
+        for(i = 0u; i < LA_FR_LASX_GAP_WORD; i++)
+        {
+            s_thr_frame[i] = src[i];
+        }
+        for(i = LA_FR_LASX_GAP_WORD; i < LA_FR_WORDS; i++)
+        {
+            s_thr_frame[i] = 0ul;
+        }
+        for(i = 0u; i < LA_FR_LASX_WORDS; i++)
+        {
+            s_thr_frame[slot_dst + i] = src[slot_src + i];
+        }
+    }
+#else
     for(i = 0u; i < LA_FR_WORDS; i++)
     {
         s_thr_frame[i] = src[i];
     }
+#endif
     s_thr_frame[LA_FR_A0] = 0ul;         /* 子线程 clone() 返回 0 */
     s_thr_frame[LA_FR_SP] = child_sp;    /* 帧里记的是栈顶，不是帧地址 */
     if(child_tls != 0ul)                 /* CLONE_SETTLS：没给就沿父线程的 $tp */

@@ -58,4 +58,49 @@
 - 局部验证读数（临时干净副本，不提交）：symtk 重建日志、临时夹具 fast tick 6 次逐次 4 条新读数 / `[fork]` / `[rseq]` / tick 率、控制组（原版 port.c）`inherited` 至少 1 条 FAIL 的日志、`tools/fork_gate.py` 与 `tools/lsx_gate.py` 结论。
 - 回填：本判据 §4；`docs/已知限制.md`/`.en.md`；`docs/欠账盘点.md`（blob 法）；`docs/Linux二进制100%兼容-口径与路线图.md`（CRLF）。
 
-## 4. 实现附记（待读数回填）
+## 4. 实现附记（读数后填写，不改 §2 判据数值）
+
+### 4.1 实现落点（判据 1，成立）
+
+- 改动只在 `kernelsrc/port/loongarch/la64/arkrtos_port.c` 的 `#if (ARKRTOS_USE_LASX == 1)` 分支：
+  - 在 `arkrtos_port_paging_thread_frame` 之前加静态前向声明 `static uint32 la_lasx_slot_word(const void *p_frame);`（定义仍在文件后部，未改定义与算式 `(((base + 1056) & ~31) - base) >> 3`）；
+  - `arkrtos_port_paging_thread_frame` 原 `for(i = 0u; i < LA_FR_WORDS; i++) s_thr_frame[i] = src[i];` 改为：`slot_src = la_lasx_slot_word(p_exc_ctx)`、`slot_dst = la_lasx_slot_word((const void *)va)`（`va = child_sp - LA_FR_SIZE`）；字 0..129（`LA_FR_LASX_GAP_WORD`）从 `src` 线性抄；字 130..259（`LA_FR_WORDS`）先清 0；再把 `src[slot_src .. slot_src+127]`（`LA_FR_LASX_WORDS`）128 字搬到 `s_thr_frame[slot_dst .. slot_dst+127]`；
+  - `LA_FR_A0` 清零、`LA_FR_SP = child_sp`、`child_tls != 0` 时 `LA_FR_TP = child_tls` 三条覆写照旧（字 1..3 属前缀，覆写后不被搬运覆盖）；
+  - `#else` 分支仍是原线性循环，非 LASX 档在预处理器层面与改动前逐指令等价。
+- 未改：`arkrtos_context.S`（`LA_FP_SAVE/RESTORE` 选槽算式）、`la_lasx_slot_word` 定义、`export/import`（T113 已改）、`clone_frame`、`ushell_start*`、`stack_init`、`LA_FR_SIZE`/`LA_FR_WORDS`、夹具、`example/qemu_loongarch64/Makefile`、任何门禁脚本与覆盖率基线。
+- 提交隔离：该文件主工作树本身带用户既有 WIP（不属本批），实现按 blob 法入 index（HEAD blob + 本批 30 行纯插入）；`git diff --cached --numstat` = `30 0`，用户 WIP 不进提交。
+
+### 4.2 QEMU 读数（判据 2）
+
+口径：干净副本（冻结提交 `7764a52` 的 `git archive` 源码 + 仅本批 port 文件）+ 独立 `BUILD`（fixed 组 `build/qemu_la64_lasx`、控制组 `build/qemu_la64_ctrl`）+ symtk 档 19 个开关（`LINUX_FORK`、`PAGING_DEMAND`、`LINUX_SCHED`、`SCHED_DEADLINE`、`LINUX_SIGIO`、`PAGING_COW`、`PAGING_SHM`、`LINUX_FUTEX`、`PAGING_FILEMAP`、`PAGING_MPROTECT`、`LINUX_SELECT`、`LINUX_SOCKET`、`LWIP`、`LINUX_THREAD`、`SMP` CPU 2、`SMP_SCHED`、`SMP_SYMMETRIC`、`LINUX_SMP_KILL`）；板级默认开 LSX/LASX（帧长 2080）。临时夹具补丁只在副本（不提交）：`example/qemu_loongarch64/elf/linux_fork.c` 在 `CLONE_THREAD` 段加 `-mlasx` `$xr0` 继承测试（父 `xvld $xr0` 装 32 字节对齐图案→同一 asm 块 `syscall 0`→父分支 `xvst $xr0`、子分支立即 `xvst $xr0` 再进线程体，按 `CHILD_CLEARTID` 归队后逐字节比较 32 字节），用同一线程体跑 `child_sp` mod 32 = 0 与 mod 32 = 16 两个相位；临时 Makefile 副本给 `linux_fork.elf` 额外加 `-mlasx -DLX_FORK_LASX=1`。两组构建均 `rc=0`、日志 `warning:` 计数 **0**（fixed 与控制组日志各 0）。QEMU `-machine virt -m 128M -smp 2 -nographic` 在进程树外跑，fast tick，墙钟上限 150 s；读到 4 条新读数且 `[fork] PASS/FAIL` 已出现即判到达。
+
+| 组别 | 次序 | 墙钟 | 停止原因 | 最后 `[A]`（tick/ms） | 4 条新读数 | `[fork]` 总结 | `[rseq]` |
+|---|---|---|---|---|---|---|---|
+| fixed | fixed_0 | 6.0 s | reached | 4004 / 2002 | parent intact mod0 = 1 ok；inherited mod0 = 1 ok；parent intact mod16 = 1 ok；inherited mod16 = 1 ok | PASS（finished 1360 ms, exit 0） | PASS |
+| fixed | fixed_1 | 150.0 s | timeout | 109003 / 54501 | 未到达 | 无 `[fork]` 行 | 未到达 |
+| fixed | fixed_2 | 150.0 s | timeout | 109005 / 54502 | 未到达 | 无 `[fork]` 行 | 未到达 |
+| fixed | fixed_3 | 6.4 s | reached | 4003 / 2001 | parent intact mod0 = 1 ok；inherited mod0 = 1 ok；parent intact mod16 = 1 ok；inherited mod16 = 1 ok | PASS（finished 1440 ms, exit 0） | PASS |
+| fixed | fixed_4 | 150.0 s | timeout | 106006 / 53003 | 未到达 | 无 `[fork]` 行 | 未到达 |
+| fixed | fixed_5 | 6.9 s | reached | 4004 / 2002 | parent intact mod0 = 1 ok；inherited mod0 = 1 ok；parent intact mod16 = 1 ok；inherited mod16 = 1 ok | PASS（finished 1340 ms, exit 0） | PASS |
+| 控制组 | ctrl_0 | 6.3 s | reached | 4004 / 2002 | parent intact mod0 = 1 ok；**inherited mod0 = 0 FAIL (want 1)**；parent intact mod16 = 1 ok；inherited mod16 = 1 ok | FAIL（1 checks failed；finished 1380 ms, exit 1） | PASS |
+
+- fixed 组到达线程 LASX 段的 3 次（fixed_0/3/5）合计 12 条新读数全部 `-> 1 ok`，`[fork] PASS` + `[fork] finished ... exit code 0` + `[rseq] PASS`，**0 条 FAIL**。
+- 控制组（HEAD 原版 port.c，同一份夹具与开关、另一独立 `BUILD`，首跑即到达）恰有 1 条 `inherited` 为 `-> 0 FAIL (want 1)`（`sp mod32=0` 相位），`parent intact` 两条仍 `-> 1 ok`，同相位 `inherited (sp mod32=16) -> 1 ok`，`[fork] FAIL: 1 checks failed`、`[fork] finished after 1380 ms, exit code 1`。→ 夹具确实打中相位翻转（父 trap 帧基址相位与 `va` 相位相反的那个 `child_sp` 相位），修复结论成立；同相位的 `inherited` 正常说明破坏只在跨相位时发生。
+- 冻结判据 2 的字面「fast 6 次中至少 4 次到达」本批实际到达 **3 次**（fixed_0/3/5），fixed_1/2/4 未到达，见 4.4 第 1 条；按反假绿条款不补跑挑绿、原样记录。
+
+### 4.3 局部门禁与 0 Warning（判据 3，成立）
+
+- `tools/fork_gate.py` 在干净副本（原夹具、本批 port 文件）运行：`71 passed, 0 failed`、`FORK-GATE OK`。逐项含 thread 档 `[fork]` 310 条 check 全 ok + PASS + exit 0、thread+appq 档 322 条 check 全 ok + PASS + exit 0，两档解析器自检全判红；夹具未改，计数不变。
+- `tools/lsx_gate.py` 运行：`8 passed, 0 failed`、`LSX-GATE OK`。逐项：`switch-default`、`board-enable`、`frame-size`（LASX 2080 / LSX 1040，xvst/xvld 各 32 条，对齐算式保存/恢复各 1 次）、`euen`、`parser-selfcheck`、`default-build`（QEMU：`[lsx] pre bad=0` ×2 + `[lsx] A bad=0 rounds=50 | B bad=0 rounds=50 -> PASS`、`[lasx] pre bad=0` ×2 + `[lasx] A bad=0 rounds=50 | B bad=0 rounds=50 -> PASS (xr0..xr31 per task across switches)`、`[fcsr] ... -> PASS`）、`off-build`（0 条 `[lsx]`/`[lasx]`、`[fcsr] PASS` 仍在）、`lasx-off-build`（0 条 `[lasx]`、`[lsx]`/`[fcsr] PASS 仍在`）。
+- 改动文件 0 Warning：fixed 与控制组构建日志 `warning:` 计数均为 0（含 `arkrtos_port.c`）。
+
+### 4.4 偏离与诚实边界
+
+1. **fast 6 次到达 3 次，低于冻结判据字面「至少 4 次」**：fixed_1、fixed_2、fixed_4 未到达线程 LASX 段，均为既有独立停滞——测试文案停在 boot 段 guest 3.000 s 的 `TASK:5025 task 12 exits (self kill)` 之后（其后只有调度器 `[A]`/`[B]` tick 行走到 guest ~53–54.5 s），无任何 `[fork]` 行、无 FAIL；与 T113 fast_3 的 `TASK:5025 task 10 exits (self kill)` 同型，且停滞点在 `[fork]` 段之前，不经过本批改动的 `arkrtos_port_paging_thread_frame`（只在 `CLONE_THREAD` 调用）。故既非 4 条读数任一为 `0 FAIL`，也不判本批引入；修复成立的实测依据是到达的 3 次 12 条全 `-> 1 ok` 与控制组 1 条 `inherited` FAIL。**未改 §2 数值、未补跑挑绿**。
+2. **控制组只用首跑 1 次**（未用判据给的 2 次补跑额度），首跑到达即满足「至少 1 条 `inherited` FAIL 且 `parent intact` 两条 ok」。
+3. 只验 QEMU LA64 虚拟板（`-machine virt -m 128M -smp 2`，L2），**不声称真机**，不声称真机上 `xvld`/`xvst` 的 32 字节对齐与 `dbar/ibar` 语义。
+4. 只覆盖 `CLONE_THREAD` 初始帧这一处；`clone_frame`、`ushell_start*`、`stack_init` 已复核不改、不另测；`export/import` 属 T113。
+5. 临时夹具与 Makefile 副本只在干净副本，不进主工作区、不提交。
+6. **未跑全量 `ci_gate` / 13 档覆盖率并集**（须用户明确确认）；主工作区 `git status --porcelain` 保持 230，用户 WIP 原样。
+7. `example/qemu_loongarch64/Makefile` 夹具规则缺 `EXTRA_CFLAGS` 依赖（T112 已登记）本批仍未修，仍只登记。
+8. T110 慢 tick `[rseq]` 项属独立既有项，本批未跑 slow 组、不判、不声称已修。
