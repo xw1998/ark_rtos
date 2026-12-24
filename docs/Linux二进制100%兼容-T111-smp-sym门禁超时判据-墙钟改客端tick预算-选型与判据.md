@@ -67,12 +67,40 @@
 
 ### 4.1 实现落点
 
-待回填。
+- **冻结提交 `27ef08f`**：只含本判据文档 + `docs/README.md`/`docs/README.en.md` 索引行。
+- **实现提交 `3433499`**：只含 `tools/smp_sym_gate.py`（173 插入 / 15 删除），走 **blob 法**——对 HEAD blob 与工作树文本各应用同一 transform，`git hash-object -w --stdin` + `git update-index --cacheinfo 100644,<sha>,tools/smp_sym_gate.py`，提交不带路径参数；工作树保留用户 1 行 WIP（docstring 的 `--qemu` 路径），提交后 `git diff --numstat -- tools/smp_sym_gate.py` 保持 `1 1`；其余 16 个 WIP 文件 + 未跟踪 WIP 未动，主工作区 `git status --porcelain` 保持 93 行。
+- **实现落点（`tools/smp_sym_gate.py`）**：
+  - 模块 docstring 追加「超时判据（T111）」一段；`ELF_NAME` 后加 `TICK_BUDGET = 60000`、`STALL_SECONDS = 90`（带依据注释）；
+  - `run_qemu(qemu, ticks=TICK_BUDGET, build_rel=BUILD_REL, stop_token=..., stop_all=None, stall_seconds=STALL_SECONDS)`：删除 `deadline = time.time() + seconds` 墙钟循环，改调 `wait_serial(lambda: b"".join(chunks), need, ticks, stall_seconds)`；`if not done:` 打印 `... qemu wait ended by <reason> at tick +<delta> (tick budget <ticks>)`；保留 0.5 s 尾巴与 kill/wait/join；docstring 追加超时判据一段；
+  - `SYM_RE` 后新增 `TICK_A_RE = re.compile(r"^\[A\] round=\d+ tick=(\d+)\b", re.M)`、`serial_tick(text)`（bytes/str 都认，`[A]` 行与 `[sym]` 行 tick 取最大，无则 0）、`wait_serial(blob_of, need, ticks=TICK_BUDGET, stall_seconds=STALL_SECONDS, clock=time.time, sleep=time.sleep, tick_of=None)`（返回 `(done, tick_delta, reason)`，`reason ∈ {"ok", "ticks", "stall"}`，以起始 tick 读数为基线）；
+  - `judge_self_check()` 后新增 `wait_self_check()`（纯宿主 4 组：慢 tick 预算内完成（墙钟 200 s、tick=2×t、token@400、budget 100000 / stall 90 → `(True, 400, "ok")`）/ tick 预算耗尽（每秒 +1000、budget 5000 / stall 600 → `(False, 5000, "ticks")`，墙钟 5 s）/ 零推进看门狗（固定 `[A] round=0 tick=77 ...`、stall 30 → `(False, 0, "stall")`）/ `serial_tick` 解析 4 样本：`[A]` 15009、bytes `[sym]` 16375、两行取最大 4321、无 tick 0）；`judge_self_check()` 原有 6+6 坏样本 + 2 正样本不动；
+  - `main()`：`--seconds` 换成 `--ticks`（default `TICK_BUDGET`）与 `--stall-seconds`（default `STALL_SECONDS`）；`judge_self_check()` 后加 `if not wait_self_check(): return 1`；两 profile 的 print/调用改传 `args.ticks` 与 `stall_seconds=args.stall_seconds`（profile2 不再 `max(..., 220)`）；两 profile 判过后各打印 `ok: profile1 end tick=%d` / `ok: profile2 end tick=%d`。
+- **未改**：内核、`example/qemu_loongarch64/main.c`、`elf/linux_rseq.c`、`elf/linux_signal.c`、`elf/linux_fork.c`、Makefile、`tools/ci_gate.py`、`tools/coverage_gate.py`、`tools/coverage_baseline.json`（未 `--update`）、QEMU/宿主；用户 17 个 WIP 与未跟踪 WIP 未动（欠账盘点经 blob 法入 index，工作树 `git diff --numstat` 保持 `3 3`）。
 
 ### 4.2 读数
 
-待回填。
+运行方式（局部、单独、不压宿主）：`source /d/AItools/env.sh` + `export PATH="/d/AItools/msys2/msys64/ucrt64/bin:$PATH"` + `ARK_ANALYZER_CC` 与 `TMP/TEMP/TMPDIR` 指向临时目录后 `python tools/smp_sym_gate.py --stall-seconds 90`（`--ticks` 默认 60000）；`find_la64` 命中 `loongarch64-newlib-elf-gcc`，`find_qemu` 命中 `qemu-system-loongarch64`。整脚本墙钟 207 s（含两档镜像构建 + 两次 QEMU 等待）。
+
+**自检（正向，全过）**：
+
+- `ok: 解析器自检（6+6 个坏样本全部判红，两个正样本判绿）`（原有判据未变）；
+- `ok: 等待判据自检（慢 tick 预算内完成 / tick 预算耗尽 / 零推进看门狗 / tick 解析 4 组）`（新增，四组全部按 §2 第 3 条读数通过）。
+
+**profile1（`build/qemu_la64_sym`，SMP=1 CPU_NUM=2 SMP_SCHED=1 SMP_SYMMETRIC=1）**：
+
+- `... running qemu -smp 2 (<= 60000 ticks guest, stall 90s wall)` → `ok: [sym] cpu1 user_in=8 sw=16 cur=4294967295 tick=2104`、`ok: profile1 end tick=2104`；按 token 到齐在预算内正常结束（未触发 tick 预算/看门狗）。
+
+**profile2（`build/qemu_la64_symtk`，19 开关档）**：
+
+- `... running qemu -smp 2 (build/qemu_la64_symtk, <= 60000 ticks guest, stall 90s wall)` → 串口收满期间 `[A] round` 持续推进到 `round=69 tick=69006 d_tick=1000 ms=34503`，到预算后 `... qemu wait ended by ticks at tick +68006 (tick budget 60000)`（按 tick 预算结束等待，未触发零推进看门狗），随后 `SMP-SYM-GATE FAIL: 完整档读数不达标：缺少 [sig] PASS; 串口出现 FAIL`。
+- 同一镜像直接跑 QEMU 75 s 取完整串口（诊断，不重跑挑绿）确认推进链条：`[pipe] PASS`、`[dup] PASS`、`[rseq] PASS`（含 `[rseq] tick preemption aborted the critical section = 1 ok`、`[rseq] preempt helper ran to completion = 1 ok`）、`[fork] PASS`（`[xc] thread on cpu1 count=1 calls=1`、`[xc] thread really ran on cpu1 -> 1 ok`、`[lxkill] group exit victims=1 waited=1 skipped=0`、`[fork] [xc] cross-core exit_group reaped -> 20 ok`、`[fork] [xc] cross-core exit_group code 8 -> 8 ok`）、`[ushell] app resident after 500 ms`、`[sym] cpu1 user_in=58 sw=80 cur=4294967295 tick=6066` 都在；**唯一失败是信号夹具的 `[sig] fpu reg restored after sigreturn = 0 FAIL (want 1)` → `[sig] FAIL: 1 checks failed`**，导致 `[sig] PASS` 永不出现、`FAIL` 出现在串口——门禁按既有 `judge_symtk` 判据如实判红。
+- 该组合（`[rseq] PASS + [sig] FAIL`）正是 T110 §1.2 第 5 条登记的未决组合 `h_0`（本次失败项是 `fpu reg restored`；T110 probe15 看到的是 `lsx vr0 restored`）；同次运行 `[A] round=1 tick=1006 ms=503` → ≈1250 tick/s，即**快 tick 下也会出现**，与 T110「慢 tick 下 `[rseq]`/`[sig]` 同现 FAIL」不是同一侧。本批只改门禁等待判据，未改夹具/内核；且本次在主工作区（含 17 个用户 WIP 文件，其中 `example/qemu_loongarch64/elf/linux_fork.c`、`elf_demo.c`、`kernelsrc/port/loongarch/la64/arkrtos_port.c`、`kernelsrc/src/arkrtos_task.c` 等被改）构建运行，无法区分是已提交间歇还是 WIP 影响，两者都在 T111 范围之外。按 §2 第 4 条如实记录，**不改判据、不重跑挑绿**；本批未声称 `SMP-SYM-GATE OK`。
+
+**结论口径**：T111 的改动点（tick 预算等待 + 零推进看门狗 + 四组自检）在 profile1 与自检里全部实测通过，在 profile2 上实测走完了 `ticks` 结束路径（`tick +68006`，`reason="ticks"`，不再墙钟到点监听）；门禁整体仍报红只是因为夹具层 T110 未决的 `[sig]` FAIL，不是 T111 回归。
 
 ### 4.3 全量门禁与覆盖率
 
-待回填。
+- 本批**未跑**全量 `ci_gate` 与 13 档覆盖率并集（按 §1.2 第 8 条与 §2 第 7 条，须用户明确确认）。沿用最新已确认读数（T110 `8a6841f`）：`python tools/ci_gate.py --jobs 8 --timeout 2400` → 140 passed / 3 failed / 0 skipped（`api-doc` 既有预期——17 个用户 WIP 头文件未提交；`smp-sym` 慢 tick 间歇 `tick=1000 ms=75503` ≈ 13 tick/s；`musl-dyn` 并行 `--jobs 8` 负载下瞬时缺 `exit code 3`，单独复跑 `MUSL-DYN-GATE OK (5 checks)`）；`coverage_gate` → `COVERAGE-GATE OK`（83 模块，`arkrtos_linux_abi` 98.14%，基线 97.60 未改、未 `--update`）；13 档并集 **24136/24594 = 98.1378%**（未覆盖 458 行，与 T109 持平）。
+- 本批只改 `tools/smp_sym_gate.py`（门禁脚本，不进覆盖率口径），不新增/修改生产可执行行，覆盖率口径与基线不受影响；`tools/ci_gate.py` 的 `check_smp_sym()` 无参调用入口未变（`returncode == 0` 且串口输出含 `SMP-SYM-GATE OK`），全量复跑待用户确认。
+
+**文档检查**：`ci_gate.check_encoding_eol()` → `ok encoding`、`ok mixed-eol`；`ci_gate.check_doc_index()` → `ok doc-index`（all 218 docs pages are indexed (zh + en), and every en link resolves）；`FAILURES: []`。
