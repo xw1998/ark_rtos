@@ -68,7 +68,7 @@
 - [kernelsrc/include/arkrtos_irq.h](#kernelsrcincludearkrtos_irqh)（27 项）
 - [kernelsrc/include/arkrtos_layout.h](#kernelsrcincludearkrtos_layouth)（12 项）
 - [kernelsrc/include/arkrtos_layout_def.h](#kernelsrcincludearkrtos_layout_defh)（2 项）
-- [kernelsrc/include/arkrtos_linux_abi.h](#kernelsrcincludearkrtos_linux_abih)（12 项）
+- [kernelsrc/include/arkrtos_linux_abi.h](#kernelsrcincludearkrtos_linux_abih)（14 项）
 - [kernelsrc/include/arkrtos_loader.h](#kernelsrcincludearkrtos_loaderh)（33 项）
 - [kernelsrc/include/arkrtos_log.h](#kernelsrcincludearkrtos_logh)（19 项）
 - [kernelsrc/include/arkrtos_mempool.h](#kernelsrcincludearkrtos_mempoolh)（13 项）
@@ -105,7 +105,7 @@
 - [kernelsrc/include/arkrtos_ushell_upcall.h](#kernelsrcincludearkrtos_ushell_upcallh)（5 项）
 - [kernelsrc/include/arkrtos_utest.h](#kernelsrcincludearkrtos_utesth)（22 项）
 - [kernelsrc/include/arkrtos_version.h](#kernelsrcincludearkrtos_versionh)（2 项）
-- [kernelsrc/include/arkrtos_vfs.h](#kernelsrcincludearkrtos_vfsh)（51 项）
+- [kernelsrc/include/arkrtos_vfs.h](#kernelsrcincludearkrtos_vfsh)（55 项）
 - [kernelsrc/port/arm/cortex-a7/arkrtos_a7_paging.c](#kernelsrcportarmcortex-a7arkrtos_a7_pagingc)（14 项）
 - [kernelsrc/port/arm/cortex-a7/arkrtos_a7_platform.c](#kernelsrcportarmcortex-a7arkrtos_a7_platformc)（9 项）
 - [kernelsrc/port/arm/cortex-a7/arkrtos_port.c](#kernelsrcportarmcortex-a7arkrtos_portc)（21 项）
@@ -8525,6 +8525,25 @@ uint32 arkrtos_linux_abi_fail(uint32 idx, uint32 *p_nr, int32 *p_ret, uint32 *p_
 - `p_arg`：出参：a0..a2 三个实参（可为 NULL，指向 >=3 个 uint32）
 **返回**：1 = 有效；0 = 越界
 
+### `uint32 arkrtos_linux_abi_sigio_pgrp_refused(void);`
+
+```c
+uint32 arkrtos_linux_abi_sigio_pgrp_refused(void);
+```
+
+**读「进程组主人被拒」计数（T40，仅 SIGIO 档）**
+**返回**：进程组目标因不存在被 -ESRCH 拒绝的累计次数（T88 起进程组本身被接受，
+仅目标不存在才拒；保留该接口兼容旧读数）；reset 清零
+
+### `uint32 arkrtos_linux_abi_sigio_sent(void);`
+
+```c
+uint32 arkrtos_linux_abi_sigio_sent(void);
+```
+
+**读「SIGIO 真投递」计数（T40/T89，仅 SIGIO 档）**
+**返回**：管道变可读时向主人（PID 或 PGRP 扇出命中成员）真投出去的 SIGIO 次数；reset 清零
+
 ### `void arkrtos_linux_abi_reset(void);`
 
 ```c
@@ -10005,7 +10024,7 @@ tcpip 线程并等它的完成信号量，也就是要阻塞；而 SVC 处理程
 ### `#ifndef ARKRTOS_NET_TASK_STACK_WORDS #define ARKRTOS_NET_TASK_STACK_WO`
 
 ```c
-#ifndef ARKRTOS_NET_TASK_STACK_WORDS #define ARKRTOS_NET_TASK_STACK_WORDS (1024u) #endif
+#ifndef ARKRTOS_NET_TASK_STACK_WORDS #define ARKRTOS_NET_TASK_STACK_WORDS (2048u) #endif
 ```
 
 **服务任务栈（字）。**
@@ -13641,6 +13660,22 @@ int32 arkrtos_vfs_write_file(const char *path, const uint8 *buf, uint32 len);
 不是长度；拿 rc 跟 len 比会把写成功的文件判成失败。
 容量不够这类短写由底层返回负码，不会给你“写了一半=成功”。
 
+### `int32 arkrtos_vfs_write_at(const char *path, const uint8 *buf, uint32 `
+
+```c
+int32 arkrtos_vfs_write_at(const char *path, const uint8 *buf, uint32 len, uint32 off, uint32 *out_len);
+```
+
+**按偏移写一段字节（无句柄，一次性解析路径、写、返回）。**
+- `path`：路径；buf 源缓冲；len 要写的字节数；off 文件内起始偏移
+- `out_len`：收实际写入的字节数（短写时 < len，可为 NULL）
+**返回**：0=成功；负值为 ark_vfs 错误码（ARK_E_NOENT 文件不存在、
+ARK_E_ISDIR、ARK_E_ROFS 只读挂载、ARK_E_NOSPC 装不下）
+> 说明：为什么需要它：littlefs 桥的写句柄打开即截断且只能顺序写，
+不能拿它承担 pwrite 这类随机写；门面直接走 ark_vfs_write_at()，
+对实现 write_at 回调的后端不截断、跨 EOF 补零、单次调用即提交。
+文件必须已经存在（与 POSIX pwrite 一致，不在这里创建）。
+
 ### `int32 arkrtos_vfs_remove(const char *path);`
 
 ```c
@@ -13700,7 +13735,7 @@ ark_vfs 的 ARK_O_*——App 不 include ark_vfs 的头，所以上游的值
 ### `#define ARKRTOS_VFS_S_IFCHR      (0x2000u) #define ARKRTOS_VFS_S_IFDIR`
 
 ```c
-#define ARKRTOS_VFS_S_IFCHR      (0x2000u) #define ARKRTOS_VFS_S_IFDIR      (0x4000u) #define ARKRTOS_VFS_S_IFREG      (0x8000u) #define ARKRTOS_VFS_S_IFMT       (0xF000u)
+#define ARKRTOS_VFS_S_IFCHR      (0x2000u) #define ARKRTOS_VFS_S_IFDIR      (0x4000u) #define ARKRTOS_VFS_S_IFREG      (0x8000u) #define ARKRTOS_VFS_S_IFSOCK     (0xC000u) #define ARKRTOS_VFS_S_IFMT       (0xF000u)
 ```
 
 **stat 的文件类型位，与 POSIX 的 S_IFMT 同形，映射到 ARK_S_IF*。**
@@ -13906,6 +13941,31 @@ int32 arkrtos_vfs_app_unlink(const char *path);
 
 **删除一个文件（目录不可用这个入口删）**
 
+### `int32 arkrtos_vfs_app_sock_bind(const char *path);`
+
+```c
+int32 arkrtos_vfs_app_sock_bind(const char *path);
+```
+
+**创建一个命名 socket 节点（AF_UNIX 的 bind 落盘点）。**
+- `path`：归一化前也可，交由 ark_vfs 归一化
+**返回**：0=成功；ARK_E_EXIST 已被文件/目录/socket 占用；
+ARK_E_NOENT 父目录不存在；ARK_E_NOTDIR 父路径不是目录；
+ARK_E_ROFS 只读挂载；ARK_E_FULL socket 表已满；
+编译裁掉 socket 节点时返回 ARKRTOS_VFS_ENOSYS
+> 说明：节点由 ark_vfs 核心自己保存，所有挂载点通用；stat/readdir 报
+ARKRTOS_VFS_S_IFSOCK，open 报 ARK_E_NXIO。
+
+### `int32 arkrtos_vfs_app_sock_release(const char *path);`
+
+```c
+int32 arkrtos_vfs_app_sock_release(const char *path);
+```
+
+**删除一个命名 socket 节点（AF_UNIX 的 unlink 落盘点）。**
+**返回**：0=成功；ARK_E_NOENT 该路径没有 socket 节点；ARK_E_ROFS；
+编译裁掉时返回 ARKRTOS_VFS_ENOSYS
+
 ### `int32 arkrtos_vfs_app_mkdir(const char *path);`
 
 ```c
@@ -13958,6 +14018,18 @@ int32 arkrtos_vfs_app_truncate_path(const char *path, uint32 size);
 **按路径改长度（POSIX 的 truncate）。**
 **返回**：0=成功；名字不存在时 ARK_E_NOENT（**绝不**顺手建一个空文件）；
 目录 ARK_E_ISDIR；只读挂载 ARK_E_ROFS；文件系统不支持 ARK_E_NOSYS
+
+### `int32 arkrtos_vfs_app_writable(const char *path);`
+
+```c
+int32 arkrtos_vfs_app_writable(const char *path);
+```
+
+**问这个路径所在的挂载点是否可写（只读挂载 -> ARK_E_ROFS）。**
+**返回**：0=可写；ARK_E_ROFS 只读挂载；ARK_E_NOENT 没有挂载点覆盖该路径；
+其余为 ark_vfs 错误码
+> 说明：只看挂载标志，不看文件是否存在（调用方自己 stat）。ABI 层的
+open 写意图与 access(W_OK) 用它把「只读卷」与「文件不存在」分开报。
 
 ### `void arkrtos_vfs_app_task_exit(uint32 task_id);`
 
@@ -18417,9 +18489,14 @@ static int32 lx_pselect6(void *p_ctx, uint8 layout) {
 表、非就绪位清除，返回值是就绪描述符个数；timeout=0 是纯轮询，
 timeout=NULL 是无限等待（本内核按时间片重放）；timeout 是相对时长
 且不被写回。
-与 Linux 不同的边界（都在文档里写死）：
+T32：第六个参数是 struct sigset_argpack { sigset_t *p; size_t size; }
+临时信号掩码。p==NULL 忽略 size 成功；非 NULL 且 size!=8 回 -EINVAL；
+拷贝失败回 -EFAULT；成功则以该掩码临时替换当前掩码，返回前复原
+（-EINTR 也先复原再返回；只有 LX_RET_RETRY 重放期间保持）。
+判序：本层先读/校验 argpack 并 arm，再走 nfds/timeout（见冻结文档
+§1.2 第 4 条；Linux 是 timespec 先于 set_user_sigmask）。
+其余边界（都在文档里写死）：
 - exceptfds 接受但永不上报（没有带外数据/异步错误队列）；
-- 第六个参数（每次调用临时信号掩码）回 -ENOSYS 而不是忽略；
 - 就绪判据按本层对象定义：管道读端有数据或写端全关、管道写端
 有空间或读端全关、普通文件永远就绪、stdin 可读、stdout/stderr
 可写；没有任何对象支撑的描述符被选中回 -EBADF；
