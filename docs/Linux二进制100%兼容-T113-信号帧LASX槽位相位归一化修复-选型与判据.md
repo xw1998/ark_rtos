@@ -55,4 +55,48 @@
 
 ## 4. 实现附记（读数后填写，不改 §2 判据数值）
 
-（待读数回填）
+## 4. 实现附记（读数后填写，不改 §2 判据数值）
+
+### 4.1 实现落点（判据 1，成立）
+
+- 改动只在 `kernelsrc/port/loongarch/la64/arkrtos_port.c` 的 `#if (ARKRTOS_USE_LASX == 1)` 分支：
+  - 新增 `LA_FR_LASX_GAP_WORD (130u)`（字节 1040）、`LA_FR_LASX_CANON_WORD (132u)`（字节 1056）、`LA_FR_LASX_WORDS (128u)`（32 × 32 字节）与 `static uint32 la_lasx_slot_word(const void *p_frame)`，算式 `(((base + 1056) & ~31) - base) >> 3`（与 `arkrtos_context.S` 的 `LA_FP_SAVE/RESTORE` 同一套 `(base+1056)&~31`，16 字节对齐帧基址得 130（mod 32 = 16）或 132（mod 32 = 0））；
+  - `arkrtos_port_svc_frame_export`：前缀字 0..129（字节 0..1039，含 GPR/ERA/PRMD/FPR/FCSR/LSX）线性；空隙字 130..131 清 0；源帧槽 `src[slot .. slot+127]` 搬到快照规范位 `dst[132..259]`；
+  - `arkrtos_port_svc_frame_import`：保留 `PRMD` 低 2 位；前缀字 0..129 线性；按目标帧基址 `slot` 把 `src[132..259]` 写回 `dst[slot .. slot+127]`；非槽位空隙（字 130..slot-1）与尾部（字 slot+128..259）清 0（`slot=132` 时清 130..131，`slot=130` 时清 258..259）；
+  - `#else` 分支仍是原来的 `for(i = 0u; i < LA_FR_WORDS; i++) dst[i] = src[i];` 线性拷贝，非 LASX 档在预处理器层面与改动前逐指令等价。
+- 未改：`arkrtos_context.S`（`LA_FP_SAVE/RESTORE` 的选槽算式）、`frame_reserve`、`LA_FR_SIZE`/`LA_FR_WORDS`、夹具、`example/qemu_loongarch64/Makefile`、任何门禁脚本与覆盖率基线。
+- 提交隔离：该文件主工作树本身带用户既有 WIP（不属本批），实现按 blob 法入 index（HEAD blob + 本批 64 行纯插入）；`git diff --cached --numstat` = `64 0`，用户 WIP 不进提交。
+
+### 4.2 QEMU 读数（判据 2）
+
+口径：干净副本（冻结提交 `8b108cb` 的 `git archive` 源码 + 仅用本批 port blob 覆盖该文件，sha256 与 index blob 一致）+ 独立 `BUILD`（`build/qemu_la64_symtk`）+ symtk 档 19 个开关；构建 `rc=0`、日志 `warning:` 计数 **0**；夹具 ELF 含 `lsx vr0 restored after sigreturn` 文案 1 处、旧 `fpu reg restored after sigreturn` 0 处。QEMU `-machine virt -m 128M -smp 2 -nographic` 在进程树外跑；fast tick 不外加负载跑 6 次，slow tick 在第 0.5 s 起 14 个 host spinner、第 30 s 撤掉跑 2 次；每次读到 `[sig] FAIL: n checks failed` 即停，或等 NEED 令牌齐，墙钟上限 150 s。
+
+| 次序 | 条件 | 墙钟用时 | 停止原因 | 最后一条 `[A]`（tick/ms） | `[sig]` 第 9 组读数 | `[sig]` 总结 | `[rseq]` | 备注 |
+|---|---|---|---|---|---|---|---|---|
+| fast_0 | 快 tick | 8.5 s | `alltokens` | 4002 / 2001 | seen in handler = 1 ok；restored = 1 ok | PASS | PASS | |
+| fast_1 | 快 tick | 150.1 s | `timeout` | 104004 / 52002 | 未到达 | 无 | PASS（异常前已打印） | 既有独立故障：信号夹具报出前 `[DBG] out-of-window badv=0xfffff841 faults=128` + `FATAL: estat=d0800 ecode=0x0000000d era=0 badv=0 badi=29c1606c`，随后 `[sig] finished after 3000 ms, exit code (not reported)`、`[fork] FAIL: clone returned -11` |
+| fast_2 | 快 tick | 7.1 s | `alltokens` | 4005 / 2002 | seen in handler = 1 ok；restored = 1 ok | PASS | PASS | |
+| fast_3 | 快 tick | 150.0 s | `timeout` | 无（316 行止） | 未到达 | 无 | 未到达 | 既有独立挂起：日志停在 `[dup] PASS` 之后的 `TASK:5025 task 10 exits (self kill)`，无 `[rseq]`/`[sig]` 行、无 FATAL/DBG |
+| fast_4 | 快 tick | 7.4 s | `alltokens` | 4005 / 2002 | seen in handler = 1 ok；restored = 1 ok | PASS | PASS | |
+| fast_5 | 快 tick | 7.5 s | `alltokens` | 4004 / 2002 | seen in handler = 1 ok；restored = 1 ok | PASS | PASS | |
+| slow_0 | 慢 tick | 34.6 s | `alltokens` | 4003 / 2001 | seen in handler = 1 ok；restored = 1 ok | PASS | PASS | |
+| slow_1 | 慢 tick | 34.2 s | `alltokens` | 4002 / 2001 | seen in handler = 1 ok；restored = 1 ok | PASS | PASS | |
+
+- 到达信号夹具的 6 次（fast_0/2/4/5 + slow_0/1）全部 `seen in handler = 1 ok` + `restored after sigreturn = 1 ok` + `[sig] PASS`；8 份日志合计 **0 条 `[sig] FAIL`、0 条 `restored = 0`**。
+- 冻结判据 2 的字面「fast 6 次每次都出现 `restored = 1 ok`」中，2 次（fast_1、fast_3）**未到达**信号夹具——都是既有独立故障（见 4.4 第 1 条），既不是 `[sig] FAIL` 也不经过本批改动的 export/import 判定；按反假绿条款不补跑挑绿、原样记录。
+- slow 组墙钟 34.6 / 34.2 s 与 30 s spinner 窗口一致，客端 tick/ms 与 fast 组同为 4002–4005 / 2001–2002 → 慢 tick 的拖慢只体现在墙钟上（约 4–5×）。
+- `[rseq]`：8 次中 6 次打印 `[rseq] PASS`（fast_0/2/4/5、slow_0/1），fast_1 在 rseq 段之后异常前已打印 PASS，fast_3 未到达；T110 登记的慢 tick 下 `[rseq] tick preemption aborted ... = 0 FAIL` 本批 slow 2 次未复现（不作 T113 判据，也不声称已修）。
+
+### 4.3 局部门禁与 0 Warning（判据 3，成立）
+
+- `tools/lsx_gate.py` 在同一干净副本运行：`8 passed, 0 failed`、`LSX-GATE OK`。逐项：`switch-default`、`board-enable`、`frame-size`、`euen`、`parser-selfcheck`、`default-build`、`off-build`、`lasx-off-build`。默认档 QEMU 读数含 `[lsx] pre bad=0` ×2 + `[lsx] A bad=0 rounds=50 | B bad=0 rounds=50 -> PASS`、`[lasx] pre bad=0` ×2 + `[lasx] A bad=0 rounds=50 | B bad=0 rounds=50 -> PASS (xr0..xr31 per task across switches)`、`[fcsr] ... -> PASS`；关档（`-DARKRTOS_USE_LSX=0 -DARKRTOS_USE_LASX=0`）0 条 `[lsx]`/`[lasx]` 且 `[fcsr] PASS` 仍在；关 LASX 档（`-DARKRTOS_USE_LASX=0`）0 条 `[lasx]` 且 `[lsx]`/`[fcsr]` PASS 仍在。
+- 改动文件 0 Warning：symtk 构建日志 `warning:` 计数 0（含 `arkrtos_port.c`）；门禁三档构建均成功出镜像。
+
+### 4.4 偏离与诚实边界
+
+1. **fast 6 次有 2 次未到达信号夹具**（fast_1、fast_3），均为既有独立项、非 `[sig] FAIL`：fast_1 的 `out-of-window badv=0xfffff841` + `FATAL ecode=0x0000000d badi=29c1606c` 与 T112 未修复日志同签名（`run_01.log` 第 349 行 `badv=0xfffff841 faults=126`；`slow_1.log` 第 111 行、`dbg_3.log` 第 88 行 `badv=0xfffff838`），且崩溃发生在 `[rseq] PASS` 之后、`[sig]` 各组读数报出之前；fast_3 停在 `[dup] PASS` 之后的 `TASK:5025 task 10 exits (self kill)`，T112 的 `run_02.log`、`dbg5_5.log` 同型。故判为既有独立项而非 T113 引入；修复成立的实测依据是到达夹具的 6 次全 `restored = 1 ok`、8 份日志 0 次 `[sig] FAIL`。**未改 §2 数值、未补跑挑绿**。
+2. **`[rseq]` 慢 tick FAIL 未复现**：本批 slow 2 次均为 `[rseq] PASS`，T110 登记的慢 tick `[rseq] tick preemption aborted the critical section = 0 FAIL` 属独立既有项，本批不判、不声称修掉。
+3. 只验 QEMU LA64 虚拟板（L2），**不声称真机**。
+4. 只改信号帧 `export/import` 两函数；fork/clone/upcall 等其它整帧拷贝点不验不改、不声称覆盖。
+5. **未跑全量 `ci_gate` / 13 档覆盖率并集**（须用户明确确认）；主工作区 `git status --porcelain` 保持 230，用户 WIP 原样。
+6. `example/qemu_loongarch64/Makefile` 夹具规则缺 `EXTRA_CFLAGS` 依赖（T112 已登记）本批仍未修，仍只登记。

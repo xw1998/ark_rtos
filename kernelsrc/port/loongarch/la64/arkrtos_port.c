@@ -185,6 +185,16 @@ extern void arkrtos_board_puthex(uint32 val);
  * 帧长 2080 = 260 * 8，仍是 16 的倍数（sp 的对齐不变）。 */
 #define LA_FR_WORDS         (260u)  /* 2080 字节 = 260 * 8 */
 #define LA_FR_SIZE          (2080u)
+/* T113：信号快照的 LASX 槽位规范布局。快照（内核缓冲 / 用户栈）换基址后
+ * 32 字节相位可能翻转（T112 定性：保存帧基址 mod 32 = 0 → 槽偏移 1056，
+ * rt_sigreturn 恢复帧基址 mod 32 = 16 → LA_FP_RESTORE 取偏移 1040 读到
+ * 空隙）。导出/导入把 LASX 块统一存到规范位：字 132..259（字节
+ * 1056..2079）放 32 x 32 字节块，字 130..131（字节 1040..1055）恒 0；
+ * 按各自帧基址相位（与 arkrtos_context.S 的 LA_FP_SAVE/RESTORE 同一算式
+ * ((base + 1056) & ~31) - base）取出/放回槽位。 */
+#define LA_FR_LASX_GAP_WORD     (130u)  /* 字节 1040 */
+#define LA_FR_LASX_CANON_WORD   (132u)  /* 字节 1056 */
+#define LA_FR_LASX_WORDS        (128u)  /* 1024 字节 = 32 x 32 */
 #elif (ARKRTOS_USE_LSX == 1)
 /* 528 字节（32 GPR + ERA/PRMD + 32 FPR + FCSR）+ 512 字节向量区
  * （528 + 16*i -> $vr{i}）。C 侧只用到 SIZE，向量区不进字索引。 */
@@ -5943,16 +5953,45 @@ unsigned long arkrtos_port_svc_frame_reserve(void *p_exc_ctx, uint32 bytes)
     return fsp;
 }
 
+/* 帧基址对应的 LASX 槽字偏移：与 arkrtos_context.S 的 ((base+1056)&~31)
+ * 同一算式。16 字节对齐的帧基址得 130（mod 32 = 16）或 132（mod 32 = 0）。 */
+#if (ARKRTOS_USE_LASX == 1)
+static uint32 la_lasx_slot_word(const void *p_frame)
+{
+    unsigned long base = (unsigned long)p_frame;
+
+    return (uint32)((((base + 1056UL) & ~31UL) - base) >> 3);
+}
+#endif
+
 void arkrtos_port_svc_frame_export(void *p_exc_ctx, void *p_dst)
 {
     la_frame_word *src = (la_frame_word *)p_exc_ctx;
     unsigned long *dst = (unsigned long *)p_dst;
     uint32 i;
+#if (ARKRTOS_USE_LASX == 1)
+    uint32 slot = la_lasx_slot_word(p_exc_ctx);
 
+    /* 通用/LSX 前缀（字 0..129，字节 0..1039）线性；空隙字 130..131 清 0；
+     * LASX 块从源帧槽位搬到快照规范位字 132..259。 */
+    for(i = 0u; i < LA_FR_LASX_GAP_WORD; i++)
+    {
+        dst[i] = (unsigned long)src[i];
+    }
+    for(i = LA_FR_LASX_GAP_WORD; i < LA_FR_LASX_CANON_WORD; i++)
+    {
+        dst[i] = 0UL;
+    }
+    for(i = 0u; i < LA_FR_LASX_WORDS; i++)
+    {
+        dst[LA_FR_LASX_CANON_WORD + i] = (unsigned long)src[slot + i];
+    }
+#else
     for(i = 0u; i < LA_FR_WORDS; i++)
     {
         dst[i] = (unsigned long)src[i];
     }
+#endif
 }
 
 int32 arkrtos_port_svc_frame_import(void *p_exc_ctx, const void *p_src)
@@ -5961,12 +6000,37 @@ int32 arkrtos_port_svc_frame_import(void *p_exc_ctx, const void *p_src)
     const unsigned long *src = (const unsigned long *)p_src;
     la_frame_word keep_plv;
     uint32 i;
+#if (ARKRTOS_USE_LASX == 1)
+    uint32 slot = la_lasx_slot_word(p_exc_ctx);
+#endif
 
     keep_plv = dst[LA_FR_PRMD] & 3UL;
+#if (ARKRTOS_USE_LASX == 1)
+    /* 前缀线性；按目标帧基址相位把规范位的 LASX 块写到槽位，其余空隙 /
+     * 尾部清 0（目标 mod 32 = 0 时槽占字 132..259，字 130..131 清 0；
+     * mod 32 = 16 时槽占字 130..257，字 258..259 清 0）。 */
+    for(i = 0u; i < LA_FR_LASX_GAP_WORD; i++)
+    {
+        dst[i] = (la_frame_word)src[i];
+    }
+    for(i = LA_FR_LASX_GAP_WORD; i < slot; i++)
+    {
+        dst[i] = 0UL;
+    }
+    for(i = 0u; i < LA_FR_LASX_WORDS; i++)
+    {
+        dst[slot + i] = (la_frame_word)src[LA_FR_LASX_CANON_WORD + i];
+    }
+    for(i = slot + LA_FR_LASX_WORDS; i < LA_FR_WORDS; i++)
+    {
+        dst[i] = 0UL;
+    }
+#else
     for(i = 0u; i < LA_FR_WORDS; i++)
     {
         dst[i] = (la_frame_word)src[i];
     }
+#endif
     dst[LA_FR_PRMD] = (dst[LA_FR_PRMD] & ~3UL) | keep_plv;
     return 0;
 }
