@@ -148,3 +148,12 @@
 - **告警门禁**：`tools/warn_gate.py` → `WARN-GATE OK (322 个宿主可编 TU … 零告警)`，`EXIT=0`。
 - **未修（边界③）**：约 8 处 `arkrtos_port_svc_restart` 后 `return 0`（nanosleep /
   clock_nanosleep / ppoll 类）未修，已登记已知限制与欠账。
+
+### 4.3 提交、工作区与未达成项
+
+- 三段提交：冻结 `d696e10`（本判据 + README zh/en 索引 + SMP 裁定 §R5.7 zh/en）→ 实现 `8048269`（`arkrtos_linux_abi.c`、`test_linux_abi_host.c` + R5.7 的 15 个 WIP 文件）→ 回填（本次：§4.3、已知限制 zh/en、路线图 1 行、欠账盘点 blob 法）。只推 `origin master`。
+- 工作区：实现提交后 `git status --porcelain` 只剩 214 项历史未跟踪残留（不入提交、不删除），`grep -c "^ M"` = 0；`docs/欠账盘点.md` 走 blob 法（提交不带 pathspec），工作树同步为新 blob 的 CRLF 版。
+- **未达成项（如实登记）**：
+  1. 约 8 处 `arkrtos_port_svc_restart` 后仍 `return 0`（nanosleep / clock_nanosleep / ppoll 类，行号约 29382/29411/29682/29745/30047/30112/30202/30350）未修，同样会被 `lx_finish` 写进 a0，是否构成可见症状未逐一实测（已登记已知限制与欠账）。
+  2. 全量 `ci_gate` 与 `tools/coverage_gate.py` 13 档覆盖率并集**未跑**（待用户明确确认）；覆盖率读数沿用 T118：13 档并集 24252/24647 = 98.3974%、未覆盖 395 行。
+  3. 只 QEMU L2 证据，不声称真机。
