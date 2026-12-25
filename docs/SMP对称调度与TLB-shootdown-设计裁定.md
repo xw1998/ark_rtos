@@ -272,6 +272,82 @@ R5 的真机载体。
 trap 栈。改动完全落在 LA64 port + 既有「每核一块 trap 栈」的契约内，其他架构用各自异常栈，
 不受影响；不新增开关，默认档逐位不变。
 
+### R5.7 App 窗口是**每核**状态：activate 与落笔必须是一个不可分的动作（2026-12-08）
+
+**症状。** `smp-sym` 在 `-smp 2` 下约 1/8～1/39 概率判红（R5.3 修掉那两个之后仍有）。
+串口形态固定：用户 App 的入口 `0x02000000` 取指读到 0，
+`FATAL estat=d0000 ecode=0x0000000d era=2000000 badv=2000000`，随后 `halted.`。
+次核侧一切都「正确」：`install_space_window` 返回 0、首末两对自证通过、
+按物理地址直读该页是 0 —— 也就是镜像第一块 4 KB **从来没写进它该去的帧**。
+
+**取证。** 只带 `-DARK_PG_TRACE=1` 编译，在三个位置插探针：写入侧
+（`elf_copy_to_window()` 每块 `memcpy` 前）、消费侧（`smp_sched_prepare()` 装窗后、
+`la_switch_prepare()`）、`activate()` 每个出口。关键读数（临时探针日志，不入库）：
+
+```
+[PGTA] activate cpu=0 space=1 ... rc=0 path=inst      ← 装空间 1 成功
+[PGTA] activate cpu=0 space=0 ... rc=0 path=inst      ← 同一颗核上插进来一条装空间 0
+PGT3  copy space=1 exp=4400 got=4000 ps=12 spc=0      ← 落笔时窗口已经是空间 0
+```
+
+**根因。** App 窗口（`s_pg_app_space` + 那 256 条 PS=12 条目）是**每核一份的本核状态**。
+调度器切到 App 时按目标任务重装它；切回**内核任务**时 `la_target_of_current()` 给出
+`space=NONE`，于是**不重装**（内核任务本来就没有地址空间）。ELF 装载器跑的正是
+内核任务上下文 —— 它在「`activate(space)` 返回 0」与「`memcpy` 落笔」之间只要进过
+一次节拍抢占，窗口就会停在被换进来那个 App 的空间上，回来以后同一段 VA 指的是
+**别人的帧**：镜像写进去了，但写错了地方，一声不响。次核之后看到的是一页全零。
+原代码注释写着「memcpy 这段没有阻塞调用，中途不会被切走」—— 这句只在
+「内核任务不可抢占」时成立，而本内核的节拍抢占对内核任务同样生效。
+
+**修法（四条，前两条是根因修复，后两条是同一族不一致的围墙）。**
+
+1. **落笔段原子化**：`elf_copy_to_window()` / `elf_zero_window()` / `elf_stack_build()`
+   把「`arkrtos_paging_space_activate(space)` + 写窗口」整段包进 `ARKRTOS_ENTER_CRITICAL()`
+   （只关**本核**中断就够：窗口是本核 TLB 状态，别的核有自己的一份）。
+   装配失败**一个字节都不写**，返回新错误码 `ARKRTOS_ELF_ERR_WINDOW`(-11) ——
+   写进当前这个窗口等于把镜像静默送进别人的帧，比报错坏得多。
+2. **切换判据改成「硬件自证」**：`la_switch_prepare()` 原来拿
+   `space == s_pg_app_space` 当短路条件，缓存说装过就跳过重装。现在只要目标空间不是
+   `NONE` 就调 `arkrtos_port_paging_activate()`，由它的命中捷径（缓存相符 **且** 首末两对
+   读回校验）决定要不要重铺。缓存与硬件一旦分叉，代价是一次重铺，而不是「把任务放进
+   一个入口不存在的窗口」。
+3. **`install_space_window()` 同步本核缓存**：它原先刻意不写 `s_pg_app_space`
+   （注释理由是「次核有自己的视图」），结果是**次核硬件装了 A、缓存还写着 B**，
+   正好给第 2 条的缓存短路制造假阳性。现在装完并自证通过就写本核的
+   `s_pg_app_space`（它是 `s_pg_cpu_space[arkrtos_port_cpu_id()]`，改的永远只是调用核那份）。
+4. **窗口是「每核资源」这件事写进注释**：三个落笔点、`activate()`、
+   `install_space_window()`、`la_switch_prepare()` 都写清「这是本核状态」，
+   避免下一次有人再把「装窗口」当成全局动作。
+
+**验证。** 复现夹具把 `elf_start_task()` 入口人工插了一段忙等（只 `ARK_PG_TRACE` 档存在，
+已删除）把复现率从 ~1/39 提到 ~1/8：修复前 16 轮 2 次命中，修复后 45 轮 0 命中；
+生产档（无探针）连跑 `tools/smp_sym_gate.py` 见 §R5.2 的读数。
+
+**第 2 条的收窄（同日二次收口）：按需档必须保留缓存短路。**
+上面第 2 条「只要不是 `NONE` 就调 `activate()`」在**页级窗口档**（`DEMAND=0`，也就是
+本节现场那一档）是对的，但原样搬到**按需档**（`ARKRTOS_USE_PAGING_DEMAND=1`）就是
+纯亏：那一档的 `activate()` 全部动作只是「丢掉本核窗口里的全部翻译 + 记账」，
+下一次访问再在 refill 里逐对装回来。于是「缓存相符还叫一次」= **每次内核入口/出口
+都白付一次缺页**（用户任务 ertn 回来第一条取指就 refill）。实测代价（symtk 完整档、
+QEMU `-smp 2`、同一台机器、同一份源码，只差这一处）：带总是-activate 时整个演示档
+156 s 还没跑完（`[lxkill]` 在 156 s、`[fork] PASS` 根本没出现，门禁超时判红），
+改成按需档缓存短路后 **12.6 s 跑完 9/9 停机读数、零 `FAIL`**。
+按需档的真相本来就是 `s_pg_app_space`（`activate()` / `install_space_window()` /
+`space_release()` 三处都同步它），所以短路不会把任务放进错窗口。现在 `la_switch_prepare()`
+的判据是：`DEMAND=1` 时缓存相符就跳过；`DEMAND=0` 时每次都让 `activate()` 读回首尾两对自证。
+
+**夹具的两处真实缺陷（同轮修掉）。** 上面性能回归把演示档拖慢 13 倍时，串口里冒出三条
+`FAIL`，逐条查下来都是夹具/契约问题，不是内核语义问题：
+
+- `[ELF] tamper check FAIL (cannot write /mnt/ram/hello_tampered)`：`arkrtos_fs` 一个卷
+  同时只允许一个写流，[MOD] 演示任务正在写时本任务拿到 `ARK_E_BUSY`(-15)。它旁边的所有
+  写口本来就有 100×100 ms 退让重试（`arkrtos_vfs.h` 明写这条契约），只有 tamper 那一处漏了。
+  已补成同一套重试，并把失败行的 rc 打出来（不再只写「cannot write」）。
+- `[fork] blocking pipe read waited >= 40 ms -> 0 FAIL` / `socket round trips ... -> 0 FAIL`：
+  两条都是计时读数，判红时原来只打 0/1。现在补打实测值：`parent reached the read after N ms`
+  与 `socket section took N ms`。修掉性能回归后同一份镜像的读数是 `waited 60 ms` /
+  `parent reached the read after 0 ms` / `socket section took 115 ms` —— 都与判据差一个数量级。
+
 ## 6. 本页与既有记录的关系
 
 - `docs/QEMU模拟器移植与验证.md` §9.6.10（SMP 三类失败签名与收口）、§9.6.11（次核 EUEN 修复）、

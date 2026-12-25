@@ -289,6 +289,94 @@ inherently safe; only the secondary core uses a static trap stack. The change st
 the existing "one trap stack per core" contract; other architectures keep their own exception stacks and are
 unaffected. No new switch; the default image is bit-identical.
 
+### R5.7 The app window is *per-core* state: activate and the store must be one indivisible step (2026-12-08)
+
+**Symptom.** `smp-sym` still failed about 1/8 to 1/39 of runs under `-smp 2` after R5.3.
+The serial shape is always the same: instruction fetch at the app entry `0x02000000` reads 0,
+`FATAL estat=d0000 ecode=0x0000000d era=2000000 badv=2000000`, then `halted.`
+The secondary core looks perfectly fine: `install_space_window` returns 0, the first/last pair
+self-check passes, and a raw physical read of that page is 0 -- i.e. the first 4 KB of the
+image was **never written into the frame it was supposed to land in**.
+
+**Evidence.** Built with `-DARK_PG_TRACE=1` and probed at three places: the store side
+(before each `memcpy` in `elf_copy_to_window()`), the consumer side (`smp_sched_prepare()`
+after installing the window, `la_switch_prepare()`), and every exit of `activate()`.
+The decisive reading (probe log, not committed):
+
+```
+[PGTA] activate cpu=0 space=1 ... rc=0 path=inst      <- installed space 1
+[PGTA] activate cpu=0 space=0 ... rc=0 path=inst      <- same core installs space 0 in between
+PGT3  copy space=1 exp=4400 got=4000 ps=12 spc=0      <- the store saw space 0's window
+```
+
+**Root cause.** The app window (`s_pg_app_space` plus those 256 PS=12 entries) is
+**per-core local state**. The scheduler reinstalls it when switching to an app task; when it
+switches back to a **kernel task**, `la_target_of_current()` yields `space=NONE`, so nothing is
+reinstalled (kernel tasks have no address space). The ELF loader runs exactly in that kernel
+task context: if a single tick preemption lands between "`activate(space)` returned 0" and
+"the `memcpy` stores", the window stays on whichever app was switched in, and after resuming
+the same VA refers to **someone else's frames**. The image is written, just to the wrong
+place, silently. The old comment claimed "the memcpy has no blocking call, so it cannot be
+preempted midway" -- that only holds when kernel tasks are non-preemptible, and tick
+preemption here applies to kernel tasks too.
+
+**Fix (four parts; the first two are the root-cause fix, the rest close the same family).**
+
+1. **Make the store section atomic**: `elf_copy_to_window()`, `elf_zero_window()` and
+   `elf_stack_build()` wrap "`arkrtos_paging_space_activate(space)` + write the window" in
+   `ARKRTOS_ENTER_CRITICAL()` (disabling **this core's** interrupts is enough: the window is
+   this core's TLB state, other cores have their own). If the space cannot be installed,
+   **not a single byte is written**; the new error code `ARKRTOS_ELF_ERR_WINDOW` (-11) is
+   returned instead -- writing into whatever window happens to be current is a silent wrong
+   answer, which is far worse than failing.
+2. **Judge by hardware, not by cache**: `la_switch_prepare()` used to short-circuit on
+   `space == s_pg_app_space`. Now any target other than `NONE` calls
+   `arkrtos_port_paging_activate()`, whose hit fast path already requires "cache matches
+   **and** first/last pairs read back correctly". When cache and hardware diverge, the cost
+   is one reinstall instead of "running a task in a window without its entry".
+3. **`install_space_window()` updates this core's cache**: it deliberately avoided writing
+   `s_pg_app_space` ("the secondary core has its own view"), which left the secondary with
+   **hardware = A, cache = B** -- exactly the false positive part 2 removes. It now writes
+   this core's `s_pg_app_space` once the install has passed its self-check (that variable is
+   `s_pg_cpu_space[arkrtos_port_cpu_id()]`, so it only ever touches the calling core's copy).
+4. **Document "the window is a per-core resource"** at the three store points, `activate()`,
+   `install_space_window()` and `la_switch_prepare()`, so nobody treats installing a window as
+   a global action again.
+
+**Verification.** A temporary busy-wait at the top of `elf_start_task()` (trace-only, since
+removed) raised the reproduction rate from ~1/39 to ~1/8: 2 hits in 16 runs before the fix,
+0 hits in 45 runs after it. Production-profile runs of `tools/smp_sym_gate.py` are recorded in
+§R5.2.
+
+**Narrowing part 2 (second pass, same day): demand mode keeps the cache short-circuit.**
+"Call `activate()` whenever the target is not `NONE`" is right for the **page-window profile**
+(`DEMAND=0`, the profile of the crash above), but copying it into the **demand profile**
+(`ARKRTOS_USE_PAGING_DEMAND=1`) is pure loss: there `activate()` does nothing except drop every
+translation in this core's window, and the next access refills pair by pair. So "call it again
+even when the cache matches" pays **one extra page fault on every kernel entry/exit** (the user
+task's first instruction after `ertn` refills). Measured cost on the symtk full profile, QEMU
+`-smp 2`, same host, same source except this one line: with always-activate the demo profile did
+not finish within 156 s (`[lxkill]` at 156 s, `[fork] PASS` never appeared, the gate timed out
+red); with the demand short-circuit it finishes in **12.6 s with all 9 stop tokens and zero
+`FAIL`**. In demand mode the truth already is `s_pg_app_space` (`activate()`,
+`install_space_window()` and `space_release()` all keep it in sync), so the short-circuit cannot
+run a task in the wrong window. The rule in `la_switch_prepare()` now is: `DEMAND=1` skips when
+the cache matches; `DEMAND=0` always lets `activate()` read the first/last pairs back.
+
+**Two real fixture defects (fixed in the same pass).** The 13x slowdown above surfaced three
+`FAIL` lines; none of them was a kernel-semantics bug:
+
+- `[ELF] tamper check FAIL (cannot write /mnt/ram/hello_tampered)`: `arkrtos_fs` allows one
+  writer per volume, so while the [MOD] demo task was writing, this task got `ARK_E_BUSY` (-15).
+  Every other write site already retries 100x100 ms (the contract is spelled out in
+  `arkrtos_vfs.h`); the tamper write was the one that did not. It now uses the same retry and
+  prints rc on failure instead of a bare "cannot write".
+- `[fork] blocking pipe read waited >= 40 ms -> 0 FAIL` and `socket round trips ... -> 0 FAIL`
+  are timing readouts that printed only 0/1. They now also print the measured value
+  (`parent reached the read after N ms`, `socket section took N ms`). After the performance
+  regression was removed the same image reads `waited 60 ms`, `parent reached the read after
+  0 ms`, `socket section took 115 ms` -- an order of magnitude away from each threshold.
+
 ## 6. Relation to existing records
 
 - `docs/QEMU模拟器移植与验证.md` §9.6.10, §9.6.11, §9.9, §5.28, §5.29 - the readouts and the
