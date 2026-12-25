@@ -20,7 +20,8 @@
 *               时间片一到必然互切；主线程切走时 PC 在 [start, start+post)
 *               里，于是它的 PC 被改到 abort_ip、rseq_cs 被清零，而兄弟线程
 *               自己没注册 rseq，切走时什么也不该发生（反向对照）；
-*            6) 注册契约：len != 32 / flags != 0 各回 -EINVAL；NULL 注销成功。
+*            6) 注册契约：len != 32 回 -EINVAL；已注册态带 RSEQ_FLAG_UNREGISTER
+*               （flags == 1，指针/长度/签名全匹配）注销成功；未注册态 rseq(NULL,32,0,0) 返 0（T116）。
 *
 * @note 临界区里的 tgkill 是**就地内联**发出的，不是经函数调用：经过 helper
 *       的话，被打断的 PC 会落在 helper 的函数体里，数值上不在
@@ -622,10 +623,13 @@ pre_after:
     /* ---------------- 7：注册契约的拒绝面与注销 ---------------- */
     rc = lx4(LX_RSEQ, (lx_long)(unsigned long)&s_rseq, 16, 0, 0);
     check("rseq len != 32 -> -EINVAL", rc, -LX_EINVAL);
+    /* T116：Linux 6.6 真语义——已注册态带 RSEQ_FLAG_UNREGISTER 且指针/长度/
+     * 签名全匹配即注销成功（写回 cpu_id_start=0、cpu_id=0xFFFFFFFF 等），
+     * 未注册态 rseq(NULL,32,0,0) 也返 0（登记成 NULL，等效未注册）。 */
     rc = lx4(LX_RSEQ, (lx_long)(unsigned long)&s_rseq, 32, 1, 0);
-    check("rseq flags != 0 -> -EINVAL", rc, -LX_EINVAL);
+    check("rseq UNREGISTER deregisters", rc, 0);
     rc = lx4(LX_RSEQ, 0, 32, 0, 0);
-    check("rseq(NULL) deregisters", rc, 0);
+    check("rseq(NULL) with flags 0 returns 0", rc, 0);
 
     /* 收尾行同样一次写出（理由同 check()：拆写会被心跳任务插断）。 */
     {
@@ -644,7 +648,7 @@ pre_after:
                         "section too, ");
 #endif
             p = put_str(p, end, "commit path completed, invalid contract "
-                        "refused, NULL deregisters\n");
+                        "refused, UNREGISTER deregisters\n");
             *p = '\0';
             out(line);
             (void)lx1(LX_EXIT, 57);

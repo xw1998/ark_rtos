@@ -13119,6 +13119,7 @@ static uint32 lx_sig_install(void *p_ctx, uint32 sig, lx_sigaction_t *sa,
 #define LX_RSEQ_BYTES               (32u)
 #define LX_RSEQ_ALIGN_MASK          (0x1FUL)
 #define LX_RSEQ_FLAG_UNREGISTER     (1u)
+#define LX_RSEQ_CPU_ID_UNINITIALIZED (0xFFFFFFFFu)
 #define LX_RSEQ_OFF_CPU_ID_START    (0u)
 #define LX_RSEQ_OFF_CPU_ID          (4u)
 #define LX_RSEQ_OFF_RSEQ_CS         (8u)
@@ -13130,6 +13131,10 @@ static uint32 lx_sig_install(void *p_ctx, uint32 sig, lx_sigaction_t *sa,
 /* 每个任务一格：注册的 struct rseq 用户地址（0 = 没注册）。Linux 按线程记，
  * 本层按任务号记——一条任务就是一个线程（U-25 之后同组线程号也各不相同）。 */
 static unsigned long s_rseq_area[ARKRTOS_TASK_MAX_NUM];
+/* T116：Linux 注销/重复注册契约要核对长度与签名，因此与地址同槽记下这两项
+ * （未注册时 area == 0 即视为空槽，len/sig 无意义）。 */
+static uint32 s_rseq_len[ARKRTOS_TASK_MAX_NUM];
+static uint32 s_rseq_sig[ARKRTOS_TASK_MAX_NUM];
 
 static uint32 lx_rseq_rd32(const uint8 *p)
 {
@@ -13162,31 +13167,31 @@ static int32 lx_rseq_slot(void)
     return tid - 1;
 }
 
-/* rseq(293)：rseq / rseq_len / flags / sig。第 4 个参数是中止指令流里的签名，
- * 本层不在内核里执行用户的中止指令，因此不看它——签名只被 abort 路径解释，
- * 不看它不影响语义。 */
+/* rseq(293)：rseq / rseq_len / flags / sig。T116 起对齐 Linux 6.6
+ * kernel/rseq.c 的注册/注销契约：
+ *   * flags 只认 0 与 RSEQ_FLAG_UNREGISTER(1)，其余 -EINVAL；
+ *   * 注销（flags == 1）要求已注册且 area / len / sig 全等于登记值
+ *     （指针或长度不符 -EINVAL，签名不符 -EPERM）；成功后按 Linux
+ *     rseq_reset_rseq_cpu_node_id() 把 cpu_id_start / cpu_id / node_id /
+ *     mm_cid 写回初始态（cpu_id 写 RSEQ_CPU_ID_UNINITIALIZED），任一次写失败
+ *     -EFAULT 且不清登记；
+ *   * flags == 0 且已注册：area / len 不符 -EINVAL，sig 不符 -EPERM，
+ *     全同 -EBUSY（Linux 不允许重复注册）；
+ *   * flags == 0 且未注册：area == 0 直接返 0（Linux 同形：登记成 NULL，
+ *     等效未注册）；否则要求 len >= 32 且 32 字节对齐，写 cpu_id 失败
+ *     -EFAULT 且不留半截登记，成功登记 area / len / sig。
+ * 边界（docs/已知限制.md 里逐条写着）：len == 20 的 4.18 旧结构仍拒绝；
+ * 单核 cpu_id 恒 0；节点号 / mm_cid 恒 0；非法 rseq_cs 只清指针。 */
 static int32 lx_rseq(void *p_ctx)
 {
     unsigned long area  = ARKRTOS_SVC_ARG(p_ctx, 0u);
     uint32        len   = (uint32)ARKRTOS_SVC_ARG(p_ctx, 1u);
     uint32        flags = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
+    uint32        sig   = (uint32)ARKRTOS_SVC_ARG(p_ctx, 3u);
     uint32        cpu   = (uint32)arkrtos_port_cpu_id();
     int32         slot  = lx_rseq_slot();
 
-    if(len != (uint32)LX_RSEQ_BYTES)
-    {
-        return -LX_EINVAL;
-    }
-    /* T115：放行 RSEQ_FLAG_UNREGISTER(1)。Linux 真语义是「area 等于已注册指针
-     * 才注销、不等回 -EINVAL」；本层取偏差契约：flags==1 只接受 area==0
-     * （走下面既有的注销分支，清登记返 0、幂等），area!=0 一律 -EINVAL——
-     * QEMU 夹具与宿主用例都在已注册态断言 rseq(&area,32,1) -> -EINVAL，
-     * 照真语义实现会打破这两条冻结断言（见 T115 §1.2 第 2 条）。 */
     if((flags != 0u) && (flags != (uint32)LX_RSEQ_FLAG_UNREGISTER))
-    {
-        return -LX_EINVAL;
-    }
-    if((flags == (uint32)LX_RSEQ_FLAG_UNREGISTER) && (area != 0UL))
     {
         return -LX_EINVAL;
     }
@@ -13194,12 +13199,61 @@ static int32 lx_rseq(void *p_ctx)
     {
         return -LX_ESRCH;
     }
-    if(area == 0UL)
+    if(flags == (uint32)LX_RSEQ_FLAG_UNREGISTER)
     {
-        s_rseq_area[(uint32)slot] = 0UL;        /* 注销 */
+        uint32 crit;
+        uint32 zero   = 0u;
+        uint32 uninit = (uint32)LX_RSEQ_CPU_ID_UNINITIALIZED;
+
+        if((s_rseq_area[(uint32)slot] == 0UL) ||
+           (area != s_rseq_area[(uint32)slot]) ||
+           (len != s_rseq_len[(uint32)slot]))
+        {
+            return -LX_EINVAL;
+        }
+        if(sig != s_rseq_sig[(uint32)slot])
+        {
+            return -LX_EPERM;
+        }
+        /* Linux rseq_reset_rseq_cpu_node_id()：cpu_id_start=0、
+         * cpu_id=RSEQ_CPU_ID_UNINITIALIZED、node_id=0、mm_cid=0。
+         * 写不进去就 -EFAULT，登记原样保留（否则程序会以为注销成功、
+         * 内核却还在往一块已失效的地址写）。 */
+        if((arkrtos_copy_to_user((void *)(area + 0UL), &zero, 4u) != 0) ||
+           (arkrtos_copy_to_user((void *)(area + (unsigned long)LX_RSEQ_OFF_CPU_ID),
+                                 &uninit, 4u) != 0) ||
+           (arkrtos_copy_to_user((void *)(area + 24UL), &zero, 4u) != 0) ||
+           (arkrtos_copy_to_user((void *)(area + 28UL), &zero, 4u) != 0))
+        {
+            return -LX_EFAULT;
+        }
+        crit = ARKRTOS_ENTER_CRITICAL();
+        s_rseq_area[(uint32)slot] = 0UL;
+        s_rseq_len[(uint32)slot]  = 0u;
+        s_rseq_sig[(uint32)slot]  = 0u;
+        ARKRTOS_EXIT_CRITICAL(crit);
         return 0;
     }
-    if((area & LX_RSEQ_ALIGN_MASK) != 0UL)
+    if(s_rseq_area[(uint32)slot] != 0UL)
+    {
+        if((area != s_rseq_area[(uint32)slot]) ||
+           (len != s_rseq_len[(uint32)slot]))
+        {
+            return -LX_EINVAL;
+        }
+        if(sig != s_rseq_sig[(uint32)slot])
+        {
+            return -LX_EPERM;
+        }
+        return -LX_EBUSY;
+    }
+    if(area == 0UL)
+    {
+        /* Linux 同形：未注册时 rseq(NULL, 32, 0, 0) 返 0（登记成 NULL，
+         * 等效未注册）；已注册时上面那支会因指针不符回 -EINVAL。 */
+        return 0;
+    }
+    if((len < (uint32)LX_RSEQ_BYTES) || ((area & LX_RSEQ_ALIGN_MASK) != 0UL))
     {
         return -LX_EINVAL;
     }
@@ -13213,7 +13267,14 @@ static int32 lx_rseq(void *p_ctx)
     {
         return -LX_EFAULT;
     }
-    s_rseq_area[(uint32)slot] = area;
+    {
+        uint32 crit = ARKRTOS_ENTER_CRITICAL();
+
+        s_rseq_area[(uint32)slot] = area;
+        s_rseq_len[(uint32)slot]  = len;
+        s_rseq_sig[(uint32)slot]  = sig;
+        ARKRTOS_EXIT_CRITICAL(crit);
+    }
     return 0;
 }
 
@@ -15710,19 +15771,23 @@ static void lx_proc_fork_child(uint32 slot, int32 child, int32 parent)
 
     lx_proc_zero(slot);
     s_proc[slot].ppid = parent;
+    /* T116：父无槽（pslot < 0）时也要继承父的生效进程组/会话——Linux 里
+     * fork 出来的子留在父的组与会话里，不是自成一组；否则 lx_proc_eff_pgid
+     * 会退化成子自己的 pid，wait4(0) / wait4(-pgid) 都判错。父有槽但组号
+     * 为 0（自成组）时同样落到 parent（即父自己的 pid）。 */
+    s_proc[slot].pgid = ((pslot >= 0) && (s_proc[(uint32)pslot].pgid != 0)) ?
+                        s_proc[(uint32)pslot].pgid : parent;
+    s_proc[slot].sid  = ((pslot >= 0) && (s_proc[(uint32)pslot].sid != 0)) ?
+                        s_proc[(uint32)pslot].sid : parent;
     if(pslot >= 0)
     {
         /* T24：seccomp 滤镜随 fork 继承（Linux 同义：子进程不能用 fork
          * 把自己洗白）。切片指向同一块只读指令池。 */
         s_proc[slot].sec_mode = s_proc[(uint32)pslot].sec_mode;
         s_proc[slot].sec_n    = s_proc[(uint32)pslot].sec_n;
-        /* T89：监听器 / WAIT_KILLABLE 与有效进程组/会话随 fork 继承。 */
+        /* T89：监听器 / WAIT_KILLABLE 随 fork 继承（进程组/会话已在块外）。 */
         s_proc[slot].sec_listen = s_proc[(uint32)pslot].sec_listen;
         s_proc[slot].sec_wait_killable = s_proc[(uint32)pslot].sec_wait_killable;
-        s_proc[slot].pgid = (s_proc[(uint32)pslot].pgid != 0) ?
-                            s_proc[(uint32)pslot].pgid : parent;
-        s_proc[slot].sid  = (s_proc[(uint32)pslot].sid != 0) ?
-                            s_proc[(uint32)pslot].sid : parent;
         for(i = 0u; i < (uint32)LX_SEC_MAX_FILTER; i++)
         {
             s_proc[slot].sec_off[i] = s_proc[(uint32)pslot].sec_off[i];
@@ -27525,9 +27590,14 @@ static int32 lx_wait4(void *p_ctx)
     }
     /* T115：pid < -1 按进程组匹配（Linux 口径：等 pgid == -pid 的任意子进程，
      * 含非父 tracee）；用无符号减法取 -pid，INT32_MIN 也不触发有符号溢出。
-     * pid == -1（any）、pid == 0（本层保持既有 any，不改同进程组语义）、
-     * pid > 0（按 pid）都不置 match_pgid，行为与改动前一致。 */
-    if(pid < -1)
+     * T116：pid == 0 按调用者生效进程组匹配（Linux 口径，与 lx_waitid 的
+     * P_PGID id==0 同口径）；pid == -1 仍 any、pid > 0 仍按 pid。 */
+    if(pid == 0)
+    {
+        match_pgid = 1u;
+        want_pgid  = (uint32)lx_proc_eff_pgid(me);
+    }
+    else if(pid < -1)
     {
         match_pgid = 1u;
         want_pgid  = (uint32)(0u - (uint32)pid);
@@ -56490,6 +56560,8 @@ void arkrtos_linux_abi_on_task_exit(int32 task_id)
     /* 任务号会被复用：不清的话下一个任务在切换点上会去读上一个程序留下的
      * 地址（那时那张页表已经不在，读到的每一格都不可信）。 */
     s_rseq_area[(uint32)task_id - 1u] = 0UL;
+    s_rseq_len[(uint32)task_id - 1u]  = 0u;
+    s_rseq_sig[(uint32)task_id - 1u]  = 0u;
     /* T77：清本人跟踪项 / 名下 tracee 项并唤醒，避免永久 stopped。 */
     lx_pt_on_exit(task_id);
 #if (ARKRTOS_USE_LINUX_FORK == 1)
@@ -56685,6 +56757,8 @@ void arkrtos_linux_abi_on_task_exit(int32 task_id)
     if((task_id > 0) && (task_id <= (int32)ARKRTOS_TASK_MAX_NUM))
     {
         s_rseq_area[(uint32)task_id - 1u] = 0UL;
+        s_rseq_len[(uint32)task_id - 1u]  = 0u;
+        s_rseq_sig[(uint32)task_id - 1u]  = 0u;
     }
     (void)task_id;
 #if (ARKRTOS_USE_LINUX_FUTEX == 1)
@@ -57148,6 +57222,8 @@ void arkrtos_linux_abi_reset(void)
     for(i = 0u; i < (uint32)ARKRTOS_TASK_MAX_NUM; i++)
     {
         s_rseq_area[i] = 0UL;
+        s_rseq_len[i]  = 0u;
+        s_rseq_sig[i]  = 0u;
     }
 
 #if (ARKRTOS_USE_PAGING_FILEMAP == 1)

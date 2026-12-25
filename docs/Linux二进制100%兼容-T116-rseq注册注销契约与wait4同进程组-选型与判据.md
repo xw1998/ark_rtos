@@ -79,4 +79,46 @@
 
 ## 4. 实现附记（读数后填写，不改 §2 判据数值）
 
-（待实现后回填。）
+### 4.1 实现落点（`git diff --numstat`）
+
+- `kernelsrc/src/arkrtos_linux_abi.c`（102 26）：新常量 `LX_RSEQ_CPU_ID_UNINITIALIZED (0xFFFFFFFFu)`；`s_rseq_area[]` 旁新增 `s_rseq_len[]`、`s_rseq_sig[]`；`lx_rseq()` 整函数按 §1.1 A 重写（`flags` 0/1、`slot < 0 -> -ESRCH`、注销要求已注册且 `area`/`len`/`sig` 全匹配并按 0/4/24/28 写回 0/0xFFFFFFFF/0/0、已注册再注册 `-EBUSY`/`-EINVAL`/`-EPERM`、未注册 `area == 0 -> 0`、`len < 32` 或非 32 对齐 `-EINVAL`、注册写回当前核号并记三值）；三处 reset（`arkrtos_linux_abi_on_task_exit` 两档 + 换程序循环）同步清 `len`/`sig`；`lx_wait4()` 的 `pid == 0` 分支改为 `match_pgid = 1u; want_pgid = (uint32)lx_proc_eff_pgid(me);`；`lx_proc_fork_child()` 把 `pgid`/`sid` 两行移出 `if(pslot >= 0)`，父无槽或父组号为 0 时子继承 `parent`。
+- `example/qemu_loongarch64/elf/linux_rseq.c`（6 3）：第 6 组三条 check 改为 `rseq len != 32 -> -EINVAL` / `rseq UNREGISTER deregisters`（`rseq(&s_rseq,32,1,0) -> 0`）/ `rseq(NULL) with flags 0 returns 0`（`rseq(0,32,0,0) -> 0`），PASS 尾句改为 `… invalid contract refused, UNREGISTER deregisters`；头注释第 6 条同步；条数不变。
+- `kernelsrc/tests/test_linux_abi_host.c`（228 38）：10279 行与 `t79_rseq_budget` 收尾改为 `rseq(u_ptr(T_RSEQ_OFF),32,1,0)`；T99/T100 区间 23 处 `wait4(0)` 第一个参数改 `(unsigned long)(int32)(-1)`（期望值/文案不动）；`t115_rseq_unregister` 全文与 `t115_wait4_negpid` 的 `pid == 0` 段按新语义改写；新增 `t116_rseq_contract(c)`、`t116_wait4_pgid(c)`（`ARKRTOS_USE_LINUX_FORK == 1` 守卫）与 `t_t116(c)` 并在 `t_t115(&c);` 之后注册。
+
+### 4.2 宿主测试读数（13 个含 `arkrtos_linux_abi.c` 的覆盖率档，局部编译运行）
+
+| 档 | 末行读数 |
+|---|---|
+| `linuxabi` | `LINUX-ABI HOST OK 14526 checks, 0 failed`（T115 为 14495，+31） |
+| `linuxabifork` | `LINUX-ABI HOST OK 17112 checks, 0 failed`（T115 为 17062，+50） |
+| `linuxabi64` | `LINUX-ABI HOST OK 14756 checks, 0 failed` |
+| `linuxabioff` | `LINUX-ABI HOST OFF OK 0 failed`（空目标） |
+| `linuxabifutex` | `LINUX-ABI HOST OK 15723 checks, 0 failed` |
+| `linuxabifilemap` | `LINUX-ABI HOST OK 14984 checks, 0 failed` |
+| `linuxabiselect` | `LINUX-ABI HOST OK 18138 checks, 0 failed` |
+| `linuxabisocket` | `LINUX-ABI HOST OK 23921 checks, 0 failed` |
+| `linuxabi64sock` | `LINUX-ABI HOST OK 23467 checks, 0 failed` |
+| `linuxabisched` | `LINUX-ABI HOST OK 14649 checks, 0 failed` |
+| `linuxabiarm` | `LINUX-ABI ARM-HOST OK 124 checks, 0 failed` |
+| `linuxabiarmfilemap` | `LINUX-ABI ARM-HOST OK 124 checks, 0 failed` |
+| `linuxabisigio` | `LINUX-ABI HOST OK 14751 checks, 0 failed` |
+
+- 13 档全部 `rc=0`、0 条 `FAIL`；编译选项与用例定义取自 `tools/coverage_gate.py`（`_case`/`find_cc`/`mingw_prefix`/`COMMON_INC`），临时输出不入库。
+- 0 Warning：对 13 档每档 `[test] + mods + link` 的每个源文件按 `tools/warn_gate.py` 的十二条告警选项做 `-fsyntax-only`，全部 `rc=0`、`warnings=0`（改动文件 `test_linux_abi_host.c` 与 `arkrtos_linux_abi.c` 均含在内）。
+
+### 4.3 夹具交叉编译读数
+
+- `example/qemu_loongarch64/elf/linux_rseq.c` 按 `example/qemu_loongarch64/Makefile` 的夹具命令行（`-march=loongarch64 -mabi=lp64d -mstrict-align -O0 -ffreestanding -nostdlib -nostartfiles -fno-builtin -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,-Ttext=0x02000000 -Wl,-e,_start -Wl,--strip-all -Wl,-z,max-page-size=4096`）交叉编译：默认档与 `-DARKRTOS_USE_LINUX_THREAD=1` 线程档均 `rc=0`、`warning:` 计数 0。
+- 预处理后 `check(` 计数 17 / 21（含定义行 1 条 ⇒ 实际调用 **16 / 20**），与 `tools/linux_abi_gate.py` 的 `EXPECT_RSEQ_CHECKS`、`tools/fork_gate.py` 的 `RSEQ_THREAD_CHECKS` 一致；未跑 QEMU 门禁。
+
+### 4.4 偏离与诚实边界
+
+1. **`len == 20` 旧结构仍拒**（§1.2 第 4 条①）：按 Linux 6.6 只接受 `len >= 32` 且 32 对齐并记 `len`，`len == 20` 的 4.18 布局回 `-EINVAL`，登记为剩余边界。
+2. **旧冻结断言的改写清单**（§1.2 第 2、3 条，逐条登记）：夹具 `linux_rseq.c` 第 6 组两条 check（期望/文案，条数不变）；宿主 10279 行与 `t79_rseq_budget` 收尾；`t115_rseq_unregister` 全文；`t115_wait4_negpid` 的 `pid == 0` 段；T99/T100 非父 tracer `wait4(0) -> wait4(-1)` 23 处（期望值、status 断言、文案逐条不变）。T115 判据文档原文未动。
+3. **`docs/欠账盘点.md` 的 §〇.2 原文未改**：工作树该文件有 3 行用户 WIP，判据 §2.4 要求 `git diff --numstat` 保持 `3 3`；`wait4(pid<=0)` 简化语义与 `rseq` 剩余边界的收窄登记在该文件 R 类行尾的 T116 附注里（同 T115 的做法），不改 §〇.2 的两行原文。
+4. **QEMU 夹具读数未复取**：夹具第 6 组两条 check 文案已变，`docs/Linux可执行文件兼容-系统调用ABI.md`/`.en.md` 的 `[rseq]` 实测读数块保留改前原文并在其后注明新文案，新读数留给用户确认后的全量门禁。
+5. **不自行跑全量**：未跑全量 `ci_gate` 与 13 档覆盖率并集；未改 `tools/coverage_gate.py`、`tools/coverage_baseline.json`、`tools/linux_abi_gate.py`、`tools/fork_gate.py`。
+
+### 4.5 全量门禁与 13 档覆盖率并集
+
+（待用户确认后复跑并回填。）

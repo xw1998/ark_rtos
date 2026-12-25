@@ -106,14 +106,14 @@ PLV3 空间并跳 `e_entry`（见 [MMU进程模型与ELF装载.md](MMU进程模�
 | 220 | `clone` | 只做 fork：`flags` 必须 0 或 `SIGCHLD`、`child_stack` 必须 0；复制整份地址空间 + 造新任务，子返 0 父返子号（§8，`ARKRTOS_USE_LINUX_FORK`） | `clone(child_stack!=0) == -EINVAL -> -22 ok` / `parent child=12` / `child pid != parent pid -> 1 ok` / `exit code 0` |
 | 221 | `execve` | 同任务换镜像：铺段进调用者自己的空间、把入口/`sp`/`tp` 写回 trap 帧；成功不返回 | `stage2 pid==stage1 pid -> 11 ok` / `image reloaded (.data marker) -> 1 ok` / `fd 3 survived -> 1 ok` / `heap cursor reset -> 34668544 ok` / `exit code 42`（§5） |
 | 222 | `mmap` | 匿名私有 / 匿名共享（后者要 `ARKRTOS_USE_PAGING_SHM`，§8.3）；**`MAP_FIXED` 已有**（按需分页档，只认匿名私有，§8.7）；同时给 `PRIVATE|SHARED` 回 `-ENOSYS` | `mmap>0 -> 1 ok` / `mmap write/read -> 1 ok` / `MAP_FIXED discarded the old bytes -> 1 ok`（§8.7，6 条） |
-| 260 | `wait4` | 只认 `options 0/WNOHANG`；**无 `WNOHANG` 时真阻塞**（可重启系统调用，§8.1），不编造状态，reap 后记账清零（§8） | `wait4 returned child pid -> 12 ok` / `WEXITSTATUS == 42 -> 42 ok` / `wait4(child) again == -ECHILD -> -10 ok` / `blocking wait4 blocked >= 40 ms -> 1 ok` |
+| 260 | `wait4` | 只认 `options 0/WNOHANG`；`pid > 0` 按 pid、`pid == 0` 同进程组（`lx_proc_eff_pgid(me)`，T116）、`pid == -1` 任意、`pid < -1` 按 `-pid` 进程组（T115）；**无 `WNOHANG` 时真阻塞**（可重启系统调用，§8.1），不编造状态，reap 后记账清零（§8） | `wait4 returned child pid -> 12 ok` / `WEXITSTATUS == 42 -> 42 ok` / `wait4(child) again == -ECHILD -> -10 ok` / `blocking wait4 blocked >= 40 ms -> 1 ok` |
 | 274 | `sched_setattr` | `struct sched_attr` 逐字段按字节读（VER0 48 字节，`size < 48` 回 `-EINVAL`）；系统调用 `flags` 或 `sched_flags` 非 0 一律 `-EINVAL`；`DEADLINE` 走 `arkrtos_task_dl_set()`，准入失败 `-EBUSY`；非 deadline 策略上三个时间参数必须全 0（§8.17） | `setattr DEADLINE 100% bandwidth -> EBUSY -> -16 ok` / `setattr DEADLINE 1ms/2ms/100ms is admitted -> 0 ok` |
 | 275 | `sched_getattr` | 回写同一布局；`size >= 56` 时两个 util 字段写 0（不做利用率跟踪，但字段必须给定值）（§8.17） | `getattr policy is DEADLINE -> 6 ok` / `getattr DEADLINE deadline round-trips -> 2000000 ok` |
 | 226 | `mprotect` | **有页级写保护**（`ARKRTOS_USE_PAGING_MPROTECT`，§8.6）：4 KB 粒度改 `WE` 位、违规写按 SIGSEGV 杀任务；`PROT_EXEC` / `PROT_NONE` 只记账不强制；关档回「只校验参数、返 0」 | `mprotect RO == 0 -> 0 ok` / `sibling 4 KB half of the same pair stays writable -> 13107 ok` / `mprotect violation reports SIGSEGV status -> 11 ok`（§8.6，11 条） |
 | 227 | `msync` | 只写回本进程记账里的「可写共享文件映射」；窗口内未命中回 0、窗口外 `-ENOMEM`（`ARKRTOS_USE_PAGING_FILEMAP`，§8.5） | `filemap msync rc -> 0 ok` / `filemap private msync rc (no writeback) -> 0 ok` / `filemap shared write persisted, private write not (bits=31) -> 31 ok` |
 | 233 | `madvise` | 参数照 Linux 校验（地址 4 KiB 对齐、`advice` 落在 `0..15`/`18..21`），通过就回 0：本层没有页缓存、预读、换出可调，**如实空操作**，不假装按长度做了什么 | 宿主：`MADV_NORMAL`/`COLD(20)`/`PAGEOUT(21) -> 0`；非对齐与未认取值 `-EINVAL` |
 | 278 | `getrandom` | xorshift64* 填充用户缓冲；`GRND_NONBLOCK`/`RANDOM`/`INSECURE` 三位接受、其余 `-EINVAL`（先判 flags 再判长度，与 Linux 同序）。**是伪随机，不是 CSPRNG**：无熵池、无 `/dev/urandom`、无硬件随机源 | 宿主：16 字节非零、两次调用结果不同、坏 flags `-EINVAL` |
-| 293 | `rseq` | 注册契约（`len` 必须 32、`flags` 必须 0、地址 32 字节对齐、`NULL` 注销）+ `cpu_id_start`/`cpu_id` 写回 0；`rseq_cs` 的两处中止点（信号投递前、tick 抢占前，§8.14） | `rseq register rc = 0 ok` / `cpu_id readback 0 = 0 ok` / `signal aborted the critical section = 1 ok` / `rseq_cs cleared by the abort = 0 ok` / `tick preemption aborted the critical section = 1 ok`（线程档）/ `exit code 57` |
+| 293 | `rseq` | 注册契约（`len >= 32` 且地址 32 字节对齐、`flags` 0 注册 / 1 注销、`NULL` 仅未注册态返 0）+ `cpu_id_start`/`cpu_id` 写回当前核号；注销按 Linux 6.6 校验 `area`/`len`/`sig` 并写回 `cpu_id = 0xFFFFFFFF` 等（T116）；`rseq_cs` 的两处中止点（信号投递前、tick 抢占前，§8.14） | `rseq register rc = 0 ok` / `cpu_id readback 0 = 0 ok` / `signal aborted the critical section = 1 ok` / `rseq_cs cleared by the abort = 0 ok` / `tick preemption aborted the critical section = 1 ok`（线程档）/ `exit code 57` |
 | 452 | `fchmodat2` | 新版 glibc 带 flags 的 `fchmodat` 会走这条：只认 `AT_SYMLINK_NOFOLLOW`（本层无符号链接，接受即普通路径），其余位 `-EINVAL` | 宿主：flags 0 与 0x100 接受、0x200 `-EINVAL` |
 
 ARM 32 位档另有八个号（`19 lseek` / `54 ioctl` / `63 dup2` / `140 _llseek` /
@@ -726,7 +726,7 @@ LSX 档只验 `$vr0`：它的 128 位图案已经把低 64 位那一份（`$f0`�
 | 子进程的起点 | 复制父进程此刻的 trap 帧、把 `a0`（返回值槽）清 0：子进程从 `clone` 的返回处继续，读到 0 |
 | 任务号 | 子进程是新 TCB（`is_priv = 0`），`generation` 与同号旧实例区分；`getpid` 读 `current_task_id` |
 | 复制先后 | 先复制空间与帧、再进临界区注册任务并打补丁（与 Linux `copy_process` 把 `wake_up_new_task` 放最后同理：不让半配好的任务进就绪集） |
-| `wait4` 认的参数 | `options == 0` 或 `WNOHANG(1)`；`pid` 必须是自己登记过的子 |
+| `wait4` 认的参数 | `options == 0` 或 `WNOHANG(1)`；`pid > 0` 必须是自己登记过的子，`pid == 0` 只认同进程组的子（`lx_proc_eff_pgid(me)`，T116），`pid == -1` 任意子，`pid < -1` 只认同 `pgid == -pid` 的子（T115） |
 | `wait4` 返回 | 子活着 + `WNOHANG` → `0`；子活着 + 无 `WNOHANG` → **睡下等**（可重启系统调用，见 §8.1）；不是自己的子 → `-ECHILD`；子已死但退出码没上报 → `-EIO`（绝不编造 0 或 SIGKILL）；100 ms 超时唤醒后重扫仍无退出码且子任务已死 → `-EIO` |
 | `status` | `(code & 0xFF) << 8`，`copy_to_user` 写 4 字节；写失败回 `-EFAULT` 且**不清**记账（可以重试） |
 | 记账 | `s_child[4]`（`LX_MAX_CHILD`）；reap 成功后 `used = 0`；同号新实例靠 `generation` 认出来 |
@@ -1915,16 +1915,27 @@ QEMU 夹具 socket 段加 10 条（`[sock] socket dup returns fd >= 3` 到
 读写顺序就成了假的。
 
 **注册契约（`rseq(293)`）。** 四个参数：`struct rseq *`、`rseq_len`、`flags`、`sig`。
-- `flags != 0` → `-EINVAL`；`rseq_len != 32` → `-EINVAL`（`struct rseq` 在 Linux UAPI
-  里就是 32 字节，`sizeof` 不符的调用方本来也读不对字段）；
-- 地址必须 32 字节对齐 → 否则 `-EINVAL`；
-- 指针为 `NULL` → **注销**（Linux 同义），返 0；
-- 注册时把 `cpu_id_start`（偏移 0）与 `cpu_id`（偏移 4）都写成 0；**写不进去回
-  `-EFAULT` 且不留下登记**——注册成功却让程序读到一个假 CPU 号，比当场拒绝坏得多；
-- 第 4 个参数 `sig`（中止指令流里的签名）本层不看：内核不在内核态执行用户的中止指令，
-  签名只被 abort 路径解释，不看它不影响语义。
+自 T116 起按 Linux 6.6 `kernel/rseq.c` 的真语义实现（T115 的偏差契约已收回）：
+- `flags` 只认 `0`（注册/重注册）与 `1`（`RSEQ_FLAG_UNREGISTER`，注销），其余位 → `-EINVAL`；
+- 未注册态 `flags == 0`：`area == NULL` → 直接返 0（Linux 的 `access_ok` 通过、登记成
+  `NULL` 等效未注册）；否则 `rseq_len < 32` → `-EINVAL`（`struct rseq` 在 Linux UAPI 里
+  就是 32 字节；`len == 20` 的 4.18 旧结构本层仍拒，登记为边界），地址不是 32 字节对齐
+  → `-EINVAL`；
+- 注册时把 `cpu_id_start`（偏移 0）与 `cpu_id`（偏移 4）都写成**当前核号**（单核档 0），
+  并记下 `area`/`len`/`sig`；**写不进去回 `-EFAULT` 且不留下登记**——注册成功却让程序
+  读到一个假 CPU 号，比当场拒绝坏得多；
+- 已注册态 `flags == 0`：`area` 或 `len` 与登记不符 → `-EINVAL`，`sig` 不符 → `-EPERM`，
+  三者全同 → `-EBUSY`（Linux 的「已注册」拒绝面）；
+- 注销（`flags == 1`）：要求已注册且 `area`/`len` 与登记相等（否则 `-EINVAL`）、`sig` 与
+  登记相等（否则 `-EPERM`）；成功按 Linux `rseq_reset_rseq_cpu_node_id()` 写回
+  `cpu_id_start = 0`、`cpu_id = 0xFFFFFFFF`（`RSEQ_CPU_ID_UNINITIALIZED`）、`node_id = 0`、
+  `mm_cid = 0`（偏移 0/4/24/28），**写失败回 `-EFAULT` 且登记保留**（可重试），写成功后
+  清登记返 0；
+- 第 4 个参数 `sig` 只记账、不校验取值（中止指令流里的签名由 abort 路径解释，内核不在
+  内核态执行用户的中止指令）。
 
-`struct rseq` 的其余字段（`flags`/`node_id`/`mm_cid` 等）本层不写，保持程序原本的内容。
+`struct rseq` 的其余字段（`flags` 等）本层不写，保持程序原本的内容（`node_id`/`mm_cid`
+只在注销写回时清 0）。
 
 **`getcpu(168)`。** 两个 4 字节出参（任一可为 `NULL`，越界 `-EFAULT`）+ 一个 `cache`
 参数（不看）。单核机器上 CPU 号与 NUMA 节点号都是 0——**必须与 `rseq` 写回的 `cpu_id`
@@ -1978,6 +1989,7 @@ abort 路径后会看到「cs 还在」而再跑一遍临界区，同一段代�
   [rseq] PASS: getcpu both outputs zero, rseq registered with cpu_id written, signal delivery aborted the critical section at abort_ip with rseq_cs cleared, tick preemption aborted the critical section too, commit path completed, invalid contract refused, NULL deregisters
   [rseq] finished after 0 ms, exit code 57
 ```
+（T116 起夹具第 6 组三条 check 改为 `rseq len != 32 -> -EINVAL`、`rseq UNREGISTER deregisters = 0 ok`、`rseq(NULL) with flags 0 returns 0 = 0 ok`，PASS 尾句改为 `… UNREGISTER deregisters`；上面这块是改前那次实测的原文，`[rseq]` 条数仍 16/20 不变，新夹具的 QEMU 读数在用户确认后的全量门禁里复取。）
 
 `exit code 57` 是夹具自己约定的成功码；`post-commit did not run = 0` 是「提交段一次也
 没执行」的正向证据，`normal section not falsely aborted = 1` 是「没有信号时不许误中止」
@@ -2005,8 +2017,8 @@ abort 路径后会看到「cs 还在」而再跑一遍临界区，同一段代�
 `LXRSEQ_DEFS` 那条递归赋值把 `ARK_THREAD_ON` 转成夹具的 `-DARKRTOS_USE_LINUX_THREAD=1`。
 
 **宿主档的 40 条**（`test_linux_abi_host.c` 的 `t_rseq`）把 QEMU 夹具造不出来的状态补齐：
-`getcpu` 三正两负（`NULL` 出参、越界 `-EFAULT`）；注册契约的每一条拒绝面（`len`
-/ `flags` / 对齐 / `NULL` 注销 / `-ESRCH`）；`g_to_budget=1` 造「`cpu_id` 写不进去」
+`getcpu` 三正两负（`NULL` 出参、越界 `-EFAULT`）；注册契约的每一条拒绝面与注销面（`len`
+/ `flags` / 对齐 / `NULL` / `-ESRCH` / 已注册再注册 `-EBUSY`/`-EINVAL`/`-EPERM` / 注销 `area`/`len`/`sig` 匹配 / 注销写失败 `-EFAULT` 保留登记 / 注销写回 4 字段 / `len = 40` 对齐注册，T116 补 `t116_rseq_contract`）；`g_to_budget=1` 造「`cpu_id` 写不进去」
 → `-EFAULT` 且不留登记；抢占点上 PC 在区间内 → 返回 1、`ERA` 等于 `abort_ip`、
 `rseq_cs` 被清 0，PC 在区间外 / `cs == 0` / `version != 0` / `cs` 指针不可读 → 一律
 返回 0 且不动 PC；注销后与 `reset` 后作废；信号投递点用 `g_export_era` 抓「导出那一刻
@@ -2048,8 +2060,7 @@ abort 路径后会看到「cs 还在」而再跑一遍临界区，同一段代�
 路径自 2026-11-28 起有了 QEMU 夹具（U-33：两条同优先级任务一起纯用户态忙等、时间片一到必互切，
 线程档 20 条读数），但**只证明单核上的 tick 切换点**（SMP 两个核同时切走同一个任务未验），
 也没有真板读数；
-③ `rseq_cs` 非法内容只清指针不杀任务（见上「与 Linux 差一处」）；④ `RSEQ_FLAG_UNREGISTER` 只接受
-`flags == 1 && area == 0`（空指针幂等注销，返 0），`flags == 1 && area != 0` 仍 `-EINVAL`（与 Linux 真语义的偏差：Linux 对已注册指针会注销成功，这里保持既有冻结断言），其余 flags 位仍 `-EINVAL`（T115）。
+③ `rseq_cs` 非法内容只清指针不杀任务（见上「与 Linux 差一处」）；④ `RSEQ_FLAG_UNREGISTER` 自 T116 起按 Linux 6.6 真语义（已注册且 `area`/`len`/`sig` 全匹配才注销，成功写回 `cpu_id_start=0`/`cpu_id=0xFFFFFFFF`/`node_id=0`/`mm_cid=0`，`sig` 不符 `-EPERM`、写失败 `-EFAULT` 且登记保留；已注册再注册 `-EBUSY`/`-EINVAL`/`-EPERM`；未注册 `rseq(NULL,32,0,0)` 回 0、已注册 `-EINVAL`；`len >= 32` 且 32 对齐，`len == 20` 旧结构仍 `-EINVAL` 是剩余边界），其余 flags 位仍 `-EINVAL`（T115/T116）。
 
 ### 8.15 阻塞管道的跨执行流语义（U-26，2026-11-27，QEMU LA64 fork 档 20 条）
 
@@ -2996,7 +3007,7 @@ U-31 给帧加了 `siginfo` + `ucontext` 两块固定区（560 B）之后，`s_s
 **T97 AF_UNIX 本地层 SO_PEERSEC 与 ptrace PTRACE_GET_SYSCALL_INFO。** 自 T97 起，`SO_PEERSEC(31)` 在 `AF_UNIX` 本地层按 WSL2 6.18 实测作答：socketpair 与已连接命名端点（`lx_sp_op_local()`）返回 `"kernel\0"` 7 字节，未连接/监听命名 `LX_FD_UNIX`（`lx_unx_fd_op()`）返回 `"unlabeled\0"` 10 字节，`SOCK_DGRAM` 恒 `-ENOPROTOOPT(92)` 且先校验 `lenp`/`len`（`lenp` 空或读失败 `-EFAULT`、`len<0` `-EINVAL`，否则不改 `lenp`/缓冲）；cap 不足返回 `-ERANGE(34)` 并写回需要长度，`lenp=NULL`/坏指针 `-EFAULT`，`len=(socklen_t)-1` 按有符号 `-EINVAL`；`setsockopt` 的 `SO_PEERSEC` 在 `optlen<4` 时 `-EINVAL`、`optval==0`/坏指针 `-EFAULT`、有效指针 `-ENOPROTOOPT`；非法 level 仍先 `-EOPNOTSUPP`。`ptrace` 新增 `PTRACE_GET_SYSCALL_INFO(0x420e)`：关系不符/目标未停 `-ESRCH`，返回该 op 完整长度（`PTRACE_SYSCALL` 入口停 `op=1` ENTRY 80 字节：`arch`@4、`nr` le64@24、`args[0..5]` le64@32..79；其余 `op=0` NONE 24 字节），实际复制 `min(size, full)`，`size==0` 不校验指针也不碰缓冲，`size>=1` 且 `data=NULL`/坏指针 `-EFAULT`；`arch` 沿用 `LX_SECCOMP_AUDIT_ARCH`，`ip`/`sp` 无用户态寄存器上下文恒 0（**T102 订正**：改为停点捕获的 trap 帧真实用户 PC/SP，见下段）；`PTRACE_SYSCALL` 只在入口停，`EXIT`（`op=2`）不可达不伪造；`SECCOMP_GET_FILTER/GET_METADATA` 与其余 11 项 `ptrace` 请求不变（`-EACCES`/`-EOPNOTSUPP`）；`AF_INET` net 层 `SO_PEERSEC` 保持 `-ENOPROTOOPT`。T95 段中「`SO_PEERSEC` 仍 `-ENOPROTOOPT`」与 T96 §1.2 第 6 条中的 `SO_PEERSEC`、`ptrace GET_SYSCALL_INFO` 两项自 T97 起按上述订正。
 **T98 AF_INET SO_PEERSEC 与 ptrace PTRACE_SYSCALL 返回停点 / GET_SYSCALL_INFO EXIT。** 自 T98 起，`AF_INET` socket 的 `SO_PEERSEC(31)` 按 WSL2 6.18 实测分态作答：`lx_fd_t` 新增 `inet_state`（0=fresh/bound/非阻塞连接进行中、1=listening、2=connected；`lx_connect` 返回 0 时置 2，`EINPROGRESS` 保持 0），未连接/已绑定/监听 TCP 与连接前客户端 fd 返回 `"unlabeled\0"`（10 字节），已连接 TCP（含 `accept` 后新 fd 与 io_uring ACCEPT 新 fd）以及全部 UDP（非 STREAM）返回 `-ENOPROTOOPT(92)`；`-ENOPROTOOPT` 路径先校验 `lenp`/`len`（`lenp==NULL`/坏指针 `-EFAULT`、`len<0` `-EINVAL`）且不改 `lenp` 与缓冲；cap 不足返回 `-ERANGE(34)` 并写回需要长度 10（缓冲不动），不触发网络收发；`setsockopt` 在 level 校验后按 `optlen<4` `-EINVAL`、`optval==0`/坏指针 `-EFAULT`、否则 `-ENOPROTOOPT` 判序。`ptrace` 的 `PTRACE_SYSCALL` 落地完整入口/返回两停状态机：`CONT`/`SYSCALL` 恢复后按 `sysstop` 判定，入口停恢复进入返回停（`want_sys` 且 `was_entry` → `exit_step=1`），返回停前由 `lx_ptrace_exit_hook()` 在 `lx_finish` 的 `lx_ret` 后、`lx_ptrace_return_hook()` 前记录 `sys_rval`/`sys_iserr`（`resume_sigrestore` 区分信号返回停与系统调用返回停，`CONT`/`KILL` 清停态）；`PTRACE_GET_SYSCALL_INFO(0x420e)` 在返回停返回 `op=2`（EXIT）、`full=33`、`rval` 有符号 64 位位于偏移 24、`is_error` 1 字节位于偏移 32（`full` 截断为 `min(size,33)`，`size==32` 只写 `rval`、`size==33` 写 `is_error`，`size==0` 不校验指针）；`exit_group` 与成功 `execve` 没有返回停，列为边界。此前 §3.2 剩余清单其余 13 项（ptrace 11 项寄存器/单步与 `PTRACE_LISTEN`、fanotify 挂载载荷、memfd_secret、shmat SHM_RDONLY、跨任务 SHM_REMAP、userfaultfd、`s_lx_unsup[]` 21 行、seccomp 自有 SVC 入口、perf LOST/池上限、STREAM 8192 容量上限、wait4 简化语义、`SO_PEER*` 简化凭证模型）逐项以结构性证据列为「已声明边界」并关闭 §3.2 剩余清单；`PTRACE_LISTEN` 因本层无 group-stop 事件源对已跟踪目标一律 `-EOPNOTSUPP`。T97 段中「`AF_INET` net 层 `SO_PEERSEC` 保持 `-ENOPROTOOPT`」与「`PTRACE_SYSCALL` 只在入口停、`EXIT` 不可达」自 T98 起按上述订正（已连接 TCP 才是 `-ENOPROTOOPT`，未连接/监听与 UDP 区分见上；`PTRACE_SYSCALL` 已在入口与返回两处停点）。
 **T99 `seccomp` 对 Ark 自有 SVC 入口生效、`ptrace` 非父 tracer `wait4`/`waitid` 停点上报。** 自 T99 起，`arkrtos_linux_abi_try()` 在 `arkrtos_port_linux_syscall_num()` 返回 `0xFFFFFFFFu`（Ark 自有 SVC 号）时读取 `ARKRTOS_SVC_NUM(p_svc_ctx)`，自有号非 `0xFFFFFFFFu` 时调用 `lx_sec_guard(p_svc_ctx, own)`：返回 1 则直接交回（ERRNO 滤镜已写 `-errno` 返回值、STRICT/KILL 已按 SIGSYS 杀任务、TRAP/USER_NOTIF 已处理），返回 0 则交回 Ark 号表；`seccomp_data.nr` 为自有 SVC 硬件号（不经 `lx_nr_norm`）、`arch=LX_SECCOMP_AUDIT_ARCH`、`ip=0`（**T101 订正**：`ip` 改为 trap 帧真实用户 PC，见下段）、`args[0..5]` 按既有 lo/hi 布局写，STRICT 只放行 `read`/`write`/`_exit`/`rt_sigreturn` 四个 Linux 号；FORK 档 `lx_sec_proc()` 不惰性分配进程槽，当前任务未绑槽视为无过滤器放行。FORK 档新增 `lx_pt_tracee_stop()`/`lx_pt_tracee_alive()` 遍历 `s_pt[]`（`tracer==me`、`stopped && !reported`、任务存活、pid/pgid 过滤）：`lx_wait4()` 在 `s_child[]` 循环前预扫描非父 tracee 停点并上报 `status=(stop_sig<<8)|0x7f`（写状态成功后才置 `reported`，不受 `WNOHANG`/`WUNTRACED` 限制，`copy_to_user` 失败回 `-EFAULT` 不改 `reported`），`s_child[]` 无命中但仍有存活 tracee 时 `WNOHANG` 回 0、否则走既有阻塞重放通路而不是 `-ECHILD`；`lx_waitid()` 在 `WSTOPPED` 下 `found_slot=0` 哨兵走既有 `siginfo_t` 出参路径（`si_code=CLD_TRAPPED`、`si_status=stop_sig`、`si_pid=tid`），`WNOWAIT` 保留 `reported`、非 `WNOWAIT` 只置 `reported` 不动 `s_child[]`；`s_child[]` 命中优先于 `s_pt[]`。仍然不报非父 tracee 的退出事件，`io_uring` `WAITID` 不报非父 tracee 停点（列边界）。T98 段中「seccomp 自有 SVC 入口」与「wait4 简化语义」两项自 T99 起按上述收窄/落地。
-**T100 ptrace 非父 tracer tracee 退出事件与 io_uring WAITID 非父 tracee 停点/退出事件。** 自 T100 起（仅 FORK 档），`s_pt[]` 外新增待报退出表 `lx_pt_exit_t s_pt_exit[ARKRTOS_TASK_MAX_NUM]`：`lx_pt_on_exit()` 在任务退出契约（`status==ARKRTOS_TASK_INVALID`）下、tracer 有效存活且不是该 tracee 在 `s_child[]` 里的记账父时登记退出项（`pgid` 在进程槽释放前经 `lx_proc_eff_pgid()` 抄下，`code/by_signal/code_set` 抄任务表；`ARKRTOS_USE_EXIT_CODE==0` 时 `code_set=1, code=0`），并清掉 `tracer==task_id` 的待报项；`lx_pt_exit_clear()` 清表项，`arkrtos_linux_abi_reset()` 整表清零；`lx_pt_tracee_exit()` 按 `tracer==me`/`generation`（槽位复用即清残留项）/`pid`/`pgid` 过滤。`wait4()` 在 T99 停点预扫之后、`s_child[]` 循环之前扫非父退出项：`status` 编码同 `s_child` 退出分支（`by_signal ? code&0x7f : (code&0xff)<<8`），成功写状态才清项返回 tid，`copy_to_user` 失败 `-LX_EFAULT` 不消费，`code_set==0` 清项回 `-LX_EIO`，不受 `WNOHANG` 限制；`waitid()` 在 T99 停点扫后 `WEXITED` 命中以 `found_slot=0` 哨兵与 `found_job_kind=4` 走既有出参路径（`CLD_KILLED/CLD_EXITED`、`si_status=code&0xff`），`WNOWAIT` 保留、非 `WNOWAIT` 只清 `s_pt_exit[]` 不动 `s_child[]`，无 `WEXITED` 但命中置 `any_child=1`。`io_uring` WAITID 探针 `lx_uring_waitid_probe()` 在 `s_child[]` 循环后补报非父 tracee 停点（`job_kind=3`、`CLD_TRAPPED`）与退出项（`job_kind=4`），`any_child==0` 时以 `lx_pt_tracee_alive()` 补判，同步 WAITID 与 `lx_uring_wid_scan()` 两个调用方新增 `job_kind==4` 消费分支。边界：仅 FORK 档；无 reparent-to-tracer 语义（非父 tracer 未取退出前父仍可经 `s_child[]` 先行回收）；`wait4` 的 `pid<=0` 仍按简化「任意」语义；待报项按 tracee 任务号槽位存放、槽位复用即作废。
+**T100 ptrace 非父 tracer tracee 退出事件与 io_uring WAITID 非父 tracee 停点/退出事件。** 自 T100 起（仅 FORK 档），`s_pt[]` 外新增待报退出表 `lx_pt_exit_t s_pt_exit[ARKRTOS_TASK_MAX_NUM]`：`lx_pt_on_exit()` 在任务退出契约（`status==ARKRTOS_TASK_INVALID`）下、tracer 有效存活且不是该 tracee 在 `s_child[]` 里的记账父时登记退出项（`pgid` 在进程槽释放前经 `lx_proc_eff_pgid()` 抄下，`code/by_signal/code_set` 抄任务表；`ARKRTOS_USE_EXIT_CODE==0` 时 `code_set=1, code=0`），并清掉 `tracer==task_id` 的待报项；`lx_pt_exit_clear()` 清表项，`arkrtos_linux_abi_reset()` 整表清零；`lx_pt_tracee_exit()` 按 `tracer==me`/`generation`（槽位复用即清残留项）/`pid`/`pgid` 过滤。`wait4()` 在 T99 停点预扫之后、`s_child[]` 循环之前扫非父退出项：`status` 编码同 `s_child` 退出分支（`by_signal ? code&0x7f : (code&0xff)<<8`），成功写状态才清项返回 tid，`copy_to_user` 失败 `-LX_EFAULT` 不消费，`code_set==0` 清项回 `-LX_EIO`，不受 `WNOHANG` 限制；`waitid()` 在 T99 停点扫后 `WEXITED` 命中以 `found_slot=0` 哨兵与 `found_job_kind=4` 走既有出参路径（`CLD_KILLED/CLD_EXITED`、`si_status=code&0xff`），`WNOWAIT` 保留、非 `WNOWAIT` 只清 `s_pt_exit[]` 不动 `s_child[]`，无 `WEXITED` 但命中置 `any_child=1`。`io_uring` WAITID 探针 `lx_uring_waitid_probe()` 在 `s_child[]` 循环后补报非父 tracee 停点（`job_kind=3`、`CLD_TRAPPED`）与退出项（`job_kind=4`），`any_child==0` 时以 `lx_pt_tracee_alive()` 补判，同步 WAITID 与 `lx_uring_wid_scan()` 两个调用方新增 `job_kind==4` 消费分支。边界：仅 FORK 档；无 reparent-to-tracer 语义（非父 tracer 未取退出前父仍可经 `s_child[]` 先行回收）；`wait4` 的 `pid == 0` 自 T116 起按同进程组（`lx_proc_eff_pgid(me)`）、仅 `pid == -1` 为任意（Linux 同义），该批非父 tracer 用例的 `wait4(0)` 调用同步改 `wait4(-1)`（期望值不变）；待报项按 tracee 任务号槽位存放、槽位复用即作废。
 **T101 seccomp_data.instruction_pointer 填 trap 帧真实用户 PC。** 自 T101 起，lx_sec_guard() 在填 nr/arch 之后、args 之前用 arkrtos_port_svc_user_reg(p_svc_ctx, LX_UREG_ERA) 取 trap 帧用户 PC：低 32 位写 seccomp_data 偏移 8u；高 32 位偏移 12u 在 LX_ABI_ILP32==1 时写 0（零扩展，与 Linux ARM 同口径），LX_ABI_ILP32==0 时写 (uint32)(((unsigned long long)ip >> 32) & 0xFFFFFFFFull)；端口返回 0 时如实填 0；OFF/STRICT 路径不读 ip；Linux 号入口与 Ark 自有 SVC 入口共用同一 lx_sec_guard()。边界：32 位目标高字恒 0，高字非零值仅 64 位目标可达。
 
 **T102 ptrace PTRACE_GET_SYSCALL_INFO 头部 ip@8 / sp@16 填 trap 帧真实用户 PC/SP。** 自 T102 起，`lx_ptrace_t` 新增 `sys_ip`/`sys_sp`，在 `lx_ptrace_entry()`（attach 初始停与系统调用入口停）、`lx_ptrace_return_hook()`、`lx_ptrace_exit_hook()` 置停点时用 `arkrtos_port_svc_user_reg(p_svc_ctx, LX_UREG_ERA)`/`(…, LX_UREG_SP)` 捕获当前 tracee trap 帧，各回滚分支与 `resume` 分支清零；`lx_pt_reg64()` 按 `LX_ABI_ILP32 == 1` 零扩展为 32 位、`== 0` 取 64 位；`GET_SYSCALL_INFO` 在三路 op 填完后用 `lx_pt_wr64(obuf, 8u, p->sys_ip)`/`lx_pt_wr64(obuf, 16u, p->sys_sp)` 写头部，ENTRY/EXIT/NONE 三停点均填，`n=min(size,full)` 保护截断不越写；端口返回 0 时如实填 0。边界：只改 ip@8/sp@16，其余字段/长度/错误序不变；32 位目标高字恒 0，非零高字仅 64 位目标可达；不做非停点 GSI、不新增跨地址空间寄存器原语；T97/T98 既有断言期望零改动（其 ip/sp 恒 0 口径自 T102 订正）。
