@@ -108,10 +108,18 @@
 1. **rseq 线程档的 `EXTRA_CFLAGS` 必须叠在 fork 档上**：`ARK_THREAD_ON` 定义在 `ifneq ($(ARK_FORK_ON),)` 块内（`example/qemu_loongarch64/Makefile` 687 / 750 行，原文注释已写「它必须叠在 fork 档上」）。单独给 `-DARKRTOS_USE_LINUX_THREAD=1` 不是合法档位：改后副本仍重建（戳变）但命令行不含该宏、ELF 不变。判据 2 的 rseq 一档因此按真实线程档 `-DARKRTOS_USE_LINUX_FORK=1 -DARKRTOS_USE_LINUX_THREAD=1` 取读数（`sha256` 变化、编译行出现 `-DARKRTOS_USE_LINUX_THREAD=1`），判据 2 的数值未改。`LXRSEQ_DEFS` 与 `ARK_THREAD_ON` 的既有作用域不在本批改动范围内，只登记。
 2. **`RSEQ_FLAG_UNREGISTER` 是偏差契约**（同 §1.2 第 2 条）：只接受 `flags == 1 && area == 0`（返 0，幂等注销），`flags == 1 && area != 0` 仍 `-EINVAL`（Linux 对已注册指针会注销成功）；原因保持 QEMU 夹具 625 行与宿主 10201 行两条冻结断言。
 3. **`wait4(pid == 0)` 仍按 any**（同 §1.2 第 3 条），保持 T99 W3；`pid < -1` 用 `lx_proc_eff_pgid` 与 `waitid` 的 P_PGID 同口径；`pid == -1` 仍 any。
-4. **只跑局部验证**：未跑全量 `ci_gate` 与 13 档覆盖率并集（须用户明确确认），§4.5 待确认后回填；两档覆盖率数字来自局部 `coverage_gate.measure` 单跑，不是 13 档并集读数，基线文件未动、未 `--update`。
+4. **局部验证 + 用户确认后复跑全量**：交付当时只跑局部验证（受影响宿主档编译运行、Makefile 依赖实测），两档覆盖率数字来自局部 `coverage_gate.measure` 单跑，基线文件未动、未 `--update`；用户 2026-12-25 确认后已复跑全量 `ci_gate` 与 13 档覆盖率并集，读数见 §4.5。
 5. 临时副本、脚本与日志只在临时目录，不进主工作区、不提交；主工作区用户 WIP（16 个 M + 214 个未跟踪）原样。
 6. 只验宿主档与交叉工具链夹具构建，**不声称 QEMU 夹具新语义**（夹具与门禁脚本按 §1.1 未改，`[rseq]`/`[fork]` 条数 pin 不变）。
 
-### 4.5 全量门禁与 13 档覆盖率并集
+### 4.5 全量门禁与 13 档覆盖率并集（用户确认后复跑，2026-12-25）
 
-（待用户确认后复跑并回填）
+- **口径**：HEAD `7cf40f9`（工作树 = 该提交 + 既有 16 个未提交 WIP 与 214 个未跟踪 WIP，未动）；在进程树外由 WMI `Win32_Process.Create` 拉起 Git Bash 跑；环境为 `source env.sh` + `PATH` 前置 `ucrt64/bin`、`ARK_ANALYZER_CC` 指 `riscv64-unknown-elf-gcc-10.2.0`、`PYTHONUTF8=1`、`TMP/TEMP/TMPDIR` 用 Windows 绝对路径；**Python 直接调用**（不套 `env -u PYTHONHOME -u PYTHONPATH` 包装——msys2 的 `env` 会丢 `TMP/TEMP/TMPDIR`，`tempfile` 退到 `C:\Windows\Temp` 权限拒绝造成大面积假红）。
+- **断点续跑**（沿用 T114 的临时续跑器，不入库，不改 `tools/ci_gate.py`、`tools/coverage_gate.py` 与覆盖率基线）：每个检查/用例独立子进程，读数逐项写盘；看门狗到点杀进程树记 `timeout`；互斥泳道沿用 `ci_gate` 的 `EXCLUSIVE_CHECKS`；`meta.json` 记录 HEAD + `git status --porcelain` 指纹 + 两个门禁脚本 sha256，本次按 HEAD `7cf40f9` 用 `--fresh` 重取读数。140 项检查与 157 个覆盖率用例均一次跑完（0 `timeout` / 0 `died`），未触发续跑；13 档并集由同一批覆盖率读数汇总（口径同 `union_stat.py`：`mods` 含 `arkrtos_linux_abi.c` 的 13 个用例）。
+- **`tools/coverage_gate.py` 口径（并行 157 个用例 / 8 子进程，10:14:21–10:15:54，1 分 33 秒）** → `COVERAGE-GATE OK`（83 个模块，行覆盖率均不低于基线；`arkrtos_linux_abi` 98.14%，基线 97.60 未改、未 `--update`；157 个用例全部 `ok`、0 条 `FAIL`）。
+- **13 档覆盖率并集**（同 HEAD、同一批读数）：逐档 `linuxabi` 91.39%（ex=15216 inst=16649）、`linuxabifork` 93.43%（17182/18390）、`linuxabi64` 91.48%（15354/16784）、`linuxabioff` 空目标、`linuxabifutex` 94.08%（16422/17455）、`linuxabifilemap` 91.55%（15683/17131）、`linuxabiselect` 94.62%（17821/18834）、`linuxabisocket` 97.65%（20497/20991）、`linuxabi64sock` 97.37%（20444/20996）、`linuxabisched` 91.56%（15536/16969）、`linuxabiarm` 9.89%（1651/16694）、`linuxabiarmfilemap` 9.80%（1684/17180）、`linuxabisigio` 91.48%（15350/16779）→ **UNION 98.14% ex=24148 inst=24606（98.1387%）**，未覆盖 458 行（与 T114 的 24136/24594、未覆盖 458 行相比，未覆盖行数持平，分母 +12 行来自本批新增代码）。
+- **`tools/ci_gate.py --jobs 8 --timeout 2400`**（10:16:28–10:40:56，总耗时 24 分 28 秒）→ **141 passed / 2 failed / 0 skipped（local profile）**。两项 FAIL 如实记录、不属 T115 回归、不重跑挑绿：
+  - `api-doc`：`reference is stale, regenerate and commit it`。该门禁按实现会把 `docs/api/Ark RTOS_API参考.md` 重生成到工作树再 `git diff`；本次差异来自用户未提交 WIP `kernelsrc/port/loongarch/la64/arkrtos_port.c` 的 `arkrtos_port_paging_install_space_window` 注释（7 行 + / 4 行 −），与 T113/T114 §4.5 同源同差异，属既有 WIP 欠账；门禁写出的生成结果已按规则还原，未提交（还原后工作树回到 230 行、16 个 ` M`）。
+  - `smp-sym`（103.8s）：夹具输出 `x00000001 200/200 0x0000000a 0x00254a60 0x0045d7d0 guard=0x0000ed01`、`18: 0x00000002 14/14 0x000000ff 0x0025bdf0 0x004672e0 guard=0x0000ed01`、`19: 0x00000001 12/12 0x00000012 0x02000000 0x023fb760 guard=0x0000ed01`、`bogus=0x00000000`（四项全 0）——属 T110 已定性的 `smp-sym` 慢 tick 间歇项（T111/T114 均记录同类），非 T115 改动面（本批只动 `example/qemu_loongarch64/Makefile` 两条依赖、`arkrtos_linux_abi.c` 的 `lx_rseq`/`lx_wait4`、宿主测试）。
+  - 其余与 T115 相关的项全绿：`linux-abi-host`（59.7s，14495 checks / 0 failed）、`linux-abi`（13.3s，QEMU 15 checks + exit 7）、`linux-abi-cov`（已实现 327 / `LX_SYS_*` 353，100.00%）、`warn-clean`（322 个宿主可编 TU）、`coverage-host`（83 个模块）、`la64-build`（0 warning / 0 error）、`fork`（十档 QEMU）、`encoding`（1 个 vendored 文件仍 GBK）、`doc-index`（222 docs pages）、`icount-stack`（十档构建 + `-icount shift=5` 纯跑）等。
+- **口径**：§4.4 第 4 条是交付当时的局部验证状态，本小节是用户 2026-12-25 确认后的复跑读数；不声称全量 0 失败，两项 FAIL 如实记录（`api-doc` 为既有 WIP 欠账、`smp-sym` 为 T110 已定性间歇项），均不属 T115 回归。
