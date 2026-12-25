@@ -101,6 +101,17 @@
 3. 只验 QEMU LA64 虚拟板（`-machine virt -m 128M -smp 2`，L2），**不声称真机**，不声称真机上 `xvld`/`xvst` 的 32 字节对齐与 `dbar/ibar` 语义。
 4. 只覆盖 `CLONE_THREAD` 初始帧这一处；`clone_frame`、`ushell_start*`、`stack_init` 已复核不改、不另测；`export/import` 属 T113。
 5. 临时夹具与 Makefile 副本只在干净副本，不进主工作区、不提交。
-6. **未跑全量 `ci_gate` / 13 档覆盖率并集**（须用户明确确认）；主工作区 `git status --porcelain` 保持 230，用户 WIP 原样。
+6. 全量 `ci_gate` / 13 档覆盖率并集在用户确认后复跑，读数见 §4.5；主工作区 `git status --porcelain` 保持 230，用户 WIP 原样。
 7. `example/qemu_loongarch64/Makefile` 夹具规则缺 `EXTRA_CFLAGS` 依赖（T112 已登记）本批仍未修，仍只登记。
 8. T110 慢 tick `[rseq]` 项属独立既有项，本批未跑 slow 组、不判、不声称已修。
+
+### 4.5 全量门禁与 13 档覆盖率并集（用户确认后复跑，2026-12-25）
+
+- **口径**：HEAD `d1e4b6b`（工作树 = 该提交 + 既有 16 个未提交 WIP 与 214 个未跟踪 WIP，未动）；在进程树外由 WMI `Win32_Process.Create` 拉起 Git Bash 跑；环境为 `source env.sh` + `PATH` 前置 `ucrt64/bin`、`ARK_ANALYZER_CC` 指 `riscv64-unknown-elf-gcc-10.2.0`、`PYTHONUTF8=1`、`TMP/TEMP/TMPDIR` 用 Windows 绝对路径；**Python 直接调用**（不套 `env -u PYTHONHOME -u PYTHONPATH` 包装——msys2 的 `env` 会丢 `TMP/TEMP/TMPDIR`，`tempfile` 退到 `C:\Windows\Temp` 权限拒绝造成大面积假红）。
+- **断点续跑**（按用户「最好改成能断点续跑，最近不稳定」新增）：本次用临时续跑器（不入库，不改 `tools/ci_gate.py`、`tools/coverage_gate.py` 与覆盖率基线）：每个检查/用例独立子进程，读数（完整输出 + `PASSED`/`FAILURES`/`SKIPPED`；覆盖率落盘每档 `ex`/`inst` 集合）逐项写盘；看门狗到点杀进程树记 `timeout`；互斥泳道沿用 `ci_gate` 的 `EXCLUSIVE_CHECKS`；默认跳过已完成 `ok`/`fail`、自动重跑 `timeout`/`died`（没有读数的那类），支持 `--retry-fail` / `--only` / `--fresh`；`meta.json` 记录 HEAD + `git status --porcelain` 指纹 + 两个门禁脚本 sha256，不一致拒绝续跑。本次 140 项检查与 157 个覆盖率用例均一次跑完（0 `timeout` / 0 `died`），未触发续跑；13 档并集由同一批覆盖率读数汇总（口径同 `union_stat.py`：`mods` 含 `arkrtos_linux_abi.c` 的 13 个用例）。
+- **`tools/coverage_gate.py` 口径（并行 157 个用例 / 8 子进程，08:57:41–08:59:19）** → `COVERAGE-GATE OK`（83 个模块，行覆盖率均不低于基线；`arkrtos_linux_abi` 98.14%，基线 97.60 未改、未 `--update`；157 个用例全部 `ok`、0 条 `FAIL`）。
+- **13 档覆盖率并集**（同 HEAD、同一批读数）：逐档 `linuxabi` 91.39%（ex=15212 inst=16645）、`linuxabifork` 93.43%（17170/18378）、`linuxabi64` 91.48%（15350/16780）、`linuxabioff` 空目标、`linuxabifutex` 94.08%（16418/17451）、`linuxabifilemap` 91.55%（15679/17127）、`linuxabiselect` 94.62%（17817/18830）、`linuxabisocket` 97.65%（20493/20987）、`linuxabi64sock` 97.37%（20440/20992）、`linuxabisched` 91.55%（15532/16965）、`linuxabiarm` 9.89%（1651/16690）、`linuxabiarmfilemap` 9.80%（1684/17176）、`linuxabisigio` 91.48%（15346/16775）→ **UNION 98.14% ex=24136 inst=24594（98.1378%）**，未覆盖 458 行 / 385 组（逐档与并集均与 T110/T111/T113 读数持平）。
+- **`tools/ci_gate.py --jobs 8 --timeout 2400`**（08:59:34–09:20:53，总耗时 21 分 19 秒）→ **142 passed / 1 failed / 0 skipped（local profile）**。唯一 FAIL：
+  - `api-doc`：`reference is stale, regenerate and commit it`。该门禁按实现会把 `docs/api/Ark RTOS_API参考.md` 重生成到工作树再 `git diff`；本次差异来自用户未提交 WIP `kernelsrc/port/loongarch/la64/arkrtos_port.c` 的 `arkrtos_port_paging_install_space_window` 注释（7 行 + / 4 行 −），与 T113 §4.5 同源同差异，属既有 WIP 欠账，非 T114 回归；门禁写出的生成结果已按规则还原，未提交（还原后工作树回到 230 行、文件 sha256 与跑前一致）。
+  - 其余与 T114 相关的项全绿：`linux-abi`（QEMU 15 checks + exit 7）、`linux-abi-cov`（已实现 327 / `LX_SYS_*` 353，100.00%）、`linux-abi-host`（14486 checks / 0 failed）、`la64-build`（0 warning / 0 error）、`warn-clean`（322 个宿主可编 TU）、`smp-sym`、`coverage-host`（83 个模块）、`icount-stack`（十档构建 + `-icount shift=5` 纯跑，`[fork] PASS`）、`fork`（十档 QEMU，`[fork]` checks 79/84/92/179/199/210/226/274/310/322 全 ok）、`musl-dyn`、`analyzer`（70 TU，0 diagnostic）、`encoding`、`doc-index`（221 docs pages）等。
+- **口径**：§4.4 第 6 条「未跑全量」是交付当时的状态，本小节是用户 2026-12-25 确认后的复跑读数；不声称全量 0 失败，唯一 FAIL `api-doc` 如实记录且不属 T114 回归。
