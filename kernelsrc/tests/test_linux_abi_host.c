@@ -6953,13 +6953,13 @@ static void t_futex(t_ctx *c)
     /* 端口会重放：WAIT 登记并阻塞一个时间片 */
     g_restart_rc = 0;
     (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAIT, 5UL, 0UL);
-    ck_ret(c, 0, "futex WAIT 登记后回 0（返回值被重放的那次覆盖）");
+    ck_pending(c, "futex WAIT 登记后挂起（不写 a0）");
     ck(g_block_calls == 1, "futex WAIT 真的阻塞了一次");
     ck_u((unsigned long)g_block_ms, 100UL, "futex 用的是 wait4 同一个时间片");
 
     /* 重放同一次：值没变 ⇒ 继续睡，不销账 */
     (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAIT, 5UL, 0UL);
-    ck_ret(c, 0, "futex 时间片醒来后值没变，继续睡");
+    ck_pending(c, "futex 时间片醒来后值没变，继续睡");
     ck(g_block_calls == 2, "继续睡又阻塞了一次");
 
     /* 另一个键的 WAKE 叫不醒它 */
@@ -6980,7 +6980,7 @@ static void t_futex(t_ctx *c)
 
     /* 超时醒来但值变了：当被叫醒处理，回 0 并销账 */
     (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAIT, 5UL, 0UL);
-    ck_ret(c, 0, "futex 再登记一次");
+    ck_pending(c, "futex 再登记一次");
     u_put32(0x10u, 6u);
     (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAIT, 5UL, 0UL);
     ck_ret(c, 0, "futex 值在等待期间变了，重放回 0");
@@ -7011,11 +7011,11 @@ static void t_futex(t_ctx *c)
     g_restart_rc = 0;
     u_put32(0x10u, 5u);
     (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAIT, 5UL, 0UL);
-    ck_ret(c, 0, "futex 先登记一次等待（重放识别的前置）");
+    ck_pending(c, "futex 先登记一次等待（重放识别的前置）");
     {
         int32 blocks0 = g_block_calls;
         (void)call(c, T_NR_FUTEX, 0UL, (unsigned long)T_FUTEX_WAIT, 5UL, 0UL);
-        ck_ret(c, 0, "futex 重放时 a0 被清成 0，用登记下的地址继续睡（不再 -EFAULT）");
+        ck_pending(c, "futex 重放时 a0 被清成 0，用登记下的地址继续睡（不再 -EFAULT）");
         ck(g_block_calls == blocks0 + 1, "futex 重放后真的又睡了一个时间片");
     }
     /* 值在等待期间变了：重放读到登记地址上的新值，按被叫醒处理并销账。 */
@@ -7028,7 +7028,7 @@ static void t_futex(t_ctx *c)
     /* 登记下的地址真的读不出来：这才是 -EFAULT（不是「地址是 0」就判死）。 */
     u_put32(0x10u, 5u);
     (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAIT, 5UL, 0UL);
-    ck_ret(c, 0, "futex 再登记一次等待");
+    ck_pending(c, "futex 再登记一次等待");
     g_from_budget = 0;
     (void)call(c, T_NR_FUTEX, 0UL, (unsigned long)T_FUTEX_WAIT, 5UL, 0UL);
     g_from_budget = -1;
@@ -7038,7 +7038,7 @@ static void t_futex(t_ctx *c)
 
     /* 重放时端口忽然不肯重放：如实 -ENOSYS，不假装又睡过一个时间片 */
     (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAIT, 5UL, 0UL);
-    ck_ret(c, 0, "futex 再登记一次等待");
+    ck_pending(c, "futex 再登记一次等待");
     g_restart_rc = -1;
     (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAIT, 5UL, 0UL);
     ck_ret(c, -T_ENOSYS, "futex 重放时端口没有重放能力回 -ENOSYS");
@@ -7056,7 +7056,7 @@ static void t_futex(t_ctx *c)
      * 并销账（Linux 语义，不是我们编的）。先登记再 kill：首次进入的入口
      * 有 pending 时根本不会登记。 */
     (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAIT, 5UL, 0UL);
-    ck_ret(c, 0, "futex 为 EINTR 那条路径先登记一次");
+    ck_pending(c, "futex 为 EINTR 那条路径先登记一次");
     (void)sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u);
     (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
     ck_ret(c, 0, "futex 前置：kill 自己成功（造一个投不掉的 pending）");
@@ -7099,10 +7099,10 @@ static void t_futex(t_ctx *c)
     u_put32(0x60u, 0u);                /* tv_sec  */
     u_put32(0x64u, 50000000u);         /* tv_nsec = 50 ms */
     (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAIT, 5UL, u_ptr(0x60u));
-    ck_ret(c, 0, "futex WAIT 带相对 timeout 先睡下");
+    ck_pending(c, "futex WAIT 带相对 timeout 先睡下");
     g_ms = 1030u;
     (void)call(c, T_NR_FUTEX, 0UL, (unsigned long)T_FUTEX_WAIT, 5UL, u_ptr(0x60u));
-    ck_ret(c, 0, "futex 没到期的那次重放继续睡（不重新计时）");
+    ck_pending(c, "futex 没到期的那次重放继续睡（不重新计时）");
     g_ms = 1060u;
     (void)call(c, T_NR_FUTEX, 0UL, (unsigned long)T_FUTEX_WAIT, 5UL, u_ptr(0x60u));
     ck_ret(c, -T_ETIMEDOUT, "futex WAIT 相对 timeout 到期回 -ETIMEDOUT");
@@ -7142,7 +7142,7 @@ static void t_futex(t_ctx *c)
     /* WAKE 之后再超时也没关系：先被叫醒就该回 0，不是 -ETIMEDOUT */
     g_ms = 2000u;
     (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAIT, 5UL, u_ptr(0x60u));
-    ck_ret(c, 0, "futex 带 timeout 登记一次");
+    ck_pending(c, "futex 带 timeout 登记一次");
     (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAKE, 1UL, 0UL);
     ck_ret(c, 1, "futex 带 timeout 的等待者也能被 WAKE 叫醒");
     g_ms = 999999u;                    /* 远超截止时刻 */
@@ -7157,7 +7157,7 @@ static void t_futex(t_ctx *c)
 
     (void)call6(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAIT_BITSET, 5UL, 0UL,
                 0UL, 2UL);
-    ck_ret(c, 0, "futex WAIT_BITSET 登记位集 2 并睡下");
+    ck_pending(c, "futex WAIT_BITSET 登记位集 2 并睡下");
     (void)call6(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAKE_BITSET, 1UL, 0UL,
                 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "futex WAKE_BITSET 位集为 0 回 -EINVAL");
@@ -7166,7 +7166,7 @@ static void t_futex(t_ctx *c)
     ck_ret(c, 0, "futex WAKE_BITSET 位集不相交时不唤醒");
     (void)call6(c, T_NR_FUTEX, 0UL, (unsigned long)T_FUTEX_WAIT_BITSET, 5UL, 0UL,
                 0UL, 2UL);
-    ck_ret(c, 0, "futex WAIT_BITSET 没被唤醒前重放继续睡");
+    ck_pending(c, "futex WAIT_BITSET 没被唤醒前重放继续睡");
     (void)call6(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAKE_BITSET, 1UL, 0UL,
                 0UL, 2UL);
     ck_ret(c, 1, "futex WAKE_BITSET 位集相交时唤醒 1 个");
@@ -7177,7 +7177,7 @@ static void t_futex(t_ctx *c)
     /* 普通 WAKE 不按位筛选：能叫醒位集等待者（Linux 语义） */
     (void)call6(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAIT_BITSET, 5UL, 0UL,
                 0UL, 4UL);
-    ck_ret(c, 0, "futex WAIT_BITSET 再登记一次（位集 4）");
+    ck_pending(c, "futex WAIT_BITSET 再登记一次（位集 4）");
     (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAKE, 1UL, 0UL);
     ck_ret(c, 1, "futex 普通 WAKE 能叫醒位集等待者");
     (void)call6(c, T_NR_FUTEX, 0UL, (unsigned long)T_FUTEX_WAIT_BITSET, 5UL, 0UL,
@@ -7194,7 +7194,7 @@ static void t_futex(t_ctx *c)
     u_put32(0x60u, 6u);                /* 绝对 6000 ms，还差 1000 ms */
     (void)call6(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAIT_BITSET, 5UL,
                 u_ptr(0x60u), 0UL, 1UL);
-    ck_ret(c, 0, "futex WAIT_BITSET 绝对时刻未到先睡下");
+    ck_pending(c, "futex WAIT_BITSET 绝对时刻未到先睡下");
     g_ms = 6100u;
     (void)call6(c, T_NR_FUTEX, 0UL, (unsigned long)T_FUTEX_WAIT_BITSET, 5UL,
                 u_ptr(0x60u), 0UL, 1UL);
@@ -7220,7 +7220,7 @@ static void t_futex(t_ctx *c)
     u_put32(0x10u, 5u);
     u_put32(0x2010u, 7u);
     (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAIT, 5UL, 0UL);
-    ck_ret(c, 0, "futex REQUEUE 前置：先登记一个等待者");
+    ck_pending(c, "futex REQUEUE 前置：先登记一个等待者");
     (void)call6(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_REQUEUE, 0UL, 1UL, w1,
                 0UL);
     ck_ret(c, 1, "futex REQUEUE nr_wake=0 回 1（改挂数也计入返回值）");
@@ -7235,7 +7235,7 @@ static void t_futex(t_ctx *c)
      * （man futex 的措辞是 "woken up or requeued"） */
     u_put32(0x10u, 5u);
     (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAIT, 5UL, 0UL);
-    ck_ret(c, 0, "futex REQUEUE 前置：再登记一个等待者");
+    ck_pending(c, "futex REQUEUE 前置：再登记一个等待者");
     (void)call6(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_REQUEUE, 1UL, 0UL, w1,
                 0UL);
     ck_ret(c, 1, "futex REQUEUE nr_wake=1 回 1");
@@ -7247,7 +7247,7 @@ static void t_futex(t_ctx *c)
     /* ---- CMP_REQUEUE ---- */
     u_put32(0x10u, 5u);
     (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAIT, 5UL, 0UL);
-    ck_ret(c, 0, "futex CMP_REQUEUE 前置：再登记一个等待者");
+    ck_pending(c, "futex CMP_REQUEUE 前置：再登记一个等待者");
     (void)call6(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_CMP_REQUEUE, 0UL, 1UL,
                 w1, 9UL);
     ck_ret(c, -T_EAGAIN, "futex CMP_REQUEUE 期望值不符回 -EAGAIN");
@@ -7258,7 +7258,7 @@ static void t_futex(t_ctx *c)
 
     u_put32(0x10u, 5u);
     (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAIT, 5UL, 0UL);
-    ck_ret(c, 0, "futex CMP_REQUEUE 前置：再登记一个等待者");
+    ck_pending(c, "futex CMP_REQUEUE 前置：再登记一个等待者");
     (void)call6(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_CMP_REQUEUE, 1UL, 1UL,
                 w1, 5UL);
     ck_ret(c, 1, "futex CMP_REQUEUE 期望值相符时唤醒 nr_wake 个");
@@ -7270,7 +7270,7 @@ static void t_futex(t_ctx *c)
     u_put32(0x10u, 5u);
     u_put32(0x2010u, 5u);
     (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAIT, 5UL, 0UL);
-    ck_ret(c, 0, "futex CMP_REQUEUE nr_wake=0 前置：再登记一个等待者");
+    ck_pending(c, "futex CMP_REQUEUE nr_wake=0 前置：再登记一个等待者");
     (void)call6(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_CMP_REQUEUE, 0UL,
                 1UL, w1, 5UL);
     ck_ret(c, 1, "futex CMP_REQUEUE nr_wake=0 回 1（改挂数计入返回值）");
@@ -7376,7 +7376,7 @@ static void t_futex_pi(t_ctx *c)
     arkrtos_task_table[4].priority      = 10u;
     u_put32(0x10u, 5u);
     (void)call(c, T_NR_FUTEX, w, (unsigned long)T_FUTEX_LOCK_PI, 0UL, 0UL);
-    ck_ret(c, 0, "futex LOCK_PI 别人持有时登记等待并回 0（返回值被重放的那次覆盖）");
+    ck_pending(c, "futex LOCK_PI 别人持有时登记等待挂起（不写 a0）");
     ck(g_block_calls == 1, "futex LOCK_PI 真的阻塞了一次");
     ck_u(u_get32(0x10u), 5u | T_FUTEX_WAITERS,
          "futex LOCK_PI 拿不到时置 WAITERS 位（持有者的 UNLOCK 靠它知道要交接）");
@@ -7391,7 +7391,7 @@ static void t_futex_pi(t_ctx *c)
         int32 prio0 = (int32)arkrtos_task_table[4].priority;
 
         (void)call(c, T_NR_FUTEX, 0UL, (unsigned long)T_FUTEX_LOCK_PI, 0UL, 0UL);
-        ck_ret(c, 0, "futex LOCK_PI 重放（a0 被清成 0）继续睡");
+        ck_pending(c, "futex LOCK_PI 重放（a0 被清成 0）继续睡");
         ck(g_block_calls == 2, "futex LOCK_PI 重放后又睡了一个时间片");
         ck_u((unsigned long)arkrtos_task_table[4].priority, (unsigned long)prio0,
              "futex LOCK_PI 重放时持有者优先级没有被重复叠加");
@@ -7490,7 +7490,7 @@ static void t_futex_pi(t_ctx *c)
     arkrtos_current_task_id = 3;
     (void)call(c, T_NR_FUTEX, u_ptr(0x360u), (unsigned long)T_FUTEX_WAIT,
                7u | T_FUTEX_WAITERS, 0UL);
-    ck_ret(c, 0, "robust 非 PI 前置：任务 3 在这个字上登记等待");
+    ck_pending(c, "robust 非 PI 前置：任务 3 在这个字上登记等待");
     arkrtos_current_task_id = 7;
     (void)arkrtos_linux_abi_on_task_exit(7);
     ck_u(u_get32(0x360u), T_FUTEX_OWNER_DIED | T_FUTEX_WAITERS,
@@ -7534,7 +7534,7 @@ static void t_futex_pi(t_ctx *c)
     arkrtos_current_task_id = 3;
     (void)call(c, T_NR_FUTEX, u_ptr(0x360u), (unsigned long)T_FUTEX_LOCK_PI,
                0UL, 0UL);
-    ck_ret(c, 0, "robust PI 前置：任务 3 在 PI 锁上排队");
+    ck_pending(c, "robust PI 前置：任务 3 在 PI 锁上排队");
     ck_u((unsigned long)arkrtos_task_table[6].priority, 4UL,
          "robust PI 前置：任务 7 被抬到 4");
     arkrtos_current_task_id = 7;
@@ -7644,7 +7644,7 @@ static void t_futex_pi_edge(t_ctx *c)
     u_put32(0x64u, 0u);
     (void)call(c, T_NR_FUTEX, w, (unsigned long)T_FUTEX_LOCK_PI, 0UL,
                u_ptr(0x60u));
-    ck_ret(c, 0, "LOCK_PI 超长时长（ts.sec>2147483）按上限登记");
+    ck_pending(c, "LOCK_PI 超长时长（ts.sec>2147483）按上限登记");
 
     fresh(c);
     arkrtos_current_task_id = 7;
@@ -7654,7 +7654,7 @@ static void t_futex_pi_edge(t_ctx *c)
     u_put32(0x64u, 999999999u);
     (void)call(c, T_NR_FUTEX, w, (unsigned long)T_FUTEX_LOCK_PI, 0UL,
                u_ptr(0x60u));
-    ck_ret(c, 0, "LOCK_PI 相对时长超 int32 上限时钳位");
+    ck_pending(c, "LOCK_PI 相对时长超 int32 上限时钳位");
 
     /* ================= 重放路径的四种收尾 ================= */
 
@@ -7695,7 +7695,7 @@ static void t_futex_pi_edge(t_ctx *c)
     arkrtos_task_table[4].priority      = 10u;
     u_put32(0x10u, 5u);
     (void)call(c, T_NR_FUTEX, w, (unsigned long)T_FUTEX_LOCK_PI, 0UL, 0UL);
-    ck_ret(c, 0, "LOCK_PI 登记等待（重放接手的前置）");
+    ck_pending(c, "LOCK_PI 登记等待（重放接手的前置）");
     u_put32(0x10u, 5u | T_FUTEX_OWNER_DIED);    /* 原持有者已死 */
     (void)call(c, T_NR_FUTEX, 0UL, (unsigned long)T_FUTEX_LOCK_PI, 0UL, 0UL);
     ck_ret(c, 0, "LOCK_PI 重放接手已死持有者回 0");
@@ -7756,7 +7756,7 @@ static void t_futex_pi_edge(t_ctx *c)
     arkrtos_task_table[8].priority      = 10u;
     u_put32(0x10u, 5u);
     (void)call(c, T_NR_FUTEX, w, (unsigned long)T_FUTEX_LOCK_PI, 0UL, 0UL);
-    ck_ret(c, 0, "LOCK_PI 登记等待（换人重放的前置）");
+    ck_pending(c, "LOCK_PI 登记等待（换人重放的前置）");
     ck_u((unsigned long)arkrtos_task_table[4].priority, 4UL,
          "LOCK_PI 登记后初持有者被抬到 4");
     {
@@ -7764,7 +7764,7 @@ static void t_futex_pi_edge(t_ctx *c)
 
         u_put32(0x10u, 9u);                     /* 持有者换成 tid 9 */
         (void)call(c, T_NR_FUTEX, 0UL, (unsigned long)T_FUTEX_LOCK_PI, 0UL, 0UL);
-        ck_ret(c, 0, "LOCK_PI 重放发现持有者换人后继续睡");
+        ck_pending(c, "LOCK_PI 重放发现持有者换人后继续睡");
         ck(g_block_calls == b0 + 1, "LOCK_PI 重放换人后又睡了一个时间片");
     }
     ck_u((unsigned long)arkrtos_task_table[8].priority, 4UL,
@@ -7902,7 +7902,7 @@ static void t_futex_requeue_pi(t_ctx *c)
     u_put32(0x2010u, 5u);
     (void)call6(c, T_NR_FUTEX, sig, (unsigned long)T_FUTEX_WAIT_REQUEUE_PI,
                 5UL, 0UL, lock, 0UL);
-    ck_ret(c, 0, "WAIT_REQUEUE_PI 登记后回 0（返回值被重放的那次覆盖）");
+    ck_pending(c, "WAIT_REQUEUE_PI 登记后挂起（不写 a0）");
     ck(g_block_calls == 1, "WAIT_REQUEUE_PI 真的阻塞了一次");
     ck_u(u_get32(0x2010u), 5u | T_FUTEX_WAITERS,
          "WAIT_REQUEUE_PI 给锁字置上 WAITERS（持有者解锁时据此交接）");
@@ -7913,7 +7913,7 @@ static void t_futex_requeue_pi(t_ctx *c)
 
     (void)call6(c, T_NR_FUTEX, 0UL, (unsigned long)T_FUTEX_WAIT_REQUEUE_PI,
                 0UL, 0UL, 0UL, 0UL);
-    ck_ret(c, 0, "WAIT_REQUEUE_PI 重放（a0 被清成 0）继续睡");
+    ck_pending(c, "WAIT_REQUEUE_PI 重放（a0 被清成 0）继续睡");
     ck(g_block_calls == 2, "WAIT_REQUEUE_PI 重放又睡了一个时间片");
 
     /* ---- CMP_REQUEUE_PI：期望值不符 ⇒ -EAGAIN，一个字都不动 ---- */
@@ -7962,11 +7962,11 @@ static void t_futex_requeue_pi(t_ctx *c)
     arkrtos_current_task_id = 6;
     (void)call6(c, T_NR_FUTEX, sig, (unsigned long)T_FUTEX_WAIT_REQUEUE_PI,
                 5UL, 0UL, lock, 0UL);
-    ck_ret(c, 0, "低优先级等待者（tid 6）登记成功");
+    ck_pending(c, "低优先级等待者（tid 6）登记成功");
     arkrtos_current_task_id = 7;
     (void)call6(c, T_NR_FUTEX, sig, (unsigned long)T_FUTEX_WAIT_REQUEUE_PI,
                 5UL, 0UL, lock, 0UL);
-    ck_ret(c, 0, "高优先级等待者（tid 7）登记成功");
+    ck_pending(c, "高优先级等待者（tid 7）登记成功");
     ck(g_block_calls == 2, "两个等待者各睡了一次");
     ck_u((unsigned long)arkrtos_task_table[4].priority, 3UL,
          "两个等待者时持有者被抬到最高的那个（tid 7 的 3）");
@@ -8038,7 +8038,7 @@ static void t_futex_requeue_pi(t_ctx *c)
     arkrtos_current_task_id = 7;
     (void)call6(c, T_NR_FUTEX, sig, (unsigned long)T_FUTEX_WAIT_REQUEUE_PI,
                 5UL, 0UL, lock, 0UL);
-    ck_ret(c, 0, "写字失败用例的前置：登记一个等待者");
+    ck_pending(c, "写字失败用例的前置：登记一个等待者");
     arkrtos_current_task_id = 6;
     g_wake_calls = 0;
     g_to_budget  = 0;                           /* 写 uaddr2 失败 */
@@ -8171,7 +8171,7 @@ static void t_futex_requeue_pi(t_ctx *c)
     u_put32(0x64u, 0u);
     (void)call6(c, T_NR_FUTEX, sig, (unsigned long)T_FUTEX_WAIT_REQUEUE_PI,
                 5UL, u_ptr(0x60u), lock, 0UL);
-    ck_ret(c, 0, "重放用例的前置：带超时登记");
+    ck_pending(c, "重放用例的前置：带超时登记");
     g_restart_rc = -1;                          /* 重放时端口不认了 */
     (void)call6(c, T_NR_FUTEX, 0UL, (unsigned long)T_FUTEX_WAIT_REQUEUE_PI,
                 0UL, 0UL, 0UL, 0UL);
@@ -8189,7 +8189,7 @@ static void t_futex_requeue_pi(t_ctx *c)
     u_put32(0x64u, 0u);
     (void)call6(c, T_NR_FUTEX, sig, (unsigned long)T_FUTEX_WAIT_REQUEUE_PI,
                 5UL, u_ptr(0x60u), lock, 0UL);
-    ck_ret(c, 0, "重放超时用例的前置：带超时登记");
+    ck_pending(c, "重放超时用例的前置：带超时登记");
     g_ms += 2000000u;                           /* 远超截止 */
     (void)call6(c, T_NR_FUTEX, 0UL, (unsigned long)T_FUTEX_WAIT_REQUEUE_PI,
                 0UL, 0UL, 0UL, 0UL);
@@ -8205,7 +8205,7 @@ static void t_futex_requeue_pi(t_ctx *c)
     u_put32(0x2010u, 5u);
     (void)call6(c, T_NR_FUTEX, sig, (unsigned long)T_FUTEX_WAIT_REQUEUE_PI,
                 5UL, 0UL, lock, 0UL);
-    ck_ret(c, 0, "重放信号用例的前置：登记");
+    ck_pending(c, "重放信号用例的前置：登记");
     (void)sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u);
     (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
     (void)call6(c, T_NR_FUTEX, 0UL, (unsigned long)T_FUTEX_WAIT_REQUEUE_PI,
@@ -27192,13 +27192,13 @@ static void t_t15f(t_ctx *c)
     wv_put(T15_WV_OFF, 0u, 9u, (unsigned long long)w0, (uint32)T_FUTEX2_32, 0u);
     wv_put(T15_WV_OFF, 1u, 9u, (unsigned long long)w1, (uint32)T_FUTEX2_32, 0u);
     (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 2UL, 0UL, 0UL, 1UL);
-    ck_ret(c, 0, "T15f: waitv 登记两个键后回 0");
+    ck_pending(c, "T15f: waitv 登记两个键后挂起（不写 a0）");
     ck(g_block_calls == 1, "T15f: waitv 真的阻塞了一次");
     ck_u((unsigned long)g_block_ms, 100UL, "T15f: 用的是同一个时间片");
 
     /* 重放：值都没变 ⇒ 继续睡 */
     (void)call5(c, T_NR_FUTEX_WAITV, 0UL, 0UL, 0UL, 0UL, 0UL);
-    ck_ret(c, 0, "T15f: waitv 时间片醒来值没变，继续睡");
+    ck_pending(c, "T15f: waitv 时间片醒来值没变，继续睡");
     ck(g_block_calls == 2, "T15f: 继续睡又阻塞了一次");
 
     /* 重放期间某个地址的值变了 ⇒ 当被叫醒回 0 并销账 */
@@ -27211,7 +27211,7 @@ static void t_t15f(t_ctx *c)
 
     /* 另一个键的 WAKE 叫不醒它；同一个键的 WAKE 唤醒 1 个 */
     (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 2UL, 0UL, 0UL, 1UL);
-    ck_ret(c, 0, "T15f: waitv 再登记两个键");
+    ck_pending(c, "T15f: waitv 再登记两个键");
     (void)call(c, T_NR_FUTEX, u_ptr(0x3000u), (unsigned long)T_FUTEX_WAKE,
                1UL, 0UL);
     ck_ret(c, 0, "T15f: 无关键的 WAKE 叫不醒 waitv");
@@ -27232,7 +27232,7 @@ static void t_t15f(t_ctx *c)
     wv_put(T15_WV_OFF, 0u, 9u, (unsigned long long)w0, (uint32)T_FUTEX2_32, 0u);
     (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL,
                 u_ptr(T15_TS_OFF), 1UL);
-    ck_ret(c, 0, "T15f: waitv 带未来绝对时刻登记");
+    ck_pending(c, "T15f: waitv 带未来绝对时刻登记");
     g_ms = 1500u;
     (void)call5(c, T_NR_FUTEX_WAITV, 0UL, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_ETIMEDOUT, "T15f: waitv 到点重放回 -ETIMEDOUT");
@@ -27243,11 +27243,11 @@ static void t_t15f(t_ctx *c)
     g_ms = 1000u;
     wv_put(T15_WV_OFF, 0u, 9u, (unsigned long long)w0, (uint32)T_FUTEX2_32, 0u);
     (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL, 0UL, 1UL);
-    ck_ret(c, 0, "T15f: 槽 1 被任务 7 占住");
+    ck_pending(c, "T15f: 槽 1 被任务 7 占住");
     arkrtos_current_task_id = 5;
     u_put32(0x10u, 9u);
     (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL, 0UL, 1UL);
-    ck_ret(c, 0, "T15f: 槽 2 被任务 5 占住");
+    ck_pending(c, "T15f: 槽 2 被任务 5 占住");
     arkrtos_current_task_id = 6;
     (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL, 0UL, 1UL);
     ck_ret(c, -T_ENOMEM, "T15f: 第 3 个并发 waitv → -ENOMEM");
@@ -27270,7 +27270,7 @@ static void t_t15f(t_ctx *c)
     /* 重放中地址读失败 → -EFAULT，并销账 */
     wv_put(T15_WV_OFF, 0u, 9u, (unsigned long long)w0, (uint32)T_FUTEX2_32, 0u);
     (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL, 0UL, 1UL);
-    ck_ret(c, 0, "T15f: 重放读失败用例先登记");
+    ck_pending(c, "T15f: 重放读失败用例先登记");
     g_from_budget = 0;
     (void)call5(c, T_NR_FUTEX_WAITV, 0UL, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_EFAULT, "T15f: 重放中地址读失败 → -EFAULT");
@@ -27281,7 +27281,7 @@ static void t_t15f(t_ctx *c)
     /* 重放中端口重放失败 → -ENOSYS，并销账 */
     wv_put(T15_WV_OFF, 0u, 9u, (unsigned long long)w0, (uint32)T_FUTEX2_32, 0u);
     (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL, 0UL, 1UL);
-    ck_ret(c, 0, "T15f: 重放 ENOSYS 用例先登记");
+    ck_pending(c, "T15f: 重放 ENOSYS 用例先登记");
     g_restart_rc = -1;
     (void)call5(c, T_NR_FUTEX_WAITV, 0UL, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_ENOSYS, "T15f: 重放才失败 → -ENOSYS");
@@ -27295,7 +27295,7 @@ static void t_t15f(t_ctx *c)
     wv_put(T15_WV_OFF, 0u, 9u, (unsigned long long)w0, (uint32)T_FUTEX2_32, 0u);
     (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL,
                 u_ptr(T15_TS_OFF), 1UL);
-    ck_ret(c, 0, "T15f: 超大 timeout 饱和后登记成功");
+    ck_pending(c, "T15f: 超大 timeout 饱和后登记成功");
     ck(g_block_calls >= 1, "T15f: 超大 timeout 也睡了一次");
     (void)call(c, T_NR_FUTEX, w0, (unsigned long)T_FUTEX_WAKE, 1UL, 0UL);
     ck_ret(c, 1, "T15f: 超大 timeout 等待者被叫醒");
@@ -44701,7 +44701,7 @@ static void t73_on(t_ctx *c)
     ring = t52_ring(c, &sq, &cq, &sqe);
     u_put32(T73_W0_OFF, 5u);
     (void)call(c, T_NR_FUTEX, u_ptr(T73_W0_OFF), 0UL, 5UL, 0UL);
-    ck_ret(c, 0, "T73 K2: syscall FUTEX_WAIT 登记并回 0");
+    ck_pending(c, "T73 K2: syscall FUTEX_WAIT 登记挂起（不写 a0）");
     ck_u((unsigned long)g_block_calls, 1UL, "T73 K2: syscall WAIT 阻塞一次");
     arkrtos_current_task_id = 8;
     s = t73_wake_spec(T73_W0_OFF, 1ull, T73_FL_U32, 0x7C2ull);
@@ -44724,7 +44724,7 @@ static void t73_on(t_ctx *c)
     t73_wv_put(T73_WV0_OFF, 0u, 5ull,
                (unsigned long long)u_ptr(T73_W0_OFF), T73_FL_U32, 0u);
     (void)call5(c, T73_NR_WAITV, u_ptr(T73_WV0_OFF), 1UL, 0UL, 0UL, 1UL);
-    ck_ret(c, 0, "T73 K3: syscall futex_waitv 登记并回 0");
+    ck_pending(c, "T73 K3: syscall futex_waitv 登记挂起（不写 a0）");
     ck_u((unsigned long)g_block_calls, 1UL, "T73 K3: syscall WAITV 阻塞一次");
     arkrtos_current_task_id = 8;
     s = t73_wake_spec(T73_W0_OFF, 1ull, T73_FL_U32, 0x7C3ull);
@@ -64640,7 +64640,7 @@ static void __attribute__((unused)) t79_futex_eintr(t_ctx *c)
     g_restart_rc = 0;
     g_block_calls = 0;
     (void)call5(c, T_NR_FUTEX_WAITV, u_ptr(T15_WV_OFF), 1UL, 0UL, 0UL, 1UL);
-    ck_ret(c, 0, "waitv 正常登记阻塞");
+    ck_pending(c, "waitv 正常登记阻塞");
     ck(g_block_calls == 1, "waitv 真的阻塞了一次");
     ck(sig_install_act(c, 10u, T79_BAD_HANDLER, T79_BAD_RESTORER, 0UL) == 0,
        "waitv 重放：装一个投递不到的处理函数");
@@ -71185,7 +71185,7 @@ static void __attribute__((unused)) t86_fx_wait_at(t_ctx *c, int32 task,
     arkrtos_current_task_id = task;
     (void)call(c, T_NR_FUTEX, ua, (unsigned long)T_FUTEX_WAIT,
                (unsigned long)val, 0UL);
-    ck_ret(c, 0, "T86: futex WAIT 登记成功");
+    ck_pending(c, "T86: futex WAIT 登记成功");
     arkrtos_current_task_id = 7;
 }
 

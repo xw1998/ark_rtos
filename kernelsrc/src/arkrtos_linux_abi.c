@@ -29389,7 +29389,9 @@ static int32 lx_futex_wait_requeue_pi(void *p_ctx, uint8 layout,
         ARKRTOS_EXIT_CRITICAL(crit);
         lx_pi_recalc_owner((int32)tid2);
         (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
-        return 0;
+        /* T121：阻塞尾回 LX_RET_RETRY（不写 a0、不投信号）：这次调用还没结束，
+         * 醒来后从用户态重放同一次调用。 */
+        return LX_RET_RETRY;
     }
 
     /* ---- 重放 ---- */
@@ -29418,7 +29420,9 @@ static int32 lx_futex_wait_requeue_pi(void *p_ctx, uint8 layout,
     /* 没被搬走也没超时：继续睡一个时间片（值有没有变不该在这里判 ——
      * Linux 的 requeue 等待者只在被搬走时才醒来）。 */
     (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
-    return 0;
+    /* T121：阻塞尾回 LX_RET_RETRY（不写 a0、不投信号）：这次调用还没结束，
+     * 醒来后从用户态重放同一次调用。 */
+    return LX_RET_RETRY;
 }
 
 /* CMP_REQUEUE_PI(uaddr, nr_wake, uaddr2, nr_requeue, val3)：
@@ -29689,7 +29693,9 @@ static int32 lx_futex_pi(void *p_ctx, uint8 layout, uint32 op,
         ARKRTOS_EXIT_CRITICAL(crit);
         lx_pi_recalc_owner((int32)tid);
         (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
-        return 0;
+        /* T121：阻塞尾回 LX_RET_RETRY（不写 a0、不投信号）：这次调用还没结束，
+         * 醒来后从用户态重放同一次调用。 */
+        return LX_RET_RETRY;
     }
 
     /* ---- 重放 ---- */
@@ -29752,7 +29758,9 @@ static int32 lx_futex_pi(void *p_ctx, uint8 layout, uint32 op,
         lx_pi_recalc_owner((int32)tid);
     }
     (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
-    return 0;
+    /* T121：阻塞尾回 LX_RET_RETRY（不写 a0、不投信号）：这次调用还没结束，
+     * 醒来后从用户态重放同一次调用。 */
+    return LX_RET_RETRY;
 }
 
 static int32 lx_futex(void *p_ctx, uint8 layout)
@@ -30054,7 +30062,9 @@ static int32 lx_futex(void *p_ctx, uint8 layout)
                 return -LX_ENOSYS;
             }
             (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
-            return 0;
+            /* T121：阻塞尾回 LX_RET_RETRY（不写 a0、不投信号）：这次调用还没结束，
+             * 醒来后从用户态重放同一次调用。 */
+            return LX_RET_RETRY;
         }
     }
 
@@ -30119,7 +30129,9 @@ static int32 lx_futex(void *p_ctx, uint8 layout)
             ARKRTOS_EXIT_CRITICAL(crit);
         }
         (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
-        return 0;
+        /* T121：阻塞尾回 LX_RET_RETRY（不写 a0、不投信号）：这次调用还没结束，
+         * 醒来后从用户态重放同一次调用。 */
+        return LX_RET_RETRY;
     }
 }
 
@@ -30209,7 +30221,9 @@ static int32 lx_futex_waitv(void *p_ctx)
             return -LX_ENOSYS;
         }
         (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
-        return 0;
+        /* T121：阻塞尾回 LX_RET_RETRY（不写 a0、不投信号）：这次调用还没结束，
+         * 醒来后从用户态重放同一次调用。 */
+        return LX_RET_RETRY;
     }
 
     /* ---- 第一次进入：校验 ---- */
@@ -30357,7 +30371,9 @@ static int32 lx_futex_waitv(void *p_ctx)
     s_fw[slot].deadline = dl;
     ARKRTOS_EXIT_CRITICAL(crit);
     (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
-    return 0;
+    /* T121：阻塞尾回 LX_RET_RETRY（不写 a0、不投信号）：这次调用还没结束，
+     * 醒来后从用户态重放同一次调用。 */
+    return LX_RET_RETRY;
 }
 
 /* --------------------------- robust list（99 / 100 + 退出清理） */
