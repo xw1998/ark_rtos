@@ -48,7 +48,8 @@
   既有缺陷、不是 WIP 引入；因此不需要对 15 个 WIP 文件做二分。
 - **修法**：`lx_wait4()` 与 `lx_waitid()` 的阻塞尾部 `return 0;` → `return LX_RET_RETRY;`
   （`(int32)0x7FFFFE00`；`lx_finish` 见到它直接 return：不写 a0、不投信号）。全仓其余
-  阻塞重放路径（socket / pselect6 / nanosleep / futex 等）已用同一约定。
+  阻塞重放路径（socket / pselect6 / nanosleep 等）已用同一约定；futex 族 8 处仍是
+  `return 0`，见边界③。
 - **为什么改宿主断言**：`kernelsrc/tests/test_linux_abi_host.c` 原有 7 处
   `ck_ret(c, 0, "... wait4 阻塞 ...")` 断言的是**旧语义**（阻塞返回 0 并被写进 a0）。
   语义修对之后这次调用是「挂起、不写 a0」，断言改为 `ck_pending`（同文件里 socket /
@@ -62,10 +63,11 @@
    已知限制 zh/en、路线图 1 行、欠账盘点 blob 法）。不改 `tools/coverage_gate.py`、
    `tools/coverage_baseline.json`、不 `--update`、不改档位集合。
 2. **不改冻结判据数值**：T105–T119 及其他既有文档 §2 原文不动；本批只按 §4 回填读数。
-3. **同类未修（如实登记）**：`grep arkrtos_port_svc_restart` 显示还有约 8 处
-   （nanosleep / clock_nanosleep / ppoll 类，行号约 29382/29411/29682/29745/30047/30112/
-   30202/30350）在 restart 之后 `return 0`，同样会被 `lx_finish` 写进 a0。本批**未修**，
-   登记为已知限制与欠账（它们冲掉的是各自的第一参数，是否构成可见症状未逐一实测）。
+3. **同类未修（如实登记）**：`grep arkrtos_port_svc_restart` 后 `return 0` 的阻塞尾部还有 8 处，
+   全部在 futex 族（2026-12-26 实测：`lx_futex_wait_requeue_pi` 2 处、`lx_futex_pi` 2 处、
+   `lx_futex` 2 处、`lx_futex_waitv` 2 处；首轮登记误写为 nanosleep / clock_nanosleep / ppoll 类，
+   已更正），同样会被 `lx_finish` 写进 a0（首参数 uaddr）。本批**未修**，登记为已知限制与欠账
+   （四族函数都已有「按登记槽认重放」的兜底，是否构成可见症状未逐一实测）。
 4. **只 QEMU，不声称真机**；QEMU 是 L2 证据。
 5. **用户 WIP 保护**：未跟踪 214 项历史残留不入提交、不删除；`docs/欠账盘点.md` 走 blob 法；
    逐文件 `git add`，绝不 `git add .`/`-A`，只推 `origin master`。
@@ -146,14 +148,15 @@
   - 首次跑 `linuxabifork` 时 7 处旧断言按预期报 `ret not written`（正是本批语义变更），
     改 `ck_pending` 后重跑 `LINUX-ABI HOST OK 17201 checks, 0 failed`。
 - **告警门禁**：`tools/warn_gate.py` → `WARN-GATE OK (322 个宿主可编 TU … 零告警)`，`EXIT=0`。
-- **未修（边界③）**：约 8 处 `arkrtos_port_svc_restart` 后 `return 0`（nanosleep /
-  clock_nanosleep / ppoll 类）未修，已登记已知限制与欠账。
+- **未修（边界③）**：8 处 `arkrtos_port_svc_restart` 后 `return 0`（futex 族：
+  `lx_futex_wait_requeue_pi` / `lx_futex_pi` / `lx_futex` / `lx_futex_waitv` 各 2 处）未修，
+  已登记已知限制与欠账（归因更正：首轮误记为 nanosleep / clock_nanosleep / ppoll 类）。
 
 ### 4.3 提交、工作区与未达成项
 
 - 三段提交：冻结 `d696e10`（本判据 + README zh/en 索引 + SMP 裁定 §R5.7 zh/en）→ 实现 `8048269`（`arkrtos_linux_abi.c`、`test_linux_abi_host.c` + R5.7 的 15 个 WIP 文件）→ 回填（本次：§4.3、已知限制 zh/en、路线图 1 行、欠账盘点 blob 法）。只推 `origin master`。
 - 工作区：实现提交后 `git status --porcelain` 只剩 214 项历史未跟踪残留（不入提交、不删除），`grep -c "^ M"` = 0；`docs/欠账盘点.md` 走 blob 法（提交不带 pathspec），工作树同步为新 blob 的 CRLF 版。
 - **未达成项（如实登记）**：
-  1. 约 8 处 `arkrtos_port_svc_restart` 后仍 `return 0`（nanosleep / clock_nanosleep / ppoll 类，行号约 29382/29411/29682/29745/30047/30112/30202/30350）未修，同样会被 `lx_finish` 写进 a0，是否构成可见症状未逐一实测（已登记已知限制与欠账）。
+  1. 8 处 `arkrtos_port_svc_restart` 后仍 `return 0`（futex 族：`lx_futex_wait_requeue_pi` 2 处、`lx_futex_pi` 2 处、`lx_futex` 2 处、`lx_futex_waitv` 2 处；首轮登记误写为 nanosleep / clock_nanosleep / ppoll 类，2026-12-26 实测更正）未修，同样会被 `lx_finish` 写进 a0（首参数 uaddr），是否构成可见症状未逐一实测（已登记已知限制与欠账）。
   2. 全量 `ci_gate` 与 `tools/coverage_gate.py` 13 档覆盖率并集**未跑**（待用户明确确认）；覆盖率读数沿用 T118：13 档并集 24252/24647 = 98.3974%、未覆盖 395 行。
   3. 只 QEMU L2 证据，不声称真机。
