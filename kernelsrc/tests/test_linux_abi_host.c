@@ -83588,6 +83588,177 @@ static void t_t107(t_ctx *c)
     ck_u(u_get32(0x384u), 0UL, "T107: 退出后长度清零");
 }
 
+
+/* ================================================== T115：rseq 注销旗标 +
+ * wait4 负 pid 按 pgid 匹配（判据见
+ * docs/Linux二进制100%兼容-T115-夹具配置戳依赖-rseq注销与wait4负pid-选型与判据.md §2）。 */
+static void t115_rseq_unregister(t_ctx *c)
+{
+    fresh(c);
+
+    /* 未注册时带旗标注销：幂等回 0（既有 rseq(NULL,32,0) 同契约） */
+    (void)call(c, T_NR_RSEQ, 0UL, 32UL, 1UL, 0UL);
+    ck_ret(c, 0, "T115: rseq(NULL,32,UNREGISTER) 未注册也回 0（幂等）");
+    /* 偏差契约：非空指针一律 -EINVAL（保夹具 625 行与宿主 10201 行冻结断言） */
+    (void)call(c, T_NR_RSEQ, u_ptr(T_RSEQ_OFF), 32UL, 1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T115: rseq(area,32,UNREGISTER) 非空指针仍 -EINVAL");
+    (void)call(c, T_NR_RSEQ, u_ptr(T_RSEQ_OFF), 16UL, 1UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T115: rseq(area,16,UNREGISTER) len!=32 -EINVAL");
+    (void)call(c, T_NR_RSEQ, u_ptr(T_RSEQ_OFF), 32UL, 2UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T115: rseq flags=2 仍 -EINVAL");
+    (void)call(c, T_NR_RSEQ, u_ptr(T_RSEQ_OFF), 32UL, 3UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T115: rseq flags=3 仍 -EINVAL");
+
+    /* 注册后带旗标注销：清登记，中止点不再动帧 */
+    (void)call(c, T_NR_RSEQ, u_ptr(T_RSEQ_OFF), 32UL, 0UL, 0UL);
+    ck_ret(c, 0, "T115: 注册 rseq");
+    u_put64(T_RSEQ_OFF + 8u, (unsigned long long)u_ptr(T_RSEQ_CS_OFF));
+    (void)call(c, T_NR_RSEQ, 0UL, 32UL, 1UL, 0UL);
+    ck_ret(c, 0, "T115: 注册后 rseq(NULL,32,UNREGISTER) 注销回 0");
+    ck(arkrtos_linux_abi_rseq_preempt(c) == 0u,
+       "T115: 带旗标注销后中止点不动帧");
+    (void)call(c, T_NR_RSEQ, 0UL, 32UL, 0UL, 0UL);
+    ck_ret(c, 0, "T115: rseq(NULL,32,0) 注销仍回 0");
+}
+
+static void t115_wait4_negpid(t_ctx *c)
+{
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    /* ---- s_child 路径：父 7，子 2/3 继承 pgid 7；子 3 自成组 pgid 3 ---- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_ms = 1000u;
+    g_restart_rc = -1;
+    g_elf_fork_calls = 0;
+    g_elf_fork_rc    = ARKRTOS_ELF_OK;
+    g_elf_fork_child = 2;
+    arkrtos_task_table[1].generation = 0u;
+    arkrtos_task_table[2].generation = 0u;
+    t13_tcb_set(7, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    t13_bind(c, 7);
+    arkrtos_current_task_id = 7;
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 2, "T115: 父 7 fork 子 2");
+    g_elf_fork_child = 3;
+    arkrtos_task_table[2].generation = 0u;
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 3, "T115: 父 7 fork 子 3");
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    t13_tcb_set(3, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    (void)call(c, T_NR_SETPGID, 3UL, 3UL, 0UL, 0UL);
+    ck_ret(c, 0, "T115: 父 setpgid(3,3) 让子 3 自成组");
+    (void)call(c, T_NR_GETPGID, 3UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 3, "T115: 子 3 生效 pgid=3");
+    (void)call(c, T_NR_GETPGID, 2UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 7, "T115: 子 2 继承生效 pgid=7");
+
+    t13_tcb_set(3, (int32)ARKRTOS_TASK_INVALID, 5, 1u, 0u);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 4, 1u, 0u);
+
+    /* pgid 2 没有任何子（子 2 的组号是 7，子 3 的组号是 3） */
+    (void)call(c, T_NR_WAIT4, (unsigned long)(int32)(-2),
+               u_ptr(T13_STATUS_OFF), (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, -T_ECHILD, "T115: wait4(-2) 无匹配组 -> ECHILD");
+    /* -3 命中子 3（退出码 5） */
+    memset(&g_user[T13_STATUS_OFF], 0xFF, 8u);
+    (void)call(c, T_NR_WAIT4, (unsigned long)(int32)(-3),
+               u_ptr(T13_STATUS_OFF), (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 3, "T115: wait4(-3) 命中子 3");
+    ck_u(u_get32(T13_STATUS_OFF), 5u << 8, "T115: 子 3 status = 5<<8");
+    /* -7 命中子 2（退出码 4） */
+    memset(&g_user[T13_STATUS_OFF], 0xFF, 8u);
+    (void)call(c, T_NR_WAIT4, (unsigned long)(int32)(-7),
+               u_ptr(T13_STATUS_OFF), (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T115: wait4(-7) 命中子 2");
+    ck_u(u_get32(T13_STATUS_OFF), 4u << 8, "T115: 子 2 status = 4<<8");
+
+    /* INT32_MIN 取 -pid 不触发有符号溢出：无匹配 -> ECHILD */
+    (void)call(c, T_NR_WAIT4, (unsigned long)0x80000000UL,
+               u_ptr(T13_STATUS_OFF), (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, -T_ECHILD, "T115: wait4(-2147483648) -> ECHILD（不崩）");
+
+    /* pid == -1 仍 any：子 5 自成组（pgid 5 != 父组 7），wait4(-1) 仍收到它 */
+    g_elf_fork_child = 5;
+    arkrtos_task_table[4].generation = 0u;
+    t13_tcb_set(5, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 5, "T115: 父 7 fork 子 5");
+    (void)call(c, T_NR_SETPGID, 5UL, 5UL, 0UL, 0UL);
+    ck_ret(c, 0, "T115: 父 setpgid(5,5) 让子 5 自成组");
+    t13_tcb_set(5, (int32)ARKRTOS_TASK_INVALID, 6, 1u, 0u);
+    (void)call(c, T_NR_WAIT4, (unsigned long)(int32)(-1),
+               u_ptr(T13_STATUS_OFF), (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 5, "T115: wait4(-1) 仍 any，收到自成组的子 5");
+    ck_u(u_get32(T13_STATUS_OFF), 6u << 8, "T115: 子 5 status = 6<<8");
+
+    /* pid == 0 仍 any（不改 Linux 同进程组语义，保 T99 W3 冻结用例）：
+     * 子 4 自成组 pgid 4，父 7 的组号是 7，wait4(0) 仍收到它 */
+    g_elf_fork_child = 4;
+    arkrtos_task_table[3].generation = 0u;
+    t13_tcb_set(4, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 4, "T115: 父 7 fork 子 4");
+    (void)call(c, T_NR_SETPGID, 4UL, 4UL, 0UL, 0UL);
+    ck_ret(c, 0, "T115: 父 setpgid(4,4) 让子 4 自成组");
+    t13_tcb_set(4, (int32)ARKRTOS_TASK_INVALID, 7, 1u, 0u);
+    (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T13_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 4, "T115: wait4(0) 仍 any（收到组号 4 的子 4）");
+    ck_u(u_get32(T13_STATUS_OFF), 7u << 8, "T115: 子 4 status = 7<<8");
+
+    /* ---- 非父 tracee 路径：父 5 的子 2（pgid 5），tracer 7（pgid 7） ---- */
+    t100_setup_nonparent(c, 7);
+    g_restart_rc = 0;
+    g_block_calls = 0;
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T115: tracee 2 入口停挂起");
+    g_restart_rc = -1;
+    arkrtos_current_task_id = 7;
+
+    /* 停点：-7 不匹配 tracee（pgid 5）-> ECHILD；-5 命中报停点 */
+    memset(&g_user[T77_STATUS_OFF], 0xFF, 8u);
+    (void)call(c, T_NR_WAIT4, (unsigned long)(int32)(-7),
+               u_ptr(T77_STATUS_OFF), (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, -T_ECHILD, "T115: tracer wait4(-7) 不匹配 tracee -> ECHILD");
+    ck_u(u_get32(T77_STATUS_OFF), 0xFFFFFFFFu, "T115: 不匹配不写 status");
+    memset(&g_user[T77_STATUS_OFF], 0xFF, 8u);
+    (void)call(c, T_NR_WAIT4, (unsigned long)(int32)(-5),
+               u_ptr(T77_STATUS_OFF), (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T115: tracer wait4(-5) 报 tracee 停点 pid=2");
+    ck_u(u_get32(T77_STATUS_OFF), (T77_SIGSTOP_S << 8) | 0x7Fu,
+         "T115: 停点 status = (SIGSTOP<<8)|0x7f");
+
+    /* 存活 tracee：已报后 -5 回 0（按 pgid 匹配到活 tracee），-7 仍 ECHILD */
+    (void)call(c, T_NR_WAIT4, (unsigned long)(int32)(-5),
+               u_ptr(T77_STATUS_OFF), (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 0, "T115: 已报后 wait4(-5,WNOHANG) 匹配存活 tracee -> 0");
+    (void)call(c, T_NR_WAIT4, (unsigned long)(int32)(-7),
+               u_ptr(T77_STATUS_OFF), (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, -T_ECHILD, "T115: 已报后 wait4(-7) 不匹配 -> ECHILD");
+
+    /* 退出事件：-7 不匹配；-5 命中报退出 */
+    t100_exit2(0x2A, 1u, 0u);
+    (void)call(c, T_NR_WAIT4, (unsigned long)(int32)(-7),
+               u_ptr(T77_STATUS_OFF), (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, -T_ECHILD, "T115: tracee 退出后 wait4(-7) 不匹配 -> ECHILD");
+    memset(&g_user[T77_STATUS_OFF], 0xFF, 8u);
+    (void)call(c, T_NR_WAIT4, (unsigned long)(int32)(-5),
+               u_ptr(T77_STATUS_OFF), (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T115: tracer wait4(-5) 报 tracee 退出 pid=2");
+    ck_u(u_get32(T77_STATUS_OFF), 0x2Au << 8,
+         "T115: tracee 退出 status = (0x2A<<8)");
+#else
+    (void)c;
+#endif
+}
+
+static void t_t115(t_ctx *c)
+{
+    t115_rseq_unregister(c);
+    t115_wait4_negpid(c);
+}
+
 /* T86-END */
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
@@ -83766,6 +83937,7 @@ int main(void)
     t_t101(&c);
     t_t102(&c);
     t_t103(&c);
+    t_t115(&c);
     t_t106(&c);
     t_t106_cov(&c);
     t_t107(&c);

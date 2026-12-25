@@ -70,4 +70,48 @@
 
 ## 4. 实现附记（读数后填写，不改 §2 判据数值）
 
-（待实现与局部验证后回填）
+### 4.1 实现落点（判据 1，成立）
+
+- `example/qemu_loongarch64/Makefile`（`git diff --numstat` = `2 2`）：`$(LXSIG_ELF): $(LXSIG_SRC) $(CFG_STAMP)`、`$(LXRSEQ_ELF): $(LXRSEQ_SRC) $(CFG_STAMP)` 两行依赖补配置戳；编译命令行、`LXSIG_EXTRA`/`LXRSEQ_DEFS`/`CFG_STAMP`/`CFG_SIG` 定义、其余夹具规则与变量均未动（与 `$(LXFORK_ELF)` 同款）。
+- `kernelsrc/src/arkrtos_linux_abi.c`（`git diff --numstat` = `34 4`）：
+  - 新常量 `#define LX_RSEQ_FLAG_UNREGISTER (1u)`（`LX_RSEQ_BYTES` 旁）；
+  - `lx_rseq()`：`len != 32` 单独判 `-LX_EINVAL`；`flags` 非 `0`/非 `1` → `-LX_EINVAL`；`flags == 1 && area != 0` → `-LX_EINVAL`；`flags == 1 && area == 0` 落到既有 `area == 0` 注销分支（清 `s_rseq_area[slot]` 返 0，幂等）；`flags == 0 && area != 0` 注册分支逐字节保持；`slot < 0 → -LX_ESRCH` 次序不变；`lx_rseq_fixup`/`arkrtos_linux_abi_rseq_preempt`/`arkrtos_linux_abi_rseq_cpu_update` 未动；
+  - `lx_wait4()`：`me <= 0` 检查后加 `if(pid < -1){ match_pgid = 1u; want_pgid = (uint32)(0u - (uint32)pid); }`；`s_child[]` 循环在 pid 过滤后加与 `lx_waitid()` 同款 pgid 过滤 `if((match_pgid != 0u) && ((uint32)lx_proc_eff_pgid(s_child[i].pid) != want_pgid)) continue;`；`lx_pt_tracee_stop`/`lx_pt_tracee_exit`/`lx_pt_tracee_alive` 三处调用由 `(me, pid, 0u, 0u)` 改传 `(me, pid, match_pgid, want_pgid)`；`pid == -1`/`0`/`> 0` 行为不变；`lx_waitid()`/`lx_pt_tracee_*`/`lx_proc_eff_pgid` 未动。
+- `kernelsrc/tests/test_linux_abi_host.c`（`git diff --stat` = `172 insertions(+), 0 deletions(-)`）：在 `/* T86-END */` 前的 `#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)` 块内新增 `t115_rseq_unregister(c)`、`t115_wait4_negpid(c)`（`#if (ARKRTOS_USE_LINUX_FORK == 1)` 守卫）与 `t_t115(c)`，main 在 `t_t103(&c);` 后注册 `t_t115(&c);`；既有 check 文案/期望值/夹具未改。
+- 未改：QEMU 夹具、`tools/linux_abi_gate.py`（`[rseq]` 16 条 pin）、`tools/fork_gate.py`（`RSEQ_CHECKS`/`RSEQ_THREAD_CHECKS` 16/20 与 `[fork]` 310 条 pin）、`tools/coverage_gate.py`、`tools/coverage_baseline.json`（未 `--update`）。
+
+### 4.2 Makefile 依赖实测（判据 2，正向 + 反假绿对照，成立）
+
+口径：干净副本（冻结提交 `5b07515` 的 `git archive HEAD` 解包）——「改后」副本把 `example/qemu_loongarch64/Makefile` 换成工作树版本，「对照」副本保持 HEAD 原版；各用独立 `BUILD`（命令行 `BUILD=` 覆盖）；交叉工具链用 Makefile 默认 `TOOLCHAIN`/`CROSS`（`loongarch64-newlib-elf-`），每次构建 `rc=0`、日志 `warning:` 计数 0。
+
+| 副本 | 目标 | 默认档 `sha256` | 换 `EXTRA_CFLAGS` 后 `sha256` | 结论 | 编译行变化 |
+|---|---|---|---|---|---|
+| 改后 | `linux_signal.elf` | `921af0dee03876f5852882213d84b07b22d4d7510e6b9e3eee609111f3c8cf19` | `702e1459a18f7e3951681ab5bddb950fdd81862e03751bc969d5ff9b886d9373`（`-DARKRTOS_USE_LSX=0`） | **重建且变化** | `-mlsx` 1 → 0 |
+| 改后 | `linux_rseq.elf` | `92c82053f60955ab9a0ff6b8941030b068f2e2b3972b38dc2cab58e67acf105c` | `7390053cba60fc96fb946784d74737fbe9c94ad9be0ce28e89e8e99871ff4a1f`（`-DARKRTOS_USE_LINUX_FORK=1 -DARKRTOS_USE_LINUX_THREAD=1`） | **重建且变化** | `-DARKRTOS_USE_LINUX_THREAD=1` 0 → 1 |
+| 对照（HEAD 原版） | `linux_signal.elf` | `921af0de…f19` | `921af0de…f19`（同 `-DARKRTOS_USE_LSX=0`） | **不重建、不变**（up to date） | `-mlsx` 仍 1（旧 ELF 被复用） |
+| 对照（HEAD 原版） | `linux_rseq.elf` | `92c82053…05c` | `92c82053…05c`（同 fork+thread 叠档） | **不重建、不变**（up to date） | `-DARKRTOS_USE_LINUX_THREAD=1` 仍 0 |
+
+- 改后副本两次构建均重新调用编译器（`linux_signal.c` / `linux_rseq.c` 出现在第二次 make 输出），对照副本第二次 make 无编译行 → 缺口真实存在，修法打中的是 `$(CFG_STAMP)` 这一条依赖。
+- 单独 `EXTRA_CFLAGS=-DARKRTOS_USE_LINUX_THREAD=1`（不叠 fork 档）也在改后副本上跑过：仍触发重建（戳变），但命令行无 `-DARKRTOS_USE_LINUX_THREAD=1`、ELF `sha256` 不变——原因见 4.4 第 1 条（`ARK_THREAD_ON` 定义在 `ifneq ($(ARK_FORK_ON),)` 块内），故判据 2 的 rseq 一档按真实线程档（fork+thread 叠档）取读数。
+
+### 4.3 宿主测试与 0 Warning（判据 3，成立）
+
+- 用 `tools/coverage_gate.py` 的用例定义（`linuxabi` / `linuxabifork` 两档，同一份 `test_linux_abi_host.c` + `arkrtos_linux_abi.c`，带 `--coverage` 与各档 `ldflags`）编译运行：
+  - `linuxabi`：`LINUX-ABI HOST OK 14495 checks, 0 failed`；覆盖率 91.39%（ex=15216 inst=16649，T114 为 15212/16645）。
+  - `linuxabifork`：`LINUX-ABI HOST OK 17062 checks, 0 failed`；覆盖率 93.43%（ex=17182 inst=18390，T114 为 17170/18378）。
+  - 两档 0 failed，既有冻结断言（宿主 10201 行 `rseq(area, 32, 1) -> -EINVAL`、T99 W3 `wait4(0, WNOHANG) -> 2`）原样通过。
+- 新增断言覆盖：`rseq(0,32,1)->0`（未注册幂等）、`rseq(area,32,1)->-EINVAL`、`rseq(area,16,1)->-EINVAL`、`rseq(area,32,2)->-EINVAL`、`rseq(area,32,3)->-EINVAL`、`rseq(area,32,0)->0` 后 `rseq(0,32,1)->0` 且 `arkrtos_linux_abi_rseq_preempt(c)==0u`、`rseq(0,32,0)->0`；`wait4` 负 pid（`linuxabifork` 档）：`wait4(-3)->3`（`5<<8`）、`wait4(-2)->-ECHILD`、`wait4(-7)->2`（`4<<8`）、`wait4(0x80000000)->-ECHILD`、`wait4(-1)`/`wait4(0)` 仍 any；tracee 路径：入口停后 `wait4(-7)->-ECHILD` 且不写 status、`wait4(-5)->2`（`(19<<8)|0x7f`）、已报后 `wait4(-5,WNOHANG)->0` 与 `wait4(-7)->-ECHILD`、`t100_exit2(0x2A,1u,0u)` 后 `wait4(-7)->-ECHILD` 与 `wait4(-5)->2`（`0x2A<<8`）。
+- 改动文件 0 Warning：按 `tools/warn_gate.py` 的十二条选项（`-Wall -Wextra -Wshadow -Wmissing-prototypes -Wstrict-prototypes -Wold-style-definition -Wconversion -Wcast-qual -Wwrite-strings -Wpointer-arith -Wundef -Wbad-function-cast`）对两档的 `test_linux_abi_host.c`、`arkrtos_linux_abi.c` 各做一次 `-fsyntax-only`（同一套 `defs`/`incs`）：四组全部 `rc=0 warnings=0`。
+
+### 4.4 偏离与诚实边界
+
+1. **rseq 线程档的 `EXTRA_CFLAGS` 必须叠在 fork 档上**：`ARK_THREAD_ON` 定义在 `ifneq ($(ARK_FORK_ON),)` 块内（`example/qemu_loongarch64/Makefile` 687 / 750 行，原文注释已写「它必须叠在 fork 档上」）。单独给 `-DARKRTOS_USE_LINUX_THREAD=1` 不是合法档位：改后副本仍重建（戳变）但命令行不含该宏、ELF 不变。判据 2 的 rseq 一档因此按真实线程档 `-DARKRTOS_USE_LINUX_FORK=1 -DARKRTOS_USE_LINUX_THREAD=1` 取读数（`sha256` 变化、编译行出现 `-DARKRTOS_USE_LINUX_THREAD=1`），判据 2 的数值未改。`LXRSEQ_DEFS` 与 `ARK_THREAD_ON` 的既有作用域不在本批改动范围内，只登记。
+2. **`RSEQ_FLAG_UNREGISTER` 是偏差契约**（同 §1.2 第 2 条）：只接受 `flags == 1 && area == 0`（返 0，幂等注销），`flags == 1 && area != 0` 仍 `-EINVAL`（Linux 对已注册指针会注销成功）；原因保持 QEMU 夹具 625 行与宿主 10201 行两条冻结断言。
+3. **`wait4(pid == 0)` 仍按 any**（同 §1.2 第 3 条），保持 T99 W3；`pid < -1` 用 `lx_proc_eff_pgid` 与 `waitid` 的 P_PGID 同口径；`pid == -1` 仍 any。
+4. **只跑局部验证**：未跑全量 `ci_gate` 与 13 档覆盖率并集（须用户明确确认），§4.5 待确认后回填；两档覆盖率数字来自局部 `coverage_gate.measure` 单跑，不是 13 档并集读数，基线文件未动、未 `--update`。
+5. 临时副本、脚本与日志只在临时目录，不进主工作区、不提交；主工作区用户 WIP（16 个 M + 214 个未跟踪）原样。
+6. 只验宿主档与交叉工具链夹具构建，**不声称 QEMU 夹具新语义**（夹具与门禁脚本按 §1.1 未改，`[rseq]`/`[fork]` 条数 pin 不变）。
+
+### 4.5 全量门禁与 13 档覆盖率并集
+
+（待用户确认后复跑并回填）

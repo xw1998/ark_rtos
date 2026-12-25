@@ -599,7 +599,7 @@ else
 LXSIG_EXTRA :=
 endif
 
-$(LXSIG_ELF): $(LXSIG_SRC)
+$(LXSIG_ELF): $(LXSIG_SRC) $(CFG_STAMP)
 	@mkdir -p $(BUILD)
 	$(CC) $(ARCH_FLAGS) -O2 -ffreestanding -nostdlib -nostartfiles -fno-builtin \
 	      -ffunction-sections -fdata-sections -Wl,--gc-sections \
@@ -662,7 +662,7 @@ LXRSEQ_H   := $(BUILD)/linux_rseq_blob.h
 # 仍是原来的 16 条 check。用递归赋值：ARK_THREAD_ON 在本文件后面才定义。
 LXRSEQ_DEFS = $(if $(ARK_THREAD_ON),-DARKRTOS_USE_LINUX_THREAD=1,)
 
-$(LXRSEQ_ELF): $(LXRSEQ_SRC)
+$(LXRSEQ_ELF): $(LXRSEQ_SRC) $(CFG_STAMP)
 	@mkdir -p $(BUILD)
 	$(CC) $(ARCH_FLAGS) $(LXRSEQ_DEFS) -O0 -ffreestanding -nostdlib -nostartfiles -fno-builtin \
 	      -ffunction-sections -fdata-sections -Wl,--gc-sections \

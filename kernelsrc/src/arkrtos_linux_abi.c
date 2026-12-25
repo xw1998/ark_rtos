@@ -13118,6 +13118,7 @@ static uint32 lx_sig_install(void *p_ctx, uint32 sig, lx_sigaction_t *sa,
  */
 #define LX_RSEQ_BYTES               (32u)
 #define LX_RSEQ_ALIGN_MASK          (0x1FUL)
+#define LX_RSEQ_FLAG_UNREGISTER     (1u)
 #define LX_RSEQ_OFF_CPU_ID_START    (0u)
 #define LX_RSEQ_OFF_CPU_ID          (4u)
 #define LX_RSEQ_OFF_RSEQ_CS         (8u)
@@ -13172,7 +13173,20 @@ static int32 lx_rseq(void *p_ctx)
     uint32        cpu   = (uint32)arkrtos_port_cpu_id();
     int32         slot  = lx_rseq_slot();
 
-    if((flags != 0u) || (len != (uint32)LX_RSEQ_BYTES))
+    if(len != (uint32)LX_RSEQ_BYTES)
+    {
+        return -LX_EINVAL;
+    }
+    /* T115：放行 RSEQ_FLAG_UNREGISTER(1)。Linux 真语义是「area 等于已注册指针
+     * 才注销、不等回 -EINVAL」；本层取偏差契约：flags==1 只接受 area==0
+     * （走下面既有的注销分支，清登记返 0、幂等），area!=0 一律 -EINVAL——
+     * QEMU 夹具与宿主用例都在已注册态断言 rseq(&area,32,1) -> -EINVAL，
+     * 照真语义实现会打破这两条冻结断言（见 T115 §1.2 第 2 条）。 */
+    if((flags != 0u) && (flags != (uint32)LX_RSEQ_FLAG_UNREGISTER))
+    {
+        return -LX_EINVAL;
+    }
+    if((flags == (uint32)LX_RSEQ_FLAG_UNREGISTER) && (area != 0UL))
     {
         return -LX_EINVAL;
     }
@@ -27496,6 +27510,8 @@ static int32 lx_wait4(void *p_ctx)
     unsigned long ustatus = ARKRTOS_SVC_ARG(p_ctx, 1u);
     uint32 options = (uint32)ARKRTOS_SVC_ARG(p_ctx, 2u);
     int32  me      = (int32)arkrtos_current_task_id;
+    uint8  match_pgid = 0u;
+    uint32 want_pgid  = 0u;
 
     if((options & ~((uint32)LX_WNOHANG | (uint32)LX_WUNTRACED |
                     (uint32)LX_WCONTINUED |
@@ -27506,6 +27522,15 @@ static int32 lx_wait4(void *p_ctx)
     if(me <= 0)
     {
         return -LX_ECHILD;      /* 内核上下文不可能有儿子 */
+    }
+    /* T115：pid < -1 按进程组匹配（Linux 口径：等 pgid == -pid 的任意子进程，
+     * 含非父 tracee）；用无符号减法取 -pid，INT32_MIN 也不触发有符号溢出。
+     * pid == -1（any）、pid == 0（本层保持既有 any，不改同进程组语义）、
+     * pid > 0（按 pid）都不置 match_pgid，行为与改动前一致。 */
+    if(pid < -1)
+    {
+        match_pgid = 1u;
+        want_pgid  = (uint32)(0u - (uint32)pid);
     }
 
     #if (ARKRTOS_USE_LINUX_FORK == 1)
@@ -27535,7 +27560,7 @@ static int32 lx_wait4(void *p_ctx)
          * 命中的停点与既有被跟踪子进程同形上报：不受 WNOHANG/WUNTRACED 限，
          * status = (stop_sig<<8)|0x7f，写状态成功后才置 reported。 */
         {
-            int32 st99 = lx_pt_tracee_stop(me, pid, 0u, 0u);
+            int32 st99 = lx_pt_tracee_stop(me, pid, match_pgid, want_pgid);
 
             if(st99 > 0)
             {
@@ -27565,7 +27590,7 @@ static int32 lx_wait4(void *p_ctx)
          * 与 s_child 退出分支同口径编码 status；copy 失败 EFAULT 不消费；
          * 成功才清项；exit_code_set==0 清项回 -EIO；不受 WNOHANG 限。 */
         {
-            int32 ex100 = lx_pt_tracee_exit(me, pid, 0u, 0u);
+            int32 ex100 = lx_pt_tracee_exit(me, pid, match_pgid, want_pgid);
 
             if(ex100 > 0)
             {
@@ -27619,6 +27644,11 @@ static int32 lx_wait4(void *p_ctx)
             if((pid > 0) && (pid != s_child[i].pid))
             {
                 continue;
+            }
+            if((match_pgid != 0u) &&
+               ((uint32)lx_proc_eff_pgid(s_child[i].pid) != want_pgid))
+            {
+                continue;       /* T115：wait4(-pgid) 按生效组号匹配 */
             }
 
             if((s_child[i].pid <= 0) || (s_child[i].pid > (int32)ARKRTOS_TASK_MAX_NUM))
@@ -27767,7 +27797,7 @@ static int32 lx_wait4(void *p_ctx)
         if(alive == 0)
         {
             /* T99：没有 s_child 命中，但可能还活着自己的非父 tracee。 */
-            if(lx_pt_tracee_alive(me, pid, 0u, 0u) != 0)
+            if(lx_pt_tracee_alive(me, pid, match_pgid, want_pgid) != 0)
             {
                 if((options & (uint32)LX_WNOHANG) != 0u)
                 {

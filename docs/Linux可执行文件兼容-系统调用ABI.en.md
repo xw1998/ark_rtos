@@ -2239,8 +2239,10 @@ make them red (both measured red, then restored).
 same-priority tasks busy-waiting in pure user mode, so a time slice must rotate them; 20 readouts
 in the thread tier), but it proves only the **single-core** tick switch point (an SMP case where two
 cores switch the same task is unverified), and there is no real-board readout; (3) invalid `rseq_cs` contents only clear the pointer, the task is not killed
-(see "one deliberate difference from Linux" above); (4) `RSEQ_FLAG_UNREGISTER` is not
-implemented (`flags != 0` is always `-EINVAL`).
+(see "one deliberate difference from Linux" above); (4) `RSEQ_FLAG_UNREGISTER` is accepted only as
+`flags == 1 && area == 0` (idempotent unregister via the null-pointer path, returns 0); `flags == 1 && area != 0` is
+still `-EINVAL` (a deviation from Linux, which unregisters a registered pointer; kept to preserve the frozen
+assertions), and any other flag bit is still `-EINVAL` (T115).
 
 ### 8.15 Cross-task semantics of a blocking pipe (U-26, 2026-11-27, QEMU LA64 fork tier, 20 checks)
 
