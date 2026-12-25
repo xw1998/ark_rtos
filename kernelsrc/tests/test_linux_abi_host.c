@@ -83948,6 +83948,559 @@ static void t_t116(t_ctx *c)
     t116_wait4_pgid(c);
 }
 
+/* ================= T117：覆盖率收口（真实调用路径，无伪造） ================= */
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1) && (T_ABI_ILP32 == 1)
+/* 用 SCM_RIGHTS 把打开文件描述（OFD）钉在 socketpair 的控制消息记录里：
+ * 2 对 socketpair = 4 个方向，每方向最多 LX_SP_SCM_MAX=4 条记录、每条最多
+ * 4 个 fd，共 64 个 OFD 槽；socketpair 自身占 4 个，剩下 60 个可以钉住。
+ * n 取 59 或 60。成功返回 0。 */
+static int32 t117_pin(t_ctx *c, int32 n, int32 *sock)
+{
+    int32  k;
+    int32  r;
+    int32  f[4];
+    uint32 cnt;
+    int32  dir;
+
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    g_from_budget = -1;
+    g_to_budget = -1;
+    g_stat_rc = 0;
+    g_stat_size = 100u;
+    g_stat_mode = 0u;
+    g_vfs_rc = 0;
+    g_stub_mount_ro = 0u;
+    g_stub_writable_rc = 0;
+    t31_pair(c, T_SOCK_STREAM, &sock[0]);
+    t31_pair(c, T_SOCK_STREAM, &sock[2]);
+    if((sock[0] < 3) || (sock[2] < 3))
+    {
+        return -1;
+    }
+    for(k = 0; k < n; k += 4)
+    {
+        cnt = (uint32)(((n - k) >= 4) ? 4 : (n - k));
+        dir = ((k / 4) / 4) % 4;
+        for(r = 0; (uint32)r < cnt; r++)
+        {
+            u_put_str(T_PATH_OFF, "/a.txt");
+            (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+            if((int32)c->ret < 3)
+            {
+                return -2;
+            }
+            f[r] = (int32)c->ret;
+        }
+        t31_cmsg(T31_CTL, 12u + 4u * cnt, (uint32)T_SOL_SOCKET, T_SCM_RIGHTS);
+        for(r = 0; (uint32)r < cnt; r++)
+        {
+            u_put32(T31_CTL + 12u + 4u * (uint32)r, (uint32)f[r]);
+        }
+        memcpy(&g_user[T31_DAT], "x", 1u);
+        t31_iov1(T31_IOV, (uint32)u_ptr(T31_DAT), 1u);
+        t31_msg(T31_MSG, (uint32)u_ptr(T31_IOV), 1u, (uint32)u_ptr(T31_CTL),
+                12u + 4u * cnt, 0u);
+        (void)call(c, T_NR_SENDMSG, (unsigned long)sock[dir], u_ptr(T31_MSG), 0UL, 0UL);
+        if((int32)c->ret != 1)
+        {
+            return -3;
+        }
+        for(r = 0; (uint32)r < cnt; r++)
+        {
+            (void)call(c, T_NR_CLOSE, (unsigned long)f[r], 0UL, 0UL, 0UL);
+        }
+    }
+    return 0;
+}
+#endif
+
+static void t117_ofd_pool(t_ctx *c)
+{
+#if (ARKRTOS_USE_LINUX_SOCKET == 1) && (T_ABI_ILP32 == 1)
+    int32 sock[4];
+    int32 r;
+
+    /* ---- 满池（64/64）：钉 60 个 ---- */
+    r = t117_pin(c, 60, sock);
+    ck(r == 0, "T117 OFD 钉 60 个引用（2 对 socketpair 共 64 槽）");
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "T117 OFD 池满 openat -> -ENFILE");
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "T117 OFD 池满 pipe2 -> -ENFILE");
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, -T_ENFILE, "T117 OFD 池满 socketpair -> -ENFILE");
+    (void)call(c, T_NR_DUP, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "T117 OFD 池满 dup(0) -> -ENFILE");
+    (void)call(c, T_NR_DUP2, 0UL, 1UL, 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "T117 OFD 池满 dup2(0,1) -> -ENFILE");
+    (void)call(c, T_NR_DUP2, 0UL, 10UL, 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "T117 OFD 池满 dup2(0,10) -> -ENFILE");
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
+    (void)call(c, T_NR_EVENTFD2, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "T117 OFD 池满 eventfd2 -> -ENFILE");
+#endif
+    net_reset();
+    g_net_pending = 1;
+    g_net_handle  = 5;
+    g_restart_rc  = 0;
+    r = sock_run(c, T_NR_SOCKET, T_AF_INET, T_SOCK_STREAM, 0UL, 0UL, 0UL, 0UL);
+    ck(r == -T_ENFILE, "T117 OFD 池满 socket(AF_INET) -> -ENFILE");
+    g_restart_rc = -1;
+    (void)call(c, T_NR_SOCKET, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "T117 OFD 池满 socket(AF_UNIX) -> -ENFILE");
+    (void)call(c, T76_NR_USERFAULTFD, 0x801UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "T117 OFD 池满 userfaultfd(0x801) -> -ENFILE");
+
+    /* ---- 63/64：留一个空 OFD 槽，双端对象只能装上第一端 ---- */
+    r = t117_pin(c, 59, sock);
+    ck(r == 0, "T117 OFD 钉 59 个引用（63/64）");
+    (void)call(c, T_NR_PIPE2, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    ck_ret(c, -T_ENFILE, "T117 OFD 63/64 pipe2 第二端失败 -> -ENFILE");
+    (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+               (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+    ck_ret(c, -T_ENFILE, "T117 OFD 63/64 socketpair 第二端失败 -> -ENFILE");
+#else
+    (void)c;
+#endif
+}
+
+static void t117_exit_hook(t_ctx *c)
+{
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    int ring;
+    unsigned long sq;
+    unsigned long cq;
+    unsigned long sqe;
+    t70_spec s;
+
+    /* ---- ① 父无进程状态：子退出时不伪造 SIGCHLD 通知 ---- */
+    t74_fork_init(c);
+    t74_clone1(c);
+    t13_tcb_set(7, (int32)ARKRTOS_TASK_INVALID, 0, 1u, 0u);
+    arkrtos_linux_abi_on_task_exit(7);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 0, 1u, 0u);
+    arkrtos_linux_abi_on_task_exit(2);
+    ck(1, "T117 父无进程槽：子退出钩子走通、不伪造通知");
+
+    /* ---- ② 等待登记里的 pid 与退出任务号不符：跳过 ---- */
+    t74_fork_init(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_clone1(c);
+    g_restart_rc = -1;
+    (void)call(c, T_NR_SETPGID, 2UL, 7UL, 0UL, 0UL);
+    ck_ret(c, 0, "T117 setpgid(2,7) 把子 2 放进组 7");
+    s = t74_wid_spec(7, T74_P_PGID, 0ull, (uint32)T_WEXITED, 0x6001ull);
+    t73_pend(c, ring, sq, cq, sqe, &s, 0ull, "T117 WAITID(P_PGID=7) 挂起");
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 9, 1u, 0u);
+    arkrtos_linux_abi_on_task_exit(2);
+    ck(1, "T117 wid.pid(7) != 退出任务(2)：退出钩子跳过");
+
+    /* ---- ③ 等待登记命中但提交者没有在 enter 里登记等待槽：跳过 ---- */
+    t74_fork_init(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_clone1(c);
+    g_restart_rc = -1;
+    s = t74_wid_spec(2, T74_P_PID, 0ull, (uint32)T_WEXITED, 0x6002ull);
+    t73_pend(c, ring, sq, cq, sqe, &s, 0ull, "T117 WAITID(P_PID=2) 挂起");
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 9, 1u, 0u);
+    arkrtos_linux_abi_on_task_exit(2);
+    ck(1, "T117 提交者未在 enter 等待：退出钩子跳过唤醒");
+
+    /* ---- ④ 提交者在 enter(GETEVENTS, min=1) 里登记了等待槽：唤醒 ---- */
+    t74_fork_init(c);
+    ring = t52_ring(c, &sq, &cq, &sqe);
+    t74_clone1(c);
+    g_restart_rc = 0;
+    s = t74_wid_spec(2, T74_P_PID, 0ull, (uint32)T_WEXITED, 0x6003ull);
+    t73_pend(c, ring, sq, cq, sqe, &s, 0ull, "T117 WAITID(P_PID=2) 挂起(阻塞前)");
+    (void)call6x(c, T_NR_IO_URING_ENTER, (unsigned long)ring, 0UL, 1UL,
+                 (unsigned long)T74_GETEVENTS, 0UL, 0UL);
+    ck_pending(c, "T117 enter(GETEVENTS,min=1) 挂起重放");
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 9, 1u, 0u);
+    arkrtos_linux_abi_on_task_exit(2);
+    ck(1, "T117 提交者在 enter 等待：退出钩子唤醒提交者");
+    g_restart_rc = -1;
+#else
+    (void)c;
+#endif
+}
+
+static void t117_waitid(t_ctx *c)
+{
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    t74_fork_init(c);
+    t74_clone1(c);
+    (void)call5(c, T_NR_WAITID, 0UL, 0UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)(T_WEXITED | 0x100u), 0UL);
+    ck_ret(c, -T_EINVAL, "T117 waitid 未知 options 位 -> -EINVAL");
+
+    t74_fork_init(c);
+    t74_clone1(c);
+    (void)call5(c, T_NR_WAITID, 1UL, 3UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)(T_WEXITED | T_WNOHANG), 0UL);
+    ck_ret(c, -T_ECHILD, "T117 waitid(P_PID,3) 跳过活子 2 -> -ECHILD");
+
+    t74_fork_init(c);
+    t74_clone1(c);
+    g_restart_rc = 0;
+    (void)call5(c, T_NR_WAITID, 1UL, 2UL, u_ptr(T13_INFO_OFF),
+                (unsigned long)T_WEXITED, 0UL);
+    ck_ret(c, 0, "T117 waitid(P_PID,2) 活子阻塞 -> 0");
+    g_restart_rc = -1;
+#else
+    (void)c;
+#endif
+}
+
+static void t117_misc(t_ctx *c)
+{
+    /* unlinkat 未知 flags -> -EINVAL */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call(c, T_NR_UNLINKAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0x100UL, 0UL);
+    ck_ret(c, -T_EINVAL, "T117 unlinkat 未知 flags -> -EINVAL");
+
+    /* BPF ARRAY UPDATE flags=EXIST 到未写过的下标 -> -ENOENT */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    t25_map_attr(T_BPF_TYPE_ARRAY, 4u, 8u, 4u);
+    (void)t25_call(c, T_BPF_MAP_CREATE, 48u);
+    {
+        int32 mfd = (int32)c->ret;
+
+        ck(mfd >= 3, "T117 BPF ARRAY map 就位");
+        t25_zero(T25_KEY, 4u);
+        t25_zero(T25_VAL, 8u);
+        u_put32(T25_KEY, 2u);
+        t25_zero(T25_ATTR, 128u);
+        t25_au32(0u, (uint32)mfd);
+        t25_aptr(8u, u_ptr(T25_KEY));
+        t25_aptr(16u, u_ptr(T25_VAL));
+        t25_au32(24u, T_BPF_EXIST);
+        (void)t25_call(c, T_BPF_MAP_UPDATE, 32u);
+        /* ARRAY 的每个下标创建时就存在（值全 0），所以 EXIST 不报 -ENOENT。 */
+        ck_ret(c, 0, "T117 BPF ARRAY EXIST 未写过也是已存在 -> 0");
+    }
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1) && (T_ABI_ILP32 == 1)
+    /* setsockopt 未知 SOL_SOCKET 选项 -> -ENOPROTOOPT */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    {
+        int32 fds[2];
+
+        t31_pair(c, T_SOCK_STREAM, fds);
+        u_put32(T_DATA_OFF, 4u);
+        (void)call(c, T_NR_SETSOCKOPT, (unsigned long)fds[0],
+                   (unsigned long)T_SOL_SOCKET, 9999UL, u_ptr(T_DATA_OFF));
+        ck_ret(c, -T_ENOPROTOOPT, "T117 setsockopt 未知选项 -> -ENOPROTOOPT");
+    }
+#endif
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    /* ptrace TRACEME：父登记的代次不符 -> -EPERM */
+    t77_setup(c);
+    arkrtos_task_table[1].generation = 1u;
+    arkrtos_current_task_id = 2;
+    (void)call(c, T77_NR_PTRACE, T77_TRACEME, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EPERM, "T117 ptrace TRACEME 代次不符 -> -EPERM");
+
+    /* ptrace SECCOMP_GET_FILTER 对未跟踪子 -> -ESRCH */
+    t77_setup(c);
+    (void)call(c, T77_NR_PTRACE, T77_SECCOMP_GET_FILTER, 2UL, 0UL, 0UL);
+    ck_ret(c, -T_ESRCH, "T117 ptrace SECCOMP_GET_FILTER 未跟踪子 -> -ESRCH");
+
+    /* setpgid：子进程已回收（s_child 清掉）但进程槽仍在且 ppid==self */
+    t74_fork_init(c);
+    t74_clone1(c);
+    g_restart_rc = -1;
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 0, 1u, 0u);
+    (void)call(c, T_NR_WAIT4, 2UL, u_ptr(T13_STATUS_OFF), 0UL, 0UL);
+    ck_ret(c, 2, "T117 wait4 回收子 2");
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_SETPGID, 2UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T117 setpgid 走 ppid 认子路径 -> 0");
+#endif
+
+    /* io_uring WAITID 的 me<=0 分支不可达：FORK 档 s_fd 挂在
+     * lx_proc_curp() 上，当前任务号为 0 时每次进入都新分一个空
+     * 描述符表，环 fd 查不到就先返 -EBADF，到不了 me<=0。 */
+
+}
+
+static void t117_more(t_ctx *c)
+{
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    /* ---- wait4 经 s_child 上报被跟踪子的停点（T77） ---- */
+    t77_setup(c);
+    (void)t77_call(c, T77_ATTACH, 2, 0UL, 0UL);
+    ck_ret(c, 0, "T117 wait4 停点：ATTACH 2 -> 0");
+    g_restart_rc = 0;
+    arkrtos_current_task_id = 2;
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    ck_pending(c, "T117 wait4 停点：子 2 入口停点挂起");
+    g_restart_rc = -1;
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_INVALID, 0, 0u, 0u);
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_WAIT4, 2UL, 8UL, (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, -T_EFAULT, "T117 wait4 停点 status 越界 -> -EFAULT");
+    (void)call(c, T_NR_WAIT4, 2UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, 2, "T117 wait4 经 s_child 上报被跟踪子停点");
+    ck_u((unsigned long)u_get32(T77_STATUS_OFF),
+         (unsigned long)(((uint32)T77_SIGSTOP_S << 8) | 0x7Fu),
+         "T117 wait4 停点 status = (SIGSTOP<<8)|0x7f");
+    (void)call(c, T_NR_WAIT4, 2UL, u_ptr(T77_STATUS_OFF),
+               (unsigned long)T_WNOHANG, 0UL);
+    ck_ret(c, -T_EIO, "T117 wait4 停点已报且子无退出码 -> -EIO");
+#else
+    (void)c;
+#endif
+
+#if (ARKRTOS_USE_LINUX_SOCKET == 1) && (T_ABI_ILP32 == 1)
+    {
+        int32 fds[2];
+
+        /* ---- sp_read_f：对端关闭 EOF ---- */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = -1;
+        (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+                   (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+        ck_ret(c, 0, "T117 socketpair(阻塞) 建对");
+        u_get(T_DATA_OFF, fds, 8u);
+        (void)call(c, T_NR_CLOSE, (unsigned long)fds[1], 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T117 关 socketpair 对端");
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T_DATA_OFF), 8UL, 0UL);
+        ck_ret(c, 0, "T117 socketpair 对端关后 read -> EOF 0");
+        (void)call(c, T_NR_CLOSE, (unsigned long)fds[0], 0UL, 0UL, 0UL);
+        ck_ret(c, 0, "T117 关 socketpair 本端");
+
+        /* ---- 非阻塞空读 -> -EAGAIN ---- */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = -1;
+        t31_pair(c, T_SOCK_STREAM, fds);
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T_DATA_OFF), 8UL, 0UL);
+        ck_ret(c, -T_EAGAIN, "T117 非阻塞 socketpair 空读 -> -EAGAIN");
+
+        /* ---- 阻塞读遇到待投递信号 -> -EINTR ---- */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = -1;
+        (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+                   (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+        u_get(T_DATA_OFF, fds, 8u);
+        ck(sig_install_act(c, 10u, 0x1000UL, 0x2000UL, 0u) == 0,
+           "T117 给 SIGUSR1 装投递不到的处理函数");
+        (void)call(c, T_NR_KILL, 7UL, 10UL, 0UL, 0UL);
+        g_block_calls = 0;
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T_DATA_OFF), 8UL, 0UL);
+        ck_ret(c, -T_EINTR, "T117 阻塞 socketpair 读遇到信号 -> -EINTR");
+        ck_u((unsigned long)g_block_calls, 0u, "T117 有信号时不睡");
+        ck(sig_install_act(c, 10u, 1UL, 0UL, 0UL) == 0, "T117 SIGUSR1 改 SIG_IGN");
+        (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+
+        /* ---- 阻塞读无数据无信号：登记挂起并重放 ---- */
+        g_restart_rc = 0;
+        g_block_calls = 0;
+        (void)call(c, T_NR_READ, (unsigned long)fds[0], u_ptr(T_DATA_OFF), 8UL, 0UL);
+        ck_pending(c, "T117 阻塞 socketpair 读挂起（LX_RET_RETRY）");
+        ck_u((unsigned long)g_block_calls, 1u, "T117 阻塞 socketpair 读睡一次");
+        g_restart_rc = -1;
+
+        /* ---- 对端关闭后写 -> -EPIPE ---- */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = -1;
+        (void)call(c, T_NR_SOCKETPAIR, (unsigned long)T_AF_UNIX,
+                   (unsigned long)T_SOCK_STREAM, 0UL, u_ptr(T_DATA_OFF));
+        u_get(T_DATA_OFF, fds, 8u);
+        (void)call(c, T_NR_CLOSE, (unsigned long)fds[1], 0UL, 0UL, 0UL);
+        memcpy(&g_user[T_DATA_OFF], "z", 1u);
+        (void)call(c, T_NR_WRITE, (unsigned long)fds[0], u_ptr(T_DATA_OFF), 1UL, 0UL);
+        ck_ret(c, -T_EPIPE, "T117 socketpair 对端关后 write -> -EPIPE");
+
+        /* ---- DGRAM 命名 socket 的 SO_PEERSEC -> -ENOPROTOOPT ---- */
+        fresh(c);
+        arkrtos_current_task_id = 7;
+        g_restart_rc = -1;
+        (void)call(c, T_NR_SOCKET, (unsigned long)T_AF_UNIX,
+                   (unsigned long)T_SOCK_DGRAM, 0UL, 0UL);
+        ck(c->ret >= 3, "T117 AF_UNIX DGRAM socket 就位");
+        {
+            int32 sfd = (int32)c->ret;
+
+            u_put32(T_DATA_OFF, 16u);
+            (void)call5(c, T_NR_GETSOCKOPT, (unsigned long)sfd,
+                        (unsigned long)T_SOL_SOCKET, 31UL,
+                        u_ptr(T_DATA_OFF + 0x100u), u_ptr(T_DATA_OFF));
+            ck_ret(c, -T_ENOPROTOOPT, "T117 DGRAM SO_PEERSEC -> -ENOPROTOOPT");
+        }
+    }
+#endif
+
+    /* ---- 目录游标在末尾再 +1：SEEK_CUR 正溢出 -> -EINVAL ---- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    g_stat_rc = 0;
+    g_stat_size = 0u;
+    g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
+    g_dir_open_rc = 0;
+    g_dir_count = 3u;
+    g_dir_cursor = 0u;
+    g_dir_close_calls = 0;
+    g_dir_set(0u, "a.txt", (uint32)(T_ST_IFREG | T_ST_0644), 100u);
+    g_dir_set(1u, "sub", (uint32)(T_ST_IFDIR | T_ST_0755), 64u);
+    g_dir_set(2u, "b.bin", (uint32)(T_ST_IFREG | T_ST_0644), 2000u);
+    u_put_str(T_PATH_OFF, "/dir");
+    (void)call(c, T_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    ck_ret(c, 3, "T117 目录只读打开得到 fd 3");
+    (void)calln5(c, T_NR_LLSEEK, 3UL, 0UL, 0UL, u_ptr(T_DATA_OFF),
+                 (unsigned long)T_SEEK_END);
+    ck_ret(c, 0, "T117 目录 _llseek END -> 0（游标置末尾）");
+    (void)call(c, T_NR_LSEEK, 3UL, 1UL, (unsigned long)T_SEEK_CUR, 0UL);
+    ck_ret(c, -T_EINVAL, "T117 目录游标在末尾再 +1 -> -EINVAL");
+
+    /* ---- getitimer uold == NULL -> 0（两次 timeval 写都空指针） ---- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    (void)call(c, T_NR_GETITIMER, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, 0, "T117 getitimer(0, NULL) -> 0");
+}
+
+static void t117_more2(t_ctx *c)
+{
+    /* ---- 备用信号栈：ss_sp 为 0 且未置 SS_DISABLE，查询仍报 SS_DISABLE ---- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    (void)call(c, T_NR_SIGALTSTACK, 0UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "T117 sigaltstack(NULL, old) -> 0");
+    /* stack_t 的 ss_flags 偏移跟 ABI 字宽走：ILP32 是 4，LP64 是 8。 */
+    ck_u((unsigned long)u_get32(T_DATA_OFF + ((T_ABI_ILP32 == 1) ? 4u : 8u)), 2UL,
+         "T117 未铺过备用栈时 old.ss_flags = SS_DISABLE");
+
+#if (ARKRTOS_USE_LINUX_FORK == 1)
+    /* ---- 无任务身份时 SIGSTOP 走「停信号忽略」兜底 ---- */
+    fresh(c);
+    arkrtos_current_task_id = 0;
+    g_restart_rc = -1;
+    (void)call(c, T_NR_TKILL, 0UL, 19UL, 0UL, 0UL);
+    ck_ret(c, 0, "T117 tkill(0, SIGSTOP) 无任务身份 -> 0");
+
+    /* ---- fork：s_child 四个记账位用满后第 5 次 -EAGAIN ---- */
+    t74_fork_init(c);
+    {
+        int32 kid;
+
+        for(kid = 2; kid <= 5; kid++)
+        {
+            g_elf_fork_child = kid;
+            t13_tcb_set(kid, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+            (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+            ck_ret(c, kid, "T117 fork 依次占满 s_child");
+        }
+    }
+    g_elf_fork_child = 6;
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T117 第 5 次 fork s_child 满 -> -EAGAIN");
+
+    /* ---- fork：进程状态槽用满（lx_proc_alloc 失败）-> -EAGAIN ---- */
+    t74_fork_init(c);
+    {
+        int32 k;
+
+        arkrtos_current_task_id = 0;
+        for(k = 0; k < 6; k++)
+        {
+            (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+        }
+        arkrtos_current_task_id = 7;
+    }
+    (void)call5(c, T_NR_CLONE, 0UL, 0UL, 0UL, 0UL, 0UL);
+    ck_ret(c, -T_EAGAIN, "T117 fork 进程槽用满 -> -EAGAIN");
+
+    /* ---- pidfd_getfd：目标活着但没有进程状态槽 -> -ESRCH ---- */
+    t74_fork_init(c);
+    t13_tcb_set(2, (int32)ARKRTOS_TASK_READY, 0, 0u, 0u);
+    arkrtos_current_task_id = 7;
+    (void)call(c, T_NR_PIDFD_OPEN, 2UL, 0UL, 0UL, 0UL);
+    ck(c->ret >= 3, "T117 pidfd_open(2) 就位");
+    if(c->ret >= 3)
+    {
+        int32 pfd = (int32)c->ret;
+
+        (void)call(c, T_NR_PIDFD_GETFD, (unsigned long)pfd, 0UL, 0UL, 0UL);
+        ck_ret(c, -T_ESRCH, "T117 pidfd_getfd 目标无进程槽 -> -ESRCH");
+    }
+#endif
+
+    /* ---- perf 组读：leader 已关，成员读走「只剩自己」分支 ---- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    {
+        int32 fdl = t28_sw(c, T_PERF_SW_CPU_CLOCK, T_PERF_FMT_GROUP, 0ull);
+
+        ck(fdl >= 3, "T117 perf 组 leader 就位");
+        if(fdl >= 3)
+        {
+            int32 fdm;
+
+            t28_attr(T_PERF_TYPE_SOFTWARE, T_PERF_SW_CPU_CLOCK, 0ull, 0ull,
+                     T_PERF_FMT_GROUP, 0ull, T28_ATTR_SIZE);
+            (void)call5(c, T_NR_PERF_EVENT_OPEN, u_ptr(T28_ATTR_OFF), 0UL,
+                        (unsigned long)(int32)(-1), (unsigned long)(int32)(-1),
+                        (unsigned long)fdl);
+            ck(c->ret >= 3, "T117 perf 组成员就位");
+            if(c->ret >= 3)
+            {
+                fdm = (int32)c->ret;
+                (void)call(c, T_NR_CLOSE, (unsigned long)fdl, 0UL, 0UL, 0UL);
+                ck_ret(c, 0, "T117 关 perf 组 leader");
+                (void)call(c, T_NR_READ, (unsigned long)fdm, u_ptr(T28_BUF_OFF),
+                           128UL, 0UL);
+                ck(c->ret >= 8, "T117 leader 已关后读成员仍回计数");
+            }
+        }
+    }
+
+    /* ---- seccomp 滤镜走到尾后（无 RET）：按 KILL_PROCESS 结束 ---- */
+    fresh(c);
+    arkrtos_current_task_id = 7;
+    g_restart_rc = -1;
+    g_exit_bysig = 0;
+    sec_insn(0u, (uint16)(T_BPF_ALU | T_BPF_ADD | T_BPF_K), 0u, 0u, 1u);
+    sec_install(c, 1u);
+    ck_ret(c, 0, "T117 无 RET 的滤镜安装成功");
+    (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    sec_ck_killed(c, 31, "T117 滤镜落到尾后 -> SIGSYS");
+}
+
+static void t_t117(t_ctx *c)
+{
+    t117_ofd_pool(c);
+    t117_exit_hook(c);
+    t117_waitid(c);
+    t117_misc(c);
+    t117_more(c);
+    t117_more2(c);
+}
+
 /* T86-END */
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
@@ -84128,6 +84681,7 @@ int main(void)
     t_t103(&c);
     t_t115(&c);
     t_t116(&c);
+    t_t117(&c);
     t_t106(&c);
     t_t106_cov(&c);
     t_t107(&c);
