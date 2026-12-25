@@ -1,0 +1,73 @@
+# T115：夹具配置戳依赖 + `RSEQ_FLAG_UNREGISTER` + `wait4` 负 pid 按 pgid 匹配（选型与判据，起批前冻结）
+
+日期：2026-12-25　　起批前冻结，读数出来不改本文判据。
+
+## 0. 一句话
+
+按用户指令开 **T115 小批一**，三件事合一批：(A) `example/qemu_loongarch64/Makefile` 的夹具规则补配置戳依赖——`$(LXSIG_ELF)` 的编译开关随 `EXTRA_CFLAGS` 变（`ARK_LSX_OFF` 决定 `-mlsx -DLX_SIG_LSX=1` 与否）却不依赖 `$(CFG_STAMP)`，换档后旧夹具 ELF 会被原样塞进新镜像（T112 起连续登记未修）；同批复核发现 `$(LXRSEQ_ELF)` 同型缺口（`LXRSEQ_DEFS` 随 `ARK_THREAD_ON` 即 `EXTRA_CFLAGS` 变，同样缺 `$(CFG_STAMP)`），一并补；(B) `lx_rseq()` 接受 `RSEQ_FLAG_UNREGISTER`（`flags == 1`）——`flags == 1 && area == 0` 走既有注销分支（清登记、返 0、幂等），`flags == 1 && area != 0` 仍 `-EINVAL`（保持既有冻结断言），其余 flags 位仍 `-EINVAL`；(C) `lx_wait4()` 补 `pid < -1` 按 `pgid = -pid` 匹配——`s_child[]` 循环与三处非父 tracee 调用（`lx_pt_tracee_stop/exit/alive`）都传 `(match_pgid, want_pgid)`，`pid == -1` / `pid == 0` / `pid > 0` 行为不变（`pid == 0` 保持既有 any 语义，不改 Linux 同进程组语义，登记为边界）。先冻结本判据推 gitee，再实现、局部验证、回填读数。
+
+## 1. 选型
+
+### 1.1 逐条选型依据
+
+- **A. Makefile 夹具配置戳依赖（只读复核 HEAD `c1c1f5f`）**：
+  - `example/qemu_loongarch64/Makefile` 372–388 行：`CFG_STAMP := $(BUILD)/.cflags.stamp`，`CFG_SIG` 由 `CFLAGS|INCLUDES|USE_POSIX` 的 `cksum`（无则 `md5sum`）算得，签名变化时重写戳，`$(OBJS): $(CFG_STAMP)` 让所有 `.o` 比戳旧而重编。`CFLAGS` 已含 `$(EXTRA_CFLAGS)`（168 行），所以任何从 `EXTRA_CFLAGS` 派生的夹具开关都会改变 `CFG_SIG`、重写戳。
+  - 814 行 `$(LXFORK_ELF): $(LXFORK_SRC) $(CFG_STAMP)` 是正确写法（夹具编译开关来自 `EXTRA_CFLAGS` 的 `LXFORK_DEFS`）。
+  - **602 行 `$(LXSIG_ELF): $(LXSIG_SRC)` 缺 `$(CFG_STAMP)`**：`LXSIG_EXTRA` 由 `ARK_LSX_OFF := $(findstring ARKRTOS_USE_LSX=0,$(EXTRA_CFLAGS))` 决定（595–600 行），开/关 LSX 两档的 `linux_signal.elf` 内容不同（`-mlsx -DLX_SIG_LSX=1` 与空），但规则只看源文件时间戳——同一 `BUILD` 目录先按默认档编过、再用 `EXTRA_CFLAGS=-DARKRTOS_USE_LSX=0` 重跑 `make`，旧 ELF 不重建、`$(LXSIG_SIGNED)`/`$(LXSIG_H)`/`elf_demo.o` 一路不重编，新镜像里留下带 `-mlsx` 的夹具（LSX 关档构建或链接期与内核配置不符）。T112 §4 起连续登记未修。
+  - **同型缺口 `$(LXRSEQ_ELF): $(LXRSEQ_SRC)`（665 行）**：`LXRSEQ_DEFS = $(if $(ARK_THREAD_ON),-DARKRTOS_USE_LINUX_THREAD=1,)`（663 行），`ARK_THREAD_ON` 由 `EXTRA_CFLAGS` 是否含 `ARKRTOS_USE_LINUX_THREAD=1` 决定；`linux_rseq.elf` 线程档多编出 tick 抢占中止段（`[rseq]` 16 条 vs 20 条，`tools/fork_gate.py` 的 `RSEQ_THREAD_CHECKS` 与 `tools/linux_abi_gate.py` 的 pin 都按档位区分），换档不重编会让门禁拿到旧档 ELF。同批补上，不另开批。
+  - 其余 `_ELF` 规则（427/491/520/543/567/627/848/1025 行）已逐条核过：编译行只依赖常量或 `USE_POSIX`（目标本身只在 `USE_POSIX=1` 下存在），不从 `EXTRA_CFLAGS` 派生内容，本批不动。
+  - 修法：两条规则依赖列表补 `$(CFG_STAMP)`：`$(LXSIG_ELF): $(LXSIG_SRC) $(CFG_STAMP)`、`$(LXRSEQ_ELF): $(LXRSEQ_SRC) $(CFG_STAMP)`，与 `$(LXFORK_ELF)` 同款；不改 `CFG_STAMP`/`CFG_SIG` 算法、不改编译命令行、不改任何开关变量。
+- **B. `RSEQ_FLAG_UNREGISTER`（只读复核 HEAD `c1c1f5f`）**：
+  - `kernelsrc/src/arkrtos_linux_abi.c` 13115 行起 `lx_rseq()`：常量只有 `LX_RSEQ_BYTES (32u)`、`LX_RSEQ_ALIGN_MASK (0x1FUL)`；开头 `if((flags != 0u) || (len != (uint32)LX_RSEQ_BYTES)) return -LX_EINVAL;`，随后 `slot < 0 → -LX_ESRCH`，`area == 0 → s_rseq_area[slot] = 0; return 0;`（注销），对齐检查 `(area & 0x1F) != 0 → -LX_EINVAL`，写 `cpu_id_start`/`cpu_id` 失败 `-LX_EFAULT`，登记 `s_rseq_area[slot] = area; return 0`。
+  - **关键约束（冻结断言）**：QEMU 夹具 `example/qemu_loongarch64/elf/linux_rseq.c` 463 行注册 `&s_rseq`、625–627 行在**已注册**状态下断言 `rseq(&s_rseq, 32, 1) -> -EINVAL`；宿主 `kernelsrc/tests/test_linux_abi_host.c` 10200–10201 行断言 `rseq(u_ptr(T_RSEQ_OFF), 32, 1) -> -EINVAL`。Linux 真语义是「`flags == RSEQ_FLAG_UNREGISTER` 且 `area` 等于已注册指针 → 注销返 0，不等于 → `-EINVAL`」；照真语义实现会打破夹具 625 行的冻结断言（该处 `s_rseq` 正处于已注册态）。本批取**偏差契约**：`flags == 1 && area != 0` 一律 `-EINVAL`（与既有断言一致），`flags == 1 && area == 0` 走既有注销分支（清 `s_rseq_area[slot]` 返 0，幂等，未注册也返 0，与既有 `rseq(NULL, 32, 0)` 契约同形）。这样只放行「带注销旗标 + 空指针」这一种调用，不改任何既有断言；偏差写进已知限制与系统调用 ABI 文档。
+  - 其余 flags 位（2、3 等）与 `len != 32` 仍 `-LX_EINVAL`；`slot < 0 → -LX_ESRCH` 检查次序不变（在 flags/len 之后、area 之前）；`lx_rseq_fixup()`、`arkrtos_linux_abi_rseq_preempt()`、`arkrtos_linux_abi_rseq_cpu_update()` 不动。
+  - 不改 QEMU 夹具与门禁脚本：`tools/linux_abi_gate.py` 的 `[rseq]` check 条数 pin 与 `tools/fork_gate.py` 的 `RSEQ_CHECKS`/`RSEQ_THREAD_CHECKS`（16/20）均保持，新语义由宿主测试断言覆盖。
+- **C. `wait4` 负 pid 按 pgid 匹配（只读复核 HEAD `c1c1f5f`）**：
+  - `lx_wait4()`（27493 行起）只按 `pid > 0` 过滤 `s_child[]`（27619 行 `if((pid > 0) && (pid != s_child[i].pid)) continue;`），三处非父 tracee 调用（27538 `lx_pt_tracee_stop`、27568 `lx_pt_tracee_exit`、27770 `lx_pt_tracee_alive`）都传 `0u, 0u`（不按 pgid 过滤）——`wait4(-pgid, ...)` 实际按 any 处理（只要父身份/tracer 身份对得上）。
+  - 三个 tracee 函数（26291/26333/26392 行）签名已是 `(int32 me, int32 want_pid, uint8 match_pgid, uint32 want_pgid)`，内部已实现 `if((want_pid > 0) && (tid != want_pid)) continue; if((match_pgid != 0u) && ((uint32)lx_proc_eff_pgid(tid) != want_pgid)) continue;`（exit 用 `e->pgid`）；`lx_waitid()` 已在用（28043/28061/28095 行），其 P_PGID 口径：`want_pgid = (id == 0) ? (uint32)lx_proc_eff_pgid(me) : (uint32)id; match_pgid = 1u;`，`s_child[]` 循环（27943 行）过滤 `if((match_pgid != 0u) && ((uint32)lx_proc_eff_pgid(s_child[i].pid) != want_pgid)) continue;`。
+  - `lx_proc_eff_pgid(pid)`（5201 行）：无槽或 `pgid == 0` 时返回 pid；`lx_proc_fork_child` 令子 `pgid = 父 pgid != 0 ? 父 pgid : 父 pid`；`lx_setpgid` 允许父 `setpgid(child, pgid)`（同 session、`lx_pgrp_exists`），`setpgid(child, child)` 令子自成组（存 0 → eff 为自身 pid）。
+  - 修法：`lx_wait4()` 在 `me <= 0` 检查后算 `if(pid < -1){ match_pgid = 1u; want_pgid = (uint32)(0u - (uint32)pid); }`（无符号减法，`INT32_MIN` 安全，不触发有符号溢出）；`s_child[]` 循环加与 `lx_waitid` 同款 pgid 过滤；三处 tracee 调用改传 `(match_pgid, want_pgid)`。`pid == -1` 仍 any（`match_pgid = 0`），`pid > 0` 仍按 pid（`match_pgid = 0`）。
+  - **关键约束（冻结断言）**：`pid == 0` 保持现有 any 语义、**不**改成 Linux 的「同进程组」——T102 §1.1 第 5 条明写 T99 冻结用例 W3（`test_linux_abi_host.c` 80293 区域，tracer 7 pgid=7，tracee 2 是父 5 的子、pgid=5，`wait4(0, WNOHANG)` 期望报出 pid=2）会被破坏。故本批只补负值分支（用户原话「wait4 负 pid」），`pid == 0` 剩余简化继续登记为边界。
+  - 不改 `lx_waitid()`、不改 `lx_pt_tracee_*` 内部实现、不改 `lx_proc_eff_pgid`/`lx_setpgid`/`lx_proc_fork_child`。
+
+### 1.2 诚实边界
+
+1. **改动范围**：`example/qemu_loongarch64/Makefile`（两行依赖）、`kernelsrc/src/arkrtos_linux_abi.c`（`lx_rseq` flags 分支 + 新常量、`lx_wait4` pgid 过滤）、`kernelsrc/tests/test_linux_abi_host.c`（新增 `t115_*` 测试与 `t_t115` 注册，不改既有 check）、本判据文档与回填文档（`docs/README.md`/`docs/README.en.md`、`docs/已知限制.md`/`.en.md`、`docs/欠账盘点.md` blob 法保持 `3 3`、`docs/Linux二进制100%兼容-口径与路线图.md` CRLF、`docs/Linux可执行文件兼容-系统调用ABI.md`/`.en.md` 的 rseq 边界 ④）。不改 QEMU 夹具、不改任何门禁脚本与覆盖率基线、不改 `lx_waitid`/`lx_pt_tracee_*`/`lx_proc_eff_pgid`、不改 `CFG_STAMP` 算法、不改 `tools/coverage_gate.py`/`tools/coverage_baseline.json`（不 `--update`）。
+2. **`RSEQ_FLAG_UNREGISTER` 是偏差契约不是 Linux 真语义**：只接受 `flags == 1 && area == 0`（返 0，幂等注销）；`flags == 1 && area != 0` 仍 `-EINVAL`（Linux 对已注册指针会注销成功）。偏差原因：保持 QEMU 夹具 625 行与宿主 10201 行两条冻结断言；已知限制与系统调用 ABI 文档同步写明该偏差。
+3. **`wait4(pid == 0)` 仍按 any，不是 Linux 的同进程组语义**：保持 T99 W3 冻结用例；`pid < -1` 的 pgid 匹配用 `lx_proc_eff_pgid`（无槽/组号 0 → 自身 pid），与 `waitid` 的 P_PGID 同口径；`pid == -1` 仍 any。
+4. **不碰用户 WIP**：16 个 WIP M 文件与 214 个未跟踪 WIP 原样，`tools/smp_sym_gate.py` 保持 `1 1`，`docs/欠账盘点.md` 走 blob 法保持 `3 3`，主工作区 `git status --porcelain` 保持 230 行。
+5. **不自行跑全量门禁与覆盖率**：不自行跑全量 `ci_gate` / 13 档覆盖率并集（须用户明确确认）；只跑局部验证（受影响宿主档编译运行、Makefile 依赖行为实测、文档编码/换行/索引检查）。
+6. **不含本机路径**：新增/修改文档不写本机绝对路径、工具链路径、探针路径；中文配英文（README en 行同步）；不用 ASCII 示意图；README/欠账盘点/已知限制 LF、`docs/Linux二进制100%兼容-口径与路线图.md` CRLF；逐文件 `git add`，绝不 `git add .`/`-A`，只推 `origin master`；`ci_gate.check_encoding_eol()` 与 `check_doc_index()` 通过。
+7. **不改冻结判据数值**：T112/T113/T114 及其他既有文档的 §2 原文不动；本批只按 §4 回填写读数。
+
+## 2. 判据（正向 + 反假绿，数值冻结）
+
+1. **实现落点（正向）**：
+   - `example/qemu_loongarch64/Makefile`：`$(LXSIG_ELF)` 规则依赖为 `$(LXSIG_SRC) $(CFG_STAMP)`、`$(LXRSEQ_ELF)` 规则依赖为 `$(LXRSEQ_SRC) $(CFG_STAMP)`；两条规则的编译命令行、`LXSIG_EXTRA`/`LXRSEQ_DEFS`/`CFG_STAMP`/`CFG_SIG` 定义、其余夹具规则与变量均不动。
+   - `kernelsrc/src/arkrtos_linux_abi.c` 的 `lx_rseq()`：新增常量 `LX_RSEQ_FLAG_UNREGISTER (1u)`；`len != 32` → `-EINVAL`；`flags` 仅接受 `0` 与 `1`，其余 → `-EINVAL`；`flags == 1 && area != 0` → `-EINVAL`；`flags == 1 && area == 0` 与 `flags == 0 && area == 0` 同一注销分支（清 `s_rseq_area[slot]` 返 0）；`flags == 0 && area != 0` 注册分支（对齐 `-EINVAL` / 写失败 `-EFAULT` / 登记返 0）逐字节保持；`slot < 0 → -ESRCH` 检查次序不变；`lx_rseq_fixup`、`arkrtos_linux_abi_rseq_preempt`、`arkrtos_linux_abi_rseq_cpu_update` 不动。
+   - `kernelsrc/src/arkrtos_linux_abi.c` 的 `lx_wait4()`：`pid < -1` 时 `match_pgid = 1u`、`want_pgid = (uint32)(0u - (uint32)pid)`；`s_child[]` 循环在 pid 过滤后加 `if((match_pgid != 0u) && ((uint32)lx_proc_eff_pgid(s_child[i].pid) != want_pgid)) continue;`；`lx_pt_tracee_stop`、`lx_pt_tracee_exit`、`lx_pt_tracee_alive` 三处调用改传 `(match_pgid, want_pgid)`；`pid == -1`、`pid == 0`、`pid > 0` 行为不变；`lx_waitid()`、`lx_pt_tracee_*`、`lx_proc_eff_pgid` 不动。
+2. **Makefile 依赖实测（正向 + 反假绿对照，数值冻结）**：
+   - 干净副本（冻结提交 `git archive` 源码 + 本批 Makefile 改动）+ 独立 `BUILD`（命令行 `BUILD=` 覆盖到临时目录），交叉工具链由 Makefile 的 `TOOLCHAIN` 指定：先按默认档 `make -f example/qemu_loongarch64/Makefile BUILD=<dir> <dir>/linux_signal.elf` 与 `<dir>/linux_rseq.elf` 各构建一次，记 `sha256`；不删构建目录，仅改 `EXTRA_CFLAGS`（`-DARKRTOS_USE_LSX=0` 与 `-DARKRTOS_USE_LINUX_THREAD=1` 两档各测）重跑同一目标，两次目标 ELF 的 `sha256` 必须变化且编译命令行随之变化（`-mlsx` 消失 / `-DARKRTOS_USE_LINUX_THREAD=1` 出现），两次构建 `rc=0`、0 Warning。
+   - **反假绿对照**：同一干净副本只把 Makefile 换回冻结提交 HEAD 原版（另独立 `BUILD`），同序列重跑：改 `EXTRA_CFLAGS` 后 `make` 判定目标 up to date、`linux_signal.elf`/`linux_rseq.elf` 的 `sha256` 不变（证明修的是真实缺口、不是测试自带假绿）。
+3. **宿主测试（正向 + 反假绿，数值冻结）**：只改 `kernelsrc/tests/test_linux_abi_host.c`，新增 `t115_rseq_unregister(c)`、`t115_wait4_negpid(c)` 与 `t_t115(c)` 并在 main 注册（不改任何既有 check 文案/期望值/夹具）。在受影响的宿主档（`linuxabi` 与 `linuxabifork`，用 `tools/coverage_gate.py` 的用例定义编译运行）上 `0 failed`、`LINUX-ABI HOST OK`、改动文件 0 Warning；新增断言至少覆盖：
+   - rseq（`linuxabi` 档即跑）：`rseq(0, 32, 1) -> 0`（未注册幂等）；`rseq(area, 32, 1) -> -EINVAL`；`rseq(area, 16, 1) -> -EINVAL`；`rseq(area, 32, 2) -> -EINVAL`；`rseq(area, 32, 3) -> -EINVAL`；`rseq(area, 32, 0) -> 0` 注册后 `rseq(0, 32, 1) -> 0` 且 `arkrtos_linux_abi_rseq_preempt(c) == 0u`（注销后中止点不动帧）；`rseq(0, 32, 0) -> 0`。
+   - wait4 负 pid（`ARKRTOS_USE_LINUX_FORK == 1` 守卫，`linuxabifork` 档跑）：父 7 经两次 `clone` 得子 2、3（继承 pgid 7），`setpgid(3, 3) -> 0` 使子 3 自成组，子 2、3 分别以退出码 4、5 置退出：`wait4(-3, WNOHANG) -> 3` 且 status = `5 << 8`；`wait4(-2, WNOHANG) -> -ECHILD`（子 2 pgid=7 ≠ 2）；`wait4(-7, WNOHANG) -> 2` 且 status = `4 << 8`；`wait4(-2147483648, WNOHANG) -> -ECHILD`（`INT32_MIN` 不崩）；`pid == 0` 仍 any（子 5 自成组后 `wait4(0, WNOHANG)` 仍能收到 5）；tracee 路径用 `t100_setup_nonparent(c, 7)` 构造（父 5 的子 2、tracer 7，tracee eff pgid = 5）：入口停后 `wait4(-5, WNOHANG) -> 2`（`(SIGSTOP<<8)|0x7f`）、`wait4(-7, WNOHANG) -> -ECHILD`；已报后 `wait4(-5, WNOHANG) -> 0`（存活 tracee 按 pgid 匹配）、`wait4(-7, WNOHANG) -> -ECHILD`；`t100_exit2(0x2A, 1u, 0u)` 后 `wait4(-5, WNOHANG) -> 2` 且 status = `0x2A << 8`、`wait4(-7, WNOHANG) -> -ECHILD`。
+   - 既有冻结断言不变：`rseq(area, 32, 1) -> -EINVAL`（宿主 10201 行）与 T99 W3 `wait4(0, WNOHANG) -> 2` 等原样通过。
+4. **反假绿**：
+   - 不删/改既有 check、不放宽 `==`、不改夹具与门禁脚本、不改判据文档 §2 数值；
+   - Makefile 依赖判据必须有 HEAD 原版对照（不重建）证明缺口真实存在；
+   - 不改 `tools/smp_sym_gate.py`（用户 WIP）、不改 `tools/coverage_gate.py` / `tools/coverage_baseline.json`、不 `--update`、不跑全量 `ci_gate` 冒充证据；不碰用户 WIP 与未跟踪 WIP；
+   - 临时副本、探针脚本、日志不写进主工作区或提交；提交后核对主工作区 `git status --porcelain` 保持 230。
+5. **文档一致性**：本判据 §4 回填；`docs/已知限制.md`/`.en.md`（rseq 边界 ④ 收窄 + 新增 T115 行）、`docs/Linux可执行文件兼容-系统调用ABI.md`/`.en.md`（rseq 边界 ④）、`docs/欠账盘点.md`（blob 法）、`docs/Linux二进制100%兼容-口径与路线图.md`（CRLF）、`docs/README.md`/`docs/README.en.md` 索引同步；`check_encoding_eol()`、`check_doc_index()` 通过。
+6. **提交流程**：冻结提交只含 T115 判据文档 + 两个 README 索引；实现提交含 Makefile、`arkrtos_linux_abi.c`、`test_linux_abi_host.c` 与 §4 回填（欠账盘点经 blob 法入 index，工作树 WIP 保留）；均逐文件 `git add`，不 `git add .`，不碰用户 WIP，只推 `origin master`；主工作区 `git status --porcelain` 保持 230 行。
+
+## 3. 交付物
+
+- 本判据冻结文档 + `docs/README.md`/`docs/README.en.md` 索引行（先推 gitee 冻结）。
+- 实现：`example/qemu_loongarch64/Makefile` 两条夹具规则补 `$(CFG_STAMP)`；`kernelsrc/src/arkrtos_linux_abi.c` 的 `lx_rseq` 放行 `RSEQ_FLAG_UNREGISTER`（空指针注销）与 `lx_wait4` 负 pid 按 pgid 匹配；`kernelsrc/tests/test_linux_abi_host.c` 新增 `t115_*` 断言。
+- 局部验证读数（临时副本，不提交）：Makefile 依赖改前/改后对照（两档 `sha256` 变化 vs 不变、构建日志）、`linuxabi`/`linuxabifork` 宿主档编译运行结果（0 failed、0 Warning）、文档编码/换行/索引检查结论。
+- 回填：本判据 §4；`docs/已知限制.md`/`.en.md`；`docs/Linux可执行文件兼容-系统调用ABI.md`/`.en.md`；`docs/欠账盘点.md`（blob 法）；`docs/Linux二进制100%兼容-口径与路线图.md`（CRLF）。
+
+## 4. 实现附记（读数后填写，不改 §2 判据数值）
+
+（待实现与局部验证后回填）
