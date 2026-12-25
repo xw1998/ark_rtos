@@ -694,12 +694,24 @@ static int32 elf_read_exact(const char *path, uint8 *buf, uint32 len, uint32 off
 }
 
 #if (ARKRTOS_USE_PAGING == 1)
-/* 往窗口里落字节必须「先装对空间、再落笔」。
+/* 往窗口里落字节必须「先装对空间、再落笔」，而且这两步之间**不许被切走**。
  *
  * 为什么不能像以前那样把窗口地址直接交给 VFS 读：拷贝期间可能被抢占，
  * 调度器切到别的 App 时会把这个 VA 重装成那个任务的帧，回来以后同一个 VA
  * 指的是别人的内存。所以数据先读进内核暂存（完全不碰窗口），装好空间之后
- * 再 memcpy 进去；memcpy 这段没有阻塞调用，中途不会被切走。 */
+ * 再 memcpy 进去。
+ *
+ * 为什么「装好空间再 memcpy」也必须包在临界区里（2026-12-08，smp-sym 根因）：
+ * App 窗口是**每核一份**的本核状态，调度器切到 App 时按目标任务重装它，
+ * 但切回一个内核任务（装载者自己就是内核任务，`la_target_of_current()` 给
+ * 出 space=NONE）时**不重装** —— 窗口就停在上一个 App 的空间上。于是
+ * 「activate(space) 返回 0」到「memcpy」之间只要进过一次节拍抢占，字节
+ * 就落进了别人的帧。实测（探针日志，不入库）：`activate space=1 rc=0` 之后
+ * 插进来一条 `activate space=0`，接下来的 PGT3 读到 `spc=0`，镜像第一块
+ * 4KB 写进空间 0 的帧；`elf_start_task` 之后次核取指读到 0 -> INE(0x0d)
+ * 停机。所以临界区一直持到 memcpy 结束，期间本核不可能换窗口。
+ *
+ * 只关本核中断就够：窗口是本核 TLB 状态，别的核有自己的那一份。 */
 #define ELF_COPY_CHUNK              (4096u)
 
 /* 暂存必须**每核一份**。
@@ -716,6 +728,7 @@ static int32 elf_copy_to_window(uint32 space, const char *path,
 {
     uint32 done = 0u;
     uint32 cpu  = arkrtos_port_cpu_id();
+    uint32 crit_ = 0u;
     uint8 *stage;
 
     if(cpu >= (uint32)ARKRTOS_CPU_NUM)
@@ -740,8 +753,22 @@ static int32 elf_copy_to_window(uint32 space, const char *path,
             return rc;
         }
 
-        (void)arkrtos_paging_space_activate(space);
+        /* 本核中断从这里关到 memcpy 之后：窗口与落笔必须是一个不可分的动作 */
+        crit_ = ARKRTOS_ENTER_CRITICAL();
+
+        {
+            int32 arc_ = arkrtos_paging_space_activate(space);
+            if(arc_ != 0)
+            {
+                /* 装不上就一个字节都不写：写进当前这个窗口就是把镜像送进
+                 * 别人的帧（静默错答案），比报错坏得多。 */
+                ARKRTOS_EXIT_CRITICAL(crit_);
+                return ARKRTOS_ELF_ERR_WINDOW;
+            }
+            (void)arc_;
+        }
         elf_memcpy((uint8 *)(unsigned long)(va + done), stage, n);
+        ARKRTOS_EXIT_CRITICAL(crit_);
         done += n;
     }
 
@@ -755,8 +782,15 @@ static void elf_zero_window(uint32 space, unsigned long va, uint32 len)
         return;
     }
 
-    (void)arkrtos_paging_space_activate(space);
-    elf_memzero((uint8 *)(unsigned long)va, len);
+    /* 同 elf_copy_to_window：装空间与落笔之间不能被切走 */
+    {
+        uint32 crit_ = ARKRTOS_ENTER_CRITICAL();
+        if(arkrtos_paging_space_activate(space) == 0)
+        {
+            elf_memzero((uint8 *)(unsigned long)va, len);
+        }
+        ARKRTOS_EXIT_CRITICAL(crit_);
+    }
 }
 #endif /* ARKRTOS_USE_PAGING */
 
@@ -2050,16 +2084,28 @@ static int32 elf_stack_build(uint32 space, unsigned long win_top,
 {
     unsigned long sp = 0u;
     int32 rc;
+#if (ARKRTOS_USE_PAGING == 1)
+    uint32 crit_;
+#endif
 
 #if (ARKRTOS_USE_PAGING == 1)
-    /* 用户栈与 argv 也在窗口里，铺之前同样把空间装对。elf_build_stack()
-     * 里没有阻塞调用，中途不会被切走。 */
-    (void)arkrtos_paging_space_activate(space);
-#else
-    (void)space;
-#endif
+    /* 用户栈与 argv 也在窗口里，铺之前同样把空间装对；装空间与落笔必须
+     * 是一个不可分的动作（同 elf_copy_to_window 的根因注释）。 */
+    crit_ = ARKRTOS_ENTER_CRITICAL();
+    rc = arkrtos_paging_space_activate(space);
+    if(rc != 0)
+    {
+        ARKRTOS_EXIT_CRITICAL(crit_);
+        return ARKRTOS_ELF_ERR_WINDOW;
+    }
     rc = elf_build_stack(win_top, argv_start, argc, argv, envn, envp,
                          aux, auxn, &sp, p_execfn);
+    ARKRTOS_EXIT_CRITICAL(crit_);
+#else
+    (void)space;
+    rc = elf_build_stack(win_top, argv_start, argc, argv, envn, envp,
+                         aux, auxn, &sp, p_execfn);
+#endif
     if(rc != ARKRTOS_ELF_OK)
     {
         return rc;

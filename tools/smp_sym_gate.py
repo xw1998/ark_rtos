@@ -33,7 +33,7 @@
 ----
     python tools/smp_sym_gate.py
     python tools/smp_sym_gate.py --la64 D:/LoongIDE/la64-tool/bin/loongarch64-newlib-elf-gcc.exe ^
-                                 --qemu D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-loongarch64.exe
+                                 --qemu D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-loongarch64.exe
 
 退出码 0 = 全过；1 = 有断言失败（缺工具链是 FAIL，不是跳过）。
 

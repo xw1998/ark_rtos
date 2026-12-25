@@ -52,7 +52,7 @@ MAKEFILE = os.path.join("example", "qemu_loongarch64", "Makefile")
 
 QEMU = os.environ.get(
     "QEMU_LA64",
-    r"D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-loongarch64.exe",
+    r"D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-loongarch64.exe",
 )
 
 # 窗口内地址的唯一真源（config/arkrtos_partition.h 里的 ARKRTOS_ELF_WINDOW_BASE）。

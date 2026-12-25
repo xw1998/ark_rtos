@@ -75,7 +75,16 @@ static volatile uint32 g_console_tx_drop = 0u;
  * 一行在 40 个字节之间被换出，回来时那行已经断成两截，门禁按行读就判缺。
  * 所以持锁期间同时压住任务切换：只压切换、不关中断——控制台设备靠发送
  * 中断排空管道，关中断会把写入堵死。 */
+/* 对称档每核一份：这个标志与它对应的调度器锁都是「本核上下文」的属性。
+ * 做成全局一份时，两个核先后拿同一把控制台锁会交叉清/置这一位，使
+ * unpin 一侧少掉一次 arkrtos_sched_relax_internal()，调度器锁永久泄漏在 1，
+ * 之后任何核都切不走任务（2026-12-08 定位到的 smp-sym 间歇停机根因）。 */
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+static uint32 g_console_pin_cpu[ARKRTOS_CPU_NUM];
+#define g_console_pin  (g_console_pin_cpu[arkrtos_port_cpu_id()])
+#else
 static uint32 g_console_pin = 0u;
+#endif
 
 
 /* ============================================================

@@ -548,13 +548,28 @@ static void task_elf_demo(void)
      * 这里走的是与上面完全相同的装载路径（写文件 -> exec），区别只是这份
      * 副本的 tag 被翻了一个字节：装载器必须在读 ELF 头之前就把它拒掉。
      * 若这里返回 0，窗口会被这个坏文件占住，下面那句 PASS 也就不会出现。 */
-    rc = arkrtos_vfs_write_file(DEMO_BAD_PATH, ark_example_hello_tampered,
-                                (uint32)ARK_EXAMPLE_HELLO_TAMPERED_LEN);
+    /* 写口与上面几处相同：arkrtos_fs 一个卷同时只有一个写流，别人正在写时
+     * open 会拿到 ARK_E_BUSY(-15)。本任务与 [MOD] 演示任务同时段在写，这里
+     * 必须退让重试 —— 否则「签名门是否真的拦住了坏 tag」会被一次瞬时的
+     * EBUSY 变成 FAIL（2026-12-08 实测过：同一段在 symtk 档偶发不能写）。 */
+    rc = -1;
+    for(tries = 0u; tries < 100u; tries++)
+    {
+        rc = arkrtos_vfs_write_file(DEMO_BAD_PATH, ark_example_hello_tampered,
+                                    (uint32)ARK_EXAMPLE_HELLO_TAMPERED_LEN);
+        if(rc >= 0)
+        {
+            break;
+        }
+        arkrtos_task_wait_internal(100u);
+    }
     if (rc < 0)
     {
         demo_puts("[ELF] tamper check FAIL (cannot write ");
         demo_puts(DEMO_BAD_PATH);
-        demo_puts(")\n");
+        demo_puts(") rc=");
+        demo_putu((uint32)rc);
+        demo_puts("\n");
     }
     else
     {

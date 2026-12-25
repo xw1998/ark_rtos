@@ -2271,10 +2271,13 @@ static void la_pg_drop_window(void)
 *         -3 = 帧池拒绝（该空间还没拿到 2 MB；半张窗口不许留）
 *         -4 = 按需档不支持（次核缺页路径未验证，不能假装能跑）
 *         -5 = 铺完读回对不上（「装上了但映射不对」与「没装」必须分开报）
-* @details 与 arkrtos_port_paging_activate() 的分工：那个是**引导核**
-*          的切换路径，改的是 s_pg_app_space；这个只写 TLB 条目与（ASID 档
-*          下的）CSR.ASID，**不碰 s_pg_app_space** —— 次核有自己的视图，
-*          把引导核的记账改成次核眼下跑的空间是错的。
+* @details 与 arkrtos_port_paging_activate() 的分工：那个是通用切换路径，
+*          先看命中捷径再重铺；这个是无条件重铺（给「另一个核要装一个它自己
+*          从没装过的空间」用）。两个都写**本核**的 TLB 条目、（ASID 档下）
+*          CSR.ASID 与 s_pg_app_space —— 后者是每核一份的（s_pg_cpu_space[]），
+*          改的永远只是调用核的那一份。以前这里刻意不改缓存，留下的是
+*          「硬件装了 A、缓存还写着 B」的不一致窗口（见下方 s_pg_app_space
+*          赋值处注释）。
 *
 *          三条硬口径：
 *          1) 先 drop 再铺：上一个任务可能是别的空间（同一段 VA 上残留的
@@ -2336,6 +2339,14 @@ int32 arkrtos_port_paging_install_space_window(uint32 space)
         {
             return -5;
         }
+
+        /* 本核硬件窗口现在确实是 space：本核缓存必须跟着改。以前这里
+         * 刻意不动 s_pg_app_space（"次核有自己的视图"），结果是**次核的
+         * 缓存永远停在旧空间**而硬件已经装好新的：之后 la_switch_prepare
+         * 拿 `space == s_pg_app_space` 当短路判据时就会跳过重装，把任务
+         * 放进一个入口不存在的窗口。2026-12-08 smp-sym 的 INE(0x0d) 停机
+         * 就是这一对不一致贡献的现场。 */
+        s_pg_app_space = space;
     }
     return 0;
 #endif /* DEMAND */
@@ -4729,19 +4740,37 @@ la_frame_word *la_switch_prepare(la_frame_word *new_frame, la_frame_word *old_fr
     /* ① 装窗口：先对齐空间，再碰目标帧。这一条也对「没发生切换」的调用
      * （commit == 0）生效 —— 那时如果窗口已经与本任务对不上，说明上一轮
      * 恢复留下了一个错窗口，这里顺手修掉，而不是继续错下去。 */
-    if((space != LA_PG_PENDING_NONE) && (space != s_pg_app_space))
+    /* 判据分两档，理由不同：
+     *  - 页级窗口档（DEMAND=0）：判据用「硬件现在是不是这个空间」，而不是
+     *    「缓存说是不是」。空间被 release() 撤掉窗口、或本核窗口被
+     *    install_space_window() 换过之后，缓存和硬件可以不一致；activate()
+     *    的命中捷径本身就是「缓存相符 + 首末两对读回校验」，所以这里每次都
+     *    叫它，由它自证（2026-12-08 INE(0x0d) 的修法）。
+     *  - 按需档（DEMAND=1 且 ASID=0）：真相就是 s_pg_app_space（activate /
+     *    install_space_window / space_release 都同步它），而这一档 activate
+     *    的全部动作就是「丢掉窗口 + 记账」。缓存相符时再叫一次，等于每次
+     *    系统调用返回都把用户任务刚铺好的翻译全丢掉、让它回来第一条指令
+     *    再缺一次页 —— 正确性零收益，只换来一次缺页。
+     *    ASID 档不在此列：那一档 activate 还要切 CSR.ASID 并读回自证，两次
+     *    查表很便宜，宁可每次都做。 */
+    if(space != LA_PG_PENDING_NONE)
     {
-        if(arkrtos_port_paging_activate(space) != 0)
+#if (ARKRTOS_USE_PAGING_DEMAND == 1) && (ARKRTOS_USE_PAGING_ASID != 1)
+        if(space != s_pg_app_space)
+#endif
         {
-            arkrtos_board_puts("[LA64U] prepare: activate space ");
-            arkrtos_board_putu(space);
-            arkrtos_board_puts(" failed (cur=");
-            arkrtos_board_putu((uint32)arkrtos_current_task_id);
-            arkrtos_board_puts(") -> halt\n");
-            arkrtos_port_fatal_report(0xFEE3u);
-            for(;;)
+            if(arkrtos_port_paging_activate(space) != 0)
             {
-                __asm__ volatile("idle 0" ::: "memory");
+                arkrtos_board_puts("[LA64U] prepare: activate space ");
+                arkrtos_board_putu(space);
+                arkrtos_board_puts(" failed (cur=");
+                arkrtos_board_putu((uint32)arkrtos_current_task_id);
+                arkrtos_board_puts(") -> halt\n");
+                arkrtos_port_fatal_report(0xFEE3u);
+                for(;;)
+                {
+                    __asm__ volatile("idle 0" ::: "memory");
+                }
             }
         }
     }

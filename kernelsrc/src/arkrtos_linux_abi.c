@@ -28189,7 +28189,15 @@ static int32 lx_wait4(void *p_ctx)
          * 「置 WAIT + 请求切换」，切换在异常出口结算，函数本身立刻返回。
          * 所以这条系统调用必须能被重放：把 ERA 退回 syscall 指令，任务被
          * 唤醒（子进程退出钩子 / 超时时间片）后从用户态重新发起这次 wait4，
-         * 届时再扫一遍记账。参数寄存器在帧里没有被改写，重放读到同一组值。 */
+         * 届时再扫一遍记账。参数寄存器在帧里没有被改写，重放读到同一组值。
+         *
+         * T120：必须回 LX_RET_RETRY，不能回 0。lx_finish 对普通返回值会把
+         * rc 写进帧里的 a0 —— 那是本次调用的**第一个参数**（pid）。写 0
+         * 之后重放读到的 pid 就成了 0，而 T115/T116 给 pid==0 赋予了「按
+         * 生效进程组匹配」的语义：父的生效组号是它自己的 pid、子的是子的
+         * pid，两者不等 -> 重放后的 wait4 恒回 -ECHILD。symtk 档上表现为
+         * 所有阻塞 wait4 都失败（[fork] 18~22 条 FAIL），非阻塞路径不受
+         * 影响。LX_RET_RETRY 在 lx_finish 里直接返回：不写 a0、不投信号。 */
         if(arkrtos_port_svc_restart(p_ctx) != 0)
         {
             /* 端口不给重放能力：如实回 -EAGAIN，不假装阻塞过。 */
@@ -28202,8 +28210,9 @@ static int32 lx_wait4(void *p_ctx)
         /* 置 WAIT + 武装 LX_WAIT_SLICE_MS 超时 + 请求切换；不在这里等它返回。 */
         (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
         ARKRTOS_EXIT_CRITICAL(crit);
-        /* 这次调用的返回值会被重放的那一次覆盖，写什么都无所谓。 */
-        return 0;
+        /* T120：回 LX_RET_RETRY（不是 0）：lx_finish 见到它就不往 a0 写返回
+         * 值，重放的 wait4 才能读到原样的 pid/status/options 参数。 */
+        return LX_RET_RETRY;
     }
 }
 /* waitid(95)：只认「子进程退出」这一种事件（WEXITED）。
@@ -28614,7 +28623,8 @@ static int32 lx_waitid(void *p_ctx)
         }
         (void)arkrtos_task_block_in_critical((uint32)LX_WAIT_SLICE_MS);
         ARKRTOS_EXIT_CRITICAL(crit);
-        return 0;                       /* 被重放的那一次覆盖 */
+        /* T120：与 lx_wait4 同一条约定，回 LX_RET_RETRY 保住帧里的参数。 */
+        return LX_RET_RETRY;
     }
 }
 /* T74：io_uring WAITID 的同步探测 —— 与 lx_waitid 同一张 s_child[] 记账口径，

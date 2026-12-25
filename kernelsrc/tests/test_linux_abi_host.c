@@ -50413,7 +50413,7 @@ static void t77_sig_return(t_ctx *c)
     g_wake_calls = 0;
     g_wake_last = 0;
     (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF), 0UL, 0UL);
-    ck_ret(c, 0, "T77: tracer wait4 阻塞");
+    ck_pending(c, "T77: tracer wait4 阻塞（T120：LX_RET_RETRY，不写 a0）");
     ck_u((unsigned long)g_block_calls, 1u, "T77: tracer wait4 睡一次");
     arkrtos_current_task_id = 2;
     c->reserve_bytes = 0u;
@@ -50565,7 +50565,7 @@ static void t77_traceme_seize(t_ctx *c)
     g_wake_calls = 0;
     g_wake_last = 0;
     (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF), 0UL, 0UL);
-    ck_ret(c, 0, "T77: tracer wait4 阻塞");
+    ck_pending(c, "T77: tracer wait4 阻塞（T120：LX_RET_RETRY，不写 a0）");
     ck_u((unsigned long)g_block_calls, 1u, "T77: tracer wait4 睡一次");
     arkrtos_current_task_id = 2;
     (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
@@ -50693,7 +50693,7 @@ static void t77_wake(t_ctx *c)
     g_block_calls = 0;
     arkrtos_current_task_id = 2;
     (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF), 0UL, 0UL);
-    ck_ret(c, 0, "T77: 任务 2 在 wait4 里阻塞");
+    ck_pending(c, "T77: 任务 2 在 wait4 里阻塞（T120：LX_RET_RETRY，不写 a0）");
     ck_u((unsigned long)g_block_calls, 1u, "T77: wait4 阻塞睡一次");
     g_wake_calls = 0;
     g_wake_last = 0;
@@ -50756,7 +50756,7 @@ static void t77_exit_reset(t_ctx *c)
     g_block_calls = 0;
     arkrtos_current_task_id = 7;
     (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF), 0UL, 0UL);
-    ck_ret(c, 0, "T77: tracer 在 wait4 阻塞");
+    ck_pending(c, "T77: tracer 在 wait4 阻塞（T120：LX_RET_RETRY，不写 a0）");
     ck_u((unsigned long)g_block_calls, 1u, "T77: tracer wait4 睡一次");
     g_wake_calls = 0;
     g_wake_last = 0;
@@ -80470,7 +80470,7 @@ static void __attribute__((unused)) t98_ptrace_syscall_exit(t_ctx *c)
     g_wake_calls = 0;
     g_wake_last = 0;
     (void)call(c, T_NR_WAIT4, 0UL, u_ptr(T77_STATUS_OFF), 0UL, 0UL);
-    ck_ret(c, 0, "T98 P1: tracer wait4 阻塞");
+    ck_pending(c, "T98 P1: tracer wait4 阻塞（T120：LX_RET_RETRY，不写 a0）");
     ck_u((unsigned long)g_block_calls, 1u, "T98 P1: tracer wait4 睡一次");
     arkrtos_current_task_id = 2;
     g_block_calls = 0;
@@ -80986,7 +80986,7 @@ static void __attribute__((unused)) t99_wait_nonparent(t_ctx *c)
     g_block_calls = 0;
     g_block_ms = 0u;
     (void)call(c, T_NR_WAIT4, 2UL, 0UL, 0UL, 0UL);
-    ck_ret(c, 0, "T99 W6: 存活 tracee 阻塞 wait4 睡一觉（与 T77 同形）");
+    ck_pending(c, "T99 W6: 存活 tracee 阻塞 wait4 睡一觉（与 T77 同形；T120：不写 a0）");
     ck_u((unsigned long)g_block_calls, 1u, "T99 W6: 阻塞 wait4 睡一次");
     ck_u((unsigned long)g_block_ms, 100u, "T99 W6: 阻塞 wait4 时间片 100ms");
     g_restart_rc = -1;
@@ -84813,7 +84813,7 @@ static void t117_waitid(t_ctx *c)
     g_restart_rc = 0;
     (void)call5(c, T_NR_WAITID, 1UL, 2UL, u_ptr(T13_INFO_OFF),
                 (unsigned long)T_WEXITED, 0UL);
-    ck_ret(c, 0, "T117 waitid(P_PID,2) 活子阻塞 -> 0");
+    ck_pending(c, "T117 waitid(P_PID,2) 活子阻塞（T120：LX_RET_RETRY，不写 a0）");
     g_restart_rc = -1;
 #else
     (void)c;

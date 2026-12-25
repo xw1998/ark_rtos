@@ -56,7 +56,7 @@ ROOT = os.path.dirname(HERE)
 BUILD = os.path.join(ROOT, "build", "qemu_loongarch64")
 ELF_NAME = "ark_qemu_la64.elf"
 QEMU_CANDIDATES = [
-    "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-loongarch64.exe",
+    "D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-loongarch64.exe",
 ]
 
 FS_PUT_CHUNK = 256

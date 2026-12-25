@@ -461,8 +461,13 @@ int32  arkrtos_current_task_id = 0;
  * task entry is about to return into nothing). 0 in healthy runs. */
 volatile uint32 arkrtos_kill_ret_cnt = 0u;
 #if (ARKRTOS_USE_SCHED_LOCK == 1)
-/* 调度器锁嵌套计数：>0 表示当前禁止任务切换（arkrtos_sched_lock/unlock 维护） */
+/* 调度器锁嵌套计数：>0 表示**本核**禁止任务切换（arkrtos_sched_lock/unlock
+ * 维护）。对称档每核一份，理由见 arkrtos_task.h 的说明（2026-12-08 根因）。 */
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+volatile uint32 arkrtos_sched_lock_nest_cpu[ARKRTOS_CPU_NUM] = { 0 };
+#else
 volatile uint32 arkrtos_sched_lock_nest = 0;
+#endif
 #endif
 
 #if (ARKRTOS_USE_CPU_LOAD == 1)
@@ -5088,15 +5093,45 @@ void arkrtos_task_kill_internal(void)
 
         ARKRTOS_SWITCH_TASK();
         ARKRTOS_WFE();
-        /* DIAG: reaching this line means the switch did not take and
-         * the caller is about to return from the task entry (ra=0).
-         * Kept as evidence only -- behaviour is unchanged. */
+        /* 回到这里就说明切换没发生，而本条任务已经是 INVALID：它再也
+         * 不会被唤醒，这个核上也就再没有人能把它换下去。旧实现只记一条
+         * 诊断就返回，调用方（模块入口 / 入口返回口）于是永远空转，整核
+         * 静默停摆 —— 门禁上表现为 smp-sym 间歇停机。
+         *
+         * 2026-12-08 现场：`arkrtos_sched_lock_nest == 1`。
+         * 已死的任务不可能是任何临界区的合法持有者（它的 TCB 已经 INVALID，
+         * 那份锁没有可归还的语义），所以先记证据，再把本核的调度器锁计数
+         * 清零重试一次。仍切不走就退化成 WFE + 每拍重试：只要有一个任务
+         * （哪怕只是空闲任务）就绪，本核就能重新跑起来，而不是死在 `b .`。 */
         if((killed_id > 0) && (arkrtos_current_task_id == killed_id) &&
            (arkrtos_port_in_isr() == 0u))
         {
             arkrtos_kill_ret_cnt++;
-            ARKRTOS_LOGI("TASK", "kill: switch did not take (id=%d) -> entry returns",
+            #if (ARKRTOS_USE_SCHED_LOCK == 1)
+            ARKRTOS_LOGI("TASK",
+                         "kill: switch did not take (id=%d lock=%d) -> clear lock and retry",
+                         (int)killed_id, (int)arkrtos_sched_lock_nest);
+            arkrtos_sched_lock_nest = 0u;
+            #else
+            ARKRTOS_LOGI("TASK",
+                         "kill: switch did not take (id=%d) -> retry",
                          (int)killed_id);
+            #endif
+            #if !defined(ARKRTOS_TASK_HOST_TEST)
+            ARKRTOS_SWITCH_TASK();
+            ARKRTOS_WFE();
+            for(;;)
+            {
+                ARKRTOS_WFE();
+                ARKRTOS_SWITCH_TASK();
+            }
+            #else
+            /* 宿主用例里 SWITCH / WFE 都是桩，永远等不到切换：重试环会把
+             * task-host 用例挂死（2026-12-09 实测整条门禁无限空转，占用一个
+             * 核空转十几分钟看不出任何读数）。而且用例按「一次 switch、一次
+             * wfe」计数，重试会把它算成 2。宿主档因此保持旧行为：记完证据就
+             * 返回；板级档（真正的 WFE 语义）一字不变。 */
+            #endif
         }
     }
 }

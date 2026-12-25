@@ -192,8 +192,20 @@ extern int32 arkrtos_current_task_id_cpu[ARKRTOS_CPU_NUM];
 extern int32  arkrtos_current_task_id;
 #endif
 #if (ARKRTOS_USE_SCHED_LOCK == 1)
-/* 调度器锁：>0 表示当前禁止任务切换（用户任务经 SVC 调用 arkrtos_sched_lock） */
+/* 调度器锁：>0 表示**本核**禁止任务切换（用户任务经 SVC 调用 arkrtos_sched_lock）。
+ *
+ * 为什么对称档必须每核一份（2026-12-08 实测根因）：这把锁的语义是「别把我
+ * 换出去」——它保护的是**调用者所在核**的调度决策，不是全系统互斥。做成全局
+ * 一份时，次核在 VFS/控制台临界区里把计数抬到 1，引导核的自杀死任务就永远
+ * 切不走，卡在 `b .` 上空转（门禁表现为约 1/30 的 smp-sym 间歇停机，现场是
+ * sched_lock_nest==1、两核都不再换人）。跨核互斥由控制台锁/文件锁自己保证，
+ * 与这一位无关。默认档仍是原来那个全局变量，符号与布局逐字节不变。 */
+#if (ARKRTOS_USE_SMP_SYMMETRIC == 1)
+extern volatile uint32 arkrtos_sched_lock_nest_cpu[ARKRTOS_CPU_NUM];
+#define arkrtos_sched_lock_nest  (arkrtos_sched_lock_nest_cpu[arkrtos_port_cpu_id()])
+#else
 extern volatile uint32 arkrtos_sched_lock_nest;
+#endif
 
 void   arkrtos_sched_lock_internal(void);
 uint32 arkrtos_sched_unlock_internal(void);

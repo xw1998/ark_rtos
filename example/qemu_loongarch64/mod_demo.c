@@ -246,14 +246,27 @@ static void task_mod_demo(void)
 #if (ARKRTOS_USE_EXEC_SIGN == 1)
     /* 反假绿：模块这条路径同样必须被驱动过。tag 翻一个字节后 ld 必须拒，
      * 而且拒在解析节表之前（否则一个坏 tag 的 .o 会先占槽再报别的错）。 */
-    rc = arkrtos_vfs_write_file(MOD_DEMO_BAD_PATH,
-                                ark_example_modhello_tampered,
-                                (uint32)ARK_EXAMPLE_MODHELLO_TAMPERED_LEN);
+    /* 同一卷只有一个写流（见 arkrtos_vfs.h），[ELF] 演示任务同时在写，
+     * 这里拿到 ARK_E_BUSY(-15) 就退让重试，不把瞬时忙当成检查失败。 */
+    rc = -1;
+    for(tries = 0u; tries < 100u; tries++)
+    {
+        rc = arkrtos_vfs_write_file(MOD_DEMO_BAD_PATH,
+                                    ark_example_modhello_tampered,
+                                    (uint32)ARK_EXAMPLE_MODHELLO_TAMPERED_LEN);
+        if(rc >= 0)
+        {
+            break;
+        }
+        arkrtos_task_wait_internal(100u);
+    }
     if (rc < 0)
     {
         mod_demo_puts("[MOD] tamper check FAIL (cannot write ");
         mod_demo_puts(MOD_DEMO_BAD_PATH);
-        mod_demo_puts(")\n");
+        mod_demo_puts(") rc=");
+        mod_demo_putu((uint32)rc);
+        mod_demo_puts("\n");
     }
     else
     {

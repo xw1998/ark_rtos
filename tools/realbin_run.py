@@ -54,7 +54,7 @@ BUILD = os.path.join(ROOT, "build", "qemu_loongarch64")
 DEFAULT_ELF = "ark_qemu_la64.elf"
 
 QEMU_FALLBACKS = [
-    "D:/env/tools/qemu/qemu9/mingw64/bin/qemu-system-loongarch64.exe",
+    "D:/AItools/msys2/msys64/ucrt64/bin/qemu-system-loongarch64.exe",
     r"D:\env\tools\qemu\qemu9\mingw64\bin\qemu-system-loongarch64.exe",
 ]
 

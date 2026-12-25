@@ -1890,6 +1890,7 @@ void linux_main(unsigned long sp)
         long    c1;
         long    b0;
         long    b1;
+        long    tclone;
         char    rbuf6[8];
         int     i;
 
@@ -1933,6 +1934,11 @@ void linux_main(unsigned long sp)
 
         check("clone for blocking reader > 0", (child6 > 0) ? 1 : 0, 1);
 
+        /* 诊断读数：父从 clone 返回到真正发起 read 花了多少 ms。父若在这
+         * 中间被挤开超过子进程那 60 ms，read 自然就「没等过」——那条判据
+         * 看的是「阻塞语义在不在」，这个读数看的是「父到底什么时候才去读」。 */
+        tclone = mono_ms();
+
         /* 父把自己那份写端关掉：此刻唯一的写者是子进程。父的这次读必须
          * 挂起，直到子进程 60 ms 后写出那 3 字节。 */
         (void)lx1(LX_CLOSE, (lx_long)dfds[1]);
@@ -1955,6 +1961,8 @@ void linux_main(unsigned long sp)
         }
         out_line3("[fork] blocking pipe read waited ",
                   ((b0 < 0) || (b1 < 0)) ? -1 : (b1 - b0), " ms\n");
+        out_line3("[fork] parent reached the read after ",
+                  ((tclone < 0) || (b0 < 0)) ? -1 : (b0 - tclone), " ms\n");
         check("blocking pipe read returned 3", rc6, 3);
         check("blocking pipe read content",
               ((rbuf6[0] == 'a') && (rbuf6[1] == 'b') && (rbuf6[2] == 'c')) ? 1 : 0, 1);
@@ -4091,7 +4099,6 @@ void linux_main(unsigned long sp)
         sa.b[4] = 127u;
         sa.b[7] = 1u;
 
-        tm0 = mono_ms();
         /* 等协议栈：socket() 早于 tcpip 线程时如实回 -ENOSYS，重试。 */
         srv = -1;
         for (tries = 0; tries < 300; tries++)
@@ -4106,6 +4113,8 @@ void linux_main(unsigned long sp)
             (void)lx6(LX_PSELECT6, 0, 0, 0, 0,
                       (lx_long)(unsigned long)ts, 0);
         }
+        /* 计时窗口从协议栈就绪之后开始：它只应量往返，不量等 tcpip 起来的重试。 */
+        tm0 = mono_ms();
         check("socket stream fd >= 3", (srv >= 3) ? 1 : 0, 1);
 
         check("socket bad domain == -EAFNOSUPPORT",
@@ -4319,6 +4328,10 @@ void linux_main(unsigned long sp)
          * g_net_req_wake）。这条判据就是那个机制的回归门 —— 唤醒丢了的话，
          * 这一段十几次往返会回到 ~2 s。 */
         tm2 = mono_ms();
+        /* 把实测值打出来：只打 0/1 的话，判红时看不出是「唤醒丢了（~2 s）」
+         * 还是「被别的任务挤了一会儿（~0.8 s）」，两种情况的处置完全不同。 */
+        out_line3("[fork] socket section took ",
+                  ((tm0 < 0) || (tm2 < 0)) ? -1 : (tm2 - tm0), " ms\n");
         check("socket round trips do not cost a wait slice (< 800 ms)",
               ((tm0 >= 0) && (tm2 >= 0) && ((tm2 - tm0) < 800)) ? 1 : 0, 1);
     }
