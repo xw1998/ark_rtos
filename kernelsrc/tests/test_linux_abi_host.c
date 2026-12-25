@@ -115,6 +115,402 @@ int main(void)
 #error "需要板级配置给出的 ELF 窗口"
 #endif
 
+
+/* ---- T118：测试侧 canon(asm-generic) -> ARM EABI 硬件号 翻译表 ----
+ * 独立于被测实现的 s_arm_nr[] 另写一份（同「号表另写一份」的理由）。
+ * 通用用例按 asm-generic 号调用，ARM 档经此翻译成 ARM 的真实号；
+ * 未知号统一回 0x0F00FF（既不在 ARM 私有号 0x0F0000 段也不在表里），
+ * 让「未知号 -ENOSYS 并计进 OTHER」的断言仍然成立。 */
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+static const uint32 s_t_arm_map[][2] =
+{
+    { 0u, 243u },
+    { 1u, 244u },
+    { 2u, 246u },
+    { 3u, 247u },
+    { 4u, 245u },
+    { 5u, 226u },
+    { 6u, 227u },
+    { 7u, 228u },
+    { 8u, 229u },
+    { 9u, 230u },
+    { 10u, 231u },
+    { 11u, 232u },
+    { 12u, 233u },
+    { 13u, 234u },
+    { 14u, 235u },
+    { 15u, 236u },
+    { 16u, 237u },
+    { 17u, 183u },
+    { 18u, 249u },
+    { 19u, 356u },
+    { 20u, 357u },
+    { 21u, 251u },
+    { 22u, 346u },
+    { 23u, 41u },
+    { 24u, 358u },
+    { 25u, 55u },
+    { 26u, 360u },
+    { 27u, 317u },
+    { 28u, 318u },
+    { 29u, 54u },
+    { 30u, 314u },
+    { 31u, 315u },
+    { 32u, 143u },
+    { 33u, 324u },
+    { 34u, 323u },
+    { 35u, 328u },
+    { 36u, 331u },
+    { 37u, 330u },
+    { 38u, 329u },
+    { 39u, 52u },
+    { 40u, 21u },
+    { 41u, 218u },
+    { 42u, 169u },
+    { 43u, 266u },
+    { 44u, 267u },
+    { 45u, 92u },
+    { 46u, 93u },
+    { 47u, 352u },
+    { 48u, 334u },
+    { 49u, 12u },
+    { 50u, 133u },
+    { 51u, 61u },
+    { 52u, 94u },
+    { 53u, 333u },
+    { 54u, 325u },
+    { 55u, 207u },
+    { 56u, 322u },
+    { 57u, 6u },
+    { 58u, 111u },
+    { 59u, 359u },
+    { 60u, 131u },
+    { 61u, 217u },
+    { 62u, 19u },
+    { 63u, 3u },
+    { 64u, 4u },
+    { 65u, 145u },
+    { 66u, 146u },
+    { 67u, 180u },
+    { 68u, 181u },
+    { 69u, 361u },
+    { 70u, 362u },
+    { 71u, 239u },
+    { 72u, 335u },
+    { 73u, 336u },
+    { 74u, 355u },
+    { 75u, 343u },
+    { 76u, 340u },
+    { 77u, 342u },
+    { 78u, 332u },
+    { 79u, 327u },
+    { 80u, 197u },
+    { 81u, 36u },
+    { 82u, 118u },
+    { 83u, 148u },
+    { 84u, 341u },
+    { 85u, 350u },
+    { 86u, 353u },
+    { 87u, 354u },
+    { 88u, 348u },
+    { 89u, 51u },
+    { 90u, 184u },
+    { 91u, 185u },
+    { 92u, 136u },
+    { 93u, 1u },
+    { 94u, 248u },
+    { 95u, 280u },
+    { 96u, 256u },
+    { 97u, 337u },
+    { 98u, 240u },
+    { 99u, 338u },
+    { 100u, 339u },
+    { 101u, 162u },
+    { 102u, 105u },
+    { 103u, 104u },
+    { 104u, 347u },
+    { 105u, 128u },
+    { 106u, 129u },
+    { 107u, 257u },
+    { 108u, 259u },
+    { 109u, 260u },
+    { 110u, 258u },
+    { 111u, 261u },
+    { 112u, 262u },
+    { 113u, 263u },
+    { 114u, 264u },
+    { 115u, 265u },
+    { 116u, 103u },
+    { 117u, 26u },
+    { 118u, 154u },
+    { 119u, 156u },
+    { 120u, 157u },
+    { 121u, 155u },
+    { 122u, 241u },
+    { 123u, 242u },
+    { 124u, 158u },
+    { 125u, 159u },
+    { 126u, 160u },
+    { 127u, 161u },
+    { 128u, 0u },
+    { 129u, 37u },
+    { 130u, 238u },
+    { 131u, 268u },
+    { 132u, 186u },
+    { 133u, 72u },
+    { 134u, 174u },
+    { 135u, 175u },
+    { 136u, 176u },
+    { 137u, 177u },
+    { 138u, 178u },
+    { 139u, 173u },
+    { 140u, 97u },
+    { 141u, 96u },
+    { 142u, 88u },
+    { 143u, 204u },
+    { 144u, 214u },
+    { 145u, 203u },
+    { 146u, 213u },
+    { 147u, 208u },
+    { 148u, 209u },
+    { 149u, 210u },
+    { 150u, 211u },
+    { 151u, 215u },
+    { 152u, 216u },
+    { 153u, 43u },
+    { 154u, 57u },
+    { 155u, 132u },
+    { 156u, 147u },
+    { 157u, 66u },
+    { 158u, 205u },
+    { 159u, 206u },
+    { 160u, 122u },
+    { 161u, 74u },
+    { 162u, 121u },
+    { 163u, 191u },
+    { 164u, 75u },
+    { 165u, 77u },
+    { 166u, 60u },
+    { 167u, 172u },
+    { 168u, 345u },
+    { 169u, 78u },
+    { 170u, 79u },
+    { 171u, 124u },
+    { 172u, 20u },
+    { 173u, 64u },
+    { 174u, 24u },
+    { 175u, 49u },
+    { 176u, 47u },
+    { 177u, 50u },
+    { 178u, 224u },
+    { 179u, 116u },
+    { 180u, 274u },
+    { 181u, 275u },
+    { 182u, 276u },
+    { 183u, 277u },
+    { 184u, 278u },
+    { 185u, 279u },
+    { 186u, 303u },
+    { 187u, 304u },
+    { 188u, 302u },
+    { 189u, 301u },
+    { 190u, 299u },
+    { 191u, 300u },
+    { 192u, 312u },
+    { 193u, 298u },
+    { 194u, 307u },
+    { 195u, 308u },
+    { 196u, 305u },
+    { 197u, 306u },
+    { 198u, 281u },
+    { 199u, 288u },
+    { 200u, 282u },
+    { 201u, 284u },
+    { 202u, 285u },
+    { 203u, 283u },
+    { 204u, 286u },
+    { 205u, 287u },
+    { 206u, 290u },
+    { 207u, 292u },
+    { 208u, 294u },
+    { 209u, 295u },
+    { 210u, 293u },
+    { 211u, 296u },
+    { 212u, 297u },
+    { 213u, 225u },
+    { 214u, 45u },
+    { 215u, 91u },
+    { 216u, 163u },
+    { 217u, 309u },
+    { 218u, 310u },
+    { 219u, 311u },
+    { 220u, 120u },
+    { 221u, 11u },
+    { 222u, 192u },
+    { 223u, 270u },
+    { 224u, 87u },
+    { 225u, 115u },
+    { 226u, 125u },
+    { 227u, 144u },
+    { 228u, 150u },
+    { 229u, 151u },
+    { 230u, 152u },
+    { 231u, 153u },
+    { 232u, 219u },
+    { 233u, 220u },
+    { 234u, 253u },
+    { 235u, 319u },
+    { 236u, 320u },
+    { 237u, 321u },
+    { 238u, 400u },
+    { 239u, 344u },
+    { 240u, 363u },
+    { 241u, 364u },
+    { 242u, 366u },
+    { 243u, 365u },
+    { 260u, 114u },
+    { 261u, 369u },
+    { 262u, 367u },
+    { 263u, 368u },
+    { 264u, 370u },
+    { 265u, 371u },
+    { 266u, 372u },
+    { 267u, 373u },
+    { 268u, 375u },
+    { 269u, 374u },
+    { 270u, 376u },
+    { 271u, 377u },
+    { 272u, 378u },
+    { 273u, 379u },
+    { 274u, 380u },
+    { 275u, 381u },
+    { 276u, 382u },
+    { 277u, 383u },
+    { 278u, 384u },
+    { 279u, 385u },
+    { 280u, 386u },
+    { 281u, 387u },
+    { 282u, 388u },
+    { 283u, 389u },
+    { 284u, 390u },
+    { 285u, 391u },
+    { 286u, 392u },
+    { 287u, 393u },
+    { 288u, 394u },
+    { 289u, 395u },
+    { 290u, 396u },
+    { 291u, 397u },
+    { 292u, 399u },
+    { 293u, 398u },
+    { 294u, 401u },
+    { 403u, 403u },
+    { 404u, 404u },
+    { 405u, 405u },
+    { 406u, 406u },
+    { 407u, 407u },
+    { 408u, 408u },
+    { 409u, 409u },
+    { 410u, 410u },
+    { 411u, 411u },
+    { 412u, 412u },
+    { 413u, 413u },
+    { 414u, 414u },
+    { 416u, 416u },
+    { 417u, 417u },
+    { 418u, 418u },
+    { 419u, 419u },
+    { 420u, 420u },
+    { 421u, 421u },
+    { 422u, 422u },
+    { 423u, 423u },
+    { 424u, 424u },
+    { 425u, 425u },
+    { 426u, 426u },
+    { 427u, 427u },
+    { 428u, 428u },
+    { 429u, 429u },
+    { 430u, 430u },
+    { 431u, 431u },
+    { 432u, 432u },
+    { 433u, 433u },
+    { 434u, 434u },
+    { 435u, 435u },
+    { 436u, 436u },
+    { 437u, 437u },
+    { 438u, 438u },
+    { 439u, 439u },
+    { 440u, 440u },
+    { 441u, 441u },
+    { 442u, 442u },
+    { 443u, 443u },
+    { 444u, 444u },
+    { 445u, 445u },
+    { 446u, 446u },
+    { 447u, 447u },
+    { 448u, 448u },
+    { 449u, 449u },
+    { 450u, 450u },
+    { 452u, 452u },
+    { 4001u, 192u },
+    { 4004u, 63u },
+    { 4005u, 140u },
+    { 4010u, 106u },
+    { 4011u, 107u },
+    { 4012u, 108u },
+    { 4013u, 195u },
+    { 4014u, 196u },
+    { 4015u, 197u },
+    { 4016u, 10u },
+    { 4017u, 39u },
+    { 4018u, 40u },
+    { 4019u, 33u },
+    { 4020u, 38u },
+    { 4021u, 162u },
+    { 4022u, 265u },
+    { 4023u, 407u },
+    { 4024u, 348u },
+    { 4025u, 412u },
+    { 4026u, 15u },
+    { 4027u, 182u },
+    { 4028u, 212u },
+    { 4029u, 95u }
+};
+#endif
+
+static uint32 t_nr(uint32 nr)
+{
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+    uint32 i;
+    for(i = 0u; i < (uint32)(sizeof(s_t_arm_map) / sizeof(s_t_arm_map[0])); i++)
+    {
+        if(s_t_arm_map[i][0] == nr)
+        {
+            return s_t_arm_map[i][1];
+        }
+    }
+    return 0x0F00FFu;
+#else
+    return nr;
+#endif
+}
+
+/* ARM mmap2 的偏移参数是**页号**，通用用例按 asm-generic 的口径写字节偏移。
+ * 页对齐的折成页号，不页对齐的原样透传（对应「偏移非法」的用例）。 */
+static unsigned long t_mmap_off(uint32 nr, unsigned long off)
+{
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+    if(nr == 222u && off != 0UL && (off & 4095UL) == 0UL)   /* 222 = T_NR_MMAP */
+    {
+        return off >> 12;
+    }
+    return off;
+#else
+    (void)nr;
+    (void)off;
+    return off;
+#endif
+}
+
 /* 号表与 errno 另写一份（用例不该因为被测实现改了常量就跟着改）。 */
 #define T_NR_DUP            (23u)
 #define T_NR_DUP3           (24u)
@@ -587,6 +983,20 @@ int main(void)
 #define T_PATH_OFF          (0x00100u)
 #define T_ACT_OFF           (0x00200u)
 #define T_OLD_OFF           (0x00240u)
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+/* ARM EABI：{ handler, sa_mask(8), sa_flags, sa_restorer } = 20 字节 */
+#define T_ACT_BYTES         (20u)
+#define T_ACTW_H            (0u)
+#define T_ACTW_M            (1u)
+#define T_ACTW_F            (3u)
+#define T_ACTW_R            (4u)
+#else
+#define T_ACT_BYTES         (16u)
+#define T_ACTW_H            (0u)
+#define T_ACTW_F            (1u)
+#define T_ACTW_R            (2u)
+#define T_ACTW_M            (3u)
+#endif
 #define T_SET_OFF           (0x00280u)
 #define T_OLDMSK_OFF        (0x002C0u)
 #define T_ARGV_OFF          (0x00400u)
@@ -674,7 +1084,7 @@ static unsigned long u_ptr(uint32 off)
 
 /* ARM 档只用 u_put32 / u_put_str 铺字节（号表探针不搬整块结构），
  * 所以这一条在 ARM 档编进来就是未使用函数。 */
-#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if 1
 static void u_put(uint32 off, const void *src, uint32 len)
 {
     memcpy(&g_user[off], src, (size_t)len);
@@ -741,12 +1151,77 @@ static void __attribute__((unused)) sig_stk_put(uint32 off, unsigned long sp, ui
 #endif
 }
 
+
+/* rlimit 原生布局：ARM(32 位) 两格各 4 字节，其余两格各 8 字节。 */
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+static unsigned long long t_rl_cur(uint32 off) { return (unsigned long long)u_get32(off); }
+static unsigned long long t_rl_max(uint32 off) { return (unsigned long long)u_get32(off + 4u); }
+static void t_rl_put(uint32 off, unsigned long long cur, unsigned long long mx)
+{
+    u_put32(off + 0u, (cur > 0xFFFFFFFFull) ? 0xFFFFFFFFu : (uint32)cur);
+    u_put32(off + 4u, (mx  > 0xFFFFFFFFull) ? 0xFFFFFFFFu : (uint32)mx);
+}
+/* sysinfo：asm-generic 是 112 字节 64 位布局；ARM EABI 是 64 字节 32 位布局。 */
+static unsigned long long t_sy_ld(uint32 off) { return (unsigned long long)u_get32(off); }
+#define T_SY_BYTES    (64u)
+#define T_SY_UP       (0u)
+#define T_SY_LOADS    (4u)
+#define T_SY_W        (4u)
+#define T_SY_TOTAL    (16u)
+#define T_SY_FREE     (20u)
+#define T_SY_PROCS    (40u)
+#define T_SY_HIGH     (44u)
+#define T_SY_FREEHIGH (48u)
+#define T_SY_UNIT     (52u)
+#else
+static unsigned long long t_rl_cur(uint32 off) { return u_get64(off); }
+static unsigned long long t_rl_max(uint32 off) { return u_get64(off + 8u); }
+static void t_rl_put(uint32 off, unsigned long long cur, unsigned long long mx)
+{
+    u_put64(off + 0u, cur);
+    u_put64(off + 8u, mx);
+}
+static unsigned long long t_sy_ld(uint32 off) { return u_get64(off); }
+#define T_SY_BYTES    (112u)
+#define T_SY_UP       (0u)
+#define T_SY_LOADS    (8u)
+#define T_SY_W        (8u)
+#define T_SY_TOTAL    (32u)
+#define T_SY_FREE     (40u)
+#define T_SY_PROCS    (80u)
+#define T_SY_HIGH     (96u)
+#define T_SY_FREEHIGH (100u)
+#define T_SY_UNIT     (104u)
+#endif
+
 /* 单字节读数：断言「第 N 个字节的值」时必须用这个，不能拿 u_get32 去读
  * （那读的是 4 字节小端拼接值，0x7C 会被读成 0x7F7E7D7C）。 */
 static uint32 u_get8(uint32 off)
 {
     return (uint32)g_user[off];
 }
+
+
+/* T118：布局感知的 stat 字段读数：通用用例在 ARM 档走 ARM64 布局
+ * （T_NR_NEWFSTATAT->327 fstatat64 / T_NR_FSTAT->197 fstat64，96 字节），
+ * 其余档走 asm-generic LP64（128 字节）。 */
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+static unsigned long long t_st_size(uint32 off) { return u_get64(off + 44u); }
+static unsigned long long t_st_blksize(uint32 off) { return (unsigned long long)u_get32(off + 52u); }
+static unsigned long long t_st_blocks(uint32 off) { return u_get64(off + 56u); }
+static unsigned long long t_st_atime(uint32 off) { return (unsigned long long)u_get32(off + 64u); }
+static unsigned long long t_st_mtime(uint32 off) { return (unsigned long long)u_get32(off + 72u); }
+static unsigned long long t_st_tail(uint32 off) { return (unsigned long long)u_get8(off + 95u); }
+static unsigned long long t_st_unused(uint32 off) { return u_get64(off + 88u); }
+#else
+static unsigned long long t_st_size(uint32 off) { return u_get64(off + 48u); }
+static unsigned long long t_st_blksize(uint32 off) { return (unsigned long long)u_get32(off + 56u); }
+static unsigned long long t_st_blocks(uint32 off) { return u_get64(off + 64u); }
+static unsigned long long t_st_atime(uint32 off) { return u_get64(off + 72u); }
+static unsigned long long t_st_mtime(uint32 off) { return u_get64(off + 88u); }
+static unsigned long long t_st_tail(uint32 off) { return (unsigned long long)u_get8(off + 127u); }
+static unsigned long long t_st_unused(uint32 off) { return u_get64(off + 120u); }
+#endif
 
 static void u_put_str(uint32 off, const char *s)
 {
@@ -2314,7 +2789,7 @@ static void ctx_init(t_ctx *c)
 static int call(t_ctx *c, uint32 nr, unsigned long a0, unsigned long a1,
                 unsigned long a2, unsigned long a3)
 {
-    c->nr = nr;
+    c->nr = t_nr(nr);
     c->is_linux = 1;
     c->arg[0] = a0;
     c->arg[1] = a1;
@@ -2332,20 +2807,19 @@ static int call(t_ctx *c, uint32 nr, unsigned long a0, unsigned long a1,
  * 而这里写错的后果是「参数错位但照样返回一个数」。
  * 只有文件映射档用得到（mmap 带 fd），其它档编进来就是一条未使用函数告警。 */
 #if ((ARKRTOS_USE_PAGING_FILEMAP == 1) || (ARKRTOS_USE_LINUX_FUTEX == 1) || \
-     (ARKRTOS_USE_LINUX_SELECT == 1) || (ARKRTOS_USE_LINUX_SOCKET == 1)) && \
-    (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+     (ARKRTOS_USE_LINUX_SELECT == 1) || (ARKRTOS_USE_LINUX_SOCKET == 1))
 static int call6(t_ctx *c, uint32 nr, unsigned long a0, unsigned long a1,
                  unsigned long a2, unsigned long a3, unsigned long a4,
                  unsigned long a5)
 {
-    c->nr = nr;
+    c->nr = t_nr(nr);
     c->is_linux = 1;
     c->arg[0] = a0;
     c->arg[1] = a1;
     c->arg[2] = a2;
     c->arg[3] = a3;
     c->arg[4] = a4;
-    c->arg[5] = a5;
+    c->arg[5] = t_mmap_off(nr, a5);
     c->ret = 0xDEADBEEFUL;
     c->ret_written = 0;
     return (int)arkrtos_linux_abi_try(c);
@@ -2358,7 +2832,7 @@ static int call6(t_ctx *c, uint32 nr, unsigned long a0, unsigned long a1,
 static int call5(t_ctx *c, uint32 nr, unsigned long a0, unsigned long a1,
                  unsigned long a2, unsigned long a3, unsigned long a4)
 {
-    c->nr = nr;
+    c->nr = t_nr(nr);
     c->is_linux = 1;
     c->arg[0] = a0;
     c->arg[1] = a1;
@@ -2461,7 +2935,7 @@ uint32 arkrtos_log_ring_dump(void (*put)(const char *data, uint32 len, void *arg
     return g_ring_len;
 }
 
-#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if 1
 
 /* 往用户内存里放一个 rt_sigaction 结构并按需安装。返回该次调用的返回码。
  * flags 走单独入口：SA_SIGINFO 会改变 handler 的调用约定（三参），
@@ -2470,10 +2944,18 @@ static int32 sig_install_flags(t_ctx *c, uint32 sig, unsigned long handler,
                                unsigned long restorer, unsigned long mask,
                                unsigned long flags)
 {
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+    u_put32(T_ACT_OFF + 0u, (uint32)handler);
+    u_put32(T_ACT_OFF + 4u, (uint32)mask);
+    u_put32(T_ACT_OFF + 8u, 0u);            /* sa_mask 高 4 字节 */
+    u_put32(T_ACT_OFF + 12u, (uint32)flags);
+    u_put32(T_ACT_OFF + 16u, (uint32)restorer);
+#else
     u_put32(T_ACT_OFF + 0u, (uint32)handler);
     u_put32(T_ACT_OFF + 4u, (uint32)flags);
     u_put32(T_ACT_OFF + 8u, (uint32)restorer);
     u_put32(T_ACT_OFF + 12u, (uint32)mask);
+#endif
     (void)call(c, T_NR_RT_SIGACTION, (unsigned long)sig, u_ptr(T_ACT_OFF),
                0UL, (unsigned long)T_SIGSET_BYTES);
     return (int32)c->ret;
@@ -2511,7 +2993,61 @@ static void arm_sig_put_act(unsigned long handler, unsigned long mask,
 /* 非 ARM 档才编这些用例：它们喂的是 asm-generic 号。ARM 档由下面的分组 20
  * 整组替换（t_arm_nr），把这一大片全编进来只会得到「定义了没人调」的
  * -Wunused-function —— 而这些用例在 ARM 档本来就不该运行。 */
-#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if 1
+
+/* T118：入口统计判据的档位差异：
+ *  - 未映射/未知号在 ARM 档计进 OTHER(3)（号归一化阶段就短路），
+ *    在 asm-generic 档计进 ENOSYS(1)（落到 switch default）；
+ *  - 直方图记的是硬件号，getpid 要拿翻译后的号比；
+ *  - 失败环里的未知号在 ARM 记归一化号 0xFFFFFFFF，其余记原号 300。 */
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+#define T_UNK_STAT          (3u)
+#define T_UNK_RING_NR       (0xFFFFFFFFu)
+#else
+#define T_UNK_STAT          (1u)
+#define T_UNK_RING_NR       (300u)
+#endif
+
+/* 互不相同的未映射号：槽满循环要 18 个不同的号，ARM 私有号段里造。 */
+static void t_call_unmapped(t_ctx *c, uint32 i)
+{
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+    c->nr = 0x0F500000u + i;
+#else
+    c->nr = 300u + i;
+#endif
+    c->is_linux = 1;
+    c->arg[0] = 0UL;
+    c->arg[1] = 0UL;
+    c->arg[2] = 0UL;
+    c->arg[3] = 0UL;
+    c->arg[4] = 0UL;
+    c->arg[5] = 0UL;
+    c->ret = 0xDEADBEEFUL;
+    c->ret_written = 0;
+    (void)arkrtos_linux_abi_try(c);
+}
+
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1) && (ARKRTOS_USE_PAGING_FILEMAP == 1)
+/* ARM mmap2 的 offset 是页号，ABI 上表示不出「非页对齐」；用页号溢出 32 位
+ * 字节偏移的请求验非法偏移这条前置校验（只在 ARM 档需要）。 */
+static void t_call_mmap_pgnr(t_ctx *c, unsigned long len, unsigned long prot,
+                             unsigned long flags, unsigned long fd,
+                             unsigned long pgnr)
+{
+    c->nr = t_nr(T_NR_MMAP);
+    c->is_linux = 1;
+    c->arg[0] = 0UL;
+    c->arg[1] = len;
+    c->arg[2] = prot;
+    c->arg[3] = flags;
+    c->arg[4] = fd;
+    c->arg[5] = pgnr;
+    c->ret = 0xDEADBEEFUL;
+    c->ret_written = 0;
+    (void)arkrtos_linux_abi_try(c);
+}
+#endif
 
 /* 分组 1：入口判定 / 号表分发 / 直方图 */
 static void t_entry(t_ctx *c)
@@ -2524,17 +3060,18 @@ static void t_entry(t_ctx *c)
     fresh(c);
 
     /* 不是 Linux 调用：一个字节都不许动，返回 0 交给 Ark 号表。 */
-    c->nr = T_NR_GETPID;
+    c->nr = t_nr(T_NR_GETPID);
     c->is_linux = 0;
     c->ret_written = 0;
     ck(arkrtos_linux_abi_try(c) == 0, "非 Linux 调用返回 0");
     ck(c->ret_written == 0, "非 Linux 调用不写返回值");
 
     /* 未知号：-ENOSYS 并计进 stat(1)。 */
-    n0 = arkrtos_linux_abi_stat(1u);
+    n0 = arkrtos_linux_abi_stat(T_UNK_STAT);
     (void)call(c, 999u, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_ENOSYS, "未知号回 -ENOSYS");
-    ck_u(arkrtos_linux_abi_stat(1u) - n0, 1u, "未知号计进 stat(1)");
+    ck_u(arkrtos_linux_abi_stat(T_UNK_STAT) - n0, 1u,
+         "未知号计进 stat(1/3：ARM 未映射号归 OTHER)");
 
     /* getpid / getuid / geteuid / set_tid_address */
     h0 = arkrtos_linux_abi_stat(0u);
@@ -2562,7 +3099,7 @@ static void t_entry(t_ctx *c)
     {
         uint32 nr = 0u;
 
-        if(arkrtos_linux_abi_nr_slot(i, &nr) >= 1u && nr == T_NR_GETPID)
+        if(arkrtos_linux_abi_nr_slot(i, &nr) >= 1u && nr == t_nr(T_NR_GETPID))
         {
             seen = 1u;
         }
@@ -2583,7 +3120,7 @@ static void t_entry(t_ctx *c)
     fresh(c);
     for(i = 0u; i < 18u; i++)
     {
-        (void)call(c, 300u + i, 0UL, 0UL, 0UL, 0UL);
+        t_call_unmapped(c, i);
     }
     ck_u(arkrtos_linux_abi_nr_slots(), 16u, "直方图槽数上限 16");
     ck_u(arkrtos_linux_abi_nr_overflow(), 2u, "超出的号计进 overflow");
@@ -2615,7 +3152,7 @@ static void t_entry(t_ctx *c)
         (void)call(c, 300u, 0UL, 0UL, 0UL, 0UL);
         ck_u(arkrtos_linux_abi_fail_count(), 2u, "未知号也进环");
         (void)arkrtos_linux_abi_fail(1u, &nr, &ret, arg);
-        ck_u(nr, 300u, "未知号在环里记成真实号 300（不再写 0xFFFFFFFF 占位）");
+        ck_u(nr, T_UNK_RING_NR, "未知号在环里记归一化号（ARM 0xFFFFFFFF / 其余 300）");
         ck(ret == -T_ENOSYS, "未知号的返回值是 -ENOSYS");
 
         /* 绕圈：再打 10 次坏 fd，环里永远只有最近 8 条，最老的是第 3 条。 */
@@ -4096,7 +4633,7 @@ static void t_meta(t_ctx *c)
  *      整块检查；ARM 档才走 4 字节一格。
  *   2) 没有的事实就说「没有」：REALTIME 时钟 -ENOSYS、core 上限 0、负载均值
  *      0、membarrier 位图 0、statx 无来源的字段不置 mask 位。 */
-#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if 1
 static void t_compat_t1(t_ctx *c)
 {
     fresh(c);
@@ -4177,39 +4714,41 @@ static void t_compat_t1(t_ctx *c)
     /* ---- getrlimit：上限就是内核的硬件事实 ---- */
     (void)call(c, T_NR_GETRLIMIT, T_RLIMIT_NOFILE, u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, 0, "getrlimit(NOFILE) 成功");
-    ck_u((unsigned long)u_get64(T_DATA_OFF + 0u), 8u,
+    ck_u((unsigned long)t_rl_cur(T_DATA_OFF), 8u,
          "NOFILE.rlim_cur = fd 表格数（LX_MAX_FD）");
-    ck_u((unsigned long)u_get64(T_DATA_OFF + 8u), 8u, "NOFILE.rlim_max 同值");
+    ck_u((unsigned long)t_rl_max(T_DATA_OFF), 8u, "NOFILE.rlim_max 同值");
     (void)call(c, T_NR_GETRLIMIT, T_RLIMIT_STACK, u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, 0, "getrlimit(STACK) 成功");
-    ck_u((unsigned long)u_get64(T_DATA_OFF + 0u), 32u * 1024u,
+    ck_u((unsigned long)t_rl_cur(T_DATA_OFF), 32u * 1024u,
          "STACK.rlim_cur = ELF 装载器给的栈");
     (void)call(c, T_NR_GETRLIMIT, T_RLIMIT_AS, u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, 0, "getrlimit(AS) 成功");
-    ck_u((unsigned long)u_get64(T_DATA_OFF + 0u),
+    ck_u((unsigned long)t_rl_cur(T_DATA_OFF),
          (unsigned long)ARKRTOS_ELF_WINDOW_SIZE, "AS.rlim_cur = 用户窗口大小");
     (void)call(c, T_NR_GETRLIMIT, T_RLIMIT_DATA, u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, 0, "getrlimit(DATA) 成功");
-    ck((unsigned long long)u_get64(T_DATA_OFF + 0u) > 0ull, "DATA.rlim_cur > 0");
+    ck((unsigned long long)t_rl_cur(T_DATA_OFF) > 0ull, "DATA.rlim_cur > 0");
     (void)call(c, T_NR_GETRLIMIT, T_RLIMIT_CORE, u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, 0, "getrlimit(CORE) 成功");
-    ck_u((unsigned long)u_get64(T_DATA_OFF + 0u), 0u,
+    ck_u((unsigned long)t_rl_cur(T_DATA_OFF), 0u,
          "CORE.rlim_cur = 0：本内核不产生 core");
     (void)call(c, T_NR_GETRLIMIT, T_RLIMIT_BOGUS, u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "不认识的 resource 回 -EINVAL");
     (void)call(c, T_NR_GETRLIMIT, T_RLIMIT_NPROC, u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, 0, "getrlimit(NPROC) 成功");
-    ck_u((unsigned long)u_get64(T_DATA_OFF + 0u),
+    ck_u((unsigned long)t_rl_cur(T_DATA_OFF),
          (unsigned long)ARKRTOS_TASK_MAX_NUM, "NPROC.rlim_cur = 任务表格数");
     (void)call(c, T_NR_GETRLIMIT, T_RLIMIT_CPU, u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, 0, "getrlimit(CPU) 成功");
-    ck_u((unsigned long)u_get64(T_DATA_OFF + 0u), 0xFFFFFFFFu,
-         "CPU.rlim_cur = 无穷（低 32 位全 1）");
+    ck_u((unsigned long)t_rl_cur(T_DATA_OFF), 0xFFFFFFFFu,
+         "CPU.rlim_cur = 无穷（单格全 1）");
+#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
     ck_u((unsigned long)u_get64(T_DATA_OFF + 4u), 0xFFFFFFFFu,
          "无穷的高 32 位也是全 1（不是 0，那是 4 GB 而不是无穷）");
+#endif
     (void)call(c, T_NR_GETRLIMIT, T_RLIMIT_NICE, u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, 0, "getrlimit(NICE) 成功");
-    ck_u((unsigned long)u_get64(T_DATA_OFF + 0u), 0u,
+    ck_u((unsigned long)t_rl_cur(T_DATA_OFF), 0u,
          "NICE.rlim_cur = 0：nice 不经 rlimit 授予");
     (void)call(c, T_NR_GETRLIMIT, T_RLIMIT_NOFILE,
                u_ptr((uint32)U_SIZE + 0x1000u), 0UL, 0UL);
@@ -4218,27 +4757,22 @@ static void t_compat_t1(t_ctx *c)
     ck_ret(c, 0, "getrlimit 空缓冲当成「不问」回 0");
 
     /* ---- setrlimit：只能降，不能抬 ---- */
-    u_put64(T_DATA_OFF + 0u, 4ull);
-    u_put64(T_DATA_OFF + 8u, 4ull);
+    t_rl_put(T_DATA_OFF, 4ull, 4ull);
     (void)call(c, T_NR_SETRLIMIT, T_RLIMIT_NOFILE, u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, 0, "setrlimit 降到上限以内回 0");
-    u_put64(T_DATA_OFF + 0u, 4ull);
-    u_put64(T_DATA_OFF + 8u, 100ull);
+    t_rl_put(T_DATA_OFF, 4ull, 100ull);
     (void)call(c, T_NR_SETRLIMIT, T_RLIMIT_NOFILE, u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, -T_EPERM, "setrlimit 抬过架构上限回 -EPERM");
-    u_put64(T_DATA_OFF + 0u, 9ull);
-    u_put64(T_DATA_OFF + 8u, 4ull);
+    t_rl_put(T_DATA_OFF, 9ull, 4ull);
     (void)call(c, T_NR_SETRLIMIT, T_RLIMIT_NOFILE, u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "setrlimit cur > max 回 -EINVAL");
-    u_put64(T_DATA_OFF + 0u, 100ull);
-    u_put64(T_DATA_OFF + 8u, 100ull);
+    t_rl_put(T_DATA_OFF, 100ull, 100ull);
     (void)call(c, T_NR_SETRLIMIT, T_RLIMIT_NOFILE, u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, -T_EPERM, "setrlimit cur 与 max 都超上限仍回 -EPERM");
     (void)call(c, T_NR_SETRLIMIT, T_RLIMIT_BOGUS, u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "setrlimit 不认识的 resource -EINVAL");
     /* max 报无穷、cur 超架构上限：不走 mx>hard、走 cur>hard 那支 */
-    u_put64(T_DATA_OFF + 0u, 100ull);
-    u_put64(T_DATA_OFF + 8u, 0xFFFFFFFFFFFFFFFFull);
+    t_rl_put(T_DATA_OFF, 100ull, 0xFFFFFFFFFFFFFFFFull);
     (void)call(c, T_NR_SETRLIMIT, T_RLIMIT_NOFILE, u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, -T_EPERM, "setrlimit 只有 cur 超上限也回 -EPERM");
     (void)call(c, T_NR_SETRLIMIT, T_RLIMIT_NOFILE,
@@ -4289,40 +4823,41 @@ static void t_compat_t1(t_ctx *c)
     (void)call(c, T_NR_CLOCK_GETRES, 7UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "getres 不认识的 clockid -EINVAL");
 
-    /* ---- sysinfo：只走 64 位 asm-generic 布局（112 字节） ---- */
+    /* ---- sysinfo：LP64 是 112 字节布局，ARM EABI 是 64 字节布局 ---- */
     (void)call(c, T_NR_SYSINFO, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_EFAULT, "sysinfo 空指针 -EFAULT");
     {
         uint32 i;
 
-        for(i = 0u; i < 112u; i++)
+        for(i = 0u; i < T_SY_BYTES; i++)
         {
             g_user[T_DATA_OFF + i] = 0xFFu;
         }
     }
     (void)call(c, T_NR_SYSINFO, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
     ck_ret(c, 0, "sysinfo 成功");
-    ck_u((unsigned long)u_get64(T_DATA_OFF + 0u), 1234u,
+    ck_u((unsigned long)t_sy_ld(T_DATA_OFF + T_SY_UP), 1234u,
          "uptime = 内核毫秒 / 1000（stub 内核时间是 1234567 ms）");
-    ck_u((unsigned long)u_get64(T_DATA_OFF + 8u), 0u, "loads[0] = 0（不编负载均值）");
-    ck_u((unsigned long)u_get64(T_DATA_OFF + 16u), 0u, "loads[1] = 0");
-    ck_u((unsigned long)u_get64(T_DATA_OFF + 24u), 0u, "loads[2] = 0");
-    ck_u((unsigned long)u_get64(T_DATA_OFF + 32u),
+    ck_u((unsigned long)t_sy_ld(T_DATA_OFF + T_SY_LOADS), 0u,
+         "loads[0] = 0（不编负载均值）");
+    ck_u((unsigned long)t_sy_ld(T_DATA_OFF + T_SY_LOADS + T_SY_W), 0u, "loads[1] = 0");
+    ck_u((unsigned long)t_sy_ld(T_DATA_OFF + T_SY_LOADS + 2u * T_SY_W), 0u,
+         "loads[2] = 0");
+    ck_u((unsigned long)t_sy_ld(T_DATA_OFF + T_SY_TOTAL),
          (unsigned long)ARKRTOS_ELF_WINDOW_SIZE, "totalram = 用户窗口大小");
-    ck((unsigned long long)u_get64(T_DATA_OFF + 40u) <=
-       (unsigned long long)ARKRTOS_ELF_WINDOW_SIZE, "freeram 不超过 totalram");
-    ck((unsigned long long)u_get64(T_DATA_OFF + 40u) > 0ull, "freeram > 0");
-    ck((unsigned long)u_get8(T_DATA_OFF + 80u) >= 1u, "procs >= 1");
-    ck_u(u_get32(T_DATA_OFF + 104u), 1u, "mem_unit = 1（字节为单位）");
-    ck_u(u_get32(T_DATA_OFF + 96u), 0u, "totalhigh 如实 0");
-    ck_u(u_get32(T_DATA_OFF + 100u), 0u, "freehigh 如实 0");
+    ck(t_sy_ld(T_DATA_OFF + T_SY_FREE) <= t_sy_ld(T_DATA_OFF + T_SY_TOTAL),
+       "freeram 不超过 totalram");
+    ck(t_sy_ld(T_DATA_OFF + T_SY_FREE) > 0ull, "freeram > 0");
+    ck(u_get8(T_DATA_OFF + T_SY_PROCS) >= 1u, "procs >= 1");
+    ck_u(u_get32(T_DATA_OFF + T_SY_UNIT), 1u, "mem_unit = 1（字节为单位）");
+    ck_u(u_get32(T_DATA_OFF + T_SY_HIGH), 0u, "totalhigh 如实 0");
+    ck_u(u_get32(T_DATA_OFF + T_SY_FREEHIGH), 0u, "freehigh 如实 0");
     (void)call(c, T_NR_MMAP, 0UL, 0x1000UL, 0UL,
                (unsigned long)(T_MAP_PRIVATE | T_MAP_ANONYMOUS));
     ck(c->ret > 0, "先 mmap 一段匿名内存，把堆游标推起来");
     (void)call(c, T_NR_SYSINFO, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
     ck_ret(c, 0, "堆已起之后 sysinfo 仍成功");
-    ck((unsigned long long)u_get64(T_DATA_OFF + 40u) <
-       (unsigned long long)ARKRTOS_ELF_WINDOW_SIZE,
+    ck(t_sy_ld(T_DATA_OFF + T_SY_FREE) < (unsigned long long)ARKRTOS_ELF_WINDOW_SIZE,
        "freeram 扣掉了已用的堆");
     g_to_budget = 0;
     (void)call(c, T_NR_SYSINFO, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
@@ -4431,7 +4966,7 @@ static void t_compat_t1(t_ctx *c)
 }
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
-#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if 1
 /* T2a 批：不碰命名空间的那批号。ARM 号表这轮没加（ARM 的 fsync 是 118、
  * getrusage 是 77，与 asm-generic 不同，需要在 ARM 头文件上逐条核对后再进
  * s_arm_nr[]，宁可暂缺也不抄错号）。 */
@@ -5335,9 +5870,15 @@ static void t_filemap(t_ctx *c)
     }
 
     /* 2) 参数校验 */
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+    t_call_mmap_pgnr(c, 0x1000UL, (unsigned long)T_PROT_READ,
+                     (unsigned long)T_MAP_PRIVATE, (unsigned long)fd, 0x100000UL);
+    ck_ret(c, -T_EINVAL, "mmap2 页号溢出 32 位字节偏移回 -EINVAL");
+#else
     (void)call6(c, T_NR_MMAP, 0UL, 0x1000UL, (unsigned long)T_PROT_READ,
                 (unsigned long)T_MAP_PRIVATE, (unsigned long)fd, 0x10UL);
     ck_ret(c, -T_EINVAL, "offset 非 4 KB 对齐回 -EINVAL");
+#endif
     (void)call6(c, T_NR_MMAP, 0UL, 0x1000UL, 0UL,
                 (unsigned long)T_MAP_PRIVATE, (unsigned long)fd, 0UL);
     ck_ret(c, -T_EINVAL, "prot 不含 PROT_READ 回 -EINVAL");
@@ -5814,7 +6355,7 @@ static void t_filemap_edge(t_ctx *c)
 static void t_signal(t_ctx *c)
 {
     uint32 m = 0u;
-    uint32 w[4];
+    uint32 w[6];
     uint32 i;
 
     /* --- rt_sigaction 的参数校验 --- */
@@ -5858,8 +6399,8 @@ static void t_signal(t_ctx *c)
     (void)call(c, T_NR_RT_SIGACTION, 10UL, 0UL, u_ptr(T_OLD_OFF),
                (unsigned long)T_SIGSET_BYTES);
     ck_ret(c, 0, "读回 sigaction");
-    u_get(T_OLD_OFF, w, 16u);
-    ck(w[0] == (uint32)T_HANDLER && w[2] == (uint32)T_RESTORER, "读回动作内容");
+    u_get(T_OLD_OFF, w, T_ACT_BYTES);
+    ck(w[T_ACTW_H] == (uint32)T_HANDLER && w[T_ACTW_R] == (uint32)T_RESTORER, "读回动作内容");
 
     /* --- rt_sigprocmask --- */
     (void)call(c, T_NR_RT_SIGPROCMASK, 0UL, 0UL, 0UL, 7UL);
@@ -11628,7 +12169,7 @@ static void t_siginfo(t_ctx *c)
 static int calln5(t_ctx *c, uint32 nr, unsigned long a0, unsigned long a1,
                   unsigned long a2, unsigned long a3, unsigned long a4)
 {
-    c->nr = nr;
+    c->nr = t_nr(nr);
     c->is_linux = 1;
     c->arg[0] = a0;
     c->arg[1] = a1;
@@ -12361,13 +12902,13 @@ static void t_meta_dir(t_ctx *c)
     ck_u(u_get32(T_STAT_OFF + 20u), 1u, "LP64 普通文件 st_nlink@20 = 1");
     ck_u(u_get32(T_STAT_OFF + 24u), 0u, "LP64 st_uid@24");
     ck_u((unsigned long)u_get64(T_STAT_OFF + 32u), 0u, "LP64 st_rdev@32");
-    ck_u((unsigned long)u_get64(T_STAT_OFF + 48u), 300u, "LP64 st_size@48");
-    ck_u(u_get32(T_STAT_OFF + 56u), 4096u, "LP64 st_blksize@56");
-    ck_u((unsigned long)u_get64(T_STAT_OFF + 64u), 1u,
-         "LP64 st_blocks@64 = ceil(300/512)");
-    ck_u((unsigned long)u_get64(T_STAT_OFF + 72u), 0u, "LP64 atime@72 如实 0");
-    ck_u(u_get8(T_STAT_OFF + 127u), 0u, "LP64 尾部@127 归零");
-    ck_u((unsigned long)u_get64(T_STAT_OFF + 120u), 0u, "LP64 unused@120 = 0");
+    ck_u((unsigned long)t_st_size(T_STAT_OFF), 300u, "st_size 读回 300（LP64@48 / ARM64@44）");
+    ck_u((unsigned long)t_st_blksize(T_STAT_OFF), 4096u, "st_blksize 读回 4096（LP64@56 / ARM64@52）");
+    ck_u((unsigned long)t_st_blocks(T_STAT_OFF), 1u,
+         "st_blocks = ceil(300/512)（LP64@64 / ARM64@56）");
+    ck_u((unsigned long)t_st_atime(T_STAT_OFF), 0u, "atime 如实 0");
+    ck_u((unsigned long)t_st_tail(T_STAT_OFF), 0u, "布局尾部归零（LP64@127 / ARM64@95）");
+    ck_u((unsigned long)t_st_unused(T_STAT_OFF), 0u, "unused/ino 归零（LP64@120 / ARM64 st_ino@88）");
     ck_u(u_get8(T_STAT_OFF + 128u), 0xAAu, "LP64 只写 128 字节，哨兵没被踩");
 
     g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
@@ -12413,18 +12954,18 @@ static void t_meta_dir(t_ctx *c)
     (void)call(c, T_NR_NEWFSTATAT, 3UL, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF),
                (unsigned long)0x1000L);
     ck_ret(c, 0, "newfstatat(AT_EMPTY_PATH) 空路径 → stat fd 本身");
-    ck_u((unsigned long)u_get64(T_STAT_OFF + 48u), 300u,
+    ck_u((unsigned long)t_st_size(T_STAT_OFF), 300u,
          "AT_EMPTY_PATH 拿到的 st_size 来自 fd 的路径");
 
     /* fstat(80)：文件 / 控制台 / 坏 fd */
     (void)call(c, T_NR_FSTAT, 3UL, u_ptr(T_STAT_OFF), 0UL, 0UL);
     ck_ret(c, 0, "fstat(80) 文件 fd 回 0");
-    ck_u((unsigned long)u_get64(T_STAT_OFF + 48u), 300u, "fstat 文件 st_size@48");
+    ck_u((unsigned long)t_st_size(T_STAT_OFF), 300u, "fstat 文件 st_size");
     (void)call(c, T_NR_FSTAT, 0UL, u_ptr(T_STAT_OFF), 0UL, 0UL);
     ck_ret(c, 0, "fstat(fd 0 无别名) 回 0（控制台）");
     ck_u((unsigned long)u_get32(T_STAT_OFF + 16u),
          (unsigned long)(T_ST_IFCHR | 0x1B6u), "fstat(fd 0) 报字符设备 0666");
-    ck_u((unsigned long)u_get64(T_STAT_OFF + 48u), 0u, "字符设备 st_size = 0");
+    ck_u((unsigned long)t_st_size(T_STAT_OFF), 0u, "字符设备 st_size = 0");
     (void)call(c, T_NR_FSTAT, 99UL, u_ptr(T_STAT_OFF), 0UL, 0UL);
     ck_ret(c, -T_EBADF, "fstat 坏 fd -EBADF");
 
@@ -12433,6 +12974,7 @@ static void t_meta_dir(t_ctx *c)
     g_stat_rc = 0;
     g_stat_size = 300u;
     g_stat_mode = (uint32)(T_ST_IFREG | T_ST_0644);
+    g_stat_mtime = 0u;
     memset(&g_user[T_STAT_OFF], 0xAA, 136u);
     u_put_str(T_PATH_OFF, "/a.txt");
     (void)call(c, T_NR_ARM_STAT, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
@@ -13237,8 +13779,8 @@ static void t_meta_edit(t_ctx *c)
     (void)call(c, T_NR_NEWFSTATAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
                u_ptr(T_STAT_OFF), 0UL);
     ck_ret(c, 0, "utimensat 之后 stat 回 0");
-    ck_u((unsigned long)u_get64(T_STAT_OFF + 88u), 200u,
-         "LP64 st_mtime@88 读回 VFS 的 mtime");
+    ck_u((unsigned long)t_st_mtime(T_STAT_OFF), 200u,
+         "st_mtime 读回 VFS 的 mtime（LP64@88 / ARM64@72）");
 
     /* mtime = UTIME_OMIT：不改，但仍要确认路径存在 */
     u_put32(T_TIME_OFF + 0u, 100u);
@@ -13754,14 +14296,14 @@ static int t26_mmap(t_ctx *c, unsigned long addr, unsigned long len,
                     unsigned long prot, unsigned long flags,
                     unsigned long fd, unsigned long off)
 {
-    c->nr = T_NR_MMAP;
+    c->nr = t_nr(T_NR_MMAP);
     c->is_linux = 1;
     c->arg[0] = addr;
     c->arg[1] = len;
     c->arg[2] = prot;
     c->arg[3] = flags;
     c->arg[4] = fd;
-    c->arg[5] = off;
+    c->arg[5] = t_mmap_off(T_NR_MMAP, off);
     c->ret = 0xDEADBEEFUL;
     c->ret_written = 0;
     return (int)arkrtos_linux_abi_try(c);
@@ -15274,6 +15816,38 @@ static void t_t25(t_ctx *c)
 /* 六参入口：mmap2 是 addr/len/prot/flags/fd/offset（页号）。上半部分的 call6
  * 只在文件映射 / futex / select / socket 档编进来，ARM 档不一定有，所以这里
  * 自带一个 —— 也顺手把「ARM 档的 mmap2 传的是页号」这件事写进调用点。 */
+static int raw_call(t_ctx *c, uint32 nr, unsigned long a0, unsigned long a1,
+                    unsigned long a2, unsigned long a3)
+{
+    c->nr = nr;
+    c->is_linux = 1;
+    c->arg[0] = a0;
+    c->arg[1] = a1;
+    c->arg[2] = a2;
+    c->arg[3] = a3;
+    c->arg[4] = 0UL;
+    c->arg[5] = 0UL;
+    c->ret = 0xDEADBEEFUL;
+    c->ret_written = 0;
+    return (int)arkrtos_linux_abi_try(c);
+}
+
+static int raw_call5(t_ctx *c, uint32 nr, unsigned long a0, unsigned long a1,
+                     unsigned long a2, unsigned long a3, unsigned long a4)
+{
+    c->nr = nr;
+    c->is_linux = 1;
+    c->arg[0] = a0;
+    c->arg[1] = a1;
+    c->arg[2] = a2;
+    c->arg[3] = a3;
+    c->arg[4] = a4;
+    c->arg[5] = 0UL;
+    c->ret = 0xDEADBEEFUL;
+    c->ret_written = 0;
+    return (int)arkrtos_linux_abi_try(c);
+}
+
 static int a_call6(t_ctx *c, uint32 nr, unsigned long a0, unsigned long a1,
                    unsigned long a2, unsigned long a3, unsigned long a4,
                    unsigned long a5)
@@ -15303,24 +15877,24 @@ static void t_arm_nr(t_ctx *c)
     fresh(c);
 
     /* --- 号 → 语义：19 条代表性映射 --- */
-    (void)call(c, A_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, 7, "ARM getpid(20)");
 #if (ARKRTOS_USE_LINUX_THREAD == 1)
-    (void)call(c, A_NR_GETTID, 0UL, 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_GETTID, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, 7, "ARM gettid(224)");
 #else
     /* 无线程档时 gettid 仍是 -ENOSYS（号认识，但这一档没有「线程」这件事）。
      * 这一条把「号表认得」与「这一档实现了」两件事分开钉住。 */
-    (void)call(c, A_NR_GETTID, 0UL, 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_GETTID, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_ENOSYS, "ARM gettid(224) 无线程档时如实 -ENOSYS");
 #endif
-    (void)call(c, A_NR_GETUID, 0UL, 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_GETUID, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, 0, "ARM getuid(24)");
-    (void)call(c, A_NR_GETEUID, 0UL, 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_GETEUID, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, 0, "ARM geteuid(49)");
 
     u_put32(T_DATA_OFF, 0xA5A5A5A5u);
-    (void)call(c, A_NR_SET_TID, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_SET_TID, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
     ck_ret(c, 7, "ARM set_tid_address(256) 回报 tid");
     ck_u(u_get32(T_DATA_OFF), 0xA5A5A5A5u, "ARM set_tid_address 不写用户内存");
 
@@ -15330,133 +15904,133 @@ static void t_arm_nr(t_ctx *c)
     g_stat_size = 100u;
     g_stat_mode = 0u;
     u_put_str(T_PATH_OFF, "/a.txt");
-    (void)call(c, A_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    (void)raw_call(c, A_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
     ck_ret(c, 3, "ARM openat(322) 第一个文件 fd = 3");
-    (void)call(c, A_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
     ck_ret(c, 0, "ARM close(6) 成功");
-    (void)call(c, A_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_CLOSE, 3UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_EBADF, "ARM close(6) 重复关闭回 -EBADF");
-    (void)call(c, A_NR_READ, 3UL, u_ptr(T_DATA_OFF), 16UL, 0UL);
+    (void)raw_call(c, A_NR_READ, 3UL, u_ptr(T_DATA_OFF), 16UL, 0UL);
     ck_ret(c, -T_EBADF, "ARM read(3) 坏 fd 回 -EBADF");
 
     /* 其余号行各咬一条能分辨「映射到哪个调用」的读数：这些调用在参数非法时
      * 的返回码各不相同，映射错一位就会变成另一个 errno（例如把 ARM 的
      * dup(41) 当成 asm-generic 的 41 = socket，返回码立刻不一样）。 */
-    (void)call(c, A_NR_DUP, 99UL, 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_DUP, 99UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_EBADF, "ARM dup(41) 坏 fd 回 -EBADF");
-    (void)call(c, A_NR_PREAD64, 99UL, u_ptr(T_DATA_OFF), 10UL, 0UL);
+    (void)raw_call(c, A_NR_PREAD64, 99UL, u_ptr(T_DATA_OFF), 10UL, 0UL);
     ck_ret(c, -T_EBADF, "ARM pread64(180) 坏 fd 回 -EBADF");
-    (void)call(c, A_NR_FCNTL, 99UL, (unsigned long)T_F_GETFD, 0UL, 0UL);
+    (void)raw_call(c, A_NR_FCNTL, 99UL, (unsigned long)T_F_GETFD, 0UL, 0UL);
     ck_ret(c, -T_EBADF, "ARM fcntl(55) 坏 fd 回 -EBADF");
-    (void)call(c, A_NR_FCNTL64, 99UL, (unsigned long)T_F_GETFD, 0UL, 0UL);
+    (void)raw_call(c, A_NR_FCNTL64, 99UL, (unsigned long)T_F_GETFD, 0UL, 0UL);
     ck_ret(c, -T_EBADF, "ARM fcntl64(221) 坏 fd 回 -EBADF");
-    (void)call(c, A_NR_RT_SIGACTION, 0UL, u_ptr(T_ACT_OFF), 0UL,
+    (void)raw_call(c, A_NR_RT_SIGACTION, 0UL, u_ptr(T_ACT_OFF), 0UL,
                (unsigned long)T_SIGSET_BYTES);
     ck_ret(c, -T_EINVAL, "ARM rt_sigaction(174) 信号 0 回 -EINVAL");
-    (void)call(c, A_NR_TKILL, 43UL, 10UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_TKILL, 43UL, 10UL, 0UL, 0UL);
     ck_ret(c, -T_ESRCH, "ARM tkill(238) 不是自己回 -ESRCH");
-    (void)call(c, A_NR_TGKILL, 1UL, 2UL, 10UL, 0UL);
+    (void)raw_call(c, A_NR_TGKILL, 1UL, 2UL, 10UL, 0UL);
     ck_ret(c, -T_ESRCH, "ARM tgkill(268) tgid != tid 回 -ESRCH");
 
     /* 2026-11-30 补的六个号：lseek(19) / ioctl(54) / dup2(63) /
      * _llseek(140) / madvise(220) / getrandom(384)。这六个在 ARM 上都**不是**
      * asm-generic 的号（62/29/24+伪/无/233/278），所以每条只咬一个能分辨
      * 「映射到哪个调用」的读数：参数非法时的回答各不相同。 */
-    (void)call(c, A_NR_LSEEK, 99UL, 0UL, (unsigned long)T_SEEK_SET, 0UL);
+    (void)raw_call(c, A_NR_LSEEK, 99UL, 0UL, (unsigned long)T_SEEK_SET, 0UL);
     ck_ret(c, -T_EBADF, "ARM lseek(19) 坏 fd -EBADF");
-    (void)call(c, A_NR_IOCTL, 99UL, (unsigned long)T_TCGETS, 0UL, 0UL);
+    (void)raw_call(c, A_NR_IOCTL, 99UL, (unsigned long)T_TCGETS, 0UL, 0UL);
     ck_ret(c, -T_EBADF, "ARM ioctl(54) 坏 fd -EBADF");
-    (void)call(c, A_NR_DUP2, 99UL, 5UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_DUP2, 99UL, 5UL, 0UL, 0UL);
     ck_ret(c, -T_EBADF, "ARM dup2(63) 坏 oldfd -EBADF");
     (void)a_call6(c, A_NR_LLSEEK, 99UL, 0UL, 0UL, u_ptr(T_DATA_OFF),
                   (unsigned long)T_SEEK_SET, 0UL);
     ck_ret(c, -T_EBADF, "ARM _llseek(140) 坏 fd -EBADF");
-    (void)call(c, A_NR_MADVISE, (unsigned long)(U_BASE + 1UL), 0x1000UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_MADVISE, (unsigned long)(U_BASE + 1UL), 0x1000UL, 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "ARM madvise(220) 非页对齐 -EINVAL");
-    (void)call(c, A_NR_GETRANDOM, u_ptr(T_DATA_OFF), 8UL, 8UL, 0UL);
+    (void)raw_call(c, A_NR_GETRANDOM, u_ptr(T_DATA_OFF), 8UL, 8UL, 0UL);
     ck_ret(c, -T_EINVAL, "ARM getrandom(384) 坏 flags -EINVAL");
 
     /* 睡眠（B6）：162 = nanosleep（time32）、265 = clock_nanosleep（time32）、
      * 407 = clock_nanosleep_time64。三条各咬一个能分辨布局与号的读数。 */
-    (void)call(c, A_NR_NANOSLEEP, 0UL, 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_NANOSLEEP, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_EFAULT, "ARM nanosleep(162) 空 rqtp -EFAULT");
     u_put32(T_DATA_OFF, 0u);
     u_put32(T_DATA_OFF + 4u, 1000000000u);
-    (void)call(c, A_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "ARM nanosleep(162) tv_nsec = 1e9 回 -EINVAL");
     u_put32(T_DATA_OFF + 4u, 0u);
-    (void)call(c, A_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_NANOSLEEP, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
     ck_ret(c, 0, "ARM nanosleep(162) 0 ns 立刻成功");
-    (void)call(c, A_NR_CLOCK_NANOSLEEP, (unsigned long)T_CLOCK_REALTIME, 0UL,
+    (void)raw_call(c, A_NR_CLOCK_NANOSLEEP, (unsigned long)T_CLOCK_REALTIME, 0UL,
                u_ptr(T_DATA_OFF), 0UL);
     ck_ret(c, -T_ENOSYS, "ARM clock_nanosleep(265) CLOCK_REALTIME 回 -ENOSYS");
-    (void)call(c, A_NR_CLOCK_NANOSLEEP, (unsigned long)T_CLOCK_MONOTONIC, 2UL,
+    (void)raw_call(c, A_NR_CLOCK_NANOSLEEP, (unsigned long)T_CLOCK_MONOTONIC, 2UL,
                u_ptr(T_DATA_OFF), 0UL);
     ck_ret(c, -T_EINVAL, "ARM clock_nanosleep(265) 未知 flags 回 -EINVAL");
     u_put64(T_DATA_OFF, 1000ull);
     u_put64(T_DATA_OFF + 8u, 0ull);
-    (void)call(c, A_NR_CLOCK_NANOSLEEP64, (unsigned long)T_CLOCK_MONOTONIC,
+    (void)raw_call(c, A_NR_CLOCK_NANOSLEEP64, (unsigned long)T_CLOCK_MONOTONIC,
                (unsigned long)T_TIMER_ABSTIME, u_ptr(T_DATA_OFF), 0UL);
     ck_ret(c, 0, "ARM clock_nanosleep_time64(407) 过去时刻立刻成功");
 
     /* readv(145) / writev(146)：ARM 与 asm-generic（65/66）差得最远的一对，
      * 映射错了会落到 select/socket 那一带完全不相关的号上。 */
-    (void)call(c, A_NR_READV, 99UL, u_ptr(T_IOV_OFF), 1UL, 0UL);
+    (void)raw_call(c, A_NR_READV, 99UL, u_ptr(T_IOV_OFF), 1UL, 0UL);
     ck_ret(c, -T_EBADF, "ARM readv(145) 坏 fd -EBADF");
-    (void)call(c, A_NR_WRITEV, 99UL, u_ptr(T_IOV_OFF), 1UL, 0UL);
+    (void)raw_call(c, A_NR_WRITEV, 99UL, u_ptr(T_IOV_OFF), 1UL, 0UL);
     ck_ret(c, -T_EBADF, "ARM writev(146) 坏 fd -EBADF");
 
     /* 内存：ARM 的 brk 是 45、munmap 是 91、mprotect 是 125。 */
-    (void)call(c, A_NR_BRK, 0UL, 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_BRK, 0UL, 0UL, 0UL, 0UL);
     ck_u(c->ret, base, "ARM brk(45)(0) 返回初始 break");
-    (void)call(c, A_NR_MUNMAP, 0UL, 0x1000UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_MUNMAP, 0UL, 0x1000UL, 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "ARM munmap(91)(0) 回 -EINVAL");
-    (void)call(c, A_NR_MUNMAP, U_BASE + 0x1000UL, 0x1000UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_MUNMAP, U_BASE + 0x1000UL, 0x1000UL, 0UL, 0UL);
     ck_ret(c, 0, "ARM munmap(91) 接受但不还地址");
-    (void)call(c, A_NR_MPROTECT, U_BASE + 0x1001UL, 0x1000UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_MPROTECT, U_BASE + 0x1001UL, 0x1000UL, 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "ARM mprotect(125) 非页对齐回 -EINVAL");
-    (void)call(c, A_NR_MPROTECT, U_BASE + 0x1000UL, 0x1000UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_MPROTECT, U_BASE + 0x1000UL, 0x1000UL, 0UL, 0UL);
     ck_ret(c, 0, "ARM mprotect(125) 接受");
 
     /* --- T1 批在 ARM 档的读数：32 位结构与 64 位结构真的不一样 --- */
-    (void)call(c, A_NR_RAW_GETPPID, 0UL, 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_RAW_GETPPID, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, 0, "ARM getppid(64) = 0");
-    (void)call(c, A_NR_GETGID, 0UL, 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_GETGID, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, 0, "ARM getgid(47) = 0");
-    (void)call(c, A_NR_GETEGID, 0UL, 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_GETEGID, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, 0, "ARM getegid(50) = 0");
-    (void)call(c, A_NR_GETGROUPS, 0UL, 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_GETGROUPS, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, 0, "ARM getgroups(205) = 0");
 
     /* struct rlimit 在 32 位目标上是两格 4 字节：cur@0 / max@4，整块 8 字节。
      * 若实现按 64 位铺，这里会读到 0 而不是 8（也正是 LA64 那档读到 8 的原因）。 */
-    (void)call(c, A_NR_GETRLIMIT, (unsigned long)T_RLIMIT_NOFILE,
+    (void)raw_call(c, A_NR_GETRLIMIT, (unsigned long)T_RLIMIT_NOFILE,
                u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, 0, "ARM getrlimit(191) 成功");
     ck_u(u_get32(T_DATA_OFF + 0u), 8u, "ARM rlim_cur@0 = fd 表格数");
     ck_u(u_get32(T_DATA_OFF + 4u), 8u, "ARM rlim_max@4 同值");
     u_put32(T_DATA_OFF + 0u, 4u);
     u_put32(T_DATA_OFF + 4u, 4u);
-    (void)call(c, A_NR_SETRLIMIT, (unsigned long)T_RLIMIT_NOFILE,
+    (void)raw_call(c, A_NR_SETRLIMIT, (unsigned long)T_RLIMIT_NOFILE,
                u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, 0, "ARM setrlimit(75) 降上限成功");
     u_put32(T_DATA_OFF + 0u, 4u);
     u_put32(T_DATA_OFF + 4u, 100u);
-    (void)call(c, A_NR_SETRLIMIT, (unsigned long)T_RLIMIT_NOFILE,
+    (void)raw_call(c, A_NR_SETRLIMIT, (unsigned long)T_RLIMIT_NOFILE,
                u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, -T_EPERM, "ARM setrlimit(75) 抬上限 -EPERM");
-    (void)call(c, A_NR_GETRLIMIT, (unsigned long)T_RLIMIT_BOGUS,
+    (void)raw_call(c, A_NR_GETRLIMIT, (unsigned long)T_RLIMIT_BOGUS,
                u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "ARM getrlimit 不认识的 resource -EINVAL");
     /* prlimit64 的两格固定 8 字节（rlimit64），与 getrlimit 的 4 字节不同。 */
-    (void)call(c, A_NR_PRLIMIT64, 0UL, (unsigned long)T_RLIMIT_NOFILE, 0UL,
+    (void)raw_call(c, A_NR_PRLIMIT64, 0UL, (unsigned long)T_RLIMIT_NOFILE, 0UL,
                u_ptr(T_DATA_OFF));
     ck_ret(c, 0, "ARM prlimit64(369) 成功");
     ck_u((unsigned long)u_get64(T_DATA_OFF + 0u), 8u, "ARM prlimit64 cur 是 8 字节格");
     ck_u((unsigned long)u_get64(T_DATA_OFF + 8u), 8u, "ARM prlimit64 max 是 8 字节格");
 
     /* sysinfo：32 位目标 64 字节，字段宽度全 4 字节。 */
-    (void)call(c, A_NR_SYSINFO, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_SYSINFO, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
     ck_ret(c, 0, "ARM sysinfo(116) 成功（64 字节布局）");
     ck_u(u_get32(T_DATA_OFF + 0u), 1234u, "ARM uptime@0 = 1234 s");
     ck_u(u_get32(T_DATA_OFF + 16u), (unsigned long)ARKRTOS_ELF_WINDOW_SIZE,
@@ -15466,18 +16040,18 @@ static void t_arm_nr(t_ctx *c)
     ck_u(u_get32(T_DATA_OFF + 56u), 0u, "ARM _f 尾巴清零");
 
     /* 时钟分辨率 / 屏障 / statx 在 32 位目标上同样按 4 字节 long 铺。 */
-    (void)call(c, A_NR_CLOCK_GETRES, (unsigned long)T_CLOCK_MONOTONIC,
+    (void)raw_call(c, A_NR_CLOCK_GETRES, (unsigned long)T_CLOCK_MONOTONIC,
                u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, 0, "ARM clock_getres(264) 成功");
     ck_u(u_get32(T_DATA_OFF + 4u), 1000000u, "ARM getres 纳秒 = 1 ms");
-    (void)call(c, A_NR_MEMBARRIER, 0UL, 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_MEMBARRIER, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, 0, "ARM membarrier(389) QUERY = 0");
     g_stat_rc = 0;
     g_stat_size = 300u;
     g_stat_mode = (uint32)(T_ST1_IFREG | T_ST1_0644);
     g_stat_mtime = 1700000000u;
     u_put_str(T_PATH_OFF, "/a.txt");
-    (void)call5(c, A_NR_STATX, (unsigned long)-100L, u_ptr(T_PATH_OFF), 0UL, 0UL,
+    (void)raw_call5(c, A_NR_STATX, (unsigned long)-100L, u_ptr(T_PATH_OFF), 0UL, 0UL,
                 u_ptr(T_STAT_OFF));
     ck_ret(c, 0, "ARM statx(397) 成功");
     ck_u((unsigned long)u_get64(T_STAT_OFF + 40u), 300u, "ARM statx stx_size@40");
@@ -15492,7 +16066,7 @@ static void t_arm_nr(t_ctx *c)
                   (unsigned long)(T_MAP_PRIVATE | T_MAP_ANONYMOUS),
                   0xFFFFFFFFUL, 0UL);
     ck_u(c->ret, base, "ARM mmap2(192) 匿名映射从窗口半程起");
-    (void)call(c, A_NR_BRK, 0UL, 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_BRK, 0UL, 0UL, 0UL, 0UL);
     ck_u(c->ret, base + 0x1000UL, "ARM mmap2 推进了堆游标");
 
 #if (ARKRTOS_USE_PAGING_FILEMAP == 1)
@@ -15516,49 +16090,49 @@ static void t_arm_nr(t_ctx *c)
     ck_ret(c, -T_EINVAL, "ARM mmap2 页号溢出回 -EINVAL（不截断偏移）");
 
     /* 元信息：ARM 的 uname 是 122、clock_gettime 是 263。 */
-    (void)call(c, A_NR_UNAME, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_UNAME, u_ptr(T_DATA_OFF), 0UL, 0UL, 0UL);
     ck_ret(c, 0, "ARM uname(122) 成功");
     u_get(T_DATA_OFF, sysname, 65u);
     ck(strcmp(sysname, "ArkRTOS") == 0, "ARM uname.sysname = ArkRTOS");
 
-    (void)call(c, A_NR_CLOCK_GETTIME, 1UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    (void)raw_call(c, A_NR_CLOCK_GETTIME, 1UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
     ck_ret(c, 0, "ARM clock_gettime(263) CLOCK_MONOTONIC 成功");
     u_get(T_DATA_OFF, ts, 8u);
     ck(ts[0] == 1234u && ts[1] == 567000000u, "ARM timespec 按 ms 换算");
 
     /* 信号：ARM 的 kill 是 37（asm-generic 上是 129）。 */
-    (void)call(c, A_NR_KILL, 7UL, 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_KILL, 7UL, 0UL, 0UL, 0UL);
     ck_ret(c, 0, "ARM kill(37) 自己 sig 0 成功");
-    (void)call(c, A_NR_KILL, 43UL, 10UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_KILL, 43UL, 10UL, 0UL, 0UL);
     ck_ret(c, -T_ESRCH, "ARM kill(37) 不是自己回 -ESRCH");
 
     /* --- 表里没有的号：必须 -ENOSYS，且计进 OTHER（3） --- */
     n0 = arkrtos_linux_abi_stat(3u);
     /* getppid(64) 现已进表（T1 批），不再算未映射，见上面的读数。 */
-    (void)call(c, A_NR_RAW_MMAP, 0UL, 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_RAW_MMAP, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_ENOSYS, "ARM mmap(90) 结构参数版明确不支持");
-    (void)call(c, A_NR_RAW_CGT64, 1UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
-    ck_ret(c, -T_ENOSYS, "ARM clock_gettime64(403) 明确不支持（不静默算错）");
-    (void)call(c, A_NR_RAW_FUTEX64, 0UL, 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_RAW_CGT64, 1UL, u_ptr(T_DATA_OFF), 0UL, 0UL);
+    ck_ret(c, 0, "ARM clock_gettime64(403) 已进表（T118），time64 布局成功");
+    (void)raw_call(c, A_NR_RAW_FUTEX64, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_ENOSYS, "ARM futex_time64(422) 明确不支持");
-    (void)call(c, 0x0F0001u, 0UL, 0UL, 0UL, 0UL);
+    (void)raw_call(c, 0x0F0001u, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_ENOSYS, "ARM 私有号 0x0F0001 未映射回 -ENOSYS");
-    (void)call(c, 0x0F0006u, 0UL, 0UL, 0UL, 0UL);
+    (void)raw_call(c, 0x0F0006u, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_ENOSYS, "ARM 私有号 0x0F0006 未映射回 -ENOSYS");
-    ck_u(arkrtos_linux_abi_stat(3u) - n0, 5u, "五个未映射号都计进 OTHER");
+    ck_u(arkrtos_linux_abi_stat(3u) - n0, 3u, "未映射号 90/0x0F0001/0x0F0006 计进 OTHER");
 
     /* --- ARM 私有号：set_tls 与 cacheflush ---
      * set_tls 走端口；宿主这一档端口是弱默认（回 -1），所以必须如实 -ENOSYS，
      * 而不是回一个「看起来成功了但 TLS 没建立」的 0。
      * cacheflush(start, end, flags)：flags 非 0 或 end < start 是调用方写错，
      * 别的都交给端口（弱默认什么都不做，回 0）。 */
-    (void)call(c, A_NR_SET_TLS, 0x00001234UL, 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_SET_TLS, 0x00001234UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_ENOSYS, "ARM set_tls(0x0F0005) 端口不支持时 -ENOSYS");
-    (void)call(c, A_NR_CACHEFLUSH, 0UL, 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_CACHEFLUSH, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, 0, "ARM cacheflush(0,0,0) 交给端口回 0");
-    (void)call(c, A_NR_CACHEFLUSH, 0x1000UL, 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_CACHEFLUSH, 0x1000UL, 0UL, 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "ARM cacheflush end < start 回 -EINVAL");
-    (void)call(c, A_NR_CACHEFLUSH, 0UL, 0x1000UL, 1UL, 0UL);
+    (void)raw_call(c, A_NR_CACHEFLUSH, 0UL, 0x1000UL, 1UL, 0UL);
     ck_ret(c, -T_EINVAL, "ARM cacheflush flags != 0 回 -EINVAL");
 
     /* --- B5 号面：stat 三种布局 / 目录 / 元数据 ---
@@ -15567,33 +16141,33 @@ static void t_arm_nr(t_ctx *c)
     fresh(c);
     g_stat_rc = -1;
     u_put_str(T_PATH_OFF, "/nope");
-    (void)call(c, A_NR_STAT, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
+    (void)raw_call(c, A_NR_STAT, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
     ck_ret(c, -T_ENOENT, "ARM stat(106) 不存在 -ENOENT");
-    (void)call(c, A_NR_LSTAT, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
+    (void)raw_call(c, A_NR_LSTAT, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
     ck_ret(c, -T_ENOENT, "ARM lstat(107) 不存在 -ENOENT");
-    (void)call(c, A_NR_STAT64, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
+    (void)raw_call(c, A_NR_STAT64, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
     ck_ret(c, -T_ENOENT, "ARM stat64(195) 不存在 -ENOENT");
-    (void)call(c, A_NR_LSTAT64, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
+    (void)raw_call(c, A_NR_LSTAT64, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
     ck_ret(c, -T_ENOENT, "ARM lstat64(196) 不存在 -ENOENT");
-    (void)call(c, A_NR_NEWFSTATAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+    (void)raw_call(c, A_NR_NEWFSTATAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
                u_ptr(T_STAT_OFF), 0UL);
     ck_ret(c, -T_ENOENT, "ARM fstatat64(327) 不存在 -ENOENT");
-    (void)call(c, A_NR_FSTAT, 99UL, u_ptr(T_STAT_OFF), 0UL, 0UL);
+    (void)raw_call(c, A_NR_FSTAT, 99UL, u_ptr(T_STAT_OFF), 0UL, 0UL);
     ck_ret(c, -T_EBADF, "ARM fstat(108) 坏 fd -EBADF");
-    (void)call(c, A_NR_FSTAT64, 99UL, u_ptr(T_STAT_OFF), 0UL, 0UL);
+    (void)raw_call(c, A_NR_FSTAT64, 99UL, u_ptr(T_STAT_OFF), 0UL, 0UL);
     ck_ret(c, -T_EBADF, "ARM fstat64(197) 坏 fd -EBADF");
-    (void)call(c, A_NR_GETDENTS64, 99UL, u_ptr(T_DIRENT_OFF), 256UL, 0UL);
+    (void)raw_call(c, A_NR_GETDENTS64, 99UL, u_ptr(T_DIRENT_OFF), 256UL, 0UL);
     ck_ret(c, -T_EBADF, "ARM getdents64(217) 坏 fd -EBADF");
 
     g_stat_rc = 0;
     g_stat_size = 300u;
     g_stat_mode = (uint32)(0x8000u | 0x01A4u);
     u_put_str(T_PATH_OFF, "/a.txt");
-    (void)call(c, A_NR_STAT, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
+    (void)raw_call(c, A_NR_STAT, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
     ck_ret(c, 0, "ARM stat(106) 回 0");
     ck_u(u_get8(T_STAT_OFF + 8u), 0xA4u, "ARM stat(106) 用 64 字节旧布局：st_mode@8");
     ck_u(u_get32(T_STAT_OFF + 24u), 300u, "ARM stat(106) st_size@24");
-    (void)call(c, A_NR_STAT64, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
+    (void)raw_call(c, A_NR_STAT64, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
     ck_ret(c, 0, "ARM stat64(195) 回 0");
     ck_u(u_get8(T_STAT_OFF + 16u), 0xA4u, "ARM stat64(195) 用 96 字节布局：st_mode@16");
     ck_u((unsigned long)u_get64(T_STAT_OFF + 44u), 300u, "ARM stat64(195) st_size@44");
@@ -15608,52 +16182,52 @@ static void t_arm_nr(t_ctx *c)
     g_dir_cursor = 0u;
     g_dir_set(0u, "only", (uint32)(0x8000u | 0x01A4u), 7u);
     u_put_str(T_PATH_OFF, "/dir");
-    (void)call(c, A_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
+    (void)raw_call(c, A_NR_OPENAT, u_ptr(T_PATH_OFF), u_ptr(T_PATH_OFF), 0UL, 0UL);
     ck_ret(c, 3, "ARM 目录只读打开得到 fd 3");
-    (void)call(c, A_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 64UL, 0UL);
+    (void)raw_call(c, A_NR_GETDENTS64, 3UL, u_ptr(T_DIRENT_OFF), 64UL, 0UL);
     ck_ret(c, 24, "ARM getdents64(217) 一条 24 字节（名字 4 字符 + 头 19，8 对齐）");
     ck_u(u_get8(T_DIRENT_OFF + 18u), 8u, "ARM getdents64 d_type = DT_REG");
 
     /* 元数据入口（没有 dirfd 格）：unlink / mkdir / rmdir / rename */
     g_vfs_rc = 0;
     u_put_str(T_PATH_OFF, "/a.txt");
-    (void)call(c, A_NR_UNLINK, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_UNLINK, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
     ck_ret(c, 0, "ARM unlink(10) 回 0");
     ck(g_vfs_last == 'u', "ARM unlink(10) 走 app_unlink");
-    (void)call(c, A_NR_MKDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_MKDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
     ck_ret(c, 0, "ARM mkdir(39) 回 0");
     ck(g_vfs_last == 'm', "ARM mkdir(39) 走 app_mkdir");
-    (void)call(c, A_NR_RMDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_RMDIR, u_ptr(T_PATH_OFF), 0UL, 0UL, 0UL);
     ck_ret(c, 0, "ARM rmdir(40) 回 0");
     ck(g_vfs_last == 'd', "ARM rmdir(40) 走 app_rmdir");
     u_put_str(T_OLD_OFF, "/b.txt");
-    (void)call(c, A_NR_RENAME, u_ptr(T_PATH_OFF), u_ptr(T_OLD_OFF), 0UL, 0UL);
+    (void)raw_call(c, A_NR_RENAME, u_ptr(T_PATH_OFF), u_ptr(T_OLD_OFF), 0UL, 0UL);
     ck_ret(c, 0, "ARM rename(38) 回 0");
     ck(g_vfs_last == 'r', "ARM rename(38) 走 app_rename");
 
     /* access(33) / umask(60) / truncate(92) / ftruncate(93) */
     g_stat_rc = 0;
     g_stat_mode = (uint32)(0x8000u | 0x01EDu);
-    (void)call(c, A_NR_ACCESS, u_ptr(T_PATH_OFF), 1UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_ACCESS, u_ptr(T_PATH_OFF), 1UL, 0UL, 0UL);
     ck_ret(c, 0, "ARM access(33)(X_OK, 0755) 回 0");
     g_stat_mode = (uint32)(0x8000u | 0x01A4u);
-    (void)call(c, A_NR_ACCESS, u_ptr(T_PATH_OFF), 1UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_ACCESS, u_ptr(T_PATH_OFF), 1UL, 0UL, 0UL);
     ck_ret(c, -T_EACCES, "ARM access(33)(X_OK, 0644) -EACCES");
-    (void)call(c, A_NR_UMASK, 18UL, 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_UMASK, 18UL, 0UL, 0UL, 0UL);
     ck_ret(c, 0, "ARM umask(60) 读回初始值 0");
-    (void)call(c, A_NR_UMASK, 0UL, 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_UMASK, 0UL, 0UL, 0UL, 0UL);
     ck_ret(c, 18, "ARM umask(60) 读回上一次的 022");
-    (void)call(c, A_NR_TRUNCATE, u_ptr(T_PATH_OFF), 256UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_TRUNCATE, u_ptr(T_PATH_OFF), 256UL, 0UL, 0UL);
     ck_ret(c, 0, "ARM truncate(92) 回 0");
     ck_u(g_vfs_trunc_len, 256u, "ARM truncate(92) 把新长度交给 VFS");
-    (void)call(c, A_NR_FTRUNCATE, 99UL, 64UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_FTRUNCATE, 99UL, 64UL, 0UL, 0UL);
     ck_ret(c, -T_EBADF, "ARM ftruncate(93) 坏 fd -EBADF");
 
     /* --- 直方图记的是**硬件号**，不是翻译后的规范号 ---
      * 这一条不是形式主义：直方图是用来回答「这台机器上到底哪个号在被调用」的，
      * 记成规范号就再也对不上 strace 与 syscall.tbl 了。 */
     fresh(c);
-    (void)call(c, A_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
+    (void)raw_call(c, A_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
     n0 = arkrtos_linux_abi_nr_slots();
     ck(n0 > 0u, "ARM 直方图有槽");
     for(i = 0u; i < n0; i++)
@@ -15674,12 +16248,12 @@ static void t_arm_nr(t_ctx *c)
      * 读回来（每个字段都在它该在的偏移）、越界探针（只写 20 字节）。 */
     fresh(c);
     arm_sig_put_act(T_HANDLER, 1UL << 28, T_SA_SIGINFO, T_RESTORER);
-    (void)call(c, A_NR_RT_SIGACTION, 29UL, u_ptr(T_ACT_OFF), 0UL,
+    (void)raw_call(c, A_NR_RT_SIGACTION, 29UL, u_ptr(T_ACT_OFF), 0UL,
                (unsigned long)T_SIGSET_BYTES);
     ck_ret(c, 0, "ARM rt_sigaction(174) 按 20 字节布局装入 SIGIO");
 
     u_put32(T_OLD_OFF + 20u, 0xDEADBEEFu);      /* 越界写探针 */
-    (void)call(c, A_NR_RT_SIGACTION, 29UL, 0UL, u_ptr(T_OLD_OFF),
+    (void)raw_call(c, A_NR_RT_SIGACTION, 29UL, 0UL, u_ptr(T_OLD_OFF),
                (unsigned long)T_SIGSET_BYTES);
     ck_ret(c, 0, "ARM rt_sigaction(174) 读回旧动作");
     ck_u(u_get32(T_OLD_OFF + 0u), (uint32)T_HANDLER,
@@ -15694,7 +16268,7 @@ static void t_arm_nr(t_ctx *c)
     /* 反证：restorer 落在偏移 16，清掉它必须 -EINVAL；若内核按 asm-generic
      * 的顺序去偏移 16 读 flags，这条会返回 0（flags=0 不是 restorer）。 */
     arm_sig_put_act(T_HANDLER, 0UL, 0UL, 0UL);
-    (void)call(c, A_NR_RT_SIGACTION, 29UL, u_ptr(T_ACT_OFF), 0UL,
+    (void)raw_call(c, A_NR_RT_SIGACTION, 29UL, u_ptr(T_ACT_OFF), 0UL,
                (unsigned long)T_SIGSET_BYTES);
     ck_ret(c, -T_EINVAL, "ARM restorer 在偏移 16：为空则拒");
 }
@@ -15718,7 +16292,7 @@ static void t_arm_nr(t_ctx *c)
 /* 覆盖率补边用例组：喂的是 asm-generic 号（另加两条 ARM 旧号探针），ARM 档的
  * 用例由 t_arm_nr 整组替换 —— 在 ARM 档编进来只会得到「定义了没人调」的告警，
  * 所以与上面分组 1..20 一致：跟着非 ARM 档编。 */
-#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if 1
 static void t_cov_edges(t_ctx *c)
 {
     uint32 fds[2];
@@ -15822,7 +16396,7 @@ static void t_cov_edges(t_ctx *c)
     (void)call(c, T_NR_IOCTL, 1UL, (unsigned long)T_FIONREAD, 0x40UL, 0UL);
     ck_ret(c, -T_EFAULT, "ioctl FIONREAD 输出在窗口外 -EFAULT");
 
-#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if 1
     /* ---- readv / writev：0 长度段、单段超 int32、管道短写 ---- */
     fresh(c);
     g_stat_rc = 0;
@@ -15904,7 +16478,7 @@ static void t_cov_edges(t_ctx *c)
     ck_ret(c, -T_EBADF, "pselect6 写集含未打开的 fd 回 -EBADF");
 #endif
 
-#if (ARKRTOS_USE_PAGING_FILEMAP == 1) && (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if (ARKRTOS_USE_PAGING_FILEMAP == 1)
     /* ---- 可写 fd（仅 FILEMAP 档）：T106 写文件内容经 write_at、ftruncate 失败翻 errno ---- */
     fresh(c);
     g_stat_rc = 0;
@@ -15940,14 +16514,14 @@ static int call6x(t_ctx *c, uint32 nr, unsigned long a0, unsigned long a1,
                   unsigned long a2, unsigned long a3, unsigned long a4,
                   unsigned long a5)
 {
-    c->nr = nr;
+    c->nr = t_nr(nr);
     c->is_linux = 1;
     c->arg[0] = a0;
     c->arg[1] = a1;
     c->arg[2] = a2;
     c->arg[3] = a3;
     c->arg[4] = a4;
-    c->arg[5] = a5;
+    c->arg[5] = t_mmap_off(nr, a5);
     c->ret = 0xDEADBEEFUL;
     c->ret_written = 0;
     return (int)arkrtos_linux_abi_try(c);
@@ -18986,7 +19560,7 @@ static void t_t4(t_ctx *c)
     memset(&g_user[T_STAT_OFF], 0, 128);
     (void)call(c, T_NR_FSTAT, (unsigned long)mfd, u_ptr(T_STAT_OFF), 0UL, 0UL);
     ck_ret(c, 0, "memfd fstat → 0");
-    ck_u((unsigned long)u_get64(T_STAT_OFF + 48u), 2UL, "memfd fstat st_size = 2");
+    ck_u((unsigned long)t_st_size(T_STAT_OFF), 2UL, "memfd fstat st_size = 2");
     (void)call(c, T_NR_FTRUNCATE, (unsigned long)mfd, 5000UL, 0UL, 0UL);
     ck_ret(c, -T_EINVAL, "memfd ftruncate 超容量 → -EINVAL");
     (void)call(c, T_NR_FTRUNCATE, (unsigned long)mfd, 100UL, 0UL, 0UL);
@@ -22383,7 +22957,7 @@ static void t_t24(t_ctx *c)
 #define T_SPLICE_F_MORE     (4u)
 #define T_SPLICE_F_GIFT     (8u)
 
-#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if 1
 static void t_t8(t_ctx *c)
 {
     int32 fds[2];
@@ -22843,7 +23417,7 @@ static void t_t8(t_ctx *c)
 }
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
-#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if 1
 /* ============================================================ T9 批
  * POSIX AIO（io_setup 0 / io_destroy 1 / io_submit 2 / io_cancel 3 /
  * io_getevents 4 / io_pgetevents 292 / io_pgetevents_time64 416）。
@@ -28344,7 +28918,7 @@ static void t_t19(t_ctx *c)
 
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
-#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if 1
 /* ============================================================ T52：io_uring_register
  * 注册表（缓冲区/固定文件/eventfd/probe）+ IOSQE_FIXED_FILE + READ_FIXED/WRITE_FIXED。
  * 判据见 docs/Linux二进制100%兼容-T52-io_uring_register-注册文件表缓冲区eventfd-选型与判据.md §2。 */
@@ -28936,7 +29510,7 @@ static void t_t52(t_ctx *c)
 
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
-#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if 1
 /* ============================================================== T53：io_uring
  * setup 参数/标志 + enter 判序/等待/EXT_ARG/NO_SQARRAY + ENABLE_RINGS。
  * 判据见 docs/Linux二进制100%兼容-T53-io_uring_setup参数与enter判序-flags-CQSIZE-EXT_ARG-NO_SQARRAY-ENABLE_RINGS-选型与判据.md §2。 */
@@ -29641,7 +30215,7 @@ static void t_t53(t_ctx *c)
 
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
-#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if 1
 /* ============================================ T54：io_uring 同步 opcode 扩展
  * FALLOCATE(17) / OPENAT(18) / STATX(21) / FADVISE(24)。判据见
  * docs/Linux二进制100%兼容-T54-io_uring同步opcode-OPENAT-STATX-FALLOCATE-FADVISE-选型与判据.md §2。 */
@@ -30142,7 +30716,7 @@ static void t_t54(t_ctx *c)
 
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
-#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if 1
 /* ============================================ T55：io_uring 同步 opcode 扩展
  * MADVISE(25) / OPENAT2(28) / RENAMEAT(35) / UNLINKAT(36) / MKDIRAT(37) /
  * SYMLINKAT(38) / LINKAT(39)。判据见
@@ -30992,7 +31566,7 @@ static void t_t55(t_ctx *c)
 
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
-#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if 1
 /* ============================================ T56：io_uring 同步 opcode 扩展
  * FSETXATTR(41) / SETXATTR(42) / FGETXATTR(43) / GETXATTR(44)。判据见
  * docs/Linux二进制100%兼容-T56-io_uring同步opcode-FSETXATTR-SETXATTR-FGETXATTR-GETXATTR-选型与判据.md §2。 */
@@ -32758,7 +33332,7 @@ static void t_t58(t_ctx *c)
 
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
-#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if 1
 /* ============================================ T59：io_uring 同步 opcode 扩展
  * FILES_UPDATE(20) / FIXED_FD_INSTALL(54) / FTRUNCATE(55)。判据见
  * docs/Linux二进制100%兼容-T59-io_uring同步opcode-FILES_UPDATE-FIXED_FD_INSTALL-FTRUNCATE-选型与判据.md §2。 */
@@ -33693,7 +34267,7 @@ static void t_t59(t_ctx *c)
 
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
-#if (ARKRTOS_USE_LINUX_SELECT == 1) && (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
 /* ============================================ T60：io_uring 同步 opcode 扩展
  * EPOLL_CTL(29) 真实现（复用 T37 epoll 对象与 ET/ONESHOT 语义）。
  * 判据见 docs/Linux二进制100%兼容-T60-io_uring同步opcode-EPOLL_CTL-选型与判据.md §2。 */
@@ -34108,7 +34682,7 @@ static void t_t60(t_ctx *c)
 }
 #endif /* ARKRTOS_USE_LINUX_SELECT == 1 && ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
-#if (ARKRTOS_USE_LINUX_SOCKET == 1) && (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
 /* ============================================ T61：io_uring 同步 opcode 扩展
  * SOCKET(45) 受限真实现（仅 SOCKET 档编入）。
  * 判据见 docs/Linux二进制100%兼容-T61-io_uring同步opcode-SOCKET-选型与判据.md §2。 */
@@ -34628,7 +35202,7 @@ static void t_t61(t_ctx *c)
 }
 
 
-#if (ARKRTOS_USE_LINUX_SOCKET == 1) && (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if (ARKRTOS_USE_LINUX_SOCKET == 1)
 /* ============================================ T62：io_uring 同步 opcode 扩展
  * SEND(26) / RECV(27) 受限真实现（仅 SOCKET 档编入）。
  * 判据见 docs/Linux二进制100%兼容-T62-io_uring同步opcode-SEND-RECV-选型与判据.md §2。 */
@@ -37870,7 +38444,7 @@ static void t_t65(t_ctx *c)
 
 #endif /* ARKRTOS_USE_LINUX_SOCKET == 1 && ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
-#if (ARKRTOS_USE_LINUX_SELECT == 1) && (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if (ARKRTOS_USE_LINUX_SELECT == 1)
 /* ============================================ T66：io_uring 异步族核心
  * POLL_ADD(6) / POLL_REMOVE(7) 受限真实现（仅 SELECT 档编入）。
  * 判据见 docs/Linux二进制100%兼容-T66-io_uring同步opcode-POLL_ADD-POLL_REMOVE-选型与判据.md §2。 */
@@ -38646,7 +39220,7 @@ static void t_t66(t_ctx *c)
 
 #endif /* ARKRTOS_USE_LINUX_SELECT == 1 && ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
-#if (ARKRTOS_USE_LINUX_SELECT != 1) && (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if (ARKRTOS_USE_LINUX_SELECT != 1)
 /* T66：非 SELECT 档 POLL_ADD(6)/POLL_REMOVE(7) 未编入 -> 单条 -EINVAL flags=0。 */
 static void t_t66_off(t_ctx *c)
 {
@@ -38697,7 +39271,7 @@ static void t_t66_off(t_ctx *c)
 }
 #endif
 
-#if (ARKRTOS_USE_LINUX_SOCKET != 1) && (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if (ARKRTOS_USE_LINUX_SOCKET != 1)
 /* T65：非 SOCKET 档 SEND_ZC(47)/SENDMSG_ZC(48) 未编入 -> 单条 -EINVAL。 */
 static void t_t65_off(t_ctx *c)
 {
@@ -38731,7 +39305,7 @@ static void t_t65_off(t_ctx *c)
 }
 #endif
 
-#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if 1
 /* ================================================== T67：io_uring 异步族核心
  * TIMEOUT(11) / TIMEOUT_REMOVE(12) 真实现（八档全编入）。
  * 判据见 docs/Linux二进制100%兼容-T67-io_uring异步族核心-TIMEOUT-TIMEOUT_REMOVE-选型与判据.md §2。 */
@@ -39420,7 +39994,7 @@ static void t_t67(t_ctx *c)
 }
 #endif
 
-#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if 1
 /* ================================================== T68：io_uring 异步族核心
  * ASYNC_CANCEL(14) —— 取消本层 pending timeout 表与 SELECT 档 poll 表的条目
  * （八档全编入；poll 部分仅 SELECT 档）。判据见
@@ -40199,7 +40773,7 @@ static void t_t68(t_ctx *c)
 }
 #endif
 
-#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if 1
 /* ================================================== T69：io_uring 同步 opcode 扩展
  * BIND(56) / LISTEN(57) 受限真实现（仅 SOCKET 档编入）。
  * 判据见 docs/Linux二进制100%兼容-T69-io_uring同步opcode扩展-BIND-LISTEN-选型与判据.md §2。 */
@@ -43017,7 +43591,7 @@ static void t_t72(t_ctx *c)
 
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
-#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if 1
 /* ================================================== T73：io_uring 异步族核心
  * FUTEX_WAIT(51) / FUTEX_WAKE(52) / FUTEX_WAITV(53) 受限真实现（八档全编入）。
  * 判据见 docs/Linux二进制100%兼容-T73-io_uring异步族核心-FUTEX_WAIT-FUTEX_WAKE-FUTEX_WAITV-选型与判据.md §2。 */
@@ -46493,7 +47067,7 @@ static void t_t74(t_ctx *c)
 }
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
-#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if 1
 /* ================================================================ T75：fanotify 受限真实现
  * 判据见 docs/Linux二进制100%兼容-T75-fanotify受限真实现-选型与判据.md：
  *   init 判序（admin/no-report/白名单/组合/event_f_flags/MNT/池满）、
@@ -50371,7 +50945,7 @@ static void t_t78(t_ctx *c)
 
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
-#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if 1
 /* ================================================== T29：landlock(444/445/446)
  * 受限真实现：只拦 lx_open_core 的文件 open 入口、只认 READ_FILE/WRITE_FILE 两位、
  * 只认 PATH_BENEATH 规则、ABI 版本=1。判据见
@@ -54241,7 +54815,7 @@ static unsigned long t35_size(t_ctx *c, int32 fd)
     memset(&g_user[T_STAT_OFF], 0, 128);
     (void)call(c, T_NR_FSTAT, (unsigned long)fd, u_ptr(T_STAT_OFF), 0UL, 0UL);
     ck_ret(c, 0, "T35: fstat(fd) -> 0");
-    return (unsigned long)u_get64(T_STAT_OFF + 48u);
+    return (unsigned long)t_st_size(T_STAT_OFF);
 }
 
 static void t35_pipe(t_ctx *c, int32 *out_r, int32 *out_w)
@@ -56987,7 +57561,7 @@ static void t_t42(t_ctx *c)
 
 /* T43：openat2 路径解析约束（RESOLVE_BENEATH / IN_ROOT / NO_XDEV / CACHED）。
  * 挂载表桩默认 {"/", "/dev"}，跨挂载用例再 add("/mnt/nor")。 */
-#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if 1
 static void stub_mounts_reset(void)
 {
     g_stub_mount_count = 2u;
@@ -58177,7 +58751,7 @@ static void t_t45(t_ctx *c)
  * 位常量显式写出（1u<<30、1u<<31、1u<<(sig-1)），不硬编码整份屏蔽字。 */
 static void t_t46(t_ctx *c)
 {
-    uint32 w[4];
+    uint32 w[6];
     const uint32 nod   = (1u << 30);
     const uint32 rst   = (1u << 31);
     const uint32 bit12 = (1u << (12u - 1u));   /* SIGUSR2 */
@@ -58191,11 +58765,11 @@ static void t_t46(t_ctx *c)
     (void)call(c, T_NR_RT_SIGACTION, 12UL, 0UL, u_ptr(T_OLD_OFF),
                (unsigned long)T_SIGSET_BYTES);
     ck_ret(c, 0, "T46 判据1: 查询 sigaction");
-    u_get(T_OLD_OFF, w, 16u);
-    ck(w[0] == (uint32)T_HANDLER, "T46 判据1: handler 原样");
-    ck((w[1] & nod) != 0u, "T46 判据1: flags 仍含 SA_NODEFER");
-    ck(w[2] == (uint32)T_RESTORER, "T46 判据1: restorer 原样");
-    ck(w[3] == bit10, "T46 判据1: mask 原样");
+    u_get(T_OLD_OFF, w, T_ACT_BYTES);
+    ck(w[T_ACTW_H] == (uint32)T_HANDLER, "T46 判据1: handler 原样");
+    ck((w[T_ACTW_F] & nod) != 0u, "T46 判据1: flags 仍含 SA_NODEFER");
+    ck(w[T_ACTW_R] == (uint32)T_RESTORER, "T46 判据1: restorer 原样");
+    ck(w[T_ACTW_M] == bit10, "T46 判据1: mask 原样");
 
     /* 判据2：带 SA_NODEFER 投递一次，屏蔽字不含自身位 */
     fresh(c);
@@ -58258,11 +58832,11 @@ static void t_t46(t_ctx *c)
     (void)call(c, T_NR_RT_SIGACTION, 12UL, 0UL, u_ptr(T_OLD_OFF),
                (unsigned long)T_SIGSET_BYTES);
     ck_ret(c, 0, "T46 判据5: 投递后查询 sigaction");
-    u_get(T_OLD_OFF, w, 16u);
-    ck(w[0] == 0u, "T46 判据5: handler 已重置为 SIG_DFL");
-    ck((w[1] & rst) != 0u, "T46 判据5: flags 仍含 SA_RESETHAND");
-    ck(w[2] == (uint32)T_RESTORER, "T46 判据5: restorer 原样");
-    ck(w[3] == bit10, "T46 判据5: mask 原样");
+    u_get(T_OLD_OFF, w, T_ACT_BYTES);
+    ck(w[T_ACTW_H] == 0u, "T46 判据5: handler 已重置为 SIG_DFL");
+    ck((w[T_ACTW_F] & rst) != 0u, "T46 判据5: flags 仍含 SA_RESETHAND");
+    ck(w[T_ACTW_R] == (uint32)T_RESTORER, "T46 判据5: restorer 原样");
+    ck(w[T_ACTW_M] == bit10, "T46 判据5: mask 原样");
 
     /* 判据6：SA_RESETHAND 第二次投递走默认动作，不再进旧 handler */
     fresh(c);
@@ -58305,9 +58879,9 @@ static void t_t46(t_ctx *c)
        "T46 判据7: 屏蔽字不含自身位");
     (void)call(c, T_NR_RT_SIGACTION, 12UL, 0UL, u_ptr(T_OLD_OFF),
                (unsigned long)T_SIGSET_BYTES);
-    u_get(T_OLD_OFF, w, 16u);
-    ck(w[0] == 0u, "T46 判据7: handler 重置");
-    ck((w[1] & (rst | nod)) == (rst | nod),
+    u_get(T_OLD_OFF, w, T_ACT_BYTES);
+    ck(w[T_ACTW_H] == 0u, "T46 判据7: handler 重置");
+    ck((w[T_ACTW_F] & (rst | nod)) == (rst | nod),
        "T46 判据7: flags 两个位都保留");
     c->reg[T_UREG_ERA] = 0x00001234UL;
     g_exit_calls = 0;
@@ -58339,9 +58913,9 @@ static void t_t46(t_ctx *c)
        "T46 判据8: SA_SIGINFO | SA_NODEFER 不含自身位");
     (void)call(c, T_NR_RT_SIGACTION, 12UL, 0UL, u_ptr(T_OLD_OFF),
                (unsigned long)T_SIGSET_BYTES);
-    u_get(T_OLD_OFF, w, 16u);
-    ck(w[0] == (uint32)T_HANDLER, "T46 判据8: 无 RESETHAND 时 handler 保留");
-    ck((w[1] & (T_SA_SIGINFO | nod)) == (T_SA_SIGINFO | nod),
+    u_get(T_OLD_OFF, w, T_ACT_BYTES);
+    ck(w[T_ACTW_H] == (uint32)T_HANDLER, "T46 判据8: 无 RESETHAND 时 handler 保留");
+    ck((w[T_ACTW_F] & (T_SA_SIGINFO | nod)) == (T_SA_SIGINFO | nod),
        "T46 判据8: flags 保留 SA_SIGINFO | SA_NODEFER");
 
     fresh(c);
@@ -58359,9 +58933,9 @@ static void t_t46(t_ctx *c)
          "T46 判据8: a2 = ucontext（组合重置）");
     (void)call(c, T_NR_RT_SIGACTION, 12UL, 0UL, u_ptr(T_OLD_OFF),
                (unsigned long)T_SIGSET_BYTES);
-    u_get(T_OLD_OFF, w, 16u);
-    ck(w[0] == 0u, "T46 判据8: SA_SIGINFO | SA_RESETHAND 同样重置");
-    ck((w[1] & (T_SA_SIGINFO | rst)) == (T_SA_SIGINFO | rst),
+    u_get(T_OLD_OFF, w, T_ACT_BYTES);
+    ck(w[T_ACTW_H] == 0u, "T46 判据8: SA_SIGINFO | SA_RESETHAND 同样重置");
+    ck((w[T_ACTW_F] & (T_SA_SIGINFO | rst)) == (T_SA_SIGINFO | rst),
        "T46 判据8: flags 保留两位");
 
     /* 判据9：rt_sigreturn 恢复投递前那份屏蔽字（SA_NODEFER 不破坏恢复语义） */
@@ -58406,9 +58980,9 @@ static void t_t46(t_ctx *c)
     /* 查询走 ERA 写回探测（不碰 SP），交付仍失败，不会提前消耗 pending */
     (void)call(c, T_NR_RT_SIGACTION, 12UL, 0UL, u_ptr(T_OLD_OFF),
                (unsigned long)T_SIGSET_BYTES);
-    u_get(T_OLD_OFF, w, 16u);
-    ck(w[0] == (uint32)T_HANDLER, "T46 判据10: 失败后 handler 仍原值");
-    ck((w[1] & rst) != 0u, "T46 判据10: flags 仍含 SA_RESETHAND");
+    u_get(T_OLD_OFF, w, T_ACT_BYTES);
+    ck(w[T_ACTW_H] == (uint32)T_HANDLER, "T46 判据10: 失败后 handler 仍原值");
+    ck((w[T_ACTW_F] & rst) != 0u, "T46 判据10: flags 仍含 SA_RESETHAND");
     c->set_reg_fail = -1;
     (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
     ck_u(c->reg[T_UREG_ERA], T_HANDLER, "T46 判据10: pending 保留，下次投递成功");
@@ -58428,8 +59002,8 @@ static void t_t46(t_ctx *c)
     g_frame_bytes = T_FRAME_BYTES;
     (void)call(c, T_NR_RT_SIGACTION, 12UL, 0UL, u_ptr(T_OLD_OFF),
                (unsigned long)T_SIGSET_BYTES);
-    u_get(T_OLD_OFF, w, 16u);
-    ck(w[0] == (uint32)T_HANDLER, "T46 判据10: 帧失败后 handler 仍原值");
+    u_get(T_OLD_OFF, w, T_ACT_BYTES);
+    ck(w[T_ACTW_H] == (uint32)T_HANDLER, "T46 判据10: 帧失败后 handler 仍原值");
     (void)call(c, T_NR_GETPID, 0UL, 0UL, 0UL, 0UL);
     ck_u(c->reg[T_UREG_ERA], T_HANDLER, "T46 判据10: 帧恢复后补投递成功");
 
@@ -58444,8 +59018,8 @@ static void t_t46(t_ctx *c)
     ck(g_exit_calls == 0, "T46 边界7: 不触发默认动作");
     (void)call(c, T_NR_RT_SIGACTION, 12UL, 0UL, u_ptr(T_OLD_OFF),
                (unsigned long)T_SIGSET_BYTES);
-    u_get(T_OLD_OFF, w, 16u);
-    ck(w[0] == 1u, "T46 边界7: handler 仍是 SIG_IGN");
+    u_get(T_OLD_OFF, w, T_ACT_BYTES);
+    ck(w[T_ACTW_H] == 1u, "T46 边界7: handler 仍是 SIG_IGN");
     fresh(c);
 }
 
@@ -64828,9 +65402,15 @@ static void t_t82_body(t_ctx *c)
     (void)t82_map(c, fd, 4096UL, (unsigned long)T_PROT_WRITE,
                   (unsigned long)T_MAP_PRIVATE, 0UL);
     ck_ret(c, -T_EINVAL, "T82 判据1: prot 不含 READ -> -EINVAL");
+#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
+    t_call_mmap_pgnr(c, 4096UL, (unsigned long)T_PROT_READ,
+                     (unsigned long)T_MAP_PRIVATE, (unsigned long)fd, 0x100000UL);
+    ck_ret(c, -T_EINVAL, "T82 判据1: mmap2 页号溢出 32 位字节偏移 -> -EINVAL");
+#else
     (void)t82_map(c, fd, 4096UL, (unsigned long)T_PROT_READ,
                   (unsigned long)T_MAP_PRIVATE, 0x10UL);
     ck_ret(c, -T_EINVAL, "T82 判据1: offset 非页对齐 -> -EINVAL");
+#endif
     (void)t82_map(c, fd, 0UL, (unsigned long)T_PROT_READ,
                   (unsigned long)T_MAP_PRIVATE, 0UL);
     ck_ret(c, -T_EINVAL, "T82 判据1: len=0 -> -EINVAL");
@@ -81137,14 +81717,14 @@ static void __attribute__((unused)) t103_call6(t_ctx *c, uint32 nr,
     unsigned long a0, unsigned long a1, unsigned long a2, unsigned long a3,
     unsigned long a4, unsigned long a5)
 {
-    c->nr = nr;
+    c->nr = t_nr(nr);
     c->is_linux = 1;
     c->arg[0] = a0;
     c->arg[1] = a1;
     c->arg[2] = a2;
     c->arg[3] = a3;
     c->arg[4] = a4;
-    c->arg[5] = a5;
+    c->arg[5] = t_mmap_off(nr, a5);
     c->ret = 0xDEADBEEFUL;
     c->ret_written = 0;
     (void)arkrtos_linux_abi_try(c);
@@ -84514,11 +85094,10 @@ int main(void)
     ck(sizeof(unsigned long) == 4u, "宿主字宽 4 字节");
 
 #if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)
-    /* ARM 档整体换一组用例：上面那些用例喂的是 asm-generic 号，在 ARM 上
-     * 每个号都指向另一个系统调用，跑出来的红不是被测实现的错。两档各有一个
-     * 读数（marker 不同），coverage 按行号并集合并。 */
+    /* ARM 档先跑 ARM 原号探针（t_arm_nr），再与 asm-generic 档共用通用用例
+     * （号经 t_nr 翻成 ARM 硬件号）。 */
     t_arm_nr(&c);
-#else
+#endif
     t_entry(&c);
     t_exit(&c);
     t_open_close(&c);
@@ -84553,7 +85132,7 @@ int main(void)
     t_t25(&c);
     t_t26(&c);
     t_t7(&c);
-#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if 1
     t_t8(&c);
     t_t9(&c);
     t_t10(&c);
@@ -84621,7 +85200,7 @@ int main(void)
     t_events(&c);
     t_t36(&c);
     t_t37(&c);
-#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if 1
     t_t60(&c);
     t_t66(&c);
 #endif
@@ -84629,7 +85208,7 @@ int main(void)
 #if (ARKRTOS_USE_LINUX_SOCKET == 1)
     t_socket(&c);
     t_sendmsg(&c);
-#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)
+#if 1
     t_t61(&c);
     t_t62(&c);
     t_t63(&c);
@@ -84706,7 +85285,6 @@ int main(void)
     t_filemap(&c);
     t_filemap_edge(&c);
 #endif
-#endif /* ARKRTOS_LINUX_ABI_ARM_EABI == 1 */
 
     if(g_fails != 0)
     {
