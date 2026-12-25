@@ -17,13 +17,13 @@
   - `{216, LX_SYS_SETFSUID}` / `{217, LX_SYS_SETFSGID}`：ARM 的 32 位身份族是 `setfsuid32`=**215**、`setfsgid32`=**216**；217 已被 `getdents64` 占用（同一 hw 两个 canon，线性查表取先出现者 → `setfsgid` 被 `getdents64` 顶掉，`setfsuid` 写成 216 会命中 `setfsgid`）。
   - `{183, LX_SYS_SETHOSTNAME}` / `{184, LX_SYS_SETDOMAINNAME}`：ARM 头文件里 183=`getcwd`、184=`capget`；`sethostname`=**74**、`setdomainname`=**121**。
   - （`{191, GETRLIMIT}`=`ugetrlimit`、`{327, NEWFSTATAT}`=`fstatat64`、`{140, LLSEEK}`=`_llseek`、`{192, MMAP2_PG}`=`mmap2`、`ARM_*` 伪号与 `RT_SIGSUSPEND`=72 是**有意**的写法，不动。）
-- **测试侧缺口**：`t_arm_nr` 用 `A_NR_*`（ARM 硬件号，124 checks，约 40 个号）；通用用例全部在 `#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)` 内（25 处独立守卫 + 6 处复合守卫），`main()` 在 ARM 档只调 `t_arm_nr(&c);`。原型验证（`/d/Aitools/tmp/t118/arm_proto.c`，临时件不入库）已证明：加 canon→ARM hw 翻译层后通用 14.5k 断言能在 ARM 档**编译并运行**，红集中在两类可修问题——缺号（`-ENOSYS`）与布局差异（ARM `struct stat64` 96 字节 / ARM `sigaction` 20 字节掩码在 flags 前 / `rlimit` 两格 4 字节 / `sysinfo` 64 字节 / seccomp `AUDIT_ARCH` 0x40000028 / `mmap2` 页号偏移）。
+- **测试侧缺口**：`t_arm_nr` 用 `A_NR_*`（ARM 硬件号，124 checks，约 40 个号）；通用用例全部在 `#if (ARKRTOS_LINUX_ABI_ARM_EABI != 1)` 内（25 处独立守卫 + 6 处复合守卫），`main()` 在 ARM 档只调 `t_arm_nr(&c);`。原型验证（临时副本，不入库）已证明：加 canon→ARM hw 翻译层后通用 14.5k 断言能在 ARM 档**编译并运行**，红集中在两类可修问题——缺号（`-ENOSYS`）与布局差异（ARM `struct stat64` 96 字节 / ARM `sigaction` 20 字节掩码在 flags 前 / `rlimit` 两格 4 字节 / `sysinfo` 64 字节 / seccomp `AUDIT_ARCH` 0x40000028 / `mmap2` 页号偏移）。
 - **实现侧 ARM 分支已存在（只读核实，均在 `#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)` 内）**：`LX_ST_NATIVE = LX_ST_ARM64`（96 字节布局 `lx_stat_fill`）、`LX_ACT_*`（20 字节，`handler@0/mask@4/flags@12/restorer@16`）、`LX_RLIM_NATIVE_W=4`、`lx_sysinfo` 64 字节分支、`LX_SECCOMP_AUDIT_ARCH`、`s_mmap_off_pages`（mmap2 页号×4096，mmap/file 两处）、`lx_arm_set_tls`/`lx_arm_cacheflush`。本批先把号表补齐把路打通；若通用用例暴露 ARM 分支**实现缺陷**，属本批范围（如实登记，不许改断言迁就实现——除非用例的期望值本身是按 asm-generic 布局写死的，那属于第 B 项的布局适配）。
 
 ### 1.2 诚实边界
 
 1. **改动范围**：`kernelsrc/src/arkrtos_linux_abi.c`（仅 `s_arm_nr[]` 增补 + 3 组错号修正；如暴露 ARM 分支实现缺陷可在本批修正并单列）、`kernelsrc/tests/test_linux_abi_host.c`（T118 段：翻译层、`raw_call`、去 ARM 守卫、布局适配）、文档（本判据、README 索引、已知限制 zh/en、欠账盘点 blob 法、路线图 1 行）。不改 `tools/coverage_gate.py`、`tools/coverage_baseline.json`、不 `--update`、不改档位集合、不改 `example/`。
-2. **号表依据**：只以本地 `D:/Aitools/src/la32r-qemu/linux-headers/asm-arm/unistd-common.h`（392 条）+ 本地 `asm-generic/unistd.h`（424+ 统一号段）+ 实现里已存在的规范号（如 `FCHMODAT2`=452）为准，**不凭记忆编号**；每条新增/修正写入 §4.1 并附依据。
+2. **号表依据**：只以本地 ARM 头文件 `asm-arm/unistd-common.h`（392 条）+ 本地 `asm-generic/unistd.h`（424+ 统一号段）+ 实现里已存在的规范号（如 `FCHMODAT2`=452）为准，**不凭记忆编号**；每条新增/修正写入 §4.1 并附依据。
 3. **翻译层是测试侧独立副本**：测试侧的 canon→ARM hw 表**独立书写**（与实现表同值不同源，同「号表另写一份」的既有约定），这样实现表改错时测试会红而不是跟着一起错；`t_arm_nr` 原有 124 checks 传的是 ARM 硬件号，改用**不翻译**的 `raw_call*`，原有断言/期望值/文案不动。
 4. **不改冻结判据数值**：T112–T117 及其他既有文档 §2 原文不动；本批只按 §4 回填读数；不删/放宽既有断言；不造桩伪造端口返回。
 5. **不声称 100%**：ARM 档即使补号后仍有 ARM 私有号语义（如 `__ARM_NR_cacheflush` 在宿主上回 -ENOSYS）与编译器/目标差异；覆盖率读数是 13 档并集口径，不把「单档 ≥90%」写成「100%」。
@@ -108,7 +108,7 @@
    - 未映射号计数：原期望 `stat(OTHER)=5`（90/403/422/0x0F0001/0x0F0006 五个都未映射）→ 现 `3`（只剩 90/0x0F0001/0x0F0006 未映射；403 已进表、422 `futex_time64` 进表后走分派层的 unsup/未实现分支回 `-ENOSYS`，不再计 `OTHER`）。文案随之改写。
    - 其余 122 条断言（含 `mmap2` 页号、`sigaction` 20 字节、`statx`、`sysinfo` 64 字节、`uname`/`clock_gettime` 号）原样不动。
 3. **`mmap2` 语义差异**：ARM 的 `mmap2` 偏移是页号，ABI 上不存在「offset 非页对齐」的输入；「非页对齐 → -EINVAL」这条断言在 ARM 档按同一前置校验的等价边界（页号溢出 32 位字节偏移 `-EINVAL`）验证，非 ARM 档保留原文。
-4. **反假绿口径**：不删/放宽既有断言（除上述 2 条已登记的 `t_arm_nr` 偏差）；不新增桩或伪造端口返回；不改 `tools/coverage_gate.py`、`tools/coverage_baseline.json`、不改档位集合；临时副本/探针脚本/日志（`/d/Aitools/tmp/...` 口径，不入库）不提交；只推 `origin master`。
+4. **反假绿口径**：不删/放宽既有断言（除上述 2 条已登记的 `t_arm_nr` 偏差）；不新增桩或伪造端口返回；不改 `tools/coverage_gate.py`、`tools/coverage_baseline.json`、不改档位集合；临时副本/探针脚本/日志不入库、不提交；只推 `origin master`。
 5. **未跑的全量门禁（待用户确认）**：全量 `ci_gate.py` 与 `coverage_gate.py` 全模块门禁**未跑**（Gate 权限规则：全量/覆盖率并集须用户明确许可）；本批只跑局部检查（两 ARM 档 + 13 档并集测量 + 改动文件十二条告警选项 + 编码/换行/索引检查）。
 6. **工作区状态核对**：提交后主工作区 `git status --porcelain` 行数与 `grep -c "^ M"` 按用户 WIP 实际核对（用户 WIP 原样保留；`docs/欠账盘点.md` 走 blob 法，工作树用户 WIP 未动）；本批冻结提交与实现/回填提交均逐文件 `git add`，绝不 `git add .`/`-A`。
 7. **不声称 100%**：ARM 档 91.22%/91.38% 是「单档 ≥90%」判据达成，不等于 ARM 语义 100%（ARM 私有号 `cacheflush`/`set_tls` 在宿主上仍 -ENOSYS，目标板差异是已声明边界）。
