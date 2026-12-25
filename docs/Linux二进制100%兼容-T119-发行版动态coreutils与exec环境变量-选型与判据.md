@@ -65,4 +65,78 @@ shell 的 `exec` 也传不了环境变量。
 
 ## 4. 实现附记（读数后填写，不改 §2 判据数值）
 
-（待回填）
+### 4.1 实现改动
+
+1. **exec 环境变量**（`kernelsrc/include/arkrtos_elf.h`、`kernelsrc/src/arkrtos_elf.c`、`kernelsrc/shell/arkrtos_shell_mod.c`、`kernelsrc/tests/test_shell_mod_host.c`）
+   - 新增 `arkrtos_elf_exec_space_env(path, argc, argv, envn, envp, p_space)`：`envn/envp` 交给既有 `elf_load()` 铺到新程序栈（argv 之后、auxv 之前），数量上限 16、单项 < 256 B，校验在动窗口之前完成；`arkrtos_elf_exec_space()` 改为转调 `envn=0, envp=0`，既有行为逐字节不变；关档宏同步补 `arkrtos_elf_exec_space_env`（回 -1）。
+   - shell `exec` 按 `env(1)` 写法解析前缀赋值：`=` 之前不含 `/` 且键非空的项算环境变量，原样 `KEY=VALUE` 传给装载器；第一个非赋值项是程序路径，其后参数原样传给程序；超过 16 条、只有赋值没有路径分别报错；usage 文案同步。
+   - 宿主 `test_shell_mod_host.c` 新增 `t_exec_env_prefix`（前缀解析、上限、缺路径、旧用法不变）。
+
+2. **`st_ino` / `stx_ino` 路径身份**（`kernelsrc/src/arkrtos_linux_abi.c`、`kernelsrc/tests/test_linux_abi_host.c`）——超 §1.2.1 预设的「补语义」一项，单列：
+   - `st_ino` 由恒 0 改为「规范化绝对路径的 FNV-1a 64 位哈希」（算出 0 改 1；无路径身份的标准流 / memfd 仍 0）；同一路径经 `stat`/`fstat`/`newfstatat`/ARM stat 族/`statx` 得到同一值；`getdents64` 的 `d_ino` 用「目录路径 + 名字」拼出的绝对路径算，与直接 stat 一致；改名后变、硬链接分不出（已知限制边界①同步改写）。
+   - `statx` 的 `stx_ino@32` 同口径，`stx_mask` 置 `STATX_INO(0x100)`，`stx_dev_major@136 = 0`、`stx_dev_minor@140 = 1`（与 `st_dev = 1 = makedev(0,1)` 一致）；`io_uring` 的 `STATX` opcode 走同一对 `lx_statx_lookup`/`lx_statx_emit`，同步改签名。
+   - 根因（QEMU 实测）：loongarch64 glibc 的 stat/fstat 走 `statx(291)`；`ld.so` 的 `_dl_map_object_from_fd()` 用 fstat 的 dev+ino 与已加载对象的 `l_file_id` 比对判重，两者恒 0 时 `libc.so.6` 与主程序身份相同 → 复用主程序映射、libc 从未加载 → 三个动态程序全部 127。修完后 libc 真加载（cat 的 `lxstat` handled 由 3 变 34、mprotect=4）。
+   - 宿主断言按 §1.2.2 不删不放宽：原「stx_ino 如实 0」升级为「= `t_ino_of(path)`」+ 同路径两次一致 + `/b.txt` 不同 + 标准流 0 + `AT_EMPTY_PATH` 取 fd 路径身份 + ARM stat64 `st_ino@32`；ARM 档 `t_st_tail`/`t_st_unused` 的偏移从 88..95（原 st_ino 位）移到 8..15 的未用区。
+
+3. **QEMU 窗口大小开关**（`board/qemu_loongarch64/arkrtos_board_config.h`）
+   - `ARKRTOS_QEMU_APP_SIZE` 加 `#ifndef` 守卫，默认仍 4 MB（默认档逐字节不变）；动态档 `EXTRA_CFLAGS` 给 `-DARKRTOS_QEMU_APP_SIZE=0x800000u`（8 MB，4 条 STLB way，port 上限 6 条；`ARKRTOS_ELF_WINDOW_SIZE` 自动跟随）。
+   - 原因（QEMU 实测）：4 MB 窗口 = 主镜像区 1 MB + 解释器区 1 MB + 堆区 1.875 MB，glibc 2.43 `libc.so.6` 的常驻段 1.75 MB 占掉几乎全部堆区，glibc malloc 申请 1 MB 匿名 mmap 返回 `-ENOMEM`（`cat: memory exhausted`，exit 1，`lxstat` fail ring 5 条 `mmap ret -12 len 0x100000 prot 3`）。动态档 `WIN_VA = 0x120000000` 使低端 `ARKRTOS_QEMU_APP_UART = 0x024021E0` 不与窗口 VA 重叠，8 MB 可安全使用；帧池 4096 帧 / 16 MB 不变，按需缺页只落触达页。
+
+4. **动态档补开 `ARKRTOS_USE_LINUX_SCHED=1`**（只加在 `EXTRA_CFLAGS`，默认档仍 0）
+   - 原因：`sort` 调 `sched_getscheduler(120)` 与 `sched_getaffinity(123)`，开关关闭时落默认分支 `-ENOSYS`（`sort` 的 `lxstat` `enosys=3`，违反 §2.3）；开档后走 U-28 既有实现（`sched_getaffinity` 只认 CPU0），`enosys` 归 0。`ARKRTOS_USE_SCHED_DEADLINE` 保持 0。
+
+5. **签名门（如实登记，与 §1.2.3「默认 0」的预设不同）**
+   - `board/qemu_loongarch64/arkrtos_board_config.h` 无条件 `ARKRTOS_USE_EXEC_SIGN=1`，QEMU 板级无法在不动板级文件的前提下关掉它；实跑用的 5 个二进制是原件经 `tools/sign_payload.py sign` 在临时目录生成的副本（尾部追加 32 B HMAC-SHA256，幂等、不改原件）。未改板级 `EXEC_SIGN` 默认值。
+
+### 4.2 样本与签名副本 sha256
+
+| 文件 | 原件大小 | 原件 sha256 | 签名副本大小 | 签名副本 sha256 |
+|---|---|---|---|---|
+| `ld-linux-loongarch-lp64d.so.1`（libc6 2.43-9 loong64） | 201 280 | `e8ce26a0eaecb95a05a402193654b0d0252857bc223e050bb2809682bc602b66` | 201 312 | `bf2e663f4455e73d734bd43befe1964ccd4bc6fd942ab4fee484abfd92f87762` |
+| `libc.so.6`（同上） | 1 853 352 | `69ee41612864715f5049b95b023c4432099d58ce9592f8082da1bbc3ca79e759` | 1 853 384 | `03f8374450b12cd52875c152d4979379c1ceb48c2accca2a3a1cc40eb533a2e2` |
+| `cat`（coreutils 9.12-0.3 loong64） | 67 952 | `047adebf81eba822d572e1715b852208ee34e5d79b98a9ecd02d3084c6055662` | 67 984 | `77a6b55cf75eca85bab7441a0c65906fe265eb723b869201a3ed58f95da9a24d` |
+| `sort`（同上） | 199 320 | `424e6bcfae3c5f48765d626b8faa0be960484fdffbf6db7d05a3d289e7a28308` | 199 352 | `f00af75e97786b9ea19a8f6e41bd41c5b129eb0da642bbecf4caf1bae5757945` |
+| `seq`（同上） | 133 448 | `f8b700291f53d6d1af7b65058827da2aba3599a6d841ed6683062d076bee7854` | 133 480 | `4a7843a912e52671e8b5c544c27dd06f5c1ef6107b0f04fb242668002018eedf` |
+
+副本与原件只差尾部 32 B 签名（大小均 +32）；`lines.txt` 20 B（`apple`/`banana`/`cherry` 三行）；`hello.txt` 17 B（`ark la64 vfs ok`，卷上预置，未改）。
+
+### 4.3 QEMU 实跑读数（L2，2026-12-26）
+
+镜像：动态档 `EXTRA_CFLAGS` = `-DARKRTOS_USE_DYNLOAD=1 -DARKRTOS_LINUX_ABI_SYSSTAT=1 -DARKRTOS_USE_PAGING_FILEMAP=1 -DARKRTOS_USE_PAGING_DEMAND=1 -DARKRTOS_QEMU_APP_SIZE=0x800000u -DARKRTOS_USE_LINUX_SCHED=1 -include interp_root_probe.h`（`ARKRTOS_ELF_INTERP_ROOT = "/mnt/ram"`），`WIN_VA = 0x120000000`，0 warning，镜像 4 914 720 B。卷上布局：`/mnt/ram/lib64/ld-linux-loongarch-lp64d.so.1`、`/mnt/ram/libc.so.6`、`/mnt/ram/{cat,sort,seq}`、`/mnt/ram/lines.txt`（`hello.txt` 预置）。
+
+| # | 命令 | 输出 | 退出码 | `[lxstat]` |
+|---|---|---|---|---|
+| 1 | `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/cat /mnt/ram/hello.txt` | `ark la64 vfs ok` | 0 | `handled=34 enosys=0 efault=0 other=1 mprotect=4` |
+| 2 | `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/seq 1 5` | `1`..`5` 五行 | 0 | `handled=26 enosys=0 efault=0 other=1 mprotect=4` |
+| 3 | `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/sort /mnt/ram/lines.txt` | `apple`/`banana`/`cherry` | 0 | `handled=97 enosys=0 efault=0 other=5 mprotect=4` |
+| 4 | `exec /mnt/ram/cat /mnt/ram/hello.txt`（无 `LD_LIBRARY_PATH`） | `ld.so`: `error while loading shared libraries: libc.so.6: cannot open shared object file: No such file or directory` | 127 | `handled=3 enosys=0 efault=0 other=10 mprotect=0` |
+| 5 | `exec LD_LIBRARY_PATH=/mnt/nolib /mnt/ram/cat /mnt/ram/hello.txt` | 同 #4 | 127 | `handled=3 enosys=0 efault=0 other=12 mprotect=0` |
+| 6 | `rm /mnt/ram/libc.so.6` 后再跑 #1 | 同 #4 | 127 | `handled=4 enosys=0 efault=0 other=11 mprotect=0` |
+
+- **§2.3 逐条**：3 条正向均退出码 0、`enosys=0`、`efault=0`、`overflow=0`（`overflow` 只在非 0 时打印，未打印即 0）、`handled` = 34 / 26 / 97 均 ≥10 ✅。
+- **直方图（正向）**：
+  - cat：`brk×3 faccessat×1 openat×2 read×3 statx(291)×3 mmap×6 munmap×1 mprotect×4 close×4 set_tid_address set_robust_list rseq prlimit64 getrandom mremap(223)×1 write×1`（另 1 条在 16 槽表外）。
+  - seq：`brk×3 faccessat×1 openat×1 read×1 statx(291)×1 mmap×5 munmap×1 mprotect×4 close×3 set_tid_address set_robust_list rseq prlimit64 getrandom write exit_group`。
+  - sort：`brk×3 faccessat×2 openat×5 read×3 statx(291)×5 mmap×5 munmap×1 mprotect×4 close×4 set_tid_address set_robust_list rseq prlimit64×4 getrandom rt_sigaction×44 rt_sigprocmask×4`（另 14 条在 16 槽表外）。
+- **负返回**：cat 仅 `faccessat -2`；seq 仅 `faccessat -2`；sort 5 条：`faccessat -2`、`openat -2 ×3`、`ioctl -25`（ENOTTY）。均为正常探测失败，不是缺口。
+- **§2.2 的 `-ENOENT` 计数**：实测 `-ENOENT` 落在 `openat` 与 `statx(291)` 上（loongarch64 glibc 用 `statx` 代替 `newfstatat`，全程没有 `newfstatat` 调用）；#4 共 10 条负返回（`openat×5`、`statx×4`、`faccessat×1`），fail ring 最后 8 条为 `openat ret -2` 与 `statx(291) ret -2` 交替；#5 共 12 条（`openat×6`、`statx×5`、`faccessat×1`）；#6 共 11 条。按实测登记，不改 §2 判据数值。
+- **`lxstat` 显示名**：直方图对 `statx(291)` 与 `mremap(223)` 显示 `?`（`g_lxstat_names[]` 无这两条的名字）；只是显示名缺失，计数与分类正常。
+- **过程读数（如实登记，均为同驱动在修正前的实测）**：`st_ino`/`stx_ino` 恒 0 时三个程序全部 127（libc 未加载）；只修 `stx_ino`/`stx_dev` 后 cat 报 `cat: memory exhausted` exit 1（fail ring 5 条 `mmap ret -12 len 0x100000 prot 3`，4 MB 窗口）；8 MB 窗口但未开 `LINUX_SCHED` 时 sort 的 `lxstat` 为 `enosys=3`（`nr 120 sched_getscheduler ret -38`、`nr 123 sched_getaffinity ret -38` ×2）。
+
+### 4.4 局部验证读数
+
+- 宿主（32 位 mingw32 gcc，`ARKRTOS_HOST_CC`）：`linuxabi` 14558、`linuxabifork` 17201、`linuxabifutex` 15755、`linuxabiarm` 14681、`linuxabiarmfilemap` 15139 checks，均 0 failed；`shellmod` 156 checks，0 failed。
+- 告警门禁 `tools/warn_gate.py`：322 个宿主可编 TU，`WARN-GATE OK`，0 告警。
+- 动态档镜像重建：`EXIT=0`、0 warning；QEMU 驱动退出 0（日志 476 行）。
+
+### 4.5 提交、工作区与未达成项
+
+- 三段提交：冻结 `0bad545`（本判据 + README zh/en 索引）→ 实现 `c4da461`（7 个实现/测试文件：`kernelsrc/include/arkrtos_elf.h`、`kernelsrc/src/arkrtos_elf.c`、`kernelsrc/shell/arkrtos_shell_mod.c`、`kernelsrc/src/arkrtos_linux_abi.c`、`kernelsrc/tests/test_linux_abi_host.c`、`kernelsrc/tests/test_shell_mod_host.c`、`board/qemu_loongarch64/arkrtos_board_config.h`）→ 回填（本次：§4、已知限制 zh/en、路线图 1 行、欠账盘点 blob 法）。只推 `origin master`。
+- 工作区 WIP（§1.2.7）：提交实现后 `git status --porcelain` 230 行、`grep -c "^ M"` = 16（用户 WIP 14 个 + 两个共享文件里未提交的既有 WIP hunk）。其中 `kernelsrc/src/arkrtos_elf.c` 与 `kernelsrc/include/arkrtos_elf.h` 在起批前已有用户的 SMP 对称调度 R5.7 未提交改动（窗口 activate 与落笔临界区、`ARKRTOS_ELF_ERR_WINDOW`）；实现提交只以 `git apply --cached` 暂存本批自己的 hunk（`arkrtos_elf_exec_space_env` 声明/实现/转调），那批 WIP 原样留在工作区、未入提交。
+- **未达成项（如实登记）**：
+  1. 只 3 个 Debian coreutils 动态程序（cat / sort / seq），只 QEMU L2 证据；不等于发行版全量软件兼容（§1.2.6）。`lua5.4` / `sqlite3` 需更多动态库与卷容量，留待下一批（先冻判据）。
+  2. 全量 `ci_gate` 与 `tools/coverage_gate.py` 13 档覆盖率并集**未跑**（§1.2.8，待用户明确确认）；覆盖率读数沿用 T118：13 档并集 24252/24647 = 98.3974%、未覆盖 395 行。本批新增宿主断言（linuxabi 14558 vs T118 14541）未重新测覆盖率。
+  3. 样本按板级 `EXEC_SIGN=1` 走签名副本（§4.1 第 5 条）；原件未改。
+  4. `st_ino` 是路径身份而非磁盘 inode（改名会变、硬链接分不出），已知限制边界①已同步。
+  5. `sched_getaffinity` 只认 CPU0（U-28 既有边界）。
+
