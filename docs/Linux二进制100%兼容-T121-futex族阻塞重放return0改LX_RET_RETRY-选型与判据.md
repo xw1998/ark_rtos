@@ -105,12 +105,44 @@ T120 起批时登记了一条未修欠账：「约 8 处 `arkrtos_port_svc_resta
 
 ### 4.1 实现改动
 
-（读数后回填）
+- `kernelsrc/src/arkrtos_linux_abi.c`：8 处阻塞尾 `return 0;` → `return LX_RET_RETRY;`（每处前加两行 T121 注释），
+  改后行号：
+  - `lx_futex_wait_requeue_pi()`：29394（首次进入尾部）/ 29425（重放尾部）；
+  - `lx_futex_pi()`：29698（首次进入尾部）/ 29763（重放尾部）；
+  - `lx_futex()`：30067（重放尾部）/ 30134（首次进入尾部）；
+  - `lx_futex_waitv()`：30226（重放尾部）/ 30376（首次进入尾部）。
+  同函数「真被叫醒 / 值变了 / 接手 PI 锁」分支的 `return 0` 原样保留；各函数登记槽重放识别与
+  `lx_futex()` 的 `uaddr == 0` 兜底保留不动。diff 32 行（8 删 + 24 增）。
+- `kernelsrc/tests/test_linux_abi_host.c`：48 个唯一消息 / 50 个源码行 `ck_ret(c, 0, "<msg>")` →
+  `ck_pending(c, "<msg>")`；其中 6 条文案同步改（「回 0（返回值被重放的那次覆盖）」/「回 0」→
+  「挂起（不写 a0）」：futex WAIT、futex LOCK_PI 别人持有、WAIT_REQUEUE_PI、T15f waitv、
+  T73 K2 FUTEX_WAIT、T73 K3 futex_waitv）。条数不变（`linuxabifutex` 仍 15755 checks），不删不放宽。
+  diff 100 行（50 删 + 50 增）。
 
 ### 4.2 读数
 
-（读数后回填）
+1. **基线（改动前工作树）**：`linuxabifutex` 宿主档 `LINUX-ABI HOST OK 15755 checks, 0 failed`。
+2. **反假绿（改 8 处源码、未改断言）**：同一档 `LINUX-ABI HOST FAIL 73/15755`，73 条全为
+   `ret not written`（对应 48 个唯一消息、50 个源码行：其中「T86: futex WAIT 登记成功」1 行循环执行 24 次，
+   「futex 再登记一次等待」「futex CMP_REQUEUE 前置：再登记一个等待者」各 2 行）——证明断言确实在测本次语义变更。
+3. **改断言后**：`CASE linuxabifutex rc=0 checks=LINUX-ABI HOST OK 15755 checks, 0 failed nfail=0`（条数不变）。
+4. **静态核对**：`arkrtos_port_svc_restart(` 之后 25 行内 `return 0;` 8 处清零；全文件仅剩 1 处命中
+   `lx_sn_ioctl`（现 5664 行，`LX_SEC_IOC_NOTIF_RECV` 拿到通知后写用户缓冲成功的正常返回，其 restart
+   分支本身已是 `return LX_RET_RETRY`，不是阻塞尾，不改）；8 处 T121 注释齐全。
+5. **QEMU 回归**：`tools/smp_sym_gate.py` 两 profile `SMP-SYM-GATE OK`、`EXIT=0`（profile1 end tick=2019、
+   profile2 end tick=4121、`[lxkill] group exit victims=1 waited=1 skipped=0`；完整档夹具断言 `[fork] PASS`
+   与 futex multislice/PI/waitv 读数齐全，串口零 `FAIL`/`FATAL`）。
+6. **告警**：`tools/warn_gate.py` `WARN-GATE OK`（322 个宿主可编 TU，十二条告警选项零告警）、`EXIT=0`。
+7. **文档检查**：回填后 `check_encoding_eol()`、`check_doc_index()` 均通过（局部检查，未跑全量 `ci_gate`）。
 
 ### 4.3 提交、工作区与未达成项
 
-（读数后回填）
+- **提交链**（均逐文件 `git add`、只推 `origin master`）：`61a7601`（T120 归因修正：8 处属 futex 族）、
+  `6a574ea`（T121 起批冻结：本判据 + `docs/README.md`/`docs/README.en.md` 索引行）、
+  `49edf79`（T121 实现：源码 8 处 + 宿主 48 条断言）、回填提交（本 §4 + 已知限制 zh/en + 路线图 1 行 +
+  欠账盘点 blob 法）。
+- **工作区**：回填提交只含上述 5 个文档文件；214 项历史未跟踪残留原样保留、不入提交、不删除。
+- **未达成项 / 边界**：① 未新增「futex 等待期间来信号应回 `-EINTR`」QEMU 夹具，该路径语义只由宿主断言与
+  代码约定保证；② QEMU 夹具不区分新旧（四族函数有登记槽兜底，改前改后都过），语义判据在宿主档 `ck_pending`；
+  ③ 本批未跑全量 `ci_gate` 与 13 档覆盖率并集（待用户许可；并集沿用 T118：24252/24647 = 98.3974%、未覆盖 395 行）；
+  ④ 只 QEMU L2 证据，不声称真机。
