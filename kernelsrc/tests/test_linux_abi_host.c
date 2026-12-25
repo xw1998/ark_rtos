@@ -665,6 +665,7 @@ static unsigned long t_mmap_off(uint32 nr, unsigned long off)
 #define T_STATX_UID         (0x00000008u)
 #define T_STATX_GID         (0x00000010u)
 #define T_STATX_MTIME       (0x00000040u)
+#define T_STATX_INO         (0x00000100u)
 #define T_STATX_SIZE        (0x00000200u)
 #define T_STATX_BLOCKS      (0x00000400u)
 #define T_STATX_TYPE        (0x00000001u)
@@ -1211,8 +1212,10 @@ static unsigned long long t_st_blksize(uint32 off) { return (unsigned long long)
 static unsigned long long t_st_blocks(uint32 off) { return u_get64(off + 56u); }
 static unsigned long long t_st_atime(uint32 off) { return (unsigned long long)u_get32(off + 64u); }
 static unsigned long long t_st_mtime(uint32 off) { return (unsigned long long)u_get32(off + 72u); }
-static unsigned long long t_st_tail(uint32 off) { return (unsigned long long)u_get8(off + 95u); }
-static unsigned long long t_st_unused(uint32 off) { return u_get64(off + 88u); }
+/* ARM stat64 的 88..95 是 st_ino（T119 起非 0），尾部改看 8..15 的未用区。 */
+static unsigned long long t_st_tail(uint32 off) { return (unsigned long long)u_get8(off + 9u); }
+static unsigned long long t_st_ino(uint32 off) { return u_get64(off + 88u); }
+static unsigned long long t_st_unused(uint32 off) { return u_get64(off + 8u); }
 #else
 static unsigned long long t_st_size(uint32 off) { return u_get64(off + 48u); }
 static unsigned long long t_st_blksize(uint32 off) { return (unsigned long long)u_get32(off + 56u); }
@@ -1220,8 +1223,24 @@ static unsigned long long t_st_blocks(uint32 off) { return u_get64(off + 64u); }
 static unsigned long long t_st_atime(uint32 off) { return u_get64(off + 72u); }
 static unsigned long long t_st_mtime(uint32 off) { return u_get64(off + 88u); }
 static unsigned long long t_st_tail(uint32 off) { return (unsigned long long)u_get8(off + 127u); }
+static unsigned long long t_st_ino(uint32 off) { return u_get64(off + 8u); }
 static unsigned long long t_st_unused(uint32 off) { return u_get64(off + 120u); }
 #endif
+
+/* T119：st_ino 是「规范化绝对路径的 FNV-1a 64 哈希」（0 改 1），测试这边
+ * 独立复算同一算式，不从被测实现里取值。 */
+static unsigned long long t_ino_of(const char *path)
+{
+    unsigned long long h = 1469598103934665603ull;
+
+    while(*path != 0)
+    {
+        h ^= (unsigned long long)(unsigned char)(*path);
+        h *= 1099511628211ull;
+        path++;
+    }
+    return (h == 0ull) ? 1ull : h;
+}
 
 static void u_put_str(uint32 off, const char *s)
 {
@@ -4888,8 +4907,9 @@ static void t_compat_t1(t_ctx *c)
     ck(strcmp(g_stat_path, "/a.txt") == 0, "statx 把命名空间路径交给 VFS");
     ck_u(u_get32(T_STAT_OFF + 0u),
          (unsigned long)(T_STATX_TYPE | T_STATX_MODE | T_STATX_UID |
-                         T_STATX_GID | T_STATX_MTIME | T_STATX_SIZE |
-                         T_STATX_BLOCKS), "statx stx_mask 只声明有来源的位");
+                         T_STATX_GID | T_STATX_MTIME | T_STATX_INO |
+                         T_STATX_SIZE | T_STATX_BLOCKS),
+         "statx stx_mask 只声明有来源的位");
     ck_u(u_get32(T_STAT_OFF + 4u), 4096u, "stx_blksize = 4096");
     ck_u(u_get32(T_STAT_OFF + 20u), 0u, "stx_uid@20");
     ck_u(u_get32(T_STAT_OFF + 24u), 0u, "stx_gid@24");
@@ -4901,10 +4921,30 @@ static void t_compat_t1(t_ctx *c)
     ck_u((unsigned long)u_get64(T_STAT_OFF + 112u), 1700000000u,
          "stx_mtime.tv_sec@112");
     ck_u((unsigned long)u_get64(T_STAT_OFF + 120u), 0u, "stx_mtime.tv_nsec = 0");
-    /* 没有来源的字段保持 0，且不在 mask 里：ino 与 nlink 是 tar/find 会拿去做
-     * 硬链接判断的两个，填假值比「没有」糟。 */
-    ck_u((unsigned long)u_get64(T_STAT_OFF + 32u), 0u, "stx_ino 如实 0");
+    /* T119：stx_ino 是路径身份（与 stat 的 st_ino 同一函数），stx_dev_* 与
+     * stat 的 st_dev=1 同口径 —— loongarch64 glibc 的 stat/fstat 走 statx，
+     * ld.so 用 dev+ino 判「文件是否已加载」，两者都 0 时 libc.so.6 会被认成
+     * 主程序本身。nlink 仍没有来源，保持 0 且不置位（不填假 1）。 */
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 32u),
+         (unsigned long)t_ino_of("/a.txt"), "stx_ino@32 = /a.txt 的路径身份");
+    ck_u(u_get32(T_STAT_OFF + 136u), 0u, "stx_dev_major@136 = 0");
+    ck_u(u_get32(T_STAT_OFF + 140u), 1u, "stx_dev_minor@140 = 1（同 st_dev=1）");
     ck_u(u_get32(T_STAT_OFF + 16u), 0u, "stx_nlink 如实 0（不填 1）");
+    /* 同路径再 stat 一次，stx_ino 稳定；换路径则变 */
+    u_put_str(T_PATH_OFF, "/a.txt");
+    (void)call5(c, T_NR_STATX, (unsigned long)-100L, u_ptr(T_PATH_OFF), 0UL, 0UL,
+                u_ptr(T_STAT_OFF));
+    ck_ret(c, 0, "statx /a.txt 第二次成功");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 32u),
+         (unsigned long)t_ino_of("/a.txt"), "同路径两次 statx 的 stx_ino 一致");
+    u_put_str(T_PATH_OFF, "/b.txt");
+    (void)call5(c, T_NR_STATX, (unsigned long)-100L, u_ptr(T_PATH_OFF), 0UL, 0UL,
+                u_ptr(T_STAT_OFF));
+    ck_ret(c, 0, "statx /b.txt 成功");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 32u),
+         (unsigned long)t_ino_of("/b.txt"), "/b.txt 的 stx_ino 按自身路径算");
+    ck(u_get64(T_STAT_OFF + 32u) != (unsigned long long)t_ino_of("/a.txt"),
+       "/a.txt 与 /b.txt 的 stx_ino 不同");
     u_put_str(T_PATH_OFF, "rel.txt");
     (void)call5(c, T_NR_STATX, (unsigned long)-100L, u_ptr(T_PATH_OFF), 0UL, 0UL,
                 u_ptr(T_STAT_OFF));
@@ -4936,6 +4976,8 @@ static void t_compat_t1(t_ctx *c)
     ck_ret(c, 0, "statx(0, AT_EMPTY_PATH) 成功");
     ck_u(u_get32(T_STAT_OFF + 28u),
          (unsigned long)(T_ST1_IFCHR | 0x1B6u), "标准流按字符设备 0666");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 32u), 0u,
+         "标准流没有路径身份，stx_ino = 0");
     /* 写回失败 */
     u_put_str(T_PATH_OFF, "/a.txt");
     g_to_budget = 0;
@@ -4963,6 +5005,9 @@ static void t_compat_t1(t_ctx *c)
     ck_ret(c, 0, "statx(AT_EMPTY_PATH) 空路径 → stat fd 本身");
     ck_u((unsigned long)u_get64(T_STAT_OFF + 40u), 512u,
          "AT_EMPTY_PATH 的 stx_size 来自 fd 的路径");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 32u),
+         (unsigned long)t_ino_of("/a.txt"),
+         "AT_EMPTY_PATH 的 stx_ino = fd 路径 /a.txt 的身份（与 stat 一致）");
 }
 #endif /* ARKRTOS_LINUX_ABI_ARM_EABI != 1 */
 
@@ -12896,7 +12941,11 @@ static void t_meta_dir(t_ctx *c)
     ck_ret(c, 0, "newfstatat(79) 绝对路径回 0");
     ck(strcmp(g_stat_path, "/a.txt") == 0, "newfstatat 把命名空间路径交给 VFS");
     ck_u((unsigned long)u_get64(T_STAT_OFF + 0u), 1u, "LP64 st_dev@0");
-    ck_u((unsigned long)u_get64(T_STAT_OFF + 8u), 0u, "LP64 st_ino@8 如实 0");
+    ck_u((unsigned long)t_st_ino(T_STAT_OFF),
+         (unsigned long)t_ino_of("/a.txt"),
+         "LP64 st_ino@8 = 路径身份（/a.txt 的 FNV-1a 64）");
+    ck((unsigned long long)t_st_ino(T_STAT_OFF) != 0ull,
+       "LP64 st_ino 非 0（ld.so 用 st_dev+st_ino 判已加载）");
     ck_u((unsigned long)u_get32(T_STAT_OFF + 16u),
          (unsigned long)(T_ST_IFREG | T_ST_0644), "LP64 st_mode@16");
     ck_u(u_get32(T_STAT_OFF + 20u), 1u, "LP64 普通文件 st_nlink@20 = 1");
@@ -12907,9 +12956,26 @@ static void t_meta_dir(t_ctx *c)
     ck_u((unsigned long)t_st_blocks(T_STAT_OFF), 1u,
          "st_blocks = ceil(300/512)（LP64@64 / ARM64@56）");
     ck_u((unsigned long)t_st_atime(T_STAT_OFF), 0u, "atime 如实 0");
-    ck_u((unsigned long)t_st_tail(T_STAT_OFF), 0u, "布局尾部归零（LP64@127 / ARM64@95）");
-    ck_u((unsigned long)t_st_unused(T_STAT_OFF), 0u, "unused/ino 归零（LP64@120 / ARM64 st_ino@88）");
+    ck_u((unsigned long)t_st_tail(T_STAT_OFF), 0u, "布局尾部归零（LP64@127 / ARM64@9 未用区）");
+    ck_u((unsigned long)t_st_unused(T_STAT_OFF), 0u, "unused 归零（LP64@120 / ARM64@8）");
     ck_u(u_get8(T_STAT_OFF + 128u), 0xAAu, "LP64 只写 128 字节，哨兵没被踩");
+
+    /* T119：st_ino 是路径身份——同路径稳定、不同路径互不相同。 */
+    memset(&g_user[T_STAT_OFF], 0, 136u);
+    (void)call(c, T_NR_NEWFSTATAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               u_ptr(T_STAT_OFF), 0UL);
+    ck_u((unsigned long)t_st_ino(T_STAT_OFF),
+         (unsigned long)t_ino_of("/a.txt"), "同路径两次 stat 的 st_ino 一致");
+    u_put_str(T_PATH_OFF, "/b.txt");
+    memset(&g_user[T_STAT_OFF], 0, 136u);
+    (void)call(c, T_NR_NEWFSTATAT, (unsigned long)-100L, u_ptr(T_PATH_OFF),
+               u_ptr(T_STAT_OFF), 0UL);
+    ck_u((unsigned long)t_st_ino(T_STAT_OFF),
+         (unsigned long)t_ino_of("/b.txt"), "/b.txt 的 st_ino 按自身路径算");
+    ck((unsigned long long)t_st_ino(T_STAT_OFF) !=
+       (unsigned long long)t_ino_of("/a.txt"),
+       "/a.txt 与 /b.txt 的 st_ino 不同（不会互相冒充）");
+    u_put_str(T_PATH_OFF, "/a.txt");
 
     g_stat_mode = (uint32)(T_ST_IFDIR | T_ST_0755);
     g_stat_size = 0u;
@@ -12961,6 +13027,9 @@ static void t_meta_dir(t_ctx *c)
     (void)call(c, T_NR_FSTAT, 3UL, u_ptr(T_STAT_OFF), 0UL, 0UL);
     ck_ret(c, 0, "fstat(80) 文件 fd 回 0");
     ck_u((unsigned long)t_st_size(T_STAT_OFF), 300u, "fstat 文件 st_size");
+    ck_u((unsigned long)t_st_ino(T_STAT_OFF),
+         (unsigned long)t_ino_of("/a.txt"),
+         "T119 fstat 的 st_ino 与 stat(同路径) 一致");
     (void)call(c, T_NR_FSTAT, 0UL, u_ptr(T_STAT_OFF), 0UL, 0UL);
     ck_ret(c, 0, "fstat(fd 0 无别名) 回 0（控制台）");
     ck_u((unsigned long)u_get32(T_STAT_OFF + 16u),
@@ -12986,7 +13055,8 @@ static void t_meta_dir(t_ctx *c)
     ck_u(u_get32(T_STAT_OFF + 10u) & 0xFFFFu, 1u, "ARM32 st_nlink@10 是 16 位");
     /* 偏移照 arch/arm/include/uapi/asm/stat.h 逐格摆：st_ino 在 4，size 在
      * 24，blksize 28，blocks 32，时间戳从 36 起 6 个 32 位。 */
-    ck_u(u_get32(T_STAT_OFF + 4u), 0u, "ARM32 st_ino@4 如实 0");
+    ck_u(u_get32(T_STAT_OFF + 4u), (unsigned long)(uint32)t_ino_of("/a.txt"),
+         "ARM32 st_ino@4 = 路径身份低 32 位");
     ck_u(u_get32(T_STAT_OFF + 20u), 0u, "ARM32 __pad1@20 为 0");
     ck_u(u_get32(T_STAT_OFF + 24u), 300u, "ARM32 st_size@24（32 位）");
     ck_u(u_get32(T_STAT_OFF + 28u), 4096u, "ARM32 st_blksize@28");
@@ -13013,7 +13083,8 @@ static void t_meta_dir(t_ctx *c)
     ck_u((unsigned long)u_get64(T_STAT_OFF + 44u), 300u, "ARM64 st_size@44（64 位）");
     ck_u(u_get32(T_STAT_OFF + 52u), 4096u, "ARM64 st_blksize@52");
     ck_u((unsigned long)u_get64(T_STAT_OFF + 56u), 1u, "ARM64 st_blocks@56");
-    ck_u((unsigned long)u_get64(T_STAT_OFF + 88u), 0u, "ARM64 st_ino@88 如实 0");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 88u),
+         (unsigned long)t_ino_of("/a.txt"), "ARM64 st_ino@88 = 路径身份");
     ck_u(u_get8(T_STAT_OFF + 96u), 0xAAu, "ARM64 只写 96 字节，哨兵没被踩");
     (void)call(c, T_NR_ARM_LSTAT64, u_ptr(T_PATH_OFF), u_ptr(T_STAT_OFF), 0UL, 0UL);
     ck_ret(c, 0, "ARM lstat64(伪号 4014) 与 stat64 同义");
@@ -13104,19 +13175,28 @@ static void t_meta_dir(t_ctx *c)
     ck(g_dir_close_calls > 0, "getdents64 用完把下层句柄还了");
 
     /* 第一条：a.txt */
-    ck_u((unsigned long)u_get64(T_DIRENT_OFF + 0u), 0u, "a.txt d_ino 如实 0");
+    ck_u((unsigned long)u_get64(T_DIRENT_OFF + 0u),
+         (unsigned long)t_ino_of("/dir/a.txt"),
+         "T119 a.txt d_ino = 路径身份 /dir/a.txt（与 stat 一致）");
     ck_u((unsigned long)u_get64(T_DIRENT_OFF + 8u), 1u, "a.txt d_off = 1");
     ck_u(u_get32(T_DIRENT_OFF + 16u) & 0xFFFFu, 32u, "a.txt d_reclen = 32");
     ck_u(u_get8(T_DIRENT_OFF + 18u), 8u, "a.txt d_type = DT_REG");
     u_get(T_DIRENT_OFF + 19u, name, 6u);
     ck(strcmp(name, "a.txt") == 0, "a.txt 名字在 d_name@19");
     /* 第二条：sub（@32） */
+    ck_u((unsigned long)u_get64(T_DIRENT_OFF + 32u + 0u),
+         (unsigned long)t_ino_of("/dir/sub"), "T119 sub d_ino = /dir/sub 的路径身份");
     ck_u((unsigned long)u_get64(T_DIRENT_OFF + 32u + 8u), 2u, "sub d_off = 2");
     ck_u(u_get32(T_DIRENT_OFF + 32u + 16u) & 0xFFFFu, 24u, "sub d_reclen = 24");
     ck_u(u_get8(T_DIRENT_OFF + 32u + 18u), 4u, "sub d_type = DT_DIR");
     u_get(T_DIRENT_OFF + 32u + 19u, name, 4u);
     ck(strcmp(name, "sub") == 0, "sub 名字在 d_name@19");
     /* 第三条：b.bin（@56） */
+    ck_u((unsigned long)u_get64(T_DIRENT_OFF + 56u + 0u),
+         (unsigned long)t_ino_of("/dir/b.bin"), "T119 b.bin d_ino = /dir/b.bin 的路径身份");
+    ck((unsigned long long)u_get64(T_DIRENT_OFF + 0u) !=
+       (unsigned long long)u_get64(T_DIRENT_OFF + 32u + 0u),
+       "T119 同目录不同条目 d_ino 不同");
     ck_u((unsigned long)u_get64(T_DIRENT_OFF + 56u + 8u), 3u, "b.bin d_off = 3");
     ck_u(u_get32(T_DIRENT_OFF + 56u + 16u) & 0xFFFFu, 32u, "b.bin d_reclen = 32");
     ck_u(u_get8(T_DIRENT_OFF + 56u + 18u), 8u, "b.bin d_type = DT_REG");
@@ -16055,6 +16135,8 @@ static void t_arm_nr(t_ctx *c)
                 u_ptr(T_STAT_OFF));
     ck_ret(c, 0, "ARM statx(397) 成功");
     ck_u((unsigned long)u_get64(T_STAT_OFF + 40u), 300u, "ARM statx stx_size@40");
+    ck_u((unsigned long)u_get64(T_STAT_OFF + 32u),
+         (unsigned long)t_ino_of("/a.txt"), "ARM statx stx_ino@32 = 路径身份");
 
     /* mmap2(192)：offset 传的是**页号**。
      *   a) 匿名映射成功，游标被推过去；

@@ -120,7 +120,14 @@
  * 这三行只在 ARKRTOS_USE_NET_VIRTIO=1 时被编译进映射（见 port）。
  * ============================================================ */
 #define ARKRTOS_QEMU_APP_BASE        0x02000000u
+/* T119：窗口大小可由 EXTRA_CFLAGS 覆盖（默认档仍是 4 MB，逐字节不变）。
+ * 动态档（WIN_VA 抬到 0x120000000，窗口 VA 与低端 UART 别名不再重叠）里
+ * 4 MB 装不下 glibc 2.43 的 libc.so.6（1.75 MB 常驻段）+ ld.so + malloc
+ * 堆，实测 mmap 1 MB 返回 -ENOMEM（cat: memory exhausted），故动态档用
+ * -DARKRTOS_QEMU_APP_SIZE=0x800000u 给到 8 MB（4 条 STLB way，上限 6 条）。 */
+#ifndef ARKRTOS_QEMU_APP_SIZE
 #define ARKRTOS_QEMU_APP_SIZE        (4u * 1024u * 1024u)
+#endif
 #define ARKRTOS_QEMU_APP_UART        0x024021E0u
 #define ARKRTOS_PAGING_APPS_MAX      2u
 #define ARKRTOS_QEMU_FRAME_BASE      0x04000000u

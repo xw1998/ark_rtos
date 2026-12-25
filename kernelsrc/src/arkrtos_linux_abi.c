@@ -19399,12 +19399,73 @@ static void lx_st_zero(uint8 *p, uint32 n)
     }
 }
 
+/* T119：文件的 inode 身份。VFS 没有磁盘 inode，这里取「规范化绝对路径的
+ * FNV-1a 64 位哈希」当身份：同一路径两次 stat 得到同一个值，不同路径互不
+ * 相同（改名后变，硬链接分不出——如实登记在已知限制里）。
+ * 为什么必须有：glibc 的 ld.so 判断「这个文件是不是已经加载过」用的是
+ * st_dev + st_ino；st_ino 恒 0 时所有文件都是同一个身份，实测它把
+ * libc.so.6 认成主程序本身（LD_DEBUG=versions 打出 checking for version ...
+ * in file /mnt/ram/cat required by file /mnt/ram/cat），版本符号全解析失败。
+ * 0 留给没有路径身份的对象（管道/控制台/memfd）；哈希算出 0 时改 1。 */
+static unsigned long long lx_ino_of(const char *path)
+{
+    unsigned long long h = 1469598103934665603ull;
+    uint32 i;
+
+    if((path == 0) || (path[0] == 0))
+    {
+        return 0ull;
+    }
+    for(i = 0u; path[i] != 0; i++)
+    {
+        h ^= (unsigned long long)(uint8)path[i];
+        h *= 1099511628211ull;
+    }
+    return (h == 0ull) ? 1ull : h;
+}
+
+/* 目录项名字的 inode 身份：把「目录路径 + 名字」拼成绝对路径再取哈希，
+ * 与对同名路径直接 stat 得到的 st_ino 一致（getdents64 的 d_ino 必须和
+ * stat 的 st_ino 对得上，否则 readdir 之后拿名字再 stat 的程序会以为换了个
+ * 文件）。目录已是规范化绝对路径，根目录 "/" 不再补斜杠。 */
+static unsigned long long lx_ino_join(const char *dir, const char *name)
+{
+    char   joined[LX_PATH_MAX];
+    uint32 i = 0u;
+    uint32 j = 0u;
+
+    if((dir == 0) || (name == 0) || (dir[0] == 0) || (name[0] == 0))
+    {
+        return 0ull;
+    }
+    while((dir[i] != 0) && ((i + 2u) < (uint32)sizeof(joined)))
+    {
+        joined[i] = dir[i];
+        i++;
+    }
+    if((i == 0u) || (joined[i - 1u] != '/'))
+    {
+        joined[i] = '/';
+        i++;
+    }
+    while((name[j] != 0) && ((i + 1u) < (uint32)sizeof(joined)))
+    {
+        joined[i] = name[j];
+        i++;
+        j++;
+    }
+    joined[i] = 0;
+    return lx_ino_of(joined);
+}
+
 /* 一份 stat 写进内核缓冲，返回字节数（= 布局长度）。uid/gid/mtime 来自 VFS
- * （chmod/chown/utimensat 之后必须能在这里读出来）；st_ino 没有来源，atime 与
- * ctime 没有来源，**如实写 0** —— 见 docs/已知限制.md，不拿伪值冒充（一个编
- * 出来的时间戳会让 make 一类工具做出错误的新旧判断，比 0 更糟）。 */
+ * （chmod/chown/utimensat 之后必须能在这里读出来）；st_ino 是路径身份
+ * （见 lx_ino_of）；atime 与 ctime 没有来源，**如实写 0** —— 见
+ * docs/已知限制.md，不拿伪值冒充（一个编出来的时间戳会让 make 一类工具做出
+ * 错误的新旧判断，比 0 更糟）。 */
 static uint32 lx_stat_fill(uint8 *p, uint8 layout, uint32 mode, uint32 size,
-                           uint32 uid, uint32 gid, uint32 mtime)
+                           uint32 uid, uint32 gid, uint32 mtime,
+                           unsigned long long ino)
 {
     uint32 blocks = ((size + 511u) / 512u);
     uint32 nlink  = (((mode & (uint32)ARKRTOS_VFS_S_IFMT) == (uint32)ARKRTOS_VFS_S_IFDIR) ? 2u : 1u);
@@ -19413,7 +19474,7 @@ static uint32 lx_stat_fill(uint8 *p, uint8 layout, uint32 mode, uint32 size,
     {
         lx_st_zero(p, 128u);
         lx_st_put64(p, 0u,  1ull);                          /* st_dev */
-        lx_st_put64(p, 8u,  0ull);                          /* st_ino */
+        lx_st_put64(p, 8u,  ino);                           /* st_ino */
         lx_st_put32(p, 16u, mode);                          /* st_mode */
         lx_st_put32(p, 20u, nlink);                         /* st_nlink */
         lx_st_put32(p, 24u, uid);                           /* st_uid */
@@ -19431,6 +19492,7 @@ static uint32 lx_stat_fill(uint8 *p, uint8 layout, uint32 mode, uint32 size,
     {
         lx_st_zero(p, 96u);
         lx_st_put64(p, 0u,  1ull);                          /* st_dev */
+        lx_st_put64(p, 88u, ino);                           /* st_ino@88 */
         lx_st_put32(p, 16u, mode);                          /* st_mode */
         lx_st_put32(p, 20u, nlink);                         /* st_nlink */
         lx_st_put32(p, 24u, uid);                           /* st_uid */
@@ -19449,7 +19511,7 @@ static uint32 lx_stat_fill(uint8 *p, uint8 layout, uint32 mode, uint32 size,
      * 摆，不按「32 位版本就是 64 位版减一半」猜。 */
     lx_st_zero(p, 64u);
     lx_st_put32(p, 0u,  1u);                                /* st_dev */
-    lx_st_put32(p, 4u,  0u);                                /* st_ino（无来源，如实 0）*/
+    lx_st_put32(p, 4u,  (uint32)ino);                       /* st_ino（路径身份低位）*/
     lx_st_put16(p, 8u,  mode & 0xFFFFu);                    /* st_mode */
     lx_st_put16(p, 10u, nlink & 0xFFFFu);                   /* st_nlink */
     lx_st_put16(p, 12u, uid & 0xFFFFu);                     /* st_uid */
@@ -19470,7 +19532,8 @@ static uint32 lx_stat_fill(uint8 *p, uint8 layout, uint32 mode, uint32 size,
 }
 
 static int32 lx_stat_emit(unsigned long ubuf, uint8 layout, uint32 mode,
-                          uint32 size, uint32 uid, uint32 gid, uint32 mtime)
+                          uint32 size, uint32 uid, uint32 gid, uint32 mtime,
+                          unsigned long long ino)
 {
     uint8  buf[LX_ST_MAX_BYTES];
     uint32 n;
@@ -19479,7 +19542,7 @@ static int32 lx_stat_emit(unsigned long ubuf, uint8 layout, uint32 mode,
     {
         return -LX_EFAULT;
     }
-    n = lx_stat_fill(buf, layout, mode, size, uid, gid, mtime);
+    n = lx_stat_fill(buf, layout, mode, size, uid, gid, mtime, ino);
     if(arkrtos_copy_to_user((void *)ubuf, buf, n) != 0)
     {
         return -LX_EFAULT;
@@ -19811,7 +19874,7 @@ static int32 lx_stat_path_buf(const char *path, unsigned long ubuf,
         return -LX_ENOENT;
     }
     return lx_stat_emit(ubuf, layout, meta.mode, meta.size,
-                        meta.uid, meta.gid, meta.mtime);
+                        meta.uid, meta.gid, meta.mtime, lx_ino_of(path));
 }
 
 /* stat/lstat(path, buf)：路径在第 idx 个参数，缓冲在第 idx+1 个。
@@ -19847,7 +19910,7 @@ static int32 lx_stat_fd(int32 fd, unsigned long ubuf, uint8 layout)
         {
             return lx_stat_emit(ubuf, layout,
                                 (uint32)(ARKRTOS_VFS_S_IFCHR | 0x1B6u),
-                                0u, 0u, 0u, 0u);
+                                0u, 0u, 0u, 0u, 0ull);
         }
     }
     else
@@ -19864,7 +19927,7 @@ static int32 lx_stat_fd(int32 fd, unsigned long ubuf, uint8 layout)
         /* memfd 是普通文件的样子（Linux 上也报 S_IFREG），长度问对象。 */
         return lx_stat_emit(ubuf, layout,
                             (uint32)(ARKRTOS_VFS_S_IFREG | 0x1B6u),
-                            lx_memfd_size(idx), 0u, 0u, 0u);
+                            lx_memfd_size(idx), 0u, 0u, 0u, 0ull);
     }
     if((s_fd[idx].kind == LX_FD_FILE) || (s_fd[idx].kind == LX_FD_DIR))
     {
@@ -19875,11 +19938,12 @@ static int32 lx_stat_fd(int32 fd, unsigned long ubuf, uint8 layout)
             return -LX_ENOENT;
         }
         return lx_stat_emit(ubuf, layout, meta.mode, meta.size,
-                            meta.uid, meta.gid, meta.mtime);
+                            meta.uid, meta.gid, meta.mtime,
+                            lx_ino_of(s_fd[idx].path));
     }
     return lx_stat_emit(ubuf, layout,
                         (uint32)(ARKRTOS_VFS_S_IFCHR | 0x1B6u),
-                        0u, 0u, 0u, 0u);
+                        0u, 0u, 0u, 0u, 0ull);
 }
 
 /* fstat(80)：fd → 本机原生 64 位布局。 */
@@ -20040,7 +20104,7 @@ static int32 lx_getdents64(void *p_ctx)
         {
             ent[i] = 0u;
         }
-        lx_st_put64(ent, 0u, 0ull);                                   /* d_ino */
+        lx_st_put64(ent, 0u, lx_ino_join(s_fd[idx].path, name));      /* d_ino */
         lx_st_put64(ent, 8u, lx_ofd_f(&s_fd[idx])->dir_off + 1ull); /* d_off */
         lx_st_put16(ent, 16u, reclen);                                /* d_reclen */
         ent[18] = (uint8)lx_dt_of(m);                                 /* d_type */
@@ -21307,21 +21371,31 @@ static int32 lx_membarrier(void *p_ctx)
 }
 
 /* statx(291)：把 VFS 的元数据按 struct statx（256 字节，64 位布局）摊开。
- * 规矩是 **stx_mask 声明哪几位有效**，调用方只看这些位；所以 atime/ctime/nlink/
- * ino 这类**没有来源**的字段保持 0 且不置位 —— 把 nlink 填成 1 会让 tar/find
- * 的硬链接判断拿到假事实，比「没有这个字段」糟得多。 */
+ * 规矩是 **stx_mask 声明哪几位有效**，调用方只看这些位；所以 atime/ctime/nlink
+ * 这类**没有来源**的字段保持 0 且不置位 —— 把 nlink 填成 1 会让 tar/find
+ * 的硬链接判断拿到假事实，比「没有这个字段」糟得多。
+ * T119：stx_ino 与 stx_dev_major/minor 不再是「没有来源」—— 与 stat 同一口径
+ * （stx_ino = 路径身份 lx_ino_of、st_dev = makedev(0,1) 即 1），并置 LX_STATX_INO。
+ * 为什么必须：loongarch64 的 glibc 把 stat/fstat 走 statx(291)（不是 newfstatat），
+ * ld.so 的 _dl_get_file_id 用 fstat 的 dev+ino 判「这个文件是不是已经加载过」；
+ * stx_ino/dev 恒 0 时 libc.so.6 与主程序身份相同，ld.so 直接复用主程序的 map
+ * （LD_DEBUG=versions 打出 checking for version ... in file /mnt/ram/cat required
+ * by file /mnt/ram/cat，libc 根本没进 loaded 列表，符号解析全失败）。 */
 #define LX_STATX_BYTES              (256u)
 #define LX_STATX_TYPE               (0x00000001u)
 #define LX_STATX_MODE               (0x00000002u)
 #define LX_STATX_UID                (0x00000008u)
 #define LX_STATX_GID                (0x00000010u)
 #define LX_STATX_MTIME              (0x00000040u)
+#define LX_STATX_INO                (0x00000100u)
 #define LX_STATX_SIZE               (0x00000200u)
 #define LX_STATX_BLOCKS             (0x00000400u)
 
 static int32 lx_statx_lookup(int32 dirfd, char *path, uint32 flags,
-                             arkrtos_vfs_app_meta_t *p_meta)
+                             arkrtos_vfs_app_meta_t *p_meta,
+                             unsigned long long *p_ino)
 {
+    *p_ino = 0ull;
     if(path[0] == 0)
     {
         int32 idx;
@@ -21338,7 +21412,7 @@ static int32 lx_statx_lookup(int32 dirfd, char *path, uint32 flags,
             {
                 return -LX_EBADF;
             }
-            /* 标准流：与 fstat 同一条口径（字符设备 0666） */
+            /* 标准流：与 fstat 同一条口径（字符设备 0666，无路径身份） */
             p_meta->mode  = (uint32)(ARKRTOS_VFS_S_IFCHR | 0x1B6u);
             p_meta->size  = 0u;
             p_meta->uid   = 0u;
@@ -21350,6 +21424,7 @@ static int32 lx_statx_lookup(int32 dirfd, char *path, uint32 flags,
         {
             return -LX_ENOENT;
         }
+        *p_ino = lx_ino_of(s_fd[idx].path);
         return 0;
     }
     {
@@ -21364,16 +21439,18 @@ static int32 lx_statx_lookup(int32 dirfd, char *path, uint32 flags,
     {
         return -LX_ENOENT;
     }
+    *p_ino = lx_ino_of(path);
     return 0;
 }
 
 static int32 lx_statx_emit(unsigned long ubuf,
-                           const arkrtos_vfs_app_meta_t *p_meta)
+                           const arkrtos_vfs_app_meta_t *p_meta,
+                           unsigned long long ino)
 {
     uint8  b[LX_STATX_BYTES];
     uint32 mask = (uint32)(LX_STATX_TYPE | LX_STATX_MODE | LX_STATX_UID |
-                           LX_STATX_GID | LX_STATX_MTIME | LX_STATX_SIZE |
-                           LX_STATX_BLOCKS);
+                           LX_STATX_GID | LX_STATX_MTIME | LX_STATX_INO |
+                           LX_STATX_SIZE | LX_STATX_BLOCKS);
     uint32 i;
 
     if(ubuf == 0u)
@@ -21389,9 +21466,14 @@ static int32 lx_statx_emit(unsigned long ubuf,
     lx_st_put32(b, 20u,  p_meta->uid);
     lx_st_put32(b, 24u,  p_meta->gid);
     lx_st_put16(b, 28u,  (p_meta->mode & 0xFFFFu));
+    lx_st_put64(b, 32u,  ino);                       /* stx_ino = 路径身份 */
     lx_st_put64(b, 40u,  (unsigned long long)p_meta->size);
     lx_st_put64(b, 48u,  (unsigned long long)((p_meta->size + 511u) / 512u));
     lx_st_put64(b, 112u, (unsigned long long)p_meta->mtime);   /* stx_mtime.tv_sec */
+    /* stx_dev_major@136 / stx_dev_minor@140：与 stat 的 st_dev = 1（makedev(0,1)）
+     * 同一口径，ld.so 用 dev+ino 比对已加载对象时两条路径要看到同一个身份。 */
+    lx_st_put32(b, 136u, 0u);
+    lx_st_put32(b, 140u, 1u);
     if(arkrtos_copy_to_user((void *)(unsigned long)ubuf, b,
                             (uint32)sizeof(b)) != 0)
     {
@@ -21407,6 +21489,7 @@ static int32 lx_statx(void *p_ctx)
     uint32 flags = ARKRTOS_SVC_ARG(p_ctx, 2u);
     unsigned long ubuf = ARKRTOS_SVC_ARG(p_ctx, 4u);
     arkrtos_vfs_app_meta_t meta;
+    unsigned long long ino = 0ull;
     int32  rc;
 
     if(ubuf == 0u)
@@ -21418,12 +21501,12 @@ static int32 lx_statx(void *p_ctx)
     {
         return rc;
     }
-    rc = lx_statx_lookup(dirfd, path, flags, &meta);
+    rc = lx_statx_lookup(dirfd, path, flags, &meta, &ino);
     if(rc != 0)
     {
         return rc;
     }
-    return lx_statx_emit(ubuf, &meta);
+    return lx_statx_emit(ubuf, &meta, ino);
 }
 
 /* ============================================================
@@ -36454,6 +36537,7 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
     {
         char path[LX_PATH_MAX];
         arkrtos_vfs_app_meta_t meta;
+        unsigned long long ino = 0ull;
         int32 rc;
 
         if(bindex != 0u)
@@ -36469,12 +36553,13 @@ static int32 lx_uring_exec(void *p_ctx, int32 oi, const uint8 *sqe)
         {
             return rc;
         }
-        rc = lx_statx_lookup(fd, path, (uint32)lx_uring_le32(sqe + 28), &meta);
+        rc = lx_statx_lookup(fd, path, (uint32)lx_uring_le32(sqe + 28), &meta,
+                             &ino);
         if(rc != 0)
         {
             return rc;
         }
-        return lx_statx_emit((unsigned long)off, &meta);
+        return lx_statx_emit((unsigned long)off, &meta, ino);
     }
     case LX_URING_OP_FALLOCATE:
     {

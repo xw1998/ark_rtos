@@ -2679,6 +2679,19 @@ static int32 elf_load(uint32 space, const char *path, int32 argc,
 int32 arkrtos_elf_exec_space(const char *path, int32 argc, char *argv[],
                              uint32 *p_space)
 {
+    /* 没有环境变量：envn=0、envp=0，与 T119 之前的 elf_load 调用逐字节相同。 */
+    return arkrtos_elf_exec_space_env(path, argc, argv, 0, 0, p_space);
+}
+
+/**
+* @brief 同 arkrtos_elf_exec_space，另带 envn/envp（T119）
+* @details envn/envp 原样交给 elf_load 铺到新程序栈上（argv 之后、auxv
+*          之前，与 Linux 同一布局）。校验（数量、数组非空、单项长度）
+*          都在 elf_load 里、动窗口之前做完，这里不另写一套。
+*/
+int32 arkrtos_elf_exec_space_env(const char *path, int32 argc, char *argv[],
+                                 int32 envn, char *envp[], uint32 *p_space)
+{
     uint32 space;
     uint32 prev = 0u;
     int32 rc;
@@ -2741,7 +2754,7 @@ int32 arkrtos_elf_exec_space(const char *path, int32 argc, char *argv[],
     (void)arkrtos_paging_space_activate(space);
 #endif
 
-    rc = elf_load(space, path, argc, argv, 0, 0, &info, 1u, 0);
+    rc = elf_load(space, path, argc, argv, envn, envp, &info, 1u, 0);
 
 #if (ARKRTOS_USE_PAGING == 1)
     (void)arkrtos_paging_space_activate(prev);

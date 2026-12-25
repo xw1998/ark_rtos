@@ -137,6 +137,8 @@ static uint32 g_exec_space;
 static int g_exec_calls;
 static char g_exec_path[64];
 static int32 g_exec_argc;
+static int32 g_exec_envn;
+static char g_exec_envp[16][48];
 
 static int32 g_info_rc;
 static arkrtos_elf_info_t g_info;
@@ -177,9 +179,11 @@ static uint32 g_exp_n;
 arkrtos_task_t arkrtos_task_table[ARKRTOS_TASK_MAX_NUM];
 int32 arkrtos_current_task_id;
 
-int32 arkrtos_elf_exec_space(const char *path, int32 argc, char *argv[],
-                             uint32 *p_space)
+int32 arkrtos_elf_exec_space_env(const char *path, int32 argc, char *argv[],
+                                 int32 envn, char *envp[], uint32 *p_space)
 {
+    int32 i;
+
     (void)argv;
     g_exec_calls++;
     g_exec_argc = argc;
@@ -188,12 +192,27 @@ int32 arkrtos_elf_exec_space(const char *path, int32 argc, char *argv[],
         strncpy(g_exec_path, path, sizeof(g_exec_path) - 1u);
         g_exec_path[sizeof(g_exec_path) - 1u] = '\0';
     }
+    g_exec_envn = envn;
+    for (i = 0; i < envn && i < 16; i++) {
+        if (envp == NULL || envp[i] == NULL) {
+            g_exec_envp[i][0] = '\0';
+            continue;
+        }
+        strncpy(g_exec_envp[i], envp[i], 47u);
+        g_exec_envp[i][47] = '\0';
+    }
     if (g_exec_rc == ARKRTOS_ELF_OK) {
         if (p_space != NULL) {
             *p_space = g_exec_space;
         }
     }
     return g_exec_rc;
+}
+
+int32 arkrtos_elf_exec_space(const char *path, int32 argc, char *argv[],
+                             uint32 *p_space)
+{
+    return arkrtos_elf_exec_space_env(path, argc, argv, 0, NULL, p_space);
 }
 
 int32 arkrtos_elf_info_space(uint32 space, arkrtos_elf_info_t *p_out)
@@ -391,6 +410,8 @@ static void reset_env(void)
     g_exec_calls = 0;
     g_exec_path[0] = '\0';
     g_exec_argc = 0;
+    g_exec_envn = 0;
+    memset(g_exec_envp, 0, sizeof(g_exec_envp));
     g_info_rc = 0;
     memset(&g_info, 0, sizeof(g_info));
     g_info_space = 0u;
@@ -512,6 +533,77 @@ static void t_exec_timeout(void)
     CK(out_has("still running after 30000 ms"));
     CK(out_has("prompt is back (see 'task')"));
     CK_I(g_wait_calls, 1500u);
+}
+
+static void t_exec_env_prefix(void)
+{
+    char *argv[6];
+
+    /* leading KEY=VALUE items become envp; the path is the first non-assignment */
+    reset_env();
+    argv[0] = W("exec");
+    argv[1] = W("LD_LIBRARY_PATH=/mnt/ram");
+    argv[2] = W("prog");
+    argv[3] = W("a");
+    argv[4] = NULL;
+    CK_I(cmd_exec(4, argv), 0);
+    CK_I(g_exec_calls, 1);
+    CK_S(g_exec_path, "prog");
+    CK_I(g_exec_argc, 2);
+    CK_I(g_exec_envn, 1);
+    CK_S(g_exec_envp[0], "LD_LIBRARY_PATH=/mnt/ram");
+
+    /* no assignment: envn stays 0 and the path is argv[1] as before */
+    reset_env();
+    argv[0] = W("exec");
+    argv[1] = W("prog");
+    argv[2] = W("x=y");   /* an argument, not an env: it comes after the path */
+    argv[3] = NULL;
+    CK_I(cmd_exec(3, argv), 0);
+    CK_S(g_exec_path, "prog");
+    CK_I(g_exec_argc, 2);
+    CK_I(g_exec_envn, 0);
+
+    /* a slash before '=' means path (e.g. /mnt/ram/a=b is not an assignment) */
+    reset_env();
+    argv[0] = W("exec");
+    argv[1] = W("/mnt/a=b");
+    argv[2] = NULL;
+    CK_I(cmd_exec(2, argv), 0);
+    CK_S(g_exec_path, "/mnt/a=b");
+    CK_I(g_exec_envn, 0);
+
+    /* '=' at position 0 is not an assignment either (empty key) */
+    reset_env();
+    argv[0] = W("exec");
+    argv[1] = W("=v");
+    argv[2] = NULL;
+    CK_I(cmd_exec(2, argv), 0);
+    CK_S(g_exec_path, "=v");
+    CK_I(g_exec_envn, 0);
+
+    /* assignments only, no program path: refused, loader not called */
+    reset_env();
+    argv[0] = W("exec");
+    argv[1] = W("A=1");
+    argv[2] = NULL;
+    CK_I(cmd_exec(2, argv), 1);
+    CK(out_has("missing program path after environment variables"));
+    CK_I(g_exec_calls, 0);
+
+    /* two assignments keep their order */
+    reset_env();
+    argv[0] = W("exec");
+    argv[1] = W("A=1");
+    argv[2] = W("B=2");
+    argv[3] = W("prog");
+    argv[4] = NULL;
+    CK_I(cmd_exec(4, argv), 0);
+    CK_S(g_exec_path, "prog");
+    CK_I(g_exec_argc, 1);
+    CK_I(g_exec_envn, 2);
+    CK_S(g_exec_envp[0], "A=1");
+    CK_S(g_exec_envp[1], "B=2");
 }
 
 static void t_exec_fallback(void)
@@ -890,6 +982,7 @@ int main(void)
     t_exec_usage_and_load_errors();
     t_exec_readings();
     t_exec_timeout();
+    t_exec_env_prefix();
     t_exec_fallback();
     t_wait_refusals();
     t_wait_exit();

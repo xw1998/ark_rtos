@@ -100,6 +100,22 @@ int32 arkrtos_elf_exec(const char *path, int32 argc, char *argv[]);
 int32 arkrtos_elf_exec_space(const char *path, int32 argc, char *argv[],
                              uint32 *p_space);
 
+/**
+* @brief 同 arkrtos_elf_exec_space，另带环境变量（Linux execve 的 envp 那一份）
+* @param path    VFS 路径
+* @param argc    参数个数（含 argv[0]）；0 表示自动补一个 argv[0] = path
+* @param argv    参数数组
+* @param envn    环境变量个数（0 = 没有；上限 16，单项 < 256 字节）
+* @param envp    "KEY=VALUE" 字符串数组；envn > 0 时不可为 0
+* @param p_space 可为 0；成功时写回空间号
+* @return 0 = 已起跑；负值 = ARKRTOS_ELF_ERR_*（含参数不合法 ERR_PARAM）
+* @note 环境变量原样铺到新程序栈上（argc/argv/NULL/envp/NULL），
+*       ld.so 与 libc 的 getenv 读的就是这一份；envn=0 与
+*       arkrtos_elf_exec_space 逐字节相同（后者就是转调本函数）。
+*/
+int32 arkrtos_elf_exec_space_env(const char *path, int32 argc, char *argv[],
+                                 int32 envn, char *envp[], uint32 *p_space);
+
 /** @brief 上一次成功装载的读数（最近一次的那个空间）；没有过成功装载时返回 ARKRTOS_ELF_ERR_PARAM */
 /**
 * @brief 把**当前任务自己**的镜像原地换掉（Linux execve 的内核落地）
@@ -251,6 +267,7 @@ void arkrtos_elf_note_task_exit(int32 task_id, int32 code);
 /* 关闭档：调用点不必再套 #if，且每个入口都回答「没有这件事」。 */
 #define arkrtos_elf_exec(path, argc, argv)      ((int32)(-1))
 #define arkrtos_elf_exec_space(p, c, v, sp)     ((int32)(-1))
+#define arkrtos_elf_exec_space_env(p, c, v, en, ev, sp) ((int32)(-1))
 #define arkrtos_elf_running()                   ((int32)0)
 #define arkrtos_elf_running_in(space)           ((int32)0)
 #define arkrtos_elf_space_count()               ((int32)1)

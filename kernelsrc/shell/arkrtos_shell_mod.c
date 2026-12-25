@@ -29,8 +29,12 @@
  * 杀掉它——那是用户的东西。到点就交还提示符，用 'task' 能看到还在跑。 */
 #define SHELL_EXEC_WAIT_MS     30000u
 #define SHELL_EXEC_POLL_MS     20u
+/* 与装载器 ARKRTOS_ELF_MAX_ENVS（16）同值：多出来的在 shell 侧就报，
+ * 不把一堆赋值留给装载器去拒。 */
+#define SHELL_EXEC_MAX_ENVS    16
 
-static int shell_exec_file(const char *path, int argc, char *argv[])
+static int shell_exec_file(const char *path, int argc, char *argv[],
+                           int32 envn, char *envp[])
 {
     arkrtos_elf_info_t info;
     int32 rc;
@@ -40,7 +44,7 @@ static int shell_exec_file(const char *path, int argc, char *argv[])
     uint32 task_id = 0u;
 #endif
 
-    rc = arkrtos_elf_exec_space(path, argc, argv, &space);
+    rc = arkrtos_elf_exec_space_env(path, argc, argv, envn, envp, &space);
     if (rc != ARKRTOS_ELF_OK)
     {
         /* 错误名来自装载器，不在 shell 里另写一套文案：同一个 rc 在两处
@@ -120,12 +124,58 @@ static int shell_exec_file(const char *path, int argc, char *argv[])
 
 int cmd_exec(int argc, char *argv[])
 {
+    char *envp[SHELL_EXEC_MAX_ENVS];
+    int32 envn = 0;
+    int32 i = 1;
+
     if (argc < 2)
     {
-        sh_out("usage: exec <path> [args...]   run an ELF64 executable\r\n");
+        sh_out("usage: exec <path> [args...]   run an ELF64 executable\r\n"
+               "       exec KEY=VALUE ... <path> [args...]   (leading KEY=VALUE set environment variables)\r\n");
         return 1;
     }
-    return shell_exec_file(argv[1], argc - 1, &argv[1]);
+
+    /* env(1) 写法的前缀赋值：'=' 之前不含 '/' 的项算环境变量，
+     * 原样（KEY=VALUE）交给装载器铺到新程序栈上；第一个非赋值项是程序
+     * 路径，其后的全部参数原样传给程序。没有 '=' 的项（如 "exec prog"）
+     * 直接是路径，旧用法逐字不变。 */
+    while (i < argc)
+    {
+        const char *p = argv[i];
+        const char *eq = strchr(p, '=');
+        const char *q;
+        int is_env = 0;
+
+        if ((eq != 0) && (eq != p))
+        {
+            is_env = 1;
+            for (q = p; q < eq; q++)
+            {
+                if (*q == '/')
+                {
+                    is_env = 0;
+                    break;
+                }
+            }
+        }
+        if (is_env == 0)
+        {
+            break;
+        }
+        if (envn >= (int32)SHELL_EXEC_MAX_ENVS)
+        {
+            sh_out("exec: too many environment variables (max 16)\r\n");
+            return 1;
+        }
+        envp[envn++] = argv[i];
+        i++;
+    }
+    if (i >= argc)
+    {
+        sh_out("exec: missing program path after environment variables\r\n");
+        return 1;
+    }
+    return shell_exec_file(argv[i], argc - i, &argv[i], envn, envp);
 }
 
 #if (ARKRTOS_USE_EXIT_CODE == 1)
@@ -222,7 +272,7 @@ int ark_shell_exec_fallback(int argc, char *argv[])
         ((p[0] == '.') && (p[1] == '/')) ||
         ((p[0] == '.') && (p[1] == '.') && (p[2] == '/')))
     {
-        return shell_exec_file(argv[0], argc, argv);
+        return shell_exec_file(argv[0], argc, argv, 0, 0);
     }
     return -1;
 }
