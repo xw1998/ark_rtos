@@ -380,18 +380,81 @@ littlefs 卷从 4 MB 扩到 **12 MB**、内核 RAM 从 8 MB 扩到 **16 MB**（�
 - **镜像**：动态档 `build.cmd` `EXIT=0`、构建日志 0 条 warning，镜像 5 856 448 B。
 - **文档检查**：回填后 `ci_gate.check_encoding_eol()`、`ci_gate.check_doc_index()` 均通过（局部检查，
   未跑全量 `ci_gate`）。
+- **全量 `ci_gate`（2026-12-26 18:23 起算补测，`--jobs 8 --timeout 2400 --fresh`，HEAD `035adda`，
+  约 37 分 36 秒）**：**138 passed / 5 failed / 0 skipped**（local profile）。5 项红逐条归因与修复：
+  1. `api-doc`（`reference is stale`）：T123 改了 `arkrtos_elf.h`/`arkrtos_elf.c`/`arkrtos_elf_exec_space_env`
+     等签名与说明 → 用 `tools/gen_api_doc.py --md` 重生成 `docs/api/Ark RTOS_API参考.md`（+54/−16 行），
+     已提交。
+  2. `coverage-host`（`arkrtos_shell_mod 98.76% < 100.00%`，未覆盖行 167–168）：T123 的 `ARKRTOS_EXEC_ENV_MAX`
+     上限分支未测 → `kernelsrc/tests/test_shell_mod_host.c` 的 `t_exec_env_prefix` 末尾加 16 条 env 通过
+     + 17 条被拒（`too many environment variables`）断言；单测 `SHELL-MOD-HOST OK`、`arkrtos_shell_mod`
+     回 100.00。断言只增不减。
+  3. `paging`（4 条源码 pin 失效）：T119 起 `arkrtos_elf_exec_space()` 只剩转调壳、实现体是
+     `arkrtos_elf_exec_space_env()` → `tools/paging_gate.py` 的 M/U 两段 pin 改钉实现体，另加
+     「壳必须 `return arkrtos_elf_exec_space_env(`（不许长出第二套逻辑）」pin；来源注释同步。
+  4. `linux-abi`（单跑稳定）：T123 夹具改了断言条数与布局 → `tools/linux_abi_gate.py` 的
+     `EXPECT_CHECKS 15→17`（`clock_gettime(REALTIME)` 成功 + 两条墙钟判据）、`EXPECT_SIG_CHECKS 31→36`
+     （LA64 3 字 `sigaction` 布局：旧动作读回 flags/mask + 安装后 rc/handler/flags/mask 读回 +
+     「3 字布局 rc 0」替换「无 restorer → -EINVAL」= +5）；同时修 `self_check` 的 rseq 坏样本串
+     （T123 夹具改名 `rseq(NULL) deregisters` → `rseq UNREGISTER deregisters`，坏样本没改到东西会
+     假红 `parser-selfcheck`）；`docs/Linux可执行文件兼容-系统调用ABI.md` §7 与 syscall 表的
+     restorer/条数/3 字布局同步说明。
+  5. `icount-stack`（`非演示任务的栈底被踩：task 20`）：**根因（机制级，已实测）**：本板
+     `ARKRTOS_USE_LASX=1` 时一次陷阱帧固定 2080 B（`port/loongarch/la64/arkrtos_context.S` 的
+     `LA_FRAME_BYTES`：GPR/FPR/FCSR/LSX/LASX 槽全量保存），而示例任务 / 模块任务栈是 1024 字（4 KB），
+     任务自身调用链 + tick 时帧 + 处理链超过 4 KB → 帧压到栈底、改写 `stack_bottom[0]`（0xed01）。
+     带诊断补丁的十档 ELF 直跑 QEMU 读数：`task 1 slot=0 bot=0x01114878 b0..b8=0 sp=0x01114f10
+     peak=0x01114f10 size=4096 st=3` → span 0x698=1688 B，帧 2080 B 越界 392 B（bottom 落在帧的 FP
+     区，故全 0）。**修法**：`example/qemu_loongarch64/main.c` 的 `TASK_STACK_WORDS` / `FS_STACK_WORDS` /
+     `STKGUARD_STACK_WORDS` / `LINE_STACK_WORDS` / `LA_APP_STACK_WORDS` 与 `s_fcsr`/`s_lsx`/`s_lasx`
+     两两栈 1024→2048 字（8 KB；扣 2080 B 帧后约 6 KB 留给任务与处理链），`kernelsrc/src/arkrtos_modld.c`
+     的 `ARKRTOS_MOD_TASK_STACK_WORDS` 1024→2048 字；`IDLE_STACK_WORDS` 保持 1024u（`stack_guard_gate.py`
+     钉死）、lwip 栈 pin 不动（`g_lwip_task_stack` 1024 字 / `LWIP_THREAD_STACK_W` 2048）。静态 RAM 增量
+     ~100 KB（链接期 `__bss_end` 0x0111d1f0，16 MB RAM 余 ~2.96 MB）。
+- **13 档覆盖率并集（同一次扫描，`--jobs 8`，2026-12-26 17:43–17:44，HEAD `035adda`）**：
+  `linuxabi 91.42% (15293/16728)`、`linuxabifork 93.62% (17294/18472)`、`linuxabi64 91.51% (15431/16863)`、
+  `linuxabioff`（空目标档）、`linuxabifutex 94.10% (16498/17533)`、`linuxabifilemap 91.57% (15760/17210)`、
+  `linuxabiselect 94.63% (17898/18913)`、`linuxabisocket 97.78% (20600/21068)`、
+  `linuxabi64sock 97.37% (20519/21073)`、`linuxabisched 91.58% (15613/17048)`、
+  `linuxabiarm 91.22% (15301/16773)`、`linuxabiarmfilemap 91.38% (15772/17259)`、
+  `linuxabisigio 91.51% (15427/16858)`；**UNION `arkrtos_linux_abi`: 24306/24704 = 98.3889%，
+  uncovered=398**。对照 T118（24252/24647 = 98.3974%、未覆盖 395）：可执行行 +57、覆盖行 +54、
+  未覆盖 +3；**≥98.6%（未覆盖 ≤345 行）仍未达成，差 53 行**（按 §2 如实登记，不改基线 / 门禁脚本 /
+  档位，不 `--update`；受 T117 §4.5 已登记结构性不可达口径限制）。
+- **修复后单跑复验（2026-12-26 补测，提交 `3b3205b`）**：
+  - `tools/icount_stack_gate.py` → `ICOUNT-STACK-GATE OK`（10 passed / 0 failed；十档镜像
+    6 163 696 B、`qemu-shift5` 45 s 无 FATAL、`[fork] PASS`、`stack: check ok - 19 task(s) measured,
+    worst 80% (task 11)`、task 12 tcpip `total=8192 used=4132 (50%) free=4060`、唯一 `[STK]` 是演示
+    task 10；`[D]` 复位默认档 ok）。
+  - `tools/paging_gate.py` → `PAGING-GATE OK`（默认档=0 / LA64 打开 2 TU / 各 pin 与自检有效）。
+  - `tools/linux_abi_gate.py` → `14 passed, 0 failed / LINUX-ABI-GATE OK`（`qemu-readout` 17 条 check +
+    管道 30 + 信号 36 + dup 56 + rseq 16 + 其余块 38/16/20/19 全 ok；`parser-selfcheck` 22 种坏法全判红）。
+  - `tools/coverage_gate.py --jobs 8` → `COVERAGE-GATE OK`（83 个模块均不低于基线；
+    `arkrtos_shell_mod 100.00%`）。
+  - `api-doc`：重生成后 `git diff -- docs/api/Ark RTOS_API参考.md` 为空（已提交即新鲜）。
+  - 工具链备注：复跑前本机 32 位 mingw32 工具链缺 DLL（与仓库无关），已用 pacman 缓存离线重装
+    i686 包后复跑；不改仓库内容。
 
 ### 4.5 提交、工作区与未达成项
 
 - **提交链**（均逐文件 `git add`、只推 `origin master`）：`35a27ea`（T123 起批冻结：本判据 +
   `docs/README.md`/`docs/README.en.md` 索引行）+ `70f36f2`（T123 实现：20 个文件，板级扩卷 / 扩 RAM /
-  第三条 PS=22 映射 / 生成头与 `genboard.py` 同步 + 4 处缺口修复 + 宿主断言 + 夹具同步）+ 回填提交
-  （本 §4 + 已知限制 zh/en + 路线图 1 行 + 欠账盘点 blob 法）。
+  第三条 PS=22 映射 / 生成头与 `genboard.py` 同步 + 4 处缺口修复 + 宿主断言 + 夹具同步）+ `035adda`
+  （T123 读数回填初版：本 §4 实跑读数 + 已知限制 zh/en + 路线图 1 行 + 欠账盘点 blob 法）+
+  `3b3205b`（T123 门禁同步：全量 `ci_gate` 5 项红的修复——LA64 示例/模块任务栈 4→8 KB 对接 2080 B
+  LASX 陷阱帧、`linux_abi`/`paging` 门禁 pin 与条数、`shell_mod` env 上限断言补测、API 文档重生成、
+  ABI 文档 §7 同步）+ 补测读数回填提交（本 §4.4 补测块 + §4.5 五条 + 已知限制 zh/en T123 行读数 +
+  路线图 1 行 + 欠账盘点并集数字）。
 - **工作区**：回填提交只含上述 5 个文档文件；214 项历史未跟踪残留原样保留、不入提交、不删除。
 - **未达成项 / 边界**：① 只 QEMU L2 证据，不声称真机；② `arkrtos_net_call` 的请求块仍是 32 位字
   （`ARKRTOS_USE_WIDE_SVC_ARGS=0`），AF_INET 收发 / 地址类子命令的用户指针 > 4 GB 会被截断（本层自己的
   `copy_from_user` 路径是 64 位），已登记 `docs/已知限制.md` 的 LA64 32 位地址模型行；③ 非判据观测
   （`fdatasync -EINVAL`、`CLOCK_REALTIME_COARSE -EINVAL`、`ioctl -ENOTTY`、`fcntl F_GETLK -EBADF`、
   AF_UNIX `connect -ENOENT`、sqlite3 的 home 警告）只登记不改实现；④ 墙钟口径改为「开机时长 + 纪元偏移
-  （初值 0）」，不是真实时间，`settimeofday`/`clock_settime` 仍 `-EPERM`；⑤ 未跑全量 `ci_gate` 与 13 档
-  覆盖率并集（待用户许可；并集沿用 T118：24252/24647 = 98.3974%、未覆盖 395 行）。
+  （初值 0）」，不是真实时间，`settimeofday`/`clock_settime` 仍 `-EPERM`；⑤ 全量 `ci_gate` 已跑：
+  **138 passed / 5 failed / 0 skipped**（5 项红已在 `3b3205b` 修复并逐项单跑复验通过，见 §4.4），
+  13 档覆盖率并集 **24306/24704 = 98.3889%、未覆盖 398 行**（较 T118 未覆盖 +3；**≥98.6% 差 53 行，
+  仍未达成**，不改基线/门禁/档位）；⑥ LA64 示例与模块任务栈已放大到 8 KB（对接 LASX 2080 B 陷阱帧），
+  残留：内核自带 4 KB 栈任务（lwip 任务 1024 字、timer 任务等）在 `stack check` 里余量偏小
+  （本次读数 worst 80% task 11、task 13 51%、task 15 70%，均 <90% 判据且无 `[STK]`），lwip 栈被
+  `icount_stack_gate.py` 钉在 1024 字不改。
