@@ -206,20 +206,192 @@ littlefs 卷从 4 MB 扩到 **12 MB**、内核 RAM 从 8 MB 扩到 **16 MB**（�
 
 ### 4.1 实现改动
 
-（读数后填写）
+- **板级扩卷 / 扩 RAM / 第三条 PS=22 映射**：
+  - `board/qemu_loongarch64/drvblk.h`：`ARKRTOS_QEMU_BLK_SIZE` 4 MB → **12 MB（12 582 912 B）**；
+    `drvblk.c`、`example/qemu_loongarch64/main.c` 的容量注释同步。
+  - `config/qemu_loongarch64_defconfig`、`config/kconfig/board/Kconfig.qemu_loongarch64`：
+    `CHIP_RAM_SIZE` 8 388 608 → **16 777 216**（16 MB）；`board/qemu_loongarch64/arkrtos_board_config.h`
+    由 `tools/kconfig/genboard.py --board qemu_loongarch64` 重生成，`genboard.py` 的板级说明文字同步，
+    `ARKRTOS_QEMU_APP_SIZE` 改为 `#ifndef` 守卫（默认 4 MB 不变，动态档由 `EXTRA_CFLAGS` 覆盖）。
+  - `kernelsrc/port/loongarch/la64/arkrtos_port.c`：在
+    `#if ((CHIP_RAM_BASE + CHIP_RAM_SIZE) > 0x01000000u)` 下加第三条 PS=22 内核恒等映射
+    `la_tlb_fill(0x01000000u, 22u, LA_MTLB_INDEX + 15u, LA_PTE_KERNEL(0x01000000u),
+    LA_PTE_KERNEL(0x01400000u))`；`s_pg_spans[]` 首项（动态 alias 避让跨度）扩到
+    `CHIP_RAM_BASE + CHIP_RAM_SIZE`；注释同步。
+  - 动态档镜像几何（只在构建参数覆盖，板级默认不改）：`WIN_VA=0x120000000`、
+    `ARKRTOS_QEMU_APP_SIZE=0xC00000u`、`ARKRTOS_ELF_INTERP_BASE = 窗口基址 + 0x00280000`、
+    `ARKRTOS_ELF_INTERP_SIZE = 0x80000`、`ARKRTOS_ELF_INTERP_ROOT = "/mnt/ram"`，另有
+    `ARKRTOS_USE_DYNLOAD=1`、`ARKRTOS_LINUX_ABI_SYSSTAT=1`、`ARKRTOS_USE_PAGING_FILEMAP=1`、
+    `ARKRTOS_USE_PAGING_DEMAND=1`、`ARKRTOS_USE_LINUX_SCHED=1`、`ARKRTOS_USE_LWIP=1`、
+    `ARKRTOS_USE_LINUX_SOCKET=1`。构建 `EXIT=0`、0 warning，镜像 5 856 448 B。
+- **实跑暴露的缺口修复（4 处，都在 `kernelsrc/src/arkrtos_linux_abi.c` 与 VFS 组件）**：
+  1. **socket 参数槽与处理函数 64 位化**：`lx_sockctx_t.arg` 由 `uint32[6]` 改 `unsigned long[6]`，
+     `lx_sock_load()` 直接 `r[i] = ARKRTOS_SVC_ARG(p_ctx, i)`，`lx_sock_submit(void *p_ctx, int32 me,
+     uint32 op, unsigned long a1..a5, int32 *p_res)` 只在调 `arkrtos_net_call` 前收窄到 32 位（net 请求块是
+     `arkrtos_svc_arg_t` 32 位字，`ARKRTOS_USE_WIDE_SVC_ARGS=0`）；20 处 `uint32 r[6]` 改
+     `unsigned long r[6]`，去掉指针截断的 `(uint32)` 强转。修前 LA64 用户窗口（`WIN_VA=0x120000000`）
+     里的指针经 socket 槽被截成 32 位，正向命令出现 `efault`；修后 10 条正向命令 `efault=0`。
+  2. **LA64 `struct sigaction` 3 字布局 + 帧尾 `rt_sigreturn` 蹦床**：非 ARM EABI 按 asm-generic 读
+     `{ handler, flags, mask }`（`LX_ACT_BYTES = 3 * sizeof(unsigned long)`、`OFF_MASK` 移到第 3 字），
+     restorer 的检查 / 保存 / 安装全部只在 `#if (ARKRTOS_LINUX_ABI_ARM_EABI == 1)` 下保留；LA64 没有 vdso，
+     在信号帧尾追加 16 B 蹦床（`LX_SIGTRAMP_BYTES`：ARM=0、非 ARM=16，两条指令 `0x03822C0B`
+     （`li.d $a7, 139`）、`0x002B0000`（`syscall`）+ 后 8 B 清零），`LX_SIGFRAME_BUF_BYTES` 加上它，
+     `lx_sig_build_frame(..., unsigned long *p_tramp)` 回填蹦床地址，`lx_sig_install(..., unsigned long tramp)`
+     的 `ra` 指向它（ARM 仍用用户给的 `sa->restorer`）；`rt_sigreturn` 仍只读固定区 + 快照。ARM 分支逐位不变。
+  3. **墙钟 REALTIME 口径**：新增 `static uint32 s_wall_epoch_ms = 0u`（纪元偏移，初值 0，即墙钟 = 开机时长 +
+     偏移）。`clock_gettime` / `clock_gettime64` / `clock_getres` / `gettimeofday` 的 `CLOCK_REALTIME` 由
+     `-ENOSYS` 改为按该口径返回（`gettimeofday` 按 `LX_ABI_ILP32` 分 8 / 16 B 铺 `timeval`，`tv == NULL`
+     回 0）；`clock_nanosleep`（`TIMER_ABSTIME`）与 `FUTEX_WAIT_BITSET + FUTEX_CLOCK_REALTIME` 的绝对时刻
+     统一减 `s_wall_epoch_ms` 换成单调坐标；ramfs 时间戳（`times == NULL`）取墙钟秒；
+     `settimeofday` / `clock_settime` 仍 `-EPERM`（无特权模型）；其它 clockid（如 `CLOCK_REALTIME_COARSE`）
+     仍 `-EINVAL`。
+  4. **`fchown` 单身份口径**：`ark_vfs.h` 新增 `ARK_E_PERM = -17`，`ark_vfs_core.c` 的 `ark_vfs_chown()`
+     在没有 chown 回调的文件系统（littlefs）上不再回 `ARK_E_NOSYS`：uid / gid ∈ {0, 0xFFFFFFFF} 为 no-op
+     成功，其它属主回 `ARK_E_PERM`；`ark_vfs_error_name()` 加 `"operation not permitted"`；
+     `arkrtos_linux_abi.c` 新增 `LX_VFS_EPERM (-17)` 并映射到 `-EPERM`。理由：`tar` / `sqlite3` 把 `NOSYS`
+     读成「内核没有 fchown()」。
+- **夹具同步**：`example/qemu_loongarch64/elf/linux_hello.c` 的墙钟断言改为「`clock_gettime(CLOCK_REALTIME)`
+  成功、`sec ≥ monotonic`、`nsec ∈ [0, 1e9)`」；`linux_fork.c` / `linux_pipe.c` / `linux_rseq.c` /
+  `linux_signal.c` 的 `act_t` 去掉 restorer 字段、删掉自备 restorer 汇编（按 3 字布局安装信号处理函数）。
+- **宿主测试**：`test_linux_abi_host.c` 按 `ARKRTOS_LINUX_ABI_ARM_EABI` 分档断言（`T_ACT_BYTES` ARM 20 /
+  非 ARM 12、`T_ACTW_H/F/M` 字段偏移、`T_SIGTRAMP_BYTES`、`T_FRAME_TOTAL`、`T_RA_EXPECT` 指向帧尾蹦床、
+  蹦床指令字断言），ARM 专属段不动；`test_vfs_host.c` 新增「无 chown 回调时 {0,-1} no-op 成功、其它属主
+  `ARK_E_PERM`」断言。断言条数只增不减：`linuxabi` 14558→14573、`linuxabifork` 17201→17216、
+  `linuxabifutex` 15755→15773。
 
 ### 4.2 样本、签名副本与夹具 sha256
 
-（读数后填写）
+| 文件 | 原件大小 | 原件 sha256（与 §1.1 冻结表一致） | 签名副本大小 | 签名副本 sha256 |
+|---|---|---|---|---|
+| `ld-linux-loongarch-lp64d.so.1` | 201 280 | `e8ce26a0eaecb95a05a402193654b0d0252857bc223e050bb2809682bc602b66` | 201 312 | `bf2e663f4455e73d734bd43befe1964ccd4bc6fd942ab4fee484abfd92f87762` |
+| `libc.so.6` | 1 853 352 | `69ee41612864715f5049b95b023c4432099d58ce9592f8082da1bbc3ca79e759` | 1 853 384 | `03f8374450b12cd52875c152d4979379c1ceb48c2accca2a3a1cc40eb533a2e2` |
+| `libm.so.6` | 788 344 | `62b896e0f0149d12cdb0513cb6aff93c204ad71f40d772da81f0786380742571` | 788 376 | `d63f2245e3a9ed7d3cc07938df6deb6e5f659c0f06c0a6e6476c0b5c9d1d06a4` |
+| `bash` | 1 608 840 | `50879be134389f370f4e9ade8108a8c7d4b2076bd4a7392f23c09fd06b3cff2e` | 1 608 872 | `b3abf632e4cee5a76abf9f1421097dd82eaed3102117846c4697a3e555198656` |
+| `tar` | 539 784 | `fdf3db80f7a501b92ed7dbc29cd9a36d0c22ff694ec723c99e8aafcb7490d341` | 539 816 | `73aa2b7ab58378e87292c90b96ce14f05733b8cb4f9483d5ef92e436905597c3` |
+| `lua5.4` | 330 728 | `ccc24f7ed02c85fd767bd15430884255c5ce846035587cf337aa088ac728c35d` | 330 760 | `20d3c5848a94f2a04da543cc551fa1233a7881ed6672fad783691f4882607ce0` |
+| `sqlite3` | 2 381 424 | `4e3b2509603e5efaee3d7a7cfd4a3f35dcf584815e23ab307ffd19ff248957f7` | 2 381 456 | `5a6b94b8182655484c6e22e01264749e21d19e3b3c83ff493f71dade00792d2d` |
+| `libtinfo.so.6` | 265 360 | `5e048fa5b62ecc66624da856880f16d253887b86f63c16cbba63cecbdd2569bb` | 265 392 | `81e4888b6334e89b39f39ba37f327e356b8e0de7304df65cec9144ab32cc5cd8` |
+| `libreadline.so.8` | 420 272 | `bdf3febbb6e36c9d530d92cb82934fb1c08653270dae9a7be2cb07325a62f5aa` | 420 304 | `9c6e7092efc35d4c1e8599e17b67d16cc250d2fd12796a671526b55f8f19c1e0` |
+| `libz.so.1` | 133 408 | `1a623de7a0b86365fb5eef5b53945f643512b300c7afb8d680d9690f6e65e1b5` | 133 440 | `3674580a51adf54c862ad45012cec6b9d900fe2bf1468e33fc728f34f93a6d02` |
+| `libacl.so.1` | 67 296 | `7e611edd0838ea927f817c74bc732f3eed8a1341b6f391d51620640b76403af7` | 67 328 | `6c800b7dad44c85c35fef78641f041c6e2c932f3a23bf701c49fd015cdc04fe0` |
+| `libselinux.so.1` | 264 264 | `898ca3f949353ae65232dda9c9f6df97d1fb0e996f60c31d4be23dc9f480fb77` | 264 296 | `690ebb4decb22e83dbdaded16470b3bcb6a52f0e787ce91078dbb7edaafdc9ce` |
+| `libpcre2-8.so.0` | 788 960 | `9ccedd73c1df5f8edead9782830ef1bd7b1c3557ede65fc0efe09f8694434b91` | 788 992 | `1da866fb0b5a321780be4226fee6c27a96ba3f7e94d09c842e5615b4eeb04f51` |
+
+副本与原件只差尾部 32 B 签名（大小均 +32）；13 个签名副本合计 9 643 728 B ≈ 9.20 MiB。夹具（宿主生成，
+放进卷根）：
+
+| 夹具 | 大小 | sha256 |
+|---|---|---|
+| `t.sh`（`echo bash-ok` / `echo $((6*7))` / `for i in 1 2 3; do echo item$i; done`） | 64 | `31e1da15a4a4eae89de8e8085975fa9cbc0f9d305450ace1574f1c22062a68c9` |
+| `t7.sh`（`exit 7`） | 7 | `93ec7e6bb64d42c07dc67df1366ba9e497de17ebf4185495e2080ca6dddc4a52` |
+| `t.lua`（`print("lua-ok", 6*7)`） | 21 | `ed89ee95ea382b040e980c6003419a182a481a2ea4fd3009a55769361328196e` |
+| `lines.txt`（`banana` / `apple` / `cherry`） | 20 | `64112a2c204881f4aac7da9ffd84a2b0412a193ae9b3773cbab04ff947d2b92c` |
+| `lines2.txt`（`banana` / `APPLE` / `cherry`） | 20 | `845c62fb09b40f5922018692a3f59a055c24890b9989596acb06418b631da7f2` |
+| `awk1.awk`（`{ print NR, $1 }`） | 17 | `a4c7842704bf197674782296e93895050f1d9ba9d089c92c457cc3d297e85ecc` |
+| `hello.txt.gz` | 37 | `2b8ea66c6eec2dd56922a2ec7d4080599c1b0672d13c66ec4dfbcf2790cc8556` |
 
 ### 4.3 QEMU 实跑读数（L2，2026-12-26）
 
-（读数后填写）
+**单次启动（Boot A）**：一次 QEMU 会话，先 `ls /mnt/ram`、`rm /mnt/ram/cap.bin`、`mkdir /mnt/ram/lib64`
+三条 `--pre` 开场，再上传 13 个签名副本 + 4 个夹具（`t.sh`/`t7.sh`/`t.lua`/`lines.txt`，17 条
+`PUT-BEGIN`/`PUT-END`），逐条命令间隔 `--wait 8` 秒。下表「输出」只摘判据关心的行；`[lxstat]` 是该命令后
+立即发 `lxstat` 的读数。
+
+| # | 命令 | 输出 | 退出码 | `[lxstat]` |
+|---|---|---|---|---|
+| 1 | `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/bash --version` | `GNU bash, version 5.3.15(1)-release (loongarch64-unknown-linux-gnu)`（另 4 行版权） | 0 | `handled=40 enosys=0 efault=0 other=4 mprotect=6` |
+| 2 | `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/bash /mnt/ram/t.sh` | `bash-ok` / `42` / `item1` / `item2` / `item3` | 0 | `handled=91 enosys=0 efault=0 other=13 mprotect=6` |
+| 3 | `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/bash /mnt/ram/t7.sh` | 无输出 | 7 | `handled=84 enosys=0 efault=0 other=12 mprotect=6` |
+| 4 | `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/tar -cf /mnt/ram/x.tar -C /mnt/ram lines.txt` | 无输出（卷上生成 `x.tar` 10240 B） | 0 | `handled=89 enosys=0 efault=0 other=12 mprotect=10` |
+| 5 | `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/tar -tf /mnt/ram/x.tar` | `lines.txt` | 0 | `handled=75 enosys=0 efault=0 other=4 mprotect=10` |
+| 6 | `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/tar -xOf /mnt/ram/x.tar lines.txt` | `banana` / `apple` / `cherry` | 0 | `handled=75 enosys=0 efault=0 other=3 mprotect=10` |
+| 7 | `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/lua5.4 -v` | `Lua 5.4.9  Copyright (C) 1994-2026 Lua.org, PUC-Rio` | 0 | `handled=60 enosys=0 efault=0 other=4 mprotect=10` |
+| 8 | `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/lua5.4 /mnt/ram/t.lua` | `lua-ok	42` | 0 | `handled=67 enosys=0 efault=0 other=4 mprotect=10` |
+| 9 | `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/sqlite3 /mnt/ram/t.db "create table t(a); insert into t values(42); select a from t;"` | `-- warning: cannot find home directory; cannot read ~/.sqliterc` + `42` | 0 | `handled=171 enosys=0 efault=0 other=28 mprotect=12` |
+| 10 | `exec LD_LIBRARY_PATH=/mnt/ram /mnt/ram/sqlite3 /mnt/ram/t.db "select a*2 from t;"` | 同 warning + `84` | 0 | `handled=143 enosys=0 efault=0 other=22 mprotect=12` |
+| 11 | `exec /mnt/ram/bash --version`（无 `LD_LIBRARY_PATH`） | `... error while loading shared libraries: libtinfo.so.6: cannot open shared object file: No such file or directory` | 127 | `handled=3 enosys=0 efault=0 other=10 mprotect=0` |
+| 12 | `exec /mnt/ram/tar -tf /mnt/ram/x.tar`（无 `LD_LIBRARY_PATH`） | `... libacl.so.1: cannot open shared object file: No such file or directory` | 127 | `handled=3 enosys=0 efault=0 other=10 mprotect=0` |
+| 13 | `exec /mnt/ram/lua5.4 -v`（无 `LD_LIBRARY_PATH`） | `... libreadline.so.8: cannot open shared object file: No such file or directory` | 127 | `handled=3 enosys=0 efault=0 other=10 mprotect=0` |
+| 14 | `exec /mnt/ram/sqlite3 /mnt/ram/t.db "select 1;"`（无 `LD_LIBRARY_PATH`） | `... libm.so.6: cannot open shared object file: No such file or directory` | 127 | `handled=3 enosys=0 efault=0 other=10 mprotect=0` |
+
+- **§2.1 几何自证**（同镜像短 boot，`[FS] blk ram0 found=1 init=1 size=12582912 erase=4096`、
+  `[FS] format rc=0`、`[FS] vfs_init rc=0 mount rc=0 mounts=4`）：Boot A 上传后 `ls /mnt/ram` 36 项，含
+  `bash`、`tar`、`lua5.4`、`sqlite3`、`libc.so.6`、`libm.so.6`、`libtinfo.so.6`、`libreadline.so.8`、
+  `libz.so.1`、`libacl.so.1`、`libselinux.so.1`、`libpcre2-8.so.0`、`lib64`（另 `x.tar` 10240、`t.db` 8192、
+  `t.sh`、`t7.sh`、`t.lua`、`lines.txt` 与既有预置 blob）；`ls /mnt/ram/lib64` 1 项
+  `ld-linux-loongarch-lp64d.so.1 201312` ✅。**口径说明**：`fs put` 的确认行是驱动在每条确认后清缓冲，
+  串口末尾只剩最后一条 `fs put: ok, 20 bytes in /lines.txt`，其余 16 条以驱动打印的 17 条
+  `PUT-BEGIN`/`PUT-END` 行与 `ls` 结果为准（逐条 `PUT-END` 均已看到）。
+- **§2.2–2.5 逐条**：bash 三条输出 / 退出码（0 / 0 / 7）、`handled` 40 / 91 / 84 ≥10 ✅；tar 三条输出
+  （`lines.txt`、`banana`/`apple`/`cherry`）、退出码 0、`handled` 89 / 75 / 75 ≥10 ✅；lua5.4 两条
+  （`Lua 5.4.9`、`lua-ok 42`）、退出码 0、`handled` 60 / 67 ≥10 ✅；sqlite3 两条（`42`、`84`）、退出码 0、
+  `handled` 171 / 143 ≥10 ✅；全部 10 条正向命令 `enosys=0 efault=0` ✅。
+- **§2.6 反假绿**：4 条去掉 `LD_LIBRARY_PATH` 全部退出码 127、无挂死 ✅；先缺的库按实测登记为
+  `bash`→`libtinfo.so.6`、`tar`→`libacl.so.1`、`lua5.4`→`libreadline.so.8`、`sqlite3`→`libm.so.6`。
+- **直方图（正向命令，按 `lxstat` 显示名；`statx(291)`、`statfs(43)`、`fdatasync(83)`、`prlimit64` 等
+  在 `g_lxstat_names[]` 中无名字的显示为 `?`）**：
+  - 1 bash --version：`brk×3 faccessat×1 openat×3 read×2 statx×3 mmap×8 munmap×3 mprotect×6 close×2
+    set_tid_address set_robust_list rseq prlimit64 getrandom ioctl×2 (+5 past the 16-slot table)`。
+  - 2 bash t.sh：`brk×3 faccessat×1 openat×6 read×5 statx×7 mmap×8 munmap×3 mprotect×6 close×5
+    set_tid_address set_robust_list rseq prlimit64×3 getrandom ioctl×5 (+47)`。
+  - 3 bash t7.sh：`brk×3 faccessat×3 openat×10 read×5 statx×11 mmap×16 munmap×7 mprotect×10 close×12
+    set_tid_address set_robust_list rseq prlimit64 getrandom statfs(43)×1 clock_gettime×4 (+42)`。
+  - 4 tar -cf：`brk×3 faccessat×3 openat×5 read×5 statx×6 mmap×16 munmap×7 mprotect×10 close×7
+    set_tid_address set_robust_list rseq prlimit64 getrandom statfs×1 clock_gettime×4`。
+  - 5 tar -tf：`brk×3 faccessat×3 openat×5 read×5 statx×5 mmap×16 munmap×7 mprotect×10 close×6
+    set_tid_address set_robust_list rseq prlimit64 getrandom statfs×1 clock_gettime×4`。
+  - 6 tar -xOf：`brk×3 faccessat×1 openat×4 read×4 statx×5 mmap×16 munmap×7 mprotect×10 close×4
+    set_tid_address set_robust_list rseq prlimit64 getrandom clock_gettime×2 ioctl×1`。
+  - 7 lua5.4 -v：`brk×3 faccessat×1 openat×5 read×6 statx×6 mmap×16 munmap×7 mprotect×10 close×5
+    set_tid_address set_robust_list rseq prlimit64 getrandom clock_gettime×2 rt_sigaction×2`。
+  - 8 lua5.4 t.lua：`brk×4 faccessat×3 openat×14 read×5 statx×35 mmap×19 munmap×9 mprotect×12 close×12
+    set_tid_address set_robust_list rseq prlimit64 getrandom ioctl×3 rt_sigaction×3`。
+  - 9 sqlite3 建表：`brk×4 faccessat×3 openat×12 read×6 statx×40 mmap×19 munmap×9 mprotect×12 close×10
+    set_tid_address set_robust_list rseq ... (+ 其余超过 16 槽)`。
+  - 10 sqlite3 查询：`brk×4 faccessat×3 openat×12 read×6 statx×40 mmap×19 munmap×9 mprotect×12 close×10
+    set_tid_address set_robust_list rseq prlimit64 getrandom ioctl×3 rt_sigaction×3 (+39)`。
+- **负返回（正常探测失败，不是缺口）**：1 bash --version `faccessat -2`、`openat -2`、`ioctl(0x802c542a) -25 ×2`；
+  2 bash t.sh `statx -2`、`openat -2 ×2`、`ioctl(0x540f) -25 ×2`、`ioctl(0x802c542a) -25 ×2`、
+  `fcntl fd=7 cmd=1 -9`（`F_GETLK`）；3 bash t7.sh 多一条 `connect -2`（AF_UNIX 探测）与 `fcntl -9`；
+  4 tar -cf `connect -2 ×3`、`statx -2 ×2`、`openat -2 ×3`；5 tar -tf `faccessat -2 ×3`、`ioctl -25 ×1`；
+  6 tar -xOf `faccessat -2 ×3`；7/8 lua5.4 `faccessat -2`、`clock_gettime(5) -22`（`CLOCK_REALTIME_COARSE`）、
+  `ioctl -25`；9 sqlite3 建表 `statx -2`、`nr 83 (fdatasync) -22 ×2`（fd=5）、`ioctl -25`；10 sqlite3 查询
+  `statx -2`、`openat -2`、`ioctl -25`；4 条反假绿都是 `openat -2 ×5` + `statx -2 ×4`。
+- **四处如实登记（不在本批判据内，不改实现）**：① `fdatasync`（nr 83）回 `-EINVAL`（`sqlite3` 写库路径，
+  容错继续）；② `clock_gettime(CLOCK_REALTIME_COARSE=5)` 回 `-EINVAL`（`lua5.4`/`libreadline` 探测，容错继续）；
+  ③ `ioctl(0x540f TIOCGWINSZ / 0x802c542a TCGETS) -ENOTTY` 与 `fcntl(fd, F_GETLK=1) -EBADF`、`connect` AF_UNIX
+  `-ENOENT`（终端/锁/套接字探测）；④ `sqlite3` 打印 `-- warning: cannot find home directory; cannot read
+  ~/.sqliterc`（本内核没有 `$HOME` 目录，容错继续）。
+- **过程读数**：Boot A 一次串口会话即通过，无重跑；12 MB 卷上上传约 9.4 MB 逐块 `fs put` 约 6–7 分钟
+  （`fs put` 256 B/块、每块等 ACK），Boot A 结束时内核 tick≈1 180 000 ms；串口零 `FAIL`/`FATAL`。
 
 ### 4.4 局部验证读数
 
-（读数后填写）
+- **宿主 16 档**（32 位 mingw32，`run_host.py` 一次跑完，`ALL-RC=0`，0 编译告警）：
+  `vfslfs` 239、`vfs` 471、`vfsnolfs` 404、`linuxabi` 14573、`linuxabifork` 17216、`linuxabi64` 14803、
+  `linuxabioff`（`LINUX-ABI HOST OFF OK 0 failed`）、`linuxabifutex` 15773、`linuxabifilemap` 15031、
+  `linuxabiselect` 18185、`linuxabisocket` 23997、`linuxabi64sock` 23514、`linuxabisched` 14696、
+  `linuxabiarm` 14691、`linuxabiarmfilemap` 15149、`linuxabisigio` 14798 checks，全部 `0 failed`。
+- **告警**：`tools/warn_gate.py` `WARN-GATE OK`（322 个宿主可编 TU，十二条告警选项零告警）、`EXIT=0`。
+- **端口门禁**：`tools/smp_sym_gate.py` 两 profile `SMP-SYM-GATE OK`（静态锚点 + 目标符号 + QEMU `-smp 2`
+  次核用户任务 + 跨核 `exit_group`；profile1/profile2 `[fork] PASS`），`EXIT=0` —— 第三条 PS=22 映射与
+  `s_pg_spans[]` 扩跨度的改动无回归。
+- **生成头**：`tools/kconfig/genboard.py --board qemu_loongarch64 --check` → `is up to date`，RC=0。
+- **镜像**：动态档 `build.cmd` `EXIT=0`、构建日志 0 条 warning，镜像 5 856 448 B。
+- **文档检查**：回填后 `ci_gate.check_encoding_eol()`、`ci_gate.check_doc_index()` 均通过（局部检查，
+  未跑全量 `ci_gate`）。
 
 ### 4.5 提交、工作区与未达成项
 
-（读数后填写）
+- **提交链**（均逐文件 `git add`、只推 `origin master`）：`35a27ea`（T123 起批冻结：本判据 +
+  `docs/README.md`/`docs/README.en.md` 索引行）+ `70f36f2`（T123 实现：20 个文件，板级扩卷 / 扩 RAM /
+  第三条 PS=22 映射 / 生成头与 `genboard.py` 同步 + 4 处缺口修复 + 宿主断言 + 夹具同步）+ 回填提交
+  （本 §4 + 已知限制 zh/en + 路线图 1 行 + 欠账盘点 blob 法）。
+- **工作区**：回填提交只含上述 5 个文档文件；214 项历史未跟踪残留原样保留、不入提交、不删除。
+- **未达成项 / 边界**：① 只 QEMU L2 证据，不声称真机；② `arkrtos_net_call` 的请求块仍是 32 位字
+  （`ARKRTOS_USE_WIDE_SVC_ARGS=0`），AF_INET 收发 / 地址类子命令的用户指针 > 4 GB 会被截断（本层自己的
+  `copy_from_user` 路径是 64 位），已登记 `docs/已知限制.md` 的 LA64 32 位地址模型行；③ 非判据观测
+  （`fdatasync -EINVAL`、`CLOCK_REALTIME_COARSE -EINVAL`、`ioctl -ENOTTY`、`fcntl F_GETLK -EBADF`、
+  AF_UNIX `connect -ENOENT`、sqlite3 的 home 警告）只登记不改实现；④ 墙钟口径改为「开机时长 + 纪元偏移
+  （初值 0）」，不是真实时间，`settimeofday`/`clock_settime` 仍 `-EPERM`；⑤ 未跑全量 `ci_gate` 与 13 档
+  覆盖率并集（待用户许可；并集沿用 T118：24252/24647 = 98.3974%、未覆盖 395 行）。
